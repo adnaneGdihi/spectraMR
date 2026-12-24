@@ -25,7 +25,7 @@ from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
 
 
-@register_model(name="symbolic_regression", training_mode="reconstruction", strict_kwargs=True)
+@register_model(name="symbolic_regression", training_mode="reconstruction")
 class SymbolicRegressionGenerator(IGenerator, nn.Module):
     """Neural backbone + symbolic regression head for MRI signal discovery."""
 
@@ -70,18 +70,6 @@ class SymbolicRegressionGenerator(IGenerator, nn.Module):
         return "symbolic_regression"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for SymbolicRegressionGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         h = self.backbone(self.intro(x))  # [B, D, H, W]
         return self.out_proj(self.symbolic_head(h))
 

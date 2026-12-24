@@ -48,7 +48,6 @@ def _write(runs, tmp_path, contrast_set=None, **kw):
         results_root=runs,
         formats=("png",),
         dpi=60,
-        html_report=False,
         **kw,
     )
 
@@ -70,6 +69,7 @@ def _undrawn(manifest):
         *CASE_FIGURES,
         "fig_4_1_weight_trajectory",
         "fig_4_2_layer_drift",
+        "fig_4_5_weight_spectra",
         "fig_4_4_image_embedding",
     }
 

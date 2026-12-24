@@ -16,7 +16,7 @@ _TINY = {
     "nhead": 2,
     "num_layers": 2,
     "dim_feedforward": 32,
-    "img_size": 8,
+    "image_size": 8,
     "patch_size": 4,
 }
 

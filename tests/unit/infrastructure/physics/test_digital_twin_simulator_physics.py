@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import torch
 
-from spectramr.infrastructure.physics.digital_twin_simulator import (
-    CornerFiducialEmbedder,
-    DigitalTwinSimulator,
-)
+from spectramr.infrastructure.physics.digital_twin.fiducials import CornerFiducialEmbedder
+from spectramr.infrastructure.physics.digital_twin.simulator import DigitalTwinSimulator
 
 
 class TestCornerFiducialEmbedder:

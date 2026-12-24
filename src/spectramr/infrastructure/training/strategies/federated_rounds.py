@@ -1,6 +1,6 @@
 """FedAvg / FedBN rounds over one model, simulated client by client.
 
-The batch order comes from :class:`~spectramr.data.builders.federated_balancer.FederatedBlocksBalancer`:
+The batch order comes from ``spectramr_io.MultiDomainLoader`` with ``federated_blocks`` balancing:
 each client trains a contiguous block of local steps, starting from the global
 weights, and one pass over every client is one round. After a client's last local
 step its weights are kept; after the last client's, the round is aggregated
@@ -208,7 +208,7 @@ def build_round_controller(
             f"{fed.num_rounds * len(train_loader)} steps, but the run is planned for "
             f"{planned}; set training.epochs to num_rounds and leave max_iterations unset"
         )
-    if getattr(getattr(config, "ema", None), "enabled", False):
+    if getattr(config.ema, "enabled", False):
         raise ValueError("ema.enabled: an EMA over block-swapped weights mixes clients; disable it")
     dist = torch.distributed
     if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:

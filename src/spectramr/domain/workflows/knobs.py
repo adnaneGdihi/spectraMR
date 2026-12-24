@@ -45,10 +45,10 @@ KNOB_APPLICABILITY: tuple[KnobScope, ...] = (
     # under any other regime it is an inert knob that silently does nothing.
     KnobScope("mrf", regimes=frozenset({Regime.FINGERPRINTING})),
     # Per-batch quantitative target maps (T1/T2/T2*/PD/ADC) only make sense
-    # when the arm is actually mapping parameters.
+    # when the arm is actually mapping parameters, the ADC of a diffusion series included.
     KnobScope(
         "data.quantitative",
-        regimes=frozenset({Regime.QUANTITATIVE, Regime.FINGERPRINTING}),
+        regimes=frozenset({Regime.QUANTITATIVE, Regime.FINGERPRINTING, Regime.DIFFUSION_WEIGHTED}),
         enabled_key="enabled",
     ),
     # Velocity encoding (venc, 4-point scheme, flux masks) is meaningless

@@ -198,8 +198,7 @@ def test_fit_gan_honours_the_two_timescale_update_rule(monkeypatch):
         device="cpu",
         config={
             "optimization": {
-                "learning_rate": 1e-4,
-                "discriminator_learning_rate": 2.5e-5,
+                "optimizer": {"learning_rate": 1e-4, "discriminator_learning_rate": 2.5e-5},
             }
         },
     )
@@ -213,13 +212,10 @@ def test_fit_gan_honours_the_two_timescale_update_rule(monkeypatch):
     [
         "flow_matching",
         "rectified_flow",
-        "resetting_diffusion",
         "tissue_diffusion_pretrain",
         # distinct subclasses with the identical training.diffusion contract
-        "flow_matching_pfode",
         "stochastic_interpolants",
         "x_diffusion",
-        "cross_modal_diffusion",
     ],
 )
 def test_fit_diffusion_family_aliases_inherit_diffusion_defaults(monkeypatch, variant):
@@ -236,11 +232,11 @@ def test_fit_diffusion_family_aliases_inherit_diffusion_defaults(monkeypatch, va
 
 def test_fit_recon_routed_paradigm_uses_recon_defaults(monkeypatch):
     """A paradigm whose strategy IS ReconstructionTrainingStrategy (e.g.
-    'dual_task') is a recon variant — generic recon defaults are correct, so
+    'sle_compressed_sensing') is a recon variant — generic recon defaults are correct, so
     fit(paradigm=...) works with no extra config."""
     cap = _capture(monkeypatch)
-    fit(nn.Conv2d(2, 2, 3, padding=1), _loader(), paradigm="dual_task", device="cpu")
-    assert cap["settings"].training.strategy_class == "dual_task"
+    fit(nn.Conv2d(2, 2, 3, padding=1), _loader(), paradigm="sle_compressed_sensing", device="cpu")
+    assert cap["settings"].training.strategy_class == "sle_compressed_sensing"
 
 
 def test_fit_fisher_rao_flow_takes_recon_defaults_without_diffusion_block(monkeypatch):
@@ -280,8 +276,10 @@ def test_fit_nondefault_paradigm_with_config_is_trusted(monkeypatch):
         ("masked", lambda c: c.training.masked is not None),
         ("cartoon_texture_safe", lambda c: c.training.cartoon_texture_safe is not None),
         ("recoverability_vib", lambda c: c.training.recoverability_vib is not None),
-        ("generative", lambda c: True),  # generic default; strategy reads only base
-        ("universal_reconstruction", lambda c: True),  # alias -> reconstruction
+        # the strategy refuses pixel metrics, so the default names its likelihood
+        ("generative", lambda c: c.validation.scoring.compute == ["nll_bits_per_dim"]),
+        # its output is a latent, not the target image, so no registry metric grades it
+        ("physics_equivariant_ssl", lambda c: c.validation.scoring.compute == []),
     ],
 )
 def test_fit_bespoke_tailored_defaults(monkeypatch, paradigm, distinctive):
@@ -323,6 +321,27 @@ def test_fit_jepa_is_config_only(monkeypatch):
     (pitfall #16), so it must remain config-only and raise without a config."""
     with pytest.raises(ValueError, match=r"no tailored default|facade"):
         fit(nn.Conv2d(2, 2, 3, padding=1), _loader(), paradigm="jepa", device="cpu")
+
+
+@pytest.mark.parametrize("paradigm", ["vae", "vqvae"])
+def test_fit_vae_defaults_start_with_a_live_reconstruction_term(monkeypatch, paradigm):
+    """Under the default warm-up gate l1 weighs 0 for 1000 steps and nothing is stacked."""
+    from spectramr.models.losses.weights import build_loss_weight_table, resolve_loss_weight
+
+    cap = _capture(monkeypatch)
+    fit(nn.Conv2d(2, 2, 3, padding=1), _loader(), paradigm=paradigm, device="cpu")
+    table = build_loss_weight_table(cap["settings"].losses)
+    assert resolve_loss_weight(table, "l1", iteration=0) == 1.0
+
+
+@pytest.mark.parametrize(
+    "paradigm", ["levy_diffusion", "universal_reconstruction"]
+)
+def test_fit_modes_whose_strategy_refuses_the_family_default_are_config_only(paradigm):
+    """The Levy modes need training.levy_denoising and refuse training.diffusion;
+    universal_reconstruction needs a prompt-aware backbone and acquisition metadata."""
+    with pytest.raises(ValueError, match=r"no tailored default|facade"):
+        fit(nn.Conv2d(2, 2, 3, padding=1), _loader(), paradigm=paradigm, device="cpu")
 
 
 # ---------------------------------------------------------------------------
@@ -571,3 +590,96 @@ def test_trainer_threads_raise_on_failure():
     from spectramr.pipelines.fit import Trainer
 
     assert "raise_on_failure" in inspect.signature(Trainer.__init__).parameters
+
+
+def test_a_bare_diffusion_fit_gets_a_validation_block_inside_its_budget() -> None:
+    """PLANTED: ``fit(paradigm='diffusion')`` left ``validation`` None and every
+    validation batch raised on ``config.validation.loader``."""
+    from spectramr.pipelines.fit import _resolve_fit_config
+
+    settings = _resolve_fit_config(None, paradigm="diffusion", epochs=None, max_iterations=3)
+    assert settings.validation is not None
+    assert settings.validation.schedule.interval_steps == 3
+    recon = _resolve_fit_config(None, paradigm="reconstruction", epochs=None, max_iterations=3)
+    assert recon.validation is None  # reconstruction guards a missing block itself
+
+
+def test_the_injected_diffusion_validation_block_is_announced(caplog) -> None:
+    """Rule 3: the default block means validation on the training loader, so say so."""
+    import logging
+
+    from spectramr.pipelines.fit import _resolve_fit_config
+
+    with caplog.at_level(logging.WARNING, logger="spectramr.pipelines.fit"):
+        _resolve_fit_config(None, paradigm="diffusion", epochs=None, max_iterations=3)
+    assert any("no validation block was given" in r.getMessage() for r in caplog.records)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="spectramr.pipelines.fit"):
+        _resolve_fit_config(
+            {"validation": {"enabled": True}}, paradigm="diffusion", epochs=None, max_iterations=3
+        )
+    assert not any("no validation block was given" in r.getMessage() for r in caplog.records)
+
+
+def test_the_evaluation_loop_fires_the_validation_twin_peek(monkeypatch):
+    """The library path refuses a twin the data cannot carry, as run_training_pipeline does."""
+    from types import SimpleNamespace
+
+    import spectramr.pipelines.training.loop.runner as training_loop_mod
+    from spectramr import bootstrap
+
+    order: list = []
+    monkeypatch.setattr(
+        bootstrap,
+        "build_container",
+        lambda *a, **k: SimpleNamespace(resolve=lambda _iface: None),
+    )
+    monkeypatch.setattr(
+        fit_mod, "peek_validation_twin", lambda env, strategy, settings: order.append("peek")
+    )
+    monkeypatch.setattr(
+        training_loop_mod, "TrainingLoop", lambda *a, **k: order.append("loop") or "loop"
+    )
+    settings = SimpleNamespace(model=SimpleNamespace(model_type="unet"))
+    strategy = object()
+    built = fit_mod._build_evaluation_loop(settings, object(), device="cpu", strategy=strategy)
+    assert built == "loop" and order == ["peek", "loop"]
+
+
+def test_fit_and_evaluate_each_begin_their_own_ledger_run(monkeypatch):
+    """Each entry builds the global container, so each must be its own run."""
+    from spectramr.core.execution_ledger import ExecutionLedger
+
+    seen: list[object] = []
+
+    class _FakeLoop:
+        def evaluate(self):
+            return {}
+
+    def fake_run(settings, **kwargs):
+        seen.append(ExecutionLedger.current())
+        return {"success": True}
+
+    def fake_build(settings, env, **kwargs):
+        seen.append(ExecutionLedger.current())
+        return _FakeLoop()
+
+    monkeypatch.setattr(fit_mod, "run_training_pipeline", fake_run)
+    monkeypatch.setattr(fit_mod, "_build_evaluation_loop", fake_build)
+    ExecutionLedger.begin_run(source="caller")
+    model = nn.Conv2d(2, 2, 3, padding=1)
+    trainer = Trainer(device="cpu")
+    trainer.fit(model, _loader())
+    trainer.evaluate(model, _loader())
+    fit(model, _loader(), device="cpu")
+
+    assert all(s is not None for s in seen)
+    assert len({id(s) for s in seen}) == 3
+
+
+@pytest.mark.parametrize("paradigm", sorted(fit_mod._PARADIGM_DEFAULTS))
+def test_every_paradigm_default_losses_block_validates(paradigm):
+    """fit() hands these blocks to the frozen schema, which refuses retired spellings."""
+    from spectramr.config.schemas.loss import LossConfigSchema
+
+    LossConfigSchema.model_validate(fit_mod._PARADIGM_DEFAULTS[paradigm]["losses"])

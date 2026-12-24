@@ -14,8 +14,7 @@ Two keys must resolve to the X-Diffusion strategy:
 * ``x_diffusion`` — matches the model_type used by
   ``@register_model(name="x_diffusion", ...)`` in
   ``models/generators/x_diffusion_generator.py``.
-* ``cross_modal_diffusion`` — matches one of the modes advertised in
-  ``XDiffusionTrainingStrategy.expected_modes``.
+* ``cross_modal_diffusion`` — the cross-modal key arms declare.
 """
 
 from __future__ import annotations
@@ -36,20 +35,13 @@ def test_x_diffusion_alias_resolves_to_x_diffusion_strategy() -> None:
     assert _resolve("x_diffusion").__name__ == "XDiffusionTrainingStrategy"
 
 
-def test_cross_modal_diffusion_alias_resolves_to_x_diffusion_strategy() -> None:
-    assert _resolve("cross_modal_diffusion").__name__ == "XDiffusionTrainingStrategy"
-
-
 def test_x_diffusion_does_not_fall_back_to_plain_diffusion() -> None:
     """The whole point of the wiring: ``x_diffusion`` must NOT resolve
     to ``DiffusionTrainingStrategy``. Without the dedicated entry, the
     dispatcher's Priority-3 path looks up ``training_mode`` directly,
     and the only ``diffusion``-flavoured key is the plain one."""
     assert _resolve("x_diffusion").__name__ != "DiffusionTrainingStrategy"
-    assert _resolve("cross_modal_diffusion").__name__ != "DiffusionTrainingStrategy"
 
 
-def test_both_x_diffusion_aliases_listed() -> None:
-    keys = TrainingStrategyFactory.STRATEGY_CLASS_PATHS.keys()
-    assert "x_diffusion" in keys
-    assert "cross_modal_diffusion" in keys
+def test_x_diffusion_listed() -> None:
+    assert "x_diffusion" in TrainingStrategyFactory.STRATEGY_CLASS_PATHS

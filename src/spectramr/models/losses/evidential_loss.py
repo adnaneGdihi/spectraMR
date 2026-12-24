@@ -21,7 +21,7 @@ from torch import Tensor, nn
 from spectramr.models.losses.registry import register_loss
 
 
-@register_loss("evidential", aliases=["nig_loss", "evidential_regression"])
+@register_loss("evidential")
 class EvidentialLoss(nn.Module):
     """Evidential Loss for Normal-Inverse-Gamma distribution matching.
 
@@ -84,21 +84,7 @@ class EvidentialLoss(nn.Module):
             target: Ground truth 3T volume [B, 1, D, H, W] or [B, 1, H, W]
 
         Returns:
-            Scalar loss value balancing NLL and regularization.
-
-        forward method for EvidentialLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            prediction (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Scalar loss value balancing NLL and regularization."""
         # The strategy hands the structural losses gamma alone and the NIG tensor here.
         if nig_params is not None:
             prediction = nig_params

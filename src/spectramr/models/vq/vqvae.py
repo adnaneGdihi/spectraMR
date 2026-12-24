@@ -9,20 +9,10 @@ import torch.nn.functional as F
 from torch import nn
 
 from spectramr.models.interfaces.models import IGenerator
-from spectramr.models.registry import register_model
 
 from .quantizer import VQQuantizer
 
 
-@register_model(
-    name="vqvae",
-    training_mode="vae",
-    spatial_dims=(2,),
-    input_domain="image",
-    output_domain="image",
-    accepts_complex=False,
-    requires_paired_data=False,
-)
 class VQVAE(nn.Module, IGenerator):
     """Vector Quantized Variational Autoencoder for MRI super-resolution.
 
@@ -216,7 +206,7 @@ class VQVAE(nn.Module, IGenerator):
 
     def _init_weights(self, module: nn.Module):
         """Initialize network weights."""
-        # Weight initialization handled by centralized weight_initialization module
+        # No-op: the layers keep PyTorch's default initialisation.
         pass
 
     def encode(self, x: torch.Tensor) -> torch.Tensor:

@@ -14,7 +14,6 @@ paradigm). Use the table of contents below to navigate.
 │  880   SSLLossesConfig                self-supervised          │
 │  913   EvidentialLossesConfig         uncertainty              │
 │  930   SpatialLossesConfig            spatial regularisers     │
-│  943   RegistrationLossesConfig       deformable registration  │
 │  957   PINNLossesConfig               PDE-residual losses      │
 │  989   LossComponentConfig            entry of *_losses lists  │
 │ 1026   ComposedLossConfig             multi-term composition   │
@@ -38,13 +37,12 @@ This is the SINGLE SOURCE OF TRUTH for all loss configuration.
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
 
 from spectramr.config.schemas.enums import SignalDomain
 from spectramr.config.schemas.strictness import CompatSchema
 
 from .renames import (
-    fold_renamed_keys,
     folded_input_keys,
     folded_input_paths,
     reject_renamed_keys,
@@ -129,7 +127,7 @@ class ReconstructionLossesConfig(CompatSchema):
     )
 
     enable_l1: bool = Field(default=False, description="Enable L1 (MAE) loss")
-    lambda_l1: float = Field(default=10.0, ge=0, description="L1 (MAE) loss weight")
+    lambda_l1: float = Field(default=1.0, ge=0, description="L1 (MAE) loss weight Default 1.0; an unwritten weight counts as declared.")
 
     enable_l2: bool = Field(default=False, description="Enable L2 (MSE) loss")
     lambda_l2: float = Field(default=0.0, ge=0, description="L2 (MSE) loss weight")
@@ -141,7 +139,7 @@ class ReconstructionLossesConfig(CompatSchema):
     lambda_complex_l1: float = Field(default=0.0, ge=0, description="Complex L1 weight")
     # OPT-IN pre-DC fidelity supervision (Experiment-11 DC-blob L1+). When > 0
     # and the generator exposes its pre-DC prediction (kspace_cold_diffusion),
-    # DiffusionTrainingStrategy._add_pre_dc_fidelity adds a k-space L1 between
+    # DiffusionTrainingStrategy._pre_dc_fidelity_terms adds a k-space L1 between
     # that PRE-DC prediction and the target, forcing the net to produce
     # measurement-dependent HF itself rather than leaning on the soft-DC-
     # injected ACS centre. Default 0.0 -> no extra term (existing behaviour).
@@ -151,7 +149,7 @@ class ReconstructionLossesConfig(CompatSchema):
         description="Pre-DC k-space L1 fidelity weight (DC-blob L1+; 0 disables)",
     )
     # Its sibling, on the ACQUIRED bins. The plainer name above is the
-    # null-band term -- `_add_pre_dc_fidelity` masks it with `_unsampled_weight`
+    # null-band term -- `pre_dc_partition.pre_dc_weights` masks it to the null band
     # -- so under `dc_method: hard` NOTHING scores the bins the scanner
     # measured: hard DC makes d(output)/d(prediction) exactly (1 - M), which
     # zeroes every post-DC term there too. The acquired bins are the only place
@@ -164,10 +162,18 @@ class ReconstructionLossesConfig(CompatSchema):
         ge=0,
         description="Pre-DC k-space L1 on the ACQUIRED bins (calibration anchor; 0 disables)",
     )
+    pre_dc_l1_form: Literal["componentwise", "modulus"] = Field(
+        default="componentwise",
+        description=(
+            "How both pre-DC terms read one complex residual: |Re| + |Im| (componentwise, "
+            "the historical form) or its modulus |z|, which a global phase rotation leaves "
+            "unchanged."
+        ),
+    )
 
     # ==================== PERCEPTUAL LOSSES ====================
     enable_perceptual: bool = Field(default=False, description="Enable perceptual (VGG) loss")
-    lambda_perceptual: float = Field(default=10.0, ge=0, description="Perceptual loss weight")
+    lambda_perceptual: float = Field(default=1.0, ge=0, description="Perceptual loss weight Default 1.0; an unwritten weight counts as declared.")
 
     enable_ssim: bool = Field(default=False, description="Enable SSIM loss")
     lambda_ssim: float = Field(default=0.0, ge=0, description="SSIM loss weight")
@@ -218,9 +224,6 @@ class ReconstructionLossesConfig(CompatSchema):
     )
 
     # ==================== K-SPACE / FREQUENCY LOSSES ====================
-    enable_kspace: bool = Field(default=False, description="Enable k-space consistency loss")
-    lambda_kspace: float = Field(default=0.0, ge=0, description="K-space consistency weight")
-
     enable_frequency: bool = Field(default=False, description="Enable frequency-domain loss")
     lambda_frequency: float = Field(default=0.0, ge=0, description="Frequency-domain weight")
 
@@ -243,10 +246,10 @@ class ReconstructionLossesConfig(CompatSchema):
         default=1.0, ge=0.0, description="Exponent for frequency-weighted k-space L1"
     )
 
-    enable_frequency_domain: bool = Field(
+    enable_frequency_domain_consistency: bool = Field(
         default=False, description="Enable frequency domain consistency"
     )
-    lambda_frequency_domain: float = Field(
+    lambda_frequency_domain_consistency: float = Field(
         default=0.0, ge=0, description="Frequency domain consistency"
     )
 
@@ -345,9 +348,9 @@ class ReconstructionLossesConfig(CompatSchema):
         ),
     )
     lambda_rician_consistency: float = Field(
-        default=0.3,
+        default=1.0,
         ge=0.0,
-        description="Weight for Rician consistency loss term.",
+        description="Weight for Rician consistency loss term. Default 1.0; an unwritten weight counts as declared.",
     )
     rician_noise_sigma: float | None = Field(
         default=None,
@@ -500,9 +503,9 @@ class ReconstructionLossesConfig(CompatSchema):
         default=False, description="Enable MIND-SSC anatomical structure loss"
     )
     lambda_mind_ssc: float = Field(
-        default=0.5,
+        default=1.0,
         ge=0,
-        description="MIND-SSC loss weight (intensity-invariant anatomy lock)",
+        description="MIND-SSC loss weight (intensity-invariant anatomy lock) Default 1.0; an unwritten weight counts as declared.",
     )
 
     # Latent Consistency (Disentanglement Enforcement)
@@ -510,9 +513,9 @@ class ReconstructionLossesConfig(CompatSchema):
         default=False, description="Enable latent consistency loss via cross-swapping"
     )
     lambda_latent_consistency: float = Field(
-        default=0.1,
+        default=1.0,
         ge=0,
-        description="Latent consistency loss weight (content code preservation)",
+        description="Latent consistency loss weight (content code preservation) Default 1.0; an unwritten weight counts as declared.",
     )
 
     # Tissue Parameter Bounds Regularization
@@ -520,9 +523,9 @@ class ReconstructionLossesConfig(CompatSchema):
         default=False, description="Enable tissue parameter bounds regularization"
     )
     lambda_tissue_bounds: float = Field(
-        default=0.01,
+        default=1.0,
         ge=0,
-        description="Tissue parameter bounds regularization weight",
+        description="Tissue parameter bounds regularization weight Default 1.0; an unwritten weight counts as declared.",
     )
 
     # ==================== MAGNITUDE-AWARE SCALING ====================
@@ -563,18 +566,18 @@ class ReconstructionLossesConfig(CompatSchema):
         description="Enable marker-corruption loss (penalises deviation from ideal marker)",
     )
     lambda_marker: float = Field(
-        default=2.0,
+        default=1.0,
         ge=0,
-        description="Weight for the marker-corruption loss (VF strategies)",
+        description="Weight for the marker-corruption loss (VF strategies) Default 1.0; an unwritten weight counts as declared.",
     )
     enable_prior_loss: bool = Field(
         default=False,
         description="Enable marker-prior projection loss (ADMM prior anchoring)",
     )
     lambda_prior: float = Field(
-        default=10.0,
+        default=1.0,
         ge=0,
-        description="Weight for the marker-prior projection loss (VF-ADMM strategy)",
+        description="Weight for the marker-prior projection loss (VF-ADMM strategy) Default 1.0; an unwritten weight counts as declared.",
     )
     enable_distill: bool = Field(
         default=False, description="Enable teacher-student distillation loss"
@@ -604,9 +607,9 @@ class ReconstructionLossesConfig(CompatSchema):
     )
     enable_padnet_reg: bool = Field(default=False, description="Enable PaDNet regularization loss")
     lambda_padnet_reg: float = Field(
-        default=0.1,
+        default=1.0,
         ge=0,
-        description="Weight for regularization in PaDNet physics-informed loss",
+        description="Weight for regularization in PaDNet physics-informed loss Default 1.0; an unwritten weight counts as declared.",
     )
 
     # Retired spellings of THIS block (#421). The mount is on this class rather
@@ -655,6 +658,10 @@ class GANLossesConfig(BaseModel):
 
     model_config = {"protected_namespaces": (), "extra": "ignore", "frozen": True}
 
+    _reject_renamed = model_validator(mode="before")(
+        classmethod(reject_renamed_keys("losses.gan"))  # type: ignore[arg-type]
+    )
+
     enable_adversarial: bool = Field(default=False, description="Enable adversarial loss")
     lambda_adv: float = Field(default=1.0, ge=0, description="Adversarial loss weight")
     lambda_discriminator: float = Field(
@@ -669,14 +676,30 @@ class GANLossesConfig(BaseModel):
         ),
     )
 
+    scale_critic_loss_by_lambda_adv: StrictBool = Field(
+        default=True,
+        description=(
+            "True: the discriminator's own real/fake loss is multiplied by lambda_adv, as the "
+            "generator's adversarial term is. False: it has weight 1, so lambda_adv sets only "
+            "how hard the generator is pushed and penalties such as R1 keep their declared "
+            "strength relative to the critic loss."
+        ),
+    )
+
     enable_gradient_penalty: bool = Field(default=False, description="Enable gradient penalty")
-    lambda_gp: float = Field(default=10.0, ge=0, description="Gradient penalty weight")
+    lambda_gp: float = Field(
+        default=1.0, ge=0,
+        description="Gradient penalty weight. Default 1.0; an unwritten weight counts as declared.",
+    )
 
     enable_feature_matching: bool = Field(default=False, description="Enable feature matching")
     feature_matching: float = Field(default=0.0, ge=0, description="Feature matching weight")
 
     enable_r1: bool = Field(default=False, description="Enable R1 regularization")
-    lambda_r1: float = Field(default=10.0, ge=0, description="R1 regularization weight")
+    lambda_r1: float = Field(
+        default=1.0, ge=0,
+        description="R1 regularization weight. Default 1.0; an unwritten weight counts as declared.",
+    )
     r1_interval: int = Field(
         default=16,
         ge=0,
@@ -685,6 +708,25 @@ class GANLossesConfig(BaseModel):
     r1_probability: float = Field(
         default=1.0, ge=0, le=1, description="R1 regularization probability"
     )
+    r1_lazy_scaling: StrictBool = Field(
+        default=False,
+        description=(
+            "Multiply the R1 weight by r1_interval on the steps where the penalty fires, so "
+            "its average strength over all critic steps is lambda_r1. The penalty is "
+            "(lambda_r1 / 2) * E[||grad_x D(x)||^2] on real samples. Requires enable_r1 and "
+            "r1_interval >= 2."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _lazy_r1_needs_an_interval(self) -> "GANLossesConfig":
+        """Refuse lazy scaling where there is no interval to scale by."""
+        if self.r1_lazy_scaling and not (self.enable_r1 and self.r1_interval >= 2):
+            raise ValueError(
+                "losses.gan.r1_lazy_scaling: true needs enable_r1: true and r1_interval >= 2 "
+                f"(got enable_r1={self.enable_r1}, r1_interval={self.r1_interval})."
+            )
+        return self
 
     # GAN-specific hyperparameters
     gan_loss_type: str = Field(default="wgan-gp", description="GAN loss type")
@@ -705,9 +747,9 @@ class GANLossesConfig(BaseModel):
 
     # ==================== CYCLE-BLOCH STRATEGY ====================
     lambda_cycle_bloch: float = Field(
-        default=10.0,
+        default=1.0,
         ge=0,
-        description="Weight for Bloch cycle-consistency loss (CycleBlochStrategy)",
+        description="Weight for Bloch cycle-consistency loss (CycleBlochStrategy) Default 1.0; an unwritten weight counts as declared.",
     )
     lambda_cycle_adv: float = Field(
         default=1.0,
@@ -717,11 +759,11 @@ class GANLossesConfig(BaseModel):
 
     # ==================== DOMAIN ADAPTATION ====================
     lambda_domain: float = Field(
-        default=1.0,
+        default=0.0,
         ge=0,
         description=(
-            "Weight of the domain adversarial loss: DomainAdaptationStrategy, and the "
-            "CycleGAN gradient-reversal head when domain_grl.enabled."
+            "Weight of the CycleGAN gradient-reversal domain head (domain_grl.enabled). "
+            "DomainAdaptationStrategy has no discriminator builder and raises when this is > 0."
         ),
     )
     domain_grl: DomainGRLConfig = Field(
@@ -731,19 +773,14 @@ class GANLossesConfig(BaseModel):
 
     # ==================== TRANSLATION / STARGAN ====================
     lambda_cycle: float = Field(
-        default=10.0,
-        ge=0.0,
-        description="CycleGAN cycle-consistency weight.",
-    )
-    lambda_identity: float = Field(
-        default=0.5,
-        ge=0.0,
-        description="CycleGAN identity weight.",
-    )
-    lambda_nce: float = Field(
         default=1.0,
         ge=0.0,
-        description="CUT PatchNCE weight.",
+        description="CycleGAN cycle-consistency weight. Default 1.0; an unwritten weight counts as declared.",
+    )
+    lambda_identity: float = Field(
+        default=1.0,
+        ge=0.0,
+        description="CycleGAN identity weight. Default 1.0; an unwritten weight counts as declared.",
     )
     lambda_style: float = Field(
         default=1.0,
@@ -796,10 +833,14 @@ class DiffusionLossesConfig(BaseModel):
         default=0.1, ge=0, le=1, description="Conditional drop probability"
     )
     guidance_scale: float = Field(default=7.5, ge=0, description="Classifier-free guidance scale")
-    enable_diffusion_amp: bool = Field(default=False, description="Enable AMP for diffusion")
     enforce_output_range: bool = Field(default=True, description="Enforce output in valid range")
     sampler: str = Field(
         default="ddpm", description="Sampling method: ddpm, ddim, predictor_corrector"
+    )
+
+    # `extra="ignore"` would drop the removed `enable_diffusion_amp` without a word.
+    _reject_renamed = model_validator(mode="before")(
+        classmethod(reject_renamed_keys("losses.diffusion"))  # type: ignore[arg-type]
     )
 
 
@@ -880,7 +921,6 @@ class LatentLossesConfig(BaseModel):
             "kl",
             "latent_regularization",
             "mmd",
-            "maximum_mean_discrepancy",
         }
         if v.lower() not in supported:
             raise ValueError(
@@ -930,9 +970,9 @@ class PhysicsLossesConfig(BaseModel):
         description="Enable physics constraint loss (TV + energy conservation)",
     )
     lambda_physics_constraint: float = Field(
-        default=0.1,
+        default=1.0,
         ge=0,
-        description="Weight for physics constraint loss",
+        description="Weight for physics constraint loss Default 1.0; an unwritten weight counts as declared.",
     )
 
     # Parallel imaging k-space loss
@@ -1201,36 +1241,28 @@ class SpatialLossesConfig(BaseModel):
     )
 
 
-class RegistrationLossesConfig(BaseModel):
-    """Registration-specific loss configuration (LNCC, Smoothness)."""
-
-    model_config = {"protected_namespaces": (), "extra": "ignore", "frozen": True}
-
-    enable_lncc: bool = Field(default=False, description="Enable LNCC loss")
-    lambda_sim: float = Field(default=1.0, ge=0, description="LNCC similarity weight")
-
-    enable_smoothness: bool = Field(default=False, description="Enable smoothness loss")
-    lambda_smooth: float = Field(default=1.0, ge=0, description="Smoothness regularization weight")
-
 
 class PINNLossesConfig(BaseModel):
     """PINN-specific loss configuration (PDE, Norm, TV, DC)."""
 
     model_config = {"protected_namespaces": (), "extra": "ignore", "frozen": True}
 
-    enable_pde: bool = Field(default=False, description="Enable PINN PDE loss (Helmholtz)")
-    lambda_pde: float = Field(default=0.1, ge=0, description="PDE constraint weight")
+    enable_pde: bool = Field(default=False, description="Enable PINN PDE loss (Helmholtz); a helmholtz_pde loss-list entry enables it too")
+    lambda_pde: float = Field(default=1.0, ge=0, description="PDE constraint weight; must be written when enable_pde is true and no loss-list entry names helmholtz_pde.")
 
     enable_unit_norm_coil: bool = Field(
         default=False, description="Enable coil sensitivity unit norm constraint"
     )
-    lambda_unit_norm_coil: float = Field(default=10.0, ge=0, description="Coil unit norm weight")
+    lambda_unit_norm_coil: float = Field(
+        default=1.0, ge=0,
+        description="Coil unit norm weight; must be written when enable_unit_norm_coil is true and no loss-list entry names unit_norm_coil.",
+    )
 
     enable_magnitude_tv: bool = Field(default=False, description="Enable PINN sensitivity TV")
-    lambda_magnitude_tv: float = Field(default=0.001, ge=0, description="Magnitude TV weight")
+    lambda_magnitude_tv: float = Field(default=1.0, ge=0, description="Magnitude TV weight; must be written when enable_magnitude_tv is true and no loss-list entry names magnitude_tv.")
 
     enable_pinn_dc: bool = Field(default=False, description="Enable PINN data consistency loss")
-    lambda_pinn_dc: float = Field(default=1.0, ge=0, description="Data consistency weight")
+    lambda_pinn_dc: float = Field(default=1.0, ge=0, description="PINN data-consistency weight; must be written when enable_pinn_dc is true and no loss-list entry names data_consistency")
 
 
 class LossComponentConfig(BaseModel):
@@ -1264,7 +1296,7 @@ class LossComponentConfig(BaseModel):
     )
     kwargs: dict[str, Any] = Field(
         default_factory=dict,
-        description="Additional arguments passed to loss constructor",
+        description="Constructor arguments of the registered loss other than the prediction and target tensors; an unknown or strategy-fixed key raises.",
     )
     role: Literal["target", "source"] = Field(
         default="target",
@@ -1459,8 +1491,8 @@ class LossConfigSchema(BaseModel):
     }
 
     # ---- phase 10d: the policy sub-block ---------------------------------
-    # The flat spellings still LOAD -- `fold_renamed_keys` moves them -- but they
-    # are gone from Python. This block is `extra="ignore"`, so a forgotten record
+    # The flat spellings are refused and gone from Python. This block is `extra="ignore"`,
+    # so a forgotten record
     # would make the key VANISH rather than raise (#550);
     # `TestPhase10dFoldTableIsTotal` pins that.
     policy: LossPolicyConfigSchema = Field(default_factory=LossPolicyConfigSchema)
@@ -1468,8 +1500,7 @@ class LossConfigSchema(BaseModel):
     __folded_input_keys__ = folded_input_keys("losses")
     __folded_input_paths__ = folded_input_paths("losses")
 
-    # Retired flat spellings, BOTH postures. `reject_renamed_keys` raises on
-    # the ones already driven to zero; `fold_renamed_keys` moves the rest.
+    # Retired flat spellings: `reject_renamed_keys` raises on each, naming its canonical path.
     #
     # The reject half is not optional here even while the raise set is small.
     # This block is `extra="ignore"`, so a raise-posture record with nothing
@@ -1481,10 +1512,6 @@ class LossConfigSchema(BaseModel):
     _reject_renamed = model_validator(mode="before")(
         classmethod(reject_renamed_keys("losses"))  # type: ignore[arg-type]
     )
-    _fold_renamed = model_validator(mode="before")(
-        classmethod(fold_renamed_keys("losses"))  # type: ignore[arg-type]
-    )
-
     # ---- ungrouped: inert, and flatness is the tell ----------------------
     # `normalize_losses` and `clip_loss_value` have ZERO readers and ZERO corpus
     # declarations; `loss_scaling` likewise -- its apparent references are
@@ -1517,11 +1544,6 @@ class LossConfigSchema(BaseModel):
     physics: PhysicsLossesConfig | None = Field(
         default=None,
         description="Physics-specific loss configuration (Bloch, parallel imaging, SNR)",
-    )
-
-    registration: RegistrationLossesConfig | None = Field(
-        default=None,
-        description="Registration-specific loss configuration (LNCC, Smoothness)",
     )
 
     pinn: PINNLossesConfig | None = Field(
@@ -1641,7 +1663,7 @@ class LossConfigSchema(BaseModel):
         if not isinstance(data, dict):
             return data
         # A key the RENAME TABLE owns is NOT unknown -- it is a retired spelling
-        # that `fold_renamed_keys` moves or `reject_renamed_keys` refuses by
+        # that `reject_renamed_keys` refuses by
         # name. `disable_default_losses` ends in `_losses` but is a filter list,
         # not a domain list, and after phase 10d it is no longer a field;
         # without this it is rejected here with a message telling the author to
@@ -1747,20 +1769,13 @@ class LossConfigSchema(BaseModel):
         recon = self.reconstruction
         if recon is None:
             return set()
+        from spectramr.models.losses.weights import section_term_enabled
+
         cfg = recon.model_dump() if hasattr(recon, "model_dump") else {}
         managed: set[str] = set()
         for field_name, value in cfg.items():
             if not field_name.startswith("lambda_"):
                 continue
-            name = field_name[7:]
-            if name == "recon":
-                enable_field = "enable_recon"
-            elif name == "marker":
-                enable_field = "enable_marker_loss"
-            elif name == "prior":
-                enable_field = "enable_prior_loss"
-            else:
-                enable_field = f"enable_{name}"
-            if cfg.get(enable_field, False) and isinstance(value, (int, float)) and value > 0:
-                managed.add(name)
+            if section_term_enabled(recon, field_name) and isinstance(value, (int, float)) and value > 0:
+                managed.add(field_name[7:])
         return managed

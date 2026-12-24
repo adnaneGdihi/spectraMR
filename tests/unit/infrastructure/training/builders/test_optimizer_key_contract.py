@@ -13,7 +13,8 @@ from __future__ import annotations
 
 import inspect
 
-import pytest
+
+from tests.fixtures.pipeline_source import pipeline_source
 
 
 def test_environment_opt_g_property_only_reads_canonical_key() -> None:
@@ -53,9 +54,7 @@ def test_optimization_builder_uses_canonical_key_for_single_optimizer() -> None:
 
 def test_train_pipeline_does_not_fall_back_to_main_key() -> None:
     """``train.py`` reads ``"opt_g"`` directly — no ``or get("main")`` chain."""
-    from spectramr.pipelines import train as train_module
-
-    src = inspect.getsource(train_module)
+    src = pipeline_source()
     # The fallback chain is gone; the canonical key is the only access path.
     assert 'pipeline.optimizers.get("opt_g")' in src
     assert 'pipeline.optimizers.get("main")' not in src

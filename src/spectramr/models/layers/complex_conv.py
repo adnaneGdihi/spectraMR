@@ -6,13 +6,97 @@ fused kernels and block-matrix operations. Essential for processing MRI k-space 
 """
 
 import math
+from collections.abc import Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from spectramr.models.layers.circular_pad import circular_pad2d
 
-class ComplexConv2d(nn.Module):
+
+def _interleaved_block(w_r: torch.Tensor, w_i: torch.Tensor, *, transpose: bool) -> torch.Tensor:
+    """The complex block weight with its channels in interleaved [R1, I1, R2, I2, ...] order.
+
+    Conv weight ``[Cout, Cin, k, k]``: entry ``[2o + a, 2i + b]`` is W_r, -W_i, W_i, W_r for
+    (a, b) = (re, re), (re, im), (im, re), (im, im). A transposed-conv weight ``[Cin, Cout, k, k]``
+    holds the transpose of that block. Same sums as the stacked block, in another channel order.
+    """
+    if transpose:
+        rows = (torch.stack([w_r, w_i], dim=2), torch.stack([-w_i, w_r], dim=2))
+    else:
+        rows = (torch.stack([w_r, -w_i], dim=2), torch.stack([w_i, w_r], dim=2))
+    block = torch.stack(rows, dim=1)  # [A, 2, B, 2, k, k]
+    return block.reshape(2 * w_r.shape[0], 2 * w_r.shape[1], *w_r.shape[2:])
+
+
+def _to_interleaved(real: torch.Tensor, imag: torch.Tensor) -> torch.Tensor:
+    return torch.stack([real, imag], dim=2).flatten(1, 2)
+
+
+def _interleaved_bias(b_r: torch.Tensor | None, b_i: torch.Tensor | None) -> torch.Tensor | None:
+    return None if b_r is None else torch.stack([b_r, b_i], dim=1).flatten()
+
+
+#: Assembled block weights by module, for the length of a ``fixed_complex_weights`` scope.
+_FIXED_BLOCKS: ContextVar[dict[int, torch.Tensor] | None] = ContextVar(
+    "fixed_complex_weights", default=None
+)
+
+
+@contextmanager
+def fixed_complex_weights() -> Generator[None, None, None]:
+    """Within the scope, each complex conv assembles its block weight once.
+
+    For a sampling loop that calls one network many times with the same weights. The
+    caller must not change any weight inside the scope. Calls that record a gradient
+    ignore it. It holds about twice the network's complex-conv parameters until it closes.
+    """
+    token = _FIXED_BLOCKS.set({})
+    try:
+        yield
+    finally:
+        _FIXED_BLOCKS.reset(token)
+
+
+def _block_weight(
+    owner: nn.Module, w_r: torch.Tensor, w_i: torch.Tensor, *, transpose: bool
+) -> torch.Tensor:
+    # A compiled graph would guard on the memo's contents and recompile as it fills.
+    blocks = None if torch.compiler.is_compiling() else _FIXED_BLOCKS.get()
+    if blocks is None or torch.is_grad_enabled():
+        return _interleaved_block(w_r, w_i, transpose=transpose)
+    block = blocks.get(id(owner))
+    if block is None:
+        block = _interleaved_block(w_r, w_i, transpose=transpose)
+        blocks[id(owner)] = block
+    return block
+
+
+class _GroupedLayoutMark:
+    """Grouped complex convs carry a layout mark; a state dict without it predates the true complex conv."""
+
+    def _mark_grouped_layout(self) -> None:
+        if self.groups > 1:
+            self.register_buffer("grouped_layout_version", torch.tensor(1))
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        if (
+            self.groups > 1
+            and prefix + "weight_real" in state_dict
+            and prefix + "grouped_layout_version" not in state_dict
+        ):
+            raise RuntimeError(
+                f"{prefix}weight_real: grouped complex conv (groups={self.groups}) checkpoint "
+                "predates #5060, which made it a true complex conv; the same weights now compute "
+                "a different function. Retrain or convert the checkpoint."
+            )
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
+
+class ComplexConv2d(_GroupedLayoutMark, nn.Module):
     """
     Complex-valued 2D Convolution optimized for arithmetic intensity.
 
@@ -36,19 +120,6 @@ class ComplexConv2d(nn.Module):
         bias: bool = True,
         padding_mode: str = "zeros",
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            kernel_size (Union[int, tuple[int, int]]): Description.
-            stride (Union[int, tuple[int, int]]): Description.
-            padding (Union[int, tuple[int, int]]): Description.
-            dilation (Union[int, tuple[int, int]]): Description.
-            groups (int): Description.
-            bias (bool): Description.
-            padding_mode (str): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -79,16 +150,12 @@ class ComplexConv2d(nn.Module):
             self.register_parameter("bias_real", None)
             self.register_parameter("bias_imag", None)
 
+        self._mark_grouped_layout()
         self.reset_parameters()
 
     def reset_parameters(self):
         # Initialize as complex weights
         # Standard Kaiming init for complex numbers: scale by 1/sqrt(2)
-        """reset_parameters.
-
-        Returns:
-            Any: Description.
-        """
         nn.init.kaiming_uniform_(self.weight_real, a=math.sqrt(5))
         nn.init.kaiming_uniform_(self.weight_imag, a=math.sqrt(5))
         with torch.no_grad():
@@ -105,46 +172,38 @@ class ComplexConv2d(nn.Module):
         self, input_real: torch.Tensor, input_imag: torch.Tensor = None
     ) -> tuple[torch.Tensor, torch.Tensor] | torch.Tensor:
         """
-        Forward pass using fused kernel.
+        Forward pass using fused kernel."""
+        # Interleaved [R1, I1, R2, I2, ...] runs as one conv whose weight carries the channel
+        # order. Grouped convs always take it: in the stacked [real | imag] layout a group would
+        # pair real channels of different complex channels, which is not a complex conv.
+        if not torch.is_complex(input_real) and input_imag is None:
+            return self._interleaved_conv(input_real)
+        if self.groups > 1:
+            if torch.is_complex(input_real):
+                return self._interleaved_conv(_to_interleaved(input_real.real, input_real.imag))
+            out = self._interleaved_conv(_to_interleaved(input_real, input_imag))
+            return out[:, 0::2], out[:, 1::2]
 
-        forward method for ComplexConv2d.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            input_real (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            input_imag (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor] | torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
-        # 1. Prepare Input: [B, 2*Cin, H, W]
-        # 1. Prepare Input: [B, 2*Cin, H, W]
-        # [FIX] Handle Complex Input automatically
         if torch.is_complex(input_real):
-            # Input is [B, C, H, W] complex
-            # We want [B, 2*C, H, W] real (Concatenated Real|Imag)
-            x_real = input_real.real
-            x_imag = input_real.imag
-            cat_input = torch.cat([x_real, x_imag], dim=1)
-            # Re-assign input_imag to None to trigger correct return path
-            input_imag = None
-
-        elif input_imag is None:
-            # Assume input is [B, 2*C, H, W] interleaved: [R1, I1, R2, I2, ...]
-            # Must convert to stacked for fused kernel compatibility
-            channels = input_real.shape[1] // 2
-            x_real = input_real[:, 0::2, ...]
-            x_imag = input_real[:, 1::2, ...]
-            cat_input = torch.cat([x_real, x_imag], dim=1)
+            cat_input = torch.cat([input_real.real, input_real.imag], dim=1)
+            input_imag = None  # complex input returns the interleaved layout
         else:
-            x_real = input_real
-            x_imag = input_imag
-            cat_input = torch.cat([x_real, x_imag], dim=1)
+            cat_input = torch.cat([input_real, input_imag], dim=1)
+        return self._stacked_conv(self._pad(cat_input), input_imag)
 
-        # Apply manual padding for non-zero mode (circular, reflect, etc.)
+    def _interleaved_conv(self, x: torch.Tensor) -> torch.Tensor:
+        return F.conv2d(
+            self._pad(x),
+            _block_weight(self, self.weight_real, self.weight_imag, transpose=False),
+            _interleaved_bias(self.bias_real, self.bias_imag),
+            self.stride,
+            self.padding,
+            self.dilation,
+            self.groups,
+        )
+
+    def _pad(self, x: torch.Tensor) -> torch.Tensor:
+        """Manual padding for the non-zero modes (circular, reflect, ...)."""
         if self.manual_padding is not None and self.manual_padding > 0:
             pad_amount = self.manual_padding
             if isinstance(pad_amount, int):
@@ -157,8 +216,13 @@ class ComplexConv2d(nn.Module):
                     pad_amount[0],
                     pad_amount[0],
                 )
-            cat_input = F.pad(cat_input, pad_amount, mode=self.padding_mode)
+            if self.padding_mode == "circular":
+                return circular_pad2d(x, pad_amount)
+            x = F.pad(x, pad_amount, mode=self.padding_mode)
+        return x
 
+    def _stacked_conv(self, cat_input: torch.Tensor, input_imag: torch.Tensor | None):
+        """The [real | imag] stacked layout, for complex or split input with ``groups == 1``."""
         # 2. Construct Block Weight Matrix: [2*Cout, 2*Cin, K, K]
         # [W_r, -W_i]
         # [W_i,  W_r]
@@ -195,7 +259,7 @@ class ComplexConv2d(nn.Module):
             return out[:, :channels, ...], out[:, channels:, ...]
 
 
-class ComplexConvTranspose2d(nn.Module):
+class ComplexConvTranspose2d(_GroupedLayoutMark, nn.Module):
     """
     Complex-valued 2D Transposed Convolution.
 
@@ -219,19 +283,6 @@ class ComplexConvTranspose2d(nn.Module):
         bias: bool = True,
         dilation: int | tuple[int, int] = 1,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            kernel_size (Union[int, tuple[int, int]]): Description.
-            stride (Union[int, tuple[int, int]]): Description.
-            padding (Union[int, tuple[int, int]]): Description.
-            output_padding (Union[int, tuple[int, int]]): Description.
-            groups (int): Description.
-            bias (bool): Description.
-            dilation (Union[int, tuple[int, int]]): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -260,15 +311,11 @@ class ComplexConvTranspose2d(nn.Module):
             self.register_parameter("bias_real", None)
             self.register_parameter("bias_imag", None)
 
+        self._mark_grouped_layout()
         self.reset_parameters()
 
     def reset_parameters(self):
         # Scale for complex initialization
-        """reset_parameters.
-
-        Returns:
-            Any: Description.
-        """
         nn.init.kaiming_uniform_(self.weight_real, a=math.sqrt(5))
         nn.init.kaiming_uniform_(self.weight_imag, a=math.sqrt(5))
         with torch.no_grad():
@@ -284,44 +331,18 @@ class ComplexConvTranspose2d(nn.Module):
     def forward(
         self, input_real: torch.Tensor, input_imag: torch.Tensor = None
     ) -> tuple[torch.Tensor, torch.Tensor] | torch.Tensor:
-        # 1. Prepare Input: [B, 2*Cin, H, W]
-        """forward.
-
-        Args:
-            input_real (torch.Tensor): Description.
-            input_imag (torch.Tensor): Description.
-        Returns:
-            Union[tuple[torch.Tensor, torch.Tensor], torch.Tensor]: Description.
-
-        forward method for ComplexConvTranspose2d.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            input_real (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            input_imag (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor] | torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        if not torch.is_complex(input_real) and input_imag is None:
+            return self._interleaved_conv(input_real)
+        if self.groups > 1:  # see ComplexConv2d.forward
+            if torch.is_complex(input_real):
+                return self._interleaved_conv(_to_interleaved(input_real.real, input_real.imag))
+            out = self._interleaved_conv(_to_interleaved(input_real, input_imag))
+            return out[:, 0::2], out[:, 1::2]
         if torch.is_complex(input_real):
-            x_real = input_real.real
-            x_imag = input_real.imag
-            cat_input = torch.cat([x_real, x_imag], dim=1)
-            input_imag = None  # Signal to return combined
-        elif input_imag is None:
-            # Assume input is [B, 2*C, H, W] interleaved: [R1, I1, R2, I2, ...]
-            # Must convert to stacked for fused kernel compatibility
-            channels = input_real.shape[1] // 2
-            x_real = input_real[:, 0::2, ...]
-            x_imag = input_real[:, 1::2, ...]
-            cat_input = torch.cat([x_real, x_imag], dim=1)
+            cat_input = torch.cat([input_real.real, input_real.imag], dim=1)
+            input_imag = None
         else:
-            x_real = input_real
-            x_imag = input_imag
-            cat_input = torch.cat([x_real, x_imag], dim=1)
+            cat_input = torch.cat([input_real, input_imag], dim=1)
 
         # 2. Construct Block Weight Matrix for Transpose Conv: [2*Cin, 2*Cout, K, K]
         # Input Real (Row 1): Maps to Out Real (Wr) and Out Imag (Wi) -> [Wr, Wi]
@@ -364,6 +385,18 @@ class ComplexConvTranspose2d(nn.Module):
             channels = out.shape[1] // 2
             return out[:, :channels, ...], out[:, channels:, ...]
 
+    def _interleaved_conv(self, x: torch.Tensor) -> torch.Tensor:
+        return F.conv_transpose2d(
+            x,
+            _block_weight(self, self.weight_real, self.weight_imag, transpose=True),
+            _interleaved_bias(self.bias_real, self.bias_imag),
+            self.stride,
+            self.padding,
+            self.output_padding,
+            self.groups,
+            self.dilation,
+        )
+
 
 class ComplexConv2dReflectPad(nn.Module):
     """
@@ -398,18 +431,6 @@ class ComplexConv2dReflectPad(nn.Module):
         groups: int = 1,
         bias: bool = True,
     ) -> None:
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            kernel_size (Union[int, tuple[int, int]]): Description.
-            stride (Union[int, tuple[int, int]]): Description.
-            padding (Union[int, tuple[int, int]]): Description.
-            dilation (Union[int, tuple[int, int]]): Description.
-            groups (int): Description.
-            bias (bool): Description.
-        """
         super().__init__()
         self.reflect_padding = padding
         self.conv = ComplexConv2d(
@@ -434,21 +455,7 @@ class ComplexConv2dReflectPad(nn.Module):
             input_imag (torch.Tensor): Imaginary component [B, C_in, H, W], or None if stacked.
 
         Returns:
-            Same as ComplexConv2d.forward().
-
-        forward method for ComplexConv2dReflectPad.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            input_real (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            input_imag (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor] | torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Same as ComplexConv2d.forward()."""
         # Convert padding to tuple if int
         if isinstance(self.reflect_padding, int):
             pad_tuple = (
@@ -480,12 +487,6 @@ class ComplexRepetitionFusion(nn.Module):
     """
 
     def __init__(self, num_physical_coils=4, num_repetitions=4):
-        """__init__.
-
-        Args:
-            num_physical_coils (Any): Description.
-            num_repetitions (Any): Description.
-        """
         super().__init__()
         # 1x1 Complex Convolution across the Rep * Coil dimension
         # Maps [Reps * Coils] -> [Coils] without touching spatial kx, ky
@@ -498,20 +499,7 @@ class ComplexRepetitionFusion(nn.Module):
 
     def forward(self, x_reps):
         """
-        x_reps: [B_flat, Reps, Coils, Ky, Kx]
-
-        forward method for ComplexRepetitionFusion.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x_reps (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        x_reps: [B_flat, Reps, Coils, Ky, Kx]"""
         B, R, C, Ky, Kx = x_reps.shape
 
         # 1. Flatten Repetitions and Coils into a single channel dimension

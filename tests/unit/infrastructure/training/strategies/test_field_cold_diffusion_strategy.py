@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 import torch
 from torch import nn
 
@@ -9,7 +10,15 @@ from spectramr.infrastructure.training.strategies.field_cold_diffusion_strategy 
     cold_diffusion_sample,
     compute_field_cold_diffusion_loss,
     field_degrade,
+    field_degrade_delta,
 )
+
+
+@pytest.fixture(autouse=True)
+def _run_plan(monkeypatch):
+    from spectramr.core import seeding
+
+    monkeypatch.setattr(seeding, "_ACTIVE", seeding.SeedPlan(master=0))
 
 
 class _IdentityRestorer(nn.Module):
@@ -232,7 +241,7 @@ class _OracleRestorer(nn.Module):
 
 
 def test_gaussian_sampler_ends_on_the_restorer_estimate_unlike_the_lowpass_one() -> None:
-    from spectramr.infrastructure.training.strategies.field_cold_diffusion_strategy import (
+    from spectramr.infrastructure.training.strategies.field_cold_diffusion_gaussian import (
         gaussian_diffusion_sample,
     )
 
@@ -246,7 +255,7 @@ def test_gaussian_sampler_ends_on_the_restorer_estimate_unlike_the_lowpass_one()
 
 
 def test_gaussian_sampler_start_noise_is_reseeded_per_call() -> None:
-    from spectramr.infrastructure.training.strategies.field_cold_diffusion_strategy import (
+    from spectramr.infrastructure.training.strategies.field_cold_diffusion_gaussian import (
         gaussian_diffusion_sample,
     )
 
@@ -318,9 +327,17 @@ def test_degradation_knobs_are_validated() -> None:
         C(degradation="gaussian", noise_sigma_min=0.01, noise_sigma_max=0.2, min_cutoff=0.25)
     with pytest.raises(ValidationError, match="not read"):
         C(noise_sigma_min=0.01, noise_sigma_max=0.2)
-    with pytest.raises(ValidationError, match="not read"):
+    with pytest.raises(ValidationError, match=r"run\.seeds\.sampler"):
         C(sampler_seed=3)
     with pytest.raises(ValidationError, match="must not exceed"):
         C(degradation="gaussian", noise_sigma_min=0.3, noise_sigma_max=0.2)
     with pytest.raises(ValidationError):
         C(degradation="poisson")
+
+
+def test_degrade_delta_matches_the_two_call_form_at_every_step() -> None:
+    n, lo, hi = 6, 0.25, 5.0
+    x0 = torch.randn(2, 1, 32, 32)
+    for t in range(n, 0, -1):
+        two_call = field_degrade(x0, t - 1, n, lo, hi) - field_degrade(x0, t, n, lo, hi)
+        torch.testing.assert_close(field_degrade_delta(x0, t, n, lo, hi), two_call, atol=1e-5, rtol=1e-5)

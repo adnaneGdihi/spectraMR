@@ -1,5 +1,5 @@
 r"""GAN-specific diagnostics:
-discriminator accuracy ≈ 0.5 at equilibrium, gradient-penalty norm,
+discriminator accuracy ≈ 0.5 at equilibrium, WGAN-GP gradient norm (target 1),
 generator/discriminator loss ratio.
 """
 
@@ -10,6 +10,7 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import pandas as pd
 
+from spectramr.core.metrics.diagnostic_columns import D_ACC_COLUMN, GP_NORM_COLUMN
 from spectramr.infrastructure.reporting.metadata import RunMetadata, stamp_figure, write_sidecar
 from spectramr.infrastructure.reporting.style import save_figure, use_default_style
 
@@ -26,12 +27,10 @@ def make(
         return None
     out_path = Path(out_path)
     keys = {
-        "d_acc": "D acc",
-        "discriminator_acc": "D acc",
+        D_ACC_COLUMN: "D acc",
         "g_loss": "G loss",
         "d_loss": "D loss",
-        "gp_norm": "‖∇D‖",
-        "gradient_penalty": "‖∇D‖",
+        GP_NORM_COLUMN: "‖∇D‖",
     }
     avail = {short: lab for short, lab in keys.items() if short in set(df["metric"].unique())}
     if not avail:
@@ -42,11 +41,10 @@ def make(
     # Left: D acc
     ax_acc = axes[0]
     plotted_acc = False
-    for k in ("d_acc", "discriminator_acc"):
-        if k in avail:
-            d = df[df["metric"] == k].groupby("step")["value"].mean()
-            ax_acc.plot(d.index, d.values, color="#0072B2", label=avail[k])
-            plotted_acc = True
+    if D_ACC_COLUMN in avail:
+        d = df[df["metric"] == D_ACC_COLUMN].groupby("step")["value"].mean()
+        ax_acc.plot(d.index, d.values, color="#0072B2", label=avail[D_ACC_COLUMN])
+        plotted_acc = True
     if plotted_acc:
         ax_acc.axhline(0.5, color="#888", linestyle="--", linewidth=0.6)
         ax_acc.set_xlabel("step")
@@ -68,12 +66,10 @@ def make(
         ax_lr.set_xlabel("step")
         ax_lr.set_ylabel("G/D loss ratio")
         ax_lr.set_title("(b) loss ratio", fontsize=8)
-    elif "gp_norm" in avail or "gradient_penalty" in avail:
-        for k in ("gp_norm", "gradient_penalty"):
-            if k in avail:
-                g = df[df["metric"] == k].groupby("step")["value"].mean()
-                ax_lr.plot(g.index, g.values, color="#009E73")
-                ax_lr.axhline(1.0, color="#888", linestyle="--", linewidth=0.6)
+    elif GP_NORM_COLUMN in avail:
+        g = df[df["metric"] == GP_NORM_COLUMN].groupby("step")["value"].mean()
+        ax_lr.plot(g.index, g.values, color="#009E73")
+        ax_lr.axhline(1.0, color="#888", linestyle="--", linewidth=0.6)
         ax_lr.set_xlabel("step")
         ax_lr.set_ylabel("‖∇D‖")
         ax_lr.set_title("(b) gradient-penalty norm", fontsize=8)

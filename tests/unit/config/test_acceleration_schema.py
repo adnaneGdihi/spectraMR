@@ -10,21 +10,21 @@ class TestAccelerationConfigSchema:
         schema = AccelerationConfigSchema()
         assert schema.base_acceleration == 4.0
         assert schema.max_acceleration == 8.0
-        assert schema.acceleration_schedule == AccelerationSchedule.LINEAR
+        assert schema.schedule_type is None
         assert schema.acceleration_type == "variable_density"
 
     def test_custom_values(self):
         schema = AccelerationConfigSchema(
             base_acceleration=2.0,
             max_acceleration=4.0,
-            acceleration_schedule=AccelerationSchedule.EXPONENTIAL,
+            schedule_type=AccelerationSchedule.EXPONENTIAL,
             acceleration_type="radial",
             mask_types=["radial", "spiral"],
             mask_combination_mode="random",
         )
         assert schema.base_acceleration == 2.0
         assert schema.max_acceleration == 4.0
-        assert schema.acceleration_schedule == AccelerationSchedule.EXPONENTIAL
+        assert schema.schedule_type == AccelerationSchedule.EXPONENTIAL
         assert schema.acceleration_type == "radial"
         assert schema.mask_types == ["radial", "spiral"]
         assert schema.mask_combination_mode == "random"

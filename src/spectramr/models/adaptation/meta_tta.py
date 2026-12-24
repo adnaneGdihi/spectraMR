@@ -53,12 +53,6 @@ class MetaOptimizer(nn.Module):
         hidden_dim: int = 20,
         num_layers: int = 2,
     ) -> None:
-        """__init__.
-
-        Args:
-            hidden_dim (int): Description.
-            num_layers (int): Description.
-        """
         super().__init__()
         self.hidden_dim = hidden_dim
 
@@ -91,22 +85,7 @@ class MetaOptimizer(nn.Module):
             hidden: LSTM hidden state
 
         Returns:
-            (updates, new_hidden)
-
-        forward method for MetaOptimizer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            grads (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            params (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            hidden (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            (updates, new_hidden)"""
         # Prepare input: (1, num_params, 2)
         x = torch.stack([grads, params], dim=-1).unsqueeze(0)
 
@@ -137,13 +116,6 @@ class MetaTTA(nn.Module):
         meta_hidden_dim: int = 20,
         adapt_layers: list[str] | None = None,
     ) -> None:
-        """__init__.
-
-        Args:
-            base_model (nn.Module | None): Description.
-            meta_hidden_dim (int): Description.
-            adapt_layers (list[str] | None): Description.
-        """
         super().__init__()
         if base_model is None:
             # Create a simple default model for validation/instantiation
@@ -235,20 +207,7 @@ class MetaTTA(nn.Module):
         return losses
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass through adapted model.
-
-        forward method for MetaTTA.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass through adapted model."""
         return self.base_model(x)
 
 

@@ -32,18 +32,6 @@ class _TaskHead(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward method for _TaskHead.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.head(x)
 
 
@@ -55,16 +43,14 @@ class UniversalMultitaskGenerator(IGenerator, nn.Module):
         self,
         in_channels: int = 2,
         out_channels: int = 2,
-        **kwargs: Any,
+        backbone_dim: int = 128,
+        num_layers: int = 12,
+        shared_blocks: int = 8,
+        num_task_heads: int = 8,
     ) -> None:
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
-
-        backbone_dim: int = kwargs.get("backbone_dim", 128)
-        num_layers: int = kwargs.get("num_layers", 12)
-        shared_blocks: int = kwargs.get("shared_blocks", 8)
-        num_task_heads: int = kwargs.get("num_task_heads", 8)
 
         # Shared backbone
         self.intro = nn.Conv2d(in_channels, backbone_dim, 3, padding=1)
@@ -92,18 +78,6 @@ class UniversalMultitaskGenerator(IGenerator, nn.Module):
         return "universal_multitask"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for UniversalMultitaskGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         shared_feat = self.shared(self.intro(x))
         # Weighted average of all task heads
         weights = torch.softmax(self.task_weights, dim=0)
@@ -149,7 +123,10 @@ class UniversalMultitaskDualContrastGenerator(UniversalMultitaskGenerator):
         self,
         in_channels: int = 4,
         out_channels: int = 4,
-        **kwargs: Any,
+        backbone_dim: int = 128,
+        num_layers: int = 12,
+        shared_blocks: int = 8,
+        num_task_heads: int = 8,
     ) -> None:
         if in_channels % 2 != 0:
             raise ValueError(
@@ -168,7 +145,14 @@ class UniversalMultitaskDualContrastGenerator(UniversalMultitaskGenerator):
                 f"out_channels ({out_channels}) must match — both contrasts "
                 f"are reconstructed end-to-end."
             )
-        super().__init__(in_channels=in_channels, out_channels=out_channels, **kwargs)
+        super().__init__(
+            in_channels=in_channels,
+            out_channels=out_channels,
+            backbone_dim=backbone_dim,
+            num_layers=num_layers,
+            shared_blocks=shared_blocks,
+            num_task_heads=num_task_heads,
+        )
         self._channels_per_contrast = in_channels // 2
 
     @property

@@ -286,7 +286,7 @@ class TJLMRFEstimator(nn.Module):
         self,
         in_channels: int = 1,
         out_channels: int = 1,
-        time_dim: int = 1,
+        time_embedding_dim: int = 1,
         coil_dim: int = 1,
         hash_dim: int = 8,
         value_dim: int = 16,
@@ -295,7 +295,7 @@ class TJLMRFEstimator(nn.Module):
         self.in_channels = in_channels
         self.out_channels = out_channels
         self.attn = TJLHashAttention(
-            time_dim=time_dim,
+            time_dim=time_embedding_dim,
             coil_dim=coil_dim,
             hash_dim=hash_dim,
             value_dim=value_dim,

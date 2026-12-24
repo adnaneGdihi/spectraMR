@@ -26,7 +26,6 @@ from dataclasses import dataclass
 
 import numpy as np
 from numpy.typing import NDArray
-from scipy.stats import kendalltau as _scipy_kendalltau  # type: ignore[import-untyped]
 
 _F = NDArray[np.float64]
 
@@ -62,7 +61,10 @@ class RecalibrationResult:
 
 def kendall_tau(x: _F, y: _F) -> float:
     """Kendall's τ rank correlation (nan → 0 for degenerate/constant inputs)."""
-    tau, _ = _scipy_kendalltau(np.asarray(x, float), np.asarray(y, float))
+    # Imported here: scipy.stats costs about a second in every process that loads the metrics.
+    from scipy.stats import kendalltau  # type: ignore[import-untyped]
+
+    tau, _ = kendalltau(np.asarray(x, float), np.asarray(y, float))
     return 0.0 if np.isnan(tau) else float(tau)  # nan (constant input) → 0
 
 

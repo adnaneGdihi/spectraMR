@@ -10,6 +10,8 @@ from typing import Any
 
 import torch
 
+from spectramr.config.schemas.enums import LifecycleStage
+from spectramr.config.schemas.training.disentangled_vae import DisentangledVAEConfig
 from spectramr.core.module_utils import unwrap_model
 from spectramr.data.batch_types import read_batch_field
 from spectramr.infrastructure.distributed.owned_modules import OWNED_CALL
@@ -25,6 +27,14 @@ from spectramr.infrastructure.training.strategies.disentangled_vae_physics impor
     PhysicsAxis,
     resolve_physics_axis,
 )
+from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
+    validation_prepared_input,
+)
+from spectramr.infrastructure.training.strategies.validation_windowing import (
+    chunk_size_of,
+    chunked_forward,
+)
+from spectramr.models.capabilities import StrategyCapabilities
 from spectramr.models.losses.computers import UnifiedReconstructionLossComputer
 from spectramr.models.losses.registry import create_loss
 
@@ -160,13 +170,25 @@ class DisentangledVAETrainingStrategy(BaseTrainingStrategy):
         - Achituve et al. (2021): Disentangling By Factorising
     """
 
-    # parallel_compat: Every training step calls generator.encode_content / decode, outside the
+    capabilities = StrategyCapabilities(paradigm="vae", lifecycle_stage=LifecycleStage.OBJECTIVE)
+
+    @classmethod
+    def resolve_inference_family(cls, config: object) -> str | None:
+        """``training.disentangled_vae.inference_family`` when declared, else by generator name."""
+        block = getattr(config.training, "disentangled_vae", None)
+        declared = getattr(block, "inference_family", None)
+        if declared is not None:
+            return declared
+        model_type = str(config.model.model_type or "").lower()
+        return "disentangled" if "disentangled" in model_type else "vae"
+
+    # parallel_compat: Every training step calls generator.decode, outside the
     # wrapped forward, which the call declaration refuses under ddp.
     parallel_compat = frozenset({"replicated"})
 
     @classmethod
     def owned_module_declarations(cls, config: Any) -> tuple[tuple[str, str], ...]:
-        own = (("generator.encode_content", OWNED_CALL),)
+        own = (("generator.decode", OWNED_CALL),)
         return (*super().owned_module_declarations(config), *own)
 
     def __init__(
@@ -174,24 +196,28 @@ class DisentangledVAETrainingStrategy(BaseTrainingStrategy):
         env: TrainingEnvironment | None = None,
         **kwargs: object,
     ) -> None:
-        """__init__.
-
-        Args:
-            env (Optional[TrainingEnvironment]): Description.
-        """
         super().__init__(env=env, **kwargs)
         # No second ``self._setup_strategy_specific_components()``: the base __init__
         # already runs it, and it is not idempotent once it adds optimizer param groups.
 
     def _setup_strategy_specific_components(self) -> None:
         """Initialize strategy-specific components."""
-        self._verify_strategy_config(expected_modes=("disentangled_vae",))
+        self._verify_strategy_config()
         self._log_config_features(self.logging_service)
         self._physics = resolve_physics_axis(self.config)
+        block = getattr(self.config.training, "disentangled_vae", None) or DisentangledVAEConfig()
+        self._term_weights = {
+            "w_translation": block.w_translation,
+            "w_anatomy": block.w_anatomy,
+            "w_perceptual": block.w_perceptual,
+        }
         logger.info(
-            "[DisentangledVAE] training.disentangled_vae.physics_source=%s contrasts=%s",
+            "[DisentangledVAE] training.disentangled_vae.physics_source=%s contrasts=%s weights=%s "
+            "anatomy_reduction=%s",
             self._physics.source,
             self._physics.contrasts,
+            self._term_weights,
+            block.anatomy_reduction,
         )
 
         # SSOT: Use loss computer for reconstruction losses
@@ -199,7 +225,7 @@ class DisentangledVAETrainingStrategy(BaseTrainingStrategy):
             config=self.config, device=self.device
         )
         # Paradigm-specific: anatomy consistency (latent-space MSE)
-        self._anatomy_criterion = create_loss("mse")
+        self._anatomy_criterion = create_loss("l2", reduction=block.anatomy_reduction)
 
     def _compute_losses_impl(
         self,
@@ -239,12 +265,8 @@ class DisentangledVAETrainingStrategy(BaseTrainingStrategy):
         # We assume generator handles (image, physics_vector) signature
         # If generator is wrapped (e.g. Compiled), ensure it supports kwargs or args
 
-        # API contract: this strategy requires the generator to return the
-        # disentangled-VAE 3-tuple ``(output, mu, logvar)`` AND expose
-        # ``encode_content`` / ``decode``.  Catch the mismatch loudly at
-        # the first forward (CLAUDE.md #9) instead of letting the
-        # 4-tuple-returning ``sparse_vae`` silently crash with
-        # ``too many values to unpack (expected 3)``.
+        # API contract: ``forward(..., return_content=True)`` returns ``(output, mu, logvar,
+        # content)``, and ``encode_content`` / ``decode`` exist. Refuse any other generator here.
         gen = self.env.generator
         _unwrapped = unwrap_model(gen)
         if not hasattr(_unwrapped, "encode_content") or not hasattr(_unwrapped, "decode"):
@@ -257,18 +279,13 @@ class DisentangledVAETrainingStrategy(BaseTrainingStrategy):
             )
 
         # A. Auto-Encoding (Self-Reconstruction)
-        # Note: BaseStrategy calls generator(input), but here we need 2 args.
-        # We call state.generator directly.
-        recon_64, mu_64, logvar_64 = self.env.generator(img_64, phys_64)
-        recon_hf, mu_hf, logvar_hf = self.env.generator(img_hf, phys_hf)
+        # The content codes come back with the reconstructions they were decoded into.
+        recon_64, mu_64, logvar_64, z_anatomy_64 = gen(img_64, phys_64, return_content=True)
+        recon_hf, mu_hf, logvar_hf, z_anatomy_hf = gen(img_hf, phys_hf, return_content=True)
 
         # B. Cross-Domain Translation (The Disentanglement Test)
-        # Encode 64mT anatomy, decode with 3T physics -> Should look like 3T
-        model = self.inner_for_call(self.env.generator, "generator.encode_content")
-
-        # [FIX] Use encode_content to get the 4D anatomy code, not the 2D style code (mu_64)
-        z_anatomy_64 = model.encode_content(img_64)
-        z_anatomy_hf = model.encode_content(img_hf)
+        # Decode the 64mT anatomy with 3T physics -> Should look like 3T
+        model = self.inner_for_call(gen, "generator.decode")
         synth_hf = model.decode(z_anatomy_64, phys_hf)
         if any(isinstance(out, dict) for out in (recon_64, recon_hf, synth_hf)):
             raise TypeError(_TISSUE_OUTPUT_MESSAGE)
@@ -305,25 +322,24 @@ class DisentangledVAETrainingStrategy(BaseTrainingStrategy):
         losses["l1_self"] = loss_recon_self
 
         # B. Cross-Domain Loss — SSOT via loss_computer
+        # ``w_perceptual`` owns this term's perceptual weight; the computer must not add it too.
+        translation_losses = dict(env_losses)
+        perceptual_loss_fn = translation_losses.pop("perceptual", None)
         trans_output = self.loss_computer.compute(
             pred=synth_hf,
             target=img_hf,
             epoch=epoch,
             iteration=iteration,
-            losses_dict=env_losses,
+            losses_dict=translation_losses,
         )
         loss_translation = trans_output.total
 
         # Perceptual Loss (if available in context)
-        perceptual_loss_fn = (self.env.losses if self.env else {}).get("perceptual")
         if perceptual_loss_fn:
-            try:
-                p_loss = perceptual_loss_fn(synth_hf, img_hf)
-                if isinstance(p_loss, torch.Tensor):
-                    p_loss = p_loss.mean()
-                loss_translation = loss_translation + 0.1 * p_loss
-            except Exception as _exc:
-                logger.debug("Suppressed exception: %s", _exc)
+            p_loss = perceptual_loss_fn(synth_hf, img_hf)
+            if isinstance(p_loss, torch.Tensor):
+                p_loss = p_loss.mean()
+            loss_translation = loss_translation + self._term_weights["w_perceptual"] * p_loss
         losses["l_trans"] = loss_translation
 
         # C. Anatomy Consistency Loss (paradigm-specific latent-space metric)
@@ -335,11 +351,12 @@ class DisentangledVAETrainingStrategy(BaseTrainingStrategy):
         losses["kl"] = loss_kl
 
         # Total Loss
-        # Weights (Legacy hardcoded weights from original strategy)
-        w_trans = 10.0
-        w_anat = 5.0
-
-        total_loss = loss_recon_self + w_trans * loss_translation + w_anat * loss_anatomy + loss_kl
+        total_loss = (
+            loss_recon_self
+            + self._term_weights["w_translation"] * loss_translation
+            + self._term_weights["w_anatomy"] * loss_anatomy
+            + loss_kl
+        )
 
         losses["g_total_loss"] = total_loss
 
@@ -365,11 +382,7 @@ class DisentangledVAETrainingStrategy(BaseTrainingStrategy):
     def _kl_term(self, mu: torch.Tensor, logvar: torch.Tensor, epoch: int) -> torch.Tensor:
         """Weighted KL of one ``(mu, logvar)`` pair, divided by the batch size."""
         kl_raw = -0.5 * torch.sum(1 + logvar - mu.pow(2) - logvar.exp())
-        lambda_kl = self._get_loss_weight("kl_divergence", epoch)
-        if lambda_kl == 1.0 and hasattr(self.config.training, "kl_anneal_end"):
-            lambda_kl = self.config.training.kl_anneal_end
-        elif lambda_kl == 1.0:
-            lambda_kl = 0.0001
+        lambda_kl = self._live_loss_weight("kl")
         # A deterministic style code (use_vae false) has no posterior; its "KL" is an L2 on mu.
         if lambda_kl > 0 and not getattr(unwrap_model(self.env.generator), "use_vae", True):
             raise ValueError(
@@ -451,17 +464,21 @@ class DisentangledVAETrainingStrategy(BaseTrainingStrategy):
         if input_batch is None or target_batch is None:
             return {}
 
-        img_64 = input_batch.to(self.device, non_blocking=True)
+        img_64 = validation_prepared_input(self, input_batch.to(self.device, non_blocking=True))
         img_hf = target_batch.to(self.device, non_blocking=True)
         B = img_64.shape[0]
         model = self.env.generator
         model.eval()
 
+        # Whole slices would run the encoder at full batch: chunk them (the decoder stays whole,
+        # since its output may be a dict that the chunk reassembly would silently reduce).
+        chunk = chunk_size_of(self.config)
         if not self._physics.has_physics:
-            fake_hf, _, _ = model(img_64)
+            out = chunked_forward(model, img_64, {}, chunk)
+            fake_hf = out[0] if isinstance(out, tuple) else out
         else:
             phys_64, phys_hf = self._physics.vectors(batch, B, self.device)
-            z_anatomy = model.encode_content(img_64)
+            z_anatomy = chunked_forward(model.encode_content, img_64, {}, chunk)
             fake_hf = model.decode(z_anatomy, phys_hf)
             if self._field_readings is not None and not isinstance(fake_hf, dict):
                 kept_64 = model.decode(z_anatomy, phys_64)

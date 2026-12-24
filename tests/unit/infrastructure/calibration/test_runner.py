@@ -222,3 +222,52 @@ def test_a_model_without_geometry_planes_is_called_bare() -> None:
         model=_Bare(), calibrator=ConformalCalibrator(alpha=0.5), device="cpu"
     ).run(_make_loader(n_batches=1))
     assert seen == [{}]
+
+
+def test_predict_pair_owns_the_forward() -> None:
+    """B7-2: a supplied ``predict_pair`` replaces the runner's own model call."""
+    calls: list[int] = []
+
+    def predict_pair(batch):
+        calls.append(1)
+        return batch["x"] + 1.0, batch["y"]
+
+    runner = ConformalCalibrationRunner(
+        model=_IdentityModel(),
+        calibrator=ConformalCalibrator(alpha=0.1),
+        predict_pair=predict_pair,
+    )
+    report = runner.run([{"x": torch.zeros(2, 4), "y": torch.zeros(2, 4)}] * 2)
+    assert len(calls) == 2
+    assert report.quantile == pytest.approx(1.0)
+
+
+def test_a_batch_that_yields_no_pair_raises_before_fit() -> None:
+    runner = ConformalCalibrationRunner(
+        model=_IdentityModel(),
+        calibrator=ConformalCalibrator(alpha=0.1),
+        predict_pair=lambda batch: (None, None),
+    )
+    with pytest.raises(ValueError, match=r"no \(prediction, target\) pair"):
+        runner.run(_make_loader())
+
+
+def _image_loader(n_batches: int = 3) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    g = torch.Generator().manual_seed(0)
+    return [
+        (torch.zeros(2, 1, 4, 4), torch.randn(2, 1, 4, 4, generator=g)) for _ in range(n_batches)
+    ]
+
+
+def test_maps_are_returned_only_when_asked_and_need_a_test_loader() -> None:
+    cal = ConformalCalibrator(alpha=0.1)
+    plain = ConformalCalibrationRunner(_IdentityModel(), cal).run(_image_loader(), _image_loader())
+    assert plain.maps is None
+    runner = ConformalCalibrationRunner(_IdentityModel(), ConformalCalibrator(alpha=0.1), maps=True)
+    report = runner.run(_image_loader(), _image_loader())
+    assert report.maps.coverage.shape == (4, 4) and report.maps.width_is_constant_by_construction
+    assert float(report.maps.width.unique().numel()) == 1.0
+    with pytest.raises(ValueError, match="needs a test loader"):
+        ConformalCalibrationRunner(_IdentityModel(), ConformalCalibrator(alpha=0.1), maps=True).run(
+            _image_loader()
+        )

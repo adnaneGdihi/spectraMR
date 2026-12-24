@@ -27,6 +27,11 @@ from spectramr.infrastructure.physics.degradations.geometry import (
     AcquisitionGeometry,
     AcquisitionMode,
 )
+from spectramr.infrastructure.physics.degradations.native_call import (
+    NativeDomain,
+    call_native,
+    native_axis,
+)
 from spectramr.infrastructure.physics.fft_ops import fftnc, ifftnc
 from spectramr.infrastructure.physics.wavelet_ops import OrthogonalWavelet2D, complex_soft_threshold
 
@@ -155,6 +160,7 @@ def cs_recon_volume(
     return cs_recon(x, theta, seed, (-3, -2, -1), **kwargs)
 
 
+@native_axis("cs_recon_artifacts", domain=NativeDomain.COMPLEX)
 def cs_recon_2d(x: Tensor, theta: float, seed: int = 0, **kwargs) -> Tensor:
-    """cs_recon_artifacts on a ``(B, C, H, W)`` slice (channels are separate images sharing one ky mask)."""
-    return cs_recon(x.unsqueeze(2), theta, seed, (-2, -1), **kwargs).squeeze(2)
+    """cs_recon_artifacts on a ``(B, C, H, W)`` slice, run by spectramr_io (one ky mask per call)."""
+    return call_native("cs_recon_artifacts", x, theta, seed, **kwargs)

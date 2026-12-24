@@ -20,8 +20,8 @@ import pytest
 import torch
 
 from spectramr.config.settings import TrainingSettings
+from spectramr.data.axis_exposure import resolve_axes_for
 from spectramr.data.batch_types import BatchAdapter
-from spectramr.data.datasets.axis_exposure import resolve_axes_for
 from spectramr.infrastructure.builders.context import BuilderContext
 from spectramr.infrastructure.training.builders.director import TrainingEnvironmentDirector
 from spectramr.infrastructure.training.strategies.phase_contrast_recon_strategy import (
@@ -29,6 +29,7 @@ from spectramr.infrastructure.training.strategies.phase_contrast_recon_strategy 
     velocity_error,
 )
 from spectramr.infrastructure.training.strategy_factory import TrainingStrategyFactory
+from tests.utils.container_device import container_device
 
 GRID_X = 8
 
@@ -49,12 +50,12 @@ def _settings(tmp_path, extra: str = "", image_weight: float = 1.0) -> TrainingS
           epochs: 1
           device: cpu
           output_dir: {tmp_path}/out
-        optimization: {{optimizer_type: adam, learning_rate: 0.001}}
+        optimization: {{optimizer: {{type: adam, learning_rate: 0.001}}}}
         losses:
           physics: {{lambda_phase_contrast_image_nmse: {image_weight}, lambda_phase_contrast_phasor: 1.0}}
         data:
           dataset_type: flow_synthetic
-          batch_size: 2
+          loader: {{batch_size: 2}}
           phase_contrast: {{enabled: true, venc: 1.5}}
           flow_synthetic:
             enabled: true
@@ -69,7 +70,7 @@ def _settings(tmp_path, extra: str = "", image_weight: float = 1.0) -> TrainingS
           enabled: true
           loader: {{batch_size: 2}}
         logging:
-          log_dir: {tmp_path}/logs
+          sinks: {{dir: {tmp_path}/logs}}
           tensorboard_enabled: false
         {extra}
         """)
@@ -78,9 +79,9 @@ def _settings(tmp_path, extra: str = "", image_weight: float = 1.0) -> TrainingS
 
 
 def _environment(settings: TrainingSettings):
-    env = TrainingEnvironmentDirector(BuilderContext(config=settings)).build_environment(
-        with_test_loader=False
-    )
+    with container_device():
+        director = TrainingEnvironmentDirector(BuilderContext(config=settings))
+    env = director.build_environment(with_test_loader=False)
     # The DI container is not bootstrapped here; no-op services stand in for it.
     strategy = TrainingStrategyFactory().create_strategy(
         env, logging_service=MagicMock(), metrics_service=MagicMock()
@@ -89,15 +90,16 @@ def _environment(settings: TrainingSettings):
 
 
 def test_one_training_step_and_one_validation_pass_run_end_to_end(tmp_path) -> None:
-    from spectramr.pipelines.train import _run_validation
+    from spectramr.pipelines.training.loop.device_feed import open_feed
+    from spectramr.pipelines.training.validation.run import _run_validation
 
     settings = _settings(tmp_path)
     env, strategy = _environment(settings)
     assert isinstance(strategy, PhaseContrastReconStrategy)
 
-    raw = next(iter(env.data_loaders["train"]))
-    # As the training loop does: adapt, then move to the environment's device.
-    batch = BatchAdapter.from_dict(raw, axes=resolve_axes_for(settings.data)).to(env.device)
+    # As the training loop does: the feed moves the batch, then the step adapts it.
+    raw = next(open_feed(env.data_loaders["train"], env.device, 0))
+    batch = BatchAdapter.from_dict(raw, axes=resolve_axes_for(settings.data))
     (step,) = strategy.train_step(batch, 0, iteration=0, batch_data=batch, scaler=None)
     loss = step["closure"]()
     assert torch.isfinite(loss)
@@ -188,3 +190,82 @@ def test_the_snapshot_decompresses_the_input_only_after_a_normalizing_loader(mar
     batch = SimpleNamespace(input=torch.rand(1, 2, 4, 4), **markers)
     strategy._snapshot(batch, volume, volume, step=0)
     assert seen["log_scaled_keys"]() == expected
+
+
+def _with_projection(settings: TrainingSettings) -> TrainingSettings:
+    from spectramr.config.schemas.validation import DivergenceProjectionConfigSchema
+
+    scoring = settings.validation.scoring.model_copy(
+        update={"divergence_projection": DivergenceProjectionConfigSchema(weight_mm2=100.0)}
+    )
+    validation = settings.validation.model_copy(update={"scoring": scoring})
+    return settings.model_copy(update={"validation": validation})
+
+
+def test_a_declared_divergence_projection_publishes_its_family_through_validation(tmp_path) -> None:
+    from spectramr.pipelines.training.validation.run import _run_validation
+
+    settings = _with_projection(_settings(tmp_path))
+    env, strategy = _environment(settings)
+    pipeline = SimpleNamespace(
+        config=settings,
+        device=env.device,
+        data_loaders=env.data_loaders,
+        models=env.models,
+        generator=env.generator,
+        ema=None,
+    )
+    metrics = _run_validation(pipeline, strategy, iteration=1, epoch=0, logging_service=None)
+    for name in ("divergence_normalised", "mass_conservation", "velocity_rmse_roi_volume"):
+        assert math.isfinite(metrics[f"val_{name}_div_projected"]), name
+    assert metrics["val_divergence_normalised_div_projected"] < metrics["val_divergence_normalised"]
+
+
+def test_setup_refuses_a_projection_on_a_scheme_without_three_directions(
+    tmp_path, monkeypatch
+) -> None:
+    # The phantom loader refuses other schemes itself; a future loader would not.
+    from spectramr.infrastructure.training.strategies import phase_contrast_recon_strategy as mod
+
+    monkeypatch.setattr(mod, "encoding_directions", lambda scheme: 1)
+    with pytest.raises(ValueError, match="all three velocity components"):
+        _environment(_with_projection(_settings(tmp_path)))
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        "{method: cg_sense}",
+        "{method: temporal_fft, solver_params: {lam: 0.01}}",
+        "{method: subspace_cg, solver_params: {mu: 0.01}, temporal_basis: {kind: fourier, components: 1}}",
+    ],
+)
+def test_a_solver_is_scored_by_the_pass_a_network_is_scored_by(tmp_path, method: str) -> None:
+    from spectramr.pipelines.training.validation.run import _run_validation
+
+    _settings(tmp_path)
+    cfg = tmp_path / "pc.yaml"
+    network = "model_type: flow_kt_unrolled\n  model_kwargs: {encodings: 4, cascades: 1, features: 8, layers: 2}"
+    text = cfg.read_text()
+    assert network in text
+    cfg.write_text(
+        text.replace(
+            network,
+            "model_type: classical_recon\n  in_channels: 4\n  out_channels: 2\n"
+            f"  model_kwargs: {method}",
+        )
+    )
+    settings = TrainingSettings.from_yaml(str(cfg))
+    env, strategy = _environment(settings)
+    pipeline = SimpleNamespace(
+        config=settings,
+        device=env.device,
+        data_loaders=env.data_loaders,
+        models=env.models,
+        generator=env.generator,
+        ema=None,
+    )
+    metrics = _run_validation(pipeline, strategy, iteration=1, epoch=0, logging_service=None)
+    assert metrics["val_image_nmse"] < metrics["val_zf_image_nmse"]
+    solved = sum(v for k, v in metrics.items() if k.startswith("val_solver_status_"))
+    assert solved > 0 and metrics["val_solver_status_nonfinite"] == 0

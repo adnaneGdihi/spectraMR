@@ -41,10 +41,6 @@ def register_aliases() -> None:
     if "continual_learning_unet" in MODEL_REGISTRY:
         MODEL_REGISTRY.setdefault("continual_learning", MODEL_REGISTRY["continual_learning_unet"])
 
-    # cycle_gan.py → "cyclegan_generator"
-    if "cyclegan_generator" in MODEL_REGISTRY:
-        MODEL_REGISTRY.setdefault("cycle_gan", MODEL_REGISTRY["cyclegan_generator"])
-
     # edsr_generator.py → "edsr"
     if "edsr" in MODEL_REGISTRY:
         MODEL_REGISTRY.setdefault("edsr_generator", MODEL_REGISTRY["edsr"])
@@ -149,23 +145,9 @@ def register_aliases() -> None:
 
     # --- Non-generator modules that need IGenerator wrappers -----------
 
-    # uncertainty_wrapper, pin_nerf, monai_swin_unetr, qmri_network, dvs, diffusion_recon,
+    # uncertainty_wrapper, monai_swin_unetr, qmri_network, dvs, diffusion_recon,
     # implicit_representation and latent_diffusion_hierarchical are NOT aliased here: each
     # has its own @register_model class, so a setdefault would never bind.
-
-    # `rl_scanner` is the YAML alias for `rl_mri` (ActiveScanner) — same
-    # active-acquisition family.
-    #
-    # NB: `rl_acquisition_agent` and `surgery_loop_agent` are NOT aliases
-    # for `rl_mri`. They are distinct classes that self-register via
-    # `@register_model` from `src/models/generators/` (relocated
-    # 2026-05-15 from `src/application/agents/` per D14 to close the
-    # last layer-direction violation). The previous
-    # `setdefault(..., rl_mri)` aliases silently remapped the missing
-    # agents to an unrelated `ActiveScanner` model — see
-    # `TODO/audit/02_application.md` F2 (CLAUDE.md pitfall #9).
-    if "rl_mri" in MODEL_REGISTRY:
-        MODEL_REGISTRY.setdefault("rl_scanner", MODEL_REGISTRY["rl_mri"])
 
     # physics_driven → pinn. UnrolledPhysicsNetwork is an unrolled network, not a PINN; the
     # name is kept because VALID_MODEL_TYPES and a campaign arm still use it.
@@ -200,6 +182,43 @@ def register_aliases() -> None:
         # registries now agree on `enhanced_unet` unconditionally.
         MODEL_REGISTRY["enhanced_unet"] = MODEL_REGISTRY["configurable_unet"]
 
+    # Names that resolve to the class ModelFactory builds, which used to bind them by hand in a
+    # second table. A name already bound to another class raises rather than being overwritten.
+    _built_class_aliases = {
+        "b0_mapping": "b0_estimator",
+        "disentangled_vae": "disentangled_mri",
+        "equivariant_unet": "equivariant_diffusion",
+        "fusion_unet": "multicontrast_fusion",
+        "gaussian_splatting": "medgs",
+        "kan": "kan_gan",
+        "laplace_diffusion": "laplace_diffusion_generator",
+        "mambareconstruction": "mamba_reconstruction",
+        "medical_dino": "medical_dino_encoder",
+        "motion_inr": "dual_motion_inr",
+        "multi_contrast_fusion": "multicontrast_fusion",
+        "patch_gan_discriminator": "patchgan_discriminator",
+        "patchgan": "patchgan_discriminator",
+        "physics_aware_gaussian_splatter": "medgs",
+        "physics_driven_network": "physics_driven",
+        "pin_nerf": "pinn_nerf",
+        "sparse_vae": "sparse_vae_generator",
+        "swin": "transformer_unet",
+        "vit_kan": "vit_kan_generator",
+        "vq_vae": "vqvae_generator",
+        "vqgan": "vqgan_generator",
+        "vqvae": "vqvae_generator",
+    }
+    for _alias, _canonical in _built_class_aliases.items():
+        if _canonical not in MODEL_REGISTRY:
+            continue
+        _bound = MODEL_REGISTRY.get(_alias)
+        if _bound is not None and _bound["class"] is not MODEL_REGISTRY[_canonical]["class"]:
+            raise ValueError(
+                f"Model '{_alias}' is bound to {_bound['class'].__qualname__}, but it names "
+                f"{MODEL_REGISTRY[_canonical]['class'].__qualname__} (via '{_canonical}')."
+            )
+        MODEL_REGISTRY[_alias] = MODEL_REGISTRY[_canonical]
+
     # -----------------------------------------------------------------
     # Wave-2 ledger restoration (2026-05-22) — re-add the 20 name-variant
     # aliases that were purged from VALID_MODEL_TYPES in commit d8ccb8452.
@@ -207,8 +226,8 @@ def register_aliases() -> None:
     # model; restoring the alias makes the advertised name resolve again
     # (closing the "audit-surface lie" without re-introducing a stub).
     # See TODO/deleted_model_types_reimplementation_plan.md Phase 1.
-    # `kan` and `trellis_structured_vae` are intentionally NOT restored
-    # (bare-ambiguous token / abstract base — see plan §1 footnotes).
+    # `trellis_structured_vae` is intentionally NOT restored (abstract base — see plan §1
+    # footnotes); `kan` is bound above, to the class the factory builds.
     # ALIAS_TABLE in tests/unit/models/test_registry_aliases.py mirrors
     # this block and regresses if an entry is dropped.
     # -----------------------------------------------------------------
@@ -228,8 +247,6 @@ def register_aliases() -> None:
         "trellis_mesh": "trellis_mesh_vae",
         "unrolled_list": "unrolled_reconstruction",
         "vit": "vision_transformer",
-        "vit_with_kan": "vit_kan",
-        "vq_vae": "vqvae",
         # DELETED 2026-08-12 (diffusion cleanup, phase 1.3):
         #   "conditional_diffusion_cfg": "conditional_diffusion",
         #   "multimodal_conditional_diffusion": "conditional_diffusion",

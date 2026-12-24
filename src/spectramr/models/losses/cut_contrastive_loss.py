@@ -70,7 +70,6 @@ class _PatchSampleMLP(nn.Module):
 
 @register_loss(
     name="cut_patch_nce",
-    aliases=["CUTLoss", "PatchNCELoss", "patch_nce"],
     domain="image",
 )
 class CUTPatchNCELoss(nn.Module):

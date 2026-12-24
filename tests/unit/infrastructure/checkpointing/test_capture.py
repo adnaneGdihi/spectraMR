@@ -9,6 +9,7 @@ import pytest
 import torch
 from torch import nn
 
+from spectramr.core.seeding import SEED_RULE_VERSION
 from spectramr.infrastructure.checkpointing import capture as capture_mod
 from spectramr.infrastructure.checkpointing.capture import (
     collect_models,
@@ -186,6 +187,12 @@ class TestStrategyState:
         strategy = SimpleNamespace(strategy_state_dict=lambda: {"modules": {}, "params": {}})
         assert "strategy" not in _capture(make_pipeline(), strategy=strategy)
 
+    @pytest.mark.parametrize("mask", [torch.eye(8).bool(), torch.zeros(1)])
+    def test_a_tensor_entry_counts_as_state_whatever_its_values(self, mask) -> None:
+        strategy = SimpleNamespace(strategy_state_dict=lambda: {"modules": {}, "mask": mask})
+        state = _capture(make_pipeline(), strategy=strategy)
+        assert torch.equal(state["strategy"]["mask"], mask)
+
 
 class TestEmaCounter:
     def test_split_without_a_counter_raises(self) -> None:
@@ -200,3 +207,48 @@ class TestEmaCounter:
         shadow = {"weight": torch.ones(1), ModelEma._NUM_UPDATES_KEY: torch.tensor(3)}
         assert split_ema(shadow)["num_updates"] == 3
         assert ModelEma._NUM_UPDATES_KEY in shadow
+
+
+def test_meta_carries_the_seed_record_of_the_installed_plan() -> None:
+    state = _capture(make_pipeline())
+    assert state["meta"]["seeds"]["master"] == 42
+    assert state["meta"]["seeds"]["rule_version"] == SEED_RULE_VERSION
+
+
+class TestStrategyOps:
+    """SPEC-LIFECYCLE-001 X3 / 6d.2: a strategy writes ``ops`` only through ``checkpoint_ops_state``."""
+
+    @staticmethod
+    def _strategy(ops: dict, writes: tuple[str, ...]) -> SimpleNamespace:
+        from spectramr.models.capabilities import StrategyCapabilities
+
+        return SimpleNamespace(
+            checkpoint_ops_state=lambda: ops, capabilities=StrategyCapabilities(writes_ops=writes)
+        )
+
+    @staticmethod
+    def _manifest() -> dict:
+        from tests.fixtures.manifest_stub import stub_manifest
+
+        return {**stub_manifest(), "lifecycle": {"stage": "compress", "parents": [], "history": ["a"]}}
+
+    def test_a_declared_key_lands_in_ops_and_in_the_manifest_history(self) -> None:
+        strategy = self._strategy({"compress_qat": {"scale": torch.ones(2)}}, ("compress_qat",))
+        state = _capture(make_pipeline(), strategy=strategy, manifest=self._manifest())
+        assert list(state["ops"]) == ["compress_qat"]
+        assert state["meta"]["manifest"]["lifecycle"]["history"] == ["a", "compress_qat"]
+        validate(state, source="t")
+
+    def test_an_undeclared_key_raises_and_nothing_is_written(self) -> None:
+        strategy = self._strategy({"other": {"x": torch.ones(1)}}, ("compress_qat",))
+        with pytest.raises(ValueError, match="writes_ops"):
+            _capture(make_pipeline(), strategy=strategy, manifest=self._manifest())
+
+    def test_a_strategy_that_writes_nothing_leaves_no_ops_part(self) -> None:
+        state = _capture(make_pipeline(), strategy=self._strategy({}, ()))
+        assert "ops" not in state
+
+    def test_the_base_strategy_default_writes_nothing(self) -> None:
+        from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+
+        assert BaseTrainingStrategy.checkpoint_ops_state(object()) == {}

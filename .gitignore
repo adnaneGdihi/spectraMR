@@ -52,12 +52,16 @@ wheels/
 share/python-wheels/
 *.egg-info/
 database/
-# Claude Code agent config. The tracked halves are the rule set and the skills;
+# Claude Code agent config. The tracked parts are the rule set, the skills and the agents;
 # everything else under .claude/ is per-machine state. Without the negations
 # `git add` drops a new rule file silently -- see .claude/rules/README.md.
 .claude/*
 !.claude/rules/
 !.claude/skills/
+!.claude/agents/
+# The hooks travel with their config (settings.json is re-included after `*.json`
+# below): a settings.json naming a missing hook script blocks every tool call.
+!.claude/hooks/
 .installed.cfg
 *.egg
 MANIFEST
@@ -231,6 +235,9 @@ reports/
 data_synthetic/
 model_*/
 output_*/
+# Bend law sets, not a run's output.
+!verification/bend/dispatch/output_domain/
+!verification/bend/construct/model_kwarg_acceptance/
 results/
 model_save/
 log.*
@@ -388,23 +395,37 @@ docs/_autoapi/
 !tests/architecture/_known_violations.json
 !tests/contracts/_known_unbuildable.json
 !tests/contracts/_known_unregistered_advertised.json
+!tests/contracts/torchio_api/torchio_api_manifest.json
+!tests/contracts/loader_knobs/knob_inventory.json
+!tests/contracts/loader_knobs/_known_unread.json
 !tests/convergence/bounds.json
 !tests/determinism/_reference_hashes.json
 !tests/unit/_known_sim2rank_docstring_counts.json
+# The frozen retired-spelling table: run records are translated from it after the
+# live alias tables it was built from are deleted.
+!scripts/migrations/one_name_translation.json
+# Generated model_type name manifest read at config load (gated by test_name_manifest.py).
+!src/spectramr/models/model_names.json
 
-# Same rule, for the blanket `*.pt` above. This golden is TRACKED here only
-# because it was force-added, which works in a checkout that already has it and
-# fails in every fresh one: `git add -A` silently skips it, so a new clone's
-# first commit omits the fixture while any export manifest still lists it. The
-# seven negations above exist for that reason; this file was the one left out.
-!tests/unit/data/builders/_coil_processing_parity_golden.pt
+# A force-added file stays tracked here but is skipped by `git add -A` in a fresh
+# repository, so every shipped file a blanket rule matches needs its negation.
 !tests/fixtures/degradation_golden_2d.json
+!tests/architecture/baselines/constructor_owners.json
+!tests/verification/bend/coverage_baseline.json
+!tests/architecture/_data_io_funnel_baseline.json
+!tests/architecture/_data_write_funnel_baseline.json
+!tests/contracts/torchio_api/torchio_output_goldens.json
+!tests/unit/data/plane/volume_batteries.json
 
 # Pre-1.0 checkpoint fixtures the converter's tests read (binary by design).
 !tests/fixtures/checkpoints_pre_v1/**/*.pt
 !tests/fixtures/checkpoints_pre_v1/**/*.pth
 !tests/fixtures/checkpoints_pre_v1/**/*.safetensors
 !tests/fixtures/checkpoints_pre_v1/**/*.json
+
+# Schema-1 checkpoint fixtures the v2 converter's tests read (real files written by wave5/wave6 code).
+!tests/fixtures/checkpoints_v1/**/*.safetensors
+!tests/fixtures/checkpoints_v1/**/*.json
 
 # WS-4 physics audit ledger artifacts (version-controlled despite blanket *.json)
 !docs/audits/ws4_physics_applied_fixes.json
@@ -476,3 +497,5 @@ docs/lean/MRIxFields/.lake
 # Host-local bench and run output (reusable probes live in tools/, producers in scripts/).
 /scratch/
 /runs/
+# Project hook config; must follow the blanket `*.json` rule to take effect.
+!.claude/settings.json

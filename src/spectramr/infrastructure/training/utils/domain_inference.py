@@ -20,6 +20,9 @@ from __future__ import annotations
 import logging
 from typing import Any, Literal, NamedTuple
 
+from spectramr.config.schemas.enums import OutputDomain
+from spectramr.domain.exceptions import ConfigurationError
+
 logger = logging.getLogger(__name__)
 
 # Models whose forward() output is in k-space domain.
@@ -93,6 +96,8 @@ KNOWN_IMAGE_OUTPUT_MODELS: frozenset[str] = frozenset(
         "siren",
         "dynamic_mr_nerf",
         "standard_unet",
+        # The class standard_unet builds; its own name, so a renamed arm keeps its verdict.
+        "configurable_unet",
         "swin_unet",
         "vision_mamba",
         # VF marker backbones. The VF / motion-meta / distillation strategies
@@ -104,7 +109,7 @@ KNOWN_IMAGE_OUTPUT_MODELS: frozenset[str] = frozenset(
         # previously listed in KNOWN_KSPACE_OUTPUT_MODELS, which forced a
         # spurious IFFT on the already-image prediction → DC-blob fakes across
         # 10 of 12 "PASS" VF arms (smoke audit 2026-06-03). The tuple
-        # output_domain makes P2 abstain, so this P3 entry is the SSOT for
+        # output_domain makes P2 abstain, so this P4 entry is the SSOT for
         # their default domain; an arm that genuinely emits k-space must set
         # ``model.target_domain: kspace`` (P1 overrides this set).
         "cross_attention_oracle_unet",
@@ -118,7 +123,7 @@ KNOWN_IMAGE_OUTPUT_MODELS: frozenset[str] = frozenset(
         # viz IFFT on the already-image prediction → DC-blob fakes. The decorators
         # stay UNANNOTATED by design (they consume the strategy's *synthesised*
         # stack, not the raw dataset domain — see the bssfp_b0_regressor
-        # @register_model note), so this P3 entry is the SSOT for their default
+        # @register_model note), so this P4 entry is the SSOT for their default
         # domain; an arm that genuinely emits k-space sets ``model.target_domain:
         # kspace`` (P1 overrides this set).
         "reciprocity_divisor",
@@ -146,14 +151,22 @@ KNOWN_IMAGE_OUTPUT_MODELS: frozenset[str] = frozenset(
 )
 
 
-#: Coil-processing modes that emit IMAGE-domain tensors regardless of the declared
-#: ``dataset_type``: both apply an IFFT inside the dataset's TorchIO pipeline.
-#: Listed exhaustively so adding a mode is a deliberate decision, not a fall-through.
-# Re-exported from the data layer, which owns what a dataset produces. Two
-# hand-maintained copies of "which modes emit images" is how the audit and the
-# runtime start disagreeing about the same arm (#1010).
-from spectramr.data.datasets.axis_exposure import (  # noqa: E402
+from spectramr.data.dataset_type_domains import (  # noqa: E402
+    DATASET_TYPE_SIGNAL_DOMAINS,
+    resolve_signal_domains_for,
+)
+from spectramr.data.plane_spec.coil_plan import coil_mode_of  # noqa: E402
+from spectramr.data.signal_domain import (  # noqa: E402
     IMAGE_DOMAIN_COIL_MODES,
+    is_kspace_dataset_type,
+)
+
+#: Dataset types whose loader never materialises k-space, whatever the k-space
+#: normalisation flag says: the data layer's image-only rows, plus the two in-memory
+#: generators, which are not MR signals and so have no row there.
+IMAGE_DATASET_TYPES: frozenset[str] = frozenset(
+    {t for t, domains in DATASET_TYPE_SIGNAL_DOMAINS.items() if "kspace" not in domains}
+    | {"synthetic", "pde_synthetic"}
 )
 
 
@@ -217,7 +230,7 @@ def _get_declared_path(obj: Any, path: str) -> Any:
     return _get_attr_safe(owner, leaf)
 
 
-def _registry_output_domain(model_type: str) -> str | None:
+def registered_output_domain(model_type: str) -> str | None:
     """Look up ``output_domain`` capability from ``@register_model`` metadata.
 
     The ``@register_model`` decorator stores per-model capability flags on
@@ -231,11 +244,19 @@ def _registry_output_domain(model_type: str) -> str | None:
     declared output domain. Returns ``"image"``/``"kspace"`` otherwise.
     Tuple-valued declarations (multi-domain models) currently return
     ``None`` — those need explicit ``model.target_domain`` in the YAML.
+
+    Raises:
+        ImportError: when the model registry cannot be imported. Answering
+            ``None`` would hand the decision to the legacy tables in silence.
     """
     try:
         from spectramr.models.registry import MODEL_REGISTRY
-    except Exception:  # pragma: no cover - registry import should never fail
-        return None
+    except ImportError as exc:
+        raise ImportError(
+            "registered_output_domain: cannot import MODEL_REGISTRY from "
+            f"spectramr.models.registry ({exc}); the output domain cannot be read "
+            "from the model's registration."
+        ) from exc
     entry = MODEL_REGISTRY.get(model_type)
     if entry is None:
         return None
@@ -262,12 +283,12 @@ class OutputDomainDecision(NamedTuple):
 
     @property
     def declared(self) -> bool:
-        """Whether a declaration (tiers 1-3) decided, rather than a table or a heuristic."""
+        """Whether a declaration (tiers 1-2) decided, rather than a table or a heuristic."""
         return self.tier <= _LAST_DECLARED_TIER
 
 
-#: Tiers 1-3 are statements the model or the arm makes about itself; 4-7 are guesses.
-_LAST_DECLARED_TIER = 3
+#: Tiers 1-2 are statements the model makes about itself; 4-7 are guesses. Tier 3 is retired.
+_LAST_DECLARED_TIER = 2
 
 
 def infer_output_domain(
@@ -288,14 +309,15 @@ def resolve_output_domain(config: Any) -> OutputDomainDecision:
     Priority cascade — **declarations first, then tables, then heuristics**:
         1. config.model.target_domain (explicit YAML declaration)
         2. ``@register_model`` ``output_domain`` capability (decorator metadata SSOT)
-        3. config.data.domain.output (data pipeline declaration)
+        3. (retired: ``data.domain.output`` is the loader's output, which
+           :func:`loader_serves_kspace` reads, not the generator's)
         4. Hardcoded model-type sets (KNOWN_KSPACE_/_IMAGE_OUTPUT_MODELS — legacy)
         5. Heuristic from physics config (enable_kspace_recon)
         6. Heuristic from data config (dataset_type == "kspace" OR normalize_kspace)
         7. Default: "image" (safest fallback — prevents IFFT on image data)
 
-    3 and 4 were the other way round until #986. Measured over all 725 loadable
-    arms in ``experiments/``, the swap changes **0** verdicts.
+    Tier 3 decided 0 of 1228 ``experiments/inprogress`` arms when it was removed;
+    the numbering is kept so a logged tier means the same thing across runs.
 
     .. warning::
 
@@ -312,15 +334,26 @@ def resolve_output_domain(config: Any) -> OutputDomainDecision:
 
     Returns:
         The domain and the 1-based cascade tier that produced it.
+
+    Raises:
+        ConfigurationError: ``model.target_domain`` is declared but names neither domain.
+        ImportError: the model registry cannot be imported to read tier 2.
     """
     model_cfg = _get_attr_safe(config, "model")
     data_cfg = _get_attr_safe(config, "data")
     physics_cfg = _get_attr_safe(config, "physics")
 
     # ── Priority 1: Explicit target_domain declaration in YAML ──
+    # A declared value outside the two domains refuses rather than falling to the tiers
+    # below (non-negotiable 3); a non-string is a test double, not a declaration.
     target_domain = _get_attr_safe(model_cfg, "target_domain")
-    if target_domain is not None and str(target_domain).lower() in ("image", "kspace"):
-        result = str(target_domain).lower()
+    if isinstance(target_domain, str):
+        result = target_domain.lower()
+        if result not in ("image", "kspace"):
+            raise ConfigurationError(
+                f"model.target_domain={target_domain!r} is not an output domain; "
+                "declare 'image' or 'kspace', or drop the key."
+            )
         logger.debug("[DomainInference] P1 explicit target_domain='%s'", result)
         return OutputDomainDecision(result, 1)  # type: ignore[arg-type]
 
@@ -328,7 +361,7 @@ def resolve_output_domain(config: Any) -> OutputDomainDecision:
     model_type = _get_attr_safe(model_cfg, "model_type", "")
     model_type_lower = str(model_type).lower() if model_type else ""
     if model_type_lower:
-        registry_domain = _registry_output_domain(model_type_lower)
+        registry_domain = registered_output_domain(model_type_lower)
         if registry_domain is not None:
             logger.debug(
                 "[DomainInference] P2 model_type='%s' → %s (capability metadata)",
@@ -336,29 +369,6 @@ def resolve_output_domain(config: Any) -> OutputDomainDecision:
                 registry_domain,
             )
             return OutputDomainDecision(registry_domain, 2)  # type: ignore[arg-type]
-
-    # ── Priority 3: Data output_domain declaration ──
-    #
-    # This ran BELOW the hardcoded legacy sets until #986, which put a table of
-    # model names ahead of an explicit statement the arm makes about itself. A
-    # fallback that outranks a declaration is not a fallback. P1 and P2 are
-    # declarations *about the model*; this is a declaration *about the run*;
-    # the legacy sets below are neither, and are documented as covering
-    # unannotated models.
-    #
-    # Measured over all 725 loadable arms in ``experiments/`` at the time of
-    # the swap: **0 arms change verdict**, because no arm declares
-    # ``data.domain.output`` AND carries a model_type in a legacy set that
-    # disagrees. So this is a correctness ordering, not a migration -- it
-    # decides the next arm that declares both, not any arm that exists.
-    data_output_domain = _get_declared_path(data_cfg, "domain.output")
-    if data_output_domain is not None and str(data_output_domain).lower() in (
-        "image",
-        "kspace",
-    ):
-        result = str(data_output_domain).lower()
-        logger.debug("[DomainInference] P3 data.domain.output='%s'", result)
-        return OutputDomainDecision(result, 3)  # type: ignore[arg-type]
 
     # ── Priority 4: Hardcoded model-type sets (legacy fallback) ──
     #
@@ -401,7 +411,7 @@ def resolve_output_domain(config: Any) -> OutputDomainDecision:
     # If dataset is k-space, the model likely outputs k-space too.
     # NOTE: input_type="image" means real-stacked channels for Conv2d
     # compatibility, NOT that the output is image domain. Image-output
-    # models already short-circuit at P2/P3.
+    # models already short-circuit at P1/P2.
     #
     # Audit-2026-05-14 §1 round-6: ``coil_processing_mode`` overrides
     # the kspace-by-dataset_type heuristic. Modes ``rss_image`` and
@@ -412,9 +422,7 @@ def resolve_output_domain(config: Any) -> OutputDomainDecision:
     # this override the model output_domain falls through to "kspace"
     # and downstream visualisation IFFTs an already-image tensor.
     dataset_type = _get_attr_safe(data_cfg, "dataset_type", "")
-    coil_processing_mode = str(
-        _data_leaf(data_cfg, "coils", "processing_mode", "coil_processing_mode", "") or ""
-    ).lower()
+    coil_processing_mode = declared_coil_mode(config)
 
     if loader_serves_kspace(config):
         logger.debug(
@@ -436,6 +444,12 @@ def resolve_output_domain(config: Any) -> OutputDomainDecision:
     return OutputDomainDecision("image", 7)
 
 
+def declared_coil_mode(config: Any) -> str:
+    """``data.coils.processing_mode`` lowered (``''`` when none); in
+    :data:`IMAGE_DOMAIN_COIL_MODES` the dataset IFFTs before the model sees the batch."""
+    return str(coil_mode_of(_get_attr_safe(config, "data")) or "").lower()
+
+
 def loader_serves_kspace(config: Any) -> bool:
     """Does the dataloader hand the strategy a k-space tensor?
 
@@ -449,9 +463,13 @@ def loader_serves_kspace(config: Any) -> bool:
     ``dataset_type: kspace``: those modes IFFT inside the dataset's TorchIO chain,
     so the tensor that reaches the model is already an image.
 
-    A declared ``data.domain.output: kspace`` counts on its own, because the dataset
-    obeys it (``dataset_instantiator`` passes it as ``output_domain``): an m4raw arm
+    A declared k-space ``data.domain.output`` (``OutputDomain.serves_kspace``) counts on its
+    own, because the dataset obeys it (``dataset_instantiator`` passes it as ``output_domain``): an m4raw arm
     with k-space normalisation off otherwise reads as image while receiving k-space.
+
+    An :data:`IMAGE_DATASET_TYPES` loader answers False outright: its k-space
+    normalisation only touches k-space keys it never creates, and it does not read
+    ``data.domain.output``.
 
     Args:
         config: the resolved training config.
@@ -461,6 +479,8 @@ def loader_serves_kspace(config: Any) -> bool:
     """
     data_cfg = _get_attr_safe(config, "data")
     dataset_type = str(_get_attr_safe(data_cfg, "dataset_type", "") or "").lower()
+    if dataset_type in IMAGE_DATASET_TYPES:
+        return False
     normalize_kspace = _data_leaf(
         data_cfg,
         "processing",
@@ -468,13 +488,35 @@ def loader_serves_kspace(config: Any) -> bool:
         "normalize_kspace",
         False,
     )
-    coil_processing_mode = str(
-        _data_leaf(data_cfg, "coils", "processing_mode", "coil_processing_mode", "") or ""
-    ).lower()
-    declares_kspace = str(_get_declared_path(data_cfg, "domain.output") or "").lower() == "kspace"
+    coil_processing_mode = declared_coil_mode(config)
+    declared_output = _get_declared_path(data_cfg, "domain.output")
+    declares_kspace = declared_output is not None and OutputDomain(declared_output).serves_kspace
     return (
-        dataset_type in ("kspace", "kspace_paired") or bool(normalize_kspace) or declares_kspace
+        is_kspace_dataset_type(dataset_type) or bool(normalize_kspace) or declares_kspace
     ) and coil_processing_mode not in IMAGE_DOMAIN_COIL_MODES
+
+
+def loss_inverts_kspace_target(config: Any) -> bool:
+    """Must a simulator-driven loss ``ifft2c`` the loader's target before using it?
+
+    True for a raw ``dataset_type: kspace`` arm that :func:`loader_serves_kspace` confirms:
+    an ``rss_image`` / ``magnitude`` coil mode already delivers an image, and the other
+    k-space dataset types state their conversion as an ``adapters.pre_loss_target`` chain.
+    """
+    data_cfg = _get_attr_safe(config, "data")
+    dataset_type = str(_get_attr_safe(data_cfg, "dataset_type", "") or "").lower()
+    return dataset_type == "kspace" and loader_serves_kspace(config)
+
+
+def loader_serves_only_images(config: Any) -> bool:
+    """The data layer vouches that this arm's loader never materialises k-space.
+
+    Narrower than ``not loader_serves_kspace``: unannotated dataset types answer False,
+    so a chain is refused only where an inverse FFT provably lands on an image
+    (magnitude or complex).
+    """
+    domains = resolve_signal_domains_for(_get_attr_safe(config, "data"))
+    return domains is not None and "kspace" not in domains
 
 
 def needs_kspace_to_image_bridge(config: Any) -> bool:
@@ -671,12 +713,16 @@ def metric_transform_produced_image(before: Any, after: Any) -> bool:
 
 
 __all__ = [
+    "IMAGE_DATASET_TYPES",
     "KNOWN_IMAGE_OUTPUT_MODELS",
     "KNOWN_KSPACE_OUTPUT_MODELS",
     "OutputDomainDecision",
+    "declared_coil_mode",
     "infer_output_domain",
     "loader_serves_kspace",
+    "loader_serves_only_images",
     "looks_like_kspace",
+    "loss_inverts_kspace_target",
     "metric_transform_produced_image",
     "needs_ifft_for_visualization",
     "needs_kspace_to_image_bridge",

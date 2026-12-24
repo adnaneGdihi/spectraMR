@@ -30,7 +30,7 @@ class _TinyDiT(nn.Module):
         self.blocks = nn.ModuleList(DiTBlock(WIDTH, HEADS, 2.0) for _ in range(2))
         self.tail = UViTBlock(WIDTH, HEADS, 2.0, takes_skip=False)
         for block in self.blocks:
-            nn.init.normal_(block.modulation.weight, std=0.2)
+            nn.init.normal_(block.modulation[1].weight, std=0.2)
 
     def forward(self, x):
         cond = x.mean(dim=1)
@@ -68,7 +68,8 @@ def _scenario_blocks_and_checkpoint(rank: int) -> None:
     for p in other.parameters():
         p.data.add_(0.5)
     model.load_state_dict(other.state_dict())  # an unsplit checkpoint loads into the split model
-    torch.testing.assert_close(model(x), other(x))
+    # The shifted weights put outputs near 1e3, where the split all-reduce rounds a few ulps apart.
+    torch.testing.assert_close(model(x), other(x), rtol=1e-5, atol=1e-5)
 
 
 def _scenario_trains_like_one_process(rank: int) -> None:
@@ -162,6 +163,24 @@ def _scenario_refusals(rank: int) -> None:
         parallelize_tensor(nn.Sequential(TokenAttention(9, 3)), group)
 
 
+def _scenario_hat_windows(rank: int) -> None:
+    """PLANTED: HAT's per-head window bias did not broadcast against a rank's local heads."""
+    from spectramr.infrastructure.distributed.tensor_parallel import parallelize_tensor
+    from spectramr.models.generators.hat_backbone import HybridAttentionBlock
+
+    torch.manual_seed(0)
+    model = nn.ModuleList(
+        HybridAttentionBlock(8, 2, 4, cab_weight=0.05, shift_size=s) for s in (0, 2)
+    )
+    for block in model:
+        nn.init.normal_(block.relative_position_bias_table, std=1.0)
+    reference = copy.deepcopy(model)
+    parallelize_tensor(model, torch.distributed.group.WORLD)
+    x, cond = torch.randn(2, 8, 8, 8), torch.randn(2, 8)
+    for split, plain in zip(model, reference, strict=True):
+        torch.testing.assert_close(split(x, cond), plain(x, cond))
+
+
 def _worker(rank: int, world: int, store: str, scenario: str) -> None:
     import torch.distributed as dist
 
@@ -183,7 +202,7 @@ def _spawn(world: int, scenario: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "scenario", ["blocks_and_checkpoint", "trains_like_one_process", "refusals"]
+    "scenario", ["blocks_and_checkpoint", "trains_like_one_process", "refusals", "hat_windows"]
 )
 def test_tensor_parallel_two_ranks(scenario: str) -> None:
     _spawn(2, scenario)

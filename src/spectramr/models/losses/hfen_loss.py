@@ -37,6 +37,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
+from spectramr.core.volume_layout import fold_depth_into_batch
 from spectramr.models.losses.registry import register_loss
 
 
@@ -72,15 +73,25 @@ def _build_log_kernel(
     return log_kernel.unsqueeze(0).unsqueeze(0)  # (1, 1, K, K)
 
 
+def _separable_factors(kernel_2d: Tensor, rank: int = 3) -> tuple[Tensor, Tensor]:
+    """Factor a 2-D kernel into ``rank`` column and row vectors whose outer products sum to it.
+
+    The zero-mean LoG is a Gaussian times a quadratic minus a constant, which has rank 3.
+
+    Args:
+        kernel_2d: Kernel ``(K, K)``.
+        rank: Number of leading singular triplets kept.
+
+    Returns:
+        ``(vertical, horizontal)``, each ``(rank, K)``.
+    """
+    u, s, vh = torch.linalg.svd(kernel_2d.double())
+    keep = min(rank, s.numel())
+    return (u[:, :keep] * s[:keep]).T.contiguous().float(), vh[:keep].contiguous().float()
+
+
 @register_loss(
     name="hfen",
-    aliases=[
-        "high_frequency_error_norm",
-        "HFENLoss",
-        "HighFrequencyErrorNorm",
-        # legacy alias — was on the old physics_losses.HFENLoss decorator
-        "high_frequency_error",
-    ],
     domain="image",
 )
 class HFENLoss(nn.Module):
@@ -136,15 +147,22 @@ class HFENLoss(nn.Module):
         kernel = _build_log_kernel(kernel_size, sigma)
         self.register_buffer("log_kernel", kernel)
         self.pad = kernel_size // 2
+        # The zero-mean LoG has numerical rank 3, so it is applied as three pairs of 1-D passes.
+        vert, horz = _separable_factors(kernel[0, 0])
+        self.register_buffer("log_vert", vert, persistent=False)
+        self.register_buffer("log_horz", horz, persistent=False)
 
     def _apply_log(self, x: Tensor) -> Tensor:
         """Apply LoG filter to each channel independently."""
         if x.dim() != 4:
             raise ValueError(f"HFEN expects [B, C, H, W] after depth folding, got {tuple(x.shape)}")
-        channels = x.shape[1]
-        # Group conv: apply same kernel to each channel
-        kernel = self.log_kernel.to(dtype=x.dtype).expand(channels, 1, -1, -1)
-        return F.conv2d(x, kernel, padding=self.pad, groups=channels)
+        batch, channels, height, width = x.shape
+        rank, size = self.log_vert.shape
+        vert = self.log_vert.to(dtype=x.dtype).reshape(rank, 1, size, 1).repeat(channels, 1, 1, 1)
+        horz = self.log_horz.to(dtype=x.dtype).reshape(rank, 1, 1, size).repeat(channels, 1, 1, 1)
+        rows = F.conv2d(x, vert, padding=(self.pad, 0), groups=channels)
+        terms = F.conv2d(rows, horz, padding=(0, self.pad), groups=channels * rank)
+        return terms.reshape(batch, channels, rank, height, width).sum(dim=2)
 
     def forward(self, pred: Tensor, target: Tensor, **kwargs: Any) -> Tensor:
         """Compute HFEN.
@@ -168,10 +186,7 @@ class HFENLoss(nn.Module):
         # dimension (TorchIO emits [B, C, H, W, D]). For D == 1 this is a
         # plain squeeze; for D > 1 each slice contributes one per-sample
         # HFEN value and the reduction averages over (batch · depth).
-        if pred.dim() == 5:
-            b, c, h, w, d = pred.shape
-            pred = pred.permute(0, 4, 1, 2, 3).reshape(b * d, c, h, w)
-            target = target.permute(0, 4, 1, 2, 3).reshape(b * d, c, h, w)
+        (pred, target), _ = fold_depth_into_batch(pred, target)
 
         log_pred = self._apply_log(pred)
         log_target = self._apply_log(target)

@@ -25,43 +25,51 @@ training:
     type: cold
 
 data:
-  coil_processing_mode: rss
   dataset_type: synthetic
-  patch_size: [32, 32, 1]
-  batch_size: 2
-  num_workers: 0
   datasets:
     - name: dummy
       path: databases/m4raw/data/multicoil_train
 
+  loader:
+    batch_size: 2
+    num_workers: 0
+  coils:
+    processing_mode: rss
+  sampling:
+    patch_size: [32, 32, 1]
 model:
   model_type: kspace_cold_diffusion_generator
   in_channels: 2
   out_channels: 2
   model_kwargs:
-    backbone_type: complex_unet
+    backbone:
+      type: complex_unet
     attention_type: dual_domain
 
 optimization:
-  learning_rate: 0.0002
-  optimizer_type: adamw
 
-acceleration:
+  optimizer:
+    type: adamw
+    learning_rate: 0.0002
+undersampling:
   base_acceleration: 1.0
   max_acceleration: 8.0
   center_fraction: 0.08
   schedule_steps: 100    # <<< VIOLATION: differs from training.diffusion.timesteps=200
 
 logging:
-  log_interval: 5
-  level: warning
-  log_dir: experiments/results/corpus_failing_schedule_steps/logs
 
+  sinks:
+    level: warning
+    dir: experiments/results/corpus_failing_schedule_steps/logs
+  intervals:
+    log: 5
 losses:
-  output_domain: image
   image_losses:
-    - name: mse
+    - name: l2
       weight: 1.0
       enabled: true
   kspace_losses: []
   complex_losses: []
+  policy:
+    output_domain: image

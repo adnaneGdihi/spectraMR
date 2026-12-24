@@ -57,6 +57,8 @@ class ProximalDCStep(nn.Module):
         x_pred = model(x_t, t)
         x_dc   = dc(x_pred, measured_kspace, mask)
     """
+    IS_PHYSICS_MODULE: ClassVar[bool] = True
+
 
     #: Recorded as a ``post`` stage of the debug snapshot (``snapshot.hooks``).
     snapshot_stage: ClassVar[str] = "post"

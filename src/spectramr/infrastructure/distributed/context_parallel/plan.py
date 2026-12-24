@@ -27,6 +27,7 @@ from spectramr.infrastructure.distributed.context_parallel.comms import (
     gather_sequence,
     split_sequence,
 )
+from spectramr.infrastructure.distributed.peer_inputs import peers_agree
 from spectramr.models.generators.dit_backbone import DiTBackbone
 from spectramr.models.generators.uvit_backbone import UViTBackbone
 
@@ -77,12 +78,7 @@ def _blocks(backbone: nn.Module, plan: TrunkPlan) -> list[nn.Module]:
 
 def _require_identical(args: tuple, group: Any) -> None:
     """Every cp rank must enter the trunk with the same tokens and conditioning."""
-    tensors = [a for a in args if torch.is_tensor(a) and a.is_floating_point()]
-    stats = torch.stack([s for t in tensors for s in (t.double().sum(), t.double().square().sum())])
-    lo, hi = stats.clone(), stats.clone()
-    dist.all_reduce(lo, op=dist.ReduceOp.MIN, group=group)
-    dist.all_reduce(hi, op=dist.ReduceOp.MAX, group=group)
-    if not torch.allclose(lo, hi, rtol=1e-5, atol=1e-8):
+    if not peers_agree(args, group):
         raise ContextParallelError(
             "context-parallel ranks entered the transformer trunk with different inputs. "
             "They must draw the same batch, timesteps and noise (keyed by data-parallel "

@@ -5,7 +5,7 @@ All components are pre-validated and ready for use in training strategies.
 """
 
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
@@ -16,6 +16,9 @@ from torch.utils.data import DataLoader
 
 from spectramr.config.settings import TrainingSettings
 from spectramr.core.compute_device import resolve_torch_device
+
+if TYPE_CHECKING:
+    from spectramr.data.splits.split_provenance import SplitProvenance
 
 
 def _resolve_device(device: "torch.device | str | None", config: TrainingSettings) -> torch.device:
@@ -58,7 +61,6 @@ class TrainingEnvironment:
         schedulers: Dictionary of learning rate schedulers
         losses: Dictionary of loss functions
             (reconstruction, adversarial, physics, etc.)
-        physics: Dictionary of physics operators (FFT, mask generator, data consistency)
         data_loaders: Dictionary of data loaders (train, val, test)
         metrics: Dictionary of metric calculators (PSNR, SSIM, etc.)
         scaler: Optional gradient scaler for mixed precision training
@@ -78,7 +80,6 @@ class TrainingEnvironment:
     optimizers: dict[str, Optimizer]
     schedulers: dict[str, _LRScheduler]
     losses: dict[str, nn.Module | None]
-    physics: dict[str, Any]
     data_loaders: dict[str, DataLoader]
     metrics: dict[str, Any]
     scaler: GradScaler | None
@@ -100,9 +101,31 @@ class TrainingEnvironment:
     #: Models converted to channels-last and how many parameters each, or empty.
     memory_format: Any | None = None
 
-    #: The applied data partition (``DataPipelineDirector.split_provenance``), or
-    #: ``None`` when the route records none.
-    data_split: dict[str, Any] | None = None
+    #: The generator's ``InitializationReport`` (``model.initialization``), or ``None``.
+    initialization: Any | None = None
+
+    #: The applied data split (``DataPipelineDirector.split_provenance``, a
+    #: ``data/splits/split_provenance.SplitProvenance``), or ``None`` when no build ran.
+    data_split: "SplitProvenance | None" = None
+
+    #: The run-level group vocabulary (``data.groups``; ``data/splits/group_labels.GroupVocabulary``),
+    #: or ``None`` when no axis is required. Its JSON form is ``data_split.groups``.
+    data_groups: Any | None = None
+
+    #: Per-role dataloader worker decisions (``DataPipelineDirector.worker_decisions``),
+    #: or ``None`` when the route records none.
+    data_workers: dict[str, Any] | None = None
+
+    #: Explicit ``data.sampling`` values the train sampler block replaced, or ``None``.
+    sampler_overrides: dict[str, Any] | None = None
+
+    #: The run's patch plan (``data.plane_spec.patch_plan.PatchPlan``): the loader patch and
+    #: the post-twin crop. ``None`` when the route builds no TorchIO loaders.
+    patch_plan: Any | None = None
+
+    #: Report-mode check of the first train / validation batch against the route's declared
+    #: layout (``data.layout_check.BatchLayoutCheck``), or ``None`` when no check was built.
+    batch_layout_check: Any | None = None
 
     @classmethod
     def from_components(
@@ -113,7 +136,6 @@ class TrainingEnvironment:
         optimizers: dict[str, Optimizer],
         losses: dict[str, nn.Module | None] | None = None,
         schedulers: dict[str, _LRScheduler] | None = None,
-        physics: dict[str, Any] | None = None,
         data_loaders: dict[str, DataLoader] | None = None,
         metrics: dict[str, Any] | None = None,
         scaler: GradScaler | None = None,
@@ -140,7 +162,6 @@ class TrainingEnvironment:
             optimizers=optimizers,
             schedulers=schedulers or {},
             losses=losses or {},
-            physics=physics or {},
             data_loaders=data_loaders or {},
             metrics=metrics or {},
             scaler=scaler,

@@ -19,8 +19,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from spectramr.infrastructure.reporting.metric_names import annotate_frame
 from spectramr.infrastructure.reporting.metadata import RunMetadata, stamp_figure, write_sidecar
+from spectramr.infrastructure.reporting.metric_names import annotate_frame
 from spectramr.infrastructure.reporting.per_case import per_case_rows
 from spectramr.infrastructure.reporting.plotters._stats import bootstrap_ci
 from spectramr.infrastructure.reporting.style import (

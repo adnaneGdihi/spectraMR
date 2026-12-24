@@ -39,7 +39,7 @@ class RecoverabilityVIBNet(nn.Module):
         out_channels: int = 1,
         width: int = 48,
         latent_channels: int = 16,
-        n_downsample: int = 2,
+        num_downsample: int = 2,
         kernel_size: int = 3,
     ) -> None:
         super().__init__()
@@ -48,17 +48,17 @@ class RecoverabilityVIBNet(nn.Module):
                 f"RecoverabilityVIBNet is magnitude-only (1->1); got in={in_channels}, "
                 f"out={out_channels}."
             )
-        if n_downsample < 1:
-            raise ValueError(f"n_downsample must be >= 1; got {n_downsample}.")
+        if num_downsample < 1:
+            raise ValueError(f"num_downsample must be >= 1; got {num_downsample}.")
         if latent_channels < 1:
             raise ValueError(f"latent_channels must be >= 1; got {latent_channels}.")
         self.width = int(width)
         self.latent_channels = int(latent_channels)
-        self.n_downsample = int(n_downsample)
+        self.n_downsample = int(num_downsample)
         pad = kernel_size // 2
 
         enc: list[nn.Module] = [nn.Conv2d(1, width, kernel_size, padding=pad), nn.SiLU()]
-        for _ in range(n_downsample):
+        for _ in range(num_downsample):
             enc += [
                 nn.Conv2d(width, width, kernel_size, stride=2, padding=pad),
                 nn.GroupNorm(min(8, width), width),
@@ -72,7 +72,7 @@ class RecoverabilityVIBNet(nn.Module):
             nn.Conv2d(latent_channels, width, kernel_size, padding=pad),
             nn.SiLU(),
         ]
-        for _ in range(n_downsample):
+        for _ in range(num_downsample):
             dec += [
                 nn.Upsample(scale_factor=2, mode="bilinear", align_corners=False),
                 nn.Conv2d(width, width, kernel_size, padding=pad),

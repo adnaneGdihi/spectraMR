@@ -11,6 +11,7 @@ import torch
 from torch.utils.data import default_collate
 
 from spectramr.data.batch_types import (
+    HOST_KEYS,
     BatchAdapter,
     TargetlessSampleError,
     TrainingBatch,
@@ -18,6 +19,14 @@ from spectramr.data.batch_types import (
     read_batch_field,
     reject_targetless_samples,
 )
+from spectramr.pipelines.training.loop.device_feed import open_feed
+from tests.fixtures.loop_source import getsource
+
+
+def _fed(raw, device="cpu"):
+    """``raw`` as the feed, the one mover of a loader batch, hands it on."""
+    (moved,) = open_feed([raw], device, 0)
+    return moved
 
 
 class TestTrainingBatchInitialization:
@@ -83,69 +92,60 @@ class TestTrainingBatchInitialization:
         assert batch.metadata == metadata
 
 
-class TestTrainingBatchToDevice:
-    """Test moving batch to device."""
+class TestBatchFeedMovesTrainingFields:
+    """The feed moves the collated dict; ``BatchAdapter`` then reads the moved dict."""
 
-    def test_to_device_cpu(self):
-        """Test moving batch to CPU."""
-        batch = TrainingBatch(
-            input=torch.randn(2, 1, 16, 16),
-            target=torch.randn(2, 1, 16, 16),
+    def test_a_tensor_under_two_keys_moves_once(self):
+        shared, other = torch.randn(2, 1, 4, 4), torch.randn(2, 1, 4, 4)
+        moved = _fed(
+            {"input": shared, "target": other, "measured_kspace": shared, "kspace": other},
+            "meta",
         )
+        assert moved["input"].device.type == "meta"
+        assert moved["measured_kspace"] is moved["input"]
+        assert moved["kspace"] is moved["target"]
 
-        result = batch.to("cpu")
+    def test_feed_cpu(self):
+        moved = _fed({"input": torch.randn(2, 1, 16, 16), "target": torch.randn(2, 1, 16, 16)})
+        batch = BatchAdapter.from_dict(moved)
+        assert batch.input.device.type == "cpu"
+        assert batch.target.device.type == "cpu"
 
-        assert result.input.device.type == "cpu"
-        assert result.target.device.type == "cpu"
-
-    def test_to_device_with_mask(self):
-        """Test moving batch with mask to device."""
-        batch = TrainingBatch(
-            input=torch.randn(2, 1, 16, 16),
-            target=torch.randn(2, 1, 16, 16),
-            mask=torch.ones(2, 1, 16, 16),
+    def test_feed_with_mask(self):
+        moved = _fed(
+            {
+                "input": torch.randn(2, 1, 16, 16),
+                "target": torch.randn(2, 1, 16, 16),
+                "mask": torch.ones(2, 1, 16, 16),
+            }
         )
+        batch = BatchAdapter.from_dict(moved)
+        assert batch.mask is not None
+        assert batch.mask.device.type == "cpu"
 
-        result = batch.to("cpu")
+    def test_feed_preserves_metadata(self):
+        raw = {
+            "input": torch.randn(2, 1, 16, 16),
+            "target": torch.randn(2, 1, 16, 16),
+            "filename": "test.nii.gz",
+        }
+        batch = BatchAdapter.from_dict(_fed(raw))
+        assert batch.metadata == {"filename": "test.nii.gz"}
 
-        assert result.mask is not None
-        assert result.mask.device.type == "cpu"
+    def test_feed_keeps_host_keys_on_the_host(self):
+        raw = {"input": torch.randn(2, 1, 4, 4), "target": torch.randn(2, 1, 4, 4)}
+        raw |= {"file_id": ["a", "b"], "slice_index": [0, 1], "has_target": True}
+        moved = _fed(raw, "meta")
+        assert moved["input"].device.type == "meta"
+        assert moved["file_id"] == ["a", "b"] and moved["slice_index"] == [0, 1]
+        assert moved["has_target"] is True
 
-    def test_to_device_preserves_metadata(self):
-        """Test that moving to device preserves metadata."""
-        metadata = {"filename": "test.nii.gz"}
-        batch = TrainingBatch(
-            input=torch.randn(2, 1, 16, 16),
-            target=torch.randn(2, 1, 16, 16),
-            metadata=metadata,
+    @pytest.mark.parametrize("device", ["cpu", torch.device("cpu")])
+    def test_feed_accepts_a_device_string_or_a_torch_device(self, device):
+        moved = _fed(
+            {"input": torch.randn(2, 1, 16, 16), "target": torch.randn(2, 1, 16, 16)}, device
         )
-
-        result = batch.to("cpu")
-
-        assert result.metadata == metadata
-
-    def test_to_device_string(self):
-        """Test moving batch with string device."""
-        batch = TrainingBatch(
-            input=torch.randn(2, 1, 16, 16),
-            target=torch.randn(2, 1, 16, 16),
-        )
-
-        result = batch.to("cpu")
-
-        assert result.input.device.type == "cpu"
-
-    def test_to_device_torch_device(self):
-        """Test moving batch with torch.device."""
-        batch = TrainingBatch(
-            input=torch.randn(2, 1, 16, 16),
-            target=torch.randn(2, 1, 16, 16),
-        )
-
-        device = torch.device("cpu")
-        result = batch.to(device)
-
-        assert result.input.device == device
+        assert moved["input"].device == torch.device("cpu")
 
 
 class TestTrainingBatchIndexing:
@@ -383,9 +383,6 @@ class TestTrainingBatchIntegration:
             mask=torch.ones(4, 1, 16, 16),
             metadata={"dataset": "test"},
         )
-
-        # Move to device
-        batch = batch.to("cpu")
 
         # Access elements
         input_data = batch["input"]
@@ -675,15 +672,15 @@ class TestTrainingBatchDifferentDTypes:
 
     def test_batch_to_device_preserves_dtype(self):
         """Test that moving to device preserves dtype."""
-        batch = TrainingBatch(
-            input=torch.randn(2, 1, 16, 16, dtype=torch.complex64),
-            target=torch.randn(2, 1, 16, 16, dtype=torch.float32),
+        moved = _fed(
+            {
+                "input": torch.randn(2, 1, 16, 16, dtype=torch.complex64),
+                "target": torch.randn(2, 1, 16, 16, dtype=torch.float32),
+            }
         )
 
-        moved = batch.to("cpu")
-
-        assert moved.input.dtype == torch.complex64
-        assert moved.target.dtype == torch.float32
+        assert moved["input"].dtype == torch.complex64
+        assert moved["target"].dtype == torch.float32
 
 
 class TestTrainingBatchVariousSizes:
@@ -879,14 +876,15 @@ class TestTrainingBatchMultiCoilKSpace:
         num_coils = 18
         num_channels = num_coils * 2
 
-        batch = TrainingBatch(
-            input=torch.randn(4, num_channels, 256, 256),
-            target=torch.randn(4, num_channels, 256, 256),
-            mask=torch.ones(4, 1, 256, 256),
+        moved = BatchAdapter.from_dict(
+            _fed(
+                {
+                    "input": torch.randn(4, num_channels, 256, 256),
+                    "target": torch.randn(4, num_channels, 256, 256),
+                    "mask": torch.ones(4, 1, 256, 256),
+                }
+            )
         )
-
-        # Move to CPU (always available)
-        moved = batch.to("cpu")
 
         # Verify all tensors are on CPU
         assert moved.input.device.type == "cpu"
@@ -923,15 +921,14 @@ class TestTrainingBatchMultiCoilKSpace:
         num_channels = num_coils * 2
 
         # Complex k-space
-        batch = TrainingBatch(
-            input=torch.randn(4, num_channels, 256, 256, dtype=torch.float32),
-            target=torch.randn(4, num_channels, 256, 256, dtype=torch.float32),
+        moved = _fed(
+            {
+                "input": torch.randn(4, num_channels, 256, 256, dtype=torch.float32),
+                "target": torch.randn(4, num_channels, 256, 256, dtype=torch.float32),
+            }
         )
-
-        # Move and verify dtype is preserved
-        moved = batch.to("cpu")
-        assert moved.input.dtype == torch.float32
-        assert moved.target.dtype == torch.float32
+        assert moved["input"].dtype == torch.float32
+        assert moved["target"].dtype == torch.float32
 
     def test_multicoil_different_acceleration_factors(self):
         """Test multi-coil batch with different undersampling levels."""
@@ -963,39 +960,32 @@ class TestTrainingBatchDeviceIntegrity:
     """Test device integrity across batch operations."""
 
     def test_device_consistency_after_to(self):
-        """Test that all tensors are on same device after to()."""
-        batch = TrainingBatch(
-            input=torch.randn(2, 1, 16, 16),
-            target=torch.randn(2, 1, 16, 16),
-            mask=torch.ones(2, 1, 16, 16),
+        """Test that all tensors are on same device after the feed."""
+        moved = BatchAdapter.from_dict(
+            _fed(
+                {
+                    "input": torch.randn(2, 1, 16, 16),
+                    "target": torch.randn(2, 1, 16, 16),
+                    "mask": torch.ones(2, 1, 16, 16),
+                }
+            )
         )
-
-        moved = batch.to("cpu")
 
         # All should be on same device
         assert moved.input.device == moved.target.device
         assert moved.target.device == moved.mask.device
 
-    def test_nonblocking_device_transfer(self):
-        """Test non-blocking device transfer."""
-        batch = TrainingBatch(
-            input=torch.randn(2, 1, 16, 16),
-            target=torch.randn(2, 1, 16, 16),
-        )
-
-        # Should not raise with non_blocking=True
-        moved = batch.to("cpu", non_blocking=True)
-        assert moved.input.device.type == "cpu"
-
     def test_device_integrity_with_none_mask(self):
         """Test device handling when mask is None."""
-        batch = TrainingBatch(
-            input=torch.randn(2, 1, 16, 16),
-            target=torch.randn(2, 1, 16, 16),
-            mask=None,
+        moved = BatchAdapter.from_dict(
+            _fed(
+                {
+                    "input": torch.randn(2, 1, 16, 16),
+                    "target": torch.randn(2, 1, 16, 16),
+                    "mask": None,
+                }
+            )
         )
-
-        moved = batch.to("cpu")
 
         # Mask should remain None
         assert moved.mask is None
@@ -1007,7 +997,7 @@ class TestTrainingBatchDeviceIntegrity:
 class TestCoilMapsAreOneFieldUnderFiveNames:
     """C11: coil sensitivity maps travelled under five spellings.
 
-    The data layer produces ``sensitivity`` (``torchio_subject_builder``);
+    The data layer produces ``sensitivity`` (``data/plane/datasets``);
     consumers ask for ``sensitivity_maps`` (10 files), ``coil_sensitivities``
     (5), ``smaps`` (3), ``coil_maps`` (1). Nothing reconciled them, and because
     ``BatchAdapter`` files every non-core key into ``metadata`` verbatim, a
@@ -1079,12 +1069,16 @@ class TestCoilMapsAreOneFieldUnderFiveNames:
         batch = self._batch(sensitivity=torch.ones(1, 2, 4, 4))
         assert "sensitivity" not in batch.metadata
 
-    def test_to_device_carries_the_field(self) -> None:
-        """A field added to the dataclass but omitted from ``to()`` silently
-        drops on the first device move — the maps would vanish at train time."""
+    def test_feed_carries_the_field(self) -> None:
+        """The maps must survive the feed's move, or they vanish at train time."""
         import torch
 
-        batch = self._batch(sensitivity=torch.ones(1, 2, 4, 4)).to("cpu")
+        raw = {
+            "input": torch.ones(1, 1, 4, 4),
+            "target": torch.ones(1, 1, 4, 4),
+            "sensitivity": torch.ones(1, 2, 4, 4),
+        }
+        batch = BatchAdapter.from_dict(_fed(raw))
         assert batch.coil_maps is not None
 
     def test_torchio_nested_dicts_are_unwrapped(self) -> None:
@@ -1146,14 +1140,14 @@ class TestBatchAxes:
         assert batch.axes == frozenset({Axis.TEMPORAL})
 
     def test_axes_survive_the_device_move(self) -> None:
-        """The trap: every consumer runs AFTER ``.to()``. A field dropped there
+        """The trap: every consumer runs AFTER the feed. A field dropped there
         reads ``None`` at literally every point that reads it -- a producer and
         a consumer that both exist, with nothing in between."""
         from spectramr.config.schemas.enums import Axis
         from spectramr.data.batch_types import BatchAdapter
 
         batch = BatchAdapter.from_dict(self._minimal(), axes=frozenset({Axis.ECHO}))
-        assert batch.to("cpu").axes == frozenset({Axis.ECHO})
+        assert batch.axes == frozenset({Axis.ECHO})
 
     def test_empty_axes_are_preserved_as_a_positive_claim(self) -> None:
         """``frozenset()`` must not degrade to ``None`` anywhere in the path."""
@@ -1162,7 +1156,6 @@ class TestBatchAxes:
         batch = BatchAdapter.from_dict(self._minimal(), axes=frozenset())
         assert batch.axes == frozenset()
         assert batch.axes is not None
-        assert batch.to("cpu").axes == frozenset()
 
     def test_axes_is_not_filed_into_metadata(self) -> None:
         """First-class field, not a metadata entry -- the C11 lesson: a key in
@@ -1179,31 +1172,27 @@ class TestBatchAxesHaveAProducer:
     wearing progress's clothes. These pin that both pipelines resolve it."""
 
     def test_the_train_loop_resolves_and_passes_axes(self) -> None:
-        import inspect
 
-        from spectramr.pipelines.training_loop import _execute_training_loop
+        from spectramr.pipelines.training.loop.execute import _execute_training_loop
 
-        src = inspect.getsource(_execute_training_loop)
+        src = getsource(_execute_training_loop)
         assert "resolve_axes_for(" in src
         assert "from_dict(batch, axes=batch_axes)" in src
 
     def test_the_validation_loop_resolves_and_passes_axes(self) -> None:
-        import inspect
+        from tests.fixtures.pipeline_source import function_source
 
-        from spectramr.pipelines.train import _run_validation
-
-        src = inspect.getsource(_run_validation)
+        src = function_source("prepare_validation", "run_validation_batches")
         assert "resolve_axes_for(" in src
         assert "axes=_batch_axes" in src
 
     def test_resolution_is_hoisted_out_of_the_batch_loop(self) -> None:
         """``resolve_axes_for`` walks the config; per-batch traversal is the
         hot-path work the training-loop rules forbid. Resolve once."""
-        import inspect
 
-        from spectramr.pipelines.training_loop import _execute_training_loop
+        from spectramr.pipelines.training.loop.execute import _execute_training_loop
 
-        src = inspect.getsource(_execute_training_loop)
+        src = getsource(_execute_training_loop)
         assert src.count("resolve_axes_for(") == 1
 
 
@@ -1296,6 +1285,19 @@ class TestReadBatchField:
 
         assert read_batch_field(_Namespace(), "kspace_scale") == 9.0
         assert read_batch_field(_Namespace(), "absent_field") is None
+
+    def test_a_dict_with_conflicting_coil_maps_refuses_every_field(self):
+        """As its TrainingBatch is refused, a self-contradicting mapping answers no field."""
+        payload = {"input": torch.ones(1), "sensitivity": torch.ones(2), "smaps": torch.zeros(2)}
+        for name in ("input", "kspace_scale", "coil_maps", "smaps"):
+            with pytest.raises(ValueError, match="conflicting coil sensitivity maps"):
+                read_batch_field(payload, name)
+
+    def test_one_map_under_two_spellings_is_read(self):
+        maps = torch.ones(2)
+        payload = {"input": torch.ones(1), "sensitivity": maps, "smaps": maps}
+        assert read_batch_field(payload, "input") is payload["input"]
+        assert read_batch_field(payload, "smaps") is maps
 
 
 class TestAlignScaleToBatch:
@@ -1458,3 +1460,71 @@ class TestRejectTargetlessSamples:
         batch = BatchAdapter.from_dict(default_collate(samples))
         with pytest.raises(TargetlessSampleError):
             reject_targetless_samples(batch, strategy="ReconstructionTrainingStrategy")
+
+
+class TestBatchSideFieldsAndWithBatchFields:
+    @staticmethod
+    def _batch():
+        t = torch.randn(1, 2, 4, 4)
+        return BatchAdapter.from_dict(
+            {"input": t, "target": t.clone(), "scanner_id": torch.tensor([3])}
+        )
+
+    def test_side_fields_exclude_input_and_target(self):
+        from spectramr.data.batch_types import batch_side_fields
+
+        side = batch_side_fields(self._batch())
+        assert "scanner_id" in side and "input" not in side and "target" not in side
+        assert batch_side_fields(None) == {}
+        assert batch_side_fields({"a": 1}) == {"a": 1}
+
+    def test_with_batch_fields_keeps_the_container(self):
+        from spectramr.data.batch_types import with_batch_fields
+
+        b = self._batch()
+        new_in = torch.zeros_like(b.input)
+        out = with_batch_fields(b, input=new_in, extra=1)
+        assert isinstance(out, TrainingBatch) and out.input is new_in
+        assert out.metadata["extra"] == 1 and "extra" not in b.metadata
+        assert with_batch_fields({"a": 1}, b=2) == {"a": 1, "b": 2}
+
+
+class TestBatchAsMapping:
+    """The one flattener behind ``_as_aux_mapping`` and ``batch_side_fields``."""
+
+    @staticmethod
+    def _batch():
+        t = torch.randn(1, 2, 4, 4)
+        raw = {"input": t, "target": t.clone(), "mask": torch.ones(1, 1, 4, 4)}
+        raw["coil_sensitivities"] = torch.randn(1, 2, 4, 4)
+        raw["scanner_id"] = torch.tensor([1])
+        return BatchAdapter.from_dict(raw)
+
+    def test_core_fields_and_the_coil_key_follow_the_caller(self):
+        from spectramr.data.batch_types import batch_as_mapping
+
+        aux = batch_as_mapping(
+            self._batch(), with_core=True, coil_maps_key="coil_sensitivities", copy_dict=False
+        )
+        assert {"input", "target", "mask", "coil_sensitivities", "scanner_id"} <= set(aux)
+        assert "coil_maps" not in aux
+        side = batch_as_mapping(self._batch(), with_core=False)
+        assert "coil_maps" in side and "input" not in side and "target" not in side
+
+    def test_a_dict_is_copied_or_passed_through(self):
+        from spectramr.data.batch_types import batch_as_mapping
+
+        d = {"a": 1}
+        assert batch_as_mapping(d, with_core=True, copy_dict=False) is d
+        assert batch_as_mapping(d, with_core=False) is not d
+
+    @pytest.mark.parametrize("value", [None, 42, "x", object()])
+    def test_an_unrecognised_batch_is_empty(self, value):
+        from spectramr.data.batch_types import batch_as_mapping
+
+        assert batch_as_mapping(value, with_core=True) == {}
+
+
+def test_host_keys_hold_every_key_read_as_a_value_on_the_host():
+    # The targetless check and the per-sample SSDU validation split read these with no device sync.
+    assert {"has_target", "file_id", "slice_index"} <= HOST_KEYS

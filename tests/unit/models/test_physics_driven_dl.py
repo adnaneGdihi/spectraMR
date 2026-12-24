@@ -56,7 +56,7 @@ class TestPhysicsDrivenDL(unittest.TestCase):
         """Verify Unrolled Physics Network shapes and flow."""
         B, C, H, W = 2, 2, 64, 64
         model = UnrolledPhysicsNetwork(
-            in_channels=2, operator_type="fft2d", num_iterations=2
+            in_channels=2, operator_type="fft2d", num_cascades=2
         ).to(self.device)
 
         x_in = torch.zeros(B, 2, H, W, device=self.device)  # Zero filled

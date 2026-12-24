@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 
 from spectramr.infrastructure.reporting.plotters import failure_gallery
+from tests.utils.png_fixture import open_png
 
 
 def _case(seed, name):
@@ -26,8 +27,7 @@ def _case(seed, name):
 
 
 def _aspect(path):
-    from PIL import Image
-    w, h = Image.open(path).size
+    w, h = open_png(path).size
     return w / h
 
 

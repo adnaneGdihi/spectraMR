@@ -34,8 +34,11 @@ from typing import Any
 import pytest
 import yaml
 
+from spectramr.core.metrics.sense_image_metrics import SENSE_TRANSFORMS
+from tests.utils.corpus import tracked_yamls
+
 _COHORT = Path(__file__).resolve().parents[3] / "experiments" / "inprogress" / "self_supervised"
-_ARMS = sorted(_COHORT.glob("*.yaml")) if _COHORT.is_dir() else []
+_ARMS = tracked_yamls(_COHORT, recursive=False)
 _EI_PAIR = ("ei_unet_m4raw_r4", "ei_control_mc_only_m4raw_r4")
 
 
@@ -105,10 +108,11 @@ def test_validation_loader_is_shuffled(arm: Path) -> None:
 @pytest.mark.parametrize("arm", _ARMS, ids=[_arm_id(a) for a in _ARMS])
 def test_every_arm_declares_a_held_out_test_split(arm: Path) -> None:
     """Otherwise every reported number is computed on the selection set."""
-    source = ((_load(arm).get("data") or {}).get("source")) or {}
-    assert source.get("test_index_path"), (
-        f"{_arm_id(arm)}: no data.source.test_index_path. M4Raw ships a real "
-        "multicoil_test split and regenerate_cluster_manifests.py builds it."
+    data = _load(arm).get("data") or {}
+    hinted = data.get("enable_test_split") and (data.get("split") or {}).get("type") == "manifest"
+    assert (data.get("source") or {}).get("test_index_path") or hinted, (
+        f"{_arm_id(arm)}: no held-out test set. M4Raw ships a real multicoil_test split, the "
+        "hinted 'test' side of the v1 manifest (data.enable_test_split, split.type: manifest)."
     )
 
 
@@ -569,15 +573,15 @@ def _scored_target_error(cfg: dict[str, Any]) -> str | None:
     if not _image_network(cfg):
         return None
     declared = ((cfg.get("validation") or {}).get("scoring") or {}).get("output_transform")
-    if declared not in ("ifft_target_magnitude", "sense_magnitude"):
+    if declared not in {"ifft_target_magnitude", *SENSE_TRANSFORMS}:
         return (
             f"validation.scoring.output_transform={declared!r}: the prediction is an image "
             "and the target is k-space. Undeclared scores |k| (peak at DC, #2325); "
             "ifft_magnitude would transform the image too. Declare sense_magnitude "
             "(ifft_target_magnitude for an arm without coil maps)."
         )
-    if declared == "sense_magnitude" and not (cfg.get("data") or {}).get("coil_maps_root"):
-        return "sense_magnitude without data.coil_maps_root: there are no maps to combine with."
+    if declared in SENSE_TRANSFORMS and not (cfg.get("data") or {}).get("coil_maps_root"):
+        return f"{declared} without data.coil_maps_root: there are no maps to combine with."
     return None
 
 
@@ -744,7 +748,7 @@ def test_scored_target_predicate_rejects_each_planted_shape(planted: dict, rejec
 )
 def test_the_zero_filled_baseline_resolves_the_arms_transform(arm: str, expected: str) -> None:
     """The EI/SSDU val_zf_* follow this name; a resolver miss would leave them on RSS."""
-    from spectramr.infrastructure.training.strategies.equivariant_imaging_ops import (
+    from spectramr.infrastructure.training.strategies.equivariant_imaging_metrics import (
         scoring_transform,
     )
     from tests.fixtures.self_supervised_batches import load_arm
@@ -865,7 +869,8 @@ def _route_error(cfg: dict[str, Any]) -> str | None:
     stale = [
         k
         for k in _MANIFESTS
-        if not str(source.get(k, "")).endswith(("_nex3.json", "_nex3_slicechunked.json"))
+        if (k == "index_path" or source.get(k))
+        and not str(source.get(k, "")).endswith(("_nex3.json", "_nex3_slicechunked.json"))
     ]
     if stale:
         return f"{stale} are not the `_nex3` manifests: the cohort's one subject set"
@@ -1026,7 +1031,7 @@ def test_the_four_coil_r4_arms_report_variance_and_bias(arm: Path) -> None:
 _RES_LDC = {"model.model_kwargs.residual", "model.model_kwargs.learnable_dc"}
 _UNROLLED = _RES_LDC | {
     "model.model_type",
-    *(f"model.model_kwargs.{k}" for k in ("num_unrolls", "lambda_dc", "num_coils", "img_size")),
+    *(f"model.model_kwargs.{k}" for k in ("num_cascades", "lambda_dc", "num_coils", "image_size")),
     "model.model_kwargs.output_activation",
 }
 _ONE_KNOB_PAIRS = {
@@ -1059,7 +1064,8 @@ _ONE_KNOB_PAIRS = {
         "losses.reconstruction.warmup_losses",
     },
     ("robust_ssdu_m4raw_r4", "ssdu_m4raw_r4"): {
-        "training.training_mode",
+        # The robust variant is declared by its strategy key (`strategy_class: robust_ssdu`).
+        "training.strategy_class",
         "training.ssdu.noisier2noise_correction",
         "training.ssdu.alpha",
         "training.ssdu.noise_std_estimate",
@@ -1720,22 +1726,26 @@ def test_shift_store_predicate_rejects_planted_violation(data: dict, expected: s
 
 
 _SLICECHUNKED_ROOT = "databases/m4raw/data_slicechunked"
-_SLICECHUNKED_KEYS = ("index_path", "validation_index_path", "test_index_path")
+_NEX3_MANIFEST = "data/manifests/m4raw_data_slicechunked_nex3.json"
+_SIDE_KEYS = ("validation_index_path", "test_index_path")
 
 
 def _slicechunked_error(cfg: dict[str, Any]) -> str | None:
     """Why ``cfg`` reads the released one-chunk-per-column M4Raw files, or None.
 
     A slice read from the released layout decodes the whole volume, and the loader reads the
-    manifest's ``data_root``, not ``data.source.root``, so the root and the three manifests
-    must name the rechunked tree together.
+    manifest's ``data_root``, not ``data.source.root``, so the root and the one v1 ``_nex3``
+    manifest must name the rechunked tree together. That file holds every split side, so a
+    second manifest beside it is refused.
     """
     source = (cfg.get("data") or {}).get("source") or {}
     if source.get("root") != _SLICECHUNKED_ROOT:
         return f"data.source.root is {source.get('root')!r}, not {_SLICECHUNKED_ROOT!r}"
-    for key in _SLICECHUNKED_KEYS:
-        if not str(source.get(key, "")).endswith("_slicechunked.json"):
-            return f"data.source.{key} is {source.get(key)!r}, not a *_slicechunked.json manifest"
+    if source.get("index_path") != _NEX3_MANIFEST:
+        return f"data.source.index_path is {source.get('index_path')!r}, not {_NEX3_MANIFEST!r}"
+    for key in _SIDE_KEYS:
+        if source.get(key):
+            return f"data.source.{key} is declared beside the hint-split {_NEX3_MANIFEST!r}"
     return None
 
 
@@ -1754,14 +1764,13 @@ def test_arm_reads_the_slice_chunked_tree(arm: Path) -> None:
         (
             {
                 "root": _SLICECHUNKED_ROOT,
-                "index_path": "a_slicechunked.json",
-                "validation_index_path": "b_slicechunked.json",
+                "index_path": _NEX3_MANIFEST,
                 "test_index_path": "c_nex3.json",
             },
             "test_index_path",
         ),
     ],
-    ids=["released-root", "released-train-manifest", "released-test-manifest"],
+    ids=["released-root", "released-train-manifest", "side-manifest-left"],
 )
 def test_slice_chunked_predicate_rejects_planted_violation(source: dict, expected: str) -> None:
     error = _slicechunked_error({"data": {"source": source}})

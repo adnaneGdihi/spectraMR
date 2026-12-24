@@ -166,26 +166,24 @@ class BlochSignalEncoder(IBlockStrategy):
         t2 = self._panel_t2_ms.view(1, n_panel, 1, 1).expand(batch_size, n_panel, 1, 1)
         pd = self._panel_pd.view(1, n_panel, 1, 1).expand(batch_size, n_panel, 1, 1)
 
-        # The Bloch layer expects scalar tr/te/flip_angle per call. Loop over
-        # batch elements; the panel dim acts as the channel dim so each call
-        # produces an (1, n_panel, 1, 1) tensor we stack.
-        outputs: list[torch.Tensor] = []
-        for b in range(batch_size):
-            sig = self._bloch.forward(
-                t1_map=t1[b : b + 1],
-                t2_map=t2[b : b + 1],
-                pd_map=pd[b : b + 1],
-                tr=float(tr_ms[b].item()),
-                te=float(te_ms[b].item()),
-                flip_angle_rad=flip_angle_rad[b],
-                b0_map=None,
-                b1_map=None,
-                include_concomitant=False,  # encoder uses pure SPGR magnitudes
-                field_strength_t=float(b0_t[b].item()),
-            )
-            # sig: (1, n_panel, 1, 1) → (n_panel,)
-            outputs.append(sig.real.view(n_panel) if sig.is_complex() else sig.view(n_panel))
-        return torch.stack(outputs, dim=0)
+        # One call for the batch: the SPGR magnitude is elementwise in tr/te/flip, so
+        # per-acquisition values broadcast over the panel (channel) axis.
+        def per_sample(v: torch.Tensor) -> torch.Tensor:
+            return v.detach().to(t1.dtype).view(batch_size, 1, 1, 1)
+
+        sig = self._bloch.forward(
+            t1_map=t1,
+            t2_map=t2,
+            pd_map=pd,
+            tr=per_sample(tr_ms),  # type: ignore[arg-type]
+            te=per_sample(te_ms),  # type: ignore[arg-type]
+            flip_angle_rad=flip_angle_rad.view(batch_size, 1, 1, 1),
+            b0_map=None,
+            b1_map=None,
+            include_concomitant=False,  # encoder uses pure SPGR magnitudes
+        )
+        sig = sig.real if sig.is_complex() else sig
+        return sig.view(batch_size, n_panel)
 
     def forward(  # type: ignore[override]
         self,

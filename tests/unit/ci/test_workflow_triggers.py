@@ -691,13 +691,18 @@ def test_every_workflow_a_readme_badge_names_actually_exists() -> None:
 
 
 def test_the_badge_scan_finds_the_badge_that_is_there() -> None:
-    """Anti-vacuity: a regex that matches nothing passes the test above."""
+    """Anti-vacuity: a regex that matches nothing passes the test above.
+
+    README.md holds its CI badge back (`main` has no pull_request run), so a badge
+    is not required; the scan must find one whenever the README links a workflow.
+    """
     readme = _REPO_ROOT / "README.md"
     if not readme.exists():  # pragma: no cover
         pytest.skip("no README.md in this tree")
-    assert _workflows_named_in(readme.read_text(encoding="utf-8")), (
-        "no Actions badge found in README.md -- either the badge was removed, or "
-        "the pattern stopped matching and the check above is now vacuous"
+    text = readme.read_text(encoding="utf-8")
+    assert bool(_workflows_named_in(text)) == ("/actions/workflows/" in text), (
+        "README.md links /actions/workflows/ but the badge pattern reads no workflow "
+        "name from it -- the pattern stopped matching and the check above is vacuous"
     )
 
 
@@ -709,6 +714,8 @@ def test_the_badge_scan_finds_the_badge_that_is_there() -> None:
         ("…/actions/workflows/a.yml … /actions/workflows/b.yml", {"a.yml", "b.yml"}),
         ("https://github.com/o/r/actions", set()),
         ("see .github/workflows/ci.yml in the tree", set()),
+        # A workflow link the pattern cannot name: the shape the anti-vacuity test reports.
+        ("https://github.com/o/r/actions/workflows/ci/badge.svg", set()),
     ],
 )
 def test_the_badge_pattern_reads_a_url_and_not_prose(text: str, expected: set[str]) -> None:
@@ -730,7 +737,8 @@ def test_the_badge_pattern_reads_a_url_and_not_prose(text: str, expected: set[st
 # --------------------------------------------------------------------------- #
 
 _KNOWN_LIMITATIONS = _REPO_ROOT / "docs" / "known_limitations.rst"
-_JOB_PROSE_ANCHOR = "Its blocking jobs are"
+# Lower-case and without the pronoun: the page says "..., and its blocking jobs are".
+_JOB_PROSE_ANCHOR = "blocking jobs are"
 _RST_JOB_LITERAL = re.compile(r"``([a-z][a-z0-9-]*)``")
 
 

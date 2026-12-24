@@ -105,7 +105,7 @@ def test_config_fingerprint_is_stable_and_sensitive():
             self._lr = lr
 
         def model_dump(self, mode="json"):
-            return {"optimization": {"learning_rate": self._lr}}
+            return {"optimization": {"optimizer": {"learning_rate": self._lr}}}
 
     a = prov.config_fingerprint(_Cfg(1e-4))
     b = prov.config_fingerprint(_Cfg(1e-4))
@@ -130,6 +130,20 @@ def test_effective_batch_size_multiplies(monkeypatch):
     assert eb["grad_accum"] == 2
     assert eb["world_size"] == 4
     assert eb["effective"] == 64
+
+
+def test_effective_batch_size_counts_a_model_parallel_group_once(monkeypatch):
+    from spectramr.core import parallel_groups as groups
+
+    monkeypatch.setenv("WORLD_SIZE", "4")
+    layout = groups.DPLayout(0, 2, None, 0, True, ("dp", "tp"), (2, 2))
+    monkeypatch.setattr(groups, "_ACTIVE", layout)
+    config = SimpleNamespace(
+        data=SimpleNamespace(loader=SimpleNamespace(batch_size=8)),
+        optimization=SimpleNamespace(gradient=SimpleNamespace(accumulation_steps=1)),
+    )
+    eb = prov.effective_batch_size(config)
+    assert (eb["world_size"], eb["data_parallel_size"], eb["effective"]) == (4, 2, 16)
 
 
 def test_effective_batch_size_defaults_world_one(monkeypatch):
@@ -160,7 +174,7 @@ def test_collect_run_provenance_composite():
         data=SimpleNamespace(loader=SimpleNamespace(batch_size=2)),
         optimization=SimpleNamespace(gradient=SimpleNamespace(accumulation_steps=1)),
         model=SimpleNamespace(model_type="unet"),
-        training=SimpleNamespace(training_mode="reconstruction"),
+        training=SimpleNamespace(strategy_class=None, training_mode="reconstruction"),
         model_dump=lambda mode="json": {"a": 1},
     )
     rec = prov.collect_run_provenance(
@@ -187,7 +201,7 @@ def test_collect_run_provenance_folds_in_plugins(monkeypatch):
         data=SimpleNamespace(loader=SimpleNamespace(batch_size=2)),
         optimization=SimpleNamespace(gradient=SimpleNamespace(accumulation_steps=1)),
         model=SimpleNamespace(model_type="unet"),
-        training=SimpleNamespace(training_mode="reconstruction"),
+        training=SimpleNamespace(strategy_class=None, training_mode="reconstruction"),
         plugins=SimpleNamespace(paths=["mycfg.plugin"]),
         model_dump=lambda mode="json": {"a": 1},
     )
@@ -207,7 +221,7 @@ def test_collect_run_provenance_folds_in_launch(monkeypatch):
         data=SimpleNamespace(loader=SimpleNamespace(batch_size=2)),
         optimization=SimpleNamespace(gradient=SimpleNamespace(accumulation_steps=1)),
         model=SimpleNamespace(model_type="unet"),
-        training=SimpleNamespace(training_mode="reconstruction"),
+        training=SimpleNamespace(strategy_class=None, training_mode="reconstruction"),
         model_dump=lambda mode="json": {"a": 1},
     )
     rec = prov.collect_run_provenance(config, seed=7, device="cpu", run_name="r")
@@ -352,6 +366,16 @@ class TestTheLossObjectiveIsStamped:
         weight, so the weight table cannot show them; the record carries them too."""
         entry_kwargs = self._record()["losses"]["entry_kwargs"]
         assert entry_kwargs["losses.image_losses[spectral_radial_prior]"]["n_bins"] == 32
+
+    def test_the_pinn_strategy_fixed_kwargs_are_stamped(self):
+        """``entry_kwargs`` holds what the arm declared; what the strategy fixes is stamped apart."""
+        from spectramr.config.settings import TrainingSettings
+        from spectramr.infrastructure.logging.provenance import collect_run_provenance
+
+        arm = "experiments/inprogress/physics_driven/experiment_pinn_csm_estimation.yaml"
+        cfg = TrainingSettings.from_yaml(arm)
+        rec = collect_run_provenance(config=cfg, seed=42, device="cpu", run_name="t")
+        assert rec["losses"]["strategy_fixed_kwargs"] == {"data_consistency": {"lambda_dc": 0.5}}
 
     def test_provenance_never_blocks_the_run(self, monkeypatch):
         """A capture failure is logged, not raised -- the record is a by-product

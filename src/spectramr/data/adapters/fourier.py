@@ -14,8 +14,23 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
+from spectramr.core.volume_layout import fold_depth_into_batch
 from spectramr.data.adapters.registry import register_adapter
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
+
+
+def _per_slice(transform, x: torch.Tensor) -> torch.Tensor:
+    """Apply a 2-D transform to each slice of a depth-last ``[B, C, H, W, D]`` volume.
+
+    The centred FFTs act on the last two axes, which on a collated volume are ``(W, D)``.
+    """
+    if x.ndim != 5:
+        return transform(x)
+    (folded,), depth = fold_depth_into_batch(x)
+    out = transform(folded)
+    if out.shape[0] == x.shape[0]:  # a ``[B, C, 1, H, W]`` single slice was squeezed
+        return out.unsqueeze(2)
+    return out.reshape(x.shape[0], depth, *out.shape[1:]).permute(0, 2, 3, 4, 1)
 
 
 @register_adapter(
@@ -46,7 +61,7 @@ class FFTImageToKspace(nn.Module):
         # PREEMPT that, misreading 2-channel real_interleaved data as 2
         # zero-imaginary complex channels — the 2ch→4ch doubling that crashed
         # exp_vf_method_a/c + ib_infonce (cluster VF smoke 2026-06-16).
-        return fft2c(x)
+        return _per_slice(fft2c, x)
 
 
 @register_adapter(
@@ -82,7 +97,7 @@ class IFFTKspaceToImage(nn.Module):
         # real_interleaved k-space into complex 2ch → 4ch downstream, which
         # crashed the VF cross-attention/distillation/IB arms at the model's
         # first conv (cluster VF smoke 2026-06-16). See FFTImageToKspace.
-        return ifft2c(x)
+        return _per_slice(ifft2c, x)
 
 
 @register_adapter(
@@ -91,7 +106,7 @@ class IFFTKspaceToImage(nn.Module):
     bridges_to={"domain": "kspace"},
     # Feeds a k-space model that takes 2-channel real-interleaved input (e.g. FNO)
     # from a complex k-space tensor produced by ``fft_image_to_kspace``.
-    insertion_points=("pre_model",),
+    insertion_points=("pre_model", "pre_loss_target"),
     invertible=True,
     side_effects=(),
 )

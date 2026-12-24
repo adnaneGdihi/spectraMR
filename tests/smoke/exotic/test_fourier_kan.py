@@ -68,7 +68,7 @@ def test_swin_kan_block(batch_size, window_size, dim):
     ),  # Multiple of 4 (num_heads)
 )
 def test_full_fourier_kan_swin(batch_size, img_size, embed_dim):
-    model = FourierKANSwin(in_channels=2, embed_dim=embed_dim, num_layers=2).to(device)
+    model = FourierKANSwin(in_channels=2, embedding_dim=embed_dim, num_layers=2).to(device)
     x = torch.randn(batch_size, 2, img_size, img_size, device=device)
 
     out = model(x)

@@ -12,9 +12,7 @@ Coverage areas (per ``TODO/audit/data_layer_unification_plan.md`` Phase 3):
 4. **Builder dispatch** — ``TorchIOQueueConfig.from_training_config``
    reads from ``modes.train`` / ``modes.val`` when present, falls back
    to legacy fields otherwise.
-5. **Graph early-exit** — ``DataConfigSchema.is_graph_paradigm`` flips
-   true when ``enable_graph_encoding`` is set.
-6. **Frozen invariants** — the resolved ``modes`` is immutable; the
+5. **Frozen invariants** — the resolved ``modes`` is immutable; the
    ``resolve_mode`` helper never returns None.
 """
 from __future__ import annotations
@@ -29,7 +27,7 @@ from spectramr.config.schemas.data import (
     ModeConfigSchema,
     ModeSamplerSchema,
 )
-from spectramr.data.builders.torchio_queue_builder import TorchIOQueueConfig
+from spectramr.data.builders.queue_config import TorchIOQueueConfig
 
 # ── Section 1: legacy → modes derivation ────────────────────────────────────
 
@@ -37,7 +35,7 @@ from spectramr.data.builders.torchio_queue_builder import TorchIOQueueConfig
 def test_legacy_yaml_with_no_modes_block_derives_train_uniform() -> None:
     """A legacy YAML (no ``data.modes``) → train mode is uniform with
     samples_per_volume / queue_length from top-level fields."""
-    c = DataConfigSchema(samples_per_volume=8, queue_length=200)
+    c = DataConfigSchema(sampling={"samples_per_volume": 8, "queue_length": 200})
     train = c.resolve_mode("train")
     assert train.sampler.type == "uniform"
     assert train.sampler.samples_per_volume == 8
@@ -47,7 +45,7 @@ def test_legacy_yaml_with_no_modes_block_derives_train_uniform() -> None:
 
 def test_legacy_yaml_derives_val_full_volume_by_default() -> None:
     """Default val behavior preserves current code: full volumes, no aug."""
-    c = DataConfigSchema(samples_per_volume=8, queue_length=200)
+    c = DataConfigSchema(sampling={"samples_per_volume": 8, "queue_length": 200})
     val = c.resolve_mode("val")
     assert val.sampler.type == "full"
     assert val.sampler.shuffle is False
@@ -80,8 +78,7 @@ def test_user_supplied_mode_block_overrides_legacy_fields() -> None:
     """When the user declares ``data.modes.train``, it wins entirely —
     no merging with legacy fields. CLAUDE.md #9 (no silent fallbacks)."""
     c = DataConfigSchema(
-        samples_per_volume=8,  # legacy
-        queue_length=100,
+        sampling={"samples_per_volume": 8, "queue_length": 100},  # run-level
         modes=DataModesSchema(
             train=ModeConfigSchema(
                 sampler=ModeSamplerSchema(
@@ -99,7 +96,7 @@ def test_partial_overrides_leave_other_modes_legacy_derived() -> None:
     """Declaring only ``modes.train`` doesn't affect val/infer/eval —
     those still derive from legacy fields."""
     c = DataConfigSchema(
-        samples_per_volume=8,
+        sampling={"samples_per_volume": 8},
         modes=DataModesSchema(
             train=ModeConfigSchema(
                 sampler=ModeSamplerSchema(samples_per_volume=32),
@@ -113,23 +110,14 @@ def test_partial_overrides_leave_other_modes_legacy_derived() -> None:
     assert c.resolve_mode("val").sampler.type == "full"
 
 
-def test_user_can_request_uniform_val_for_patch_parity() -> None:
-    """Phase-3 use case: surface patch-edge bias by sampling val
-    patches identically to train."""
-    c = DataConfigSchema(
-        samples_per_volume=8,
-        modes=DataModesSchema(
+def test_patch_val_is_rejected() -> None:
+    """Validation runs on full volumes; no builder patch-samples it."""
+    with pytest.raises(ValidationError, match="full volumes"):
+        DataModesSchema(
             val=ModeConfigSchema(
-                sampler=ModeSamplerSchema(
-                    type="uniform", samples_per_volume=4, shuffle=False,
-                )
+                sampler=ModeSamplerSchema(type="uniform", samples_per_volume=4, shuffle=False)
             )
-        ),
-    )
-    val = c.resolve_mode("val")
-    assert val.sampler.type == "uniform"
-    assert val.sampler.samples_per_volume == 4
-    assert val.sampler.shuffle is False
+        )
 
 
 # ── Section 3: builder dispatch ─────────────────────────────────────────────
@@ -138,17 +126,15 @@ def test_user_can_request_uniform_val_for_patch_parity() -> None:
 def test_queue_builder_reads_from_legacy_when_no_modes_override() -> None:
     """``TorchIOQueueConfig.from_training_config`` must still honor legacy
     YAMLs that don't carry a ``modes`` block (most of the repo today)."""
-    c = DataConfigSchema(samples_per_volume=12, queue_length=200)
+    c = DataConfigSchema(sampling={"samples_per_volume": 12, "queue_length": 200})
     qc = TorchIOQueueConfig.from_training_config(c)
     assert qc.samples_per_volume == 12
     assert qc.queue_length == 200
-    assert qc.use_queue_for_validation is False  # default
 
 
 def test_queue_builder_prefers_modes_train_when_present() -> None:
     c = DataConfigSchema(
-        samples_per_volume=8,  # legacy — should be overridden
-        queue_length=100,
+        sampling={"samples_per_volume": 8, "queue_length": 100},  # overridden by modes.train
         modes=DataModesSchema(
             train=ModeConfigSchema(
                 sampler=ModeSamplerSchema(
@@ -162,53 +148,17 @@ def test_queue_builder_prefers_modes_train_when_present() -> None:
     assert qc.queue_length == 512
 
 
-def test_queue_builder_dispatches_val_uniform_via_modes_block() -> None:
-    """``modes.val.sampler.type == "uniform"`` is the mode-aware
-    equivalent of the legacy ``use_queue_for_validation: true``."""
-    c = DataConfigSchema(
-        samples_per_volume=8,
-        modes=DataModesSchema(
-            val=ModeConfigSchema(
-                sampler=ModeSamplerSchema(type="uniform", samples_per_volume=4)
-            ),
-        ),
-    )
-    qc = TorchIOQueueConfig.from_training_config(c)
-    assert qc.use_queue_for_validation is True
-
-
-# ── Section 4: graph early-exit ─────────────────────────────────────────────
-
-
-def test_is_graph_paradigm_false_by_default() -> None:
-    assert DataConfigSchema().is_graph_paradigm() is False
-
-
-def test_is_graph_paradigm_true_when_graph_encoding_enabled() -> None:
-    """Amendment A: graph datasets bypass the patch/resample pipeline."""
-    c = DataConfigSchema(domain={"enable_graph_encoding": True})
-    assert c.is_graph_paradigm() is True
-
-
-def test_graph_paradigm_with_modes_still_dispatches_modes() -> None:
-    """Graph paradigm CAN carry ``modes`` (e.g., for a sampler or
-    transforms_override); ``is_graph_paradigm`` is purely an
-    early-exit signal for the spatial-sampling layer.
-
-    The downstream builder (Phase 3.5 / Phase 2) consults
-    ``is_graph_paradigm`` to skip GridSampler / Resample only — other
-    mode-aware behavior remains in effect."""
+def test_graph_encoding_domain_keeps_mode_strict_train_parity() -> None:
     c = DataConfigSchema(
         domain={"enable_graph_encoding": True},
         modes=DataModesSchema(
-            train=ModeConfigSchema(transforms_override=[{"name": "noop"}])
+            train=ModeConfigSchema(strict_train_parity=True)
         ),
     )
-    assert c.is_graph_paradigm() is True
-    assert c.resolve_mode("train").transforms_override == [{"name": "noop"}]
+    assert c.resolve_mode("train").strict_train_parity is True
 
 
-# ── Section 5: invariants ───────────────────────────────────────────────────
+# ── Section 4: invariants ───────────────────────────────────────────────────
 
 
 def test_resolve_mode_returns_non_none_for_all_modes() -> None:
@@ -246,7 +196,7 @@ def test_modes_schema_rejects_unknown_keys() -> None:
         DataModesSchema(traain=ModeConfigSchema())  # type: ignore[call-arg]
 
 
-# ── Section 6: edge case — eval role default ────────────────────────────────
+# ── Section 5: edge case — eval role default ────────────────────────────────
 
 
 def test_derived_eval_mode_has_clean_reference_role() -> None:

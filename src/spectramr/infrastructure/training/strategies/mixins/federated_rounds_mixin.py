@@ -1,22 +1,20 @@
-"""Routes a DP strategy's steps through FedAvg / FedBN rounds (``training.federated_config``).
+"""Routes a strategy's steps through FedAvg / FedBN rounds (``training.federated_config``).
 
 Inactive unless the arm declares ``training.federated_config``. Then each training batch
 names its client, :class:`~..federated_rounds.FederatedRoundController` swaps the model
-at block boundaries, DP-SGD is per client (one accountant per site at
-``q_k = batch / n_k``, advanced only on that site's steps, ``epsilon = max_k epsilon_k``),
-and validation scores each site with its own model and reports ``<metric>/site_<name>``.
-The host class supplies the DP state (``DPMixin``) and ``_dp_batch_size``.
+at block boundaries, and validation scores each site with its own model and reports
+``<metric>/site_<name>``. A host that adds DP overrides ``_on_federated_built`` and
+``_on_federated_client`` to keep one accountant per site.
 """
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 
 from spectramr.data.batch_types import read_batch_field
 from spectramr.domain.exceptions import ConfigurationError
-from spectramr.infrastructure.services.privacy.rdp_accountant import RDPAccountant
 
 from ..federated_rounds import FederatedRoundController, build_round_controller
 
@@ -26,9 +24,11 @@ __all__ = ["FederatedRoundsMixin"]
 class FederatedRoundsMixin:
     """Federated rounds over a DP reconstruction strategy."""
 
+    #: train_step delegates to super().train_step on its only return path.
+    applies_pre_loss_target: ClassVar[bool] = True
+    delegates_to_base_train_step: ClassVar[bool] = True
+
     _fed: FederatedRoundController | None = None
-    _fed_accountants: dict[str, RDPAccountant] | None = None
-    _fed_sample_rates: dict[str, float] | None = None
 
     def _federated(self) -> FederatedRoundController | None:
         """The round controller, built on first use (it needs the optimizer and loaders)."""
@@ -41,16 +41,18 @@ class FederatedRoundsMixin:
             self._fed = build_round_controller(
                 self.config, self.env.generator, self.env.opt_g, train
             )
-            sizes = train.client_sizes()
-            self._fed_sample_rates = {
-                c: min(self._dp_batch_size / n, 1.0) for c, n in sizes.items()
-            }
-            self._fed_accountants = {c: RDPAccountant() for c in sizes}
+            self._on_federated_built(train.client_sizes())
             val = loaders.get("val")
             if not hasattr(val, "on_site"):
                 raise ConfigurationError("federated validation needs the per-site val loader")
             val.on_site = self._fed.use_site
         return self._fed
+
+    def _on_federated_built(self, client_sizes: dict[str, int]) -> None:
+        """Hook: a host adding per-site state builds it here."""
+
+    def _on_federated_client(self, client: str) -> None:
+        """Hook: called before each training step with that batch's client."""
 
     def train_step(
         self,
@@ -66,9 +68,7 @@ class FederatedRoundsMixin:
             if client is None:
                 raise RuntimeError("federated round: the batch carries no federated_client tag")
             fed.before_step(client, bool(read_batch_field(batch, "federated_block_end")))
-            if self._dp_enabled:
-                self._accountant = self._fed_accountants[client]
-                self._sample_rate = self._dp_sample_rate = self._fed_sample_rates[client]
+            self._on_federated_client(client)
         return super().train_step(batch, epoch, input_batch, target_batch, **kwargs)
 
     def validation_step(
@@ -99,22 +99,10 @@ class FederatedRoundsMixin:
             self._fed.end_validation()
         super().on_validation_end(metrics)
 
-    def get_epsilon(self) -> float:
-        """Federated: the largest site budget, since each site's data is protected separately."""
-        if not self._fed_accountants:
-            return super().get_epsilon()
-        return max(a.get_epsilon(delta=self._target_delta) for a in self._fed_accountants.values())
-
-    def _resolve_dataset_size(self, priv: Any, data: Any) -> int:
-        balancer = (getattr(getattr(self, "env", None), "data_loaders", None) or {}).get("train")
-        if hasattr(balancer, "client_sizes"):  # the per-site q is set per block
-            return int(sum(balancer.client_sizes().values()))
-        return super()._resolve_dataset_size(priv, data)
-
     def check_strategy_state(self, state: dict[str, Any] | None) -> None:
-        if getattr(getattr(self.config, "training", None), "federated_config", None) is not None:
+        if getattr(self.config.training, "federated_config", None) is not None:
             raise RuntimeError(
-                "federated_dp_conformal: resuming a federated run is not supported; the "
+                "federated: resuming a federated run is not supported; the "
                 "per-site accountants and the round position are not checkpointed"
             )
         super().check_strategy_state(state)

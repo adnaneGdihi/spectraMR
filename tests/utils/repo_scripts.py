@@ -10,7 +10,7 @@ during collection``, and **zero** of the suite's tests executed -- after 37m25s
 spent collecting. Nothing downstream of pytest ran either, so ``make``'s next
 line (mutation testing) and the coverage upload had never once fired.
 
-``tests/unit/scripts/test_dicom_to_nifti.py`` already carried the sibling of this
+``tests/unit/scripts/test_dicom_to_nifti.py`` (removed) carried the sibling of this
 note for the *dependency* variant (#804): "``_load_script`` EXECUTES it at module
 scope, so a missing dep aborts collection for all of tests/unit". The missing
 **script** variant is the same hazard reached by a different absence, and it was
@@ -199,3 +199,17 @@ def skip_if_public_export(reason: str, root: Path | None = None) -> None:
     exported = _export_verdict() if root is None else is_public_export(root)
     if exported:
         pytest.skip(f"public export: {reason}")
+
+
+def importorskip(dotted: str, root: Path | None = None) -> ModuleType:
+    """Import an in-tree module the export may drop: skip there, import strictly here.
+
+    ``pytest.importorskip`` on an in-tree module also skips in the private tree
+    when the module was moved or one of its own imports broke, which turns a
+    broken script into a green run. Named ``importorskip`` so the export gate's
+    guard scan (``test_export_public_tree``) reads the call as the guard it is.
+    """
+    exported = _export_verdict() if root is None else is_public_export(root)
+    if exported:
+        return pytest.importorskip(dotted)
+    return importlib.import_module(dotted)

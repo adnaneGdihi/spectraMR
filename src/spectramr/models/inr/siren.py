@@ -14,6 +14,8 @@ import torch
 import torch.nn as nn
 from torch import Tensor
 
+from spectramr.models.param_roles import register_param_role
+
 
 class SineLayer(nn.Module):
     """Sine activation layer with learnable frequency.
@@ -63,23 +65,11 @@ class SineLayer(nn.Module):
                 self.linear.bias.uniform_(-bound, bound)
 
     def forward(self, x: Tensor) -> Tensor:
-        """Forward pass with sine activation.
-
-        forward method for SineLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass with sine activation."""
         return torch.sin(self.omega_0 * self.linear(x))
 
 
+@register_param_role("film")
 class FiLMLayer(nn.Module):
     """Feature-wise Linear Modulation layer.
 
@@ -127,21 +117,7 @@ class FiLMLayer(nn.Module):
             style: [B, style_dim] conditioning vector
 
         Returns:
-            Modulated features [B, ..., feature_dim]
-
-        forward method for FiLMLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            features (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            style (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Modulated features [B, ..., feature_dim]"""
         gamma = self.gamma_proj(style)  # [B, feature_dim]
         beta = self.beta_proj(style)  # [B, feature_dim]
 
@@ -246,21 +222,7 @@ class SIRENWithFiLM(nn.Module):
             style: [B, style_dim] optional style conditioning
 
         Returns:
-            values: [B, N, out_features] predicted values
-
-        forward method for SIRENWithFiLM.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            coords (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            style (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            values: [B, N, out_features] predicted values"""
         x = self.layers[0](coords)  # First sine layer
 
         film_idx = 0
@@ -332,19 +294,6 @@ class GLVS_INR_Decoder(nn.Module):
         num_frequencies: int = 10,
         omega_0: float = 30.0,
     ):
-        """__init__.
-
-        Args:
-            coord_dim (int): Description.
-            anatomy_dim (int): Description.
-            style_dim (int): Description.
-            hidden_features (int): Description.
-            hidden_layers (int): Description.
-            out_features (int): Description.
-            use_positional_encoding (bool): Description.
-            num_frequencies (int): Description.
-            omega_0 (float): Description.
-        """
         super().__init__()
 
         # Positional encoding
@@ -386,22 +335,7 @@ class GLVS_INR_Decoder(nn.Module):
             style: [B, style_dim] style/modality vector
 
         Returns:
-            intensity: [B, N, 1] predicted intensity values
-
-        forward method for GLVS_INR_Decoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            coords (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            anatomy (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            style (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            intensity: [B, N, 1] predicted intensity values"""
         # Positional encoding
         if self.use_pe:
             coords_enc = self.pos_enc(coords)

@@ -38,6 +38,7 @@ def _make_minimal_config() -> MagicMock:
     cfg.optimization.optimizer.learning_rate = 1e-3
     cfg.optimization.precision.enabled = False
     cfg.optimization.gradient.clip.enabled = False
+    cfg.optimization.gradient.activation_offload = "none"
     cfg.optimization.gradient.clip.value = 1.0
     # schema defaults; bare MagicMock fails StandardOptimizerStepper's raise-on-unknown
     cfg.optimization.gradient.clip.method = "norm"
@@ -276,7 +277,7 @@ def test_verify_strategy_config_raises_on_none_config() -> None:
         stub.config = None  # type: ignore[assignment]
 
     with pytest.raises(ValueError, match="valid config"):
-        stub._verify_strategy_config(expected_modes=())
+        stub._verify_strategy_config()
 
 
 # ---------------------------------------------------------------------------

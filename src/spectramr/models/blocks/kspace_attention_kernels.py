@@ -3,9 +3,9 @@
 One home for the pieces several attention blocks compute identically, so the
 grid, off-grid and wavelet variants cannot drift into computing different things
 under one name (non-negotiable 17): support-restricted linear attention, its
-phase-encode distance bias, normalisation over the acquired support, mask
-alignment across the encoder's k-space crops, and the conjugate-pair-preserving
-token subsample of :class:`~spectramr.models.blocks.dual_domain_attention_kan.RadialBandAttention`.
+phase-encode distance bias and normalisation over the acquired support. Mask
+alignment and the conjugate-pair token subsample live in
+:mod:`spectramr.models.blocks.kspace_grid_geometry`.
 
 Layout facts these kernels rely on: the acquisition mask selects whole
 phase-encode COLUMNS, so the PE axis is ``W`` (dim -1) and readout is ``H``;
@@ -22,6 +22,16 @@ from collections.abc import Callable
 import torch
 from torch import nn
 
+from spectramr.models.blocks.kspace_grid_geometry import conjugate_partner
+
+
+def _at_least_single(t):
+    """Promote a floating or complex tensor to at least float32 / complex64; never demote."""
+    if not isinstance(t, torch.Tensor) or not (t.is_floating_point() or t.is_complex()):
+        return t
+    floor = torch.complex64 if t.is_complex() else torch.float32
+    return t.to(torch.promote_types(t.dtype, floor))
+
 
 def _float32_kernel(fn: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:
     """Run a linear-attention kernel in float32 and return the value dtype.
@@ -35,7 +45,9 @@ def _float32_kernel(fn: Callable[..., torch.Tensor]) -> Callable[..., torch.Tens
     def wrapper(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, *args, **kwargs):
         out_dtype = v.dtype
         with torch.autocast(device_type=q.device.type, enabled=False):
-            up = [t.to(torch.complex64) if t.is_complex() else t.float() for t in (q, k, v)]
+            up = [_at_least_single(t) for t in (q, k, v)]
+            args = tuple(_at_least_single(a) for a in args)
+            kwargs = {key: _at_least_single(a) for key, a in kwargs.items()}
             out = fn(*up, *args, **kwargs)
         return out.to(out_dtype)
 
@@ -47,7 +59,7 @@ def masked_linear_attention(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
-    observed: torch.Tensor,
+    observed: torch.Tensor | None,
     *,
     eps: float = 1e-6,
 ) -> torch.Tensor:
@@ -61,21 +73,26 @@ def masked_linear_attention(
         k: Positive key features; zeroed off ``observed`` here, so a caller
             cannot pass an unmasked key that survives.
         v: Values, real or complex.
-        observed: 1 where acquired; broadcast over the flat ``N`` axis.
+        observed: 1 where acquired; broadcast over the flat ``N`` axis. ``None``
+            means every bin.
         eps: Denominator floor.
 
     Returns:
         ``[B, heads, head_dim_v, N]``.
     """
-    k = k * observed.reshape(observed.shape[0], 1, 1, -1)
+    if observed is not None:
+        k = k * observed.reshape(observed.shape[0], 1, 1, -1)
     # The denominator stays REAL: it is the row normaliser (and, off-grid, the
     # learned density compensation), so it must not rotate the phase it divides.
     denominator = torch.einsum("bhdn,bhd->bhn", q, k.sum(dim=-1)).unsqueeze(2)
+    denominator = denominator.clamp_min(eps)
     if torch.is_complex(v):
-        q, k = q.to(v.dtype), k.to(v.dtype)
+        # Real features against a real (Re, Im) view of v: no complex upcast of q and k.
+        kv = torch.einsum("bhdn,bhenc->bhdec", k, torch.view_as_real(v))
+        numerator = torch.einsum("bhdn,bhdec->bhenc", q, kv).contiguous()
+        return torch.view_as_complex(numerator) / denominator
     kv = torch.einsum("bhdn,bhen->bhde", k, v)
-    numerator = torch.einsum("bhdn,bhde->bhen", q, kv)
-    return numerator / denominator.clamp_min(eps).to(numerator.real.dtype)
+    return torch.einsum("bhdn,bhde->bhen", q, kv) / denominator
 
 
 @_float32_kernel
@@ -205,66 +222,6 @@ class MaskedInstanceNorm2d(nn.Module):
         var = ((x - mean).square() * observed).sum(dim=(-2, -1), keepdim=True) / count
         y = (x - mean) * torch.rsqrt(var + self.eps)
         return y * self.weight.view(1, -1, 1, 1) + self.bias.view(1, -1, 1, 1)
-
-
-def _crop_offset(full: int, size: int) -> int:
-    """Start of the ``size`` window that the encoder's ``KSpaceCrop`` chain leaves.
-
-    Each level crops ``n -> n // 2`` at ``(n - n // 2) // 2``; once an intermediate
-    size is odd, the accumulated offset differs by a column from a one-step
-    centre crop (W = 372 at 46 columns). A size the halving chain does not reach
-    was cropped in one step, so it takes the one-step offset.
-    """
-    offset, n = 0, full
-    while n > size:
-        half = n // 2
-        if half < size:
-            return (full - size) // 2
-        offset += (n - half) // 2
-        n = half
-    return offset if n == size else (full - size) // 2
-
-
-def align_mask_to_grid(mask: torch.Tensor, height: int, width: int) -> torch.Tensor:
-    """Centre-crop an acquisition mask onto a ``[B, 1, height, width]`` feature grid.
-
-    The encoder downsamples with ``KSpaceCrop``, so the level grid IS the centre
-    crop of the full grid and the mask is sliced with the same arithmetic --
-    never interpolated, and never through ``KSpaceCrop`` itself, whose
-    ``/ scale_factor`` would turn a binary mask into halves. Channels reduce by
-    ``amin``: a bin is observed only where every channel observed it.
-    """
-    if mask.dim() != 4:
-        raise ValueError(f"mask must be [B, C, H, W]; got shape {tuple(mask.shape)}")
-    if height > mask.shape[-2] or width > mask.shape[-1]:
-        raise ValueError(
-            f"feature grid ({height}, {width}) is larger than the mask "
-            f"({mask.shape[-2]}, {mask.shape[-1]}); the mask must be the full-resolution one"
-        )
-    cropped = crop_to_level_grid(mask, height, width)
-    return (cropped.amin(dim=1, keepdim=True) > 0).to(mask.dtype)
-
-
-def crop_to_level_grid(plane: torch.Tensor, height: int, width: int) -> torch.Tensor:
-    """Slice a full-resolution ``[..., H, W]`` plane onto an encoder level's grid.
-
-    The window is the one the ``KSpaceCrop`` chain leaves, and values are not
-    rescaled: a mask or a coordinate keeps its full-grid meaning at every level.
-    """
-    full_h, full_w = plane.shape[-2], plane.shape[-1]
-    if height > full_h or width > full_w:
-        raise ValueError(
-            f"feature grid ({height}, {width}) is larger than the plane "
-            f"({full_h}, {full_w}); the plane must be the full-resolution one"
-        )
-    start_h, start_w = _crop_offset(full_h, height), _crop_offset(full_w, width)
-    return plane[..., start_h : start_h + height, start_w : start_w + width]
-
-
-def conjugate_partner(flat_idx: torch.Tensor, height: int, width: int) -> torch.Tensor:
-    """Flat index of the ``k -> -k`` partner about DC at ``(H // 2, W // 2)``."""
-    row, col = flat_idx // width, flat_idx % width
-    return ((2 * (height // 2) - row) % height) * width + (2 * (width // 2) - col) % width
 
 
 @torch.no_grad()

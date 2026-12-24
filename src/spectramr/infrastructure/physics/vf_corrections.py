@@ -157,21 +157,7 @@ class GNLUnwarpingOperator(nn.Module):
             flow: Displacement field ``[1, 2, H, W]`` (normalised coords).
 
         Returns:
-            Corrected image ``[B, C, H, W]``.
-
-        forward method for GNLUnwarpingOperator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            image (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            flow (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Corrected image ``[B, C, H, W]``."""
         B = image.shape[0]
 
         # Build sampling grid: base + flow
@@ -251,21 +237,7 @@ class BiasFieldCorrector(nn.Module):
             bias_field: Sparse bias field ``[B, 1, H, W]`` (0 = unknown).
 
         Returns:
-            Corrected image ``[B, C, H, W]``.
-
-        forward method for BiasFieldCorrector.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            image (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            bias_field (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Corrected image ``[B, C, H, W]``."""
         # Smooth the sparse bias field to get full-FOV estimate
         nonzero = (bias_field.abs() > 1e-6).float()
         filled = self._gaussian_smooth(bias_field * nonzero, self.smooth_sigma)
@@ -519,22 +491,7 @@ class EPINyquistGhostCorrector(nn.Module):
             phi_1: 1st order phase error ``[B]``.
 
         Returns:
-            Ghost-corrected k-space ``[B, 1, H, W]``.
-
-        forward method for EPINyquistGhostCorrector.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            kspace (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            phi_0 (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            phi_1 (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Ghost-corrected k-space ``[B, 1, H, W]``."""
         B, C, H, W = kspace.shape
         kx = torch.linspace(-0.5, 0.5, W, device=kspace.device)
 
@@ -722,21 +679,7 @@ class RespiratoryBinningAverager(nn.Module):
             reference_idx: Which bin is the reference state.
 
         Returns:
-            Averaged image ``[1, C, H, W]`` with √N SNR boost.
-
-        forward method for RespiratoryBinningAverager.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            frames (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            reference_idx (int): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Averaged image ``[1, C, H, W]`` with √N SNR boost."""
         # Simple coherent average (non-rigid registration would be external)
         return frames.mean(dim=0, keepdim=True)
 
@@ -839,21 +782,7 @@ class SubVoxelSuperResolution(nn.Module):
             shifts: ``[N, 2]`` sub-pixel shifts (dy, dx) in LR pixels.
 
         Returns:
-            Super-resolved image ``[1, C, H_hr, W_hr]``.
-
-        forward method for SubVoxelSuperResolution.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            lr_frames (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            shifts (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Super-resolved image ``[1, C, H_hr, W_hr]``."""
         N, C, H_lr, W_lr = lr_frames.shape
         s = self.upscale_factor
         H_hr, W_hr = H_lr * s, W_lr * s

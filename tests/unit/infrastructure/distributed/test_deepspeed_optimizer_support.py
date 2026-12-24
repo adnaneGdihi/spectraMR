@@ -147,20 +147,26 @@ class TestSchemaRules:
 
 class TestMixedPrecisionPolicy:
     def test_gradients_reduce_in_float32_by_default(self) -> None:
-        from spectramr.infrastructure.distributed.fsdp_wrap import _resolve_mixed_precision_policy
+        from spectramr.infrastructure.distributed.fsdp_wrap_plan import (
+            _resolve_mixed_precision_policy,
+        )
 
         policy = _resolve_mixed_precision_policy("bf16")
         assert policy.param_dtype == torch.bfloat16
         assert policy.reduce_dtype == torch.float32
 
     def test_match_param_reduces_in_the_parameter_dtype(self) -> None:
-        from spectramr.infrastructure.distributed.fsdp_wrap import _resolve_mixed_precision_policy
+        from spectramr.infrastructure.distributed.fsdp_wrap_plan import (
+            _resolve_mixed_precision_policy,
+        )
 
         policy = _resolve_mixed_precision_policy("bf16", "match_param")
         assert policy.reduce_dtype == torch.bfloat16
 
     def test_null_disables_the_policy(self) -> None:
-        from spectramr.infrastructure.distributed.fsdp_wrap import _resolve_mixed_precision_policy
+        from spectramr.infrastructure.distributed.fsdp_wrap_plan import (
+            _resolve_mixed_precision_policy,
+        )
 
         assert _resolve_mixed_precision_policy(None) is None
 

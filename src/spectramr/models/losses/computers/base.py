@@ -5,16 +5,19 @@ Unified SSOT pattern for loss computation across all training paradigms.
 
 import logging
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Self
 
 import torch
 
+from spectramr.core.step0_probe import active_loss_sinks
 from spectramr.domain.exceptions import ConfigurationError
 from spectramr.models.losses.weights import (
     LossWeightTable,
     build_loss_weight_table,
     resolve_loss_weight,
+    zero_weight_cause,
 )
 
 _logger = logging.getLogger(__name__)
@@ -87,6 +90,54 @@ class LossOutput:
         )
 
 
+#: Component key under which a computer reports its substitution count.
+NONFINITE_SUBSTITUTIONS_KEY = "loss_nonfinite_substitutions"
+
+
+class NonFiniteSubstitutionCounter:
+    """Run total of non-finite losses that ``nan_to_num`` replaced, kept on device.
+
+    The substitution itself is #2281's open decision; this keeps it from being
+    silent. The count stays a device tensor so the step pays no host read, and it
+    reaches ``training_metrics.csv`` through the loss components the loop already
+    reads at its logging cadence. A cumulative total, because the loop samples the
+    components only every ``logging.intervals.log`` steps.
+    ``observe`` counts only a loss that requires grad: that is a substitution training
+    backpropagates through, and validation runs under ``no_grad``. ``add`` also takes
+    the components ``_stack_components`` skipped (zero-weight, or under ``no_grad``).
+    """
+
+    def __init__(self) -> None:
+        self._total: torch.Tensor | None = None
+
+    def observe(self, loss: torch.Tensor) -> None:
+        if not loss.requires_grad:
+            return
+        bad = (~torch.isfinite(loss.detach())).sum().to(torch.float32)
+        self.add(bad)
+
+    def add(self, count: torch.Tensor) -> None:
+        """Add a device count, e.g. loss components ``_stack_components`` dropped."""
+        if self._total is None or self._total.device != count.device:
+            self._total = count.to(torch.float32)
+        else:
+            self._total = self._total + count.to(torch.float32)
+
+    @property
+    def total(self) -> torch.Tensor | None:
+        return self._total
+
+    def report_into(self, components: dict[str, torch.Tensor], like: torch.Tensor) -> None:
+        """Add the count AFTER stacking, so it is logged but never summed into a loss.
+
+        Stamped on every call, as a zero on ``like``'s device until the first
+        substitution, so a strategy that declares the column never leaves it empty.
+        """
+        if self._total is None:
+            self._total = torch.zeros((), dtype=torch.float32, device=like.device)
+        components[NONFINITE_SUBSTITUTIONS_KEY] = self._total
+
+
 class BaseLossComputer(torch.nn.Module, ABC):
     """Abstract base for all loss computation - SSOT pattern.
 
@@ -108,22 +159,43 @@ class BaseLossComputer(torch.nn.Module, ABC):
     #: ``training_loop.resolve_producer_declared_columns``).
     stamped_component_keys: ClassVar[frozenset[str]] = frozenset()
 
-    def __init__(self, config: Any, device: torch.device = DEFAULT_LOSS_DEVICE):
+    def __init__(
+        self,
+        config: Any,
+        device: torch.device = DEFAULT_LOSS_DEVICE,
+        losses: Mapping[str, torch.nn.Module | None] | None = None,
+    ):
         """Initialize loss computer.
 
         Args:
             config: Configuration object with loss settings
             device: Compute device (cpu or cuda)
+            losses: The run's loss modules as the director built them (``env.losses``)
         """
         super().__init__()
+        if losses is not None and not isinstance(losses, Mapping):
+            raise TypeError(f"losses must be a mapping of loss modules, got {type(losses)}")
         self.config = config
         self.device = device
+        self._env_losses = losses
         # Dynamic per-step loss-term weight overrides. The training strategy
         # assigns this each step from ``loop_state.loss_weight_overrides`` (the
         # LossScheduleController seam) before calling :meth:`compute`. Empty by
         # default => no scheduling => existing static-config behavior.
         self.scheduled_weights: dict[str, float] = {}
+        # Every computer counts the terms ``_stack_components`` skips; a subclass that
+        # stamps the count declares it in ``stamped_component_keys``.
+        self._nonfinite = NonFiniteSubstitutionCounter()
         self._initialize_losses()
+
+    def _director_losses(self) -> dict[str, torch.nn.Module | None]:
+        """The director's loss modules; a run builds its loss stack once (non-negotiable 26)."""
+        if self._env_losses is None:
+            raise ConfigurationError(
+                f"{type(self).__name__} reads its loss modules from the run's env.losses; "
+                "construct it with losses=env.losses instead of building a second stack."
+            )
+        return dict(self._env_losses)
 
     def to(self, *args: Any, **kwargs: Any) -> Self:
         """Override to() to also update self.device."""
@@ -205,7 +277,7 @@ class BaseLossComputer(torch.nn.Module, ABC):
         return table
 
     def _get_loss_weight(
-        self, loss_name: str, epoch: int = 0, iteration: int = 0, **kwargs: Any
+        self, loss_name: str, epoch: int = 0, *, iteration: int, **kwargs: Any
     ) -> float:
         """The weight for ``loss_name``. Delegates to the loss-weight SSOT.
 
@@ -223,6 +295,17 @@ class BaseLossComputer(torch.nn.Module, ABC):
             scheduled=getattr(self, "scheduled_weights", None),
             iteration=iteration,
         )
+
+    def _zero_weight_cause(self, loss_name: str, iteration: int) -> str:
+        """Why the weight SSOT zeroes ``loss_name`` now; read by the step-0 trace only."""
+        cause = zero_weight_cause(
+            self._weight_table,
+            loss_name,
+            scheduled=getattr(self, "scheduled_weights", None),
+            iteration=iteration,
+        )
+        # The SSOT weight is nonzero, so this computer's own schedule zeroed it.
+        return cause or "computer_schedule"
 
     def _weighted_loss(
         self,
@@ -263,9 +346,14 @@ class BaseLossComputer(torch.nn.Module, ABC):
             iteration: Current iteration for scheduling
 
         Returns:
-            Total weighted loss. When no component survives (none given, or every
-            one non-finite) this is a ``requires_grad`` leaf with no ``grad_fn``,
-            which the backward guard (``ensure_backward_ready``) refuses.
+            Total weighted loss. While grad is enabled, a non-finite component with a
+            nonzero applied weight is kept in the sum, so the total is non-finite and
+            the step's collective non-finite check (the loop's ``NonFiniteMonitor``,
+            or the DeepSpeed fp32 gradient check) stops the run on every rank
+            together. A zero-weight non-finite component, and any non-finite one
+            under ``no_grad``, is skipped and counted. When no component survives
+            this is a ``requires_grad`` leaf with no ``grad_fn``, which the backward
+            guard (``ensure_backward_ready``) refuses.
         """
         present = [(name, val) for name, val in components.items() if val is not None]
         n_candidates = len(present)
@@ -279,36 +367,65 @@ class BaseLossComputer(torch.nn.Module, ABC):
         finite = [
             next(finite_iter) if isinstance(val, torch.Tensor) else True for _, val in present
         ]
-
+        training = torch.is_grad_enabled()
         # The seed must not require grad: a leaf seed gives the total a ``grad_fn``
         # even when no component is connected to the model (a prediction made under
         # ``no_grad``), which lets that total past the backward guard.
         total = torch.zeros((), device=self.device)
         n_skipped = 0
-        applied_weight_sum = 0.0  # Σ|weight| over finite (surviving) components
+        kept_nonfinite: list[str] = []
+        applied_weight_sum = 0.0  # Σ|weight| over summed components
+        sinks = active_loss_sinks()
         for (loss_name, loss_val), is_finite in zip(present, finite, strict=True):
-            if not is_finite:
-                n_skipped += 1
-                _logger.warning(
-                    "[LossComputer] Skipping NaN/Inf loss component '%s' "
-                    "(value=%s). This may indicate numerical instability "
-                    "in the model forward pass.",
-                    loss_name,
-                    loss_val.item() if loss_val.numel() == 1 else "tensor",
-                )
-                continue
-
             if weights and loss_name in weights:
                 weight = weights[loss_name]
             else:
                 weight = self._get_loss_weight(loss_name, epoch=epoch, iteration=iteration)
+            for sink in sinks:
+                sink.observe_term(
+                    loss_name,
+                    loss_val,
+                    weight,
+                    grad_enabled=training,
+                    zero_cause=lambda n=loss_name, w=weights: (
+                        "caller_supplied" if w and n in w else self._zero_weight_cause(n, iteration)
+                    ),
+                )
+
+            if not is_finite:
+                # Dropping a weighted term in training would change the objective while
+                # the total stays finite; keeping it lets the collective check stop the
+                # run on every rank. A rank-local raise here would hang the peers.
+                if training and float(weight) != 0.0:
+                    kept_nonfinite.append(loss_name)
+                else:
+                    n_skipped += 1
+                    _logger.warning(
+                        "[LossComputer] Skipping NaN/Inf loss component '%s' (weight=%s, "
+                        "grad=%s). This may indicate numerical instability in the model "
+                        "forward pass.",
+                        loss_name,
+                        weight,
+                        training,
+                    )
+                    continue
 
             applied_weight_sum += abs(float(weight))
             total = total + weight * loss_val
 
-        # Neither exit raises here. The all-NaN leaf is refused at the backward
-        # guard (whether it should raise earlier is #1986); the dead-loss total is
-        # grad-connected, and its persistent form is the dead_loss detector's job.
+        if kept_nonfinite:
+            _logger.error(
+                "[LossComputer] Non-finite weighted loss component(s) %s at iteration %d; "
+                "kept in the total so the step's non-finite check stops the run.",
+                kept_nonfinite,
+                iteration,
+            )
+        counter = getattr(self, "_nonfinite", None)
+        if n_skipped and counter is not None:
+            counter.add(total.new_full((), float(n_skipped)))
+
+        # The all-NaN leaf is refused at the backward guard (#1986); the dead-loss
+        # total is grad-connected, and its persistent form is the dead_loss detector's.
         if n_skipped == n_candidates:
             _logger.error(
                 "[LossComputer] SILENT NaN COLLAPSE: all %d loss component(s) "
@@ -322,7 +439,7 @@ class BaseLossComputer(torch.nn.Module, ABC):
         if applied_weight_sum == 0.0:
             # Only the warm-up gate can explain a zero objective, and only before it lifts;
             # a training step with none would back-propagate zeros and report success (#177).
-            if torch.is_grad_enabled() and iteration >= self._weight_table.warmup_iterations:
+            if torch.is_grad_enabled() and not self._weight_table.in_warmup(iteration):
                 raise ConfigurationError(
                     f"Loss objective is zero: all {n_candidates - n_skipped} finite loss "
                     "component(s) are weighted to 0.0 after warm-up. Declare a weighted term "
@@ -352,6 +469,8 @@ class BaseLossComputer(torch.nn.Module, ABC):
 
 
 __all__ = [
+    "NONFINITE_SUBSTITUTIONS_KEY",
     "BaseLossComputer",
     "LossOutput",
+    "NonFiniteSubstitutionCounter",
 ]

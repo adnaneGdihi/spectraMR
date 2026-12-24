@@ -55,7 +55,7 @@ from spectramr.data.annotations.fastmri_plus import LesionBox, YOrigin, pooled_l
 from spectramr.data.annotations.fastmri_plus_classes import LesionGroup, is_poolable
 from spectramr.data.annotations.manifest_qc import verify_approval
 from spectramr.data.annotations.matched_control import sample_matched_controls
-from spectramr.data.datasets.contrast_grid import (
+from spectramr.data.index.contrast_grid import (
     ContrastMismatchError,
     brain_filename_contrast,
     resolve_brain_contrast,

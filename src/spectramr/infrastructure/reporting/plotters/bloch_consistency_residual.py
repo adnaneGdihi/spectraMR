@@ -22,9 +22,8 @@ import pandas as pd
 from spectramr.infrastructure.reporting.metadata import (
     RunMetadata,
     stamp_figure,
-    write_sidecar,
 )
-from spectramr.infrastructure.reporting.style import colour_for, use_default_style, save_plot
+from spectramr.infrastructure.reporting.style import colour_for, save_plot, use_default_style
 
 logger = logging.getLogger(__name__)
 

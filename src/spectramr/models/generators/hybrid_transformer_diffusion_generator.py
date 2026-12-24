@@ -111,16 +111,6 @@ class WindowAttention(nn.Module):
         attn_drop=0.0,
         proj_drop=0.0,
     ):
-        """__init__.
-
-        Args:
-            dim (Any): Description.
-            window_size (Any): Description.
-            num_heads (Any): Description.
-            qkv_bias (Any): Description.
-            attn_drop (Any): Description.
-            proj_drop (Any): Description.
-        """
         super().__init__()
         self.dim = dim
         self.window_size = (window_size, window_size)
@@ -157,27 +147,6 @@ class WindowAttention(nn.Module):
         nn.init.trunc_normal_(self.relative_position_bias_table, std=0.02)
 
     def forward(self, x, mask=None):
-        """forward.
-
-        Args:
-            x (Any): Description.
-            mask (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for WindowAttention.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         B_, N, C = x.shape
         qkv = (
             self.qkv(x)
@@ -225,17 +194,6 @@ class ViTBlock(nn.Module):
         layer_norm_strategy="pre",
         layer_norm_eps=1e-6,
     ):
-        """__init__.
-
-        Args:
-            dim (Any): Description.
-            heads (Any): Description.
-            dim_head (Any): Description.
-            mlp_dim (Any): Description.
-            dropout (Any): Description.
-            layer_norm_strategy (Any): Description.
-            layer_norm_eps (Any): Description.
-        """
         super().__init__()
         # Import attention and feed-forward from centralized components
         from ..transformer.components import FeedForward, MultiHeadSelfAttention
@@ -260,25 +218,6 @@ class ViTBlock(nn.Module):
         )
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for ViTBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = self.norm1(x, self.attention)
         x = self.norm2(x, self.ff)
         return x
@@ -299,19 +238,6 @@ class HybridSwinBlock(nn.Module):
         layer_norm_strategy="pre",
         layer_norm_eps=1e-6,
     ):
-        """__init__.
-
-        Args:
-            dim (Any): Description.
-            input_resolution (Any): Description.
-            num_heads (Any): Description.
-            window_size (Any): Description.
-            shift_size (Any): Description.
-            mlp_ratio (Any): Description.
-            dropout (Any): Description.
-            layer_norm_strategy (Any): Description.
-            layer_norm_eps (Any): Description.
-        """
         super().__init__()
         self.input_resolution = input_resolution
         self.window_size = window_size
@@ -384,25 +310,6 @@ class HybridSwinBlock(nn.Module):
             self.attn_mask = None
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for HybridSwinBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         H, W = self.input_resolution
         B, L, C = x.shape
         shortcut = x
@@ -461,12 +368,12 @@ class HybridTransformerDiffusionGenerator(nn.Module, IGenerator):
         self,
         in_channels=1,
         out_channels=1,
-        time_dim=256,
+        time_embedding_dim=256,
         image_size=256,
         patch_size=16,
         dim=512,
         depth=6,
-        heads=8,
+        num_heads=8,
         mlp_dim=1024,
         window_size=8,
         dropout=0.1,
@@ -477,27 +384,6 @@ class HybridTransformerDiffusionGenerator(nn.Module, IGenerator):
         beta_start=1e-4,
         beta_end=2e-2,
     ):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            out_channels (Any): Description.
-            time_dim (Any): Description.
-            image_size (Any): Description.
-            patch_size (Any): Description.
-            dim (Any): Description.
-            depth (Any): Description.
-            heads (Any): Description.
-            mlp_dim (Any): Description.
-            window_size (Any): Description.
-            dropout (Any): Description.
-            bilinear (Any): Description.
-            layer_norm_strategy (Any): Description.
-            layer_norm_eps (Any): Description.
-            T (Any): Description.
-            beta_start (Any): Description.
-            beta_end (Any): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -511,10 +397,10 @@ class HybridTransformerDiffusionGenerator(nn.Module, IGenerator):
 
         # Time embedding
         self.time_embed = nn.Sequential(
-            SinusoidalPositionEmbeddings(time_dim),
-            nn.Linear(time_dim, time_dim * 4),
+            SinusoidalPositionEmbeddings(time_embedding_dim),
+            nn.Linear(time_embedding_dim, time_embedding_dim * 4),
             nn.GELU(),
-            nn.Linear(time_dim * 4, dim),
+            nn.Linear(time_embedding_dim * 4, dim),
         )
 
         # Patch embedding
@@ -541,8 +427,8 @@ class HybridTransformerDiffusionGenerator(nn.Module, IGenerator):
                 self.transformer_blocks.append(
                     ViTBlock(
                         dim,
-                        heads,
-                        dim // heads,
+                        num_heads,
+                        dim // num_heads,
                         mlp_dim,
                         dropout,
                         layer_norm_strategy=layer_norm_strategy,
@@ -555,7 +441,7 @@ class HybridTransformerDiffusionGenerator(nn.Module, IGenerator):
                     HybridSwinBlock(
                         dim,
                         input_resolution=patches_resolution,
-                        num_heads=heads,
+                        num_heads=num_heads,
                         window_size=window_size,
                         shift_size=window_size // 2 if (i // 2) % 2 == 1 else 0,
                         mlp_ratio=mlp_dim / dim,
@@ -620,27 +506,6 @@ class HybridTransformerDiffusionGenerator(nn.Module, IGenerator):
         return (gamma_noise - degrees_of_freedom) / math.sqrt(2 * degrees_of_freedom)
 
     def forward(self, x, t):
-        """forward.
-
-        Args:
-            x (Any): Description.
-            t (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for HybridTransformerDiffusionGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            t (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         b, c, h, w = x.shape
 
         # Time embedding
@@ -766,7 +631,7 @@ def create_hybrid_transformer_diffusion_generator(
     return HybridTransformerDiffusionGenerator(
         in_channels=in_channels,
         out_channels=out_channels,
-        time_dim=time_dim,
+        time_embedding_dim=time_dim,
         layer_norm_strategy=layer_norm_strategy,
         layer_norm_eps=layer_norm_eps,
         **kwargs,

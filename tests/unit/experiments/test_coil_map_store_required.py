@@ -2,7 +2,7 @@
 
 Under ``coil_maps_missing: estimate`` an empty store does not fail: the loader
 runs ESPIRiT on every slice load (0.8-2.3 s single-threaded, #2339). On the
-first protocol-v2 runs on sabine that fallback took about 57 % of wall time and
+first protocol-v2 runs on the cluster that fallback took about 57 % of wall time and
 stretched each validation pass to 27-49 min, and nothing reported it beyond one
 warning per worker. ``raise`` turns the empty store into a startup error.
 
@@ -17,11 +17,13 @@ from typing import Any
 import pytest
 import yaml
 
+from tests.utils.corpus import tracked_yamls
+
 _INPROGRESS = Path(__file__).resolve().parents[3] / "experiments" / "inprogress"
 _ARMS = sorted(
     arm
     for cohort in ("n2n", "self_supervised")
-    for arm in (_INPROGRESS / cohort).glob("*.yaml")
+    for arm in tracked_yamls(_INPROGRESS / cohort, recursive=False)
     if ((yaml.safe_load(arm.read_text()) or {}).get("data") or {}).get("coil_maps_root")
 )
 

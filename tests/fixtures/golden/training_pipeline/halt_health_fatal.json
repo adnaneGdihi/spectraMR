@@ -1,0 +1,29 @@
+{
+ "final_weights": null,
+ "result": {
+  "error": "[cohort_metric_refusal Pre-Flight] planted fatal fix: planted hint",
+  "success": false
+ },
+ "run": {
+  "checkpoints": {},
+  "files": [],
+  "final_metrics": null,
+  "run_summary": {
+   "best_weights_restored": null,
+   "error": null,
+   "error_type": null,
+   "final_loss": null,
+   "success": null,
+   "validation_events": null
+  },
+  "run_summary_keys": [],
+  "training_rows": [],
+  "validation_rows": []
+ },
+ "trace": [
+  "seed_libraries(seed=42,rank=0,phase=init):enter",
+  "seed_libraries:exit rng=8bbe1ffa5a",
+  "validate_config_health:enter rng=8bbe1ffa5a",
+  "validate_config_health:exit rng=8bbe1ffa5a"
+ ]
+}

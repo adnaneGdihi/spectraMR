@@ -1,0 +1,152 @@
+"""Loss spellings that used to be aliases and are now errors."""
+
+from __future__ import annotations
+
+# Former alias=canonical pairs, frozen when aliases were removed (2026-11-26). Read ONLY to
+# name the replacement in an unknown-name error; never to resolve a name.
+_PAIRS = """
+adc_monoexp=dwi_adc_monoexp advancedphysicsloss=qmap_physics_advanced
+ambient_dps_consistency=ambient_consistency ambientconsistency=ambient_consistency
+anat_lock=mind_ssc anatomy_jacobian=jacobian_anatomy anti_hallucination_dice=segmentation_dice
+backgroundsuppressionloss=background_suppression band_split=spectral_band_split
+bce_logits=bce_with_logits bcewithlogits=bce_with_logits beltrami=beltrami_diagnostic
+beltramidiagnostic=beltrami_diagnostic benamou_brenier=dynamic_ot
+bendingenergyloss=bending_energy betatcvaeloss=beta_tc_vae binary_cross_entropy=bce
+binary_crossentropy=bce biophysicalflowloss=biophysical_flow bits_per_dim=nll_bits_per_dim
+bloch_synthesis_consistency=bloch_signal_synthesis_consistency
+blochresidualloss=bloch_residual
+blochsignalsynthesisconsistencyloss=bloch_signal_synthesis_consistency
+bottomley_consistency=contrast_consistency bpd=nll_bits_per_dim
+byol_loss=ema_self_distillation cacd=contrastive_anatomy_disentanglement
+cacontrastiveloss=contrastive_anatomy_disentanglement ce=cross_entropy
+cellular_sheaf=sheaf_consistency cfm=conditional_flow_matching
+cfmloss=conditional_flow_matching charbonnierloss=charbonnier
+coil_null_residual=coil_subspace_residual complex_gradient=complex_spatial_gradient
+complex_l2=complex_mse complexgradientloss=complex_spatial_gradient complexl1loss=complex_l1
+complexmseloss=complex_mse compositeganloss=gan_composite
+concomitantphaseresidualloss=concomitant_phase_residual
+connes_intertwining=spectral_triple_intertwining
+contrastconsistencyloss=contrast_consistency contrastiveloss=contrastive cpc=infonce_critic
+crossentropy=cross_entropy cubicalphwasserstein=cubical_ph_w2 cutloss=cut_patch_nce
+cycle=cycle_consistency cycleconsistencyloss=cycle_consistency
+dataconsistencyloss=data_consistency deepsupervisionloss=deep_supervision
+dictionary_match_consistency=mrf_dictionary_match diffusion_huber=smooth_l1
+diffusion_posterior_sampling=dps_data_fit diffusionmseloss=diffusion_mse
+dinov2perceptualloss=dino_perceptual divergencefreeloss=divergence_free
+domain_adv_grl=domain_adversarial_grl domainadversarialloss=domain_adversarial
+dps=dps_data_fit dpsloss=dps_data_fit dwiadcmonoexploss=dwi_adc_monoexp
+edgepreservationloss=edge_consistency ei_loss=equivariant_ssl_recon
+emadistillationloss=ema_self_distillation emd=sinkhorn
+equivariance_defect_se3=se3_equivariance_defect equivariant_recon=equivariant_ssl_recon
+equivariantimagingloss=equivariant_ssl_recon evidential_regression=evidential
+ffl_radial=focal_frequency_radial field_flow=field_flow_velocity
+fisher_rao_flow=fisher_rao_geodesic flow_matching=conditional_flow_matching
+flow_smoothness=smoothness_loss focal_frequency_parabolic=focal_frequency_radial
+focalfrequencyloss=focal_frequency fr_geodesic=fisher_rao_geodesic
+frame_incoherence=frame_coherence freq=frequency frequency_domain=frequency_domain_consistency
+frequencydomainloss=frequency_domain_consistency frequencyloss=frequency
+front_door_adjustment=frontdoor_criterion frontdoor_federated_loss=frontdoor_criterion
+frontdoor_scanner_loss=frontdoor_criterion gan_bce=gan_standard gan_vanilla=gan_standard
+ghostsuppressionloss=ghost_suppression gnlconsistencyloss=gnl_consistency
+gradientloss=explicit_gradient gramstyleloss=gram_style graphconsistencyloss=graph_consistency
+gsurekspaceloss=gsure_kspace helmholtz_hodge=hodge_decomposition helmholtzloss=helmholtz_pde
+herm_symmetry=hermitian_symmetry hessian=hessian_schatten het_ulf_nll=heteroscedastic_ulf
+hfenloss=hfen high_frequency_error=hfen high_frequency_error_norm=hfen
+highfrequencyerrornorm=hfen highfrequencyresidualloss=high_frequency_residual hinge=gan_hinge
+hingeloss=gan_hinge hinton_distillation=knowledge_distillation
+histogramconsistencyloss=histogram_consistency hjb_trajectory=hjb_residual
+hjb_waveform=hjb_residual hodge_motion=hodge_decomposition huberloss=huber
+identity=identity_preservation identityloss=identity_preservation
+incompressibility=hyperelastic_jacobian infonce=infonce_critic
+information_geometry_geodesic=fisher_rao_geodesic inter_frame_consistency=temporal_consistency
+inverseconsistencyloss=inverse_consistency invertedfocalfrequencyloss=focal_frequency
+j_invariant=noise2self jacobian_det=hyperelastic_jacobian jacobiananatomyloss=jacobian_anatomy
+jacobiandeterminantloss=jacobian_determinant kd=knowledge_distillation
+kdloss=knowledge_distillation kendall_gal_multi_contrast=masked_uncertainty_multi_contrast
+kernelized_stein_discrepancy=stein_discrepancy kl_divergence=kl kldivergenceloss=kl
+knowledge_informed_ot=kidot koopman_dmd_residual=koopman_linearity
+koopman_linearity_residual=koopman_linearity ksd=stein_discrepancy kspace=spectral_kspace
+kspace_energy_conservation=energy_conservation kspace_l1=kspace_l1_sparsity
+kspaceconsistencyttaloss=kspace_consistency_tta latent_ortho=latent_orthogonality
+latent_swap=latent_consistency latent_vq=vq latentconsistencyloss=latent_consistency
+latentdiffusionloss=latent_diffusion latentregularizationloss=latent_regularization
+latentvqloss=vq lip_penalty=lipschitz_spectral_penalty
+lipschitz_penalty=lipschitz_spectral_penalty lncc_loss=local_cross_correlation_loss
+lnccloss=lncc local_ncc=lncc logspectralloss=log_spectral
+logspectralphaseloss=log_spectral_phase loraks=hankel_low_rank lpipsloss=lpips lsgan=gan_lsgan
+lsganloss=gan_lsgan mae=l1 magnitude_phase_kspace=kspace_magnitude_phase
+magnitudetvloss=magnitude_tv manifold_smoothness=storm marker=marker_corruption
+marker_disc=marker_masked_discriminator marker_noise_cal=diffusion_variance_calibration
+marker_vae=marker_conditioned_vae markercorruptionloss=marker_corruption
+maskeduncertaintymulticontrast=masked_uncertainty_multi_contrast maximum_mean_discrepancy=mmd
+mcg_dps=dps_data_fit mean_absolute_error=l1 mean_squared_error=l2 mi=mutual_information
+miloss=mutual_information mind_loss=mind_ssc mindsscloss=mind_ssc mmdloss=mmd
+modalityswaploss=modality_swap morita_morphism=spectral_triple_intertwining
+mrfdictionarymatchloss=mrf_dictionary_match ms-ssim=ms_ssim mse=l2 msssimloss=ms_ssim
+multimaskssduloss=multi_mask_ssdu mutual_coherence_penalty=frame_coherence
+mutual_info=mutual_information n2n=noise2noise n2self=noise2self ncchi_dc=ncchi_consistency
+ncchi_gsure=gsure_kspace ncchiconsistency=ncchi_consistency nig_loss=evidential
+nlr=patch_low_rank noise2noiseloss=noise2noise noise2selfloss=noise2self
+noncartesiangraphloss=non_cartesian_graph noncentral_chi_consistency=ncchi_consistency
+ot_cfm=ot_conditional_flow_matching ot_flow=dynamic_ot
+ot_flow_matching=ot_conditional_flow_matching otcfmloss=ot_conditional_flow_matching
+parallelimagingkspaceloss=parallel_imaging_kspace parseval_energy=energy_conservation
+patch_nce=cut_patch_nce patchnceloss=cut_patch_nce pde=helmholtz_pde
+pearl_frontdoor=frontdoor_criterion perceptuallatentloss=perceptual_latent
+perceptualloss=perceptual persistent_homology_w2=cubical_ph_w2
+persistenthomologyloss=topological ph_w2=cubical_ph_w2
+phase_smoothness=phase_smoothness_complex physicsconstraintloss=physics_constraint
+physicsforwardloss=qmap_physics physicsinformedloss=physics_informed pinn_marker=marker_prior
+pisco=pisco_self_consistency pmagloballoss=pma_global
+primary_decomposition=primary_ideal_membership r1regularizationloss=r1_regularization
+radialfocalfrequencyloss=focal_frequency_radial ralsgan=gan_ralsgan ralsganloss=gan_ralsgan
+rectifiedflowloss=rectified_flow red_diffusion=red_diff reddiffloss=red_diff
+reflow=rectified_flow renoising_reg=red_diff rician_denoising=rician_consistency
+ricianconsistencyloss=rician_consistency sdtw=soft_dtw
+se3_equivariance=se3_equivariance_defect segmentationdiceloss=segmentation_dice
+self_distill_ema=ema_self_distillation selfsupervisedphysicsloss=qmap_physics
+senseadjointphaseloss=sense_adjoint_phase sensespatialloss=sense_adjoint_l1
+sensorvfanchorloss=sensor_vf_anchor sheaf_kspace_consistency=sheaf_consistency
+slicedscorematching=sliced_score_matching smooth_loss=smoothness_loss
+snrpreservingloss=snr_preserving sobelloss=sobel_edge sobolevfrequencyloss=sobolev_frequency
+softdtw=soft_dtw spectral_lipschitz_penalty=lipschitz_spectral_penalty
+spectralgraphloss=spectral_graph spectralkspaceloss=spectral_kspace ssduloss=ssdu
+ssdunormalizedloss=ssdu_normalized ssimloss=ssim ssm=sliced_score_matching
+standardganloss=gan_standard stein_federated_consistency=stein_discrepancy
+stein_unbiased_risk=sure storm_regularization=storm structure_texture_loss=dists
+style_loss=gram_style superresolutionconsistencyloss=super_resolution_consistency
+sureloss=sure synthseg_dice=segmentation_dice tc_kl=beta_tc_vae
+temporal_difference_loss=temporal_consistency tent_mri=tta_consistency
+testtimeconsistencyloss=tta_consistency total_correlation=beta_tc_vae total_variation=tv
+tropical_mrf_consistency=tropical_semiring_consistency
+tropical_quantitative_consistency=tropical_semiring_consistency tta=tta_consistency
+uncertainty_multi_contrast=masked_uncertainty_multi_contrast uncertaintyawareloss=uncertainty
+unitnormcoilloss=unit_norm_coil unobserved_line_loss=null_space_content
+vanishing_ideal=primary_ideal_membership velocity_prediction=biophysical_flow
+velocitypredictionloss=diffusion_velocity vf_anchor=sensor_vf_anchor
+vf_denoising=zero_shot_denoising vf_diffusion_cal=diffusion_variance_calibration
+vf_masked_disc=marker_masked_discriminator vf_prior=marker_prior vf_vae=marker_conditioned_vae
+vgg=perceptual vqganloss=vqgan vqklloss=vq_kl vqloss=vq wasserstein=sinkhorn
+wavelet_l1=wavelet_sparsity_l1 weightedkspacel1loss=weighted_kspace_l1 wgan=gan_wgan
+wganloss=gan_wgan zs_denoising=zero_shot_denoising
+"""
+
+RETIRED_LOSS_NAMES: dict[str, str] = dict(p.split("=") for p in _PAIRS.split())
+
+# Retired names with no one-to-one replacement: the note says which live loss fits which arm.
+RETIRED_LOSS_NOTES: dict[str, str] = {
+    "robust_ssdu": (
+        "it is not a loss. Robust SSDU is the 'robust_ssdu' strategy with the 'ssdu' loss; "
+        "'multi_mask_ssdu' is multi-mask SSDU and requires training.ssdu.num_masks > 1 "
+        "(with one split, declare 'ssdu')"
+    ),
+}
+
+
+def retired_loss_hint(name: str) -> str:
+    """`` '<name>' is a retired spelling; ...`` for an unknown-name error, or ``""``."""
+    key = name.lower()
+    if key in RETIRED_LOSS_NOTES:
+        return f" {name!r} is a retired spelling: {RETIRED_LOSS_NOTES[key]}."
+    replacement = RETIRED_LOSS_NAMES.get(key)
+    return f" {name!r} is a retired spelling; use {replacement!r}." if replacement else ""

@@ -49,3 +49,17 @@ def test_input_size_mismatch_raises() -> None:
 def test_img_size_not_divisible_raises() -> None:
     with pytest.raises(ValueError, match="not divisible"):
         VisionTransformer(img_size=30, patch_size=8, **_TINY)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [({"num_layers": 3}, "num_layers"), ({"mlp_dim": 100}, "mlp_dim")],
+)
+def test_an_alternative_spelling_that_disagrees_with_the_built_network_raises(kwargs, match):
+    """``num_layers`` and ``mlp_dim`` were absorbed unread, so a mismatch built the default."""
+    from spectramr.models.generators.vision_transformer import VisionTransformer
+
+    base = {"img_size": 16, "patch_size": 8, "embed_dim": 16, "depth": 1, "num_heads": 2}
+    with pytest.raises(ValueError, match=match):
+        VisionTransformer(**base, **kwargs)
+    VisionTransformer(**base, num_layers=1, mlp_dim=64)

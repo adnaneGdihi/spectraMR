@@ -26,12 +26,11 @@ _DEVICE_VERBS = [
     "sanity_check",
     "ablation",
     "infer",
-    "infer-dataset",
     "experiment",
     "predict",
     "benchmark",
+    "bench",
     "audit",
-    "hpo",
     # `profile` forwards --device verbatim to the verb it profiles, so its
     # absence must stay representable exactly as for the target verb.
     "profile",
@@ -103,9 +102,9 @@ def test_ablation_does_not_reimpose_cuda_after_argparse():
     import inspect
     import textwrap
 
-    from spectramr.cli import app
+    from spectramr.cli.commands import ablation as ablation_cmd
 
-    tree = ast.parse(textwrap.dedent(inspect.getsource(app.ablation)))
+    tree = ast.parse(textwrap.dedent(inspect.getsource(ablation_cmd.ablation)))
     calls = [
         node
         for node in ast.walk(tree)
@@ -119,18 +118,21 @@ def test_ablation_does_not_reimpose_cuda_after_argparse():
     )
 
 
-def test_report_seed_reads_the_canonical_run_seed():
+def test_report_seed_reads_the_canonical_run_seed(tmp_path):
     """D01#5: the reader used the LEGACY top-level ``settings.seed``, which
     ``RENAMES`` retired to ``run.seed``. It could never resolve, so every
     report without ``--seed`` stamped ``seed: null`` instead of the seed the
     run actually used."""
-    import inspect
+    from types import SimpleNamespace
 
-    from spectramr.cli import app
+    from spectramr.cli.commands.report import _recorded_seed
+    from spectramr.config.schemas.seeds import RunSeedsSchema
+    from tests.unit.cli._cli_source import cli_source
 
-    src = inspect.getsource(app)
-    assert 'getattr(settings, "seed", None)' not in src
-    assert 'kwargs["seed"] = settings.run.seed' in src
+    assert 'getattr(settings, "seed", None)' not in cli_source()
+    settings = SimpleNamespace(run=SimpleNamespace(seed=1234, seeds=RunSeedsSchema()), seed=9)
+    # No resolved_config.json in the run directory, so the --config plan answers.
+    assert _recorded_seed(tmp_path, settings) == 1234
 
 
 # ---------------------------------------------------------------------------
@@ -159,7 +161,7 @@ def _settings(**kw):
 
 def _capture_request(monkeypatch):
     """Spy on what the gate hands the 9b resolver."""
-    from spectramr.cli import app
+    from spectramr.cli.commands import audit_probe_gate
 
     seen = {}
 
@@ -168,7 +170,7 @@ def _capture_request(monkeypatch):
         seen["source"] = source
         raise ValueError("stop here — the request is what this test is about")
 
-    monkeypatch.setattr(app, "resolve_torch_device", _fake)
+    monkeypatch.setattr(audit_probe_gate, "resolve_torch_device", _fake)
     return seen
 
 
@@ -185,7 +187,7 @@ def _capture_request(monkeypatch):
 def test_probe_gate_request_and_source(
     monkeypatch, kwargs, cli_device, expected_requested, expected_source
 ):
-    from spectramr.cli.app import _gate_probe_acceleration
+    from spectramr.cli.commands.audit_probe_gate import _gate_probe_acceleration
 
     seen = _capture_request(monkeypatch)
     args = argparse.Namespace(probe=True, device=cli_device)
@@ -199,7 +201,7 @@ def test_probe_gate_request_and_source(
 
 def test_probe_gate_labels_training_device_as_its_own_source(monkeypatch):
     """``training.device`` was reported as ``run.device`` -- a different knob."""
-    from spectramr.cli.app import _gate_probe_acceleration
+    from spectramr.cli.commands.audit_probe_gate import _gate_probe_acceleration
 
     seen = _capture_request(monkeypatch)
     config = argparse.Namespace(training=argparse.Namespace(device="cpu"))
@@ -217,7 +219,7 @@ def test_force_cpu_reaches_the_documented_degraded_probe_row(monkeypatch):
     """
     import torch
 
-    from spectramr.cli.app import _gate_probe_acceleration
+    from spectramr.cli.commands.audit_probe_gate import _gate_probe_acceleration
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setenv("FORCE_CPU", "true")
@@ -236,10 +238,42 @@ def test_probe_gate_has_no_dead_top_level_device_leg():
     """The retired top-level spelling is not a field, so the leg was dead."""
     import inspect
 
-    from spectramr.cli.app import _gate_probe_acceleration
+    from spectramr.cli.commands.audit_probe_gate import _gate_probe_acceleration
 
     src = inspect.getsource(_gate_probe_acceleration)
     assert 'getattr(config, "device", None)' not in src
     assert "_declared_device(config)" in src, (
         "the declared-vs-defaulted distinction has one owner, main._declared_device"
     )
+
+
+def test_probe_gate_applies_the_arms_fp32_policy(monkeypatch):
+    """The probe never reaches seed_everything, so the gate applies the TF32 policy."""
+    import torch
+
+    from spectramr.cli.commands.audit_probe_gate import _gate_probe_acceleration
+    from spectramr.core.fp32_precision import apply_fp32_precision, fp32_precision_state
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setenv("FORCE_CPU", "true")
+    from spectramr.config.settings import TrainingSettings
+
+    settings = TrainingSettings(
+        model={},
+        data={},
+        logging={},
+        optimization={"precision": {"allow_tf32": True, "float32_matmul_precision": "high"}},
+    )
+    try:
+        torch.backends.cudnn.allow_tf32 = False
+        decision = _gate_probe_acceleration(
+            argparse.Namespace(probe=True, device=None), settings, _Report()
+        )
+        assert decision is not None
+        assert fp32_precision_state() == {
+            "matmul_allow_tf32": True,
+            "cudnn_allow_tf32": True,
+            "float32_matmul_precision": "high",
+        }
+    finally:
+        apply_fp32_precision(False, "highest")

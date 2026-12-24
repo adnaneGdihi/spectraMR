@@ -9,11 +9,11 @@ with improved perceptual quality.
 import math
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
+from spectramr.models.vq.quantizer import VQQuantizer
 
 
 @register_model(name="vqvae_generator", training_mode="vae")
@@ -63,7 +63,7 @@ class VQVAEGenerator(nn.Module, IGenerator):
         self.decoder = self._build_decoder()
 
         # Vector quantizer
-        self.quantizer = VectorQuantizer(
+        self.quantizer = VQQuantizer(
             num_embeddings=num_embeddings,
             embedding_dim=latent_dim,
             commitment_cost=commitment_cost,
@@ -134,7 +134,7 @@ class VQVAEGenerator(nn.Module, IGenerator):
         return nn.Sequential(*layers)
 
     def _init_weights(self, module: nn.Module):
-        """Weight initialization handled by centralized weight_initialization module."""
+        """No-op: the layers keep PyTorch's default initialisation."""
         pass
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -144,20 +144,7 @@ class VQVAEGenerator(nn.Module, IGenerator):
             x: Input tensor [B, C, H, W]
 
         Returns:
-            Reconstructed output [B, C, H, W]
-
-        forward method for VQVAEGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Reconstructed output [B, C, H, W]"""
         # Encode
         z = self.encoder(x)
 
@@ -217,122 +204,6 @@ class VQVAEGenerator(nn.Module, IGenerator):
     def name(self) -> str:
         """Returns the model name."""
         return "VQVAEGenerator"
-
-
-class VectorQuantizer(nn.Module):
-    """Vector Quantizer with EMA updates."""
-
-    def __init__(
-        self,
-        num_embeddings: int = 512,
-        embedding_dim: int = 64,
-        commitment_cost: float = 0.25,
-        decay: float = 0.99,
-        epsilon: float = 1e-5,
-    ):
-        """__init__.
-
-        Args:
-            num_embeddings (int): Description.
-            embedding_dim (int): Description.
-            commitment_cost (float): Description.
-            decay (float): Description.
-            epsilon (float): Description.
-        """
-        super().__init__()
-
-        self.num_embeddings = num_embeddings
-        self.embedding_dim = embedding_dim
-        self.commitment_cost = commitment_cost
-        self.decay = decay
-        self.epsilon = epsilon
-
-        # Codebook
-        self.register_buffer("embeddings", torch.randn(num_embeddings, embedding_dim))
-        self.register_buffer("ema_count", torch.zeros(num_embeddings))
-        self.register_buffer("ema_weight", self.embeddings.clone())
-
-        self.reset_parameters()
-
-    def reset_parameters(self):
-        """Reset codebook parameters."""
-        nn.init.normal_(self.embeddings, mean=0, std=1)
-
-    def forward(
-        self,
-        z: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Forward pass through quantizer.
-
-        Args:
-            z: Input tensor [B, C, H, W]
-
-        Returns:
-            Tuple of (quantized, loss, indices)
-
-        forward method for VectorQuantizer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            z (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor, torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
-        # Flatten
-        z_flattened = z.permute(0, 2, 3, 1).contiguous()
-        z_flattened = z_flattened.view(-1, self.embedding_dim)
-
-        # Compute distances
-        distances = (
-            torch.sum(z_flattened**2, dim=1, keepdim=True)
-            + torch.sum(self.embeddings**2, dim=1)
-            - 2 * torch.matmul(z_flattened, self.embeddings.t())
-        )
-
-        # Find closest embeddings
-        encoding_indices = torch.argmin(distances, dim=1)
-        encodings = torch.zeros(
-            encoding_indices.shape[0],
-            self.num_embeddings,
-            device=z.device,
-        )
-        encodings.scatter_(1, encoding_indices.unsqueeze(1), 1)
-
-        # Quantize
-        quantized = torch.matmul(encodings, self.embeddings)
-        quantized = quantized.view(z.shape)
-
-        # Straight-through estimator
-        quantized_st = z + (quantized - z).detach()
-
-        # Losses
-        codebook_loss = F.mse_loss(quantized.detach(), z)
-        commitment_loss = F.mse_loss(quantized_st, z.detach())
-        loss = codebook_loss + self.commitment_cost * commitment_loss
-
-        # EMA update
-        if self.training:
-            self.ema_update(encodings, z_flattened)
-
-        return quantized_st, loss, encoding_indices
-
-    def ema_update(self, encodings: torch.Tensor, z_flattened: torch.Tensor):
-        """EMA update for codebook."""
-        encodings_sum = torch.sum(encodings, dim=0)
-        self.ema_count = self.decay * self.ema_count + (1 - self.decay) * encodings_sum
-        self.ema_weight = self.decay * self.ema_weight + (1 - self.decay) * torch.matmul(
-            encodings.t(), z_flattened
-        )
-
-        n = torch.sum(self.ema_count)
-        self.ema_count = (
-            (self.ema_count + self.epsilon) / (n + self.num_embeddings * self.epsilon) * n
-        )
-        self.embeddings = self.ema_weight / self.ema_count.unsqueeze(1)
 
 
 def create_vqvae_generator(

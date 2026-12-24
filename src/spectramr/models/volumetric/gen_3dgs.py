@@ -34,11 +34,6 @@ class GaussianParameters:
         # 10: opacity (logit)
         # 11: intensity (value)
 
-        """__init__.
-
-        Args:
-            tensor (torch.Tensor): Description.
-        """
         self.raw = tensor
 
     @property
@@ -73,39 +68,19 @@ class GaussianParameters:
 
     @property
     def scale(self) -> torch.Tensor:
-        """scale.
-
-        Returns:
-            torch.Tensor: Description.
-        """
         return F.softplus(self.raw[:, 3:6])  # Positive dimensionality
 
     @property
     def rotation(self) -> torch.Tensor:
-        """rotation.
-
-        Returns:
-            torch.Tensor: Description.
-        """
         q = self.raw[:, 6:10]
         return F.normalize(q, dim=1)  # Normalized Quaternion
 
     @property
     def opacity(self) -> torch.Tensor:
-        """opacity.
-
-        Returns:
-            torch.Tensor: Description.
-        """
         return torch.sigmoid(self.raw[:, 10:11])
 
     @property
     def intensity(self) -> torch.Tensor:
-        """intensity.
-
-        Returns:
-            torch.Tensor: Description.
-        """
         return self.raw[:, 11:12]  # Raw intensity
 
 
@@ -113,12 +88,6 @@ class Encoder3D(nn.Module):
     """3D CNN Encoder."""
 
     def __init__(self, in_channels=1, latent_dim=128):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            latent_dim (Any): Description.
-        """
         super().__init__()
         self.net = nn.Sequential(
             nn.Conv3d(in_channels, 32, kernel_size=3, padding=1, stride=2),  # /2
@@ -136,25 +105,6 @@ class Encoder3D(nn.Module):
         self.use_checkpoint = True
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for Encoder3D.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         if getattr(self, "use_checkpoint", False) and self.training:
             return torch.utils.checkpoint.checkpoint(self.net, x, use_reentrant=False)
         return self.net(x)
@@ -164,12 +114,6 @@ class Decoder3D(nn.Module):
     """3D CNN Decoder to Gaussian/Voxel Grid."""
 
     def __init__(self, latent_dim=128, out_channels=12):
-        """__init__.
-
-        Args:
-            latent_dim (Any): Description.
-            out_channels (Any): Description.
-        """
         super().__init__()
         # Input is /8 resolution
         self.net = nn.Sequential(
@@ -192,25 +136,6 @@ class Decoder3D(nn.Module):
         self.use_checkpoint = True
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for Decoder3D.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         if getattr(self, "use_checkpoint", False) and self.training:
             return torch.utils.checkpoint.checkpoint(self.net, x, use_reentrant=False)
         return self.net(x)
@@ -221,12 +146,6 @@ class Gen3DGS(nn.Module):
     """Generative 3D Gaussian Splatting Model."""
 
     def __init__(self, in_channels: int = 1, latent_dim: int = 128):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            latent_dim (int): Description.
-        """
         super().__init__()
         self.encoder = Encoder3D(in_channels, latent_dim)
         # Output channels = 12 (3 pos + 3 scale + 4 rot + 1 op + 1 int)
@@ -239,20 +158,7 @@ class Gen3DGS(nn.Module):
 
         Returns:
            mu: Latent distribution [B, L, d, h, w] (if VAE, here simple AE for now)
-           params: GaussianParameters
-
-        forward method for Gen3DGS.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, GaussianParameters]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+           params: GaussianParameters"""
         # Encode
         z = self.encoder(x)
 
@@ -275,12 +181,4 @@ class Gen3DGS(nn.Module):
 
 
 def create_gen_3dgs(in_channels: int = 1, latent_dim: int = 128) -> Gen3DGS:
-    """create_gen_3dgs.
-
-    Args:
-        in_channels (int): Description.
-        latent_dim (int): Description.
-    Returns:
-        Gen3DGS: Description.
-    """
     return Gen3DGS(in_channels, latent_dim)

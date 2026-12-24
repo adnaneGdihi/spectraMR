@@ -68,6 +68,7 @@ def _write(tmp_path: Path, classes: list[tuple[str, list[int]]]) -> Path:
         ("models/generators/unet.py", "models/generators"),
         ("core/metrics/registry.py", "core/metrics"),
         ("cli/app.py", "cli/app.py"),
+        ("cli/commands/export.py", "cli/commands"),
         ("main.py", "main.py"),
         # Prefixed (what `source = ["src"]` would emit) must land identically.
         ("spectramr/infrastructure/physics/fft_ops.py", "infrastructure/physics"),

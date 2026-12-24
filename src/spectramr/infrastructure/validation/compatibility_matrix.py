@@ -20,7 +20,7 @@ returns ``[]``). WS-X Phase B fills in the seven rule families:
    (rejected 11 arms the health check accepts) and was deleted, not kept as
    defence in depth. The ``model.output -> loss`` leg is likewise the health
    checker's (``loss_domain_consistency`` / ``model_loss_output_domain``).
-2. strategy <-> model paradigm (``strategy_profile.supported_paradigms``)
+2. strategy <-> model paradigm (``strategy_profile.paradigm``; deferred, see below)
 3. ``required_config_fields`` resolve non-None (the ``training.diffusion.
    num_timesteps``-class bug)
 4. paired-data requirement

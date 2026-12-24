@@ -6,12 +6,13 @@ The refusals a rerun can meet are in ``test_convert_checkpoints_v1_journal_refus
 from __future__ import annotations
 
 import os
-import sys
 
 import pytest
 
 from spectramr.infrastructure.checkpointing import codecs
 from spectramr.infrastructure.checkpointing.layout import CheckpointLayout
+from spectramr.infrastructure.checkpointing.migration import commit as commit_module
+from spectramr.infrastructure.checkpointing.migration import journal as journal_module
 from spectramr.infrastructure.checkpointing.select import ConversionPendingError, select
 from tests.unit.scripts.convert_v1_helpers import converter, copy_run, snapshot
 
@@ -25,7 +26,7 @@ class SimulatedCrashError(Exception):
 
 def _crash_on(monkeypatch, op: str, n: int) -> None:
     """Raise at the ``n``-th journal step of kind ``op``, the way a killed process stops."""
-    journal = sys.modules["_checkpoint_v1_journal"]
+    journal = journal_module
     real, seen = journal.apply_step, {"n": 0}
 
     def apply_step(step, ck):
@@ -76,7 +77,7 @@ def _assert_same_final_state(run_dir, reference) -> None:
     """Same entries; converted files equal part by part (pt bytes embed a temp name)."""
     got, want = snapshot(run_dir), snapshot(reference)
     assert set(got) == set(want)
-    commit = sys.modules["_checkpoint_v1_commit"]
+    commit = commit_module
     for rel, (kind, _digest) in want.items():
         if kind == "file" and rel.startswith(("step_", "best.")):
             ck, ref = run_dir / "checkpoints" / rel, reference / "checkpoints" / rel

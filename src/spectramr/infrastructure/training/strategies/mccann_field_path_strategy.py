@@ -10,6 +10,7 @@ source and target field so the McCann displacement increment ``t(b_t)-t(b_s)`` i
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
@@ -34,12 +35,18 @@ def compute_mccann_loss(
 class McCannFieldPathStrategy(ReconstructionTrainingStrategy):
     """Train the single-potential McCann geodesic field path (B-3.9)."""
 
+    reads_raw_batch_target = True
+
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities, paradigm="mccann_field_path", workflows=None
+    )
+
     #: Loss ownership (mrixfields review 2026-09-03): computes its objective inline and folds NOTHING else: any other declared image loss is a decoy.
     inline_losses: ClassVar[frozenset[str] | None] = frozenset({"l1"})
     folds_image_losses: ClassVar[bool | None] = False
 
     def _setup_strategy_specific_components(self) -> None:
-        self._verify_strategy_config(expected_modes=("mccann_field_path", "reconstruction"))
+        self._verify_strategy_config()
         if getattr(self, "logging_service", None):
             self._log_config_features(self.logging_service)
         cfg = getattr(self.config.training, "mccann_field_path", None)
@@ -59,7 +66,7 @@ class McCannFieldPathStrategy(ReconstructionTrainingStrategy):
                 f"mrixfields dataset; got {type(batch)!r}."
             )
         return compute_mccann_loss(
-            self.env.generator, batch, lambda_l1=getattr(self, "_mc_lambda_l1", 1.0)
+            self.env.generator, batch, lambda_l1=self._live_loss_weight("l1")
         )
 
     def validation_step(

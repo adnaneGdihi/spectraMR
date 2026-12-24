@@ -6,6 +6,8 @@ One owner for the random patch mask used by ``MaskedPretrainingStrategy`` and by
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import torch
 
 
@@ -17,6 +19,7 @@ def create_patch_mask(
     mask_ratio: float,
     device: torch.device,
     generator: torch.Generator | None = None,
+    sample_generators: Sequence[torch.Generator] | None = None,
 ) -> torch.Tensor:
     """Draw an independent random patch mask per sample.
 
@@ -30,6 +33,8 @@ def create_patch_mask(
         generator: Seeded stream for the draw. The mask is drawn on the generator's
             device and moved to ``device``; ``None`` draws from the global stream
             on ``device``.
+        sample_generators: One stream per sample (no ``generator``), so a sample's mask does not
+            depend on its batch.
 
     Returns:
         ``[B, 1, H, W]`` boolean mask, ``True`` where the pixel is masked.
@@ -42,11 +47,17 @@ def create_patch_mask(
     num_patches_w = width // patch_size
     total_patches = num_patches_h * num_patches_w
     num_masked = int(total_patches * mask_ratio)
-    draw_device = generator.device if generator is not None else device
+    if sample_generators is not None and (generator is not None or len(sample_generators) != batch):
+        raise ValueError(
+            f"sample_generators needs one generator per sample ({batch}) and no batch generator; "
+            f"got {len(sample_generators)}, generator={generator is not None}."
+        )
+    streams = sample_generators if sample_generators is not None else [generator] * batch
+    draw_device = streams[0].device if streams and streams[0] is not None else device
 
     masks = []
-    for _ in range(batch):
-        patch_indices = torch.randperm(total_patches, device=draw_device, generator=generator)[
+    for stream in streams:
+        patch_indices = torch.randperm(total_patches, device=draw_device, generator=stream)[
             :num_masked
         ]
         # A flat scatter: [idx // W, idx % W] addresses flat[idx] of a contiguous 2-D tensor.

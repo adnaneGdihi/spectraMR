@@ -2,7 +2,7 @@
 
 Verifies:
 - Continuous Dictionary shape and differentiability.
-- Tissue Property extraction.
+- The GaussMRF image-to-image forward.
 """
 
 import pytest
@@ -10,7 +10,7 @@ import torch
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from spectramr.models.volumetric.gauss_mrf import GaussMRF
+from spectramr.models.volumetric.gauss_mrf import ContinuousDictionary, GaussMRF
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -22,7 +22,7 @@ device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 )
 def test_continuous_dictionary_grads(batch_size, num_points):
     """Test gradient flow from signal to tissue params."""
-    model = GaussMRF().to(device)
+    dictionary = ContinuousDictionary().to(device)
 
     # Tissue Params: [B, N, 3] (T1, T2, PD)
     tissue_params = torch.rand(
@@ -30,9 +30,8 @@ def test_continuous_dictionary_grads(batch_size, num_points):
     )
     seq_params = torch.rand(batch_size, 3, device=device)
 
-    # Predict signal directly via dictionary for this test
-    # (Bypassing TissueGaussians parsing to test dictionary core)
-    signal = model.dictionary(tissue_params, seq_params)
+    # The dictionary is its own module; GaussMRF is an image-to-image network.
+    signal = dictionary(tissue_params, seq_params)
 
     assert signal.shape == (batch_size, num_points, 2)
 
@@ -46,22 +45,15 @@ def test_continuous_dictionary_grads(batch_size, num_points):
 
 
 def test_gauss_mrf_forward():
-    """Test full Gauss MRF forward pass with tensor input."""
-    model = GaussMRF().to(device)
-    B, C, D, H, W = 1, 13, 4, 4, 4
+    """GaussMRF maps ``[B, C, H, W]`` to the same shape and passes gradient to its input."""
+    model = GaussMRF(in_channels=2, hidden_dim=16).to(device)
+    x = torch.randn(1, 2, 16, 16, device=device, requires_grad=True)
 
-    # Input tensor with enough channels for T1/T2
-    tissue_tensor = torch.randn(B, C, D, H, W, device=device)
-    seq_params = torch.rand(B, 3, device=device)
+    out = model(x)
 
-    out = model(tissue_tensor, seq_params)
-
-    assert "signal" in out
-    assert "tissue_props" in out
-
-    N = D * H * W
-    assert out["signal"].shape == (B, N, 2)
-    assert out["tissue_props"].shape == (B, N, 3)
+    assert out.shape == x.shape
+    out.sum().backward()
+    assert x.grad is not None and torch.isfinite(x.grad).all()
 
 
 if __name__ == "__main__":

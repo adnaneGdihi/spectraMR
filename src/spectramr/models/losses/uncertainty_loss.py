@@ -34,7 +34,7 @@ import torch.nn.functional as F
 from spectramr.models.losses.registry import register_loss
 
 
-@register_loss(name="uncertainty", aliases=["UncertaintyAwareLoss"])
+@register_loss(name="uncertainty")
 class UncertaintyAwareLoss(nn.Module):
     """Heteroscedastic uncertainty-aware loss (Kendall & Gal 2017).
 
@@ -94,22 +94,7 @@ class UncertaintyAwareLoss(nn.Module):
                 If None, falls back to base_loss only (backward compat).
 
         Returns:
-            Scalar loss value.
-
-        forward method for UncertaintyAwareLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            pred (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            uncertainty (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Scalar loss value."""
         # Fallback: no uncertainty map → use base loss directly
         if uncertainty is None:
             return self.base_loss(pred, target)

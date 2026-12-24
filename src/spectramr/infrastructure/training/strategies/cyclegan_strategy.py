@@ -19,13 +19,14 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from spectramr.core.module_utils import unwrap_model
+from spectramr.config.schemas.enums import LifecycleStage
+from spectramr.core.module_utils import has_buffers_or_dropout, unwrap_model
 from spectramr.infrastructure.distributed.owned_modules import (
     OWNED_CALL,
     OWNED_MODULE,
@@ -33,7 +34,7 @@ from spectramr.infrastructure.distributed.owned_modules import (
 )
 from spectramr.infrastructure.training.step_io import accepts_step_io
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
-from spectramr.infrastructure.training.strategies.loss_folding import unpaired_source_terms
+from spectramr.infrastructure.training.strategies.loss_folding_apply import unpaired_source_terms
 from spectramr.infrastructure.training.strategies.mixins.adversarial import (
     AdversarialMixin,
 )
@@ -41,12 +42,19 @@ from spectramr.infrastructure.training.strategies.mixins.adversarial import (
 # Import the concrete model classes so their ``@register_model`` decorators run
 # (the registry lookup below then resolves independent of two-phase populate
 # ordering); the classes stay reachable via the registry -- the SSOT.
+from spectramr.infrastructure.training.strategies.validation_windowing import (
+    chunk_size_of,
+    chunked_forward,
+)
+from spectramr.models.capabilities import StrategyCapabilities
 from spectramr.models.discriminators.patchgan_discriminator import (  # noqa: F401
     PatchGANDiscriminator,
 )
 from spectramr.models.generators.b0_hypernetwork import B0ConditionedGenerator
-from spectramr.models.generators.cycle_gan import ResNetGenerator  # noqa: F401
+from spectramr.models.generators.cycle_gan import ResNetGenerator
+from spectramr.models.initialization.initializer import refuse_non_default_scheme
 from spectramr.models.losses.domain_adversarial_grl import DomainAdversarialLoss
+from spectramr.models.losses.static_weight import static_loss_weight
 from spectramr.models.registry import get_model_class
 
 logger = logging.getLogger(__name__)
@@ -87,6 +95,60 @@ def _call_gen_anat(
     return inner.forward_with_anatomy(x, field_strength=field)
 
 
+def shares_fake_across_steps(*gens: nn.Module) -> bool:
+    """Whether the generator step may reuse the fake the discriminator step made.
+
+    Only where the result is identical: under autocast each closure casts the weights anew, and
+    DDP, compile and subclasses may tie state to a forward, so those keep one pass per closure.
+    """
+    return not torch.is_autocast_enabled(next(gens[0].parameters()).device.type) and all(
+        type(g) is ResNetGenerator and not has_buffers_or_dropout(g) for g in gens
+    )
+
+
+#: ``(fake_b, z_a, rec_a, fake_a)`` of one batch.
+_Translations = tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor]
+
+
+def _translations(
+    gen_ab: nn.Module,
+    gen_ba: nn.Module,
+    real_a: torch.Tensor,
+    real_b: torch.Tensor,
+    field_ab: torch.Tensor | None,
+    field_ba: torch.Tensor | None,
+    want_anat: bool,
+) -> _Translations:
+    """The passes of one batch, in the order their gradients add up in."""
+    fake_b, z_a = _call_gen_anat(gen_ab, real_a, field_ab, want_anat)
+    rec_a = _call_gen(gen_ba, fake_b, field_ba)
+    fake_a = _call_gen(gen_ba, real_b, field_ba)
+    return fake_b, z_a, rec_a, fake_a
+
+
+def unpaired_gan_adv_weight(owner: Any, strategy: str) -> float:
+    """The live ``adversarial`` weight (warm-up gate and schedule applied), after refusing the
+    adversarial knobs this LSGAN step cannot honour."""
+    losses = owner.config.losses
+    gan_cfg = losses.gan if losses is not None else None
+    if gan_cfg is None:
+        raise ValueError(f"{strategy} requires a `losses.gan:` block.")
+    for knob, supported in (
+        ("gan_loss_type", "lsgan"),
+        ("enable_adversarial", True),
+        ("disc_updates", 1),
+        ("disc_update_interval", 1),
+        ("enable_gradient_penalty", False),
+        ("label_smoothing", 0.0),
+    ):
+        value = getattr(gan_cfg, knob)
+        if value != supported:
+            raise ValueError(
+                f"{strategy} implements only losses.gan.{knob}={supported!r}; got {value!r}."
+            )
+    return owner._live_loss_weight("adversarial")
+
+
 def compute_cyclegan_losses(
     gen_ab: nn.Module,
     gen_ba: nn.Module,
@@ -97,11 +159,13 @@ def compute_cyclegan_losses(
     *,
     lambda_cycle: float = 10.0,
     lambda_identity: float = 0.5,
+    lambda_adv: float = 1.0,
     source_fold: Callable[[torch.Tensor, torch.Tensor], tuple[Any, dict[str, Any]]] | None = None,
     field_ab: torch.Tensor | None = None,
     field_ba: torch.Tensor | None = None,
     domain_fold: Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, dict[str, Any]]]
     | None = None,
+    translations: _Translations | None = None,
 ) -> dict[str, torch.Tensor]:
     """CycleGAN losses for one unpaired batch.
 
@@ -122,6 +186,7 @@ def compute_cyclegan_losses(
             (domain A), forwarded only to B0-conditioned generators.
         domain_fold: optional ``(z_a, z_b) -> (weighted term, components)`` over the
             bottleneck of ``gen_ab`` on the A and B samples; reuses the forwards below.
+        translations: :func:`_translations` of this batch, when already made with gradients.
 
     Returns:
         ``{"g_total_loss", "adv_g", "adv_d", "cycle", "identity"}`` (all scalar
@@ -129,9 +194,9 @@ def compute_cyclegan_losses(
         total).
     """
     want_anat = domain_fold is not None
-    fake_b, z_a = _call_gen_anat(gen_ab, real_a, field_ab, want_anat)
-    rec_a = _call_gen(gen_ba, fake_b, field_ba)
-    fake_a = _call_gen(gen_ba, real_b, field_ba)
+    fake_b, z_a, rec_a, fake_a = translations or _translations(
+        gen_ab, gen_ba, real_a, real_b, field_ab, field_ba, want_anat
+    )
     rec_b = _call_gen(gen_ab, fake_a, field_ab)
 
     # Adversarial: generators try to fool the opposite-domain discriminator.
@@ -151,7 +216,7 @@ def compute_cyclegan_losses(
         disc_b(real_b), disc_b(fake_b.detach())
     )
 
-    g_total = adv_g + lambda_cycle * cycle + lambda_identity * identity
+    g_total = lambda_adv * adv_g + lambda_cycle * cycle + lambda_identity * identity
     out = {
         "g_total_loss": g_total,
         "adv_g": adv_g,
@@ -174,7 +239,7 @@ def compute_cyclegan_losses(
 
 
 def _domain_grl_enabled(config: Any) -> bool:
-    gan = getattr(getattr(config, "losses", None), "gan", None)
+    gan = getattr(config.losses, "gan", None)
     return bool(getattr(getattr(gan, "domain_grl", None), "enabled", False))
 
 
@@ -187,12 +252,49 @@ class CycleGANTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
     generator / discriminator optimizers so all four networks train.
     """
 
+    capabilities = StrategyCapabilities(
+        paradigm="cyclegan",
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
+    )
+
     # parallel_compat: gen_ba / disc_a (and the GRL head) are owned modules, DDP-wrapped and
     # called through forward_of; the GRL bottleneck tap is a non-forward call, refused.
     parallel_compat = frozenset({"replicated"})
 
+    #: Validation is ``gen_ab(x)``, the primary generator, graded as an image.
+    inference_family: ClassVar[str | None] = "reconstruction"
+    #: Neither train_step nor validation_step runs _prepare_model_input: both feed the input as loaded.
+    prepares_model_input: ClassVar[bool] = False
+
+    @classmethod
+    def _b0_conditioned(cls, config: object) -> bool:
+        from spectramr.models.init_registry import populate_model_registry
+        from spectramr.models.registry import MODEL_REGISTRY
+
+        populate_model_registry()
+        model_type = config.model.model_type
+        entry = MODEL_REGISTRY.get(str(model_type))
+        return entry is not None and issubclass(entry["class"], B0ConditionedGenerator)
+
+    @classmethod
+    def resolve_inference_family(cls, config: object) -> str | None:
+        """``reconstruction``, except for a B0-conditioned generator, which infer cannot feed."""
+        return None if cls._b0_conditioned(config) else cls.inference_family
+
+    @classmethod
+    def resolve_inference_requirement(cls, config: object) -> str | None:
+        if cls._b0_conditioned(config):
+            return (
+                "Its B0-conditioned generator needs the output-domain field strength of each "
+                "sample, which infer does not pass."
+            )
+        return None
+
     #: ``(field_strength_t, field_strength_source_t)`` of the current training step.
     _step_fields: tuple[torch.Tensor | None, torch.Tensor | None] = (None, None)
+
+    #: The domain head is configured by ``losses.gan.domain_grl``; a list entry of the same name is refused.
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset({"domain_adversarial_grl"})
 
     #: Gradient-reversal domain head on gen_ab's bottleneck; built only when domain_grl is on.
     domain_head: DomainAdversarialLoss | None = None
@@ -219,6 +321,11 @@ class CycleGANTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
         output); the reverse ``gen_ba`` and second ``disc_a`` are always built
         here and registered on the env optimizers.
         """
+        refuse_non_default_scheme(
+            self.config.model.initialization,
+            type(self).__name__,
+            "it builds a second generator (gen_ba) outside the model builder",
+        )
         model_cfg = getattr(self.config, "model", None)
         in_ch = int(getattr(model_cfg, "in_channels", 1) or 1)
         out_ch = int(getattr(model_cfg, "out_channels", 1) or 1)
@@ -246,7 +353,7 @@ class CycleGANTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
         )
         self.disc_a: nn.Module = disc_cls(in_channels=in_ch)
 
-        gan_cfg = getattr(getattr(self.config, "losses", None), "gan", None)
+        gan_cfg = getattr(self.config.losses, "gan", None)
         self.domain_head = None
         if gan_cfg is not None and gan_cfg.domain_grl.enabled:
             refuse_outside_forward_call(
@@ -262,7 +369,7 @@ class CycleGANTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
             self.domain_head = DomainAdversarialLoss(
                 latent_dim=inner_ab.latent_channels,
                 alpha=1.0,
-                loss_weight=float(gan_cfg.lambda_domain),
+                loss_weight=static_loss_weight(self._weight_table, "lambda_domain"),
             )
 
         device = getattr(self, "device", torch.device("cpu"))
@@ -375,7 +482,13 @@ class CycleGANTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
                 "CycleGANTrainingStrategy requires a `losses.gan:` block "
                 "(the home of lambda_cycle / lambda_identity)."
             )
-        return float(gan_cfg.lambda_cycle), float(gan_cfg.lambda_identity)
+        return (
+            static_loss_weight(self._weight_table, "lambda_cycle"),
+            static_loss_weight(self._weight_table, "lambda_identity"),
+        )
+
+    def _adv_weight(self) -> float:
+        return unpaired_gan_adv_weight(self, "CycleGANTrainingStrategy")
 
     # ------------------------------------------------------------------ #
     # Loss computation (the required extension point)
@@ -385,6 +498,7 @@ class CycleGANTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
         input_batch: Any = None,
         target_batch: Any = None,
         epoch: int = 0,
+        translations: _Translations | None = None,
         **kwargs: Any,
     ) -> dict[str, torch.Tensor]:
         """Compute the CycleGAN losses for one unpaired batch."""
@@ -401,11 +515,13 @@ class CycleGANTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
             real_a,
             real_b,
             lambda_cycle=lambda_cycle,
+            lambda_adv=self._adv_weight(),
             lambda_identity=lambda_identity,
             source_fold=lambda pred, src: unpaired_source_terms(self, pred, src),
             field_ab=field_ab,
             field_ba=field_ba,
             domain_fold=self._domain_term if self.domain_head is not None else None,
+            translations=translations,
         )
 
     def _domain_term(
@@ -468,17 +584,25 @@ class CycleGANTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
         step_configs: list[dict[str, Any]] = []
 
         env = self.env
+        shared: dict[str, Any] = {}
 
         def d_closure() -> torch.Tensor:
             for disc in (self.disc_a, self.disc_b):
                 disc.requires_grad_(True)
             gen_ab, gen_ba = self.forward_of("gen_ab"), self.forward_of("gen_ba")
             disc_a, disc_b = self.forward_of("disc_a"), self.forward_of("disc_b")
-            with torch.no_grad():
-                fake_b = _call_gen(gen_ab, real_a, field_ab)
-                fake_a = _call_gen(gen_ba, real_b, field_ba)
-            d_loss = _lsgan_d_loss(disc_a(real_a), disc_a(fake_a)) + _lsgan_d_loss(
-                disc_b(real_b), disc_b(fake_b)
+            if shares_fake_across_steps(gen_ab, gen_ba):
+                with self._capture_model_output(module=self.gen_ab):
+                    shared["translations"] = _translations(
+                        gen_ab, gen_ba, real_a, real_b, field_ab, field_ba, self.domain_head is not None
+                    )
+                fake_b, _, _, fake_a = shared["translations"]
+            else:
+                with torch.no_grad():
+                    fake_b = _call_gen(gen_ab, real_a, field_ab)
+                    fake_a = _call_gen(gen_ba, real_b, field_ba)
+            d_loss = _lsgan_d_loss(disc_a(real_a), disc_a(fake_a.detach())) + _lsgan_d_loss(
+                disc_b(real_b), disc_b(fake_b.detach())
             )
             with torch.no_grad():
                 self._last_step_metrics["d_total_loss"] = d_loss.detach()
@@ -508,10 +632,6 @@ class CycleGANTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
             # only when one was built, so the module must be named explicitly.
             # ``gen_ba`` is deliberately NOT hooked: one snapshot per step, and
             # A->B is the direction the arm is evaluated on.
-            #
-            # Armed TIGHTLY: ``d_closure`` above runs ``self.gen_ab(real_a)``
-            # under ``no_grad`` to make its fake, which would otherwise overwrite
-            # the stash.
             with self._capture_model_output(
                 module=self.gen_ab,
                 input_batch=real_a,
@@ -520,7 +640,10 @@ class CycleGANTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
                 batch=batch,
             ):
                 losses = self._compute_losses_impl(
-                    input_batch=real_a, target_batch=real_b, epoch=epoch
+                    input_batch=real_a,
+                    target_batch=real_b,
+                    epoch=epoch,
+                    translations=shared.pop("translations", None),
                 )
             g_total = losses["g_total_loss"]
             # I3 + M2: route the detached G-losses through the base NaN/Inf
@@ -546,11 +669,6 @@ class CycleGANTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
         )
         return step_configs
 
-    def _backward_and_step(
-        self, losses: dict[str, torch.Tensor], epoch: int, step: int = 0
-    ) -> None:
-        """No-op: the custom ``train_step`` owns backward/step (mirrors GAN)."""
-
     # ------------------------------------------------------------------ #
     # Validation
     # ------------------------------------------------------------------ #
@@ -562,7 +680,12 @@ class CycleGANTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
         self.gen_ab.eval()
         ctx = args[0] if args and isinstance(args[0], dict) else kwargs.get("batch_context") or {}
         field_ab = self._fields_from(ctx)[0]
-        return _call_gen(self.gen_ab, input_batch, field_ab)
+        return chunked_forward(
+            lambda x, **kw: _call_gen(self.gen_ab, x, kw["field_strength"]),
+            input_batch,
+            {"field_strength": field_ab},
+            chunk_size_of(self.config),
+        )
 
     @torch.no_grad()
     def validation_step(
@@ -579,9 +702,5 @@ class CycleGANTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
         pred = self._validation_forward(input_batch, ctx)
         computer = getattr(self, "validation_metrics_computer", None)
         if computer is not None and target_batch is not None:
-            try:
-                return dict(computer.compute(pred, target_batch))
-            except Exception as exc:  # pragma: no cover - defensive; never break val
-                logger.warning("validation metric computation failed: %s", exc)
-                return {}
+            return dict(computer.compute(pred, target_batch))
         return {}

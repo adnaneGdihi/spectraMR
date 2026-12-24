@@ -177,7 +177,6 @@ class TestSymmetricEnableLambdaPairs:
         # Diffusion: some enable flags control non-weighted behaviors
         "DiffusionLossesConfig": {
             "enable_reconstruction_auxiliary",  # AMP flag, no paired lambda weight
-            "enable_diffusion_amp",  # AMP toggle, no weight pairing
             "enable_diffusion",  # main gate; weight is lambda_mse
             "enable_data_consistency",  # DC toggle; weight is in physics config
         },
@@ -242,7 +241,7 @@ class TestGetEnabledLossesCoverage:
         ("enable_lpips", "lpips", "reconstruction"),
         ("enable_hfen", "hfen", "reconstruction"),
         ("enable_ffl", "ffl", "reconstruction"),
-        ("enable_kspace", "kspace", "reconstruction"),
+        ("enable_spectral_kspace", "spectral_kspace", "reconstruction"),
         ("enable_frequency", "frequency", "reconstruction"),
         ("enable_edge", "edge", "reconstruction"),
         ("enable_tv", "tv", "reconstruction"),
@@ -311,7 +310,7 @@ class TestGetEnabledLossesCoverage:
             for k, spec in build_loss_weight_table(loss_config).items()
             if spec.enabled and spec.weight > 0
         }
-        assert canonical_loss_name(expected_key) in declared, (
+        assert canonical_loss_name(f"lambda_{expected_key}") in declared, (
             f"the weight table did not declare '{expected_key}' when "
             f"{paradigm}.{enable_flag}=True and {lambda_key} > 0.\n"
             f"Declared keys: {sorted(declared)}\n"

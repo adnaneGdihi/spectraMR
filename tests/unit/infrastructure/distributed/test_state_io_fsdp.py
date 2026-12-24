@@ -11,6 +11,7 @@ from __future__ import annotations
 import copy
 import os
 import tempfile
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -106,7 +107,7 @@ def _scenario_save_shapes(rank: int) -> None:
         assert state == {}
 
 
-def _scenario_round_trip(rank: int) -> None:
+def _scenario_round_trip(rank: int, wrap=lambda m: m) -> None:
     import torch.distributed as dist
 
     from spectramr.infrastructure.distributed.state_io import FSDPStateIO
@@ -115,21 +116,33 @@ def _scenario_round_trip(rank: int) -> None:
     model = _shard(_net(0))
     opt = torch.optim.Adam(model.parameters(), lr=1e-2)
     _step(model, opt)
-    box = [(io.model_state(model), io.optimizer_state(model, opt))]
+    box = [(io.model_state(wrap(model)), io.optimizer_state(wrap(model), opt))]
     dist.broadcast_object_list(box, src=0)  # stands in for every rank reading the file
     state, opt_state = box[0]
 
     fresh = _shard(_net(123))
     fresh_opt = torch.optim.Adam(fresh.parameters(), lr=1e-2)
     _step(fresh, fresh_opt)
-    io.load_model_state(fresh, state)
-    io.load_optimizer_state(fresh, fresh_opt, opt_state)
-    again, again_opt = io.model_state(fresh), io.optimizer_state(fresh, fresh_opt)
+    io.load_model_state(wrap(fresh), state)
+    io.load_optimizer_state(wrap(fresh), fresh_opt, opt_state)
+    again, again_opt = io.model_state(wrap(fresh)), io.optimizer_state(wrap(fresh), fresh_opt)
     if rank == 0:
         for key, value in state.items():
+            assert type(value) is torch.Tensor, "a sharded tensor cannot be written"
             torch.testing.assert_close(again[key], value)
         for key, entry in opt_state["state"].items():
             torch.testing.assert_close(again_opt["state"][key]["exp_avg"], entry["exp_avg"])
+
+
+def _scenario_compiled_model(rank: int) -> None:
+    """``torch.compile`` hides the FSDP type; every state_io entry must see through it."""
+    from spectramr.infrastructure.distributed.state_io import FSDPStateIO
+
+    compiled = partial(torch.compile, backend="eager")
+    _scenario_round_trip(rank, compiled)
+    refused = pytest.raises(RuntimeError, match="sharded like the live model")
+    with refused, FSDPStateIO().swap_in(compiled(_shard(_net(0))), _net(0)):
+        pass
 
 
 def _scenario_matches_one_process(rank: int) -> None:
@@ -275,6 +288,7 @@ def _spawn(scenario: str) -> None:
         "ema",
         "unsharded_shadow_refused",
         "complex_parameters",
+        "compiled_model",
     ],
 )
 def test_fsdp2_two_ranks(scenario: str) -> None:

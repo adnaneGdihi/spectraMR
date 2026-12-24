@@ -45,13 +45,8 @@ class DualDomainBlock(nn.Module):
         *,
         feature_domain: str,
     ):
-        """__init__.
-
+        """
         Args:
-            channels (int): Description.
-            activation (nn.Module | None): Description.
-            use_complex_conv (bool): Description.
-            time_embedding_dim (int | None): Description.
             feature_domain (str): Domain of the input feature map,
                 ``"kspace"`` or ``"image"``. Derived from
                 ``force_pure_kspace`` by the caller — raises on anything else.
@@ -113,27 +108,9 @@ class DualDomainBlock(nn.Module):
 
     def forward(self, x: torch.Tensor, t_emb: torch.Tensor | None = None) -> torch.Tensor:
         # x is Interleaved [R1, I1, R2, I2, ...] in ``self.feature_domain``
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            t_emb (torch.Tensor | None): Description.
+        """
         Returns:
-            torch.Tensor: Description.
-
-        forward method for DualDomainBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t_emb (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor, same domain as the input.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            torch.Tensor: Output tensor, same domain as the input."""
         # Derive the two views from the declared input domain. Under "kspace"
         # this is numerically identical to the historical path (x IS k-space).
         h = interleaved_to_complex(x)

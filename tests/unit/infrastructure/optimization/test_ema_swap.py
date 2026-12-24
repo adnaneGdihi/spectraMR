@@ -15,7 +15,7 @@ import pytest
 import torch
 import torch.nn as nn
 
-from spectramr.infrastructure.optimization.ema import (
+from spectramr.infrastructure.optimization.ema_errors import (
     EMAKeyMismatchError,
     EMAWeightRestoreError,
 )
@@ -247,3 +247,53 @@ def test_a_clean_restore_does_not_raise():
 
     with ema_weights_swapped_in(target, shadow):
         pass  # no shape change -- everything restorable
+
+
+class _WithBuffers(nn.Module):
+    """Float parameters plus float and integer buffers (BatchNorm's running stats and counter)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.lin = nn.Linear(4, 4)
+        self.norm = nn.BatchNorm1d(4)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.norm(self.lin(x))
+
+
+@pytest.mark.parametrize("raises", [False, True], ids=["normal_exit", "exception"])
+def test_swap_validate_restore_leaves_every_live_tensor_bit_identical(raises):
+    """The run continues training from these weights, so ``allclose`` is not enough."""
+    torch.manual_seed(0)
+    target = _WithBuffers()
+    target.train()
+    target(torch.randn(8, 4))  # moves the running stats and counter off their init values
+    shadow = _WithBuffers()
+    with torch.no_grad():
+        for tensor in shadow.state_dict().values():
+            tensor.copy_(torch.full_like(tensor, 3))
+    before = {k: v.detach().clone() for k, v in target.state_dict().items()}
+    shadow_before = {k: v.detach().clone() for k, v in shadow.state_dict().items()}
+
+    def _validate():
+        with ema_weights_swapped_in(target, shadow):
+            target.eval()
+            with torch.no_grad():
+                target(torch.randn(8, 4))
+            assert torch.equal(target.lin.weight, shadow.lin.weight)
+            if raises:
+                raise RuntimeError("validation forward failed")
+
+    if raises:
+        with pytest.raises(RuntimeError, match="validation forward failed"):
+            _validate()
+    else:
+        _validate()
+
+    after = target.state_dict()
+    assert after.keys() == before.keys()
+    for key, value in before.items():
+        assert after[key].dtype == value.dtype, key
+        assert torch.equal(after[key], value), key
+    for key, value in shadow_before.items():
+        assert torch.equal(shadow.state_dict()[key], value), key

@@ -16,7 +16,9 @@ acquired  bins the scanner wrote at all (``measured_lines``); all ones when
 ky        phase-encode coordinate along W, ``0`` at ``W // 2``, ``-1`` at 0
 kx        readout coordinate along H, ``0`` at ``H // 2``, ``-1`` at 0
 radius    ``log(1 + r) / log(1 + r_max)`` with ``r`` in bins from the DC bin
-pe_gap    phase-encode distance to the nearest known column, over ``W``
+pe_gap    distance to the nearest known sample: over ``W`` for a column
+          mask family, over ``H`` for a row family, 2-D city-block for a
+          family without a line axis; the family is the declared one
 ========  ==============================================================
 
 The centre is the ``fft2c`` convention (DC at ``N // 2``), which ``KSpaceCrop``
@@ -27,9 +29,9 @@ exactly, a linear function of a channel already present.
 
 from __future__ import annotations
 
-import functools
-
 import torch
+
+from spectramr.models.blocks.kspace_grid_positions import grid_coordinate_planes
 
 #: Order of the planes :func:`kspace_geometry_channels` returns.
 KSPACE_GEOMETRY_PLANES: tuple[str, ...] = ("support", "acquired", "ky", "kx", "radius", "pe_gap")
@@ -82,18 +84,58 @@ def mask_plane(mask: torch.Tensor, batch: int, shape: tuple[int, int]) -> torch.
     return plane.expand(batch, -1, -1, -1).float()
 
 
-@functools.lru_cache(maxsize=16)
 def _coordinate_planes(h: int, w: int, device: str, dtype: torch.dtype) -> torch.Tensor:
-    """``[1, 3, H, W]`` ky, kx and log-radius planes; static per grid, so cached."""
-    cy, cx = h // 2, w // 2
-    dy = torch.arange(h, dtype=torch.float64) - cy
-    dx = torch.arange(w, dtype=torch.float64) - cx
-    kx = (dy / max(cy, 1))[:, None].expand(h, w)
-    ky = (dx / max(cx, 1))[None, :].expand(h, w)
-    r = torch.sqrt(dy[:, None] ** 2 + dx[None, :] ** 2)
-    radius = torch.log1p(r) / torch.log1p(r.max()).clamp_min(1e-12)
-    planes = torch.stack([ky, kx, radius])[None]
-    return planes.to(device=torch.device(device), dtype=dtype)
+    """``[1, 3, H, W]`` ky, kx and log-radius planes (cached by their owner)."""
+    return grid_coordinate_planes(h, w, torch.device(device), dtype)[None]
+
+
+def _city_block_pass(cost: torch.Tensor, dim: int) -> torch.Tensor:
+    """``min_k(cost_k + |i - k|)`` along ``dim``: two prefix minima, no loop over ``i``."""
+    n = cost.shape[dim]
+    shape = [1] * cost.dim()
+    shape[dim] = n
+    idx = torch.arange(n, device=cost.device, dtype=cost.dtype).view(shape)
+    left = (cost - idx).cummin(dim=dim).values + idx
+    right = (cost + idx).flip(dim).cummin(dim=dim).values.flip(dim) - idx
+    return torch.minimum(left, right)
+
+
+def nearest_known_sample_distance(known: torch.Tensor) -> torch.Tensor:
+    """``[B, H, W]`` city-block (L1) distance to the nearest known bin, over ``max(H, W)``.
+
+    Exact, as two separable min-plus passes. Clamped to 1, which is also the
+    value everywhere for a sample with no known bin.
+    """
+    h, w = known.shape[-2:]
+    far = float(2 * (h + w))
+    cost = torch.where(known, torch.zeros_like(known, dtype=torch.float32), far)
+    dist = _city_block_pass(_city_block_pass(cost, dim=-1), dim=-2)
+    return dist.clamp(max=float(max(h, w))) / float(max(h, w))
+
+
+#: ``line_dim`` values :func:`phase_encode_gap` accepts: the mask's lines index columns
+#: (-1), rows (-2), or the family has no line axis (None).
+LINE_DIMS: tuple[int | None, ...] = (-1, -2, None)
+
+
+def phase_encode_gap(known: torch.Tensor, line_dim: int | None) -> torch.Tensor:
+    """``[B, H, W]`` distance to the nearest known sample, by the declared mask family.
+
+    ``line_dim`` -1 (lines are columns) gives the column gap over W, a column known
+    when any of its bins is; -2 the row gap over H; None the 2-D city-block distance.
+    The rule comes from the declaration, never from the support: a measured support
+    with exact zeros inside an acquired line is still that line family.
+
+    Raises:
+        ValueError: ``line_dim`` is not one of :data:`LINE_DIMS`.
+    """
+    if line_dim == -1:
+        return nearest_known_column_distance(known.any(dim=-2))[:, None, :].expand_as(known)
+    if line_dim == -2:
+        return nearest_known_column_distance(known.any(dim=-1))[:, :, None].expand_as(known)
+    if line_dim is None:
+        return nearest_known_sample_distance(known)
+    raise ValueError(f"line_dim must be one of {list(LINE_DIMS)}, got {line_dim!r}.")
 
 
 def nearest_known_column_distance(known: torch.Tensor) -> torch.Tensor:
@@ -110,8 +152,8 @@ def nearest_known_column_distance(known: torch.Tensor) -> torch.Tensor:
     w = known.shape[-1]
     idx = torch.arange(w, device=known.device, dtype=torch.float32).expand_as(known)
     far = float(2 * w)
-    left = torch.where(known, idx, torch.full_like(idx, -far)).cummax(dim=-1).values
-    right_src = torch.where(known, idx, torch.full_like(idx, far)).flip(-1)
+    left = torch.where(known, idx, -far).cummax(dim=-1).values
+    right_src = torch.where(known, idx, far).flip(-1)
     right = right_src.cummin(dim=-1).values.flip(-1)
     dist = torch.minimum(idx - left, right - idx)
     return dist.clamp(max=float(w)) / float(w)
@@ -123,6 +165,7 @@ def kspace_geometry_channels(
     shape: tuple[int, int],
     *,
     batch: int,
+    line_dim: int | None,
     dtype: torch.dtype = torch.float32,
     planes: tuple[str, ...] = KSPACE_GEOMETRY_PLANES,
 ) -> torch.Tensor:
@@ -135,6 +178,8 @@ def kspace_geometry_channels(
             when the acquisition has no line axis (every bin acquirable).
         shape: ``(H, W)`` of the k-space grid, phase encode along W.
         batch: Batch size of the tensor the planes are concatenated onto.
+        line_dim: The declared mask family's line dimension for ``pe_gap``; see
+            :func:`phase_encode_gap`. Required: there is no inference from the support.
         dtype: Real dtype of the returned planes.
         planes: Which planes to return, in order; see :func:`resolve_geometry_planes`.
     """
@@ -144,12 +189,22 @@ def kspace_geometry_channels(
         if acquired is None
         else mask_plane(acquired.to(m_t.device), batch, shape)
     )
+    if not planes:
+        return m_t.new_zeros((batch, 0, *m_t.shape[-2:]), dtype=dtype)
     coords = _coordinate_planes(int(shape[0]), int(shape[1]), str(m_t.device), torch.float32)
-    known_cols = m_t[:, 0].amax(dim=-2) > 0
-    gap = nearest_known_column_distance(known_cols)[:, None, None, :].expand_as(m_t)
-    stacked = torch.cat([m_t, m_acq, coords.expand(batch, -1, -1, -1), gap], dim=1)
-    index = [KSPACE_GEOMETRY_PLANES.index(name) for name in planes]
-    return stacked[:, index].to(dtype)
+    coords = coords.expand(batch, -1, -1, -1)
+    parts = {
+        "support": m_t,
+        "acquired": m_acq,
+        "ky": coords[:, 0:1],
+        "kx": coords[:, 1:2],
+        "radius": coords[:, 2:3],
+    }
+    if "pe_gap" in planes:
+        parts["pe_gap"] = phase_encode_gap(m_t[:, 0] > 0, line_dim)[:, None]
+    # Concatenating the selected planes avoids indexing by a Python list, which
+    # copies the index to the device (a stream sync) and gathers the whole stack.
+    return torch.cat([parts[name] for name in planes], dim=1).to(dtype)
 
 
 def as_interleaved_complex(planes: torch.Tensor) -> torch.Tensor:
@@ -196,12 +251,15 @@ def support_forward_kwargs(model: object, measurement: torch.Tensor) -> dict[str
 __all__ = [
     "KSPACE_GEOMETRY_CHANNELS",
     "KSPACE_GEOMETRY_PLANES",
+    "LINE_DIMS",
     "as_interleaved_complex",
     "kspace_geometry_channels",
     "mask_plane",
     "measurement_support",
     "model_consumes_acquired_plane",
     "nearest_known_column_distance",
+    "nearest_known_sample_distance",
+    "phase_encode_gap",
     "resolve_geometry_planes",
     "support_forward_kwargs",
 ]

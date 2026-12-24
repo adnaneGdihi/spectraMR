@@ -27,7 +27,6 @@ class SobelOperator(nn.Module):
     kernels: torch.Tensor
 
     def __init__(self) -> None:
-        """__init__."""
         super().__init__()
         # Define Sobel kernels
         sobel_x = torch.tensor(
@@ -53,20 +52,7 @@ class SobelOperator(nn.Module):
 
         Returns:
             Gradient tensor of shape (N, C, 2, H, W)
-            where the second dimension contains horizontal and vertical gradients
-
-        forward method for SobelOperator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            where the second dimension contains horizontal and vertical gradients"""
         num_channels = x.shape[1]
         kernels = self.kernels.to(dtype=x.dtype)
 
@@ -87,7 +73,7 @@ class SobelOperator(nn.Module):
         return grad
 
 
-@register_loss(name="sobel_edge", aliases=["SobelLoss"], domain="image")
+@register_loss(name="sobel_edge", domain="image")
 class SobelLoss(nn.Module):
     r"""Sobel-based edge detection loss.
 
@@ -103,11 +89,6 @@ class SobelLoss(nn.Module):
         \mathcal{L}_{SobelLoss} = \| \mathcal{O}_{Sobel}(\hat{y}) - \mathcal{O}_{Sobel}(y) \|_2^2"""
 
     def __init__(self, reduction: str = "mean") -> None:
-        """__init__.
-
-        Args:
-            reduction (str): Description.
-        """
         super().__init__()
         self.sobel = SobelOperator()
         self.mse_loss = nn.MSELoss(reduction=reduction)
@@ -128,23 +109,7 @@ class SobelLoss(nn.Module):
             lesion_weight: Weight for lesion regions
 
         Returns:
-            Sobel loss value
-
-        forward method for SobelLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            y_pred (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            y_target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            lesion_coordinates (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            lesion_weight (float): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Sobel loss value"""
         # Compute Sobel gradients
         pred_grad = self.sobel(y_pred)
         target_grad = self.sobel(y_target)
@@ -167,7 +132,7 @@ class SobelLoss(nn.Module):
         return loss
 
 
-@register_loss(name="edge_consistency", aliases=["EdgePreservationLoss"], domain="image")
+@register_loss(name="edge_consistency", domain="image")
 class EdgePreservationLoss(nn.Module):
     r"""Edge preservation loss combining multiple edge detection methods.
 
@@ -185,8 +150,7 @@ class EdgePreservationLoss(nn.Module):
     laplacian_kernel: torch.Tensor
 
     def __init__(self, weights: dict[str, float] | None = None) -> None:
-        """__init__.
-
+        """
         Args:
             weights: Per-term weights keyed by ``"sobel"``, ``"laplacian"`` and
                 ``"gradient_magnitude"``; all three keys are required.
@@ -219,21 +183,7 @@ class EdgePreservationLoss(nn.Module):
             y_target: Target images
 
         Returns:
-            Combined edge preservation loss
-
-        forward method for EdgePreservationLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            y_pred (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            y_target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Combined edge preservation loss"""
         # Accumulate as a graph-connected tensor. Using ``0.0`` + ``.item()``
         # would return a gradient-free Python float, silently zeroing this loss.
         total_loss = y_pred.new_zeros(())
@@ -277,7 +227,7 @@ class EdgePreservationLoss(nn.Module):
         return squared.clamp_min(eps).sqrt()
 
 
-@register_loss(name="explicit_gradient", aliases=["GradientLoss"])
+@register_loss(name="explicit_gradient")
 class GradientLoss(nn.Module):
     """Explicit First-Order Edge Penalty using Sobel operators.
 
@@ -292,7 +242,6 @@ class GradientLoss(nn.Module):
     weight_y: torch.Tensor
 
     def __init__(self) -> None:
-        """__init__."""
         super().__init__()
         # Define Sobel kernels
         kernel_x = torch.tensor([[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]]).view(
@@ -305,21 +254,7 @@ class GradientLoss(nn.Module):
         self.register_buffer("weight_y", kernel_y)
 
     def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        """Compute Gradient loss between predicted and target images.
-
-        forward method for GradientLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            pred (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Compute Gradient loss between predicted and target images."""
         channels = pred.shape[1]
         weight_x = self.weight_x.to(dtype=pred.dtype).expand(channels, 1, 3, 3)
         weight_y = self.weight_y.to(dtype=pred.dtype).expand(channels, 1, 3, 3)

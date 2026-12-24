@@ -2,7 +2,6 @@
 
 The accelerator module wires three concerns together:
 
-* DataLoader worker seeding (``seed_worker``).
 * Process-level torch / numpy / random seeding via
   ``initialize_accelerator``.
 * Cache-directory plumbing (``TMPDIR``, ``TORCH_HOME``,
@@ -25,7 +24,8 @@ import pytest
 import torch
 
 import spectramr.accelerator as accelerator_mod
-from spectramr.accelerator import initialize_accelerator, seed_everything, seed_worker
+from spectramr.accelerator import initialize_accelerator, seed_everything
+from spectramr.core.seeding import Determinism, SeedPlan
 
 # ── Fixtures ───────────────────────────────────────────────────────
 
@@ -50,49 +50,7 @@ def force_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
     import torch
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-
-
-# ── seed_worker ────────────────────────────────────────────────────
-
-
-class TestSeedWorker:
-    def test_seed_worker_seeds_numpy_and_random(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Calling ``seed_worker`` must seed both ``numpy`` and the
-        stdlib ``random`` module using ``torch.initial_seed()`` modulo
-        2**32. Patch torch.initial_seed to a known value and check both
-        post-call states."""
-        import torch
-
-        monkeypatch.setattr(torch, "initial_seed", lambda: 12345)
-
-        seed_worker(0)
-        np_value_a = np.random.random()
-        py_value_a = random.random()
-
-        # Re-seed and confirm reproducibility.
-        seed_worker(0)
-        np_value_b = np.random.random()
-        py_value_b = random.random()
-
-        assert np_value_a == np_value_b, "numpy seed must be reproducible"
-        assert py_value_a == py_value_b, "random seed must be reproducible"
-
-    def test_different_torch_seeds_yield_different_states(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        import torch
-
-        monkeypatch.setattr(torch, "initial_seed", lambda: 11)
-        seed_worker(0)
-        a = np.random.random()
-
-        monkeypatch.setattr(torch, "initial_seed", lambda: 22)
-        seed_worker(0)
-        b = np.random.random()
-
-        assert a != b, "different torch.initial_seed must change numpy state"
+    monkeypatch.delenv("FORCE_CPU", raising=False)  # the CPU lane exports it
 
 
 # ── initialize_accelerator — CPU branch ────────────────────────────
@@ -102,7 +60,7 @@ class TestInitializeAcceleratorCPU:
     def test_cpu_returns_cpu_device(self, force_cpu: None) -> None:
         import torch
 
-        device = initialize_accelerator("cpu", seed=42)
+        device = initialize_accelerator("cpu", SeedPlan(master=42))
         assert isinstance(device, torch.device)
         assert device.type == "cpu"
 
@@ -116,37 +74,26 @@ class TestInitializeAcceleratorCPU:
         from spectramr.core.compute_device import AcceleratorRequiredError
 
         with pytest.raises(AcceleratorRequiredError, match="CUDA is not available"):
-            initialize_accelerator("cuda", seed=42)
+            initialize_accelerator("cuda", SeedPlan(master=42))
 
-    def test_auto_raises_on_heavy_pipeline_without_gpu(self, force_cpu: None) -> None:
+    def test_auto_raises_on_heavy_pipeline_without_gpu(
+        self, force_cpu: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """``auto`` must not quietly mean "cpu" for a training run."""
         from spectramr.core.compute_device import AcceleratorRequiredError
 
+        # The CPU test array exports FORCE_CPU=true, which is the sanctioned opt-in.
+        monkeypatch.delenv("FORCE_CPU", raising=False)
         with pytest.raises(AcceleratorRequiredError, match="no accelerator"):
-            initialize_accelerator("auto", seed=42, pipeline="train")
+            initialize_accelerator("auto", SeedPlan(master=42), pipeline="train")
 
     def test_force_cpu_env_permits_cpu_run(
         self, force_cpu: None, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """The sanctioned opt-out: the user dictates CPU explicitly."""
         monkeypatch.setenv("FORCE_CPU", "true")
-        device = initialize_accelerator("auto", seed=42, pipeline="train")
+        device = initialize_accelerator("auto", SeedPlan(master=42), pipeline="train")
         assert device.type == "cpu"
-
-    def test_default_seed_is_42(
-        self, monkeypatch: pytest.MonkeyPatch, force_cpu: None
-    ) -> None:
-        """When ``seed=None`` the module substitutes 42."""
-        seen: list[int] = []
-        import torch
-
-        def _capture_manual_seed(value: int) -> None:
-            seen.append(value)
-
-        monkeypatch.setattr(torch, "manual_seed", _capture_manual_seed)
-        initialize_accelerator("cpu", seed=None)
-        # rank defaults to 0 → seed_used == 42.
-        assert seen == [42]
 
     def test_rank_offset_applied_to_seed(
         self, monkeypatch: pytest.MonkeyPatch, force_cpu: None
@@ -155,8 +102,19 @@ class TestInitializeAcceleratorCPU:
         import torch
 
         monkeypatch.setattr(torch, "manual_seed", lambda v: seen.append(v))
-        initialize_accelerator("cpu", seed=100, rank=3)
+        initialize_accelerator("cpu", SeedPlan(master=100, data_rank=3))
         assert seen == [103], "Per-rank seed must be seed + rank"
+
+    def test_plan_master_applies_the_same_draws_as_the_seed_number(
+        self, force_cpu: None
+    ) -> None:
+        """``SeedPlan(master=42)`` seeds torch, numpy and the global RNG exactly as seed 42 did."""
+        seed_everything(42)
+        expected_t, expected_np = torch.randn(4), np.random.rand(4)
+        initialize_accelerator("cpu", SeedPlan(master=42))
+        assert torch.initial_seed() == 42
+        assert torch.equal(torch.randn(4), expected_t)
+        assert (np.random.rand(4) == expected_np).all()
 
 
 # ── initialize_accelerator — cache directory plumbing ──────────────
@@ -166,7 +124,7 @@ class TestInitializeAcceleratorCachePaths:
     def test_torch_home_and_cuda_cache_set_under_tmpdir(
         self, force_cpu: None, tmp_path: Path
     ) -> None:
-        initialize_accelerator("cpu", seed=42)
+        initialize_accelerator("cpu", SeedPlan(master=42))
         # resolve_cache_root reads TMPDIR (from the fixture) and tacks
         # on `spectramr_cache`. Both env vars must be set AND on disk.
         torch_home = os.environ.get("TORCH_HOME")
@@ -182,15 +140,10 @@ class TestInitializeAcceleratorCachePaths:
         assert str(tmp_path) in cuda_cache
 
     def test_pytorch_cuda_alloc_conf_set_when_unset(self, force_cpu: None) -> None:
-        # Fixture deleted any pre-existing value; verify init sets the
-        # documented default. The canonical default is now
-        # ``expandable_segments:True,max_split_size_mb:512`` — accept either
-        # the legacy expandable-only form or the full pair.
-        initialize_accelerator("cpu", seed=42)
+        # The default is the GC threshold alone: expandable_segments remaps memory and idles the GPU.
+        initialize_accelerator("cpu", SeedPlan(master=42))
         value = os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "")
-        assert (
-            "expandable_segments:True" in value
-        ), f"PYTORCH_CUDA_ALLOC_CONF must enable expandable_segments; got {value!r}"
+        assert value == "garbage_collection_threshold:0.9", value
 
     def test_pytorch_cuda_alloc_conf_preserved_when_already_set(
         self, force_cpu: None, monkeypatch: pytest.MonkeyPatch
@@ -199,7 +152,7 @@ class TestInitializeAcceleratorCachePaths:
         monkeypatch.setenv(
             "PYTORCH_CUDA_ALLOC_CONF", "garbage_collection_threshold:0.8"
         )
-        initialize_accelerator("cpu", seed=42)
+        initialize_accelerator("cpu", SeedPlan(master=42))
         assert (
             os.environ["PYTORCH_CUDA_ALLOC_CONF"] == "garbage_collection_threshold:0.8"
         )
@@ -211,7 +164,6 @@ class TestInitializeAcceleratorCachePaths:
 def test_module_exports_documented_symbols() -> None:
     """Public symbols imported by the rest of the codebase must stay
     importable."""
-    assert hasattr(accelerator_mod, "seed_worker")
     assert hasattr(accelerator_mod, "initialize_accelerator")
 
 
@@ -227,21 +179,22 @@ def test_module_reloads_cleanly() -> None:
 def test_cudnn_flags_consistent_when_deterministic(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """``initialize_accelerator(deterministic=True)`` must NOT leave the
+    """``initialize_accelerator`` with a deterministic plan must NOT leave the
     contradictory ``benchmark=True`` + ``deterministic=True`` pair the old
     SSOT set. Deterministic means benchmark OFF.
     """
     import types as _types
 
-    fake_cudnn = _types.SimpleNamespace(benchmark=None, deterministic=None)
+    fake_cudnn = _types.SimpleNamespace(enabled=True, benchmark=None, deterministic=None)
     monkeypatch.setattr(torch.backends, "cudnn", fake_cudnn, raising=False)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "manual_seed_all", lambda *a, **k: None)
+    monkeypatch.setattr("spectramr.core.io_device.cuda_feature_built", lambda: True)
     monkeypatch.setattr(
         torch, "use_deterministic_algorithms", lambda *a, **k: None, raising=False
     )
 
-    accelerator_mod.initialize_accelerator("cuda", seed=1, deterministic=True)
+    accelerator_mod.initialize_accelerator("cuda", SeedPlan(master=1, determinism=Determinism.WARN))
 
     assert fake_cudnn.deterministic is True
     assert fake_cudnn.benchmark is False  # the old code set this True — the bug
@@ -253,18 +206,35 @@ def test_cudnn_benchmark_enabled_when_not_deterministic(
     """Opting out of determinism enables the autotuner for speed."""
     import types as _types
 
-    fake_cudnn = _types.SimpleNamespace(benchmark=None, deterministic=None)
+    fake_cudnn = _types.SimpleNamespace(enabled=True, benchmark=None, deterministic=None)
     monkeypatch.setattr(torch.backends, "cudnn", fake_cudnn, raising=False)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "manual_seed_all", lambda *a, **k: None)
+    monkeypatch.setattr("spectramr.core.io_device.cuda_feature_built", lambda: True)
     monkeypatch.setattr(
         torch, "use_deterministic_algorithms", lambda *a, **k: None, raising=False
     )
 
-    accelerator_mod.initialize_accelerator("cuda", seed=1, deterministic=False)
+    accelerator_mod.initialize_accelerator("cuda", SeedPlan(master=1, determinism=Determinism.OFF))
 
     assert fake_cudnn.benchmark is True
     assert fake_cudnn.deterministic is False
+
+
+def test_a_cuda_run_keeps_the_io_kernels_under_its_cache_root(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    kept: list[tuple[str, Path]] = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "manual_seed_all", lambda *a, **k: None)
+    monkeypatch.setattr("spectramr.core.io_device.cuda_feature_built", lambda: True)
+    monkeypatch.setattr(accelerator_mod, "keep_compiled_kernels", lambda *a: kept.append(a))
+
+    accelerator_mod.initialize_accelerator("cuda", SeedPlan(master=1))
+
+    assert [(str(d).split(":")[0], root) for d, root in kept] == [
+        ("cuda", tmp_path / "spectramr_cache")
+    ]
 
 
 def test_determinism_policy_applies_on_cpu_too(
@@ -279,7 +249,7 @@ def test_determinism_policy_applies_on_cpu_too(
     """
     import types as _types
 
-    fake_cudnn = _types.SimpleNamespace(benchmark=None, deterministic=None)
+    fake_cudnn = _types.SimpleNamespace(enabled=True, benchmark=None, deterministic=None)
     monkeypatch.setattr(torch.backends, "cudnn", fake_cudnn, raising=False)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     calls: list[tuple] = []
@@ -290,7 +260,7 @@ def test_determinism_policy_applies_on_cpu_too(
         raising=False,
     )
 
-    device = accelerator_mod.initialize_accelerator("cpu", seed=7, deterministic=True)
+    device = accelerator_mod.initialize_accelerator("cpu", SeedPlan(master=7, determinism=Determinism.WARN))
 
     assert device.type == "cpu"
     assert calls, "use_deterministic_algorithms never requested on CPU"
@@ -304,9 +274,8 @@ def test_determinism_policy_applies_on_cpu_too(
 
 
 class TestSeedEverything:
-    """``seed_everything`` is the single implementation both
-    ``initialize_accelerator`` and ``set_global_seed`` delegate to, so the CLI
-    entry and the training pipeline can no longer apply divergent policies."""
+    """``seed_everything`` wraps ``seed_libraries``, the one owner the CLI
+    entry (``initialize_accelerator``) and the training pipeline both reach."""
 
     def test_reproducible_across_torch_numpy_random(self, force_cpu: None) -> None:
         import torch
@@ -337,7 +306,7 @@ class TestSeedEverything:
     ) -> None:
         import types as _types
 
-        fake_cudnn = _types.SimpleNamespace(benchmark=None, deterministic=None)
+        fake_cudnn = _types.SimpleNamespace(enabled=True, benchmark=None, deterministic=None)
         monkeypatch.setattr(torch.backends, "cudnn", fake_cudnn, raising=False)
         monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
         calls: list[tuple] = []
@@ -361,7 +330,7 @@ class TestSeedEverything:
     ) -> None:
         import types as _types
 
-        fake_cudnn = _types.SimpleNamespace(benchmark=None, deterministic=None)
+        fake_cudnn = _types.SimpleNamespace(enabled=True, benchmark=None, deterministic=None)
         monkeypatch.setattr(torch.backends, "cudnn", fake_cudnn, raising=False)
         monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
         seed_everything(7, deterministic=False)
@@ -379,45 +348,60 @@ class TestTF32HasOneOwner:
     for determinism could be silently un-determinized.
     """
 
-    @staticmethod
-    def _fake_backends(monkeypatch: pytest.MonkeyPatch):
-        import types as _types
-
-        cudnn = _types.SimpleNamespace(
-            benchmark=None, deterministic=None, allow_tf32=None
-        )
-        matmul = _types.SimpleNamespace(allow_tf32=None)
-        monkeypatch.setattr(torch.backends, "cudnn", cudnn, raising=False)
-        monkeypatch.setattr(
-            torch.backends, "cuda", _types.SimpleNamespace(matmul=matmul), raising=False
-        )
-        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-        return cudnn, matmul
-
-    def test_tf32_defaults_to_on(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """The pre-existing behaviour is preserved -- this change gives the flag
-        an owner, it does not change what a run does."""
-        cudnn, matmul = self._fake_backends(monkeypatch)
+    def test_tf32_defaults_to_off(self, restore_cudnn_flags) -> None:
+        """A caller that forgets the config gets true fp32, not torch's cuDNN TF32."""
+        torch.backends.cudnn.allow_tf32 = True
         seed_everything(7)
-        assert matmul.allow_tf32 is True
-        assert cudnn.allow_tf32 is True
+        assert torch.backends.cuda.matmul.allow_tf32 is False
+        assert torch.backends.cudnn.allow_tf32 is False
+        assert torch.get_float32_matmul_precision() == "highest"
 
-    def test_tf32_can_be_turned_off(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        cudnn, matmul = self._fake_backends(monkeypatch)
-        seed_everything(7, allow_tf32=False)
-        assert matmul.allow_tf32 is False
-        assert cudnn.allow_tf32 is False
+    def test_tf32_opt_in(self, restore_cudnn_flags) -> None:
+        seed_everything(7, allow_tf32=True, float32_matmul_precision="high")
+        assert torch.backends.cuda.matmul.allow_tf32 is True
+        assert torch.backends.cudnn.allow_tf32 is True
+        assert torch.get_float32_matmul_precision() == "high"
 
-    def test_tf32_is_orthogonal_to_determinism(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_incoherent_pair_raises(self, restore_cudnn_flags) -> None:
+        from spectramr.core.fp32_precision import Fp32PrecisionMismatchError
+
+        with pytest.raises(Fp32PrecisionMismatchError):
+            seed_everything(7, allow_tf32=False, float32_matmul_precision="high")
+
+    def test_tf32_is_orthogonal_to_determinism(self, restore_cudnn_flags) -> None:
         """TF32 is reproducible, merely lower-precision, so a deterministic run
-        keeps it. Collapsing the two axes would cost every deterministic arm its
-        fp32 matmul throughput for no reproducibility gain."""
-        cudnn, matmul = self._fake_backends(monkeypatch)
-        seed_everything(7, deterministic=True)
-        assert cudnn.benchmark is False and cudnn.deterministic is True
-        assert matmul.allow_tf32 is True
+        may opt in without losing its cuDNN determinism."""
+        seed_everything(
+            7, deterministic=True, allow_tf32=True, float32_matmul_precision="high"
+        )
+        assert torch.backends.cudnn.benchmark is False
+        assert torch.backends.cudnn.deterministic is True
+        assert torch.backends.cuda.matmul.allow_tf32 is True
+
+    def test_log_line_names_the_config_source(
+        self, restore_cudnn_flags, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level("INFO", logger="spectramr.accelerator"):
+            seed_everything(7, precision_source="optimization.precision")
+        assert "float32_matmul_precision=highest (source=optimization.precision)" in caplog.text
+
+    def test_resolved_fp32_precision_reads_the_precision_block(self) -> None:
+        from spectramr.accelerator import resolved_fp32_precision
+        from spectramr.config.settings import TrainingSettings
+
+        settings = TrainingSettings(
+            model={},
+            data={},
+            logging={},
+            optimization={
+                "precision": {"allow_tf32": True, "float32_matmul_precision": "medium"}
+            },
+        )
+        assert resolved_fp32_precision(settings) == {
+            "allow_tf32": True,
+            "float32_matmul_precision": "medium",
+            "precision_source": "optimization.precision",
+        }
 
     def test_initialize_device_no_longer_writes_the_backends(self) -> None:
         """The second writer is gone.
@@ -448,3 +432,58 @@ class TestTF32HasOneOwner:
         assert (
             not offenders
         ), f"initialize_device writes torch.backends again: {offenders}"
+
+
+# ── training.enable_cudnn ─────────────────────────────────────────
+
+
+@pytest.fixture
+def restore_cudnn_flags():
+    """Real cuDNN globals are process-wide; restore them so no test leaks."""
+    cudnn = torch.backends.cudnn
+    saved = (cudnn.enabled, cudnn.benchmark, cudnn.deterministic, cudnn.allow_tf32)
+    saved_precision = torch.get_float32_matmul_precision()
+    saved_algos = (
+        torch.are_deterministic_algorithms_enabled(),
+        torch.is_deterministic_algorithms_warn_only_enabled(),
+    )
+    yield
+    cudnn.enabled, cudnn.benchmark, cudnn.deterministic, cudnn.allow_tf32 = saved
+    torch.set_float32_matmul_precision(saved_precision)
+    torch.use_deterministic_algorithms(saved_algos[0], warn_only=saved_algos[1])
+
+
+class TestCudnnEnabledKnob:
+    def test_default_keeps_cudnn_on(self, force_cpu: None, restore_cudnn_flags) -> None:
+        torch.backends.cudnn.enabled = False
+        initialize_accelerator("cpu", SeedPlan(master=1))
+        assert torch.backends.cudnn.enabled is True
+
+    def test_false_disables_cudnn_and_autotuner_and_warns(
+        self, force_cpu: None, restore_cudnn_flags, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level("WARNING", logger=accelerator_mod.logger.name):
+            initialize_accelerator("cpu", SeedPlan(master=1, determinism=Determinism.OFF), enable_cudnn=False)
+        assert torch.backends.cudnn.enabled is False
+        assert torch.backends.cudnn.benchmark is False
+        warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+        assert any("cuDNN disabled by configuration" in r.getMessage() for r in warnings)
+
+    def test_reseed_does_not_reenable_autotuner_without_cudnn(
+        self, force_cpu: None, restore_cudnn_flags
+    ) -> None:
+        """The pipeline re-seeds via seed_libraries after the accelerator."""
+        torch.backends.cudnn.enabled = False
+        seed_everything(7, deterministic=False)
+        assert torch.backends.cudnn.benchmark is False
+        assert torch.backends.cudnn.enabled is False
+
+
+def test_strict_determinism_makes_a_nondeterministic_op_raise(restore_cudnn_flags, monkeypatch) -> None:
+    monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    seed_everything(0, deterministic="strict")
+    assert not torch.is_deterministic_algorithms_warn_only_enabled()
+    with pytest.raises(RuntimeError, match="deterministic"):
+        torch.zeros(4).put_(torch.tensor([0, 0]), torch.tensor([1.0, 2.0]))
+    seed_everything(0, deterministic=True)
+    assert torch.is_deterministic_algorithms_warn_only_enabled()

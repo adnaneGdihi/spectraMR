@@ -1,9 +1,8 @@
 """Tests for density-compensation and gridding helpers.
 
-Targets ``spectramr.infrastructure.physics.gridding``. ``RadialDCF`` and
-``IterativeDCF`` produce per-sample density-compensation weights for
-non-Cartesian k-space; ``KaiserBesselKernel`` is the apodization helper
-used in analytic gridding inside iterative solvers.
+Targets ``spectramr.infrastructure.physics.gridding``. ``RadialDCF``
+produces per-sample density-compensation weights for non-Cartesian k-space;
+``KaiserBesselKernel`` is the apodization helper used in analytic gridding.
 """
 
 from __future__ import annotations
@@ -14,11 +13,9 @@ import pytest
 import torch
 
 from spectramr.infrastructure.physics.gridding import (
-    IterativeDCF,
     KaiserBesselKernel,
     RadialDCF,
 )
-
 
 # ---------------------------------------------------------------------------
 # RadialDCF
@@ -71,47 +68,6 @@ def test_radial_dcf_normalised_to_unit_mean() -> None:
     weights = dcf(traj)
     assert abs(weights.mean().item() - 1.0) < 1e-3
 
-
-# ---------------------------------------------------------------------------
-# IterativeDCF
-# ---------------------------------------------------------------------------
-
-
-def test_iterative_dcf_invalid_kernel_width_raises() -> None:
-    """kernel_width ≤ 0 fails loud."""
-    with pytest.raises(ValueError, match="kernel_width and beta"):
-        IterativeDCF(kernel_width=0.0)
-
-
-def test_iterative_dcf_invalid_beta_raises() -> None:
-    """beta ≤ 0 fails loud."""
-    with pytest.raises(ValueError, match="kernel_width and beta"):
-        IterativeDCF(kernel_width=4.0, beta=-1.0)
-
-
-def test_iterative_dcf_traj_wrong_dim_raises() -> None:
-    """Trajectory must be exactly [N, 2]."""
-    dcf = IterativeDCF(num_iters=2)
-    with pytest.raises(ValueError, match=r"traj must be \[N, 2\]"):
-        dcf(torch.zeros(8, 16, 2))  # 3D, not 2D
-
-
-def test_iterative_dcf_returns_finite_weights() -> None:
-    """Pipe-Menon iteration produces finite, positive weights."""
-    dcf = IterativeDCF(num_iters=3)
-    traj = torch.randn(64, 2) * 0.1
-    weights = dcf(traj)
-    assert weights.shape == (64,)
-    assert torch.isfinite(weights).all()
-    assert (weights > 0).all()
-
-
-def test_iterative_dcf_normalised_to_unit_mean() -> None:
-    """Trailing normalisation gives mean ≈ 1."""
-    dcf = IterativeDCF(num_iters=3)
-    traj = torch.randn(32, 2) * 0.1
-    weights = dcf(traj)
-    assert abs(weights.mean().item() - 1.0) < 1e-2
 
 
 # ---------------------------------------------------------------------------

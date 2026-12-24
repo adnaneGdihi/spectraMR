@@ -14,10 +14,10 @@ import math
 import torch
 from torch import Tensor
 
+from spectramr.core.seeding import generator_from_seed, rng_scope
 from spectramr.infrastructure.physics.degradations._common import (
     _ensure_complex,
     _generator,
-    _isolated_rng,
     _signal_level,
     reject_override_with_endpoint,
 )
@@ -25,10 +25,13 @@ from spectramr.infrastructure.physics.degradations.geometry import (
     AcquisitionGeometry,
     AcquisitionMode,
 )
-from spectramr.infrastructure.physics.digital_twin_simulator import simulate_spike_noise_volume
+from spectramr.infrastructure.physics.digital_twin.rf_interference import (
+    simulate_spike_noise_volume,
+)
 from spectramr.infrastructure.physics.emi_degradation import add_readout_tones
 from spectramr.infrastructure.physics.fft_ops import centred_freqs, fftnc, ifftnc
 from spectramr.infrastructure.physics.per_sample_rng import per_sample_normal_pair
+from spectramr.infrastructure.physics.snr import complex_noise_std
 
 __all__ = [
     "apodization_window",
@@ -81,8 +84,7 @@ def complex_gaussian_volume(
     g = _generator(x.device, seed)
     snr_db = snr_max_db + (snr_min_db - snr_max_db) * float(theta)
     k = fftnc(x, dims)
-    # Each real channel carries half the complex noise power, hence the 1/sqrt(2).
-    sigma = _volume_rms(k) / (10 ** (snr_db / 20.0)) / (2.0**0.5)
+    sigma = complex_noise_std(_volume_rms(k), snr_db)
     return ifftnc(k + _complex_noise(k, sigma, g), dims)
 
 
@@ -145,7 +147,7 @@ def resolution_snr_volume(
     if fwhm > 1e-6:
         k = k * apodization_window(tuple(k.shape), dims, fwhm, x.device)
     g = _generator(x.device, seed)
-    sigma = t * rms / (10 ** (snr_floor_db / 20.0)) / (2.0**0.5)
+    sigma = complex_noise_std(t * rms, snr_floor_db)
     return ifftnc(k + _complex_noise(k, sigma, g), dims)
 
 
@@ -169,8 +171,7 @@ def emi_volume(
         return x
     x = _ensure_complex(x)
     b, c, d, h, w = x.shape
-    g = torch.Generator(device=x.device)
-    g.manual_seed(int(seed))
+    g = generator_from_seed(seed, x.device)
     u = (torch.rand(n_tones, generator=g, device=x.device) - 0.5) * (0.9 * w)
     rel_amp = 0.5 + 0.5 * torch.rand(n_tones, generator=g, device=x.device)
     lines = fftnc(x, dims).reshape(b, c, d * h, w)
@@ -197,8 +198,5 @@ def spike_volume(
     if prob <= 0.0:
         return x
     x = _ensure_complex(x)
-    with _isolated_rng(x.device, seed):
-        torch.manual_seed(int(seed))
-        if x.device.type == "cuda":
-            torch.cuda.manual_seed(int(seed))
+    with rng_scope(x.device, seed):
         return ifftnc(simulate_spike_noise_volume(fftnc(x, dims), probability=prob), dims)

@@ -13,17 +13,23 @@ from types import SimpleNamespace
 import torch
 from spectramr_baselines.strategy import UpstreamProcessStrategy
 
+from spectramr.data.acquired_support import ACQUIRED_SUPPORT_KEY
 from spectramr.infrastructure.physics.fft_ops import fft2c
 from spectramr.infrastructure.training.utils.metric_views import MetricViews
+from tests.unit.plugins.baselines._cohort import scoring_ladder
 from tests.utils.data_config_stub import DataConfigStub
 
-_SIZE = 32
+_SIZE = 256  # the cohort ladder reaches R=32; its top rung must keep more lines than the ACS core
 
 
 class _RecordingAdapter(torch.nn.Module):
     """Keeps the tensors the strategy hands over."""
 
     UPSTREAM_LOSS_FAMILY = "l1"
+    VALIDATION_MASK_SOURCE = "cohort_ladder"
+
+    def training_accelerations(self):
+        return ()
 
     def __init__(self) -> None:
         super().__init__()
@@ -34,26 +40,40 @@ class _RecordingAdapter(torch.nn.Module):
         self.seen["train_target"] = x_0
         return (self.weight * x_0).abs().mean()
 
-    def validation_sample(self, input_batch, target_batch, batch=None):
+    def validation_sample(
+        self, input_batch, target_batch, batch=None, *, mask, acceleration, slice_keys=None
+    ):
         self.seen["val_input"] = input_batch
         self.seen["val_target"] = target_batch
         return target_batch
 
 
-def _strategy(adapter: _RecordingAdapter, output_domain: str) -> UpstreamProcessStrategy:
+#: The dataset's acquired-support field: every PE line acquired, so the top rung (R=32) keeps
+#: 8 lines, more than the 5-line ACS core.
+_FIELDS = {ACQUIRED_SUPPORT_KEY: torch.ones(2, 1, _SIZE, _SIZE, dtype=torch.uint8)}
+
+
+def _strategy(
+    adapter: _RecordingAdapter, output_domain: str, dataset_type: str = "m4raw"
+) -> UpstreamProcessStrategy:
     strategy = UpstreamProcessStrategy.__new__(UpstreamProcessStrategy)
     strategy.config = SimpleNamespace(
         data=DataConfigStub(
-            dataset_type="m4raw", output_domain=output_domain, normalize_kspace=False
+            dataset_type=dataset_type,
+            output_domain=output_domain,
+            normalize_kspace=False,
+            acquisition=SimpleNamespace(phase_encode_axis=-1, acquired_pe_lines=_SIZE),
         ),
         model=None,
         physics=None,
         losses=None,
-        training=SimpleNamespace(output_dir=None),
-        validation=SimpleNamespace(),
+        training=SimpleNamespace(output_dir=None, scoring_ladder=scoring_ladder()),
+        validation=SimpleNamespace(cascade=SimpleNamespace(levels=None)),
     )
     strategy.env = SimpleNamespace(generator=adapter)
+    strategy.device = torch.device("cpu")
     strategy._metric_transform_views = lambda pred, target, cfg: MetricViews(pred, target)
+    strategy._bind_scoring_ladder()
     return strategy
 
 
@@ -80,10 +100,10 @@ def test_validation_converts_both_input_and_target(monkeypatch) -> None:
     monkeypatch.setattr(
         type(strategy),
         "validation_metrics_computer",
-        property(lambda self: SimpleNamespace(compute=lambda pred, target: {"val_psnr": 0.0})),
+        property(lambda self: SimpleNamespace(compute=lambda pred, target, **_: {"psnr": 0.0})),
     )
 
-    strategy.validation_step(kspace.clone(), kspace)
+    strategy.validation_step(kspace.clone(), kspace, batch_data=_FIELDS, batch_idx=0)
 
     torch.testing.assert_close(adapter.seen["val_input"], image, atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(adapter.seen["val_target"], image, atol=1e-5, rtol=1e-5)
@@ -97,20 +117,23 @@ def test_validation_caches_the_scored_pair_for_the_image_logger(monkeypatch) -> 
     monkeypatch.setattr(
         type(strategy),
         "validation_metrics_computer",
-        property(lambda self: SimpleNamespace(compute=lambda pred, target: {"val_psnr": 0.0})),
+        property(lambda self: SimpleNamespace(compute=lambda pred, target, **_: {"psnr": 0.0})),
     )
 
-    strategy.validation_step(kspace.clone(), kspace)
+    strategy.validation_step(kspace.clone(), kspace, batch_data=_FIELDS, batch_idx=0)
 
     torch.testing.assert_close(strategy._last_visual_pred, image, atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(strategy._last_visual_target, image, atol=1e-5, rtol=1e-5)
 
 
 def test_an_image_domain_loader_is_passed_through_unchanged() -> None:
-    """PLANTED VIOLATION: converting unconditionally would IFFT an image a second time."""
+    """PLANTED VIOLATION: converting unconditionally would IFFT an image a second time.
+
+    An m4raw loader is k-space whatever ``data.domain.output`` says, so the image loader is nifti.
+    """
     adapter = _RecordingAdapter()
     image, _ = _image_and_kspace()
 
-    _strategy(adapter, "image")._compute_losses_impl(torch.zeros_like(image), image, epoch=0)
+    _strategy(adapter, "image", dataset_type="nifti")._compute_losses_impl(torch.zeros_like(image), image, epoch=0)
 
     assert torch.equal(adapter.seen["train_target"], image)

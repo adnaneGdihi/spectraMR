@@ -92,3 +92,24 @@ def test_wrong_channel_count_raises():
     norm = ComplexRMSNorm(complex_channels=3)
     with pytest.raises(ValueError):
         norm(torch.randn(1, 4, 8, 8))  # 4 != 2*3
+
+
+def test_rms_norm_equals_the_split_real_imag_form() -> None:
+    """The [B, C, 2, H, W] view computes the old 0::2 / 1::2 form: forward bitwise."""
+    torch.manual_seed(0)
+    m = ComplexRMSNorm(8).double()
+    torch.nn.init.normal_(m.gain)
+    x = torch.randn(2, 16, 5, 6, dtype=torch.double, requires_grad=True)
+    r, i = x[:, 0::2], x[:, 1::2]
+    inv = torch.rsqrt((r * r + i * i).mean(dim=(1, 2, 3), keepdim=True) + m.eps)
+    g = m.gain.view(1, -1, 1, 1)
+    want = torch.stack([r * inv * g, i * inv * g], 2).flatten(1, 2)
+    got = m(x)
+    torch.testing.assert_close(got, want, rtol=0, atol=0)
+    grad = torch.randn_like(got)
+    for a, b in zip(
+        torch.autograd.grad(got, (x, m.gain), grad),
+        torch.autograd.grad(want, (x, m.gain), grad),
+        strict=True,
+    ):
+        torch.testing.assert_close(a, b, rtol=1e-12, atol=1e-12)

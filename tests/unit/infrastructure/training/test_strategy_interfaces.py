@@ -45,9 +45,6 @@ class _ConcreteMetricsReporter:
     def detect_anomalies(self, losses):
         return False, False
 
-    def compute_validation_metrics(self, hr_fakes, hr_reals, device):
-        return {}
-
 
 class _ConcreteLossComputer:
     """Minimal concrete ILossComputer."""

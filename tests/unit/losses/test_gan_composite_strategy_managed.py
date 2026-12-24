@@ -95,8 +95,9 @@ def test_skip_set_is_traceable_to_its_audit_reason() -> None:
     the SSOT shared with the loss auditor) so a future cleanup doesn't strip
     them as unused.
     """
-    text = _read()
-    assert "SSOT for the skip set" in text and "loss_audit" in text, (
+    # The constant and its rationale live in models/losses/build_set.py; the builder re-exports it.
+    text = (REPO / "src" / "spectramr" / "models" / "losses" / "build_set.py").read_text()
+    assert "SSOT for the skip set" in text and "LossBuilder" in text, (
         "STRATEGY_MANAGED_LOSSES must state it is the SSOT and name the "
-        "loss auditor that imports it, keeping the exemption traceable."
+        "builder that consumes it, keeping the exemption traceable."
     )

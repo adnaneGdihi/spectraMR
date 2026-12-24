@@ -27,14 +27,17 @@ training:
 
 data:
   dataset_type: synthetic
-  coil_processing_mode: rss
-  patch_size: [30, 30, 1]   # <<< VIOLATION: 30 % 8 != 0 (channel_mult depth=4 → factor=8)
-  batch_size: 2
-  num_workers: 0
   datasets:
     - name: dummy
       path: databases/m4raw/data/multicoil_train
 
+  loader:
+    batch_size: 2
+    num_workers: 0
+  coils:
+    processing_mode: rss
+  sampling:
+    patch_size: [30, 30, 1]   # <<< VIOLATION: 30 % 8 != 0 (channel_mult depth=4 → factor=8)
 model:
   model_type: standard_unet
   in_channels: 1
@@ -43,19 +46,23 @@ model:
     channel_mult: [1, 2, 4, 8]   # <<< 4 levels → 2^3 = 8 divisibility required
 
 optimization:
-  learning_rate: 0.0001
-  optimizer_type: adam
 
+  optimizer:
+    type: adam
+    learning_rate: 0.0001
 logging:
-  log_interval: 5
-  level: warning
-  log_dir: experiments/results/corpus_failing_patch_size_pow2/logs
 
+  sinks:
+    level: warning
+    dir: experiments/results/corpus_failing_patch_size_pow2/logs
+  intervals:
+    log: 5
 losses:
-  output_domain: image
   image_losses:
-    - name: mse
+    - name: l2
       weight: 1.0
       enabled: true
   kspace_losses: []
   complex_losses: []
+  policy:
+    output_domain: image

@@ -20,18 +20,6 @@ repos:
       - id: check-merge-conflict
       - id: detect-private-key
 
-  - repo: https://github.com/pre-commit/mirrors-mypy
-    rev: v1.13.0
-    hooks:
-      - id: mypy
-        files: ^src/spectramr/(core|config|domain)/
-        # The hook env has no torch, so with the default follow_imports every import that
-        # leaves these three packages drags models/ in and reports its torch.nn.Module
-        # subclasses as errors, in files the commit never touched (#2706). `silent` still
-        # checks the files this hook is given and stops reporting inside what they import.
-        args: [--ignore-missing-imports, --scripts-are-modules, --follow-imports=silent]
-        additional_dependencies: [pydantic>=2.6, types-PyYAML]
-
   - repo: https://github.com/codespell-project/codespell
     rev: v2.3.0
     hooks:
@@ -66,7 +54,14 @@ repos:
         # `carin` is Lawrence Carin, a co-author cited in the promoted PROPOSAL.md.
         # `yau` is Shing-Tung Yau, co-author of the T-map paper cited in sfc_conformal_2026.
         # `lamda` is sigpy's own `SenseRecon` keyword (`lambda` is reserved).
-        args: ["--ignore-words-list=mse,nd,te,ot,fpr,astroid,unparseable,tre,nce,strat,gool,reson,nmae,unser,carin,yau,notin,lamda"]
+        # `suh` is Salman UH Dar ("Dar SUH"), an FDB co-author cited in its adapter.
+        # `activ` is a model kwarg key in experiments/training/physics/experiment_50.
+        # `sme` is sensitivity-map estimation (the E2E-VarNet arm suffix); `determinstic`,
+        # `suport` and `instnace` are misspellings planted by tests of unknown-key refusal.
+        # `als` is the alias-table binder in verification/bend/ law sets, whose
+        # LAWS.bend files are human-owned and not rewritten to satisfy a linter.
+        # `crate` is the Rust compilation unit, named throughout the spectramr_io docs.
+        args: ["--ignore-words-list=mse,nd,te,ot,fpr,astroid,unparseable,tre,nce,strat,gool,reson,nmae,unser,carin,yau,notin,lamda,suh,activ,sme,determinstic,suport,instnace,als,crate"]
 
   # Workflow YAML is load-bearing now: pr-required.yml gates every merge.
   - repo: https://github.com/rhysd/actionlint

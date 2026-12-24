@@ -64,7 +64,6 @@ def _check_series(series: torch.Tensor, label: str) -> None:
 
 @register_loss(
     name="temporal_consistency",
-    aliases=["temporal_difference_loss", "inter_frame_consistency"],
     domain="image",
     workflows=frozenset({Regime.DYNAMIC, Regime.FUNCTIONAL}),
 )

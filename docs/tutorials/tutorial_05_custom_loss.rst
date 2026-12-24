@@ -163,7 +163,7 @@ codebase uses it (check ``src/spectramr/models/losses/registry.py``):
 
    from spectramr.models.losses.registry import register_loss
 
-   @register_loss("freq_weighted", aliases=["FreqWeightedLoss"])
+   @register_loss("freq_weighted")
    class FreqWeightedLoss(nn.Module):
        ...
 

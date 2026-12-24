@@ -3,22 +3,37 @@
 import inspect
 import tempfile
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, create_autospec, patch
 
 import pytest
 import torch
 
 from spectramr.core.cascading_validation import CASCADING_LEVELS
 from spectramr.infrastructure.physics.coil_sensitivity import resolve_estimation_settings
+from spectramr.infrastructure.services.logging_service import LoggingService
 from spectramr.infrastructure.training.builders.optimization_builder import (
     OptimizationBuilder,
 )
-from spectramr.infrastructure.training.strategies import diffusion as diffusion_mod
 from spectramr.infrastructure.training.strategies.diffusion import (
     DiffusionTrainingStrategy,
+    timesteps,
 )
 from spectramr.models.diffusion.cold_rung import level_is_declared
+from spectramr.models.losses.weights import build_loss_weight_table
+from tests.utils.corpus import tracked_yamls
 from tests.utils.mock_environment import create_mock_training_env
+
+from ._diffusion_source import (
+    LOSS_STAGES,
+    class_source,
+    method_source,
+    package_source,
+    patch_everywhere,
+    prediction_source,
+    sources,
+    validation_source,
+)
+from ._pre_dc_stub import pre_dc_strategy, run_pre_dc
 
 
 def test_curriculum_reads_loop_state_not_frozen_step_or_dead_getattr() -> None:
@@ -36,7 +51,7 @@ def test_curriculum_reads_loop_state_not_frozen_step_or_dead_getattr() -> None:
          loop advances this each step, so the diagnostic finally tracks real
          progress. This pins (3) and forbids any regression to (1) or (2).
     """
-    assert 'getattr(self.trainer, "global_step"' not in inspect.getsource(diffusion_mod)
+    assert 'getattr(self.trainer, "global_step"' not in package_source()
     # Scope the seam assertions to the method that owns the curriculum read, so
     # other methods' (separate) env.step reads don't confound this regression.
     method_src = inspect.getsource(
@@ -82,9 +97,13 @@ def test_metric_and_tb_steps_read_loop_state_not_frozen_env_step() -> None:
         DiffusionTrainingStrategy._log_validation_images_to_tensorboard,
         DiffusionTrainingStrategy._validation_image_step,
     ):
+        stage_sources = {
+            "_compute_losses_impl": sources(*LOSS_STAGES),
+            "_log_validation_images_to_tensorboard": sources("tb_images", "tb_render", "tb_panels"),
+        }
         code = "\n".join(
             ln
-            for ln in inspect.getsource(method).splitlines()
+            for ln in stage_sources.get(method.__name__, inspect.getsource(method)).splitlines()
             if not ln.lstrip().startswith("#")
         )
         assert "self.env.step" not in code, f"{method.__name__} still reads env.step"
@@ -146,6 +165,7 @@ def mock_diffusion_config():
     # gradient_clip_method fails StandardOptimizerStepper's raise-on-unknown
     # validation (pitfall #9) at strategy construction.
     config.optimization.gradient.clip.enabled = False
+    config.optimization.gradient.activation_offload = "none"
     config.optimization.gradient.clip.method = "norm"
     config.optimization.gradient.clip.value = 1.0
     config.objectives = MagicMock()
@@ -193,8 +213,8 @@ def mock_diffusion_config():
             self.reconstruction.lambda_l2 = 0.0
             self.reconstruction.enable_energy_conservation = False
             self.reconstruction.lambda_energy_conservation = 0.0
-            self.reconstruction.enable_frequency_domain = False
-            self.reconstruction.lambda_frequency_domain = 0.0
+            self.reconstruction.enable_frequency_domain_consistency = False
+            self.reconstruction.lambda_frequency_domain_consistency = 0.0
             self.reconstruction.enable_hfen = False
             self.reconstruction.lambda_hfen = 0.0
             self.reconstruction.enable_rician_consistency = False
@@ -395,6 +415,8 @@ class TestDiffusionStrategyLossComputation:
 
         # Mock dependencies
         strategy.loss_computer = MagicMock()
+        # The pre-DC terms are built off the computer's weight table; this one declares none.
+        strategy.loss_computer._weight_table = build_loss_weight_table(None)
         mock_output = MagicMock()
         mock_output.components = {"loss": torch.tensor(1.0)}
         mock_output.total = torch.tensor(1.0)
@@ -616,7 +638,7 @@ class TestInputDependenceGate:
         self, mock_diffusion_config, training_env
     ):
         """#2341: the gate must see the image the metrics see, not iFFT(compressed k)."""
-        from spectramr.data.transforms.normalization import compress_kspace_log
+        from spectramr.data.normalization.kspace_log import compress_kspace_log
         from spectramr.infrastructure.physics.fft_ops import fft2c
 
         strategy = DiffusionTrainingStrategy(env=training_env)
@@ -634,126 +656,76 @@ class TestInputDependenceGate:
 
     def test_the_gate_call_site_passes_the_log_scaling_it_resolved(self):
         """Pin the wiring: a helper that can decompress but is never told to is the defect."""
-        import inspect
 
-        src = inspect.getsource(DiffusionTrainingStrategy.validation_step)
+        src = validation_source()
         assert "decompress=_l4_decompress" in src
         # The decision is the target's, taken by the same helper the metrics use.
-        assert "decompress_scored_against(\n                    target_batch" in src
+        assert "decompress_scored_against(\n            target_batch" in src
         assert "_l4_decompress = _target_view is not target_batch" in src
 
 
 class TestPreDcFidelity:
-    """OPT-IN pre-DC fidelity supervision (DC-blob L1+)."""
+    """OPT-IN pre-DC fidelity supervision (DC-blob L1+), stacked by the loss computer."""
 
-    @staticmethod
-    def _strategy(training_env, mock_diffusion_config, lam, lam_acquired=0.0):
-        strategy = DiffusionTrainingStrategy(env=training_env)
-        mock_diffusion_config.losses.reconstruction.lambda_pre_dc_kspace = lam
-        # Set explicitly, always. `MagicMock.__float__` returns 1.0, so an
-        # unset weight on this fixture reads as ENABLED rather than as the
-        # schema default -- a landmine for every knob added to this block.
-        mock_diffusion_config.losses.reconstruction.lambda_pre_dc_acquired = lam_acquired
-        strategy.config = mock_diffusion_config
-        strategy._loss_dict_reuse = {}
-        return strategy
-
-    def test_adds_term_when_enabled(self, mock_diffusion_config, training_env):
+    def test_adds_term_when_enabled(self):
         """lambda>0 + a (post_dc, pre_dc) tuple -> total += lam*mean|pre-tgt|,
         and the term is stamped into the loss dict for provenance."""
-        strategy = self._strategy(training_env, mock_diffusion_config, lam=0.5)
-        total = torch.tensor(1.0)
+        strategy = pre_dc_strategy(lam_null=0.5)
         target = torch.zeros(1, 2, 8, 8)
         pre_dc = torch.ones(1, 2, 8, 8)  # mean|pre_dc - target| = 1.0
-        out = strategy._add_pre_dc_fidelity(
-            total, (torch.zeros(1, 2, 8, 8), pre_dc), target
-        )
+        out = run_pre_dc(strategy, (torch.zeros(1, 2, 8, 8), pre_dc), target, base=torch.tensor(1.0))
         assert out.item() == pytest.approx(1.5)  # 1.0 + 0.5 * 1.0
-        assert strategy._loss_dict_reuse["pre_dc_kspace_l1"].item() == pytest.approx(
-            1.0
-        )
+        assert strategy._loss_dict_reuse["pre_dc_kspace_l1"].item() == pytest.approx(1.0)
 
-    def test_noop_when_weight_zero(self, mock_diffusion_config, training_env):
-        """Default weight 0.0 -> exact no-op (same object, nothing stamped)."""
-        strategy = self._strategy(training_env, mock_diffusion_config, lam=0.0)
-        total = torch.tensor(1.0)
-        out = strategy._add_pre_dc_fidelity(
-            total,
+    def test_noop_when_weight_zero(self):
+        """Default weight 0.0 -> nothing built, nothing stamped."""
+        terms, inactive = DiffusionTrainingStrategy._pre_dc_fidelity_terms(
+            pre_dc_strategy(),
             (torch.zeros(1, 2, 8, 8), torch.ones(1, 2, 8, 8)),
             torch.zeros(1, 2, 8, 8),
         )
-        assert out is total
-        assert "pre_dc_kspace_l1" not in strategy._loss_dict_reuse
+        assert terms == {} and inactive == {}
 
-    def test_noop_without_pre_dc(self, mock_diffusion_config, training_env):
-        """No 2nd tuple element (or legacy None) -> no-op, never crashes."""
-        strategy = self._strategy(training_env, mock_diffusion_config, lam=0.5)
-        total = torch.tensor(1.0)
+    def test_inactive_stamps_zero_for_visibility(self):
+        """lambda>0 but no pre-DC prediction (a bare tensor or the legacy (x, None)) -> the
+        term is INACTIVE and stamps an explicit 0.0, so the no-op shows in the CSV."""
         tgt = torch.zeros(1, 2, 8, 8)
-        # bare tensor (no tuple) and the legacy (x_out, None) shape
-        assert (
-            strategy._add_pre_dc_fidelity(total, torch.zeros(1, 2, 8, 8), tgt) is total
-        )
-        assert (
-            strategy._add_pre_dc_fidelity(total, (torch.zeros(1, 2, 8, 8), None), tgt)
-            is total
-        )
+        for predicted in (torch.zeros(1, 2, 8, 8), (torch.zeros(1, 2, 8, 8), None)):
+            strategy = pre_dc_strategy(lam_null=0.5)
+            out = run_pre_dc(strategy, predicted, tgt, base=torch.tensor(1.0))
+            assert out.item() == pytest.approx(1.0)  # total unchanged
+            assert strategy._loss_dict_reuse["pre_dc_kspace_l1"].item() == 0.0
 
-    def test_inactive_stamps_zero_for_visibility(
-        self, mock_diffusion_config, training_env
-    ):
-        """lambda>0 but no pre-DC prediction -> term is INACTIVE, but stamps an
-        explicit 0.0 (not absent) so the silent no-op is visible in the CSV
-        (pitfall #9/#15)."""
-        strategy = self._strategy(training_env, mock_diffusion_config, lam=0.5)
-        out = strategy._add_pre_dc_fidelity(
-            torch.tensor(1.0), torch.zeros(1, 2, 8, 8), torch.zeros(1, 2, 8, 8)
-        )
-        assert out.item() == pytest.approx(1.0)  # total unchanged
-        assert "pre_dc_kspace_l1" in strategy._loss_dict_reuse
-        assert strategy._loss_dict_reuse["pre_dc_kspace_l1"].item() == 0.0
-
-    def test_unsampled_mask_weighting_ignores_sampled_bins(
-        self, mock_diffusion_config, training_env
-    ):
+    def test_unsampled_mask_weighting_ignores_sampled_bins(self):
         """The L1 must weight by (1-mask): a pre-DC error confined to SAMPLED
         bins (which DC fixes anyway) contributes ~0; the same error on UNSAMPLED
         bins contributes fully. Proves the gradient targets the unmeasured HF."""
-        strategy = self._strategy(training_env, mock_diffusion_config, lam=1.0)
+        strategy = pre_dc_strategy(lam_null=1.0)
         mask = torch.zeros(1, 1, 8, 8)
         mask[..., :, :4] = 1.0  # left half sampled, right half unsampled
         tgt = torch.zeros(1, 2, 8, 8)
 
-        # error only on SAMPLED (left) bins -> weighted term ≈ 0
         pre_sampled_err = torch.zeros(1, 2, 8, 8)
         pre_sampled_err[..., :, :4] = 5.0
-        strategy._add_pre_dc_fidelity(
-            torch.tensor(0.0), (tgt.clone(), pre_sampled_err), tgt, mask
-        )
-        assert strategy._loss_dict_reuse["pre_dc_kspace_l1"].item() == pytest.approx(
-            0.0
-        )
+        run_pre_dc(strategy, (tgt.clone(), pre_sampled_err), tgt, mask)
+        assert strategy._loss_dict_reuse["pre_dc_kspace_l1"].item() == pytest.approx(0.0)
 
-        # error only on UNSAMPLED (right) bins -> weighted term > 0
         pre_unsampled_err = torch.zeros(1, 2, 8, 8)
         pre_unsampled_err[..., :, 4:] = 5.0
-        strategy._add_pre_dc_fidelity(
-            torch.tensor(0.0), (tgt.clone(), pre_unsampled_err), tgt, mask
-        )
-        assert strategy._loss_dict_reuse["pre_dc_kspace_l1"].item() == pytest.approx(
-            5.0
-        )
+        run_pre_dc(strategy, (tgt.clone(), pre_unsampled_err), tgt, mask)
+        assert strategy._loss_dict_reuse["pre_dc_kspace_l1"].item() == pytest.approx(5.0)
 
-    def test_unsampled_weight_none_when_fully_sampled(self):
-        """No unmeasured bins -> _unsampled_weight returns None (uniform L1)."""
-        ref = torch.zeros(1, 2, 8, 8)
-        assert DiffusionTrainingStrategy._unsampled_weight(None, ref) is None
-        assert (
-            DiffusionTrainingStrategy._unsampled_weight(torch.ones(1, 1, 8, 8), ref)
-            is None
-        )
-        w = DiffusionTrainingStrategy._unsampled_weight(torch.zeros(1, 1, 8, 8), ref)
-        assert w is not None and float(w.sum()) == pytest.approx(8 * 8)
+    def test_modulus_form_scores_the_complex_residual(self):
+        """``pre_dc_l1_form: modulus`` reads |z| = 5 of a (3, 4) residual; componentwise reads 3.5."""
+        tgt = torch.zeros(1, 2, 8, 8)
+        pre = torch.zeros(1, 2, 8, 8)
+        pre[:, 0], pre[:, 1] = 3.0, 4.0
+        modulus = pre_dc_strategy(lam_null=1.0, l1_form="modulus")
+        componentwise = pre_dc_strategy(lam_null=1.0)
+        run_pre_dc(modulus, (tgt, pre), tgt)
+        run_pre_dc(componentwise, (tgt, pre), tgt)
+        assert modulus._loss_dict_reuse["pre_dc_kspace_l1"].item() == pytest.approx(5.0)
+        assert componentwise._loss_dict_reuse["pre_dc_kspace_l1"].item() == pytest.approx(3.5)
 
 
 class TestAccelPsnrGap:
@@ -923,17 +895,11 @@ class TestXDiffusionIterationThreadsToWarmupGate:
     def test_pre_fix_default_would_bypass_gate(
         self, mock_diffusion_config, training_env
     ):
-        """Documents the bug: the 1_000_000 default skips the gate entirely.
-
-        With ``iteration`` omitted, ``_get_loss_weight`` defaults to 1_000_000,
-        which is never ``< warmup_iterations`` for any realistic warm-up, so a
-        spatial loss is (wrongly) active from step 0. Threading the real
-        iteration (the fix) is what makes the gate observable above.
-        """
+        """An omitted ``iteration`` used to resolve past every warm-up; it now raises."""
         strategy = self._make_strategy(training_env, mock_diffusion_config, 1000)
         strategy._loss_weight_cache = {}
-        w_no_iter = strategy._get_loss_weight("l1", epoch=0)
-        assert w_no_iter != 0.0  # the bypassed-gate behaviour of the base default
+        with pytest.raises(TypeError, match="needs iteration="):
+            strategy._get_loss_weight("l1", epoch=0)
 
 
 # ---------------------------------------------------------------------------
@@ -987,11 +953,15 @@ class _XModalPlainGenerator(torch.nn.Module):
         return self.body(x)
 
 
-def _make_xmodal_strategy(generator, cross_modal):
+def _make_xmodal_strategy(generator, cross_modal, logging_service=None):
     """Bare X-Diffusion strategy with an explicit cross_modal config block."""
     s = object.__new__(_XDiffusionTrainingStrategy)
     opt_g = torch.optim.SGD(list(generator.parameters()), lr=0.1)
-    s.env = _types.SimpleNamespace(generator=generator, losses={}, opt_g=opt_g)
+    # The objective is the declared loss list's (losses.image_losses), not a built-in MSE.
+    s.env = _types.SimpleNamespace(
+        generator=generator, losses={"l2": torch.nn.functional.mse_loss}, opt_g=opt_g
+    )
+    s._get_loss_weight = lambda name, **kw: 1.0
     s.config = _types.SimpleNamespace(
         training=_types.SimpleNamespace(
             diffusion=_types.SimpleNamespace(timesteps=50, cross_modal=cross_modal)
@@ -999,7 +969,7 @@ def _make_xmodal_strategy(generator, cross_modal):
         model=_types.SimpleNamespace(model_type="x_diffusion"),
     )
     s.device = torch.device("cpu")
-    s.logging_service = _types.SimpleNamespace(log_info=lambda *a, **k: None)
+    s.logging_service = logging_service or create_autospec(LoggingService, instance=True)
     s._loss_dict_reuse = {}
     # Stub base verification / logging helpers (object.__new__ skips __init__).
     s._verify_strategy_config = lambda **kw: None
@@ -1032,6 +1002,21 @@ class TestXDiffusionCrossModalConditioning:
         assert prov["target_modalities"] == ["t2", "flair"]
         assert prov["num_contrasts"] == 2
         assert s.condition_encoder is not None
+
+    def test_provenance_reaches_the_real_logging_service(self, caplog):
+        # ``**provenance`` into ``log_info`` raised TypeError at construction.
+        import logging
+
+        service = LoggingService("test_xmodal_provenance_log")
+        gen = _XModalCondGenerator(channels=2, embedding_dim=4)
+        with caplog.at_level(logging.INFO):
+            _make_xmodal_strategy(gen, self._block(), logging_service=service)
+        (record,) = [
+            r for r in caplog.records if r.getMessage().startswith("X-Diffusion cross-modal")
+        ]
+        assert record.name == "test_xmodal_provenance_log"
+        assert record.condition_encoder == "conv"
+        assert record.target_modalities == ["t2", "flair"]
 
     def test_unknown_condition_encoder_raises(self):
         gen = _XModalCondGenerator(channels=2, embedding_dim=4)
@@ -1099,7 +1084,10 @@ class TestXDiffusionCrossModalConditioning:
         # No cross_modal block => no encoder, no provenance, plain denoiser.
         gen = _XModalPlainGenerator(channels=2)
         s = object.__new__(_XDiffusionTrainingStrategy)
-        s.env = _types.SimpleNamespace(generator=gen, losses={}, opt_g=None)
+        s.env = _types.SimpleNamespace(
+            generator=gen, losses={"l2": torch.nn.functional.mse_loss}, opt_g=None
+        )
+        s._get_loss_weight = lambda name, **kw: 1.0
         s.config = _types.SimpleNamespace(
             training=_types.SimpleNamespace(
                 diffusion=_types.SimpleNamespace(timesteps=50)
@@ -1107,7 +1095,7 @@ class TestXDiffusionCrossModalConditioning:
             model=_types.SimpleNamespace(model_type="x_diffusion"),
         )
         s.device = torch.device("cpu")
-        s.logging_service = _types.SimpleNamespace(log_info=lambda *a, **k: None)
+        s.logging_service = create_autospec(LoggingService, instance=True)
         s._loss_dict_reuse = {}
         s._verify_strategy_config = lambda **kw: None
         s._log_config_features = lambda *a, **k: None
@@ -1125,9 +1113,9 @@ def _estimation_config(**estimation):
     from spectramr.config.settings import TrainingSettings
 
     return TrainingSettings(
-        data={"train_path": "/tmp/t", "val_path": "/tmp/v", "batch_size": 1},
+        data={"train_path": "/tmp/t", "val_path": "/tmp/v", "loader": {"batch_size": 1}},
         model={"model_type": "unet"},
-        optimization={"learning_rate": 1e-4},
+        optimization={"optimizer": {"learning_rate": 1e-4}},
         logging={},
         physics={"coil_processing": {"estimation": estimation}},
     )
@@ -1164,11 +1152,13 @@ class TestSmapsFallbackHonorsConfig:
     def test_the_strategy_has_no_second_resolver(self) -> None:
         for name in ("_configured_estimation_method", "_configured_estimation_kwargs"):
             assert not hasattr(DiffusionTrainingStrategy, name)
-        for fn in (
-            DiffusionTrainingStrategy._estimate_smaps_from_acs,
-            DiffusionTrainingStrategy._generate_validation_prediction,
-        ):
-            assert "resolve_estimation_settings(" in inspect.getsource(fn)
+        assert "resolve_estimation_settings(" in inspect.getsource(
+            DiffusionTrainingStrategy._estimate_smaps_from_acs
+        )
+        # Conditioning maps resolve through the core-restricted measurement owner.
+        assert "estimate_conditioning_smaps(" in inspect.getsource(
+            DiffusionTrainingStrategy._smaps_from_measured_input
+        )
 
 
 class TestEstimationKwargsHonorConfig:
@@ -1202,7 +1192,7 @@ class TestEstimationKwargsHonorConfig:
             seen.update(kwargs)
             return torch.ones(acs.shape, dtype=torch.complex64)
 
-        monkeypatch.setattr(diffusion_mod, "estimate_smaps_calibrated", fake)
+        patch_everywhere(monkeypatch, "estimate_smaps_calibrated", fake)
         strat = object.__new__(DiffusionTrainingStrategy)
         strat.config = _estimation_config(method="espirit", kernel_size=8, acs_size=32)
         strat._kspace_log_scaled_for_maps = lambda: False
@@ -1215,7 +1205,7 @@ def _cohort_arms() -> list:
     import pathlib
 
     root = pathlib.Path(__file__).resolve().parents[5] / "experiments/inprogress/kspace_filling"
-    arms = sorted(root.rglob("*.yaml"))
+    arms = tracked_yamls(root)
     reference = [a for a in arms if a.name == "experiment_11_kspace_cold_diffusion.yaml"]
     return reference + arms[:: max(1, len(arms) // 12)]
 
@@ -1282,38 +1272,6 @@ class TestTimestepSamplingStrategyRaisesOnUnknown:
         assert t.shape == (2,)
 
 
-class TestUnsampledWeightNoSync:
-    """SD-002: ``_unsampled_weight`` must use ``w.any()`` (stays on device),
-    not ``float(w.sum())`` which forces a GPU->host sync every step."""
-
-    def test_fully_sampled_returns_none(self):
-        """All-ones mask -> no unmeasured bins -> None (uniform L1 fallback)."""
-        ref = torch.zeros(1, 2, 8, 8)
-        mask = torch.ones(1, 1, 8, 8)
-        assert DiffusionTrainingStrategy._unsampled_weight(mask, ref) is None
-
-    def test_partial_mask_returns_tensor(self):
-        """Half-ones mask -> a weight tensor over the unsampled bins."""
-        ref = torch.zeros(1, 2, 8, 8)
-        mask = torch.zeros(1, 1, 8, 8)
-        mask[..., :4, :] = 1.0  # top half sampled, bottom half unsampled
-        w = DiffusionTrainingStrategy._unsampled_weight(mask, ref)
-        assert w is not None
-        assert torch.is_tensor(w)
-        assert w.dtype == ref.dtype
-        # The complement is 1 on the unsampled bins, 0 on the sampled ones.
-        assert float(w.sum()) == pytest.approx(8 * 4)
-
-    def test_uses_any_not_sum_for_emptiness_check(self):
-        """Regression guard: the source no longer calls ``float(w.sum())`` in the
-        emptiness check (that would D2H-sync on every step)."""
-        import inspect
-
-        src = inspect.getsource(DiffusionTrainingStrategy._unsampled_weight)
-        assert "float(w.sum())" not in src
-        assert "w.any()" in src
-
-
 class TestCachedSmapsNotWrittenByValidation:
     """SD-005: ``_generate_validation_prediction`` must NOT write
     ``self._cached_smaps`` — that persisted a validation-batch smaps across the
@@ -1323,9 +1281,8 @@ class TestCachedSmapsNotWrittenByValidation:
     def test_generate_validation_prediction_does_not_write_cached_smaps(self):
         """Static guard: the redundant ``self._cached_smaps = smaps`` write is
         gone from the validation-prediction smaps-persist site."""
-        import inspect
 
-        src = inspect.getsource(DiffusionTrainingStrategy)
+        src = class_source()
         # ``_current_smaps`` is still persisted (downstream consumers need it)...
         assert "self._current_smaps = smaps" in src
         # ...but ``_cached_smaps`` is never assigned anywhere in the strategy.
@@ -1382,8 +1339,9 @@ class TestStampAccelMean:
     def test_partial_levels_present(self):
         m = {"val_robust_mri_psnr_2x": 8.0, "val_robust_mri_psnr_8x": 2.0}
         DiffusionTrainingStrategy._stamp_accel_mean(m, [2, 8, 32])
-        # 32x absent -> mean over the two present levels, no KeyError.
-        assert m["val_robust_mri_psnr_mean"] == pytest.approx(5.0)
+        # 32x absent -> the mean over the two present levels is partial, never `_mean`.
+        assert m["val_robust_mri_psnr_mean_partial"] == pytest.approx(5.0)
+        assert "val_robust_mri_psnr_mean" not in m
 
     def test_empty_levels_is_noop(self):
         m = {"val_robust_mri_psnr_2x": 8.0}
@@ -1449,20 +1407,8 @@ class TestStampAccelMean:
     # REAL frozen TrainingSettings exercises the actual schema.
     @staticmethod
     def _settings_with_metrics(metrics):
-        """Real settings, with `metrics` landing where production reads it.
-
-        This used to build the block with
-        ``ValidationConfigSchema.model_construct(metrics=metrics)``.
-        ``model_construct`` skips validation AND the fold, so the legacy
-        ``metrics=`` spelling was stored verbatim and never routed to
-        ``validation.scoring.compute`` -- the path
-        ``_configured_validation_metrics`` actually reads. The resolver
-        therefore returned ``[]`` and the tests compared it against
-        ``['psnr', 'ssim']`` (#723).
-
-        Passing ``validation={"metrics": ...}`` to ``TrainingSettings`` lets the
-        real loader fold it, so the fixture exercises the same path a YAML does.
-        """
+        """Real settings with `metrics` declared at ``validation.scoring.compute``,
+        the path ``_configured_validation_metrics`` reads (#723)."""
         from spectramr.config.settings import TrainingSettings
 
         return TrainingSettings(
@@ -1472,10 +1418,10 @@ class TestStampAccelMean:
                 "out_channels": 1,
             },
             training={"training_mode": "reconstruction"},
-            data={"batch_size": 2},
+            data={"loader": {"batch_size": 2}},
             optimization={},
             logging={},
-            validation=(None if metrics is None else {"metrics": metrics}),
+            validation=(None if metrics is None else {"scoring": {"compute": metrics}}),
         )
 
     def _names_for(self, metrics):
@@ -1513,9 +1459,7 @@ class TestMultiStepColdSamplingWiring:
     def test_multistep_branch_is_wired(self):
         import inspect
 
-        src = inspect.getsource(
-            DiffusionTrainingStrategy._generate_validation_prediction
-        )
+        src = method_source(DiffusionTrainingStrategy._generate_validation_prediction)
         # The knob is read as a DECLARED nested field. Commit 5c8503561 replaced
         # the old getattr(..., "multistep_cold_sampling", False) spelling with a
         # direct read now that ValidationConfigSchema supplies the default
@@ -1565,11 +1509,8 @@ class TestMultiStepColdSamplingWiring:
         missing validation block still resolves to False instead of raising
         (the schema default itself is pinned by
         tests/unit/config/schemas/test_validation.py)."""
-        import inspect
 
-        src = inspect.getsource(
-            DiffusionTrainingStrategy._generate_validation_prediction
-        )
+        src = method_source(DiffusionTrainingStrategy._generate_validation_prediction)
         assert "if self.config.validation is not None" in src
         assert "else False" in src
 
@@ -1578,15 +1519,12 @@ def test_diffusion_override_feeds_report_case_recorder():
     """The diffusion strategy overrides _log_validation_images_to_tensorboard
     without super(); the report-case feed seam must be duplicated there or the
     recorder stays unfed (a facade) for the cold-diffusion paradigm."""
-    import inspect
 
     from spectramr.infrastructure.training.strategies.diffusion import (
         DiffusionTrainingStrategy,
     )
 
-    src = inspect.getsource(
-        DiffusionTrainingStrategy._log_validation_images_to_tensorboard
-    )
+    src = method_source(DiffusionTrainingStrategy._log_validation_images_to_tensorboard)
     assert "feed_report_case_recorder" in src
     assert "_report_case_recorder" in src
 
@@ -1608,7 +1546,7 @@ class TestSmapsEstimateHasNoHostSync:
             calls["n"] += 1
             return torch.ones(acs.shape, dtype=torch.complex64)
 
-        monkeypatch.setattr(diffusion_mod, "estimate_smaps_calibrated", fake)
+        patch_everywhere(monkeypatch, "estimate_smaps_calibrated", fake)
         return calls
 
     @staticmethod
@@ -1723,6 +1661,11 @@ class TestConditionOnInput:
     def test_channel_guard_defers_only_when_the_condition_is_concatenated(self, flag) -> None:
         s = self._strategy(flag)
         assert s.builds_own_model_input() is flag
+        assert DiffusionTrainingStrategy.builds_own_model_input_for(s.config) is flag
+
+    @pytest.mark.unit
+    def test_train_step_is_base_train_step_on_every_path(self) -> None:
+        assert DiffusionTrainingStrategy.reaches_base_width_guard()
 
     @pytest.mark.unit
     def test_flag_on_standard_path_concats_input(self) -> None:
@@ -1842,23 +1785,17 @@ class TestSmapsCalibrationFromFullySampled:
         assert "estimate_smaps_calibrated(" in src
 
     @pytest.mark.unit
-    def test_training_calibration_uses_target_not_noisy_images(self) -> None:
-        src = inspect.getsource(DiffusionTrainingStrategy._prepare_diffusion_inputs)
-        assert "acs_kspace = target_batch" in src
-        assert "acs_kspace = noisy_images" not in src  # degraded fallback removed
-        assert "CLAUDE.md #9/#16" in src  # raises instead of silently degrading
-
-    @pytest.mark.unit
-    def test_validation_calibration_uses_ref_not_input_batch(self) -> None:
-        src = inspect.getsource(
-            DiffusionTrainingStrategy._generate_validation_prediction
-        )
-        assert "acs_kspace_t = input_batch" not in src  # undersampled source removed
-        assert "acs_kspace = target_batch" in src
-        # The calibration goes through the one shared owner (which confines the estimator
-        # to the dense centre), not a per-call ``acs_only`` switch that no longer exists.
-        assert "estimate_smaps_calibrated(\n                    acs_kspace_t," in src
-        assert "acs_only=True" not in src
+    def test_calibration_never_reads_the_degraded_tensor(self) -> None:
+        # The source itself (measured input, never the target) is pinned behaviourally
+        # in test_diffusion_smaps_from_measured_input.py.
+        for fn in (
+            DiffusionTrainingStrategy._prepare_diffusion_inputs,
+            DiffusionTrainingStrategy._generate_validation_prediction,
+        ):
+            src = method_source(fn)
+            assert "_smaps_from_measured_input(input_batch)" in src
+            assert "_smaps_from_measured_input(noisy_images)" not in src
+            assert "acs_only=True" not in src
 
 
 class TestCascadeCompleteness:
@@ -2032,9 +1969,10 @@ class TestCascadeCompleteness:
         degraded = {"val_psnr_2x": 30.0, "val_psnr_8x": 24.0}
         DiffusionTrainingStrategy._stamp_accel_mean(healthy, [2, 8, 32], ["psnr"])
         DiffusionTrainingStrategy._stamp_accel_mean(degraded, [2, 8, 32], ["psnr"])
-        # Pre-fix behaviour, reproduced by asking for the same column name:
-        assert degraded["val_psnr_mean"] > healthy["val_psnr_mean"]
-        # ...which is precisely what `complete=False` refuses to publish.
+        # The surviving rungs average higher than the healthy cascade...
+        assert degraded["val_psnr_mean_partial"] > healthy["val_psnr_mean"]
+        # ...so a missing rung is published only under the partial name, never as `_mean`.
+        assert "val_psnr_mean" not in degraded
         degraded_fixed = {"val_psnr_2x": 30.0, "val_psnr_8x": 24.0}
         DiffusionTrainingStrategy._stamp_accel_mean(
             degraded_fixed, [2, 8, 32], ["psnr"], complete=False
@@ -2106,7 +2044,7 @@ class TestCascadeCompleteness:
         of the per-key/global-count averaging asymmetry filed as #1323. If the
         failure is systematic every batch raises and the F36 guard turns it fatal.
         """
-        src = inspect.getsource(DiffusionTrainingStrategy.validation_step)
+        src = validation_source()
         assert "_levels_evaluated" in src
         assert "_levels_skipped" in src
         assert "val_cascade_complete" in src
@@ -2115,19 +2053,59 @@ class TestCascadeCompleteness:
         assert "rung_for_acceleration" in src
         # ...and the rung mask over the acquired lines comes from the owner predict
         # calls too (#2883), so the two cannot build different masks at one R.
-        prelude = inspect.getsource(DiffusionTrainingStrategy._generate_validation_prediction)
-        assert "rung_mask(" in prelude
+        prelude = prediction_source()
+        assert "_cold_rung_input_and_mask(" in prelude
+        owner = inspect.getsource(DiffusionTrainingStrategy._cold_rung_input_and_mask)
+        assert "rung_mask(" in owner
 
     @pytest.mark.unit
     def test_completeness_stamps_are_all_three(self) -> None:
         """Expected/evaluated/complete travel together — one alone cannot be read."""
-        src = inspect.getsource(DiffusionTrainingStrategy.validation_step)
+        src = validation_source()
         for key in (
             "val_cascade_levels_expected",
             "val_cascade_levels_evaluated",
             "val_cascade_complete",
         ):
             assert key in src, f"{key} is not stamped"
+
+
+class TestCurriculumCapOwner:
+    """The training sampler's cap is also what validation counts rungs against."""
+
+    @staticmethod
+    def _stub(effective: bool, floor: int = 0):
+        from types import SimpleNamespace
+
+        state = SimpleNamespace(effective=effective, start_timestep=5, ramp_rate=0.01)
+        return SimpleNamespace(
+            num_timesteps=30,
+            _resolve_curriculum_once=lambda: state,
+            _min_meaningful_timestep=lambda: floor,
+        )
+
+    def test_no_effective_curriculum_means_no_cap(self):
+        stub = self._stub(effective=False)
+        assert DiffusionTrainingStrategy._curriculum_timestep_cap(stub, 10_000) is None
+
+    def test_cap_ramps_then_saturates_at_the_schedule_length(self):
+        stub = self._stub(effective=True)
+        cap = DiffusionTrainingStrategy._curriculum_timestep_cap
+        assert cap(stub, 0) == 5
+        assert cap(stub, 1000) == 15
+        assert cap(stub, 10**6) == 30
+
+    def test_cap_never_closes_the_range_above_the_operator_floor(self):
+        stub = self._stub(effective=True, floor=6)
+        assert DiffusionTrainingStrategy._curriculum_timestep_cap(stub, 0) == 8
+
+    def test_the_sampler_and_the_cascade_read_the_one_owner(self):
+        sampler = inspect.getsource(timesteps.sample_timesteps)
+        cascade = validation_source()
+        assert "_curriculum_timestep_cap(" in sampler
+        assert "_curriculum_timestep_cap(" in cascade
+        assert "val_cascade_levels_beyond_curriculum" in cascade
+        assert "t_used >= _curriculum_cap" in cascade
 
 
 def test_single_rung_ladder_records_the_gap_as_unavailable():
@@ -2173,7 +2151,7 @@ def test_realized_acceleration_reaches_the_per_case_row():
     ``test_metric_sink.py`` while the sink, which omits ``None``, still writes
     no column.
     """
-    src = inspect.getsource(DiffusionTrainingStrategy.validation_step)
+    src = validation_source()
     assert src.count("acceleration_realized=acceleration_realized") == 2, (
         "expected both the per-case context and the tall row to be fed from the "
         "same `acceleration_realized` local"

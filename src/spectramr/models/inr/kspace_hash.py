@@ -63,16 +63,6 @@ class MultiResolutionHashEncoder(nn.Module):
         finest_resolution: int = 512,
         hash_table_size: int = 2**14,
     ) -> None:
-        """__init__.
-
-        Args:
-            input_dim (int): Description.
-            num_levels (int): Description.
-            level_dim (int): Description.
-            base_resolution (int): Description.
-            finest_resolution (int): Description.
-            hash_table_size (int): Description.
-        """
         super().__init__()
         self.input_dim = input_dim
         self.num_levels = num_levels
@@ -104,20 +94,7 @@ class MultiResolutionHashEncoder(nn.Module):
             x: Coordinates (batch, input_dim) in [0, 1]
 
         Returns:
-            Encoded features (batch, num_levels * level_dim)
-
-        forward method for MultiResolutionHashEncoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Encoded features (batch, num_levels * level_dim)"""
         outputs = []
 
         for level, (resolution, embedding) in enumerate(
@@ -211,12 +188,6 @@ class LogPolarTransform(nn.Module):
     """
 
     def __init__(self, rho_min: float = 1e-3, rho_max: float = 1.0) -> None:
-        """__init__.
-
-        Args:
-            rho_min (float): Description.
-            rho_max (float): Description.
-        """
         super().__init__()
         self.log_rho_min = math.log(rho_min)
         self.log_rho_max = math.log(rho_max)
@@ -228,20 +199,7 @@ class LogPolarTransform(nn.Module):
             k: k-space coordinates (batch, 2) in [-1, 1]
 
         Returns:
-            Log-polar coordinates (batch, 2) in [0, 1]
-
-        forward method for LogPolarTransform.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            k (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Log-polar coordinates (batch, 2) in [0, 1]"""
         rho = torch.sqrt(k[:, 0] ** 2 + k[:, 1] ** 2).clamp(min=1e-6)
         theta = torch.atan2(k[:, 1], k[:, 0])
 
@@ -275,14 +233,6 @@ class KSpaceHashINR(nn.Module):
         hidden_dims: tuple[int, ...] = (64, 64),
         out_channels: int = 2,
     ) -> None:
-        """__init__.
-
-        Args:
-            num_levels (int): Description.
-            level_dim (int): Description.
-            hidden_dims (tuple[int, ...]): Description.
-            out_channels (int): Description.
-        """
         super().__init__()
 
         # Log-polar transform
@@ -318,20 +268,7 @@ class KSpaceHashINR(nn.Module):
             k: k-space coordinates (batch, 2) in [-1, 1]
 
         Returns:
-            k-space values (batch, out_channels)
-
-        forward method for KSpaceHashINR.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            k (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            k-space values (batch, out_channels)"""
         # Transform to log-polar
         k_lp = self.log_polar(k)
 

@@ -69,4 +69,6 @@ __all__ = [
     "ClassifierFreeGuidanceSampler",
     "PhysicsGuidedReverseSampler",
     "DCMode",
+    # Re-exported (imported above; listed so the public surface is explicit)
+    "SinusoidalPositionEmbeddings",
 ]

@@ -39,3 +39,21 @@ def test_declared_scanner_id_absent_from_the_batch_raises() -> None:
     strategy._resolve_legacy_batch = lambda batch, kwargs: batch
     with pytest.raises(ValueError, match="scanner_id"):
         strategy._compute_losses_impl(torch.rand(2, 8), torch.rand(2, 8), epoch=0)
+
+
+def test_scanner_id_is_read_from_a_training_batch() -> None:
+    """A declared scanner_id delivered in TrainingBatch.metadata is found, not raised on."""
+    import torch
+
+    from spectramr.data.batch_types import BatchAdapter
+    from spectramr.models.generators.mrf_models import ScannerTimeReparam
+
+    strategy = object.__new__(CrossScannerMRFHarmonisationStrategy)
+    strategy.env = type("Env", (), {"generator": ScannerTimeReparam(fingerprint_length=8)})()
+    strategy.lambda_anchor = 1e-3
+    strategy.requires_scanner_id = True
+    x = torch.rand(2, 8)
+    ids = torch.zeros(2, dtype=torch.long)
+    batch = BatchAdapter.from_dict({"input": x, "target": x, "scanner_id": ids})
+    out = strategy._compute_losses_impl(x, x, epoch=0, batch=batch)
+    assert out

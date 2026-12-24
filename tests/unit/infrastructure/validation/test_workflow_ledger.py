@@ -114,8 +114,59 @@ def test_structural_is_declared_by_exactly_one_strategy() -> None:
             "NoiseToNoiseStrategy",
             "PILOTStrategy",
             "BALDAcquisitionStrategy",
+            # Reconstruction subclasses that rebuild `capabilities` on their own body to
+            # add emitted metrics; their arms declare the structural regime (M4Raw brain).
+            "AdversarialRobustnessStrategy",
+            "CertifiedRobustnessStrategy",
+            # Radial brain slices, on a body of its own.
+            "NonCartesianReconStrategy",
         ]
     ), f"structural declarer set changed, update deliberately: {declarers}"
+
+
+#: Reconstruction subclasses whose own `capabilities` copy the parent's regime on purpose.
+_DELIBERATE_COPIES = frozenset({"AdversarialRobustnessStrategy", "CertifiedRobustnessStrategy"})
+
+
+def _copies_a_parent_regime(cls: type) -> bool:
+    """``replace(Parent.capabilities, ...)`` hands the parent's tag over by reference.
+
+    That is inheritance under another name: the subclass owns a ``capabilities`` (so the
+    ``__dict__`` check above passes) without having chosen a regime.
+    """
+    own = _declared_workflows(cls)
+    return own is not None and any(
+        own is getattr(base.__dict__.get("capabilities"), "workflows", None)
+        for base in cls.__mro__[1:]
+    )
+
+
+def test_no_strategy_copies_its_parents_regime() -> None:
+    copied = sorted(c.__name__ for c in _iter_strategy_classes() if _copies_a_parent_regime(c))
+    assert set(copied) <= _DELIBERATE_COPIES, (
+        "these strategies claim their parent's regime through `replace(Parent.capabilities, "
+        f"...)`; pass `workflows=None` unless the arm really is that regime: {copied}"
+    )
+
+
+def test_a_paradigm_only_copy_is_caught() -> None:
+    """Planted: the shape that put 62 strategies into the structural declarer set."""
+    from dataclasses import replace
+
+    from spectramr.infrastructure.training.strategies.reconstruction import (
+        ReconstructionTrainingStrategy,
+    )
+
+    class _ParadigmOnly(ReconstructionTrainingStrategy):
+        capabilities = replace(ReconstructionTrainingStrategy.capabilities, paradigm="planted")
+
+    class _Cleared(ReconstructionTrainingStrategy):
+        capabilities = replace(
+            ReconstructionTrainingStrategy.capabilities, paradigm="planted", workflows=None
+        )
+
+    assert _copies_a_parent_regime(_ParadigmOnly)
+    assert not _copies_a_parent_regime(_Cleared)
 
 
 def test_structural_stays_tagged_after_the_leak_fix() -> None:

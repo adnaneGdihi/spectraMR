@@ -14,14 +14,6 @@ class BranchNet(nn.Module):
     """
 
     def __init__(self, in_channels: int, basis_dim: int, out_channels: int, width: int = 64):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            basis_dim (int): Description.
-            out_channels (int): Description.
-            width (int): Description.
-        """
         super().__init__()
         # Simple ResNet-like or CNN structure
         self.conv_in = nn.Conv2d(in_channels, width, 3, 1, 1)
@@ -37,25 +29,6 @@ class BranchNet(nn.Module):
         self.fc = nn.Linear(width * 8, basis_dim * out_channels)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for BranchNet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = self.conv_in(x)
         x = self.encoder(x)
         x = x.view(x.shape[0], -1)
@@ -70,14 +43,6 @@ class TrunkNet(nn.Module):
     """
 
     def __init__(self, input_dim: int = 2, basis_dim: int = 128, width: int = 128, depth: int = 3):
-        """__init__.
-
-        Args:
-            input_dim (int): Description.
-            basis_dim (int): Description.
-            width (int): Description.
-            depth (int): Description.
-        """
         super().__init__()
         layers = [nn.Linear(input_dim, width), nn.ReLU()]
         for _ in range(depth - 1):
@@ -86,25 +51,6 @@ class TrunkNet(nn.Module):
         self.net = nn.Sequential(*layers)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for TrunkNet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.net(x)
 
 
@@ -129,23 +75,13 @@ class DeepONetGenerator(nn.Module, IGenerator):
         out_channels: int = 2,
         basis_dim: int = 128,
         hidden_dim: int = 64,
-        img_size: tuple[int, int] = (64, 64),
-        **kwargs,
+        image_size: tuple[int, int] = (64, 64),
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            basis_dim (int): Description.
-            hidden_dim (int): Description.
-            img_size (tuple[int, int]): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
         self.basis_dim = basis_dim
-        self.img_size = img_size
+        self.img_size = image_size
 
         # Branch Net: [B, C, H, W] -> [B, basis_dim * out_channels]
         # We output coefficients for each output channel separately
@@ -162,23 +98,9 @@ class DeepONetGenerator(nn.Module, IGenerator):
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "DeepONet"
 
     def get_grid(self, height: int, width: int, device: torch.device) -> torch.Tensor:
-        """get_grid.
-
-        Args:
-            height (int): Description.
-            width (int): Description.
-            device (torch.device): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         key = (height, width, str(device))
         if key not in self.grid_cache:
             # Create meshgrid [-1, 1]
@@ -193,20 +115,7 @@ class DeepONetGenerator(nn.Module, IGenerator):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
         x: [B, in_channels, H, W]
-        output: [B, out_channels, H, W]
-
-        forward method for DeepONetGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        output: [B, out_channels, H, W]"""
         B, C, H, W = x.shape
 
         # 1. Branch: Encode input function u
@@ -245,19 +154,7 @@ class DeepONetGenerator(nn.Module, IGenerator):
         return self.forward(x)
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         return input_shape
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return sum(p.numel() for p in self.parameters())

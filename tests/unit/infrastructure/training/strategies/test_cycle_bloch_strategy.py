@@ -286,6 +286,38 @@ def _closures(strat, mock_env, target):
     return g_loss, steps[1]["closure"]
 
 
+@pytest.mark.parametrize(("critic", "gp"), [("lsgan", False), ("wgan-gp", True)])
+def test_the_generator_step_leaves_no_gradient_in_the_critic(mock_env, critic, gp):
+    """Under accumulation the critic must be updated with its own loss alone."""
+    strat = _critic_strategy(mock_env, critic, gp)
+    disc = mock_env.discriminator
+    strat._get_estimator(torch.rand(2, 1, 8, 8))  # built on first use, from the global RNG
+
+    def accumulate(with_generator_step: bool) -> torch.Tensor:
+        disc.zero_grad(set_to_none=True)
+        torch.manual_seed(5)
+        for _ in range(4):
+            target = torch.rand(2, 1, 8, 8)
+            real_ulf, fake = torch.rand(2, 1, 8, 8), torch.rand(2, 1, 8, 8, requires_grad=True)
+            mock_env.generator.return_value = fake
+            steps = strat.train_step(
+                batch=None, epoch=0, iteration=0, input_batch=real_ulf, target_batch=target
+            )
+            if with_generator_step:
+                with (
+                    torch.random.fork_rng(),
+                    patch.object(
+                        strat.estimator, "forward", return_value=torch.cat(_tissue(), dim=1)
+                    ),
+                ):
+                    steps[0]["closure"]().backward()
+                assert fake.grad is not None and fake.grad.any()
+            steps[1]["closure"]().backward()
+        return disc.weight.grad.clone()
+
+    assert torch.equal(accumulate(True), accumulate(False))
+
+
 def test_lsgan_critic_reproduces_the_historical_mse_losses(mock_env):
     strat = _critic_strategy(mock_env, "lsgan", False)
     target = torch.rand(2, 1, 8, 8)
@@ -529,7 +561,7 @@ def test_estimator_is_owned_and_a_resume_rebuilds_it_before_restoring(strategy, 
 
 
 def test_the_pre_loss_target_chain_bridges_only_the_measured_input(strategy):
-    """The render is a magnitude image; the k-space chain must not run on it."""
+    """This class overrides train_step, so its _cycle_pair is the one application of the chain."""
     rec, real = torch.rand(2, 1, 8, 8), torch.rand(2, 8, 8, 8)
     strategy.adapter_chains = {"pre_loss_target": ["ifft_kspace_to_image"]}
     bridged = torch.rand(2, 1, 8, 8)
@@ -543,3 +575,38 @@ def test_first_steps_snapshot_stamps_the_generator_sequence(strategy, mock_env):
     mock_env.generator.sequence_provenance = {"tr_ms": 2000.0, "te_ms": 100.0}
     extra = strategy._snapshot_context()["cycle_bloch"]
     assert extra["generator_sequence"] == {"tr_ms": 2000.0, "te_ms": 100.0}
+
+
+def test_a_declared_pre_model_is_refused_by_the_base_input_chain_check() -> None:
+    """The cycle's ``train_step`` feeds the generator the raw ULF, so ``pre_model`` is inert."""
+    from types import SimpleNamespace
+
+    import pytest
+
+    from spectramr.config.schemas.adapters import AdaptersConfigSchema
+    from spectramr.infrastructure.training.strategies.cycle_bloch_strategy import (
+        CycleBlochStrategy,
+    )
+
+    st = object.__new__(CycleBlochStrategy)
+    assert not st.applies_declared_input_chain()
+    st.config = SimpleNamespace(
+        adapters=AdaptersConfigSchema(pre_model=[{"name": "fft_image_to_kspace"}])
+    )
+    with pytest.raises(ValueError, match="overrides train_step without applying it"):
+        st._build_adapter_chains()
+
+
+def test_cycle_and_adv_weights_are_the_table_weights(strategy):
+    """``lambda_cycle`` / ``lambda_adv`` come from the weight table, not the raw fields."""
+    table = strategy._weight_table
+    assert table["lambda_cycle_bloch"].weight == strategy.lambda_cycle
+    assert table["lambda_cycle_adv"].weight == strategy.lambda_adv
+
+
+def test_an_absent_losses_gan_takes_the_weights_from_the_table(mock_env):
+    from spectramr.config.schemas.loss import LossConfigSchema
+
+    mock_env.config.losses = LossConfigSchema()
+    strat = _build(mock_env, None, 0.064)
+    assert (strat.lambda_cycle, strat.lambda_adv, strat.lambda_gp) == (1.0, 1.0, 0.0)

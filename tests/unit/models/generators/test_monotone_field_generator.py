@@ -12,7 +12,7 @@ from spectramr.models.generators.monotone_field_generator import (
 
 
 def test_forward_shape() -> None:
-    m = MonotoneFieldOrderedGenerator(n_bases=4)
+    m = MonotoneFieldOrderedGenerator(num_bases=4)
     out = m(torch.rand(2, 1, 16, 16), field_strength=torch.tensor([0.1, 7.0]))
     assert out.shape == (2, 1, 16, 16)
 
@@ -22,7 +22,7 @@ def test_render_is_monotone_in_field_by_construction() -> None:
     # in the field for EVERY pixel — and this holds at init (the softplus cumulative-
     # residual head guarantees it structurally, no training needed).
     torch.manual_seed(0)
-    m = MonotoneFieldOrderedGenerator(enforce_monotone=True, n_bases=4).eval()
+    m = MonotoneFieldOrderedGenerator(enforce_monotone=True, num_bases=4).eval()
     x = torch.rand(3, 1, 16, 16)
     prev = None
     for fld in (0.1, 0.5, 1.5, 3.0, 7.0):
@@ -35,7 +35,7 @@ def test_render_is_monotone_in_field_by_construction() -> None:
 def test_nonmonotone_model_can_invert() -> None:
     # The ablation (enforce_monotone=False) uses raw signed coefficients, so the render
     # is NOT guaranteed monotone — a strongly-negative coefficient inverts the order.
-    m = MonotoneFieldOrderedGenerator(enforce_monotone=False, n_bases=4).eval()
+    m = MonotoneFieldOrderedGenerator(enforce_monotone=False, num_bases=4).eval()
     with torch.no_grad():
         nn.init.zeros_(m.coef_head.weight)
         nn.init.constant_(m.coef_head.bias, -2.0)  # negative increment => decreasing
@@ -48,7 +48,7 @@ def test_nonmonotone_model_can_invert() -> None:
 def test_field_changes_output() -> None:
     # The field is load-bearing (monotone bases vary with tau) even at init.
     torch.manual_seed(0)
-    m = MonotoneFieldOrderedGenerator(n_bases=4).eval()
+    m = MonotoneFieldOrderedGenerator(num_bases=4).eval()
     x = torch.rand(2, 1, 16, 16)
     a = m(x, field_strength=torch.tensor([0.1, 0.1]))
     b = m(x, field_strength=torch.tensor([7.0, 7.0]))

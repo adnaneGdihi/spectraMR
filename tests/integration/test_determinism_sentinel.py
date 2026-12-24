@@ -32,6 +32,7 @@ import pytest
 import torch
 
 from spectramr.accelerator import initialize_accelerator
+from spectramr.core.seeding import SeedPlan
 
 # ── Fixtures ───────────────────────────────────────────────────────
 
@@ -101,14 +102,14 @@ class TestDeterminismSentinel:
         ``initialize_accelerator``, or a change in the order of RNG sources
         seeded inside the function itself.
         """
-        device_a = initialize_accelerator("cpu", seed=42, rank=0)
+        device_a = initialize_accelerator("cpu", SeedPlan(master=42))
         run_a = _drive_stochastic_workload(device_a)
 
-        device_b = initialize_accelerator("cpu", seed=42, rank=0)
+        device_b = initialize_accelerator("cpu", SeedPlan(master=42))
         run_b = _drive_stochastic_workload(device_b)
 
         assert run_a == run_b, (
-            "initialize_accelerator(seed=42, rank=0) is not bit-identical "
+            "initialize_accelerator(SeedPlan(master=42)) is not bit-identical "
             "across two consecutive calls. This breaks reproducibility for "
             "diffusion / cold-diffusion / cycle-Bloch paradigms. Inspect "
             "src/spectramr/accelerator.py for changes to the seed-application "
@@ -121,10 +122,10 @@ class TestDeterminismSentinel:
         """Sanity check: seed=42 and seed=43 must NOT produce identical
         streams. Catches a regression where the seed argument is silently
         ignored (e.g. someone hardcoded ``torch.manual_seed(42)``)."""
-        device_a = initialize_accelerator("cpu", seed=42, rank=0)
+        device_a = initialize_accelerator("cpu", SeedPlan(master=42))
         run_a = _drive_stochastic_workload(device_a)
 
-        device_b = initialize_accelerator("cpu", seed=43, rank=0)
+        device_b = initialize_accelerator("cpu", SeedPlan(master=43, data_rank=0))
         run_b = _drive_stochastic_workload(device_b)
 
         assert run_a != run_b, (
@@ -139,14 +140,14 @@ class TestDeterminismSentinel:
         the DDP-correctness contract: each rank must see a different data
         augmentation order even though every rank calls with the same base
         seed."""
-        device_a = initialize_accelerator("cpu", seed=42, rank=0)
+        device_a = initialize_accelerator("cpu", SeedPlan(master=42))
         run_a = _drive_stochastic_workload(device_a)
 
-        device_b = initialize_accelerator("cpu", seed=42, rank=1)
+        device_b = initialize_accelerator("cpu", SeedPlan(master=42, data_rank=1))
         run_b = _drive_stochastic_workload(device_b)
 
         assert run_a != run_b, (
-            "initialize_accelerator(seed=42, rank=0) and rank=1 produced "
+            "initialize_accelerator(SeedPlan(master=42)) and rank=1 produced "
             "identical streams. The rank offset (worker_seed = seed + rank) "
             "is broken; DDP training will see synchronised augmentations "
             "across GPUs, defeating the purpose of distributed training."
@@ -157,12 +158,12 @@ class TestDeterminismSentinel:
         on that source and diverge on the others. This test asserts that
         all three sources are tied to the same seed — i.e. seeding torch
         without also seeding numpy / random would fail this check."""
-        initialize_accelerator("cpu", seed=42, rank=0)
+        initialize_accelerator("cpu", SeedPlan(master=42))
         first_torch = torch.randn(8).numpy().tobytes()
         first_np = np.random.standard_normal(8).tobytes()
         first_py = tuple(random.random() for _ in range(8))
 
-        initialize_accelerator("cpu", seed=42, rank=0)
+        initialize_accelerator("cpu", SeedPlan(master=42))
         second_torch = torch.randn(8).numpy().tobytes()
         second_np = np.random.standard_normal(8).tobytes()
         second_py = tuple(random.random() for _ in range(8))
@@ -180,10 +181,10 @@ class TestDeterminismSentinel:
         """When CUDA is available, the CUDA generator must also be seeded
         deterministically. Skipped on CPU CI runners; runs on the
         maintainer's GPU validation pass."""
-        device_a = initialize_accelerator("cuda", seed=42, rank=0)
+        device_a = initialize_accelerator("cuda", SeedPlan(master=42))
         cuda_a = torch.randn(64, device=device_a).cpu().numpy().tobytes()
 
-        device_b = initialize_accelerator("cuda", seed=42, rank=0)
+        device_b = initialize_accelerator("cuda", SeedPlan(master=42))
         cuda_b = torch.randn(64, device=device_b).cpu().numpy().tobytes()
 
         assert cuda_a == cuda_b, (
@@ -201,13 +202,13 @@ def test_alloc_conf_does_not_leak_across_runs(
     set in a process, subsequent calls must not overwrite it. This is the
     contract documented inline in ``accelerator.py``. If a refactor changed
     ``setdefault`` to ``__setitem__``, this test catches it."""
-    initialize_accelerator("cpu", seed=42, rank=0)
+    initialize_accelerator("cpu", SeedPlan(master=42))
     first = os.environ.get("PYTORCH_CUDA_ALLOC_CONF")
     assert first is not None
 
     # Tamper with the value and confirm a second init leaves it alone.
     os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "garbage_collection_threshold:0.5"
-    initialize_accelerator("cpu", seed=42, rank=0)
+    initialize_accelerator("cpu", SeedPlan(master=42))
     second = os.environ["PYTORCH_CUDA_ALLOC_CONF"]
 
     assert second == "garbage_collection_threshold:0.5", (

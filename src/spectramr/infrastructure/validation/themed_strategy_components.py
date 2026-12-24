@@ -59,16 +59,6 @@ THEMED_GENERIC_COMPONENTS: dict[str, dict[str, set[str]]] = {
         "losses": {"spectral_triple_intertwining", "connes_intertwining", "morita_morphism"},
         "models": set(),
     },
-    "flow_matching": {
-        "losses": {
-            "rectified_flow",
-            "biophysical_flow",
-            "conditional_flow_matching",
-            "ot_conditional_flow_matching",
-        },
-        "models": {"divergence_free_flow"},
-    },
-    "rectified_flow": {"losses": {"rectified_flow"}, "models": {"latent_flow"}},
     "tissue_diffusion_pretrain": {
         "losses": {
             "tissue_parameter_physics_constraint",

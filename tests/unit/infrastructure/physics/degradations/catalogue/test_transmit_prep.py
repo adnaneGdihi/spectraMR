@@ -81,8 +81,8 @@ def test_theta_scales_a_given_off_resonance_map():
 
 
 def test_realised_peak_off_resonance_matches_the_declared_300_hz():
-    x = torch.ones((1, 1, 32, 32), dtype=torch.float64)
-    out = _apply(FAT, x, 0.5, fat_map=torch.tensor(1.0, dtype=torch.float64))
+    x = torch.ones((1, 1, 32, 32))
+    out = _apply(FAT, x, 0.5, fat_map=torch.tensor(1.0))
     eta = 1.0 - (out - x)
     peak_hz = 100.0 * float(torch.sqrt(-torch.log(eta)).max())
     assert peak_hz == pytest.approx(0.5 * 300.0, rel=1e-2)

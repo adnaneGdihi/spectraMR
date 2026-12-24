@@ -165,7 +165,7 @@ def test_residual_skip_is_not_counted_documented_underestimate() -> None:
 
 
 def test_registered_lower_is_better() -> None:
-    for key in ("composed_spectral_norm_bound", "lipschitz_bound", "max_layer_spectral_norm"):
+    for key in ("composed_spectral_norm_bound", "max_layer_spectral_norm"):
         assert MetricsRegistry.is_registered(key)
     assert get_metric("composed_spectral_norm_bound").higher_is_better is False
     assert get_metric("max_layer_spectral_norm").higher_is_better is False

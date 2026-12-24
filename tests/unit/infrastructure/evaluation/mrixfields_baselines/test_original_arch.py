@@ -169,7 +169,7 @@ def test_cyclegan_generator_round_trip():
     gen_cls = get_model_class("cyclegan_generator")
 
     # Build a generator and capture its state
-    gen_a = gen_cls(input_nc=1, output_nc=1, ngf=64, n_blocks=9)
+    gen_a = gen_cls(input_nc=1, output_nc=1, ngf=64, num_blocks=9)
     sd = gen_a.state_dict()
 
     # Wrap as a checkpoint with netG. prefix (mimics CUT/CycleGAN checkpoint layout)
@@ -179,7 +179,7 @@ def test_cyclegan_generator_round_trip():
     extracted = extract_generator_state(wrapped)
 
     # Load into a fresh generator with strict=True (must not raise)
-    gen_b = gen_cls(input_nc=1, output_nc=1, ngf=64, n_blocks=9)
+    gen_b = gen_cls(input_nc=1, output_nc=1, ngf=64, num_blocks=9)
     gen_b.load_state_dict(extracted, strict=True)
 
     # Verify a parameter was faithfully transferred

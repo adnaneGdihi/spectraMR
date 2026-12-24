@@ -13,6 +13,7 @@ existed — see docs/services_reference.rst).
 from __future__ import annotations
 
 import importlib
+from pathlib import Path
 
 import pytest
 
@@ -32,6 +33,7 @@ DELETED_MODULES = [
     "spectramr.application.use_cases.requests",
     "spectramr.application.use_cases.inference_use_case",
     "spectramr.application.use_cases.export_model_use_case",
+    "spectramr.models.tuning",  # EnhancedHPOptimizer et al.; replaced by infrastructure/hpo (2026-11)
     "spectramr.models.tuning.single_stage_hyperparameter_tuning",
     "spectramr.models.tuning.staged_hyperparameter_tuning",
     "spectramr.models.stability.model_stabilization",
@@ -44,10 +46,8 @@ DELETED_MODULES = [
 ]
 
 LIVE_MODULES = [
-    "spectramr.application.use_cases.hpo_use_case",
     "spectramr.application.use_cases.nr_metric_validation_use_case",
     "spectramr.application.use_cases.mrf_dictless_matching_use_case",
-    "spectramr.models.tuning",
     "spectramr.models.stability",
     "spectramr.models.stability.manager",
     "spectramr.infrastructure.services",
@@ -57,8 +57,15 @@ LIVE_MODULES = [
 
 @pytest.mark.parametrize("mod", DELETED_MODULES)
 def test_dead_module_stays_deleted(mod):
-    with pytest.raises(ModuleNotFoundError):
-        importlib.import_module(mod)
+    # A leftover directory holding only __pycache__ imports as a source-less namespace
+    # package; that is a stale checkout, not a resurrected module.
+    try:
+        module = importlib.import_module(mod)
+    except ModuleNotFoundError:
+        return
+    assert module.__file__ is None and not any(
+        any(Path(p).rglob("*.py")) for p in getattr(module, "__path__", [])
+    ), f"{mod} is importable again"
 
 
 @pytest.mark.parametrize("mod", LIVE_MODULES)

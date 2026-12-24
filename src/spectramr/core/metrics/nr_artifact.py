@@ -10,7 +10,7 @@ corruption, and resolution anisotropy. Every metric is no-reference
 
 All metrics follow the house contract: a plain class decorated with
 :func:`~spectramr.core.metrics.registry.register_metric`, a self-declared
-``higher_is_better`` property, and a ``__call__`` that reads its
+``higher_is_better`` attribute, and a ``__call__`` that reads its
 measurement/geometry context through
 :func:`~spectramr.core.metrics.context.resolve_context`. A missing or
 degenerate input returns ``float('nan')`` (never raises ``ValueError`` —
@@ -141,7 +141,6 @@ def _pe_axis(ctx: MetricContext) -> int:
 
 @register_metric(
     "pegc",
-    aliases=["phase_encode_ghost_coherence", "ghost_coherence"],
     requires_reference=False,
     needs=("foreground_mask",),
 )
@@ -174,9 +173,7 @@ class PhaseEncodeGhostCoherence:
     def name(self) -> str:
         return "pegc"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(
         self,
@@ -222,7 +219,6 @@ class PhaseEncodeGhostCoherence:
 
 @register_metric(
     "are",
-    aliases=["aliasing_replica_energy"],
     requires_reference=False,
     needs=("acceleration", "foreground_mask"),
 )
@@ -250,9 +246,7 @@ class AliasingReplicaEnergy:
     def name(self) -> str:
         return "are"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(
         self,
@@ -293,7 +287,6 @@ class AliasingReplicaEnergy:
 
 @register_metric(
     "gri",
-    aliases=["gibbs_ringing_index"],
     requires_reference=False,
 )
 class GibbsRingingIndex:
@@ -323,9 +316,7 @@ class GibbsRingingIndex:
     def name(self) -> str:
         return "gri"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def _grad(self, mag: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Central-difference gradients (gy, gx) for ``[B,1,H,W]``."""
@@ -347,15 +338,13 @@ class GibbsRingingIndex:
         mag = _as_bchw_magnitude(prediction)
         if mag.numel() == 0 or not torch.isfinite(mag).all():
             return float("nan")
-        b, _, h, w = mag.shape
+        b = mag.shape[0]
         gy, gx = self._grad(mag)
         grad_mag = torch.sqrt(gy**2 + gx**2 + 1e-12)
 
-        ratios: list[float] = []
-        wlen = self.profile_len
+        ratios: list[torch.Tensor] = []
         for bi in range(b):
             gm = grad_mag[bi, 0]
-            img = mag[bi, 0]
             # strong-edge threshold (quantile of the gradient magnitude)
             thr = robust_quantile(gm.flatten(), self.edge_quantile)
             ys, xs = torch.where(gm > thr)
@@ -365,46 +354,62 @@ class GibbsRingingIndex:
             if ys.numel() > 64:
                 idx = torch.linspace(0, ys.numel() - 1, 64).long()
                 ys, xs = ys[idx], xs[idx]
-            gyb, gxb = gy[bi, 0], gx[bi, 0]
-            for y0, x0 in zip(ys.tolist(), xs.tolist(), strict=False):
-                # gradient-normal unit direction at this edge
-                ny, nx = gyb[y0, x0].item(), gxb[y0, x0].item()
-                norm = math.hypot(ny, nx)
-                if norm < 1e-8:
-                    continue
-                ny, nx = ny / norm, nx / norm
-                # sample the profile a few px each side of the edge
-                lo_vals, hi_vals = [], []
-                for d in range(1, wlen + 1):
-                    yl = round(y0 - d * ny)
-                    xl = round(x0 - d * nx)
-                    yh = round(y0 + d * ny)
-                    xh = round(x0 + d * nx)
-                    if 0 <= yl < h and 0 <= xl < w:
-                        lo_vals.append(img[yl, xl].item())
-                    if 0 <= yh < h and 0 <= xh < w:
-                        hi_vals.append(img[yh, xh].item())
-                if len(lo_vals) < 4 or len(hi_vals) < 4:
-                    continue
-                # Robust asymptote per side: median of the OUTER half of the
-                # profile (past the ringing zone). The Gibbs overshoot lives
-                # near the edge, so the outer median is the true plateau.
-                lo_asym = float(torch.tensor(lo_vals[len(lo_vals) // 2 :]).median())
-                hi_asym = float(torch.tensor(hi_vals[len(hi_vals) // 2 :]).median())
-                bright_side = hi_vals if hi_asym >= lo_asym else lo_vals
-                bright_asym = max(hi_asym, lo_asym)
-                dark_asym = min(hi_asym, lo_asym)
-                step = bright_asym - dark_asym
-                if step < 1e-6:
-                    continue
-                # overshoot = first peak past the bright plateau
-                overshoot = max(bright_side) - bright_asym
-                if overshoot <= 0:
-                    continue
-                ratios.append(overshoot / step)
-        if not ratios:
+            ratios.append(self._edge_ratios(mag[bi, 0], gy[bi, 0], gx[bi, 0], ys, xs))
+        pooled = torch.cat(ratios) if ratios else mag.new_empty(0)
+        if pooled.numel() == 0:
             return float("nan")
-        return float(torch.tensor(ratios).median())
+        return float(pooled.median())
+
+    def _edge_ratios(
+        self,
+        img: torch.Tensor,
+        gy: torch.Tensor,
+        gx: torch.Tensor,
+        ys: torch.Tensor,
+        xs: torch.Tensor,
+    ) -> torch.Tensor:
+        """Overshoot/step ratio of every accepted edge in ``(ys, xs)``, as float32.
+
+        Profiles are read at nearest pixels along the gradient normal, with offsets
+        computed in float64 and rounded half-to-even, matching the scalar reference
+        of Python floats and ``round``; out-of-image samples are dropped.
+        """
+        h, w = img.shape
+        ny = gy[ys, xs].double()
+        nx = gx[ys, xs].double()
+        norm = torch.hypot(ny, nx)
+        directed = norm >= 1e-8
+        safe = torch.where(directed, norm, 1.0)
+        ny, nx = ny / safe, nx / safe
+        d = torch.arange(1, self.profile_len + 1, dtype=torch.float64, device=img.device)
+        y0 = ys.double().unsqueeze(1)
+        x0 = xs.double().unsqueeze(1)
+
+        def side(sign: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            yy = torch.round(y0 + sign * (d * ny.unsqueeze(1))).long()
+            xx = torch.round(x0 + sign * (d * nx.unsqueeze(1))).long()
+            valid = (yy >= 0) & (yy < h) & (xx >= 0) & (xx < w)
+            vals = img[yy.clamp(0, h - 1), xx.clamp(0, w - 1)]
+            count = valid.sum(dim=1)
+            # Asymptote: lower median of the outer half of the kept samples, past
+            # the ringing zone where the Gibbs overshoot lives.
+            rank = valid.cumsum(dim=1) - 1
+            outer = valid & (rank >= (count // 2).unsqueeze(1))
+            ordered = torch.where(outer, vals, torch.inf).sort(dim=1).values
+            mid = ((count - count // 2 - 1) // 2).clamp_min(0)
+            asym = ordered.gather(1, mid.unsqueeze(1)).squeeze(1)
+            peak = torch.where(valid, vals, -torch.inf).amax(dim=1)
+            return asym.double(), peak.double(), count
+
+        lo_asym, lo_peak, lo_count = side(-1.0)
+        hi_asym, hi_peak, hi_count = side(1.0)
+        hi_bright = hi_asym >= lo_asym
+        bright_asym = torch.maximum(hi_asym, lo_asym)
+        step = bright_asym - torch.minimum(hi_asym, lo_asym)
+        # overshoot = first peak past the bright plateau
+        overshoot = torch.where(hi_bright, hi_peak, lo_peak) - bright_asym
+        keep = directed & (lo_count >= 4) & (hi_count >= 4) & (step >= 1e-6) & (overshoot > 0)
+        return (overshoot / step)[keep].float()
 
 
 # ---------------------------------------------------------------------------
@@ -414,7 +419,6 @@ class GibbsRingingIndex:
 
 @register_metric(
     "cpge",
-    aliases=["complex_phase_gradient_entropy"],
     requires_reference=False,
     needs=("foreground_mask",),
 )
@@ -444,9 +448,7 @@ class ComplexPhaseGradientEntropy:
     def name(self) -> str:
         return "cpge"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     @staticmethod
     def _wrap(d: torch.Tensor) -> torch.Tensor:
@@ -507,7 +509,6 @@ class ComplexPhaseGradientEntropy:
 
 @register_metric(
     "rar",
-    aliases=["resolution_anisotropy_ratio"],
     requires_reference=False,
 )
 class ResolutionAnisotropyRatio:
@@ -537,11 +538,7 @@ class ResolutionAnisotropyRatio:
     def name(self) -> str:
         return "rar"
 
-    @property
-    def higher_is_better(self) -> bool:
-        # Target-value metric (→ 1.0). We report the *deviation* score
-        # |RAR - 1| so that "closer to isotropic ⇒ smaller ⇒ ranked higher".
-        return False
+    higher_is_better = False
 
     def _directional_acutance(self, mag: torch.Tensor, axis: int) -> torch.Tensor:
         """Directional edge acutance = peak directional gradient / step height.
@@ -570,7 +567,7 @@ class ResolutionAnisotropyRatio:
                 continue
             # peak directional slope (robust high quantile, not the absolute max
             # which is sensitive to a single discretisation spike).
-            peak = torch.quantile(a, 0.999)
+            peak = robust_quantile(a, 0.999)
             img = mag[bi, 0]
             step = (img.max() - img.min()).clamp_min(1e-6)
             out[bi] = peak / step

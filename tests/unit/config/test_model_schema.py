@@ -10,7 +10,7 @@ class TestModelConfigSchema:
         assert schema.in_channels == 1
         assert schema.out_channels == 1
         assert schema.model_type == "unet"
-        assert schema.z_dim == 256
+        assert schema.latent_dim is None
         assert schema.kan_type == "BSpline"
         assert schema.input_type == "image"
 
@@ -19,14 +19,14 @@ class TestModelConfigSchema:
             in_channels=3,
             out_channels=3,
             model_type="vit",
-            z_dim=128,
+            latent_dim=128,
             kan_type="Fourier",
             input_type="latent",
         )
         assert schema.in_channels == 3
         assert schema.out_channels == 3
         assert schema.model_type == "vit"
-        assert schema.z_dim == 128
+        assert schema.latent_dim == 128
         assert schema.kan_type == "Fourier"
         assert schema.input_type == "latent"
 

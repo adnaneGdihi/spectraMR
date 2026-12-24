@@ -54,7 +54,7 @@ DEFAULT_METRIC_DIRECTIONS: dict[str, MetricMode] = {
     "ndc": MetricMode.MAX,
     "tsnr": MetricMode.MAX,
     "dietrich_snr": MetricMode.MAX,
-    "blur": MetricMode.MAX,
+    "blur": MetricMode.MIN,
     "volume_similarity": MetricMode.MAX,
     "sfnr": MetricMode.MAX,
     "pe_cross_corr": MetricMode.MAX,
@@ -77,6 +77,8 @@ DEFAULT_METRIC_DIRECTIONS: dict[str, MetricMode] = {
     "gradient_error": MetricMode.MIN,
     "phase_mse": MetricMode.MIN,
     "kspace_error": MetricMode.MIN,
+    "kspace_error_combined": MetricMode.MIN,
+    "kspace_error_per_coil": MetricMode.MIN,
     "ipen": MetricMode.MIN,
     "complex_hfen": MetricMode.MIN,
     "efc": MetricMode.MIN,
@@ -151,17 +153,16 @@ class ValidationMetricsConfig:
     def from_dict(cls, d: dict[str, Any] | None) -> "ValidationMetricsConfig":
         """Create from dictionary config.
 
-        Only an undeclared metric set gets the PSNR/SSIM/MSE default: ``d`` is
-        ``None`` or carries no ``metrics`` value. A declared set is taken as
-        written, so an empty one builds a computer with no metrics (#2839).
+        Only an undeclared metric set gets the default, and it is the schema's
+        (``flag_map.default_metric_names``): ``d`` is ``None`` or carries no
+        ``metrics`` value. A declared set is taken as written, so an empty one
+        builds a computer with no metrics (#2839).
         """
         if d is None or d.get("metrics") is None:
+            from spectramr.core.metrics.flag_map import default_metric_names
+
             return cls(
-                metrics=[
-                    MetricSpec.from_name("psnr"),
-                    MetricSpec.from_name("ssim"),
-                    MetricSpec.from_name("mse"),
-                ],
+                metrics=[MetricSpec.from_name(n) for n in default_metric_names()],
                 primary_metric=(d or {}).get("primary_metric", "psnr"),
                 compute_all_available=(d or {}).get("compute_all_available", False),
             )

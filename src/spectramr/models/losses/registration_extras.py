@@ -51,7 +51,6 @@ def _parzen_joint_histogram(
 
 @register_loss(
     name="mutual_information",
-    aliases=["MILoss", "mi", "mutual_info"],
     domain="image",
 )
 class MutualInformationLoss(nn.Module):
@@ -114,7 +113,6 @@ class MutualInformationLoss(nn.Module):
 
 @register_loss(
     name="bending_energy",
-    aliases=["BendingEnergyLoss"],
     domain="image",
 )
 class BendingEnergyLoss(nn.Module):
@@ -193,7 +191,6 @@ class BendingEnergyLoss(nn.Module):
 
 @register_loss(
     name="inverse_consistency",
-    aliases=["InverseConsistencyLoss"],
     domain="image",
 )
 class InverseConsistencyLoss(nn.Module):

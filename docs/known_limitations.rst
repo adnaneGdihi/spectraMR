@@ -50,9 +50,9 @@ Configuration
 Unknown keys inside an ``extra="ignore"`` block are dropped in silence
 ----------------------------------------------------------------------
 
-The configuration schema is mostly strict: of the 339 schema classes reachable
-from a config, **252 are** ``extra="forbid"`` and reject an unknown
-key outright. But **66 are** ``extra="ignore"``, and inside one of those a key
+The configuration schema is mostly strict: of the 356 schema classes reachable
+from a config, **291 are** ``extra="forbid"`` and reject an unknown
+key outright. But **56 are** ``extra="ignore"``, and inside one of those a key
 the schema does not declare is discarded with no error and no warning. The YAML
 still shows it; the run never sees it; the arm trains on the default.
 
@@ -76,7 +76,6 @@ To re-measure the class counts above:
 
    import typing
    from pydantic import BaseModel
-   from spectramr.config.schemas import training as training_schemas
    from spectramr.config.settings import TrainingSettings
 
    def models_in(annotation):
@@ -106,18 +105,11 @@ To re-measure the class counts above:
            for sub in models_in(f.annotation):
                walk(sub)
 
-   # TWO roots. Field-reachability from TrainingSettings finds everything held
-   # AS a field; it cannot reach a top-level paradigm schema, which a YAML
-   # selects by `training_mode`. Seeding only the first root reports 8 open
-   # classes where 20 are reachable.
    walk(TrainingSettings)
-   for name in sorted(set(training_schemas._MODE_DISPATCH.values())):
-       walk(getattr(training_schemas, name))
-
    print(sum(counts.values()), counts)
    print(sorted(m.__name__ for m in seen if m.model_config.get("extra") == "allow"))
 
-Twenty-one schema classes accept *any* key
+Nine schema classes accept *any* key
 ------------------------------------------
 
 ``extra="allow"`` is the opposite hazard: the key is not dropped, it is kept —
@@ -131,7 +123,7 @@ config-load gate for no gain. Its ``status`` field is closed, which is the half
 that matters: a free-text status lets an arm admit an unimplemented mechanism in
 words nothing reads.
 
-Twenty-one classes reachable from a config are ``extra="allow"``:
+Nine classes reachable from a config are ``extra="allow"``:
 
 * ``AdapterStepSchema``
 * ``ColdParams`` [#du]_
@@ -139,18 +131,6 @@ Twenty-one classes reachable from a config are ``extra="allow"``:
 * ``KSDAuditConfigSchema``
 * ``LatentDiffusionParams`` [#du]_
 * ``LatentTrainingConfigSchema``
-* ``TrainingConfigAcqHypernetwork`` [#md]_
-* ``TrainingConfigBlochManifoldDPS`` [#md]_
-* ``TrainingConfigCorruptionCalibration`` [#md]_
-* ``TrainingConfigDataEfficiencyHarness`` [#md]_
-* ``TrainingConfigDispersionBlochAE`` [#md]_
-* ``TrainingConfigEquivarianceConformal`` [#md]_
-* ``TrainingConfigIBVF`` [#md]_
-* ``TrainingConfigPairedSynthesis`` [#md]_
-* ``TrainingConfigPhysResidualConformal`` [#md]_
-* ``TrainingConfigSE3Navigator`` [#md]_
-* ``TrainingConfigTissueDiffusionPretrain`` [#md]_
-* ``TrainingConfigTwinDPS`` [#md]_
 * ``TrainingStrategyConfigSchema``
 * ``TransformSpecSchema``
 * ``UnspecifiedParams`` [#du]_
@@ -159,13 +139,6 @@ Twenty-one classes reachable from a config are ``extra="allow"``:
    ``TrainingStrategyConfigSchema.diffusion``. A schema walk that unwraps a fixed
    number of ``get_args`` levels does not see these, which is why an earlier
    version of this page listed five.
-
-.. [#md] A *top-level* schema, selected by ``training_mode`` rather than held as
-   a field of anything. A walk seeded only from ``TrainingSettings`` never
-   arrives at one, which is why a later version of this page listed eight. The
-   dispatch table is ``_MODE_DISPATCH`` in
-   ``spectramr/config/schemas/training/__init__.py``; a mode with no entry there
-   loads through the default schema, which is already counted above.
 
 These are deliberately open — they carry strategy- and transform-specific
 payloads whose keys vary by component — so this is a documented trade-off rather

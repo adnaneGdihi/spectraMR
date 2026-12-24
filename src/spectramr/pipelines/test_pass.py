@@ -8,64 +8,37 @@ checkpoint selection or early stopping.
 
 from __future__ import annotations
 
-import csv
+import contextlib
 import json
 import logging
-import math
 import shutil
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+from spectramr.core.run_artifacts import FINAL_EVAL_JSON, SAMPLER_SWEEP_JSON, TEST_SUBDIR
+from spectramr.core.topology import resolve_world_size
+from spectramr.data.plane.writers.kspace_export import KSPACE_EXPORT_SUBDIR, KSpaceVolumeExporter
 from spectramr.infrastructure.builders.directors.test_split import declares_test_set
-from spectramr.infrastructure.reporting.metric_names import SPLIT_PREFIXES
 from spectramr.infrastructure.reporting.test_split.degradation_guard import DegradationGuard
-from spectramr.infrastructure.reporting.test_split.report import write_test_report
 from spectramr.infrastructure.reporting.test_split.slice_writer import (
     SLICES_SUBDIR,
     HeldOutSliceWriter,
 )
-from spectramr.infrastructure.training.validation_rows import IDENTIFIER_KEYS
+from spectramr.infrastructure.reporting.test_split.variance_writer import attach_variance_writer
+from spectramr.infrastructure.training.strategies.mixins.validation_targets import (
+    scores_every_other_repetition,
+)
+from spectramr.pipelines.sampler_sweep_pass import run_sampler_sweep
+from spectramr.pipelines.test_pass_rows import _bare, final_eval_from_rows
+from spectramr.pipelines.test_pass_saliency import (
+    _line_saliency_recorder,
+    _write_line_saliency,
+)
 
 logger = logging.getLogger(__name__)
 
-TEST_SUBDIR = "test"
-FINAL_EVAL_JSON = "final_eval.json"
 TEST_SUMMARY_JSON = "test_metrics.json"
-#: Columns of ``validation_batches.csv`` that are not metrics.
-_ROW_META = frozenset({"iteration", "epoch", "batch_index", "n_samples", *IDENTIFIER_KEYS})
-
-
-def _bare(metric: str) -> str:
-    for prefix in SPLIT_PREFIXES:
-        if metric.startswith(prefix):
-            return metric[len(prefix) :]
-    return metric
-
-
-def case_id(row: dict[str, str]) -> str:
-    """The row's identity: the loader's identifiers, so the same slice pairs across arms."""
-    parts = [str(row.get(k, "")) for k in ("subject_id", "contrast", "file_id", "slice_index")]
-    named = "/".join(p for p in parts if p)
-    return named or f"batch{row.get('batch_index', '')}"
-
-
-def final_eval_from_rows(rows_csv: Path) -> dict[str, dict[str, float]]:
-    """``{metric: {case_id: value}}`` from a pass's per-batch rows; non-finite values are left out."""
-    out: dict[str, dict[str, float]] = {}
-    with rows_csv.open(newline="") as handle:
-        for row in csv.DictReader(handle):
-            cid = case_id(row)
-            for name, raw in row.items():
-                if name in _ROW_META or raw in ("", None):
-                    continue
-                try:
-                    value = float(raw)
-                except ValueError:
-                    continue
-                if math.isfinite(value):
-                    out.setdefault(_bare(name), {})[cid] = value
-    return out
-
 
 def run_test_pass(
     loop: Any,
@@ -81,11 +54,13 @@ def run_test_pass(
 ) -> dict[str, Any] | None:
     """Score the held-out test set once; ``None`` when the arm declares none.
 
-    Under DDP every rank scores its sampler shard and the means are all-reduced, but the per-case
-    rows and ``final_eval.json`` are rank 0's shard only. ``weights`` says which weights were scored ("best", "final", or the checkpoint a validate-only
+    Every data-parallel rank scores the whole test set, so rank 0's per-case rows and
+    ``final_eval.json`` cover all of it. ``weights`` says which weights were scored ("best", "final", or the checkpoint a validate-only
     run loaded). Per-case rows need ``validation.per_batch_rows``; without them ``final_eval.json`` holds
     the pass means as scalars, which the report reads the same way but cannot pair.
     """
+    # refuse_kspace_export_at_launch owns every refusal; the run never reaches here otherwise.
+    export = _exports_kspace(config)
     if not declares_test_set(config):
         return None
     out_dir = Path(run_dir) / TEST_SUBDIR
@@ -94,6 +69,8 @@ def run_test_pass(
     csv_file = out_dir / "training_metrics.csv"
     for stale in ("validation_batches.csv", "validation_metrics.csv"):  # appended to, not replaced
         (out_dir / stale).unlink(missing_ok=True)
+    if write:  # a rerun without a sweep must not leave an older one beside this pass
+        (Path(run_dir) / SAMPLER_SWEEP_JSON).unlink(missing_ok=True)
 
     loaders = pipeline.data_loaders
     # Built with the environment (fail-fast on a missing manifest, sampler-wrapped under DDP).
@@ -101,32 +78,46 @@ def run_test_pass(
         raise ValueError(
             "data.source.test_index_path is declared but the environment holds no test loader."
         )
-    # The report's case sinks and the snapshot session are fed by the validation loop; this
-    # pass must not add to them (a test batch would be written as a ``val`` snapshot).
-    sinks = {
-        k: getattr(strategy, k, None)
-        for k in ("_per_case_metric_sink", "_report_case_recorder", "snapshot_session")
-    }
-    for key in sinks:
-        if sinks[key] is not None:
-            setattr(strategy, key, None)
     # Every slice this rank scores is rendered; the guard reads the first batch.
     writer = None
     if write:
         shutil.rmtree(out_dir / SLICES_SUBDIR, ignore_errors=True)
         writer = HeldOutSliceWriter(out_dir / SLICES_SUBDIR, DegradationGuard.from_config(config))
     strategy._test_slice_writer = writer
+    exporter = None
+    if export:
+        shutil.rmtree(out_dir / KSPACE_EXPORT_SUBDIR, ignore_errors=True)
+        exporter = KSpaceVolumeExporter(out_dir / KSPACE_EXPORT_SUBDIR, _export_provenance(config))
+        strategy._test_kspace_exporter = exporter
+    variance_writer = attach_variance_writer(config, strategy, out_dir) if write else None
+    saliency = _line_saliency_recorder(config, strategy)
+    if saliency is not None:
+        saliency.bind(strategy)
     try:
-        metrics = loop.evaluate(iteration=iteration, epoch=0, csv_file=csv_file, split="test")
+        with _report_sinks_detached(strategy):
+            metrics = loop.evaluate(iteration=iteration, epoch=0, csv_file=csv_file, split="test")
     finally:
         strategy._test_slice_writer = None
-        for key, sink in sinks.items():
-            if sink is not None:
-                setattr(strategy, key, sink)
+        strategy._test_variance_writer = None
+        if saliency is not None:
+            saliency.unbind(strategy)
+        if exporter is not None:
+            strategy._test_kspace_exporter = None
+
+    def sweep() -> None:
+        # After the headline result is on disk, so a failing or cut-off grid cannot lose it.
+        with _report_sinks_detached(strategy):
+            run_sampler_sweep(
+                loop, strategy, config, Path(run_dir), out_dir, iteration=iteration,
+                weights=weights, weights_iteration=weights_iteration, write=write,
+            )  # fmt: skip
+
     if writer is not None and writer.poisoned is not None:
         raise ValueError(f"[Test] refusing to report the test pass: {writer.poisoned}.")
 
+    exported = exporter.finish() if exporter is not None else None
     if not write:
+        sweep()
         return {"metrics": {k: float(v) for k, v in metrics.items()}}
     rows_csv = out_dir / "validation_batches.csv"
     per_case = final_eval_from_rows(rows_csv) if rows_csv.is_file() else {}
@@ -148,6 +139,26 @@ def run_test_pass(
         "weights_iteration": None if weights_iteration is None else int(weights_iteration),
         "metrics": {k: float(v) for k, v in metrics.items()},
     }
+    if variance_writer is not None and variance_writer.paths:
+        summary["variance_maps"] = {
+            "dir": str(variance_writer.out_dir),
+            "n": len(variance_writer.paths),
+            "estimator": "population variance over ensemble_samples (Welford)",
+        }
+    saliency_error = None
+    if saliency is not None:
+        summary["kspace_line_saliency"], saliency_error = _write_line_saliency(
+            saliency, out_dir, strategy
+        )
+    if exported is not None:
+        summary["kspace_export"] = {
+            "dir": str(out_dir / KSPACE_EXPORT_SUBDIR),
+            "rungs": exported["rungs"],
+            "bytes_written": exported["bytes_written"],
+            "bytes_on_disk": exported["bytes_on_disk"],
+            "applied": exported["applied"],
+            **_export_provenance(config),
+        }
     (Path(run_dir) / TEST_SUMMARY_JSON).write_text(json.dumps(summary, indent=2))
     if writer is not None:
         writer.write_index()
@@ -157,11 +168,95 @@ def run_test_pass(
                 "slice was rendered.",
                 type(strategy).__name__,
             )
-        write_test_report(out_dir, Path(run_dir) / TEST_SUMMARY_JSON)
+        # Imported here: every launch imports this module, and the report needs pandas and pyplot.
+        from spectramr.infrastructure.reporting.test_split.report import write_test_outputs
+
+        write_test_outputs(out_dir)
     logger.info(
         "[Test] %d cases from %s scored on the %s weights", n_cases, summary["manifest"], weights
     )
+    sweep()
+    if saliency_error is not None:
+        # Recorded, not raised: a raise here would fail a run whose test result is already written.
+        logger.error("[Test] k-space line saliency refused: %s", saliency_error)
     return summary
 
 
-__all__ = ["case_id", "final_eval_from_rows", "run_test_pass"]
+@contextlib.contextmanager
+def _report_sinks_detached(strategy: Any) -> Iterator[None]:
+    """The report's case sinks and the snapshot session are fed by the validation loop; a test
+    pass must not add to them (a test batch would be written as a ``val`` snapshot)."""
+    keys = ("_per_case_metric_sink", "_report_case_recorder", "snapshot_session")
+    sinks = {k: getattr(strategy, k, None) for k in keys}
+    for key, sink in sinks.items():
+        if sink is not None:
+            setattr(strategy, key, None)
+    try:
+        yield
+    finally:
+        for key, sink in sinks.items():
+            if sink is not None:
+                setattr(strategy, key, sink)
+
+
+def _exports_kspace(config: Any) -> bool:
+    validation = getattr(config, "validation", None)
+    return validation is not None and validation.export_kspace is True
+
+
+def refuse_kspace_export_at_launch(
+    config: Any, strategy: Any, *, is_sanity_check: bool, validate_only: bool
+) -> None:
+    """Refuse ``validation.export_kspace`` before training wherever the test pass will not export.
+
+    Called once by the training pipeline, right after the strategy is built and before the
+    first step. The capability facts belong to the strategy's ``kspace_export_blocker``.
+    """
+    if not _exports_kspace(config):
+        return
+    if is_sanity_check:
+        reason = "a sanity-check run skips the held-out test pass"
+    elif not declares_test_set(config):
+        reason = "the arm declares no held-out test set (data.source.test_index_path)"
+    elif config.data.source.test_pass == "infer" and not validate_only:
+        reason = (
+            "data.source.test_pass=infer scores the test set only under `spectramr infer "
+            "--test-split`; pass the knob there with -O"
+        )
+    elif resolve_world_size()[0] > 1:
+        reason = (
+            "a sharded test pass splits a volume's slices across ranks; launch with "
+            "nproc_per_node=1"
+        )
+    else:
+        blocker = getattr(strategy, "kspace_export_blocker", None)
+        reason = (
+            blocker() if callable(blocker) else f"{type(strategy).__name__} scores no k-space rungs"
+        )
+    if reason:
+        raise ValueError(f"validation.export_kspace: {reason}.")
+
+
+
+def _export_provenance(config: Any) -> dict[str, Any]:
+    """What the exported tensors are, stamped in the manifest, each file and test_metrics.json."""
+    data = config.data
+    pooled = scores_every_other_repetition(config)
+    return {
+        "export_kspace": True,
+        "reference": "batch target (repetition 1); every reference metric is the mean over "
+        "target and target_alt (val_target_mode all_other_reps), per-target columns _tgt1/_tgt2"
+        if pooled
+        else "batch target scored by every image metric (data.target_mode), "
+        "not heldout_a/heldout_b",
+        "target_mode": str(getattr(data.target_mode, "value", data.target_mode)),
+        "coil_whitening_declared": bool(data.coils.whitening.enabled),
+        "grid": "model k-space grid, before any metric crop",
+        "dtype": "complex64",
+    }
+
+
+__all__ = [
+    "refuse_kspace_export_at_launch",
+    "run_test_pass",
+]

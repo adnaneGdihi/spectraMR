@@ -5,18 +5,30 @@ This module contains the KspaceMixin for K-Space domain handling and Cold Diffus
 """
 
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 
+from spectramr.config.schemas.model import is_kspace_cold_diffusion
 from spectramr.core.module_utils import unwrap_model
 from spectramr.data.batch_types import align_scale_to_batch, read_batch_field
-from spectramr.data.transforms.normalization import KSpaceNormalizationSpec
+from spectramr.data.normalization.kspace_spec import KSpaceNormalizationSpec
+from spectramr.data.normalization.loader_state import (
+    UNNORMALIZED_EVIDENCE,
+    LoaderNormalization,
+    loader_normalization,
+)
+from spectramr.infrastructure.builders.leaf.adapter_builders import (
+    apply_pre_loss_target,
+    apply_pre_model,
+    declared_chain_domain,
+)
+from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
 from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
 from spectramr.infrastructure.training.utils.data_adapters import TorchIOAdapter
-from spectramr.infrastructure.training.utils.transform_ops import FFTTransformer
+from spectramr.infrastructure.training.utils.input_conversion import refuse_second_inverse
 
-from .utils import _get_config_value, pick_present
+from .utils import _get_config_value, interleave_complex_channels
 
 if TYPE_CHECKING:
     from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
@@ -24,7 +36,79 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def declared_rep_fusion(strategy: Any) -> Any:
+    """The repetition-fusion module the arm declares on its generator, or ``None``.
+
+    The one owner of this lookup: the validation 5-D fold and the construction-time
+    adapter refusal both read it.
+    """
+    gen = getattr(strategy, "generator_model", None)
+    if gen is None:
+        return None
+    if hasattr(gen, "module"):
+        gen = gen.module
+    rep_fusion = getattr(gen, "rep_fusion", None)
+    if rep_fusion is None:
+        backbone = getattr(gen, "backbone", None)
+        # A bridge may hold the untrained pre-#3363 module only so an old
+        # checkpoint resumes; fuse through it only when the arm declared it.
+        if backbone is not None and getattr(backbone, "rep_fusion_declared", True):
+            rep_fusion = getattr(backbone, "rep_fusion", None)
+    return rep_fusion
+
+
+def _assert_declared_lines(
+    memo: dict,
+    process: Any,
+    kspace: torch.Tensor,
+    batch_data: Any,
+    declared: Any,
+) -> None:
+    """Assert on the device that each row acquired its declared line count. No host read.
+
+    The expected counts are built once per (contrasts, rows, device) and kept in ``memo``.
+    """
+    from spectramr.models.diffusion.acquired_line_budget import declared_counts
+
+    if declared == "measured":
+        return
+    acquired = process.acquired_lines(kspace)
+    if acquired is None:
+        return
+    contrasts = read_batch_field(batch_data, "contrast")
+    if isinstance(contrasts, str):
+        contrasts = [contrasts]
+    names = tuple(str(c) for c in contrasts) if contrasts else None
+    slot = (names, int(acquired.shape[0]), str(acquired.device))
+    expected = memo.get(slot)
+    if expected is None:
+        counts = declared_counts(declared, int(acquired.shape[0]), list(names) if names else None)[1]
+        expected = memo[slot] = torch.tensor(counts, device=acquired.device)
+    # CUDA caps an async-assert message at 255 characters.
+    message = (
+        "data.acquisition.acquired_pe_lines disagrees with a batch's acquired line count. "
+        "Re-measure with scripts/physics/measure_phase_encode_axis.py --arm <yaml> (#2160)."
+    )
+    try:
+        torch._assert_async((acquired.sum(-1) == expected).all(), message)
+    except RuntimeError as exc:  # raised here on CPU; an accelerator asserts on device
+        raise ValueError(message) from exc
+
+
 class KspaceMixin:
+    #: ``_prepare_model_input`` ran ``kspace_to_image`` on this batch. The declared model
+    #: domain is not that fact: it also reads "image" for real-stacked k-space left as is.
+    _input_converted_to_image: bool = False
+
+    #: False on a class whose ``train_step`` never runs ``_prepare_model_input`` (it feeds the
+    #: model the loaded input as is); ``base.train_step`` and the validation path both read it.
+    prepares_model_input: ClassVar[bool] = True
+
+    #: Why this class's ``validation_step`` does not run ``validation_prepared_input`` although
+    #: training prepares the input (it builds the model input from the target or from noise).
+    #: ``None`` means validation prepares; the Bend mirror test checks both directions.
+    validation_skips_input_preparation: ClassVar[str | None] = None
+
     # NOTE: no ``applies_undersampling`` here. ``BaseTrainingStrategy`` mixes this
     # class in for EVERY strategy, and ``generate_and_process_mask`` below is
     # called only by the diffusion strategy; the flag belongs on the classes
@@ -37,13 +121,13 @@ class KspaceMixin:
         data: Any,
     ) -> torch.Tensor:
         """Prepare input for model, handling domain adaptation if needed."""
-        # 1. Handle Dictionary Input
-        if isinstance(data, dict):
-            if "input" in data:
-                return data["input"]
-            if "kspace" in data:
-                return data["kspace"]
-            return list(data.values())[0]
+        self._input_converted_to_image = False
+        # 1. A collated mapping or TrainingBatch carries the model input under "input".
+        if not isinstance(data, torch.Tensor) and hasattr(data, "get"):
+            value = read_batch_field(data, "input")
+            if value is None:
+                raise KeyError("_prepare_model_input: the batch carries no 'input' field")
+            return value
 
         # 2. Handle Tensor Input
         input_batch = data
@@ -56,11 +140,12 @@ class KspaceMixin:
                 # Truly complex-typed tensor — definitely k-space
                 is_input_kspace = True
             elif (
-                input_batch.dim() == 4
+                input_batch.dim() in (4, 5)
                 and input_batch.shape[1] % 2 == 0
                 and _get_config_value(self.config, "model.input_type", "image").lower() == "kspace"
             ):
-                # Real-stacked complex k-space ``(R0, I0, R1, I1, ...)`` has an
+                # Real-stacked complex k-space ``(R0, I0, R1, I1, ...)``, 4-D or a
+                # ``(B, C, H, W, D)`` volume with channels on axis 1, has an
                 # EVEN channel count: 2 for a single (virtual) coil, 8 for the
                 # 4-coil M4Raw ``experiment_11`` cohort, 16 for cross_contrast.
                 # The layout is ambiguous from dtype/shape alone (could be
@@ -79,16 +164,31 @@ class KspaceMixin:
                 # doubled/garbled outputs.
                 is_input_kspace = True
 
+        # A declared pre_model image->k-space bridge is the one owner of that FFT; applying
+        # fft2c here as well composes two (fft2c twice is img(-x)), so this step defers.
+        if declared_chain_domain(getattr(self.config, "adapters", None), "pre_model") == "kspace":
+            if is_input_kspace:
+                raise ValueError(
+                    "adapters.pre_model declares an image->k-space bridge, but the input already "
+                    f"reads as k-space (dtype={input_batch.dtype}, model.input_type="
+                    f"{_get_config_value(self.config, 'model.input_type', 'image')!r}), so the "
+                    "model would see a second FFT. Remove the adapter or correct the input type."
+                )
+            return input_batch
+
+        if model_domain not in ("image", "kspace"):
+            raise ValueError(
+                f"model.model_domain={model_domain!r} is not a domain this step converts to; "
+                "declare 'image' or 'kspace'."
+            )
+
         if (model_domain == "kspace" and is_input_kspace) or (
             model_domain == "image" and not is_input_kspace
         ):
             return input_batch
 
-        if not hasattr(self, "_domain_transformer"):
-            self._domain_transformer = FFTTransformer(device=self.device)
-
         if model_domain == "kspace" and not is_input_kspace:
-            kspace = self._domain_transformer.image_to_kspace(input_batch)
+            kspace = fft2c(input_batch)
             if kspace.is_complex():
                 if kspace.dim() == 4:
                     kspace = torch.view_as_real(kspace).permute(0, 1, 4, 2, 3).contiguous()
@@ -99,7 +199,16 @@ class KspaceMixin:
             return kspace
 
         elif model_domain == "image" and is_input_kspace:
-            image = self._domain_transformer.kspace_to_image(input_batch)
+            if input_batch.dim() == 5:
+                # ifft2c reads the last two axes, which are (W, D) in this layout.
+                raise ValueError(
+                    "_prepare_model_input: a (B, C, H, W, D) k-space volume cannot be converted "
+                    f"to an image-domain model input here (got {tuple(input_batch.shape)}); serve "
+                    "2-D slices or declare model.model_domain: kspace."
+                )
+            refuse_second_inverse(self.config, f"input dtype {input_batch.dtype}")
+            image = ifft2c(input_batch)
+            self._input_converted_to_image = True
             if image.is_complex():
                 if image.dim() == 4:
                     image = torch.view_as_real(image).permute(0, 1, 4, 2, 3).contiguous()
@@ -109,15 +218,12 @@ class KspaceMixin:
                     image = torch.view_as_real(image).permute(0, 3, 1, 2).contiguous()
             return image
 
-        return input_batch
+        raise AssertionError("unreachable: model_domain and is_input_kspace are exhaustive")
 
     def _is_cold_diffusion(self: "BaseTrainingStrategy") -> bool:
         """Check if current model is a k-space cold diffusion model."""
-        return (
-            hasattr(self.config, "model")
-            and hasattr(self.config.model, "model_type")
-            and "kspace_cold_diffusion" in str(self.config.model.model_type).lower()
-        )
+        model = getattr(self.config, "model", None)
+        return model is not None and is_kspace_cold_diffusion(getattr(model, "model_type", None))
 
     def setup_kspace_components(self: "BaseTrainingStrategy") -> None:
         """Initialize K-Space specific components (Mask Generator, Data Consistency).
@@ -202,11 +308,13 @@ class KspaceMixin:
     def _check_acquired_lines(
         self: "BaseTrainingStrategy", kspace: torch.Tensor, batch_data: Any, split: str
     ) -> None:
-        """Check ``data.acquisition.acquired_pe_lines`` against the first ``split`` batch (#2160).
+        """Check ``data.acquisition.acquired_pe_lines`` against every ``split`` batch (#2160).
 
-        ``kspace`` is plane-last and not yet masked. One host read per split; the
-        verdict joins the process's line-axis record, which the snapshot
-        provenance stamps. Arms without a line mask or a declared block skip it.
+        ``kspace`` is plane-last and not yet masked. The first batch of a split takes one
+        host read; its verdict, with the realised R per rung, joins the process's
+        line-axis record, which the snapshot provenance stamps. Later batches are
+        asserted on the device (:meth:`_assert_declared_lines`). Arms without a line mask
+        or a declared block skip it.
         """
         from spectramr.models.diffusion.acquired_line_budget import check_declared_lines
 
@@ -214,18 +322,35 @@ class KspaceMixin:
         gen = getattr(gen, "module", gen)
         process = getattr(gen, "kspace_process", None)
         key = f"{split}_acquired_lines"
-        if not hasattr(process, "acquired_lines") or key in process.line_axis_gate:
+        if not hasattr(process, "acquired_lines"):
             return
-        acquisition = getattr(getattr(self.config, "data", None), "acquisition", None)
+        acquisition = getattr(self.config.data, "acquisition", None)
+        if key in process.line_axis_gate:
+            if acquisition is not None:
+                memo = vars(self).setdefault("_declared_line_counts", {})
+                _assert_declared_lines(memo, process, kspace, batch_data, acquisition.acquired_pe_lines)
+            return
         acquired = process.acquired_lines(kspace)
         if acquisition is None or acquired is None:
             return
         contrasts = read_batch_field(batch_data, "contrast")
         if isinstance(contrasts, str):
             contrasts = [contrasts]
-        process.line_axis_gate[key] = check_declared_lines(
+        verdict = check_declared_lines(
             acquisition.acquired_pe_lines, acquired, list(contrasts) if contrasts else None
         )
+        plane = tuple(kspace.shape[-2:])
+        # Every declared scan, not this batch, bounds the budget: each count is checked.
+        declared = acquisition.acquired_pe_lines
+        counts = verdict["measured"] if declared == "measured" else (
+            list(declared.values()) if isinstance(declared, dict) else [declared]
+        )
+        if hasattr(process, "realised_r_over_acquired"):
+            verdict["rung_realised_r"] = process.realised_r_over_acquired(plane, counts)
+        process.line_axis_gate[key] = verdict
+        if declared != "measured" and hasattr(process, "check_core_budget"):
+            for count in sorted({int(c) for c in counts}):
+                process.check_core_budget(count, plane)
 
     def _gate_validation_line_axis(
         self: "BaseTrainingStrategy", input_batch: torch.Tensor, batch_data: Any = None
@@ -248,6 +373,96 @@ class KspaceMixin:
             check(plane_last, "validation")
         self._check_acquired_lines(plane_last, batch_data, "validation")
 
+    def _batch_is_already_normalized(
+        self: "BaseTrainingStrategy",
+        batch_data: Any,
+        kspace_scale: Any,
+        current_step: int,
+    ) -> bool:
+        """Did the DATA PIPELINE normalize this batch, or only publish a scale?
+
+        This used to be ``kspace_scale is not None``, which conflates two very
+        different batches. ``KSpaceNormalizationTransform`` publishes the scale it
+        divided by; ``M4RawRepetitionDataset`` publishes an *identity*
+        ``kspace_scale = 1.0`` precisely to say "the data leaves the dataset
+        unnormalized" (so the published scale always matches the served tensor).
+        Presence is therefore not evidence, and reading it as evidence skipped
+        ``apply_kspace_normalization`` on exactly the batches that needed it: the
+        model then trained on raw k-space, keeping the ~200x DC-vs-periphery
+        dynamic range that ``enable_log_scaling`` exists to compress, and
+        threading ``scale = 1.0`` downstream as though it were real.
+
+        That is the failure mode ``experiment_11_attention_none`` recorded — its
+        step-6 snapshot shows the batch reaching ``train_step`` at
+        ``abs_max 2406.9 / std 8.67``, while this arm's own transform chain maps
+        the same raw magnitudes to ``2.46 / 0.041``. A ``log1p``-compressed
+        float32 tensor cannot exceed ``ln(FLT_MAX) ~ 88.7`` at all (and only
+        ``~44`` through this module's ``sqrt(R^2 + I^2)``), so that batch was
+        provably never compressed.
+
+        The evidence is read by
+        :func:`~spectramr.data.normalization.loader_state.loader_normalization`,
+        which the base strategy's snapshot emitters share. An identity scale
+        means nothing was divided, and re-running the divide is a no-op rather
+        than a double-application, so falling through is safe.
+
+        **Every** route to ``False`` announces itself, because each one means the
+        declared transform's output is not reaching ``train_step`` and the
+        strategy is silently compensating for the data layer. There are three,
+        and only one of them used to warn:
+
+        * an explicit ``kspace_normalized=False`` — the pipeline answered, and
+          the answer contradicts the declaration;
+        * no ``kspace_scale`` and no marker — the pipeline cannot say;
+        * an identity ``kspace_scale`` and no marker — the pipeline cannot say.
+
+        The first is the loudest signal available and was the *silent* one: it
+        returned before either warning could fire, which is exactly how
+        ``experiment_11_attention_none`` (whose dataset publishes ``False``)
+        reached 30,000 iterations with a mosaic of DC blobs and nothing in the
+        log (CLAUDE.md #3, #4; issues #1211, #1213).
+        """
+        verdict = loader_normalization(batch_data, kspace_scale)
+        if verdict is LoaderNormalization.APPLIED:
+            return True
+        observed, diagnosis = UNNORMALIZED_EVIDENCE[verdict]
+        self._warn_batch_reached_step_unnormalized(
+            current_step, observed=observed, diagnosis=diagnosis
+        )
+        return False
+
+    def _warn_batch_reached_step_unnormalized(
+        self: "BaseTrainingStrategy",
+        current_step: int,
+        *,
+        observed: str,
+        diagnosis: str,
+    ) -> None:
+        """Announce, once per run, that the strategy is normalizing for the data layer.
+
+        Rate-limited to a single emission: silence cost a 30,000-iteration run,
+        and 30,000 warnings would cost the next one. One flag guards all three
+        states, so the loop pays one bool test (CLAUDE.md #9).
+
+        ``observed`` states what the batch actually carried and ``diagnosis`` why
+        that implicates the transform, because the three states point at
+        different wiring faults and a message that merged them would send the
+        reader to the wrong place.
+        """
+        if getattr(self, "_warned_batch_unnormalized", False):
+            return
+        self._warned_batch_unnormalized = True
+        self.logging_service.log_warning(
+            f"[Step {current_step}] batch {observed}, while "
+            f"data.processing.enable_kspace_normalization is true. {diagnosis}. "
+            f"Treating the batch as UNNORMALIZED and normalizing in the "
+            f"strategy — which keeps this run off raw k-space but also MASKS "
+            f"the upstream defect, so do not read a healthy loss as evidence "
+            f"the data layer is wired (issue #1213). Check that the transform "
+            f"chain built for this dataset is the one the dataloader actually "
+            f"uses. Logged once per run."
+        )
+
     def _prepare_validation_data(
         self: "BaseTrainingStrategy",
         batch: Any,
@@ -264,9 +479,34 @@ class KspaceMixin:
         in_channels = (
             self.config.model.in_channels if hasattr(self.config.model, "in_channels") else 2
         )
-        input_batch = TorchIOAdapter.to_batch_format(input_batch, in_channels)
-        target_batch = TorchIOAdapter.to_batch_format(target_batch, in_channels)
+        raw_input, raw_target = input_batch, target_batch
+        input_batch = TorchIOAdapter.to_batch_format(raw_input, in_channels)
+        target_batch = TorchIOAdapter.to_batch_format(raw_target, in_channels)
         self._gate_validation_line_axis(input_batch, batch_data)
+        if any(self.adapter_chains.get(hook) for hook in ("pre_model", "pre_loss_target")):
+            # Training applies the chains (then the complex guard) to the raw batch in
+            # base.train_step, before rep_fusion and the k-space scale below. They run here on
+            # the raw tensors: to_batch_format would mangle a 4-D tensor whose channel count a
+            # chain changes, so only a 5-D result is folded.
+            input_batch = interleave_complex_channels(
+                apply_pre_model(self.adapter_chains, raw_input)
+            )
+            target_batch = interleave_complex_channels(
+                apply_pre_loss_target(self.adapter_chains, raw_target)
+            )
+            if input_batch.dim() == 5:
+                input_batch = TorchIOAdapter.to_batch_format(input_batch, in_channels)
+            if target_batch.dim() == 5:
+                target_batch = TorchIOAdapter.to_batch_format(target_batch, in_channels)
+
+        # Training's verdict and fallback, applied where training applies them: before rep_fusion.
+        published_scale = None
+        if self.config.data.processing.enable_kspace_normalization:
+            published_scale = read_batch_field(batch_data, "kspace_scale")
+            if not self._batch_is_already_normalized(batch_data, published_scale, 0):
+                input_batch, target_batch, published_scale = self.apply_kspace_normalization(
+                    input_batch, target_batch
+                )
 
         # [FIX] Handle 5D tensors from dataloader (B, C, H, W, D) → (B*D, C, H, W)
         if input_batch.dim() == 5:
@@ -279,19 +519,7 @@ class KspaceMixin:
             # [FIX] Apply RepetitionFusion (if generator supports it) BEFORE flattening.
             # During training the 5D path goes through rep_fusion inside the generator.
             # During validation the generator is called with 4D input, so we must fuse here.
-            gen = getattr(self, "generator_model", None)
-            if gen is not None and hasattr(gen, "module"):
-                gen = gen.module
-            rep_fusion = None
-            if gen is not None:
-                rep_fusion = getattr(gen, "rep_fusion", None)
-                if rep_fusion is None:
-                    backbone = getattr(gen, "backbone", None)
-                    # A bridge may hold the untrained pre-#3363 module only so an old
-                    # checkpoint resumes; fuse through it only when the arm declared it.
-                    if backbone is not None and getattr(backbone, "rep_fusion_declared", True):
-                        rep_fusion = getattr(backbone, "rep_fusion", None)
-
+            rep_fusion = declared_rep_fusion(self)
             if rep_fusion is not None and d > 1:
                 # input_batch: (B, C, H, W, D) – D is repetitions / slices
                 # rep_fusion expects (B, C, H, W, Reps) and returns (B, C, H, W)
@@ -316,84 +544,16 @@ class KspaceMixin:
 
         # Channel_adapter auto-rebuilds for any input channel count — no correction needed here.
 
-        if self.config.data.processing.enable_kspace_normalization:
-            # Mapping protocol, not isinstance-dict + hasattr -- a TrainingBatch
-            # fails both legs and its metadata is unreachable by attribute
-            # lookup. Reading the published scale as absent sent this call into
-            # the ``else`` branch below, which divides input AND target a second
-            # time by a freshly recomputed quantile -- precisely what the
-            # branch's own comment forbids ("Do not divide again!").
-            scale_from_batch = read_batch_field(batch_data, "kspace_scale")
-
-            if scale_from_batch is not None:
-                # The published scale is per SUBJECT, but ``input_batch`` may
-                # already be per SLICE: ``train.py._preprocess_validation_tensor``
-                # folds depth into the batch axis before the strategy is called,
-                # so neither 5D branch above can fire and no expansion has
-                # happened. Reconcile against the tensor rather than trusting the
-                # producer's length -- the old ``view(-1, 1, 1, 1)`` adopted it
-                # blindly and a length-2 scale reached a length-36 prediction.
-                scale_factor = align_scale_to_batch(
-                    scale_from_batch,
-                    input_batch.size(0),
-                    field="kspace_scale",
-                    device=input_batch.device,
-                )
-                # Dataloader has ALREADY normalized the tensors. Do not divide again!
-            else:
-                # Physics-compliant normalization: compute scale from input only
-                # to prevent gain jitter in metrics computation.
-                # Scale is derived per-sample from the 99th percentile of input magnitude.
-                #
-                # F8/E28 (2026-05-21 smoke audit): the prior code assumed an
-                # interleaved real-stacked complex layout (``input_batch[:,
-                # 0:1]`` real, ``[:, 1:2]`` imag). For 1-channel data (PINN /
-                # implicit-fields / graph-diffusion family), ``[:, 1:2]``
-                # slices PAST the channel axis and returns shape
-                # ``(B, 0, H, W)`` — the magnitude reshape then has 0 elements
-                # per sample, and ``torch.quantile`` raises
-                # ``input tensor must be non-empty``. 6 experiments crashed
-                # this way (experiment_12_pinn_reconstruction,
-                # experiment_39_pin_inr_mri_implicit_fields,
-                # experiment_42b_graph_diffusion, experiment_46_pinn_inverse_solving,
-                # experiment_60_implicit_neural, experiment_pipeline_b_quantum_nerf).
-                #
-                # Dispatch by channel count:
-                #   1 ch              → |input|
-                #   2 ch (R+iI)       → sqrt(R^2 + I^2)  [original behavior]
-                #   N ch even (multi) → RSS of (R, I) coil pairs
-                #   N ch odd          → channel-RSS (no complex semantics)
-                c = input_batch.shape[1]
-                if c == 1:
-                    input_mag = input_batch.abs().reshape(input_batch.size(0), -1)
-                elif c == 2:
-                    input_mag = torch.sqrt(
-                        input_batch[:, 0:1] ** 2 + input_batch[:, 1:2] ** 2
-                    ).reshape(input_batch.size(0), -1)
-                elif c % 2 == 0:
-                    # Pair as coils, magnitude per coil, then RSS.
-                    re_ = input_batch[:, 0::2]
-                    im_ = input_batch[:, 1::2]
-                    coil_mags = torch.sqrt(re_**2 + im_**2 + 1e-12)
-                    input_mag = torch.sqrt((coil_mags**2).sum(dim=1, keepdim=True)).reshape(
-                        input_batch.size(0), -1
-                    )
-                else:
-                    # Odd channels — multi-contrast or single-coil
-                    # multi-channel. Channel-RSS (no complex semantics).
-                    input_mag = torch.sqrt((input_batch**2).sum(dim=1, keepdim=True)).reshape(
-                        input_batch.size(0), -1
-                    )
-
-                # Final guard: an empty input still flunks quantile. Skip
-                # normalization rather than raise — caller can still train.
-                if input_mag.numel() == 0:
-                    return input_batch, target_batch, scale_factor
-
-                percentile_vals = torch.quantile(input_mag, 0.99, dim=1)
-                scale_factor = percentile_vals.clamp(min=1e-8).view(input_batch.size(0), 1, 1, 1)
-                input_batch = input_batch / scale_factor
-                target_batch = target_batch / scale_factor
+        if published_scale is not None:
+            # The published scale is per SUBJECT, but ``input_batch`` may already be
+            # per SLICE (``train.py._preprocess_validation_tensor`` folds depth first),
+            # so it is reconciled against the tensor, never the producer's length.
+            scale_factor = align_scale_to_batch(
+                published_scale,
+                input_batch.size(0),
+                field="kspace_scale",
+                device=input_batch.device,
+            )
 
         return input_batch, target_batch, scale_factor
 
@@ -548,9 +708,11 @@ class KspaceMixin:
         scale = None
         try:
             if input_batch is not None:
-                input_batch, scale = self.kspace_normalizer.normalize(input_batch, channel_dim=1)
+                input_batch, scale = self.kspace_normalizer.normalize(
+                    input_batch, channel_dim=1, reference="input"
+                )
                 target_batch, _ = self.kspace_normalizer.normalize(
-                    target_batch, scale=scale, channel_dim=1
+                    target_batch, scale=scale, channel_dim=1, reference="target"
                 )
             else:
                 if getattr(self, "logging_service", None) is not None:
@@ -558,7 +720,9 @@ class KspaceMixin:
                         "apply_kspace_normalization: input_batch is None; "
                         "computing scale from target_batch"
                     )
-                target_batch, scale = self.kspace_normalizer.normalize(target_batch, channel_dim=1)
+                target_batch, scale = self.kspace_normalizer.normalize(
+                    target_batch, channel_dim=1, reference="target"
+                )
                 input_batch = None
 
         except Exception as e:
@@ -582,7 +746,7 @@ class KspaceMixin:
         timesteps: torch.Tensor,
         target_shape: tuple[int, ...],
         current_step: int = 0,
-        batch_data: dict | None = None,
+        batch_data: Any = None,
         acquired: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Generate and process acceleration mask for cold diffusion.
@@ -591,9 +755,7 @@ class KspaceMixin:
         rung's R over the lines each sample acquired, as ``q_sample`` does in
         training (#2160).
         """
-        mask = None
-        if batch_data is not None and isinstance(batch_data, dict):
-            mask = pick_present(batch_data.get("mask"), batch_data.get("acceleration_mask"))
+        mask = read_batch_field(batch_data, "mask", "acceleration_mask")
 
         # [FIX] Handle 5D mask from dataloader (B, 1, H, W, D) → (B*D, 1, H, W)
         if mask is not None and mask.dim() == 5:
@@ -647,12 +809,9 @@ class KspaceMixin:
                         self, "logging_service"
                     ) and self.logging_service.logger.isEnabledFor(logging.INFO):
                         self.logging_service.log_info(
-                            "🧊 Cold Diff Sampling [Step %d] | Mask Pattern: %s | Timesteps: [%d - %d] | Eff. Accel: %.2fx",
-                            current_step,
-                            active_pattern,
-                            timesteps.min().item(),
-                            timesteps.max().item(),
-                            calc_accel,
+                            f"🧊 Cold Diff Sampling [Step {current_step}] | Mask Pattern: "
+                            f"{active_pattern} | Timesteps: [{timesteps.min().item()} - "
+                            f"{timesteps.max().item()}] | Eff. Accel: {calc_accel:.2f}x"
                         )
                 except Exception as _exc:
                     logger.debug("Suppressed exception: %s", _exc)

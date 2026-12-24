@@ -1,11 +1,4 @@
-"""Base training configuration schema for shared fields across all training paradigms.
-
-This module contains BaseTrainingConfigSchema which defines fields common to all
-training modes, plus infrastructure-level configurations that are paradigm-agnostic.
-
-Paradigm-specific training configs (TrainingConfigGAN, TrainingConfigDiffusion, etc.)
-inherit from this base class and add paradigm-specific fields and validators.
-"""
+"""The live ``training:`` block schema (``TrainingStrategyConfigSchema``) and its diffusion/latent sub-schemas."""
 
 import logging
 from typing import Annotated, Any, Literal
@@ -15,32 +8,27 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
-    ValidationInfo,
     field_validator,
     model_validator,
 )
 
-from ..acceleration import AccelerationConfigSchema
-from ..augmentation import AugmentationConfigSchema
-from ..base import (
-    ACCEPTED_CONFIG_VERSIONS,
-    CANONICAL_CONFIG_VERSION,
-    LEGACY_CONFIG_VERSIONS,
-    ServicesConfigSchema,
-)
+from spectramr.core.seeding import Determinism
+
 from ..enums import DIFFUSION_PARADIGM_ALIASES, NoiseSchedule
-from ..loss import LossConfigSchema
-from ..objectives import ObjectiveConfigSchema
-from ..renames import fold_renamed_keys, reject_renamed_keys
+from ..renames import reject_renamed_keys
 from ..strictness import CompatSchema, StrategySchema
 from .ambient import AmbientTrainingConfigSchema
 from .bloch_field import BlochFieldConfig, BlochSynthConfig
 from .brenier import BrenierSynthesisConfig
+from .calibrated_qmap import CalibratedQMapConfigSchema
 from .cartoon_texture_safe import CartoonTextureSafeConfig
 from .certified_robustness import CertifiedRobustnessConfig
 from .confluence import ConfluenceConfig
 from .cross_field import CrossFieldConfig, FieldCocycleConfig, FieldFlowConfig
+from .cross_modal import CrossModalConfig
 from .cycle_bloch import CycleBlochConfig
+from .disentangled import DisentangledConfigSchema
+from .disentangled_diffusion import DisentangledDiffusionConfigSchema
 from .disentangled_vae import DisentangledVAEConfig
 from .distillation import DistillationTrainingConfigSchema
 from .doob_bridge import DoobBridgeConfig
@@ -51,13 +39,16 @@ from .field_conditioned_inr import FieldConditionedINRConfig
 from .field_fno import FieldFNOConfig
 from .field_guided_diffusion import FieldGuidedDiffusionConfig
 from .field_wiener import FieldWienerConfig
+from .fine_tune import FineTuneSchema
 from .fisher_rao_geodesic import FisherRaoGeodesicConfig
 from .generative_refiner import GenerativeRefinerConfig
 from .geomamba_ulf import GeoMambaULFTrainingConfigSchema
+from .guided_sr import GuidedSRConfigSchema
 from .hamiltonian_acquisition import HamiltonianAcquisitionConfig
 from .heteroscedastic_ulf import HeteroscedasticULFConfig
 from .koopman_field import KoopmanFieldConfig
 from .kspace_inr import KSpaceINRTrainingConfigSchema
+from .levy_denoising import LevyDenoisingTrainingConfigSchema
 from .lora_modulation import LoRAModulationConfig
 from .low_rank_sparse import LowRankSparseTrainingConfigSchema
 from .mccann_field_path import McCannFieldPathConfig
@@ -72,8 +63,10 @@ from .pipeline import MultiTrainingConfigSchema, StageEnvironmentSchema
 from .quality_matching import QualityMatchingConfig
 from .recoverability_vib import RecoverabilityVIBConfig
 from .scattering_besov import ScatteringBesovConfig
+from .scoring_ladder import ScoringLadderConfigSchema
 from .sparse_frame import SparseFrameConfig
 from .ssdu import SSDUTrainingConfigSchema
+from .ssl_views import ContrastiveTrainingConfigSchema, DinoTrainingConfigSchema
 from .steerable_synthesis import SteerableSynthesisConfig
 from .strategy_knobs_2026_06 import (
     CorticalConformalFMRIReconTrainingConfigSchema,
@@ -109,15 +102,27 @@ from .strategy_knobs_2026_08 import (
     RiemannianBlochDiffusionTrainingConfigSchema,
     SpatiotemporalAdaptiveSFCReconTrainingConfigSchema,
 )
-from .levy_denoising import LevyDenoisingTrainingConfigSchema
 from .tall_sr import TALLSRTrainingConfigSchema
 from .teichmuller import TeichmullerTrainingConfigSchema
 from .ulf_dps import UlfDpsConfig
-from .ulf_map import UlfMapConfig
 from .ulf_lowpass import UlfLowpassConfig
+from .ulf_map import UlfMapConfig
 from .ulf_redegrad_tta import UlfReDegradationTTAConfig
 
 logger = logging.getLogger(__name__)
+
+#: What an undeclared ``training.diffusion.degradation`` means: the k-space mask ladder.
+DEFAULT_COLD_DEGRADATION = "kspace_mask"
+
+
+def resolve_cold_degradation(declared: str | None) -> str:
+    """The cold-diffusion forward process an arm trains and predicts with.
+
+    One owner for the schema default: the field is ``None`` when undeclared, and a
+    dumped config carries that ``None``, so ``dict.get(key, default)`` never sees the
+    default. Each consumer still refuses a process it does not implement.
+    """
+    return DEFAULT_COLD_DEGRADATION if declared is None else declared
 
 
 class DiffusionTrainingConfigSchema(StrategySchema):
@@ -132,12 +137,8 @@ class DiffusionTrainingConfigSchema(StrategySchema):
 
     # Core diffusion parameters.
     #
-    # The bound and the enum below are HARVESTED from `TrainingConfigDiffusion`
-    # (`config/schemas/training/diffusion.py`), the better-designed schema for
-    # this same block that no arm has ever mounted -- its only constructor,
-    # `create_training_config()`, has zero production callers. It was strict
-    # where the class arms actually use was loose, so the strictness sat in
-    # dead code for as long as the dead code did.
+    # The bound and the enum below were harvested from the deleted
+    # `TrainingConfigDiffusion`, which was strict where this class was loose.
     #
     # Both were verified free before landing: across all 725 constructible arms,
     # `noise_schedule` takes only `cosine` (167) and `linear` (33) -- both enum
@@ -249,11 +250,18 @@ class DiffusionTrainingConfigSchema(StrategySchema):
     )
 
     # Numerical stability
-    enable_diffusion_amp: bool | None = Field(default=False, description="Enable AMP for diffusion")
-    enforce_output_range: bool | None = Field(default=True, description="Enforce output range")
+    enforce_output_range: bool | None = Field(
+        default=False,
+        description="Clamp the generator output to [-1, 1] in the image-domain strategies.",
+    )
 
     # Loss weighting
     lambda_mse: float | None = Field(default=1.0, description="MSE loss weight")
+
+    cross_modal: CrossModalConfig | None = Field(
+        default=None,
+        description="Source-modality conditioning read by XDiffusionTrainingStrategy only.",
+    )
 
     @field_validator("degradation_source")
     @classmethod
@@ -292,9 +300,6 @@ class DiffusionTrainingConfigSchema(StrategySchema):
     # registered, reachable, and silently never fires -- the exact three-claim
     # gap the reachability contract is about.
     # pydantic accepts the classmethod at runtime; its protocol types cannot describe one.
-    _fold_renamed = model_validator(mode="before")(
-        classmethod(fold_renamed_keys("training.diffusion"))  # type: ignore[arg-type]
-    )
     _reject_renamed = model_validator(mode="before")(
         classmethod(reject_renamed_keys("training.diffusion"))  # type: ignore[arg-type]
     )
@@ -568,6 +573,9 @@ class PnPTrainingConfigSchema(BaseModel):
         description="Spectral-norm power-iteration steps per forward (Lipschitz control).",
     )
     denoiser_lipschitz_constant: float = Field(default=1.0, gt=0.0)
+    lambda_red: float = Field(
+        default=0.05, ge=0.0, description="Weight of the RED prior term in the PnP objective."
+    )
 
 
 class GANSubConfigSchema(CompatSchema):
@@ -634,13 +642,10 @@ class TrainingStrategyConfigSchema(BaseModel):
     model_config = {
         "extra": "allow",
         "frozen": True,
-        # Four of the paradigm sub-blocks below live in modules that import
-        # `BaseTrainingConfigSchema` / `TrainingConfigDiffusion` from THIS file
-        # (for a different class in the same file), so importing them at the top
-        # cycles. `defer_build` postpones schema construction until the explicit
-        # `model_rebuild()` at the bottom of this module, by which point those
-        # modules can import cleanly. Without it pydantic raises
-        # `PydanticUndefinedAnnotation` at class creation.
+        # Several paradigm sub-blocks below live in modules that import
+        # from THIS file, so importing them at the top cycles. `defer_build`
+        # postpones schema construction until the explicit `model_rebuild()` at
+        # the bottom, by which point those modules import cleanly.
         "defer_build": True,
     }  # strategy-specific fields; immutable (CLAUDE.md #4)
 
@@ -652,6 +657,19 @@ class TrainingStrategyConfigSchema(BaseModel):
     _reject_renamed = model_validator(mode="before")(
         classmethod(reject_renamed_keys("training"))  # type: ignore[arg-type]
     )
+
+    @field_validator("deterministic", mode="before")
+    @classmethod
+    def _coerce_determinism(cls, value: Any) -> Determinism:
+        if isinstance(value, bool):
+            from spectramr.domain.exceptions import ConfigurationError
+
+            new = "warn" if value else '"off" (quoted: a bare off is a YAML boolean)'
+            raise ConfigurationError(
+                f"training.deterministic: {str(value).lower()} is no longer accepted; "
+                f"write {new}. The values are off | warn | strict."
+            )
+        return Determinism.coerce(value)
 
     @model_validator(mode="before")
     @classmethod
@@ -673,7 +691,7 @@ class TrainingStrategyConfigSchema(BaseModel):
         that coerced anything unfamiliar to a default would reintroduce the
         silent fallback this union exists to remove.
 
-        NOTE this does NOT affect inference routing. `strategy_detector` accepts
+        NOTE this does NOT affect inference routing. `DiffusionTrainingStrategy.resolve_inference_family` accepts
         both spellings directly (#991), so normalisation here cannot silently
         re-route an arm -- that coupling was measured and severed first.
         """
@@ -732,9 +750,9 @@ class TrainingStrategyConfigSchema(BaseModel):
     # A closed enum here would reject them at load.
     training_mode: str | None = Field(
         default=None,
-        description="Paradigm key resolved through "
-        "`TrainingStrategyFactory.STRATEGY_CLASS_PATHS`; the alternative to "
-        "naming `strategy_class` outright.",
+        description="DEPRECATED: use `strategy_class`; the paradigm is declared by the "
+        "strategy class (`StrategyCapabilities.paradigm`). Paradigm key resolved "
+        "through `TrainingStrategyFactory.STRATEGY_CLASS_PATHS`.",
     )
     input_domain: str | None = Field(
         default=None,
@@ -774,39 +792,6 @@ class TrainingStrategyConfigSchema(BaseModel):
             )
         return self
 
-    # [REMOVED] Flat training keys (v5.0 strictness)
-    # legacy fields like diffusion_type, timesteps, etc. are now strictly nested
-    # under the appropriate subsection (diffusion, latent, ssl).
-
-    @model_validator(mode="before")
-    @classmethod
-    def reject_flat_keys(cls, data: Any) -> Any:
-        """Reject legacy flat keys and guide user to nested sections."""
-        if not isinstance(data, dict):
-            return data
-
-        legacy_map = {
-            "diffusion_type": "diffusion.type",
-            "timesteps": "diffusion.timesteps",
-            "degradation_type": "diffusion.degradation",
-            "lambda_recon": "losses.reconstruction.lambda_l1",
-            "forward_operator": "physics.forward_model",
-            "trajectory_type": "data.trajectory",
-        }
-
-        errors = []
-        for key, replacement in legacy_map.items():
-            if key in data:
-                errors.append(f"- {key}: Use {replacement} instead")
-
-        if errors:
-            raise ValueError(
-                "Legacy flat keys found in training config (DEPRECATED):\n"
-                + "\n".join(errors)
-                + "\nPlease use nested sections instead (e.g., diffusion.timesteps)."
-            )
-        return data
-
     # Migrated Top-Level Fields
     epochs: int | None = Field(None, description="Number of training epochs")
     max_iterations: int | None = Field(None, description="Maximum total iterations")
@@ -831,7 +816,35 @@ class TrainingStrategyConfigSchema(BaseModel):
             "Raises without weights to grade."
         ),
     )
+    test_pass_only: bool = Field(
+        False,
+        description=(
+            "With `validate_only`: score the held-out test set alone, without the validation "
+            "pass before it. `infer --test-split` and `campaign infer` set it unless "
+            "`--with-validation` is given. Raises without `validate_only`, without a declared "
+            "test set, and on a residual calibration pass."
+        ),
+    )
     device: str | None = Field(None, description="Device (cuda/cpu)")
+    enable_cudnn: bool = Field(
+        True,
+        description=(
+            "If True (default), PyTorch uses cuDNN. False sets "
+            "torch.backends.cudnn.enabled=False (and cudnn.benchmark=False), routing "
+            "convolutions and RNNs to PyTorch's native CUDA kernels: slower and may use "
+            "more memory. Meant for isolating cuDNN-specific faults or nondeterminism."
+        ),
+    )
+    deterministic: Determinism = Field(
+        Determinism.OFF,
+        description=(
+            "off | warn | strict. off (default): the cuDNN autotuner runs (faster, not "
+            "bitwise reproducible). warn: cudnn.deterministic, no autotuner and "
+            "use_deterministic_algorithms(warn_only=True). strict: a non-deterministic op "
+            "raises and CUBLAS_WORKSPACE_CONFIG=:4096:8 is required. Booleans are rejected; "
+            "quote \"off\" in YAML."
+        ),
+    )
     output_dir: str | None = Field(None, description="Output directory")
 
     # Diffusion-curriculum learning knobs (Phase 8 promotion from the
@@ -857,6 +870,21 @@ class TrainingStrategyConfigSchema(BaseModel):
             "the strategy defaults to no curriculum."
         ),
     )
+    # Flat knobs harvested from the retired paradigm schemas; None = the reader's own default.
+    timestep_sampling_strategy: Literal["uniform", "importance", "balanced_high_t"] | None = Field(
+        default=None,
+        description="Training timestep sampler; None reads as 'uniform'.",
+    )
+    sampling_steps: int | None = Field(
+        default=None,
+        ge=1,
+        le=10000,
+        description="Top-level reverse-diffusion stride the config-health check bounds by T.",
+    )
+    field_strength_conditioning: bool | None = Field(
+        default=None,
+        description="tissue_diffusion_pretrain: field-strength conditioning; None reads as True.",
+    )
 
     # ✅ NEW: Paradigm-specific sub-sections (moved from top-level)
     # These are now nested under training to organize strategy-specific parameters
@@ -872,22 +900,14 @@ class TrainingStrategyConfigSchema(BaseModel):
         default=None,
         description="Latent/VAE-specific training parameters (for vae/vqvae training modes)",
     )
-    # WIRED 2026-08-12 (issue #996). These three schemas existed, fully written
-    # and bounded, but were reachable only through `create_training_config()` --
-    # which has zero production callers, so no YAML could ever select them. They
-    # are not dead code; they are the pre-decomposition hierarchy's description
-    # of blocks the live class simply never declared, so an arm writing
-    # `training.flow:` had it absorbed by `extra="allow"` as a raw dict and every
-    # `getattr(cfg.flow, knob, default)` in the strategy resolved to the default.
-    #
-    # Zero arms declare any of the three today, which is exactly why they go
-    # first: wiring them is provably behaviour-neutral (the golden gate stays
-    # byte-identical) while making the paradigms configurable for the first
-    # time. The blocks that ARE declared by arms are wired per-block afterwards,
-    # each with its own delta table, because those DO change behaviour.
+    # Typed mounts: unmounted, `training.flow:` would be absorbed by `extra="allow"` as a raw dict.
     flow: "FlowConfig | None" = Field(
         default=None,
         description="Flow-matching / rectified-flow parameters (training_mode: flow)",
+    )
+    rectified_flow: "RectifiedFlowConfig | None" = Field(
+        default=None,
+        description="Reflow schedule of the rectified_flow strategy (absent: the schema defaults)",
     )
     motion: "MotionConfig | None" = Field(
         default=None,
@@ -911,6 +931,13 @@ class TrainingStrategyConfigSchema(BaseModel):
     multi: MultiTrainingConfigSchema | None = Field(
         default=None,
         description="Multi-stage training (cascaded/stitched models with DAG flow)",
+    )
+    fine_tune: FineTuneSchema | None = Field(
+        default=None,
+        description=(
+            "Fine-tune from model.checkpoint_path; anchor adds the EWC / L2-SP penalty "
+            "toward the parent's weights (base train_step only)."
+        ),
     )
     geomamba_ulf: GeoMambaULFTrainingConfigSchema | None = Field(
         default=None,
@@ -938,13 +965,33 @@ class TrainingStrategyConfigSchema(BaseModel):
         default=None,
         description=(
             "Self-supervised SSDU reconstruction strategy sub-block (Lambda/Theta "
-            "k-space split). Used when training_mode is "
-            "self_supervised_reconstruction."
+            "k-space split). Used by the ssdu strategy."
         ),
     )
     kspace_inr: KSpaceINRTrainingConfigSchema | None = Field(
         default=None,
         description="Per-slice SIREN k-space fit knobs; required by training_mode kspace_inr.",
+    )
+    calibrated_qmap: CalibratedQMapConfigSchema | None = Field(
+        default=None,
+        description="Gain model of CalibratedQMapStrategy (gain_mode, series_gain, "
+        "contrast_dropout, gain_ratio_prior); required by training_mode calibrated_qmap and "
+        "refused under any other strategy.",
+    )
+    disentangled: DisentangledConfigSchema | None = Field(
+        default=None,
+        description="Bloch-render and gradient knobs of DisentangledTrainingStrategy; refused "
+        "under any other strategy, and omitted for the field defaults.",
+    )
+    disentangled_diffusion: DisentangledDiffusionConfigSchema | None = Field(
+        default=None,
+        description="Inline loss weights of DisentangledDiffusionStrategy; refused under any "
+        "other strategy, and omitted for the field defaults.",
+    )
+    guided_sr: GuidedSRConfigSchema | None = Field(
+        default=None,
+        description="Reference sampling and inline loss weights of GuidedSuperResolutionStrategy; "
+        "refused under any other strategy, and omitted for the field defaults.",
     )
     equivariant_imaging: TrainingConfigEquivariantImaging | None = Field(
         default=None,
@@ -1359,6 +1406,13 @@ class TrainingStrategyConfigSchema(BaseModel):
     dtn2s: DTN2STrainingConfigSchema | None = Field(
         default=None, description="DTN2S mask receptive window."
     )
+    scoring_ladder: ScoringLadderConfigSchema | None = Field(
+        default=None,
+        description=(
+            "The cohort mask process an upstream baseline is validated on "
+            "(spectramr_baselines UpstreamProcessStrategy)."
+        ),
+    )
 
     # Specs that already EXISTED but were never mounted -- `BYPASSED_BLOCKS` in
     # tests/unit/config/test_knob_behaviour.py was their inventory. Each was
@@ -1397,6 +1451,18 @@ class TrainingStrategyConfigSchema(BaseModel):
     )
     acq_hypernetwork: "AcqHypernetworkConfig | None" = Field(
         default=None, description="LCAH hypernetwork width, depth and Lipschitz knobs."
+    )
+    paired_synthesis: "PairedSynthesisConfig | None" = Field(
+        default=None, description="PairedSynthesisStrategy (PMPS Stage C) knobs."
+    )
+    hardware_warp_calibration: "HardwareWarpCalibrationConfig | None" = Field(
+        default=None, description="HardwareWarpCalibrationStrategy knobs."
+    )
+    corruption_calibration: "CorruptionCalibrationConfig | None" = Field(
+        default=None, description="CorruptionCalibrationStrategy (PMPS Stage B) knobs."
+    )
+    data_efficiency_harness: "DataEfficiencyHarnessConfig | None" = Field(
+        default=None, description="DataEfficiencyHarnessStrategy (PMPS Stage D) knobs."
     )
     dispersion_bloch_ae: "DispersionBlochAEConfig | None" = Field(
         default=None, description="DL-BAE pool count, fields and loss weights."
@@ -1454,6 +1520,13 @@ class TrainingStrategyConfigSchema(BaseModel):
         default=None,
         description="MRI-SLAM loss weights + trajectory-delta optimizer LR.",
     )
+    dino: DinoTrainingConfigSchema | None = Field(
+        default=None,
+        description="DINO self-distillation knobs (teacher EMA, temperatures, centre, crops).",
+    )
+    contrastive: ContrastiveTrainingConfigSchema | None = Field(
+        default=None, description="SimCLR NT-Xent knobs (temperature, projection width)."
+    )
     mae: MAEPretrainingTrainingConfigSchema | None = Field(
         default=None,
         description="Masked-autoencoder pretraining knobs (mask_ratio/mask_domain).",
@@ -1471,47 +1544,40 @@ class TrainingStrategyConfigSchema(BaseModel):
         description="VF consistency-distillation knobs (beta0/ema_decay/...).",
     )
 
-    # Test-Time Optimization (TTO) — read by TTOTrainingStrategy.
-    # Typed as ``Any`` here to avoid an import cycle: ``tto.py`` already
-    # imports ``BaseTrainingConfigSchema`` from this module.
-    # ``TTOTrainingStrategy.setup()`` coerces the raw dict to a typed
-    # ``TTOConfig`` so attribute access (``config.training.tto.lambda_tv``)
-    # works downstream. Audit-2026-05-14 E19.
-    tto: Any = Field(
+    tto: "TTOConfig | None" = Field(
         default=None,
         description=(
-            "Test-Time Optimization parameters (TV / DC weights, "
-            "translation / rotation bounds, inner-loop LR + num_steps). "
-            "Required when ``training_mode`` is ``tto`` or "
-            "``test_time_optimization``. Coerced to ``TTOConfig`` by "
-            "``TTOTrainingStrategy.setup()``."
+            "Test-Time Optimization parameters (TV / DC weights, translation / "
+            "rotation bounds, inner-loop LR + num_steps). Read by ``TTOTrainingStrategy``; "
+            "omitted means the ``TTOConfig`` defaults."
         ),
     )
 
-    spectra_tta: Any = Field(
+    spectra_tta: "SpectraTTAConfig | None" = Field(
         default=None,
         description=(
             "SPECTRA test-time-adaptation parameters (consistency weight, "
             "inner-loop steps + LR, freeze_backbone). Read by "
-            "``SpectraTestTimeAdaptationStrategy`` at construction; when omitted "
-            "the strategy uses documented defaults. Mirrors the ``tto`` block's "
-            "extra='allow' loading path (plan §D)."
+            "``SpectraTestTimeAdaptationStrategy``; omitted means the "
+            "``SpectraTTAConfig`` defaults."
         ),
     )
 
-    # Operator-ID (Proposal 1) — Lie-algebraic BCH effective-generator
-    # identification. Typed ``Any`` to avoid an import cycle (operator_id.py
-    # imports ``BaseTrainingConfigSchema`` from this module). The strategy
-    # coerces the raw dict to a typed ``OperatorIDConfig`` at setup time, so
-    # ``config.training.operator_id.bch_order`` works downstream. Mirrors the
-    # ``tto`` field convention above.
-    operator_id: Any = Field(
+    operator_id: "OperatorIDConfig | None" = Field(
         default=None,
         description=(
             "Operator-identification parameters (mode_dictionary, bch_order, "
-            "krylov_dim, covariance_rank, mmd_weight, …). Required when "
-            "``training_mode`` is ``operator_id``. Coerced to ``OperatorIDConfig`` "
-            "by ``OperatorIdBCHTrainingStrategy``."
+            "krylov_dim, covariance_rank, mmd_weight, ...). Read by "
+            "``OperatorIdBCHTrainingStrategy``; omitted means the "
+            "``OperatorIDConfig`` defaults."
+        ),
+    )
+
+    meta_learning: "MetaLearningConfig | None" = Field(
+        default=None,
+        description=(
+            "Inner-loop knobs of the meta-learning strategy (inner_lr, "
+            "num_inner_steps, first_order). The only home the strategy reads."
         ),
     )
 
@@ -1535,405 +1601,6 @@ class TrainingStrategyConfigSchema(BaseModel):
     # Note: debug_log_steps and anomaly_check_interval are in logging schema
 
 
-class BaseTrainingConfigSchema(BaseModel):
-    """Base schema with fields common to all training paradigms.
-
-    This schema contains:
-    - Shared infrastructure (metadata, optimization, services, parallelism)
-    - Feature-specific configs (checkpoint, logging, metrics, EMA, etc.)
-    - Core training hyperparameters (epochs, batch_size, etc.)
-
-    Subclasses should override/add paradigm-specific fields and validators.
-
-    Example:
-        >>> from spectramr.config.schemas.training import (
-        ...     BaseTrainingConfigSchema
-        ... )
-        >>> base = BaseTrainingConfigSchema(
-        ...     epochs=100,
-        ...     batch_size=32,
-        ...     learning_rate=0.0002,
-        ... )
-    """
-
-    # The 17 duplicated root blocks (`data`, `model`, `optimization`, `logging`,
-    # `validation`, ...) were deleted 2026-08-02. This class is UNREACHABLE from
-    # `TrainingSettings` -- a recursive annotation walk reaches 268 model classes
-    # and neither it nor any of its 20 subclasses is among them -- so those fields
-    # made `training.gan.data.batch_size` look like legal, meaningful YAML while
-    # nothing could ever read it. Zero corpus arms declared one.
-    #
-    # What actually makes such a key ACCEPTED is unrelated to this class:
-    # `TrainingStrategyConfigSchema` is `extra="allow"` and `GANSubConfigSchema`
-    # is `extra="ignore"`, so the key is swallowed rather than validated. Deleting
-    # these fields does not close that hole; declaring the paradigm blocks
-    # (strategy_knobs_2026_08) is what narrows it.
-    #
-    # Pinned by tests/unit/config/training/test_second_root_is_unreachable.py.
-
-    model_config = {
-        "protected_namespaces": (),
-        # TEMPORARY RELAXATION: Allow extra fields for backward compatibility during v6.0 migration
-        "extra": "ignore",
-        "frozen": True,
-    }
-
-    # === Configuration Metadata ===
-    config_version: str = Field(
-        default=CANONICAL_CONFIG_VERSION,
-        description=(
-            f"Configuration schema version. Declare {CANONICAL_CONFIG_VERSION!r}. "
-            f"Legacy {sorted(LEGACY_CONFIG_VERSIONS)} still load but are folded to "
-            f"{CANONICAL_CONFIG_VERSION!r} at the door and are draining to zero — "
-            "see spectramr.config.schemas.base for the promotion rule."
-        ),
-    )
-
-    # === Core Training Hyperparameters ===
-    epochs: int = Field(
-        default=100,
-        ge=1,
-        description="Number of training epochs",
-    )
-    batch_size: int = Field(
-        default=32,
-        ge=1,
-        description="Batch size for training (canonical source)",
-    )
-    max_iterations: int = Field(
-        default=-1,
-        description="Maximum total iterations across all epochs (-1 = unlimited)",
-    )
-    max_steps_per_epoch: int = Field(
-        default=-1,
-        ge=-1,
-        description="Maximum steps per epoch (-1 = unlimited/all batches)",
-    )
-    max_steps: int | None = Field(
-        default=1,
-        description="Maximum total steps for dry-run or quick testing (-1 = unlimited)",
-    )
-    task: str = Field(
-        default="reconstruction",
-        description="Task type: reconstruction, super_resolution, denoising, etc.",
-    )
-    # [REMOVED] training_mode (deprecated) - use training.strategy_class
-
-    services: ServicesConfigSchema = Field(
-        default_factory=ServicesConfigSchema,
-        description="Infrastructure services (logging, checkpointing, profiling)",
-    )
-
-    augmentation: AugmentationConfigSchema = Field(
-        default_factory=AugmentationConfigSchema,
-        description="Data augmentation configuration",
-    )
-    acceleration: AccelerationConfigSchema = Field(
-        default_factory=AccelerationConfigSchema,
-        description="K-space acceleration and undersampling configuration",
-    )
-
-    objectives: ObjectiveConfigSchema | None = Field(
-        default=None,
-        description="[DEPRECATED] Training objectives and loss configuration. Use 'loss' instead.",
-    )
-    loss: LossConfigSchema = Field(
-        default_factory=LossConfigSchema,
-        description="Loss computation (losses, weights, FID, LPIPS, etc.)",
-    )
-
-    # === Device & Runtime ===
-    device: Any = Field(
-        default="cuda",
-        description="Device to use: cuda, cpu",
-    )
-    seed: int = Field(
-        default=42,
-        ge=0,
-        description="Random seed for reproducibility (numpy, torch, python random).",
-    )
-    deterministic: bool = Field(
-        # Default True preserves the historical behaviour: the train path had
-        # always FORCED full determinism via a hardcoded cudnn override in
-        # main.py (while this knob, then defaulting False, was read by nobody
-        # — pitfall #15). The knob is now the wired SSOT consumed by
-        # ``initialize_accelerator`` and ``set_global_seed``; set False to
-        # opt INTO the cuDNN autotuner for speed at the cost of run-to-run
-        # reproducibility.
-        default=True,
-        description=(
-            "If True (default), set torch.backends.cudnn.deterministic=True, "
-            "cudnn.benchmark=False and torch.use_deterministic_algorithms"
-            "(True, warn_only=True): bit-for-bit reproducible, slightly "
-            "slower. Set False to enable the cuDNN autotuner (benchmark "
-            "mode) for speed on fixed-shape workloads."
-        ),
-    )
-    output_dir: str = Field(
-        default="./training_output",
-        description="Directory for training outputs. Authoritative (#698: artifacts.persistent_root is a no-op).",
-    )
-    output_base_dir: str = Field(
-        default="./gan_training_output",
-        description="[DEPRECATED] Base directory for outputs. Use output_dir instead.",
-    )
-    task_settings: dict[str, Any] = Field(
-        default_factory=dict,
-        description="Task-specific settings",
-    )
-    metrics_output_dir: str | None = Field(
-        default=None,
-        description="Directory for metrics output. Unset means the run derives it from output_dir.",
-    )
-
-    # `resolve_output_dirs` lived here and was deleted with #698. It was a
-    # `model_validator(mode="after")` guarded on `hasattr(self, "artifacts")`,
-    # but `artifacts` is a field of `TrainingSettings`, not of this class, so
-    # the guard was False on every construction and the body never ran. Had it
-    # run it would have raised: it did `self.artifacts.persistent_root` on a
-    # field typed `dict[str, Any] | None`. `output_dir` is authoritative.
-
-    @field_validator("device")
-    @classmethod
-    def validate_device(cls, value: Any) -> Any:
-        """Extract device string from dict for backward compatibility."""
-        if isinstance(value, dict):
-            return value.get("device_type", "cuda")
-        return value
-
-
-    @model_validator(mode="before")
-    @classmethod
-    def reject_deprecated_fields(cls, data: Any, info: ValidationInfo) -> Any:
-        """Reject deprecated configuration fields with clear error messages.
-
-        DEPRECATED FIELDS (REMOVED IN v5.0):
-        - training_mode: Use training.strategy_class instead
-        - num_epochs: Use epochs instead
-        - lambda_l1: Use objectives.reconstruction.lambda_l1 instead
-        - lambda_l2: Use objectives.reconstruction.lambda_l2 instead
-        - lambda_adv: Use objectives.gan.lambda_adv instead
-
-        This validator ensures v5.0-strict configuration with no backward compatibility.
-
-        Args:
-            data: Raw configuration dictionary
-            info: Validation context
-
-        Returns:
-            Cleaned data without deprecated fields
-
-        Raises:
-            ValueError: If deprecated fields found
-        """
-        if not isinstance(data, dict):
-            return data
-
-        deprecated_fields = {
-            "training_mode": (
-                "training_mode field is deprecated. "
-                "Use training.strategy_class instead.\n"
-                "Example: training:\n  strategy_class: 'spectramr.infrastructure.training.strategies.gan.GANTrainingStrategy'"
-            ),
-            "num_epochs": ("num_epochs field is deprecated. Use epochs instead."),
-            "lambda_l1": (
-                "lambda_l1 field is deprecated. Use objectives.reconstruction.lambda_l1 instead."
-            ),
-            "lambda_l2": (
-                "lambda_l2 field is deprecated. Use objectives.reconstruction.lambda_l2 instead."
-            ),
-            "lambda_adv": (
-                "lambda_adv field is deprecated. Use objectives.gan.lambda_adv instead."
-            ),
-            "lambda_perc": (
-                "lambda_perc field is deprecated. "
-                "Use objectives.reconstruction.lambda_perceptual instead."
-            ),
-            "validation_check_interval": (
-                "validation_check_interval field is deprecated. "
-                "Use early_stopping.check_every_n_epochs instead."
-            ),
-        }
-
-        found_deprecated = []
-        for field, message in deprecated_fields.items():
-            if field in data:
-                found_deprecated.append((field, message))
-
-        if found_deprecated:
-            warning_msg = "DEPRECATED CONFIGURATION FIELDS FOUND:\n\n"
-            for field, message in found_deprecated:
-                warning_msg += f"⚠️ {field}:\n   {message}\n\n"
-            warning_msg += "Please update your configuration to use the new field names.\n"
-            warning_msg += "See docs/CONFIG_MIGRATION_V3_TO_V5_GUIDE.md for migration instructions."
-            raise ValueError(warning_msg)
-
-        return data
-
-    @field_validator("config_version", mode="after")
-    @classmethod
-    def validate_config_version(cls, value: str) -> str:
-        """Accept only documented schema versions; reject older / unknown.
-
-        ``CANONICAL_CONFIG_VERSION`` is what a config should declare; the legacy
-        6.x spellings are accepted only because ``config/settings.py`` folds them
-        before binding. Earlier versions (v5.x and below) are not loadable — and
-        not merely because of this gate: lifting it still fails every 5.0 file on
-        retired keys.
-
-        The accepted set is ``ACCEPTED_CONFIG_VERSIONS`` — imported, never
-        restated, so this gate cannot drift from the two in ``config/settings.py``.
-        """
-        if value not in ACCEPTED_CONFIG_VERSIONS:
-            raise ValueError(
-                f"Unsupported config_version {value!r}. "
-                f"Declare {CANONICAL_CONFIG_VERSION!r} "
-                f"(legacy, still folded: {sorted(LEGACY_CONFIG_VERSIONS)}). "
-                f"Earlier schemas (v5.x and below) are not loadable; migrate with "
-                f"scripts/migrations/migrate_config_version_to_v1.py."
-            )
-        return value
-
-    @model_validator(mode="after")
-    def validate_critical_infrastructure_fields(self) -> "BaseTrainingConfigSchema":
-        """Enforce critical infrastructure fields that must be present.
-
-        CRITICAL FIELDS REQUIREMENT (Architectural Mandate):
-        ===================================================
-
-        The following fields are MANDATORY and must be present in all training configs.
-        These fields enable the complete training infrastructure:
-
-        1. logging: Experiment tracking, logging levels, console/file output
-        2. loss_logging: CSV logging of training losses for analysis
-        3. metrics: Metric computation and best model tracking
-        4. early_stopping: Early stopping to prevent overfitting
-        5. ema: Exponential Moving Average for model smoothing
-        6. validation: Validation dataset and evaluation configuration
-
-        CRITICAL ARCHITECTURAL PRINCIPLE:
-        - These fields are NOT OPTIONAL - they define the training infrastructure
-        - Every training config MUST explicitly include these sections
-        - This enforces observability, monitoring, and stability across all experiments
-        - Default values are provided by schemas, but fields must be present
-
-        This validator logs when configs properly include all infrastructure fields,
-        ensuring transparent and fully-monitored training workflows.
-        """
-        critical_fields = {
-            "logging": "Experiment tracking and logging configuration",
-            "loss_logging": "CSV loss logging for loss history and analysis",
-            "metrics": "Metric computation and best model tracking",
-            "early_stopping": "Early stopping to prevent overfitting",
-            "ema": "Exponential Moving Average for model smoothing",
-            "validation": "Validation dataset and evaluation",
-            "checkpoint": "Checkpoint saving and loading configuration",
-            "services": "Infrastructure services configuration",
-        }
-
-        # Only fields this class still DECLARES can be checked. Phase 13 deleted
-        # 17 duplicated blocks from this schema (they are owned by
-        # `TrainingSettings`) but left this list naming seven of them. The class
-        # is `extra="ignore"`, so a caller supplying `logging={}` had it dropped
-        # before this ran and `hasattr` was False no matter what the input said:
-        # the validator rejected EVERY input, including the tests written to
-        # drive it. Intersecting with `model_fields` restores it to the thing it
-        # can actually enforce, and makes it self-maintaining if more blocks move.
-        declared = set(type(self).model_fields)
-        missing = [
-            field_name
-            for field_name in critical_fields
-            if field_name in declared and not hasattr(self, field_name)
-        ]
-
-        if missing:
-            raise ValueError(
-                f"CRITICAL INFRASTRUCTURE FIELDS MISSING: {missing}\n\n"
-                f"All training configs MUST include these infrastructure fields:\n"
-                f"{chr(10).join(f'  - {k}: {v}' for k, v in critical_fields.items())}\n\n"
-                f"These fields enable comprehensive training monitoring, logging, metrics tracking, "
-                f"and stability mechanisms. Please add them to your config."
-            )
-
-        return self
-
-    @model_validator(mode="after")
-    def validate_shape_contracts(self) -> "BaseTrainingConfigSchema":
-        """Validate shape consistency between Data and Model configurations.
-
-        Enforces geometric contracts:
-        1. Spatial Dimensions: data.patch_size[2]==1 => model.spatial_dims=2
-        2. Channel Consistency: Warn if model.in_channels != data.target_channels (heuristic)
-        """
-        if not hasattr(self, "data") or not hasattr(self, "model"):
-            return self
-
-        # 1. Spatial Dimension Validation
-        # `data.patch_size` folded to `data.sampling.patch_size`. The guard above
-        # checks the BLOCK exists, never the leaf, so after the fold this line
-        # raised AttributeError and every construction of a schema reaching it
-        # died -- including every `TrainingConfigMetaLearning(...)`.
-        # Read directly rather than behind a `hasattr(self.data, "sampling")`:
-        # a subclass without it should fail loudly, not skip the contract check.
-        patch = self.data.sampling.patch_size
-        patch_d = patch[2] if len(patch) >= 3 else 1
-        model_dims = self.model.spatial_dims
-
-        if patch_d == 1 and model_dims == 3:
-            raise ValueError(
-                "DIMENSION MISMATCH: data.patch_size indicates 2D data (depth=1), "
-                "but model.spatial_dims is set to 3.\n"
-                "Fix: Set model.spatial_dims=2 OR increase patch_size depth."
-            )
-        elif patch_d > 1 and model_dims == 2:
-            raise ValueError(
-                f"DIMENSION MISMATCH: data.patch_size indicates 3D data (depth={patch_d}), "
-                f"but model.spatial_dims is set to 2.\n"
-                f"Fix: Set model.spatial_dims=3 OR set patch_size depth to 1."
-            )
-
-        # 2. Channel Hint (Soft validation)
-        # Note: Input channels are complex (depends on domain), so we only warn on obvious mismatches
-        # e.g. if dataset is 'image' (1 ch) but model expects 2 ch
-        dataset_type = self.data.dataset_type
-        if dataset_type == "image" and self.model.in_channels == 2:
-            # This might be intended (real/imag split) but is suspicious for image domain
-            pass
-
-        return self
-
-    # === Experimental Features ===
-    # (To be added as needed; kept minimal here)
-    enable_mixed_precision: bool = Field(
-        default=False,
-        description="Enable automatic mixed precision (AMP) training",
-    )
-
-    # === Runtime Capabilities (Auto-detected) ===
-    has_timm: bool = Field(default=False, exclude=True)
-    has_torchvision: bool = Field(default=False, exclude=True)
-    has_nibabel: bool = Field(default=False, exclude=True)
-    has_lpips: bool = Field(default=False, exclude=True)
-    has_safetensors: bool = Field(default=False, exclude=True)
-    train_transforms: Any = Field(
-        default=None, exclude=False, description="Runtime training transforms override"
-    )
-    val_transforms: Any = Field(
-        default=None,
-        exclude=False,
-        description="Runtime validation transforms override",
-    )
-
-    @classmethod
-    def from_yaml(cls, path: str) -> "BaseTrainingConfigSchema":
-        """Load configuration from a YAML file."""
-        import yaml
-
-        with open(path) as f:
-            data = yaml.safe_load(f)
-        return cls.model_validate(data)
-
-
 # ---------------------------------------------------------------------------
 # Deferred sub-block references (see `defer_build` on TrainingStrategyConfigSchema).
 #
@@ -1954,11 +1621,22 @@ from .dispersion_bloch_ae import DispersionBlochAEConfig  # noqa: E402
 from .equivariance_conformal import EquivarianceConformalConfig  # noqa: E402
 from .federated import FederatedConfig  # noqa: E402
 from .flow import FlowConfig  # noqa: E402
+from .hardware_warp import HardwareWarpCalibrationConfig  # noqa: E402
+from .meta_learning import MetaLearningConfig  # noqa: E402
 from .motion import MotionConfig  # noqa: E402
 from .null_space_erasure import NullSpaceErasureConfig  # noqa: E402
+from .operator_id import OperatorIDConfig  # noqa: E402
 from .phase_steganography import PhaseSteganographyConfig  # noqa: E402
 from .phys_residual_conformal import PhysResidualConformalConfig  # noqa: E402
+from .pmps_blocks import (  # noqa: E402
+    CorruptionCalibrationConfig,
+    DataEfficiencyHarnessConfig,
+    PairedSynthesisConfig,
+)
+from .rectified_flow import RectifiedFlowConfig  # noqa: E402
 from .se3_navigator import SE3NavigatorConfig  # noqa: E402
+from .spectra_tta import SpectraTTAConfig  # noqa: E402
+from .tto import TTOConfig  # noqa: E402
 from .vf_advanced import IBVFConfig, TwinDPSConfig  # noqa: E402
 
 TrainingStrategyConfigSchema.model_rebuild()
@@ -1969,4 +1647,7 @@ StageEnvironmentSchema.model_rebuild(
     _types_namespace={"TrainingStrategyConfigSchema": TrainingStrategyConfigSchema}
 )
 
-__all__ = ["BaseTrainingConfigSchema"]
+__all__ = [
+    "DEFAULT_COLD_DEGRADATION",
+    "resolve_cold_degradation",
+]

@@ -24,6 +24,7 @@ regulariser's contribution (#17). The multi-source TUPLE is supplied by the data
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
@@ -100,12 +101,21 @@ def compute_confluence_losses(
 class ConfluenceStrategy(ReconstructionTrainingStrategy):
     """Multi-source Fréchet-mean consensus cross-field synthesis (B-1.1)."""
 
+    reads_raw_batch_target = True
+
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities,
+        paradigm="confluence",
+        workflows=None,
+        emitted_metrics=frozenset({"val_intersource_std"}),
+    )
+
     #: Loss ownership (mrixfields review 2026-09-03): folds the builder's other declared entries (calls the fold or the parent path).
     inline_losses: ClassVar[frozenset[str] | None] = frozenset({"l1"})
     folds_image_losses: ClassVar[bool | None] = True
 
     def _setup_strategy_specific_components(self) -> None:
-        self._verify_strategy_config(expected_modes=("confluence", "reconstruction"))
+        self._verify_strategy_config()
         if getattr(self, "logging_service", None):
             self._log_config_features(self.logging_service)
         cfg = getattr(self.config.training, "confluence", None)
@@ -174,7 +184,11 @@ class ConfluenceStrategy(ReconstructionTrainingStrategy):
             bc["field_strength_target"] = field_strength_target
         if contrast_id is not None:
             bc["contrast_id"] = contrast_id
-        return super().validation_step(input_batch, target_batch, batch_context=bc, **kwargs)
+        self._last_intersource_std = None
+        metrics = super().validation_step(input_batch, target_batch, batch_context=bc, **kwargs)
+        if self._last_intersource_std is not None:
+            metrics["val_intersource_std"] = self._last_intersource_std  # the collapse witness
+        return metrics
 
     def _validation_forward(
         self, input_batch: Any, batch_context: dict[str, Any], **kwargs: Any

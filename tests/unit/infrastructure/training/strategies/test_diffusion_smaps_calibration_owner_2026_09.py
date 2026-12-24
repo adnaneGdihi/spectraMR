@@ -20,10 +20,10 @@ import pytest
 
 from spectramr.infrastructure.inference import cold_diffusion_inference_strategy
 from spectramr.infrastructure.physics import coil_sensitivity
-from spectramr.infrastructure.training.strategies import diffusion
+from spectramr.infrastructure.training.strategies.diffusion import coil_maps
 
 #: Every module that resolves runtime coil maps for the cold-diffusion family.
-CONSUMERS = (diffusion, cold_diffusion_inference_strategy)
+CONSUMERS = (coil_maps, cold_diffusion_inference_strategy)
 
 #: A local RSS divide over the coil axis -- the first half of the retired order.
 _LOCAL_RSS_NORMALISE = re.compile(
@@ -35,7 +35,11 @@ _LOCAL_MAP_INTERPOLATE = re.compile(r"interpolate\(\s*smaps\.(real|imag)", re.MU
 
 
 #: Shared entry points that reach the owner themselves; a consumer may call one of these.
-_OWNER_ROUTES = ("estimate_smaps_calibrated", "estimate_smaps_from_measurement")
+_OWNER_ROUTES = (
+    "estimate_smaps_calibrated",
+    "estimate_smaps_from_measurement",
+    "estimate_conditioning_smaps",
+)
 
 
 @pytest.mark.parametrize("module", CONSUMERS, ids=lambda m: m.__name__.rsplit(".", 1)[-1])
@@ -84,13 +88,18 @@ def test_the_planted_patterns_match_the_retired_code() -> None:
 def test_owner_is_exported_and_shared() -> None:
     """Both consumers bind the shared objects, not same-named local helpers.
 
-    Predict reaches the owner through ``estimate_smaps_from_measurement`` (#2831), which
-    validation's measured-map scoring shares; that route must itself call the owner.
+    Training, validation and predict reach the owner through ``estimate_conditioning_smaps``,
+    which restricts the measurement to the guaranteed core and then calls
+    ``estimate_smaps_from_measurement`` (#2831); that route must itself call the owner.
     """
+    from spectramr.infrastructure.physics import calibration_core
+
     assert "estimate_smaps_calibrated" in coil_sensitivity.__all__
-    assert diffusion.estimate_smaps_calibrated is coil_sensitivity.estimate_smaps_calibrated
+    assert coil_maps.estimate_smaps_calibrated is coil_sensitivity.estimate_smaps_calibrated
+    for consumer in (coil_maps, cold_diffusion_inference_strategy):
+        assert consumer.estimate_conditioning_smaps is calibration_core.estimate_conditioning_smaps
     assert (
-        cold_diffusion_inference_strategy.estimate_smaps_from_measurement
+        calibration_core.estimate_smaps_from_measurement
         is coil_sensitivity.estimate_smaps_from_measurement
     )
     route = inspect.getsource(coil_sensitivity.estimate_smaps_from_measurement)

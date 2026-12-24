@@ -20,6 +20,8 @@ def mock_dist():
     with mock.patch("spectramr.infrastructure.distributed.distributed_training.dist") as m:
         m.is_available.return_value = True
         m.is_initialized.return_value = True
+        m.get_rank.return_value = 0
+        m.get_world_size.return_value = 8
         yield m
 
 
@@ -79,6 +81,7 @@ def test_synchronize_across_ranks_dist(mock_dist):
         tensor.data = torch.tensor([10.0])
 
     mock_dist.all_reduce = mock_all_reduce
+    mock_dist.get_world_size.return_value = 1  # the mean divides the reduced sum by it
 
     val = synchronize_across_ranks(5.0, op="mean")
     assert val == 10.0
@@ -183,9 +186,7 @@ def test_distributed_loss_audit_invalid_loss():
         return torch.tensor(float("inf"), requires_grad=True)
 
     audit = DistributedLossAudit(bad_loss)
-    result = audit.audit_loss_computation(
-        {}, torch.randn(1), torch.randn(1), backward=True
-    )
+    result = audit.audit_loss_computation({}, torch.randn(1), torch.randn(1), backward=True)
 
     assert not result.loss_valid
     assert "not finite" in result.error_message
@@ -221,8 +222,34 @@ def test_wrap_model_distributed_with_dist(mock_ddp, mock_dist):
 
 def test_get_local_rank_reads_local_rank_env(monkeypatch):
     """LOCAL_RANK env (torchrun/launcher) is the authoritative local index."""
+    monkeypatch.setattr("torch.distributed.is_initialized", lambda: False)
     monkeypatch.setenv("LOCAL_RANK", "2")
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
+    monkeypatch.setenv("WORLD_SIZE", "4")
     assert RankUtility.get_local_rank() == 2
+
+
+def test_get_local_rank_reads_slurm_localid_when_torchrun_set_nothing(monkeypatch, mock_dist):
+    """A hand-rolled srun sets SLURM_LOCALID, not LOCAL_RANK; the one topology rule honours it."""
+    monkeypatch.delenv("LOCAL_RANK", raising=False)
+    monkeypatch.setenv("SLURM_LOCALID", "3")
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
+    monkeypatch.setenv("WORLD_SIZE", "8")
+    mock_dist.get_rank.return_value = 7
+    mock_dist.get_world_size.return_value = 8
+    assert RankUtility.get_local_rank() == 3
+
+
+def test_get_local_rank_outside_its_node_raises(monkeypatch):
+    """A local rank beyond the ranks on the node is an inconsistent launch, not a device index."""
+    from spectramr.core.topology import TopologyResolutionError
+
+    monkeypatch.setattr("torch.distributed.is_initialized", lambda: False)
+    monkeypatch.setenv("LOCAL_RANK", "5")
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
+    monkeypatch.setenv("WORLD_SIZE", "4")
+    with pytest.raises(TopologyResolutionError):
+        RankUtility.get_local_rank()
 
 
 def test_get_local_rank_falls_back_to_modulo_device_count(monkeypatch, mock_dist):
@@ -231,7 +258,9 @@ def test_get_local_rank_falls_back_to_modulo_device_count(monkeypatch, mock_dist
     Regression: DDP used the GLOBAL rank as the CUDA device index, which on a
     multi-node run exceeds the per-node GPU count (invalid index).
     """
-    monkeypatch.delenv("LOCAL_RANK", raising=False)
+    # A SLURM task exports SLURM_LOCALID, which outranks the modulo fallback.
+    for var in ("LOCAL_RANK", "SLURM_LOCALID", "LOCAL_WORLD_SIZE", "SLURM_NTASKS_PER_NODE"):
+        monkeypatch.delenv(var, raising=False)
     mock_dist.get_rank.return_value = 5  # global rank on node 1 (4 GPUs/node)
     with mock.patch(
         "spectramr.infrastructure.distributed.distributed_training.torch.cuda"
@@ -253,9 +282,7 @@ def test_wrap_model_uses_local_rank_for_device_ids(mock_ddp, mock_dist, monkeypa
 def test_broadcast_object_noop_single_process():
     """Outside a process group, broadcast_object returns the object unchanged
     (so the single-process training path is unaffected)."""
-    with mock.patch(
-        "spectramr.infrastructure.distributed.distributed_training.dist"
-    ) as m:
+    with mock.patch("spectramr.infrastructure.distributed.distributed_training.dist") as m:
         m.is_available.return_value = False
         m.is_initialized.return_value = False
         obj = {"overrides": {"l1": 0.5}, "checkpoint": True}

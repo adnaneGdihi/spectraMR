@@ -81,13 +81,14 @@ class DIContainer:
     """
 
     def __init__(self) -> None:
-        """__init__."""
         self._registrations: dict[Any, Any] = {}
         self._singletons: dict[Any, Any] = {}
         # [FORENSIC FIX] Use thread-local storage for resolution stack
         # Prevents false circular dependency errors in concurrent environments
         self._local = threading.local()
         self._lock = threading.RLock()
+        #: The run (an ``ExecutionLedger``) the current registrations were built for.
+        self.run: object | None = None
 
     @property
     def _resolving(self) -> set[Any]:
@@ -318,8 +319,34 @@ class DIContainer:
             self._singletons.clear()
 
     def shutdown(self) -> None:
-        """Shutdown container."""
-        self.clear()
+        """Close every live service once (``close`` else ``shutdown``), then clear.
+
+        Only instances already built are closed: a provider or a class registration
+        that was never resolved holds nothing open and is not constructed here.
+        """
+        with self._lock:
+            live = list(self._singletons.values())
+            live += [
+                reg["impl"]
+                for reg in self._registrations.values()
+                if reg["impl"] is not None and not isinstance(reg["impl"], type)
+            ]
+            seen: set[int] = set()
+            for service in live:
+                if id(service) in seen:
+                    continue
+                seen.add(id(service))
+                close = getattr(service, "close", None)
+                if not callable(close):
+                    close = getattr(service, "shutdown", None)
+                if not callable(close):
+                    continue
+                try:
+                    close()
+                except Exception:
+                    logger.exception("DIContainer shutdown: closing %r failed", service)
+            self.clear()
+            self.run = None
         logger.info("DIContainer shutdown")
 
 

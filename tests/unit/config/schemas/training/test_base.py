@@ -19,13 +19,14 @@ Behavioural coverage of the resolved weight lives in
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from spectramr.config.schemas.training.base import (
-    BaseTrainingConfigSchema,
     LatentTrainingConfigSchema,
     TrainingStrategyConfigSchema,
 )
 from spectramr.config.settings import TrainingSettings
+from spectramr.domain.exceptions import ConfigurationError
 
 REPO = Path(__file__).resolve().parents[5]
 
@@ -136,100 +137,7 @@ class TestKLAnnealAliases:
             cfg.kl_beta_end = 0.5
 
 
-class TestCriticalInfrastructureValidatorIsSatisfiable:
-    """``BaseTrainingConfigSchema.validate_critical_infrastructure_fields``.
-
-    Phase 13 deleted 17 duplicated blocks from this schema while leaving the
-    validator's ``critical_fields`` list naming seven of them. The class is
-    ``extra="ignore"``, so a caller supplying ``logging={}`` had it dropped
-    before the validator ran and ``hasattr`` was False regardless of the input:
-    **every** construction raised, including the three tests written to drive
-    the version gate through this class.
-
-    The tell was that those tests failed identically on 1.0, 6.0 and 6.1 — a
-    failure that does not vary with the thing under test is not about that
-    thing. Pinned here because a validator nothing can satisfy reads as a
-    strict gate while enforcing nothing, and the next block that moves out of
-    this schema would silently re-break it.
-    """
-
-    def test_the_schema_constructs_at_all(self):
-        from spectramr.config.schemas.training.base import BaseTrainingConfigSchema
-
-        assert BaseTrainingConfigSchema().config_version
-
-    def test_the_validator_only_demands_fields_the_class_declares(self):
-        from spectramr.config.schemas.training.base import BaseTrainingConfigSchema
-
-        demanded = {
-            "logging",
-            "loss_logging",
-            "metrics",
-            "early_stopping",
-            "ema",
-            "validation",
-            "checkpoint",
-            "services",
-        }
-        declared = set(BaseTrainingConfigSchema.model_fields)
-        assert demanded - declared, (
-            "control: if this schema declared all of them the intersection would "
-            "be a no-op and this test would prove nothing"
-        )
-        assert BaseTrainingConfigSchema() is not None
-
-    def test_a_declared_infrastructure_field_is_still_enforced(self):
-        """The check must stay real for what remains -- ``services`` is declared,
-        so the validator is narrowed, not neutered."""
-        from spectramr.config.schemas.training.base import BaseTrainingConfigSchema
-
-        assert "services" in BaseTrainingConfigSchema.model_fields
-        assert hasattr(BaseTrainingConfigSchema(), "services")
-
-
-# ── `resolve_output_dirs` was deleted (issue #698) ───────────────────────────
-#
-# It was a `model_validator(mode="after")` on this class opening with
-# `if not hasattr(self, "artifacts") ...: return self`. `artifacts` is a field
-# of `TrainingSettings`, NOT of this schema, so the guard was False on every
-# construction and the body never ran once. Had it run it would have raised:
-# it did `self.artifacts.persistent_root` on a field typed `dict | None`.
-#
-# This is the hasattr-guard-outlives-its-field shape that silently disabled
-# `rule_spatial_rank` and the SFC conditioning wrapper on PR #644. A defensive
-# `hasattr` around a DECLARED field is never harmless: when the field moves (or
-# was never there) the guard turns the body off instead of raising.
-#
-# So the pin is the BEHAVIOUR the deletion preserved -- `output_dir` is
-# authoritative and untouched -- not merely the absence of the method.
-
-
 class TestOutputDirIsAuthoritative:
-    def test_the_dead_resolver_is_gone(self) -> None:
-        assert not hasattr(BaseTrainingConfigSchema, "resolve_output_dirs")
-
-    def test_the_guard_it_depended_on_could_never_have_been_true(self) -> None:
-        """Anti-vacuity for the deletion: proves the body was unreachable.
-
-        If `artifacts` ever becomes a real field here, this fails and the
-        deletion must be revisited rather than silently staying correct.
-        """
-        assert "artifacts" not in BaseTrainingConfigSchema.model_fields
-
-    def test_declared_output_dir_survives_construction(self) -> None:
-        """The property the deleted validator would have BROKEN if it ran.
-
-        It did an unconditional `object.__setattr__(self, "output_dir", ...)`,
-        so a run's declared output path would have been overwritten by
-        `<persistent_root>/<name>` for every construction.
-        """
-        cfg = BaseTrainingConfigSchema(output_dir="/declared/by/yaml")
-        assert cfg.output_dir == "/declared/by/yaml"
-
-    def test_metrics_output_dir_is_not_auto_derived(self) -> None:
-        """Unset stays unset; the run derives it downstream from output_dir."""
-        assert BaseTrainingConfigSchema().metrics_output_dir is None
-
     def test_a_real_arm_keeps_the_output_dir_its_yaml_declares(self) -> None:
         """Resolved through the real loader, not a hand-built stand-in.
 
@@ -276,68 +184,6 @@ class TestDiffusionBetaFieldsAreDeclared:
 
         assert config.beta_start == 1.0e-6
         assert config.beta_end == 0.01
-
-    def test_defaults_match_the_schema_that_always_carried_them(self) -> None:
-        """A second set of defaults is a second resolver -- pin them equal."""
-        from spectramr.config.schemas.training.base import DiffusionTrainingConfigSchema
-        from spectramr.config.schemas.training.diffusion import TrainingConfigDiffusion
-
-        for field in ("beta_start", "beta_end"):
-            assert (
-                DiffusionTrainingConfigSchema.model_fields[field].default
-                == TrainingConfigDiffusion.model_fields[field].default
-            ), field
-
-
-class TestShapeContractReadsTheCanonicalPatchSize:
-    """`validate_shape_contracts` read `data.patch_size` after the fold moved it.
-
-    The validator's own guard checks that the ``data`` and ``model`` BLOCKS
-    exist, never that the leaf does -- so once `data.patch_size` folded to
-    `data.sampling.patch_size` the read raised `AttributeError`, and every
-    construction reaching this validator died.
-
-    ``TrainingConfigMetaLearning`` is the ONLY schema in the tree declaring both
-    blocks, so it is the only class this contract has ever fired on -- which is
-    why two meta-learning tests were the entire failure signal.
-
-    Note only ONE of the validator's two branches is reachable there:
-    ``MetaLearningModelConfig.spatial_dims`` is a read-only property hardcoded to
-    2 ("Meta-learning typically 2D"), and the class is ``extra="ignore"``, so
-    passing ``spatial_dims=3`` is silently swallowed. The 2D-data/3D-model branch
-    therefore cannot fire on the only subject the validator has.
-    """
-
-    def test_a_3d_patch_against_the_2d_model_still_raises_the_contract_error(self):
-        """The contract must actually FIRE, not merely stop crashing.
-
-        A port that silently skipped the check would turn the red tests green
-        while removing the guard -- the failure mode this pin exists for.
-        """
-        import pytest
-
-        from spectramr.config.schemas.training.meta_learning import (
-            MetaLearningModelConfig,
-            TrainingConfigMetaLearning,
-        )
-
-        with pytest.raises(ValueError, match="DIMENSION MISMATCH"):
-            TrainingConfigMetaLearning(
-                data={"patch_size": (64, 64, 32)},
-                model=MetaLearningModelConfig(),
-            )
-
-    def test_a_consistent_2d_pair_constructs_and_reads_the_canonical_leaf(self):
-        from spectramr.config.schemas.training.meta_learning import (
-            MetaLearningModelConfig,
-            TrainingConfigMetaLearning,
-        )
-
-        cfg = TrainingConfigMetaLearning(
-            data={"patch_size": (64, 64, 1)},
-            model=MetaLearningModelConfig(),
-        )
-        assert cfg.data.sampling.patch_size == (64, 64, 1)
 
 
 class TestUniversalTrainingKeysAreDeclared:
@@ -489,3 +335,60 @@ def test_validate_only_is_a_declared_bool_not_an_allowed_extra() -> None:
     assert TrainingStrategyConfigSchema(validate_only=True).validate_only is True
     with pytest.raises(ValueError):
         TrainingStrategyConfigSchema(validate_only="sometimes")
+
+
+class TestOutputRangeClampIsOptIn:
+    def test_the_clamp_is_off_unless_declared(self) -> None:
+        from spectramr.config.schemas.training.base import DiffusionTrainingConfigSchema
+
+        assert DiffusionTrainingConfigSchema.model_fields["enforce_output_range"].default is False
+
+
+class TestCudnnEnabledIsDeclared:
+    """`training.enable_cudnn` is a typed field on the live `training` mount."""
+
+    def test_default_is_true(self) -> None:
+        assert TrainingStrategyConfigSchema().enable_cudnn is True
+
+    def test_false_is_accepted(self) -> None:
+        cfg = TrainingStrategyConfigSchema(enable_cudnn=False)
+        assert cfg.enable_cudnn is False
+        assert "enable_cudnn" not in (cfg.model_extra or {})
+
+    def test_non_bool_is_rejected(self) -> None:
+        with pytest.raises(ValidationError):
+            TrainingStrategyConfigSchema(enable_cudnn="not-a-bool")
+
+
+class TestDeterministicIsDeclared:
+    """`training.deterministic` is a typed field on the live `training` mount."""
+
+    def test_default_is_warn(self) -> None:
+        assert TrainingStrategyConfigSchema().deterministic == "off"
+
+    def test_legacy_boolean_is_rejected(self) -> None:
+        # The corpus was migrated; the schema no longer maps booleans.
+        with pytest.raises(ConfigurationError, match=r"training\.deterministic: false.*\"off\""):
+            TrainingStrategyConfigSchema(deterministic=False)
+
+    def test_enum_value_is_a_declared_field(self) -> None:
+        cfg = TrainingStrategyConfigSchema(deterministic="off")
+        assert cfg.deterministic == "off"
+        assert "deterministic" not in (cfg.model_extra or {})
+
+    @pytest.mark.parametrize("value", ["maybe", 2, [True]])
+    def test_unknown_value_is_rejected(self, value) -> None:
+        with pytest.raises(ValidationError):
+            TrainingStrategyConfigSchema(deterministic=value)
+
+
+@pytest.mark.parametrize("block", ["tto", "spectra_tta", "operator_id", "meta_learning"])
+def test_typed_sub_block_rejects_a_typo_at_load(block) -> None:
+    with pytest.raises(ValidationError, match="a_typo_no_schema_declares"):
+        TrainingStrategyConfigSchema(**{block: {"a_typo_no_schema_declares": 1}})
+
+
+def test_typed_sub_block_arrives_as_its_config_class() -> None:
+    from spectramr.config.schemas.training.tto import TTOConfig
+
+    assert TrainingStrategyConfigSchema(tto={"lambda_tv": 0.5}).tto == TTOConfig(lambda_tv=0.5)

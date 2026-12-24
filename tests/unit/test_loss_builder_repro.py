@@ -58,7 +58,7 @@ def test_loss_builder_experiment_11():
     # reconstruction.enable_energy_conservation: true
     assert "energy_conservation" in losses, "energy_conservation loss missing"
 
-    # reconstruction.enable_frequency_domain: true
+    # reconstruction.enable_frequency_domain_consistency: true
     assert "frequency_domain" in losses, "frequency_domain loss missing"
 
     print(f"Successfully built {len(losses)} losses: {list(losses.keys())}")

@@ -14,7 +14,7 @@ import pytest
 torch = pytest.importorskip("torch")
 np = pytest.importorskip("numpy")
 
-from spectramr.data.datasets.fmri_dataset import FMRIVolumeDataset  # noqa: E402
+from spectramr.data.plane.datasets.fmri_volume import FMRIVolumeDataset  # noqa: E402
 
 
 def _write_valid_npy(path: Path) -> None:
@@ -37,3 +37,30 @@ def test_corrupt_volume_raises_not_zero_fill(tmp_path: Path) -> None:
     assert len(ds) == 1
     with pytest.raises(RuntimeError, match="corrupt|failed|load"):
         _ = ds[0]
+
+
+def test_unreadable_volume_raises_naming_the_path(tmp_path) -> None:
+    """A corrupt BOLD file raises with its path; it is not reported as None."""
+    import pytest
+
+    from spectramr.data.plane.datasets.fmri_volume import FMRIVolumeDataset
+
+    bad = tmp_path / "bad.npy"
+    bad.write_bytes(b"not a numpy file")
+    ds = FMRIVolumeDataset(tmp_path)
+    with pytest.raises(RuntimeError, match=r"bad\.npy"):
+        ds[0]
+
+
+def test_unreadable_grid_raises_instead_of_using_default(tmp_path) -> None:
+    """A present but corrupt surface grid raises; only an absent grid means 'no companion'."""
+    import numpy as np
+    import pytest
+
+    from spectramr.data.plane.datasets.cortical_surface import CorticalSurfaceDataset
+
+    np.save(tmp_path / "vol.npy", np.zeros((4, 8, 8, 1), dtype="float32"))
+    (tmp_path / "vol_cortex_flatten.npy").write_bytes(b"corrupt")
+    ds = CorticalSurfaceDataset(tmp_path)
+    with pytest.raises(OSError, match="npy"):
+        ds[0]

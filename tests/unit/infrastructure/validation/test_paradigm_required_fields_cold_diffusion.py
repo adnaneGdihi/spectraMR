@@ -70,10 +70,10 @@ def test_other_diffusion_named_mode_still_requires_training_diffusion() -> None:
 
 
 def test_resetting_denoiser_not_required_to_set_training_diffusion() -> None:
-    # resetting_diffusion routes to LevyDenoisingStrategy, which refuses training.diffusion.
+    # levy_diffusion routes to LevyDenoisingStrategy, which refuses training.diffusion.
     checker = ConfigHealthChecker()
     results = checker.check_paradigm_required_fields(
-        _cfg("resetting_diffusion", has_diffusion_block=False)
+        _cfg("levy_diffusion", has_diffusion_block=False)
     )
     assert _errors(results) == []
 

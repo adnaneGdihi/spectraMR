@@ -23,9 +23,8 @@ from typing import TYPE_CHECKING
 import torch
 
 from spectramr.models.diffusion.reverse_hooks import (
-    bound_estimate,
+    call_operators,
     prepare_reverse,
-    refine_estimate,
 )
 from spectramr.models.diffusion.reverse_integrity import check_coverage, check_step
 
@@ -57,8 +56,7 @@ def sample_single_call(
     t = torch.full((measurement.shape[0],), head, device=measurement.device, dtype=torch.long)
     x0 = sampler.denoise(measurement.clone(), t, obs)
     where = f"{SINGLE_CALL_REVERSE_MODE} step 0 (t={head})"
-    x0 = refine_estimate(sampler, x0, measurement, obs, ctx, where=where)
-    x = bound_estimate(sampler, x0, obs, ctx, eps)
+    x = call_operators(sampler, x0, measurement, obs, ctx, eps, step=0, where=where)
     check_step(
         sampler, x, measurement, obs, step=0, t=head, ceil=ctx.ceil, trust_radius=ctx.trust_radius
     )

@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 
+from spectramr.config.schemas.training.hardware_warp import HardwareWarpCalibrationConfig
 from spectramr.data.hardware_warp_artifacts import ARTIFACT_KEYS, load_artifact
 from spectramr.infrastructure.training.strategies.hardware_warp_calibration_strategy import (
     HardwareWarpCalibrationStrategy,
@@ -34,8 +35,7 @@ def _config(
     tmp_path: Path, split: dict[str, Any] | None = None, **overrides: Any
 ) -> SimpleNamespace:
     pose_set_path, _ = write_planted_pose_set(tmp_path / "pose", n_subjects=3)
-    training = {
-        "training_mode": "hardware_warp_calibration",
+    knobs = {
         "max_degree": 3,
         "min_degree": 2,
         "ball_radius_mm": 100.0,
@@ -47,8 +47,11 @@ def _config(
         "unit_id": "swoop-01",
         "software_version": "1.2.3",
     }
-    training.update(overrides)
-    config = SimpleNamespace(training=SimpleNamespace(**training))
+    knobs.update(overrides)
+    block = None if knobs.pop("_absent", False) else HardwareWarpCalibrationConfig(**knobs)
+    training = SimpleNamespace(hardware_warp_calibration=block)
+    # A real config always carries ``data``; only the split block is optional here.
+    config = SimpleNamespace(training=training, data=SimpleNamespace())
     if split is not None:
         defaults = {"type": "manifest", "holdout_subject": None, "loso_fold": None}
         config.data = SimpleNamespace(split=SimpleNamespace(**{**defaults, **split}))
@@ -83,15 +86,17 @@ class TestOrchestration:
             require_hardware_warp_config(_config(tmp_path, readout_term="within_session"))
 
     def test_missing_knob_raises_naming_the_field(self, tmp_path: Path) -> None:
-        config = _config(tmp_path)
-        del config.training.unit_id
-        with pytest.raises(ValueError, match=r"training\.unit_id"):
-            require_hardware_warp_config(config)
+        with pytest.raises(ValueError, match="unit_id"):
+            _config(tmp_path, unit_id=None)
+
+    def test_absent_block_raises_naming_it(self, tmp_path: Path) -> None:
+        with pytest.raises(ValueError, match=r"training\.hardware_warp_calibration"):
+            require_hardware_warp_config(_config(tmp_path, _absent=True))
 
     @pytest.mark.parametrize(
         "override, match",
         [
-            ({"min_degree": 4}, "min_degree <= training.max_degree"),
+            ({"min_degree": 4}, "must not exceed max_degree"),
             ({"ball_radius_mm": 0.0}, "ball_radius_mm"),
             ({"basis_points_per_axis": 1}, "basis_points_per_axis"),
             ({"identifiability_floor": 0.0}, "identifiability_floor"),

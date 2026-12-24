@@ -12,29 +12,43 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 import torch
 import torch.nn as nn
 
-from spectramr.config.schemas.enums import Regime, Task
+from spectramr.config.schemas.enums import LifecycleStage, Regime, Task
+from spectramr.core.metrics.sample_scores import KnownSampleMean
 from spectramr.core.module_utils import unwrap_model
+from spectramr.infrastructure.builders.leaf.adapter_builders import (
+    PostModelContext,
+    apply_post_model,
+)
+from spectramr.infrastructure.physics.dc_settings import resolve_effective_dc
+from spectramr.infrastructure.physics.fft_ops import ifft2c
+from spectramr.infrastructure.physics.nufft import dispatch as nufft_dispatch
 from spectramr.infrastructure.physics.pinn import PINNModule
 from spectramr.infrastructure.training.builders.environment import TrainingEnvironment
+from spectramr.infrastructure.training.kspace_line_saliency_recorder import attached_recorder
+from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
 from spectramr.infrastructure.training.strategy_helpers import (
     StrategyInitializationHelper,
 )
 from spectramr.models.capabilities import StrategyCapabilities
+from spectramr.models.generators.classical_recon_arrays import (
+    arrays_to_collect,
+    solver_arrays,
+    target_map_stack,
+)
 from spectramr.models.losses.computers import UnifiedReconstructionLossComputer
+from spectramr.models.losses.weights import canonical_loss_name
 
-from ..utils.training_utils import clamp_to_range
-from .equivariant_imaging_ops import aligned_validation_context
+from ..utils.fitted_map_views import fitted_map_views
+from ..utils.support_metrics import known_sample_means
+from ..utils.training_utils import clamp_to_range, output_range_enforced
+from .equivariant_imaging_metrics import aligned_validation_context
 from .generator_artifact_hooks import (
     auxiliary_loss_keys,
     corrupted_input_metrics,
     fold_auxiliary_losses,
 )
-from .loss_folding import (
-    declared_inline_losses,
-    declared_loss_weights,
-    fold_builder_image_losses,
-    inline_managed_with,
-)
+from .loss_folding import declared_loss_weights, drop_inline, fold_skip_set, scheduled_overrides
+from .loss_folding_apply import fold_builder_image_losses
 from .mixins.contrast_forwarding import (
     AcquisitionLookup,
     align_contrast_rows,
@@ -44,9 +58,10 @@ from .mixins.contrast_forwarding import (
     declared_acquisition_lookup,
 )
 from .mixins.reconstruction import AUX_KEY_MAPPING, _as_aux_mapping
+from .mixins.solve_report import SolveReportMixin
 from .mixins.utils import _callable_accepts_kwarg, _names_parameter, pick_present
+from .mixins.validation_objective import UNEVALUATED_AT_VALIDATION
 from .tall_locality import add_tall_locality, arm_tall_locality, tall_locality_term
-from .validation_chunking import forward_in_chunks, reconstruction_output
 
 if TYPE_CHECKING:
     pass
@@ -73,10 +88,15 @@ class ReconstructionStepMixin:
 
     # Its forward path calls _apply_input_conditioning, so the conditioner is built here.
     consumes_input_conditioning = True
+    # _generate_predictions applies the post_model chain to the generator output.
+    applies_post_model: ClassVar[bool] = True
 
     # parallel_compat: the backends the step's own generator calls
     # (forward_with_intermediates) were audited for; each strategy still declares its permission.
     parallel_compat = frozenset({"replicated", "sharded"})
+
+    #: The prediction seam is read by derived strategies within one step; validation must not move it.
+    validation_restored_state: ClassVar[tuple[str, ...]] = ("_last_prediction", "_last_target")
 
     #: The k-space -> image bridge decision, resolved on first use and cached:
     #: `needs_kspace_to_image_bridge` reads the registry and the config, neither of
@@ -108,24 +128,11 @@ class ReconstructionStepMixin:
         self._last_prediction: torch.Tensor | None = None
         self._last_target: torch.Tensor | None = None
 
-        # Get FFT transformer from env if available, else legacy context
-        self.fft_transformer = getattr(self.env, "fft_transformer", None) or getattr(
-            self.context, "fft_transformer", None
-        )
-        if self.fft_transformer is None:
-            from spectramr.infrastructure.training.utils.transform_ops import (
-                FFTTransformer,
-            )
-
-            self.fft_transformer = FFTTransformer(device=self.device)
-
         # Initialize strategy-specific components using unified loss computer
         self.loss_computer = UnifiedReconstructionLossComputer(
             config=self.config,
             device=self.device,
         )
-        # Explicitly set attribute for dynamic resolution if needed by consumer
-        self.loss_computer.fft_transformer = self.fft_transformer
 
         # Try to load metrics adapter for advanced metrics reporting
         try:
@@ -145,33 +152,56 @@ class ReconstructionStepMixin:
             else None
         )
 
-        use_dc = dc_config.enabled if dc_config and hasattr(dc_config, "enabled") else False
+        # method "none" means off; the one resolver owns that reading.
+        use_dc = bool(dc_config is not None and resolve_effective_dc(self.config).enabled)
         dc_weight = dc_config.weight if dc_config and hasattr(dc_config, "weight") else 1.0
         dc_method = (
             dc_config.method
             if dc_config and hasattr(dc_config, "method")
-            else "projection_2d_consistency"
+            else "hard"
         )
 
         StrategyInitializationHelper.initialize_data_consistency(
             self, use_dc=use_dc, dc_weight=dc_weight, dc_method=dc_method
         )
 
-        # Initialize PINN if enabled
-        self.pinn_module = None
-        if hasattr(self.config, "physics") and hasattr(self.config.physics, "pinn"):
-            pinn_config = self.config.physics.pinn
-            if pinn_config.enabled:
-                from spectramr.infrastructure.physics.pinn import get_pde
-
-                # Pass any extra kwargs from config if needed, for now just basic ones
-                pde = get_pde(
-                    pinn_config.pde_type,
-                    # boundary_condition=pinn_config.boundary_condition # Not used in WaveEquation yet
-                )
-                self.pinn_module = PINNModule(pde, weight=pinn_config.lambda_pde).to(self.device)
+        self.pinn_module = self._build_pinn_module()
 
         self._setup_strategy_specific_components()
+
+    def _build_pinn_module(self) -> PINNModule | None:
+        """The unweighted PDE-residual module; the weight table applies the ``pinn`` weight once."""
+        from spectramr.domain.exceptions import ConfigurationError
+        from spectramr.infrastructure.physics.pinn import get_pde
+
+        physics = getattr(self.config, "physics", None)
+        pinn_config = getattr(physics, "pinn", None)
+        enabled = bool(pinn_config is not None and pinn_config.enabled)
+        declared = declared_loss_weights(self.config).get("pinn")
+        if not enabled:
+            if declared:
+                raise ConfigurationError(
+                    f"losses declares a pinn term at weight {declared} but physics.pinn.enabled "
+                    "is not true, so no PDE residual is computed. Enable it or drop the entry."
+                )
+            return None
+        if "lambda_pde" in pinn_config.model_fields_set:
+            raise ConfigurationError(
+                "physics.pinn.lambda_pde is no longer read: the PINN term is weighted once, by "
+                "the loss-weight table. Replace it with a `{name: pinn, weight: <w>}` entry in "
+                "losses.image_losses."
+            )
+        if "boundary_condition" in pinn_config.model_fields_set:
+            raise ConfigurationError(
+                "physics.pinn.boundary_condition is read by no PDE in infrastructure/physics/"
+                "pinn.py; remove it rather than declare a condition that is not applied."
+            )
+        if declared is None:
+            raise ConfigurationError(
+                "physics.pinn.enabled is true but no loss list declares the pinn term's weight. "
+                "Add `{name: pinn, weight: <w>}` to losses.image_losses."
+            )
+        return PINNModule(get_pde(pinn_config.pde_type), weight=1.0).to(self.device)
 
     def declared_metric_keys(self) -> frozenset[str]:
         """``nig_epistemic_var``, which every evidential_unet step stamps (#1682)."""
@@ -186,9 +216,7 @@ class ReconstructionStepMixin:
         """Initialize reconstruction-specific components and perform
         validation."""
         # Accept reconstruction and derived strategy modes
-        self._verify_strategy_config(
-            expected_modes=("reconstruction", "mae_pretraining", "volumetric")
-        )
+        self._verify_strategy_config()
         self._refuse_inert_diffusion_knobs()
         if self.logging_service:
             self._log_config_features(self.logging_service)
@@ -286,46 +314,21 @@ class ReconstructionStepMixin:
             env_losses = self.env.losses or {}
         elif hasattr(self, "context") and self.context and hasattr(self.context, "loss_fn"):
             env_losses = self.context.loss_fn or {}
+        # A term the strategy weighs inline (inline_losses) is never handed to the computer too.
+        env_losses = drop_inline(env_losses, type(self))
 
         target = batch_context["hr"]
 
-        # Evidential UNets output 4 parameters (gamma, nu, alpha, beta). Structural
-        # losses see the mean (gamma); the full NIG tensor rides as ``nig_params``.
-        nig_params = None
-        if (
-            self.config.model.model_type == "evidential_unet"
-            and hr_fakes.shape[1] > target.shape[1]
-        ):
-            eval_fakes = hr_fakes[:, : target.shape[1]]
-            nig_params = hr_fakes
-        else:
-            eval_fakes = hr_fakes
+        eval_fakes, loss_context = self._loss_inputs(hr_fakes, target, batch_context)
+        nig_params = loss_context.get("nig_params")
 
-        # Use Unified Loss Computer.
-        # Thread the live ``iteration`` (supplied by the trainer via
-        # train_step → g_closure → kwargs) into the computer so its
-        # spatial-loss warm-up gate (l1/perceptual/adversarial held at
-        # weight 0 while iteration < warmup_iterations) actually advances.
-        # Dropping it froze those terms at 0 for the entire run — a silent
-        # facade (CLAUDE.md pitfall #16).
-        iteration = int(kwargs.get("iteration", 0) or 0)
         # Dynamic loss-schedule overrides are published to ``self.loss_computer``
         # by the paradigm-agnostic ``BaseTrainingStrategy.sync_scheduled_loss_weights``
         # (called by the training loop each step) -- no per-strategy copy needed.
-        # Coil maps travel as a loss kwarg, not just a model one. `_call_safe_loss`
-        # filters by signature, so a declared term that needs the coil geometry
-        # (`coil_subspace_residual`) receives it and every other term is untouched.
-        # Without this the term is built, invoked as `(pred, target)`, and raises --
-        # the maps reach `_prepare_generator_inputs` and stop there.
-        loss_context: dict[str, Any] = {}
-        if batch_context.get("coil_sensitivities") is not None:
-            loss_context["coil_sensitivities"] = batch_context["coil_sensitivities"]
-        if batch_context.get("loss_mask") is not None:
-            loss_context["loss_mask"] = batch_context["loss_mask"]
-        if nig_params is not None:
-            loss_context["nig_params"] = nig_params
-        loss_context.update(bloch_loss_context(unwrap_model(self.env.generator)))
-        loss_context.update(aux_map_loss_context(unwrap_model(self.env.generator), batch_context))
+        # Thread the live ``iteration`` (supplied by the trainer via train_step ->
+        # g_closure -> kwargs) so the spatial-loss warm-up gate advances; dropping it
+        # froze those terms at 0 for the whole run (pitfall #16).
+        iteration = int(kwargs.get("iteration", 0) or 0)
 
         loss_output = self.loss_computer.compute(
             pred=eval_fakes,
@@ -385,13 +388,105 @@ class ReconstructionStepMixin:
 
         return self._loss_dict_reuse
 
-    def _declared_loss_weights(self) -> dict[str, float]:
-        """Map declarative loss name -> weight from ``config.losses.*_losses``.
+    def _loss_inputs(
+        self, hr_fakes: torch.Tensor, target: torch.Tensor, batch_context: dict[str, Any]
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
+        """The prediction the declared losses grade and the kwargs they read: one owner for training and validation.
 
-        Thin delegate to the SSOT :func:`loss_folding.declared_loss_weights` (shared
-        with the GAN-based cross-field arms).
+        Evidential UNets output 4 parameters (gamma, nu, alpha, beta); structural losses
+        see the mean and the full NIG tensor rides as ``nig_params``. Coil maps and the
+        loss mask travel as loss kwargs, which ``_call_safe_loss`` filters by signature.
         """
-        return declared_loss_weights(self.config)
+        nig_params = None
+        if (
+            self.config.model.model_type == "evidential_unet"
+            and hr_fakes.shape[1] > target.shape[1]
+        ):
+            eval_fakes = hr_fakes[:, : target.shape[1]]
+            nig_params = hr_fakes
+        else:
+            eval_fakes = hr_fakes
+        loss_context: dict[str, Any] = {}
+        if batch_context.get("coil_sensitivities") is not None:
+            loss_context["coil_sensitivities"] = batch_context["coil_sensitivities"]
+        if batch_context.get("loss_mask") is not None:
+            loss_context["loss_mask"] = batch_context["loss_mask"]
+        if batch_context.get("group_index") is not None:
+            loss_context["group_index"] = batch_context["group_index"]
+        if nig_params is not None:
+            loss_context["nig_params"] = nig_params
+        loss_context.update(bloch_loss_context(unwrap_model(self.env.generator)))
+        loss_context.update(aux_map_loss_context(unwrap_model(self.env.generator), batch_context))
+        return eval_fakes, loss_context
+
+    def _validation_loss(
+        self,
+        input_batch: torch.Tensor,
+        target_batch: torch.Tensor,
+        prediction: torch.Tensor,
+        batch_context: dict[str, Any],
+        batch_data: Any,
+    ) -> torch.Tensor | KnownSampleMean:
+        """The declared losses on the prediction in hand, as ``_compute_losses_impl`` scores them.
+
+        Covers a class that keeps this mixin's training step; one that overrides it
+        computes its own objective, so ``NotImplemented`` sends it to its own step.
+        """
+        if type(self)._compute_losses_impl is not ReconstructionStepMixin._compute_losses_impl:
+            return NotImplemented
+        context = dict(batch_context)
+        raw = _as_aux_mapping(batch_data) if batch_data is not None else {}
+        loss_mask = raw.get("loss_mask") if isinstance(raw, dict) else None
+        if isinstance(loss_mask, dict):
+            loss_mask = loss_mask.get("data")
+        if isinstance(loss_mask, torch.Tensor):
+            context["loss_mask"] = loss_mask.to(prediction.device)
+        if isinstance(raw.get("group_index"), torch.Tensor):
+            context["group_index"] = raw["group_index"]
+        # The training context's spellings and order (complex maps first), so a
+        # coil-map term scores validation on the maps it trained on.
+        if context.get("coil_sensitivities") is None:
+            maps = pick_present(*(raw.get(k) for k in AUX_KEY_MAPPING["coil_sensitivities"]))
+            if isinstance(maps, dict):
+                maps = maps.get("data")
+            if isinstance(maps, torch.Tensor):
+                context["coil_sensitivities"] = maps.to(prediction.device, non_blocking=True)
+        if self._fits_maps():
+            totals = [
+                prediction.new_full((), float("nan"))
+                if pair is None
+                else self._scored_objective(*pair, context)
+                for pair in self._map_views(prediction, target_batch).valid_pairs()
+            ]
+            column = torch.stack(totals).double()[:, None]
+            return known_sample_means(["val_loss"], column)["val_loss"]
+        if self._solves_from_acquisition():
+            # An image solver over a k-space loader: grade the pair the metrics grade.
+            prediction, target_batch = self._apply_metric_transforms(
+                prediction, target_batch, self.config.validation, batch_data=batch_data
+            )
+        return self._scored_objective(prediction, target_batch, context)
+
+    def _scored_objective(
+        self, prediction: torch.Tensor, target_batch: torch.Tensor, context: dict[str, Any]
+    ) -> torch.Tensor:
+        """The declared losses on one scored pair."""
+        eval_fakes, loss_context = self._loss_inputs(prediction, target_batch, context)
+        pinn_loss = self.pinn_module(prediction, context) if self.pinn_module is not None else None
+        env_losses = {
+            n: m
+            for n, m in (getattr(self.env, "losses", None) or {}).items()
+            if canonical_loss_name(n) not in UNEVALUATED_AT_VALIDATION
+        }
+        return self.loss_computer.compute(
+            pred=eval_fakes,
+            target=target_batch,
+            epoch=self.loop_state.epoch,
+            iteration=resolve_loop_iteration(self),
+            losses_dict=env_losses,
+            pinn_loss=pinn_loss,
+            **loss_context,
+        ).total
 
     def _apply_builder_image_losses(
         self,
@@ -404,7 +499,7 @@ class ReconstructionStepMixin:
         This is the loss-SSOT seam for strategies that override
         :meth:`_compute_losses_impl` and compute their objective inline — for those
         the declarative ``losses:`` block would otherwise be an inert decoy (pitfall
-        #16). Delegates the fold to :func:`loss_folding.fold_builder_image_losses`
+        #16). Delegates the fold to :func:`loss_folding_apply.fold_builder_image_losses`
         (the SSOT), passing the ``loss_schedule`` curriculum overrides
         (``loop_state.loss_weight_overrides``) so a ramp on hfen/lpips actually
         modulates the folded term. Returns ``None`` when no builder losses are
@@ -414,27 +509,20 @@ class ReconstructionStepMixin:
         env_losses = (getattr(env, "losses", None) or {}) if env is not None else {}
         if not env_losses:
             return None
-        loop_state = getattr(self, "loop_state", None)
-        scheduled = getattr(loop_state, "loss_weight_overrides", None) or {}
         return fold_builder_image_losses(
             env_losses,
-            self._declared_loss_weights(),
-            scheduled,
+            self._weight_table,
+            scheduled_overrides(self),
             pred,
             target,
             components,
             inline_managed=self._inline_skip_set(),
+            iteration=resolve_loop_iteration(self),
         )
 
     def _inline_skip_set(self) -> frozenset[str]:
-        """The names the fold skips: the subclass's ``inline_losses`` declaration.
-
-        A subclass that has not declared keeps the universal ``{l1, l2}`` set
-        (:data:`loss_folding._INLINE_MANAGED`): the base's own empty declaration
-        must not reach it, or its inline L1 would be folded a second time.
-        """
-        declared = declared_inline_losses(type(self), below=ReconstructionTrainingStrategy)
-        return declared if declared is not None else inline_managed_with()
+        """The names the fold skips: the strategy's ``inline_losses`` declaration."""
+        return fold_skip_set(type(self))
 
     def _declared_inline_l1_weight(self) -> float:
         """The weight of the inline L1 term, from the loss-weight table (one owner).
@@ -476,6 +564,9 @@ class ReconstructionStepMixin:
             loss_mask = loss_mask.get("data")
         if isinstance(loss_mask, torch.Tensor):
             context["loss_mask"] = loss_mask.to(input_batch.device, non_blocking=True)
+        # Left on the loader's device: group_dro range-checks it on the host for free.
+        if isinstance(raw.get("group_index"), torch.Tensor):
+            context["group_index"] = raw["group_index"]
         return context
 
     def validation_batch_context(
@@ -489,12 +580,46 @@ class ReconstructionStepMixin:
         ``validation_step`` and the loop's image capture both call this, so the
         rendered prediction is the one the metrics graded (#2431).
         """
-        if not self.validates_on_batch_context or batch_data is None:
+        if batch_data is None or not (
+            self.validates_on_batch_context or self._forward_reads_batch_context()
+        ):
             return None
         return aligned_validation_context(
             self._prepare_batch_context(input_batch, target_batch, batch=batch_data),
             input_batch,
         )
+
+    def _owns_dc_layer(self) -> bool:
+        """The generator carries a data-consistency layer, which reads the batch's measurement."""
+        return getattr(self, "dc_layer", None) is not None
+
+    def _solves_from_acquisition(self) -> bool:
+        """The generator declares ``reads_acquisition``: a solver reading the mask and coil maps."""
+        generator = getattr(getattr(self, "env", None), "generator", None)
+        return getattr(type(unwrap_model(generator)), "reads_acquisition", False) is True
+
+    def _fits_maps(self) -> bool:
+        """The generator is a voxelwise fit: its maps hold NaN where it failed."""
+        generator = getattr(getattr(self, "env", None), "generator", None)
+        return getattr(unwrap_model(generator), "returns_maps", False) is True
+
+    def _no_identity_baseline(self) -> str | None:
+        """A series with as many images as there are maps has their shape, not their meaning."""
+        return "a fit's input is an image series, not a map" if self._fits_maps() else None
+
+    def _metric_transform_views(
+        self, pred: torch.Tensor, target: torch.Tensor, metrics_config: Any, **kwargs: Any
+    ) -> Any:
+        """Fitted maps are in physical units already, so no transform: score their valid voxels."""
+        if self._fits_maps():
+            return self._map_views(pred, target)
+        return super()._metric_transform_views(pred, target, metrics_config, **kwargs)
+
+    def _map_views(self, pred: torch.Tensor, target: torch.Tensor) -> Any:
+        return fitted_map_views(pred, target, self.config.data.quantitative.target_maps)
+
+    def _forward_reads_batch_context(self) -> bool:
+        return self._owns_dc_layer() or self._solves_from_acquisition()
 
     def _needs_kspace_adjoint(self, batch_context: dict[str, Any]) -> bool:
         r"""Must this batch be ``ifft2c``'d before the network sees it?
@@ -513,7 +638,8 @@ class ReconstructionStepMixin:
         ``kspace_adjoint_applied``, because clearing ``use_dc`` no longer
         suppresses the bridge on its own.
         """
-        if batch_context.get("kspace_adjoint_applied"):
+        # A solver takes the loaded form and transforms it itself.
+        if batch_context.get("kspace_adjoint_applied") or self._solves_from_acquisition():
             return False
         if self._kspace_bridge is None:
             from spectramr.infrastructure.training.utils.domain_inference import (
@@ -634,19 +760,21 @@ class ReconstructionStepMixin:
         # Convert k-space to image if needed
         if use_dc and multimodal_inputs is None:
             kspace_for_input = pick_present(measured_kspace, input_batch)
+            if needs_bridge and measured_kspace is None and self._input_converted_to_image:
+                # The input was already converted, so the adjoint would transform an image.
+                # Real-stacked k-space the preparation left untouched still takes the bridge.
+                raise ValueError(
+                    "[DomainBridge] The image-domain model needs the k-space adjoint, but the batch "
+                    "carries no measured_kspace and the model input is already image-domain, so "
+                    "ifft2c would transform an image. Publish measured_kspace from the loader or "
+                    "declare model.model_domain: kspace."
+                )
             trajectory = batch_context.get("trajectory")
             dcf = batch_context.get("dcf")
 
             if trajectory is not None:
-                # Handle Non-Cartesian Trajectories (Spiral/Radial)
-                # Standard ifft2c fails for (B, C, N) inputs. We must use NUFFT Adjoint.
-                try:
-                    import torchkbnufft as tkbn
-                except ImportError:
-                    raise ImportError("torchkbnufft is required for non-Cartesian reconstruction.")
-
-                # Ensure dimensions are correct for tkbn
-                # Handle potential extra batch dimension from collation (B, 1, ...)
+                # Non-Cartesian (B, C, N) samples take the NUFFT adjoint of data.nufft_backend.
+                # Collation can add a (B, 1, ...) axis.
                 if kspace_for_input.ndim == 4 and kspace_for_input.shape[1] == 1:
                     kspace_for_input = kspace_for_input.squeeze(1)
 
@@ -666,48 +794,18 @@ class ReconstructionStepMixin:
                     ktraj = trajectory
 
                 im_size = self._declared_im_size(batch_context)
-
-                # Check cache for adjoint operator
-                if not hasattr(self, "_cached_adj_op") or self._cached_adj_op.im_size != im_size:
-                    self._cached_adj_op = tkbn.KbNufftAdjoint(im_size=im_size, device=self.device)
-
-                # Apply Density Compensation Function if available
-                # This pre-weights k-space for better conditioning
-                # dcf already retrieved above
-                if dcf is not None:
-                    # Ensure broadcasting: kspace (B, C, N) * dcf (B, 1, N)
-                    if dcf.ndim == 2:
-                        dcf = dcf.unsqueeze(1)
-                    kspace_for_input = kspace_for_input * dcf
-
-                # Perform Adjoint Operation -> (B, C, H, W)
-                # tkbn handles batching if trajectory interacts correctly
-                lr_image = self._cached_adj_op(kspace_for_input, ktraj)
-
-                if hasattr(self, "logging_service") and self.logging_service:
-                    self.logging_service.log_debug(
-                        f"Performed NUFFT Adjoint: kspace {kspace_for_input.shape} -> image {lr_image.shape}"
-                    )
+                if dcf is not None:  # per-item density compensation, (B, 1, N) over the coils
+                    kspace_for_input = kspace_for_input * (dcf.unsqueeze(1) if dcf.ndim == 2 else dcf)
+                backend = self.config.data.nufft_backend
+                lr_image = nufft_dispatch.adjoint(backend, kspace_for_input, ktraj, im_size)
+                if getattr(self, "_nufft_applied", None) is None:
+                    self._nufft_applied = nufft_dispatch.describe(backend, kspace_for_input.device)
 
             else:
-                # Cartesian Fallback
-                # Since we are in a mixin, we expect self to have fft_transformer
-                # But BaseTrainingStrategy does NOT guarantee fft_transformer attribute.
-                # reconstruction.py sets it in __init__.
-                # We should check for it safely.
+                # Cartesian
                 if needs_bridge:
                     self._verify_kspace_bridge_once(kspace_for_input)
-                fft_transformer = getattr(self, "fft_transformer", None)
-                if fft_transformer:
-                    lr_image = fft_transformer.ifft2c(kspace_for_input)
-                else:
-                    # Fallback to creating one if not present (defensive)
-                    from spectramr.infrastructure.training.utils.transform_ops import (
-                        FFTTransformer,
-                    )
-
-                    transformer = FFTTransformer(device=self.device)
-                    lr_image = transformer.ifft2c(kspace_for_input)
+                lr_image = ifft2c(kspace_for_input)
                 if needs_bridge:
                     lr_image = self._match_declared_input_layout(lr_image)
 
@@ -798,12 +896,12 @@ class ReconstructionStepMixin:
                     # (B, 1, H, W) -> (B*num_slices, 1, H, W)
                     # by repeating for each slice
                     B_orig = mask.shape[0]
-                    mask = mask.repeat(num_slices, 1, 1, 1)
+                    mask = mask.repeat_interleave(num_slices, dim=0)
                     batch_context["mask"] = mask
                 elif mask.ndim == 3:
                     # (B, H, W) -> (B*num_slices, H, W) by repeating for each slice
                     B_orig = mask.shape[0]
-                    mask = mask.repeat(num_slices, 1, 1)
+                    mask = mask.repeat_interleave(num_slices, dim=0)
                     batch_context["mask"] = mask
 
             # Reshape coil_sensitivities if present
@@ -815,7 +913,7 @@ class ReconstructionStepMixin:
                     # by repeating for each slice
                     B_orig = coil_sens.shape[0]
                     C = coil_sens.shape[1]
-                    coil_sens = coil_sens.repeat(num_slices, 1, 1, 1)
+                    coil_sens = coil_sens.repeat_interleave(num_slices, dim=0)
                     batch_context["coil_sensitivities"] = coil_sens
 
             # Reshape hr if present
@@ -865,6 +963,22 @@ class ReconstructionStepMixin:
                 generator_forward, "k_trajectory"
             ):
                 forward_kwargs["k_trajectory"] = batch_context["trajectory"]
+
+            if self._solves_from_acquisition():
+                if batch_context.get("dcf") is not None:
+                    forward_kwargs["dcf"] = batch_context["dcf"]
+                required = getattr(unwrap_model(generator), "array_names", ())
+                if names := arrays_to_collect(required, self.config.data):
+                    forward_kwargs["solver_arrays"] = solver_arrays(
+                        names, self.config.data, batch_context, input_batch.device
+                    )
+
+            # Further repetitions a Noise2Noise pairing hands the model beside its input.
+            for key in ("kernel_source", "repetition_pair"):
+                if batch_context.get(key) is not None and _callable_accepts_kwarg(
+                    generator_forward, key
+                ):
+                    forward_kwargs[key] = batch_context[key]
 
             # Inject slice_indices if model requires it (e.g., for MedGS folded Gaussians)
             if batch_context.get("slice_indices") is not None and _callable_accepts_kwarg(
@@ -1017,7 +1131,13 @@ class ReconstructionStepMixin:
                     )
                 raise
 
-        if getattr(self.config.training, "enforce_output_range", False):
+        hr_fakes = apply_post_model(
+            self.adapter_chains,
+            hr_fakes,
+            getattr(self, "_post_model_context", None) or PostModelContext(),
+        )
+
+        if output_range_enforced(self.config):
             hr_fakes = clamp_to_range(hr_fakes, enable=True, telemetry=False)
 
         # [DC CONSOLIDATION] DC is now applied internally by the generator if enabled.
@@ -1038,147 +1158,27 @@ class ReconstructionStepMixin:
         )
         generator = cast(nn.Module, self.env.generator)
         lr_image = self._apply_input_conditioning(lr_image, batch_context)
-        window = self._validation_window(lr_image, forward_kwargs)
-        if window is not None:
-            loader = getattr(getattr(self.config, "data", None), "loader", None)
-            per_call = int(getattr(loader, "batch_size", 1) or 1)
-            return self._windowed_forward(generator, lr_image, forward_kwargs, window, per_call)
-        window_2d = self._validation_window_2d(lr_image, forward_kwargs)
-        if window_2d is not None:
-            return self._windowed_forward_2d(generator, lr_image, forward_kwargs, window_2d)
-        # A flattened volume is every slice at once; chunking caps the peak (no_grad,
-        # so activation checkpointing cannot).
-        validation = self.config.validation
-        if validation is None or lr_image.shape[0] <= validation.loader.chunk_size:
-            return generator(lr_image, **forward_kwargs)
-        return forward_in_chunks(
-            lambda x, _t, kw: reconstruction_output(generator(x, **kw)),
-            lr_image,
-            None,
-            forward_kwargs,
-            validation.loader.chunk_size,
-        )
+        self._offer_forward_kwargs(lr_image, forward_kwargs, batch_context)
+        out = self._generator_validation_forward(generator, lr_image, forward_kwargs)
+        if isinstance(out, dict) and self._solves_from_acquisition():
+            return target_map_stack(out, self.config.data, unwrap_model(generator).meta)
+        return out
 
-    def _validation_window(
-        self, x: torch.Tensor, forward_kwargs: dict[str, Any]
-    ) -> tuple[int, int, int] | None:
-        """The training patch, when a 3-D volume is larger than it; None when it fits.
-
-        A volumetric model trained on patches is graded at the shape it trained on:
-        a whole volume can exceed memory, or the fixed input shape of the network.
-        """
-        sampling = getattr(getattr(self.config, "data", None), "sampling", None)
-        patch = getattr(sampling, "patch_size", None)
-        if x.ndim != 5 or not isinstance(patch, (list, tuple)) or len(patch) != 3:
-            return None
-        window = (int(patch[0]), int(patch[1]), int(patch[2]))
-        if all(s <= w for s, w in zip(x.shape[2:], window, strict=True)):
-            return None
-        spatial = [
-            k for k, v in forward_kwargs.items() if isinstance(v, torch.Tensor) and v.ndim >= 5
-        ]
-        if spatial:
-            raise ValueError(
-                f"Validation would window a {tuple(x.shape[2:])} volume into {window} patches, "
-                f"but generator inputs {spatial} are whole volumes that cannot be windowed."
-            )
-        return window
-
-    def _validation_window_2d(
-        self, x: torch.Tensor, forward_kwargs: dict[str, Any]
-    ) -> tuple[int, int] | None:
-        """The training crop, when folded slices (N, C, H, W) are larger than it; None when they fit.
-
-        A 2-D model trained on ``patch_size: [h, w, 1]`` crops is graded at the size it trained on.
-        """
-        sampling = getattr(getattr(self.config, "data", None), "sampling", None)
-        patch = getattr(sampling, "patch_size", None)
-        if x.ndim != 4 or not isinstance(patch, (list, tuple)) or len(patch) != 3 or patch[2] != 1:
-            return None
-        window = (int(patch[0]), int(patch[1]))
-        if all(s <= w for s, w in zip(x.shape[2:], window, strict=True)):
-            return None
-        spatial = [
-            k for k, v in forward_kwargs.items() if isinstance(v, torch.Tensor) and v.ndim >= 4
-        ]
-        if spatial:
-            raise ValueError(
-                f"Validation would window {tuple(x.shape[2:])} slices into {window} crops, "
-                f"but generator inputs {spatial} are whole slices that cannot be windowed."
-            )
-        return window
-
-    def _windowed_forward_2d(
+    def _offer_forward_kwargs(
         self,
-        generator: nn.Module,
-        x: torch.Tensor,
+        lr_image: torch.Tensor,
         forward_kwargs: dict[str, Any],
-        window: tuple[int, int],
-    ) -> torch.Tensor:
-        """Overlapping training-sized crops, Gaussian-weighted back into each slice."""
-        from spectramr.infrastructure.inference.sliding_window import sliding_window_inference_2d
-
-        validation = self.config.validation
-        chunk = validation.loader.chunk_size if validation is not None else x.shape[0]
-
-        def predict(crop: torch.Tensor) -> torch.Tensor:
-            out = forward_in_chunks(
-                lambda c, _t, kw: reconstruction_output(generator(c, **kw)),
-                crop,
-                None,
-                forward_kwargs,
-                chunk,
-            )
-            if out.shape[2:] != crop.shape[2:]:
-                raise ValueError(
-                    f"Windowed validation needs an output the shape of its input crop; "
-                    f"the generator mapped {tuple(crop.shape[2:])} to {tuple(out.shape[2:])}."
-                )
-            return out
-
-        return sliding_window_inference_2d(x, window, predict, overlap=0.25)
-
-    @staticmethod
-    def _windowed_forward(
-        generator: nn.Module,
-        x: torch.Tensor,
-        forward_kwargs: dict[str, Any],
-        window: tuple[int, int, int],
-        per_call: int = 1,
-    ) -> torch.Tensor:
-        """Overlapping training-sized patches, Gaussian-weighted back into the volume.
-
-        ``per_call`` windows share a forward: the training batch size, so the no-grad
-        call is no larger than a training step's.
-        """
-        from spectramr.infrastructure.inference.sliding_window import sliding_window_inference
-
-        batch = x.shape[0]
-
-        def predict(patch: torch.Tensor) -> torch.Tensor:
-            # Windows are stacked along dim 0, each carrying the whole batch.
-            n = patch.shape[0] // batch
-            kwargs = {
-                k: v.repeat(n, *([1] * (v.ndim - 1)))
-                if isinstance(v, torch.Tensor) and v.ndim > 0 and v.shape[0] == batch
-                else v
-                for k, v in forward_kwargs.items()
-            }
-            out = reconstruction_output(generator(patch, **kwargs))
-            if out.shape[2:] != patch.shape[2:]:
-                raise ValueError(
-                    f"Windowed validation needs an output the shape of its input patch; "
-                    f"the generator mapped {tuple(patch.shape[2:])} to {tuple(out.shape[2:])}."
-                )
-            return out
-
-        return sliding_window_inference(
-            x, window, predict, sw_batch_size=max(1, per_call // batch), overlap=0.25
-        )
+        batch_context: dict[str, Any] | None,
+    ) -> None:
+        """Strategy-specific extra generator kwargs, shared by training and validation."""
 
 
 class ReconstructionTrainingStrategy(
-    ReconstructionStepMixin, ModelValidationMixin, ReconstructionMixin, BaseTrainingStrategy
+    ReconstructionStepMixin,
+    SolveReportMixin,
+    ModelValidationMixin,
+    ReconstructionMixin,
+    BaseTrainingStrategy,
 ):
     """Reconstruction training strategy for supervised MRI image reconstruction.
 
@@ -1207,7 +1207,6 @@ class ReconstructionTrainingStrategy(
 
     Attributes:
         loss_computer: Unified loss computation module handling all reconstruction losses.
-        fft_transformer: FFT/IFFT utilities for k-space operations.
         config: Training configuration (read-only).
         device: PyTorch device (CPU or CUDA).
 
@@ -1246,6 +1245,9 @@ class ReconstructionTrainingStrategy(
         - Diffusion denoising (use DiffusionTrainingStrategy)
     """
 
+    reports_loss_terms: ClassVar[bool] = True
+    inference_family: ClassVar[str | None] = "reconstruction"
+
     # parallel_compat: a permission is never inherited (strategy_compat), so the
     # strategy declares its own; the FSDP arm is workflow_baselines/b2_structural_recon_m4raw_fsdp.yaml.
     # "pipelined": one optimizer over the generator's forward, no discriminator.
@@ -1263,13 +1265,15 @@ class ReconstructionTrainingStrategy(
     )
 
     #: Loss ownership (mrixfields review 2026-09-03). The base reconstruction path
-    #: computes every declared ``losses.image_losses`` entry through the builder:
-    #: nothing inline, everything folded. A subclass that overrides
+    #: computes every declared ``losses.image_losses`` entry through the builder,
+    #: except the PDE residual of ``_build_pinn_module``, which is inline. A subclass that overrides
     #: ``_compute_losses_impl`` redeclares both, and ``test_loss_ownership`` pins
     #: ``folds_image_losses`` against the source (a call to
     #: ``super()._compute_losses_impl`` or ``_apply_builder_image_losses``).
-    inline_losses: ClassVar[frozenset[str] | None] = frozenset()
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset({"pinn"})
     folds_image_losses: ClassVar[bool | None] = True
+    #: Every built entry goes to the loss computer as ``losses_dict``, whatever its list.
+    folded_loss_lists: ClassVar[frozenset[str] | None] = frozenset({"image_losses", "kspace_losses", "complex_losses", "latent_losses"})
 
     #: The base step returns ``loss_computer``'s components verbatim, so the CSV
     #: header declares the computer's stamped keys (``loss_nonfinite_substitutions``
@@ -1277,12 +1281,31 @@ class ReconstructionTrainingStrategy(
     #: forward them unless it says so.
     forwards_loss_components: ClassVar[bool] = True
 
+    #: One deterministic call of ``_validation_forward`` on the loaded measurement and mask.
+    #: A subclass that replaces any method of that seam no longer inherits the claim.
+    kspace_line_saliency_forward: ClassVar[str] = "single"
+    _LINE_SALIENCY_SEAM: ClassVar[tuple[str, ...]] = (
+        "validation_step",
+        "validation_batch_context",
+        "_validation_forward",
+        "undersampled_input",
+        "_prepare_generator_inputs",
+        "_generate_predictions",
+        "_generator_validation_forward",
+    )
+
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
         if "forwards_loss_components" not in cls.__dict__:
             cls.forwards_loss_components = (
                 cls._compute_losses_impl is ReconstructionStepMixin._compute_losses_impl
             )
+        if "kspace_line_saliency_forward" not in cls.__dict__:
+            same = all(
+                getattr(cls, name) is getattr(ReconstructionTrainingStrategy, name)
+                for name in cls._LINE_SALIENCY_SEAM
+            )
+            cls.kspace_line_saliency_forward = "single" if same else "undeclared"
 
     #: Whether ``_validation_forward`` needs the batch's own measurement, mask and
     #: coil maps. Off, validation keeps the mixin's bare context; on, both the
@@ -1293,9 +1316,14 @@ class ReconstructionTrainingStrategy(
     #: Workflow tags: structural MRI reconstruction. This is what backs the
     #: ``mri_structural`` regime's LIVE claim in the maturity ledger.
     capabilities: ClassVar[StrategyCapabilities] = StrategyCapabilities(
+        paradigm="reconstruction",
         workflows=frozenset({Regime.STRUCTURAL}),
         tasks=frozenset({Task.RECONSTRUCTION}),
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
     )
+
+    # validation_step defers to ModelValidationMixin, which applies post_model.
+    applies_post_model: ClassVar[bool] = True
 
     def validation_step(
         self,
@@ -1311,8 +1339,19 @@ class ReconstructionTrainingStrategy(
         contrast-conditioned generator (or ``model.conditioning`` on
         ``contrast_id``) trained conditioned and was graded contrast-agnostic.
         Only ``contrast_id`` is lifted; the k-space, mask and coil-map context
-        stays behind ``validates_on_batch_context``.
+        stays behind ``validates_on_batch_context``, except for a generator that
+        owns a data-consistency layer: training hands it the measurement and the
+        mask, and a bare context would grade it with the layer switched off. A
+        generator that declares ``reads_acquisition`` is handed the same context.
         """
+        if (
+            kwargs.get("batch_context") is None
+            and batch_data is not None
+            and self._forward_reads_batch_context()
+        ):
+            kwargs["batch_context"] = self.validation_batch_context(
+                input_batch, target_batch, batch_data
+            )
         if kwargs.get("batch_context") is None and batch_data is not None:
             contrast = _batch_contrast_id(batch_data, input_batch)
             if contrast is not None:
@@ -1322,6 +1361,12 @@ class ReconstructionTrainingStrategy(
                     "contrast_id": contrast,
                 }
         metrics = super().validation_step(input_batch, target_batch, batch_data=batch_data, **kwargs)
+        # Bound by the held-out test pass only; probes lines on the context just scored.
+        saliency = attached_recorder(self)
+        if saliency is not None and type(self).kspace_line_saliency_forward == "single":
+            saliency.observe(
+                self, input_batch, target_batch, kwargs.get("batch_context"), batch_data
+            )
 
         def corrupted_pass() -> dict[str, Any]:
             # The held-out test writer renders the clean prediction only.
@@ -1336,41 +1381,23 @@ class ReconstructionTrainingStrategy(
 
         generator = getattr(self.env, "generator", None) if self.env else None
         metrics.update(corrupted_input_metrics(generator, metrics, corrupted_pass))
+        metrics.update(
+            self._validation_witnesses(input_batch, target_batch, kwargs.get("batch_context"))
+        )
         return metrics
 
-    def _validation_loss(
-        self,
-        raw_prediction: torch.Tensor,
-        target_batch: torch.Tensor,
-        batch_context: dict[str, Any],
-        batch_data: Any,
-    ) -> torch.Tensor | None:
-        """The declared losses on the batch's ``loss_mask``, as training scores them.
+    def _validation_witnesses(
+        self, input_batch: torch.Tensor, target_batch: torch.Tensor, batch_context: Any
+    ) -> dict[str, float]:
+        """A class's extra validation metrics; overriding this keeps validation_step on the DC gate."""
+        return {}
 
-        Only for an arm whose objective is masked (CoNEX); any other arm keeps the
-        mixin's L1. On validation the target is ``val_target_mode``'s reference,
-        not the training repetition, so the value is the objective against it.
-        """
-        raw = _as_aux_mapping(batch_data) if batch_data is not None else {}
-        loss_mask = raw.get("loss_mask") if isinstance(raw, dict) else None
-        if isinstance(loss_mask, dict):
-            loss_mask = loss_mask.get("data")
-        if not isinstance(loss_mask, torch.Tensor):
-            return None
-        loss_context: dict[str, Any] = {"loss_mask": loss_mask.to(raw_prediction.device)}
-        maps = (batch_context or {}).get("coil_sensitivities")
-        if maps is not None:
-            loss_context["coil_sensitivities"] = maps
-        # Past every warm-up gate: the curve is the full objective, not its ramp.
-        output = self.loss_computer.compute(
-            pred=raw_prediction,
-            target=target_batch,
-            epoch=0,
-            iteration=10**9,
-            losses_dict=(getattr(self.env, "losses", None) or {}) if self.env else {},
-            **loss_context,
-        )
-        return output.total if isinstance(output.total, torch.Tensor) else None
+    def _snapshot_context(self) -> dict[str, Any]:
+        """Stamp the NUFFT the non-Cartesian adjoint applied (backend, and on CUDA its libraries)."""
+        extra = super()._snapshot_context()
+        if getattr(self, "_nufft_applied", None) is not None:
+            extra["nufft"] = self._nufft_applied
+        return extra
 
 
 def _batch_contrast_id(batch_data: Any, input_batch: torch.Tensor) -> torch.Tensor | None:

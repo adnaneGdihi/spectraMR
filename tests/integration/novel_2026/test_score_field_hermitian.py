@@ -107,7 +107,7 @@ def test_score_field_strategy_logs_hermitian_residual() -> None:
         input_batch=x,
         target_batch=x,
         epoch=0,
-        batch={},
+        batch={"acquisition_params": torch.full((2, 5), 3.0)},
     )
     assert "score_field_herm_residual" in losses
     assert torch.isfinite(losses["score_field_herm_residual"])

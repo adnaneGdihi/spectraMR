@@ -7,20 +7,9 @@ Quantum-inspired, spiking, and unconventional computing architectures.
 import torch
 import torch.nn as nn
 
+from spectramr.models.blocks.conv_bn import ConvInstanceNormGELU
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
-
-
-class _ConvBN(nn.Module):
-    def __init__(self, in_ch: int, out_ch: int):
-        super().__init__()
-        self.block = nn.Sequential(
-            nn.Conv2d(in_ch, out_ch, 3, padding=1), nn.InstanceNorm2d(out_ch), nn.GELU()
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.block(x)
-
 
 # ---------------------------------------------------------------------------
 # 1. Quantum-Inspired — parameterized quantum circuit simulation on classical HW
@@ -58,13 +47,12 @@ class QuantumInspiredGenerator(nn.Module, IGenerator):
         in_channels: int = 2,
         out_channels: int = 2,
         dim: int = 64,
-        n_layers: int = 6,
-        **kwargs,
+        num_layers: int = 6,
     ):
         super().__init__()
         self.proj_in = nn.Conv2d(in_channels, dim, 1)
-        self.quantum_layers = nn.ModuleList([_QuantumLayer(dim) for _ in range(n_layers)])
-        self.norms = nn.ModuleList([nn.LayerNorm(dim) for _ in range(n_layers)])
+        self.quantum_layers = nn.ModuleList([_QuantumLayer(dim) for _ in range(num_layers)])
+        self.norms = nn.ModuleList([nn.LayerNorm(dim) for _ in range(num_layers)])
         self.proj_out = nn.Conv2d(dim, out_channels, 1)
 
     def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
@@ -99,20 +87,20 @@ class _EntanglementLayer(nn.Module):
 class QuantumUNet(nn.Module, IGenerator):
     """U-Net with quantum-inspired entanglement layers at each level."""
 
-    def __init__(
-        self, in_channels: int = 2, out_channels: int = 2, base_features: int = 32, **kwargs
-    ):
+    def __init__(self, in_channels: int = 2, out_channels: int = 2, base_features: int = 32):
         super().__init__()
         bf = base_features
-        self.enc1 = nn.Sequential(_ConvBN(in_channels, bf), _EntanglementLayer(bf))
-        self.enc2 = nn.Sequential(nn.MaxPool2d(2), _ConvBN(bf, bf * 2), _EntanglementLayer(bf * 2))
+        self.enc1 = nn.Sequential(ConvInstanceNormGELU(in_channels, bf), _EntanglementLayer(bf))
+        self.enc2 = nn.Sequential(
+            nn.MaxPool2d(2), ConvInstanceNormGELU(bf, bf * 2), _EntanglementLayer(bf * 2)
+        )
         self.bottleneck = nn.Sequential(
-            nn.MaxPool2d(2), _ConvBN(bf * 2, bf * 4), _EntanglementLayer(bf * 4)
+            nn.MaxPool2d(2), ConvInstanceNormGELU(bf * 2, bf * 4), _EntanglementLayer(bf * 4)
         )
         self.up2 = nn.ConvTranspose2d(bf * 4, bf * 2, 2, stride=2)
-        self.dec2 = nn.Sequential(_ConvBN(bf * 4, bf * 2), _EntanglementLayer(bf * 2))
+        self.dec2 = nn.Sequential(ConvInstanceNormGELU(bf * 4, bf * 2), _EntanglementLayer(bf * 2))
         self.up1 = nn.ConvTranspose2d(bf * 2, bf, 2, stride=2)
-        self.dec1 = nn.Sequential(_ConvBN(bf * 2, bf), _EntanglementLayer(bf))
+        self.dec1 = nn.Sequential(ConvInstanceNormGELU(bf * 2, bf), _EntanglementLayer(bf))
         self.head = nn.Conv2d(bf, out_channels, 1)
 
     def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
@@ -158,7 +146,6 @@ class SpikingNeuralNetworkGenerator(nn.Module, IGenerator):
         out_channels: int = 2,
         base_features: int = 32,
         n_steps: int = 4,
-        **kwargs,
     ):
         super().__init__()
         bf = base_features
@@ -195,13 +182,14 @@ class SpinGlassInspiredGenerator(nn.Module, IGenerator):
         in_channels: int = 2,
         out_channels: int = 2,
         base_features: int = 32,
-        n_relax: int = 5,
-        **kwargs,
+        num_relax: int = 5,
     ):
         super().__init__()
         bf = base_features
-        self.n_relax = n_relax
-        self.init = nn.Sequential(_ConvBN(in_channels, bf), nn.Conv2d(bf, out_channels, 1))
+        self.n_relax = num_relax
+        self.init = nn.Sequential(
+            ConvInstanceNormGELU(in_channels, bf), nn.Conv2d(bf, out_channels, 1)
+        )
         # Coupling (nearest-neighbor interaction)
         self.coupling = nn.Conv2d(
             out_channels, out_channels, 3, padding=1, groups=out_channels, bias=False

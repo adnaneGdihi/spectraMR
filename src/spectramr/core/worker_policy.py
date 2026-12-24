@@ -78,8 +78,7 @@ def clamp_worker_count(
     Returns:
         The :class:`WorkerDecision`. ``workers`` is ``0`` iff ``declared`` is
         ``0`` — a declared ``0`` means "load in the main process", a deliberate
-        choice (and ``validation.loader``'s default), so it passes through
-        untouched. The floor is otherwise ``1``, which is what makes the
+        choice, so it passes through untouched. The floor is otherwise ``1``, which is what makes the
         ``num_workers=0 + persistent_workers=True`` combination that torch
         raises on unreachable by construction.
     """

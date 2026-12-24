@@ -63,14 +63,6 @@ class SliceToVolumeGenerator(nn.Module, IGenerator):
         )
 
     def _make_encoder_block(self, in_channels: int, out_channels: int) -> nn.Module:
-        """_make_encoder_block.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-        Returns:
-            nn.Module: Description.
-        """
         return nn.Sequential(
             nn.Conv2d(in_channels, out_channels, kernel_size=3, stride=2, padding=1),
             nn.BatchNorm2d(out_channels),
@@ -83,15 +75,6 @@ class SliceToVolumeGenerator(nn.Module, IGenerator):
         out_channels: int,
         final_layer: bool = False,
     ) -> nn.Module:
-        """_make_decoder_block.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            final_layer (bool): Description.
-        Returns:
-            nn.Module: Description.
-        """
         if not final_layer:
             return nn.Sequential(
                 nn.ConvTranspose3d(
@@ -119,20 +102,7 @@ class SliceToVolumeGenerator(nn.Module, IGenerator):
         """Forward pass through the generator.
 
         Args:
-            x: Input tensor of shape (N, C, D, H, W)
-
-        forward method for SliceToVolumeGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            x: Input tensor of shape (N, C, D, H, W)"""
         batch_size, channels, depth, h, w = x.shape
 
         # Process each slice independently with the 2D encoder

@@ -1,24 +1,22 @@
 """Factory helpers for registered generators, discriminators, and more.
 
-This module centralizes alias resolution, validation, and instantiation for the
-model families exposed through ``ModelFactory``. Component-specific helpers
-delegate to :func:`_create_registered_model` so new registries and fallback
-policies can be wired in one place.
+Validation and instantiation for the model families exposed through
+``ModelFactory``; component-specific helpers delegate to
+:func:`_create_registered_model`. Names are resolved by the registries.
 """
 
-import importlib
 import inspect
 import logging
-from typing import TYPE_CHECKING, Any, Optional, cast
-
-if TYPE_CHECKING:
-    from spectramr.config.schemas.training import TrainingConfigSchema as TrainingConfig
+from typing import Any, Optional, cast
 
 import torch
 from torch import nn
 
+from spectramr.core.compute_device import resolve_torch_device
 from spectramr.models.constants import DEFAULT_DIFFUSION_TIMESTEPS
+from spectramr.models.constructor_filter import declared_constructor_kwargs
 from spectramr.models.errors import ModelCreationError
+from spectramr.models.factories.declared_dump import dump_declared
 
 # NOTE (2026-07-02): the ``import spectramr.models.sota_registry`` block that
 # lived here is gone — sota_registry is a deprecated no-op shim. SOTA models
@@ -27,91 +25,100 @@ from spectramr.models.errors import ModelCreationError
 # Import diffusion implementations
 # Presets imported from external file to reduce bloat
 from spectramr.models.factories.presets import DIFFUSION_CONFIGS, DIFFUSION_PROCESSES
+from spectramr.models.former_names import retired_model_hint
 from spectramr.models.interfaces import IDiscriminator, IGenerator, IModel
-from spectramr.models.registry import is_strict_kwargs
 
-#: Module logger. Its absence was not cosmetic: `create_model` and
-#: `_create_diffusion_model_internal` each open with a bare `logger.debug`,
-#: so both raised NameError on their FIRST statement, for every caller and
-#: every config. That is why `spectramr predict` / `make` failed on every
-#: arm -- not only the 12 that trip the kspace_log_scaled guard behind it.
+#: Module logger; `_create_diffusion_model_internal` opens with `logger.debug`.
 #: ruff had been reporting all five sites as F821 the whole time.
 logger = logging.getLogger(__name__)
 
 
 # Component classes for ModelFactory (inlined for consolidation)
 class ModelRegistry:
-    """Registry for managing generator and discriminator classes."""
+    """Generator/discriminator view over ``MODEL_REGISTRY``, read live on every lookup.
+
+    It held a copy taken at construction, so a model registered after a factory was cached
+    (a plugin, or a stub) stayed invisible to it: a second name -> class table. Only names bound
+    on this instance through ``register_*`` are stored here, and they shadow the global entry.
+    """
 
     def __init__(self):
-        """__init__."""
-        self._generators: dict[str, type[IGenerator]] = {}
-        self._discriminators: dict[str, type[IDiscriminator]] = {}
-
-        # Sync with global registry, bucketing on the role each registration
-        # DECLARES rather than one guessed from its base classes.
-        #
-        # This used to read ``issubclass(cls, IDiscriminator)`` with an
-        # ``else: # Default to generator for backward compatibility`` tail.
-        # Only 10 of the framework's discriminators subclass that interface,
-        # so 9 more -- domain_discriminator, frequency_domain_discriminator,
-        # kan_discriminator, kspace_discriminator, ldm_latent_discriminator,
-        # ldm_multiscale_latent_discriminator, ldm_patch_latent_discriminator,
-        # stargan_v2_discriminator, wasserstein_discriminator -- fell through
-        # to the generator bucket, and ``create_discriminator`` then raised
-        # "Discriminator type '<x>' not registered" for each. A live build
-        # failure for any GAN arm naming one of them, produced by a
-        # classifier that could not report its own uncertainty (#1932).
-        #
-        # The import is NOT wrapped in try/except ImportError. The old bare
-        # ``except ImportError: pass`` left BOTH buckets empty and silent, so
-        # every create_generator and create_discriminator call reported its
-        # name as unregistered -- a failure indistinguishable from an empty
-        # registry (non-negotiable 3). spectramr.models.registry is a
-        # first-party module; if it cannot import, that is not a condition to
-        # degrade past.
+        # No try/except: a first-party registry that cannot import is a packaging bug (rule 3).
         import spectramr.models.registry as global_registry
+        from spectramr.models.init_registry import populate_model_registry
 
-        for name, metadata in global_registry.list_models().items():
-            cls = metadata.get("class")
-            if cls is None:
-                continue
-            if metadata.get("role") == "discriminator":
-                self._discriminators[name] = cls
-            else:
-                self._generators[name] = cls
+        populate_model_registry()
+        self._global = global_registry
+        self._bound: dict[str, dict[str, type]] = {"generator": {}, "discriminator": {}}
+
+    def _table(self, role: str) -> dict[str, type]:
+        """Every name whose declared role is ``role`` (not a guess from its base classes, #1932)."""
+        table = {
+            name: meta["class"]
+            for name, meta in self._global.MODEL_REGISTRY.items()
+            if meta.get("class") is not None and (meta.get("role") == "discriminator") == (role == "discriminator")
+        }
+        other = self._bound["discriminator" if role == "generator" else "generator"]
+        for name in other:
+            table.pop(name, None)
+        table.update(self._bound[role])
+        return table
+
+    def _lookup(self, role: str, name: str) -> type | None:
+        for bound_role, bound in self._bound.items():
+            if name in bound:
+                return bound[name] if bound_role == role else None
+        meta = self._global.MODEL_REGISTRY.get(name)
+        if meta is None or meta.get("class") is None:
+            return None
+        is_disc = meta.get("role") == "discriminator"
+        return meta["class"] if is_disc == (role == "discriminator") else None
+
+    @property
+    def _generators(self) -> dict[str, type]:
+        return self._table("generator")
+
+    @property
+    def _discriminators(self) -> dict[str, type]:
+        return self._table("discriminator")
 
     def register_generator(self, name: str, generator_class: type[IGenerator]) -> None:
         """Register a generator class."""
-        self._generators[name] = generator_class
+        self._bound["discriminator"].pop(name, None)
+        self._bound["generator"][name] = generator_class
 
     def register_discriminator(self, name: str, discriminator_class: type[IDiscriminator]) -> None:
         """Register a discriminator class."""
-        self._discriminators[name] = discriminator_class
+        self._bound["generator"].pop(name, None)
+        self._bound["discriminator"][name] = discriminator_class
 
     def has_generator(self, name: str) -> bool:
         """Check if a generator is registered."""
-        return name in self._generators
+        return self._lookup("generator", name) is not None
 
     def has_discriminator(self, name: str) -> bool:
         """Check if a discriminator is registered."""
-        return name in self._discriminators
+        return self._lookup("discriminator", name) is not None
+
+    def bound_generator_class(self, name: str) -> type | None:
+        """The class explicitly bound to ``name`` (shadowing the registry), else ``None``."""
+        return self._bound["generator"].get(name)
 
     def get_generator_class(self, name: str) -> type | None:
         """Get a registered generator class."""
-        return self._generators.get(name)
+        return self._lookup("generator", name)
 
     def get_discriminator_class(self, name: str) -> type | None:
         """Get a registered discriminator class."""
-        return self._discriminators.get(name)
+        return self._lookup("discriminator", name)
 
     def get_available_generators(self) -> list[str]:
         """Get list of available generator names."""
-        return list(self._generators.keys())
+        return list(self._generators)
 
     def get_available_discriminators(self) -> list[str]:
         """Get list of available discriminator names."""
-        return list(self._discriminators.keys())
+        return list(self._discriminators)
 
 
 _DIFFUSION_UNET_FILTER = {"acceleration_config", "features", "time_dim", "hidden_dims", "num_resblocks", "param_group"}
@@ -131,12 +138,7 @@ class ParameterMapper:
     """Component for mapping parameters between different model types."""
 
     def __init__(self):
-        """__init__."""
-        self._model_specific_mappings = {
-            "vit_kan": {
-                "num_heads": "heads",  # Map num_heads -> heads
-            },
-        }
+        self._model_specific_mappings: dict[str, dict[str, str]] = {}
 
         # The diffusion-denoiser UNet is the configurable UNet with these options on.
         self._model_default_kwargs = {
@@ -157,11 +159,7 @@ class ParameterMapper:
                 "chi_square_guidance",
                 "num_heads",
                 "input_type",
-                "z_dim",
-                "weight_init_type",
-                "weight_init_gain",
-                "weight_init_activation",
-                "apply_weight_init",
+                "latent_dim",
                 "image_size",
                 "features",
                 "feature_dim",
@@ -179,7 +177,6 @@ class ParameterMapper:
             },
             "rectified_flow": {
                 "acceleration_config",
-                "features",
                 "feature_dim",
                 "num_layers",
                 "use_attention",
@@ -245,11 +242,7 @@ class ParameterMapper:
                 "ema_decay",
                 "ema_update_every",
                 "input_type",
-                "z_dim",
-                "weight_init_type",
-                "weight_init_gain",
-                "weight_init_activation",
-                "apply_weight_init",
+                "latent_dim",
             },
             "vit_kan": {
                 "acceleration_config",
@@ -271,8 +264,6 @@ class ParameterMapper:
             },
             "pin_nerf": {
                 "acceleration_config",
-                "weight_init_type",
-                "apply_weight_init",
                 "norm_type",
                 "act_type",
                 "dropout_p",
@@ -290,8 +281,6 @@ class ParameterMapper:
             },
             "fno": {
                 "acceleration_config",
-                "weight_init_type",
-                "apply_weight_init",
                 "norm_type",
                 "act_type",
                 "dropout_p",
@@ -299,7 +288,6 @@ class ParameterMapper:
             "graph_unet": {
                 "acceleration_config",
                 "num_layers",
-                "num_heads",
                 "use_mc_dropout",
                 "mc_dropout_p",
                 "cold_schedule",
@@ -350,25 +338,14 @@ class ParameterMapper:
         return result
 
     def map_discriminator_params(self, model_type: str, **kwargs) -> dict[str, Any]:
-        """Map parameters for discriminator creation.
-
-        Handles known parameter aliases between YAML configs and discriminator
-        constructors (e.g., ``num_layers`` → ``n_layers`` for PatchGAN).
-        """
-        result = dict(kwargs)
-
-        # PatchGAN uses 'n_layers' but YAML configs often specify 'num_layers'
-        if "num_layers" in result and "n_layers" not in result:
-            result["n_layers"] = result.pop("num_layers")
-
-        return result
+        """Map parameters for discriminator creation: none is renamed, every name is the constructor's."""
+        return dict(kwargs)
 
 
 class ActivationManager:
     """Component for managing activation functions in models."""
 
     def __init__(self):
-        """__init__."""
         pass
 
     def apply_activation(self, model: nn.Module, model_type: str) -> nn.Module:
@@ -380,11 +357,6 @@ class ModelValidator:
     """Component for validating model creation parameters."""
 
     def __init__(self, registry: ModelRegistry):
-        """__init__.
-
-        Args:
-            registry (ModelRegistry): Description.
-        """
         self._registry = registry
 
     def validate_generator_params(self, model_type: str, **kwargs) -> None:
@@ -394,101 +366,6 @@ class ModelValidator:
     def validate_discriminator_params(self, model_type: str, **kwargs) -> None:
         """Validate discriminator parameters."""
         pass
-
-
-def _filter_kwargs_to_signature(
-    mapped: dict[str, Any],
-    target_class: type | None,
-    *,
-    logger_: Any,
-    site: str,
-    role: str = "",
-    declared: frozenset[str] | None = None,
-    strict: bool = False,
-) -> dict[str, Any]:
-    """Drop kwargs the target's ``__init__`` cannot accept, and RECORD the drop.
-
-    ``strict=True`` (``register_model(strict_kwargs=True)``) additionally RAISES
-    when a key the arm declared in ``model_kwargs`` is dropped: an unread knob
-    must fail the build, not vanish.
-
-    The filtering itself is deliberate and stays: injecting ``model_kwargs`` and
-    physics config into a constructor that never declared those parameters is a
-    supported flexibility path, and removing it would break the corpus. What was
-    not acceptable is that the drop was invisible. This function computed
-    ``rejected``, logged it at ``debug`` — a level no production run enables —
-    and discarded it, in three separate copies of the same block.
-
-    That is how ``validation.sampler_steps`` was lost: it had a schema field, a
-    resolver and a call site, and still died here, so the ldm cohort ran 1000 NFE
-    instead of the declared 25 (#480). Nothing in any artifact said so.
-
-    Now each dropped key becomes a ``DROPPED_UNCONSUMED_KWARG`` record naming the
-    consumer that refused it, so ``resolved_config.json`` carries the evidence.
-    Recording is separated from the decision to raise: ``scheduler_resolution``
-    and ``optimization_builder`` must raise on an unroutable knob, this seam must
-    not, but both must be visible.
-    """
-    from spectramr.core.component_signature import signature_contract
-    from spectramr.core.execution_ledger import SubstitutionClass, unconsumed_keys
-
-    if target_class is None:
-        # A registry miss is the caller's error to report, not ours to mask.
-        return mapped
-
-    contract = signature_contract(target_class)
-    label = f"{target_class.__name__}{f' {role}' if role else ''}"
-
-    if contract.accepts_var_kwargs:
-        # Nothing is dropped — but acceptance into ``**kwargs`` is not
-        # consumption, and staying silent here is the same invisibility the
-        # DROPPED record exists to break (#878).
-        #
-        # Scoped to AUTHOR-DECLARED keys only. `GeneratorBuilder.build()`
-        # opportunistically forwards every top-level `model.*` field on the
-        # chance the constructor wants it; recording those would bury the
-        # `model_kwargs` entries that are the actual signal under one record per
-        # schema field per arm. `declared=None` (every caller that cannot tell
-        # the two apart) therefore records nothing.
-        if declared:
-            unconsumed_keys(
-                {k: v for k, v in mapped.items() if k in declared},
-                contract.accepted,
-                site=site,
-                stage="model_build",
-                consumer=f"{label}.__init__(**kwargs)",
-                class_id=SubstitutionClass.EXTRA_ALLOW_UNTYPED,
-            )
-        return mapped
-
-    if not contract.owner:
-        # No class in the MRO defines __init__ (only nn.Module/object do), so
-        # there is no contract to filter against. Passing through unfiltered.
-        #
-        # The previous inline reading called `inspect.signature(cls.__init__)`,
-        # which reports nn.Module's `(*args, **kwargs)` here and so took the
-        # var-kwargs branch above. Same outcome — pass through — but for a
-        # reason that was wrong, and that reason is the PR #718 bug class.
-        return mapped
-
-    rejected = unconsumed_keys(
-        mapped,
-        contract.accepted,
-        site=site,
-        stage="model_build",
-        consumer=f"{label}.__init__",
-    )
-    if not rejected:
-        return mapped
-    unread = sorted(k for k in rejected if declared and k in declared)
-    if strict and unread:
-        raise ModelCreationError(
-            f"{label}.__init__ does not accept model_kwargs {unread}; the constructor "
-            f"has no **kwargs, so they would be silently dropped. Fix the key name "
-            f"or remove it from the arm."
-        )
-    logger_.debug(f"[ModelCreator] Stripping invalid kwargs for {label}: {rejected}")
-    return {k: v for k, v in mapped.items() if k in contract.accepted}
 
 
 class ModelCreator:
@@ -501,14 +378,6 @@ class ModelCreator:
         validator: ModelValidator,
         activation_manager: ActivationManager,
     ):
-        """__init__.
-
-        Args:
-            registry (ModelRegistry): Description.
-            parameter_mapper (ParameterMapper): Description.
-            validator (ModelValidator): Description.
-            activation_manager (ActivationManager): Description.
-        """
         self._registry = registry
         self._parameter_mapper = parameter_mapper
         self._validator = validator
@@ -516,31 +385,49 @@ class ModelCreator:
         self._activation_manager = activation_manager
         self._logger = logging.getLogger(__name__)
 
-        # Registry-based handler dispatcher for special model creation logic
-        # O(1) lookup instead of O(n) if/elif chains
-        self._special_handlers = {
-            "pggs_pipeline": self._handle_pggs_pipeline,
-            "uncertainty_wrapper": self._handle_uncertainty_wrapper,
-            "adversarial_purification": self._handle_adversarial_purification,
-        }
+    @property
+    def parameter_mapper(self) -> ParameterMapper:
+        """The mapper :meth:`create_generator` renames kwargs with."""
+        return self._parameter_mapper
 
-        # Diffusion wrappers that require denoising model
-        self._diffusion_wrappers = {
-            "laplace_diffusion",
-            "laplace_diffusion_generator",
-            "rician_diffusion",
-            "rician_diffusion_generator",
-            "score_based_diffusion",
-            "score_based_diffusion_generator",
-            "cold_diffusion",
-            "chi_square_diffusion",
-            "chi_square_diffusion_generator",
-            "consistency_model",
-            "consistency_model_generator",
+    def bound_generator_class(self, model_type: str) -> type | None:
+        """The class bound by the factory over the registry's for ``model_type``, else ``None``."""
+        return self._registry.bound_generator_class(model_type)
+
+    def generator_kwargs_route(self, model_type: str) -> tuple[str, type | None]:
+        """How :meth:`create_generator` routes ``model_type``'s kwargs, and the class it builds.
+
+        Every model takes the one route, ``"direct"``: the mapper, then the constructor.
+        """
+        return "direct", self._registry.get_generator_class(model_type)
+
+    def _drop_undeclared_injections(
+        self,
+        model_type: str,
+        generator_class: type,
+        mapped: dict[str, Any],
+        declared_keys: frozenset[str],
+    ) -> dict[str, Any]:
+        """``mapped`` without the injected keys the constructor does not take.
+
+        An author-declared key always passes: the judge refused it before the build if the
+        constructor does not declare it, so a miss here raises in the constructor.
+        """
+        from spectramr.models.constructor_schema import (
+            Declaration,
+            class_constructor_schema,
+            read_schema,
+        )
+
+        mapper = self._parameter_mapper
+        authored = set(mapper.map_generator_params(model_type, **dict.fromkeys(declared_keys)))
+        schema = class_constructor_schema(generator_class, model_type)
+        takes = (Declaration.NAMED, Declaration.READ)
+        return {
+            k: v
+            for k, v in mapped.items()
+            if k in authored or schema.uses_var_kwargs or read_schema(schema, k) in takes
         }
-        # Register diffusion wrappers with handler
-        for wrapper_type in self._diffusion_wrappers:
-            self._special_handlers[wrapper_type] = self._handle_diffusion_wrapper
 
     def create_generator(
         self,
@@ -549,50 +436,30 @@ class ModelCreator:
         _declared_keys: frozenset[str] | None = None,
         **kwargs,
     ) -> IGenerator:
-        """Create a generator instance using registry-based handler dispatch.
-
-        Uses O(1) handler lookup instead of O(n) if/elif chains.
-        Special handlers registered in __init__ for complex model creation logic.
+        """Create a generator instance from the registry.
 
         ``_declared_keys`` names the subset of ``kwargs`` the ARM actually wrote
-        (``model.model_kwargs``), as opposed to the top-level ``model.*`` fields
-        ``GeneratorBuilder.build()`` forwards opportunistically. Only the former
-        is worth reporting when a ``**kwargs`` constructor swallows it — see
-        :func:`_filter_kwargs_to_signature`. Keyword-only and underscore-led so
-        it cannot collide with a YAML-authored model parameter; ``None`` (every
-        caller that cannot distinguish the two) reports nothing.
+        (``model.model_kwargs``); every other key (``in_channels``, ``out_channels``, the swept
+        ``model.*`` fields) is injected only where the constructor takes it. ``None`` (every
+        caller that cannot tell the two apart) treats every key as injected. Keyword-only and
+        underscore-led so it cannot collide with a YAML-authored model parameter.
         """
-        # Check if this model type has a special handler (O(1) dict lookup)
-        if model_type in self._special_handlers:
-            handler = self._special_handlers[model_type]
-            return handler(model_type, **kwargs)
-
-        # Generic path for all other models
         if not self._registry.has_generator(model_type):
-            raise ModelCreationError(f"Generator type '{model_type}' not registered")
+            raise ModelCreationError(
+                f"Generator type '{model_type}' not registered.{retired_model_hint(model_type)}"
+            )
 
         generator_class = self._registry.get_generator_class(model_type)
 
         # [FIX] Sanitize input kwargs by converting Pydantic models to dicts
         # This prevents AttributeError: 'Schema' object has no attribute 'get' in older models
-        clean_kwargs = {
-            k: v.model_dump() if hasattr(v, "model_dump") else v for k, v in kwargs.items()
-        }
+        clean_kwargs = {k: dump_declared(v) for k, v in kwargs.items()}
 
         mapped_params = self._parameter_mapper.map_generator_params(model_type, **clean_kwargs)
         self._validator.validate_generator_params(model_type, **mapped_params)
 
-        # [FIX] Filter kwargs against constructor signature to prevent
-        # "unexpected keyword argument" when model_kwargs or physics
-        # config inject keys (use_dc, bottleneck_only, num_grids, etc.)
-        # that the generator's __init__ doesn't accept.
-        mapped_params = _filter_kwargs_to_signature(
-            mapped_params,
-            generator_class,
-            logger_=self._logger,
-            site="spectramr.models.factories.model_factory:create_generator",
-            declared=_declared_keys,
-            strict=is_strict_kwargs(model_type),
+        mapped_params = self._drop_undeclared_injections(
+            model_type, generator_class, mapped_params, _declared_keys or frozenset()
         )
 
         # [FIX] Coerce list-valued params to scalars ONLY when the constructor
@@ -608,8 +475,10 @@ class ModelCreator:
             "hidden_dim",
             "latent_dim",
             "embed_dim",
+            "embedding_dim",
             "num_coils",
             "num_unrolls",
+            "num_cascades",
             "num_stages",
             "features",
         }
@@ -696,162 +565,6 @@ class ModelCreator:
             )
         return generator
 
-    def _handle_pggs_pipeline(self, model_type: str, **kwargs) -> IGenerator:
-        """Handler for PGGS Pipeline creation (instantiate sub-models)."""
-        pags_config = kwargs.pop("pags_model", None)
-        lpd_config = kwargs.pop("lpd_model", None)
-
-        if not pags_config:
-            raise ModelCreationError("PGGS Pipeline requires 'pags_model' config")
-
-        if isinstance(pags_config, dict):
-            pags_type = pags_config.pop("model_type", None) or pags_config.pop(
-                "type", "physics_aware_gaussian_splatter"
-            )
-            # Clean nested config
-            if "model_kwargs" in pags_config:
-                pags_config.update(pags_config.pop("model_kwargs"))
-
-            # Map alias-safe keys
-            if "input_ch" in pags_config:
-                pags_config["in_channels"] = pags_config.pop("input_ch")
-            if "output_ch" in pags_config:
-                pags_config["out_channels"] = pags_config.pop("output_ch")
-
-            # Create PAGS
-            kwargs["medgs_model"] = self.create_generator(pags_type, **pags_config)
-
-        if lpd_config and isinstance(lpd_config, dict):
-            lpd_type = lpd_config.pop("model_type", None) or lpd_config.pop(
-                "type", "latent_gaussian_diffusion"
-            )
-            if "model_kwargs" in lpd_config:
-                lpd_config.update(lpd_config.pop("model_kwargs"))
-
-            # Map alias-safe keys
-            if "input_ch" in lpd_config:
-                lpd_config["in_channels"] = lpd_config.pop("input_ch")
-            if "output_ch" in lpd_config:
-                lpd_config["out_channels"] = lpd_config.pop("output_ch")
-
-            # Create LPD
-            kwargs["lpd_model"] = self.create_generator(lpd_type, **lpd_config)
-        elif lpd_config is None:
-            kwargs["lpd_model"] = None
-
-        if not self._registry.has_generator(model_type):
-            raise ModelCreationError(f"Generator type '{model_type}' not registered")
-
-        generator_class = self._registry.get_generator_class(model_type)
-        return generator_class(**kwargs)
-
-    def _handle_uncertainty_wrapper(self, model_type: str, **kwargs) -> IGenerator:
-        """Handler for uncertainty wrapper to instantiate base model."""
-        base_model_type = kwargs.pop("base_model_type", None)
-        if not base_model_type:
-            raise ModelCreationError("uncertainty_wrapper requires 'base_model_type' argument")
-
-        # Recursively create base model
-        wrapper_keys = {
-            "mc_dropout_p",
-            "use_deep_ensemble",
-            "n_ensemble",
-            "use_epistemic_uncertainty",
-            "use_aleatoric_uncertainty",
-        }
-
-        wrapper_kwargs = {k: v for k, v in kwargs.items() if k in wrapper_keys}
-        base_kwargs = {k: v for k, v in kwargs.items() if k not in wrapper_keys}
-
-        base_model = self.create_generator(base_model_type, **base_kwargs)
-
-        generator_class = self._registry.get_generator_class(model_type)
-        wrapper_kwargs["base_model"] = base_model
-
-        generator = generator_class(**wrapper_kwargs)
-        return generator
-
-    def _handle_adversarial_purification(self, model_type: str, **kwargs) -> IGenerator:
-        """Handler for adversarial purification with nested diffusion model."""
-        base_config = kwargs.pop("base_diffusion_config", {})
-        inner_type = base_config.get("base_model_type", "conditional_diffusion_generator")
-        inner_kwargs = base_config.get("base_model_kwargs", {})
-
-        # Remap inner channels if needed
-        if "inner_in_channels" in inner_kwargs:
-            inner_kwargs["in_channels"] = inner_kwargs.pop("inner_in_channels")
-        if "inner_out_channels" in inner_kwargs:
-            inner_kwargs["out_channels"] = inner_kwargs.pop("inner_out_channels")
-
-        inner_model = self.create_generator(inner_type, **inner_kwargs)
-        kwargs["base_model"] = inner_model
-
-        if not self._registry.has_generator(model_type):
-            raise ModelCreationError(f"Generator type '{model_type}' not registered")
-
-        generator_class = self._registry.get_generator_class(model_type)
-        return generator_class(**kwargs)
-
-    def _handle_diffusion_wrapper(self, model_type: str, **kwargs) -> IGenerator:
-        """Handler for diffusion wrappers that require a denoising model."""
-        denoising_config = kwargs.pop("denoising_model", None)
-        if not denoising_config or not isinstance(denoising_config, dict):
-            raise ModelCreationError(
-                f"{model_type} requires 'denoising_model' configuration dictionary"
-            )
-
-        # Extract inner model type and kwargs
-        inner_type = denoising_config.pop("type", denoising_config.pop("model_type", None))
-        if not inner_type:
-            raise ModelCreationError("denoising_model config must specify 'type' or 'model_type'")
-
-        # Map input_channels/output_channels back to in_channels/out_channels
-        if "input_channels" in denoising_config:
-            denoising_config["in_channels"] = denoising_config.pop("input_channels")
-        if "output_channels" in denoising_config:
-            denoising_config["out_channels"] = denoising_config.pop("output_channels")
-
-        # Inject top-level channels if available and remove from kwargs
-        # This prevents "unexpected keyword argument" for wrapper init
-        # and ensures inner model gets correct channels.
-        top_in_ch = kwargs.pop("in_channels", None)
-        top_out_ch = kwargs.pop("out_channels", None)
-
-        if top_in_ch is not None and "in_channels" not in denoising_config:
-            denoising_config["in_channels"] = top_in_ch
-        if top_out_ch is not None and "out_channels" not in denoising_config:
-            denoising_config["out_channels"] = top_out_ch
-
-        # Recursively create inner model
-        inner_model = self.create_generator(inner_type, **denoising_config)
-
-        if not self._registry.has_generator(model_type):
-            raise ModelCreationError(f"Generator type '{model_type}' not registered")
-
-        generator_class = self._registry.get_generator_class(model_type)
-
-        # Filter kwargs using parameter mapper to remove invalid keys
-        # that were meant for the inner model or unused.
-        mapped_wrapper_params = self._parameter_mapper.map_generator_params(model_type, **kwargs)
-        mapped_wrapper_params["denoising_model"] = inner_model
-
-        # [FIX] Filter against the wrapper constructor's signature so that
-        # top-level config.model.* fields forwarded by GeneratorBuilder.build()
-        # (base_channels, depth, spatial_dims, …) don't raise
-        # "unexpected keyword argument" when the wrapper's __init__ is narrow
-        # (laplace/rician_diffusion_generator only accept denoising_model,
-        # timesteps, beta_schedule, device).
-        mapped_wrapper_params = _filter_kwargs_to_signature(
-            mapped_wrapper_params,
-            generator_class,
-            logger_=self._logger,
-            site="spectramr.models.factories.model_factory:diffusion_wrapper",
-            role="wrapper",
-        )
-
-        generator = generator_class(**mapped_wrapper_params)
-        return generator
-
     def create_discriminator(self, model_type: str, **kwargs) -> IDiscriminator:
         """Create a discriminator instance."""
         if not self._registry.has_discriminator(model_type):
@@ -859,28 +572,16 @@ class ModelCreator:
 
         discriminator_class = self._registry.get_discriminator_class(model_type)
         # [FIX] Sanitize input kwargs by converting Pydantic models to dicts
-        clean_kwargs = {
-            k: v.model_dump() if hasattr(v, "model_dump") else v for k, v in kwargs.items()
-        }
+        clean_kwargs = {k: dump_declared(v) for k, v in kwargs.items()}
 
         mapped_params = self._parameter_mapper.map_discriminator_params(model_type, **clean_kwargs)
         self._validator.validate_discriminator_params(model_type, **mapped_params)
 
-        # [FIX] Filter kwargs against constructor signature to prevent
-        # "unexpected keyword argument" errors (same guard as generators).
-        try:
-            sig = inspect.signature(discriminator_class.__init__)
-            params = sig.parameters
-            has_var_keyword = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-            if not has_var_keyword:
-                mapped_params = _filter_kwargs_to_signature(
-                    mapped_params,
-                    discriminator_class,
-                    logger_=self._logger,
-                    site="spectramr.models.factories.model_factory:create_discriminator",
-                )
-        except (ValueError, TypeError):
-            pass
+        mapped_params = declared_constructor_kwargs(
+            discriminator_class,
+            mapped_params,
+            site="spectramr.models.factories.model_factory:create_discriminator",
+        )
 
         # [LOGGING] Trace creation
         self._logger.info(
@@ -904,7 +605,6 @@ class DiscriminatorPairer:
     """Component for creating balanced generator-discriminator pairs."""
 
     def __init__(self):
-        """__init__."""
         pass
 
     def pair_discriminator(self, generator_type: str, discriminator_type: str | None = None) -> str:
@@ -998,7 +698,7 @@ class ModelFactory:
         "disc_depth",
         "disc_channels",
         "ndf",
-        "n_layers",
+        "num_layers",
     }
 
     def __init__(
@@ -1009,7 +709,6 @@ class ModelFactory:
         validator: ModelValidator | None = None,
         model_creator: ModelCreator | None = None,
         discriminator_pairer: DiscriminatorPairer | None = None,
-        **kwargs: Any,
     ):
         """Initialize the ModelFactory with SOLID components.
 
@@ -1020,16 +719,7 @@ class ModelFactory:
         the primitive the canonical builder chain itself calls
         (``GeneratorBuilder.build``), and model-internal composers reach it
         because ``check_layering.sh`` forbids ``models/ -> infrastructure/``.
-        The deprecation lives on :meth:`create_model`, which is the surface
-        being retired -- see the note there.
         """
-        strict_kwargs_default = kwargs.pop("strict_kwargs_default", False)
-        if kwargs:
-            # ``**kwargs`` exists for the one legacy key above; anything else is
-            # a misspelt or retired option (``unknown_model_policy`` was one),
-            # and swallowing it is the silent fallback non-negotiable 3 forbids.
-            raise TypeError(f"ModelFactory got unexpected keyword argument(s): {sorted(kwargs)}")
-
         # Initialize SOLID components using composition (with DI support)
         # Extract components from parameters or use defaults
         registry = registry or ModelRegistry()
@@ -1048,7 +738,6 @@ class ModelFactory:
         )
         self._pairer = discriminator_pairer or DiscriminatorPairer()
 
-        self._strict_kwargs_default = bool(strict_kwargs_default)
         # LAZY IMPORT: Avoid circular import with loss_cache
         from spectramr.infrastructure.training.loss_cache import LossModuleCache
 
@@ -1133,772 +822,12 @@ class ModelFactory:
         return instance.create_generator(model_type, **creation_kwargs)
 
     def _register_all_models(self) -> None:
-        """Register all available generator and discriminator models.
+        """Bind the one name MODEL_REGISTRY cannot hold.
 
-        Split into tiered import blocks to prevent single
-        dependency failure from crashing entire model registry.
+        Every other name is read live from MODEL_REGISTRY by ``ModelRegistry``. The class
+        ``pggs_pipeline`` builds lives in ``application/``, which the model registry walk may not
+        import (non-negotiable 5), so this name alone is still bound here.
         """
-
-        # --- Tier 1: Core Models (MUST succeed) ---
-        # These are zero-dependency, essential models. Failure here is fatal.
-        try:
-            from ..discriminators.patchgan_discriminator import PatchGANDiscriminator
-            from ..generators import (
-                AttentionUNetGenerator,
-                EnhancedUNetGenerator,
-                StandardUNetGenerator,
-                UNetGenerator,
-            )
-            from ..generators.convolution_variants import EnhancedUNet
-
-            self._registry.register_generator("standard_unet", StandardUNetGenerator)
-            self._registry.register_generator("unet", UNetGenerator)
-            # ``EnhancedUNetGenerator`` IS ``UNet`` -- an import-compat alias
-            # (reconstruction/unet.py:1177), not a distinct architecture. Kept
-            # because 11 arms declare ``enhanced_unet`` and build this today.
-            self._registry.register_generator("enhanced_unet", EnhancedUNetGenerator)
-            # The squeeze-excitation UNet that used to claim ``enhanced_unet``
-            # in MODEL_REGISTRY and was therefore buildable from nowhere (#977).
-            self._registry.register_generator("se_residual_unet", EnhancedUNet)
-            self._registry.register_generator("attention_unet", AttentionUNetGenerator)
-            self._registry.register_generator("unet_attention", AttentionUNetGenerator)
-            self._registry.register_discriminator("patchgan", PatchGANDiscriminator)
-            # Alias: YAML configs often use 'patch_gan_discriminator' (underscore-separated)
-            # while @register_model uses 'patchgan_discriminator' (no underscore)
-            self._registry.register_discriminator("patch_gan_discriminator", PatchGANDiscriminator)
-
-        except ImportError as e:
-            self._logger.error(f"CRITICAL: Failed to load Core Models: {e}")
-            raise  # Core models must load
-
-        # --- Tier 2: Extended Models (Should succeed, warn on failure) ---
-        self._register_extended_models()
-
-        # --- Tier 3: Experimental/Optional Models (May fail silently) ---
-        self._register_optional_models()
-
-        # --- Tier 4: Paradigm Shifts (Phase 15/16) ---
-        self._register_paradigm_shifts()
-
-    def _register_paradigm_shifts(self) -> None:
-        """Register paradigm shift models (Phase 15/16)."""
-
-        # 1. Mamba Models (Critical for Reconstruction)
-        try:
-            from spectramr.models.generators.mamba_unet import (
-                MambaReconstruction,
-                MambaUNet,
-            )
-
-            self._registry.register_generator("mamba_reconstruction", MambaReconstruction)
-            self._registry.register_generator("mambareconstruction", MambaReconstruction)
-            self._registry.register_generator("mamba_unet", MambaUNet)
-        except ImportError as e:
-            self._logger.warning(f"Skipping Mamba models: {e}")
-
-        # 2. Experimental Physics/Geometric Models (isolated blocks)
-        try:
-            from spectramr.models.experimental.implicit_kan import (
-                ImplicitKAN,
-                ImplicitMRIField,
-            )
-
-            self._registry.register_generator("implicit_kan", ImplicitKAN)
-            self._registry.register_generator("implicit_mri_field", ImplicitMRIField)
-        except ImportError as e:
-            self._logger.debug(f"Skipping ImplicitKAN models: {e}")
-
-        try:
-            from spectramr.models.gaussian_splatting.medgs import MedGS
-
-            self._registry.register_generator("gaussian_splatting", MedGS)
-        except ImportError as e:
-            self._logger.debug(f"Skipping gaussian_splatting alias: {e}")
-
-        # 3. Advanced Generative Models (isolated blocks)
-        try:
-            from spectramr.models.experimental.clifford_gan import CliffordGANGenerator
-            from spectramr.models.experimental.mk_recon import MKRecon
-            from spectramr.models.experimental.world_model import GenerativeWorldModel
-
-            self._registry.register_generator("mk_recon", MKRecon)
-            self._registry.register_generator("clifford_gan", CliffordGANGenerator)
-            self._registry.register_generator("world_model", GenerativeWorldModel)
-        except ImportError as e:
-            self._logger.debug(f"Skipping CliffordGAN/MKRecon/WorldModel: {e}")
-
-        try:
-            from spectramr.models.experimental.quantum_mri import QuantumUNet
-
-            self._registry.register_generator("quantum_unet", QuantumUNet)
-        except ImportError as e:
-            self._logger.debug(f"Skipping QuantumUNet (no source): {e}")
-
-        # 4. RL & Hardware Simulation
-        try:
-            from spectramr.models.active_learning.rl_scanner import DeepQScannerAgent
-            from spectramr.models.hardware_simulation.photonic_fft import PhotonicFFT2d
-
-            self._registry.register_generator("rl_scanner", DeepQScannerAgent)
-            self._registry.register_generator("photonic_fft", PhotonicFFT2d)
-        except ImportError as e:
-            self._logger.warning(f"Skipping RL/Hardware models: {e}")
-
-        # 5. Models with source code that were previously unregistered
-        try:
-            from spectramr.models.generators.cycle_gan import CycleGAN
-
-            self._registry.register_generator("cycle_gan", CycleGAN)
-        except ImportError as e:
-            self._logger.debug(f"Skipping CycleGAN: {e}")
-
-        try:
-            from spectramr.models.generators.equivariant_diffusion_generator import (
-                EquivariantDiffusionGenerator,
-            )
-
-            self._registry.register_generator(
-                "equivariant_diffusion_generator", EquivariantDiffusionGenerator
-            )
-        except ImportError as e:
-            self._logger.debug(f"Skipping EquivariantDiffusionGenerator: {e}")
-
-        try:
-            from spectramr.models.inr.motion import DualMotionINR
-
-            self._registry.register_generator("motion_inr", DualMotionINR)
-        except ImportError as e:
-            self._logger.debug(f"Skipping DualMotionINR: {e}")
-
-        try:
-            from spectramr.models.generators.trellis_structured_vae import (
-                TrellisStructuredVAEBase,
-            )
-
-            self._registry.register_generator("structured_vae", TrellisStructuredVAEBase)
-        except ImportError as e:
-            self._logger.debug(f"Skipping TrellisStructuredVAE: {e}")
-
-        try:
-            from spectramr.models.generators.trellis_generator import TRELLISGenerator
-
-            self._registry.register_generator("trellis", TRELLISGenerator)
-        except ImportError as e:
-            self._logger.debug(f"Skipping TRELLISGenerator: {e}")
-
-    def _register_extended_models(self) -> None:
-        """Register extended models with isolated failure handling."""
-
-        # 2a. Super-Resolution Models
-        try:
-            from ..generators import (
-                DCSRNGenerator,
-                EDSRGenerator,
-                EfficientTransformerGenerator,
-                ELANGenerator,
-                HANGenerator,
-                IMDNGenerator,
-                NAFNetGenerator,
-                RCANGenerator,
-                RestormerGenerator,
-                SwinIRGenerator,
-            )
-
-            mappings = {
-                "edsr": EDSRGenerator,
-                "edsr_generator": EDSRGenerator,
-                "rcan": RCANGenerator,
-                "rcan_generator": RCANGenerator,
-                "swin_ir": SwinIRGenerator,
-                "swinir_generator": SwinIRGenerator,
-                "han": HANGenerator,
-                "han_generator": HANGenerator,
-                "nafnet": NAFNetGenerator,
-                "nafnet_generator": NAFNetGenerator,
-                "restormer": RestormerGenerator,
-                "elan": ELANGenerator,
-                "elan_generator": ELANGenerator,
-                "imdn": IMDNGenerator,
-                "dcsrn": DCSRNGenerator,
-                "efficient_transformer": EfficientTransformerGenerator,
-            }
-            for name, cls in mappings.items():
-                self._registry.register_generator(name, cls)
-        except ImportError as e:
-            self._logger.warning(f"Skipping Super-Resolution models: {e}")
-
-        # 2b. Diffusion Models
-        try:
-            from ..generators import (
-                AdversarialPurificationDiffusion,
-                ChiSquareDiffusionGenerator,
-                ColdDiffusionGenerator,
-                ConditionalDiffusionGenerator,
-                DiffusionSRGenerator,
-                EquivariantDiffusionGenerator,
-                HybridTransformerDiffusionGenerator,
-                KSpaceColdDiffusionGenerator,
-                LaplaceDiffusionGenerator,
-                LatentDiffusionGenerator,
-                LatentGaussianDiffusion,
-                RicianDiffusionGenerator,
-                ScoreBasedDiffusionGenerator,
-            )
-
-            mappings = {
-                "diffusion_sr": DiffusionSRGenerator,
-                "cold_diffusion": ColdDiffusionGenerator,
-                "kspace_cold_diffusion": KSpaceColdDiffusionGenerator,
-                "kspace_cold_diffusion_generator": KSpaceColdDiffusionGenerator,
-                "latent_diffusion": LatentDiffusionGenerator,
-                "latent_gaussian_diffusion": LatentGaussianDiffusion,
-                "conditional_diffusion": ConditionalDiffusionGenerator,
-                "conditional_diffusion_generator": ConditionalDiffusionGenerator,
-                "score_based_diffusion": ScoreBasedDiffusionGenerator,
-                "score_based_diffusion_generator": ScoreBasedDiffusionGenerator,
-                "laplace_diffusion": LaplaceDiffusionGenerator,
-                "laplace_diffusion_generator": LaplaceDiffusionGenerator,
-                "rician_diffusion": RicianDiffusionGenerator,
-                "rician_diffusion_generator": RicianDiffusionGenerator,
-                "chi_square_diffusion": ChiSquareDiffusionGenerator,
-                "hybrid_transformer_diffusion": HybridTransformerDiffusionGenerator,
-                "equivariant_diffusion": EquivariantDiffusionGenerator,
-                "equivariant_unet": EquivariantDiffusionGenerator,  # Alias for config compatibility
-                "adversarial_purification": AdversarialPurificationDiffusion,
-            }
-            for name, cls in mappings.items():
-                self._registry.register_generator(name, cls)
-        except ImportError as e:
-            self._logger.warning(f"Skipping Diffusion models: {e}")
-
-        # 2a-extended: KAN and Enhanced Architecture Variants
-        try:
-            from ..diffusion.architectures import RefinedKANUNet
-
-            # Register KAN variants with multiple names for compatibility
-            self._registry.register_generator("kan_unet", RefinedKANUNet)
-            self._registry.register_generator("enhanced_kan_unet", RefinedKANUNet)
-            self._registry.register_generator("refined_kan_unet", RefinedKANUNet)
-            self._registry.register_generator("kan_diffusion", RefinedKANUNet)
-        except ImportError as e:
-            self._logger.debug(f"Skipping KAN U-Net variants: {e}")
-
-        # 2c. VAE/VQ Models
-        try:
-            from spectramr.models.vae.disentangled_vae import PhysicsConditionedVAE
-
-            from ..generators import (
-                SparseVAEGenerator,
-                VAE3DGenerator,
-                VAEGenerator,
-                VQGANGenerator,
-                VQVAEGenerator,
-            )
-
-            mappings = {
-                "vae": VAEGenerator,
-                "vae_3d": VAE3DGenerator,
-                "vqgan": VQGANGenerator,
-                "vqvae": VQVAEGenerator,
-                "vq_vae": VQVAEGenerator,
-                "sparse_vae": SparseVAEGenerator,
-                "disentangled_vae": PhysicsConditionedVAE,
-                "physics_vae": PhysicsConditionedVAE,
-            }
-            for name, cls in mappings.items():
-                self._registry.register_generator(name, cls)
-        except ImportError as e:
-            self._logger.warning(f"Skipping VAE/VQ models: {e}")
-
-        # 2d. Standard Transformer Models (NOT KAN-based)
-        try:
-            from ..generators import SwinTransformerGenerator, VisionTransformer
-
-            mappings = {
-                "vit": VisionTransformer,  # Standard ViT
-                "vision_transformer": VisionTransformer,
-                "swin": SwinTransformerGenerator,  # Standard Swin
-                "swin_transformer": SwinTransformerGenerator,
-            }
-            for name, cls in mappings.items():
-                self._registry.register_generator(name, cls)
-        except ImportError as e:
-            self._logger.warning(f"Skipping Standard Transformer models: {e}")
-
-        # 2e. KAN/Transformer Models (KAN-based variants)
-        try:
-            from ..generators import KANGenerator, ViTKANGenerator
-
-            mappings = {
-                "kan": KANGenerator,
-                "kan_gan": KANGenerator,  # Reuse KANGenerator for gan mode
-                "vit_kan": ViTKANGenerator,
-            }
-            for name, cls in mappings.items():
-                self._registry.register_generator(name, cls)
-        except ImportError as e:
-            self._logger.warning(f"Skipping KAN/Transformer models: {e}")
-
-        # 2e. Physics/Medical Models
-        try:
-            from ..generators import (
-                CoilSensitivityNetwork,
-                MultiContrastFusionGenerator,
-                PhysicsDrivenNetwork,
-                UnrolledReconstructionGenerator,
-            )
-
-            from ..reconstruction.unet import UNet as ConfigurableUNet
-
-            # Import B0Estimator directly from its module to ensure registration
-            from ..geometric.b0_estimator import B0Estimator
-
-            mappings = {
-                "unrolled_reconstruction": UnrolledReconstructionGenerator,
-                "coil_sensitivity_network": CoilSensitivityNetwork,
-                "physics_driven_network": PhysicsDrivenNetwork,
-                "multi_contrast_fusion": MultiContrastFusionGenerator,
-                "multicontrast_fusion": MultiContrastFusionGenerator,
-                "multi_contrast_fusion_generator": MultiContrastFusionGenerator,
-                "fusion_unet": MultiContrastFusionGenerator,
-                "enhanced_deep_unet": ConfigurableUNet,
-                "b0_estimator": B0Estimator,
-            }
-            for name, cls in mappings.items():
-                self._registry.register_generator(name, cls)
-        except ImportError as e:
-            self._logger.warning(f"Skipping Physics/Medical models: {e}")
-
-        # 2f. 3D/Volume Models
-        try:
-            from ..generators import (
-                AnisotropicVoxelGenerator,
-                SliceToVolumeGenerator,
-                UNet2_5DGenerator,
-                UNet3DGenerator,
-                UNETRGenerator,
-                VNetGenerator,
-            )
-
-            mappings = {
-                "unet3d": UNet3DGenerator,
-                "unet_2_5d": UNet2_5DGenerator,
-                "slice_to_volume": SliceToVolumeGenerator,
-                "slice_to_volume_generator": SliceToVolumeGenerator,
-                "anisotropic_voxel_generator": AnisotropicVoxelGenerator,
-                "unetr_generator": UNETRGenerator,
-                "vnet_generator": VNetGenerator,
-            }
-            for name, cls in mappings.items():
-                self._registry.register_generator(name, cls)
-        except ImportError as e:
-            self._logger.warning(f"Skipping 3D/Volume models: {e}")
-
-    def _register_optional_models(self) -> None:
-        """Register experimental/optional models with graceful failure."""
-
-        # 3a. Advanced Research Models - ISOLATED REGISTRATION
-        # Each model is registered separately to prevent one failure from blocking others
-
-        # GraphUNetGenerator - commonly used
-        try:
-            from ..generators import GraphUNetGenerator
-
-            self._registry.register_generator("graph_unet", GraphUNetGenerator)
-        except ImportError as e:
-            self._logger.debug(f"Skipping GraphUNetGenerator: {e}")
-
-        # FNO Generator
-        try:
-            from ..generators import FNOGenerator
-
-            self._registry.register_generator("fno", FNOGenerator)
-        except ImportError as e:
-            self._logger.debug(f"Skipping FNOGenerator: {e}")
-
-        # NCA Generator
-        try:
-            from ..generators import NCAGenerator
-
-            self._registry.register_generator("nca_generator", NCAGenerator)
-        except ImportError as e:
-            self._logger.debug(f"Skipping NCAGenerator: {e}")
-
-        # Neural ODE
-        try:
-            from ..generators import NeuralODEGenerator
-
-            self._registry.register_generator("neural_ode", NeuralODEGenerator)
-        except ImportError as e:
-            self._logger.debug(f"Skipping NeuralODEGenerator: {e}")
-
-        # GFlowNet
-        try:
-            from ..generators import GFlowNetGenerator
-
-            self._registry.register_generator("gflownet_generator", GFlowNetGenerator)
-        except ImportError as e:
-            self._logger.debug(f"Skipping GFlowNetGenerator: {e}")
-
-        # KSpace GPT
-        try:
-            from ..generators import KSpaceGPT
-
-            self._registry.register_generator("kspace_gpt", KSpaceGPT)
-        except ImportError as e:
-            self._logger.debug(f"Skipping KSpaceGPT: {e}")
-
-        # Trellis VAE variants
-        try:
-            from ..generators import TrellisStructuredGaussianVAEGenerator
-
-            self._registry.register_generator(
-                "trellis_gaussian_vae", TrellisStructuredGaussianVAEGenerator
-            )
-        except ImportError as e:
-            self._logger.debug(f"Skipping TrellisStructuredGaussianVAEGenerator: {e}")
-
-        try:
-            from ..generators.trellis_structured_vae import (
-                TrellisStructuredMeshVAEGenerator,
-            )
-
-            self._registry.register_generator("trellis_mesh_vae", TrellisStructuredMeshVAEGenerator)
-        except ImportError as e:
-            self._logger.debug(f"Skipping TrellisStructuredMeshVAEGenerator: {e}")
-
-        # Optional: Mamba and MoE (may not be exported)
-        try:
-            from ..generators import MambaGenerator
-
-            self._registry.register_generator("mamba", MambaGenerator)
-        except ImportError as e:
-            self._logger.debug(f"Skipping MambaGenerator: {e}")
-
-        try:
-            from ..generators import MoEKANGenerator
-
-            self._registry.register_generator("moe_kan_generator", MoEKANGenerator)
-        except ImportError as e:
-            self._logger.debug(f"Skipping MoEKANGenerator: {e}")
-
-        # Hilbert-Mamba ULF-to-HF reconstruction generators
-        try:
-            from ..generators.crm_mamba_generator import CRMMamba
-            from ..generators.ct_mamba_generator import CTMamba
-            from ..generators.fe_mamba import FEMamba
-            from ..generators.hw_mamba import HWMamba
-            from ..generators.inr_mamba import INRMamba
-            from ..generators.hilbert_mamba_generators import (
-                HilbertMambaUNet,
-                HLDMamba,
-                MDIMamba,
-                MMMamba,
-                TwoHalfDMamba,
-            )
-
-            hm_mappings = {
-                "ct_mamba": CTMamba,
-                "fe_mamba": FEMamba,
-                "crm_mamba": CRMMamba,
-                "hw_mamba": HWMamba,
-                "mm_mamba": MMMamba,
-                "mdi_mamba": MDIMamba,
-                "two_half_d_mamba": TwoHalfDMamba,
-                "hld_mamba": HLDMamba,
-                "inr_mamba": INRMamba,
-                "hilbert_mamba_unet": HilbertMambaUNet,
-            }
-            for name, cls in hm_mappings.items():
-                self._registry.register_generator(name, cls)
-        except ImportError as e:
-            self._logger.debug(f"Skipping Hilbert-Mamba generators: {e}")
-
-        # Rectified Flow Generator (Measurement-Conditional Flow Matching)
-        try:
-            from ..generators.rectified_flow_generator import RectifiedFlowGenerator
-
-            self._registry.register_generator("rectified_flow", RectifiedFlowGenerator)
-        except ImportError as e:
-            self._logger.debug(f"Skipping RectifiedFlowGenerator: {e}")
-
-        # Consistency Model Generator (1-2 step fast inference)
-        try:
-            from ..generators.consistency_model_generator import (
-                ConsistencyModelGenerator,
-            )
-
-            self._registry.register_generator("consistency_model", ConsistencyModelGenerator)
-        except ImportError as e:
-            self._logger.debug(f"Skipping ConsistencyModelGenerator: {e}")
-
-        # 3b. External Dependency Models (transformers, etc.)
-        try:
-            from ..generators import (
-                CycleSRGenerator,
-                FoundationModel,
-                HypernetworkGenerator,
-                HyperspectralGAN,
-            )
-
-            mappings = {
-                "foundation_model": FoundationModel,
-                "cyclesr": CycleSRGenerator,
-                "hypernetwork": HypernetworkGenerator,
-                "hyperspectral_gan": HyperspectralGAN,
-            }
-            for name, cls in mappings.items():
-                self._registry.register_generator(name, cls)
-        except ImportError as e:
-            self._logger.debug(f"Skipping Foundation/External models: {e}")
-
-        # 3c. Domain-Specific Models - ISOLATED CRITICAL MODELS FIRST
-        # These commonly-used models are registered individually to prevent blocking
-
-        try:
-            from ..generators import PINNeRF
-
-            self._registry.register_generator("pin_nerf", PINNeRF)
-            self._registry.register_generator("pinn_nerf", PINNeRF)  # Alias
-        except ImportError as e:
-            self._logger.debug(f"Skipping PINNeRF: {e}")
-
-        try:
-            from ..generators import BlochCycleNetwork
-
-            self._registry.register_generator("bloch_cycle_network", BlochCycleNetwork)
-        except ImportError as e:
-            self._logger.debug(f"Skipping BlochCycleNetwork: {e}")
-
-        try:
-            from ..generators import DeepImagePriorGenerator
-
-            self._registry.register_generator("deep_image_prior", DeepImagePriorGenerator)
-        except ImportError as e:
-            self._logger.debug(f"Skipping DeepImagePriorGenerator: {e}")
-
-        try:
-            from ..generators import GNNCoilFusion
-
-            self._registry.register_generator("gnn_coil_fusion", GNNCoilFusion)
-        except ImportError as e:
-            self._logger.debug(f"Skipping GNNCoilFusion: {e}")
-
-        try:
-            from ..generators import ScannerInvariantEmbedding
-
-            self._registry.register_generator(
-                "scanner_invariant_embedding", ScannerInvariantEmbedding
-            )
-        except ImportError as e:
-            self._logger.debug(f"Skipping ScannerInvariantEmbedding: {e}")
-
-        # DisentangledMRI - dedicated import to ensure it's registered even if other imports fail
-        try:
-            from ..generators.disentangled_mri import DisentangledMRI
-
-            self._registry.register_generator("disentangled_mri", DisentangledMRI)
-            self._registry.register_generator("disentangled_vae", DisentangledMRI)  # Alias
-        except ImportError as e:
-            self._logger.debug(f"Skipping DisentangledMRI: {e}")
-
-        # B0Estimator - dedicated import
-        try:
-            from spectramr.models.geometric.b0_estimator import B0Estimator
-
-            self._registry.register_generator("b0_estimator", B0Estimator)
-            self._registry.register_generator("b0_mapping", B0Estimator)
-        except ImportError as e:
-            self._logger.debug(f"Skipping B0Estimator: {e}")
-
-        # Grouped import for less commonly used models (single failure won't block others above)
-        try:
-            from ..generators import PIMN
-
-            self._registry.register_generator("pimn", PIMN)
-        except ImportError as e:
-            self._logger.debug(f"Skipping PIMN: {e}")
-
-        # Per-class registration: one missing import must not silently
-        # drop a dozen unrelated models. Audit TODO/audit/02_application.md
-        # F2 found the previous monolithic `try/except ImportError`
-        # swallowing 16 registrations because the agents lived in
-        # `src/application/agents/` (canonical home is now
-        # `src/models/generators/` after the D14 move — they
-        # self-register via `@register_model` and no longer need a
-        # special factory entry). Combined with the
-        # `stubs.py:rl_acquisition_agent → rl_mri` alias that silently
-        # remapped the missing names to an unrelated model
-        # (CLAUDE.md pitfall #9 — silent fallback × identity collision).
-        domain_specific_mappings: list[tuple[str, str, str]] = [
-            ("disentangled_mri", "..generators", "DisentangledMRI"),
-            ("disentangled_vae", "..generators", "DisentangledMRI"),
-            ("nesvor", "..generators", "NeSVoR"),
-            ("padnet", "..generators", "PaDNet"),
-            ("diffdeur", "..generators", "DiffDeuR"),
-            ("qspace_translation", "..generators", "qSpaceTranslation"),
-            ("digital_twin_simulator", "..generators", "DigitalTwinSimulator"),
-            ("reflexion_reconstruction", "..generators", "ReflexionReconstruction"),
-            ("continual_learning_unet", "..generators", "ContinualLearningUNet"),
-            ("spiking_unet", "..generators", "SpikingUNet"),
-            # The name builds the symbolic head exp118 declares; the wrapper (a
-            # plain base generator plus offline residual analysis) keeps its own (#977).
-            ("symbolic_regression", "..generators", "SymbolicRegressionGenerator"),
-            ("symbolic_regression_wrapper", "..generators", "SymbolicRegressionWrapper"),
-            (
-                "uncertainty_wrapper",
-                "spectramr.models.generators.uncertainty_wrappers",
-                "EnhancedUncertaintyWrapper",
-            ),
-            (
-                "split_client_encoder",
-                "spectramr.models.generators.split_learning_unet",
-                "SplitClientEncoder",
-            ),
-            (
-                "split_server_decoder",
-                "spectramr.models.generators.split_learning_unet",
-                "SplitServerDecoder",
-            ),
-            # NB: ``rl_acquisition_agent`` and ``surgery_loop_agent``
-            # used to be registered here from ``spectramr.application.agents``
-            # (a CLAUDE.md layer-direction violation: models → application).
-            # The 2026-05-15 D14 follow-up moved them to
-            # ``src/models/generators/`` where they now self-register via
-            # ``@register_model``. They are still imported below for the
-            # legacy ``MODEL_REGISTRY[...]`` fast-path but no longer need
-            # the explicit factory entry.
-        ]
-        for name, module_path, attr in domain_specific_mappings:
-            try:
-                module = importlib.import_module(module_path, package=__package__)
-                cls = getattr(module, attr)
-                self._registry.register_generator(name, cls)
-            except ImportError as e:
-                self._logger.debug("Skipping %s (%s): %s", name, attr, e)
-            except AttributeError as e:
-                self._logger.debug(
-                    "Skipping %s (%s missing in %s): %s",
-                    name,
-                    attr,
-                    module_path,
-                    e,
-                )
-
-        # 3d. XDiffusion and Adapters
-        try:
-            from spectramr.models.generators.hobs_generator import HoBSGenerator
-
-            self._registry.register_generator("hobs_generator", HoBSGenerator)
-            self._registry.register_generator("hobs", HoBSGenerator)
-        except ImportError as e:
-            self._logger.debug(f"Skipping HoBS: {e}")
-
-        try:
-            from spectramr.models.generators.lans_generator import LaNSGenerator
-
-            self._registry.register_generator("lans_generator", LaNSGenerator)
-            self._registry.register_generator("lans", LaNSGenerator)
-        except ImportError as e:
-            self._logger.debug(f"Skipping LaNS: {e}")
-
-        try:
-            from spectramr.models.gaussian_splatting.medgs import MedGS
-
-            self._registry.register_generator("medgs", MedGS)
-            self._registry.register_generator("physics_aware_gaussian_splatter", MedGS)
-        except ImportError as e:
-            self._logger.debug(f"Skipping MedGS: {e}")
-
-        try:
-            from spectramr.models.generators.score_based_unet_generator import (
-                ScoreBasedUNetGenerator,
-            )
-
-            self._registry.register_generator("score_based_unet", ScoreBasedUNetGenerator)
-        except ImportError as e:
-            self._logger.debug(f"Skipping ScoreBasedUNet: {e}")
-
-        try:
-            from spectramr.models.generators.stable_diffusion_adapter_generator import (
-                StableDiffusionAdapterGenerator,
-            )
-
-            self._registry.register_generator(
-                "stable_diffusion_adapter", StableDiffusionAdapterGenerator
-            )
-        except ImportError as e:
-            self._logger.debug(f"Skipping StableDiffusionAdapter: {e}")
-
-        from spectramr.models.generators.pretrained_sd_adapter import (
-            PretrainedSDAdapterGenerator,
-        )
-
-        self._registry.register_generator("pretrained_sd_adapter", PretrainedSDAdapterGenerator)
-
-        try:
-            from spectramr.models.generators.x_diffusion_generator import (
-                XDiffusionGenerator,
-            )
-
-            self._registry.register_generator("x_diffusion", XDiffusionGenerator)
-        except ImportError as e:
-            self._logger.debug(f"Skipping XDiffusion: {e}")
-
-        try:
-            from spectramr.models.generators.x_diffusion_latent_generator import (
-                XDiffusionLatentGenerator,
-            )
-
-            self._registry.register_generator("x_diffusion_latent", XDiffusionLatentGenerator)
-        except ImportError as e:
-            self._logger.debug(f"Skipping XDiffusionLatent: {e}")
-
-        # 3e. MAE and Encoders
-        try:
-            from ..mae import MAEGenerator
-
-            self._registry.register_generator("mae", MAEGenerator)
-        except ImportError as e:
-            self._logger.debug(f"Skipping MAE models: {e}")
-
-        try:
-            from ..encoders.medical_dino_encoder import MedicalDINOv2Encoder
-
-            self._registry.register_generator("medical_dino", MedicalDINOv2Encoder)
-        except ImportError as e:
-            self._logger.debug(f"Skipping MedicalDINO: {e}")
-
-        try:
-            from ..transformer.stable_transformers import StableViTWithSkipConnections
-
-            self._registry.register_generator("stable_vit", StableViTWithSkipConnections)
-        except ImportError as e:
-            self._logger.debug(f"Skipping Stable ViT models: {e}")
-
-        # 3e.1. Missing inprogress models
-        try:
-            from spectramr.models.generators.hybrid_pinn import HybridQMapGenerator
-
-            self._registry.register_generator("hybrid_qmap_generator", HybridQMapGenerator)
-            self._registry.register_generator("hybrid_pinn", HybridQMapGenerator)
-        except ImportError as e:
-            self._logger.debug(f"Skipping HybridQMapGenerator: {e}")
-
-        try:
-            from spectramr.models.reconstruction.zerorf import ZeroRFReconstructor
-
-            self._registry.register_generator("zerorf", ZeroRFReconstructor)
-            # ``zero_shot_transfer`` retired 2026-08-12 (diffusion cleanup, phase
-            # 1.3). It was a second name for this class here, while
-            # init_registry bound the SAME name to RectifiedFlowGenerator — one
-            # name, two classes, resolved by whichever registry the caller asked.
-            # Zero arms declared it; experiment_88_zero_shot_transfer.yaml uses
-            # ``zerorf``.
-        except ImportError as e:
-            self._logger.debug(f"Skipping ZeroRF: {e}")
-
-        # 3f. Pipeline Models
         try:
             from spectramr.application.pipelines.pggs_pipeline import (
                 PGGSReconstructionPipeline,
@@ -1907,22 +836,6 @@ class ModelFactory:
             self._registry.register_generator("pggs_pipeline", PGGSReconstructionPipeline)
         except ImportError as e:
             self._logger.debug(f"Skipping Pipeline models: {e}")
-
-        # 3g. Paradigm Shift Models (Phase 15)
-        try:
-            from spectramr.models.active_learning.rl_scanner import DeepQScannerAgent
-            from spectramr.models.experimental.clifford_gan import CliffordGANGenerator
-            from spectramr.models.experimental.mk_recon import MKRecon
-            from spectramr.models.experimental.world_model import GenerativeWorldModel
-            from spectramr.models.geometric.b0_estimator import B0Estimator
-
-            self._registry.register_generator("world_model", GenerativeWorldModel)
-            self._registry.register_generator("mk_recon", MKRecon)
-            self._registry.register_generator("clifford_gan", CliffordGANGenerator)
-            self._registry.register_generator("rl_scanner", DeepQScannerAgent)
-            self._registry.register_generator("b0_estimator", B0Estimator)
-        except ImportError as e:
-            self._logger.debug(f"Skipping Paradigm Shift models: {e}")
 
     def get_available_types(self) -> dict[str, list[str]]:
         """Get list of available generator and discriminator types.
@@ -1953,11 +866,24 @@ class ModelFactory:
         """Generic helper to create a registered model instance."""
         if not has_registered(requested_type):
             # Try fallback logic if applicable (omitted for now to match basic behavior)
-            raise ModelCreationError(f"{kind.capitalize()} type '{requested_type}' not registered")
+            raise ModelCreationError(
+                f"{kind.capitalize()} type '{requested_type}' not registered."
+                f"{retired_model_hint(requested_type)}"
+            )
 
         model_class = fetch_class(requested_type)
         # Instantiate directly (assuming kwargs are pre-validated/mapped or passed raw)
-        return requested_type, model_class(**kwargs)
+        site = f"model_factory:create_{kind}"
+        return requested_type, model_class(
+            **declared_constructor_kwargs(model_class, kwargs, site=site)
+        )
+
+    @property
+    def model_creator(self) -> ModelCreator:
+        """The creator :meth:`create_generator` delegates to."""
+        if self._model_creator is None:
+            raise ValueError("Model creator is not initialized")
+        return self._model_creator
 
     def create_generator(self, model_type: str, **kwargs) -> IGenerator:
         """Create a generator instance."""
@@ -2027,13 +953,6 @@ class ModelFactory:
         self,
         model_type: str,
     ) -> tuple[set[str], bool]:
-        """inspect_generator_contract.
-
-        Args:
-            model_type (str): Description.
-        Returns:
-            tuple[set[str], bool]: Description.
-        """
         if self._model_creator is None:
             raise ValueError("Model creator is not initialized")
         return self._model_creator.inspect_generator_contract(model_type)
@@ -2129,141 +1048,13 @@ class ModelFactory:
         )
         return cast(IModel, decoder)
 
-    def create_model(
-        self,
-        config: "TrainingConfig",
-    ) -> Any:
-        """Create a generator (and optional discriminator) from a full config.
-
-        .. deprecated::
-            Prefer
-            :class:`~spectramr.infrastructure.training.builders.model_builder.ModelBuilder`,
-            which every training run already uses. This method resolves a
-            strict subset of the config: it has no contract gating against the
-            generator's ``__init__``, and never injects ``kspace_log_scaled``
-            or the ``physics.data_consistency`` block. It is kept for callers
-            outside ``src/`` that hold only a ``ModelFactory``.
-
-        Args:
-            config: A full ``TrainingSettings``. A bare ``ModelConfigSchema``
-                raises -- see the comment below for why that branch is gone.
-
-        Returns:
-            tuple: (generator, discriminator)
-
-        Raises:
-            TypeError: If ``config`` is not a full training configuration.
-            ValueError: If the configuration names no model type.
-        """
-        # The deprecation belongs HERE, not on ``__init__``.
-        #
-        # Warning on construction fired on the canonical path too -- every
-        # ``GeneratorBuilder.build()`` -- which is why that builder was forced
-        # to wrap the import in ``catch_warnings`` and mute it. A warning the
-        # correct path must silence is noise, not a signal: it trained readers
-        # to ignore the one surface that really is retired, and because
-        # ``pyproject.toml`` promotes ``error::DeprecationWarning:spectramr.*``
-        # while ``stacklevel=2`` attributes the warning to the *caller's*
-        # module, whether it was enforced depended on who happened to call.
-        # Moving it here makes the promote-to-error a real gate: it now fires
-        # exactly on ``create_model`` and on nothing else.
-        import warnings
-
-        warnings.warn(
-            "ModelFactory.create_model is deprecated and will be removed in "
-            "version 6.0. Use ModelBuilder, which resolves every config->kwarg "
-            "the model declares, contract-gated against the generator's own "
-            "__init__:\n"
-            "    from spectramr.infrastructure.training.builders.model_builder "
-            "import ModelBuilder\n"
-            "    model = ModelBuilder(config, device).build_generator()"
-            ".validate().build()['generator']",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        logger.debug(f"DEBUG: ModelFactory.create_model called with config type {type(config)}")
-
-        # Full TrainingSettings only.
-        #
-        # A bare ModelConfigSchema used to be accepted here through
-        # `hasattr(config, "model")`, silently selecting a reduced path that
-        # injected neither `acceleration_config` nor `kspace_log_scaled`. That
-        # is how `infer`, `make` and the evaluation script each built a
-        # *different model* from the same YAML that training built: the
-        # acceleration block was dropped on every arm declaring it, and the 12
-        # arms setting `output_kspace_clip_ratio` raised at construction
-        # (#1306). The sniff itself was the defect -- a type test that quietly
-        # selects degraded behaviour is the silent fallback CLAUDE.md #3
-        # forbids -- so it is removed rather than repaired: ModelBuilder
-        # already does this job completely, and is the replacement every
-        # in-repo caller now uses.
-        if not hasattr(config, "model"):
-            raise TypeError(
-                f"create_model() requires a full TrainingSettings, got "
-                f"{type(config).__name__}. Build the model through the "
-                "canonical builder instead:\n"
-                "    from spectramr.infrastructure.training.builders."
-                "model_builder import ModelBuilder\n"
-                "    model = ModelBuilder(config, device).build_generator()"
-                ".validate().build()['generator']\n"
-                "It resolves every config->kwarg the model declares, "
-                "contract-gated against the generator's own __init__ "
-                "signature -- which the removed bare-schema branch did not."
-            )
-
-        model_config = config.model
-        model_type = model_config.model_type
-        # Start with model_kwargs, then merge in top-level model fields so the
-        # constructor gets in_channels, out_channels, etc.
-        kwargs = dict(model_config.model_kwargs) if model_config.model_kwargs else {}
-
-        # Explicit attribute access instead of loop+getattr to satisfy the SSOT
-        # compliance check.
-        if "in_channels" not in kwargs:
-            kwargs["in_channels"] = model_config.in_channels
-        if "out_channels" not in kwargs:
-            kwargs["out_channels"] = model_config.out_channels
-        if "base_channels" not in kwargs:
-            kwargs["base_channels"] = model_config.base_channels
-        if "depth" not in kwargs:
-            kwargs["depth"] = model_config.depth
-
-        # Acceleration config for physics-informed models: parameters like
-        # max_acceleration and schedule_type must reach the generator.
-        if hasattr(config, "undersampling") and config.undersampling:
-            accel_config = config.undersampling
-            if hasattr(accel_config, "model_dump"):
-                kwargs["acceleration_config"] = accel_config.model_dump()
-            elif hasattr(accel_config, "__dict__"):
-                kwargs["acceleration_config"] = accel_config.__dict__
-            elif isinstance(accel_config, dict):
-                kwargs["acceleration_config"] = accel_config
-
-        # z_dim is only needed for VAE/GAN models -- models that need it
-        # declare it in their model_kwargs explicitly.
-
-        logger.debug(f"DEBUG: ModelFactory resolved model_type: {model_type}")
-        logger.debug(f"DEBUG: ModelFactory final kwargs keys: {list(kwargs.keys())}")
-
-        if not model_type:
-            raise ValueError("Model type not specified in configuration")
-
-        # Delegate to ModelCreator for parameter mapping and instantiation
-        # Note: Only pass model-specific kwargs, NOT the full TrainingConfig.
-        # The model_kwargs from config.model.model_kwargs contain all needed params.
-        generator = self._model_creator.create_generator(model_type, **kwargs)
-        discriminator = None
-        if self._registry.get_discriminator_class(model_type) is not None:
-            discriminator = self._model_creator.create_discriminator(model_type, **kwargs)
-
-        return generator, discriminator
-
     def create_diffusion_model(
         self,
         model_type: str,
         in_channels: int = 1,
         out_channels: int = 1,
-        device: str = "cuda",
+        *,
+        device: str,
         **kwargs,
     ) -> tuple[Any, Any]:
         """Create a diffusion model with its corresponding process.
@@ -2285,7 +1076,7 @@ class ModelFactory:
 
         """
         return self._create_diffusion_model_internal(
-            model_type, in_channels, out_channels, device, **kwargs
+            model_type, in_channels, out_channels, device=device, **kwargs
         )
 
     def create_time_conditioned_generator(
@@ -2303,7 +1094,8 @@ class ModelFactory:
         model_type: str,
         in_channels: int = 1,
         out_channels: int = 1,
-        device: str = "cuda",
+        *,
+        device: str,
         **kwargs,
     ) -> tuple[Any, Any]:
         """Internal method to create diffusion models."""
@@ -2311,12 +1103,11 @@ class ModelFactory:
         if "in_channels" in kwargs and "in_channels" not in locals():
             in_channels = kwargs.pop("in_channels")
 
-        # Check if CUDA is available, fallback to CPU if not
-        if device == "cuda" and not torch.cuda.is_available():
-            self._logger.warning(
-                "CUDA requested but not available. Using CPU instead.",
-            )
-            device = "cpu"
+        # An accelerator request that cannot be met raises; CPU only when the caller asks for it.
+        if torch.device(device).type != "cpu":
+            device = resolve_torch_device(
+                device, pipeline="train", source="ModelFactory(device=)"
+            ).device
 
         # --- 1. Get Model Configuration ---
         lookup_key = model_type.lower()
@@ -2519,56 +1310,30 @@ class ModelFactory:
         )
 
 
-# Global factory instance
-_policy_factory_instances: dict[tuple[str, bool], ModelFactory] = {}
+# The shared factory; a DI-injected component bypasses it.
+_shared_factory: ModelFactory | None = None
 
 
 def get_model_factory(
-    config: Any | None = None,
-    strict_kwargs: bool | None = None,
     # DI Injection points
     registry: Optional["ModelRegistry"] = None,
     parameter_mapper: Optional["ParameterMapper"] = None,
     validator: Optional["ModelValidator"] = None,
 ) -> ModelFactory:
-    """Return a model factory honoring per-policy singleton semantics.
+    """Return the shared model factory, or a fresh one when a DI component is injected.
 
-    If custom DI components (registry, parameter_mapper, validator) are provided,
-    singleton caching is BYPASSED to ensure the specific components are used.
+    The unknown-model policy (#1338) and the unread ``strict_kwargs`` /
+    ``strict_model_kwargs`` knob (kwargs step 2b) are gone: every creation path raises
+    ``ModelCreationError`` on an unregistered name, and the judge refuses an undeclared key.
     """
-    # The unknown-model policy and its fallback handler were deleted on
-    # 2026-09-03 (#1338): every creation path already raises
-    # ``ModelCreationError`` on a name the registry does not hold, the handler
-    # returned ``None`` unconditionally, and the stored policy had no reader,
-    # so the "warn" and "silent" fallbacks named a degradation that never
-    # existed (pitfall #16). ``strict`` went with it: it selected the policy and
-    # nothing else, and the ``allow_strict`` it produced reached a constructor
-    # that never read it.
-
-    if strict_kwargs is None:
-        # F18: same None-safe lookup for ``strict_model_kwargs``.
-        if config is None:
-            strict_kwargs = False
-        else:
-            strict_kwargs = getattr(config, "strict_model_kwargs", False)
-    strict_kwargs_flag = bool(strict_kwargs)
-
-    # CHECK FOR DI INJECTION: If any custom component is passed, do not use cache.
+    global _shared_factory
     if registry is not None or parameter_mapper is not None or validator is not None:
         return ModelFactory(
-            registry=registry,
-            parameter_mapper=parameter_mapper,
-            validator=validator,
-            strict_kwargs_default=strict_kwargs_flag,
+            registry=registry, parameter_mapper=parameter_mapper, validator=validator
         )
-
-    key = (strict_kwargs_flag,)
-
-    if key not in _policy_factory_instances:
-        _policy_factory_instances[key] = ModelFactory(
-            strict_kwargs_default=strict_kwargs_flag,
-        )
-    return _policy_factory_instances[key]
+    if _shared_factory is None:
+        _shared_factory = ModelFactory()
+    return _shared_factory
 
 
 from spectramr.shared.utils.metaclass import ModuleABCMeta
@@ -2623,51 +1388,19 @@ class TimeConditionedWrapper(nn.Module, IGenerator, metaclass=ModuleABCMeta):
         return factory(dim, max_timesteps)
 
     def _create_sinusoidal(self, dim: int, max_timesteps: int) -> nn.Module:
-        """_create_sinusoidal.
-
-        Args:
-            dim (int): Description.
-            max_timesteps (int): Description.
-        Returns:
-            nn.Module: Description.
-        """
         from ..diffusion.simple_enhanced_diffusion import SimpleTimeEmbedding
 
         return SimpleTimeEmbedding(dim)
 
     def _create_simple(self, dim: int, max_timesteps: int) -> nn.Module:
-        """_create_simple.
-
-        Args:
-            dim (int): Description.
-            max_timesteps (int): Description.
-        Returns:
-            nn.Module: Description.
-        """
         return nn.Embedding(max_timesteps, dim)
 
     def _create_kan(self, dim: int, max_timesteps: int) -> nn.Module:
-        """_create_kan.
-
-        Args:
-            dim (int): Description.
-            max_timesteps (int): Description.
-        Returns:
-            nn.Module: Description.
-        """
         from ..blocks.embeddings import KANTimeEmbedding
 
         return KANTimeEmbedding(dim, max_timesteps=max_timesteps)
 
     def _create_simple_kan(self, dim: int, max_timesteps: int) -> nn.Module:
-        """_create_simple_kan.
-
-        Args:
-            dim (int): Description.
-            max_timesteps (int): Description.
-        Returns:
-            nn.Module: Description.
-        """
         from ..diffusion.simple_enhanced_diffusion import SimpleKANTimeEmbedding
 
         return SimpleKANTimeEmbedding(dim, max_timesteps)
@@ -2691,20 +1424,6 @@ class TimeConditionedWrapper(nn.Module, IGenerator, metaclass=ModuleABCMeta):
 
         Returns:
             Output tensor
-
-        forward method for TimeConditionedWrapper.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
         """
         if t is not None:
             # Ensure t is on the correct device

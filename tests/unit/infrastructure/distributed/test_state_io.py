@@ -9,9 +9,11 @@ import torch
 from torch import nn
 
 from spectramr.infrastructure.distributed.checkpoint_adapters import (
-    DeepSpeedCheckpointAdapter,
     DefaultCheckpointAdapter,
     FSDPCheckpointAdapter,
+)
+from spectramr.infrastructure.distributed.checkpoint_adapters_deepspeed import (
+    DeepSpeedCheckpointAdapter,
 )
 from spectramr.infrastructure.distributed.state_io import (
     FSDPStateIO,

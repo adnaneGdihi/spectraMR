@@ -29,16 +29,6 @@ class NCAGenerator(nn.Module, IGenerator):
         use_checkpointing: bool = True,
         checkpoint_segments: int = 4,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            hidden_channels (int): Description.
-            num_steps (int): Description.
-            use_checkpointing (bool): Description.
-            checkpoint_segments (int): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -86,20 +76,7 @@ class NCAGenerator(nn.Module, IGenerator):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
         Args:
-            x: Seed image [B, C, H, W]
-
-        forward method for NCAGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            x: Seed image [B, C, H, W]"""
         # Initialize state
         state = self.input_proj(x)
 
@@ -128,13 +105,6 @@ class NCAGenerator(nn.Module, IGenerator):
 
     def step(self, state: torch.Tensor) -> torch.Tensor:
         # 1. Perception
-        """step.
-
-        Args:
-            state (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         perception_grid = self.perception(state)
 
         # 2. Update rule
@@ -147,38 +117,14 @@ class NCAGenerator(nn.Module, IGenerator):
         return state + mask * update
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return sum(p.numel() for p in self.parameters())
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         return (input_shape[0], self.out_channels, input_shape[2], input_shape[3])
 
     def generate(self, x: torch.Tensor) -> torch.Tensor:
-        """generate.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         return self.forward(x)
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "nca_generator"

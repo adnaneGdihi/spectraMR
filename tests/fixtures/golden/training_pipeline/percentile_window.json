@@ -1,0 +1,67 @@
+{
+ "constant": {
+  "abs_sum": 0.0,
+  "dtype": "torch.float32",
+  "ramp_sum": 0.0,
+  "shape": [
+   2,
+   1,
+   8,
+   8
+  ],
+  "sq_sum": 0.0,
+  "sum": 0.0
+ },
+ "nonfinite": {
+  "abs_sum": "nan",
+  "dtype": "torch.float32",
+  "ramp_sum": "nan",
+  "shape": [
+   1,
+   1,
+   2,
+   2
+  ],
+  "sq_sum": "nan",
+  "sum": "nan"
+ },
+ "random": {
+  "abs_sum": 122.58581470046192,
+  "dtype": "torch.float32",
+  "ramp_sum": -2.9593027843454602,
+  "shape": [
+   4,
+   1,
+   8,
+   8
+  ],
+  "sq_sum": 70.47621508110456,
+  "sum": 122.58581470046192
+ },
+ "single": {
+  "abs_sum": 30.30039544031024,
+  "dtype": "torch.float32",
+  "ramp_sum": -0.09176411852240568,
+  "shape": [
+   1,
+   1,
+   8,
+   8
+  ],
+  "sq_sum": 17.246055512451996,
+  "sum": 30.30039544031024
+ },
+ "sparse": {
+  "abs_sum": 1.0,
+  "dtype": "torch.float32",
+  "ramp_sum": -0.9042735042735043,
+  "shape": [
+   1,
+   1,
+   64,
+   64
+  ],
+  "sq_sum": 1.0,
+  "sum": 1.0
+ }
+}

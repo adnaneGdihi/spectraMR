@@ -7,17 +7,22 @@ single authoritative knob every live loader path reads, and the deprecated
 under ``extra="forbid"``.
 """
 
+import re
+from pathlib import Path
 from typing import ClassVar
 
 import pytest
 from pydantic import ValidationError
 
 from spectramr.config.schemas.data import (
-    DataPairingConfigSchema,
+    CoilsConfigSchema,
+    CoilWhiteningConfigSchema,
     DataConfigSchema,
     DataLoaderConfigSchema,
+    DataPairingConfigSchema,
     MRIxFieldsDataConfigSchema,
 )
+from tests.utils.corpus import tracked_yamls
 
 
 class TestRescaleRangeIsRefused:
@@ -35,7 +40,7 @@ class TestRescaleRangeIsRefused:
             )
 
     def test_the_legacy_top_level_spelling_raises_too(self) -> None:
-        with pytest.raises(ValidationError, match="rescale_range"):
+        with pytest.raises(ValidationError, match=r"`data\.rescale_range` was renamed"):
             DataConfigSchema(rescale_range=[-1.0, 1.0])
 
     def test_an_arm_that_does_not_declare_it_loads(self) -> None:
@@ -49,52 +54,22 @@ class TestRescaleRangeIsRefused:
 
 
 class TestPrefetchFold:
-    """Both legacy spellings land on ``data.loader.prefetch_factor`` (phase 9a).
+    """Both retired prefetch spellings are refused, naming ``data.loader.prefetch_factor``."""
 
-    ``max_prefetch`` was already a deprecated alias resolved by a hand-written
-    validator; it is now a rename record like any other, so the shim, the fixer
-    and the corpus gate read one table instead of three.
-    """
+    @pytest.mark.parametrize("key", ["max_prefetch", "prefetch_factor"])
+    def test_a_retired_spelling_is_refused(self, key):
+        with pytest.raises(ValidationError, match=r"data\.loader\.prefetch_factor"):
+            DataConfigSchema(**{key: 4})
 
-    def test_legacy_max_prefetch_folds_into_prefetch_factor(self):
-        cfg = DataConfigSchema(max_prefetch=4)
-        assert cfg.loader.prefetch_factor == 4
-
-    def test_legacy_prefetch_factor_folds_too(self):
-        cfg = DataConfigSchema(prefetch_factor=5)
-        assert cfg.loader.prefetch_factor == 5
-
-    def test_declaring_both_spellings_at_different_values_raises(self):
-        """Renamed and inverted from ``test_explicit_prefetch_factor_wins_over_max_prefetch``.
-
-        That test asserted a precedence rule -- explicit beats alias -- which
-        only existed because the two names were separate fields. They now fold
-        onto ONE field, so a document setting both is a document that disagrees
-        with itself, and picking a winner would silently discard the other. The
-        author is asked instead.
-
-        Renamed rather than flipped in place: a test whose name asserts a
-        precedence it no longer checks is worse than no test.
-        """
-        with pytest.raises(ValidationError, match="disagree"):
-            DataConfigSchema(max_prefetch=4, prefetch_factor=6)
-
-    def test_both_spellings_agreeing_is_accepted(self):
-        """Agreement is not a conflict -- the duplicate is simply dropped."""
-        cfg = DataConfigSchema(max_prefetch=4, prefetch_factor=4)
-        assert cfg.loader.prefetch_factor == 4
+    def test_the_canonical_spelling_loads(self):
+        assert DataConfigSchema(loader={"prefetch_factor": 4}).loader.prefetch_factor == 4
 
     def test_neither_set_uses_default(self):
-        assert DataConfigSchema().loader.prefetch_factor == 2
+        assert DataConfigSchema().loader.prefetch_factor == "auto"
 
-    def test_max_prefetch_key_still_accepted(self):
-        # The 8 legacy YAMLs must still load: the key folds, it is not rejected.
-        cfg = DataConfigSchema(max_prefetch=3)
-        assert cfg.loader.prefetch_factor == 3
-
-    def test_use_async_dataloader_still_accepted(self):
-        cfg = DataConfigSchema(use_async_dataloader=False)
-        assert cfg.use_async_dataloader is False
+    def test_use_async_dataloader_is_refused_as_removed(self):
+        with pytest.raises(ValidationError, match=r"`data\.use_async_dataloader` was removed.*nothing read it"):
+            DataConfigSchema(use_async_dataloader=False)
 
 
 class TestTargetMode:
@@ -157,9 +132,20 @@ class TestTargetMode:
         with pytest.raises(ValidationError):
             DataConfigSchema(nex_target_exclude_input=True, nex_fallback="warn")
 
-    def test_max_prefetch_respects_ge_2(self):
-        with pytest.raises(ValidationError):
-            DataConfigSchema(max_prefetch=1)
+    @pytest.mark.parametrize("value", [0, 2])
+    def test_device_prefetch_accepts_non_negative_ints(self, value):
+        assert DataConfigSchema(loader={"device_prefetch": value}).loader.device_prefetch == value
+
+    @pytest.mark.parametrize("value", [-1, True, "2", 1.5])
+    def test_device_prefetch_refuses_everything_else(self, value):
+        with pytest.raises(ValidationError, match="device_prefetch"):
+            DataConfigSchema(loader={"device_prefetch": value})
+
+    def test_device_prefetch_defaults_to_two(self):
+        assert DataConfigSchema().loader.device_prefetch == 2
+
+    def test_prefetch_factor_of_one_is_accepted(self):
+        assert DataConfigSchema(loader={"prefetch_factor": 1}).loader.prefetch_factor == 1
 
 
 class TestBidirectionalMode:
@@ -170,11 +156,13 @@ class TestBidirectionalMode:
 
     @pytest.mark.parametrize("mode", ["ulf_to_hf", "hf_to_ulf", "hf_to_hf", "ulf_to_ulf"])
     def test_valid_modes_accepted(self, mode):
-        assert DataConfigSchema(bidirectional_mode=mode).pairing.bidirectional_mode == mode
+        assert DataConfigSchema(
+            pairing={"bidirectional_mode": mode}
+        ).pairing.bidirectional_mode == mode
 
     def test_unknown_mode_rejected(self):
         with pytest.raises(ValidationError):
-            DataConfigSchema(bidirectional_mode="hf_to_ulf_wrong")
+            DataConfigSchema(pairing={"bidirectional_mode": "hf_to_ulf_wrong"})
 
 
 def test_mrixfields_rescale_per_image_defaults_off() -> None:
@@ -215,7 +203,7 @@ class TestKSpaceScaleDomain:
     def test_accepts_every_domain_the_normalizer_implements(self):
         """The schema Literal and ``KSPACE_SCALE_DOMAINS`` must not drift: a
         domain the transform implements but the schema rejects is unreachable."""
-        from spectramr.data.transforms.normalization import KSPACE_SCALE_DOMAINS
+        from spectramr.data.normalization.kspace_scale import KSPACE_SCALE_DOMAINS
 
         assert "acs_window" in KSPACE_SCALE_DOMAINS  # the 2-D masks' calibration window
         for domain in KSPACE_SCALE_DOMAINS:
@@ -235,7 +223,7 @@ class TestKSpaceScaleReference:
         assert DataConfigSchema().processing.kspace_scale_reference == "target"
 
     def test_the_literal_matches_the_transforms_advertised_set(self):
-        from spectramr.data.transforms.normalization import KSPACE_SCALE_REFERENCES
+        from spectramr.data.normalization.kspace_scale import KSPACE_SCALE_REFERENCES
 
         for reference in KSPACE_SCALE_REFERENCES:
             processing = {"kspace_scale_reference": reference}
@@ -268,7 +256,7 @@ class TestNormalizationTypeLiteral:
             DataProcessingConfigSchema(normalization_type="scalar")
 
     def test_scalar_is_rejected_through_the_legacy_flat_spelling_too(self):
-        """The fold must not smuggle a retired value past the Literal."""
+        """The retired flat spelling is refused whatever its value."""
         with pytest.raises(ValidationError, match="normalization_type"):
             DataConfigSchema(normalization_type="scalar")
 
@@ -277,20 +265,15 @@ class TestNormalizationTypeLiteral:
         from spectramr.config.schemas.data import DataProcessingConfigSchema
 
         assert DataProcessingConfigSchema(normalization_type=value).normalization_type == value
-        assert DataConfigSchema(normalization_type=value).processing.normalization_type == value
+        assert DataConfigSchema(
+            processing={"normalization_type": value}
+        ).processing.normalization_type == value
 
     def test_robust_percentile_is_still_accepted(self):
-        """It has no dispatch branch either, but unlike ``'scalar'`` it FOLDS.
-
-        ``TorchIOTransformConfig.from_training_config`` rewrites it to
-        ``'percentile'`` before the dispatch sees it, so the value is wired --
-        which is exactly the difference that decided which of the two members
-        was removed. The fold itself is pinned in
-        ``tests/unit/data/builders/test_torchio_transform_builder.py::
-        TestNormalizationTypeSchemaBuilderBridge``.
-        """
         assert (
-            DataConfigSchema(normalization_type="robust_percentile").processing.normalization_type
+            DataConfigSchema(
+                processing={"normalization_type": "robust_percentile"}
+            ).processing.normalization_type
             == "robust_percentile"
         )
 
@@ -511,6 +494,12 @@ class TestDatasetTypeVocabulary:
 
         assert not (set(DATASET_TYPE_ALIASES) & set(CANONICAL_DATASET_TYPES))
 
+    def test_schema_docstring_points_to_the_alias_table_instead_of_restating_it(self):
+        """The alias table has one owner; the docstring points to it."""
+        doc = DataConfigSchema.__doc__ or ""
+        assert "DATASET_TYPE_ALIASES" in doc
+        assert "→" not in doc
+
     def test_graph_mri_is_no_longer_accepted(self):
         """Canonical with no dataset class; 0 arms declared it."""
         from pydantic import ValidationError
@@ -656,42 +645,36 @@ class TestQuantitativeInputSourceIsDeclared:
             QuantitativeConfigSchema(enabled=True, target_maps=["t1"], input_source="whatever")
 
 
-class TestLegacySizeKeyDoesNotFightTheDrain:
-    """`image_size` must not be injected beside a drained `sampling.patch_size`.
+class TestLegacySizeKeysAreRefused:
+    """`img_size`/`target_size`/`image_size` under `data` are refused, alone or beside a patch size."""
 
-    `migrate_legacy_sizes` maps `img_size`/`target_size`/`image_size` onto
-    `patch_size`, guarded by `"patch_size" not in data`. That guard reads only
-    the LEGACY spelling, and `data.patch_size` folds to
-    `data.sampling.patch_size` -- so once the key drain rewrites an arm, the
-    legacy key is gone, the guard fires, and a scalar `image_size` lands beside
-    the arm's declared canonical list. `_reject_disagreeing_spellings` then
-    refuses a config that loaded fine before a rewrite meant to be a no-op.
+    LEGACY = ("img_size", "target_size", "image_size")
+    MESSAGE = r"`data\.{key}` was retired.*`data\.sampling\.patch_size: \[H, W, D\]`"
 
-    Measured when it bit: 75 of 133 arms in the first three cohorts drained,
-    and 97 in-progress arms across 15 cohorts declare both keys.
-    """
+    @pytest.mark.parametrize("key", LEGACY)
+    @pytest.mark.parametrize("value", [256, [128, 128], [128, 128, 1]])
+    def test_beside_a_declared_patch_size(self, key, value):
+        with pytest.raises(ValidationError, match=self.MESSAGE.format(key=key)):
+            DataConfigSchema(**{key: value}, sampling={"patch_size": [256, 256, 1]})
 
-    def test_a_drained_arm_with_a_legacy_size_key_still_loads(self):
-        cfg = DataConfigSchema(image_size=256, sampling={"patch_size": [256, 256, 1]})
-        assert tuple(cfg.sampling.patch_size) == (256, 256, 1)
+    @pytest.mark.parametrize("key", LEGACY)
+    @pytest.mark.parametrize("value", [192, [128, 128]])
+    def test_alone(self, key, value):
+        with pytest.raises(ValidationError, match=self.MESSAGE.format(key=key)):
+            DataConfigSchema(**{key: value})
 
-    def test_the_same_shape_under_every_legacy_size_spelling(self):
-        """All three names share the guard, so all three share the bug."""
-        for legacy in ("img_size", "target_size", "image_size"):
-            cfg = DataConfigSchema(**{legacy: 256}, sampling={"patch_size": [256, 256, 1]})
-            assert tuple(cfg.sampling.patch_size) == (256, 256, 1), legacy
+    @pytest.mark.parametrize("key", LEGACY)
+    def test_beside_the_flat_patch_size(self, key):
+        with pytest.raises(ValidationError, match=self.MESSAGE.format(key=key)):
+            DataConfigSchema(**{key: 256}, patch_size=[256, 256, 1])
 
-    def test_the_migration_still_happens_when_nothing_declares_patch_size(self):
-        """Anti-vacuity. A guard that simply stopped migrating would satisfy
-        every assertion above while silently dropping the legacy key."""
-        cfg = DataConfigSchema(image_size=[128, 128, 1])
+    def test_a_flat_patch_size_is_refused_even_beside_the_canonical_one(self):
+        with pytest.raises(ValidationError, match=r"data\.sampling\.patch_size"):
+            DataConfigSchema(patch_size=[64, 64, 1], sampling={"patch_size": [32, 32, 1]})
+
+    def test_the_canonical_patch_size_alone_loads(self):
+        cfg = DataConfigSchema(sampling={"patch_size": [128, 128, 1]})
         assert tuple(cfg.sampling.patch_size) == (128, 128, 1)
-
-    def test_the_undrained_spelling_still_wins_over_the_legacy_size_key(self):
-        """Pre-drain behaviour is unchanged: an arm declaring both
-        `patch_size` and `image_size` keeps `patch_size`."""
-        cfg = DataConfigSchema(patch_size=[64, 64, 1], image_size=256)
-        assert tuple(cfg.sampling.patch_size) == (64, 64, 1)
 
 
 class TestDataOutputDomainIsDrained:
@@ -701,8 +684,8 @@ class TestDataOutputDomainIsDrained:
     makes this the record where a leaf-name measurement does real damage:
 
     - ``data.output_domain`` -- this record, 0 corpus declarations.
-    - ``losses.output_domain`` -- a separate fold record with **101** live
-      corpus declarations, which must keep folding.
+    - ``losses.output_domain`` -- a separate record, since drained to ``raise``
+      as well.
     - the ``@register_model`` ``output_domain`` capability -- 51 files under
       ``models/generators/``.
 
@@ -726,18 +709,13 @@ class TestDataOutputDomainIsDrained:
         the raise-test above while breaking every arm that migrated."""
         assert DataConfigSchema(domain={"output": "kspace"}).domain.output == "kspace"
 
-    def test_the_losses_sibling_still_folds(self) -> None:
-        """The asymmetry is the whole point: same leaf, different record.
-
-        ``losses.output_domain`` has 101 live corpus declarations. If a future
-        change promotes it because it shares a spelling with this one, those 101
-        arms stop loading -- so pin the two postures apart here rather than
-        leaving the distinction to a comment.
-        """
+    def test_the_losses_sibling_is_refused_too(self) -> None:
+        """Same leaf, separate records: each names its own canonical path."""
         from spectramr.config.schemas.renames import RENAMES
 
         assert RENAMES["data.output_domain"].posture == "raise"
-        assert RENAMES["losses.output_domain"].posture == "fold"
+        assert RENAMES["losses.output_domain"].posture == "raise"
+        assert RENAMES["losses.output_domain"].canonical == "losses.policy.output_domain"
 
 
 # ---------------------------------------------------------------------------
@@ -751,8 +729,7 @@ class TestNumWorkersDocumentsItsMemoryCost:
     num_workers``).
 
     So the downstream knob explained the multiplier and the knob that *does* the
-    multiplying was silent. Anyone sizing a node read ``Field(default=4, ge=0)``
-    and got no signal that raising it to 8 costs ~2.5 GB of resident memory.
+    multiplying was silent.
     """
 
     def test_the_knob_is_documented(self) -> None:
@@ -761,18 +738,10 @@ class TestNumWorkersDocumentsItsMemoryCost:
         desc = DataLoaderConfigSchema.model_fields["num_workers"].description
         assert desc, "num_workers multiplies per-worker memory and must document it"
 
-    def test_it_names_pss_as_the_sizing_instrument(self) -> None:
-        """Pinned on the instrument name, not the sentence around it, so a reword
-        does not break this.
-
-        PSS is load-bearing rather than decorative: summing per-worker RSS counts
-        the shared torch fork image once per worker and reports 9671 MB where the
-        cgroup charges 3944 MB. A description that omitted the instrument would
-        leave a reader sizing from the 2.45x-overstated number -- which is the
-        exact mistake the measurement behind this text was correcting.
-        """
+    def test_it_names_what_memory_and_cores_scale_with(self) -> None:
+        """Workers are threads: memory follows the decoded window, cores the measured profile."""
         desc = DataLoaderConfigSchema.model_fields["num_workers"].description or ""
-        assert "PSS" in desc
+        assert "prefetch_factor" in desc and "cpu_profile" in desc
 
     def test_the_assertion_is_not_vacuous(self) -> None:
         """Anti-vacuity: ``.description`` must actually be able to come back empty,
@@ -811,6 +780,33 @@ class TestHeldOutTestIndex:
         assert src.test_index_path == "test.json"
 
 
+class TestCalibrationIndex:
+    """``data.source.calibration_index_path`` (Stage A residual calibration, A3)."""
+
+    def test_defaults_to_none(self):
+        from spectramr.config.schemas.data import DataSourceConfigSchema
+
+        assert DataSourceConfigSchema().calibration_index_path is None
+
+    @pytest.mark.parametrize("twin", ["index_path", "validation_index_path", "test_index_path"])
+    def test_calibration_index_equal_to_a_scored_manifest_is_rejected(self, twin):
+        from spectramr.config.schemas.data import DataSourceConfigSchema
+
+        with pytest.raises(ValidationError, match=f"calibration_index_path equals data.source.{twin}"):
+            DataSourceConfigSchema(**{twin: "same.json", "calibration_index_path": "same.json"})
+
+    def test_distinct_calibration_index_is_kept(self):
+        from spectramr.config.schemas.data import DataSourceConfigSchema
+
+        src = DataSourceConfigSchema(
+            index_path="train.json",
+            validation_index_path="val.json",
+            test_index_path="test.json",
+            calibration_index_path="cal.json",
+        )
+        assert src.calibration_index_path == "cal.json"
+
+
 class TestRepPairTargetMode:
     """``target_mode: rep_pair`` is the leave-one-out pair by definition."""
 
@@ -825,6 +821,29 @@ class TestRepPairTargetMode:
 
         cfg = DataConfigSchema(target_mode="rep_pair", nex_target_exclude_input=True)
         assert cfg.target_mode == "rep_pair"
+
+    def test_val_rep_pair_requires_the_input_to_be_excluded(self) -> None:
+        """The exclusion knob is shared by both splits; the val dataset raises without it."""
+        from spectramr.config.schemas.data import DataConfigSchema
+
+        with pytest.raises(ValueError, match="val_target_mode='rep_pair'"):
+            DataConfigSchema(target_mode="phase_aligned_mean", val_target_mode="rep_pair")
+        with pytest.raises(ValueError, match="val_target_mode='rep_pair'"):
+            DataConfigSchema(
+                target_mode="phase_aligned_mean",
+                val_target_mode="rep_pair",
+                nex_target_exclude_input=False,
+            )
+
+    def test_val_rep_pair_with_exclusion_loads(self) -> None:
+        from spectramr.config.schemas.data import DataConfigSchema
+
+        cfg = DataConfigSchema(
+            target_mode="phase_aligned_mean",
+            val_target_mode="rep_pair",
+            nex_target_exclude_input=True,
+        )
+        assert cfg.val_target_mode == "rep_pair"
 
 
 class TestSliceLevelRecords:
@@ -870,6 +889,9 @@ class TestSliceLevelRecords:
         )
 
 
+_ORDERED = {"dataset_type": "m4raw", "n2n_pairing": "ordered", "pairing": {"single_contrast": True}}
+_R2R = {**_ORDERED, "target_mode": "r2r", "val_target_mode": "phase_aligned_mean"}
+
 class TestR2RTargetMode:
     """``target_mode: 'r2r'`` and the two nonlinearities that silently break it.
 
@@ -881,33 +903,20 @@ class TestR2RTargetMode:
     """
 
     def test_r2r_is_in_the_target_mode_vocabulary(self):
-        assert (
-            DataConfigSchema(target_mode="r2r", val_target_mode="phase_aligned_mean").target_mode
-            == "r2r"
-        )
+        assert DataConfigSchema(**_R2R).target_mode == "r2r"
 
     def test_r2r_alpha_defaults_to_one(self):
         """alpha=1 splits the noise evenly: 2*Sigma into each half."""
-        assert (
-            DataConfigSchema(target_mode="r2r", val_target_mode="phase_aligned_mean").r2r_alpha
-            == 1.0
-        )
+        assert DataConfigSchema(**_R2R).r2r_alpha == 1.0
 
     def test_r2r_alpha_is_accepted_under_r2r(self):
-        assert (
-            DataConfigSchema(
-                target_mode="r2r", r2r_alpha=0.5, val_target_mode="phase_aligned_mean"
-            ).r2r_alpha
-            == 0.5
-        )
+        assert DataConfigSchema(**_R2R, r2r_alpha=0.5).r2r_alpha == 0.5
 
     @pytest.mark.parametrize("bad_alpha", [0.0, -1.0])
     def test_non_positive_alpha_is_refused(self, bad_alpha):
         """alpha appears as ``1/alpha`` in the target, so 0 is not a limit."""
         with pytest.raises(ValidationError):
-            DataConfigSchema(
-                target_mode="r2r", r2r_alpha=bad_alpha, val_target_mode="phase_aligned_mean"
-            )
+            DataConfigSchema(**_R2R, r2r_alpha=bad_alpha)
 
     @pytest.mark.parametrize("other_mode", ["complex_mean", "phase_aligned_mean", "rep_pair"])
     def test_alpha_declared_under_another_mode_is_refused(self, other_mode):
@@ -938,11 +947,7 @@ class TestR2RTargetMode:
         what keeps the input repetition out of its own reference. Refusing the
         pair made the whole cohort's arm A unconstructible.
         """
-        cfg = DataConfigSchema(
-            target_mode="r2r",
-            val_target_mode="phase_aligned_mean",
-            nex_target_exclude_input=True,
-        )
+        cfg = DataConfigSchema(**_R2R, nex_target_exclude_input=True)
         assert cfg.nex_target_exclude_input is True
         assert cfg.val_target_mode == "phase_aligned_mean"
 
@@ -979,28 +984,17 @@ class TestR2RTargetMode:
         asked for.
         """
         with pytest.raises(ValidationError, match="processing_mode"):
-            DataConfigSchema(
-                target_mode="r2r",
-                coils={"processing_mode": mode},
-                val_target_mode="phase_aligned_mean",
-            )
+            DataConfigSchema(**_R2R, coils={"processing_mode": mode})
 
     def test_linear_coil_path_is_accepted_under_r2r(self):
-        cfg = DataConfigSchema(
-            target_mode="r2r",
-            coils={"processing_mode": "none"},
-            val_target_mode="phase_aligned_mean",
-        )
+        cfg = DataConfigSchema(**_R2R, coils={"processing_mode": "none"})
         assert cfg.coils.processing_mode == "none"
 
     def test_log_scaling_is_refused_under_r2r(self):
         """``log1p`` on magnitude breaks decorrelation the same way a modulus does."""
         with pytest.raises(ValidationError, match="enable_log_scaling"):
             DataConfigSchema(
-                target_mode="r2r",
-                coils={"processing_mode": "none"},
-                processing={"enable_log_scaling": True},
-                val_target_mode="phase_aligned_mean",
+                **_R2R, coils={"processing_mode": "none"}, processing={"enable_log_scaling": True}
             )
 
     @pytest.mark.parametrize("mode", ["complex_mean", "phase_aligned_mean", "rep_pair"])
@@ -1022,6 +1016,7 @@ class TestR2RTargetMode:
 
 _NULLSPACE = {
     "target_mode": "nullspace_r2r",
+    **_ORDERED,
     "val_target_mode": "phase_aligned_mean",
     "coils": {"processing_mode": "none"},
 }
@@ -1083,7 +1078,7 @@ class TestEmitAlternateInput:
     """Read only where an m4raw split averages repetitions (NN#8)."""
 
     def test_accepted_where_the_validation_split_averages(self):
-        cfg = DataConfigSchema(dataset_type="m4raw", **_NULLSPACE, emit_alternate_input=True)
+        cfg = DataConfigSchema(**_NULLSPACE, emit_alternate_input=True)
         assert cfg.emit_alternate_input is True
 
     @pytest.mark.parametrize(
@@ -1110,6 +1105,49 @@ class TestEmitAlternateInput:
 
     def test_off_by_default(self):
         assert DataConfigSchema().emit_alternate_input is False
+
+
+class TestEmitHeldoutRepetitions:
+    """Read by the m4raw validation split wherever it does not split the input (NN#8)."""
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"target_mode": "rep_pair", "nex_target_exclude_input": True},
+            {**_NULLSPACE},
+        ],
+    )
+    def test_accepted_on_a_repetition_validation_split(self, kwargs):
+        cfg = DataConfigSchema(**{"dataset_type": "m4raw", **kwargs}, emit_heldout_repetitions=True)
+        assert cfg.emit_heldout_repetitions is True
+
+    @pytest.mark.parametrize(
+        ("kwargs", "reason"),
+        [
+            ({"dataset_type": "kspace"}, "never builds it"),
+            (
+                {"dataset_type": "m4raw", "use_repetitions": False},
+                "loads only the first repetition",
+            ),
+        ],
+    )
+    def test_refused_wherever_it_would_be_unread(self, kwargs, reason):
+        with pytest.raises(ValidationError, match=reason):
+            DataConfigSchema(**kwargs, emit_heldout_repetitions=True)
+
+    @pytest.mark.parametrize("mode", ["rss_image", "rss_per_channel", "svd", "rss", "magnitude"])
+    def test_refused_with_a_coil_combine_the_heldout_keys_would_miss(self, mode):
+        with pytest.raises(ValidationError, match="processing_mode"):
+            DataConfigSchema(
+                dataset_type="m4raw",
+                target_mode="rep_pair",
+                nex_target_exclude_input=True,
+                coils={"processing_mode": mode},
+                emit_heldout_repetitions=True,
+            )
+
+    def test_off_by_default(self):
+        assert DataConfigSchema().emit_heldout_repetitions is False
 
 
 _MAPS = {"dataset_type": "m4raw", **_NULLSPACE, "pairing": {"single_contrast": True}}
@@ -1187,7 +1225,50 @@ class TestCoilMapsRoot:
             )
 
 
+_KEEP = {
+    "dataset_type": "kspace",
+    "coils": {"processing_mode": "rss_image", "keep_measurement": "validation"},
+    "coil_maps_root": "databases/m4raw/coil_maps",
+}
+
+
+class TestKeepMeasurement:
+    """``coils.keep_measurement``: opt-in, typed, and only where its maps can be read."""
+
+    def test_off_by_default(self):
+        assert DataConfigSchema().coils.keep_measurement == "off"
+
+    def test_accepted_on_the_kspace_route_with_a_store(self):
+        cfg = DataConfigSchema(**_KEEP, coil_maps_acs_size=20)
+        assert cfg.coils.keep_measurement == "validation" and cfg.coil_maps_acs_size == 20
+
+    @pytest.mark.parametrize("value", ["yes", "train", True, 1])
+    def test_an_unknown_value_raises(self, value):
+        with pytest.raises(ValidationError, match="keep_measurement"):
+            DataConfigSchema(**{**_KEEP, "coils": {"processing_mode": "rss_image", "keep_measurement": value}})
+
+    @pytest.mark.parametrize(
+        "override,need",
+        [
+            ({"dataset_type": "m4raw"}, "dataset_type: kspace"),
+            ({"coils": {"processing_mode": "none", "keep_measurement": "validation"}}, "rss_image"),
+            ({"coil_maps_root": None}, "data.coil_maps_root"),
+            ({"coil_maps_missing": "estimate"}, "coil_maps_missing: raise"),
+            ({"processing": {"enable_log_scaling": True}}, "enable_log_scaling: false"),
+        ],
+        ids=["other_route", "no_combine", "no_store", "loader_estimate", "log_scaled"],
+    )
+    def test_refused_without_what_it_reads(self, override, need):
+        with pytest.raises(ValidationError, match=need):
+            DataConfigSchema(**{**_KEEP, **override})
+
+    def test_the_store_alone_stays_refused_on_the_kspace_route(self):
+        with pytest.raises(ValidationError, match="coil_maps_root is read only"):
+            DataConfigSchema(dataset_type="kspace", coil_maps_root="x")
+
+
 _SELF_CAL_R2R = {
+    **_ORDERED,
     "target_mode": "r2r",
     "val_target_mode": "phase_aligned_mean",
     "coils": {"processing_mode": "none"},
@@ -1216,6 +1297,7 @@ class TestNoiseFitSupportPolicy:
         "kwargs",
         [
             {
+                **_ORDERED,
                 "target_mode": "r2r",
                 "val_target_mode": "phase_aligned_mean",
                 "coils": {"processing_mode": "none"},
@@ -1341,24 +1423,36 @@ class TestCrossContrastPairing:
             )
 
 
-class TestSubjectPrefetch:
-    """``data.sampling.subject_prefetch`` (#2673): "auto" or an int >= 1, else raise."""
-
-    def test_default_is_auto(self) -> None:
-        assert DataConfigSchema().sampling.subject_prefetch == "auto"
+class TestPrefetchFactor:
+    """``data.loader.prefetch_factor`` (#2673): "auto" or an int >= 1, else raise."""
 
     def test_explicit_int_is_kept(self) -> None:
-        assert DataConfigSchema(sampling={"subject_prefetch": 6}).sampling.subject_prefetch == 6
+        assert DataConfigSchema(loader={"prefetch_factor": 6}).loader.prefetch_factor == 6
 
     @pytest.mark.parametrize("bad", ["AUTO", "fast", "3", True, 0, -2, 2.5])
     def test_unknown_values_raise(self, bad: object) -> None:
-        with pytest.raises(ValidationError, match="subject_prefetch"):
-            DataConfigSchema(sampling={"subject_prefetch": bad})
+        with pytest.raises(ValidationError, match="prefetch_factor"):
+            DataConfigSchema(loader={"prefetch_factor": bad})
 
-    def test_per_mode_spelling_is_rejected(self) -> None:
-        # The knob lives only under data.sampling; a per-mode copy would be unread.
+    @pytest.mark.parametrize("block", ["sampling", "loader"])
+    def test_removed_subject_prefetch_key_raises(self, block: str) -> None:
         with pytest.raises(ValidationError, match="subject_prefetch"):
-            DataConfigSchema(modes={"train": {"sampler": {"subject_prefetch": 4}}})
+            DataConfigSchema(**{block: {"subject_prefetch": 4}})
+
+    def test_removed_subject_prefetch_key_raises_from_yaml(self, tmp_path) -> None:
+        from spectramr.config.settings import TrainingSettings
+
+        path = tmp_path / "arm.yaml"
+        path.write_text(
+            "config_version: '1.0'\n"
+            "model: {model_type: standard_unet, in_channels: 1, out_channels: 1}\n"
+            "training: {training_mode: reconstruction, epochs: 1}\n"
+            "optimization: {optimizer_type: adam, learning_rate: 0.001}\n"
+            "logging: {log_dir: logs, tensorboard_enabled: false}\n"
+            "data: {dataset_type: synthetic, sampling: {subject_prefetch: auto}}\n"
+        )
+        with pytest.raises(Exception, match="subject_prefetch"):
+            TrainingSettings.from_yaml(str(path))
 
 
 class TestInputRepetition:
@@ -1386,7 +1480,7 @@ class TestInputRepetition:
         [
             ({"dataset_type": "kspace"}, "one acquisition per slice"),
             ({"target_mode": "complex_mean"}, "not phase_aligned_mean"),
-            ({"use_repetitions": False}, "use_repetitions: false"),
+            ({"use_repetitions": False}, "use_repetitions=False"),
             ({"pairing": {"single_contrast": False}}, "cross-contrast"),
             ({"nex_target_exclude_input": True}, "leave-one-out"),
             ({"coil_maps_root": "/maps"}, "coil maps"),
@@ -1395,6 +1489,95 @@ class TestInputRepetition:
     def test_random_raises_where_it_would_go_unread(self, override, fragment) -> None:
         with pytest.raises(ValidationError, match=fragment):
             DataConfigSchema(**{**self._HONOURED, **override}, input_repetition="random")
+
+    def test_random_under_rep_pair_is_honoured(self) -> None:
+        """P16: an ordered pair is drawn; the 135 phase_aligned_mean arms stay legal too."""
+        cfg = DataConfigSchema(
+            **{**self._HONOURED, "target_mode": "rep_pair"},
+            nex_target_exclude_input=True,
+            input_repetition="random",
+        )
+        assert cfg.input_repetition == "random"
+
+    def test_random_under_rep_pair_refuses_an_n2n_pairing(self) -> None:
+        with pytest.raises(ValidationError, match="n2n_pairing"):
+            DataConfigSchema(
+                **{**self._HONOURED, "target_mode": "rep_pair"},
+                nex_target_exclude_input=True,
+                input_repetition="random",
+                n2n_pairing="random_pair",
+            )
+
+
+class TestSameRepetitionRandomAllOtherReps:
+    """The k-space filling cohort block: train one drawn repetition, validate against the rest."""
+
+    _BLOCK: ClassVar[dict] = {
+        "dataset_type": "m4raw",
+        "pairing": {"single_contrast": True},
+        "target_mode": "same_repetition",
+        "input_repetition": "random",
+        "nex_target_exclude_input": True,
+        "val_target_mode": "all_other_reps",
+        "use_repetitions": True,
+    }
+
+    def test_the_declared_block_loads(self) -> None:
+        cfg = DataConfigSchema(**self._BLOCK)
+        assert (cfg.target_mode, cfg.input_repetition, cfg.val_target_mode) == (
+            "same_repetition",
+            "random",
+            "all_other_reps",
+        )
+
+    @pytest.mark.parametrize(
+        ("override", "fragment"),
+        [
+            ({"use_repetitions": False}, "use_repetitions=False"),
+            ({"pairing": {"single_contrast": False}}, "cross-contrast"),
+            ({"coil_maps_root": "/maps"}, "coil maps"),
+            ({"n2n_pairing": "random_pair"}, "n2n_pairing"),
+            ({"dataset_type": "kspace"}, "one acquisition per slice"),
+            ({"coils": {"processing_mode": "rss"}}, "target_alt"),
+            ({"nex_target_exclude_input": False}, "nex_target_exclude_input"),
+        ],
+    )
+    def test_the_neighbours_stay_refused(self, override, fragment) -> None:
+        with pytest.raises(ValidationError, match=fragment):
+            DataConfigSchema(**{**self._BLOCK, **override})
+
+
+class TestAllOtherReps:
+    """``val_target_mode: all_other_reps``: input at rep 0, every other rep a reference."""
+
+    _BASE: ClassVar[dict] = {
+        "dataset_type": "m4raw",
+        "target_mode": "rep_pair",
+        "pairing": {"single_contrast": True},
+    }
+
+    def test_with_leave_one_out_loads(self) -> None:
+        cfg = DataConfigSchema(
+            **self._BASE, nex_target_exclude_input=True, val_target_mode="all_other_reps"
+        )
+        assert cfg.val_target_mode == "all_other_reps"
+
+    def test_a_coil_combine_raises(self) -> None:
+        """The validation coil transforms rewrite target but not target_alt."""
+        with pytest.raises(ValidationError, match="target_alt"):
+            DataConfigSchema(
+                **self._BASE,
+                nex_target_exclude_input=True,
+                val_target_mode="all_other_reps",
+                coils={"processing_mode": "rss"},
+            )
+
+    def test_without_leave_one_out_raises(self) -> None:
+        with pytest.raises(ValidationError, match="all_other_reps"):
+            DataConfigSchema(
+                **{**self._BASE, "target_mode": "phase_aligned_mean"},
+                val_target_mode="all_other_reps",
+            )
 
 
 _SINGLE = {"dataset_type": "m4raw", "pairing": {"single_contrast": True}}
@@ -1414,7 +1597,7 @@ class TestN2NPairing:
                     "coils": {"processing_mode": "none"},
                 },
             ),
-            ("ordered", {**_NULLSPACE}),
+            ("ordered", {k: v for k, v in _NULLSPACE.items() if k != "n2n_pairing"}),
             ("random_pair", {"target_mode": "rep_pair", "nex_target_exclude_input": True}),
             (
                 "one_vs_rest_mean",
@@ -1544,7 +1727,7 @@ class TestM4RawRouteRefusesSvd:
             DataConfigSchema(**data)
 
     def test_the_legacy_flat_spelling_raises(self) -> None:
-        with pytest.raises(ValidationError, match="applies no SVD coil compression"):
+        with pytest.raises(ValidationError, match=r"data\.coils\.processing_mode"):
             DataConfigSchema(dataset_type="m4raw", coil_processing_mode="svd")
 
     def test_every_m4raw_alias_raises(self) -> None:
@@ -1595,3 +1778,375 @@ class TestStackedCombine:
     def test_unknown_value_raises(self) -> None:
         with pytest.raises(ValueError):
             DataConfigSchema(**self._ROUTE, pairing={"stacked_combine": "mean"})
+
+
+class TestValidationRunsOnFullVolumes:
+    """Validation always loads whole volumes, so a patch val sampler would be an inert knob."""
+
+    def test_val_uniform_sampler_rejected(self) -> None:
+        with pytest.raises(ValidationError, match=r"data\.modes\.val\.sampler\.type"):
+            DataConfigSchema(modes={"val": {"sampler": {"type": "uniform"}}})
+
+    def test_val_block_without_a_type_is_rejected_too(self) -> None:
+        # ModeSamplerSchema defaults to 'uniform', so an untyped val block asks for patches.
+        with pytest.raises(ValidationError, match="full volumes"):
+            DataConfigSchema(modes={"val": {"sampler": {"shuffle": False}}})
+
+    def test_val_full_sampler_accepted(self) -> None:
+        cfg = DataConfigSchema(modes={"val": {"sampler": {"type": "full"}}})
+        assert cfg.resolve_mode("val").sampler.type == "full"
+
+    def test_derived_val_is_full(self) -> None:
+        assert DataConfigSchema().resolve_mode("val").sampler.type == "full"
+
+
+# -- data.coils.whitening ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mode", ["svd", "rss_image", "flatten"])
+def test_whitening_under_a_combining_coil_mode_raises(mode) -> None:
+    with pytest.raises(ValidationError, match="Set processing_mode: none"):
+        DataConfigSchema(
+            dataset_type="m4raw",
+            coils=CoilsConfigSchema(processing_mode=mode, whitening={"enabled": True}),
+        )
+
+
+def test_the_scan_source_without_a_store_raises() -> None:
+    with pytest.raises(ValidationError, match=r"set data\.noise_covariance_root"):
+        DataConfigSchema(
+            dataset_type="m4raw",
+            coils=CoilsConfigSchema(
+                whitening=CoilWhiteningConfigSchema(enabled=True, source="scan")
+            ),
+        )
+
+
+def test_the_scan_source_refuses_a_per_worker_fit(tmp_path) -> None:
+    with pytest.raises(ValidationError, match="every DataLoader worker"):
+        DataConfigSchema(
+            dataset_type="m4raw",
+            noise_covariance_root=str(tmp_path),
+            noise_covariance_missing="fit",
+            coils=CoilsConfigSchema(
+                whitening=CoilWhiteningConfigSchema(enabled=True, source="scan")
+            ),
+        )
+
+
+def test_the_scan_source_with_a_store_loads(tmp_path) -> None:
+    data = DataConfigSchema(
+        dataset_type="m4raw",
+        noise_covariance_root=str(tmp_path),
+        coils=CoilsConfigSchema(whitening=CoilWhiteningConfigSchema(enabled=True, source="scan")),
+    )
+    assert data.coils.whitening.source == "scan"
+
+
+def test_whitening_refuses_log_compressed_kspace() -> None:
+    """Scoring unwhitens the k-space; log1p does not commute with the coil mix."""
+    with pytest.raises(ValidationError, match="enable_log_scaling: false"):
+        DataConfigSchema(
+            dataset_type="m4raw",
+            processing={"enable_log_scaling": True},
+            coils=CoilsConfigSchema(whitening={"enabled": True}),
+        )
+
+
+@pytest.mark.parametrize("dataset_type", ["kspace", "nifti"])
+def test_whitening_with_the_committed_matrix_off_m4raw_raises_at_load(dataset_type) -> None:
+    with pytest.raises(ValidationError, match="whitens with the M4Raw noise covariance"):
+        DataConfigSchema(
+            dataset_type=dataset_type,
+            coils=CoilsConfigSchema(whitening={"enabled": True, "source": "committed"}),
+        )
+
+
+def test_whitening_refuses_the_n2n_repetition_stack_at_load() -> None:
+    with pytest.raises(ValidationError, match="repetition stack"):
+        DataConfigSchema(
+            dataset_type="m4raw",
+            target_mode="rep_pair",
+            nex_target_exclude_input=True,
+            n2n_pairing="random_pair",
+            coils=CoilsConfigSchema(whitening={"enabled": True}),
+        )
+
+
+# -- data.coils.dropout / eval_keep --------------------------------------------------------
+
+
+@pytest.mark.parametrize("keep", [[], [0, 0], [-1, 2], [True, 1]])
+def test_an_illegal_eval_keep_raises(keep) -> None:
+    with pytest.raises(ValidationError, match="eval_keep must"):
+        CoilsConfigSchema(eval_keep=keep)
+
+
+@pytest.mark.parametrize("probability", [-0.1, 1.0])
+def test_a_dropout_probability_outside_the_unit_interval_raises(probability) -> None:
+    with pytest.raises(ValidationError):
+        CoilsConfigSchema(dropout={"probability": probability})
+
+
+def test_min_coils_without_a_dropout_probability_raises() -> None:
+    with pytest.raises(ValidationError, match="min_coils is read only"):
+        CoilsConfigSchema(dropout={"min_coils": 3})
+
+
+@pytest.mark.parametrize("coils", [{"dropout": {"probability": 0.2}}, {"eval_keep": [0, 1]}])
+@pytest.mark.parametrize("mode", ["svd", "rss_image"])
+def test_a_coil_subset_under_a_combining_coil_mode_raises(mode, coils) -> None:
+    with pytest.raises(ValidationError, match="drop physical coils"):
+        CoilsConfigSchema(processing_mode=mode, **coils)
+
+
+def test_a_coil_subset_with_the_repetition_stack_raises() -> None:
+    with pytest.raises(ValidationError, match="do not subset the repetition stack"):
+        DataConfigSchema(
+            **_SINGLE,
+            target_mode="rep_pair",
+            nex_target_exclude_input=True,
+            n2n_pairing="random_pair",
+            coils={"eval_keep": [0, 1]},
+        )
+
+
+def test_the_coil_subset_defaults_declare_nothing() -> None:
+    coils = CoilsConfigSchema()
+    assert not coils.subsets_coils() and coils.eval_keep is None
+
+
+def test_eval_keep_is_scored_against_the_full_coil_target_by_default() -> None:
+    assert CoilsConfigSchema(eval_keep=[0, 1]).eval_keep_reference == "full"
+    assert CoilsConfigSchema(eval_keep=[0, 1], eval_keep_reference="subset").eval_keep_reference == "subset"
+
+
+def test_an_eval_keep_reference_without_eval_keep_raises() -> None:
+    with pytest.raises(ValidationError, match="eval_keep_reference is read only with eval_keep"):
+        CoilsConfigSchema(eval_keep_reference="full")
+
+
+def test_an_unknown_eval_keep_reference_raises() -> None:
+    with pytest.raises(ValidationError, match="eval_keep_reference"):
+        CoilsConfigSchema(eval_keep=[0, 1], eval_keep_reference="kept")
+
+
+_EXPERIMENTS = Path(__file__).resolve().parents[4] / "experiments"
+_DEAD_DATA_KEY = re.compile(r"^\s*(known_dataset):", re.MULTILINE)
+# Arms outside inprogress/ and templates/ that still declare `known_dataset`; this set only shrinks.
+_DEAD_DATA_KEY_BASELINE = frozenset(
+    {
+        "active/experiment_26_vision_mamba.yaml",
+        "active/experiment_32b_ldm_ulf_to_hf.yaml",
+        "training/pathology_synthesis/exp_201_bloch_perturbation_multicontrast.yaml",
+        "training/physics/experiment_135_bloch_real.yaml",
+        "training/physics/experiment_136_div_free_real.yaml",
+        "validated/experiment_06_trellis_cascaded_diffusion.yaml",
+        "validated/experiment_43_rectified_flow.yaml",
+        "validated/experiment_53_rectified_flow.yaml",
+        "validated/experiment_55_implicit_continuous_super_resolution.yaml",
+        "validated/experiment_67_unetr_volumetric_reconstruction.yaml",
+        "validated/experiment_77_padnet_multicontrast.yaml",
+    }
+)
+
+
+def _dead_data_key_problems(found: set[str], baseline: frozenset[str]) -> list[str]:
+    """Files that newly carry a dead key, and baselined files that no longer do."""
+    new = [f"new: {f}" for f in sorted(found - baseline)]
+    stale = [f"stale baseline entry (shrink it): {f}" for f in sorted(baseline - found)]
+    return new + stale
+
+
+def test_dead_data_keys_only_fall() -> None:
+    found = {
+        p.relative_to(_EXPERIMENTS).as_posix()
+        for p in tracked_yamls(_EXPERIMENTS)
+        # experiments/results/ holds run output trees (copies of the corpus), not corpus
+        if p.relative_to(_EXPERIMENTS).parts[0] != "results"
+        and _DEAD_DATA_KEY.search(p.read_text(encoding="utf-8"))
+    }
+    assert not _dead_data_key_problems(found, _DEAD_DATA_KEY_BASELINE)
+
+
+def test_a_dead_key_in_a_new_file_is_reported() -> None:
+    found = set(_DEAD_DATA_KEY_BASELINE) | {"inprogress/x/new_arm.yaml"}
+    assert _dead_data_key_problems(found, _DEAD_DATA_KEY_BASELINE) == ["new: inprogress/x/new_arm.yaml"]
+
+
+def test_a_baselined_file_that_lost_its_key_is_reported() -> None:
+    gone = "validated/experiment_43_rectified_flow.yaml"
+    found = set(_DEAD_DATA_KEY_BASELINE) - {gone}
+    assert _dead_data_key_problems(found, _DEAD_DATA_KEY_BASELINE) == [f"stale baseline entry (shrink it): {gone}"]
+
+
+@pytest.mark.parametrize("bad", [0, -1])
+def test_samples_per_volume_below_one_raises_naming_the_field(bad):
+    from spectramr.config.schemas.data import DataSamplingConfigSchema
+
+    with pytest.raises(ValueError, match="samples_per_volume"):
+        DataSamplingConfigSchema(samples_per_volume=bad)
+
+
+class TestDomainOutput:
+    """``data.domain.output``: one vocabulary, each value read by the route that declares it."""
+
+    def test_default_domain_loads(self) -> None:
+        from spectramr.config.schemas.data.split_domain import DataDomainConfigSchema
+
+        domain = DataDomainConfigSchema()
+        assert domain.output == "image" and domain.graph_type is None
+
+    @pytest.mark.parametrize("output", ["image", "kspace"])
+    def test_graph_type_needs_a_graph_output(self, output: str) -> None:
+        from spectramr.config.schemas.data.split_domain import DataDomainConfigSchema
+
+        with pytest.raises(ValidationError, match="graph_type='grid_4' is read only with"):
+            DataDomainConfigSchema(output=output, graph_type="grid_4")
+
+    @pytest.mark.parametrize("artifact", [None, "kspace"])
+    def test_graph_needs_an_image_input_artifact(self, artifact: str | None) -> None:
+        from spectramr.config.schemas.data.split_domain import DataDomainConfigSchema
+
+        with pytest.raises(ValidationError, match=r"needs data\.domain\.input_artifact"):
+            DataDomainConfigSchema(output="graph", input_artifact=artifact)
+
+    def test_unbuilt_graph_type_and_hybrid_are_not_offered(self) -> None:
+        from spectramr.config.schemas.data.split_domain import DataDomainConfigSchema
+
+        with pytest.raises(ValidationError, match="graph_type"):
+            DataDomainConfigSchema(
+                output="graph", input_artifact="nifti_reconstructed", graph_type="learned"
+            )
+        with pytest.raises(ValidationError, match="output"):
+            DataDomainConfigSchema(output="hybrid")
+
+    @pytest.mark.parametrize("output", ["kspace_complex", "kspace_2ch"])
+    def test_preprocessed_conversions_load_on_the_preprocessed_route(self, output: str) -> None:
+        cfg = DataConfigSchema(dataset_type="preprocessed", domain={"output": output})
+        assert cfg.domain.output == output
+
+    @pytest.mark.parametrize("output", ["kspace_complex", "kspace_2ch"])
+    def test_preprocessed_conversions_are_refused_elsewhere(self, output: str) -> None:
+        with pytest.raises(ValidationError, match="only dataset_type 'preprocessed' performs"):
+            DataConfigSchema(dataset_type="kspace", domain={"output": output})
+
+    @pytest.mark.parametrize(
+        "domain",
+        [{}, {"input_artifact": "kspace"}, {"input_artifact": "rss", "target_artifact": "kspace"}],
+    )
+    def test_preprocessed_image_output_over_kspace_files_is_refused(self, domain: dict) -> None:
+        with pytest.raises(ValidationError, match="output: image would deliver k-space"):
+            DataConfigSchema(dataset_type="preprocessed", domain=domain)
+
+    def test_preprocessed_image_output_over_image_files_loads(self) -> None:
+        domain = {"input_artifact": "nifti_reconstructed", "target_artifact": "nifti_reconstructed"}
+        cfg = DataConfigSchema(dataset_type="preprocessed", domain=domain)
+        assert cfg.domain.output == "image"
+
+    def test_graph_is_refused_while_nothing_reads_it(self) -> None:
+        with pytest.raises(ValidationError, match=r"no model or strategy reads batch\['graph'\]"):
+            DataConfigSchema(
+                dataset_type="preprocessed",
+                domain={"output": "graph", "input_artifact": "nifti_reconstructed"},
+            )
+
+
+_TASK_TEMPLATES = _EXPERIMENTS / "training" / "tasks"
+
+
+@pytest.mark.parametrize(
+    "template",
+    sorted(
+        p.name
+        for p in tracked_yamls(_TASK_TEMPLATES)
+        if "config_version: '1.0'" in p.read_text(encoding="utf-8")
+    ),
+)
+def test_migrated_task_templates_load(template: str) -> None:
+    from spectramr.config.settings import TrainingSettings
+
+    TrainingSettings.from_yaml(_TASK_TEMPLATES / template)
+
+class TestPluginDatasetTypeCollation:
+    """A plugin dataset_type has no auto-selected collation, so the config must name one."""
+
+    @pytest.fixture(autouse=True)
+    def _plugin_type(self, monkeypatch):
+        import spectramr.core.dataset_type_names as names
+        import spectramr.plugins as plugins
+
+        monkeypatch.setattr(names, "registered_dataset_types", lambda: frozenset({"my_plugin"}))
+        monkeypatch.setattr(plugins, "discover_plugins", lambda group: None)
+
+    def test_unset_strategy_is_refused_at_load_naming_the_knob(self) -> None:
+        with pytest.raises(ValidationError, match=r"set data\.collation\.strategy"):
+            DataConfigSchema(dataset_type="my_plugin")
+
+    def test_a_declared_strategy_or_slab_mode_loads(self) -> None:
+        cfg = DataConfigSchema(dataset_type="my_plugin", collation={"strategy": "robust"})
+        assert cfg.collation.strategy == "robust"
+        cfg = DataConfigSchema(dataset_type="my_plugin", sampling={"enable_slab_mode": True})
+        assert cfg.dataset_type == "my_plugin"
+
+    def test_the_refusal_names_only_strategies_the_build_accepts(self) -> None:
+        import re
+
+        from spectramr.config.schemas.collation import CollationConfigSchema
+        from spectramr.data.collation.strategy_selector import CollationStrategySelector
+
+        with pytest.raises(ValidationError) as caught:
+            DataConfigSchema(dataset_type="my_plugin")
+        (listed,) = re.findall(r"strategy to one of \[([^\]]*)\]", str(caught.value))
+        named = re.findall(r"'(\w+)'", listed)
+        assert named
+        for strategy in named:
+            CollationStrategySelector.select_strategy(
+                CollationConfigSchema(strategy=strategy, log_strategy_selection=False), "my_plugin"
+            )
+
+    def test_a_strategy_the_build_refuses_is_refused_at_load(self) -> None:
+        from spectramr.config.schemas.collation import CollationConfigSchema
+        from spectramr.data.collation.strategy_selector import CollationStrategySelector
+
+        with pytest.raises(ValueError, match="not compatible"):
+            CollationStrategySelector.select_strategy(
+                CollationConfigSchema(strategy="image", log_strategy_selection=False), "my_plugin"
+            )
+        with pytest.raises(ValidationError, match="not compatible"):
+            DataConfigSchema(dataset_type="my_plugin", collation={"strategy": "image"})
+
+
+_CHI = {
+    "enabled": True,
+    "target_maps": ["chi"],
+    "input_source": "contrasts",
+    "voxel_size_mm": [1.0, 1.0, 2.0],
+    "field_direction": [0.0, 0.0, 1.0],
+}
+
+
+def test_a_susceptibility_target_states_its_geometry():
+    from spectramr.config.schemas.data import QuantitativeConfigSchema
+
+    block = QuantitativeConfigSchema(**_CHI)
+    assert block.voxel_size_mm == (1.0, 1.0, 2.0) and block.field_direction == (0.0, 0.0, 1.0)
+
+
+@pytest.mark.parametrize(
+    ("plant", "says"),
+    [
+        ({"field_direction": None}, "requires"),
+        ({"voxel_size_mm": None}, "requires"),
+        ({"field_direction": [0.0, 1.0, 1.0]}, "unit vector"),
+        ({"voxel_size_mm": [1.0, 0.0, 1.0]}, "positive"),
+        ({"target_maps": ["chi", "t1"]}, "only map"),
+        ({"units": "normalized"}, "physical"),
+        ({"target_maps": ["t1"]}, "chi only"),
+    ],
+)
+def test_planted_a_susceptibility_geometry_the_schema_refuses(plant, says):
+    from spectramr.config.schemas.data import QuantitativeConfigSchema
+
+    with pytest.raises(ValidationError, match=says):
+        QuantitativeConfigSchema(**{**_CHI, **plant})

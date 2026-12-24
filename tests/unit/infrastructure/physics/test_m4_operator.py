@@ -1,17 +1,14 @@
 """Unit tests for the m4_operator.py."""
 
+from pathlib import Path
+
+import numpy as np
 import pytest
 import torch
 
-try:
-    from spectramr.infrastructure.physics.m4_operator import Operator_A_m4
-
-    TORCHKBNUFFT_AVAILABLE = True
-except ImportError:
-    TORCHKBNUFFT_AVAILABLE = False
+from spectramr.infrastructure.physics.m4_operator import Operator_A_m4
 
 
-@pytest.mark.skipif(not TORCHKBNUFFT_AVAILABLE, reason="TorchKbNufft required")
 def test_m4_operator_adjoint_property():
     """Verify that <A x, y> == <x, A^H y>."""
     torch.manual_seed(42)
@@ -143,3 +140,31 @@ def test_mask_on_a_nufft_trajectory_raises() -> None:
     maps = {"dK": torch.zeros(1, 2, 64), "mask": torch.ones(1, 1, 8, 8)}
     with pytest.raises(ValueError, match="Cartesian grid only"):
         op.forward(torch.zeros(1, 1, 8, 8, dtype=torch.complex64), maps)
+
+
+def test_the_native_nufft_is_twice_the_frozen_torchkbnufft_ortho_scale() -> None:
+    # The golden holds torchkbnufft 1.5.2 "ortho" outputs; the owner's ortho is 1/sqrt(HW), twice that.
+    pytest.importorskip("spectramr_io")
+    g = np.load(Path(__file__).parents[3] / "fixtures" / "m4_operator_tkbn_ortho.npz")
+    op = Operator_A_m4(im_size=(16, 16))
+    maps = {"dK": torch.from_numpy(g["traj"])}
+    fx = op.forward(torch.from_numpy(g["x"]), maps)
+    ay = op.adjoint(torch.from_numpy(g["y"]), maps)
+    for got, ref in ((fx, g["forward"]), (ay, g["adjoint"])):
+        ref2 = 2 * torch.from_numpy(ref)
+        assert float((got - ref2).abs().max() / ref2.abs().max()) < 2e-3
+
+
+def test_the_torchkbnufft_backend_name_is_refused() -> None:
+    with pytest.raises(ValueError, match="nufft_backend must be one of"):
+        Operator_A_m4(nufft_backend="torchkbnufft")
+
+
+def test_an_old_checkpoint_loads_and_an_unknown_backend_raises() -> None:
+    op = Operator_A_m4(im_size=(8, 8))
+    state = op.state_dict()
+    state["nufft.table_0"] = torch.zeros(3)
+    state["adjnufft.im_size"] = torch.tensor([8, 8])
+    op.load_state_dict(state, strict=True)
+    with pytest.raises(ValueError, match="nufft_backend must be one of"):
+        Operator_A_m4(nufft_backend="auto")

@@ -36,12 +36,6 @@ class NoiseSimulator(nn.Module):
         snr_range: tuple[float, float] = (10.0, 30.0),
         noise_type: Literal["gaussian", "rician"] = "rician",
     ):
-        """__init__.
-
-        Args:
-            snr_range (tuple[float, float]): Description.
-            noise_type (Literal['gaussian', 'rician']): Description.
-        """
         super().__init__()
         self.snr_range = snr_range
         self.noise_type = noise_type
@@ -90,17 +84,3 @@ class NoiseSimulator(nn.Module):
             return torch.abs(noisy_complex)
 
         return signal
-
-    def add_rician_noise(self, magnitude_image: torch.Tensor, snr: float) -> torch.Tensor:
-        """Add Rician noise to a magnitude image."""
-        sigma = torch.quantile(magnitude_image, 0.95) / (10 ** (snr / 20.0))
-        # Split sigma across the two quadratures (sigma/√2 each) so the total
-        # complex noise power is sigma² — the amplitude-SNR convention used by
-        # ``forward``. Putting sigma on each quadrature (the pre-fix code) gives
-        # total power 2·sigma², i.e. √2 (≈3 dB) too much noise and disagrees
-        # with ``forward`` in this same class.
-        scale = sigma / math.sqrt(2)
-        noise = scale * torch.randn_like(magnitude_image) + 1j * scale * torch.randn_like(
-            magnitude_image
-        )
-        return torch.abs(magnitude_image.to(torch.complex64) + noise)

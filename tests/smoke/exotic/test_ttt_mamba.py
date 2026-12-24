@@ -15,6 +15,9 @@ def device():
 
 def test_ttt_adaptation(device):
     """Verify that TTT step actually updates weights/output."""
+    # The 20% proxy mask is drawn at forward time; with no token masked (~3% of draws)
+    # the loss and its gradient are zero and TTT is a no-op, so pin a draw that masks some.
+    torch.manual_seed(0)
     B, L, D = 1, 16, 8
     model = TTTMambaBlock(dim=D, ttt_lr=0.1, ttt_steps=1).to(device)
     model.eval()  # Enable TTT mode

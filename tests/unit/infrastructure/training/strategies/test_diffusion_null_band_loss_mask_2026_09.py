@@ -16,10 +16,11 @@ crash waiting on whoever enabled it, not a silent zero.
 from __future__ import annotations
 
 import ast
-import inspect
 from pathlib import Path
 
 import pytest
+
+from ._diffusion_source import METRICS_STAGES, merged_function_tree, method_source, metrics_source
 
 torch = pytest.importorskip("torch")
 
@@ -29,7 +30,7 @@ from spectramr.models.losses.computers.unified_diffusion_reconstruction import (
 from spectramr.models.losses.registry import LossRegistry  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[5]
-STRATEGY = REPO / "src/spectramr/infrastructure/training/strategies/diffusion.py"
+STRATEGY = REPO / "src/spectramr/infrastructure/training/strategies/diffusion/strategy.py"
 
 #: What the reference arm (`experiment_11_attention_none`) enables today. The
 #: mask must be inert on every one of them, or this change moves published
@@ -118,10 +119,15 @@ def _loss_kwargs_keys_in(method_name: str) -> set[str]:
     added to an unrelated dict, which is the decoy #2069's wiring check was
     written to survive.
     """
-    tree = ast.parse(STRATEGY.read_text())
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.FunctionDef) or node.name != method_name:
-            continue
+    if method_name == "_compute_validation_metrics":
+        candidates = [merged_function_tree(*METRICS_STAGES)]
+    else:
+        candidates = [
+            node
+            for node in ast.walk(ast.parse(STRATEGY.read_text()))
+            if isinstance(node, ast.FunctionDef) and node.name == method_name
+        ]
+    for node in candidates:
         for stmt in ast.walk(node):
             target = None
             if isinstance(stmt, ast.AnnAssign):
@@ -151,18 +157,12 @@ def test_the_mask_forwarded_is_this_rungs_declared_support():
     for exactly this reason: a 195-of-256 readout window makes inferred support
     and declared support different masks.
     """
-    tree = ast.parse(STRATEGY.read_text())
-    for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name == "_compute_validation_metrics":
-            src = ast.get_source_segment(STRATEGY.read_text(), node) or ""
-            assert '"mask": _rung_mask' in src
-            return
-    raise AssertionError("_compute_validation_metrics not found")
+    assert '"mask": _rung_mask' in metrics_source()
 
 
 def test_the_training_path_already_forwarded_it():
     """Pins the half that was correct, so the two cannot diverge again silently."""
     from spectramr.infrastructure.training.strategies.diffusion import DiffusionTrainingStrategy
 
-    src = inspect.getsource(DiffusionTrainingStrategy._compute_losses_impl)
+    src = method_source(DiffusionTrainingStrategy._compute_losses_impl)
     assert "mask=mask" in src

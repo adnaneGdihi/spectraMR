@@ -15,6 +15,7 @@ low-pass) and the registered field-conditioned translator (e.g. field_conditione
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
@@ -76,56 +77,63 @@ def redegrad_tta_render(
         with torch.no_grad():
             return model(source, field_strength=b_t, contrast_id=contrast_id).clamp(0.0, 1.0)
 
-    def _residual() -> float:
-        with torch.no_grad():
-            r = F.mse_loss(
-                op.apply(model(source, field_strength=b_t, contrast_id=contrast_id), contrast_id),
-                source,
-            )
-        return float(r)
-
     saved = {k: v.detach().clone() for k, v in model.state_dict().items()}
-    params = [p for p in model.parameters() if p.requires_grad]
+    opt = torch.optim.Adam([p for p in model.parameters() if p.requires_grad], lr=adaptation_lr)
     try:
-        opt = torch.optim.Adam(params, lr=adaptation_lr)
-        best_res = _residual()  # step-0 (base) residual
-        best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
-        with torch.enable_grad():
-            for _ in range(adaptation_steps):
-                opt.zero_grad(set_to_none=True)
+        # One forward per iterate gives its residual, its loss and its render.
+        for step in range(adaptation_steps + 1):
+            with torch.set_grad_enabled(step < adaptation_steps):
                 pred = model(source, field_strength=b_t, contrast_id=contrast_id)
-                loss = consistency_weight * F.mse_loss(op.apply(pred, contrast_id), source)
-                if not torch.isfinite(loss):  # divergence/NaN guard -> keep best so far
-                    break
+                res = F.mse_loss(op.apply(pred, contrast_id), source)
+                loss = consistency_weight * res
+            if step == 0:  # the base weights
+                best_res, best_pred = res.detach(), pred.detach()
+                finite = torch.ones_like(best_res, dtype=torch.bool)
+            else:  # keep only improving iterates; none counts after a non-finite loss
+                better = finite & (res.detach() < best_res)
+                best_res = torch.where(better, res.detach(), best_res)
+                best_pred = torch.where(better, pred.detach(), best_pred)
+            if step < adaptation_steps:
+                finite = finite & torch.isfinite(loss.detach())
+                opt.zero_grad(set_to_none=True)
                 loss.backward()
                 opt.step()
-                cur = _residual()
-                if cur < best_res:  # keep only improving iterates (rollback otherwise)
-                    best_res = cur
-                    best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
-        model.load_state_dict(best_state)  # render with the lowest-residual params
-        with torch.no_grad():
-            out = model(source, field_strength=b_t, contrast_id=contrast_id).clamp(0.0, 1.0)
     finally:
+        opt.zero_grad(set_to_none=True)
         model.load_state_dict(saved)  # restore base (per-sample; no leakage)
-    return out
+    return best_pred.clamp(0.0, 1.0)
 
 
 class UlfReDegradationTTAStrategy(ReconstructionTrainingStrategy):
     """Train a ULF->HF translator; adapt per-sample at test time (B-2.10)."""
+
+    reads_raw_batch_target = True
+
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities,
+        paradigm="ulf_redegrad_tta",
+        workflows=None,
+        lifecycle_stage=None,
+    )
 
     #: Loss ownership (mrixfields review 2026-09-03): folds the builder's other declared entries (calls the fold or the parent path).
     inline_losses: ClassVar[frozenset[str] | None] = frozenset({"l1"})
     folds_image_losses: ClassVar[bool | None] = True
 
     def _setup_strategy_specific_components(self) -> None:
-        self._verify_strategy_config(expected_modes=("ulf_redegrad_tta", "reconstruction"))
+        self._verify_strategy_config()
         if getattr(self, "logging_service", None):
             self._log_config_features(self.logging_service)
         cfg = getattr(self.config.training, "ulf_redegrad_tta", None)
         self._tta_steps = int(getattr(cfg, "adaptation_steps", 8)) if cfg else 8
         self._tta_lr = float(getattr(cfg, "adaptation_lr", 1e-4)) if cfg else 1e-4
         self._tta_weight = float(getattr(cfg, "consistency_weight", 1.0)) if cfg else 1.0
+        if self._tta_weight != 1.0:
+            raise ValueError(
+                f"ulf_redegrad_tta.consistency_weight={self._tta_weight} is inert: it only scales an "
+                "Adam loss (scale-invariant) while the rollback compares the unweighted residual. "
+                "Leave it at 1.0, or set adaptation_lr / adaptation_steps."
+            )
         self._ulf_lowpass = build_ulf_lowpass_operator(self.config)
         self._tta_lambda_l1 = self._declared_inline_l1_weight()
 
@@ -143,7 +151,7 @@ class UlfReDegradationTTAStrategy(ReconstructionTrainingStrategy):
                 f"dataset; got {type(batch)!r}."
             )
         out = compute_redegrad_tta_train_loss(
-            self.env.generator, batch, lambda_l1=getattr(self, "_tta_lambda_l1", 1.0)
+            self.env.generator, batch, lambda_l1=self._live_loss_weight("l1")
         )
         # Loss-SSOT seam: fold declarative image losses (hfen/ms_ssim) onto the base-model
         # objective; the inline l1 is skipped by the seam (no double-count). The TTA proxy

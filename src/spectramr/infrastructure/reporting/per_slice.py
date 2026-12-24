@@ -14,8 +14,9 @@ Three rules make the rows comparable across arms:
   pass when the run recorded none, and the choice is logged;
 * a slice scored twice in that pass (a pass replayed after a resume, or a
   sample a distributed sampler padded onto a second rank) keeps its last row;
-* a row stands for exactly one slice: a batch of several samples is a mean over
-  a set the loader drew, which differs between arms, so it is refused.
+* a row stands for exactly one slice: the writer cuts a batch into one row per
+  slice, and a batch-mean row (written before it did) is refused. A column the
+  row names in ``batch_level`` holds no per-slice value and is empty there.
 
 ``batch_index`` is never part of the key: the loaders shuffle, so batch ``i``
 of one arm is a different slice from batch ``i`` of another.
@@ -35,7 +36,9 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from spectramr.core.metrics.pooled_ratio import is_pooled, pooled_column
 from spectramr.core.metrics.reciprocal import RECIPROCAL, is_reciprocal
+from spectramr.core.seeding import SEED_STAMP_COLUMNS
 
 from .per_case import nearest_step
 from .views import SELECTED_KEY
@@ -48,7 +51,7 @@ SLICE_KEY: tuple[str, ...] = ("subject_id", "contrast", "slice_index", "repetiti
 ROWS_FILE = "validation_batches.csv"
 #: Rank files written beside ``ROWS_FILE``; the writer's rule is in ``_run_validation``.
 _RANK_FILE = re.compile(r"^validation_batches_rank(\d+)\.csv$")
-_NOT_METRICS = frozenset({"iteration", "epoch", "batch_index", "n_samples", "file_id", *SLICE_KEY})
+_NOT_METRICS = frozenset({"iteration", "epoch", "batch_index", "n_samples", "batch_level", "file_id", *SLICE_KEY, *SEED_STAMP_COLUMNS})
 
 
 def rows_files(directory: str | Path) -> list[Path]:
@@ -125,8 +128,9 @@ def _refuse_unpairable(frame: pd.DataFrame, source: Path) -> None:
     if (n_samples != 1).any():
         raise ValueError(
             f"{source}: {int((n_samples != 1).sum())} rows score a batch of other than one "
-            "sample; a batch mean cannot be paired across arms whose loaders shuffle. "
-            "Re-run validation with validation.loader.batch_size: 1 (#2478)."
+            "sample; a batch mean cannot be paired across arms whose loaders shuffle. These "
+            "rows predate per-slice rows: re-score the run, which now writes one row per "
+            "slice at any batch size, or at validation.loader.batch_size: 1 (#2478)."
         )
     for key in ("subject_id", "slice_index"):
         empty = frame[key].str.strip() == ""
@@ -208,6 +212,31 @@ def subject_means(values: pd.Series) -> pd.Series:
     return values.groupby(level="subject_id").mean()
 
 
+def subject_values(
+    rows: SlicePass, column: str, slices: pd.Index | None = None
+) -> tuple[pd.Series, int]:
+    """One finite value per subject over ``slices`` (all by default), and how many were dropped.
+
+    A pooled ratio column (``pooled_ratio``) is its subject's summed numerator over its summed
+    denominator, as the validation pass pools it; a mean of per-slice ratios is biased (Jensen)
+    and counts a slice with no eligible reference. ``dropped`` then counts subjects, else slices.
+    """
+    if not is_pooled(column):
+        values, dropped = slice_values(rows, column)
+        if slices is not None:
+            values = values[values.index.isin(slices)]
+        return subject_means(values), dropped
+    frame = rows.frame if slices is None else rows.frame[rows.frame.index.isin(slices)]
+    sums = frame.apply(pd.to_numeric, errors="coerce").groupby(level="subject_id").sum()
+    out = pd.Series(
+        {subject: pooled_column(column, row.to_dict()) for subject, row in sums.iterrows()},
+        dtype=np.float64,
+    )
+    out.index.name = "subject_id"
+    finite = np.isfinite(out.to_numpy())
+    return out[finite], int((~finite).sum())
+
+
 def summarise(subject_values: pd.Series, column: str) -> dict[str, float | int | str]:
     """Mean, spread and ``n`` (subjects), back on the metric's own scale."""
     v = subject_values.to_numpy(dtype=np.float64)
@@ -245,5 +274,6 @@ __all__ = [
     "run_root",
     "slice_values",
     "subject_means",
+    "subject_values",
     "summarise",
 ]

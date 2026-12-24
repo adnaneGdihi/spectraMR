@@ -15,7 +15,7 @@ from spectramr.infrastructure.domain_validation import (
 
 @pytest.mark.parametrize(
     "input_name,expected",
-    [("mae", "l1"), ("MSE", "l2"), ("unknown_loss", "unknown_loss")],
+    [("mae", "mae"), ("MSE", "mse"), ("unknown_loss", "unknown_loss")],
 )
 def test_normalize_loss_name(input_name, expected):
     assert _normalize_loss_name(input_name) == expected
@@ -29,9 +29,12 @@ def test_normalize_loss_name(input_name, expected):
         # and the decorator is the one that is right: an elementwise L1 is
         # defined on any tensor.
         ("complex_l1", None, True, True),
-        ("mae", None, True, True),
+        # `mae` names a strategy (MAEPretrainingStrategy), not a loss.
+        ("mae", None, False, False),
         ("hfen", "image", False, True),
         ("non_existent_loss", None, False, False),
+        # Registered but unannotated: reported as such, not passed off as `l1`.
+        ("contrastive", None, False, True),
     ],
 )
 def test_loss_domain_of(loss_name, expected_domain, expected_agnostic, expected_registered):

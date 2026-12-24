@@ -198,3 +198,32 @@ class TestComplexAdaptiveGroupNormHasNoShift:
 
     def test_projection_emits_one_scale_per_complex_channel(self):
         assert ComplexAdaptiveGroupNorm(8, 4, 16).proj.out_features == 4
+
+    def test_five_dimensional_input_is_rejected(self):
+        """The forward unpacks (B, 2C, H, W); a 5-D volume must raise, not reshape."""
+        norm = ComplexAdaptiveGroupNorm(channels=8, num_groups=4, emb_channels=16)
+        with pytest.raises(ValueError):
+            norm(torch.zeros(2, 8, 2, 8, 8), torch.randn(2, 16))
+
+
+def test_complex_adaptive_group_norm_equals_the_split_real_imag_form() -> None:
+    """The grouped [B, G, C/G, 2, H, W] view computes the old 0::2 / 1::2 form."""
+    torch.manual_seed(0)
+    m = ComplexAdaptiveGroupNorm(16, 4, 6).double()
+    torch.nn.init.normal_(m.proj.weight)
+    x = torch.randn(2, 16, 5, 6, dtype=torch.double, requires_grad=True)
+    emb = torch.randn(2, 6, dtype=torch.double)
+    b, c, g = 2, 8, 4
+    r, i = x[:, 0::2].reshape(b, g, c // g, 5, 6), x[:, 1::2].reshape(b, g, c // g, 5, 6)
+    inv = torch.rsqrt((r.pow(2) + i.pow(2)).mean(dim=(2, 3, 4), keepdim=True) + m.eps)
+    s = 1.0 + m.proj(emb).view(b, c, 1, 1)
+    want = torch.stack([s * (r * inv).view(b, c, 5, 6), s * (i * inv).view(b, c, 5, 6)], 2)
+    want = want.flatten(1, 2)
+    got = m(x, emb)
+    torch.testing.assert_close(got, want, rtol=0, atol=0)
+    grad = torch.randn_like(got)
+    params = (x, *m.proj.parameters())
+    for a, bb in zip(
+        torch.autograd.grad(got, params, grad), torch.autograd.grad(want, params, grad), strict=True
+    ):
+        torch.testing.assert_close(a, bb, rtol=1e-12, atol=1e-12)

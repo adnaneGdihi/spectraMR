@@ -41,6 +41,31 @@ _LOCUS_TREATMENT = frozenset(
     {"physics.data_consistency", "validation.sampling.enable_multistep_cold"}
 )
 
+# Read only by Arm B's k-space generator; Arm A's image generator builds its own real
+# UNet and never read them, so Arm A no longer declares them. Scoped to this pair: on
+# two arms that share a generator an attention or backbone difference is a confound.
+_ARM_B_ONLY_MODEL_KEYS = frozenset(
+    {
+        "model.model_kwargs.activation",
+        "model.model_kwargs.attention_type",
+        "model.model_kwargs.backbone.type",
+        "model.model_kwargs.num_contrasts",
+    }
+)
+
+
+# Arm A's image generator names ``timesteps`` and takes it from model_kwargs; Arm B's k-space
+# generator takes its horizon from training.diffusion.timesteps (Article 8.3), which both arms
+# declare and the audit still compares.
+_ARM_A_ONLY_MODEL_KEYS = frozenset({"model.model_kwargs.timesteps"})
+
+
+# Held-out evaluation is validation-only (no training effect): Arm B's k-space twin has
+# no Arm A counterpart because the image arm cannot take a k-space twin (2026-11-20).
+_ARM_B_ONLY_VALIDATION_KEYS = frozenset(
+    {"validation.gates.held_out_severity_eval", "validation.gates.held_out_twin"}
+)
+
 
 def _arm_a() -> Path:
     return require_repo_file(_ARM_A_REL)
@@ -63,9 +88,22 @@ class TestCampaignHappyPath:
     def test_arm_b_exists(self) -> None:
         assert _arm_b().is_file()
 
-    def test_paired_arms_audit_passes(self) -> None:
+    def test_an_attention_difference_is_caught_without_the_pair_exemption(self) -> None:
         result = audit_paired_arms(
             _arm_a(), _arm_b(), allowed_diff_paths=_DEFAULT_DIFF_PATHS | _LOCUS_TREATMENT
+        )
+        assert not result.passed
+        assert "model.model_kwargs.attention_type" in result.render()
+
+    def test_paired_arms_audit_passes(self) -> None:
+        result = audit_paired_arms(
+            _arm_a(),
+            _arm_b(),
+            allowed_diff_paths=_DEFAULT_DIFF_PATHS
+            | _LOCUS_TREATMENT
+            | _ARM_B_ONLY_MODEL_KEYS
+            | _ARM_A_ONLY_MODEL_KEYS
+            | _ARM_B_ONLY_VALIDATION_KEYS,
         )
         assert (
             result.passed
@@ -113,8 +151,21 @@ def _set_lr(doc: dict, value: float) -> None:
     ] = value
 
 
+def _set_horizon(doc: dict, value: int) -> None:
+    doc["training"]["diffusion"]["timesteps"] = value
+
+
 class TestSyntheticForge:
     """Forge a counterexample with a forbidden diff."""
+
+    def test_a_horizon_mismatch_is_caught_with_the_arm_a_exemption(self, tmp_path: Path) -> None:
+        """PLANTED: exempting Arm A's constructor copy does not exempt the shared horizon."""
+        a_path, b_path = _forge_pair(tmp_path, lambda b: _set_horizon(b, 1000))
+        result = audit_paired_arms(
+            a_path, b_path, allowed_diff_paths=_DEFAULT_DIFF_PATHS | _ARM_A_ONLY_MODEL_KEYS
+        )
+        assert not result.passed
+        assert "training.diffusion.timesteps" in result.render()
 
     def test_lr_mismatch_is_caught(self, tmp_path: Path) -> None:
         a_path, b_path = _forge_pair(tmp_path, lambda b: _set_lr(b, 5.0e-5))

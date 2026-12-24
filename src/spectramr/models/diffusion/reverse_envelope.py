@@ -39,6 +39,11 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from spectramr.data.normalization.kspace_log import (
+    compress_magnitude_log,
+    decompress_magnitude_log,
+)
+
 if TYPE_CHECKING:
     from torch import Tensor
 
@@ -58,8 +63,17 @@ def per_coefficient_support(support: Tensor, x: Tensor) -> Tensor:
     return support[..., 0::2, :, :]
 
 
+def floored_magnitude(x: Tensor, eps: float) -> Tensor:
+    """Per-coefficient modulus with its square floored at ``eps^2``: finite gradient at an exact 0."""
+    from spectramr.models.diffusion.kspace_process import paired_squared_magnitude
+
+    if torch.is_complex(x):
+        return torch.sqrt((x.real.square() + x.imag.square()).clamp_min(eps * eps))
+    return torch.sqrt(paired_squared_magnitude(x).clamp_min(eps * eps))
+
+
 def _physical(magnitude: Tensor, log_scaled: bool) -> Tensor:
-    return torch.expm1(magnitude) if log_scaled else magnitude
+    return decompress_magnitude_log(magnitude) if log_scaled else magnitude
 
 
 def _band_rms(
@@ -91,7 +105,8 @@ def observed_band_envelope(
     band, searching inward first and then outward, so a sample with any measured
     coefficient yields a strictly positive envelope in every band.
     """
-    from spectramr.models.diffusion.kspace_process import _radial_band_partition, paired_magnitude
+    from spectramr.models.diffusion.kspace_process import paired_magnitude
+    from spectramr.models.diffusion.kspace_process.magnitude_ceiling import _radial_band_partition
 
     mag = paired_magnitude(measurement)
     band = _radial_band_partition(mag.shape[-2], mag.shape[-1], num_bands, eps, mag.device)
@@ -133,7 +148,8 @@ def normalize_band_energy(
     Returns:
         The adjusted estimate and the ``[B, nb]`` divisors (1 where untouched).
     """
-    from spectramr.models.diffusion.kspace_process import _radial_band_partition, paired_magnitude
+    from spectramr.models.diffusion.kspace_process import paired_magnitude
+    from spectramr.models.diffusion.kspace_process.magnitude_ceiling import _radial_band_partition
 
     num_bands = envelope.shape[-1]
     mag = paired_magnitude(x0)
@@ -155,11 +171,9 @@ def divide_physical_magnitude(
     ``[B, C//2, H, W]``; under log compression the division happens after
     ``expm1`` and the result is compressed again.
     """
-    from spectramr.models.diffusion.kspace_process import paired_magnitude
-
-    mag = paired_magnitude(x0)
+    mag = floored_magnitude(x0, eps)
     phys = _physical(mag, log_scaled) / divisor
-    target = torch.log1p(phys) if log_scaled else phys
+    target = compress_magnitude_log(phys) if log_scaled else phys
     factor = torch.where(written & (mag > eps), target / mag.clamp_min(eps), torch.ones_like(mag))
     if not torch.is_complex(x0):
         factor = factor.repeat_interleave(2, dim=-3)
@@ -169,6 +183,7 @@ def divide_physical_magnitude(
 __all__ = [
     "ENVELOPE_NUM_BANDS",
     "divide_physical_magnitude",
+    "floored_magnitude",
     "normalize_band_energy",
     "observed_band_envelope",
     "per_coefficient_support",

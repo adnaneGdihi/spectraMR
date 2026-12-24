@@ -59,13 +59,13 @@ class MRFTangentScore(nn.Module):
     def __init__(
         self,
         hidden: int = 64,
-        n_layers: int = 4,
+        num_layers: int = 4,
         fp_dim: int = 32,
-        time_dim: int = 32,
+        time_embedding_dim: int = 32,
         use_mamba_fp_encoder: bool = True,
     ) -> None:
         super().__init__()
-        self.time_dim = time_dim
+        self.time_dim = time_embedding_dim
         self.use_mamba_fp_encoder = use_mamba_fp_encoder
         # 1-D Mamba encoder over the fingerprint sequence (MRF §2 calls for
         # exactly this — the fingerprint is a length-N pulse-response curve
@@ -81,10 +81,10 @@ class MRFTangentScore(nn.Module):
                 nn.Linear(fp_dim, hidden), nn.GELU(), nn.Linear(hidden, hidden)
             )
         self.time_proj = nn.Sequential(
-            nn.Linear(time_dim, hidden), nn.GELU(), nn.Linear(hidden, hidden)
+            nn.Linear(time_embedding_dim, hidden), nn.GELU(), nn.Linear(hidden, hidden)
         )
         layers: list[nn.Module] = [nn.Linear(5, hidden), nn.GELU()]
-        for _ in range(n_layers - 1):
+        for _ in range(num_layers - 1):
             layers += [nn.Linear(hidden, hidden), nn.GELU()]
         layers.append(nn.Linear(hidden, 5))
         self.net = nn.Sequential(*layers)
@@ -160,12 +160,12 @@ class ConformalFPEmbedding(nn.Module):
         fingerprint_length: int = 1000,
         embedding_dim: int = 5,
         hidden: int = 128,
-        n_blocks: int = 4,
+        num_blocks: int = 4,
     ) -> None:
         super().__init__()
         self.in_proj = nn.Linear(fingerprint_length, hidden)
         self.blocks = nn.ModuleList(
-            [nn.Sequential(nn.Linear(hidden, hidden), nn.GELU()) for _ in range(n_blocks)]
+            [nn.Sequential(nn.Linear(hidden, hidden), nn.GELU()) for _ in range(num_blocks)]
         )
         self.head = nn.Linear(hidden, embedding_dim)
 

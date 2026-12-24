@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from spectramr.infrastructure.reporting.catalog.examples_payloads import make_paired_subjects
+from spectramr.infrastructure.reporting.catalog.examples_payloads_runs import make_paired_subjects
 from spectramr.infrastructure.reporting.comparison.contrasts import Ladder
 from spectramr.infrastructure.reporting.comparison.metric_ladder import (
     arm_values,

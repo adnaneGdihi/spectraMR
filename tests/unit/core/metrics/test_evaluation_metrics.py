@@ -159,7 +159,7 @@ def test_compute_ssim_map_fp16_offscale_finite_and_float32():
     img2 = (torch.rand(2, 1, 64, 64) * scale).half()
     window = gaussian_kernel(11, 1.5, torch.device("cpu"))
 
-    out = compute_ssim_map(img1, img2, window, 11, data_range=float(scale))
+    out = compute_ssim_map(img1, img2, window, data_range=float(scale))
 
     assert out.dtype == torch.float32, "SSIM map must upcast off fp16"
     assert torch.isfinite(out).all(), "fp16 off-scale SSIM map went non-finite"
@@ -179,7 +179,7 @@ def test_compute_ssim_map_genuine_nan_input_still_propagates():
     img2 = torch.rand(1, 1, 64, 64)
     window = gaussian_kernel(11, 1.5, torch.device("cpu"))
 
-    out = compute_ssim_map(img1, img2, window, 11, data_range=1.0)
+    out = compute_ssim_map(img1, img2, window, data_range=1.0)
     assert not torch.isfinite(out).all(), "a genuine NaN input must surface"
 
 
@@ -203,7 +203,7 @@ class TestSSIMIdentityOnBackground:
 
         x = _phantom_on_background()
         window = gaussian_kernel(11, 1.5, torch.device("cpu"))
-        ssim_map = compute_ssim_map(x, x, window, 11, data_range=1.0)
+        ssim_map = compute_ssim_map(x, x, window, data_range=1.0)
         assert torch.allclose(ssim_map, torch.ones_like(ssim_map), atol=1e-6)
 
     def test_metric_is_one(self) -> None:
@@ -233,7 +233,7 @@ class TestSSIMIdentityOnBackground:
         x = _phantom_on_background()
         window = gaussian_kernel(11, 1.5, torch.device("cpu"))
         with pytest.raises(ValueError, match="data_range must be > 0"):
-            compute_ssim_map(x, x, window, 11, data_range=0.0)
+            compute_ssim_map(x, x, window, data_range=0.0)
 
 
 def test_nrmse_normalizes_by_measured_target_range() -> None:
@@ -251,6 +251,15 @@ def test_nrmse_normalizes_by_measured_target_range() -> None:
 
     nrmse = float(NRMSE()(pred, target))
     assert nrmse == pytest.approx(0.2, rel=1e-4)
+
+
+def test_nrmse_zero_range_target_returns_unnormalised_rmse() -> None:
+    """A constant target has no range; the zero-range branch returns plain RMSE."""
+    from spectramr.core.metrics.evaluation_metrics import NRMSE
+
+    target = torch.full((1, 1, 4, 4), 0.5)
+    pred = target + 0.1
+    assert float(NRMSE()(pred, target)) == pytest.approx(0.1, rel=1e-5)
 
 
 # ---------------------------------------------------------------------------
@@ -278,7 +287,6 @@ class _FakeBackbone(torch.nn.Module):
 @pytest.mark.parametrize(
     "cls_name, backbone_attr",
     [
-        ("MSSSIM", "MultiScaleStructuralSimilarityIndexMeasure"),
         ("UQI", "UniversalImageQualityIndex"),
     ],
 )
@@ -286,9 +294,10 @@ def test_torchmetrics_backbone_built_once_and_cached(
     cls_name, backbone_attr, monkeypatch
 ) -> None:
     import spectramr.core.metrics.evaluation_metrics as em
+    from spectramr.core.metrics.evaluation_metrics import torchmetrics_gate
 
     _FakeBackbone.n_constructed = 0
-    monkeypatch.setattr(em, "TORCHMETRICS_AVAILABLE", True)
+    monkeypatch.setattr(torchmetrics_gate, "TORCHMETRICS_AVAILABLE", True)
     # The backbone is imported lazily from torchmetrics.image at construction, so
     # a stand-in package in sys.modules is what the import resolves to (works
     # whether or not torchmetrics is installed).
@@ -570,13 +579,13 @@ class TestSSIMCodomainGuard:
         `resolve_image_data_range` closes the route #180 found. This keeps a
         different route from quietly writing -653 into a CSV again.
         """
-        from spectramr.core.metrics.evaluation_metrics import _guard_ssim_codomain
+        from spectramr.core.metrics.evaluation_metrics.ssim_core import _guard_ssim_codomain
 
         with pytest.raises(ValueError, match="codomain"):
             _guard_ssim_codomain(torch.tensor(-653.8), metric_name="ssim")
 
     def test_in_codomain_value_passes_through_unchanged(self):
-        from spectramr.core.metrics.evaluation_metrics import _guard_ssim_codomain
+        from spectramr.core.metrics.evaluation_metrics.ssim_core import _guard_ssim_codomain
 
         v = torch.tensor(0.87)
         assert _guard_ssim_codomain(v, metric_name="ssim") is v
@@ -584,20 +593,20 @@ class TestSSIMCodomainGuard:
     @pytest.mark.parametrize("value, bound", [(1.0 + 1e-6, 1.0), (-1.0 - 1e-6, -1.0)])
     def test_float_rounding_past_the_bound_is_clamped_not_refused(self, value, bound):
         """A mean SSIM map of identical images can round past 1 in float32."""
-        from spectramr.core.metrics.evaluation_metrics import _guard_ssim_codomain
+        from spectramr.core.metrics.evaluation_metrics.ssim_core import _guard_ssim_codomain
 
         assert float(_guard_ssim_codomain(torch.tensor(value), metric_name="ssim")) == bound
 
     @pytest.mark.parametrize("value", [1.0 + 1e-3, -1.0 - 1e-3])
     def test_a_real_overshoot_still_raises(self, value):
-        from spectramr.core.metrics.evaluation_metrics import _guard_ssim_codomain
+        from spectramr.core.metrics.evaluation_metrics.ssim_core import _guard_ssim_codomain
 
         with pytest.raises(ValueError, match="codomain"):
             _guard_ssim_codomain(torch.tensor(value), metric_name="ssim")
 
     def test_nonfinite_value_is_also_refused(self):
         """NaN is not a score either — it is 'the metric did not measure'."""
-        from spectramr.core.metrics.evaluation_metrics import _guard_ssim_codomain
+        from spectramr.core.metrics.evaluation_metrics.ssim_core import _guard_ssim_codomain
 
         with pytest.raises(ValueError):
             _guard_ssim_codomain(torch.tensor(float("nan")), metric_name="ssim")
@@ -818,7 +827,7 @@ class TestImportWritesNoEnvironment:
         src_root = str(pathlib.Path(spectramr.__file__).resolve().parent.parent)
 
         env = {k: v for k, v in os.environ.items() if k not in self.FORBIDDEN}
-        env["PYTHONPATH"] = src_root
+        env["PYTHONPATH"] = os.pathsep.join(p for p in (src_root, env.get("PYTHONPATH", "")) if p)
 
         code = (
             "import os, json, sys\n"
@@ -859,46 +868,14 @@ class TestImportWritesNoEnvironment:
         is a different (and legitimate) thing. What was wrong here was that it
         ran on ``import``.
         """
-        import ast
-        import inspect
+        from pathlib import Path
 
         from spectramr.core.metrics import evaluation_metrics
+        from tests.fixtures.package_scan import module_level_environ_writes
 
-        tree = ast.parse(inspect.getsource(evaluation_metrics))
-
-        def _writes_environ(node: ast.AST) -> bool:
-            """True for ``os.environ[...] = ...`` / ``os.environ.setdefault(...)``."""
-            for sub in ast.walk(node):
-                # os.environ["X"] = ... / os.environ["X"] += ...
-                targets: list[ast.AST] = []
-                if isinstance(sub, ast.Assign):
-                    targets = list(sub.targets)
-                elif isinstance(sub, ast.AugAssign):
-                    targets = [sub.target]
-                for tgt in targets:
-                    if (
-                        isinstance(tgt, ast.Subscript)
-                        and isinstance(tgt.value, ast.Attribute)
-                        and tgt.value.attr == "environ"
-                    ):
-                        return True
-                # os.environ.setdefault(...) / .update(...) / .pop(...)
-                if (
-                    isinstance(sub, ast.Call)
-                    and isinstance(sub.func, ast.Attribute)
-                    and isinstance(sub.func.value, ast.Attribute)
-                    and sub.func.value.attr == "environ"
-                    and sub.func.attr in {"setdefault", "update", "pop", "clear"}
-                ):
-                    return True
-            return False
-
-        offenders = [
-            ast.dump(stmt)[:120]
-            for stmt in tree.body
-            if not isinstance(stmt, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef)
-            and _writes_environ(stmt)
-        ]
+        # The whole package: getsource() of a package is only its __init__.py.
+        em = Path(evaluation_metrics.__file__)
+        offenders = module_level_environ_writes(em.parent if em.name == "__init__.py" else em)
         assert offenders == [], (
             f"module-level os.environ write(s) reintroduced: {offenders}. "
             "main.py owns environment bootstrap; see this module's docstring."
@@ -1138,15 +1115,398 @@ def test_ms_ssim_still_scores_a_large_enough_image() -> None:
     assert float(ms_ssim.compute_metric(x, x)) == pytest.approx(1.0, abs=1e-4)
 
 
+def _stub_med_fid_extractor(monkeypatch) -> None:
+    """Stand in for Inception (no download): the Frechet maths runs on 7x7 pooled pixels."""
+    import torch.nn.functional as F
+
+    from spectramr.core.metrics.evaluation_metrics import MedFID
+
+    monkeypatch.setattr(MedFID, "_setup_extractor", lambda self: setattr(self, "_model_available", True))
+    monkeypatch.setattr(
+        MedFID,
+        "extract_features",
+        lambda self, img: F.adaptive_avg_pool2d(img, (7, 7)).flatten(1),
+    )
+
+
 def test_med_fid_computes_on_current_scipy(monkeypatch) -> None:
     """``sqrtm(..., disp=False)`` raised TypeError on SciPy >= 1.18, so every MedFID read NaN."""
     import torch
 
     from spectramr.core.metrics.evaluation_metrics import MedFID
 
-    monkeypatch.setattr(MedFID, "_setup_extractor", lambda self: setattr(self, "_model_available", False))
+    _stub_med_fid_extractor(monkeypatch)
     metric = MedFID(feature_dim=49)
     g = torch.Generator().manual_seed(0)
     metric.update(torch.rand(40, 1, 14, 14, generator=g), torch.rand(40, 1, 14, 14, generator=g) + 0.5)
     value = float(metric.compute())
     assert math.isfinite(value) and value > 0
+
+
+def test_cjv_scores_a_non_contiguous_image() -> None:
+    import torch
+
+    torch.manual_seed(0)
+    img = torch.rand(1, 1, 48, 64)
+    view = img.transpose(-1, -2)  # the fov_foldover sweep hands over a strided view
+    assert not view.is_contiguous()
+    metric = MetricsRegistry.get("cjv")
+    assert float(metric(view, view)) == pytest.approx(
+        float(metric(view.contiguous(), view.contiguous())), nan_ok=True
+    )
+
+
+def _mixed_scale_pair(n=6, seed=3):
+    """Targets whose range and error both differ per image."""
+    import torch
+
+    g = torch.Generator().manual_seed(seed)
+    scales = torch.logspace(-2, 0, n).view(n, 1, 1, 1)
+    target = torch.rand(n, 1, 16, 16, generator=g) * scales
+    preds = target + 0.1 * scales.flip(0) * torch.randn(n, 1, 16, 16, generator=g)
+    return preds, target
+
+
+def test_nrmse_of_a_batch_is_the_mean_of_its_per_image_scores() -> None:
+    import torch
+
+    preds, target = _mixed_scale_pair()
+    metric = MetricsRegistry.get("nrmse")
+    per_image = torch.stack([metric(preds[i : i + 1], target[i : i + 1]) for i in range(len(preds))])
+    assert float(metric(preds, target)) == pytest.approx(float(per_image.mean()), rel=1e-5)
+
+
+@pytest.mark.parametrize("two_channel", [False, True])
+def test_robust_mri_psnr_of_a_batch_is_the_mean_of_its_per_image_scores(two_channel) -> None:
+    import torch
+
+    preds, target = _mixed_scale_pair()
+    if two_channel:  # real/imag encoding: the magnitude drops the channel axis
+        preds, target = torch.cat([preds, 0.5 * preds], 1), torch.cat([target, 0.5 * target], 1)
+    metric = MetricsRegistry.get("robust_mri_psnr")
+    per_image = torch.stack([metric(preds[i : i + 1], target[i : i + 1]) for i in range(len(preds))])
+    assert float(metric(preds, target)) == pytest.approx(float(per_image.mean()), rel=1e-5)
+
+
+def test_robust_mri_psnr_scores_an_empty_slice_beside_a_tissue_slice() -> None:
+    import torch
+
+    preds, target = _mixed_scale_pair(n=2)
+    target[0] = 0.0
+    metric = MetricsRegistry.get("robust_mri_psnr")
+    per_image = torch.stack([metric(preds[i : i + 1], target[i : i + 1]) for i in range(2)])
+    assert float(metric(preds, target)) == pytest.approx(float(per_image.mean()), rel=1e-5)
+
+
+def test_nmse_of_a_batch_is_the_mean_of_its_per_image_scores() -> None:
+    import torch
+
+    preds, target = _mixed_scale_pair()
+    metric = MetricsRegistry.get("nmse")
+    per_image = torch.stack([metric(preds[i : i + 1], target[i : i + 1]) for i in range(len(preds))])
+    assert float(metric(preds, target)) == pytest.approx(float(per_image.mean()), rel=1e-5)
+
+
+def test_nmse_of_an_all_zero_target_is_its_plain_mse() -> None:
+    """An empty slice used to score mse / 1e-10 and swamp every epoch mean it joined."""
+    preds, target = _mixed_scale_pair(n=2)
+    target[0] = 0.0
+    metric = MetricsRegistry.get("nmse")
+    alone = float(metric(preds[:1], target[:1]))
+    assert alone == pytest.approx(float(preds[0].pow(2).mean()), rel=1e-5)
+    both = float(metric(preds, target))
+    assert both == pytest.approx((alone + float(metric(preds[1:], target[1:]))) / 2, rel=1e-5)
+
+
+@pytest.mark.parametrize("name", ["fsim", "vif"])
+def test_eight_bit_constants_follow_the_declared_data_range(name) -> None:
+    """The same image pair on a [0, 1] and a [0, 255] scale is the same score."""
+    import torch
+
+    g = torch.Generator().manual_seed(5)
+    target = torch.rand(2, 1, 48, 48, generator=g)
+    preds = (target + 0.2 * torch.randn(2, 1, 48, 48, generator=g)).clamp(0, 1)
+    metric = MetricsRegistry.get(name)
+    unit = float(metric(preds, target, data_range=1.0))
+    eight_bit = float(metric(preds * 255, target * 255, data_range=255.0))
+    assert unit == pytest.approx(eight_bit, abs=2e-3)
+    assert unit < 0.99  # the constants no longer drown a visibly degraded image
+
+
+@pytest.mark.parametrize("name", ["fsim", "vif"])
+def test_fsim_and_vif_are_the_mean_of_their_per_sample_scores(name) -> None:
+    """A bright and a dim sample pooled together used to be graded by the bright one."""
+    import torch
+
+    g = torch.Generator().manual_seed(11)
+    target = torch.rand(2, 1, 48, 48, generator=g)
+    target[1] *= 0.05
+    noise = torch.randn(2, 1, 48, 48, generator=g)
+    preds = target + torch.tensor([0.02, 0.2]).view(2, 1, 1, 1) * target * noise
+    metric = MetricsRegistry.get(name)
+    each = [float(metric(preds[i : i + 1], target[i : i + 1], data_range=1.0)) for i in range(2)]
+    assert abs(each[0] - each[1]) > 1e-3
+    both = float(metric(preds, target, data_range=1.0))
+    assert both == pytest.approx(sum(each) / 2, abs=1e-5)
+
+
+def test_ms_ssim_honours_the_declared_data_range() -> None:
+    """Rescaling a pair and declaring the new range leaves the score where it was."""
+    import torch
+
+    g = torch.Generator().manual_seed(7)
+    target = torch.rand(2, 1, 176, 176, generator=g)
+    preds = (target + 0.1 * torch.randn(2, 1, 176, 176, generator=g)).clamp(0, 1)
+    metric = MetricsRegistry.get("ms_ssim")
+    unit = float(metric(preds, target, data_range=1.0))
+    scaled = float(metric(preds * 4, target * 4, data_range=4.0))
+    assert unit == pytest.approx(scaled, abs=1e-5)
+    assert float(metric(preds, target, data_range=4.0)) > unit + 1e-3
+
+
+@pytest.mark.parametrize(
+    "name", ["clinical_ssim", "gradient_error", "gmsd", "fsim", "vif", "hfen"]
+)
+def test_core_metrics_score_a_depth_last_volume_as_its_slices(name: str) -> None:
+    """A ``[B, C, H, W, D]`` volume grades like its ``(H, W)`` slices stacked in the batch."""
+    from spectramr.core.metrics import evaluation_metrics, hfen
+
+    gen = torch.Generator().manual_seed(0)
+    target = torch.rand(2, 1, 32, 32, 3, generator=gen)
+    preds = (target + 0.1 * torch.rand(2, 1, 32, 32, 3, generator=gen)).clamp(0, 1)
+    from spectramr.core.volume_layout import fold_depth_into_batch
+
+    (preds_2d, target_2d), depth = fold_depth_into_batch(preds, target)
+    assert depth == 3
+
+    if name == "hfen":
+        metric = hfen.HFENMetric()
+        volume, slices = metric(preds, target), metric(preds_2d, target_2d)
+    else:
+        cls = {
+            "clinical_ssim": evaluation_metrics.ClinicalSSIM,
+            "gradient_error": evaluation_metrics.GradientError,
+            "gmsd": evaluation_metrics.GMSD,
+            "fsim": evaluation_metrics.FSIM,
+            "vif": evaluation_metrics.VIF,
+        }[name]
+        metric = cls()
+        volume = metric.compute_metric(preds, target, data_range=1.0)
+        slices = metric.compute_metric(preds_2d, target_2d, data_range=1.0)
+    torch.testing.assert_close(torch.as_tensor(volume), torch.as_tensor(slices))
+
+
+def _med_fid_without_inception(monkeypatch):  # stubbed extractor, no weights
+    from spectramr.core.metrics.evaluation_metrics import MedFID
+
+    _stub_med_fid_extractor(monkeypatch)
+    return MedFID()
+
+
+def test_med_fid_refuses_a_single_image(monkeypatch):
+    """One image has no covariance; the metric used to stall in sqrtm on a NaN matrix."""
+    import pytest
+    import torch
+
+    metric = _med_fid_without_inception(monkeypatch)
+    image = torch.rand(1, 1, 16, 16)
+    with pytest.raises(ValueError, match="at least two images"):
+        metric.compute_metric(image, image)
+
+
+def test_med_fid_scores_a_batch(monkeypatch):
+    import torch
+
+    metric = _med_fid_without_inception(monkeypatch)
+    torch.manual_seed(0)
+    value = metric.compute_metric(torch.rand(4, 1, 16, 16), torch.rand(4, 1, 16, 16))
+    assert torch.isfinite(value)
+
+
+# ---------------------------------------------------------------------------
+# Per-slice clinical_ssim, complex kspace_error, relative-threshold phase_mse.
+# ---------------------------------------------------------------------------
+def _phantom_pair(seed: int, level: float = 1.0) -> tuple[torch.Tensor, torch.Tensor]:
+    g = torch.Generator().manual_seed(seed)
+    yy, xx = torch.meshgrid(torch.linspace(-1, 1, 48), torch.linspace(-1, 1, 48), indexing="ij")
+    disk = ((yy / 0.8) ** 2 + (xx / 0.6) ** 2 < 1).float()
+    target = level * disk * (0.6 + 0.4 * torch.rand(48, 48, generator=g))
+    pred = target + 0.05 * level * torch.randn(48, 48, generator=g)
+    return pred[None, None], target[None, None]
+
+
+def _peak(t: torch.Tensor) -> torch.Tensor:
+    return t.abs().reshape(t.shape[0], -1).amax(dim=1)
+
+
+class TestClinicalSSIMPerSlice:
+    """A slice's score must not depend on the slices it shares a batch with."""
+
+    def test_dim_slice_scores_the_same_next_to_a_bright_batch_mate(self) -> None:
+        from spectramr.core.metrics.evaluation_metrics import ClinicalSSIM
+
+        p_dim, t_dim = _phantom_pair(0, level=0.5)
+        p_bright, t_bright = _phantom_pair(1, level=1.0)
+        pred, target = torch.cat([p_dim, p_bright]), torch.cat([t_dim, t_bright])
+        metric = ClinicalSSIM()
+        alone = [
+            float(metric(p, t, slice_data_range=_peak(t)))
+            for p, t in ((p_dim, t_dim), (p_bright, t_bright))
+        ]
+        batched = float(metric(pred, target, slice_data_range=_peak(target)))
+        assert batched == pytest.approx(sum(alone) / 2, abs=1e-6)
+        # PLANTED: the batch peak as the range (the old path) moves the dim slice.
+        pooled_range = float(metric(p_dim, t_dim, data_range=float(target.abs().max())))
+        assert pooled_range != pytest.approx(alone[0], abs=1e-3)
+
+    def test_auto_mask_and_mean_are_per_slice_without_a_slice_range(self) -> None:
+        from spectramr.core.metrics.evaluation_metrics import ClinicalSSIM
+
+        p_a, t_a = _phantom_pair(2, level=0.04)
+        p_b, t_b = _phantom_pair(3, level=1.0)
+        metric = ClinicalSSIM(data_range=1.0)
+        alone = [float(metric(p_a, t_a)), float(metric(p_b, t_b))]
+        batched = float(metric(torch.cat([p_a, p_b]), torch.cat([t_a, t_b])))
+        assert batched == pytest.approx(sum(alone) / 2, abs=1e-6)
+
+    def test_identical_is_one_and_an_empty_slice_drops_out(self) -> None:
+        from spectramr.core.metrics.evaluation_metrics import ClinicalSSIM
+
+        _, t = _phantom_pair(4)
+        metric = ClinicalSSIM(data_range=1.0)
+        assert float(metric(t, t)) == pytest.approx(1.0, abs=1e-5)
+        pred = torch.cat([t, torch.rand_like(t)])
+        target = torch.cat([t, torch.zeros_like(t)])
+        assert float(metric(pred, target)) == pytest.approx(1.0, abs=1e-5)
+        assert math.isnan(float(metric(torch.rand_like(t), torch.zeros_like(t))))
+
+
+class TestKSpaceErrorIsComplex:
+    def test_global_phase_rotation_is_caught(self) -> None:
+        from spectramr.core.metrics.evaluation_metrics import KSpaceError
+        from spectramr.infrastructure.physics.fft_ops import fft2c
+
+        _, t = _phantom_pair(5)
+        target = t.to(torch.complex64)
+        rotated = target * torch.exp(torch.tensor(1j * math.pi / 3))
+        metric = KSpaceError()
+        expected = float(fft2c(target).abs().mean()) * abs(complex(math.cos(math.pi / 3), math.sin(math.pi / 3)) - 1)
+        assert float(metric(rotated, target)) == pytest.approx(expected, rel=1e-5)
+        assert float(metric(target, target)) == pytest.approx(0.0, abs=1e-7)
+        # The magnitudes agree, so a magnitude spectrum would read 0: refused instead.
+        from spectramr.core.metrics.complex_input import PhaseBlindInputError
+
+        with pytest.raises(PhaseBlindInputError):
+            metric(rotated.abs(), target.abs())
+
+    def test_kspace_domain_is_compared_as_given(self) -> None:
+        from spectramr.core.metrics.evaluation_metrics import KSpaceError
+
+        k = torch.randn(1, 1, 8, 8, dtype=torch.complex64)
+        assert float(KSpaceError()(k + 1.0, k, domain="kspace")) == pytest.approx(1.0, rel=1e-6)
+
+    def test_registered_requires_complex(self) -> None:
+        assert MetricsRegistry.requires_complex("kspace_error")
+
+
+class TestKSpaceErrorCombinedVersusPerCoil:
+    """Two definitions, two names: the coil count of the input decides which one applies."""
+
+    def test_per_coil_is_the_mean_of_each_coils_error(self) -> None:
+        from spectramr.core.metrics.evaluation_metrics import KSpaceErrorPerCoil
+
+        k = torch.randn(2, 4, 8, 8, dtype=torch.complex64)
+        shift = torch.tensor([0.5, 1.0, 2.0, 4.0]).view(1, 4, 1, 1)  # a known error per coil
+        value = float(KSpaceErrorPerCoil()(k + shift, k, domain="kspace"))
+        assert value == pytest.approx(float(shift.mean()), rel=1e-6)
+        assert float(KSpaceErrorPerCoil()(k, k, domain="kspace")) == 0.0
+
+    def test_zero_inputs_score_zero(self) -> None:
+        from spectramr.core.metrics.evaluation_metrics import (
+            KSpaceErrorCombined,
+            KSpaceErrorPerCoil,
+        )
+
+        z1 = torch.zeros(1, 1, 8, 8, dtype=torch.complex64)
+        z4 = torch.zeros(1, 4, 8, 8, dtype=torch.complex64)
+        assert float(KSpaceErrorCombined()(z1, z1)) == 0.0
+        assert float(KSpaceErrorPerCoil()(z4, z4)) == 0.0
+
+    def test_combined_refuses_per_coil_input(self) -> None:
+        from spectramr.core.metrics.evaluation_metrics import KSpaceErrorCombined
+
+        k = torch.randn(1, 4, 8, 8, dtype=torch.complex64)
+        with pytest.raises(ValueError, match="kspace_error_per_coil"):
+            KSpaceErrorCombined()(k, k)
+
+    def test_per_coil_refuses_a_combined_image(self) -> None:
+        from spectramr.core.metrics.evaluation_metrics import KSpaceErrorPerCoil
+
+        x = torch.randn(1, 1, 8, 8, dtype=torch.complex64)
+        with pytest.raises(ValueError, match="kspace_error_combined"):
+            KSpaceErrorPerCoil()(x, x)
+
+    def test_registered_requires_complex(self) -> None:
+        assert MetricsRegistry.requires_complex("kspace_error_combined")
+        assert MetricsRegistry.requires_complex("kspace_error_per_coil")
+
+
+class TestPhaseMSEPerSlice:
+    def test_scale_does_not_move_the_support(self) -> None:
+        from spectramr.core.metrics.evaluation_metrics import PhaseMSE
+
+        _, t = _phantom_pair(6)
+        target = t.to(torch.complex64)
+        pred = target * torch.exp(torch.tensor(1j * 0.3))
+        for scale in (1e-3, 1.0, 1e3):
+            assert float(PhaseMSE()(scale * pred, scale * target)) == pytest.approx(0.09, rel=1e-4)
+
+    def test_slice_independent_of_batch_mate_and_nan_when_empty(self) -> None:
+        from spectramr.core.metrics.evaluation_metrics import PhaseMSE
+
+        _, t = _phantom_pair(7)
+        a = t.to(torch.complex64)
+        b = 0.01 * a
+        pred = torch.cat([a * torch.exp(torch.tensor(1j * 0.2)), b * torch.exp(torch.tensor(1j * 0.4))])
+        assert float(PhaseMSE()(pred, torch.cat([a, b]))) == pytest.approx((0.04 + 0.16) / 2, rel=1e-4)
+        assert math.isnan(float(PhaseMSE()(a, torch.zeros_like(a))))
+
+
+def test_legacy_unregistered_hfen_class_stays_deleted() -> None:
+    """``hfen`` has one owner, ``core/metrics/hfen.py``; the unregistered L2 copy was dead."""
+    from spectramr.core.metrics import evaluation_metrics
+
+    assert not hasattr(evaluation_metrics, "HFEN")
+
+
+def test_psnr_exact_match_is_finite_and_above_an_imperfect_score() -> None:
+    """No mse == 0 sentinel: an exact match scores 200 dB at dr=1, above any imperfect one."""
+    from spectramr.core.metrics.evaluation_metrics import PSNR
+
+    target = torch.rand(1, 1, 8, 8, generator=torch.Generator().manual_seed(0))
+    exact = float(PSNR(data_range=1.0)(target.clone(), target))
+    worse = float(PSNR(data_range=1.0)(target + 0.01, target))
+    assert math.isfinite(exact)
+    assert exact > worse
+
+
+def test_med_fid_refuses_when_inception_weights_cannot_load(monkeypatch):
+    """No weights -> RuntimeError naming the cause (finalize records NaN), never pooled pixels."""
+    import pytest
+    import torch
+
+    from spectramr.core.metrics import evaluation_metrics as em
+    from spectramr.core.metrics.evaluation_metrics import med_fid
+
+    def _no_weights(*args, **kwargs):
+        raise OSError("weights download blocked")
+
+    monkeypatch.setattr(med_fid, "inception_v3", _no_weights)
+    metric = em.MedFID()
+    assert metric._model_available is False
+    with pytest.raises(RuntimeError, match="weights download blocked"):
+        metric.update(torch.rand(4, 1, 16, 16), torch.rand(4, 1, 16, 16))
+    with pytest.raises(RuntimeError, match="weights download blocked"):
+        metric.compute()
+    with pytest.raises(RuntimeError, match="weights download blocked"):
+        metric.compute_metric(torch.rand(4, 1, 16, 16), torch.rand(4, 1, 16, 16))

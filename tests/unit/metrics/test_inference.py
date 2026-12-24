@@ -246,3 +246,15 @@ class TestFIDISImportCanary:
             assert isinstance(result, dict)
         except Exception:
             pytest.skip("FID requires torchmetrics + sufficient samples")
+
+
+class TestFIDMetricNothingToScore:
+    def test_no_state_and_no_inputs_reports_error_not_zero(self):
+        from spectramr.core.metrics.inference import FIDMetric
+
+        m = FIDMetric.__new__(FIDMetric)  # skip the Inception build
+        m.device = _cpu()
+        m.metric = object()  # no inner ``.fid`` state
+        result = m.compute()
+        assert "fid" not in result
+        assert "fid_error" in result

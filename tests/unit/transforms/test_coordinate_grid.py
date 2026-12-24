@@ -16,46 +16,23 @@ from __future__ import annotations
 
 import pytest
 import torch
-import torchio as tio
 
 from spectramr.config.schemas.data import CoordinateEmissionConfigSchema
-from spectramr.data.transforms.coordinate_grid import (
-    CoordinateGridTransform,
-    _make_normalized_grid,
-)
+import spectramr.data.plane as tio
+from spectramr.data.plane.project.coordinate_grid import CoordinateGridTransform
 
 
 # ── _make_normalized_grid ─────────────────────────────────────────────────────
 
 
-def test_canary_normalized_grid_3d_shape() -> None:
-    g = _make_normalized_grid((4, 4, 2), normalize=True)
-    assert g.shape == (3, 4, 4, 2)
 
 
-def test_normalized_grid_2d_shape() -> None:
-    g = _make_normalized_grid((8, 8), normalize=True)
-    assert g.shape == (2, 8, 8)
 
 
-def test_normalized_grid_range_is_pm1() -> None:
-    g = _make_normalized_grid((4, 4, 4), normalize=True)
-    assert g.min().item() == pytest.approx(-1.0)
-    assert g.max().item() == pytest.approx(1.0)
 
 
-def test_unnormalized_grid_holds_integer_indices() -> None:
-    """Last axis (size=2) should contain [0.0, 1.0]."""
-    g = _make_normalized_grid((3, 4, 2), normalize=False)
-    expected = torch.tensor([0.0, 1.0])
-    assert torch.allclose(g[2, 0, 0, :], expected)
 
 
-def test_single_voxel_axis_collapses_to_zero() -> None:
-    """Avoid divide-by-zero: a 1-voxel axis is mapped to 0.0."""
-    g = _make_normalized_grid((4, 4, 1), normalize=True)
-    assert g.shape == (3, 4, 4, 1)
-    assert torch.all(g[2] == 0.0)
 
 
 # ── CoordinateEmissionConfigSchema ────────────────────────────────────────────

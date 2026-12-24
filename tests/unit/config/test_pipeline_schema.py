@@ -245,6 +245,14 @@ class TestSlidingWindowSchema:
         with pytest.raises(ValidationError):
             SlidingWindowSchema(roi_size=[64, 64], overlap=1.0)
 
+    @pytest.mark.parametrize("mode", ["gaussian", "constant"])
+    def test_known_modes_load(self, mode: str) -> None:
+        assert SlidingWindowSchema(roi_size=[64, 64], mode=mode).mode == mode
+
+    def test_an_unknown_mode_fails_at_load(self) -> None:
+        with pytest.raises(ValidationError, match="mode"):
+            SlidingWindowSchema(roi_size=[64, 64], mode="cosine")
+
 
 class TestMultiEvalSchema:
     def test_with_metrics(self) -> None:

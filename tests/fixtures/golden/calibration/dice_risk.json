@@ -1,0 +1,13 @@
+{
+ "alpha": 0.3,
+ "certified_risk_upper_bound": 0.6680264367408676,
+ "checkpoint_path": "<tmp>/best.pt",
+ "delta": 0.05,
+ "empirical_risk": 0.05608972907066345,
+ "independence_unit": "subject",
+ "is_certified": false,
+ "n": 4,
+ "n_samples_scored": 8,
+ "rcps_threshold": null,
+ "segmenter_backend": "label_dice"
+}

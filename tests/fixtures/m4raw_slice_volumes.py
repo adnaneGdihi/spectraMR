@@ -12,8 +12,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import h5py
 import numpy as np
+
+from tests.utils import h5_fixture as h5fx
 
 SLICES, COILS, HEIGHT, WIDTH = 6, 4, 48, 48
 #: Zero-filled trailing phase-encode columns (M4Raw leaves ~24 % unsampled).
@@ -57,7 +58,7 @@ def write_group(root: Path, patient: str, *, contrast: str = "T1", seed: int = 0
     paths = []
     for rep in range(REPS):
         path = root / f"{patient}_{contrast}{rep + 1:02d}.h5"
-        with h5py.File(str(path), "w") as f:
+        with h5fx.File(str(path), "w") as f:
             f.create_dataset("kspace", data=volume(seed * 10 + rep))
         paths.append(path)
     return paths
@@ -65,12 +66,12 @@ def write_group(root: Path, patient: str, *, contrast: str = "T1", seed: int = 0
 
 def write_maps(maps_root: Path, files: list[Path]) -> None:
     """Precomputed maps for every group in ``files``, as the precompute script stores them."""
-    from spectramr.data.datasets.m4raw_coil_maps import (
+    from spectramr.data.m4raw.coil_maps import (
         estimate_group_maps,
         map_path,
         save_coil_maps,
     )
-    from spectramr.data.datasets.m4raw_dataset import _load_kspace
+    from spectramr.data.m4raw.reads import _load_kspace
     from spectramr.infrastructure.physics.scan_coil_calibration import DEFAULT_CALIBRATION
 
     groups: dict[str, list[Path]] = {}

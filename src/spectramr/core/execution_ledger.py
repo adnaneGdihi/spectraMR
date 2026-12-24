@@ -33,10 +33,12 @@ than importing pydantic, which also keeps the diff testable against fakes.
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import json
 import logging
 import os
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from enum import Enum, StrEnum
 from typing import Any
@@ -273,6 +275,20 @@ class ExecutionLedger:
     def reset(cls) -> None:
         """Disarm. Tests use this; production never needs it."""
         _ACTIVE.set(None)
+
+    @classmethod
+    @contextlib.contextmanager
+    def suspended(cls) -> Iterator[None]:
+        """Disarm for the block, then restore whichever ledger was active.
+
+        For a load that is not part of the run (a comparison copy of the config),
+        whose records would otherwise be appended to the run's own.
+        """
+        token = _ACTIVE.set(None)
+        try:
+            yield
+        finally:
+            _ACTIVE.reset(token)
 
     # ---- recording ----------------------------------------------------
 
@@ -584,7 +600,7 @@ def _declared_value_was_rewritten(declared: Any, current: Any) -> bool:
         return any(
             _declared_value_was_rewritten(d, c) for d, c in zip(declared, current, strict=True)
         )
-    return _normalise(declared) != _normalise(current)
+    return bool(_normalise(declared) != _normalise(current))
 
 
 def diff_declared_vs_resolved(

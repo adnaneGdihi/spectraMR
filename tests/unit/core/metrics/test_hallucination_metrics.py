@@ -196,27 +196,10 @@ def test_metrics_registered() -> None:
     assert "fabrication_rate" in available
 
 
-def test_aliases_resolve() -> None:
-    """``FFI`` and ``FAB`` aliases dispatch to the canonical names."""
+def test_fabrication_rate_is_registered_lower_is_better() -> None:
+    """``fabrication_rate`` is the one registered name; it is lower-is-better."""
     from spectramr.core.metrics.registry import get_metric
 
-    ffi = get_metric("FFI")
-    fab = get_metric("FAB")
-    assert ffi.name == "feature_fidelity_index"
-    assert fab.name == "fabrication_rate"
-
-
-def test_hallucination_rate_alias_maps_to_fabrication_rate() -> None:
-    """``hallucination_rate`` (referenced by vf_08) resolves to fabrication_rate.
-
-    Both measure the fraction of predicted structure absent from the target
-    (``FAB = |F_pred \\ F_target| / |F_pred|``), so the VF arm's metric name is
-    an alias rather than a duplicate implementation.
-    """
-    from spectramr.core.metrics.registry import get_metric
-
-    # Aliases resolve via get_metric (they are not listed in list_available(),
-    # which returns canonical names only).
-    metric = get_metric("hallucination_rate")
+    metric = get_metric("fabrication_rate")
     assert metric.name == "fabrication_rate"
     assert metric.higher_is_better is False

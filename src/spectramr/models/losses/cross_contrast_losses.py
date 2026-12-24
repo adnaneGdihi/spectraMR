@@ -11,7 +11,7 @@ def _at_least_fp32(x: torch.Tensor) -> torch.Tensor:
     return x if x.dtype in (torch.float32, torch.float64) else x.float()
 
 
-@register_loss(name="lncc", aliases=["LNCCLoss", "local_ncc"])
+@register_loss(name="lncc")
 class LNCCLoss(nn.Module):
     """Localized Normalized Cross-Correlation (LNCC) Loss.
 
@@ -26,13 +26,6 @@ class LNCCLoss(nn.Module):
     kernel: torch.Tensor
 
     def __init__(self, window_size: int = 9, dims: int = 2, eps: float = 1e-8) -> None:
-        """__init__.
-
-        Args:
-            window_size (int): Description.
-            dims (int): Description.
-            eps (float): Description.
-        """
         super().__init__()
         self.window_size = window_size
         self.dims = dims
@@ -61,21 +54,7 @@ class LNCCLoss(nn.Module):
             pred: Reconstructed magnitude image [B, C, H, W] or [B, C, D, H, W]
             target: Target magnitude image
         Returns:
-            Scalar LNCC loss (negative, so minimization maximizes correlation)
-
-        forward method for LNCCLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            pred (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Scalar LNCC loss (negative, so minimization maximizes correlation)"""
         # The ratio of window products is evaluated in float32: under fp16 the
         # variance product and the 1e-8 floor both underflow to 0 and the loss is NaN.
         with torch.autocast(device_type=pred.device.type, enabled=False):

@@ -1,7 +1,7 @@
 """Unit tests for the Metrics Tracker service."""
 
 import csv
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -32,7 +32,8 @@ class TestMetricsTracker:
     def test_initialization_creates_directories(self, tracker, metrics_dir):
         """Test that initialization creates the correct directory structure."""
         assert metrics_dir.exists()
-        assert (metrics_dir / "images").exists()
+        # No third ``images/`` directory: nothing ever wrote to it.
+        assert not (metrics_dir / "images").exists()
         assert (metrics_dir / "real_images").exists()
         assert (metrics_dir / "fake_images").exists()
 
@@ -128,11 +129,9 @@ class TestMetricsTracker:
         norm3 = tracker._normalize_images(t3)
         assert torch.all(norm3 == 0)
 
-    @patch("spectramr.infrastructure.services.metrics_tracker.Image.fromarray")
-    def test_save_images_batch(self, mock_fromarray, tracker):
+    @patch("spectramr.data.plane.writers.service.WRITER")
+    def test_save_images_batch(self, mock_writer, tracker):
         """Test saving a batch of images writes to disk correctly."""
-        mock_img = MagicMock()
-        mock_fromarray.return_value = mock_img
 
         real_images = torch.randn(2, 1, 16, 16)  # Grayscale
         fake_images = torch.randn(2, 1, 16, 16)
@@ -142,8 +141,8 @@ class TestMetricsTracker:
         )
 
         tracker.drain()
-        # Mock Image.save should be called for each image (2 real, 2 fake)
-        assert mock_img.save.call_count == 4
+        # One writer call per image (2 real, 2 fake)
+        assert mock_writer.write_image.call_count == 4
         assert len(real_paths) == 2
         assert len(fake_paths) == 2
         assert "real_images" in real_paths[0]
@@ -151,7 +150,7 @@ class TestMetricsTracker:
 
     def test_save_images_batch_disabled(self, metrics_dir):
         """Test that no images are saved if save_images=False."""
-        tracker = MetricsTracker(output_dir=str(metrics_dir), save_images=False)
+        tracker = MetricsTracker(output_dir=str(metrics_dir), save_images=False, device="cpu")
 
         real_images = torch.randn(2, 1, 16, 16)
         fake_images = torch.randn(2, 1, 16, 16)

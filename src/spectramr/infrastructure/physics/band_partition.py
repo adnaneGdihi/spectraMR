@@ -48,11 +48,9 @@ from typing import Literal
 
 import torch
 
+from spectramr.infrastructure.physics.band_components import band_partition
 from spectramr.infrastructure.physics.subpixel_registration import (
-    centred_fft,
     centred_freqs,
-    centred_ifft,
-    spatial_dims,
 )
 
 __all__ = [
@@ -60,7 +58,6 @@ __all__ = [
     "acquisition_rho",
     "band_edges",
     "band_masks",
-    "band_partition",
     "band_transfer",
     "super_nyquist_band_indices",
 ]
@@ -230,31 +227,6 @@ def band_masks(rho: torch.Tensor, edges: tuple[float, ...], *, min_bins: int = 1
             )
         masks.append(m)
     return torch.stack(masks, dim=0)
-
-
-def band_partition(x: torch.Tensor, masks: torch.Tensor) -> torch.Tensor:
-    """Split ``x`` into band-limited components.
-
-    Args:
-        x: ``[B, C, *spatial]``, real or complex.
-        masks: ``[L, *spatial]`` from :func:`band_masks`.
-
-    Returns:
-        ``[B, C, L, *spatial]``. Real input returns the real part, and the
-        components then sum back to ``x`` wherever the masks partition the
-        whole grid. Differentiable in ``x``.
-    """
-    spatial_dims(x)  # rank guard: 2-D or 3-D spatial
-    if masks.shape[1:] != x.shape[2:]:
-        raise ValueError(
-            f"masks {tuple(masks.shape)} do not match the spatial extent of x {tuple(x.shape)}"
-        )
-    was_real = not torch.is_complex(x)
-    k = centred_fft(x).unsqueeze(2)  # [B, C, 1, *spatial]
-    bands = centred_ifft((k * masks.to(k.dtype)).reshape(x.shape[0], -1, *x.shape[2:])).reshape(
-        x.shape[0], x.shape[1], masks.shape[0], *x.shape[2:]
-    )
-    return bands.real if was_real else bands
 
 
 def band_transfer(

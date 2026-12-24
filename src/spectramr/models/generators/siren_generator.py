@@ -43,18 +43,6 @@ class SirenLayer(nn.Module):
                 self.linear.weight.uniform_(-bound, bound)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward method for SirenLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return torch.sin(self.omega_0 * self.linear(x))
 
 
@@ -71,16 +59,14 @@ class SIRENGenerator(IGenerator, nn.Module):
         self,
         in_channels: int = 2,
         out_channels: int = 2,
-        **kwargs: Any,
+        hidden_features: int = 256,
+        hidden_layers: int = 3,
+        first_omega_0: float = 30.0,
+        hidden_omega_0: float = 1.0,
     ) -> None:
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
-
-        hidden_features: int = kwargs.get("hidden_features", 256)
-        hidden_layers: int = kwargs.get("hidden_layers", 3)
-        first_omega_0: float = kwargs.get("first_omega_0", 30.0)
-        hidden_omega_0: float = kwargs.get("hidden_omega_0", 1.0)
 
         actual_in_features = 2 if in_channels == 2 else in_channels + 2
         layers: list[nn.Module] = [
@@ -112,20 +98,7 @@ class SIRENGenerator(IGenerator, nn.Module):
 
         For image-to-image mode: x is [B, C, H, W], we create an internal
         coordinate grid and concatenate the image features per-pixel.
-        For coordinate mode: x is [N, 2] coordinates.
-
-        forward method for SIRENGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        For coordinate mode: x is [N, 2] coordinates."""
         if x.dim() == 4:
             B, C, H, W = x.shape
             coords = self._make_coords(H, W, x.device)  # [H, W, 2]

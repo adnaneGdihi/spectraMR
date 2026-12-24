@@ -130,7 +130,7 @@ class BetaVAEGAN(nn.Module):
         self.lambda_adv = lambda_adv
         self.vae = _GaussianVAE(in_channels, out_channels, latent_dim, hidden, pooled_size)
         self.discriminator = PatchGANDiscriminator(
-            in_channels=out_channels, ndf=ndf, n_layers=disc_layers
+            in_channels=out_channels, ndf=ndf, num_layers=disc_layers
         )
         self.beta_tc = BetaTCVAELoss(alpha=alpha, beta=beta, gamma=gamma)
 

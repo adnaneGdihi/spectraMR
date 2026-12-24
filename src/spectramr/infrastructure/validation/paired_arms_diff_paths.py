@@ -106,9 +106,12 @@ DEFAULT_DIFF_PATHS: frozenset[str] = frozenset(
         "data.target_mode",
         "data.r2r_alpha",
         "data.r2r_covariance_source",
+        # A cache of the fit r2r_covariance_source selects (#3117), not a second knob.
+        "data.noise_covariance_root",
         "data.r2r_split_angle_deg",
         "data.r2r_whitening",
         "data.emit_alternate_input",
+        "data.emit_heldout_repetitions",
         "data.processing.transforms",
         "data.coil_maps_root",
         "data.coil_maps_missing",

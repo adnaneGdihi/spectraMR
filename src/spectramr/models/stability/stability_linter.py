@@ -43,7 +43,9 @@ class StabilityAnalyzer:
         """
         self.model = model
         self.model_type = model_type
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        from spectramr.core.compute_device import resolve_torch_device
+
+        self.device = torch.device(resolve_torch_device(None, pipeline="lint", source="StabilityLinter").device)
 
         # Move model to the correct device
         self.model = self.model.to(self.device)
@@ -78,25 +80,11 @@ class StabilityAnalyzer:
         }
 
         def count_parameters(module):
-            """count_parameters.
-
-            Args:
-                module (Any): Description.
-            Returns:
-                Any: Description.
-            """
             total = sum(p.numel() for p in module.parameters())
             trainable = sum(p.numel() for p in module.parameters() if p.requires_grad)
             return total, trainable
 
         def analyze_module(module):
-            """analyze_module.
-
-            Args:
-                module (Any): Description.
-            Returns:
-                Any: Description.
-            """
             nonlocal results
             results["layer_count"] += 1
 

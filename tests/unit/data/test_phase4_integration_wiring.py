@@ -7,23 +7,23 @@ builder forgets to consume it (the original gap that prompted this audit).
 """
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
-import torchio as tio
 
 from spectramr.config.schemas.data import DataConfigSchema
-from spectramr.data.builders.torchio_transform_builder import (
-    TorchIOTransformBuilder,
-    TorchIOTransformConfig,
-)
+from spectramr.data import plane as tio
+from spectramr.data.chain.chain_config_reader import chain_config_from_training_config
+from spectramr.data.chain.chain_plan import build_transform_chain
 
 
 def _proxy(data_cfg, accel=None):
     """Wrap a bare `data:` block the way every production call site does.
 
     The attribute is `undersampling`, not `acceleration`: the top-level block
-    was renamed (RENAMES, fold posture) and `from_training_config` reads
-    `config.undersampling` (torchio_transform_builder.py:718). A YAML still
+    was renamed (RENAMES, fold posture) and `chain_config_reader` reads
+    `config.undersampling`. A YAML still
     DECLARING `acceleration:` loads, which is why this proxy kept the old
     spelling without anyone noticing -- a fold rescues the document, never a
     Python attribute read.
@@ -51,8 +51,8 @@ def _proxy(data_cfg, accel=None):
 def test_acquisition_metadata_disabled_skips_loader() -> None:
     """Default YAML ⇒ no LoadAcquisitionMetadata in the chain."""
     cfg = DataConfigSchema()
-    tcfg = TorchIOTransformConfig.from_training_config(_proxy(cfg))
-    train_tfm = TorchIOTransformBuilder.build_train_transforms(tcfg)
+    tcfg = chain_config_from_training_config(_proxy(cfg))
+    train_tfm = build_transform_chain(tcfg, "train")
     names = [t.__class__.__name__ for t in train_tfm.transforms]
     assert "LoadAcquisitionMetadata" not in names
 
@@ -67,8 +67,8 @@ def test_acquisition_metadata_enabled_appends_loader() -> None:
             "defaults": {"TE": 4.5, "TR": 8.0},
         }
     )
-    tcfg = TorchIOTransformConfig.from_training_config(_proxy(cfg))
-    train_tfm = TorchIOTransformBuilder.build_train_transforms(tcfg)
+    tcfg = chain_config_from_training_config(_proxy(cfg))
+    train_tfm = build_transform_chain(tcfg, "train")
     names = [t.__class__.__name__ for t in train_tfm.transforms]
     assert "LoadAcquisitionMetadata" in names
 
@@ -83,8 +83,8 @@ def test_acquisition_metadata_in_val_transforms_too() -> None:
             "defaults": {"TE": 4.5},
         }
     )
-    tcfg = TorchIOTransformConfig.from_training_config(_proxy(cfg))
-    val_tfm = TorchIOTransformBuilder.build_val_transforms(tcfg)
+    tcfg = chain_config_from_training_config(_proxy(cfg))
+    val_tfm = build_transform_chain(tcfg, "val")
     names = [t.__class__.__name__ for t in val_tfm.transforms]
     assert "LoadAcquisitionMetadata" in names
 
@@ -94,8 +94,8 @@ def test_acquisition_metadata_in_val_transforms_too() -> None:
 
 def test_multi_echo_disabled_skips_bundle() -> None:
     cfg = DataConfigSchema()
-    tcfg = TorchIOTransformConfig.from_training_config(_proxy(cfg))
-    train_tfm = TorchIOTransformBuilder.build_train_transforms(tcfg)
+    tcfg = chain_config_from_training_config(_proxy(cfg))
+    train_tfm = build_transform_chain(tcfg, "train")
     names = [t.__class__.__name__ for t in train_tfm.transforms]
     assert "BundleMultiEcho" not in names
 
@@ -114,8 +114,8 @@ def test_quantitative_enabled_appends_bundle_multi_echo() -> None:
             "input_source": "contrasts",
         }
     )
-    tcfg = TorchIOTransformConfig.from_training_config(_proxy(cfg))
-    train_tfm = TorchIOTransformBuilder.build_train_transforms(tcfg)
+    tcfg = chain_config_from_training_config(_proxy(cfg))
+    train_tfm = build_transform_chain(tcfg, "train")
     names = [t.__class__.__name__ for t in train_tfm.transforms]
     assert "BundleMultiEcho" in names
 
@@ -125,8 +125,8 @@ def test_quantitative_enabled_appends_bundle_multi_echo() -> None:
 
 def test_dwi_metadata_disabled_skips_loader() -> None:
     cfg = DataConfigSchema()
-    tcfg = TorchIOTransformConfig.from_training_config(_proxy(cfg))
-    train_tfm = TorchIOTransformBuilder.build_train_transforms(tcfg)
+    tcfg = chain_config_from_training_config(_proxy(cfg))
+    train_tfm = build_transform_chain(tcfg, "train")
     names = [t.__class__.__name__ for t in train_tfm.transforms]
     assert "LoadDWIMetadata" not in names
 
@@ -141,10 +141,18 @@ def test_dwi_metadata_enabled_appends_loader() -> None:
             "defaults": {},
         }
     )
-    tcfg = TorchIOTransformConfig.from_training_config(_proxy(cfg))
-    train_tfm = TorchIOTransformBuilder.build_train_transforms(tcfg)
+    tcfg = chain_config_from_training_config(_proxy(cfg))
+    train_tfm = build_transform_chain(tcfg, "train")
     names = [t.__class__.__name__ for t in train_tfm.transforms]
     assert "LoadDWIMetadata" in names
+
+
+@pytest.mark.parametrize(("fields", "needed"), [(["b_value"], False), (["b_value", "bvec"], True)])
+def test_a_declared_bvec_reaches_the_dwi_loader(fields: list[str], needed: bool) -> None:
+    cfg = DataConfigSchema(acquisition_metadata={"enabled": True, "fields": fields, "strict": True})
+    chain = build_transform_chain(chain_config_from_training_config(_proxy(cfg)), "val")
+    [loader] = [t for t in chain.transforms if type(t).__name__ == "LoadDWIMetadata"]
+    assert (loader.strict, loader.needs_vectors) == (True, needed)
 
 
 # ── Phase 4f Amendment I: coordinate grid ────────────────────────────────────
@@ -152,8 +160,8 @@ def test_dwi_metadata_enabled_appends_loader() -> None:
 
 def test_coord_emission_disabled_skips_transform() -> None:
     cfg = DataConfigSchema()
-    tcfg = TorchIOTransformConfig.from_training_config(_proxy(cfg))
-    train_tfm = TorchIOTransformBuilder.build_train_transforms(tcfg)
+    tcfg = chain_config_from_training_config(_proxy(cfg))
+    train_tfm = build_transform_chain(tcfg, "train")
     names = [t.__class__.__name__ for t in train_tfm.transforms]
     assert "CoordinateGridTransform" not in names
 
@@ -162,8 +170,8 @@ def test_coord_emission_enabled_appends_transform() -> None:
     cfg = DataConfigSchema(
         emit_coordinates={"enabled": True, "normalize": True}
     )
-    tcfg = TorchIOTransformConfig.from_training_config(_proxy(cfg))
-    train_tfm = TorchIOTransformBuilder.build_train_transforms(tcfg)
+    tcfg = chain_config_from_training_config(_proxy(cfg))
+    train_tfm = build_transform_chain(tcfg, "train")
     names = [t.__class__.__name__ for t in train_tfm.transforms]
     assert "CoordinateGridTransform" in names
 
@@ -174,8 +182,8 @@ def test_coord_emission_runs_after_spatial_ops() -> None:
     cfg = DataConfigSchema(
         emit_coordinates={"enabled": True, "normalize": True}
     )
-    tcfg = TorchIOTransformConfig.from_training_config(_proxy(cfg))
-    train_tfm = TorchIOTransformBuilder.build_train_transforms(tcfg)
+    tcfg = chain_config_from_training_config(_proxy(cfg))
+    train_tfm = build_transform_chain(tcfg, "train")
     names = [t.__class__.__name__ for t in train_tfm.transforms]
     # The chain terminates in _SyncSubjectAttributes (#1213), a bookkeeping no-op
     # that re-binds ``Subject.__dict__`` and changes no shape, so
@@ -191,10 +199,8 @@ def test_director_wraps_in_lazy_encode_when_enabled(
     tmp_path, monkeypatch
 ) -> None:
     """latent_diffusion.enabled=true ⇒ datasets are wrapped in LazyEncodeWrapper."""
-    from spectramr.infrastructure.builders.directors.data_pipeline_director import (
-        DataPipelineDirector,
-    )
     from spectramr.data.builders.lazy_encode import LazyEncodeWrapper
+    from spectramr.infrastructure.builders.directors.optional_wrappers import wrap_lazy_encode
 
     # Write a dummy checkpoint (a module, since LazyEncodeWrapper expects
     # torch.save(module, ...) shape by default).
@@ -218,86 +224,19 @@ def test_director_wraps_in_lazy_encode_when_enabled(
         def __getitem__(self, idx):
             return tio.Subject(input=tio.ScalarImage(tensor=torch.zeros(1, 2, 2, 2)))
 
-    train_ds, val_ds = DataPipelineDirector._apply_optional_wrappers(
-        _ToyDs(3),
-        _ToyDs(2),
-        data_cfg,
-        device=torch.device("cpu"),
-    )
+    workers = SimpleNamespace(train=SimpleNamespace(workers=0), val=SimpleNamespace(workers=0))
+    train_ds, val_ds = wrap_lazy_encode(_ToyDs(3), _ToyDs(2), data_cfg, workers)
     assert isinstance(train_ds, LazyEncodeWrapper)
     assert isinstance(val_ds, LazyEncodeWrapper)
 
 
-def test_director_wraps_in_meta_learning_when_enabled() -> None:
-    """meta_learning.enabled=true ⇒ train dataset wrapped in MetaLearningDataset."""
-    from spectramr.infrastructure.builders.directors.data_pipeline_director import (
-        DataPipelineDirector,
-    )
-    from spectramr.data.datasets.meta_learning_dataset import MetaLearningDataset
-
-    data_cfg = DataConfigSchema(
-        meta_learning={
-            "enabled": True,
-            "support_size": 2,
-            "query_size": 3,
-            "tasks_per_epoch": 4,
-            "task_params": {"acceleration_factors": [2, 4]},
-        }
-    )
-
-    from torch.utils.data import TensorDataset
-
-    base_train = TensorDataset(torch.randn(8, 1, 4, 4))
-    base_val = TensorDataset(torch.randn(4, 1, 4, 4))
-
-    train_ds, val_ds = DataPipelineDirector._apply_optional_wrappers(
-        base_train, base_val, data_cfg
-    )
-    assert isinstance(train_ds, MetaLearningDataset)
-    # Val stays unwrapped — meta-tasks are training-only.
-    assert val_ds is base_val
-
-
 def test_director_default_is_noop() -> None:
     """No Phase 4f blocks enabled ⇒ datasets pass through unchanged."""
-    from spectramr.infrastructure.builders.directors.data_pipeline_director import (
-        DataPipelineDirector,
-    )
+    from spectramr.infrastructure.builders.directors.optional_wrappers import wrap_lazy_encode
 
     data_cfg = DataConfigSchema()  # all blocks disabled
     sentinel_train = object()
     sentinel_val = object()
-    out_train, out_val = DataPipelineDirector._apply_optional_wrappers(
-        sentinel_train, sentinel_val, data_cfg
-    )
+    out_train, out_val = wrap_lazy_encode(sentinel_train, sentinel_val, data_cfg, None)
     assert out_train is sentinel_train
     assert out_val is sentinel_val
-
-
-# ── Phase 4c: temporal sampler dispatch fails loud ───────────────────────────
-
-
-def test_temporal_sampler_raises_when_dispatched_via_queue() -> None:
-    """sampler.type=temporal_uniform via tio.Queue ⇒ ValueError (fail-loud)."""
-    from spectramr.data.builders.torchio_queue_builder import (
-        TorchIOQueueBuilder,
-        TorchIOQueueConfig,
-    )
-
-    cfg = TorchIOQueueConfig(sampler_type="temporal_uniform")
-    # Pass a None dataset — we only need to reach the sampler-dispatch
-    # branch before failure.
-    with pytest.raises(ValueError, match="temporal"):
-        TorchIOQueueBuilder.build_train_queue(train_dataset=None, config=cfg)
-
-
-def test_unknown_sampler_type_raises() -> None:
-    """Unknown sampler.type ⇒ ValueError listing valid options."""
-    from spectramr.data.builders.torchio_queue_builder import (
-        TorchIOQueueBuilder,
-        TorchIOQueueConfig,
-    )
-
-    cfg = TorchIOQueueConfig(sampler_type="bogus")
-    with pytest.raises(ValueError, match="Unknown sampler"):
-        TorchIOQueueBuilder.build_train_queue(train_dataset=None, config=cfg)

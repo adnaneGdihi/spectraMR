@@ -27,10 +27,11 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from typing import Any
 
-import torch
 from torch import Tensor
 
+from spectramr.core.metrics.dc_residual import dc_residual_sums
 from spectramr.core.metrics.dkw import dkw_slack
 
 __all__ = [
@@ -43,18 +44,8 @@ __all__ = [
 
 def _relative_residual(pred: Tensor, ref: Tensor, mask: Tensor | None, eps: float) -> float:
     """``‖(pred − ref)·M‖ / (‖ref·M‖ + eps)`` over all dims (scalar)."""
-    if mask is not None:
-        m = mask.real if torch.is_complex(mask) else mask
-        pred = pred * m
-        ref = ref * m
-    diff = pred - ref
-    if torch.is_complex(diff):
-        num = torch.sqrt((diff.real**2 + diff.imag**2).sum())
-        den = torch.sqrt((ref.real**2 + ref.imag**2).sum())
-    else:
-        num = torch.sqrt((diff**2).sum())
-        den = torch.sqrt((ref**2).sum())
-    return float((num / (den + eps)).detach())
+    num2, den2 = dc_residual_sums(pred, ref, mask)
+    return float((num2.sum().sqrt() / (den2.sum().sqrt() + eps)).detach())
 
 
 class TrajectoryMonitor:
@@ -137,9 +128,9 @@ class TrajectoryMonitor:
             return None
         return max(0.0, max(self.distance_per_step) - self.admissible_radius)
 
-    def summary(self) -> dict:
+    def summary(self) -> dict[str, Any]:
         """The per-trajectory record the cohort statistics aggregate."""
-        out: dict = {
+        out: dict[str, Any] = {
             "num_steps": len(self.kappa_per_step),
             "step_indices": list(self.step_indices),
             "kappa_per_step": list(self.kappa_per_step),

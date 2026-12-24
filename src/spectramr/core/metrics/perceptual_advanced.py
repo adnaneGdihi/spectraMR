@@ -19,41 +19,15 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from jaxtyping import Float
 from torch import Tensor
 
 from spectramr.core.metrics.registry import register_metric
-
-try:
-    from beartype import beartype
-    from jaxtyping import Float, jaxtyped
-
-    JAXTYPING_AVAILABLE = True
-except ImportError:
-    JAXTYPING_AVAILABLE = False
-
-    def jaxtyped(fn):
-        """jaxtyped.
-
-        Args:
-            fn (Any): Description.
-        Returns:
-            Any: Description.
-        """
-        return fn
-
-    def beartype(fn):
-        """beartype.
-
-        Args:
-            fn (Any): Description.
-        Returns:
-            Any: Description.
-        """
-        return fn
+from spectramr.core.shape_contracts import shape_checked
 
 
-@register_metric("pdm", aliases=["PDM"])
-class PDM(nn.Module):
+@register_metric("pdm")
+class PDM(nn.Module):  # type: ignore[misc]
     """Perceptual Difference Model (PDM).
 
     Models the human visual system's sensitivity to contrast differences
@@ -129,8 +103,7 @@ class PDM(nn.Module):
 
         return contrast.abs()
 
-    @jaxtyped
-    @beartype
+    @shape_checked
     def forward(
         self,
         pred: Float[Tensor, "batch channels height width"],
@@ -140,20 +113,7 @@ class PDM(nn.Module):
 
         Returns:
             PDM score (lower is better, 0 = identical)
-
-        forward method for PDM.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            pred (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Float[Tensor, '']: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """
         # Compute local contrasts
         contrast_pred = self._compute_local_contrast(pred)
         contrast_target = self._compute_local_contrast(target)
@@ -173,8 +133,8 @@ class PDM(nn.Module):
         return perceptual_diff
 
 
-@register_metric("cw_ssim", aliases=["CWSSIM"])
-class CWSSIM(nn.Module):
+@register_metric("cw_ssim")
+class CWSSIM(nn.Module):  # type: ignore[misc]
     """Complex Wavelet Structural Similarity (CW-SSIM).
 
     Extends SSIM to the complex wavelet domain for better handling of
@@ -266,8 +226,7 @@ class CWSSIM(nn.Module):
 
         return subbands
 
-    @jaxtyped
-    @beartype
+    @shape_checked
     def forward(
         self,
         pred: Float[Tensor, "batch channels height width"],
@@ -277,20 +236,7 @@ class CWSSIM(nn.Module):
 
         Returns:
             CW-SSIM score in [0, 1], higher is better
-
-        forward method for CWSSIM.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            pred (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Float[Tensor, '']: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """
         # Decompose both images
         subbands_pred = self._apply_wavelet_transform(pred)
         subbands_target = self._apply_wavelet_transform(target)
@@ -317,8 +263,8 @@ class CWSSIM(nn.Module):
         return cwssim.clamp(0.0, 1.0)
 
 
-@register_metric("mad", aliases=["MAD"])
-class MAD(nn.Module):
+@register_metric("mad")
+class MAD(nn.Module):  # type: ignore[misc]
     """Most Apparent Distortion (MAD).
 
     Combines detection-based and appearance-based quality measures
@@ -409,8 +355,7 @@ class MAD(nn.Module):
 
         return appearance
 
-    @jaxtyped
-    @beartype
+    @shape_checked
     def forward(
         self,
         pred: Float[Tensor, "batch channels height width"],
@@ -420,20 +365,7 @@ class MAD(nn.Module):
 
         Returns:
             MAD score (lower is better)
-
-        forward method for MAD.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            pred (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Float[Tensor, '']: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """
         d_detect = self._detection_based_metric(pred, target)
         d_appear = self._appearance_based_metric(pred, target)
 
@@ -444,8 +376,8 @@ class MAD(nn.Module):
         return mad
 
 
-@register_metric("st_mad", aliases=["STMAD"])
-class STMAD(nn.Module):
+@register_metric("st_mad")
+class STMAD(nn.Module):  # type: ignore[misc]
     """Spatio-Temporal Most Apparent Distortion (ST-MAD).
 
     Extends MAD to video/temporal data by considering motion-compensated
@@ -456,17 +388,11 @@ class STMAD(nn.Module):
         self,
         temporal_weight: float = 0.3,
     ) -> None:
-        """__init__.
-
-        Args:
-            temporal_weight (float): Description.
-        """
         super().__init__()
         self.temporal_weight = temporal_weight
         self.spatial_mad = MAD()
 
-    @jaxtyped
-    @beartype
+    @shape_checked
     def forward(
         self,
         pred: Float[Tensor, "batch time channels height width"],
@@ -476,20 +402,7 @@ class STMAD(nn.Module):
 
         Returns:
             ST-MAD score (lower is better)
-
-        forward method for STMAD.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            pred (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Float[Tensor, '']: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """
         B, T, C, H, W = pred.shape
 
         # Spatial MAD per frame

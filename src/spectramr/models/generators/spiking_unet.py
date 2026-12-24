@@ -22,27 +22,11 @@ class SurrogateHeaviside(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x):
-        """forward.
-
-        Args:
-            ctx (Any): Description.
-            x (Any): Description.
-        Returns:
-            Any: Description.
-        """
         ctx.save_for_backward(x)
         return (x >= 0).float()
 
     @staticmethod
     def backward(ctx, grad_output):
-        """backward.
-
-        Args:
-            ctx (Any): Description.
-            grad_output (Any): Description.
-        Returns:
-            Any: Description.
-        """
         (x,) = ctx.saved_tensors
         # alpha controls the width of the surrogate gradient
         alpha = 2.0
@@ -59,13 +43,6 @@ class LIFNeuron(nn.Module):
         leak: float = 0.9,
         reset_mechanism: str = "subtract",
     ):
-        """__init__.
-
-        Args:
-            threshold (float): Description.
-            leak (float): Description.
-            reset_mechanism (str): Description.
-        """
         super().__init__()
         self.threshold = threshold
         self.leak = leak
@@ -78,20 +55,7 @@ class LIFNeuron(nn.Module):
         self.membrane_potential = torch.zeros(batch_size, *shape, device=device)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """LIF neuron dynamics.
-
-        forward method for LIFNeuron.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """LIF neuron dynamics."""
         if self.membrane_potential is None or self.membrane_potential.shape != x.shape:
             self.reset_state(x.shape[0], *x.shape[1:], device=x.device)
 
@@ -116,37 +80,12 @@ class SpikingConvBlock(nn.Module):
     """Convolutional block with spiking neurons."""
 
     def __init__(self, in_channels: int, out_channels: int):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-        """
         super().__init__()
         self.conv = nn.Conv2d(in_channels, out_channels, 3, 1, 1, bias=False)
         self.bn = nn.BatchNorm2d(out_channels)
         self.lif = LIFNeuron()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for SpikingConvBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = self.conv(x)
         x = self.bn(x)
         return self.lif(x)
@@ -163,14 +102,6 @@ class SpikingUNet(nn.Module, IGenerator):
         features: int = 64,
         time_steps: int = 10,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            features (int): Description.
-            time_steps (int): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -201,15 +132,6 @@ class SpikingUNet(nn.Module, IGenerator):
 
     @staticmethod
     def _center_crop_to(x: torch.Tensor, target_h: int, target_w: int) -> torch.Tensor:
-        """_center_crop_to.
-
-        Args:
-            x (torch.Tensor): Description.
-            target_h (int): Description.
-            target_w (int): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         _, _, h, w = x.shape
         if h == target_h and w == target_w:
             return x
@@ -232,20 +154,7 @@ class SpikingUNet(nn.Module, IGenerator):
                 module.membrane_potential = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass with temporal dynamics.
-
-        forward method for SpikingUNet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass with temporal dynamics."""
         B, C, H, W = x.shape
 
         # Encode input to initial spike train
@@ -285,27 +194,10 @@ class SpikingUNet(nn.Module, IGenerator):
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "spiking_unet"
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return sum(p.numel() for p in self.parameters())
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         return input_shape

@@ -19,27 +19,11 @@ from .experiment_context import (
     ResolvedExperimentContext,
 )
 from .model import ModelEntity
-from .training import (
-    DomainEvent,
-    ExperimentEntity,
-    ModelValidatedEvent,
-    TrainingCompletedEvent,
-    TrainingSessionEntity,
-    TrainingStartedEvent,
-    ValidationResultEntity,
-)
 
 __all__ = [
     # New SOLID entities
     "ModelEntity",
-    "TrainingSessionEntity",
-    "ExperimentEntity",
     "DatasetEntity",
-    "ValidationResultEntity",
-    "DomainEvent",
-    "TrainingStartedEvent",
-    "TrainingCompletedEvent",
-    "ModelValidatedEvent",
     # 3D Generation Entities
     "MRIVolume",
     "GenerationRequest",

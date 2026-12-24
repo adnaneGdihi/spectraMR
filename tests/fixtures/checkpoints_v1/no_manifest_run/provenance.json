@@ -1,0 +1,17 @@
+{
+  "run_id": "unnamed_run-20261128_161728-1adbd6df16c8",
+  "seed": 0,
+  "config_sha256": "d1dc99eff8d7",
+  "git": {
+    "available": true,
+    "sha": "1adbd6df16c8c136c2f5c2c61c750908e5189527",
+    "dirty": false
+  },
+  "env": {
+    "python": "3.12.14",
+    "torch": {
+      "version": "2.13.0+cu126",
+      "cuda_compiled": "12.6"
+    }
+  }
+}

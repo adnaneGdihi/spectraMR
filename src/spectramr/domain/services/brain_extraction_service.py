@@ -76,12 +76,6 @@ class BrainExtractionService(IBrainExtractionService):
         data_path: str = "./paired_ulf_3T/Data",
         output_base_dir: str = "./data/brain_extracted_data",
     ) -> None:
-        """__init__.
-
-        Args:
-            data_path (str): Description.
-            output_base_dir (str): Description.
-        """
         self.data_path = data_path
         self.output_base_dir = output_base_dir
         self.nifti_files = {}
@@ -158,7 +152,7 @@ class BrainExtractionService(IBrainExtractionService):
         session: str | None,
         resolution: str,
         root: str,
-        files: list,
+        files: list[Any],
     ) -> None:
         """Organize files into the nested dictionary structure."""
         if subject not in self.nifti_files[fs]:
@@ -254,7 +248,7 @@ class BrainExtractionService(IBrainExtractionService):
         self,
         fs: str,
         subject: str,
-        sessions_or_resolutions: dict,
+        sessions_or_resolutions: dict[str, Any],
         include_session: bool = False,
     ) -> None:
         """Extract brains for a specific field strength."""
@@ -312,10 +306,10 @@ class BrainExtractionService(IBrainExtractionService):
 
     def extract_brain(
         self,
-        _input_dir: Path,
-        _output_dir: Path,
-        _method: str = "bet",
-        **_kwargs: Any,
+        input_dir: Path,
+        output_dir: Path,
+        method: str = "bet",
+        **kwargs: Any,
     ) -> dict[str, Any]:
         """Extract brain using HD-BET method."""
         # Scan files first
@@ -355,6 +349,6 @@ class BrainExtractionService(IBrainExtractionService):
 
         return output_file
 
-    def get_supported_methods(self) -> list:
+    def get_supported_methods(self) -> list[str]:
         """Get supported extraction methods."""
         return ["hdbet"]

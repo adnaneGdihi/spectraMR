@@ -31,7 +31,9 @@ _DETECTOR = _REPO_ROOT / "tests" / "architecture" / "test_layer_direction.py"
 
 def _load_detector():
     """Import the detector by path, under a name pytest will not re-collect."""
-    spec = importlib.util.spec_from_file_location("_layer_direction_detector", _DETECTOR)
+    spec = importlib.util.spec_from_file_location(
+        "tests.architecture._layer_direction_detector", _DETECTOR
+    )
     if spec is None or spec.loader is None:  # pragma: no cover - defensive
         raise RuntimeError(f"cannot load the layer-direction detector at {_DETECTOR}")
     module = importlib.util.module_from_spec(spec)
@@ -74,6 +76,12 @@ FORBIDDEN = [
     ("application", "spectramr.pipelines.hpo"),
     ("application", "spectramr.cli.app"),
     ("pipelines", "spectramr.cli.app"),
+    # config -> data: the schemas validate values, they never ask the data layer what is registered.
+    ("config", "spectramr.data.splits.few_shot"),
+    ("config", "spectramr.data.builders.dataset_routes"),
+    # core/domain -> data: data binds into them through seams (core/dataset_type_names.py).
+    ("core", "spectramr.data.builders.dataset_routes"),
+    ("domain", "spectramr.data.splits.few_shot"),
 ]
 
 # Imports that are legal in the same layers -- a detector that fires on these is
@@ -86,6 +94,7 @@ ALLOWED = [
     ("application", "spectramr.models.registry"),
     ("pipelines", "spectramr.application.use_cases.train_use_case"),
     ("pipelines", "spectramr.infrastructure.di.di_container"),
+    ("data", "spectramr.config.schemas.data"),
 ]
 
 SHAPES = {"top_level": _top_level, "function_local": _function_local}
@@ -163,26 +172,6 @@ def test_outer_layers_are_actually_in_the_table() -> None:
     assert not missing, (
         f"{missing} absent from LAYER_FORBIDDEN, but the matching emit blocks were "
         "deleted from scripts/ci/check_layering.sh -- those rules are now unenforced."
-    )
-
-
-def test_the_real_hpo_violation_is_the_function_local_shape() -> None:
-    """Pin the fact that motivated the election: the live hits are indented.
-
-    If these ever move to column 0 the deleted greps would have caught them, and
-    this test should be re-read rather than re-baselined.
-    """
-    src = _REPO_ROOT / "src" / "spectramr" / "application" / "use_cases" / "hpo_use_case.py"
-    if not src.exists():  # pragma: no cover - file renamed/removed
-        pytest.skip(f"{src} no longer exists")
-    offenders = [
-        line
-        for line in src.read_text(encoding="utf-8").splitlines()
-        if "spectramr.pipelines" in line and ("import " in line)
-    ]
-    assert offenders, "the recorded #1398 imports vanished -- un-baseline them"
-    assert all(line.startswith(" ") for line in offenders), (
-        f"a column-0 spectramr.pipelines import appeared in {src.name}: {offenders}"
     )
 
 
@@ -333,7 +322,7 @@ def test_the_recorded_app_py_sites_are_the_function_local_shape() -> None:
     not either, because it is keyed entirely on ``spectramr.*`` prefixes and
     ``tools`` is not one.
     """
-    src = _REPO_ROOT / "src" / "spectramr" / "cli" / "app.py"
+    src = _REPO_ROOT / "src" / "spectramr" / "cli" / "commands" / "list_features.py"
     if not src.exists():  # pragma: no cover - file renamed/removed
         pytest.skip(f"{src} no longer exists")
     offenders = [
@@ -419,9 +408,36 @@ def test_removing_the_carve_out_catches_the_physics_import_again(
     assert ("spectramr/data/planted.py", module) in found
 
 
+# core/ and domain/ may import fft_ops (rule 2's one owner) and nothing else upward.
+CORE_STILL_FORBIDDEN = [
+    "spectramr.infrastructure.physics.differentiable_bloch",
+    "spectramr.infrastructure.physics.fft_ops_extras",
+    "spectramr.infrastructure.errors",
+]
+
+
+@pytest.mark.parametrize("shape", list(SHAPES))
 @pytest.mark.parametrize("layer", ["core", "domain"])
-def test_the_carve_out_is_scoped_to_data(tmp_path, layer: str) -> None:
-    """core/ and domain/ keep forbidding all of infrastructure pending #1398."""
+def test_core_and_domain_may_import_fft_ops(tmp_path, layer: str, shape: str) -> None:
+    module = "spectramr.infrastructure.physics.fft_ops"
+    assert _scan(_plant(tmp_path, {f"{layer}/planted.py": SHAPES[shape](module)})) == set()
+
+
+@pytest.mark.parametrize("shape", list(SHAPES))
+@pytest.mark.parametrize("module", CORE_STILL_FORBIDDEN)
+@pytest.mark.parametrize("layer", ["core", "domain"])
+def test_the_fft_ops_carve_out_does_not_widen(
+    tmp_path, layer: str, module: str, shape: str
+) -> None:
+    found = _scan(_plant(tmp_path, {f"{layer}/planted.py": SHAPES[shape](module)}))
+    assert (f"spectramr/{layer}/planted.py", module) in found
+
+
+@pytest.mark.parametrize("layer", ["core", "domain"])
+def test_removing_the_fft_ops_carve_out_catches_it_again(tmp_path, monkeypatch, layer: str) -> None:
+    monkeypatch.setattr(
+        det, "LAYER_EXEMPT", {k: v for k, v in det.LAYER_EXEMPT.items() if k.endswith(".data")}
+    )
     module = "spectramr.infrastructure.physics.fft_ops"
     found = _scan(_plant(tmp_path, {f"{layer}/planted.py": _top_level(module)}))
     assert (f"spectramr/{layer}/planted.py", module) in found
@@ -436,3 +452,254 @@ def test_the_key_guard_accepts_the_real_file() -> None:
     # punishes the fix is the facade shape non-negotiable 16 is about.
     assert layer_known, "the real allowlist read back empty"
     assert isinstance(nonpackage_known, list)
+
+
+# ---------------------------------------------------------------------------
+# config -> data, every import shape (#4627 review). The plant sits at
+# config/schemas/data/, the real home of identity_rules.py, so four dots reach
+# the spectramr root and a relative import has a real package to resolve against.
+# ---------------------------------------------------------------------------
+
+_DATA_TREE = {
+    "data/__init__.py": "",
+    "data/splits/__init__.py": "",
+    "data/splits/few_shot.py": "",
+    "config/__init__.py": "",
+    "config/schemas/__init__.py": "",
+    "config/schemas/data/__init__.py": "",
+    "config/schemas/data/identity_rules.py": "",
+}
+_CONFIG_PLANT = "config/schemas/data/planted.py"
+
+CONFIG_DATA_SHAPES = {
+    "from_root_import_package": "from spectramr import data\n",
+    "from_root_import_package_aliased": "from spectramr import data as d\n",
+    "from_package_import_module": "from spectramr.data.splits import few_shot\n",
+    "plain_import_aliased": "import spectramr.data.splits.few_shot as r\n",
+    "type_checking": (
+        "from typing import TYPE_CHECKING\n"
+        "if TYPE_CHECKING:\n    from spectramr.data.splits import few_shot\n"
+    ),
+    "relative_module": "from ....data.splits import few_shot\n",
+    "relative_bare_package": "from .... import data\n",
+    "relative_function_local": "def f():\n    from ....data import splits\n    return splits\n",
+    "importlib_attribute": (
+        "import importlib\nm = importlib.import_module('spectramr.data.splits.few_shot')\n"
+    ),
+    "importlib_aliased_module": "import importlib as il\nm = il.import_module('spectramr.data')\n",
+    "import_module_from_import": (
+        "from importlib import import_module\nm = import_module('spectramr.data.splits')\n"
+    ),
+    "import_module_aliased_function": (
+        "from importlib import import_module as load\nm = load('spectramr.data')\n"
+    ),
+    "dunder_import": "m = __import__('spectramr.data.splits')\n",
+    "importlib_in_lambda": (
+        "import importlib\nload = lambda: importlib.import_module('spectramr.data.splits')\n"
+    ),
+    "importlib_in_comprehension": (
+        "import importlib\nms = [importlib.import_module('spectramr.data') for _ in range(1)]\n"
+    ),
+    "importlib_relative_literal_package": (
+        "import importlib\n"
+        "m = importlib.import_module('....data.splits', 'spectramr.config.schemas.data')\n"
+    ),
+    "importlib_relative_dunder_package": (
+        "import importlib\nm = importlib.import_module('....data', package=__package__)\n"
+    ),
+}
+
+
+def _edges(src_root: Path) -> set[tuple[str, str]]:
+    return {(v["file"], v["forbidden_layer"]) for v in det._scan_violations(src_root)}
+
+
+@pytest.mark.parametrize("shape", list(CONFIG_DATA_SHAPES))
+def test_detects_config_to_data_in_every_shape(tmp_path, shape: str) -> None:
+    files = {**_DATA_TREE, _CONFIG_PLANT: CONFIG_DATA_SHAPES[shape]}
+    found = _edges(_plant(tmp_path, files))
+    assert (f"spectramr/{_CONFIG_PLANT}", "spectramr.data") in found, (
+        f"{shape}: config -> data NOT detected; found={found}"
+    )
+
+
+@pytest.mark.parametrize("shape", list(CONFIG_DATA_SHAPES))
+def test_dropping_config_to_data_lets_every_shape_through(tmp_path, monkeypatch, shape) -> None:
+    table = dict(det.LAYER_FORBIDDEN)
+    table["spectramr.config"] = [f for f in table["spectramr.config"] if f != "spectramr.data"]
+    monkeypatch.setattr(det, "LAYER_FORBIDDEN", table)
+    files = {**_DATA_TREE, _CONFIG_PLANT: CONFIG_DATA_SHAPES[shape]}
+    assert _edges(_plant(tmp_path, files)) == set()
+
+
+# Legal imports a text match on "data" would misfire on. The first is the real
+# shape at config/schemas/training/meta_learning.py:11.
+CONFIG_DATA_ALLOWED = {
+    "relative_sibling_config_package": (
+        "config/schemas/training/planted.py",
+        "from ..data import identity_rules\n",
+    ),
+    "relative_bare_sibling": ("config/schemas/training/planted.py", "from .. import data\n"),
+    "absolute_config_package": (
+        _CONFIG_PLANT,
+        "from spectramr.config.schemas import data\n",
+    ),
+    "importlib_config_package": (
+        _CONFIG_PLANT,
+        "import importlib\nm = importlib.import_module('spectramr.config.schemas.data')\n",
+    ),
+    "importlib_relative_inside_config": (
+        _CONFIG_PLANT,
+        "import importlib\nm = importlib.import_module('.identity_rules', __package__)\n",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(CONFIG_DATA_ALLOWED))
+def test_legal_config_data_lookalikes_stay_green(tmp_path, case: str) -> None:
+    rel, body = CONFIG_DATA_ALLOWED[case]
+    files = {**_DATA_TREE, "config/schemas/training/__init__.py": "", rel: body}
+    assert _edges(_plant(tmp_path, files)) == set()
+
+
+def test_a_symbol_is_not_promoted_to_a_module(tmp_path) -> None:
+    """``from spectramr import cli`` is a symbol until a ``cli`` package exists.
+
+    The candidate ``pkg.name`` is checked against the scanned tree, so the same
+    statement is green without the package and red with it.
+    """
+    body = {"pipelines/planted.py": "from spectramr import cli\n"}
+    assert _edges(_plant(tmp_path / "symbol", body)) == set()
+    with_pkg = {**body, "cli/__init__.py": ""}
+    assert _edges(_plant(tmp_path / "package", with_pkg)) == {
+        ("spectramr/pipelines/planted.py", "spectramr.cli")
+    }
+
+
+def test_relative_imports_resolve_against_the_file_package(tmp_path) -> None:
+    """``__init__.py`` is its own package, the same one its sibling modules share.
+
+    Taking the parent of ``__init__``'s module name instead puts it one level too
+    high, and four dots then climb past the root and resolve to nothing.
+    """
+    stmt = "from .... import infrastructure\n"
+    tree = {
+        **_DATA_TREE,
+        "config/schemas/data/__init__.py": stmt,
+        _CONFIG_PLANT: stmt,
+        "infrastructure/__init__.py": "",
+    }
+    assert _edges(_plant(tmp_path, tree)) == {
+        ("spectramr/config/schemas/data/__init__.py", "spectramr.infrastructure"),
+        (f"spectramr/{_CONFIG_PLANT}", "spectramr.infrastructure"),
+    }
+
+
+def test_dots_past_the_root_resolve_to_nothing(tmp_path) -> None:
+    files = {**_DATA_TREE, _CONFIG_PLANT: "from ......data import splits\n"}
+    assert _edges(_plant(tmp_path, files)) == set()
+
+
+# Mutations on the fix itself: switch one mechanism off and its shapes go through.
+_MECHANISM_SHAPES = {
+    "relative": ["relative_module", "relative_bare_package", "relative_function_local"],
+    "module_index": ["from_root_import_package", "from_root_import_package_aliased"],
+    "dynamic": [
+        "importlib_attribute",
+        "importlib_aliased_module",
+        "import_module_from_import",
+        "import_module_aliased_function",
+        "dunder_import",
+        "importlib_in_lambda",
+        "importlib_in_comprehension",
+    ],
+}
+
+
+def _disable(monkeypatch, mechanism: str) -> None:
+    if mechanism == "relative":
+        monkeypatch.setattr(det, "_package_of", lambda *_: None)
+    elif mechanism == "module_index":
+        monkeypatch.setattr(det, "_module_index", lambda *_: frozenset())
+    else:
+        monkeypatch.setattr(det, "_DYNAMIC_IMPORTERS", frozenset())
+
+
+@pytest.mark.parametrize(
+    "mechanism,shape", [(m, s) for m, shapes in _MECHANISM_SHAPES.items() for s in shapes]
+)
+def test_disabling_the_mechanism_misses_its_shape(tmp_path, monkeypatch, mechanism, shape):
+    _disable(monkeypatch, mechanism)
+    files = {**_DATA_TREE, _CONFIG_PLANT: CONFIG_DATA_SHAPES[shape]}
+    assert _edges(_plant(tmp_path, files)) == set()
+
+
+@pytest.mark.parametrize("call", ["importlib.import_module", "__import__"])
+def test_detects_dynamic_nonpackage_import(tmp_path, call: str) -> None:
+    """The dynamic-import collector is shared, so the non-wheel rule sees it too."""
+    body = f"import importlib\nm = {call}('tools.some_module')\n"
+    found = _scan_np(_plant(tmp_path, {"cli/planted.py": body}))
+    assert found == {("spectramr/cli/planted.py", "tools.some_module")}
+
+
+# ---------------------------------------------------------------------------
+# core -> data and domain -> data, every import shape. Each plant sits three
+# packages deep, so the four-dot relative shapes above reach the spectramr root.
+# ---------------------------------------------------------------------------
+
+_LOWER_PLANTS = {
+    "core": "core/metrics/meta_evaluation/planted.py",
+    "domain": "domain/entities/data/planted.py",
+}
+
+
+@pytest.mark.parametrize("shape", list(CONFIG_DATA_SHAPES))
+@pytest.mark.parametrize("layer", list(_LOWER_PLANTS))
+def test_detects_core_and_domain_to_data_in_every_shape(tmp_path, layer: str, shape: str) -> None:
+    rel = _LOWER_PLANTS[layer]
+    found = _edges(_plant(tmp_path, {**_DATA_TREE, rel: CONFIG_DATA_SHAPES[shape]}))
+    assert (f"spectramr/{rel}", "spectramr.data") in found, (
+        f"{shape}: {layer} -> data NOT detected; found={found}"
+    )
+
+
+@pytest.mark.parametrize("shape", list(CONFIG_DATA_SHAPES))
+@pytest.mark.parametrize("layer", list(_LOWER_PLANTS))
+def test_dropping_core_or_domain_to_data_lets_every_shape_through(
+    tmp_path, monkeypatch, layer: str, shape: str
+) -> None:
+    key = f"spectramr.{layer}"
+    table = dict(det.LAYER_FORBIDDEN)
+    table[key] = [f for f in table[key] if f != "spectramr.data"]
+    monkeypatch.setattr(det, "LAYER_FORBIDDEN", table)
+    rel = _LOWER_PLANTS[layer]
+    assert _edges(_plant(tmp_path, {**_DATA_TREE, rel: CONFIG_DATA_SHAPES[shape]})) == set()
+
+
+# Legal imports whose names start with "data": the seam data/ binds into, real core
+# modules, and the real domain/entities/data/ package reached relatively.
+LOWER_DATA_ALLOWED = {
+    "core_seam": ("core", "from spectramr.core.dataset_type_names import thing\n"),
+    "core_data_rank": ("core", "import spectramr.core.data_rank\n"),
+    "core_dataloader_workers": (
+        "core",
+        "import importlib\nm = importlib.import_module('spectramr.core.dataloader_workers')\n",
+    ),
+    "domain_seam": ("domain", "from spectramr.core.dataset_type_names import thing\n"),
+    "domain_entities_data_relative": ("domain", "from . import dataset_registry\n"),
+    "domain_entities_data_parent": ("domain", "from .. import data\n"),
+}
+
+
+@pytest.mark.parametrize("case", list(LOWER_DATA_ALLOWED))
+def test_legal_core_and_domain_data_lookalikes_stay_green(tmp_path, case: str) -> None:
+    layer, body = LOWER_DATA_ALLOWED[case]
+    files = {
+        **_DATA_TREE,
+        "core/dataset_type_names.py": "",
+        "core/data_rank.py": "",
+        "core/dataloader_workers.py": "",
+        "domain/entities/data/dataset_registry.py": "",
+        _LOWER_PLANTS[layer]: body,
+    }
+    assert _edges(_plant(tmp_path, files)) == set()

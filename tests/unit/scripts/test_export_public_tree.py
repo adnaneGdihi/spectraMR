@@ -762,7 +762,7 @@ def test_every_experiment_yaml_that_ships_actually_loads() -> None:
 # --------------------------------------------------------------------------- #
 # The export ships a .gitignore, and the new repo's first act is `git add`
 # --------------------------------------------------------------------------- #
-NEGATION_FOR_THE_GOLDEN = "!tests/unit/data/builders/_coil_processing_parity_golden.pt"
+NEGATION_FOR_THE_GOLDEN = "!tests/unit/data/plane/volume_batteries.json"
 
 
 def _ignored_among(repo_root: Path, rels: list[str]) -> list[str]:
@@ -2084,26 +2084,34 @@ def test_entry_detector_ignores_hooks_from_remote_repos() -> None:
 
 
 def _imports_bare_conftest(text: str) -> bool:
-    """Does this source import the top-level ``conftest`` module by bare name?
+    """Does this source import its directory's ``conftest`` module?
 
-    ``level == 0`` is load-bearing: ``ast.ImportFrom.module`` drops the leading
-    dots, so ``from .conftest import x`` also presents as ``module == "conftest"``
-    and would false-positive without it. ``ast.walk`` is deliberate rather than a
-    top-level scan -- a function-local import fails just as hard, only later.
+    Bare (``from conftest import x``, rootdir-relative) and package-relative
+    (``from .conftest import x``, ``from . import conftest``) both resolve to the
+    sibling ``conftest.py`` and both fail when it does not ship; the test packages
+    moved from the first spelling to the second. ``from ..conftest`` names a parent's
+    and is not a sibling. ``ast.walk`` is deliberate rather than a top-level scan --
+    a function-local import fails just as hard, only later.
     """
     try:
         tree = ast.parse(text)
     except SyntaxError:
         return False
     return any(
-        (isinstance(n, ast.ImportFrom) and n.level == 0 and n.module == "conftest")
+        (isinstance(n, ast.ImportFrom) and n.level in (0, 1) and n.module == "conftest")
+        or (
+            isinstance(n, ast.ImportFrom)
+            and n.level == 1
+            and n.module is None
+            and any(a.name == "conftest" for a in n.names)
+        )
         or (isinstance(n, ast.Import) and any(a.name == "conftest" for a in n.names))
         for n in ast.walk(tree)
     )
 
 
 def _conftest_importers(paths: list[str], repo_root: Path) -> list[str]:
-    """Which of ``paths`` import a bare ``conftest``."""
+    """Which of ``paths`` import their sibling ``conftest``."""
     found = []
     for rel in paths:
         if not rel.endswith(".py"):
@@ -2161,8 +2169,10 @@ def test_no_shipped_test_imports_a_dropped_conftest() -> None:
         "from conftest import load_release_module\n",
         "import conftest\n",
         "def t():\n    from conftest import load_release_module\n    return load_release_module\n",
+        "from .conftest import load_release_module\n",
+        "from . import conftest\n",
     ],
-    ids=["top-level-from", "top-level-import", "function-local"],
+    ids=["top-level-from", "top-level-import", "function-local", "relative", "relative-module"],
 )
 def test_conftest_detector_flags_every_import_shape(source: str) -> None:
     """Planted red: each shape a bare `conftest` import can take."""
@@ -2172,12 +2182,12 @@ def test_conftest_detector_flags_every_import_shape(source: str) -> None:
 @pytest.mark.parametrize(
     "source",
     [
-        "from .conftest import load_release_module\n",
+        "from ..conftest import load_release_module\n",
         "from conftest_helpers import x\n",
         "conftest = 1\n",
         "# from conftest import load_release_module\n",
     ],
-    ids=["relative", "different-module", "bare-name", "comment"],
+    ids=["parent-relative", "different-module", "bare-name", "comment"],
 )
 def test_conftest_detector_stays_silent_on_a_non_import(source: str) -> None:
     assert not _imports_bare_conftest(source), f"detector false-positived: {source!r}"

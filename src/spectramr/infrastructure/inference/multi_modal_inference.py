@@ -358,7 +358,6 @@ class MultiModalInferenceMixin:
     """Mixin class providing multi-modal inference capabilities."""
 
     def __init__(self, *args, **kwargs):
-        """__init__."""
         super().__init__(*args, **kwargs)
         self.multi_modal_conditioning = MultiModalConditioning(self.device)
 

@@ -69,6 +69,29 @@ NOISE_FROM = 0.85
 _EPS_FLOOR = 1e-12
 
 
+_RADIAL_BIN_CACHE: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _radial_bins(
+    height: int, width: int, n_bins: int, device: torch.device, dtype: torch.dtype
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Flat radial bin index ``(H*W,)`` and per-bin pixel count ``(1, n_bins)``; shape-only, cached."""
+    key = (height, width, n_bins, str(device), dtype)
+    hit = _RADIAL_BIN_CACHE.get(key)
+    if hit is None:
+        yy = torch.arange(height, device=device, dtype=dtype) - height / 2
+        xx = torch.arange(width, device=device, dtype=dtype) - width / 2
+        rr = torch.sqrt(yy.view(-1, 1) ** 2 + xx.view(1, -1) ** 2)
+        r_max = float(min(height, width)) / 2.0
+        flat_bins = (rr / r_max * n_bins).clamp(max=n_bins - 1).long().reshape(-1)
+        counts = torch.zeros((1, n_bins), device=device, dtype=torch.float32)
+        ones = torch.ones((1, flat_bins.numel()), device=device, dtype=torch.float32)
+        counts.scatter_add_(1, flat_bins.unsqueeze(0), ones)
+        hit = (flat_bins, counts.clamp_min(1.0))
+        _RADIAL_BIN_CACHE[key] = hit
+    return hit
+
+
 def compute_radial_spectrum(
     image: torch.Tensor,
     n_bins: int = 32,
@@ -94,22 +117,11 @@ def compute_radial_spectrum(
     spec = fft2c(img)  # complex (B*C, 1, H, W)
     energy = spec.abs().pow(2).reshape(B, C, H, W).mean(dim=1)  # (B, H, W)
 
-    # Build radial coordinate (centred at H//2, W//2) once per call; cheap.
-    yy = torch.arange(H, device=image.device, dtype=image.dtype) - H / 2
-    xx = torch.arange(W, device=image.device, dtype=image.dtype) - W / 2
-    rr = torch.sqrt(yy.view(-1, 1) ** 2 + xx.view(1, -1) ** 2)
-    r_max = float(min(H, W)) / 2.0
-    bin_idx = (rr / r_max * n_bins).clamp(max=n_bins - 1).long()  # (H, W)
-
-    # scatter_add the energy into bins.
-    out = energy.new_zeros((B, n_bins))
-    counts = energy.new_zeros((B, n_bins))
-    flat_bins = bin_idx.reshape(-1)
+    flat_bins, counts = _radial_bins(H, W, n_bins, image.device, image.dtype)
     flat_energy = energy.reshape(B, -1)
+    out = energy.new_zeros((B, n_bins))
     out.scatter_add_(1, flat_bins.unsqueeze(0).expand(B, -1), flat_energy)
-    ones = torch.ones_like(flat_energy)
-    counts.scatter_add_(1, flat_bins.unsqueeze(0).expand(B, -1), ones)
-    return out / counts.clamp_min(1.0)
+    return out / counts.to(energy.dtype)
 
 
 @register_loss(name="spectral_radial_prior", domain="image")

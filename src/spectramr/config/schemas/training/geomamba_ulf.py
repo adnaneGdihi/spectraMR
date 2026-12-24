@@ -161,7 +161,8 @@ class UnwarpConfig(StrictSchema):
         if self.shift_mode == "readout" and self.pixel_bandwidth_hz is None:
             raise ValueError(
                 "pixel_bandwidth_hz is required when shift_mode='readout' and enable_b0 or "
-                "enable_maxwell is true."
+                "enable_maxwell is true. Read it from the scans' sidecars with "
+                "scripts/diagnostics/ulf_pixel_bandwidth.py; do not estimate it."
             )
         return self
 
@@ -202,28 +203,6 @@ class TopologyConfig(StrictSchema):
     )
 
 
-class UncertaintyConfig(StrictSchema):
-    """Per-contrast uncertainty-weighted loss parameters (Kendall & Gal 2018)."""
-
-    enabled: bool = Field(
-        default=False,
-        description=(
-            "Replace the foreground-masked L1 with per-contrast log-sigma "
-            "uncertainty weighting. P2 milestone (single multi-contrast model "
-            "vs per-contrast specialists)."
-        ),
-    )
-    init_log_sigma: float = Field(
-        default=0.0,
-        description="Initial value of every learnable log-sigma slot (sigma = exp(init)).",
-    )
-    eps: float = Field(
-        default=1.0e-6,
-        gt=0.0,
-        description="Numerical floor on the precision factor 1 / (2 * sigma^2).",
-    )
-
-
 class GeoMambaULFTrainingConfigSchema(StrictSchema):
     """GeoMamba-ULF paradigm-specific training parameters.
 
@@ -240,7 +219,6 @@ class GeoMambaULFTrainingConfigSchema(StrictSchema):
         )
     )
     topology: TopologyConfig = Field(default_factory=TopologyConfig)
-    uncertainty: UncertaintyConfig = Field(default_factory=UncertaintyConfig)
 
 
 __all__ = [
@@ -248,6 +226,5 @@ __all__ = [
     "GeoMambaULFTrainingConfigSchema",
     "MetricSFCConfig",
     "TopologyConfig",
-    "UncertaintyConfig",
     "UnwarpConfig",
 ]

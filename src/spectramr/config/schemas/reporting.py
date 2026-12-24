@@ -141,21 +141,18 @@ class ReportingSettings(BaseModel):
     html_report: bool = Field(
         default=True,
         description=(
-            "Assemble a self-contained QC HTML report "
-            "(<out_subdir>/qc_report.html) bundling the figures, group IQM "
-            "distributions, per-subject reportlets and tables. Interactive group "
-            "plots when plotly is installed; static-PNG fallback otherwise."
+            "Write the run's hub page (<run>/report/hub/): summary, test results, "
+            "diagnostics, curves, validation images and every figure, linked in place "
+            "and readable offline. Needs plotly."
         ),
     )
     interactive: bool = Field(
         default=True,
         description=(
-            "Emit the interactive plotly layer in the HTML report (hoverable "
-            "group IQMs, a 2-D per-subject viewer, a 3-D volume viewer when "
-            "volumes are recorded, interactive learning curves / metric "
-            "distributions / Bland-Altman). plotly.js is inlined once so the "
-            "report stays self-contained and works offline; when plotly is "
-            "absent every section falls back to the embedded static PNG."
+            "Add the per-case plotly views to the run's hub page when the run "
+            "recorded cases or per-call metrics: group IQMs, a 2-D per-subject "
+            "viewer, a 3-D volume viewer when volumes are recorded, the per-case "
+            "metric distribution and Bland-Altman agreement."
         ),
     )
     record_volumes: bool = Field(

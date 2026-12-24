@@ -4,13 +4,8 @@ Adds the ``operator_id`` paradigm: Lie-algebraic effective-generator
 identification of the composite degradation operator via differentiable
 simulation-based inference.
 
-Two objects are exported:
-
-* :class:`OperatorIDConfig` — the nested ``training.operator_id`` block
-  (also referenced by :class:`spectramr.config.schemas.training.base.TrainingStrategyConfigSchema`).
-* :class:`TrainingConfigOperatorID` — the paradigm-specific full training
-  config, registered in the ``create_training_config`` dispatch table on
-  ``training_mode == "operator_id"``.
+:class:`OperatorIDConfig` is the nested ``training.operator_id`` block, mounted on
+:class:`spectramr.config.schemas.training.base.TrainingStrategyConfigSchema`.
 
 The addition is purely additive: every existing schema is unchanged and
 the new block defaults to ``None`` on the shared training schema, so all
@@ -21,9 +16,9 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from .base import BaseTrainingConfigSchema
+from ..renames import reject_renamed_keys
 
 # Mirrors SUPPORTED_BCH_ORDERS in
 # spectramr.infrastructure.physics.magnus_exponential — kept in sync with the
@@ -40,6 +35,10 @@ class OperatorIDConfig(BaseModel):
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid", protected_namespaces=())
+
+    _reject_renamed = model_validator(mode="before")(
+        classmethod(reject_renamed_keys("training.operator_id"))  # type: ignore[arg-type]
+    )
 
     mode_dictionary: tuple[str, ...] = Field(
         default=(
@@ -76,11 +75,6 @@ class OperatorIDConfig(BaseModel):
         default=1.0,
         ge=0.0,
         description="Weight λ on the unpaired pushforward-MMD term.",
-    )
-    soft_truncation_tau: float = Field(
-        default=50.0,
-        gt=0.0,
-        description="τ for the Gibbs soft-projection surrogate (sharpness of the k-space cutoff).",
     )
     contrast_field_conditioning: bool = Field(
         default=True,
@@ -125,19 +119,4 @@ class OperatorIDConfig(BaseModel):
         return v
 
 
-class TrainingConfigOperatorID(BaseTrainingConfigSchema):
-    """Operator-identification (BCH) training configuration."""
-
-    operator_id: OperatorIDConfig = Field(
-        default_factory=OperatorIDConfig,
-        description="Operator-identification specific configuration.",
-    )
-
-    model_config = ConfigDict(
-        protected_namespaces=(),
-        extra="ignore",
-        frozen=True,
-    )
-
-
-__all__ = ["SUPPORTED_BCH_ORDERS", "OperatorIDConfig", "TrainingConfigOperatorID"]
+__all__ = ["SUPPORTED_BCH_ORDERS", "OperatorIDConfig"]

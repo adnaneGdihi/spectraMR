@@ -51,13 +51,12 @@ class TestDataConsistencyAblation:
             },
             "data": {
                 "dataset_type": "synthetic",
-                "batch_size": 2,
-                "num_workers": 0,
-                "image_size": [64, 64],
+                "loader": {"batch_size": 2, "num_workers": 0},
+                "sampling": {"patch_size": [64, 64, 1]},
             },
             "optimization": {
-                "learning_rate": 1e-4,
-                "use_amp": False,
+                "optimizer": {"learning_rate": 1e-4},
+                "precision": {"enabled": False},
             },
             "training": {
                 "strategy_class": "spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy",
@@ -78,7 +77,7 @@ class TestDataConsistencyAblation:
             "metrics": {},
             "early_stopping": {},
             "ema": {},
-            "validation": {"compute_image_metrics": False},
+            "validation": {"scoring": {"enable_image_metrics": False}},
             "checkpoint": {},
         }
 
@@ -162,8 +161,8 @@ class TestLossFunctionAblation:
                 "in_channels": 2,
                 "out_channels": 2,
             },
-            "data": {"dataset_type": "synthetic", "batch_size": 2},
-            "optimization": {"learning_rate": 1e-4},
+            "data": {"dataset_type": "synthetic", "loader": {"batch_size": 2}},
+            "optimization": {"optimizer": {"learning_rate": 1e-4}},
             "training": {
                 "epochs": 1,
                 "strategy_class": "spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy"
@@ -174,7 +173,7 @@ class TestLossFunctionAblation:
             "metrics": {},
             "early_stopping": {},
             "ema": {},
-            "validation": {"compute_image_metrics": False},
+            "validation": {"scoring": {"enable_image_metrics": False}},
             "checkpoint": {},
         }
 
@@ -244,8 +243,8 @@ class TestLossFunctionAblation:
                 "in_channels": 2,
                 "out_channels": 2,
             },
-            "data": {"dataset_type": "synthetic", "batch_size": 2},
-            "optimization": {"learning_rate": 1e-4},
+            "data": {"dataset_type": "synthetic", "loader": {"batch_size": 2}},
+            "optimization": {"optimizer": {"learning_rate": 1e-4}},
             "training": {
                 "epochs": 1,
                 "strategy_class": "spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy"
@@ -256,7 +255,7 @@ class TestLossFunctionAblation:
             "metrics": {},
             "early_stopping": {},
             "ema": {},
-            "validation": {"compute_image_metrics": False},
+            "validation": {"scoring": {"enable_image_metrics": False}},
             "checkpoint": {},
         }
 
@@ -299,8 +298,8 @@ class TestAttentionMechanismAblation:
             },
             "run": {"seed": 42},
             "model": {"in_channels": 2, "out_channels": 2, "base_channels": 16},
-            "data": {"dataset_type": "synthetic", "batch_size": 2},
-            "optimization": {"learning_rate": 1e-4},
+            "data": {"dataset_type": "synthetic", "loader": {"batch_size": 2}},
+            "optimization": {"optimizer": {"learning_rate": 1e-4}},
             "training": {
                 "epochs": 1,
                 "strategy_class": "spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy"
@@ -312,7 +311,7 @@ class TestAttentionMechanismAblation:
             "metrics": {},
             "early_stopping": {},
             "ema": {},
-            "validation": {"compute_image_metrics": False},
+            "validation": {"scoring": {"enable_image_metrics": False}},
             "checkpoint": {},
         }
 
@@ -356,8 +355,8 @@ class TestAttentionMechanismAblation:
                         "use_attention": True,
                     },
                 },
-                "data": {"dataset_type": "synthetic", "batch_size": 2},
-                "optimization": {"learning_rate": 1e-4},
+                "data": {"dataset_type": "synthetic", "loader": {"batch_size": 2}},
+                "optimization": {"optimizer": {"learning_rate": 1e-4}},
                 "training": {
                     "epochs": 1,
                     "strategy_class": "spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy"
@@ -369,7 +368,7 @@ class TestAttentionMechanismAblation:
                 "metrics": {},
                 "early_stopping": {},
                 "ema": {},
-                "validation": {"compute_image_metrics": False},
+                "validation": {"scoring": {"enable_image_metrics": False}},
                 "checkpoint": {},
             }
 
@@ -388,7 +387,7 @@ class TestPhysicsConstraintsAblation:
     def test_ablation_kspace_loss(self, tmp_path):
         """Test k-space loss weight ablation.
 
-        Ablation: lambda_kspace = [0.0, 0.1, 0.5, 1.0]
+        Ablation: lambda_spectral_kspace = [0.0, 0.1, 0.5, 1.0]
         Expected: k-space loss enforces frequency domain accuracy
         """
         kspace_weights = [0.0, 0.1, 0.5, 1.0]
@@ -402,8 +401,8 @@ class TestPhysicsConstraintsAblation:
                 "in_channels": 2,
                 "out_channels": 2,
             },
-            "data": {"dataset_type": "synthetic", "batch_size": 2},
-            "optimization": {"learning_rate": 1e-4},
+            "data": {"dataset_type": "synthetic", "loader": {"batch_size": 2}},
+            "optimization": {"optimizer": {"learning_rate": 1e-4}},
             "training": {
                 "epochs": 1,
                 "strategy_class": "spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy"
@@ -414,7 +413,7 @@ class TestPhysicsConstraintsAblation:
             "metrics": {},
             "early_stopping": {},
             "ema": {},
-            "validation": {"compute_image_metrics": False},
+            "validation": {"scoring": {"enable_image_metrics": False}},
             "checkpoint": {},
         }
 
@@ -426,7 +425,7 @@ class TestPhysicsConstraintsAblation:
             if "reconstruction" not in config["losses"]:
                 config["losses"]["reconstruction"] = {}
             config["losses"]["reconstruction"]["lambda_l1"] = 0.5
-            config["losses"]["reconstruction"]["lambda_kspace"] = kspace_weight
+            config["losses"]["reconstruction"]["lambda_spectral_kspace"] = kspace_weight
 
             config_path = tmp_path / f"config_kspace_{kspace_weight:.1f}.yaml"
             with open(config_path, "w") as f:
@@ -434,7 +433,7 @@ class TestPhysicsConstraintsAblation:
 
             settings = TrainingSettings.from_yaml(str(config_path))
 
-            # Expected: lambda_kspace=0.1 optimal (balance image + frequency)
+            # Expected: lambda_spectral_kspace=0.1 optimal (balance image + frequency)
 
         def test_ablation_hermitian_symmetry(self, tmp_path):
             """Test Hermitian symmetry enforcement in k-space.
@@ -460,8 +459,8 @@ class TestPhysicsConstraintsAblation:
                         "in_channels": 2,
                         "out_channels": 2,
                     },
-                    "data": {"dataset_type": "synthetic", "batch_size": 2},
-                    "optimization": {"learning_rate": 1e-4},
+                    "data": {"dataset_type": "synthetic", "loader": {"batch_size": 2}},
+                    "optimization": {"optimizer": {"learning_rate": 1e-4}},
                     "training": {
                         "epochs": 1,
                         "strategy_class": "spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy"
@@ -476,7 +475,7 @@ class TestPhysicsConstraintsAblation:
                     "metrics": {},
                     "early_stopping": {},
                     "ema": {},
-                    "validation": {"compute_image_metrics": False},
+                    "validation": {"scoring": {"enable_image_metrics": False}},
                     "checkpoint": {},
                 }
 
@@ -514,11 +513,11 @@ class TestNormalizationAblation:
                 },
                 "data": {
                     "dataset_type": "synthetic",
-                    "batch_size": 2,
-                    "normalize_kspace": True,
+                    "loader": {"batch_size": 2},
+                    "processing": {"enable_kspace_normalization": True},
                     "normalization_percentile": percentile,  # Custom field
                 },
-                "optimization": {"learning_rate": 1e-4},
+                "optimization": {"optimizer": {"learning_rate": 1e-4}},
                 "training": {
                     "epochs": 1,
                     "strategy_class": "spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy"
@@ -530,7 +529,7 @@ class TestNormalizationAblation:
                 "metrics": {},
                 "early_stopping": {},
                 "ema": {},
-                "validation": {"compute_image_metrics": False},
+                "validation": {"scoring": {"enable_image_metrics": False}},
                 "checkpoint": {},
             }
 
@@ -562,10 +561,10 @@ class TestNormalizationAblation:
                 },
                 "data": {
                     "dataset_type": "synthetic",
-                    "batch_size": 2,
+                    "loader": {"batch_size": 2},
                     "normalization_strategy": strategy,  # Custom field
                 },
-                "optimization": {"learning_rate": 1e-4},
+                "optimization": {"optimizer": {"learning_rate": 1e-4}},
                 "training": {
                     "epochs": 1,
                     "strategy_class": "spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy"
@@ -577,7 +576,7 @@ class TestNormalizationAblation:
                 "metrics": {},
                 "early_stopping": {},
                 "ema": {},
-                "validation": {"compute_image_metrics": False},
+                "validation": {"scoring": {"enable_image_metrics": False}},
                 "checkpoint": {},
             }
 
@@ -612,13 +611,13 @@ class TestDiffusionTimestepsAblation:
                     "in_channels": 2,
                     "out_channels": 2,
                 },
-                "data": {"dataset_type": "synthetic", "batch_size": 2},
-                "optimization": {"learning_rate": 1e-4},
+                "data": {"dataset_type": "synthetic", "loader": {"batch_size": 2}},
+                "optimization": {"optimizer": {"learning_rate": 1e-4}},
                 "training": {
                     "epochs": 1,
                     "strategy_class": "spectramr.infrastructure.training.strategies.diffusion.DiffusionTrainingStrategy",
                     "diffusion": {
-                        "num_timesteps": num_t,
+                        "timesteps": num_t,
                         "cold_diffusion": True,
                     },
                 },
@@ -629,7 +628,7 @@ class TestDiffusionTimestepsAblation:
                 "metrics": {},
                 "early_stopping": {},
                 "ema": {},
-                "validation": {"compute_image_metrics": False},
+                "validation": {"scoring": {"enable_image_metrics": False}},
                 "checkpoint": {},
             }
 
@@ -638,7 +637,7 @@ class TestDiffusionTimestepsAblation:
                 yaml.dump(config, f)
 
             settings = TrainingSettings.from_yaml(str(config_path))
-            assert settings.training.diffusion.num_timesteps == num_t
+            assert settings.training.diffusion.timesteps == num_t
 
     def test_ablation_beta_schedule(self, tmp_path):
         """Test different noise schedules for diffusion.
@@ -661,13 +660,13 @@ class TestDiffusionTimestepsAblation:
                     "in_channels": 2,
                     "out_channels": 2,
                 },
-                "data": {"dataset_type": "synthetic", "batch_size": 2},
-                "optimization": {"learning_rate": 1e-4},
+                "data": {"dataset_type": "synthetic", "loader": {"batch_size": 2}},
+                "optimization": {"optimizer": {"learning_rate": 1e-4}},
                 "training": {
                     "epochs": 1,
                     "strategy_class": "spectramr.infrastructure.training.strategies.diffusion.DiffusionTrainingStrategy",
                     "diffusion": {
-                        "num_timesteps": 100,
+                        "timesteps": 100,
                         "beta_schedule": schedule,
                         "cold_diffusion": True,
                     },
@@ -679,7 +678,7 @@ class TestDiffusionTimestepsAblation:
                 "metrics": {},
                 "early_stopping": {},
                 "ema": {},
-                "validation": {"compute_image_metrics": False},
+                "validation": {"scoring": {"enable_image_metrics": False}},
                 "checkpoint": {},
             }
 
@@ -718,8 +717,8 @@ class TestModelArchitectureAblation:
                         "depth": depth,
                     },
                 },
-                "data": {"dataset_type": "synthetic", "batch_size": 2},
-                "optimization": {"learning_rate": 1e-4},
+                "data": {"dataset_type": "synthetic", "loader": {"batch_size": 2}},
+                "optimization": {"optimizer": {"learning_rate": 1e-4}},
                 "training": {
                     "epochs": 1,
                     "strategy_class": "spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy"
@@ -731,7 +730,7 @@ class TestModelArchitectureAblation:
                 "metrics": {},
                 "early_stopping": {},
                 "ema": {},
-                "validation": {"compute_image_metrics": False},
+                "validation": {"scoring": {"enable_image_metrics": False}},
                 "checkpoint": {},
             }
 
@@ -764,8 +763,8 @@ class TestModelArchitectureAblation:
                     "out_channels": 2,
                     "base_channels": width,
                 },
-                "data": {"dataset_type": "synthetic", "batch_size": 2},
-                "optimization": {"learning_rate": 1e-4},
+                "data": {"dataset_type": "synthetic", "loader": {"batch_size": 2}},
+                "optimization": {"optimizer": {"learning_rate": 1e-4}},
                 "training": {
                     "epochs": 1,
                     "strategy_class": "spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy"
@@ -777,7 +776,7 @@ class TestModelArchitectureAblation:
                 "metrics": {},
                 "early_stopping": {},
                 "ema": {},
-                "validation": {"compute_image_metrics": False},
+                "validation": {"scoring": {"enable_image_metrics": False}},
                 "checkpoint": {},
             }
 

@@ -9,6 +9,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from spectramr.models.initialization import kan_layer
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
 
@@ -76,7 +77,6 @@ class _AttentionGate(nn.Module):
         return skip * att
 
 
-@register_model(name="attention_unet", training_mode="reconstruction", spatial_dims=(2,))
 class AttentionUNet(nn.Module, IGenerator):
     """U-Net with additive attention gates on each skip connection."""
 
@@ -120,7 +120,7 @@ class AttentionCrossModality(nn.Module, IGenerator):
     """Dual-stream U-Net fusing modalities via cross-attention at the bottleneck."""
 
     def __init__(
-        self, in_channels: int = 2, out_channels: int = 2, base_features: int = 32, **kwargs
+        self, in_channels: int = 2, out_channels: int = 2, base_features: int = 32
     ):
         super().__init__()
         bf = base_features
@@ -186,7 +186,7 @@ class LinformerGenerator(nn.Module, IGenerator):
     """MRI reconstruction using Linformer (linear self-attention)."""
 
     def __init__(
-        self, in_channels: int = 2, out_channels: int = 2, dim: int = 128, depth: int = 4, **kwargs
+        self, in_channels: int = 2, out_channels: int = 2, dim: int = 128, depth: int = 4
     ):
         super().__init__()
         self.patch_embed = nn.Conv2d(in_channels, dim, 4, stride=4)
@@ -231,7 +231,6 @@ class PerceiverGenerator(nn.Module, IGenerator):
         dim: int = 128,
         num_latents: int = 64,
         depth: int = 4,
-        **kwargs,
     ):
         super().__init__()
         self.input_proj = nn.Conv2d(in_channels, dim, 1)
@@ -268,7 +267,7 @@ class PerceiverGenerator(nn.Module, IGenerator):
 class HierarchicalSoftmaxAttention(nn.Module, IGenerator):
     """Multi-scale attention: applies self-attention at multiple spatial scales."""
 
-    def __init__(self, in_channels: int = 2, out_channels: int = 2, dim: int = 64, **kwargs):
+    def __init__(self, in_channels: int = 2, out_channels: int = 2, dim: int = 64):
         super().__init__()
         self.proj_in = nn.Conv2d(in_channels, dim, 3, padding=1)
         self.scale_attns = nn.ModuleList(
@@ -312,7 +311,6 @@ class HierarchicalWindowTransformer(nn.Module, IGenerator):
         out_channels: int = 2,
         dim: int = 64,
         depths: list[int] | None = None,
-        **kwargs,
     ):
         super().__init__()
         depths = depths or [2, 2, 2]
@@ -349,7 +347,6 @@ class HierarchicalWindowTransformer(nn.Module, IGenerator):
 # ---------------------------------------------------------------------------
 
 
-@register_model(name="stable_vit", training_mode="reconstruction")
 class StableViT(nn.Module, IGenerator):
     """ViT with post-LayerNorm and sigma-reparameterized attention for training stability."""
 
@@ -396,7 +393,7 @@ class VisionTransformerSSL(nn.Module, IGenerator):
     """ViT encoder with projection head for self-supervised contrastive pretraining."""
 
     def __init__(
-        self, in_channels: int = 2, out_channels: int = 2, dim: int = 128, depth: int = 6, **kwargs
+        self, in_channels: int = 2, out_channels: int = 2, dim: int = 128, depth: int = 6
     ):
         super().__init__()
         self.patch_embed = nn.Conv2d(in_channels, dim, 4, stride=4)
@@ -423,6 +420,7 @@ class VisionTransformerSSL(nn.Module, IGenerator):
 # ---------------------------------------------------------------------------
 
 
+@kan_layer
 class _KANLayer(nn.Module):
     """B-spline approximation to a KAN layer."""
 
@@ -436,7 +434,7 @@ class _KANLayer(nn.Module):
         return self.linear(x) + self.spline(self.activation(x))
 
 
-@register_model(name="vit_kan", training_mode="reconstruction", spatial_dims=(2,))
+@register_model(name="vit_with_kan", training_mode="reconstruction", spatial_dims=(2,))
 class ViTKANGenerator(nn.Module, IGenerator):
     """Vision Transformer with Kolmogorov-Arnold Network MLP blocks."""
 

@@ -163,3 +163,24 @@ def test_data_range_unresolved_is_a_declared_reason():
     assert err.metric == "psnr"
     assert err.reason is reason
     assert "not applicable" in str(err)
+
+
+class TestNotApplicableSample:
+    def test_is_a_nan_float_that_keeps_its_reason(self) -> None:
+        import copy
+        import pickle
+
+        from spectramr.core.metrics.outcome import NotApplicableSample
+
+        sample = NotApplicableSample(NotApplicableReason.NO_ANATOMY_UNDER_COIL_MAPS)
+        assert isinstance(sample, float) and math.isnan(sample)
+        assert sample.reason == "no_anatomy_under_the_coil_maps"
+        for clone in (copy.copy(sample), pickle.loads(pickle.dumps(sample))):
+            assert isinstance(clone, NotApplicableSample)
+            assert clone.reason == sample.reason
+
+    def test_arithmetic_returns_a_plain_nan(self) -> None:
+        from spectramr.core.metrics.outcome import NotApplicableSample
+
+        out = NotApplicableSample("r") + 1.0
+        assert math.isnan(out) and not isinstance(out, NotApplicableSample)

@@ -26,8 +26,10 @@ from typing import Any
 import pytest
 import yaml
 
+from tests.utils.corpus import tracked_yamls
+
 _COHORT = Path(__file__).resolve().parents[3] / "experiments" / "inprogress" / "n2n"
-_ARMS = sorted(_COHORT.glob("*.yaml")) if _COHORT.is_dir() else []
+_ARMS = tracked_yamls(_COHORT, recursive=False)
 
 
 def _arm_id(path: Path) -> str:
@@ -617,7 +619,7 @@ def test_the_l1_predicate_rejects_a_planted_default(planted: dict) -> None:
 
 # --- the theta sweep: arm G at four other split angles -------------------------
 
-_SWEEP = sorted(_COHORT.glob("n2n_g_theta*_nullspace_r2r_m4raw.yaml"))
+_SWEEP = tracked_yamls(_COHORT, "n2n_g_theta*_nullspace_r2r_m4raw.yaml", recursive=False)
 
 #: A sweep point differs from G in the angle, in its own identity fields, and in
 #: naming G (not A) as the arm it is read against.
@@ -672,6 +674,8 @@ _REP_BV_METRICS = (
     "reference_noise_corrected_mse",
     "nex_equivalent",
     "bias_squared",
+    "rep_cross_error",
+    "rep_heldout_error",
 )
 
 
@@ -825,8 +829,8 @@ def _n2n_error(cfg: dict) -> str | None:
     training, data = cfg.get("training") or {}, cfg.get("data") or {}
     if not str(training.get("strategy_class", "")).endswith("n2n_strategy.NoiseToNoiseStrategy"):
         return f"strategy_class={training.get('strategy_class')!r} is not NoiseToNoiseStrategy"
-    if training.get("training_mode") != "n2n":
-        return f"training_mode={training.get('training_mode')!r}, not 'n2n'"
+    if "training_mode" in training:
+        return "training_mode is retired; the strategy class declares the paradigm"
     expected = _PAIRING_FOR.get(data.get("target_mode"))
     if data.get("n2n_pairing") != expected:
         return f"n2n_pairing={data.get('n2n_pairing')!r} but target_mode wants {expected!r}"
@@ -847,11 +851,11 @@ def test_arm_trains_through_the_noise2noise_strategy(arm: Path) -> None:
             strategy_class="spectramr.infrastructure.training.strategies.reconstruction."
             "ReconstructionTrainingStrategy"
         ),
-        lambda c: c["training"].pop("training_mode"),
+        lambda c: c["training"].update(training_mode="n2n"),
         lambda c: c["data"].update(n2n_pairing="random_pair"),
         lambda c: c["data"].pop("n2n_pairing"),
     ],
-    ids=["reconstruction-strategy", "no-training-mode", "wrong-pairing", "no-pairing"],
+    ids=["reconstruction-strategy", "retired-training-mode", "wrong-pairing", "no-pairing"],
 )
 def test_the_noise2noise_predicate_rejects_planted_violations(mutate) -> None:
     cfg = yaml.safe_load(_ARM_A.read_text()) or {}
@@ -862,15 +866,8 @@ def test_the_noise2noise_predicate_rejects_planted_violations(mutate) -> None:
 
 _ARM_D_LAMBDA01 = _COHORT / "n2n_d_lambda01_coil_subspace_barrier_m4raw.yaml"
 
-#: The identity keys an arm owns, plus the one knob the lambda arm varies.
-_D_LAMBDA_EXPECTED_DIFFS = {
-    "metadata.name",
-    "metadata.description",
-    "training.output_dir",
-    "reporting.method_name",
-    "logging.identity.experiment",
-    "logging.sinks.dir",
-}
+#: The identity keys an arm owns; the varied barrier weight is filtered by its path below.
+_D_LAMBDA_EXPECTED_DIFFS = _IDENTITY_DIFFS
 
 
 @pytest.mark.skipif(not _ARM_D_LAMBDA01.exists(), reason="lambda arm not present")
@@ -950,13 +947,15 @@ def test_registration_predicate_rejects_planted_violation(data: dict, expected: 
 
 # ---------------------------------------------------------------------------
 # The slice-chunked tree. The released M4Raw files chunk k-space one column across
-# every slice, so a one-slice read decodes the volume: on sabine (2026-10-21) the
+# every slice, so a one-slice read decodes the volume: on the cluster (2026-10-21) the
 # read was 41% of arm B's training phase. The loader reads the manifest's
-# ``data_root``, so the root and all three manifests must name the new tree.
+# ``data_root``, so the root and the one v1 ``_nex3`` manifest must name the new tree;
+# that file holds every split side, so a second manifest beside it is refused.
 # ---------------------------------------------------------------------------
 
 _SLICECHUNKED_ROOT = "databases/m4raw/data_slicechunked"
-_SLICECHUNKED_KEYS = ("index_path", "validation_index_path", "test_index_path")
+_NEX3_MANIFEST = "data/manifests/m4raw_data_slicechunked_nex3.json"
+_SIDE_KEYS = ("validation_index_path", "test_index_path")
 
 
 def _slicechunked_error(cfg: dict[str, Any]) -> str | None:
@@ -964,9 +963,11 @@ def _slicechunked_error(cfg: dict[str, Any]) -> str | None:
     source = (cfg.get("data") or {}).get("source") or {}
     if source.get("root") != _SLICECHUNKED_ROOT:
         return f"data.source.root is {source.get('root')!r}, not {_SLICECHUNKED_ROOT!r}"
-    for key in _SLICECHUNKED_KEYS:
-        if not str(source.get(key, "")).endswith("_nex3_slicechunked.json"):
-            return f"data.source.{key} is {source.get(key)!r}, not a *_nex3_slicechunked.json manifest"
+    if source.get("index_path") != _NEX3_MANIFEST:
+        return f"data.source.index_path is {source.get('index_path')!r}, not {_NEX3_MANIFEST!r}"
+    for key in _SIDE_KEYS:
+        if source.get(key):
+            return f"data.source.{key} is declared beside the hint-split {_NEX3_MANIFEST!r}"
     return None
 
 
@@ -985,14 +986,13 @@ def test_arm_reads_the_slice_chunked_tree(arm: Path) -> None:
         (
             {
                 "root": _SLICECHUNKED_ROOT,
-                "index_path": "a_nex3_slicechunked.json",
-                "validation_index_path": "b_nex3_slicechunked.json",
+                "index_path": _NEX3_MANIFEST,
                 "test_index_path": "c_nex3.json",
             },
             "test_index_path",
         ),
     ],
-    ids=["released-root", "released-manifest", "one-manifest-left"],
+    ids=["released-root", "released-manifest", "side-manifest-left"],
 )
 def test_slicechunked_predicate_rejects_planted_violation(source: dict, expected: str) -> None:
     error = _slicechunked_error({"data": {"source": source}})

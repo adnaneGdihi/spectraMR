@@ -1,0 +1,2 @@
+# P1 (RULING.md 8.1): a data transform imports no dataset or builder.
+# Existing debt, to shrink only (non-negotiable 20). Read by tests/architecture/test_data_sublayers.py.

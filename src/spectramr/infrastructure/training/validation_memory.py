@@ -11,6 +11,8 @@ from collections.abc import Callable
 
 import torch
 
+from spectramr.core.device_backend import memory_backend
+
 _MIB = 1024**2
 
 
@@ -25,17 +27,16 @@ class ValidationMemoryTrace:
         every: int = 25,
     ) -> None:
         self.device = torch.device(device) if device is not None else None
-        self.enabled = (
-            self.device is not None and self.device.type == "cuda" and torch.cuda.is_available()
-        )
+        self._backend = memory_backend(self.device) if self.device is not None else None
+        self.enabled = self._backend is not None
         self._emit = emit
         self._every = max(1, int(every))
         self.peak_mib = 0.0
 
     def _read(self) -> tuple[float, float]:
         return (
-            torch.cuda.memory_allocated(self.device) / _MIB,
-            torch.cuda.max_memory_allocated(self.device) / _MIB,
+            self._backend.memory_allocated(self.device) / _MIB,
+            self._backend.max_memory_allocated(self.device) / _MIB,
         )
 
     def start(self) -> None:

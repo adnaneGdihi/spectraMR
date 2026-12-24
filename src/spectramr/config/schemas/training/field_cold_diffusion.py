@@ -14,6 +14,7 @@ from typing import Literal
 
 from pydantic import Field, model_validator
 
+from spectramr.config.schemas.renames import reject_renamed_keys
 from spectramr.config.schemas.strictness import StrictSchema
 
 _LOWPASS_KNOBS = ("max_cutoff", "min_cutoff")
@@ -22,6 +23,10 @@ _GAUSSIAN_KNOBS = ("noise_sigma_min", "noise_sigma_max")
 
 class FieldColdDiffusionConfig(StrictSchema):
     """Field-degradation cold-diffusion knobs (B-2.4)."""
+
+    _reject_renamed = model_validator(mode="before")(
+        classmethod(reject_renamed_keys("training.field_cold_diffusion"))  # type: ignore[arg-type]
+    )
 
     degradation: Literal["field_lowpass", "gaussian"] = Field(
         default="field_lowpass",
@@ -72,14 +77,6 @@ class FieldColdDiffusionConfig(StrictSchema):
             "sampler (degradation='gaussian' only; required there)."
         ),
     )
-    sampler_seed: int = Field(
-        default=0,
-        description=(
-            "Seed of the start-noise draw, re-seeded on every validation call so "
-            "passes stay comparable (degradation='gaussian' only)."
-        ),
-    )
-
     @model_validator(mode="after")
     def _knobs_match_degradation(self) -> FieldColdDiffusionConfig:
         """Each degradation reads its own schedule; a knob of the other one is unread."""
@@ -92,8 +89,6 @@ class FieldColdDiffusionConfig(StrictSchema):
             unread = [k for k in _LOWPASS_KNOBS if k in self.model_fields_set]
         else:
             unread = [k for k in _GAUSSIAN_KNOBS if getattr(self, k) is not None]
-            if "sampler_seed" in self.model_fields_set:
-                unread.append("sampler_seed")
         if unread:
             raise ValueError(
                 f"{unread} are not read under degradation={self.degradation!r}; remove them."

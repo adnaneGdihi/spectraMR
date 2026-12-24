@@ -12,7 +12,7 @@ from torch import nn
 
 from spectramr.config.schemas.enums import TrainingModeTypes
 
-from .base_inference_strategy import BaseInferenceStrategy
+from .base_inference_strategy import BaseInferenceStrategy, remap_signed_per_sample
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +28,8 @@ class MAEInferenceStrategy(BaseInferenceStrategy):
         model: nn.Module,
         device: torch.device,
         config: dict[str, Any] | None = None,
+        *,
+        output_domain: str | None = None,
     ):
         """Initialize MAE inference strategy.
 
@@ -36,7 +38,7 @@ class MAEInferenceStrategy(BaseInferenceStrategy):
             device: Device to run inference on
             config: Configuration dictionary
         """
-        super().__init__(model, device, config)
+        super().__init__(model, device, config, output_domain=output_domain)
 
         self.mae_config = self.config.get("mae", {})
         self.mask_ratio = self.mae_config.get("mask_ratio", 0.75)
@@ -159,9 +161,8 @@ class MAEInferenceStrategy(BaseInferenceStrategy):
         # if the model included that.
         # Here we just clamp to [0, 1] assuming standard normalization.
 
-        # If min < 0, map to [0, 1]
-        if output.min() < 0:
-            output = (output + 1.0) / 2.0
+        # A sample with min < 0 is mapped to [0, 1], decided per sample.
+        output = remap_signed_per_sample(output)
 
         output = torch.clamp(output, 0.0, 1.0)
 

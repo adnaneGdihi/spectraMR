@@ -10,11 +10,13 @@ so the one-knob ablation (``model_kwargs.use_koopman_semigroup``) lives there.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
 import torch.nn.functional as F
 
+from spectramr.core.module_utils import unwrap_model
 from spectramr.infrastructure.physics.koopman_operator import koopman_numerical_abscissa
 
 from .reconstruction import ReconstructionTrainingStrategy
@@ -44,12 +46,14 @@ def compute_koopman_field_loss(
     y = batch["target"]
     b_s = batch["field_strength"].reshape(-1).float()
     b_t = batch["field_strength_target"].reshape(-1).float()
-    pred = model(x, field_strength=b_s, field_strength_target=b_t)
+    # One encoder pass serves both images: the translation, and the dtau=0 reconstruction.
+    pred, recon = model(
+        x, field_strength=b_s, field_strength_target=b_t, extra_fields=[(b_s, b_s)]
+    )
     loss_l1 = F.l1_loss(pred, y)
     # dtau=0 -> exp(0*A)=I -> decode(encode(x_s)). A consistency regulariser that pushes phi,psi
     # toward APPROXIMATE invertibility (zero recon loss structurally penalises a lossy bottleneck:
     # a non-injective phi cannot have a deterministic psi reconstruct every x), not a hard guarantee.
-    recon = model(x, field_strength=b_s, field_strength_target=b_s)
     loss_recon = F.l1_loss(recon, x)
     total = lambda_l1 * loss_l1 + lambda_recon * loss_recon
     out = {
@@ -61,9 +65,9 @@ def compute_koopman_field_loss(
         "prediction": pred,
         "target_image": y,
     }
-    gen_a = getattr(model, "generator", None)
-    if lambda_stability > 0.0 and gen_a is not None:
-        loss_stability = torch.relu(koopman_numerical_abscissa(gen_a))
+    inner = unwrap_model(model)  # a DDP wrapper hides the matrix
+    if lambda_stability > 0.0 and inner.use_koopman_semigroup:
+        loss_stability = torch.relu(koopman_numerical_abscissa(inner.generator))
         out["loss_stability"] = loss_stability
         out["loss_total"] = out["loss_total"] + lambda_stability * loss_stability
     return out
@@ -72,15 +76,21 @@ def compute_koopman_field_loss(
 class KoopmanFieldStrategy(ReconstructionTrainingStrategy):
     """Train the continuous Koopman cross-field propagator (B-3.10)."""
 
+    reads_raw_batch_target = True
+
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities, paradigm="koopman_field", workflows=None
+    )
+
     #: Loss ownership (mrixfields review 2026-09-03): folds the builder's other declared entries (calls the fold or the parent path).
     inline_losses: ClassVar[frozenset[str] | None] = frozenset({"l1"})
     folds_image_losses: ClassVar[bool | None] = True
 
     def _setup_strategy_specific_components(self) -> None:
-        self._verify_strategy_config(expected_modes=("koopman_field", "reconstruction"))
+        self._verify_strategy_config()
         if getattr(self, "logging_service", None):
             self._log_config_features(self.logging_service)
-            gen = getattr(self.env, "generator", None)
+            gen = unwrap_model(getattr(self.env, "generator", None))
             abscissa = gen.spectral_abscissa() if hasattr(gen, "spectral_abscissa") else None
             self.logging_service.log_info(
                 f"[B-3.10] koopman semigroup={getattr(gen, 'use_koopman_semigroup', '?')}, "
@@ -117,7 +127,7 @@ class KoopmanFieldStrategy(ReconstructionTrainingStrategy):
         out = compute_koopman_field_loss(
             self.env.generator,
             batch,
-            lambda_l1=getattr(self, "_kf_lambda_l1", 1.0),
+            lambda_l1=self._live_loss_weight("l1"),
             lambda_recon=getattr(self, "_kf_lambda_recon", 0.5),
             lambda_stability=getattr(self, "_kf_lambda_stability", 0.0),
         )
@@ -169,7 +179,8 @@ class KoopmanFieldStrategy(ReconstructionTrainingStrategy):
         """
         out: dict[str, float] = {}
         gen = self.env.generator
-        abscissa = gen.spectral_abscissa() if hasattr(gen, "spectral_abscissa") else None
+        inner = unwrap_model(gen)
+        abscissa = inner.spectral_abscissa() if hasattr(inner, "spectral_abscissa") else None
         if abscissa is not None:
             out["val_koopman_spectral_abscissa"] = float(abscissa)
         x = batch_context.get("input", input_batch)
@@ -182,8 +193,12 @@ class KoopmanFieldStrategy(ReconstructionTrainingStrategy):
 
             with torch.no_grad():
                 # field sensitivity: two in-distribution field pairs, fixed input.
-                o1 = gen(x, field_strength=_full(0.1), field_strength_target=_full(7.0))
-                o2 = gen(x, field_strength=_full(1.5), field_strength_target=_full(3.0))
+                o1, o2 = gen(
+                    x,
+                    field_strength=_full(0.1),
+                    field_strength_target=_full(7.0),
+                    extra_fields=[(_full(1.5), _full(3.0))],
+                )
                 # input sensitivity: same field, a different image (horizontal flip).
                 oi = gen(
                     torch.flip(x, dims=[-1]),

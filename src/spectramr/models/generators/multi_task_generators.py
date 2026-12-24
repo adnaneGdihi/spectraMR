@@ -10,20 +10,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from spectramr.models.blocks.conv_bn import ConvInstanceNormGELU
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
-
-
-class _ConvBN(nn.Module):
-    def __init__(self, in_ch: int, out_ch: int):
-        super().__init__()
-        self.block = nn.Sequential(
-            nn.Conv2d(in_ch, out_ch, 3, padding=1), nn.InstanceNorm2d(out_ch), nn.GELU()
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.block(x)
-
 
 # ---------------------------------------------------------------------------
 # 1. Multi-Task Shared — shared encoder with multiple task-specific heads
@@ -39,29 +28,28 @@ class MultiTaskSharedGenerator(nn.Module, IGenerator):
         in_channels: int = 2,
         out_channels: int = 2,
         base_features: int = 32,
-        n_classes: int = 4,
-        **kwargs,
+        num_classes: int = 4,
     ):
         super().__init__()
         bf = base_features
         self.encoder = nn.Sequential(
-            _ConvBN(in_channels, bf),
+            ConvInstanceNormGELU(in_channels, bf),
             nn.MaxPool2d(2),
-            _ConvBN(bf, bf * 2),
+            ConvInstanceNormGELU(bf, bf * 2),
             nn.MaxPool2d(2),
-            _ConvBN(bf * 2, bf * 4),
+            ConvInstanceNormGELU(bf * 2, bf * 4),
         )
         self.recon_decoder = nn.Sequential(
             nn.ConvTranspose2d(bf * 4, bf * 2, 2, stride=2),
-            _ConvBN(bf * 2, bf),
+            ConvInstanceNormGELU(bf * 2, bf),
             nn.ConvTranspose2d(bf, bf, 2, stride=2),
             nn.Conv2d(bf, out_channels, 1),
         )
         self.seg_decoder = nn.Sequential(
             nn.ConvTranspose2d(bf * 4, bf * 2, 2, stride=2),
-            _ConvBN(bf * 2, bf),
+            ConvInstanceNormGELU(bf * 2, bf),
             nn.ConvTranspose2d(bf, bf, 2, stride=2),
-            nn.Conv2d(bf, n_classes, 1),
+            nn.Conv2d(bf, num_classes, 1),
         )
 
     def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
@@ -84,30 +72,29 @@ class JointReconSegGenerator(nn.Module, IGenerator):
         in_channels: int = 2,
         out_channels: int = 2,
         base_features: int = 32,
-        n_classes: int = 4,
-        **kwargs,
+        num_classes: int = 4,
     ):
         super().__init__()
         bf = base_features
         self.enc = nn.Sequential(
-            _ConvBN(in_channels, bf),
+            ConvInstanceNormGELU(in_channels, bf),
             nn.MaxPool2d(2),
-            _ConvBN(bf, bf * 2),
+            ConvInstanceNormGELU(bf, bf * 2),
             nn.MaxPool2d(2),
-            _ConvBN(bf * 2, bf * 4),
+            ConvInstanceNormGELU(bf * 2, bf * 4),
         )
         self.cross_attn = nn.MultiheadAttention(bf * 4, num_heads=4, batch_first=True)
         self.recon_head = nn.Sequential(
             nn.ConvTranspose2d(bf * 4, bf * 2, 2, stride=2),
-            _ConvBN(bf * 2, bf),
+            ConvInstanceNormGELU(bf * 2, bf),
             nn.ConvTranspose2d(bf, bf, 2, stride=2),
             nn.Conv2d(bf, out_channels, 1),
         )
         self.seg_head = nn.Sequential(
             nn.ConvTranspose2d(bf * 4, bf * 2, 2, stride=2),
-            _ConvBN(bf * 2, bf),
+            ConvInstanceNormGELU(bf * 2, bf),
             nn.ConvTranspose2d(bf, bf, 2, stride=2),
-            nn.Conv2d(bf, n_classes, 1),
+            nn.Conv2d(bf, num_classes, 1),
         )
 
     def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
@@ -131,17 +118,15 @@ class JointReconSegGenerator(nn.Module, IGenerator):
 class KnowledgeDistillationGenerator(nn.Module, IGenerator):
     """Lightweight student network for teacher-student distillation."""
 
-    def __init__(
-        self, in_channels: int = 2, out_channels: int = 2, base_features: int = 16, **kwargs
-    ):
+    def __init__(self, in_channels: int = 2, out_channels: int = 2, base_features: int = 16):
         super().__init__()
         bf = base_features  # intentionally small
         self.net = nn.Sequential(
-            _ConvBN(in_channels, bf),
+            ConvInstanceNormGELU(in_channels, bf),
             nn.MaxPool2d(2),
-            _ConvBN(bf, bf * 2),
+            ConvInstanceNormGELU(bf, bf * 2),
             nn.MaxPool2d(2),
-            _ConvBN(bf * 2, bf * 4),
+            ConvInstanceNormGELU(bf * 2, bf * 4),
             nn.ConvTranspose2d(bf * 4, bf * 2, 2, stride=2),
             nn.GELU(),
             nn.ConvTranspose2d(bf * 2, bf, 2, stride=2),
@@ -162,18 +147,16 @@ class KnowledgeDistillationGenerator(nn.Module, IGenerator):
 class LotteryTicketNetwork(nn.Module, IGenerator):
     """Dense network with magnitude pruning support (lottery ticket hypothesis)."""
 
-    def __init__(
-        self, in_channels: int = 2, out_channels: int = 2, base_features: int = 64, **kwargs
-    ):
+    def __init__(self, in_channels: int = 2, out_channels: int = 2, base_features: int = 64):
         super().__init__()
         bf = base_features
         self.net = nn.Sequential(
-            _ConvBN(in_channels, bf),
-            _ConvBN(bf, bf * 2),
+            ConvInstanceNormGELU(in_channels, bf),
+            ConvInstanceNormGELU(bf, bf * 2),
             nn.MaxPool2d(2),
-            _ConvBN(bf * 2, bf * 4),
+            ConvInstanceNormGELU(bf * 2, bf * 4),
             nn.ConvTranspose2d(bf * 4, bf * 2, 2, stride=2),
-            _ConvBN(bf * 2, bf),
+            ConvInstanceNormGELU(bf * 2, bf),
             nn.Conv2d(bf, out_channels, 1),
         )
         # Store original init for rewinding
@@ -195,18 +178,16 @@ class LotteryTicketNetwork(nn.Module, IGenerator):
 class LotteryTicketUNet(nn.Module, IGenerator):
     """U-Net with structured pruning masks for the lottery ticket hypothesis."""
 
-    def __init__(
-        self, in_channels: int = 2, out_channels: int = 2, base_features: int = 32, **kwargs
-    ):
+    def __init__(self, in_channels: int = 2, out_channels: int = 2, base_features: int = 32):
         super().__init__()
         bf = base_features
-        self.enc1 = _ConvBN(in_channels, bf)
-        self.enc2 = nn.Sequential(nn.MaxPool2d(2), _ConvBN(bf, bf * 2))
-        self.bottleneck = nn.Sequential(nn.MaxPool2d(2), _ConvBN(bf * 2, bf * 4))
+        self.enc1 = ConvInstanceNormGELU(in_channels, bf)
+        self.enc2 = nn.Sequential(nn.MaxPool2d(2), ConvInstanceNormGELU(bf, bf * 2))
+        self.bottleneck = nn.Sequential(nn.MaxPool2d(2), ConvInstanceNormGELU(bf * 2, bf * 4))
         self.up2 = nn.ConvTranspose2d(bf * 4, bf * 2, 2, stride=2)
-        self.dec2 = _ConvBN(bf * 4, bf * 2)
+        self.dec2 = ConvInstanceNormGELU(bf * 4, bf * 2)
         self.up1 = nn.ConvTranspose2d(bf * 2, bf, 2, stride=2)
-        self.dec1 = _ConvBN(bf * 2, bf)
+        self.dec1 = ConvInstanceNormGELU(bf * 2, bf)
         self.head = nn.Conv2d(bf, out_channels, 1)
         # Learnable pruning masks
         self.masks = nn.ParameterDict(
@@ -234,9 +215,7 @@ class LotteryTicketUNet(nn.Module, IGenerator):
 class MAMLMetaLearning(nn.Module, IGenerator):
     """MAML-compatible generator with parameter-free forward for inner-loop updates."""
 
-    def __init__(
-        self, in_channels: int = 2, out_channels: int = 2, base_features: int = 32, **kwargs
-    ):
+    def __init__(self, in_channels: int = 2, out_channels: int = 2, base_features: int = 32):
         super().__init__()
         bf = base_features
         self.layers = nn.Sequential(
@@ -265,9 +244,7 @@ class MAMLMetaLearning(nn.Module, IGenerator):
 class HypernetworkUNet(nn.Module, IGenerator):
     """A hypernetwork generates per-sample weights for a small target U-Net."""
 
-    def __init__(
-        self, in_channels: int = 2, out_channels: int = 2, base_features: int = 16, **kwargs
-    ):
+    def __init__(self, in_channels: int = 2, out_channels: int = 2, base_features: int = 16):
         super().__init__()
         bf = base_features
         target_params = bf * bf * 9 + bf  # rough param budget for target conv
@@ -279,7 +256,9 @@ class HypernetworkUNet(nn.Module, IGenerator):
             nn.Linear(128, target_params),
         )
         self.target_net = nn.Sequential(
-            _ConvBN(in_channels, bf), _ConvBN(bf, bf), nn.Conv2d(bf, out_channels, 1)
+            ConvInstanceNormGELU(in_channels, bf),
+            ConvInstanceNormGELU(bf, bf),
+            nn.Conv2d(bf, out_channels, 1),
         )
 
     def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:

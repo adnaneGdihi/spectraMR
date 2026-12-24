@@ -27,6 +27,8 @@ from typing import Any
 import torch
 from torch import Tensor, nn
 
+from spectramr.core.rank_select import topk
+
 
 class LearnableSamplingMask(nn.Module):
     r"""Per-line learnable sampling logits with a soft, budget-tied mask (A-7.1).
@@ -56,10 +58,9 @@ class LearnableSamplingMask(nn.Module):
 
     def hard_mask(self) -> Tensor:
         """Binary mask of the top-``budget`` lines (the deployed pattern)."""
-        idx = torch.topk(self.logits.detach(), self.budget).indices
-        m = torch.zeros(self.n_lines, device=self.logits.device)
-        m[idx] = 1.0
-        return m
+        idx = topk(self.logits.detach(), self.budget)[1]
+        # scatter_ fills on the device; ``m[idx] = 1.0`` copies the scalar from the host.
+        return torch.zeros(self.n_lines, device=self.logits.device).scatter_(0, idx, 1.0)
 
     def straight_through_mask(self) -> Tensor:
         """Top-``budget`` binary mask in the forward, soft-mask gradient in the backward.

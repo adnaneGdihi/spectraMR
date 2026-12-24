@@ -32,6 +32,8 @@ from spectramr.infrastructure.training.strategies.diffusion import (
     DiffusionTrainingStrategy,
 )
 
+from ._diffusion_source import sources
+
 
 def test_setup_hook_is_a_noop_before_diffusion_parameters_exist():
     """The base's premature hook call must not raise.
@@ -68,13 +70,9 @@ def test_init_initialises_diffusion_before_calling_the_setup_hook():
     call into a silent no-op and the reverse schedule is never bound — which is
     the val_psnr≈6 collapse the binder exists to prevent. Pin the order.
     """
-    tree = ast.parse(Path(inspect.getfile(DiffusionTrainingStrategy)).read_text())
-    cls = next(
-        n
-        for n in ast.walk(tree)
-        if isinstance(n, ast.ClassDef) and n.name == "DiffusionTrainingStrategy"
-    )
-    init = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "__init__")
+    # ``__init__`` delegates to the package's ``initialise`` stage, which holds the order.
+    tree = ast.parse(sources("initialise"))
+    init = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "initialise")
     calls = [
         n.func.attr
         for n in ast.walk(init)

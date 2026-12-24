@@ -64,7 +64,7 @@ class FieldPhysicsEmbeddedScoreUNet(nn.Module):
         in_channels: int = 1,
         out_channels: int = 1,
         width: int = 64,
-        time_dim: int = 64,
+        time_embedding_dim: int = 64,
         enable_physics: bool = True,
     ) -> None:
         super().__init__()
@@ -76,13 +76,13 @@ class FieldPhysicsEmbeddedScoreUNet(nn.Module):
         self.enable_physics = bool(enable_physics)
         self.physics_embed = PhysicsFieldEmbedding(enable_physics=self.enable_physics)
         self.time_embed = nn.Sequential(
-            SinusoidalPositionEmbedding(time_dim),
-            nn.Linear(time_dim, time_dim),
+            SinusoidalPositionEmbedding(time_embedding_dim),
+            nn.Linear(time_embedding_dim, time_embedding_dim),
             nn.SiLU(),
         )
         self.body_in = _conv_block(in_channels, width)
         # FiLM conditions on (log10 b0 scalar, [timestep emb ; physics T1-dispersion features]).
-        self._seq_dim = time_dim + (PhysicsFieldEmbedding.embed_dim - 1)
+        self._seq_dim = time_embedding_dim + (PhysicsFieldEmbedding.embed_dim - 1)
         self.film = FieldFiLMBlock(num_channels=width, sequence_dim=self._seq_dim)
         # Learned NULL-field FiLM for classifier-free guidance (identity init).
         self.null_gamma = nn.Parameter(torch.ones(width))

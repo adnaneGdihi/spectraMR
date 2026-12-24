@@ -26,8 +26,15 @@ from tests.utils.corpus import tracked_yamls  # noqa: E402
 #: Blocks whose difference between an ablation and its baseline is a confound
 #: unless the ablation says it is the knob (``metadata.tags.ablated_component``).
 _CONFOUND_BLOCKS = (("data", "augmentation"), ("early_stopping",), ("optimization",))
-#: Blocks in which a real ablation shows its knob.
-_SUBSTANTIVE_BLOCKS = ("losses", "model", "training", "physics", "data")
+#: Blocks in which a real ablation shows its knob. The undersampling mask is the
+#: measurement itself, so a mask ablation's knob lives there.
+_SUBSTANTIVE_BLOCKS = ("losses", "model", "training", "physics", "data", "undersampling")
+#: The training seed: the knob of a seed replicate.
+_SEED = ("run", "seed")
+#: The checkpoint selector. An arm may select on another metric than its baseline
+#: only when ``metadata.tags.selector_differs`` says why; nothing else is excused.
+_SELECTOR = ("early_stopping", "metric")
+_SELECTOR_TAG = "selector_differs"
 
 
 def _get(d: dict, path: tuple[str, ...]):
@@ -60,7 +67,19 @@ def ablation_defects(ablation: dict, baseline: dict, names: set[str]) -> list[st
     out: list[str] = []
     if json.dumps(a, sort_keys=True, default=str) == json.dumps(b, sort_keys=True, default=str):
         return ["identical to its baseline outside metadata: the same experiment twice"]
-    knob = str(((ablation.get("metadata") or {}).get("tags") or {}).get("ablated_component") or "")
+    tags = (ablation.get("metadata") or {}).get("tags") or {}
+    knob = str(tags.get("ablated_component") or "")
+    if _SELECTOR_TAG in tags:
+        reason = tags[_SELECTOR_TAG]
+        if not isinstance(reason, str) or not reason.strip():
+            out.append(f"metadata.tags.{_SELECTOR_TAG} must be a written reason")
+        elif _get(a, _SELECTOR) == _get(b, _SELECTOR):
+            out.append(
+                f"metadata.tags.{_SELECTOR_TAG} is stale: the arm selects on the "
+                f"baseline's metric ({_get(a, _SELECTOR)!r})"
+            )
+        else:
+            a, b = _without_selector(a), _without_selector(b)
     # ``data`` is substantive AND holds the augmentation confound, so the confound
     # sub-blocks are stripped from the substantive view: an ablation that differs
     # from its baseline in augmentation alone is the same experiment, not a knob --
@@ -68,9 +87,12 @@ def ablation_defects(ablation: dict, baseline: dict, names: set[str]) -> list[st
     sa, sb = _substantive_view(a), _substantive_view(b)
     substantive = [blk for blk in _SUBSTANTIVE_BLOCKS if sa[blk] != sb[blk]]
     named = [p for p in _CONFOUND_BLOCKS if p[-1] in knob and _get(a, p) != _get(b, p)]
-    if not substantive and not named:
+    # A seed replicate's one knob is the training seed, which lives in no substantive block.
+    reseeded = _get(a, _SEED) != _get(b, _SEED)
+    if not substantive and not named and not reseeded:
         out.append(
-            "differs from its baseline in no substantive block (losses/model/training/physics/data) "
+            "differs from its baseline in no substantive block "
+            "(losses/model/training/physics/data/undersampling) "
             "and in no block its ablated_component names"
         )
     for path in _CONFOUND_BLOCKS:
@@ -80,6 +102,14 @@ def ablation_defects(ablation: dict, baseline: dict, names: set[str]) -> list[st
                 f"is {knob!r}"
             )
     return out
+
+
+def _without_selector(doc: dict) -> dict:
+    """The document with the checkpoint-selection metric removed, and nothing else."""
+    block = doc.get(_SELECTOR[0])
+    if not isinstance(block, dict):
+        return doc
+    return {**doc, _SELECTOR[0]: {k: v for k, v in block.items() if k != _SELECTOR[1]}}
 
 
 def _substantive_view(doc: dict) -> dict:
@@ -241,3 +271,75 @@ def test_names_do_not_count_as_a_difference() -> None:
     b = _arm([{"name": "l1", "weight": 10.0}])
     b["training"]["output_dir"] = "results/base_y"
     assert ablation_defects(a, b, {_PLANTED, "abl_x", "base_y"})[0].startswith("identical")
+
+
+def test_an_undersampling_ablation_is_one_knob() -> None:
+    """Only the mask differs: relaunch_c0's mask_random against C0."""
+    a = _arm([{"name": "l1", "weight": 10.0}])
+    a["undersampling"] = {"acceleration_type": "random", "allow_non_acquirable_mask": True}
+    b = _arm([{"name": "l1", "weight": 10.0}])
+    b["undersampling"] = {"acceleration_type": "density_nested", "mask_direction": "vertical"}
+    assert ablation_defects(a, b, {_PLANTED}) == []
+
+
+def test_a_seed_replicate_is_one_knob() -> None:
+    """Only run.seed differs: the replicate measures the seed-to-seed spread."""
+    a = _arm([{"name": "l1", "weight": 10.0}])
+    a["run"] = {"seed": 43}
+    b = _arm([{"name": "l1", "weight": 10.0}])
+    b["run"] = {"seed": 42}
+    assert ablation_defects(a, b, {_PLANTED}) == []
+
+
+def test_planted_seed_replicate_with_a_confound_is_named() -> None:
+    """Planted violation: a new seed does not excuse a second difference."""
+    a = _arm([{"name": "l1", "weight": 10.0}], es={"enabled": True, "patience": 5})
+    a["run"] = {"seed": 43}
+    b = _arm([{"name": "l1", "weight": 10.0}])
+    b["run"] = {"seed": 42}
+    assert any(d.startswith("early_stopping differs") for d in ablation_defects(a, b, {_PLANTED}))
+
+
+def _selector_pair(declared: object = None, base_metric: str = "val_hfen", patience: int = 14):
+    a = _arm([{"name": "l1", "weight": 10.0}], es={"enabled": True, "metric": "val_guarded_hfen"})
+    b = _arm(
+        [{"name": "l1", "weight": 10.0}, {"name": "cubical_ph_w2", "weight": 1.0}],
+        es={"enabled": True, "metric": base_metric},
+    )
+    a["early_stopping"]["patience"] = 14
+    b["early_stopping"]["patience"] = patience
+    if declared is not None:
+        a["metadata"]["tags"][_SELECTOR_TAG] = declared
+    return a, b
+
+
+def test_a_declared_selector_difference_is_accepted() -> None:
+    a, b = _selector_pair(declared="trips the 32x guard")
+    assert ablation_defects(a, b, {_PLANTED}) == []
+
+
+def test_planted_undeclared_selector_difference_is_named() -> None:
+    """Planted violation: the selection metric differs and the arm does not say so."""
+    a, b = _selector_pair()
+    assert any(d.startswith("early_stopping differs") for d in ablation_defects(a, b, {_PLANTED}))
+
+
+def test_planted_declared_selector_does_not_excuse_a_second_difference() -> None:
+    """Planted violation: the declaration covers the metric, not the patience."""
+    a, b = _selector_pair(declared="trips the 32x guard", patience=5)
+    assert any(d.startswith("early_stopping differs") for d in ablation_defects(a, b, {_PLANTED}))
+
+
+def test_planted_stale_selector_declaration_is_named() -> None:
+    """Planted violation: the arm declares a difference it no longer has."""
+    a, b = _selector_pair(declared="trips the 32x guard", base_metric="val_guarded_hfen")
+    assert any("is stale" in d for d in ablation_defects(a, b, {_PLANTED}))
+
+
+@pytest.mark.parametrize("reason", ["", "   ", True])
+def test_planted_selector_declaration_without_a_reason_is_named(reason: object) -> None:
+    """Planted violation: the declaration must carry its reason, not a flag."""
+    a, b = _selector_pair(declared=reason)
+    defects = ablation_defects(a, b, {_PLANTED})
+    assert any("must be a written reason" in d for d in defects)
+    assert any(d.startswith("early_stopping differs") for d in defects)

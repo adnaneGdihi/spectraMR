@@ -17,7 +17,7 @@ reverse-diffusion step of a three-rung validation cascade.
 Why memoising is safe
 ---------------------
 On the fixed-seed branch a mask is a **pure function** of
-``(seed, pattern, shape, acceleration_factor, enforce_nested, timestep)``:
+``(resolved accelerator kwargs, seed, pattern, shape, enforce_nested, timestep)``:
 
 * every RNG site in ``infrastructure/physics/sampling.py`` builds a *fresh*
   local ``torch.Generator`` seeded from ``self.seed`` plus a fixed offset, so no
@@ -43,10 +43,16 @@ table built during its window can never be mistaken for a fixed-seed one.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import json
+from collections.abc import Callable, Mapping
 from typing import Any
 
 import torch
+
+
+def freeze_accelerator_kwargs(kwargs: Mapping[str, Any]) -> str:
+    """Canonical, hashable text of an accelerator's resolved kwargs (order-free)."""
+    return json.dumps(dict(kwargs), sort_keys=True, default=repr)
 
 
 class MaskTableCache:
@@ -64,28 +70,28 @@ class MaskTableCache:
     def build_key(
         acceleration_type: str,
         image_shape: tuple[int, int],
-        acceleration_factor: int,
         device: torch.device,
         accelerator: Any,
+        *,
+        resolved_kwargs: str,
+        num_timesteps: int,
     ) -> tuple[Any, ...]:
         """Key covering every input that changes mask content.
 
-        The seed is read off the **inner** accelerator, not the
-        ``ColdDiffusionAccelerator`` wrapper: the wrapper exposes ``seed`` as a
-        read-only property while the concrete accelerator it wraps carries the
-        settable one, so reading the wrapper would key every table on the same
-        vacuous value and serve a stale cascade after a seed change.
+        ``resolved_kwargs`` is :func:`freeze_accelerator_kwargs` of the kwargs the
+        accelerator was BUILT with (ladder, ``density_power``, centre fractions,
+        schedule, seed), so two accelerators of one resolved type that differ in
+        any of them never share a table. It is frozen once per accelerator, not
+        per call, because this key is built on every fast-path mask request.
 
-        ``acceleration_type`` is the RESOLVED name, not the spelling the caller
-        wrote. 31 accepted pattern names collapse onto 19 canonical types, 9 of
-        which have more than one spelling (``random`` / ``cartesian_random`` /
-        ``random_cartesian``), and ``KSpaceMaskGenerator._get_accelerator``
-        already caches one accelerator instance per resolved type -- so two
-        spellings share an accelerator and therefore produce identical masks.
-        Keying on the raw spelling built and held a second, bit-identical table
-        for the same cascade. Merging them is safe for exactly that reason and
-        for no weaker one: if accelerators were per-spelling, two spellings could
-        carry divergent kwargs and one table would serve the wrong mask.
+        ``seed`` and ``enforce_nested`` are also read live: the dynamic-mask path
+        mutates both on the built accelerator. The seed is read off the **inner**
+        accelerator, since the ``ColdDiffusionAccelerator`` wrapper exposes a
+        read-only ``seed`` that would key every table on the same vacuous value.
+
+        ``acceleration_type`` is the RESOLVED name: spellings of one type share
+        one accelerator (``KSpaceMaskGenerator._get_accelerator``) and therefore
+        one table.
         """
         inner = getattr(accelerator, "accelerator", None)
         holder = accelerator if inner is None else inner
@@ -93,8 +99,9 @@ class MaskTableCache:
             str(acceleration_type),
             int(image_shape[0]),
             int(image_shape[1]),
-            int(acceleration_factor),
             str(device),
+            int(num_timesteps),
+            resolved_kwargs,
             getattr(holder, "seed", None),
             bool(getattr(accelerator, "enforce_nested", False)),
         )
@@ -110,7 +117,7 @@ class MaskTableCache:
         ``build_one`` is the caller's existing single-timestep resolver; it is
         invoked exactly ``num_timesteps`` times per key and never again. Masks
         are stacked verbatim, so dtype, device and the rank-3 ``(1, H, W)``
-        per-timestep contract are inherited rather than re-declared.
+        per-timestep contract are inherited rather than declared again.
         """
         table = self._tables.get(key)
         if table is None:

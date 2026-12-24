@@ -14,14 +14,6 @@ class SirenLayer(nn.Module):
         is_first: bool = False,
         omega_0: float = 30.0,
     ):
-        """__init__.
-
-        Args:
-            in_features (int): Description.
-            out_features (int): Description.
-            is_first (bool): Description.
-            omega_0 (float): Description.
-        """
         super().__init__()
         self.omega_0 = omega_0
         self.is_first = is_first
@@ -37,25 +29,6 @@ class SirenLayer(nn.Module):
                 self.linear.weight.uniform_(-bound, bound)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for SirenLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return torch.sin(self.omega_0 * self.linear(x))
 
 
@@ -74,16 +47,6 @@ class SIREN(nn.Module):
         first_omega_0: float = 30.0,
         hidden_omega_0: float = 1.0,
     ):
-        """__init__.
-
-        Args:
-            in_features (int): Description.
-            hidden_features (int): Description.
-            hidden_layers (int): Description.
-            out_features (int): Description.
-            first_omega_0 (float): Description.
-            hidden_omega_0 (float): Description.
-        """
         super().__init__()
 
         self.net = []
@@ -114,20 +77,7 @@ class SIREN(nn.Module):
         Args:
             coords: Densely or sparsely sampled coordinates [..., 2] or [..., 3]
         Returns:
-            Mapped values: [..., out_features]
-
-        forward method for SIREN.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            coords (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Mapped values: [..., out_features]"""
         # Ensure coordinates are floats and require gradients if PINN loss is active
         # The caller handles .requires_grad_(True)
         out = self.net(coords)

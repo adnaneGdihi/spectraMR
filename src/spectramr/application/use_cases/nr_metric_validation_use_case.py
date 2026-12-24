@@ -126,7 +126,8 @@ def build_physics_operator_library(
     through unchanged. This path sweeps one global Halton count (``--severities``), so
     an axis that sets ``n_steps`` raises. The cross-family aggregate stays unbanded here.
     """
-    from spectramr.infrastructure.physics.degradations import apply_degradation, list_degradations
+    from spectramr.infrastructure.physics.degradations import list_degradations
+    from spectramr.infrastructure.physics.degradations.registry import apply_degradation
     from spectramr.infrastructure.physics.severity_local import resolve_axes
 
     known = set(list_degradations())
@@ -147,7 +148,7 @@ def build_physics_operator_library(
 
     def _make(name: str):
         loc = local[name]
-        kwargs = loc.degrader_kwargs()
+        kwargs: dict[str, Any] = loc.degrader_kwargs()
 
         def _op(clean: torch.Tensor, theta: float, generator: torch.Generator) -> torch.Tensor:
             seed = int(generator.initial_seed()) & 0xFFFFFFFF
@@ -155,7 +156,7 @@ def build_physics_operator_library(
             squeeze_to = x.dim()
             while x.dim() < 4:
                 x = x.unsqueeze(0)
-            out = apply_degradation(name, x, float(loc.native_theta(theta)), seed=seed, **kwargs)
+            out = apply_degradation(name, x, float(loc.native_theta(theta)), seed, **kwargs)
             while out.dim() > squeeze_to:
                 out = out.squeeze(0)
             # twin may return complex; the magnitude sweep keeps the input dtype.

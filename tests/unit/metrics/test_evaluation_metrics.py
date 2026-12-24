@@ -457,6 +457,11 @@ class TestPearsonCorrelation:
 # ---------------------------------------------------------------------------
 
 
+def _cimg(b: int, c: int, seed: int = 0) -> torch.Tensor:
+    """Complex image: the metric is requires_complex and refuses a real magnitude."""
+    return torch.complex(_img(b, c, seed=seed), _img(b, c, seed=seed + 100))
+
+
 class TestKSpaceError:
     @pytest.fixture
     def kse(self):
@@ -464,21 +469,21 @@ class TestKSpaceError:
         return KSpaceError()
 
     def test_canary_finite(self, kse):
-        x = _img(1, 1)
-        y = _img(1, 1, seed=1)
+        x = _cimg(1, 1)
+        y = _cimg(1, 1, seed=1)
         assert _is_finite_scalar(kse.compute_metric(x, y))
 
     @pytest.mark.parametrize("b", [1, 2])
     def test_batch_sizes(self, kse, b):
-        assert _is_finite_scalar(kse.compute_metric(_img(b, 1), _img(b, 1, seed=30)))
+        assert _is_finite_scalar(kse.compute_metric(_cimg(b, 1), _cimg(b, 1, seed=30)))
 
     def test_edge_identical_zero(self, kse):
-        x = _img(1, 1)
+        x = _cimg(1, 1)
         result = kse.compute_metric(x, x)
         assert result.item() == pytest.approx(0.0, abs=1e-6)
 
     def test_edge_all_zero(self, kse):
-        z = torch.zeros(1, 1, 16, 16)
+        z = torch.zeros(1, 1, 16, 16, dtype=torch.complex64)
         assert math.isfinite(kse.compute_metric(z, z).item())
 
 

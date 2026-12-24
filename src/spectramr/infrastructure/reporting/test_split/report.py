@@ -1,14 +1,12 @@
-"""``test/report.html``: the held-out test pass as one page.
+"""The held-out test pass's summary tables and distribution figure.
 
-Summary tables (overall, per contrast, per acquisition situation), one distribution panel per
-metric, and the gallery of every rendered slice with its own metrics. Everything is read from
-the files the test pass wrote, so the page can be rebuilt from a downloaded run.
+Summary tables (overall, per contrast, per acquisition situation) and one distribution panel
+per metric, read from the files the test pass wrote. The run's hub page shows them together
+with every rendered slice; this module writes no HTML.
 """
 
 from __future__ import annotations
 
-import html
-import json
 import math
 from pathlib import Path
 
@@ -20,20 +18,12 @@ import numpy as np
 import pandas as pd
 
 from spectramr.infrastructure.reporting.style import save_plot
-from spectramr.infrastructure.reporting.test_split.slice_writer import (
-    ERROR_WINDOW_FRACTION,
-)
 from spectramr.infrastructure.reporting.test_split.summary import (
     situation_columns,
     write_summary,
 )
 
-REPORT_HTML = "report.html"
 DISTRIBUTIONS_PNG = "distributions.png"
-#: Gallery columns, when the run reports them.
-_GALLERY_METRICS = ("val_psnr", "val_ssim", "val_zf_psnr", "val_zf_ssim", "val_hfen")
-
-
 def _group_label(row: pd.Series, keys: list[str]) -> str:
     parts = []
     for key in keys:
@@ -73,68 +63,16 @@ def plot_distributions(long: pd.DataFrame, out_path: Path) -> Path | None:
     return saved
 
 
-def _summary_html(summary: pd.DataFrame) -> str:
-    from ..dashboard.shell import table_html
+def write_test_outputs(test_dir: Path) -> Path | None:
+    """Write the summary tables and the distribution figure under ``test_dir``.
 
-    return "\n".join(
-        f"<h3>{html.escape(str(grouping))}</h3>" + table_html(part.drop(columns="grouping"))
-        for grouping, part in summary.groupby("grouping", sort=False)
-    )
-
-
-def _gallery_html(table: pd.DataFrame) -> str:
-    if "image" not in table.columns or table["image"].isna().all():
-        return "<p>No slice was rendered for this arm.</p>"
-    order = [c for c in ("subject_id", "contrast", "slice_index") if c in table.columns]
-    if "slice_index" in order:
-        table = table.assign(_s=pd.to_numeric(table["slice_index"], errors="coerce"))
-        order = [c if c != "slice_index" else "_s" for c in order]
-    rows = []
-    for _, row in table.sort_values(order).iterrows():
-        if not isinstance(row.get("image"), str):
-            continue
-        ident = " / ".join(
-            str(row[c])
-            for c in ("subject_id", "contrast", "slice_index")
-            if c in row and pd.notna(row[c])
-        )
-        cells = " ".join(
-            f"{m.removeprefix('val_')}={row[m]:.4g}"
-            for m in _GALLERY_METRICS
-            if m in row and pd.notna(row[m])
-        )
-        rows.append(
-            f"<figure><img loading='lazy' src='{html.escape(row['image'])}' alt='{html.escape(ident)}'>"
-            f"<figcaption><span>{html.escape(ident)}</span><span>{html.escape(cells)}</span></figcaption></figure>"
-        )
-    return f"<div class='gallery'>{''.join(rows)}</div>"
-
-
-def write_test_report(test_dir: Path, summary_json: Path | None = None) -> Path | None:
-    """Write the tables, the distribution figure and ``report.html`` under ``test_dir``."""
+    Returns the figure, or None when the test pass scored nothing finite.
+    """
     test_dir = Path(test_dir)
-    table, long, summary = write_summary(test_dir)
+    table, long, _summary = write_summary(test_dir)
     if table.empty:
         return None
-    figure = plot_distributions(long, test_dir / DISTRIBUTIONS_PNG)
-    meta = json.loads(summary_json.read_text()) if summary_json and summary_json.is_file() else {}
-    from ..dashboard.shell import Section, figure_html, render_page
-
-    out = test_dir / REPORT_HTML
-    dist = figure_html(figure, out, caption="Metric distributions", wide=True) if figure else None
-    sections = [
-        Section("summary", "Summary", _summary_html(summary)),
-        Section("distributions", "Distributions",
-                f"<div class='gallery'>{dist}</div>" if dist else "<p class='empty'>No finite values.</p>"),
-        Section("slices", "Every slice", _gallery_html(table),
-                note="Panels: input, prediction, target and |prediction - target|, on the target's "
-                f"99.5th-percentile window; the error panel uses {ERROR_WINDOW_FRACTION:g} of it."),
-    ]
-    prov = {k.replace("_", " ").capitalize(): meta[k]
-            for k in ("manifest", "n_cases", "weights", "weights_iteration") if k in meta}
-    render_page(out, title="Held-out test split", sections=sections, provenance=prov,
-                crumbs=[(test_dir.parent.name, None), ("Test split", None)])
-    return out
+    return plot_distributions(long, test_dir / DISTRIBUTIONS_PNG)
 
 
-__all__ = ["DISTRIBUTIONS_PNG", "REPORT_HTML", "plot_distributions", "write_test_report"]
+__all__ = ["DISTRIBUTIONS_PNG", "plot_distributions", "write_test_outputs"]

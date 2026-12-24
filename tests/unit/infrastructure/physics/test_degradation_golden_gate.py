@@ -45,7 +45,7 @@ def test_hashes_match_fixture(current, fixture) -> None:
 def test_every_registry_key_is_covered(fixture) -> None:
     covered = {k.split("|")[0].split("+")[0] for k in fixture["cases"]}
     assert not gate.uncovered_axes(DEGRADATION_REGISTRY, covered)
-    assert {"simulator|default_nomotion_nob0_nob1", "tio_digital_twin_degradation"} <= set(
+    assert {"simulator|default_nomotion_nob0_nob1", "plane_digital_twin_degradation"} <= set(
         fixture["cases"]
     )
 
@@ -100,7 +100,7 @@ def test_fingerprint_mismatch_raises(current, fixture) -> None:
 def test_a_fixture_without_a_fingerprint_names_every_field() -> None:
     bad = gate.fingerprint_mismatches({"cases": {}})
     assert {b.split(":")[0] for b in bad} == set(gate.fingerprint())
-    assert "torchkbnufft_version" in gate.fingerprint()
+    assert "torchkbnufft_version" not in gate.fingerprint()
 
 
 def test_fixture_has_no_error_entries(fixture) -> None:
@@ -124,6 +124,53 @@ def test_planted_perturbation_flags_exactly_that_operator(monkeypatch, fixture) 
     assert diff["REMOVED"] == []
     changed = {k.split("|")[0] for k in diff["CHANGED"]}
     assert changed == {"gibbs"}
+
+
+_PLANE = "plane_digital_twin_degradation"
+
+
+def test_planted_perturbed_plane_golden_is_flagged(current, fixture) -> None:
+    _skip_if_foreign(fixture)
+    case = {**fixture["cases"][_PLANE], "sha256": "0" * 64}
+    planted = {**fixture, "cases": {**fixture["cases"], _PLANE: case}}
+    moved = set(gate.compare(current, planted)["CHANGED"])
+    assert moved - set(gate.compare(current, fixture)["CHANGED"]) == {_PLANE}
+
+
+@pytest.mark.parametrize(
+    ("sim_kwargs", "run_seed"),
+    [({"b1_strength": 0.31}, gate.PLANE_RUN_SEED), ({"enable_gibbs": True}, gate.PLANE_RUN_SEED),
+     (None, gate.PLANE_RUN_SEED + 1)],
+)  # fmt: skip
+def test_planted_plane_twin_change_moves_its_hash(current, sim_kwargs, run_seed) -> None:
+    moved = gate._digest(gate.plane_twin_output(sim_kwargs, run_seed=run_seed))
+    assert moved["sha256"] != current[_PLANE]["sha256"]
+    assert gate._digest(gate.plane_twin_output()) == current[_PLANE]
+
+
+def _retired_imports(source: str) -> list[str]:
+    import ast
+
+    tree = ast.parse(source)
+    names = [a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names]
+    names += [n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module]
+    doomed = ("transforms", "volumes", "patches", "datasets")
+    retired = ["torchio", *(f"spectramr.data.{p}" for p in doomed)]
+    return [m for m in names for r in retired if m == r or m.startswith(r + ".")]
+
+
+def test_the_gate_imports_no_retired_loader_package() -> None:
+    from pathlib import Path
+
+    assert _retired_imports(Path(gate.__file__).read_text()) == []
+
+
+@pytest.mark.parametrize(
+    "planted",
+    ["import torchio as tio", "def f():\n    from spectramr.data.transforms import tio_physics"],
+)
+def test_planted_retired_import_is_flagged(planted: str) -> None:
+    assert len(_retired_imports(planted)) == 1
 
 
 def _fixture_of(cases: dict) -> dict:

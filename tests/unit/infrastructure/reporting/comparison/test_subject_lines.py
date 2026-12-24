@@ -6,7 +6,7 @@ matplotlib.use("Agg")
 
 import pandas as pd
 
-from spectramr.infrastructure.reporting.catalog.examples_payloads import make_paired_subjects
+from spectramr.infrastructure.reporting.catalog.examples_payloads_runs import make_paired_subjects
 from spectramr.infrastructure.reporting.comparison.subject_lines import make, subject_differences
 
 ARMS = ["a", "b", "c"]

@@ -4,10 +4,11 @@ import sys
 import tempfile
 import time
 
-import nibabel as nib
 import numpy as np
 from pydicom.dataset import Dataset, FileDataset
 from pydicom.uid import ExplicitVRLittleEndian
+
+from tests.utils import nifti_fixture as nii
 
 # Add project root to sys.path
 sys.path.insert(0, os.getcwd())
@@ -49,8 +50,8 @@ def create_dummy_dicom_series(dir_path, num_slices=30):
 def create_dummy_nifti(file_path, shape=(320, 320, 30)):
     print(f"Creating dummy NIfTI file {file_path} with shape {shape}...")
     data = np.random.randn(*shape).astype(np.float32)
-    img = nib.Nifti1Image(data, np.eye(4))
-    nib.save(img, file_path)
+    img = nii.Nifti1Image(data, np.eye(4))
+    nii.save(img, file_path)
 
 
 def benchmark_dicom_strategy():

@@ -47,6 +47,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.unit.infrastructure.training.strategies._diffusion_source import package_files
+
 
 class TestSSOTCompliance:
     """Test that production code follows SSOT principle for config access."""
@@ -63,7 +65,7 @@ class TestSSOTCompliance:
     FIXED_FILES = [
         "src/spectramr/infrastructure/training/strategies/disentangled_strategy.py",
         "src/spectramr/infrastructure/training/strategies/mixins/metrics_mixin.py",
-        "src/spectramr/infrastructure/training/strategies/diffusion.py",
+        *package_files(),
     ]
 
     # Known remaining violations (to be fixed in Phase 2.5-2.7)

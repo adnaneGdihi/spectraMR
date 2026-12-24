@@ -27,14 +27,18 @@ from spectramr.infrastructure.physics.degradations import (  # noqa: E402
     degrade_variable_density_undersampling,
     list_degradations,
 )
-from spectramr.infrastructure.physics.digital_twin_simulator import (  # noqa: E402
+from spectramr.infrastructure.physics.digital_twin.fiducials import (  # noqa: E402
     CornerFiducialEmbedder,
-    DigitalTwinSimulator,
+)
+from spectramr.infrastructure.physics.digital_twin.fields import (  # noqa: E402
     simulate_b1_bias_field,
+)
+from spectramr.infrastructure.physics.digital_twin.kspace_phase import (  # noqa: E402
     simulate_chemical_shift,
     simulate_concomitant_phase,
-    simulate_magic_angle,
 )
+from spectramr.infrastructure.physics.digital_twin.magic_angle import simulate_magic_angle  # noqa: E402
+from spectramr.infrastructure.physics.digital_twin.simulator import DigitalTwinSimulator  # noqa: E402
 
 
 def _phantom(H: int = 32, W: int = 32, C: int = 1) -> torch.Tensor:
@@ -130,10 +134,11 @@ class TestWave2_AdditiveAPI:
         At 0.3 T: shift = 42.577e6 * 0.3 * 3.5e-6 / 100 ~ 0.45 px (sub-pixel).
         At 3.0 T: shift ~ 4.47 px (visible).
         """
-        from spectramr.infrastructure.physics.digital_twin_simulator import (
+        import math as _math
+
+        from spectramr.infrastructure.physics.digital_twin.kspace_phase import (
             simulate_chemical_shift as _simulate,
         )
-        import math as _math
 
         # Compute expected shifts directly via the formula and confirm
         # the 10x scaling, which is the M3 contract.
@@ -364,13 +369,13 @@ class TestWave5_ArchitecturalFlags:
         sim_default = DigitalTwinSimulator(
             im_size=(32, 32),
             enable_motion=False, enable_b0=False, enable_b1=False,
-            enable_chemical_shift=True, chemical_shift_pixels=2.0,
+            enable_chemical_shift=True, chemical_shift_hz=6250.0,
             snr_range=(100.0, 100.0),
         )
         sim_water = DigitalTwinSimulator(
             im_size=(32, 32),
             enable_motion=False, enable_b0=False, enable_b1=False,
-            enable_chemical_shift=True, chemical_shift_pixels=2.0,
+            enable_chemical_shift=True, chemical_shift_hz=6250.0,
             snr_range=(100.0, 100.0),
             marker_is_water_only=True,
         )

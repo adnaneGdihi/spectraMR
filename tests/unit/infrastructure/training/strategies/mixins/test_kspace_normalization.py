@@ -16,6 +16,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
+from spectramr.config.schemas.data import DataProcessingConfigSchema
 from spectramr.infrastructure.training.strategies.mixins.kspace import KspaceMixin
 
 
@@ -36,7 +37,7 @@ def test_mask_saturation_gate_reads_loop_state_not_frozen_env_step() -> None:
 
 
 class _RaisingNormalizer:
-    def normalize(self, x, *, scale=None, channel_dim=0):
+    def normalize(self, x, *, scale=None, channel_dim=0, reference):
         raise RuntimeError("boom")
 
 
@@ -52,7 +53,7 @@ class _OkNormalizer:
     def __init__(self):
         self.channel_dims: list[int] = []
 
-    def normalize(self, x, *, scale=None, channel_dim=0):
+    def normalize(self, x, *, scale=None, channel_dim=0, reference):
         self.channel_dims.append(channel_dim)
         s = torch.tensor(2.0) if scale is None else scale
         return x / s, s
@@ -62,6 +63,7 @@ def _obj(normalizer):
     o = types.SimpleNamespace()
     o.kspace_normalizer = normalizer
     o.logging_service = MagicMock()
+    o.adapter_chains = {}
     return o
 
 
@@ -90,6 +92,7 @@ def test_resolver_disagreeing_with_the_caller_raises():
 
     o = types.SimpleNamespace()
     o.logging_service = MagicMock()
+    o.adapter_chains = {}
     # No `kspace_normalizer` set, so the mixin resolves one -- from a block that
     # declares normalization OFF while the caller decided it was needed.
     o.config = types.SimpleNamespace(
@@ -141,20 +144,27 @@ class TestValidationDoesNotNormalizeATwiceNormalizedBatch:
     def _strategy():
         o = types.SimpleNamespace()
         o.logging_service = MagicMock()
+        o.adapter_chains = {}
         # CPU is correct here: the accelerated-run contract (non-negotiable 9b)
         # governs heavy pipelines, not a unit test of one branch decision.
         o.device = torch.device("cpu")
         o.config = types.SimpleNamespace(
             data=types.SimpleNamespace(
-                processing=types.SimpleNamespace(enable_kspace_normalization=True)
+                processing=DataProcessingConfigSchema(
+                    enable_kspace_normalization=True, enable_log_scaling=False
+                )
             ),
             model=types.SimpleNamespace(in_channels=2),
         )
         # The production gate, bound to the stub (#2607): it returns at once
         # because the stub has no generator carrying a kspace_process.
-        o._gate_validation_line_axis = types.MethodType(
-            KspaceMixin._gate_validation_line_axis, o
-        )
+        for name in (
+            "_gate_validation_line_axis",
+            "_batch_is_already_normalized",
+            "_warn_batch_reached_step_unnormalized",
+            "apply_kspace_normalization",
+        ):
+            setattr(o, name, types.MethodType(getattr(KspaceMixin, name), o))
         return o
 
     @staticmethod
@@ -189,20 +199,19 @@ class TestValidationDoesNotNormalizeATwiceNormalizedBatch:
             "quantile -- downstream de-normalization multiplies by it"
         )
 
-    def test_a_batch_with_no_scale_still_computes_one(self) -> None:
-        """Anti-overshoot: absence must keep the compensating branch reachable.
-
-        A loader that genuinely served raw tensors still needs validation to
-        normalize them, so the fix must add reach without disabling the fallback.
-        """
+    def test_a_batch_with_no_scale_takes_trainings_fallback_and_says_so(self) -> None:
+        """No evidence: the verdict and the fallback are training's, not a private quantile."""
         from spectramr.data.batch_types import BatchAdapter
 
         tensor = torch.rand(1, 2, 8, 8) * 100.0
         batch = BatchAdapter.from_dict({"input": tensor, "target": tensor.clone()})
+        strategy = self._strategy()
 
         _, _, scale = KspaceMixin._prepare_validation_data(
-            self._strategy(), None, tensor.clone(), tensor.clone(), batch
+            strategy, None, tensor.clone(), tensor.clone(), batch
         )
-        assert float(scale.reshape(-1)[0]) != 1.0, (
-            "with nothing published, the 0.99-quantile fallback must still run"
+        _, _, train_scale = KspaceMixin.apply_kspace_normalization(
+            strategy, tensor.clone(), tensor.clone()
         )
+        assert torch.equal(scale.reshape(-1)[0], train_scale.reshape(-1)[0])
+        strategy.logging_service.log_warning.assert_called_once()

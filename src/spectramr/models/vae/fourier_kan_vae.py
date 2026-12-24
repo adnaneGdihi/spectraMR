@@ -29,21 +29,7 @@ class FourierKANVAE(nn.Module):
         input_size: int = 64,  # Expected input spatial size
         use_complex_conv: bool = False,
         use_gabor: bool = False,
-        **kwargs,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            latent_dim (int): Description.
-            num_bases (int): Description.
-            max_frequency (float): Description.
-            basis_trainable (bool): Description.
-            input_size (int): Description.
-            use_complex_conv (bool): Description.
-            use_gabor (bool): Description.
-        """
         super().__init__()
         self.latent_dim = latent_dim
         self.input_size = input_size
@@ -74,25 +60,6 @@ class FourierKANVAE(nn.Module):
         x: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # Encode
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            tuple[torch.Tensor, torch.Tensor, torch.Tensor]: Description.
-
-        forward method for FourierKANVAE.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor, torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         mu, logvar = self.encoder(x)
 
         # Reparameterize

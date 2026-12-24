@@ -221,18 +221,18 @@ class TestGatingBackendAxis:
         the always-sampled ACS centre (the blob enabler; enforced cohort-wide by
         ``test_kspace_filling_cohort_invariants::test_h``). DC is therefore NO
         LONGER the gating-axis differentiator; the gating axis is carried by
-        ``kan_lr_ratio`` / ``gate_type`` (see ``test_kan_arms_use_lr_ratio_below_one``).
+        ``category_groups.kan_spline`` / ``gate_type`` (see ``test_kan_arms_use_lr_ratio_below_one``).
         The surviving invariant is that the KAN row must NOT smuggle the *plain
         CNN* ``adaptive`` head (the MLP control's head); ``soft`` (the migrated
         default), the KAN head, or null are all acceptable."""
         for cfg in self._kan_arms(matrix_configs):
-            mk = cfg["model"]["model_kwargs"]
-            assert mk["dc_method"] != "adaptive", (
+            method = cfg["physics"]["data_consistency"]["method"]
+            assert method != "adaptive", (
                 f"KAN-row arm {cfg['metadata']['name']}: dc_method='adaptive' is the "
                 "MLP control's plain-CNN head; carrying it in the KAN row smuggles "
                 "the control's DC across the gating axis."
             )
-            assert mk["dc_method"] is None or mk["dc_method"] in VALID_DC_METHODS
+            assert method is None or method in VALID_DC_METHODS
 
     def test_mlp_row_dc_not_kan_head(self, matrix_configs):
         """[2026-05 soft-DC migration] Mirror of :meth:`test_kan_row_dc_not_cnn_head`:
@@ -241,13 +241,13 @@ class TestGatingBackendAxis:
         head-to-head). ``soft`` (the migrated cohort default), the CNN ``adaptive``
         head, or null are acceptable."""
         for cfg in self._mlp_arms(matrix_configs):
-            mk = cfg["model"]["model_kwargs"]
-            assert mk["dc_method"] != "kan_adaptive", (
+            method = cfg["physics"]["data_consistency"]["method"]
+            assert method != "kan_adaptive", (
                 f"MLP-row arm {cfg['metadata']['name']}: dc_method='kan_adaptive' "
                 "injects B-spline DC params into the MLP control and breaks the "
                 "head-to-head."
             )
-            assert mk["dc_method"] is None or mk["dc_method"] in VALID_DC_METHODS
+            assert method is None or method in VALID_DC_METHODS
 
     def test_the_rows_actually_declare_a_dc_method(self, matrix_configs):
         """Anti-vacuity for the two guards above.
@@ -263,7 +263,7 @@ class TestGatingBackendAxis:
         it silently, so assert the key is there and shared.
         """
         methods = {
-            cfg["model"]["model_kwargs"]["dc_method"] for cfg in matrix_configs.values()
+            cfg["physics"]["data_consistency"]["method"] for cfg in matrix_configs.values()
         }
         assert methods == {"wiener_gain"}, (
             f"the matrix no longer shares one DC method ({methods}); the "
@@ -273,14 +273,14 @@ class TestGatingBackendAxis:
     def test_kan_arms_use_lr_ratio_below_one(self, matrix_configs):
         """KAN B-spline coefficients need a reduced LR per the plan §3.3."""
         for cfg in self._kan_arms(matrix_configs):
-            mk = cfg["model"]["model_kwargs"]
-            assert mk.get("kan_lr_ratio", 1.0) < 1.0, (
+            kan = _kan_spline(cfg)
+            assert kan.get("lr_multiplier", 1.0) < 1.0, (
                 f"KAN-row arm {cfg['metadata']['name']} should have "
-                f"kan_lr_ratio < 1.0"
+                f"category_groups.kan_spline.lr_multiplier < 1.0"
             )
 
     def test_mlp_arms_declare_their_kan_pairs_optimizer_ratios(self, matrix_configs):
-        """The MLP column carries the KAN column's LR/WD ratios (#2833, #2837).
+        """The MLP column carries the KAN column's kan_spline multipliers (#2833, #2837).
 
         They are inert there (no ``KANLayer`` parameters, so the param-group split
         degenerates to one LR), and declaring them keeps each pair single-factor:
@@ -288,12 +288,18 @@ class TestGatingBackendAxis:
         """
         for cfg in self._mlp_arms(matrix_configs):
             name = cfg["metadata"]["name"]
-            kan = matrix_configs[name.replace("_mlp_", "_kan_")]["model"]["model_kwargs"]
-            mk = cfg["model"]["model_kwargs"]
-            for key in ("kan_lr_ratio", "kan_weight_decay_ratio"):
+            kan = _kan_spline(matrix_configs[name.replace("_mlp_", "_kan_")])
+            mk = _kan_spline(cfg)
+            for key in ("lr_multiplier", "weight_decay_multiplier"):
                 assert mk.get(key) == kan.get(key), (
                     f"{name}: {key}={mk.get(key)!r} but its KAN pair declares {kan.get(key)!r}"
                 )
+
+
+def _kan_spline(cfg: dict) -> dict:
+    """The arm's ``optimization.optimizer.category_groups.kan_spline`` multipliers."""
+    groups = cfg["optimization"]["optimizer"].get("category_groups") or {}
+    return groups.get("kan_spline") or {}
 
 
 class TestEnhancementAxis:

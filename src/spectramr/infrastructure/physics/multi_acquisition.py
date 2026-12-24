@@ -21,7 +21,10 @@ recover the field). See ``tests/unit/infrastructure/physics/test_multi_acquisiti
 from __future__ import annotations
 
 import math
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 from torch.nn.functional import (
@@ -32,12 +35,16 @@ from torch.nn.functional import (
     normalize,
 )
 
+from spectramr.config.schemas.physics import MACQ_B1_METHODS
 from spectramr.infrastructure.physics.differentiable_bloch import DifferentiableBlochLayer
 from spectramr.infrastructure.physics.marker_realisation import marker_batch
 from spectramr.infrastructure.physics.psf_estimation import apply_psf
 from spectramr.infrastructure.physics.relaxation_priors import bottomley_t1
 from spectramr.infrastructure.physics.subpixel_registration import fourier_shift
 from spectramr.infrastructure.physics.virtual_fiducial import VirtualFiducial
+
+if TYPE_CHECKING:
+    from spectramr.config.schemas.enums import TwinSeverityAxis
 
 # Class order of the three-class tissue proxy (index 0, 1, 2).
 TISSUE_ORDER = ("white_matter", "gray_matter", "csf")
@@ -63,9 +70,42 @@ _MRF_T2_LOG = (math.log(20.0), math.log(500.0))
 _MRF_TR_MS, _MRF_TE_MS, _MRF_FLIP_DEG = 10.0, 2.0, 60.0
 
 
-def _mrf_flip_schedule(n: int) -> torch.Tensor:
-    """Sinusoidal flip-angle schedule (rad), matching the model dictionary."""
-    return torch.sin(torch.linspace(0.1, math.pi, n)) * math.radians(_MRF_FLIP_DEG)
+#: B1 range of the field-mapping methods when the arm declares none.
+DEFAULT_B1_RANGE: tuple[float, float] = (0.7, 1.3)
+#: lowrank_temporal noise std (fraction of the clean series' std) when the arm declares none.
+DEFAULT_TEMPORAL_NOISE_STD = 0.1
+
+
+def resolved_b1_range(
+    method: str, declared: tuple[float, float] | None
+) -> tuple[float, float] | None:
+    """The B1 range ``method`` draws from; None when it draws no B1 field."""
+    if declared is not None:
+        if method not in MACQ_B1_METHODS:
+            raise ValueError(f"b1_range is read only by {list(MACQ_B1_METHODS)}, not {method!r}")
+        lo, hi = float(declared[0]), float(declared[1])
+        if not (0.0 < lo <= hi):
+            raise ValueError(f"b1_range {declared} needs 0 < lo <= hi")
+        return (lo, hi)
+    # mrf trained without B1 inhomogeneity before the knob existed.
+    return DEFAULT_B1_RANGE if method in MACQ_B1_METHODS and method != "mrf" else None
+
+
+def resolved_temporal_noise_std(method: str, declared: float | None) -> float | None:
+    """The lowrank_temporal noise std; None for every other method."""
+    if method != "lowrank_temporal":
+        if declared is not None:
+            raise ValueError(f"temporal_noise_std is read only by lowrank_temporal, not {method!r}")
+        return None
+    std = DEFAULT_TEMPORAL_NOISE_STD if declared is None else float(declared)
+    if not std > 0.0:
+        raise ValueError(f"temporal_noise_std must be > 0, got {declared}")
+    return std
+
+
+def _mrf_flip_schedule(n: int) -> list[float]:
+    """Sinusoidal flip-angle schedule (rad), matching the model dictionary, as host floats."""
+    return (torch.sin(torch.linspace(0.1, math.pi, n)) * math.radians(_MRF_FLIP_DEG)).tolist()
 
 
 @dataclass(frozen=True)
@@ -85,6 +125,7 @@ class AcquisitionResult:
             The oracle rung of the shift-knowledge ladder and the supervision
             target for the recovered rung. ``None`` for methods without a
             geometric offset.
+        shift_rows: ``shifts`` as host rows, copied once so no later consumer syncs.
         marker_stack: For ``subvoxel_sr`` with the fiducial enabled, the virtual
             fiducial carried through the SAME offsets and the same pooling as
             the anatomy, ``[B, n_frames, H/s, W/s]``. Registering it against
@@ -103,6 +144,7 @@ class AcquisitionResult:
     field: torch.Tensor
     echoes: torch.Tensor | None = None
     shifts: torch.Tensor | None = None
+    shift_rows: list[list[list[float]]] | None = None
     marker_stack: torch.Tensor | None = None
     marker_hr: torch.Tensor | None = None
     marker_seeds: tuple[int, ...] | None = None
@@ -147,7 +189,8 @@ class MultiAcquisitionSimulator(torch.nn.Module):
         te1_ms: float = 5.0,
         te2_ms: float = 10.0,
         t2_ms: float = 80.0,
-        b1_range: tuple[float, float] = (0.7, 1.3),
+        b1_range: tuple[float, float] | None = None,
+        temporal_noise_std: float | None = None,
         b0_range_hz: tuple[float, float] = (-80.0, 80.0),
         k_bs: float = 0.5,
         n_timepoints: int = 16,
@@ -182,7 +225,8 @@ class MultiAcquisitionSimulator(torch.nn.Module):
         self.te1_ms = te1_ms
         self.te2_ms = te2_ms
         self.t2_ms = t2_ms
-        self.b1_range = b1_range
+        self.b1_range = resolved_b1_range(method, b1_range)
+        self.temporal_noise_std = resolved_temporal_noise_std(method, temporal_noise_std)
         self.b0_range_hz = b0_range_hz
         self.k_bs = k_bs
         self.n_timepoints = n_timepoints
@@ -222,6 +266,7 @@ class MultiAcquisitionSimulator(torch.nn.Module):
         self._gain_tables: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
         self.marker_gain: float | None = None
         self.forward_psf_kernel: torch.Tensor | None = None
+        self._psf_cache: dict[torch.device, torch.Tensor] = {}
         if marker_enabled and method != "subvoxel_sr":
             raise ValueError(
                 f"marker_enabled is only implemented for 'subvoxel_sr', not {method!r}. "
@@ -234,6 +279,14 @@ class MultiAcquisitionSimulator(torch.nn.Module):
         self.tr_long_ms = 3000.0
         self.t1_ms = bottomley_t1(field_strength_t, "white_matter")
         self._bloch = DifferentiableBlochLayer(sequence_type="SPGR")
+
+    @contextmanager
+    def at_severity(self, levels: Mapping[TwinSeverityAxis, float]) -> Iterator[None]:
+        """Hold the field ranges / dither at ``levels`` (axis -> multiplier), then restore them."""
+        from spectramr.infrastructure.physics.severity_scaling import scaled
+
+        with scaled(self, levels):
+            yield
 
     def _fiducial_field(
         self, size: tuple[int, int], device: torch.device, dtype: torch.dtype
@@ -303,6 +356,17 @@ class MultiAcquisitionSimulator(torch.nn.Module):
         it explicit is half the point of this path.
         """
         self.forward_psf_kernel = kernel
+        self._psf_cache.clear()
+
+    def _psf_on(self, like: torch.Tensor) -> torch.Tensor | None:
+        """The installed kernel on ``like``'s device, copied once per device."""
+        if self.forward_psf_kernel is None:
+            return None
+        cached = self._psf_cache.get(like.device)
+        if cached is None:
+            cached = self.forward_psf_kernel.to(device=like.device)
+            self._psf_cache[like.device] = cached
+        return cached
 
     def set_field_transfer(self, gains: dict[str, float] | None, marker_gain: float | None) -> None:
         """Install the per-tissue contrast transfer used by ``subvoxel_sr``.
@@ -439,10 +503,18 @@ class MultiAcquisitionSimulator(torch.nn.Module):
             # 1-parameter (T1,T2)-coupled tissue family (matches the model's
             # log-uniform paired dictionary); synthesise the Bloch transient.
             f = _smooth_field(shape, 0.0, 1.0, pd.device, generator)
+            # Drawn after f, so a declared b1_range leaves the tissue (target) draw unchanged.
+            b1 = (
+                None
+                if self.b1_range is None
+                else _smooth_field(shape, *self.b1_range, pd.device, generator)
+            )
             t1m = torch.exp(_MRF_T1_LOG[0] + (_MRF_T1_LOG[1] - _MRF_T1_LOG[0]) * f)
             t2m = torch.exp(_MRF_T2_LOG[0] + (_MRF_T2_LOG[1] - _MRF_T2_LOG[0]) * f)
-            sched = _mrf_flip_schedule(self.n_timepoints).to(pd.device)
-            frames = [self._bloch(t1m, t2m, pd, _MRF_TR_MS, _MRF_TE_MS, fa.item()) for fa in sched]
+            frames = [
+                self._bloch(t1m, t2m, pd, _MRF_TR_MS, _MRF_TE_MS, fa, b1_map=b1)
+                for fa in _mrf_flip_schedule(self.n_timepoints)
+            ]
             stack = torch.cat(frames, dim=1)  # [B, T, H, W] per-pixel transient
             field = torch.cat([f, f], dim=1)  # (T1_norm, T2_norm), both = f
             return AcquisitionResult(stack=stack, field=field)
@@ -455,31 +527,26 @@ class MultiAcquisitionSimulator(torch.nn.Module):
             ts = torch.arange(n, device=pd.device).view(1, n, 1, 1) * self.t2_decay_ms
             clean = pd * torch.exp(-ts / t2)  # [B, n, H, W]
             noise = (
-                0.1 * clean.std() * torch.randn(clean.shape, generator=generator, device=pd.device)
+                self.temporal_noise_std
+                * clean.std()
+                * torch.randn(clean.shape, generator=generator, device=pd.device)
             )
             return AcquisitionResult(stack=clean + noise, field=clean)
 
         if self.method == "subvoxel_sr":
             # N sub-pixel-shifted, down-sampled views of the HR image; the model
-            # fuses them back to the HR target (genuine multi-frame SR).
-            #
-            # 2026-07-26, three corrections to this branch:
-            #  * ONE batched draw on-device. The previous loop called `.item()`
-            #    twice per frame (2*n_frames GPU syncs per training step) and
-            #    applied one scalar offset to the WHOLE batch, so a batch of B
-            #    saw n distinct dither patterns rather than n*B.
-            #  * Exact Fourier translation instead of bilinear `grid_sample`.
-            #    A resample multiplies the spectrum by an interpolation kernel
-            #    whose rolloff depends on the fractional shift: at a half-pixel
-            #    dither it distorts high-frequency magnitudes by ~35% and sheds
-            #    ~5% of total energy, destroying precisely the band multi-frame
-            #    SR exists to recover.
-            #  * The offsets are RETURNED, and optionally imprinted on a virtual
-            #    fiducial, so a strategy can recover them from the marker rather
-            #    than being handed them (or being blind to them).
+            # fuses them back to the HR target (genuine multi-frame SR). Offsets are
+            # one batched on-device draw, applied by exact Fourier translation (a
+            # grid_sample resample would roll off high frequencies by the fractional
+            # shift), and RETURNED so a strategy can compare them with the fiducial's.
             n, s = self.n_frames, self.sr_scale
             hr = pd  # [B, 1, H, W]
             b, _, h, w = hr.shape
+            # avg_pool2d floors the frame size: a remainder would drop pixels silently.
+            if h % s or w % s:
+                raise ValueError(
+                    f"subvoxel_sr needs H and W divisible by sr_scale={s}; got {h}x{w}"
+                )
             shifts = (torch.rand(b, n, 2, generator=generator, device=pd.device) - 0.5) * (
                 2.0 * self.subvoxel_max_shift_px
             )
@@ -487,9 +554,11 @@ class MultiAcquisitionSimulator(torch.nn.Module):
             # LOW-field view, so the high-field target is divided by kappa. With
             # no transfer installed this is exactly 1 and the branch is inert.
             lf = hr / self._tissue_gain_field(hr).clamp(min=1e-6)
-            shifted = fourier_shift(lf.expand(b, n, h, w).contiguous(), shifts)
+            # One host copy of the shifts serves both calls here and the strategy's registrations.
+            rows = shifts.tolist()
+            shifted = fourier_shift(lf.expand(b, n, h, w), rows)
             if self.forward_psf_kernel is not None:
-                shifted = apply_psf(shifted, self.forward_psf_kernel.expand(b, -1, -1, -1, -1))
+                shifted = apply_psf(shifted, self._psf_on(shifted).expand(b, -1, -1, -1, -1))
             frames = avg_pool2d(shifted, s)
 
             marker_stack = marker_hr = None
@@ -508,20 +577,21 @@ class MultiAcquisitionSimulator(torch.nn.Module):
                 # anatomy's is only proxied.
                 if self.marker_gain is not None:
                     marker = marker / max(self.marker_gain, 1e-6)
-                marker_shifted = fourier_shift(marker.expand(b, n, h, w).contiguous(), shifts)
+                marker_shifted = fourier_shift(marker.expand(b, n, h, w), rows)
                 if self.forward_psf_kernel is not None:
                     # The marker rides the SAME operator as the anatomy, which
                     # is the only reason measuring it on the marker says
                     # anything about the anatomy.
                     marker_shifted = apply_psf(
                         marker_shifted,
-                        self.forward_psf_kernel.expand(b, -1, -1, -1, -1),
+                        self._psf_on(marker_shifted).expand(b, -1, -1, -1, -1),
                     )
                 marker_stack = avg_pool2d(marker_shifted, s)
             return AcquisitionResult(
                 stack=frames,
                 field=hr,
                 shifts=shifts,
+                shift_rows=rows,
                 marker_stack=marker_stack,
                 marker_hr=marker_hr,
                 marker_seeds=None if marker_seeds is None else tuple(marker_seeds),
@@ -690,8 +760,10 @@ def _build_mrf_dictionary(
     t2 = torch.exp(_MRF_T2_LOG[0] + (_MRF_T2_LOG[1] - _MRF_T2_LOG[0]) * f).view(-1, 1, 1, 1)
     pd = torch.ones_like(t1)
     bloch = DifferentiableBlochLayer(sequence_type="SPGR")
-    sched = _mrf_flip_schedule(n_timepoints).to(device)
-    sigs = [bloch(t1, t2, pd, _MRF_TR_MS, _MRF_TE_MS, fa.item()).view(dict_size) for fa in sched]
+    sigs = [
+        bloch(t1, t2, pd, _MRF_TR_MS, _MRF_TE_MS, fa).view(dict_size)
+        for fa in _mrf_flip_schedule(n_timepoints)
+    ]
     return torch.stack(sigs, dim=1), f  # [dict_size, T], [dict_size]
 
 

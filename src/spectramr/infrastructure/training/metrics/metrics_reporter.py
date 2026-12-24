@@ -10,7 +10,6 @@ class MetricsReporter(IMetricsReporter):
     """Metrics reporter for training and validation."""
 
     def __init__(self):
-        """__init__."""
         self.logger = std_logging.getLogger(__name__)
 
     def report_losses(
@@ -116,15 +115,3 @@ class MetricsReporter(IMetricsReporter):
                         self.logger.error(f"Inf detected in {key}: {value}")
 
         return nan_detected, inf_detected
-
-    def compute_validation_metrics(
-        self,
-        hr_fakes: torch.Tensor,
-        hr_reals: torch.Tensor,
-        device: str,
-    ) -> dict[str, float]:
-        """Compute validation metrics."""
-        from spectramr.core.metrics.evaluation import EvaluationMetrics
-
-        eval_metrics = EvaluationMetrics(device=device, config=self.config)
-        return eval_metrics.compute_all(hr_fakes, hr_reals)

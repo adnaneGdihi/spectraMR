@@ -38,16 +38,6 @@ class SurrogateSpike(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, input, thresh=1.0, alpha=2.0):
-        """forward.
-
-        Args:
-            ctx (Any): Description.
-            input (Any): Description.
-            thresh (Any): Description.
-            alpha (Any): Description.
-        Returns:
-            Any: Description.
-        """
         ctx.save_for_backward(input)
         ctx.thresh = thresh
         ctx.alpha = alpha
@@ -55,14 +45,6 @@ class SurrogateSpike(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        """backward.
-
-        Args:
-            ctx (Any): Description.
-            grad_output (Any): Description.
-        Returns:
-            Any: Description.
-        """
         (input,) = ctx.saved_tensors
         thresh = ctx.thresh
         alpha = ctx.alpha
@@ -84,15 +66,6 @@ class SurrogateSpike(torch.autograd.Function):
 
 
 def surrogate_spike(x, thresh=1.0, alpha=2.0):
-    """surrogate_spike.
-
-    Args:
-        x (Any): Description.
-        thresh (Any): Description.
-        alpha (Any): Description.
-    Returns:
-        Any: Description.
-    """
     return SurrogateSpike.apply(x, thresh, alpha)
 
 
@@ -100,12 +73,6 @@ class LIFCell(nn.Module):
     """Leaky Integrate-and-Fire Cell."""
 
     def __init__(self, decay: float = 0.9, thresh: float = 1.0):
-        """__init__.
-
-        Args:
-            decay (float): Description.
-            thresh (float): Description.
-        """
         super().__init__()
         self.decay = decay
         self.thresh = thresh
@@ -118,21 +85,7 @@ class LIFCell(nn.Module):
 
         Returns:
             spike: S[t]
-            mem_next: V[t]
-
-        forward method for LIFCell.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            input (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            mem (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            mem_next: V[t]"""
         # Dynamics: V[t] = beta * V[t-1] + Input
         # If spike, reset. We use soft reset (subtract thresh).
 
@@ -150,12 +103,6 @@ class SpikingSSM(nn.Module):
     """Spiking State Space Model Layer."""
 
     def __init__(self, d_model: int, d_state: int = 16):
-        """__init__.
-
-        Args:
-            d_model (int): Description.
-            d_state (int): Description.
-        """
         super().__init__()
         self.d_model = d_model
         self.d_state = d_state
@@ -182,25 +129,6 @@ class SpikingSSM(nn.Module):
         self.out_proj = nn.Linear(d_state, d_model)
 
     def forward(self, x: Float[torch.Tensor, "B L D"]) -> Float[torch.Tensor, "B L D"]:
-        """forward.
-
-        Args:
-            x (Float[torch.Tensor, 'B L D']): Description.
-        Returns:
-            Float[torch.Tensor, 'B L D']: Description.
-
-        forward method for SpikingSSM.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Float[torch.Tensor, 'B L D']: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         B, L, D = x.shape
 
         # Project input
@@ -237,13 +165,6 @@ class NeuroMamba(nn.Module):
     """Neuromorphic Mamba Model."""
 
     def __init__(self, in_channels: int, base_dim: int, num_layers: int = 4):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            base_dim (int): Description.
-            num_layers (int): Description.
-        """
         super().__init__()
         self.encoder = nn.Linear(in_channels, base_dim)
 
@@ -255,25 +176,6 @@ class NeuroMamba(nn.Module):
         self.decoder = nn.Linear(base_dim, in_channels)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for NeuroMamba.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         if x.dim() == 4:
             B, C, H, W = x.shape
             x = x.permute(0, 2, 3, 1).reshape(B, H * W, C)
@@ -298,13 +200,4 @@ class NeuroMamba(nn.Module):
 
 
 def create_neuro_mamba(in_channels: int = 2, base_dim: int = 64, num_layers: int = 4) -> NeuroMamba:
-    """create_neuro_mamba.
-
-    Args:
-        in_channels (int): Description.
-        base_dim (int): Description.
-        num_layers (int): Description.
-    Returns:
-        NeuroMamba: Description.
-    """
     return NeuroMamba(in_channels, base_dim, num_layers)

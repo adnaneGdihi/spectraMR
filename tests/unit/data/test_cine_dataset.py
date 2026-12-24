@@ -11,16 +11,12 @@ from pathlib import Path
 
 import pytest
 import torch
-import torchio as tio
 
 from spectramr.config.schemas.data import TemporalConfigSchema
-from spectramr.data.datasets.cine_dataset import (
-    _VOLUME_SUFFIXES,
-    CineMRIDataset,
-    _frame_axis_to_channel,
-    _volume_stem,
-    build_cine_index,
-)
+from spectramr.data.index.cine_index import _VOLUME_SUFFIXES, _volume_stem, build_cine_index
+from spectramr.data.plane.datasets.cine import CineMRIDataset
+from spectramr.data.plane.image import ScalarImage
+from spectramr.data.plane.subject import Subject
 
 
 def _make_synthetic_4d(
@@ -44,25 +40,6 @@ def _make_synthetic_4d(
 # ── Permute helper ──────────────────────────────────────────────────────────
 
 
-def test_frame_axis_to_channel_moves_frame_to_dim_0() -> None:
-    """frame_axis=3 → (H, W, D, F) → (F, H, W, D)."""
-    x = torch.randn(8, 9, 4, 12)  # H, W, D, F
-    out = _frame_axis_to_channel(x, frame_axis=3)
-    assert out.shape == (12, 8, 9, 4)
-
-
-def test_frame_axis_to_channel_handles_frame_axis_0() -> None:
-    """frame_axis=0 → already in channel slot, no permute side effects."""
-    x = torch.randn(12, 8, 9, 4)
-    out = _frame_axis_to_channel(x, frame_axis=0)
-    assert out.shape == (12, 8, 9, 4)
-
-
-def test_frame_axis_to_channel_rejects_out_of_range() -> None:
-    with pytest.raises(ValueError, match="frame_axis"):
-        _frame_axis_to_channel(torch.randn(2, 2, 2, 2), frame_axis=4)
-
-
 # ── Dataset behavior ────────────────────────────────────────────────────────
 
 
@@ -70,28 +47,6 @@ def test_cine_dataset_rejects_disabled_config() -> None:
     cfg = TemporalConfigSchema()  # disabled
     with pytest.raises(ValueError, match="enabled=True"):
         CineMRIDataset(index=[], temporal_config=cfg)
-
-
-def test_cine_dataset_yields_subject_with_frame_metadata(tmp_path: Path) -> None:
-    """Per-Subject output carries n_frames, frame_order, file_id, etc."""
-    root = _make_synthetic_4d(tmp_path, n_volumes=1)
-    index = [
-        {
-            "path": str(next(root.rglob("*_4d.pt"))),
-            "subject_id": "subj000",
-            "file_id": "subj000_4d",
-        }
-    ]
-    cfg = TemporalConfigSchema(
-        enabled=True, frame_axis=3, frames_per_window=4, target_source="self"
-    )
-    ds = CineMRIDataset(index=index, temporal_config=cfg)
-    subj = ds[0]
-    assert subj["n_frames"] == 12
-    assert subj["frame_order"] == list(range(12))
-    assert isinstance(subj["input"], tio.ScalarImage)
-    assert subj["input"].data.shape[0] == 12  # frames in channel slot
-    assert subj["subject_id"] == "subj000"
 
 
 def test_cine_dataset_validates_total_frames_when_set(tmp_path: Path) -> None:
@@ -107,36 +62,6 @@ def test_cine_dataset_validates_total_frames_when_set(tmp_path: Path) -> None:
     ds = CineMRIDataset(index=index, temporal_config=cfg)
     with pytest.raises(ValueError, match="frames along"):
         _ = ds[0]
-
-
-def test_cine_dataset_pairs_target_when_provided(tmp_path: Path) -> None:
-    """target_path on record ⇒ Subject carries both 'input' and 'target'."""
-    root = _make_synthetic_4d(tmp_path, n_volumes=1)
-    input_path = next(root.rglob("*_4d.pt"))
-    target_path = input_path.parent / "subj000_target.pt"
-    torch.save(torch.randn(8, 8, 4, 12), str(target_path))
-
-    cfg = TemporalConfigSchema(
-        enabled=True, frame_axis=3, target_source="sibling", target_suffix="_target.pt"
-    )
-    ds = CineMRIDataset(
-        index=[{"path": str(input_path), "target_path": str(target_path)}],
-        temporal_config=cfg,
-    )
-    subj = ds[0]
-    assert "target" in subj
-    assert isinstance(subj["target"], tio.ScalarImage)
-
-
-def test_cine_dataset_dry_iter_returns_subject_list(tmp_path: Path) -> None:
-    root = _make_synthetic_4d(tmp_path, n_volumes=3)
-    index = [{"path": str(p)} for p in root.rglob("*_4d.pt")]
-    cfg = TemporalConfigSchema(enabled=True, frame_axis=3, target_source="self")
-    ds = CineMRIDataset(index=index, temporal_config=cfg)
-    stubs = ds.dry_iter()
-    assert isinstance(stubs, list)
-    assert len(stubs) == len(index)
-    assert all(isinstance(s, tio.Subject) for s in stubs)
 
 
 # ── Index building ──────────────────────────────────────────────────────────
@@ -280,3 +205,55 @@ def test_volume_stem_and_loader_share_one_extension_vocabulary() -> None:
         assert _volume_stem(Path(f"vol{suffix}")) == "vol"
     with pytest.raises(ValueError, match="ends with none of"):
         _volume_stem(Path("vol.mha"))
+
+
+def test_cine_dataset_yields_subject_with_frame_metadata(tmp_path: Path) -> None:
+    """Per-Subject output carries n_frames, frame_order, file_id, etc."""
+    root = _make_synthetic_4d(tmp_path, n_volumes=1)
+    index = [
+        {
+            "path": str(next(root.rglob("*_4d.pt"))),
+            "subject_id": "subj000",
+            "file_id": "subj000_4d",
+        }
+    ]
+    cfg = TemporalConfigSchema(
+        enabled=True, frame_axis=3, frames_per_window=4, target_source="self"
+    )
+    ds = CineMRIDataset(index=index, temporal_config=cfg)
+    subj = ds[0]
+    assert subj["n_frames"] == 12
+    assert subj["frame_order"] == list(range(12))
+    assert isinstance(subj["input"], ScalarImage)
+    assert subj["input"].data.shape[0] == 12  # frames in channel slot
+    assert subj["subject_id"] == "subj000"
+
+
+def test_cine_dataset_pairs_target_when_provided(tmp_path: Path) -> None:
+    """target_path on record ⇒ Subject carries both 'input' and 'target'."""
+    root = _make_synthetic_4d(tmp_path, n_volumes=1)
+    input_path = next(root.rglob("*_4d.pt"))
+    target_path = input_path.parent / "subj000_target.pt"
+    torch.save(torch.randn(8, 8, 4, 12), str(target_path))
+
+    cfg = TemporalConfigSchema(
+        enabled=True, frame_axis=3, target_source="sibling", target_suffix="_target.pt"
+    )
+    ds = CineMRIDataset(
+        index=[{"path": str(input_path), "target_path": str(target_path)}],
+        temporal_config=cfg,
+    )
+    subj = ds[0]
+    assert "target" in subj
+    assert isinstance(subj["target"], ScalarImage)
+
+
+def test_cine_dataset_dry_iter_returns_subject_list(tmp_path: Path) -> None:
+    root = _make_synthetic_4d(tmp_path, n_volumes=3)
+    index = [{"path": str(p)} for p in root.rglob("*_4d.pt")]
+    cfg = TemporalConfigSchema(enabled=True, frame_axis=3, target_source="self")
+    ds = CineMRIDataset(index=index, temporal_config=cfg)
+    stubs = ds.dry_iter()
+    assert isinstance(stubs, list)
+    assert len(stubs) == len(index)
+    assert all(isinstance(s, Subject) for s in stubs)

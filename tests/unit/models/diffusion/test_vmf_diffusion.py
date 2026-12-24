@@ -1,8 +1,8 @@
 """``vmf_diffusion`` built through the production factory path (rule 16).
 
 ``populate_model_registry`` -> ``ModelFactory.create_generator`` is the path
-``GeneratorBuilder.build`` takes; a direct constructor call would not exercise
-``strict_kwargs``.
+``GeneratorBuilder.build`` takes; a direct constructor call would not exercise the
+factory's mapper and signature filter.
 """
 
 from __future__ import annotations

@@ -7,12 +7,13 @@ import torch
 
 from spectramr.infrastructure.physics.chain_fitter import (
     DegenerateFitError,
+    apply_chain,
     fit_chain,
-    warm_start_theta,
 )
-from spectramr.infrastructure.physics.degradation_chain import ChainLink, DegradationChain
+from spectramr.infrastructure.physics.chain_warm_start import warm_start_theta
 from spectramr.infrastructure.physics.degradations import DEGRADATION_REGISTRY
 from spectramr.infrastructure.physics.quality_descriptors import measure_attributes
+from spectramr_io.degradation_chain import ChainLink, DegradationChain, MissingInput
 
 ATTRS = ["tenengrad_variance"]
 
@@ -24,7 +25,7 @@ def _volume() -> torch.Tensor:
 
 def _degrade(chain: DegradationChain, x: torch.Tensor, seed: int) -> torch.Tensor:
     """Apply a chain to an [S, H, W] stack and return the [S, H, W] magnitude."""
-    return chain.apply(x.unsqueeze(1), seed=seed).squeeze(1).abs()
+    return apply_chain(chain, x.unsqueeze(1), seed=seed).squeeze(1)
 
 
 # ── warm start: the closed-form affine inverse ────────────────────────
@@ -73,7 +74,7 @@ def test_fit_recovers_theta_for_an_identifiable_single_axis_problem():
     achieved attribute can be asserted (see the two-axis test below).
     """
     x = _volume()
-    truth = DegradationChain(links=(ChainLink(axis="t2star_blur", theta=0.6),))
+    truth = DegradationChain([ChainLink("t2star_blur", 0.6)])
     target = measure_attributes(_degrade(truth, x, seed=5), attributes=ATTRS)
 
     result = fit_chain(
@@ -94,12 +95,7 @@ def test_fit_matches_the_target_attribute_for_an_underdetermined_chain():
     guessed, so the assertion tracks the real noise floor.
     """
     x = _volume()
-    truth = DegradationChain(
-        links=(
-            ChainLink(axis="complex_gaussian", theta=0.55),
-            ChainLink(axis="t2star_blur", theta=0.30),
-        )
-    )
+    truth = DegradationChain([ChainLink("complex_gaussian", 0.55), ChainLink("t2star_blur", 0.30)])
     target = measure_attributes(_degrade(truth, x, seed=5), attributes=ATTRS)
 
     spread = [
@@ -141,7 +137,7 @@ def test_fit_raises_when_the_gap_cannot_be_closed():
 
 def test_fit_result_records_full_provenance():
     x = _volume()
-    truth = DegradationChain(links=(ChainLink(axis="t2star_blur", theta=0.5),))
+    truth = DegradationChain([ChainLink("t2star_blur", 0.5)])
     target = measure_attributes(_degrade(truth, x, seed=5), attributes=ATTRS)
 
     result = fit_chain(
@@ -163,7 +159,7 @@ def test_fit_result_records_full_provenance():
 
 def test_fit_is_reproducible_for_a_fixed_seed():
     x = _volume()
-    truth = DegradationChain(links=(ChainLink(axis="t2star_blur", theta=0.5),))
+    truth = DegradationChain([ChainLink("t2star_blur", 0.5)])
     target = measure_attributes(_degrade(truth, x, seed=5), attributes=ATTRS)
 
     kw = {
@@ -225,7 +221,7 @@ def test_fit_rejects_a_target_missing_an_attribute():
 
 
 def test_acquisition_warm_start_sets_only_the_noise_axis():
-    from spectramr.infrastructure.physics.chain_fitter import acquisition_warm_start
+    from spectramr.infrastructure.physics.chain_warm_start import acquisition_warm_start
 
     # complex_gaussian declares snr [dB] 40 -> 2. A -19 dB prediction targets 21 dB,
     # which is exactly the midpoint => theta 0.5. t2star_blur is not a noise axis, so
@@ -241,7 +237,7 @@ def test_acquisition_warm_start_discovers_the_noise_axis_from_the_registry():
     A hardcoded 'complex_gaussian' would silently stop applying the moment a chain
     used a different noise operator, with nothing reporting it.
     """
-    from spectramr.infrastructure.physics.chain_fitter import acquisition_warm_start
+    from spectramr.infrastructure.physics.chain_warm_start import acquisition_warm_start
 
     noise_axes = [
         n
@@ -257,7 +253,7 @@ def test_acquisition_warm_start_discovers_the_noise_axis_from_the_registry():
 
 
 def test_acquisition_warm_start_matches_the_declared_affine_inverse():
-    from spectramr.infrastructure.physics.chain_fitter import acquisition_warm_start
+    from spectramr.infrastructure.physics.chain_warm_start import acquisition_warm_start
 
     spec = DEGRADATION_REGISTRY["complex_gaussian"].severity.primary
     delta = spec.value_at(0.25) - spec.at_theta_min
@@ -270,7 +266,7 @@ def test_fit_raises_when_the_residual_exceeds_the_absolute_ceiling():
     from spectramr.infrastructure.physics.chain_fitter import DegenerateFitError
 
     x = _volume()
-    truth = DegradationChain(links=(ChainLink(axis="complex_gaussian", theta=0.5),))
+    truth = DegradationChain([ChainLink("complex_gaussian", 0.5)])
     target = measure_attributes(_degrade(truth, x, seed=1), attributes=["tenengrad_variance"])
     with pytest.raises(DegenerateFitError, match="absolute ceiling"):
         fit_chain(
@@ -287,7 +283,7 @@ def test_fit_raises_when_the_residual_exceeds_the_absolute_ceiling():
 
 def test_fit_without_a_ceiling_is_unchanged_by_the_new_knob():
     x = _volume()
-    truth = DegradationChain(links=(ChainLink(axis="complex_gaussian", theta=0.5),))
+    truth = DegradationChain([ChainLink("complex_gaussian", 0.5)])
     target = measure_attributes(_degrade(truth, x, seed=1), attributes=["tenengrad_variance"])
     result = fit_chain(
         x,
@@ -298,3 +294,41 @@ def test_fit_without_a_ceiling_is_unchanged_by_the_new_knob():
         max_evals=60,
     )
     assert result.residual >= 0.0
+
+
+def test_ungated_fit_returns_and_check_fit_raises_on_the_same_result():
+    # gate=False hands the decision to the caller; check_fit is the one owner of it.
+    from spectramr.infrastructure.physics.chain_fitter import DegenerateFitError, check_fit
+
+    x = _volume()
+    truth = DegradationChain([ChainLink("complex_gaussian", 0.5)])
+    target = measure_attributes(_degrade(truth, x, seed=1), attributes=["tenengrad_variance"])
+    result = fit_chain(
+        x,
+        axes=["complex_gaussian"],
+        target={k: 10.0 * v for k, v in target.items()},
+        attributes=["tenengrad_variance"],
+        seed=1,
+        max_evals=40,
+        min_gap_closed=0.0,
+        max_residual=1e-6,
+        gate=False,
+    )
+    assert result.residual > 1e-6
+    with pytest.raises(DegenerateFitError, match="absolute ceiling"):
+        check_fit(result, min_gap_closed=0.0, max_residual=1e-6)
+
+
+def test_apply_chain_runs_on_the_input_device_and_never_copies_it_to_the_host():
+    chain = DegradationChain([ChainLink("complex_gaussian", 0.4)])
+    x = _volume().unsqueeze(1)
+    out = apply_chain(chain, x, seed=1)
+    assert out.device == x.device and out.dtype == torch.float32
+    with pytest.raises(ValueError, match="meta"):
+        apply_chain(chain, x.to("meta"), seed=1)
+
+
+def test_fit_chain_refuses_an_axis_whose_input_is_not_declared():
+    kw = {"axes": ["coil_dropout"], "target": {"tenengrad_variance": 1.0}, "attributes": ATTRS}
+    with pytest.raises(MissingInput, match="multicoil"):
+        fit_chain(_volume(), **kw)

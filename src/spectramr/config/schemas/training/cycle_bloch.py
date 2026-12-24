@@ -123,9 +123,14 @@ class CycleBlochConfig(StrictSchema):
         ge=0.0,
         description="Weight of the total-variation penalty on the estimated B1+ map.",
     )
-    cycle_criterion: Literal["l1", "mse"] = Field(
+    cycle_criterion: Literal["l1", "l2"] = Field(
         default="l1",
         description="Registered loss comparing the simulated ULF with the measured ULF.",
+    )
+    cycle_reduction: Literal["mean", "sum"] = Field(
+        default="mean",
+        description="Reduction of the cycle criterion; it is the strategy's own module, "
+        "not the losses.image_losses entry of the same name.",
     )
     segmenter_backend: Literal["none", "label_dice"] = Field(
         default="none",

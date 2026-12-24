@@ -79,7 +79,9 @@ class HyperMambaUNet(nn.Module):
         bridge_d_model: int = 256,
         fiducial_channels: int = 2,
         time_embedding_dim: int | None = 256,
-        **kwargs: Any,
+        spatial_dims: int = 2,
+        use_complex_conv: bool = False,
+        contrast_emb_dim: int | None = None,
     ) -> None:
         """Initialize HyperMambaUNet.
 
@@ -93,7 +95,9 @@ class HyperMambaUNet(nn.Module):
             bridge_d_model: Mamba d_model (should match features[0] or bottleneck).
             fiducial_channels: Channel count for fiducial input.
             time_embedding_dim: Time embedding dim for diffusion.
-            **kwargs: Additional kwargs passed to MambaUNet.
+            spatial_dims: Accepted for MambaUNet compatibility; unused there.
+            use_complex_conv: Complex convolutions in the backbone.
+            contrast_emb_dim: Width of the ``contrast_emb`` fused into the time embedding.
         """
         super().__init__()
 
@@ -120,7 +124,9 @@ class HyperMambaUNet(nn.Module):
             features=features,
             mamba_config=mamba_config,
             time_embedding_dim=time_embedding_dim,
-            **kwargs,
+            spatial_dims=spatial_dims,
+            use_complex_conv=use_complex_conv,
+            contrast_emb_dim=contrast_emb_dim,
         )
 
         logger.info(
@@ -150,22 +156,7 @@ class HyperMambaUNet(nn.Module):
             **kwargs: Additional kwargs passed to backbone.
 
         Returns:
-            Reconstructed output [B, out_channels, H, W].
-
-        forward method for HyperMambaUNet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            timesteps (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            corrupted_fiducial (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Reconstructed output [B, out_channels, H, W]."""
         # Generate SSM params from fiducial if provided
         if corrupted_fiducial is not None:
             ssm_params = self.bridge(corrupted_fiducial)

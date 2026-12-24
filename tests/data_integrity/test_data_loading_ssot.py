@@ -15,8 +15,6 @@ Allowlist categories (legitimate, not pipeline data loading):
 
 - Physics helpers loading static config-like artifacts (coil-sensitivity
   maps, sampling patterns) — not Dataset construction.
-- I/O adapter primitives at the bottom of the data layer
-  (``src/infrastructure/io/adapters.py``).
 - Checkpoint service loading model weights (not data).
 - CLI utilities + reporting plotters that operate on artifacts after
   training, not during it.
@@ -28,11 +26,9 @@ Phase-1 targets (planned removals, currently allowlisted with the
 the eval bypass is plugged):
 
 - ``src/infrastructure/orchestration/campaign_evaluator.py``
-- ``src/pipelines/infer.py`` (Phase-2 target, also currently allowlisted)
 """
 from __future__ import annotations
 
-import re
 import subprocess
 from pathlib import Path
 from typing import NamedTuple
@@ -63,16 +59,7 @@ _PATTERNS = [
 # Phase-1 targets are flagged so the fix landing in Phase 1 will trip the test.
 
 _ALLOWLIST: dict[str, str] = {
-    # Physics layer: loads coil maps / sampling patterns (config-like, not Datasets).
-    "src/spectramr/infrastructure/physics/coil_sensitivity.py": "loads coil-sensitivity maps as physics primitive",
-    "src/spectramr/infrastructure/physics/integration.py": "loads pre-computed coil maps for sense_forward",
-    "src/spectramr/infrastructure/physics/sampling.py": "loads externally-provided sampling masks",
-
-    # IO adapter layer: bottom-of-stack primitives the data layer composes from.
-    "src/spectramr/infrastructure/io/adapters.py": "low-level IO primitives consumed by src/data/",
-
     # Domain helpers using optional imports.
-    "src/spectramr/domain/entities/optional_imports.py": "guarded h5py.File for optional dependency",
     "src/spectramr/domain/entities/entities_3d.py": "Sphinx doctest example (>>> nib.load) — not executable code",
 
     # (Checkpoint service uses pickle.loads on bytes, not pickle.load on a
@@ -80,12 +67,12 @@ _ALLOWLIST: dict[str, str] = {
     # needed.)
 
     # Reporting plotters operate on already-trained-artifacts (post-hoc).
-    "src/spectramr/infrastructure/reporting/plotters/failure_gallery.py": "loads sample artifacts for failure-gallery reports",
+    "src/spectramr/infrastructure/reporting/cases/loader.py": "reads the per-case .npz a finished run wrote, for report figures",
+    "src/spectramr/infrastructure/reporting/pipeline.py": "reads a finished run's q-map .npz for one report figure",
+    "src/spectramr/infrastructure/reporting/hub/embedding_assets.py": "reads the validation embedding .npz a finished run wrote, for the run page",
 
     # CLI tools / utilities — not part of the training pipeline.
     "src/spectramr/tools/cluster_explorer.py": "CLI utility for cluster filesystem inspection",
-    "src/spectramr/tools/inspect_cluster_data.py": "CLI utility for cluster filesystem inspection",
-    "src/spectramr/tools/index_datasets.py": "CLI utility that BUILDS the manifests src/data/ consumes",
     "src/spectramr/shared/utils/preprocessing_qc.py": "QC tool — operates on artifacts post-preprocessing",
     "src/spectramr/cli/audit_plan_novel_cli.py": "ad-hoc audit CLI: loads precomputed sample tensors / scores (not training data)",
 
@@ -97,9 +84,6 @@ _ALLOWLIST: dict[str, str] = {
     # pkl manifest load remains, which is config per Amendment C of the
     # data-layer unification plan.
     "src/spectramr/infrastructure/orchestration/campaign_evaluator.py": "pickle.load on manifest (paths/config, not MRI data — Amendment C)",
-
-    # ─── Phase-2 target — inference data path will route through SSOT ───
-    "src/spectramr/pipelines/infer.py": "phase2_target: inference data path to route through DataPipelineDirector",
 }
 
 
@@ -189,29 +173,11 @@ def test_allowlist_entries_are_still_relevant() -> None:
         )
 
 
-def test_phase1_targets_documented() -> None:
-    """Sanity: phase1_target entries must still exist (until Phase 1 lands).
+def test_no_phase_target_waivers_remain() -> None:
+    """Both planned removals landed, so no ``phase*_target`` waiver may come back.
 
-    This is the audit trail — when Phase 1 removes the eval bypass, the
-    'allowlist still relevant' test above will flag the stale entry
-    AND this test will flip green by virtue of the entry being deleted.
+    ``campaign_evaluator`` routes its data sites through ``eval_dataset_builder``
+    and ``pipelines/infer.py`` no longer matches a forbidden pattern.
     """
-    p1_targets = [
-        e for e, reason in _ALLOWLIST.items() if "phase1_target" in reason
-    ]
-    p2_targets = [
-        e for e, reason in _ALLOWLIST.items() if "phase2_target" in reason
-    ]
-    # Phase 1 (eval bypass plug) landed: data-bearing sites in
-    # campaign_evaluator now route through eval_dataset_builder.
-    # Only the pkl manifest load remains, which is allowlisted with
-    # a non-phase1_target reason ("config not data, per Amendment C").
-    assert len(p1_targets) == 0, (
-        f"Phase 1 landed — there should be 0 phase1_target allowlist "
-        f"entries, found {len(p1_targets)}: {p1_targets}."
-    )
-    assert len(p2_targets) == 1, (
-        f"Expected 1 phase2_target (inference data path), found "
-        f"{len(p2_targets)}: {p2_targets}. Update this assertion when "
-        "Phase 2 progresses."
-    )
+    targets = [e for e, reason in _ALLOWLIST.items() if "_target" in reason]
+    assert not targets, f"phase-target waivers reintroduced: {targets}"

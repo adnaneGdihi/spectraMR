@@ -22,21 +22,11 @@ class MultiModalDataModule:
     """
 
     def __init__(self, batch_size: int = 1):
-        """__init__.
-
-        Args:
-            batch_size (int): Description.
-        """
         self.batch_size = batch_size
         self.datasets = ["FastMRI", "SKM-TEA", "Stanford"]
         self._setup_done = False
 
     def setup(self):
-        """setup.
-
-        Returns:
-            Any: Description.
-        """
         logger.debug(f"Setting up datasets: {self.datasets}")
         # In real implementation, would mount and indexing paths.
         # self._setup_done = True  # Uncomment when real loaders are wired

@@ -1,0 +1,104 @@
+# UNVERIFIED: validate via spectramr audit on cluster before promoting to active/
+# Minimal settings fixture for the federated key; federated_config takes the schema defaults.
+config_version: '1.0'
+
+run:
+  seed: 42
+metadata:
+  name: minimal_federated_fixture
+  description: Minimal CPU smoke fixture for FederatedReconstructionStrategy
+  tags:
+    - fixture
+    - minimal
+    - federated
+
+training:
+  strategy_class: federated
+  federated_config: {}
+  epochs: 1
+  max_iterations: 2
+  device: cpu
+  task: reconstruction
+  output_dir: /tmp/spectramr_test/federated
+
+data:
+  dataset_type: synthetic
+  datasets:
+    - name: synthetic
+      path: /tmp/synthetic_placeholder
+
+  loader:
+    batch_size: 2
+    num_workers: 0
+  split:
+    validation_fraction: 0.1
+  domain:
+    target_channels: 1
+  processing:
+    enable_kspace_normalization: false
+    enable_image_normalization: true
+  sampling:
+    patch_size: [16, 16, 1]
+    samples_per_volume: 2
+model:
+  model_type: standard_unet
+  in_channels: 1
+  out_channels: 1
+  model_kwargs:
+    base_channels: 8
+    channel_multipliers: [1, 2]
+    dropout: 0.0
+
+optimization:
+
+  optimizer:
+    type: adam
+    learning_rate: 1.0e-4
+    weight_decay: 0.0
+    beta1: 0.9
+    beta2: 0.999
+  gradient:
+    clip:
+      enabled: false
+  precision:
+    enabled: false
+undersampling:
+  base_acceleration: 4.0
+
+losses:
+  image_losses:
+    - name: l2
+      weight: 1.0
+      enabled: true
+  kspace_losses: []
+  complex_losses: []
+
+  policy:
+    output_domain: image
+physics:
+  kspace:
+    enforce_hermitian_symmetry: false
+    enable_kspace_recon: false
+  data_consistency:
+    enabled: false
+
+logging:
+
+  sinks:
+    level: warning
+    to_console: false
+    to_file: false
+  intervals:
+    log: 1
+  tracking:
+    enabled: false
+checkpoint:
+  enabled: false
+
+validation:
+  enabled: false
+
+metrics:
+  compute_psnr: false
+  compute_ssim: false
+  compute_mse: true

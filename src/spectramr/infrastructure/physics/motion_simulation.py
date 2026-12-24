@@ -9,6 +9,8 @@ import math
 import torch
 import torch.nn.functional as F
 
+from spectramr.core.seeding import generator_from_seed
+
 __all__ = [
     "RESPIRATORY_HYSTERESIS",
     "apply_elastic_respiratory_motion",
@@ -113,7 +115,7 @@ def simulate_elastic_motion_ffd(
     # We want coherent motion, e.g. principal component along Superior-Inferior (Z)
     if seed is None:
         seed = 42  # Default seed for reproducibility
-    rng = torch.Generator(device=device).manual_seed(seed)
+    rng = generator_from_seed(seed, device)
 
     # Random perturbations
     noise = torch.randn(B, 3, cp_D, cp_H, cp_W, device=device, generator=rng)

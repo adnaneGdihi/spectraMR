@@ -18,9 +18,10 @@ import torch
 
 from spectramr.core.metrics.context import MetricContext
 from spectramr.core.metrics.registry import register_metric
+from spectramr.core.quantile import robust_quantile
 
 
-@register_metric("nema_snr", aliases=["NEMA_SNR", "NemaSNR"], requires_reference=False)
+@register_metric("nema_snr", requires_reference=False)
 class NEMASNR:
     """NEMA MS-1 Standard Signal-to-Noise Ratio.
 
@@ -50,32 +51,14 @@ class NEMASNR:
         signal_fraction: float = 0.3,
         bg_corner_fraction: float = 0.1,
     ) -> None:
-        """__init__.
-
-        Args:
-            signal_fraction (float): Description.
-            bg_corner_fraction (float): Description.
-        """
         self.signal_fraction = signal_fraction
         self.bg_corner_fraction = bg_corner_fraction
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "nema_snr"
 
-    @property
-    def higher_is_better(self) -> bool:
-        """higher_is_better.
-
-        Returns:
-            bool: Description.
-        """
-        return True
+    higher_is_better = True
 
     def _extract_rois(self, img: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Extract signal and background ROIs.
@@ -143,7 +126,7 @@ class NEMASNR:
         return max(float(snr), 0.0)
 
 
-@register_metric("nema_cnr", aliases=["NEMA_CNR", "NemaCNR"], requires_reference=False)
+@register_metric("nema_cnr", requires_reference=False)
 class NEMACNR:
     """NEMA MS-1 Standard Contrast-to-Noise Ratio.
 
@@ -172,32 +155,14 @@ class NEMACNR:
         signal_fraction: float = 0.3,
         bg_corner_fraction: float = 0.1,
     ) -> None:
-        """__init__.
-
-        Args:
-            signal_fraction (float): Description.
-            bg_corner_fraction (float): Description.
-        """
         self.signal_fraction = signal_fraction
         self.bg_corner_fraction = bg_corner_fraction
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "nema_cnr"
 
-    @property
-    def higher_is_better(self) -> bool:
-        """higher_is_better.
-
-        Returns:
-            bool: Description.
-        """
-        return True
+    higher_is_better = True
 
     def _extract_rois(self, img: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Extract signal region A, signal region B, and background ROI.
@@ -270,7 +235,12 @@ class NEMACNR:
         return max(float(cnr.item()), 0.0)
 
 
-@register_metric("g_factor", aliases=["GFactor", "geometry_factor"], requires_reference=False)
+# Maps without a rate measure nothing (R would be a guess), so both are declared needs.
+@register_metric(
+    "g_factor",
+    requires_reference=False,
+    needs=("coil_maps", "acceleration"),
+)
 class GFactor:
     """Geometry Factor (g-factor) for Parallel Imaging.
 
@@ -299,30 +269,13 @@ class GFactor:
     """
 
     def __init__(self, acceleration: int = 2) -> None:
-        """__init__.
-
-        Args:
-            acceleration (int): Description.
-        """
         self.acceleration = acceleration
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "g_factor"
 
-    @property
-    def higher_is_better(self) -> bool:
-        """higher_is_better.
-
-        Returns:
-            bool: Description.
-        """
-        return False
+    higher_is_better = False
 
     def __call__(
         self,
@@ -433,7 +386,6 @@ class GFactor:
 
 @register_metric(
     "asymptotic_gfactor",
-    aliases=["free_prob_gfactor", "asymptotic_g"],
     requires_reference=False,
 )
 class AsymptoticGFactor:
@@ -481,9 +433,7 @@ class AsymptoticGFactor:
     def name(self) -> str:
         return "asymptotic_gfactor"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
 
 # ---------------------------------------------------------------------------
@@ -546,7 +496,6 @@ def _nr_foreground_mask(mag2d: torch.Tensor, ctx_mask: torch.Tensor | None) -> t
 
 @register_metric(
     "psdc",
-    aliases=["PSDC", "power_spectrum_decay_conformity"],
     requires_reference=False,
     needs=("foreground_mask",),
     direction="lower",
@@ -580,9 +529,7 @@ class PowerSpectrumDecayConformity:
     def name(self) -> str:
         return "psdc"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(
         self,
@@ -642,7 +589,6 @@ class PowerSpectrumDecayConformity:
 
 @register_metric(
     "ksk",
-    aliases=["KSK", "kspace_spike_kurtosis"],
     requires_reference=False,
     direction="lower",
 )
@@ -668,9 +614,7 @@ class KSpaceSpikeKurtosis:
     def name(self) -> str:
         return "ksk"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(
         self,
@@ -722,7 +666,6 @@ class KSpaceSpikeKurtosis:
 
 @register_metric(
     "ciea",
-    aliases=["CIEA", "contrast_invariant_edge_acutance"],
     requires_reference=False,
     direction="higher",
 )
@@ -749,9 +692,7 @@ class ContrastInvariantEdgeAcutance:
     def name(self) -> str:
         return "ciea"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return True
+    higher_is_better = True
 
     def __call__(
         self,
@@ -780,7 +721,7 @@ class ContrastInvariantEdgeAcutance:
         flat = gmag.reshape(-1)
         if float(flat.max()) <= 1e-8:
             return float("nan")
-        thr = torch.quantile(flat, 0.90)
+        thr = robust_quantile(flat, 0.90)
         edge = gmag >= thr
         if int(edge.sum()) < 4:
             edge = gmag >= (0.5 * flat.max())
@@ -805,7 +746,6 @@ class ContrastInvariantEdgeAcutance:
 
 @register_metric(
     "hfrw",
-    aliases=["HFRW", "high_frequency_residual_whiteness"],
     requires_reference=False,
     direction="higher",
 )
@@ -833,9 +773,7 @@ class HighFrequencyResidualWhiteness:
     def name(self) -> str:
         return "hfrw"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return True
+    higher_is_better = True
 
     def __call__(
         self,
@@ -878,7 +816,6 @@ class HighFrequencyResidualWhiteness:
 
 @register_metric(
     "qvcr",
-    aliases=["QVCR", "quantitative_variance_to_crlb_ratio"],
     requires_reference=False,
     needs=("acq_params", "noise_cov"),
     direction="higher",
@@ -917,9 +854,7 @@ class QuantitativeVarianceToCRLBRatio:
     def name(self) -> str:
         return "qvcr"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return True
+    higher_is_better = True
 
     def __call__(
         self,

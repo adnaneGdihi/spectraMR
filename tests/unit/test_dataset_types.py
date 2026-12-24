@@ -114,12 +114,10 @@ class TestVariantValidation:
         assert source.variant == canonical_variant
 
     @pytest.mark.parametrize("alias,expected", VARIANT_ALIASES.items())
-    def test_variant_alias_mapping(self, alias: str, expected: str) -> None:
-        """Variant aliases must map to correct canonical types."""
-        source = DatasetSourceSchema(variant=alias)
-        assert (
-            source.variant == expected
-        ), f"{alias} should map to {expected}, got {source.variant}"
+    def test_variant_alias_is_refused(self, alias: str, expected: str) -> None:
+        """A retired variant alias raises; the migrator owns the rewrite to ``expected``."""
+        with pytest.raises(ValueError, match="migrate_dataset_variant_aliases"):
+            DatasetSourceSchema(variant=alias)
 
 
 # =============================================================================
@@ -134,14 +132,14 @@ class TestPropertyBasedDataConfig:
     @settings(max_examples=50)
     def test_batch_size_positive_invariant(self, batch_size: int) -> None:
         """Batch size must always be positive."""
-        config = DataConfigSchema(batch_size=batch_size)
+        config = DataConfigSchema(loader={"batch_size": batch_size})
         assert config.loader.batch_size > 0
 
     @given(val_split=st.floats(min_value=0.0, max_value=1.0))
     @settings(max_examples=50)
     def test_validation_split_range_invariant(self, val_split: float) -> None:
         """Validation split must be in [0, 1]."""
-        config = DataConfigSchema(validation_split=val_split)
+        config = DataConfigSchema(split={"validation_fraction": val_split})
         assert 0.0 <= config.split.validation_fraction <= 1.0
 
     @given(acceleration=st.integers(min_value=1, max_value=16))
@@ -168,8 +166,7 @@ class TestDatasetFactoryIntegration:
 
         config = DataConfigSchema(
             dataset_type="kspace",
-            data_root="databases/fastmri",
-            index_path="data/manifests/test.pkl",
+            source={"root": "databases/fastmri", "index_path": "data/manifests/test.pkl"},
         )
         assert config.dataset_type == "kspace"
         # Factory integration tested separately
@@ -178,7 +175,7 @@ class TestDatasetFactoryIntegration:
         """nifti_paired type should set paired IO strategy."""
         config = DataConfigSchema(
             dataset_type="nifti_paired",
-            data_root="databases/ulf_paired",
+            source={"root": "databases/ulf_paired"},
         )
         assert config.dataset_type == "nifti_paired"
 
@@ -186,6 +183,28 @@ class TestDatasetFactoryIntegration:
         """image type should be accepted for folder-based data."""
         config = DataConfigSchema(
             dataset_type="image",
-            data_root="databases/brats_sr",
+            source={"root": "databases/brats_sr"},
         )
         assert config.dataset_type == "image"
+
+
+def test_paired_nifti_types_are_canonical_and_every_alias_folds_into_them() -> None:
+    from spectramr.config.schemas.data.constants import (
+        CANONICAL_DATASET_TYPES,
+        DATASET_TYPE_ALIASES,
+        PAIRED_NIFTI_DATASET_TYPES,
+    )
+
+    assert PAIRED_NIFTI_DATASET_TYPES.issubset(CANONICAL_DATASET_TYPES)
+    folded = {DATASET_TYPE_ALIASES[a] for a in ("paired_nifti", "paired_mri")}
+    assert folded.issubset(PAIRED_NIFTI_DATASET_TYPES)
+
+
+def test_is_paired_nifti_dataset_type_unaliases_before_testing() -> None:
+    from spectramr.config.schemas.data.constants import is_paired_nifti_dataset_type
+
+    assert all(
+        is_paired_nifti_dataset_type(t)
+        for t in ("nifti_paired", "contrast_aware_paired", "paired_nifti", "paired_mri")
+    )
+    assert not any(is_paired_nifti_dataset_type(t) for t in ("nifti", "kspace", "unknown_xyz"))

@@ -15,7 +15,6 @@ import pytest
 
 from spectramr.config.schemas.campaign import (
     CampaignConfigSchema,
-    CampaignExperimentSchema,
     StageGroupSchema,
 )
 from spectramr.infrastructure.orchestration.campaign_orchestrator import CampaignOrchestrator
@@ -224,3 +223,44 @@ def test_checkpoint_from_chain_propagates_through_stages() -> None:
         primary = sg.experiments[0]
         assert primary.checkpoint_from is not None
         assert primary.checkpoint_from.stage in (g.name for g in cfg.stage_groups)
+
+
+def test_phase2_stage_overrides_reach_the_campaign_arm() -> None:
+    """The stage overrides used to stop at the dataclass, so every stage ran its bare seed."""
+    from spectramr.pipelines.ulf_phase2 import SeverelyWarpedPipeline
+
+    pipeline = SeverelyWarpedPipeline()
+    cfg = CampaignConfigSchema.model_validate(pipeline.to_campaign_dict())
+    declared = {s.name: s.config_overrides for s in pipeline.stages if s.config_overrides}
+    assert declared
+    rendered = {g.name: g.experiments[0].config_overrides for g in cfg.stage_groups}
+    for name, overrides in declared.items():
+        assert rendered[name] == overrides
+
+
+def test_every_phase2_stage_override_names_a_schema_path() -> None:
+    """An override on a path the schema lacks is dropped by an ``extra="ignore"`` block."""
+    import spectramr.pipelines.ulf_phase2 as phase2
+    from spectramr.config.settings import TrainingSettings
+
+    def _has_path(model: type, dotted: str) -> bool:
+        for part in dotted.split("."):
+            fields = getattr(model, "model_fields", None)
+            if not fields or part not in fields:
+                return False
+            model = _model_of(fields[part].annotation)
+        return True
+
+    def _model_of(annotation: object) -> type | None:
+        candidates = [annotation, *getattr(annotation, "__args__", ())]
+        return next((c for c in candidates if hasattr(c, "model_fields")), None)
+
+    pipelines = [
+        getattr(phase2, name)()
+        for name in phase2.__all__
+        if name.endswith("Pipeline") and name != "Phase2Pipeline"
+    ]
+    overrides = {k for p in pipelines for s in p.stages for k in s.config_overrides}
+    assert overrides
+    assert sorted(k for k in overrides if not _has_path(TrainingSettings, k)) == []
+    assert not _has_path(TrainingSettings, "physics.b0_correction.enabled")

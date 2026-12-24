@@ -23,14 +23,6 @@ class Encoder3D(nn.Module):
         hidden_dims: list | None = None,
         input_shape: tuple[int, int, int] = (64, 64, 64),
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            latent_dim (int): Description.
-            hidden_dims (Optional[list]): Description.
-            input_shape (tuple[int, int, int]): Description.
-        """
         super().__init__()
         if hidden_dims is None:
             hidden_dims = [32, 64, 128, 256]
@@ -81,20 +73,7 @@ class Encoder3D(nn.Module):
             return x.view(1, -1).size(1)
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Forward pass through 3D encoder
-
-        forward method for Encoder3D.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass through 3D encoder"""
         if getattr(self, "use_checkpoint", False) and self.training:
             x = torch.utils.checkpoint.checkpoint(self.encoder, x, use_reentrant=False)
         else:
@@ -118,14 +97,6 @@ class Decoder3D(nn.Module):
         hidden_dims: list | None = None,
         input_shape: tuple[int, int, int] = (64, 64, 64),
     ):
-        """__init__.
-
-        Args:
-            latent_dim (int): Description.
-            out_channels (int): Description.
-            hidden_dims (Optional[list]): Description.
-            input_shape (tuple[int, int, int]): Description.
-        """
         super().__init__()
         if hidden_dims is None:
             hidden_dims = [256, 128, 64, 32]
@@ -196,20 +167,7 @@ class Decoder3D(nn.Module):
         self.use_checkpoint = True
 
     def forward(self, z: torch.Tensor) -> torch.Tensor:
-        """Forward pass through 3D decoder
-
-        forward method for Decoder3D.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            z (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass through 3D decoder"""
         x = self.fc_decode(z)
         # Reshape to bottleneck spatial dims
         # [B, C, D, H, W]
@@ -251,18 +209,7 @@ class VAE3DGenerator(nn.Module, IGenerator):
         hidden_dims: list | None = None,
         beta: float = 1.0,
         input_shape: tuple[int, int, int] = (64, 64, 64),  # Added input_shape
-        **kwargs,  # Accept additional kwargs for compatibility
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            latent_dim (int): Description.
-            hidden_dims (Optional[list]): Description.
-            beta (float): Description.
-            input_shape (tuple[int, int, int]): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -296,20 +243,7 @@ class VAE3DGenerator(nn.Module, IGenerator):
         self,
         x: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Forward pass through 3D VAE
-
-        forward method for VAE3DGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor, torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass through 3D VAE"""
         # [FIX] Handle 4D Input from generic pipelines (B, H, W, D) -> (B, C, D, H, W)
         # Expected input shape: (B, C, D, H, W)
         # Received 4D: (B, H, W, D) or (B, C, H, W)?

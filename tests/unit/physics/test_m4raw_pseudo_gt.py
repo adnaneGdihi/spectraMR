@@ -18,8 +18,8 @@ from pathlib import Path
 import pytest
 import torch
 
-import spectramr.data.datasets.kspace_volume_stack as kio
-import spectramr.data.datasets.pseudo_gt_reference as pgt
+import spectramr.data.kspace_volume_stack as kio
+import spectramr.data.pseudo_gt_reference as pgt
 import spectramr.infrastructure.physics.coil_sensitivity as csm_mod
 
 
@@ -34,42 +34,21 @@ def fake_kspace(monkeypatch):
 
     monkeypatch.setattr(kio, "kspace_shape_from_h5", lambda _p: tuple(ks.shape))
     monkeypatch.setattr(kio, "load_kspace_from_h5", _load)
+    monkeypatch.setattr(kio, "read_header_tags", lambda _p: {})
+    monkeypatch.setattr(pgt, "read_header_tags", lambda _p: {})
     return ks
 
 
-def test_espirit_failure_warns_not_silent(fake_kspace, monkeypatch, caplog) -> None:
-    """A non-OOM ESPIRiT failure must be LOUD (naming RSS), never a silent swap.
-
-    Regression: an ESPIRiT->RSS method swap on a *ground-truth synthesizer*
-    corrupts every downstream comparison, so it must be loud (CLAUDE.md #9/#10).
-    Promoted DEBUG -> WARNING, then WARNING -> ERROR once #521 established that
-    the consequence is a cohort carrying two incompatible ground truths.
-
-    A CUDA OOM no longer reaches this path at all — it retries ESPIRiT on CPU.
-    See ``tests/unit/infrastructure/physics/test_m4raw_pseudo_gt.py``.
-    """
+def test_espirit_failure_raises(fake_kspace, monkeypatch) -> None:
+    """#521: a failed ESPIRiT stops the run; RSS maps would be a second ground truth."""
 
     def _boom(kspace, num_coils, **_):
         raise RuntimeError("linalg: cusolver unavailable")
 
     monkeypatch.setattr(csm_mod, "estimate_csm_espirit", _boom)
+    with pytest.raises(RuntimeError, match="RSS maps are not substituted"):
+        pgt.synthesize_pseudo_gt([Path("r1.h5"), Path("r2.h5")])
 
-    with caplog.at_level("ERROR", logger="spectramr"):
-        coil_images, smaps, x_gt_mag, _p99 = pgt.synthesize_pseudo_gt(
-            [Path("r1.h5"), Path("r2.h5")]
-        )
-
-    # The fallback still produces a valid pseudo-GT.
-    assert smaps.shape == (1, 2, 8, 8)
-    assert coil_images.shape == (1, 2, 8, 8) and coil_images.is_complex()
-    assert x_gt_mag.shape == (1, 1, 8, 8)
-    assert torch.isfinite(x_gt_mag).all()
-
-    # The method swap must be visible at ERROR level and name RSS.
-    errors = [r for r in caplog.records if r.levelname == "ERROR"]
-    assert any(
-        "RSS" in r.getMessage() for r in errors
-    ), "ESPIRiT->RSS fallback must be reported at ERROR, not swapped silently"
 
 
 def test_espirit_success_emits_no_rss_warning(fake_kspace, monkeypatch, caplog) -> None:

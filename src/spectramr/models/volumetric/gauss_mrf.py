@@ -28,11 +28,6 @@ class TissueGaussians(GaussianParameters):
     def t1(self) -> torch.Tensor:
         # Channel 11 mapped to T1 (e.g., 0-3000ms normalized)
         # Using softplus to ensure positivity
-        """t1.
-
-        Returns:
-            torch.Tensor: Description.
-        """
         return F.softplus(self.raw[:, 11:12])
 
     @property
@@ -42,11 +37,6 @@ class TissueGaussians(GaussianParameters):
         # or just assume the input tensor provided has enough channels.
         # Gen3DGS output 12 channels. Let's assume we use a specialized predictor
         # that outputs 13 channels (Pos 3, Sc 3, Rot 4, Op 1, T1 1, T2 1).
-        """t2.
-
-        Returns:
-            torch.Tensor: Description.
-        """
         if self.raw.shape[1] < 13:
             # Fallback or error. For now, assume we're just checking logic
             # and might reuse Intensity channel for T1 if constrained.
@@ -58,11 +48,6 @@ class TissueGaussians(GaussianParameters):
     def pd(self) -> torch.Tensor:
         # Proton Density ~ Opacity * Scale? Or separate.
         # Let's use Opacity as PD proxy for simplicity in this implementation.
-        """pd.
-
-        Returns:
-            torch.Tensor: Description.
-        """
         return self.opacity
 
 
@@ -70,11 +55,6 @@ class ContinuousDictionary(nn.Module):
     """Approximates Bloch equations: f(T1, T2, TR, TE, FA) -> Signal."""
 
     def __init__(self, hidden_dim=64):
-        """__init__.
-
-        Args:
-            hidden_dim (Any): Description.
-        """
         super().__init__()
         # Input: T1, T2, PD, TR, TE, FA (6 params)
         self.net = nn.Sequential(
@@ -94,21 +74,7 @@ class ContinuousDictionary(nn.Module):
             seq_params: [B, 3] (TR, TE, FA) - Global sequence params for this readout
 
         Returns:
-            Signal: [B, N, 2]
-
-        forward method for ContinuousDictionary.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            tissue_params (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            seq_params (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Signal: [B, N, 2]"""
         B, N, _ = tissue_params.shape
 
         # Expand sequence params to N
@@ -144,7 +110,8 @@ class GaussMRF(nn.Module):
         in_channels: int = 2,
         out_channels: int | None = None,
         hidden_dim: int = 128,
-        **kwargs,
+        num_layers: int = 4,
+        neighborhood_size: int = 5,
     ):
         super().__init__()
         if out_channels is None:
@@ -152,8 +119,6 @@ class GaussMRF(nn.Module):
         self.in_channels = in_channels
         self.out_channels = out_channels
 
-        num_layers = kwargs.get("num_layers", 4)
-        neighborhood_size = kwargs.get("neighborhood_size", 5)
 
         # Feature encoder
         self.encoder = nn.Sequential(
@@ -195,20 +160,7 @@ class GaussMRF(nn.Module):
         """Forward pass: (B, C, H, W) → (B, out_C, H, W).
 
         Each MRF layer applies learnable clique potential convolutions
-        with residual connections to preserve gradient flow.
-
-        forward method for GaussMRF.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        with residual connections to preserve gradient flow."""
         identity = x
 
         h = self.encoder(x)

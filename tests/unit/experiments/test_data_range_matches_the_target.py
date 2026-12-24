@@ -15,7 +15,9 @@ import pytest
 import torch
 import yaml
 
-from spectramr.data.transforms.normalization import ImageNormalizationSpec, normalize_tensor
+from spectramr.data.normalization.image_math import normalize_tensor
+from spectramr.data.normalization.image_spec import ImageNormalizationSpec
+from tests.utils.corpus import tracked_yamls
 
 ROOT = Path(__file__).resolve().parents[3] / "experiments/inprogress"
 
@@ -23,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[3] / "experiments/inprogress"
 def _bounded_arms() -> list[tuple[str, float, ImageNormalizationSpec]]:
     """Arms whose normaliser has a fixed output span: minmax, or a clamped percentile."""
     out = []
-    for path in sorted(ROOT.rglob("*.yaml")):
+    for path in tracked_yamls(ROOT):
         try:
             cfg = yaml.safe_load(path.read_text())
         except yaml.YAMLError:

@@ -187,7 +187,7 @@ class TestWhatTheMigrationDeliberatelyLeft:
     """
 
     def test_the_mse_arms_train_the_diffusion_mse_once(self):
-        """The six MSE arms list ``mse`` in a domain list and carry no ``losses.diffusion``.
+        """The six MSE arms list ``l2`` (formerly ``mse``) in a domain list and carry no ``losses.diffusion``.
 
         ``losses.diffusion.lambda_mse: 1.0`` was read raw by
         ``_resolve_diffusion_weight`` ahead of ``training.diffusion.lambda_mse: 0.0``,
@@ -204,7 +204,7 @@ class TestWhatTheMigrationDeliberatelyLeft:
                 for domain in ("kspace_losses", "image_losses", "complex_losses", "latent_losses")
                 for c in getattr(config.losses, domain)
             }
-            assert "mse" in listed, name
+            assert "l2" in listed, name
             assert _raw_diffusion_weight(config) == 0.0, name
 
     def test_a_restored_diffusion_block_turns_the_raw_weight_back_on(self, tmp_path):

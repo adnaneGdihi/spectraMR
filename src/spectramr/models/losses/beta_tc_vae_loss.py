@@ -87,7 +87,6 @@ def _log_importance_weights(
 
 @register_loss(
     name="beta_tc_vae",
-    aliases=["total_correlation", "tc_kl", "BetaTCVAELoss"],
     domain="latent",
 )
 class BetaTCVAELoss(nn.Module):

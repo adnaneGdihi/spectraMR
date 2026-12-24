@@ -46,6 +46,8 @@ from dataclasses import dataclass
 
 import torch
 
+from spectramr.infrastructure.physics.digital_twin.grid import normalised_grid
+
 from .fft_ops import fft2c, ifft2c
 from .magnus_exponential import LinearOperator
 
@@ -131,10 +133,7 @@ def truncation_generator(mask: torch.Tensor, *, name: str = "gibbs") -> LinearOp
 def _grid(h: int, w: int, device, dtype) -> tuple[torch.Tensor, torch.Tensor]:
     """Normalised coordinate grids in ``[-1, 1]`` of shape ``[H, W]``."""
     real_dtype = torch.float64 if dtype in (torch.complex128,) else torch.float32
-    ys = torch.linspace(-1.0, 1.0, h, device=device, dtype=real_dtype)
-    xs = torch.linspace(-1.0, 1.0, w, device=device, dtype=real_dtype)
-    gy, gx = torch.meshgrid(ys, xs, indexing="ij")
-    return gy, gx
+    return normalised_grid(h, w, device, real_dtype)
 
 
 def _bias_field(h: int, w: int, device, dtype) -> torch.Tensor:

@@ -5,7 +5,7 @@ import torch.nn.functional as F
 from spectramr.models.losses.registry import register_loss
 
 
-@register_loss(name="topological", aliases=["PersistentHomologyLoss"])
+@register_loss(name="topological")
 class PersistentHomologyLoss(nn.Module):
     """Topological Loss based on Persistent Homology Approximation.
 
@@ -24,11 +24,6 @@ class PersistentHomologyLoss(nn.Module):
         \\mathcal{L}_{PH} = \\mathbb{E} \\left[ (\\chi(\\hat{y}_{>t}) - \\chi(y_{>t}))^2 \\right]"""
 
     def __init__(self, levels: int = 10):
-        """__init__.
-
-        Args:
-            levels (int): Description.
-        """
         super().__init__()
         self.levels = levels
 
@@ -39,21 +34,7 @@ class PersistentHomologyLoss(nn.Module):
             target: Ground truth [B, 1, H, W] (normalized 0-1)
 
         Returns:
-            Scalar loss
-
-        forward method for PersistentHomologyLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            pred (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Scalar loss"""
         # Squash an out-of-[0, 1] prediction; the branch is taken on device
         # (torch.where) because a Python ``if`` on a tensor syncs every step.
         out_of_range = (pred.amax() > 1.0) | (pred.amin() < 0.0)

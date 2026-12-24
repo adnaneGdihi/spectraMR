@@ -16,6 +16,7 @@ import torch
 from torch import nn
 
 from spectramr.core.module_utils import unwrap_model
+from spectramr.core.step0_probe import report_weighted_terms
 
 
 def auxiliary_loss_keys(generator: nn.Module | None) -> frozenset[str]:
@@ -33,6 +34,7 @@ def fold_auxiliary_losses(
         return total
     for key, term in collect().items():
         losses[key] = term.detach()
+        report_weighted_terms({key: (term, 1.0)})  # the generator returns them weighted
         total = total + term
     return total
 

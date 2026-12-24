@@ -239,9 +239,10 @@ class TestValidationCSVSingleWrite:
 
     def test_csv_write_path_b_removed(self) -> None:
         """The duplicate CSV write with sorted keys must not exist in train.py."""
-        from pathlib import Path
 
-        source = Path("src/spectramr/pipelines/train.py").read_text()
+        from tests.fixtures.pipeline_source import training_source
+
+        source = training_source()
 
         # The old duplicate write used sorted(data.keys()) — must be gone
         assert "fieldnames=sorted(data.keys())" not in source, (
@@ -258,9 +259,9 @@ class TestValidationCSVSingleWrite:
         used immediately by a ``DictWriter`` — both produce identical
         column ordering.
         """
-        from pathlib import Path
+        from tests.fixtures.pipeline_source import training_source
 
-        source = Path("src/spectramr/pipelines/train.py").read_text()
+        source = training_source()
 
         inline_form = "fieldnames=list(val_row.keys())" in source
         variable_form = "list(val_row.keys())" in source and "fieldnames=all_fieldnames" in source

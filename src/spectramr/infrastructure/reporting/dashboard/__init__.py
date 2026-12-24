@@ -1,15 +1,9 @@
-"""The reporting dashboard: one page shell and theme for every HTML report surface."""
+"""The reporting dashboard shell: one page layout and theme for every HTML surface.
 
-from .pages import comparison_page
-from .run_page import build_html_report
+The campaign hub (:mod:`spectramr.infrastructure.reporting.hub`) and the figure catalog
+render through it.
+"""
+
 from .shell import Section, render_page, write_plotly_asset
-from .site import build_site
 
-__all__ = [
-    "Section",
-    "build_html_report",
-    "build_site",
-    "comparison_page",
-    "render_page",
-    "write_plotly_asset",
-]
+__all__ = ["Section", "render_page", "write_plotly_asset"]

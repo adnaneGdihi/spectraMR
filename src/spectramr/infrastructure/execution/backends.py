@@ -24,6 +24,8 @@ import subprocess
 from dataclasses import dataclass, field
 from typing import Protocol, runtime_checkable
 
+from spectramr.infrastructure.execution.process_group import process_group_args
+
 #: Default container artifact names (overridable via env).
 _DEFAULT_DOCKER_IMAGE = "spectramr:v6.1"
 _DEFAULT_APPTAINER_SIF = "spectramr.sif"
@@ -55,11 +57,14 @@ class SpectraMRInvocation:
         config: Path to the config YAML (``--config``), if the verb takes one.
         extra_args: Verb-specific passthrough flags (e.g. ``--resume auto`` for
             train, ``--checkpoint/--input/--output`` for infer).
+        nproc_per_node: Ranks to start under ``torch.distributed.run`` (``"gpu"`` = one per
+            visible GPU). ``None`` runs one plain process.
     """
 
     verb: str
     config: str | None = None
     extra_args: tuple[str, ...] = ()
+    nproc_per_node: int | str | None = None
 
     def to_cli_args(self) -> list[str]:
         """Render the invocation as ``spectramr`` CLI arguments (no program name)."""
@@ -68,6 +73,12 @@ class SpectraMRInvocation:
             args += ["--config", self.config]
         args += list(self.extra_args)
         return args
+
+    def interpreter_args(self, master_port: int | str) -> list[str]:
+        """What follows ``python``, without the CLI arguments; a process group uses the port."""
+        if self.nproc_per_node is None:
+            return ["-m", "spectramr.cli"]
+        return process_group_args(self.nproc_per_node, master_port)
 
 
 @dataclass(frozen=True)
@@ -254,6 +265,11 @@ class _ContainerBackend:
         *,
         dry_run: bool = False,
     ) -> RunHandle:
+        if invocation.nproc_per_node is not None:
+            raise ValueError(
+                f"--where {self.name} cannot start a process group: the image's entrypoint runs "
+                "spectramr.cli directly, not torch.distributed.run. Use --where local or slurm."
+            )
         cmd = self.build_command(invocation, resources)
         if dry_run:
             return RunHandle(self.name, command=cmd)
@@ -401,7 +417,9 @@ class SlurmBackend:
 
     def build_script(self, invocation: SpectraMRInvocation, resources: ResourceSpec) -> str:
         header = self.render_directives(resources, job_name=f"spectramr-{invocation.verb}")
-        cli = "python -m spectramr.cli " + " ".join(shlex.quote(a) for a in invocation.to_cli_args())
+        # Evaluated on the node: the job id keeps two jobs on one node off the same port.
+        interpreter = invocation.interpreter_args('"$(( 20000 + SLURM_JOB_ID % 20000 ))"')
+        cli = " ".join(["python", *interpreter, *map(shlex.quote, invocation.to_cli_args())])
         return header + "\nset -euo pipefail\n" + f"{cli}\n"
 
     def submit_script(

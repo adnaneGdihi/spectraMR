@@ -28,10 +28,10 @@ def test_kl_weight_linearly_anneals_with_iteration() -> None:
         kl_anneal_steps=100,
     )
     c = _computer(vae_ns)
-    assert c._get_loss_weight("kl", 0, 0) == 0.0  # start
-    assert abs(c._get_loss_weight("kl", 0, 50) - 0.5) < 1e-6  # halfway
-    assert c._get_loss_weight("kl", 0, 100) == 1.0  # end
-    assert c._get_loss_weight("kl", 0, 500) == 1.0  # clamped past warmup
+    assert c._get_loss_weight("kl", 0, iteration=0) == 0.0  # start
+    assert abs(c._get_loss_weight("kl", 0, iteration=50) - 0.5) < 1e-6  # halfway
+    assert c._get_loss_weight("kl", 0, iteration=100) == 1.0  # end
+    assert c._get_loss_weight("kl", 0, iteration=500) == 1.0  # clamped past warmup
 
 
 def test_kl_weight_constant_when_anneal_disabled() -> None:
@@ -43,5 +43,5 @@ def test_kl_weight_constant_when_anneal_disabled() -> None:
     )
     c = _computer(vae_ns)
     # Without annealing the weight is kl_beta_end regardless of iteration.
-    assert c._get_loss_weight("kl", 0, 0) == 0.25
-    assert c._get_loss_weight("kl", 0, 9999) == 0.25
+    assert c._get_loss_weight("kl", 0, iteration=0) == 0.25
+    assert c._get_loss_weight("kl", 0, iteration=9999) == 0.25

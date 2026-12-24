@@ -52,12 +52,6 @@ from spectramr.models.losses.registry import register_loss
 
 @register_loss(
     name="frontdoor_criterion",
-    aliases=[
-        "front_door_adjustment",
-        "pearl_frontdoor",
-        "frontdoor_federated_loss",
-        "frontdoor_scanner_loss",
-    ],
     domain="image",
 )
 class FrontdoorCriterionLoss(nn.Module):

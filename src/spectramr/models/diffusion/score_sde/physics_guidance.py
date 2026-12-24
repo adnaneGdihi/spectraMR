@@ -95,14 +95,6 @@ class BlochGuidance(nn.Module):
         te_hf: float = 100.0,
         sequence_type: str = "SE",
     ):
-        """__init__.
-
-        Args:
-            dictionary (BlochDictionary): Description.
-            tr_hf (float): Description.
-            te_hf (float): Description.
-            sequence_type (str): Description.
-        """
         super().__init__()
         self.dictionary = dictionary
         self.tr_hf = tr_hf
@@ -127,24 +119,7 @@ class BlochGuidance(nn.Module):
             scale: Guidance scale (lambda).
 
         Returns:
-            Gradient tensor of same shape as x.
-
-        forward method for BlochGuidance.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            y_obs (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            tr_vlf (float): Expected input tensor.
-            te_vlf (float): Expected input tensor.
-            scale (float): Expected input tensor.
-
-        Returns:
-            Float[Tensor, 'B C D H W']: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Gradient tensor of same shape as x."""
         # We need gradients w.r.t x
         x_in = x.detach().requires_grad_(True)
 

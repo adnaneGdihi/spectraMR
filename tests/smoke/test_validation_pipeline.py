@@ -112,7 +112,7 @@ def create_base_config(test_dir, training_mode="diffusion", strategy_class=None,
             "model_type": "standard_unet",
             "in_channels": 2,
             "out_channels": 2,
-            "model_kwargs": {"features": (16, 32), "depth": 2},
+            "model_kwargs": {"features": (16, 32), "depth": 1},
         },
         # CPU is a deliberate opt-in under the accelerated-run contract, and
         # `run.device` is the leaf that carries it. This block previously said
@@ -123,8 +123,8 @@ def create_base_config(test_dir, training_mode="diffusion", strategy_class=None,
         "run": {"device": "cpu"},
         "data": {
             "dataset_type": "fastmri_knee",
-            "batch_size": 2,
-            "patch_size": [32, 32, 1],
+            "loader": {"batch_size": 2},
+            "sampling": {"patch_size": [32, 32, 1]},
         },
         "training": {
             "max_iterations": 2,
@@ -132,14 +132,14 @@ def create_base_config(test_dir, training_mode="diffusion", strategy_class=None,
             "output_dir": test_dir,
             "strategy_class": strategy_class
             or "spectramr.infrastructure.training.strategies.DiffusionTrainingStrategy",
-            "diffusion": {"num_timesteps": 100},
+            "diffusion": {"timesteps": 100},
             "latent": {"latent_dim": 256},
         },
         "validation": {
             # `eval_interval` is the v6.0 schema field name; `val_interval` was
             # the legacy alias and is now rejected by ValidationConfigSchema.
-            "eval_interval": 1,
-            "enable_visualization": False,
+            "schedule": {"interval_steps": 1},
+            "visualization": {"enabled": False},
         },
         "acceleration": {
             # The diffusion strategy reads max_acceleration / base_acceleration
@@ -150,20 +150,25 @@ def create_base_config(test_dir, training_mode="diffusion", strategy_class=None,
             "max_acceleration": 8.0,
             "acceleration_factor": 4.0,
         },
-        "optimization": {"learning_rate": 1e-4},
+        "optimization": {"optimizer": {"learning_rate": 1e-4}},
+        # The lambda surface weights terms but builds none; a list declares what trains.
         "losses": {
-            "reconstruction": {"lambda_l1": 1.0, "enable_l1": True},
+            "policy": {"output_domain": "image"},
+            "image_losses": [{"name": "l1", "weight": 1.0}],
             "diffusion": {"lambda_mse": 1.0, "enable_diffusion_loss": True},
         },
         "logging": {
-            "log_interval": 1,
-            "silent": True,
-            "log_to_console": False,
-            "enable_experiment_tracking": False,
+            "intervals": {"log": 1},
+            "sinks": {"silent": True, "to_console": False},
+            "tracking": {"enabled": False},
         },
         "checkpoint": {"save_interval": 100, "enabled": False},
         "loss_logging": {"enabled": False},
     }
+
+    # Only the diffusion strategy reads training.diffusion; the others refuse it.
+    if strategy_class is not None and not strategy_class.endswith("DiffusionTrainingStrategy"):
+        del config_dict["training"]["diffusion"]
 
     # Apply overrides
     for key, value in overrides.items():
@@ -224,6 +229,8 @@ class TestValidationPipeline(unittest.TestCase):
             self.test_dir,
             training_mode="reconstruction",
             strategy_class="spectramr.infrastructure.training.strategies.ReconstructionTrainingStrategy",
+            # The loader serves images; a k-space dataset_type would make the strategy IFFT them.
+            data={"dataset_type": "synthetic"},
         )
 
         print("\n[TEST] Running reconstruction strategy validation test...")
@@ -263,6 +270,8 @@ class TestValidationPipeline(unittest.TestCase):
             self.test_dir,
             training_mode="vae",
             strategy_class="spectramr.infrastructure.training.strategies.VAETrainingStrategy",
+            # A plain U-Net has no posterior, so L1 is the whole objective: train it from step 0.
+            losses={"reconstruction": {"warmup_losses": []}},
         )
 
         print("\n[TEST] Running VAE strategy validation test...")
@@ -296,7 +305,7 @@ class TestValidationPipeline(unittest.TestCase):
         config = create_base_config(
             self.test_dir,
             training={"max_iterations": 4},
-            validation={"eval_interval": 2},
+            validation={"schedule": {"interval_steps": 2}},
         )
 
         print("\n[TEST] Running validation interval test...")

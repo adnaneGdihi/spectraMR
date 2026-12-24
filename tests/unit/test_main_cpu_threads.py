@@ -21,9 +21,9 @@ pytestmark = pytest.mark.unit
 _SCHEDULER_ENV = (*ALLOC_CPU_ENV, "LOCAL_WORLD_SIZE")
 
 _PROBE = (
-    "import os, spectramr.main, torch; "
+    "import os, spectramr.main, spectramr_io, torch; "
     "print(os.environ['OMP_NUM_THREADS'], os.environ['MKL_NUM_THREADS'], "
-    "os.environ['OPENBLAS_NUM_THREADS'], torch.get_num_threads())"
+    "os.environ['OPENBLAS_NUM_THREADS'], spectramr_io.num_threads(), torch.get_num_threads())"
 )
 
 
@@ -33,7 +33,9 @@ def _import_main(**env: str) -> subprocess.CompletedProcess[str]:
         for k, v in os.environ.items()
         if k != "SPECTRAMR_CPU_THREADS" and k not in _SCHEDULER_ENV
     }
-    child_env["PYTHONPATH"] = str(Path(spectramr.__file__).resolve().parents[1])
+    child_env["PYTHONPATH"] = os.pathsep.join(
+        [str(Path(spectramr.__file__).resolve().parents[1]), os.environ.get("PYTHONPATH", "")]
+    )
     child_env["SPECTRAMR_SUPPRESS_CLINICAL_WARNING"] = "1"
     child_env.update(env)
     return subprocess.run(
@@ -49,19 +51,19 @@ def _import_main(**env: str) -> subprocess.CompletedProcess[str]:
 def test_default_pins_every_library_to_one_thread() -> None:
     result = _import_main()
     assert result.returncode == 0, result.stderr
-    assert result.stdout.split()[-4:] == ["1", "1", "1", "1"]
+    assert result.stdout.split()[-5:] == ["1"] * 5
 
 
 def test_slurm_grant_reaches_the_env_vars_and_torch() -> None:
     result = _import_main(SLURM_CPUS_PER_TASK="2")
     assert result.returncode == 0, result.stderr
-    assert result.stdout.split()[-4:] == ["2", "2", "2", "2"]
+    assert result.stdout.split()[-5:] == ["2"] * 5
 
 
 def test_override_reaches_the_env_vars_and_torch() -> None:
     result = _import_main(SPECTRAMR_CPU_THREADS="3")
     assert result.returncode == 0, result.stderr
-    assert result.stdout.split()[-4:] == ["3", "3", "3", "3"]
+    assert result.stdout.split()[-5:] == ["3"] * 5
 
 
 def test_a_malformed_override_fails_the_import() -> None:

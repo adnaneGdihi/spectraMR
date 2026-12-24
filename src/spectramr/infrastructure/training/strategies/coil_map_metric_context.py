@@ -16,7 +16,6 @@ from typing import Any
 import torch
 
 from spectramr.core.metrics.context import MetricContext
-from spectramr.core.metrics.registry import MetricsRegistry
 from spectramr.infrastructure.physics.coil_sensitivity import (
     estimate_smaps_calibrated,
     resolve_estimation_settings,
@@ -24,7 +23,12 @@ from spectramr.infrastructure.physics.coil_sensitivity import (
 from spectramr.infrastructure.physics.fft_ops import fft2c
 from spectramr.infrastructure.training.utils.kspace_view import log_scaling_enabled
 
-__all__ = ["COIL_MAP_METRICS", "coil_map_metric_context", "configured_coil_map_metrics"]
+__all__ = [
+    "COIL_MAP_METRICS",
+    "coil_map_metric_context",
+    "configured_coil_map_metrics",
+    "routes_coil_map_metric",
+]
 
 #: Registered metrics that read ``MetricContext.coil_maps`` from this seam.
 COIL_MAP_METRICS: tuple[str, ...] = ("g_factor",)
@@ -34,17 +38,21 @@ COIL_MAP_METRICS: tuple[str, ...] = ("g_factor",)
 DEFAULT_ESTIMATION_METHOD = "espirit"
 
 
+def routes_coil_map_metric(name: str) -> bool:
+    """Whether this seam supplies everything ``name`` declares it needs."""
+    return name.lower() in COIL_MAP_METRICS
+
+
 def configured_coil_map_metrics(computer: Any) -> tuple[str, ...]:
-    """The enabled specs of ``computer`` that need coil maps (aliases resolved)."""
+    """The enabled specs of ``computer`` that need coil maps."""
     if computer is None:
         return ()
-    wanted = {name: {name, *MetricsRegistry.get_aliases(name)} for name in COIL_MAP_METRICS}
     found: list[str] = []
     for spec in computer.config.metrics:
         if not spec.enabled:
             continue
         lookup = spec.name.lower()
-        found.extend(name for name, names in wanted.items() if lookup in names)
+        found.extend(name for name in COIL_MAP_METRICS if lookup == name)
     return tuple(found)
 
 

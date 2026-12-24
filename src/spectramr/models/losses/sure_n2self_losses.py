@@ -40,7 +40,7 @@ import torch.nn as nn
 from spectramr.models.losses.registry import register_loss
 
 
-@register_loss(name="sure", aliases=["SURELoss", "stein_unbiased_risk"], domain="image")
+@register_loss(name="sure", domain="image")
 class SURELoss(nn.Module):
     r"""Stein's Unbiased Risk Estimator.
 
@@ -123,7 +123,6 @@ class SURELoss(nn.Module):
 
 @register_loss(
     name="noise2self",
-    aliases=["Noise2SelfLoss", "j_invariant", "n2self"],
     domain="image",
 )
 class Noise2SelfLoss(nn.Module):
@@ -170,7 +169,6 @@ class Noise2SelfLoss(nn.Module):
 
 @register_loss(
     name="gsure_kspace",
-    aliases=["ncchi_gsure", "GSUREKspaceLoss"],
     domain="kspace",
 )
 class GSUREKspaceLoss(nn.Module):

@@ -22,7 +22,7 @@ class TestDataConfigSchema:
         # ever running -- the vacuous shape that turned 1282 red tests into 1282
         # that checked nothing. The second line is what actually exercises it.
         assert schema.source.root == "./data"
-        assert DataConfigSchema(data_root="/tmp/legacy").source.root == "/tmp/legacy"
+        assert DataConfigSchema(source={"root": "/tmp/legacy"}).source.root == "/tmp/legacy"
         assert schema.loader.batch_size == 4
 
     def test_slice_2d_defaults_off_and_accepts_true(self):
@@ -37,8 +37,8 @@ class TestDataConfigSchema:
     def test_custom_values(self):
         schema = DataConfigSchema(
             dataset_type="fastmri_kspace",
-            data_root="/tmp/data",
-            batch_size=16,
+            source={"root": "/tmp/data"},
+            loader={"batch_size": 16},
         )
         # "fastmri_kspace" alias gets normalized to "kspace" when explicitly set
         assert schema.dataset_type == "kspace"
@@ -51,7 +51,7 @@ class TestDataConfigSchema:
 
     def test_validation_batch_size(self):
         with pytest.raises(ValidationError):
-            DataConfigSchema(batch_size=0)
+            DataConfigSchema(loader={"batch_size": 0})
 
     def test_manifest_roles(self):
         roles = {
@@ -102,11 +102,18 @@ class TestDatasetSourceSchema:
         with pytest.raises(ValidationError):
             DatasetSourceSchema(variant="bogus_variant_xyz")
 
-    def test_validate_variant_accepts_canonical_and_alias(self):
-        """A known variant and a known alias still validate."""
+    def test_data_path_is_refused_and_names_path(self):
+        """One key per dataset folder: `path` stays, `data_path` is a raise record."""
+        assert DatasetSourceSchema(path="/data/a").path == "/data/a"
+        assert "data_path" not in DatasetSourceSchema.model_fields
+        with pytest.raises(ValidationError, match=r"data\.datasets\.path"):
+            DatasetSourceSchema(data_path="/data/a")
+
+    def test_validate_variant_accepts_canonical_and_refuses_the_retired_alias(self):
+        """A canonical variant validates; the retired '2d' spelling raises."""
         assert DatasetSourceSchema(variant="2d_slices").variant == "2d_slices"
-        # '2d' is an alias mapped to the canonical '2d_slices'.
-        assert DatasetSourceSchema(variant="2d").variant == "2d_slices"
+        with pytest.raises(ValidationError):
+            DatasetSourceSchema(variant="2d")
 
 
 class TestCachingPolicy:
@@ -140,14 +147,14 @@ class TestQueueLengthLoadTimeRejection:
 
     def test_queue_length_zero_rejected(self):
         with pytest.raises(ValidationError, match="queue_length"):
-            DataConfigSchema(queue_length=0)
+            DataConfigSchema(sampling={"queue_length": 0})
 
     def test_queue_length_negative_rejected(self):
         with pytest.raises(ValidationError, match="queue_length"):
-            DataConfigSchema(queue_length=-1)
+            DataConfigSchema(sampling={"queue_length": -1})
 
     def test_queue_length_positive_accepted(self):
-        assert DataConfigSchema(queue_length=1).sampling.queue_length == 1
+        assert DataConfigSchema(sampling={"queue_length": 1}).sampling.queue_length == 1
 
 
 # ---------------------------------------------------------------------------
@@ -162,14 +169,13 @@ def test_loso_subject_is_distinct_from_the_site_based_loso() -> None:
     assert (
         DataConfigSchema(
             dataset_type="nifti_paired",
-            split_strategy="loso_subject",
-            split={"loso_fold": 0},
+            split={"type": "loso_subject", "loso_fold": 0},
         ).split.type
         == "loso_subject"
     )
     # the site variant still demands its own companion field
     with pytest.raises(ValidationError, match="holdout_site"):
-        DataConfigSchema(dataset_type="nifti_paired", split_strategy="loso")
+        DataConfigSchema(dataset_type="nifti_paired", split={"type": "loso"})
 
 
 def test_loso_subject_requires_exactly_one_selector() -> None:
@@ -178,12 +184,11 @@ def test_loso_subject_requires_exactly_one_selector() -> None:
     from spectramr.config.schemas.data import DataConfigSchema
 
     with pytest.raises(ValidationError, match="EXACTLY ONE"):
-        DataConfigSchema(dataset_type="nifti_paired", split_strategy="loso_subject")
+        DataConfigSchema(dataset_type="nifti_paired", split={"type": "loso_subject"})
     with pytest.raises(ValidationError, match="EXACTLY ONE"):
         DataConfigSchema(
             dataset_type="nifti_paired",
-            split_strategy="loso_subject",
-            split={"loso_fold": 0, "holdout_subject": "0011"},
+            split={"loso_fold": 0, "holdout_subject": "0011", "type": "loso_subject"},
         )
 
 
@@ -237,22 +242,34 @@ class TestDataSplitSubBlock:
                 "is the problem this move exists to remove"
             )
 
-    def test_the_legacy_document_still_loads_into_the_new_home(self) -> None:
+    @pytest.mark.parametrize(
+        ("legacy", "canonical"),
+        [
+            ("split_strategy", "data.split.type"),
+            ("validation_split", "data.split.validation_fraction"),
+        ],
+    )
+    def test_the_legacy_spelling_is_refused_naming_the_new_home(self, legacy, canonical) -> None:
+        from spectramr.config.schemas.data import DataConfigSchema
+
+        value = "loso_subject" if legacy == "split_strategy" else 0.25
+        with pytest.raises(ValidationError, match=canonical.replace(".", r"\.")):
+            DataConfigSchema(dataset_type="nifti_paired", **{legacy: value})
+
+    def test_a_canonical_split_block_loads_every_field(self) -> None:
         from spectramr.config.schemas.data import DataConfigSchema
 
         cfg = DataConfigSchema(
             dataset_type="nifti_paired",
-            split_strategy="loso_subject",  # legacy, still folds
-            validation_split=0.25,  # legacy, still folds, AND renamed
-            split={"loso_fold": 2, "max_train_subjects": 4},
+            split={
+                "type": "loso_subject",
+                "validation_fraction": 0.25,
+                "loso_fold": 2,
+                "max_train_subjects": 4,
+            },
         )
         assert cfg.split.type == "loso_subject"
         assert cfg.split.validation_fraction == 0.25
-        # Declared canonically because `data.loso_fold` and
-        # `data.max_train_subjects` were promoted to `raise` once their corpus
-        # count hit zero. They stay in the assertions -- this test also pins
-        # that a fold MERGES into a partially-authored `split:` rather than
-        # replacing it.
         assert cfg.split.loso_fold == 2
         assert cfg.split.max_train_subjects == 4
 
@@ -267,7 +284,7 @@ class TestDataSplitSubBlock:
         assert cfg.split.holdout_site == "siteA"
         assert cfg.split.validation_fraction == 0.2
 
-    def test_the_validator_still_fires_through_both_spellings(self) -> None:
+    def test_the_validator_still_fires(self) -> None:
         """The move must not weaken the companion-field checks.
 
         These are the guards that stop a run silently validating on training
@@ -275,15 +292,10 @@ class TestDataSplitSubBlock:
         """
         from spectramr.config.schemas.data import DataConfigSchema
 
-        for kwargs in (
-            {"split_strategy": "loso"},  # legacy spelling
-            {"split": {"type": "loso"}},  # canonical
-        ):
-            with pytest.raises(ValidationError, match="holdout_site"):
-                DataConfigSchema(dataset_type="nifti_paired", **kwargs)
+        with pytest.raises(ValidationError, match="holdout_site"):
+            DataConfigSchema(dataset_type="nifti_paired", split={"type": "loso"})
 
         for kwargs in (
-            {"split_strategy": "loso_subject"},
             {"split": {"type": "loso_subject"}},
             {"split": {"type": "loso_subject", "loso_fold": 0, "holdout_subject": "x"}},
         ):

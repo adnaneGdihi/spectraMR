@@ -132,7 +132,7 @@ def test_jepa_raises_when_batch_is_not_dict() -> None:
 def test_jepa_raises_when_input_key_missing() -> None:
     """Dict batch lacking ``input``/``image`` keys must raise ``KeyError``."""
     s = _make_jepa_strategy(generator=nn.Conv2d(1, 4, 3, padding=1))
-    with pytest.raises(KeyError, match="missing both 'input' and 'image'"):
+    with pytest.raises(KeyError, match="missing the 'input' key"):
         s._compute_losses_impl({"foo": torch.randn(1, 1, 8, 8)})
 
 

@@ -7,7 +7,6 @@ import torch
 import torch.nn as nn
 
 from spectramr.models.generators.prompt_lora_fno import PROMPT_KWARG, PromptLoRAHermitianFNO
-from spectramr.models.registry import get_model_class, is_strict_kwargs
 
 
 def _model(**overrides) -> PromptLoRAHermitianFNO:
@@ -29,11 +28,6 @@ def _prompts() -> tuple[torch.Tensor, torch.Tensor]:
     a = torch.tensor([[2750.0, 27.0, 90.0, 2.89], [2750.0, 27.0, 90.0, 2.89]])
     b = torch.tensor([[3000.0, 33.0, 140.0, 1.49], [3000.0, 33.0, 140.0, 1.49]])
     return a, b
-
-
-def test_registered_with_strict_kwargs() -> None:
-    assert get_model_class("prompt_lora_hermitian_fno") is PromptLoRAHermitianFNO
-    assert is_strict_kwargs("prompt_lora_hermitian_fno")
 
 
 def test_prompt_has_no_effect_at_init_and_does_after_the_update_moves() -> None:

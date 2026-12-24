@@ -35,10 +35,8 @@ class ParameterEstimator(nn.Module):
     """
 
     def __init__(self, in_channels=1, with_b1: bool = False):
-        """__init__.
-
+        """
         Args:
-            in_channels (Any): Description.
             with_b1: also emit a fourth channel, the relative transmit field.
         """
         super().__init__()

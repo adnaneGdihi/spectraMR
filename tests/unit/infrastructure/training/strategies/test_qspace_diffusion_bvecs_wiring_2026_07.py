@@ -30,16 +30,13 @@ N_DIR = 15  # enough directions for max_order=4 (K=15 SH coefficients)
 
 def _write_dwi_subject(tmp_path: Path, sub: str, directions: torch.Tensor):
     """Write a NIfTI + .bval/.bvec for ``directions`` (N,3); return the Subject."""
-    try:
-        import nibabel as nib
-        import numpy as np
-        import torchio as tio
-    except ImportError:  # pragma: no cover
-        pytest.skip("nibabel/torchio not installed")
+    import numpy as np
+
+    from tests.utils import nifti_fixture as nii
 
     img_path = tmp_path / f"{sub}_dwi.nii.gz"
-    nib.save(  # type: ignore[no-untyped-call]
-        nib.Nifti1Image(
+    nii.save(  # type: ignore[no-untyped-call]
+        nii.Nifti1Image(
             np.zeros((4, 4, 2, directions.shape[0]), dtype=np.float32), affine=np.eye(4)
         ),
         str(img_path),
@@ -52,6 +49,8 @@ def _write_dwi_subject(tmp_path: Path, sub: str, directions: torch.Tensor):
         for ax in range(3)
     ]
     (tmp_path / f"{sub}_dwi.bvec").write_text("\n".join(rows) + "\n")
+    import spectramr.data.plane as tio
+
     return tio.Subject(input=tio.ScalarImage(str(img_path)))
 
 
@@ -74,7 +73,7 @@ def _collated_bvectors_from_transform(
     tmp_path: Path, dirs_per_sample: list[torch.Tensor]
 ):
     """Transform each sample's sidecars, then collate the way the dataloader does."""
-    from spectramr.data.transforms.dwi_metadata import LoadDWIMetadata
+    from spectramr.data.plane.project.dwi_metadata import LoadDWIMetadata
 
     load = LoadDWIMetadata()
     per_sample = []

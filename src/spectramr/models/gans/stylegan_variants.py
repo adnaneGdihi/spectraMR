@@ -20,15 +20,6 @@ class ModulatedConv2d(nn.Module):
         style_dim,
         demodulate=True,
     ):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            out_channels (Any): Description.
-            kernel_size (Any): Description.
-            style_dim (Any): Description.
-            demodulate (Any): Description.
-        """
         super().__init__()
         self.out_channels = out_channels
         self.kernel_size = kernel_size
@@ -41,27 +32,6 @@ class ModulatedConv2d(nn.Module):
         )
 
     def forward(self, x, style):
-        """forward.
-
-        Args:
-            x (Any): Description.
-            style (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for ModulatedConv2d.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            style (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         batch, in_channels, height, width = x.shape
 
         style = self.style(style).view(batch, 1, in_channels, 1, 1)
@@ -89,13 +59,6 @@ class ToRGB(nn.Module):
     """ToRGB class."""
 
     def __init__(self, in_channels, style_dim, out_channels=1):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            style_dim (Any): Description.
-            out_channels (Any): Description.
-        """
         super().__init__()
         self.conv = ModulatedConv2d(
             in_channels,
@@ -107,27 +70,6 @@ class ToRGB(nn.Module):
         self.bias = nn.Parameter(torch.zeros(1, out_channels, 1, 1))
 
     def forward(self, x, style):
-        """forward.
-
-        Args:
-            x (Any): Description.
-            style (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for ToRGB.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            style (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = self.conv(x, style)
         return x + self.bias
 
@@ -136,13 +78,6 @@ class GeneratorBlock(nn.Module):
     """GeneratorBlock class."""
 
     def __init__(self, in_channels, out_channels, style_dim):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            out_channels (Any): Description.
-            style_dim (Any): Description.
-        """
         super().__init__()
         self.up = nn.Upsample(scale_factor=2, mode="bilinear", align_corners=False)
         self.conv1 = ModulatedConv2d(in_channels, out_channels, 3, style_dim)
@@ -153,29 +88,6 @@ class GeneratorBlock(nn.Module):
         self.to_rgb = ToRGB(out_channels, style_dim)
 
     def forward(self, x, style, noise):
-        """forward.
-
-        Args:
-            x (Any): Description.
-            style (Any): Description.
-            noise (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for GeneratorBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            style (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            noise (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = self.up(x)
         x = self.conv1(x, style)
         x = x + self.noise1 * noise
@@ -198,24 +110,15 @@ class StyleGAN2Generator(IGenerator, nn.Module):
     Dependency Inversion: Depends on abstractions, not concretions
     """
 
-    def __init__(self, z_dim, style_dim, n_mlp, out_size, out_channels=1):
-        """__init__.
-
-        Args:
-            z_dim (Any): Description.
-            style_dim (Any): Description.
-            n_mlp (Any): Description.
-            out_size (Any): Description.
-            out_channels (Any): Description.
-        """
+    def __init__(self, latent_dim, style_dim, num_mlp, out_size, out_channels=1):
         super().__init__()
-        self.z_dim = z_dim
+        self.z_dim = latent_dim
         self.style_dim = style_dim
         self.out_size = out_size
         self.out_channels = out_channels
 
-        layers = [nn.Linear(z_dim, style_dim), nn.LeakyReLU(0.2)]
-        for _ in range(n_mlp - 1):
+        layers = [nn.Linear(latent_dim, style_dim), nn.LeakyReLU(0.2)]
+        for _ in range(num_mlp - 1):
             layers.extend([nn.Linear(style_dim, style_dim), nn.LeakyReLU(0.2)])
         self.style_mlp = nn.Sequential(*layers)
 
@@ -243,33 +146,9 @@ class StyleGAN2Generator(IGenerator, nn.Module):
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "StyleGAN2Generator"
 
     def forward(self, z):
-        """forward.
-
-        Args:
-            z (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for StyleGAN2Generator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            z (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         styles = self.style_mlp(z)
         x = self.input.repeat(z.shape[0], 1, 1, 1)
         rgb = None
@@ -323,12 +202,6 @@ class StyleGANDiscriminator(IDiscriminator, nn.Module):
     """
 
     def __init__(self, in_size, in_channels=1):
-        """__init__.
-
-        Args:
-            in_size (Any): Description.
-            in_channels (Any): Description.
-        """
         super().__init__()
         self.in_size = in_size
         self.in_channels = in_channels
@@ -361,33 +234,9 @@ class StyleGANDiscriminator(IDiscriminator, nn.Module):
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "StyleGANDiscriminator"
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for StyleGANDiscriminator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = self.convs(x)
         x = self.final_conv(x)
         x = x.view(x.shape[0], -1)
@@ -430,17 +279,6 @@ def get_stylegan2_pair(
     in_channels=1,
     **kwargs,
 ):
-    """get_stylegan2_pair.
-
-    Args:
-        z_dim (Any): Description.
-        style_dim (Any): Description.
-        n_mlp (Any): Description.
-        out_size (Any): Description.
-        in_channels (Any): Description.
-    Returns:
-        Any: Description.
-    """
     generator = StyleGAN2Generator(
         z_dim,
         style_dim,
@@ -456,13 +294,6 @@ class StyleKANMLP(nn.Module):
     """StyleKANMLP class."""
 
     def __init__(self, z_dim, style_dim, n_mlp):
-        """__init__.
-
-        Args:
-            z_dim (Any): Description.
-            style_dim (Any): Description.
-            n_mlp (Any): Description.
-        """
         super().__init__()
         layers = [FastKANLayer(z_dim, style_dim)]
         for _ in range(n_mlp - 1):
@@ -470,25 +301,6 @@ class StyleKANMLP(nn.Module):
         self.net = nn.Sequential(*layers)
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for StyleKANMLP.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.net(x)
 
 
@@ -503,18 +315,9 @@ class StyleGANKANGenerator(StyleGAN2Generator):
     Dependency Inversion: Depends on abstractions, not concretions
     """
 
-    def __init__(self, z_dim, style_dim, n_mlp, out_size, out_channels=1):
-        """__init__.
-
-        Args:
-            z_dim (Any): Description.
-            style_dim (Any): Description.
-            n_mlp (Any): Description.
-            out_size (Any): Description.
-            out_channels (Any): Description.
-        """
-        super().__init__(z_dim, style_dim, n_mlp, out_size, out_channels)
-        self.style_mlp = StyleKANMLP(z_dim, style_dim, n_mlp)
+    def __init__(self, latent_dim, style_dim, num_mlp, out_size, out_channels=1):
+        super().__init__(latent_dim, style_dim, num_mlp, out_size, out_channels)
+        self.style_mlp = StyleKANMLP(latent_dim, style_dim, num_mlp)
 
 
 def get_stylegan_kan_pair(
@@ -525,17 +328,6 @@ def get_stylegan_kan_pair(
     in_channels=1,
     **kwargs,
 ):
-    """get_stylegan_kan_pair.
-
-    Args:
-        z_dim (Any): Description.
-        style_dim (Any): Description.
-        n_mlp (Any): Description.
-        out_size (Any): Description.
-        in_channels (Any): Description.
-    Returns:
-        Any: Description.
-    """
     generator = StyleGANKANGenerator(
         z_dim,
         style_dim,

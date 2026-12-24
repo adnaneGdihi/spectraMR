@@ -31,7 +31,7 @@ def _make(num_modes=4, rank=8, bins=16, c=1, h=8, w=8, contrasts=3):
 
 def test_registered_in_model_registry():
     assert "bch_operator_conditioner" in MODEL_REGISTRY
-    assert MODEL_REGISTRY["bch_operator_conditioner"]["mode"] == "operator_id"
+    assert MODEL_REGISTRY["bch_operator_conditioner"]["mode"] == "operator_id_bch"
 
 
 def test_forward_output_shapes_and_ranges():

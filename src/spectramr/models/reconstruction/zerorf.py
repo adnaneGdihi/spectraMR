@@ -13,13 +13,6 @@ class TensorVM(nn.Module):
     """
 
     def __init__(self, dim: list[int], rank: int = 16, init_scale: float = 0.1):
-        """__init__.
-
-        Args:
-            dim (list[int]): Description.
-            rank (int): Description.
-            init_scale (float): Description.
-        """
         super().__init__()
         self.dim = dim  # [D, H, W]
         self.rank = rank
@@ -121,13 +114,6 @@ class GridGenerator(nn.Module):
     """
 
     def __init__(self, output_shapes: dict, latent_dim: int = 64, hidden_dim: int = 128):
-        """__init__.
-
-        Args:
-            output_shapes (dict): Description.
-            latent_dim (int): Description.
-            hidden_dim (int): Description.
-        """
         super().__init__()
         self.output_shapes = output_shapes
         self.latent_dim = latent_dim
@@ -159,20 +145,7 @@ class GridGenerator(nn.Module):
         Args:
             z: [1, latent_dim] noise vector
         Returns:
-            dict of tensors matching output_shapes
-
-        forward method for GridGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            z (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            dict of tensors matching output_shapes"""
         raw_out = self.net(z)  # [1, total_params]
 
         # Split
@@ -201,7 +174,6 @@ class ZeroRFReconstructor(nn.Module):
         volume_shape: tuple[int, int, int] | None = None,
         rank: int = 16,
         latent_dim: int = 64,
-        **kwargs,
     ):
         """Initialize ZeroRF reconstructor.
 

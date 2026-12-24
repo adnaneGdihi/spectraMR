@@ -3,8 +3,10 @@
 Any layer calls :func:`record`. It costs one ``ContextVar`` read and returns when no
 trace is active, so the call sites stay in the hot path on every step; only a step the
 snapshot schedule selects opens a trace (``infrastructure/training/snapshot``), and only
-then are tensors cloned to the host. The writer renders the stages in the order they
-were recorded, which is the order the data flowed.
+then are tensors copied to the host. A device tensor's copy is queued, not waited for, and a
+stage may defer work to the writer (``settle``); the writer thread calls
+:meth:`SnapshotTrace.settle` before it reads a value. It renders the stages in the order
+they were recorded, which is the order the data flowed.
 
 Stage groups, in pipeline order: ``loader`` (dataset and transforms), ``batch`` (the
 collated batch), ``prepare`` (strategy-side preparation), ``model`` (forward hooks),
@@ -22,6 +24,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import torch
+
+from spectramr.core.device_backend import backend_for
 
 #: ``(label, num_channels, is_kspace[, log_compressed])`` -- one channel block of a
 #: tensor whose channel axis superposes rendering treatments (cold diffusion's
@@ -55,6 +59,8 @@ class Stage:
     views: dict[str, View]
     params: dict[str, Any]
     source: str
+    #: Run once on the writer thread before the stage is read; may prune ``tensors``.
+    settle: Callable[[Stage], None] | None = None
 
 
 @dataclass
@@ -76,6 +82,7 @@ class SnapshotTrace:
     #: Views a strategy declared for its model's input/output, consulted by the hooks.
     model_views: dict[str, View] = field(default_factory=dict)
     _seen: dict[tuple[str, str], int] = field(default_factory=dict)
+    _copies: list[Any] = field(default_factory=list)
 
     def add(
         self,
@@ -86,6 +93,7 @@ class SnapshotTrace:
         views: Mapping[str, View] | None,
         params: Mapping[str, Any] | None,
         source: str,
+        settle: Callable[[Stage], None] | None = None,
     ) -> None:
         key = (group, name)
         n = self._seen.get(key, 0)
@@ -106,14 +114,33 @@ class SnapshotTrace:
             return
         views = dict(views or {})
         self.stages.append(
-            Stage(group, name, kept, {k: views.get(k, IMAGE) for k in kept}, scalars, source)
+            Stage(
+                group, name, kept, {k: views.get(k, IMAGE) for k in kept}, scalars, source, settle
+            )
         )
 
     def _capture(self, t: torch.Tensor) -> torch.Tensor:
         t = t.detach()
         if self.batched and t.dim() >= 3 and t.shape[0] > 1:
             t = t[:1]
-        return t.to("cpu", copy=True)
+        if not t.is_cuda:
+            return t.to("cpu", copy=True)
+        # Queued on the producing stream, so later in-place kernels run after it; the pinned
+        # target makes the copy asynchronous and settle() waits on the event.
+        host = torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
+        host.copy_(t, non_blocking=True)
+        self._copies.append(backend_for(t.device).record_event(t.device))
+        return host
+
+    def settle(self) -> None:
+        """Wait for the queued device copies, then run each stage's deferred work. Idempotent."""
+        for done in self._copies:
+            done.synchronize()
+        self._copies.clear()
+        for stage in self.stages:
+            if stage.settle is not None:
+                fn, stage.settle = stage.settle, None
+                fn(stage)
 
 
 _ACTIVE: ContextVar[SnapshotTrace | None] = ContextVar("spectramr_snapshot_trace", default=None)
@@ -155,11 +182,13 @@ def record(
     views: Mapping[str, View] | None = None,
     params: Mapping[str, Any] | None = None,
     extra: Mapping[str, Any | Callable[[], Any]] | None = None,
+    settle: Callable[[Stage], None] | None = None,
 ) -> None:
     """Append one stage to the active trace; a no-op when none is active.
 
     ``extra`` values may be zero-arg callables; the writer resolves them, so a
-    host sync they need is paid only on a snapshot step.
+    host sync they need is paid only on a snapshot step. ``settle`` runs on the
+    writer thread before the stage is read (:meth:`SnapshotTrace.settle`).
     """
     trace = _ACTIVE.get()
     if trace is None:
@@ -171,7 +200,7 @@ def record(
         if caller
         else ""
     )
-    trace.add(group, name, tensors, views=views, params=params, source=source)
+    trace.add(group, name, tensors, views=views, params=params, source=source, settle=settle)
     if extra:
         trace.extra.update({f"{group}/{name}.{k}": v for k, v in extra.items()})
 

@@ -64,20 +64,19 @@ class ReconstructionInferenceStrategy(BaseInferenceStrategy):
         Returns:
             Model output tensor
         """
-        with torch.no_grad():
-            conditioning = {k: kwargs[k] for k in CONDITIONING_KEYS if k in kwargs}
-            output = self.model(input_tensor, **conditioning)
+        conditioning = {k: kwargs[k] for k in CONDITIONING_KEYS if k in kwargs}
+        output = self.model(input_tensor, **conditioning)
 
-            # Handle different model output formats
-            if isinstance(output, dict):
-                # Some models return dict with multiple outputs
-                if "reconstruction" in output:
-                    output = output["reconstruction"]
-                elif "output" in output:
-                    output = output["output"]
-                else:
-                    # Take first tensor value
-                    output = next(iter(output.values()))
+        # Handle different model output formats
+        if isinstance(output, dict):
+            # Some models return dict with multiple outputs
+            if "reconstruction" in output:
+                output = output["reconstruction"]
+            elif "output" in output:
+                output = output["output"]
+            else:
+                # Take first tensor value
+                output = next(iter(output.values()))
 
         return output
 

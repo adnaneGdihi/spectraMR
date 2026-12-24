@@ -13,14 +13,6 @@ class EnhancedLayerNorm(nn.Module):
     """
 
     def __init__(self, dim, eps=1e-6, elementwise_affine=True, strategy="pre"):
-        """__init__.
-
-        Args:
-            dim (Any): Description.
-            eps (Any): Description.
-            elementwise_affine (Any): Description.
-            strategy (Any): Description.
-        """
         super().__init__()
         self.strategy = strategy
         self.eps = eps
@@ -51,21 +43,7 @@ class EnhancedLayerNorm(nn.Module):
             layer_fn: Layer function (attention or FFN) to apply
 
         Returns:
-            Normalized output
-
-        forward method for EnhancedLayerNorm.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            layer_fn (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Normalized output"""
         if layer_fn is None:
             # Just apply normalization
             if self.strategy == "sandwich":
@@ -206,16 +184,6 @@ class WindowAttention(nn.Module):
         attn_drop=0.0,
         proj_drop=0.0,
     ):
-        """__init__.
-
-        Args:
-            dim (Any): Description.
-            window_size (Any): Description.
-            num_heads (Any): Description.
-            qkv_bias (Any): Description.
-            attn_drop (Any): Description.
-            proj_drop (Any): Description.
-        """
         super().__init__()
         self.dim = dim
         self.window_size = window_size
@@ -251,27 +219,6 @@ class WindowAttention(nn.Module):
         self.softmax = nn.Softmax(dim=-1)
 
     def forward(self, x, mask: torch.Tensor | None = None):
-        """forward.
-
-        Args:
-            x (Any): Description.
-            mask (Optional[torch.Tensor]): Description.
-        Returns:
-            Any: Description.
-
-        forward method for WindowAttention.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         B_, N, C = x.shape
         qkv = (
             self.qkv(x)
@@ -326,24 +273,6 @@ class SwinTransformerBlock(nn.Module):
         layer_norm_eps=1e-6,
         use_enhanced_layer_norm=True,
     ):
-        """__init__.
-
-        Args:
-            dim (Any): Description.
-            input_resolution (Any): Description.
-            num_heads (Any): Description.
-            window_size (Any): Description.
-            shift_size (Any): Description.
-            mlp_ratio (Any): Description.
-            qkv_bias (Any): Description.
-            drop (Any): Description.
-            attn_drop (Any): Description.
-            drop_path (Any): Description.
-            norm_layer (Any): Description.
-            layer_norm_strategy (Any): Description.
-            layer_norm_eps (Any): Description.
-            use_enhanced_layer_norm (Any): Description.
-        """
         super().__init__()
         self.dim = dim
         self.input_resolution = input_resolution
@@ -429,25 +358,6 @@ class SwinTransformerBlock(nn.Module):
         self.register_buffer("attn_mask", attn_mask)
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for SwinTransformerBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         H, W = self.input_resolution
         B, L, C = x.shape
         assert L == H * W, "input feature has wrong size"
@@ -499,13 +409,6 @@ class PatchMerging(nn.Module):
     """Patch Merging Layer for hierarchical feature maps."""
 
     def __init__(self, input_resolution, dim, norm_layer=nn.LayerNorm):
-        """__init__.
-
-        Args:
-            input_resolution (Any): Description.
-            dim (Any): Description.
-            norm_layer (Any): Description.
-        """
         super().__init__()
         self.input_resolution = input_resolution
         self.dim = dim
@@ -513,25 +416,6 @@ class PatchMerging(nn.Module):
         self.norm = norm_layer(4 * dim)
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for PatchMerging.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         H, W = self.input_resolution
         B, L, C = x.shape
         assert L == H * W, "input feature has wrong size"

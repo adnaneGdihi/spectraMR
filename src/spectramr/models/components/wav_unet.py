@@ -15,14 +15,6 @@ class DoubleConv(nn.Module):
         conv_class=WavKANConv2DLayer,
         dropout=0.0,
     ):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            out_channels (Any): Description.
-            conv_class (Any): Description.
-            dropout (Any): Description.
-        """
         super().__init__()
         self.conv = nn.Sequential(
             conv_class(
@@ -50,25 +42,6 @@ class DoubleConv(nn.Module):
         )
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for DoubleConv.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.conv(x)
 
 
@@ -82,14 +55,6 @@ class DownSample(nn.Module):
         conv_class=WavKANConv2DLayer,
         dropout=0.0,
     ):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            out_channels (Any): Description.
-            conv_class (Any): Description.
-            dropout (Any): Description.
-        """
         super().__init__()
         self.maxpool_conv = nn.Sequential(
             nn.MaxPool2d(2),
@@ -97,25 +62,6 @@ class DownSample(nn.Module):
         )
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for DownSample.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.maxpool_conv(x)
 
 
@@ -129,14 +75,6 @@ class UpSample(nn.Module):
         conv_class=WavKANConv2DLayer,
         dropout=0.0,
     ):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            out_channels (Any): Description.
-            conv_class (Any): Description.
-            dropout (Any): Description.
-        """
         super().__init__()
         self.up = nn.ConvTranspose2d(
             in_channels,
@@ -152,27 +90,6 @@ class UpSample(nn.Module):
         )
 
     def forward(self, x1, x2):
-        """forward.
-
-        Args:
-            x1 (Any): Description.
-            x2 (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for UpSample.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x1 (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            x2 (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x1 = self.up(x1)
 
         # Handling the case where sizes don't match perfectly
@@ -201,17 +118,6 @@ class Wav_Unet(nn.Module):
         conv_class=WavKANConv2DLayer,
         dropout_rate=0.2,
     ):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            out_channels (Any): Description.
-            bilinear (Any): Description.
-            opt (Any): Description.
-            norm_layer (Any): Description.
-            conv_class (Any): Description.
-            dropout_rate (Any): Description.
-        """
         super().__init__()
         self.opt = opt
 
@@ -246,37 +152,9 @@ class Wav_Unet(nn.Module):
         self.output_activation = nn.Tanh()
 
     def weight_norm(x):
-        """weight_norm.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-        """
         return x
 
     def forward(self, x, layers=None):
-        """forward.
-
-        Args:
-            x (Any): Description.
-            layers (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for Wav_Unet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            layers (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         if layers is None:
             layers = []
         x1 = self.inc(x)  # Encoder level 1
@@ -290,13 +168,6 @@ class Wav_Unet(nn.Module):
         return self.output_activation(x)
 
     def forward_checkpoint(self, x):
-        """forward_checkpoint.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-        """
         x1 = checkpoint(lambda x: self.dropout(self.inc(x)), x)
         x2 = checkpoint(lambda x: self.dropout(self.down1(x)), x1)
         x3 = checkpoint(lambda x: self.dropout(self.down2(x)), x2)

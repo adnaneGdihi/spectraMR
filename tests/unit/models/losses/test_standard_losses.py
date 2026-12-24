@@ -245,3 +245,9 @@ def test_the_supported_reductions_still_construct(cls: type, reduction: str) -> 
     a = torch.randn(2, 3, dtype=torch.complex64)
     out = cls(reduction=reduction)(a, a.conj())
     assert out.shape == (() if reduction != "none" else (2, 3))
+
+
+def test_total_variation_has_no_reduction_knob() -> None:
+    """Planted: a stored-and-never-read ``reduction`` makes ``reduction='sum'`` a silent no-op."""
+    with pytest.raises(TypeError):
+        TotalVariationLoss(reduction="sum")

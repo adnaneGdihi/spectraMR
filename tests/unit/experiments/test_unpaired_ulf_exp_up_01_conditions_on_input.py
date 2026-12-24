@@ -18,6 +18,7 @@ from spectramr.config.schemas.base import LAUNCH_REFUSED_STATUSES
 from spectramr.config.settings import TrainingSettings
 from spectramr.infrastructure.builders.leaf.adapter_builders import (
     AdapterChainBuilder,
+    apply_pre_loss_target,
     apply_pre_model,
 )
 from spectramr.infrastructure.training.strategies.diffusion import DiffusionTrainingStrategy
@@ -60,7 +61,7 @@ def test_the_cold_forward_process_degrades_the_input(strategy: DiffusionTraining
 
 def test_the_declared_objective_is_the_one_that_runs(strategy: DiffusionTrainingStrategy) -> None:
     strategy._validate_prediction_type()  # epsilon on a cold process would raise here
-    assert strategy._effective_prediction_type() == "sample"
+    assert strategy._pixel_epsilon is False
 
 
 @pytest.mark.xfail(
@@ -74,7 +75,8 @@ def test_train_step_input_preparation_feeds_the_model(
     image, target = torch.rand(1, 1, 16, 16), torch.rand(1, 1, 16, 16)
     prepared = strategy._prepare_model_input(image)
     chains = AdapterChainBuilder(settings.adapters).build()
-    model_in, model_target = apply_pre_model(chains, prepared, target)
+    model_in = apply_pre_model(chains, prepared)
+    model_target = apply_pre_loss_target(chains, target)
     assert not strategy.builds_own_model_input()
     assert model_in.shape[1] == settings.model.in_channels
     assert model_target.shape[1] == settings.model.out_channels

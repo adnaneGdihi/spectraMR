@@ -8,13 +8,19 @@ Refactored to use DiffusionMixin for shared diffusion logic.
 from __future__ import annotations
 
 import logging
-from typing import Any
+from collections.abc import Mapping
+from typing import Any, ClassVar
 
 import torch
 from torch import Tensor, nn
 
+from spectramr.config.schemas.child_node import ChildNode
+from spectramr.core.compute_device import resolve_torch_device
+from spectramr.models.child_slots import ChildSlot
 from spectramr.models.diffusion.score_sde.score_network import ScoreNetwork
 from spectramr.models.diffusion.score_sde.sde_spec import refuse_discrete_path, resolve_sde
+from spectramr.models.factories.child_builder import build_child
+from spectramr.models.generators.score_based_diffusion_api import ScoreBasedDiffusionApiMixin
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
 
@@ -32,7 +38,7 @@ logger = logging.getLogger(__name__)
     accepts_complex=False,
     requires_paired_data=True,
 )
-class ScoreBasedDiffusionGenerator(DiffusionMixin, IGenerator, nn.Module):
+class ScoreBasedDiffusionGenerator(ScoreBasedDiffusionApiMixin, DiffusionMixin, IGenerator, nn.Module):
     """Score-based diffusion generator using DiffusionMixin.
 
     Uses score-based generative modeling for high-quality image synthesis.
@@ -50,9 +56,15 @@ class ScoreBasedDiffusionGenerator(DiffusionMixin, IGenerator, nn.Module):
     # (``sample()``, e.g. dds) takes it at inference.
     synthetic_forward_probe_skip = frozenset({"input_invariant"})
 
+    child_slots: ClassVar[Mapping[str, ChildSlot]] = {
+        "denoising_model": ChildSlot(
+            defaulted=frozenset({"in_channels", "out_channels"}), swept=False
+        ),
+    }
+
     def __init__(
         self,
-        denoising_model: nn.Module | None = None,
+        denoising_model: ChildNode | Mapping[str, Any] | None = None,
         timesteps: int = 1000,
         beta_schedule: str = "linear",
         device: str | None = None,
@@ -62,12 +74,26 @@ class ScoreBasedDiffusionGenerator(DiffusionMixin, IGenerator, nn.Module):
         sde_type: str | None = None,
         sigma_min: float | None = None,
         sigma_max: float | None = None,
-        **kwargs: Any,
+        in_channels: int = 2,
+        out_channels: int = 2,
+        features: list[int] | None = None,
+        num_layers: int = 2,
+        inference_sampler: str | None = None,
+        sampler: str | None = None,
+        sampling_steps: int = 50,
+        guidance_mode: str | None = None,
+        guidance_scale: float | None = None,
+        sigma: float | None = None,
+        num_coils: int | None = None,
+        cg_iters: int | None = None,
+        cg_lambda: float | None = None,
+        eta: float | None = None,
     ) -> None:
         """Initialize Score-Based Diffusion Generator.
 
         Args:
-            denoising_model: Neural network that predicts noise.
+            denoising_model: ``{type, params}`` of the network that predicts noise, its channels
+                defaulting to ``in_channels`` / ``out_channels``; ``None`` auto-builds a ScoreNetwork.
             timesteps: Number of diffusion timesteps.
             beta_schedule: Schedule type ('linear', 'cosine').
             device: Target device.
@@ -75,36 +101,52 @@ class ScoreBasedDiffusionGenerator(DiffusionMixin, IGenerator, nn.Module):
             entropy_lambda: Weight for gradient entropy loss.
             ssim_lambda: Weight for SSIM loss.
             sde_type: ``None`` (discrete DDPM) or ``"vesde"`` with ``sigma_min``/``sigma_max``.
-            **kwargs: Extra parameters for ScoreNetwork if denoising_model is None.
+            in_channels: Channels of the data; the denoiser's default input width, and the
+                ScoreNetwork input channels when ``denoising_model`` is None.
+            out_channels: Channels of the target; the denoiser's default output width.
+            features: ScoreNetwork per-level widths (default 32, 64, 128, 256), same condition.
+            num_layers: ScoreNetwork residual blocks per level, same condition.
+            inference_sampler: Posterior sampler name; ``sampler`` is the fallback, then ``ddim``.
+            sampling_steps: Posterior sampler steps; the resolver injects ``training.diffusion.sampling_steps``.
+            guidance_mode, guidance_scale, sigma, n_coils, cg_iters, cg_lambda, eta: Sampler
+                knobs, forwarded to ``get_sampler`` only when set.
         """
         super().__init__()
         self.sde_type, self.sigma_min, self.sigma_max = resolve_sde(sde_type, sigma_min, sigma_max)
 
         if denoising_model is None:
             # Auto-build ScoreNetwork from kwargs; num_layers > 4 reads as total depth, so 2 per level.
-            features = kwargs.get("features", [32, 64, 128, 256])
+            features = [32, 64, 128, 256] if features is None else features
             nf = features[0]
             ch_mult = [f // nf for f in features[1:]]
             if not ch_mult:
                 ch_mult = [1, 2, 2]  # Default fallback
-            num_res_blocks = kwargs.get("num_layers", 2)
+            num_res_blocks = num_layers
             if num_res_blocks > 4:
                 num_res_blocks = 2
-            in_ch = kwargs.get("in_channels", 2)
 
             self.denoising_model = ScoreNetwork(
-                in_channels=in_ch,
+                in_channels=in_channels,
                 nf=nf,
                 ch_mult=ch_mult,
                 num_res_blocks=num_res_blocks,
             )
             logger.info(f"Auto-built ScoreNetwork with nf={nf}, ch_mult={ch_mult}")
         else:
-            self.denoising_model = denoising_model
+            self.denoising_model = build_child(
+                ScoreBasedDiffusionGenerator,
+                "denoising_model",
+                denoising_model,
+                defaults={"in_channels": in_channels, "out_channels": out_channels},
+            )
 
-        # Set device
-        if device is None or (device == "cuda" and not torch.cuda.is_available()):
-            device = "cpu"
+        # The accelerated-run contract picks the device: an unspecified or unavailable one raises
+        # instead of landing on CPU; CPU only when the caller asks for it.
+        device = resolve_torch_device(
+            None if device is None else str(device),
+            pipeline="train",
+            source="ScoreBasedDiffusionGenerator(device=)",
+        ).device
         self._device_str = device
 
         # Score-based specific parameters
@@ -118,23 +160,23 @@ class ScoreBasedDiffusionGenerator(DiffusionMixin, IGenerator, nn.Module):
         # (e.g. ``dds``) is honoured end-to-end rather than silently bypassed.
         # Validated against ``SamplerRegistry`` at sample-call time via
         # ``get_sampler`` (and at config time by ``check_inference_sampler_registered``).
-        self._sampler_name = str(kwargs.get("inference_sampler") or kwargs.get("sampler") or "ddim")
-        self._sampling_steps = int(kwargs.get("sampling_steps", 50))
+        self._sampler_name = str(inference_sampler or sampler or "ddim")
+        self._sampling_steps = int(sampling_steps)
         # Sampler-specific knobs threaded from model_kwargs to get_sampler at
         # inference (e.g. DynamicDPS guidance_mode/guidance_scale/sigma; DDS
         # cg_iters/cg_lambda). Only forwarded if present — the sampler validates.
         self._sampler_kwargs = {
-            k: kwargs[k]
-            for k in (
-                "guidance_mode",
-                "guidance_scale",
-                "sigma",
-                "n_coils",
-                "cg_iters",
-                "cg_lambda",
-                "eta",
+            k: v
+            for k, v in (
+                ("guidance_mode", guidance_mode),
+                ("guidance_scale", guidance_scale),
+                ("sigma", sigma),
+                ("n_coils", num_coils),
+                ("cg_iters", cg_iters),
+                ("cg_lambda", cg_lambda),
+                ("eta", eta),
             )
-            if k in kwargs
+            if v is not None
         }
 
         # Initialize diffusion buffers via DiffusionMixin
@@ -193,61 +235,13 @@ class ScoreBasedDiffusionGenerator(DiffusionMixin, IGenerator, nn.Module):
             # Model doesn't accept timestep
             return self.denoising_model(x)
 
-    # -------------------------------------------------------------------------
-    # IGenerator Interface
-    # -------------------------------------------------------------------------
-    def forward(self, x: Tensor, timesteps: Tensor | None = None) -> Tensor:
-        """Predict noise; self-noise a clean input only when no timestep is given.
-
-        Args:
-            x: The noised sample x_t (plus any channel-concatenated condition) when
-                ``timesteps`` is given, else a clean image of shape (B, C, H, W).
-            timesteps: Diffusion step per sample. The strategy owns the forward
-                process and passes its own t, so x must not be noised again here.
-
-        Returns:
-            Predicted noise.
-        """
-        # Shape guard
-        if x.dim() != 4:
-            msg = f"Expected 4D input tensor (B, C, H, W), got {x.dim()}D"
-            raise ValueError(msg)
-        if self.sde_type is not None and timesteps is None:
-            refuse_discrete_path(self, "the self-noising DDPM forward (no timesteps)")
-
-        if timesteps is not None:
-            return self._model_forward(x, timesteps)
-
-        # Sample random timesteps
-        t = torch.randint(0, self.timesteps, (x.shape[0],), device=x.device)
-
-        # Forward diffusion via DiffusionMixin
-        noise = torch.randn_like(x)
-        x_t = self.q_sample(x, t, noise)
-
-        # Predict noise using model wrapper
-        return self._model_forward(x_t, t)
-
-    def generate(self, z: Tensor, **kwargs: Any) -> Tensor:
-        """Generate samples using score-based diffusion.
-
-        Args:
-            z: Input tensor (used to determine output shape).
-            **kwargs: Additional arguments.
-
-        Returns:
-            Generated tensor.
-        """
-        if self.sde_type is not None:
-            refuse_discrete_path(self, "generate (discrete p_sample_loop)")
-        return self.p_sample_loop(z.shape, **kwargs)
-
     def sample(
         self,
         measurement: Tensor,
         mask: Tensor | None = None,
         inference_timesteps: int | None = None,
         device: str | None = None,
+        maps: Tensor | None = None,
         **kwargs: Any,
     ) -> Tensor:
         """Posterior reconstruction from a measurement via the SamplerRegistry (XC.1).
@@ -267,6 +261,8 @@ class ScoreBasedDiffusionGenerator(DiffusionMixin, IGenerator, nn.Module):
             mask: acquisition mask; ``None`` lets the sampler infer it.
             inference_timesteps: override the reverse-step count.
             device: target device (defaults to the measurement's device).
+            maps: complex coil maps for a multi-coil measurement; the image is then one
+                complex image as ``[re, im]``. A sampler that takes no maps raises.
 
         Returns:
             The reconstructed image.
@@ -286,13 +282,6 @@ class ScoreBasedDiffusionGenerator(DiffusionMixin, IGenerator, nn.Module):
                 sampling_steps=steps,
                 **self._sampler_kwargs,
             )
-            return sampler.sample(measurement, mask)
-
-    def get_parameter_count(self) -> int:
-        """Count total parameters in the denoising model."""
-        return sum(p.numel() for p in self.denoising_model.parameters() if p.requires_grad)
-
-    def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """Calculate output shape for given input shape."""
-        # Simple identity for same-resolution generation
-        return input_shape
+            if maps is None:
+                return sampler.sample(measurement, mask)
+            return sampler.sample(measurement, mask, maps=maps)

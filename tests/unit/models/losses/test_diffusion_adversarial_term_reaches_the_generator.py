@@ -41,6 +41,9 @@ def _computer(weight: float):
     c.adversarial_loss_fn = None
     c.discriminator = None
     c._recon_fallback_name = None
+    from spectramr.models.losses.computers.base import NonFiniteSubstitutionCounter
+
+    c._nonfinite = NonFiniteSubstitutionCounter()
     # ``_weight_table`` is a cached property backed by ``_loss_weight_table``;
     # seed the backing attribute directly so no config parse is needed here.
     from spectramr.models.losses.weights import LossWeightSpec, LossWeightTable

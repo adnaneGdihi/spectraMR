@@ -13,9 +13,13 @@ from typing import Any
 
 import pandas as pd
 
+from spectramr.infrastructure.physics.digital_twin.theta_log import THETA_LOG_NAME
+
 from . import plotters, tables
 from .aggregator import aggregate, aggregate_many
 from .metadata import RunMetadata, detect_metadata, run_provenance
+from .operation_certificates import operation_certificates
+from .plotters.theta_prior_audit import THETA_AUDIT_FIGURE
 from .run_status import log_status, read_run_status, status_notes
 
 logger = logging.getLogger(__name__)
@@ -75,6 +79,7 @@ TASK_PRESETS: dict[str, dict[str, list[str]]] = {
             "fig_3_9_background_zoom",
             "fig_4_1_weight_trajectory",
             "fig_4_2_layer_drift",
+            "fig_4_5_weight_spectra",
             "fig_4_3_progress_strip",
             "fig_4_4_image_embedding",
             "mri_a11_cohort_table",
@@ -108,6 +113,7 @@ TASK_PRESETS: dict[str, dict[str, list[str]]] = {
             "fig_3_9_background_zoom",
             "fig_4_1_weight_trajectory",
             "fig_4_2_layer_drift",
+            "fig_4_5_weight_spectra",
             "fig_4_3_progress_strip",
             "fig_4_4_image_embedding",
             "mri_a2_synthesis_c2c",
@@ -144,6 +150,7 @@ TASK_PRESETS: dict[str, dict[str, list[str]]] = {
             "fig_3_9_background_zoom",
             "fig_4_1_weight_trajectory",
             "fig_4_2_layer_drift",
+            "fig_4_5_weight_spectra",
             "fig_4_3_progress_strip",
             "fig_4_4_image_embedding",
             "mri_a11_cohort_table",
@@ -200,6 +207,7 @@ TASK_PRESETS: dict[str, dict[str, list[str]]] = {
         "figures": [
             "fig_1_2_learning_curves",
             "calibration_coverage",
+            "certificate_summary",
             "significance_matrix",
             "bland_altman",
             "metric_distribution",
@@ -263,12 +271,17 @@ def _load_domain_artifacts(
                                                   their columns from it)
       ``report_artifacts/active_acquisition/`` -> ``*.csv`` routed as ``csv_paths=``
       ``report_artifacts/qmap_slices.npz``     -> routed as ``slices={name: array}``
+      ``<run>/operations/*/checkpoints/*``     -> their ``manifest.certificates``, routed as
+                                                  ``certificates=`` to ``certificate_summary``
 
     Returns ``(df_overrides, domain_kwargs)``.
     """
     root = experiment_dir / "report_artifacts"
     df_overrides: dict[str, pd.DataFrame] = {}
     domain_kwargs: dict[str, dict[str, Any]] = {}
+    certificates = operation_certificates(experiment_dir)
+    if certificates:
+        domain_kwargs["certificate_summary"] = {"certificates": certificates}
     if not root.is_dir():
         return df_overrides, domain_kwargs
     for csv in sorted(root.glob("*.csv")):
@@ -390,6 +403,10 @@ def generate_report(
             fig_ids += [f for f in _all_figure_ids() if f.startswith("qc_") and f not in fig_ids]
     else:
         fig_ids = [f for f in fig_ids if not f.startswith("qc_")]
+    # A run that kept a theta log is audited against its prior, whatever its task preset.
+    theta_logged = not explicit and (experiment_dir / THETA_LOG_NAME).is_file()
+    if theta_logged and THETA_AUDIT_FIGURE not in fig_ids:
+        fig_ids.append(THETA_AUDIT_FIGURE)
     fig_ids = _contact_sheet_last(fig_ids)
     _validate_figure_ids(fig_ids)
     _validate_table_ids(tab_ids)
@@ -483,7 +500,11 @@ def generate_report(
     plot_kwargs.setdefault("fig_4_2_layer_drift", {}).setdefault(
         "weight_runs", {str(method): experiment_dir}
     )
+    plot_kwargs.setdefault("fig_4_5_weight_spectra", {}).setdefault(
+        "weight_runs", {str(method): experiment_dir}
+    )
     plot_kwargs.setdefault("fig_4_3_progress_strip", {}).setdefault("run_dir", experiment_dir)
+    plot_kwargs.setdefault(THETA_AUDIT_FIGURE, {}).setdefault("run_dir", experiment_dir)
     if img_cases:
         plot_kwargs.setdefault("fig_4_4_image_embedding", {}).setdefault("cases", img_cases)
         for fid in CASE_FIGURES:
@@ -625,33 +646,24 @@ def generate_report(
         if submission_bundle:
             write_submission_bundle(out_dir, fig_paths)
 
-    # Self-contained QC HTML report (reporting.html_report knob),
-    # bundling the figures + interactive/static group IQM section + reportlets.
+    # The run's hub page (reporting.html_report knob): <run>/report/hub/, over the figures above.
     html_path: Path | None = None
     if html_report:
         try:
-            from .dashboard.run_page import build_html_report
+            from .hub import build_run_page
 
-            html_path = build_html_report(
-                out_dir,
-                figures=fig_results,
-                tables=table_results,
-                metadata=metadata,
-                per_call_df=per_call_df,
-                predictions_df=disk_cases.get("predictions_df"),
-                aggregated_df=df,
-                cases=img_cases,
-                interactive=interactive,
-                method=method,
-                task=str(getattr(task, "value", task)),
-            )
-        except Exception as exc:
-            logger.warning("html report generation failed: %s", exc)
+            html_path = build_run_page(experiment_dir, interactive=interactive)
+        except Exception as exc:  # the figures are the deliverable; the page is a view of them
+            logger.warning("hub run page failed: %s", exc)
 
+    from .consolidation_assemble import assemble_consolidation_report
+
+    consolidation = assemble_consolidation_report(experiment_dir)  # None unless the run holds consolidate operations
     return {
         "figures": fig_results,
         "tables": table_results,
         "tikz": tikz_results,
+        "consolidation": consolidation,
         "out_dir": out_dir,
         "summary": summary_path,
         "html": html_path,

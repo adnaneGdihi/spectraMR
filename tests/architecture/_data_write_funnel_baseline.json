@@ -1,0 +1,8 @@
+{
+  "spectramr/data/regions/mask_cache.py": {
+    "np.savez_compressed": 1
+  },
+  "spectramr/infrastructure/training/embedding_store.py": {
+    "np.savez": 1
+  }
+}

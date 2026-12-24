@@ -7,15 +7,17 @@ import types
 import pytest
 import torch
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.lora_modulation_strategy import (
     LoRAModulationStrategy,
     compute_lora_modulation_loss,
 )
 from spectramr.models.generators.lora_modulation_net import LoRAModulationNet
+from tests.utils.weight_table_stub import weight_table
 
 
 def _net() -> LoRAModulationNet:
-    return LoRAModulationNet(width=24, n_blocks=2, lora_rank=4)
+    return LoRAModulationNet(width=24, num_blocks=2, lora_rank=4)
 
 
 def _batch() -> dict:
@@ -38,7 +40,7 @@ def test_loss_reduces(lora_rank: int) -> None:
     # Both arms must be non-degenerate translators: the rank=0 control's "still translates"
     # claim is what the rank=4-vs-rank=0 comparison rests on, so it gets its own coverage.
     torch.manual_seed(0)
-    m = LoRAModulationNet(width=24, n_blocks=2, lora_rank=lora_rank)
+    m = LoRAModulationNet(width=24, num_blocks=2, lora_rank=lora_rank)
     opt = torch.optim.Adam(m.parameters(), lr=5e-3)
     batch = _batch()
     first = None
@@ -62,6 +64,7 @@ def test_field_sensitivity_monitor_separates_arms() -> None:
 
     def _sens(net: LoRAModulationNet) -> float:
         strat = object.__new__(LoRAModulationStrategy)
+        strat.loop_state = LoopState()
         strat.env = types.SimpleNamespace(generator=net.eval())
         return strat._score_field_sensitivity(x, {"input": x})["val_field_sensitivity"]
 
@@ -71,13 +74,13 @@ def test_field_sensitivity_monitor_separates_arms() -> None:
                 c.lora_up.weight.normal_(0.0, 0.3)
                 c.alpha_mlp.weight.normal_(0.0, 0.5)
 
-    active = LoRAModulationNet(width=24, n_blocks=2, lora_rank=4)
+    active = LoRAModulationNet(width=24, num_blocks=2, lora_rank=4)
     _activate(active)
     assert _sens(active) > 1e-4  # mechanism fires
 
-    assert _sens(LoRAModulationNet(width=24, n_blocks=2, lora_rank=0)) < 1e-6  # no adapter
+    assert _sens(LoRAModulationNet(width=24, num_blocks=2, lora_rank=0)) < 1e-6  # no adapter
 
-    frozen = LoRAModulationNet(width=24, n_blocks=2, lora_rank=4, freeze_field=True)
+    frozen = LoRAModulationNet(width=24, num_blocks=2, lora_rank=4, freeze_field=True)
     _activate(frozen)
     assert _sens(frozen) < 1e-6  # capacity present but field-blind
 
@@ -87,8 +90,10 @@ def test_compute_losses_accepts_canonical_trainingbatch() -> None:
 
     tb = BatchAdapter.from_dict(_batch())
     strat = object.__new__(LoRAModulationStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=_net())
     strat._lm_lambda_l1 = 1.0
+    strat._loss_weight_table = weight_table({"l1": strat._lm_lambda_l1})
     out = strat._compute_losses_impl(input_batch=tb.input, target_batch=tb.target, epoch=0, batch=tb)
     assert torch.isfinite(out["loss_total"])
 
@@ -97,8 +102,10 @@ def test_compute_losses_rejects_tensor_batch() -> None:
     import pytest
 
     strat = object.__new__(LoRAModulationStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=_net())
     strat._lm_lambda_l1 = 1.0
+    strat._loss_weight_table = weight_table({"l1": strat._lm_lambda_l1})
     with pytest.raises(ValueError, match="mapping batch"):
         strat._compute_losses_impl(
             input_batch=torch.rand(2, 1, 16, 16), target_batch=torch.rand(2, 1, 16, 16),
@@ -109,6 +116,7 @@ def test_compute_losses_rejects_tensor_batch() -> None:
 def test_validation_forward_in_unit_range_uses_both_fields() -> None:
     m = _net().eval()
     strat = object.__new__(LoRAModulationStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=m)
     pred = strat._validation_forward(
         torch.rand(2, 1, 16, 16),
@@ -121,6 +129,7 @@ def test_validation_forward_raises_without_both_fields() -> None:
     import pytest
 
     strat = object.__new__(LoRAModulationStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=_net())
     with pytest.raises(ValueError, match="field_strength"):
         strat._validation_forward(

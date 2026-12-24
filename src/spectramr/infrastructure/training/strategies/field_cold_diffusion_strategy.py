@@ -26,11 +26,18 @@ acknowledged approximation, not an implied exact train/val match.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
 
+from spectramr.core.seed_lookup import stream_seed
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
+from spectramr.infrastructure.training.strategies.field_cold_diffusion_gaussian import (
+    _restore,
+    compute_gaussian_diffusion_loss,
+    gaussian_diffusion_sample,
+)
 
 from .reconstruction import ReconstructionTrainingStrategy
 from .ulf_map_strategy import _lowpass_otf
@@ -66,24 +73,21 @@ def field_degrade(
     return ifft2c(h_otf * fft2c(x)).real
 
 
-def _restore(
-    restorer: Any,
-    x_t: torch.Tensor,
-    t_norm: torch.Tensor,
-    contrast_id: torch.Tensor | None = None,
+def field_degrade_delta(
+    x: torch.Tensor, t: int, n_steps: int, min_cutoff: float, max_cutoff: float
 ) -> torch.Tensor:
-    """Call the t-conditioned restorer ``R(x_t, t)`` and unwrap its output.
+    """``D_{t-1}(x) - D_t(x)`` through one FFT pair (``D`` is linear: ``H_{t-1} - H_t``).
 
-    ``contrast_id`` (when present) is threaded to the restorer so a
-    contrast-conditioned ``FieldVelocityUNet`` sees it; contrast-blind restorers
-    absorb it via ``**kwargs`` (no-op).
+    ``D_0`` is the identity, so its OTF is 1; the two-call form needs two FFT pairs.
     """
-    out = restorer(x_t, field_strength=t_norm, contrast_id=contrast_id)
-    if isinstance(out, tuple):
-        out = out[0]
-    if isinstance(out, dict):
-        out = out.get("reconstruction", next(iter(out.values())))
-    return out
+    h, w = x.shape[-2], x.shape[-1]
+    h_t = _lowpass_otf(h, w, _cutoff_at(t, n_steps, min_cutoff, max_cutoff), x.device, torch.float32)
+    if t - 1 <= 0:
+        h_diff = 1.0 - h_t
+    else:
+        cutoff_prev = _cutoff_at(t - 1, n_steps, min_cutoff, max_cutoff)
+        h_diff = _lowpass_otf(h, w, cutoff_prev, x.device, torch.float32) - h_t
+    return ifft2c(h_diff * fft2c(x)).real
 
 
 def compute_field_cold_diffusion_loss(
@@ -128,67 +132,14 @@ def cold_diffusion_sample(
     for t in range(n_steps, 0, -1):
         t_norm = torch.full((x.shape[0],), t / n_steps, device=x.device, dtype=x.dtype)
         x0_hat = _restore(restorer, x, t_norm, contrast_id)
-        d_t = field_degrade(x0_hat, t, n_steps, min_cutoff, max_cutoff)
-        d_tm1 = field_degrade(x0_hat, t - 1, n_steps, min_cutoff, max_cutoff)
-        x = x - d_t + d_tm1
+        x = x + field_degrade_delta(x0_hat, t, n_steps, min_cutoff, max_cutoff)
     return x
 
 
-def _sigma_at(t: int, n_steps: int, sigma_min: float, sigma_max: float) -> float:
-    """Gaussian noise std at step ``t``: 0 at t=0, geometric from min (t=1) to max (t=T)."""
-    if t <= 0:
-        return 0.0
-    if n_steps <= 1:
-        return sigma_max
-    frac = min((t - 1) / (n_steps - 1), 1.0)
-    return sigma_min * (sigma_max / sigma_min) ** frac
 
 
-def compute_gaussian_diffusion_loss(
-    restorer: Any,
-    target: torch.Tensor,
-    train_steps: int,
-    sigma_min: float,
-    sigma_max: float,
-    contrast_id: torch.Tensor | None = None,
-) -> dict[str, torch.Tensor]:
-    """As :func:`compute_field_cold_diffusion_loss` with ``D_t(x) = x + sigma_t * eps``."""
-    b = target.shape[0]
-    t = int(torch.randint(1, train_steps + 1, (1,)).item())
-    sigma = _sigma_at(t, train_steps, sigma_min, sigma_max)
-    x_t = target + sigma * torch.randn_like(target)
-    t_norm = torch.full((b,), t / train_steps, device=target.device, dtype=target.dtype)
-    pred = _restore(restorer, x_t, t_norm, contrast_id)
-    loss = torch.mean(torch.abs(pred - target))
-    return {"loss_total": loss, "loss_restore": loss}
 
 
-@torch.no_grad()
-def gaussian_diffusion_sample(
-    restorer: Any,
-    x_start: torch.Tensor,
-    n_steps: int,
-    sigma_min: float,
-    sigma_max: float,
-    seed: int = 0,
-    contrast_id: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Bansal Alg. 2 under Gaussian noising, started from the noised ULF image.
-
-    With ``D_s(x0) = x0 + sigma_s * eps_hat`` and ``eps_hat`` read off the current
-    iterate, the update ``x - D_t(x0_hat) + D_{t-1}(x0_hat)`` is the deterministic
-    DDIM step ``x0_hat + sigma_{t-1} * eps_hat``. The start noise is re-seeded per
-    call so every validation pass draws the same noise.
-    """
-    gen = torch.Generator(device=x_start.device).manual_seed(int(seed))
-    noise = torch.randn(x_start.shape, generator=gen, device=x_start.device, dtype=x_start.dtype)
-    x = x_start + _sigma_at(n_steps, n_steps, sigma_min, sigma_max) * noise
-    for t in range(n_steps, 0, -1):
-        t_norm = torch.full((x.shape[0],), t / n_steps, device=x.device, dtype=x.dtype)
-        x0_hat = _restore(restorer, x, t_norm, contrast_id)
-        eps_hat = (x - x0_hat) / _sigma_at(t, n_steps, sigma_min, sigma_max)
-        x = x0_hat + _sigma_at(t - 1, n_steps, sigma_min, sigma_max) * eps_hat
-    return x
 
 
 #: degradation -> (training loss, sampler). Both share the restorer, curriculum and objective.
@@ -201,12 +152,18 @@ _DEGRADATION_PATHS: dict[str, tuple[Any, Any]] = {
 class FieldColdDiffusionStrategy(ReconstructionTrainingStrategy):
     """Train a field-down-conversion cold-diffusion restorer (B-2.4)."""
 
+    reads_raw_batch_target = True
+
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities, paradigm="field_cold_diffusion", workflows=None
+    )
+
     #: Loss ownership (mrixfields review 2026-09-03): computes its objective inline and folds NOTHING else: any other declared image loss is a decoy.
     inline_losses: ClassVar[frozenset[str] | None] = frozenset()
     folds_image_losses: ClassVar[bool | None] = False
 
     def _setup_strategy_specific_components(self) -> None:
-        self._verify_strategy_config(expected_modes=("field_cold_diffusion", "reconstruction"))
+        self._verify_strategy_config()
         if getattr(self, "logging_service", None):
             self._log_config_features(self.logging_service)
         cfg = getattr(self.config.training, "field_cold_diffusion", None)
@@ -225,7 +182,7 @@ class FieldColdDiffusionStrategy(ReconstructionTrainingStrategy):
                 "sigma_min": float(cfg.noise_sigma_min),
                 "sigma_max": float(cfg.noise_sigma_max),
             }
-            self._fcd_sample_extra = {"seed": int(cfg.sampler_seed)}
+            self._fcd_sample_extra = {"seed": stream_seed("sampler")}
 
     def _compute_losses_impl(
         self,

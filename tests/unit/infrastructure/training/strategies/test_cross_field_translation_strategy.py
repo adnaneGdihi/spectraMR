@@ -7,11 +7,13 @@ import types
 import pytest
 import torch
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.cross_field_translation_strategy import (
     CrossFieldTranslationStrategy,
     compute_cross_field_losses,
 )
 from spectramr.models.generators.cross_field_renderer import AnatomyFieldRenderer
+from tests.utils.weight_table_stub import weight_table
 
 
 def _batch() -> dict:
@@ -56,6 +58,9 @@ def test_builder_image_losses_folded_via_seam() -> None:
     from spectramr.models.losses.hfen_loss import HFENLoss
 
     strat = object.__new__(CrossFieldTranslationStrategy)
+    strat.loop_state = LoopState()
+    strat._lambda_cycle = 0.1
+    strat._loss_weight_table = weight_table({"l1": 1.0, "hfen": 0.2})
     strat.env = types.SimpleNamespace(
         generator=AnatomyFieldRenderer(in_channels=1, out_channels=1, latent_channels=16),
         losses={"l1": CharbonnierLoss(), "hfen": HFENLoss()})
@@ -79,6 +84,9 @@ def test_bare_l1_placeholder_folds_nothing_via_seam() -> None:
     batch = _batch()
 
     strat = object.__new__(CrossFieldTranslationStrategy)
+    strat.loop_state = LoopState()
+    strat._lambda_cycle = 0.1
+    strat._loss_weight_table = weight_table({"l1": 1.0})
     strat.env = types.SimpleNamespace(generator=gen, losses={"l1": CharbonnierLoss()})
     strat.config = types.SimpleNamespace(losses=types.SimpleNamespace(
         image_losses=[{"name": "l1", "weight": 1.0}], kspace_losses=[], complex_losses=[]))
@@ -151,6 +159,7 @@ def test_validation_contrast_conditioning_gates_cid() -> None:
     for flag, expect_none in ((False, True), (True, False)):
         gen = _RecordingRenderer()
         strat = object.__new__(CrossFieldTranslationStrategy)
+        strat.loop_state = LoopState()
         strat.env = types.SimpleNamespace(generator=gen)
         strat._contrast_conditioning = flag
         strat._validation_forward(
@@ -184,6 +193,7 @@ def test_validation_forward_renders_at_target_field() -> None:
 
     gen = AnatomyFieldRenderer(in_channels=1, out_channels=1, latent_channels=16).eval()
     strat = object.__new__(CrossFieldTranslationStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=gen)
     x0 = torch.rand(2, 1, 16, 16)
     pred = strat._validation_forward(
@@ -205,6 +215,7 @@ def test_validation_forward_raises_when_target_field_absent() -> None:
 
     gen = AnatomyFieldRenderer(in_channels=1, out_channels=1, latent_channels=16)
     strat = object.__new__(CrossFieldTranslationStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=gen)
     with pytest.raises(ValueError, match="field_strength_target"):
         strat._validation_forward(torch.rand(1, 1, 16, 16), {"use_dc": False})
@@ -224,6 +235,9 @@ def test_compute_losses_accepts_canonical_trainingbatch() -> None:
     )
     tb = BatchAdapter.from_dict(_batch())
     strat = object.__new__(CrossFieldTranslationStrategy)
+    strat.loop_state = LoopState()
+    strat._lambda_cycle = 0.1
+    strat._loss_weight_table = weight_table({"l1": 1.0})
     strat.env = types.SimpleNamespace(generator=AnatomyFieldRenderer(in_channels=1, out_channels=1, latent_channels=16))
 
     out = strat._compute_losses_impl(

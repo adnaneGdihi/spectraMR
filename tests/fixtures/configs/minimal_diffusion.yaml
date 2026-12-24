@@ -9,8 +9,9 @@ experiment:
   description: "Minimal config for module testing"
 
 data:
-  batch_size: 2
 
+  loader:
+    batch_size: 2
 model:
   model_type: standard_unet
   in_channels: 2
@@ -20,14 +21,17 @@ training:
   training_mode: diffusion
 
 optimization:
-  learning_rate: 0.0001
 
+  optimizer:
+    learning_rate: 0.0001
 logging:
-  log_interval: 10
-  level: debug
 
+  sinks:
+    level: debug
+  intervals:
+    log: 10
 losses:
-  
+
 
 checkpoint: {}
 

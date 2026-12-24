@@ -15,20 +15,16 @@ __all__ = ["declared_step_keys", "discriminator_column", "generator_column"]
 _ALWAYS = frozenset({"total_loss", "recon", "style_consistency", "patch_nce"})
 
 #: Stamped by the generator and discriminator closures when the adversarial step runs. The
-#: ``g_*_loss`` sub-terms are the GAN library's pre-weighted auxiliaries, which it emits on
-#: every generator call (zero when their lambda is 0).
+#: GAN library is called for its critic terms only, so the feature-matching auxiliary is its
+#: one generator sub-term; the last key is the GAN computer's count of non-finite terms.
 _ADVERSARIAL = frozenset(
     {
         "g_adv_loss",
         "d_total_loss",
         "d_real_loss",
         "d_fake_loss",
-        "g_l1_loss",
-        "g_perceptual_loss",
         "g_feat_match_loss",
-        "g_ssim_loss",
-        "g_ms_ssim_loss",
-        "g_lpips_loss",
+        "g_loss_nonfinite_substitutions",
     }
 )
 

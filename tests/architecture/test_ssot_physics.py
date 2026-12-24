@@ -32,6 +32,9 @@ from pathlib import Path
 
 import pytest
 
+from ._fft_sites import count_torch_fft_sites
+from ._fitness_lib import parse_file, src_files
+
 # ---------------------------------------------------------------------------
 # Paths
 # ---------------------------------------------------------------------------
@@ -40,6 +43,7 @@ REPO_ROOT = Path(__file__).parent.parent.parent
 SRC_ROOT = REPO_ROOT / "src" / "spectramr"
 ALLOWLIST_FILE = Path(__file__).parent / "_fft_allowlist.txt"
 VIOLATIONS_FILE = Path(__file__).parent / "_known_violations.json"
+SITES_BASELINE = Path(__file__).parent / "baselines" / "fft_sites.txt"
 
 # Blanket-exempt subtrees (all files always allowed)
 BLANKET_EXEMPT_PREFIXES: list[str] = [
@@ -57,11 +61,7 @@ def _load_legitimate_allowlist() -> set[str]:
     if not ALLOWLIST_FILE.exists():
         return set()
     lines = ALLOWLIST_FILE.read_text().splitlines()
-    return {
-        line.strip()
-        for line in lines
-        if line.strip() and not line.strip().startswith("#")
-    }
+    return {line.strip() for line in lines if line.strip() and not line.strip().startswith("#")}
 
 
 def _load_known_violations() -> set[str]:
@@ -86,6 +86,11 @@ def uses_raw_torch_fft(source: str) -> bool:
         tree = ast.parse(source)
     except SyntaxError:
         return False
+    return tree_uses_raw_torch_fft(tree)
+
+
+def tree_uses_raw_torch_fft(tree: ast.Module) -> bool:
+    """:func:`uses_raw_torch_fft` on an already-parsed module."""
     torch_names = {"torch"}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -111,17 +116,15 @@ def uses_raw_torch_fft(source: str) -> bool:
 def _scan_all_raw_fft_files() -> list[str]:
     """All files outside blanket-exempt that use torch.fft.*."""
     results: list[str] = []
-    for py_file in sorted(SRC_ROOT.rglob("*.py")):
-        if "__pycache__" in str(py_file):
-            continue
+    for py_file in src_files(SRC_ROOT):
         rel = str(py_file.relative_to(REPO_ROOT / "src"))
         if _is_blanket_exempt(rel):
             continue
         try:
-            source = py_file.read_text(encoding="utf-8")
-        except OSError:
+            tree = parse_file(py_file)
+        except (OSError, SyntaxError):
             continue
-        if uses_raw_torch_fft(source):
+        if tree_uses_raw_torch_fft(tree):
             results.append(rel)
     return results
 
@@ -155,9 +158,7 @@ def test_no_new_raw_torch_fft_outside_physics_ssot() -> None:
     legitimate = _load_legitimate_allowlist()
     known_debt = _load_known_violations()
 
-    new_violations = [
-        f for f in all_files if f not in legitimate and f not in known_debt
-    ]
+    new_violations = [f for f in all_files if f not in legitimate and f not in known_debt]
 
     if new_violations:
         msg = (
@@ -272,3 +273,89 @@ def test_scanner_flags_every_spelling_of_torch_fft(source: str) -> None:
 def test_scanner_ignores_text_that_is_not_a_torch_fft_reference(source: str) -> None:
     """A string, comment or docstring naming torch.fft is not a call (#3119)."""
     assert not uses_raw_torch_fft(source)
+
+
+def _fft_site_counts() -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for py_file in src_files(SRC_ROOT):
+        try:
+            n = count_torch_fft_sites(parse_file(py_file))
+        except (OSError, SyntaxError):
+            continue
+        if n:
+            counts[str(py_file.relative_to(REPO_ROOT / "src"))] = n
+    return counts
+
+
+def fft_site_drift(
+    actual: dict[str, int], baseline: dict[str, int], allowlist: frozenset[str] = frozenset()
+) -> tuple[list[str], list[str]]:
+    """(files above their ceiling, files below it): the ratchet allows neither.
+
+    A file with no ceiling fails unless ``allowlist`` names it.
+    """
+    grew = sorted(
+        f"{f}: {n} > {baseline.get(f, 0)}"
+        for f, n in actual.items()
+        if n > baseline.get(f, 0) and (f in baseline or f not in allowlist)
+    )
+    shrank = sorted(
+        f"{f}: {baseline[f]} > {actual.get(f, 0)}"
+        for f in baseline
+        if actual.get(f, 0) < baseline[f]
+    )
+    return grew, shrank
+
+
+@pytest.mark.architecture
+def test_torch_fft_site_counts_only_ratchet_down() -> None:
+    """Every file's ``torch.fft`` count stays at or under its recorded ceiling.
+
+    The three classes (owner under ``infrastructure/physics/``, spectral operators in
+    ``_fft_allowlist.txt``, recorded debt) bound *files*; this bounds *sites*, so an
+    exempt file cannot add a k-space round trip. After removing sites, lower the entry
+    in ``baselines/fft_sites.txt``. A file with no ceiling fails unless ``_fft_allowlist.txt``
+    names it; a new site belongs under an existing allow-listed owner, never a raised ceiling.
+    """
+    baseline = {
+        name: int(n)
+        for name, n in (
+            line.rsplit(" ", 1)
+            for line in SITES_BASELINE.read_text().splitlines()
+            if line and not line.startswith("#")
+        )
+    }
+    grew, shrank = fft_site_drift(
+        _fft_site_counts(), baseline, frozenset(_load_legitimate_allowlist())
+    )
+    assert not grew, "torch.fft sites above the ceiling:\n" + "\n".join(grew)
+    assert not shrank, "ceiling above the live count; lower baselines/fft_sites.txt:\n" + "\n".join(
+        shrank
+    )
+
+
+@pytest.mark.architecture
+def test_fft_ratchet_catches_growth_and_stale_ceilings() -> None:
+    """Planted: a grown file, a new file and a paid-down file each turn the ratchet red."""
+    grew, shrank = fft_site_drift({"a.py": 3, "new.py": 1}, {"a.py": 2, "b.py": 1})
+    assert grew == ["a.py: 3 > 2", "new.py: 1 > 0"]
+    assert shrank == ["b.py: 1 > 0"]
+    assert fft_site_drift({"a.py": 2}, {"a.py": 2}) == ([], [])
+    assert fft_site_drift({"new.py": 1}, {}, frozenset({"new.py"})) == ([], [])
+    assert fft_site_drift({"a.py": 3}, {"a.py": 2}, frozenset({"a.py"}))[0] == ["a.py: 3 > 2"]
+
+
+@pytest.mark.architecture
+@pytest.mark.parametrize(
+    ("source", "n"),
+    [
+        ("import torch\nx = torch.fft.fft2(y)\nz = torch.fft.ifft2(x)", 2),
+        ("import torch as T\nx = T.fft.fft2(y)", 1),
+        ("import torch.fft\n", 1),
+        ("from torch.fft import fft2, ifft2\n", 1),
+        ("from torch import nn, fft\n", 1),
+        ("import numpy as np\nx = np.fft.fft2(y)\n# torch.fft.fft2", 0),
+    ],
+)
+def test_fft_site_counter_spellings(source: str, n: int) -> None:
+    assert count_torch_fft_sites(ast.parse(source)) == n

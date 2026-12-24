@@ -25,7 +25,6 @@ from spectramr.models.losses.registry import register_loss
 
 @register_loss(
     name="primary_ideal_membership",
-    aliases=["primary_decomposition", "vanishing_ideal"],
     domain="image",
 )
 class PrimaryIdealMembershipLoss(nn.Module):

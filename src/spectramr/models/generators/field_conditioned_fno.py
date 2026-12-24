@@ -96,7 +96,7 @@ class FieldConditionedFNO(nn.Module):
         out_channels: int = 1,
         width: int = 32,
         modes: int = 12,
-        n_layers: int = 3,
+        num_layers: int = 3,
         field_hidden: int = 32,
         field_token_enable: bool = True,
     ) -> None:
@@ -109,9 +109,9 @@ class FieldConditionedFNO(nn.Module):
         self.lift = nn.Conv2d(in_channels, width, 1)
         self.spectral = nn.ModuleList(
             FieldSpectralConv2d(width, modes, modes, field_hidden, field_token_enable)
-            for _ in range(n_layers)
+            for _ in range(num_layers)
         )
-        self.local = nn.ModuleList(nn.Conv2d(width, width, 1) for _ in range(n_layers))
+        self.local = nn.ModuleList(nn.Conv2d(width, width, 1) for _ in range(num_layers))
         self.act = nn.GELU()
         self.project = nn.Sequential(
             nn.Conv2d(width, width, 1), nn.GELU(), nn.Conv2d(width, out_channels, 1)

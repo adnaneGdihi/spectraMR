@@ -38,17 +38,6 @@ class BaseUNetGenerator(nn.Module, IGenerator, ABC):
         time_dim: int | None = None,
         **kwargs: Any,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            features (tuple[int, ...]): Description.
-            depth (int): Description.
-            bilinear (bool): Description.
-            dropout (float): Description.
-            time_dim (Optional[int]): Description.
-        """
         super().__init__()
 
         self.in_channels = in_channels
@@ -162,22 +151,7 @@ class BaseUNetGenerator(nn.Module, IGenerator, ABC):
             cond: Optional conditioning tensor
 
         Returns:
-            Output tensor
-
-        forward method for BaseUNetGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            timestep (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            cond (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Output tensor"""
         # Store skip connections
         skip_connections = []
 

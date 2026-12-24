@@ -1,4 +1,4 @@
-"""Fit, store and load the FNO-EPG surrogate that arms with ``use_fno_epg`` render through.
+"""Fit, store and load the FNO-EPG surrogate that arms with ``enable_fno_epg`` render through.
 
 The surrogate stands in for the analytic EPG (:func:`simulate_differentiable_epg_fse`). A
 surrogate with its default random weights is not that: arm 51 built one, loaded nothing and
@@ -18,6 +18,8 @@ from typing import Any
 
 import torch
 
+from spectramr.core.quantile import robust_quantile
+from spectramr.core.seeding import generator_from_seed
 from spectramr.infrastructure.physics.epg import simulate_differentiable_epg_fse
 from spectramr.infrastructure.physics.fno_epg import FNOEPGSurrogate
 from spectramr.shared.utils.safe_io import safe_torch_load
@@ -51,7 +53,7 @@ def sample_training_set(n: int, seed: int = 0) -> dict[str, torch.Tensor]:
     Proton density multiplies the surrogate's output outside the network, so the target is
     taken at ``rho = 1``. Each tensor is ``(n, 1, 1, 1)``.
     """
-    gen = torch.Generator().manual_seed(seed)
+    gen = generator_from_seed(seed)
     t1 = _log_uniform(*T1_RANGE, n, gen)
     t2 = torch.minimum(_log_uniform(*T2_RANGE, n, gen), t1)
     b1 = B1_RANGE[0] + torch.rand(n, generator=gen) * (B1_RANGE[1] - B1_RANGE[0])
@@ -95,7 +97,7 @@ def fit(
     seed: int = 0,
 ) -> list[float]:
     """Minimise the squared error to the analytic signal; returns the loss of every step."""
-    gen = torch.Generator().manual_seed(seed)
+    gen = generator_from_seed(seed)
     n = data["target"].shape[0]
     device = next(net.parameters()).device
     data = {k: v.to(device) for k, v in data.items()}
@@ -125,7 +127,7 @@ def fidelity(net: FNOEPGSurrogate, data: Mapping[str, torch.Tensor]) -> dict[str
     return {
         "mae": float(err.mean()),
         "rmse": float(err.pow(2).mean().sqrt()),
-        "p99_abs": float(torch.quantile(err, 0.99)),
+        "p99_abs": float(robust_quantile(err, 0.99)),
         "max_abs": float(err.max()),
     }
 
@@ -195,27 +197,16 @@ def check_protocol_within_fit(protocol: Mapping[str, Mapping[str, float]]) -> No
 
 
 def build_fno_epg_surrogate(
-    model_kwargs: Mapping[str, Any], device: torch.device | str
+    block: Any, device: torch.device | str
 ) -> FNOEPGSurrogate | None:
-    """The surrogate an arm declares, or ``None`` for an arm that does not use one.
+    """The surrogate ``training.disentangled`` declares, or ``None`` for an arm that uses none.
 
-    Raises:
-        ValueError: ``use_fno_epg`` without ``fno_epg_weights`` (a random network is not an
-            EPG), or ``fno_epg_weights`` without ``use_fno_epg`` (a knob nothing reads).
+    ``enable_fno_epg`` without ``fno_epg_weights`` (a random network is not an EPG) and the
+    reverse are refused by the block's schema.
     """
-    weights = model_kwargs.get("fno_epg_weights")
-    if not model_kwargs.get("use_fno_epg", False):
-        if weights:
-            raise ValueError(
-                "model_kwargs.fno_epg_weights is set but use_fno_epg is not, so nothing reads it"
-            )
+    if not block.enable_fno_epg:
         return None
-    if not weights:
-        raise ValueError(
-            "use_fno_epg needs model_kwargs.fno_epg_weights, a surrogate fitted to the analytic "
-            "EPG; a default-initialised one is a random function. Write one with "
-            "scripts/physics/pretrain_fno_epg.py."
-        )
+    weights = block.fno_epg_weights
     net = load_fno_epg_surrogate(weights, device)
     # The weights are not part of the run checkpoint, so name the exact file that rendered:
     # a regenerated surrogate under the same path otherwise changes a resumed run unseen.

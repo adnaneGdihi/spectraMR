@@ -22,6 +22,9 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from spectramr.core.fp32_precision import autocast_off
+from spectramr.core.library_route import separable_blur
+
 from .damage import YARDSTICKS, damage_batch
 from .types import DegradationSample
 
@@ -118,7 +121,7 @@ def degrade_gaussian_noise(
     return clean + sigma * noise.to(device=clean.device, dtype=clean.dtype)
 
 
-def degrade_rician_noise(
+def degrade_rician_noise_std_scaled(
     clean: torch.Tensor, theta: float, generator: torch.Generator
 ) -> torch.Tensor:
     sigma = _noise_sigma(clean, theta)
@@ -146,21 +149,12 @@ def degrade_gaussian_blur(
     coords = torch.arange(-radius, radius + 1, dtype=torch.float64)
     kernel_1d = torch.exp(-(coords**2) / (2 * sigma**2))
     kernel_1d /= kernel_1d.sum()
-    k1 = kernel_1d.view(1, 1, 1, -1).to(device=clean.device, dtype=clean.dtype)
-    k2 = kernel_1d.view(1, 1, -1, 1).to(device=clean.device, dtype=clean.dtype)
     x = clean
     if x.ndim == 2:
         x = x.unsqueeze(0).unsqueeze(0)
     elif x.ndim == 3:
         x = x.unsqueeze(0)
-    pad = (radius, radius, radius, radius)
-    x_pad = torch.nn.functional.pad(x, pad, mode="reflect")
-    x_blur = torch.nn.functional.conv2d(
-        x_pad, k1.expand(x.shape[1], 1, 1, k1.shape[-1]), groups=x.shape[1]
-    )
-    x_blur = torch.nn.functional.conv2d(
-        x_blur, k2.expand(x.shape[1], 1, k2.shape[-2], 1), groups=x.shape[1]
-    )
+    x_blur = separable_blur(x, kernel_1d)
     return x_blur.view(clean.shape)
 
 
@@ -295,7 +289,7 @@ def degrade_contrast(clean: torch.Tensor, theta: float, generator: torch.Generat
 
 DEGRADATION_LIBRARY: dict[str, Callable[[torch.Tensor, float, torch.Generator], torch.Tensor]] = {
     "gaussian_noise": degrade_gaussian_noise,
-    "rician_noise": degrade_rician_noise,
+    "rician_noise": degrade_rician_noise_std_scaled,
     "gaussian_blur": degrade_gaussian_blur,
     "kspace_undersample": degrade_kspace_undersample,
     "motion": degrade_motion,
@@ -634,10 +628,7 @@ def precompute_metric_values(
 
     # Disable both CUDA and CPU autocast so a stray outer context can't
     # promote/demote precision under us.
-    with (
-        torch.amp.autocast("cuda", enabled=False),
-        torch.amp.autocast("cpu", enabled=False),
-    ):
+    with autocast_off():
         skipped_complex: set[str] = set()
         for i, sample in enumerate(samples):
             # Explicit fp32 cast (kept complex unchanged — some metrics

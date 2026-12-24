@@ -8,6 +8,8 @@ validation sampler are exercised on 16x16 tensors.
 
 from __future__ import annotations
 
+import inspect
+
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -16,6 +18,7 @@ import torch
 import torch.nn as nn
 from pydantic import ValidationError
 
+from spectramr.config.schemas.seeds import RunSeedsSchema
 from spectramr.config.schemas.training.base import TrainingStrategyConfigSchema
 from spectramr.config.schemas.training.levy_denoising import LevyDenoisingTrainingConfigSchema
 from spectramr.infrastructure.training.strategies.levy_denoising_strategy import (
@@ -47,13 +50,13 @@ def _strategy(alpha: float = 1.7, in_channels: int = 3, **levy) -> LevyDenoising
     config = SimpleNamespace(
         training=training,
         model=SimpleNamespace(in_channels=in_channels, out_channels=1),
-        run=SimpleNamespace(seed=7),
+        run=SimpleNamespace(seed=7, seeds=RunSeedsSchema()),
     )
     strat = object.__new__(LevyDenoisingStrategy)
     strat.config = config
     strat.env = SimpleNamespace(generator=_Spy(in_channels))
     strat.logging_service = None
-    strat._verify_strategy_config = lambda expected_modes: None  # type: ignore[method-assign]
+    strat._verify_strategy_config = lambda: None  # type: ignore[method-assign]
     strat._apply_input_conditioning = lambda image, ctx: image  # type: ignore[method-assign]
     strat._setup_strategy_specific_components()
     return strat
@@ -90,7 +93,7 @@ class TestSetup:
     def test_missing_block_raises(self) -> None:
         strat = object.__new__(LevyDenoisingStrategy)
         strat.config = SimpleNamespace(training=TrainingStrategyConfigSchema.model_validate({}))
-        strat._verify_strategy_config = lambda expected_modes: None  # type: ignore[method-assign]
+        strat._verify_strategy_config = lambda: None  # type: ignore[method-assign]
         with pytest.raises(ValueError, match=r"training\.levy_denoising"):
             strat._setup_strategy_specific_components()
 
@@ -166,3 +169,9 @@ class TestValidationSampler:
         ladder = noise_ladder(2.0, 0.02, 3)
         assert ladder == pytest.approx([2.0, 0.2, 0.02])
         assert noise_ladder(2.0, 0.02, 1) == [2.0]
+
+
+def test_levy_reads_no_run_seed() -> None:
+    from spectramr.infrastructure.training.strategies import levy_denoising_strategy
+
+    assert "run.seed" not in inspect.getsource(levy_denoising_strategy)

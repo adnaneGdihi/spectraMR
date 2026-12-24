@@ -94,7 +94,7 @@ class UlfLowpassOperator:
 
 def build_ulf_lowpass_operator(config: Any) -> UlfLowpassOperator:
     """Resolve ``training.ulf_lowpass``; raise when absent or inconsistent with the data."""
-    cfg = getattr(getattr(config, "training", None), "ulf_lowpass", None)
+    cfg = getattr(config.training, "ulf_lowpass", None)
     if cfg is None:
         raise ValueError(
             "This ULF strategy applies the low-pass forward operator A and requires a "
@@ -103,7 +103,7 @@ def build_ulf_lowpass_operator(config: Any) -> UlfLowpassOperator:
         )
     if cfg.cutoff_mode == "constant":
         return UlfLowpassOperator.constant_cutoff(cfg.blur_cutoff)
-    mc = getattr(getattr(config, "data", None), "multi_contrast", None)
+    mc = getattr(config.data, "multi_contrast", None)
     if mc is None or not getattr(mc, "enabled", False) or not getattr(mc, "contrast_map", None):
         raise ValueError(
             "ulf_lowpass.cutoff_mode='voxel_ratio' selects the cutoff by contrast_id, "

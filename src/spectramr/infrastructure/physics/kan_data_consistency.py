@@ -25,6 +25,7 @@ from torch import nn
 
 from spectramr.models.blocks.kan_layer import KANLayer
 
+from .data_consistency import _compressed, _linear, _require_bool
 from .dc_mask import align_dc_mask
 from .fft_ops import _to_complex, fft2c, ifft2c
 from .implementations.fft_operator import MultiCoilFFTOperator
@@ -38,7 +39,11 @@ class KANAdaptiveDataConsistency(nn.Module):
         kan_grid_size: Grid resolution per univariate edge.
         kan_spline_order: B-spline order (3 = cubic).
         eps: Small constant for log-magnitude stability.
+        log_scaled: Whether the k-space received is ``log1p``-compressed; the blend
+            is then computed on linear k-space and the result recompressed.
     """
+    IS_PHYSICS_MODULE: ClassVar[bool] = True
+
 
     #: Recorded as a ``post`` stage of the debug snapshot (``snapshot.hooks``).
     snapshot_stage: ClassVar[str] = "post"
@@ -49,15 +54,17 @@ class KANAdaptiveDataConsistency(nn.Module):
         kan_grid_size: int = 5,
         kan_spline_order: int = 3,
         eps: float = 1e-6,
+        log_scaled: bool = False,
     ) -> None:
         super().__init__()
+        self.log_scaled = _require_bool(log_scaled, type(self).__name__)
         # Three input edges (log|y|, r, theta) -> 1 output (logit).
         self.kan = nn.Sequential(
             KANLayer(3, kan_hidden, kan_grid_size, kan_spline_order),
             KANLayer(kan_hidden, 1, kan_grid_size, kan_spline_order),
         )
         self.eps = float(eps)
-        self.mc_operator = MultiCoilFFTOperator(normalized=True, center=True)
+        self.mc_operator = MultiCoilFFTOperator()
         # Cache of (radius, angle) channels keyed by (H, W). They depend
         # only on grid shape; rebuild only on shape change.
         self._coord_cache_shape: tuple[int, int] | None = None
@@ -86,8 +93,15 @@ class KANAdaptiveDataConsistency(nn.Module):
         self._coord_angle = torch.atan2(ky_g, kx_g) / math.pi
         self._coord_cache_shape = (H, W)
 
-    def _compute_lambda(self, measured_kspace: torch.Tensor) -> torch.Tensor:
-        """Return lambda map ``[B, 1, H, W]`` in (0, 1)."""
+    def _compute_lambda(
+        self, measured_kspace: torch.Tensor, mask: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """Return lambda map ``[B, 1, H, W]`` in (0, 1).
+
+        The log-magnitude is standardised over the measured bins of ``mask``
+        (all bins when ``None``): unmeasured bins are zeros whose ``log(eps)``
+        would otherwise set the scale and make the trust depend on the mask.
+        """
         # measured_kspace is complex [B, C, H, W] (or [B, 1, H, W]).
         B, _, H, W = measured_kspace.shape
         if self._coord_cache_shape != (H, W):
@@ -102,8 +116,14 @@ class KANAdaptiveDataConsistency(nn.Module):
         # sits inside the KAN's grid support (otherwise the spline value is
         # truncated to zero outside the grid).
         log_mag_flat = log_mag.flatten(2)  # [B, 1, H*W]
-        m = log_mag_flat.mean(dim=-1, keepdim=True)
-        s = log_mag_flat.std(dim=-1, keepdim=True).clamp_min(1e-3)
+        if mask is None:
+            w = torch.ones_like(log_mag_flat)
+        else:
+            w = (align_dc_mask(mask, 1) > 0).to(log_mag_flat.dtype).expand(B, 1, H, W).flatten(2)
+        n = w.sum(dim=-1, keepdim=True)
+        m = (w * log_mag_flat).sum(dim=-1, keepdim=True) / n.clamp_min(1.0)
+        var = (w * (log_mag_flat - m) ** 2).sum(dim=-1, keepdim=True) / (n - 1.0).clamp_min(1.0)
+        s = var.sqrt().clamp_min(1e-3)
         log_mag = ((log_mag_flat - m) / s).reshape(B, 1, H, W).clamp(-3.0, 3.0) / 3.0
 
         # Broadcast spatial-only coords to the batch dimension.
@@ -145,7 +165,7 @@ class KANAdaptiveDataConsistency(nn.Module):
         measured_kspace: torch.Tensor | None = None,
         mask: torch.Tensor | None = None,
         sensitivity_maps: torch.Tensor | None = None,
-        is_kspace_domain: bool = False,
+        is_kspace_domain: bool | None = None,
         acs_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Mirror the AdaptiveDataConsistency interface.
@@ -156,7 +176,8 @@ class KANAdaptiveDataConsistency(nn.Module):
             measured_kspace: Acquired k-space measurements.
             mask: Sampling mask ``[B, 1, H, W]``.
             sensitivity_maps: Optional coil sensitivity maps for SENSE.
-            is_kspace_domain: Treat ``img_pred`` as k-space if True.
+            is_kspace_domain: ``True`` k-space, ``False`` image; ``None`` infers
+                k-space from an even real channel count matching the measurement.
             acs_mask: Accepted for interface compatibility; unused.
 
         Returns:
@@ -167,7 +188,7 @@ class KANAdaptiveDataConsistency(nn.Module):
             return img_pred
 
         # Auto-detect k-space domain when not explicitly set.
-        if not is_kspace_domain:
+        if is_kspace_domain is None:
             is_kspace_domain = (
                 not torch.is_complex(img_pred)
                 and img_pred.ndim == 4
@@ -177,6 +198,11 @@ class KANAdaptiveDataConsistency(nn.Module):
                 and measured_kspace.shape[1] == img_pred.shape[1]
             )
 
+        if self.log_scaled and not is_kspace_domain:
+            raise ValueError(f"{type(self).__name__} with log_scaled=True acts on k-space only.")
+        compressed_input = img_pred
+        img_pred = _linear(img_pred, self.log_scaled)
+        measured_kspace = _linear(measured_kspace, self.log_scaled)
         is_complex_input = torch.is_complex(img_pred)
 
         # Convert prediction to complex.
@@ -200,7 +226,7 @@ class KANAdaptiveDataConsistency(nn.Module):
             )
 
         # KAN trust map is independent of coil identity; broadcast over channels.
-        lambda_map = self._compute_lambda(measured_kspace)  # [B, 1, H, W]
+        lambda_map = self._compute_lambda(measured_kspace, mask)  # [B, 1, H, W]
 
         k_new = (1.0 - lambda_map) * k_pred + lambda_map * measured_kspace
 
@@ -208,11 +234,11 @@ class KANAdaptiveDataConsistency(nn.Module):
 
         # Convert back to output domain.
         if is_kspace_domain:
-            if is_complex_input:
-                return k_out
-            if img_pred.shape[1] % 2 == 0:
-                return torch.stack([k_out.real, k_out.imag], dim=2).flatten(1, 2)
-            return k_out.real
+            if not is_complex_input:
+                if img_pred.shape[1] % 2 != 0:
+                    return k_out.real
+                k_out = torch.stack([k_out.real, k_out.imag], dim=2).flatten(1, 2)
+            return _compressed(k_out, self.log_scaled).to(compressed_input.dtype)
 
         if sensitivity_maps is not None:
             x_out = self.mc_operator.adjoint(k_out, smaps=sensitivity_maps, combine_method="sense")

@@ -36,6 +36,18 @@ class TestMarkerCrossAttention:
         out = mca(anatomy, marker_residual)
         assert out.shape == (2, 1, 128)
 
+    def test_attention_term_depends_on_the_queries(self) -> None:
+        """With one key/value token the softmax is an identity and the attention
+        term is the same for every query; the degradation grid makes it differ."""
+        torch.manual_seed(0)
+        mca = MarkerCrossAttention(embed_dim=64, num_heads=4).eval()
+        marker_residual = torch.randn(1, 2, 32, 32)
+        q_a, q_b = torch.randn(1, 16, 64), torch.randn(1, 16, 64)
+        with torch.no_grad():
+            term_a = mca(q_a, marker_residual) - q_a
+            term_b = mca(q_b, marker_residual) - q_b
+        assert not torch.allclose(term_a, term_b, atol=1e-5)
+
 
 class TestCrossAttentionOracleUNet:
     """Tests for the full CrossAttentionOracleUNet model."""
@@ -46,7 +58,7 @@ class TestCrossAttentionOracleUNet:
             in_channels=2,
             out_channels=2,
             features=[16, 32],
-            embed_dim=64,
+            embedding_dim=64,
             num_heads=4,
         )
 
@@ -83,7 +95,7 @@ class TestCrossAttentionOracleUNet:
         matches the 4-channel (2-coil) target."""
         model = CrossAttentionOracleUNet(
             in_channels=4, out_channels=4, oracle_channels=2,
-            features=[16, 32], embed_dim=64, num_heads=4,
+            features=[16, 32], embedding_dim=64, num_heads=4,
         )
         x = torch.randn(2, 4, 64, 64)          # 2 coils x (real, imag)
         marker_res = torch.randn(2, 2, 64, 64)  # single marker r/i
@@ -96,7 +108,7 @@ class TestCrossAttentionOracleUNet:
         not a no-op vs blind mode."""
         model = CrossAttentionOracleUNet(
             in_channels=4, out_channels=4, oracle_channels=2,
-            features=[16, 32], embed_dim=64, num_heads=4,
+            features=[16, 32], embedding_dim=64, num_heads=4,
         ).eval()
         x = torch.randn(2, 4, 64, 64)
         marker_res = torch.randn(2, 2, 64, 64)
@@ -135,7 +147,7 @@ class TestUseMarkerOff:
     def _net(use_marker: bool) -> CrossAttentionOracleUNet:
         torch.manual_seed(0)
         return CrossAttentionOracleUNet(
-            features=[4, 8], embed_dim=16, num_heads=2, use_marker=use_marker
+            features=[4, 8], embedding_dim=16, num_heads=2, use_marker=use_marker
         )
 
     def test_off_builds_no_marker_branch(self) -> None:
@@ -158,4 +170,4 @@ class TestUseMarkerOff:
 
     def test_rejects_a_non_bool(self) -> None:
         with pytest.raises(TypeError, match="use_marker"):
-            CrossAttentionOracleUNet(features=[4, 8], embed_dim=16, num_heads=2, use_marker="no")
+            CrossAttentionOracleUNet(features=[4, 8], embedding_dim=16, num_heads=2, use_marker="no")

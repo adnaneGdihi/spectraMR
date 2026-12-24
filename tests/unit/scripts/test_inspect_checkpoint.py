@@ -17,6 +17,7 @@ import torch
 
 from spectramr.infrastructure.checkpointing import codecs
 from spectramr.infrastructure.checkpointing.payload import build_meta
+from tests.fixtures.manifest_stub import stub_manifest
 from tests.fixtures.run_state_files import write_run_state
 from tests.utils.repo_scripts import require_repo_file
 
@@ -111,6 +112,7 @@ def test_an_engine_held_optimizer_is_not_missing(tmp_path, capsys):
         fmt="pt",
         topology={"world_size": 2, "parallel_strategy": "deepspeed"},
         native_tag="step_00000010",
+        manifest=stub_manifest(),
     )
     codecs.write(path, {"meta": meta, "models": {"generator": _GENERATOR}, "optim": {}})
 

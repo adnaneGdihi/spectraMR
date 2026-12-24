@@ -99,15 +99,6 @@ class GaussianCloud:
     __slots__ = ["features", "means", "opacity", "quaternions", "scales"]
 
     def __init__(self, means, scales, quaternions, features, opacity):
-        """__init__.
-
-        Args:
-            means (Any): Description.
-            scales (Any): Description.
-            quaternions (Any): Description.
-            features (Any): Description.
-            opacity (Any): Description.
-        """
         self.means = means
         self.scales = scales
         self.quaternions = quaternions
@@ -119,31 +110,9 @@ class GaussianFourierProjector(nn.Module):
     """GaussianFourierProjector class."""
 
     def __init__(self):
-        """__init__."""
         super().__init__()
 
     def forward(self, cloud, k_trajectory):
-        """forward.
-
-        Args:
-            cloud (Any): Description.
-            k_trajectory (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for GaussianFourierProjector.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            cloud (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            k_trajectory (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return differentiable_gaussian_fourier(
             cloud.means, cloud.scales, cloud.quaternions, cloud.features, k_trajectory
         )
@@ -153,31 +122,9 @@ class TemporalGaussianFourierProjector(nn.Module):
     """Projector for moving Gaussians."""
 
     def __init__(self):
-        """__init__."""
         super().__init__()
 
     def forward(self, cloud, k_trajectory):
-        """forward.
-
-        Args:
-            cloud (Any): Description.
-            k_trajectory (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for TemporalGaussianFourierProjector.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            cloud (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            k_trajectory (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return differentiable_gaussian_fourier(
             cloud.means[:, 0, :] if cloud.means.dim() == 3 else cloud.means,
             cloud.scales,

@@ -1,592 +1,247 @@
-"""Hyperparameter Optimization Pipeline - Config-Driven Parameter Sweep.
+"""The ``spectramr hpo`` verb: run, or check, one study file.
 
-This pipeline provides grid/random search over configuration parameter spaces
-using TrainingSettings as the SSOT (Single Source of Truth), plus an
-Optuna-compatible subprocess-based trial runner used by ``HPOCoordinator``.
-
-Supports:
-- Grid search over parameter combinations (``run_hpo_grid``)
-- Random sampling of parameter values (``run_hpo_random``)
-- Config override mechanism (``override_config_param``)
-- Training loop integration via subprocess (``subprocess_training_objective``)
-- Results aggregation and reporting
-
-Trial isolation
----------------
-``subprocess_training_objective`` spawns ``python -m spectramr.cli train`` as a
-subprocess for each trial — this is critical because a single trial crash
-(NaN, OOM, library mismatch) inside the same Python interpreter can poison
-Optuna's TPE state by leaking partial reports into the model. Subprocesses +
-explicit ``optuna.TrialPruned`` keep the search robust across hundreds of
-trials over multi-day campaigns.
+``resolve_study`` (application/hpo) turns the file and its base arm into a validated space and the
+effective controls; this module writes the manifest before trial 1, runs the Optuna study through
+the subprocess trial runner and records the results.
 """
+
+from __future__ import annotations
 
 import csv
 import json
 import logging
-import os
-import signal
-import subprocess
-import sys
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import torch
-import yaml
-
-from spectramr.config.settings import TrainingSettings
+from spectramr.application.hpo.export import INPROGRESS, export_best_arm, pick_trial
+from spectramr.application.hpo.fidelity import refuse_pruner_without_pilot, write_fidelity_pilot
+from spectramr.application.hpo.site_guard import (
+    check_trial_split_sites,
+    declared_test_sites,
+    refuse_test_site_exposure,
+)
+from spectramr.application.hpo.study import (
+    ResolvedStudy,
+    check_resume,
+    refuse_prefix_trials,
+    resolve_study,
+)
+from spectramr.application.hpo.validation import HPOSearchSpaceError, validate_sampled_config
+from spectramr.config.schemas.hpo_study import HPOStudySchema
+from spectramr.infrastructure.hpo.optuna_backend import (
+    create_study,
+    existing_trials,
+    load_study,
+    suggest_params,
+)
+from spectramr.infrastructure.hpo.trial_runner import Objective, SubprocessTrialRunner
 
 logger = logging.getLogger(__name__)
 
 
-def override_config_param(
-    config: TrainingSettings, param_path: str, value: Any
-) -> TrainingSettings:
-    """Override a nested config parameter using dot notation.
-
-    Args:
-        config: TrainingSettings instance
-        param_path: Dot-separated path (e.g., 'optimization.optimizer.learning_rate')
-        value: New value for parameter
-
-    Returns:
-        New TrainingSettings with parameter overridden
-    """
-    # Convert to dict, override, rebuild
-    config_dict = config.model_dump()
-
-    # Navigate nested dict
-    parts = param_path.split(".")
-    target = config_dict
-    for part in parts[:-1]:
-        if part not in target:
-            raise KeyError(f"Config path not found: {param_path}")
-        target = target[part]
-
-    # Set value
-    if parts[-1] not in target:
-        raise KeyError(f"Config parameter not found: {param_path}")
-    target[parts[-1]] = value
-
-    # Rebuild config with updated dict
-    return TrainingSettings(**config_dict)
+@dataclass(frozen=True)
+class HPOResult:
+    resolved: ResolvedStudy
+    study: Any
+    output_dir: Path
+    n_trials_run: int
 
 
-def run_hpo_grid(
-    config_path: Path,
-    param_grid: dict[str, list],
-    output_dir: Path,
-    training_fn: Callable | None = None,
-    device: str = "cuda",
-    metric: str = "final_loss",
-    minimize: bool = True,
-) -> dict[str, Any]:
-    """Run grid search over hyperparameter combinations.
-
-    Args:
-        config_path: Path to base training config YAML
-        param_grid: Dict mapping param paths to lists of values
-                   e.g., {'optimization.optimizer.learning_rate': [1e-4, 1e-3]}
-        output_dir: Directory to save results
-        training_fn: Optional training function to evaluate each config
-                    Signature: (config, device) -> metrics_dict
-        device: Device for training ('cuda' or 'cpu')
-        metric: Metric key to optimize. Defaults to ``final_loss`` — the key the
-                standard evaluator (``ablation.train_and_score``) actually emits.
-                Loose substring matching applies (see ``_resolve_metric``), so
-                ``val_psnr_best`` etc. also work.
-        minimize: Optimization direction. ``True`` for a loss (lower is better);
-                  set ``False`` when ``metric`` is a quality score (PSNR/SSIM).
-
-    Returns:
-        Results dict with all trials and best config
-    """
-    logger.info(f"Starting grid search with {len(param_grid)} parameters")
-    output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    if not Path(config_path).exists():
-        raise FileNotFoundError(f"Configuration not found: {config_path}")
-
-    base_config = TrainingSettings.from_yaml(str(config_path))
-    logger.info(f"Loaded base config from {config_path}")
-
-    # Generate all combinations
-    import itertools
-
-    param_names = list(param_grid.keys())
-    param_values = list(param_grid.values())
-    combinations = list(itertools.product(*param_values))
-    logger.info(f"Grid search: {len(combinations)} combinations")
-
-    trials = []
-    best_trial = None
-    best_metric = float("inf") if minimize else -float("inf")
-
-    for trial_id, combo in enumerate(combinations, 1):
-        logger.info(f"\n--- Trial {trial_id}/{len(combinations)} ---")
-
-        # Override config
-        config = base_config
-        trial_params = dict(zip(param_names, combo, strict=False))
-        for param, value in trial_params.items():
-            logger.info(f"  {param} = {value}")
-            config = override_config_param(config, param, value)
-
-        # Run training if provided
-        metrics = {}
-        if training_fn:
-            try:
-                metrics = training_fn(config, device)
-                logger.info(f"Trial {trial_id} metrics: {metrics}")
-
-                # Track best trial (direction-aware; keyed on a metric the
-                # evaluator actually emits).
-                metric_value = _resolve_metric(metrics, metric)
-                if _better_metric(metric_value, best_metric, minimize=minimize):
-                    best_metric = float(metric_value)
-                    best_trial = {
-                        "trial_id": trial_id,
-                        "params": trial_params,
-                        "metrics": metrics,
-                    }
-            except Exception as e:
-                logger.error(f"Trial {trial_id} failed: {e}")
-                metrics = {"error": str(e)}
-
-        # Save trial result
-        trial_result = {
-            "trial_id": trial_id,
-            "params": trial_params,
-            "metrics": metrics,
-        }
-        trials.append(trial_result)
-
-        # Save individual trial config (Pydantic has no direct YAML export here;
-        # the per-trial record is persisted as JSON).
-        trial_json_path = output_dir / f"trial_{trial_id:03d}.json"
-        with open(trial_json_path, "w") as f:
-            json.dump(trial_result, f, indent=2, default=str)
-
-    # Compile results
-    results = {
-        "hpo_type": "grid",
-        "base_config": str(config_path),
-        "param_grid": param_grid,
-        "num_trials": len(combinations),
-        "trials": trials,
-        "best_trial": best_trial,
-    }
-
-    # Save results
-    results_path = output_dir / "hpo_results.json"
-    with open(results_path, "w") as f:
-        json.dump(results, f, indent=2, default=str)
-    logger.info(f"Results saved to {results_path}")
-
-    if best_trial:
-        logger.info(f"\nBest trial: #{best_trial['trial_id']}")
-        logger.info(f"Best params: {best_trial['params']}")
-        logger.info(f"Best metrics: {best_trial['metrics']}")
-
-    return results
+def check_hpo(
+    study: HPOStudySchema, study_path: str | Path, seed: int | None = None
+) -> ResolvedStudy:
+    """Load, resolve and validate the study; no trial runs."""
+    resolved = resolve_study(study, study_path, seed)
+    refuse_pruner_without_pilot(resolved, study.fidelity)
+    refuse_test_site_exposure(resolved)
+    return resolved
 
 
-def run_hpo_random(
-    config_path: Path,
-    param_dist: dict[str, Any],
-    num_trials: int,
-    output_dir: Path,
-    training_fn: Callable | None = None,
-    device: str = "cuda",
-    seed: int | None = None,
-    metric: str = "final_loss",
-    minimize: bool = True,
-) -> dict[str, Any]:
-    """Run random search over hyperparameter space.
-
-    Args:
-        config_path: Path to base training config YAML
-        param_dist: Dict mapping param paths to distributions
-                   e.g., {'optimization.optimizer.learning_rate': ('loguniform', 1e-5, 1e-2)}
-        num_trials: Number of random samples to try
-        output_dir: Directory to save results
-        training_fn: Optional training function to evaluate each config
-        device: Device for training ('cuda' or 'cpu')
-        seed: Random seed for reproducibility
-        metric: Metric key to optimize (defaults to ``final_loss``; loose
-                substring matching applies).
-        minimize: Optimization direction (``True`` for a loss).
-
-    Returns:
-        Results dict with all trials and best config
-    """
-    import random
-
-    import numpy as np
-
-    if seed is not None:
-        torch.manual_seed(seed)
-        np.random.seed(seed)
-        random.seed(seed)
-
-    logger.info(f"Starting random search with {num_trials} trials")
-    output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    if not Path(config_path).exists():
-        raise FileNotFoundError(f"Configuration not found: {config_path}")
-
-    base_config = TrainingSettings.from_yaml(str(config_path))
-    logger.info(f"Loaded base config from {config_path}")
-
-    trials = []
-    best_trial = None
-    best_metric = float("inf") if minimize else -float("inf")
-
-    for trial_id in range(1, num_trials + 1):
-        logger.info(f"\n--- Trial {trial_id}/{num_trials} ---")
-
-        # Sample random params
-        config = base_config
-        trial_params = {}
-
-        for param_name, dist_spec in param_dist.items():
-            if isinstance(dist_spec, (list, tuple)) and len(dist_spec) >= 2:
-                dist_type = dist_spec[0]
-
-                if dist_type == "uniform":
-                    _, low, high = dist_spec
-                    value = random.uniform(low, high)
-                elif dist_type == "loguniform":
-                    _, low, high = dist_spec
-                    value = np.exp(random.uniform(np.log(low), np.log(high)))
-                elif dist_type == "choice":
-                    _, *choices = dist_spec
-                    value = random.choice(choices)
-                elif dist_type == "randint":
-                    _, low, high = dist_spec
-                    value = random.randint(low, high)
-                else:
-                    # No-silent-fallback (CLAUDE.md #9): an unknown distribution
-                    # type must raise, not silently drop the hyperparameter from
-                    # the sweep (which would run the base value and look green).
-                    raise ValueError(
-                        f"Unknown distribution type {dist_type!r} for param "
-                        f"{param_name!r}; expected one of "
-                        "uniform/loguniform/choice/randint."
-                    )
-
-                trial_params[param_name] = value
-                logger.info(f"  {param_name} = {value}")
-                config = override_config_param(config, param_name, value)
-
-        # Run training if provided
-        metrics = {}
-        if training_fn:
-            try:
-                metrics = training_fn(config, device)
-                logger.info(f"Trial {trial_id} metrics: {metrics}")
-
-                # Track best trial (direction-aware; keyed on a metric the
-                # evaluator actually emits).
-                metric_value = _resolve_metric(metrics, metric)
-                if _better_metric(metric_value, best_metric, minimize=minimize):
-                    best_metric = float(metric_value)
-                    best_trial = {
-                        "trial_id": trial_id,
-                        "params": trial_params,
-                        "metrics": metrics,
-                    }
-            except Exception as e:
-                logger.error(f"Trial {trial_id} failed: {e}")
-                metrics = {"error": str(e)}
-
-        # Save trial result
-        trial_result = {
-            "trial_id": trial_id,
-            "params": trial_params,
-            "metrics": metrics,
-        }
-        trials.append(trial_result)
-
-        # Save trial config
-        trial_json_path = output_dir / f"trial_{trial_id:03d}.json"
-        with open(trial_json_path, "w") as f:
-            json.dump(trial_result, f, indent=2, default=str)
-
-    # Compile results
-    results = {
-        "hpo_type": "random",
-        "base_config": str(config_path),
-        "param_dist": {k: v for k, v in param_dist.items()},
-        "num_trials": num_trials,
-        "seed": seed,
-        "trials": trials,
-        "best_trial": best_trial,
-    }
-
-    # Save results
-    results_path = output_dir / "hpo_results.json"
-    with open(results_path, "w") as f:
-        json.dump(results, f, indent=2, default=str)
-    logger.info(f"Results saved to {results_path}")
-
-    if best_trial:
-        logger.info(f"\nBest trial: #{best_trial['trial_id']}")
-        logger.info(f"Best params: {best_trial['params']}")
-        logger.info(f"Best metrics: {best_trial['metrics']}")
-
-    return results
-
-
-# ---------------------------------------------------------------------------
-# Subprocess-based trial runner for Optuna integration
-# ---------------------------------------------------------------------------
-
-
-def _read_latest_metrics(csv_path: Path) -> dict[str, float]:
-    """Read the last row of a training metrics CSV; scalars only."""
-    if not csv_path.exists():
-        return {}
-    with csv_path.open() as fh:
-        reader = csv.DictReader(fh)
-        last = None
-        for row in reader:
-            last = row
-        if last is None:
-            return {}
-    out: dict[str, float] = {}
-    for k, v in last.items():
-        try:
-            out[k] = float(v)
-        except (TypeError, ValueError):
-            continue
-    return out
-
-
-def _better_metric(candidate: float | None, incumbent: float, *, minimize: bool) -> bool:
-    """Direction-aware comparison for HPO trial selection.
-
-    Returns True iff ``candidate`` improves on ``incumbent`` under the
-    optimization direction. A trial that did not produce the metric
-    (``candidate is None``) never wins — this prevents the pre-fix bug where a
-    nonexistent ``loss`` key resolved to a sentinel that silently maximized the
-    WRONG direction and left ``best_trial`` unselected.
-    """
-    if candidate is None:
-        return False
-    return candidate < incumbent if minimize else candidate > incumbent
-
-
-def _resolve_metric(metrics: dict[str, float], metric_name: str) -> float | None:
-    """Find ``metric_name`` in the CSV row, with loose matching for column
-    naming variations (e.g. PSNR may be logged as ``val_psnr_4x``).
-    """
-    if metric_name in metrics:
-        return metrics[metric_name]
-    needle = metric_name.lower()
-    for k, v in metrics.items():
-        if k.lower() == needle:
-            return v
-    # Loose match: any column containing the metric name as a substring
-    for k, v in metrics.items():
-        if needle in k.lower():
-            return v
-    return None
-
-
-def _build_trial_yaml(
-    base_config: dict,
-    trial_number: int,
-    overrides: dict[str, Any],
-    output_root: Path,
-    max_iterations: int,
+def write_pilot_hpo(
+    study: HPOStudySchema, study_path: str | Path, dest: str | Path, seed: int | None = None
 ) -> Path:
-    """Materialize one trial's YAML on disk, applying dotted-path overrides.
+    """Write the fidelity pilot of a finished ``pruner: none`` study to ``dest``."""
+    return write_fidelity_pilot(resolve_study(study, study_path, seed), Path(dest))
 
-    Mirrors the layout the standalone Optuna script uses so trials are
-    self-contained (own logs, checkpoints, metrics).
-    """
-    import copy
 
-    cfg = copy.deepcopy(base_config)
-    name = f"trial_{trial_number:04d}"
-    out = output_root / name
+def _refuse_prefix_study(resolved: ResolvedStudy) -> None:
+    try:
+        stored = load_study(resolved.name, resolved.storage)
+    except KeyError:
+        return
+    refuse_prefix_trials(
+        resolved.name,
+        n_trials=len(stored.trials),
+        stored_directions=[d.name.lower() for d in stored.directions],
+        has_manifest=(resolved.output_dir / "study_manifest.json").exists(),
+        declared=[o.direction for o in resolved.study.objective],
+    )
+
+
+def _write_manifest(resolved: ResolvedStudy) -> dict[str, Any]:
+    _refuse_prefix_study(resolved)
+    out = resolved.output_dir
     out.mkdir(parents=True, exist_ok=True)
-
-    # Apply overrides via shared dotted-path utility (supports [name=foo]
-    # selectors so search spaces can target list-of-dict fields like
-    # losses.kspace_losses[name=log_spectral].weight).
-    # Imported from its canonical home, not re-exported through
-    # ``hpo_search_spaces``. That re-export existed, and `366e3e1a6`, a formatting commit,
-    # removed it as an unused import -- unused in that MODULE, but the only path
-    # this line and the tests had. The result was an ImportError on every HPO
-    # trial that applies an override, i.e. every HPO run, unseen because it is a
-    # function-local import (invisible to check_layering.sh's ^-anchored greps)
-    # and because ruff's F401 cannot know a re-export has downstream consumers.
-    from spectramr.infrastructure.hpo.dotted_override import apply_dotted_override
-
-    for path, value in overrides.items():
-        apply_dotted_override(cfg, path, value)
-
-    # Repoint output paths so trials never collide
-    cfg.setdefault("training", {})["output_dir"] = str(out)
-    cfg["training"]["max_iterations"] = int(max_iterations)
-    cfg.setdefault("logging", {})["log_dir"] = str(out / "logs")
-    cfg["logging"]["experiment_name"] = name
-    # `artifacts` has no reader (#698); a copied block would name the base arm's directory.
-    cfg.pop("artifacts", None)
-    cfg.setdefault("loss_logging", {})["csv_path"] = str(out / "logs" / "loss_log.csv")
-    cfg["loss_logging"]["output_dir"] = str(out / "metrics")
-    cfg.setdefault("metrics", {})["output_dir"] = str(out / "metrics")
-    cfg.setdefault("metadata", {})["name"] = name
-
-    yaml_path = out / "config.yaml"
-    with open(yaml_path, "w") as fh:
-        yaml.safe_dump(cfg, fh, sort_keys=False, indent=2, default_flow_style=False)
-    return yaml_path
+    manifest = resolved.manifest()
+    path = out / "study_manifest.json"
+    if path.exists():
+        check_resume(manifest, json.loads(path.read_text()))
+    else:
+        path.write_text(json.dumps(manifest, indent=2, default=str))
+    return manifest
 
 
-def subprocess_training_objective(
-    base_config_path: str,
-    output_root: Path,
-    metric_name: str = "val_loss",
-    max_iterations: int = 30000,
-    poll_interval_seconds: float = 30.0,
-    metric_step_milestones: tuple[int, ...] = (4000, 8000, 16000, 32000),
-    overrides_fn: Callable[["optuna.trial.Trial"], dict[str, Any]] | None = None,  # noqa: F821
-    minimize: bool | None = None,
-) -> Callable:
-    """Return an Optuna-compatible objective callable backed by a subprocess.
-
-    Each trial:
-
-    1. Calls ``overrides_fn(trial)`` to sample hyperparameters as a dotted-path
-       override dict (e.g. ``{"optimization.optimizer.learning_rate": 1e-4}``). If not
-       provided, the optimizer's default sampling is used (which means an
-       empty override dict — only useful when the optimizer mutates the
-       config another way; in practice you should always pass overrides_fn).
-    2. Materializes the resulting YAML on disk under
-       ``output_root/trial_NNNN/config.yaml``.
-    3. Spawns ``python -m spectramr.cli train --config ...`` as a subprocess.
-    4. Polls the resulting ``loss_log.csv`` every ``poll_interval_seconds``,
-       reports the score via ``trial.report(score, step)``, and prunes the
-       trial if Optuna's pruner says so (kills the subprocess on prune).
-    5. Returns the final score.
-
-    Args:
-        base_config_path: Path to the YAML each trial mutates.
-        output_root: Directory under which per-trial subdirectories live.
-        metric_name: CSV column to optimize (looser substring match if the
-            exact column isn't present — e.g. ``val_psnr`` matches
-            ``val_psnr_4x``).
-        max_iterations: Truncated training budget per trial.
-        poll_interval_seconds: How often to read the metrics CSV.
-        metric_step_milestones: Iterations at which to consult the pruner.
-        overrides_fn: ``trial -> {dotted_path: value}`` sampler.
-        minimize: If True, return -score so the optimizer (which maximizes
-            by default) actually minimizes. Auto-detect for ``val_loss`` /
-            ``loss`` / ``error`` style names if None.
-
-    Returns:
-        ``objective(trial) -> float`` callable suitable for
-        ``study.optimize`` or ``EnhancedHPOptimizer.optimize``.
-    """
-    output_root = Path(output_root)
-    output_root.mkdir(parents=True, exist_ok=True)
-    with open(base_config_path) as fh:
-        base_config = yaml.safe_load(fh)
-
-    if minimize is None:
-        # Auto-detect: lower-is-better names.
-        lower_is_better = any(
-            kw in metric_name.lower() for kw in ("loss", "error", "mse", "nmse", "mae", "phase_mse")
+def _write_results(study: Any, resolved: ResolvedStudy) -> None:
+    out = resolved.output_dir
+    names = [o.metric for o in resolved.study.objective]
+    with (out / "trials.csv").open("w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["number", "state", "run_seed", *names, *resolved.space])
+        for t in study.trials:
+            values = list(t.values) if t.values is not None else [""] * len(names)
+            w.writerow(
+                [
+                    t.number,
+                    t.state.name,
+                    t.user_attrs.get("run_seed", ""),
+                    *values,
+                    *[t.params.get(p, "") for p in resolved.space],
+                ]
+            )
+    done = [t for t in study.trials if t.state.name == "COMPLETE"]
+    if not done:
+        return
+    front = study.best_trials if len(names) > 1 else [study.best_trial]
+    (out / "best_trial.json").write_text(
+        json.dumps(
+            {
+                "objective": [o.model_dump() for o in resolved.study.objective],
+                "trials": [
+                    {"number": t.number, "values": t.values, "params": t.params} for t in front
+                ],
+            },
+            indent=2,
+            default=str,
         )
-        minimize = lower_is_better
+    )
 
-    def _objective(trial: "optuna.trial.Trial") -> float:  # noqa: F821
-        try:
-            import optuna
-        except ImportError as e:
-            raise ImportError("optuna is required for subprocess HPO") from e
 
-        overrides = overrides_fn(trial) if overrides_fn else {}
-        yaml_path = _build_trial_yaml(
-            base_config=base_config,
-            trial_number=trial.number,
-            overrides=overrides,
-            output_root=output_root,
-            max_iterations=max_iterations,
+def _lineage(resolved: ResolvedStudy, trial: Any) -> list[str]:
+    manifest = resolved.manifest()
+    return [
+        f"Exported from study {resolved.study_path} (trial {trial.number}).",
+        f"Objective values: {dict(zip([o.metric for o in resolved.study.objective], trial.values, strict=True))}",
+        f"Base arm: {resolved.base_path}",
+        f"Study identity sha256: {manifest['identity_sha256']}",
+    ]
+
+
+def _select(optuna_study: Any, resolved: ResolvedStudy, trial_number: int | None) -> Any:
+    complete = [t for t in optuna_study.trials if t.state.name == "COMPLETE"]
+    front = optuna_study.best_trials if len(resolved.study.objective) > 1 and complete else []
+    return pick_trial(
+        complete, front, resolved.study.objective, resolved.study.select, trial_number
+    )
+
+
+def _write_best_arm(optuna_study: Any, resolved: ResolvedStudy) -> Path | None:
+    """``best_arm.yaml`` in the output directory, unless no single best trial exists."""
+    try:
+        trial = _select(optuna_study, resolved, None)
+    except HPOSearchSpaceError as exc:
+        logger.warning("no best_arm.yaml written: %s", exc)
+        return None
+    dest = resolved.output_dir / "best_arm.yaml"
+    dest.unlink(missing_ok=True)
+    return export_best_arm(resolved.base_dict, trial.params, dest, _lineage(resolved, trial))
+
+
+def export_hpo(
+    study: HPOStudySchema,
+    study_path: str | Path,
+    dest: str | Path,
+    trial_number: int | None,
+    seed: int | None = None,
+) -> Path:
+    """Write the chosen trial of an existing study as a new arm under ``experiments/inprogress/``."""
+    resolved = resolve_study(study, study_path, seed)
+    name = resolved.name
+    try:
+        optuna_study = load_study(name, resolved.storage)
+    except KeyError as exc:
+        raise ValueError(
+            f"no study {name!r} in {resolved.storage}; run `spectramr hpo` first, or point "
+            "`output_dir`/`storage` at the finished study."
+        ) from exc
+    trial = _select(optuna_study, resolved, trial_number)
+    return export_best_arm(
+        resolved.base_dict, trial.params, Path(dest), _lineage(resolved, trial), under=INPROGRESS
+    )
+
+
+def _trial_guard(resolved: ResolvedStudy) -> Callable[[Path], None] | None:
+    sites = declared_test_sites(resolved.base_dict)
+    if not sites:
+        return None
+    return lambda trial_dir: check_trial_split_sites(trial_dir, sites)
+
+
+def run_hpo(study: HPOStudySchema, study_path: str | Path, seed: int | None = None) -> HPOResult:
+    """Run (or resume) the study; returns once its trial budget or timeout is spent."""
+    resolved = check_hpo(study, study_path, seed)
+    manifest = _write_manifest(resolved)
+    name = resolved.name
+    n_existing = existing_trials(name, resolved.storage)
+    # A re-seeded sampler would replay its first random points; key it by the trials already run.
+    plan = resolved.plan
+    seed = plan.stream("hpo_study", n_existing) % 2**32  # Optuna samplers take 32-bit seeds
+    optuna_study = create_study(
+        name=name,
+        directions=[o.direction for o in study.objective],
+        sampler=study.sampler.name,
+        seed=seed,
+        pruner=study.pruner,
+        storage=resolved.storage,
+        fidelity=study.fidelity,
+    )
+    with (resolved.output_dir / "sessions.jsonl").open("a") as fh:
+        fh.write(
+            json.dumps(
+                {
+                    "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "effective_controls": manifest["effective_controls"],
+                    "study_seed": resolved.study_seed[0],
+                    "sampler_seed_used": seed,
+                    "trials_before": n_existing,
+                }
+            )
+            + "\n"
         )
-
-        # The CSV path was set inside _build_trial_yaml.
-        actual_csv = yaml_path.parent / "logs" / "loss_log.csv"
-
-        cmd = [sys.executable, "-m", "spectramr.cli", "train", "--config", str(yaml_path)]
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            env={**os.environ, "PYTHONUNBUFFERED": "1"},
+    runner = SubprocessTrialRunner(
+        base_config=resolved.base_dict,
+        output_root=resolved.output_dir / "trials",
+        objectives=[Objective(o.metric, o.direction) for o in study.objective],
+        max_iterations=resolved.max_iterations,
+        overrides_fn=lambda trial: suggest_params(trial, resolved.space),
+        trial_seed_fn=lambda number: plan.stream("hpo_trial", number) % 2**32,
+        validate_fn=validate_sampled_config,
+        trial_guard_fn=_trial_guard(resolved),
+    )
+    remaining = max(0, study.num_trials - n_existing)
+    if remaining == 0:
+        logger.info(
+            "study %s already holds %d trials (num_trials=%d)", name, n_existing, study.num_trials
         )
-
-        last_score: float | None = None
-        last_step = 0
-        next_milestone_idx = 0
-
-        try:
-            while proc.poll() is None:
-                time.sleep(poll_interval_seconds)
-                metrics = _read_latest_metrics(actual_csv)
-                if not metrics:
-                    continue
-                step = int(metrics.get("step", metrics.get("iteration", last_step)))
-                raw = _resolve_metric(metrics, metric_name)
-                if raw is None:
-                    continue
-                score = -raw if minimize else raw
-                last_score = score
-                last_step = step
-                trial.report(score, step)
-                while (
-                    next_milestone_idx < len(metric_step_milestones)
-                    and step >= metric_step_milestones[next_milestone_idx]
-                ):
-                    if trial.should_prune():
-                        logger.info(
-                            "Trial %d pruned at step %d (score=%.3f)",
-                            trial.number,
-                            step,
-                            score,
-                        )
-                        proc.send_signal(signal.SIGTERM)
-                        proc.wait(timeout=30)
-                        raise optuna.TrialPruned()
-                    next_milestone_idx += 1
-            proc.wait()
-        except optuna.TrialPruned:
-            raise
-        except Exception:
-            proc.terminate()
-            try:
-                proc.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-            raise
-
-        if proc.returncode != 0:
-            logger.error("Trial %d trainer exited with code %d", trial.number, proc.returncode)
-            # Prune rather than returning a sentinel float: sentinel values
-            # feed OOM/crash points into the TPE surrogate, biasing it toward
-            # failure regions. Pruned trials are excluded from the surrogate.
-            raise optuna.TrialPruned()
-
-        if last_score is None:
-            return float("-inf") if not minimize else float("inf")
-        return last_score
-
-    return _objective
+    timeout = None if study.timeout_hours is None else float(study.timeout_hours) * 3600.0
+    try:
+        # An invalid joint sample fails its trial (recorded FAIL) and the study goes on.
+        optuna_study.optimize(
+            runner, n_trials=remaining, timeout=timeout, catch=(HPOSearchSpaceError,)
+        )
+    finally:
+        _write_results(optuna_study, resolved)
+    _write_best_arm(optuna_study, resolved)
+    return HPOResult(resolved, optuna_study, resolved.output_dir, remaining)

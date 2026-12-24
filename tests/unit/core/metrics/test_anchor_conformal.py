@@ -206,3 +206,14 @@ def test_report_dict_exposes_every_stratum_not_just_the_verdict() -> None:
     d = cal.coverage(*_heteroscedastic(seed=1)).as_dict()
     assert sum(k.startswith("conformal_coverage_s") for k in d) == 3
     assert "conformal_guaranteed" in d and "conformal_worst_coverage" in d
+
+
+def test_conformal_quantile_is_spectramr_io_kthvalue_and_matches_sort() -> None:
+    from spectramr.core.metrics.anchor_conformal import conformal_quantile
+    from tests.utils.select_spy import observe_select
+
+    scores = torch.tensor([[0.3, 0.1, 0.3], [0.7, 0.3, 0.2], [0.9, 0.1, 0.5]])
+    with observe_select() as calls:
+        got = conformal_quantile(scores, 0.2)
+    assert calls == ["select:kthvalue"]
+    assert torch.equal(got, torch.sort(scores.reshape(-1)).values[7])

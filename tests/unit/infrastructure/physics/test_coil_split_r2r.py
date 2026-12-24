@@ -289,3 +289,13 @@ def test_prepared_split_reuse_is_bit_identical_to_independent_calls():
         )
         got = split_kspace_prepared(prepared, support, angle_deg=45.0, generator=new_gen)
         assert torch.equal(got, expected)
+
+
+def test_the_whitener_runs_spectramr_io_eigh_and_equals_the_torch_zca(monkeypatch):
+    from tests.unit.infrastructure.physics._sio_spy import spy_ops
+
+    seen = spy_ops(monkeypatch)
+    got = whitener(_COMMITTED, _C)
+    assert seen == [("linalg:eigh", "cpu")]
+    w, v = torch.linalg.eigh((_COMMITTED + _COMMITTED.conj().T) / 2)
+    torch.testing.assert_close(got, (v * w.rsqrt().to(v.dtype)) @ v.conj().T, rtol=0, atol=1e-12)

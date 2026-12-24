@@ -15,6 +15,9 @@ from typing import Any
 
 from spectramr.config.schemas.validator_registry import get_validator_registry
 from spectramr.config.settings import TrainingSettings
+from spectramr.config.strategy_former_names import retirement_message
+from spectramr.domain.exceptions import ConfigurationError
+from spectramr.infrastructure.training.strategy_factory import strategy_keys
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +78,10 @@ def _validate_training_mode_dispatchable(config: dict[str, Any]) -> list[str]:
     if mode in dispatchable:
         return []
 
+    retired = retirement_message(mode)
+    if retired is not None:
+        return [f"training.training_mode={mode!r}: {retired}"]
+
     close = difflib.get_close_matches(mode, dispatchable, n=3, cutoff=0.6)
     hint = f" Did you mean: {', '.join(close)}?" if close else ""
     return [
@@ -82,6 +89,28 @@ def _validate_training_mode_dispatchable(config: dict[str, Any]) -> list[str]:
         f"TrainingStrategyFactory.get_strategy_class would raise at runtime."
         f"{hint}"
     ]
+
+
+def _validate_training_budget(config: dict[str, Any]) -> list[str]:
+    """The zero-budget rule, exempting a strategy class that declares ``trains_nothing``.
+
+    Lives here rather than in the config-layer ``ValidatorRegistry`` because the
+    exemption is owned by the strategy class (non-negotiable #5). ``optimization.epochs``
+    is the older spelling of ``training.epochs``.
+    """
+    from spectramr.config.training_budget import zero_budget_defect
+    from spectramr.infrastructure.training.strategy_factory import trains_nothing
+
+    training = dict(config.get("training") or {})
+    optimization = config.get("optimization") or {}
+    if training.get("epochs") is None and optimization.get("epochs") is not None:
+        training["epochs"] = optimization["epochs"]
+    try:
+        exempt = trains_nothing(config)
+    except ConfigurationError:
+        exempt = False  # an unresolvable strategy is reported where it is loaded
+    message = zero_budget_defect(training, trains_nothing=exempt)
+    return [message] if message else []
 
 
 class ConfigValidator:
@@ -127,12 +156,16 @@ class ConfigValidator:
 
             # Use ValidatorRegistry for all validation
             registry = get_validator_registry()
-            errors = registry.validate(config_dict, severity="error")
+            keys = strategy_keys(config)
+            errors = registry.validate(config_dict, severity="error", strategy_keys=keys)
 
             # Collect all error messages
             error_messages: list[str] = []
             for rule_name, message in errors:
                 error_messages.append(f"[{rule_name}] {message}")
+
+            for message in _validate_training_budget(config_dict):
+                error_messages.append(f"[epochs_valid] {message}")
 
             # Training-mode existence: owned by STRATEGY_CLASS_PATHS, so it runs
             # here rather than inside the (config-layer) ValidatorRegistry.
@@ -146,7 +179,7 @@ class ConfigValidator:
                 )
 
             # Log warnings (non-blocking)
-            warnings = registry.validate(config_dict, severity="warning")
+            warnings = registry.validate(config_dict, severity="warning", strategy_keys=keys)
             for rule_name, message in warnings:
                 logger.warning(f"Configuration warning [{rule_name}]: {message}")
 

@@ -1,0 +1,24 @@
+{
+ "digests": {
+  "h5[contiguous]": "6ce669b2224a4712",
+  "h5[gzip1_attrs]": "19a203de3d9f3811",
+  "h5[slice_chunks_shuffle]": "c0b330b65bed0a16",
+  "nifti[c8]": "e4ffee44a252507a",
+  "nifti[f4]": "1314b0489d1f734a",
+  "nifti[f4_strided]": "eae289953564750e",
+  "nifti[i2_fortran]": "160a10becba66a4b",
+  "nifti[scanner_vector]": "1cc6f472d7fe8d14",
+  "nifti[zooms_units]": "21d6bc639ae6dd46",
+  "nifti_gz[c8]": "55e846325b7d7a00",
+  "nifti_gz[f4]": "fb90d2d7dfea8a91",
+  "nifti_gz[f4_strided]": "f61c2828cdf2b670",
+  "nifti_gz[i2_fortran]": "116357a3ad6febec",
+  "npy[c8]": "37cedeff95b4c42c",
+  "npy[f4]": "281d5dc49a2d9c9e",
+  "npy[f4_strided]": "dc9453b3d59d6ab1",
+  "npy[i2_fortran]": "671e0cd8aa7fc76a",
+  "npy[u1_scalar]": "e4f35a9dc269577b",
+  "npz[deflated]": "fb54b9f4515f13ad",
+  "npz[stored]": "b8aeb943c8db59ff"
+ }
+}

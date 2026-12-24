@@ -55,7 +55,7 @@ def model_storage_bytes(model: nn.Module, *, weight_bits: int = 32) -> int:
     return (total_bits + 7) // 8
 
 
-@register_metric("model_size_mb", aliases=["model_size", "model_size_megabytes"])
+@register_metric("model_size_mb")
 class ModelSize:
     """Storage size of a model in MiB at ``weight_bits`` (lower is better)."""
 
@@ -66,9 +66,7 @@ class ModelSize:
     def name(self) -> str:
         return "model_size_mb"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(
         self,
@@ -87,7 +85,7 @@ class ModelSize:
         return model_storage_bytes(net, weight_bits=bits) / (1024 * 1024)
 
 
-@register_metric("compression_ratio", aliases=["size_compression_ratio"])
+@register_metric("compression_ratio")
 class CompressionRatio:
     """fp32 storage over storage at ``weight_bits`` for the same model (higher is better)."""
 
@@ -98,9 +96,7 @@ class CompressionRatio:
     def name(self) -> str:
         return "compression_ratio"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return True
+    higher_is_better = True
 
     def __call__(
         self,

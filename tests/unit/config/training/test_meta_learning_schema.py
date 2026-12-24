@@ -2,8 +2,6 @@ from spectramr.config.schemas.training.meta_learning import (
     AdaptationConfig,
     MetaLearningDataConfig,
     MetaLearningModelConfig,
-    MetaLearningObjectivesConfig,
-    TrainingConfigMetaLearning,
 )
 
 
@@ -30,28 +28,3 @@ class TestMetaLearningConfig:
         assert config.model_type == "meta_learning_friendly"
         assert config.base_model_type == "standard_unet"
         assert isinstance(config.adaptation_config, AdaptationConfig)
-
-    def test_training_config_meta_learning(self):
-        model_config = MetaLearningModelConfig()
-        data_config = MetaLearningDataConfig(data_root="/data")
-
-        config = TrainingConfigMetaLearning(model=model_config, data=data_config)
-
-        assert config.training_mode == "meta_learning"
-        assert isinstance(config.objectives, MetaLearningObjectivesConfig)
-        assert isinstance(
-            config.objectives.reconstruction, object
-        )  # ReconstructionLossesConfig
-
-    def test_custom_values(self):
-        adaptation_config = AdaptationConfig(adaptation_steps=10)
-        model_config = MetaLearningModelConfig(
-            base_model_type="resnet", adaptation_config=adaptation_config
-        )
-        data_config = MetaLearningDataConfig(data_root="/data", support_size=10)
-
-        config = TrainingConfigMetaLearning(model=model_config, data=data_config)
-
-        assert config.model.base_model_type == "resnet"
-        assert config.model.adaptation_config.adaptation_steps == 10
-        assert config.data.support_size == 10

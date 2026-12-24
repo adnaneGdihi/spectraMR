@@ -20,6 +20,8 @@ from typing import Any
 import torch
 import torch.nn as nn
 
+from spectramr.models.initialization import mark_init_protected
+
 logger = logging.getLogger(__name__)
 
 
@@ -50,6 +52,7 @@ class FrozenBackboneAdapter(nn.Module):
 
         if checkpoint_uri is not None:
             self._load_checkpoint(checkpoint_uri)
+            mark_init_protected(self.backbone, "pretrained weights")
 
         if freeze:
             self.freeze_backbone()

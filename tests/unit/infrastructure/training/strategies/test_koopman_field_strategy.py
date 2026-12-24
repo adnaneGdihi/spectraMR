@@ -3,19 +3,22 @@
 from __future__ import annotations
 
 import types
+from typing import Any
 
 import pytest
 import torch
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.koopman_field_strategy import (
     KoopmanFieldStrategy,
     compute_koopman_field_loss,
 )
 from spectramr.models.generators.koopman_field_propagator import KoopmanFieldPropagator
+from tests.utils.weight_table_stub import weight_table
 
 
 def _net(**kw) -> KoopmanFieldPropagator:
-    return KoopmanFieldPropagator(width=24, koopman_dim=16, n_blocks=2, **kw)
+    return KoopmanFieldPropagator(width=24, koopman_dim=16, num_blocks=2, **kw)
 
 
 def _batch() -> dict:
@@ -58,8 +61,10 @@ def test_compute_losses_accepts_canonical_trainingbatch() -> None:
 
     tb = BatchAdapter.from_dict(_batch())
     strat = object.__new__(KoopmanFieldStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=_net())
     strat._kf_lambda_l1 = 1.0
+    strat._loss_weight_table = weight_table({"l1": strat._kf_lambda_l1})
     strat._kf_lambda_recon = 0.5
     out = strat._compute_losses_impl(
         input_batch=tb.input, target_batch=tb.target, epoch=0, batch=tb
@@ -69,8 +74,10 @@ def test_compute_losses_accepts_canonical_trainingbatch() -> None:
 
 def test_compute_losses_rejects_tensor_batch() -> None:
     strat = object.__new__(KoopmanFieldStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=_net())
     strat._kf_lambda_l1 = 1.0
+    strat._loss_weight_table = weight_table({"l1": strat._kf_lambda_l1})
     strat._kf_lambda_recon = 0.5
     with pytest.raises(ValueError, match="mapping batch"):
         strat._compute_losses_impl(
@@ -84,6 +91,7 @@ def test_compute_losses_rejects_tensor_batch() -> None:
 def test_validation_forward_in_unit_range_uses_both_fields() -> None:
     m = _net().eval()
     strat = object.__new__(KoopmanFieldStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=m)
     pred = strat._validation_forward(
         torch.rand(2, 1, 16, 16),
@@ -97,6 +105,7 @@ def test_validation_forward_in_unit_range_uses_both_fields() -> None:
 
 def test_validation_forward_raises_without_both_fields() -> None:
     strat = object.__new__(KoopmanFieldStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=_net())
     with pytest.raises(ValueError, match="field_strength"):
         strat._validation_forward(
@@ -114,6 +123,7 @@ def test_score_koopman_emits_monitors() -> None:
     with torch.no_grad():
         sg.generator.normal_(0.0, 0.3)
     strat = object.__new__(KoopmanFieldStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=sg.eval())
     strat.logging_service = None
     out = strat._score_koopman(x, {"input": x})
@@ -123,6 +133,7 @@ def test_score_koopman_emits_monitors() -> None:
 
     nl = _net(use_koopman_semigroup=False)
     strat2 = object.__new__(KoopmanFieldStrategy)
+    strat2.loop_state = LoopState()
     strat2.env = types.SimpleNamespace(generator=nl.eval())
     strat2.logging_service = None
     out2 = strat2._score_koopman(x, {"input": x})
@@ -141,6 +152,7 @@ def test_input_sensitivity_warns_on_collapsed_encoder() -> None:
             p.zero_()
     warnings: list[str] = []
     strat = object.__new__(KoopmanFieldStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=m)
     strat.logging_service = types.SimpleNamespace(log_warning=lambda msg: warnings.append(msg))
     out = strat._score_koopman(x, {"input": x})
@@ -156,6 +168,7 @@ def test_builder_image_losses_folded_via_seam() -> None:
     from spectramr.models.losses.hfen_loss import HFENLoss
 
     strat = object.__new__(KoopmanFieldStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(
         generator=_net(), losses={"l1": CharbonnierLoss(), "hfen": HFENLoss()}
     )
@@ -207,6 +220,7 @@ def test_lambda_stability_config_read_and_stamped() -> None:
     # The knob must be read from training.koopman_field.lambda_stability (#15).
     logs: list[str] = []
     strat = object.__new__(KoopmanFieldStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=_net())
     strat.logging_service = types.SimpleNamespace(
         log_info=lambda m: logs.append(m), log_warning=lambda m: logs.append(m)
@@ -235,3 +249,52 @@ def test_strategy_registered_and_config_mounted() -> None:
 
     assert "koopman_field" in TrainingStrategyFactory.STRATEGY_CLASS_PATHS
     assert "koopman_field" in TrainingStrategyConfigSchema.model_fields
+
+
+def _encoder_calls(net: KoopmanFieldPropagator) -> list[int]:
+    calls: list[int] = []
+    net.encoder.register_forward_hook(lambda *_: calls.append(1))
+    return calls
+
+
+@pytest.mark.parametrize("semigroup", [True, False])
+def test_the_step_and_the_score_encode_each_image_once(semigroup: bool) -> None:
+    net = _net(use_koopman_semigroup=semigroup)
+    calls = _encoder_calls(net)
+    compute_koopman_field_loss(net, _batch())
+    assert len(calls) == 1
+    calls.clear()
+    strat: Any = object.__new__(KoopmanFieldStrategy)
+    strat.env = types.SimpleNamespace(generator=net)
+    strat.logging_service = None
+    x = torch.rand(2, 1, 16, 16)
+    strat._score_koopman(x, {"input": x})
+    assert len(calls) == 2  # the image and its flip
+
+
+class _Wrapper(torch.nn.Module):
+    """Holds the model under ``module``, as DistributedDataParallel does."""
+
+    def __init__(self, module: torch.nn.Module) -> None:
+        super().__init__()
+        self.module = module
+
+    def forward(self, *args, **kwargs):
+        return self.module(*args, **kwargs)
+
+
+def test_a_wrapped_model_keeps_its_stability_loss_and_monitor() -> None:
+    net: Any = _net()
+    with torch.no_grad():
+        net.generator.copy_(torch.eye(net.koopman_dim))
+    batch = _batch()
+    bare = compute_koopman_field_loss(net, batch, lambda_stability=0.1)
+    wrapped = compute_koopman_field_loss(_Wrapper(net), batch, lambda_stability=0.1)
+    assert torch.equal(wrapped["loss_stability"], bare["loss_stability"])
+    assert torch.equal(wrapped["loss_total"], bare["loss_total"])
+
+    strat: Any = object.__new__(KoopmanFieldStrategy)
+    strat.env = types.SimpleNamespace(generator=_Wrapper(net))
+    strat.logging_service = None
+    out = strat._score_koopman(batch["input"], {"input": batch["input"]})
+    assert out["val_koopman_spectral_abscissa"] == pytest.approx(1.0)

@@ -1,296 +1,37 @@
 """Model Compression Utilities
 
-Provides comprehensive model compression techniques for MRI super-resolution models,
-including quantization, pruning, knowledge distillation, and efficient architectures.
+Knowledge distillation and efficient architectures for MRI super-resolution models. Post-training
+quantization and pruning live in ``checkpoint_ops/compress.py`` over ``models/quantization``.
 
 Author: spectraMR Research Team
 """
 
-import copy
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from spectramr.core.metrics.compression_metrics import QUANTIZABLE_MODULES, model_storage_bytes
 from spectramr.models.registry import register_model
 
 logger = logging.getLogger(__name__)
 
-#: Largest symmetric integer level per supported weight precision.
-_QMAX: dict[int, int] = {8: 127, 4: 7}
-
-
-def quantize_tensor_symmetric(tensor: torch.Tensor, bits: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """Symmetric per-tensor quantization: integer levels (int8 container) and the fp32 scale.
-
-    An all-zero tensor (a fully pruned layer) gets scale 1 so no division by zero occurs.
-    """
-    if bits not in _QMAX:
-        raise ValueError(f"Unsupported weight_bits={bits}; supported: {sorted(_QMAX)}.")
-    qmax = _QMAX[bits]
-    amax = tensor.detach().abs().amax().float()
-    scale = torch.where(amax > 0, amax / qmax, torch.ones_like(amax))
-    levels = torch.round(tensor.detach().float() / scale).clamp_(-qmax, qmax).to(torch.int8)
-    return levels, scale
-
 
 @dataclass
 class CompressionConfig:
-    """Configuration for model compression."""
+    """Knowledge-distillation settings; quantization and pruning are checkpoint operations."""
 
-    # Quantization settings
-    quantize_weights: bool = True
-    quantize_activations: bool = False
-    weight_bits: int = 8
-    activation_bits: int = 8
-
-    # Pruning settings
-    pruning_method: str = "l1_global"  # "l1_global", "l2_filter", "random"
-    pruning_ratio: float = 0.3
-    pruning_seed: int = 0  # read by "random" only
-    pruning_schedule: str = "linear"  # "linear", "exponential", "cosine"
-
-    # Knowledge distillation
-    use_distillation: bool = False
     teacher_model: nn.Module | None = None
     distillation_temperature: float = 2.0
     distillation_alpha: float = 0.5
-
-    # Architecture optimization
-    use_depthwise_separable: bool = False
-    channel_pruning_ratio: float = 0.0
-
-    # General settings
-    target_compression_ratio: float = 2.0
-    preserve_accuracy: bool = True
-    calibration_samples: int = 100
-
-
-@dataclass
-class CompressionStats:
-    """Statistics for compression performance."""
-
-    original_size_mb: float = 0
-    compressed_size_mb: float = 0
-    compression_ratio: float = 1.0
-    accuracy_drop: float = 0
-    inference_speedup: float = 1.0
-    memory_reduction: float = 1.0
-    quantization_stats: dict[str, Any] = field(default_factory=dict)
-    pruning_stats: dict[str, Any] = field(default_factory=dict)
-
-
-class QuantizationManager:
-    """Manages quantization of neural network models for reduced precision
-    inference.
-    """
-
-    def __init__(self, config: CompressionConfig):
-        """__init__.
-
-        Args:
-            config (CompressionConfig): Description.
-        """
-        self.config = config
-        self.logger = logging.getLogger(__name__)
-
-    def quantize_model(
-        self,
-        model: nn.Module,
-        calibration_data: torch.Tensor | None = None,
-    ) -> nn.Module:
-        """Quantize model weights and optionally activations.
-
-        Args:
-            model: Model to quantize
-            calibration_data: Data for calibration (optional)
-
-        Returns:
-            Quantized model
-
-        """
-        self.logger.info("Starting model quantization...")
-
-        quantized_model = copy.deepcopy(model)
-
-        if self.config.quantize_weights:
-            quantized_model = self._quantize_weights(quantized_model)
-
-        if self.config.quantize_activations and calibration_data is not None:
-            quantized_model = self._quantize_activations(
-                quantized_model,
-                calibration_data,
-            )
-
-        self.logger.info("Model quantization completed.")
-        return quantized_model
-
-    def _quantize_weights(self, model: nn.Module) -> nn.Module:
-        """Fake-quantize Conv/Linear weights in place (dequantized values on the int grid).
-
-        Biases stay fp32, as in INT8 deployment runtimes that accumulate bias in 32 bits.
-        """
-        bits = self.config.weight_bits
-        for module in model.modules():
-            if isinstance(module, QUANTIZABLE_MODULES) and module.weight is not None:
-                with torch.no_grad():
-                    levels, scale = quantize_tensor_symmetric(module.weight, bits)
-                    module.weight.copy_(levels.to(module.weight.dtype) * scale)
-        return model
-
-    def _quantize_activations(
-        self,
-        model: nn.Module,
-        calibration_data: torch.Tensor,
-    ) -> nn.Module:
-        """Activation quantization is not implemented; requesting it raises."""
-        raise NotImplementedError(
-            "Activation quantization is not implemented (it needs QAT or a static PTQ backend); "
-            "set quantize_activations=False."
-        )
-
-    def get_quantization_stats(self, model: nn.Module) -> dict[str, Any]:
-        """Get quantization statistics."""
-        total_params = sum(p.numel() for p in model.parameters())
-        param_bits = self.config.weight_bits
-
-        return {
-            "quantization_bits": param_bits,
-            "original_bits": 32,
-            "compression_ratio": 32 / param_bits,
-            "total_parameters": total_params,
-        }
-
-
-class PruningManager:
-    """Manages model pruning for reducing model size and computation."""
-
-    def __init__(self, config: CompressionConfig):
-        """__init__.
-
-        Args:
-            config (CompressionConfig): Description.
-        """
-        self.config = config
-        self.logger = logging.getLogger(__name__)
-        self.pruning_masks = {}
-
-    def prune_model(
-        self,
-        model: nn.Module,
-        training_data: torch.Tensor | None = None,
-    ) -> nn.Module:
-        """Apply pruning to the model.
-
-        Args:
-            model: Model to prune
-            training_data: Data for pruning calibration (optional)
-
-        Returns:
-            Pruned model
-
-        """
-        pruners = {
-            "l1_global": self._l1_pruning,
-            "l2_filter": self._l2_pruning,
-            "random": self._random_pruning,
-        }
-        pruner = pruners.get(self.config.pruning_method)
-        if pruner is None:
-            raise ValueError(
-                f"Unsupported pruning_method={self.config.pruning_method!r}; "
-                f"supported: {sorted(pruners)}."
-            )
-        self.logger.info(f"Starting {self.config.pruning_method} pruning...")
-        pruned_model = pruner(copy.deepcopy(model))
-        self.logger.info("Model pruning completed.")
-        return pruned_model
-
-    def _prunable(self, model: nn.Module) -> list[tuple[str, nn.Module]]:
-        return [
-            (name, m)
-            for name, m in model.named_modules()
-            if isinstance(m, QUANTIZABLE_MODULES) and m.weight is not None
-        ]
-
-    def _l1_pruning(self, model: nn.Module) -> nn.Module:
-        """Zero the globally smallest-magnitude fraction of all prunable weights."""
-        layers = self._prunable(model)
-        if not layers:
-            return model
-        magnitudes = torch.cat([m.weight.detach().abs().flatten() for _, m in layers])
-        k = int(self.config.pruning_ratio * magnitudes.numel())
-        if k == 0:
-            return model
-        # kthvalue, not quantile: quantile caps its input at 2**24 elements.
-        threshold = magnitudes.float().kthvalue(k).values
-        for name, module in layers:
-            with torch.no_grad():
-                mask = (module.weight.abs() > threshold).to(module.weight.dtype)
-                module.weight.mul_(mask)
-            self.pruning_masks[name] = mask
-        return model
-
-    def _l2_pruning(self, model: nn.Module) -> nn.Module:
-        """Per layer, zero the output filters with the smallest L2 norm."""
-        for name, module in self._prunable(model):
-            # ConvTranspose stores (in, out, ...): its output filters are dim 1.
-            out_dim = 1 if isinstance(module, nn.modules.conv._ConvTransposeNd) else 0
-            with torch.no_grad():
-                w = module.weight
-                norms = w.transpose(0, out_dim).flatten(1).norm(p=2, dim=1)
-                threshold = torch.quantile(norms.float(), self.config.pruning_ratio)
-                shape = [1] * w.dim()
-                shape[out_dim] = -1
-                mask = (norms > threshold).to(w.dtype).view(shape).expand_as(w)
-                w.mul_(mask)
-            self.pruning_masks[name] = mask
-        return model
-
-    def _random_pruning(self, model: nn.Module) -> nn.Module:
-        """Zero a random fraction of each prunable weight, seeded by ``pruning_seed``."""
-        gen = torch.Generator().manual_seed(self.config.pruning_seed)
-        for name, module in self._prunable(model):
-            with torch.no_grad():
-                w = module.weight
-                keep = torch.rand(w.shape, generator=gen) >= self.config.pruning_ratio
-                mask = keep.to(device=w.device, dtype=w.dtype)
-                w.mul_(mask)
-            self.pruning_masks[name] = mask
-        return model
-
-    def get_pruning_stats(self, model: nn.Module) -> dict[str, Any]:
-        """Get pruning statistics."""
-        total_params = sum(p.numel() for p in model.parameters())
-        pruned_params = sum(
-            (mask == 0).sum().item()
-            for mask in self.pruning_masks.values()
-            if isinstance(mask, torch.Tensor)
-        )
-
-        return {
-            "pruning_method": self.config.pruning_method,
-            "pruning_ratio": self.config.pruning_ratio,
-            "total_parameters": total_params,
-            "pruned_parameters": pruned_params,
-            "sparsity_ratio": pruned_params / total_params if total_params > 0 else 0,
-        }
 
 
 class KnowledgeDistillationManager:
     """Manages knowledge distillation for model compression."""
 
     def __init__(self, config: CompressionConfig):
-        """__init__.
-
-        Args:
-            config (CompressionConfig): Description.
-        """
         self.config = config
         self.logger = logging.getLogger(__name__)
 
@@ -342,141 +83,10 @@ class KnowledgeDistillationManager:
         return total_loss
 
 
-class ModelCompressionPipeline:
-    """Complete model compression pipeline combining multiple techniques."""
-
-    def __init__(self, config: CompressionConfig = None):
-        """__init__.
-
-        Args:
-            config (CompressionConfig): Description.
-        """
-        self.config = config or CompressionConfig()
-        self.quantization_manager = QuantizationManager(self.config)
-        self.pruning_manager = PruningManager(self.config)
-        self.distillation_manager = KnowledgeDistillationManager(self.config)
-        self.stats = CompressionStats()
-        self.logger = logging.getLogger(__name__)
-
-    def compress_model(
-        self,
-        model: nn.Module,
-        calibration_data: torch.Tensor | None = None,
-        training_data: torch.Tensor | None = None,
-    ) -> nn.Module:
-        """Apply complete compression pipeline to model.
-
-        Args:
-            model: Model to compress
-            calibration_data: Data for quantization calibration
-            training_data: Data for pruning calibration
-
-        Returns:
-            Compressed model
-
-        """
-        self.logger.info("Starting model compression pipeline...")
-
-        original_size = model_storage_bytes(model, weight_bits=32) / (1024 * 1024)
-        self.stats.original_size_mb = original_size
-
-        compressed_model = copy.deepcopy(model)
-
-        # Apply pruning
-        if self.config.pruning_ratio > 0:
-            compressed_model = self.pruning_manager.prune_model(
-                compressed_model,
-                training_data,
-            )
-
-        # Apply quantization
-        if self.config.quantize_weights:
-            compressed_model = self.quantization_manager.quantize_model(
-                compressed_model,
-                calibration_data,
-            )
-
-        bits = self.config.weight_bits if self.config.quantize_weights else 32
-        final_size = model_storage_bytes(compressed_model, weight_bits=bits) / (1024 * 1024)
-        self.stats.compressed_size_mb = final_size
-        self.stats.compression_ratio = original_size / final_size if final_size > 0 else 1
-
-        # Collect detailed stats
-        self.stats.quantization_stats = self.quantization_manager.get_quantization_stats(
-            compressed_model
-        )
-        self.stats.pruning_stats = self.pruning_manager.get_pruning_stats(
-            compressed_model,
-        )
-
-        self.logger.info(
-            f"Compression completed. Ratio: {self.stats.compression_ratio:.2f}x, "
-            f"Size: {original_size:.1f}MB -> {final_size:.1f}MB",
-        )
-
-        return compressed_model
-
-    def get_compression_stats(self) -> CompressionStats:
-        """Get compression statistics."""
-        return self.stats
-
-    def distillation_loss(
-        self,
-        student_output: torch.Tensor,
-        teacher_output: torch.Tensor,
-        target: torch.Tensor,
-        criterion: Callable,
-    ) -> torch.Tensor:
-        """Calculate distillation loss."""
-        return self.distillation_manager.distillation_loss(
-            student_output,
-            teacher_output,
-            target,
-            criterion,
-        )
-
-
-# Convenience functions
-def compress_model_for_inference(
-    model: nn.Module,
-    target_compression_ratio: float = 2.0,
-    quantize_bits: int = 8,
-    pruning_ratio: float = 0.2,
-) -> nn.Module:
-    """Convenience function for inference-focused model compression.
-
-    Args:
-        model: Model to compress
-        target_compression_ratio: Desired compression ratio
-        quantize_bits: Quantization precision
-        pruning_ratio: Pruning ratio
-
-    Returns:
-        Compressed model
-
-    """
-    config = CompressionConfig(
-        target_compression_ratio=target_compression_ratio,
-        weight_bits=quantize_bits,
-        pruning_ratio=pruning_ratio,
-        preserve_accuracy=True,
-    )
-
-    pipeline = ModelCompressionPipeline(config)
-    return pipeline.compress_model(model)
-
-
 class EfficientBlock(nn.Module):
     """EfficientBlock class."""
 
     def __init__(self, in_ch, out_ch, use_depthwise=False):
-        """__init__.
-
-        Args:
-            in_ch (Any): Description.
-            out_ch (Any): Description.
-            use_depthwise (Any): Description.
-        """
         super().__init__()
         if use_depthwise:
             # Depthwise separable convolution
@@ -494,25 +104,6 @@ class EfficientBlock(nn.Module):
             )
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for EfficientBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.conv(x)
 
 
@@ -532,14 +123,6 @@ class EfficientUNet(nn.Module):
         base_channels: int = 64,
         use_depthwise: bool = False,
     ):
-        """__init__.
-
-        Args:
-            input_channels (int): Description.
-            output_channels (int): Description.
-            base_channels (int): Description.
-            use_depthwise (bool): Description.
-        """
         super().__init__()
         self.encoder1 = EfficientBlock(input_channels, base_channels, use_depthwise)
         self.encoder2 = EfficientBlock(
@@ -555,25 +138,6 @@ class EfficientUNet(nn.Module):
         self.final = nn.Conv2d(base_channels, output_channels, 1)
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for EfficientUNet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         e1 = self.encoder1(x)
         e2 = self.encoder2(F.max_pool2d(e1, 2))
         d1 = self.decoder1(

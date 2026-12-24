@@ -67,6 +67,20 @@ def test_a_metric_missing_from_the_rows_is_unavailable(arms):
     assert out.rows == [] and "not a column" in out.unavailable[0]["reason"]
 
 
+def test_a_pooled_column_without_its_sums_is_unavailable_not_fatal(tmp_path):
+    """The judge selector logged without its ``_num``/``_den`` sums cannot be pooled per subject."""
+    runs = [make_run(tmp_path, "base"), make_run(tmp_path, "better")]
+    for run, offset in zip(runs, (0.0, OFFSET), strict=True):
+        rows = add_slice_rows(run, offset=offset, seed=3)
+        frame = pd.read_csv(rows)
+        frame["val_heldout_slope_dev_unmeasured"] = 0.1
+        frame.to_csv(rows, index=False)
+    arms = load_arms(runs, labels=["base", "better"], with_images=False)
+    out = contrast_stats("c", arms, ("val_heldout_slope_dev_unmeasured", "val_psnr"), "base", None)
+    assert [r["metric"] for r in out.rows] == ["psnr"]
+    assert "no _num/_den" in out.unavailable[0]["reason"]
+
+
 def _row(p, family, metric="m", phase="val"):
     return {
         "p_ttest": p,

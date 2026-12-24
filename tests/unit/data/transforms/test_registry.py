@@ -15,7 +15,8 @@ from pathlib import Path
 
 import pytest
 
-from spectramr.data.transforms.registry import (
+from spectramr.data.chain.chain_plan import build_transform_chain
+from spectramr.data.chain.registry import (
     TRANSFORM_REGISTRY,
     RegisteredTransform,
     build_transform,
@@ -25,6 +26,7 @@ from spectramr.data.transforms.registry import (
     transforms_producing,
     transforms_without_effect,
 )
+from spectramr.data.chain.stages import StagePlacement
 
 
 class TestRegistryPopulation:
@@ -33,12 +35,12 @@ class TestRegistryPopulation:
 
         The registry is useless if the defining modules are never imported --
         that is precisely how a transform stays unreachable from YAML. Importing
-        the package alone must be enough; ``data/transforms/__init__.py`` carries
-        the force-imports that guarantee it.
+        the package alone must be enough; the plane classes under
+        ``data/plane/project/`` are the registrants.
         """
         import importlib
 
-        importlib.import_module("spectramr.data.transforms")
+        importlib.import_module("spectramr.data.plane.project")
         assert list_transforms(), "registry is empty after importing the package"
 
     def test_expected_transforms_are_registered(self):
@@ -117,9 +119,21 @@ def _identity_hardware_warp_artifact() -> str:
 
 
 _BUILD_KWARGS: dict[str, dict] = {
-    "graph_encoding": {},
+    "resize": {"target_shape": [8, 8, 1]},
+    "coil_dropout": {"probability": 0.2},
+    "coil_subset": {"keep": (0, 1)},
+    "coil_whitening": {"source": "committed", "dataset_type": "m4raw"},
+    "graph_encoding": {"k_neighbors": 8, "max_nodes": 64},
+    "operator_consistent_augmentation": {"groups": ["flip_pe"], "sigma": 5.0, "pe_axis": "W"},
+    "resolution_degradation": {"fractions": [0.5]},
     "hardware_unwarp": {"artifact_path": _identity_hardware_warp_artifact()},
     "simulate_ulf_from_qmaps": {"b0_source": 3.0},
+    "sim2rank_degradation": {
+        "axis": "rician",
+        "theta": 0.5,
+        "phase_encode_axis": -2,
+        "input_domain": "image",
+    },
     "mrf_spiral_trajectory_sim": {
         "schedule": "golden_angle",
         "n_timepoints": 8,
@@ -128,6 +142,19 @@ _BUILD_KWARGS: dict[str, dict] = {
         "n_interleaves": 4,
     },
 }
+
+
+#: Registered transforms a data knob mounts, never ``data.processing.transforms``:
+#: name -> the refusal the declared route raises.
+_MOUNTED_BY_A_KNOB: dict[str, str] = {
+    "coil_dropout": "mounted by data.coils.dropout",
+    "coil_subset": "mounted by data.coils.eval_keep",
+    "coil_whitening": "mounted by data.coils.whitening",
+}
+
+
+def _is_built_class(t, name):
+    return isinstance(t, TRANSFORM_REGISTRY[name].cls)
 
 
 class TestConstruction:
@@ -141,7 +168,8 @@ class TestConstruction:
         owner for one invariant (non-negotiable 17); this reads the one table,
         so a required arg with no entry there still fails.
         """
-        assert build_transform(name, **_BUILD_KWARGS.get(name, {})) is not None
+        built = build_transform(name, **_BUILD_KWARGS.get(name, {}))
+        assert built is not None
 
     def test_declared_kwargs_reach_the_constructor(self):
         t = build_transform("phase_residual", kernel_size=7)
@@ -159,14 +187,14 @@ class TestDuplicateRegistration:
     def test_two_classes_under_one_name_raises(self):
         """Import-order-dependent resolution is a defect, not a warning."""
 
-        @register_transform("_dupe_probe")
+        @register_transform("_dupe_probe", randomness="none", placement="declared")
         class _First:
             pass
 
         try:
             with pytest.raises(ValueError, match="already registered"):
 
-                @register_transform("_dupe_probe")
+                @register_transform("_dupe_probe", randomness="none", placement="declared")
                 class _Second:
                     pass
 
@@ -180,8 +208,8 @@ class TestDuplicateRegistration:
             pass
 
         try:
-            register_transform("_idem_probe")(_Same)
-            register_transform("_idem_probe")(_Same)
+            register_transform("_idem_probe", randomness="none", placement="declared")(_Same)
+            register_transform("_idem_probe", randomness="none", placement="declared")(_Same)
             assert get_transform("_idem_probe").cls is _Same
         finally:
             TRANSFORM_REGISTRY.pop("_idem_probe", None)
@@ -219,9 +247,23 @@ class TestProducerInvariant:
 
     def test_a_transform_declaring_no_effect_is_caught(self):
         planted = {
-            "silent": RegisteredTransform(name="silent", cls=object),
-            "adds": RegisteredTransform(name="adds", cls=object, produces=("k",)),
-            "rewrites": RegisteredTransform(name="rewrites", cls=object, modifies=("input",)),
+            "silent": RegisteredTransform(
+                name="silent", cls=object, randomness="none", placement=StagePlacement.DECLARED
+            ),
+            "adds": RegisteredTransform(
+                name="adds",
+                cls=object,
+                randomness="none",
+                placement=StagePlacement.DECLARED,
+                produces=("k",),
+            ),
+            "rewrites": RegisteredTransform(
+                name="rewrites",
+                cls=object,
+                randomness="none",
+                placement=StagePlacement.DECLARED,
+                modifies=("input",),
+            ),
         }
         assert transforms_without_effect(planted) == ("silent",)
 
@@ -229,13 +271,12 @@ class TestProducerInvariant:
         assert "slice_profile" not in transforms_producing("input")
 
 
-#: The five modules D16's wire half attached.
+#: The four modules D16's wire half attached.
 _D16_WIRED = (
     "homomorphic_bias_field",
     "joint_rotation",
     "slab_to_channel",
     "select_middle_slice",
-    "simulate_ulf_from_hf",
 )
 
 
@@ -250,11 +291,9 @@ class TestEveryRegisteredTransformReachesBothChains:
     """
 
     @staticmethod
-    def _chain(name, kwargs, build):
+    def _chain(name, kwargs, role):
         from spectramr.config.schemas.data import DataProcessingConfigSchema
-        from spectramr.data.builders.torchio_transform_builder import (
-            TorchIOTransformConfig,
-        )
+        from spectramr.data.chain.chain_config_reader import chain_config_from_training_config
         from tests.utils.data_config_stub import DataConfigStub
 
         # Kwargs a run-level block owns travel through that block, as in production.
@@ -262,64 +301,71 @@ class TestEveryRegisteredTransformReachesBothChains:
         blocks: dict[str, dict] = {}
         for kwarg, (block, field_name) in owned.items():
             blocks.setdefault(block, {})[field_name] = kwargs[kwarg]
-        kwargs = {k: v for k, v in kwargs.items() if k not in owned}
+        # Kwargs the chain config owns travel through their data block (``data.acquisition``).
+        chain_owned = getattr(TRANSFORM_REGISTRY[name].cls, "CHAIN_CONFIG_KWARGS", None) or {}
+        for kwarg, (_field, yaml_path) in chain_owned.items():
+            block, field_name = yaml_path.removeprefix("data.").split(".")
+            blocks.setdefault(block, {})[field_name] = kwargs[kwarg]
+        kwargs = {k: v for k, v in kwargs.items() if k not in owned and k not in chain_owned}
         cfg = DataConfigStub(
             processing=DataProcessingConfigSchema(transforms=[{"name": name, "kwargs": kwargs}])
         )
-        if owned:
+        if blocks:
             from types import SimpleNamespace
 
-            from spectramr.data.builders.torchio_transform_builder import _DataWithRunBlocks
+            from spectramr.config.schemas.seeds import RunSeedsSchema
+            from spectramr.data.chain.chain_run_blocks import _DataWithRunBlocks
 
+            # A data sub-block (``acquisition``) sits on the data config; run blocks beside it.
+            run_blocks = {"mrf", "run"}
+            for block in set(blocks) - run_blocks:
+                setattr(cfg, block, SimpleNamespace(**blocks[block]))
             cfg = _DataWithRunBlocks(
                 cfg,
                 undersampling=None,
                 physics=None,
-                **{b: SimpleNamespace(**f) for b, f in blocks.items()},
+                **{
+                    b: SimpleNamespace(**f, **({"seeds": RunSeedsSchema()} if b == "run" else {}))
+                    for b, f in blocks.items()
+                    if b in run_blocks
+                },
             )
-        return build(TorchIOTransformConfig.from_training_config(cfg))
+        return build_transform_chain(
+            chain_config_from_training_config(cfg), role
+        )
 
     @pytest.mark.parametrize("name", sorted(TRANSFORM_REGISTRY))
     @pytest.mark.parametrize("which", ["train", "val"])
     def test_a_declared_transform_lands_in_the_built_chain(self, name, which):
-        from spectramr.data.builders.torchio_transform_builder import (
-            TorchIOTransformBuilder,
-        )
-
-        build = (
-            TorchIOTransformBuilder.build_train_transforms
-            if which == "train"
-            else TorchIOTransformBuilder.build_val_transforms
-        )
-        expected = TRANSFORM_REGISTRY[name].cls
-        compose = self._chain(name, _BUILD_KWARGS.get(name, {}), build)
-        assert any(isinstance(t, expected) for t in compose.transforms), (
-            f"{name!r} is registered but does not reach the {which} chain"
-        )
+        if name in _MOUNTED_BY_A_KNOB:
+            # The chain head is its only legal place; the declared route runs after the
+            # normalisation, so it raises. Both chains are pinned in its own test file.
+            with pytest.raises(ValueError, match=_MOUNTED_BY_A_KNOB[name]):
+                self._chain(name, _BUILD_KWARGS.get(name, {}), which)
+            return
+        compose = self._chain(name, _BUILD_KWARGS.get(name, {}), which)
+        present = any(_is_built_class(t, name) for t in compose.transforms)
+        # A train_only augmentation is dropped from validation by design.
+        if which == "val" and TRANSFORM_REGISTRY[name].randomness == "train_only":
+            assert not present, f"{name!r} is train_only but reached the val chain"
+            return
+        assert present, f"{name!r} is registered but does not reach the {which} chain"
 
     def test_both_chains_get_it_not_just_train(self):
         """Applying a declared transform to train only reproduces the
         normalization split this audit already found: the model would be graded
         on data the transform never touched."""
-        from spectramr.data.builders.torchio_transform_builder import (
-            TorchIOTransformBuilder,
-        )
-
-        for name in sorted(TRANSFORM_REGISTRY):
-            cls = TRANSFORM_REGISTRY[name].cls
+        for name in sorted(set(TRANSFORM_REGISTRY) - set(_MOUNTED_BY_A_KNOB)):
             kwargs = _BUILD_KWARGS.get(name, {})
             in_train = any(
-                isinstance(t, cls)
-                for t in self._chain(
-                    name, kwargs, TorchIOTransformBuilder.build_train_transforms
-                ).transforms
+                _is_built_class(t, name) for t in self._chain(name, kwargs, "train").transforms
             )
             in_val = any(
-                isinstance(t, cls)
-                for t in self._chain(
-                    name, kwargs, TorchIOTransformBuilder.build_val_transforms
-                ).transforms
+                _is_built_class(t, name) for t in self._chain(name, kwargs, "val").transforms
             )
+            if TRANSFORM_REGISTRY[name].randomness == "train_only":
+                assert in_train and not in_val, f"{name!r} is train_only"
+                continue
             assert in_train == in_val, f"{name!r} reaches one chain but not the other"
 
 
@@ -345,8 +391,12 @@ class TestD16WiredTransforms:
             "log_bias",
         )
 
-    def test_the_ulf_simulator_declares_it_needs_a_target(self):
-        assert "target" in TRANSFORM_REGISTRY["simulate_ulf_from_hf"].requires
+    def test_the_removed_hf_to_ulf_simulator_raises_naming_the_registered_set(self):
+        from spectramr.data.chain.registry import build_transform
+
+        with pytest.raises(Exception, match="simulate_ulf_from_hf") as err:
+            build_transform("simulate_ulf_from_hf")
+        assert "simulate_ulf_from_qmaps" in str(err.value)
 
     def test_joint_rotation_rotates_every_key_from_one_draw(self):
         """Why this one is safe to wire where a torchvision Compose is not.
@@ -372,11 +422,6 @@ class TestDeletedAugmentationPipeline:
     """The delete half. A duplicate that DISAGREES with the live path is not
     unfinished capability -- wiring it would fork, not finish."""
 
-    def test_the_module_is_gone(self):
-        import importlib
-
-        with pytest.raises(ModuleNotFoundError):
-            importlib.import_module("spectramr.data.transforms.augmentation_pipeline")
 
     def test_it_was_never_registered(self):
         """It must not come back through the registry either: its randomness is

@@ -29,6 +29,14 @@ from spectramr.models.losses.computers.unified_vae import (
     UnifiedVAELossComputer,
     UnifiedVQVAELossComputer,
 )
+from tests.fixtures.run_losses import director_losses
+
+
+def _computer(cls: type, config: object, **kwargs: object) -> object:
+    """``cls`` built as its strategy builds it: the VAE computer reads the director's stack."""
+    if cls is UnifiedVAELossComputer:
+        kwargs["losses"] = director_losses(config)
+    return cls(config=config, **kwargs)
 
 
 class _ConstantLoss(torch.nn.Module):
@@ -42,7 +50,7 @@ def _config(**recon_kwargs) -> SimpleNamespace:
     """A minimal frozen-config stand-in carrying only the loss block."""
     return SimpleNamespace(
         losses=LossConfigSchema(
-            output_domain="image",
+            policy={"output_domain": "image"},
             reconstruction=ReconstructionLossesConfig(lambda_l2=1.0, **recon_kwargs),
         )
     )
@@ -54,7 +62,7 @@ class TestVAESingleApplication:
     def test_dynamic_loss_weight_applied_exactly_once(self):
         # warmup_iterations=0 so the spatial-loss warmup gate does not zero ssim.
         config = _config(lambda_ssim=0.5, warmup_iterations=0)
-        comp = UnifiedVAELossComputer(config=config, device=torch.device("cpu"))
+        comp = UnifiedVAELossComputer(config=config, device=torch.device("cpu"), losses=director_losses(config))
 
         pred = torch.zeros(1, 1, 4, 4, requires_grad=True)
         target = torch.zeros(1, 1, 4, 4)
@@ -73,7 +81,7 @@ class TestVAESingleApplication:
     def test_unit_weight_is_unchanged_by_the_fix(self):
         """The regression that hid the bug: at w == 1.0, w and w**2 agree."""
         config = _config(lambda_ssim=1.0, warmup_iterations=0)
-        comp = UnifiedVAELossComputer(config=config, device=torch.device("cpu"))
+        comp = UnifiedVAELossComputer(config=config, device=torch.device("cpu"), losses=director_losses(config))
 
         out = comp.compute(
             torch.zeros(1, 1, 4, 4, requires_grad=True),
@@ -122,12 +130,12 @@ class TestKLAnnealNamingSchism:
     def _comp(training) -> UnifiedVAELossComputer:
         config = SimpleNamespace(
             losses=LossConfigSchema(
-                output_domain="image",
+                policy={"output_domain": "image"},
                 reconstruction=ReconstructionLossesConfig(lambda_l2=1.0),
             ),
             training=training,
         )
-        return UnifiedVAELossComputer(config=config, device=torch.device("cpu"))
+        return UnifiedVAELossComputer(config=config, device=torch.device("cpu"), losses=director_losses(config))
 
     def test_yaml_spelling_on_a_raw_dict_still_anneals(self):
         """The exact shape the 26 arms ship: YAML names, un-validated dict."""
@@ -249,10 +257,11 @@ def test_vae_reconstruction_is_the_declared_mse_not_an_l1() -> None:
     from spectramr.models.losses.weights import build_loss_weight_table
 
     cfg = LossConfigSchema(
-        output_domain="image",
-        image_losses=[LossComponentConfig(name="mse", weight=2.0)],
+        policy={"output_domain": "image"},
+        image_losses=[LossComponentConfig(name="l2", weight=2.0)],
     )
-    comp = UnifiedVAELossComputer(config=SimpleNamespace(losses=cfg))
+    settings = SimpleNamespace(losses=cfg)
+    comp = UnifiedVAELossComputer(config=settings, losses=director_losses(settings))
     comp.reconstruction_name, comp.reconstruction_loss_fn = "l2", nn.MSELoss()
     comp._loss_weight_table = build_loss_weight_table(cfg)
     out = comp.compute(torch.zeros(2, 4), torch.ones(2, 4))
@@ -284,9 +293,9 @@ def test_vq_loss_is_included_at_its_declared_weight() -> None:
     from spectramr.models.losses.weights import build_loss_weight_table
 
     cfg = LossConfigSchema(
-        output_domain="image",
+        policy={"output_domain": "image"},
         latent=LatentLossesConfig(lambda_vq=0.5),
-        image_losses=[LossComponentConfig(name="mse", weight=1.0)],
+        image_losses=[LossComponentConfig(name="l2", weight=1.0)],
     )
     comp = UnifiedVQVAELossComputer(config=SimpleNamespace(losses=cfg))
     comp._loss_weight_table = build_loss_weight_table(cfg)
@@ -313,7 +322,10 @@ def _arm(rel: str):
     ],
 )
 def test_stage1_vae_arm_reconstructs_with_its_declared_l1(rel: str) -> None:
-    comp = UnifiedVAELossComputer(config=_arm(rel), device=torch.device("cpu"))
+    settings = _arm(rel)
+    comp = UnifiedVAELossComputer(
+        config=settings, device=torch.device("cpu"), losses=director_losses(settings)
+    )
     assert comp.reconstruction_name == "l1"
 
 
@@ -337,14 +349,203 @@ def test_no_declared_reconstruction_raises(cls) -> None:
 
     with pytest.raises(ConfigurationError, match="no reconstruction loss is declared"):
         cls(config=None, device=torch.device("cpu"))
-    bare = SimpleNamespace(losses=LossConfigSchema(output_domain="image"))
+    bare = SimpleNamespace(losses=LossConfigSchema(policy={"output_domain": "image"}))
     with pytest.raises(ConfigurationError, match="no reconstruction loss is declared"):
         cls(config=bare, device=torch.device("cpu"))
     off = SimpleNamespace(
         losses=LossConfigSchema(
-            output_domain="image",
-            image_losses=[LossComponentConfig(name="mse", weight=0.0)],
+            policy={"output_domain": "image"},
+            image_losses=[LossComponentConfig(name="l2", weight=0.0)],
         )
     )
     with pytest.raises(ConfigurationError, match="no reconstruction loss is declared"):
         cls(config=off, device=torch.device("cpu"))
+
+
+class _NaNLoss(torch.nn.Module):
+    def forward(self, pred, target, **kwargs):
+        return torch.tensor(float("nan"))
+
+
+class TestSkippedNonFiniteTermsAreCounted:
+    """A term dropped under ``no_grad`` is reported, as the diffusion and reconstruction computers do."""
+
+    @pytest.mark.parametrize("cls", [UnifiedVAELossComputer, UnifiedVQVAELossComputer])
+    def test_the_count_is_stamped_on_every_call(self, cls):
+        from spectramr.models.losses.computers.base import NONFINITE_SUBSTITUTIONS_KEY
+
+        comp = _computer(
+            cls, _config(lambda_ssim=0.5, warmup_iterations=0), device=torch.device("cpu")
+        )
+        assert NONFINITE_SUBSTITUTIONS_KEY in cls.stamped_component_keys
+        pred, target = torch.zeros(1, 1, 4, 4), torch.zeros(1, 1, 4, 4)
+
+        clean = comp.compute(pred, target, losses_dict={"ssim": _ConstantLoss()})
+        assert float(clean.components[NONFINITE_SUBSTITUTIONS_KEY]) == 0.0
+
+        with torch.no_grad():
+            out = comp.compute(pred, target, losses_dict={"ssim": _NaNLoss()})
+        assert torch.isfinite(out.total).all()
+        assert float(out.components[NONFINITE_SUBSTITUTIONS_KEY]) == 1.0
+
+
+# --------------------------------------------------------------------------- #
+# Every declared term is built and trained once at its declared weight.
+# --------------------------------------------------------------------------- #
+
+
+class _Const(torch.nn.Module):
+    def __init__(self, value: float) -> None:
+        super().__init__()
+        self.value = value
+
+    def forward(self, pred, target, **kwargs):
+        return pred.sum() * 0.0 + self.value
+
+
+def _list_cfg(*entries, latent=None, warmup: int = 0) -> SimpleNamespace:
+    kwargs = {} if latent is None else {"latent": latent}
+    return SimpleNamespace(
+        losses=LossConfigSchema(
+            policy={"output_domain": "image"},
+            reconstruction=ReconstructionLossesConfig(warmup_iterations=warmup),
+            image_losses=[LossComponentConfig(name=n, weight=w) for n, w in entries],
+            **kwargs,
+        )
+    )
+
+
+def test_vq_declared_mse_is_computed_once() -> None:
+    """D2: reconstruction_name is canonical ``l2``; the builder key is ``mse``."""
+    comp = UnifiedVQVAELossComputer(config=_list_cfg(("l2", 1.0)))
+    pred, target = torch.zeros(2, 4, requires_grad=True), torch.ones(2, 4)
+    out = comp.compute(pred, target, losses_dict={"l2": torch.nn.MSELoss()})
+    assert "l2" not in out.components
+    assert out.total.item() == pytest.approx(1.0)
+
+
+def test_vq_declared_l1_is_kept_when_reconstruction_is_l2() -> None:
+    """D3: a declared l1 that is not the reconstruction term is trained, not dropped."""
+    comp = UnifiedVQVAELossComputer(config=_list_cfg(("l2", 1.0), ("l1", 0.5)))
+    comp.reconstruction_name, comp.reconstruction_loss_fn = "l2", torch.nn.MSELoss()
+    pred, target = torch.zeros(2, 4, requires_grad=True), torch.ones(2, 4)
+    out = comp.compute(pred, target, iteration=10_000, losses_dict={"l1": _Const(4.0)})
+    assert out.components["l1"].item() == pytest.approx(4.0)
+    assert out.total.item() == pytest.approx(1.0 + 0.5 * 4.0)
+
+
+def test_vae_declared_l1_is_kept_when_reconstruction_is_l2() -> None:
+    cfg = _list_cfg(("l2", 1.0), ("l1", 0.5))
+    comp = UnifiedVAELossComputer(config=cfg, losses=director_losses(cfg))
+    comp.reconstruction_name, comp.reconstruction_loss_fn = "l2", torch.nn.MSELoss()
+    pred, target = torch.zeros(2, 4, requires_grad=True), torch.ones(2, 4)
+    out = comp.compute(pred, target, iteration=10_000, losses_dict={"l1": _Const(4.0)})
+    assert out.components["l1"].item() == pytest.approx(4.0)
+
+
+def test_vae_lambda_only_l1_still_reconstructs() -> None:
+    """The builder builds no module for a lambda-only l1; the computer must not drop it."""
+    cfg = SimpleNamespace(
+        losses=LossConfigSchema(
+            policy={"output_domain": "image"},
+            reconstruction=ReconstructionLossesConfig(lambda_l1=1.0, warmup_iterations=0),
+        )
+    )
+    comp = UnifiedVAELossComputer(config=cfg, losses=director_losses(cfg))
+    assert comp.reconstruction_name == "l1"
+    out = comp.compute(torch.zeros(2, 4, requires_grad=True), torch.ones(2, 4))
+    assert out.components["reconstruction"].item() == pytest.approx(1.0)
+
+
+class TestDeclaredKLWeight:
+    """E: a declared kl weight scales the annealed beta; an undeclared one changes nothing."""
+
+    @staticmethod
+    def _comp(latent=None, entries=(("l2", 1.0),)) -> UnifiedVAELossComputer:
+        cfg = _list_cfg(*entries, latent=latent)
+        cfg.training = SimpleNamespace(
+            vae={"enable_kl_annealing": True, "kl_anneal_start": 0.0, "kl_anneal_end": 1.0,
+                 "kl_anneal_steps": 100},
+            latent=None,
+        )
+        return UnifiedVAELossComputer(config=cfg, losses=director_losses(cfg))
+
+    def test_undeclared_kl_keeps_the_schedule(self) -> None:
+        comp = self._comp()
+        assert comp._get_loss_weight("kl", iteration=50) == pytest.approx(0.5)
+
+    def test_lambda_kl_scales_the_schedule(self) -> None:
+        from spectramr.config.schemas.loss import LatentLossesConfig
+
+        comp = self._comp(latent=LatentLossesConfig(lambda_kl=1e-4))
+        assert comp._get_loss_weight("kl", iteration=50) == pytest.approx(0.5e-4)
+        assert comp._get_loss_weight("kl", iteration=100) == pytest.approx(1e-4)
+
+    def test_a_zero_lambda_kl_is_a_zero_weight(self) -> None:
+        from spectramr.config.schemas.loss import LatentLossesConfig
+
+        comp = self._comp(latent=LatentLossesConfig(lambda_kl=0.0))
+        assert comp._get_loss_weight("kl", iteration=100) == 0.0
+
+    def test_a_kl_list_entry_scales_the_trained_term(self) -> None:
+        comp = self._comp(entries=(("l2", 1.0), ("kl", 0.01)))
+        mu, logvar = torch.ones(2, 3), torch.zeros(2, 3)
+        out = comp.compute(
+            torch.zeros(2, 4, requires_grad=True), torch.zeros(2, 4), iteration=100,
+            posterior=(mu, logvar), losses_dict={"l2": torch.nn.MSELoss()},
+        )
+        assert out.components["kl"].item() == pytest.approx(1.5)
+        assert out.total.item() == pytest.approx(0.01 * 1.5)
+
+
+class _Library:
+    """The CompositeGANLoss signature: real/fake images required, ``g_adv_loss`` pre-weighted."""
+
+    def compute_generator_loss(self, fake_outputs_d, real_images, fake_images, **_):
+        g = (fake_outputs_d.mean() * 0.0 + 4.0) * 0.25
+        return {"g_adv_loss": g, "l1_loss": torch.tensor(99.0), "g_total_loss": g}
+
+
+def _adv_vae() -> UnifiedVAELossComputer:
+    from spectramr.models.losses.weights import LossWeightSpec, LossWeightTable
+
+    cfg = _list_cfg(("l2", 1.0))
+    comp = UnifiedVAELossComputer(config=cfg, losses=director_losses(cfg))
+    comp._loss_weight_table = LossWeightTable(
+        {
+            "l2": LossWeightSpec("l2", 1.0, True, "test", False),
+            "adversarial": LossWeightSpec("adversarial", 0.25, True, "test", False),
+        },
+        warmup_iterations=0,
+        warmup_losses=frozenset(),
+    )
+    comp.adversarial_loss_fn = _Library()
+    return comp
+
+
+def test_adversarial_term_is_called_correctly_and_weighted_once() -> None:
+    """F: the call raised TypeError, and stacking would have applied lambda_adv twice."""
+    comp = _adv_vae()
+    pred, target = torch.zeros(1, 1, 4, 4, requires_grad=True), torch.zeros(1, 1, 4, 4)
+    out = comp.compute(pred, target, discriminator=lambda x: x, losses_dict={})
+    assert out.components["adversarial"].item() == pytest.approx(1.0)
+    assert out.total.item() == pytest.approx(1.0)
+
+
+def test_a_built_adversarial_without_a_discriminator_raises() -> None:
+    from spectramr.domain.exceptions import ConfigurationError
+
+    with pytest.raises(ConfigurationError, match="no discriminator"):
+        _adv_vae().compute(torch.zeros(1, 1, 4, 4), torch.zeros(1, 1, 4, 4))
+
+
+@pytest.mark.parametrize("cls", [UnifiedVAELossComputer, UnifiedVQVAELossComputer])
+def test_a_failing_declared_loss_raises_with_its_name(cls) -> None:
+    """G: the broad except used to warn and drop the term for that step."""
+
+    def broken(pred, target):
+        raise IndexError("planted")
+
+    comp = _computer(cls, _list_cfg(("l2", 1.0), ("ssim", 0.5)))
+    with pytest.raises(RuntimeError, match=r"'ssim'.*planted"):
+        comp.compute(torch.zeros(1, 1, 4, 4), torch.zeros(1, 1, 4, 4), losses_dict={"ssim": broken})

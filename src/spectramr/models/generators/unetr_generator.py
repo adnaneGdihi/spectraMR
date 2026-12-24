@@ -20,7 +20,7 @@ class UNETRGenerator(nn.Module, IGenerator):
         self,
         in_channels: int = 1,
         out_channels: int = 1,
-        img_size: tuple[int, int, int] = (96, 96, 96),
+        image_size: tuple[int, int, int] = (96, 96, 96),
         feature_size: int = 16,
         hidden_size: int = 768,
         mlp_dim: int = 3072,
@@ -29,7 +29,7 @@ class UNETRGenerator(nn.Module, IGenerator):
         norm_name: str = "instance",
         conv_block: bool = True,
         res_block: bool = True,
-        dropout_rate: float = 0.0,
+        dropout: float = 0.0,
         spatial_dims: int = 3,
         qkv_bias: bool = False,
         save_attn: bool = False,
@@ -39,7 +39,7 @@ class UNETRGenerator(nn.Module, IGenerator):
         Args:
             in_channels: Number of input channels.
             out_channels: Number of output channels.
-            img_size: The size of the input image.
+            image_size: The size of the input image.
             feature_size: Dimension of network feature size.
             hidden_size: Dimension of hidden layer.
             mlp_dim: Dimension of feedforward layer.
@@ -48,7 +48,7 @@ class UNETRGenerator(nn.Module, IGenerator):
             norm_name: Feature normalization type.
             conv_block: If True, use convolutional blocks.
             res_block: If True, use residual blocks.
-            dropout_rate: Fraction of the input units to drop.
+            dropout: Fraction of the input units to drop.
             spatial_dims: Number of spatial dimensions.
             qkv_bias: If True, add bias to qkv projections.
             save_attn: If True, save attention weights.
@@ -65,12 +65,12 @@ class UNETRGenerator(nn.Module, IGenerator):
 
         self.in_channels = in_channels
         self.out_channels = out_channels
-        self.img_size = img_size
+        self.img_size = image_size
 
         self.unetr = UNETR(
             in_channels=in_channels,
             out_channels=out_channels,
-            img_size=img_size,
+            img_size=image_size,
             feature_size=feature_size,
             hidden_size=hidden_size,
             mlp_dim=mlp_dim,
@@ -79,7 +79,7 @@ class UNETRGenerator(nn.Module, IGenerator):
             norm_name=norm_name,
             conv_block=conv_block,
             res_block=res_block,
-            dropout_rate=dropout_rate,
+            dropout_rate=dropout,
             spatial_dims=spatial_dims,
             qkv_bias=qkv_bias,
             save_attn=save_attn,
@@ -90,20 +90,7 @@ class UNETRGenerator(nn.Module, IGenerator):
             raise ValueError("UNETR initialized with 0 parameters. Check MONAI version or config.")
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass through the generator.
-
-        forward method for UNETRGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass through the generator."""
         # [MRI FIX] Removed Tanh activation to avoid clipping positive MRI magnitude signals.
         return self.unetr(x)
 
@@ -148,7 +135,7 @@ def create_unetr_generator(
     return UNETRGenerator(
         in_channels=in_channels,
         out_channels=out_channels,
-        img_size=img_size,
+        image_size=img_size,
         feature_size=feature_size,
         hidden_size=hidden_size,
         mlp_dim=mlp_dim,
@@ -157,7 +144,7 @@ def create_unetr_generator(
         norm_name=norm_name,
         conv_block=conv_block,
         res_block=res_block,
-        dropout_rate=dropout_rate,
+        dropout=dropout_rate,
         spatial_dims=spatial_dims,
         qkv_bias=qkv_bias,
         save_attn=save_attn,

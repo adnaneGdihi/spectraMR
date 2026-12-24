@@ -58,7 +58,7 @@ class HierarchicalBayesianGenerator(nn.Module, IGenerator):
     """
 
     def __init__(
-        self, in_channels: int = 2, out_channels: int = 2, base_features: int = 32, **kwargs
+        self, in_channels: int = 2, out_channels: int = 2, base_features: int = 32
     ):
         super().__init__()
         bf = base_features
@@ -121,16 +121,15 @@ class MixtureDensityGenerator(nn.Module, IGenerator):
         self,
         in_channels: int = 2,
         out_channels: int = 2,
-        n_components: int = 5,
+        num_components: int = 5,
         base_features: int = 32,
-        **kwargs,
     ):
         super().__init__()
-        self.n_components = n_components
+        self.n_components = num_components
         self.backbone = _UNetBackbone(in_channels, base_features, base_features)
         # Per-component: weight, mean, logvar
-        self.pi_head = nn.Conv2d(base_features, n_components, 1)
-        self.mu_head = nn.Conv2d(base_features, n_components * out_channels, 1)
+        self.pi_head = nn.Conv2d(base_features, num_components, 1)
+        self.mu_head = nn.Conv2d(base_features, num_components * out_channels, 1)
         self.out_channels = out_channels
 
     def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
@@ -148,7 +147,6 @@ class MixtureDensityGenerator(nn.Module, IGenerator):
 # ---------------------------------------------------------------------------
 
 
-@register_model(name="uncertainty_wrapper", training_mode="reconstruction")
 class UncertaintyWrapperGenerator(nn.Module, IGenerator):
     """Backbone + dual-head: one for reconstruction, one for pixel-wise uncertainty."""
 
@@ -186,7 +184,7 @@ class RobustCertifiedGenerator(nn.Module, IGenerator):
     """U-Net with Lipschitz-constrained layers for certifiable robustness."""
 
     def __init__(
-        self, in_channels: int = 2, out_channels: int = 2, base_features: int = 32, **kwargs
+        self, in_channels: int = 2, out_channels: int = 2, base_features: int = 32
     ):
         super().__init__()
         bf = base_features

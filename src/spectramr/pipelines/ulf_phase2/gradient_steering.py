@@ -32,7 +32,7 @@ class GradientSteeringPipeline(Phase2Pipeline):
                 ),
                 PipelineStage(
                     name="concomitant_aware_recon",
-                    strategy="caur",
+                    strategy="concomitant_aware_recon",
                     config_overrides={"physics.concomitant.enabled": True},
                     depends_on=["girf_calibration"],
                 ),

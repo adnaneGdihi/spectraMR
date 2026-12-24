@@ -184,3 +184,44 @@ def test_a_volume_sized_metric_tensor_is_not_retained_per_batch(tmp_path: Path) 
     rows.flush()
     written = float(_rows(tmp_path / "rows.csv")[0]["val_map"])
     assert written == __import__("pytest").approx(float(volume.mean()), rel=1e-6)
+
+
+def _score(computer, pred, target, n):
+    """What the validation loop hands the writer: the computer's dict plus a batch-level loss."""
+    from spectramr.core.metrics.sample_scores import per_sample_scores
+
+    with torch.no_grad(), per_sample_scores():
+        scored = {f"val_{k}": v for k, v in computer.compute(pred, target).items()}
+    return {**scored, "val_loss": torch.tensor(0.1 * n)}
+
+
+def test_a_batch_of_four_writes_the_rows_four_batches_of_one_write(tmp_path: Path) -> None:
+    from spectramr.core.metrics.computer import ValidationMetricsComputer
+    from spectramr.core.metrics.types import MetricSpec, ValidationMetricsConfig
+
+    names = ("psnr", "ssim", "mae", "hfen", "robust_mri_psnr", "clinical_ssim")
+    cfg = ValidationMetricsConfig(metrics=[MetricSpec(name=n) for n in names], primary_metric="psnr")
+    computer = ValidationMetricsComputer(cfg, device="cpu", data_range=1.0)
+    gen = torch.Generator().manual_seed(3)
+    target = torch.rand(4, 1, 32, 32, generator=gen)
+    pred = (target + 0.1 * torch.rand(4, 1, 32, 32, generator=gen)).clamp(0, 1)
+    ids = {
+        "subject_id": ["s0", "s1", "s2", "s3"],
+        "contrast": ["T1", "T2", "T1", "FLAIR"],
+        "slice_index": torch.tensor([9, 3, 7, 1]),
+        "repetition_group": ["g0", "g1", "g2", "g3"],
+    }
+    one = ValidationBatchRows(tmp_path / "one.csv", iteration=10, epoch=1)
+    for b in range(4):
+        cut = {k: (v[b : b + 1] if isinstance(v, torch.Tensor) else [v[b]]) for k, v in ids.items()}
+        one.add(b, 1, batch_identifiers(cut, 1), _score(computer, pred[b : b + 1], target[b : b + 1], 1))
+    four = ValidationBatchRows(tmp_path / "four.csv", iteration=10, epoch=1)
+    four.add(0, 4, batch_identifiers(ids, 4), _score(computer, pred, target, 4))
+    assert one.flush() == 4 and four.flush() == 4
+    singles, batched = _rows(tmp_path / "one.csv"), _rows(tmp_path / "four.csv")
+    for single, row, subject in zip(singles, batched, ids["subject_id"], strict=True):
+        assert row["subject_id"] == subject and row["n_samples"] == "1"
+        for key in (*IDENTIFIER_KEYS, *(f"val_{n}" for n in names)):
+            assert row[key] == single[key], key  # same text, so bitwise the same value
+        assert single["batch_level"] == "" and single["val_loss"] != ""
+        assert row["batch_level"] == "val_loss" and row["val_loss"] == ""

@@ -11,8 +11,8 @@ Karras (EDM) preconditioning of :mod:`spectramr.models.diffusion.edm_schedule`::
 
 - :meth:`_compute_losses_impl` draws ``sigma`` log-uniformly on ``[sigma_min, sigma_max]``,
   forms ``x_sigma = x0 + sigma ε`` and minimises the Karras-weighted denoising score
-  matching loss ``λ(sigma) ‖D(x_sigma; sigma, y) - x0‖²``, optionally re-weighted by a per-pixel
-  ``batch["snr_map"]``. Declared ``losses.image_losses`` fold onto ``D`` against x0.
+  matching loss ``λ(sigma) ‖D(x_sigma; sigma, y) - x0‖²``, re-weighted by the per-pixel
+  ``batch["snr_map"]`` (required). Declared ``losses.image_losses`` fold onto ``D`` against x0.
 - :meth:`reverse_sde_sample` is the Euler-Maruyama VE-SDE solver. Validation runs
   it conditioned on ``y`` for ``validation.sampling.steps`` steps.
 
@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any, ClassVar, cast
 
 import torch
@@ -36,6 +37,7 @@ from spectramr.models.diffusion.edm_schedule import (
 )
 
 from .reconstruction import ReconstructionTrainingStrategy
+from .rng_streams import validation_generator
 
 #: Reverse-SDE steps at validation when ``validation.sampling.steps`` is unset
 #: (the sampler's own default).
@@ -44,6 +46,10 @@ _DEFAULT_SAMPLER_STEPS = 50
 
 class NoiseAdaptiveScoreStrategy(ReconstructionTrainingStrategy):
     """sigma-conditioned, measurement-conditioned VE-SDE score-matching strategy."""
+
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities, paradigm="noise_adaptive_score", workflows=None
+    )
 
     #: Loss ownership: the DSM term is inline; declared image losses fold onto D(x_sigma; sigma, y).
     inline_losses: ClassVar[frozenset[str] | None] = frozenset()
@@ -161,8 +167,12 @@ class NoiseAdaptiveScoreStrategy(ReconstructionTrainingStrategy):
         weight = edm_loss_weight(sigma, self.sigma_data).view((-1,) + (1,) * (x0.dim() - 1))
         per_pixel = weight * (denoised - x0).pow(2)
         snr_map = read_batch_field(self._resolve_legacy_batch(input_batch, kwargs), "snr_map")
-        if snr_map is not None:
-            per_pixel = per_pixel * (snr_map.to(per_pixel.device) ** 2).clamp_min(1e-6)
+        if snr_map is None:
+            raise ValueError(
+                "noise_adaptive_score requires batch['snr_map']; no data producer emits it, so "
+                "the noise-adaptive weighting would be silently skipped."
+            )
+        per_pixel = per_pixel * (snr_map.to(per_pixel.device) ** 2).clamp_min(1e-6)
         dsm = per_pixel.mean()
 
         components: dict[str, torch.Tensor] = {"loss_score_dsm": dsm.detach()}
@@ -198,7 +208,7 @@ class NoiseAdaptiveScoreStrategy(ReconstructionTrainingStrategy):
             )
         out_channels = int(self.config.model.out_channels)
         shape = (cond.shape[0], out_channels, *cond.shape[2:])
-        noise = torch.Generator(device=cond.device).manual_seed(int(self.config.run.seed))
+        noise = validation_generator("noise_adaptive_score", device=cond.device)
         return self.reverse_sde_sample(
             lambda x, s: self.score(gen, x, s, cond),
             shape,

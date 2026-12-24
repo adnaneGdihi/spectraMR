@@ -22,13 +22,6 @@ class UpsampleBlock(nn.Module):
     """Upsampling block for CycleSR."""
 
     def __init__(self, in_channels: int, out_channels: int, bias: bool = False):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            bias (bool): Description.
-        """
         super().__init__()
         self.conv = nn.Conv2d(
             in_channels,
@@ -42,20 +35,7 @@ class UpsampleBlock(nn.Module):
         self.act = nn.ReLU(inplace=True)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass through upsample block.
-
-        forward method for UpsampleBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass through upsample block."""
         x = self.act(self.conv(x))
         return self.shuffle(x)
 
@@ -73,7 +53,7 @@ class CycleSRGenerator(nn.Module, IGenerator):
         in_channels: int = 3,
         out_channels: int = 3,
         n_feat: int = 64,
-        n_resblocks: int = 16,
+        num_resblocks: int = 16,
         scale: int = 4,
         bias: bool = False,
     ):
@@ -83,7 +63,7 @@ class CycleSRGenerator(nn.Module, IGenerator):
             in_channels: Number of input channels
             out_channels: Number of output channels
             n_feat: Number of feature channels
-            n_resblocks: Number of residual blocks
+            num_resblocks: Number of residual blocks
             scale: Upscaling factor
             bias: Whether to use bias in convolutions
 
@@ -108,7 +88,7 @@ class CycleSRGenerator(nn.Module, IGenerator):
         self.res_blocks = nn.ModuleList(
             [
                 UnifiedResidualBlock(n_feat, bias=bias, use_group_norm=False)
-                for _ in range(n_resblocks)
+                for _ in range(num_resblocks)
             ],
         )
 
@@ -150,20 +130,7 @@ class CycleSRGenerator(nn.Module, IGenerator):
             x: Input tensor of shape [N, C, H, W]
 
         Returns:
-            Output tensor of shape [N, out_channels, H*scale, W*scale]
-
-        forward method for CycleSRGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Output tensor of shape [N, out_channels, H*scale, W*scale]"""
         if x.dim() != 4:
             raise ValueError(
                 "CycleSRGenerator expects 4D input tensor [N, C, H, W], got "
@@ -246,6 +213,6 @@ def create_cyclesr_generator(
         in_channels=in_channels,
         out_channels=out_channels,
         n_feat=n_feat,
-        n_resblocks=n_resblocks,
+        num_resblocks=n_resblocks,
         scale=scale,
     )

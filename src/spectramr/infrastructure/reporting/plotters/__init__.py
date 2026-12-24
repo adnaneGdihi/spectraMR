@@ -11,7 +11,6 @@ To add a new figure type:
 
 from __future__ import annotations
 
-import inspect
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -71,6 +70,7 @@ from . import (  # noqa: E402
     residual_diagnostics,
     stratified_performance,
 )
+from ._signature import _accepts  # noqa: E402
 from .generative import diffusion_diagnostics, gan_diagnostics, vae_diagnostics  # noqa: E402
 from .mri_specific import (  # noqa: E402
     cohort_table,
@@ -140,6 +140,10 @@ from . import calibration_coverage  # noqa: E402
 
 register("calibration_coverage", calibration_coverage.make)
 
+from . import conformal_maps  # noqa: E402
+
+register("fig_conformal_maps", conformal_maps.make)
+
 
 from . import ablation_heatmap  # noqa: E402
 
@@ -148,6 +152,10 @@ register("ablation_heatmap", ablation_heatmap.make)
 from .mri_specific import acceleration_sweep  # noqa: E402
 
 register("acceleration_sweep", acceleration_sweep.make)
+
+from . import theta_prior_audit  # noqa: E402
+
+register(theta_prior_audit.THETA_AUDIT_FIGURE, theta_prior_audit.make)
 
 from . import contact_sheet  # noqa: E402
 
@@ -195,16 +203,6 @@ from ._adapters import ADAPTERS  # noqa: E402
 
 for _fig_id, _adapter in ADAPTERS.items():
     register(_fig_id, _adapter)
-
-
-def _accepts(fn: PlotterFn, name: str) -> bool:
-    try:
-        sig = inspect.signature(fn)
-    except (ValueError, TypeError):
-        return True
-    if any(p.kind == p.VAR_KEYWORD for p in sig.parameters.values()):
-        return True
-    return name in sig.parameters
 
 
 #: Why a requested figure produced no file. Three causes used to collapse into a

@@ -10,6 +10,10 @@ from spectramr.models.generators.kspace_masked_backbone import KSpaceMaskedBackb
 SIZE, C = 16, 8
 
 
+#: One broadcast step: the backbone refuses a missing timestep rather than conditioning on t=0.
+_T = torch.zeros(1)
+
+
 def _net(axis: int = -2) -> KSpaceMaskedBackbone:
     torch.manual_seed(0)
     net = KSpaceMaskedBackbone(
@@ -42,7 +46,7 @@ def test_masked_line_input_is_ignored() -> None:
     x = torch.randn(1, C, SIZE, SIZE)
     y = x.clone()
     y[:, :, 5, :] += 3.0  # line 5 is masked
-    assert torch.allclose(net(x, mask=m), net(y, mask=m), atol=1e-5)
+    assert torch.allclose(net(x, timesteps=_T, mask=m), net(y, timesteps=_T, mask=m), atol=1e-5)
 
 
 def test_acquired_line_change_reaches_every_line() -> None:
@@ -50,19 +54,19 @@ def test_acquired_line_change_reaches_every_line() -> None:
     x = torch.randn(1, C, SIZE, SIZE)
     y = x.clone()
     y[:, :, 8, :] += 3.0
-    a, b = net(x, mask=m), net(y, mask=m)
+    a, b = net(x, timesteps=_T, mask=m), net(y, timesteps=_T, mask=m)
     assert not torch.allclose(a[:, :, 1], b[:, :, 1]) and not torch.allclose(
         a[:, :, 14], b[:, :, 14]
     )
 
 
 def test_all_ones_mask_is_finite() -> None:
-    out = _net()(torch.randn(1, C, SIZE, SIZE), mask=torch.ones(1, C, SIZE, SIZE))
+    out = _net()(torch.randn(1, C, SIZE, SIZE), timesteps=_T, mask=torch.ones(1, C, SIZE, SIZE))
     assert torch.isfinite(out).all()
 
 
 def test_mask_batch_one_broadcasts() -> None:
-    out = _net()(torch.randn(3, C, SIZE, SIZE), mask=_rows([0, 8]))
+    out = _net()(torch.randn(3, C, SIZE, SIZE), timesteps=_T, mask=_rows([0, 8]))
     assert out.shape[0] == 3
 
 
@@ -73,12 +77,21 @@ def test_requires_mask_and_rejects_cross_axis_mask() -> None:
     cols = torch.zeros(1, C, SIZE, SIZE)
     cols[..., 3] = 1
     with pytest.raises(ValueError, match="line_axis"):
-        net(torch.randn(1, C, SIZE, SIZE), mask=cols)
+        net(torch.randn(1, C, SIZE, SIZE), timesteps=_T, mask=cols)
+
+
+def test_more_lines_than_the_table_raises_and_fewer_still_run() -> None:
+    """PLANTED: 24 lines on a 16-line table used to run on replicated edge codes."""
+    net = _net(-2)
+    with pytest.raises(ValueError, match=r"\(24,\) exceeds .*\(16,\)"):
+        net(torch.randn(1, C, 24, SIZE), timesteps=_T, mask=torch.ones(1, C, 24, SIZE))
+    out = net(torch.randn(1, C, 8, SIZE), timesteps=_T, mask=torch.ones(1, C, 8, SIZE))
+    assert out.shape == (1, C, 8, SIZE)
 
 
 def test_wrong_size_mask_raises() -> None:
     with pytest.raises(ValueError, match="lines"):
-        _net()(torch.randn(1, C, SIZE, SIZE), mask=torch.ones(1, C, 1, SIZE))
+        _net()(torch.randn(1, C, SIZE, SIZE), timesteps=_T, mask=torch.ones(1, C, 1, SIZE))
 
 
 def test_mask_orientation_is_rechecked_when_switching_to_eval() -> None:
@@ -87,6 +100,6 @@ def test_mask_orientation_is_rechecked_when_switching_to_eval() -> None:
     bad = torch.zeros(1, C, SIZE, SIZE)
     bad[..., 3] = 1
     x = torch.randn(1, C, SIZE, SIZE)
-    net.train()(x, mask=good)
+    net.train()(x, timesteps=_T, mask=good)
     with pytest.raises(ValueError, match="line_axis"):
-        net.eval()(x, mask=bad)
+        net.eval()(x, timesteps=_T, mask=bad)

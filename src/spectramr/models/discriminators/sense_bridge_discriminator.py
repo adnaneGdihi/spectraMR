@@ -23,7 +23,7 @@ numbers the arm is ranked by see the same shading.
 That choice deserves a caveat rather than silence. The arm also declares
 ``losses.image_losses: [hfen]``, and how that term reaches the objective on
 the diffusion path is **not established**. What was checked: the shared fold
-(``loss_folding.fold_builder_image_losses``) is called only by
+(``loss_folding_apply.fold_builder_image_losses``) is called only by
 ``reconstruction.py`` and ``field_cocycle_strategy.py``, and
 ``DiffusionTrainingStrategy`` declares neither ``inline_losses`` nor
 ``folds_image_losses`` (both inherit ``None`` -- "ownership not declared"), so
@@ -55,18 +55,24 @@ layout that can still arrive here.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
-from typing import Any
+from collections.abc import Callable, Mapping
+from typing import Any, ClassVar
 
 import torch
 from torch import nn
 
+from spectramr.config.schemas.child_node import ChildNode, child_node
 from spectramr.core.metrics.nr_consistency import _as_complex_image
+from spectramr.data.normalization.kspace_log import decompress_kspace_log
 from spectramr.infrastructure.physics.fft_ops import sense_adjoint
+from spectramr.models.child_slots import ChildSlot
+from spectramr.models.factories.child_builder import build_child
 from spectramr.models.interfaces.models import IDiscriminator
-from spectramr.models.registry import MODEL_REGISTRY, register_model
+from spectramr.models.registry import register_model
 
 logger = logging.getLogger(__name__)
+
+_PATCH_GAN = ChildNode(type="patch_gan")
 
 #: How the complex bridged image is presented to the inner critic. Closed set:
 #: an unknown value raises rather than falling back (non-negotiable 3).
@@ -106,8 +112,13 @@ class SenseBridge(nn.Module):
         #: without the seam raises in ``forward`` instead of silently scoring
         #: a root-sum-of-squares image the arm never asked for.
         self._smaps_provider: Callable[[int], torch.Tensor | None] | None = None
+        #: Whether the k-space handed to ``forward`` is ``log1p``-compressed. Set with the
+        #: provider; the SENSE adjoint is linear, so compressed input is expanded first.
+        self._kspace_log_scaled: bool | None = None
 
-    def set_smaps_provider(self, provider: Callable[[int], torch.Tensor | None]) -> None:
+    def set_smaps_provider(
+        self, provider: Callable[[int], torch.Tensor | None], *, kspace_log_scaled: bool
+    ) -> None:
         """Install the callable that yields coil sensitivities for a batch size.
 
         A *provider*, not a value: the strategy populates ``_current_smaps``
@@ -117,6 +128,7 @@ class SenseBridge(nn.Module):
         at forward time instead.
         """
         self._smaps_provider = provider
+        self._kspace_log_scaled = bool(kspace_log_scaled)
 
     def _resolve_smaps(self, batch: int) -> torch.Tensor:
         """Coil sensitivities for this batch, or a raise naming the cause."""
@@ -142,6 +154,8 @@ class SenseBridge(nn.Module):
         """k-space (complex, or real interleaved) -> real image for the critic."""
         kspace = _as_complex_image(x)
         smaps = self._resolve_smaps(kspace.shape[0])
+        if self._kspace_log_scaled:
+            kspace = decompress_kspace_log(kspace)
         image = sense_adjoint(kspace, smaps=smaps)
         if self.image_repr == "magnitude":
             return image.abs()
@@ -173,16 +187,19 @@ class SenseBridgeDiscriminator(IDiscriminator, nn.Module):
         image_repr: ``"magnitude"`` scores ``|x|``; ``"complex"`` scores the
             real/imag pair interleaved on the channel axis, which keeps phase
             visible to the critic.
-        inner_critic: registry name of the critic applied after the bridge.
-        critic_kwargs: forwarded to that critic's constructor.
+        critic: ``{type, params}`` of the critic applied after the bridge; the parent sets
+            its ``in_channels``.
     """
+
+    child_slots: ClassVar[Mapping[str, ChildSlot]] = {
+        "critic": ChildSlot(role="discriminator", forced=frozenset({"in_channels"})),
+    }
 
     def __init__(
         self,
         in_channels: int = 1,
         image_repr: str = "magnitude",
-        inner_critic: str = "patch_gan",
-        critic_kwargs: dict[str, Any] | None = None,
+        critic: ChildNode | Mapping[str, Any] = _PATCH_GAN,
     ) -> None:
         super().__init__()
         # The bridge validates ``image_repr`` against IMAGE_REPRS (#3).
@@ -194,27 +211,31 @@ class SenseBridgeDiscriminator(IDiscriminator, nn.Module):
                 f"presents {expected} channel(s) to the inner critic. Set "
                 f"model.discriminator_component.kwargs.in_channels={expected}."
             )
-        if inner_critic not in MODEL_REGISTRY:
-            raise ValueError(
-                f"inner_critic={inner_critic!r} is not registered. Register it with "
-                f"@register_model, or name one of the discriminators that already is."
-            )
 
         # ``image_repr`` is NOT stored here -- it lives on ``sense_bridge`` and is
         # read back through the property below, so the two can never disagree.
         self.in_channels = in_channels
-        self.inner_critic_name = inner_critic
+        self._critic_node = child_node(critic, path="sense_bridge_patchgan.critic")
+        self.critic = build_child(
+            SenseBridgeDiscriminator,
+            "critic",
+            self._critic_node,
+            forced={"in_channels": in_channels},
+        )
 
-        entry = MODEL_REGISTRY[inner_critic]
-        critic_cls = entry["class"] if isinstance(entry, dict) else entry
-        self.critic = critic_cls(in_channels=in_channels, **(critic_kwargs or {}))
+    @property
+    def inner_critic_name(self) -> str:
+        """The registered type of the critic applied after the bridge."""
+        return self._critic_node.type
 
     @property
     def image_repr(self) -> str:
         """The bridge's representation. One owner, read through."""
         return self.sense_bridge.image_repr
 
-    def set_smaps_provider(self, provider: Callable[[int], torch.Tensor | None]) -> None:
+    def set_smaps_provider(
+        self, provider: Callable[[int], torch.Tensor | None], *, kspace_log_scaled: bool
+    ) -> None:
         """Install the coil-sensitivity provider on the bridge.
 
         Kept on this class (rather than left to callers to reach through to
@@ -223,7 +244,7 @@ class SenseBridgeDiscriminator(IDiscriminator, nn.Module):
         does nothing when the attribute is absent -- a delegation this class
         dropped would disable the bridge without an error.
         """
-        self.sense_bridge.set_smaps_provider(provider)
+        self.sense_bridge.set_smaps_provider(provider, kspace_log_scaled=kspace_log_scaled)
 
     def bridge(self, x: torch.Tensor) -> torch.Tensor:
         """k-space (complex, or real interleaved) -> real image for the critic."""

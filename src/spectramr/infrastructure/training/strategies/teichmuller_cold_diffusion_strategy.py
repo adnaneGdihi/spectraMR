@@ -36,18 +36,28 @@ References:
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 import torch.nn.functional as F
 
+from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.infrastructure.distributed.owned_modules import OWNED_MODULE
-from spectramr.infrastructure.physics.conformal_geometry import (
-    enforce_beltrami_constraint,
-)
-from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
 from spectramr.infrastructure.training.builders.environment import TrainingEnvironment
+from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.loss_folding import (
+    declared_loss_weights,
+    scheduled_overrides,
+)
+from spectramr.infrastructure.training.strategies.loss_folding_apply import (
+    fold_builder_image_losses,
+)
+from spectramr.infrastructure.training.strategies.teichmuller_degrade import (
+    radial_beltrami_endpoint,
+    sfc_degrade,
+)
+from spectramr.models.capabilities import StrategyCapabilities
 from spectramr.models.diffusion.teichmuller_schedule import (
     TeichmullerScheduleHead,
     teichmuller_mu_schedule,
@@ -73,8 +83,28 @@ class TeichmullerColdDiffusionStrategy(BaseTrainingStrategy):
     ``validate_teichmuller_cold_diffusion``.
     """
 
+    validation_skips_input_preparation = (
+        "validation degrades the target at the last schedule step; the loaded input is not scored"
+    )
+
+    capabilities = StrategyCapabilities(
+        paradigm="teichmuller_cold_diffusion",
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
+    )
+
+    inference_requires: ClassVar[str | None] = (
+        "It trains a restorer on targets degraded along its own schedule and defines no sampler."
+    )
+
     # parallel_compat: The schedule head is an owned module, DDP-wrapped and run via call_owned.
     parallel_compat = frozenset({"replicated"})
+
+    #: Both inline terms are weighted by ``training.teichmuller`` (lambda_degrade,
+    #: lambda_teichmuller), so no list entry is inline; every declared image loss folds onto
+    #: (restored, target) on top of them.
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset()
+    folds_image_losses: ClassVar[bool | None] = True
+    empty_loss_stack_is_design: ClassVar[bool] = True
 
     @classmethod
     def owned_module_declarations(cls, config: object) -> tuple[tuple[str, str], ...]:
@@ -95,6 +125,22 @@ class TeichmullerColdDiffusionStrategy(BaseTrainingStrategy):
                 "silently fall back to hard-coded defaults."
             )
 
+        self._declared_weights = declared_loss_weights(self.config)
+        if "teichmuller_geodesic" in self._declared_weights:
+            # The registered loss penalises first differences of log K; the inline term
+            # penalises second differences, and training.teichmuller.lambda_teichmuller owns it.
+            raise ValueError(
+                "losses.image_losses declares teichmuller_geodesic, but "
+                "TeichmullerColdDiffusionStrategy computes its own geodesic regulariser "
+                "weighted by training.teichmuller.lambda_teichmuller. Remove the entry."
+            )
+        if "l1" in self._declared_weights:
+            # A listed l1 would fold onto the same (restored, target) pair as the inline term.
+            raise ValueError(
+                "losses.image_losses declares l1, but TeichmullerColdDiffusionStrategy already "
+                "trains an L1 restoration term weighted by training.teichmuller.lambda_degrade. "
+                "Remove the entry."
+            )
         r_max = float(cfg.r_max)
         spatial = int(cfg.spatial_size)
         self.n_steps = int(cfg.n_steps)
@@ -137,22 +183,8 @@ class TeichmullerColdDiffusionStrategy(BaseTrainingStrategy):
         }
 
     def _build_radial_beltrami_endpoint(self, spatial: int, mu_t_max: float) -> torch.Tensor:
-        """Spatially-varying μ_T field with ``|μ_T| ≤ mu_t_max < 1``.
-
-        Magnitude grows radially from centre to edge and the phase winds
-        with the polar angle, so the endpoint carries genuine spatial /
-        phase structure (unlike a uniform real constant). The smooth
-        ``tanh`` projection in :func:`enforce_beltrami_constraint`
-        guarantees the unit-ball constraint.
-        """
-        ys = torch.linspace(-1.0, 1.0, spatial, device=self.device)
-        xs = torch.linspace(-1.0, 1.0, spatial, device=self.device)
-        yy, xx = torch.meshgrid(ys, xs, indexing="ij")
-        radius = torch.sqrt(xx**2 + yy**2)
-        angle = torch.atan2(yy, xx)
-        # Unconstrained complex field: radial magnitude, angular phase.
-        raw = radius.to(torch.complex64) * torch.exp(1j * angle.to(torch.complex64))
-        return enforce_beltrami_constraint(raw, k_max=mu_t_max)
+        """Spatially-varying μ_T field with ``|μ_T| ≤ mu_t_max < 1`` (see :func:`radial_beltrami_endpoint`)."""
+        return radial_beltrami_endpoint(spatial, mu_t_max, device=self.device)
 
     def _sample_schedule(self, device: torch.device) -> torch.Tensor:
         """Return r(t) for t ∈ linspace(0, 1, n_steps)."""
@@ -160,37 +192,8 @@ class TeichmullerColdDiffusionStrategy(BaseTrainingStrategy):
         return self.call_owned("schedule_head", t)  # [n_steps]
 
     def _sfc_degrade(self, image: torch.Tensor, mu_t: torch.Tensor) -> torch.Tensor:
-        """Apply a ``μ_t``-parameterised k-space attenuation to ``image``.
-
-        The SFC degradation severity scales with the local Beltrami
-        magnitude ``|μ_t|``: k-space is multiplied by ``1 - |μ_t|`` after
-        resampling ``|μ_t|`` to the image grid, so larger dilatation ⇒
-        stronger high-frequency suppression. Round-trips go through the
-        centred ``fft2c`` / ``ifft2c`` SSOT (never raw ``torch.fft`` on
-        complex k-space).
-
-        Args:
-            image: ``[B, C, H, W]`` real (or interleaved-complex) tensor.
-            mu_t: complex Beltrami map ``[H_mu, W_mu]`` for this step.
-        """
-        b, c, h, w = image.shape
-        # |μ_t| in [0, 1) resampled to the image grid → a per-pixel
-        # attenuation gate. Carries the schedule gradient (via μ_t) AND
-        # multiplies the data (via k-space), so the loss is batch-dependent.
-        mu_mag = mu_t.abs().to(image.dtype).view(1, 1, *mu_t.shape)
-        gate = F.interpolate(mu_mag, size=(h, w), mode="bilinear", align_corners=False)
-        attenuation = (1.0 - gate).clamp_min(0.0)  # [1, 1, H, W]
-
-        # Flatten channels into the batch so each real channel is an odd
-        # (=1) channel count: fft_ops then does a genuine real→complex
-        # round-trip per channel, channel-shape-stable for any C parity
-        # (the even-C interleaved-complex interpretation would otherwise
-        # halve the channel count).
-        flat = image.reshape(b * c, 1, h, w)
-        kspace = fft2c(flat)  # complex [B*C, 1, H, W]
-        kspace = kspace * attenuation
-        degraded = ifft2c(kspace)
-        return degraded.real.to(image.dtype).reshape(b, c, h, w)
+        """Apply a ``μ_t``-parameterised k-space attenuation to ``image`` (see :func:`sfc_degrade`)."""
+        return sfc_degrade(image, mu_t)
 
     def _compute_losses_impl(
         self,
@@ -210,34 +213,62 @@ class TeichmullerColdDiffusionStrategy(BaseTrainingStrategy):
 
         # Schedule for this minibatch: shape [n_steps].
         r = self._sample_schedule(device)
-        # Per-step μ_t schedule: [n_steps, H, W].
-        mu_schedule = teichmuller_mu_schedule(self.mu0, self.muT, r)
 
         # Cold-diffusion forward op: pick one schedule step, degrade the
         # target with the corresponding μ_t, and restore through the
         # generator. The step is selected via a TENSOR index (no ``.item()``
         # GPU sync in the training loop — CLAUDE.md performance rule) and
-        # gathered out of the schedule, so μ_t keeps its graph connection to
+        # gathered out of r before μ_t is formed, so μ_t keeps its graph connection to
         # the schedule head.
         step_idx = torch.randint(0, self.n_steps, (1,), device=device)
-        mu_t = mu_schedule.index_select(0, step_idx).squeeze(0)
+        mu_t = teichmuller_mu_schedule(self.mu0, self.muT, r.index_select(0, step_idx)).squeeze(0)
         degraded = self._sfc_degrade(target_batch, mu_t)
         restored = self.generator_model(degraded)
         degrade_loss = F.l1_loss(restored, target_batch)
 
         # Geodesic-smoothness penalty on log-dilatation second differences.
-        log_k = ((1.0 + r) / (1.0 - r).clamp_min(1e-6)).log()
+        dilatation = (1.0 + r) / (1.0 - r).clamp_min(1e-6)
+        log_k = dilatation.log()
         teich_smooth = (log_k.diff().diff()).pow(2).mean()
-        # Diagnostic: maximal dilatation along the schedule.
-        dilatation_max = ((1.0 + r) / (1.0 - r).clamp_min(1e-6)).max()
 
-        total = self.lambda_degrade * degrade_loss + self.lambda_teich * teich_smooth
-        return {
-            "g_total_loss": total,
+        out = {
+            "g_total_loss": self.lambda_degrade * degrade_loss + self.lambda_teich * teich_smooth,
             "teich_cold_recon": degrade_loss.detach(),
             "teich_cold_geodesic_smoothness": teich_smooth.detach(),
-            "teich_cold_dilatation_max": dilatation_max.detach(),
+            "teich_cold_dilatation_max": dilatation.detach().max(),
         }
+        aux = fold_builder_image_losses(
+            getattr(self.env, "losses", None),
+            self._weight_table,
+            scheduled_overrides(self),
+            restored,
+            target_batch,
+            out,
+            inline_managed=self.inline_losses,
+            iteration=resolve_loop_iteration(self),
+        )
+        if aux is not None:
+            out["g_total_loss"] = out["g_total_loss"] + aux
+        return out
+
+    @torch.no_grad()
+    def validation_step(
+        self, input_batch: torch.Tensor, target_batch: torch.Tensor, **kwargs: Any
+    ) -> dict[str, Any]:
+        """Restore the target degraded at the schedule's last step, the process training fits.
+
+        The loader's undersampled input is never what training degrades, so it is not scored;
+        the target passes the declared ``pre_loss_target`` chain as in ``train_step``.
+        """
+        del input_batch, kwargs
+        target = self._validation_chained_target(target_batch.to(self.device, non_blocking=True))
+        r_last = self._sample_schedule(target.device)[-1:]
+        mu_last = teichmuller_mu_schedule(self.mu0, self.muT, r_last)[0]
+        restored = self.generator_model(self._sfc_degrade(target, mu_last))
+        computer = self._get_validation_metrics_computer(self.config)
+        metrics = {f"val_{k}": v for k, v in computer.compute(restored, target).items()}
+        metrics["val_teich_cold_recon"] = F.l1_loss(restored, target)
+        return metrics
 
 
 __all__ = ["TeichmullerColdDiffusionStrategy"]

@@ -1,21 +1,9 @@
 """Optional Imports Module
 
-Provides lazy import helpers for optional dependencies (nibabel, pydicom, h5py).
+Provides lazy import helpers for optional dependencies (pydicom, torch_fidelity, safetensors, sigpy).
 These dependencies may not be available in all environments and are only
 loaded when explicitly needed.
 """
-
-
-def get_nibabel():
-    """Get nibabel module with lazy loading."""
-    try:
-        import nibabel
-
-        return nibabel
-    except ImportError as e:
-        raise ImportError(
-            "nibabel is required for NIfTI file support. Install it with: pip install nibabel"
-        ) from e
 
 
 def get_pydicom():
@@ -30,22 +18,8 @@ def get_pydicom():
         ) from e
 
 
-def get_h5py():
-    """Get h5py module with lazy loading."""
-    try:
-        import h5py
-
-        return h5py
-    except ImportError as e:
-        raise ImportError(
-            "h5py is required for HDF5 file support. Install it with: pip install h5py"
-        ) from e
-
-
 __all__ = [
     "OptionalDependencies",
-    "get_h5py",
-    "get_nibabel",
     "get_pydicom",
     "get_safetensors",
     "get_torch_fidelity",
@@ -63,25 +37,13 @@ class OptionalDependencies:
     Usage:
         OPTIONAL = OptionalDependencies()
         if OPTIONAL.has_h5py():
-            h5py = OPTIONAL.get_h5py()
-            with h5py.File(path, 'r') as f:
-                ...
+            import h5py
     """
-
-    @staticmethod
-    def get_nibabel():
-        """Get nibabel module with lazy loading."""
-        return get_nibabel()
 
     @staticmethod
     def get_pydicom():
         """Get pydicom module with lazy loading."""
         return get_pydicom()
-
-    @staticmethod
-    def get_h5py():
-        """Get h5py module with lazy loading."""
-        return get_h5py()
 
     @staticmethod
     def has_h5py() -> bool:

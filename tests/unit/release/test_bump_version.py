@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import pytest
 
-from conftest import load_release_module
+from .conftest import load_release_module
 
 mod = load_release_module("bump_version")
 build_dist = load_release_module("build_dist", alias="build_dist")

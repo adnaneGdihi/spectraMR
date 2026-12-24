@@ -1,0 +1,1 @@
+# Ungated host syncs in the training-loop body (rule 9); counts may only fall

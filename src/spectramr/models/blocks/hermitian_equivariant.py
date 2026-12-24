@@ -16,6 +16,10 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
+#: Advertised ``spectral_init`` values. ``legacy`` is the Xavier-normal draw these
+#: blocks shipped with; ``fno`` is the standard FNO ``1/(in*out)`` uniform draw.
+SPECTRAL_INIT_MODES: tuple[str, ...] = ("legacy", "fno")
+
 
 class HermitianSpectralConv2d(nn.Module):
     """Spectral convolution whose negative rows reflect the positive rows.
@@ -38,16 +42,29 @@ class HermitianSpectralConv2d(nn.Module):
         out_channels: int,
         modes1: int,
         modes2: int,
+        spectral_init: str = "legacy",
     ) -> None:
         super().__init__()
+        if spectral_init not in SPECTRAL_INIT_MODES:
+            raise ValueError(
+                f"spectral_init={spectral_init!r} is not recognised "
+                f"(allowed: {list(SPECTRAL_INIT_MODES)})."
+            )
         self.in_channels = in_channels
         self.out_channels = out_channels
         self.modes1 = modes1
         self.modes2 = modes2
 
-        scale = (2.0 / (in_channels + out_channels)) ** 0.5
-        self.w_real = nn.Parameter(scale * torch.randn(in_channels, out_channels, modes1, modes2))
-        self.w_imag = nn.Parameter(scale * torch.randn(in_channels, out_channels, modes1, modes2))
+        shape = (in_channels, out_channels, modes1, modes2)
+        if spectral_init == "fno":
+            # Standard FNO init: uniform on [0, 1) scaled by 1/(in*out).
+            scale = 1.0 / (in_channels * out_channels)
+            self.w_real = nn.Parameter(scale * torch.rand(shape))
+            self.w_imag = nn.Parameter(scale * torch.rand(shape))
+        else:
+            scale = (2.0 / (in_channels + out_channels)) ** 0.5
+            self.w_real = nn.Parameter(scale * torch.randn(shape))
+            self.w_imag = nn.Parameter(scale * torch.randn(shape))
 
     def _assemble_kernel(self) -> tuple[torch.Tensor, torch.Tensor]:
         """Kernels for rfft rows ``[:modes1]`` and ``[-modes1:]`` (frequencies ``-modes1..-1``)."""
@@ -72,6 +89,7 @@ class HermitianSpectralConv2d(nn.Module):
             Real output ``[B, C_out, H, W]``.
         """
         b, _, h, w = x.shape
+        # Spectral operator on a real feature map, not MRI k-space: fft2c centering does not apply.
         x_ft = torch.fft.rfft2(x, norm="ortho")
         out_ft = torch.zeros(
             b,
@@ -103,9 +121,12 @@ class HermitianFNOBlock(nn.Module):
         width: int,
         modes1: int,
         modes2: int,
+        spectral_init: str = "legacy",
     ) -> None:
         super().__init__()
-        self.spectral = HermitianSpectralConv2d(width, width, modes1, modes2)
+        self.spectral = HermitianSpectralConv2d(
+            width, width, modes1, modes2, spectral_init=spectral_init
+        )
         self.residual = nn.Conv2d(width, width, kernel_size=1)
         self.activation = nn.GELU()
 

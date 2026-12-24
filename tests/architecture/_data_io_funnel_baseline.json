@@ -1,0 +1,16 @@
+{
+  "spectramr/data/builders/lazy_encode.py": {
+    "torch.load": 1
+  },
+  "spectramr/data/builders/mrixfields_baseline_eval.py": {
+    "nib.load": 1
+  },
+  "spectramr/data/hardware_warp_pose_set_builder.py": {
+    "sitk.ReadImage": 2
+  },
+  "spectramr/data/inspect/loader.py": {
+    "PIL.Image.open": 2,
+    "h5py.File": 2,
+    "pydicom.dcmread": 1
+  }
+}

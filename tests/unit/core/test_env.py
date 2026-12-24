@@ -366,3 +366,35 @@ def test_every_spectramr_var_read_in_src_is_declared_here() -> None:
         "list it in __all__, and add a .env.example stanza -- an operator moving "
         "to another machine cannot set a knob that nothing advertises."
     )
+
+
+def test_as_choice_returns_the_default_when_unset_and_strips_whitespace() -> None:
+    assert env.as_choice("X_BACKEND", {"a", "b"}, "a", kind="backend", environ={}) == "a"
+    assert (
+        env.as_choice("X_BACKEND", {"a", "b"}, "a", kind="backend", environ={"X_BACKEND": " b "})
+        == "b"
+    )
+
+
+@pytest.mark.parametrize("value", ["B", "c", "", "a b"])
+def test_as_choice_raises_for_anything_outside_the_allowed_set(value) -> None:
+    with pytest.raises(
+        ValueError, match=r"X_BACKEND=.* is not a backend; allowed values: \['a', 'b'\]"
+    ):
+        env.as_choice("X_BACKEND", {"a", "b"}, "a", kind="backend", environ={"X_BACKEND": value})
+
+
+@pytest.mark.parametrize("value", ["torchio", "volumes", "", " "])
+def test_any_set_data_backend_is_refused_naming_the_variable(value: str) -> None:
+    with pytest.raises(ValueError, match=f"{env.SPECTRAMR_DATA_BACKEND}.*retired"):
+        env.reject_retired_selector(
+            env.SPECTRAMR_DATA_BACKEND, {env.SPECTRAMR_DATA_BACKEND: value}
+        )
+    env.reject_retired_selector(env.SPECTRAMR_DATA_BACKEND, {})
+
+
+@pytest.mark.parametrize("value", ["ghosting=matrix", "fft", "", " "])
+def test_any_set_data_kernels_is_refused_naming_the_variable(value: str) -> None:
+    with pytest.raises(ValueError, match=f"{env.SPECTRAMR_KERNELS}.*retired"):
+        env.reject_retired_selector(env.SPECTRAMR_KERNELS, {env.SPECTRAMR_KERNELS: value})
+    env.reject_retired_selector(env.SPECTRAMR_KERNELS, {})

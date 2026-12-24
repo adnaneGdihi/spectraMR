@@ -21,15 +21,20 @@ back before scoring.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
-import torch.nn.functional as F
 
 from spectramr.core.module_utils import unwrap_model
 from spectramr.data.batch_types import read_batch_field
 from spectramr.domain.exceptions import ConfigurationError
-from spectramr.infrastructure.physics.fft_ops import ifft2c
+from spectramr.infrastructure.training.strategies.complex_kspace_diffusion_steps import (
+    complex_kspace_losses,
+    flat_rows,
+    measurement_scale,
+)
+from spectramr.infrastructure.training.strategies.input_noise_gain_seam import gain_declared
 
 from .diffusion import DiffusionTrainingStrategy
 from .mixins.utils import _callable_accepts_kwarg
@@ -39,33 +44,15 @@ from .validation_chunking import forward_in_chunks
 SUPPORTED_DC_METHODS: frozenset[str] = frozenset({"hard"})
 
 
-def flat_rows(x: torch.Tensor) -> torch.Tensor:
-    """``(B, C, H, W, D)`` -> ``(B*D, C, H, W)``, the order ``_prepare_validation_data`` uses."""
-    if x.dim() != 5:
-        return x
-    b, c, h, w, d = x.shape
-    return x.permute(0, 4, 1, 2, 3).reshape(b * d, c, h, w)
-
-
-def _as_complex(x: torch.Tensor) -> torch.Tensor:
-    """Real-interleaved ``(B, 2C, H, W)`` -> complex ``(B, C, H, W)``; raises on an odd count."""
-    if x.dim() != 4 or x.shape[1] % 2 != 0:
-        raise ValueError(
-            "complex k-space diffusion expects real-interleaved (B, 2C, H, W) k-space; "
-            f"got {tuple(x.shape)}."
-        )
-    return torch.complex(x[:, 0::2], x[:, 1::2])
-
-
-def measurement_scale(y: torch.Tensor, floor: float = 1e-8) -> torch.Tensor:
-    """Per-sample ``max |ifft2c(y)|`` (coil-RSS), shaped ``(B, 1, 1, 1)``."""
-    image = ifft2c(_as_complex(y))
-    rss = image.abs().pow(2).sum(dim=1).sqrt()
-    return rss.flatten(1).amax(dim=1).clamp_min(floor).view(-1, 1, 1, 1)
-
-
 class ComplexKspaceDiffusionStrategy(DiffusionTrainingStrategy):
     """Epsilon-prediction DDPM on complex k-space with hard DC in the reverse chain."""
+
+    validation_skips_input_preparation = (
+        "validation conditions on the loaded measurement through _prepare_validation_data, which "
+        "applies the chains and k-space scaling but not the gate's model-domain conversion"
+    )
+
+    capabilities = replace(DiffusionTrainingStrategy.capabilities, paradigm="complex_kspace_diffusion")
 
     parallel_compat = frozenset({"replicated"})
 
@@ -74,6 +61,11 @@ class ComplexKspaceDiffusionStrategy(DiffusionTrainingStrategy):
     inline_losses: ClassVar[frozenset[str]] = frozenset()
     folds_image_losses: ClassVar[bool] = False
     empty_loss_stack_is_design: ClassVar[bool] = True
+
+    @classmethod
+    def validation_emits_rung_keys_only(cls, config: object) -> bool:
+        """One validation level at the loader's R, so the keys are bare ``val_<m>``."""
+        return False
 
     @classmethod
     def standalone_infer_blocker(cls, config: object) -> str | None:
@@ -105,7 +97,7 @@ class ComplexKspaceDiffusionStrategy(DiffusionTrainingStrategy):
                 "ComplexKspaceDiffusionStrategy is a measurement-free prior steered by data "
                 "consistency; training.diffusion.condition_on_input: true is not implemented."
             )
-        output_domain = str(getattr(cfg.training, "output_domain", "") or "").lower()
+        output_domain = str(cfg.training.output_domain or "").lower()
         if output_domain != "kspace":
             raise ConfigurationError(
                 "ComplexKspaceDiffusionStrategy predicts k-space; training.output_domain must "
@@ -127,6 +119,10 @@ class ComplexKspaceDiffusionStrategy(DiffusionTrainingStrategy):
             "timesteps": int(self.num_timesteps),
             "noise_schedule": str(self.beta_schedule),
         }
+
+    def applies_data_consistency_itself(self, generator: Any) -> bool:
+        """``sample_with_dc`` projects onto the measurement at every reverse step."""
+        return True
 
     def _call_generator(self, gen: Any, x_t: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
         """``gen(x_t, t)``, with the horizon passed when the forward takes it."""
@@ -151,39 +147,7 @@ class ComplexKspaceDiffusionStrategy(DiffusionTrainingStrategy):
         epoch: int = 0,
         **kwargs: Any,
     ) -> dict[str, torch.Tensor]:
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
-        gen = getattr(self.env, "generator", None)
-        k0 = read_batch_field(batch, "target")
-        y = read_batch_field(batch, "input")
-        if gen is None or k0 is None or y is None:
-            raise ValueError(
-                "complex k-space diffusion needs env.generator, batch['target'] (fully sampled "
-                "k-space) and batch['input'] (the measurement); got "
-                f"generator={gen is not None}, target={k0 is not None}, input={y is not None}."
-            )
-        k0 = flat_rows(k0).to(self.device, non_blocking=True)
-        y = flat_rows(y).to(self.device, non_blocking=True)
-        scale = measurement_scale(y)
-        x0 = k0 / scale
-        t = self.scheduler.sample_timesteps(x0.shape[0])
-        eps = torch.randn_like(x0)
-        x_t = self.scheduler.q_sample(x0, t, eps)
-        self._declare_model_input(
-            {"model_input": x_t, "target": x0},
-            in_kspace_keys={"model_input", "target"},
-            extra={
-                "model_input_key": "model_input",
-                "provenance": dict(self._resolved_kspace_diffusion),
-                "note": (
-                    "The network sees k_t = sqrt(abar_t) k_0/s + sqrt(1 - abar_t) eps, formed "
-                    "inside this step, with s = max |ifft2c(y)|; 'first_steps/input_prepared' "
-                    "is the loader's measurement, not the model input."
-                ),
-            },
-        )
-        eps_hat = self._call_generator(gen, x_t, t)
-        loss = F.mse_loss(eps_hat, eps)
-        return {"loss_total": loss, "loss_eps_kspace": loss.detach()}
+        return complex_kspace_losses(self, input_batch, target_batch, epoch, **kwargs)
 
     @torch.no_grad()
     def sample_with_dc(self, gen: Any, y: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
@@ -220,8 +184,17 @@ class ComplexKspaceDiffusionStrategy(DiffusionTrainingStrategy):
         kwargs: dict,
         *,
         start_timestep: int | None = None,
+        with_second_repetition: bool = False,
+        accel: float | None = None,
     ) -> torch.Tensor:
         """Sample from noise under hard DC on the loader's measurement and mask."""
+        # The parent's call contract; neither the second-repetition gain nor the Stage A draw exists here.
+        if with_second_repetition and gain_declared(self.validation_metrics_computer):
+            raise NotImplementedError(
+                "complex k-space diffusion validation cannot score ring_input_noise_gain_*: "
+                "it has no cold branch to rerun on heldout_a"
+            )
+        del accel
         del target_batch, timestep, kwargs, start_timestep
         # The parent's per-batch scoring state; the zero-filled baseline is this measurement.
         self._zf_measurement = self._rung_mask = None

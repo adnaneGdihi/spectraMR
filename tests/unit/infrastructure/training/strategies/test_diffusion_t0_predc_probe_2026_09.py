@@ -13,6 +13,7 @@ TensorBoard renders and a second report-recorder row per batch.
 from __future__ import annotations
 
 import ast
+import contextlib
 import inspect
 import textwrap
 from types import SimpleNamespace
@@ -22,6 +23,8 @@ import torch
 from spectramr.infrastructure.training.strategies.diffusion import (
     DiffusionTrainingStrategy,
 )
+
+from ._diffusion_source import metrics_source, validation_source
 
 
 class _Generator:
@@ -36,9 +39,19 @@ class _Generator:
         return x, torch.full_like(x, 7.0)
 
 
-def _make_self(generator, *, metrics=None, chunk_size=2):
-    """A stub `self` carrying only what `_t0_pre_dc_probe_metrics` reaches for."""
+def _make_self(generator, *, metrics=None, chunk_size=2, t0_mask=None):
+    """A stub `self` carrying only what `_t0_pre_dc_probe_metrics` reaches for.
+
+    ``t0_mask`` is what the forward process realises at t=0; ``None`` is the
+    ``base_acceleration == 1`` case, an all-ones mask.
+    """
     recorded = {"score_calls": []}
+
+    def generate_and_process_mask(*, batch_size, timesteps, target_shape, **_):
+        recorded["mask_timesteps"] = timesteps
+        if t0_mask is not None:
+            return t0_mask.expand(target_shape).clone()
+        return torch.ones(target_shape)
 
     def _build_generator_kwargs(**kw):
         recorded["build_kwargs"] = kw
@@ -56,7 +69,14 @@ def _make_self(generator, *, metrics=None, chunk_size=2):
         # The probe stashes the acquired-line plane beside the mask (#2792) and drops the
         # measurement-aware metrics its all-ones mask leaves undefined.
         _acquired_plane_of=lambda kspace: None,
+        generate_and_process_mask=generate_and_process_mask,
+        _apply_masking_and_verify=lambda x, mask, *, verify: x * mask,
+        device=torch.device("cpu"),
         _t0_probe_dropped_metrics=DiffusionTrainingStrategy._t0_probe_dropped_metrics,
+        _process_degrades_off_grid=lambda: False,
+        validation_metrics_computer=SimpleNamespace(
+            skip_in_subsets=lambda names: contextlib.nullcontext()
+        ),
         # The probe chunks its forward on the same knob as the cascade rungs,
         # so the stub has to carry it; `validation: None` is a legal arm and
         # reaches this method too, which the sibling test below pins.
@@ -64,14 +84,17 @@ def _make_self(generator, *, metrics=None, chunk_size=2):
             validation=SimpleNamespace(loader=SimpleNamespace(chunk_size=chunk_size))
         ),
     )
+    obj._cold_rung_input_and_mask = lambda *a, **k: (
+        DiffusionTrainingStrategy._cold_rung_input_and_mask(obj, *a, **k)
+    )
     return obj, recorded
 
 
-def _run(obj, *, batch=1):
+def _run(obj, *, batch=1, fill=0.0):
     return DiffusionTrainingStrategy._t0_pre_dc_probe_metrics(
         obj,
         target_batch=torch.zeros(batch, 2, 4, 4),
-        input_batch=torch.zeros(batch, 2, 4, 4),
+        input_batch=torch.full((batch, 2, 4, 4), fill),
         batch_data={},
         scale_factor=torch.ones(1),
         batch_idx=0,
@@ -115,13 +138,32 @@ def test_probe_suppresses_reports_so_it_cannot_overwrite_cascade_renders():
     assert rec["score_calls"][0]["kwargs"]["emit_reports"] is False
 
 
-def test_probe_passes_an_all_ones_mask_because_t0_reveals_everything():
+def test_probe_mask_is_all_ones_when_the_schedule_starts_at_r1():
     gen = _Generator()
     obj, rec = _make_self(gen)
     _run(obj)
     mask = rec["build_kwargs"]["mask"]
     assert torch.equal(mask, torch.ones_like(mask))
-    assert mask.shape[1] == 1
+    assert torch.equal(rec["mask_timesteps"], torch.zeros(1, dtype=torch.long))
+
+
+def test_probe_uses_the_t0_mask_of_the_schedule_when_base_acceleration_exceeds_one():
+    """A step schedule with R(0)=2 trains t=0 on a masked input; the probe must match."""
+    t0_mask = torch.tensor([1.0, 0.0, 1.0, 0.0]).view(1, 1, 1, 4)
+    seen = {}
+
+    class _Recording(_Generator):
+        def __call__(self, x, timesteps=None, **kwargs):
+            seen["x"] = x
+            return super().__call__(x, timesteps, **kwargs)
+
+    obj, rec = _make_self(_Recording(), t0_mask=t0_mask)
+    _run(obj, fill=3.0)
+    expected = torch.full((1, 2, 4, 4), 3.0) * t0_mask
+    assert torch.equal(rec["build_kwargs"]["mask"], t0_mask.expand(1, 2, 4, 4))
+    assert torch.equal(seen["x"], expected)
+    assert torch.equal(rec["build_kwargs"]["input_batch"], expected)
+    assert torch.equal(rec["score_calls"][0]["kwargs"]["input_batch"], expected)
 
 
 def test_probe_scores_against_its_own_mask_not_the_cleared_rung_stash():
@@ -263,7 +305,7 @@ def probe_call_site_count(source: str, *, name: str = "_t0_pre_dc_probe_metrics"
 
 def test_validation_step_wires_the_probe_on_every_return_path():
     """Both returns must carry it, or the readout depends on `config.undersampling`."""
-    n = probe_call_site_count(inspect.getsource(DiffusionTrainingStrategy.validation_step))
+    n = probe_call_site_count(validation_source())
     assert n == 2, f"expected the probe on both return paths, found {n}"
 
 
@@ -275,7 +317,7 @@ def test_the_image_logger_call_is_guarded_by_emit_reports():
     than merely being accepted and ignored.
     """
     total, guarded = image_logger_call_counts(
-        inspect.getsource(DiffusionTrainingStrategy._compute_validation_metrics)
+        metrics_source()
     )
     assert guarded, (
         "_log_validation_images_to_tensorboard is not inside an `if emit_reports` "
@@ -292,7 +334,7 @@ def test_emit_reports_defaults_to_true_so_the_cascade_is_unaffected():
 
 
 # --- the kept acquired-bin error, through the real scoring seam ------------------
-def _real_scoring_host(generator, input_kspace):
+def _real_scoring_host(generator, input_kspace, names=("psnr", "hfen", "acquired_bin_nrmse")):
     """A host whose ``_compute_validation_metrics`` is the production method.
 
     The stubs above replace the scoring seam, so they cannot see what the seam
@@ -303,13 +345,13 @@ def _real_scoring_host(generator, input_kspace):
     from unittest.mock import MagicMock
 
     from spectramr.config.schemas.data import DataProcessingConfigSchema
-    from spectramr.core.metrics.acquired_bin_error import ACQUIRED_NAME
     from spectramr.core.metrics.computer import ValidationMetricsComputer
     from spectramr.core.metrics.types import MetricSpec, ValidationMetricsConfig
     from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import MetricsMixin
 
     host = MagicMock()
     host.config = SimpleNamespace(
+        metrics=None,
         validation=SimpleNamespace(
             loader=SimpleNamespace(chunk_size=1),
             scoring=SimpleNamespace(
@@ -333,8 +375,16 @@ def _real_scoring_host(generator, input_kspace):
         "smaps": host._select_batch_compatible_smaps(input_kspace.shape[0]),
     }
     host._acquired_plane_of = lambda kspace: None
+    host._process_degrades_off_grid = lambda: False  # a Cartesian arm: the mask is the measured support
     host._t0_probe_dropped_metrics = DiffusionTrainingStrategy._t0_probe_dropped_metrics
-    for name in ("_compute_validation_metrics", "_measurement_aware_metrics"):
+    host.generate_and_process_mask = lambda *, target_shape, **_: torch.ones(target_shape)
+    host._apply_masking_and_verify = lambda x, mask, *, verify: x * mask
+    host.device = torch.device("cpu")
+    for name in (
+        "_compute_validation_metrics",
+        "_measurement_aware_metrics",
+        "_cold_rung_input_and_mask",
+    ):
         setattr(host, name, MethodType(getattr(DiffusionTrainingStrategy, name), host))
     for name in ("_metric_transform_views", "_apply_metric_transforms"):
         setattr(host, name, MethodType(getattr(MetricsMixin, name), host))
@@ -357,7 +407,7 @@ def _real_scoring_host(generator, input_kspace):
         "pred_target_scale_ratio": 1.0,
     }
     host._convert_metrics_to_floats = lambda d: d
-    specs = [MetricSpec.from_name(n) for n in ("psnr", "hfen", ACQUIRED_NAME)]
+    specs = [MetricSpec.from_name(n) for n in names]
     host.validation_metrics_computer = ValidationMetricsComputer(
         config=ValidationMetricsConfig(metrics=specs)
     )
@@ -409,3 +459,93 @@ def test_planted_the_seam_without_a_measurement_scores_nan():
         host, target + 0.1, target, target, torch.zeros(1, dtype=torch.long), None, torch.ones(1)
     )
     assert math.isnan(float(metrics.get("val_acquired_bin_nrmse", float("nan"))))
+
+
+_MIXED = (
+    "psnr",
+    "hfen",
+    "acquired_bin_nrmse",
+    "unacquired_bin_nrmse",
+    "null_band_nrmse_inner",
+    "null_band_energy_deficit",
+    "ring_nrmse_mid1",
+    "ring_target_snr_high",
+)
+
+
+def _probe_with_and_without_the_skip(monkeypatch, *, off_grid: bool):
+    """``(metrics, names invoked with a mask context)`` of the probe, skipping and not."""
+    import contextlib
+
+    from spectramr.core.metrics.computer import ValidationMetricsComputer
+
+    gen_ = torch.Generator().manual_seed(0)
+    target = torch.randn(2, 4, 16, 16, generator=gen_)
+    noisy = target + 0.3 * torch.randn(target.shape, generator=gen_)
+    cleaner = target + 0.05 * torch.randn(target.shape, generator=gen_)
+
+    class _Denoiser:
+        exposes_pre_dc = True
+
+        def __init__(self) -> None:
+            self.row = 0
+
+        def __call__(self, x, timesteps=None, *, return_pre_dc=False, **kwargs):
+            start, self.row = self.row, self.row + x.shape[0]
+            return x, cleaner[start : self.row]
+
+    out = []
+    for skip in (True, False):
+        with monkeypatch.context() as scope:
+            if not skip:
+                scope.setattr(
+                    ValidationMetricsComputer,
+                    "skip_in_subsets",
+                    lambda self, names: contextlib.nullcontext(),
+                )
+            scored: list[str] = []
+            real = ValidationMetricsComputer._invoke_metric
+
+            def _spy(self, name, *args, _real=real, _scored=scored, **kwargs):
+                if args[4].get("context") is not None:
+                    _scored.append(name)
+                return _real(self, name, *args, **kwargs)
+
+            scope.setattr(ValidationMetricsComputer, "_invoke_metric", _spy)
+            host = _real_scoring_host(_Denoiser(), noisy, _MIXED)
+            host._process_degrades_off_grid = lambda: off_grid
+            host._configured_validation_metrics = lambda: _MIXED
+            metrics = DiffusionTrainingStrategy._t0_pre_dc_probe_metrics(
+                host, target, noisy, None, torch.ones(1), 0
+            )
+        out.append(({k: float(v) for k, v in metrics.items()}, scored))
+    return out
+
+
+def test_the_probe_computes_only_the_measurement_aware_metric_it_keeps(monkeypatch):
+    """Same columns and values as scoring every name and discarding the dropped ones."""
+    (skipping, scored), (full, all_scored) = _probe_with_and_without_the_skip(
+        monkeypatch, off_grid=False
+    )
+    assert scored == ["acquired_bin_nrmse"] * 2  # the zero-filled baseline, then the model
+    assert len(all_scored) == 2 * (len(_MIXED) - 2)
+    assert list(skipping) == list(full)
+    assert repr(skipping) == repr(full)
+
+
+def test_an_off_grid_arm_still_reports_its_relabelled_columns(monkeypatch):
+    (skipping, _), (full, _) = _probe_with_and_without_the_skip(monkeypatch, off_grid=True)
+    assert any("uncovered_band" in key for key in full)
+    assert repr(skipping) == repr(full)
+
+
+def test_names_with_pooling_sums_are_still_computed():
+    """Their ``_num``/``_den`` columns outlive the drop, so skipping them would lose columns."""
+    from spectramr.core.metrics.heldout_ring_judge import HELDOUT_RING_METRICS
+    from spectramr.infrastructure.training.strategies.diffusion import t0_probe
+
+    obj, _ = _make_self(_Generator())
+    skipped = t0_probe._unscored_names(obj)
+    assert "null_band_nrmse_inner" in skipped
+    assert "acquired_bin_nrmse" not in skipped
+    assert not skipped & set(HELDOUT_RING_METRICS)

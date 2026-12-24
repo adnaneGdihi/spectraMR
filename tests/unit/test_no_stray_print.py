@@ -12,9 +12,9 @@ migrated piecemeal.
 Allowed exemptions (these directories never route through the logger
 by design):
 
-- ``src/cli/`` and ``src/main.py`` — CLI entry points printing user-
+- ``src/spectramr/cli/`` and ``src/spectramr/main.py`` — CLI entry points printing user-
   facing help text / tables / results.
-- ``src/tools/`` — standalone CLI scripts.
+- ``src/spectramr/tools/`` — standalone CLI scripts.
 
 To migrate a site:
 
@@ -28,7 +28,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-SRC = Path(__file__).resolve().parents[2] / "src"
+SRC = Path(__file__).resolve().parents[2] / "src" / "spectramr"
 
 # Subtrees that legitimately use ``print()`` for user-facing output.
 ALLOWED_DIRS: tuple[str, ...] = (
@@ -40,12 +40,9 @@ ALLOWED_FILES: tuple[str, ...] = (
     "main.py",  # CLI top-level entry; prints help/results
 )
 
-# Maximum permitted stray-print count. Today's baseline is 33
-# (down from 78 after the ``src/models/analysis/analyze_gradient_logs.py``
-# migration). The budget is the ceiling — drops are welcome, growths
-# fail the test. When a site is migrated to ``logger.*``, decrement
-# this budget so regressions in the same file fail loudly.
-BUDGET: int = 33
+# Maximum permitted stray-print count: a ceiling. Decrement it when a site
+# moves to ``logger.*`` so a regression fails loudly.
+BUDGET: int = 11
 
 
 _PRINT_RE = re.compile(r"^[ \t]+print\(")

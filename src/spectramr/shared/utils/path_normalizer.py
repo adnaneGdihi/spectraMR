@@ -12,6 +12,29 @@ import os
 from pathlib import Path
 
 
+class DeclaredPath(str):
+    """A resolved absolute path that keeps how it was declared.
+
+    The string is the resolved path every reader opens. ``declared`` is the path as written, after
+    variable and ``~`` expansion: a relative path stays relative. ``base`` names what a relative path
+    resolved against (``"SPECTRAMR_ROOT"``, ``"cwd"``, or ``"given"`` for an explicit ``root_dir``)
+    and is ``None`` for an absolute one. A plan hashes ``declared`` and ``base`` rather than the
+    string, so one config digests alike in every checkout.
+    """
+
+    declared: str
+    base: str | None
+
+    def __new__(cls, resolved: str, declared: str, base: str | None) -> "DeclaredPath":
+        obj = super().__new__(cls, resolved)
+        obj.declared = declared
+        obj.base = base
+        return obj
+
+    def __reduce__(self) -> tuple:
+        return (DeclaredPath, (str(self), self.declared, self.base))
+
+
 class PathNormalizer:
     """Utility class for normalizing and validating filesystem paths."""
 
@@ -79,31 +102,7 @@ class PathNormalizer:
             >>> str(p).startswith("/data/fastmri/datasets")
             True
         """
-        if not path:
-            raise ValueError("Path cannot be empty")
-
-        # Expand environment variables and user home (~)
-        expanded_path = os.path.expandvars(os.path.expanduser(path))
-
-        # Auto-remap a legacy cluster absolute prefix to local paths if running
-        # locally. Override via SPECTRAMR_LEGACY_CLUSTER_PREFIX (e.g. set to
-        # "/scratch/me/spectramr/" for your own cluster). Empty string disables.
-        cluster_prefix = os.environ.get("SPECTRAMR_LEGACY_CLUSTER_PREFIX", "")
-        if cluster_prefix and expanded_path.startswith(cluster_prefix):
-            rel_part = expanded_path[len(cluster_prefix) :]
-            if root_dir is None:
-                root_dir = PathNormalizer.get_project_root()
-            path_obj = (root_dir / rel_part).resolve()
-        else:
-            path_obj = Path(expanded_path)
-            # If not absolute, resolve relative to root_dir
-            if not path_obj.is_absolute():
-                if root_dir is None:
-                    root_dir = PathNormalizer.get_project_root()
-                path_obj = (root_dir / path_obj).resolve()
-            else:
-                # Still resolve to clean up any ./ or ../ components
-                path_obj = path_obj.resolve()
+        path_obj = Path(PathNormalizer.normalize_declared(path, root_dir=root_dir))
 
         # Validate existence if required
         if must_exist and not path_obj.exists():
@@ -112,6 +111,46 @@ class PathNormalizer:
             )
 
         return path_obj
+
+    @staticmethod
+    def base_name() -> str:
+        """The token naming what :meth:`get_project_root` resolves against, never its path."""
+        return "SPECTRAMR_ROOT" if os.environ.get("SPECTRAMR_ROOT") else "cwd"
+
+    @staticmethod
+    def normalize_declared(path: str, root_dir: Path | None = None) -> DeclaredPath:
+        """``path`` resolved as :meth:`normalize_and_validate` does, keeping its declaration.
+
+        Raises:
+            ValueError: ``path`` is empty.
+        """
+        if not path:
+            raise ValueError("Path cannot be empty")
+
+        expanded_path = os.path.expandvars(os.path.expanduser(path))
+
+        # A legacy cluster absolute prefix (SPECTRAMR_LEGACY_CLUSTER_PREFIX; empty disables) is
+        # remapped to the project root, so the remainder is declared relative.
+        cluster_prefix = os.environ.get("SPECTRAMR_LEGACY_CLUSTER_PREFIX", "")
+        if cluster_prefix and expanded_path.startswith(cluster_prefix):
+            expanded_path = expanded_path[len(cluster_prefix) :]
+
+        path_obj = Path(expanded_path)
+        if path_obj.is_absolute():
+            resolved = path_obj.resolve()
+            return DeclaredPath(str(resolved), resolved.as_posix(), None)
+        base = "given" if root_dir is not None else PathNormalizer.base_name()
+        if root_dir is None:
+            root_dir = PathNormalizer.get_project_root()
+        return DeclaredPath(str((root_dir / path_obj).resolve()), path_obj.as_posix(), base)
+
+    @staticmethod
+    def declared_form(value: str) -> tuple[str, str | None]:
+        """``(declared path, base token)`` of a path field: a :class:`DeclaredPath` keeps its own;
+        any other string is opened as written, so a relative one resolves against the cwd."""
+        if isinstance(value, DeclaredPath):
+            return value.declared, value.base
+        return value, (None if os.path.isabs(value) else "cwd")
 
     @staticmethod
     def normalize_and_validate_directory(

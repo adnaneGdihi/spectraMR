@@ -14,9 +14,9 @@ for real needs a full training loop over 10K iterations.
 
 from __future__ import annotations
 
-import inspect
-
 import pytest
+
+from ._diffusion_source import method_source
 
 pytest.importorskip("torch")
 
@@ -26,7 +26,7 @@ from spectramr.infrastructure.training.strategies.diffusion import (
 
 
 def _kan_block() -> str:
-    src = inspect.getsource(DiffusionTrainingStrategy._compute_losses_impl)
+    src = method_source(DiffusionTrainingStrategy._compute_losses_impl)
     assert "KAN grid extension" in src, "the warm-up block moved; update this test"
     return src.split("KAN grid extension", 1)[1][:1600]
 

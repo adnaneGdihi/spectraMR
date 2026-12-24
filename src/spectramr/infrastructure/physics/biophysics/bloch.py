@@ -11,7 +11,6 @@ class BlochSimulator(nn.Module):
     """
 
     def __init__(self):
-        """__init__."""
         super().__init__()
 
     def forward(
@@ -38,23 +37,7 @@ class BlochSimulator(nn.Module):
                 - alpha_rad: Flip angle (radians)
 
         Returns:
-            Signal intensity [B, ...].
-
-        forward method for BlochSimulator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            m0 (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t1 (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t2 (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            sequence (str): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Signal intensity [B, ...]."""
         if m0.dim() == 5:
             return self.simulate_3d(m0, t1, t2, sequence, **kwargs)
 

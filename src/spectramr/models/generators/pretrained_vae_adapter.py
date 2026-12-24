@@ -40,6 +40,8 @@ import math
 import torch
 import torch.nn as nn
 
+from spectramr.models.initialization import mark_init_protected
+
 DEFAULT_SD_VAE_ID = "stabilityai/sd-vae-ft-mse"
 
 __all__ = [
@@ -145,7 +147,7 @@ class PretrainedSDVAEAdapter(nn.Module):
 
         if vae is None:
             vae = _load_diffusers_vae(pretrained_id)
-        self.vae: nn.Module = vae
+        self.vae: nn.Module = mark_init_protected(vae, "pretrained weights")
 
         config = getattr(vae, "config", None)
         vae_latent = int(getattr(config, "latent_channels", latent_channels))

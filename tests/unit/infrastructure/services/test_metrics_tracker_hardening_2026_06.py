@@ -28,7 +28,7 @@ def test_direction_helper_matches_ssot():
 
 
 def test_get_best_metrics_uses_ssot_direction(tmp_path):
-    tracker = MetricsTracker(output_dir=str(tmp_path))
+    tracker = MetricsTracker(output_dir=str(tmp_path), device="cpu")
     tracker.training_history = [
         {"nmse": 0.5}, {"nmse": 0.1}, {"nmse": 0.9},
         {"psnr": 25.0}, {"psnr": 30.0},

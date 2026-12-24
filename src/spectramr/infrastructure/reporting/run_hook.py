@@ -3,7 +3,7 @@
 This lived inside ``pipelines/train.py`` and was reachable only from training,
 which is why ``report`` could not follow ``infer``/``predict``: the hook was in
 the wrong building, not missing. Nothing in it is training-specific -- it reads
-``config.reporting`` and ``config.run.seed`` duck-typed and hands a run directory
+``config.reporting`` duck-typed and the installed plan's master seed and hands a run directory
 to ``generate_report``, which is itself entirely artifact-driven.
 
 It is moved here rather than imported across pipelines because
@@ -24,6 +24,8 @@ import json
 import os
 from pathlib import Path
 from typing import Any
+
+from spectramr.core.seeding import active_plan
 
 #: Tables a run gets when its YAML declares no ``reporting:`` block. The floor:
 #: no figures, no HTML, no optional deps — the CSV/MD/TeX summary of what the run
@@ -142,7 +144,7 @@ def maybe_run_reporting(config: Any, *, run_dir: Path, logger_: Any) -> None:
             metrics=getattr(reporting, "metrics", None),
             cohort=getattr(reporting, "cohort", None),
             hyperparameters=getattr(reporting, "hyperparameters", None),
-            seed=config.run.seed,  # `run.seed` since phase 4b; the flat read stamped None
+            seed=None if (plan := active_plan()) is None else plan.master,
             extra_runs=getattr(reporting, "extra_runs", None),
             out_subdir=getattr(reporting, "out_subdir", "report"),
             emit_manifest=getattr(reporting, "emit_manifest", True),

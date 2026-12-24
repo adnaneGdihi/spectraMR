@@ -21,13 +21,7 @@ import math
 import torch
 import torch.nn as nn
 
-try:
-    import torchkbnufft as tkbn
-
-    HAS_NUFFT = True
-except ImportError:
-    HAS_NUFFT = False
-    tkbn = None
+from spectramr.infrastructure.physics.nufft import dispatch as nufft_dispatch
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +36,10 @@ class KinematicForwardOperator(nn.Module):
     - Translation → linear phase ramp in k-space (Fourier Shift Theorem)
     - Rotation → inverse rotation of sampling coordinates
 
+    Output row ``i`` is phase-encode line ``i`` and carries motion state ``i``; the readout runs
+    along the columns. The samples lie on ``fft2c``'s grid at its ortho scale, so zero motion
+    returns ``fft2c(image)``.
+
     Args:
         im_size: Image dimensions (H, W).
         num_readout_lines: Number of k-space readout lines (phase encodes).
@@ -55,34 +53,34 @@ class KinematicForwardOperator(nn.Module):
     Mathematical Formulation:
     .. math::
 
-        \\mathcal{O}_{Kinematic}(x, \theta) = \\mathcal{F}(R_\theta x \\odot S) \\odot M"""
+        \\mathcal{O}_{Kinematic}(x, \\theta)_i
+            = [\\mathcal{F}\\, R_{d\\theta_i} T_{(dx_i, dy_i)} (x \\odot S)]_i
+
+    for line :math:`i`: the shift acts before the rotation, and the coil maps move with the object.
+    """
 
     def __init__(
         self,
         im_size: tuple[int, int] = (256, 256),
         num_readout_lines: int | None = None,
+        nufft_backend: str = nufft_dispatch.DEFAULT,
     ) -> None:
         """Initialize KinematicForwardOperator.
 
         Args:
             im_size: Image dimensions (H, W).
             num_readout_lines: Number of phase encode lines.
+            nufft_backend: a ``data.nufft_backend`` name.
         """
         super().__init__()
-
-        if not HAS_NUFFT:
-            raise ImportError(
-                "torchkbnufft is required for KinematicForwardOperator. "
-                "Install with: pip install torchkbnufft"
-            )
+        nufft_dispatch.check(nufft_backend)
+        self.nufft_backend = nufft_backend
+        self._register_load_state_dict_pre_hook(nufft_dispatch.drop_retired_tables("nufft"))
 
         self.im_size = im_size
         self.num_readout_lines = num_readout_lines or im_size[0]
 
-        # NUFFT forward operator for off-grid sampling
-        self.nufft = tkbn.KbNufft(im_size=im_size)
-
-        # Pre-compute base Cartesian k-space trajectory [-π, π]
+        # Pre-compute base Cartesian k-space trajectory [-π, π)
         # Shape: (2, num_readout_lines * num_freq_encodes)
         base_traj = self._build_cartesian_trajectory()
         self.register_buffer("base_traj", base_traj)
@@ -95,7 +93,7 @@ class KinematicForwardOperator(nn.Module):
         )
 
     def _build_cartesian_trajectory(self) -> torch.Tensor:
-        """Build base Cartesian sampling trajectory in [-π, π].
+        """Build the Cartesian trajectory of ``fft2c``'s frequencies in [-π, π).
 
         Returns:
             Trajectory tensor of shape (2, N) where N = H * W.
@@ -103,9 +101,9 @@ class KinematicForwardOperator(nn.Module):
         """
         H, W = self.im_size
         # kx: readout direction (along columns) — fully sampled per line
-        kx = torch.linspace(-math.pi, math.pi, W)
+        kx = 2 * math.pi / W * (torch.arange(W) - W // 2)
         # ky: phase encode direction (along rows) — one value per line
-        ky = torch.linspace(-math.pi, math.pi, H)
+        ky = 2 * math.pi / H * (torch.arange(H) - H // 2)
 
         # Create grid: each (kx_j, ky_i) pair
         grid_kx, grid_ky = torch.meshgrid(kx, ky, indexing="xy")
@@ -124,28 +122,13 @@ class KinematicForwardOperator(nn.Module):
         Args:
             image: Clean complex image [B, C, H, W] (complex64).
             theta_motion: Per-readout motion parameters [B, 3, N_lines].
-                Channel 0: dx (x-translation in pixels)
-                Channel 1: dy (y-translation in pixels)
-                Channel 2: dtheta (rotation in radians)
+                Channel 0: dx (x-translation in pixels, towards higher columns)
+                Channel 1: dy (y-translation in pixels, towards higher rows)
+                Channel 2: dtheta (rotation in radians, from +x towards +y)
             smaps: Optional coil sensitivity maps [B, N_coils, H, W] (complex64).
 
         Returns:
-            Corrupted k-space [B, C, H, W] or [B, N_coils, H, W] (complex64).
-
-        forward method for KinematicForwardOperator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            image (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            theta_motion (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            smaps (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Corrupted k-space [B, C, H, W] or [B, N_coils, H, W] (complex64), at ``fft2c``'s scale."""
         B = image.shape[0]
         H, W = self.im_size
         device = image.device
@@ -176,8 +159,8 @@ class KinematicForwardOperator(nn.Module):
         rotated_kx = cos_t * kx - sin_t * ky  # [B, H*W]
         rotated_ky = sin_t * kx + cos_t * ky  # [B, H*W]
 
-        # Stack into trajectory format: [B, 2, H*W]
-        rotated_traj = torch.stack([rotated_kx, rotated_ky], dim=1)
+        # The NUFFT reads row 0 on image rows (y) and row 1 on columns (x): [B, 2, H*W]
+        rotated_traj = torch.stack([rotated_ky, rotated_kx], dim=1)
 
         # 2. Multi-coil NUFFT forward (handles off-grid rotated coordinates)
         if smaps is not None:
@@ -186,11 +169,16 @@ class KinematicForwardOperator(nn.Module):
         else:
             image_multicoil = image
 
-        # Forward NUFFT: image → k-space at rotated coordinates
-        sampled_kspace = self.nufft(image_multicoil, rotated_traj)  # [B, C, H*W]
+        # The image lives on integer pixels, so its spectrum is 2π-periodic: rotated corners past π
+        # wrap exactly. The owner refuses unwrapped angles (they usually mean a unit error).
+        nufft_traj = torch.remainder(rotated_traj + math.pi, 2 * math.pi) - math.pi
+        # The NUFFT passes no gradient to the trajectory; detaching keeps that explicit.
+        sampled_kspace = nufft_dispatch.forward(
+            self.nufft_backend, image_multicoil, nufft_traj.detach(), norm="ortho"
+        )
 
         # 3. Fourier Shift Theorem: translation → linear phase shift.
-        # The trajectory is in torchkbnufft's radian convention (ω ∈ [-π, π]),
+        # The trajectory is in the NUFFT's radian convention (ω ∈ [-π, π]),
         # so a shift of d pixels multiplies k-space by exp(-i·ω·d) — no extra
         # 2π/N factor. The previous exp(-i·2π·ω·d/W) carried a spurious 2π/W
         # scale and under-scaled every translation by ~W/(2π) (verified: a 6-px

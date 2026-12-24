@@ -1,6 +1,6 @@
 """Unit tests for src/pipelines/parallel.py — DP/DDP wrapping utilities."""
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -115,7 +115,12 @@ class TestModuleSurfaceAfterTheMove:
     def test_unwrap_model_and_is_rank_zero_survive(self) -> None:
         import spectramr.pipelines.parallel as parallel_mod
 
-        assert set(parallel_mod.__all__) == {"is_rank_zero", "unwrap_model"}
+        assert set(parallel_mod.__all__) == {
+            "is_rank_zero",
+            "resolve_data_rank",
+            "resolve_global_rank",
+            "unwrap_model",
+        }
 
     def test_unwrap_model_is_the_core_ssot_not_a_second_copy(self) -> None:
         from spectramr.core.module_utils import unwrap_model as canonical

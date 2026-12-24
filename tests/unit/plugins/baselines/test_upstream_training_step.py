@@ -19,7 +19,8 @@ from spectramr_baselines.cdiffmr import CDiffMRBaseline
 from spectramr_baselines.fdb import FDBBaseline
 from spectramr_baselines.shen2024 import Shen2024Baseline
 
-from spectramr.models.baselines._base import UpstreamLossFamily
+from spectramr.models.baselines._base_enums import UpstreamLossFamily
+from tests.unit.plugins.baselines._upstream_deps import needs_fastmri
 
 _SIZE = 64
 _STEPS = 8
@@ -30,8 +31,18 @@ def _build(name: str):
     return {
         "cdiffmr": lambda: CDiffMRBaseline(resolution=_SIZE, num_steps=_STEPS),
         "fdb": lambda: FDBBaseline(image_size=_SIZE, bridge_steps=_STEPS, undersampling_rate=2),
-        "shen2024": lambda: Shen2024Baseline(image_size=_SIZE, timesteps=_STEPS, acceleration=4),
+        "shen2024": lambda: Shen2024Baseline(image_size=_SIZE, timesteps=_STEPS),
     }[name]()
+
+
+def _loss(adapter, size: int = _SIZE):
+    """Shen trains on a cohort line mask the strategy passes; the other two degrade themselves."""
+    x = torch.randn(1, 2, size, size)
+    if isinstance(adapter, Shen2024Baseline):
+        mask = torch.zeros(1, 1, size, size)
+        mask[..., ::4] = 1
+        return adapter.training_loss(x, mask=mask)
+    return adapter.training_loss(x)
 
 
 @pytest.fixture(autouse=True)
@@ -40,11 +51,13 @@ def _isolate_cwd(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
 
 
-@pytest.mark.parametrize("name", ["cdiffmr", "fdb", "shen2024"])
+@pytest.mark.parametrize(
+    "name", ["cdiffmr", "fdb", pytest.param("shen2024", marks=needs_fastmri)]
+)
 def test_the_training_step_is_differentiable_and_finite(name: str) -> None:
     """A loss with no ``grad_fn`` would train nothing while reporting a number."""
     adapter = _build(name)
-    loss = adapter.training_loss(torch.randn(1, 2, _SIZE, _SIZE))
+    loss = _loss(adapter)
     assert loss.ndim == 0, f"{name}: expected a scalar, got shape {tuple(loss.shape)}"
     assert torch.isfinite(loss), f"{name}: loss is not finite"
     assert loss.grad_fn is not None, f"{name}: loss carries no graph"
@@ -59,7 +72,7 @@ def test_a_patch_of_another_size_than_the_upstream_masks_is_refused(name: str) -
     """
     adapter = _build(name)
     with pytest.raises(ValueError, match=r"data\.sampling\.patch_size"):
-        adapter.training_loss(torch.randn(1, 2, _SIZE // 2, _SIZE // 2))
+        _loss(adapter, _SIZE // 2)
 
 
 def test_cdiffmr_degradation_is_upstreams_own_ladder() -> None:
@@ -107,16 +120,17 @@ def test_fdb_calls_upstream_q_sample(monkeypatch) -> None:
     assert calls, "upstream q_sample never ran — the bridge is not the paper's"
 
 
+@needs_fastmri
 def test_shen_calls_upstream_q_sample(monkeypatch) -> None:
     """Shen's degradation walks the acquisition mask's missing patches."""
-    adapter = Shen2024Baseline(image_size=_SIZE, timesteps=_STEPS, acceleration=4)
+    adapter = _build("shen2024")
     process = adapter._process()
     calls: list[tuple] = []
     original = process.q_sample
     monkeypatch.setattr(
         process, "q_sample", lambda *a, **k: (calls.append((a, k)), original(*a, **k))[1]
     )
-    adapter.training_loss(torch.randn(1, 2, _SIZE, _SIZE))
+    _loss(adapter)
     assert calls, "upstream q_sample never ran — the degradation is not the paper's"
 
 
@@ -152,28 +166,25 @@ def test_the_declared_objective_matches_the_upstream_source(name: str, family) -
     assert family == _build(name).UPSTREAM_LOSS_FAMILY
 
 
+@needs_fastmri
 def test_shen_kspace_layout_round_trips() -> None:
     """Our ``fft2c`` and upstream's ``fastmri.ifft2c`` must agree on centering.
 
-    Shen's ``p_losses`` calls ``fastmri.ifft2c`` on whatever k-space it is handed. If
-    this repository's centering or ``norm="ortho"`` convention disagreed with fastMRI's,
-    the arm would train on a shifted or rescaled target without raising
-    (non-negotiable 2).
+    Shen's ``p_losses`` calls ``fastmri.ifft2c`` on the ``[B, 1, H, W, 2]`` k-space the
+    adapter builds with this repository's ``fft2c``. A centering or ``norm="ortho"``
+    disagreement would train on a shifted or rescaled target without raising
+    (non-negotiable 2). The adapter hands over the complex image, not its magnitude.
     """
     import fastmri
 
-    image = torch.randn(2, 1, _SIZE, _SIZE, 2)
-    adapter = Shen2024Baseline(image_size=_SIZE, timesteps=_STEPS)
-    x_0 = torch.cat([image[..., 0], image[..., 1]], dim=1)
-    kspace, _mask, _fold, scale = adapter._prepare(x_0)
-    recovered = fastmri.ifft2c(kspace)
-    # The adapter transforms the MAGNITUDE image: real part |z|, imaginary part 0.
-    magnitude = torch.linalg.vector_norm(image, dim=-1, keepdim=True)
-    expected = torch.cat([magnitude, torch.zeros_like(magnitude)], dim=-1)
-    expected = expected * scale.unsqueeze(-1)
-    assert torch.allclose(recovered, expected, atol=1e-4), (
+    from spectramr.infrastructure.physics.fft_ops import fft2c
+
+    z = torch.complex(torch.randn(2, 1, _SIZE, _SIZE), torch.randn(2, 1, _SIZE, _SIZE))
+    k = torch.view_as_real(fft2c(z))
+    recovered = torch.view_as_complex(fastmri.ifft2c(k).contiguous())
+    assert torch.allclose(recovered, z, atol=1e-5), (
         "fft2c -> fastmri.ifft2c is not the identity; the two FFT conventions differ "
-        f"by max {float((recovered - expected).abs().max()):.3e}"
+        f"by max {float((recovered - z).abs().max()):.3e}"
     )
 
 

@@ -8,6 +8,7 @@ it to ``self.env.generator`` and the framework loss plumbing.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
@@ -23,6 +24,7 @@ def compute_cross_field_losses(
     batch: dict[str, Any],
     lambda_latent_cycle: float = 0.1,
     contrast_conditioning: bool = True,
+    l1_weight: float = 1.0,
 ) -> dict[str, torch.Tensor]:
     """Reconstruction (L1) + optional latent-cycle identifiability loss.
 
@@ -52,7 +54,7 @@ def compute_cross_field_losses(
         loss_cycle = torch.mean(torch.abs(q_re - q))
     else:
         loss_cycle = x_hat.new_zeros(())
-    total = loss_recon + lambda_latent_cycle * loss_cycle
+    total = l1_weight * loss_recon + lambda_latent_cycle * loss_cycle
     return {
         "loss_total": total,
         "loss_recon": loss_recon,
@@ -69,6 +71,12 @@ def compute_cross_field_losses(
 class CrossFieldTranslationStrategy(ReconstructionTrainingStrategy):
     """Train AnatomyFieldRenderer for cross-field translation (B-3.8 / B-1.9)."""
 
+    reads_raw_batch_target = True
+
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities, paradigm="cross_field_translation", workflows=None
+    )
+
     #: Loss ownership (mrixfields review 2026-09-03): folds the builder's other declared entries (calls the fold or the parent path).
     inline_losses: ClassVar[frozenset[str] | None] = frozenset({"l1", "latent_cycle"})
     folds_image_losses: ClassVar[bool | None] = True
@@ -76,13 +84,20 @@ class CrossFieldTranslationStrategy(ReconstructionTrainingStrategy):
     def _setup_strategy_specific_components(self) -> None:
         # cross_field_translation reuses reconstruction plumbing; verify the mode
         # explicitly (the parent only accepts reconstruction-family modes).
-        self._verify_strategy_config(expected_modes=("cross_field_translation", "reconstruction"))
+        self._verify_strategy_config()
         if getattr(self, "logging_service", None):
             self._log_config_features(self.logging_service)
         cfg = getattr(self.config.training, "cross_field", None)
-        self._lambda_cycle = (
-            float(getattr(cfg, "lambda_latent_cycle", 0.1)) if cfg is not None else 0.1
-        )
+        if cfg is None:
+            raise ValueError(
+                "cross_field_translation needs a training.cross_field block that declares "
+                "lambda_latent_cycle (0 disables the latent-cycle term); it has no default."
+            )
+        if self._weight_table.get("l1") is None:
+            raise ValueError(
+                "cross_field_translation needs losses.image_losses to declare {name: l1, weight: ...}."
+            )
+        self._lambda_cycle = float(cfg.lambda_latent_cycle)
         # contrast_conditioning knob (#15): gate the FiLM contrast id end-to-end so
         # the toggle is real (was advertised-but-unread). Stamped below for provenance.
         self._contrast_conditioning = (
@@ -108,12 +123,13 @@ class CrossFieldTranslationStrategy(ReconstructionTrainingStrategy):
                 "CrossFieldTranslationStrategy requires a mapping batch (dict/TrainingBatch) from the "
                 f"mrixfields dataset; got {type(batch)!r}."
             )
-        lam = getattr(self, "_lambda_cycle", 0.1)
+        lam = self._lambda_cycle
         out = compute_cross_field_losses(
             self.env.generator,
             batch,
             lambda_latent_cycle=lam,
             contrast_conditioning=getattr(self, "_contrast_conditioning", True),
+            l1_weight=self._live_loss_weight("l1"),
         )
         # Loss-SSOT seam: fold declarative image losses (hfen/ms_ssim) onto the inline
         # objective; the inline l1 is skipped by the seam (no double-count). Shared arm:

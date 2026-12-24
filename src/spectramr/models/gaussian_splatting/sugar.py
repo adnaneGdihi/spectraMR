@@ -18,12 +18,6 @@ class SuGaRRegularizer(nn.Module):
     """Aligns 3D Gaussian Splats with an SDF surface."""
 
     def __init__(self, lambda_sdf: float = 1.0, lambda_normal: float = 0.1):
-        """__init__.
-
-        Args:
-            lambda_sdf (float): Description.
-            lambda_normal (float): Description.
-        """
         super().__init__()
         self.lambda_sdf = lambda_sdf
         self.lambda_normal = lambda_normal
@@ -41,22 +35,7 @@ class SuGaRRegularizer(nn.Module):
            sdf_function: A function f(x) -> dist that returns signed distance.
 
         Returns:
-            loss: Scalar regularization loss.
-
-        forward method for SuGaRRegularizer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            means (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            scales (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            sdf_function (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Float[Tensor, '']: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            loss: Scalar regularization loss."""
 
         # 1. Surface Alignment Loss
         # Hypothesis: Gaussian centers should lie on the surface (SDF=0)
@@ -83,13 +62,6 @@ class SuGaRSDF(nn.Module):
     """A learnable SDF implicit function (MLP)."""
 
     def __init__(self, in_features=3, hidden_features=64, num_layers=4):
-        """__init__.
-
-        Args:
-            in_features (Any): Description.
-            hidden_features (Any): Description.
-            num_layers (Any): Description.
-        """
         super().__init__()
         layers = []
         layers.append(nn.Linear(in_features, hidden_features))
@@ -101,23 +73,4 @@ class SuGaRSDF(nn.Module):
         self.net = nn.Sequential(*layers)
 
     def forward(self, coords: Float[Tensor, "B N 3"]) -> Float[Tensor, "B N 1"]:
-        """forward.
-
-        Args:
-            coords (Float[Tensor, 'B N 3']): Description.
-        Returns:
-            Float[Tensor, 'B N 1']: Description.
-
-        forward method for SuGaRSDF.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            coords (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Float[Tensor, 'B N 1']: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.net(coords)

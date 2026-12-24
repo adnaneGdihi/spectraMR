@@ -1,8 +1,8 @@
 """Tests for ``GenerativeTrainingStrategy`` (Phase-3 maximum-likelihood loop).
 
 The strategy is model-agnostic: it computes a likelihood in priority order
-(``log_prob`` -> ``training_loss`` -> ``(z, log_det)`` -> reconstruction
-fallback). We exercise each path by calling ``_compute_losses_impl`` directly
+(``log_prob`` -> ``training_loss`` -> ``(z, log_det)``) and refuses a model
+with none of them. We exercise each path by calling ``_compute_losses_impl`` directly
 with a fake model, bypassing the heavy ``BaseTrainingStrategy.__init__`` via
 ``__new__`` (the method only touches ``kwargs['model']`` here).
 """
@@ -72,13 +72,11 @@ def test_flow_z_logdet_path() -> None:
     assert torch.isclose(out["g_total_loss"], torch.tensor(expected), atol=1e-4)
 
 
-def test_reconstruction_fallback_path() -> None:
+def test_a_model_with_no_likelihood_is_refused() -> None:
     s = _strategy()
     x = torch.randn(2, 1, 4, 4)
-    out = s._compute_losses_impl(x, x, epoch=0, model=_PlainModel())
-    # pred == x -> MSE 0
-    assert torch.isclose(out["g_total_loss"], torch.tensor(0.0), atol=1e-6)
-    assert "loss_recon" in out
+    with pytest.raises(TypeError, match="trains a likelihood"):
+        s._compute_losses_impl(x, x, epoch=0, model=_PlainModel())
 
 
 def test_explicit_model_does_not_touch_env() -> None:
@@ -92,7 +90,7 @@ def test_explicit_model_does_not_touch_env() -> None:
     s = _strategy()
     assert not hasattr(s, "env")  # bare __new__ — no environment attached
     out = s._compute_losses_impl(
-        torch.randn(2, 1, 4, 4), torch.randn(2, 1, 4, 4), epoch=0, model=_PlainModel()
+        torch.randn(2, 1, 4, 4), torch.randn(2, 1, 4, 4), epoch=0, model=_LogProbModel()
     )
     assert "g_total_loss" in out
 
@@ -212,3 +210,21 @@ def test_validation_rejects_pixel_metrics() -> None:
     x = torch.randn(2, 1, 4, 4)
     with pytest.raises(ValueError, match="psnr"):
         s.validation_step(x, x)
+
+
+def test_an_empty_loss_stack_is_the_declared_design() -> None:
+    # The likelihood is computed inline, so LossBuilder.validate() must not refuse an
+    # arm whose loss lists are empty (experiment_87_latent_flow_matching).
+    from spectramr.infrastructure.training.strategies.generative import GenerativeTrainingStrategy
+    from spectramr.infrastructure.training.strategies.loss_folding import declares_inline_objective
+
+    assert declares_inline_objective(GenerativeTrainingStrategy)
+
+
+def test_validation_scores_the_conditional_density_training_scores() -> None:
+    """B0-1: validation passes the input as the condition for a conditional model."""
+    inp, tgt = torch.zeros(2, 1, 4, 4), torch.ones(2, 1, 4, 4)
+    log_px = GenerativeTrainingStrategy._per_sample_log_prob(_ConditionalLogProbModel(), tgt, inp)
+    assert torch.allclose(log_px, torch.full((2,), -16.0))
+    with pytest.raises(ValueError, match="conditions on the input"):
+        GenerativeTrainingStrategy._per_sample_log_prob(_ConditionalLogProbModel(), tgt)

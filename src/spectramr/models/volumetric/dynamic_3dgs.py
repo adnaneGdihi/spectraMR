@@ -23,11 +23,6 @@ class DeformationField(nn.Module):
     """Predicts deformation (delta_pos, delta_rot) from Position and Time."""
 
     def __init__(self, hidden_dim=64):
-        """__init__.
-
-        Args:
-            hidden_dim (Any): Description.
-        """
         super().__init__()
         # Simple coordinate-based MLP
         # Input: 3 (pos) + 1 (time) = 4
@@ -53,21 +48,7 @@ class DeformationField(nn.Module):
             t: Time scalar [B, 1]
 
         Returns:
-            delta: [B, N, 7]
-
-        forward method for DeformationField.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            delta: [B, N, 7]"""
         B, N, _ = x.shape
         t_exp = t.view(B, 1, 1).expand(B, N, 1)
 
@@ -80,11 +61,6 @@ class Dynamic3DGS(nn.Module):
     """Dynamic 3D Gaussian Splatting Model."""
 
     def __init__(self, canonical_model: nn.Module = None):
-        """__init__.
-
-        Args:
-            canonical_model (nn.Module): Description.
-        """
         super().__init__()
         self.deformation_net = DeformationField()
         self.canonical_model = canonical_model  # e.g. Gen3DGS
@@ -96,21 +72,7 @@ class Dynamic3DGS(nn.Module):
             t: Time query
 
         Returns:
-            Deformed GaussianParameters
-
-        forward method for Dynamic3DGS.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x_static (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Deformed GaussianParameters"""
         # 1. Get Canonical Gaussians
         # If canonical_model is Gen3DGS, x_static is the volume
         if self.canonical_model is not None:
@@ -152,9 +114,4 @@ class Dynamic3DGS(nn.Module):
 
 
 def create_dynamic_3dgs() -> Dynamic3DGS:
-    """create_dynamic_3dgs.
-
-    Returns:
-        Dynamic3DGS: Description.
-    """
     return Dynamic3DGS()

@@ -75,6 +75,13 @@ def test_restore_sets_the_counters_and_the_freeze() -> None:
     assert {id(p) for p in s._trainable_params} == {id(p) for p in s.multi_stages["b"].parameters()}
 
 
+def test_the_freeze_goes_through_the_one_trainable_owner() -> None:
+    from spectramr.infrastructure.training import trainable_selection
+
+    assert pss.set_trainable is trainable_selection.set_trainable
+    assert not hasattr(pss, "_set_trainable")  # rule 17: no second requires_grad writer
+
+
 def test_the_base_strategy_accepts_any_strategy_part() -> None:
     BaseTrainingStrategy.check_strategy_state(object.__new__(MultiTrainingStrategy), None)
 

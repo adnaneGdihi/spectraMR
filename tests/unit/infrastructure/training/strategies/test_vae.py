@@ -103,6 +103,10 @@ class TestBareTensorPosteriorRecovery:
         )
         mock.env.losses = {}
         mock.loss_computer.compute = MagicMock(return_value=cls._loss_output())
+        mock._validation_chained_pair = lambda inp, tgt: (inp, tgt)
+        mock.config.model.model_domain = "image"
+        mock.config.model.input_type = "image"
+        mock.config.adapters = None
         return mock
 
     def test_posterior_is_pulled_from_last_aux(self) -> None:
@@ -122,6 +126,18 @@ class TestBareTensorPosteriorRecovery:
         assert torch.equal(got_logvar, logvar)
         # The pre-fix bug in one assertion: a zero posterior yields KL == 0 exactly.
         assert got_mu.abs().sum() > 0
+
+    def test_the_real_posterior_fills_the_per_latent_kl_window(self) -> None:
+        from spectramr.infrastructure.training.utils.metric_windows import LatentKLWindow
+
+        inp, recon = torch.randn(2, 1, 8, 8), torch.randn(2, 1, 8, 8)
+        mu, logvar = torch.randn(2, 3, 2, 2), torch.randn(2, 3, 2, 2)
+        mock = self._mock_with_last_aux(recon, mu, logvar)
+        mock._kl_window = LatentKLWindow("cpu")
+        VAETrainingStrategy._compute_losses_impl(mock, inp, recon.clone(), epoch=0, iteration=0)
+        got = torch.stack(list(mock._kl_window.drain().values()))[:3]
+        expected = (0.5 * (mu**2 + logvar.exp() - logvar - 1)).mean(dim=(0, 2, 3))
+        torch.testing.assert_close(got, torch.sort(expected, descending=True).values)
 
     def test_plain_non_vae_model_still_gets_a_zero_posterior(self) -> None:
         """A model with no ``last_aux`` (e.g. a bare UNet) keeps the old behaviour:
@@ -144,6 +160,8 @@ class TestBareTensorPosteriorRecovery:
         got_mu, got_logvar = mock.loss_computer.compute.call_args.kwargs["posterior"]
         assert torch.count_nonzero(got_mu) == 0
         assert torch.count_nonzero(got_logvar) == 0
+        # The placeholder posterior is never ranked as a collapsed latent.
+        mock._kl_window.update.assert_not_called()
 
     def test_validation_reads_the_cached_posterior(self) -> None:
         """Validation KL is non-zero for a bare-tensor VAE that caches its posterior (#2362)."""
@@ -151,7 +169,8 @@ class TestBareTensorPosteriorRecovery:
         mu = torch.full((1, 8, 4, 4), 0.5)
         logvar = torch.full((1, 8, 4, 4), -0.25)
         mock = self._mock_with_last_aux(recon, mu, logvar)
-        mock._get_validation_metrics_computer = MagicMock(side_effect=RuntimeError("not graded"))
+        mock._get_validation_metrics_computer = MagicMock()
+        mock._get_validation_metrics_computer.return_value.compute.return_value = {}
         mock._orthogonality_loss = MagicMock(return_value=None)
         mock._convert_metrics_to_floats = lambda m: m
 
@@ -159,6 +178,41 @@ class TestBareTensorPosteriorRecovery:
             mock, None, input_batch=torch.randn(1, 1, 32, 32), target_batch=recon.clone()
         )
         assert metrics["kl_divergence"] > 0
+
+    def test_validation_pins_the_reparameterisation_draw_per_batch(self) -> None:
+        """A VAE that samples in eval mode scores one batch identically on two passes."""
+
+        class _Sampling(torch.nn.Module):
+            def forward(self, x: torch.Tensor):
+                mu = torch.zeros(x.shape[0], 2)
+                return x + torch.randn_like(x), mu, mu
+
+        mock = MagicMock()
+        mock._validation_chained_pair = lambda inp, tgt: (inp, tgt)
+        mock.config.model.model_domain = "image"
+        mock.config.model.input_type = "image"
+        mock.config.adapters = None
+        mock.env.generator = _Sampling()
+        seen = []
+        mock._get_validation_metrics_computer.return_value.compute = (
+            lambda pred, target: seen.append(pred.clone()) or {}
+        )
+        mock._orthogonality_loss = MagicMock(return_value=None)
+        mock._convert_metrics_to_floats = lambda m: m
+        x = torch.zeros(1, 1, 8, 8)
+        torch.manual_seed(11)
+        before = torch.get_rng_state()
+        for _ in range(2):
+            VAETrainingStrategy.validation_step(
+                mock, None, input_batch=x, target_batch=x.clone(), batch_idx=4
+            )
+        assert torch.equal(seen[0], seen[1])
+        assert torch.equal(torch.get_rng_state(), before)
+
+        VAETrainingStrategy.validation_step(
+            mock, None, input_batch=x, target_batch=x.clone(), batch_idx=5
+        )
+        assert not torch.equal(seen[0], seen[2])
 
 
 class TestKLTelemetryAndStructuralPrior:
@@ -297,7 +351,7 @@ def _p05_strategy(arm: str, *, deterministic: bool, losses: dict) -> VAETraining
 def _ortho_losses() -> dict:
     from spectramr.models.losses.latent_orthogonality_loss import LatentOrthogonalityLoss
 
-    return {"mse": torch.nn.MSELoss(), "latent_orthogonality": LatentOrthogonalityLoss(split=4)}
+    return {"l2": torch.nn.MSELoss(), "latent_orthogonality": LatentOrthogonalityLoss(split=4)}
 
 
 def test_the_orthogonality_term_reaches_the_vae_objective() -> None:
@@ -313,7 +367,8 @@ def test_the_orthogonality_term_reaches_the_vae_objective() -> None:
 
 def test_validation_reports_the_orthogonality_residual() -> None:
     st = _p05_strategy("complex_vae_disentangle", deterministic=False, losses=_ortho_losses())
-    st._get_validation_metrics_computer = MagicMock(side_effect=RuntimeError("not graded here"))
+    st._get_validation_metrics_computer = MagicMock()
+    st._get_validation_metrics_computer.return_value.compute.return_value = {}
     x = torch.rand(2, 1, 32, 32)
     metrics = st.validation_step(None, input_batch=x, target_batch=x.clone())
     assert metrics["latent_orthogonality"] >= 0.0
@@ -336,3 +391,274 @@ def test_the_orthogonality_term_refuses_a_batch_of_one() -> None:
     st.config = SimpleNamespace(data=SimpleNamespace(loader=SimpleNamespace(batch_size=1)))
     with pytest.raises(ValueError, match="no second sample"):
         st._refuse_inconsistent_latent_knobs()
+
+
+def test_the_vae_strategies_declare_the_computers_stamped_count():
+    """Both steps forward the computer's components, so its stamped key is a CSV column."""
+    from spectramr.models.losses.computers.base import NONFINITE_SUBSTITUTIONS_KEY
+    from spectramr.models.losses.computers.unified_vae import (
+        UnifiedVAELossComputer,
+        UnifiedVQVAELossComputer,
+    )
+    from spectramr.pipelines.training.loop.csv_columns import resolve_producer_declared_columns
+
+    for strategy_cls, computer_cls in (
+        (VAETrainingStrategy, UnifiedVAELossComputer),
+        (VQVAETrainingStrategy, UnifiedVQVAELossComputer),
+    ):
+        strategy = strategy_cls.__new__(strategy_cls)
+        strategy.loss_computer = computer_cls.__new__(computer_cls)
+        assert NONFINITE_SUBSTITUTIONS_KEY in resolve_producer_declared_columns(strategy)
+
+
+@pytest.mark.parametrize("strategy_cls", [VAETrainingStrategy, VQVAETrainingStrategy])
+def test_validation_grades_against_the_chained_target(strategy_cls) -> None:
+    """base.train_step fits the ``pre_loss_target`` output; validation must grade the same tensor."""
+    mock = MagicMock()
+    mock.env.generator = lambda x: x
+    mock._validation_chained_pair = lambda inp, tgt: (inp, tgt + 1.0)
+    mock.config.model.model_domain = "image"
+    mock.config.model.input_type = "image"
+    mock.config.adapters = None
+    graded = []
+    mock._get_validation_metrics_computer.return_value.compute = (
+        lambda pred, target: graded.append(target.clone()) or {}
+    )
+    mock._orthogonality_loss = MagicMock(return_value=None)
+    mock._convert_metrics_to_floats = lambda m: m
+    x = torch.zeros(1, 1, 8, 8)
+    strategy_cls.validation_step(mock, None, input_batch=x, target_batch=x.clone())
+    assert torch.equal(graded[0], x + 1.0)
+
+
+# ---------------------------------------------------------------------------
+# One iteration source and one KL-weight owner for the loss computers.
+# ---------------------------------------------------------------------------
+
+
+def test_vqvae_passes_the_live_iteration_to_the_loss_computer() -> None:
+    """D1: frozen at 0, a warm-up-gated ``l1`` reconstruction weighed 0.0 all run."""
+    strategy, _ = _vqvae_with_spy(_LIVE_ITERATION)
+    seen: dict = {}
+
+    def _compute(**kw):
+        seen.update(kw)
+        return SimpleNamespace(total=torch.zeros((), requires_grad=True), components={})
+
+    strategy.loss_computer = SimpleNamespace(compute=_compute)
+    x = torch.rand(1, 1, 8, 8)
+    strategy._compute_losses_impl(input_batch=x, target_batch=x, epoch=1)
+    assert seen["iteration"] == _LIVE_ITERATION
+
+
+def test_kl_override_is_weighted_by_the_computers_kl_weight() -> None:
+    """H: the override used the static table weight while the computer's KL used beta."""
+    x = torch.randn(1, 1, 8, 8)
+    mock = TestBareTensorPosteriorRecovery._mock_with_last_aux(x, None, None)
+    mock.env.generator = MagicMock(
+        return_value={"reconstruction": x.clone(), "kl_override": torch.tensor(2.0)}
+    )
+    mock._loss_dict_reuse = {}
+    mock._compute_training_metrics = MagicMock(return_value={})
+    asked: list = []
+
+    def _weight(name, epoch, iteration):
+        asked.append((name, iteration))
+        return 0.25
+
+    mock.loss_computer._get_loss_weight = _weight
+    VAETrainingStrategy._compute_losses_impl(mock, x, x.clone(), epoch=0, iteration=7)
+    assert asked == [("kl", 7)]
+    assert mock._loss_dict_reuse["g_total_loss"].item() == pytest.approx(1.0 + 0.25 * 2.0)
+
+
+# ---------------------------------------------------------------------------
+# Structural terms are declared: what the computer stacks is what the class owns.
+# ---------------------------------------------------------------------------
+
+_STRUCTURAL = {
+    VAETrainingStrategy: {"reconstruction", "kl"},
+    VQVAETrainingStrategy: {"reconstruction", "vq_loss"},
+}
+
+#: Every inprogress/active arm that resolves to a VAE strategy (census 2026-11-20).
+_VAE_ARMS = (
+    "active/experiment_24_wavelet_fourier_kan_vae.yaml",
+    "active/experiment_93_fourier_vs._wavelet_kan_vae.yaml",
+    "inprogress/diffusion/experiment_59a_stage1_autoencoder_kl_m4raw.yaml",
+    "inprogress/dummy/dummy_vae.yaml",
+    "inprogress/dummy/dummy_vqvae.yaml",
+    "inprogress/ldm_two_stage_ulf_to_hf/stage1_slat_slab_to_volume.yaml",
+    "inprogress/ldm_two_stage_ulf_to_hf/stage1_sparse_vae_slab.yaml",
+    "inprogress/ldm_two_stage_ulf_to_hf/stage1_vae_hf.yaml",
+    "inprogress/pillars/exp_pillar_05_complex_vae_disentangle.yaml",
+    "inprogress/pillars/exp_pillar_05_control_deterministic_ae.yaml",
+    "inprogress/pillars/exp_pillar_05_control_no_ortho.yaml",
+    "inprogress/vae_latent/experiment_124_conditional_continual_vae.yaml",
+    "inprogress/vae_latent/experiment_24_wavelet_fourier_kan_vae.yaml",
+    "inprogress/vae_latent/experiment_54_hierarchical_vq_vae.yaml",
+    "inprogress/vae_latent/experiment_93_fourier_vs._wavelet_kan_vae.yaml",
+    "inprogress/vae_latent/hyperspherical_vae.yaml",
+    "inprogress/vae_latent/ladder_vae_brain.yaml",
+    "inprogress/vae_latent/moe_vae.yaml",
+    "inprogress/vae_latent/moe_vae_single_decoder_matched.yaml",
+    "inprogress/vae_latent/plain_vae.yaml",
+    "inprogress/vae_latent/plain_vae_latent16.yaml",
+    "inprogress/vae_latent/vqvae2_brain.yaml",
+)
+
+
+def _arm(path: str):
+    from spectramr.config.settings import TrainingSettings
+
+    return TrainingSettings.from_yaml(f"experiments/{path}")
+
+
+@pytest.mark.parametrize(
+    ("strategy_cls", "arm"),
+    [
+        (VAETrainingStrategy, "inprogress/pillars/exp_pillar_05_complex_vae_disentangle.yaml"),
+        (VQVAETrainingStrategy, "inprogress/vae_latent/experiment_54_hierarchical_vq_vae.yaml"),
+    ],
+)
+def test_every_structural_term_the_computer_stacks_is_declared_inline(strategy_cls, arm) -> None:
+    """The step-0 sink sees exactly the names the class declares, so verify-run adds none."""
+    from spectramr.core.step0_probe import LossTermSink, armed
+    from spectramr.infrastructure.training.strategies.loss_folding import declared_inline_losses
+    from spectramr.models.losses.computers.unified_vae import (
+        UnifiedVAELossComputer,
+        UnifiedVQVAELossComputer,
+    )
+    from spectramr.models.losses.weights import canonical_loss_name
+    from tests.fixtures.run_losses import director_losses
+
+    computer_cls = (
+        UnifiedVQVAELossComputer
+        if strategy_cls is VQVAETrainingStrategy
+        else UnifiedVAELossComputer
+    )
+    settings = _arm(arm)
+    losses = {"losses": director_losses(settings)} if computer_cls is UnifiedVAELossComputer else {}
+    computer = computer_cls(settings, torch.device("cpu"), **losses)
+    x = torch.rand(1, 1, 8, 8, requires_grad=True)
+    posterior = (torch.zeros(1, 4, requires_grad=True), torch.zeros(1, 4, requires_grad=True))
+    sink = LossTermSink()
+    with armed(sink):
+        computer.compute(
+            x,
+            torch.rand(1, 1, 8, 8),
+            iteration=10**6,
+            losses_dict={},
+            posterior=posterior,
+            vq_loss=x.mean(),
+        )
+    stacked = {canonical_loss_name(o.name) for o in sink.observations}
+    assert stacked == _STRUCTURAL[strategy_cls] == declared_inline_losses(strategy_cls)
+
+
+@pytest.mark.parametrize("arm", _VAE_ARMS)
+def test_no_arm_declares_a_structural_name_on_a_loss_list(arm: str) -> None:
+    """The precondition for an unchanged fold plan and witness verdict on every VAE arm."""
+    from spectramr.infrastructure.training.strategies.loss_folding import declared_inline_losses
+    from spectramr.infrastructure.training.strategy_factory import TrainingStrategyFactory
+    from spectramr.models.losses.weights import canonical_loss_name
+
+    settings = _arm(arm)
+    cls = TrainingStrategyFactory().get_strategy_class(settings)
+    assert cls in _STRUCTURAL
+    listed = {
+        canonical_loss_name(
+            e.name if hasattr(e, "name") else e["name"] if isinstance(e, dict) else e
+        )
+        for lst in ("image_losses", "kspace_losses", "complex_losses", "latent_losses")
+        for e in getattr(settings.losses, lst, None) or ()
+    }
+    assert not listed & declared_inline_losses(cls)
+
+
+class _TinyAuxVAE(torch.nn.Module):
+    """A real two-conv VAE that caches its posterior for ``last_aux``, as slat_vae does."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.enc = torch.nn.Conv2d(1, 4, 1)
+        self.dec = torch.nn.Conv2d(2, 1, 1)
+        self._aux: dict[str, torch.Tensor] | None = None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.enc(x)
+        self._aux = {"mu": h[:, :2], "logvar": h[:, 2:]}
+        return self.dec(h[:, :2])
+
+    def last_aux(self) -> dict[str, torch.Tensor] | None:
+        return self._aux
+
+
+def _strategy_on(model: torch.nn.Module, window, losses: list[torch.Tensor]) -> MagicMock:
+    """The strategy's real loss path around a real model and a real MSE + KL objective."""
+
+    def compute(*, pred, target, posterior, **_kwargs):
+        mu, logvar = posterior
+        kl = -0.5 * torch.sum(1 + logvar - mu.pow(2) - logvar.exp(), dim=1).mean()
+        total = torch.nn.functional.mse_loss(pred, target) + 1e-3 * kl
+        losses.append(total)
+        return SimpleNamespace(total=total, components={"kl": kl}, metrics={})
+
+    mock = MagicMock()
+    mock.env.generator = model
+    mock.precision_manager.prepare_latent_for_kl_computation = lambda m, lv: (m.float(), lv.float())
+    mock.env.losses = {}
+    mock.loss_computer.compute = MagicMock(side_effect=compute)
+    mock._kl_window = window
+    mock._kl_window_skip_noted = False
+    return mock
+
+
+@pytest.mark.parametrize("mode", ["eval", "no_grad"])
+def test_the_kl_window_ignores_eval_and_no_grad_steps(mode: str) -> None:
+    from spectramr.infrastructure.training.utils.metric_windows import LatentKLWindow
+
+    model, window = _TinyAuxVAE(), LatentKLWindow("cpu")
+    strategy = _strategy_on(model, window, [])
+    x = torch.randn(2, 1, 4, 4)
+    if mode == "eval":
+        model.eval()
+        VAETrainingStrategy._compute_losses_impl(strategy, x, x.clone(), epoch=0, iteration=0)
+    else:
+        with torch.no_grad():
+            VAETrainingStrategy._compute_losses_impl(strategy, x, x.clone(), epoch=0, iteration=0)
+    assert window._steps == 0
+    model.train()
+    VAETrainingStrategy._compute_losses_impl(strategy, x, x.clone(), epoch=0, iteration=0)
+    assert window._steps == 1
+
+
+def test_the_kl_window_leaves_losses_and_weights_bit_identical() -> None:
+    from spectramr.infrastructure.training.utils.metric_windows import LatentKLWindow
+
+    def run(window) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+        torch.manual_seed(0)
+        model, losses = _TinyAuxVAE(), []
+        strategy = _strategy_on(model, window, losses)
+        opt = torch.optim.SGD(model.parameters(), lr=0.1)
+        x = torch.randn(2, 1, 4, 4)
+        for step in range(2):
+            opt.zero_grad(set_to_none=True)
+            VAETrainingStrategy._compute_losses_impl(strategy, x, x.clone(), epoch=0, iteration=step)
+            losses[-1].backward()
+            opt.step()
+        return [loss.detach() for loss in losses], [p.detach().clone() for p in model.parameters()]
+
+    with_window, without = run(LatentKLWindow("cpu")), run(None)
+    for a, b in zip(with_window[0] + with_window[1], without[0] + without[1], strict=True):
+        assert torch.equal(a, b)
+
+
+def test_a_step_with_a_kl_term_copies_no_scalar_from_the_host(monkeypatch) -> None:
+    """``components.get("kl", torch.tensor(0.0, device=...))`` built its default on every step."""
+    strategy = _p05_strategy("complex_vae_disentangle", deterministic=False, losses=_ortho_losses())
+    monkeypatch.setattr(strategy, "_compute_training_metrics", lambda **_: {})
+    x = torch.rand(2, 1, 32, 32)
+    monkeypatch.setattr(torch, "tensor", MagicMock(side_effect=AssertionError("host copy")))
+    out = strategy._compute_losses_impl(x, x.clone(), 0, iteration=1)
+    assert out["g_loss_kl"] is out["kl"]

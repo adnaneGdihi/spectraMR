@@ -131,7 +131,9 @@ def _check_deep_supervision_unwrapped(rank: int) -> None:
 def _check_forward_kwargs_follow_inner_signature(rank: int) -> None:
     """``timesteps`` must not be injected for a model whose forward has no such argument."""
     s = _reconstruction_strategy(_ddp(_Plain()), ds_weight=0.0)
-    s.config.data = SimpleNamespace(multislice_enabled=False)
+    s.config.data = SimpleNamespace(
+        multislice_enabled=False, multi_contrast=SimpleNamespace(enabled=False)
+    )
     s.config.model.in_channels = 1
     s.config.validation = None
     s._needs_kspace_adjoint = lambda batch_context: False

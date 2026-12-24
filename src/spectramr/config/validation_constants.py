@@ -15,17 +15,13 @@ VALID_TRAINING_MODES = [
     "vqvae",  # discrete-latent VQ-VAE family (hierarchical_vq_vae, ...)
     "generative",  # maximum-likelihood density models (glow, equivariant_flow)
     "disentangled",  # Multi-contrast disentangled VAE
-    "3d_generation",
-    "test_time_adaptation",
-    "swarm_learning",
+    "volumetric",
     "domain_adaptation",
-    "kspace_cold_diffusion",
-    "ssl",
     "federated",
     "b0_mapping",
     "flow_matching",
     # [REMOVED 2026-07-19] "pretraining" -- never had a STRATEGY_CLASS_PATHS
-    #   entry; the resolvable names are "mae" / "ssl" -> MAEPretrainingStrategy.
+    #   entry; the resolvable name is "mae" -> MAEPretrainingStrategy.
     # [REMOVED 2026-07-19] "kan" -- a category error: KAN is an architecture
     #   axis (model_type / attention_type / gate_type), never a paradigm. All
     #   40+ KAN arms already dispatch via diffusion / gan / reconstruction; the
@@ -34,6 +30,8 @@ VALID_TRAINING_MODES = [
     #   entry; "pinn" -> ConcretePINNSensitivityStrategy is the real name and
     #   the constraints entries were byte-identical. siren_sens_net retagged.
     "mae",
+    "dino",
+    "contrastive",
     "pinn",
     "test_time_optimization",
     "virtual_fiducial",
@@ -45,13 +43,10 @@ VALID_TRAINING_MODES = [
     # from the training_mode allow-list (2026-05-31): teacher-student privileged
     # distillation + the multi-stage pipeline orchestrator.
     "privileged_learning",
-    "privileged",
     "multi",
     # audit_plan_novel.md — original 7 novel arms
     "physics_equivariant_ssl",
-    "phys_eq_ssl",
     "ib_active_acquisition",
-    "ib_bald",
     "score_field_tomography",
     "bloch_equivariant_translation",
     "riemannian_bloch_diffusion",
@@ -87,7 +82,6 @@ VALID_TRAINING_MODES = [
     "tropical_mrf",
     "fisher_rao_flow",
     "sheaf_kspace",
-    "resetting_diffusion",
     "hyperbolic_cardiac",
     "heisenberg_phase",
     "hjb_trajectory",
@@ -104,7 +98,6 @@ VALID_TRAINING_MODES = [
     "tropical_quantitative_maps",
     "frontdoor_scanner",
     # VF "P-arm" breakthrough strategies (B-1..B-4).
-    "equivariance_conformal",
     "bloch_manifold_dps",
     "se3_equivariant_navigator",
     "hamiltonian_acquisition",
@@ -113,7 +106,6 @@ VALID_TRAINING_MODES = [
     "i2sb",
     "vf_consistency_distillation",
     "universal_reconstruction",
-    "flow_matching_pfode",
     # VF advanced arms (2026-06-04) — registered in strategy_factory.py
     # (IBVFTrainingStrategy / TwinLikelihoodDPSStrategy) with config schemas in
     # config/schemas/training/vf_advanced.py, but missing here so main rejected
@@ -144,7 +136,6 @@ VALID_MODEL_TYPES = [
     "vit_kan",
     "kan_gan",
     # swin_transformer_kan → duplicate of swin_kan_transformer (purged 2026-05-22)
-    "attention_unet",
     "edsr",
     "rcan",
     "swinir",
@@ -186,7 +177,6 @@ VALID_MODEL_TYPES = [
     # unet_gan → no impl class (purged 2026-05-22)
     # gan → training_mode value, not a model_type (purged 2026-05-22)
     "chi_square_diffusion",
-    "enhanced_kan_unet",
     "multicontrast_fusion",
     "variational_network",
     "unrolled_reconstruction",
@@ -438,7 +428,6 @@ VALID_MODEL_TYPES = [
     "stable_diffusion_adapter",
     "pretrained_sd_adapter",
     "score_based_unet",
-    "refined_kan_unet",
     "diffdeur",
     "dummy",
     "hybrid_qmap_generator",
@@ -724,12 +713,6 @@ VALID_KAN_TYPES = [
 # Input Types
 VALID_INPUT_TYPES = ["image", "latent", "embedding", "kspace"]
 
-# GAN Loss Types
-VALID_GAN_LOSS_TYPES = ["wgan-gp", "vanilla", "lsgan", "hinge"]
-
-# Device Types
-VALID_DEVICE_PREFIXES = ["cpu", "cuda"]
-
 # Discriminator Types
 VALID_DISCRIMINATOR_TYPES = [
     "patchgan",
@@ -739,25 +722,9 @@ VALID_DISCRIMINATOR_TYPES = [
 # Dataset Types
 VALID_DATASET_TYPES = ["2d", "3d", "3d_volumetric", "kspace"]
 
-# Performance Limits
-MAX_RECOMMENDED_WORKERS = 8
-MIN_Z_DIM_FOR_GAN = 1
-
 # ============================================================================
 # VALIDATION RANGES & BOUNDS
 # ============================================================================
-
-# Range: (min, max) - inclusive on both ends
-VALID_AUGMENTATION_PROBABILITY_RANGE = (0.0, 1.0)
-VALID_SPLIT_RATIO_RANGE = (0.0, 1.0)
-VALID_LEARNING_RATE_RANGE = (1e-6, 1.0)  # Reasonable bounds for LR
-VALID_BETA_RANGE = (0.0, 1.0)
-
-# Optimizer-specific ranges
-VALID_ADAM_BETA1_RANGE = (0.0, 1.0)
-VALID_ADAM_BETA2_RANGE = (0.0, 1.0)
-VALID_ADAM_EPSILON_RANGE = (1e-10, 1e-6)
-VALID_MOMENTUM_RANGE = (0.0, 1.0)
 
 # Batch size bounds
 MIN_BATCH_SIZE = 1
@@ -792,181 +759,10 @@ MAX_LAMBDA_L1 = 100.0
 # Diffusion-specific bounds
 MIN_DIFFUSION_STEPS = 10
 MAX_DIFFUSION_STEPS = 10000
-MIN_NOISE_SCALE = 0.0
-MAX_NOISE_SCALE = 1.0
 
 # VAE-specific bounds
 MIN_LATENT_DIM = 1
 MAX_LATENT_DIM = 2048
-MIN_KL_WEIGHT = 0.0
-MAX_KL_WEIGHT = 1.0
-
-# Acceleration bounds
-MIN_GRADIENT_ACCUMULATION_STEPS = 1
-MAX_GRADIENT_ACCUMULATION_STEPS = 1000
-
-# Field validation specifications
-FIELD_VALIDATION_SPECS = {
-    # Data configuration
-    "data.batch_size": {
-        "type": "int",
-        "min": MIN_BATCH_SIZE,
-        "max": MAX_BATCH_SIZE,
-        "default": 32,
-        "recommended_range": RECOMMENDED_BATCH_SIZE_RANGE,
-    },
-    "data.num_workers": {
-        "type": "int",
-        "min": MIN_NUM_WORKERS,
-        "max": MAX_NUM_WORKERS,
-        "default": 4,
-        "recommended_range": RECOMMENDED_NUM_WORKERS_RANGE,
-    },
-    "data.center_fraction": {
-        "type": "float",
-        "min": 0.0,
-        "max": 1.0,
-        "default": 0.08,
-    },
-    "data.acceleration": {
-        "type": "int",
-        "min": 1,
-        "max": 32,
-        "default": 4,
-    },
-    # Optimization configuration
-    "optimization.optimizer.learning_rate": {
-        "type": "float",
-        "min": 1e-6,
-        "max": 1.0,
-        "default": 0.0001,
-    },
-    "optimization.epochs": {
-        "type": "int",
-        "min": MIN_EPOCHS,
-        "max": MAX_EPOCHS,
-        "default": 100,
-    },
-    "optimization.optimizer.beta1": {
-        "type": "float",
-        "min": 0.0,
-        "max": 1.0,
-        "default": 0.9,
-    },
-    "optimization.optimizer.beta2": {
-        "type": "float",
-        "min": 0.0,
-        "max": 1.0,
-        "default": 0.999,
-    },
-    # Model configuration
-    "model.in_channels": {
-        "type": "int",
-        "min": MIN_IN_CHANNELS,
-        "max": MAX_IN_CHANNELS,
-        "default": 2,
-    },
-    "model.out_channels": {
-        "type": "int",
-        "min": MIN_OUT_CHANNELS,
-        "max": MAX_OUT_CHANNELS,
-        "default": 2,
-    },
-    # Training configuration
-    "training.epochs": {
-        "type": "int",
-        "min": MIN_EPOCHS,
-        "max": MAX_EPOCHS,
-        "default": 100,
-    },
-    "training.validation_interval": {
-        "type": "int",
-        "min": MIN_VALIDATION_INTERVAL,
-        "max": MAX_VALIDATION_INTERVAL,
-        "default": 5,
-    },
-    "training.checkpoint_interval": {
-        "type": "int",
-        "min": 1,
-        "max": 100,
-        "default": 10,
-    },
-    # Loss configuration (v6.0)
-    "losses.gan.lambda_adv": {
-        "type": "float",
-        "min": MIN_LAMBDA_ADVERSARIAL,
-        "max": MAX_LAMBDA_ADVERSARIAL,
-        "default": 0.1,
-    },
-    "losses.reconstruction.lambda_l1": {
-        "type": "float",
-        "min": MIN_LAMBDA_L1,
-        "max": MAX_LAMBDA_L1,
-        "default": 1.0,
-    },
-    # Spelled `num_timesteps` until 2026-08-12, which is not the field the schema
-    # declares or the code reads (`cold_diffusion_inference_strategy` asks for
-    # `timesteps`). `training.diffusion` is extra="allow", so the advertised
-    # spelling parsed into an untyped attribute and the arm ran on the default.
-    # A fold record now moves it; this entry names the real field (issue #980).
-    "training.diffusion.timesteps": {
-        "type": "int",
-        "min": MIN_DIFFUSION_STEPS,
-        "max": MAX_DIFFUSION_STEPS,
-        "default": 1000,
-    },
-    "training.vae.latent_dim": {
-        "type": "int",
-        "min": MIN_LATENT_DIM,
-        "max": MAX_LATENT_DIM,
-        "default": 256,
-    },
-}
-
-# ============================================================================
-# OPTIMIZER-SPECIFIC CONFIGURATIONS
-# ============================================================================
-
-OPTIMIZER_DEFAULTS = {
-    "adam": {
-        "beta1": 0.9,
-        "beta2": 0.999,
-        "epsilon": 1e-8,
-        "weight_decay": 0.0,
-    },
-    "sgd": {
-        "momentum": 0.9,
-        "weight_decay": 0.0,
-    },
-    "adamw": {
-        "beta1": 0.9,
-        "beta2": 0.999,
-        "epsilon": 1e-8,
-        "weight_decay": 0.01,
-    },
-}
-
-# ============================================================================
-# SCHEDULER-SPECIFIC CONFIGURATIONS
-# ============================================================================
-
-SCHEDULER_DEFAULTS = {
-    "cosine": {
-        "T_max": 100,
-        "eta_min": 0.0,
-    },
-    "exponential": {
-        "gamma": 0.9,
-    },
-    "linear": {
-        "start_factor": 1.0,
-        "total_iters": 5,
-    },
-    "step": {
-        "step_size": 30,
-        "gamma": 0.1,
-    },
-}
 
 # ============================================================================
 # LOSS CONFIGURATION RANGES
@@ -996,14 +792,6 @@ LOSS_WEIGHT_RANGES = {
 # ============================================================================
 # METRIC CONFIGURATION
 # ============================================================================
-
-METRIC_DEFAULTS = {
-    "psnr": {"data_range": 1.0},
-    "ssim": {"data_range": 1.0},
-    "mae": {},
-    "lpips": {},
-    "fid": {"num_samples": 10000},
-}
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Contrast-conditioning strategy allow-list (SSOT).

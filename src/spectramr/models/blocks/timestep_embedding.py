@@ -34,15 +34,18 @@ recur in this tree and all are silent:
 
 Scope note
 ----------
-Ten near-identical private copies of this function exist across
-``models/generators/``. This module is deliberately introduced for NEW consumers
-only — migrating the existing copies would need each one proven bit-identical
-first, or it silently changes trained-model behaviour. Consolidating them is
-tracked separately.
+:func:`sinusoidal_timestep_embedding` is for NEW consumers only. The private
+copies in ``models/`` that build the ladder with ``torch.log(torch.tensor(10000.0))``
+share :func:`private_sinusoid_frequencies` (ComplexUNet, PureKSpaceUNet,
+SimpleDiffusionProcess, ConsistencyUNet, MambaUNet, StableDiffusionAdapterGenerator,
+the graph U-Net); each was proven bit-identical. Copies using ``math.log(10000)``
+(float64 scalar) differ in the last bit at some widths, so they keep their own build
+until migrating them is accepted as a behaviour change.
 """
 
 from __future__ import annotations
 
+import functools
 import math
 
 import torch
@@ -50,6 +53,7 @@ import torch.nn.functional as F
 
 __all__ = [
     "VALID_TIMESTEP_SCALES",
+    "private_sinusoid_frequencies",
     "sinusoidal_timestep_embedding",
     "validate_timestep_scale",
 ]
@@ -68,6 +72,18 @@ def _positive(horizon: float) -> float:
     if horizon <= 0:
         raise ValueError(f"max_timesteps must be > 0, got {horizon}")
     return float(horizon)
+
+
+@functools.lru_cache(maxsize=32)
+def private_sinusoid_frequencies(half_dim: int, device: torch.device) -> torch.Tensor:
+    """The private backbones' ``10000^(-k/(half_dim-1))`` ladder, built once per device.
+
+    Same ops as those copies, so the bits match them (not :func:`_legacy_ladder`, which
+    rounds differently). Built outside inference mode so autograd may use it; read-only.
+    """
+    with torch.inference_mode(False), torch.no_grad():
+        scale = torch.log(torch.tensor(_LEGACY_BASE)) / (half_dim - 1)
+        return torch.exp(torch.arange(half_dim, device=device) * -scale)
 
 
 def _legacy_ladder(t: torch.Tensor, half_dim: int) -> torch.Tensor:

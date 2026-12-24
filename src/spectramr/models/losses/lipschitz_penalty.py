@@ -93,7 +93,6 @@ def _power_iteration_sigma(weight: torch.Tensor, n_iters: int, eps: float) -> to
 
 @register_loss(
     name="lipschitz_spectral_penalty",
-    aliases=["spectral_lipschitz_penalty", "lip_penalty", "lipschitz_penalty"],
     domain="agnostic",
 )
 class LipschitzSpectralPenalty(nn.Module):

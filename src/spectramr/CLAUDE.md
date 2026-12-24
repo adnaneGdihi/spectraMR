@@ -20,4 +20,5 @@ You are in the package. This is where the layering, SSOT and registry rules appl
   `config/schemas/renames.py`.
 - **`tests/unit/<area>/test_<mod>.py` ships in the same commit** (non-negotiable 10).
 
-→ `.claude/rules/architecture.md`, `physics.md`, `data.md`, `configuration.md`, `performance.md`
+→ `.claude/rules/architecture.md`, `physics.md`, `data.md`, `configuration.md`, `performance.md`,
+`hpc-kernels.md`

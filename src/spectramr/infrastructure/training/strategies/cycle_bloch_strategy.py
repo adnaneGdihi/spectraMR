@@ -3,8 +3,10 @@ from typing import Any, ClassVar
 import torch
 import torch.nn as nn
 
+from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.infrastructure.distributed.owned_modules import OWNED_MODULE
 from spectramr.infrastructure.training.contexts import TrainingEnvironment
+from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
 from spectramr.infrastructure.training.step_io import accepts_step_io
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
 from spectramr.infrastructure.training.strategies.cycle_bloch_critic import resolve_critic
@@ -17,13 +19,16 @@ from spectramr.infrastructure.training.strategies.cycle_bloch_physics import (
     ParameterEstimator,
     build_backward,
 )
-from spectramr.infrastructure.training.strategies.loss_folding import (
-    declared_loss_weights,
+from spectramr.infrastructure.training.strategies.loss_folding import declared_loss_weights
+from spectramr.infrastructure.training.strategies.loss_folding_apply import (
     fold_builder_image_losses,
 )
+from spectramr.infrastructure.training.strategies.mixins.adversarial import set_critic_trainable
 from spectramr.infrastructure.training.strategies.mixins.reconstruction import _as_aux_mapping
+from spectramr.models.capabilities import StrategyCapabilities
 from spectramr.models.losses.gan_loss_library import gradient_penalty_loss
 from spectramr.models.losses.registry import create_loss
+from spectramr.models.losses.static_weight import static_loss_weight
 
 
 class CycleBlochStrategy(BaseTrainingStrategy):
@@ -152,6 +157,18 @@ class CycleBlochStrategy(BaseTrainingStrategy):
         - Practical Bloch equations implementation in MRI physics
     """
 
+    capabilities = StrategyCapabilities(
+        paradigm="cycle_bloch",
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
+    )
+
+    #: Validation is one ``generator(x)`` forward graded as an image, which this family runs.
+    inference_family: ClassVar[str | None] = "reconstruction"
+
+    #: The train path applies the declared pre_loss_target chain to the target.
+    applies_pre_loss_target: ClassVar[bool] = True
+    prepares_model_input: ClassVar[bool] = False
+
     # parallel_compat: The estimator is an owned module, built on every rank's first generator
     # step from the generator's output channels, DDP-wrapped and run via call_owned.
     parallel_compat = frozenset({"replicated"})
@@ -171,11 +188,6 @@ class CycleBlochStrategy(BaseTrainingStrategy):
         env: TrainingEnvironment | None = None,
         **kwargs: object,
     ) -> None:
-        """__init__.
-
-        Args:
-            env (Optional[TrainingEnvironment]): Description.
-        """
         super().__init__(env=env, **kwargs)
 
         # Physics Components
@@ -203,27 +215,29 @@ class CycleBlochStrategy(BaseTrainingStrategy):
             **ESTIMATOR_RANGES,
         }
 
-        # Loss weights — SSOT: read from config.losses.gan (GANLossesConfig)
-        # Safe fallback: config.losses.gan is None when experiments don't configure
-        # a losses.gan: YAML section.  Use GANLossesConfig defaults in that case.
+        # Loss weights come from the weight table; an absent losses.gan resolves to the schema default.
         _gan_cfg = self.config.losses.gan
-        self.lambda_cycle = _gan_cfg.lambda_cycle_bloch if _gan_cfg else 10.0
-        self.lambda_adv = _gan_cfg.lambda_cycle_adv if _gan_cfg else 1.0
+        _table = self._weight_table
+        self.lambda_cycle = static_loss_weight(_table, "lambda_cycle_bloch")
+        self.lambda_adv = static_loss_weight(_table, "lambda_cycle_adv")
 
         cycle_criterion = cb_cfg.cycle_criterion if cb_cfg is not None else "l1"
-        self.criterion_cycle = create_loss(cycle_criterion)
+        cycle_reduction = cb_cfg.cycle_reduction if cb_cfg is not None else "mean"
+        self.criterion_cycle = create_loss(cycle_criterion, reduction=cycle_reduction)
         segmenter_backend = cb_cfg.segmenter_backend if cb_cfg is not None else "none"
         self._segmenter = resolve_segmenter(segmenter_backend, self.device)
         self._image_loss_weights = declared_loss_weights(self.config)
         self._image_losses: tuple[dict[str, nn.Module], dict[str, nn.Module]] | None = None
         self.cycle_bloch_provenance.update(
-            cycle_criterion=cycle_criterion, segmenter_backend=segmenter_backend
+            cycle_criterion=cycle_criterion,
+            cycle_reduction=self.criterion_cycle.reduction,
+            segmenter_backend=segmenter_backend,
         )
         self._configure_critic(_gan_cfg)
 
     def _configure_critic(self, gan_cfg: Any) -> None:
         """Resolve losses.gan into the adversarial loss both closures use."""
-        spec = resolve_critic(gan_cfg)
+        spec = resolve_critic(gan_cfg, self._weight_table)
         self.critic = create_loss(spec.loss_name, label_smoothing=spec.label_smoothing)
         self._d_loss_scale, self._uses_gp = spec.d_scale, spec.uses_gp
         self.lambda_gp = spec.lambda_gp
@@ -238,7 +252,7 @@ class CycleBlochStrategy(BaseTrainingStrategy):
         The audit reads this: the batch's ``contrast_idx`` then feeds the physics, not the
         generator or critic, which stay contrast-agnostic.
         """
-        cb_cfg = getattr(getattr(config, "training", None), "cycle_bloch", None)
+        cb_cfg = getattr(config.training, "cycle_bloch", None)
         return getattr(cb_cfg, "sequences", None) is not None
 
     def _contrast_map(self) -> dict[str, int] | None:
@@ -246,7 +260,6 @@ class CycleBlochStrategy(BaseTrainingStrategy):
         return dict(mc.contrast_map) if mc is not None and mc.enabled and mc.contrast_map else None
 
     def _setup_strategy_specific_components(self) -> None:
-        """_setup_strategy_specific_components."""
         pass
 
     def _snapshot_context(self) -> dict[str, Any]:
@@ -359,11 +372,23 @@ class CycleBlochStrategy(BaseTrainingStrategy):
         """The simulated and measured ULF as the magnitude images the cycle compares.
 
         The render is already a magnitude image, so the declared ``pre_loss_target``
-        chain (which starts from k-space) applies to the measured input only.
+        chain (which starts from k-space) applies to the measured input only. This
+        class overrides ``train_step``, so it is the owner of that application here.
         """
         if self.adapter_chains.get("pre_loss_target"):
             return rec_ulf, self.apply_adapters("pre_loss_target", real_ulf)
         return self._to_magnitude_image(rec_ulf), self._to_magnitude_image(real_ulf)
+
+    def validation_applies_declared_chains(self) -> bool:
+        """A declared ``pre_loss_target`` is mirrored; the base refuses a ``pre_model`` here."""
+        return True
+
+    def _validation_chained_pair(
+        self, input_batch: torch.Tensor, target_batch: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The raw pair: ``train_step`` feeds the generator the raw ULF and grades it on the
+        raw HF target; the declared ``pre_loss_target`` belongs to the cycle's measured ULF."""
+        return input_batch, target_batch
 
     def _generator_objective(
         self,
@@ -402,12 +427,13 @@ class CycleBlochStrategy(BaseTrainingStrategy):
         for losses, anchor in ((paired, target_hf), (anchored, real_ulf_target)):
             aux = fold_builder_image_losses(
                 losses,
-                self._image_loss_weights,
+                self._weight_table,
                 sched,
                 fake_hf,
                 anchor,
                 components,
                 inline_managed=self.inline_losses,
+                iteration=resolve_loop_iteration(self),
             )
             if aux is not None:
                 total = total + aux
@@ -498,25 +524,11 @@ class CycleBlochStrategy(BaseTrainingStrategy):
         losses_dict: dict[str, torch.Tensor],
         contrast_id: torch.Tensor | None = None,
     ) -> Any:
-        """_train_generator_step.
-
-        Args:
-            real_ulf (torch.Tensor): Description.
-            target_hf (Optional[torch.Tensor]): Description.
-            discriminator (nn.Module): Description.
-            epoch (int): Description.
-            iteration (int): Description.
-            losses_dict (dict[str, torch.Tensor]): Description.
-        Returns:
-            Any: Description.
-        """
 
         def closure():
-            """closure.
-
-            Returns:
-                Any: Description.
-            """
+            # Else this backward fills ``critic.grad``, which survives to the critic's update
+            # when gradients accumulate.
+            set_critic_trainable(discriminator, False)
             total_loss_g, components = self._generator_objective(
                 real_ulf, target_hf, discriminator, contrast_id
             )
@@ -543,25 +555,9 @@ class CycleBlochStrategy(BaseTrainingStrategy):
         iteration: int,
         losses_dict: dict[str, torch.Tensor],
     ) -> Any:
-        """_train_discriminator_step.
-
-        Args:
-            real_ulf (torch.Tensor): Description.
-            target_hf (Optional[torch.Tensor]): Description.
-            discriminator (nn.Module): Description.
-            epoch (int): Description.
-            iteration (int): Description.
-            losses_dict (dict[str, torch.Tensor]): Description.
-        Returns:
-            Any: Description.
-        """
 
         def closure():
-            """closure.
-
-            Returns:
-                Any: Description.
-            """
+            set_critic_trainable(discriminator, True)
             with torch.no_grad():
                 fake_hf = self.env.generator(real_ulf).detach()
 

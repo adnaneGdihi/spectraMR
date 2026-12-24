@@ -8,6 +8,7 @@ optimizers, EMA, schedulers, scaler, RNG.
 from __future__ import annotations
 
 import logging
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -25,8 +26,15 @@ from spectramr.infrastructure.checkpointing.capture import (
     resolve_scaler,
     strategy_models,
 )
+from spectramr.infrastructure.checkpointing.chain_guard import check_chain_device
 from spectramr.infrastructure.checkpointing.key_drift import drift_hint
+from spectramr.infrastructure.checkpointing.manifest import require_manifest
 from spectramr.infrastructure.checkpointing.restore import CheckpointPartMissingError
+from spectramr.infrastructure.checkpointing.seed_guard import (
+    SeedRecordMissingError,
+    SeedRuleMismatchError,
+    check_seed_record,
+)
 from spectramr.infrastructure.checkpointing.topology import check_resume_topology
 from spectramr.infrastructure.distributed.checkpoint_adapters import resolve_checkpoint_adapter
 from spectramr.infrastructure.distributed.distributed_training import RankUtility
@@ -43,6 +51,8 @@ class ResumeResult:
     step: int
     early_stopping: dict[str, Any] | None
     reason: str
+    #: The loader position the file recorded; None for files written before it was.
+    data_position: dict[str, int] | None = None
 
 
 def _gate(checkpoint_cfg: Any, name: str) -> bool:
@@ -51,10 +61,24 @@ def _gate(checkpoint_cfg: Any, name: str) -> bool:
 
 
 def _restore_rng(rng: dict[str, Any] | None) -> None:
-    # The file holds rank 0's streams only; replaying them on every rank would give all
-    # ranks one augmentation sequence, which train.py's rank-offset seeding prevents.
-    # Rank 0's model-parallel peers drive the same data shard and must draw the same
-    # timesteps and noise, so every rank with data-parallel index 0 restores it.
+    # Each rank takes its own stream when the file carries every rank's at this world size.
+    ranks = rng.get("ranks") if rng else None
+    world = RankUtility.get_world_size()
+    if ranks is not None and len(ranks) == world:
+        restore_rng_state(ranks[RankUtility.get_rank()])
+        logger.info("[RNG] rank %d restored its own stream", RankUtility.get_rank())
+        return
+    if ranks is not None:
+        logger.warning(
+            "[RNG] the checkpoint carries %d rank stream(s) but this run has %d rank(s); "
+            "falling back to rank 0's stream, so the stochastic trajectory changes.",
+            len(ranks),
+            world,
+        )
+    # Otherwise the file holds rank 0's streams only; replaying them on every rank would
+    # give all ranks one augmentation sequence, which train.py's rank-offset seeding
+    # prevents. Rank 0's model-parallel peers drive the same data shard and must draw the
+    # same timesteps and noise, so every rank with data-parallel index 0 restores it.
     if rng and RankUtility.is_main_rank():
         restore_rng_state(rng)
         logger.info("Restored RNG state (torch + cuda + numpy + python)")
@@ -122,7 +146,13 @@ def _refuse_missing_native_state(
 
 
 def resume(
-    path: str | Path, pipeline: Any, *, strategy: Any, parallel: Any, config: Any
+    path: str | Path,
+    pipeline: Any,
+    *,
+    strategy: Any,
+    parallel: Any,
+    config: Any,
+    validate_only: bool = False,
 ) -> ResumeResult:
     """Restore everything ``path`` holds into the run.
 
@@ -138,10 +168,20 @@ def resume(
         raise ValueError("Pipeline must be set before loading")
     state: dict[str, Any] | None = None
     live: dict[str, Any] | None = None
+    horizon = ExitStack()
     try:
         logger.info("Loading checkpoint: %s", path)
         state = codecs.read(path)
         meta = state["meta"]
+        check_seed_record(meta, path, validate_only=validate_only)
+        check_chain_device(meta, pipeline, path, validate_only=validate_only)
+        require_manifest(meta, context="resume")
+        # Lazy: the stamp module sits under models.generators, whose package import is heavy.
+        from spectramr.infrastructure.checkpointing.horizon_evidence import (
+            checkpoint_horizon_scope,
+        )
+
+        horizon.enter_context(checkpoint_horizon_scope(path, meta, resume=True))
         checkpoint_cfg = getattr(config, "checkpoint", None)
         # Before the collective sharded restore, so a backend swap fails fast.
         check_resume_topology(meta.get("topology"), checkpoint_cfg, parallel, source=path)
@@ -235,6 +275,7 @@ def resume(
             step=meta["step"],
             early_stopping=state.get("early_stopping"),
             reason=meta["reason"],
+            data_position=meta.get("data_position"),
         )
     except Exception as exc:
         # The file and the type are part of the message: str(KeyError(0)) is a bare "0" (#2902).
@@ -248,6 +289,8 @@ def resume(
             f"Failed to load checkpoint {path}: {type(exc).__name__}: {exc}"
             + (f"\n{hint}" if hint else "")
         ) from exc
+    finally:
+        horizon.close()
 
 
-__all__ = ["ResumeResult", "resume"]
+__all__ = ["ResumeResult", "SeedRecordMissingError", "SeedRuleMismatchError", "resume"]

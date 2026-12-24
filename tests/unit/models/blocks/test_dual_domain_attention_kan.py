@@ -12,6 +12,8 @@ CPU-only, on tiny tensors (<= 128x128 with a handful of channels).
 
 from __future__ import annotations
 
+import math
+
 import pytest
 import torch
 
@@ -24,6 +26,7 @@ from spectramr.models.blocks.dual_domain_attention_kan import (
     _haar_decompose_2d,
     _haar_reconstruct_2d,
     _interleaved_to_complex,
+    _qk_normalise,
 )
 from spectramr.models.blocks.dual_domain_attention_kan import (
     KANGatedDualDomainAttention as _KANGatedDualDomainAttention,
@@ -194,6 +197,14 @@ class TestRadialBandAttention:
 
 
 class TestCrossDomainAttention:
+    def test_odd_crop_of_an_even_grid_is_centred_on_dc(self):
+        """A 5x5 crop of a 10x10 grid covers rows 3..7, so DC (row 5) is its centre bin."""
+        torch.manual_seed(0)
+        block = CrossDomainAttention(channels=4, num_heads=2, max_tokens=25)
+        k = torch.complex(torch.randn(1, 4, 10, 10), torch.randn(1, 4, 10, 10))
+        rows = block(k, k).abs().sum(dim=(0, 1, 3)).nonzero().flatten().tolist()
+        assert rows == [3, 4, 5, 6, 7]
+
     def test_forward_shape(self):
         block = CrossDomainAttention(channels=4, num_heads=2)
         h = torch.complex(torch.randn(1, 4, 8, 8), torch.randn(1, 4, 8, 8))
@@ -351,12 +362,30 @@ class TestKANGatedDualDomainAttention:
         with pytest.raises(ValueError, match="max_dense_attn_tokens"):
             KANGatedDualDomainAttention(in_channels=8, max_dense_attn_tokens=0)
 
-    def test_init_falls_back_for_indivisible_heads(self):
-        """num_heads is reduced (halved) until it divides complex_channels."""
-        block = KANGatedDualDomainAttention(in_channels=4, num_heads=4)
-        # complex_channels = 2; num_heads=4 -> 2 -> 1 (since 2 % 2 == 0, stops at 2)
-        assert block.num_heads in (1, 2)
-        assert block.complex_channels % block.num_heads == 0
+    def test_init_raises_for_indivisible_heads(self):
+        """An undivisible num_heads raises; it is never silently halved."""
+        with pytest.raises(ValueError, match="must divide complex_channels"):
+            KANGatedDualDomainAttention(in_channels=4, num_heads=4)
+        with pytest.raises(ValueError, match="must divide complex_channels"):
+            WaveletFreqAttentionBlock(in_channels=4, num_heads=4, feature_domain="image")
+
+    def test_multiscale_logs_once_when_bands_take_linear_path(self, caplog):
+        block = MultiScaleFreqBandAttention(channels=4, num_heads=2, num_levels=1, max_tokens=4)
+        x = torch.complex(torch.randn(1, 4, 8, 8), torch.randn(1, 4, 8, 8))
+        with caplog.at_level("INFO"):
+            block(x)
+            block(x)
+        assert sum("linear attention" in r.getMessage() for r in caplog.records) == 1
+
+    def test_multiscale_topk_refuses_a_band_on_the_linear_kernel(self):
+        """The linear kernel builds no score matrix, so a declared top-k cannot run there."""
+        x = torch.complex(torch.randn(1, 4, 8, 8), torch.randn(1, 4, 8, 8))
+        block = MultiScaleFreqBandAttention(
+            channels=4, num_heads=2, num_levels=1, score_fn="topk", max_tokens=4
+        )
+        with pytest.raises(ValueError, match="cannot apply score_fn='topk'"):
+            block(x)
+        MultiScaleFreqBandAttention(channels=4, num_heads=2, score_fn="topk", max_tokens=16)(x)
 
     def test_forward_shape_no_time_emb(self):
         block = KANGatedDualDomainAttention(in_channels=8, time_embedding_dim=None)
@@ -518,8 +547,10 @@ class TestKANGatedDualDomainAttention:
         assert out.shape == x.shape
 
     def test_smap_film_changes_output_when_stash_present(self):
-        """Tier 3.1: stashing S-maps and re-running changes the block output."""
+        """Tier 3.1: once FiLM leaves identity, stashing S-maps changes the block output."""
         block = KANGatedDualDomainAttention(in_channels=8, condition_on_smaps=True)
+        with torch.no_grad():  # a trained FiLM: off its zero init
+            torch.nn.init.normal_(block.smap_film_proj[-1].weight, std=0.5)
         x = torch.randn(2, 8, 8, 8)
         with torch.no_grad():
             out_no_smap = block(x)
@@ -806,8 +837,8 @@ class TestFeatureDomainContract:
         torch.testing.assert_close(got_gap, expected_gap)
 
     def test_smap_film_fires_in_both_modes(self):
-        """S-map FiLM changes the output in both domains (gamma/beta applied to
-        attn_k in whatever frame it is composed)."""
+        """A trained S-map FiLM changes the output in both domains (gamma in both;
+        beta only in image features, where it is not an image-centre delta)."""
         class FakeGen:
             pass
 
@@ -817,6 +848,8 @@ class TestFeatureDomainContract:
                 in_channels=8, num_heads=2, num_bands=4, time_embedding_dim=0,
                 condition_on_smaps=True, feature_domain=fd,
             ).eval()
+            with torch.no_grad():  # off the zero (identity) init
+                torch.nn.init.normal_(plain.smap_film_proj[-1].weight, std=0.5)
             x = torch.randn(2, 8, 8, 8)
             with torch.no_grad():
                 out_no_stash = plain(x)  # no parent stash -> FiLM inert
@@ -927,7 +960,7 @@ class TestRadialBandCap:
         ).eval()
 
     def test_every_row_of_a_capped_band_is_attended_in_both_halves(self):
-        from spectramr.models.blocks.kspace_attention_kernels import conjugate_partner
+        from spectramr.models.blocks.kspace_grid_geometry import conjugate_partner
 
         block = self._block()
         with torch.no_grad():
@@ -1101,3 +1134,250 @@ class TestWaveletDetail:
         assert k_delta(gated)[acquired].abs().max() < 1e-5
         assert k_delta(gated)[~acquired].abs().max() > 1e-4
         assert k_delta(ungated)[acquired].abs().max() > 1e-4  # planted: no gate
+
+
+class TestSmapFilmIsIdentityAtInitAndPutsNoBlobInKspace:
+    """The FiLM must start as identity, and its shift must not become an image-centre delta."""
+
+    @staticmethod
+    def _stash(block, batch: int) -> None:
+        class FakeGen:
+            pass
+
+        gen = FakeGen()
+        gen._current_smaps = torch.complex(torch.randn(batch, 4, 8, 8), torch.randn(batch, 4, 8, 8))
+        block._parent_generator = gen
+
+    def test_identity_at_init(self):
+        """PLANTED: the default nn.Linear init gave |beta| ~ 0.2 and |gamma - 1| ~ 0.2 at step 0."""
+        torch.manual_seed(0)
+        block = KANGatedDualDomainAttention(in_channels=8, condition_on_smaps=True)
+        x = torch.randn(2, 8, 8, 8)
+        with torch.no_grad():
+            plain = block(x)
+            self._stash(block, 2)
+            conditioned = block(x)
+        torch.testing.assert_close(conditioned, plain)
+
+    @pytest.mark.parametrize(("domain", "shift_reaches_output"), [("kspace", False), ("image", True)])
+    def test_beta_is_dropped_only_in_kspace_features(self, domain, shift_reaches_output):
+        """PLANTED: a constant k-space beta is a delta at the image centre (the attn_kan_smap blob)."""
+        torch.manual_seed(0)
+        block = KANGatedDualDomainAttention(in_channels=8, condition_on_smaps=True, feature_domain=domain)
+        c = block.complex_channels
+        with torch.no_grad():
+            block.smap_film_proj[-1].bias[2 * c :] = 1.0  # beta only; gamma stays 1
+        x = torch.randn(2, 8, 8, 8)
+        with torch.no_grad():
+            plain = block(x)
+            self._stash(block, 2)
+            conditioned = block(x)
+        assert (not torch.allclose(conditioned, plain)) is shift_reaches_output
+
+    @pytest.mark.parametrize("domain", ["kspace", "image"])
+    def test_film_head_keeps_its_width_so_old_checkpoints_load(self, domain):
+        """Shrinking the head in k-space would break every resume of a condition_on_smaps run."""
+        torch.manual_seed(0)
+        old = KANGatedDualDomainAttention(in_channels=8, condition_on_smaps=True, feature_domain=domain)
+        new = KANGatedDualDomainAttention(in_channels=8, condition_on_smaps=True, feature_domain=domain)
+        assert new.smap_film_proj[-1].out_features == 4 * new.complex_channels
+        new.load_state_dict(old.state_dict())  # strict: same keys and shapes
+
+
+def test_complex_mha_softmax_sdpa_matches_explicit_path():
+    from spectramr.models.blocks.dual_domain_attention_kan import (
+        ComplexMHA,
+        _complex_weighted_sum,
+        _phase_aware_real_scores,
+    )
+
+    torch.manual_seed(0)
+    mha = ComplexMHA(8, num_heads=2)
+    seq = torch.complex(torch.randn(2, 20, 8), torch.randn(2, 20, 8))
+    ctx = torch.complex(torch.randn(2, 13, 8), torch.randn(2, 13, 8))
+    for context in (None, ctx):
+        q, k, v = mha._qkv(seq, context)
+        q = q * mha._temperature()
+        explicit = mha._output(
+            _complex_weighted_sum(
+                torch.softmax(_phase_aware_real_scores(q, k, 1.0), dim=-1), v
+            )
+        )
+        assert torch.allclose(mha(seq, context=context), explicit, atol=1e-5, rtol=1e-4)
+
+
+def test_complex_mha_chunked_queries_match_unchunked():
+    from spectramr.models.blocks.dual_domain_attention_kan import ComplexMHA
+
+    torch.manual_seed(0)
+    mha = ComplexMHA(8, num_heads=2)
+    seq = torch.complex(torch.randn(2, 20, 8), torch.randn(2, 20, 8))
+    whole = mha(seq)
+    mha._query_chunk = 7  # 20 queries -> chunks of 7, 7, 6 against the shared stacked k and v
+    assert torch.allclose(mha(seq), whole, atol=1e-6, rtol=1e-5)
+
+
+class TestTopKGatherAndHaarParity:
+    """The gathered top-k and the stack-based Haar inverse equal the formulas they replaced."""
+
+    def test_topk_gather_equals_the_masked_dense_softmax_with_gradients(self) -> None:
+        from spectramr.models.blocks.dual_domain_attention_kan import (
+            ComplexMHA,
+            _complex_weighted_sum,
+            _phase_aware_real_scores,
+        )
+
+        torch.manual_seed(0)
+        m = ComplexMHA(16, 2, score_fn="topk", topk_k=5).double()
+        seq = torch.randn(2, 40, 16, dtype=torch.complex128, requires_grad=True)
+
+        def masked(s):
+            q, k, v = m._qkv(s, None)
+            scores = _phase_aware_real_scores(q * m._temperature(), k, 1.0)
+            thr = scores.topk(5, dim=-1).values[..., -1:].detach()
+            attn = torch.softmax(scores.masked_fill(scores < thr, float("-inf")), dim=-1)
+            return m._output(_complex_weighted_sum(attn, v))
+
+        fast, ref = m(seq), masked(seq)
+        torch.testing.assert_close(fast, ref, rtol=0, atol=1e-12)
+        loss = lambda o: o.real.square().sum() + o.imag.square().sum()  # noqa: E731
+        g_fast = torch.autograd.grad(loss(fast), [seq, *m.parameters()])
+        g_ref = torch.autograd.grad(loss(ref), [seq, *m.parameters()])
+        for a, b in zip(g_fast, g_ref, strict=True):
+            torch.testing.assert_close(a, b, rtol=0, atol=1e-10)
+
+    def test_topk_keeps_exactly_k_keys_on_ties_in_forward_and_weights(self) -> None:
+        from spectramr.models.blocks.dual_domain_attention_kan import ComplexMHA
+
+        torch.manual_seed(0)
+        m = ComplexMHA(8, 2, score_fn="topk", topk_k=3).double()
+        row = torch.randn(1, 1, 8, dtype=torch.complex128)
+        seq = torch.cat([row.expand(1, 6, 8), torch.randn(1, 4, 8, dtype=torch.complex128)], 1)
+        w = m.attention_weights(seq)
+        assert ((w > 0).sum(-1) == 3).all()
+        _, _, v = m._qkv(seq, None)
+        want = m._output(torch.complex(w @ v.real, w @ v.imag))
+        torch.testing.assert_close(m(seq), want, rtol=0, atol=1e-12)
+
+    def test_topk_keeping_every_key_is_the_full_softmax(self) -> None:
+        from spectramr.models.blocks.dual_domain_attention_kan import ComplexMHA
+
+        torch.manual_seed(0)
+        m = ComplexMHA(8, 2, score_fn="topk", topk_k=64).double()  # k >= N keeps every key
+        seq = torch.randn(1, 10, 8, dtype=torch.complex128)
+        w = m.attention_weights(seq)
+        assert (w > 0).all()
+        _, _, v = m._qkv(seq, None)
+        want = m._output(torch.complex(w @ v.real, w @ v.imag))
+        torch.testing.assert_close(m(seq), want, rtol=0, atol=1e-12)
+
+    def test_topk_gemv_equals_the_weighted_row_sum(self) -> None:
+        from spectramr.models.blocks.dual_domain_attention_kan import _topk_attend
+
+        torch.manual_seed(0)
+        scores = torch.randn(2, 3, 9, 16, dtype=torch.float64)
+        v_ri = torch.randn(2, 3, 16, 6, dtype=torch.float64)
+        vals, idx = scores.topk(4, dim=-1)
+        rows = torch.gather(v_ri, 2, idx.reshape(2, 3, 36, 1).expand(-1, -1, -1, 6)).view(2, 3, 9, 4, 6)
+        out = (torch.softmax(vals, dim=-1).unsqueeze(-1) * rows).sum(dim=-2)
+        want = torch.complex(out[..., :3], out[..., 3:])
+        torch.testing.assert_close(_topk_attend(scores, v_ri, 4), want, rtol=0, atol=1e-12)
+
+    def test_haar_reconstruct_is_bitwise_the_strided_write_inverse(self) -> None:
+        from spectramr.models.blocks.dual_domain_attention_kan import (
+            _haar_decompose_2d,
+            _haar_reconstruct_2d,
+        )
+
+        def strided(LL, LH, HL, HH):  # noqa: N803 -- wavelet band names
+            r = 1.0 / math.sqrt(2.0)
+            a = torch.zeros_like(LL).repeat_interleave(2, dim=-1)
+            d = torch.zeros_like(LL).repeat_interleave(2, dim=-1)
+            a[..., :, 0::2], a[..., :, 1::2] = (LL + LH) * r, (LL - LH) * r
+            d[..., :, 0::2], d[..., :, 1::2] = (HL + HH) * r, (HL - HH) * r
+            out = LL.new_zeros(*LL.shape[:-2], LL.shape[-2] * 2, LL.shape[-1] * 2)
+            out[..., 0::2, :], out[..., 1::2, :] = (a + d) * r, (a - d) * r
+            return out
+
+        for dtype in (torch.float32, torch.complex64):
+            x = torch.randn(2, 3, 8, 12, dtype=dtype)
+            bands = _haar_decompose_2d(x)
+            assert torch.equal(_haar_reconstruct_2d(*bands), strided(*bands))
+
+
+def test_dense_complex_mha_takes_the_chunked_path_where_preferred(monkeypatch) -> None:
+    """The cuBLAS chunked attention replaces SDPA when the device prefers it; same output."""
+    import spectramr.models.blocks.dual_domain_attention_kan as mod
+
+    torch.manual_seed(0)
+    m = ComplexMHA(8, num_heads=2).double()
+    seq = torch.randn(1, 12, 8, dtype=torch.cdouble)
+    want = m(seq)
+    calls = []
+    real = mod.chunked_softmax_attention
+    monkeypatch.setattr(mod, "prefers_chunked_attention", lambda _t: True)
+    monkeypatch.setattr(
+        mod, "chunked_softmax_attention", lambda *a, **kw: calls.append(1) or real(*a, **kw)
+    )
+    torch.testing.assert_close(m(seq), want, rtol=0, atol=1e-12)
+    assert calls
+
+
+def _stacked_project(proj, seq, channels):
+    """The previous projection: cat (real, imag), Linear, split back to complex."""
+    out = proj(torch.cat([seq.real, seq.imag], dim=-1))
+    return torch.complex(out[..., :channels], out[..., channels:])
+
+
+@pytest.mark.parametrize("with_context", [False, True])
+def test_complex_mha_projections_match_the_stacked_layout(with_context) -> None:
+    """The interleaved weights compute the same Linear on the same (Re, Im) features."""
+    torch.manual_seed(0)
+    c = 8
+    m = ComplexMHA(c, num_heads=2).double()
+    seq = torch.randn(2, 5, c, dtype=torch.cdouble)
+    ctx = torch.randn(2, 7, c, dtype=torch.cdouble) if with_context else None
+    q, k, v = m._qkv(seq, ctx)
+    src = seq if ctx is None else ctx
+    want_q = m._heads(_stacked_project(m.q_proj, seq, c))
+    want_k = m._heads(_stacked_project(m.k_proj, src, c))
+    want_v = m._heads(_stacked_project(m.v_proj, src, c))
+    torch.testing.assert_close(v, want_v, rtol=0, atol=1e-12)
+    for got, raw in ((q, want_q), (k, want_k)):
+        torch.testing.assert_close(got, _qk_normalise(raw), rtol=0, atol=1e-12)
+    out = torch.randn(2, 2, 5, c // 2, dtype=torch.cdouble)
+    want_out = _stacked_project(m.out_proj, out.transpose(1, 2).reshape(2, 5, c), c)
+    torch.testing.assert_close(m._output(out), want_out, rtol=0, atol=1e-12)
+
+
+def test_complex_mha_runs_in_double() -> None:
+    """fp64 through dense and linear forms (the linear kernel used to reject it)."""
+    torch.manual_seed(0)
+    m = ComplexMHA(8, num_heads=2).double()
+    seq = torch.randn(1, 6, 8, dtype=torch.cdouble)
+    assert m(seq).dtype == torch.cdouble
+    assert m.forward_linear(seq).dtype == torch.cdouble
+
+
+@pytest.mark.parametrize("block", ["radial", "wavelet"])
+def test_bands_share_one_weight_assembly(block, monkeypatch) -> None:
+    """The interleaved weights are built once per level, not once per band, and equal the gather."""
+    torch.manual_seed(0)
+    c = 4
+    if block == "radial":
+        m = RadialBandAttention(c, num_heads=2, num_bands=4)
+    else:
+        m = MultiScaleFreqBandAttention(c, num_heads=2)
+    attn = next(a for a in m.modules() if isinstance(a, ComplexMHA))
+    idx = torch.stack([torch.arange(c), torch.arange(c) + c], 1).flatten()
+    weights = dict(attn.named_parameters())
+    want = torch.cat([weights[f"{p}_proj.weight"][idx][:, idx] for p in "qkv"])
+    assert torch.equal(attn.self_attention_weights()[0], want)
+
+    calls = []
+    real = ComplexMHA._interleaved_weight
+    monkeypatch.setattr(
+        ComplexMHA, "_interleaved_weight", lambda self, *p: calls.append(len(p)) or real(self, *p)
+    )
+    m(torch.randn(1, c, 16, 16, dtype=torch.complex64))
+    assert calls == [3, 1]

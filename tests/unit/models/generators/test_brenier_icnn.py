@@ -10,7 +10,7 @@ from tests.utils.repo_scripts import require_repo_file
 
 
 def _net(**kw) -> BrenierICNN:
-    return BrenierICNN(hidden_channels=16, n_layers=3, **kw)
+    return BrenierICNN(hidden_channels=16, num_layers=3, **kw)
 
 
 def test_forward_shape_and_near_identity_init() -> None:
@@ -87,7 +87,7 @@ def test_synthetic_forward_probe_passes_for_both_arms() -> None:
 
 
 def test_intensity_adaptation_passes_through_to_icnn() -> None:
-    m = BrenierICNN(hidden_channels=16, n_layers=3, intensity_adaptation="transfer")
+    m = BrenierICNN(hidden_channels=16, num_layers=3, intensity_adaptation="transfer")
     assert m.icnn.intensity_adaptation == "transfer"
 
 
@@ -99,7 +99,7 @@ def test_unknown_intensity_adaptation_raises() -> None:
 def test_transfer_arm_is_monotone_in_input() -> None:
     # Route 2 (field-conditioned monotone intensity transfer) stays a valid Brenier map.
     torch.manual_seed(0)
-    m = BrenierICNN(hidden_channels=16, n_layers=3, intensity_adaptation="transfer").eval()
+    m = BrenierICNN(hidden_channels=16, num_layers=3, intensity_adaptation="transfer").eval()
     with torch.no_grad():
         for p in m.icnn.transfer_mlp.parameters():
             p.normal_(0.0, 0.5)

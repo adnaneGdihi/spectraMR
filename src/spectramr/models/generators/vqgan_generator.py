@@ -34,7 +34,7 @@ class VQGANGenerator(nn.Module, IGenerator):
         out_channels: int = 1,
         codebook_size: int = 1024,
         embedding_dim: int = 256,
-        hiddein_channels: int = 128,
+        hidden_channels: int = 128,
         num_embeddings: int = 1024,
         commitment_cost: float = 0.25,
         num_layers: int = 4,
@@ -47,7 +47,6 @@ class VQGANGenerator(nn.Module, IGenerator):
         perceptual_weight: float = 0.35,
         lpips_weight: float = 0.15,
         adversarial_weight: float = 0.05,
-        **kwargs,
     ):
         """Initialize VQGAN Generator.
 
@@ -56,7 +55,7 @@ class VQGANGenerator(nn.Module, IGenerator):
             out_channels: Number of output channels
             codebook_size: Alias for num_embeddings (number of codebook entries)
             embedding_dim: Dimension of each codebook entry
-            hiddein_channels: Number of hidden channels in encoder/decoder
+            hidden_channels: Number of hidden channels in encoder/decoder
             num_embeddings: Number of codebook entries (alternative parameter name)
             commitment_cost: Weight for commitment loss
             num_layers: Number of encoder/decoder layers
@@ -69,7 +68,6 @@ class VQGANGenerator(nn.Module, IGenerator):
             perceptual_weight: Weight for perceptual loss
             lpips_weight: Weight for LPIPS loss
             adversarial_weight: Weight for adversarial loss
-            **kwargs: Additional keyword arguments (ignored for compatibility)
 
         """
         super().__init__()
@@ -84,10 +82,6 @@ class VQGANGenerator(nn.Module, IGenerator):
             if codebook_size != 1024:
                 actual_num_embeddings = codebook_size
 
-        actual_embedding_dim = embedding_dim
-        if embedding_dim != 256 or len(kwargs.get("embedding_dim", [])) == 0:
-            actual_embedding_dim = embedding_dim
-
         # Store loss weights
         self.reconstruction_weight = reconstruction_weight
         self.perceptual_weight = perceptual_weight
@@ -99,9 +93,9 @@ class VQGANGenerator(nn.Module, IGenerator):
         self.model = VQGAN(
             in_channels=in_channels,
             out_channels=out_channels,
-            hiddein_channels=hiddein_channels,
+            hiddein_channels=hidden_channels,
             num_embeddings=actual_num_embeddings,
-            embedding_dim=actual_embedding_dim,
+            embedding_dim=embedding_dim,
             commitment_cost=commitment_cost,
             num_layers=num_layers,
             downsample_factor=downsample_factor,
@@ -231,7 +225,7 @@ def create_vqgan_generator(
     out_channels: int = 1,
     codebook_size: int = 1024,
     embedding_dim: int = 256,
-    hiddein_channels: int = 128,
+    hidden_channels: int = 128,
     num_embeddings: int = 1024,
     commitment_cost: float = 0.25,
     num_layers: int = 4,
@@ -253,7 +247,7 @@ def create_vqgan_generator(
         out_channels: Number of output channels
         codebook_size: Alias for num_embeddings (number of codebook entries)
         embedding_dim: Dimension of each codebook entry
-        hiddein_channels: Number of hidden channels in encoder/decoder
+        hidden_channels: Number of hidden channels in encoder/decoder
         num_embeddings: Number of codebook entries (alternative parameter name)
         commitment_cost: Weight for commitment loss
         num_layers: Number of encoder/decoder layers
@@ -277,7 +271,7 @@ def create_vqgan_generator(
         out_channels=out_channels,
         codebook_size=codebook_size,
         embedding_dim=embedding_dim,
-        hiddein_channels=hiddein_channels,
+        hidden_channels=hidden_channels,
         num_embeddings=num_embeddings,
         commitment_cost=commitment_cost,
         num_layers=num_layers,

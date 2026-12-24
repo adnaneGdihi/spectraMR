@@ -145,7 +145,7 @@ Two things no checkpoint carries, and both are silent:
 * **the dataloader's within-epoch position** — the epoch is recomputed from
   ``global_step``, but the sampler restarts at that epoch's beginning, so a
   resume mid-epoch replays samples it has already seen;
-* **the config** — ``meta.config_fingerprint`` records it, but nothing compares
+* **the config** — ``meta.manifest.run.config_fingerprint`` records it, but nothing compares
   the resumed configuration against it, so an edited YAML resumes without comment.
 
 Under DDP the file holds rank 0's RNG streams, since only rank 0 reaches the
@@ -191,8 +191,7 @@ blocks, at WARNING and in the result's ``config_source``), not used.
 
    ``predict`` (``--model``) runs the same pipeline through the same preamble
    (ledger, seed, determinism policy, accelerator resolution) and takes the
-   same ``--from-yaml``; ``infer-dataset`` is a back-compat alias for ``infer``.
-   An artifact carrying no ``_declared`` block falls back to the YAML, with a
+   same ``--from-yaml``. An artifact carrying no ``_declared`` block falls back to the YAML, with a
    warning; without a YAML the run refuses.
 
 **Hard data consistency at predict.** With
@@ -254,20 +253,16 @@ the arms **sequentially in-process**; for many arms or long runs use ``campaign`
        --vary objectives.reconstruction.lambda_l1=0.5 \
        --max-iterations 2000 --output-dir experiments/results/exp_ablation --device cuda
 
-**Hyperparameter optimization** — Optuna-backed search over a base config. Each
+**Hyperparameter optimization** — Optuna-backed search declared in one study file
+(``*.hpo.yaml``) that names the base arm, the objective and the parameters. Each
 trial spawns a **separate trainer subprocess** so one trial crash (NaN / OOM)
-can't poison the study. Define what may vary with a built-in preset or a search-
-space YAML; with neither, every trial runs the base config unchanged.
+can't poison the study. See ``docs/hpo_guide.md``.
 
 .. code-block:: bash
 
-   spectramr hpo --list-presets                       # discover built-in search spaces
-   spectramr hpo --list-schema-paths                  # every tunable dotted-path key
-   spectramr hpo --print-template > my_space.yaml     # starter search-space YAML
-
-   spectramr hpo -c base.yaml -m unet --n-trials 50 \
-       --search-preset lr_wd_curriculum --sampler tpe --pruner hyperband \
-       --objective-metric val_loss --max-iter 30000 --device cuda
+   spectramr hpo S.hpo.yaml --check                   # resolve and validate, run no trial
+   spectramr hpo S.hpo.yaml                           # run (resumes an existing study)
+   spectramr hpo S.hpo.yaml --num-trials 50 --timeout-hours 12 --output-dir D --seed 3
 
 **Distributed (DDP)** — launched through ``torchrun``; the verb itself just wires
 the DDP pipeline. The import-time env setup (cache root, thread isolation,
@@ -284,7 +279,7 @@ Utility modes
 .. code-block:: bash
 
    spectramr benchmark --suite all          # quality / throughput / memory micro-benchmarks
-   spectramr export --model best.safetensors --config exp.yaml --format onnx   # ONNX / TorchScript
+   spectramr export --model best.safetensors --config exp.yaml --format onnx   # writes best.onnx / best.torchscript.pt
    spectramr list-features --module models --format markdown          # what's registered
    spectramr meta-evaluate ...              # rank a metric set (see meta-evaluation docs)
 

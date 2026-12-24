@@ -31,36 +31,11 @@ class AbsolutePositionEmbedder(nn.Module):
     """
 
     def __init__(self, dim: int, max_seq_len: int = 5000):
-        """__init__.
-
-        Args:
-            dim (int): Description.
-            max_seq_len (int): Description.
-        """
         super().__init__()
         self.emb = nn.Embedding(max_seq_len, dim)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # x: [B, L, C]
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for AbsolutePositionEmbedder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         t = torch.arange(x.shape[1], device=x.device)
         return x + self.emb(t)
 
@@ -71,12 +46,6 @@ class RotaryEmbedding(nn.Module):
     """
 
     def __init__(self, dim: int, max_seq_len: int = 2048):
-        """__init__.
-
-        Args:
-            dim (int): Description.
-            max_seq_len (int): Description.
-        """
         super().__init__()
         inv_freq = 1.0 / (10000 ** (torch.arange(0, dim, 2).float() / dim))
         self.register_buffer("inv_freq", inv_freq)
@@ -85,27 +54,6 @@ class RotaryEmbedding(nn.Module):
         # Generate frequencies for the sequence length
         # x: [B, H, W, D, C] or [N, L, C]
         # We assume x is [N_win, L, Heads, HeadDim] during attention or we pass L directly
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            seq_dim (int): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for RotaryEmbedding.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            seq_dim (int): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         seq_len = x.shape[seq_dim]
         t = torch.arange(seq_len, device=x.device, dtype=self.inv_freq.dtype)
         freqs = torch.einsum("i,j->ij", t, self.inv_freq)
@@ -154,13 +102,6 @@ class WindowAttention3D(nn.Module):
     """Window based multi-head self attention (W-MSA) with RoPE."""
 
     def __init__(self, dim, num_heads, window_size=7):
-        """__init__.
-
-        Args:
-            dim (Any): Description.
-            num_heads (Any): Description.
-            window_size (Any): Description.
-        """
         super().__init__()
         self.dim = dim
         self.num_heads = num_heads
@@ -176,25 +117,6 @@ class WindowAttention3D(nn.Module):
 
     def forward(self, x):
         # x: [B_, L, C]  (B_ = Batch * N_Windows)
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for WindowAttention3D.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         B_, L, C = x.shape
 
         qkv = self.qkv(x).reshape(B_, L, 3, self.num_heads, self.head_dim).permute(2, 0, 1, 3, 4)
@@ -225,15 +147,6 @@ class SwinBlock3D(nn.Module):
     """SwinBlock3D class."""
 
     def __init__(self, dim, num_heads, window_size=7, shift_size=3, mlp_ratio=4.0):
-        """__init__.
-
-        Args:
-            dim (Any): Description.
-            num_heads (Any): Description.
-            window_size (Any): Description.
-            shift_size (Any): Description.
-            mlp_ratio (Any): Description.
-        """
         super().__init__()
         self.dim = dim
         self.num_heads = num_heads
@@ -248,13 +161,6 @@ class SwinBlock3D(nn.Module):
 
     def cyclic_shift(self, x):
         # x: [B, H, W, D, C]
-        """cyclic_shift.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-        """
         if self.shift_size > 0:
             return torch.roll(
                 x,
@@ -264,13 +170,6 @@ class SwinBlock3D(nn.Module):
         return x
 
     def cyclic_shift_reverse(self, x):
-        """cyclic_shift_reverse.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-        """
         if self.shift_size > 0:
             return torch.roll(
                 x,
@@ -318,25 +217,6 @@ class SwinBlock3D(nn.Module):
         # Optimized to keep it Channel First if possible, but Swin is easier Channels Last
         # The user's snippet expected: x = x.permute(0, 2, 3, 4, 1)
 
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for SwinBlock3D.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         shortcut = x
         B, C, H, W, D = x.shape
         x = x.permute(0, 2, 3, 4, 1)  # [B, H, W, D, C]
@@ -386,14 +266,6 @@ class TrellisLegacyBlock(nn.Module):
         mlp_ratio: float = 4.0,
         qkv_bias: bool = True,
     ) -> None:
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            num_heads (int): Description.
-            mlp_ratio (float): Description.
-            qkv_bias (bool): Description.
-        """
         super().__init__()
         self.norm1 = LayerNorm32(channels, elementwise_affine=True, eps=1e-6)
         # Using basic FeedForwardNet as placeholder for Attn in this legacy block
@@ -406,25 +278,6 @@ class TrellisLegacyBlock(nn.Module):
         self.mlp = FeedForwardNet(channels, mlp_ratio=mlp_ratio)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for TrellisLegacyBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         h = self.norm1(x)
         x = x + self.attn(h)
         h = self.norm2(x)

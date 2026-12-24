@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import h5py
 import numpy as np
 import torch
 
-from spectramr.data.datasets.m4raw_repetition_triplet import M4RawRepetitionTripletDataset
 from spectramr.data.m4raw_noise_units import noise_unit_rss, scan_noise_power
+from spectramr.data.m4raw_registration import NEX_REGISTRATION_ATTR
+from spectramr.data.nex_averaging import AVERAGE_MODE, AVERAGE_REGISTRATION
+from spectramr.data.plane.datasets.m4raw_repetition_triplet import M4RawRepetitionTripletDataset
+from tests.utils import h5_fixture as h5fx
 
 _PROTO = {
     "T1": {"TR": 500, "TE": 18.4, "TI": 0, "fa": 180, "etl": 1, "esp": "N/A"},
@@ -18,6 +20,7 @@ _PROTO = {
 }
 _SHIFT = {"T2": (0.0, 3.0, -2.0), "FLAIR": (1.0, 0.0, 4.0)}  # (slice, y, x) pixels
 _OFFSET = {"T2": 0, "FLAIR": 1}
+_STAMP = {NEX_REGISTRATION_ATTR: AVERAGE_REGISTRATION, "nex_average_mode": AVERAGE_MODE}  # what average_m4raw_nex.py writes
 
 
 def _header(p: dict) -> str:
@@ -43,7 +46,7 @@ def _kspace(seed: int, skipped_columns: int = 0) -> torch.Tensor:
 
 
 def _write(path: Path, contrast: str, k: torch.Tensor, **attrs) -> None:
-    with h5py.File(path, "w") as f:
+    with h5fx.File(path, "w") as f:
         f.create_dataset("kspace", data=k.numpy().astype(np.complex64))
         f["ismrmrd_header"] = np.bytes_(_header(_PROTO[contrast]).encode())
         f.attrs.update(attrs)
@@ -59,13 +62,14 @@ def _tree(tmp_path: Path, *, flair_reps: int = 2, skipped_columns: int = 0) -> d
             seed += 1
             _write(raw / f"s1_{contrast}0{r}.h5", contrast, _kspace(seed, skipped_columns))
     valid = np.array([False, True, True, False])
-    _write(a / "s1_T100.h5", "T1", _kspace(100), nex_average_count=2)
+    _write(a / "s1_T100.h5", "T1", _kspace(100), nex_average_count=2, **_STAMP)
     for contrast, root in (("T2", a), ("FLAIR", b)):
         _write(
             root / f"s1_{contrast}00.h5",
             contrast,
             _kspace(200 + len(contrast)),
             nex_average_count=2,
+            **_STAMP,
             registration_valid_slices=valid,
             registration_shift_px=np.asarray(_SHIFT[contrast]),
             registration_slice_offset=_OFFSET[contrast],
@@ -91,7 +95,7 @@ def test_the_t1_repetition_is_served_unshifted_in_noise_units(tmp_path: Path) ->
     ds = _ds(tmp_path)
     _, s = ds.records[0]
     raw = tmp_path / "raw" / "split" / "s1_T101.h5"
-    with h5py.File(raw, "r") as f:
+    with h5fx.File(raw, "r") as f:
         k = torch.from_numpy(f["kspace"][s])
     expected = noise_unit_rss(k, scan_noise_power(raw))
     assert torch.allclose(ds[0]["input"].data[0, ..., 0], expected, atol=1e-4)
@@ -101,7 +105,7 @@ def test_a_registered_repetition_takes_its_average_s_shift_and_slice_offset(tmp_
     ds = _ds(tmp_path)
     _, s = ds.records[0]
     raw = tmp_path / "raw" / "split" / "s1_FLAIR01.h5"
-    with h5py.File(raw, "r") as f:
+    with h5fx.File(raw, "r") as f:
         k = torch.from_numpy(f["kspace"][s - _OFFSET["FLAIR"]])
     image = noise_unit_rss(k, scan_noise_power(raw))
     dy, dx = int(_SHIFT["FLAIR"][1]), int(_SHIFT["FLAIR"][2])

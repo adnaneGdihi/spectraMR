@@ -35,11 +35,6 @@ class DatasetRegistry:
 
     @classmethod
     def list_datasets(cls) -> dict[str, DatasetEntity]:
-        """list_datasets.
-
-        Returns:
-            dict[str, DatasetEntity]: Description.
-        """
         return cls._registry.copy()
 
 

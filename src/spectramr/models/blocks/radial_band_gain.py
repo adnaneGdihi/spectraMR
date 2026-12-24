@@ -167,9 +167,7 @@ class RadialBandGain(nn.Module):
 
         # Mean amplitude per annulus, averaged over coils, per sample.
         amplitude = complex_k.abs().mean(dim=1)  # [B, H, W]
-        per_band = torch.stack(
-            [band_reduce(amplitude[i], index, inside, self.n_bands) for i in range(b)]
-        )
+        per_band = band_reduce(amplitude, index, inside, self.n_bands)
         per_band = per_band / counts.clamp_min(1.0)
 
         band_ids = torch.arange(self.n_bands, device=complex_k.device)

@@ -10,21 +10,30 @@ Training is denoising score matching on the VE-SDE ``x_t = x_0 + sigma(t) z``, `
 declared image losses on ``(D, x_0)`` are the objective. Validation reconstructs from a
 retrospective measurement ``y = m * fft2c(input)`` with the registered sampler named by
 ``physics.data_consistency.method`` (Chung and Ye, MedIA 2022).
+
+A generator whose backbone is a score prior (``score_prior``) gets the rung-scored engine of
+``score_sde_rung_scored`` instead: the same DSM objective on that backbone's network, with
+validation left to the cold cascade.
 """
 
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
-from torch import Tensor
+from torch import Tensor, nn
 
 from spectramr.core.module_utils import unwrap_model
 from spectramr.domain.exceptions import ConfigurationError
 from spectramr.infrastructure.physics.fft_ops import fft2c
 from spectramr.infrastructure.physics.sampling import MaskGenerator, MaskType
+from spectramr.infrastructure.training.strategies.score_field_undersampling import (
+    score_field_mask_seed,
+)
 from spectramr.infrastructure.training.strategies.score_sde_config import (
     line_axis,
+    objective_refusals,
     validate_score_sde_config,
 )
 from spectramr.models.diffusion.samplers import get_sampler
@@ -34,6 +43,16 @@ from spectramr.models.diffusion.samplers.pc_sampler_consistency import (
     SAMPLING_EPS,
 )
 from spectramr.models.diffusion.score_sde.sde import VESDE
+from spectramr.models.diffusion.score_sde.ve_parameterization import (
+    ve_denoise,
+    ve_score,
+    ve_sigma,
+)
+
+if TYPE_CHECKING:
+    from spectramr.infrastructure.training.strategies.score_sde_rung_scored import (
+        RungScoredEngine,
+    )
 
 
 def _flatten_depth(x: Tensor) -> Tensor:
@@ -46,8 +65,46 @@ def _flatten_depth(x: Tensor) -> Tensor:
     return x
 
 
+def dsm_losses(
+    strategy: Any,
+    clean: Tensor,
+    sde: VESDE,
+    denoise: Callable[[Tensor, Tensor], Tensor],
+    describe: dict[str, Any],
+    *,
+    sigma_weighted: bool,
+) -> dict[str, Tensor]:
+    """Denoising score matching: the declared image losses on ``(D(x_t, t), x_0)``.
+
+    ``sigma_weighted`` divides both by ``sigma(t)``, so a single mse term is
+    ``||D - x_0||^2 / sigma^2``, Song's ``lambda(sigma) = sigma^2`` weighting of the score loss.
+    """
+    t = torch.rand(clean.shape[0], device=clean.device) * (1.0 - SAMPLING_EPS) + SAMPLING_EPS
+    sigma = ve_sigma(sde, t, clean)
+    x_t = clean + sigma * torch.randn_like(clean)
+    strategy._declare_model_input(
+        {"model_input": x_t / torch.sqrt(1.0 + sigma**2), "noised": x_t, "target": clean},
+        in_kspace_keys=set(),
+        extra={"model_input_key": "model_input", "score_sde": describe},
+    )
+    denoised = denoise(x_t, t)
+    if sigma_weighted:
+        denoised, clean = denoised / sigma, clean / sigma
+    components: dict[str, Tensor] = {}
+    total = strategy._apply_builder_image_losses(denoised, clean, components)
+    if total is None:
+        raise ConfigurationError(
+            "The score-SDE objective is the declared image losses on the Tweedie denoiser, "
+            "and this arm declares none under losses.image_losses."
+        )
+    return {"loss_total": total, **components}
+
+
 class ScoreSDEEngine:
     """The VE-SDE objective and its conditional sampler, bound to one run's config."""
+
+    #: The strategy hands its validation step and prediction to :meth:`run_validation_step`.
+    owns_validation: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -94,33 +151,25 @@ class ScoreSDEEngine:
         }
 
     def denoise(self, gen: Any, x_t: Tensor, t: Tensor) -> Tensor:
-        sigma = self.sde.sigma(t).view(-1, *([1] * (x_t.dim() - 1)))
-        out = gen(x_t / torch.sqrt(1.0 + sigma**2), t * (self.num_timesteps - 1))
-        return out[0] if isinstance(out, tuple) else out
+        return ve_denoise(gen, self.sde, x_t, t, self.num_timesteps - 1, form="x0")
 
     def score(self, gen: Any, x: Tensor, t: Tensor) -> Tensor:
-        sigma = self.sde.sigma(t).view(-1, *([1] * (x.dim() - 1)))
-        return (self.denoise(gen, x, t) - x) / sigma**2
+        return ve_score(gen, self.sde, x, t, self.num_timesteps - 1, form="x0")
 
-    def losses(self, strategy: Any, target_batch: Tensor) -> dict[str, Tensor]:
-        clean = _flatten_depth(target_batch)
-        t = torch.rand(clean.shape[0], device=clean.device) * (1.0 - SAMPLING_EPS) + SAMPLING_EPS
-        sigma = self.sde.sigma(t).view(-1, *([1] * (clean.dim() - 1)))
-        x_t = clean + sigma * torch.randn_like(clean)
-        strategy._declare_model_input(
-            {"model_input": x_t / torch.sqrt(1.0 + sigma**2), "noised": x_t, "target": clean},
-            in_kspace_keys=set(),
-            extra={"model_input_key": "model_input", "score_sde": self.describe()},
+    def losses(
+        self, strategy: Any, target_batch: Tensor, batch_data: Any = None
+    ) -> dict[str, Tensor]:
+        """DSM on the delivered image; ``batch_data`` is read only by the rung-scored engine."""
+        del batch_data
+        gen = strategy.generator_model
+        return dsm_losses(
+            strategy,
+            _flatten_depth(target_batch),
+            self.sde,
+            lambda x_t, t: self.denoise(gen, x_t, t),
+            self.describe(),
+            sigma_weighted=False,
         )
-        denoised = self.denoise(strategy.generator_model, x_t, t)
-        components: dict[str, Tensor] = {}
-        total = strategy._apply_builder_image_losses(denoised, clean, components)
-        if total is None:
-            raise ConfigurationError(
-                "The score-SDE objective is the declared image losses on the Tweedie denoiser, "
-                "and this arm declares none under losses.image_losses."
-            )
-        return {"loss_total": total, **components}
 
     def _mask(self, h: int, w: int, device: torch.device) -> Tensor:
         key = (h, w, str(device))
@@ -151,11 +200,12 @@ class ScoreSDEEngine:
             score_fn=lambda z, t: self.score(gen, z, t),
             sde=self.sde,
             n_steps=self.sampling_steps,
+            consistency="grid_real",
             dc_weight=self.dc_weight,
         )
         return sampler.sample(fft2c(x) * mask, mask, shape=x.shape)
 
-    def validation_step(
+    def run_validation_step(
         self,
         strategy: Any,
         input_batch: Tensor,
@@ -192,33 +242,35 @@ class ScoreSDEEngine:
 _HOOKED = ("_compute_losses_impl", "validation_step", "_generate_validation_prediction")
 
 
-def build_score_sde_engine(strategy: Any) -> ScoreSDEEngine | None:
-    """The engine for a generator that declares ``sde_type``, else ``None``; raise on any conflict."""
-    gen = unwrap_model(strategy.generator_model)
-    if not isinstance(getattr(gen, "sde_type", None), str):
-        return None
+def refuse_overridden_hooks(strategy: Any, hooked: tuple[str, ...]) -> None:
+    """Raise when the strategy class overrides a step the engine takes over."""
     overridden = [
         name
-        for name in _HOOKED
+        for name in hooked
         if getattr(type(strategy), name).__qualname__ != f"DiffusionTrainingStrategy.{name}"
     ]
     if overridden:
         raise ConfigurationError(
             f"{type(strategy).__name__} overrides {overridden}, where DiffusionTrainingStrategy "
-            "hands a VE-SDE generator to the score-SDE engine; its sde_type would be ignored."
+            "hands a score generator to the score-SDE engine; the score objective would be ignored."
         )
+
+
+def build_score_sde_engine(strategy: Any) -> ScoreSDEEngine | RungScoredEngine | None:
+    """The engine for a score generator or a score-prior backbone, else ``None``; raise on conflict."""
+    gen = unwrap_model(strategy.generator_model)
+    prior = getattr(gen, "score_prior", None)
+    if isinstance(prior, nn.Module):
+        from spectramr.infrastructure.training.strategies.score_sde_rung_scored import (
+            build_rung_scored_engine,
+        )
+
+        return build_rung_scored_engine(strategy, prior)
+    if not isinstance(getattr(gen, "sde_type", None), str):
+        return None
+    refuse_overridden_hooks(strategy, _HOOKED)
     config = strategy.config
-    declared = strategy._declared_prediction_type()
-    if declared not in (None, "sample"):
-        raise ConfigurationError(
-            f"training.diffusion.prediction_type={declared!r} is not what the score-SDE path "
-            "trains: the network is a denoiser (sample prediction)."
-        )
-    if strategy._conditions_on_input():
-        raise ConfigurationError(
-            "The score-SDE path trains an unconditional prior and conditions through data "
-            "consistency at sampling; remove training.diffusion.condition_on_input."
-        )
+    objective_refusals(strategy._declared_prediction_type(), strategy._conditions_on_input())
     validate_score_sde_config(config)
     dc = config.physics.data_consistency
     us = config.undersampling
@@ -232,6 +284,6 @@ def build_score_sde_engine(strategy: Any) -> ScoreSDEEngine | None:
         mask_type=us.mask_types[0],
         acceleration=us.base_acceleration,
         center_fraction=us.center_fraction,
-        seed=config.run.seed,
+        seed=score_field_mask_seed(us.mask_seed),
         line_axis=line_axis(config),
     )

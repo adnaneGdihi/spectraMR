@@ -10,13 +10,14 @@ survives to the last rung. The ladder is nested, so that is one inclusion,
 
 from __future__ import annotations
 
-from spectramr.data.transforms.normalization import acs_band_rows
+from spectramr.data.normalization.kspace_scale import acs_band_rows
 from spectramr.infrastructure.validation.witness.checks.schedule_certification_common import (
     _CATEGORY,
     _matrix,
     _timesteps,
     build_process_from_config,
     phase_encode_axis_of,
+    subject_settings,
 )
 from spectramr.infrastructure.validation.witness.registry import (
     Severity,
@@ -63,7 +64,7 @@ def acs_scale_band_acquired(subject: WitnessSubject) -> WitnessVerdict:
     processing = (subject.raw_config.get("data") or {}).get("processing") or {}
     if processing.get("kspace_scale_domain") != "acs":
         return _verdict(True, "kspace_scale_domain is not 'acs'; nothing to check", Severity.INFO)
-    process = build_process_from_config(subject.raw_config)
+    process = build_process_from_config(subject.raw_config, subject_settings(subject))
     if process is None:
         return _verdict(
             True,

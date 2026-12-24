@@ -41,18 +41,18 @@ def test_context_is_frozen() -> None:
 
 def test_profiles_reuse_capability_dataclasses() -> None:
     # The IR must aggregate the SAME capability dataclasses (one SSOT), not
-    # re-declare its own model/strategy/loss capability types.
+    # redeclare its own model/strategy/loss capability types.
     ctx = ResolvedExperimentContext(
         config_version="6.1",
         model_type="unet",
         strategy_name="Recon",
         loss_names=("l1", "ssim"),
         model_profile=ModelCapabilities(input_domain="kspace", output_domain="image"),
-        strategy_profile=StrategyCapabilities(supported_paradigms=frozenset({"reconstruction"})),
+        strategy_profile=StrategyCapabilities(paradigm="reconstruction"),
         loss_profile=(LossCapabilities(domain="image"), LossCapabilities(domain="image")),
     )
     assert ctx.model_profile.input_domain == "kspace"
-    assert "reconstruction" in ctx.strategy_profile.supported_paradigms
+    assert ctx.strategy_profile.paradigm == "reconstruction"
     assert all(isinstance(c, LossCapabilities) for c in ctx.loss_profile)
 
 
@@ -64,7 +64,7 @@ def test_render_mentions_key_fields() -> None:
         loss_names=("l1",),
         data_profile=DataProfile(domain="image", spatial_dims=(2,), multi_contrast=False),
         physics_profile=PhysicsProfile(forward_model="sense", data_consistency="soft"),
-        strategy_profile=StrategyCapabilities(supported_paradigms=frozenset({"diffusion"})),
+        strategy_profile=StrategyCapabilities(paradigm="diffusion"),
     )
     text = ctx.render()
     assert "cross_attention_oracle_unet" in text

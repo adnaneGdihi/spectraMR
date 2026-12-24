@@ -10,6 +10,7 @@ ablation (``lambda_ct=0``) is an EXACT param-matched L1-only control.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
@@ -48,12 +49,18 @@ def compute_cartoon_texture_loss(
 class CartoonTextureSafeStrategy(ReconstructionTrainingStrategy):
     """Train a restorer with the cartoon-texture hallucination-confinement prior (B-2.5)."""
 
+    reads_raw_batch_target = True
+
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities, paradigm="cartoon_texture_safe", workflows=None
+    )
+
     #: Loss ownership (mrixfields review 2026-09-03): computes its objective inline and folds NOTHING else: any other declared image loss is a decoy.
     inline_losses: ClassVar[frozenset[str] | None] = frozenset({"l1"})
     folds_image_losses: ClassVar[bool | None] = False
 
     def _setup_strategy_specific_components(self) -> None:
-        self._verify_strategy_config(expected_modes=("cartoon_texture_safe", "reconstruction"))
+        self._verify_strategy_config()
         cfg = getattr(self.config.training, "cartoon_texture_safe", None)
 
         def _g(name: str, default: float) -> float:
@@ -104,16 +111,14 @@ class CartoonTextureSafeStrategy(ReconstructionTrainingStrategy):
             self.env.generator,
             batch,
             self._ct_module(),
-            lambda_l1=getattr(self, "_ct_lambda_l1", 1.0),
+            lambda_l1=self._live_loss_weight("l1"),
             lambda_ct=getattr(self, "_ct_lambda_ct", 0.5),
         )
 
-    def validation_step(self, input_batch: Any, target_batch: Any, **kwargs: Any) -> Any:
-        bc = kwargs.pop("batch_context", None) or {}
-        metrics = super().validation_step(input_batch, target_batch, batch_context=bc, **kwargs)
-        if isinstance(metrics, dict):
-            metrics.update(self._score_cartoon(input_batch, target_batch, bc))
-        return metrics
+    def _validation_witnesses(
+        self, input_batch: Any, target_batch: Any, batch_context: Any
+    ) -> dict[str, float]:
+        return self._score_cartoon(input_batch, target_batch, batch_context or {})
 
     def _score_cartoon(
         self, input_batch: Any, target_batch: Any, batch_context: dict[str, Any]

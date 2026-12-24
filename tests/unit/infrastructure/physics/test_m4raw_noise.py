@@ -11,13 +11,13 @@ import torch
 
 from spectramr.infrastructure.physics.m4raw_noise import (
     M4RAW_NUM_COILS,
-    M4RawNoiseSampler,
     _coil_covariance,
     coil_sigmas,
     estimate_covariance_from_repetitions,
     measured_difference_covariance,
     single_repetition_covariance,
 )
+from spectramr.infrastructure.physics.m4raw_noise_sampler import M4RawNoiseSampler
 
 # Per-coil, per-component sigma of one repetition, pooled over 32 phase-aligned
 # repetition pairs on the outer k-space band.
@@ -257,3 +257,45 @@ class TestGuards:
     def test_non_bool_mask_raises(self) -> None:
         with pytest.raises(TypeError, match="must be a bool tensor"):
             M4RawNoiseSampler().sample((2, M4RAW_NUM_COILS, 32, 32), torch.ones(32, 32))
+
+
+class TestCommittedNoiseSigma:
+    """The committed covariance in the normalised k-space's units (noise_sigma_source: committed)."""
+
+    def test_raw_sigma_is_the_coil_mean_complex_std(self) -> None:
+        from spectramr.infrastructure.physics.m4raw_noise import coil_sigmas, committed_noise_sigma
+
+        expected = (2.0 * coil_sigmas().double() ** 2).mean().sqrt()  # E|n|^2 = 2 sigma^2 per coil
+        got = committed_noise_sigma(torch.tensor([1.0, 4.0]), 4, "m4raw")
+        torch.testing.assert_close(got[0].double(), expected, rtol=1e-6, atol=0.0)
+        torch.testing.assert_close(got[1], got[0] / 4.0)
+
+    @pytest.mark.parametrize("dataset_type", ["fastmri_brain", "fastmri_knee", None])
+    def test_another_dataset_is_refused(self, dataset_type) -> None:
+        from spectramr.infrastructure.physics.m4raw_noise import committed_noise_sigma
+
+        with pytest.raises(ValueError, match="measured on M4Raw"):
+            committed_noise_sigma(torch.tensor([1.0]), 4, dataset_type)
+
+    @pytest.mark.parametrize("dataset_type", ["m4raw", "m4raw_multicoil", "m4raw_triplet"])
+    def test_every_m4raw_dataset_type_is_accepted(self, dataset_type) -> None:
+        from spectramr.infrastructure.physics.m4raw_noise import committed_noise_sigma
+
+        assert committed_noise_sigma(torch.tensor([1.0]), 4, dataset_type).shape == (1,)
+
+    def test_another_coil_count_is_refused(self) -> None:
+        from spectramr.infrastructure.physics.m4raw_noise import committed_noise_sigma
+
+        with pytest.raises(ValueError, match="describes 4 coils"):
+            committed_noise_sigma(torch.tensor([1.0]), 8, "m4raw")
+
+
+def test_committed_raw_sigma_is_computed_on_the_cpu_under_a_meta_default_device() -> None:
+    """A meta-device model build reaches this constant; it must not land on meta."""
+    from spectramr.infrastructure.physics.m4raw_noise import committed_raw_sigma
+
+    expected = committed_raw_sigma()
+    committed_raw_sigma.cache_clear()
+    with torch.device("meta"):
+        value = committed_raw_sigma()
+    assert value == pytest.approx(expected)

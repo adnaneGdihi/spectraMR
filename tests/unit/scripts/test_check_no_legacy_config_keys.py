@@ -136,7 +136,7 @@ class TestBlockAwareness:
 
 class TestScope:
     def test_a_v5_config_is_not_scanned(self, gate, tmp_path, capsys):
-        """v5.0 is rejected by `validate_config_version` before the schema is
+        """v5.0 is rejected by the `TrainingSettings` version gate before the schema is
         built, so a retired key there cannot break a run."""
         (tmp_path / "old.yaml").write_text(
             "config_version: '5.0'\nworkflow:\n  name: mri_structural\n"
@@ -421,3 +421,47 @@ class TestTheFixersDependenciesAreTheGates:
             if "ruamel" in path.read_text(encoding="utf-8", errors="ignore")
         ]
         assert not offenders, f"src/ imports ruamel.yaml: {offenders}"
+
+
+def _record(posture: str) -> RenameRecord:
+    return RenameRecord(
+        legacy="losses.output_domain",
+        canonical="losses.policy.output_domain",
+        since="2026-08-08",
+        reason="test record.",
+        posture=posture,
+    )
+
+
+_BLOCK_STYLE = "config_version: '1.0'\nlosses:\n  output_domain: kspace\n"
+_FLOW_STYLE = "config_version: '1.0'\nlosses: {output_domain: kspace}\n"
+
+
+@pytest.mark.usefixtures("version_migrator")
+class TestWhatOnlyThisGateSees:
+    """The shapes the config-load gate passes and this gate fails.
+
+    A fold key still loads, because the schema moves it, so a fold key the fixer
+    cannot reach is invisible to a load. A retired key in a file listed in
+    ``config_load_baseline.txt`` is invisible there too: that baseline is keyed by
+    path. Neither has a second owner.
+    """
+
+    def test_a_fold_key_in_block_style_is_staged_not_failed(self, gate, tmp_path, capsys):
+        _with_table(gate, [_record("fold")])
+        (tmp_path / "arm.yaml").write_text(_BLOCK_STYLE)
+        assert gate.main([str(tmp_path)]) == 0
+        assert "1 STAGED key(s)" in capsys.readouterr().out
+
+    def test_a_fold_key_in_a_flow_mapping_fails_as_unreachable(self, gate, tmp_path, capsys):
+        _with_table(gate, [_record("fold")])
+        (tmp_path / "arm.yaml").write_text(_FLOW_STYLE)
+        assert gate.main([str(tmp_path)]) == 1
+        assert "UNREACHABLE" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("text", [_BLOCK_STYLE, _FLOW_STYLE], ids=["block", "flow"])
+    def test_a_retired_key_fails_in_either_style(self, gate, tmp_path, capsys, text):
+        _with_table(gate, [_record("raise")])
+        (tmp_path / "arm.yaml").write_text(text)
+        assert gate.main([str(tmp_path)]) == 1
+        assert "1 retired key(s)" in capsys.readouterr().out

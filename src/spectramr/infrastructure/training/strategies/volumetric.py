@@ -4,13 +4,20 @@ This module contains TRELLIS training strategies.
 """
 
 import logging
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 import torch.nn.functional as F
 
+from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.infrastructure.training.contexts import TrainingEnvironment
+from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
+from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
+    validation_prepared_input,
+)
+from spectramr.models.capabilities import StrategyCapabilities
 from spectramr.models.losses.computers import UnifiedReconstructionLossComputer
+from spectramr.models.trellis.trellis_metrics_adapter import TrellisMetricsAdapter
 
 from .base import BaseTrainingStrategy
 
@@ -135,16 +142,21 @@ class TRELLISTrainingStrategy(BaseTrainingStrategy):
           3D Generative Models
     """
 
+    #: Loss ownership (image_losses reach the objective through the reconstruction loss computer).
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset()
+    folds_image_losses: ClassVar[bool | None] = True
+
+    capabilities = StrategyCapabilities(
+        paradigm="volumetric",
+        emitted_metrics=frozenset({"mae", "mse", "volume_mse", "volume_l1"}),
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
+    )
+
     def __init__(
         self,
         env: TrainingEnvironment | None = None,
         **kwargs: object,
     ) -> None:
-        """__init__.
-
-        Args:
-            env (Optional[TrainingEnvironment]): Description.
-        """
         super().__init__(env=env, **kwargs)
 
         # Initialize strategy-specific components using unified loss computer
@@ -155,15 +167,8 @@ class TRELLISTrainingStrategy(BaseTrainingStrategy):
 
     def _setup_strategy_specific_components(self) -> None:
         """Initialize TRELLIS-specific components and perform validation."""
-        # TRELLIS extends BaseTrainingStrategy directly (not via the
-        # reconstruction mixin that calls StrategyInitializationHelper
-        # .initialize_metrics_adapter), so ``metrics_adapter`` is never set by
-        # an ancestor. ``validation_step`` reads ``self.metrics_adapter``,
-        # which would raise AttributeError at runtime (only masked in tests by
-        # a manual MagicMock injection). Default it to None so the guarded
-        # block degrades cleanly to base metrics.
-        self.metrics_adapter = None
-        self._verify_strategy_config(expected_modes=("3d_generation",))
+        self.metrics_adapter = TrellisMetricsAdapter(device=self.device)  # data_range None: core auto-detect
+        self._verify_strategy_config()
         self._log_config_features(self.logging_service)
 
     def _compute_losses_impl(
@@ -207,6 +212,7 @@ class TRELLISTrainingStrategy(BaseTrainingStrategy):
             pred=generated_3d,
             target=target_volume,
             epoch=epoch,
+            iteration=resolve_loop_iteration(self),
             losses_dict=env_losses,
         )
 
@@ -231,7 +237,7 @@ class TRELLISTrainingStrategy(BaseTrainingStrategy):
         if input_batch is None or target_batch is None:
             input_batch, target_batch = self._unpack_batch(batch)
 
-        lr_reals = input_batch
+        lr_reals = validation_prepared_input(self, input_batch)
         hr_reals = target_batch
 
         self.env.generator.eval()
@@ -242,10 +248,7 @@ class TRELLISTrainingStrategy(BaseTrainingStrategy):
         target_volume = self._prepare_target_volume(hr_reals, generated_3d)
 
         if self.metrics_adapter is not None:
-            metrics = self.metrics_adapter.summarize(
-                generated_3d,
-                target_volume,
-            )
+            metrics = self.metrics_adapter.summarize(generated_3d, target_volume, prefix="val")
         else:  # pragma: no cover - legacy fallback
             l1_loss = F.l1_loss(
                 generated_3d,
@@ -256,12 +259,12 @@ class TRELLISTrainingStrategy(BaseTrainingStrategy):
                 target_volume,
             )
             metrics = {
-                "mae": l1_loss.detach(),
-                "mse": mse_loss.detach(),
+                "val_mae": l1_loss.detach(),
+                "val_mse": mse_loss.detach(),
             }
 
-        metrics["volume_mse"] = metrics.get("mse", torch.tensor(0.0, device=generated_3d.device))
-        metrics["volume_l1"] = F.l1_loss(generated_3d, target_volume).detach()
+        metrics["val_volume_mse"] = metrics.get("val_mse", torch.tensor(0.0, device=generated_3d.device))
+        metrics["val_volume_l1"] = F.l1_loss(generated_3d, target_volume).detach()
 
         return metrics
 
@@ -279,11 +282,9 @@ class TRELLISTrainingStrategy(BaseTrainingStrategy):
             target = target.unsqueeze(2)
 
         if target.shape != generated.shape:
-            target = F.interpolate(
-                target,
-                size=generated.shape[2:],
-                mode="trilinear",
-                align_corners=False,
+            raise ValueError(
+                f"TRELLIS target {tuple(target.shape)} does not match the generated volume "
+                f"{tuple(generated.shape)}; resampling the target would hide the mismatch."
             )
 
         return target

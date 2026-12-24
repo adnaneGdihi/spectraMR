@@ -195,7 +195,7 @@ class TestContrastWidthProjection:
             "kspace_measured": torch.randn(1, c, 64, 64) * 0.1,
             "mask": mask,
             # The arm concatenates S-maps (28-channel stem): 4 coils, real/imag.
-            "smaps": torch.randn(1, 2 * kwargs["num_physical_coils"], 64, 64) * 0.1,
+            "smaps": torch.randn(1, 2 * kwargs.get("num_physical_coils", c // 2), 64, 64) * 0.1,
         }
 
         with torch.no_grad():

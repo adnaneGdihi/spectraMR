@@ -21,6 +21,8 @@ from __future__ import annotations
 import torch
 from torch import nn
 
+from spectramr.models.initialization import mark_init_protected
+
 
 class ComplexChannelGain(nn.Module):
     """Scale each complex channel by ``1 + g_c(emb)`` with one real ``g_c``.
@@ -55,6 +57,7 @@ class ComplexChannelGain(nn.Module):
         # replaces the former ``emb / 10`` damping.
         nn.init.zeros_(self.proj[1].weight)
         nn.init.zeros_(self.proj[1].bias)
+        mark_init_protected(self.proj[1], "zero-init gain: block starts at identity")
 
     def gain(self, emb: torch.Tensor) -> torch.Tensor:
         """The ``[B, channels]`` per-stored-channel factor ``1 + g``."""

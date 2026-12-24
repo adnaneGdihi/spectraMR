@@ -1,10 +1,18 @@
+from collections.abc import Mapping
+from typing import Any, ClassVar
+
 import torch
 import torch.nn as nn
 
+from spectramr.config.schemas.child_node import ChildNode
+from spectramr.models.child_slots import ChildSlot
+from spectramr.models.factories.child_builder import build_child
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
 
 __all__ = ["AdversarialPurificationDiffusion"]
+
+_DEFAULT_BASE = ChildNode(type="conditional_diffusion_generator")
 
 
 @register_model(name="adversarial_purification", training_mode="diffusion")
@@ -20,19 +28,19 @@ class AdversarialPurificationDiffusion(nn.Module, IGenerator):
     This removes adversarial perturbations which are usually high-frequency and fragile.
     """
 
+    child_slots: ClassVar[Mapping[str, ChildSlot]] = {"base": ChildSlot(swept=False)}
+
     def __init__(
         self,
-        base_model: nn.Module,
+        base: ChildNode | Mapping[str, Any] = _DEFAULT_BASE,
         purification_timestep: int = 100,  # t*
     ):
-        """__init__.
-
+        """
         Args:
-            base_model (nn.Module): Description.
-            purification_timestep (int): Description.
+            base: ``{type, params}`` of the diffusion model that purifies.
         """
         super().__init__()
-        self.diffusion = base_model
+        self.diffusion = build_child(AdversarialPurificationDiffusion, "base", base)
         self.purification_timestep = purification_timestep
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -40,20 +48,7 @@ class AdversarialPurificationDiffusion(nn.Module, IGenerator):
         Args:
             x: Adversarially perturbed image [B, C, H, W]
         Returns:
-            Purified image
-
-        forward method for AdversarialPurificationDiffusion.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Purified image"""
         # 1. Diffuse (Add noise)
         t = torch.tensor([self.purification_timestep], device=x.device).repeat(x.shape[0])
         noise = torch.randn_like(x)
@@ -72,38 +67,14 @@ class AdversarialPurificationDiffusion(nn.Module, IGenerator):
         return current_x
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return self.diffusion.get_parameter_count()
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         return input_shape
 
     def generate(self, x: torch.Tensor) -> torch.Tensor:
-        """generate.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         return self.forward(x)
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "adversarial_purification"

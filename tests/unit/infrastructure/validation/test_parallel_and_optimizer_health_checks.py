@@ -420,20 +420,15 @@ class TestOptimizerRegistered:
         )
         assert "__init__.py" in (result.fix_hint or "")
 
-    def test_case_is_normalised(self) -> None:
-        assert (
-            _checker()
-            .check_optimizer_registered(_config(optimizer_type="AdamW"))
-            .passed
-        )
+    def test_the_name_is_matched_exactly(self) -> None:
+        """One name per optimizer: a case variant is not a registered name."""
+        checker = _checker()
+        assert checker.check_optimizer_registered(_config(optimizer_type="adamw")).passed
+        assert not checker.check_optimizer_registered(_config(optimizer_type="AdamW")).passed
 
 
-class TestEveryCheckIsActuallyWired:
-    """A ``check_*`` that ``run_all_checks`` never calls protects nothing.
-
-    ``meta.health_checker_no_orphan_checks`` enforces this repo-wide; this states
-    it locally for the checks added here, so the failure names them directly.
-    """
+class TestAddedCheckNames:
+    """The checks added here emit their method name without the ``check_`` prefix."""
 
     ADDED = (
         "check_deepspeed_extra_installed",
@@ -448,14 +443,6 @@ class TestEveryCheckIsActuallyWired:
     )
 
     @pytest.mark.parametrize("name", ADDED)
-    def test_is_invoked_by_run_all_checks(self, name: str) -> None:
-        from spectramr.infrastructure.validation.witness.checks.meta_orphan_checks import (
-            invoked_check_methods,
-        )
-
-        assert name in invoked_check_methods()
-
-    @pytest.mark.parametrize("name", ADDED)
     def test_check_name_drops_the_check_prefix(self, name: str) -> None:
         """The --json payload and the corpus fixtures key off that string."""
         result = getattr(_checker(), name)(_config(strategy="none"))
@@ -465,13 +452,18 @@ class TestEveryCheckIsActuallyWired:
 def _ds_config(
     *,
     zero_stage=3,
-    offload_optimizer="cpu",
+    offload_optimizer=None,
     accum=4,
     compile_model=False,
     zenflow=None,
     compile_block=None,
 ):
-    """A deepspeed-strategy config with the feature blocks wired in."""
+    """A deepspeed-strategy config with the feature blocks wired in.
+
+    The optimizer is on the CPU, which ZenFlow needs, unless DeepCompile needs it on the GPU.
+    """
+    if offload_optimizer is None:
+        offload_optimizer = "none" if compile_block else "cpu"
     ds = {
         "enabled": True,
         "zero_stage": zero_stage,
@@ -555,6 +547,17 @@ class TestZenFlowAccumulationConflict:
 
 
 class TestDeepCompileSupported:
+    @pytest.fixture(autouse=True)
+    def _forget_the_dc_build(self):
+        """The build outcome is cached per process; each case plants its own."""
+        from spectramr.infrastructure.distributed.deepspeed_backend.runtime_deepcompile import (
+            deepcompile_op_build_error,
+        )
+
+        deepcompile_op_build_error.cache_clear()
+        yield
+        deepcompile_op_build_error.cache_clear()
+
     def test_stacking_with_torch_compile_is_an_error(self) -> None:
         """ModelBuilder.compile() runs BEFORE deepspeed.initialize, so
         DeepCompile would be handed an already-compiled module and could not
@@ -573,11 +576,22 @@ class TestDeepCompileSupported:
         so this stays meaningful on a CPU CI box and on a CUDA node alike."""
         pytest.importorskip("deepspeed")
         from deepspeed.compile.util import is_deepcompile_supported
+        from deepspeed.ops.op_builder.dc import DeepCompileBuilder
 
         result = _checker().check_deepcompile_supported(
             _ds_config(compile_block={"enabled": True})
         )
-        assert result.passed is bool(is_deepcompile_supported())
+        if not is_deepcompile_supported():
+            assert result.passed is False
+            return
+        # On a supported stack the verdict is the host's actual `dc` build outcome.
+        try:
+            DeepCompileBuilder().load()
+        except Exception:
+            assert not result.passed and result.severity == "error"
+            assert result.category == "deepcompile_op_build_failed"
+        else:
+            assert result.passed
 
     def test_an_unsupported_stack_is_an_error(self, monkeypatch) -> None:
         pytest.importorskip("deepspeed")
@@ -588,6 +602,38 @@ class TestDeepCompileSupported:
             _ds_config(compile_block={"enabled": True})
         )
         assert not result.passed and result.severity == "error"
+
+    def test_a_dc_op_that_fails_to_build_is_an_error(self, monkeypatch) -> None:
+        """Planted: the supported stack passes the version gate, but the `dc` op
+        build fails (the cluster failure). The audit must fail, not pass."""
+        pytest.importorskip("deepspeed")
+        import deepspeed.compile.util as util
+        from deepspeed.ops.op_builder.dc import DeepCompileBuilder
+
+        monkeypatch.setattr(util, "is_deepcompile_supported", lambda: True)
+
+        def _boom(self):
+            raise RuntimeError("ninja: build failed")
+
+        monkeypatch.setattr(DeepCompileBuilder, "load", _boom)
+        result = _checker().check_deepcompile_supported(
+            _ds_config(compile_block={"enabled": True})
+        )
+        assert not result.passed and result.severity == "error"
+        assert result.category == "deepcompile_op_build_failed"
+        assert "ninja: build failed" in result.message
+
+    def test_a_built_dc_op_passes(self, monkeypatch) -> None:
+        pytest.importorskip("deepspeed")
+        import deepspeed.compile.util as util
+        from deepspeed.ops.op_builder.dc import DeepCompileBuilder
+
+        monkeypatch.setattr(util, "is_deepcompile_supported", lambda: True)
+        monkeypatch.setattr(DeepCompileBuilder, "load", lambda self: object())
+        result = _checker().check_deepcompile_supported(
+            _ds_config(compile_block={"enabled": True})
+        )
+        assert result.passed
 
     def test_deepcompile_off_is_not_applicable(self) -> None:
         result = _checker().check_deepcompile_supported(_ds_config(compile_model=True))
@@ -698,13 +744,14 @@ class TestDiffusionPredicateBoundaries:
             "edm",  # Elucidated Diffusion Models (Karras et al. 2022)
             "i2sb",
             "stochastic_interpolants",
-            "flow_matching_pfode",
+            "flow_matching",
             "twin_dps",
             "bloch_schrodinger_bridge",
             # Caught ONLY by the qualname substring -- these inherit straight
             # from BaseTrainingStrategy, not from DiffusionTrainingStrategy.
-            "cold_diffusion",
-            "kspace_cold_diffusion",
+            # (cold_diffusion and kspace_cold_diffusion are retired keys since 084d28e069.)
+            "graph_cold_diffusion",
+            "teichmuller_cold_diffusion",
             "x_diffusion",
             "riemannian_mrf_diffusion",
         ],

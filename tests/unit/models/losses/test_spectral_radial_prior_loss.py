@@ -137,3 +137,49 @@ def test_log_ratio_is_reachable_through_the_registry_kwargs_path():
     loss = LossRegistry.create("spectral_radial_prior", comparison="log_ratio", min_ring_snr=2.0)
     assert loss.comparison == "log_ratio"
     assert loss.min_ring_snr == 2.0
+
+
+@pytest.mark.parametrize(("shape", "n_bins"), [((2, 1, 64, 64), 16), ((2, 3, 33, 40), 8)])
+def test_compute_radial_spectrum_matches_per_call_bin_build(shape, n_bins: int) -> None:
+    """The cached bin index and counts must equal the per-call scatter they replace, and repeat calls must agree."""
+    from spectramr.infrastructure.physics.fft_ops import fft2c
+
+    gen = torch.Generator().manual_seed(0)
+    x = torch.rand(*shape, generator=gen)
+    b, c, h, w = shape
+    energy = fft2c(x.reshape(b * c, 1, h, w)).abs().pow(2).reshape(b, c, h, w).mean(dim=1)
+    yy = torch.arange(h, dtype=x.dtype) - h / 2
+    xx = torch.arange(w, dtype=x.dtype) - w / 2
+    rr = torch.sqrt(yy.view(-1, 1) ** 2 + xx.view(1, -1) ** 2)
+    bins = (rr / (min(h, w) / 2.0) * n_bins).clamp(max=n_bins - 1).long().reshape(-1)
+    out = energy.new_zeros((b, n_bins))
+    counts = energy.new_zeros((b, n_bins))
+    out.scatter_add_(1, bins.unsqueeze(0).expand(b, -1), energy.reshape(b, -1))
+    counts.scatter_add_(1, bins.unsqueeze(0).expand(b, -1), torch.ones_like(energy.reshape(b, -1)))
+    expected = out / counts.clamp_min(1.0)
+
+    first = compute_radial_spectrum(x, n_bins)
+    torch.testing.assert_close(first, expected, rtol=0, atol=0)
+    torch.testing.assert_close(compute_radial_spectrum(x, n_bins), first, rtol=0, atol=0)
+
+
+def test_radial_bins_builds_every_operand_on_the_requested_device():
+    """A CPU operand mixed into a CUDA scatter raised on the first GPU forward; meta stands in for CUDA."""
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    from spectramr.models.losses import spectral_radial_prior_loss as mod
+
+    class _SameDevice(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            flat = torch.utils._pytree.tree_leaves((args, kwargs or {}))
+            devices = {t.device for t in flat if isinstance(t, torch.Tensor) and t.dim() > 0}
+            assert len(devices) <= 1, f"{func} mixes devices {devices}"
+            return func(*args, **(kwargs or {}))
+
+    mod._RADIAL_BIN_CACHE.clear()
+    try:
+        with _SameDevice():
+            flat_bins, counts = mod._radial_bins(8, 8, 4, torch.device("meta"), torch.float32)
+    finally:
+        mod._RADIAL_BIN_CACHE.clear()
+    assert flat_bins.device.type == "meta" and counts.device.type == "meta"

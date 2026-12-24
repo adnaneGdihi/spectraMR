@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import logging
 import math
+from typing import ClassVar
 
 import torch
 import torch.nn as nn
@@ -35,27 +36,12 @@ from spectramr.infrastructure.physics.dispersion import (
 from spectramr.infrastructure.physics.emi_degradation import readout_tone_field
 from spectramr.infrastructure.physics.fft_ops import fft2c
 from spectramr.infrastructure.physics.field_simulation import B0MapSimulator
+from spectramr.infrastructure.physics.nufft import dispatch as nufft_dispatch
 from spectramr.infrastructure.physics.spherical_harmonics import (
     _build_2d_polynomial_basis,
 )
 
 logger = logging.getLogger(__name__)
-
-# Lazy NUFFT import
-_NUFFT_AVAILABLE: bool | None = None
-
-
-def _check_nufft() -> bool:
-    global _NUFFT_AVAILABLE
-    if _NUFFT_AVAILABLE is None:
-        try:
-            import torchkbnufft  # noqa: F401
-
-            _NUFFT_AVAILABLE = True
-        except ImportError:
-            _NUFFT_AVAILABLE = False
-    return _NUFFT_AVAILABLE
-
 
 # ──────────────────────────────────────────────────────────────────
 # Stage 1: power-law dispersion + Ernst Mxy
@@ -234,6 +220,7 @@ def inject_ulf_noise(
     emi_frequencies: tuple[float, ...] = (60.0, 120.0, 180.0),
     emi_amplitudes: tuple[float, ...] = (5e-3, 2e-3, 1e-3),
     enable_emi: bool = True,
+    generator: torch.Generator | None = None,
 ) -> torch.Tensor:
     """Inject ULF-specific noise: thermal (B₀^{-7/4}) + structured EMI.
 
@@ -245,23 +232,31 @@ def inject_ulf_noise(
         emi_frequencies: EMI frequencies in Hz (60Hz powerline + harmonics).
         emi_amplitudes: Amplitude per EMI component.
         enable_emi: Whether to add EMI.
+        generator: source of every draw; ``None`` uses the global RNG. A CPU
+            generator draws on the CPU and moves the noise to ``kspace.device``.
 
     Returns:
         Noisy k-space.
     """
     # Thermal noise: σ ∝ 1/B₀^{7/4}
     sigma = thermal_scale / (b0**1.75)
-    thermal = sigma * torch.complex(
-        torch.randn_like(kspace.real),
-        torch.randn_like(kspace.real),
-    )
+    real = kspace.real
+    if generator is None:
+        noise_re, noise_im = torch.randn_like(real), torch.randn_like(real)
+    else:
+        noise_re = torch.randn(real.shape, generator=generator, dtype=real.dtype).to(real.device)
+        noise_im = torch.randn(real.shape, generator=generator, dtype=real.dtype).to(real.device)
+    thermal = sigma * torch.complex(noise_re, noise_im)
 
     result = kspace + thermal
 
     if enable_emi and len(emi_frequencies) > 0:
         t = time_vector.to(kspace.device)
         for freq, amp in zip(emi_frequencies, emi_amplitudes, strict=True):
-            phase = torch.rand(1, device=kspace.device) * 2.0 * math.pi
+            if generator is None:
+                phase = torch.rand(1, device=kspace.device) * 2.0 * math.pi
+            else:
+                phase = torch.rand(1, generator=generator).to(kspace.device) * 2.0 * math.pi
             # Sinusoidal interference in time domain → localized k-space spike
             emi_signal = amp * torch.exp(1j * (2.0 * math.pi * freq * t + phase))
             # Broadcast to match kspace shape
@@ -315,6 +310,8 @@ class DifferentiableULFForwardOperator(nn.Module):
     .. math::
 
         \mathcal{O}_{ULF}(x) = \mathcal{F}(x_{ULF} \odot S) + \mathcal{N}_{EMI}"""
+    IS_PHYSICS_MODULE: ClassVar[bool] = True
+
 
     def __init__(
         self,
@@ -339,6 +336,7 @@ class DifferentiableULFForwardOperator(nn.Module):
         enable_maxwell: bool = True,
         enable_noise: bool = True,
         thermal_drift_rate: float = 1.0,
+        nufft_backend: str = nufft_dispatch.DEFAULT,
     ) -> None:
         super().__init__()
         self.b0_target = b0_target
@@ -364,21 +362,9 @@ class DifferentiableULFForwardOperator(nn.Module):
         self.thermal_drift_rate = thermal_drift_rate
         self.gamma_hz = 42.576e6  # Hz/T
 
-        # Lazy-init NUFFT operators (only when forward() is called with trajectory)
-        self._nufft_ob = None
-
-    def _ensure_nufft(self, device: torch.device) -> None:
-        """Lazy-initialize NUFFT operator on first use."""
-        if self._nufft_ob is not None:
-            return
-        if not _check_nufft():
-            raise ImportError(
-                "torchkbnufft is required for DifferentiableULFForwardOperator. "
-                "Install with: pip install torchkbnufft"
-            )
-        import torchkbnufft as tkbn
-
-        self._nufft_ob = tkbn.KbNufft(im_size=self.image_shape).to(device)
+        nufft_dispatch.check(nufft_backend)  # the package itself is needed only with a trajectory
+        self.nufft_backend = nufft_backend
+        self._register_load_state_dict_pre_hook(nufft_dispatch.drop_retired_tables("_nufft_ob"))
 
     def forward(
         self,
@@ -390,6 +376,7 @@ class DifferentiableULFForwardOperator(nn.Module):
         trajectory: torch.Tensor | None = None,
         time_vector: torch.Tensor | None = None,
         gnl_coefficients: torch.Tensor | None = None,
+        generator: torch.Generator | None = None,
     ) -> torch.Tensor:
         """Run the full 5-stage ULF forward model.
 
@@ -402,29 +389,10 @@ class DifferentiableULFForwardOperator(nn.Module):
             trajectory: k-space trajectory [2, K] in [-π, π]. None → Cartesian FFT.
             time_vector: Readout timestamps [K] in seconds. None → uniform.
             gnl_coefficients: SH coefficients [2, K_sh]. None → no GNL.
+            generator: source of the stage-5 noise draws; ``None`` uses the global RNG.
 
         Returns:
-            Synthetic 64mT k-space [B, 1, H, W] (Cartesian) or [B, 1, K] (NUFFT).
-
-        forward method for DifferentiableULFForwardOperator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            rho (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t1_3t (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t2_3t (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            b1_plus (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            b0_map (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            trajectory (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            time_vector (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            gnl_coefficients (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Synthetic 64mT k-space [B, 1, H, W] (Cartesian) or [B, 1, K] (NUFFT)."""
         device = rho.device
 
         # ── Stage 1: power-law dispersion + Ernst Mxy ──
@@ -514,12 +482,13 @@ class DifferentiableULFForwardOperator(nn.Module):
                     b0=self.b0_target,
                     thermal_scale=self.thermal_scale,
                     enable_emi=False,
+                    generator=generator,
                 ).reshape(B, C, H, W)
                 if self.enable_emi and len(self.emi_frequencies) > 0:
                     freqs = torch.tensor(self.emi_frequencies, device=device)
                     amps = torch.tensor(self.emi_amplitudes, device=device)
                     kspace = kspace + readout_tone_field(
-                        (B, C, H, W), freqs * t_read, amps, device=device
+                        (B, C, H, W), freqs * t_read, amps, generator=generator, device=device
                     )
             else:
                 if time_vector is None:
@@ -532,6 +501,7 @@ class DifferentiableULFForwardOperator(nn.Module):
                     emi_frequencies=self.emi_frequencies,
                     emi_amplitudes=self.emi_amplitudes,
                     enable_emi=self.enable_emi,
+                    generator=generator,
                 )
 
         return kspace
@@ -545,9 +515,8 @@ class DifferentiableULFForwardOperator(nn.Module):
     ) -> torch.Tensor:
         """Time-segmented NUFFT with B₀ drift and interpolation.
 
-        Delegates to torchkbnufft with L temporal bins.
+        Each of the L temporal bins goes through the shared NUFFT dispatch.
         """
-        self._ensure_nufft(mxy.device)
         device = mxy.device
         B = mxy.shape[0]
         K = trajectory.shape[-1]
@@ -578,11 +547,8 @@ class DifferentiableULFForwardOperator(nn.Module):
             else:
                 m_shifted = mxy
 
-            # NUFFT forward
-            traj_batch = (
-                trajectory.unsqueeze(0).expand(B, -1, -1) if trajectory.ndim == 2 else trajectory
-            )
-            k_bin = self._nufft_ob(m_shifted, traj_batch)
+            # A (2, K) trajectory is shared, so the owner plans it once for the batch.
+            k_bin = nufft_dispatch.forward(self.nufft_backend, m_shifted, trajectory)
 
             # Triangular interpolation weights
             w = torch.clamp(1.0 - torch.abs(time_vector - tau) / dt, min=0.0)

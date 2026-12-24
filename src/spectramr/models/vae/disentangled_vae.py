@@ -11,13 +11,6 @@ class AdaGN(nn.Module):
     """
 
     def __init__(self, channels, style_dim, groups=32):
-        """__init__.
-
-        Args:
-            channels (Any): Description.
-            style_dim (Any): Description.
-            groups (Any): Description.
-        """
         super().__init__()
         # Ensure groups <= channels
         groups = min(groups, channels)
@@ -35,27 +28,6 @@ class AdaGN(nn.Module):
         # x: [B, C, H, W]
         # style_code: [B, style_dim] (The Physics Vector)
 
-        """forward.
-
-        Args:
-            x (Any): Description.
-            style_code (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for AdaGN.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            style_code (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         h = self.norm(x)
 
         # Project style to modulation parameters
@@ -72,12 +44,6 @@ class DisentangledAnatomyEncoder(nn.Module):
     """
 
     def __init__(self, in_channels=1, latent_channels=4):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            latent_channels (Any): Description.
-        """
         super().__init__()
         # Standard Downsampling Encoder
         self.net = nn.Sequential(
@@ -95,25 +61,6 @@ class DisentangledAnatomyEncoder(nn.Module):
         )
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for DisentangledAnatomyEncoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         h = self.net(x)
         mu, logvar = h.chunk(2, dim=1)
         return mu, logvar
@@ -125,13 +72,6 @@ class PhysicsConditionedDecoder(nn.Module):
     """
 
     def __init__(self, out_channels=1, latent_channels=4, physics_dim=4):
-        """__init__.
-
-        Args:
-            out_channels (Any): Description.
-            latent_channels (Any): Description.
-            physics_dim (Any): Description.
-        """
         super().__init__()
 
         # Physics Embedding (TR, TE, TI, B0)
@@ -153,27 +93,6 @@ class PhysicsConditionedDecoder(nn.Module):
 
     def forward(self, z_anat, physics_vector):
         # Embed physics once
-        """forward.
-
-        Args:
-            z_anat (Any): Description.
-            physics_vector (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for PhysicsConditionedDecoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            z_anat (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            physics_vector (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         style = self.phys_embed(physics_vector)
 
         x = self.conv1(z_anat)
@@ -197,65 +116,21 @@ class PhysicsConditionedDecoder(nn.Module):
 class PhysicsConditionedVAE(nn.Module):
     """PhysicsConditionedVAE class."""
 
-    def __init__(self, in_channels=1, latent_dim=4, physics_dim=4, **kwargs):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            latent_dim (Any): Description.
-            physics_dim (Any): Description.
-        """
+    def __init__(self, in_channels=1, latent_dim=4, physics_dim=4):
         super().__init__()
         self.encoder = DisentangledAnatomyEncoder(in_channels, latent_dim)
         self.decoder = PhysicsConditionedDecoder(in_channels, latent_dim, physics_dim)
 
     def reparameterize(self, mu, logvar):
-        """reparameterize.
-
-        Args:
-            mu (Any): Description.
-            logvar (Any): Description.
-        Returns:
-            Any: Description.
-        """
         std = torch.exp(0.5 * logvar)
         eps = torch.randn_like(std)
         return mu + eps * std
 
     def forward(self, x, physics):
-        """forward.
-
-        Args:
-            x (Any): Description.
-            physics (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for PhysicsConditionedVAE.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            physics (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         mu, logvar = self.encoder(x)
         z = self.reparameterize(mu, logvar)
         recon = self.decoder(z, physics)
         return recon, mu, logvar
 
     def decode(self, z, physics):
-        """decode.
-
-        Args:
-            z (Any): Description.
-            physics (Any): Description.
-        Returns:
-            Any: Description.
-        """
         return self.decoder(z, physics)

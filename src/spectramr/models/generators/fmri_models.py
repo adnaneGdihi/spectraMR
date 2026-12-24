@@ -88,13 +88,13 @@ class HRFDiffusionPrior(nn.Module):
         self,
         hrf_length: int = 32,
         width: int = 32,
-        time_dim: int = 32,
+        time_embedding_dim: int = 32,
     ) -> None:
         super().__init__()
         self.hrf_length = hrf_length
-        self.time_dim = time_dim
+        self.time_dim = time_embedding_dim
         self.time_mlp = nn.Sequential(
-            nn.Linear(time_dim, time_dim * 2), nn.GELU(), nn.Linear(time_dim * 2, width)
+            nn.Linear(time_embedding_dim, time_embedding_dim * 2), nn.GELU(), nn.Linear(time_embedding_dim * 2, width)
         )
         self.lift = nn.Conv1d(1, width, 3, padding=1)
         self.mid = nn.Sequential(
@@ -134,18 +134,18 @@ class TangentSPDDiffusion(nn.Module):
         self,
         n: int = 8,
         hidden: int = 128,
-        n_layers: int = 4,
-        time_dim: int = 32,
+        num_layers: int = 4,
+        time_embedding_dim: int = 32,
     ) -> None:
         super().__init__()
         self.n = n
         self.flat_dim = n * (n + 1) // 2
-        self.time_dim = time_dim
+        self.time_dim = time_embedding_dim
         self.time_mlp = nn.Sequential(
-            nn.Linear(time_dim, hidden), nn.GELU(), nn.Linear(hidden, hidden)
+            nn.Linear(time_embedding_dim, hidden), nn.GELU(), nn.Linear(hidden, hidden)
         )
         layers: list[nn.Module] = [nn.Linear(self.flat_dim, hidden), nn.GELU()]
-        for _ in range(n_layers - 1):
+        for _ in range(num_layers - 1):
             layers += [nn.Linear(hidden, hidden), nn.GELU()]
         layers.append(nn.Linear(hidden, self.flat_dim))
         self.net = nn.Sequential(*layers)
@@ -201,10 +201,10 @@ class LearnedEPIForwardOperator(nn.Module):
         in_channels: int = 1,
         out_channels: int = 2,  # real + imag of the modulation
         base_width: int = 16,
-        n_timepoints: int = 1,
+        num_timepoints: int = 1,
     ) -> None:
         super().__init__()
-        self.n_timepoints = n_timepoints
+        self.n_timepoints = num_timepoints
         # Per-slice ConvNet; broadcast across time via reshape.
         self.enc = nn.Sequential(
             nn.Conv2d(in_channels, base_width, 3, padding=1),

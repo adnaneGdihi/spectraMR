@@ -60,6 +60,8 @@ def test_invariants(geom):
 
 @pytest.mark.parametrize("geom", GEOMETRIES)
 def test_outside_the_region_a_full_block_leaves_the_image_unchanged(geom):
+    if geom == "slice_2d":
+        pytest.skip("spectramr_io draws the region; see slice2d/test_motion.py")
     geometry = GEOMETRIES[geom]
     x = phantom(geometry)
     out = _apply(x, 1.0, geometry, max_block_fraction=1.0)
@@ -96,6 +98,8 @@ def test_the_block_is_the_declared_contiguous_fraction_of_acquired_lines(geom):
 
 @pytest.mark.parametrize("geom", GEOMETRIES)
 def test_only_the_block_lines_of_slices_the_region_reaches_move(geom):
+    if geom == "slice_2d":
+        pytest.skip("spectramr_io draws the region; see slice2d/test_motion.py")
     geometry = GEOMETRIES[geom]
     x = phantom(geometry)
     out = _apply(x, 1.0, geometry)

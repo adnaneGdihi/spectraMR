@@ -41,6 +41,8 @@ from pathlib import Path
 
 import pytest
 
+from ._fitness_lib import parse_file, src_files
+
 _TRAINING = (
     Path(__file__).resolve().parents[2] / "src" / "spectramr" / "infrastructure" / "training"
 )
@@ -120,7 +122,11 @@ def _walk(node: ast.AST, varkw: str | None, exempt: set[int], out: list[str]) ->
 
 def violations(source: str) -> list[str]:
     """``"<lineno>: <shape>"`` for every frozen-``step`` read in ``source``."""
-    tree = ast.parse(source)
+    return violations_in_tree(ast.parse(source))
+
+
+def violations_in_tree(tree: ast.Module) -> list[str]:
+    """:func:`violations` on an already-parsed module."""
     out: list[str] = []
     _walk(tree, None, _exempt_calls(tree), out)
     return sorted(set(out))
@@ -225,11 +231,11 @@ def test_the_scanner_sees_the_mixins_subpackage() -> None:
 
 @pytest.mark.parametrize(
     "path",
-    sorted(p for p in _TRAINING.rglob("*.py") if "__pycache__" not in p.parts),
+    src_files(_TRAINING),
     ids=lambda p: str(p.relative_to(_TRAINING)),
 )
 def test_no_strategy_reads_a_frozen_step(path: Path) -> None:
-    found = violations(path.read_text(encoding="utf-8"))
+    found = violations_in_tree(parse_file(path))
     assert not found, (
         f"{path.relative_to(_TRAINING)} reads a frozen step at {found}. "
         "TrainingEnvironment has no `step` field and the loop passes `iteration=`, "

@@ -18,13 +18,13 @@ from __future__ import annotations
 
 import pytest
 
-torch = pytest.importorskip("torch")
-tio = pytest.importorskip("torchio")
+from tests.utils.nifti_records import on_disk
 
-from spectramr.data.datasets.universal_dataset import (  # noqa: E402
-    UniversalMRIDataset,
-    resolve_contrast_idx,
-)
+torch = pytest.importorskip("torch")
+tio = pytest.importorskip("spectramr.data.plane", exc_type=ImportError)
+
+from spectramr.data.index.contrasts import resolve_contrast_idx  # noqa: E402
+from spectramr.data.plane.datasets.universal import UniversalMRIDataset  # noqa: E402
 
 _MAP = {"T1w": 0, "T2w": 1, "FLAIR": 2}
 
@@ -59,25 +59,21 @@ def test_resolve_raises_when_map_set_but_record_lacks_contrast():
 # --- dataset emission -------------------------------------------------------
 
 
-def _stub_dataset(monkeypatch, index, contrast_map):
+def _stub_dataset(index, contrast_map):
     ds = UniversalMRIDataset(
-        index=index,
+        route="nifti",
+        index=on_disk(index),
         io_strategy="nifti",
         paired_io_strategy="nifti",
         load_sensitivity=False,
         contrast_map=contrast_map,
     )
 
-    def _fake_build(_record):
-        return tio.Subject(input=tio.ScalarImage(tensor=torch.zeros(1, 4, 4, 4)))
-
-    monkeypatch.setattr(ds.subject_builder, "build", _fake_build)
     return ds
 
 
-def test_getitem_stamps_contrast_idx_when_map_configured(monkeypatch):
+def test_getitem_stamps_contrast_idx_when_map_configured():
     ds = _stub_dataset(
-        monkeypatch,
         [{"primary_path": "/x/sub-0001_T2w.nii.gz", "contrast": "T2w"}],
         _MAP,
     )
@@ -86,12 +82,11 @@ def test_getitem_stamps_contrast_idx_when_map_configured(monkeypatch):
     assert int(subject["contrast_idx"]) == 1
 
 
-def test_getitem_also_stamps_contrast_id_alias(monkeypatch):
+def test_getitem_also_stamps_contrast_id_alias():
     # Contrast-conditioned strategies ported from mrixfields (field_cold_diffusion,
     # generative_refiner) read batch['contrast_id']; the paired path must emit that
     # alias (same value) so they condition instead of defaulting to contrast 0.
     ds = _stub_dataset(
-        monkeypatch,
         [{"primary_path": "/x/sub-0001_FLAIR.nii.gz", "contrast": "FLAIR"}],
         _MAP,
     )
@@ -101,9 +96,8 @@ def test_getitem_also_stamps_contrast_id_alias(monkeypatch):
     assert int(subject["contrast_id"]) == int(subject["contrast_idx"])
 
 
-def test_getitem_omits_contrast_id_alias_without_map(monkeypatch):
+def test_getitem_omits_contrast_id_alias_without_map():
     ds = _stub_dataset(
-        monkeypatch,
         [{"primary_path": "/x/sub-0001_T2w.nii.gz", "contrast": "T2w"}],
         None,
     )
@@ -111,9 +105,8 @@ def test_getitem_omits_contrast_id_alias_without_map(monkeypatch):
     assert "contrast_id" not in subject
 
 
-def test_getitem_omits_contrast_idx_without_map(monkeypatch):
+def test_getitem_omits_contrast_idx_without_map():
     ds = _stub_dataset(
-        monkeypatch,
         [{"primary_path": "/x/sub-0001_T2w.nii.gz", "contrast": "T2w"}],
         None,
     )

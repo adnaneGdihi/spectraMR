@@ -29,6 +29,7 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
+from spectramr.core.fp32_precision import strict_fp32
 from spectramr.infrastructure.distributed.context_parallel.attention import CP_ATTENTIONS
 
 #: Absolute tolerance relative to the largest expected magnitude, and relative tolerance.
@@ -118,13 +119,8 @@ def verify_backbone(backbone: nn.Module, plan: Any, group: Any) -> tuple[list[st
     TF32 is off for the probe: split and unsplit convolve differently shaped gradients,
     and TF32 rounding (~1e-3 on Ada) would exceed the tolerance on a correct split.
     """
-    matmul, cudnn = torch.backends.cuda.matmul, torch.backends.cudnn
-    saved = (matmul.allow_tf32, cudnn.allow_tf32)
-    matmul.allow_tf32, cudnn.allow_tf32 = False, False
-    try:
+    with strict_fp32():
         return _verify(backbone, plan, group)
-    finally:
-        matmul.allow_tf32, cudnn.allow_tf32 = saved
 
 
 def _verify(backbone: nn.Module, plan: Any, group: Any) -> tuple[list[str], float]:

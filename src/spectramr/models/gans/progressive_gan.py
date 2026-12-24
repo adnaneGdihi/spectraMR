@@ -76,7 +76,7 @@ class ProgressiveGAN(nn.Module):
         in_channels: Channels of the conditioning input image. When the
             forward input is a flat latent vector this is ignored.
         out_channels: Channels of the generated image.
-        z_dim: Latent dimension projected into the 4x4 base feature map.
+        latent_dim: Latent dimension projected into the 4x4 base feature map.
         max_resolution: Final output resolution (power of two, >= 4).
         base_channels: Feature channels of the 4x4 base block; halved
             (floored at ``min_channels``) at each subsequent phase.
@@ -87,7 +87,7 @@ class ProgressiveGAN(nn.Module):
         self,
         in_channels: int = 1,
         out_channels: int = 1,
-        z_dim: int = 512,
+        latent_dim: int = 512,
         max_resolution: int = 256,
         base_channels: int = 512,
         min_channels: int = 16,
@@ -97,7 +97,7 @@ class ProgressiveGAN(nn.Module):
             raise ValueError(f"max_resolution must be a power of two >= 4, got {max_resolution}")
         self.in_channels = in_channels
         self.out_channels = out_channels
-        self.z_dim = z_dim
+        self.z_dim = latent_dim
         self.max_resolution = max_resolution
         self.base_channels = base_channels
 
@@ -105,7 +105,7 @@ class ProgressiveGAN(nn.Module):
         self.num_phases = int(math.log2(max_resolution)) - 1  # 4 -> max_res
 
         # Project a latent vector to the 4x4 base feature map.
-        self.project = nn.Linear(z_dim, base_channels * 4 * 4)
+        self.project = nn.Linear(latent_dim, base_channels * 4 * 4)
         self.base_pixel_norm = PixelNorm()
         self.base_act = nn.LeakyReLU(0.2, inplace=True)
         # to_rgb for the 4x4 base block.
@@ -125,7 +125,7 @@ class ProgressiveGAN(nn.Module):
         # output invariant to pixel permutations, #2384) and is built here so an
         # optimizer constructed before the first forward owns its parameters.
         self.cond_pool = nn.AdaptiveAvgPool2d(_COND_GRID)
-        self.cond_proj = nn.Linear(in_channels * _COND_GRID * _COND_GRID, z_dim)
+        self.cond_proj = nn.Linear(in_channels * _COND_GRID * _COND_GRID, latent_dim)
 
         # Mutated by ProgressiveGANStrategy (0 == 4x4 base only).
         self.current_phase: int = self.num_phases - 1

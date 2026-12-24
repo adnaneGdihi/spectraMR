@@ -32,7 +32,7 @@ class RefinedKANUNet(nn.Module):
         in_channels,
         out_channels,
         base_dim=32,
-        time_dim=128,
+        time_embedding_dim=128,
         small_kan=False,
         cond_channels=0,
         bilinear=False,
@@ -40,19 +40,28 @@ class RefinedKANUNet(nn.Module):
         bottleneck_only=None,  # Consumed here, ignored since this model is bottleneck-only by definition
         features=None,  # Consumed here: legacy multi-scale feature spec; this model derives widths from base_dim only
         base_filters=None,  # Consumed here: legacy alias for base_dim — preserved for YAML compatibility
-        **kan_kwargs,
+        groups=None,
+        stride=None,
+        dilation=None,
+        grid_size=None,
+        base_activation=None,
+        grid_range=None,
+        dropout=None,
+        norm_layer=None,
+        wavelet_type=None,
+        wav_version=None,
+        eps=None,
+        momentum=None,
+        affine=None,
+        track_running_stats=None,
+        num_groups=None,
     ):
-        """__init__.
-
+        """
         Args:
-            in_channels (Any): Description.
-            out_channels (Any): Description.
-            base_dim (Any): Description.
-            time_dim (Any): Description.
-            small_kan (Any): Description.
-            cond_channels (Any): Description.
-            bilinear (Any): Description.
-            kan_type (Any): Description.
+            groups, stride, dilation, grid_size, base_activation, grid_range, dropout,
+                norm_layer, wavelet_type, wav_version, eps, momentum, affine,
+                track_running_stats, num_groups: KAN conv layer and norm options; ``None``
+                leaves the layer's own default.
         """
         super().__init__()
         # Honor base_filters as alias for base_dim when caller supplied it explicitly.
@@ -63,13 +72,13 @@ class RefinedKANUNet(nn.Module):
         _ = features
         if small_kan:
             base_dim //= 2
-            time_dim = int(time_dim / 2)
+            time_embedding_dim = int(time_embedding_dim / 2)
 
         self.time_mlp = nn.Sequential(
-            SinusoidalPositionEmbeddings(time_dim),
-            nn.Linear(time_dim, time_dim * 4),
+            SinusoidalPositionEmbeddings(time_embedding_dim),
+            nn.Linear(time_embedding_dim, time_embedding_dim * 4),
             nn.GELU(),
-            nn.Linear(time_dim * 4, time_dim),
+            nn.Linear(time_embedding_dim * 4, time_embedding_dim),
         )
 
         # A small, stable network to process the conditional image for classifier-free guidance
@@ -80,9 +89,9 @@ class RefinedKANUNet(nn.Module):
                 nn.Conv2d(base_dim // 2, base_dim, kernel_size=3, padding=1),
                 nn.AdaptiveAvgPool2d((1, 1)),
                 nn.Flatten(),
-                nn.Linear(base_dim, time_dim),
+                nn.Linear(base_dim, time_embedding_dim),
                 nn.GELU(),
-                nn.Linear(time_dim, time_dim),
+                nn.Linear(time_embedding_dim, time_embedding_dim),
             )
         else:
             self.cond_net = None
@@ -98,9 +107,23 @@ class RefinedKANUNet(nn.Module):
         self.down3 = DownWithKAN(
             base_dim * 4,
             base_dim * 8,
-            time_emb_dim=time_dim,
+            time_emb_dim=time_embedding_dim,
             kan_type=kan_type,
-            **kan_kwargs,
+            groups=groups,
+            stride=stride,
+            dilation=dilation,
+            grid_size=grid_size,
+            base_activation=base_activation,
+            grid_range=grid_range,
+            dropout=dropout,
+            norm_layer=norm_layer,
+            wavelet_type=wavelet_type,
+            wav_version=wav_version,
+            eps=eps,
+            momentum=momentum,
+            affine=affine,
+            track_running_stats=track_running_stats,
+            num_groups=num_groups,
         )
 
         # Decoder (Mixed)
@@ -110,10 +133,24 @@ class RefinedKANUNet(nn.Module):
         self.up1 = UpWithKAN(
             base_dim * 8,
             base_dim * 4,
-            time_emb_dim=time_dim,
+            time_emb_dim=time_embedding_dim,
             bilinear=bilinear,
             kan_type=kan_type,
-            **kan_kwargs,
+            groups=groups,
+            stride=stride,
+            dilation=dilation,
+            grid_size=grid_size,
+            base_activation=base_activation,
+            grid_range=grid_range,
+            dropout=dropout,
+            norm_layer=norm_layer,
+            wavelet_type=wavelet_type,
+            wav_version=wav_version,
+            eps=eps,
+            momentum=momentum,
+            affine=affine,
+            track_running_stats=track_running_stats,
+            num_groups=num_groups,
         )
 
         # Remaining Decoder (Standard Conv)
@@ -137,22 +174,7 @@ class RefinedKANUNet(nn.Module):
             t: Diffusion timesteps [B]. Defaults to zeros if not provided.
             cond: Optional conditioning image.
         Returns:
-            Reconstructed tensor [B, C_out, H, W].
-
-        forward method for RefinedKANUNet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            t (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            cond (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Reconstructed tensor [B, C_out, H, W]."""
         import torch
 
         x = x.to(next(self.parameters()).device)

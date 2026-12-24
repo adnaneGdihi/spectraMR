@@ -4,10 +4,6 @@ import pytest
 import torch
 
 from spectramr.models.blocks.attention_domains import (
-    ATTENTION_DOMAIN_SUPPORT,
-    COMPLEX_UNET_BLOCK_ATTENTION,
-    DOMAIN_AWARE_ATTENTION,
-    FEATURE_DOMAINS,
     complex_to_interleaved,
     interleaved_to_complex,
     validate_feature_domain,
@@ -32,36 +28,6 @@ class TestValidateFeatureDomain:
     def test_raises_on_none_string(self):
         with pytest.raises(ValueError, match="feature_domain"):
             validate_feature_domain("none")
-
-
-class TestSSOTMaps:
-    def test_support_map_covers_every_attention_type(self):
-        """Drift guard: the SSOT must track the AttentionType enum exactly."""
-        from spectramr.models.reconstruction.unet import AttentionType
-
-        enum_values = {e.value for e in AttentionType}
-        assert set(ATTENTION_DOMAIN_SUPPORT) == enum_values
-
-    def test_domain_aware_is_subset_of_support(self):
-        assert DOMAIN_AWARE_ATTENTION.issubset(ATTENTION_DOMAIN_SUPPORT)
-
-    def test_complex_unet_dispatch_is_subset_of_support(self):
-        assert COMPLEX_UNET_BLOCK_ATTENTION.issubset(ATTENTION_DOMAIN_SUPPORT)
-
-    def test_spatial_absent_from_complex_unet_dispatch(self):
-        """'spatial' exists only in the up-block dispatch — ComplexUNet
-        builds both blocks, so it must not be advertised for it."""
-        assert "spatial" not in COMPLEX_UNET_BLOCK_ATTENTION
-        assert "spatial" in ATTENTION_DOMAIN_SUPPORT
-
-    def test_all_supported_domains_are_valid(self):
-        for name, domains in ATTENTION_DOMAIN_SUPPORT.items():
-            assert domains <= FEATURE_DOMAINS, name
-            assert domains, f"{name} supports no domain"
-
-    def test_dual_domain_family_supports_both(self):
-        for name in DOMAIN_AWARE_ATTENTION:
-            assert ATTENTION_DOMAIN_SUPPORT[name] == FEATURE_DOMAINS
 
 
 class TestLayoutHelpers:
@@ -89,3 +55,34 @@ class TestLayoutHelpers:
     def test_odd_channels_raise(self):
         with pytest.raises(ValueError, match="even channels"):
             interleaved_to_complex(torch.randn(1, 3, 4, 4))
+
+
+def test_layout_converters_equal_the_strided_forms_with_gradients() -> None:
+    torch.manual_seed(0)
+    x = torch.randn(2, 8, 3, 5, dtype=torch.double, requires_grad=True)
+    got, want = interleaved_to_complex(x), torch.complex(x[:, 0::2], x[:, 1::2])
+    torch.testing.assert_close(got, want, rtol=0, atol=0)
+    g = torch.randn_like(got)
+    torch.testing.assert_close(
+        torch.autograd.grad(got, x, g)[0], torch.autograd.grad(want, x, g)[0], rtol=0, atol=0
+    )
+    z = torch.randn(2, 4, 3, 5, dtype=torch.cdouble, requires_grad=True)
+    got, want = complex_to_interleaved(z), torch.stack([z.real, z.imag], dim=2).flatten(1, 2)
+    torch.testing.assert_close(got, want, rtol=0, atol=0)
+    g = torch.randn_like(got)
+    torch.testing.assert_close(
+        torch.autograd.grad(got, z, g)[0], torch.autograd.grad(want, z, g)[0], rtol=0, atol=0
+    )
+
+
+@pytest.mark.parametrize("channels", [1, 3])
+def test_complex_to_interleaved_returns_a_fresh_contiguous_tensor(channels) -> None:
+    """C = 1 used to come back as a strided view of the input; a conj view used to raise."""
+    z = torch.randn(2, channels, 4, 4, dtype=torch.cfloat)
+    out = complex_to_interleaved(z)
+    assert out.is_contiguous()
+    out.mul_(0)
+    assert z.abs().sum() > 0
+    torch.testing.assert_close(
+        complex_to_interleaved(z.conj()), torch.stack([z.real, -z.imag], dim=2).flatten(1, 2)
+    )

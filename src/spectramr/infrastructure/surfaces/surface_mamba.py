@@ -39,8 +39,7 @@ class SurfaceMambaBlock(nn.Module):
         self.act = nn.GELU()
 
     def forward(self, x: torch.Tensor, *, sfc_indices: torch.Tensor | None = None) -> torch.Tensor:
-        """Forward.
-
+        """
         Args:
             x: ``[B, C, H, W]`` disk-flattened cortex feature tensor.
             sfc_indices: Optional ``[B, H·W]`` permutation. Raster

@@ -472,7 +472,7 @@ class TestAgreesWithTheUndersamplingRamp:
     def test_the_two_vocabularies_are_the_same_size(self) -> None:
         """Neither ramp may quietly grow a member the other does not implement."""
         from spectramr.config.schemas.enums import AccelerationSchedule
-        from spectramr.infrastructure.physics.sampling import _SUPPORTED_SCHEDULES
+        from spectramr.infrastructure.physics.sampling.schedule import _SUPPORTED_SCHEDULES
 
         # ``log`` is the one severity-axis-only member; KSpaceAccelerator must keep rejecting it.
         assert {s.value for s in AccelerationSchedule} - {"log"} == _SUPPORTED_SCHEDULES

@@ -9,6 +9,7 @@ import torch.nn.functional as F
 from spectramr.models.losses.cartoon_texture_loss import (
     CartoonTextureSafeLoss,
     _div,
+    _div_grad_field,
     _grad_fwd,
     rof_cartoon,
 )
@@ -146,3 +147,9 @@ def test_registered_and_creatable() -> None:
 
     assert "cartoon_texture_safe" in LossRegistry._custom_losses
     assert isinstance(LossRegistry.create("cartoon_texture_safe"), CartoonTextureSafeLoss)
+
+
+def test_the_rof_divergence_equals_the_adjoint_one_on_a_gradient_field() -> None:
+    torch.manual_seed(0)
+    p = _grad_fwd(torch.randn(2, 1, 17, 16))
+    assert torch.equal(_div_grad_field(*p), _div(*p))

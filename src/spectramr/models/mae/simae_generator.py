@@ -27,12 +27,6 @@ class AdaLN(nn.Module):
     """
 
     def __init__(self, hidden_dim: int, style_dim: int):
-        """__init__.
-
-        Args:
-            hidden_dim (int): Description.
-            style_dim (int): Description.
-        """
         super().__init__()
         self.norm = nn.LayerNorm(hidden_dim, elementwise_affine=False, eps=1e-6)
         self.fc = nn.Linear(style_dim, hidden_dim * 2)
@@ -44,21 +38,7 @@ class AdaLN(nn.Module):
     def forward(self, x: torch.Tensor, style: torch.Tensor) -> torch.Tensor:
         """
         x: [B, N, D]
-        style: [B, S_D]
-
-        forward method for AdaLN.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            style (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        style: [B, S_D]"""
         # Linear projection of style
         h = self.fc(style)  # [B, 2*D]
         gamma, beta = torch.chunk(h, chunks=2, dim=1)
@@ -87,20 +67,6 @@ class SiMAETransformerBlock(nn.Module):
         drop_path: float = 0.0,
         act_layer: nn.Module = nn.GELU,
     ):
-        """__init__.
-
-        Args:
-            dim (int): Description.
-            num_heads (int): Description.
-            style_dim (int): Description.
-            mlp_ratio (float): Description.
-            qkv_bias (bool): Description.
-            qk_scale (float): Description.
-            drop (float): Description.
-            attn_drop (float): Description.
-            drop_path (float): Description.
-            act_layer (nn.Module): Description.
-        """
         super().__init__()
         # Norms are handled by AdaLN
         self.ada_ln1 = AdaLN(dim, style_dim)
@@ -126,27 +92,6 @@ class SiMAETransformerBlock(nn.Module):
 
     def forward(self, x: torch.Tensor, style: torch.Tensor) -> torch.Tensor:
         # Pre-Norm with AdaLN
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            style (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for SiMAETransformerBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            style (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = x + self.drop_path(self.attn(self.ada_ln1(x, style)))
         x = x + self.drop_path(self.mlp(self.ada_ln2(x, style)))
         return x
@@ -164,16 +109,6 @@ class SiMAEDecoder(nn.Module):
         num_heads: int = 16,
         mlp_ratio: float = 4.0,
     ):
-        """__init__.
-
-        Args:
-            embed_dim (int): Description.
-            style_dim (int): Description.
-            num_patches (int): Description.
-            depth (int): Description.
-            num_heads (int): Description.
-            mlp_ratio (float): Description.
-        """
         super().__init__()
         self.embed_dim = embed_dim
         self.decoder_embed = nn.Linear(embed_dim, embed_dim, bias=True)
@@ -204,29 +139,6 @@ class SiMAEDecoder(nn.Module):
     ) -> torch.Tensor:
         # x: [B, N_visible, D]
         # Embed
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            ids_restore (torch.Tensor): Description.
-            style (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for SiMAEDecoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            ids_restore (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            style (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = self.decoder_embed(x)
 
         # Append mask tokens
@@ -269,41 +181,28 @@ class SiMAEGenerator(nn.Module, IGenerator):
 
     def __init__(
         self,
-        img_size: tuple[int, int, int] = (64, 64, 64),
+        image_size: tuple[int, int, int] = (64, 64, 64),
         patch_size: tuple[int, int, int] = (16, 16, 16),
         in_channels: int = 1,
-        embed_dim: int = 768,
+        embedding_dim: int = 768,
         encoder_depth: int = 12,
         decoder_depth: int = 8,
         num_heads: int = 12,
         mlp_ratio: float = 4.0,
         mask_ratio: float = 0.75,
     ):
-        """__init__.
-
-        Args:
-            img_size (tuple[int, int, int]): Description.
-            patch_size (tuple[int, int, int]): Description.
-            in_channels (int): Description.
-            embed_dim (int): Description.
-            encoder_depth (int): Description.
-            decoder_depth (int): Description.
-            num_heads (int): Description.
-            mlp_ratio (float): Description.
-            mask_ratio (float): Description.
-        """
         super().__init__()
-        self.img_size = img_size
+        self.img_size = image_size
         self.in_channels = in_channels
         self.patch_size = patch_size
         self.mask_ratio = mask_ratio
 
         # Encoder (Standard MAE)
         self.encoder = MAEEncoder(
-            img_size=img_size,
+            img_size=image_size,
             patch_size=patch_size,
             in_channels=in_channels,
-            embed_dim=embed_dim,
+            embed_dim=embedding_dim,
             depth=encoder_depth,
             num_heads=num_heads,
             mlp_ratio=mlp_ratio,
@@ -311,8 +210,8 @@ class SiMAEGenerator(nn.Module, IGenerator):
 
         # Decoder (SiMAE with AdaLN)
         self.decoder = SiMAEDecoder(
-            embed_dim=embed_dim,
-            style_dim=embed_dim,  # We use CLS token as style
+            embed_dim=embedding_dim,
+            style_dim=embedding_dim,  # We use CLS token as style
             num_patches=self.encoder.patch_embed.num_patches,
             depth=decoder_depth,
             num_heads=num_heads,
@@ -321,7 +220,7 @@ class SiMAEGenerator(nn.Module, IGenerator):
 
         # Prediction head
         self.decoder_pred = nn.Linear(
-            embed_dim,
+            embedding_dim,
             patch_size[0] * patch_size[1] * patch_size[2] * in_channels,
             bias=True,
         )
@@ -329,13 +228,6 @@ class SiMAEGenerator(nn.Module, IGenerator):
         self.apply(self._init_weights)
 
     def _init_weights(self, m):
-        """_init_weights.
-
-        Args:
-            m (Any): Description.
-        Returns:
-            Any: Description.
-        """
         if isinstance(m, nn.Linear):
             nn.init.xavier_uniform_(m.weight)
             if m.bias is not None:
@@ -378,13 +270,6 @@ class SiMAEGenerator(nn.Module, IGenerator):
         # Ideally we refactor MAEGenerator to have static methods or utility class
         # For now, duplicate logic or use the one from MAEGenerator if it was static.
         # It's an instance method there. I'll re-implement for safety.
-        """patchify.
-
-        Args:
-            imgs (Any): Description.
-        Returns:
-            Any: Description.
-        """
         p = self.patch_size[0]
         h, w, d = self.img_size
         x = imgs.reshape(shape=(imgs.shape[0], self.in_channels, h, w, d))
@@ -400,13 +285,6 @@ class SiMAEGenerator(nn.Module, IGenerator):
         return x
 
     def unpatchify(self, x):
-        """unpatchify.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-        """
         p = self.patch_size[0]
         h, w, d = self.img_size
         c = self.in_channels
@@ -416,14 +294,6 @@ class SiMAEGenerator(nn.Module, IGenerator):
 
     def forward_encoder(self, x, mask_ratio):
         # 1. Embed
-        """forward_encoder.
-
-        Args:
-            x (Any): Description.
-            mask_ratio (Any): Description.
-        Returns:
-            Any: Description.
-        """
         x = self.encoder.patch_embed(x)
 
         # 2. Add Pos Embed
@@ -451,21 +321,7 @@ class SiMAEGenerator(nn.Module, IGenerator):
     def forward(self, x: torch.Tensor, style_reference: torch.Tensor = None) -> torch.Tensor:
         """
         x: Input image (masked)
-        style_reference: Reference image for style. If None, uses x (self-recon).
-
-        forward method for SiMAEGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            style_reference (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        style_reference: Reference image for style. If None, uses x (self-recon)."""
         # 1. Encode Content (from x)
         latent, mask, ids_restore = self.forward_encoder(x, self.mask_ratio)
 
@@ -496,29 +352,10 @@ class SiMAEGenerator(nn.Module, IGenerator):
         return self.unpatchify(pred)
 
     def generate(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
-        """generate.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         return self.forward(x, **kwargs)
 
     def get_output_shape(self, input_shape):
-        """get_output_shape.
-
-        Args:
-            input_shape (Any): Description.
-        Returns:
-            Any: Description.
-        """
         return input_shape
 
     def get_parameter_count(self):
-        """get_parameter_count.
-
-        Returns:
-            Any: Description.
-        """
         return sum(p.numel() for p in self.parameters())

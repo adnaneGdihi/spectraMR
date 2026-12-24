@@ -2,9 +2,8 @@
 
 Targets ``spectramr.domain.entities.exceptions``. Distinct from
 ``spectramr.domain.exceptions`` (note the spelling — ``SPECTRAMRError`` vs.
-``SpectraMRError``); kept for cluster-stale-code back-compat. This file
-verifies the alternate hierarchy still satisfies the catch-all
-contract.
+``SpectraMRError``); kept for cluster-stale-code back-compat. The names are
+aliases of the canonical classes, so either spelling catches the other.
 """
 
 from __future__ import annotations
@@ -51,14 +50,11 @@ def test_message_preserved_via_str() -> None:
     assert str(err) == "missing key"
 
 
-def test_distinct_from_domain_exceptions_module() -> None:
-    """This back-compat module's SPECTRAMRError is distinct from spectramr.domain.exceptions.SpectraMRError.
+def test_names_alias_the_domain_exceptions() -> None:
+    """PLANTED: two unrelated ConfigurationError classes let an ``except`` miss the other one."""
+    from spectramr.domain import exceptions as canonical
 
-    Both exist by name but are not the same class — we want to make sure
-    nobody accidentally collapses the two hierarchies, since cluster code
-    catches the back-compat name.
-    """
-    from spectramr.domain.exceptions import SpectraMRError
-
-    # They're related Python Exception subtypes but not the same class.
-    assert SPECTRAMRError is not SpectraMRError
+    assert SPECTRAMRError is canonical.SpectraMRError
+    assert ConfigurationError is canonical.ConfigurationError
+    with pytest.raises(ConfigurationError):
+        raise canonical.ConfigurationError("raised from the canonical module")

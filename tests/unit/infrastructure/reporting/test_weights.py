@@ -4,7 +4,7 @@ import torch
 from safetensors.torch import save_file
 
 from spectramr.infrastructure.reporting import weights
-from spectramr.infrastructure.reporting.catalog.examples_payloads import make_checkpoint_runs
+from spectramr.infrastructure.reporting.catalog.examples_payloads_runs import make_checkpoint_runs
 
 
 def test_checkpoints_are_in_step_order_with_best_last():

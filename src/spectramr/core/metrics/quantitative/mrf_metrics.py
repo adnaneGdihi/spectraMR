@@ -47,9 +47,7 @@ class GeodesicMRFParameterError:
     def name(self) -> str:
         return self._name
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(
         self,
@@ -80,9 +78,7 @@ class CosinePreservationScore:
     def name(self) -> str:
         return self._name
 
-    @property
-    def higher_is_better(self) -> bool:
-        return True
+    higher_is_better = True
 
     @staticmethod
     def _pairwise_cos(x: torch.Tensor) -> torch.Tensor:
@@ -104,7 +100,6 @@ class CosinePreservationScore:
 
 @register_metric(
     "cross_scanner_t1t2_concordance",
-    aliases=["cross_scanner_t1_t2_concordance", "CrossScannerT1T2"],
     workflows=frozenset({Regime.QUANTITATIVE}),
     tasks=frozenset({Task.PARAMETER_MAPPING}),
 )
@@ -126,9 +121,7 @@ class CrossScannerT1T2Concordance:
     def name(self) -> str:
         return self._name
 
-    @property
-    def higher_is_better(self) -> bool:
-        return True
+    higher_is_better = True
 
     @staticmethod
     def _lin_ccc(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:

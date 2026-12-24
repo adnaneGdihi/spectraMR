@@ -16,9 +16,9 @@ from pathlib import Path
 
 import pytest
 
+from spectramr.infrastructure.config.cache_dir import CacheDirectoryError
 from spectramr.infrastructure.config.env_resolver import (
     _CACHE_ENV_LAYOUT,
-    CacheDirectoryError,
     configure_cache_environment,
     resolve_cache_root,
 )

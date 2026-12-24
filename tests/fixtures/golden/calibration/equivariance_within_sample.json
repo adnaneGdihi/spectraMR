@@ -1,0 +1,19 @@
+{
+ "alpha": 0.2,
+ "coverage_at_alpha": 0.75,
+ "empirical_coverage": 0.75,
+ "exchangeability": {
+  "flagged": false,
+  "ks_statistic": 0.5,
+  "p_value": 0.5344157192165071,
+  "test": "ks_test",
+  "threshold": 0.01
+ },
+ "exchangeability_split": "within_sample",
+ "group": "SO2",
+ "mean_score": 0.6777820400893688,
+ "n_calibration": 8,
+ "num_rotations_K": 4,
+ "quantile": 0.9355716109275818,
+ "score_fn": "equivariance_defect"
+}

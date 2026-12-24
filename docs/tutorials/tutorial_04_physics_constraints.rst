@@ -343,7 +343,7 @@ After training, compare results:
    spectramr report --exp-dir experiments/results/tutorial_04a_physics_dc
    spectramr report --exp-dir experiments/results/tutorial_04b_cycle_bloch
 
-Each writes ``report/qc_report.html`` with the learning curves and the run
+Each writes the run's hub page under ``report/hub/`` with the learning curves and the run
 summary card drawn from that run's own artifacts.
 
 ==================

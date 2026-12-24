@@ -301,32 +301,20 @@ class TestOptimizerTypeVocabulary:
         assert in_repo_tier <= OPTIMIZER_NAMES
         assert extra_tier <= OPTIMIZER_NAMES
 
-    def test_every_alias_resolves_to_a_real_name(self) -> None:
-        """An alias pointing at a nonexistent canonical name would make the
-        validator reject a spelling it advertises."""
-        from spectramr.config.schemas.enums import OPTIMIZER_ALIASES, OPTIMIZER_NAMES
+    def test_there_is_no_optimizer_alias_table(self) -> None:
+        """One name per optimizer (2026-11-18): the alias table is gone, not emptied."""
+        from spectramr.config.schemas import enums
 
-        for alias, canonical in OPTIMIZER_ALIASES.items():
-            assert canonical in OPTIMIZER_NAMES, (
-                f"alias {alias!r} maps to {canonical!r}, which is not an "
-                "OptimizerType value"
-            )
-
-    def test_no_alias_shadows_a_canonical_name(self) -> None:
-        """A canonical name appearing as an alias key is a silent redirect."""
-        from spectramr.config.schemas.enums import OPTIMIZER_ALIASES, OPTIMIZER_NAMES
-
-        assert not (set(OPTIMIZER_ALIASES) & OPTIMIZER_NAMES)
+        assert not hasattr(enums, "OPTIMIZER_ALIASES")
 
     def test_sam_is_absent_until_its_two_pass_stepper_exists(self) -> None:
         """SAM needs two forward+backward passes per step. Against the current
         single-backward seam a lone ``step()`` would perturb the weights and
         never restore them, so the run would train on w + rho*g and report
         success -- strictly worse than the name being absent."""
-        from spectramr.config.schemas.enums import OPTIMIZER_ALIASES, OPTIMIZER_NAMES
+        from spectramr.config.schemas.enums import OPTIMIZER_NAMES
 
         assert "sam" not in OPTIMIZER_NAMES
-        assert "sam" not in OPTIMIZER_ALIASES.values()
 
     def test_lookahead_is_absent_because_it_is_a_wrapper(self) -> None:
         """Lookahead wraps a base optimizer; as a standalone name it would be
@@ -347,3 +335,57 @@ class TestOptimizerTypeVocabulary:
 
 def test_acceleration_schedule_has_log() -> None:
     assert AccelerationSchedule("log") is AccelerationSchedule.LOG
+
+
+def test_held_out_level_kind_is_closed() -> None:
+    import pytest
+
+    from spectramr.config.schemas.enums import HeldOutLevelKind
+
+    assert {k.value for k in HeldOutLevelKind} == {"severity", "validation_twin", "acceleration"}
+    with pytest.raises(ValueError):
+        HeldOutLevelKind("noise")
+
+
+# --- SPEC-LIFECYCLE-001 I10: split role ---------------------------------------------------
+
+
+def test_split_role_has_exactly_training_and_evaluation() -> None:
+    from enum import Enum
+
+    from spectramr.config.schemas.enums import SplitRole
+
+    assert issubclass(SplitRole, str) and issubclass(SplitRole, Enum)
+    assert {m.name: m.value for m in SplitRole} == {
+        "TRAINING": "training",
+        "EVALUATION": "evaluation",
+    }
+
+
+# --- SPEC-LIFECYCLE-001 D12: group axis ---------------------------------------------------
+
+
+def test_group_axis_has_exactly_the_six_d12_axes() -> None:
+    import pytest
+
+    from spectramr.config.schemas.enums import GroupAxis
+
+    assert issubclass(GroupAxis, str)
+    assert [m.value for m in GroupAxis] == [
+        "field",
+        "vendor",
+        "site",
+        "contrast",
+        "pathology",
+        "anatomy",
+    ]
+    with pytest.raises(ValueError):
+        GroupAxis("scanner")
+
+
+def test_config_kind_spellings_are_the_yaml_spellings():
+    from spectramr.config.schemas.enums import ConfigKind
+
+    assert [k.value for k in ConfigKind] == ["train", "operation"]
+    with pytest.raises(ValueError):
+        ConfigKind("campaign")

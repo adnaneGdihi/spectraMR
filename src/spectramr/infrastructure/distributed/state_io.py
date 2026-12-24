@@ -15,7 +15,7 @@ import contextlib
 from collections.abc import Generator
 from typing import Any
 
-from spectramr.core.module_utils import strip_wrapper_prefixes, unwrap_model
+from spectramr.core.module_utils import strip_wrapper_prefixes, uncompiled, unwrap_model
 
 
 class PassthroughStateIO:
@@ -76,6 +76,12 @@ def _is_fsdp_root(model: Any) -> bool:
     return isinstance(model, FSDPModule)
 
 
+def _fsdp_root(model: Any) -> Any | None:
+    """The FSDP2 module a live ``model`` is, or compiles; ``None`` when it is not sharded."""
+    root = uncompiled(model)
+    return root if _is_fsdp_root(root) else None
+
+
 def _wrapper_prefix(model: Any) -> str:
     """The key prefix a depth-split root adds above the unsplit model's keys, else ``""``."""
     from spectramr.infrastructure.distributed.spatial.wrapper import SpatialModel
@@ -112,23 +118,25 @@ class FSDPStateIO(PassthroughStateIO):
     """
 
     def model_state(self, model: Any) -> dict[str, Any]:
-        if not _is_fsdp_root(model):
+        root = _fsdp_root(model)
+        if root is None:
             return super().model_state(model)
         from torch.distributed.checkpoint.state_dict import get_model_state_dict
 
         # Non-zero ranks receive an empty dict; rank 0 writes. The unsplit model's keys.
-        prefix = _wrapper_prefix(model)
-        state = get_model_state_dict(model, options=_full(to_cpu=True))
+        prefix = _wrapper_prefix(root)
+        state = get_model_state_dict(root, options=_full(to_cpu=True))
         return {k.removeprefix(prefix): v for k, v in state.items()}
 
     def optimizer_state(self, model: Any, optimizer: Any) -> dict[str, Any]:
-        if not _is_fsdp_root(model):
+        root = _fsdp_root(model)
+        if root is None:
             return super().optimizer_state(model, optimizer)
         from torch.distributed.checkpoint.state_dict import get_optimizer_state_dict
 
-        prefix = _wrapper_prefix(model)
-        if not _tensor_parallel(model):
-            state = get_optimizer_state_dict(model, optimizer, options=_full(to_cpu=True))
+        prefix = _wrapper_prefix(root)
+        if not _tensor_parallel(root):
+            state = get_optimizer_state_dict(root, optimizer, options=_full(to_cpu=True))
         else:
             import torch.distributed as dist
 
@@ -138,41 +146,43 @@ class FSDPStateIO(PassthroughStateIO):
 
             # Gathered over dp on every rank, then over tp, which a rank-0-only gather would
             # deadlock; the transient full copy per rank is the price of that order.
-            state = get_optimizer_state_dict(model, optimizer, options=_full(to_cpu=False))
-            gather_split_optimizer_state(model, state["state"])
+            state = get_optimizer_state_dict(root, optimizer, options=_full(to_cpu=False))
+            gather_split_optimizer_state(root, state["state"])
             state = _to_cpu(state) if dist.get_rank() == 0 else {}
         if not prefix or not state:
             return state
         return _rekey_optimizer(state, lambda k: k.removeprefix(prefix))
 
     def load_model_state(self, model: Any, state: dict[str, Any]) -> None:
-        if not _is_fsdp_root(model):
+        root = _fsdp_root(model)
+        if root is None:
             return super().load_model_state(model, state)
         from torch.distributed.checkpoint.state_dict import set_model_state_dict
 
         # Every rank read the file, so every rank holds the full dict to slice from.
-        prefix = _wrapper_prefix(model)
+        prefix = _wrapper_prefix(root)
         bare = strip_wrapper_prefixes(state)
         set_model_state_dict(
-            model, {prefix + k: v for k, v in bare.items()}, options=_full(to_cpu=False)
+            root, {prefix + k: v for k, v in bare.items()}, options=_full(to_cpu=False)
         )
 
     def load_optimizer_state(self, model: Any, optimizer: Any, state: dict[str, Any]) -> None:
-        if not _is_fsdp_root(model):
+        root = _fsdp_root(model)
+        if root is None:
             return super().load_optimizer_state(model, optimizer, state)
         from torch.distributed.checkpoint.state_dict import set_optimizer_state_dict
 
-        if _tensor_parallel(model):
+        if _tensor_parallel(root):
             from spectramr.infrastructure.distributed.tensor_parallel.optim_state import (
                 slice_split_optimizer_state,
             )
 
             state = {**state, "state": dict(state["state"])}
-            slice_split_optimizer_state(model, state["state"])
-        prefix = _wrapper_prefix(model)
+            slice_split_optimizer_state(root, state["state"])
+        prefix = _wrapper_prefix(root)
         if prefix:
             state = _rekey_optimizer(state, lambda k: prefix + k)
-        set_optimizer_state_dict(model, optimizer, state, options=_full(to_cpu=False))
+        set_optimizer_state_dict(root, optimizer, state, options=_full(to_cpu=False))
 
     @contextlib.contextmanager
     def swap_in(self, model: Any, shadow: Any) -> Generator[None]:
@@ -182,7 +192,7 @@ class FSDPStateIO(PassthroughStateIO):
         a full-size copy per rank, which is what sharding exists to avoid, so it is
         refused instead (``shard_like`` builds the matching shadow at Stage A).
         """
-        if _is_fsdp_root(model) and not _is_fsdp_root(shadow):
+        if _fsdp_root(model) is not None and not _is_fsdp_root(shadow):
             raise RuntimeError(
                 "EMA swap under FSDP needs a shadow sharded like the live model; got an "
                 f"unsharded {type(shadow).__name__}. The FSDP plugin's prepare_ema shards it."

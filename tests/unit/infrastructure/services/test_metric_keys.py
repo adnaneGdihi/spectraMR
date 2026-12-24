@@ -35,12 +35,3 @@ def test_resolve_returns_none_when_absent() -> None:
     assert resolve_metric_key("val_made_up", {"ssim", "psnr"}) is None
     assert resolve_metric_key("val_psnr", None) is None
     assert resolve_metric_key("val_psnr", set()) is None
-
-
-def test_train_reexport_is_same_object() -> None:
-    # Back-compat: pipelines.train must re-export the canonical helper.
-    from spectramr.pipelines.train import (
-        early_stop_monitor_candidates as reexported,
-    )
-
-    assert reexported is early_stop_monitor_candidates

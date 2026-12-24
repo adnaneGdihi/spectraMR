@@ -15,7 +15,6 @@ from typing import Any
 
 import numpy as np
 import torch
-from PIL import Image
 
 from spectramr.infrastructure.reporting.test_split.degradation_guard import (
     DegradationGuard,
@@ -154,7 +153,10 @@ class HeldOutSliceWriter:
                 preds[k],
                 targets[k],
             )
-            Image.fromarray(panel).save(self.out_dir / name, optimize=False)
+            # Deferred: the native plane stays off training imports.
+            from spectramr.data.plane.writers.service import WRITER
+
+            WRITER.write_image(self.out_dir / name, panel)
             row["image"] = f"{SLICES_SUBDIR}/{name}"
             self.rows.append(row)
 

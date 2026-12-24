@@ -20,34 +20,40 @@ class OptimizableParameters:
         features: torch.Tensor | None = None,
         opacity: torch.Tensor | None = None,
     ):
-        """__init__.
-
+        """
         Args:
-            means (Optional[torch.Tensor]): Description.
-            scales (Optional[torch.Tensor]): Description.
-            rotations (Optional[torch.Tensor]): Description.
-            features (Optional[torch.Tensor]): Description.
-            opacity (Optional[torch.Tensor]): Description.
+            scales (Optional[torch.Tensor]): The log-scale leaf; ``.scales`` is its exp.
+            opacity (Optional[torch.Tensor]): The opacity LOGIT leaf; ``.opacity`` is its sigmoid.
         """
         self.means = means
-        self.scales = scales
+        self.scales_log = scales
         self.rotations = rotations
         self.features = features
-        self.opacity = opacity
+        self.opacity_logit = opacity
+
+    @property
+    def scales(self) -> torch.Tensor | None:
+        """Activated (positive) scales; the optimised leaf is ``scales_log``."""
+        return None if self.scales_log is None else torch.exp(self.scales_log)
+
+    @property
+    def opacity(self) -> torch.Tensor | None:
+        """Activated opacity in (0, 1); the optimised leaf is ``opacity_logit``."""
+        return None if self.opacity_logit is None else torch.sigmoid(self.opacity_logit)
 
     def to_list(self) -> list[torch.Tensor]:
         """Convert to list of tensors for optimizer."""
         params = []
         if self.means is not None:
             params.append(self.means)
-        if self.scales is not None:
-            params.append(self.scales)
+        if self.scales_log is not None:
+            params.append(self.scales_log)
         if self.rotations is not None:
             params.append(self.rotations)
         if self.features is not None:
             params.append(self.features)
-        if self.opacity is not None:
-            params.append(self.opacity)
+        if self.opacity_logit is not None:
+            params.append(self.opacity_logit)
         return params
 
     def is_valid(self) -> bool:
@@ -113,12 +119,18 @@ class ParameterExtractor:
                     means_candidate = getattr(gaussians, "means", None)
                 opt_means = make_optimizable(means_candidate)
 
-            # Extract scales
-            scales_candidate = get_val(gaussians, "scaling")
+            # Optimise the raw log-scale (``_scale``), never the exp-activated ``get_scaling``.
+            scales_candidate = getattr(gaussians, "_scale", None)
             if scales_candidate is None:
-                scales_candidate = get_val(gaussians, "scale")
+                scales_candidate = getattr(gaussians, "_scaling", None)
             if scales_candidate is None:
-                scales_candidate = getattr(gaussians, "scales", None)
+                activated = get_val(gaussians, "scaling")
+                if activated is None:
+                    activated = get_val(gaussians, "scale")
+                if activated is None:
+                    activated = getattr(gaussians, "scales", None)
+                if isinstance(activated, torch.Tensor):
+                    scales_candidate = torch.log(activated.detach().clamp_min(1e-6))
             opt_scales = make_optimizable(scales_candidate)
 
             # Extract rotations
@@ -136,9 +148,12 @@ class ParameterExtractor:
             opt_features = make_optimizable(features_candidate)
 
             # Extract opacity
-            opacity_candidate = get_val(gaussians, "opacity")
+            # Optimise the raw logit (``_opacity``), never the sigmoid-activated ``get_opacity``.
+            opacity_candidate = getattr(gaussians, "_opacity", None)
             if opacity_candidate is None:
-                opacity_candidate = getattr(gaussians, "opacity", None)
+                activated = getattr(gaussians, "opacity", None)
+                if isinstance(activated, torch.Tensor):
+                    opacity_candidate = torch.logit(activated.detach().clamp(1e-6, 1 - 1e-6))
             opt_opacity = make_optimizable(opacity_candidate)
 
         except Exception as e:

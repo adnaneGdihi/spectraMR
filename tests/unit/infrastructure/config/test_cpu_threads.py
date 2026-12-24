@@ -39,3 +39,7 @@ def test_explicit_override_beats_the_grant() -> None:
 def test_rejects_a_malformed_value(bad: str) -> None:
     with pytest.raises(ValueError, match=ENV_VAR):
         resolve_cpu_threads({ENV_VAR: bad, "SLURM_CPUS_PER_TASK": "8"})
+
+
+def test_a_narrower_affinity_mask_lowers_the_grant() -> None:
+    assert resolve_cpu_threads({"SLURM_CPUS_PER_TASK": "16"}, usable=4) == 4

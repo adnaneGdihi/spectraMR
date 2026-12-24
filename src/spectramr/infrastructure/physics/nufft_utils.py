@@ -8,6 +8,8 @@ import logging
 
 import torch
 
+from spectramr.infrastructure.physics.nufft import dispatch as nufft_dispatch
+
 logger = logging.getLogger(__name__)
 
 
@@ -17,10 +19,11 @@ def apply_nufft_adjoint(
     dcf: torch.Tensor | None = None,
     im_size: tuple[int, int] = (256, 256),
     device: torch.device | None = None,
+    backend: str = nufft_dispatch.DEFAULT,
 ) -> torch.Tensor:
     """Apply NUFFT Adjoint operation (K-Space -> Image).
 
-    Handles dimension reshaping, density compensation, and torchkbnufft invocation.
+    Handles dimension reshaping and density compensation, then the shared NUFFT dispatch.
 
     Args:
         kspace: Input k-space data (B, C, N) or (B, N)
@@ -28,15 +31,12 @@ def apply_nufft_adjoint(
         dcf: Density Compensation Function (B, N) or (B, 1, N)
         im_size: Target image size (H, W)
         device: Device to perform operation on
+        backend: a ``data.nufft_backend`` name
 
     Returns:
         Reconstructed image (B, C, H, W)
     """
-    try:
-        import torchkbnufft as tkbn
-    except ImportError:
-        raise ImportError("torchkbnufft is required for non-Cartesian reconstruction.")
-
+    nufft_dispatch.check(backend)
     device = device or kspace.device
 
     # Ensure dimensions are correct for tkbn
@@ -66,11 +66,6 @@ def apply_nufft_adjoint(
             dcf = dcf.unsqueeze(1)
         kspace_input = kspace * dcf
 
-    # Perform Adjoint Operation
-    # Create operator (could be cached if performance critical, but this function is stateless)
-    # Note: Creating KbNufftAdjoint is relatively cheap compared to operation
-    adj_op = tkbn.KbNufftAdjoint(im_size=im_size, device=device)
-
     # Move inputs to device
     if kspace_input.device != device:
         kspace_input = kspace_input.to(device)
@@ -78,6 +73,6 @@ def apply_nufft_adjoint(
         ktraj = ktraj.to(device)
 
     # (B, C, H, W)
-    image = adj_op(kspace_input, ktraj)
+    image = nufft_dispatch.adjoint(backend, kspace_input, ktraj, im_size)
 
     return image

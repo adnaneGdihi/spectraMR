@@ -53,19 +53,19 @@ def _model(model_type: str, model_kwargs: dict[str, Any] | None = None, **extra:
     [
         (None, True, "no model_kwargs -> generator defaults (unet, True)"),
         ({}, True, "empty model_kwargs -> generator defaults"),
-        ({"backbone_type": "diff_varnet"}, False, "internal-DC backbone, built 1x"),
-        ({"backbone_type": "diff_varnet_kan"}, False, "internal-DC backbone, built 1x"),
-        ({"backbone_type": "swin_diff_rec"}, True, "swin family DOES concat"),
-        ({"backbone_type": "swin_diff_rec_kan"}, True, "swin family DOES concat"),
-        ({"backbone_type": "complex_unet"}, True, "not internal-DC"),
+        ({"backbone": {"type": "diff_varnet"}}, False, "internal-DC backbone, built 1x"),
+        ({"backbone": {"type": "diff_varnet_kan"}}, False, "internal-DC backbone, built 1x"),
+        ({"backbone": {"type": "swin_diff_rec"}}, True, "swin family DOES concat"),
+        ({"backbone": {"type": "swin_diff_rec_kan"}}, True, "swin family DOES concat"),
+        ({"backbone": {"type": "complex_unet"}}, True, "not internal-DC"),
         ({"condition_with_smaps": False}, False, "arm declares no conditioning"),
         (
-            {"backbone_type": "diff_varnet", "condition_with_smaps": True},
+            {"backbone": {"type": "diff_varnet"}, "condition_with_smaps": True},
             False,
             "conjunction: an internal-DC backbone overrides the declaration",
         ),
         (
-            {"backbone_type": "swin_diff_rec", "condition_with_smaps": False},
+            {"backbone": {"type": "swin_diff_rec"}, "condition_with_smaps": False},
             False,
             "conjunction: the declaration overrides a concat-capable backbone",
         ),
@@ -84,10 +84,10 @@ def test_condition_with_smaps_false_is_not_reducible_to_the_backbone() -> None:
     differs. A predicate that consulted ``_INTERNAL_DC_BACKBONES`` alone would
     answer True for both.
     """
-    assert config_expects_smaps_concat({"backbone_type": "swin_diff_rec"}) is True
+    assert config_expects_smaps_concat({"backbone": {"type": "swin_diff_rec"}}) is True
     assert (
         config_expects_smaps_concat(
-            {"backbone_type": "swin_diff_rec", "condition_with_smaps": False}
+            {"backbone": {"type": "swin_diff_rec"}, "condition_with_smaps": False}
         )
         is False
     )
@@ -105,7 +105,7 @@ def test_checker_does_not_exempt_internal_dc_arms() -> None:
     """The #1387 defect itself: these six arms were exempted and should not be."""
     checker = ConfigHealthChecker()
     for backbone in ("diff_varnet", "diff_varnet_kan"):
-        model = _model("kspace_cold_diffusion", {"backbone_type": backbone})
+        model = _model("kspace_cold_diffusion", {"backbone": {"type": backbone}})
         assert checker._expects_input_concat(model) is False, backbone
 
 
@@ -115,7 +115,7 @@ def test_checker_exempts_disentangled_mri_unconditionally() -> None:
     assert checker._expects_input_concat(_model("disentangled_mri")) is True
     assert (
         checker._expects_input_concat(
-            _model("disentangled_mri", {"backbone_type": "diff_varnet"})
+            _model("disentangled_mri", {"backbone": {"type": "diff_varnet"}})
         )
         is True
     )
@@ -139,11 +139,13 @@ def test_checker_follows_the_generators_set(monkeypatch: pytest.MonkeyPatch) -> 
     a second resolver does not announce itself, it just answers differently.
     """
     checker = ConfigHealthChecker()
-    swin = _model("kspace_cold_diffusion", {"backbone_type": "swin_diff_rec"})
+    swin = _model("kspace_cold_diffusion", {"backbone": {"type": "swin_diff_rec"}})
     assert checker._expects_input_concat(swin) is True
 
+    from spectramr.models.generators.kspace_cold_diffusion.kwarg_refusals import smaps
+
     monkeypatch.setattr(
-        KSpaceColdDiffusionGenerator,
+        smaps,
         "_INTERNAL_DC_BACKBONES",
         frozenset({"diff_varnet", "diff_varnet_kan", "swin_diff_rec"}),
     )
@@ -157,12 +159,13 @@ def test_generator_defaults_have_one_owner() -> None:
     """``__init__`` and the config resolver must not default differently."""
     import inspect
 
-    from spectramr.models.generators.kspace_cold_diffusion_generator import (
-        DEFAULT_BACKBONE_TYPE,
+    from spectramr.config.schemas.child_node import DEFAULT_BACKBONE_TYPE
+    from spectramr.models.generators.kspace_cold_diffusion.constants import (
         DEFAULT_CONDITION_WITH_SMAPS,
     )
+    from spectramr.models.generators.kspace_cold_diffusion.init_stages import backbone, plan
 
-    src = inspect.getsource(KSpaceColdDiffusionGenerator.__init__)
+    src = inspect.getsource(plan.build_plan) + inspect.getsource(backbone.build_network)
     assert 'kwargs.pop("backbone_type", DEFAULT_BACKBONE_TYPE)' in src
     assert 'kwargs.pop("condition_with_smaps", DEFAULT_CONDITION_WITH_SMAPS)' in src
     # And the resolver agrees with those defaults for an arm that omits both.
@@ -208,7 +211,7 @@ def _channel_audit_cfg(
 
 def test_channel_audit_still_bypasses_a_real_concat_arm() -> None:
     results = ConfigHealthChecker().check_channel_audit_assumptions(
-        _channel_audit_cfg("kspace_cold_diffusion", {"backbone_type": "swin_diff_rec"})
+        _channel_audit_cfg("kspace_cold_diffusion", {"backbone": {"type": "swin_diff_rec"}})
     )
     assert any("_INPUT_CONCAT_MODELS" in r.message for r in results)
 
@@ -216,7 +219,7 @@ def test_channel_audit_still_bypasses_a_real_concat_arm() -> None:
 def test_channel_audit_no_longer_bypasses_an_internal_dc_arm() -> None:
     """Site 3 of 4: the bypass notice must be gone for diff_varnet."""
     results = ConfigHealthChecker().check_channel_audit_assumptions(
-        _channel_audit_cfg("kspace_cold_diffusion", {"backbone_type": "diff_varnet"})
+        _channel_audit_cfg("kspace_cold_diffusion", {"backbone": {"type": "diff_varnet"}})
     )
     assert not any("_INPUT_CONCAT_MODELS" in r.message for r in results), (
         "diff_varnet concatenates nothing, so the input-concat bypass must not fire"
@@ -245,12 +248,12 @@ def test_adapter_chain_no_longer_skips_an_internal_dc_arm() -> None:
 
     skip_msg = "static pre_model channel resolution skipped"
     concat = checker.check_adapter_chain_channel_resolution(
-        cfg({"backbone_type": "swin_diff_rec"})
+        cfg({"backbone": {"type": "swin_diff_rec"}})
     )
     assert skip_msg in concat.message, "a real concat arm must still be skipped"
 
     internal_dc = checker.check_adapter_chain_channel_resolution(
-        cfg({"backbone_type": "diff_varnet"})
+        cfg({"backbone": {"type": "diff_varnet"}})
     )
     assert skip_msg not in internal_dc.message, (
         "diff_varnet concatenates nothing, so the chain walk must run"
@@ -326,6 +329,11 @@ def test_universal_multitask_dual_stays_bare_membership() -> None:
             assert checker._is_paired_contrast(cfg, "universal_multitask_dual")
 
 
+def _composed_source() -> str:
+    """The class text of ConfigHealthChecker and of every mixin it is composed from."""
+    return "".join(inspect.getsource(c) for c in ConfigHealthChecker.__mro__ if c is not object)
+
+
 def test_paired_contrast_set_has_exactly_one_reader() -> None:
     """NN17: elect one owner and delete the loser's enforcement.
 
@@ -335,7 +343,7 @@ def test_paired_contrast_set_has_exactly_one_reader() -> None:
     is now read only inside ``_is_paired_contrast``; a second reader would
     re-open the same drift.
     """
-    src = inspect.getsource(ConfigHealthChecker)
+    src = _composed_source()
     readers = [
         stripped
         for line in src.splitlines()
@@ -355,7 +363,7 @@ def test_adapter_chain_skips_a_genuinely_paired_arm() -> None:
     checker = ConfigHealthChecker()
     step = types.SimpleNamespace(name="magnitude")
     cfg = types.SimpleNamespace(
-        model=_model("kspace_cold_diffusion", {"backbone_type": "diff_varnet"}),
+        model=_model("kspace_cold_diffusion", {"backbone": {"type": "diff_varnet"}}),
         data=_data("m4raw", False),
         adapters=types.SimpleNamespace(pre_model=[step]),
     )

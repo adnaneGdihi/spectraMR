@@ -11,10 +11,7 @@ from __future__ import annotations
 
 import pytest
 
-from spectramr.pipelines.train import (
-    SANITY_MIN_ITERS,
-    _evaluate_sanity_overfit,
-)
+from spectramr.pipelines.training.sanity import SANITY_MIN_ITERS, _evaluate_sanity_overfit
 
 
 def _decreasing(n: int, start: float = 1.0, end: float = 0.01) -> list[float]:

@@ -5,7 +5,8 @@ from __future__ import annotations
 import pytest
 import torch
 
-from spectramr.models.diffusion.kspace_process import _radial_band_partition, paired_magnitude
+from spectramr.models.diffusion.kspace_process import paired_magnitude
+from spectramr.models.diffusion.kspace_process.magnitude_ceiling import _radial_band_partition
 from spectramr.models.diffusion.reverse_envelope import (
     normalize_band_energy,
     observed_band_envelope,

@@ -39,9 +39,9 @@ from pathlib import Path
 from typing import Literal
 
 import numpy as np
+import spectramr_io
 import torch
 import torch.nn as nn
-from scipy.ndimage import gaussian_filter
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import (
     connected_components,
@@ -252,11 +252,11 @@ class MetricSFCLinearizer(nn.Module):
         self.smoothing_sigma = float(smoothing_sigma)
         self.connectivity = int(connectivity)
 
-        smoothed = (
-            gaussian_filter(intensity_np.astype(np.float32), sigma=smoothing_sigma)
-            if smoothing_sigma > 0
-            else intensity_np.astype(np.float32)
-        )
+        volume = np.ascontiguousarray(intensity_np, dtype=np.float32)
+        smoothed = volume
+        if smoothing_sigma > 0:
+            smoothed = np.empty_like(volume)
+            spectramr_io.gaussian_filter_into(volume, smoothed, (smoothing_sigma,) * 3)
 
         permutation_local, flat_idx = self._compute_or_load(smoothed, mask_np, cache_dir)
 

@@ -10,7 +10,14 @@ This module tests:
 
 import torch
 
-from spectramr.data.batch_types import TrainingBatch
+from spectramr.data.batch_types import BatchAdapter, TrainingBatch
+from spectramr.pipelines.training.loop.device_feed import open_feed
+
+
+def _moved(raw, device="cpu"):
+    """``raw`` through the feed, the one mover of a loader batch, then the adapter."""
+    (fed,) = open_feed([raw], device, 0)
+    return BatchAdapter.from_dict(fed)
 
 
 class TestTrainingStrategyDeviceIntegrity:
@@ -29,7 +36,7 @@ class TestTrainingStrategyDeviceIntegrity:
         assert batch.target.device.type == "cpu"
 
         # Move to CPU (should be no-op)
-        moved = batch.to("cpu")
+        moved = _moved({"input": batch.input, "target": batch.target})
         assert moved.input.device.type == "cpu"
         assert moved.target.device.type == "cpu"
 
@@ -244,14 +251,14 @@ class TestMultiGPUDeviceConsistency:
 
     def test_batch_device_single_gpu_simulation(self):
         """Test batch device handling in single GPU context."""
-        batch = TrainingBatch(
-            input=torch.randn(4, 2, 256, 256, device="cpu"),
-            target=torch.randn(4, 2, 256, 256, device="cpu"),
-        )
+        raw = {
+            "input": torch.randn(4, 2, 256, 256, device="cpu"),
+            "target": torch.randn(4, 2, 256, 256, device="cpu"),
+        }
 
         # Move to device
         device = torch.device("cpu")
-        moved = batch.to(device)
+        moved = _moved(raw, device)
 
         # Should be on specified device
         assert moved.input.device == device
@@ -270,19 +277,6 @@ class TestMultiGPUDeviceConsistency:
 
         # All should be the same
         assert all(d == devices[0] for d in devices)
-
-    def test_batch_nonblocking_transfer(self):
-        """Test non-blocking device transfer."""
-        batch = TrainingBatch(
-            input=torch.randn(4, 2, 256, 256),
-            target=torch.randn(4, 2, 256, 256),
-        )
-
-        # Non-blocking transfer should work
-        moved = batch.to("cpu", non_blocking=True)
-
-        # Should be on CPU
-        assert moved.input.device.type == "cpu"
 
 
 class TestColdDiffusionStrategyIntegrity:
@@ -425,13 +419,8 @@ class TestMemoryEfficiency:
 
     def test_batch_device_transfer_memory(self):
         """Test memory usage during device transfer."""
-        batch = TrainingBatch(
-            input=torch.randn(4, 2, 256, 256),
-            target=torch.randn(4, 2, 256, 256),
-        )
-
         # Device transfer should move tensors to device
-        moved = batch.to("cpu")
+        moved = _moved({"input": torch.randn(4, 2, 256, 256), "target": torch.randn(4, 2, 256, 256)})
 
         # New batch should have tensors on target device
         assert moved.input.device.type == "cpu"
@@ -548,7 +537,8 @@ def _integrity_arm(tmp_path: Path) -> str:
         "data": {
             "sampling": {"patch_size": [16, 16]},
             "loader": {"batch_size": 1},
-            "processing": {"enable_log_scaling": True},
+            # log1p runs inside the k-space normalization, so both flags declare compression (#2353).
+            "processing": {"enable_kspace_normalization": True, "enable_log_scaling": True},
         },
         "undersampling": {"enabled": True},
         "physics": {"data_consistency": {"enabled": True, "method": "soft"}},
@@ -602,7 +592,6 @@ class TestTrainingAndInferenceBuildTheSameGenerator:
             .build_discriminator()
             .build_encoder_decoder()
             .validate()
-            .compile()
             .build_ema()
         )
         return builder.build()["generator"], dict(_IntegrityWitness.seen)

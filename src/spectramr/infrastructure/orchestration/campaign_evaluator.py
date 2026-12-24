@@ -23,22 +23,42 @@ import pandas as pd
 import torch
 
 from spectramr.config.schemas.campaign import CampaignConfigSchema, EvaluationConfigSchema
+from spectramr.core.fp32_precision import apply_fp32_precision
+from spectramr.core.metrics.pooled_ratio import MissingSumsError
 from spectramr.core.metrics.statistical_tests import StatisticalTests
 from spectramr.core.metrics.uncertainty import UncertaintyMetrics
+from spectramr.core.run_artifacts import (
+    INFERENCE_SUBDIR,
+    TEST_SUBDIR,
+    is_keyed_pass_name,
+    reverse_subdir,
+)
 from spectramr.data.builders.eval_dataset_builder import (
     load_clean_reference,
     load_paired_samples,
     load_per_sample_metrics,
-    load_uncertainty_bundle,
 )
+from spectramr.data.plane.writers.service import WRITER
+from spectramr.data.precision import require_device_lift_route
 from spectramr.infrastructure.checkpointing.restore import weights
+from spectramr.infrastructure.orchestration.campaign_consolidation import (
+    emit_consolidation_report,
+)
+from spectramr.infrastructure.orchestration.campaign_ensembles import run_protocol_ensembles
+from spectramr.infrastructure.orchestration.campaign_protocol import apply_protocol
 from spectramr.infrastructure.orchestration.campaign_seed_pooling import (
     pool_replicates,
     seed_members,
 )
-from spectramr.infrastructure.orchestration.campaign_state import (
-    CampaignState,
-    ExperimentStatus,
+from spectramr.infrastructure.orchestration.campaign_source_retention import (
+    emit_forgetting_matrix,
+)
+from spectramr.infrastructure.orchestration.campaign_state import CampaignState
+from spectramr.infrastructure.orchestration.campaign_status import ExperimentStatus
+from spectramr.infrastructure.reporting.ensemble_reducer import (
+    UncertaintyBundle,
+    read_uncertainty_estimates,
+    variance_error_spearman,
 )
 from spectramr.infrastructure.reporting.per_slice import (
     SlicePass,
@@ -46,8 +66,7 @@ from spectramr.infrastructure.reporting.per_slice import (
     find_rows_files,
     read_pass,
     run_root,
-    slice_values,
-    subject_means,
+    subject_values,
     summarise,
 )
 from spectramr.infrastructure.reporting.per_subject_stats import (
@@ -96,6 +115,8 @@ class UncertaintyReport:
     ece: float | None = None
     sharpness: float | None = None
     uncertainty_error_correlation: float | None = None
+    scan_spearman: float | None = None  # variance vs error across scans (U6, primary)
+    pixel_spearman: float | None = None  # same on a strided pixel subsample
 
 
 @dataclass
@@ -109,6 +130,12 @@ class CampaignReport:
     corrected_p_values: dict[str, dict] = field(default_factory=dict)
     uncertainty_reports: list[UncertaintyReport] = field(default_factory=list)
     summary: str = ""
+    #: ``inference/reverse_<key>`` whose test split every arm was read from; ``None``: default rows
+    reverse_pass: str | None = None
+    #: ``campaign.protocol`` as declared plus its computed results; ``None``: no protocol block
+    protocol: dict[str, Any] | None = None
+    #: The release gate's edge row from ``campaign evaluate`` (SKIP with a note when absent)
+    bench: Any = None
 
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -134,10 +161,22 @@ class CampaignReport:
                     "ece": ur.ece,
                     "sharpness": ur.sharpness,
                     "uncertainty_error_correlation": ur.uncertainty_error_correlation,
+                    "scan_spearman": ur.scan_spearman,
+                    "pixel_spearman": ur.pixel_spearman,
                 }
                 for ur in self.uncertainty_reports
             ],
         }
+        if self.protocol is not None:
+            result["protocol"] = self.protocol
+        if self.reverse_pass is not None:
+            result["reverse_pass"] = self.reverse_pass
+        if self.bench is not None:
+            result["bench"] = {
+                "status": self.bench.status.value,
+                "observed": self.bench.observed,
+                "reason": self.bench.reason,
+            }
         if self.leaderboard is not None:
             result["leaderboard"] = self.leaderboard.to_dict("records")
         for metric_name, sig_df in self.significance_matrix.items():
@@ -152,11 +191,50 @@ class CampaignReport:
         logger.info(f"Campaign report saved to {path}")
 
 
+def keyed_pass_to_read(
+    reverse_mode: str | None, reverse_observed_input: str | None, inference_pass: str | None
+) -> str | None:
+    """The ``inference/`` child an evaluation reads: named by the reverse flags or by name."""
+    key = reverse_subdir(reverse_mode, reverse_observed_input)
+    if inference_pass is None:
+        return key
+    if key is not None:
+        raise ValueError("--inference-pass names the pass itself; drop --reverse-mode")
+    if "/" in inference_pass or not is_keyed_pass_name(inference_pass):
+        raise ValueError(
+            f"--inference-pass {inference_pass!r} is not a keyed pass: expected an inference/ "
+            "child named reverse_<key>[_override_<hash>] or override_<hash>"
+        )
+    return inference_pass
+
+
 class CampaignEvaluator:
     """Cross-experiment comparative evaluation engine."""
 
-    def __init__(self, eval_config: EvaluationConfigSchema | None = None) -> None:
+    def __init__(
+        self,
+        eval_config: EvaluationConfigSchema | None = None,
+        *,
+        legacy_checkpoint_timesteps: int | None = None,
+        pe_gap_rule: str | None = None,
+        reverse_mode: str | None = None,
+        reverse_observed_input: str | None = None,
+        inference_pass: str | None = None,
+    ) -> None:
         self.config = eval_config or EvaluationConfigSchema()
+        # --reverse-mode/--reverse-observed-input or --inference-pass: read every arm's keyed
+        # `campaign infer` pass; the field keeps its #3787 name for the report's readers.
+        key = keyed_pass_to_read(reverse_mode, reverse_observed_input, inference_pass)
+        self.reverse_pass = None if key is None else f"{INFERENCE_SUBDIR}/{key}"
+        if self.reverse_pass is not None and self.config.per_sample_inference:
+            raise ValueError(
+                f"evaluation.per_sample_inference scores the arm's own model, not the "
+                f"{self.reverse_pass} pass; drop the keyed pass or the per-sample inference."
+            )
+        # --legacy-checkpoint-timesteps: the asserted ladder of unstamped checkpoints.
+        self.legacy_checkpoint_timesteps = legacy_checkpoint_timesteps
+        # --pe-gap-rule: the rule every arm's pe_gap plane is rebuilt with.
+        self.pe_gap_rule = pe_gap_rule
         # Arms read from per-slice rows, and the column each metric resolved to.
         self._slice_passes: dict[str, SlicePass] = {}
         self._row_columns: dict[tuple[str, str], str] = {}
@@ -181,7 +259,9 @@ class CampaignEvaluator:
         (replicates pooled into one arm). Without it, every arm is compared
         against every baseline and no replicates are pooled.
         """
-        report = CampaignReport(campaign_name=campaign_state.campaign_name)
+        report = CampaignReport(
+            campaign_name=campaign_state.campaign_name, reverse_pass=self.reverse_pass
+        )
 
         # Step 1: Run inference if configured and test_manifest available
         if self.config.per_sample_inference:
@@ -189,6 +269,13 @@ class CampaignEvaluator:
 
         # Step 2: Load per-sample metrics
         all_metrics = self._load_all_metrics(campaign_state)
+        # Step 2a: F5/F12 forgetting matrix; a no-op without evaluation.source_retention.
+        emit_forgetting_matrix(
+            campaign_state, campaign, self._slice_passes, self._row_columns,
+            reverse_pass=self.reverse_pass,
+        )  # fmt: skip
+        # Step 2a': merge the arms' consolidation reports for the release gate; a no-op without any.
+        emit_consolidation_report(campaign_state)
 
         # Step 2b: pool seed replicates into one arm each.
         members = seed_members(campaign.enabled_experiments if campaign else [])
@@ -213,6 +300,8 @@ class CampaignEvaluator:
 
         # Step 3: Leaderboard
         report.leaderboard = self._build_leaderboard(all_metrics)
+        if campaign is not None and campaign.protocol is not None:
+            apply_protocol(report, campaign, members, self.config.metrics)
 
         # Step 4: Pairwise comparisons
         baseline_names = list(
@@ -272,8 +361,9 @@ class CampaignEvaluator:
                 report.significance_matrix[metric] = sig
 
         # Step 7: Uncertainty calibration
+        ensemble_paths = run_protocol_ensembles(self, campaign_state, campaign)
         if self.config.compute_uncertainty:
-            report.uncertainty_reports = self._evaluate_uncertainty(campaign_state)
+            report.uncertainty_reports = self._evaluate_uncertainty(campaign_state, ensemble_paths)
 
         # Step 8: Summary
         report.summary = self._generate_summary(report, all_metrics)
@@ -345,6 +435,7 @@ class CampaignEvaluator:
         from spectramr.core.compute_device import resolve_torch_device
         from spectramr.core.metrics.evaluation_metrics import LPIPS, PSNR, SSIMMetric
 
+        require_device_lift_route("campaign evaluation")
         # Per-sample evaluation runs the model over the whole test manifest and
         # computes LPIPS (itself a network) — a heavy pipeline. The former
         # ``"cuda" if is_available() else "cpu"`` silently produced CPU metrics
@@ -358,7 +449,13 @@ class CampaignEvaluator:
 
         # Outside the try below: a checkpoint that cannot be loaded raises against this
         # arm's name instead of folding into the blanket `except -> None`.
-        model = self._reconstruct_model_from_config(config_path, checkpoint_path, device)
+        model = self._reconstruct_model_from_config(
+            config_path,
+            checkpoint_path,
+            device,
+            legacy_checkpoint_timesteps=self.legacy_checkpoint_timesteps,
+            pe_gap_rule=self.pe_gap_rule,
+        )
         model = model.to(device).eval()
 
         try:
@@ -402,14 +499,11 @@ class CampaignEvaluator:
                         lpips_values.append(lpips_fn(output, target_tensor).item())
 
             # Save per-sample metrics
-            save_dict = {
-                "psnr": np.array(psnr_values),
-                "ssim": np.array(ssim_values),
-            }
+            save_dict = {"psnr": np.array(psnr_values), "ssim": np.array(ssim_values)}
             if lpips_values:
                 save_dict["lpips"] = np.array(lpips_values)
 
-            np.savez(npz_path, **save_dict)
+            WRITER.write_arrays(npz_path, save_dict, compressed=False)
             logger.info(f"Saved {len(psnr_values)} per-sample metrics to {npz_path}")
             return str(npz_path)
 
@@ -422,6 +516,9 @@ class CampaignEvaluator:
         config_path: str,
         checkpoint_path: str,
         device: torch.device,
+        *,
+        legacy_checkpoint_timesteps: int | None = None,
+        pe_gap_rule: str | None = None,
     ) -> torch.nn.Module:
         """Rebuild the arm's generator and load the checkpoint into it.
 
@@ -444,6 +541,10 @@ class CampaignEvaluator:
                 ``resolved_config.json`` beside the checkpoint wins when present.
             checkpoint_path: The run's checkpoint; its ``generator`` part is loaded.
             device: Target device for the model.
+            legacy_checkpoint_timesteps: ``--legacy-checkpoint-timesteps``, for an
+                unstamped checkpoint no run record names the ladder of.
+            pe_gap_rule: ``--pe-gap-rule``, for a checkpoint trained before the
+                ``pe_gap`` plane followed the mask family.
 
         Returns:
             Loaded model in eval mode.
@@ -454,7 +555,15 @@ class CampaignEvaluator:
         """
         from spectramr.infrastructure.training.builders.model_builder import ModelBuilder
 
-        settings, _source = resolve_inference_settings(config_path, checkpoint_path)
+        settings, _source = resolve_inference_settings(
+            config_path,
+            checkpoint_path,
+            legacy_checkpoint_timesteps=legacy_checkpoint_timesteps,
+            pe_gap_rule=pe_gap_rule,
+        )
+        # In-process inference never reaches seed_everything, so the arm's fp32 policy is applied here.
+        precision = settings.optimization.precision
+        apply_fp32_precision(precision.allow_tf32, precision.float32_matmul_precision)
         model = ModelBuilder(settings, device).build_generator().validate().build()["generator"]
 
         # overlap, as before: missing or extra names are logged, not fatal; zero shared
@@ -530,12 +639,28 @@ class CampaignEvaluator:
 
     # ── Uncertainty Evaluation ───────────────────────────────────
 
-    def _evaluate_uncertainty(self, state: CampaignState) -> list[UncertaintyReport]:
-        """Compute uncertainty calibration metrics for each experiment.
+    @staticmethod
+    def _fill_uncertainty(report: UncertaintyReport, bundle: UncertaintyBundle) -> None:
+        predictions, targets, uncertainties = bundle.predictions, bundle.targets, bundle.uncertainties
+        report.ece = UncertaintyMetrics.expected_calibration_error(predictions, targets, uncertainties)
+        report.sharpness = UncertaintyMetrics.sharpness(uncertainties)
+        report.uncertainty_error_correlation = UncertaintyMetrics.uncertainty_correlation(
+            uncertainties, (predictions - targets).abs()
+        )
+        report.scan_spearman, report.pixel_spearman = variance_error_spearman(bundle)
+        logger.info(
+            f"Uncertainty for {report.experiment_name}: ECE={report.ece:.4f}, "
+            f"sharpness={report.sharpness:.4f}, corr={report.uncertainty_error_correlation:.4f}, "
+            f"scan_rho={report.scan_spearman:.4f}"
+        )
 
-        Looks for uncertainty estimates saved alongside predictions
-        (e.g., from MC dropout or ensemble variance). Falls back to
-        using prediction variance if available.
+    def _evaluate_uncertainty(
+        self, state: CampaignState, ensemble_paths: dict[str, Path] | None = None
+    ) -> list[UncertaintyReport]:
+        """Uncertainty calibration of each experiment's and each ensemble's ``uncertainty_estimates.npz``.
+
+        An experiment's file is optional (absent: no calibration); one that exists but cannot be read
+        raises. A declared ensemble's file is mandatory and its failure is not swallowed.
         """
         reports: list[UncertaintyReport] = []
 
@@ -558,42 +683,19 @@ class CampaignEvaluator:
                 reports.append(report)
                 continue
 
+            # U6: a present but malformed file fails loudly in the reader; only an absent one is skipped above.
+            bundle = read_uncertainty_estimates(uncertainty_path)
             try:
-                # SSOT (CLAUDE.md #11): route uncertainty .npz loading
-                # through spectramr.data.builders.eval_dataset_builder.
-                bundle = load_uncertainty_bundle(uncertainty_path)
-                if bundle is None:
-                    logger.debug(
-                        "Uncertainty bundle missing required keys for "
-                        f"{exp.name} — skipping calibration"
-                    )
-                    reports.append(report)
-                    continue
-                predictions, targets, uncertainties = bundle
-
-                # Compute errors for correlation
-                errors = (predictions - targets).abs()
-
-                report.ece = UncertaintyMetrics.expected_calibration_error(
-                    predictions, targets, uncertainties
-                )
-                report.sharpness = UncertaintyMetrics.sharpness(uncertainties)
-                report.uncertainty_error_correlation = UncertaintyMetrics.uncertainty_correlation(
-                    uncertainties, errors
-                )
-
-                logger.info(
-                    f"Uncertainty for {exp.name}: "
-                    f"ECE={report.ece:.4f}, "
-                    f"sharpness={report.sharpness:.4f}, "
-                    f"corr={report.uncertainty_error_correlation:.4f}"
-                )
-
+                self._fill_uncertainty(report, bundle)
             except Exception as e:
                 logger.warning(f"Uncertainty evaluation failed for {exp.name}: {e}")
 
             reports.append(report)
 
+        for name, path in (ensemble_paths or {}).items():
+            report = UncertaintyReport(experiment_name=f"ensemble:{name}")
+            self._fill_uncertainty(report, read_uncertainty_estimates(path))
+            reports.append(report)
         return reports
 
     # ── Metric Loading ───────────────────────────────────────────
@@ -622,7 +724,7 @@ class CampaignEvaluator:
                 f"{pass_rows_only} have only validation_metrics.csv, one row per "
                 "validation pass; passes are not samples, so no leaderboard spread or "
                 "paired test can be computed from them (#2478). Enable "
-                "validation.per_batch_rows with validation.loader.batch_size: 1, or "
+                "validation.per_batch_rows (one row per slice at any batch size), or "
                 "evaluation.per_sample_inference."
             )
         from_rows = {n for n in result if n in self._slice_passes}
@@ -712,6 +814,8 @@ class CampaignEvaluator:
 
     def _load_experiment_metrics(self, exp: ExperimentStatus) -> dict[str, np.ndarray]:
         metrics: dict[str, np.ndarray] = {}
+        if self.reverse_pass is not None:
+            return self._metrics_from_rows(exp, self._reverse_slice_pass(exp))
 
         # Priority 1: per-sample NPZ
         # SSOT (CLAUDE.md #11): route .npz metric loading through
@@ -727,7 +831,12 @@ class CampaignEvaluator:
 
         # Priority 2: per-slice validation rows, reduced to subjects. The
         # one-row-per-pass validation CSV is never a sample (#2478).
-        rows = self._slice_pass(exp)
+        return self._metrics_from_rows(exp, self._slice_pass(exp))
+
+    def _metrics_from_rows(
+        self, exp: ExperimentStatus, rows: SlicePass | None
+    ) -> dict[str, np.ndarray]:
+        metrics: dict[str, np.ndarray] = {}
         if rows is None:
             return metrics
         self._slice_passes[exp.name] = rows
@@ -738,15 +847,34 @@ class CampaignEvaluator:
                     "Campaign metric %r not loaded from %s -- %s", mn, rows.files[0], reason
                 )
                 continue
-            values, dropped = slice_values(rows, col)
-            if dropped:
+            # A pooled ratio column is pooled per subject; ``dropped`` then counts subjects.
+            try:
+                values, dropped = subject_values(rows, col)
+            except MissingSumsError as exc:
                 logger.warning(
-                    "%s: %d non-finite %r slice values dropped", exp.name, dropped, col
+                    "Campaign metric %r not loaded from %s -- %s", mn, rows.files[0], exc
                 )
+                continue
+            if dropped:
+                logger.warning("%s: %d non-finite %r values dropped", exp.name, dropped, col)
             self._row_columns[(exp.name, mn)] = col
             self._nonfinite[(exp.name, mn)] = dropped
-            metrics[mn] = subject_means(values)
+            metrics[mn] = values
         return metrics
+
+    def _reverse_slice_pass(self, exp: ExperimentStatus) -> SlicePass:
+        """Test-split per-slice rows of the arm's reverse-keyed pass; never its validation rows."""
+        if not exp.output_dir:
+            raise ValueError(f"{exp.name}: no output_dir to read {self.reverse_pass}/ under")
+        test_dir = Path(exp.output_dir) / self.reverse_pass / TEST_SUBDIR
+        files = find_rows_files(test_dir)
+        if not files:
+            raise ValueError(
+                f"{exp.name}: no test-split per-slice rows under {test_dir}; run `campaign infer` "
+                "with the same --reverse-mode/--reverse-observed-input/-O first."
+            )
+        # The test pass scores one checkpoint once, so its rows hold a single pass.
+        return read_pass(files)
 
     @staticmethod
     def _slice_pass(exp: ExperimentStatus) -> SlicePass | None:
@@ -951,6 +1079,8 @@ class CampaignEvaluator:
             f"Campaign: {report.campaign_name}",
             f"Experiments: {len(all_m)}",
         ]
+        if report.reverse_pass is not None:
+            lines.append(f"Test split read from: <arm>/{report.reverse_pass}/{TEST_SUBDIR}/")
         if report.leaderboard is not None and not report.leaderboard.empty:
             lines.append("\nBest per metric:")
             for mn in report.leaderboard["metric"].unique():

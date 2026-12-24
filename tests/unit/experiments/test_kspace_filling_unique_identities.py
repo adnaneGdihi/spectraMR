@@ -15,6 +15,8 @@ from typing import Any
 import pytest
 import yaml
 
+from tests.utils.corpus import tracked_yamls
+
 _INPROGRESS = Path(__file__).resolve().parents[3] / "experiments" / "inprogress"
 _TREES = ("kspace_filling", "kspace_filling_fastmri_brain", "kspace_filling_fastmri_knee")
 
@@ -41,7 +43,7 @@ def _get(cfg: dict, dotted: str) -> Any:
 def _arms() -> dict[Path, dict]:
     out = {}
     for tree in _TREES:
-        for path in sorted((_INPROGRESS / tree).rglob("*.yaml")):
+        for path in tracked_yamls(_INPROGRESS / tree):
             cfg = yaml.safe_load(path.read_text())
             if isinstance(cfg, dict) and cfg.get("model"):
                 out[path] = cfg

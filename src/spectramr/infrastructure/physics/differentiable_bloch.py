@@ -245,5 +245,4 @@ class SPGRBlochSimulator(DifferentiableBlochLayer):
         \\mathcal{O}_{SPGR}(\theta) = PD \frac{\\sin(\alpha)(1 - e^{-TR/T_1})}{1 - \\cos(\alpha)e^{-TR/T_1}} e^{-TE/T_2^*}"""
 
     def __init__(self):
-        """__init__."""
         super().__init__(sequence_type="SPGR")

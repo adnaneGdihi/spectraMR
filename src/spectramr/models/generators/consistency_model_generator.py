@@ -14,6 +14,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from spectramr.models.blocks.timestep_embedding import private_sinusoid_frequencies
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
 
@@ -30,8 +31,7 @@ class ConsistencyUNet(nn.Module):
         features: list[int] | None = None,
         time_dim: int = 256,
     ):
-        """__init__.
-
+        """
         Args:
             in_channels (int): Input channels.
             out_channels (int): Output channels.
@@ -87,8 +87,7 @@ class ConsistencyUNet(nn.Module):
     def get_timestep_embedding(self, t: torch.Tensor, dim: int) -> torch.Tensor:
         """Create sinusoidal timestep embeddings."""
         half_dim = dim // 2
-        emb = torch.log(torch.tensor(10000.0)) / (half_dim - 1)
-        emb = torch.exp(torch.arange(half_dim, device=t.device) * -emb)
+        emb = private_sinusoid_frequencies(half_dim, t.device)
         emb = t.unsqueeze(-1) * emb.unsqueeze(0)
         emb = torch.cat([torch.sin(emb), torch.cos(emb)], dim=-1)
         return emb
@@ -101,21 +100,7 @@ class ConsistencyUNet(nn.Module):
             t: Timestep [B]
 
         Returns:
-            Output [B, C, H, W]
-
-        forward method for ConsistencyUNet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Output [B, C, H, W]"""
         # Time embedding
         t_emb = self.get_timestep_embedding(t, self.time_dim)
         t_emb = self.time_mlp(t_emb)
@@ -169,24 +154,26 @@ class ConsistencyModelGenerator(nn.Module, IGenerator):
         in_channels: int = 2,
         out_channels: int = 2,
         features: list[int] | None = None,
-        time_dim: int = 256,
+        time_embedding_dim: int = 256,
         sigma_min: float = 0.002,
         sigma_max: float = 80.0,
         rho: float = 7.0,
         distillation_steps: int = 2,
+        num_timesteps: int | None = None,
         **kwargs,
     ):
-        """__init__.
-
+        """
         Args:
             in_channels (int): Input channels.
             out_channels (int): Output channels.
             features (list[int] | None): Channel sizes per U-Net level. Defaults to [64, 128, 256, 512].
-            time_dim (int): Time embedding dimension.
+            time_embedding_dim (int): Time embedding dimension.
             sigma_min (float): Minimum noise sigma.
             sigma_max (float): Maximum noise sigma.
             rho (float): Schedule exponent (rho=7 matches CM paper).
             distillation_steps (int): Number of distillation steps for CT.
+            num_timesteps (int | None): Horizon an integer timestep is drawn from
+                (``training.diffusion.timesteps``, injected by the builder).
         """
         if features is None:
             features = [64, 128, 256, 512]
@@ -195,30 +182,21 @@ class ConsistencyModelGenerator(nn.Module, IGenerator):
         )
         super().__init__()
 
-        # Override params from nested denoising_model config if present
-        if "denoising_model" in kwargs:
-            dm = kwargs["denoising_model"]
-            if isinstance(dm, dict) and "in_channels" in dm:
-                in_channels = dm["in_channels"]
-            elif hasattr(dm, "in_channels"):
-                try:
-                    in_channels = int(dm.in_channels)
-                except (ValueError, AttributeError):
-                    pass
-
         self.in_channels = in_channels
         self.out_channels = out_channels
         self.sigma_min = sigma_min
         self.sigma_max = sigma_max
         self.rho = rho
         self.distillation_steps = distillation_steps
+        self.num_timesteps = None if num_timesteps is None else int(num_timesteps)
+        self._train_range_checked = False
 
         # Main network
         self.net = ConsistencyUNet(
             in_channels=in_channels,
             out_channels=out_channels,
             features=features,
-            time_dim=time_dim,
+            time_dim=time_embedding_dim,
         )
 
         # Skip connection scaling (from Consistency Models paper)
@@ -238,13 +216,39 @@ class ConsistencyModelGenerator(nn.Module, IGenerator):
         return 1.0 / torch.sqrt(sigma**2 + self._sigma_data**2)
 
     def t_to_sigma(self, t: torch.Tensor) -> torch.Tensor:
-        """Convert discrete timestep to sigma."""
-        # Using the schedule from Consistency Models
+        """Karras schedule over unit time: ``t = 0`` is ``sigma_min``, ``t = 1`` is ``sigma_max``."""
         rho_inv = 1.0 / self.rho
         sigma = (
-            self.sigma_max**rho_inv + t * (self.sigma_min**rho_inv - self.sigma_max**rho_inv)
+            self.sigma_min**rho_inv + t * (self.sigma_max**rho_inv - self.sigma_min**rho_inv)
         ) ** self.rho
         return sigma
+
+    def _unit_time(self, t: torch.Tensor) -> torch.Tensor:
+        """Noise time in ``[0, 1]`` from either convention a caller uses.
+
+        An integer tensor is a diffusion timestep in ``[0, num_timesteps)`` and is
+        divided by the horizon; a floating tensor is already unit time. The range is
+        checked on every eval call and on the first training call only, so the
+        training step carries no per-step host sync.
+        """
+        if torch.is_floating_point(t):
+            low, high, unit = 0.0, 1.0, t
+        else:
+            if self.num_timesteps is None:
+                raise ValueError(
+                    "ConsistencyModelGenerator received an integer timestep but no "
+                    "num_timesteps: it cannot place the step on the noise schedule."
+                )
+            low, high = 0, self.num_timesteps - 1
+            unit = t.to(torch.get_default_dtype()) / max(self.num_timesteps - 1, 1)
+        if not (self.training and self._train_range_checked):
+            self._train_range_checked = self._train_range_checked or self.training
+            if bool(((t < low) | (t > high)).any()):
+                raise ValueError(
+                    f"timestep outside [{low}, {high}] (got min {t.min().item()}, max "
+                    f"{t.max().item()}); the schedule is undefined there."
+                )
+        return unit
 
     def forward(
         self,
@@ -263,29 +267,14 @@ class ConsistencyModelGenerator(nn.Module, IGenerator):
             mask: Sampling mask [B, 1, H, W]
 
         Returns:
-            Denoised output [B, C, H, W]
-
-        forward method for ConsistencyModelGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            measurement (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Denoised output [B, C, H, W]"""
         B = x.shape[0]
 
         if t is None:
             # Default to highest noise level for single-step inference
             t = torch.ones(B, device=x.device)
 
+        t = self._unit_time(t)
         sigma = self.t_to_sigma(t)
         sigma_view = sigma.view(B, 1, 1, 1)
 
@@ -378,28 +367,11 @@ class ConsistencyModelGenerator(nn.Module, IGenerator):
         return self.multistep_inference(z, steps=self.distillation_steps, **kwargs)
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return sum(p.numel() for p in self.parameters())
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         return input_shape
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "consistency_model_generator"

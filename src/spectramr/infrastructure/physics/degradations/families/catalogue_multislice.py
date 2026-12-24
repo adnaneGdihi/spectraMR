@@ -8,16 +8,10 @@ from spectramr.infrastructure.physics.degradations.catalogue.multislice_conditio
     spin_history_condition,
     tr_condition,
 )
-from spectramr.infrastructure.physics.degradations.catalogue.multislice_crosstalk import (
-    slice_crosstalk,
-)
-from spectramr.infrastructure.physics.degradations.catalogue.multislice_history import (
-    spin_history,
-)
-from spectramr.infrastructure.physics.degradations.catalogue.multislice_offres import (
+from spectramr.infrastructure.physics.degradations.catalogue.native_volume import (
     off_resonance_slice_shift,
-)
-from spectramr.infrastructure.physics.degradations.catalogue.multislice_pve import (
+    slice_crosstalk,
+    spin_history,
     through_plane_pve,
 )
 from spectramr.infrastructure.physics.degradations.declarations import BOTH, MAG

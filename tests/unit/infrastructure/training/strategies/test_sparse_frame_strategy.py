@@ -56,17 +56,26 @@ def test_no_coherence_term_when_lambda_zero(monkeypatch) -> None:
 
 
 def test_validation_emits_mutual_coherence_witness(monkeypatch) -> None:
-    import spectramr.infrastructure.training.strategies.sparse_frame_strategy as mod
-
-    monkeypatch.setattr(
-        mod.ReconstructionTrainingStrategy,
-        "validation_step",
-        lambda self, *a, **k: {"val_psnr": 30.0},
+    from spectramr.infrastructure.training.strategies.mixins.model_validation import (
+        ModelValidationMixin,
     )
+
+    # The base validation_step runs (the proven DC gate); only the scoring below it is stubbed.
+    monkeypatch.setattr(
+        ModelValidationMixin, "validation_step", lambda self, *a, **k: {"val_psnr": 30.0}
+    )
+    assert "validation_step" not in SparseFrameStrategy.__dict__
     strat = _strategy(lam_c=0.1)
-    out = strat.validation_step(None, None)
+    out = strat.validation_step(torch.zeros(1, 1, 4, 4), torch.zeros(1, 1, 4, 4))
     assert out["val_psnr"] == 30.0
     assert 0.0 <= out["val_mutual_coherence"] <= 1.0 + 1e-6
+
+
+def _config(cfg: SparseFrameConfig, *entries: dict) -> types.SimpleNamespace:
+    from spectramr.config.schemas.loss import LossConfigSchema
+
+    losses = LossConfigSchema(image_losses=list(entries), policy={"output_domain": "image"})
+    return types.SimpleNamespace(training=types.SimpleNamespace(sparse_frame=cfg), losses=losses)
 
 
 def test_setup_reads_config_block(monkeypatch) -> None:
@@ -77,7 +86,7 @@ def test_setup_reads_config_block(monkeypatch) -> None:
     )
     cfg = SparseFrameConfig(lambda_coherence=0.25, lambda_parseval=0.02)
     strat = object.__new__(SparseFrameStrategy)
-    strat.config = types.SimpleNamespace(training=types.SimpleNamespace(sparse_frame=cfg))
+    strat.config = _config(cfg)
     strat.env = types.SimpleNamespace(generator=TightFrameLearner(num_atoms=8, kernel_size=3))
     strat.logging_service = None
     strat._setup_strategy_specific_components()
@@ -105,7 +114,7 @@ def _setup_from_config(monkeypatch, cfg: SparseFrameConfig) -> SparseFrameStrate
         lambda self, **k: {"g_total_loss": base},
     )
     strat = object.__new__(SparseFrameStrategy)
-    strat.config = types.SimpleNamespace(training=types.SimpleNamespace(sparse_frame=cfg))
+    strat.config = _config(cfg)
     torch.manual_seed(0)
     strat.env = types.SimpleNamespace(generator=TightFrameLearner(num_atoms=8, kernel_size=3))
     strat.logging_service = None
@@ -172,3 +181,68 @@ def test_strategy_registered_and_config_mounted() -> None:
 
     assert "sparse_frame" in TrainingStrategyFactory.STRATEGY_CLASS_PATHS
     assert "sparse_frame" in TrainingStrategyConfigSchema.model_fields
+
+
+def test_positive_parseval_weight_without_a_penalty_raises(monkeypatch) -> None:
+    import spectramr.infrastructure.training.strategies.sparse_frame_strategy as mod
+
+    monkeypatch.setattr(
+        mod.ReconstructionTrainingStrategy,
+        "_compute_losses_impl",
+        lambda self, **k: {"g_total_loss": torch.tensor(1.0, requires_grad=True)},
+    )
+    strat = _strategy(lam_c=0.0, lam_p=0.01)
+    strat.env = types.SimpleNamespace(generator=torch.nn.Linear(2, 2))
+    with pytest.raises(ValueError, match="parseval_penalty"):
+        strat._compute_losses_impl(input_batch=None, target_batch=None, epoch=0)
+
+
+def _built(monkeypatch, *entries: dict) -> SparseFrameStrategy:
+    import spectramr.infrastructure.training.strategies.sparse_frame_strategy as mod
+
+    monkeypatch.setattr(
+        mod.ReconstructionTrainingStrategy, "_setup_strategy_specific_components", lambda self: None
+    )
+    strat = object.__new__(SparseFrameStrategy)
+    strat.config = _config(SparseFrameConfig(coherence_beta=500.0), *entries)
+    strat.env = types.SimpleNamespace(generator=TightFrameLearner(num_atoms=8, kernel_size=3))
+    strat.logging_service = None
+    strat._setup_strategy_specific_components()
+    return strat
+
+
+def test_a_listed_frame_coherence_entry_without_kwargs_builds_what_the_block_declares(
+    monkeypatch,
+) -> None:
+    entry = {"name": "frame_coherence", "weight": 0.1}
+    alone, listed = _built(monkeypatch), _built(monkeypatch, entry)
+    assert (alone._coherence_loss.penalty, alone._coherence_loss.beta) == ("smooth_max", 500.0)
+    assert (listed._coherence_loss.penalty, listed._coherence_loss.beta) == ("smooth_max", 500.0)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"beta": 1.0}, r"frame_coherence.*\['beta'\].*fixed"),
+        ({"penalty": "frobenius"}, r"frame_coherence.*\['penalty'\].*fixed"),
+        ({"bogus": 1}, r"frame_coherence.*\['bogus'\].*\['beta', 'penalty'\]"),
+    ],
+)
+def test_a_listed_kwarg_is_refused_not_dropped(monkeypatch, kwargs: dict, match: str) -> None:
+    from spectramr.domain.exceptions import ConfigurationError
+
+    with pytest.raises(ConfigurationError, match=match):
+        _built(monkeypatch, {"name": "frame_coherence", "weight": 0.1, "kwargs": kwargs})
+
+
+def test_the_fixed_kwargs_are_declared_for_the_provenance_stamp() -> None:
+    assert set(SparseFrameStrategy.fixed_loss_kwargs["frame_coherence"]) == {"penalty", "beta"}
+
+
+def test_the_run_record_stamps_the_fixed_kwargs() -> None:
+    from spectramr.config.settings import TrainingSettings
+    from spectramr.infrastructure.logging.provenance import collect_run_provenance
+
+    cfg = TrainingSettings.from_yaml("experiments/inprogress/sparse_frame/exp_sco_frame.yaml")
+    rec = collect_run_provenance(config=cfg, seed=42, device="cpu", run_name="t")
+    assert set(rec["losses"]["strategy_fixed_kwargs"]["frame_coherence"]) == {"penalty", "beta"}

@@ -16,11 +16,6 @@ class GANLossHelper:
     """Helper for GAN loss computation."""
 
     def __init__(self, enable_r1_regularization: bool = False):
-        """__init__.
-
-        Args:
-            enable_r1_regularization (bool): Description.
-        """
         self.enable_r1_regularization = enable_r1_regularization
 
     def apply_r1_regularization(
@@ -68,14 +63,7 @@ class GANLossHelper:
 class ReconstructionLossHelper:
     """Helper for reconstruction loss computation."""
 
-    def __init__(self, fft_transformer: Any | None = None, dc_layer: Any | None = None):
-        """__init__.
-
-        Args:
-            fft_transformer (Optional[Any]): Description.
-            dc_layer (Optional[Any]): Description.
-        """
-        self.fft_transformer = fft_transformer
+    def __init__(self, dc_layer: Any | None = None):
         self.dc_layer = dc_layer
 
     def compute_kspace_loss(
@@ -96,11 +84,7 @@ class ReconstructionLossHelper:
         Returns:
             Scalar loss tensor.
         """
-        if self.fft_transformer is None and coil_sensitivities is None:
-            # Fallback (though SSOT handles None fft_transformer by using torch.fft)
-            pass
-
-        loss_fn = ParallelImagingKSpaceLoss(fft_transformer=self.fft_transformer)
+        loss_fn = ParallelImagingKSpaceLoss()
         return loss_fn(hr_fakes, measured_kspace, coil_sensitivities)
 
     def compute_deep_supervision_loss(

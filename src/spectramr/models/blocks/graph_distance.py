@@ -157,22 +157,9 @@ class GraphDistanceCalculator:
         B, C, N = x.shape
         _, _, k = idx.shape
 
-        # Expand x for gathering: [B, C, N*k]
-        idx_base = torch.arange(0, B, device=x.device).view(-1, 1, 1) * N
-        idx_flat = (idx + idx_base).view(B, -1)  # [B, N*k]
-
-        # Gather: [B, C, N*k]
-        x_flat = x.reshape(B * N, C).T  # [C, B*N]
-
-        # Alternative: use index_select per batch
-        neighbors = []
-        for b in range(B):
-            # idx[b]: [N, k]
-            neighbor_idx = idx[b].reshape(-1)  # [N*k]
-            neighbor_feat = x[b, :, neighbor_idx]  # [C, N*k]
-            neighbors.append(neighbor_feat.view(C, N, k))
-
-        return torch.stack(neighbors, dim=0)  # [B, C, N, k]
+        # One gather along the node axis: [B, C, N*k] -> [B, C, N, k]
+        flat = idx.reshape(B, 1, N * k).expand(-1, C, -1)
+        return x.gather(2, flat).view(B, C, N, k)
 
 
 def knn_graph(

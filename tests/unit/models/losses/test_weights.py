@@ -7,7 +7,9 @@ instead of materialising at 1.0, and a disagreeing dual declaration raises.
 
 from __future__ import annotations
 
+import copy
 from types import SimpleNamespace
+from typing import Literal, get_args, get_origin
 
 import pytest
 
@@ -28,31 +30,44 @@ from spectramr.models.losses.weights import (
 
 
 class TestCanonicalName:
-    def test_aliases_collapse_to_canonical(self):
-        assert canonical_loss_name("mse") == "l2"
-        assert canonical_loss_name("mae") == "l1"
+    def test_a_former_alias_is_not_rewritten(self):
+        assert canonical_loss_name("mse") == "mse"
+        assert canonical_loss_name("mae") == "mae"
         assert canonical_loss_name("L1") == "l1"
+
+    def test_a_lambda_field_spelling_reaches_the_registry_name(self):
+        # ``lambda_mse`` is a schema field, not a loss name: only the prefixed query folds.
+        assert canonical_loss_name("lambda_mse") == "l2"
+        assert canonical_loss_name("lambda_spectral_kspace") == "spectral_kspace"
+        assert canonical_loss_name("lambda_l1") == "l1"
+
+    def test_every_field_spelling_targets_a_registered_loss(self):
+        from spectramr.models.losses.weights import FIELD_SUFFIX_LOSS_NAMES
+
+        targets = set(FIELD_SUFFIX_LOSS_NAMES.values())
+        assert {v for v in targets if not LossRegistry.is_registered(v)} == set()
+        assert {k for k in FIELD_SUFFIX_LOSS_NAMES if LossRegistry.is_registered(k)} == set()
 
     def test_unregistered_name_passes_through(self):
         # Strategy-inline terms (e.g. lambda_pre_dc_kspace) have no registry entry.
         assert canonical_loss_name("pre_dc_kspace") == "pre_dc_kspace"
 
     def test_registry_exposes_the_public_seam(self):
-        assert LossRegistry.canonical_name("mse") == "l2"
+        assert LossRegistry.canonical_name("L2") == "l2"
 
 
 class TestDeclarationSurfaces:
     def test_list_weight_is_a_declaration(self):
         cfg = LossConfigSchema(
-            output_domain="image", image_losses=[{"name": "hfen", "weight": 0.1}]
+            policy={"output_domain": "image"}, image_losses=[{"name": "hfen", "weight": 0.1}]
         )
         table = build_loss_weight_table(cfg)
-        assert table.weight("hfen") == pytest.approx(0.1)
+        assert table.weight("hfen", iteration=1_000_000) == pytest.approx(0.1)
         assert table["hfen"].source == "losses.image_losses[hfen].weight"
 
     def test_explicit_lambda_is_a_declaration(self):
         cfg = LossConfigSchema(reconstruction={"lambda_hfen": 0.25})
-        assert build_loss_weight_table(cfg).weight("hfen") == pytest.approx(0.25)
+        assert build_loss_weight_table(cfg).weight("hfen", iteration=1_000_000) == pytest.approx(0.25)
 
     def test_schema_default_does_not_override_an_explicit_declaration(self):
         """The bug that started this: lambda_hfen defaults to 0.0 and lambda_l1 to 10.0.
@@ -62,7 +77,7 @@ class TestDeclarationSurfaces:
         declaration must win over the schema default.
         """
         cfg = LossConfigSchema(
-            output_domain="image",
+            policy={"output_domain": "image"},
             image_losses=[
                 {"name": "hfen", "weight": 0.1},
                 {"name": "l1", "weight": 1.0},
@@ -71,7 +86,7 @@ class TestDeclarationSurfaces:
         assert cfg.reconstruction.lambda_hfen == 0.0  # the default exists...
         assert "lambda_hfen" not in cfg.reconstruction.model_fields_set  # ...unwritten
         table = build_loss_weight_table(cfg)
-        assert table.weight("hfen") == pytest.approx(0.1)  # not 0.0
+        assert table.weight("hfen", iteration=1_000_000) == pytest.approx(0.1)  # not 0.0
         assert table.weight("l1", iteration=10**9) == pytest.approx(1.0)  # not 10.0
 
     def test_undeclared_term_with_a_schema_field_uses_that_visible_default(self):
@@ -80,25 +95,25 @@ class TestDeclarationSurfaces:
         rather than exploding. That default is declared once, in the schema, and is
         auditable — it is not a magic table."""
         table = build_loss_weight_table(LossConfigSchema())
-        assert table.weight("hfen") == 0.0
-        assert table.weight("ssim") == 0.0
+        assert table.weight("hfen", iteration=1_000_000) == 0.0
+        assert table.weight("ssim", iteration=1_000_000) == 0.0
 
     def test_alias_across_surfaces_is_one_knob(self):
         """`image_losses: [mse]` and `lambda_l2` are the SAME loss — must not double-declare."""
         cfg = LossConfigSchema(
-            output_domain="image",
+            policy={"output_domain": "image"},
             image_losses=[{"name": "mse", "weight": 0.5}],
             reconstruction={"lambda_l2": 0.5},
         )
         table = build_loss_weight_table(cfg)
-        assert table.weight("mse") == pytest.approx(0.5)
-        assert table.weight("l2") == pytest.approx(0.5)  # same entry, either spelling
+        assert table.weight("mse", iteration=1_000_000) == pytest.approx(0.5)
+        assert table.weight("l2", iteration=1_000_000) == pytest.approx(0.5)  # same entry, either spelling
 
 
 class TestConflicts:
     def test_disagreeing_dual_declaration_raises(self):
         cfg = LossConfigSchema(
-            output_domain="image",
+            policy={"output_domain": "image"},
             image_losses=[{"name": "hfen", "weight": 0.1}],
             reconstruction={"lambda_hfen": 0.9},
         )
@@ -108,16 +123,16 @@ class TestConflicts:
     def test_agreeing_dual_declaration_passes(self):
         """The flagship kspace-cold-diffusion YAML hand-syncs both surfaces."""
         cfg = LossConfigSchema(
-            output_domain="image",
+            policy={"output_domain": "image"},
             image_losses=[{"name": "hfen", "weight": 0.1}],
             reconstruction={"lambda_hfen": 0.1},
         )
-        assert build_loss_weight_table(cfg).weight("hfen") == pytest.approx(0.1)
+        assert build_loss_weight_table(cfg).weight("hfen", iteration=1_000_000) == pytest.approx(0.1)
 
-    def test_disagreeing_alias_declaration_raises(self):
+    def test_disagreeing_declaration_across_surfaces_raises(self):
         cfg = LossConfigSchema(
-            output_domain="image",
-            image_losses=[{"name": "mse", "weight": 0.5}],
+            policy={"output_domain": "image"},
+            image_losses=[{"name": "l2", "weight": 0.5}],
             reconstruction={"lambda_l2": 0.1},
         )
         with pytest.raises(ConfigurationError, match="DIFFERENT weights"):
@@ -125,7 +140,7 @@ class TestConflicts:
 
     def test_conflict_error_lists_every_offender_at_once(self):
         cfg = LossConfigSchema(
-            output_domain="image",
+            policy={"output_domain": "image"},
             image_losses=[
                 {"name": "hfen", "weight": 0.1},
                 {"name": "ssim", "weight": 0.2},
@@ -149,7 +164,7 @@ class TestResolution:
         entry — see `test_probed_terms_now_have_a_visible_schema_home`."""
         table = build_loss_weight_table(LossConfigSchema())
         with pytest.raises(ConfigurationError, match="declared nowhere"):
-            resolve_loss_weight(table, loss)
+            resolve_loss_weight(table, loss, iteration=0)
 
     @pytest.mark.parametrize(
         ("loss", "legacy_default"),
@@ -174,31 +189,27 @@ class TestResolution:
         table = build_loss_weight_table(cfg)
         assert table.weight("adversarial", iteration=10**9) == pytest.approx(0.1)
 
-    def test_kl_divergence_and_kl_are_one_knob(self):
-        """A name-split bug the canonicalisation fixes: the strategy asked for
-        'kl_divergence' (no schema field -> magic table -> 1e-4) while the computer asked
-        for 'kl' (-> losses.latent.lambda_kl). Two names, one knob, two answers."""
+    def test_kl_reads_losses_latent_lambda_kl(self):
         cfg = LossConfigSchema(latent={"lambda_kl": 0.05})
         table = build_loss_weight_table(cfg)
-        assert table.weight("kl") == pytest.approx(0.05)
-        assert table.weight("kl_divergence") == pytest.approx(0.05)
+        assert table.weight("kl", iteration=1_000_000) == pytest.approx(0.05)
 
     def test_enabled_false_resolves_to_zero_and_does_not_raise(self):
         cfg = LossConfigSchema(
-            output_domain="image",
+            policy={"output_domain": "image"},
             image_losses=[{"name": "hfen", "weight": 0.1, "enabled": False}],
         )
         table = build_loss_weight_table(cfg)
-        assert table.weight("hfen") == 0.0  # declared-off != declared-nowhere
+        assert table.weight("hfen", iteration=1_000_000) == 0.0  # declared-off != declared-nowhere
 
     def test_explicit_zero_weight_is_a_declaration(self):
         cfg = LossConfigSchema(reconstruction={"lambda_hfen": 0.0})
-        assert build_loss_weight_table(cfg).weight("hfen") == 0.0
+        assert build_loss_weight_table(cfg).weight("hfen", iteration=1_000_000) == 0.0
 
     def test_scheduled_override_supersedes_static_weight(self):
         cfg = LossConfigSchema(reconstruction={"lambda_hfen": 0.1})
         table = build_loss_weight_table(cfg)
-        got = resolve_loss_weight(table, "hfen", scheduled={"hfen": 0.7})
+        got = resolve_loss_weight(table, "hfen", scheduled={"hfen": 0.7}, iteration=0)
         assert got == pytest.approx(0.7)
 
     def test_scheduled_override_beats_the_warmup_gate(self):
@@ -285,7 +296,7 @@ class TestComponentNameAliases:
     def test_r1_penalty_component_resolves_to_lambda_r1(self):
         """UnifiedGANLossComputer stacks R1 as `r1_penalty`; the field is `lambda_r1`."""
         cfg = LossConfigSchema(gan={"lambda_r1": 0.4})
-        assert build_loss_weight_table(cfg).weight("r1_penalty") == pytest.approx(0.4)
+        assert build_loss_weight_table(cfg).weight("r1_penalty", iteration=1_000_000) == pytest.approx(0.4)
 
     def test_a_field_spelled_query_is_the_same_knob(self):
         """Some callers thread the schema FIELD name straight through (the disentangled
@@ -293,8 +304,8 @@ class TestComponentNameAliases:
         distinct — and therefore undeclared — loss."""
         cfg = LossConfigSchema(reconstruction={"lambda_hist": 2.0})
         table = build_loss_weight_table(cfg)
-        assert table.weight("hist") == pytest.approx(2.0)
-        assert table.weight("lambda_hist") == pytest.approx(2.0)
+        assert table.weight("hist", iteration=1_000_000) == pytest.approx(2.0)
+        assert table.weight("lambda_hist", iteration=1_000_000) == pytest.approx(2.0)
 
 
 class TestConfigDoubles:
@@ -304,7 +315,7 @@ class TestConfigDoubles:
         double = SimpleNamespace(
             reconstruction=SimpleNamespace(lambda_hfen=0.6, warmup_iterations=0)
         )
-        assert build_loss_weight_table(double).weight("hfen") == pytest.approx(0.6)
+        assert build_loss_weight_table(double).weight("hfen", iteration=1_000_000) == pytest.approx(0.6)
 
     def test_a_non_int_warmup_iterations_does_not_crash(self):
         double = SimpleNamespace(
@@ -318,13 +329,13 @@ class TestPinnSectionIsScanned:
     def test_pinn_lambdas_are_read(self):
         """48 arms declare losses.pinn.* — no legacy resolver ever scanned that section."""
         cfg = LossConfigSchema(pinn={"lambda_pde": 0.4})
-        assert build_loss_weight_table(cfg).weight("pde") == pytest.approx(0.4)
+        assert build_loss_weight_table(cfg).weight("helmholtz_pde", iteration=1_000_000) == pytest.approx(0.4)
 
 
 class TestProvenance:
     def test_table_stamps_every_resolved_knob(self):
         cfg = LossConfigSchema(
-            output_domain="image", image_losses=[{"name": "hfen", "weight": 0.1}]
+            policy={"output_domain": "image"}, image_losses=[{"name": "hfen", "weight": 0.1}]
         )
         stamp = build_loss_weight_table(cfg).provenance()
         assert stamp["semantics_version"] == WEIGHT_SEMANTICS_VERSION
@@ -340,7 +351,7 @@ class TestProvenance:
         assert len(table) == 0
         # A term with no schema field has nothing to default from, so it still raises.
         with pytest.raises(ConfigurationError):
-            table.weight("totally_made_up_loss")
+            table.weight("totally_made_up_loss", iteration=1_000_000)
 
 
 # ---------------------------------------------------------------------------
@@ -422,7 +433,7 @@ BASELINE_CRASHING = {"helmholtz_pde", "l1", "l2", "style"}
 #: `_agree` is satisfied and nothing raises. Editing either default converts one
 #: of these into a crash with no other code change, which is why the guard keys
 #: on collision IDENTITY and not on the crash count.
-BASELINE_LATENT = {"recon", "spectral_kspace", "ssim"}
+BASELINE_LATENT = {"recon", "ssim"}
 
 
 class TestLambdaFieldCollisionBaseline:
@@ -500,12 +511,12 @@ class TestCollisionDetectorPlants:
         This is the shape that made #421 fire on every arm, and the shape a
         cross-section-only detector would miss entirely.
         """
-        sections = {"reconstruction": self._model(lambda_l1=1.0, lambda_mae=2.0)}
+        sections = {"reconstruction": self._model(lambda_l2=1.0, lambda_mse=2.0)}
         crashing, _ = _split(_lambda_collisions(sections))
-        assert crashing == {"l1"}, "alias `mae` -> `l1` inside one section was missed"
+        assert crashing == {"l2"}, "field spelling `lambda_mse` -> `l2` inside one section was missed"
 
     def test_plant_alias_mediated_differing_field_names_is_caught(self):
-        """Two DIFFERENT field names colliding only via the registry alias table.
+        """Two DIFFERENT field names colliding only via the field-spelling table.
 
         `lambda_l2` and `lambda_mse` share no substring; a detector comparing raw
         field names rather than canonical names reads them as two distinct losses.
@@ -717,6 +728,8 @@ def _probe_values(info):
     lo, hi = _bounds(info)
     if annotation is bool:
         return [not bool(default), bool(default)]
+    if get_origin(annotation) is Literal:
+        return [v for v in get_args(annotation) if v != default]
     if annotation is int:
         low, high = int(lo if lo is not None else 1), int(hi if hi is not None else 4096)
         return [v for v in (137, 1007, low + 1, high - 1) if low <= v <= high and v != default]
@@ -796,9 +809,9 @@ class TestAccessorReadPathsAreTheExecutedReadSet:
     def test_the_static_export_equals_the_executed_read_set(self):
         leaves = _leaf_fields()
         lambdas = [p for p, _ in leaves if len(p) == 2 and p[1].startswith("lambda_")]
-        # 110: dev's 108 plus losses.physics.lambda_phase_contrast_{image_nmse,phasor}.
-        assert len(lambdas) == 110, (
-            f"expected 110 lambda_* leaves, walked {len(lambdas)}. A section typed "
+        # 109: dev's 108 plus losses.physics.lambda_phase_contrast_{image_nmse,phasor}.
+        assert len(lambdas) == 109, (
+            f"expected 109 lambda_* leaves, walked {len(lambdas)}. A section typed "
             "`X | None` has no `.model_fields`, so a permissive walk silently "
             "enumerates zero and every verdict below becomes vacuous."
         )
@@ -810,24 +823,21 @@ class TestAccessorReadPathsAreTheExecutedReadSet:
             assert len(baseline_table) > 0, f"vacuous baseline for section {path[0]!r}"
             before = _snapshot(baseline_table)
 
-            if len(path) == 1:
-                current = base.get(path[0])
-            else:
-                current = (
-                    base.get(path[0], {}).get(path[1])
-                    if isinstance(base.get(path[0]), dict)
-                    else None
-                )
+            # Walk the whole path: a leaf may sit below a nested sub-block
+            # (losses.gan.domain_grl.enabled), not only at depth 1 or 2.
+            current = base
+            for key in path:
+                current = current.get(key) if isinstance(current, dict) else None
 
             moved, tried = False, 0
             for value in _probe_values(info):
                 if value == current:
                     continue  # a probe that writes the value already there moves nothing
-                probe = {k: (dict(v) if isinstance(v, dict) else v) for k, v in base.items()}
-                if len(path) == 1:
-                    probe[path[0]] = value
-                else:
-                    probe.setdefault(path[0], {})[path[1]] = value
+                probe = copy.deepcopy(base)
+                node = probe
+                for key in path[:-1]:
+                    node = node.setdefault(key, {})
+                node[path[-1]] = value
                 try:
                     config = LossConfigSchema(**probe)
                 except Exception:  # rejected by validation: not a verdict about reading
@@ -862,7 +872,8 @@ class TestAccessorReadPathsAreTheExecutedReadSet:
             "accessor_read_paths() -- an UNDER-claim leaves a real read invisible to "
             "the reachability gate:\n  " + "\n  ".join(sorted(read - static))
         )
-        assert len(read) == len(static) == 113
+        # lambda, list and warm-up paths, enable_* flags, and composed.components.
+        assert len(read) == len(static) == 190
 
     def test_paths_are_keyed_full_not_by_leaf(self):
         """A leaf-keyed map would call 54 stage-scoped paths consumed.
@@ -919,7 +930,7 @@ class TestAForeignModelIsRefused:
         double = SimpleNamespace(
             image_losses=[SimpleNamespace(name="hfen", weight=0.2, enabled=True)]
         )
-        assert build_loss_weight_table(double).weight("hfen") == pytest.approx(0.2)
+        assert build_loss_weight_table(double).weight("hfen", iteration=1_000_000) == pytest.approx(0.2)
 
     def test_an_entry_double_without_enabled_reads_as_enabled(self):
         """The schema default is True; a dict entry already honoured it, an object did not."""
@@ -950,7 +961,9 @@ def test_declared_only_never_falls_back_to_the_schema_default():
     """#2280: with declared_only an undeclared term weighs 0.0, never a schema default."""
     from spectramr.models.losses.weights import resolve_loss_weight
 
-    config = LossConfigSchema(output_domain="image", image_losses=[{"name": "l1", "weight": 2.0}])
+    config = LossConfigSchema(
+        policy={"output_domain": "image"}, image_losses=[{"name": "l1", "weight": 2.0}]
+    )
     table = build_loss_weight_table(config)
 
     def weight(name, **kw):
@@ -959,3 +972,145 @@ def test_declared_only_never_falls_back_to_the_schema_default():
     assert weight("l1") == 2.0
     assert weight("l2") == 0.0
     assert weight("l2", scheduled={"l2": 0.5}) == 0.5
+
+
+def test_the_live_refusal_names_the_term_and_the_written_off_spelling():
+    """Owner 2026-11-22: an unwritten inline term is refused, and the fix says how to write it off."""
+    from spectramr.models.losses.weights import refuse_unwritten_live_loss
+
+    with pytest.raises(ConfigurationError, match="must be written") as err:
+        refuse_unwritten_live_loss("l2")
+    assert "name: l2, weight: <w>" in str(err.value) and "weight 0.0 declares" in str(err.value)
+
+
+def _zero_cause_cases():
+    import itertools
+
+    from spectramr.models.losses.weights import (
+        LEGACY_WARMUP_LOSSES,
+        LossWeightSpec,
+        LossWeightTable,
+    )
+
+    schedules = (None, {"l1": 0.0}, {"l1": 0.5})
+    for enabled, gated, weight, sched, it, only in itertools.product(
+        (True, False), (True, False), (0.0, 1.0), schedules, (0, 200), (True, False)
+    ):
+        spec = LossWeightSpec("l1", weight, enabled, "test", gated)
+        table = LossWeightTable(
+            {"l1": spec}, warmup_iterations=100, warmup_losses=frozenset({"l1"} if gated else ())
+        )
+        yield table, "l1", {"scheduled": sched, "iteration": it, "declared_only": only}
+    empty = LossWeightTable({}, warmup_iterations=100, warmup_losses=LEGACY_WARMUP_LOSSES)
+    # l1: nonzero schema default, warm-up gated; l2: zero default; last: declared nowhere.
+    for name, it, only in itertools.product(
+        ("l1", "l2", "background_suppression", "no_such_loss_xyz"), (0, 200), (True, False)
+    ):
+        for sched in (None, {name: 0.0}):
+            yield empty, name, {"scheduled": sched, "iteration": it, "declared_only": only}
+
+
+class TestZeroWeightCause:
+    """``zero_weight_cause`` is non-None exactly when ``resolve_loss_weight`` returns 0.0."""
+
+    def test_parity_with_the_resolver_on_every_branch_combination(self):
+        from spectramr.models.losses.weights import (
+            STATIC_ZERO_CAUSES,
+            TRANSIENT_ZERO_CAUSES,
+            resolve_loss_weight,
+            zero_weight_cause,
+        )
+
+        cases = list(_zero_cause_cases())
+        assert len(cases) == 2 * 2 * 2 * 3 * 2 * 2 + 4 * 2 * 2 * 2
+        for table, name, kwargs in cases:
+            try:
+                weight = resolve_loss_weight(table, name, **kwargs)
+            except ConfigurationError:
+                with pytest.raises(ConfigurationError):
+                    zero_weight_cause(table, name, **kwargs)
+                continue
+            cause = zero_weight_cause(table, name, **kwargs)
+            assert (weight == 0.0) == (cause is not None), (name, kwargs, weight, cause)
+            assert cause is None or cause in STATIC_ZERO_CAUSES | TRANSIENT_ZERO_CAUSES
+
+    def test_the_cause_classes_are_disjoint(self):
+        from spectramr.models.losses.weights import STATIC_ZERO_CAUSES, TRANSIENT_ZERO_CAUSES
+
+        assert not STATIC_ZERO_CAUSES & TRANSIENT_ZERO_CAUSES
+        assert {"warmup", "computer_schedule", "caller_supplied"} <= TRANSIENT_ZERO_CAUSES
+
+
+def test_an_explicit_enable_false_zeroes_the_term_even_with_its_lambda_unwritten():
+    from spectramr.config.schemas.loss import GANLossesConfig, LossConfigSchema
+    from spectramr.models.losses.weights import build_loss_weight_table, resolve_loss_weight
+
+    table = build_loss_weight_table(
+        LossConfigSchema(gan=GANLossesConfig(enable_gradient_penalty=False))
+    )
+    assert resolve_loss_weight(table, "gradient_penalty", iteration=0) == 0.0
+
+
+class TestRetiredFieldSpellingsRaise:
+    """The two `lambda_<suffix>` rows whose suffix was not the loss name are gone."""
+
+    @pytest.mark.parametrize(
+        "old,new",
+        [
+            ("lambda_kspace", "lambda_spectral_kspace"),
+            ("enable_kspace", "enable_spectral_kspace"),
+            ("lambda_frequency_domain", "lambda_frequency_domain_consistency"),
+            ("enable_frequency_domain", "enable_frequency_domain_consistency"),
+        ],
+    )
+    def test_old_spelling_raises_naming_the_replacement(self, old, new):
+        from pydantic import ValidationError
+
+        from spectramr.config.schemas.loss import ReconstructionLossesConfig
+
+        with pytest.raises(ValidationError, match=new):
+            ReconstructionLossesConfig(**{old: 1})
+        assert new in ReconstructionLossesConfig.model_fields
+
+
+def test_a_stray_pinn_flag_does_not_touch_a_data_consistency_list_entry() -> None:
+    table = build_loss_weight_table(
+        LossConfigSchema(
+            pinn={"enable_pinn_dc": False},
+            image_losses=[{"name": "data_consistency", "weight": 0.5}],
+            policy={"output_domain": "image"},
+        )
+    )
+    spec = table["data_consistency"]
+    assert (spec.weight, spec.enabled) == (0.5, True)
+
+
+def test_an_undeclared_data_consistency_lookup_still_raises() -> None:
+    with pytest.raises(ConfigurationError):
+        resolve_loss_weight(build_loss_weight_table(None), "data_consistency", iteration=10**6)
+
+
+def test_listed_entry_kwargs_reads_by_canonical_name_and_refuses_disagreement():
+    from spectramr.config.schemas.loss import LossConfigSchema
+    from spectramr.domain.exceptions import ConfigurationError
+    from spectramr.models.losses.weights import listed_entry_kwargs
+
+    def cfg(*entries):
+        return LossConfigSchema(image_losses=list(entries), policy={"output_domain": "image"})
+
+    one = {"name": "helmholtz_pde", "kwargs": {"k_sq": 4.0}}
+    assert listed_entry_kwargs(cfg(one), "helmholtz_pde") == {"k_sq": 4.0}
+    assert listed_entry_kwargs(cfg(one), "magnitude_tv") == {}
+    with pytest.raises(ConfigurationError, match="different kwargs"):
+        listed_entry_kwargs(cfg(one, {"name": "helmholtz_pde", "kwargs": {"k_sq": 1.0}}), "helmholtz_pde")
+
+
+def test_listed_entry_kwargs_reads_composed_components():
+    from spectramr.config.schemas.loss import LossConfigSchema
+    from spectramr.models.losses.weights import listed_entry_kwargs
+
+    cfg = LossConfigSchema(
+        composed={"components": [{"name": "helmholtz_pde", "kwargs": {"k_sq": 4.0}}]},
+        policy={"output_domain": "image"},
+    )
+    assert listed_entry_kwargs(cfg, "helmholtz_pde") == {"k_sq": 4.0}

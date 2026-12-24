@@ -24,23 +24,14 @@ class RLAcquisitionAgent(nn.Module, IGenerator):
     def __init__(
         self,
         in_channels: int = 1,
-        img_size: int = 256,
+        image_size: int = 256,
         hidden_dim: int = 256,
         action_space: int = 256,  # Number of phase encode lines
         dueling_dqn: bool = True,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            img_size (int): Description.
-            hidden_dim (int): Description.
-            action_space (int): Description.
-            dueling_dqn (bool): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
-        self.img_size = img_size
+        self.img_size = image_size
         self.action_space = action_space
         self.dueling_dqn = dueling_dqn
 
@@ -59,7 +50,7 @@ class RLAcquisitionAgent(nn.Module, IGenerator):
 
         # Calculate flattened size
         # 256 -> 128 -> 64 -> 32
-        self.flattened_size = 128 * (img_size // 8) * (img_size // 8)
+        self.flattened_size = 128 * (image_size // 8) * (image_size // 8)
 
         if dueling_dqn:
             # Value stream
@@ -88,21 +79,7 @@ class RLAcquisitionAgent(nn.Module, IGenerator):
             mask: Current sampling mask [B, 1, H, W] (or [B, 1, H, 1] broadcasted)
 
         Returns:
-            Q-values for each k-space line [B, action_space]
-
-        forward method for RLAcquisitionAgent.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            image (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Q-values for each k-space line [B, action_space]"""
         # Concatenate image and mask
         x = torch.cat([image, mask], dim=1)
 
@@ -144,28 +121,11 @@ class RLAcquisitionAgent(nn.Module, IGenerator):
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "rl_acquisition_agent"
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return sum(p.numel() for p in self.parameters())
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
         # Output is action index (scalar per batch item) or Q-values
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         return (self.action_space,)

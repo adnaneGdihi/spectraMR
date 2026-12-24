@@ -3,20 +3,23 @@
 from __future__ import annotations
 
 import types
+from typing import Any
 
 import pytest
 import torch
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.scattering_besov_strategy import (
     ScatteringBesovStrategy,
     compute_scattering_besov_loss,
 )
 from spectramr.models.generators.scattering_field_translator import ScatteringFieldTranslator
 from spectramr.models.losses.scattering_besov_loss import ScatteringBesovLoss
+from tests.utils.weight_table_stub import weight_table
 
 
 def _net() -> ScatteringFieldTranslator:
-    return ScatteringFieldTranslator(width=24, n_blocks=2)
+    return ScatteringFieldTranslator(width=24, num_blocks=2)
 
 
 def _batch() -> dict:
@@ -59,6 +62,8 @@ def test_compute_losses_accepts_canonical_trainingbatch() -> None:
 
     tb = BatchAdapter.from_dict(_batch())
     strat = object.__new__(ScatteringBesovStrategy)
+    strat.loop_state = LoopState()
+    strat._loss_weight_table = weight_table({"l1": 1.0})
     strat.env = types.SimpleNamespace(generator=_net())
     strat._sb_lambda_l1 = 1.0
     strat._sb_lambda_scatter = 0.5
@@ -69,6 +74,8 @@ def test_compute_losses_accepts_canonical_trainingbatch() -> None:
 
 def test_compute_losses_rejects_tensor_batch() -> None:
     strat = object.__new__(ScatteringBesovStrategy)
+    strat.loop_state = LoopState()
+    strat._loss_weight_table = weight_table({"l1": 1.0})
     strat.env = types.SimpleNamespace(generator=_net())
     strat._sb_lambda_l1 = 1.0
     strat._sb_lambda_scatter = 0.5
@@ -91,6 +98,7 @@ def test_compute_losses_requires_field_strength() -> None:
 def test_validation_forward_in_unit_range() -> None:
     m = _net().eval()
     strat = object.__new__(ScatteringBesovStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=m)
     strat._scatter_loss = ScatteringBesovLoss()
     pred = strat._validation_forward(
@@ -103,6 +111,7 @@ def test_detail_monitor_emits_ratio() -> None:
     torch.manual_seed(0)
     m = _net().eval()
     strat = object.__new__(ScatteringBesovStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=m)
     strat._scatter_loss = ScatteringBesovLoss()
     x = torch.rand(2, 1, 32, 32)
@@ -110,6 +119,50 @@ def test_detail_monitor_emits_ratio() -> None:
     out = strat._score_detail(x, target, {"input": x, "field_strength": torch.tensor([0.1, 1.5])})
     assert "val_detail_energy_ratio" in out and "val_detail_energy_target" in out
     assert out["val_detail_energy_ratio"] >= 0.0
+
+
+def test_detail_monitor_reuses_the_validation_render() -> None:
+    from tests.utils.amp_helper_stub import amp_off_helper
+    from tests.utils.config_block_stub import block_stub
+
+    torch.manual_seed(0)
+    net = _net()
+    batch = _batch()
+    strat: Any = object.__new__(ScatteringBesovStrategy)
+    strat.loop_state = LoopState()
+    strat._loss_weight_table = weight_table({"l1": 1.0})
+    strat.amp_helper = amp_off_helper()
+    strat.env = types.SimpleNamespace(generator=net)
+    strat._scatter_loss = ScatteringBesovLoss()
+    strat.config = types.SimpleNamespace(
+        training=None, validation=block_stub("validation", compute_image_metrics=False)
+    )
+    strat.state = types.SimpleNamespace(config=strat.config)
+    strat.logging_service = types.SimpleNamespace(log_warning=lambda *a, **k: None)
+    calls: list[int] = []
+    net.register_forward_hook(lambda *_: calls.append(1))
+    context = {"input": batch["input"]}
+    with torch.no_grad():
+        out = strat.validation_step(
+            batch["input"],
+            batch["target"],
+            field_strength=batch["field_strength"],
+            batch_context=context,
+            batch_data=batch,
+        )
+    assert len(calls) == 2  # the scored render and the objective (val_loss)
+    assert strat._last_render is None
+    fresh = strat._score_detail(batch["input"], batch["target"], context)
+    assert {k: out[k] for k in fresh} == fresh and len(calls) == 3
+
+
+def test_a_zero_scatter_weight_logs_the_prior_without_a_backward() -> None:
+    torch.manual_seed(0)
+    net, batch = _net(), _batch()
+    off = compute_scattering_besov_loss(net, batch, ScatteringBesovLoss(), lambda_scatter=0.0)
+    on = compute_scattering_besov_loss(net, batch, ScatteringBesovLoss(), lambda_scatter=0.5)
+    assert torch.equal(off["loss_scatter"], on["loss_scatter"])
+    assert not off["loss_scatter"].requires_grad and on["loss_scatter"].requires_grad
 
 
 def test_strategy_registered_and_config_mounted() -> None:
@@ -125,6 +178,7 @@ def _seam_config() -> types.SimpleNamespace:
     return types.SimpleNamespace(
         losses=types.SimpleNamespace(
             image_losses=[
+                {"name": "l1", "weight": 1.0},
                 {"name": "charbonnier", "weight": 0.3},
                 {"name": "hfen", "weight": 0.2},
             ],
@@ -142,6 +196,7 @@ def test_builder_image_losses_folded_via_seam() -> None:
 
     torch.manual_seed(0)
     strat = object.__new__(ScatteringBesovStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(
         generator=_net(),
         losses={"charbonnier": CharbonnierLoss(), "hfen": HFENLoss()},
@@ -168,6 +223,9 @@ def test_seam_is_noop_without_env_losses() -> None:
     from spectramr.data.batch_types import BatchAdapter
 
     strat = object.__new__(ScatteringBesovStrategy)
+    strat.loop_state = LoopState()
+
+    strat._loss_weight_table = weight_table({"l1": 1.0})
     strat.env = types.SimpleNamespace(generator=_net())  # no `losses` attribute
     strat._sb_lambda_l1 = 1.0
     strat._sb_lambda_scatter = 0.5

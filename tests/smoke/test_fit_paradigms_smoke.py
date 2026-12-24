@@ -101,7 +101,8 @@ class _TimestepConv(nn.Module):
         super().__init__()
         self.conv = nn.Conv2d(1, 1, 3, padding=1)
 
-    def forward(self, x, *args, **kwargs):
+    def forward(self, x, t=None, *args, **kwargs):
+        # `t` is named so a velocity-field strategy recognises a time-conditioned model.
         return self.conv(x)
 
 
@@ -138,7 +139,7 @@ class _VIBConv(nn.Module):
         return self.decode(self.reparameterize(mu, logvar), x.shape[-2:])
 
 
-@pytest.mark.parametrize("paradigm", ["ssl", "mae", "physics_equivariant_ssl"])
+@pytest.mark.parametrize("paradigm", ["mae", "physics_equivariant_ssl"])
 def test_ssl_family_smoke(paradigm):
     """SSL pretraining passes extra kwargs into ``forward``; a bare conv cannot.
 
@@ -146,7 +147,13 @@ def test_ssl_family_smoke(paradigm):
     shared ``nn.Conv2d`` fixture raises ``Conv2d.forward() got an unexpected
     keyword argument``, which is a fixture mismatch, not a strategy defect.
     """
-    _run_fit_smoke(paradigm, _TimestepConv())
+    # Validation pads to `data.sampling.patch_size`; PE-SSL's latent projection is sized
+    # by the first batch, so validation must see the 16x16 the loader trains on.
+    _run_fit_smoke(
+        paradigm,
+        _TimestepConv(),
+        config={"data": {"dataset_type": "synthetic", "sampling": {"patch_size": [16, 16]}}},
+    )
 
 
 @pytest.mark.parametrize("paradigm", ["vae", "vqvae"])
@@ -170,7 +177,6 @@ def test_reconstruction_smoke():
     [
         "masked",
         "cartoon_texture_safe",
-        "generative",
     ],
 )
 def test_recon_compatible_paradigms_smoke(paradigm):
@@ -179,19 +185,33 @@ def test_recon_compatible_paradigms_smoke(paradigm):
     _run_fit_smoke(paradigm, nn.Conv2d(1, 1, 3, padding=1))
 
 
+class _AffineFlow(nn.Module):
+    """The smallest exact-likelihood model: an elementwise affine map ``(z, log_det)``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.log_scale = nn.Parameter(torch.zeros(1))
+        self.shift = nn.Parameter(torch.zeros(1))
+
+    def forward(self, x):
+        z = x * torch.exp(self.log_scale) + self.shift
+        return z, self.log_scale.expand(x.shape[0]) * x[0].numel()
+
+
+def test_generative_smoke():
+    """The generative strategy fits a density; a plain conv exposes no likelihood."""
+    _run_fit_smoke("generative", _AffineFlow())
+
+
 @pytest.mark.parametrize(
     "paradigm",
     [
         "diffusion",
         "edm",
         "x_diffusion",
-        "cross_modal_diffusion",
-        "flow_matching_pfode",
         "flow_matching",
         "rectified_flow",
         "fisher_rao_flow",
-        "levy_diffusion",
-        "resetting_diffusion",
         "tissue_diffusion_pretrain",
         # Advertised in ``_PARADIGM_ALIASES`` (-> diffusion) but covered by
         # nothing, and broken: its ``isinstance(batch, dict) else batch`` handed

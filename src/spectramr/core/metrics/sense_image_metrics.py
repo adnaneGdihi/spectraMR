@@ -21,7 +21,7 @@ are extra columns beside ``psnr``/``ssim``, not replacements: which combination
 the paper reports is an open owner decision.
 
 :func:`sense_scoring_pair` is the one owner of the combine. The
-``sense_magnitude`` metric transform calls it too.
+``sense_magnitude`` and ``sense_weighted_magnitude`` metric transforms call it too.
 """
 
 from __future__ import annotations
@@ -31,6 +31,7 @@ from typing import Any
 import torch
 from torch import Tensor
 
+from spectramr.core.metrics.batch_memo import memo
 from spectramr.core.metrics.coil_manifold import as_complex_coils
 from spectramr.core.metrics.context import MetricContext, resolve_context
 from spectramr.core.metrics.evaluation_metrics import PSNR, SSIMMetric
@@ -39,9 +40,12 @@ from spectramr.infrastructure.physics.fft_ops import sense_adjoint
 
 __all__ = [
     "SENSE_METRIC_NAMES",
+    "SENSE_TRANSFORMS",
+    "SENSE_WEIGHTED",
     "SenseMapsMissingError",
     "SensePSNR",
     "SenseSSIM",
+    "sense_magnitudes",
     "sense_scoring_pair",
 ]
 
@@ -49,6 +53,13 @@ __all__ = [
 #: The metrics that combine with maps rather than grade coil data; the validation
 #: path hands them the batch's own coil maps.
 SENSE_METRIC_NAMES: frozenset[str] = frozenset({"sense_psnr", "sense_ssim"})
+
+
+#: The transform that keeps the coil weighting ``sum_c |S_c|^2`` instead of dividing by it.
+SENSE_WEIGHTED = "sense_weighted_magnitude"
+
+#: The metric transforms :func:`sense_scoring_pair` implements; each needs the batch's maps.
+SENSE_TRANSFORMS: frozenset[str] = frozenset({"sense_magnitude", SENSE_WEIGHTED})
 
 
 class SenseMapsMissingError(ValueError):
@@ -59,9 +70,9 @@ class SenseMapsMissingError(ValueError):
     """
 
 
-def _sense_combine(kspace: Tensor, maps: Tensor) -> Tensor:
-    """Complex ``[B, 1, H, W]`` :math:`\\hat S^H F^H y` with normalised maps."""
-    return sense_adjoint(kspace, maps, normalize=True)
+def _sense_combine(kspace: Tensor, maps: Tensor, *, weighted: bool) -> Tensor:
+    """Complex ``[B, 1, H, W]`` :math:`S^H F^H y`, over ``sum_c |S_c|^2`` unless ``weighted``."""
+    return sense_adjoint(kspace, maps, normalize=not weighted)
 
 
 def _image_prediction(prediction: Tensor) -> Tensor | None:
@@ -69,10 +80,20 @@ def _image_prediction(prediction: Tensor) -> Tensor | None:
     if torch.is_complex(prediction):
         return prediction if prediction.shape[1] == 1 else None
     if prediction.shape[1] == 1:
-        return prediction.abs()
+        return memo("sense_image", prediction.abs, prediction)
     if prediction.shape[1] == 2:
-        return torch.complex(prediction[:, 0:1], prediction[:, 1:2])
+        return memo(
+            "sense_image", lambda: torch.complex(prediction[:, 0:1], prediction[:, 1:2]), prediction
+        )
     return None
+
+
+def sense_magnitudes(prediction: Tensor, target: Tensor) -> tuple[Tensor, Tensor]:
+    """``abs`` of a :func:`sense_scoring_pair`; one tensor per image, whoever asks. Read-only."""
+    return (
+        memo("sense_magnitude:prediction", prediction.abs, prediction),
+        memo("sense_magnitude:target", target.abs, target),
+    )
 
 
 def sense_scoring_pair(
@@ -85,6 +106,10 @@ def sense_scoring_pair(
     a single image, complex or magnitude, is already a combination and is taken
     as it is. A real 1-channel prediction stays real; every other result is
     complex, so the caller can keep the phase for a phase metric.
+
+    ``metric="sense_weighted_magnitude"`` divides nothing: both sides carry the weight
+    ``sum_c |S_c|^2``, so maps that fade at the edge of the head do not amplify its noise.
+    An image :math:`A^H y` already carries that weight; hand over its k-space instead.
 
     Raises:
         SenseMapsMissingError: no maps reached the metric.
@@ -112,15 +137,30 @@ def sense_scoring_pair(
             f"{metric}: target has {target_k.shape[1]} coils and the maps {coils}; the "
             "target must be the reference's multi-coil k-space."
         )
+    weighted = metric == SENSE_WEIGHTED
     image = _image_prediction(prediction)
+    if image is not None and weighted:
+        image = image * maps.abs().square().sum(dim=1, keepdim=True)
     if image is None:
         pred_k = as_complex_coils(prediction, name="prediction")
         if pred_k.shape[1] != coils:
             raise ValueError(
                 f"{metric}: prediction has {pred_k.shape[1]} coils and the maps {coils}."
             )
-        image = _sense_combine(pred_k, maps)
-    return image, _sense_combine(target_k, maps)
+        image = memo(
+            f"sense_prediction:{weighted}",
+            lambda: _sense_combine(pred_k, maps, weighted=weighted),
+            prediction,
+            maps,
+        )
+    # Every caller of the batch combines one reference with the same maps.
+    reference = memo(
+        f"sense_reference:{weighted}",
+        lambda: _sense_combine(target_k, maps, weighted=weighted),
+        target,
+        maps,
+    )
+    return image, reference
 
 
 def _magnitudes(
@@ -128,8 +168,7 @@ def _magnitudes(
 ) -> tuple[Tensor, Tensor]:
     if target is None:
         raise ValueError(f"{name} is a full-reference metric and no target reached it.")
-    pred, ref = sense_scoring_pair(prediction, target, ctx.coil_maps, metric=name)
-    return pred.abs(), ref.abs()
+    return sense_magnitudes(*sense_scoring_pair(prediction, target, ctx.coil_maps, metric=name))
 
 
 class _SenseImageMetric:

@@ -38,7 +38,9 @@ class TestOptimizerTypeIsTheConfigEnum:
         values = {m.value for m in OptimizerType}
         # The three the old Literal knew about, plus names it could never express.
         assert {"adam", "sgd", "adamw"} <= values
-        assert {"lars", "lamb", "lion", "sam"} <= values
+        assert {"lars", "lamb", "lion"} <= values
+        # SAM stays out until its two-pass stepper exists (see the enum's note).
+        assert "sam" not in values
         assert len(values) > 3
 
     def test_no_second_literal_vocabulary_remains_in_the_module(self) -> None:

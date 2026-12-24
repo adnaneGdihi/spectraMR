@@ -13,7 +13,7 @@ import math
 import pytest
 import torch
 
-from spectramr.pipelines import train as train_mod
+from spectramr.pipelines.training.validation import aggregation
 
 
 def _pass(rows: list[dict]) -> dict[str, float]:
@@ -21,8 +21,8 @@ def _pass(rows: list[dict]) -> dict[str, float]:
     finite: dict = {}
     seen: dict = {}
     for row in rows:
-        train_mod._accumulate_finite_metrics(accum, finite, seen, row, 1)
-    return {k: train_mod._pass_mean(k, accum[k], finite[k]) for k in accum}
+        aggregation._accumulate_finite_metrics(accum, finite, seen, row, 1)
+    return {k: aggregation._pass_mean(k, accum[k], finite[k]) for k in accum}
 
 
 def test_nex_equivalent_is_the_reciprocal_mean() -> None:

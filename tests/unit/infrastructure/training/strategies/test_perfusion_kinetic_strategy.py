@@ -13,11 +13,12 @@ import types
 import pytest
 import torch
 
-from spectramr.infrastructure.physics.signal_models.registry import get_signal_model
 from spectramr.infrastructure.physics.signal_models.perfusion_kinetics import (
     extended_tofts_forward,
     parker_population_aif,
 )
+from spectramr.infrastructure.physics.signal_models.registry import get_signal_model
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.perfusion_kinetic_strategy import (
     PerfusionKineticMappingStrategy,
 )
@@ -48,6 +49,7 @@ class _MapNet(torch.nn.Module):
 
 def _strategy(**overrides: object) -> PerfusionKineticMappingStrategy:
     strat = object.__new__(PerfusionKineticMappingStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=_MapNet(), losses={})
     strat.config = types.SimpleNamespace(
         losses=types.SimpleNamespace(
@@ -65,12 +67,19 @@ def _strategy(**overrides: object) -> PerfusionKineticMappingStrategy:
     # the seam under test is precisely that the ledger's claim and the runtime
     # dispatch resolve the same key.
     strat._kinetic_model = get_signal_model("extended_tofts")
-    strat._lambda_tofts = 1.0
-    strat._lambda_aif = 0.0
-    strat._lambda_box = 0.0
-    strat._lambda_smooth = 0.0
+    weights = {"_lambda_tofts": 1.0, "_lambda_aif": 0.0, "_lambda_box": 0.0, "_lambda_smooth": 0.0}
+    names = {
+        "tofts_residual": "_lambda_tofts",
+        "aif_consistency": "_lambda_aif",
+        "perfusion_physiological_box": "_lambda_box",
+        "perfusion_map_smoothness": "_lambda_smooth",
+    }
+    strat._live_loss_weight = lambda name: weights[names[name]]
     for key, value in overrides.items():
-        setattr(strat, key, value)
+        if key in weights:
+            weights[key] = value
+        else:
+            setattr(strat, key, value)
     return strat
 
 

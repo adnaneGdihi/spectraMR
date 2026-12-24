@@ -123,9 +123,13 @@ def test_reachability_registry_strategy_and_decoded_validation_output():
     assert any(p.grad is not None for p in model.flow_blocks.parameters())
     assert model.cond_net[0].weight.grad is not None
 
-    # Validation runs MetricsMixin.validation_step, which scores this forward's output.
-    assert strategy_cls.validation_step.__qualname__ == "MetricsMixin.validation_step"
+    # Validation scores the model's likelihood (the strategy's own step); the decoded
+    # forward below is what predict and image snapshots read.
+    assert strategy_cls.validation_step.__qualname__ == "GenerativeTrainingStrategy.validation_step"
     strategy.env = SimpleNamespace(generator=model.eval())
+    strategy.config = SimpleNamespace(
+        validation=SimpleNamespace(loader=SimpleNamespace(chunk_size=64))
+    )
     with torch.no_grad():
         pred = strategy._validation_generator_forward(aliased)
     assert pred.shape == target.shape

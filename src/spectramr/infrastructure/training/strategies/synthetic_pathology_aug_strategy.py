@@ -19,11 +19,14 @@ this strategy:
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from typing import Any
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+from spectramr.data.batch_types import read_batch_field, with_batch_fields
 
 from .mixins.utils import pick_present
 from .reconstruction import ReconstructionTrainingStrategy
@@ -89,6 +92,10 @@ _LESION_HEAD = "lesion_cls_head"
 class SyntheticPathologyAugStrategy(ReconstructionTrainingStrategy):
     """Recon with on-the-fly synthetic lesion augmentation."""
 
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities, paradigm="synthetic_pathology_aug", workflows=None
+    )
+
     p_augment: float = 0.5
     lambda_lesion_l1: float = 0.5
     lambda_lesion_cls: float = 0.1
@@ -148,8 +155,13 @@ class SyntheticPathologyAugStrategy(ReconstructionTrainingStrategy):
         # F6 (round 6 2026-05-17): orchestrator-kwargs canonical signature.
         # See TODO/audit/smoke_audit_20260516.md §F6.
         batch = self._resolve_legacy_batch(input_batch, kwargs)
-        if isinstance(batch, dict) and "input" in batch and "target" in batch:
-            inp, tgt = batch["input"], batch["target"]
+        # The prepared tensors the model sees come first; the raw batch is the legacy fallback.
+        inp = input_batch if isinstance(input_batch, torch.Tensor) else read_batch_field(batch, "input")
+        tgt = (
+            target_batch if isinstance(target_batch, torch.Tensor) else read_batch_field(batch, "target")
+        )
+        comp_tgt = None
+        if isinstance(inp, torch.Tensor) and isinstance(tgt, torch.Tensor):
             if inp.shape[0] != tgt.shape[0] or inp.shape[-2:] != tgt.shape[-2:]:
                 raise ValueError(
                     "synthetic_pathology_aug: input and target must share batch and spatial "
@@ -161,15 +173,16 @@ class SyntheticPathologyAugStrategy(ReconstructionTrainingStrategy):
             blob, lesion_mask = sampler.draw(inp)
             gate = apply.view(-1, 1, 1, 1).to(inp.dtype)
             gated_blob = gate * blob
-            patched = dict(batch)
-            patched["input"] = inp + gated_blob
-            patched["target"] = tgt + gated_blob
-            patched["lesion_mask"] = lesion_mask * gate
-            patched["lesion_present"] = apply.to(inp.dtype)
-            # The composited tensors are the model input/target (the parent builds lr/hr from these).
+            comp_tgt = tgt + gated_blob
+            patched = with_batch_fields(
+                {} if batch is None else batch,
+                lesion_mask=lesion_mask * gate,
+                lesion_present=apply.to(inp.dtype),
+            )
+            # The composited prepared tensors are the model input/target; the batch keeps raw.
             base = super()._compute_losses_impl(
-                input_batch=patched["input"],
-                target_batch=patched["target"],
+                input_batch=inp + gated_blob,
+                target_batch=comp_tgt,
                 epoch=epoch,
                 **{**kwargs, "batch": patched},
             )
@@ -177,11 +190,11 @@ class SyntheticPathologyAugStrategy(ReconstructionTrainingStrategy):
             base = super()._compute_losses_impl(
                 input_batch=input_batch, target_batch=target_batch, epoch=epoch, **kwargs
             )
-            if not isinstance(batch, dict):
+            if batch is None:
                 return base
             patched = batch
 
-        lesion_mask = patched.get("lesion_mask")
+        lesion_mask = read_batch_field(patched, "lesion_mask")
         # The model prediction is never written into the batch dict — read it from
         # the parent's prediction seam (set in
         # ReconstructionTrainingStrategy._compute_losses_impl). pred carries grad to
@@ -190,7 +203,9 @@ class SyntheticPathologyAugStrategy(ReconstructionTrainingStrategy):
         # Prefer the parent's loss target (matches what pred was scored against);
         # fall back to the composited batch target. pick_present is the SSOT for
         # first-non-None when operands may be tensors.
-        target = pick_present(getattr(self, "_last_target", None), patched.get("target"))
+        target = pick_present(
+            getattr(self, "_last_target", None), comp_tgt, read_batch_field(patched, "target")
+        )
         if lesion_mask is not None and pred is not None and target is not None:
             weighted = ((pred - target).abs() * (1.0 + 4.0 * lesion_mask)).mean()
             base["loss_lesion_weighted"] = self.lambda_lesion_l1 * weighted
@@ -206,7 +221,7 @@ class SyntheticPathologyAugStrategy(ReconstructionTrainingStrategy):
                     "lesion term would be silently dropped (audit 2026-06)."
                 )
 
-        label = patched.get("lesion_present")
+        label = read_batch_field(patched, "lesion_present")
         if self.lambda_lesion_cls > 0 and label is not None and pred is not None:
             if self.lesion_cls_head is None:
                 raise RuntimeError(

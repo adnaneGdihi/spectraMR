@@ -47,16 +47,6 @@ class RegularizationBlock(nn.Module):
         kernel_size: int = 3,
         activation: str = "relu",
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            features (int): Description.
-            num_layers (int): Description.
-            kernel_size (int): Description.
-            activation (str): Description.
-        """
         super().__init__()
 
         layers = []
@@ -101,25 +91,6 @@ class RegularizationBlock(nn.Module):
         self.model = nn.Sequential(*layers)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for RegularizationBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.model(x)
 
 
@@ -140,12 +111,15 @@ class UnrolledReconstructionGenerator(nn.Module, IGenerator):
     blocks in an unrolled optimization framework.
     """
 
+    #: The input is one coil-combined image; the coils enter only through the DC steps.
+    takes_sense_combined_input = True
+
     def __init__(
         self,
         in_channels: int = 1,
         out_channels: int = 1,
-        img_size: tuple[int, int] = (256, 256),
-        num_unrolls: int = 5,
+        image_size: tuple[int, int] = (256, 256),
+        num_cascades: int = 5,
         features: int = 64,
         kernel_size: int = 3,
         lambda_dc: float = 1.0,
@@ -154,31 +128,27 @@ class UnrolledReconstructionGenerator(nn.Module, IGenerator):
         output_activation: str = "tanh",
         residual: bool = False,
         learnable_dc: bool = False,
+        dc_mode: str = "soft",
     ):
-        """__init__.
-
+        """
         Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            img_size (tuple[int, int]): Description.
-            num_unrolls (int): Description.
-            features (int): Description.
-            kernel_size (int): Description.
-            lambda_dc (float): Description.
             num_coils: coils the measured k-space and the maps carry (checked).
-            activation (str): Description.
             output_activation: ``"tanh"`` (default) or ``"none"``; a tanh after the
                 last DC step clips the image above 1 and undoes the DC (#2327).
             residual: each regulariser refines the estimate (``x + r(x)``, last conv
                 zero-initialised) instead of replacing it.
             learnable_dc: train one soft-DC step per unroll, initialised at ``lambda_dc``.
+            dc_mode: ``"soft"`` (gradient step) or ``"hard"`` (k-space replacement), set
+                from ``physics.data_consistency.method`` when that block is enabled.
         """
         super().__init__()
+        if dc_mode not in ("soft", "hard"):
+            raise ValueError(f"unrolled_reconstruction runs 'soft' or 'hard' DC, got {dc_mode!r}")
 
         self.in_channels = in_channels
         self.out_channels = out_channels
-        self.img_size = img_size
-        self.num_unrolls = num_unrolls
+        self.img_size = image_size
+        self.num_unrolls = num_cascades
         self.num_coils = int(num_coils)
         self.residual = bool(residual)
         if output_activation not in _OUTPUT_ACTIVATIONS:
@@ -198,9 +168,9 @@ class UnrolledReconstructionGenerator(nn.Module, IGenerator):
         self.dc_layers = nn.ModuleList(
             [
                 MultiCoilDataConsistency(
-                    self.forward_operator, mode="soft", lambda_dc=lambda_dc, learnable=learnable_dc
+                    self.forward_operator, mode=dc_mode, lambda_dc=lambda_dc, learnable=learnable_dc
                 )
-                for _ in range(num_unrolls)
+                for _ in range(num_cascades)
             ],
         )
 
@@ -213,7 +183,7 @@ class UnrolledReconstructionGenerator(nn.Module, IGenerator):
                     kernel_size=kernel_size,
                     activation=activation,
                 )
-                for _ in range(num_unrolls)
+                for _ in range(num_cascades)
             ],
         )
         if self.residual:
@@ -240,23 +210,7 @@ class UnrolledReconstructionGenerator(nn.Module, IGenerator):
             sensitivity_maps: Coil sensitivity maps [B, num_coils, H, W]
 
         Returns:
-            Reconstructed high-resolution image [B, C, H, W]
-
-        forward method for UnrolledReconstructionGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            kspace_measured (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            sensitivity_maps (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Reconstructed high-resolution image [B, C, H, W]"""
         payload = _enter(self, x, kspace_measured, mask, sensitivity_maps)
         payload = _cascade(self, range(self.num_unrolls), payload)
         return self.output_activation(payload[0])
@@ -296,11 +250,6 @@ class UnrolledReconstructionGenerator(nn.Module, IGenerator):
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "unrolled_reconstruction"
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
@@ -396,30 +345,18 @@ class VariationalNetworkGenerator(nn.Module, IGenerator):
         self,
         in_channels: int = 1,
         out_channels: int = 1,
-        img_size: tuple[int, int] = (256, 256),
+        image_size: tuple[int, int] = (256, 256),
         num_stages: int = 5,
         features: int = 64,
         step_size: float = 0.1,
         num_coils: int = 1,
         output_activation: str | None = None,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            img_size (tuple[int, int]): Description.
-            num_stages (int): Description.
-            features (int): Description.
-            step_size (float): Description.
-            num_coils (int): Description.
-            output_activation (str | None): Description.
-        """
         super().__init__()
 
         self.in_channels = in_channels
         self.out_channels = out_channels
-        self.img_size = img_size
+        self.img_size = image_size
         self.num_stages = num_stages
         self.step_size = step_size
         self.num_coils = num_coils
@@ -449,18 +386,6 @@ class VariationalNetworkGenerator(nn.Module, IGenerator):
                 self.conv3 = ComplexConv2d(features, out_c // 2, 3, padding=1)
 
             def forward(self, x):
-                """forward method for ComplexAwareBlock.
-
-                Executes PyTorch tensor operations.
-
-                Args:
-                    x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-                Returns:
-                    torch.Tensor: Output tensor with shape matching the operation.
-
-                Hardware/Device Context:
-                    Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
                 is_complex = x.is_complex()
                 # ComplexConv2d handles complex automatically but returns interleaved real tensor
                 # So we must map it back to complex if necessary
@@ -510,23 +435,7 @@ class VariationalNetworkGenerator(nn.Module, IGenerator):
         mask: torch.Tensor | None = None,
         sensitivity_maps: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Forward pass through variational network.
-
-        forward method for VariationalNetworkGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            kspace_measured (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            sensitivity_maps (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass through variational network."""
         # A half-supplied pair would silently skip every DC step.
         if (kspace_measured is None) != (mask is None):
             raise ValueError(
@@ -589,11 +498,6 @@ class VariationalNetworkGenerator(nn.Module, IGenerator):
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "variational_network"
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
@@ -639,8 +543,8 @@ def create_unrolled_reconstruction_generator(
     return UnrolledReconstructionGenerator(
         in_channels=in_channels,
         out_channels=out_channels,
-        img_size=img_size,
-        num_unrolls=num_unrolls,
+        image_size=img_size,
+        num_cascades=num_unrolls,
         features=features,
         kernel_size=kernel_size,
         lambda_dc=lambda_dc,
@@ -679,7 +583,7 @@ def create_variational_network_generator(
     return VariationalNetworkGenerator(
         in_channels=in_channels,
         out_channels=out_channels,
-        img_size=img_size,
+        image_size=img_size,
         num_stages=num_stages,
         features=features,
         step_size=step_size,

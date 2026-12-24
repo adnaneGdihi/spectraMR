@@ -13,6 +13,8 @@ from spectramr.infrastructure.physics.degradations import (
 from spectramr.infrastructure.physics.degradations.registry_queries import (
     slice_capable_degradations,
 )
+from spectramr.infrastructure.physics.degradations.spec import Realisation
+from tests.architecture._native_kernel_gate import registry_state
 from tests.utils.degradation_inputs import apply_degradation
 
 M = AcquisitionMode
@@ -40,6 +42,19 @@ NATIVE_CATALOGUE = {"respiratory_motion", "local_intermittent_motion"}
 NATIVE = NATIVE_FIELDS | NATIVE_GEOMETRIC | NATIVE_MOTION | NATIVE_CATALOGUE
 
 
+def _derived_exemption() -> set[str]:
+    """Axes whose 2-D kernel is spectramr_io but whose multislice mode is a separate torch kernel."""
+    tags = registry_state()[1]
+    return {
+        n
+        for n, s in DEGRADATION_REGISTRY.items()
+        if tags.get(n) and s.realisation.get(M.MULTISLICE_2D) is Realisation.NATIVE
+    }
+
+
+DERIVED = _derived_exemption()
+
+
 def test_multislice_set_is_the_declared_one() -> None:
     # 16 per-slice declarations, the native noise of Task 9, the native fields of Task 11,
     # the native geometric operators of Task 13, rigid / pulsatile motion of Task 14 and the
@@ -51,7 +66,7 @@ def test_multislice_set_is_the_declared_one() -> None:
 
 # A volume-only axis has no single-slice implementation, hence no 2-D reference to match.
 @pytest.mark.parametrize(
-    "name", [n for n in MULTISLICE if n not in NATIVE and n in slice_capable_degradations()]
+    "name", [n for n in MULTISLICE if n not in NATIVE | DERIVED and n in slice_capable_degradations()]
 )
 def test_one_slice_stack_matches_slice_2d(name: str) -> None:
     g = torch.Generator().manual_seed(7)

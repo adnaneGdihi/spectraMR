@@ -24,6 +24,7 @@ import pytest
 import torch
 import torch.nn as nn
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.bloch_equivariant_translation_strategy import (
     BlochEquivariantTranslationStrategy,
 )
@@ -39,6 +40,8 @@ from spectramr.infrastructure.training.strategies.riemannian_bloch_diffusion_str
 from spectramr.infrastructure.training.strategies.score_field_tomography_strategy import (
     ScoreFieldTomographyStrategy,
 )
+from spectramr.models.losses.registry import create_loss
+from tests.utils.weight_table_stub import weight_table
 
 
 # --------------------------------------------------------------------- #
@@ -118,6 +121,7 @@ def _alloc_strategy(strategy_cls, *, generator: nn.Module, config_overrides: dic
         )
     )
     obj.device = torch.device("cpu")
+    obj.loop_state = LoopState()
     obj.env = SimpleNamespace(
         models={"generator": generator},
         device=torch.device("cpu"),
@@ -145,7 +149,7 @@ def test_physics_equivariant_ssl_smoke() -> None:
         },
     )
     # Manually replicate __init__'s post-super steps that touch operator pool.
-    from spectramr.infrastructure.training.strategies.physics_equivariant_ssl_strategy import (
+    from spectramr.infrastructure.training.strategies.physics_equivariant_ssl_parts import (
         _LinearLatentOperator,
         _make_operator_pool,
     )
@@ -153,6 +157,13 @@ def test_physics_equivariant_ssl_smoke() -> None:
     strat.latent_dim = 16
     strat.lambda_var = 0.1
     strat.gamma_var = 1.0
+    # The loss and its weight __init__ resolves from the declared loss list.
+    strat.lambda_equivariance = 1.0
+    # The arm declares its objective term; the live reader refuses an undeclared one.
+    from tests.utils.weight_table_stub import weight_table
+
+    strat._loss_weight_table = weight_table({"physics_equivariance": 1.0})
+    strat.equivariance_loss = create_loss("physics_equivariance")
     strat.operator_pool = _make_operator_pool(strat.device)
     strat.latent_ops = nn.ModuleDict(
         {op: _LinearLatentOperator(strat.latent_dim) for op in strat.operator_pool}
@@ -177,7 +188,7 @@ def test_physics_equivariant_ssl_smoke() -> None:
 # --------------------------------------------------------------------- #
 
 
-def test_ib_active_acquisition_smoke() -> None:
+def test_ib_active_acquisition_smoke(monkeypatch: pytest.MonkeyPatch) -> None:
     # _ConstantModel matches output shape so L1/L2 are well-defined.
     out_shape = (2, 1, 8, 8)
     model = _ConstantModel(out_shape)
@@ -190,7 +201,16 @@ def test_ib_active_acquisition_smoke() -> None:
     )
     strat.beta = 1.0
     strat.mode = "linear_gaussian"
-    type(strat).generator_model = property(lambda s: s.env.models["generator"])  # type: ignore[assignment]
+    monkeypatch.setattr(
+        type(strat), "generator_model", property(lambda s: s.env.models["generator"]), raising=False
+    )
+    # The strategy trains the declared losses through its loss computer.
+    strat.env.losses = {}
+    strat.loss_computer = SimpleNamespace(
+        compute=lambda *, pred, target, **_: SimpleNamespace(
+            total=(pred - target).abs().mean(), components={}
+        )
+    )
 
     x = torch.randn(*out_shape)
     target = torch.randn(*out_shape)
@@ -214,7 +234,7 @@ def test_ib_select_next_line_returns_valid_index() -> None:
 # --------------------------------------------------------------------- #
 
 
-def test_score_field_tomography_smoke() -> None:
+def test_score_field_tomography_smoke(monkeypatch: pytest.MonkeyPatch) -> None:
     model = _ScoreFieldStubModel(channels=1, cond_dim=5)
     strat = _alloc_strategy(
         ScoreFieldTomographyStrategy,
@@ -229,14 +249,16 @@ def test_score_field_tomography_smoke() -> None:
     strat.sigma_max = 0.5
     strat.cond_dim = 5
     strat._dim_x = None
-    type(strat).generator_model = property(lambda s: s.env.models["generator"])  # type: ignore[assignment]
+    monkeypatch.setattr(
+        type(strat), "generator_model", property(lambda s: s.env.models["generator"]), raising=False
+    )
 
     x = torch.randn(2, 1, 8, 8)
     losses = strat._compute_losses_impl(
         input_batch=x,
         target_batch=x,
         epoch=0,
-        batch={},
+        batch={"acquisition_params": torch.randn(2, 5)},  # the published (TR, TE, TI, alpha, B0)
     )
     assert "g_total_loss" in losses
     assert torch.isfinite(losses["g_total_loss"])
@@ -247,7 +269,7 @@ def test_score_field_tomography_smoke() -> None:
 # --------------------------------------------------------------------- #
 
 
-def test_bloch_equivariant_translation_smoke() -> None:
+def test_bloch_equivariant_translation_smoke(monkeypatch: pytest.MonkeyPatch) -> None:
     out_shape = (2, 1, 16, 16)
     # Shape-agnostic stub so both the supervised (16×16) and unpaired
     # (8×8 simulated) branches can be re-applied to inputs of different
@@ -290,7 +312,13 @@ def test_bloch_equivariant_translation_smoke() -> None:
     strat.use_bloch_checkpoint = False
     strat.bloch = DifferentiableBlochLayer()
     strat.atlas = _TissueAtlas()
-    type(strat).generator_model = property(lambda s: s.env.models["generator"])  # type: ignore[assignment]
+    strat._declared_weights = {"l1": 1.0}  # the residual is weighted by lambda_bloch_eq, never declared
+    strat.__dict__["_loss_weight_table"] = weight_table({"l1": 1.0})  # the live reader's table
+    strat.lambda_l1 = 1.0
+    strat.bloch_eq_loss = create_loss("bloch_equivariance_residual")
+    monkeypatch.setattr(
+        type(strat), "generator_model", property(lambda s: s.env.models["generator"]), raising=False
+    )
 
     x = torch.randn(*out_shape)
     target = torch.randn(*out_shape)
@@ -304,7 +332,7 @@ def test_bloch_equivariant_translation_smoke() -> None:
 # --------------------------------------------------------------------- #
 
 
-def test_riemannian_bloch_diffusion_smoke() -> None:
+def test_riemannian_bloch_diffusion_smoke(monkeypatch: pytest.MonkeyPatch) -> None:
     model = _RiemannianStubModel()
     strat = _alloc_strategy(
         RiemannianBlochDiffusionStrategy,
@@ -329,7 +357,9 @@ def test_riemannian_bloch_diffusion_smoke() -> None:
     strat.metric_refresh_interval = 50
     strat.manifold = BlochRelaxationManifold(cache_resolution=0)
     strat._last_refresh_epoch = -1
-    type(strat).generator_model = property(lambda s: s.env.models["generator"])  # type: ignore[assignment]
+    monkeypatch.setattr(
+        type(strat), "generator_model", property(lambda s: s.env.models["generator"]), raising=False
+    )
 
     # Sample 4 manifold points (M0, T1, T2) inside the manifold.
     theta0 = torch.tensor(

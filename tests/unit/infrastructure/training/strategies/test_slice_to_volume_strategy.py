@@ -33,6 +33,9 @@ from spectramr.infrastructure.training.strategies.slice_to_volume_strategy impor
     SliceToVolumeStrategy,
 )
 
+pytestmark = pytest.mark.usefixtures("plane_draws")
+
+
 #: Past the schema-default ``warmup_iterations`` of 1000, and not 0.
 _LIVE_ITERATION = 1337
 
@@ -127,17 +130,14 @@ def _arm_patches() -> tuple[Any, list[Any]]:
     """Arm config -> the real train chain -> torchio patches at two different z phases."""
     from pathlib import Path
 
-    import torchio as tio
-
     from spectramr.config.settings import TrainingSettings
-    from spectramr.data.builders.torchio_transform_builder import (
-        TorchIOTransformBuilder,
-        TorchIOTransformConfig,
-    )
+    import spectramr.data.plane as tio
+    from spectramr.data.chain.chain_config_reader import chain_config_from_settings
+    from spectramr.data.chain.chain_plan import build_transform_chain
 
     settings = TrainingSettings.from_yaml(str(Path(__file__).resolve().parents[5] / _ARM))
-    chain = TorchIOTransformBuilder.build_train_transforms(
-        TorchIOTransformConfig.from_settings(settings)
+    chain = build_transform_chain(
+        chain_config_from_settings(settings), "train"
     )
     # Full patch_size in-plane, so _EnsureMinimumSpatialSize pads nothing.
     vol = 100 * torch.rand(1, 128, 128, 32, generator=torch.Generator().manual_seed(0))
@@ -174,7 +174,7 @@ def test_the_arm_anchor_pools_each_patch_back_onto_its_own_thick_slices() -> Non
     A pool that ignored the patch z-start (or pooled along X, dim 2) would see the
     staircase straddle its windows and report a non-zero anchor.
     """
-    from spectramr.infrastructure.training.strategies.slice_to_volume_strategy import (
+    from spectramr.infrastructure.training.strategies.slice_profile_anchor import (
         read_slice_profile_stamp,
         replicated_stack_anchor,
     )
@@ -204,7 +204,7 @@ def test_the_arm_anchor_pools_each_patch_back_onto_its_own_thick_slices() -> Non
 
 @pytest.mark.unit
 def test_a_ratio_of_one_is_refused() -> None:
-    from spectramr.infrastructure.training.strategies.slice_to_volume_strategy import (
+    from spectramr.infrastructure.training.strategies.slice_profile_anchor import (
         SliceProfileStamp,
         replicated_stack_anchor,
     )
@@ -223,3 +223,15 @@ def test_the_isotropy_prior_follows_the_stamped_axis() -> None:
     along_z = strategy._isotropy_consistency(blurred, tp_dim=4)
     along_x = strategy._isotropy_consistency(blurred, tp_dim=2)
     assert along_z.item() > along_x.item()
+
+
+@pytest.mark.unit
+def test_loss_computer_scores_the_acquired_slices_of_a_depth_last_batch() -> None:
+    strategy, spy = _s2v(_LIVE_ITERATION)
+    target = torch.randn(2, 1, 6, 4, 3)  # [B, C, H, W, D]
+    strategy._compute_losses_impl(input_batch=target, target_batch=target, epoch=0, batch=_STAMP)
+    got = spy.calls[0]["target"]
+    assert got.shape == (6, 1, 6, 4)
+    for b in range(2):
+        for d in range(3):
+            assert torch.equal(got[b * 3 + d], target[b, :, :, :, d])

@@ -41,11 +41,14 @@ noise power has no signal to fit.
 A slope steeper than ``SLOPE_RANGE[0]`` still raises: that bound would damp true
 detail, and noise flattens a measured spectrum rather than steepening it.
 ``batch_pooled`` shares one slope across the fitted samples
-(``sum cov_b / sum var_b``) and keeps a per-sample amplitude.
+(``sum cov_b / sum var_b``) and keeps a per-sample amplitude. ``per_sample_directional``
+splits the radial fit between the two readout sides as the measured lines do and bounds
+each readout neighbourhood by itself (``reverse_decay_direction``).
 """
 
 from __future__ import annotations
 
+import functools
 import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -53,9 +56,9 @@ from typing import TYPE_CHECKING
 import torch
 
 from spectramr.models.diffusion.reverse_decay_axis import DecayAxis, build_decay_axis, row_index
+from spectramr.models.diffusion.reverse_decay_direction import SideBalance, side_balance
 from spectramr.models.diffusion.reverse_envelope import (
     _physical,
-    divide_physical_magnitude,
     per_coefficient_support,
 )
 
@@ -87,6 +90,8 @@ class DecayEnvelope:
     axis: DecayAxis
     #: ``[B]`` index into ``RESOLUTIONS``.
     resolution: Tensor
+    #: How the measured lines split the energy between the readout sides; None: evenly.
+    balance: SideBalance | None = None
 
     def unfitted(self) -> Tensor:
         """``[B]`` bool: samples bounded by a ``flat`` or ``noise_floor`` envelope."""
@@ -94,12 +99,20 @@ class DecayEnvelope:
 
     def bin_rms(self) -> Tensor:
         """``E(d)`` per bin, ``[B, nbins]``; bins at distance ``< 1`` are unbounded (``inf``)."""
+        return torch.sqrt(self._bin_signal() + self.sigma2[:, None])
+
+    def _bin_signal(self) -> Tensor:
+        """``S(d)^2`` per bin, infinite at distance ``< 1``."""
         d = self.axis.coord
-        signal = torch.exp(
-            self.log_amp[:, None] + self.slope[:, None] * torch.log(d.clamp_min(1.0))
-        )
-        rms = torch.sqrt(signal**2 + self.sigma2[:, None])
-        return torch.where(d >= 1, rms, torch.full_like(rms, float("inf")))
+        log_s = self.log_amp[:, None] + self.slope[:, None] * torch.log(d.clamp_min(1.0))
+        return torch.where(d >= 1, torch.exp(log_s) ** 2, torch.full_like(log_s, float("inf")))
+
+    @functools.cached_property
+    def rms_map(self) -> Tensor:
+        """``E`` per coefficient, broadcastable to ``[B, 1, H, W]``."""
+        if self.balance is None:
+            return self.axis.spread(self.bin_rms())
+        return self.balance.split(self.axis.spread(self._bin_signal()), self.sigma2).sqrt()
 
 
 def measured_power(
@@ -131,6 +144,17 @@ def _regress(x: Tensor, y: Tensor, w: Tensor, pooled: bool) -> tuple[Tensor, Ten
     return slope, my - slope * mx, var
 
 
+def _declared_noise_power(sigma: Tensor, power: Tensor) -> Tensor:
+    """``[B]`` coil-mean noise power ``sigma^2`` from a declared ``[B]`` or scalar std."""
+    batch = power.shape[0]
+    sigma = sigma.to(device=power.device, dtype=power.dtype).reshape(-1)
+    if sigma.numel() not in (1, batch):
+        raise ValueError(
+            f"reverse_decay_envelope: {sigma.numel()} noise levels for a batch of {batch}."
+        )
+    return sigma.square().expand(batch)
+
+
 def fit_decay_envelope(
     measurement: Tensor,
     obs: Tensor,
@@ -138,13 +162,25 @@ def fit_decay_envelope(
     log_scaled: bool,
     pooled: bool,
     axis: str,
-    noise: NoiseAdaptiveDataConsistency,
+    directional_lines: int | None = None,
+    noise: NoiseAdaptiveDataConsistency | Tensor,
     eps: float = 1e-8,
+    sync_checks: bool = True,
 ) -> DecayEnvelope:
-    """Fit the per-sample decay of ``measurement`` over the bins of ``axis`` on its observed support."""
+    """Fit the per-sample decay of ``measurement`` over the bins of ``axis`` on its observed support.
+
+    ``noise`` is the arm's measured per-sample complex noise std (``[B]`` or scalar, in
+    ``measurement``'s linear units), or the estimator that reads ``sigma^2`` off the
+    outermost measured bins when the arm declares none. ``directional_lines`` is the mask's line
+    dimension (-2 rows, -1 columns) for an envelope that tells the two readout sides apart. ``sync_checks=False`` (the training
+    forward) turns the two refusals into async device asserts, so the fit never syncs.
+    """
     phys, power, support = measured_power(measurement, obs, log_scaled)
     bins = build_decay_axis(axis, *measurement.shape[-2:], measurement.device)
-    sigma2 = noise.estimate_noise_variance(power, support.float()).flatten()
+    if torch.is_tensor(noise):
+        sigma2 = _declared_noise_power(noise, power)
+    else:
+        sigma2 = noise.estimate_noise_variance(power, support.float(), phys.shape[-3]).flatten()
     count = bins.reduce_sum(support).float()
     bin_power = bins.reduce_sum(power * support) / count.clamp_min(1.0)
     d = bins.coord
@@ -156,7 +192,9 @@ def fit_decay_envelope(
     lo, hi = SLOPE_RANGE
     has_bin = usable.any(dim=1)
     steep = has_bin & (var > 0) & (slope < lo)
-    if bool(steep.any()):
+    if not sync_checks:
+        torch._assert_async(~steep.any(), f"reverse_decay_envelope: a slope is steeper than {lo}.")
+    elif bool(steep.any()):
         raise ValueError(
             f"reverse_decay_envelope: sample(s) {steep.nonzero().flatten().tolist()} fit slope(s) "
             f"{slope[steep].tolist()} steeper than {lo}; that bound would damp true detail."
@@ -168,15 +206,24 @@ def fit_decay_envelope(
     slope = torch.where(flat | ~has_bin, torch.zeros_like(slope), slope)
     log_amp = torch.where(flat, loudest, torch.where(has_bin, log_amp, floor))
     resolution = torch.full_like(slope, RESOLUTIONS.index("fitted"), dtype=torch.long)
-    resolution[flat] = RESOLUTIONS.index("flat")
-    resolution[~has_bin] = RESOLUTIONS.index("noise_floor")
-    peak = bins.reduce_max(phys * support)
+    resolution = torch.where(flat, RESOLUTIONS.index("flat"), resolution)
+    resolution = torch.where(~has_bin, RESOLUTIONS.index("noise_floor"), resolution)
+    balance = None
+    if directional_lines is None:
+        crests = bins.reduce_max(phys * support) / bin_power.clamp_min(eps).sqrt()
+    else:
+        balance = side_balance(power, support, directional_lines)
+        # The crest is what a coefficient exceeds its own level by, not the line's mean.
+        signal = bins.spread((bin_power - sigma2[:, None]).clamp_min(0.0))
+        level = balance.split(signal, sigma2).clamp_min(eps).sqrt()
+        crests = bins.reduce_max(phys * support / level)
     # A noise-floor sample has no fitted bin, so its crest is read off the measured
     # noise bins; a crest of 0 would cap every unmeasured coefficient at 0.
     crest_bins = torch.where(has_bin[:, None], usable, measured)
-    crest = torch.where(crest_bins, peak / bin_power.clamp_min(eps).sqrt(), torch.zeros_like(peak))
-    crest = crest.amax(dim=1)
-    if bool((crest <= 0).any()):
+    crest = torch.where(crest_bins, crests, torch.zeros_like(crests)).amax(dim=1)
+    if not sync_checks:
+        torch._assert_async((crest > 0).all(), "reverse_decay_envelope: a sample measures no bin.")
+    elif bool((crest <= 0).any()):
         raise ValueError(
             "reverse_decay_envelope: a sample measures no bin at distance >= 1, so neither a "
             "decay nor a noise floor can be read from it."
@@ -189,71 +236,15 @@ def fit_decay_envelope(
         fitted_bins=usable,
         axis=bins,
         resolution=resolution,
+        balance=balance,
     )
-
-
-def unmeasured_decay_bins(obs: Tensor, x: Tensor, axis: DecayAxis) -> Tensor:
-    """``[B, 1, H, W]`` bool: coefficients no channel measured, in bins at distance ``>= 1``."""
-    measured = (per_coefficient_support(obs, x) > 0).any(dim=-3, keepdim=True)
-    return ~measured & (axis.coord_map() >= 1)
-
-
-def decay_ceiling(envelope: DecayEnvelope, ratio: float, *, log_scaled: bool) -> Tensor:
-    """Per-bin magnitude cap ``rho * kappa * E``, broadcastable to ``[B, 1, H, W]``, in the sampler's domain."""
-    cap = ratio * envelope.crest[:, None] * envelope.bin_rms()
-    cap = torch.log1p(cap) if log_scaled else cap
-    return envelope.axis.spread(cap)
-
-
-def tighten_ceiling(
-    ceil: Tensor, envelope: DecayEnvelope, obs: Tensor, x: Tensor, *, ratio: float, log_scaled: bool
-) -> Tensor:
-    """``ceil`` lowered to the decay cap on unmeasured coefficients at distance ``>= 1`` only.
-
-    Measured coefficients keep ``ceil`` exactly, so a loop's existing clamp never
-    moves an acquired line further through this change.
-    """
-    cap = decay_ceiling(envelope, ratio, log_scaled=log_scaled)
-    target = unmeasured_decay_bins(obs, x, envelope.axis)
-    ceil = ceil.expand(x.shape[0], 1, *x.shape[-2:])
-    return torch.where(target, torch.minimum(ceil, cap), ceil)
-
-
-def bound_bins_by_decay(
-    x0: Tensor,
-    envelope: DecayEnvelope,
-    obs: Tensor,
-    *,
-    ratio: float,
-    log_scaled: bool,
-    eps: float = 1e-8,
-) -> tuple[Tensor, Tensor]:
-    """Divide each bin's unmeasured coefficients by ``max(1, RMS_bin / (rho E))``; return them and the ``[B, nbins]`` divisors."""
-    from spectramr.models.diffusion.kspace_process import paired_magnitude
-
-    axis = envelope.axis
-    target = unmeasured_decay_bins(obs, x0, axis)
-    phys = _physical(paired_magnitude(x0), log_scaled)
-    weight = target.expand_as(phys).to(phys.dtype)
-    count = axis.reduce_sum(weight)
-    rms = torch.sqrt(axis.reduce_sum(phys * phys * weight) / count.clamp_min(1.0))
-    divisor = (rms / (ratio * envelope.bin_rms())).clamp_min(1.0)
-    divisor = torch.where(count > 0, divisor, torch.ones_like(divisor))
-    out = divide_physical_magnitude(
-        x0, axis.spread(divisor), target, log_scaled=log_scaled, eps=eps
-    )
-    return out, divisor
 
 
 __all__ = [
     "RESOLUTIONS",
     "SLOPE_RANGE",
     "DecayEnvelope",
-    "bound_bins_by_decay",
-    "decay_ceiling",
     "fit_decay_envelope",
     "measured_power",
     "row_index",
-    "tighten_ceiling",
-    "unmeasured_decay_bins",
 ]

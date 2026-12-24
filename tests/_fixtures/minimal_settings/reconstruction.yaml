@@ -28,18 +28,23 @@ training:
 
 data:
   dataset_type: synthetic
-  patch_size: [16, 16, 1]
-  batch_size: 2
-  num_workers: 0
-  normalize_kspace: false
-  normalize_images: true
-  validation_split: 0.1
-  target_channels: 1
-  samples_per_volume: 2
   datasets:
     - name: synthetic
       path: /tmp/synthetic_placeholder
 
+  loader:
+    batch_size: 2
+    num_workers: 0
+  split:
+    validation_fraction: 0.1
+  domain:
+    target_channels: 1
+  processing:
+    enable_kspace_normalization: false
+    enable_image_normalization: true
+  sampling:
+    patch_size: [16, 16, 1]
+    samples_per_volume: 2
 model:
   model_type: standard_unet
   in_channels: 1
@@ -47,30 +52,34 @@ model:
   model_kwargs:
     base_channels: 8
     channel_multipliers: [1, 2]
-    num_res_blocks: 1
     dropout: 0.0
 
 optimization:
-  learning_rate: 1.0e-4
-  optimizer_type: adam
-  weight_decay: 0.0
-  beta1: 0.9
-  beta2: 0.999
-  use_amp: false
-  enable_gradient_clipping: false
 
-acceleration:
+  optimizer:
+    type: adam
+    learning_rate: 1.0e-4
+    weight_decay: 0.0
+    beta1: 0.9
+    beta2: 0.999
+  gradient:
+    clip:
+      enabled: false
+  precision:
+    enabled: false
+undersampling:
   base_acceleration: 4.0
 
 losses:
-  output_domain: image
   image_losses:
-    - name: mse
+    - name: l2
       weight: 1.0
       enabled: true
   kspace_losses: []
   complex_losses: []
 
+  policy:
+    output_domain: image
 physics:
   kspace:
     enforce_hermitian_symmetry: false
@@ -79,12 +88,15 @@ physics:
     enabled: false
 
 logging:
-  log_interval: 1
-  log_to_file: false
-  log_to_console: false
-  enable_experiment_tracking: false
-  level: warning
 
+  sinks:
+    level: warning
+    to_console: false
+    to_file: false
+  intervals:
+    log: 1
+  tracking:
+    enabled: false
 checkpoint:
   enabled: false
 

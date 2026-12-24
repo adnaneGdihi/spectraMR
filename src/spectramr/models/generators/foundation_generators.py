@@ -10,18 +10,6 @@ import torch.nn as nn
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
 
-
-class _ConvBN(nn.Module):
-    def __init__(self, in_ch: int, out_ch: int, k: int = 3):
-        super().__init__()
-        self.block = nn.Sequential(
-            nn.Conv2d(in_ch, out_ch, k, padding=k // 2), nn.InstanceNorm2d(out_ch), nn.GELU()
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.block(x)
-
-
 # ---------------------------------------------------------------------------
 # 1. Foundation Model Adapter — adapter layers for a frozen foundation model
 # ---------------------------------------------------------------------------
@@ -41,7 +29,6 @@ class FoundationModelAdapter(nn.Module, IGenerator):
         dim: int = 128,
         depth: int = 6,
         adapter_dim: int = 16,
-        **kwargs,
     ):
         super().__init__()
         self.patch_embed = nn.Conv2d(in_channels, dim, 4, stride=4)
@@ -78,7 +65,6 @@ class FoundationModelAdapter(nn.Module, IGenerator):
 # ---------------------------------------------------------------------------
 
 
-@register_model(name="medical_dino", training_mode="reconstruction")
 class MedicalDINOGenerator(nn.Module, IGenerator):
     """DINO-style ViT: teacher-student self-distillation adapted for MRI.
 
@@ -131,13 +117,12 @@ class LLMGuidedReconstruction(nn.Module, IGenerator):
         in_channels: int = 2,
         out_channels: int = 2,
         dim: int = 128,
-        n_prompts: int = 16,
+        num_prompts: int = 16,
         depth: int = 4,
-        **kwargs,
     ):
         super().__init__()
         self.image_proj = nn.Conv2d(in_channels, dim, 3, padding=1)
-        self.prompt_bank = nn.Parameter(torch.randn(1, n_prompts, dim) * 0.02)
+        self.prompt_bank = nn.Parameter(torch.randn(1, num_prompts, dim) * 0.02)
         self.cross_attn_layers = nn.ModuleList(
             [nn.MultiheadAttention(dim, num_heads=4, batch_first=True) for _ in range(depth)]
         )
@@ -180,15 +165,14 @@ class LLMMRIFoundation(nn.Module, IGenerator):
         out_channels: int = 2,
         dim: int = 256,
         depth: int = 12,
-        heads: int = 8,
-        **kwargs,
+        num_heads: int = 8,
     ):
         super().__init__()
         self.patch_embed = nn.Conv2d(in_channels, dim, 4, stride=4)
         self.pos_embed = nn.Parameter(torch.zeros(1, 4096, dim))
         self.encoder = nn.TransformerEncoder(
             nn.TransformerEncoderLayer(
-                dim, nhead=heads, dim_feedforward=dim * 4, batch_first=True, dropout=0.1
+                dim, nhead=num_heads, dim_feedforward=dim * 4, batch_first=True, dropout=0.1
             ),
             num_layers=depth,
         )

@@ -2,7 +2,7 @@
 
 ``fft_ops`` is the FFT SSOT non-negotiable 2 points every caller at, and until
 #1350 it exported an *uncentered* family under names (``fft_volume_spatial``,
-``FFTTransformer.fft2``) that read as canonical and sat as peers of the centred
+``FFTTransformer.fft2``, since retired) that read as canonical and sat as peers of the centred
 ``fft2c``. The uncentered pair round-trips perfectly, so the skew is silent: it
 only surfaces where an uncentered spectrum meets a *centred* artifact -- a mask
 from ``MaskGenerator`` (centred for 9 of its 10 mask types), a measured k-space,
@@ -26,8 +26,8 @@ from __future__ import annotations
 import pytest
 import torch
 
+import spectramr.infrastructure.physics.fft_ops as fft_ops
 from spectramr.infrastructure.physics.fft_ops import (
-    FFTTransformer,
     fft2c,
     fft_volume_full3d_uncentered,
     fft_volume_slice_dimension_uncentered,
@@ -38,6 +38,10 @@ from spectramr.infrastructure.physics.fft_ops import (
     ifft_volume_slice_dimension_uncentered,
     ifft_volume_spatial_uncentered,
     ifftnc,
+)
+from spectramr.infrastructure.physics.implementations.fft_operator import (
+    FFT2DOperator,
+    MultiCoilFFTOperator,
 )
 
 #: ``[B, C, D, H, W]``. Odd sizes on purpose: ``N // 2`` and ``0`` coincide for
@@ -110,6 +114,58 @@ def assert_inverse_dc_matches_name(
     )
 
 
+def _textbook(x: torch.Tensor, axes: tuple[int, ...], *, inverse: bool) -> torch.Tensor:
+    """``fftshift . F . ifftshift`` over ``axes``, written out without any fast path."""
+    transform = torch.fft.ifftn if inverse else torch.fft.fftn
+    z = torch.fft.ifftshift(x, dim=axes)
+    return torch.fft.fftshift(transform(z, dim=axes, norm="ortho"), dim=axes)
+
+
+def assert_centred_matches_textbook(
+    fn, *, inverse: bool, shape: tuple[int, ...], axes: tuple[int, ...]
+) -> None:
+    """A centred transform must equal ``fftshift . F . ifftshift`` on random complex input.
+
+    The DC checks above use a constant input, which is invariant under the INPUT
+    shift, so a transform that forgets ``ifftshift`` passes them. On an odd axis
+    the missing shift misplaces the origin by one sample; on an even axis it only
+    multiplies the spectrum by ``(-1)^k``, which a magnitude comparison cannot see.
+    So the comparison is on complex values.
+    """
+    gen = torch.Generator().manual_seed(0)
+    x = torch.complex(torch.randn(*shape, generator=gen), torch.randn(*shape, generator=gen))
+    got, want = fn(x), _textbook(x, axes, inverse=inverse)
+    err = (got - want).abs().max().item()
+    assert err < 1e-5, (
+        f"{getattr(fn, '__name__', fn)} is named centred but differs from "
+        f"fftshift(F(ifftshift(x))) by {err:.3e} on shape {shape} (an input or "
+        f"output shift is missing)."
+    )
+
+
+def assert_centre_delta_has_flat_real_spectrum(
+    fn, *, shape: tuple[int, ...], axes: tuple[int, ...]
+) -> None:
+    """A delta at the image centre ``N // 2`` must transform to a flat real spectrum.
+
+    The centre is the origin of the centred convention, so its spectrum carries
+    no phase. Without the input ``ifftshift`` the delta sits ``N // 2`` samples
+    off the origin and its spectrum is a phase ramp.
+    """
+    x = torch.zeros(*shape, dtype=torch.complex64)
+    idx: list[object] = [slice(None)] * len(shape)
+    for a in axes:
+        idx[a] = shape[a] // 2
+    x[tuple(idx)] = 1.0
+    out = fn(x)
+    spread = max((p.amax() - p.amin()).item() for p in (out.real, out.imag))
+    assert spread < 1e-5, (
+        f"{getattr(fn, '__name__', fn)}: a delta at the image centre must give a "
+        f"flat real spectrum; component spread was {spread:.3e} (a phase ramp, "
+        f"i.e. the input ifftshift is missing)."
+    )
+
+
 # --------------------------------------------------------------------------
 # The real transforms
 # --------------------------------------------------------------------------
@@ -159,6 +215,71 @@ def test_inverse_transform_dc_matches_its_name(name, fn, centred, shape, axes) -
     assert_inverse_dc_matches_name(fn, centred=centred, shape=shape, axes=axes)
 
 
+#: Even, odd and mixed in-plane extents: the missing input shift is a phase sign
+#: on an even axis and a one-sample origin error on an odd one.
+SHIFT_SHAPES_4D = [(2, 3, 16, 16), (2, 3, 15, 17), (2, 1, 6, 7)]
+
+
+def _op_forward(x: torch.Tensor) -> torch.Tensor:
+    return FFT2DOperator().forward(x)
+
+
+def _op_adjoint(k: torch.Tensor) -> torch.Tensor:
+    return FFT2DOperator().adjoint(k)
+
+
+def _per_plane_unit_coil(apply, t: torch.Tensor) -> torch.Tensor:
+    """Run a multi-coil operator on every ``(H, W)`` plane with one unit coil map."""
+    planes = t.reshape(-1, 1, *t.shape[-2:])
+    smaps = torch.ones_like(planes, dtype=torch.complex64)
+    return apply(planes, smaps).reshape(t.shape)
+
+
+def _mc_forward(x: torch.Tensor) -> torch.Tensor:
+    return _per_plane_unit_coil(lambda p, s: MultiCoilFFTOperator().forward(p, smaps=s), x)
+
+
+def _mc_adjoint(k: torch.Tensor) -> torch.Tensor:
+    return _per_plane_unit_coil(lambda p, s: MultiCoilFFTOperator().adjoint(p, smaps=s), k)
+
+
+CENTRED_FORWARD = [
+    ("fft2c", fft2c, (2, 3)),
+    ("fftnc/2d", fftnc, (2, 3)),
+    ("FFT2DOperator.forward", _op_forward, (2, 3)),
+    ("MultiCoilFFTOperator.forward", _mc_forward, (2, 3)),
+]
+CENTRED_INVERSE = [
+    ("ifft2c", ifft2c, (2, 3)),
+    ("ifftnc/2d", ifftnc, (2, 3)),
+    ("FFT2DOperator.adjoint", _op_adjoint, (2, 3)),
+    ("MultiCoilFFTOperator.adjoint", _mc_adjoint, (2, 3)),
+]
+
+
+@pytest.mark.parametrize("shape", SHIFT_SHAPES_4D, ids=str)
+@pytest.mark.parametrize(
+    "name,fn,axes",
+    CENTRED_FORWARD + CENTRED_INVERSE,
+    ids=[c[0] for c in CENTRED_FORWARD + CENTRED_INVERSE],
+)
+def test_centred_transform_matches_textbook(name, fn, axes, shape) -> None:
+    inverse = name.startswith("i") or name.endswith(".adjoint")
+    assert_centred_matches_textbook(fn, inverse=inverse, shape=shape, axes=axes)
+
+
+@pytest.mark.parametrize("shape", [SHAPE_5D, (2, 1, 4, 6, 8)], ids=str)
+@pytest.mark.parametrize("fn,inverse", [(fftnc, False), (ifftnc, True)], ids=["fftnc", "ifftnc"])
+def test_centred_3d_transform_matches_textbook(fn, inverse, shape) -> None:
+    assert_centred_matches_textbook(fn, inverse=inverse, shape=shape, axes=(2, 3, 4))
+
+
+@pytest.mark.parametrize("shape", SHIFT_SHAPES_4D, ids=str)
+@pytest.mark.parametrize("name,fn,axes", CENTRED_FORWARD, ids=[c[0] for c in CENTRED_FORWARD])
+def test_centre_delta_has_flat_real_spectrum(name, fn, axes, shape) -> None:
+    assert_centre_delta_has_flat_real_spectrum(fn, shape=shape, axes=axes)
+
+
 def test_dims_override_is_centred_and_preserves_the_channel_axis() -> None:
     """``fftnc(dims=...)`` is how a uncentered call is corrected without also
     changing the channel layout.
@@ -196,37 +317,17 @@ def test_dims_override_round_trips() -> None:
     assert torch.allclose(back, vol, atol=1e-5)
 
 
-TRANSFORMER_FORWARD = [
-    ("fft2c", True, SHAPE_4D, (2, 3)),
-    ("fftnc", True, SHAPE_5D, (2, 3, 4)),
-    ("fft2_uncentered", False, SHAPE_5D, (3, 4)),
-    ("fftn_uncentered", False, SHAPE_5D, (2, 3, 4)),
-]
+def test_fft_ops_exposes_no_convention_silent_alias() -> None:
+    """No public ``fft_ops`` transform may omit the convention from its name.
 
-
-@pytest.mark.parametrize(
-    "method,centred,shape,axes", TRANSFORMER_FORWARD, ids=[c[0] for c in TRANSFORMER_FORWARD]
-)
-def test_fft_transformer_method_dc_matches_its_name(method, centred, shape, axes) -> None:
-    """The peer-exposure that made #1350 reachable: one object, both families.
-
-    ``FFTTransformer`` may keep both, but a caller must not be able to pick the
-    uncentered one by writing the shorter name.
-    """
-    fn = getattr(FFTTransformer(), method)
-    assert_forward_dc_matches_name(fn, centred=centred, shape=shape, axes=axes)
-
-
-def test_transformer_exposes_no_convention_silent_alias() -> None:
-    """No public transform method may omit the convention from its name.
-
-    This is the rule the rename encodes: ``fft2``/``ifft2``/``fftn``/``ifftn``
-    were uncentered while reading as canonical.
+    ``FFTTransformer.fft2``/``ifft2``/``fftn``/``ifftn`` were uncentered while
+    reading as canonical (#1350). The class is retired; the rule now holds on the
+    module surface every caller imports from.
     """
     banned = {"fft2", "ifft2", "fftn", "ifftn"}
-    present = {m for m in banned if hasattr(FFTTransformer, m)}
+    present = {m for m in banned if hasattr(fft_ops, m)}
     assert not present, (
-        f"FFTTransformer re-exposes convention-silent transform name(s) {sorted(present)}. "
+        f"fft_ops re-exposes convention-silent transform name(s) {sorted(present)}. "
         "An alias re-creates exactly the trap #1350 removed: name the convention "
         "(*_uncentered) or use the centred entry point."
     )
@@ -292,8 +393,38 @@ def test_planted_inverse_violation_turns_the_gate_red(fn, centred, shape, axes) 
         assert_inverse_dc_matches_name(fn, centred=centred, shape=shape, axes=axes)
 
 
+def _missing_input_shift(x: torch.Tensor) -> torch.Tensor:
+    """``fftshift(fft2(x))``: the output shift without the input ``ifftshift``."""
+    return torch.fft.fftshift(torch.fft.fft2(x, norm="ortho"), dim=(-2, -1))
+
+
+def _missing_output_shift(k: torch.Tensor) -> torch.Tensor:
+    """``ifft2(ifftshift(k))``: the input shift without the output ``fftshift``."""
+    return torch.fft.ifft2(torch.fft.ifftshift(k, dim=(-2, -1)), norm="ortho")
+
+
+@pytest.mark.parametrize("shape", SHIFT_SHAPES_4D, ids=str)
+@pytest.mark.parametrize(
+    "fn,inverse",
+    [
+        pytest.param(_missing_input_shift, False, id="fftshift(fft2(x))"),
+        pytest.param(_missing_output_shift, True, id="ifft2(ifftshift(k))"),
+    ],
+)
+def test_planted_half_shift_turns_the_textbook_gate_red(fn, inverse, shape) -> None:
+    # Both plants pass the constant-input and DC-delta checks above at these shapes.
+    with pytest.raises(AssertionError, match="named centred but differs"):
+        assert_centred_matches_textbook(fn, inverse=inverse, shape=shape, axes=(2, 3))
+
+
+@pytest.mark.parametrize("shape", SHIFT_SHAPES_4D, ids=str)
+def test_planted_missing_input_shift_turns_the_delta_gate_red(shape) -> None:
+    with pytest.raises(AssertionError, match="phase ramp"):
+        assert_centre_delta_has_flat_real_spectrum(_missing_input_shift, shape=shape, axes=(2, 3))
+
+
 def test_planted_alias_turns_the_alias_gate_red(monkeypatch: pytest.MonkeyPatch) -> None:
     """Re-adding a convention-silent alias must be caught, not merely reviewed."""
-    monkeypatch.setattr(FFTTransformer, "fft2", FFTTransformer.fft2_uncentered, raising=False)
+    monkeypatch.setattr(fft_ops, "fft2", fft_volume_spatial_uncentered, raising=False)
     with pytest.raises(AssertionError, match="convention-silent"):
-        test_transformer_exposes_no_convention_silent_alias()
+        test_fft_ops_exposes_no_convention_silent_alias()

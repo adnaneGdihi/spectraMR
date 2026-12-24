@@ -4,7 +4,7 @@ Moved here from ``src/pipelines/hpo_search_spaces.py`` 2026-05-14 per
 ``TODO/backlog_ssot_and_layering_cleanup.md`` Phase 2 (the
 infrastructure-layer HPO coordinator was importing upward into
 ``pipelines/`` for this helper — that's a layer-direction violation).
-``hpo_search_spaces.py`` now re-exports from here for backward-compat.
+``hpo_search_spaces.py`` has since been deleted; this is the one owner.
 
 The helper applies a dotted-path override to a nested dict in place.
 Two notations are supported:
@@ -22,6 +22,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from typing import Any
+
+from spectramr.config.schemas.renames import RENAMES, canonical_override_path
 
 
 @dataclass(frozen=True)
@@ -70,8 +72,89 @@ def _tokenize_path(path: str) -> list:
     return tokens
 
 
+def _pop_plain(cfg: dict, dotted: str) -> tuple[bool, Any]:
+    parent: Any = cfg
+    *head, leaf = dotted.split(".")
+    for key in head:
+        parent = parent.get(key) if isinstance(parent, dict) else None
+    if isinstance(parent, dict) and leaf in parent:
+        return True, parent.pop(leaf)
+    return False, None
+
+
+def canonicalise_path_in(cfg: dict, path: str) -> str:
+    """Return the canonical spelling of ``path`` and fold legacy leaves of it out of ``cfg``.
+
+    The one owner of dotted-path axes (HPO and ablation) against ``RENAMES``: a legacy
+    spelling lands on the canonical key, and any legacy leaf of that key the base dict
+    still carries is moved there, so the loader never sees both spellings.
+    """
+    canonical = canonical_override_path(path)
+    legacies = [
+        r.legacy
+        for r in RENAMES.values()
+        if r.posture == "fold" and r.canonical == canonical and r.value_transform == "identity"
+    ]
+    for legacy in legacies:
+        found, value = _pop_plain(cfg, legacy)
+        if not found:
+            continue
+        if _is_absent(cfg, canonical):
+            apply_dotted_override(cfg, canonical, value)
+        elif _get_plain(cfg, canonical) != value:
+            # The loader refuses two spellings that disagree; so must this, rather than pick one.
+            raise ValueError(
+                f"`{legacy}`={value!r} and `{canonical}`={_get_plain(cfg, canonical)!r} "
+                "disagree; declare the value once, at the canonical key."
+            )
+    return canonical
+
+
+def _get_plain(cfg: dict, dotted: str) -> Any:
+    node: Any = cfg
+    for key in dotted.split("."):
+        node = node[key]
+    return node
+
+
+def _is_absent(cfg: dict, dotted: str) -> bool:
+    """True when ``dotted`` is absent from ``cfg``."""
+    node: Any = cfg
+    for key in dotted.split("."):
+        if not isinstance(node, dict) or key not in node:
+            return True
+        node = node[key]
+    return False
+
+
+def has_dotted_path(cfg: dict, path: str) -> bool:
+    """Whether ``path`` (canonicalised through ``RENAMES``) already names a key of ``cfg``.
+
+    Read-only, unlike :func:`apply_dotted_override`, which creates missing keys.
+    """
+    node: Any = cfg
+    for tok in _tokenize_path(canonical_override_path(path)):
+        if isinstance(tok, _ListSelector):
+            hits = (
+                [i for i in node if isinstance(i, dict) and i.get(tok.key) == tok.value]
+                if isinstance(node, list)
+                else []
+            )
+            if len(hits) != 1:
+                return False
+            node = hits[0]
+        elif isinstance(node, dict) and tok in node:
+            node = node[tok]
+        else:
+            return False
+    return True
+
+
 def apply_dotted_override(cfg: dict, path: str, value: Any) -> None:
     """Apply a dotted-path override to a nested dict in place.
+
+    A legacy ``RENAMES`` spelling is applied to its canonical key (see
+    :func:`canonicalise_path_in`).
 
     Args:
         cfg: Target dict (mutated in place).
@@ -88,6 +171,7 @@ def apply_dotted_override(cfg: dict, path: str, value: Any) -> None:
         >>> cfg["a"]["b"][0]["weight"]
         0.5
     """
+    path = canonicalise_path_in(cfg, path)
     parts = _tokenize_path(path)
     target: Any = cfg
     for tok in parts[:-1]:
@@ -156,4 +240,4 @@ def apply_dotted_override(cfg: dict, path: str, value: Any) -> None:
         target[last] = value
 
 
-__all__ = ["apply_dotted_override"]
+__all__ = ["apply_dotted_override", "canonicalise_path_in", "has_dotted_path"]

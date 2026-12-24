@@ -49,6 +49,7 @@ class DummyEnvironment:
         c.optimization.precision.enabled = False
         c.optimization.compile_models = False
         c.optimization.gradient.clip.enabled = False
+        c.optimization.gradient.activation_offload = "none"
         c.optimization.gradient_clip_val = 1.0
         c.optimization.gradient.clip.value = 1.0
         # schema defaults; bare MagicMock fails StandardOptimizerStepper's raise-on-unknown
@@ -59,9 +60,8 @@ class DummyEnvironment:
 
         c.model.in_channels = 1
         c.model.target_domain = "image"
-        # A real mapping: the strategy validates bloch_sequence_by_contrast and
-        # refuses a MagicMock in its place (#2611).
-        c.model.model_kwargs = {}
+        # Absent block: the strategy reads the schema defaults, not a MagicMock (#2611).
+        c.training.disentangled = None
         # Single-process: a bare MagicMock reads as an unknown parallel backend (#2629).
         c.parallel = None
 

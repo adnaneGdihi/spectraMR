@@ -248,16 +248,22 @@ class TestMRFArmsResolveWhatTheyDeclare:
         return getattr(TrainingSettings.from_yaml(str(p)).training, block)
 
     def test_conformality_weight_is_the_declared_one(self) -> None:
-        """The one arm that changes: declared 0.05, ran at the 0.01 default."""
-        cfg = self._block(
-            "experiments/inprogress/mrf_2026/ablations/"
-            "idea_3_overcompressed_embedding.yaml",
-            "conformal_mrf_dictless_recon",
-        )
-        assert cfg is not None and cfg.lambda_conformality == 0.05, (
-            "the arm declares lambda_conformality: 0.05; at the 0.01 default its "
-            "conformality term is 5x under-weighted"
-        )
+        """The declared weight is the resolved one, read from the YAML rather than pinned.
+
+        37fa3735c5 set this ablation to the baseline's 1e-2 so that ``embedding_dim``
+        is its one knob; the earlier 0.05 pin compared against a value the arm no
+        longer declares.
+        """
+        from pathlib import Path
+
+        import yaml
+
+        path = "experiments/inprogress/mrf_2026/ablations/idea_3_overcompressed_embedding.yaml"
+        cfg = self._block(path, "conformal_mrf_dictless_recon")
+        declared = yaml.safe_load(Path(path).read_text())["training"][
+            "conformal_mrf_dictless_recon"
+        ]["lambda_conformality"]
+        assert cfg is not None and cfg.lambda_conformality == pytest.approx(float(declared))
 
     @pytest.mark.parametrize(
         "path,block,knob,value",
@@ -346,7 +352,6 @@ class TestPreviouslyBypassedSpecsAreNowMounted:
         "ib_vf": "experiments/inprogress/vf/exp_vf_ib_infonce_v2.yaml",
         "hamiltonian_acquisition": "experiments/inprogress/vf/exp_p7_b4_hamiltonian_acquisition.yaml",
         "bloch_manifold_dps": "experiments/inprogress/vf/exp_p2_b2_bloch_manifold_dps.yaml",
-        "equivariance_conformal": "experiments/inprogress/vf/exp_p1_b1_equivariance_conformal.yaml",
     }
 
     @pytest.mark.parametrize("block", sorted(ARMS))

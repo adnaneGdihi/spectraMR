@@ -57,7 +57,6 @@ class _TimeResBlock(nn.Module):
     input_domain="latent",
     output_domain="latent",
     accepts_complex=False,
-    strict_kwargs=True,
 )
 class VMFDiffusion(nn.Module):
     """vMF diffusion denoiser on a ``(B, C, H, W)`` hyperspherical latent.

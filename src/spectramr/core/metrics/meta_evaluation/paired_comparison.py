@@ -40,11 +40,10 @@ from dataclasses import dataclass
 
 import torch
 
-__all__ = [
-    "PairedDelta",
-    "lesion_vs_control",
-    "spearman_rho",
-]
+from spectramr.core.quantile import robust_quantile
+from spectramr.core.rank_select import argsort
+
+__all__ = ["PairedDelta", "lesion_vs_control", "spearman_rho"]
 
 
 def spearman_rho(x: Sequence[float], y: Sequence[float]) -> float:
@@ -85,7 +84,7 @@ def _tied_ranks(v: torch.Tensor) -> torch.Tensor:
     +-1 instead of the honest 'undefined'. Ties are common here: quantised metrics
     saturate, and a dead metric is constant by definition.
     """
-    order = v.argsort()
+    order = argsort(v)
     ranks = torch.empty_like(v, dtype=torch.float64)
     ranks[order] = torch.arange(v.numel(), dtype=torch.float64)
 
@@ -239,8 +238,8 @@ def lesion_vs_control(
         )
 
     t = torch.tensor(deltas, dtype=torch.float64)
-    lo = float(torch.quantile(t, alpha / 2))
-    hi = float(torch.quantile(t, 1 - alpha / 2))
+    lo = float(robust_quantile(t, alpha / 2))
+    hi = float(robust_quantile(t, 1 - alpha / 2))
 
     return PairedDelta(
         metric=metric,

@@ -34,6 +34,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from spectramr.core.seeding import seed_global
 from spectramr.infrastructure.physics.fft_ops import (
     fft1_uncentered,
     fft1c,
@@ -96,6 +97,8 @@ class MultiCoilForwardOperator(nn.Module):
         - Input: (batch, 1, H, W) complex or (batch, 2, H, W) real
         - Output: (batch, num_coils, H, W) complex k-space
     """
+    IS_PHYSICS_MODULE: ClassVar[bool] = True
+
 
     def __init__(
         self,
@@ -223,27 +226,16 @@ class MultiCoilForwardOperator(nn.Module):
         t_ro = torch.linspace(-total / 2, total / 2, n_ro, device=device)  # [N_ro]
         return t_ro.reshape(1, 1, 1, -1)  # broadcastable [1, 1, 1, N_ro]
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, *, apply_mask: bool = True) -> torch.Tensor:
         """Apply forward operator: y = M·F·P·S·x.
 
         Args:
             x: Image tensor (batch, 1, H, W) complex
+            apply_mask: ``False`` returns the full (unsampled) k-space ``F·P·S·x``,
+                which hard data consistency needs for the bins the mask leaves out.
 
         Returns:
-            k-space data (batch, num_coils, H, W) complex
-
-        forward method for MultiCoilForwardOperator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            k-space data (batch, num_coils, H, W) complex"""
         # Ensure complex
         if not torch.is_complex(x):
             # Assume (batch, 2, H, W) real format
@@ -311,22 +303,24 @@ class MultiCoilForwardOperator(nn.Module):
             kspace = fft1c(hybrid, dim=-1) if self.centered else fft1_uncentered(hybrid, dim=-1)
 
         # Apply undersampling mask
-        if self.mask is not None:
+        if apply_mask and self.mask is not None:
             kspace = kspace * self.mask
 
         return kspace
 
-    def adjoint(self, y: torch.Tensor) -> torch.Tensor:
+    def adjoint(self, y: torch.Tensor, *, apply_mask: bool = True) -> torch.Tensor:
         """Apply adjoint operator: x = A†y = S†·F†·M†·y.
 
         Args:
             y: k-space data (batch, num_coils, H, W) complex
+            apply_mask: ``False`` skips the mask, for k-space that is already a full
+                grid (hard data consistency's replaced k-space).
 
         Returns:
             Image (batch, 1, H, W) complex
         """
         # Apply mask (self-adjoint)
-        if self.mask is not None:
+        if apply_mask and self.mask is not None:
             y = y * self.mask
 
         # Apply inverse FFT. Centered path uses the ifft2c SSOT (the true
@@ -447,11 +441,6 @@ class NullSpaceProjection(nn.Module):
     snapshot_stage: ClassVar[str] = "post"
 
     def __init__(self, forward_operator: MultiCoilForwardOperator) -> None:
-        """__init__.
-
-        Args:
-            forward_operator (MultiCoilForwardOperator): Description.
-        """
         super().__init__()
         self.A = forward_operator
 
@@ -462,20 +451,7 @@ class NullSpaceProjection(nn.Module):
             x: Image tensor (batch, 1, H, W) complex
 
         Returns:
-            Null-space component (batch, 1, H, W) complex
-
-        forward method for NullSpaceProjection.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Null-space component (batch, 1, H, W) complex"""
         # Note: Ideally this would be x - A_pinv(A(x)), but A†A is used as approximation
         # for computational efficiency in PA-PCFM.
         return x - self.A.normal(x)
@@ -506,6 +482,8 @@ class MultiCoilDataConsistency(nn.Module):
         mode: 'soft' for gradient step, 'hard' for k-space replacement
         lambda_dc: Weight for soft data consistency (default 1.0)
     """
+    IS_PHYSICS_MODULE: ClassVar[bool] = True
+
 
     #: Recorded as a ``post`` stage of the debug snapshot (``snapshot.hooks``).
     snapshot_stage: ClassVar[str] = "post"
@@ -517,11 +495,8 @@ class MultiCoilDataConsistency(nn.Module):
         lambda_dc: float = 1.0,
         learnable: bool = False,
     ) -> None:
-        """__init__.
-
+        """
         Args:
-            forward_operator (MultiCoilForwardOperator): Description.
-            mode (Literal['soft', 'hard']): Description.
             lambda_dc (float): Soft-DC step size; the initial value when ``learnable``.
             learnable: Train the soft-DC step as ``softplus(raw)``, initialised at
                 ``lambda_dc``. Hard replacement has no step, so it refuses the flag.
@@ -559,22 +534,7 @@ class MultiCoilDataConsistency(nn.Module):
             return_residual: If True, also return ||Ax - y||
 
         Returns:
-            Data-consistent reconstruction (batch, 1, H, W) complex
-
-        forward method for MultiCoilDataConsistency.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            y (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            return_residual (bool): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Data-consistent reconstruction (batch, 1, H, W) complex"""
         # A real/imag-interleaved (B, 2, H, W) image leaves in the layout it came in:
         # the next learned block is a real Conv2d, and a complex (B, 1, H, W) update
         # subtracted from a real (B, 2, H, W) image broadcast into nonsense (#2327).
@@ -590,18 +550,17 @@ class MultiCoilDataConsistency(nn.Module):
             correction = self.A.adjoint(residual)
             x_dc = x - self.step_size() * correction
         else:
-            # Hard replacement in k-space
-            # Get current k-space
-            kspace_pred = self.A.forward(x)
-
-            # Replace measured locations with acquired data
+            # Hard replacement in k-space: F†[M·y + (1-M)·F·S·x]. The unmasked
+            # prediction and adjoint keep the unacquired bins; a masked forward would
+            # zero them, and a masked adjoint would zero them again.
             if self.A.mask is not None:
+                kspace_pred = self.A.forward(x, apply_mask=False)
                 kspace_dc = y * self.A.mask + kspace_pred * (1 - self.A.mask)
             else:
                 kspace_dc = y
 
             # Transform back
-            x_dc = self.A.adjoint(kspace_dc)
+            x_dc = self.A.adjoint(kspace_dc, apply_mask=False)
 
         if return_residual:
             residual_norm = torch.norm(self.A.forward(x_dc) - y)
@@ -679,7 +638,7 @@ def create_cartesian_mask(
         Binary mask (height, width)
     """
     if random_seed is not None:
-        torch.manual_seed(random_seed)
+        seed_global(random_seed)
 
     # Always include center lines
     center_lines = int(height * center_fraction)

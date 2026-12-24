@@ -7,19 +7,22 @@ an SSOT value is injected only when the constructor can accept it, and a
 than a silent divergence (CLAUDE.md pitfall #9).
 """
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pydantic
 import pytest
 
 from spectramr.infrastructure.builders.generator_kwargs import (
-    _SKIP_MODEL_FIELDS,
-    ResolvedGeneratorKwargs,
     apply_gradient_checkpointing,
-    apply_model_field_sweep,
     resolve_contract,
     resolve_full_generator_kwargs,
     resolve_generator_kwargs,
+)
+from spectramr.infrastructure.builders.generator_kwargs_sweep import (
+    _SKIP_MODEL_FIELDS,
+    ResolvedGeneratorKwargs,
+    apply_model_field_sweep,
 )
 
 
@@ -148,6 +151,66 @@ class TestPhaseEncodeAxis:
                 self._cfg(model_kwargs={"phase_encode_axis": -2}), model_cls=_AccelAndKwargs
             )
 
+    def test_a_line_axis_copy_never_reaches_a_line_backbone(self) -> None:
+        """The acquisition owns the axis: a ``line_axis`` copy that contradicts it is dropped, not honoured."""
+        owners: dict[str, str] = {}
+        kwargs = resolve_generator_kwargs(
+            self._cfg(model_kwargs={"backbone": {"type": "kspace_masked"}, "line_axis": -2}),
+            model_cls=_AccelAndKwargs,
+            model_type="kspace_cold_diffusion",
+            ssot_owners=owners,
+        )
+        assert "line_axis" not in kwargs
+        assert kwargs["phase_encode_axis"] == -1
+        assert owners["line_axis"] == "data.acquisition.phase_encode_axis"
+
+    @pytest.mark.parametrize("line_axis", [-2, -1], ids=["contradicts", "agrees"])
+    def test_a_line_axis_copy_on_a_line_backbone_is_refused_for_the_acquisition(
+        self, line_axis
+    ) -> None:
+        """The raise that replaced the contradiction check: the acquisition owns the axis."""
+        import copy
+
+        import yaml
+
+        from spectramr.config.settings import TrainingSettings
+        from spectramr.infrastructure.builders.model_kwarg_relocations import (
+            refuse_misplaced_model_kwargs,
+        )
+        from tests.utils.minimal_settings import _FIXTURE_DIR
+
+        raw = yaml.safe_load((_FIXTURE_DIR / "reconstruction.yaml").read_text())
+        raw = copy.deepcopy(raw)
+        raw["model"] = {
+            "model_type": "kspace_cold_diffusion",
+            "model_kwargs": {"backbone": {"type": "kspace_masked"}, "line_axis": line_axis},
+        }
+        with pytest.raises(
+            ValueError, match=r"line_axis moved to data\.acquisition\.phase_encode_axis"
+        ):
+            refuse_misplaced_model_kwargs(TrainingSettings.settings_from_dict(raw))
+
+    @pytest.mark.parametrize("axis", [-1, None], ids=["agrees", "undeclared_axis"])
+    def test_an_agreeing_or_unjudgeable_line_axis_resolves(self, axis) -> None:
+        kwargs = resolve_generator_kwargs(
+            self._cfg(axis=axis, model_kwargs={"line_axis": -1}), model_cls=_AccelAndKwargs
+        )
+        assert kwargs["line_axis"] == -1
+
+    def test_the_line_masked_arm_still_resolves(self) -> None:
+        from spectramr.config.settings import TrainingSettings
+        from spectramr.models.generators.kspace_cold_diffusion_generator import (
+            KSpaceColdDiffusionGenerator,
+        )
+
+        arms = Path(__file__).resolve().parents[4] / "experiments/inprogress/kspace_filling"
+        settings = TrainingSettings.from_yaml(
+            arms / "phase5_transformers/experiment_11_c5_line_masked.yaml"
+        )
+        kwargs = resolve_generator_kwargs(settings, model_cls=KSpaceColdDiffusionGenerator)
+        assert "line_axis" not in kwargs
+        assert kwargs["phase_encode_axis"] == -1
+
 
 class _NamesHorizon:
     """Names ``num_timesteps`` (the KSpaceColdDiffusion shape) and nothing else."""
@@ -178,9 +241,12 @@ class TestDiffusionHorizon:
         assert "timesteps" not in kwargs
 
     @pytest.mark.parametrize("key", ["timesteps", "num_timesteps"])
-    def test_a_disagreeing_copy_raises(self, key: str) -> None:
-        with pytest.raises(ValueError, match=f"model_kwargs.{key}=1000 disagrees"):
-            resolve_generator_kwargs(self._cfg(29, {key: 1000}), model_cls=_NamesHorizon)
+    def test_a_disagreeing_copy_is_claimed_by_the_block(self, key: str) -> None:
+        """misplaced_model_kwargs refuses the copy; the resolver only names its owner."""
+        owners: dict[str, str] = {}
+        cfg = self._cfg(29, {key: 1000})
+        kwargs = resolve_generator_kwargs(cfg, model_cls=_NamesHorizon, ssot_owners=owners)
+        assert kwargs["num_timesteps"] == 29 and owners[key] == "training.diffusion.timesteps"
 
     def test_not_injected_when_constructor_does_not_name_it(self) -> None:
         kwargs = resolve_generator_kwargs(self._cfg(28), model_cls=_VarKwargsOnly)
@@ -203,14 +269,21 @@ class TestSamplingSteps:
 
     def test_injected_when_model_kwargs_omit_it(self) -> None:
         """PLANTED: experiment_11_attention_none declared 20 and the generator ran its literal 50."""
-        assert resolve_generator_kwargs(self._cfg(20), model_cls=_NamesSteps)["sampling_steps"] == 20
+        assert (
+            resolve_generator_kwargs(self._cfg(20), model_cls=_NamesSteps)["sampling_steps"] == 20
+        )
 
-    def test_a_disagreeing_copy_raises(self) -> None:
-        with pytest.raises(ValueError, match=r"model_kwargs\.sampling_steps=50 disagrees"):
-            resolve_generator_kwargs(self._cfg(20, {"sampling_steps": 50}), model_cls=_NamesSteps)
+    def test_a_disagreeing_copy_is_claimed_by_the_block(self) -> None:
+        owners: dict[str, str] = {}
+        cfg = self._cfg(20, {"sampling_steps": 50})
+        kwargs = resolve_generator_kwargs(cfg, model_cls=_NamesSteps, ssot_owners=owners)
+        assert kwargs["sampling_steps"] == 20
+        assert owners["sampling_steps"] == "training.diffusion.sampling_steps"
 
     def test_an_undeclared_block_value_injects_nothing(self) -> None:
-        kwargs = resolve_generator_kwargs(self._cfg(None, {"sampling_steps": 7}), model_cls=_NamesSteps)
+        kwargs = resolve_generator_kwargs(
+            self._cfg(None, {"sampling_steps": 7}), model_cls=_NamesSteps
+        )
         assert kwargs["sampling_steps"] == 7
 
     def test_not_injected_when_constructor_does_not_name_it(self) -> None:
@@ -267,6 +340,76 @@ class TestKspaceLogScaled:
         assert "kspace_log_scaled" not in kwargs
 
 
+class TestTrainReverseOperators:
+    """The cohort, not the YAML, decides whether training runs the sampler's operators."""
+
+    class _Named:
+        def __init__(self, train_reverse_operators=False):
+            pass
+
+    @staticmethod
+    def _cfg(dataset, model_kwargs=None, *, declared=True):
+        cfg = _config(model_kwargs, data=SimpleNamespace(processing=None, dataset_type=dataset))
+        cfg.model.model_type = "kspace_cold_diffusion"
+        cfg.workflow = SimpleNamespace(cohort="kspace_filling" if declared else None)
+        return cfg
+
+    @pytest.mark.parametrize("dataset", ["m4raw", "fastmri", "nifti_paired"])
+    def test_injected_from_the_declared_cohort_whatever_the_dataset(self, dataset) -> None:
+        kwargs = resolve_generator_kwargs(self._cfg(dataset), model_cls=self._Named)
+        assert kwargs["train_reverse_operators"] is True
+
+    def test_an_undeclared_kspace_cold_diffusion_arm_does_not_train_them(self) -> None:
+        """The cohort is declared; the model type and dataset do not decide it."""
+        cfg = self._cfg("nifti_paired", declared=False)
+        assert (
+            resolve_generator_kwargs(cfg, model_cls=self._Named)["train_reverse_operators"] is False
+        )
+
+    def test_a_yaml_declaration_is_refused(self) -> None:
+        with pytest.raises(ValueError, match="framework-owned"):
+            resolve_generator_kwargs(
+                self._cfg("m4raw", {"train_reverse_operators": False}), model_cls=self._Named
+            )
+
+    def test_not_injected_into_a_var_kwargs_constructor(self) -> None:
+        kwargs = resolve_generator_kwargs(self._cfg("m4raw"), model_cls=_VarKwargsOnly)
+        assert "train_reverse_operators" not in kwargs
+
+
+class TestContrastCardinality:
+    """data.multi_contrast.n_contrasts sizes the contrast embedding (one owner)."""
+
+    @staticmethod
+    def _cfg(model_kwargs=None, *, enabled=True, n=3):
+        mc = SimpleNamespace(enabled=enabled, n_contrasts=n)
+        return _config(model_kwargs, data=SimpleNamespace(processing=None, multi_contrast=mc))
+
+    class _Contrast(_VarKwargsOnly):
+        contrast_width_kwarg = "num_contrasts"
+
+    def test_an_omitted_width_comes_from_the_data_block(self) -> None:
+        """PLANTED: omitting model_kwargs.num_contrasts built no embedding and dropped contrast_idx."""
+        kwargs = resolve_generator_kwargs(self._cfg(), model_cls=self._Contrast)
+        assert kwargs["num_contrasts"] == 3
+
+    @pytest.mark.parametrize("declared", [0, 3, 4])
+    def test_any_copy_is_claimed_by_the_data_block(self, declared: int) -> None:
+        owners: dict[str, str] = {}
+        cfg = self._cfg({"num_contrasts": declared})
+        kwargs = resolve_generator_kwargs(cfg, model_cls=self._Contrast, ssot_owners=owners)
+        assert kwargs["num_contrasts"] == 3
+        assert owners["num_contrasts"] == "data.multi_contrast.n_contrasts"
+
+    def test_disabled_multi_contrast_injects_nothing(self) -> None:
+        kwargs = resolve_generator_kwargs(self._cfg(enabled=False), model_cls=self._Contrast)
+        assert "num_contrasts" not in kwargs
+
+    def test_a_model_naming_no_width_kwarg_is_left_alone(self) -> None:
+        kwargs = resolve_generator_kwargs(self._cfg(), model_cls=_VarKwargsOnly)
+        assert "num_contrasts" not in kwargs
+
+
 class TestDataConsistencyReconciliation:
     def _cfg(self, model_kwargs=None, method="hard"):
         return _config(
@@ -288,30 +431,16 @@ class TestDataConsistencyReconciliation:
         kwargs = resolve_generator_kwargs(self._cfg(), model_cls=_VarKwargsOnly)
         assert kwargs["dc_method"] == "hard"
 
-    def test_conflicting_declaration_raises(self) -> None:
+    def test_a_conflicting_copy_is_claimed_by_the_block(self) -> None:
         """Silent divergence here disabled experiment-32a's adversarial training."""
-        with pytest.raises(ValueError, match="Data-consistency configuration conflict"):
-            resolve_generator_kwargs(self._cfg({"dc_method": "soft"}), model_cls=_Explicit)
+        owners: dict[str, str] = {}
+        cfg = self._cfg({"dc_method": "soft"})
+        kwargs = resolve_generator_kwargs(cfg, model_cls=_Explicit, ssot_owners=owners)
+        assert kwargs["dc_method"] == "hard" and owners["dc_method"] == "physics.data_consistency"
 
     def test_bare_constructor_is_left_alone(self) -> None:
         kwargs = resolve_generator_kwargs(self._cfg(), model_cls=_Bare)
         assert "dc_method" not in kwargs
-
-
-class TestDiffusionWrapperFields:
-    def test_forwarded_when_present(self) -> None:
-        cfg = _config()
-        cfg.model.denoising_model = {"model_type": "unet"}
-        cfg.model.base_diffusion_config = {"timesteps": 10}
-        kwargs = resolve_generator_kwargs(cfg, model_cls=_VarKwargsOnly)
-        assert kwargs["denoising_model"] == {"model_type": "unet"}
-        assert kwargs["base_diffusion_config"] == {"timesteps": 10}
-
-    def test_model_kwargs_entry_wins(self) -> None:
-        cfg = _config({"denoising_model": {"model_type": "explicit"}})
-        cfg.model.denoising_model = {"model_type": "top_level"}
-        kwargs = resolve_generator_kwargs(cfg, model_cls=_VarKwargsOnly)
-        assert kwargs["denoising_model"] == {"model_type": "explicit"}
 
 
 class _ModelSchema(pydantic.BaseModel):
@@ -507,9 +636,7 @@ class TestDeviceInjection:
 
     def test_full_resolution_forwards_the_device(self) -> None:
         """The probe calls the composed form; it must inject what training does."""
-        resolved = resolve_full_generator_kwargs(
-            _config(), model_cls=_DeviceAware, device="cuda"
-        )
+        resolved = resolve_full_generator_kwargs(_config(), model_cls=_DeviceAware, device="cuda")
         assert resolved.kwargs["device"] == "cuda"
 
 
@@ -537,6 +664,8 @@ class TestDCNoiseKeysAreForwarded:
             "train_noise_level": 0.01,
             "eval_noise_level": 0.005,
             "noise_type": "gaussian",
+            "noise_sigma_source": "estimate",
+            "guard_radius": None,
         }
         dc.update(dc_overrides)
         return SimpleNamespace(
@@ -564,8 +693,106 @@ class TestDCNoiseKeysAreForwarded:
         )
         from spectramr.infrastructure.physics.dc_settings import DC_SSOT_KEYS
 
-        kwargs = resolve_generator_kwargs(
-            self._config(), model_type="kspace_cold_diffusion"
-        )
+        kwargs = resolve_generator_kwargs(self._config(), model_type="kspace_cold_diffusion")
         for kwarg, _field in DC_SSOT_KEYS:
             assert kwarg in kwargs, f"{kwarg} is in DC_SSOT_KEYS but was not forwarded"
+
+
+def test_sweep_forwards_the_registry_resolved_rank_not_the_yaml_default() -> None:
+    """An omitted spatial_dims on a 3-D-native model reaches the constructor as 3."""
+    from spectramr.config.schemas.model import ModelConfigSchema
+
+    implicit = SimpleNamespace(model=ModelConfigSchema(model_type="geo_mamba_unet"))
+    assert apply_model_field_sweep({}, implicit).kwargs["spatial_dims"] == 3
+    explicit = SimpleNamespace(
+        model=ModelConfigSchema(model_type="disentangled_mri", spatial_dims=3)
+    )
+    assert apply_model_field_sweep({}, explicit).kwargs["spatial_dims"] == 3
+    default = SimpleNamespace(model=ModelConfigSchema(model_type="disentangled_mri"))
+    assert apply_model_field_sweep({}, default).kwargs["spatial_dims"] == 2
+
+
+class _Folding:
+    """Owns a fold of a retired spelling, as KSpaceColdDiffusionGenerator does."""
+
+    @staticmethod
+    def fold_legacy_model_kwargs(kwargs: dict) -> dict:
+        return {("new" if k == "old" else k): v for k, v in kwargs.items()}
+
+    def __init__(self, **kwargs):
+        pass
+
+
+def test_the_model_class_fold_runs_once_before_any_injection() -> None:
+    config = SimpleNamespace(model=SimpleNamespace(model_kwargs={"old": 1, "kept": 2}))
+    assert resolve_generator_kwargs(config, model_cls=_Folding) == {"new": 1, "kept": 2}
+    assert resolve_generator_kwargs(config, model_cls=_VarKwargsOnly)["old"] == 1
+
+
+class TestSsotOwners:
+    """``ssot_owners`` records which block set a kwarg; ``model_kwarg_claims`` reads it."""
+
+    def test_the_dc_block_and_the_horizon_are_recorded(self) -> None:
+        from spectramr.config.schemas.physics import DataConsistencyConfig
+
+        class _NamesHorizonAndKwargs:
+            def __init__(self, num_timesteps=None, **kwargs):
+                pass
+
+        owners: dict[str, str] = {}
+        cfg = _config(
+            {"dc_method": "hard", "timesteps": 29},
+            physics=SimpleNamespace(data_consistency=DataConsistencyConfig(method="hard")),
+            training=SimpleNamespace(diffusion=SimpleNamespace(timesteps=29, sampling_steps=None)),
+        )
+        resolve_generator_kwargs(cfg, model_cls=_NamesHorizonAndKwargs, ssot_owners=owners)
+        assert owners["dc_method"] == "physics.data_consistency"
+        assert owners["timesteps"] == owners["num_timesteps"] == "training.diffusion.timesteps"
+
+    def test_nothing_is_recorded_without_a_block(self) -> None:
+        owners: dict[str, str] = {}
+        resolve_generator_kwargs(
+            _config({"dc_method": "hard"}), model_cls=_VarKwargsOnly, ssot_owners=owners
+        )
+        assert owners == {}
+
+
+@pytest.mark.parametrize(
+    ("enabled", "method", "expected"),
+    [(True, "hard", "hard"), (True, "soft", "soft"), (False, "hard", None)],
+)
+def test_the_unrolled_network_runs_the_declared_dc_method(enabled, method, expected) -> None:
+    """An enabled block names the mode; a disabled one leaves the network's own default."""
+    from spectramr.config.schemas.physics import DataConsistencyConfig
+    from spectramr.models.generators.unrolled_reconstruction_generator import (
+        UnrolledReconstructionGenerator,
+    )
+
+    kwargs = resolve_generator_kwargs(
+        SimpleNamespace(
+            model=SimpleNamespace(
+                model_type="unrolled_reconstruction", model_kwargs={}, in_channels=2, out_channels=2
+            ),
+            physics=SimpleNamespace(
+                data_consistency=DataConsistencyConfig(enabled=enabled, method=method)
+            ),
+        ),
+        model_cls=UnrolledReconstructionGenerator,
+        model_type="unrolled_reconstruction",
+    )
+    assert kwargs.get("dc_mode") == expected
+
+
+def test_the_data_blocks_volume_geometry_reaches_the_solver() -> None:
+    """ModelBuilder resolves through here for training, inference and prediction alike."""
+    from spectramr.models.generators.classical_recon import ClassicalRecon
+
+    block = SimpleNamespace(voxel_size_mm=(1.0, 2.0, 3.0), field_direction=(0.0, 0.0, 1.0))
+    config = SimpleNamespace(
+        model=SimpleNamespace(model_type="classical_recon", model_kwargs={}),
+        data=SimpleNamespace(quantitative=block),
+    )
+    owners: dict[str, str] = {}
+    got = resolve_generator_kwargs(config, model_cls=ClassicalRecon, ssot_owners=owners)
+    assert [got["field_geometry"][k] for k in ("voxel_y", "voxel_x", "voxel_z")] == [1, 2, 3]
+    assert owners["field_geometry"] == "data.quantitative"

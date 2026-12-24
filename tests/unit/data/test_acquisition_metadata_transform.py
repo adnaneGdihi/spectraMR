@@ -12,13 +12,11 @@ from pathlib import Path
 
 import pytest
 import torch
-import torchio as tio
 
 from spectramr.config.schemas.data import AcquisitionMetadataConfigSchema
-from spectramr.data.transforms.acquisition_metadata import (
-    LoadAcquisitionMetadata,
-    MissingAcquisitionMetadata,
-)
+import spectramr.data.plane as tio
+from spectramr.data.readers.acquisition_metadata import MissingAcquisitionMetadata
+from spectramr.data.plane.project.acquisition_metadata import LoadAcquisitionMetadata
 
 
 def _make_subject_with_path(tmp_path: Path, basename: str = "sub-001_T1w") -> tio.Subject:
@@ -27,11 +25,12 @@ def _make_subject_with_path(tmp_path: Path, basename: str = "sub-001_T1w") -> ti
     # Write a tiny dummy NIfTI so tio.ScalarImage(path=...) can be path-aware.
     # We don't actually use the data — only the .path attribute.
     try:
-        import nibabel as nib
         import numpy as np
 
-        nib.save(  # type: ignore[no-untyped-call]
-            nib.Nifti1Image(np.zeros((4, 4, 4), dtype=np.float32), affine=np.eye(4)),
+        from tests.utils import nifti_fixture as nii
+
+        nii.save(  # type: ignore[no-untyped-call]
+            nii.Nifti1Image(np.zeros((4, 4, 4), dtype=np.float32), affine=np.eye(4)),
             str(img_path),
         )
         img = tio.ScalarImage(str(img_path))
@@ -186,7 +185,7 @@ def test_works_inside_torchio_compose() -> None:
 
 def _write_ismrmrd_h5(path: Path, *, ti: str | None = "0") -> Path:
     """An h5 whose header carries M4Raw's ``ns0:``-prefixed sequence parameters."""
-    import h5py
+    from tests.utils import h5_fixture as h5fx
 
     ti_tag = f"<ns0:TI>{ti}</ns0:TI>" if ti is not None else ""
     xml = (
@@ -197,7 +196,7 @@ def _write_ismrmrd_h5(path: Path, *, ti: str | None = "0") -> Path:
         "<ns0:flipAngle_deg>180</ns0:flipAngle_deg></ns0:sequenceParameters>"
         "</ns0:ismrmrdHeader>"
     )
-    with h5py.File(str(path), "w") as f:
+    with h5fx.File(str(path), "w") as f:
         f["ismrmrd_header"] = xml.encode()
     return path
 
@@ -225,3 +224,68 @@ def test_ismrmrd_header_absent_tag_raises_in_strict_mode(tmp_path: Path) -> None
     )
     with pytest.raises(MissingAcquisitionMetadata, match="TI"):
         LoadAcquisitionMetadata(_header_cfg(strict=True))(subj)
+
+
+# ── publishing the score-field vector (data.expose.acquisition_params) ───────
+
+_SCAN = {"TR": 500.0, "TE": 10.0, "TI": 0.0, "FA": 90.0, "B0": 3.0}
+
+
+def _publish_config(defaults: dict[str, float], fields: list[str]) -> AcquisitionMetadataConfigSchema:
+    return AcquisitionMetadataConfigSchema(
+        enabled=True, source="yaml_inline", fields=fields, defaults=defaults, strict=True
+    )
+
+
+def test_publish_writes_the_five_vector_in_extractor_order() -> None:
+    cfg = _publish_config(_SCAN, ["TR", "TE", "TI", "FA", "B0"])
+    subject = LoadAcquisitionMetadata(cfg, publish_params=True).apply_transform(
+        tio.Subject(input=tio.ScalarImage(tensor=torch.zeros(1, 4, 4, 4)))
+    )
+    vec = subject["acquisition_params"]
+    assert vec.shape == (5,)
+    # (TR_ms, TE_ms, TI_ms, alpha_rad, B0_T): the flip angle is converted to radians.
+    expected = torch.tensor([500.0, 10.0, 0.0, math.radians(90.0), 3.0])
+    assert torch.allclose(vec, expected)
+
+
+def test_publish_off_adds_no_batch_key() -> None:
+    cfg = _publish_config(_SCAN, ["TR", "TE", "TI", "FA", "B0"])
+    subject = LoadAcquisitionMetadata(cfg).apply_transform(
+        tio.Subject(input=tio.ScalarImage(tensor=torch.zeros(1, 4, 4, 4)))
+    )
+    assert "acquisition_params" not in subject
+
+
+def test_publish_rejects_a_config_that_drops_a_vector_field() -> None:
+    cfg = _publish_config(_SCAN, ["TR", "TE", "FA"])
+    with pytest.raises(ValueError, match="TI"):
+        LoadAcquisitionMetadata(cfg, publish_params=True)
+
+
+def test_publish_raises_on_a_non_finite_field_instead_of_a_nan_vector() -> None:
+    defaults = {k: v for k, v in _SCAN.items() if k != "B0"}
+    cfg = AcquisitionMetadataConfigSchema(
+        enabled=True,
+        source="yaml_inline",
+        fields=["TR", "TE", "TI", "FA", "B0"],
+        defaults=defaults,
+        strict=False,
+    )
+    with pytest.raises(MissingAcquisitionMetadata, match="non-finite"):
+        LoadAcquisitionMetadata(cfg, publish_params=True).apply_transform(
+            tio.Subject(input=tio.ScalarImage(tensor=torch.zeros(1, 4, 4, 4)))
+        )
+
+
+def test_published_vector_reaches_the_batch_as_a_stacked_tensor() -> None:
+    cfg = _publish_config(_SCAN, ["TR", "TE", "TI", "FA", "B0"])
+    transform = LoadAcquisitionMetadata(cfg, publish_params=True)
+    subjects = [
+        transform.apply_transform(
+            tio.Subject(input=tio.ScalarImage(tensor=torch.zeros(1, 4, 4, 4)))
+        )
+        for _ in range(3)
+    ]
+    batch = torch.utils.data.default_collate(subjects)
+    assert batch["acquisition_params"].shape == (3, 5)

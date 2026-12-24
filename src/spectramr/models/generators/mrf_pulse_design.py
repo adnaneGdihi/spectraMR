@@ -23,26 +23,25 @@ from spectramr.models.registry import register_model
     "mrf_pulse_design",
     training_mode="crlb_mrf_pulse_design",
     spatial_dims=(1,),
-    strict_kwargs=True,
 )
 class MRFPulseDesign(nn.Module):
     """Learnable ``[T, 2]`` (flip angle rad, TR ms) pulse train under a Beltrami bound."""
 
     def __init__(
         self,
-        n_tr: int,
+        num_tr: int,
         alpha_init_rad: float,
         tr_init_ms: float,
         k_max: float = 0.9,
     ) -> None:
         super().__init__()
-        if n_tr < 2:
-            raise ValueError(f"n_tr must be >= 2; got {n_tr}")
+        if num_tr < 2:
+            raise ValueError(f"num_tr must be >= 2; got {num_tr}")
         if not 0.0 < k_max < 1.0:
             raise ValueError(f"k_max must lie in (0, 1); got {k_max}")
         if alpha_init_rad <= 0 or tr_init_ms <= 0:
             raise ValueError("alpha_init_rad and tr_init_ms must be > 0")
-        self.n_tr = int(n_tr)
+        self.n_tr = int(num_tr)
         self.k_max = float(k_max)
         self.mu_raw = nn.Parameter(torch.zeros(self.n_tr, 2))
         self.register_buffer("base_alpha", torch.full((self.n_tr,), float(alpha_init_rad)))

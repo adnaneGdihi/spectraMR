@@ -5,13 +5,19 @@ Common attention mechanisms used across different model architectures.
 """
 
 import math
-import warnings
 from collections.abc import Callable
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
+from spectramr.models.blocks.kspace_grid_positions import (
+    CROSS_CONTRAST_ARCH_VERSION,
+    GridPositionalCode,
+    stamp_attention_arch,
+    validate_positional,
+)
+from spectramr.models.initialization import mark_init_protected
 from spectramr.models.layers.complex_conv import ComplexConv2d
 
 
@@ -47,16 +53,6 @@ class SelfAttention2D(nn.Module):
         bias: bool = True,
         norm_eps: float = 1e-5,
     ) -> None:
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            num_heads (int): Description.
-            dropout (float): Description.
-            ff_multiplier (float): Description.
-            bias (bool): Description.
-            norm_eps (float): Description.
-        """
         super().__init__()
         if channels % num_heads != 0:
             raise ValueError("channels must be divisible by num_heads")
@@ -100,26 +96,6 @@ class SelfAttention2D(nn.Module):
         return seq.transpose(1, 2).reshape(batch, self.channels, height, width)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for SelfAttention2D.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
-        """
         seq, height, width = self._flatten(x)
         attn_input = self.attn_norm(seq)
         attn_output, _ = self.attention(attn_input, attn_input, attn_input)
@@ -130,57 +106,10 @@ class SelfAttention2D(nn.Module):
         return self._unflatten(seq, height, width)
 
 
-class SelfAttention(SelfAttention2D):
-    """Backward-compatible wrapper around :class:`SelfAttention2D`."""
-
-    def __init__(
-        self,
-        channels: int,
-        num_heads: int = 8,
-        dropout: float = 0.0,
-        ff_multiplier: float = 1.0,
-        bias: bool = True,
-        norm_eps: float = 1e-5,
-    ) -> None:
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            num_heads (int): Description.
-            dropout (float): Description.
-            ff_multiplier (float): Description.
-            bias (bool): Description.
-            norm_eps (float): Description.
-        """
-        warnings.warn(
-            (
-                "SelfAttention is deprecated; import "
-                "SelfAttention2D from spectramr.models.blocks.attention "
-                "instead."
-            ),
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        super().__init__(
-            channels=channels,
-            num_heads=num_heads,
-            dropout=dropout,
-            ff_multiplier=ff_multiplier,
-            bias=bias,
-            norm_eps=norm_eps,
-        )
-
-
 class CrossAttention(nn.Module):
     """Cross-attention mechanism for conditional generation."""
 
     def __init__(self, channels: int, context_channels: int):
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            context_channels (int): Description.
-        """
         super().__init__()
         self.channels = channels
         self.context_channels = context_channels
@@ -205,28 +134,6 @@ class CrossAttention(nn.Module):
         )
 
     def forward(self, x: torch.Tensor, context: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            context (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for CrossAttention.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            context (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
-        """
         size = x.shape[-2:]
         x = x.view(-1, self.channels, size[0] * size[1]).transpose(1, 2)
         context = context.view(
@@ -255,36 +162,11 @@ class SpatialAttention(nn.Module):
     """Spatial attention mechanism for feature maps."""
 
     def __init__(self, in_channels: int):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-        """
         super().__init__()
         self.conv = nn.Conv2d(in_channels, 1, kernel_size=1)
         self.sigmoid = nn.Sigmoid()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for SpatialAttention.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
-        """
         attn = self.conv(x)
         attn = self.sigmoid(attn)
         return x * attn
@@ -298,11 +180,6 @@ class CBAMSpatialAttention(nn.Module):
     """
 
     def __init__(self, kernel_size: int = 7):
-        """__init__.
-
-        Args:
-            kernel_size (int): Description.
-        """
         super().__init__()
         self.conv = nn.Conv2d(
             2,
@@ -314,26 +191,6 @@ class CBAMSpatialAttention(nn.Module):
         self.sigmoid = nn.Sigmoid()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for CBAMSpatialAttention.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
-        """
         avg_out = torch.mean(x, dim=1, keepdim=True)
         max_out, _ = torch.max(x, dim=1, keepdim=True)
         out = torch.cat([avg_out, max_out], dim=1)
@@ -398,9 +255,9 @@ class KernelizedAttention(nn.Module):
         num_features: int = 256,
         zero_init_output: bool = True,
         feature_seed: int = 0,
+        positional: str = "none",
     ):
-        """__init__.
-
+        """
         Args:
             channels (int): Feature channels; ``channels // num_heads`` is the
                 per-head dimension ``d``.
@@ -415,10 +272,19 @@ class KernelizedAttention(nn.Module):
                 generator, so every rank of a distributed run builds the same
                 features by construction rather than by trusting buffer
                 broadcast.
+            positional (str): ``"kspace_grid"`` adds the learned projection of
+                the fixed (ky, kx, radius) grid code to the normalised q/k input;
+                ``"none"`` keeps the block a set operation over the bins.
         """
         super().__init__()
         if num_features % 2 != 0:
             raise ValueError(f"num_features must be even, got {num_features}")
+        self.positional = validate_positional(positional, type(self).__name__)
+        self.positional_code = (
+            GridPositionalCode(channels) if self.positional == "kspace_grid" else None
+        )
+        if self.positional_code is not None:
+            stamp_attention_arch(self)
         self.channels = channels
         self.num_heads = num_heads
         self.num_features = num_features
@@ -444,6 +310,7 @@ class KernelizedAttention(nn.Module):
         if zero_init_output:
             nn.init.zeros_(self.out_proj.weight)
             nn.init.zeros_(self.out_proj.bias)
+            mark_init_protected(self.out_proj, "zero output: identity at init")
 
         # Orthogonal directions; forward mirrors them into antithetic +/- pairs.
         self.register_buffer(
@@ -455,6 +322,9 @@ class KernelizedAttention(nn.Module):
                 torch.Generator().manual_seed(int(feature_seed)),
             ),
         )
+
+    def extra_repr(self) -> str:
+        return f"positional={self.positional!r}"
 
     def _favor_plus_features(self, x: torch.Tensor, stabilizer: str = "none") -> torch.Tensor:
         """Positive features: ``[B, heads, L, d] -> [B, heads, L, m]``.
@@ -509,6 +379,8 @@ class KernelizedAttention(nn.Module):
 
         tokens = x.reshape(batch, channels, seq_len).transpose(1, 2)  # [B, L, C]
         x_flat = self.norm(tokens)
+        if self.positional_code is not None:
+            x_flat = x_flat + self.positional_code(height, width, x_flat)
         q = self.q_proj(x_flat).view(batch, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
         k = self.k_proj(x_flat).view(batch, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
         v = self.v_proj(tokens).view(batch, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
@@ -560,8 +432,7 @@ class WindowAttention(nn.Module):
         zero_init_output: bool = True,
         max_width: int = 512,
     ):
-        """__init__.
-
+        """
         Args:
             channels (int): Token channels; must divide by ``num_heads``.
             window_size (int): Readout rows per window. Tokens per window are
@@ -596,6 +467,7 @@ class WindowAttention(nn.Module):
         if zero_init_output:
             nn.init.zeros_(self.proj.weight)
             nn.init.zeros_(self.proj.bias)
+            mark_init_protected(self.proj, "zero output: identity at init")
 
     def _partition(self, x: torch.Tensor) -> tuple[torch.Tensor, int]:
         """``[B, C, H, W] -> [B * nW, window_size * W, C]`` plus the row padding."""
@@ -701,12 +573,6 @@ class ChannelAttention(nn.Module):
     """
 
     def __init__(self, in_channels: int, reduction_ratio: int = 16):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            reduction_ratio (int): Description.
-        """
         super().__init__()
         self.avg_pool = nn.AdaptiveAvgPool2d(1)
         # Floor of 1: below reduction_ratio channels a zero-width bottleneck made
@@ -721,26 +587,6 @@ class ChannelAttention(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # Average pooling via AdaptiveAvgPool2d (Inductor compatible)
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for ChannelAttention.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
-        """
         avg_out = self.fc(self.avg_pool(x))
 
         # Manual max pooling for Inductor compatibility. ``reshape``, not
@@ -778,8 +624,7 @@ class ComplexChannelAttention(nn.Module):
     """
 
     def __init__(self, in_channels: int, reduction_ratio: int = 16):
-        """__init__.
-
+        """
         Args:
             in_channels (int): Interleaved real channel count (even).
             reduction_ratio (int): Bottleneck divisor applied to the complex
@@ -835,9 +680,9 @@ class LinearAttention(nn.Module):
         num_heads: int = 4,
         norm_type: str = "instance",
         zero_init_output: bool = True,
+        positional: str = "none",
     ):
-        """__init__.
-
+        """
         Args:
             channels (int): Interleaved real channel count; ``channels //
                 num_heads`` must be even so no head splits a Re/Im pair.
@@ -846,9 +691,18 @@ class LinearAttention(nn.Module):
             zero_init_output (bool): Zero the output projection so the block
                 starts as an exact identity. Pass ``False`` when an outer
                 wrapper already owns that guarantee.
+            positional (str): ``"kspace_grid"`` adds the learned projection of
+                the fixed (ky, kx, radius) grid code to the normalised q/k input;
+                ``"none"`` keeps the block a set operation over the bins.
         """
         super().__init__()
         complex_channels = _complex_channels(channels, type(self).__name__)
+        self.positional = validate_positional(positional, type(self).__name__)
+        self.positional_code = (
+            GridPositionalCode(channels) if self.positional == "kspace_grid" else None
+        )
+        if self.positional_code is not None:
+            stamp_attention_arch(self)
         if channels % num_heads != 0 or (channels // num_heads) % 2 != 0:
             raise ValueError(
                 f"LinearAttention: channels={channels} / num_heads={num_heads} must give an "
@@ -876,6 +730,7 @@ class LinearAttention(nn.Module):
         if zero_init_output:
             nn.init.zeros_(self.proj.weight_real)
             nn.init.zeros_(self.proj.weight_imag)
+            mark_init_protected(self.proj, "zero output: identity at init")
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Residual linear attention: ``[B, C, H, W] -> [B, C, H, W]``."""
@@ -887,22 +742,29 @@ class LinearAttention(nn.Module):
             x_norm = self.norm(x.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
         else:
             x_norm = self.norm(x)
+        if self.positional_code is not None:
+            pos = self.positional_code(H, W, x_norm)
+            x_norm = x_norm + pos.transpose(0, 1).reshape(1, C, H, W)
 
         q, k = self.qk(x_norm).chunk(2, dim=1)
         v = self.v_proj(x)
 
-        # [B, Heads, N, D]; contiguous channel groups keep each Re/Im pair in one head.
-        q = F.elu(q.reshape(B, self.num_heads, D, N).transpose(-2, -1)) + 1.0
-        k = F.elu(k.reshape(B, self.num_heads, D, N).transpose(-2, -1)) + 1.0
-        v = v.reshape(B, self.num_heads, D, N).transpose(-2, -1)
+        # [B, Heads, D, N], channel-major as the conv emits it, so nothing is transposed back.
+        # Contiguous channel groups keep each Re/Im pair in one head.
+        q = F.elu(q.reshape(B, self.num_heads, D, N)) + 1.0
+        k = F.elu(k.reshape(B, self.num_heads, D, N)) + 1.0
+        v = v.reshape(B, self.num_heads, D, N)
 
-        kv = torch.matmul(k.transpose(-2, -1), v)  # [B, H, D, D]
-        numerator = torch.matmul(q, kv)  # [B, H, N, D]
-        denominator = torch.matmul(q, k.sum(dim=-2, keepdim=True).transpose(-2, -1))
+        kv = torch.matmul(k, v.transpose(-2, -1))  # [B, H, D_k, D_v]
+        numerator = torch.matmul(kv.transpose(-2, -1), q)  # [B, H, D_v, N]
+        denominator = torch.matmul(k.sum(dim=-1, keepdim=True).transpose(-2, -1), q)  # [B, H, 1, N]
         out = numerator / (denominator + 1e-6)
 
-        out = out.transpose(-2, -1).reshape(B, C, H, W)
+        out = out.reshape(B, C, H, W)
         return x + self.proj(out)
+
+    def extra_repr(self) -> str:
+        return f"positional={self.positional!r}"
 
 
 class IdentityAtInitAttention(nn.Module):
@@ -1041,8 +903,7 @@ class PhaseSafeDualAttention(nn.Module):
         num_heads: int = 8,
         reduction: int = 2,
     ) -> None:
-        """__init__.
-
+        """
         Args:
             in_channels (int): Complex channel count ``C``.
             num_heads (int): Attention heads.
@@ -1130,39 +991,36 @@ class PhaseSafeDualAttention(nn.Module):
 
 
 class CrossContrastOLMPA(nn.Module):
-    """Cross-Contrast Orthogonal Linear Multi-Phase Attention (CC-OLMPA).
+    """Cross-Contrast Orthogonal Multi-Phase Attention (CC-OLMPA).
 
-    Bridges multi-contrast MRI inputs (e.g., T1 source → FLAIR/T2 target) in
-    pure k-space by decoupling structural magnitude routing from complex phase.
+    The target (query) bins of the U-Net bottleneck attend to the bins of an
+    encoded reference contrast (key/value) in k-space.
 
-    Key design choices:
-
-    1. **Phase Safety** — Q/K are computed on ``torch.abs()`` magnitudes so
-       the attention kernel never interferes with k-space phase vectors.
-       Multiplying these strictly positive, real-valued weights against
-       complex V preserves spatial coherence (Fourier Shift Theorem).
-
-    2. **O(N) Linear Attention** — The Softmax operator is replaced with the
-       non-negative feature map ``φ(x) = ELU(x) + 1``.  Evaluating
-       ``Q(K^T V)`` instead of ``(QK^T)V`` drops spatial complexity from
-       O(N²) to O(N·d), making unpatched 256×256 processing viable.
-       (Katharopoulos et al., ICML 2020)
-
-    3. **Parseval Energy Conservation** — Q and K projections are wrapped in
-       ``nn.utils.parametrizations.orthogonal`` enforcing W^H W = I, which
-       bounds the Lipschitz constant and conserves L2 signal energy across
-       diffusion timesteps.  (Trabelsi et al., ICLR 2018)
+    1. **Softmax kernel** -- the weights are softmax scaled dot-product attention
+       (``F.scaled_dot_product_attention``), single head, over all ``N`` bins.
+       The ELU+1 linear kernel it replaces gave near-uniform weights, so 99.2-99.9%
+       of its output energy was the token mean added at every bin. At the
+       bottleneck (32 x 32 = 1,024 bins for a 256 x 256 input) the ``N x N`` score
+       matrix is cheap.
+    2. **Signed Q/K** -- the scores are dot products of the signed projections;
+       the former ``abs()`` is gone, because the phase-safety argument rests on the
+       weights being real, positive and row-stochastic, which softmax guarantees
+       without it, and ``abs()`` of a real projection of interleaved Re/Im channels
+       never made the score invariant to a general phase rotation anyway.
+    3. **Phase safety** -- each output bin is a convex combination of the value
+       vectors ``W_v(ref)``, so the weights never rotate or mix their Re/Im pairs.
+    4. **Orthogonal Q/K** -- ``nn.utils.parametrizations.orthogonal`` keeps the
+       query/key projections isometric, bounding the score scale.
 
     Args:
         in_channels: Channel dimension of the **target** k-space tensor
             (real-valued representation, e.g. 8 for 4 interleaved coils).
         num_contrasts: Number of reference contrasts concatenated in the
             source tensor.  ``source_channels = in_channels * num_contrasts``.
-        phase_safe_dim: Hidden dimension for the Q/K projections.  Controls
-            the structural basis size (default 128).
+        phase_safe_dim: Hidden dimension for the Q/K projections (default 128).
 
     References:
-        * Katharopoulos et al. "Transformers are RNNs", ICML 2020.
+        * Vaswani et al. "Attention Is All You Need", NeurIPS 2017.
         * Trabelsi et al. "Deep Complex Networks", ICLR 2018.
         * Bilgic et al. "Multi-contrast reconstruction with Bayesian
           compressed sensing", MRM 2011.
@@ -1173,6 +1031,7 @@ class CrossContrastOLMPA(nn.Module):
         in_channels: int,
         num_contrasts: int = 4,
         phase_safe_dim: int = 128,
+        positional: str = "none",
     ) -> None:
         """Initialise CC-OLMPA.
 
@@ -1180,15 +1039,23 @@ class CrossContrastOLMPA(nn.Module):
             in_channels: Target k-space channel count.
             num_contrasts: Number of reference contrasts.
             phase_safe_dim: Q/K projection dimensionality.
+            positional: ``"kspace_grid"`` adds separate learned projections of
+                the fixed (ky, kx, radius) grid code to the query and key
+                projections; forward then needs ``grid``. ``"none"`` leaves the
+                source read by content only.
         """
         super().__init__()
         self.in_channels = in_channels
         self.num_contrasts = num_contrasts
         self.phase_safe_dim = phase_safe_dim
-        self.scale = phase_safe_dim**-0.5
+        self.positional = validate_positional(positional, type(self).__name__)
+        on = self.positional == "kspace_grid"
+        self.positional_q = GridPositionalCode(phase_safe_dim) if on else None
+        self.positional_k = GridPositionalCode(phase_safe_dim) if on else None
+        # Unconditional: the kernel changed the function under unchanged keys.
+        stamp_attention_arch(self, CROSS_CONTRAST_ARCH_VERSION)
 
-        # [O]rthogonal: Constrain projections to conserve k-space energy
-        # via Parseval's Theorem  (W^H W = I  →  isometric mapping)
+        # Orthogonal Q/K: isometric projections bound the attention-score scale.
         self.W_q = nn.utils.parametrizations.orthogonal(
             nn.Linear(in_channels, phase_safe_dim, bias=False),
         )
@@ -1214,10 +1081,14 @@ class CrossContrastOLMPA(nn.Module):
         # (target, ref), not (x, t_emb).
         self.out_scale = nn.Parameter(torch.zeros(1))
 
+    def extra_repr(self) -> str:
+        return f"positional={self.positional!r}"
+
     def forward(
         self,
         target_kspace: torch.Tensor,
         ref_kspace: torch.Tensor,
+        grid: tuple[int, int] | None = None,
     ) -> torch.Tensor:
         """Apply CC-OLMPA.
 
@@ -1226,46 +1097,26 @@ class CrossContrastOLMPA(nn.Module):
                 (flattened spatial dims, C = in_channels).
             ref_kspace: ``[B, N, C * num_contrasts]`` — concatenated
                 reference contrasts along the channel axis.
+            grid: ``(H, W)`` with ``H * W == N``, the row-major layout of the
+                tokens; required when ``positional == "kspace_grid"``.
 
         Returns:
             ``[B, N, C]`` — attended target with preserved phase.
-
-        forward method for CrossContrastOLMPA.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            target_kspace (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            ref_kspace (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
         """
-        Q = self.W_q(target_kspace)  # [B, N, phase_safe_dim]
-        K = self.W_k(ref_kspace)  # [B, N, phase_safe_dim]
-        V = self.W_v(ref_kspace)  # [B, N, C]
-
-        # [P]hase-Safe: Extract magnitude for structural correlations only.
-        # Prevents destructive phase interference across contrasts.
-        Q_mag = torch.abs(Q)
-        K_mag = torch.abs(K)
-
-        # [L]inear Kernel: φ(x) = ELU(x) + 1  (non-negative feature map)
-        # Bypasses O(N²) Softmax, enables associative K^T V first.
-        phi_Q = F.elu(Q_mag) + 1.0  # [B, N, d]
-        phi_K = F.elu(K_mag) + 1.0  # [B, N, d]
-
-        # Associative property:  compute K^T V first → O(N·d·C)
-        # K_V: [B, d, C]
-        K_V = torch.einsum("b n d, b n c -> b d c", phi_K, V)
-
-        # Attended output: Q · (K^T V) → [B, N, C]
-        out = torch.einsum("b n d, b d c -> b n c", phi_Q, K_V) * self.scale
-
-        return out * self.out_scale
+        q = self.W_q(target_kspace)  # [B, N, phase_safe_dim]
+        k = self.W_k(ref_kspace)  # [B, N, phase_safe_dim]
+        v = self.W_v(ref_kspace)  # [B, N, C]
+        if self.positional_q is not None and self.positional_k is not None:
+            if grid is None or grid[0] * grid[1] != q.shape[1]:
+                raise ValueError(
+                    f"CrossContrastOLMPA(positional='kspace_grid') needs grid=(H, W) with "
+                    f"H * W == {q.shape[1]} tokens, got grid={grid}."
+                )
+            q = q + self.positional_q(grid[0], grid[1], q)
+            k = k + self.positional_k(grid[0], grid[1], k)
+        # One explicit head axis: the fused CUDA kernels take 4-D inputs only.
+        out = F.scaled_dot_product_attention(q.unsqueeze(1), k.unsqueeze(1), v.unsqueeze(1))
+        return out.squeeze(1) * self.out_scale
 
 
 __all__ = [
@@ -1278,7 +1129,6 @@ __all__ = [
     "KernelizedAttention",
     "LinearAttention",
     "PhaseSafeDualAttention",
-    "SelfAttention",
     "SparseAttention",
     "SpatialAttention",
     "WindowAttention",

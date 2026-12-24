@@ -27,6 +27,8 @@ from __future__ import annotations
 
 import torch
 
+from spectramr.core.metrics.dc_residual import dc_residual_sums, residual_ratio
+
 
 def absolute_residual(
     pred: torch.Tensor,
@@ -229,11 +231,7 @@ def kappa_residual(
             f"Shape mismatch: prediction {tuple(prediction.shape)} vs "
             f"measurement {tuple(measurement.shape)}"
         )
-    if mask is not None:
-        m = mask.real if torch.is_complex(mask) else mask
-        prediction = prediction * m
-        measurement = measurement * m
-    return _per_sample_norm(prediction - measurement) / (_per_sample_norm(measurement) + eps)
+    return residual_ratio(*dc_residual_sums(prediction, measurement, mask), eps)
 
 
 def null_energy(

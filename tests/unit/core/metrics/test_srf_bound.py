@@ -133,6 +133,14 @@ def test_prediction_is_synthetic_with_real_reference_kwarg() -> None:
 
 
 def test_registered_lower_is_better() -> None:
-    for key in ("srf_bound", "sim2real_w1", "synthetic_real_fidelity_bound"):
+    for key in ("srf_bound",):
         assert MetricsRegistry.is_registered(key)
     assert get_metric("srf_bound").higher_is_better is False
+
+
+def test_w1_1d_matches_torch_quantiles_on_unequal_sample_counts() -> None:
+    g = torch.Generator().manual_seed(0)
+    a, b = torch.randn(513, generator=g), torch.randn(97, generator=g) + 0.5
+    q = torch.linspace(0.0, 1.0, 256)
+    want = float((torch.quantile(a, q) - torch.quantile(b, q)).abs().mean())
+    assert w1_1d(a, b) == pytest.approx(want, rel=1e-6)

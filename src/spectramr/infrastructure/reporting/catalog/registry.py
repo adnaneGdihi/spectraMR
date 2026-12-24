@@ -17,12 +17,16 @@ from typing import Any
 
 import numpy as np
 
+from ..plotters.differences import IDENTITY_FIGURES
+from ..plotters.dynamics import FIGURES as DYNAMICS_FIGURES
+from .examples_dynamics import make_dynamics_df
 from .examples_frames import (
     make_accel_frame,
     make_acquisition_frame,
     make_bland_frame,
     make_bloch_frame,
     make_calibration_frame,
+    make_conformal_maps_frame,
     make_heatmap_frame,
     make_metric_frame,
     make_predictions_df,
@@ -30,9 +34,6 @@ from .examples_frames import (
     make_stratified_df,
     make_task_ablation_frame,
 )
-from ..plotters.differences import IDENTITY_FIGURES
-from ..plotters.dynamics import FIGURES as DYNAMICS_FIGURES
-from .examples_dynamics import make_dynamics_df
 from .examples_long import make_long_metrics_df
 from .examples_payloads import (
     make_arms,
@@ -42,14 +43,18 @@ from .examples_payloads import (
     make_fingerprint_embedding,
     make_image_cases,
     make_ksd_result,
+    make_qmap_slices,
+    make_slice_df,
+)
+from .examples_payloads_runs import (
+    make_checkpoint_runs,
     make_paired_rows,
     make_paired_subjects,
     make_phase_table,
-    make_qmap_slices,
-    make_slice_df,
-    make_checkpoint_runs,
     make_png_run,
 )
+from .examples_theta import make_theta_example
+from .table_examples import TABLE_EXAMPLES
 
 
 def _example_ladder() -> Any:
@@ -89,6 +94,7 @@ EXAMPLES: dict[str, tuple[Any, Any]] = {
     "significance_matrix": (make_metric_frame, lambda: {"metric": "psnr"}),
     "bland_altman": (make_bland_frame, lambda: {"metric": "ssim"}),
     "calibration_coverage": (make_calibration_frame, dict),
+    "fig_conformal_maps": (make_conformal_maps_frame, dict),
     "ablation_heatmap": (make_heatmap_frame, dict),
     "acceleration_sweep": (make_accel_frame, lambda: {"metric": "psnr"}),
     "mri_a1_sr_triptych": (
@@ -144,6 +150,7 @@ EXAMPLES: dict[str, tuple[Any, Any]] = {
         lambda: {"weight_runs": make_checkpoint_runs()},
     ),
     "fig_4_2_layer_drift": (make_long_metrics_df, lambda: {"weight_runs": make_checkpoint_runs()}),
+    "fig_4_5_weight_spectra": (make_long_metrics_df, lambda: {"weight_runs": make_checkpoint_runs()}),
     "fig_4_3_progress_strip": (make_long_metrics_df, lambda: {"run_dir": make_png_run()}),
     "fig_4_4_image_embedding": (make_long_metrics_df, lambda: {"cases": make_image_cases(8)}),
     # contact_sheet composites the OTHER PNGs — handled specially in the test.
@@ -155,6 +162,7 @@ EXAMPLES: dict[str, tuple[Any, Any]] = {
         lambda: {"certificate_paths": make_certificate_paths()},
     ),
     "ksd_certificate": (make_long_metrics_df, lambda: {"ksd_result": make_ksd_result()}),
+    "theta_prior_audit": (make_long_metrics_df, make_theta_example),
     # Cohort task-ablation bars (faceted validation metrics, method vs ablation).
     "cohort_task_ablation_bars": (make_task_ablation_frame, dict),
     "cmp_mosaic": (make_long_metrics_df, lambda: {"arms": make_arms()}),
@@ -234,38 +242,6 @@ EXAMPLES: dict[str, tuple[Any, Any]] = {
 CATALOG_OVERRIDES: dict[str, tuple[Any, Any]] = {
     "fig_1_2_learning_curves": (make_long_metrics_df, dict),
 }
-
-TABLE_EXAMPLES: dict[str, tuple[Any, Any]] = {
-    "tab_2_1_main_results": (make_metric_frame, dict),
-    "tab_2_2_ablation": (
-        make_metric_frame,
-        lambda: {"primary_metric": "psnr", "full_method": "full"},
-    ),
-    "tab_2_3_hyperparameters": (
-        make_long_metrics_df,
-        lambda: {
-            "hyperparameters": [
-                {
-                    "name": "learning rate",
-                    "distribution": "log-uniform",
-                    "range": "1e-5 - 1e-3",
-                    "final": "2e-4",
-                    "criterion": "val PSNR",
-                },
-                {
-                    "name": "batch size",
-                    "distribution": "choice",
-                    "range": "{2, 4, 8}",
-                    "final": "4",
-                    "criterion": "val PSNR",
-                },
-            ]
-        },
-    ),
-    "tab_2_4_dataset_descriptor": (make_long_metrics_df, lambda: {"cohort": make_cohort_dict()}),
-    "tab_run_summary": (make_long_metrics_df, dict),
-}
-
 
 def render_catalog(
     out_dir: str | Path,

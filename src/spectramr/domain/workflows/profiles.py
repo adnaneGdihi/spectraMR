@@ -301,7 +301,7 @@ WORKFLOW_PROFILES: dict[Regime, WorkflowProfile] = {
         # no velocity encoding.
         #
         # check_workflow_required_axes rejects an arm only when its dataset_type IS
-        # annotated in data/datasets/axis_exposure.py without VELOCITY_ENCODING; an
+        # annotated in data/axis_exposure.py without VELOCITY_ENCODING; an
         # unannotated dataset_type is skipped, so the missing annotation gates nothing.
         maturity=Maturity.LIVE,
         spatial_ranks=frozenset({2, 3}),

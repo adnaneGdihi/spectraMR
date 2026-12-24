@@ -8,7 +8,6 @@ Usage:
         run_training_pipeline,
         run_inference_pipeline,
         make_model, make_optimizer, make_dataset, make_dataloader,
-        run_hpo_grid, run_hpo_random,
         run_ablation_study, run_loss_ablation,
     )
 
@@ -54,12 +53,6 @@ if TYPE_CHECKING:
     from spectramr.pipelines.ablation import (
         train_and_score as train_and_score,
     )
-    from spectramr.pipelines.hpo import (
-        run_hpo_grid as run_hpo_grid,
-    )
-    from spectramr.pipelines.hpo import (
-        run_hpo_random as run_hpo_random,
-    )
     from spectramr.pipelines.infer import (
         run_inference_pipeline as run_inference_pipeline,
     )
@@ -75,7 +68,7 @@ if TYPE_CHECKING:
     from spectramr.pipelines.make import (
         make_optimizer as make_optimizer,
     )
-    from spectramr.pipelines.train import (
+    from spectramr.pipelines.training import (
         run_training_pipeline as run_training_pipeline,
     )
 
@@ -89,16 +82,13 @@ if TYPE_CHECKING:
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # Training and inference
-    "run_training_pipeline": ("spectramr.pipelines.train", "run_training_pipeline"),
+    "run_training_pipeline": ("spectramr.pipelines.training", "run_training_pipeline"),
     "run_inference_pipeline": ("spectramr.pipelines.infer", "run_inference_pipeline"),
     # Model/optimizer/data creation
     "make_model": ("spectramr.pipelines.make", "make_model"),
     "make_optimizer": ("spectramr.pipelines.make", "make_optimizer"),
     "make_dataset": ("spectramr.pipelines.make", "make_dataset"),
     "make_dataloader": ("spectramr.pipelines.make", "make_dataloader"),
-    # Hyperparameter optimization
-    "run_hpo_grid": ("spectramr.pipelines.hpo", "run_hpo_grid"),
-    "run_hpo_random": ("spectramr.pipelines.hpo", "run_hpo_random"),
     # Ablation studies
     "run_ablation_study": ("spectramr.pipelines.ablation", "run_ablation_study"),
     "run_loss_ablation": ("spectramr.pipelines.ablation", "run_loss_ablation"),
@@ -111,8 +101,6 @@ __all__ = [
     "make_model",
     "make_optimizer",
     "run_ablation_study",
-    "run_hpo_grid",
-    "run_hpo_random",
     "run_inference_pipeline",
     "run_loss_ablation",
     "run_training_pipeline",

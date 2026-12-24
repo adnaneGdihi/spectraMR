@@ -1,5 +1,7 @@
 """Which normalization contract the image metrics may resolve ``data_range`` from (#2241).
 
+Also the one owner of the range a physical-unit (de-normalised) pair is scored with.
+
 The one place a run's configuration is turned into the
 :class:`~spectramr.core.metrics.data_range_contract.QuantileScaleContract` that
 :func:`~spectramr.core.metrics.evaluation_metrics.resolve_image_data_range`
@@ -11,9 +13,20 @@ from __future__ import annotations
 
 from typing import Any
 
-from spectramr.core.metrics.data_range_contract import QuantileScaleContract
+import torch
 
-__all__ = ["scale_contract_from_config"]
+from spectramr.core.metrics.data_range_contract import (
+    SLICE_DATA_RANGE_KWARG,
+    QuantileScaleContract,
+)
+
+__all__ = [
+    "SLICE_DATA_RANGE_KWARG",
+    "physical_unit_data_range",
+    "physical_unit_slice_data_range",
+    "physical_unit_slice_range_kwargs",
+    "scale_contract_from_config",
+]
 
 #: The scale domains whose quantile is taken on the coil-RSS image the metrics grade.
 #: ``acs`` and ``acs_window`` are left out: they take the quantile of the image of
@@ -42,7 +55,7 @@ def scale_contract_from_config(config: Any) -> QuantileScaleContract | None:
     Returns:
         The contract, or ``None`` when the configuration declares none.
     """
-    from spectramr.data.transforms.normalization import KSpaceNormalizationSpec
+    from spectramr.data.normalization.kspace_spec import KSpaceNormalizationSpec
 
     data = getattr(config, "data", None)
     if data is None or getattr(data, "processing", None) is None:
@@ -59,3 +72,46 @@ def scale_contract_from_config(config: Any) -> QuantileScaleContract | None:
             f"kspace_scale_domain={spec.scale_domain}, kspace_percentile={spec.percentile:g}"
         ),
     )
+
+
+def physical_unit_data_range(target_transformed: torch.Tensor) -> torch.Tensor:
+    """The per-batch peak ``max |target|``, or 1.0 below 1e-6, as a 0-d tensor on its device.
+
+    :func:`~spectramr.core.metrics.evaluation_metrics.resolve_image_data_range`
+    argues against a per-image extent because it makes PSNR incomparable across
+    images, yet the cold-diffusion validation has always scored its de-normalised,
+    physical-unit pair against this per-batch target peak. This function is the
+    single place to change if that rule is revisited.
+
+    Args:
+        target_transformed: The reference after the metric transform, the tensor
+            the range-sensitive metrics grade against.
+
+    Returns:
+        The range, without a host transfer; the caller decides whether to sync.
+    """
+    peak = target_transformed.detach().abs().max()
+    return torch.where(peak > 1e-6, peak, torch.ones_like(peak))
+
+
+def physical_unit_slice_data_range(target_transformed: torch.Tensor) -> torch.Tensor:
+    """Each sample's peak ``max |target|``, or 1.0 below 1e-6, as a ``[B]`` tensor on its device.
+
+    The per-slice counterpart of :func:`physical_unit_data_range` for the metrics
+    whose score must not depend on which slices share a batch (``clinical_ssim``):
+    with the batch peak a dim slice is graded against a bright batch-mate's range,
+    so validation at batch 2 and the test pass at batch 1 disagree.
+
+    Args:
+        target_transformed: The ``[B, ...]`` reference after the metric transform.
+
+    Returns:
+        The ``[B]`` ranges, without a host transfer.
+    """
+    peak = target_transformed.detach().abs().reshape(target_transformed.shape[0], -1).amax(dim=1)
+    return torch.where(peak > 1e-6, peak, torch.ones_like(peak))
+
+
+def physical_unit_slice_range_kwargs(target_transformed: torch.Tensor) -> dict[str, torch.Tensor]:
+    """``{SLICE_DATA_RANGE_KWARG: physical_unit_slice_data_range(target)}`` for a computer call."""
+    return {SLICE_DATA_RANGE_KWARG: physical_unit_slice_data_range(target_transformed)}

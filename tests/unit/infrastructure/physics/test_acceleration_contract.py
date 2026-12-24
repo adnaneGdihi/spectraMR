@@ -29,6 +29,8 @@ EXEMPT = {
     # ladder and cannot honour an arbitrary R.
     "partial_fourier",
 }
+#: Draws nothing without a ``pattern_path``: the draw raises instead of falling back.
+NEEDS_A_FILE = {"learned_pattern"}
 
 
 def _realised_acceleration(family: str, base: float) -> float:
@@ -47,7 +49,7 @@ def _realised_acceleration(family: str, base: float) -> float:
     return 1.0 / fraction if fraction else float("inf")
 
 
-@pytest.mark.parametrize("family", sorted(set(SUPPORTED_ACCELERATION_TYPES) - EXEMPT))
+@pytest.mark.parametrize("family", sorted(set(SUPPORTED_ACCELERATION_TYPES) - EXEMPT - NEEDS_A_FILE))
 def test_base_acceleration_is_honoured_at_t0(family: str) -> None:
     """``base_acceleration: 4`` must mean 4x at t=0, for every family.
 
@@ -60,7 +62,7 @@ def test_base_acceleration_is_honoured_at_t0(family: str) -> None:
     )
 
 
-@pytest.mark.parametrize("family", sorted(set(SUPPORTED_ACCELERATION_TYPES) - EXEMPT))
+@pytest.mark.parametrize("family", sorted(set(SUPPORTED_ACCELERATION_TYPES) - EXEMPT - NEEDS_A_FILE))
 def test_t0_is_not_the_identity_when_a_floor_is_declared(family: str) -> None:
     """The whole point of base_acceleration (#535): t=0 must not be a no-op."""
     assert _realised_acceleration(family, 4.0) > 1.5, (

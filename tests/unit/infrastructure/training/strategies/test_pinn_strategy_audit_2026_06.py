@@ -20,9 +20,14 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
+from spectramr.config.schemas.loss import PINNLossesConfig
+from spectramr.infrastructure.training.loop_state import LoopState
+from spectramr.infrastructure.training.strategies.pinn_terms import weight_keys
+from spectramr.models.losses.registry import create_loss
 from spectramr.infrastructure.training.strategies.pinn_strategy import (
     ConcretePINNSensitivityStrategy,
 )
+from tests.utils.weight_table_stub import weight_table
 
 
 # ---------------------------------------------------------------------------
@@ -42,32 +47,29 @@ class TestPatchSizePrecompute:
         # The exact buggy assignment + probe must be gone (behaviour is also
         # covered by test_setup_reads_patch_size_w_h_order).
         assert "self.H, self.W = self.config.data.image_size" not in src
-        # The canonical patch_size read must be present. Note the canonical path
-        # is now `data.sampling.patch_size` -- this literal was left at the
-        # pre-decomposition spelling, so the grep failed against source that was
-        # already correct (the companion behavioural test below is what actually
-        # proves the read; this line only guards the buggy construct's return).
-        assert "self.config.data.sampling.patch_size" in src
+        # The canonical read goes through the one patch-size resolver.
+        assert "declared_patch_size(self.config.data.sampling" in src
 
-    def test_setup_reads_patch_size_w_h_order(self, tmp_path) -> None:
+    def test_setup_reads_patch_size_h_w_order(self, tmp_path) -> None:
         """``_setup_strategy_specific_components`` must seed H/W from patch_size.
 
-        ``patch_size`` is normalized to ``(W, H, D)`` by the data schema, so the
-        strategy must set ``self.W = patch_size[0]`` and ``self.H = patch_size[1]``.
+        ``patch_size`` is ``(H, W, D)``: index 0 is the row axis, as in k-space's
+        ``shape[-2:]``, so ``self.H = patch_size[0]`` and ``self.W = patch_size[1]``.
         """
         strategy = object.__new__(ConcretePINNSensitivityStrategy)
+        strategy.loop_state = LoopState()
         strategy.device = torch.device("cpu")
 
         # Minimal config double exposing only what the setup path touches.
         cfg = MagicMock()
+        cfg.physics.pinn.pde_type = "laplace"
         cfg.physics.pinn.warmup_epochs = 5
         cfg.physics.pinn.alpha_ema = 0.9
         cfg.physics.pinn.map_save_interval = 10
-        cfg.losses.pinn.lambda_unit_norm_coil = 1.0
-        cfg.losses.pinn.lambda_pde = 1.0
-        cfg.losses.pinn.lambda_magnitude_tv = 0.0
-        cfg.losses.pinn.lambda_pinn_dc = 1.0
-        # patch_size normalized form is (W, H, D). Set on the canonical
+        cfg.losses.pinn = PINNLossesConfig(
+            enable_unit_norm_coil=True, lambda_unit_norm_coil=1.0, lambda_pde=1.0, lambda_magnitude_tv=0.0, lambda_pinn_dc=1.0
+        )
+        # patch_size is (H, W, D); non-square so a swap is visible. Set on the canonical
         # sub-block: a MagicMock answers `data.patch_size` happily, so the flat
         # spelling left the reader taking a Mock into `torch.linspace`.
         cfg.data.sampling.patch_size = (200, 128, 1)
@@ -85,7 +87,7 @@ class TestPatchSizePrecompute:
         # Avoid touching the registry: stub the schema check + loss creation.
         strategy._verify_strategy_config = lambda **_: None  # type: ignore[method-assign]
 
-        import spectramr.infrastructure.training.strategies.pinn_strategy as mod
+        import spectramr.infrastructure.training.strategies.pinn_terms as mod
 
         orig_create_loss = mod.create_loss
         mod.create_loss = lambda *a, **k: MagicMock(  # type: ignore[assignment]
@@ -96,9 +98,9 @@ class TestPatchSizePrecompute:
         finally:
             mod.create_loss = orig_create_loss
 
-        # W from patch_size[0]=200, H from patch_size[1]=128.
-        assert strategy.W == 200
-        assert strategy.H == 128
+        # H from patch_size[0]=200, W from patch_size[1]=128.
+        assert strategy.H == 200
+        assert strategy.W == 128
         # Grid must have H*W coordinate rows with W (cols) intact.
         assert strategy.coords_full.shape == (200 * 128, 2)
 
@@ -111,6 +113,7 @@ class TestTensorboardLoggingExceptNarrowed:
 
     def _make_strategy(self, raising_exc: BaseException) -> ConcretePINNSensitivityStrategy:
         strategy = object.__new__(ConcretePINNSensitivityStrategy)
+        strategy.loop_state = LoopState()
         strategy.num_coils = 2
         logging_service = MagicMock()
         logging_service.log_images_batch.side_effect = raising_exc
@@ -168,6 +171,9 @@ class TestBatchDimCollapse:
         self, num_coils: int, height: int, width: int
     ) -> ConcretePINNSensitivityStrategy:
         strategy = object.__new__(ConcretePINNSensitivityStrategy)
+        strategy.loop_state = LoopState()
+        strategy._loss_weight_table = weight_table({})
+        strategy._weight_keys = weight_keys(None)
         strategy.device = torch.device("cpu")
         strategy.num_coils = num_coils
         # Start the precomputed grid at a deliberately WRONG size so the
@@ -192,6 +198,7 @@ class TestBatchDimCollapse:
         strategy.norm_criterion = lambda *a, **k: torch.tensor(0.0)
         strategy.tv_criterion = lambda *a, **k: torch.tensor(0.0)
         strategy.pde_criterion = lambda *a, **k: torch.tensor(0.0)
+        strategy.dc_criterion = create_loss("data_consistency", lambda_dc=0.5)
         return strategy
 
     def test_batch_two_keeps_width(self) -> None:
@@ -202,7 +209,7 @@ class TestBatchDimCollapse:
         # Complex k-space [B, Coils, H, W] with distinct H != W so a W-collapse
         # (the pre-fix bug) would corrupt the spatial reshape and crash.
         kspace = torch.randn(2, num_coils, height, width, dtype=torch.complex64)
-        batch = {"measured_kspace": kspace, "mask": None}
+        batch = {"measured_kspace": kspace, "mask": torch.ones(1, 1, height, width)}
 
         losses = strategy._compute_losses_impl(
             input_batch=kspace,
@@ -224,7 +231,7 @@ class TestBatchDimCollapse:
         strategy = self._make_strategy(num_coils, height, width)
 
         kspace = torch.randn(1, num_coils, height, width, dtype=torch.complex64)
-        batch = {"measured_kspace": kspace, "mask": None}
+        batch = {"measured_kspace": kspace, "mask": torch.ones(1, 1, height, width)}
 
         losses = strategy._compute_losses_impl(
             input_batch=kspace,
@@ -235,3 +242,12 @@ class TestBatchDimCollapse:
         assert strategy.H == height
         assert strategy.W == width
         assert torch.isfinite(losses["g_total_loss"]).all()
+
+    def test_a_batch_without_mask_or_measurement_raises(self) -> None:
+        strategy = self._make_strategy(4, 8, 8)
+        kspace = torch.randn(1, 4, 8, 8, dtype=torch.complex64)
+        for batch in ({"measured_kspace": kspace}, {"mask": torch.ones(1, 1, 8, 8)}):
+            with pytest.raises(ValueError, match="measured_kspace"):
+                strategy._compute_losses_impl(
+                    input_batch=kspace, target_batch=kspace, epoch=0, batch=batch
+                )

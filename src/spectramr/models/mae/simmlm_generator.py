@@ -39,13 +39,6 @@ class ModalityExpert(nn.Module):
         hidden_dim: int = 128,
         num_blocks: int = 4,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            hidden_dim (int): Description.
-            num_blocks (int): Description.
-        """
         super().__init__()
 
         self.input_conv = nn.Conv2d(in_channels, hidden_dim, 3, padding=1)
@@ -74,20 +67,7 @@ class ModalityExpert(nn.Module):
             x: [B, C, H, W] input modality
 
         Returns:
-            [B, D, H, W] expert features
-
-        forward method for ModalityExpert.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            [B, D, H, W] expert features"""
         h = self.input_conv(x)
 
         for block in self.blocks:
@@ -112,12 +92,6 @@ class DynamicGatingNetwork(nn.Module):
         num_experts: int = 4,
         hidden_dim: int = 128,
     ):
-        """__init__.
-
-        Args:
-            num_experts (int): Description.
-            hidden_dim (int): Description.
-        """
         super().__init__()
 
         self.num_experts = num_experts
@@ -155,21 +129,7 @@ class DynamicGatingNetwork(nn.Module):
             availability_mask: [B, E] binary mask (1=available, 0=missing)
 
         Returns:
-            [B, E] gating weights (sum to 1)
-
-        forward method for DynamicGatingNetwork.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            expert_features (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            availability_mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            [B, E] gating weights (sum to 1)"""
         B = expert_features[0].shape[0]
         device = expert_features[0].device
 
@@ -203,12 +163,6 @@ class UncertaintyEstimator(nn.Module):
     """
 
     def __init__(self, hidden_dim: int = 128, dropout_rate: float = 0.1):
-        """__init__.
-
-        Args:
-            hidden_dim (int): Description.
-            dropout_rate (float): Description.
-        """
         super().__init__()
 
         self.dropout = nn.Dropout2d(dropout_rate)
@@ -232,21 +186,7 @@ class UncertaintyEstimator(nn.Module):
 
         Returns:
             mean: [B, 1, H, W] uncertainty map (mean)
-            var: [B, 1, H, W] uncertainty map (variance)
-
-        forward method for UncertaintyEstimator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            features (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            num_samples (int): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            var: [B, 1, H, W] uncertainty map (variance)"""
         samples = []
 
         # MC sampling
@@ -285,18 +225,7 @@ class SimMLMGenerator(nn.Module, IGenerator):
         hidden_dim: int = 128,
         num_blocks: int = 4,
         enable_uncertainty: bool = True,
-        **kwargs,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            modalities (list[str]): Description.
-            hidden_dim (int): Description.
-            num_blocks (int): Description.
-            enable_uncertainty (bool): Description.
-        """
         super().__init__()
 
         if modalities is None:
@@ -428,22 +357,7 @@ class SimMLMGenerator(nn.Module, IGenerator):
             return_uncertainty: Whether to return uncertainty maps
 
         Returns:
-            Dict with 'output', optionally 'uncertainty', 'gates'
-
-        forward method for SimMLMGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            inputs (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target_modality (str): Expected input tensor.
-            return_uncertainty (bool): Expected input tensor.
-
-        Returns:
-            dict[str, torch.Tensor]: Dictionary containing tensor outputs.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Dict with 'output', optionally 'uncertainty', 'gates'"""
         # Encode available modalities
         fused, gates = self.encode(inputs)
 

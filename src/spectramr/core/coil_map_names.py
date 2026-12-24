@@ -1,7 +1,7 @@
 """The spellings per-coil sensitivity maps travel under, and the one place they reconcile.
 
 There are five, and they are all live. The data layer produces ``sensitivity``
-(``torchio_subject_builder``); consumers ask for ``sensitivity_maps`` (10 files),
+(``data/plane/datasets``); consumers ask for ``sensitivity_maps`` (10 files),
 ``coil_sensitivities`` (5), ``smaps`` (3) and ``coil_maps`` (1). Renaming 19
 consumer files was rejected once already (audit C11) — the table is cheaper than
 the churn, but only if there is exactly one of it.

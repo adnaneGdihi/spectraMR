@@ -12,8 +12,14 @@ explicitly excluded from this pass (GPU-only / dataloader-requiring).
 
 from __future__ import annotations
 
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
 import pytest
 import torch
+
+from spectramr.infrastructure.training.utils.training_utils import output_range_enforced
 
 pytestmark = pytest.mark.unit
 
@@ -158,7 +164,7 @@ def test_module_import_has_no_eager_device_global() -> None:
     """Importing the utils module must NOT eagerly run ``initialize_device``.
 
     The old module-scope ``device = initialize_device()`` initialised CUDA,
-    set a 0.85 ``set_per_process_memory_fraction`` cap, and flipped
+    set a ``set_per_process_memory_fraction`` cap, and flipped
     ``cudnn.benchmark = True`` as a *side effect of import* — affecting every
     process that merely imported the package (CLI, audit, tests), with zero
     consumers of the resulting global. The eager global must be gone.
@@ -171,12 +177,15 @@ def test_module_import_has_no_eager_device_global() -> None:
     )
 
 
-def test_get_default_device_is_lazy_and_callable() -> None:
+def test_get_default_device_is_lazy_and_callable(monkeypatch) -> None:
     """A lazy accessor replaces the eager global for callers that want it."""
+    from spectramr.infrastructure.training.utils import training_utils
     from spectramr.infrastructure.training.utils.training_utils import (
         get_default_device,
     )
 
+    monkeypatch.setenv("FORCE_CPU", "true")
+    monkeypatch.setattr(training_utils, "_DEFAULT_DEVICE", None)
     dev = get_default_device()
     assert isinstance(dev, torch.device)
     # Cached: a second call returns the same object, no re-init.
@@ -184,38 +193,66 @@ def test_get_default_device_is_lazy_and_callable() -> None:
 
 
 # ---------------------------------------------------------------------------
-# SPECTRAMR_GPU_MEMORY_FRACTION knob (2026-06 infra audit follow-up)
+# output_range_enforced
 # ---------------------------------------------------------------------------
 
 
-class TestGpuMemoryFractionKnob:
-    """The 85 % GPU-memory cap inside ``initialize_device`` is now a wired
-    env knob (pitfall #15: read + validate + stamp). Invalid values RAISE
-    (pitfall #9) rather than silently falling back."""
+def _config(**diffusion: object) -> SimpleNamespace:
+    return SimpleNamespace(training=SimpleNamespace(diffusion=SimpleNamespace(**diffusion)))
 
-    def test_default_fraction(self) -> None:
-        from spectramr.infrastructure.training.utils.training_utils import (
-            _resolve_gpu_memory_fraction,
-        )
 
-        assert _resolve_gpu_memory_fraction() == pytest.approx(0.85)
+def test_output_range_is_enforced_only_on_a_declared_true() -> None:
+    assert output_range_enforced(_config(enforce_output_range=True))
+    assert not output_range_enforced(_config(enforce_output_range=False))
+    assert not output_range_enforced(_config())
+    assert not output_range_enforced(SimpleNamespace(training=SimpleNamespace(diffusion=None)))
 
-    def test_env_override(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from spectramr.infrastructure.training.utils.training_utils import (
-            _resolve_gpu_memory_fraction,
-        )
 
-        monkeypatch.setenv("SPECTRAMR_GPU_MEMORY_FRACTION", "0.5")
-        assert _resolve_gpu_memory_fraction() == pytest.approx(0.5)
+def test_output_range_ignores_the_undeclared_training_level_attribute() -> None:
+    """The knob is declared under ``training.diffusion``; the old readers looked one level up."""
+    config = SimpleNamespace(training=SimpleNamespace(enforce_output_range=True, diffusion=None))
+    assert not output_range_enforced(config)
 
-    @pytest.mark.parametrize("bad", ["0", "-0.2", "1.5", "abc", ""])
-    def test_invalid_values_raise(
-        self, monkeypatch: pytest.MonkeyPatch, bad: str
-    ) -> None:
-        from spectramr.infrastructure.training.utils.training_utils import (
-            _resolve_gpu_memory_fraction,
-        )
 
-        monkeypatch.setenv("SPECTRAMR_GPU_MEMORY_FRACTION", bad)
-        with pytest.raises(ValueError, match="SPECTRAMR_GPU_MEMORY_FRACTION"):
-            _resolve_gpu_memory_fraction()
+def test_output_range_is_not_enabled_by_a_mocked_config() -> None:
+    assert not output_range_enforced(MagicMock())
+
+
+@pytest.mark.parametrize(
+    "module",
+    [
+        "gan",
+        "field_cocycle_strategy",
+        "reconstruction",
+        "mixins/model_validation",
+    ],
+)
+def test_strategies_read_the_knob_through_the_one_resolver(module: str) -> None:
+    import spectramr.infrastructure.training.strategies as strategies
+
+    source = (Path(strategies.__file__).parent / f"{module}.py").read_text()
+    assert "output_range_enforced(" in source
+    assert '"enforce_output_range"' not in source
+
+
+class TestInitializeDeviceCpuOptIn:
+    """An empty CUDA_VISIBLE_DEVICES hides the GPUs; only FORCE_CPU dictates CPU."""
+
+    def test_an_empty_cuda_visible_devices_alone_raises(self, monkeypatch) -> None:
+        from spectramr.core.compute_device import AcceleratorRequiredError
+        from spectramr.infrastructure.training.utils.training_utils import initialize_device
+
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        monkeypatch.setattr(torch.backends.mps, "is_available", lambda: False)
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+        monkeypatch.delenv("FORCE_CPU", raising=False)
+        with pytest.raises(AcceleratorRequiredError):
+            initialize_device()
+
+    def test_force_cpu_permits_cpu_on_a_host_with_no_accelerator(self, monkeypatch) -> None:
+        from spectramr.infrastructure.training.utils.training_utils import initialize_device
+
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        monkeypatch.setattr(torch.backends.mps, "is_available", lambda: False)
+        monkeypatch.setenv("FORCE_CPU", "true")
+        assert initialize_device() == torch.device("cpu")

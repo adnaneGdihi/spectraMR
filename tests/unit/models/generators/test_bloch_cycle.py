@@ -3,7 +3,6 @@ import torch
 
 from spectramr.models.factories.model_factory import ModelCreationError, ModelFactory
 from spectramr.models.generators.bloch_cycle_network import BlochCycleNetwork
-from spectramr.models.registry import is_strict_kwargs
 
 TINY = {"in_channels": 1, "features": (4, 8, 16), "depth": 2}
 SEQ_2000 = {"TR": 2000.0, "TE": 100.0, "flip_angle": 90, "use_physics_backward": True}
@@ -89,21 +88,6 @@ def test_features_must_match_depth():
         BlochCycleNetwork(in_channels=1, features=(4, 8), depth=2)
 
 
-def test_both_names_are_strict_and_a_planted_kwarg_raises_through_the_factory():
-    from spectramr.models.init_registry import populate_model_registry
-
-    populate_model_registry()
-    assert is_strict_kwargs("bloch_cycle_network") and is_strict_kwargs("bloch_cycle")
-    with pytest.raises(ModelCreationError, match="num_layers"):
-        ModelFactory().create_generator(
-            "bloch_cycle_network",
-            **TINY,
-            out_channels=1,
-            _declared_keys=frozenset({"num_layers"}),
-            num_layers=3,
-        )
-
-
 def test_the_factory_threads_the_declared_knobs():
     from spectramr.models.init_registry import populate_model_registry
 
@@ -136,21 +120,17 @@ def test_the_factory_threads_the_declared_knobs():
 )
 def test_inprogress_arm_model_kwargs_are_all_consumed(arm):
     """Strict kwargs: every declared key reaches the constructor (no model is built)."""
-    import logging
     from pathlib import Path
 
     import yaml
 
-    from spectramr.models.factories.model_factory import _filter_kwargs_to_signature
+    from spectramr.models.constructor_schema import (
+        Declaration,
+        class_constructor_schema,
+        read_schema,
+    )
 
     model = yaml.safe_load(Path("experiments/inprogress", arm).read_text())["model"]
+    schema = class_constructor_schema(BlochCycleNetwork)
     declared = dict(model.get("model_kwargs") or {})
-    kept = _filter_kwargs_to_signature(
-        declared,
-        BlochCycleNetwork,
-        logger_=logging.getLogger(__name__),
-        site="test_inprogress_arm_model_kwargs_are_all_consumed",
-        declared=frozenset(declared),
-        strict=True,
-    )
-    assert kept == declared
+    assert [k for k in declared if read_schema(schema, k) is Declaration.UNDECLARED] == []

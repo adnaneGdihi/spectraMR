@@ -19,6 +19,7 @@ from typing import Any
 
 import pandas as pd
 
+from spectramr.core.metrics.pooled_ratio import MissingSumsError
 from spectramr.core.metrics.statistical_tests import StatisticalTests
 
 from ..metric_names import SPLIT_PREFIXES
@@ -178,7 +179,14 @@ def _val_stats(out, contrast, arms, metrics, baseline, family) -> None:
                     "%s: %s vs %s on %s: %s", contrast, variant, baseline, metric, reason
                 )
                 continue
-            paired = pair_on_slices(passes[variant], passes[baseline], column, column)
+            try:
+                paired = pair_on_slices(passes[variant], passes[baseline], column, column)
+            except MissingSumsError as exc:  # a pooled column logged without its sums
+                out.unavailable.append(
+                    {"phase": "val", "metric": metric, "variant": variant, "reason": str(exc)}
+                )
+                logger.warning("%s: %s vs %s on %s: %s", contrast, variant, baseline, metric, exc)
+                continue
             iterations = (passes[variant].iteration, passes[baseline].iteration)
             _record(out, contrast, metric, variant, baseline, paired, family, "val", iterations)
 

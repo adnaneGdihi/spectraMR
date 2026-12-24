@@ -403,7 +403,7 @@ class TestStateSurvivesAResume:
         assert resumed.wait_count == 1
         assert resumed.best_value == pytest.approx(0.060)
 
-    @pytest.mark.parametrize("recorded", ["hfen_mean", "val_hfen_mean_2x", "hfen_mean_32x"])
+    @pytest.mark.parametrize("recorded", ["val_hfen_mean", "hfen_mean"])
     def test_a_best_checkpoint_record_under_a_resolved_alias_seeds_the_best(
         self, recorded
     ) -> None:
@@ -411,6 +411,14 @@ class TestStateSurvivesAResume:
         resumed = self._svc()
         resumed.load_state_dict({"monitor": recorded, "best_value": 0.060, "best_iteration": 3000})
         assert resumed.best_value == pytest.approx(0.060)
+
+    @pytest.mark.parametrize("recorded", ["val_hfen_mean_2x", "hfen_mean_32x"])
+    def test_a_best_checkpoint_record_under_a_rung_key_raises(self, recorded) -> None:
+        """A monitor never resolves to a rung suffix, so a rung record is another metric."""
+        with pytest.raises(ValueError, match="monitors 'val_hfen_mean'"):
+            self._svc().load_state_dict(
+                {"monitor": recorded, "best_value": 0.060, "best_iteration": 3000}
+            )
 
     def test_a_full_state_under_an_alias_still_raises(self) -> None:
         """A saved state_dict names the configured monitor, so an alias there is a real change."""

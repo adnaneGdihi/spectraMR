@@ -87,7 +87,7 @@ class SIRENUniversalGenerator(nn.Module):
         n_contrasts: Cohort cardinality forwarded to ``AcquisitionEmbedding``.
         thickness_freqs: Frequency bands for the slice-thickness encoding.
         site_dim: Site-embedding dimension. Set 0 to disable.
-        n_sites: Number of sites. Required if ``site_dim > 0``.
+        num_sites: Number of sites. Required if ``site_dim > 0``.
     """
 
     def __init__(
@@ -102,11 +102,11 @@ class SIRENUniversalGenerator(nn.Module):
         n_contrasts: int = 4,
         thickness_freqs: int = 4,
         site_dim: int = 0,
-        n_sites: int = 0,
+        num_sites: int = 0,
     ) -> None:
         super().__init__()
-        if site_dim > 0 and n_sites <= 0:
-            raise ValueError("site_dim > 0 requires n_sites >= 1.")
+        if site_dim > 0 and num_sites <= 0:
+            raise ValueError("site_dim > 0 requires num_sites >= 1.")
         self.in_channels = in_channels
         self.out_channels = out_channels
         self.contrast_dim = contrast_dim
@@ -120,7 +120,7 @@ class SIRENUniversalGenerator(nn.Module):
         )
 
         if site_dim > 0:
-            self.site_embedding = nn.Embedding(n_sites, site_dim)
+            self.site_embedding = nn.Embedding(num_sites, site_dim)
         else:
             self.site_embedding = None
 

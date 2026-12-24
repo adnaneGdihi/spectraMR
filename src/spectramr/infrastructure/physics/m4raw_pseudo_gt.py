@@ -12,8 +12,8 @@ uncombined complex k-space across all repetitions, then reconstructing
 via the SENSE adjoint.
 
 Everything here is a pure tensor (or header-string) function. The file reads live in
-:mod:`spectramr.data.datasets.kspace_volume_stack`, and the path-taking 2-D reference
-:func:`~spectramr.data.datasets.pseudo_gt_reference.synthesize_pseudo_gt` composes the two
+:mod:`spectramr.data.kspace_volume_stack`, and the path-taking 2-D reference
+:func:`~spectramr.data.pseudo_gt_reference.synthesize_pseudo_gt` composes the two
 (rule 7).
 
 Reference:
@@ -30,6 +30,11 @@ from collections import Counter
 from pathlib import Path
 
 import torch
+
+from spectramr.core.device_backend import backend_for, memory_backend, oom_exceptions
+from spectramr.core.quantile import robust_quantile
+from spectramr.data.ismrmrd_header import first, read_ismrmrd_header
+from spectramr.data.nex_averaging import reduce_reps
 
 logger = logging.getLogger(__name__)
 
@@ -81,23 +86,31 @@ def _select_consistent_reps(
     return kept_slices, kept_paths
 
 
-#: ISMRMRD tags carrying acquisition parameters, and the ``MetricContext.acq_params``
-#: key each maps to. Times are milliseconds, matching what ``brc`` / ``qvcr`` /
-#: ``phys_residual_consistency`` document as their unit.
-_ACQ_PARAM_TAGS: dict[str, str] = {
+#: ``MetricContext.acq_params`` key -> the repeated header field it takes the first value of
+#: (times are milliseconds, as ``brc`` / ``qvcr`` / ``phys_residual_consistency`` document).
+_ACQ_REPEATED: dict[str, str] = {
     "TR": "TR",
     "TE": "TE",
     "TI": "TI",
-    "flipAngle_deg": "flip_angle",
-    "systemFieldStrength_T": "field_strength_T",
-    "sliceThickness": "slice_thickness_mm",
-    "spacingBetweenSlices": "slice_spacing_mm",
-    "echo_train_length": "echo_train_length",
-    "echoTrainLength": "echo_train_length",
-    "echo_spacing": "echo_spacing",
-    "sequence_type": "sequence_type",
-    "protocolName": "protocol_name",
+    "flip_angle": "flip_angle_deg",
 }
+
+#: ``acq_params`` key -> the single-valued header field copied verbatim.
+_ACQ_SCALARS: dict[str, str] = {
+    "field_strength_T": "system_field_strength_T",
+    "slice_thickness_mm": "slice_thickness_mm",
+    "slice_spacing_mm": "slice_spacing_mm",
+    "echo_train_length": "echo_train_length",
+    "sequence_type": "sequence_type",
+    "protocol_name": "protocol_name",
+}
+
+
+def _number_or_text(text: str) -> float | str:
+    try:
+        return float(text)
+    except ValueError:
+        return text
 
 
 def _echo_spacing_ms(value: object) -> dict[str, float]:
@@ -113,20 +126,6 @@ def _echo_spacing_ms(value: object) -> dict[str, float]:
     return {"echo_spacing": float(match.group(1))}
 
 
-def _encoded_triple(xml: str, block: str) -> tuple[float, float, float] | None:
-    """``<block>`` x/y/z inside ``encodedSpace``; ``reconSpace`` repeats the tag names."""
-    space = re.search(r"<(?:\w+:)?encodedSpace>(.*?)</(?:\w+:)?encodedSpace>", xml, re.S)
-    if space is None:
-        return None
-    inner = re.search(rf"<(?:\w+:)?{block}>(.*?)</(?:\w+:)?{block}>", space.group(1), re.S)
-    if inner is None:
-        return None
-    axes = [re.search(rf"<(?:\w+:)?{a}>([^<]+)</", inner.group(1)) for a in "xyz"]
-    if any(m is None for m in axes):
-        return None
-    return tuple(float(m.group(1)) for m in axes)  # type: ignore[union-attr]
-
-
 def parse_acquisition_header(xml: str) -> dict[str, object]:
     """Acquisition parameters from an ISMRMRD header string (M4Raw and fastMRI).
 
@@ -137,38 +136,62 @@ def parse_acquisition_header(xml: str) -> dict[str, object]:
 
     Numeric tags are returned as floats and string tags verbatim; a tag that is absent
     is simply omitted rather than defaulted, so a downstream metric sees "not supplied"
-    rather than a fabricated value. The file read lives in
-    :func:`spectramr.data.datasets.kspace_volume_stack.read_acquisition_params`.
+    rather than a fabricated value. A header that is not ISMRMRD XML, or a numeric tag that
+    is not a number, raises ``ValueError``. The file read lives in
+    :func:`spectramr.data.readers.acquisition_metadata.read_header_tags`.
     """
+    h = read_ismrmrd_header(xml)
     out: dict[str, object] = {}
-    for tag, key in _ACQ_PARAM_TAGS.items():
-        # Namespace-agnostic: M4Raw writes ``<ns0:TR>``, other vendors write ``<TR>``.
-        match = re.search(rf"<(?:\w+:)?{tag}>([^<]+)</(?:\w+:)?{tag}>", xml)
-        if match is None:
-            continue
-        text = match.group(1).strip()
-        try:
-            out[key] = float(text)
-        except ValueError:
-            out[key] = text
-    if "echo_spacing" in out:
-        out.update(_echo_spacing_ms(out.pop("echo_spacing")))
-    matrix = _encoded_triple(xml, "matrixSize")
-    if matrix is not None:
-        out["encoded_matrix"] = (int(matrix[0]), int(matrix[1]))
-    fov = _encoded_triple(xml, "fieldOfView_mm")
-    if fov is not None:
-        out["fov_mm"] = fov
+    for key, tag in _ACQ_REPEATED.items():
+        value = first(h[tag])
+        if value is not None:
+            out[key] = value
+    for key, tag in _ACQ_SCALARS.items():
+        if h[tag] is not None:
+            out[key] = h[tag]
+    if h["echo_spacing"] is not None:
+        out.update(_echo_spacing_ms(_number_or_text(h["echo_spacing"])))
+    if h["encoded_matrix"] is not None:
+        out["encoded_matrix"] = tuple(h["encoded_matrix"][:2])
+    if h["recon_matrix"] is not None:
+        out["recon_matrix"] = tuple(h["recon_matrix"][:2])
+    if h["encoded_fov_mm"] is not None:
+        out["fov_mm"] = tuple(h["encoded_fov_mm"])
     return out
+
+
+#: How :func:`nex_merge` reduces repetitions; stamped into every pseudo-GT provenance.
+NEX_REDUCTION = "phase_aligned_mean"
+
+#: The grid the reference is graded on; stamped beside :data:`NEX_REDUCTION`.
+REFERENCE_FOV = "recon_space_centre_crop"
+
+
+def crop_to_recon_fov(x: torch.Tensor, recon_matrix: tuple[int, int] | None) -> torch.Tensor:
+    """Centre crop of ``(..., H, W)`` to the header's recon matrix (x -> H, y -> W).
+
+    Readout oversampling leaves a band outside the reconstructed field of view (fastMRI
+    brain is encoded 640 x 320 and reconstructed 320 x 320). An axis the recon matrix
+    does not undercut is left alone, so a grid without oversampling is returned as is.
+    """
+    if recon_matrix is None:
+        return x
+    h, w = int(x.shape[-2]), int(x.shape[-1])
+    th, tw = min(h, int(recon_matrix[0])), min(w, int(recon_matrix[1]))
+    if th < 1 or tw < 1:
+        raise ValueError(f"recon matrix {recon_matrix} is not a positive (x, y) size")
+    top, left = (h - th) // 2, (w - tw) // 2
+    return x[..., top : top + th, left : left + tw]
 
 
 def nex_merge(
     reps: list[torch.Tensor], labels: list[Path]
 ) -> tuple[torch.Tensor, list[Path]]:
-    """Complex k-space mean over the largest shape-consistent subset of ``reps``.
+    """Phase-aligned complex k-space mean over the largest shape-consistent subset of ``reps``.
 
     Each rep is ``(Coils, H, W)`` (one slice) or ``(Slices, Coils, H, W)`` (a volume);
-    the mean keeps that shape. Returns ``(mean, labels of the reps kept)``.
+    the mean keeps that shape and the first kept rep's phase frame. Repetitions are
+    not motion-registered here; the reduction is ``spectramr_io.nex``'s, as the loader target's is. Returns ``(mean, labels of the reps kept)``.
     """
     kept, kept_labels = _select_consistent_reps(reps, labels)
     n_reps = len(kept)
@@ -178,11 +201,13 @@ def nex_merge(
         n_reps,
         n_reps**0.5,
     )
-    return torch.stack(kept, dim=0).mean(dim=0), kept_labels
+    return reduce_reps(kept, "phase_aligned_mean"), kept_labels
 
 
 def pseudo_gt_from_kspace(
-    y_gt: torch.Tensor, smaps: torch.Tensor | None = None
+    y_gt: torch.Tensor,
+    smaps: torch.Tensor | None = None,
+    recon_matrix: tuple[int, int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     r"""Pseudo ground truth from NEX-merged, fully sampled k-space ``(B, Coils, H, W)``.
 
@@ -201,14 +226,22 @@ def pseudo_gt_from_kspace(
 
     Args:
         y_gt: Complex k-space, ``(B, Coils, H, W)``.
-        smaps: Optional pre-estimated maps of ``y_gt``'s shape to **reuse** instead of
-            re-estimating, so a single-rep *degraded* acquisition shares the NEX-merged
-            reference's coil operator (sim->real transfer).
+        smaps: Optional pre-estimated maps to **reuse** instead of re-estimating, so a
+            single-rep *degraded* acquisition shares the NEX-merged reference's coil
+            operator (sim->real transfer). Either ``y_gt``'s shape or the cropped one.
+        recon_matrix: The header's ``reconSpace`` matrix ``(x, y)``. The maps are
+            estimated on the full grid, then every output is centre-cropped to it
+            (:func:`crop_to_recon_fov`); ``None`` keeps the encoded grid.
+
+    Raises:
+        RuntimeError: ESPIRiT failed. RSS maps are a different ground truth, so they
+            are never substituted.
 
     Returns:
         ``(coil_images, smaps, x_gt_mag, p99)``: complex image-domain coil images
         ``(B, Coils, H, W)`` (NOT k-space), the maps, the SENSE-adjoint magnitude
-        ``(B, 1, H, W)`` divided by ``p99``, and the raw ``p99`` scalar.
+        ``(B, 1, H, W)`` divided by ``p99``, and the raw ``p99`` scalar; ``H, W`` is
+        the cropped grid.
     """
     from spectramr.infrastructure.physics.coil_sensitivity import (
         coil_combine_sense,
@@ -221,14 +254,15 @@ def pseudo_gt_from_kspace(
         raise ValueError(f"y_gt must be complex (B, Coils, H, W); got {tuple(y_gt.shape)}")
     n_coils = y_gt.shape[1]
     logger.info("Pseudo-GT k-space: shape=%s, n_coils=%d", tuple(y_gt.shape), n_coils)
+    graded = (*y_gt.shape[:-2], *crop_to_recon_fov(y_gt, recon_matrix).shape[-2:])
 
     if smaps is not None:
         # Reuse caller-provided maps (the NEX-merged reference's ESPIRiT maps
         # applied to a single-rep degraded acquisition) — one shared coil operator.
-        if tuple(smaps.shape) != tuple(y_gt.shape):
+        if tuple(smaps.shape) not in (tuple(y_gt.shape), graded):
             raise ValueError(
                 f"provided smaps shape {tuple(smaps.shape)} does not match the "
-                f"reconstructed k-space {tuple(y_gt.shape)}"
+                f"reconstructed k-space {tuple(y_gt.shape)} or its recon-FOV crop {graded}"
             )
         smaps = smaps.to(device=y_gt.device, dtype=y_gt.dtype)
     elif n_coils > 1:
@@ -245,8 +279,7 @@ def pseudo_gt_from_kspace(
             acs_size = min(espirit_min_acs_size(n_coils, kernel_size=kernel_size), max_acs)
         try:
             # No global linalg-backend pin: the per-pixel batched-complex eigh
-            # in estimate_csm_espirit is made cuSOLVER-resilient by
-            # coil_sensitivity._robust_eigh (CPU-LAPACK fallback). Pinning a
+            # in estimate_csm_espirit runs in spectramr_io, not cuSOLVER. Pinning a
             # process-wide backend here was the original failing "fix".
             smaps = estimate_csm_espirit(
                 y_gt,
@@ -256,7 +289,7 @@ def pseudo_gt_from_kspace(
                 sigma_threshold=0.02,
                 eigen_threshold=0.95,
             )
-        except torch.cuda.OutOfMemoryError as exc:
+        except oom_exceptions() as exc:
             # Keep the ESTIMATOR, change the DEVICE. Switching to RSS here was
             # the real defect (#521): it is a *different ground truth*, so a
             # cohort where some volumes OOM'd and others did not carries two
@@ -273,13 +306,12 @@ def pseudo_gt_from_kspace(
             # fragmentation, not the cause, so retrying the same computation on
             # host RAM keeps the contract at no accuracy cost.
             #
-            # This mirrors coil_sensitivity._robust_eigh, which already does a
-            # logged device->host retry for the cuSOLVER workspace bug in this
-            # same code path. It is a documented fallback, not the silent CPU
+            # It is a documented, logged fallback, not the silent CPU
             # degradation non-negotiable 9b forbids.
             free_gib = total_gib = float("nan")
-            if torch.cuda.is_available():
-                free_b, total_b = torch.cuda.mem_get_info()
+            memory = memory_backend(y_gt.device)
+            if memory is not None:
+                free_b, total_b = memory.mem_get_info()
                 free_gib, total_gib = free_b / 2**30, total_b / 2**30
             logger.warning(
                 "ESPIRiT ran out of CUDA memory on a %s volume (%.2f of %.2f "
@@ -295,7 +327,7 @@ def pseudo_gt_from_kspace(
             # the host copy. Not a training loop — non-negotiable 9's
             # no-empty_cache rule is about the hot path, and this is one-off
             # OOM recovery, which is exactly what empty_cache is for.
-            torch.cuda.empty_cache()
+            backend_for(y_gt.device).empty_cache()
             smaps = estimate_csm_espirit(
                 y_gt.cpu(),
                 num_coils=n_coils,
@@ -304,29 +336,27 @@ def pseudo_gt_from_kspace(
                 sigma_threshold=0.02,
                 eigen_threshold=0.95,
             ).to(y_gt.device)
-        except Exception as exc:  # explicit, logged fallback to RSS
-            logger.error(
-                "ESPIRiT coil-map estimation FAILED (%s: %s) — pseudo-GT is "
-                "falling back to RSS coil maps, which contradicts the documented "
-                "ESPIRiT contract and yields a materially different x_gt. "
-                "Downstream sim2rank/BT comparisons used coil_estimation='rss', "
-                "NOT 'espirit'. A cohort that mixes the two has two ground "
-                "truths and its leaderboard is not interpretable (#521).",
-                type(exc).__name__,
-                exc,
-            )
-            from spectramr.infrastructure.physics.coil_sensitivity import estimate_csm_rss
-
-            smaps = estimate_csm_rss(y_gt, num_coils=n_coils)
+        except Exception as exc:
+            # RSS maps are a different ground truth: one volume on them gives the
+            # cohort two references and nothing downstream can tell them apart (#521).
+            raise RuntimeError(
+                f"ESPIRiT coil-map estimation failed on a {tuple(y_gt.shape)} pseudo-GT "
+                f"({type(exc).__name__}: {exc}); RSS maps are not substituted"
+            ) from exc
     else:
         smaps = torch.ones_like(y_gt)
 
-    coil_images = ifft2c(y_gt)  # (B, Coils, H, W)
+    # Image-domain crop, after the maps were estimated on the full grid.
+    coil_images = crop_to_recon_fov(ifft2c(y_gt), recon_matrix)  # (B, Coils, H, W)
+    if tuple(smaps.shape) != graded:
+        smaps = crop_to_recon_fov(smaps, recon_matrix)
+    if graded != tuple(y_gt.shape):
+        logger.info("Pseudo-GT cropped to the recon FOV: %s -> %s", tuple(y_gt.shape), graded)
     # (B, 1, H, W); a single coil is its own combination.
     x_gt_complex = coil_combine_sense(coil_images, smaps) if n_coils > 1 else coil_images
 
     x_gt_mag = x_gt_complex.abs().float()
-    p99 = torch.quantile(x_gt_mag.flatten(), 0.99).clamp(min=1e-8)
+    p99 = robust_quantile(x_gt_mag.flatten(), 0.99).clamp(min=1e-8)
     x_gt_mag = x_gt_mag / p99
 
     logger.info(
@@ -344,6 +374,9 @@ def pseudo_gt_from_kspace(
 
 
 __all__ = [
+    "NEX_REDUCTION",
+    "REFERENCE_FOV",
+    "crop_to_recon_fov",
     "nex_merge",
     "parse_acquisition_header",
     "pseudo_gt_from_kspace",

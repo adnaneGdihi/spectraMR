@@ -21,7 +21,6 @@ import numpy as np
 from matplotlib.patches import Rectangle
 from scipy import ndimage
 
-
 #: Percentiles of the target that set the display window.
 WINDOW_PCT: tuple[float, float] = (0.5, 99.5)
 ERROR_CMAP = "magma"

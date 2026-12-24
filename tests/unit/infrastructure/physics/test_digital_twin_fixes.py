@@ -21,9 +21,7 @@ from spectramr.infrastructure.physics.degradations import (  # noqa: E402
     degrade_susceptibility,
     degrade_t2star_blur,
 )
-from spectramr.infrastructure.physics.digital_twin_simulator import (  # noqa: E402
-    simulate_rigid_motion_kspace,
-)
+from spectramr.infrastructure.physics.digital_twin.motion import simulate_rigid_motion_kspace  # noqa: E402
 
 
 def _phantom(H: int = 32, W: int = 32, C: int = 1) -> torch.Tensor:

@@ -10,11 +10,14 @@ import logging
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 
+from spectramr.config.schemas.enums import LifecycleStage
+from spectramr.core.fp32_precision import autocast_off
 from spectramr.core.metrics.disentanglement import DisentanglementAccumulator
+from spectramr.core.volume_layout import fold_depth_into_batch
 from spectramr.data.batch_types import read_batch_field
 from spectramr.infrastructure.distributed.owned_modules import OWNED_CALL
 from spectramr.infrastructure.physics.fno_epg_pretrain import (
@@ -24,7 +27,7 @@ from spectramr.infrastructure.physics.fno_epg_pretrain import (
 )
 from spectramr.infrastructure.physics.multi_physics_bloch import MultiPhysicsBlochLayer
 from spectramr.infrastructure.training.step_io import accepts_step_io
-from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.base import PAST_WARMUP, BaseTrainingStrategy
 from spectramr.infrastructure.training.strategies.disentangled_bloch_inputs import (
     acquisition_params,
     check_flip_angle_is_read,
@@ -46,6 +49,8 @@ from spectramr.infrastructure.training.strategies.disentangled_metric_keys impor
 from spectramr.infrastructure.training.strategies.mixins.adversarial import (
     AdversarialMixin,
     _resolve_disc_updates,
+    attach_critic_window,
+    record_critic_diagnostics,
     set_critic_trainable,
 )
 from spectramr.infrastructure.training.strategies.mixins.reconstruction import (
@@ -53,6 +58,9 @@ from spectramr.infrastructure.training.strategies.mixins.reconstruction import (
 )
 from spectramr.infrastructure.training.strategies.mixins.utils import pick_present
 from spectramr.infrastructure.training.strategies.owned_param_groups import add_owned_param_group
+from spectramr.infrastructure.training.strategies.strategy_settings import strategy_block
+from spectramr.infrastructure.training.utils.metric_windows import CriticDiagnosticsWindow
+from spectramr.models.capabilities import StrategyCapabilities
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +98,24 @@ class DisentangledTrainingStrategy(
 ):
     """Training strategy for Disentangled MRI synthesis with content-style separation."""
 
+    capabilities = StrategyCapabilities(
+        paradigm="disentangled",
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
+    )
+
+    #: The ``training.<block>`` this strategy reads its Bloch and gradient knobs from.
+    settings_block: ClassVar[str] = "disentangled"
+
+    inference_family: ClassVar[str | None] = "disentangled"
+    #: Neither train_step nor validation_step runs _prepare_model_input: both feed the input as loaded.
+    prepares_model_input: ClassVar[bool] = False
+    #: The critic step takes its loss from ``UnifiedGANLossComputer``.
+    reads_critic_loss_knobs: ClassVar[bool] = True
+    #: The structural terms ``UnifiedDisentangledLossComputer`` stacks without a loss-list entry.
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset(
+        {"kl", "cut_patch_nce", "style_consistency", "bloch_regression", "recon_b", "recon_ba"}
+    )
+
     # parallel_compat: Every training step runs the generator through enc_c / enc_s /
     # decode_tissue, outside the wrapped forward, which the call declaration refuses under ddp.
     # Its log_vars and learnable flip angle are bare groups on opt_g.
@@ -107,7 +133,7 @@ class DisentangledTrainingStrategy(
 
     def _setup_strategy_specific_components(self) -> None:
         """Initialize strategy-specific components following SSOT pattern."""
-        self._verify_strategy_config(expected_modes=("disentangled", "reconstruction"))
+        self._verify_strategy_config()
 
         recon_settings = self.config.losses.reconstruction if self.config.losses else None
 
@@ -134,14 +160,11 @@ class DisentangledTrainingStrategy(
         self._last_visual_pred: torch.Tensor | None = None
         self._last_visual_target: torch.Tensor | None = None
 
-        model_kwargs = (
-            self.config.model.model_kwargs if hasattr(self.config.model, "model_kwargs") else {}
-        )
-        model_kwargs = model_kwargs or {}
-        learnable_flip = model_kwargs.get("learnable_flip_angle", False)
-        self._sequence_map = parse_sequence_map(model_kwargs.get("bloch_sequence_by_contrast"))
-        check_flip_angle_is_read(bool(learnable_flip), self._sequence_map)
-        self._protocol_map = parse_protocol_map(model_kwargs.get("bloch_protocol_by_contrast"))
+        block = strategy_block(self.config, "disentangled")
+        learnable_flip = block.learnable_flip_angle
+        self._sequence_map = parse_sequence_map(block.bloch_sequence_by_contrast)
+        check_flip_angle_is_read(learnable_flip, self._sequence_map)
+        self._protocol_map = parse_protocol_map(block.bloch_protocol_by_contrast)
         if self._protocol_map:
             check_protocol_matches_families(self._protocol_map, self._sequence_map)
         self._bloch_layer = MultiPhysicsBlochLayer(
@@ -158,13 +181,27 @@ class DisentangledTrainingStrategy(
         )
         from spectramr.models.losses.computers.unified_gan import UnifiedGANLossComputer
 
-        self.loss_computer = UnifiedDisentangledLossComputer(self.config, self.device)
+        self.loss_computer = UnifiedDisentangledLossComputer(
+            self.config, self.device, self.env.losses
+        )
         self.loss_computer = self.loss_computer.to(self.device)
 
         self.adv_loss_computer = None
         if getattr(self.env, "opt_d", None) is not None:
-            self.adv_loss_computer = UnifiedGANLossComputer(self.config, self.device)
+            self.adv_loss_computer = UnifiedGANLossComputer(
+                self.config, self.device, self.env.losses
+            )
             self.adv_loss_computer = self.adv_loss_computer.to(self.device)
+            gan_cfg = self.config.losses.gan if self.config.losses else None
+            # The same gate as the critic step in ``train_step`` and ``declared_metric_keys``.
+            if (
+                gan_cfg is not None
+                and gan_cfg.enable_adversarial
+                and getattr(self.env, "discriminator", None) is not None
+            ):
+                self._critic_window = attach_critic_window(
+                    self, self.adv_loss_computer.adversarial_loss_fn
+                )
 
         if getattr(self, "env", None) is not None and getattr(self.env, "opt_g", None) is not None:
             existing_params = {p for group in self.env.opt_g.param_groups for p in group["params"]}
@@ -194,19 +231,19 @@ class DisentangledTrainingStrategy(
                 )
 
         # [FIX] PCGrad: Gradient surgery for physics vs adversarial conflicts
-        self._enable_pcgrad = model_kwargs.get("enable_pcgrad", False)
+        self._enable_pcgrad = block.enable_pcgrad
         if self._enable_pcgrad:
             logger.info("PCGrad enabled: gradient surgery for physics/adversarial")
 
         # [FIX] Dipole kernel z-padding for 2.5D slabs
-        self._dipole_pad_z = int(model_kwargs.get("dipole_pad_z", 0))
+        self._dipole_pad_z = block.dipole_pad_z
         if self._dipole_pad_z > 0:
             logger.info("Dipole z-padding: %d slices per side", self._dipole_pad_z)
 
         # FNO EPG surrogate for FSE/FLAIR synthesis: a stored fit of the analytic EPG, loaded
         # frozen. A default-initialised one is a random function, and a failed load must not
         # fall back to another renderer unannounced (nothing here swallows it).
-        self._fno_epg = build_fno_epg_surrogate(model_kwargs, self.device)
+        self._fno_epg = build_fno_epg_surrogate(block, self.device)
         if self._fno_epg is not None and self._protocol_map:
             check_protocol_within_fit(self._protocol_map)
 
@@ -250,14 +287,10 @@ class DisentangledTrainingStrategy(
     def _resolve_prefixed_loss_weight(self, config_key: str, default: float = 0.0) -> float:
         """Resolve a raw ``lambda_``-prefixed weight from this strategy's config.
 
-        Renamed from ``_get_loss_weight`` (2026-07-01): the old name shadowed
-        ``BaseTrainingStrategy._get_loss_weight(loss_name, epoch=0, **kwargs)``
-        with an incompatible signature — any generic caller would have bound
-        ``epoch`` to ``default`` and silently received ``float(epoch)`` as a
-        loss weight, with the base seam's iteration warm-up masking lost. This
-        helper reads raw *config field names* (``lambda_kl``, ``lambda_bloch``,
-        …) from the ``reconstruction``/``latent`` sections; the inherited base
-        seam keeps its un-prefixed loss-name contract.
+        Reads raw *config field names* (``lambda_kl``, ``lambda_bloch``, …) from the
+        ``reconstruction``/``latent`` sections, with no warm-up gate. The inherited
+        ``BaseTrainingStrategy._get_loss_weight(loss_name, epoch=0, *, iteration)`` keeps its
+        un-prefixed loss-name contract and requires ``iteration``.
         """
         recon_settings = self.config.losses.reconstruction if self.config.losses else None
         if recon_settings and hasattr(recon_settings, config_key):
@@ -282,11 +315,6 @@ class DisentangledTrainingStrategy(
         self._global_step = int(kwargs.get("iteration", self._global_step))
 
         def gen_closure() -> torch.Tensor:
-            """gen_closure.
-
-            Returns:
-                torch.Tensor: Description.
-            """
             # Keep the critic's grads clean of the generator's adversarial term (see
             # ``set_critic_trainable``); the critic step re-enables them.
             set_critic_trainable(getattr(self.env, "discriminator", None), False)
@@ -294,38 +322,20 @@ class DisentangledTrainingStrategy(
             x_a_target, x_a_recon = x_a, results["x_a_recon"]
 
             if x_a_recon.shape != x_a_target.shape:
-                if x_a_recon.shape[2:] != x_a_target.shape[2:]:
-                    import torch.nn.functional as F
-
-                    x_a_target = F.interpolate(
-                        x_a_target,
-                        size=x_a_recon.shape[2:],
-                        mode="bilinear",
-                        align_corners=False,
-                    )
-                if x_a_recon.shape[1] != x_a_target.shape[1]:
-                    if x_a_target.shape[1] == 3 and x_a_recon.shape[1] == 1:
-                        x_a_target = x_a_target[:, 1:2, ...]
-                    else:
-                        x_a_target = x_a_target[:, : x_a_recon.shape[1], ...]
+                msg = (
+                    f"x_a_recon {tuple(x_a_recon.shape)} != its target {tuple(x_a_target.shape)}; "
+                    "the model output must match the declared data shape."
+                )
+                raise ValueError(msg)
 
             if x_b is not None and "x_ab" in results:
                 x_b_target, x_ab = x_b, results["x_ab"]
                 if x_ab.shape != x_b_target.shape:
-                    if x_ab.shape[2:] != x_b_target.shape[2:]:
-                        import torch.nn.functional as F
-
-                        x_b_target = F.interpolate(
-                            x_b_target,
-                            size=x_ab.shape[2:],
-                            mode="bilinear",
-                            align_corners=False,
-                        )
-                    if x_ab.shape[1] != x_b_target.shape[1]:
-                        if x_b_target.shape[1] == 3 and x_ab.shape[1] == 1:
-                            x_b_target = x_b_target[:, 1:2, ...]
-                        else:
-                            x_b_target = x_b_target[:, : x_ab.shape[1], ...]
+                    msg = (
+                        f"x_ab {tuple(x_ab.shape)} != its target {tuple(x_b_target.shape)}; "
+                        "the model output must match the declared data shape."
+                    )
+                    raise ValueError(msg)
                 results["x_b"] = x_b_target
 
             loss_output = self.loss_computer.compute(
@@ -425,11 +435,6 @@ class DisentangledTrainingStrategy(
             return total_gen_loss
 
         def disc_closure() -> torch.Tensor:
-            """disc_closure.
-
-            Returns:
-                torch.Tensor: Description.
-            """
             gan_cfg = (
                 self.config.losses.gan
                 if hasattr(self.config, "losses") and hasattr(self.config.losses, "gan")
@@ -454,6 +459,7 @@ class DisentangledTrainingStrategy(
             )
 
             d_total = d_loss_output.total
+            record_critic_diagnostics(self._critic_window, d_loss_output, self.env.discriminator)
             # Store detached TENSORS, not float() — no per-step GPU→CPU sync
             # inside the closure (converted once in get_last_metrics). NN#9.
             with torch.no_grad():
@@ -524,7 +530,7 @@ class DisentangledTrainingStrategy(
 
     def declared_metric_keys(self) -> frozenset[str]:
         """The stamped keys the CSV header cannot derive from the config (#1682)."""
-        losses = getattr(self.config, "losses", None)
+        losses = self.config.losses
         gan_cfg = getattr(losses, "gan", None)
         adversarial = bool(
             gan_cfg is not None
@@ -533,14 +539,19 @@ class DisentangledTrainingStrategy(
             and getattr(self.env, "discriminator", None) is not None
             and getattr(self.env, "opt_d", None) is not None
         )
-        gan_recon = adversarial and self.adv_loss_computer._get_loss_weight("reconstruction") > 0
+        gan_recon = (
+            adversarial
+            and self.adv_loss_computer._pixel_l1_slot == "reconstruction"
+            and self.adv_loss_computer._get_loss_weight("reconstruction", iteration=PAST_WARMUP) > 0
+        )
         loss_type = getattr(getattr(losses, "reconstruction", None), "loss_type", None) or "l1"
-        return declared_step_keys(
+        keys = declared_step_keys(
             loss_type,
             adversarial=adversarial,
             gan_recon=gan_recon,
             gradient_penalty=adversarial and bool(gan_cfg.enable_gradient_penalty),
         )
+        return frozenset(keys) | BaseTrainingStrategy.declared_metric_keys(self)
 
     def _validation_forward(self, input_batch: Any, batch_ctx: Any) -> torch.Tensor:
         """The visual sample: the render ``validation_step`` just graded for this batch.
@@ -578,7 +589,7 @@ class DisentangledTrainingStrategy(
         self, x_a: torch.Tensor, x_b: torch.Tensor | None, batch: Any
     ) -> dict[str, Any]:
         """Forward pass logic for disentanglement."""
-        model = self.inner_for_call(self.env.generator, "generator.enc_c")
+        model: Any = self.inner_for_call(self.env.generator, "generator.enc_c")
         results = {"x_a": x_a, "x_b": x_b if x_b is not None else x_a}
         class_idx_a = read_batch_field(batch, "contrast_idx")
 
@@ -615,7 +626,11 @@ class DisentangledTrainingStrategy(
             style_out_b = model.enc_s(x_b)
             results["s_b"] = model.reparameterize(*style_out_b) if model.use_vae else style_out_b
 
-            x_ab_raw = model.decode_tissue(results["c_a"], results["s_b"])
+            x_ab_raw = (
+                model.restyle_tissue(x_a_recon_raw, results["s_b"])
+                if isinstance(x_a_recon_raw, dict)
+                else model.decode_tissue(results["c_a"], results["s_b"])
+            )
             results["x_ab"] = (
                 self._synthesize_via_bloch(x_ab_raw, batch, "ab")
                 if isinstance(x_ab_raw, dict)
@@ -643,13 +658,16 @@ class DisentangledTrainingStrategy(
         """
         return {}
 
-    #: Declared TR/TE/TI per contrast (``model_kwargs.bloch_protocol_by_contrast``); empty
+    #: Declared TR/TE/TI per contrast (``training.disentangled.bloch_protocol_by_contrast``); empty
     #: leaves the echo-train render on its protocol-free defaults.
     _protocol_map: Mapping[str, Mapping[str, float]] = MappingProxyType({})
 
     #: Rows of the running validation pass for the disentanglement readings; ``None`` outside
     #: a pass opened by ``reset_validation_metrics``.
     _disentanglement: DisentanglementAccumulator | None = None
+
+    #: Window of the critic step's ``d_acc``/``gp_norm``; ``None`` without a critic step.
+    _critic_window: CriticDiagnosticsWindow | None = None
 
     def reset_validation_metrics(self) -> None:
         """Open a validation pass: also start the disentanglement accumulator."""
@@ -720,14 +738,6 @@ class DisentangledTrainingStrategy(
             )
 
             def _prepare(val, in_ch):
-                """_prepare.
-
-                Args:
-                    val (Any): Description.
-                    in_ch (Any): Description.
-                Returns:
-                    Any: Description.
-                """
                 if isinstance(val, dict):
                     val = pick_present(
                         val.get("data"),
@@ -755,26 +765,14 @@ class DisentangledTrainingStrategy(
 
             # Flatten 5D to 4D [B*D, C, H, W]
             def flatten(x):
-                """flatten.
-
-                Args:
-                    x (Any): Description.
-                Returns:
-                    Any: Description.
-                """
                 if x is None:
                     return None
-                if x.ndim == 5:
-                    # Input: [B, C, D, H, W]
-                    # Target: [B*D, C, H, W]
-                    b, c, d, h, w = x.shape
-                    # (B, C, D, H, W) -> (B, D, C, H, W) -> (B*D, C, H, W)
-                    return x.permute(0, 2, 1, 3, 4).reshape(b * d, c, h, w)
-                return x
+                return fold_depth_into_batch(x)[0][0]
 
             x_a_flat = flatten(x_a_raw)
             x_b_flat = flatten(x_b_raw)
             target_flat = x_b_flat
+            paired = target_batch is not None
             n_rows = x_a_flat.shape[0]
             cls_rows = read_batch_field(batch, "contrast_idx")
             if isinstance(cls_rows, torch.Tensor):
@@ -802,7 +800,16 @@ class DisentangledTrainingStrategy(
                     rows["acquisition"] = {k: v[lo:hi] for k, v in row_acq.items()}
                 return rows
 
-            def _decode(x_in: torch.Tensor, lo: int, hi: int) -> torch.Tensor:
+            def _adapt(x: torch.Tensor) -> torch.Tensor:
+                if x.shape[1] == 2 and in_ch == 1:
+                    return x[:, 0:1, ...]
+                if x.shape[1] == 1 and in_ch == 3:
+                    return x.repeat(1, 3, 1, 1)
+                return x
+
+            def _decode(
+                x_in: torch.Tensor, lo: int, hi: int, x_style: torch.Tensor | None = None
+            ) -> torch.Tensor:
                 c_a = model.enc_c(x_in)
                 style_out = model.enc_s(x_in)
                 s_a = model.reparameterize(*style_out) if model.use_vae else style_out
@@ -816,7 +823,13 @@ class DisentangledTrainingStrategy(
                         (lambda: _chunk_batch(lo, hi)) if self._sequence_map else None,
                         None if subject_rows is None else subject_rows[lo:hi],
                     )
-                raw = model.decode_tissue(c_a, model.condition_style(s_a, cls))
+                if x_style is not None:
+                    # The mapping training fits to x_b: decode(c_a, s_b), no class conditioning.
+                    out_b = model.enc_s(x_style)
+                    s_b = model.reparameterize(*out_b) if model.use_vae else out_b
+                    raw = model.decode_tissue(c_a, s_b)
+                else:
+                    raw = model.decode_tissue(c_a, model.condition_style(s_a, cls))
                 if isinstance(raw, dict):
                     return self._synthesize_via_bloch(raw, _chunk_batch(lo, hi), "a")
                 return raw
@@ -838,7 +851,9 @@ class DisentangledTrainingStrategy(
                         x_a_in = x_a_chunk.repeat(1, 3, 1, 1)
                     self._require_model_channels(x_a_in, in_ch)
 
-                    x_a_recon_chunk = _decode(x_a_in, i, end)
+                    x_a_recon_chunk = _decode(
+                        x_a_in, i, end, _adapt(target_chunk) if paired else None
+                    )
 
                     if i == 0:
                         self._last_visual_pred = x_a_recon_chunk.detach()
@@ -858,7 +873,7 @@ class DisentangledTrainingStrategy(
                         cur_target = target_chunk[:, 0:1, ...]
 
                     loss = F.l1_loss(x_a_recon_chunk, cur_target)
-                    total_recon_loss += loss.item() * (end - i)
+                    total_recon_loss += loss.detach() * (end - i)
                     chunks_count += end - i
 
                     # Map [-1, 1] → [0, 1] for metrics (data uses minmax [-1,1])
@@ -893,7 +908,9 @@ class DisentangledTrainingStrategy(
                     self._require_model_channels(x_a_in, in_ch)
 
                     # Validation runs in fp32 — Bloch synthesis FFT is unstable in fp16
-                    x_a_recon = _decode(x_a_in, i, i + 1)
+                    x_a_recon = _decode(
+                        x_a_in, i, i + 1, _adapt(x_b_slice) if paired else None
+                    )
 
                     # Guard against NaN from early unstable training
                     x_a_recon = torch.nan_to_num(x_a_recon, nan=0.0)
@@ -915,7 +932,7 @@ class DisentangledTrainingStrategy(
                         self._last_visual_target = cur_target.detach()
 
                     loss = F.l1_loss(x_a_recon, cur_target)
-                    total_recon_loss += loss.item()
+                    total_recon_loss += loss.detach()
                     chunks_count += 1
 
                     # Map [-1, 1] → [0, 1] for metrics (data uses minmax [-1,1])
@@ -953,7 +970,7 @@ class DisentangledTrainingStrategy(
             try:
                 import os
 
-                from torchvision.utils import save_image
+                from spectramr.data.plane.writers.service import WRITER
 
                 # Direct access, not `getattr(self.config, ...)`. `metrics` has
                 # a default_factory on the settings model, so a real config
@@ -989,15 +1006,15 @@ class DisentangledTrainingStrategy(
                     pred_vis = ((self._last_visual_pred[:4] + 1) / 2).clamp(0, 1)
                     target_vis = ((self._last_visual_target[:4] + 1) / 2).clamp(0, 1)
 
-                    save_image(
-                        pred_vis,
+                    WRITER.write_image_grid(
                         os.path.join(img_dir, f"recon_iter{step_num:06d}.png"),
+                        pred_vis,
                         nrow=4,
                         normalize=False,
                     )
-                    save_image(
-                        target_vis,
+                    WRITER.write_image_grid(
                         os.path.join(img_dir, f"target_iter{step_num:06d}.png"),
+                        target_vis,
                         nrow=4,
                         normalize=False,
                     )
@@ -1067,7 +1084,7 @@ class DisentangledTrainingStrategy(
         """Synthesize MRI from tissue parameters.
 
         Supports three synthesis pathways:
-        1. FNO EPG (if use_fno_epg=True and FNO initialized) for FSE/IR sequences
+        1. FNO EPG (if enable_fno_epg=True and FNO initialized) for FSE/IR sequences
         2. Analytical EPG (fallback for FSE/IR) with B1+ field modulation
         3. MultiPhysicsBlochLayer for GRE/SPGR/DWI sequences
 
@@ -1083,7 +1100,7 @@ class DisentangledTrainingStrategy(
         # kernel operations overflow in fp16 under AMP, producing NaN.
         # Gradients flow normally; per-sample normalization in _synthesize_via_bloch_fp32
         # bounds signal to [-1, 1] and damps gradients by 1/sig_max.
-        with torch.autocast(device_type="cuda", enabled=False):
+        with autocast_off():
             tissue_params_fp32 = {
                 k: v.float() if isinstance(v, torch.Tensor) else v for k, v in tissue_params.items()
             }
@@ -1183,7 +1200,7 @@ class DisentangledTrainingStrategy(
                 raise ValueError(
                     "bloch_protocol_by_contrast is declared, but these rows have no echo-train "
                     "render: they need spin-echo or inversion-recovery families and either "
-                    "use_fno_epg or a B1+ map among the tissue outputs"
+                    "enable_fno_epg or a B1+ map among the tissue outputs"
                 )
             # Built on the host and copied without blocking, as the sequence codes above are:
             # a tensor built on the device from a Python list syncs every training step.
@@ -1292,6 +1309,7 @@ class DisentangledTrainingStrategy(
 
             if signal.ndim == 4 and dephasing_factor.ndim == 5:
                 b, c, d, h, w = dephasing_factor.shape
+                # Depth-second: apply_3d_dipole_kernel works on [B, 1, D, H, W] (chi unsqueezed at dim 2).
                 dephasing_factor = dephasing_factor.permute(0, 2, 1, 3, 4).reshape(b * d, c, h, w)
 
             # A spin echo refocuses static dephasing: R2' decays only the gradient-echo rows.

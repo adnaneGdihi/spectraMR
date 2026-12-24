@@ -104,6 +104,11 @@ def test_soft_dc_does_not_amplify_energy():
 # ── Full generator: does an untrained block INJECT DC from a black input? ────
 
 
+#: Fully sampled support: the backbone reads the rung mask on every forward. The forwards
+#: below pass ``generator_dc=False``: the energy probed is the backbone's, not the DC layer's.
+_FULL_MASK = torch.ones(1, 1, *_shepp_kspace().shape[-2:])
+
+
 def _build_gen() -> KSpaceColdDiffusionGenerator:
     torch.manual_seed(0)
     return KSpaceColdDiffusionGenerator(
@@ -112,6 +117,7 @@ def _build_gen() -> KSpaceColdDiffusionGenerator:
         base_channels=8,
         num_layers=2,
         use_complex_conv=False,
+        condition_with_smaps=False,
         timesteps=28,
     ).eval()
 
@@ -124,8 +130,8 @@ def test_generator_energy_is_finite_and_bounded():
     gen = _build_gen()
     t = torch.zeros(1, dtype=torch.long)
     with torch.no_grad():
-        out_black = gen(_black_kspace(), timestep=t)
-        out_shepp = gen(_shepp_kspace(), timestep=t)
+        out_black = gen(_black_kspace(), timesteps=t, mask=_FULL_MASK, generator_dc=False)
+        out_shepp = gen(_shepp_kspace(), timesteps=t, mask=_FULL_MASK, generator_dc=False)
     out_black = out_black[0] if isinstance(out_black, tuple) else out_black
     out_shepp = out_shepp[0] if isinstance(out_shepp, tuple) else out_shepp
 
@@ -159,8 +165,8 @@ def test_untrained_generator_is_dc_dominated_but_input_sensitive():
     t = torch.zeros(1, dtype=torch.long)
     black_k, shepp_k = _black_kspace(), _shepp_kspace()
     with torch.no_grad():
-        out_black = gen(black_k, timestep=t)
-        out_shepp = gen(shepp_k, timestep=t)
+        out_black = gen(black_k, timesteps=t, mask=_FULL_MASK, generator_dc=False)
+        out_shepp = gen(shepp_k, timesteps=t, mask=_FULL_MASK, generator_dc=False)
     out_black = out_black[0] if isinstance(out_black, tuple) else out_black
     out_shepp = out_shepp[0] if isinstance(out_shepp, tuple) else out_shepp
 

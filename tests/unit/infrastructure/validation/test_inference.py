@@ -473,6 +473,28 @@ class TestExplicitKspaceImageAdapter:
         recs = recommend_explicit_kspace_image_adapter(cfg)
         assert any(r.code == "AUDIT-R006" for r in recs)
 
+    def test_r006_is_withheld_where_the_strategy_converts_the_target_itself(self, monkeypatch):
+        """Construction refuses the chain on such a strategy, so the audit must not ask for it."""
+        from spectramr.infrastructure.validation import inference
+
+        cfg = _make_config(
+            dataset_type="kspace",
+            losses_output_domain="image",
+            image_losses=("ssim",),
+        )
+        monkeypatch.setattr(inference, "_strategy_refuses_target_chain", lambda _c: True)
+        assert recommend_explicit_kspace_image_adapter(cfg) == []
+
+    def test_r006_is_withheld_where_the_loss_reads_the_raw_batch(self):
+        cfg = _make_config(
+            dataset_type="kspace",
+            losses_output_domain="image",
+            image_losses=("ssim",),
+            training_mode=None,
+            strategy_class="spectramr.infrastructure.training.strategies.field_fno_strategy.FieldFNOStrategy",
+        )
+        assert recommend_explicit_kspace_image_adapter(cfg) == []
+
 
 class TestStrategyParadigmConsistency:
     def test_r008_fires_on_mismatch(self):
@@ -514,6 +536,27 @@ class TestInverseAdapter:
         )
         cfg = _make_config(adapters=adapters)
         assert recommend_inverse_adapter(cfg) == []
+
+    def test_r001_does_not_ask_for_an_inverse_of_a_domain_bridge(self):
+        # The strategy bridges k-space back; a post_model iFFT seeded 17 dead declarations.
+        import spectramr.data.adapters  # noqa: F401
+        adapters = _NS(
+            pre_model=[_NS(name="fft_image_to_kspace", enabled=True)],
+            post_model=[], pre_loss_target=[], pre_metric=[],
+        )
+        cfg = _make_config(adapters=adapters)
+        assert recommend_inverse_adapter(cfg) == []
+
+
+    def test_r001_silent_when_the_target_is_sliced_like_the_input(self):
+        import spectramr.data.adapters  # noqa: F401
+        adapters = _NS(
+            pre_model=[_NS(name="slice_3d_to_2d", enabled=True)],
+            post_model=[],
+            pre_loss_target=[_NS(name="slice_3d_to_2d", enabled=True)],
+            pre_metric=[],
+        )
+        assert recommend_inverse_adapter(_make_config(adapters=adapters)) == []
 
 
 class TestAggregator:

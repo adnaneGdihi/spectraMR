@@ -26,9 +26,9 @@ from __future__ import annotations
 
 import pytest
 import torch
-import torchio as tio
 
-from spectramr.data.transforms.kspace_coil_transforms import CoilCombineTransform
+import spectramr.data.plane as tio
+from spectramr.data.plane.project.kspace_coil_transforms import CoilCombineTransform
 
 
 def _subject(tensor: torch.Tensor) -> tio.Subject:

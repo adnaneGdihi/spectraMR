@@ -66,8 +66,8 @@ _POPULATION_EXPR = {
         "out = sorted(TrainingStrategyFactory.STRATEGY_CLASS_PATHS)"
     ),
     "transforms": (
-        "import spectramr.data.transforms as t;"
-        "out = sorted(t.list_transforms())"
+        "from spectramr.data.chain.registry import list_transforms;"
+        "out = sorted(list_transforms())"
     ),
 }
 
@@ -88,8 +88,8 @@ _CURATION_SITE = {
         "-- a sub-package needs an explicit import."
     ),
     "transforms": (
-        "spectramr/data/transforms/__init__.py -- add a `noqa: F401` line to the "
-        "curation block, which states this contract in its own header."
+        "spectramr/data/plane/project/__init__.py -- add the import to the "
+        "import block, which is what the registry loads."
     ),
     "strategies": (
         "TrainingStrategyFactory.STRATEGY_CLASS_PATHS -- a hardcoded dict, no "

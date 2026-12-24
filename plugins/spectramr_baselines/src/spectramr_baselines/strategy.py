@@ -14,17 +14,35 @@ degrade in three different ways, and only their own code knows how.
 The dispatch is polymorphic. There is no branch on baseline name anywhere in this file:
 :meth:`BaselineAdapter.training_loss` is abstract, and each adapter answers for itself
 (non-negotiable 6).
+
+Validation scores the cohort's way (``_validation``) on masks from the adapter's
+``VALIDATION_MASK_SOURCE``: the cohort ladder of ``training.scoring_ladder``
+(``_scoring_ladder``), or the adapter's own mask table.
 """
 
 from __future__ import annotations
 
 import logging
-from pathlib import Path
+from collections.abc import Sequence
 from typing import Any, ClassVar
 
 import torch
 
+from spectramr.core.cascade_levels import resolve_cascade_levels
+from spectramr.infrastructure.physics.fft_ops import fft2c
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.models.baselines._base import ValidationMaskSource
+from spectramr.models.capabilities import StrategyCapabilities
+from spectramr_baselines._arm_checks import (
+    point_calibration_at_the_run,
+    reject_cohort_only_metrics,
+    reject_objective_mismatch,
+)
+from spectramr_baselines._batch_rows import row_contrasts, row_identities
+from spectramr_baselines._cohort_seam import cohort_only_metrics
+from spectramr_baselines._normalization import to_complex
+from spectramr_baselines._scoring_ladder import LADDER_KEY, ScoringLadder, build_scoring_ladder
+from spectramr_baselines._validation import validate
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +60,16 @@ class UpstreamProcessStrategy(BaseTrainingStrategy):
     #: answer here is "the strategy computes it", not "nothing checked".
     inline_losses: ClassVar[frozenset[str]] = frozenset({"l1", "l2"})
     folds_image_losses: ClassVar[bool] = False
+    #: Written by :meth:`validation_step` beside the registry computer's keys.
+    capabilities: ClassVar[StrategyCapabilities] = StrategyCapabilities(
+        emitted_metrics=frozenset({"val_hfen_vs_zf_mean", "val_hfen_vs_zf_mean_partial"})
+    )
+    #: Rung indices training masks are drawn from; set by setup for adapters that train on them.
+    _training_timesteps: torch.Tensor | None = None
+    inference_requires: ClassVar[str | None] = (
+        "It reconstructs with the vendored baseline's own reverse sampler from the "
+        "undersampled measurement and its mask; no inference strategy runs that sampler."
+    )
 
     def setup(self, *args: Any, **kwargs: Any) -> None:
         """Bind the environment, then check the arm agrees with the upstream method."""
@@ -49,6 +77,73 @@ class UpstreamProcessStrategy(BaseTrainingStrategy):
         adapter = self._adapter()
         self._reject_objective_mismatch(adapter)
         self._point_calibration_at_the_run(adapter)
+        self._bind_scoring_ladder()
+
+    def _bind_scoring_ladder(self) -> None:
+        """Resolve where each level's mask comes from, check the arm against it, stamp it.
+
+        ``cohort_ladder`` adapters need ``training.scoring_ladder``; ``own_ladder`` adapters
+        must not declare one, since they would not be scored on it.
+        """
+        adapter = self._adapter()
+        source = ValidationMaskSource(str(adapter.VALIDATION_MASK_SOURCE))
+        declared = self.config.training.scoring_ladder is not None
+        self._reject_cohort_only_metrics()
+        self._last_cascade_rows: list[dict[str, Any]] = []
+        self._ladder_lines_logged = False
+        self.validation_levels = resolve_cascade_levels(self.config.validation)
+        self.scoring_ladder: ScoringLadder | None = None
+        self._training_timesteps: torch.Tensor | None = None
+        self._training_support_checked = False
+        if source is ValidationMaskSource.OWN_LADDER:
+            if declared:
+                raise ValueError(
+                    f"{type(adapter).__name__} validates on its own mask ladder, so "
+                    f"{LADDER_KEY} would describe masks it is never scored on. Remove it."
+                )
+            self._log_info(
+                f"[upstream-process] {type(adapter).__name__} scored on its own mask ladder at "
+                f"levels {list(self.validation_levels)}"
+            )
+        else:
+            self.scoring_ladder = build_scoring_ladder(self.config, getattr(self, "device", None))
+            self._log_info(f"[upstream-process] scoring ladder: {self.scoring_ladder.record()}")
+        train_levels = tuple(adapter.training_accelerations())
+        if train_levels:
+            if self.scoring_ladder is None:
+                raise ValueError(
+                    f"{type(adapter).__name__} trains on cohort rung masks but declares "
+                    "VALIDATION_MASK_SOURCE=own_ladder; the two must agree."
+                )
+            if not self.scoring_ladder.process.enable_dynamic_mask:
+                raise ValueError(
+                    f"{type(adapter).__name__} trains on the cohort's training masks, which "
+                    f"{LADDER_KEY}.undersampling.enable_dynamic_mask: false makes the fixed "
+                    "validation cascade; the cohort draws them fresh per sample."
+                )
+            rungs = [self.scoring_ladder.rung(level) for level in train_levels]
+            self._training_timesteps = torch.tensor(
+                [int(r.timestep) for r in rungs], dtype=torch.long
+            )
+            self._log_info(
+                "[upstream-process] training masks: the cohort's dynamic per-sample draws at "
+                + ", ".join(
+                    f"R={lv} -> t={r.timestep}" for lv, r in zip(train_levels, rungs, strict=True)
+                )
+                + " (levels from the global CPU torch RNG; mask seeds keyed on mask seed, step,"
+                " rank and sample)"
+            )
+
+    def _reject_cohort_only_metrics(self) -> None:
+        reject_cohort_only_metrics(self.config, type(self).__name__)
+
+    def _log_info(self, message: str) -> None:
+        """The run log where the strategy has one, else this module's logger."""
+        service = getattr(self, "logging_service", None)
+        if service is not None:
+            service.log_info(message)
+        else:
+            logger.info(message)
 
     def _adapter(self) -> Any:
         """The generator, refused unless it can run an upstream process."""
@@ -64,54 +159,10 @@ class UpstreamProcessStrategy(BaseTrainingStrategy):
         return unwrapped
 
     def _reject_objective_mismatch(self, adapter: Any) -> None:
-        """An arm may not advertise an objective the upstream will not compute.
-
-        The arms keep a declarative ``losses:`` block -- ``LossBuilder.validate``
-        refuses an empty stack at the director's step 3/6 -- but nothing in it reaches
-        the objective here. Left unchecked that is an unread knob every arm believes it
-        set (non-negotiable 8). So the declaration is read and must AGREE: FDB minimises
-        MSE on x_0, CDiffMR and Shen minimise L1.
-        """
-        declared = self._declared_loss_names()
-        if not declared:
-            return
-        family = str(adapter.UPSTREAM_LOSS_FAMILY)
-        if declared != {family}:
-            raise ValueError(
-                f"{type(adapter).__name__} minimises {family!r} inside its upstream "
-                f"training step, but this arm declares {sorted(declared)}. The "
-                "declaration does not reach the objective on this strategy, so a "
-                f"disagreement is silent. Declare exactly [{family}] at weight 1.0, or "
-                "train this arm on a strategy that owns its loss."
-            )
-
-    def _declared_loss_names(self) -> set[str]:
-        """Enabled entries across the domain loss lists, by canonical name."""
-        losses = getattr(self.config, "losses", None)
-        if losses is None:
-            return set()
-        names: set[str] = set()
-        for list_name in ("image_losses", "kspace_losses", "complex_losses", "latent_losses"):
-            for entry in getattr(losses, list_name, None) or []:
-                if getattr(entry, "enabled", True) and getattr(entry, "name", None):
-                    names.add(str(entry.name))
-        return names
+        reject_objective_mismatch(self.config, adapter)
 
     def _point_calibration_at_the_run(self, adapter: Any) -> None:
-        """Give an upstream that writes calibration to disk somewhere to write it.
-
-        FDB's ``q_sample`` does ``np.save("w.npy")`` into the working directory on every
-        call and reads it back at construction, so two runs started from the same shell
-        would seed each other. Only adapters that declare the hook are touched.
-        """
-        if not hasattr(adapter, "set_calibration_dir"):
-            return
-        output_dir = getattr(getattr(self.config, "training", None), "output_dir", None)
-        if not output_dir:
-            return
-        target = Path(output_dir) / "upstream_calibration"
-        adapter.set_calibration_dir(target)
-        logger.info("[upstream-process] %s calibration -> %s", type(adapter).__name__, target)
+        point_calibration_at_the_run(self.config, adapter)
 
     def _compute_losses_impl(
         self,
@@ -142,8 +193,36 @@ class UpstreamProcessStrategy(BaseTrainingStrategy):
         del input_batch, epoch
         adapter = self._adapter()
         target_batch = self._ensure_image_domain_target(target_batch)
-        loss = adapter.training_loss(target_batch, kwargs.get("batch_data"))
+        batch_data = kwargs.get("batch_data")
+        if self._training_timesteps is None:
+            loss = adapter.training_loss(target_batch, batch_data)
+        else:
+            loss = adapter.training_loss(
+                target_batch, batch_data, mask=self._training_masks(target_batch, batch_data)
+            )
         return {"g_total_loss": loss}
+
+    def _training_masks(self, target_img: torch.Tensor, batch_data: Any) -> torch.Tensor:
+        """The cohort's dynamic training masks at a level drawn uniformly per sample.
+
+        Levels come from the global CPU torch RNG, which ``initialize_accelerator`` seeds and the
+        checkpoint restores on resume; mask seeds are keyed on (mask seed, step, rank, sample) by
+        the process (``process_forward._dynamic_seeds``). The support
+        is checked against the declaration on the first batch only.
+        """
+        ladder = self.scoring_ladder
+        kspace = fft2c(to_complex(target_img))
+        rows = kspace.shape[0]
+        check = ladder.support == "band" and not self._training_support_checked
+        self._training_support_checked = True
+        acquired = ladder.acquired(
+            kspace,
+            batch_data,
+            ids=row_identities(batch_data, rows, 0) if check else None,
+            contrasts=row_contrasts(batch_data, rows) if check else None,
+        )
+        pick = torch.randint(len(self._training_timesteps), (rows,))
+        return ladder.training_masks(kspace, acquired, self._training_timesteps[pick])
 
     def _run_reverse_process(
         self,
@@ -151,6 +230,10 @@ class UpstreamProcessStrategy(BaseTrainingStrategy):
         input_batch: torch.Tensor,
         target_batch: torch.Tensor,
         batch_data: Any = None,
+        *,
+        mask: torch.Tensor,
+        acceleration: float,
+        slice_keys: Sequence[str] | None = None,
     ) -> torch.Tensor:
         """Call the adapter's own reverse process; translate its refusal, never its silence.
 
@@ -162,7 +245,14 @@ class UpstreamProcessStrategy(BaseTrainingStrategy):
         reporting a number that grades nothing (non-negotiable 3).
         """
         try:
-            output = adapter.validation_sample(input_batch, target_batch, batch=batch_data)
+            output = adapter.validation_sample(
+                input_batch,
+                target_batch,
+                batch=batch_data,
+                mask=mask,
+                acceleration=acceleration,
+                slice_keys=slice_keys,
+            )
         except NotImplementedError as exc:
             raise RuntimeError(
                 f"{type(adapter).__name__} has no reverse-sampling process this strategy "
@@ -181,42 +271,32 @@ class UpstreamProcessStrategy(BaseTrainingStrategy):
         batch_data: Any = None,
         **kwargs: Any,
     ) -> dict[str, float]:
-        """Validate through the adapter's OWN reverse process -- never a bare ``forward()``.
+        """Validate on the cohort's rung masks through the adapter's OWN reverse process.
 
         Left undefined here, ``validation_step`` would resolve to
         ``MetricsMixin.validation_step`` -- one ``generator(input_batch)`` call with no
-        timestep, which every adapter here defaults to t=0: the fully-sampled identity
-        rung for CDiffMR/Shen, and outside FDB's trained timestep distribution entirely.
-        This drives :meth:`_run_reverse_process` instead and scores its output exactly
-        like the fallback would have, so the number changes meaning, not the metric
-        plumbing.
-
-        Both tensors are brought to image domain before the adapter sees them, so the
-        reconstruction is seeded from the image the upstream sampler expects and scored
-        against an image target. The scored pair is cached as the logged visuals.
+        timestep. Instead, for every cohort level the measurement is the input's
+        k-space under the cohort's rung mask, the adapter reconstructs it, and both the
+        reconstruction and the zero-filled measurement are scored against the target.
+        The keys are the cohort's: ``val_<m>_<R>x``, ``val_zf_<m>_<R>x``,
+        ``val_zf_delta_<m>_<R>x``, ``val_<m>_mean`` and ``val_hfen_vs_zf_mean``, and one
+        fingerprinted cascade row per level. A level that cannot be reconstructed raises.
+        The means are ``_mean_partial`` unless the levels are the default cascade. Each
+        row's reverse process is seeded on the slice's identity, not its batch position.
         """
-        del kwargs
-        adapter = self._adapter()
-        device = getattr(self, "device", target_batch.device)
+        batch_index = kwargs.get("batch_idx")
         self.env.generator.eval()
         try:
             with torch.no_grad():
-                input_batch = input_batch.to(device, non_blocking=True)
-                target_batch = target_batch.to(device, non_blocking=True)
-                input_batch = self._ensure_image_domain_target(input_batch)
-                target_batch = self._ensure_image_domain_target(target_batch)
-                output = self._run_reverse_process(adapter, input_batch, target_batch, batch_data)
-                if output.device != target_batch.device:
-                    output = output.to(target_batch.device)
-                val_config = getattr(getattr(self, "config", None), "validation", None)
-                views = self._metric_transform_views(output, target_batch, val_config)
-                # The image logger otherwise renders generator(input) -- one denoiser
-                # pass on k-space -- beside metrics computed on the sampled output.
-                self._last_visual_pred = views.pred.detach()
-                self._last_visual_target = views.target.detach()
-                return views.compute(self.validation_metrics_computer)
+                return validate(self, input_batch, target_batch, batch_data, batch_index)
         finally:
             self.env.generator.train()
 
 
-__all__ = ["UpstreamProcessStrategy"]
+__all__ = [
+    "ScoringLadder",
+    "UpstreamProcessStrategy",
+    "ValidationMaskSource",
+    "build_scoring_ladder",
+    "cohort_only_metrics",
+]

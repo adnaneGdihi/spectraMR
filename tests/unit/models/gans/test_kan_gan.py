@@ -6,7 +6,7 @@ absorb. It read like the real optional-dependency fallbacks elsewhere in the
 package (non-negotiable 18), which is what made it cost attention on every pass.
 
 Deleting it exposed the second half: ``**kwargs`` was accepted and dropped, so
-``ndf`` / ``n_layers`` / ``spectral_norm`` -- three real ``PatchGANDiscriminator``
+``ndf`` / ``num_layers`` / ``use_spectral_norm`` -- three real ``PatchGANDiscriminator``
 knobs -- were unreachable through this getter (non-negotiable 8). The forwarding
 tests below are red on the unfixed builder for that reason, not for the guard.
 """
@@ -47,8 +47,8 @@ def test_get_discriminator_forwards_every_patchgan_knob():
 
     Probing ``ndf=64`` would pass whether or not the argument was forwarded.
     """
-    d = kan_gan.get_discriminator(1, ndf=16, n_layers=2, spectral_norm=False)
-    assert (d.ndf, d.n_layers, d.spectral_norm) == (16, 2, False)
+    d = kan_gan.get_discriminator(1, ndf=16, num_layers=2, use_spectral_norm=False)
+    assert (d.ndf, d.num_layers, d.spectral_norm) == (16, 2, False)
 
 
 def test_unknown_kwarg_raises_rather_than_being_discarded():

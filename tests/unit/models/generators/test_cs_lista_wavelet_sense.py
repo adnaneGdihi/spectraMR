@@ -12,7 +12,7 @@ from spectramr.models.generators.cs_lista_wavelet_sense import CSLISTAWaveletSEN
 from spectramr.models.registry import get_model_capabilities
 from tests.unit.models.generators.test_cs_l1_wavelet_sense import _error, _problem
 
-_KNOBS = {"num_iterations": 4, "lambda_reg": 0.003, "wavelet": "haar", "levels": 3}
+_KNOBS = {"num_cascades": 4, "lambda_reg": 0.003, "wavelet": "haar", "levels": 3}
 
 
 def _model(**overrides) -> CSLISTAWaveletSENSE:
@@ -44,7 +44,7 @@ def test_band_index_marks_the_approximation_and_every_detail_band_once() -> None
     [
         ({"lambda_reg": 0.0}, "lambda_reg"),
         ({"lambda_reg": True}, "lambda_reg"),
-        ({"num_iterations": 0}, "num_iterations"),
+        ({"num_cascades": 0}, "num_cascades"),
         ({"wavelet": "sym9"}, "wavelet"),
         ({"levels": 0}, "levels"),
         ({"in_channels": 4}, "must be 2"),
@@ -57,7 +57,7 @@ def test_unknown_or_out_of_range_knob_raises(kwargs: dict, match: str) -> None:
 
 def test_a_missing_knob_raises_rather_than_defaulting() -> None:
     with pytest.raises(TypeError, match="levels"):
-        CSLISTAWaveletSENSE(num_iterations=2, lambda_reg=0.1, wavelet="haar")  # type: ignore[call-arg]
+        CSLISTAWaveletSENSE(num_cascades=2, lambda_reg=0.1, wavelet="haar")  # type: ignore[call-arg]
 
 
 def test_forward_raises_without_the_mask() -> None:

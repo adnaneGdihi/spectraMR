@@ -228,3 +228,11 @@ class TestAdoptWiring:
         assert record["client"] == "_RecordingCPUAdam"
         assert record["source"] == "torch.optim.adamw.AdamW"
         assert record["engine"] == "ZeROWrapper"
+
+
+def test_the_module_carries_no_hint_helper_with_a_dangling_import():
+    """`_describe_hint` imported `runtime._CPU_ADAM_HINT`, which no longer exists; it had
+    no callers, so it was deleted rather than left to raise ImportError when reached."""
+    import spectramr.infrastructure.distributed.deepspeed_backend.cpu_adam as cpu_adam
+
+    assert not hasattr(cpu_adam, "_describe_hint")

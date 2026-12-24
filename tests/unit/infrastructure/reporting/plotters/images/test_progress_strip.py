@@ -1,6 +1,6 @@
 import pandas as pd
 
-from spectramr.infrastructure.reporting.catalog.examples_payloads import make_png_run
+from spectramr.infrastructure.reporting.catalog.examples_payloads_runs import make_png_run
 from spectramr.infrastructure.reporting.plotters.images import progress_strip
 
 

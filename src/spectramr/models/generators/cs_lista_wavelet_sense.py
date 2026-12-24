@@ -83,7 +83,7 @@ class CSLISTAWaveletSENSE(nn.Module, IGenerator):
     Args:
         in_channels: must be 2 (one complex image, real/imag interleaved).
         out_channels: must be 2.
-        num_iterations: unrolled steps ``K``; every step has its own parameters.
+        num_cascades: unrolled steps ``K``; every step has its own parameters.
         lambda_reg: initial threshold, in the units of ``A^H y`` (the wavelet arm's lambda).
         wavelet: one of ``WAVELET_FILTERS``.
         levels: decomposition levels.
@@ -100,7 +100,7 @@ class CSLISTAWaveletSENSE(nn.Module, IGenerator):
         in_channels: int = 2,
         out_channels: int = 2,
         *,
-        num_iterations: int,
+        num_cascades: int,
         lambda_reg: float,
         wavelet: str,
         levels: int,
@@ -122,7 +122,7 @@ class CSLISTAWaveletSENSE(nn.Module, IGenerator):
                 f"cs_lista_wavelet_sense wavelet {wavelet!r} is unknown; choose one of "
                 f"{sorted(WAVELET_FILTERS)}."
             )
-        self.num_iterations = _positive_int("num_iterations", num_iterations)
+        self.num_iterations = _positive_int("num_cascades", num_cascades)
         self.lambda_reg = float(lambda_reg)
         self.transform = OrthogonalWavelet2D(wavelet, _positive_int("levels", levels))
         # theta = softplus(raw) > 0; raw is set so theta starts at lambda_reg.
@@ -144,7 +144,7 @@ class CSLISTAWaveletSENSE(nn.Module, IGenerator):
             "levels": self.transform.levels,
             "lambda_init": self.lambda_reg,
             "lambda_policy": "learned per iteration, level and orientation",
-            "num_iterations": self.num_iterations,
+            "num_cascades": self.num_iterations,
             "step_size": "rho_k / L, rho_k learned, L = max_r sum_c |S_c(r)|^2",
         }
 
@@ -178,12 +178,12 @@ class CSLISTAWaveletSENSE(nn.Module, IGenerator):
             if maps is not None and torch.is_complex(maps):
                 maps = maps.to(torch.complex64)
             operator = MulticoilEIOperator(maps, mask, where="at cs_lista_wavelet_sense.forward()")
-            inv_l = 1.0 / max(operator.lipschitz_bound(), 1e-12)
+            inv_l = 1.0 / operator.lipschitz_bound().clamp_min(1e-12)
             bands = self._bands(b.shape[-2], b.shape[-1], b.device)
             est = b
             for k in range(self.num_iterations):
                 step = torch.exp(self.log_step_scale[k]) * inv_l
-                z = est - step * (operator.adjoint(operator.forward(est)) - b)
+                z = est - step * (operator.normal(est) - b)
                 coeffs = complex_soft_threshold(
                     self.transform.forward(z),
                     self._threshold_map(k, step.expand(b.shape[0]), bands),

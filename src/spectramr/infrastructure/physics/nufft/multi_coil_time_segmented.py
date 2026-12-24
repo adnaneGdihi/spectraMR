@@ -1,3 +1,5 @@
+from typing import ClassVar
+
 import torch
 import torch.nn as nn
 
@@ -15,14 +17,10 @@ class MultiCoilTimeSegmentedNUFFT(nn.Module):
         Forward: s_c(t) = A(S_c * m)
         Adjoint: m^H = \sum_c S_c^* * A^H(s_c)
     """
+    IS_PHYSICS_MODULE: ClassVar[bool] = True
+
 
     def __init__(self, image_shape: tuple = (256, 256), num_time_segments: int = 6):
-        """__init__.
-
-        Args:
-            image_shape (tuple): Description.
-            num_time_segments (int): Description.
-        """
         super().__init__()
         self.nufft_op = TimeSegmentedNUFFT(
             image_shape=image_shape, num_time_segments=num_time_segments
@@ -50,25 +48,7 @@ class MultiCoilTimeSegmentedNUFFT(nn.Module):
             readout_times: [K] readout timings for B0
 
         Returns:
-            Simulated multi-coil k-space measurements s_c(t) [B, C, K] complex
-
-        forward method for MultiCoilTimeSegmentedNUFFT.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            image (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            coil_sensitivities (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            b0_map (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            trajectory (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            gnl_displacement (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            readout_times (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Simulated multi-coil k-space measurements s_c(t) [B, C, K] complex"""
         device = image.device
         B, C, H, W = coil_sensitivities.shape
         K = trajectory.shape[-1]

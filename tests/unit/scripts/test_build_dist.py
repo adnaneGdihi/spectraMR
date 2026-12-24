@@ -277,6 +277,49 @@ def test_main_fails_when_the_wheel_carries_a_file_the_source_tree_lacks(
     assert "only in wheel: stowaway.pth" in capsys.readouterr().out
 
 
+def _force_include_repo(tmp: Path, shipped: dict[str, bytes]) -> Path:
+    payload = {
+        "spectramr/__init__.py": b"x",
+        "spectramr/cli/app.py": b"x",
+        "spectramr/py.typed": b"",
+        **shipped,
+    }
+    dist = _fake_repo(tmp, payload=payload)
+    (tmp / "models" / "sub").mkdir(parents=True)
+    (tmp / "models" / "sub" / "LAWS.bend").write_text("x")
+    with (tmp / "pyproject.toml").open("a") as f:
+        f.write(
+            '\n[tool.hatch.build.targets.wheel.force-include]\n"models" = "spectramr/_models"\n'
+        )
+    return dist
+
+
+def test_main_accepts_a_declared_force_include(tmp_path: Path, no_twine, capsys) -> None:
+    dist = _force_include_repo(tmp_path, {"spectramr/_models/sub/LAWS.bend": b"x"})
+    assert bd.main(["--repo", str(tmp_path), "--check-only", str(dist)]) == 0
+
+
+def test_main_fails_when_a_force_included_file_is_dropped(tmp_path: Path, no_twine, capsys) -> None:
+    dist = _force_include_repo(tmp_path, {})
+    assert bd.main(["--repo", str(tmp_path), "--check-only", str(dist)]) == 1
+    assert "missing from wheel: _models/sub/LAWS.bend" in capsys.readouterr().out
+
+
+def test_main_fails_on_an_undeclared_file_beside_a_force_include(
+    tmp_path: Path, no_twine, capsys
+) -> None:
+    shipped = {"spectramr/_models/sub/LAWS.bend": b"x", "spectramr/_models/stowaway": b"x"}
+    dist = _force_include_repo(tmp_path, shipped)
+    assert bd.main(["--repo", str(tmp_path), "--check-only", str(dist)]) == 1
+    assert "only in wheel: _models/stowaway" in capsys.readouterr().out
+
+
+def test_an_empty_force_include_source_is_refused(tmp_path: Path) -> None:
+    table = {"wheel": {"force-include": {"gone": "spectramr/_gone"}}}
+    with pytest.raises(SystemExit, match="holds no file"):
+        bd.force_included_paths(tmp_path, {"tool": {"hatch": {"build": {"targets": table}}}})
+
+
 def test_main_fails_on_a_contaminated_payload(tmp_path: Path, no_twine, capsys) -> None:
     dist = _fake_repo(
         tmp_path,

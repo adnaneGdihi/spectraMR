@@ -72,7 +72,6 @@ def _to_complex_coils(x: torch.Tensor) -> torch.Tensor:
 
 @register_loss(
     name="coil_subspace_residual",
-    aliases=["coil_null_residual"],
     domain="complex_image",
 )
 class CoilSubspaceResidualLoss(nn.Module):
@@ -120,12 +119,12 @@ class CoilSubspaceResidualLoss(nn.Module):
         self.log_scaled = False
 
     def _coil_images(self, x: torch.Tensor) -> torch.Tensor:
-        complex_x = _to_complex_coils(x)
-        if self.input_domain == "image":
-            return complex_x
+        if self.input_domain == "image" or (not torch.is_complex(x) and x.shape[1] % 2):
+            return _to_complex_coils(x)  # the odd-channel case raises the coil-specific error
         from spectramr.models.losses.physics_losses import kspace_to_image
 
-        return kspace_to_image(complex_x, return_complex=True, log_scaled=self.log_scaled)
+        # The raw operand, so the image is shared with the other bridged terms.
+        return kspace_to_image(x, return_complex=True, log_scaled=self.log_scaled)
 
     def forward(
         self,

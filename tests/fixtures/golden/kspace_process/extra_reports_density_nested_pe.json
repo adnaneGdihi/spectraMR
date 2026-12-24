@@ -1,0 +1,161 @@
+{
+ "certification": {
+  "allocation": {
+   "argmax_level": 1,
+   "max_level_share": 0.5683218133454762,
+   "ok": false,
+   "per_level": [
+    {
+     "bins_removed": 512,
+     "energy_fraction": 0.4958862030933666,
+     "share": 0.5683218133454762,
+     "t": 1
+    },
+    {
+     "bins_removed": 160,
+     "energy_fraction": 0.16031908286866173,
+     "share": 0.18373738031313316,
+     "t": 2
+    },
+    {
+     "bins_removed": 96,
+     "energy_fraction": 0.09406168812980646,
+     "share": 0.10780156582457526,
+     "t": 3
+    },
+    {
+     "bins_removed": 64,
+     "energy_fraction": 0.05830136425816486,
+     "share": 0.06681762236784161,
+     "t": 4
+    },
+    {
+     "bins_removed": 32,
+     "energy_fraction": 0.033132081887415045,
+     "share": 0.03797178614913234,
+     "t": 5
+    },
+    {
+     "bins_removed": 0,
+     "energy_fraction": 0.0,
+     "share": 0.0,
+     "t": 6
+    },
+    {
+     "bins_removed": 32,
+     "energy_fraction": 0.030844309612543093,
+     "share": 0.0353498319998415,
+     "t": 7
+    }
+   ],
+   "threshold": 0.5
+  },
+  "inert_steps": [
+   6
+  ],
+  "leak_free": true,
+  "leaks": []
+ },
+ "defects": [],
+ "defects_acquired": [],
+ "defects_support": [],
+ "energy": [
+  {
+   "bins_removed": 512,
+   "energy_fraction": 0.4958862030933666,
+   "share": 0.5683218133454762,
+   "t": 1
+  },
+  {
+   "bins_removed": 160,
+   "energy_fraction": 0.16031908286866173,
+   "share": 0.18373738031313316,
+   "t": 2
+  },
+  {
+   "bins_removed": 96,
+   "energy_fraction": 0.09406168812980646,
+   "share": 0.10780156582457526,
+   "t": 3
+  },
+  {
+   "bins_removed": 64,
+   "energy_fraction": 0.05830136425816486,
+   "share": 0.06681762236784161,
+   "t": 4
+  },
+  {
+   "bins_removed": 32,
+   "energy_fraction": 0.033132081887415045,
+   "share": 0.03797178614913234,
+   "t": 5
+  },
+  {
+   "bins_removed": 0,
+   "energy_fraction": 0.0,
+   "share": 0.0,
+   "t": 6
+  },
+  {
+   "bins_removed": 32,
+   "energy_fraction": 0.030844309612543093,
+   "share": 0.0353498319998415,
+   "t": 7
+  }
+ ],
+ "floor": 0,
+ "inert": [
+  6
+ ],
+ "ladder": [
+  [
+   0.0,
+   1.0,
+   1.0,
+   1024.0
+  ],
+  [
+   1.0,
+   2.0,
+   2.0,
+   512.0
+  ],
+  [
+   2.0,
+   3.0,
+   2.909090909090909,
+   352.0
+  ],
+  [
+   3.0,
+   4.0,
+   4.0,
+   256.0
+  ],
+  [
+   4.0,
+   5.0,
+   5.333333333333333,
+   192.0
+  ],
+  [
+   5.0,
+   6.0,
+   6.4,
+   160.0
+  ],
+  [
+   6.0,
+   7.0,
+   6.4,
+   160.0
+  ],
+  [
+   7.0,
+   8.0,
+   8.0,
+   128.0
+  ]
+ ],
+ "leaks": []
+}

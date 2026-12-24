@@ -22,12 +22,14 @@ seg-consistency once the physics inversion is established).
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
+from spectramr.infrastructure.training.strategies.listed_loss_build import build_listed_losses
 from spectramr.infrastructure.training.strategies.loss_folding import scheduled_overrides
 from spectramr.infrastructure.training.strategies.reconstruction import (
     ReconstructionTrainingStrategy,
@@ -36,7 +38,6 @@ from spectramr.models.losses.bloch_synth_losses import (
     BlochSourceConsistencyLoss,
     DispersionPriorLoss,
 )
-from spectramr.models.losses.dice_anatomy_loss import SegmentationDiceLoss
 
 _SEGMENTER_BACKENDS = ("none", "label_dice")
 
@@ -66,9 +67,19 @@ class _IntensitySoftSegmenter(nn.Module):
 class BlochSynthesisStrategy(ReconstructionTrainingStrategy):
     """Relaxometry inversion + dispersion transport + SPGR resynthesis (idea 2.1)."""
 
+    reads_raw_batch_target = True
+
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities, paradigm="bloch_synth", workflows=None
+    )
+
+    routed_loss_kwargs: ClassVar[frozenset[str]] = frozenset({"segmentation_dice"})
+
     #: Loss ownership (mrixfields review 2026-09-03): folds the builder's other declared entries (calls the fold or the parent path).
     inline_losses: ClassVar[frozenset[str] | None] = frozenset({"l1", "segmentation_dice"})
     folds_image_losses: ClassVar[bool | None] = True
+
+    validation_restored_state: ClassVar[tuple[str, ...]] = ("last_dispersion_beta",)
 
     _SUPPORTED_CONDITION_SOURCES = ("field_strength", "contrast_id")
 
@@ -81,7 +92,7 @@ class BlochSynthesisStrategy(ReconstructionTrainingStrategy):
     #: registered losses, so they can never reach ``env.losses`` and need no skip.
 
     def _setup_strategy_specific_components(self) -> None:
-        self._verify_strategy_config(expected_modes=("bloch_synth", "reconstruction"))
+        self._verify_strategy_config()
         if getattr(self, "logging_service", None):
             self._log_config_features(self.logging_service)
         cfg = getattr(self.config.training, "bloch_synth", None)
@@ -111,11 +122,16 @@ class BlochSynthesisStrategy(ReconstructionTrainingStrategy):
             _IntensitySoftSegmenter().to(self.device) if backend == "label_dice" else None
         )
         # Registered loss modules ARE the runtime path (weight applied by the strategy).
+        if self._weight_table.get("l1") is None:
+            raise ValueError(
+                "bloch_synth: the paired fidelity term needs losses.image_losses to declare "
+                "{name: l1, weight: ...}; it is no longer hard-coded to 1.0."
+            )
         self._source_loss = BlochSourceConsistencyLoss(weight=1.0)
         self._dispersion_prior = DispersionPriorLoss(weight=1.0, lo=lo, hi=hi)
         # require_segmenter follows availability: if we have one, demand it (no silent
         # no-op); if the arm turned seg off (weight 0), it is never called.
-        self._seg_loss = SegmentationDiceLoss(require_segmenter=self._segmenter is not None)
+        self._seg_loss = self._build_seg_loss()
         self.last_dispersion_beta: torch.Tensor | None = None
 
         if getattr(self, "logging_service", None):
@@ -125,6 +141,14 @@ class BlochSynthesisStrategy(ReconstructionTrainingStrategy):
                 f"disp={self._dispersion_prior_weight},resid={self._residual_weight}) "
                 f"beta_bounds=[{lo},{hi}] segmenter={backend}"
             )
+
+    def _build_seg_loss(self) -> nn.Module:
+        return build_listed_losses(
+            self.config.losses,
+            ("segmentation_dice",),
+            self.device,
+            fixed={"segmentation_dice": {"require_segmenter": self._segmenter is not None}},
+        )["segmentation_dice"]
 
     def _scheduled(self) -> dict[str, float]:
         return scheduled_overrides(self)
@@ -172,12 +196,16 @@ class BlochSynthesisStrategy(ReconstructionTrainingStrategy):
         sched = self._scheduled()
         w_src = sched.get("bloch_source_consistency", self._source_consistency_weight)
         w_disp = sched.get("dispersion_prior", self._dispersion_prior_weight)
-        w_seg = sched.get(
-            "seg_consistency",
-            sched.get("segmentation_dice", self._seg_consistency_weight),
-        )
+        # losses.segmentation_dice and training.bloch_synth must agree when both declare it.
+        if self._weight_table.get("segmentation_dice") is not None:
+            w_seg = self._live_or_static_weight("segmentation_dice", self._seg_consistency_weight)
+        else:
+            w_seg = sched.get(
+                "seg_consistency",
+                sched.get("segmentation_dice", self._seg_consistency_weight),
+            )
 
-        total = loss_paired + w_src * loss_src + w_disp * loss_disp
+        total = self._live_loss_weight("l1") * loss_paired + w_src * loss_src + w_disp * loss_disp
         out: dict[str, torch.Tensor] = {
             "loss_total": total,
             "loss_paired": loss_paired.detach(),

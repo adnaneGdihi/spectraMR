@@ -7,6 +7,10 @@ from typing import Any
 
 import torch
 
+from spectramr.core.metrics.outcome import NotApplicableSample
+from spectramr.core.timestep_kwarg import callable_cache_key
+from spectramr.core.timestep_kwarg import timestep_kwarg_for as timestep_kwarg_for
+
 # [PERF B1] Module-level cache for signature introspection.
 # Keyed on the *underlying function* (not ``id(bound_method)``): bound methods
 # are freshly created on every ``getattr(obj, "forward")`` and, once GC'd, their
@@ -15,6 +19,22 @@ import torch
 # function object both de-duplicates across instances of the same class and
 # keeps the key alive, so reuse cannot happen.
 _CALLABLE_KWARG_CACHE: dict[tuple[Any, str], bool] = {}
+
+
+def interleave_complex_channels(x: Any) -> Any:
+    """Real-stack a complex ``[B,C,H,W]`` tensor to ``[B,2C,H,W]`` as ``[R0,I0,R1,I1,...]``.
+
+    The one owner of the complex->real guard: ``train_step`` and the default
+    validation step both apply it after ``pre_model`` / ``pre_loss_target``.
+    Non-complex input passes through unchanged.
+    """
+    if not isinstance(x, torch.Tensor) or not torch.is_complex(x):
+        return x
+    b, c, *spatial = x.shape  # [B,C,H,W] or the 5-D [B,C,H,W,T] of a repetition stack
+    out = torch.empty(b, c * 2, *spatial, dtype=torch.float32, device=x.device)
+    out[:, 0::2] = x.real
+    out[:, 1::2] = x.imag
+    return out
 
 
 def pick_present(*candidates: Any) -> Any:
@@ -44,6 +64,9 @@ def reduce_on_device(key: str, value: Any) -> torch.Tensor | float:
         if torch.is_complex(v):
             v = v.real
         return v.mean() if v.numel() != 1 else v.reshape(())
+    if isinstance(value, NotApplicableSample):
+        # float() would return a plain NaN and drop the declared reason the pass aggregation reads.
+        return value
     if isinstance(value, (float, int)):
         return float(value)
     if isinstance(value, complex):
@@ -77,11 +100,6 @@ def masked_measurement(input_batch: Any, mask: Any) -> Any:
     return input_batch * mask
 
 
-def _cache_key(callable_obj: Any) -> Any:
-    """Stable, GC-safe cache key for a callable (its underlying function)."""
-    return getattr(callable_obj, "__func__", callable_obj)
-
-
 def _callable_accepts_kwarg(callable_obj: Any, argument: str) -> bool:
     """Return True if the callable exposes a keyword argument.
 
@@ -90,7 +108,7 @@ def _callable_accepts_kwarg(callable_obj: Any, argument: str) -> bool:
 
     Results are cached in the module-level ``_CALLABLE_KWARG_CACHE`` dict.
     """
-    cache_key = (_cache_key(callable_obj), argument)
+    cache_key = (callable_cache_key(callable_obj), argument)
     cached = _CALLABLE_KWARG_CACHE.get(cache_key)
     if cached is not None:
         return cached
@@ -120,50 +138,6 @@ def _names_parameter(callable_obj: Any, argument: str) -> bool:
         return argument in inspect.signature(callable_obj).parameters
     except (TypeError, ValueError):  # pragma: no cover - best effort only
         return False
-
-
-#: Names a forward may give its diffusion-time parameter, in binding order (#2086).
-_TIMESTEP_PARAMETER_NAMES: tuple[str, ...] = ("timesteps", "time", "t")
-_TIMESTEP_KWARG_CACHE: dict[Any, str | None] = {}
-
-
-def timestep_kwarg_for(callable_obj: Any) -> str | None:
-    """The keyword that delivers the diffusion timestep to ``callable_obj``, or ``None``.
-
-    ``_callable_accepts_kwarg`` answers "will this call raise?", so a ``**kwargs``
-    catch-all says yes to every name. Used as "will this be consumed?", it sent
-    ``timesteps=`` into the ``**kwargs`` of ``forward(x, t=None, **kwargs)``, where it
-    was dropped and ``t`` ran at its default (#2086). This binds to a NAMED parameter
-    first; ``**kwargs`` stands in only when the signature names no time parameter.
-
-    Raises:
-        TypeError: when the only time-like parameter is ``sigma``: an integer step is
-            not a noise level, and dropping it into ``**kwargs`` trains unconditioned.
-    """
-    cache_key = _cache_key(callable_obj)
-    if cache_key in _TIMESTEP_KWARG_CACHE:
-        return _TIMESTEP_KWARG_CACHE[cache_key]
-    try:
-        parameters = inspect.signature(callable_obj).parameters
-    except (TypeError, ValueError):  # pragma: no cover - best effort only
-        return None
-    named = {
-        name
-        for name, p in parameters.items()
-        if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-    }
-    result = next((name for name in _TIMESTEP_PARAMETER_NAMES if name in named), None)
-    if result is None and "sigma" in named:
-        raise TypeError(
-            f"{getattr(callable_obj, '__qualname__', callable_obj)!r} takes its time "
-            "argument as `sigma`, a noise level; this strategy passes an integer "
-            "diffusion step. Name the parameter `timesteps`, or train it on a strategy "
-            "that feeds sigma."
-        )
-    if result is None and any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
-        result = "timesteps"
-    _TIMESTEP_KWARG_CACHE[cache_key] = result
-    return result
 
 
 def _get_config_value(config: Any, key: str, default: Any = None) -> Any:

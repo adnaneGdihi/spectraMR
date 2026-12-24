@@ -97,3 +97,72 @@ def test_validation_emits_the_val_psnr_the_pma_arms_select_on() -> None:
     out = st.validation_step({"input": target, "target": target}, batch_idx=0)
     assert "val_psnr" in out
     assert float(out["val_psnr"]) > 20.0
+
+
+def test_validation_hands_the_loss_the_chained_target() -> None:
+    """The twin's anatomy is the chained target in training, so validation chains it too."""
+    import contextlib
+
+    st = object.__new__(ConcretePMAVarNetStrategy)
+    st.config = SimpleNamespace(
+        validation=SimpleNamespace(
+            scoring=SimpleNamespace(compute=["psnr"], primary="psnr", transform=None)
+        ),
+        metrics=None,
+    )
+    st.env = SimpleNamespace(generator=None)
+    st.device = torch.device("cpu")
+    st.adapter_chains = {"pre_loss_target": [lambda x: x + 1.0]}
+    raw = torch.rand(2, 1, 16, 16)
+    seen = []
+
+    def _losses(input_batch, target_batch, epoch):
+        seen.append(target_batch)
+        st._last_prediction = target_batch.to(torch.complex64)
+        st._last_target = target_batch.to(torch.complex64)
+        return {"g_total_loss": torch.tensor(0.1)}
+
+    st._compute_losses_impl = _losses
+    st._unpack_batch = lambda b: (b["input"], b["target"])
+    st.snapshot_source = lambda phase: contextlib.nullcontext()
+    st._capture_model_output = lambda **_: contextlib.nullcontext()
+
+    st.validation_step({"input": raw, "target": raw}, batch_idx=0)
+    torch.testing.assert_close(seen[0], raw + 1.0)
+
+
+def test_validation_twin_draws_repeat_across_passes_and_leave_the_training_stream_alone() -> None:
+    """The twin's mask/SNR/motion come from the global RNG; validation pins them to the batch index."""
+    import contextlib
+
+    st = object.__new__(ConcretePMAVarNetStrategy)
+    st.config = SimpleNamespace(
+        validation=SimpleNamespace(
+            scoring=SimpleNamespace(compute=["psnr"], primary="psnr", transform=None)
+        ),
+        metrics=None,
+    )
+    st.env = SimpleNamespace(generator=None)
+    st.device = torch.device("cpu")
+    target = torch.rand(2, 1, 8, 8) + 0.5
+
+    def _losses(input_batch, target_batch, epoch):
+        noisy = (target_batch + torch.randn_like(target_batch)).to(torch.complex64)  # the twin's draw
+        st._last_prediction, st._last_target = noisy, target_batch.to(torch.complex64)
+        return {"g_total_loss": torch.tensor(0.1)}
+
+    st._compute_losses_impl = _losses
+    st._unpack_batch = lambda b: (b["input"], b["target"])
+    st.snapshot_source = lambda phase: contextlib.nullcontext()
+    st._capture_model_output = lambda **_: contextlib.nullcontext()
+    batch = {"input": target, "target": target}
+
+    torch.manual_seed(123)
+    first = float(st.validation_step(batch, batch_idx=3)["val_psnr"])
+    after_first = torch.rand(1)
+    torch.manual_seed(999)
+    second = float(st.validation_step(batch, batch_idx=3)["val_psnr"])
+    assert first == second
+    torch.manual_seed(123)
+    st.validation_step(batch, batch_idx=3)
+    assert torch.equal(torch.rand(1), after_first)  # the caller's stream resumes where it was

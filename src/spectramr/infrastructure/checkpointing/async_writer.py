@@ -23,7 +23,10 @@ from typing import Any
 import numpy as np
 import torch
 
+from spectramr.core import cpu_meter
+from spectramr.core.device_backend import accelerator_backends
 from spectramr.infrastructure.checkpointing import codecs
+from spectramr.infrastructure.checkpointing.staging import StagingPool, StagingSlot
 
 logger = logging.getLogger(__name__)
 
@@ -46,23 +49,34 @@ class SoftFailure:
     step: int = -1
 
 
+_TensorCopy = Callable[[torch.Tensor, set[str]], torch.Tensor]
+
+
+def _copy_inline(tensor: torch.Tensor, devices: set[str]) -> torch.Tensor:
+    devices.add(tensor.device.type)
+    return tensor.detach().to("cpu", copy=True)
+
+
 def _copy(obj: Any, devices: set[str]) -> Any:
+    return _copy_with(obj, devices, _copy_inline)
+
+
+def _copy_with(obj: Any, devices: set[str], copy_tensor: _TensorCopy) -> Any:
     if isinstance(obj, torch.Tensor):
-        devices.add(obj.device.type)
-        return obj.detach().to("cpu", copy=True)
+        return copy_tensor(obj, devices)
     if isinstance(obj, np.ndarray):
         return obj.copy()
     if type(obj) in (dict, OrderedDict):
-        out = type(obj)((k, _copy(v, devices)) for k, v in obj.items())
+        out = type(obj)((k, _copy_with(v, devices, copy_tensor)) for k, v in obj.items())
         metadata = getattr(obj, "_metadata", None)
         if metadata is not None:
             # torch's state_dict versioning; the synchronous file carries it.
             out._metadata = metadata
         return out
     if type(obj) in (list, tuple):
-        return type(obj)(_copy(v, devices) for v in obj)
+        return type(obj)(_copy_with(v, devices, copy_tensor) for v in obj)
     if isinstance(obj, tuple) and hasattr(obj, "_fields"):
-        return type(obj)(*(_copy(v, devices) for v in obj))
+        return type(obj)(*(_copy_with(v, devices, copy_tensor) for v in obj))
     if isinstance(obj, Mapping | list | tuple | set | frozenset) and _holds_live_state(obj):
         # An unrecognised container would be written while training mutates its tensors.
         raise TypeError(
@@ -90,8 +104,9 @@ def snapshot_to_cpu(state: dict[str, Any]) -> dict[str, Any]:
     """
     devices: set[str] = set()
     copy = _copy(state, devices)
-    if "cuda" in devices:
-        torch.cuda.synchronize()
+    for backend in accelerator_backends():
+        if backend.device_type in devices:
+            backend.synchronize()
     return copy
 
 
@@ -102,7 +117,8 @@ class CheckpointWriter:
     writer that costs nothing.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, staging: StagingPool | None = None) -> None:
+        self._staging = staging if staging is not None else StagingPool()
         self._executor: ThreadPoolExecutor | None = None
         self._pending: Future[None] | None = None
         self._fatal: tuple[Path, BaseException] | None = None
@@ -115,15 +131,34 @@ class CheckpointWriter:
         """Waits for the previous write (re-raising its error), then queues this one."""
         self.drain()
         self._closed = False
-        snapshot = snapshot_to_cpu(state)
+        snapshot, slot = self._stage(state)
         if self._executor is None:
             self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ckpt-writer")
-        self._pending = self._executor.submit(self._write, Path(path), snapshot, then, fatal)
+        self._pending = self._executor.submit(self._write, Path(path), snapshot, then, fatal, slot)
+
+    def _stage(self, state: dict) -> tuple[dict, StagingSlot]:
+        """Queue the device-to-host copies on the current stream; the writer thread waits."""
+        pool, slot, devices = self._staging, self._staging.acquire(), set()
+
+        def copy_tensor(tensor: torch.Tensor, seen: set[str]) -> torch.Tensor:
+            return slot.stage(tensor) if pool.stages(tensor) else _copy_inline(tensor, seen)
+
+        try:
+            snapshot = _copy_with(state, devices, copy_tensor)
+            slot.seal()
+        except BaseException:
+            slot.abort()
+            raise
+        for backend in accelerator_backends():
+            if backend.device_type in devices:
+                backend.synchronize()
+        return snapshot, slot
 
     def drain(self) -> None:
         """Block until idle; re-raise a failed write as RuntimeError (#1972)."""
         if self._pending is not None:
-            self._pending.result()
+            with cpu_meter.waiting("checkpoint_writer"):
+                self._pending.result()
             self._pending = None
         if self._fatal is not None:
             path, cause = self._fatal
@@ -152,9 +187,17 @@ class CheckpointWriter:
                 self._executor.shutdown(wait=True)
                 self._executor = None
 
-    def _write(self, path: Path, state: dict, then: Callable[[], None] | None, fatal: bool) -> None:
+    def _write(
+        self,
+        path: Path,
+        state: dict,
+        then: Callable[[], None] | None,
+        fatal: bool,
+        slot: StagingSlot,
+    ) -> None:
         try:
             reason = state["meta"]["reason"]
+            slot.wait()
             codecs.write(path, state)
             logger.info("Checkpoint saved: %s (%s)", path, reason)
             if then is not None:
@@ -169,6 +212,8 @@ class CheckpointWriter:
                 self.soft_failures.append(
                     SoftFailure(info.get("role", "step"), path, message, info.get("step", -1))
                 )
+        finally:
+            slot.release()
 
 
 __all__ = ["CheckpointWriteError", "CheckpointWriter", "SoftFailure", "snapshot_to_cpu"]

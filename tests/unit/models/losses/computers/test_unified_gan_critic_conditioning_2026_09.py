@@ -51,6 +51,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 import torch.nn as nn  # noqa: E402
+from tests.fixtures.run_losses import director_losses  # noqa: E402
 
 
 class _RecordingCritic(nn.Module):
@@ -87,32 +88,7 @@ def gan_computer():
     from spectramr.pipelines.fit import _resolve_fit_config
 
     config = _resolve_fit_config(None, paradigm="gan", epochs=1, max_iterations=2)
-    return UnifiedGANLossComputer(config, torch.device("cpu")), config
-
-
-class _ScoresNothing(nn.Module):
-    """An ``adversarial_loss_fn`` that opens the branch and delegates nothing.
-
-    An ``nn.Module`` because the computer registers ``adversarial_loss_fn`` as a
-    submodule and ``nn.Module.__setattr__`` refuses anything else.
-
-    ``compute``'s adversarial branch does two things: it calls the critic on
-    both sides (the seam under test), then hands the outputs to
-    ``adversarial_loss_fn``. Substituting an object with neither
-    ``compute_generator_loss`` nor ``compute_discriminator_loss`` keeps the
-    first and skips the second, so these tests fail only for the reason they
-    name.
-
-    That substitution is load-bearing, not cosmetic: with the real
-    ``CompositeGANLoss`` this branch raises ``ConfigurationError: Loss
-    'g_adv_loss' is active but its weight is declared nowhere``, because
-    ``compute`` folds the library's pre-weighted dict straight into
-    ``components`` instead of routing it through ``_absorb_preweighted`` the way
-    ``compute_generator_loss`` (unified_gan.py:412) and
-    ``compute_discriminator_loss`` (:565) both do. That is a separate defect
-    from the one under test here and is reported separately; pinning it from
-    this file would make these tests assert two unrelated things at once.
-    """
+    return UnifiedGANLossComputer(config, torch.device("cpu"), losses=director_losses(config)), config
 
 
 def _pair(size: int = 64):
@@ -196,18 +172,12 @@ def test_compute_generator_loss_names_critic_cond_explicitly():
 # --------------------------------------------------------------------------
 
 
-def test_compute_forwards_critic_cond_to_both_on_the_fly_calls(gan_computer):
-    """REGRESSION. ``compute`` scores BOTH sides itself when no outputs are supplied.
-
-    Both calls are asserted: conditioning one side and not the other would let
-    the critic separate real from fake by reading the label rather than the
-    image, which is worse than conditioning neither.
-    """
+def test_compute_forwards_critic_cond_to_the_critic(gan_computer):
+    """REGRESSION. ``compute`` delegates to ``compute_generator_loss``; every critic
+    call it makes carries the conditioning."""
     computer, config = gan_computer
     critic = _RecordingCritic()
     x, y = _pair()
-
-    computer.adversarial_loss_fn = _ScoresNothing()
 
     computer.compute(
         pred=x,
@@ -218,9 +188,7 @@ def test_compute_forwards_critic_cond_to_both_on_the_fly_calls(gan_computer):
         critic_cond=COND,
     )
 
-    assert len(critic.calls) >= 2, (
-        f"expected the fake and real calls; saw {len(critic.calls)} -- test is vacuous"
-    )
+    assert critic.calls, "the critic was never called -- test is vacuous"
     assert all(_same(c, COND) for c in critic.calls), (
         f"critic received {critic.calls} -- conditioning was dropped"
     )
@@ -232,8 +200,6 @@ def test_compute_without_cond_is_unchanged(gan_computer):
     critic = _RecordingCritic()
     x, y = _pair()
 
-    computer.adversarial_loss_fn = _ScoresNothing()
-
     computer.compute(
         pred=x,
         target=y,
@@ -242,7 +208,7 @@ def test_compute_without_cond_is_unchanged(gan_computer):
         discriminator=critic,
     )
 
-    assert len(critic.calls) >= 2, "the adversarial branch never ran -- the test is vacuous"
+    assert critic.calls, "the adversarial branch never ran -- the test is vacuous"
     assert all(c == {} for c in critic.calls), (
         f"an unconditioned call must stay byte-identical, got {critic.calls}"
     )
@@ -253,43 +219,34 @@ def test_compute_without_cond_is_unchanged(gan_computer):
 # --------------------------------------------------------------------------
 
 
-def test_compute_forwards_critic_cond_to_r1(gan_computer, monkeypatch):
-    """REGRESSION, and the leg most likely to stay dark.
+def test_the_discriminator_step_forwards_critic_cond_to_r1(gan_computer, monkeypatch):
+    """R1 differentiates through the critic call, so it must score under the step's conditioning.
 
-    R1 differentiates THROUGH the critic call, so an unconditioned call here
-    regularizes a gradient the critic never takes -- a wrong penalty rather than
-    a missing one. The branch is gated on ``_should_apply_r1``, which is False
-    for most (epoch, iteration) pairs, so it is forced open here rather than
-    hoped for; ``assert critic.calls`` below is what proves the forcing worked.
+    The branch is gated on ``_should_apply_r1``, so it is forced open, and the adversarial
+    branch is silenced so the one recorded call is R1's. The generator-side ``compute`` owes
+    no R1 call at all.
     """
     from spectramr.models.losses.gan_loss_library import R1RegularizationLoss
 
     computer, config = gan_computer
     critic = _RecordingCritic()
     x, y = _pair()
+    iteration = config.losses.reconstruction.warmup_iterations + 1
 
-    computer.r1_regularizer = R1RegularizationLoss(weight=10.0)
+    computer.r1_regularizer = R1RegularizationLoss(weight=1.0)
     monkeypatch.setattr(computer, "_should_apply_r1", lambda *a, **k: True)
-    # Silence the adversarial branch so every recorded call is R1's -- otherwise
-    # section 2's two calls would satisfy the assertion below on their own and
-    # the R1 leg could regress unnoticed.
     computer.adversarial_loss_fn = None
 
     out = computer.compute(
-        pred=x,
-        target=y,
-        epoch=0,
-        iteration=config.losses.reconstruction.warmup_iterations + 1,
-        discriminator=critic,
-        critic_cond=COND,
+        pred=x, target=y, epoch=0, iteration=iteration, discriminator=critic, critic_cond=COND
     )
+    assert "r1_penalty" not in out.components and not critic.calls
 
-    assert "r1_penalty" in out.components, (
-        f"the R1 branch never fired; components={sorted(out.components)}"
+    out = computer.compute_discriminator_loss(
+        real=y, fake=x, discriminator=critic, epoch=0, iteration=iteration, critic_cond=COND
     )
-    assert len(critic.calls) == 1, (
-        f"expected exactly R1's single critic call, saw {len(critic.calls)}"
-    )
+    assert "r1_penalty" in out.components, sorted(out.components)
+    assert len(critic.calls) == 1, f"expected R1's single critic call, saw {len(critic.calls)}"
     assert all(_same(c, COND) for c in critic.calls), (
         f"critic received {critic.calls} -- R1 dropped the conditioning"
     )

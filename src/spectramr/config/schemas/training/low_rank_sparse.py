@@ -11,11 +11,6 @@ that the strategy reads at construction time
 (mirrors the SSDU / CS-MNO wiring) and must stay import-cycle-free: it imports
 nothing from ``base`` / ``reconstruction``.
 
-The top-level paradigm schema selected by ``create_training_config`` —
-``TrainingConfigLowRankSparse`` — lives in this package's ``__init__`` (where
-``TrainingConfigReconstruction`` is already imported) to avoid a
-base ← low_rank_sparse ← reconstruction ← base cycle.
-
 The five RPCA knobs (``tau_low_rank``, ``tau_sparse``, ``lambda_nuclear``,
 ``lambda_sparse``, ``lambda_consistency``) default to the values the strategy
 previously hard-coded as class attributes, so behaviour is unchanged when no

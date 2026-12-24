@@ -73,27 +73,6 @@ class ComplexResBlock(nn.Module):
 
     def forward(self, x: torch.Tensor, emb: torch.Tensor) -> torch.Tensor:
         # [ARCHITECT FIX] Apply FiLM AFTER normalization, BEFORE activation
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            emb (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for ComplexResBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            emb (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         h = self.norm1(x)
         h = self.cond1(h, emb)  # AdaGN / FiLM
         h = self.act(h)
@@ -121,14 +100,6 @@ class ComplexNAFBlock(nn.Module):
         drop_out_rate: float = 0.0,
         time_embedding_dim: int | None = None,
     ):
-        """__init__.
-
-        Args:
-            c (int): Description.
-            DW_Expand (int): Description.
-            drop_out_rate (float): Description.
-            time_embedding_dim (int | None): Description.
-        """
         super().__init__()
 
         # c is total stacked channels (e.g. 64) -> 32 complex channels
@@ -186,27 +157,6 @@ class ComplexNAFBlock(nn.Module):
         self.gamma = nn.Parameter(torch.zeros((1, c, 1, 1)), requires_grad=True)
 
     def forward(self, inp: torch.Tensor, emb: torch.Tensor | None = None) -> torch.Tensor:
-        """forward.
-
-        Args:
-            inp (torch.Tensor): Description.
-            emb (torch.Tensor | None): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for ComplexNAFBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            inp (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            emb (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = inp
 
         if self.time_proj is not None and emb is not None:

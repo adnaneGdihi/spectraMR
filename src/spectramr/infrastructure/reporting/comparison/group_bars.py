@@ -16,7 +16,16 @@ import numpy as np
 import pandas as pd
 
 from ..metadata import RunMetadata
-from ._bars import GAP, GUIDE, arm_colours, arm_groups, decorate, draw_bar, grouped_positions, wrap_label
+from ._bars import (
+    GAP,
+    GUIDE,
+    arm_colours,
+    arm_groups,
+    decorate,
+    draw_bar,
+    grouped_positions,
+    wrap_label,
+)
 from ._grid import MAX_PANELS, new_grid, write_chunks
 from .metric_bars import _label
 

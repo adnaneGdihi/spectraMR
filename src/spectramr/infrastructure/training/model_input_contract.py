@@ -38,6 +38,7 @@ class ModelInputVerdict(NamedTuple):
     accepted_channels: tuple[int, ...]
     status: str
     detail: str
+    bare_in_channels: int | None = None
 
     def as_record(self) -> dict[str, Any]:
         """The nested block stamped into the snapshot manifest."""
@@ -52,6 +53,7 @@ class ModelInputVerdict(NamedTuple):
                 "in_channels": self.model_in_channels,
                 "resolved_from": self.in_channels_source,
                 "accepted": list(self.accepted_channels),
+                "bare_in_channels": self.bare_in_channels,
             },
             "status": self.status,
             "detail": self.detail,
@@ -111,12 +113,34 @@ def resolve_model_in_channels(module: Any) -> tuple[int | None, str]:
     return None, "unresolved"
 
 
+def resolve_bare_in_channels(module: Any) -> int | None:
+    """The bare measurement width a smaps-concatenating module also takes, else ``None``.
+
+    The validation sampler re-enters the generator with ``in_channels`` and the module completes
+    the stack itself (``forward_conditioning.condition_and_run``), so that width feeds the
+    backbone legitimately. Only a module whose own resolver says it concatenates has one.
+    """
+    bare = getattr(module, "in_channels", None)
+    backbone = getattr(module, "backbone_in_channels", None)
+    for width in (bare, backbone):
+        if not isinstance(width, int) or isinstance(width, bool) or width <= 0:
+            return None
+    if bare == backbone:
+        return None
+    from spectramr.models.generators.kspace_cold_diffusion.kwarg_refusals.smaps import (
+        model_expects_smaps_concat,
+    )
+
+    return bare if model_expects_smaps_concat(module) else None
+
+
 def verify_model_input(
     *,
     tensors: Mapping[str, Any],
     model_input_key: str,
     in_channels: int | None,
     in_channels_source: str,
+    bare_in_channels: int | None = None,
 ) -> ModelInputVerdict:
     """Compare the named tensor's channel count against the backbone's width.
 
@@ -139,6 +163,7 @@ def verify_model_input(
             declared_shape=tuple(tensor.shape) if isinstance(tensor, torch.Tensor) else None,
             is_complex=False,
             model_in_channels=in_channels,
+            bare_in_channels=bare_in_channels,
             in_channels_source=source,
             accepted_channels=(),
             status=STATUS_UNRESOLVED,
@@ -159,6 +184,7 @@ def verify_model_input(
             declared_shape=tuple(tensor.shape),
             is_complex=is_complex,
             model_in_channels=None,
+            bare_in_channels=bare_in_channels,
             in_channels_source=source,
             accepted_channels=accepted,
             status=STATUS_UNRESOLVED,
@@ -168,20 +194,26 @@ def verify_model_input(
             ),
         )
 
-    if in_channels in accepted:
+    via_bare = bare_in_channels in accepted
+    if in_channels in accepted or via_bare:
         return ModelInputVerdict(
             model_input_key=model_input_key,
             declared_channels=channels,
             declared_shape=tuple(tensor.shape),
             is_complex=is_complex,
             model_in_channels=in_channels,
+            bare_in_channels=bare_in_channels,
             in_channels_source=source,
             accepted_channels=accepted,
             status=STATUS_MATCH,
             detail=(
                 f"{model_input_key!r} carries {channels} channels"
                 + (" (complex; a real view doubles it)" if is_complex else "")
-                + f" and the backbone takes {in_channels}"
+                + (
+                    f" and the module concatenates smaps itself from the bare {bare_in_channels}"
+                    if via_bare and in_channels not in accepted
+                    else f" and the backbone takes {in_channels}"
+                )
             ),
         )
 
@@ -191,13 +223,15 @@ def verify_model_input(
         declared_shape=tuple(tensor.shape),
         is_complex=is_complex,
         model_in_channels=in_channels,
+        bare_in_channels=bare_in_channels,
         in_channels_source=source,
         accepted_channels=accepted,
         status=STATUS_MISMATCH,
         detail=(
             f"{model_input_key!r} carries {channels} channels "
-            f"(accepting {list(accepted)}) but the backbone takes {in_channels}, "
-            f"read from {source}. Either the key names the wrong tensor -- the "
+            f"(accepting {list(accepted)}) but the backbone takes {in_channels}"
+            + (f" (or the bare {bare_in_channels})" if bare_in_channels else "")
+            + f", read from {source}. Either the key names the wrong tensor -- the "
             "snapshot then records something the model never saw -- or the "
             "wiring feeds the backbone a width it did not declare."
         ),

@@ -26,7 +26,7 @@ class SeverelyWarpedPipeline(Phase2Pipeline):
             stages=[
                 PipelineStage(
                     name="concomitant_aware_recon",
-                    strategy="caur",
+                    strategy="concomitant_aware_recon",
                     config_overrides={"physics.concomitant.enabled": True},
                 ),
                 PipelineStage(

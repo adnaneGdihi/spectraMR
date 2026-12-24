@@ -28,7 +28,6 @@ from spectramr.config.schemas.validator_registry import (
     _validate_checkpoint_config,
     _validate_dataset_config,
     _validate_device_config,
-    _validate_epochs,
     _validate_learning_rate,
     _validate_logging_config,
     _validate_loss_weights_positive,
@@ -38,6 +37,24 @@ from spectramr.config.schemas.validator_registry import (
     _validate_training_mode_specified,
     get_validator_registry,
 )
+
+
+def _keys(raw: dict) -> frozenset[str]:
+    """Strategy keys for a raw config dict, resolved as the production caller does."""
+    from types import SimpleNamespace
+
+    from spectramr.infrastructure.training.strategy_factory import strategy_keys
+
+    training = raw.get("training") or {}
+    return strategy_keys(
+        SimpleNamespace(
+            training=SimpleNamespace(
+                strategy_class=training.get("strategy_class"),
+                training_mode=training.get("training_mode"),
+            )
+        )
+    )
+
 
 # ---------------------------------------------------------------------------
 # 1. CANARY — minimal valid dict produces zero *error*-severity failures
@@ -65,7 +82,7 @@ class TestCanaryValidConfig:
 
     def test_no_errors_on_valid_config(self, valid_v6_dict: dict[str, Any]) -> None:
         registry = get_validator_registry()
-        issues = registry.validate(valid_v6_dict)
+        issues = registry.validate(valid_v6_dict, strategy_keys=_keys(valid_v6_dict))
         error_names = [
             name
             for name, _ in issues
@@ -79,9 +96,7 @@ class TestCanaryValidConfig:
         errors = _validate_batch_size_positive(valid_v6_dict)
         assert errors == []
 
-    def test_learning_rate_very_small_is_valid(
-        self, valid_v6_dict: dict[str, Any]
-    ) -> None:
+    def test_learning_rate_very_small_is_valid(self, valid_v6_dict: dict[str, Any]) -> None:
         """LR=1e-7 is tiny but positive — should be accepted."""
         valid_v6_dict["optimization"]["learning_rate"] = 1e-7
         errors = _validate_learning_rate(valid_v6_dict)
@@ -141,25 +156,19 @@ PARADIGM_DICTS: list[tuple[str, dict[str, Any]]] = [
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    "paradigm,config_dict", PARADIGM_DICTS, ids=[p for p, _ in PARADIGM_DICTS]
-)
+@pytest.mark.parametrize("paradigm,config_dict", PARADIGM_DICTS, ids=[p for p, _ in PARADIGM_DICTS])
 class TestParadigmVariants:
     """All paradigm variants should pass error-severity validation."""
 
-    def test_no_error_severity_failures(
-        self, paradigm: str, config_dict: dict[str, Any]
-    ) -> None:
+    def test_no_error_severity_failures(self, paradigm: str, config_dict: dict[str, Any]) -> None:
         registry = get_validator_registry()
-        issues = registry.validate(config_dict)
+        issues = registry.validate(config_dict, strategy_keys=_keys(config_dict))
         error_names = [
             name
             for name, _ in issues
             if registry.get(name) and registry.get(name).severity == "error"
         ]
-        assert (
-            error_names == []
-        ), f"Paradigm '{paradigm}' raised unexpected errors: {error_names}"
+        assert error_names == [], f"Paradigm '{paradigm}' raised unexpected errors: {error_names}"
 
 
 # ---------------------------------------------------------------------------
@@ -185,15 +194,11 @@ class TestEdgeCases:
         assert errors == [], f"lambda_l1=0.0 should be accepted, got: {errors}"
 
     def test_batch_size_one_accepted(self) -> None:
-        errors = _validate_batch_size_positive({"data": {"batch_size": 1}})
-        assert errors == []
-
-    def test_epochs_one_accepted(self) -> None:
-        errors = _validate_epochs({"optimization": {"epochs": 1}})
+        errors = _validate_batch_size_positive({"data": {"loader": {"batch_size": 1}}})
         assert errors == []
 
     def test_num_workers_zero_accepted(self) -> None:
-        errors = _validate_num_workers({"data": {"num_workers": 0}})
+        errors = _validate_num_workers({"data": {"loader": {"num_workers": 0}}})
         assert errors == []
 
     def test_patch_size_boundary_16_accepted(self) -> None:
@@ -224,15 +229,11 @@ class TestEdgeCases:
     # -- Optional sub-blocks present (valid values) ------------------------
 
     def test_checkpoint_block_valid(self) -> None:
-        errors = _validate_checkpoint_config(
-            {"checkpoint": {"save_interval": 5, "keep_top_k": 3}}
-        )
+        errors = _validate_checkpoint_config({"checkpoint": {"save_interval": 5, "keep_top_k": 3}})
         assert errors == []
 
     def test_logging_block_valid(self) -> None:
-        errors = _validate_logging_config(
-            {"logging": {"log_interval": 10, "log_level": "INFO"}}
-        )
+        errors = _validate_logging_config({"logging": {"log_interval": 10, "log_level": "INFO"}})
         assert errors == []
 
     def test_strategy_class_only_no_training_mode(self) -> None:
@@ -279,17 +280,15 @@ class TestExpectedFailures:
             "optimization": {},  # nested path missing
         }
         errors = _validate_learning_rate(config_flat)
-        assert (
-            len(errors) > 0
-        ), "Flat 'lr' instead of 'optimization.optimizer.learning_rate' must produce an error"
+        assert len(errors) > 0, (
+            "Flat 'lr' instead of 'optimization.optimizer.learning_rate' must produce an error"
+        )
 
     def test_missing_batch_size_raises_error(self) -> None:
         """CLAUDE.md pitfall #1: `batch_size` not under `data:` block."""
         config_flat = {"batch_size": 4, "data": {}}
         errors = _validate_batch_size_positive(config_flat)
-        assert (
-            len(errors) > 0
-        ), "Flat 'batch_size' (not under data:) must produce an error"
+        assert len(errors) > 0, "Flat 'batch_size' (not under data:) must produce an error"
 
     # Pitfall #4: mutating a frozen TrainingSettings object
     # We test this via the Pydantic schema, not the dict-level validator.
@@ -312,11 +311,10 @@ class TestExpectedFailures:
                 "output_dir": "experiments/results/test_freeze",
             },
             "data": {
-                "coil_processing_mode": "rss",
+                "coils": {"processing_mode": "rss"},
                 "dataset_type": "synthetic",
-                "patch_size": [32, 32, 1],
-                "batch_size": 4,
-                "num_workers": 0,
+                "sampling": {"patch_size": [32, 32, 1]},
+                "loader": {"batch_size": 4, "num_workers": 0},
             },
             "model": {
                 "model_type": "standard_unet",
@@ -324,15 +322,14 @@ class TestExpectedFailures:
                 "out_channels": 1,
             },
             "optimization": {
-                "learning_rate": 1e-4,
-                "optimizer_type": "adam",
+                "optimizer": {"learning_rate": 1e-4, "type": "adam"},
             },
             "logging": {
-                "log_interval": 5,
-                "level": "info",
+                "intervals": {"log": 5},
+                "sinks": {"level": "info"},
             },
             "losses": {
-                "output_domain": "image",
+                "policy": {"output_domain": "image"},
                 "image_losses": [{"name": "mse", "weight": 1.0, "enabled": True}],
                 "kspace_losses": [],
                 "complex_losses": [],
@@ -379,30 +376,25 @@ class TestExpectedFailures:
         }
 
         # The mode is rejected by the rule that owns existence.
-        assert (
-            len(_validate_training_mode_dispatchable(config)) > 0
-        ), "An unknown training_mode must still be flagged as an error"
+        assert len(_validate_training_mode_dispatchable(config)) > 0, (
+            "An unknown training_mode must still be flagged as an error"
+        )
 
     def test_batch_size_zero_is_invalid(self) -> None:
         """batch_size=0 must fail validation."""
-        errors = _validate_batch_size_positive({"data": {"batch_size": 0}})
+        errors = _validate_batch_size_positive({"data": {"loader": {"batch_size": 0}}})
         assert len(errors) > 0
 
     def test_batch_size_negative_is_invalid(self) -> None:
-        errors = _validate_batch_size_positive({"data": {"batch_size": -4}})
+        errors = _validate_batch_size_positive({"data": {"loader": {"batch_size": -4}}})
         assert len(errors) > 0
 
     def test_learning_rate_zero_is_invalid(self) -> None:
-        errors = _validate_learning_rate({"optimization": {"learning_rate": 0}})
+        errors = _validate_learning_rate({"optimization": {"optimizer": {"learning_rate": 0}}})
         assert len(errors) > 0
 
     def test_learning_rate_negative_is_invalid(self) -> None:
-        errors = _validate_learning_rate({"optimization": {"learning_rate": -1e-3}})
-        assert len(errors) > 0
-
-    def test_epochs_zero_is_invalid(self) -> None:
-        """epochs=0 with no max_iterations must fail."""
-        errors = _validate_epochs({"optimization": {"epochs": 0}})
+        errors = _validate_learning_rate({"optimization": {"optimizer": {"learning_rate": -1e-3}}})
         assert len(errors) > 0
 
     def test_missing_training_mode_and_strategy_class_is_invalid(self) -> None:
@@ -485,7 +477,10 @@ class TestRegistryContracts:
         registry.register(rule)
         # Config has training_mode=reconstruction → rule doesn't apply → passes
         config = {"training": {"training_mode": "reconstruction"}}
-        assert registry.check_rule(config, "gan_only") is True
+        assert (
+            registry.check_rule(config, "gan_only", strategy_keys=frozenset({"reconstruction"}))
+            is True
+        )
 
     def test_registry_stats_counts_match_registered(self) -> None:
         registry = ValidatorRegistry()
@@ -526,21 +521,19 @@ class TestLpipsMetricDomainCompatibility:
     @pytest.mark.parametrize("ch", [2, 4, 8])
     def test_even_channel_lpips_does_not_warn(self, ch: int) -> None:
         msgs = _validate_metric_domain_compatibility(self._cfg(ch))
-        assert not any(
-            "lpips" in m for m in msgs
-        ), f"even out_channels={ch} is RSS-adapted by LPIPS; it must not warn"
+        assert not any("lpips" in m for m in msgs), (
+            f"even out_channels={ch} is RSS-adapted by LPIPS; it must not warn"
+        )
 
     @pytest.mark.parametrize("ch", [5, 7])
     def test_odd_channel_gt3_lpips_warns(self, ch: int) -> None:
         msgs = _validate_metric_domain_compatibility(self._cfg(ch))
-        assert any(
-            "lpips" in m for m in msgs
-        ), f"odd out_channels={ch} cannot be RSS-adapted (AUTO raises); warn"
+        assert any("lpips" in m for m in msgs), (
+            f"odd out_channels={ch} cannot be RSS-adapted (AUTO raises); warn"
+        )
 
     def test_grayscale_single_channel_does_not_warn(self) -> None:
-        assert not any(
-            "lpips" in m for m in _validate_metric_domain_compatibility(self._cfg(1))
-        )
+        assert not any("lpips" in m for m in _validate_metric_domain_compatibility(self._cfg(1)))
 
     def test_kspace_model_never_warns(self) -> None:
         cfg = self._cfg(8)
@@ -573,9 +566,7 @@ class TestVfAdvancedTrainingModesRegistered:
         paths = TrainingStrategyFactory.STRATEGY_CLASS_PATHS
         for mode in ("ib_vf", "twin_dps"):
             assert mode in paths, f"{mode} not dispatchable"
-            assert (
-                mode in VALID_TRAINING_MODES
-            ), f"{mode} dispatchable but not allow-listed"
+            assert mode in VALID_TRAINING_MODES, f"{mode} dispatchable but not allow-listed"
 
 
 @pytest.mark.unit
@@ -593,7 +584,7 @@ class TestAccelerationFactorsNoFlatLrAlias:
             _validate_acceleration_factors,
         )
 
-        cfg = {"acceleration": {"amp_enabled": True}, "optimization": {"lr": 0.5}}
+        cfg = {"optimization": {"precision": {"enabled": True}, "lr": 0.5}}
         msgs = _validate_acceleration_factors(cfg)
         # No fallback → 'lr' is never read → no AMP-stability warning fires.
         assert msgs == []
@@ -604,8 +595,7 @@ class TestAccelerationFactorsNoFlatLrAlias:
         )
 
         cfg = {
-            "acceleration": {"amp_enabled": True},
-            "optimization": {"learning_rate": 0.5},
+            "optimization": {"precision": {"enabled": True}, "learning_rate": 0.5},
         }
         msgs = _validate_acceleration_factors(cfg)
         assert any("AMP" in m for m in msgs)
@@ -644,6 +634,7 @@ class TestValidatorRegistryDuplicateRegistration:
         replacement = self._rule("dup_rule")
         reg.register(replacement, override=True)  # must not raise
         assert reg.get("dup_rule") is replacement
+
 
 @pytest.mark.parametrize(
     "cfg",

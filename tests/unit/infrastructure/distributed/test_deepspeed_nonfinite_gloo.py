@@ -38,6 +38,9 @@ class _PartitionEngine:
     def is_gradient_accumulation_boundary(self):
         return True
 
+    def zero_use_cpu_optimizer(self):
+        return False
+
     def zero_optimization_stage(self):
         return 1
 

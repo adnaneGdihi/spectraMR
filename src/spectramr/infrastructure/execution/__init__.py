@@ -10,10 +10,10 @@ from spectramr.infrastructure.execution.backends import (
     ApptainerBackend,
     DockerBackend,
     ExecutionBackend,
-    SpectraMRInvocation,
     ResourceSpec,
     RunHandle,
     SlurmBackend,
+    SpectraMRInvocation,
     export_launch_env,
     resolve_launch_provenance,
 )

@@ -11,11 +11,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import h5py
-import numpy as np
 import torch
 
-from spectramr.data.datasets.m4raw_dataset import _pe_support
+from spectramr.data.h5_kspace_decode import kspace_to_complex64
+from spectramr.data.kspace_volume_stack import KSPACE_HEADER_ONLY
+from spectramr.data.m4raw.reads import _pe_support
+from spectramr.data.readers import Selector, read
 from spectramr.infrastructure.physics.fft_ops import ifft2c
 from spectramr.infrastructure.physics.scan_coil_calibration import (
     as_slice_batch,
@@ -49,10 +50,16 @@ def noise_unit_rss(kspace_slice: torch.Tensor, sigma2: float) -> torch.Tensor:
     return image.abs().pow(2).sum(0).sqrt() / sigma2**0.5
 
 
-def complex_kspace(array: np.ndarray) -> torch.Tensor:
-    """M4Raw stores k-space complex or as a trailing real/imaginary pair."""
-    t = torch.from_numpy(array)
-    return t if torch.is_complex(t) else torch.complex(t[..., 0], t[..., 1])
+def root_attrs(path: Path) -> dict:
+    """The file's root attributes, read from the header of its ``kspace`` dataset."""
+    return read(path, KSPACE_HEADER_ONLY).attrs["file_attrs"]
+
+
+def read_central_kspace(path: Path, fit_slices: int) -> torch.Tensor:
+    """Complex64 k-space of the ``fit_slices`` central slices of ``path``."""
+    depth = read(path, KSPACE_HEADER_ONLY).attrs["shape_on_disk"][0]
+    index = (_central_slices(depth, fit_slices),)
+    return kspace_to_complex64(read(path, Selector(index=index, key="kspace")).array.numpy())
 
 
 def _central_slices(n_slices: int, fit_slices: int) -> slice:
@@ -66,21 +73,15 @@ def source_support(path: Path, fit_slices: int = 8) -> torch.Tensor | None:
     Registration un-zeroes the skipped lines (#2613), so a registered file's own
     support is wrong; ``registration_source_file`` names the file that still has them.
     """
-    with h5py.File(path, "r") as f:
-        source = f.attrs.get("registration_source_file")
+    source = root_attrs(path).get("registration_source_file")
     if source is None:
         return None
     if not Path(source).exists():
         raise ValueError(f"{path}: registration_source_file {source} does not exist")
-    with h5py.File(source, "r") as f:
-        ds = f["kspace"]
-        k = complex_kspace(ds[_central_slices(ds.shape[0], fit_slices)])
-    return _pe_support(k)
+    return _pe_support(read_central_kspace(Path(source), fit_slices))
 
 
 def scan_noise_power(path: Path, fit_slices: int = 8) -> float:
     """``noise_power`` of one file, reading only its central slices, on the right support."""
-    with h5py.File(path, "r") as f:
-        ds = f["kspace"]
-        k = complex_kspace(ds[_central_slices(ds.shape[0], fit_slices)])
+    k = read_central_kspace(path, fit_slices)
     return noise_power(k, fit_slices=fit_slices, support=source_support(path, fit_slices))

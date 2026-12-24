@@ -5,8 +5,9 @@ Read by ``MonotoneFieldStrategy`` via ``config.training.monotone_field``.
 
 from __future__ import annotations
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
+from spectramr.config.schemas.renames import reject_renamed_keys
 from spectramr.config.schemas.strictness import StrictSchema
 
 
@@ -17,6 +18,10 @@ class MonotoneFieldConfig(StrictSchema):
     (``model.model_kwargs.enforce_monotone``), since the model needs it to choose
     softplus vs raw coefficients; the one-knob ablation flips it there.
     """
+
+    _reject_renamed = model_validator(mode="before")(
+        classmethod(reject_renamed_keys("training.monotone_field"))  # type: ignore[arg-type]
+    )
 
     lambda_monotone: float = Field(
         default=0.0,

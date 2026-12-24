@@ -9,7 +9,7 @@ from spectramr.models.generators.field_physics_score_unet import FieldPhysicsEmb
 
 
 def _net(**kw) -> FieldPhysicsEmbeddedScoreUNet:
-    return FieldPhysicsEmbeddedScoreUNet(width=24, time_dim=16, **kw)
+    return FieldPhysicsEmbeddedScoreUNet(width=24, time_embedding_dim=16, **kw)
 
 
 def _args(n: int = 2):
@@ -54,8 +54,8 @@ def test_cfg_null_path_differs_after_escape() -> None:
 
 
 def test_physics_ablation_is_param_matched() -> None:
-    on = FieldPhysicsEmbeddedScoreUNet(width=24, time_dim=16, enable_physics=True)
-    off = FieldPhysicsEmbeddedScoreUNet(width=24, time_dim=16, enable_physics=False)
+    on = FieldPhysicsEmbeddedScoreUNet(width=24, time_embedding_dim=16, enable_physics=True)
+    off = FieldPhysicsEmbeddedScoreUNet(width=24, time_embedding_dim=16, enable_physics=False)
     assert sum(p.numel() for p in on.parameters()) == sum(p.numel() for p in off.parameters())
 
 
@@ -74,7 +74,7 @@ def test_consumable_as_posterior_sampling_prior() -> None:
 
 
 def test_trainable() -> None:
-    m = FieldPhysicsEmbeddedScoreUNet(width=16, time_dim=8)
+    m = FieldPhysicsEmbeddedScoreUNet(width=16, time_embedding_dim=8)
     loss = m(torch.rand(2, 1, 16, 16), timesteps=torch.tensor([3, 7]),
              field_strength=torch.tensor([1.5, 3.0])).pow(2).mean()
     loss.backward()

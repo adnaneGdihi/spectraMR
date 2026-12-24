@@ -11,13 +11,11 @@ import rightward. ``spectramr.main`` re-exports both for backward compatibility.
 
 from __future__ import annotations
 
+import json
 import logging
-import types
-import typing
 from typing import Any
 
-from pydantic import BaseModel
-
+from spectramr.config.overrides_schema import _destination_rejects_none
 from spectramr.config.schemas.renames import canonical_override_path
 
 logger = logging.getLogger(__name__)
@@ -102,7 +100,7 @@ def apply_overrides(settings: Any, overrides: list[str]) -> Any:
         keys = key_path.split(".")
 
         # Parse value type
-        parsed_value = _parse_value(value)
+        parsed_value = _parse_value(value, key_path)
         # `none` is a legal Literal member of fields such as parallel.strategy
         # (#1480); there it means the string, since None would fail validation.
         if value.strip().lower() == "none" and _destination_rejects_none(keys):
@@ -129,7 +127,17 @@ def apply_overrides(settings: Any, overrides: list[str]) -> Any:
                 )
             current = current[key]
 
-        current[keys[-1]] = parsed_value
+        leaf = keys[-1]
+        if isinstance(parsed_value, dict) and current.get(leaf) is not None:
+            if not isinstance(current[leaf], dict):
+                raise ValueError(
+                    f"Override '{key_path}' gives a dict, but the config node holds a "
+                    f"{type(current[leaf]).__name__}; refusing to replace it."
+                )
+            # A dict merges into the authored subtree; replacing it would drop every sibling key.
+            _deep_merge(current[leaf], parsed_value)
+        else:
+            current[leaf] = parsed_value
         logger.debug(
             f"Override applied: {key_path} = {parsed_value} (type: {type(parsed_value).__name__})"
         )
@@ -184,6 +192,15 @@ def apply_overrides(settings: Any, overrides: list[str]) -> Any:
     return updated
 
 
+def _deep_merge(into: dict[str, Any], update: dict[str, Any]) -> None:
+    """Merge ``update`` into ``into`` in place; nested dicts merge, any other value replaces."""
+    for key, value in update.items():
+        if isinstance(value, dict) and isinstance(into.get(key), dict):
+            _deep_merge(into[key], value)
+        else:
+            into[key] = value
+
+
 def applied_override_paths(settings: Any) -> tuple[str, ...]:
     """Canonical dotted paths that :func:`apply_overrides` wrote onto ``settings``.
 
@@ -208,57 +225,27 @@ def applied_override_paths(settings: Any) -> tuple[str, ...]:
     return tuple(getattr(settings, "_override_paths", ()) or ())
 
 
-def _models_in(annotation: Any) -> list[type[BaseModel]]:
-    """The Pydantic model classes an annotation names, through Optional/Union/Annotated."""
-    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
-        return [annotation]
-    if typing.get_origin(annotation) is typing.Annotated:
-        return _models_in(typing.get_args(annotation)[0])
-    if typing.get_origin(annotation) in (typing.Union, types.UnionType):
-        return [m for arg in typing.get_args(annotation) for m in _models_in(arg)]
-    return []
-
-
-def _destination_rejects_none(keys: list[str]) -> bool:
-    """Whether the schema field at ``keys`` refuses ``None`` but accepts ``'none'``.
-
-    ``False`` whenever the path cannot be resolved to one schema field (a dict-typed
-    subtree, an unknown key), which keeps the historical ``none`` → ``None`` parse.
-    """
-    from pydantic import TypeAdapter, ValidationError
-
-    from spectramr.config.settings import TrainingSettings
-
-    models: list[type[BaseModel]] = [TrainingSettings]
-    field = None
-    for i, key in enumerate(keys):
-        field = next((m.model_fields[key] for m in models if key in m.model_fields), None)
-        if field is None:
-            return False
-        if i < len(keys) - 1:
-            models = _models_in(field.annotation)
-    if field is None or _models_in(field.annotation):
-        return False
-    adapter: TypeAdapter[Any] = TypeAdapter(field.annotation)
-    try:
-        adapter.validate_python(None)
-        return False
-    except ValidationError:
-        pass
-    try:
-        adapter.validate_python("none")
-    except ValidationError:
-        return False
-    return True
-
-
-def _parse_value(value: str) -> Any:
+def _parse_value(value: str, key: str | None = None) -> Any:
     """Parse a string override value to the appropriate Python type.
 
-    Supports booleans (``true``/``false``/``yes``/``no``/``on``/``off``),
-    ``none``/``null`` → ``None``, integers, floats (incl. ``1e-4``), and falls
-    back to the raw string.
+    A value starting with ``[`` or ``{`` is JSON (a list or a dict) and raises,
+    naming ``key``, when it does not parse. Otherwise: booleans
+    (``true``/``false``/``yes``/``no``/``on``/``off``), ``none``/``null`` →
+    ``None``, integers, floats (incl. ``1e-4``), and falls back to the raw string.
+    A value wrapped in matching quotes is that string, unquoted and never coerced:
+    ``"off"`` is the string ``off``, not ``False``.
     """
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        return value[1:-1]
+    if value.strip().startswith(("[", "{")):
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"override {key or '<value>'}={value!r}: a value starting with '[' or '{{' "
+                f'must be JSON, e.g. ["psnr","ssim"] ({exc})'
+            ) from exc
+
     # Boolean
     if value.lower() in ("true", "yes", "on"):
         return True

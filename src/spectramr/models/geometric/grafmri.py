@@ -52,13 +52,6 @@ class DynamicEdgeConv(nn.Module):
     """DynamicEdgeConv class."""
 
     def __init__(self, in_channels: int, out_channels: int, k: int = 20):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            k (int): Description.
-        """
         super().__init__()
         self.k = k
         self.conv = nn.Sequential(
@@ -69,25 +62,6 @@ class DynamicEdgeConv(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # [B, C, N]
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for DynamicEdgeConv.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x_graph = get_graph_feature(x, k=self.k)  # [B, 2C, N, k]
         x_out = self.conv(x_graph)  # [B, OutC, N, k]
         return x_out.max(dim=-1, keepdim=False)[0]  # [B, OutC, N]
@@ -110,18 +84,7 @@ class GraFMRIGenerator(nn.Module, IGenerator):
         hidden_dim: int = 64,
         k: int = 20,
         layers: int = 3,
-        **kwargs,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            patch_size (int): Description.
-            hidden_dim (int): Description.
-            k (int): Description.
-            layers (int): Description.
-        """
         super().__init__()
         self.patch_size = patch_size
         self.k = k
@@ -148,29 +111,11 @@ class GraFMRIGenerator(nn.Module, IGenerator):
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "GraFMRI"
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
-        x: [B, C, H, W]
-
-        forward method for GraFMRIGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        x: [B, C, H, W]"""
         B, C, H, W = x.shape
         P = self.patch_size
 
@@ -214,19 +159,7 @@ class GraFMRIGenerator(nn.Module, IGenerator):
         return self.forward(x)
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         return input_shape
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return sum(p.numel() for p in self.parameters())

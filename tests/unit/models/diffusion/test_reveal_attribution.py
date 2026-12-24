@@ -26,10 +26,9 @@ from spectramr.models.diffusion.kspace_process import paired_complex, paired_mag
 from spectramr.models.diffusion.reveal_attribution import (
     attribute_reveal_bands,
     complex_gain,
-    line_indices,
-    resolve_line_axis,
     reveal_partition,
 )
+from spectramr.models.diffusion.reveal_lines import line_indices, resolve_line_axis
 
 pytestmark = pytest.mark.unit
 
@@ -304,7 +303,7 @@ def test_the_family_lists_match_the_families_the_raise_names():
     """Two owners of one vocabulary drift; the raise's message is the reference."""
     import inspect
 
-    from spectramr.models.diffusion import reveal_attribution as ra
+    from spectramr.models.diffusion import reveal_lines as ra
 
     message = inspect.getsource(ra.resolve_line_axis)
     for family in ra.NON_LINE_ACCELERATION_TYPES:
@@ -313,3 +312,12 @@ def test_the_family_lists_match_the_families_the_raise_names():
         )
     for family in ra.DIRECTION_DEPENDENT_ACCELERATION_TYPES:
         assert family in message
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("family", ["random", "random_cartesian"])
+def test_random_point_families_are_listed_as_non_line(family):
+    """Both select individual (k_y, k_x) bins (RandomCartesianKSpaceAccelerator; MaskType.RANDOM)."""
+    from spectramr.models.diffusion import reveal_lines as ra
+
+    assert family in ra.NON_LINE_ACCELERATION_TYPES

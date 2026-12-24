@@ -329,9 +329,9 @@ _VERBS_THAT_APPLY_THE_CONFIG_LEVEL = [
     ("spectramr.pipelines.ablation", "run_ablation_pipeline"),
     ("spectramr.pipelines.ablation", "run_ablation_study"),
     ("spectramr.pipelines.infer", "run_inference_pipeline"),
-    ("spectramr.cli.app", "export"),
-    ("spectramr.cli.app", "_audit_one"),
-    ("spectramr.cli.app", "report"),
+    ("spectramr.cli.commands.export", "export"),
+    ("spectramr.cli.commands.audit_one", "_audit_one"),
+    ("spectramr.cli.commands.report", "report"),
 ]
 
 

@@ -398,7 +398,7 @@ class _PrefixWrapper(nn.Module):
 
 def test_update_raises_when_the_live_model_is_wrapped():
     """Zero key overlap must raise, not silently blend nothing."""
-    from spectramr.infrastructure.optimization.ema import EMAKeyMismatchError
+    from spectramr.infrastructure.optimization.ema_errors import EMAKeyMismatchError
 
     model = nn.Linear(4, 4)
     ema = ModelEma(model, decay=0.99, warmup=True)
@@ -409,7 +409,7 @@ def test_update_raises_when_the_live_model_is_wrapped():
 
 def test_the_raise_names_both_key_spellings():
     """The message has to be actionable -- the shape is invisible otherwise."""
-    from spectramr.infrastructure.optimization.ema import EMAKeyMismatchError
+    from spectramr.infrastructure.optimization.ema_errors import EMAKeyMismatchError
 
     model = nn.Linear(4, 4)
     ema = ModelEma(model, decay=0.99)

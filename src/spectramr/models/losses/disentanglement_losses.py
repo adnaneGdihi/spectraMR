@@ -11,7 +11,7 @@ import torch.nn.functional as F
 from spectramr.models.losses.registry import register_loss
 
 
-@register_loss(name="modality_swap", aliases=["ModalitySwapLoss"])
+@register_loss(name="modality_swap")
 class ModalitySwapLoss(nn.Module):
     r"""Loss for enforcing disentanglement via modality swapping.
     Mathematical Formulation:
@@ -20,12 +20,6 @@ class ModalitySwapLoss(nn.Module):
         \mathcal{L}_{ModalitySwap} = \lambda_{recon} \|\hat{y} - y\|_1 + \lambda_{swap} \|\hat{y}_{swap} - y_{swap}\|_1"""
 
     def __init__(self, lambda_swap: float = 1.0, lambda_recon: float = 1.0):
-        """__init__.
-
-        Args:
-            lambda_swap (float): Description.
-            lambda_recon (float): Description.
-        """
         super().__init__()
         self.lambda_swap = lambda_swap
         self.lambda_recon = lambda_recon
@@ -59,23 +53,7 @@ class ModalitySwapLoss(nn.Module):
                          So swap_target IS the T2 image of the SAME subject.
 
         Returns:
-            Dictionary of losses.
-
-        forward method for ModalitySwapLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            recon_img (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target_img (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            swap_img (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            swap_target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            dict[str, torch.Tensor]: Dictionary containing tensor outputs.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Dictionary of losses."""
         losses = {}
 
         # 1. Self-Reconstruction Loss

@@ -115,7 +115,7 @@ def _pgd_linf_attack(
         return model(x0 + delta)
 
 
-@register_metric("adversarial_psnr_drop", aliases=["adv_psnr_drop", "pgd_psnr_drop"])
+@register_metric("adversarial_psnr_drop")
 class AdversarialPSNRDropMetric:
     """PSNR lost to a bounded worst-case input perturbation (lower is better).
 
@@ -135,9 +135,7 @@ class AdversarialPSNRDropMetric:
     def name(self) -> str:
         return "adversarial_psnr_drop"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(
         self,
@@ -169,7 +167,6 @@ class AdversarialPSNRDropMetric:
 
 @register_metric(
     "certified_radius",
-    aliases=["smoothing_certified_radius"],
     requires_reference=False,
     needs=("reconstructor",),
     direction="higher",
@@ -200,9 +197,7 @@ class CertifiedRadiusMetric:
     def name(self) -> str:
         return "certified_radius"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return True
+    higher_is_better = True
 
     def per_sample(
         self, predict: Callable[[torch.Tensor], torch.Tensor], x: torch.Tensor
@@ -236,7 +231,7 @@ class CertifiedRadiusMetric:
         return float(self.per_sample(recon, model_input).mean().item())
 
 
-@register_metric("ood_acceleration_shift", aliases=["ood_psnr_shift", "acceleration_ood_shift"])
+@register_metric("ood_acceleration_shift")
 class OODAccelerationShiftMetric:
     """PSNR degradation between nominal and held-out acceleration (lower better).
 
@@ -250,9 +245,7 @@ class OODAccelerationShiftMetric:
     def name(self) -> str:
         return "ood_acceleration_shift"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(
         self,
@@ -287,10 +280,7 @@ class OODAccelerationShiftMetric:
         return float(in_dist_psnr - ood_psnr)
 
 
-@register_metric(
-    name="input_dependence_spread",
-    aliases=["measurement_sensitivity", "accel_pred_spread"],
-)
+@register_metric(name="input_dependence_spread")
 class InputDependenceSpreadMetric:
     r"""Measurement-sensitivity gate (Experiment-11 DC-blob, L4).
 
@@ -353,10 +343,7 @@ class InputDependenceSpreadMetric:
         """Metric canonical name."""
         return "input_dependence_spread"
 
-    @property
-    def higher_is_better(self) -> bool:
-        """Higher spread -> output depends on the measurement (good)."""
-        return True
+    higher_is_better = True
 
     def __call__(
         self,

@@ -85,6 +85,13 @@ def mock_env():
     gen.training = True
     gen.train = MagicMock()
     gen.eval = MagicMock()
+    gen.uses_acquisition_film = False  # a MagicMock attribute would read as True
+    # A MagicMock answers every wrapper attribute unwrap_model probes; mark it unwrapped.
+    from spectramr.core.module_utils import WRAPPER_ATTRS
+
+    for attr in WRAPPER_ATTRS:
+        setattr(gen, attr, None)
+    del gen.module  # the acquisition-table bind tests hasattr(gen, "module")
     env.generator = gen
     env.models = {"generator": gen}
 
@@ -113,18 +120,24 @@ def mock_env():
     # TypeError, not a wrong interval.
     config.logging = block_stub("logging", log_interval=10)
     config.data = MockConfig(normalize_kspace=False)
+    config.parallel = MockConfig(strategy="none")  # owned-module wrapping raises on an unknown strategy
 
     # Diffusion-specific config (required by DiffusionTrainingStrategy parent)
     config.training = MockConfig(
         training_mode="padnet",
         diffusion=MockConfig(
-            timesteps=1000, noise_schedule="linear", beta_start=1e-4, beta_end=0.02
+            timesteps=1000,
+            noise_schedule="linear",
+            beta_start=1e-4,
+            beta_end=0.02,
+            model_fields_set=frozenset(),  # prediction_type undeclared, as on the arms
         ),
         enforce_output_range=False,
     )
 
     env.config = config
     env.model_type = "padnet"
+    env.losses = {}  # the director's stack; PaDNet trains its physics loss
 
     return env
 
@@ -230,3 +243,29 @@ def test_it_declares_its_own_loss_ownership() -> None:
     """
     assert PaDNetTrainingStrategy.__dict__["folds_image_losses"] is False
     assert PaDNetTrainingStrategy.__dict__["inline_losses"] == frozenset({"l2"})
+
+
+def test_the_physics_loss_takes_its_weights_from_the_table(mock_env):
+    """The three ``padnet`` weights reach ``PhysicsInformedLoss`` through the weight table."""
+    from spectramr.models.losses.static_weight import static_loss_weight
+
+    with patch(
+        "spectramr.infrastructure.training.strategies.padnet_strategy.PhysicsInformedLoss"
+    ) as mock_loss:
+        strategy = PaDNetTrainingStrategy(env=mock_env)
+    table = strategy._weight_table
+    mock_loss.assert_called_once_with(
+        lambda_l2=static_loss_weight(table, "lambda_padnet_l2"),
+        lambda_dc=static_loss_weight(table, "lambda_padnet_dc"),
+        lambda_reg=static_loss_weight(table, "lambda_padnet_reg"),
+    )
+
+
+def test_the_logged_terms_are_the_physics_losses_own(strategy):
+    terms = {k: torch.tensor(v) for k, v in {"total": 1.0, "l2_image": 0.8, "regularization": 0.2}.items()}
+    strategy.physics_loss = MagicMock(return_value=terms)
+    x = torch.randn(2, 1, 64, 64)
+    out = strategy._compute_losses_impl(x, x, epoch=0, batch={"tr": 500.0, "te": 10.0})
+    assert out["g_total_loss"] is terms["total"]
+    assert out["g_loss_mse"] is terms["l2_image"]
+    assert out["g_loss_reg"] is terms["regularization"]

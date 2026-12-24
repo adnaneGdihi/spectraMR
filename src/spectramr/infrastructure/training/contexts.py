@@ -28,7 +28,7 @@ class TrainingEnvironment:
     generator: TrainableEntity
     discriminator: TrainableEntity | None
     device: torch.device
-    config: Any  # TrainingConfigSchema
+    config: Any  # TrainingSettings
     loss_system: Any = None
     metrics_computer: Any = None
     train_loader: Any = None

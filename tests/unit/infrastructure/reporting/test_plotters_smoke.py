@@ -41,9 +41,9 @@ from pathlib import Path
 from typing import Any
 
 import matplotlib.pyplot as plt
-import numpy as np
-import pandas as pd
 import pytest
+
+from spectramr.infrastructure.reporting.catalog.examples_theta import make_theta_example
 
 # Skip the whole module on branches that don't carry the plotter package
 # (e.g. ``main`` prior to the reporting-pipeline merge).
@@ -168,6 +168,7 @@ _MODULE_FIXTURES: dict[str, tuple[Any, Any]] = {
     "ablation_heatmap": (_make_heatmap_frame, dict),
     "bland_altman": (_make_bland_frame, lambda: {"metric": "ssim"}),
     "calibration_coverage": (_make_calibration_frame, dict),
+    "theta_prior_audit": (_make_long_metrics_df, make_theta_example),
     "metric_distribution": (_make_metric_frame, dict),
     "significance_matrix": (_make_metric_frame, lambda: {"metric": "psnr"}),
     "acceleration_sweep": (_make_accel_frame, lambda: {"metric": "psnr"}),

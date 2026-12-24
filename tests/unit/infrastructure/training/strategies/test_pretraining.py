@@ -75,7 +75,7 @@ def test_training_mask_stream_is_seeded_and_checkpointed() -> None:
     assert MAEPretrainingStrategy.checkpointed_streams == ("_mask_rng",)
     src = _source()
     assert "MaskGenerator(seed=epoch)" not in src
-    assert "rank_seeded_generator(int(self.config.run.seed))" in src
+    assert 'strategy_generator("strategy_rng", "mae_mask")' in src
 
 
 # ---------------------------------------------------------------------------
@@ -157,19 +157,30 @@ def test_image_route_masks_patches_and_targets_the_clean_image() -> None:
     assert torch.equal(s.targets[0], clean)
 
 
-def test_image_route_validation_mask_is_fixed_per_batch_index() -> None:
-    import torch
+def _val_batch(clean, ids=("a", "b"), slices=(0, 1)) -> dict:
+    return {"target": clean, "file_id": list(ids), "slice_index": list(slices)}
 
-    gen = _Recorder()
+
+def _val_strategy(gen):
+    import torch  # noqa: F401
+
     s = _strategy_from_twin(gen)
-    s._unpack_batch = lambda batch: (None, batch)
+    s._unpack_batch = lambda batch: (None, batch["target"])
     s._get_validation_metrics_computer = lambda cfg: type(
         "C", (), {"compute": staticmethod(lambda pred, tgt: {"mse": ((pred - tgt) ** 2).mean()})}
     )()
+    return s
+
+
+def test_image_route_validation_mask_follows_the_slice_not_the_batch() -> None:
+    import torch
+
+    gen = _Recorder()
+    s = _val_strategy(gen)
     clean = torch.rand(2, 1, 64, 64) + 0.5
-    m0 = s.validation_step(clean, batch_idx=3)
-    s.validation_step(clean, batch_idx=3)
-    s.validation_step(clean, batch_idx=4)
+    m0 = s.validation_step(_val_batch(clean), batch_idx=3)
+    s.validation_step(_val_batch(clean), batch_idx=4)
+    s.validation_step(_val_batch(clean, slices=(5, 6)), batch_idx=3)
     a, b, c = (call[0] for call in gen.calls)
     assert torch.equal(a, b) and not torch.equal(a, c)
     assert int((a == 0).sum()) == 2 * 12 * 16 * 16
@@ -199,3 +210,74 @@ def test_mae_patch_size_is_validated() -> None:
     assert MAEPretrainingTrainingConfigSchema().patch_size == 16
     with pytest.raises(ValidationError):
         MAEPretrainingTrainingConfigSchema(patch_size=0)
+
+
+def test_validation_masks_and_grades_the_chained_target() -> None:
+    """base.train_step fits the ``pre_loss_target`` output; validation used the raw target."""
+    import torch
+
+    gen = _Recorder()
+    s = _strategy_from_twin(gen)
+    s._unpack_batch = lambda batch: (None, batch["target"])
+    s.adapter_chains = {"pre_loss_target": [lambda t: t + 1.0]}
+    graded = []
+    s._get_validation_metrics_computer = lambda cfg: type(
+        "C", (), {"compute": staticmethod(lambda pred, tgt: graded.append(tgt.clone()) or {})}
+    )()
+    clean = torch.rand(2, 1, 64, 64) + 0.5
+    s.validation_step(_val_batch(clean), batch_idx=0)
+    assert torch.equal(graded[0], clean + 1.0)
+
+
+def test_model_owned_masking_receives_a_seed_from_the_strategy() -> None:
+    import torch
+
+    s = _strategy_from_twin(_Recorder(owns_spatial_masking=True))
+    images = torch.zeros(2, 1, 16, 16)
+    val_kwargs: dict = {}
+    s._masked_generator_input(images, [11, 12], val_kwargs)
+    assert val_kwargs["mask_seed"] == [11, 12]
+    train_kwargs: dict = {}
+    s._masked_generator_input(images, None, train_kwargs)
+    assert isinstance(train_kwargs["mask_seed"], int)
+
+
+def test_a_slices_mae_validation_mask_is_the_same_at_any_batch_size() -> None:
+    """Image route (per-row patch masks) and k-space route (per-row mask seeds)."""
+    import torch
+
+    from spectramr.core import seeding
+    from spectramr.core.seeding import SeedPlan
+
+    seeding._ACTIVE = SeedPlan(master=7, split=42)
+    clean = torch.rand(4, 1, 64, 64) + 0.5
+    gen = _Recorder()
+    s = _val_strategy(gen)
+    ids, slices = ["a", "b", "c", "d"], [0, 1, 2, 3]
+    s.validation_step(_val_batch(clean, ids, slices), batch_idx=0)
+    s.validation_step(_val_batch(clean[[3, 1]], ["d", "b"], [3, 1]), batch_idx=0)
+    for i in range(4):
+        s.validation_step(_val_batch(clean[i : i + 1], [ids[i]], [i]), batch_idx=0)
+    whole = gen.calls[0][0]
+    pair = gen.calls[1][0]
+    assert torch.equal(pair[0], whole[3]) and torch.equal(pair[1], whole[1])
+    for i in range(4):
+        assert torch.equal(gen.calls[2 + i][0][0], whole[i])
+
+
+def test_model_owned_masking_gets_one_seed_per_validation_row() -> None:
+    import torch
+
+    from spectramr.core import seeding
+    from spectramr.core.seeding import SeedPlan
+    from spectramr.infrastructure.training.strategies.rng_streams import validation_sample_seeds
+
+    seeding._ACTIVE = SeedPlan(master=7, split=42)
+    batch = {"file_id": ["a", "b"], "slice_index": [0, 1]}
+    both = validation_sample_seeds("mae_mask", batch, 2)
+    alone = validation_sample_seeds("mae_mask", {"file_id": ["b"], "slice_index": [1]}, 1)
+    assert both[1] == alone[0] and both[0] != both[1]
+    s = _strategy_from_twin(_Recorder(owns_spatial_masking=True))
+    kwargs: dict = {}
+    s._masked_generator_input(torch.zeros(2, 1, 16, 16), both, kwargs)
+    assert kwargs["mask_seed"] == both

@@ -61,8 +61,13 @@ def ood_acceleration_readout(
     ``score`` is the strategy's own corrupt-reconstruct-score pass, closed over
     the batch; it reads the twin as it is set, so ``simulator.at_acceleration``
     is the only thing that changes between rungs. Every returned key is
-    re-keyed through :func:`ood_metric_key`.
+    re-keyed through :func:`ood_metric_key`. Inside a held-out level the rungs are skipped:
+    the held-out pass keeps only its own metrics, so they would be computed for nothing.
     """
+    from spectramr.infrastructure.training.held_out_pass import held_out_active
+
+    if held_out_active():
+        return {}
     out: dict[str, float] = {}
     for rate in accelerations:
         with simulator.at_acceleration(rate):

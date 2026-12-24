@@ -23,6 +23,8 @@ from pathlib import Path
 import nibabel as nib
 import numpy as np
 
+from spectramr.data.affine_ops import canonical, canonical_zooms
+
 logger = logging.getLogger(__name__)
 
 
@@ -66,9 +68,9 @@ def _load_canonical(path: Path) -> tuple[np.ndarray, np.ndarray, tuple[float, fl
     *voxel_size* is a 3-tuple of mm values from the header.  A ``WARNING``
     is emitted if the voxel intensities fall outside ``[-0.5, 1.5]``.
     """
-    img = nib.as_closest_canonical(nib.load(str(path)))
-    data = np.asarray(img.get_fdata(dtype=np.float32))
-    zooms = img.header.get_zooms()[:3]
+    img = nib.load(str(path))
+    data, affine = canonical(np.asarray(img.get_fdata(dtype=np.float32)), img.affine)
+    zooms = canonical_zooms(img.header.get_zooms()[:3], img.affine, affine)
     vox = (float(zooms[0]), float(zooms[1]), float(zooms[2]))
     if data.max() > 1.5 or data.min() < -0.5:
         logger.warning(
@@ -77,7 +79,7 @@ def _load_canonical(path: Path) -> tuple[np.ndarray, np.ndarray, tuple[float, fl
             float(data.min()),
             float(data.max()),
         )
-    return data, np.asarray(img.affine), vox
+    return data, np.asarray(affine), vox
 
 
 def _emit_pair(data_root: Path, src_r: dict, tgt_r: dict, subject_id: str) -> PairedVolume:

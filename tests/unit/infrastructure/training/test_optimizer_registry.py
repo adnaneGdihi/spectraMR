@@ -47,12 +47,14 @@ def test_unknown_optimizer_raises_no_silent_fallback() -> None:
 
 
 def test_register_custom_optimizer(_isolated_registry: None) -> None:
-    @register_optimizer("wsd_custom_sgd", aliases=["wsd_csgd"])
+    @register_optimizer("wsd_custom_sgd")
     class _CustomSGD(torch.optim.SGD):
         pass
 
-    opt = create_optimizer("wsd_csgd", _params(), lr=0.1)
+    opt = create_optimizer("wsd_custom_sgd", _params(), lr=0.1)
     assert isinstance(opt, _CustomSGD)
+    with pytest.raises(ValueError, match="Unknown optimizer"):  # exact name, no fold
+        create_optimizer("WSD_Custom_SGD", _params(), lr=0.1)
 
 
 def test_duplicate_registration_conflict_raises(_isolated_registry: None) -> None:
@@ -94,7 +96,7 @@ def test_get_returns_the_class_without_instantiating():
     from spectramr.infrastructure.training.optimizer_registry import OptimizerRegistry
 
     assert OptimizerRegistry.get("adamw") is torch.optim.AdamW
-    assert OptimizerRegistry.get("AdamW") is torch.optim.AdamW
+    assert OptimizerRegistry.get("AdamW") is None  # exact name: no case fold
 
 
 def test_get_returns_none_for_unregistered_name():

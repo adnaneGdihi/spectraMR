@@ -128,3 +128,16 @@ def test_volume_centric_non_square_exact_ties():
         dtype=torch.float32,
     )
     assert torch.equal(t, expected)
+
+
+def test_centric_rank_and_shots_order_through_spectramr_io_like_stable_torch():
+    from tests.utils.select_spy import observe_select
+
+    g = _geom(AcquisitionMode.VOLUME_3D, line_order=LineOrder.CENTRIC)
+    with observe_select() as calls:
+        t = line_times(g, 4, 6, tr_s=1.0)  # radius keys tie across quadrants
+        shots = shot_index(t, 3)
+    assert calls.count("select:argsort") == 2
+    rank = torch.empty(24, dtype=torch.long)
+    rank[torch.argsort(t.flatten(), stable=True)] = torch.arange(24)
+    assert torch.equal(shots, (rank * 3 // 24).view_as(t))

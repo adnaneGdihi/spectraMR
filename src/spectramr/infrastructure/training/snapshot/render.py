@@ -11,6 +11,7 @@ from spectramr.core.snapshot_trace import ChannelSegment
 from spectramr.infrastructure.training.utils.domain_inference import (
     looks_like_kspace as _looks_like_kspace,
 )
+from spectramr.infrastructure.training.utils.kspace_view import KSpaceLogStateError
 
 logger = logging.getLogger(__name__)
 
@@ -186,6 +187,8 @@ def render_image_preview(
         mx = x.view(b, -1).max(1, keepdim=True)[0].view(b, 1, 1, 1)
         x = (x - mn) / (mx - mn + 1e-12)
         return x.clamp(0, 1)
+    except KSpaceLogStateError:
+        raise
     except Exception as exc:
         logger.debug("debug-snapshot preview failed for shape %s: %s", tuple(t.shape), exc)
         return None

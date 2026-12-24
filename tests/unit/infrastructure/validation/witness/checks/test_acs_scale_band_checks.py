@@ -106,3 +106,18 @@ def test_it_steps_aside_where_it_has_nothing_to_check(doc, phrase):
     assert verdict.passed
     assert verdict.severity is Severity.INFO
     assert phrase in verdict.message
+
+
+def test_the_twin_is_built_from_the_run_settings(monkeypatch):
+    """Inside the training process the subject holds the settings, so undeclared
+    defaults are not read as declared (density_power 2.0 vs the run's 1.6)."""
+    from spectramr.infrastructure.validation.witness.checks import acs_scale_band_checks as mod
+
+    seen = []
+    sentinel = object()
+    monkeypatch.setattr(mod, "subject_settings", lambda subject: sentinel)
+    monkeypatch.setattr(
+        mod, "build_process_from_config", lambda doc, settings=None: seen.append(settings)
+    )
+    _check(_doc())
+    assert seen == [sentinel]

@@ -47,7 +47,6 @@ from spectramr.models.losses.registry import register_loss
 
 @register_loss(
     name="sheaf_consistency",
-    aliases=["cellular_sheaf", "sheaf_kspace_consistency"],
     domain="image",
 )
 class SheafConsistencyLoss(nn.Module):

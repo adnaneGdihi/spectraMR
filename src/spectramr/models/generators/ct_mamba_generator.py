@@ -48,7 +48,6 @@ def _validate_delta_scales(encoder: float, decoder: float) -> None:
     output_domain="image",
     accepts_complex=False,
     requires_paired_data=True,
-    strict_kwargs=True,
 )
 class CTMamba(NestedGradCheckpointingMixin, nn.Module):
     """Continuous-time Mamba with a coarse encoder step and a finer decoder step.

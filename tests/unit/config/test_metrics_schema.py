@@ -30,10 +30,14 @@ class TestMetricsConfigSchema:
         with pytest.raises(ValidationError):
             MetricsConfigSchema(metric_interval=0)
 
-    def test_paradigm_specific_metrics(self):
-        metrics = {"psnr": True, "mae": False}
-        schema = MetricsConfigSchema(paradigm_specific_metrics=metrics)
-        assert schema.paradigm_specific_metrics == metrics
+    def test_unread_paradigm_knobs_are_refused(self):
+        """Metric selection never read them; an authored key raises, not drops."""
+        for doc in (
+            {"paradigm_specific_metrics": {"psnr": True}},
+            {"enable_paradigm_specific": True},
+        ):
+            with pytest.raises(ValidationError, match="was removed"):
+                MetricsConfigSchema(**doc)
 
 
 class TestProfilingConfigSchema:

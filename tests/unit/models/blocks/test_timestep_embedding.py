@@ -196,3 +196,25 @@ def test_horizon_band_non_positive_horizon_raises(bad_max):
         sinusoidal_timestep_embedding(
             torch.arange(3), 64, max_timesteps=bad_max, scale="horizon_band"
         )
+
+
+def test_private_sinusoid_frequencies_match_the_inline_build_and_are_shared() -> None:
+    from spectramr.models.blocks.timestep_embedding import private_sinusoid_frequencies
+
+    for half_dim in (16, 17, 128):
+        scale = torch.log(torch.tensor(10000.0)) / (half_dim - 1)
+        want = torch.exp(torch.arange(half_dim) * -scale)
+        got = private_sinusoid_frequencies(half_dim, torch.device("cpu"))
+        assert torch.equal(got, want)
+        assert got is private_sinusoid_frequencies(half_dim, torch.device("cpu"))
+
+
+def test_private_sinusoid_frequencies_built_in_inference_mode_serve_autograd() -> None:
+    from spectramr.models.blocks.timestep_embedding import private_sinusoid_frequencies
+
+    private_sinusoid_frequencies.cache_clear()
+    with torch.inference_mode():
+        private_sinusoid_frequencies(9, torch.device("cpu"))
+    t = torch.arange(3.0, requires_grad=True)
+    (t[:, None] * private_sinusoid_frequencies(9, torch.device("cpu"))[None, :]).sum().backward()
+    assert t.grad is not None

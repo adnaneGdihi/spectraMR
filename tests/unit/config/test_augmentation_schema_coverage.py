@@ -52,12 +52,6 @@ FORMERLY_CONSUMED_BY_DELETED_PIPELINE = {
 class TestTheDeletedPipelineIsResolved:
     """The delete is real, and the flags it stranded have since been wired."""
 
-    def test_the_deleted_pipeline_is_really_gone(self):
-        """Not a dangling import waiting to be re-added."""
-        import importlib
-
-        with pytest.raises(ModuleNotFoundError):
-            importlib.import_module("spectramr.data.transforms.augmentation_pipeline")
 
     def test_the_formerly_stranded_flags_are_still_schema_fields(self):
         """Anti-staleness: a renamed field would silently empty this record."""
@@ -94,14 +88,13 @@ class TestAugmentationParameterOrphans:
         "enabled",  # top-level on/off switch
         "probability",  # global augmentation probability
         "transforms",  # custom transform dict (arbitrary)
-        "intensity_range",  # normalization parameter, not per-augmentation
         # Spatial parameters (paired with enable_rotation, enable_flip, enable_elastic_deformation)
         "rotation_range",
         "prob_rotate",
         "prob_flip",
         "flip_axes",
         "elastic_alpha",
-        "elastic_sigma",
+        "prob_elastic",
         # Intensity parameters (paired with enable_noise, enable_brightness, enable_contrast, enable_gamma)
         "noise_std",
         "brightness_range",
@@ -121,9 +114,6 @@ class TestAugmentationParameterOrphans:
         "spike_intensity",
         "anisotropy_downsampling",
         "undersampling_factor_augmentation",
-        # Advanced augmentation parameters (paired with schema-only flags)
-        "mixup_alpha",  # parameter for enable_mixup (schema-only)
-        "cutmix_alpha",  # parameter for enable_cutmix (schema-only)
     }
 
     def test_all_non_enable_fields_classified(self):

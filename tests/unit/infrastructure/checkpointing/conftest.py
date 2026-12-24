@@ -10,6 +10,7 @@ import torch
 from torch import nn
 
 from spectramr.infrastructure.checkpointing.payload import build_meta
+from tests.fixtures.manifest_stub import stub_manifest
 
 
 class Tied(nn.Module):
@@ -38,7 +39,7 @@ def make_run_state(fmt: str, *, role: str = "step") -> dict:
             step=150,
             fmt=fmt,
             topology={"world_size": 1, "parallel_strategy": "none"},
-            config_fingerprint="cafe",
+            manifest=stub_manifest(),
             best_metric=best,
         ),
         "models": {"generator": gen.state_dict(), "stage:tied": Tied().state_dict()},
@@ -187,6 +188,17 @@ def capture_with(pipeline, **kw):
         "epoch": 1,
         "step": 4,
         "fmt": "pt",
+        "manifest": stub_manifest(),
     }
     args.update(kw)
     return capture(pipeline, **args)
+
+
+@pytest.fixture(autouse=True)
+def seed_plan_installed():
+    """A run's checkpoints are written under its seed plan; tests that write one do the same."""
+    from spectramr.core import seeding
+
+    seeding.install_plan(seeding.SeedPlan(master=42))
+    yield
+    seeding._ACTIVE = None

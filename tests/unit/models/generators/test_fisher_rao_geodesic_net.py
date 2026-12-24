@@ -9,7 +9,7 @@ from spectramr.models.generators.fisher_rao_geodesic_net import FisherRaoGeodesi
 
 
 def _net(**kw) -> FisherRaoGeodesicNet:
-    return FisherRaoGeodesicNet(width=24, n_blocks=2, **kw)
+    return FisherRaoGeodesicNet(width=24, num_blocks=2, **kw)
 
 
 def _f(b_s, b_t, n=2):

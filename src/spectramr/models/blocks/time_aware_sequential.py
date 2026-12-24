@@ -38,7 +38,6 @@ class TimeAwareSequential(nn.Sequential):
     """
 
     def __init__(self, *args: nn.Module) -> None:
-        """__init__."""
         super().__init__(*args)
         # Pre-compute which children accept an embedding argument
         self._emb_capable: dict[int, bool] = {}

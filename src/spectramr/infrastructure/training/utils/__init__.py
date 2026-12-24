@@ -8,7 +8,7 @@ from .diffusion_mixin import DiffusionStrategyMixin
 from .domain_inference import infer_output_domain, needs_ifft_for_visualization
 from .kspace_masks import KSpaceMaskGenerator
 from .strategy_context import StrategyContext, create_strategy_context
-from .transform_ops import ComplexTensorHandler, FFTTransformer
+from .transform_ops import ComplexTensorHandler
 
 # Import commonly used functions and classes from the main utils module
 try:
@@ -41,7 +41,6 @@ except ImportError:
 __all__ = [
     "ComplexTensorHandler",
     "DiffusionStrategyMixin",
-    "FFTTransformer",
     "KSpaceMaskGenerator",
     "StrategyContext",
     "create_strategy_context",

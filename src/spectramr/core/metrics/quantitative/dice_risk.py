@@ -85,7 +85,7 @@ def _mean_dice(prediction: torch.Tensor, target: torch.Tensor, kwargs: dict[str,
     return float(dice_score(seg_p, seg_t, segmenter.n_classes, labels=labels).mean().item())
 
 
-@register_metric("synthseg_dice", aliases=["seg_dice"])
+@register_metric("synthseg_dice")
 class SynthSegDiceMetric:
     """Mean SynthSeg-Dice between prediction and target (higher is better)."""
 
@@ -99,15 +99,13 @@ class SynthSegDiceMetric:
     def name(self) -> str:
         return "synthseg_dice"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return True
+    higher_is_better = True
 
     def __call__(self, prediction: torch.Tensor, target: torch.Tensor, **kwargs: object) -> float:
         return _mean_dice(prediction, target, kwargs)
 
 
-@register_metric("synthseg_dice_risk", aliases=["seg_dice_risk"])
+@register_metric("synthseg_dice_risk")
 class SynthSegDiceRiskMetric:
     """Mean Dice-risk ``1 - Dice`` (lower is better) — the RCPS-controlled risk."""
 
@@ -118,9 +116,7 @@ class SynthSegDiceRiskMetric:
     def name(self) -> str:
         return "synthseg_dice_risk"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(self, prediction: torch.Tensor, target: torch.Tensor, **kwargs: object) -> float:
         return 1.0 - _mean_dice(prediction, target, kwargs)
@@ -154,9 +150,7 @@ class IntensityQuantileDiceProxyMetric:
     def name(self) -> str:
         return "intensity_quantile_dice_proxy"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return True
+    higher_is_better = True
 
     def __call__(self, prediction: torch.Tensor, target: torch.Tensor, **kwargs: object) -> float:
         return _proxy_dice(prediction, target, kwargs)
@@ -173,9 +167,7 @@ class IntensityQuantileDiceRiskProxyMetric:
     def name(self) -> str:
         return "intensity_quantile_dice_risk_proxy"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(self, prediction: torch.Tensor, target: torch.Tensor, **kwargs: object) -> float:
         return 1.0 - _proxy_dice(prediction, target, kwargs)

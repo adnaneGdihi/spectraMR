@@ -2,7 +2,7 @@ r"""Shared contrast-conditioning helper for field-aware FiLM generators.
 
 The mrixfields corpus mixes three contrasts (T1w / T2w / T2-FLAIR) at every
 field strength, and the dataset always emits a per-sample ``contrast_id``
-(see ``data.datasets.mrixfields_dataset._CONTRAST_INDEX``). A field-FiLM
+(T1w 0, T2w 1, T2-FLAIR 2). A field-FiLM
 generator becomes *contrast-aware* by widening its :class:`FieldFiLMBlock`
 ``sequence_dim`` by ``num_contrasts`` and concatenating a contrast one-hot
 into the FiLM ``sequence_features`` vector — the field strength itself stays

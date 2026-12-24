@@ -11,8 +11,8 @@ dict, and they drifted:
   used for column tracking.
 
 The flag->name relationship is *identity* in every case (``compute_psnr`` -> ``psnr``)
-with exactly one near-miss exception where identity names an UNREGISTERED metric:
-``compute_neg_voxels`` -> the registered metric is ``negative_voxels``. (The former
+with one near-miss exception where identity names an UNREGISTERED metric:
+``compute_neg_voxels`` -> ``negative_voxels``. (The former
 ``compute_spike_percent`` — a duplicate of ``compute_spike_percentage`` whose identity
 target ``spike_percent`` was never registered — was removed from the schema in the same
 change, so it needs no alias.)
@@ -53,7 +53,9 @@ def metric_for_flag(flag: str) -> str:
     """
     if not flag.startswith(_COMPUTE_PREFIX):
         raise ValueError(f"not a metrics compute_* flag: {flag!r}")
-    return _FLAG_TO_METRIC_ALIASES.get(flag, flag[len(_COMPUTE_PREFIX) :])
+    if flag in _FLAG_TO_METRIC_ALIASES:
+        return _FLAG_TO_METRIC_ALIASES[flag]
+    return flag[len(_COMPUTE_PREFIX) :]
 
 
 #: ``compute_*`` booleans that do NOT select a metric. Legacy master switches whose
@@ -95,6 +97,19 @@ def schema_flag_to_metric() -> dict[str, str]:
     set; they must not re-spell the NAMES, which is how the three maps drifted.
     """
     return {flag: metric_for_flag(flag) for flag in sorted(schema_compute_flags())}
+
+
+def default_metric_names() -> tuple[str, ...]:
+    """The metrics an arm that declares none measures: the one default.
+
+    Derived from ``MetricsConfigSchema``: each metric whose ``compute_*`` flag defaults
+    on, in :func:`schema_flag_to_metric` order, which is the order the selector reads an
+    undeclared block in. ``ValidationMetricsConfig.from_dict(None)`` reads it too.
+    """
+    from spectramr.config.schemas.metrics import MetricsConfigSchema
+
+    fields = MetricsConfigSchema.model_fields
+    return tuple(m for f, m in schema_flag_to_metric().items() if fields[f].default is True)
 
 
 #: Flags the per-batch :class:`InfrastructureBuilder` constructs a metric object for.

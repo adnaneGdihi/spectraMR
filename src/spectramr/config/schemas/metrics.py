@@ -4,13 +4,14 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .enums import MetricMode
 from .nr_metrics import NRMetricConfig
+from .null_space_monitor import NullSpaceMonitorConfig, check_null_space_threshold_declared
 from .renames import reject_renamed_keys
 
-_UNREAD_BEST_MODE = (
-    "NOT READ — nothing in src/ consumes it (KNOWN_UNCONSUMED ledger, "
-    "tests/unit/config/test_schema_key_consumption.py). 922 arms declare it "
-    'and this block is extra="forbid", so deleting the field would fail every one of them at load. '
-    "Wire it or retire it with a corpus migration; do not trust it today."
+_AUDIT_ONLY_BEST_MODE = (
+    "Selects nothing: checkpoint selection reads early_stopping.mode. The only reader "
+    "is the audit, which refuses a declared value that contradicts that selector "
+    "(config_health_checker). 922 arms declare it and this block is "
+    'extra="forbid", so the field stays until a corpus migration retires it.'
 )
 _UNREAD_EVAL_EPOCH = (
     "NOT READ — nothing in src/ consumes it (KNOWN_UNCONSUMED ledger, "
@@ -55,7 +56,9 @@ class MetricsConfigSchema(BaseModel):
     }
 
     # Removed keys (removals.py) are refused with the reason, not a bare extra error.
-    _reject_renamed = model_validator(mode="before")(classmethod(reject_renamed_keys("metrics")))
+    _reject_renamed = model_validator(mode="before")(
+        classmethod(reject_renamed_keys("metrics"))  # type: ignore[arg-type]
+    )
 
     compute: list[str] = Field(
         default_factory=list,
@@ -79,6 +82,19 @@ class MetricsConfigSchema(BaseModel):
     #: being silently ignored. It also answers the readability question this
     #: whole effort exists for -- 86 booleans do not tell a reader which metrics
     #: run, and a five-element list does.
+
+    null_space_monitor: NullSpaceMonitorConfig | None = Field(
+        default=None,
+        description=(
+            "S4 alert: pooled unobservable_output_fraction above threshold logs ERROR and "
+            "writes val_null_space_alert. Requires the metric in `compute`."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _null_space_monitor_needs_its_metric(self) -> "MetricsConfigSchema":
+        check_null_space_threshold_declared(self.model_dump())
+        return self
 
     enable_tracking: bool = Field(
         default=True,
@@ -366,10 +382,6 @@ class MetricsConfigSchema(BaseModel):
         default=False,
         description="Compute CC-SNR (Corpus Callosum SNR for diffusion)",
     )
-    compute_ndc: bool = Field(
-        default=False,
-        description="Compute NDC (Noise-corrected Diffusion Coefficient)",
-    )
     compute_ndc_diffusion: bool = Field(
         default=False,
         description="Compute NDC for diffusion MRI",
@@ -448,31 +460,13 @@ class MetricsConfigSchema(BaseModel):
         default=False,
         description="Compute WM2Max ratio",
     )
-    compute_fwhm: bool = Field(
-        default=False,
-        description="Compute FWHM (Full Width at Half Maximum)",
-    )
-    compute_gsr: bool = Field(
-        default=False,
-        description="Compute GSR (Ghost-to-Signal Ratio)",
-    )
-    compute_volume_similarity: bool = Field(
+    compute_volume_consistency: bool = Field(
         default=False,
         description="Compute volume similarity",
     )
     compute_rmse: bool = Field(
         default=False,
         description="Compute RMSE (Root Mean Squared Error)",
-    )
-
-    # Paradigm-Specific Metrics Configuration
-    enable_paradigm_specific: bool = Field(
-        default=True,
-        description="Enable paradigm-aware metric selection (overrides flags)",
-    )
-    paradigm_specific_metrics: dict[str, bool] = Field(
-        default_factory=dict,
-        description="Paradigm-specific metrics config (overrides defaults if provided)",
     )
 
     # Metric computation intervals
@@ -513,7 +507,7 @@ class MetricsConfigSchema(BaseModel):
     )
     best_metric_mode: MetricMode = Field(
         default=MetricMode.MIN,
-        description=("Whether to minimize or maximize metric. " + _UNREAD_BEST_MODE),
+        description=("Whether to minimize or maximize metric. " + _AUDIT_ONLY_BEST_MODE),
     )
 
     # Domain-specific configuration
@@ -529,8 +523,11 @@ class MetricsConfigSchema(BaseModel):
             "validation-only: this path has no batch coil maps and raises). "
             "Read on the TRAINING-"
             "metrics path only (MetricsMixin._compute_training_metrics); the "
-            "validation path reads validation.scoring.output_transform instead. "
-            "Any other name RAISES -- 'ifft_mag_combine' / 'ifft_mag' are "
+            "validation path reads validation.scoring.output_transform instead, "
+            "and this key may only restate that one (or its default when it is "
+            "unset): a different name is refused by the audit's "
+            "plan.metric_transform_is_the_declared_one. Any other name RAISES -- "
+            "'ifft_mag_combine' / 'ifft_mag' are "
             "declared on 146 arms and implemented by nothing, and are "
             "deliberately not aliased onto 'ifft_magnitude' because 112 of "
             "those arms output images, where an IFFT gives a Fourier magnitude "

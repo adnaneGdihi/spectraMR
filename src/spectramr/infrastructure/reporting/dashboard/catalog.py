@@ -7,14 +7,33 @@ from pathlib import Path
 
 import pandas as pd
 
-from .pages import gallery_sections
-from .shell import Section, esc, rel, render_page, table_html
+from .figure_index import FAMILIES, OTHER, caption, family, slug
+from .shell import Section, esc, figure_html, gallery, rel, render_page, table_html
 
 LEDE = (
     "Every figure and table the report can draw, each rendered from a built-in synthetic "
     "example. The inputs are invented: a figure here shows what the plotter draws, not what "
     "any run measured."
 )
+
+
+def gallery_sections(folder: Path, page: Path, ids: Sequence[str]) -> list[Section]:
+    """One gallery section per figure family, in family order, for the figures in ``folder``."""
+    groups: dict[str, list[str]] = {}
+    for fid in ids:
+        groups.setdefault(family(fid), []).append(fid)
+    out = []
+    for fam in [name for name, _ in FAMILIES] + [OTHER]:
+        tiles = [
+            figure_html(
+                folder / "figures" / fid, page, caption=caption(fid), wide=family(fid) == "Images"
+            )
+            for fid in groups.get(fam, [])
+        ]
+        body = gallery(tiles)
+        if body:
+            out.append(Section(slug(fam), fam, body))
+    return out
 
 
 def _tables_section(tables: Mapping[str, Mapping[str, Path] | None], page: Path) -> Section | None:

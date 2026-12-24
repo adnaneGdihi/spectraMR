@@ -7,7 +7,7 @@ import torch.nn.functional as F
 from spectramr.models.losses.registry import register_loss
 
 
-@register_loss(name="spectral_graph", aliases=["SpectralGraphLoss"])
+@register_loss(name="spectral_graph")
 class SpectralGraphLoss(nn.Module):
     r"""Graph-Laplacian smoothness regulariser (Dirichlet energy).
 
@@ -28,8 +28,7 @@ class SpectralGraphLoss(nn.Module):
     Dirichlet energy since ``||x_i - x_j||²`` is symmetric."""
 
     def __init__(self, k: int = 8, patch_size: int | None = None, lambda_val: float = 1.0) -> None:
-        """__init__.
-
+        """
         Args:
             k: Neighbours per node in the k-NN graph.
             patch_size: Side of the non-overlapping patches used as nodes; ``None``

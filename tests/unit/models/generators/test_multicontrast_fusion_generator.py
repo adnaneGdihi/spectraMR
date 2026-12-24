@@ -29,7 +29,7 @@ def _gen(**kw) -> MultiContrastFusionGenerator:
         "base_channels": 16,
         "num_layers": 2,
         "attention_heads": 4,
-        "dropout_rate": 0.0,
+        "dropout": 0.0,
     }
     return MultiContrastFusionGenerator(**{**base, **kw})
 

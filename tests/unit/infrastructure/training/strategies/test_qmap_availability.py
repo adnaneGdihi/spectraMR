@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import pytest
 import torch
 
 from spectramr.infrastructure.training.strategies.qmap_availability import (
     draw_availability,
     leave_one_out,
     unroll_protocol,
-    validate_contrast_dropout,
 )
 
 
@@ -29,12 +27,6 @@ def test_dropout_drops_at_about_its_rate() -> None:
     torch.manual_seed(0)
     avail = draw_availability(20000, 0.3, torch.device("cpu"))
     assert 0.25 < 1 - float(avail.mean()) < 0.32  # the at-least-one rescue adds a little
-
-
-@pytest.mark.parametrize("bad", [-0.1, 1.0, 1.5])
-def test_a_dropout_outside_0_1_is_refused(bad: float) -> None:
-    with pytest.raises(ValueError, match="contrast_dropout"):
-        validate_contrast_dropout(bad)
 
 
 def test_the_header_protocol_maps_onto_the_render_arguments() -> None:

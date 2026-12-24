@@ -36,7 +36,6 @@ logger = logging.getLogger(__name__)
     output_domain="image",
     accepts_complex=False,
     requires_paired_data=True,
-    strict_kwargs=True,
 )
 class FEMamba(nn.Module):
     """Fractal-expansion Mamba: ULF-grid features expanded to HF children.

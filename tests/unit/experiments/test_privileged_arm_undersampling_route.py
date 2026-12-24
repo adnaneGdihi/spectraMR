@@ -7,20 +7,20 @@ mask, so ``synthetic_marker`` must still run after the coil combine, on the imag
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 import torch
-import torchio as tio
 
 from spectramr.config.settings import TrainingSettings
-from spectramr.data.builders.torchio_transform_builder import (
-    TorchIOTransformBuilder,
-    TorchIOTransformConfig,
-)
-from spectramr.data.transforms.kspace_coil_transforms import CoilCombineTransform
-from spectramr.data.transforms.synthetic_marker import SyntheticMarkerTransform
-from spectramr.data.transforms.tio_physics import PhysicsInformedMasking
+import spectramr.data.plane as tio
+from spectramr.data.chain.chain_config_reader import chain_config_from_settings
+from spectramr.data.chain.chain_plan import build_transform_chain
+from spectramr.data.plane.project.kspace_coil_transforms import CoilCombineTransform
+from spectramr.data.plane.project.synthetic_marker import SyntheticMarkerTransform
+from spectramr.data.plane.project.tio_physics import PhysicsInformedMasking
+
 
 ARM = (
     Path(__file__).resolve().parents[3]
@@ -34,14 +34,14 @@ def _index(chain: tio.Compose, cls: type) -> int:
     return kinds.index(cls)
 
 
-@pytest.mark.parametrize("build", ["build_train_transforms", "build_val_transforms"])
+@pytest.mark.parametrize("build", ["train", "val"])
 def test_mask_then_combine_then_marker(build: str) -> None:
-    config = TorchIOTransformConfig.from_settings(TrainingSettings.from_yaml(str(ARM)))
+    config = chain_config_from_settings(TrainingSettings.from_yaml(str(ARM)))
     assert config.trajectory_type == "cartesian"
-    chain = getattr(TorchIOTransformBuilder, build)(config)
+    chain = build_transform_chain(config, build)
     mask = _index(chain, PhysicsInformedMasking)
     combine = _index(chain, CoilCombineTransform)
-    if build == "build_train_transforms":
+    if build == "train":
         assert mask < combine < _index(chain, SyntheticMarkerTransform)
     else:
         assert mask < combine
@@ -57,7 +57,6 @@ def test_domain_term_is_on_and_fed_by_the_labelled_balancer() -> None:
 
 
 def test_the_director_dispatches_the_arm_to_the_labelled_balancer(monkeypatch) -> None:
-    from spectramr.data.builders.site_balancer import DomainLabelledBalancer
     from spectramr.infrastructure.builders.directors.data_pipeline_director import (
         DataPipelineDirector,
     )
@@ -66,12 +65,16 @@ def test_the_director_dispatches_the_arm_to_the_labelled_balancer(monkeypatch) -
 
     def fake_build(self, **_kwargs):
         seen.append(self._config.data.source.index_path)
+        # What a real build records for the parent's guard and provenance.
+        self.served_records = {"train": [], "val": []}
+        self.split_provenance = replace(self.split_provenance, split_hashes={})
         return [{"input": torch.zeros(1, 1, 2, 2)}], None
 
     monkeypatch.setattr(DataPipelineDirector, "build_dataloaders", fake_build)
     director = DataPipelineDirector(TrainingSettings.from_yaml(str(ARM)))
     balancer = director.build_multi_domain_dataloaders(num_workers=0, pin_memory=False)
-    assert isinstance(balancer, DomainLabelledBalancer)
+    assert type(balancer).__name__ == "MultiDomainLoader"
+    assert balancer.strategy == "domain_labelled"
     assert seen == [
         "data/manifests/m4raw_train.json",
         "data/manifests/m4raw_motion_subset_held_out.json",

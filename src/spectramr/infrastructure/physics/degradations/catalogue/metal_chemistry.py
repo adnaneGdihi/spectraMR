@@ -21,15 +21,15 @@ slice selection. Readout displacements use the b0_geometric_distortion sign: con
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import torch
 from torch import Tensor
 
-from spectramr.infrastructure.physics.degradations._common import _generator, readout_offset_px
+from spectramr.infrastructure.physics.degradations._common import _generator
 from spectramr.infrastructure.physics.degradations.catalogue.motion_timing import (
     AXIS_INDEX,
     check_input,
-    run_as_volume,
 )
 from spectramr.infrastructure.physics.degradations.conditions import b0_shift_sequence
 from spectramr.infrastructure.physics.degradations.geometry import (
@@ -37,7 +37,13 @@ from spectramr.infrastructure.physics.degradations.geometry import (
     AcquisitionMode,
     voxel_mm_or_unit,
 )
-from spectramr.infrastructure.physics.digital_twin_simulator import chemical_shift_pixels
+from spectramr.infrastructure.physics.degradations.native_call import (
+    NativeDomain,
+    call_native,
+    native_axis,
+)
+from spectramr.infrastructure.physics.digital_twin.image_geometry import readout_offset_px
+from spectramr.infrastructure.physics.digital_twin.kspace_phase import chemical_shift_pixels
 from spectramr.infrastructure.physics.per_sample_rng import per_sample_rand
 
 __all__ = [
@@ -221,11 +227,14 @@ def metal_artifact_volume(
     return forward_map_readout(x * keep, shift, dz)
 
 
+@native_axis("metal_artifact", domain=NativeDomain.KEEP_REAL, reads_voxel=True)
 def degrade_metal_artifact(
-    x: Tensor, theta: float, seed: int = 0, voxel_mm=None, **kwargs
+    x: Tensor, theta: float, seed: int = 0, voxel_mm=None, **kwargs: Any
 ) -> Tensor:
-    """2-D kernel: ``x`` ``(B, C, H, W)`` as a one-slice volume."""
-    return run_as_volume(metal_artifact_volume, x, theta, seed, voxel_mm, **kwargs)
+    """2-D kernel: ``x`` ``(B, C, H, W)``, on spectramr_io."""
+    if "gradient_echo" in kwargs:  # spectramr_io reads this flag as a number
+        kwargs["gradient_echo"] = float(kwargs["gradient_echo"])
+    return call_native("metal_artifact", x, theta, seed, voxel_mm=voxel_mm, **kwargs)
 
 
 #: Sequence -> does the signal dephase across the voxel (no refocusing pulse). bSSFP has none.

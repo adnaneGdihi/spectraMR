@@ -329,19 +329,24 @@ class TestDataConsistencyLayer:
         ), f"Hard DC didn't reduce consistency error enough: {initial_diff:.4f} -> {final_diff:.4f}"
 
     def test_hard_dc_idempotent(self, forward_operator):
-        """Verify DC(DC(x)) = DC(x) for hard mode."""
-        dc = MultiCoilDataConsistency(forward_operator, mode="hard")
+        """Verify DC(DC(x)) = DC(x) for hard mode, single coil (a projection there).
+
+        Multi-coil SENSE is not idempotent: the coil combine S^H is not a left inverse of S.
+        """
+        # Identity sensitivities: the one-coil case where hard DC is an exact projection.
+        fwd = MultiCoilForwardOperator(
+            coil_sensitivities=torch.ones(1, 32, 32, dtype=torch.cfloat),
+            mask=forward_operator.mask,
+        )
+        dc = MultiCoilDataConsistency(fwd, mode="hard")
 
         x = torch.randn(1, 1, 32, 32, dtype=torch.cfloat)
-        y = forward_operator(torch.randn(1, 1, 32, 32, dtype=torch.cfloat))
+        y = fwd(torch.randn(1, 1, 32, 32, dtype=torch.cfloat))
 
         x_dc1 = dc(x, y)
         x_dc2 = dc(x_dc1, y)
 
-        # Idempotency is also approximate for non-projective operators
-        assert torch.allclose(
-            x_dc1, x_dc2, rtol=0.2, atol=0.2
-        ), "Hard DC not idempotent (within approximation limits)"
+        assert torch.allclose(x_dc1, x_dc2, atol=1e-5), "Hard DC not idempotent (single coil)"
 
     def test_no_nan_dc(self, forward_operator):
         """Directive 4.D.1: No NaN in DC output."""

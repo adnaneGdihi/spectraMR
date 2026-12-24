@@ -372,7 +372,7 @@ def test_acs_box_spans_the_declared_fraction() -> None:
 
 
 def test_log_scaled_hf_blend_is_linear() -> None:
-    from spectramr.data.transforms.normalization import compress_kspace_log, decompress_kspace_log
+    from spectramr.data.normalization.kspace_log import compress_kspace_log, decompress_kspace_log
 
     torch.manual_seed(0)
     fsdc = TargetAwareFSDC(target_channels=2, center_fraction=0.0625, log_scaled=True)

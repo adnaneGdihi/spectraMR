@@ -38,18 +38,27 @@ them — no extra ``param_group`` wiring is needed.
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 
+from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.config.schemas.training.hamiltonian_acquisition import (
     HamiltonianAcquisitionConfig,
 )
+from spectramr.domain.exceptions import ConfigurationError
+from spectramr.infrastructure.builders.leaf.adapter_builders import apply_pre_loss_target
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
+from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
 from spectramr.infrastructure.training.strategies.mixins.kspace import KspaceMixin
 from spectramr.infrastructure.training.strategies.mixins.reconstruction import (
     ReconstructionMixin,
+)
+from spectramr.infrastructure.training.strategies.mixins.utils import interleave_complex_channels
+from spectramr.infrastructure.training.strategies.virtual_fiducial_strategy import (
+    bind_builder_losses,
+    declared_domain_losses,
 )
 
 # Importing the acquisition losses here triggers their ``@register_loss``
@@ -60,6 +69,7 @@ from spectramr.infrastructure.training.strategies.mixins.reconstruction import (
 from spectramr.models.acquisition.hamiltonian_trajectory_generator import (  # noqa: F401
     HamiltonianTrajectoryGenerator,
 )
+from spectramr.models.capabilities import StrategyCapabilities
 from spectramr.models.losses.acquisition_losses import (  # noqa: F401
     GradientHardwareComplianceLoss,
     HamiltonianEnergyConservationLoss,
@@ -71,6 +81,19 @@ logger = logging.getLogger(__name__)
 
 class HamiltonianAcquisitionStrategy(BaseTrainingStrategy, KspaceMixin, ReconstructionMixin):
     """Joint trajectory-potential + reconstruction-surrogate training strategy."""
+
+    validation_skips_input_preparation = (
+        "the model has no image input: it emits the trajectory"
+    )
+
+    capabilities = StrategyCapabilities(
+        paradigm="hamiltonian_acquisition",
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
+    )
+
+    inference_requires: ClassVar[str | None] = (
+        "Its generator emits a k-space trajectory and takes no image."
+    )
 
     # #183: the training step never scores train_* metrics; declare none.
     reports_train_metrics = False
@@ -161,11 +184,20 @@ class HamiltonianAcquisitionStrategy(BaseTrainingStrategy, KspaceMixin, Reconstr
         return int(in_plane[0])
 
     def _setup_strategy_specific_components(self) -> None:
+        us = getattr(self.config, "undersampling", None)
+        if us is not None and not us.declares_no_acceleration:
+            raise ValueError(
+                "HamiltonianAcquisitionStrategy trains from the fully sampled target and applies its own learned "
+                "trajectory; undersampling.base_acceleration/max_acceleration must both be 1.0 "
+                "(the loader would otherwise mask an input this strategy never reads)."
+            )
         self.ham_cfg = self._coerce_config()
         self._assert_model_kwargs_consistent()
 
         # Physics losses (registered domain="physics").
-        self.loss_energy = create_loss("hamiltonian_energy_conservation").to(self.device)
+        self.loss_energy = create_loss(
+            "hamiltonian_energy_conservation", epsilon=self.ham_cfg.energy_epsilon
+        ).to(self.device)
         self.loss_hardware = create_loss(
             "gradient_hardware_compliance",
             g_max_mT_per_m=self.ham_cfg.G_max_mT_per_m,
@@ -176,17 +208,18 @@ class HamiltonianAcquisitionStrategy(BaseTrainingStrategy, KspaceMixin, Reconstr
             matrix_size=self._matrix_size(),
         ).to(self.device)
 
-        # Image-domain reconstruction losses from the declarative loss schema.
-        # We route every configured image/complex loss to the magnitude image of
-        # the coverage-reconstructed target (the recon surrogate is real-valued).
-        self._recon_loss_specs: list[tuple[str, torch.nn.Module, float]] = []
-        for domain in ("image", "complex"):
-            for comp in getattr(self.config.losses, f"{domain}_losses", []) or []:
-                if getattr(comp, "enabled", True) and comp.weight > 0:
-                    self._recon_loss_specs.append(
-                        (comp.name, create_loss(comp.name).to(self.device), comp.weight)
-                    )
-        if not self._recon_loss_specs:
+        # Image/complex losses (built by LossBuilder, bound from env.losses on the first
+        # step) all score the magnitude of the coverage-reconstructed target, so a
+        # k-space entry has no tensor to act on and is refused rather than dropped.
+        owner = type(self).__name__
+        if declared_domain_losses(self.config, ("kspace",), owner):
+            raise ConfigurationError(
+                f"{owner} scores a real magnitude surrogate and has no k-space prediction; "
+                "move losses.kspace_losses entries to image_losses or remove them."
+            )
+        self._recon_entries = declared_domain_losses(self.config, ("image", "complex"), owner)
+        self._bound_losses: list[tuple[str, torch.nn.Module, str]] | None = None
+        if not self._recon_entries:
             # No silent L2 fallback (CLAUDE.md #9).
             raise ValueError(
                 "[HamiltonianAcquisitionStrategy] No enabled reconstruction losses "
@@ -197,7 +230,7 @@ class HamiltonianAcquisitionStrategy(BaseTrainingStrategy, KspaceMixin, Reconstr
         logger.info(
             "[HamiltonianAcquisitionStrategy] potential=%s/%s integrator=%s "
             "G_max=%.1f mT/m S_max=%.1f T/m/s λ_energy=%.3g λ_hw=%.3g "
-            "recon_losses=%s",
+            "energy_epsilon=%g recon_losses=%s",
             self.ham_cfg.potential_arch,
             self.ham_cfg.potential_num_layers,
             self.ham_cfg.integrator,
@@ -205,7 +238,8 @@ class HamiltonianAcquisitionStrategy(BaseTrainingStrategy, KspaceMixin, Reconstr
             self.ham_cfg.S_max_T_per_m_per_s,
             self.ham_cfg.energy_conservation_weight,
             self.ham_cfg.hardware_penalty_weight,
-            {n: w for n, _, w in self._recon_loss_specs},
+            self.loss_energy.epsilon,
+            [n for n, _ in self._recon_entries],
         )
 
     # ------------------------------------------------------------------
@@ -293,7 +327,7 @@ class HamiltonianAcquisitionStrategy(BaseTrainingStrategy, KspaceMixin, Reconstr
         loss_hardware = self.loss_hardware(traj)
 
         # 3. Reconstruction-fidelity surrogate (documented simplification).
-        target_img = self._to_image_magnitude(self._to_device(target_batch))  # [B,1,H,W]
+        target_img = self._to_image_magnitude(target_batch)  # [B,1,H,W]
         h, w = target_img.shape[-2], target_img.shape[-1]
         weight = self._coverage_weight(k_traj, h, w)  # [1,1,H,W]
 
@@ -305,9 +339,15 @@ class HamiltonianAcquisitionStrategy(BaseTrainingStrategy, KspaceMixin, Reconstr
         recon_n = recon / peak
         target_n = target_img / peak
 
+        if self._bound_losses is None:
+            self._bound_losses = bind_builder_losses(
+                getattr(self.env, "losses", None), self._recon_entries, type(self).__name__
+            )
+        iteration = resolve_loop_iteration(self)
         g_total = torch.zeros((), device=self.device)
         loss_dict: dict[str, torch.Tensor] = {}
-        for name, fn, wgt in self._recon_loss_specs:
+        for name, fn, _domain in self._bound_losses:
+            wgt = self._get_loss_weight(name, iteration=iteration)
             val = fn(recon_n, target_n)
             g_total = g_total + wgt * val
             loss_dict[f"loss_{name}"] = val.detach()
@@ -321,7 +361,6 @@ class HamiltonianAcquisitionStrategy(BaseTrainingStrategy, KspaceMixin, Reconstr
         loss_dict["loss_hamiltonian_energy_conservation"] = loss_energy.detach()
         loss_dict["loss_gradient_hardware_compliance"] = loss_hardware.detach()
         loss_dict["g_total_loss"] = g_total
-        loss_dict["loss"] = g_total
         return loss_dict
 
     # ------------------------------------------------------------------
@@ -333,6 +372,10 @@ class HamiltonianAcquisitionStrategy(BaseTrainingStrategy, KspaceMixin, Reconstr
         **kwargs: Any,
     ) -> dict[str, float]:
         """Validate: recompute the surrogate recon and report PSNR + diagnostics."""
+        # base.train_step hands the loss the chained target; validation scores the same tensor.
+        target_batch = interleave_complex_channels(
+            apply_pre_loss_target(getattr(self, "adapter_chains", None) or {}, target_batch)
+        )
         with torch.no_grad():
             # #1190: calling ``_compute_losses_impl`` directly bypasses the
             # ``_compute_losses`` wrapper that emits the ``model_output``
@@ -360,7 +403,7 @@ class HamiltonianAcquisitionStrategy(BaseTrainingStrategy, KspaceMixin, Reconstr
 
             traj = self.generator_model(return_energy=True)
             k_traj = traj["k"]
-            target_img = self._to_image_magnitude(self._to_device(target_batch))
+            target_img = self._to_image_magnitude(target_batch)
             h, w = target_img.shape[-2], target_img.shape[-1]
             weight = self._coverage_weight(k_traj, h, w)
             target_k = fft2c(target_img.to(torch.complex64))
@@ -385,14 +428,7 @@ class HamiltonianAcquisitionStrategy(BaseTrainingStrategy, KspaceMixin, Reconstr
 
         computer = getattr(self, "validation_metrics_computer", None)
         if computer is not None:
-            try:
-                computed = computer.compute(recon_n, target_n)
-                result.update({k: float(v) for k, v in computed.items()})
-            except Exception as exc:  # log, don't mask (CLAUDE.md #9)
-                logger.warning(
-                    "[HamiltonianAcquisitionStrategy] validation metrics failed: %s",
-                    exc,
-                )
+            result.update({k: float(v) for k, v in computer.compute(recon_n, target_n).items()})
         return result
 
 

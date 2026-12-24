@@ -15,8 +15,7 @@ import os
 from collections import defaultdict
 from pathlib import Path
 
-import h5py
-import nibabel as nib
+from spectramr.data.readers import containers, headers
 
 # Common cluster mount points
 SEARCH_ROOTS = [
@@ -28,12 +27,10 @@ def inspect_h5(path):
     """Inspect H5 file structure."""
     info = {"type": "h5", "keys": [], "shapes": {}}
     try:
-        with h5py.File(path, "r") as f:
-            info["keys"] = list(f.keys())
-            for k in f.keys():
-                if hasattr(f[k], "shape"):
-                    info["shapes"][k] = f[k].shape
-            info["attrs"] = dict(f.attrs)
+        members = containers.list_members(path)
+        info["keys"] = [m.name for m in members]
+        info["shapes"] = {m.name: m.shape for m in members if m.kind == "dataset"}
+        info["attrs"] = containers.read_attrs(path, arrays=True)
     except Exception as e:
         info["error"] = str(e)
     return info
@@ -43,9 +40,9 @@ def inspect_nifti(path):
     """Inspect NIfTI file headers."""
     info = {"type": "nifti"}
     try:
-        img = nib.load(path)
-        info["shape"] = img.shape
-        info["affine"] = img.affine.tolist()
+        (header,) = headers.nifti_header(Path(path))
+        info["shape"] = header.shape
+        info["affine"] = header.affine.tolist()
     except Exception as e:
         info["error"] = str(e)
     return info
@@ -86,11 +83,6 @@ def scan_directory(root, max_depth=4, sample_size=3):
 
 
 def main():
-    """main.
-
-    Returns:
-        Any: Description.
-    """
     parser = argparse.ArgumentParser(description="Scan cluster for MRI datasets")
     parser.add_argument("--roots", nargs="+", help="Explicit roots to scan")
     parser.add_argument("--deep-scan", action="store_true", help="Scan deeper")

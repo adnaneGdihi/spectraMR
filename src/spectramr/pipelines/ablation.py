@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from spectramr.config.settings import TrainingSettings
+from spectramr.core.execution_ledger import ExecutionLedger
 from spectramr.infrastructure.logging.log_policy import apply_logging_config
 from spectramr.infrastructure.training.builders import DataBuilder
 
@@ -82,10 +83,8 @@ def train_and_score(config: TrainingSettings, device: str | None = None) -> dict
     """
     # Local imports: pulling these at module load would drag the training
     # stack (torch, accelerator) into every importer of the ablation module.
-    from spectramr.pipelines.train import (
-        _summarise_best_metrics_from_csv,
-        run_training_pipeline,
-    )
+    from spectramr.pipelines.training import run_training_pipeline
+    from spectramr.pipelines.training.best_metrics import _summarise_best_metrics_from_csv
 
     result = run_training_pipeline(config, device=device)
     # Only an explicit True is success; an absent flag is unknown (#181).
@@ -111,11 +110,12 @@ def train_and_score(config: TrainingSettings, device: str | None = None) -> dict
     return metrics
 
 
-def run_ablation_pipeline(config_path: Path) -> dict[str, Any]:
+def run_ablation_pipeline(config_path: Path, fractions: list[float]) -> dict[str, Any]:
     """Run legacy ablation pipeline with dataset fraction loaders.
 
     Args:
         config_path: Path to training config YAML
+        fractions: Train-set fractions to build loaders for, e.g. ``[0.1, 0.5, 1.0]``
 
     Returns:
         dict with per-fraction status and error details
@@ -132,7 +132,7 @@ def run_ablation_pipeline(config_path: Path) -> dict[str, Any]:
         "fractions": {},
     }
 
-    loaders = data_builder.build_ablation_subsets().build()
+    loaders = data_builder.build_ablation_subsets(fractions).build()
     for fraction_name, loader in loaders.items():
         try:
             for _ in loader:
@@ -271,6 +271,7 @@ def run_ablation_study(
     baseline_metrics = {}
     if evaluation_fn:
         try:
+            ExecutionLedger.begin_run(source=f"{config_path}:baseline")
             baseline_config = create_ablation_variant(
                 base_config, {}, output_dir=output_dir / "baseline"
             )
@@ -296,6 +297,8 @@ def run_ablation_study(
 
         # Create variant with its own isolated output dir (avoid CSV collision).
         arm_dir = str(ablation_name).replace("/", "_").replace(os.sep, "_")
+        # One ledger run per variant: each builds the global container.
+        ExecutionLedger.begin_run(source=f"{config_path}:{ablation_name}")
         variant_config = create_ablation_variant(
             base_config, ablation_spec, output_dir=output_dir / arm_dir
         )

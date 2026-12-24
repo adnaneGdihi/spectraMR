@@ -16,6 +16,8 @@ from spectramr.infrastructure.checkpointing.layout import CheckpointLayout, Chec
 _STEP_SELECTOR = re.compile(r"step:(\d+)")
 #: Written by the converter before it publishes, removed as its very last action.
 CONVERSION_JOURNAL = ".convert_v1.journal.json"
+#: The schema 1 -> 2 converter's journal, with the same lifetime.
+CONVERSION_JOURNAL_V2 = ".convert_v2.journal.json"
 
 
 class ConversionPendingError(RuntimeError):
@@ -23,9 +25,12 @@ class ConversionPendingError(RuntimeError):
 
 
 def conversion_pending(run_dir: str | Path) -> Path | None:
-    """The journal of an interrupted pre-1.0 conversion, or ``None``."""
-    journal = CheckpointLayout.for_run(run_dir).directory / CONVERSION_JOURNAL
-    return journal if journal.is_file() else None
+    """The journal of an interrupted conversion (either converter), or ``None``."""
+    directory = CheckpointLayout.for_run(run_dir).directory
+    for name in (CONVERSION_JOURNAL, CONVERSION_JOURNAL_V2):
+        if (directory / name).is_file():
+            return directory / name
+    return None
 
 
 def refuse_pending_conversion(run_dir: str | Path) -> None:
@@ -38,12 +43,13 @@ def refuse_pending_conversion(run_dir: str | Path) -> None:
         ConversionPendingError: The converter's journal is present.
     """
     if (journal := conversion_pending(run_dir)) is not None:
-        from spectramr.infrastructure.checkpointing.payload import CONVERTER
+        from spectramr.infrastructure.checkpointing.payload import CONVERTER, CONVERTER_V2
 
+        tool = CONVERTER_V2 if journal.name == CONVERSION_JOURNAL_V2 else CONVERTER
         raise ConversionPendingError(
             f"{journal.parent} holds a partial checkpoint conversion ({journal.name}); its "
             "latest step may be older than the run's. Finish the conversion first: "
-            f"python {CONVERTER} {run_dir}"
+            f"python {tool} {run_dir}"
         )
 
 
@@ -120,6 +126,7 @@ def pre_v1_names(run_dir: str | Path) -> list[str]:
 
 __all__ = [
     "CONVERSION_JOURNAL",
+    "CONVERSION_JOURNAL_V2",
     "ConversionPendingError",
     "conversion_pending",
     "pre_v1_names",

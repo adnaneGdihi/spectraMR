@@ -31,30 +31,19 @@ class UniversalFoundationModel(nn.Module):
     def __init__(
         self,
         in_chans: int = 2,
-        embed_dim: int = 64,
+        embedding_dim: int = 64,
         depths: list[int] = [2, 2, 6, 2],
         num_heads: list[int] = [2, 4, 8, 16],
         window_size: int = 8,
         mask_ratio: float = 0.75,
         acs_radius: int = 4,
     ):
-        """__init__.
-
-        Args:
-            in_chans (int): Description.
-            embed_dim (int): Description.
-            depths (list[int]): Description.
-            num_heads (list[int]): Description.
-            window_size (int): Description.
-            mask_ratio (float): Description.
-            acs_radius (int): Description.
-        """
         super().__init__()
 
         # 1. Backbone: Unified Swin-Mamba-KAN
         self.backbone = SwinMambaKAN(
             in_chans=in_chans,
-            embed_dim=embed_dim,
+            embedding_dim=embedding_dim,
             depths=depths,
             num_heads=num_heads,
             window_size=window_size,
@@ -77,21 +66,7 @@ class UniversalFoundationModel(nn.Module):
         Returns:
             loss: MIM loss (if training)
             x_rec: Reconstructed k-space
-            mask: The mask utilized
-
-        forward method for UniversalFoundationModel.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            mask: The mask utilized"""
         # 1. Masking
         if mask is None:
             # Generate mask and masked input internally
@@ -112,8 +87,7 @@ class UniversalFoundationModel(nn.Module):
 
 
 def create_umr_fm(pretrained: bool = False, **kwargs):
-    """create_umr_fm.
-
+    """
     Args:
         pretrained (bool): If True, load pretrained weights. Not yet available --
             raises NotImplementedError rather than silently returning a

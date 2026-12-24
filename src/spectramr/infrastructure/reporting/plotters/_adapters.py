@@ -19,7 +19,13 @@ def _save_kw(kw: dict) -> dict:
     return {k: kw[k] for k in ("formats", "dpi") if k in kw}
 
 
-def _certificate_summary(df, out_path, *, certificate_paths=None, metadata=None, **kw):
+def _certificate_summary(
+    df, out_path, *, certificate_paths=None, certificates=None, metadata=None, **kw
+):
+    if certificates:
+        return certificate_summary.render_certificate_summary(
+            out_path, certificates=certificates, metadata=metadata, **_save_kw(kw)
+        )
     if not certificate_paths:
         return None
     return certificate_summary.render_certificate_summary(

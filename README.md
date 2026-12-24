@@ -31,26 +31,25 @@
      return 404. It is the shape that looks filled and is dead. -->
 
 spectraMR is a research framework for MRI reconstruction, super-resolution,
-quantitative mapping, and generative modelling. It registers 153 training
-strategies (selectable through 206 `training_mode` spellings), 586 model
-architectures, 217 losses, and a single-source-of-truth MRI physics layer
+quantitative mapping, and generative modelling. It registers 165 training
+strategies (selectable through 186 `training_mode` spellings), 620 model
+architectures, 229 losses, and a single-source-of-truth MRI physics layer
 (centered FFT, Cartesian / VD / radial / NUFFT sampling masks, ESPIRiT and
 SIREN-PINN coil maps, hard / soft data consistency, Bloch / motion / B0 / B1⁻
 simulation).
 
-These are **registration** counts, measured on the shipped package rather than
-estimated, under `pip install spectramr[mri]` -- the install the quick start
-prescribes. They are a property of the *installed extras*, not of the
-distribution: a bare `pip install spectramr` registers **175** models rather than
-586, because a model whose module fails to import is not registered at all
-(loudly -- discovery names the module and the missing package). See
+These are **registration** counts, measured on this version with the optional
+extras installed. A model whose module needs an absent package is not registered
+(discovery names the module and the missing package). See
 [Installation](#installation).
 
-Every registered model, loss, metric and transform is reachable from
-a cold import — 586 / 217 / 211 / 10, cold-probe equal to walk, verified by
-`scripts/maintenance/prove_reachable.py --audit`; the 206 strategy paths are a
-static dict and all 206 resolve. That is a reachability claim, not a validation
-one: it says a config can select the component, not that the component is
+**Data.** Every training, validation and inference run reads, splits, transforms,
+loads and writes its data through
+[`spectramr-io`](https://pypi.org/project/spectramr-io/) (Rust and CUDA). It is a
+required dependency and the only data source: there is no torchio or Python
+fallback.
+
+Registration says a config can select a component, not that the component is
 benchmarked. Per-regime maturity is graded LIVE / PARTIAL / EVAL_ONLY / STUB by
 the `Maturity` ledger, and `docs/known_limitations.rst` records what is known
 not to work. Re-measure rather than quoting these; they move week to week.
@@ -131,7 +130,8 @@ gate a workflow and are imported by nothing under `src/`.
 
 ```bash
 pip install spectramr                 # core only
-pip install spectramr[mri]            # TorchIO, MONAI, nibabel, torchkbnufft, pydicom
+pip install spectramr[mri]            # h5py, MONAI, nibabel, pydicom
+pip install spectramr[eda]            # SimpleITK — repeat-session registration tools
 pip install spectramr[diffusion]      # diffusers — pretrained SD-VAE backbone
 pip install spectramr[viz]            # matplotlib, tensorboard, seaborn, plotly
 pip install spectramr[hpo]            # Optuna
@@ -169,12 +169,11 @@ appends the gencode pairs through `NVCC_APPEND_FLAGS` (which nvcc itself reads),
 defaults to `7.0;8.9` for the clusters' Volta and Ada nodes, and verifies the
 result with `cuobjdump --list-elf` rather than trusting the flags.
 
-`[mri]` is the practical floor, not a convenience. The core install is a
-genuine subset and it is a small one: it registers **175** of the 586 models,
-and `spectramr.infrastructure.training` cannot be imported at all, because the
-dataset layer imports TorchIO unconditionally. `spectramr --help`,
-`spectramr --version` and the loss registry (217, unaffected) still work. Install
-`[mri]` unless you are deliberately vendoring a subset.
+`spectramr-io` comes with every install. Its wheel is for Linux x86_64 (glibc
+2.28 or newer, Python 3.12 or newer) and includes the CUDA backend. On any other
+platform pip builds it from source, which needs a Rust toolchain. `[mri]` adds
+MONAI networks and metrics, and the h5py, nibabel and pydicom used by
+`spectramr inspect` and the offline tools; the loaders do not need it.
 
 A few registered components need a package that no extra installs -- see
 [docs/known_limitations.rst](docs/known_limitations.rst).

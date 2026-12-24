@@ -14,10 +14,10 @@ from spectramr.infrastructure.training.builders import (
     LossBuilder,
     ModelBuilder,
     OptimizationBuilder,
-    PhysicsBuilder,
     TrainingEnvironment,
     TrainingEnvironmentDirector,
 )
+from tests.utils.container_device import container_device
 
 
 class TestModelBuilder:
@@ -34,6 +34,7 @@ class TestModelBuilder:
               out_channels: 1
               model_kwargs:
                 features: [32, 64, 128]
+                depth: 2
 
             training:
               training_mode: reconstruction
@@ -52,13 +53,17 @@ class TestModelBuilder:
                 weight_decay: 0.0
 
             logging:
-              log_dir: /tmp/logs
-              tensorboard_enabled: false
+              sinks:
+                dir: /tmp/logs
+              tracking:
+                enable_tensorboard: false
 
             data:
               dataset_type: synthetic
-              patch_size: [64, 64, 1]
-              batch_size: 4
+              sampling:
+                patch_size: [64, 64, 1]
+              loader:
+                batch_size: 4
             """)
         config_file = tmp_path / "test_config.yaml"
         config_file.write_text(config_yaml)
@@ -125,15 +130,18 @@ class TestOptimizationBuilder:
                 beta1: 0.9
                 beta2: 0.999
                 weight_decay: 0.0
-              use_amp: true
+              precision:
+                enabled: true
               scheduler: null
 
             logging:
-              log_dir: /tmp/logs
+              sinks:
+                dir: /tmp/logs
 
             data:
               dataset_name: test
-              batch_size: 4
+              loader:
+                batch_size: 4
             """)
         config_file = tmp_path / "test_config.yaml"
         config_file.write_text(config_yaml)
@@ -198,18 +206,22 @@ class TestLossBuilder:
                 learning_rate: 0.001
 
             logging:
-              log_dir: /tmp/logs
+              sinks:
+                dir: /tmp/logs
 
             data:
               dataset_name: test
-              batch_size: 4
+              loader:
+                batch_size: 4
 
             losses:
-              reconstruction:
-                enable_l1: true
-                lambda_l1: 10.0
-                enable_l2: true
-                lambda_l2: 1.0
+              policy:
+                output_domain: image
+              # Lambda-only l1/l2 are computed inline by the reconstruction computer, so the
+              # builder builds them only from list entries.
+              image_losses:
+                - {name: l1, weight: 10.0}
+                - {name: l2, weight: 1.0}
             """)
         config_file = tmp_path / "test_config.yaml"
         config_file.write_text(config_yaml)
@@ -228,54 +240,6 @@ class TestLossBuilder:
         assert isinstance(losses["l2"], nn.MSELoss)
 
 
-class TestPhysicsBuilder:
-    """Test PhysicsBuilder independently."""
-
-    @pytest.fixture
-    def simple_config(self, tmp_path):
-        """Create simple config."""
-        config_yaml = textwrap.dedent("""
-            config_version: '1.0'
-            model:
-              model_type: standard_unet
-
-            training:
-              training_mode: reconstruction
-
-            optimization:
-              optimizer:
-                type: adam
-                learning_rate: 0.001
-
-            logging:
-              log_dir: /tmp/logs
-
-            data:
-              dataset_name: test
-              batch_size: 4
-            """)
-        config_file = tmp_path / "test_config.yaml"
-        config_file.write_text(config_yaml)
-        return TrainingSettings.from_yaml(str(config_file))
-
-    def test_build_fft_transformer(self, simple_config):
-        """Test building FFT transformer."""
-        device = torch.device("cpu")
-        builder = PhysicsBuilder(simple_config, device)
-
-        physics = builder.build_fft_transformer().validate().build()
-
-        assert "fft" in physics
-
-    def test_validation_fails_without_fft(self, simple_config):
-        """Test validation fails if FFT not built."""
-        device = torch.device("cpu")
-        builder = PhysicsBuilder(simple_config, device)
-
-        with pytest.raises(ValueError, match="FFT transformer not created"):
-            builder.build()
-
-
 class TestTrainingEnvironmentDirector:
     """Integration test for TrainingEnvironmentDirector."""
 
@@ -290,6 +254,7 @@ class TestTrainingEnvironmentDirector:
               out_channels: 1
               model_kwargs:
                 features: [32, 64]
+                depth: 1
 
             run:
               # The CANONICAL device key, and the only one that takes effect.
@@ -318,23 +283,29 @@ class TestTrainingEnvironmentDirector:
                 beta1: 0.9
                 beta2: 0.999
                 weight_decay: 0.0
-              use_amp: false
+              precision:
+                enabled: false
               scheduler: null
 
             logging:
-              log_dir: /tmp/logs
-              tensorboard_enabled: false
+              sinks:
+                dir: /tmp/logs
+              tracking:
+                enable_tensorboard: false
 
             data:
               dataset_type: synthetic
-              patch_size: [64, 64, 1]
+              sampling:
+                patch_size: [64, 64, 1]
               synthetic_samples: 16
-              batch_size: 4
+              loader:
+                batch_size: 4
 
             losses:
-              reconstruction:
-                enable_l1: true
-                lambda_l1: 1.0
+              policy:
+                output_domain: image
+              image_losses:
+                - {name: l1, weight: 1.0}
             """)
         config_file = tmp_path / "test_config.yaml"
         config_file.write_text(config_yaml)
@@ -342,7 +313,8 @@ class TestTrainingEnvironmentDirector:
 
     def test_build_environment(self, full_config):
         """Test building complete training environment."""
-        director = TrainingEnvironmentDirector(full_config)
+        with container_device():
+            director = TrainingEnvironmentDirector(full_config)
         env = director.build_environment()
 
         # Verify environment structure
@@ -350,7 +322,6 @@ class TestTrainingEnvironmentDirector:
         assert env.models is not None
         assert env.optimizers is not None
         assert env.losses is not None
-        assert env.physics is not None
         assert env.device is not None
         assert env.config is not None
 
@@ -358,11 +329,11 @@ class TestTrainingEnvironmentDirector:
         assert "generator" in env.models
         assert "opt_g" in env.optimizers
         assert "l1" in env.losses
-        assert "fft" in env.physics
 
     def test_environment_immutability(self, full_config):
         """Test that TrainingEnvironment is immutable."""
-        director = TrainingEnvironmentDirector(full_config)
+        with container_device():
+            director = TrainingEnvironmentDirector(full_config)
         env = director.build_environment()
 
         # Should raise error when trying to modify frozen dataclass

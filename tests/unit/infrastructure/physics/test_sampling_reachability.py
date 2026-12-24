@@ -20,6 +20,7 @@ from __future__ import annotations
 import subprocess
 import sys
 
+import numpy as np
 import pytest
 
 from spectramr.infrastructure.physics.sampling import SUPPORTED_ACCELERATION_TYPES
@@ -31,9 +32,13 @@ _PROBE = """
 import sys
 import torch
 
-DIRECTION = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else None
+DIRECTION = sys.argv[1] if sys.argv[1] else None
+PATTERN = sys.argv[2]
 from spectramr.config.schemas.acceleration import AccelerationConfigSchema
-from spectramr.infrastructure.physics.sampling import SUPPORTED_ACCELERATION_TYPES
+from spectramr.infrastructure.physics.sampling import (
+    SUPPORTED_ACCELERATION_TYPES,
+    family_max_acceleration,
+)
 from spectramr.models.diffusion.kspace_process import (
     KSpaceUndersamplingProcess,
     resolve_undersampling_kwargs,
@@ -42,10 +47,13 @@ from spectramr.models.diffusion.kspace_process import (
 failures = []
 for name in sorted(SUPPORTED_ACCELERATION_TYPES):
     block = {
-        "acceleration_type": name, "base_acceleration": 2.0, "max_acceleration": 8.0,
+        "acceleration_type": name, "base_acceleration": 2.0,
+        "max_acceleration": min(8.0, family_max_acceleration(name) or 8.0),
         "center_fraction": 0.04, "min_center_fraction": 0.02, "mask_seed": 42,
         "schedule_type": "linear",
     }
+    if name == "learned_pattern":
+        block["pattern_path"] = PATTERN
     if DIRECTION is not None:
         block["mask_direction"] = DIRECTION
     try:
@@ -76,7 +84,9 @@ print("FAILURES:" + ";".join(failures) if failures else "ALL_OK")
 
 
 @pytest.mark.parametrize("direction", [None, "phase"])
-def test_every_family_is_registered_reachable_and_fires(direction: str | None) -> None:
+def test_every_family_is_registered_reachable_and_fires(
+    direction: str | None, tmp_path
+) -> None:
     """One test, because the three claims are only meaningful together.
 
     Parametrised over ``mask_direction`` because the first version of this probe
@@ -85,8 +95,10 @@ def test_every_family_is_registered_reachable_and_fires(direction: str | None) -
     collided with the axes that accelerator pins itself. A reachability probe
     that exercises only the default knob set is not a reachability probe.
     """
+    pattern = tmp_path / "pattern.npy"
+    np.save(pattern, (np.indices((64, 64)).sum(0) % 2).astype(np.uint8))
     completed = subprocess.run(
-        [sys.executable, "-c", _PROBE, direction or ""],
+        [sys.executable, "-c", _PROBE, direction or "", str(pattern)],
         capture_output=True,
         text=True,
         timeout=600,

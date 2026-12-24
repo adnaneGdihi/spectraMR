@@ -36,6 +36,7 @@ import torch.nn.functional as F
 
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
 from spectramr.infrastructure.physics.multi_acquisition import invert_bssfp_banding
+from spectramr.models.blocks.conv_bn import DoubleConvBNReLU
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
 
@@ -85,36 +86,6 @@ def _extract_marker_phase(marker_prior: torch.Tensor) -> torch.Tensor:
     return torch.atan2(marker_prior[:, 1:2], marker_prior[:, 0:1])
 
 
-class _ConvBlock(nn.Module):
-    """Conv-BN-ReLU × 2."""
-
-    def __init__(self, in_ch: int, out_ch: int) -> None:
-        super().__init__()
-        self.block = nn.Sequential(
-            nn.Conv2d(in_ch, out_ch, 3, padding=1, bias=False),
-            nn.BatchNorm2d(out_ch),
-            nn.ReLU(inplace=True),
-            nn.Conv2d(out_ch, out_ch, 3, padding=1, bias=False),
-            nn.BatchNorm2d(out_ch),
-            nn.ReLU(inplace=True),
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward method for _ConvBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
-        return self.block(x)
-
-
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 # 21. ResNet Unwrap (exp_vf_21) — Phase unwrapping U-Net
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -143,19 +114,18 @@ class ResNetUnwrapGenerator(_Task3Mixin, IGenerator, nn.Module):
         in_channels: int = 2,
         out_channels: int = 2,
         chans: int = 32,
-        **kwargs: Any,
     ) -> None:
         super().__init__()
         # +1 for optional marker phase channel
-        self.enc1 = _ConvBlock(in_channels + 1, chans)
-        self.enc2 = _ConvBlock(chans, chans * 2)
-        self.enc3 = _ConvBlock(chans * 2, chans * 4)
+        self.enc1 = DoubleConvBNReLU(in_channels + 1, chans)
+        self.enc2 = DoubleConvBNReLU(chans, chans * 2)
+        self.enc3 = DoubleConvBNReLU(chans * 2, chans * 4)
         self.pool = nn.MaxPool2d(2)
 
         self.up2 = nn.ConvTranspose2d(chans * 4, chans * 2, 2, stride=2)
-        self.dec2 = _ConvBlock(chans * 4, chans * 2)
+        self.dec2 = DoubleConvBNReLU(chans * 4, chans * 2)
         self.up1 = nn.ConvTranspose2d(chans * 2, chans, 2, stride=2)
-        self.dec1 = _ConvBlock(chans * 2, chans)
+        self.dec1 = DoubleConvBNReLU(chans * 2, chans)
 
         self.head = nn.Conv2d(chans, out_channels, 1)
         _zero_init_conv(self.head)
@@ -165,18 +135,6 @@ class ResNetUnwrapGenerator(_Task3Mixin, IGenerator, nn.Module):
         return "resnet_unwrap"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for ResNetUnwrapGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = _ensure_real_stacked(x)  # guard: complex64 → [B, 2, H, W] real
         marker_prior = kwargs.get("marker_prior")
 
@@ -232,7 +190,6 @@ class BlochSiegertAlgebraicGenerator(_Task3Mixin, IGenerator, nn.Module):
         self,
         in_channels: int = 2,
         out_channels: int = 2,
-        **kwargs: Any,
     ) -> None:
         super().__init__()
         self.k_bs = nn.Parameter(torch.tensor(1.0))
@@ -250,18 +207,6 @@ class BlochSiegertAlgebraicGenerator(_Task3Mixin, IGenerator, nn.Module):
         return "bloch_siegert_algebraic"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for BlochSiegertAlgebraicGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = _ensure_real_stacked(x)  # guard: complex64 → [B, 2, H, W] real
         marker_prior = kwargs.get("marker_prior")
 
@@ -318,7 +263,6 @@ class AFIRatioCNN(_Task3Mixin, IGenerator, nn.Module):
         out_channels: int = 2,
         hidden_dim: int = 64,
         tr_ratio: float = 5.0,
-        **kwargs: Any,
     ) -> None:
         super().__init__()
         self.n = nn.Parameter(torch.tensor(tr_ratio))
@@ -348,18 +292,6 @@ class AFIRatioCNN(_Task3Mixin, IGenerator, nn.Module):
         return torch.arccos(arg)  # [B, 1, H, W]
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for AFIRatioCNN.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = _ensure_real_stacked(x)  # guard: complex64 → [B, 2, H, W] real
         marker_prior = kwargs.get("marker_prior")
         alpha_analytic = self._compute_analytical_alpha(x)
@@ -403,7 +335,6 @@ class DAMTrigFitGenerator(_Task3Mixin, IGenerator, nn.Module):
         in_channels: int = 2,
         out_channels: int = 2,
         num_iters: int = 5,
-        **kwargs: Any,
     ) -> None:
         super().__init__()
         self.num_iters = num_iters
@@ -417,18 +348,6 @@ class DAMTrigFitGenerator(_Task3Mixin, IGenerator, nn.Module):
         return "dam_trigfit"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for DAMTrigFitGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = _ensure_real_stacked(x)  # guard: complex64 → [B, 2, H, W] real
         marker_prior = kwargs.get("marker_prior")
         B, C, H, W = x.shape
@@ -484,7 +403,6 @@ class SiameseEPITracker(_Task3Mixin, IGenerator, nn.Module):
         in_channels: int = 2,
         out_channels: int = 2,
         features: int = 32,
-        **kwargs: Any,
     ) -> None:
         super().__init__()
         self.feature_net = nn.Sequential(
@@ -527,18 +445,6 @@ class SiameseEPITracker(_Task3Mixin, IGenerator, nn.Module):
         return shift
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for SiameseEPITracker.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = _ensure_real_stacked(x)  # guard: complex64 → [B, 2, H, W] real
         marker_prior = kwargs.get("marker_prior")
 
@@ -593,7 +499,6 @@ class PhaseTrackingLSTM(_Task3Mixin, IGenerator, nn.Module):
         out_channels: int = 2,
         hidden_dim: int = 64,
         num_layers: int = 2,
-        **kwargs: Any,
     ) -> None:
         super().__init__()
         self.stem = nn.Conv2d(in_channels, hidden_dim, 3, padding=1)
@@ -615,18 +520,6 @@ class PhaseTrackingLSTM(_Task3Mixin, IGenerator, nn.Module):
         return "phase_tracking_lstm"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for PhaseTrackingLSTM.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = _ensure_real_stacked(x)  # guard: complex64 → [B, 2, H, W] real
         marker_prior = kwargs.get("marker_prior")
         B, C, H, W = x.shape
@@ -680,7 +573,6 @@ class ReciprocityDivisor(_Task3Mixin, IGenerator, nn.Module):
         in_channels: int = 2,
         out_channels: int = 2,
         sigma: float = 3.0,
-        **kwargs: Any,
     ) -> None:
         super().__init__()
         self.sigma = sigma
@@ -715,18 +607,6 @@ class ReciprocityDivisor(_Task3Mixin, IGenerator, nn.Module):
         return "reciprocity_divisor"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for ReciprocityDivisor.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = _ensure_real_stacked(x)  # guard: complex64 → [B, 2, H, W] real
         marker_prior = kwargs.get("marker_prior")
 
@@ -771,7 +651,6 @@ class MRFDictMatcher(_Task3Mixin, IGenerator, nn.Module):
         out_channels: int = 2,
         dict_size: int = 500,
         atom_length: int | None = None,
-        **kwargs: Any,
     ) -> None:
         super().__init__()
         al = atom_length or in_channels
@@ -834,18 +713,6 @@ class MRFDictMatcher(_Task3Mixin, IGenerator, nn.Module):
         return "mrf_dict_matcher"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for MRFDictMatcher.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = _ensure_real_stacked(x)  # guard: complex64 → [B, 2, H, W] real
         marker_prior = kwargs.get("marker_prior")
         B, C, H, W = x.shape
@@ -886,7 +753,6 @@ class BSSFPPeakFinder(_Task3Mixin, IGenerator, nn.Module):
         self,
         in_channels: int = 2,
         out_channels: int = 2,
-        **kwargs: Any,
     ) -> None:
         super().__init__()
         self.spec_net = nn.Sequential(
@@ -903,18 +769,6 @@ class BSSFPPeakFinder(_Task3Mixin, IGenerator, nn.Module):
         return "bssfp_peak_finder"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for BSSFPPeakFinder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = _ensure_real_stacked(x)  # guard: complex64 → [B, 2, H, W] real
         marker_prior = kwargs.get("marker_prior")
 
@@ -1018,14 +872,14 @@ class GraphCutUnwrapGenerator(_Task3Mixin, IGenerator, nn.Module):
         chans: int = 32,
         patch_size: int = 8,
         k: int = 4,
-        **kwargs: Any,
+        use_marker: bool = True,
     ) -> None:
         super().__init__()
         self.patch_size = patch_size
         # use_marker=False zeroes the phase seed (unseeded PRELUDE — the model
         # already does this when ``marker_prior is None``) → paired baseline is
         # one config knob (pitfall #17).
-        self.use_marker = bool(kwargs.get("use_marker", True))
+        self.use_marker = bool(use_marker)
         # zero-init residual ⇒ identity at init by design (learns the residual);
         # opt out of the Tier-2 identity-collapse FP (other probe checks apply).
         self.synthetic_forward_probe_skip = {"identity_collapse"}
@@ -1062,18 +916,6 @@ class GraphCutUnwrapGenerator(_Task3Mixin, IGenerator, nn.Module):
         return "graph_cut_unwrap"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for GraphCutUnwrapGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = _ensure_real_stacked(x)  # guard: complex64 → [B, 2, H, W] real
         B, C, H, W = x.shape
         marker_prior = kwargs.get("marker_prior")
@@ -1178,7 +1020,6 @@ class BSSFPB0Regressor(_Task3Mixin, IGenerator, nn.Module):
         flip_deg: float = 60.0,
         hidden: int = 32,
         use_dft_prior: bool = True,
-        **kwargs: Any,
     ) -> None:
         super().__init__()
         self.in_channels = in_channels

@@ -160,3 +160,16 @@ def test_cdrs_cm_robust_for_zero_centred_metric() -> None:
     # scored maximally unstable (c_m -> 0) the way std/|mean| does (critique M1).
     _, c_m, _ = compute_cdrs([-0.01, 0.01, -0.02, 0.015, -0.005], [])
     assert c_m > 0.3  # robust scale floors the relative dispersion at ~exp(-1)
+
+
+@pytest.mark.parametrize("gaps", [[16, 17, 18, 19], [3, 9, 14]])
+def test_adr_scores_the_finite_levels_and_never_imputes_a_gap(gaps: list[int]) -> None:
+    full = torch.linspace(0, 1, 20, dtype=torch.float64)
+    holed = full.clone()
+    holed[gaps] = float("nan")
+    # A linear metric stays linear with levels missing; a mean-filled gap scored 0.43 / 0.65.
+    assert compute_adr(full) == pytest.approx(1.0)
+    assert compute_adr(holed) > 0.9
+    tail = torch.linspace(0, 1, 20, dtype=torch.float64)[:16]
+    if gaps[0] == 16:
+        assert compute_adr(holed) == pytest.approx(compute_adr(tail))

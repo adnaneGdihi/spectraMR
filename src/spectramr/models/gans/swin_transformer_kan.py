@@ -5,6 +5,7 @@ import torch.nn.functional as F
 from einops import rearrange
 from torch import nn
 
+from spectramr.models.initialization import builds_layers_lazily
 from spectramr.models.layers.kan.kan_convs.kans.kan import KAN
 from spectramr.models.registry import register_model
 
@@ -21,14 +22,6 @@ class EnhancedLayerNorm(nn.Module):
     """
 
     def __init__(self, dim, eps=1e-6, elementwise_affine=True, strategy="pre"):
-        """__init__.
-
-        Args:
-            dim (Any): Description.
-            eps (Any): Description.
-            elementwise_affine (Any): Description.
-            strategy (Any): Description.
-        """
         super().__init__()
         self.strategy = strategy
         self.eps = eps
@@ -59,21 +52,7 @@ class EnhancedLayerNorm(nn.Module):
             layer_fn: Layer function (KAN or attention) to apply
 
         Returns:
-            Normalized output
-
-        forward method for EnhancedLayerNorm.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            layer_fn (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Normalized output"""
         if layer_fn is None:
             # Just apply normalization
             if self.strategy == "sandwich":
@@ -94,6 +73,7 @@ class EnhancedLayerNorm(nn.Module):
         raise ValueError(f"Unknown normalization strategy: {self.strategy}")
 
 
+@builds_layers_lazily("fallback_net is built in forward on a KAN shape error")
 class KANFeedForward(nn.Module):
     """KANFeedForward class."""
 
@@ -105,15 +85,6 @@ class KANFeedForward(nn.Module):
         use_layer_norm=True,
         layer_norm_eps=1e-6,
     ):
-        """__init__.
-
-        Args:
-            dim (Any): Description.
-            hidden_dim (Any): Description.
-            dropout (Any): Description.
-            use_layer_norm (Any): Description.
-            layer_norm_eps (Any): Description.
-        """
         super().__init__()
         self.use_layer_norm = use_layer_norm
 
@@ -134,25 +105,6 @@ class KANFeedForward(nn.Module):
         self.use_kan = True
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for KANFeedForward.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         try:
             # Validate input dimensions and adapt if necessary
             if x.dim() < 2:
@@ -208,14 +160,6 @@ class SimpleWindowAttention(nn.Module):
     """SimpleWindowAttention class."""
 
     def __init__(self, dim, heads, head_dim, window_size):
-        """__init__.
-
-        Args:
-            dim (Any): Description.
-            heads (Any): Description.
-            head_dim (Any): Description.
-            window_size (Any): Description.
-        """
         super().__init__()
         inner_dim = head_dim * heads
         self.heads = heads
@@ -225,27 +169,6 @@ class SimpleWindowAttention(nn.Module):
         self.to_out = nn.Linear(inner_dim, dim)
 
     def forward(self, x, mask=None):
-        """forward.
-
-        Args:
-            x (Any): Description.
-            mask (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for SimpleWindowAttention.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         _b, _n, _, h = *x.shape, self.heads
         qkv = self.to_qkv(x).chunk(3, dim=-1)
         q, k, v = (rearrange(t, "b n (h d) -> b h n d", h=h) for t in qkv)
@@ -278,21 +201,6 @@ class KanSwinBlock(nn.Module):
         use_enhanced_layer_norm=True,
         use_layer_norm_kan=True,
     ):
-        """__init__.
-
-        Args:
-            dim (Any): Description.
-            heads (Any): Description.
-            head_dim (Any): Description.
-            mlp_dim (Any): Description.
-            shifted (Any): Description.
-            window_size (Any): Description.
-            dropout (Any): Description.
-            layer_norm_strategy (Any): Description.
-            layer_norm_eps (Any): Description.
-            use_enhanced_layer_norm (Any): Description.
-            use_layer_norm_kan (Any): Description.
-        """
         super().__init__()
         self.dim = dim
         self.use_enhanced_layer_norm = use_enhanced_layer_norm
@@ -338,117 +246,39 @@ class KanSwinBlock(nn.Module):
         self.dropout = nn.Dropout(dropout)
 
     def forward(self, x):
-        """forward.
+        # Store original for fallback
+        original_x = x
 
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
+        # Validate input shape
+        if x.dim() != 3:
+            logger.debug(f"Warning: Expected 3D input (B, L, C), got {x.shape}")
+            if x.dim() == 2:
+                x = x.unsqueeze(1)  # Add sequence dimension
+            elif x.dim() == 4:
+                b, c, _h, _w = x.shape
+                x = x.view(b, c, -1).permute(0, 2, 1)  # (B, H*W, C)
+            else:
+                return original_x
 
-        forward method for KanSwinBlock.
+        _, _, C = x.shape
 
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
-        try:
-            # Store original for fallback
-            original_x = x
-
-            # Validate input shape
-            if x.dim() != 3:
-                logger.debug(f"Warning: Expected 3D input (B, L, C), got {x.shape}")
-                if x.dim() == 2:
-                    x = x.unsqueeze(1)  # Add sequence dimension
-                elif x.dim() == 4:
-                    b, c, h, w = x.shape
-                    x = x.view(b, c, -1).permute(0, 2, 1)  # (B, H*W, C)
-                else:
-                    return original_x
-
-            b, L, C = x.shape
-
-            # Validate and adapt channel dimensions
-            if self.dim != C:
-                logger.debug(
-                    f"Warning: Input channel dimension {C} doesn't match expected {self.dim}"
-                )
-                if self.dim < C:
-                    x = x[:, :, : self.dim]  # Truncate
-                else:
-                    # Pad with zeros
-                    padding = self.dim - C
-                    x = torch.nn.functional.pad(x, (0, padding))
-                C = self.dim
-
-            # Self-attention with robust error handling
-            try:
-                x_norm = self.norm1(x)
-
-                # Check for CUDA memory availability before attention
-                if torch.cuda.is_available():
-                    # If sequence length is too large, skip attention entirely
-                    # Much lower threshold to prevent OOM (was 1024)
-                    if L > 512:
-                        logger.debug(
-                            f"Warning: Sequence length {L} too large for attention, skipping"
-                        )
-                        # Skip attention entirely
-                    elif hasattr(self.attention, "forward") and hasattr(
-                        self.attention,
-                        "num_heads",
-                    ):
-                        # Use MultiheadAttention with memory check
-                        attn_output, _ = self.attention(x_norm, x_norm, x_norm)
-                        x = x + self.dropout(attn_output)
-                    else:
-                        # Use linear layer fallback
-                        attn_output = self.attention(x_norm)
-                        x = x + self.dropout(attn_output)
-                # CPU fallback
-                elif hasattr(self.attention, "forward") and hasattr(
-                    self.attention,
-                    "num_heads",
-                ):
-                    attn_output, _ = self.attention(x_norm, x_norm, x_norm)
-                    x = x + self.dropout(attn_output)
-                else:
-                    attn_output = self.attention(x_norm)
-                    x = x + self.dropout(attn_output)
-
-            except RuntimeError as attn_error:
-                if "out of memory" in str(attn_error):
-                    logger.debug(f"Warning: Attention failed: {attn_error}")
-                    # Clear cache and skip attention
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
-                else:
-                    logger.debug(f"Warning: Attention failed: {attn_error}")
-
-            # Feed-forward network with robust error handling
-            try:
-                ffn_input = self.norm2(x)
-                ffn_output = self.ffn(ffn_input)
-                x = x + self.dropout(ffn_output)
-            except Exception as ffn_error:
-                logger.debug(f"Warning: FFN failed in Swin block: {ffn_error}")
-                # Skip FFN but continue
-
-            return x
-
-        except Exception as e:
-            logger.debug(f"Warning: Swin transformer block failed: {e}")
+        # Validate and adapt channel dimensions
+        if self.dim != C:
             logger.debug(
-                f"Input shape: {original_x.shape if 'original_x' in locals() else 'unknown'}"
+                f"Warning: Input channel dimension {C} doesn't match expected {self.dim}"
             )
-            # Return input unchanged as safe fallback
-            return original_x if "original_x" in locals() else x
+            if self.dim < C:
+                x = x[:, :, : self.dim]  # Truncate
+            else:
+                # Pad with zeros
+                padding = self.dim - C
+                x = torch.nn.functional.pad(x, (0, padding))
+            C = self.dim
+
+        # Attention and FFN errors, OOM included, propagate: skipping either one
+        # returns a different network's output (non-negotiable 3).
+        x = x + self.dropout(self.attention(self.norm1(x)))
+        return x + self.dropout(self.ffn(self.norm2(x)))
 
 
 @register_model(name="swin_kan_transformer", training_mode="gan")
@@ -458,10 +288,10 @@ class SwinKANGAN(nn.Module):
     def __init__(
         self,
         *,
-        z_dim,
+        latent_dim,
         dim,
         depths,
-        heads,
+        num_heads,
         window_size,
         mlp_dim,
         final_res,
@@ -473,40 +303,22 @@ class SwinKANGAN(nn.Module):
         use_enhanced_layer_norm=True,
         use_layer_norm_kan=True,
     ):
-        """__init__.
-
-        Args:
-            z_dim (Any): Description.
-            dim (Any): Description.
-            depths (Any): Description.
-            heads (Any): Description.
-            window_size (Any): Description.
-            mlp_dim (Any): Description.
-            final_res (Any): Description.
-            patch_size (Any): Description.
-            channels (Any): Description.
-            dropout (Any): Description.
-            layer_norm_strategy (Any): Description.
-            layer_norm_eps (Any): Description.
-            use_enhanced_layer_norm (Any): Description.
-            use_layer_norm_kan (Any): Description.
-        """
         super().__init__()
-        self.z_dim = z_dim
+        self.z_dim = latent_dim
         self.dim = dim
         self.final_res = final_res
         self.patch_size = patch_size
         self.init_res = final_res // (2 ** len(depths))
 
-        self.from_noise = nn.Linear(z_dim, self.init_res * self.init_res * dim)
+        self.from_noise = nn.Linear(latent_dim, self.init_res * self.init_res * dim)
 
         self.layers = nn.ModuleList()
         for i, depth in enumerate(depths):
             for _ in range(depth):
                 block = KanSwinBlock(
                     dim,
-                    heads[i],
-                    dim // heads[i],
+                    num_heads[i],
+                    dim // num_heads[i],
                     mlp_dim,
                     (i % 2 == 1),
                     window_size,
@@ -558,25 +370,6 @@ class SwinKANGAN(nn.Module):
             nn.init.constant_(module.bias, 0)
 
     def forward(self, z):
-        """forward.
-
-        Args:
-            z (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for SwinKANGAN.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            z (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         try:
             # Process noise to initial feature map
             x = self.from_noise(z)
@@ -675,36 +468,16 @@ def get_generator(
     use_layer_norm_kan: bool = True,
     **kwargs,
 ):
-    """get_generator.
-
-    Args:
-        in_channels (int): Description.
-        out_channels (int): Description.
-        z_dim (int): Description.
-        dim (int): Description.
-        depths (list[int] | None): Description.
-        heads (list[int] | None): Description.
-        window_size (int): Description.
-        mlp_dim (int): Description.
-        final_res (int): Description.
-        patch_size (int): Description.
-        layer_norm_strategy (str): Description.
-        layer_norm_eps (float): Description.
-        use_enhanced_layer_norm (bool): Description.
-        use_layer_norm_kan (bool): Description.
-    Returns:
-        Any: Description.
-    """
     if depths is None:
         depths = [1, 1, 1, 1]
     if heads is None:
         heads = [2, 4, 8, 16]
 
     return SwinKANGAN(
-        z_dim=z_dim,
+        latent_dim=z_dim,
         dim=dim,  # Reduced from 192 to 64 for memory efficiency
         depths=depths,  # Reduced from [2, 2, 6, 2] to [1, 1, 1, 1]
-        heads=heads,  # Reduced from [6, 12, 24, 48] to [2, 4, 8, 16]
+        num_heads=heads,  # Reduced from [6, 12, 24, 48] to [2, 4, 8, 16]
         window_size=window_size,  # Reduced from 8 to 4
         mlp_dim=mlp_dim,  # Reduced from 768 to 256
         final_res=final_res,  # Reduced from 256 to 128

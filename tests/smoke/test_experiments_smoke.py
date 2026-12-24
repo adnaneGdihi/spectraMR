@@ -1,6 +1,5 @@
 import glob
 import signal
-import sys
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -57,6 +56,26 @@ def verify_specific_fixes(settings):
         and "multicontrast" in getattr(settings.metadata, "name", "")
     ):
         assert m_config.in_channels == 1, "VAE 32a must have in_channels=1"
+
+
+#: The smoke runs this many iterations; the validation gate must fire inside it.
+SMOKE_ITERATIONS = 2
+
+
+def smoke_loss_logging_and_validation(validation):
+    """The smoke's loss-logging block and its validation block, both schema objects.
+
+    ``model_copy(update=...)`` does not validate, so a dict reaches readers that
+    expect ``LossLoggingConfigSchema`` (``.frequency``). An arm's validation interval
+    exceeds the smoke budget, which the pipeline refuses; validate every step instead.
+    """
+    from spectramr.config.schemas.loss_logging import LossLoggingConfigSchema
+
+    loss_logging = LossLoggingConfigSchema(enabled=False)
+    if validation is None:
+        return loss_logging, None
+    schedule = validation.schedule.model_copy(update={"interval_steps": 1})
+    return loss_logging, validation.model_copy(update={"schedule": schedule})
 
 
 @pytest.mark.parametrize("config_path", CONFIG_FILES)
@@ -129,7 +148,9 @@ def test_experiment_smoke(config_path, tmp_path):
     new_metrics = safe_update(get_attr(settings, "metrics"), {"enable_tracking": False})
 
     # Update Validation
-    new_validation = safe_update(get_attr(settings, "validation"), {"enable_visualization": True})
+    loss_logging, new_validation = smoke_loss_logging_and_validation(
+        get_attr(settings, "validation")
+    )
 
     # Construction update dict for top-level settings (Handling new schema)
     # We must check if 'training' exists and update it, otherwise safe loop won't terminate
@@ -139,13 +160,13 @@ def test_experiment_smoke(config_path, tmp_path):
     t_config = get_attr(settings, "training")
     if t_config:
         new_training = t_config.model_copy(
-            update={"max_iterations": 2, "epochs": 1, "max_steps": 2}
+            update={"max_iterations": SMOKE_ITERATIONS, "epochs": 1, "max_steps": SMOKE_ITERATIONS}
         )
     else:
         # Fallback for old configs if any (though migration should have happened)
         pass
 
-    updates = {"logging": new_logging, "loss_logging": {"enabled": False}}
+    updates = {"logging": new_logging, "loss_logging": loss_logging}
 
     if new_training:
         updates["training"] = new_training

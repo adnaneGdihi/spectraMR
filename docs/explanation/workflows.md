@@ -307,7 +307,7 @@ regime's `required_axes` are absent from what the arm exposes — e.g.
 `mri_functional` (needs `TEMPORAL`) on `dataset_type: image` (exposes none).
 
 Axes resolve by **two routes, declared first** (both in
-`spectramr.data.datasets.axis_exposure`):
+`spectramr.data.axis_exposure`):
 
 1. **declared** — `declared_axes_for(data_cfg)` reads a per-*arm* statement the
    config layer already validated: today `data.bart.bart_dim_map`, which

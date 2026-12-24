@@ -25,15 +25,19 @@ from __future__ import annotations
 import pytest
 import torch
 
+from tests.utils.tkbn_oracle import require_tkbn
+
 # ---------------------------------------------------------------------------
 # Guard: importorskip makes the test skip rather than error on import.
 # ---------------------------------------------------------------------------
-tkbn = pytest.importorskip("torchkbnufft")
+tkbn = require_tkbn()
 
 from spectramr.infrastructure.physics.nufft_ops import (  # noqa: E402
     GoldenAngleTrajectory,
     NUFFTForwardModel,
 )
+
+pytestmark = pytest.mark.differential
 
 # ---------------------------------------------------------------------------
 # Test parameters

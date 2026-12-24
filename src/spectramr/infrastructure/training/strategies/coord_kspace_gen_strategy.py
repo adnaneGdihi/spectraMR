@@ -23,20 +23,38 @@ target k-space coordinates is observed (the ULF setting).
 
 from __future__ import annotations
 
+from dataclasses import replace
+from functools import lru_cache
 from typing import Any
 
 import torch
 import torch.nn.functional as F
 
+from spectramr.data.batch_types import read_batch_field
 from spectramr.infrastructure.distributed.owned_modules import OWNED_PARAM_GROUP
 
 from .diffusion import DiffusionTrainingStrategy
-from .mixins.utils import pick_present
 from .owned_param_groups import add_owned_param_group
+
+
+@lru_cache(maxsize=8)
+def _radial_bins(
+    h: int, w: int, n_bins: int, device: torch.device
+) -> list[tuple[int, torch.Tensor]]:
+    """``(bin, flat pixel indices)`` of each non-empty radial bin; one host read per grid size."""
+    yy, xx = torch.meshgrid(
+        torch.linspace(-1, 1, h, device=device), torch.linspace(-1, 1, w, device=device), indexing="ij"
+    )
+    r = torch.sqrt(xx**2 + yy**2)
+    bin_idx = (r * (n_bins - 1)).long().clamp(0, n_bins - 1).reshape(-1)
+    members = [(b, (bin_idx == b).nonzero().squeeze(1)) for b in range(n_bins)]
+    return [(b, idx) for b, idx in members if idx.numel()]
 
 
 class CoordKSpaceGenStrategy(DiffusionTrainingStrategy):
     """Coordinate-conditioned k-space generative strategy with SIREN INR."""
+
+    capabilities = replace(DiffusionTrainingStrategy.capabilities, paradigm="coord_kspace_gen")
 
     # parallel_compat: The SIREN is a bare group on opt_g, refused under ddp. It is built and run
     # only for a batch that carries k-space, and rebuilt when coords/contrast_id change, so
@@ -83,20 +101,10 @@ class CoordKSpaceGenStrategy(DiffusionTrainingStrategy):
     @staticmethod
     def _radial_profile(mag: torch.Tensor, n_bins: int = 16) -> torch.Tensor:
         B, _, H, W = mag.shape
-        yy, xx = torch.meshgrid(
-            torch.linspace(-1, 1, H, device=mag.device),
-            torch.linspace(-1, 1, W, device=mag.device),
-            indexing="ij",
-        )
-        r = torch.sqrt(xx**2 + yy**2)
-        bin_idx = (r * (n_bins - 1)).long().clamp(0, n_bins - 1)
         prof = mag.new_zeros(B, n_bins)
-        flat = mag.reshape(B, -1)
-        idx_flat = bin_idx.reshape(-1)
-        for b in range(n_bins):
-            mask = idx_flat == b
-            if mask.any():
-                prof[:, b] = flat[:, mask].mean(dim=1)
+        flat = mag.flatten(2)  # each coil has its own profile; the coils are averaged
+        for b, members in _radial_bins(H, W, n_bins, mag.device):
+            prof[:, b] = flat.index_select(2, members).mean(dim=2).mean(dim=1)
         return prof
 
     def _compute_losses_impl(
@@ -112,34 +120,38 @@ class CoordKSpaceGenStrategy(DiffusionTrainingStrategy):
             input_batch=input_batch, target_batch=target_batch, epoch=epoch, **kwargs
         )
         batch = self._resolve_legacy_batch(input_batch, kwargs)
-        if not isinstance(batch, dict):
-            return base
-
-        real_k = pick_present(batch.get("kspace"), batch.get("kspace_target"))
+        # ``kspace`` is an image-domain alias in the subject builder; only measured_kspace is k-space.
+        real_k = read_batch_field(batch, "measured_kspace")
         if real_k is None:
+            if self.lambda_dc > 0.0 or self.lambda_radial > 0.0:
+                raise ValueError(
+                    "coord_kspace_gen requires batch['measured_kspace'] (the acquired k-space, "
+                    "e.g. from the m4raw dataset); without it the SIREN k-space terms would "
+                    "run on an image or be silently dropped."
+                )
             return base
+        if not torch.is_complex(real_k) and real_k.shape[1] % 2 == 0:
+            real_k = torch.complex(real_k[:, 0::2], real_k[:, 1::2])
 
-        coords = batch.get("coords")
-        contrast_id = batch.get("contrast_id")
+        coords = read_batch_field(batch, "coords")
+        contrast_id = read_batch_field(batch, "contrast_id")
         if coords is None:
             from spectramr.models.blocks.siren_inr import kspace_coordinate_grid
 
-            B, C, H, W = real_k.shape
-            coords = kspace_coordinate_grid(H, W, real_k.device).unsqueeze(0).expand(B, -1, -1)
+            # One row: every item shares the grid, so the SIREN's output is expanded instead.
+            coords = kspace_coordinate_grid(*real_k.shape[-2:], real_k.device).unsqueeze(0)
 
+        B, _, H, W = real_k.shape
         in_features = coords.shape[-1] + (1 if contrast_id is not None else 0)
         if contrast_id is not None:
-            cid = contrast_id.view(-1, 1, 1).expand(coords.shape[0], coords.shape[1], 1)
-            coords = torch.cat([coords, cid.float()], dim=-1)
+            cid = contrast_id.view(-1, 1, 1).expand(B, coords.shape[1], 1)
+            coords = torch.cat([coords.expand(B, -1, -1), cid.float()], dim=-1)
 
         siren = self._ensure_siren(in_features, real_k.device)
-        out = siren(coords)  # (B, N, 2)
-        re = out[..., 0]
-        im = out[..., 1]
-        B, C, H, W = real_k.shape
-        pred_k = torch.complex(re, im).view(B, 1, H, W).expand_as(real_k)
+        out = siren(coords)  # (1 or B, N, 2)
+        pred_k = torch.complex(out[..., 0], out[..., 1]).view(-1, 1, H, W).expand_as(real_k)
 
-        mask = batch.get("kspace_mask")
+        mask = read_batch_field(batch, "kspace_mask")
         if mask is not None:
             dc = self.lambda_dc * ((pred_k - real_k).abs() * mask).pow(2).mean()
         else:

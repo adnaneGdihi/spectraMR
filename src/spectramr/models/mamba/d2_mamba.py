@@ -63,15 +63,6 @@ class D2MambaBlock(nn.Module):
         expand: int = 2,
         dropout: float = 0.0,
     ) -> None:
-        """__init__.
-
-        Args:
-            d_model (int): Description.
-            d_state (int): Description.
-            d_conv (int): Description.
-            expand (int): Description.
-            dropout (float): Description.
-        """
         super().__init__()
         self.d_model = d_model
 
@@ -305,21 +296,17 @@ class D2MambaBlock(nn.Module):
     def _get_zorder_indices(H: int, W: int, device: torch.device) -> torch.Tensor:
         """Generate Z-order (Morton) curve indices."""
 
-        def interleave_bits(x: int, y: int) -> int:
-            """Interleave bits of x and y for Morton code."""
-            z = 0
-            for i in range(16):  # Support up to 65536 x 65536
-                z |= ((x & (1 << i)) << i) | ((y & (1 << i)) << (i + 1))
+        def spread_bits(v: torch.Tensor) -> torch.Tensor:
+            """Move bit i of ``v`` to bit 2i (up to 65536 per side)."""
+            z = torch.zeros_like(v)
+            for i in range(16):
+                z |= (v & (1 << i)) << i
             return z
 
-        # Generate Morton codes for each position
-        morton_codes = []
-        for i in range(H):
-            for j in range(W):
-                morton_codes.append(interleave_bits(j, i))
-
-        morton_tensor = torch.tensor(morton_codes, device=device)
-        indices = torch.argsort(morton_tensor)
+        # Morton code of (row, col): column bits on even positions, row bits on odd ones.
+        rows = spread_bits(torch.arange(H, dtype=torch.int64, device=device)) << 1
+        cols = spread_bits(torch.arange(W, dtype=torch.int64, device=device))
+        indices = torch.argsort((rows[:, None] | cols[None, :]).flatten())
 
         return indices
 
@@ -345,15 +332,6 @@ class D2Mamba(nn.Module):
         depths: tuple[int, ...] = (2, 2, 4, 2),
         d_state: int = 16,
     ) -> None:
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            base_dim (int): Description.
-            depths (tuple[int, ...]): Description.
-            d_state (int): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels

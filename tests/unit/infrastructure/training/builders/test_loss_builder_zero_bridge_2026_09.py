@@ -97,7 +97,10 @@ class TestItDoesNotOverreach:
     def test_a_kspace_loss_under_kspace_losses_is_fine(self, base_text, tmp_path) -> None:
         """`null_space_content` is registered `kspace` and belongs exactly where
         it is; a guard that fired here would be worse than no guard."""
-        built = _build(tmp_path, base_text)
+        # The arm ships this loss switched off (loss v2), so switch it on to build it.
+        head, name, tail = base_text.partition("  - name: null_space_content\n")
+        assert name and "enabled: false" in tail
+        built = _build(tmp_path, head + name + tail.replace("enabled: false", "enabled: true", 1))
         assert "null_space_content" in built
 
     def test_a_self_bridging_loss_under_kspace_losses_is_fine(self, base_text, tmp_path) -> None:

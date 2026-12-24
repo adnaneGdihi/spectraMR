@@ -43,22 +43,6 @@ class AttentionConfig:
         causal: bool = False,
         scale: float | None = None,
     ):
-        """__init__.
-
-        Args:
-            backend (str): Description.
-            use_flash_attention (bool): Description.
-            use_xformers (bool): Description.
-            use_memory_efficient (bool): Description.
-            flash_attention_version (str): Description.
-            xformers_version (str): Description.
-            enable_math_sdp (bool): Description.
-            enable_flash_sdp (bool): Description.
-            enable_mem_efficient_sdp (bool): Description.
-            dropout (float): Description.
-            causal (bool): Description.
-            scale (Optional[float]): Description.
-        """
         self.backend = backend
         self.use_flash_attention = use_flash_attention
         self.use_xformers = use_xformers
@@ -82,11 +66,6 @@ class AttentionWrapper:
     """
 
     def __init__(self, config: AttentionConfig | None = None):
-        """__init__.
-
-        Args:
-            config (Optional[AttentionConfig]): Description.
-        """
         self.config = config or AttentionConfig()
         self._backends_available = self._check_available_backends()
         self._selected_backend = self._select_best_backend()
@@ -533,15 +512,6 @@ class EfficientAttentionLayer(nn.Module):
         bias: bool = True,
         attention_config: AttentionConfig | None = None,
     ):
-        """__init__.
-
-        Args:
-            embed_dim (int): Description.
-            num_heads (int): Description.
-            dropout (float): Description.
-            bias (bool): Description.
-            attention_config (Optional[AttentionConfig]): Description.
-        """
         super().__init__()
 
         self.embed_dim = embed_dim
@@ -575,21 +545,7 @@ class EfficientAttentionLayer(nn.Module):
             **kwargs: Additional arguments
 
         Returns:
-            Output tensor [batch, seq_len, embed_dim]
-
-        forward method for EfficientAttentionLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            attn_mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Output tensor [batch, seq_len, embed_dim]"""
         batch_size, seq_len, _ = x.shape
 
         # Project to queries, keys, values

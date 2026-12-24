@@ -14,17 +14,10 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from spectramr.domain.entities.optional_imports import OptionalDependencies
-
-OPTIONAL = OptionalDependencies()
-
 
 def test_evaluate_registration_shape_mismatch():
     """Test that _evaluate_registration handles different-sized volumes."""
-    nib = OPTIONAL.get_nibabel()
-    if nib is None:
-        print("⚠️  nibabel not available, skipping test")
-        return
+    from tests.utils import nifti_fixture as nii
 
     # Create mock preprocessor with device attribute
     class MockPreprocessor:
@@ -34,8 +27,8 @@ def test_evaluate_registration_shape_mismatch():
 
         def _evaluate_registration(self, fixed_path, moving_path, contrast):
             """Simplified version of the fixed method for testing."""
-            fixed = nib.load(str(fixed_path)).get_fdata()
-            moving = nib.load(str(moving_path)).get_fdata()
+            fixed = nii.load(str(fixed_path)).get_fdata()
+            moving = nii.load(str(moving_path)).get_fdata()
 
             # Handle shape mismatch by using overlapping region
             if fixed.shape != moving.shape:
@@ -121,10 +114,10 @@ def test_evaluate_registration_shape_mismatch():
         moving_path = tmp_path / "moving.nii.gz"
 
         # Save as NIfTI
-        fixed_img = nib.Nifti1Image(fixed_data, affine=np.eye(4))
-        moving_img = nib.Nifti1Image(moving_data, affine=np.eye(4))
-        nib.save(fixed_img, str(fixed_path))
-        nib.save(moving_img, str(moving_path))
+        fixed_img = nii.Nifti1Image(fixed_data, affine=np.eye(4))
+        moving_img = nii.Nifti1Image(moving_data, affine=np.eye(4))
+        nii.save(fixed_img, str(fixed_path))
+        nii.save(moving_img, str(moving_path))
 
         # Test the fixed method
         preprocessor = MockPreprocessor()

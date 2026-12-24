@@ -5,7 +5,6 @@ Generates an image via a spatial deformation field, enforcing diffeomorphic cons
 on the tissue topology mapping between 64mT and 3T MRI contrasts.
 """
 
-from typing import Any
 
 import torch
 import torch.nn as nn
@@ -32,7 +31,6 @@ class DiffeomorphicSynthesisNet(IGenerator, nn.Module):
         out_channels: int = 2,
         spatial_dims: int = 2,
         bilinear: bool = False,
-        **kwargs: Any,
     ):
         """Initialize the Diffeomorphic Synthesis Network.
 
@@ -62,13 +60,17 @@ class DiffeomorphicSynthesisNet(IGenerator, nn.Module):
         self.down3 = create_block(down_type, in_channels=256, out_channels=512 // factor)
 
         # Deformation Head (Decoder)
+        # unet_up takes its pre-concat width (the upsampled input), so under bilinear
+        # upsampling it is the encoder width divided by factor.
         self.def_up1 = create_block(
-            up_type, in_channels=512, out_channels=256 // factor, bilinear=bilinear
+            up_type, in_channels=512 // factor, out_channels=256 // factor, bilinear=bilinear
         )
         self.def_up2 = create_block(
-            up_type, in_channels=256, out_channels=128 // factor, bilinear=bilinear
+            up_type, in_channels=256 // factor, out_channels=128 // factor, bilinear=bilinear
         )
-        self.def_up3 = create_block(up_type, in_channels=128, out_channels=64, bilinear=bilinear)
+        self.def_up3 = create_block(
+            up_type, in_channels=128 // factor, out_channels=64, bilinear=bilinear
+        )
 
         # Output deformation field (dx, dy)
         self.def_outc = nn.Conv2d(64, spatial_dims, kernel_size=3, padding=1)
@@ -79,12 +81,14 @@ class DiffeomorphicSynthesisNet(IGenerator, nn.Module):
 
         # Image Head (Decoder) - Refines features warped by the deformation field
         self.img_up1 = create_block(
-            up_type, in_channels=512, out_channels=256 // factor, bilinear=bilinear
+            up_type, in_channels=512 // factor, out_channels=256 // factor, bilinear=bilinear
         )
         self.img_up2 = create_block(
-            up_type, in_channels=256, out_channels=128 // factor, bilinear=bilinear
+            up_type, in_channels=256 // factor, out_channels=128 // factor, bilinear=bilinear
         )
-        self.img_up3 = create_block(up_type, in_channels=128, out_channels=64, bilinear=bilinear)
+        self.img_up3 = create_block(
+            up_type, in_channels=128 // factor, out_channels=64, bilinear=bilinear
+        )
 
         self.img_outc = create_block(
             "unet_out_conv",
@@ -101,20 +105,7 @@ class DiffeomorphicSynthesisNet(IGenerator, nn.Module):
         """Standard forward pass returning only the synthesized image.
 
         Args:
-            x: Input tensor [B, C, H, W]
-
-        forward method for DiffeomorphicSynthesisNet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            x: Input tensor [B, C, H, W]"""
         # When called directly (e.g. inference), we only care about the final image
         image, _ = self._forward_impl(x)
         return image

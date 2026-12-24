@@ -26,10 +26,15 @@ claim beyond that series.
 
 from __future__ import annotations
 
+import functools
+
 import torch
+
+from spectramr.config.schemas.data import M4RAW_DATASET_TYPES
 
 #: Coil count this covariance describes. M4Raw is a 4-channel head coil.
 M4RAW_NUM_COILS = 4
+
 
 # Pooled Hermitian covariance E[d d^H] of the PHASE-ALIGNED difference of two
 # repetitions, d = rep_j * exp(-i*phi) - rep_0, measured over 32 repetition
@@ -87,8 +92,9 @@ def measured_difference_covariance(
     dtype: torch.dtype = torch.complex64,
 ) -> torch.Tensor:
     """The covariance as measured: ``E[d d^H]`` for a phase-aligned rep pair."""
-    real = torch.tensor(_DIFF_COV_REAL, dtype=torch.float64)
-    imag = torch.tensor(_DIFF_COV_IMAG, dtype=torch.float64)
+    # The literal is built on the CPU, not the ambient default device (a meta build has no data).
+    real = torch.tensor(_DIFF_COV_REAL, dtype=torch.float64, device="cpu")
+    imag = torch.tensor(_DIFF_COV_IMAG, dtype=torch.float64, device="cpu")
     return torch.complex(real, imag).to(device=device, dtype=dtype)
 
 
@@ -100,136 +106,53 @@ def single_repetition_covariance(
     return measured_difference_covariance(device=device, dtype=dtype) * _DIFF_TO_SINGLE_REP
 
 
+@functools.cache
+def committed_raw_sigma() -> float:
+    """``sqrt(trace(Sigma_1rep) / C)`` in raw scanner units, computed once on the CPU."""
+    sigma2 = single_repetition_covariance(device="cpu", dtype=torch.complex128)
+    return float(torch.diagonal(sigma2).real.mean().sqrt())
+
+
+def committed_noise_sigma(
+    kspace_scale: torch.Tensor, num_coils: int, dataset_type: str
+) -> torch.Tensor:
+    """Per-sample complex noise std of one repetition, in the normalised k-space's units.
+
+    ``sqrt(trace(Sigma_1rep) / C) / kspace_scale``: the coil-mean ``E|n|^2`` of the
+    committed matrix, carried through the loader's percentile divide the same way
+    recorrupted inference carries it. This is the ``sigma`` a Wiener DC layer
+    compares the coil-mean measured power against, before any ``log1p``. Runs every
+    step, so it is one device-side divide by a cached constant, with no host sync.
+
+    Args:
+        kspace_scale: ``[B]`` (or scalar) scale the loader divided the raw k-space by
+            (floored at ``eps`` by ``KSpaceNormalizationSpec``, so never zero).
+        num_coils: Physical coils in the served k-space; must be :data:`M4RAW_NUM_COILS`.
+        dataset_type: The arm's ``data.dataset_type``; must be an M4Raw type, since a
+            4-coil dataset from another scanner has a different noise covariance.
+
+    Raises:
+        ValueError: on a dataset or coil count the committed matrix does not describe.
+    """
+    if dataset_type not in M4RAW_DATASET_TYPES:
+        raise ValueError(
+            f"the committed noise covariance was measured on M4Raw; data.dataset_type is "
+            f"{dataset_type!r}, not one of {sorted(M4RAW_DATASET_TYPES)}. Use "
+            "physics.data_consistency.noise_sigma_source: estimate for this arm."
+        )
+    if int(num_coils) != M4RAW_NUM_COILS:
+        raise ValueError(
+            f"the committed M4Raw noise covariance describes {M4RAW_NUM_COILS} coils, "
+            f"the served k-space has {num_coils}; it cannot set this arm's DC noise level."
+        )
+    scale = torch.as_tensor(kspace_scale).reshape(-1).to(torch.float32)
+    return committed_raw_sigma() / scale
+
+
 def coil_sigmas(device: torch.device | str | None = None) -> torch.Tensor:
     """Per-coil, per-component sigma of one repetition (the reported numbers)."""
     diag = measured_difference_covariance(device=device, dtype=torch.complex128).diagonal()
     return (diag.real.sqrt() / 2.0).float()
-
-
-class M4RawNoiseSampler:
-    """Draws correlated complex Gaussian k-space noise and applies R2R.
-
-    The draw is a Cholesky transform of standard circular complex noise:
-    ``z = L w`` with ``L L^H = Sigma`` and ``E[w w^H] = I``, giving
-    ``E[z z^H] = L I L^H = Sigma`` exactly, including the inter-coil coupling.
-
-    Args:
-        covariance: ``Sigma_n`` for one repetition. Defaults to the measured
-            M4Raw matrix. Supply a re-measured one for a different series.
-        alpha: R2R recorruption strength. Cancels from the decorrelation, so it
-            trades variance between the halves rather than introducing bias.
-    """
-
-    def __init__(
-        self,
-        covariance: torch.Tensor | None = None,
-        alpha: float = 1.0,
-    ) -> None:
-        if alpha <= 0.0:
-            raise ValueError(f"R2R alpha must be > 0 (it divides the target), got {alpha}.")
-        cov = single_repetition_covariance() if covariance is None else covariance
-        if cov.ndim != 2 or cov.shape[0] != cov.shape[1]:
-            raise ValueError(f"covariance must be a square matrix, got shape {tuple(cov.shape)}.")
-        if not torch.is_complex(cov):
-            raise TypeError(
-                "covariance must be complex: the measured inter-coil coupling carries "
-                "~55 deg of phase, and a real matrix silently drops 43 % of its magnitude."
-            )
-        self.alpha = float(alpha)
-        self._cov = cov
-        # Cholesky in float64 -- the matrix is near-singular in no direction, but
-        # the factor is computed once and reused for every sample, so precision
-        # here is free and a wrong factor is undetectable downstream.
-        self._chol = torch.linalg.cholesky(cov.to(torch.complex128))
-
-    @property
-    def num_coils(self) -> int:
-        """Coil count this sampler's covariance describes."""
-        return int(self._cov.shape[0])
-
-    def sample(
-        self,
-        shape: tuple[int, ...],
-        support_mask: torch.Tensor,
-        generator: torch.Generator | None = None,
-        device: torch.device | str | None = None,
-        dtype: torch.dtype = torch.complex64,
-    ) -> torch.Tensor:
-        """Draw ``z ~ CN(0, Sigma)`` shaped ``(..., C, H, W)``, masked to support.
-
-        Args:
-            shape: Target shape. ``shape[-3]`` must equal :attr:`num_coils`.
-            support_mask: Boolean mask over the SAMPLED k-space, broadcastable to
-                ``shape[-2:]``. Required, never defaulted: roughly 24 % of M4Raw
-                phase-encode columns are exact zeros (partial phase FOV), and
-                writing noise into one fabricates a line the scanner never
-                acquired.
-            generator: Torch generator, for reproducible draws.
-            device: Device for the returned tensor.
-            dtype: Complex dtype for the returned tensor.
-        """
-        if len(shape) < 3:
-            raise ValueError(f"shape must be at least (C, H, W), got {shape}.")
-        n_coils = shape[-3]
-        if n_coils != self.num_coils:
-            raise ValueError(
-                f"coil dimension shape[-3]={n_coils} does not match the covariance "
-                f"({self.num_coils} coils). The R2R identity Sigma_z = Sigma_n holds "
-                "per coil; mismatched coils mean the wrong noise model, not a "
-                "broadcastable one. Serve the coils uncombined "
-                "(data.coils.processing_mode: none)."
-            )
-        if support_mask.dtype != torch.bool:
-            raise TypeError(f"support_mask must be a bool tensor, got {support_mask.dtype}.")
-
-        # Draw standard circular complex noise with E|w|^2 = 1, coil-last so the
-        # Cholesky mixes along the coil axis.
-        lead = tuple(shape[:-3]) + tuple(shape[-2:])
-        w_shape = (*lead, n_coils)
-        real = torch.randn(w_shape, generator=generator, device=device, dtype=torch.float64)
-        imag = torch.randn(w_shape, generator=generator, device=device, dtype=torch.float64)
-        w = torch.complex(real, imag) / (2.0**0.5)
-
-        # z_i = sum_j L_ij w_j  ==  w @ L^T for coil-last row vectors.
-        chol = self._chol.to(device=w.device)
-        z = w @ chol.transpose(-1, -2)
-
-        # (..., H, W, C) -> (..., C, H, W)
-        z = z.movedim(-1, -3).to(dtype)
-        return z * support_mask.to(z.device)
-
-    def recorrupt(
-        self,
-        kspace: torch.Tensor,
-        support_mask: torch.Tensor,
-        generator: torch.Generator | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Split one noisy acquisition into an R2R ``(input, target)`` pair.
-
-        Returns ``(y + alpha*z, y - z/alpha)``. The halves are uncorrelated by
-        construction, so an L1/L2 loss between the network's output on the first
-        and the second is minimised by the clean image.
-
-        NOTE: this is a second-moment identity. A per-acquisition artefact (an
-        interference spike, a gradient glitch) sits in ``y`` and therefore in
-        BOTH halves with the SAME sign, so the minimiser becomes ``x + s`` and
-        the network is trained to keep it. Only genuinely independent
-        acquisitions decorrelate that -- see ``data.target_mode: rep_pair``.
-        """
-        if not torch.is_complex(kspace):
-            raise TypeError(
-                f"recorrupt expects complex k-space, got {kspace.dtype}. The noise model "
-                "is circular complex; splitting real/imag channels first would apply it "
-                "to half the signal."
-            )
-        z = self.sample(
-            tuple(kspace.shape),
-            support_mask=support_mask,
-            generator=generator,
-            device=kspace.device,
-            dtype=kspace.dtype,
-        )
-        return kspace + self.alpha * z, kspace - z / self.alpha
 
 
 def estimate_covariance_from_repetitions(
@@ -280,8 +203,8 @@ def _coil_covariance(x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
 
 __all__ = [
     "M4RAW_NUM_COILS",
-    "M4RawNoiseSampler",
     "coil_sigmas",
+    "committed_noise_sigma",
     "estimate_covariance_from_repetitions",
     "measured_difference_covariance",
     "single_repetition_covariance",

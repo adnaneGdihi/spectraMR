@@ -823,3 +823,223 @@ def test_channel_attention_below_the_reduction_ratio_keeps_a_live_gate() -> None
             layer.weight.fill_(0.1)  # a parameter setting the old 0-width gate could not express
         gains = block(x) / x
     assert not torch.allclose(gains, torch.full_like(gains, 0.5))
+
+
+def _permutation_error(block: nn.Module, x: torch.Tensor) -> float:
+    n = x.shape[-2] * x.shape[-1]
+    perm = torch.randperm(n, generator=torch.Generator().manual_seed(1))
+    inv = torch.argsort(perm)
+    with torch.no_grad():
+        ref = block(x)
+        out = block(x.flatten(2)[:, :, perm].reshape(x.shape)).flatten(2)[:, :, inv]
+    return float((out.reshape(x.shape) - ref).norm() / ref.norm())
+
+
+_POSITIONAL_BLOCKS = [
+    pytest.param(
+        lambda pos: LinearAttention(16, zero_init_output=False, positional=pos), id="self"
+    ),
+    pytest.param(
+        lambda pos: KernelizedAttention(16, num_heads=4, zero_init_output=False, positional=pos),
+        id="kernelized",
+    ),
+]
+
+
+@pytest.mark.parametrize("make", _POSITIONAL_BLOCKS)
+def test_grid_code_breaks_permutation_equivariance_only_when_on(make) -> None:
+    torch.manual_seed(0)
+    x = torch.randn(2, 16, 8, 8)
+    assert _permutation_error(make("none").eval(), x) < 1e-5
+    assert _permutation_error(make("kspace_grid").eval(), x) > 1e-4
+
+
+@pytest.mark.parametrize("make", _POSITIONAL_BLOCKS)
+def test_grid_code_projection_receives_gradient_and_unknown_mode_raises(make) -> None:
+    torch.manual_seed(0)
+    block = make("kspace_grid")
+    block(torch.randn(2, 16, 8, 8)).pow(2).sum().backward()
+    assert block.positional_code.proj.weight.grad.abs().sum() > 0
+    with pytest.raises(ValueError, match="unknown positional"):
+        make("learned")
+
+
+@pytest.mark.parametrize("make", _POSITIONAL_BLOCKS)
+def test_positional_off_keeps_the_state_dict_and_on_stamps_a_version(make) -> None:
+    from spectramr.domain.exceptions import ConfigurationError
+
+    off, on = make("none"), make("kspace_grid")
+    assert "attention_arch_version" not in off.state_dict()
+    assert not any("positional" in k for k in off.state_dict())
+    with pytest.raises(ConfigurationError, match="attention architecture v1"):
+        on.load_state_dict(off.state_dict(), strict=False)
+
+
+def test_cc_olmpa_reads_the_source_by_position_when_the_grid_code_is_on() -> None:
+    from spectramr.models.blocks.attention import CrossContrastOLMPA
+
+    torch.manual_seed(0)
+    tgt, src = torch.randn(2, 64, 16), torch.randn(2, 64, 16)
+    perm = torch.randperm(64)
+    changes = {}
+    for pos in ("none", "kspace_grid"):
+        block = CrossContrastOLMPA(16, num_contrasts=1, phase_safe_dim=16, positional=pos)
+        with torch.no_grad():
+            block.out_scale.fill_(1.0)
+            a = block(tgt, src, grid=(8, 8))
+            b = block(tgt, src[:, perm], grid=(8, 8))
+        changes[pos] = float((a - b).norm() / a.norm())
+    assert changes["none"] < 1e-5
+    assert changes["kspace_grid"] > 1e-2
+
+
+def test_cc_olmpa_grid_code_needs_a_matching_grid() -> None:
+    from spectramr.models.blocks.attention import CrossContrastOLMPA
+
+    block = CrossContrastOLMPA(8, num_contrasts=1, phase_safe_dim=8, positional="kspace_grid")
+    tokens = torch.randn(1, 12, 8)
+    with pytest.raises(ValueError, match="needs grid"):
+        block(tokens, tokens)
+    with pytest.raises(ValueError, match="needs grid"):
+        block(tokens, tokens, grid=(4, 4))
+    assert block(tokens, tokens, grid=(3, 4)).shape == tokens.shape
+
+
+def _token_mean_fraction(out: torch.Tensor) -> float:
+    """Share of the output energy carried by the one vector shared by every token."""
+    return float(out.mean(1, keepdim=True).expand_as(out).pow(2).sum() / out.pow(2).sum())
+
+
+def _awake_olmpa(positional: str, dim: int = 16) -> nn.Module:
+    from spectramr.models.blocks.attention import CrossContrastOLMPA
+
+    torch.manual_seed(0)
+    block = CrossContrastOLMPA(dim, num_contrasts=1, phase_safe_dim=dim, positional=positional)
+    with torch.no_grad():
+        block.out_scale.fill_(1.0)
+    return block
+
+
+@pytest.mark.parametrize("positional", ["none", "kspace_grid"])
+def test_cc_olmpa_output_is_not_one_vector_added_at_every_bin(positional) -> None:
+    """The ELU+1 linear kernel put 99.85-99.92% of the output energy in the token mean."""
+    block = _awake_olmpa(positional)
+    tgt, src = torch.randn(2, 64, 16), torch.randn(2, 64, 16)
+    with torch.no_grad():
+        out = block(tgt, src, grid=(8, 8))
+    assert _token_mean_fraction(out) < 0.5
+
+
+def test_cc_olmpa_copies_the_value_at_the_bin_whose_key_matches_the_query() -> None:
+    block = _awake_olmpa("none", dim=8)
+    block.W_k.weight = block.W_q.weight.detach().clone()
+    torch.testing.assert_close(block.W_k.weight, block.W_q.weight)
+    torch.manual_seed(1)
+    tokens = F.normalize(torch.randn(1, 32, 8), dim=-1) * 12.0
+    with torch.no_grad():
+        out = block(tokens, tokens)
+        values = block.W_v(tokens)
+    # Each bin reads its own value, not the mean over the source bins.
+    assert float((out - values).norm() / values.norm()) < 0.05
+    assert float((out - values.mean(1, keepdim=True)).norm() / values.norm()) > 0.9
+
+
+def test_cc_olmpa_gradient_reaches_q_k_v_and_both_positional_projections() -> None:
+    block = _awake_olmpa("kspace_grid", dim=8)
+    tgt, src = torch.randn(2, 16, 8), torch.randn(2, 16, 8)
+    (block(tgt, src, grid=(4, 4)) - tgt).pow(2).sum().backward()
+    for name, param in [
+        ("W_q", block.W_q.parametrizations.weight.original),
+        ("W_k", block.W_k.parametrizations.weight.original),
+        ("W_v", block.W_v.weight),
+        ("positional_q", block.positional_q.proj.weight),
+        ("positional_k", block.positional_k.proj.weight),
+    ]:
+        assert param.grad is not None and param.grad.abs().sum() > 0, name
+
+
+def test_cc_olmpa_refuses_a_checkpoint_of_the_linear_attention_kernel() -> None:
+    from spectramr.domain.exceptions import ConfigurationError
+    from spectramr.models.blocks.attention import CrossContrastOLMPA
+
+    def build() -> nn.Module:
+        return CrossContrastOLMPA(8, num_contrasts=1, phase_safe_dim=8, positional="kspace_grid")
+
+    saved = build().state_dict()
+    assert int(saved["attention_arch_version"]) == 3
+    build().load_state_dict(saved)
+    v2 = {**saved, "attention_arch_version": torch.tensor(2)}
+    v1 = {k: v for k, v in saved.items() if k != "attention_arch_version"}
+    for version, old in [(2, v2), (1, v1)]:
+        with pytest.raises(ConfigurationError, match=f"attention architecture v{version}.*retrain"):
+            build().load_state_dict(old, strict=False)
+
+
+def test_the_cc_olmpa_bump_leaves_the_other_positional_blocks_at_v2() -> None:
+    block = LinearAttention(16, positional="kspace_grid")
+    assert int(block.state_dict()["attention_arch_version"]) == 2
+    LinearAttention(16, positional="kspace_grid").load_state_dict(block.state_dict())
+
+
+def test_positional_blocks_keep_every_tensor_on_the_input_device_across_two_calls() -> None:
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    from spectramr.models.blocks import kspace_grid_positions
+    from spectramr.models.blocks.attention import CrossContrastOLMPA
+
+    class _SameDevice(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            flat = torch.utils._pytree.tree_leaves((args, kwargs or {}))
+            devices = {t.device for t in flat if isinstance(t, torch.Tensor) and t.dim() > 0}
+            assert len(devices) <= 1, f"{func} mixes devices {devices}"
+            return func(*args, **(kwargs or {}))
+
+    kspace_grid_positions._GRID_CODE_CACHE.clear()
+    fmap = torch.empty(2, 16, 4, 6, device="meta")
+    tokens = torch.empty(2, 24, 8, device="meta")
+    olmpa = CrossContrastOLMPA(8, num_contrasts=1, phase_safe_dim=8, positional="kspace_grid")
+    blocks = [
+        (LinearAttention(16, positional="kspace_grid").to("meta"), (fmap,), {}),
+        (KernelizedAttention(16, num_heads=4, positional="kspace_grid").to("meta"), (fmap,), {}),
+        (olmpa.to("meta"), (tokens, tokens), {"grid": (4, 6)}),
+    ]
+    try:
+        with _SameDevice():
+            for block, args, kwargs in blocks:
+                for _ in range(2):
+                    assert block(*args, **kwargs).device.type == "meta"
+    finally:
+        kspace_grid_positions._GRID_CODE_CACHE.clear()
+
+
+def test_linear_attention_channel_major_equals_the_token_major_formula() -> None:
+    """The [B, h, D, N] contraction equals the transposed [B, h, N, D] one, gradients included."""
+    import torch.nn.functional as F
+
+    torch.manual_seed(0)
+    m = LinearAttention(16, num_heads=2).double()
+    torch.nn.init.normal_(m.proj.weight_real)
+    x = torch.randn(2, 16, 6, 5, dtype=torch.double, requires_grad=True)
+
+    def token_major(x):
+        b, c, h, w = x.shape
+        n, d = h * w, m.head_dim
+        xn = m.norm(x) if not isinstance(m.norm, torch.nn.LayerNorm) else m.norm(
+            x.permute(0, 2, 3, 1)
+        ).permute(0, 3, 1, 2)
+        if m.positional_code is not None:
+            xn = xn + m.positional_code(h, w, xn).transpose(0, 1).reshape(1, c, h, w)
+        q, k = m.qk(xn).chunk(2, dim=1)
+        q = F.elu(q.reshape(b, m.num_heads, d, n).transpose(-2, -1)) + 1.0
+        k = F.elu(k.reshape(b, m.num_heads, d, n).transpose(-2, -1)) + 1.0
+        v = m.v_proj(x).reshape(b, m.num_heads, d, n).transpose(-2, -1)
+        num = q @ (k.transpose(-2, -1) @ v)
+        den = q @ k.sum(dim=-2, keepdim=True).transpose(-2, -1)
+        return x + m.proj((num / (den + 1e-6)).transpose(-2, -1).reshape(b, c, h, w))
+
+    fast, ref = m(x), token_major(x)
+    torch.testing.assert_close(fast, ref, rtol=0, atol=1e-12)
+    g1 = torch.autograd.grad(fast.square().sum(), [x, *m.parameters()])
+    g2 = torch.autograd.grad(ref.square().sum(), [x, *m.parameters()])
+    for a, b in zip(g1, g2, strict=True):
+        torch.testing.assert_close(a, b, rtol=0, atol=1e-10)

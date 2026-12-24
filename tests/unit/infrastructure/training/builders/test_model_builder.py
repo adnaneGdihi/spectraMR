@@ -178,6 +178,32 @@ def test_unhonourable_ema_declaration_raises_instead_of_disabling_ema() -> None:
         builder.build_ema()
 
 
+def test_any_other_ema_build_failure_raises_with_the_cause_chained(monkeypatch) -> None:
+    """A non-ValueError (here a deepcopy failure) used to log a WARNING and set ``_ema = None``."""
+    import spectramr.infrastructure.training.builders.model_builder as mb
+
+    cause = OSError("deepcopy of the generator failed")
+
+    def _boom(*_args, **_kwargs):
+        raise cause
+
+    monkeypatch.setattr(mb, "ModelEma", _boom)
+    builder = _ema_builder()
+
+    with pytest.raises(RuntimeError, match="EMA shadow could not be built") as info:
+        builder.build_ema()
+    assert info.value.__cause__ is cause
+    assert builder._ema is None
+
+
+def test_declared_ema_without_a_generator_raises() -> None:
+    builder = _ema_builder()
+    del builder._models["generator"]
+
+    with pytest.raises(RuntimeError, match="before build_generator"):
+        builder.build_ema()
+
+
 def test_build_discriminator_skips_when_gan_present_but_no_discriminator() -> None:
     """training.gan exists but carries no discriminator → still a no-op."""
     config = SimpleNamespace(
@@ -261,12 +287,7 @@ class _AutoencoderHost(torch.nn.Module):
 
 
 def _vae_builder(vae_path, **extra) -> ModelBuilder:
-    model = SimpleNamespace(
-        checkpoint_path=None, model_kwargs={"vae_checkpoint_path": vae_path, **extra}
-    )
-    builder = _builder_with_config(SimpleNamespace(model=model))
-    builder._device = torch.device("cpu")
-    return builder
+    return _block_builder(vae_checkpoint_path=vae_path, **extra)
 
 
 def test_warm_start_hands_the_stage1_generator_part_to_the_autoencoder(tmp_path) -> None:
@@ -587,7 +608,9 @@ def test_build_generator_passes_its_device_to_kwarg_resolution(monkeypatch) -> N
 
     monkeypatch.setattr(mb_mod, "resolve_generator_kwargs", _spy)
 
-    config = SimpleNamespace(model=SimpleNamespace(model_type="stub", model_kwargs={}))
+    from spectramr.config.schemas.model import ModelConfigSchema
+
+    config = SimpleNamespace(model=ModelConfigSchema(model_type="unet", model_kwargs={}))
     mb = _builder_with_config(config)
     mb._device = torch.device("cuda")
 
@@ -599,16 +622,59 @@ def test_build_generator_passes_its_device_to_kwarg_resolution(monkeypatch) -> N
     assert seen.get("device") == torch.device("cuda")
 
 
-# ── model_kwargs.backbone_checkpoint (frozen_backbone_with_head) ──
+def test_build_generator_passes_the_class_the_probe_resolves(monkeypatch) -> None:
+    """Without ``model_cls`` step 3b' never ran under ``train``: the probe built
+    ``num_contrasts=3`` while training built none (exp_kspace_cross_attention)."""
+    import spectramr.infrastructure.training.builders.model_builder as mb_mod
+    from spectramr.config.schemas.model import ModelConfigSchema
+    from spectramr.models.registry import get_model_class
+
+    seen: dict = {}
+
+    class _StopError(RuntimeError):
+        pass
+
+    def _spy(config, **kwargs):
+        seen.update(kwargs)
+        raise _StopError
+
+    monkeypatch.setattr(mb_mod, "resolve_generator_kwargs", _spy)
+    mb = _builder_with_config(
+        SimpleNamespace(model=ModelConfigSchema(model_type="unet", model_kwargs={}))
+    )
+    mb._device = torch.device("cpu")
+    with pytest.raises(ValueError):
+        mb.build_generator()
+    assert seen["model_cls"] is get_model_class("unet")
+
+
+class TestContrastWidthReachesTheTrainingBuild:
+    """``data.multi_contrast.n_contrasts`` sizes the embedding through the real builder."""
+
+    @staticmethod
+    def _generator(tmp_path, **model_kwargs):
+        from tests.fixtures.tiny_kspace_settings import tiny_settings
+
+        settings = tiny_settings(tmp_path, "complex_unet", **model_kwargs)
+        assert settings.data.multi_contrast.n_contrasts == 3
+        return ModelBuilder(settings, torch.device("cpu")).build_generator().build()["generator"]
+
+    def test_an_omitted_width_is_injected(self, tmp_path) -> None:
+        generator = self._generator(tmp_path)
+        assert generator.num_contrasts == 3
+        assert generator.contrast_embedding.num_embeddings == 3
+
+    @pytest.mark.parametrize("declared", [0, 3])
+    def test_a_model_kwargs_width_is_refused(self, tmp_path, declared: int) -> None:
+        with pytest.raises(ValueError, match=r"duplicates data\.multi_contrast\.n_contrasts"):
+            self._generator(tmp_path, num_contrasts=declared)
+
+
+# ── model.warm_start.backbone_checkpoint (frozen_backbone_with_head) ──
 
 
 def _backbone_builder(path) -> ModelBuilder:
-    config = SimpleNamespace(
-        model=SimpleNamespace(checkpoint_path=None, model_kwargs={"backbone_checkpoint": path})
-    )
-    builder = _builder_with_config(config)
-    builder._device = torch.device("cpu")
-    return builder
+    return _block_builder(backbone_checkpoint=path)
 
 
 def test_backbone_checkpoint_reaches_the_models_loader(tmp_path) -> None:
@@ -629,3 +695,90 @@ def test_backbone_checkpoint_on_a_model_without_a_loader_raises(tmp_path) -> Non
     ckpt = write_run_state(tmp_path / "stage1.safetensors", {"generator": {"w": torch.ones(2)}})
     with pytest.raises(ValueError, match="load_backbone_state"):
         _backbone_builder(str(ckpt))._warm_start(torch.nn.Conv2d(1, 1, 1))
+
+
+def test_a_mean_checkpoint_on_a_model_without_a_mean_net_raises() -> None:
+    builder = _block_builder(mean_checkpoint="b/best.safetensors")
+    with pytest.raises(ValueError, match="mean_checkpoint is set but Conv2d has no mean_net"):
+        builder._warm_start(torch.nn.Conv2d(1, 1, 1))
+    holder = torch.nn.Module()
+    holder.mean_net = torch.nn.Identity()
+    builder._warm_start(holder)  # the strategy loads it; the builder only checks it can
+
+
+# ── model.warm_start: the block and the smoke-log rule ──
+
+
+def _block_builder(**block) -> ModelBuilder:
+    from spectramr.config.schemas.warm_start import WarmStartConfigSchema
+
+    model = SimpleNamespace(
+        checkpoint_path=None, model_kwargs={}, warm_start=WarmStartConfigSchema(**block)
+    )
+    builder = _builder_with_config(SimpleNamespace(model=model))
+    builder._device = torch.device("cpu")
+    return builder
+
+
+def test_the_warm_start_block_loads_the_stage1_vae_and_the_backbone(tmp_path) -> None:
+    vae = write_run_state(tmp_path / "vae.safetensors", {"generator": {"w": torch.ones(2)}})
+    backbone = write_run_state(tmp_path / "s1.safetensors", {"generator": {"b": torch.ones(1)}})
+    seen: dict = {}
+
+    class _Stage2(_AutoencoderHost):
+        def load_backbone_state(self, state, *, source):
+            seen["backbone"] = (sorted(state), source)
+
+    host = _Stage2()
+    _block_builder(
+        vae_checkpoint_path=str(vae), freeze_vae=False, backbone_checkpoint=str(backbone)
+    )._warm_start(host)
+    assert host.calls == [{"keys": ["w"], "freeze": False, "source": str(vae)}]
+    assert seen["backbone"] == (["b"], str(backbone))
+
+
+def test_a_missing_block_vae_names_the_block_and_keeps_the_smoke_log_rule(tmp_path) -> None:
+    import re
+
+    with pytest.raises(FileNotFoundError) as info:
+        _block_builder(vae_checkpoint_path=str(tmp_path / "absent.pt"))._warm_start(
+            _AutoencoderHost()
+        )
+    assert str(info.value).startswith("model.warm_start.vae_checkpoint_path=")
+    # scripts/process_smoke_log.py classifies the failure with this pattern.
+    assert re.search(r"vae_checkpoint_path=.*does not exist", str(info.value))
+
+
+def test_the_block_freezes_a_build_that_does_not_warm_start(tmp_path) -> None:
+    host = _AutoencoderHost()
+    host.autoencoder = torch.nn.Linear(2, 2)
+    _block_builder(vae_checkpoint_path=str(tmp_path / "absent.pt"))._freeze_stage1_vae(host)
+    assert [c["freeze"] for c in host.calls] == [True]
+
+
+def test_the_builder_reads_no_model_kwargs_key_itself() -> None:
+    from spectramr.infrastructure.training.builders.model_builder import (
+        BUILDER_READ_MODEL_KWARGS,
+    )
+
+    assert not BUILDER_READ_MODEL_KWARGS
+
+
+def test_model_init_seed_is_the_plans_rank_shared_stream_not_the_config_seed(
+    monkeypatch, tmp_path
+) -> None:
+    import torch
+
+    from spectramr.core import seeding
+    from spectramr.core.seed_streams import SeedStream
+    from spectramr.infrastructure.training.builders import model_builder as mb
+    from tests.fixtures.tiny_cpu_run import tiny_config
+
+    seen: list[int] = []
+    monkeypatch.setattr(mb, "initialize_weights", lambda _m, _c, seed: seen.append(seed))
+    plan = seeding.SeedPlan(master=9)
+    monkeypatch.setattr(seeding, "_ACTIVE", plan)
+    mb.ModelBuilder(tiny_config(tmp_path, iterations=1, seed=3), torch.device("cpu")).build_generator()
+    assert seen == [plan.stream(SeedStream.MODEL_INIT)]
+    # Rank-shared: another data rank draws the same weights.
+    assert seeding.SeedPlan(master=9, data_rank=1).stream(SeedStream.MODEL_INIT) == seen[0]

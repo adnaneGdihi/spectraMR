@@ -51,27 +51,28 @@ _SKIP_DIRS = {
     # `<arm run dir>/profile/<run_id>/run/`. It carries the same
     # run markers as a real one, so without this it would be discovered and
     # reported as an experiment -- but only for an arm that has NOT been trained
-    # yet, because `_is_run_dir` stops the descent at a real run. That makes the
+    # yet, because `is_run_dir` stops the descent at a real run. That makes the
     # phantom appear and disappear depending on unrelated history, which is the
     # worst version of the bug. A profiling run is never an experiment run.
     *PROFILE_SUBDIRS,
 }
 
 
-def _is_run_dir(p: Path) -> bool:
+def is_run_dir(p: Path) -> bool:
+    """Whether ``p`` carries a run marker; the one definition the hub reuses."""
     return any((p / m).exists() for m in _RUN_MARKERS)
 
 
 def discover_run_dirs(root: str | Path) -> list[Path]:
     """Return every run directory at/under ``root`` (a run stops the descent)."""
     root = Path(root)
-    if _is_run_dir(root):
+    if is_run_dir(root):
         return [root]
     found: list[Path] = []
     stack = [root]
     while stack:
         d = stack.pop()
-        if _is_run_dir(d):
+        if is_run_dir(d):
             found.append(d)
             continue  # a run dir is a leaf for discovery — don't recurse in
         try:
@@ -85,12 +86,12 @@ def discover_run_dirs(root: str | Path) -> list[Path]:
 
 
 def write_batch_index(root: str | Path, rows: list[dict]) -> Path | None:
-    """Write the cohort dashboard (``<root>/index.html``) linking every run's report. None if empty."""
+    """Write the campaign hub (``<root>/index.html``) over every run under ``root``. None if empty."""
     if not rows:
         return None
-    from .dashboard import build_site
+    from .hub import build_hub
 
-    out = build_site(root, batch_rows=rows)["index"]
+    out = build_hub(Path(root), Path(root))
     logger.info("batch report index: %s", out)
     return out
 

@@ -78,7 +78,7 @@ def test_hld_mamba_divides_by_its_horizon(horizon) -> None:
     from spectramr.models.generators.hdsf_mamba_generators import HDSFHLDMamba
 
     model = HDSFHLDMamba(d_model=8, num_layers=1, d_state=4, block_size=4, dilation=2,
-                         time_embed_dim=8, num_timesteps=horizon)
+                         time_embedding_dim=8, num_timesteps=horizon)
     code = _time_code(model, torch.tensor([0, horizon - 1]))
     assert torch.equal(code, torch.tensor([0, horizon - 1]).float() / horizon)
 

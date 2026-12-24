@@ -37,3 +37,12 @@ def test_masked_dc_is_the_squared_norm_on_sampled_locations() -> None:
     out = PhysicsInformedLoss(lambda_dc=1.0)(image, image, pred, ref, mask)
     expected = ((pred - ref) * mask.unsqueeze(1)).abs().pow(2).sum()
     torch.testing.assert_close(out["dc_loss"], expected)
+
+
+def test_without_kspace_the_total_is_the_weighted_image_term() -> None:
+    torch.manual_seed(3)
+    pred, target = torch.rand(2, 1, 8, 8), torch.rand(2, 1, 8, 8)
+    out = PhysicsInformedLoss(lambda_l2=0.7, lambda_dc=1.0, lambda_reg=1.0)(pred, target)
+    assert torch.equal(out["total"], 0.7 * torch.nn.functional.mse_loss(pred, target))
+    for name in ("dc_loss", "regularization"):
+        assert out[name].dtype == torch.float32 and out[name].shape == () and out[name] == 0

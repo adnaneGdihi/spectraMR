@@ -29,10 +29,7 @@ class PhaseExtractionThreeTierPipeline(Phase2Pipeline):
                 PipelineStage(
                     name="tier1_cheap_demod",
                     strategy="reconstruction",
-                    config_overrides={
-                        "physics.b0_correction.enabled": True,
-                        "training.max_iterations": 50_000,
-                    },
+                    config_overrides={"training.max_iterations": 50_000},
                 ),
                 PipelineStage(
                     name="tier2_inverse_bloch_phase",

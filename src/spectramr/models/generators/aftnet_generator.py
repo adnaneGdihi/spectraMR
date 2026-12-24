@@ -39,13 +39,6 @@ class AFTBlock(nn.Module):
         hidden_dim: int | None = None,
         num_heads: int = 8,
     ):
-        """__init__.
-
-        Args:
-            dim (int): Description.
-            hidden_dim (Optional[int]): Description.
-            num_heads (int): Description.
-        """
         super().__init__()
 
         self.dim = dim
@@ -86,21 +79,7 @@ class AFTBlock(nn.Module):
             context: Optional [B, M, D] context (for cross-attention)
 
         Returns:
-            [B, N, D] output
-
-        forward method for AFTBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            context (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            [B, N, D] output"""
         B, N, D = x.shape
 
         # Normalize
@@ -172,15 +151,6 @@ class AFTEncoder2D(nn.Module):
         num_heads: int = 8,
         patch_size: int = 4,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            dim (int): Description.
-            num_layers (int): Description.
-            num_heads (int): Description.
-            patch_size (int): Description.
-        """
         super().__init__()
 
         self.patch_size = patch_size
@@ -224,20 +194,7 @@ class AFTEncoder2D(nn.Module):
 
         Returns:
             features: [B, N, D] encoded features
-            orig_size: (H_out, W_out) for reconstruction
-
-        forward method for AFTEncoder2D.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, tuple[int, int]]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            orig_size: (H_out, W_out) for reconstruction"""
         B, C, H, W = x.shape
 
         # Patch embed: [B, D, H/P, W/P]
@@ -281,18 +238,7 @@ class AFTNetGenerator(nn.Module, IGenerator):
         num_layers: int = 6,
         num_heads: int = 8,
         patch_size: int = 4,
-        **kwargs,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            dim (int): Description.
-            num_layers (int): Description.
-            num_heads (int): Description.
-            patch_size (int): Description.
-        """
         super().__init__()
 
         self.in_channels = in_channels
@@ -328,20 +274,7 @@ class AFTNetGenerator(nn.Module, IGenerator):
             x: [B, C, H, W] input image
 
         Returns:
-            [B, C_out, H, W] output image
-
-        forward method for AFTNetGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            [B, C_out, H, W] output image"""
         B, C, H, W = x.shape
 
         # Encode
@@ -365,41 +298,17 @@ class AFTNetGenerator(nn.Module, IGenerator):
         return out
 
     def generate(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
-        """generate.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         return self.forward(x)
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "AFTNetGenerator"
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         B, C, H, W = input_shape
         return (B, self.out_channels, H, W)
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return sum(p.numel() for p in self.parameters())
 
 

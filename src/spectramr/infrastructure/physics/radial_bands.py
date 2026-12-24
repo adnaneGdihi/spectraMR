@@ -84,17 +84,20 @@ def band_counts(index: torch.Tensor, inside: torch.Tensor, n_bins: int) -> torch
 def band_reduce(
     plane: torch.Tensor, index: torch.Tensor, inside: torch.Tensor, n_bins: int
 ) -> torch.Tensor:
-    """Sum a ``[H, W]`` per-bin quantity into ``[n_bins]`` annuli.
+    """Sum a per-bin quantity ``[..., H, W]`` into ``[..., n_bins]`` annuli, in one scatter.
 
     ``plane`` is already a real per-bin scalar (an amplitude or a power), not a
     complex field: reducing complex values would cancel across an annulus and
-    report a near-zero "energy" for a band that is full of signal.
+    report a near-zero "energy" for a band that is full of signal. Accumulates in
+    float32 because an fp16 scatter over ~1e5 terms loses accuracy.
     """
     if plane.is_complex():
         raise ValueError(
             "radial_bands.band_reduce needs a real per-bin quantity; a complex "
             "field cancels across an annulus. Pass .abs() or .abs()**2."
         )
-    return torch.zeros(n_bins, device=plane.device, dtype=torch.float32).index_add_(
-        0, index[inside], plane[inside].float()
-    )
+    lead = plane.shape[:-2]
+    masked = torch.where(inside, plane, torch.zeros((), dtype=plane.dtype, device=plane.device))
+    masked = masked.reshape(-1, index.numel()).float()
+    out = torch.zeros(masked.shape[0], n_bins, device=plane.device, dtype=torch.float32)
+    return out.index_add_(1, index.reshape(-1), masked).reshape(*lead, n_bins)

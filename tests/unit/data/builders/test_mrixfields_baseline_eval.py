@@ -14,9 +14,10 @@ from __future__ import annotations
 import json
 import logging
 
-import nibabel as nib
 import numpy as np
 import pytest
+
+from tests.utils import nifti_fixture as nii
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -28,9 +29,9 @@ _SPLIT = "Validating_prospective"
 def _write_nifti(path, data: np.ndarray) -> None:
     """Write a float32 NIfTI volume (identity affine, 1 mm isotropic)."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    img = nib.Nifti1Image(data.astype(np.float32), affine=np.eye(4))
+    img = nii.Nifti1Image(data.astype(np.float32), affine=np.eye(4))
     img.header.set_zooms((1.0, 1.0, 1.0))
-    nib.save(img, str(path))
+    nii.save(img, str(path))
 
 
 def _make_challenge_data(tmp_path, records):
@@ -94,7 +95,10 @@ class TestIterPairedVolumes:
 
     def test_paired_volume_attributes(self, paired_records):
         """subject_id-mode pairing: attributes + shared-id subject_id preserved."""
-        from spectramr.data.builders.mrixfields_baseline_eval import PairedVolume, iter_paired_volumes
+        from spectramr.data.builders.mrixfields_baseline_eval import (
+            PairedVolume,
+            iter_paired_volumes,
+        )
 
         records, data_root = paired_records
         pv = next(
@@ -213,16 +217,16 @@ class TestIterPairedVolumes:
         src_path = data_root / records[0]["relative_path"]
         src_path.parent.mkdir(parents=True, exist_ok=True)
         vol_oor = np.linspace(0, 5, 8 * 8 * 4, dtype=np.float32).reshape(8, 8, 4)
-        img_oor = nib.Nifti1Image(vol_oor, np.eye(4))
+        img_oor = nii.Nifti1Image(vol_oor, np.eye(4))
         img_oor.header.set_zooms((1.0, 1.0, 1.0))
-        nib.save(img_oor, str(src_path))
+        nii.save(img_oor, str(src_path))
         # Target: normal [0,1]
         tgt_path = data_root / records[1]["relative_path"]
         tgt_path.parent.mkdir(parents=True, exist_ok=True)
         vol_ok = np.linspace(0, 1, 8 * 8 * 4, dtype=np.float32).reshape(8, 8, 4)
-        img_ok = nib.Nifti1Image(vol_ok, np.eye(4))
+        img_ok = nii.Nifti1Image(vol_ok, np.eye(4))
         img_ok.header.set_zooms((1.0, 1.0, 1.0))
-        nib.save(img_ok, str(tgt_path))
+        nii.save(img_ok, str(tgt_path))
 
         with caplog.at_level(logging.WARNING, logger="spectramr.data.builders.mrixfields_baseline_eval"):
             results = list(
@@ -441,3 +445,22 @@ class TestLoadManifestRecords:
         assert len(records) == 1
         assert records[0]["contrast"] == "T1w"
         assert records[0]["subject_id"] == "s0001"
+
+
+def test_load_canonical_reorients_through_spectramr_io_and_matches_nibabel(tmp_path, monkeypatch):
+    import nibabel as nib
+
+    from spectramr.data.builders import mrixfields_baseline_eval as ev
+
+    aff = np.array([[0, -2.0, 0, 5], [0, 0, 3.0, -4], [-1.5, 0, 0, 7], [0, 0, 0, 1]])
+    data = np.random.default_rng(0).random((4, 5, 6)).astype(np.float32)
+    path = tmp_path / "v.nii.gz"
+    nib.save(nib.Nifti1Image(data, aff), str(path))
+    fired = []
+    real = ev.canonical
+    monkeypatch.setattr(ev, "canonical", lambda *a: fired.append(1) or real(*a))
+    out, out_aff, vox = ev._load_canonical(path)
+    ref = nib.as_closest_canonical(nib.load(str(path)))
+    assert fired and np.array_equal(out, ref.get_fdata(dtype=np.float32))
+    assert np.array_equal(out_aff, ref.affine)
+    assert vox == tuple(float(z) for z in ref.header.get_zooms()[:3])

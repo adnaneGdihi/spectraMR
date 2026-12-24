@@ -4,18 +4,14 @@ import pytest
 from pydantic import ValidationError
 
 from spectramr.config.schemas.physics import (
-    B0CorrectionConfig,
     B0SimulationConfig,
     BlochSimulationConfig,
     CoilSensitivityConfig,
     CompressedSensingConfig,
     DataConsistencyConfig,
     DigitalTwinConfig,
-    IterativeRefinementConfig,
     KSpaceConfig,
     MotionCorrectionConfig,
-    PhaseCorrectionConfig,
-    PhaseCorrectionnConfig,
     PhysicsConfigSchema,
     PINNConfig,
     RegularizationConfig,
@@ -88,28 +84,33 @@ class TestRegularizationConfig:
         assert schema.tv_weight == 0.01
 
 
-class TestIterativeRefinementConfig:
-    def test_defaults(self):
-        schema = IterativeRefinementConfig()
-        assert schema.enabled is False
-        assert schema.num_steps == 1
+class TestUnreadPhysicsKeysAreRefused:
+    """Blocks and fields nothing read are removed; an authored key raises, not drops."""
 
+    @pytest.mark.parametrize(
+        "doc",
+        [
+            {"b0_correction": {"enable_b0_correction": False}},
+            {"phase_correction": {"enable_phase_estimation": False}},
+            {"iterative_refinement": {"enabled": False}},
+            {"regularization": {"enable_sparsity": False}},
+            {"regularization": {"sparsity_weight": 0.001}},
+            {"regularization": {"sparsity_type": "l1"}},
+            {"bloch_simulation": {"target_te": 100.0}},
+            {"bloch_simulation": {"target_tr": 3000.0}},
+            {"coil_sensitivity": {"calibration_region_size": 24}},
+            {"compressed_sensing": {"reconstruction_algorithm": "fista"}},
+        ],
+    )
+    def test_authored_key_raises(self, doc):
+        with pytest.raises(ValidationError, match="was removed"):
+            PhysicsConfigSchema(**doc)
 
-class TestPhaseCorrectionConfig:
-    def test_defaults(self):
-        schema = PhaseCorrectionConfig()
-        assert schema.enable_phase_estimation is False
-
-    def test_deprecated_alias_is_same_class(self):
-        """The doubled-n spelling is a pure import-compat alias (remove 2026-08)."""
-        assert PhaseCorrectionnConfig is PhaseCorrectionConfig
-
-
-class TestB0CorrectionConfig:
-    def test_defaults(self):
-        schema = B0CorrectionConfig()
-        assert schema.enable_b0_correction is False
-        assert schema.num_shim_orders == 2
+    def test_fields_are_gone(self):
+        for name in ("b0_correction", "phase_correction", "iterative_refinement"):
+            assert name not in PhysicsConfigSchema.model_fields
+        assert "target_te" not in BlochSimulationConfig.model_fields
+        assert "enable_sparsity" not in RegularizationConfig.model_fields
 
 
 class TestB0SimulationConfig:
@@ -144,7 +145,6 @@ class TestBlochSimulationConfig:
     def test_defaults(self):
         schema = BlochSimulationConfig()
         assert schema.enabled is False
-        assert schema.target_tr == 3000.0
 
 
 class TestDigitalTwinConfigMotion:
@@ -780,13 +780,20 @@ class TestDegradationSchedules:
         assert d.degradation_schedules["motion"].value == "power_law"
 
     def test_unknown_axis_raises(self):
-        """Validated against known_degradation_axes() -- the 14 native plus the 32
-        registry operators -- rather than a hand-written set, so a newly registered
-        degradation is legal the day it lands."""
+        """Validated against known_degradation_axes() by ``validate_degradation_knobs``,
+        so a newly registered degradation is legal the day it lands; the schema itself
+        stays registry-free and loads the key."""
         from spectramr.config.schemas.physics import DigitalTwinConfig
+        from spectramr.infrastructure.physics.twin_levels import validate_degradation_knobs
 
-        with pytest.raises(ValueError, match="unknown axes"):
-            DigitalTwinConfig(degradation_schedules={"b_0": "linear"})
+        twin = DigitalTwinConfig(progressive_degradations=[], degradation_schedules={"b_0": "linear"})
+        with pytest.raises(ValueError, match="Unknown degradation_schedules keys"):
+            validate_degradation_knobs(
+                progressive_degradations=twin.progressive_degradations,
+                degradation_ranges=twin.degradation_ranges,
+                degradation_schedules=twin.degradation_schedules,
+                severity_axes=twin.severity_axes,
+            )
 
     def test_scheduling_a_static_axis_raises(self):
         """An axis absent from a non-empty progressive_degradations is held at

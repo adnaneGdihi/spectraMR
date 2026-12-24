@@ -1,7 +1,6 @@
 import logging
 
-import torch
-
+from spectramr.core.compute_device import resolve_torch_device
 from spectramr.models.diffusion.base_diffusion import Diffusion
 
 logger = logging.getLogger(__name__)
@@ -20,18 +19,11 @@ class StableDiffusion(Diffusion):
         gradient_clip_val=1.0,
         enable_gradient_checkpointing=False,
     ):
-        # Set device to CPU if CUDA is not available or None
-        """__init__.
-
-        Args:
-            timesteps (Any): Description.
-            beta_schedule (Any): Description.
-            device (Any): Description.
-            gradient_clip_val (Any): Description.
-            enable_gradient_checkpointing (Any): Description.
-        """
-        if device is None or (device == "cuda" and not torch.cuda.is_available()):
-            device = "cpu"
+        # The accelerated-run contract picks the device: an unspecified or unavailable one raises
+        # instead of landing on CPU; CPU only when the caller asks for it.
+        device = resolve_torch_device(
+            None if device is None else str(device), pipeline="train", source="StableDiffusion(device=)"
+        ).device
         self.device = device
 
         super().__init__(timesteps, beta_schedule, device)

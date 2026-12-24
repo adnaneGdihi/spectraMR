@@ -130,11 +130,10 @@ class TestDispatchNoCrash:
     def test_girf_no_waveform_forwards_named(self, monkeypatch):
         s = _make(GIRFAwareStrategy, _girf=None)
         _patch_parent(monkeypatch, s)
-        # dict without gradient_waveform reaches the formerly *args-broken line.
-        out = s._compute_losses_impl(
-            input_batch=_LR, target_batch=_HR, epoch=0, batch={"x": _LR}
-        )
-        assert isinstance(out, dict)
+        # dict without gradient_waveform reaches the formerly *args-broken line, whose
+        # guard now refuses the batch by name rather than skipping the correction.
+        with pytest.raises(ValueError, match="gradient_waveform"):
+            s._compute_losses_impl(input_batch=_LR, target_batch=_HR, epoch=0, batch={"x": _LR})
 
     def test_bloch_consistent_migrated_signature(self, monkeypatch):
         """A legacy ``(self, batch, *args)`` signature would TypeError here.
@@ -152,8 +151,9 @@ class TestDispatchNoCrash:
     def test_field_probe_guard_forwards_named(self, monkeypatch):
         s = _make(FieldProbeCoupledStrategy)
         _patch_parent(monkeypatch, s)
-        out = s._compute_losses_impl(input_batch=_LR, target_batch=_HR, epoch=0)
-        assert isinstance(out, dict)
+        # The named call binds and reaches the guard, which refuses a batch without b0_trace.
+        with pytest.raises(ValueError, match="b0_trace"):
+            s._compute_losses_impl(input_batch=_LR, target_batch=_HR, epoch=0)
 
     def test_pilot_legacy_signature_migrated(self, monkeypatch):
         # The sampled UNet input needs a trajectory and its NUFFT; a PILOT built without
@@ -197,27 +197,25 @@ class TestDispatchNoCrash:
             )
 
     def test_synthetic_pathology_else_branch_named(self, monkeypatch):
-        s = _make(SyntheticPathologyAugStrategy)
+        s = _make(SyntheticPathologyAugStrategy, _sampler=None)
         _patch_parent(monkeypatch, s)
         out = s._compute_losses_impl(input_batch=_LR, target_batch=_HR, epoch=0)
         assert isinstance(out, dict)
 
     def test_edm_legacy_signature_no_target(self):
-        # Legacy (self, batch, *args) would TypeError on the named call.
-        # dict without "target" -> early zero-loss return (no parent needed).
+        # Legacy (self, batch, *args) would TypeError on the named call; the named call
+        # reaches the body, which refuses a batch without a target by name.
         s = _make(EDMTrainingStrategy)
         s.device = torch.device("cpu")
-        out = s._compute_losses_impl(input_batch={"x": _LR}, target_batch=None, epoch=0)
-        assert isinstance(out, dict) and "loss_total" in out
+        with pytest.raises(ValueError, match="needs a target batch"):
+            s._compute_losses_impl(input_batch={"x": _LR}, target_batch=None, epoch=0)
 
     def test_kspace_inr_legacy_signature(self):
-        # k-space INR legitimately requires batch['kspace'] (pitfall #9 — no
-        # silent zero-loss fallback); supply it so the all-keyword dispatch
-        # reaches the real loss path. _make gives env.generator = Identity, so
-        # pred == kspace and the MAE is 0.
+        # The all-keyword dispatch must reach the strategy's own measurement check
+        # (a loud ValueError: the per-slice fit needs measured_kspace and mask),
+        # not a NameError/TypeError on the signature.
         s = _make(KSpaceINRStrategy)
         s.device = torch.device("cpu")
-        out = s._compute_losses_impl(
-            input_batch={"kspace": _LR}, target_batch=None, epoch=0
-        )
-        assert isinstance(out, dict) and "loss_total" in out
+        s.env.config = types.SimpleNamespace(model=types.SimpleNamespace(input_type="image"))
+        with pytest.raises(ValueError, match="measured_kspace"):
+            s._compute_losses_impl(input_batch=_LR, target_batch=_LR, epoch=0, batch={})

@@ -130,7 +130,7 @@ class TestItIsAnAdjointPair:
         from spectramr.infrastructure.physics.fft_ops import sense_forward
 
         interleaved = torch.randn(_B, 2, _S, _S)
-        with pytest.raises(RuntimeError, match="size"):
+        with pytest.raises(ValueError, match=r"2 channels for 4 coils"):
             sense_forward(torch.complex(interleaved, torch.zeros_like(interleaved)), _maps(), None)
 
     def test_combine_is_the_unmasked_sense_adjoint(self) -> None:
@@ -211,20 +211,22 @@ class TestTheStrategyRoutesThroughIt:
     def test_the_strategy_reads_the_knob(self) -> None:
         import inspect
 
-        from spectramr.infrastructure.training.strategies import equivariant_imaging_strategy
+        from spectramr.infrastructure.training.strategies import equivariant_imaging_init
 
-        source = inspect.getsource(equivariant_imaging_strategy)
+        source = inspect.getsource(equivariant_imaging_init)
         assert "self.multicoil_operator = bool(cfg.multicoil_operator)" in source
 
     def test_both_the_forward_and_the_adjoint_are_routed(self) -> None:
         """Forward only would leave validation inverting a different operator."""
         import inspect
 
+        from spectramr.infrastructure.training.strategies import equivariant_imaging_step
         from spectramr.infrastructure.training.strategies.equivariant_imaging_strategy import (
             EquivariantImagingStrategy,
         )
 
-        losses = inspect.getsource(EquivariantImagingStrategy._compute_losses_impl)
+        # The forward operator lives in the step module that _compute_losses_impl delegates to.
+        losses = inspect.getsource(equivariant_imaging_step)
         inputs = inspect.getsource(EquivariantImagingStrategy._prepare_generator_inputs)
         assert "mc.forward" in losses, "the forward operator is not routed"
         assert "mc.prepare" in inputs, "the adjoint is not routed"
@@ -384,7 +386,7 @@ def test_complex_adjoint_pairs_with_forward_and_feeds_model_input() -> None:
     assert abs(lhs - rhs) < 1e-3 * abs(lhs)
     adj = op.adjoint(y)
     torch.testing.assert_close(op.model_input(y), torch.cat([adj.real, adj.imag], dim=1))
-    assert op.lipschitz_bound() == float(maps.abs().pow(2).sum(dim=1).amax())
+    torch.testing.assert_close(op.lipschitz_bound(), maps.abs().pow(2).sum(dim=1).amax())
 
 
 def test_model_input_is_unchanged_by_the_adjoint_refactor() -> None:
@@ -440,3 +442,28 @@ class TestTheImageIsRestrictedToTheMapsSupport:
         planted[..., :8] += 50.0
         torch.testing.assert_close(op.forward(planted), op.forward(op.restrict(x)))
         torch.testing.assert_close(op.restrict(planted), op.restrict(x))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="sync debug mode needs CUDA")
+def test_the_lipschitz_bound_stays_on_the_device() -> None:
+    """The CS models call it every forward, so it must not sync."""
+    maps = torch.randn(2, 4, 32, 32, dtype=torch.complex64, device="cuda")
+    op = MulticoilEIOperator(maps, torch.ones(2, 1, 32, 32, device="cuda"), where="in the test")
+    op.lipschitz_bound()
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        bound = op.lipschitz_bound()
+        step = 1.0 / bound.clamp_min(1e-12)
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    assert bound.dim() == 0 and step.device.type == "cuda"
+
+
+def test_the_fused_normal_equals_adjoint_of_forward() -> None:
+    """FISTA, LISTA and PnP call normal(); the training branches call forward/adjoint."""
+    g = torch.Generator().manual_seed(0)
+    maps = torch.randn(2, 4, 32, 32, dtype=torch.complex64, generator=g)
+    op = MulticoilEIOperator(maps, torch.rand(2, 1, 32, 32, generator=g), where="in the test")
+    x = torch.randn(2, 2, 32, 32, generator=g)
+    torch.testing.assert_close(op.normal(x), op.adjoint(op.forward(x)), rtol=0, atol=2e-5)

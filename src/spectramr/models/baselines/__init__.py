@@ -11,6 +11,7 @@ replication contract and ``BaselineAdapter`` for the declarative
 attributes every adapter must expose.
 """
 
-from spectramr.models.baselines._base import BaselineAdapter, CoilHandling, FFTNorm
+from spectramr.models.baselines._base import BaselineAdapter
+from spectramr.models.baselines._base_enums import CoilHandling, FFTNorm
 
 __all__ = ["BaselineAdapter", "CoilHandling", "FFTNorm"]

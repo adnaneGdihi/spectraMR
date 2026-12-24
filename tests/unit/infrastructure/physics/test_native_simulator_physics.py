@@ -5,9 +5,8 @@ from __future__ import annotations
 import pytest
 import torch
 
-import spectramr.infrastructure.physics.digital_twin_simulator as sim
-from spectramr.config.schemas.physics import DigitalTwinConfig
-from spectramr.infrastructure.physics.degradation_chain import ChainLink, DegradationChain
+from spectramr.infrastructure.physics.digital_twin import simulator
+from spectramr.infrastructure.physics.digital_twin import rf_interference, undersampling
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
 from spectramr.infrastructure.physics.ulf_forward_operator import DifferentiableULFForwardOperator
 
@@ -20,13 +19,15 @@ def _phantom(n: int = 64, c: int = 1) -> torch.Tensor:
 
 
 def test_noise_lands_only_on_acquired_lines_with_one_sigma_for_all_coils() -> None:
-    twin = sim.DigitalTwinSimulator(
+    twin = simulator.DigitalTwinSimulator(
         im_size=(64, 64),
         enable_motion=False,
         enable_b0=False,
         enable_b1=False,
         enable_undersampling=True,
         acceleration=4.0,
+        mask_axis="phase",
+        phase_encode_axis=-2,
         snr_range=(10.0, 10.0),
     )
     x = _phantom(c=2)
@@ -44,14 +45,14 @@ def test_native_undersampling_realises_the_declared_acceleration(R: float) -> No
     k = torch.ones(1, 1, 128, 8, dtype=torch.complex64)
     for s in range(10):
         torch.manual_seed(s)
-        _, mask = sim.simulate_undersampling(k, acceleration=R, return_mask=True)
+        _, mask = undersampling.simulate_undersampling(k, acceleration=R, return_mask=True)
         assert 128 / mask.sum().item() == pytest.approx(R)
 
 
 def test_rf_zipper_is_a_line_at_its_fe_location() -> None:
     n = 128
     k = fft2c(_phantom(n))
-    res = ifft2c(sim.simulate_rf_zipper(k, fe_location=0.75, intensity_ratio=0.3) - k).abs()
+    res = ifft2c(rf_interference.simulate_rf_zipper(k, fe_location=0.75, intensity_ratio=0.3) - k).abs()
     col = res.squeeze().pow(2).sum(dim=0)
     assert int(col.argmax()) == 96
     assert (col[95:98].sum() / col.sum()).item() > 0.99
@@ -59,20 +60,8 @@ def test_rf_zipper_is_a_line_at_its_fe_location() -> None:
 
 def test_rf_crosstalk_conserves_the_mean_intensity() -> None:
     im = _phantom()
-    out = sim.simulate_rf_crosstalk(im, crosstalk_fraction=0.2)
+    out = rf_interference.simulate_rf_crosstalk(im, crosstalk_fraction=0.2)
     assert out.real.mean().item() == pytest.approx(im.real.mean().item(), rel=1e-5)
-
-
-def test_chain_replay_is_the_fitted_realisation_under_the_same_seed() -> None:
-    chain = DegradationChain(
-        links=(ChainLink("complex_gaussian", 0.5), ChainLink("rigid_motion", 0.3))
-    )
-    twin = sim.DigitalTwinSimulator.from_config(
-        DigitalTwinConfig(**chain.to_digital_twin_config()), (64, 64)
-    )
-    replayed, _, clean = twin(_phantom(), degradation_only=True, seed=7)
-    fitted = chain.apply(clean, seed=7)
-    assert ((replayed - fitted).abs().norm() / fitted.abs().norm()).item() < 1e-4
 
 
 def _ulf(**kw) -> DifferentiableULFForwardOperator:

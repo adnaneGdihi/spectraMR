@@ -1,8 +1,7 @@
 """Read what an arm *declared* in its ``workflow:`` block — one accessor per axis.
 
-Eight call sites read the regime, every one of them spelled
-``getattr(workflow, "name", None)``, and every one of them treats ``None`` as
-"skip this check, ``passed=True``". That combination is a trap: rename the field
+Many call sites read the regime through ``getattr``, and every one of them
+treats ``None`` as "skip this check, ``passed=True``". That combination is a trap: rename the field
 and miss a site, and the check does not go red — it goes **quiet**, reporting
 ``severity="info"`` forever. This repo has already shipped that exact failure
 (``min_center_fraction`` dropped by ``extra="ignore"``, which made the #534 mask
@@ -31,6 +30,10 @@ _REGIME_ATTR = "regime"
 _TASK_ATTR = "task"
 _SIGNAL_DOMAIN_ATTR = "signal_domain"
 _SPATIAL_RANK_ATTR = "spatial_rank"
+
+#: Where the regime sits in a raw (pre-validation) config dict, for readers that
+#: must not build a config object (the witness registry's ``Applicability``).
+REGIME_PATH = ("workflow", _REGIME_ATTR)
 
 
 def workflow_block(config: Any) -> Any | None:
@@ -65,6 +68,7 @@ def declared_spatial_rank(config: Any) -> int | None:
 
 
 __all__ = [
+    "REGIME_PATH",
     "declared_regime",
     "declared_signal_domain",
     "declared_spatial_rank",

@@ -39,36 +39,11 @@ class L1(nn.Module):
     """L1 regularization wrapper for layers."""
 
     def __init__(self, layer: nn.Module, l1_decay: float):
-        """__init__.
-
-        Args:
-            layer (nn.Module): Description.
-            l1_decay (float): Description.
-        """
         super().__init__()
         self.layer = layer
         self.l1_decay = l1_decay
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for L1.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.layer(x)
 
 
@@ -87,18 +62,6 @@ class KAN(nn.Module):  # Kolmogorov Arnold Legendre Network (KAL-Net)
         first_dropout: bool = True,
         **kwargs,
     ):
-        """__init__.
-
-        Args:
-            layers_hidden (Any): Description.
-            dropout (float): Description.
-            grid_size (Any): Description.
-            spline_order (Any): Description.
-            base_activation (Any): Description.
-            grid_range (list): Description.
-            l1_decay (float): Description.
-            first_dropout (bool): Description.
-        """
         if grid_range is None:
             grid_range = [-1, 1]
         super().__init__()  # Initialize the parent nn.Module class
@@ -138,25 +101,6 @@ class KAN(nn.Module):  # Kolmogorov Arnold Legendre Network (KAL-Net)
                 self.layers.append(nn.Dropout(p=dropout))
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for KAN.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         for layer in self.layers:
             x = layer(x)
         return x
@@ -175,16 +119,6 @@ class KALN(nn.Module):  # Kolmogorov Arnold Legendre Network (KAL-Net)
         first_dropout: bool = True,
         **kwargs,
     ):
-        """__init__.
-
-        Args:
-            layers_hidden (Any): Description.
-            dropout (float): Description.
-            l1_decay (float): Description.
-            degree (Any): Description.
-            base_activation (Any): Description.
-            first_dropout (bool): Description.
-        """
         super().__init__()  # Initialize the parent nn.Module class
 
         # layers_hidden: A list of integers specifying the number of neurons in
@@ -217,25 +151,6 @@ class KALN(nn.Module):  # Kolmogorov Arnold Legendre Network (KAL-Net)
                 self.layers.append(nn.Dropout(p=dropout))
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for KALN.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         for layer in self.layers:
             x = layer(x)
         return x
@@ -257,19 +172,6 @@ class FastKAN(nn.Module):
         first_dropout: bool = True,
         **kwargs,
     ) -> None:
-        """__init__.
-
-        Args:
-            layers_hidden (list[int]): Description.
-            dropout (float): Description.
-            l1_decay (float): Description.
-            grid_range (list[float]): Description.
-            grid_size (int): Description.
-            use_base_update (bool): Description.
-            base_activation (Any): Description.
-            spline_weight_init_scale (float): Description.
-            first_dropout (bool): Description.
-        """
         if grid_range is None:
             grid_range = [-2, 2]
         super().__init__()
@@ -307,25 +209,6 @@ class FastKAN(nn.Module):
                 self.layers.append(nn.Dropout(p=dropout))
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for FastKAN.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         for layer in self.layers:
             x = layer(x)
         return x
@@ -343,15 +226,6 @@ class KACN(nn.Module):  # Kolmogorov Arnold Legendre Network (KAL-Net)
         first_dropout: bool = True,
         **kwargs,
     ):
-        """__init__.
-
-        Args:
-            layers_hidden (Any): Description.
-            dropout (float): Description.
-            l1_decay (float): Description.
-            degree (Any): Description.
-            first_dropout (bool): Description.
-        """
         super().__init__()  # Initialize the parent nn.Module class
 
         # layers_hidden: A list of integers specifying the number of neurons in
@@ -379,25 +253,6 @@ class KACN(nn.Module):  # Kolmogorov Arnold Legendre Network (KAL-Net)
                 self.layers.append(nn.Dropout(p=dropout))
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for KACN.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         for layer in self.layers:
             x = layer(x)
         return x
@@ -416,16 +271,6 @@ class KAGN(nn.Module):
         first_dropout: bool = True,
         **kwargs,
     ):
-        """__init__.
-
-        Args:
-            layers_hidden (Any): Description.
-            dropout (float): Description.
-            l1_decay (float): Description.
-            degree (Any): Description.
-            base_activation (Any): Description.
-            first_dropout (bool): Description.
-        """
         super().__init__()  # Initialize the parent nn.Module class
 
         # layers_hidden: A list of integers specifying the number of neurons in
@@ -454,25 +299,6 @@ class KAGN(nn.Module):
                 self.layers.append(nn.Dropout(p=dropout))
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for KAGN.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         for layer in self.layers:
             x = layer(x)
         return x
@@ -493,18 +319,6 @@ class BottleNeckKAGN(nn.Module):
         min_internal: int = 16,
         **kwargs,
     ):
-        """__init__.
-
-        Args:
-            layers_hidden (Any): Description.
-            dropout (float): Description.
-            l1_decay (float): Description.
-            degree (Any): Description.
-            base_activation (Any): Description.
-            first_dropout (bool): Description.
-            dim_reduction (float): Description.
-            min_internal (int): Description.
-        """
         super().__init__()  # Initialize the parent nn.Module class
 
         # layers_hidden: A list of integers specifying the number of neurons in
@@ -540,25 +354,6 @@ class BottleNeckKAGN(nn.Module):
                 self.layers.append(nn.Dropout(p=dropout))
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for BottleNeckKAGN.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         for layer in self.layers:
             x = layer(x)
         return x
@@ -577,16 +372,6 @@ class KABN(nn.Module):
         first_dropout: bool = True,
         **kwargs,
     ):
-        """__init__.
-
-        Args:
-            layers_hidden (Any): Description.
-            dropout (float): Description.
-            l1_decay (float): Description.
-            degree (Any): Description.
-            base_activation (Any): Description.
-            first_dropout (bool): Description.
-        """
         super().__init__()  # Initialize the parent nn.Module class
 
         # layers_hidden: A list of integers specifying the number of neurons in
@@ -620,25 +405,6 @@ class KABN(nn.Module):
                 self.layers.append(nn.Dropout(p=dropout))
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for KABN.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         for layer in self.layers:
             x = layer(x)
         return x
@@ -659,18 +425,6 @@ class KAJN(nn.Module):
         first_dropout: bool = True,
         **kwargs,
     ):
-        """__init__.
-
-        Args:
-            layers_hidden (Any): Description.
-            dropout (float): Description.
-            l1_decay (float): Description.
-            degree (Any): Description.
-            a (float): Description.
-            b (float): Description.
-            base_activation (Any): Description.
-            first_dropout (bool): Description.
-        """
         super().__init__()  # Initialize the parent nn.Module class
 
         # layers_hidden: A list of integers specifying the number of neurons in
@@ -706,25 +460,6 @@ class KAJN(nn.Module):
                 self.layers.append(nn.Dropout(p=dropout))
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for KAJN.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         for layer in self.layers:
             x = layer(x)
         return x
@@ -742,15 +477,6 @@ class WavKAN(nn.Module):
         wavelet_type: str = "mexican_hat",
         **kwargs,
     ):
-        """__init__.
-
-        Args:
-            layers_hidden (Any): Description.
-            dropout (float): Description.
-            l1_decay (float): Description.
-            first_dropout (bool): Description.
-            wavelet_type (str): Description.
-        """
         super().__init__()  # Initialize the parent nn.Module class
 
         assert wavelet_type in [
@@ -785,25 +511,6 @@ class WavKAN(nn.Module):
                 self.layers.append(nn.Dropout(p=dropout))
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for WavKAN.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         for layer in self.layers:
             x = layer(x)
         return x
@@ -823,17 +530,6 @@ class ReLUKAN(nn.Module):
         first_dropout: bool = True,
         **kwargs,
     ):
-        """__init__.
-
-        Args:
-            layers_hidden (Any): Description.
-            dropout (float): Description.
-            l1_decay (float): Description.
-            g (int): Description.
-            k (int): Description.
-            train_ab (bool): Description.
-            first_dropout (bool): Description.
-        """
         super().__init__()  # Initialize the parent nn.Module class
 
         # layers_hidden: A list of integers specifying the number of neurons in
@@ -858,25 +554,6 @@ class ReLUKAN(nn.Module):
                 self.layers.append(nn.Dropout(p=dropout))
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for ReLUKAN.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         for layer in self.layers:
             x = layer(x)
         return x
@@ -891,19 +568,6 @@ def mlp_kan(
     grid_range: list = None,
     l1_decay: float = 0.0,
 ) -> KAN:
-    """mlp_kan.
-
-    Args:
-        layers_hidden (Any): Description.
-        dropout (float): Description.
-        grid_size (int): Description.
-        spline_order (int): Description.
-        base_activation (nn.Module): Description.
-        grid_range (list): Description.
-        l1_decay (float): Description.
-    Returns:
-        KAN: Description.
-    """
     if grid_range is None:
         grid_range = [-1, 1]
     return KAN(
@@ -925,18 +589,6 @@ def mlp_fastkan(
     grid_range: list = None,
     l1_decay: float = 0.0,
 ) -> FastKAN:
-    """mlp_fastkan.
-
-    Args:
-        layers_hidden (Any): Description.
-        dropout (float): Description.
-        grid_size (int): Description.
-        base_activation (nn.Module): Description.
-        grid_range (list): Description.
-        l1_decay (float): Description.
-    Returns:
-        FastKAN: Description.
-    """
     if grid_range is None:
         grid_range = [-1, 1]
     return FastKAN(
@@ -956,17 +608,6 @@ def mlp_kaln(
     base_activation: nn.Module = nn.GELU,
     l1_decay: float = 0.0,
 ) -> KALN:
-    """mlp_kaln.
-
-    Args:
-        layers_hidden (Any): Description.
-        dropout (float): Description.
-        degree (int): Description.
-        base_activation (nn.Module): Description.
-        l1_decay (float): Description.
-    Returns:
-        KALN: Description.
-    """
     return KALN(
         layers_hidden,
         dropout=dropout,
@@ -983,17 +624,6 @@ def mlp_kabn(
     base_activation: nn.Module = nn.GELU,
     l1_decay: float = 0.0,
 ) -> KABN:
-    """mlp_kabn.
-
-    Args:
-        layers_hidden (Any): Description.
-        dropout (float): Description.
-        degree (int): Description.
-        base_activation (nn.Module): Description.
-        l1_decay (float): Description.
-    Returns:
-        KABN: Description.
-    """
     return KABN(
         layers_hidden,
         dropout=dropout,
@@ -1009,16 +639,6 @@ def mlp_kacn(
     degree: int = 3,
     l1_decay: float = 0.0,
 ) -> KACN:
-    """mlp_kacn.
-
-    Args:
-        layers_hidden (Any): Description.
-        dropout (float): Description.
-        degree (int): Description.
-        l1_decay (float): Description.
-    Returns:
-        KACN: Description.
-    """
     return KACN(layers_hidden, dropout=dropout, degree=degree, l1_decay=l1_decay)
 
 
@@ -1030,18 +650,6 @@ def mlp_kajn(
     a: float = 1.0,
     b: float = 1.0,
 ) -> KAJN:
-    """mlp_kajn.
-
-    Args:
-        layers_hidden (Any): Description.
-        dropout (float): Description.
-        degree (int): Description.
-        l1_decay (float): Description.
-        a (float): Description.
-        b (float): Description.
-    Returns:
-        KAJN: Description.
-    """
     return KAJN(
         layers_hidden,
         dropout=dropout,
@@ -1059,17 +667,6 @@ def mlp_kagn(
     base_activation: nn.Module = nn.GELU,
     l1_decay: float = 0.0,
 ) -> KAGN:
-    """mlp_kagn.
-
-    Args:
-        layers_hidden (Any): Description.
-        dropout (float): Description.
-        degree (int): Description.
-        base_activation (nn.Module): Description.
-        l1_decay (float): Description.
-    Returns:
-        KAGN: Description.
-    """
     return KAGN(
         layers_hidden,
         dropout=dropout,
@@ -1088,19 +685,6 @@ def mlp_bottleneck_kagn(
     dim_reduction: float = 8,
     min_internal: int = 16,
 ) -> BottleNeckKAGN:
-    """mlp_bottleneck_kagn.
-
-    Args:
-        layers_hidden (Any): Description.
-        dropout (float): Description.
-        degree (int): Description.
-        base_activation (nn.Module): Description.
-        l1_decay (float): Description.
-        dim_reduction (float): Description.
-        min_internal (int): Description.
-    Returns:
-        BottleNeckKAGN: Description.
-    """
     return BottleNeckKAGN(
         layers_hidden,
         dropout=dropout,
@@ -1120,18 +704,6 @@ def mlp_relukan(
     train_ab: bool = True,
     l1_decay: float = 0.0,
 ) -> ReLUKAN:
-    """mlp_relukan.
-
-    Args:
-        layers_hidden (Any): Description.
-        dropout (float): Description.
-        a (int): Description.
-        b (int): Description.
-        train_ab (bool): Description.
-        l1_decay (float): Description.
-    Returns:
-        ReLUKAN: Description.
-    """
     return ReLUKAN(
         layers_hidden,
         dropout=dropout,
@@ -1148,16 +720,6 @@ def mlp_wav_kan(
     wavelet_type: str = "mexican_hat",
     l1_decay: float = 0.0,
 ) -> WavKAN:
-    """mlp_wav_kan.
-
-    Args:
-        layers_hidden (Any): Description.
-        dropout (float): Description.
-        wavelet_type (str): Description.
-        l1_decay (float): Description.
-    Returns:
-        WavKAN: Description.
-    """
     return WavKAN(
         layers_hidden,
         dropout=dropout,

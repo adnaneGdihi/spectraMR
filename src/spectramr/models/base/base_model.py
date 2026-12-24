@@ -15,36 +15,11 @@ class BaseGenerator(nn.Module, IGenerator):
     """
 
     def __init__(self, in_channels: int, out_channels: int):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
 
     def forward(self, x: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for BaseGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         raise NotImplementedError(
             "The `forward` method must be implemented by the subclass. "
             "This method defines the core logic of the generator model.",
@@ -77,34 +52,10 @@ class BaseDiscriminator(nn.Module, IDiscriminator):
     """
 
     def __init__(self, in_channels: int):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
 
     def forward(self, x: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for BaseDiscriminator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         raise NotImplementedError(
             "The `forward` method must be implemented by the subclass. "
             "This method defines the core logic of the discriminator model.",

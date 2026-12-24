@@ -11,9 +11,11 @@ import importlib.util
 import json
 from pathlib import Path
 
-import h5py
 import numpy as np
 import pytest
+
+from tests.utils import h5_fixture as h5fx
+from tests.utils import manifest_v1 as mv1
 
 REPO = Path(__file__).resolve().parents[3]
 SCRIPT = REPO / "scripts/precompute_m4raw_nex_shifts.py"
@@ -35,29 +37,31 @@ def _write_h5(path: Path, seed: int, shift: int) -> None:
     image[..., 10:20, 12:22] = 5.0
     image = np.roll(image, shift, axis=-1) + 0.05 * rng.normal(size=image.shape)
     k = np.fft.fftshift(np.fft.fft2(np.fft.ifftshift(image, axes=(-2, -1))), axes=(-2, -1))
-    with h5py.File(str(path), "w") as f:
+    with h5fx.File(str(path), "w") as f:
         f.create_dataset("kspace", data=(k / _H).astype(np.complex64))
 
 
 @pytest.fixture()
 def corpus(tmp_path) -> tuple[Path, Path, list[Path]]:
-    """Two groups of three repetitions (the second and third moved) and a manifest."""
-    data = tmp_path / "data"
-    data.mkdir()
-    files, records = [], []
-    for g, patient in enumerate(("2022061001", "2022061002")):
-        for r, shift in enumerate((0, 2, -1)):
-            path = data / f"{patient}_T10{r + 1}.h5"
-            _write_h5(path, seed=10 * g + r, shift=shift)
-            files.append(path)
-            records.append({"relative_path": path.name, "file_id": path.stem})
-    manifest = tmp_path / "m4raw_test.json"
-    manifest.write_text(json.dumps({"data_root": str(data), "records": records}))
-    return manifest, tmp_path / "shifts", files
+    """Two groups of three repetitions (the second and third moved) and a crate-built manifest."""
+    spec = [
+        ("train", patient, "T1", r + 1)
+        for patient in ("2022061001", "2022061002")
+        for r in range(3)
+    ]
+    seeds = iter((g, r, shift) for g in range(2) for r, shift in enumerate((0, 2, -1)))
+
+    def writer(path: Path) -> None:
+        g, r, shift = next(seeds)
+        _write_h5(path, seed=10 * g + r, shift=shift)
+
+    manifest = mv1.build_m4raw_manifest(tmp_path, spec, writer=writer)
+    d = tmp_path / "data" / "multicoil_train" / "multicoil_train"
+    return manifest, tmp_path / "shifts", [d / f"{p}_T1{r:02d}.h5" for _, p, _, r in spec]
 
 
 def _dataset(files, root=None, **kw):
-    from spectramr.data.datasets.m4raw_dataset import M4RawRepetitionDataset
+    from spectramr.data.plane.datasets.m4raw import M4RawRepetitionDataset
 
     return M4RawRepetitionDataset(
         files,
@@ -71,13 +75,6 @@ def _dataset(files, root=None, **kw):
     )
 
 
-def _group_shifts(dataset, files):
-    from spectramr.data.datasets.m4raw_dataset import _load_reps_or_skip
-
-    group = files[:3]
-    return dataset._group_shifts(group, _load_reps_or_skip(group, "t"), {"slice_index": None})
-
-
 def test_it_writes_one_entry_per_group(corpus, monkeypatch) -> None:
     manifest, out, _ = corpus
     assert _load(monkeypatch).main(["--manifest", str(manifest), "--out", str(out)]) == 0
@@ -85,16 +82,6 @@ def test_it_writes_one_entry_per_group(corpus, monkeypatch) -> None:
     assert len(groups) == 2
     first = next(iter(groups.values()))
     assert len(first) == 3 and first[0] == [0.0, 0.0]
-
-
-def test_the_dataset_reads_what_it_wrote_without_estimating(corpus, monkeypatch) -> None:
-    import spectramr.data.datasets.m4raw_dataset as module
-
-    manifest, out, files = corpus
-    estimated = _group_shifts(_dataset(files), files)
-    assert _load(monkeypatch).main(["--manifest", str(manifest), "--out", str(out)]) == 0
-    monkeypatch.setattr(module, "group_shifts", lambda *a: pytest.fail("re-estimated"))
-    assert _group_shifts(_dataset(files, out), files) == estimated
 
 
 def test_a_second_run_estimates_nothing(corpus, monkeypatch) -> None:
@@ -115,7 +102,7 @@ def test_dry_run_and_limit(corpus, monkeypatch) -> None:
 
 
 def test_a_group_missing_from_the_store_raises_at_load_unless_estimate(corpus, monkeypatch) -> None:
-    from spectramr.data.datasets.m4raw_nex_shift_store import NexShiftMissingError
+    from spectramr.data.m4raw.nex_shift_store import NexShiftMissingError
 
     manifest, out, files = corpus
     assert (
@@ -123,17 +110,14 @@ def test_a_group_missing_from_the_store_raises_at_load_unless_estimate(corpus, m
         == 0
     )
     second = files[3:]
-    from spectramr.data.datasets.m4raw_dataset import _load_reps_or_skip
-
-    reps = _load_reps_or_skip(second, "t")
     with pytest.raises(NexShiftMissingError):
-        _dataset(files, out)._group_shifts(second, reps, {"slice_index": None})
-    ds = _dataset(files, out, nex_shifts_missing="estimate")
-    assert len(ds._group_shifts(second, reps, {"slice_index": None})) == 3
+        _dataset(second, out, nex_shifts_missing="raise")[0]
+    with pytest.raises(NotImplementedError, match="nex_shifts_missing='estimate'"):
+        _dataset(second, out, nex_shifts_missing="estimate")
 
 
 def test_a_shift_root_without_registration_is_refused(corpus) -> None:
-    from spectramr.data.datasets.m4raw_dataset import M4RawRepetitionDataset
+    from spectramr.data.plane.datasets.m4raw import M4RawRepetitionDataset
 
     _, out, files = corpus
     with pytest.raises(ValueError, match="nex_shift_root"):

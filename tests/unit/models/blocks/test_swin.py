@@ -119,6 +119,29 @@ def test_a_pre_fix_checkpoint_loads_at_any_resolution():
     target.load_state_dict(legacy, strict=True)  # raises if the key is not dropped
 
 
+def test_dropping_the_legacy_mask_is_logged_not_silent(caplog, monkeypatch):
+    """The drop rewrites a checkpoint on load, so it says so once."""
+    import spectramr.models.blocks.swin as swin_module
+
+    monkeypatch.setattr(swin_module, "_LEGACY_MASK_LOGGED", [])
+    legacy = dict(_block((16, 16)).state_dict())
+    legacy["attn_mask"] = torch.zeros(4, WINDOW * WINDOW, WINDOW * WINDOW)
+    with caplog.at_level("INFO", logger="spectramr.models.blocks.swin"):
+        _block((16, 16)).load_state_dict(legacy, strict=True)
+        _block((16, 16)).load_state_dict(dict(legacy), strict=True)
+    drops = [r for r in caplog.records if "pre-#1345" in r.getMessage()]
+    assert len(drops) == 1
+
+
+def test_a_current_checkpoint_loads_without_the_drop_message(caplog, monkeypatch):
+    import spectramr.models.blocks.swin as swin_module
+
+    monkeypatch.setattr(swin_module, "_LEGACY_MASK_LOGGED", [])
+    with caplog.at_level("INFO", logger="spectramr.models.blocks.swin"):
+        _block((16, 16)).load_state_dict(_block((16, 16)).state_dict(), strict=True)
+    assert not [r for r in caplog.records if "pre-#1345" in r.getMessage()]
+
+
 def test_the_mask_is_built_once_per_resolution_not_once_per_forward():
     """Non-negotiable 9: no rebuilt tensors on the warm path."""
     block = _block((16, 16))

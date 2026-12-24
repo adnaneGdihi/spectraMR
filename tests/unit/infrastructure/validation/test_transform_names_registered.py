@@ -62,5 +62,5 @@ def test_the_check_is_registered_in_the_report():
     """A check nobody calls is the exact failure mode this audit keeps finding."""
     import inspect
 
-    src = inspect.getsource(ConfigHealthChecker)
+    src = inspect.getsource(ConfigHealthChecker.run_all_checks)
     assert "self.check_transform_names_are_registered(config)" in src

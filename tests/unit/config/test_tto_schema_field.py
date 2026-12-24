@@ -43,12 +43,12 @@ def test_base_schema_tto_default_is_none() -> None:
 
 
 def test_base_schema_accepts_tto_dict() -> None:
-    """Raw YAML dict for ``tto`` is accepted (typed as ``Any``)."""
+    """Raw YAML dict for ``tto`` is accepted and validated into a ``TTOConfig``."""
     schema = TrainingStrategyConfigSchema(
         tto={"lambda_tv": 0.5, "lambda_dc": 1.0},
     )
-    assert isinstance(schema.tto, dict)
-    assert schema.tto["lambda_tv"] == 0.5
+    assert isinstance(schema.tto, TTOConfig)
+    assert schema.tto.lambda_tv == 0.5
 
 
 def test_base_schema_accepts_typed_tto_config() -> None:

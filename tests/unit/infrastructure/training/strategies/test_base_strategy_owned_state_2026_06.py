@@ -282,3 +282,60 @@ def test_declared_counters_round_trip_and_old_checkpoints_still_load() -> None:
     legacy = {k: v for k, v in state.items() if k != "counters"}
     fresh.load_strategy_state_dict(legacy)
     assert fresh._steps_seen == 37
+
+
+# ---------------------------------------------------------------------------
+# Stateful losses (loss v4): a parameter-free running normaliser is saved
+# nowhere else, so its buffers ride in the strategy part under "losses".
+# ---------------------------------------------------------------------------
+
+
+def _ring_loss():
+    from spectramr.models.losses.ring_rung_normalized_loss import RingRungNormalizedL1Loss
+
+    return RingRungNormalizedL1Loss(num_rungs=4, ema_decay=0.9)
+
+
+def _trained_ring_loss():
+    loss = _ring_loss()
+    target = torch.randn(2, 2, 8, 8, dtype=torch.complex64)
+    loss(target + 0.3, target, acquired=torch.ones(2, 1, 8, 8), timesteps=torch.tensor([1, 3]))
+    return loss
+
+
+def test_a_stateful_loss_round_trips_through_the_strategy_state() -> None:
+    saved = _bare(_env(losses={"ring_rung_normalized_l1": _trained_ring_loss()}))
+    state = saved.strategy_state_dict()
+    assert set(state["losses"]) == {"ring_rung_normalized_l1"}
+
+    live = _ring_loss()
+    fresh = _bare(_env(losses={"ring_rung_normalized_l1": live}))
+    fresh.check_strategy_state(state)
+    fresh.load_strategy_state_dict(state)
+    trained = saved.env.losses["ring_rung_normalized_l1"]
+    assert torch.equal(live.v, trained.v) and torch.equal(live.count, trained.count)
+
+
+@pytest.mark.parametrize("state", [None, {"modules": {"x": {}}}])
+def test_a_resume_without_the_loss_state_is_refused(state) -> None:
+    """Planted: a file with no strategy part, or one written before the loss existed."""
+    s = _bare(_env(losses={"ring_rung_normalized_l1": _ring_loss()}))
+    with pytest.raises(RuntimeError, match="restart the ring normaliser cold"):
+        s.check_strategy_state(state)
+    if state is not None:
+        with pytest.raises(RuntimeError, match="restart the ring normaliser cold"):
+            s.load_strategy_state_dict(state)
+
+
+def test_a_saved_loss_state_with_no_live_loss_is_refused() -> None:
+    state = _bare(_env(losses={"ring_rung_normalized_l1": _trained_ring_loss()}))
+    state = state.strategy_state_dict()
+    s = _bare(_env(losses={"l1": nn.L1Loss()}))
+    with pytest.raises(RuntimeError, match="unplaced"):
+        s.check_strategy_state(state)
+
+
+def test_stateless_losses_and_mock_envs_add_no_losses_key() -> None:
+    assert "losses" not in _bare(_env(losses={"l1": nn.L1Loss()})).strategy_state_dict()
+    assert "losses" not in _bare(MagicMock()).strategy_state_dict()
+    _bare(MagicMock()).check_strategy_state(None)

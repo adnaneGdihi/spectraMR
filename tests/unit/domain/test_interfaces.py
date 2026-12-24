@@ -12,9 +12,9 @@ from abc import ABC
 from typing import Any
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
-from PIL import Image
 
 from spectramr.domain.interfaces.checkpoint_service_interface import ICheckpointService
 from spectramr.domain.interfaces.dataset_interfaces import (
@@ -24,18 +24,12 @@ from spectramr.domain.interfaces.dataset_interfaces import (
     IFileDiscoverer,
     IImageTransformer,
 )
-from spectramr.domain.interfaces.memory_optimization_interface import (
-    IMemoryOptimizationService,
-)
 from spectramr.domain.interfaces.service_interfaces import (
     IConfigurationService,
     IDeviceManager,
     ILoggingService,
     IMetricsService,
     ITrainingOrchestrator,
-)
-from spectramr.domain.interfaces.service_interfaces import (
-    IMemoryOptimizationService as IMemoryOptService,
 )
 
 
@@ -266,35 +260,6 @@ class TestICheckpointService:
         assert isinstance(service, ICheckpointService)
 
 
-class TestIMemoryOptimizationService:
-    """Test IMemoryOptimizationService interface."""
-
-    def test_is_abstract_class(self):
-        """Test that IMemoryOptimizationService is an abstract class."""
-        assert inspect.isabstract(IMemoryOptimizationService)
-        assert issubclass(IMemoryOptimizationService, ABC)
-
-    def test_abstract_methods(self):
-        """Test that all required abstract methods are defined."""
-        abstract_methods = IMemoryOptimizationService.__abstractmethods__
-
-        expected_methods = {
-            "optimize_memory",
-        }
-
-        assert abstract_methods == expected_methods
-
-    def test_can_create_concrete_implementation(self):
-        """Test that we can create a concrete implementation."""
-
-        class ConcreteMemoryOptimizationService(IMemoryOptimizationService):
-            def optimize_memory(self):
-                pass
-
-        service = ConcreteMemoryOptimizationService()
-        assert isinstance(service, IMemoryOptimizationService)
-
-
 class TestIMetricsService:
     """Test IMetricsService interface."""
 
@@ -366,8 +331,8 @@ class TestIDataLoader:
         class ConcreteDataLoader(IDataLoader):
             def load_image_pair(
                 self, lr_path: str, hr_path: str
-            ) -> tuple[Image.Image, Image.Image]:
-                return Image.new("RGB", (64, 64)), Image.new("RGB", (64, 64))
+            ) -> tuple[np.ndarray, np.ndarray]:
+                return np.zeros((64, 64, 3), np.uint8), np.zeros((64, 64, 3), np.uint8)
 
         loader = ConcreteDataLoader()
         assert isinstance(loader, IDataLoader)
@@ -396,7 +361,7 @@ class TestIImageTransformer:
 
         class ConcreteImageTransformer(IImageTransformer):
             def transform_to_tensor(
-                self, lr_img: Image.Image, hr_img: Image.Image
+                self, lr_img: np.ndarray, hr_img: np.ndarray
             ) -> tuple[torch.Tensor, torch.Tensor]:
                 return torch.randn(3, 64, 64), torch.randn(3, 64, 64)
 
@@ -730,7 +695,6 @@ class TestInterfaceInheritance:
             ILoggingService,
             IDeviceManager,
             ICheckpointService,
-            IMemoryOptService,
             IMetricsService,
             IDataLoader,
             IImageTransformer,

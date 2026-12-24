@@ -105,7 +105,8 @@ The annotations mark the choices that matter for a diffusion arm.
        use_complex_conv: true           # ComplexConv2d layers throughout
        activation: complex
        force_pure_kspace: true
-       backbone_type: unet
+       backbone:
+         type: unet
        attention_type: none    # PureKSpaceUNet has no attention seam; the
                                # constructor default 'self' would be dropped
        process_type: cold_diffusion
@@ -477,12 +478,13 @@ Troubleshooting
    optimization:
      gradient_accumulation_steps: 8   # Keep effective batch = 8
 
-**Slow validation (eval_interval too small)**
+**Slow validation (interval_steps too small)**
 
 .. code-block:: yaml
 
    validation:
-     eval_interval: 30000  # Double the interval
+     schedule:
+       interval_steps: 30000  # Double the interval
 
 ==================
 Summary

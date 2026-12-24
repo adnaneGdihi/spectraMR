@@ -8,7 +8,8 @@ from types import SimpleNamespace
 import pytest
 
 from spectramr.infrastructure.orchestration import campaign_inference as ci
-from spectramr.infrastructure.orchestration.campaign_state import CampaignState, ExperimentStatus
+from spectramr.infrastructure.orchestration.campaign_state import CampaignState
+from spectramr.infrastructure.orchestration.campaign_status import ExperimentStatus
 
 
 @pytest.fixture
@@ -24,6 +25,7 @@ def campaign(tmp_path: Path) -> Path:
         run = tmp_path / stem
         (run / "checkpoints").mkdir(parents=True)
         (run / "test_metrics.json").write_text('{"manifest": "data/manifests/test.json"}')
+        (run / "resolved_config.json").write_text('{"_declared": {"data": {"loader": {}}}}')
         if ckpt:
             (run / "checkpoints" / ckpt).write_bytes(b"x")
         arms.append(
@@ -168,3 +170,16 @@ def test_an_arm_whose_training_run_scored_no_test_split_is_not_graded(campaign):
 
 def test_the_plan_names_the_test_manifest_the_training_pass_scored(campaign):
     assert _plans(campaign)["arm_a"].test_manifest == "data/manifests/test.json"
+
+
+@pytest.mark.parametrize("artifact", [None, '{"model": {}}'])
+def test_an_arm_whose_run_froze_no_config_is_not_graded(campaign, artifact):
+    """The task rebuilds its settings from the run's frozen config; without one the arm is refused."""
+    frozen = campaign / "arm_a" / "resolved_config.json"
+    if artifact is None:
+        frozen.unlink()
+    else:
+        frozen.write_text(artifact)
+    plan = _plans(campaign)["arm_a"]
+    assert plan.checkpoint is None
+    assert "resolved_config.json" in plan.skip_reason

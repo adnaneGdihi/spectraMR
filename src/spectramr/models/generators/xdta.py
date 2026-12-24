@@ -90,12 +90,12 @@ class XDTA(nn.Module):
                        (default 32).
         d_model:       Embedding dimension (default 256 for memory;
                        spec uses 512 at full resolution).
-        n_blocks:      Number of stacked :class:`CrossDomainBlock`s.
-        n_heads:       Attention heads per stream.
+        num_blocks:      Number of stacked :class:`CrossDomainBlock`s.
+        num_heads:       Attention heads per stream.
         win_attn:      Token-window size used by :class:`SFCWindowedAttention`.
-        n_global:      Learned global tokens per window.
+        num_global:      Learned global tokens per window.
         cross_every:   Run cross-stream attention every N blocks.
-        n_cond_tokens: Size of the conditioning embedding table.
+        num_cond_tokens: Size of the conditioning embedding table.
     """
 
     def __init__(
@@ -103,12 +103,12 @@ class XDTA(nn.Module):
         image_size: int = 320,
         win_tok: int = 32,
         d_model: int = 256,
-        n_blocks: int = 6,
-        n_heads: int = 8,
+        num_blocks: int = 6,
+        num_heads: int = 8,
         win_attn: int = 256,
-        n_global: int = 32,
+        num_global: int = 32,
         cross_every: int = 4,
-        n_cond_tokens: int = N_COND_TOKENS,
+        num_cond_tokens: int = N_COND_TOKENS,
     ) -> None:
         super().__init__()
         if image_size % win_tok != 0:
@@ -116,7 +116,7 @@ class XDTA(nn.Module):
         self.image_size = image_size
         self.win_tok = win_tok
         self.d_model = d_model
-        self.n_blocks = n_blocks
+        self.n_blocks = num_blocks
 
         self.hilbert = HilbertOrder(shape=(image_size, image_size), mode="hilbert")
 
@@ -129,18 +129,18 @@ class XDTA(nn.Module):
         self.x_in_proj = nn.Linear(win_tok, d_model)
 
         # Conditioning embeddings (Spec §11.2)
-        self.cond_embed = nn.Embedding(n_cond_tokens, d_model)
+        self.cond_embed = nn.Embedding(num_cond_tokens, d_model)
 
         self.blocks = nn.ModuleList(
             [
                 CrossDomainBlock(
                     d_model=d_model,
-                    n_heads=n_heads,
+                    n_heads=num_heads,
                     win_attn=win_attn,
-                    n_global=n_global,
+                    n_global=num_global,
                     cross=((i + 1) % cross_every == 0),
                 )
-                for i in range(n_blocks)
+                for i in range(num_blocks)
             ]
         )
 

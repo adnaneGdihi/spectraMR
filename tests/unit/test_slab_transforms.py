@@ -1,7 +1,7 @@
 import torch
-import torchio as tio
 
-from spectramr.data.transforms.slab_transforms import SelectMiddleSlice, SlabToChannel
+import spectramr.data.plane as tio
+from spectramr.data.plane.project.slab_transforms import SelectMiddleSlice, SlabToChannel
 
 
 def test_slab_to_channel():

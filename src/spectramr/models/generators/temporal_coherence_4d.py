@@ -34,18 +34,6 @@ class _TemporalAttention(nn.Module):
         self.proj = nn.Conv2d(ch, ch, 1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward method for _TemporalAttention.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         B, C, H, W = x.shape
         qkv = self.qkv(x).reshape(B, 3, C, H * W).permute(1, 0, 2, 3)
         q, k, v = qkv[0], qkv[1], qkv[2]  # [B, C, HW]
@@ -71,16 +59,15 @@ class TemporalCoherence4DGenerator(GradCheckpointingMixin, IGenerator, nn.Module
         self,
         in_channels: int = 2,
         out_channels: int = 2,
-        **kwargs: Any,
+        feature_dim: int = 64,
+        num_3d_layers: int = 4,
+        temporal_dim: int = 32,
+        frame_stack: int = 3,
     ) -> None:
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
 
-        feature_dim: int = kwargs.get("feature_dim", 64)
-        num_3d_layers: int = kwargs.get("num_3d_layers", 4)
-        temporal_dim: int = kwargs.get("temporal_dim", 32)
-        frame_stack: int = kwargs.get("frame_stack", 3)
 
         # Frame encoder (2D)
         self.intro = nn.Conv2d(in_channels * frame_stack, feature_dim, 3, padding=1)
@@ -108,18 +95,6 @@ class TemporalCoherence4DGenerator(GradCheckpointingMixin, IGenerator, nn.Module
         return "temporal_coherence_4d"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for TemporalCoherence4DGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         B, C, H, W = x.shape
         # If input doesn't have frames stacked, replicate
         if self.in_channels * self.frame_stack > C:

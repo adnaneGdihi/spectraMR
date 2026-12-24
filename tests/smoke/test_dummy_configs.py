@@ -13,6 +13,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from spectramr.infrastructure.hpo.dotted_override import apply_dotted_override
+
 # Get the directory containing dummy configs
 DUMMY_CONFIG_DIR = Path(__file__).parent.parent.parent / "experiments" / "validated"
 
@@ -126,7 +128,6 @@ class TestStrategyFactoryCompleteness:
             "vqvae",
             "mae",
             "physics_driven",
-            "swarm",
             "graph_cold_diffusion",
         ]
 
@@ -221,8 +222,8 @@ class TestDummyConfigsActualRun:
 
         # Use synthetic data
         config_dict["data"]["dataset_type"] = "synthetic"
-        config_dict["data"]["data_root"] = str(tmp_path / "synthetic_data")
-        config_dict["data"]["batch_size"] = 1
+        apply_dotted_override(config_dict, "data.source.root", str(tmp_path / "synthetic_data"))
+        apply_dotted_override(config_dict, "data.loader.batch_size", 1)
 
         # Disable checkpointing for speed
         if "checkpoint" in config_dict:
@@ -237,7 +238,7 @@ class TestDummyConfigsActualRun:
             settings = TrainingSettings.from_yaml(str(modified_config))
 
             # Import training function
-            from spectramr.pipelines.train import run_training_pipeline
+            from spectramr.pipelines.training import run_training_pipeline
 
             # Run training (this should complete quickly with 2 iterations)
             result = run_training_pipeline(settings)
@@ -290,10 +291,10 @@ class TestDummyConfigsActualRun:
             config_dict["training"]["max_iterations"] = 5  # Short run
 
         config_dict["data"]["dataset_type"] = "synthetic"
-        config_dict["data"]["batch_size"] = 1
+        apply_dotted_override(config_dict, "data.loader.batch_size", 1)
 
         if "logging" in config_dict:
-            config_dict["logging"]["log_dir"] = str(test_output_dir / "logs")
+            apply_dotted_override(config_dict, "logging.sinks.dir", str(test_output_dir / "logs"))
 
         if "checkpoint" in config_dict:
             config_dict["checkpoint"]["enabled"] = False
@@ -304,7 +305,7 @@ class TestDummyConfigsActualRun:
 
         try:
             settings = TrainingSettings.from_yaml(str(modified_config))
-            from spectramr.pipelines.train import run_training_pipeline
+            from spectramr.pipelines.training import run_training_pipeline
 
             run_training_pipeline(settings)
 

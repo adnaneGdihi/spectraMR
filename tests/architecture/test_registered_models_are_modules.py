@@ -58,12 +58,11 @@ import torch
 
 pytestmark = pytest.mark.architecture
 
-# Group 3 of #801. `ColdDiffusion` and `LaplaceDiffusion` subclass `Diffusion`, define
-# no `forward`, and own no submodule between them: a degradation *process* may
-# legitimately not be a module. Whether a process belongs in a MODEL registry at all is
-# the open question, and it is an owner's to answer -- recorded here so it stays
-# visible instead of being silently tolerated.
-KNOWN_NON_MODULES = frozenset({"cold_diffusion_process", "laplace_diffusion"})
+# Group 3 of #801. `ColdDiffusion` subclasses `Diffusion`, defines no `forward` and owns
+# no submodule: a degradation *process* may legitimately not be a module. Whether a
+# process belongs in a MODEL registry at all is the open question, and it is an owner's
+# to answer -- recorded here so it stays visible instead of being silently tolerated.
+KNOWN_NON_MODULES = frozenset({"cold_diffusion_process"})
 
 
 def census(registry: dict[str, Any]) -> tuple[set[str], set[str]]:

@@ -179,7 +179,7 @@ def test_zero_overlap_message_keeps_the_key_counts(monkeypatch, tmp_path):
 
 def test_an_unrelated_codec_error_keeps_its_own_message(monkeypatch, tmp_path):
     """Only a genuine zero overlap is reported as an architecture mismatch."""
-    import spectramr.infrastructure.training.strategies.diffusion as diffusion_mod
+    import spectramr.infrastructure.training.strategies.diffusion.setup as diffusion_mod
 
     _stub_builder(monkeypatch, torch.nn.Linear(2, 2))
 

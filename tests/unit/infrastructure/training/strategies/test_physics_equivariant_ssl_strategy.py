@@ -17,7 +17,11 @@ import pytest
 import torch
 import torch.nn as nn
 
-from spectramr.infrastructure.training.strategies import rng_streams
+from spectramr.config.schemas.seeds import RunSeedsSchema
+from spectramr.config.schemas.loss import LossConfigSchema
+from spectramr.domain.exceptions import ConfigurationError
+from spectramr.infrastructure.training.loop_state import LoopState
+from spectramr.core import data_rank, seeding
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
 from spectramr.infrastructure.training.strategies.physics_equivariant_ssl_strategy import (
     PhysicsEquivariantSSLStrategy,
@@ -25,16 +29,21 @@ from spectramr.infrastructure.training.strategies.physics_equivariant_ssl_strate
 
 
 def _on_rank(
-    monkeypatch, rank: int | None, *, encoder: nn.Module | None = None
+    monkeypatch, rank: int | None, *, encoder: nn.Module | None = None, kwargs: dict | None = None
 ) -> PhysicsEquivariantSSLStrategy:
     config = SimpleNamespace(
-        training=SimpleNamespace(physics_eq_ssl={"latent_dim": 4}),
-        run=SimpleNamespace(seed=11),
+        training=SimpleNamespace(physics_eq_ssl={"latent_dim": 4}, deterministic="warn"),
+        run=SimpleNamespace(seed=11, seeds=RunSeedsSchema()),
+        losses=LossConfigSchema(
+            policy={"output_domain": "image"},
+            image_losses=[{"name": "physics_equivariance", "weight": 1.0, "kwargs": kwargs or {}}],
+        ),
     )
-    monkeypatch.setattr(rng_streams, "distributed_rank", lambda: rank)
+    monkeypatch.setattr(data_rank, "distributed_rank", lambda: rank)
     opt_g = torch.optim.Adam(encoder.parameters(), lr=1e-2) if encoder is not None else None
 
     def bare_init(self, env=None, **kwargs):
+        self.loop_state = LoopState()
         self.config = config
         self.env = SimpleNamespace(generator=encoder, discriminator=None, losses={}, opt_g=opt_g)
         self.device = torch.device("cpu")
@@ -56,9 +65,10 @@ def test_two_ranks_draw_different_operators(monkeypatch) -> None:
     assert _operator_draws(rank0) != _operator_draws(rank1)
 
 
-def test_a_single_process_run_keeps_the_run_seed(monkeypatch) -> None:
+def test_a_single_process_run_draws_the_plans_operator_stream(monkeypatch) -> None:
     strategy = _on_rank(monkeypatch, None)
-    expected = _draws(torch.Generator().manual_seed(11), len(strategy.operator_pool))
+    stream = seeding.require_plan().generator("strategy_rng", "physics_equivariance")
+    expected = _draws(stream, len(strategy.operator_pool))
     assert _operator_draws(strategy) == expected
 
 
@@ -149,3 +159,20 @@ def test_a_saved_entry_without_a_target_raises(monkeypatch) -> None:
     fresh = _on_rank(monkeypatch, None)
     with pytest.raises(RuntimeError, match="_renamed_head"):
         fresh.load_strategy_state_dict(state)
+
+
+def test_a_listed_entry_without_kwargs_builds_the_loss_as_before(monkeypatch) -> None:
+    assert _on_rank(monkeypatch, None).equivariance_loss.weight == 1.0
+
+
+@pytest.mark.parametrize("kwargs", [{"weight": 2.0}, {"bogus": 1}])
+def test_a_listed_kwarg_the_loss_cannot_take_raises(monkeypatch, kwargs) -> None:
+    # ``weight`` is fixed: the strategy reads the unweighted residual, so it would be dead.
+    with pytest.raises(ConfigurationError):
+        _on_rank(monkeypatch, None, kwargs=kwargs)
+
+
+def test_the_stamp_shows_the_fixed_kwargs() -> None:
+    assert PhysicsEquivariantSSLStrategy.fixed_loss_kwargs == {
+        "physics_equivariance": {"weight": 1.0}
+    }

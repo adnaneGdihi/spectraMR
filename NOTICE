@@ -9,7 +9,7 @@ Built on:
 - MONAI (Apache-2.0) — https://monai.io
 - TorchIO (Apache-2.0) — https://torchio.readthedocs.io
 - Pydantic (MIT) — https://docs.pydantic.dev
-- torchkbnufft (MIT) — https://github.com/mmuckley/torchkbnufft
+- torchkbnufft (MIT) — https://github.com/mmuckley/torchkbnufft (test-only reference; the `oracle` extra)
 
 Each dependency retains its own copyright and licence terms. See the
 respective project's LICENSE file for full attribution.

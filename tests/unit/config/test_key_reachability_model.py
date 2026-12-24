@@ -61,3 +61,9 @@ class TestAccessorVerdict:
         assert accessor_verdict("a.b.c", "c", (), "x").sites == ()
         sites = ("ema.py:12", "ema.py:44")
         assert accessor_verdict("a.b.c", "c", sites, "x").sites == sites
+
+
+def test_describe_and_unpack_live_in_the_model_leaf() -> None:
+    from spectramr.config.key_reachability_model import _LINE_STRIDE, _unpack
+
+    assert _unpack(3 * _LINE_STRIDE + 7) == (3, 7)

@@ -24,16 +24,24 @@ import torch
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
+from spectramr.models.blocks.grad_checkpointing import GradCheckpointingMixin
 from spectramr.models.generators.diffusion_transformer_stem import (
     DomainHead,
     DomainStem,
-    LearnedPositions,
     TimeConditioning,
     TokenAttention,
     apply_contrast_conditioning,
     build_contrast_projection,
 )
-from spectramr.models.blocks.grad_checkpointing import GradCheckpointingMixin
+from spectramr.models.generators.physical_positions import (
+    PhysicalPatchPositions,
+    patch_position_code,
+    position_modules,
+)
+from spectramr.models.generators.token_geometry import TokenGeometry, stamp_token_geometry
+from spectramr.models.generators.transformer_arch_version import stamp_transformer_arch
+from spectramr.models.generators.transformer_positions import LearnedPositions
+from spectramr.models.initialization import mark_init_protected
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
 
@@ -92,6 +100,9 @@ class UViTBackbone(GradCheckpointingMixin, nn.Module, IGenerator):
         feature_domain: str = "kspace",
         max_timesteps: float | None = None,
         contrast_emb_dim: int | None = None,
+        log_scaled_channels: int = 0,
+        geometry_channels: int = 0,
+        geometry: TokenGeometry | None = None,
         **kwargs: Any,
     ):
         super().__init__()
@@ -103,9 +114,19 @@ class UViTBackbone(GradCheckpointingMixin, nn.Module, IGenerator):
         self.in_channels = in_channels
         self.out_channels = out_channels
         self.half = depth // 2
-        self.stem = DomainStem(in_channels, dim, patch_size, feature_domain)
+        self.stem = DomainStem(
+            in_channels, dim, patch_size, feature_domain, log_scaled_channels, geometry_channels,
+            geometry,
+        )
         self.feature_domain = self.stem.feature_domain
-        self.positions = LearnedPositions(dim, max(1, int(image_size) // patch_size))
+        self.positions, self.physical_positions = position_modules(
+            self.stem.geometry.positions,
+            self.feature_domain,
+            lambda: LearnedPositions(
+                dim, max(1, int(image_size) // patch_size), self.feature_domain
+            ),
+            lambda: PhysicalPatchPositions(dim, self.stem.geometry.grid, patch_size),
+        )
         self.time = TimeConditioning(dim, max_timesteps=max_timesteps)
         # Built eagerly so the projection is part of the optimizer's parameter
         # set from the start. See
@@ -119,10 +140,13 @@ class UViTBackbone(GradCheckpointingMixin, nn.Module, IGenerator):
         self.decoder = nn.ModuleList(
             UViTBlock(dim, heads, mlp_ratio, takes_skip=True) for _ in range(self.half)
         )
-        self.head = DomainHead(dim, out_channels, patch_size)
+        self.head = DomainHead(dim, out_channels, patch_size, self.stem.geometry)
         self.refine = nn.Conv2d(out_channels, out_channels, 3, padding=1)
         nn.init.zeros_(self.refine.weight)
         nn.init.zeros_(self.refine.bias)
+        mark_init_protected(self.refine, "zero refine branch")
+        stamp_transformer_arch(self)
+        stamp_token_geometry(self, self.stem.geometry)
 
     def _run(self, block: UViTBlock, x: torch.Tensor, skip: torch.Tensor | None, ckpt: bool):
         if not ckpt:
@@ -146,9 +170,12 @@ class UViTBackbone(GradCheckpointingMixin, nn.Module, IGenerator):
             cond, kwargs.get("contrast_emb"), self.contrast_proj, owner="UViTBackbone"
         )
 
+        positions = patch_position_code(
+            self.positions, self.physical_positions, grid, kwargs.get("mask")
+        )
         # Time rides as token 0 and is dropped before unpatchify, so the head
         # only ever sees the N patch tokens the grid accounts for.
-        tokens = torch.cat([cond.unsqueeze(1), self.stem(x) + self.positions(grid)], dim=1)
+        tokens = torch.cat([cond.unsqueeze(1), self.stem(x) + positions], dim=1)
 
         ckpt = self._checkpointing_active()
         skips: list[torch.Tensor] = []
@@ -160,7 +187,7 @@ class UViTBackbone(GradCheckpointingMixin, nn.Module, IGenerator):
             tokens = self._run(block, tokens, skips.pop(), ckpt)
 
         field = self.head(tokens[:, 1:], cond, grid)
-        return field + self.refine(field)
+        return self.head.restore(field + self.refine(field))
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
         return input_shape

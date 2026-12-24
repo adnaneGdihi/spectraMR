@@ -291,7 +291,7 @@ class TestConfiguredValMetricsResolveMonitors:
         from spectramr.core.metrics.computer import (
             create_validation_metrics_computer,
         )
-        from spectramr.pipelines.train import early_stop_monitor_candidates
+        from spectramr.infrastructure.services.metric_keys import early_stop_monitor_candidates
 
         pred, target = mag_pair
         computer = create_validation_metrics_computer(

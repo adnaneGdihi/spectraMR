@@ -35,7 +35,9 @@ def apply_b0_phase_shift(
         Signal with phase shift applied
     """
     if time_vec is None:
-        return signal
+        raise ValueError(
+            "apply_b0_phase_shift needs the per-k-point time vector; without it no phase is applied."
+        )
 
     # Per-k-point phase accumulation: φ(n) = 2π · ΔΩ · t(n). We use the
     # spatial mean of ``b0_map`` as ΔΩ (a proper per-k-point sample would

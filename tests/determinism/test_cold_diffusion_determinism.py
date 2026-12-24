@@ -24,6 +24,7 @@ from spectramr.infrastructure.inference.cold_diffusion_inference_strategy import
     ColdDiffusionInferenceStrategy,
 )
 from spectramr.models.diffusion.kspace_process import PhysicsInformedColdDiffusion
+from tests.unit.models.diffusion._sampler_over_process import sampler_over
 
 REVERSE_MODES = ("additive", "replace_freeze", "replace_freeze_dc")
 
@@ -36,7 +37,7 @@ class _DeterministicStub(torch.nn.Module):
 
 
 def _diffusion(**kwargs) -> PhysicsInformedColdDiffusion:
-    return PhysicsInformedColdDiffusion(
+    return sampler_over(
         model=_DeterministicStub(),
         num_timesteps=8,
         max_acceleration=4.0,

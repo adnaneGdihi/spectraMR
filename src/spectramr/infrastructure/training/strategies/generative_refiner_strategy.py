@@ -23,10 +23,15 @@ the closed ``Literal`` in :class:`GenerativeRefinerConfig` already guards at loa
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
+
+from spectramr.infrastructure.training.strategies.generative_refiner_sampler import (
+    ForwardOp,
+    refiner_sample,
+)
 
 from .field_guided_diffusion_strategy import make_alphas_cumprod
 from .reconstruction import ReconstructionTrainingStrategy
@@ -35,7 +40,6 @@ from .ulf_lowpass_operator import UlfLowpassOperator, build_ulf_lowpass_operator
 
 # ── Forward-operator dispatch table (the arm's mechanism, as A(x)) ───────────
 # Signature: (x0_hat, op_kwargs) -> A(x0_hat). Registry-style dispatch, never if/elif.
-ForwardOp = Callable[[torch.Tensor, dict[str, Any]], torch.Tensor]
 
 
 def _field_lowpass_op(x: torch.Tensor, kw: dict[str, Any]) -> torch.Tensor:
@@ -113,68 +117,6 @@ def resolve_forward_operator(name: str) -> ForwardOp:
         ) from exc
 
 
-def refiner_sample(
-    model: Any,
-    y: torch.Tensor,
-    b_t: torch.Tensor,
-    *,
-    alphas_cumprod: torch.Tensor,
-    forward_op: ForwardOp,
-    op_kwargs: dict[str, Any] | None = None,
-    n_steps: int = 50,
-    guidance_weight: float = 1.0,
-    contrast_id: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Normalized DDIM/DPS reverse sampling with a pluggable forward operator.
-
-    ``contrast_id`` (optional, per-sample ``[B]``) conditions the widened score net's
-    FiLM (only when the net's ``use_contrast_conditioning`` is on).
-
-    Generalizes :func:`ulf_dps_sample`: the only arm-specific piece is ``forward_op``,
-    which maps the current clean-image estimate ``x0_hat`` to its predicted measurement
-    ``A(x0_hat)`` compared against ``y``. Each step predicts ``eps`` -> ``x0_hat``
-    (clamped to the data range), takes the deterministic DDIM (eta=0) prior step, then
-    subtracts the residual-normalized guidance ``(zeta / ||r||) * grad`` (Chung et al.
-    2023, Alg-1). ``guidance_weight = 0`` (zeta) => plain prior sampling (the ablation).
-    Autograd through the score net is forced even under an outer ``no_grad``.
-    """
-    op_kwargs = op_kwargs or {}
-    timesteps = alphas_cumprod.shape[0]
-    n = max(1, min(int(n_steps), timesteps))
-    idx = torch.linspace(timesteps - 1, 0, n, device=y.device).round().long()
-    b_t_vec = b_t.reshape(-1).to(y.device)
-    zeta = float(guidance_weight)
-    x = torch.randn_like(y)
-    with torch.enable_grad():
-        for i in range(n):
-            t = int(idx[i])
-            x = x.detach().requires_grad_(True)
-            t_b = torch.full((x.shape[0],), t, device=x.device, dtype=torch.long)
-            eps = model(x, timesteps=t_b, field_strength=b_t_vec, contrast_id=contrast_id)
-            a_t = alphas_cumprod[t]
-            x0_hat = (x - (1.0 - a_t).sqrt() * eps) / a_t.sqrt().clamp_min(1e-3)
-            x0_hat = x0_hat.clamp(-1.0, 2.0)  # data range guard (images are [0,1])
-            residual = forward_op(x0_hat, {**op_kwargs, "contrast_id": contrast_id}) - y
-            if i < n - 1:
-                a_next = alphas_cumprod[int(idx[i + 1])]
-                x_prior = a_next.sqrt() * x0_hat + (1.0 - a_next).sqrt() * eps
-            else:
-                x_prior = x0_hat
-            if zeta > 0.0:
-                grad = torch.autograd.grad(residual.pow(2).sum(), x)[0]
-                rnorm = (
-                    residual.detach()
-                    .pow(2)
-                    .flatten(1)
-                    .sum(1)
-                    .sqrt()
-                    .clamp_min(1e-8)
-                    .view(-1, 1, 1, 1)
-                )
-                x = (x_prior.detach() - (zeta / rnorm) * grad).detach()
-            else:
-                x = x_prior.detach()
-    return x.detach().clamp(0.0, 1.0)
 
 
 class GenerativeRefinerStrategy(ReconstructionTrainingStrategy):
@@ -186,12 +128,18 @@ class GenerativeRefinerStrategy(ReconstructionTrainingStrategy):
     an arm-specific mechanism that is not a pure config knob.
     """
 
+    reads_raw_batch_target = True
+
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities, paradigm="generative_refiner", workflows=None
+    )
+
     #: Loss ownership (mrixfields review 2026-09-03): computes its objective inline and folds NOTHING else: any other declared image loss is a decoy.
     inline_losses: ClassVar[frozenset[str] | None] = frozenset()
     folds_image_losses: ClassVar[bool | None] = False
 
     def _setup_strategy_specific_components(self) -> None:
-        self._verify_strategy_config(expected_modes=("generative_refiner", "reconstruction"))
+        self._verify_strategy_config()
         if getattr(self, "logging_service", None):
             self._log_config_features(self.logging_service)
         cfg = getattr(self.config.training, "generative_refiner", None)

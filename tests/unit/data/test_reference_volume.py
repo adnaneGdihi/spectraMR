@@ -7,20 +7,19 @@ import json
 import numpy as np
 import pytest
 
-nib = pytest.importorskip("nibabel")
-h5py = pytest.importorskip("h5py")
-
 from spectramr.data.reference_volume import (  # noqa: E402
     is_nifti_path,
     load_reference_volume,
     read_nifti_sidecar,
     sidecar_path_for,
 )
+from tests.utils import h5_fixture as h5fx
+from tests.utils import nifti_fixture as nii
 
 
 def _write_nifti(path, arr_hwd, zooms_hwd):
     affine = np.diag([*zooms_hwd, 1.0])
-    nib.save(nib.Nifti1Image(arr_hwd.astype(np.float32), affine), str(path))
+    nii.save(nii.Nifti1Image(arr_hwd.astype(np.float32), affine), str(path))
     return str(path)
 
 
@@ -42,7 +41,7 @@ def test_nifti_spacing_is_slice_row_col_from_the_affine(tmp_path):
 
 def test_h5_dispatch_returns_header_and_no_affine_spacing(tmp_path):
     path = tmp_path / "v.h5"
-    with h5py.File(path, "w") as f:
+    with h5fx.File(path, "w") as f:
         f.create_dataset("reconstruction_rss", data=np.ones((2, 6, 6), dtype=np.float32))
     ref = load_reference_volume(str(path))
     assert tuple(ref["data"].shape) == (2, 6, 6)

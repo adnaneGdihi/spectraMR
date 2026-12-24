@@ -6,11 +6,11 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 import torch
-from PIL import Image
 
 from spectramr.infrastructure.training.strategies.pinn_strategy import (
     ConcretePINNSensitivityStrategy,
 )
+from tests.utils.png_fixture import open_png
 
 
 class TestSaveMapAsPng:
@@ -24,7 +24,7 @@ class TestSaveMapAsPng:
         ConcretePINNSensitivityStrategy._save_map_as_png(tensor, out_path)
 
         assert out_path.exists()
-        with Image.open(out_path) as img:
+        with open_png(out_path) as img:
             assert img.mode == "L"
             assert img.size == (64, 64)
 
@@ -35,7 +35,7 @@ class TestSaveMapAsPng:
 
         ConcretePINNSensitivityStrategy._save_map_as_png(tensor, out_path)
 
-        img = Image.open(out_path)
+        img = open_png(out_path)
         arr = np.array(img)
         assert arr.min() == 0
         assert arr.max() == 255
@@ -47,7 +47,7 @@ class TestSaveMapAsPng:
 
         ConcretePINNSensitivityStrategy._save_map_as_png(tensor, out_path)
 
-        img = Image.open(out_path)
+        img = open_png(out_path)
         arr = np.array(img)
         assert arr.max() == 0
 
@@ -61,7 +61,7 @@ class TestSaveMapAsPng:
         )
 
         assert out_path.exists()
-        with Image.open(out_path) as img:
+        with open_png(out_path) as img:
             assert img.mode == "RGB"
 
     def test_hsv_fallback_without_matplotlib(self, tmp_path: Path) -> None:
@@ -324,3 +324,13 @@ class TestSaveSensitivityMaps:
 
         assert len(images_dict) == 9
         assert step == 50
+
+
+def test_the_png_is_lossless_at_the_fast_level(tmp_path: Path) -> None:
+    tensor = torch.rand(48, 40, generator=torch.Generator().manual_seed(1))
+    out_path = tmp_path / "roundtrip.png"
+    ConcretePINNSensitivityStrategy._save_map_as_png(tensor, out_path)
+    arr = tensor.numpy()
+    expected = ((arr - arr.min()) / (arr.max() - arr.min()) * 255).astype(np.uint8)
+    with open_png(out_path) as img:
+        np.testing.assert_array_equal(np.asarray(img), expected)

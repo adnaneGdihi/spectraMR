@@ -13,12 +13,20 @@ Benefits:
 - Type-safe via ABC pattern
 """
 
+import logging
 from abc import ABC, abstractmethod
 from typing import Any
 
 import torch
 
+from spectramr.data.collation.alias_pin import AliasPinnedBatch
 from spectramr.data.collation.unpad import remove_padding
+
+logger = logging.getLogger(__name__)
+
+
+#: ``ImageCollateStrategy(on_unequal_extent=...)`` values.
+_UNEQUAL_EXTENT_MODES = frozenset({"pad", "raise"})
 
 
 class CollateStrategy(ABC):
@@ -95,7 +103,7 @@ class ImageCollateStrategy(CollateStrategy):
 
     Handles:
     - 4D tensors: (B, C, H, W)
-    - 5D tensors: (B, C, D, H, W) [TorchIO format]
+    - 5D tensors: (B, C, H, W, D), depth last (see ``spectramr.data.layout``)
     - Mixed batch sizes: pads to max shape
     - Returns padding info for later unpadding
     """
@@ -108,6 +116,7 @@ class ImageCollateStrategy(CollateStrategy):
         squeeze_depth_dim: bool = False,
         flatten_3d_to_2d: bool = False,
         validate_nans: bool = True,
+        on_unequal_extent: str = "pad",
     ):
         """Initialize image collation strategy.
 
@@ -126,15 +135,23 @@ class ImageCollateStrategy(CollateStrategy):
                 5D->4D flatten lives in ``pipelines/train.py`` ("Validation
                 tensor prep: ComplexGuard -> 5D->4D (2D nets only) -> square-pad"),
                 and exposing this knob would flatten a second time on any arm
-                that set it. Reachable only via :func:`squeezing_collate`, a
-                standalone helper whose shape contract is pinned by
-                ``tests/integration/test_shape_contracts.py``.
+                that set it. No production path constructs it with True.
                               Ensures dimension agnosticism for 2D models.
             validate_nans: If True (default), the final collation pass replaces any
                            NaN values with zeros. Set to False to pass NaNs through
                            unchanged (e.g. for debugging). Wired from
                            ``collation.validate_nans`` in the YAML config.
+            on_unequal_extent: "pad" zero-pads samples of unequal extent to the
+                batch maximum and records ``<key>_padding``; "raise" refuses the
+                batch. The selector passes "raise" to a training loader unless
+                ``collation.train_unequal_extents`` is "pad".
         """
+        if on_unequal_extent not in _UNEQUAL_EXTENT_MODES:
+            raise ValueError(
+                f"Unknown on_unequal_extent {on_unequal_extent!r}; "
+                f"valid: {sorted(_UNEQUAL_EXTENT_MODES)}."
+            )
+        self.on_unequal_extent = on_unequal_extent
         self.padding_mode = padding_mode
         self.padding_value = padding_value
         self.allow_variable_shapes = allow_variable_shapes
@@ -151,14 +168,8 @@ class ImageCollateStrategy(CollateStrategy):
         Returns:
             Dict with collated tensors
         """
-        # DEBUG: Log collation config and input
-        import logging
-
-        logger = logging.getLogger(__name__)
-
-        if batch and isinstance(batch[0], dict):
-            elem_keys = list(batch[0].keys())
-            logger.debug(f"[COLLATE] batch[0] keys: {elem_keys}")
+        if batch and isinstance(batch[0], dict) and logger.isEnabledFor(logging.DEBUG):
+            logger.debug(f"[COLLATE] batch[0] keys: {list(batch[0].keys())}")
 
         # [NEW] Handle TrainingBatch samples by converting to dict
         from spectramr.data.batch_types import TrainingBatch
@@ -192,10 +203,14 @@ class ImageCollateStrategy(CollateStrategy):
         # coil maps exist, a transform that adds `scout` conditionally). The
         # dropped key does not error anywhere; the mechanism behind it simply
         # never receives its input.
-        _key_sets = [set(d.keys()) for d in batch]
-        _union: set = set().union(*_key_sets) if _key_sets else set()
-        _missing = {k: sum(k not in ks for ks in _key_sets) for k in _union}
-        _partial = {k: n for k, n in _missing.items() if n}
+        _first_keys = set(elem.keys())
+        if any(d.keys() != _first_keys for d in batch[1:]):
+            _key_sets = [set(d.keys()) for d in batch]
+            _union: set = set().union(*_key_sets)
+            _missing = {k: sum(k not in ks for ks in _key_sets) for k in _union}
+            _partial = {k: n for k, n in _missing.items() if n}
+        else:
+            _partial = {}
         if _partial:
             raise ValueError(
                 f"Batch samples disagree about which keys they carry: "
@@ -206,6 +221,10 @@ class ImageCollateStrategy(CollateStrategy):
                 "the 'robust' collate strategy, which is built for ragged "
                 "batches."
             )
+
+        # Keys whose samples hold the very same tensors (one object bound to two keys by the
+        # producer) get one stacked tensor, so pinning and the H2D copy see one storage.
+        stacked_by_identity: dict[tuple[int, ...], str] = {}
 
         # Iterate over all keys in the sample (e.g. image, kspace, target, sensitivity)
         for key in elem:
@@ -222,6 +241,15 @@ class ImageCollateStrategy(CollateStrategy):
                 collated[key] = items
                 continue
 
+            # The batch keeps every sample tensor alive, so equal ids are the same objects.
+            identity = tuple(id(t) for t in tensors)
+            first = stacked_by_identity.get(identity)
+            if first is not None:
+                collated[key] = collated[first]
+                if f"{first}_padding" in collated:
+                    collated[f"{key}_padding"] = collated[f"{first}_padding"]
+                continue
+
             # Tensor Collation Logic (Padding/Stacking)
             shapes = [t.shape for t in tensors]
 
@@ -234,9 +262,11 @@ class ImageCollateStrategy(CollateStrategy):
                     collated[f"{key}_shapes"] = shapes
                     continue
             else:
-                # Pad to max shape if needed
+                # Pad to max shape if needed; equal shapes are their own maximum.
                 max_shape = (
-                    tuple(max(s) for s in zip(*shapes, strict=False)) if shapes else shapes[0]
+                    shapes[0]
+                    if all(s == shapes[0] for s in shapes)
+                    else tuple(max(s) for s in zip(*shapes, strict=False))
                 )
 
                 if all(s == max_shape for s in shapes):
@@ -262,6 +292,15 @@ class ImageCollateStrategy(CollateStrategy):
                             "padding additionally SHIFTS the indices. Group "
                             "samples by receive array, or compress coils to a "
                             "fixed rank before collation."
+                        )
+                    if self.on_unequal_extent == "raise":
+                        raise ValueError(
+                            f"Training batch key {key!r} mixes spatial extents "
+                            f"{sorted({tuple(s) for s in shapes})}. Padding them would feed "
+                            "zeros to the loss as real pixels (training has no un-pad "
+                            "step). Fix the extents (data.crop_or_pad, data.resample, "
+                            "batch_size 1) or set "
+                            "data.collation.train_unequal_extents: pad."
                         )
 
                     padded = []
@@ -315,6 +354,7 @@ class ImageCollateStrategy(CollateStrategy):
                 stacked = stacked.permute(0, 4, 1, 2, 3).reshape(B * D, C, H, W)
 
             collated[key] = stacked
+            stacked_by_identity[identity] = key
 
         # [NEW] Explicit contrast_idx handling
         if "contrast_idx" not in collated and any("contrast_idx" in b for b in batch):
@@ -327,11 +367,12 @@ class ImageCollateStrategy(CollateStrategy):
             for key, value in collated.items():
                 if (
                     isinstance(value, torch.Tensor)
-                    and value.ndim == 1
+                    and value.ndim in (1, 2)
                     and value.shape[0] == len(batch)
                 ):
-                    # [B] -> [B, D] -> [B*D]
-                    collated[key] = value.unsqueeze(1).expand(-1, depth_dim).reshape(-1)
+                    # [B] -> [B*D] and [B, K] -> [B*D, K] (a per-sample record such as a
+                    # patch location or an acquired-extent stamp), in the flattened order.
+                    collated[key] = value.repeat_interleave(depth_dim, dim=0)
 
         # [CRITICAL] Final non-finite validation before returning the batch.
         #
@@ -339,7 +380,7 @@ class ImageCollateStrategy(CollateStrategy):
         # and carry on. That contradicts the dataset layer, which declines the
         # very same substitution four times over with an explicit
         # "# DO NOT replace ... let dataset handle skipping"
-        # (data/datasets/contrast_aware.py). Two disjoint policies for one
+        # (data/plane/datasets/contrast_aware.py). Two disjoint policies for one
         # condition, and the silent one ran last and won: a corrupt volume was
         # rewritten to zeros mid-collate and trained on, indistinguishable from
         # real background. Raising is the repo's stated policy (pitfall #9), and
@@ -357,9 +398,11 @@ class ImageCollateStrategy(CollateStrategy):
         # check entirely and restores pass-through, which is honest; it never
         # rewrites values behind the caller's back.
         if self.validate_nans:
+            checked: set[int] = set()
             for key, value in collated.items():
-                if not isinstance(value, torch.Tensor):
+                if not isinstance(value, torch.Tensor) or id(value) in checked:
                     continue
+                checked.add(id(value))
                 if not value.is_floating_point() and not value.is_complex():
                     continue
                 # Any NaN/inf makes the sum non-finite, so a finite sum proves the
@@ -383,7 +426,7 @@ class ImageCollateStrategy(CollateStrategy):
                     "values through unmodified."
                 )
 
-        return collated
+        return AliasPinnedBatch(collated)
 
     def unpad(
         self,
@@ -424,14 +467,6 @@ class SlabCollateStrategy(ImageCollateStrategy):
         target_mode: str = "middle",  # "middle", "flatten", "keep"
         **kwargs,
     ):
-        """__init__.
-
-        Args:
-            padding_mode (str): Description.
-            padding_value (float): Description.
-            flat_input (bool): Description.
-            target_mode (str): Description.
-        """
         super().__init__(
             padding_mode=padding_mode,
             padding_value=padding_value,
@@ -444,13 +479,6 @@ class SlabCollateStrategy(ImageCollateStrategy):
 
     def collate(self, batch: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
         # Use parent to stack tensors first: returns dict of [B, C, H, W, D] or [B, C, H, W]
-        """collate.
-
-        Args:
-            batch (list[dict[str, Any]]): Description.
-        Returns:
-            dict[str, torch.Tensor]: Description.
-        """
         collated = super().collate(batch)
 
         # Process 'input': Flatten depth to channels
@@ -899,13 +927,6 @@ class PhysicsCollateStrategy(CollateStrategy):
     """
 
     def collate(self, batch: list[dict | tuple]) -> dict | tuple | torch.Tensor | None:
-        """collate.
-
-        Args:
-            batch (list[Union[dict, tuple]]): Description.
-        Returns:
-            Union[dict, tuple, torch.Tensor, None]: Description.
-        """
         if not batch:
             return None
 
@@ -993,7 +1014,6 @@ class CollateStrategyFactory:
         "image": ImageCollateStrategy,
         "graph": GraphCollateStrategy,
         "sequence": SequenceCollateStrategy,
-        "mixed": MixedModalityCollateStrategy,
         "robust": RobustCollateStrategy,
         "physics": PhysicsCollateStrategy,
         "slab": SlabCollateStrategy,
@@ -1033,39 +1053,6 @@ class CollateStrategyFactory:
         cls.STRATEGIES[name] = strategy_class
 
 
-# =============================================================================
-# Convenience Functions
-# =============================================================================
-
-
-def squeezing_collate(batch: list[dict[str, Any]]) -> dict[str, Any]:
-    """Convenience collate function that applies dimension squeezing and flattening.
-
-    This function uses ImageCollateStrategy with flatten_3d_to_2d=True
-    to automatically flatten 5D volumetric tensors [B, C, H, W, D] into
-    4D slice tensors [B*D, C, H, W]. This ensures dimension agnosticism
-    for 2D models.
-
-    Args:
-        batch: List of sample dicts from dataset
-
-    Returns:
-        Collated batch with flattened dimensions
-
-    See Also:
-        - docs/SHAPE_CONTRACTS.md
-        - ImageCollateStrategy with flatten_3d_to_2d=True
-    """
-    strategy = ImageCollateStrategy(
-        padding_mode="zeros",
-        padding_value=0.0,
-        allow_variable_shapes=False,
-        squeeze_depth_dim=False,
-        flatten_3d_to_2d=True,
-    )
-    return strategy.collate(batch)
-
-
 __all__ = [
     "CollateStrategy",
     "CollateStrategyFactory",
@@ -1076,5 +1063,4 @@ __all__ = [
     "RobustCollateStrategy",
     "SequenceCollateStrategy",
     "SlabCollateStrategy",
-    "squeezing_collate",
 ]

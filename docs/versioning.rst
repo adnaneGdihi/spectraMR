@@ -24,6 +24,16 @@ What the three positions mean
    is the position that advances for a rebuild of the same feature set, and it
    is the one the ``nightly`` branch moves between releases.
 
+Where each channel is decided
+-----------------------------
+
+``spectramr`` is a derived snapshot. Stable is decided in the private research repository's ``main``
+and unstable in its ``dev``; the export script carries each to the matching branch here, and nothing
+is edited in this repository. ``spectramr_io`` follows the same two-trunk shape on its own: ``main``
+is its release, ``dev`` its pre-release builds, and ``nightly`` names the newest one. A release of
+this package depends only on a released ``spectramr_io``; a ``dev`` build may depend on an
+``spectramr_io`` build.
+
 The four branches
 -----------------
 

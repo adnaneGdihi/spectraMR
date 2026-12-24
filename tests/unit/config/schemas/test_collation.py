@@ -44,7 +44,7 @@ def test_default_construction() -> None:
 
 @pytest.mark.parametrize(
     "strategy",
-    ["image", "slab", "graph", "sequence", "mixed", "robust", "physics"],
+    ["image", "slab", "graph", "sequence", "robust", "physics", "flow"],
 )
 def test_documented_strategies_accepted(strategy: str) -> None:
     """Each documented strategy literal is accepted."""
@@ -134,3 +134,29 @@ def test_squeeze_depth_dim_accepts_three_states() -> None:
     for v in (True, False, None):
         cfg = CollationConfigSchema(squeeze_depth_dim=v)
         assert cfg.squeeze_depth_dim is v
+
+
+def test_train_unequal_extents_defaults_to_raise() -> None:
+    assert CollationConfigSchema().train_unequal_extents == "raise"
+    assert CollationConfigSchema(train_unequal_extents="pad").train_unequal_extents == "pad"
+
+
+def test_train_unequal_extents_rejects_unknown_value() -> None:
+    with pytest.raises(ValidationError):
+        CollationConfigSchema(train_unequal_extents="mask")
+
+
+def test_flow_strategy_is_declarable() -> None:
+    """The factory builds it and the selector maps flow_synthetic to it."""
+    assert CollationConfigSchema(strategy="flow").strategy == "flow"
+
+
+def test_removed_mixed_strategy_names_key_and_valid_set() -> None:
+    """``mixed`` could never be built from a config, so load names it as removed."""
+    with pytest.raises(ValidationError) as exc:
+        CollationConfigSchema(strategy="mixed")
+    msg = str(exc.value)
+    assert "collation.strategy" in msg and "'mixed'" in msg
+    assert "could never be built from a config" in msg
+    for valid in ("image", "slab", "graph", "sequence", "robust", "physics", "flow"):
+        assert repr(valid) in msg

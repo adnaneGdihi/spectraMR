@@ -4,6 +4,8 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+_SCHEDULE_TYPES = frozenset({"constant", "linear_warmup", "sigmoid_rampup"})
+
 
 class LossScheduler:
     """Manages dynamic loss weights (Curriculum Learning).
@@ -82,9 +84,13 @@ class LossScheduler:
 
         Returns:
             The scheduled scalar at ``step``. Before ``start_step`` returns
-            ``initial_value``; an unknown type falls through to ``base_value``.
+            ``initial_value``; an unknown type raises ``ValueError``.
         """
         schedule_type = config.get("type", "constant")
+        if schedule_type not in _SCHEDULE_TYPES:
+            raise ValueError(
+                f"Unknown loss schedule type {schedule_type!r}; valid: {sorted(_SCHEDULE_TYPES)}."
+            )
 
         # Common params
         start_step = config.get("start_step", 0)

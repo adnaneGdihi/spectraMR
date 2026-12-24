@@ -30,8 +30,6 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
-from scipy.stats import spearmanr
-
 from .types import MetricEvaluationDataset
 
 
@@ -67,6 +65,9 @@ def _abs_spearman(a: list[float], b: list[float]) -> float:
     """
     if min(a) == max(a) or min(b) == max(b):
         return 0.0
+    # Imported here: scipy.stats costs about a second in every process that loads the metrics.
+    from scipy.stats import spearmanr
+
     rho = spearmanr(a, b).correlation
     if rho is None or math.isnan(rho):
         return 0.0

@@ -204,6 +204,19 @@ class TestULFNoise:
         assert with_emi.abs().sum() > no_emi.abs().sum() + 1e-6, "EMI should add energy"
 
 
+    def test_generator_makes_the_noise_repeatable(self):
+        from spectramr.infrastructure.physics.ulf_forward_operator import inject_ulf_noise
+
+        kspace = torch.zeros(1, 1, 64, dtype=torch.complex64)
+        t = torch.linspace(0, 0.03, 64)
+
+        def noisy(seed):
+            return inject_ulf_noise(kspace, t, generator=torch.Generator().manual_seed(seed))
+
+        torch.testing.assert_close(noisy(3), noisy(3), rtol=0, atol=0)
+        assert not torch.equal(noisy(3), noisy(4))
+
+
 class TestDifferentiableULFForwardOperator:
     """Integration tests for the full 5-stage pipeline."""
 
@@ -305,6 +318,24 @@ class TestDifferentiableULFForwardOperator:
         # Noisy should have more energy (noise adds variance)
         diff = (k_noisy - k_clean).abs().mean()
         assert diff > 1e-6, "Noise should measurably change the output"
+
+    def test_generator_reaches_the_cartesian_noise_and_emi(self):
+        from spectramr.infrastructure.physics.ulf_forward_operator import (
+            DifferentiableULFForwardOperator,
+        )
+
+        op = DifferentiableULFForwardOperator(image_shape=(16, 16), enable_gnl=False)
+        maps = (
+            torch.ones(1, 1, 16, 16),
+            torch.full((1, 1, 16, 16), 1350.0),
+            torch.full((1, 1, 16, 16), 110.0),
+        )
+
+        def render(seed):
+            return op(*maps, generator=torch.Generator().manual_seed(seed))
+
+        torch.testing.assert_close(render(5), render(5), rtol=0, atol=0)
+        assert not torch.equal(render(5), render(6))
 
     def test_maxwell_phase_adds_imaginary(self):
         from spectramr.infrastructure.physics.ulf_forward_operator import (

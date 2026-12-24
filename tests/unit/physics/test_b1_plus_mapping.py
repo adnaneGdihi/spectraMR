@@ -20,7 +20,6 @@ import math
 
 import pytest
 import torch
-import torch.nn as nn
 
 from tests.utils.shape_matrices import SHAPE_MATRIX_2D, shape_id
 from tests.utils.tolerances import tol_for

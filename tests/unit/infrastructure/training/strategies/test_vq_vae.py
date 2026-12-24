@@ -55,12 +55,14 @@ class TestVQVAETrainingStrategy:
         env.config.optimization.optimizer.learning_rate = 1e-4
         # schema defaults; bare MagicMock fails StandardOptimizerStepper's raise-on-unknown
         env.config.optimization.gradient.clip.enabled = False
+        env.config.optimization.gradient.activation_offload = "none"
         env.config.optimization.gradient.clip.method = "norm"
         env.config.optimization.gradient.clip.value = 1.0
         # mixed_precision.py validates amp_dtype against a fixed set; a bare
         # MagicMock fails it (stale-fixture repair, 2026-07-01).
         env.config.optimization.precision.dtype = "float32"
         env.config.model.model_type = "vqvae"
+        env.config.model.model_domain = "image"
         env.model_type = "vqvae"
         # These are loss-composition tests; training metrics are a separate
         # subject with their own suite. Turn that path off through the switch

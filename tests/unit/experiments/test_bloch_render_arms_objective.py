@@ -1,6 +1,6 @@
 """The disentangled M4Raw arms train the objective their knobs advertise.
 
-First sabine run: experiments 50 and 51 declared a PatchGAN discriminator and
+First cluster run: experiments 50 and 51 declared a PatchGAN discriminator and
 `enable_pcgrad` but no `losses.gan`, so the adversarial term was never computed, the
 discriminator never trained and PCGrad never fired; all three arms declared `use_vae` with
 a KL weight of 0, so the posterior had no prior term.
@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from spectramr.config.settings import TrainingSettings
+from tests.fixtures.run_losses import director_losses
 
 ROOT = Path(__file__).resolve().parents[3] / "experiments/inprogress"
 ARMS = [
@@ -34,7 +35,8 @@ def test_a_declared_discriminator_is_trained_adversarially(arm: str) -> None:
     declares_gan = "discriminator_component" in kwargs or settings.model.model_dump().get(
         "discriminator_component"
     )
-    if declares_gan or kwargs.get("enable_pcgrad"):
+    pcgrad = getattr(settings.training.disentangled, "enable_pcgrad", False)
+    if declares_gan or pcgrad:
         assert settings.losses.gan.enable_adversarial, (
             "a discriminator or enable_pcgrad is declared but losses.gan.enable_adversarial is "
             "off: neither would ever act"
@@ -65,8 +67,9 @@ def test_the_declared_loss_is_the_only_reconstruction_term(arm: str) -> None:
 
     from spectramr.models.losses.computers.unified_gan import UnifiedGANLossComputer
 
-    computer = UnifiedGANLossComputer(_load(arm), torch.device("cpu"))
-    assert computer._get_loss_weight("reconstruction") == 0.0
+    settings = _load(arm)
+    computer = UnifiedGANLossComputer(settings, torch.device("cpu"), losses=director_losses(settings))
+    assert computer._get_loss_weight("reconstruction", iteration=0) == 0.0
 
 
 @pytest.mark.parametrize("arm", ARMS)
@@ -78,7 +81,7 @@ def test_the_critic_scores_images_not_kspace(arm: str) -> None:
     from spectramr.models.losses.computers.unified_gan import UnifiedGANLossComputer
 
     settings = _load(arm)
-    computer = UnifiedGANLossComputer(settings, torch.device("cpu"))
+    computer = UnifiedGANLossComputer(settings, torch.device("cpu"), losses=director_losses(settings))
     assert settings.model.input_type == "image"
     assert settings.physics.coil_processing.output.domain == "image"
     assert computer._critic_from_domain == "image"
@@ -94,7 +97,7 @@ def test_the_critic_is_a_sparse_wasserstein_critic(arm: str) -> None:
     # Critic terms arrive scaled by lambda_adv, the penalty is not: keep the WGAN-GP ratio 10.
     assert gan.lambda_gp == pytest.approx(10 * gan.lambda_adv)
     disc = _load(arm).model.discriminator_component
-    assert disc.kwargs.get("spectral_norm") is False  # the penalty is the Lipschitz constraint
+    assert disc.kwargs.get("use_spectral_norm") is False  # the penalty is the Lipschitz constraint
 
 
 @pytest.mark.parametrize("arm", ARMS)

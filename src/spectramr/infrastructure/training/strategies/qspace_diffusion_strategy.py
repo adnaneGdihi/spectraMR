@@ -26,10 +26,10 @@ from typing import Any, ClassVar
 
 import torch
 
-from spectramr.config.schemas.enums import Regime, Task
+from spectramr.config.schemas.enums import LifecycleStage, Regime, Task
+from spectramr.data.batch_types import read_batch_field
 from spectramr.models.capabilities import StrategyCapabilities
 
-from .mixins.utils import pick_present
 from .reconstruction import ReconstructionTrainingStrategy
 
 logger = logging.getLogger(__name__)
@@ -132,8 +132,10 @@ class QSpaceDiffusionStrategy(ReconstructionTrainingStrategy):
     #: Laplace-Beltrami angular penalty. Reads the exact key LoadDWIMetadata writes
     #: and raises if it is absent (#350 — was 'bvecs', which nothing produced).
     capabilities: ClassVar[StrategyCapabilities] = StrategyCapabilities(
+        paradigm="qspace_diffusion",
         workflows=frozenset({Regime.DIFFUSION_WEIGHTED}),
         tasks=frozenset({Task.RECONSTRUCTION}),
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
     )
 
     sh_max_order: int = 4
@@ -185,9 +187,7 @@ class QSpaceDiffusionStrategy(ReconstructionTrainingStrategy):
             input_batch=input_batch, target_batch=target_batch, epoch=epoch, **kwargs
         )
         batch = self._resolve_legacy_batch(input_batch, kwargs)
-        if not isinstance(batch, dict):
-            return base
-        signal = pick_present(batch.get("dwi_signal"), batch.get("prediction"))
+        signal = read_batch_field(batch, "dwi_signal", "prediction")
         if signal is None or signal.dim() != 4:
             # No (B, N_dir, H, W) diffusion signal to regularise in this batch —
             # the q-space term is N/A here. This is the term not applying, not a
@@ -199,7 +199,7 @@ class QSpaceDiffusionStrategy(ReconstructionTrainingStrategy):
         # reconstruction (pitfall #16). A batch that carries a diffusion signal but
         # no directions is a broken DWI pipeline: raise, don't quietly drop the
         # regulariser (pitfall #9).
-        b_vectors = batch.get("b_vectors")
+        b_vectors = read_batch_field(batch, "b_vectors")
         if b_vectors is None:
             raise ValueError(
                 "QSpaceDiffusionStrategy: the batch has a (B, N_dir, H, W) diffusion "
@@ -232,8 +232,9 @@ class QSpaceDiffusionStrategy(ReconstructionTrainingStrategy):
         # ``base`` is the parent's loss ``dict`` and never has ``new_zeros``;
         # the SH coefficients live on ``signal.device`` after the move above.
         b0_anchor = torch.zeros((), device=signal.device)
-        if "M0_map" in batch and K >= 1:
-            b0_anchor = self.lambda_b0 * (coefs[:, 0:1] - batch["M0_map"]).abs().mean()
+        m0_map = read_batch_field(batch, "M0_map")
+        if m0_map is not None and K >= 1:
+            b0_anchor = self.lambda_b0 * (coefs[:, 0:1] - m0_map).abs().mean()
             base["loss_b0_anchor"] = b0_anchor
 
         # Angular sparsity on high-order coefficients.

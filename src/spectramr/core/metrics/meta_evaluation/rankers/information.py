@@ -65,10 +65,6 @@ class MIConfig:
             )
 
 
-def _empty(method: str) -> RankingResult:
-    return RankingResult(method=method, scores={}, ranks=[], diagnostics={})
-
-
 # ---------------------------------------------------------------------------
 # KSG kernel — kept in lock-step with scripts/sim2rank/meta_eval.py::_ksg_mi.
 # The tie-break RNG seed is load-bearing. The marginal-ball radius uses a
@@ -243,7 +239,7 @@ class MIRanker(BaseRanker):
 
     def rank(self, metric_set: MetricSet, dataset: MetricEvaluationDataset) -> RankingResult:
         if dataset.n_samples == 0:
-            return _empty(self.method_name)
+            return RankingResult.empty(self.method_name)
 
         k = self.config.k
         transform = self.config.transform

@@ -15,6 +15,7 @@ import torch
 from spectramr.infrastructure.training.builders.optimization_builder import (
     OptimizationBuilder,
 )
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.flow_matching_strategy import (
     FlowMatchingStrategy,
 )
@@ -24,18 +25,26 @@ from tests.utils.mock_environment import create_mock_training_env
 @pytest.fixture
 def simple_model():
     """A trivial UNet-shaped generator (identity-able)."""
-    return torch.nn.Sequential(
-        torch.nn.Conv2d(1, 8, kernel_size=3, padding=1),
-        torch.nn.ReLU(),
-        torch.nn.Conv2d(8, 1, kernel_size=3, padding=1),
-    )
+    class _TimeAware(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.body = torch.nn.Sequential(
+                torch.nn.Conv2d(1, 8, kernel_size=3, padding=1),
+                torch.nn.ReLU(),
+                torch.nn.Conv2d(8, 1, kernel_size=3, padding=1),
+            )
+
+        def forward(self, x, t):
+            return self.body(x)
+
+    return _TimeAware()
 
 
 @pytest.fixture
 def mock_fm_config():
     """Minimal config that satisfies DiffusionTrainingStrategy.__init__."""
     config = MagicMock()
-    config.training_mode = "flow_matching_pfode"
+    config.training_mode = "flow_matching"
     config.optimization = MagicMock()
     config.optimization.optimizer.learning_rate = 1e-3
     config.optimization.precision.enabled = False
@@ -43,6 +52,7 @@ def mock_fm_config():
     config.optimization.precision.dtype = "float32"
     # schema defaults; bare MagicMock fails StandardOptimizerStepper's raise-on-unknown
     config.optimization.gradient.clip.enabled = False
+    config.optimization.gradient.activation_offload = "none"
     config.optimization.gradient.clip.method = "norm"
     config.optimization.gradient.clip.value = 1.0
     config.objectives = MagicMock()
@@ -57,7 +67,7 @@ def mock_fm_config():
     config.physics = None  # prevent MagicMock auto-creation for phys_cfg
 
     config.model = MagicMock()
-    config.model.model_type = "flow_matching_pfode"
+    config.model.model_type = "flow_matching"
     config.model.in_channels = 1
     config.model.out_channels = 1
 
@@ -112,7 +122,7 @@ def training_env(simple_model, mock_fm_config):
         device="cpu",
         generator=simple_model,
         opt_g=opt,
-        model_type="flow_matching_pfode",
+        model_type="flow_matching",
     )
 
 
@@ -129,7 +139,7 @@ class TestFlowMatchingLoss:
     def test_loss_dict_keys_and_scalars(self, training_env):
         strategy = FlowMatchingStrategy(env=training_env)
         target = torch.randn(2, 1, 16, 16)
-        losses = strategy._compute_losses_impl(input_batch={"target": target}, epoch=0)
+        losses = strategy._compute_losses_impl(target_batch=target, epoch=0)
 
         assert "loss_total" in losses
         assert "loss_fm_velocity" in losses
@@ -162,17 +172,23 @@ class TestFlowMatchingLoss:
         strategy.env.generator = exact
 
         target = torch.randn(2, 1, 16, 16)
-        losses = strategy._compute_losses_impl(input_batch={"target": target}, epoch=0)
+        losses = strategy._compute_losses_impl(target_batch=target, epoch=0)
         assert losses["loss_total"].item() < 1e-10
 
-    def test_loss_no_generator_returns_zero(self, training_env):
+    @pytest.mark.parametrize(
+        ("generator_present", "batch", "named"),
+        [(False, {"target": torch.zeros(2, 1, 8, 8)}, "a generator"), (True, {}, "target")],
+    )
+    def test_a_missing_generator_or_target_is_refused(
+        self, training_env, generator_present, batch, named
+    ):
+        """A zero loss here would train nothing and report success."""
         strategy = FlowMatchingStrategy(env=training_env)
-        strategy.env.models["generator"] = None
-        strategy.env.generator = None
-        losses = strategy._compute_losses_impl(
-            input_batch={"target": torch.randn(2, 1, 8, 8)}, epoch=0
-        )
-        assert losses["loss_total"].item() == 0.0
+        if not generator_present:
+            strategy.env.models["generator"] = None
+            strategy.env.generator = None
+        with pytest.raises(ValueError, match=named):
+            strategy._compute_losses_impl(input_batch=batch, epoch=0)
 
 
 class TestProbabilityFlowODESampler:
@@ -275,7 +291,7 @@ class TestTimeConditioningDispatch:
         strategy.env.models["generator"] = buggy
         strategy.env.generator = buggy
         with pytest.raises(TypeError, match="genuine in-forward bug"):
-            strategy._compute_losses_impl(input_batch={"target": torch.randn(2, 1, 8, 8)}, epoch=0)
+            strategy._compute_losses_impl(target_batch=torch.randn(2, 1, 8, 8), epoch=0)
 
 
 # ---------------------------------------------------------------------------
@@ -292,10 +308,11 @@ class TestTimeConditioningDispatch:
 def _bare_fm(recorder: dict) -> FlowMatchingStrategy:
     """`_compute_losses_impl` with only the seams it reads stubbed."""
     s = object.__new__(FlowMatchingStrategy)
+    s.loop_state = LoopState()
     s.device = torch.device("cpu")
     s._resolve_legacy_batch = lambda input_batch, kwargs: input_batch  # type: ignore[method-assign]
 
-    def _gen(x: torch.Tensor) -> torch.Tensor:  # no time arg -> gen(x_t) branch
+    def _gen(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
         recorder["model_saw"] = x
         return torch.zeros_like(x)
 
@@ -310,7 +327,7 @@ def test_flow_matching_declares_the_interpolant_it_feeds(declared) -> None:
     x1 = torch.randn(2, 1, 8, 8)
     x0 = torch.randn(2, 1, 8, 8)
 
-    s._compute_losses_impl(input_batch={"target": x1, "source": x0}, epoch=0)
+    s._compute_losses_impl(input_batch={"target": x1, "source": x0}, target_batch=x1, epoch=0)
 
     assert declared() is not None, (
         "flow matching builds its model input inside the step and names it"
@@ -360,6 +377,7 @@ class _CondGen(torch.nn.Module):
 
 def _cond_fm(recorder: dict) -> FlowMatchingStrategy:
     s = object.__new__(FlowMatchingStrategy)
+    s.loop_state = LoopState()
     s.device = torch.device("cpu")
     s._resolve_legacy_batch = lambda input_batch, kwargs: input_batch  # type: ignore[method-assign]
     s.env = MagicMock()
@@ -375,21 +393,28 @@ def test_a_conditional_velocity_is_trained_on_the_input(declared) -> None:
     y = torch.randn(2, 1, 8, 8, 1)
 
     torch.manual_seed(0)
-    a = s._compute_losses_impl(input_batch={"target": x1, "input": y}, epoch=0)["loss_total"]
+    a = s._compute_losses_impl(input_batch={"target": x1, "input": y}, target_batch=x1, epoch=0)["loss_total"]
     assert rec["condition"].shape == (2, 1, 8, 8)
     torch.testing.assert_close(rec["condition"], y[..., 0])
     assert rec["t"].shape == (2,)
     torch.manual_seed(0)
-    b = s._compute_losses_impl(input_batch={"target": x1, "input": 5 * y}, epoch=0)["loss_total"]
+    b = s._compute_losses_impl(input_batch={"target": x1, "input": 5 * y}, target_batch=x1, epoch=0)["loss_total"]
     assert not torch.allclose(a, b)
     tensors, _, _ = declared()
     assert torch.equal(tensors["condition"], rec["condition"])
 
 
+def test_a_time_blind_generator_is_refused(training_env) -> None:
+    s = _cond_fm({})
+    s.env.generator = lambda x: x
+    with pytest.raises(ValueError, match="no time argument"):
+        s._compute_losses_impl(target_batch=torch.randn(1, 1, 4, 4), epoch=0)
+
+
 def test_a_conditional_velocity_without_an_input_raises() -> None:
     s = _cond_fm({})
     with pytest.raises(ValueError, match="needs batch\\['input'\\]"):
-        s._compute_losses_impl(input_batch={"target": torch.randn(1, 1, 4, 4)}, epoch=0)
+        s._compute_losses_impl(target_batch=torch.randn(1, 1, 4, 4), epoch=0)
 
 
 def test_validation_samples_the_flow_under_the_ulf_input(training_env) -> None:
@@ -422,7 +447,13 @@ def test_validation_samples_the_flow_under_the_ulf_input(training_env) -> None:
 
 def _image_cfg(weight: float) -> SimpleNamespace:
     entry = SimpleNamespace(name="l1", weight=weight, enabled=True, role="target")
-    return SimpleNamespace(losses=SimpleNamespace(image_losses=[entry]))
+    return SimpleNamespace(
+        losses=SimpleNamespace(
+            image_losses=[entry],
+            # past warm-up: l1 is warm-up gated by default and the fold obeys the gate
+            reconstruction=SimpleNamespace(warmup_iterations=0, warmup_losses=None),
+        )
+    )
 
 
 class _RecordingLoss:
@@ -444,16 +475,58 @@ def test_flow_matching_declared_image_loss_is_folded_onto_the_endpoint_estimate(
     s_off = _bare_fm({})
     s_off.config = _image_cfg(weight)
     s_off.env.losses = {}
-    loss_off = s_off._compute_losses_impl(input_batch={"target": x1}, target_batch=x1)["loss_total"]
+    loss_off = s_off._compute_losses_impl(target_batch=x1)["loss_total"]
 
     torch.manual_seed(1)
     s_on = _bare_fm({})
     s_on.config = _image_cfg(weight)
     l1 = _RecordingLoss()
     s_on.env.losses = {"l1": l1}
-    out = s_on._compute_losses_impl(input_batch={"target": x1}, target_batch=x1)
+    out = s_on._compute_losses_impl(target_batch=x1)
 
     assert "loss_l1" in out
     ((pred, target),) = l1.calls
     assert torch.equal(target, x1), "the endpoint estimate is compared with the data endpoint x1"
     assert torch.allclose(out["loss_total"] - loss_off, weight * (pred - x1).abs().mean())
+
+
+def test_validation_start_noise_is_seeded_and_the_training_rng_is_untouched() -> None:
+    s = _cond_fm({})
+    s._resolve_validation_sampling_steps = lambda: 3  # type: ignore[method-assign]
+    x, y = torch.randn(2, 1, 8, 8), torch.randn(2, 1, 8, 8)
+
+    def run() -> torch.Tensor:
+        return s._generate_validation_prediction(
+            x, y, torch.zeros(2, dtype=torch.long), None, {"batch_idx": 3}
+        )
+
+    torch.manual_seed(1)
+    state = torch.get_rng_state()
+    a = run()
+    assert torch.equal(torch.get_rng_state(), state)
+    torch.manual_seed(2)
+    assert torch.equal(a, run())
+
+
+@pytest.mark.parametrize(("declared", "expected"), [(None, 50), (7, 7)])
+def test_validation_steps_come_from_training_flow(training_env, declared, expected) -> None:
+    """``training.flow.num_inference_steps`` sets the Euler steps; its default is the old 50."""
+    from spectramr.config.schemas.training.flow import FlowConfig
+
+    strategy = FlowMatchingStrategy(env=training_env)
+    strategy.config.training.flow = None if declared is None else FlowConfig(num_inference_steps=declared)
+    seen: list[int] = []
+
+    def _sample(velocity, x0, n_steps=50, **kw):
+        seen.append(n_steps)
+        return x0
+
+    with (
+        patch.object(strategy, "_resolve_validation_sampling_steps", return_value=None),
+        patch.object(strategy, "sample", side_effect=_sample),
+    ):
+        y = torch.randn(2, 1, 8, 8)
+        strategy._generate_validation_prediction(
+            y, torch.randn(2, 1, 8, 8), torch.zeros(2, dtype=torch.long), None, {}
+        )
+    assert seen == [expected]

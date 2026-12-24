@@ -17,6 +17,7 @@ import time
 import torch
 import torch.nn as nn
 
+from spectramr.core.device_backend import backend_for
 from spectramr.core.metrics.registry import register_metric
 
 
@@ -28,7 +29,7 @@ def _resolve_model(model: object | None, kwargs: dict[str, object]) -> nn.Module
     return None
 
 
-@register_metric("param_count", aliases=["params", "parameter_count", "num_params"])
+@register_metric("param_count")
 class ParameterCount:
     """Trainable parameter count of a model (summary metric).
 
@@ -44,9 +45,7 @@ class ParameterCount:
     def name(self) -> str:
         return "param_count"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(
         self,
@@ -70,7 +69,7 @@ class ParameterCount:
         return float(sum(p.numel() for p in params))
 
 
-@register_metric("inference_latency_ms", aliases=["latency", "latency_ms", "inference_latency"])
+@register_metric("inference_latency_ms")
 class InferenceLatency:
     """Mean forward-pass latency in milliseconds (summary metric).
 
@@ -87,9 +86,7 @@ class InferenceLatency:
     def name(self) -> str:
         return "inference_latency_ms"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(
         self,
@@ -110,17 +107,18 @@ class InferenceLatency:
             return float("nan")
 
         device = probe.device
-        is_cuda = device.type == "cuda"
+        backend = backend_for(device)
+        is_accel = backend.is_accelerator
         net.eval()
         with torch.no_grad():
             for _ in range(self.n_warmup):
                 net(probe)
-            if is_cuda:
-                torch.cuda.synchronize(device)
+            if is_accel:
+                backend.synchronize(device)
             start = time.perf_counter()
             for _ in range(self.n_runs):
                 net(probe)
-            if is_cuda:
-                torch.cuda.synchronize(device)
+            if is_accel:
+                backend.synchronize(device)
             elapsed = time.perf_counter() - start
         return float(elapsed / max(self.n_runs, 1) * 1e3)

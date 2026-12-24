@@ -324,22 +324,6 @@ class TestManifestSchema:
             pytest.skip("ManifestSchema not available")
 
 
-# === Multi-Stage Config Tests ===
-class TestMultiStageConfig:
-    """Test multi-stage training configuration."""
-
-    # @# pytest.mark.timeout(30)
-    def test_multi_stage_validator_import(self):
-        try:
-            from spectramr.config.schemas.multi_stage_config_validator import (
-                MultiStageConfigValidator,
-            )
-
-            assert MultiStageConfigValidator is not None
-        except ImportError:
-            pytest.skip("MultiStageConfigValidator not available")
-
-
 # === Quick Config Tests ===
 class TestQuickConfig:
     """Test quick config utilities."""
@@ -355,19 +339,6 @@ class TestQuickConfig:
 
 
 # === Defaults Provider Tests ===
-class TestDefaultsProvider:
-    """Test defaults provider."""
-
-    # @# pytest.mark.timeout(30)
-    def test_defaults_provider_import(self):
-        try:
-            from spectramr.config.schemas.defaults_provider import DefaultsProvider
-
-            assert DefaultsProvider is not None
-        except ImportError:
-            pytest.skip("DefaultsProvider not available")
-
-
 # === Paradigm Registry Tests ===
 class TestParadigmRegistry:
     """Test paradigm registry."""

@@ -20,14 +20,6 @@ class ResidualBlock(nn.Module):
         stride: int = 1,
         padding: int = 1,
     ):
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            kernel_size (int): Description.
-            stride (int): Description.
-            padding (int): Description.
-        """
         super().__init__()
         self.conv1 = nn.Conv2d(
             channels,
@@ -58,25 +50,6 @@ class ResidualBlock(nn.Module):
             )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for ResidualBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         residual = x
 
         out = self.conv1(x)
@@ -102,14 +75,6 @@ class PreActResidualBlock(nn.Module):
         stride: int = 1,
         padding: int = 1,
     ):
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            kernel_size (int): Description.
-            stride (int): Description.
-            padding (int): Description.
-        """
         super().__init__()
         self.bn1 = nn.GroupNorm(math.gcd(32, channels), channels)
         self.conv1 = nn.Conv2d(
@@ -140,25 +105,6 @@ class PreActResidualBlock(nn.Module):
             )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for PreActResidualBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         residual = x
 
         out = self.bn1(x)
@@ -195,20 +141,6 @@ class UnifiedResidualBlock(nn.Module):
         use_shortcut: bool = True,
         pre_activation: bool = False,
     ):
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            kernel_size (int): Description.
-            stride (int): Description.
-            padding (Optional[int]): Description.
-            bias (bool): Description.
-            use_group_norm (bool): Description.
-            activation (str): Description.
-            skip_scale (float): Description.
-            use_shortcut (bool): Description.
-            pre_activation (bool): Description.
-        """
         super().__init__()
         self.skip_scale = skip_scale
         self.use_shortcut = use_shortcut
@@ -287,20 +219,7 @@ class UnifiedResidualBlock(nn.Module):
             self.shortcut = nn.Identity()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass through unified residual block.
-
-        forward method for UnifiedResidualBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass through unified residual block."""
         residual = self.shortcut(x) if self.use_shortcut else x
 
         if self.pre_activation:

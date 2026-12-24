@@ -1,30 +1,32 @@
-"""One row per validation batch, carrying the samples' identifiers.
+"""One row per validation slice, carrying its identifiers.
 
 ``validation_metrics.csv`` holds one aggregate row per validation pass, which is
 enough to select a checkpoint and nothing else: a paired test across arms needs
 the same slice scored under each arm. Under ``validation.per_batch_rows: true``
-every batch of every pass lands as one row of ``validation_batches.csv`` beside
-it, with the identifiers the loader put on the batch (``subject_id``,
-``contrast``, ``slice_index``, ``repetition_group``, ``file_id``) and the batch's
-metrics. A loader that serves whole volumes (``(B, C, H, W, S)``, the m4raw
-route) is scored one depth slice at a time through :func:`expand_depth`, so at
-``validation.loader.batch_size: 1`` a row is a slice on every route; a batch
-without a depth axis passes through unchanged. Each rank writes its own file,
-so a sharded validation loses no slice.
+every slice of every pass lands as one row of ``validation_batches.csv`` beside it,
+with the identifiers the loader put on the batch (``subject_id``, ``contrast``,
+``slice_index``, ``repetition_group``, ``file_id``) and the values that slice scores
+alone (:mod:`.validation_sample_rows`), at any ``validation.loader.batch_size``. A
+loader that serves whole volumes (``(B, C, H, W, S)``, the m4raw route) is scored
+one depth slice at a time through :func:`expand_depth`. Each rank writes its own
+file, so a sharded validation loses no slice.
 
-Metric values and tensor identifiers stay on their device until the pass ends
-and cross to the host in one transfer per column, so the opt-in costs a few syncs
-per pass rather than one per batch.
+Metric values and tensor identifiers stay on their device until the pass ends and
+cross to the host in one transfer per column, so the opt-in costs a few syncs per pass.
 """
 
 from __future__ import annotations
 
 import csv
 from collections.abc import Iterable, Iterator, Mapping
+from itertools import chain
 from pathlib import Path
 from typing import Any
 
 import torch
+
+from spectramr.core.seeding import seed_stamp
+from spectramr.infrastructure.training.validation_sample_rows import BATCH_LEVEL_COLUMN, slice_rows
 
 __all__ = [
     "IDENTIFIER_KEYS",
@@ -37,9 +39,8 @@ __all__ = [
     "validation_csv_for",
 ]
 
-#: Batch fields copied into every row, in column order. A batch of several
-#: samples joins the values with ``|``; a field the loader did not put on the
-#: batch is written empty rather than guessed.
+#: Batch fields copied into every row, in column order; a field the loader did
+#: not put on the batch is written empty rather than guessed.
 IDENTIFIER_KEYS: tuple[str, ...] = (
     "subject_id",
     "contrast",
@@ -47,15 +48,15 @@ IDENTIFIER_KEYS: tuple[str, ...] = (
     "repetition_group",
     "file_id",
 )
-_FIXED_COLUMNS: tuple[str, ...] = ("iteration", "epoch", "batch_index", "n_samples")
+_FIXED_COLUMNS = ("iteration", "epoch", "batch_index", "n_samples", BATCH_LEVEL_COLUMN)
 
 
 def validation_csv_for(training_csv: str | Path) -> Path:
     """Where the validation CSV lives, given the training CSV.
 
-    The one path rule shared by the writer (``_run_validation``) and every
-    reader. The name swap keeps a suffixed training CSV paired with its
-    validation file; any other name falls back to the parent directory.
+    The one path rule shared by the writer (``_run_validation``) and every reader: a
+    suffixed training CSV stays paired with its validation file; any other name falls
+    back to the parent directory.
     """
     training_csv = Path(training_csv)
     if "training_metrics" in training_csv.name:
@@ -80,7 +81,7 @@ def _count(value: Any) -> int:
 
 
 def _strings(value: Any) -> str:
-    """A host-side field as one ``|``-joined cell (a scalar is one sample)."""
+    """A host-side field as one cell (a one-sample list is its element)."""
     if isinstance(value, (list, tuple)):
         return "|".join(str(v) for v in value)
     return str(value)
@@ -99,10 +100,9 @@ def _read(batch: Any, key: str) -> Any:
 def batch_identifiers(batch: Any, n_samples: int) -> dict[str, Any]:
     """The ``IDENTIFIER_KEYS`` of ``batch``, raw: tensors stay where they are.
 
-    Reads through the batch's mapping protocol, which is the only path that
-    reaches a ``TrainingBatch``'s metadata and also serves a plain dict. A key
-    that is absent, or whose sample count disagrees with ``n_samples``, is
-    written empty: a row must never carry another sample's identity.
+    Reads through the batch's mapping protocol (the only path to a ``TrainingBatch``'s
+    metadata; also serves a plain dict). A key that is absent or whose sample count
+    disagrees with ``n_samples`` is written empty, never as another sample's identity.
     """
     cells: dict[str, Any] = {}
     for key in IDENTIFIER_KEYS:
@@ -122,7 +122,7 @@ def _to_host(column: list[Any]) -> list[Any]:
     if len(tensors) == len(column) and all(t.shape == tensors[0].shape for t in tensors):
         moved = torch.stack([t.reshape(-1) for t in tensors]).cpu().tolist()
         return [row[0] if len(row) == 1 else row for row in moved]
-    return [(v.reshape(-1).cpu().tolist() if isinstance(v, torch.Tensor) else v) for v in column]
+    return [_to_host([v])[0] if isinstance(v, torch.Tensor) else v for v in column]
 
 
 def identifier_strings(batch: Any, n_samples: int) -> dict[str, str]:
@@ -192,18 +192,17 @@ def depth_slices(batch: Any) -> Iterator[Any]:
 
 def expand_depth(loader: Iterable[Any]) -> Iterator[Any]:
     """Iterate ``loader`` with every volume batch expanded into its depth slices."""
-    for batch in loader:
-        yield from depth_slices(batch)
+    yield from chain.from_iterable(map(depth_slices, loader))  # keeps no volume past its slices
 
 
 class ValidationBatchRows:
-    """Collect one row per batch of a validation pass, then write them once."""
+    """Collect one row per slice of a validation pass, then write them once."""
 
     def __init__(self, path: str | Path, *, iteration: int, epoch: int) -> None:
         self.path = Path(path)
         self.iteration = int(iteration)
         self.epoch = int(epoch)
-        self._rows: list[tuple[int, int, dict[str, Any], dict[str, Any]]] = []
+        self._rows: list[tuple[int, int, dict[str, Any], dict[str, Any], tuple[str, ...]]] = []
 
     def __len__(self) -> int:
         return len(self._rows)
@@ -215,14 +214,18 @@ class ValidationBatchRows:
         identifiers: Mapping[str, Any],
         metrics: Mapping[str, Any],
     ) -> None:
-        """Record a batch; tensors are kept on their device until ``flush``."""
-        # Reduced to the mean here, the same reduction flush applies: a volume-sized
-        # metric tensor would otherwise be retained for every batch of the pass.
+        """Record a batch, one row per slice; tensors are kept on their device until ``flush``."""
+        if n_samples > 1:
+            for ids, cells, marked in slice_rows(int(n_samples), identifiers, metrics):
+                self._rows.append((int(batch_index), 1, ids, cells, marked))
+            return
+        # Reduced to the mean here: a volume-sized metric tensor would otherwise be
+        # retained for every batch of the pass.
         kept = {
             k: (v.detach().reshape(-1).float().mean() if isinstance(v, torch.Tensor) else v)
             for k, v in metrics.items()
         }
-        self._rows.append((int(batch_index), int(n_samples), dict(identifiers), kept))
+        self._rows.append((int(batch_index), int(n_samples), dict(identifiers), kept, ()))
 
     def flush(self) -> int:
         """Write the collected rows and return how many landed.
@@ -234,27 +237,26 @@ class ValidationBatchRows:
         if not self._rows:
             return 0
         names: list[str] = []
-        for _, _, _, metrics in self._rows:
+        for _, _, _, metrics, _ in self._rows:
             names.extend(k for k in metrics if k not in names)
-        host: dict[str, list[Any]] = {}
-        for name in names:
-            column = [metrics.get(name) for _, _, _, metrics in self._rows]
-            host[name] = _to_host(
-                [v.reshape(-1).float().mean() if isinstance(v, torch.Tensor) else v for v in column]
-            )
+        # add() left every tensor metric a scalar, so a column is one stacked transfer.
+        host = {n: _to_host([row[3].get(n) for row in self._rows]) for n in names}
         ids: dict[str, list[Any]] = {}
         for key in IDENTIFIER_KEYS:
-            ids[key] = _to_host([cells.get(key, "") for _, _, cells, _ in self._rows])
-        header = [*_FIXED_COLUMNS, *IDENTIFIER_KEYS, *names]
+            ids[key] = _to_host([row[2].get(key, "") for row in self._rows])
+        stamp = seed_stamp()
+        header = [*_FIXED_COLUMNS, *IDENTIFIER_KEYS, *stamp, *names]
         rows = []
-        for r, (batch_index, n_samples, _, _) in enumerate(self._rows):
+        for r, (batch_index, n_samples, _, _, marked) in enumerate(self._rows):
             row: dict[str, Any] = {
                 "iteration": self.iteration,
                 "epoch": self.epoch,
                 "batch_index": batch_index,
                 "n_samples": n_samples,
+                BATCH_LEVEL_COLUMN: "|".join(marked),
             }
             row.update({key: _strings(ids[key][r]) for key in IDENTIFIER_KEYS})
+            row.update(stamp)
             row.update({name: host[name][r] for name in names})
             rows.append(row)
         self._write(header, rows)

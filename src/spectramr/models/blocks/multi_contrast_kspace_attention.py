@@ -34,8 +34,10 @@ References
 from __future__ import annotations
 
 import torch
-import torch.nn.functional as F
 import torch.nn as nn
+import torch.nn.functional as F
+
+from spectramr.models.initialization import mark_init_protected
 
 __all__ = ["MultiContrastKSpaceCrossAttention"]
 
@@ -98,6 +100,7 @@ class MultiContrastKSpaceCrossAttention(nn.Module):
         with torch.no_grad():
             self.proj.weight.zero_()
             self.proj.bias.zero_()
+        mark_init_protected(self.proj, "zero output: residual passthrough at init")
 
     def _tokenise(self, x: torch.Tensor) -> tuple[torch.Tensor, tuple[int, int, int, int]]:
         """``(B, n_c, C, H, W)`` → ``(B*Hp*Wp, n_c, token_dim)`` + shape info."""

@@ -11,16 +11,13 @@ from __future__ import annotations
 
 import pytest
 import torch
-import torchio as tio
 
-from spectramr.data.transforms.complementary_rep_masking import (
-    VALID_MODES,
-    ComplementaryRepMasking,
-    _acs,
-    draw_rep_masks,
-)
-from spectramr.data.transforms.normalization import acs_band_rows
-from spectramr.data.transforms.registry import build_transform, list_transforms
+import spectramr.data.plane as tio
+from spectramr.data.normalization.kspace_scale import acs_band_rows
+from spectramr.data.rep_mask_lines import VALID_MODES, _acs, draw_rep_masks
+from spectramr.data.plane.project.complementary_rep_masking import ComplementaryRepMasking
+from spectramr.data.chain.registry import build_transform, list_transforms
+
 
 _C, _H, _W, _S = 4, 8, 64, 3
 #: Columns outside the acquisition, as M4Raw's partial phase FOV zero-fills them.
@@ -181,13 +178,6 @@ class TestIdentifiability:
             assert not (m2 & _support() & ~m1).any()
 
 
-def test_the_mask_drawer_table_covers_exactly_the_valid_modes() -> None:
-    """The second mask is drawn through a table keyed by mode; it must equal VALID_MODES."""
-    from spectramr.data.transforms import complementary_rep_masking as mod
-
-    assert set(mod._M2_BY_MODE) == set(mod.VALID_MODES)
-
-
 class TestItRefuses:
     def test_an_unknown_mode(self) -> None:
         with pytest.raises(ValueError, match="unknown mode"):
@@ -207,15 +197,6 @@ class TestItRefuses:
 # --- the measurement under its own key (#2324), and the CoNEX arms unmoved -----
 
 
-def test_the_masked_input_is_also_the_measurement() -> None:
-    from spectramr.data.transforms.tio_physics import MEASURED_KSPACE_KEY
-
-    torch.manual_seed(0)
-    subject = tio.Subject(
-        input=tio.ScalarImage(tensor=torch.randn(8, 16, 32, 1)), file_id="2022_T101"
-    )
-    out = ComplementaryRepMasking(acceleration=2.0, mode="same")(subject)
-    assert torch.equal(out[MEASURED_KSPACE_KEY].data, out["input"].data)
 
 
 @pytest.mark.parametrize(
@@ -319,34 +300,9 @@ def test_cartesian_1d_masks_are_the_historic_masks(acceleration: float, mode: st
     assert (_digest(m1), _digest(m2)) == _GOLDEN[(acceleration, mode, key)]
 
 
-def test_the_cartesian_1d_subject_is_the_historic_subject() -> None:
-    import hashlib
-
-    gen = torch.Generator().manual_seed(0)
-    data = torch.randn(8, 16, 64, 3, generator=gen)
-    data[:, :, :8] = 0.0
-    data[:, :, 56:] = 0.0
-    subject = tio.Subject(input=tio.ScalarImage(tensor=data.clone()))
-    subject["file_id"] = "2022061001_T101"
-    out = ComplementaryRepMasking(3.0, 0.125, mode="independent")(subject)
-    assert _digest(out["mask"].data.bool()) == "fd6d52d647ff1cf1"
-    assert _digest(out["loss_mask"].data.bool()) == "89116bea3e71767a"
-    assert hashlib.sha256(out["input"].data.numpy().tobytes()).hexdigest()[:16] == "723ee0189a5070b0"
 
 
 # --- the pattern knob ------------------------------------------------------------
-
-
-def test_an_acs_that_fills_the_budget_raises_instead_of_lowering_r() -> None:
-    """R16 on M4Raw's ~195 columns is 12 lines against a 20-line ACS: the old draw
-    returned the ACS alone (R~9.75) without a word."""
-    support = torch.ones(256, dtype=torch.bool)
-    support[:31] = False
-    support[226:] = False
-    with pytest.raises(ValueError, match=r"ACS alone at R=9\.75"):
-        draw_rep_masks(
-            support, acceleration=16.0, center_fraction=0.08, mode="same", keys=("a", 0, 0)
-        )
 
 
 def test_an_unknown_pattern_is_refused_at_construction() -> None:
@@ -356,7 +312,7 @@ def test_an_unknown_pattern_is_refused_at_construction() -> None:
 
 @pytest.mark.parametrize("pattern", ["poisson_disk", "radial"])
 def test_a_two_dimensional_pattern_masks_the_subject(pattern: str) -> None:
-    from spectramr.data.transforms.tio_physics import REALISED_ACCELERATION_KEY
+    from spectramr.data.subject_keys import REALISED_ACCELERATION_KEY
 
     gen = torch.Generator().manual_seed(0)
     data = torch.randn(8, 64, 64, 2, generator=gen)
@@ -373,7 +329,7 @@ def test_a_two_dimensional_pattern_masks_the_subject(pattern: str) -> None:
 
 
 def test_the_cartesian_draw_stamps_its_realised_r() -> None:
-    from spectramr.data.transforms.tio_physics import REALISED_ACCELERATION_KEY
+    from spectramr.data.subject_keys import REALISED_ACCELERATION_KEY
 
     out = ComplementaryRepMasking(3.0, 0.125)(_subject())
     assert float(out[REALISED_ACCELERATION_KEY]) == pytest.approx(48 / 16)

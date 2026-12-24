@@ -24,7 +24,7 @@ import torch
 from spectramr.core.metrics.registry import register_metric
 
 
-@register_metric("phys_residual_consistency", aliases=["prcc_consistency"])
+@register_metric("phys_residual_consistency")
 class PhysResidualConsistencyMetric:
     """Mean forward-model (physics) residual of a qMRI parameter-map prediction.
 
@@ -50,9 +50,7 @@ class PhysResidualConsistencyMetric:
     def name(self) -> str:
         return "phys_residual_consistency"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(
         self,

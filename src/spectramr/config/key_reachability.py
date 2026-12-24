@@ -33,9 +33,11 @@ alone and never on ``reason``.
 
 What counts as evidence
 -----------------------
-*Scopes* (the places a read can sit) are taken from ``src/spectramr/`` only,
-excluding ``config/schemas/`` -- a schema module naming its own field is a
-declaration, not consumption, which is the same zone rule the rg index uses.
+*Scopes* (the places a read can sit) are taken from
+:func:`~spectramr.config.key_reader_roots.reader_source_roots` -- ``src/spectramr/``
+and each first-party plugin's ``src/`` tree -- excluding the package's
+``config/schemas/``: a schema module naming its own field is a declaration, not
+consumption. The rg index uses the same roots and the same zone rule.
 
 *Liveness evidence* (constructions, references, registry escapes) additionally
 reads ``runners/``, ``scripts/`` and ``tools/`` when they exist. Those are not
@@ -77,12 +79,13 @@ from collections.abc import Mapping
 from spectramr.config.key_reachability_index import PACKAGE_DIR as PACKAGE_DIR
 from spectramr.config.key_reachability_index import _index
 from spectramr.config.key_reachability_model import (
-    _LINE_STRIDE,
     ClassVerdict,
     ReachabilityVerdict,
     ReadEvidence,
-    _Index,
+    _dead_reason,
+    _describe,
     _Scope,
+    _unpack,
     accessor_verdict,
 )
 
@@ -98,15 +101,6 @@ __all__ = [
 # ---------------------------------------------------------------------------
 # Public predicates
 # ---------------------------------------------------------------------------
-
-
-def _unpack(packed: int) -> tuple[int, int]:
-    return divmod(packed, _LINE_STRIDE)
-
-
-def _describe(index: _Index, packed: int) -> str:
-    scope_id, lineno = _unpack(packed)
-    return f"{index.scopes[scope_id].file}:{lineno}"
 
 
 def class_liveness(name: str) -> ClassVerdict:
@@ -248,8 +242,9 @@ def is_key_reachable(
             reachable=False,
             sites=(),
             reason=(
-                f"no read of `{leaf}` anywhere in src/spectramr/ outside "
-                "config/schemas/ -- nothing names it. NOT a call-graph finding: a "
+                f"no read of `{leaf}` anywhere in src/spectramr/ (outside "
+                "config/schemas/) or plugins/*/src/ -- nothing names it. NOT a "
+                "call-graph finding: a "
                 "consumer that names no token (`**model_dump()` splatting, "
                 "`**kwargs` forwarding, a runtime-built field name) looks "
                 "identical from here. Read the would-be consumer before acting."
@@ -269,31 +264,3 @@ def _scope_reason(scope: _Scope) -> str:
     if scope.class_name is None:
         return f"the name `{scope.qualname.rsplit('.', 1)[-1]}` is called from a live scope"
     return class_liveness(scope.class_name).reason
-
-
-def _dead_reason(index: _Index, reads: list[int]) -> str:
-    """Why every read is dead, leading with the class-construction case."""
-    dead_classes: dict[str, str] = {}
-    dead_functions: set[str] = set()
-    for packed in reads:
-        scope = index.scopes[_unpack(packed)[0]]
-        if scope.class_name is not None and scope.class_name not in index.live_classes:
-            dead_classes.setdefault(scope.class_name, _describe(index, packed))
-        else:
-            dead_functions.add(scope.qualname)
-
-    parts: list[str] = []
-    if dead_classes:
-        named = ", ".join(
-            f"`{name}` (read at {site})" for name, site in sorted(dead_classes.items())
-        )
-        parts.append(
-            f"every read sits in a class that is not constructed on any path "
-            f"this analysis can reach: {named}"
-        )
-    if dead_functions:
-        parts.append(
-            "reads sit in functions whose names are referenced from no live "
-            f"scope: {', '.join(sorted(dead_functions)[:5])}"
-        )
-    return "; ".join(parts)

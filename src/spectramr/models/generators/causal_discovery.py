@@ -44,20 +44,7 @@ class _DAGLayer(nn.Module):
         return torch.trace(M) - self.num_variables
 
     def forward(self, z: torch.Tensor) -> torch.Tensor:
-        """Apply structural equations: z' = A^T @ z + noise.
-
-        forward method for _DAGLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            z (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Apply structural equations: z' = A^T @ z + noise."""
         A = self.adjacency
         return torch.einsum("bid,ij->bjd", z, A) + z  # residual + causal mixing
 
@@ -70,15 +57,14 @@ class CausalDiscoveryGenerator(IGenerator, nn.Module):
         self,
         in_channels: int = 2,
         out_channels: int = 2,
-        **kwargs: Any,
+        feature_dim: int = 64,
+        num_variables: int = 6,
+        latent_dim: int = 16,
     ) -> None:
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
 
-        feature_dim: int = kwargs.get("feature_dim", 64)
-        num_variables: int = kwargs.get("num_variables", 6)
-        latent_dim: int = kwargs.get("latent_dim", 16)
 
         # Encoder
         self.encoder = nn.Sequential(
@@ -120,18 +106,6 @@ class CausalDiscoveryGenerator(IGenerator, nn.Module):
         return mu
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for CausalDiscoveryGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         B = x.shape[0]
         H, W = x.shape[2], x.shape[3]
 

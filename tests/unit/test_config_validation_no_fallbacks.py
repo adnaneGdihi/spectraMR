@@ -37,9 +37,8 @@ class TestRequiredTrainingFields:
             },
             "data": {
                 "dataset_type": "fastmri_knee",
-                "batch_size": 4,
-                "num_workers": 2,
-                "data_root": "/tmp/data",
+                "loader": {"batch_size": 4, "num_workers": 2},
+                "source": {"root": "/tmp/data"},
             },
             "model": {
                 "model_type": "standard_unet",
@@ -47,8 +46,7 @@ class TestRequiredTrainingFields:
                 "out_channels": 2,
             },
             "optimization": {
-                "optimizer_type": "adam",
-                "learning_rate": 1e-4,
+                "optimizer": {"type": "adam", "learning_rate": 1e-4},
             },
             "training": {
                 "training_mode": "reconstruction",
@@ -57,11 +55,11 @@ class TestRequiredTrainingFields:
                 "detect_anomalies": False,
             },
             "logging": {
-                "log_interval": 10,
-                "enable_tensorboard": True,
+                "intervals": {"log": 10},
+                "tracking": {"enable_tensorboard": True},
             },
             "validation": {
-                "eval_interval": 500,
+                "schedule": {"interval_steps": 500},
             },
             "checkpoint": {
                 "enabled": True,
@@ -139,7 +137,7 @@ class TestRequiredTrainingFields:
         Schema providing a default is the correct SSOT pattern.
         """
         config_dict = self._create_minimal_config()
-        del config_dict["logging"]["log_interval"]
+        del config_dict["logging"]["intervals"]["log"]
 
         with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
             yaml.dump(config_dict, f)
@@ -149,8 +147,8 @@ class TestRequiredTrainingFields:
             try:
                 settings = TrainingSettings.from_yaml(config_path)
                 assert hasattr(
-                    settings.logging, "log_interval"
-                ), "log_interval must be accessible via schema"
+                    settings.logging.intervals, "log"
+                ), "logging.intervals.log must be accessible via schema"
             except ValidationError as e:
                 assert (
                     "log_interval" in str(e) or "required" in str(e).lower()
@@ -165,7 +163,7 @@ class TestRequiredTrainingFields:
         Schema providing a default is the correct SSOT pattern.
         """
         config_dict = self._create_minimal_config()
-        del config_dict["validation"]["eval_interval"]
+        del config_dict["validation"]["schedule"]["interval_steps"]
 
         with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
             yaml.dump(config_dict, f)
@@ -175,8 +173,8 @@ class TestRequiredTrainingFields:
             try:
                 settings = TrainingSettings.from_yaml(config_path)
                 assert hasattr(
-                    settings.validation, "eval_interval"
-                ), "eval_interval must be accessible via schema"
+                    settings.validation.schedule, "interval_steps"
+                ), "validation.schedule.interval_steps must be accessible via schema"
             except ValidationError as e:
                 assert (
                     "eval_interval" in str(e) or "required" in str(e).lower()
@@ -221,9 +219,9 @@ class TestNoGetattrFallbacks:
         This is a code inspection test - ensures implementation follows rules.
         """
         # Read train.py and check for problematic patterns
-        train_py_path = Path("src/spectramr/pipelines/train.py")
-        with open(train_py_path) as f:
-            train_py_content = f.read()
+        from tests.fixtures.pipeline_source import training_source
+
+        train_py_content = training_source()
 
         # These patterns should NOT exist after fix
         forbidden_patterns = [
@@ -287,24 +285,23 @@ class TestConfigEarlyValidation:
             "metadata": {"experiment_name": "test"},
             "data": {
                 "dataset_type": "fastmri_knee",
-                "batch_size": 4,
-                "num_workers": 2,
-                "data_root": "/tmp/data",
+                "loader": {"batch_size": 4, "num_workers": 2},
+                "source": {"root": "/tmp/data"},
             },
             "model": {
                 "model_type": "standard_unet",
                 "in_channels": 2,
                 "out_channels": 2,
             },
-            "optimization": {"optimizer_type": "adam", "learning_rate": 1e-4},
+            "optimization": {"optimizer": {"type": "adam", "learning_rate": 1e-4}},
             "training": {
                 "training_mode": "reconstruction",
                 "max_iterations": 0,  # INVALID
                 "gradient_clip_val": 1.0,
                 "detect_anomalies": False,
             },
-            "logging": {"log_interval": 10, "enable_tensorboard": True},
-            "validation": {"eval_interval": 500},
+            "logging": {"intervals": {"log": 10}, "tracking": {"enable_tensorboard": True}},
+            "validation": {"schedule": {"interval_steps": 500}},
             "checkpoint": {"enabled": True, "save_interval": 500, "keep_last_n": 3},
         }
 
@@ -339,12 +336,9 @@ class TestExplicitDefaults:
         Good: class TrainingConfig: gradient_clip_val: float = 1.0
         Bad:  gradient_clip_val = getattr(config.training, "gradient_clip_val", 1.0)
         """
-        try:
-            from spectramr.config.schemas.training import TrainingModeConfig as _Config
-        except ImportError:
-            from spectramr.config.schemas.training.base import (
-                BaseTrainingConfigSchema as _Config,
-            )
+        from spectramr.config.schemas.training.base import (
+            TrainingStrategyConfigSchema as _Config,
+        )
 
         # Check that schemas have explicit defaults (Field with default values)
         # This is a meta-test ensuring schema design is correct

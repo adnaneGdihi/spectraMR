@@ -17,6 +17,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+import torch
 
 from spectramr.infrastructure.reporting import per_slice
 from spectramr.infrastructure.training.validation_rows import validation_batches_csv_for
@@ -183,3 +184,22 @@ def test_summarise_counts_subjects_not_slices() -> None:
     values = pd.Series([1.0, 3.0], index=pd.Index(["s0", "s1"], name="subject_id"))
     got = per_slice.summarise(values, "val_psnr")
     assert got == {"mean": 2.0, "std": 1.0, "median": 2.0, "n": 2, "unit": "subjects"}
+
+
+def test_rows_the_writer_cut_from_a_batch_read_like_slices(tmp_path: Path) -> None:
+    """A batch of several slices is written one row per slice; batch_level is not a metric."""
+    from spectramr.core.metrics.sample_scores import PerSampleValue
+    from spectramr.infrastructure.training.validation_rows import ValidationBatchRows
+
+    writer = ValidationBatchRows(
+        tmp_path / "logs" / "validation_batches.csv", iteration=1000, epoch=0
+    )
+    ids = {"subject_id": ["s0", "s1"], "contrast": ["T1", "T1"], "slice_index": torch.tensor([3, 4])}
+    psnr = PerSampleValue(21.0, torch.tensor([20.0, 22.0], dtype=torch.float64))
+    writer.add(0, 2, ids, {"val_psnr": psnr, "val_loss": torch.tensor(0.5)})
+    writer.flush()
+    got = per_slice.load_run(tmp_path)
+    assert "batch_level" not in got.metric_columns
+    values, dropped = per_slice.slice_values(got, "val_psnr")
+    assert sorted(values.tolist()) == [20.0, 22.0] and dropped == 0
+    assert per_slice.slice_values(got, "val_loss")[1] == 2, "a batch-level column has no slice value"

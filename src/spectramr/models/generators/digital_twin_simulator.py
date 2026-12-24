@@ -10,19 +10,13 @@ import torch.nn as nn
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
 
-__all__ = ["DigitalTwinSimulator", "PatientEncoder"]
+__all__ = ["PatientDigitalTwinGenerator", "PatientEncoder"]
 
 
 class PatientEncoder(nn.Module):
     """Encodes patient-specific characteristics into an embedding."""
 
     def __init__(self, in_channels: int = 1, embedding_dim: int = 128):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            embedding_dim (int): Description.
-        """
         super().__init__()
         self.network = nn.Sequential(
             nn.Conv2d(in_channels, 32, 3, 2, 1),
@@ -36,25 +30,6 @@ class PatientEncoder(nn.Module):
         self.fc = nn.Linear(128, embedding_dim)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for PatientEncoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         features = self.network(x)
         features = features.flatten(1)
         return self.fc(features)
@@ -68,13 +43,6 @@ class PhysicsSimulator(nn.Module):
     """
 
     def __init__(self, patient_dim: int = 128, protocol_dim: int = 16, hidden_dim: int = 256):
-        """__init__.
-
-        Args:
-            patient_dim (int): Description.
-            protocol_dim (int): Description.
-            hidden_dim (int): Description.
-        """
         super().__init__()
         self.protocol_embed = nn.Linear(protocol_dim, hidden_dim // 2)
         self.patient_proj = nn.Linear(patient_dim, hidden_dim // 2)
@@ -115,21 +83,7 @@ class PhysicsSimulator(nn.Module):
     def forward(
         self, patient_embedding: torch.Tensor, protocol_params: torch.Tensor
     ) -> torch.Tensor:
-        """Simulate response given patient and protocol.
-
-        forward method for PhysicsSimulator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            patient_embedding (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            protocol_params (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Simulate response given patient and protocol."""
         # Predict tissue parameters
         tissue_params = self.tissue_predictor(patient_embedding)
         T1 = tissue_params[..., 0:1] * 1000 + 500  # Scale to ~500-1500ms
@@ -156,7 +110,7 @@ class PhysicsSimulator(nn.Module):
 
 
 @register_model(name="digital_twin_simulator", training_mode="reconstruction")
-class DigitalTwinSimulator(nn.Module, IGenerator):
+class PatientDigitalTwinGenerator(nn.Module, IGenerator):
     """Digital Twin for patient-specific MRI simulation.
 
     Creates a virtual representation of a patient's anatomy and physiology
@@ -171,15 +125,6 @@ class DigitalTwinSimulator(nn.Module, IGenerator):
         protocol_dim: int = 16,
         hidden_dim: int = 256,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            patient_embedding_dim (int): Description.
-            protocol_dim (int): Description.
-            hidden_dim (int): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -229,21 +174,7 @@ class DigitalTwinSimulator(nn.Module, IGenerator):
         return self.spatial_decoder(spatial_features)
 
     def forward(self, x: torch.Tensor, protocol_params: torch.Tensor | None = None) -> torch.Tensor:
-        """End-to-end: create twin and simulate with default protocol.
-
-        forward method for DigitalTwinSimulator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            protocol_params (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """End-to-end: create twin and simulate with default protocol."""
         patient_embedding = self.create_twin(x)
 
         # Default protocol if not provided
@@ -255,27 +186,10 @@ class DigitalTwinSimulator(nn.Module, IGenerator):
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "digital_twin_simulator"
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return sum(p.numel() for p in self.parameters())
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         return input_shape

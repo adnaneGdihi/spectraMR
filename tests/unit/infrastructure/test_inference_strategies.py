@@ -80,18 +80,6 @@ class TestSlidingWindowInference:
         assert callable(sliding_window_inference)
 
 
-class TestStreamingInference:
-    """Test streaming inference."""
-
-    def test_streaming_exists(self):
-        """Test streaming inference module exists."""
-        from spectramr.infrastructure.inference.streaming_inference import (
-            StreamingInferenceEngine,
-        )
-
-        assert hasattr(StreamingInferenceEngine, "__init__")
-
-
 class TestMultiModalInference:
     """Test multi-modal inference."""
 
@@ -142,8 +130,7 @@ class TestInferencePerformanceOptimizer:
         # Attributes that run_optimized_inference() reads must exist now.
         assert hasattr(opt, "autocast_enabled")
         assert hasattr(opt, "autocast_dtype")
-        assert hasattr(opt, "enable_mixed_precision")
-        # CPU-only env: CUDA not available -> autocast disabled, dtype None.
+        # No declared dtype -> float32.
         assert opt.autocast_enabled is False
         assert opt.autocast_dtype is None
 

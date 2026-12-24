@@ -12,6 +12,11 @@ from spectramr.infrastructure.training.step_executor import (
 )
 
 
+def _graph_loss(value: float) -> torch.Tensor:
+    """A scalar with a grad_fn: the executor refuses a loss that has no autograd graph."""
+    return torch.tensor(value, requires_grad=True) * 1.0
+
+
 class DummyModel(nn.Module):
     def __init__(self):
         super().__init__()
@@ -28,6 +33,10 @@ class TestStrategiesAndStepExecutor:
     def mock_amp_policy(self):
         policy = MagicMock()
         policy.backward_and_step = MagicMock()
+        # A step policy declares these as literal bools; a bare MagicMock attribute is refused.
+        policy.owns_gradient_accumulation = False
+        policy.owns_zero_grad = False
+        policy.owns_lr_scheduler = False
         return policy
 
     @pytest.fixture
@@ -57,7 +66,7 @@ class TestStrategiesAndStepExecutor:
         )
 
         model = DummyModel()
-        loss_tensor = torch.tensor(42.0, requires_grad=True)
+        loss_tensor = _graph_loss(42.0)
 
         config: OptimizationStepConfig = {
             "name": "generator",
@@ -97,7 +106,7 @@ class TestStrategiesAndStepExecutor:
             gradient_accumulation_steps=2,
         )
 
-        loss_tensor = torch.tensor(10.0, requires_grad=True)
+        loss_tensor = _graph_loss(10.0)
 
         config: OptimizationStepConfig = {
             "name": "accum_test",
@@ -106,10 +115,10 @@ class TestStrategiesAndStepExecutor:
             "closure": lambda: loss_tensor,
         }
 
-        # Pass 1: global_step 0 Modulo 2 != 1, so perform_step=False
-        trainer.execute_step([config], epoch=1, global_step=0)
+        # Pass 1: 1-based global_step 1 opens the window and 1 % 2 != 0, so perform_step=False
+        trainer.execute_step([config], epoch=1, global_step=1)
 
-        # zero_grad is called on step 0
+        # zero_grad is called on the first micro-batch of the window
         assert dummy_optimizer.zero_grad.call_count == 1
 
         call_kwargs = mock_amp_policy.backward_and_step.call_args.kwargs
@@ -119,10 +128,10 @@ class TestStrategiesAndStepExecutor:
         # loss / accum_steps = 10 / 2 = 5.0
         assert call_kwargs["loss"].item() == 5.0
 
-        # Pass 2: global_step 1 Modulo 2 == 1, so perform_step=True
-        trainer.execute_step([config], epoch=1, global_step=1)
+        # Pass 2: global_step 2 % 2 == 0 closes the window, so perform_step=True
+        trainer.execute_step([config], epoch=1, global_step=2)
 
-        # zero_grad is NOT called on step 1 (accumulation is ongoing)
+        # zero_grad is NOT called on step 2 (accumulation is ongoing)
         assert dummy_optimizer.zero_grad.call_count == 1
 
         call_kwargs2 = mock_amp_policy.backward_and_step.call_args.kwargs
@@ -138,8 +147,8 @@ class TestStrategiesAndStepExecutor:
             gradient_accumulation_steps=1,
         )
 
-        d_loss = torch.tensor(1.0)
-        g_loss = torch.tensor(2.0)
+        d_loss = _graph_loss(1.0)
+        g_loss = _graph_loss(2.0)
 
         configs = [
             {

@@ -67,11 +67,6 @@ class TrellisGaussianRenderer(BaseRenderer):
     """Renderer for TRELLIS Gaussian SLAT representations."""
 
     def __init__(self, config: GaussianSLATConfig | None = None) -> None:
-        """__init__.
-
-        Args:
-            config (GaussianSLATConfig | None): Description.
-        """
         self.config = config or GaussianSLATConfig()
 
     def render(
@@ -139,13 +134,6 @@ class TrellisGaussianRenderer(BaseRenderer):
         self,
         config: GaussianSLATConfig | dict[str, Any] | None,
     ) -> GaussianSLATConfig:
-        """_resolve_config.
-
-        Args:
-            config (GaussianSLATConfig | dict[str, Any] | None): Description.
-        Returns:
-            GaussianSLATConfig: Description.
-        """
         if config is None:
             return self.config
         if isinstance(config, GaussianSLATConfig):
@@ -172,11 +160,6 @@ class TrellisMeshRenderer(BaseRenderer):
     """Renderer for TRELLIS mesh SLAT representations."""
 
     def __init__(self, config: MeshSLATConfig | None = None) -> None:
-        """__init__.
-
-        Args:
-            config (MeshSLATConfig | None): Description.
-        """
         self.config = config or MeshSLATConfig()
 
     def render(
@@ -236,13 +219,6 @@ class TrellisMeshRenderer(BaseRenderer):
         self,
         config: MeshSLATConfig | dict[str, Any] | None,
     ) -> MeshSLATConfig:
-        """_resolve_config.
-
-        Args:
-            config (MeshSLATConfig | dict[str, Any] | None): Description.
-        Returns:
-            MeshSLATConfig: Description.
-        """
         if config is None:
             return self.config
         if isinstance(config, MeshSLATConfig):
@@ -303,13 +279,6 @@ class VolumeRenderer(BaseRenderer):
         self,
         direction: torch.Tensor | None,
     ) -> torch.Tensor:
-        """_default_direction.
-
-        Args:
-            direction (torch.Tensor | None): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         if direction is None:
             return torch.eye(3)
         if direction.dim() != 2:

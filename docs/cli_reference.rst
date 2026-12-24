@@ -14,7 +14,7 @@ script, which maps to :func:`spectramr.cli.app.main` (``pyproject.toml``
 Command index
 -------------
 
-The **24** verbs, read from the live ``argparse`` tree. ``--config?`` is per
+The **25** verbs, read from the live ``argparse`` tree. ``--config?`` is per
 subparser: a blank cell means the verb takes its input another way (``audit``
 takes the YAML as a positional). ``launch?`` marks the verbs reachable through
 ``spectramr launch --pipeline``.
@@ -47,10 +47,6 @@ takes the YAML as a positional). ``launch?`` marks the verbs reachable through
      - yes
      - yes
      - Run inference using a trained model.
-   * - ``spectramr infer-dataset``
-     - yes
-     - —
-     - **Deprecated** — alias for ``infer``.
    * - ``spectramr experiment``
      - yes
      - yes
@@ -135,11 +131,15 @@ takes the YAML as a positional). ``launch?`` marks the verbs reachable through
      - —
      - —
      - Unified launcher — any pipeline, anywhere. See :doc:`environment_variables`.
+   * - ``spectramr verify-run``
+     - —
+     - —
+     - Compare what a run declared with what it built and computed at step 0.
 
 Dispatch architecture
 ---------------------
 
-There is **one** argparse parser (in :mod:`spectramr.cli.app`). Each subcommand
+There is **one** argparse parser (composed in :mod:`spectramr.cli.app`; each subcommand's arguments and handler live in :mod:`spectramr.cli.commands`). Each subcommand
 sets a handler via ``set_defaults(func=...)`` and ``main()`` calls
 ``args.func(args)``.
 
@@ -232,33 +232,32 @@ supports; set ``reporting.figures`` in a ``--config`` YAML to restrict. It reads
 
 .. code-block:: bash
 
-   # Report from a downloaded run (figures + tables + qc_report.html)
+   # Report from a downloaded run (figures + tables + the run's hub page)
    spectramr report --exp-dir experiments/results/<run>/
 
    # Reuse a config's reporting: block verbatim (parity with the training hook)
    spectramr report -e experiments/results/<run>/ -c experiments/inprogress/<paradigm>/<arm>.yaml
 
-   # Toggle the QC figures / HTML wrapper / interactive layer (override the config)
-   spectramr report -e <run>/ --no-html            # figures only, skip the HTML
+   # Toggle the QC figures / hub page / per-case plotly views (override the config)
+   spectramr report -e <run>/ --no-html            # figures only, skip the hub page
    spectramr report -e <run>/ --qc --task reconstruction
-   spectramr report -e <run>/ --no-interactive     # static-only HTML (no plotly layer)
+   spectramr report -e <run>/ --no-interactive     # hub page without the per-case plotly views
 
-   # Batch: report EVERY run under a cohort root + the linking dashboard index.html
+   # Batch: report EVERY run under a cohort root + the campaign hub over them
    spectramr report --exp-dir experiments/results/ --recursive
    spectramr report -e experiments/results/vf/ --all -c <arm>.yaml   # config parity per run
 
-   # Re-render the campaign dashboard from reports already on disk (no new figures)
-   spectramr report -e <campaign>/ --dashboard
+   # Build the campaign hub over a run, a campaign or a folder of campaigns (no new figures)
+   spectramr report -e <campaigns>/ --dashboard --out-root ~/dashboards/hub
 
 Outputs land under ``<exp-dir>/<out-subdir>/`` (default ``report/``): the vector
-+ raster figures, ``report_summary.md``, ``report_manifest.json``, and the
-``qc_report.html`` (figures linked from ``figures/``). When :mod:`plotly` is installed
-(``pip install spectramr[viz]``) and ``--interactive`` is on (the default) the HTML
-carries an interactive layer — hoverable group IQMs, interactive learning curves /
-metric distributions / Bland-Altman, and **2-D + 3-D MRIQC-style slice viewers**
-(scrub subjects/slices, flick Prediction/Target/\|Error\|). plotly.js is written
-once to ``_assets/`` so the report works **offline** (no CDN); ``--no-interactive`` or a missing
-plotly falls back to static PNGs. The 3-D viewer appears only when the run
++ raster figures, ``report_summary.md``, ``report_manifest.json``, and the run's hub
+page under ``report/hub/`` (open ``run/<run_id>.html``; figures are linked from
+``figures/``). When ``--interactive`` is on (the default) and the run recorded cases or
+per-call metrics, the page adds hoverable group IQMs, metric distributions, Bland-Altman,
+and **2-D + 3-D MRIQC-style slice viewers** (scrub subjects/slices, flick
+Prediction/Target/\|Error\|). plotly.js is written once to ``_assets/`` so the page works
+**offline** (no CDN). The 3-D viewer appears only when the run
 recorded volumes (``reporting.record_volumes``); see :doc:`reporting`.
 Both ``--interactive`` and the config's ``reporting.interactive`` are forwarded
 (CLI wins). With ``--recursive`` (alias ``--all``/``-r``) ``--exp-dir`` is treated
@@ -333,6 +332,53 @@ training-backed evaluator
 via :func:`spectramr.pipelines.train.run_training_pipeline` and reads the best
 validation metrics back from ``validation_metrics.csv``.
 
+Verifying a run against its declaration
+---------------------------------------
+
+``spectramr verify-run RUN_DIR`` reads three artifacts of a finished or running
+run and builds no model: ``resolved_config.json`` (the declared side),
+the step-0 trace that training writes beside it, and ``provenance.json``.
+
+.. code-block:: bash
+
+   spectramr verify-run experiments/results/<arm>            # table
+   spectramr verify-run experiments/results/<arm> --json     # machine-readable
+   spectramr verify-run <run_dir> --trace <run_dir>/step0_trace.json
+   spectramr verify-run experiments/results/<arm> --strict   # a partial plan exits 2
+
+Each row compares one fact: the strategy class, the generator class, the output
+domain (complex or real) and spatial rank, the paradigm, every declared loss
+term, every declared metric against the first validation pass's keys, and every
+declared held-out level against its ``val_*_heldout_x*``, ``val_*_valtwin_x*`` or
+``val_ood_*x_*`` keys. The declared facts come from the artifact's ``_facts``
+block when it has one, and otherwise are recomputed with ``extract_facts`` from
+its ``_declared`` block; the ``source`` column says which. A fact neither side
+can state is ``unverified``, never ``pass``.
+
+The arm's ``PLAN.bend`` is also checked with the Bend kernel (``bend --verdict``),
+one ``plan`` row per declared intent (the strategy that resolves, the losses that
+reach the objective, the metrics that are measured): ``pass`` when the kernel proves
+it, ``fail`` when it refutes it, ``unverified`` when the facts cannot state it. All
+theorems are checked in one call; only when that call fails is each intent re-run on
+its own to name the ones that break. A timeout or output that is neither a proof nor
+a refutation leaves every intent ``unverified`` and exits ``2``.
+
+The arm's plan verdict follows Article 5 of the constitution, *unverified is not a
+pass*: ``failed`` when any intent is refuted, otherwise ``partial`` when any applicable
+intent is unverified, otherwise ``proven``. A ``partial`` plan is printed as a
+``PLAN.bend PARTIAL`` line naming the unverified intents (on stderr under ``--json``).
+When ``bend`` is not installed, every theorem's row is ``unverified`` with the reason
+``bend not installed`` and the plan is ``partial``; the run's other rows decide the
+exit code.
+
+Without ``--trace`` the trace of the run's latest segment is read: the
+``step0_trace.resume_<n>.json`` with the largest ``n``, else ``step0_trace.json``.
+
+Exit codes: ``0`` every row agrees (unverified rows are listed but do not fail),
+``1`` at least one row fails, ``2`` there is no trace or the trace cannot be read
+(a ``recorder_error``, an unknown schema version or term status), ``bend`` ran but
+could not decide ``PLAN.bend``, or, under ``--strict``, the plan is ``partial``.
+
 When to use ``ablation`` vs ``campaign`` vs ``hpo``
 ---------------------------------------------------
 
@@ -397,14 +443,12 @@ the arm's held-out test set (``data.source.test_index_path``) on that checkpoint
 writes ``test/final_eval.json`` into the checkpoint's own run directory. An arm with
 ``data.source.test_pass: infer`` is scored only this way; the default ``train_end``
 also scores it once when training finishes. A sharded arm (deepspeed, FSDP) is launched
-under ``torchrun`` as its training was. When the test set is carved from a paired
+under ``torchrun`` as its training was. Only the test set is scored; ``--with-validation``
+(also on ``campaign infer``) runs a full validation pass first and writes its metrics to
+the same directory. When the test set is carved from a paired
 manifest by the config rather than named by file, the first run writes
 ``test_split.json`` (strategy, fractions, manifest digest, test subjects) into its run
 directory, and every later run on that directory raises if it derives a different set.
-
-``infer-dataset`` is a **separate verb**, not an alias: it requires ``--config``,
-``--input`` and ``--output``, and adds ``--batch-size``, which ``infer`` does not
-take. Use ``infer`` for one input and ``infer-dataset`` for a directory.
 
 ``experiment`` is a thin experiment-named wrapper over ``train``: it translates
 ``--experiment`` / ``--max-epochs`` / ``--checkpoint-interval`` into config

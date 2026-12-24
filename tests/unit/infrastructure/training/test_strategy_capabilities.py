@@ -14,7 +14,7 @@ from spectramr.models.capabilities import StrategyCapabilities
 
 def test_base_has_default_empty_contract() -> None:
     assert isinstance(BaseTrainingStrategy.capabilities, StrategyCapabilities)
-    assert BaseTrainingStrategy.capabilities.supported_paradigms == frozenset()
+    assert BaseTrainingStrategy.capabilities.paradigm is None
     assert BaseTrainingStrategy.capabilities.required_config_fields == ()
 
 
@@ -23,12 +23,12 @@ def test_factory_reads_class_level_contract() -> None:
 
     class _Annotated(BaseTrainingStrategy):  # type: ignore[misc]
         capabilities = StrategyCapabilities(
-            supported_paradigms=frozenset({"reconstruction"}),
+            paradigm="reconstruction",
             required_config_fields=("training.diffusion.num_timesteps",),
         )
 
     caps = factory.get_strategy_capabilities(_Annotated)
-    assert "reconstruction" in caps.supported_paradigms
+    assert caps.paradigm == "reconstruction"
     assert "training.diffusion.num_timesteps" in caps.required_config_fields
 
 

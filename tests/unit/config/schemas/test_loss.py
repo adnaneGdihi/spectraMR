@@ -60,7 +60,7 @@ class TestUndeclaredLossListsRaise:
         and lost the entry in silence (issue #655)."""
         with pytest.raises((ValidationError, ValueError)) as exc:
             LossConfigSchema(
-                output_domain="image",
+                policy={"output_domain": "image"},
                 custom_losses=[{"name": "l1", "weight": 1.0}],
             )
         msg = str(exc.value)
@@ -71,14 +71,14 @@ class TestUndeclaredLossListsRaise:
         """A rejection that does not say where the entries go is worse than the
         silent drop it replaces."""
         with pytest.raises((ValidationError, ValueError)) as exc:
-            LossConfigSchema(output_domain="image", spectrum_losses=[])
+            LossConfigSchema(policy={"output_domain": "image"}, spectrum_losses=[])
         msg = str(exc.value)
         for block in LOSS_LIST_DOMAINS:
             assert block in msg
 
     def test_a_declared_list_still_loads(self) -> None:
         cfg = LossConfigSchema(
-            output_domain="image", image_losses=[{"name": "l1", "weight": 1.0}]
+            policy={"output_domain": "image"}, image_losses=[{"name": "l1", "weight": 1.0}]
         )
         assert cfg.image_losses[0].name == "l1"
 
@@ -86,7 +86,7 @@ class TestUndeclaredLossListsRaise:
         """The guard is scoped to the ``*_losses`` suffix. Flipping the whole
         class to ``extra='forbid'`` is a separate, larger migration (backlog
         W8) and would reject legacy keys this phase does not own."""
-        cfg = LossConfigSchema(output_domain="image", some_legacy_knob=3)
+        cfg = LossConfigSchema(policy={"output_domain": "image"}, some_legacy_knob=3)
         assert not hasattr(cfg, "some_legacy_knob")
 
 
@@ -101,7 +101,7 @@ class TestLatentLosses:
         """Otherwise an arm with ONLY latent losses reads as having none, and
         falls through to the default objective."""
         cfg = LossConfigSchema(
-            output_domain="latent",
+            policy={"output_domain": "latent"},
             latent_losses=[{"name": "physics_equivariance", "weight": 1.0}],
         )
         assert cfg.uses_list_based_losses is True
@@ -111,7 +111,7 @@ class TestLatentLosses:
         there is no transform that manufactures one from another domain."""
         with pytest.raises((ValidationError, ValueError)) as exc:
             LossConfigSchema(
-                output_domain="image",
+                policy={"output_domain": "image"},
                 latent_losses=[{"name": "physics_equivariance", "weight": 1.0}],
             )
         msg = str(exc.value)
@@ -140,7 +140,7 @@ class TestOutputDomainLegalSet:
         from spectramr.config.schemas.loss import LOSS_LIST_DOMAINS
 
         for domain in LOSS_LIST_DOMAINS.values():
-            LossConfigSchema(output_domain=domain.value)
+            LossConfigSchema(policy={"output_domain": domain.value})
 
     def test_domains_the_builder_cannot_bridge_are_refused_at_load(self) -> None:
         """Both directions: the enum still has them, the schema must not."""
@@ -148,11 +148,11 @@ class TestOutputDomainLegalSet:
         assert unbuildable, "no unbuildable domains left -- update this test"
         for domain in unbuildable:
             with pytest.raises((ValidationError, ValueError)):
-                LossConfigSchema(output_domain=domain.value)
+                LossConfigSchema(policy={"output_domain": domain.value})
 
     def test_an_unknown_domain_raises(self) -> None:
         with pytest.raises((ValidationError, ValueError)):
-            LossConfigSchema(output_domain="not_a_domain")
+            LossConfigSchema(policy={"output_domain": "not_a_domain"})
 
     def test_list_losses_require_an_output_domain(self) -> None:
         with pytest.raises((ValidationError, ValueError), match="output_domain"):
@@ -180,7 +180,7 @@ class TestEveryListReachesTheBuilder:
             "latent_losses": ("physics_equivariance", "latent"),
         }.items():
             cfg = LossConfigSchema(
-                output_domain=domain, **{block: [{"name": name, "weight": 1.0}]}
+                policy={"output_domain": domain}, **{block: [{"name": name, "weight": 1.0}]}
             )
             assert declared_build_set(cfg).get(name) == 1.0, (
                 f"{block} does not reach get_enabled_losses, so an arm "
@@ -196,7 +196,7 @@ class TestEveryListReachesTheBuilder:
 
     def test_a_disabled_entry_is_still_excluded(self) -> None:
         cfg = LossConfigSchema(
-            output_domain="latent",
+            policy={"output_domain": "latent"},
             latent_losses=[
                 {"name": "physics_equivariance", "weight": 1.0, "enabled": False}
             ],
@@ -281,7 +281,7 @@ class TestComposedComponentsUseTheSameActivationRule:
         list_block = next(iter(LOSS_LIST_DOMAINS))
         via_list = declared_build_set(
             LossConfigSchema.model_validate(
-                {list_block: components, "output_domain": LOSS_LIST_DOMAINS[list_block]}
+                {list_block: components, "policy": {"output_domain": LOSS_LIST_DOMAINS[list_block]}}
             )
         )
 
@@ -366,8 +366,18 @@ class TestReconstructionRetiredSpellingsRaise:
         how the original collision hid. If `content_consistency` were aliased the
         same way, the split would be cosmetic and the crash would return.
         """
-        from spectramr.models.losses.registry import LossRegistry
         from spectramr.models.losses.weights import canonical_loss_name
 
         assert canonical_loss_name("content_consistency") == "content_consistency"
-        assert "content_consistency" not in LossRegistry._aliases
+
+
+def test_pre_dc_l1_form_defaults_to_componentwise_and_refuses_an_unknown_form():
+    import pydantic
+    import pytest
+
+    from spectramr.config.schemas.loss import ReconstructionLossesConfig
+
+    assert ReconstructionLossesConfig().pre_dc_l1_form == "componentwise"
+    assert ReconstructionLossesConfig(pre_dc_l1_form="modulus").pre_dc_l1_form == "modulus"
+    with pytest.raises(pydantic.ValidationError):
+        ReconstructionLossesConfig(pre_dc_l1_form="hypot")

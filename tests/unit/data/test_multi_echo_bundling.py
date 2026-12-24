@@ -5,13 +5,10 @@ from pathlib import Path
 
 import pytest
 import torch
-import torchio as tio
 
-from spectramr.data.transforms.multi_echo import (
-    BundleMultiEcho,
-    parse_echo_index_from_filename,
-)
-
+import spectramr.data.plane as tio
+from spectramr.data.index.file_lookup import parse_echo_index_from_filename
+from spectramr.data.plane.project.multi_echo import BundleMultiEcho
 
 # ── Filename parsing ────────────────────────────────────────────────────────
 
@@ -83,26 +80,17 @@ def test_bundle_skips_validation_when_disabled() -> None:
 # ── Stack from sibling paths ────────────────────────────────────────────────
 
 
-def _try_import_nibabel():
-    try:
-        import nibabel as nib
-        return nib
-    except ImportError:
-        return None
-
-
 def test_bundle_loads_and_stacks_sibling_paths(tmp_path: Path) -> None:
-    nib = _try_import_nibabel()
-    if nib is None:
-        pytest.skip("nibabel not installed")
     import numpy as np
+
+    from tests.utils import nifti_fixture as nii
 
     paths: list[str] = []
     for echo_idx in range(3):
         arr = np.full((4, 4, 2), float(echo_idx + 1), dtype=np.float32)
         p = tmp_path / f"sub-001_echo-{echo_idx + 1}_T2w.nii.gz"
-        nib.save(  # type: ignore[no-untyped-call]
-            nib.Nifti1Image(arr, affine=np.eye(4)), str(p)
+        nii.save(
+            nii.Nifti1Image(arr, affine=np.eye(4)), str(p)
         )
         paths.append(str(p))
 

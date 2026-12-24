@@ -24,7 +24,6 @@ _UPSTREAM_NETWORK_FILE = _CDIFFMR_DIR / "models" / "network" / "cdiffmr" / "netw
 _UPSTREAM_PROCESS_FILE = (
     _CDIFFMR_DIR / "models" / "model" / "cdiffmr" / "diffusion_model" / "cdm_ksu_m05.py"
 )
-_UPSTREAM_MASK_DIR = _CDIFFMR_DIR / "mask" / "fastmri" / "random"
 
 
 @functools.lru_cache(maxsize=1)

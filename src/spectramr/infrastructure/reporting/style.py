@@ -70,7 +70,6 @@ METHOD_COLOURS: dict[str, str] = {
     "cs_sense": "#999999",
     # Diffusion family
     "diffusion": "#0072B2",
-    "cold_diffusion": "#56B4E9",
     "ldm": "#009E73",
     "edm": "#56B4E9",
     "rectified_flow": "#0072B2",
@@ -81,12 +80,10 @@ METHOD_COLOURS: dict[str, str] = {
     "dds": "#009E73",
     # GAN family
     "gan": "#E69F00",
-    "cycle_gan": "#D55E00",
     # Reconstruction unrolled
     "varnet": "#CC79A7",
     "modl": "#CC79A7",
     # ULF physics arms
-    "caur": "#E69F00",
     "xfield_fm": "#D55E00",
     "scas": "#CC79A7",
     "kspace_inr": "#0072B2",
@@ -119,12 +116,12 @@ METHOD_COLOURS: dict[str, str] = {
     "reconstruction": "#009E73",
     "vae": "#0072B2",
     "vqvae": "#56B4E9",
-    "ssl": "#E69F00",
+    "dino": "#E69F00",
+    "contrastive": "#009E73",
     "mae": "#D55E00",
     "masked": "#D55E00",
     "flow_matching": "#56B4E9",
     # ----- Diffusion variants -----
-    "kspace_cold_diffusion": "#56B4E9",
     "graph_cold_diffusion": "#009E73",
     "disentangled_diffusion": "#0072B2",
     "qspace_diffusion": "#56B4E9",
@@ -135,8 +132,6 @@ METHOD_COLOURS: dict[str, str] = {
     "disentangled": "#CC79A7",
     "calibrated_qmap": "#CC79A7",
     "disentangled_vae": "#0072B2",
-    "multi_task": "#999999",
-    "dual_task": "#999999",
     "multi": "#E69F00",
     "multi_contrast_contrastive": "#56B4E9",
     # ----- Physics / Bloch / ULF -----
@@ -155,22 +150,14 @@ METHOD_COLOURS: dict[str, str] = {
     "qsm_pipeline": "#009E73",
     # ----- Domain adaptation / federation / swarm -----
     "domain_adaptation": "#D55E00",
-    "adaptation": "#D55E00",
     "federated": "#009E73",
-    "swarm": "#56B4E9",
-    "swarm_learning": "#56B4E9",
     # ----- Acquisition / active learning -----
-    "active_acquisition": "#E69F00",
-    "learnable_acquisition": "#D55E00",
     "acq_hypernetwork": "#D55E00",
     # ----- TTA / TTO -----
-    "test_time_adaptation": "#CC79A7",
     "test_time_optimization": "#CC79A7",
-    "tto": "#CC79A7",
     "ttt": "#CC79A7",
     # ----- SR / mesh / volumetric -----
     "guided_sr": "#0072B2",
-    "mesh": "#999999",
     "slice_to_volume": "#56B4E9",
     "volumetric": "#56B4E9",
     # ----- Meta / motion / synth -----
@@ -185,16 +172,12 @@ METHOD_COLOURS: dict[str, str] = {
     # ----- Misc primitives -----
     "diff_siren": "#0072B2",
     "low_rank_sparse": "#D55E00",
-    "noise_to_noise": "#E69F00",
-    "hybrid": "#999999",
     "jepa": "#56B4E9",
     "virtual_fiducial": "#D55E00",
     "vf_admm": "#D55E00",
-    "privileged": "#0072B2",
     "privileged_learning": "#0072B2",
     "adversarial_robustness": "#CC79A7",
     "pnp": "#999999",
-    "pnp_red": "#999999",
     # ----- SFC / conformal geometry (audit_plan_novel 2026) -----
     "conformal_diffusion_recon": "#0072B2",
     "cortical_conformal_recon": "#56B4E9",
@@ -214,13 +197,11 @@ METHOD_COLOURS: dict[str, str] = {
     "cross_scanner_mrf_harmonisation": "#CC79A7",
     # ----- Physics equivariance / Beltrami distortion correction -----
     "physics_equivariant_ssl": "#0072B2",
-    "phys_eq_ssl": "#0072B2",
     "beltrami_epi_distortion": "#56B4E9",
     "beltrami_motion_correction": "#009E73",
     "bloch_equivariant_translation": "#E69F00",
     # ----- Information-bottleneck active acquisition -----
     "ib_active_acquisition": "#D55E00",
-    "ib_bald": "#CC79A7",
     # ----- Score-field tomography -----
     "score_field_tomography": "#999999",
     # ----- 2026-07-01 coverage pass: every STRATEGY_CLASS_PATHS key gets a
@@ -228,10 +209,8 @@ METHOD_COLOURS: dict[str, str] = {
     # while it pointed at the pre-refactor src/ path). Grouped by family. -----
     # Diffusion / score / bridge samplers
     "ambient_diffusion": "#0072B2",
-    "cross_modal_diffusion": "#56B4E9",
     "levy_diffusion": "#009E73",
     "cascaded_diffusion": "#E69F00",
-    "resetting_diffusion": "#0072B2",
     "x_diffusion": "#56B4E9",
     "tissue_diffusion_pretrain": "#009E73",
     "field_guided_diffusion": "#0072B2",
@@ -241,15 +220,14 @@ METHOD_COLOURS: dict[str, str] = {
     "ulf_dps": "#009E73",
     "doob_bridge": "#0072B2",
     "bloch_schrodinger_bridge": "#56B4E9",
-    "flow_matching_pfode": "#0072B2",
     # GAN / VAE hybrids
     "beta_vae_gan": "#E69F00",
     "progressive_gan": "#D55E00",
+    "heteroscedastic_gan": "#E69F00",
     "generative": "#E69F00",
     # SSL / self-supervised reconstruction
     "ssdu": "#E69F00",
     "robust_ssdu": "#D55E00",
-    "self_supervised_reconstruction": "#E69F00",
     "equivariant_imaging": "#56B4E9",
     "robust_ei": "#0072B2",
     "recoverability_vib": "#CC79A7",
@@ -280,6 +258,7 @@ METHOD_COLOURS: dict[str, str] = {
     "tropical_mrf": "#E69F00",
     "tropical_quantitative_maps": "#D55E00",
     "sle_compressed_sensing": "#009E73",
+    "classical_kspace_recon": "#999999",
     "scattering_besov": "#56B4E9",
     "primary_ideal": "#999999",
     "koopman_fmri": "#0072B2",
@@ -306,7 +285,6 @@ METHOD_COLOURS: dict[str, str] = {
     "spectra_tta": "#CC79A7",
     # Misc / infrastructure arms
     "universal_reconstruction": "#009E73",
-    "operator_id": "#999999",
     "operator_id_bch": "#999999",
     "lora_modulation": "#56B4E9",
     "data_efficiency_harness": "#999999",
@@ -334,6 +312,7 @@ METHOD_COLOURS: dict[str, str] = {
     "perfusion_kinetic": "#D55E00",
     "phase_contrast_flow": "#CC79A7",
     "phase_contrast_recon": "#AA4499",
+    "noncartesian_recon": "#117733",
     # ----- Acquisition-side -----
     "quality_matching": "#999999",
 }

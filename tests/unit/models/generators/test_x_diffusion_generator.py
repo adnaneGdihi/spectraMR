@@ -91,3 +91,22 @@ def test_the_arm_resolves_its_declared_horizon():
     )
     assert kwargs["num_timesteps"] == cfg.training.diffusion.timesteps == 100
     assert "timesteps" not in kwargs
+
+
+@pytest.mark.parametrize("shape", [(2, 1, 32, 32), (2, 1, 8, 16, 16)])
+def test_the_query_projection_receives_a_gradient(shape):
+    """One pooled token made each softmax a softmax over one key: a dead query projection."""
+    gen = _generator()
+    gen(torch.randn(*shape)).square().mean().backward()
+    attn = gen.cross_attention_layers[0].attn
+    query_rows = attn.in_proj_weight.grad[: attn.embed_dim]
+    assert query_rows.abs().max() > 0
+
+
+def test_conditioning_accepts_a_vector_or_a_token_sequence():
+    gen = _generator()
+    x = torch.randn(2, 1, 32, 32)
+    assert gen(x, torch.randn(2, 16)).shape == (2, 1, 8, 16, 16)
+    gen(x, torch.randn(2, 5, 16)).square().mean().backward()
+    attn = gen.cross_attention_layers[0].attn
+    assert attn.in_proj_weight.grad[: attn.embed_dim].abs().max() > 0

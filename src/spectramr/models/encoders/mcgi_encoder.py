@@ -61,7 +61,6 @@ _DEFAULTS = {name: field.default for name, field in MCGIConfig.model_fields.item
     input_domain="image",
     output_domain="image",
     supports_contrast_conditioning=False,
-    strict_kwargs=True,
 )
 class MCGIEncoder(nn.Module):
     r"""Monotone-contrast-group-invariant encoder :math:`\Phi = \Psi \circ R`.

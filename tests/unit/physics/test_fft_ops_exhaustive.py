@@ -2,11 +2,12 @@ import pytest
 import torch
 
 from spectramr.infrastructure.physics.fft_ops import (
-    FFTTransformer,
     _to_complex,
     coil_combine_rss,
     fft2c,
+    fft2c_masked,
     ifft2c,
+    ifft2c_masked,
 )
 
 
@@ -52,29 +53,20 @@ def test_fft2c_ifft2c_roundtrip():
     # Reconstruction should closely match original
     assert torch.allclose(x, reconstructed, atol=1e-5)
 
-def test_fft_transformer():
-    """Test the FFTTransformer wrapper class."""
-    transformer = FFTTransformer(device="cpu")
-
+def test_masked_transforms():
+    """The masked pair the retired FFTTransformer wrapped."""
     x = torch.randn(1, 2, 8, 8, dtype=torch.complex64)
 
-    kspace = transformer.fft2c(x)
+    kspace = fft2c(x)
     assert kspace.shape == x.shape
+    assert torch.allclose(x, ifft2c(kspace), atol=1e-5)
 
-    recon = transformer.ifft2c(kspace)
-    assert torch.allclose(x, recon, atol=1e-5)
-
-    # Test masked
     mask = torch.ones(1, 1, 8, 8)
     mask[..., 4:, :] = 0
 
-    kspace_masked = transformer.fft2c_masked(x, mask)
-    recon_masked = transformer.ifft2c_masked(kspace, mask)
-
-    assert torch.allclose(kspace_masked, kspace * mask)
+    assert torch.allclose(fft2c_masked(x, mask), kspace * mask)
     # Masking in image domain after IFFT should happen before IFFT
-    recon_direct = transformer.ifft2c(kspace * mask)
-    assert torch.allclose(recon_masked, recon_direct)
+    assert torch.allclose(ifft2c_masked(kspace, mask), ifft2c(kspace * mask))
 
 def test_coil_combine_rss():
     """Test Root-Sum-of-Squares coil combination."""

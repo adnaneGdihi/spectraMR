@@ -74,7 +74,7 @@ def test_axis_minus_two_removes_rows(h: int, w: int) -> None:
 def test_the_stored_line_axis_is_the_one_the_mask_realises(family: str, axis: int) -> None:
     """``line_axis`` (read by the decay envelope) and the realised mask (read by the
     gate) are two readers of one fact; a family that stores an axis it ignores fails."""
-    from spectramr.models.diffusion.reveal_attribution import resolve_line_axis
+    from spectramr.models.diffusion.reveal_lines import resolve_line_axis
 
     process = _process(axis, acceleration_type=family, enforce_nested=False)
     assert resolve_line_axis(process.mask_at(3, (48, 80))) == process.line_axis

@@ -15,20 +15,25 @@ https://github.com/ayanglab/CDiffMR (submodule under
 Training and validation both run the authors' ``GaussianDiffusion``
 (``cdm_ksu_m05.py``) through :class:`~spectramr_baselines.strategy.UpstreamProcessStrategy`:
 its log-sampling-rate mask ladder, its uniform timestep draw and its ``x0_step_down``
-reverse routine. What this adapter adds is only what the upstream's data pipeline did
-around that object -- the peak-magnitude normalisation of ``preprocess_normalisation``
-and the retrospective acquisition mask its test set applies -- so the network sees the
-inputs it was designed for and the output is returned in the target's units.
+reverse routine. What this adapter adds is the peak-magnitude normalisation of
+``preprocess_normalisation``, so the network sees the inputs it was designed for and the
+output is returned in the target's units.
 
-The vendored upstream is a script-style codebase (no ``__init__.py``),
-so the UNet is loaded via :mod:`importlib.util` rather than a plain
-``import`` — this avoids polluting ``sys.path`` with the upstream's
-top-level modules (``models``, ``utils``).
+Validation runs on the authors' OWN Cartesian mask ladder (``VALIDATION_MASK_SOURCE =
+own_ladder``): at cohort level R the measurement mask is the ladder's rung
+:func:`start_rung` ``(R, T)``, the sampler starts there seeded from that measurement, and
+the authors' ``is_dc`` data consistency is on. Their sampler re-degrades its seed with its
+own rung mask and never refills a line that mask keeps, so a mask from any other table
+(the cohort's) would leave its kept-but-unmeasured lines empty; on its own rung the
+re-degradation is the identity. The training step never calls the DC branch (it is
+commented out upstream), so training is unchanged by it.
 """
 
 from __future__ import annotations
 
 import copy
+import math
+from collections.abc import Sequence
 from typing import Any
 
 import torch
@@ -38,10 +43,10 @@ from spectramr.models.baselines._base import (
     CoilHandling,
     FFTNorm,
     UpstreamLossFamily,
+    ValidationMaskSource,
 )
 from spectramr.models.registry import register_model
 from spectramr_baselines._cdiffmr_upstream import (
-    _UPSTREAM_MASK_DIR,
     _default_opt,
     _load_upstream_model_class,
     _load_upstream_process_class,
@@ -49,12 +54,28 @@ from spectramr_baselines._cdiffmr_upstream import (
 )
 from spectramr_baselines._normalization import (
     peak_magnitude,
-    phase_encode_mask,
     require_image_size,
     zero_filled,
 )
 
 _RESOLUTION_KEY = "model.model_kwargs.resolution"
+
+
+#: The ladder's last rung samples ``10**-2`` of the lines: ``logspace(-2, 0, T + 1)``.
+_LADDER_MAX_ACCELERATION = 100.0
+
+
+def start_rung(acceleration: float, num_steps: int) -> int:
+    """The ``LogSamplingRate`` rung whose sampling rate is ``1 / acceleration``, rounded up.
+
+    Rung ``t`` samples ``100 ** (-t / T)`` of the lines, so ``t' = ceil(T ln R / ln 100)``
+    clamped to ``[1, T]``: the first rung at least as sparse as the measurement. The
+    authors' code takes the starting rung from the option file and ships none.
+    """
+    if acceleration < 1:
+        raise ValueError(f"An acceleration below 1 samples more than the plane: {acceleration}.")
+    rung = math.ceil(num_steps * math.log(acceleration) / math.log(_LADDER_MAX_ACCELERATION))
+    return min(num_steps, max(1, rung))
 
 
 def _complex_to_real(x: torch.Tensor) -> torch.Tensor:
@@ -86,6 +107,7 @@ class CDiffMRBaseline(BaselineAdapter):
     # `gamma: null` -- so `total_loss` (model_cdiffmr_ksu_m04.py:127) reduces to a
     # single unweighted L1 between the reconstruction and the clean image.
     UPSTREAM_LOSS_FAMILY = UpstreamLossFamily.L1
+    VALIDATION_MASK_SOURCE = ValidationMaskSource.OWN_LADDER
 
     def __init__(
         self,
@@ -95,34 +117,17 @@ class CDiffMRBaseline(BaselineAdapter):
         resolution: int = 256,
         num_steps: int = 100,
         opt_overrides: dict[str, Any] | None = None,
-        acquisition_mask: str = "random_af4_cf0.08",
-        sampling_step: int | None = None,
         **kwargs: object,
     ) -> None:
-        """Build the upstream UNet.
-
-        Args:
-            acquisition_mask: Stem of an upstream mask file under
-                ``mask/fastmri/random/``; ``_pe<resolution>.npy`` is appended. The
-                default is the option file's ``fMRI_Ran_AF4_CF0.08``.
-            sampling_step: The reverse process's starting rung, upstream's
-                ``diffusion.samplng_step`` (sic). ``None`` starts at ``num_steps``, which
-                is what the shipped option file does by omitting the key.
-        """
+        """Build the upstream UNet."""
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
         self.resolution = resolution
         self.num_steps = num_steps
-        if sampling_step is not None and not 1 <= sampling_step <= num_steps:
-            raise ValueError(
-                f"sampling_step={sampling_step} must lie in [1, num_steps={num_steps}], "
-                "or be null to start from num_steps as the upstream option file does."
-            )
-        self.sampling_step = sampling_step
-        self.acquisition_mask = acquisition_mask
-        self._mask_path = _UPSTREAM_MASK_DIR / f"{acquisition_mask}_pe{resolution}.npy"
         self._record_unconsumed(kwargs)
+        #: Per validation level: ``(start rung, grid lines, kept lines)``, for :meth:`provenance`.
+        self.validation_rungs: dict[float, tuple[int, int, int]] = {}
 
         # The upstream ``Model`` UNet expects an ``opt`` dict with a small
         # set of keys. We coerce our typed kwargs into that shape and let
@@ -196,6 +201,8 @@ class CDiffMRBaseline(BaselineAdapter):
             opt["diffusion"]["time_step"] = self.num_steps
             opt["diffusion"]["degradation"]["pe"] = self.resolution
             opt["diffusion"]["degradation"]["fe"] = self.resolution
+            # Re-imposes the measured lines on x0 at every reverse step; training never reads it.
+            opt["denoise_fn"]["condition"]["is_dc"] = True
             process = process_cls(opt, self.upstream, is_train=True)
             # `process` wraps `self.upstream` as `denoise_fn`, so a plain
             # attribute assignment would register it as an `nn.Module` child and
@@ -239,8 +246,8 @@ class CDiffMRBaseline(BaselineAdapter):
     def sample(
         self,
         x_start: torch.Tensor,
-        x_obs: torch.Tensor | None = None,
-        mask: torch.Tensor | None = None,
+        x_obs: torch.Tensor,
+        mask: torch.Tensor,
         *,
         batch_size: int = 1,
         timesteps: int | None = None,
@@ -248,12 +255,12 @@ class CDiffMRBaseline(BaselineAdapter):
         """Full CDiffMR reverse-diffusion sampling loop.
 
         Delegates to ``GaussianDiffusion.sample`` -- the object ``_process()``
-        already builds for :meth:`training_loss` -- rather than the ``CDM_KSU``
-        trainer wrapper (``models/model/cdiffmr/cdm_ksu_m05.py``): the published
-        option file sets ``is_dc: false``, so ``sample()`` never touches
-        ``x_obs``/``mask``, and the ``CharbonnierLoss``/``SSIMLoss``/wandb machinery
-        the wrapper adds belongs to training a checkpoint, not to running the
-        (untrained) reverse loop.
+        already builds for :meth:`training_loss`, with ``is_dc`` on -- rather than the
+        ``CDM_KSU`` trainer wrapper (``models/model/cdiffmr/cdm_ksu_m05.py``), whose
+        ``CharbonnierLoss``/``SSIMLoss``/wandb machinery belongs to training a
+        checkpoint. ``x_obs`` is the zero-filled measurement image and ``mask`` its
+        ``[1, 1, H, W]`` centred k-space mask; upstream's ``condition_dc`` transforms
+        every axis, so one slice per call.
 
         Raises:
             RuntimeError: upstream hard-codes ``.cuda()`` on its per-step timestep
@@ -267,6 +274,17 @@ class CDiffMRBaseline(BaselineAdapter):
                 f"(cdm_ksu_m05.py), so it cannot run on {x_start.device}. Run this arm "
                 "on an accelerator (non-negotiable 9b)."
             )
+        return self._reverse(x_start, x_obs, mask, batch_size, timesteps)
+
+    def _reverse(
+        self,
+        x_start: torch.Tensor,
+        x_obs: torch.Tensor,
+        mask: torch.Tensor,
+        batch_size: int,
+        timesteps: int | None,
+    ) -> torch.Tensor:
+        """``GaussianDiffusion.sample`` behind :meth:`sample`'s accelerator guard."""
         x_real = _complex_to_real(x_start)
         require_image_size(x_real, self.resolution, type(self).__name__, _RESOLUTION_KEY)
         t = self.num_steps if timesteps is None else timesteps
@@ -277,59 +295,74 @@ class CDiffMRBaseline(BaselineAdapter):
             return _real_to_complex(x_recon, self.out_channels)
         return x_recon
 
-    def acquisition_mask_tensor(self, device: torch.device) -> torch.Tensor:
-        """The upstream's own acquisition mask, tiled to ``[1, 1, H, W]``.
-
-        Resolved here rather than in ``__init__`` for the reason :meth:`_process` is
-        lazy: a network-only arm never needs a mask, and the upstream ships none below
-        pe48.
-        """
-        import numpy as np
-
-        if not self._mask_path.exists():
-            available = sorted(
-                p.stem for p in _UPSTREAM_MASK_DIR.glob(f"*_pe{self.resolution}.npy")
-            )
-            raise FileNotFoundError(
-                f"CDiffMR acquisition mask {self._mask_path.name} not found in "
-                f"{_UPSTREAM_MASK_DIR}. Available at pe{self.resolution}: {available}."
-            )
-        mask_1d = torch.from_numpy(np.load(self._mask_path)).to(device=device)
-        return phase_encode_mask(mask_1d, self.resolution)
-
     def provenance(self) -> dict[str, str]:
-        """The base record plus the two sampling knobs this adapter reads."""
+        """The base record plus the sampling knobs validation runs with."""
         record = super().provenance()
-        record["acquisition_mask"] = self._mask_path.name
-        record["sampling_step"] = str(self.sampling_step or self.num_steps)
+        record["is_dc"] = "true"
+        record["validation_mask"] = "own LogSamplingRate ladder, rung ceil(T ln R / ln 100)"
+        record["validation_rungs"] = ", ".join(
+            f"R={level:g}: t={t}, realised R={grid}/{kept}={grid / kept:.3g}"
+            for level, (t, grid, kept) in sorted(self.validation_rungs.items())
+        )
         return record
+
+    def validation_mask(
+        self, level: float, shape: tuple[int, ...], device: torch.device
+    ) -> torch.Tensor:
+        """The ladder's own rung mask at :func:`start_rung` ``(level, T)``, ``[1, 1, H, W]``.
+
+        Read from the mask table ``GaussianDiffusion`` built (``ksu_masks``), not regenerated.
+        """
+        require_image_size(
+            torch.empty(shape[-2:]), self.resolution, type(self).__name__, _RESOLUTION_KEY
+        )
+        rung = start_rung(float(level), self.num_steps)
+        table = self._process().ksu_masks[rung]
+        return table.reshape(1, 1, *table.shape[-2:]).to(device=device, dtype=torch.float32)
 
     def validation_sample(
         self,
         input_batch: torch.Tensor,
         target_batch: torch.Tensor,
         batch: dict[str, torch.Tensor] | None = None,
+        *,
+        mask: torch.Tensor,
+        acceleration: float,
+        slice_keys: Sequence[str] | None = None,
     ) -> torch.Tensor:
-        """Reconstruct the input as the upstream test script does, in the input's units.
+        """Reconstruct ``fft2c(input) * mask`` as the upstream test script does, in input units.
 
-        ``main_test_cdfiimr_ksu_FastMRI_complex.py`` normalises the fully sampled image
-        by its peak magnitude, zero-fills it through the acquisition mask and calls
-        ``sample(x_start=x_obs, x_obs=x_obs, mask=mask, t=samplng_step)``. The same
-        three steps run here on ``input_batch``; ``target_batch`` is only scored, so no
-        ground truth reaches the reverse process.
+        ``main_test_cdfiimr_ksu_FastMRI_complex.py`` normalises the image by its peak
+        magnitude, zero-fills it through the acquisition mask and calls
+        ``sample(x_start=x_obs, x_obs=x_obs, mask=mask, t=samplng_step)``. The same runs
+        here per slice with ``t = start_rung(acceleration, T)``; ``mask`` must be that
+        rung's own mask (:meth:`validation_mask`). ``target_batch`` is only scored.
+
+        Raises:
+            ValueError: ``mask`` is not the ladder's mask at that rung.
         """
-        del target_batch, batch
+        # The sampler is deterministic, so no slice key seeds anything here.
+        del target_batch, batch, slice_keys
+        t = start_rung(float(acceleration), self.num_steps)
+        own = self.validation_mask(acceleration, tuple(input_batch.shape), input_batch.device)
+        masks = mask.to(input_batch.device).expand(input_batch.shape[0], 1, -1, -1).float()
+        if not torch.equal(masks, own.expand_as(masks)):
+            raise ValueError(
+                f"CDiffMR level R={acceleration} must be measured with its own ladder's rung "
+                f"t={t} mask; its sampler leaves any other mask's lines unfilled."
+            )
         scale = peak_magnitude(input_batch)
-        mask = self.acquisition_mask_tensor(input_batch.device)
-        x_obs = zero_filled(input_batch / scale, mask)
-        recon = self.sample(
-            x_obs,
-            x_obs=x_obs,
-            mask=mask.expand(x_obs.shape[0], 1, -1, -1),
-            batch_size=x_obs.shape[0],
-            timesteps=self.sampling_step,
-        )
-        return recon * scale
+        x = input_batch / scale
+        slices = []
+        # One slice per reverse loop: a whole validation volume (18 slices on M4Raw)
+        # asked the upstream UNet for a 10 GiB activation and ran out of memory.
+        for i in range(x.shape[0]):
+            m = masks[i : i + 1]
+            x_obs = zero_filled(x[i : i + 1], m)
+            slices.append(self.sample(x_obs, x_obs=x_obs, mask=m, batch_size=1, timesteps=t))
+        grid = int(own.shape[-1])
+        self.validation_rungs[float(acceleration)] = (t, grid, int(own[0, 0, 0].sum()))
+        return torch.cat(slices, dim=0) * scale
 
 
 __all__ = ["CDiffMRBaseline"]

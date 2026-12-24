@@ -47,7 +47,7 @@ class McCannGeodesicICNN(nn.Module):
         in_channels: int = 1,
         out_channels: int = 1,
         hidden_channels: int = 32,
-        n_layers: int = 3,
+        num_layers: int = 3,
         map_scale_init: float = 0.1,
         enforce_convexity: bool = True,
     ) -> None:
@@ -59,7 +59,7 @@ class McCannGeodesicICNN(nn.Module):
         self.icnn = InputConvexNeuralNetwork(
             in_channels=1,
             hidden_channels=hidden_channels,
-            n_layers=n_layers,
+            n_layers=num_layers,
             field_dim=0,  # GLOBAL potential — one geodesic for all field pairs
             map_scale_init=map_scale_init,
             enforce_convexity=enforce_convexity,

@@ -114,3 +114,21 @@ class TestFieldMapFourArgs:
             "TE": torch.tensor([0.005]),
         }
         assert s.run_pipeline(batch) == {}
+
+
+def test_missing_qsm_inputs_raise_instead_of_skipping(monkeypatch) -> None:
+    import pytest
+
+    from spectramr.infrastructure.training.strategies.reconstruction import (
+        ReconstructionTrainingStrategy,
+    )
+
+    monkeypatch.setattr(
+        ReconstructionTrainingStrategy,
+        "_compute_losses_impl",
+        lambda self, **kw: {"loss_total": torch.zeros(())},
+    )
+    s = object.__new__(QSMPipelineStrategy)
+    img = torch.zeros(1, 1, 4, 4)
+    with pytest.raises(ValueError, match="phase_echoes"):
+        s._compute_losses_impl(img, img, 0, batch={"input": img})

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 from types import SimpleNamespace
 
 import pytest
@@ -42,80 +41,91 @@ def _registry(monkeypatch):
     monkeypatch.setattr(reg.MetricsRegistry, "is_registered", staticmethod(_registered))
 
 
+def _chosen(host, names: list[str]) -> list[str]:
+    """The registry names the one owner, ``validation_metric_set``, scores for ``host``."""
+    from spectramr.infrastructure.training.strategies.mixins.validation_metric_set import (
+        validation_metric_set,
+    )
+
+    config = SimpleNamespace(validation=SimpleNamespace(scoring=SimpleNamespace(compute=names)))
+    return list(validation_metric_set(config, type(host)).registry)
+
+
 def test_emitted_names_are_accepted_and_removed_from_the_computer_list() -> None:
     host = _host(frozenset({"val_field_mse", "val_field_bias"}))
-    assert host._registry_backed_validation_metrics(["psnr", "field_mse", "field_bias"]) == ["psnr"]
+    assert _chosen(host, ["psnr", "field_mse", "field_bias"]) == ["psnr"]
 
 
 def test_declaring_strategy_raises_on_an_ownerless_name() -> None:
     """The planted violation: a typo that used to become a missing column."""
     host = _host(frozenset({"val_field_mse"}))
-    with pytest.raises(ValueError, match="neither registered nor emitted"):
-        host._registry_backed_validation_metrics(["psnr", "field_typo"])
+    with pytest.raises(ValueError, match="never be computed"):
+        _chosen(host, ["psnr", "field_typo"])
 
 
-def test_silent_strategy_logs_a_census_line_and_keeps_the_registry_part(caplog) -> None:
+def test_silent_strategy_raises_on_an_ownerless_name_too() -> None:
+    """An undeclared emitted set no longer turns a missing column into an INFO line."""
     host = _host(frozenset())
-    with caplog.at_level(logging.INFO):
-        kept = host._registry_backed_validation_metrics(["psnr", "crlb_objective"])
-    assert kept == ["psnr"]
-    assert any("declares no emitted_metrics" in r.getMessage() for r in caplog.records)
+    with pytest.raises(ValueError, match="crlb_objective"):
+        _chosen(host, ["psnr", "crlb_objective"])
+
+
+def test_a_metric_named_twice_raises() -> None:
+    host = _host(frozenset())
+    with pytest.raises(ValueError, match="twice"):
+        _chosen(host, ["psnr", "ssim", "psnr"])
 
 
 def test_val_loss_is_owned_by_a_validation_step_that_writes_it() -> None:
     host = _overriding_host(frozenset({"val_field_mse"}))
-    assert host._registry_backed_validation_metrics(["val_loss", "ssim"]) == ["ssim"]
+    assert _chosen(host, ["val_loss", "ssim"]) == ["ssim"]
 
 
-def test_val_loss_is_unowned_on_the_metrics_mixin_path() -> None:
-    """PLANTED (#2838): ``MetricsMixin.validation_step`` returns only registry keys.
-
-    ``val_loss`` was exempt here too, so a declaring MRF-style strategy accepted
-    a selector column that never arrives.
-    """
+def test_val_loss_is_owned_on_the_metrics_mixin_path() -> None:
+    """``MetricsMixin.validation_step`` writes ``val_loss`` through ``validation_objective``."""
     host = _host(frozenset({"val_field_mse"}))
-    with pytest.raises(ValueError, match=r"\['val_loss'\]"):
-        host._registry_backed_validation_metrics(["val_loss", "ssim"])
+    assert _chosen(host, ["val_loss", "ssim"]) == ["ssim"]
 
 
-def test_universal_keys_follow_the_resolved_validation_step() -> None:
+def test_universal_keys_are_the_same_on_both_default_paths() -> None:
     from spectramr.core.metrics.validation_names import UNIVERSAL_VALIDATION_KEYS
     from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
         universal_validation_keys,
+    )
+    from spectramr.infrastructure.training.strategies.mixins.model_validation import (
+        ModelValidationMixin,
+    )
+    from spectramr.infrastructure.training.strategies.mrf_acquisition_strategies import (
+        ConformalMRFDictlessReconStrategy,
     )
     from spectramr.infrastructure.training.strategies.reconstruction import (
         ReconstructionTrainingStrategy,
     )
 
-    assert universal_validation_keys(type(_host(frozenset()))) == frozenset()
-    assert universal_validation_keys(type(_overriding_host(frozenset()))) == (
-        UNIVERSAL_VALIDATION_KEYS
-    )
-    assert universal_validation_keys(ReconstructionTrainingStrategy) == UNIVERSAL_VALIDATION_KEYS
-
-
-def test_the_mrf_strategy_named_in_2838_earns_no_val_loss() -> None:
-    from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
-        universal_validation_keys,
-    )
-    from spectramr.infrastructure.training.strategies.mrf_acquisition_strategies import (
+    for cls in (
+        type(_host(frozenset())),
+        type(_overriding_host(frozenset())),
+        ReconstructionTrainingStrategy,
         ConformalMRFDictlessReconStrategy,
-    )
-
-    assert universal_validation_keys(ConformalMRFDictlessReconStrategy) == frozenset()
+    ):
+        assert universal_validation_keys(cls) == UNIVERSAL_VALIDATION_KEYS
+    assert "val_loss" in UNIVERSAL_VALIDATION_KEYS and ModelValidationMixin
 
 
 def test_the_rule_is_read_from_the_one_owner_not_a_local_copy() -> None:
-    """#2819: the mixin consumes the core predicate the audit also reads.
+    """#2819: the runtime consumes the core rule the audit also reads, through one owner.
 
     The audit once kept its own registry-only copy of this rule and rejected
     ``val_loss``, which every run writes; a local copy here would start the same drift.
     """
     import inspect
 
-    src = inspect.getsource(MetricsMixin._registry_backed_validation_metrics)
-    assert "partition_validation_compute(" in src
-    assert "frozenset({\"loss\", \"val_loss\"})" not in src
+    from spectramr.infrastructure.training.strategies.mixins import validation_metric_set as vms
+
+    assert "selected_validation_metrics(" in inspect.getsource(vms.validation_metric_set)
+    runtime = inspect.getsource(MetricsMixin._get_validation_metrics_computer)
+    assert "validation_metric_set(" in runtime and "partition_validation_compute" not in runtime
+    assert not hasattr(MetricsMixin, "_registry_backed_validation_metrics")
 
 
 # ---------------------------------------------------------------------------
@@ -156,20 +166,41 @@ def test_undeclared_compute_list_inherits_training_metrics() -> None:
     assert host._get_validation_metrics_computer(host.config).get_metric_names() == ["ssim"]
 
 
-def test_undeclared_compute_list_without_a_metrics_block_keeps_psnr_ssim_mse() -> None:
-    """The factory default, reached only by a config with no ``metrics`` block."""
+def test_a_config_without_a_metrics_block_raises_rather_than_defaulting() -> None:
+    """It used to get a third default ([psnr, ssim, mse]); the schema now forbids it."""
     host = _validating_host(frozenset(), None)
-    names = host._get_validation_metrics_computer(host.config).get_metric_names()
-    assert set(names) == {"psnr", "ssim", "mse"}
+    # A config with no metrics attribute fails on the typed read; one with metrics=None
+    # fails in the resolver. Either way nothing defaults.
+    with pytest.raises((TypeError, AttributeError), match=r"[Mm]etrics"):
+        host._get_validation_metrics_computer(host.config)
 
 
-def test_validation_step_skips_the_forward_when_no_registry_metric_is_requested() -> None:
-    """The strategy's output need not be an image; nothing may score it unasked."""
+def test_validation_step_skips_the_forward_when_no_registry_metric_is_requested(monkeypatch) -> None:
+    """The strategy's output need not be an image; nothing scores it unasked, val_loss is still written."""
+    from spectramr.infrastructure.training.strategies.mixins import metrics_mixin
 
-    class _Forbidden:
+    class _Gen:
         def eval(self):
+            pass
+
+        def train(self):
+            pass
+
+        def __call__(self, *a, **k):
             raise AssertionError("generator ran for a computer with no metrics")
 
+    seen = {}
+
+    def _objective(strategy, inp, tgt, prediction, ctx, batch_data, **kw):
+        seen["prediction"] = prediction
+        return torch.tensor(0.25)
+
+    monkeypatch.setattr(metrics_mixin, "validation_objective", _objective)
     host = _validating_host(frozenset({"crlb_objective"}), ["crlb_objective"])
-    host.env = SimpleNamespace(generator=_Forbidden())
-    assert host.validation_step(torch.rand(2, 6, 2), torch.rand(2, 5)) == {}
+    host.env = SimpleNamespace(generator=_Gen())
+    host.config.model = SimpleNamespace(model_domain="image", input_type="image")
+    host.config.adapters = None
+    host.adapter_chains = {}
+    out = host.validation_step(torch.rand(2, 6, 2), torch.rand(2, 5))
+    assert set(out) == {"val_loss"} and float(out["val_loss"]) == 0.25
+    assert seen["prediction"] is None

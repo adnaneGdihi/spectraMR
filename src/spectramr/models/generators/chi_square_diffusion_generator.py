@@ -5,10 +5,18 @@ Chi-Square diffusion generator implementing the IGenerator interface.
 Uses Chi-Square noise instead of Gaussian noise for the diffusion process.
 """
 
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any, ClassVar
+
 import torch
 from torch import nn
 
+from spectramr.config.schemas.child_node import ChildNode
+from spectramr.models.child_slots import ChildSlot
 from spectramr.models.diffusion.chi_square_diffusion import ChiSquareDiffusion
+from spectramr.models.factories.child_builder import build_child
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
 
@@ -20,9 +28,15 @@ class ChiSquareDiffusionGenerator(nn.Module, IGenerator):
     generation.
     """
 
+    child_slots: ClassVar[Mapping[str, ChildSlot]] = {
+        "denoising_model": ChildSlot(
+            defaulted=frozenset({"in_channels", "out_channels"}), swept=False
+        ),
+    }
+
     def __init__(
         self,
-        denoising_model: nn.Module | None = None,
+        denoising_model: ChildNode | Mapping[str, Any] | None = None,
         in_channels: int = 3,
         hidden_channels: int = 64,
         image_size: tuple[int, int] = (64, 64),
@@ -34,11 +48,15 @@ class ChiSquareDiffusionGenerator(nn.Module, IGenerator):
         max_dof: int = 50,
         dof_schedule: str = "cosine",
         gaussian_approximation_threshold: int = 30,
+        out_channels: int = 3,
     ):
         """Initialize Chi-Square Diffusion Generator.
 
         Args:
-            denoising_model: The neural network model that predicts noise
+            denoising_model: ``{type, params}`` of the model that predicts noise, its channels
+                defaulting to ``in_channels`` / ``out_channels``; ``None`` builds a small default
+            in_channels: Channels of the data and of the sampled noise
+            out_channels: Channels of the target; the denoiser's default output width
             timesteps: Number of diffusion timesteps
             beta_schedule: Schedule for beta values ("linear" or "cosine")
             device: Device to run on ("cuda" or "cpu")
@@ -60,12 +78,15 @@ class ChiSquareDiffusionGenerator(nn.Module, IGenerator):
         self.num_inference_steps = num_inference_steps
 
         if denoising_model is None:
-            denoising_model = self._build_default_denoiser(
-                in_channels,
-                hidden_channels,
+            self.denoising_model = self._build_default_denoiser(in_channels, hidden_channels)
+        else:
+            self.denoising_model = build_child(
+                ChiSquareDiffusionGenerator,
+                "denoising_model",
+                denoising_model,
+                defaults={"in_channels": in_channels, "out_channels": out_channels},
             )
 
-        self.denoising_model = denoising_model
         self.diffusion = ChiSquareDiffusion(
             timesteps=timesteps,
             beta_schedule=beta_schedule,
@@ -245,25 +266,11 @@ class ChiSquareDiffusionGenerator(nn.Module, IGenerator):
         in_channels: int,
         hidden_channels: int,
     ) -> nn.Module:
-        """_build_default_denoiser.
-
-        Args:
-            in_channels (int): Description.
-            hidden_channels (int): Description.
-        Returns:
-            nn.Module: Description.
-        """
 
         class _DefaultDenoiser(nn.Module):
             """_DefaultDenoiser class."""
 
             def __init__(self, in_ch: int, hid_ch: int) -> None:
-                """__init__.
-
-                Args:
-                    in_ch (int): Description.
-                    hid_ch (int): Description.
-                """
                 super().__init__()
                 self.net = nn.Sequential(
                     nn.Conv2d(in_ch, hid_ch, kernel_size=3, padding=1),
@@ -279,41 +286,11 @@ class ChiSquareDiffusionGenerator(nn.Module, IGenerator):
                 t: torch.Tensor | None = None,
                 cond: torch.Tensor | None = None,
             ) -> torch.Tensor:
-                """forward.
-
-                        Args:
-                            x (torch.Tensor): Description.
-                            t (Optional[torch.Tensor]): Description.
-                            cond (Optional[torch.Tensor]): Description.
-                        Returns:
-                            torch.Tensor: Description.
-
-                forward method for _DefaultDenoiser.
-
-                Executes PyTorch tensor operations.
-
-                Args:
-                    x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-                    t (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-                    cond (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-                Returns:
-                    torch.Tensor: Output tensor.
-
-                Hardware/Device Context:
-                    Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
                 return self.net(x)
 
         return _DefaultDenoiser(in_channels, hidden_channels)
 
     def _compute_step_indices(self, steps: int) -> list[int]:
-        """_compute_step_indices.
-
-        Args:
-            steps (int): Description.
-        Returns:
-            list[int]: Description.
-        """
         total = self.diffusion.timesteps
         if steps >= total:
             return list(range(total - 1, -1, -1))

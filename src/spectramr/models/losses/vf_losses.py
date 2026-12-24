@@ -21,6 +21,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from spectramr.models.losses.missing_input import refuse_missing_in_training, zero_or_raise
 from spectramr.models.losses.registry import register_loss
 
 logger = logging.getLogger(__name__)
@@ -31,7 +32,19 @@ logger = logging.getLogger(__name__)
 # ======================================================================
 
 
-@register_loss("zero_shot_denoising", aliases=["vf_denoising", "zs_denoising"])
+def declared_vf_weight(recon: Any, term: str) -> float:
+    """``lambda_<term>``, or 0.0 when the arm wrote ``enable_<term>_loss: false``.
+
+    The disabling rule is the loss-weight table's (``weights.term_disabled_by_flag``): an
+    unwritten flag leaves the weight in force.
+    """
+    from spectramr.models.losses.weights import term_disabled_by_flag
+
+    lam = f"lambda_{term}"
+    return 0.0 if term_disabled_by_flag(recon, lam) else float(getattr(recon, lam))
+
+
+@register_loss("zero_shot_denoising")
 class ZeroShotDenoisingLoss(nn.Module):
     r"""Zero-shot self-supervised denoising loss from marker prior.
 
@@ -51,7 +64,7 @@ class ZeroShotDenoisingLoss(nn.Module):
         lambda_marker: Weight for marker reconstruction term.
     """
 
-    def __init__(self, lambda_marker: float = 1.0, **kwargs: Any) -> None:
+    def __init__(self, lambda_marker: float = 1.0) -> None:
         super().__init__()
         self.lambda_marker = lambda_marker
 
@@ -72,23 +85,7 @@ class ZeroShotDenoisingLoss(nn.Module):
             marker_prior: Ideal marker image ``[1, 1, H, W]``.
 
         Returns:
-            Scalar loss.
-
-        forward method for ZeroShotDenoisingLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            prediction (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            marker_mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            marker_prior (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Scalar loss."""
         # Global reconstruction loss
         loss_recon = F.l1_loss(prediction, target)
 
@@ -107,10 +104,7 @@ class ZeroShotDenoisingLoss(nn.Module):
 # ======================================================================
 
 
-@register_loss(
-    "marker_masked_discriminator",
-    aliases=["vf_masked_disc", "marker_disc"],
-)
+@register_loss("marker_masked_discriminator")
 class MarkerMaskedDiscriminatorLoss(nn.Module):
     r"""GAN discriminator loss restricted to the marker region.
 
@@ -128,7 +122,7 @@ class MarkerMaskedDiscriminatorLoss(nn.Module):
         loss_type: 'bce' (vanilla) or 'hinge'.
     """
 
-    def __init__(self, loss_type: str = "hinge", **kwargs: Any) -> None:
+    def __init__(self, loss_type: str = "hinge") -> None:
         super().__init__()
         if loss_type not in ("bce", "hinge"):
             raise ValueError(f"Unsupported loss_type: {loss_type}")
@@ -151,24 +145,14 @@ class MarkerMaskedDiscriminatorLoss(nn.Module):
             marker_mask: Binary mask ``[1, 1, H, W]``.
 
         Returns:
-            Scalar adversarial loss.
-
-        forward method for MarkerMaskedDiscriminatorLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            prediction (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            discriminator (nn.Module | None): Expected input tensor.
-            marker_mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Scalar adversarial loss."""
         if discriminator is None or marker_mask is None:
+            # Without either the adversarial term is gone and only a plain L1 is left.
+            refuse_missing_in_training(
+                self,
+                missing="discriminator or marker_mask was not passed",
+                opt_out="allow_missing_marker",
+            )
             return F.l1_loss(prediction, target)
 
         fake_masked = prediction * marker_mask
@@ -196,10 +180,7 @@ class MarkerMaskedDiscriminatorLoss(nn.Module):
 # ======================================================================
 
 
-@register_loss(
-    "marker_conditioned_vae",
-    aliases=["vf_vae", "marker_vae"],
-)
+@register_loss("marker_conditioned_vae")
 class MarkerConditionedVAELoss(nn.Module):
     r"""VAE loss with marker-forced disentanglement.
 
@@ -223,7 +204,6 @@ class MarkerConditionedVAELoss(nn.Module):
         self,
         beta: float = 1.0,
         lambda_marker: float = 5.0,
-        **kwargs: Any,
     ) -> None:
         super().__init__()
         self.beta = beta
@@ -250,25 +230,7 @@ class MarkerConditionedVAELoss(nn.Module):
             marker_prior: Ideal marker ``[1, 1, H, W]``.
 
         Returns:
-            Scalar composite loss.
-
-        forward method for MarkerConditionedVAELoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            prediction (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            mu (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            logvar (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            marker_mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            marker_prior (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Scalar composite loss."""
         # Reconstruction loss
         loss_recon = F.l1_loss(prediction, target)
 
@@ -290,7 +252,7 @@ class MarkerConditionedVAELoss(nn.Module):
 # ======================================================================
 
 
-@register_loss("marker_prior", aliases=["vf_prior", "pinn_marker"])
+@register_loss("marker_prior")
 class MarkerPriorLoss(nn.Module):
     r"""PINN-style hard boundary constraint loss from marker prior.
 
@@ -306,7 +268,7 @@ class MarkerPriorLoss(nn.Module):
         lambda_prior: Weight for prior constraint.
     """
 
-    def __init__(self, lambda_prior: float = 10.0, **kwargs: Any) -> None:
+    def __init__(self, lambda_prior: float = 10.0) -> None:
         super().__init__()
         self.lambda_prior = lambda_prior
 
@@ -327,25 +289,14 @@ class MarkerPriorLoss(nn.Module):
             marker_prior: Known marker image ``[1, 1, H, W]``.
 
         Returns:
-            Scalar loss.
-
-        forward method for MarkerPriorLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            prediction (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            marker_mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            marker_prior (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Scalar loss."""
         if marker_mask is None or marker_prior is None:
-            return torch.tensor(0.0, device=prediction.device)
+            return zero_or_raise(
+                self,
+                prediction,
+                missing="marker_mask or marker_prior was not passed",
+                opt_out="allow_missing_marker",
+            )
 
         diff = prediction * marker_mask - marker_prior * marker_mask
         # Use abs()**2 for complex-safe squared magnitude (|z|² not z²)
@@ -357,10 +308,7 @@ class MarkerPriorLoss(nn.Module):
 # ======================================================================
 
 
-@register_loss(
-    "diffusion_variance_calibration",
-    aliases=["vf_diffusion_cal", "marker_noise_cal"],
-)
+@register_loss("diffusion_variance_calibration")
 class DiffusionVarianceCalibrationLoss(nn.Module):
     r"""Calibrate diffusion noise schedule using marker noise floor.
 
@@ -379,7 +327,7 @@ class DiffusionVarianceCalibrationLoss(nn.Module):
         lambda_cal: Calibration loss weight.
     """
 
-    def __init__(self, lambda_cal: float = 1.0, **kwargs: Any) -> None:
+    def __init__(self, lambda_cal: float = 1.0) -> None:
         super().__init__()
         self.lambda_cal = lambda_cal
 
@@ -400,27 +348,17 @@ class DiffusionVarianceCalibrationLoss(nn.Module):
             marker_mask: Binary mask for uniform marker region ``[1, 1, H, W]``.
 
         Returns:
-            Scalar calibration loss.
-
-        forward method for DiffusionVarianceCalibrationLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            prediction (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            estimated_noise_var (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            marker_mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Scalar calibration loss."""
         # Standard reconstruction loss (complex-safe via abs)
         loss_recon = F.l1_loss(torch.abs(prediction), torch.abs(target))
 
         if estimated_noise_var is None or marker_mask is None:
+            # Without either the calibration term is gone and only the L1 is left.
+            refuse_missing_in_training(
+                self,
+                missing="estimated_noise_var or marker_mask was not passed",
+                opt_out="allow_missing_marker",
+            )
             return loss_recon
 
         # Measure actual noise variance from marker region. It is a measurement the
@@ -429,7 +367,8 @@ class DiffusionVarianceCalibrationLoss(nn.Module):
         # estimated variance exceeds the measured one.
         with torch.no_grad():
             residual = (prediction - target) * marker_mask
-            n_voxels = marker_mask.sum().clamp(min=1)
+            # The mask broadcasts over batch and channels, so count every voxel summed.
+            n_voxels = marker_mask.expand_as(residual).sum().clamp(min=1)
             # Complex-safe squared magnitude: |z|² not z²
             actual_var = torch.abs(residual).square().sum() / n_voxels
 

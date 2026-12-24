@@ -32,6 +32,8 @@ def _config(**model_fields):
 
     class _Model(BaseModel):
         model_config = {"extra": "allow"}
+        # Unregistered on purpose: the rank resolver then returns the declared value.
+        model_type: str = "unregistered_stub"
         spatial_dims: int | None = None
         base_channels: int | None = None
 
@@ -55,7 +57,7 @@ def captured_call():
     factory = MagicMock()
     factory.create_generator.side_effect = _create_generator
     with patch(
-        "spectramr.models.factories.model_factory.ModelFactory", return_value=factory
+        "spectramr.models.factories.model_factory.get_model_factory", return_value=factory
     ):
         yield seen
 
@@ -117,7 +119,9 @@ class TestWithCheckpointReadsTheRunStatePart:
         factory = MagicMock()
         factory.create_generator.return_value = module
         factory.create_discriminator.return_value = module
-        return patch("spectramr.models.factories.model_factory.ModelFactory", return_value=factory)
+        return patch(
+            "spectramr.models.factories.model_factory.get_model_factory", return_value=factory
+        )
 
     @staticmethod
     def _run_state(tmp_path):
@@ -179,3 +183,64 @@ class TestWithCheckpointReadsTheRunStatePart:
                 .with_checkpoint(str(path))
                 .build()
             )
+
+
+def test_injected_parameter_is_forwarded_but_not_declared(captured_call):
+    """A framework-supplied key overrides the swept field and is never attributed to the author."""
+    config = _config(spatial_dims=2)
+    builder = (
+        GeneratorBuilder(config, device="cpu")
+        .with_architecture("unet")
+        .with_input_channels(2)
+        .with_output_channels(2)
+        .with_injected_parameter("spatial_dims", 3)
+    )
+    builder.validate().build()
+
+    assert captured_call["spatial_dims"] == 3
+    assert "spatial_dims" not in captured_call["_declared_keys"]
+
+
+def test_an_authored_key_wins_over_an_injected_one(captured_call):
+    config = _config()
+    builder = (
+        GeneratorBuilder(config, device="cpu")
+        .with_architecture("unet")
+        .with_input_channels(2)
+        .with_output_channels(2)
+        .with_injected_parameter("depth", 2)
+        .with_parameter("depth", 4)
+    )
+    builder.validate().build()
+
+    assert captured_call["depth"] == 4
+    assert "depth" in captured_call["_declared_keys"]
+
+
+def test_an_injected_key_the_constructor_does_not_take_is_dropped():
+    """A pipeline stage injects its rank; `configurable_unet` names no `spatial_dims`.
+
+    Since the factory stopped filtering by signature (#4380), injecting it through
+    `with_parameter` counted it as author-declared and the UNet constructor raised.
+    """
+    from spectramr.config.settings import TrainingSettings
+    from tests.utils.minimal_settings import minimal_settings_for
+
+    settings: TrainingSettings = minimal_settings_for("reconstruction")
+    model = (
+        GeneratorBuilder(settings, device="cpu")
+        .with_architecture("standard_unet")
+        .with_input_channels(1)
+        .with_output_channels(1)
+        .with_injected_parameter("spatial_dims", 2)
+        .with_parameter("features", [8, 16])
+        .with_parameter("depth", 1)
+        .validate()
+        .build()
+    )
+    assert sum(p.numel() for p in model.parameters()) > 0
+
+
+def test_builder_requires_explicit_device():
+    with pytest.raises(TypeError):
+        GeneratorBuilder(MagicMock())

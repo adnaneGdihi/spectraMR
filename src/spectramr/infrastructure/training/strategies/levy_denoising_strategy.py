@@ -26,17 +26,17 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any, ClassVar, cast
 
 import torch
 import torch.nn as nn
 
-from spectramr.config.schemas.training.levy_denoising import LEVY_DENOISING_MODES
 from spectramr.models.diffusion.alpha_stable_levy import sample_alpha_stable
 
 from .reconstruction import ReconstructionTrainingStrategy
 from .resetting_sde_sampler import noise_ladder, resetting_sde_sampler
-from .rng_streams import rank_seeded_generator
+from .rng_streams import strategy_generator, validation_generator
 
 #: (strategy, conditioning, generator) -> x0 estimate. One entry per declared sampler.
 Sampler = Callable[["LevyDenoisingStrategy", torch.Tensor, torch.Generator], torch.Tensor]
@@ -63,13 +63,19 @@ SAMPLERS: dict[str, Sampler] = {"dlim": dlim_sampler, "resetting_sde": resetting
 class LevyDenoisingStrategy(ReconstructionTrainingStrategy):
     """Train a conditional x0-denoiser under alpha-stable corruption; validate by sampling."""
 
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities, paradigm="levy_diffusion", workflows=None
+    )
+
     #: The builder's declared image losses are the denoising objective (on x0_hat).
     inline_losses: ClassVar[frozenset[str] | None] = frozenset()
     folds_image_losses: ClassVar[bool | None] = True
+    #: The generator input is ``[cond, x_t, log sigma]``, built in :meth:`denoise`.
+    synthesises_model_input: ClassVar[bool] = True
     checkpointed_streams: ClassVar[tuple[str, ...]] = ("_levy_rng",)
 
     def _setup_strategy_specific_components(self) -> None:
-        self._verify_strategy_config(expected_modes=LEVY_DENOISING_MODES)
+        self._verify_strategy_config()
         self._refuse_inert_diffusion_knobs()
         cfg = self.config.training.levy_denoising
         if cfg is None:
@@ -82,8 +88,7 @@ class LevyDenoisingStrategy(ReconstructionTrainingStrategy):
                 f"training.levy_denoising.sampler {cfg.sampler!r} not in {sorted(SAMPLERS)}."
             )
         self.levy_cfg = cfg
-        self._seed = int(self.config.run.seed)
-        self._levy_rng = rank_seeded_generator(self._seed)
+        self._levy_rng = strategy_generator("strategy_rng", "levy")
         self._out_channels = int(self.config.model.out_channels)
         if self.logging_service:
             self._log_config_features(self.logging_service)
@@ -149,5 +154,5 @@ class LevyDenoisingStrategy(ReconstructionTrainingStrategy):
     ) -> torch.Tensor:
         lr_image, _ = self._prepare_generator_inputs(batch_context, input_batch, validation=True)
         cond = self._apply_input_conditioning(lr_image, batch_context)
-        gen = torch.Generator(device="cpu").manual_seed(self._seed + 1)
+        gen = validation_generator("levy")
         return SAMPLERS[self.levy_cfg.sampler](self, cond, gen)

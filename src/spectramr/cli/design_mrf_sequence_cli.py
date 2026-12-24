@@ -28,6 +28,8 @@ from typing import TYPE_CHECKING
 
 import yaml
 
+from spectramr.config.io import load_yaml_strict
+
 # NOTE: ``torch`` is imported lazily inside the handlers below so that
 # ``attach_subparsers`` (invoked from ``cli.app`` to list this
 # subcommand under ``--help``) stays torch-free. ``from __future__
@@ -59,7 +61,7 @@ def _load_target_prior(path: Path) -> dict:
     if not path.exists():
         raise FileNotFoundError(f"target prior file not found: {path}")
     with path.open("r", encoding="utf-8") as fh:
-        raw = yaml.safe_load(fh) or {}
+        raw = load_yaml_strict(fh) or {}
     defaults = {
         "T1_range": [0.3, 3.0],
         "T2_range": [0.02, 0.3],

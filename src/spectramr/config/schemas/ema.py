@@ -18,7 +18,7 @@ from pydantic import (
 class EMAConfigSchema(BaseModel):
     """Exponential Moving Average configuration.
 
-    Consolidates all EMA-related hyperparameters (previously scattered in TrainingConfigSchema).
+    Consolidates all EMA-related hyperparameters.
 
     **SSOT Principle**: Single field name per concept. No aliases.
     - Use 'enabled' not 'enable_ema'

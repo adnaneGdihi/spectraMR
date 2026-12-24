@@ -12,12 +12,14 @@ except ImportError:  # torch built without distributed support: no sharded grads
     DTensor = None
 
 from spectramr.core.compute_device import resolve_torch_device
+from spectramr.core.device_backend import backend_for
 from spectramr.core.device_capabilities import (
     MIN_NATIVE_BF16_CAPABILITY,
     TARGET_CAPABILITY_ENV,
     DeviceCapabilities,
     probe_device_capabilities,
 )
+from spectramr.core.fp32_precision import strict_fp32
 
 logger = logging.getLogger(__name__)
 
@@ -168,7 +170,12 @@ class MixedPrecisionIntegrationHelper:
                 pipeline="mixed_precision",
                 source="MixedPrecisionIntegrationHelper(device=None)",
             ).device
-        self.device_type = torch.device(device).type
+        # An enabled run asks the backend, so a device without verified autocast raises here and not per step.
+        self.device_type = (
+            backend_for(device).autocast_device_type()
+            if config.enabled
+            else torch.device(device).type
+        )
         self.enabled = config.enabled
         if self.enabled and config.precision == "fp16" and config.enable_complex_support:
             # fp16 autocast cannot run on complex tensors, so this combination
@@ -292,7 +299,7 @@ class ComplexGradScaler(NativeScaler):
 
     def __init__(
         self,
-        device="cuda",
+        device,
         enabled=True,
         init_scale=2.0**16,
         growth_factor=2.0,
@@ -405,21 +412,12 @@ class SafeComplexAutocast(torch.amp.autocast):
 
     def __init__(
         self,
-        device_type: str = "cuda",
+        device_type: str,
         dtype: torch.dtype = torch.float16,
         enabled: bool = True,
         cache_enabled: bool = True,
         disable_tf32: bool = True,
     ):
-        """__init__.
-
-        Args:
-            device_type (str): Description.
-            dtype (torch.dtype): Description.
-            enabled (bool): Description.
-            cache_enabled (bool): Description.
-            disable_tf32 (bool): Description.
-        """
         super().__init__(
             device_type=device_type,
             dtype=dtype,
@@ -427,39 +425,19 @@ class SafeComplexAutocast(torch.amp.autocast):
             cache_enabled=cache_enabled,
         )
         self.disable_tf32 = disable_tf32
-        self._prev_tf32_matmul = None
-        self._prev_tf32_cudnn = None
+        self._strict_fp32: ContextManager[None] | None = None
 
     def __enter__(self):
-        """__enter__.
-
-        Returns:
-            Any: Description.
-        """
         super().__enter__()
         if self.disable_tf32 and torch.cuda.is_available():
-            self._prev_tf32_matmul = torch.backends.cuda.matmul.allow_tf32
-            self._prev_tf32_cudnn = torch.backends.cudnn.allow_tf32
-
-            # Disable TF32 to ensure full FP32 precision where FP16 isn't used
-            torch.backends.cuda.matmul.allow_tf32 = False
-            torch.backends.cudnn.allow_tf32 = False
+            # Full FP32 where FP16 isn't used; saved and restored through the precision owner.
+            self._strict_fp32 = strict_fp32()
+            self._strict_fp32.__enter__()
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         # Restore flags
-        """__exit__.
-
-        Args:
-            exc_type (Any): Description.
-            exc_val (Any): Description.
-            exc_tb (Any): Description.
-        Returns:
-            Any: Description.
-        """
-        if self.disable_tf32 and torch.cuda.is_available():
-            if self._prev_tf32_matmul is not None:
-                torch.backends.cuda.matmul.allow_tf32 = self._prev_tf32_matmul
-            if self._prev_tf32_cudnn is not None:
-                torch.backends.cudnn.allow_tf32 = self._prev_tf32_cudnn
+        if self._strict_fp32 is not None:
+            self._strict_fp32.__exit__(exc_type, exc_val, exc_tb)
+            self._strict_fp32 = None
 
         super().__exit__(exc_type, exc_val, exc_tb)

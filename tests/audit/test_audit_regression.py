@@ -67,6 +67,24 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
+
+def _keys(raw: dict) -> frozenset[str]:
+    """Strategy keys for a raw config dict, resolved as the production caller does."""
+    from types import SimpleNamespace
+
+    from spectramr.infrastructure.training.strategy_factory import strategy_keys
+
+    training = raw.get("training") or {}
+    return strategy_keys(
+        SimpleNamespace(
+            training=SimpleNamespace(
+                strategy_class=training.get("strategy_class"),
+                training_mode=training.get("training_mode"),
+            )
+        )
+    )
+
+
 # ---------------------------------------------------------------------------
 # Paths
 # ---------------------------------------------------------------------------
@@ -283,7 +301,7 @@ def test_failing_corpus_validator_registry_also_fires(yaml_path: Path) -> None:
     raw = _load_yaml_raw(yaml_path)
     raw.pop("config_version", None)
 
-    issues = get_validator_registry().validate(raw)
+    issues = get_validator_registry().validate(raw, strategy_keys=_keys(raw))
     matching = [(name, msg) for name, msg in issues if name == check_name]
     assert matching, (
         f"{yaml_path.name}: expected registry rule '{check_name}' to fire, but "

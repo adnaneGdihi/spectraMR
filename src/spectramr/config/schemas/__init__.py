@@ -29,10 +29,8 @@ Cross-cutting modules:
 
 - ``base.py``                  — generic ``ModuleDefinitionSchema``, objectives, services.
 - ``enums.py``                 — ``Literal`` whitelists (NoiseSchedule, AccelerationSchedule, ...).
-- ``defaults_provider.py``     — environment-aware default factories.
 - ``loader.py``                — YAML → ``TrainingSettings`` entry point.
 - ``validator_registry.py``    — health-check registry.
-- ``multi_stage_config_validator.py`` — pipeline-stage cross-validation.
 - ``training/``                — paradigm-specific subschemas (gan/diffusion/vae/...).
 - ``strictness.py``            — the three shared ``model_config`` bases (below).
 
@@ -57,128 +55,126 @@ New schemas SHOULD inherit one of these bases. The invariant is enforced for
 wherever a ``model_*`` field exists), so it can no longer silently drift.
 """
 
-from .acceleration import AccelerationConfigSchema
-from .augmentation import AugmentationConfigSchema
-from .base import (
-    DiffusionObjectiveConfig,
-    EncoderDecoderDefinitionSchema,
-    EXPERIMENT_STATUSES,
-    LAUNCH_REFUSED_STATUSES,
-    ExperimentMetadataSchema,
-    ExperimentStatus,
-    GANObjectiveConfig,
-    LatentObjectiveConfig,
-    ModuleDefinitionSchema,
-    ParallelismConfigSchema,
-    R1RegularizationConfig,
-    ReconstructionObjectiveConfig,
-    ServicesConfigSchema,
-    SSLConfigSchema,
-    TrainingTaskConfigSchema,
-)
-from .checkpoint import CheckpointConfigSchema
-from .data import DataConfigSchema, DatasetSourceSchema
-from .early_stopping import EarlyStoppingConfigSchema
-from .ema import EMAConfigSchema
-from .enums import (
-    AccelerationSchedule,
-    ActivationFunction,
-    ArtifactOrigin,
-    Axis,
-    DatasetType,
-    GANLossType,
-    GradientClipMethod,
-    InputType,
-    KANType,
-    LogLevel,
-    ConsoleStream,
-    ProgressMode,
-    RankScope,
-    LRScheduler,
-    Maturity,
-    MetricMode,
-    Modality,
-    NoiseSchedule,
-    NormalizationType,
-    OptimizerType,
-    PredictionType,
-    Regime,
-    Task,
-    TrainingMode,
-    VolumeFormat,
-)
-from .loader import (
-    Config,
-    ConfigFactory,
-    ConfigValidator,
-    JSONConfigLoader,
-    YAMLConfigLoader,
-    get_config_factory,
-)
-from .logging import LoggingConfigSchema
-from .loss import (
-    DiffusionLossesConfig,
-    GANLossesConfig,
-    LatentLossesConfig,
-    LossConfigSchema,
-    MetricsConfig,
-    ReconstructionLossesConfig,
-)
-from .loss_logging import LossLoggingConfigSchema
-from .loss_schedule import (
-    ActionConfig,
-    LossScheduleConfigSchema,
-    LossScheduleRule,
-    MonitorAfterConfig,
-    TriggerConfig,
-)
-from .metrics import MetricsConfigSchema, ProfilingConfigSchema
-from .model import ModelComponentSchema, ModelConfigSchema
-from .objectives import ObjectiveConfigSchema
-from .optimization import OptimizationConfigSchema
-from .physics import (
-    B0CorrectionConfig,
-    CoilSensitivityConfig,
-    CompressedSensingConfig,
-    DataConsistencyConfig,
-    IterativeRefinementConfig,
-    KSpaceConfig,
-    MotionCorrectionConfig,
-    PhaseCorrectionConfig,
-    PhaseCorrectionnConfig,  # deprecated alias (doubled-n); remove 2026-08
-    PhysicsConfigSchema,
-    RegularizationConfig,
-)
-from .strictness import CompatSchema, StrategySchema, StrictSchema
+from __future__ import annotations
 
-# Paradigm-specific training subschemas + the ``training_mode``
-# dispatch factory. Restored 2026-05-15 (round-6 zero-consumer
-# restoration pass — see TODO/audit/CHANGES_RATIONALE.md §7). The
-# schemas are dispatch fuel for ``training_mode`` (R4): each carries
-# kwargs and conditions that the matching strategy consumes via
-# ``hasattr`` / duck-typing. Downstream forks may also import them
-# directly to construct typed configs.
-from .training import (
-    TrainingConfigDiffusion,
-    TrainingConfigFederated,
-    TrainingConfigFlow,
-    TrainingConfigGAN,
-    TrainingConfigMetaLearning,
-    TrainingConfigMotion,
-    TrainingConfigReconstruction,
-    TrainingConfigSSL,
-    TrainingConfigTTO,
-    TrainingConfigVAE,
-    create_training_config,
-)
-from .trellis import (
-    TrellisConfigSchema,
-    TrellisDecoderConfigSchema,
-    TrellisEncoderConfigSchema,
-    TrellisTrainerConfigSchema,
-    TrellisVAEConfigSchema,
-)
-from .validation import ValidationConfigSchema
+import importlib
+from typing import TYPE_CHECKING, Any
+
+from ._exports import _EXPORTS
+
+# Lazy (PEP 562): ``from spectramr.config.schemas.enums import X`` runs this file first, so an
+# eager import list made every one-enum import build all 21 pydantic modules (~0.45 s) — it was
+# the whole ``spectramr --help`` cost. Names resolve on first attribute access instead.
+if TYPE_CHECKING:
+    from .acceleration import AccelerationConfigSchema
+    from .augmentation import AugmentationConfigSchema
+    from .base import (
+        EXPERIMENT_STATUSES,
+        LAUNCH_REFUSED_STATUSES,
+        DiffusionObjectiveConfig,
+        EncoderDecoderDefinitionSchema,
+        ExperimentMetadataSchema,
+        ExperimentStatus,
+        GANObjectiveConfig,
+        LatentObjectiveConfig,
+        ModuleDefinitionSchema,
+        ParallelismConfigSchema,
+        R1RegularizationConfig,
+        ReconstructionObjectiveConfig,
+        SSLConfigSchema,
+        TrainingTaskConfigSchema,
+    )
+    from .checkpoint import CheckpointConfigSchema
+    from .data import DataConfigSchema, DatasetSourceSchema
+    from .early_stopping import EarlyStoppingConfigSchema
+    from .ema import EMAConfigSchema
+    from .enums import (
+        AccelerationSchedule,
+        ActivationFunction,
+        ArtifactOrigin,
+        Axis,
+        ConsoleStream,
+        DatasetType,
+        GANLossType,
+        GradientClipMethod,
+        InputType,
+        KANType,
+        LogLevel,
+        LRScheduler,
+        Maturity,
+        MetricMode,
+        Modality,
+        NoiseSchedule,
+        NormalizationType,
+        OptimizerType,
+        PredictionType,
+        ProgressMode,
+        RankScope,
+        Regime,
+        Task,
+        TrainingMode,
+        VolumeFormat,
+    )
+    from .loader import (
+        Config,
+        ConfigFactory,
+        ConfigValidator,
+        JSONConfigLoader,
+        YAMLConfigLoader,
+        get_config_factory,
+    )
+    from .logging import LoggingConfigSchema
+    from .loss import (
+        DiffusionLossesConfig,
+        GANLossesConfig,
+        LatentLossesConfig,
+        LossConfigSchema,
+        MetricsConfig,
+        ReconstructionLossesConfig,
+    )
+    from .loss_logging import LossLoggingConfigSchema
+    from .loss_schedule import (
+        ActionConfig,
+        LossScheduleConfigSchema,
+        LossScheduleRule,
+        MonitorAfterConfig,
+        TriggerConfig,
+    )
+    from .metrics import MetricsConfigSchema, ProfilingConfigSchema
+    from .model import ModelComponentSchema, ModelConfigSchema
+    from .objectives import ObjectiveConfigSchema
+    from .optimization import OptimizationConfigSchema
+    from .physics import (
+        CoilSensitivityConfig,
+        CompressedSensingConfig,
+        DataConsistencyConfig,
+        KSpaceConfig,
+        MotionCorrectionConfig,
+        PhysicsConfigSchema,
+        RegularizationConfig,
+    )
+    from .strictness import CompatSchema, StrategySchema, StrictSchema
+    from .trellis import (
+        TrellisConfigSchema,
+        TrellisDecoderConfigSchema,
+        TrellisEncoderConfigSchema,
+        TrellisTrainerConfigSchema,
+        TrellisVAEConfigSchema,
+    )
+    from .validation import ValidationConfigSchema
+
+def __getattr__(name: str) -> Any:
+    module = _EXPORTS.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(importlib.import_module(f"{__name__}.{module}"), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted({*globals(), *_EXPORTS})
+
 
 __all__ = [
     # ==================== Strictness bases (policy SSOT) ====================
@@ -255,10 +251,6 @@ __all__ = [
     "CoilSensitivityConfig",
     "KSpaceConfig",
     "RegularizationConfig",
-    "IterativeRefinementConfig",
-    "PhaseCorrectionConfig",
-    "PhaseCorrectionnConfig",
-    "B0CorrectionConfig",
     "MotionCorrectionConfig",
     "CompressedSensingConfig",
     # ==================== Loss Configurations (5 types) ====================
@@ -269,7 +261,6 @@ __all__ = [
     "LatentLossesConfig",
     "MetricsConfig",
     # ==================== Services & Infrastructure ====================
-    "ServicesConfigSchema",
     "TrainingTaskConfigSchema",
     "ParallelismConfigSchema",
     "SSLConfigSchema",
@@ -279,18 +270,6 @@ __all__ = [
     "TrellisEncoderConfigSchema",
     "TrellisDecoderConfigSchema",
     "TrellisTrainerConfigSchema",
-    # ==================== Paradigm-Specific Training Configs ====================
-    "TrainingConfigGAN",
-    "TrainingConfigDiffusion",
-    "TrainingConfigVAE",
-    "TrainingConfigReconstruction",
-    "TrainingConfigSSL",
-    "TrainingConfigFlow",
-    "TrainingConfigFederated",
-    "TrainingConfigMetaLearning",
-    "TrainingConfigMotion",
-    "TrainingConfigTTO",
-    "create_training_config",
     # ==================== Loaders ====================
     "Config",
     "ConfigFactory",

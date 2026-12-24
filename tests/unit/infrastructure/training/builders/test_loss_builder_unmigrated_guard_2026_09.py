@@ -79,7 +79,7 @@ MUTATION_B_UNBUILT = (
 PILLAR07_LOSSES = {
     "reconstruction": {"enable_marker_loss": True, "lambda_marker": 2.0},
     "image_losses": [
-        {"name": "mse", "weight": 1.0, "enabled": True},
+        {"name": "l2", "weight": 1.0, "enabled": True},
         {"name": "ssim", "weight": 0.1, "enabled": False},
     ],
     "kspace_losses": [],
@@ -95,6 +95,7 @@ def _settings(losses_block: dict):
     from spectramr.config.schemas.metrics import MetricsConfigSchema
     from spectramr.config.schemas.model import ModelConfigSchema
     from spectramr.config.schemas.optimization import OptimizationConfigSchema
+    from spectramr.config.schemas.training.base import TrainingStrategyConfigSchema
     from spectramr.config.settings import TrainingSettings
 
     return TrainingSettings(
@@ -104,6 +105,7 @@ def _settings(losses_block: dict):
         logging=LoggingConfigSchema(),
         metrics=MetricsConfigSchema(),
         losses=LossConfigSchema(**losses_block),
+        training=TrainingStrategyConfigSchema(training_mode="reconstruction"),
     )
 
 

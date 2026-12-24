@@ -22,15 +22,6 @@ class ReconSwinBlock(nn.Module):
     """
 
     def __init__(self, dim, num_heads, window_size=7, mlp_ratio=4.0, shift_size=0):
-        """__init__.
-
-        Args:
-            dim (Any): Description.
-            num_heads (Any): Description.
-            window_size (Any): Description.
-            mlp_ratio (Any): Description.
-            shift_size (Any): Description.
-        """
         super().__init__()
         self.dim = dim
         self.num_heads = num_heads
@@ -51,20 +42,7 @@ class ReconSwinBlock(nn.Module):
         """Apply windowed self-attention.
 
         Args:
-            x: Input tensor [Batch, Length, Dim] where Length = H*W
-
-        forward method for ReconSwinBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Float[Tensor, 'B L D']: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            x: Input tensor [Batch, Length, Dim] where Length = H*W"""
         B, L, D = x.shape
         H = W = int(L**0.5)  # Assume square spatial dimensions
 
@@ -148,28 +126,19 @@ class ReconFormer(nn.Module):
     def __init__(
         self,
         in_channels: int = 2,  # Complex (Real, Imag)
-        embed_dim: int = 96,
+        embedding_dim: int = 96,
         depths: tuple[int, ...] = (2, 2, 6, 2),
         num_heads: tuple[int, ...] = (3, 6, 12, 24),
         window_size: int = 7,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            embed_dim (int): Description.
-            depths (tuple[int, ...]): Description.
-            num_heads (tuple[int, ...]): Description.
-            window_size (int): Description.
-        """
         super().__init__()
-        self.patch_embed = nn.Conv2d(in_channels, embed_dim, kernel_size=4, stride=4)
+        self.patch_embed = nn.Conv2d(in_channels, embedding_dim, kernel_size=4, stride=4)
 
         self.layers = nn.ModuleList()
         for i_layer in range(len(depths)):
             layer = nn.Sequential(
                 *[
-                    ReconSwinBlock(embed_dim * (2**i_layer), num_heads[i_layer], window_size)
+                    ReconSwinBlock(embedding_dim * (2**i_layer), num_heads[i_layer], window_size)
                     for _ in range(depths[i_layer])
                 ]
             )
@@ -179,8 +148,8 @@ class ReconFormer(nn.Module):
                 # Simplified merging # IMPL
                 self.layers.append(
                     nn.Conv2d(
-                        embed_dim * (2**i_layer),
-                        embed_dim * (2 ** (i_layer + 1)),
+                        embedding_dim * (2**i_layer),
+                        embedding_dim * (2 ** (i_layer + 1)),
                         kernel_size=2,
                         stride=2,
                     )
@@ -191,7 +160,7 @@ class ReconFormer(nn.Module):
         # Typically U-Net shape is needed for recon.
         # This implementation is just the Encoder part + simple upscale for demo.
 
-        last_dim = embed_dim * (2 ** (len(depths) - 1))
+        last_dim = embedding_dim * (2 ** (len(depths) - 1))
         self.final_upscale = nn.Sequential(
             nn.ConvTranspose2d(last_dim, in_channels, kernel_size=32, stride=32),
             # 4 * 2^(3) = 32 stride total?

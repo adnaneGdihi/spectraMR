@@ -13,7 +13,26 @@ import math
 import pytest
 import torch
 
-from spectramr.infrastructure.physics.nufft_ops import GOLDEN_ANGLE, GoldenAngleTrajectory
+from spectramr.core import native_extension
+from spectramr.infrastructure.physics import nufft_ops
+from spectramr.infrastructure.physics.nufft import _native_backend
+from spectramr.infrastructure.physics.nufft_ops import (
+    GOLDEN_ANGLE,
+    GoldenAngleTrajectory,
+    nufft2,
+    nufft2_adjoint,
+    nufft2_dcf,
+)
+
+HW = (16, 12)
+
+
+def _traj(m: int) -> torch.Tensor:
+    return torch.linspace(-3.0, 3.0, 2 * m).reshape(2, m)
+
+
+def _cplx(*shape: int) -> torch.Tensor:
+    return torch.complex(torch.randn(*shape), torch.randn(*shape))
 
 
 # ---------------------------------------------------------------------------
@@ -154,3 +173,82 @@ def test_trajectory_shape_matrix(spokes: int, samples: int, frames: int) -> None
     out = traj.generate(num_frames=frames)
     assert out.shape == (frames, 2, spokes * samples)
     assert torch.isfinite(out).all()
+
+
+# ---------------------------------------------------------------------------
+# NUFFT owner API refusals (these raise before any kernel runs)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("call", "exc", "match"),
+    [
+        (lambda: nufft2(_cplx(*HW).to(torch.complex128), _traj(9), norm="none"), TypeError, "complex128"),
+        (lambda: nufft2(_cplx(*HW).real, _traj(9), norm="none"), TypeError, "float32"),
+        (lambda: nufft2(_cplx(*HW), _traj(9).double(), norm="none"), TypeError, "float64"),
+        (lambda: nufft2(_cplx(*HW), _traj(9).T.contiguous(), norm="none"), ValueError, r"\(M, 2\) layout"),
+        (lambda: nufft2(_cplx(*HW), torch.zeros(3, 9), norm="none"), ValueError, "got shape"),
+        (lambda: nufft2(_cplx(*HW), _traj(9), norm="forward"), ValueError, "norm must be one of"),
+        (lambda: nufft2(_cplx(*HW), _traj(9), norm="none", backend="cuda"), NotImplementedError, "no cpu back end"),
+        (lambda: nufft2(_cplx(HW[0]), _traj(9), norm="none"), ValueError, "at least 2 dims"),
+        (lambda: nufft2_adjoint(_cplx(9), _traj(9), (4,), norm="none"), ValueError, "im_size"),
+        (lambda: nufft2_adjoint(_cplx(8), _traj(9), HW, norm="none"), ValueError, "8 samples"),
+        (
+            lambda: nufft2_adjoint(_cplx(9), _traj(9), HW, norm="none", weights=torch.ones(9).double()),
+            TypeError,
+            "float64",
+        ),
+        (
+            lambda: nufft2_adjoint(_cplx(9), _traj(9), HW, norm="none", weights=torch.ones(8)),
+            ValueError,
+            r"\(9,\)",
+        ),
+        (lambda: nufft2_dcf(_traj(9), HW, iterations=0), ValueError, "iterations"),
+        (lambda: nufft2(_cplx(*HW), _traj(9), norm="none", backend="auto"), ValueError, "backend"),
+    ],
+)
+def test_owner_refusals_name_the_offending_value(call, exc, match) -> None:
+    with pytest.raises(exc, match=match):
+        call()
+
+
+def test_norm_is_a_required_keyword() -> None:
+    with pytest.raises(TypeError, match="norm"):
+        nufft2(_cplx(*HW), _traj(9))  # type: ignore[call-arg]
+
+
+def test_non_cpu_and_differentiated_tensors_raise_instead_of_falling_back() -> None:
+    with pytest.raises(NotImplementedError, match="no meta back end"):
+        nufft2(_cplx(*HW).to("meta"), _traj(9), norm="none")
+    with pytest.raises(NotImplementedError, match="no gradient with respect to traj"):
+        nufft2(_cplx(*HW), _traj(9).requires_grad_(), norm="none")
+
+
+def test_absent_extension_raises_instead_of_degrading(monkeypatch: pytest.MonkeyPatch) -> None:
+    _native_backend._ext.cache_clear()
+    monkeypatch.setattr(native_extension, "spectramr_io", None)
+    with pytest.raises(ImportError, match="spectramr_io is not importable"):
+        nufft2(_cplx(*HW), _traj(9), norm="none")
+
+
+def test_the_extension_lookup_is_resolved_once() -> None:
+    _native_backend._ext.cache_clear()
+    assert _native_backend._ext() is _native_backend._ext()
+    assert _native_backend._ext.cache_info().hits >= 1
+
+
+def test_toeplitz_is_not_exported_until_its_kernel_is_bound() -> None:
+    assert not hasattr(nufft_ops, "nufft2_toeplitz") and "nufft2_toeplitz" not in nufft_ops.__all__
+
+
+def test_ortho_adjoint_with_weights_equals_the_unscaled_result_times_the_scale() -> None:
+    y, wts = _cplx(9), torch.rand(9) + 0.5
+    kept = wts.clone()
+    got =nufft2_adjoint(y, _traj(9), HW, norm="ortho", weights=wts)
+    ref = nufft2_adjoint(y, _traj(9), HW, norm="none", weights=wts) / math.sqrt(HW[0] * HW[1])
+    assert (got - ref).abs().max() <= 1e-6 * ref.abs().max()
+    assert torch.equal(wts, kept)
+
+
+def test_backend_registry_holds_one_backend_per_device_type() -> None:
+    assert {n: b.DEVICE for n, b in nufft_ops._BACKENDS.items()} == {"native": "cpu", "cuda": "cuda"}

@@ -5,10 +5,8 @@ Critical Test Suite for ensuring k-space normalization is applied BEFORE
 undersampling (not after) to prevent scale mismatches between fully-sampled
 and undersampled k-space data.
 
-Test Invariants:
-1. Normalization BEFORE masking: scaled_kspace * mask == scaled_kspace (no additional scaling)
-2. Scale consistency: percentile computed on FULL k-space, not undersampled
-3. Forward/inverse FFT preserves magnitude distribution
+The order itself (scale measured before any mask, in the production chain) is gated by
+tests/unit/data/builders/test_kspace_normalization_order.py, which builds the chain.
 """
 
 import numpy as np
@@ -37,25 +35,6 @@ class KSpaceNormalizationFixture:
     """Fixture for generating test data."""
 
     @staticmethod
-    def create_cartesian_mask(
-        shape: tuple[int, int], acceleration: float = 4.0, center_fraction: float = 0.08
-    ) -> torch.Tensor:
-        """Create variable density Cartesian mask."""
-        H, W = shape
-        mask = torch.zeros((1, 1, H, W))
-
-        # Center region (fully sampled)
-        center_h = int(H * center_fraction)
-        start_h = (H - center_h) // 2
-        mask[:, :, start_h : start_h + center_h, :] = 1.0
-
-        # Outer region (random undersampling)
-        outer_mask = torch.rand((1, 1, H, W)) < (1.0 / acceleration)
-        mask = torch.logical_or(mask.bool(), outer_mask).float()
-
-        return mask
-
-    @staticmethod
     def create_radial_mask(shape: tuple[int, int], num_arms: int = 32) -> torch.Tensor:
         """Create radial non-Cartesian mask."""
         H, W = shape
@@ -78,43 +57,6 @@ class KSpaceNormalizationFixture:
 
 class TestKSpaceNormalizationInvariants:
     """Test mathematical invariants that MUST hold."""
-
-    def test_normalization_before_masking_invariant(self):
-        """
-        CRITICAL INVARIANT:
-        If normalization applied BEFORE masking, then:
-        (normalized_kspace * mask) == masked_kspace when scale_factor set correctly
-
-        This ensures model trains on consistent scale across masked/unmasked data.
-        """
-        # Create fully-sampled k-space
-        image = torch.randn(1, 1, 64, 64)
-        kspace_full = fft2c(image)
-        kspace_magnitude = torch.abs(kspace_full)
-
-        # Compute scale on FULL k-space (CORRECT)
-        percentile = 0.99
-        scale_full = torch.quantile(kspace_magnitude, percentile)
-
-        # Normalize BEFORE masking
-        kspace_normalized_before = kspace_full / (scale_full + 1e-8)
-
-        # Create mask
-        mask = KSpaceNormalizationFixture.create_cartesian_mask((64, 64))
-
-        # Apply mask
-        kspace_masked = kspace_normalized_before * mask
-
-        # INVARIANT: Masked values should be exact same scale as normalized values
-        # (not rescaled again)
-        masked_region_scale = torch.abs(kspace_masked[mask.bool()]).max()
-
-        # Verify scale is consistent with normalized values
-        expected_max_scale = torch.abs(kspace_normalized_before[mask.bool()]).max()
-
-        assert torch.allclose(
-            masked_region_scale, expected_max_scale, rtol=1e-5
-        ), f"Scale mismatch: masked={masked_region_scale:.6f}, expected={expected_max_scale:.6f}"
 
     def test_percentile_preserves_dynamic_range(self):
         """
@@ -208,42 +150,6 @@ class TestKSpaceNormalizationInvariants:
 
 class TestNormalizationForTrajectories:
     """Test different normalization strategies for different trajectories."""
-
-    def test_cartesian_normalization_before_masking(self):
-        """
-        Cartesian trajectory: normalization MUST occur BEFORE masking.
-
-        Since Cartesian masking is binary (keep/discard), normalizing after masking
-        would change the scale of preserved k-space values.
-        """
-        # Create data
-        image = torch.randn(1, 1, 128, 128)
-        kspace_full = fft2c(image)
-
-        # Create Cartesian mask
-        mask = KSpaceNormalizationFixture.create_cartesian_mask(
-            (128, 128), acceleration=4.0
-        )
-
-        # WRONG WAY (after masking)
-        kspace_masked_first = kspace_full * mask
-        # Compute scale on undersampled data - WRONG
-        scale_after_masking = torch.quantile(
-            torch.abs(kspace_masked_first[mask.bool()]), 0.99
-        )
-        kspace_wrong = kspace_masked_first / (scale_after_masking + 1e-8)
-
-        # RIGHT WAY (before masking)
-        scale_before_masking = torch.quantile(torch.abs(kspace_full), 0.99)
-        kspace_normalized = kspace_full / (scale_before_masking + 1e-8)
-        kspace_right = kspace_normalized * mask
-
-        # The difference should be significant (not all close)
-        # Verify they're different (proving normalization timing matters)
-        max_diff = torch.abs(kspace_wrong - kspace_right).max()
-        assert (
-            max_diff > 0.001
-        ), f"Normalization timing should matter, but max difference is only {max_diff:.6f}"
 
     def test_non_cartesian_normalization_scale_consistency(self):
         """

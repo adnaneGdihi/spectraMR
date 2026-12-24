@@ -7,15 +7,17 @@ the model output ``recon`` so the regulariser has a gradient path.
 """
 from __future__ import annotations
 
-import inspect
 import types
+from typing import Any
 
 import torch
 import torch.nn as nn
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.mrf_kspace_strategies import (
     SpatiotemporalMRFReconStrategy,
 )
+from tests.utils.weight_table_stub import weight_table
 
 
 class _Gen(nn.Module):
@@ -27,32 +29,77 @@ class _Gen(nn.Module):
         return self.conv(x.mean(dim=2))
 
 
-def test_beltrami_regulariser_carries_gradient_to_model() -> None:
-    gen = _Gen()
-    inp = torch.randn(1, 4, 2, 8, 8)
-    # target == recon so the L1 fidelity term contributes ~0 gradient; any
-    # gradient that survives must come from the Beltrami regulariser.
-    with torch.no_grad():
-        target = gen(inp).clone()
+def _stmrf_with(monkeypatch, **lambdas):
+    from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
 
+    monkeypatch.setattr(BaseTrainingStrategy, "__init__", lambda self, env=None, **kw: None)
     s = object.__new__(SpatiotemporalMRFReconStrategy)
-    s.lambda_mu = 1.0
-    s.lambda_nu = 1.0
-    s.env = types.SimpleNamespace(generator=gen)
-
-    out = s._compute_losses_impl(inp, target, epoch=0)
-    assert out["g_total_loss"].requires_grad
-
-    gen.zero_grad()
-    out["g_total_loss"].backward()
-    gnorm = sum(
-        p.grad.abs().sum().item() for p in gen.parameters() if p.grad is not None
+    s.loop_state = LoopState()
+    s.config = types.SimpleNamespace(
+        losses=types.SimpleNamespace(
+            image_losses=[{"name": "l1", "weight": 1.0}], kspace_losses=[], complex_losses=[]
+        ),
+        training=types.SimpleNamespace(
+            spatiotemporal_mrf_recon=types.SimpleNamespace(**lambdas)
+        ),
     )
-    # With the old input-derived mu/nu this would be ~0 (dead regulariser).
-    assert gnorm > 0.0
+    SpatiotemporalMRFReconStrategy.__init__(s, env=None)
+    return s
 
 
-def test_source_derives_from_recon_not_input() -> None:
-    src = inspect.getsource(SpatiotemporalMRFReconStrategy._compute_losses_impl)
-    assert "x = recon[:, 0]" in src
-    assert "x = input_batch[:, 0]" not in src
+def test_declared_beltrami_lambda_raises_without_a_solver(monkeypatch) -> None:
+    import pytest
+
+    for lam in ({"lambda_mu": 0.01, "lambda_nu": 0.0}, {"lambda_mu": 0.0, "lambda_nu": 0.01}):
+        with pytest.raises(ValueError, match="Beltrami"):
+            _stmrf_with(monkeypatch, **lam)
+
+
+def test_zero_lambdas_train_plain_l1_with_no_surrogate_terms(monkeypatch) -> None:
+    s = _stmrf_with(monkeypatch, lambda_mu=0.0, lambda_nu=0.0)
+    gen = _Gen()
+    s._loss_weight_table = weight_table({"l1": 1.0})
+    s.env = types.SimpleNamespace(generator=gen)
+    inp = torch.randn(1, 4, 2, 8, 8)
+    target = torch.zeros(1, 3, 8, 8)
+    out = s._compute_losses_impl(inp, target, epoch=0)
+    assert "stmrf_mu_reg" not in out
+    assert torch.allclose(out["g_total_loss"], out["stmrf_param_fidelity"])
+
+
+def test_riemannian_mrf_diffusion_raises_naming_the_fingerprint() -> None:
+    import pytest
+
+    from spectramr.infrastructure.training.strategies.mrf_kspace_strategies import (
+        RiemannianMRFDiffusionStrategy,
+    )
+
+    s = object.__new__(RiemannianMRFDiffusionStrategy)
+    s.loop_state = LoopState()
+    s.sigma_min, s.sigma_max = 0.01, 1.0
+    theta = torch.rand(2, 5) * 0.2 + 0.4
+    with pytest.raises(ValueError, match="fingerprint"):
+        s._compute_losses_impl(theta, theta, 0, batch={"input": theta})
+
+
+def test_riemannian_sigma_bounds_are_made_on_the_device(monkeypatch) -> None:
+    """``torch.tensor(..., device=cuda)`` blocks on a host copy; the bounds are drawn each step."""
+    from spectramr.infrastructure.physics.manifolds.bloch_mrf_manifold import BlochMRFManifold
+    from spectramr.infrastructure.training.strategies.mrf_kspace_strategies import (
+        RiemannianMRFDiffusionStrategy,
+    )
+
+    class _Score(nn.Module):
+        def forward(self, theta, *args, **kwargs):
+            return torch.zeros_like(theta)
+
+    strategy: Any = object.__new__(RiemannianMRFDiffusionStrategy)
+    strategy.env = types.SimpleNamespace(generator=_Score())
+    strategy._loss_weight_table = weight_table({"l2": 1.0})
+    strategy.loop_state = LoopState()
+    strategy.sigma_min, strategy.sigma_max = 0.01, 0.5
+    strategy.manifold = BlochMRFManifold()
+    theta, fingerprint = torch.tensor([[1.0, 0.1, 1.0, 0.0, 1.0]]), torch.randn(1, 8)
+    monkeypatch.setattr(torch, "tensor", None)
+    out = strategy._compute_losses_impl(theta, theta, epoch=0, fingerprint=fingerprint)
+    assert torch.isfinite(out["g_total_loss"])

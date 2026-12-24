@@ -13,6 +13,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from spectramr.config.schemas.initialization import InitializationConfigSchema
+from spectramr.config.schemas.training.disentangled_diffusion import (
+    DisentangledDiffusionConfigSchema,
+)
 from spectramr.domain.exceptions import ConfigurationError
 from spectramr.infrastructure.distributed.strategy_compat import check_strategy_for_parallel
 from spectramr.infrastructure.training.strategies.cyclegan_strategy import (
@@ -41,7 +45,9 @@ def _config(backend: str, grl: bool) -> SimpleNamespace:
                 lambda_identity=0.5,
             )
         ),
-        model=SimpleNamespace(in_channels=1, out_channels=1),
+        model=SimpleNamespace(
+            in_channels=1, out_channels=1, initialization=InitializationConfigSchema()
+        ),
     )
 
 
@@ -83,7 +89,7 @@ _PKG = "spectramr.infrastructure.training.strategies"
 _CALL_CASES = [
     ("calibrated_qmap_strategy", "CalibratedQMapStrategy", "generator.render_triplet"),
     ("disentangled_strategy", "DisentangledTrainingStrategy", "generator.enc_c"),
-    ("disentangled_vae_strategy", "DisentangledVAETrainingStrategy", "generator.encode_content"),
+    ("disentangled_vae_strategy", "DisentangledVAETrainingStrategy", "generator.decode"),
     ("disentangled_diffusion_strategy", "DisentangledDiffusionStrategy", "generator.bloch"),
     ("padnet_strategy", "PaDNetTrainingStrategy", "generator.predict_q_maps"),
 ]
@@ -97,7 +103,12 @@ def _call_cls(module: str, name: str) -> type:
 
 @pytest.mark.parametrize(("module", "name", "call"), _CALL_CASES)
 def test_the_audit_refuses_ddp_naming_the_generator_call(module, name, call):
-    verdict = check_strategy_for_parallel(_config("ddp", grl=False), _call_cls(module, name))
+    config = _config("ddp", grl=False)
+    if call == "generator.bloch":  # declared only when its weight is positive (default 0.0)
+        config.training = SimpleNamespace(
+            disentangled_diffusion=DisentangledDiffusionConfigSchema(lambda_bloch_dc=0.5)
+        )
+    verdict = check_strategy_for_parallel(config, _call_cls(module, name))
     assert verdict.refused
     assert repr(call) in verdict.message and "bypasses the wrapper's forward" in verdict.message
 
@@ -112,7 +123,9 @@ def test_single_process_backends_admit_the_generator_call(module, name, call, ba
 
 def test_bloch_dc_off_admits_disentangled_diffusion_under_ddp():
     config = _config("ddp", grl=False)
-    config.model.model_kwargs = {"lambda_bloch_dc": 0.0}
+    config.training = SimpleNamespace(
+        disentangled_diffusion=DisentangledDiffusionConfigSchema(lambda_bloch_dc=0.0)
+    )
     cls = _call_cls("disentangled_diffusion_strategy", "DisentangledDiffusionStrategy")
     assert not check_strategy_for_parallel(config, cls).refused
 

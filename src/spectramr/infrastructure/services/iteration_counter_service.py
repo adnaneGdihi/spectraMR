@@ -18,8 +18,10 @@ Architecture: Single Source of Truth (SSOT)
 
 from typing import TYPE_CHECKING
 
+from spectramr.core.rng_state import capture_rng_state, restore_rng_state
+
 if TYPE_CHECKING:
-    from spectramr.config.schemas.training.base import BaseTrainingConfigSchema
+    from spectramr.config.schemas.training.base import TrainingStrategyConfigSchema
 
 
 class IterationCounterService:
@@ -47,7 +49,7 @@ class IterationCounterService:
     ```
     """
 
-    def __init__(self, config: "BaseTrainingConfigSchema"):
+    def __init__(self, config: "TrainingStrategyConfigSchema"):
         """Initialize iteration counter from config.
 
         Args:
@@ -280,11 +282,6 @@ class IterationCounterService:
         Returns:
             Dictionary with current step, epoch, per-epoch state, and RNG state
         """
-        import random
-
-        import numpy as np
-        import torch
-
         return {
             "current_step": self.current_step,
             "current_epoch": self.current_epoch,
@@ -293,12 +290,7 @@ class IterationCounterService:
             "max_iterations": self.config.max_iterations,
             "max_steps_per_epoch": self.config.max_steps_per_epoch,
             # [PRODUCTION FIX] RNG state for deterministic restart
-            "rng_state": {
-                "python": random.getstate(),
-                "numpy": np.random.get_state(),
-                "torch": torch.get_rng_state(),
-                "cuda": (torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None),
-            },
+            "rng_state": capture_rng_state(),
         }
 
     def restore_state(self, state: dict) -> None:
@@ -309,11 +301,6 @@ class IterationCounterService:
         Args:
             state: Dictionary with counter state (from get_state())
         """
-        import random
-
-        import numpy as np
-        import torch
-
         self.current_step = state.get("current_step", 0)
         self.current_epoch = state.get("current_epoch", 0)
         self.steps_in_current_epoch = state.get("steps_in_current_epoch", 0)
@@ -322,15 +309,7 @@ class IterationCounterService:
         # [PRODUCTION FIX] Restore RNG state for deterministic dataloader restart
         rng_state = state.get("rng_state")
         if rng_state:
-            if "python" in rng_state:
-                random.setstate(rng_state["python"])
-            if "numpy" in rng_state:
-                np.random.set_state(rng_state["numpy"])
-            if "torch" in rng_state:
-                torch.set_rng_state(rng_state["torch"])
-            if "cuda" in rng_state and rng_state["cuda"] is not None:
-                if torch.cuda.is_available():
-                    torch.cuda.set_rng_state_all(rng_state["cuda"])
+            restore_rng_state(rng_state)
 
     def __repr__(self) -> str:
         """String representation for debugging."""

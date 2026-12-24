@@ -20,6 +20,20 @@ from spectramr.models.losses.registry import LossRegistry, register_loss
 from spectramr.models.registry import MODEL_REGISTRY, register_model
 
 
+@pytest.fixture(autouse=True)
+def _restore_registries():
+    """Undo each test's ``_test_*`` registrations; the one-name gate reads these tables."""
+    models = dict(MODEL_REGISTRY)
+    losses = dict(LossRegistry._custom_losses)
+    metrics = MetricsRegistry.snapshot()
+    yield
+    MODEL_REGISTRY.clear()
+    MODEL_REGISTRY.update(models)
+    LossRegistry._custom_losses.clear()
+    LossRegistry._custom_losses.update(losses)
+    MetricsRegistry.restore(metrics)
+
+
 # ---------------------------------------------------------------------------
 # LossRegistry
 # ---------------------------------------------------------------------------
@@ -48,13 +62,6 @@ def test_loss_registry_rejects_different_class_same_name() -> None:
         register_loss(name="_test_dup_loss")(_LossB)
 
 
-def test_loss_registry_rejects_alias_remap() -> None:
-    """An alias may not silently flip from one canonical to another."""
-    register_loss(name="_test_alias_owner", aliases=["_shared_alias"])(_LossA)
-    with pytest.raises(ValueError, match="already maps to canonical"):
-        register_loss(name="_test_other_owner", aliases=["_shared_alias"])(_LossB)
-
-
 # ---------------------------------------------------------------------------
 # MetricsRegistry
 # ---------------------------------------------------------------------------
@@ -79,14 +86,6 @@ def test_metric_registry_rejects_different_class_same_name() -> None:
     register_metric("_test_dup_metric")(_MetricA)
     with pytest.raises(ValueError, match="already registered"):
         register_metric("_test_dup_metric")(_MetricB)
-
-
-def test_metric_registry_rejects_alias_remap() -> None:
-    register_metric("_test_metric_owner", aliases=["_shared_metric_alias"])(_MetricA)
-    with pytest.raises(ValueError, match="already maps to canonical"):
-        register_metric(
-            "_test_metric_other_owner", aliases=["_shared_metric_alias"]
-        )(_MetricB)
 
 
 # ---------------------------------------------------------------------------

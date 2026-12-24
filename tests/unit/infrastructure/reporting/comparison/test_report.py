@@ -51,6 +51,7 @@ def _undrawn(manifest):
         *CASE_FIGURES,
         "fig_4_1_weight_trajectory",
         "fig_4_2_layer_drift",
+        "fig_4_5_weight_spectra",
         "fig_4_4_image_embedding",
     }
 
@@ -170,7 +171,7 @@ def phased(cohort):
 def test_every_metric_of_every_phase_reaches_the_figures_tables_and_data(phased, tmp_path):
     out = tmp_path / "all"
     res = generate_comparison(
-        [phased], out, baseline="base", formats=("png",), dpi=60, metrics="all", html_report=False
+        [phased], out, baseline="base", formats=("png",), dpi=60, metrics="all"
     )
     manifest = json.loads((out / "report_manifest.json").read_text())
     assert not _undrawn(manifest), _undrawn(manifest)
@@ -191,7 +192,6 @@ def test_a_metric_list_limits_the_phases_and_the_panels(phased, tmp_path):
         dpi=60,
         metrics=["cjv"],
         phases=("val",),
-        html_report=False,
     )
     long = pd.read_csv(tmp_path / "one" / "data" / "metrics_long.csv")
     assert set(long["phase"]) == {"val"}
@@ -215,7 +215,6 @@ def test_more_metrics_than_panels_continue_in_numbered_figures(cohort, tmp_path)
         metrics=names,
         phases=("val",),
         max_panels=5,
-        html_report=False,
     )
     bars = sorted(k for k in res["figures"] if k.startswith("cmp_metric_bars"))
     assert bars == ["cmp_metric_bars", "cmp_metric_bars_2", "cmp_metric_bars_3"]  # 5 + 5 + 4
@@ -224,7 +223,7 @@ def test_more_metrics_than_panels_continue_in_numbered_figures(cohort, tmp_path)
 
 def test_the_acceleration_sweep_is_drawn_for_each_metric_with_accelerations(phased, tmp_path):
     res = generate_comparison(
-        [phased], tmp_path / "sw", formats=("png",), dpi=60, metrics="all", html_report=False
+        [phased], tmp_path / "sw", formats=("png",), dpi=60, metrics="all"
     )
     assert res["figures"].get("acceleration_sweep_psnr") is not None
 
@@ -241,7 +240,6 @@ def test_learning_curves_for_many_metrics_continue_in_numbered_figures(cohort, t
         metrics=names,
         phases=("val",),
         max_panels=12,
-        html_report=False,
     )
     curves = sorted(k for k in res["figures"] if k.startswith("fig_1_2_learning_curves"))
     assert curves == [
@@ -258,12 +256,31 @@ def test_a_figure_list_is_drawn_and_all_attempts_every_figure(cohort, tmp_path):
     from spectramr.infrastructure.reporting import plotters
     from spectramr.infrastructure.reporting.comparison.figure_set import DRAWN_ELSEWHERE
 
-    one = generate_comparison([cohort], tmp_path / "one", baseline="base", formats=("png",), dpi=40,
-                              html_report=False, figures=["cmp_metric_bars"])
+    one = generate_comparison([cohort], tmp_path / "one", baseline="base", formats=("png",), dpi=40, figures=["cmp_metric_bars"])
     assert one["figures"]["cmp_metric_bars"] is not None and "cmp_mosaic" not in one["figures"]
     out = tmp_path / "all"
-    generate_comparison([cohort], out, baseline="base", formats=("png",), dpi=40, html_report=False,
+    generate_comparison([cohort], out, baseline="base", formats=("png",), dpi=40,
                         figures="all")
     ids = {a["id"] for a in json.loads((out / "report_manifest.json").read_text())["artifacts"]
            if a["kind"] == "figure"}
     assert set(plotters.list_available()) - DRAWN_ELSEWHERE <= ids
+
+
+def test_report_compare_puts_the_reverse_passes_of_one_run_side_by_side(tmp_path):
+    run = make_run(tmp_path, "exp_a_run")
+    add_inference_results(run, offset=0.0, skipped=False)
+    keyed = run / "inference" / "reverse_single_call_dc"
+    keyed.mkdir(parents=True)
+    add_inference_results(keyed, offset=2.0, skipped=False)
+    out = tmp_path / "cmp"
+    res = generate_comparison(
+        [run], out, formats=("png",), dpi=40, figures=["cmp_metric_bars"],
+        phases=("test",), metrics=["psnr"],
+    )
+    assert res["arms"] == ["exp_a_run", "exp_a_run@single_call_dc"]
+    table = pd.read_csv(out / "data" / "metrics_test.csv")
+    assert "exp_a_run@single_call_dc" in table.to_csv()
+    summary = (out / "comparison_summary.md").read_text()
+    assert "`inference/reverse_single_call_dc/` re-run (reverse-loop override)" in summary
+    runs = json.loads((out / "report_manifest.json").read_text())["runs"]
+    assert [r.get("test_dir") for r in runs] == [None, str(keyed)]

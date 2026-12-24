@@ -59,14 +59,6 @@ class ComplexSSMLayer(nn.Module):
         dt_min: float = 0.001,
         dt_max: float = 0.1,
     ) -> None:
-        """__init__.
-
-        Args:
-            d_model (int): Description.
-            d_state (int): Description.
-            dt_min (float): Description.
-            dt_max (float): Description.
-        """
         super().__init__()
         self.d_model = d_model
         self.d_state = d_state
@@ -176,14 +168,6 @@ class CVSSDBlock(nn.Module):
         expand: int = 2,
         dropout: float = 0.0,
     ) -> None:
-        """__init__.
-
-        Args:
-            d_model (int): Description.
-            d_state (int): Description.
-            expand (int): Description.
-            dropout (float): Description.
-        """
         super().__init__()
         self.d_model = d_model
         self.d_inner = d_model * expand
@@ -247,12 +231,6 @@ class ComplexLayerNorm(nn.Module):
     """
 
     def __init__(self, d_model: int, eps: float = 1e-6) -> None:
-        """__init__.
-
-        Args:
-            d_model (int): Description.
-            eps (float): Description.
-        """
         super().__init__()
         self.eps = eps
         self.gamma = nn.Parameter(torch.ones(d_model))
@@ -260,20 +238,7 @@ class ComplexLayerNorm(nn.Module):
         self.beta_imag = nn.Parameter(torch.zeros(d_model))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Apply complex layer norm.
-
-        forward method for ComplexLayerNorm.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Apply complex layer norm."""
         # Compute variance on magnitude
         var = (x.real**2 + x.imag**2).mean(dim=-1, keepdim=True)
 
@@ -305,14 +270,6 @@ class CVSSD(nn.Module):
         num_layers: int = 4,
         d_state: int = 16,
     ) -> None:
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            base_dim (int): Description.
-            num_layers (int): Description.
-            d_state (int): Description.
-        """
         super().__init__()
 
         # Project to embedding dimension

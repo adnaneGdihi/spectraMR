@@ -54,6 +54,12 @@ def rss_magnitude(x: torch.Tensor) -> torch.Tensor:
     return mag.unsqueeze(1)
 
 
+def _assert_finite(x: torch.Tensor, message: str) -> None:
+    """Raise ``ValueError`` on a non-finite ``x`` (one host sync per call)."""
+    if not torch.isfinite(x).all():
+        raise ValueError(message)
+
+
 def _check_layer_names(names: Any, owner: str) -> None:
     """Raise on a VGG19 layer name the index table does not know."""
     unknown = sorted(set(names) - set(VGG19_RELU_INDICES))
@@ -64,7 +70,7 @@ def _check_layer_names(names: Any, owner: str) -> None:
         )
 
 
-@register_loss(name="perceptual", aliases=["PerceptualLoss", "vgg", "content"], domain="image")
+@register_loss(name="perceptual", domain="image")
 class PerceptualLoss(MetricsAwareLossMixin, nn.Module):
     r"""Perceptual Loss using VGG19 features.
 
@@ -166,21 +172,7 @@ class PerceptualLoss(MetricsAwareLossMixin, nn.Module):
             y: Target image (real)
 
         Returns:
-            Scalar loss value, or tuple of (loss, metrics) if compute_metrics=True
-
-        forward method for PerceptualLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            y (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor | tuple[torch.Tensor, dict[str, float]]: Dictionary containing tensor outputs.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Scalar loss value, or tuple of (loss, metrics) if compute_metrics=True"""
         # Handle input range [-1, 1] -> [0, 1]
         if self.range_norm:
             x = (x + 1) / 2
@@ -198,6 +190,9 @@ class PerceptualLoss(MetricsAwareLossMixin, nn.Module):
         if y.shape[1] == 1:
             y = y.repeat(1, 3, 1, 1)
 
+        # Metrics read the [0, 1] RGB tensors, before ImageNet normalisation.
+        metric_x, metric_y = x, y
+
         # Normalize with ImageNet stats
         if self.use_input_norm:
             x = (x - self.mean) / self.std
@@ -206,12 +201,8 @@ class PerceptualLoss(MetricsAwareLossMixin, nn.Module):
         # A NaN or Inf here is the divergence signal. Returning a zero loss made
         # the term vanish on exactly the batches that carried it, and the run
         # continued with a corrupted model (2026-09-03, non-negotiable 3).
-        if not torch.isfinite(x).all():
-            raise ValueError(
-                "PerceptualLoss: non-finite values in the prediction after normalisation."
-            )
-        if not torch.isfinite(y).all():
-            raise ValueError("PerceptualLoss: non-finite values in the target after normalisation.")
+        _assert_finite(x, "PerceptualLoss: non-finite values in the prediction after normalisation.")
+        _assert_finite(y, "PerceptualLoss: non-finite values in the target after normalisation.")
 
         loss = torch.tensor(0.0, device=x.device)
 
@@ -226,7 +217,7 @@ class PerceptualLoss(MetricsAwareLossMixin, nn.Module):
                 )
 
         if self.compute_metrics_flag:
-            metrics = self.compute_metrics(x, y, loss)
+            metrics = self.compute_metrics(metric_x, metric_y, loss)
             return loss, metrics
         return loss
 
@@ -273,8 +264,8 @@ class PerceptualLoss(MetricsAwareLossMixin, nn.Module):
 
         # Add feature statistics if available
         with torch.no_grad():
-            pred_features = self.forward_to_layers(pred)
-            target_features = self.forward_to_layers(target)
+            pred_features = self._metric_features(pred)
+            target_features = self._metric_features(target)
 
             for layer_name, (pred_feat, target_feat) in zip(
                 pred_features.keys(),
@@ -286,6 +277,12 @@ class PerceptualLoss(MetricsAwareLossMixin, nn.Module):
                     metrics[f"feat_diff_{layer_name}"] = feat_diff
 
         return metrics
+
+    def _metric_features(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Layer features of a [0, 1] RGB tensor, ImageNet-normalised once."""
+        if self.use_input_norm:
+            x = (x - self.mean) / self.std
+        return {name: feat.detach() for name, feat in self._extract_features(x).items()}
 
     def forward_to_layers(self, x: torch.Tensor) -> dict[str, torch.Tensor | None]:
         """Extract features at specified layers.
@@ -317,12 +314,6 @@ class VGGFeatureExtractor(nn.Module):
     std: torch.Tensor
 
     def __init__(self, layers: list[str] | None = None, use_input_norm: bool = True) -> None:
-        """__init__.
-
-        Args:
-            layers (Any): Description.
-            use_input_norm (Any): Description.
-        """
         try:
             from torchvision import models
         except (ImportError, RuntimeError) as exc:  # pragma: no cover
@@ -370,25 +361,6 @@ class VGGFeatureExtractor(nn.Module):
         self.layer_indices = dict(VGG19_RELU_INDICES)
 
     def forward(self, x: torch.Tensor) -> list[torch.Tensor]:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            list[torch.Tensor]: Description.
-
-        forward method for VGGFeatureExtractor.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            list[torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         if x.shape[1] == 1:
             x = x.repeat(1, 3, 1, 1)
         if self.use_input_norm:
@@ -420,8 +392,7 @@ class VGGPerceptualLoss(nn.Module):
     std: torch.Tensor
 
     def __init__(self, feature_layers: list[int] | None = None, use_l1: bool = True) -> None:
-        """__init__.
-
+        """
         Args:
             feature_layers (list[int] | None): VGG layer indices for feature extraction.
                 Defaults to [3, 8, 17, 26, 35].
@@ -475,13 +446,6 @@ class VGGPerceptualLoss(nn.Module):
         # PerceptualLoss standard behavior.
 
         # Auto-detect complex multi-channel input [B, C, H, W] where C is even
-        """normalize.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-        """
         if x.is_complex() or x.shape[1] % 2 == 0:
             x = rss_magnitude(x)
 
@@ -492,27 +456,6 @@ class VGGPerceptualLoss(nn.Module):
         return (x - self.mean) / self.std
 
     def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            pred (Any): Description.
-            target (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for VGGPerceptualLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            pred (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         pred_norm = self.normalize(pred)
         target_norm = self.normalize(target)
 
@@ -528,7 +471,7 @@ class VGGPerceptualLoss(nn.Module):
         return loss
 
 
-@register_loss(name="dists", aliases=["DISTS", "structure_texture_loss"])
+@register_loss(name="dists")
 class DISTS(nn.Module):
     """Deep Image Structure and Texture Similarity Loss.
 
@@ -656,22 +599,7 @@ class DISTS(nn.Module):
             return_components: If True, return (loss, loss_structure, loss_texture)
 
         Returns:
-            loss: Scalar loss value
-
-        forward method for DISTS.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x_pred (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            x_target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            return_components (bool): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            loss: Scalar loss value"""
         # Ensure RGB
         # Auto-detect complex multi-channel input [B, C, H, W] where C is even
         if x_pred.is_complex() or x_pred.shape[1] % 2 == 0:
@@ -687,6 +615,14 @@ class DISTS(nn.Module):
         # Extract features
         features_pred = self._extract_features(x_pred)
         features_target = self._extract_features(x_target)
+        # A 1-pixel map has no finite difference and no unbiased variance: both are NaN.
+        smallest = min(min(f.shape[-2:]) for f in (*features_pred, *features_target))
+        if smallest < 2:
+            raise ValueError(
+                f"DISTS needs every VGG scale at least 2x2; input {tuple(x_pred.shape[-2:])} "
+                f"reaches {smallest} pixel(s) at the deepest scale, where the loss is NaN. "
+                "Use an input of at least 32x32."
+            )
 
         loss_s = torch.tensor(0.0, device=x_pred.device)  # Structure loss
         loss_t = torch.tensor(0.0, device=x_pred.device)  # Texture loss

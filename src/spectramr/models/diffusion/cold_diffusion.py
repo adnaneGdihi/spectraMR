@@ -3,6 +3,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from spectramr.config.schemas.enums import SchedulerTypes
+from spectramr.core.compute_device import resolve_torch_device
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
 from spectramr.infrastructure.physics.sampling import KSpaceAccelerator
 from spectramr.models.diffusion.schedulers.cold_mri_kspace_scheduler import (
@@ -38,26 +39,13 @@ class ColdDiffusion(Diffusion):
         sampling_steps: int = 1000,
         **kwargs,
     ):
-        # Set device intelligently - use CUDA if available, otherwise CPU
-        """__init__.
-
-        Args:
-            timesteps (int): Description.
-            beta_schedule (str): Description.
-            device (Optional[str]): Description.
-            degradation_type (str): Description.
-            cold_schedule (str): Description.
-            restoration_steps (int): Description.
-            frequency_weighting (bool): Description.
-            accelerator (Optional[KSpaceAccelerator]): Description.
-            model (Optional[nn.Module]): Description.
-            dc_method (str): Description.
-            dc_weight (float): Description.
-            sampler (str): Description.
-            sampling_steps (int): Description.
-        """
-        if device is None:
-            device = "cuda" if torch.cuda.is_available() else "cpu"
+        # The accelerated-run contract owns the choice: ``None``/"auto" raises on a GPU-less host
+        # instead of quietly yielding CPU; CPU only when the caller asks for it.
+        device = resolve_torch_device(
+            None if device is None else str(device),
+            pipeline="train",
+            source=f"{type(self).__name__}(device=)",
+        ).device
         self.device = device
 
         super().__init__(timesteps, beta_schedule, device)
@@ -168,24 +156,23 @@ class ColdDiffusion(Diffusion):
             noise = self.symmetrize_kspace(noise)
             return self.q_sample(x_start=x_0_pred, t=t, noise=noise)
         elif self.degradation_type == "kspace_mask":
-            if self.accelerator is None:
+            accelerator = self.accelerator
+            if accelerator is None:
                 # Fallback to legacy behavior if no accelerator provided
                 return self.apply_progressive_mask(x_0_pred, t, mask=mask)
 
-            # Use the consistent accelerator logic
-            # x_0_pred is (B, C, H, W)
-            # We need to apply mask for each item in batch based on its t
-            B = x_0_pred.shape[0]
-            out = torch.zeros_like(x_0_pred)
-            for i in range(B):
-                timestep = t[i].item()
-                mask = self.accelerator.get_acceleration_mask(
-                    x_0_pred.shape[1:],
-                    timestep,
-                    device=x_0_pred.device,  # (C, H, W)
-                )
-                out[i] = x_0_pred[i] * mask
-            return out
+            # One mask per distinct timestep, gathered per sample: a batch at one rung builds one mask,
+            # and the timesteps cross to the host once instead of once per sample.
+            steps, inverse = torch.unique(t.reshape(-1), return_inverse=True)
+            masks = torch.stack(
+                [
+                    accelerator.get_acceleration_mask(
+                        x_0_pred.shape[1:], timestep, device=x_0_pred.device
+                    )
+                    for timestep in steps.tolist()
+                ]
+            )
+            return (x_0_pred * masks[inverse]).to(x_0_pred.dtype)
         elif self.degradation_type == "blur":
             return self.gaussian_blur(x_0_pred, t)
         elif self.degradation_type == "physical":
@@ -263,33 +250,20 @@ class ColdDiffusion(Diffusion):
         t_norm = t.float() / self.timesteps
         sigma = max_sigma * t_norm
 
-        # Apply blur per image in batch
-        # We use a simple Gaussian kernel convolution
+        # One grouped conv for the whole batch: sample b's kernel (sigma_b) is applied to its own C
+        # channels. Samples with sigma <= 1e-3 pass through unchanged.
         B, C, H, W = x.shape
-        x_blurred = torch.zeros_like(x)
-
         kernel_size = 21
         padding = kernel_size // 2
 
-        for b in range(B):
-            s = sigma[b].item()
-            if s <= 1e-3:
-                x_blurred[b] = x[b]
-                continue
-
-            # Create kernel
-            k = torch.arange(kernel_size, device=x.device).float() - padding
-            k = torch.exp(-(k**2) / (2 * s**2))
-            k = k / k.sum()
-            k_2d = k[:, None] * k[None, :]
-            k_2d = k_2d.expand(C, 1, kernel_size, kernel_size)
-
-            # Convolve
-            x_in = x[b].unsqueeze(0)  # (1, C, H, W)
-            x_out = F.conv2d(x_in, k_2d, padding=padding, groups=C)
-            x_blurred[b] = x_out.squeeze(0)
-
-        return x_blurred
+        blur = sigma > 1e-3
+        s = sigma.clamp_min(1e-3).view(B, 1)
+        k = torch.arange(kernel_size, device=x.device).float() - padding
+        k = torch.exp(-(k[None, :] ** 2) / (2 * s**2))
+        k = k / k.sum(dim=1, keepdim=True)
+        k_2d = (k[:, :, None] * k[:, None, :]).repeat_interleave(C, dim=0).unsqueeze(1)
+        out = F.conv2d(x.reshape(1, B * C, H, W), k_2d, padding=padding, groups=B * C)
+        return torch.where(blur.view(B, 1, 1, 1), out.view(B, C, H, W), x)
 
     def apply_progressive_physics(self, x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
         """Apply progressive physical artifacts in image space.
@@ -366,13 +340,6 @@ class ColdDiffusion(Diffusion):
 
         # Helper to extract prediction
         def get_pred(res):
-            """get_pred.
-
-            Args:
-                res (Any): Description.
-            Returns:
-                Any: Description.
-            """
             return res[0] if isinstance(res, tuple) else res
 
         # For Cold Diffusion, the model directly predicts x_0.
@@ -801,12 +768,6 @@ class MetalDegradation(nn.Module):
     """
 
     def __init__(self, shape: tuple[int, int], total_steps: int = 1000):
-        """__init__.
-
-        Args:
-            shape (tuple[int, int]): Description.
-            total_steps (int): Description.
-        """
         super().__init__()
         self.shape = shape
         self.total_steps = total_steps
@@ -819,21 +780,7 @@ class MetalDegradation(nn.Module):
             t: Current timestep
 
         Returns:
-            Degraded tensor
-
-        forward method for MetalDegradation.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Degraded tensor"""
         if isinstance(t, torch.Tensor):
             t_val = t.flatten()[0].item()
         else:

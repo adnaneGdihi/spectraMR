@@ -24,6 +24,7 @@ import torch.nn as nn
 from spectramr.infrastructure.training.builders.optimization_builder import (
     OptimizationBuilder,
 )
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.schrodinger_bridge_strategy import (
     BlochSchrodingerBridgeStrategy,
 )
@@ -58,6 +59,7 @@ def _make_config() -> MagicMock:
     config.optimization.precision.dtype = "float32"
     # schema defaults; bare MagicMock fails StandardOptimizerStepper's raise-on-unknown
     config.optimization.gradient.clip.enabled = False
+    config.optimization.gradient.activation_offload = "none"
     config.optimization.gradient.clip.method = "norm"
     config.optimization.gradient.clip.value = 1.0
     config.device = "cpu"
@@ -86,7 +88,7 @@ def _make_config() -> MagicMock:
                 "lambda_l1",
                 "lambda_l2",
                 "lambda_energy_conservation",
-                "lambda_frequency_domain",
+                "lambda_frequency_domain_consistency",
                 "lambda_hfen",
                 "lambda_rician_consistency",
             ):
@@ -99,7 +101,7 @@ def _make_config() -> MagicMock:
                 "enable_l1",
                 "enable_l2",
                 "enable_energy_conservation",
-                "enable_frequency_domain",
+                "enable_frequency_domain_consistency",
                 "enable_hfen",
                 "enable_rician_consistency",
             ):
@@ -178,11 +180,28 @@ def _batch(b: int = 2, c: int = 3, h: int = 8, w: int = 8) -> dict[str, torch.Te
     return {"source": src, "target": tgt}
 
 
+def _step(raw: dict, epoch: int = 0) -> dict:
+    """The production calling convention: prepared tensors plus the loop's TrainingBatch."""
+    from spectramr.data.batch_types import BatchAdapter
+
+    x_in = raw["input"] if "input" in raw else torch.zeros_like(raw["target"])
+    batch = BatchAdapter.from_dict({**raw, "input": x_in})
+    return {"input_batch": x_in, "target_batch": raw["target"], "epoch": epoch, "batch": batch}
+
+
+
 class TestComputeLosses:
+    def test_none_generator_raises_instead_of_a_zero_loss(self) -> None:
+        env, _ = _make_env()
+        strat = BlochSchrodingerBridgeStrategy(env=env, lambda_bloch=0.1)
+        strat.env.generator = None
+        with pytest.raises(RuntimeError, match="generator is None"):
+            strat._compute_losses_impl(**_step(_batch()))
+
     def test_returns_total_and_bloch_keys(self) -> None:
         env, _ = _make_env()
         strat = BlochSchrodingerBridgeStrategy(env=env, lambda_bloch=0.1)
-        out = strat._compute_losses_impl(input_batch=_batch())
+        out = strat._compute_losses_impl(**_step(_batch()))
         assert "loss_total" in out
         assert "loss_sb_velocity" in out
         assert "loss_bloch_manifold" in out
@@ -196,7 +215,7 @@ class TestComputeLosses:
         env, _ = _make_env()
         torch.manual_seed(0)
         strat = BlochSchrodingerBridgeStrategy(env=env, lambda_bloch=0.0)
-        out = strat._compute_losses_impl(input_batch=_batch())
+        out = strat._compute_losses_impl(**_step(_batch()))
         assert torch.allclose(out["loss_total"], out["loss_sb_velocity"])
         # the manifold term is computed but contributes zero
         assert out["loss_bloch_manifold"].item() == pytest.approx(0.0, abs=0.0) or (
@@ -208,12 +227,12 @@ class TestComputeLosses:
         torch.manual_seed(1)
         strat0 = BlochSchrodingerBridgeStrategy(env=env, lambda_bloch=0.0)
         torch.manual_seed(1)
-        out0 = strat0._compute_losses_impl(input_batch=_batch())
+        out0 = strat0._compute_losses_impl(**_step(_batch()))
         env2, _ = _make_env()
         torch.manual_seed(1)
         strat1 = BlochSchrodingerBridgeStrategy(env=env2, lambda_bloch=1.0)
         torch.manual_seed(1)
-        out1 = strat1._compute_losses_impl(input_batch=_batch())
+        out1 = strat1._compute_losses_impl(**_step(_batch()))
         # bloch term is non-negative; with the same RNG the velocity part matches,
         # so total with λ>0 must be >= total at λ=0.
         assert out1["loss_total"].item() >= out0["loss_total"].item() - 1e-6
@@ -228,7 +247,7 @@ class TestComputeLosses:
             "geodesic_distance",
             wraps=strat.manifold.geodesic_distance,
         ) as spy:
-            strat._compute_losses_impl(input_batch=_batch())
+            strat._compute_losses_impl(**_step(_batch()))
         assert spy.call_count >= 1
 
     def test_non_three_channel_raises_when_penalty_active(self) -> None:
@@ -246,11 +265,12 @@ class TestComputeLosses:
         b["source"] = b["source"][:, :1]
         b["target"] = b["target"][:, :1]
         with pytest.raises(ValueError, match=r"3, H, W|lambda_bloch"):
-            strat._compute_losses_impl(input_batch=b)
+            strat._compute_losses_impl(**_step(b))
 
     def test_two_channel_raises_when_penalty_active(self) -> None:
         """The frontier arm ships out_channels=2; that path must raise too."""
         strat = object.__new__(BlochSchrodingerBridgeStrategy)
+        strat.loop_state = LoopState()
         strat.lambda_bloch = 0.1
         with pytest.raises(ValueError):
             strat._bloch_manifold_penalty(torch.zeros(1, 2, 4, 4))
@@ -263,7 +283,7 @@ class TestComputeLosses:
         b = _batch(c=1)
         b["source"] = b["source"][:, :1]
         b["target"] = b["target"][:, :1]
-        out = strat._compute_losses_impl(input_batch=b)
+        out = strat._compute_losses_impl(**_step(b))
         assert out["loss_bloch_manifold"].item() == pytest.approx(0.0)
         assert torch.allclose(out["loss_total"], out["loss_sb_velocity"])
 
@@ -283,16 +303,15 @@ class TestBlochCacheWiring:
 
     def test_cache_query_does_not_invoke_per_point_fisher(self) -> None:
         """With the cache built, a metric query must NOT call the per-voxel
-        ``_fisher_at_single_point`` autograd path (that is the hot-loop the fix
-        removes)."""
+        ``_fisher_at_points`` autograd path."""
         env, _ = _make_env()
         strat = BlochSchrodingerBridgeStrategy(env=env, lambda_bloch=0.1)
         with patch.object(
             strat.manifold,
-            "_fisher_at_single_point",
-            wraps=strat.manifold._fisher_at_single_point,
+            "_fisher_at_points",
+            wraps=strat.manifold._fisher_at_points,
         ) as spy:
-            strat._compute_losses_impl(input_batch=_batch())
+            strat._compute_losses_impl(**_step(_batch()))
         assert spy.call_count == 0, (
             "cache path must not fall back to per-voxel autograd in the loop"
         )
@@ -344,7 +363,7 @@ class TestForwardTypeErrorNotSwallowed:
         )
         strat = BlochSchrodingerBridgeStrategy(env=env, lambda_bloch=0.0)
         with pytest.raises(TypeError, match="genuine in-forward bug"):
-            strat._compute_losses_impl(input_batch=_batch())
+            strat._compute_losses_impl(**_step(_batch()))
 
     def test_generator_accepts_time_detection(self) -> None:
         cls = BlochSchrodingerBridgeStrategy
@@ -389,13 +408,20 @@ def test_it_declares_its_own_loss_ownership() -> None:
 
 def _bridge_bare(weight: float, losses: dict) -> BlochSchrodingerBridgeStrategy:
     s = object.__new__(BlochSchrodingerBridgeStrategy)
+    s.loop_state = LoopState()
     s.device = torch.device("cpu")
     s.lambda_bloch = 0.0
     s._sigma = lambda t: torch.zeros_like(t)  # type: ignore[method-assign]
     s._sigma_dot = lambda t: torch.zeros_like(t)  # type: ignore[method-assign]
-    s._resolve_legacy_batch = lambda input_batch, kwargs: input_batch  # type: ignore[method-assign]
+    s._resolve_legacy_batch = lambda input_batch, kwargs: kwargs.get("batch")  # type: ignore[method-assign]
     entry = SimpleNamespace(name="l1", weight=weight, enabled=True, role="target")
-    s.config = SimpleNamespace(losses=SimpleNamespace(image_losses=[entry]))
+    s.config = SimpleNamespace(
+        losses=SimpleNamespace(
+            image_losses=[entry],
+            # past warm-up: l1 is warm-up gated by default and the fold obeys the gate
+            reconstruction=SimpleNamespace(warmup_iterations=0, warmup_losses=None),
+        )
+    )
     s.env = SimpleNamespace(generator=lambda x: torch.zeros_like(x), losses=losses)
     return s
 
@@ -413,10 +439,10 @@ def test_bridge_declared_image_loss_is_folded_onto_the_endpoint_estimate() -> No
     weight = 0.5
 
     torch.manual_seed(2)
-    loss_off = _bridge_bare(weight, {})._compute_losses_impl(input_batch=batch)["loss_total"]
+    loss_off = _bridge_bare(weight, {})._compute_losses_impl(**_step(batch))["loss_total"]
 
     torch.manual_seed(2)
-    out = _bridge_bare(weight, {"l1": l1})._compute_losses_impl(input_batch=batch)
+    out = _bridge_bare(weight, {"l1": l1})._compute_losses_impl(**_step(batch))
 
     assert "loss_l1" in out
     ((pred, target),) = calls
@@ -424,3 +450,71 @@ def test_bridge_declared_image_loss_is_folded_onto_the_endpoint_estimate() -> No
     # x1_hat = x0 + pred, and the generator here returns zeros, so pred is x0 itself.
     assert torch.equal(pred, x0)
     assert torch.allclose(out["loss_total"] - loss_off, weight * (pred - x1).abs().mean())
+
+
+def _x1_hat_seen(**raw: torch.Tensor) -> torch.Tensor:
+    """The endpoint estimate the declared image loss is handed (x0 + 0, the generator returns zeros)."""
+    seen: list[torch.Tensor] = []
+
+    def l1(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        seen.append(pred)
+        return (pred - target).abs().mean()
+
+    _bridge_bare(0.5, {"l1": l1})._compute_losses_impl(**_step(raw))
+    return seen[0]
+
+
+def test_bridge_without_a_source_starts_from_noise_not_from_the_input() -> None:
+    """Item 27: the arm declares a noise-to-image bridge; the measurement is not x0."""
+    x_in, x1 = torch.randn(2, 1, 8, 8), torch.randn(2, 1, 8, 8)
+    x0 = _x1_hat_seen(input=x_in, target=x1)
+    assert x0.shape == x1.shape and not torch.equal(x0, x_in)
+    assert not torch.equal(x0, _x1_hat_seen(input=x_in, target=x1))  # a fresh draw per step
+
+
+def test_bridge_with_a_published_source_starts_from_it() -> None:
+    src, x1 = torch.randn(2, 1, 8, 8), torch.randn(2, 1, 8, 8)
+    assert torch.equal(_x1_hat_seen(input=torch.randn(2, 1, 8, 8), source=src, target=x1), src)
+
+
+def test_bridge_x1_is_the_prepared_target_not_the_raw_loader_target() -> None:
+    from spectramr.data.batch_types import BatchAdapter
+
+    seen: list[torch.Tensor] = []
+
+    def l1(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        seen.append(target)
+        return (pred - target).abs().mean()
+
+    x_in, prepared = torch.randn(2, 1, 8, 8), torch.randn(2, 1, 8, 8)
+    batch = BatchAdapter.from_dict({"input": x_in, "target": torch.randn(2, 2, 8, 8)})
+    _bridge_bare(0.5, {"l1": l1})._compute_losses_impl(
+        input_batch=x_in, target_batch=prepared, epoch=0, batch=batch
+    )
+    assert torch.equal(seen[0], prepared)
+
+
+def test_bridge_validation_integrates_from_seeded_noise_not_from_the_input() -> None:
+    class _Zero(torch.nn.Module):
+        def forward(self, x, t):
+            return torch.zeros_like(x)
+
+    s = object.__new__(BlochSchrodingerBridgeStrategy)
+    s.loop_state = LoopState()
+    s.env = SimpleNamespace(generator=_Zero())
+    s.config = SimpleNamespace(
+        validation=SimpleNamespace(
+            sampling=SimpleNamespace(steps=None), loader=SimpleNamespace(chunk_size=8)
+        ),
+        training=SimpleNamespace(diffusion=SimpleNamespace(model_fields_set=set(), sampling_steps=100)),
+        undersampling=None,
+    )
+    s._resolve_validation_sampling_steps = lambda: None
+    x_in, tgt = torch.randn(2, 1, 8, 8), torch.randn(2, 1, 8, 8)
+
+    def run(batch_idx: int) -> torch.Tensor:
+        return s._generate_validation_prediction(x_in, tgt, None, None, {"batch_idx": batch_idx})
+
+    first = run(0)
+    assert torch.equal(first, run(0)) and not torch.equal(first, run(1))
+    assert not torch.equal(first, x_in)

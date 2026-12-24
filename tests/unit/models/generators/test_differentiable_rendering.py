@@ -9,7 +9,6 @@ import torch
 import yaml
 
 from spectramr.models.generators.differentiable_rendering import DifferentiableRenderingGenerator
-from spectramr.models.registry import is_strict_kwargs
 
 _ARM = (
     Path(__file__).resolve().parents[4]
@@ -32,10 +31,6 @@ def _build(model_kwargs: dict):
     model = settings.model.model_copy(update={"model_kwargs": model_kwargs})
     config = settings.model_copy(update={"model": model})
     return ModelBuilder(config, "cpu").build_generator()._models["generator"]
-
-
-def test_registered_strict() -> None:
-    assert is_strict_kwargs("differentiable_rendering")
 
 
 def test_arm_builds_and_the_renderer_fires() -> None:

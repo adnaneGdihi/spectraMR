@@ -16,11 +16,6 @@ class SpatialEncoder(nn.Module):
     """Encode spatial coordinates with positional encoding."""
 
     def __init__(self, num_freqs: int = 6):
-        """__init__.
-
-        Args:
-            num_freqs (int): Description.
-        """
         super().__init__()
         self.num_freqs = num_freqs
         # Output dim: 3 + 2 * 3 * num_freqs (original + sin/cos per freq)
@@ -31,20 +26,7 @@ class SpatialEncoder(nn.Module):
         Args:
             coords: [B, N, 3] spatial coords
         Returns:
-            encoded: [B, N, out_dim]
-
-        forward method for SpatialEncoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            coords (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            encoded: [B, N, out_dim]"""
         encoded = [coords]
         for i in range(self.num_freqs):
             freq = 2**i * torch.pi
@@ -57,11 +39,6 @@ class CardiacODEFunc(nn.Module):
     """Cardiac motion dynamics (velocity field)."""
 
     def __init__(self, hidden_dim: int = 128):
-        """__init__.
-
-        Args:
-            hidden_dim (int): Description.
-        """
         super().__init__()
         self.net = nn.Sequential(
             nn.Linear(4, hidden_dim),  # (x, y, z, t)
@@ -77,21 +54,7 @@ class CardiacODEFunc(nn.Module):
             t: [1] current time
             coords: [B*N, 3] spatial coordinates
         Returns:
-            velocities: [B*N, 3]
-
-        forward method for CardiacODEFunc.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            t (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            coords (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            velocities: [B*N, 3]"""
         t_expanded = t.expand(coords.shape[0], 1)
         coords_t = torch.cat([coords, t_expanded], dim=-1)
         return self.net(coords_t)
@@ -101,12 +64,6 @@ class DynamicNeRF(nn.Module):
     """4D Implicit Neural Representation with Neural ODE for cardiac motion."""
 
     def __init__(self, hidden_dim: int = 256, out_channels: int = 1):
-        """__init__.
-
-        Args:
-            hidden_dim (int): Description.
-            out_channels (int): Description.
-        """
         super().__init__()
         self.spatial_encoder = SpatialEncoder(num_freqs=6)
 
@@ -132,21 +89,7 @@ class DynamicNeRF(nn.Module):
             use_ode: Whether to integrate ODE (for physics regularization)
 
         Returns:
-            Intensity [B, N, out_channels]
-
-        forward method for DynamicNeRF.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            coords_t (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            _use_ode (bool): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Intensity [B, N, out_channels]"""
         coords, t = coords_t[..., :3], coords_t[..., 3:4]
 
         # Encode spatial coordinates
@@ -207,14 +150,6 @@ class PININR(nn.Module, IGenerator):
         hidden_dim: int = 256,
         _temporal_dim: int = 64,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            hidden_dim (int): Description.
-            _temporal_dim (int): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -223,29 +158,12 @@ class PININR(nn.Module, IGenerator):
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "PININR"
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return sum(p.numel() for p in self.parameters())
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         return input_shape
 
     def generate(self, z: torch.Tensor, **kwargs) -> torch.Tensor:
@@ -259,20 +177,7 @@ class PININR(nn.Module, IGenerator):
             x: Spatio-temporal coordinates [B, N, 4] or [B, C, T, H, W] or [B, C, H, W]
 
         Returns:
-            Predicted intensity
-
-        forward method for PININR.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Predicted intensity"""
         if x.dim() == 5:  # [B, C, T, H, W] - 4D cardiac data
             B, C, T, H, W = x.shape
             device = x.device

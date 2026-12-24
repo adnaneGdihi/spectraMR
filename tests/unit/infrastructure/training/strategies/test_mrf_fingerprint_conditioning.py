@@ -20,9 +20,11 @@ import pytest
 import torch
 import torch.nn as nn
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.mrf_kspace_strategies import (
     RiemannianMRFDiffusionStrategy,
 )
+from tests.utils.weight_table_stub import weight_table
 
 
 class _Score(nn.Module):
@@ -40,8 +42,11 @@ class _Score(nn.Module):
 
 def _strategy(model):
     s = object.__new__(RiemannianMRFDiffusionStrategy)
+    s.loop_state = LoopState()
+    s._loss_weight_table = weight_table({"l2": 1.0})
     s.sigma_min = 1e-2
     s.sigma_max = 1.0
+    s._mse_weight = 1.0
     s.env = types.SimpleNamespace(generator=model)
     return s
 

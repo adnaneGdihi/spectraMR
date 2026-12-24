@@ -61,6 +61,15 @@ PASS, FAIL, UNRUNNABLE = "PASS", "FAIL", "UNRUNNABLE"
 #: local meaning -- this runner *is* the aggregation.
 AGGREGATOR_JOBS = frozenset({"required"})
 
+#: ``uses:`` actions that only provision the environment the local interpreter replaces.
+#: Any other ``uses:`` step is a CHECK: it runs through ``LOCAL_EQUIVALENTS`` or is
+#: reported UNRUNNABLE, never dropped -- dropping it read gitleaks as a pass.
+PROVISIONING_ACTIONS = frozenset({"actions/checkout", "actions/setup-python", "./.github/actions/setup-env"})
+LOCAL_EQUIVALENTS: dict[str, tuple[str, str]] = {
+    "gitleaks/gitleaks-action": (
+        "gitleaks", 'gitleaks git --no-banner --redact --log-opts="${BASE}..${HEAD}" .'),
+}
+
 _PIP_INSTALL = re.compile(r"^\s*(?:pip|pip3|python -m pip)\s+install\s+(?P<args>.+)$")
 _SUPPORTED_IF = re.compile(r"^steps\.(?P<step>[\w-]+)\.outputs\.(?P<key>[\w-]+)\s*==\s*'(?P<val>[^']*)'$")
 
@@ -133,7 +142,16 @@ def plan_jobs(workflow: dict, only: set[str] | None = None) -> list[JobPlan]:
         plan = JobPlan(name=name)
         for step in job.get("steps", []) or []:
             if "run" not in step:
-                continue  # `uses:` -- provisioning, see module docstring
+                action = str(step.get("uses", "")).split("@", 1)[0]
+                if action in PROVISIONING_ACTIONS:
+                    continue  # see module docstring
+                label = step.get("name") or action
+                if action in LOCAL_EQUIVALENTS:
+                    tool, command = LOCAL_EQUIVALENTS[action]
+                    plan.steps.append({"name": label, "run": command, "_requires": [tool]})
+                else:
+                    plan.steps.append({"name": label, "_unrunnable": f"uses: {action} has no local equivalent"})
+                continue
             packages = _pip_packages(step["run"])
             if packages is not None:
                 plan.requires.extend(packages)
@@ -200,6 +218,11 @@ def run_job(plan: JobPlan, repo: Path, base_env: dict[str, str], echo: bool) -> 
     outputs: dict[str, dict[str, str]] = {}
     for step in plan.steps:
         label = step.get("name") or "(unnamed)"
+        absent = [t for t in step.get("_requires", []) if not shutil.which(t, path=base_env.get("PATH"))]
+        if "_unrunnable" in step or absent:
+            detail = step.get("_unrunnable") or f"step requires {', '.join(absent)}; not installed"
+            results.append(StepResult(plan.name, label, UNRUNNABLE, detail))
+            continue
         if not _should_run(step, outputs):
             results.append(StepResult(plan.name, label, PASS, "condition false; step not applicable"))
             continue

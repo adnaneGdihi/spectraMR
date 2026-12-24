@@ -47,7 +47,6 @@ from spectramr.models.losses.registry import register_loss
 
 @register_loss(
     name="tropical_semiring_consistency",
-    aliases=["tropical_mrf_consistency", "tropical_quantitative_consistency"],
     domain="image",
 )
 class TropicalSemiringConsistencyLoss(nn.Module):

@@ -15,15 +15,8 @@ import logging
 import numpy as np
 import torch
 
+from spectramr.infrastructure.physics.nufft import dispatch as nufft_dispatch
 from spectramr.infrastructure.physics.registry import BaseForwardOperator, register_operator
-
-try:
-    import torchkbnufft as tkbn
-
-    TORCHKBNUFFT_AVAILABLE = True
-except ImportError:
-    TORCHKBNUFFT_AVAILABLE = False
-    tkbn = None
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +42,7 @@ class NUFFTOperator(BaseForwardOperator):
         normalized: bool = True,
         n_segments: int = 6,
         dt: float = 4e-6,  # Dwell time in seconds (4 µs typical)
+        backend: str = "native",
     ):
         """Initialize NUFFT operator.
 
@@ -59,11 +53,11 @@ class NUFFTOperator(BaseForwardOperator):
             normalized: Whether to use normalized FFT
             n_segments: Number of time segments for B0 correction (6-10 typical)
             dt: Dwell time in seconds (4e-6 = 4µs typical for clinical)
+            backend: ``data.nufft_backend``: 'native' or 'cuda'
         """
         super().__init__()
-        if not TORCHKBNUFFT_AVAILABLE:
-            raise ImportError("torchkbnufft is required for NUFFTOperator")
-
+        nufft_dispatch.check(backend)
+        self.backend = backend
         self.traj = traj
         self.dcf = dcf
         self.im_size = im_size
@@ -71,9 +65,13 @@ class NUFFTOperator(BaseForwardOperator):
         self.n_segments = n_segments
         self.dt = dt
 
-        # Create NUFFT objects
-        self.nufft_obj = tkbn.KbNufft(im_size=im_size)
-        self.adj_nufft_obj = tkbn.KbNufftAdjoint(im_size=im_size)
+    def forward_at(self, x: torch.Tensor, traj: torch.Tensor) -> torch.Tensor:
+        """Samples of ``x`` at ``traj`` on this operator's backend (the omega-gradient protocol)."""
+        return nufft_dispatch.forward(self.backend, x, traj)
+
+    def adjoint_at(self, y: torch.Tensor, traj: torch.Tensor) -> torch.Tensor:
+        """The adjoint of :meth:`forward_at` onto ``im_size``."""
+        return nufft_dispatch.adjoint(self.backend, y, traj, self.im_size)
 
     def _get_time_vector(self, n_points: int, device: torch.device) -> torch.Tensor:
         """Create readout time vector.
@@ -89,8 +87,7 @@ class NUFFTOperator(BaseForwardOperator):
 
     def _validate_setup(self) -> None:
         """Validate operator setup."""
-        if not TORCHKBNUFFT_AVAILABLE:
-            raise ImportError("torchkbnufft is required for NUFFTOperator")
+        nufft_dispatch.check(self.backend)
 
     def forward(
         self,
@@ -124,7 +121,7 @@ class NUFFTOperator(BaseForwardOperator):
             img_coil = img
 
         # Apply NUFFT
-        kspace = self.nufft_obj(img_coil, self.traj)
+        kspace = self.forward_at(img_coil, self.traj)
 
         if mask is not None:
             kspace = kspace * mask
@@ -177,7 +174,7 @@ class NUFFTOperator(BaseForwardOperator):
             img = self._adjoint_b0_corrected(kspace, smaps, b0_map)
         else:
             # Standard adjoint (no B0 correction)
-            img_coil = self.adj_nufft_obj(kspace, self.traj)
+            img_coil = self.adjoint_at(kspace, self.traj)
 
             if smaps is not None:
                 if combine_rss:
@@ -235,7 +232,7 @@ class NUFFTOperator(BaseForwardOperator):
             traj_seg = self.traj[..., start:end]
 
             # Reconstruct this segment
-            img_seg = self.adj_nufft_obj(kspace_seg, traj_seg)
+            img_seg = self.adjoint_at(kspace_seg, traj_seg)
 
             # Calculate center time for this segment (in seconds)
             t_center = ((start + end) / 2.0) * self.dt
@@ -282,5 +279,5 @@ class NUFFTOperator(BaseForwardOperator):
 register_operator(
     name="nufft",
     operator_class=NUFFTOperator,
-    config={"im_size": (256, 256), "normalized": True, "n_segments": 6},
+    config={"im_size": (256, 256), "normalized": True, "n_segments": 6, "backend": "native"},
 )

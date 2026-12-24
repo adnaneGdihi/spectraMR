@@ -46,7 +46,7 @@ NOT_CARRIED: tuple[tuple[str, str], ...] = (
     ),
     (
         "the config",
-        "meta.config_fingerprint records it, but no resume compares it to the "
+        "meta.manifest.run.config_fingerprint records it, but no resume compares it to the "
         "resumed config, so an edited YAML resumes silently",
     ),
 )
@@ -84,6 +84,7 @@ def report(path: Path) -> int:
     """
     state = codecs.read(path)
     meta = state["meta"]
+    run = meta["manifest"]["run"]
     size_mb = path.stat().st_size / (1024 * 1024)
 
     print(f"\nCheckpoint : {path.name}  ({size_mb:.1f} MB)")
@@ -96,8 +97,8 @@ def report(path: Path) -> int:
         f"best_metric={meta['best_metric']}"
     )
     print(
-        f"             config_fingerprint={meta['config_fingerprint']}  "
-        f"spectramr={meta['spectramr_version']}  git_sha={meta['git_sha']}"
+        f"             config_fingerprint={run['config_fingerprint']}  "
+        f"spectramr={meta['spectramr_version']}  git_sha={run['git_sha']}"
     )
 
     print("\nRESTORED BY A RESUME")

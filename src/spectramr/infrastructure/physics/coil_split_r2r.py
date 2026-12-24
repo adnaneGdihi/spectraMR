@@ -71,6 +71,7 @@ from typing import NamedTuple
 import torch
 
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
+from spectramr.infrastructure.physics.native_linalg import hermitian_eigh
 
 __all__ = [
     "VALID_WHITENING",
@@ -118,7 +119,7 @@ def whitener(covariance: torch.Tensor | None, num_coils: int) -> torch.Tensor:
     if cov.shape != (num_coils, num_coils):
         raise ValueError(f"covariance {tuple(cov.shape)} does not describe {num_coils} coils.")
     cov = (cov + cov.conj().transpose(-2, -1)) / 2
-    eigenvalues, eigenvectors = torch.linalg.eigh(cov)
+    eigenvalues, eigenvectors = hermitian_eigh(cov)
     if not bool((eigenvalues > 0).all()):
         raise ValueError(
             f"covariance is not positive-definite (eigenvalues {eigenvalues.tolist()}); "

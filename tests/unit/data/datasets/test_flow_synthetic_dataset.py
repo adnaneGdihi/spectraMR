@@ -8,12 +8,15 @@ import pytest
 import torch
 
 from spectramr.config.schemas.data import DataConfigSchema
-from spectramr.data.datasets.flow_sample import check_flow_sample
-from spectramr.data.datasets.flow_synthetic_dataset import create_flow_synthetic_datasets
+from spectramr.core.seeding import SeedPlan
+from spectramr.data.plane.datasets.flow_synthetic import FlowSyntheticDataset
+from spectramr.data.plane_spec.family_options import flow_synthetic_pair
 from spectramr.infrastructure.physics.fft_ops import ifftnc
 from spectramr.infrastructure.physics.signal_models.flow_encoding import referenced_decode_images
+from tests.utils.flow_contract import check_flow_sample
 
 GRID = (16, 24, 20)
+PLAN = SeedPlan(master=1)
 
 
 def _config(**block) -> DataConfigSchema:
@@ -38,8 +41,14 @@ def _config(**block) -> DataConfigSchema:
     )
 
 
+def create_flow_synthetic_datasets(data, train_tfm, val_tfm, plan, dataset_cls=FlowSyntheticDataset):
+    """The instantiator's ``flow_synthetic`` creator; transforms never apply to k-space dicts."""
+    del train_tfm, val_tfm
+    return flow_synthetic_pair(dataset_cls, data, plan)
+
+
 def _datasets(**block):
-    return create_flow_synthetic_datasets(_config(**block), None, None)
+    return create_flow_synthetic_datasets(_config(**block), None, None, PLAN)
 
 
 def test_items_honour_the_flow_contract() -> None:
@@ -109,27 +118,27 @@ def test_the_creator_refuses_inert_or_missing_blocks(data, match) -> None:
         update={k: getattr(_config(), k).model_copy(update=v) for k, v in data.items()}
     )
     with pytest.raises(ValueError, match=match):
-        create_flow_synthetic_datasets(cfg, None, None)
+        create_flow_synthetic_datasets(cfg, None, None, PLAN)
 
 
 def test_index_paths_are_refused_so_no_test_pass_scores_validation_phantoms() -> None:
     cfg = _config()
     source = cfg.source.model_copy(update={"test_index_path": "/data/test.json"})
     with pytest.raises(ValueError, match="test_index_path"):
-        create_flow_synthetic_datasets(cfg.model_copy(update={"source": source}), None, None)
+        create_flow_synthetic_datasets(cfg.model_copy(update={"source": source}), None, None, PLAN)
 
 
 def test_a_batch_survives_the_real_collate_adapter_and_validation_preprocess() -> None:
     """Every key comes back bit-identical through the path train/val batches take."""
+    from spectramr.data.axis_exposure import resolve_axes_for
     from spectramr.data.batch_types import BatchAdapter, reject_targetless_samples
     from spectramr.data.collation.strategies import CollateStrategyFactory
     from spectramr.data.collation.strategy_selector import CollationStrategySelector
     from spectramr.data.collation.unpad import split_padded_batches
-    from spectramr.data.datasets.axis_exposure import resolve_axes_for
-    from spectramr.pipelines.train import _preprocess_validation_tensor
+    from spectramr.pipelines.training.validation.staging import _preprocess_validation_tensor
 
     cfg = _config()
-    _, val = create_flow_synthetic_datasets(cfg, None, None)
+    _, val = create_flow_synthetic_datasets(cfg, None, None, PLAN)
     name = CollationStrategySelector.AUTO_SELECT_MAP[cfg.dataset_type]
     batch = CollateStrategyFactory.create(name).collate([val[2], val[3]])
     reference = {k: (v.clone() if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
@@ -137,8 +146,9 @@ def test_a_batch_survives_the_real_collate_adapter_and_validation_preprocess() -
     (batch,) = list(split_padded_batches([batch]))
     tb = BatchAdapter.from_dict(batch, axes=resolve_axes_for(cfg))
     reject_targetless_samples(tb, strategy="PhaseContrastReconStrategy")
-    tb = tb.to("cpu")
-    pipeline_cfg = types.SimpleNamespace(model=types.SimpleNamespace(spatial_dims=2), data=cfg)
+    from spectramr.config.schemas.model import ModelConfigSchema
+
+    pipeline_cfg = types.SimpleNamespace(model=ModelConfigSchema(spatial_dims=2), data=cfg)
     tb.input = _preprocess_validation_tensor(tb.input, pipeline_cfg)
     tb.target = _preprocess_validation_tensor(tb.target, pipeline_cfg)
 
@@ -155,3 +165,33 @@ def test_a_batch_survives_the_real_collate_adapter_and_validation_preprocess() -
         else:
             assert got == value, key
     assert reference["subject_id"] == ["val-000", "val-000"]
+
+
+def _first_target(plan: SeedPlan) -> torch.Tensor:
+    train, _ = create_flow_synthetic_datasets(_config(noise_std=0.1), None, None, plan)
+    return train[0]["target"]
+
+
+def test_the_phantom_follows_run_seeds_flow_synthetic_and_not_the_master_seed() -> None:
+    base = _first_target(SeedPlan(master=1))
+    torch.testing.assert_close(base, _first_target(SeedPlan(master=2)))
+    pinned = SeedPlan(master=1, overrides=(("flow_synthetic", 5),))
+    assert not torch.equal(base, _first_target(pinned))
+    torch.testing.assert_close(_first_target(pinned), _first_target(pinned))
+
+
+def test_the_retired_seed_key_names_its_replacement() -> None:
+    with pytest.raises(ValueError, match=r"run\.seeds\.flow_synthetic"):
+        _config(seed=0)
+
+
+def test_dataset_cls_selects_the_class_both_splits_are_built_from():
+    built = []
+
+    class _Stand:
+        def __init__(self, block, venc, scheme, split, plan):
+            built.append((split, venc, plan))
+
+    train, val = create_flow_synthetic_datasets(_config(), None, None, PLAN, dataset_cls=_Stand)
+    assert isinstance(train, _Stand) and isinstance(val, _Stand)
+    assert built == [("train", 1.5, PLAN), ("val", 1.5, PLAN)]

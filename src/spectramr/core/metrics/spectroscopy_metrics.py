@@ -12,44 +12,16 @@ from __future__ import annotations
 
 import torch
 import torch.nn as nn
+from jaxtyping import Float
 from torch import Tensor
 
 from spectramr.config.schemas.enums import Regime
 from spectramr.core.metrics.registry import register_metric
-
-try:
-    from beartype import beartype
-    from jaxtyping import Float, jaxtyped
-
-    JAXTYPING_AVAILABLE = True
-except ImportError:
-    JAXTYPING_AVAILABLE = False
-
-    def jaxtyped(fn):
-        """jaxtyped.
-
-        Args:
-            fn (Any): Description.
-        Returns:
-            Any: Description.
-        """
-        return fn
-
-    def beartype(fn):
-        """beartype.
-
-        Args:
-            fn (Any): Description.
-        Returns:
-            Any: Description.
-        """
-        return fn
+from spectramr.core.shape_contracts import shape_checked
 
 
-@register_metric(
-    "spectral_linewidth", aliases=["FWHM"], workflows=frozenset({Regime.SPECTROSCOPIC})
-)
-class SpectralLinewidth(nn.Module):
+@register_metric("spectral_linewidth", workflows=frozenset({Regime.SPECTROSCOPIC}))
+class SpectralLinewidth(nn.Module):  # type: ignore[misc]
     """Spectral Linewidth (FWHM) metric.
 
     Measures the Full Width at Half Maximum of spectral peaks.
@@ -64,11 +36,6 @@ class SpectralLinewidth(nn.Module):
         self,
         peak_threshold: float = 0.5,  # Fraction of max for peak detection
     ) -> None:
-        """__init__.
-
-        Args:
-            peak_threshold (float): Description.
-        """
         super().__init__()
         self.peak_threshold = peak_threshold
 
@@ -124,14 +91,13 @@ class SpectralLinewidth(nn.Module):
         else:
             fwhm = 0.0
 
-        return abs(fwhm.item()) if isinstance(fwhm, Tensor) else abs(fwhm)
+        return float(abs(fwhm.item()) if isinstance(fwhm, Tensor) else abs(fwhm))
 
-    @jaxtyped
-    @beartype
+    @shape_checked
     def forward(
         self,
         spectrum: Float[Tensor, "batch freq"],
-        freq_axis: Float[Tensor, freq] | None = None,
+        freq_axis: Float[Tensor, "freq"] | None = None,  # type: ignore[name-defined]  # noqa: UP037, F821
         ppm_range: tuple[float, float] = (0.0, 10.0),
     ) -> Float[Tensor, ""]:
         """Compute mean spectral linewidth.
@@ -143,21 +109,7 @@ class SpectralLinewidth(nn.Module):
 
         Returns:
             Mean FWHM across peaks (in ppm units)
-
-        forward method for SpectralLinewidth.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            spectrum (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            freq_axis (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            ppm_range (tuple[float, float]): Expected input tensor.
-
-        Returns:
-            Float[Tensor, '']: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """
         B, F = spectrum.shape
         device = spectrum.device
 
@@ -184,8 +136,8 @@ class SpectralLinewidth(nn.Module):
             return torch.tensor(0.0, device=device)
 
 
-@register_metric("crlb", aliases=["CRLB"], workflows=frozenset({Regime.SPECTROSCOPIC}))
-class CRLB(nn.Module):
+@register_metric("crlb", workflows=frozenset({Regime.SPECTROSCOPIC}))
+class CRLB(nn.Module):  # type: ignore[misc]
     """Cramér-Rao Lower Bound (CRLB) estimation.
 
     Estimates the theoretical lower bound on variance of metabolite
@@ -202,11 +154,6 @@ class CRLB(nn.Module):
         self,
         noise_estimation: str = "residual",  # 'residual' or 'baseline'
     ) -> None:
-        """__init__.
-
-        Args:
-            noise_estimation (str): Description.
-        """
         super().__init__()
         self.noise_estimation = noise_estimation
 
@@ -226,12 +173,11 @@ class CRLB(nn.Module):
 
         return noise_std.clamp(min=1e-8)
 
-    @jaxtyped
-    @beartype
+    @shape_checked
     def forward(
         self,
         spectrum: Float[Tensor, "batch freq"],
-        peak_amplitude: Float[Tensor, batch],
+        peak_amplitude: Float[Tensor, "batch"],  # type: ignore[name-defined]  # noqa: UP037, F821
         model_spectrum: Float[Tensor, "batch freq"] | None = None,
     ) -> Float[Tensor, ""]:
         """Compute %CRLB for metabolite quantification.
@@ -243,21 +189,7 @@ class CRLB(nn.Module):
 
         Returns:
             Mean %CRLB across batch
-
-        forward method for CRLB.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            spectrum (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            peak_amplitude (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            model_spectrum (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Float[Tensor, '']: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """
         noise_std = self._estimate_noise(spectrum, model_spectrum)
 
         # Simplified CRLB: the Cramer-Rao lower bound on a peak amplitude scales
@@ -271,10 +203,8 @@ class CRLB(nn.Module):
         return percent_crlb.mean().clamp(0.0, 200.0)
 
 
-@register_metric(
-    "freq_domain_snr", aliases=["FrequencyDomainSNR"], workflows=frozenset({Regime.SPECTROSCOPIC})
-)
-class FrequencyDomainSNR(nn.Module):
+@register_metric("freq_domain_snr", workflows=frozenset({Regime.SPECTROSCOPIC}))
+class FrequencyDomainSNR(nn.Module):  # type: ignore[misc]
     """Frequency Domain SNR for spectroscopy.
 
     Measures signal-to-noise ratio in the frequency domain,
@@ -286,12 +216,6 @@ class FrequencyDomainSNR(nn.Module):
         signal_ppm_range: tuple[float, float] = (1.8, 2.2),  # NAA range
         noise_ppm_range: tuple[float, float] = (9.0, 10.0),  # Noise region
     ) -> None:
-        """__init__.
-
-        Args:
-            signal_ppm_range (tuple[float, float]): Description.
-            noise_ppm_range (tuple[float, float]): Description.
-        """
         super().__init__()
         self.signal_ppm_range = signal_ppm_range
         self.noise_ppm_range = noise_ppm_range
@@ -310,12 +234,11 @@ class FrequencyDomainSNR(nn.Module):
         else:
             return 0, freq_axis.shape[0] - 1
 
-    @jaxtyped
-    @beartype
+    @shape_checked
     def forward(
         self,
         spectrum: Float[Tensor, "batch freq"],
-        freq_axis: Float[Tensor, freq] | None = None,
+        freq_axis: Float[Tensor, "freq"] | None = None,  # type: ignore[name-defined]  # noqa: UP037, F821
         ppm_range: tuple[float, float] = (0.0, 10.0),
     ) -> Float[Tensor, ""]:
         """Compute frequency domain SNR.
@@ -327,21 +250,7 @@ class FrequencyDomainSNR(nn.Module):
 
         Returns:
             SNR (higher is better)
-
-        forward method for FrequencyDomainSNR.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            spectrum (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            freq_axis (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            ppm_range (tuple[float, float]): Expected input tensor.
-
-        Returns:
-            Float[Tensor, '']: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """
         B, F = spectrum.shape
         device = spectrum.device
 

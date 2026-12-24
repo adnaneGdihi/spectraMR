@@ -1,6 +1,6 @@
 """Tests for ``ScoutAcquisitionTransform``.
 
-Targets ``spectramr.data.transforms.scout_acquisition`` — SCAS / idea 5
+Targets ``spectramr.data.plane.project.scout_acquisition`` — SCAS / idea 5
 §5.2 of ``TODO/integration_plan_ulf_cheap_fast_mri.md``.
 
 Plan acceptance criterion (§5.6):
@@ -23,10 +23,9 @@ from __future__ import annotations
 import numpy as np
 import pytest
 import torch
-import torchio as tio
 
-from spectramr.data.transforms.scout_acquisition import ScoutAcquisitionTransform
-
+import spectramr.data.plane as tio
+from spectramr.data.plane.project.scout_acquisition import ScoutAcquisitionTransform
 
 # ---------------------------------------------------------------------------
 # Construction
@@ -194,10 +193,12 @@ def test_scout_acquisition_is_registered_under_its_config_name() -> None:
     Before the registry it existed on disk with no way to be constructed from
     any config, so the consumer chain that reads its output was dead at link 0.
     """
-    from spectramr.data.transforms.registry import get_transform
+    from spectramr.data.chain.registry import get_transform
 
     entry = get_transform("scout_acquisition")
-    assert entry.cls is ScoutAcquisitionTransform
+    from spectramr.data.plane import project as plane_project
+
+    assert entry.cls is plane_project.ScoutAcquisitionTransform
     assert "scout" in entry.produces
 
 

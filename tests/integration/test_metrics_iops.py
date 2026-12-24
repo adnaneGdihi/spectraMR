@@ -19,7 +19,7 @@ class TestMetricsTrackerIOPS:
         """Verify headers are cached after first CSV access."""
         from spectramr.infrastructure.services.metrics_tracker import MetricsTracker
 
-        tracker = MetricsTracker(output_dir=str(tmp_path), save_images=False)
+        tracker = MetricsTracker(output_dir=str(tmp_path), save_images=False, device="cpu")
 
         csv_path = tracker.training_csv
 
@@ -36,7 +36,7 @@ class TestMetricsTrackerIOPS:
         """Verify subsequent appends use cache, not file reads."""
         from spectramr.infrastructure.services.metrics_tracker import MetricsTracker
 
-        tracker = MetricsTracker(output_dir=str(tmp_path), save_images=False)
+        tracker = MetricsTracker(output_dir=str(tmp_path), save_images=False, device="cpu")
 
         csv_path = tracker.training_csv
 
@@ -76,7 +76,7 @@ class TestMetricsTrackerDroppedWarning:
         """
         from spectramr.infrastructure.services.metrics_tracker import MetricsTracker
 
-        tracker = MetricsTracker(output_dir=str(tmp_path), save_images=False)
+        tracker = MetricsTracker(output_dir=str(tmp_path), save_images=False, device="cpu")
 
         csv_path = tracker.training_csv
 
@@ -105,7 +105,7 @@ class TestMetricsTrackerDroppedWarning:
         """Verify no warning when all metrics are in headers."""
         from spectramr.infrastructure.services.metrics_tracker import MetricsTracker
 
-        tracker = MetricsTracker(output_dir=str(tmp_path), save_images=False)
+        tracker = MetricsTracker(output_dir=str(tmp_path), save_images=False, device="cpu")
 
         csv_path = tracker.training_csv
 

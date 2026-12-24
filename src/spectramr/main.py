@@ -36,6 +36,8 @@ warnings.filterwarnings(
 # else: `torchrun -m spectramr.cli train-distributed` never imports this module, so
 # the multi-GPU path ran with every one of these unset and DeepSpeed's import
 # wrote into $HOME.
+from spectramr.core.cublas_workspace import ensure_cublas_workspace  # noqa: E402
+from spectramr.core.resources import cpu_resources  # noqa: E402
 from spectramr.infrastructure.config.cpu_threads import resolve_cpu_threads  # noqa: E402
 from spectramr.infrastructure.config.env_resolver import configure_cache_environment
 
@@ -43,30 +45,27 @@ configure_cache_environment()
 
 # Threads per rank come from the scheduler's grant (SPECTRAMR_CPU_THREADS overrides);
 # a run outside an allocation stays at 1.
-_CPU_THREADS = resolve_cpu_threads()
+_CPU_THREADS = resolve_cpu_threads(usable=cpu_resources()["usable_cores"])
 os.environ["OMP_NUM_THREADS"] = str(_CPU_THREADS)
 os.environ["MKL_NUM_THREADS"] = str(_CPU_THREADS)
 os.environ["OPENBLAS_NUM_THREADS"] = str(_CPU_THREADS)
 
-# CUDA memory configuration — MUST precede ``import torch``. PyTorch reads
-# ``PYTORCH_CUDA_ALLOC_CONF`` exactly once, when the CUDA caching allocator is
-# first initialised (at/just after import); an assignment placed *after* the
-# import is silently inert. This block used to sit below ``import torch``, so
-# ``expandable_segments:True`` never actually took effect and fragmentation OOMs
-# were not mitigated despite the setting being present — the
-# ``experiment_11_attention_wavelet_freq`` crash (2026-07-02): 2.88 GiB free on a
-# 31 GiB GPU yet a 132 MiB allocation failed with 329 MiB "reserved but
-# unallocated". Keep these three lines above ``import torch``.
-os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True,max_split_size_mb:512"
+# CUDA memory configuration — MUST precede ``import torch``: PyTorch reads ``PYTORCH_CUDA_ALLOC_CONF``
+# once, when the caching allocator initialises. No ``expandable_segments``: its cuMemMap/cuMemUnmap
+# remapping idled the GPU ~8% of a V100 training step (measured 3.07 s -> 2.84 s per step without it),
+# and the 512 MB split cap raised allocator retries 220 -> 244 by itself, so only the GC threshold stays.
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "garbage_collection_threshold:0.9"
 os.environ["CUDA_CACHE_MAXSIZE"] = "2147483648"  # 2GB max (configurable in future)
 os.environ["TORCH_CUDA_EAGER_CACHE_MANAGER"] = "1"
+# cuBLAS reads this when its handle is created; infer, predict and train all need it for determinism.
+ensure_cublas_workspace()
 import torch
 
-try:
-    torch.set_num_threads(_CPU_THREADS)
-except AttributeError:
-    pass  # PyTorch build without OpenMP support
-from spectramr.accelerator import initialize_accelerator
+from spectramr.accelerator import (  # noqa: E402
+    initialize_accelerator,
+    resolved_enable_cudnn,
+    resolved_fp32_precision,
+)
 
 # ``apply_overrides`` / ``_parse_value`` now live in the innermost ``config/``
 # layer (config/overrides.py) so ``pipelines/`` can import them rightward
@@ -74,6 +73,13 @@ from spectramr.accelerator import initialize_accelerator
 # ``from spectramr.main import apply_overrides`` / ``_parse_value`` keep working.
 from spectramr.config.overrides import _parse_value, apply_overrides  # noqa: F401
 from spectramr.config.settings import TrainingSettings
+from spectramr.core import native_runtime  # noqa: E402
+from spectramr.core.seeding import SeedPlan, install_plan  # noqa: E402
+from spectramr.core.worker_affinity import arm_worker_affinity  # noqa: E402
+
+# Sizes torch's and the extension's pools; the extension's is fixed by its first use, so this precedes any native call.
+native_runtime.configure_threads(_CPU_THREADS)
+native_runtime.configure_backend()
 
 # NOTE: ``run_training_pipeline`` is imported LAZILY — inside the two functions
 # that use it (``__common_train_setup`` / ``experiment_command``), never here at
@@ -88,27 +94,16 @@ from spectramr.config.settings import TrainingSettings
 logger = logging.getLogger(__name__)
 
 
+def _with_cli_seed(settings: "TrainingSettings", seed: int | None) -> "TrainingSettings":
+    """``--seed`` overrides ``run.seed`` before the settings reach the pipeline; ``0`` is a seed."""
+    return settings if seed is None else apply_overrides(settings, [f"run.seed={seed}"])
+
+
 def _apply_log_level(settings: "TrainingSettings") -> None:
     """Apply the config's declared log level now, not only once the container builds."""
     from spectramr.infrastructure.logging.log_policy import apply_logging_config
 
     apply_logging_config(settings.logging)
-
-
-def _resolved_determinism(settings) -> bool:
-    """Resolve ``training.deterministic`` (reproducible-by-default).
-
-    This is the single read point for the knob on the canonical entry path —
-    it feeds ``initialize_accelerator(deterministic=...)``, which owns the
-    cudnn/use_deterministic_algorithms policy. The hardcoded ``[AUDIT FIX]
-    Enforce Full Determinism`` blocks that used to override the policy after
-    every ``initialize_accelerator`` call (making this knob a pitfall-#15
-    silent no-op) are gone. An absent knob resolves True, preserving the
-    historically-forced deterministic behaviour.
-    """
-    training = getattr(settings, "training", None)
-    value = getattr(training, "deterministic", None) if training is not None else None
-    return True if value is None else bool(value)
 
 
 def _declared_device(settings: "TrainingSettings") -> str | None:
@@ -142,12 +137,15 @@ def begin_inference_run(
     pipeline: str,
     checkpoint_path: "str | os.PathLike[str] | None" = None,
     from_yaml: bool = False,
+    legacy_checkpoint_timesteps: int | None = None,
+    pe_gap_rule: str | None = None,
+    reverse_mode: str | None = None,
+    reverse_observed_input: str | None = None,
 ) -> "tuple[TrainingSettings, torch.device]":
     """Arm the ledger, load the SSOT config, and resolve the accelerator.
 
-    The single preamble for every inference-family verb. ``infer`` and
-    ``infer-dataset`` each carried a verbatim copy of it; ``predict`` carried
-    none of it -- it ran with no audit trail, no seed, no determinism policy,
+    The single preamble for every inference-family verb. ``infer`` carried a
+    verbatim copy of it; ``predict`` carried none of it -- it ran with no audit trail, no seed, no determinism policy,
     and a hardcoded ``or "cuda"`` that bypassed the accelerated-run contract
     (non-negotiable 9b). Extracting it is what makes ``predict``'s docstring
     claim -- "routes to the SAME entry point as ``infer``" -- true rather than
@@ -176,10 +174,26 @@ def begin_inference_run(
             )
 
             settings, _source = resolve_inference_settings(
-                config_path, checkpoint_path, from_yaml=from_yaml
+                config_path,
+                checkpoint_path,
+                from_yaml=from_yaml,
+                legacy_checkpoint_timesteps=legacy_checkpoint_timesteps,
+                pe_gap_rule=pe_gap_rule,
+                reverse_mode=reverse_mode,
+                reverse_observed_input=reverse_observed_input,
             )
+        elif legacy_checkpoint_timesteps is not None:
+            raise ValueError("--legacy-checkpoint-timesteps needs the checkpoint it describes")
+        elif pe_gap_rule is not None:
+            raise ValueError("--pe-gap-rule needs the checkpoint it describes")
         else:
-            settings = TrainingSettings.from_yaml(str(config_path))
+            from spectramr.infrastructure.validation.reverse_override import (
+                with_reverse_override,
+            )
+
+            settings = with_reverse_override(
+                TrainingSettings.from_yaml(str(config_path)), reverse_mode, reverse_observed_input
+            )
     except Exception as e:
         logger.error(f"Configuration Error: {e}")
         sys.exit(1)
@@ -195,12 +209,18 @@ def begin_inference_run(
     # this, the inference family never consulted the config at all, so the CPU
     # opt-out that ``resolve_compute_device``'s own error message advertises
     # ("set ``run.device: cpu``") was unreachable from ``infer``/``predict``.
-    return settings, initialize_accelerator(
+    plan = SeedPlan.from_settings(settings)
+    device = initialize_accelerator(
         device_str or _declared_device(settings),
-        settings.run.seed,
-        deterministic=_resolved_determinism(settings),
+        plan,
+        enable_cudnn=resolved_enable_cudnn(settings),
+        **resolved_fp32_precision(settings),
         pipeline=pipeline,
     )
+    arm_worker_affinity(settings.data.loader.worker_affinity, device)
+    # The inference family draws its validation seeds from the run plan too.
+    install_plan(plan)
+    return settings, device
 
 
 def __common_train_setup(args: argparse.Namespace, is_sanity_check: bool = False) -> None:
@@ -212,43 +232,25 @@ def __common_train_setup(args: argparse.Namespace, is_sanity_check: bool = False
     #    exists to catch. Ends up in ``resolved_config.json`` under ``_ledger``.
     from spectramr.core.execution_ledger import ExecutionLedger
 
-    ExecutionLedger.begin_run(source=str(args.config))
+    ledger = ExecutionLedger.begin_run(source=str(args.config))
 
     # 1. Load Configuration first (v6.0: seed in config.training.seed)
     try:
-        settings = TrainingSettings.from_yaml(str(args.config))
+        if getattr(args, "frozen_config", False):
+            from spectramr.infrastructure.validation.resolved_config_rebuild import (
+                regrade_settings,
+            )
+
+            settings, artifact = regrade_settings(getattr(args, "resume", None))
+            ledger.source = str(artifact)
+            logger.info("[config] re-grade settings from %s; %s is not read", artifact, args.config)
+        else:
+            settings = TrainingSettings.from_yaml(str(args.config))
     except Exception as e:
         logger.error(f"Configuration Error: {e}")
         sys.exit(1)
 
     _apply_log_level(settings)
-
-    # 2. Get seed: CLI override > run.seed (schema default 42).
-    # `training.seed` is a RAISE-posture rename (phase 4b), so the old
-    # getattr could never succeed and every path here silently used 42 --
-    # including predict/infer_dataset, which never reach train.py's reader.
-    seed = args.seed or settings.run.seed
-    # Device priority: CLI > training.device > run.device (declared only).
-    # The third leg used to read ``settings.device`` -- the *legacy* top-level
-    # spelling, which ``RENAMES`` retired to ``run.device`` with a RAISE posture
-    # on 2026-07-31. A config carrying it no longer validates, and one carrying
-    # the canonical ``run.device`` was never read here, so this leg had been
-    # permanently ``None`` and the canonical knob had no consumer on the train
-    # path at all (pitfall #15).
-    device = args.device or getattr(settings.training, "device", None) or _declared_device(settings)
-
-    # 3. Initialize Accelerator (Torch setup) with resolved seed.
-    # Determinism policy comes from the (now wired) training.deterministic
-    # knob; initialize_accelerator owns the cudnn flags +
-    # use_deterministic_algorithms(warn_only=True) — no post-hoc override.
-    # Device: heavy pipeline → accelerated or raise (never a silent CPU run).
-    pipeline_name = "sanity_check" if is_sanity_check else "train"
-    initialize_accelerator(
-        device,
-        seed,
-        deterministic=_resolved_determinism(settings),
-        pipeline=pipeline_name,
-    )
 
     # 2b. Apply overrides if provided
     if is_sanity_check:
@@ -257,7 +259,7 @@ def __common_train_setup(args: argparse.Namespace, is_sanity_check: bool = False
 
         sanity_overrides = [
             # Data Pipeline: Force batch size 1 to prevent CUDA OOM
-            "data.batch_size=1",
+            "data.loader.batch_size=1",
             # Data Pipeline: Batch isolation is handled in run_training_pipeline
             # Architecture & Regularization: Dropout/BatchNorm frozen via model.eval() in train loop
             "ema.enabled=False",
@@ -283,6 +285,37 @@ def __common_train_setup(args: argparse.Namespace, is_sanity_check: bool = False
     if hasattr(args, "override") and args.override:
         settings = apply_overrides(settings, args.override)
         _apply_log_level(settings)
+
+    # 3. Seed, device and accelerator AFTER the overrides, so ``-O`` reaches them.
+    # Get seed: CLI override > run.seed (schema default 42).
+    # `training.seed` is a RAISE-posture rename (phase 4b), so the old
+    # getattr could never succeed and every path here silently used 42 --
+    # including predict, which never reaches train.py's reader.
+    settings = _with_cli_seed(settings, args.seed)
+    plan = SeedPlan.from_settings(settings)
+    # Device priority: CLI > training.device > run.device (declared only).
+    # The third leg used to read ``settings.device`` -- the *legacy* top-level
+    # spelling, which ``RENAMES`` retired to ``run.device`` with a RAISE posture
+    # on 2026-07-31. A config carrying it no longer validates, and one carrying
+    # the canonical ``run.device`` was never read here, so this leg had been
+    # permanently ``None`` and the canonical knob had no consumer on the train
+    # path at all (pitfall #15).
+    device = args.device or getattr(settings.training, "device", None) or _declared_device(settings)
+
+    # Initialize Accelerator (Torch setup) with resolved seed.
+    # Determinism policy comes from the (now wired) training.deterministic
+    # knob; initialize_accelerator owns the cudnn flags +
+    # use_deterministic_algorithms(warn_only=True) — no post-hoc override.
+    # Device: heavy pipeline → accelerated or raise (never a silent CPU run).
+    pipeline_name = "sanity_check" if is_sanity_check else "train"
+    run_device = initialize_accelerator(
+        device,
+        plan,
+        enable_cudnn=resolved_enable_cudnn(settings),
+        **resolved_fp32_precision(settings),
+        pipeline=pipeline_name,
+    )
+    arm_worker_affinity(settings.data.loader.worker_affinity, run_device)
 
     if args.dry_run:
         # Dry run mode: just validate config
@@ -362,6 +395,10 @@ def infer_command(args: argparse.Namespace) -> None:
         pipeline="infer",
         checkpoint_path=args.checkpoint,
         from_yaml=getattr(args, "from_yaml", False),
+        legacy_checkpoint_timesteps=getattr(args, "legacy_checkpoint_timesteps", None),
+        pe_gap_rule=getattr(args, "pe_gap_rule", None),
+        reverse_mode=getattr(args, "reverse_mode", None),
+        reverse_observed_input=getattr(args, "reverse_observed_input", None),
     )
 
     try:
@@ -372,43 +409,13 @@ def infer_command(args: argparse.Namespace) -> None:
                 input_path=args.input,
                 output_path=args.output,
                 device=str(device),
-                from_manifest_test_split=getattr(args, "from_manifest_test_split", False),
                 from_yaml=getattr(args, "from_yaml", False),
                 settings=settings,
-            )
-        logger.info(f"Inference completed: {result}")
-    except Exception as e:
-        logger.exception("Inference failed")
-        logger.error(f"Inference failed: {e}")
-        sys.exit(1)
-
-
-def infer_dataset_command(args: argparse.Namespace) -> None:
-    """[DEPRECATED] Alias for the ``infer`` subcommand.
-
-    Per TODO/audit/01_pipelines.md F1, ``src/pipelines/infer_dataset.py``
-    has been removed; this command now resolves to the same
-    ``run_inference_pipeline`` that ``infer`` uses. The subcommand is
-    kept for cluster-job compatibility and emits a deprecation
-    notice. Migrate scripts to ``python -m spectramr.cli infer ...``.
-    """
-    logger.warning(
-        "`infer-dataset` is a deprecated alias for `infer`. "
-        "Update your CLI invocation to `python -m spectramr.cli infer ...`."
-    )
-    from spectramr.pipelines.infer import run_inference_pipeline
-
-    _, device = begin_inference_run(args.config, args.device, pipeline="infer_dataset")
-
-    try:
-        with torch.no_grad():
-            result = run_inference_pipeline(
-                config_path=args.config,
-                checkpoint_path=args.checkpoint,
-                input_path=args.input,
-                output_path=args.output,
-                device=str(device),
-                batch_size=args.batch_size if hasattr(args, "batch_size") else None,
+                legacy_checkpoint_timesteps=getattr(args, "legacy_checkpoint_timesteps", None),
+                pe_gap_rule=getattr(args, "pe_gap_rule", None),
+                reverse_mode=getattr(args, "reverse_mode", None),
+                reverse_observed_input=getattr(args, "reverse_observed_input", None),
+                adapter_bank=getattr(args, "adapter_bank_config", None),
             )
         logger.info(f"Inference completed: {result}")
     except Exception as e:
@@ -468,13 +475,16 @@ def experiment_command(args: argparse.Namespace) -> None:
     # 42; determinism from ``training.deterministic`` (absent → True). Runs
     # after ``apply_overrides`` so ``--override training.deterministic=...``
     # is honored too.
-    seed = args.seed or settings.run.seed
-    initialize_accelerator(
+    settings = _with_cli_seed(settings, args.seed)
+    plan = SeedPlan.from_settings(settings)
+    run_device = initialize_accelerator(
         args.device,
-        seed,
-        deterministic=_resolved_determinism(settings),
+        plan,
+        enable_cudnn=resolved_enable_cudnn(settings),
+        **resolved_fp32_precision(settings),
         pipeline="experiment",
     )
+    arm_worker_affinity(settings.data.loader.worker_affinity, run_device)
 
     output_dir = f"experiments/results/{args.experiment}"
     logger.info(f"✅ Experiment '{args.experiment}'")
@@ -513,17 +523,17 @@ def main() -> None:
     diverged from the real console-script parser in ``spectramr.cli.app``. As of
     the 2026-05-29 entry-point unification, ``spectramr.cli.app`` is the single
     parser and defines every subcommand (incl. ``train-distributed``, ``infer``,
-    ``infer-dataset``, ``experiment``). This function now just warns and
+    ``experiment``). This function now just warns and
     delegates so old invocations (``python -m spectramr.main <cmd> ...``) keep
     working. The module's import-time environment setup (cache root, thread
     isolation, ``PYTORCH_CUDA_ALLOC_CONF`` — all before ``import torch``) still
     runs because importing this module triggers it.
 
     The per-command functions (``train_command``, ``sanity_check_command``,
-    ``infer_command``, ``infer_dataset_command``, ``experiment_command``,
+    ``infer_command``, ``experiment_command``,
     ``apply_overrides``) remain importable; ``spectramr.cli.app`` calls them
     directly. The ``hpo`` verb is handled entirely by ``spectramr.cli.app``'s own
-    ``hpo_cmd`` (which drives ``HPOUseCase`` directly), so no ``hpo_command``
+    ``hpo_cmd`` (which drives ``pipelines.hpo`` directly), so no ``hpo_command``
     lives here.
     """
     warnings.warn(

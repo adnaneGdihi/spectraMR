@@ -24,7 +24,7 @@ def _in_memory_settings() -> TrainingSettings:
         {
             "model": {"model_type": "unet"},
             "data": {},
-            "optimization": {"learning_rate": 1e-4},
+            "optimization": {"optimizer": {"learning_rate": 1e-4}},
             "logging": {},
         }
     )
@@ -58,7 +58,7 @@ def test_make_optimizer_still_accepts_path(tmp_path):
         "config_version": "1.0",
         "model": {"model_type": "unet"},
         "data": {},
-        "optimization": {"learning_rate": 2e-4},
+        "optimization": {"optimizer": {"learning_rate": 2e-4}},
         "logging": {},
     }
     path = tmp_path / "cfg.yaml"
@@ -218,7 +218,7 @@ def test_make_loads_the_generator_part_of_a_run_state(monkeypatch, tmp_path) -> 
 # owner and these tests pin it.
 # ---------------------------------------------------------------------------
 
-from spectramr.pipelines.make import (  # noqa: E402
+from spectramr.pipelines.make_resolve import (  # noqa: E402
     _SPLIT_TO_LOADER,
     _loader_shuffles,
     _resolve_split,
@@ -309,6 +309,14 @@ def test_shuffle_falls_back_to_the_sampler_for_a_plain_dataloader():
     assert _loader_shuffles(_FakeLoader(sampler=SequentialSampler([1, 2, 3]))) is False
 
 
+def test_shuffle_is_read_off_a_seeded_epoch_sampler():
+    from spectramr.data.resumable_sampler import ResumableDistributedSampler
+
+    for shuffle in (True, False):
+        sampler = ResumableDistributedSampler([1, 2, 3], num_replicas=1, rank=0, shuffle=shuffle)
+        assert _loader_shuffles(_FakeLoader(sampler=sampler)) is shuffle
+
+
 def test_shuffle_is_none_when_undeterminable():
     """An order this cannot characterise is reported unknown, never guessed."""
     assert _loader_shuffles(_FakeLoader()) is None
@@ -334,13 +342,14 @@ def test_make_dataloader_has_no_batch_size_parameter():
     assert "batch_size" not in inspect.signature(make_dataloader).parameters
 
 
-def test_make_dataset_device_is_a_real_parameter():
-    """``device`` was accepted and never referenced; it now reaches the director."""
+def test_the_make_data_builders_take_no_device():
+    """The plane builds no device wrapper, so a ``device`` argument would be an inert knob."""
     import inspect
 
-    from spectramr.pipelines.make import make_dataset
+    from spectramr.pipelines.make import make_dataloader, make_dataset
 
-    assert "device" in inspect.signature(make_dataset).parameters
+    assert "device" not in inspect.signature(make_dataset).parameters
+    assert "device" not in inspect.signature(make_dataloader).parameters
 
 
 # ---------------------------------------------------------------------------
@@ -350,9 +359,9 @@ def test_make_dataset_device_is_a_real_parameter():
 # ---------------------------------------------------------------------------
 from types import SimpleNamespace  # noqa: E402
 
-from spectramr.pipelines.make import (  # noqa: E402
+from spectramr.pipelines.make import make_dataset  # noqa: E402
+from spectramr.pipelines.make_resolve import (  # noqa: E402
     _refuse_substitution_for_a_declared_test_set,
-    make_dataset,
 )
 
 
@@ -420,3 +429,39 @@ def test_make_dataloader_builds_a_single_pass_non_persistent_loader(monkeypatch)
     with pytest.raises(_StopError):
         make_mod.make_dataloader(config=cfg, split="train")
     assert seen["persistent_workers"] is False
+
+
+def test_make_model_without_device_raises_on_cpu_only_node(monkeypatch):
+    from spectramr.core.compute_device import AcceleratorRequiredError
+    from spectramr.pipelines.make import make_model
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.delenv("FORCE_CPU", raising=False)
+    with pytest.raises(AcceleratorRequiredError):
+        make_model(config=object())
+
+
+def test_make_dataloader_draws_a_train_batch_with_no_plan_installed(monkeypatch):
+    """The plane's shuffle draws from the installed SeedPlan; the scripting API installs the run's."""
+    from pathlib import Path
+
+    from spectramr.core import seeding
+    from spectramr.pipelines.make import make_dataloader
+
+    monkeypatch.setattr(seeding, "_ACTIVE", None)
+    arm = Path(__file__).resolve().parents[3] / "experiments/active/dummy_basic.yaml"
+    config = TrainingSettings.from_yaml(str(arm))
+    loader, _ = make_dataloader(split="train", num_workers=0, config=config)
+    assert type(loader).__module__.startswith("spectramr.data.plane.")
+    assert "input" in next(iter(loader))
+    assert seeding.active_plan() == seeding.SeedPlan.from_settings(config)
+
+
+def test_make_dataloader_keeps_a_plan_a_run_installed(monkeypatch):
+    import spectramr.pipelines.make as make_mod
+    from spectramr.core import seeding
+
+    run_plan = object()
+    monkeypatch.setattr(seeding, "_ACTIVE", run_plan)
+    make_mod._install_run_plan(None)  # never reads the config when a plan is installed
+    assert seeding.active_plan() is run_plan

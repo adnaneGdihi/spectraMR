@@ -16,7 +16,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from spectramr.core import seeding
 from spectramr.infrastructure.reporting import run_hook
+from spectramr.pipelines.training.pipeline import finalise
 
 
 @pytest.fixture
@@ -34,18 +36,17 @@ class TestTrainReExportsRatherThanCopies:
     """
 
     def test_train_hook_is_the_same_object(self):
-        from spectramr.pipelines import train
+        from spectramr.pipelines import training as train
 
-        assert train._maybe_run_reporting is run_hook.maybe_run_reporting
-        assert train._run_unconfigured_report is run_hook.run_unconfigured_report
-        assert train._UNCONFIGURED_REPORT_TABLES is run_hook.UNCONFIGURED_REPORT_TABLES
+        assert finalise.maybe_run_reporting is run_hook.maybe_run_reporting
+        for alias in ("_maybe_run_reporting", "_run_unconfigured_report"):
+            assert not hasattr(train, alias), f"{alias} is a second name for a run_hook function"
 
     def test_the_hook_does_not_live_in_the_training_pipeline_any_more(self):
         import inspect
 
-        from spectramr.pipelines import train
 
-        src_file = inspect.getsourcefile(train._maybe_run_reporting)
+        src_file = inspect.getsourcefile(finalise.maybe_run_reporting)
         assert src_file is not None
         assert Path(src_file).name == "run_hook.py", (
             "the hook resolved back into pipelines/, which would put `report` "
@@ -97,11 +98,12 @@ class TestBranchSelection:
         monkeypatch.setattr(reporting_pkg, "generate_report", _fake, raising=False)
         cfg = SimpleNamespace(
             reporting=SimpleNamespace(enabled=True, task="default"),
-            run=SimpleNamespace(seed=7),
+            run=SimpleNamespace(seed=3),
         )
+        monkeypatch.setattr(seeding, "_ACTIVE", seeding.SeedPlan(master=7))
         run_hook.maybe_run_reporting(cfg, run_dir=tmp_path, logger_=logger_)
         assert seen["run_dir"] == tmp_path
-        # `run.seed` is the canonical location -- the flat read stamped None.
+        # The stamp is the installed plan's master, not the config's run.seed.
         assert seen["kwargs"]["seed"] == 7
         # method_name defaults to the run directory's name, not an empty string.
         assert seen["kwargs"]["method_name"] == tmp_path.name

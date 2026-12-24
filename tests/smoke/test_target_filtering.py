@@ -3,10 +3,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import nibabel as nib
 import numpy as np
 
-from spectramr.data.datasets.preprocessed_dataset import PreprocessedMRIDataset
+from spectramr.data.plane.datasets.preprocessed import PreprocessedMRIDataset
+from tests.utils import nifti_fixture as nii
 
 
 class TestTargetFiltering(unittest.TestCase):
@@ -21,16 +21,16 @@ class TestTargetFiltering(unittest.TestCase):
         # Create NIfTI helper
         affine = np.eye(4)
         data = np.zeros((10, 10, 10), dtype=np.float32)
-        img = nib.Nifti1Image(data, affine)
+        img = nii.Nifti1Image(data, affine)
 
         # Input: Just one subject
-        nib.save(img, self.root / "images_input" / "sub-01.nii.gz")
+        nii.save(img, self.root / "images_input" / "sub-01.nii.gz")
 
         # Target: Two contrasts for the same subject
         # Note: In a real directory, if they map to same ID, they might overwrite each other
         # in the internal dict if filtered. valid behavior relies on filters removing duplicates.
-        nib.save(img, self.root / "images_target" / "sub-01_T1w.nii.gz")
-        nib.save(img, self.root / "images_target" / "sub-01_T2w.nii.gz")
+        nii.save(img, self.root / "images_target" / "sub-01_T1w.nii.gz")
+        nii.save(img, self.root / "images_target" / "sub-01_T2w.nii.gz")
 
     def tearDown(self):
         shutil.rmtree(self.test_dir)
@@ -49,7 +49,7 @@ class TestTargetFiltering(unittest.TestCase):
 
         self.assertEqual(len(ds), 1)
         # Check internal sample record directly since Subject.path is unreliable/None
-        sample_record = ds._samples[0]
+        sample_record = ds._samples[0]  # ty: ignore[missing-attribute]
         target_path = str(sample_record.target_path)
 
         self.assertIn("T1w", target_path)
@@ -68,7 +68,7 @@ class TestTargetFiltering(unittest.TestCase):
         )
 
         self.assertEqual(len(ds), 1)
-        sample_record = ds._samples[0]
+        sample_record = ds._samples[0]  # ty: ignore[missing-attribute]
         target_path = str(sample_record.target_path)
         self.assertIn("T2w", target_path)
 

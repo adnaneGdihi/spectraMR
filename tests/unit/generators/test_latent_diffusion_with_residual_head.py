@@ -22,7 +22,7 @@ def test_wrapper_is_registered() -> None:
 def test_wrapper_supports_contrast_conditioning_capability() -> None:
     """Registry must reflect ``supports_contrast_conditioning=True``."""
     import spectramr.models.generators  # noqa: F401
-    from spectramr.models.registry import model_supports
+    from spectramr.models.registry_capability_queries import model_supports
 
     assert model_supports(
         "latent_diffusion_residual_head", "supports_contrast_conditioning"
@@ -37,11 +37,8 @@ def test_residual_head_param_ratio_under_10_percent() -> None:
 
     mdl = LatentDiffusionWithResidualHead(
         backbone={
-            "base_channels": 32,
-            "timesteps": 10,
-            "in_channels": 1,
-            "out_channels": 1,
-            "latent_channels": 4,
+            "type": "latent_diffusion",
+            "params": {"base_channels": 32, "timesteps": 10, "latent_channels": 4},
         },
         residual_head={"base_channels": 32, "depth": 3, "contrast_conditioning": True},
         num_contrasts=4,
@@ -59,9 +56,7 @@ def test_residual_head_is_initialised_as_identity() -> None:
     This avoids destabilising a pretrained backbone at the moment the
     head is attached -- the head only contributes once it has trained.
     """
-    from spectramr.models.generators.latent_diffusion_with_residual_head import (
-        _ResidualHeadUNet,
-    )
+    from spectramr.models.generators.latent_diffusion_residual_head_unet import _ResidualHeadUNet
 
     head = _ResidualHeadUNet(in_channels=1, out_channels=1, base_channels=8, depth=2)
     x = torch.randn(1, 1, 16, 16)
@@ -72,9 +67,7 @@ def test_residual_head_is_initialised_as_identity() -> None:
 
 def test_residual_head_unet_forward_shape() -> None:
     """The head must preserve the input spatial shape."""
-    from spectramr.models.generators.latent_diffusion_with_residual_head import (
-        _ResidualHeadUNet,
-    )
+    from spectramr.models.generators.latent_diffusion_residual_head_unet import _ResidualHeadUNet
 
     head = _ResidualHeadUNet(in_channels=1, out_channels=1, base_channels=8, depth=2)
     x = torch.randn(2, 1, 16, 16)
@@ -84,9 +77,7 @@ def test_residual_head_unet_forward_shape() -> None:
 
 def test_residual_head_unet_accepts_contrast_embedding() -> None:
     """FiLM modulation must accept and consume a contrast embedding."""
-    from spectramr.models.generators.latent_diffusion_with_residual_head import (
-        _ResidualHeadUNet,
-    )
+    from spectramr.models.generators.latent_diffusion_residual_head_unet import _ResidualHeadUNet
 
     head = _ResidualHeadUNet(
         in_channels=1, out_channels=1, base_channels=8, depth=2, contrast_dim=4
@@ -122,9 +113,9 @@ class _FakeLatentBackbone(torch.nn.Module):
 
 
 def _wrapper(contrast: bool = True):
+    from spectramr.models.generators.latent_diffusion_residual_head_unet import _ResidualHeadUNet
     from spectramr.models.generators.latent_diffusion_with_residual_head import (
         LatentDiffusionWithResidualHead,
-        _ResidualHeadUNet,
     )
 
     m = LatentDiffusionWithResidualHead.__new__(LatentDiffusionWithResidualHead)
@@ -176,3 +167,36 @@ def test_reverse_schedule_binds_through_the_wrapper() -> None:
                            "betas": torch.linspace(1e-4, 0.02, 10)})()
     assert bind_latent_reverse_schedule(m, sched)
     assert m.backbone.schedule["beta_schedule"] == "cosine"
+
+
+def test_the_backbone_is_a_latent_diffusion_node_with_defaulted_channels(monkeypatch) -> None:
+    """Planted: a wrong type, a flat mapping and a forced-looking channel default."""
+    import pytest
+
+    from spectramr.models.generators.latent_diffusion_generator import LatentDiffusionGenerator
+    from spectramr.models.generators.latent_diffusion_with_residual_head import (
+        LatentDiffusionWithResidualHead,
+    )
+
+    built: dict = {}
+
+    def fake_build(self, type_, kwargs, *, role):
+        built.update(type=type_, kwargs=dict(kwargs))
+        return torch.nn.Identity()
+
+    from spectramr.models.child_registries import _ModelRegistry
+
+    monkeypatch.setattr(_ModelRegistry, "build", fake_build)
+    LatentDiffusionWithResidualHead(
+        backbone={"type": "latent_diffusion", "params": {"in_channels": 3}},
+        in_channels=1,
+        out_channels=2,
+        num_contrasts=5,
+    )
+    assert built["type"] == "latent_diffusion"
+    assert built["kwargs"] == {"in_channels": 3, "out_channels": 2, "num_contrasts": 5}
+    assert LatentDiffusionGenerator.__name__  # the registered class the type names
+    with pytest.raises(ValueError, match="is not admitted"):
+        LatentDiffusionWithResidualHead(backbone={"type": "unet"})
+    with pytest.raises(ValueError, match=r"must be \{type, params\}"):
+        LatentDiffusionWithResidualHead(backbone={"type": "latent_diffusion", "base_channels": 8})

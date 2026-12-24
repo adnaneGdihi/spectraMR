@@ -7,33 +7,45 @@ and the full DigitalTwinSimulator pipeline.
 from __future__ import annotations
 
 import math
+import random
 import typing
 
 import pytest
 import torch
 
-from spectramr.infrastructure.physics.digital_twin_simulator import (
-    _QUANTILE_MAX_ELEMS,
-    CornerFiducialEmbedder,
-    DigitalTwinSimulator,
-    _build_corner_crosses,
-    _build_corner_gaussians,
-    _robust_quantile,
-    simulate_b0_geometric_distortion,
-    simulate_b0_inhomogeneity,
+from spectramr.infrastructure.physics.digital_twin.fields import (
     gre_flip_modulation,
+    simulate_b0_inhomogeneity,
     simulate_b1_bias_field,
+)
+from spectramr.infrastructure.physics.digital_twin.kspace_phase import (
     simulate_chemical_shift,
     simulate_eddy_current,
-    simulate_elastic_motion,
     simulate_gibbs_ringing,
-    simulate_periodic_motion,
-    simulate_random_shot_motion,
+)
+from spectramr.infrastructure.physics.digital_twin.rf_interference import (
     simulate_rf_crosstalk,
-    simulate_rigid_motion_kspace,
     simulate_spike_noise,
     simulate_spike_noise_volume,
-    simulate_undersampling,
+)
+from spectramr.infrastructure.physics.digital_twin.undersampling import simulate_undersampling
+from spectramr.infrastructure.physics.digital_twin.image_geometry import (
+    simulate_b0_geometric_distortion,
+)
+from spectramr.infrastructure.physics.digital_twin.magic_angle import simulate_magic_angle
+from spectramr.infrastructure.physics.digital_twin.motion import (
+    simulate_elastic_motion,
+    simulate_periodic_motion,
+    simulate_random_shot_motion,
+    simulate_rigid_motion_kspace,
+)
+from spectramr.infrastructure.physics.digital_twin.simulator import DigitalTwinSimulator
+from spectramr.infrastructure.physics.digital_twin.undersampling import (
+    DEFAULT_CENTER_FRACTION,
+    kept_line_count,
+    max_realisable_acceleration,
+    outer_line_count,
+    realised_acceleration,
 )
 from spectramr.infrastructure.physics.fft_ops import fft2c, fftnc
 
@@ -162,187 +174,6 @@ class TestB0ExternalField:
             fft2c(img), (16, 16), external_b0_field=torch.full((1, 1, 16, 16), 50.0)
         )
         assert out.shape == img.shape  # runs end-to-end with a real field
-
-
-# ──────────────────────────────────────────────────────────────────────
-# Marker Builder Tests
-# ──────────────────────────────────────────────────────────────────────
-
-
-class TestMarkerBuilders:
-    """Tests for Gaussian and Cross marker builders."""
-
-    def test_gaussian_shape(self) -> None:
-        """Gaussian builder returns [1, 1, H, W] complex."""
-        m = _build_corner_gaussians(IM_SIZE, offset=0.8, sigma=0.03)
-        assert m.shape == (1, 1, *IM_SIZE)
-        assert m.is_complex()
-
-    def test_gaussian_normalised(self) -> None:
-        """Gaussian marker max is ~1.0."""
-        m = _build_corner_gaussians(IM_SIZE, offset=0.8, sigma=0.03)
-        assert abs(m.abs().max().item() - 1.0) < 1e-6
-
-    def test_gaussian_four_corners(self) -> None:
-        """Gaussian has 4 peaks at corner positions."""
-        m = _build_corner_gaussians(IM_SIZE, offset=0.8, sigma=0.03)
-        mag = m.abs().squeeze()
-        # Check that corners have significant signal
-        q = 8  # corner region size
-        corners = [
-            mag[:q, :q].max(),
-            mag[:q, -q:].max(),
-            mag[-q:, :q].max(),
-            mag[-q:, -q:].max(),
-        ]
-        for v in corners:
-            assert v > 0.3, f"Corner peak too weak: {v:.3f}"
-
-    def test_cross_shape(self) -> None:
-        """Cross builder returns [1, 1, H, W] complex."""
-        m = _build_corner_crosses(IM_SIZE, offset=0.8)
-        assert m.shape == (1, 1, *IM_SIZE)
-        assert m.is_complex()
-
-    def test_cross_normalised(self) -> None:
-        """Cross marker max is ~1.0."""
-        m = _build_corner_crosses(IM_SIZE, offset=0.8)
-        assert abs(m.abs().max().item() - 1.0) < 1e-6
-
-    def test_cross_has_arm_structure(self) -> None:
-        """Cross markers have cruciform (non-circular) structure."""
-        m = _build_corner_crosses(IM_SIZE, offset=0.8).abs().squeeze()
-        # A cross should have more non-zero pixels along axes than diagonals
-        assert m.sum() > 0, "Cross marker has no signal"
-        # Cross should be sparser than gaussian
-        g = _build_corner_gaussians(IM_SIZE, offset=0.8, sigma=0.03).abs().squeeze()
-        cross_nnz = (m > 0.01).sum()
-        gauss_nnz = (g > 0.01).sum()
-        # Cross should typically be sparser
-        assert cross_nnz > 0
-
-
-# ──────────────────────────────────────────────────────────────────────
-# CornerFiducialEmbedder Tests
-# ──────────────────────────────────────────────────────────────────────
-
-
-class TestCornerFiducialEmbedder:
-    """Tests for the embedder module."""
-
-    @pytest.mark.parametrize("marker_type", ["gaussian", "cross"])
-    def test_forward_shape(self, complex_image: torch.Tensor, marker_type: str) -> None:
-        """Embedder output shape matches input."""
-        embedder = CornerFiducialEmbedder(im_size=IM_SIZE, marker_type=marker_type)
-        joint, prior = embedder(complex_image)
-        assert joint.shape == complex_image.shape
-        assert prior.shape[2:] == complex_image.shape[2:]
-
-    @pytest.mark.parametrize("marker_type", ["gaussian", "cross"])
-    def test_markers_add_signal(self, complex_image: torch.Tensor, marker_type: str) -> None:
-        """Markers add positive signal (total energy increases)."""
-        embedder = CornerFiducialEmbedder(im_size=IM_SIZE, marker_type=marker_type)
-        # Use an image with nonzero background so quantile scaling works
-        bg_image = complex_image + 0.1 * torch.ones_like(complex_image)
-        joint, _ = embedder(bg_image)
-        energy_before = (bg_image.abs() ** 2).sum()
-        energy_after = (joint.abs() ** 2).sum()
-        assert energy_after > energy_before, "Markers should increase total energy"
-
-    def test_invalid_marker_type(self) -> None:
-        """Invalid marker_type raises ValueError."""
-        with pytest.raises(ValueError, match="Unknown marker_type"):
-            CornerFiducialEmbedder(im_size=IM_SIZE, marker_type="invalid")
-
-    def test_single_coil_oversize_anatomy_does_not_crash(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Regression (2026-06-22): a large *validation* batch tipped the
-        single-coil anatomy flatten past ``torch.quantile``'s 2**24 cap →
-        ``quantile() input tensor is too large`` on every validation batch
-        (exp_vf_ib_infonce_v2 ``IBVFTrainingStrategy``). With the cap lowered
-        the embedder must subsample, not raise.
-        """
-        import spectramr.infrastructure.physics.digital_twin_simulator as dts
-
-        monkeypatch.setattr(dts, "_QUANTILE_MAX_ELEMS", 256)
-        embedder = CornerFiducialEmbedder(im_size=(48, 48), marker_type="gaussian")
-        # 48*48 = 2304 > 256 cap → exercises the subsample branch.
-        anatomy = torch.randn(1, 1, 48, 48) + 0.2
-        joint, _prior = embedder(anatomy)
-        assert joint.shape == anatomy.shape
-        assert torch.isfinite(joint).all()
-
-    def test_multi_coil_branch_routes_through_robust_quantile(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Regression (2026-06-25): the MULTI-COIL RSS branch still called raw
-        ``torch.quantile(rss.float(), 0.75)`` while the single-coil / per-channel
-        branches were already guarded — so a 3-D/5-D coil volume above the 2**24
-        cap would raise ``quantile() input tensor is too large`` (the
-        exp_vf_ib_infonce_v2 root cause, on whichever branch the arm hits). The
-        branch must route through ``_robust_quantile`` so the cap guard applies.
-        A monkeypatched ``_QUANTILE_MAX_ELEMS`` only affects ``_robust_quantile``
-        (not raw ``torch.quantile``), so a small-tensor cap test can't catch this;
-        we spy that the guarded helper is the one invoked.
-        """
-        import spectramr.infrastructure.physics.digital_twin_simulator as dts
-
-        real = dts._robust_quantile
-        calls: list[tuple[int, ...]] = []
-
-        def _spy(x, q, dim=None):  # type: ignore[no-untyped-def]
-            calls.append(tuple(x.shape))
-            return real(x, q, dim=dim)
-
-        monkeypatch.setattr(dts, "_robust_quantile", _spy)
-        embedder = CornerFiducialEmbedder(im_size=(16, 16), marker_type="gaussian")
-        anatomy = (torch.randn(1, 4, 16, 16) + 0.2).to(torch.complex64)  # 4-coil
-        smaps = torch.randn(1, 4, 16, 16, dtype=torch.complex64)
-        joint, _prior = embedder(anatomy, coil_sensitivities=smaps)
-        assert joint.shape == anatomy.shape
-        assert calls, "multi-coil RSS branch must call _robust_quantile (cap guard)"
-
-
-# ──────────────────────────────────────────────────────────────────────
-# Robust-quantile guard (torch.quantile 2**24 cap)
-# ──────────────────────────────────────────────────────────────────────
-
-
-class TestRobustQuantile:
-    """``_robust_quantile`` survives oversize reduced dims that crash
-    ``torch.quantile`` outright (the exp_vf_ib_infonce_v2 root cause)."""
-
-    def test_matches_torch_below_cap(self) -> None:
-        """Below the cap it delegates verbatim (exact agreement)."""
-        x = torch.randn(10_000)
-        assert torch.allclose(_robust_quantile(x, 0.75), torch.quantile(x, 0.75))
-
-    def test_matches_torch_below_cap_with_dim(self) -> None:
-        x = torch.randn(3, 4, 5000)
-        assert torch.allclose(_robust_quantile(x, 0.9, dim=-1), torch.quantile(x, 0.9, dim=-1))
-
-    def test_subsamples_above_cap_close_estimate(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """With a lowered cap the strided subsample still tracks the true
-        quantile (uniform decimation is unbiased for a smooth quantile)."""
-        import spectramr.infrastructure.physics.digital_twin_simulator as dts
-
-        monkeypatch.setattr(dts, "_QUANTILE_MAX_ELEMS", 1000)
-        x = torch.linspace(0.0, 1.0, 50_000)  # >cap, smooth
-        out = dts._robust_quantile(x, 0.75)
-        assert abs(float(out) - 0.75) < 0.02
-
-    @pytest.mark.slow
-    def test_survives_real_torch_cap(self) -> None:
-        """The true regression: a flatten just over 2**24 elements makes bare
-        ``torch.quantile`` raise, while ``_robust_quantile`` returns finite."""
-        n = _QUANTILE_MAX_ELEMS + 1024  # ~16.78M float32 ≈ 67 MB
-        x = torch.rand(n)
-        with pytest.raises(RuntimeError, match="too large"):
-            torch.quantile(x, 0.75)
-        out = _robust_quantile(x, 0.75)
-        assert torch.isfinite(out).all()
-        assert 0.0 <= float(out) <= 1.0
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -603,11 +434,12 @@ def _img(h: int = 64) -> torch.Tensor:
 def test_composite_motion_runs_and_differs_from_single() -> None:
     img = _img()
     single = DigitalTwinSimulator(
-        im_size=(64, 64), motion_type="rigid", enable_b0=False, enable_b1=False
+        im_size=(64, 64), motion_type="rigid", enable_motion=True, enable_b0=False, enable_b1=False
     )
     comp = DigitalTwinSimulator(
         im_size=(64, 64),
         motion_composite=["rigid", "periodic", "random_shot"],
+        enable_motion=True,
         enable_b0=False,
         enable_b1=False,
     )
@@ -629,18 +461,26 @@ def test_empty_composite_falls_back_to_single_motion_type() -> None:
     """Default (no composite) must be identical to the legacy single path."""
     img = _img()
     a = DigitalTwinSimulator(
-        im_size=(64, 64), motion_type="periodic", enable_b0=False, enable_b1=False
+        im_size=(64, 64),
+        motion_type="periodic",
+        enable_motion=True,
+        enable_b0=False,
+        enable_b1=False,
     )
     b = DigitalTwinSimulator(
         im_size=(64, 64),
         motion_type="periodic",
         motion_composite=[],
+        enable_motion=True,
         enable_b0=False,
         enable_b1=False,
     )
+    # The host ``random`` picks the seed-plan call index, so both RNGs are reset per call.
     torch.manual_seed(2)
+    random.seed(2)
     out_a = a(img.clone())[0]
     torch.manual_seed(2)
+    random.seed(2)
     out_b = b(img.clone())[0]
     assert torch.allclose(out_a, out_b, atol=1e-6)
 
@@ -666,7 +506,11 @@ def test_set_motion_severity_scales_translation() -> None:
     """Higher severity ⇒ larger motion ⇒ larger deviation from clean."""
     img = _img()
     sim = DigitalTwinSimulator(
-        im_size=(64, 64), motion_type="rigid", enable_b0=False, enable_b1=False
+        im_size=(64, 64),
+        motion_type="rigid",
+        enable_motion=True,
+        enable_b0=False,
+        enable_b1=False,
     )
     clean_k = fft2c(img)
     sim.set_motion_severity(0.0)
@@ -687,7 +531,11 @@ def test_degradation_only_skips_marker_embedding() -> None:
     """marker_prior must be an all-zero placeholder when markers are skipped."""
     img = _img()
     sim = DigitalTwinSimulator(
-        im_size=(64, 64), motion_type="rigid", enable_b0=False, enable_b1=False
+        im_size=(64, 64),
+        motion_type="rigid",
+        enable_motion=True,
+        enable_b0=False,
+        enable_b1=False,
     )
     _corrupted, marker_prior, _clean = sim(img.clone(), degradation_only=True)
     assert torch.count_nonzero(marker_prior) == 0
@@ -696,7 +544,11 @@ def test_degradation_only_skips_marker_embedding() -> None:
 def test_degradation_only_differs_from_marker_path() -> None:
     img = _img()
     sim = DigitalTwinSimulator(
-        im_size=(64, 64), motion_type="rigid", enable_b0=False, enable_b1=False
+        im_size=(64, 64),
+        motion_type="rigid",
+        enable_motion=True,
+        enable_b0=False,
+        enable_b1=False,
     )
     torch.manual_seed(7)
     with_markers = sim(img.clone(), degradation_only=False)[0]
@@ -737,6 +589,7 @@ def test_motion_severity_saturates_not_amplifies_gradient() -> None:
             enable_b1=False,
         )
         torch.manual_seed(1)
+        random.seed(1)
         corrupted, _, _ = sim(clean.clone(), degradation_only=True)
         distances.append((corrupted - clean).abs().norm().item())
 
@@ -880,6 +733,8 @@ def test_simulator_exposes_last_undersampling_mask() -> None:
         enable_b0=False,
         enable_b1=False,
         enable_undersampling=True,
+        mask_axis="phase",
+        phase_encode_axis=-2,
         acceleration=8.0,
     )
     assert sim.last_undersampling_mask is None  # nothing captured yet
@@ -957,9 +812,27 @@ def test_twin_mask_axis_phase_on_rows_when_phase_encode_is_minus_two() -> None:
     assert sim.last_undersampling_mask.shape == (1, 1, 64, 1)
 
 
-def test_twin_mask_axis_unset_keeps_the_row_mask() -> None:
-    sim = DigitalTwinSimulator(im_size=(64, 64), enable_undersampling=True, acceleration=4.0)
-    assert sim.undersampling_line_axis == "y"
+def test_twin_mask_axis_unset_is_refused_when_the_twin_undersamples() -> None:
+    """Planted violation: the unset axis used to mask rows, the M4Raw readout."""
+    with pytest.raises(ValueError, match="mask_axis is unset"):
+        DigitalTwinSimulator(im_size=(64, 64), enable_undersampling=True, acceleration=4.0)
+
+
+def test_twin_mask_axis_unset_is_allowed_when_the_twin_never_masks() -> None:
+    sim = DigitalTwinSimulator(im_size=(64, 64), enable_undersampling=False)
+    assert sim.undersampling_line_axis is None
+    with pytest.raises(ValueError, match="mask_axis is unset"), sim.at_acceleration(8.0):
+        pass
+
+
+def test_from_config_mask_axis_phase_resolves_to_the_phase_encode_dim() -> None:
+    from spectramr.config.schemas.physics import DigitalTwinConfig
+
+    cfg = DigitalTwinConfig(enable_undersampling=True, acceleration=4.0, mask_axis="phase")
+    for pe_axis, line_axis in ((-1, "x"), (-2, "y")):
+        sim = DigitalTwinSimulator.from_config(cfg, (64, 64), phase_encode_axis=pe_axis)
+        assert sim.undersampling_line_axis == line_axis
+        assert sim.undersampling_line_dim == pe_axis
 
 
 def test_twin_mask_axis_raises_when_phase_encode_axis_is_undeclared() -> None:
@@ -1109,6 +982,8 @@ class TestForwardSeed:
             enable_b0=True,
             enable_b1=True,
             enable_undersampling=True,
+            mask_axis="phase",
+            phase_encode_axis=-2,
             acceleration=4.0,
             enable_spike_noise=True,
             snr_range=(10.0, 10.0),
@@ -1181,10 +1056,8 @@ class TestRegistryDegradationsAreReachable:
         return set(DEGRADATION_REGISTRY)
 
     def test_known_axes_is_the_union_of_both_banks(self) -> None:
-        from spectramr.infrastructure.physics.digital_twin_simulator import (
-            NATIVE_DEGRADATION_AXES,
-            known_degradation_axes,
-        )
+        from spectramr.config.schemas.severity_axes import NATIVE_DEGRADATION_AXES
+        from spectramr.infrastructure.physics.digital_twin.levels import known_degradation_axes
 
         known = known_degradation_axes()
         assert known == NATIVE_DEGRADATION_AXES | self._registry_names()
@@ -1203,13 +1076,25 @@ class TestRegistryDegradationsAreReachable:
         with pytest.raises(ValueError, match="Unknown degradation_ranges"):
             DigitalTwinSimulator(im_size=IM_SIZE, degradation_ranges={"nope": (0.0, 1.0)})
 
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("progressive_degradations", ["b_0"]),
+            ("degradation_ranges", {"b_0": (0.0, 1.0)}),
+            ("degradation_schedules", {"b_0": "linear"}),
+            ("severity_axes", {"b_0": {"start": 0.0, "end": 1.0}}),
+        ],
+    )
+    def test_direct_construction_refuses_b_0_in_every_field(self, field: str, value) -> None:
+        """Direct constructors bypass the audit witness; the owner still guards them."""
+        with pytest.raises(ValueError, match="b_0"):
+            DigitalTwinSimulator(im_size=IM_SIZE, **{field: value})
+
     def test_overlapping_names_are_handled_natively_not_twice(self) -> None:
         """Five names live in BOTH banks. The native stage is diffusion-coupled
         and already wired, so it wins; applying the registry copy as well would
         corrupt twice at one severity."""
-        from spectramr.infrastructure.physics.digital_twin_simulator import (
-            NATIVE_DEGRADATION_AXES,
-        )
+        from spectramr.config.schemas.severity_axes import NATIVE_DEGRADATION_AXES
 
         overlap = sorted(NATIVE_DEGRADATION_AXES & self._registry_names())
         assert overlap, "expected a non-empty overlap; the guard is vacuous without it"
@@ -1259,9 +1144,7 @@ class TestSeveritySchedule:
     @staticmethod
     def _sim(**kw):
         from spectramr.config.schemas.physics import DigitalTwinConfig
-        from spectramr.infrastructure.physics.digital_twin_simulator import (
-            DigitalTwinSimulator,
-        )
+        from spectramr.infrastructure.physics.digital_twin.simulator import DigitalTwinSimulator
 
         return DigitalTwinSimulator.from_config(DigitalTwinConfig(**kw), (32, 32))
 
@@ -1340,9 +1223,7 @@ class TestSeveritySchedule:
     def test_direct_construction_rejects_an_unknown_scheduled_axis(self):
         """Half this class's callers bypass the schema (tests, the chain replay,
         the sweeps), and a key nothing looks up is silently inert."""
-        from spectramr.infrastructure.physics.digital_twin_simulator import (
-            DigitalTwinSimulator,
-        )
+        from spectramr.infrastructure.physics.digital_twin.simulator import DigitalTwinSimulator
 
         with pytest.raises(ValueError, match="Unknown degradation_schedules"):
             DigitalTwinSimulator(im_size=(32, 32), degradation_schedules={"not_an_axis": "linear"})
@@ -1358,6 +1239,8 @@ class TestAtAcceleration:
             enable_motion=False,
             snr_range=(100.0, 100.0),
             enable_undersampling=True,
+            mask_axis="phase",
+            phase_encode_axis=-2,
             acceleration=4.0,
         )
         args.update(kw)
@@ -1374,11 +1257,11 @@ class TestAtAcceleration:
         img = torch.complex(torch.randn(1, 1, *IM_SIZE), torch.randn(1, 1, *IM_SIZE))
         sim(img)
         in_distribution = self._sampled_fraction(sim)
-        with sim.at_acceleration(16.0):
-            assert sim.acceleration == 16.0 and sim.enable_undersampling is True
+        with sim.at_acceleration(12.0):
+            assert sim.acceleration == 12.0 and sim.enable_undersampling is True
             sim(img)
             out_of_distribution = self._sampled_fraction(sim)
-        # 16x keeps fewer lines than 4x; both keep the centre.
+        # 12x keeps fewer lines than 4x; both keep the centre.
         assert out_of_distribution < in_distribution
         assert sim.acceleration == 4.0 and sim.enable_undersampling is True
         assert sim.last_undersampling_mask is None, "the OOD mask must not outlive the pass"
@@ -1392,9 +1275,9 @@ class TestAtAcceleration:
         assert sim.enable_undersampling is False and sim.acceleration == 1.0
 
     def test_restored_when_the_pass_raises(self) -> None:
-        """Planted violation: a failing rung must not leave the twin at 32x."""
+        """Planted violation: a failing rung must not leave the twin at 12x."""
         sim = self._sim()
-        with pytest.raises(RuntimeError, match="boom"), sim.at_acceleration(32.0):
+        with pytest.raises(RuntimeError, match="boom"), sim.at_acceleration(12.0):
             raise RuntimeError("boom")
         assert sim.acceleration == 4.0 and sim.enable_undersampling is True
 
@@ -1402,6 +1285,100 @@ class TestAtAcceleration:
         sim = self._sim()
         with pytest.raises(ValueError, match="must exceed 1.0"), sim.at_acceleration(1.0):
             pass
+
+    def test_two_realisable_rungs_build_different_masks(self) -> None:
+        """64 lines, 5 ACS lines: 8x and 12.8x keep 8 and 5 lines, each within 5% of its rung."""
+        sim = self._sim()
+        img = torch.complex(torch.randn(1, 1, *IM_SIZE), torch.randn(1, 1, *IM_SIZE))
+        kept = {}
+        for rung in (8.0, 12.8):
+            with sim.at_acceleration(rung):
+                sim(img)
+                mask = sim.last_undersampling_mask
+                assert mask is not None
+                kept[rung] = int(mask.sum())
+            assert kept[rung] == kept_line_count(rung, IM_SIZE[0], DEFAULT_CENTER_FRACTION)
+            assert abs(IM_SIZE[0] / kept[rung] - rung) / rung <= 0.05
+        assert kept[8.0] > kept[12.8]
+
+    def test_a_rung_above_the_cap_is_refused_and_mutates_nothing(self) -> None:
+        """Planted violation (the exp_vf_* shape): 16x and 32x both realise the ACS-only 12.8x."""
+        sim = self._sim()
+        for rung in (16.0, 32.0):
+            with (
+                pytest.raises(ValueError, match=r"64 lines.*caps at 12\.80x"),
+                sim.at_acceleration(rung),
+            ):
+                pass
+            assert sim.acceleration == 4.0 and sim.enable_undersampling is True
+
+    def test_a_training_acceleration_above_the_cap_is_refused_at_construction(self) -> None:
+        with pytest.raises(ValueError, match=r"physics\.digital_twin\.acceleration=16"):
+            self._sim(acceleration=16.0)
+        self._sim(acceleration=16.0, enable_undersampling=False)  # never masks, never checked
+
+    def test_the_cap_reads_the_axis_the_mask_drops(self) -> None:
+        """40 rows keep 3 ACS lines (cap 13.3), 64 columns keep 5 (cap 12.8)."""
+        rows = self._sim(im_size=(40, 64))
+        with rows.at_acceleration(13.0):
+            pass
+        cols = self._sim(im_size=(40, 64), mask_axis="phase", phase_encode_axis=-1)
+        assert cols.undersampling_line_count == 64
+        with pytest.raises(ValueError, match="64 lines"), cols.at_acceleration(13.0):
+            pass
+
+    def test_center_fraction_moves_the_cap(self) -> None:
+        sim = self._sim(center_fraction=0.04)
+        assert max_realisable_acceleration(64, 0.04) == 32.0
+        img = torch.complex(torch.randn(1, 1, *IM_SIZE), torch.randn(1, 1, *IM_SIZE))
+        with sim.at_acceleration(16.0):
+            sim(img)
+            mask = sim.last_undersampling_mask
+            assert mask is not None and int(mask.sum()) == 4
+
+    def test_realised_acceleration_is_the_mask_it_builds(self) -> None:
+        kspace = torch.ones(1, 1, 256, 8, dtype=torch.complex64)
+        for rate in (6.0, 10.0, 12.0, 16.0, 32.0):
+            _, mask = simulate_undersampling(kspace, acceleration=rate, return_mask=True)
+            assert realised_acceleration(rate, 256, 0.08) == 256 / int(mask.sum())
+        # The defect: above the cap two rates realise the same 12.8x.
+        assert realised_acceleration(16.0, 256, 0.08) == realised_acceleration(32.0, 256, 0.08) == 12.8
+
+
+class TestCenterFractionKnob:
+    """``physics.digital_twin.center_fraction``: read, defaulted as before, stamped."""
+
+    def test_the_schema_default_is_the_simulator_default(self) -> None:
+        from spectramr.config.schemas.physics import DigitalTwinConfig
+
+        assert DigitalTwinConfig().center_fraction == DEFAULT_CENTER_FRACTION == 0.08
+
+    def test_from_config_passes_it_through(self) -> None:
+        from spectramr.config.schemas.physics import DigitalTwinConfig
+
+        dt = DigitalTwinConfig(
+            enable_undersampling=True, acceleration=4.0, center_fraction=0.04, mask_axis="phase"
+        )
+        assert DigitalTwinSimulator.from_config(dt, IM_SIZE, phase_encode_axis=-2).center_fraction == 0.04
+
+    def test_from_config_refuses_an_unrealisable_rung_at_build(self) -> None:
+        """Planted violation: the VF arms' [16, 32] at 64 lines fails before any training step."""
+        from spectramr.config.schemas.physics import DigitalTwinConfig
+
+        dt = DigitalTwinConfig(
+            enabled=True,
+            enable_undersampling=True,
+            acceleration=4.0,
+            ood_acceleration_range=[10.0, 16.0],
+            mask_axis="phase",
+        )
+        with pytest.raises(ValueError, match=r"ood_acceleration_range\[1\]=16"):
+            DigitalTwinSimulator.from_config(dt, IM_SIZE, phase_encode_axis=-2)
+
+    def test_it_is_stamped_in_the_provenance_log(self, caplog: pytest.LogCaptureFixture) -> None:
+        with caplog.at_level("INFO"):
+            DigitalTwinSimulator(im_size=IM_SIZE, center_fraction=0.05)
+        assert any("'center_fraction': 0.05" in r.getMessage() for r in caplog.records)
 
 
 class TestAtSeverity:
@@ -1415,6 +1392,8 @@ class TestAtSeverity:
             b0_strength=0.3,
             b1_strength=0.2,
             enable_undersampling=True,
+            mask_axis="phase",
+            phase_encode_axis=-2,
             acceleration=4.0,
         )
 
@@ -1436,6 +1415,15 @@ class TestAtSeverity:
     def test_a_multiplier_at_or_below_one_is_refused(self) -> None:
         with pytest.raises(ValueError, match=r"must exceed 1\.0"), self._sim().at_severity(1.0):
             pass
+
+    def test_the_mapping_form_scales_only_the_named_axes(self) -> None:
+        from spectramr.config.schemas.enums import TwinSeverityAxis
+
+        sim = self._sim()
+        with sim.at_severity({TwinSeverityAxis.B1: 2.0}):
+            assert (sim._motion_severity, sim.b0_strength) == (1.5, 0.3)
+            assert sim.b1_strength == pytest.approx(0.4)
+        assert sim.b1_strength == 0.2
 
 
 class TestAcquisitionProfileWiring:
@@ -1561,7 +1549,7 @@ class TestAcquisitionProfileOwnsNativeStages:
         assert torch.count_nonzero(epi.last_pe_shift_field) > 0
 
     @pytest.mark.parametrize(
-        ("key", "value"), [("b0_dwell_time", 2e-5), ("chemical_shift_pixels", 5.0)]
+        ("key", "value"), [("b0_dwell_time", 2e-5), ("chemical_shift_hz", 5000.0)]
     )
     def test_a_native_value_contradicting_the_profile_raises(self, key, value):
         with pytest.raises(ValueError, match=key):
@@ -1644,8 +1632,8 @@ class TestCanonicalVolumeLayout:
         sim = DigitalTwinSimulator(im_size=(16, 16), **_NO_NATIVE)
         out = sim(x, snr_target=20.0, degradation_only=True, seed=3, geometry=_geom("multislice_2d"))[0]
         noise_rms = (out - x).abs().pow(2).mean(dim=(1, 3, 4)).sqrt()  # (B, D)
-        sigma = x.abs().pow(2).mean(dim=(1, 2, 3, 4)).sqrt() / 10.0  # 20 dB per subject
-        expected = (sigma * 2**0.5)[:, None].expand_as(noise_rms)
+        # 20 dB power SNR per subject: total complex noise RMS = signal RMS / 10.
+        expected = (x.abs().pow(2).mean(dim=(1, 2, 3, 4)).sqrt() / 10.0)[:, None].expand_as(noise_rms)
         assert torch.allclose(noise_rms, expected, rtol=0.25)
 
     def test_multislice_snr_per_subject_is_repeated_over_its_slices(self):
@@ -1668,7 +1656,7 @@ class TestCanonicalVolumeLayout:
             )
 
     def test_unfold_broadcasts_only_a_batch_of_one(self):
-        from spectramr.infrastructure.physics.digital_twin_simulator import _unfold_slices
+        from spectramr.infrastructure.physics.digital_twin.levels import _unfold_slices
 
         assert _unfold_slices(torch.zeros(1, 1, 8, 6), 2, 3).shape == (1, 1, 1, 8, 6)
         assert _unfold_slices(torch.zeros(6, 1, 8, 6), 2, 3).shape == (2, 1, 3, 8, 6)
@@ -1676,7 +1664,7 @@ class TestCanonicalVolumeLayout:
             _unfold_slices(torch.zeros(4, 1, 8, 6), 2, 3)
 
     def test_fold_then_unfold_is_bit_exact(self):
-        from spectramr.infrastructure.physics.digital_twin_simulator import (
+        from spectramr.infrastructure.physics.digital_twin.levels import (
             _fold_slices,
             _unfold_slices,
         )
@@ -1694,7 +1682,9 @@ class TestCanonicalVolumeLayout:
         assert torch.equal(clean, x)
 
     def test_volume_3d_native_stage_raises_naming_it_and_the_plan(self):
-        sim = DigitalTwinSimulator(im_size=(8, 6), enable_motion=False, enable_b0=False)
+        sim = DigitalTwinSimulator(
+            im_size=(8, 6), enable_motion=False, enable_b0=False, enable_b1=True
+        )
         with pytest.raises(ValueError, match=r"\['b1'\].*plan_degradation_bank_consolidation"):
             sim(_volume(), degradation_only=True, geometry=_geom("volume_3d"))
 
@@ -1710,13 +1700,11 @@ class TestCanonicalVolumeLayout:
 
         vol = replace(FASTMRI_3T, geometry=_geom("volume_3d", voxel_mm=(1.0, 1.0, 1.0)))
         with pytest.raises(ValueError, match="volume_3d"):
-            DigitalTwinSimulator(im_size=(8, 6), scanner_profile=vol)
+            DigitalTwinSimulator(im_size=(8, 6), scanner_profile=vol, enable_motion=True)
 
     def test_native_stage_table_is_every_native_axis_but_the_receiver_noise(self):
-        from spectramr.infrastructure.physics.digital_twin_simulator import (
-            _NATIVE_STAGE_FLAGS,
-            NATIVE_DEGRADATION_AXES,
-        )
+        from spectramr.config.schemas.severity_axes import NATIVE_DEGRADATION_AXES
+        from spectramr.infrastructure.physics.digital_twin.levels import _NATIVE_STAGE_FLAGS
 
         assert set(_NATIVE_STAGE_FLAGS) == NATIVE_DEGRADATION_AXES - {"noise"}
         sim = DigitalTwinSimulator()
@@ -1729,8 +1717,8 @@ class TestCanonicalVolumeLayout:
         out = sim(x, snr_target=20.0, degradation_only=True, seed=1, geometry=_geom("volume_3d"))[0]
         noise = out - x
         rms = x.abs().pow(2).mean().sqrt()
-        sigma = rms / 10.0  # 20 dB amplitude SNR; complex noise has 2 sigma^2 total variance
-        assert noise.abs().pow(2).mean().sqrt() == pytest.approx(float(sigma) * 2**0.5, rel=0.2)
+        # 20 dB power SNR: total complex noise RMS = signal RMS / 10.
+        assert noise.abs().pow(2).mean().sqrt() == pytest.approx(float(rms) / 10.0, rel=0.2)
 
     @pytest.mark.parametrize("mode", ["multislice_2d", "volume_3d"])
     def test_stage_5_runs_at_5d_with_the_per_call_geometry(self, mode, monkeypatch):
@@ -1839,8 +1827,8 @@ class TestAcquisitionGeometryKnobsReachTheTwin:
 @pytest.mark.parametrize(
     "first",
     [
-        "spectramr.infrastructure.physics.digital_twin_simulator",
-        "spectramr.data.transforms.realistic_degradations",
+        "spectramr.infrastructure.physics.digital_twin.simulator",
+        "spectramr.data.plane.project.realistic_degradations",
     ],
 )
 def test_the_twin_imports_cold_before_the_degradations_package(first: str) -> None:
@@ -2034,3 +2022,341 @@ class TestSeverityAxes:
         dt = DigitalTwinConfig(progressive_degradations=["cartesian_undersamp"], severity_axes=self._CART)
         sim = DigitalTwinSimulator.from_config(dt, IM_SIZE)
         assert sim.severity_axes_provenance()["cartesian_undersamp"]["end"] == 16.0
+
+
+def test_twin_refuses_a_slice_of_another_size_at_entry() -> None:
+    twin = DigitalTwinSimulator(im_size=(16, 16))
+    x = torch.complex(torch.rand(1, 1, 24, 24), torch.zeros(1, 1, 24, 24))
+    with pytest.raises(ValueError, match="im_size"):
+        twin(x, seed=0)
+
+
+def test_degradation_only_with_native_stages_off_still_runs_at_any_size() -> None:
+    from spectramr.infrastructure.physics.digital_twin.levels import _NATIVE_STAGE_FLAGS
+
+    twin = DigitalTwinSimulator(im_size=(16, 16))
+    for flag in _NATIVE_STAGE_FLAGS.values():
+        setattr(twin, flag, False)
+    x = torch.complex(torch.rand(1, 1, 24, 24), torch.zeros(1, 1, 24, 24))
+    out = twin(x, seed=0, degradation_only=True)
+    assert out[0].shape == (1, 1, 24, 24)
+
+
+class TestIsolated:
+    """``isolated(axis)`` applies one axis alone; listing it alone left the rest static at 1.0."""
+
+    _AXES = ("motion", "b0", "noise", "undersampling", "complex_gaussian")
+
+    @staticmethod
+    def _twin() -> DigitalTwinSimulator:
+        return DigitalTwinSimulator(
+            im_size=(16, 16),
+            enable_motion=True,
+            enable_b0=True,
+            enable_undersampling=True,
+            acceleration=4.0,
+            mask_axis="y",
+            progressive_degradations=list(TestIsolated._AXES),
+            degradation_ranges=dict.fromkeys(TestIsolated._AXES, (0.1, 1.0)),
+        )
+
+    @staticmethod
+    def _state(twin: DigitalTwinSimulator) -> dict[str, object]:
+        return {
+            k: (list(v) if isinstance(v, list) else v)
+            for k, v in vars(twin).items()
+            if not isinstance(v, (dict, torch.Tensor))
+        }
+
+    @pytest.mark.parametrize("axis", _AXES)
+    def test_only_the_isolated_axis_is_applied_at_its_schedule_value(self, axis: str) -> None:
+        twin = self._twin()
+        combined = {a: twin._get_effective_cf(a, 0.5) for a in self._AXES}
+        with twin.isolated(axis):
+            got = {a: twin._get_effective_cf(a, 0.5) for a in self._AXES}
+        assert got == {a: (combined[a] if a == axis else 0.0) for a in self._AXES}
+
+    def test_registry_bank_is_narrowed_to_the_isolated_axis(self) -> None:
+        twin = self._twin()
+        with twin.isolated("motion"):
+            assert twin._registry_degradations == ()
+        with twin.isolated("complex_gaussian"):
+            assert twin._registry_degradations == ("complex_gaussian",)
+        assert twin._registry_degradations == ("complex_gaussian",)
+
+    def test_state_is_restored_exactly_after_normal_exit(self) -> None:
+        twin = self._twin()
+        before = self._state(twin)
+        with twin.isolated("b0"):
+            assert self._state(twin) != before
+        assert self._state(twin) == before
+
+    def test_state_is_restored_exactly_after_an_exception(self) -> None:
+        twin = self._twin()
+        before = self._state(twin)
+        with pytest.raises(RuntimeError, match="boom"), twin.isolated("motion"):
+            raise RuntimeError("boom")
+        assert self._state(twin) == before
+
+    @pytest.mark.parametrize(
+        ("axis", "match"),
+        [
+            ("banana", "Unknown"),
+            ("gibbs", "disabled"),  # native, enable_gibbs off
+            ("rician", "disabled"),  # registry axis not listed in progressive_degradations
+        ],
+    )
+    def test_unknown_or_disabled_axis_raises_without_mutating(self, axis: str, match: str) -> None:
+        twin = self._twin()
+        before = self._state(twin)
+        with pytest.raises(ValueError, match=match), twin.isolated(axis):
+            pass
+        assert self._state(twin) == before
+
+    def test_nested_isolation_raises(self) -> None:
+        twin = self._twin()
+        with (
+            twin.isolated("motion"),
+            pytest.raises(ValueError, match="already isolated"),
+            twin.isolated("b0"),
+        ):
+            pass
+        assert twin._isolated_axis is None
+
+
+class TestRealisedLevels:
+    """``realised_levels`` records the levels the training forward applies, not the nominal ones."""
+
+    @staticmethod
+    def _twin() -> DigitalTwinSimulator:
+        # A (0.5, 0.5) range draws the mask at 1 + 3 * 0.5 = 2.5, not the nominal 4.
+        return DigitalTwinSimulator(
+            im_size=IM_SIZE,
+            enable_motion=False,
+            enable_b0=False,
+            enable_b1=True,
+            b1_strength=0.2,
+            enable_undersampling=True,
+            acceleration=4.0,
+            mask_axis="y",
+            progressive_degradations=["undersampling", "b1"],
+            degradation_ranges={"undersampling": (0.5, 0.5), "b1": (0.25, 0.75)},
+        )
+
+    def test_training_rate_is_drawn_through_the_effective_cf(self) -> None:
+        und = self._twin().realised_levels()["undersampling"]
+        assert und["nominal_acceleration"] == 4.0 and und["drawn"] == 2.5
+        assert und["realised"] == realised_acceleration(2.5, 64, DEFAULT_CENTER_FRACTION)
+        assert und["kept_lines"] == kept_line_count(2.5, 64, DEFAULT_CENTER_FRACTION)
+        assert (und["n_lines"], und["mask_axis"], und["mask_dim"]) == (64, "y", -2)
+
+    def test_realised_rate_is_the_mask_forward_builds(self) -> None:
+        twin = self._twin()
+        twin(torch.ones(1, 1, *IM_SIZE, dtype=torch.complex64), seed=0)
+        kept = int(twin.last_undersampling_mask.sum())
+        assert twin.realised_levels()["undersampling"]["kept_lines"] == kept
+
+    def test_per_axis_effective_cf_at_the_training_operating_point(self) -> None:
+        rec = self._twin().realised_levels()
+        assert rec["operating_point"] == {"corruption_factor": 1.0}
+        assert rec["axes"]["b1"] == {
+            "enabled": True,
+            "knob": "b1_strength",
+            "nominal": 0.2,
+            "effective_cf": 0.75,
+        }
+        assert rec["axes"]["motion"]["enabled"] is False
+        assert rec["axes"]["motion"]["effective_cf"] is None
+        # Unlisted while the list is non-empty: held static at full strength.
+        assert rec["axes"]["noise"]["effective_cf"] == 1.0
+
+    def test_ood_rungs(self) -> None:
+        rec = self._twin().realised_levels(ood_accelerations=[6.0])
+        assert rec["ood_accelerations"] == [
+            {
+                "nominal": 6.0,
+                "drawn": 3.5,
+                "realised": realised_acceleration(3.5, 64, DEFAULT_CENTER_FRACTION),
+                "kept_lines": kept_line_count(3.5, 64, DEFAULT_CENTER_FRACTION),
+            }
+        ]
+        assert "held_out_severities" not in rec
+        assert "ood_accelerations" not in self._twin().realised_levels()
+
+    def test_record_is_strict_json(self) -> None:
+        import json
+
+        json.dumps(self._twin().realised_levels(ood_accelerations=[6.0]), allow_nan=False)
+
+
+class TestOneDefaultTable:
+    """``DigitalTwinConfig`` is the only table of twin level defaults."""
+
+    # Constructor defaults that differed from the schema before the tables were merged.
+    MOVED = (
+        "progressive_degradations",
+        "degradation_ranges",
+        "acceleration",
+        "gibbs_truncation",
+        "enable_motion",
+        "enable_b0",
+        "enable_b1",
+    )
+
+    @staticmethod
+    def _schema_backed() -> list[str]:
+        import inspect
+
+        from spectramr.config.schemas.physics import DigitalTwinConfig
+
+        params = inspect.signature(DigitalTwinSimulator.__init__).parameters
+        return [n for n in params if n in DigitalTwinConfig.model_fields]
+
+    @staticmethod
+    def _attr(sim: DigitalTwinSimulator, name: str) -> object:
+        stored = {
+            "motion_severity": lambda: sim._motion_severity,
+            "severity_axes": sim.severity_axes_provenance,
+            "mask_axis": lambda: sim.undersampling_line_axis,
+        }
+        return stored[name]() if name in stored else getattr(sim, name)
+
+    def test_no_argument_twin_equals_the_schema_default_twin(self) -> None:
+        from spectramr.config.schemas.physics import DigitalTwinConfig
+
+        bare = DigitalTwinSimulator(im_size=(32, 32))
+        schema = DigitalTwinSimulator.from_config(DigitalTwinConfig(), (32, 32))
+        names = self._schema_backed()
+        assert set(self.MOVED) <= set(names)
+        differ = {
+            n: (self._attr(bare, n), self._attr(schema, n))
+            for n in names
+            if self._attr(bare, n) != self._attr(schema, n)
+        }
+        assert differ == {}
+        assert bare.snr_range == schema.snr_range
+        assert bare.realised_levels() == schema.realised_levels()
+
+    def test_from_config_carries_no_default_copies(self) -> None:
+        import ast
+        import inspect
+        import textwrap
+
+        tree = ast.parse(textwrap.dedent(inspect.getsource(DigitalTwinSimulator.from_config)))
+        copies = [
+            ast.unparse(node)
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "getattr"
+            and len(node.args) == 3
+        ]
+        assert copies == []
+
+    def test_from_config_rejects_a_block_missing_a_field(self) -> None:
+        from types import SimpleNamespace
+
+        from spectramr.config.schemas.physics import DigitalTwinConfig
+
+        partial = DigitalTwinConfig().model_dump()
+        del partial["motion_severity"]
+        with pytest.raises(AttributeError, match="motion_severity"):
+            DigitalTwinSimulator.from_config(SimpleNamespace(**partial), (32, 32))
+
+    def test_live_cold_diffusion_arm_declares_every_moved_knob(self) -> None:
+        from pathlib import Path
+
+        import yaml
+
+        root = Path(__file__).resolve().parents[4]
+        arm = root / "experiments/inprogress/cold_diffusion/experiment_12_image_cold_diffusion.yaml"
+        kwargs = yaml.safe_load(arm.read_text())["model"]["model_kwargs"]["digital_twin_kwargs"]
+        assert set(self.MOVED) <= set(kwargs)
+
+    def test_sim2rank_sweeps_declare_every_moved_knob(self) -> None:
+        import inspect
+
+        pytest.importorskip("scripts.sim2rank.degradation")  # not in the public export
+        from scripts.sim2rank.degradation import AXIS_CONFIGS, _build_simulator
+
+        combined = inspect.getsource(_build_simulator)
+        assert all(f"{name}=" in combined for name in self.MOVED)
+        for axis, cfg in AXIS_CONFIGS.items():
+            assert set(self.MOVED) <= set(cfg), axis
+
+
+def test_outer_line_count_spends_the_acs_lines_from_the_acceleration_budget() -> None:
+    """Issue #246: the ACS centre counts toward R = H / acquired lines."""
+    H, n_center, R = 256, 24, 8.0
+    assert outer_line_count(H, n_center, R) + n_center == H / R
+
+
+class TestMagicAngleBatch:
+    """Each sample owns a fixed block of draws, so batching cannot couple samples."""
+
+    @staticmethod
+    def _disks(radii: tuple[float, ...], size: int = 48) -> torch.Tensor:
+        ax = torch.linspace(-1, 1, size)
+        yy, xx = torch.meshgrid(ax, ax, indexing="ij")
+        disks = [((xx**2 + yy**2) < r * r).to(torch.complex64) for r in radii]
+        return torch.stack(disks).unsqueeze(1)
+
+    def _run(self, x: torch.Tensor, seed: int = 0) -> torch.Tensor:
+        torch.manual_seed(seed)
+        return simulate_magic_angle(x, x.shape[-2:], collagen_fraction=0.3)
+
+    def test_prefix_of_a_batch_matches_the_smaller_batch(self) -> None:
+        x = self._disks((0.9, 0.5, 0.7, 0.3))
+        assert torch.equal(self._run(x)[:2], self._run(x[:2]))
+
+    def test_changing_one_sample_leaves_the_others_unchanged(self) -> None:
+        x = self._disks((0.9, 0.5, 0.7, 0.3))
+        alt = x.clone()
+        alt[0] = self._disks((0.2,))[0]
+        assert torch.equal(self._run(x)[1:], self._run(alt)[1:])
+
+    def test_patches_stay_inside_the_support(self) -> None:
+        x = self._disks((0.6, 0.4))
+        y = self._run(x)
+        assert ((y != x) & (x == 0)).sum() == 0
+        assert ((y != x).flatten(1).sum(1) > 0).all()
+
+
+class TestElasticMotionBatch:
+    """Each sample owns a fixed block of draws, so batching cannot couple samples."""
+
+    @staticmethod
+    def _field(k: torch.Tensor, seed: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
+        torch.manual_seed(seed)
+        d: dict[str, torch.Tensor] = {}
+        out = simulate_elastic_motion(k, k.shape[-2:], displacement_out=d)
+        return out, d["px"]
+
+    @staticmethod
+    def _k(batch: int) -> torch.Tensor:
+        g = torch.Generator().manual_seed(3)
+        return torch.complex(
+            torch.randn(batch, 1, 24, 24, generator=g), torch.randn(batch, 1, 24, 24, generator=g)
+        )
+
+    def test_prefix_of_a_batch_matches_the_smaller_batch(self) -> None:
+        k = self._k(4)
+        big_out, big = self._field(k)
+        for n in (1, 2):
+            out, px = self._field(k[:n])
+            assert torch.equal(big[:n], px)
+            assert torch.equal(big_out[:n], out)
+
+    def test_changing_one_sample_leaves_the_others_unchanged(self) -> None:
+        k = self._k(4)
+        alt = k.clone()
+        alt[0] = self._k(1)[0] * 2
+        out, px = self._field(k)
+        alt_out, alt_px = self._field(alt)
+        assert torch.equal(px, alt_px)
+        assert torch.equal(out[1:], alt_out[1:])
+
+    @pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
+    def test_supports_both_complex_dtypes(self, dtype: torch.dtype) -> None:
+        out, _ = self._field(self._k(2).to(dtype))
+        assert torch.isfinite(out).all()

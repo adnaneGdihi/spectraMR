@@ -174,13 +174,13 @@ class TestOptimizationBuilderFactoryInterface:
         assert isinstance(optimizer, NAdam)
         assert optimizer.defaults["lr"] == 1e-4
 
-    def test_create_single_optimizer_case_insensitive(self, dummy_model):
-        """Test that optimizer type is case-insensitive."""
-        optimizer = OptimizationBuilder.create_single_optimizer(
-            dummy_model.parameters(),
-            optimizer_type="ADAM",
-        )
-        assert isinstance(optimizer, Adam)
+    def test_create_single_optimizer_matches_the_name_exactly(self, dummy_model):
+        """One name per optimizer: a case variant is refused, not folded."""
+        with pytest.raises(ValueError, match=r"(?i)unknown optimizer"):
+            OptimizationBuilder.create_single_optimizer(
+                dummy_model.parameters(),
+                optimizer_type="ADAM",
+            )
 
 
 class TestOptimizationBuilderBuilderInterface:

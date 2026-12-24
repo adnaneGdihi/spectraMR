@@ -137,3 +137,92 @@ def test_the_gaussian_cold_diffusion_wrapper_has_no_ladder():
     doc["model"]["model_type"] = "cold_diffusion"
     assert build_process_from_config(doc) is None
     assert build_process_from_config(_doc()) is not None
+
+
+_C0 = "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0.yaml"
+
+
+def _ladder(process) -> dict:
+    return process.mask_generator.applied_record()
+
+
+def test_the_audit_surface_certifies_the_runtime_ladder():
+    """Rule 15 plant: a schema rebuilt from the audit dump marks every default declared.
+
+    C0 declares density_power, so the plant drops it: the dump-only path then certifies
+    the schema's 2.0 while the generator trains on the resolver's 1.6, and the
+    settings-backed path must equal the runtime one.
+    """
+    from pathlib import Path
+
+    import yaml
+
+    from spectramr.config.settings import TrainingSettings
+    from spectramr.infrastructure.validation.witness.checks.schedule_certification_common import (
+        subject_settings,
+    )
+    from spectramr.infrastructure.validation.witness.subject import WitnessSubject
+    from spectramr.models.diffusion.kspace_process import resolve_undersampling_kwargs
+
+    raw = yaml.safe_load((Path(__file__).resolve().parents[6] / _C0).read_text())
+    del raw["undersampling"]["density_power"]
+    settings = TrainingSettings.settings_from_dict(raw)
+    runtime = resolve_undersampling_kwargs(
+        settings.undersampling,
+        dict(settings.model.model_kwargs),
+        phase_encode_axis=settings.data.acquisition.phase_encode_axis,
+    )
+    subject = WitnessSubject.for_audit(_C0, settings)
+    assert subject_settings(subject) is settings
+    assert subject_settings(WitnessSubject.for_ci(_C0, {})) is None
+
+    _PROCESS_MEMO.clear()
+    audited = _ladder(build_process_from_config(subject.raw_config, subject_settings(subject)))
+    _PROCESS_MEMO.clear()
+    dump_only = _ladder(build_process_from_config(subject.raw_config))
+    assert audited["density_power"] == runtime["schedule_kwargs"]["density_power"] == 1.6
+    assert dump_only["density_power"] == 2.0  # the planted divergence the fix removes
+
+
+def test_an_off_grid_arm_builds_its_own_process_not_a_cartesian_one(monkeypatch) -> None:
+    """The nc_graph arm's audit process is the spoke process with the arm's trajectory."""
+    from pathlib import Path
+
+    import yaml
+
+    from spectramr.models.diffusion import forward_process_registry as reg
+
+    built: dict = {}
+
+    def _capture(name, **kwargs):
+        built.update(name=name, **kwargs)
+        return object()
+
+    monkeypatch.setattr(reg, "build_forward_process", _capture)
+    arm = "experiments/inprogress/kspace_filling/nc_graph/experiment_43_nc_control_gridded.yaml"
+    doc = yaml.safe_load((Path(__file__).resolve().parents[6] / arm).read_text())
+    _PROCESS_MEMO.clear()
+    try:
+        build_process_from_config(doc)
+    finally:
+        _PROCESS_MEMO.clear()
+    assert built["name"] == "golden_angle_spokes"
+    assert (built["num_spokes"], built["samples_per_spoke"]) == (402, 512)
+    assert built["im_size"] == (256, 256) and built["kspace_log_scaled"] is True
+    assert reg._MEMBERS["golden_angle_spokes"][1] == "NonCartesianSpokeProcess"
+
+
+def test_release_empties_the_memo_and_bootstrap_calls_it_after_the_witnesses():
+    """The twins live for the health check and the bootstrap witnesses, not the run."""
+    import inspect
+
+    from spectramr import bootstrap
+    from spectramr.infrastructure.validation.witness.checks.schedule_certification_common import (
+        release_process_memo,
+    )
+
+    assert build_process_from_config(_doc()) is not None and len(_PROCESS_MEMO) == 1
+    release_process_memo()
+    assert len(_PROCESS_MEMO) == 0
+    source = inspect.getsource(bootstrap.build_container)
+    assert source.index("run_witnesses(_subject") < source.index("release_process_memo()")

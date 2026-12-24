@@ -2,8 +2,10 @@ import torch
 import torch.nn as nn
 
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
+from spectramr.models.registry import register_model
 
 
+@register_model(name="photonic_fft", training_mode="reconstruction")
 class PhotonicFFT2d(nn.Module):
     """
     Paradigm 6: Photonic Hardware Simulator.
@@ -12,13 +14,6 @@ class PhotonicFFT2d(nn.Module):
     """
 
     def __init__(self, phase_noise_std=0.01, thermal_noise_std=0.005, bit_depth=8):
-        """__init__.
-
-        Args:
-            phase_noise_std (Any): Description.
-            thermal_noise_std (Any): Description.
-            bit_depth (Any): Description.
-        """
         super().__init__()
         self.phase_noise_std = phase_noise_std
         self.thermal_noise_std = thermal_noise_std
@@ -26,13 +21,6 @@ class PhotonicFFT2d(nn.Module):
 
     def quantize(self, tensor):
         # Simulate DAC/ADC bit depth limitations
-        """quantize.
-
-        Args:
-            tensor (Any): Description.
-        Returns:
-            Any: Description.
-        """
         if self.bit_depth is None:
             return tensor
         min_val, max_val = tensor.min(), tensor.max()
@@ -42,25 +30,6 @@ class PhotonicFFT2d(nn.Module):
     def forward(self, x):
         # x: [Batch, C, H, W] (Real/Image or Magnitude)
         # 1. DAC (Quantization)
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for PhotonicFFT2d.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = self.quantize(x)
 
         # 2. Optical FFT (Analog Fourier Transform)

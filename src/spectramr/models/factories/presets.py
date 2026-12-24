@@ -111,12 +111,6 @@ GENERATOR_DIFFUSION_CONFIGS = {
         "default_noise_type": "gaussian",
         "params": {"time_dim": 256},
     },
-    "attention_unet": {
-        "generator_type": "attention_unet",
-        "diffusion_processes": ["diffusion", "cold", "stable", "score_based"],
-        "default_noise_type": "gaussian",
-        "params": {"time_dim": 256},
-    },
     "enhanced_attention_unet": {
         "generator_type": "enhanced_attention_unet",
         "diffusion_processes": ["diffusion", "cold", "stable", "score_based"],

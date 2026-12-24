@@ -19,6 +19,13 @@ The rules
 * **Modified file** -> only findings ON LINES THE CHANGE ADDED are errors. Format is
   not checked: reformatting a legacy file to satisfy a two-line diff is pure churn,
   and it buries the actual change in a 400-line whitespace commit.
+* **Renamed or copied file** -> a modified file whose diff base is its source, when git
+  pairs the two at >= ``RENAME_SIMILARITY`` similarity. Below that git reports a
+  deletion plus an addition, and the new path is an added file. The threshold only
+  decides whether moved, inherited lines are forgiven: added lines are gated either way.
+  Copies are found only from sources the same change also modifies (``-C``, not
+  ``--find-copies-harder``, which would scan the whole tree in range mode).
+* **Deleted file** -> ignored.
 
 So a change is free to leave old debt alone, and is not free to add new debt.
 Cleaning a legacy file remains welcome -- it just is not conscripted.
@@ -63,13 +70,31 @@ from pathlib import Path
 #: that is what the change is proposing to land.
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
+#: Similarity at which git pairs a renamed or copied file with its source. git's own
+#: default, stated explicitly so a user's ``diff.renames`` cannot change the gate.
+RENAME_SIMILARITY = "50%"
+
+#: Flags shared by the name-status and the patch call: both must pair files the same
+#: way, and the patch parser must not depend on the user's prefix or colour config.
+_DIFF_FLAGS = (
+    f"--find-renames={RENAME_SIMILARITY}",
+    f"--find-copies={RENAME_SIMILARITY}",
+    "--diff-filter=ACMR",
+    "--no-color",
+    "--no-ext-diff",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+)
+
 #: git's canonical empty tree. ``--staged`` on an unborn branch has no ``HEAD`` to
 #: diff against, and every staged file is then an addition.
 _EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 
 def _git(*args: str) -> str:
-    return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout
+    return subprocess.run(
+        ["git", "-c", "core.quotePath=false", *args], check=True, capture_output=True, text=True
+    ).stdout
 
 
 def _in_scope(path: str) -> bool:
@@ -85,6 +110,28 @@ def staged_base() -> str:
     return proc.stdout.strip() or _EMPTY_TREE
 
 
+def arrived_from_merge_head(paths: list[str]) -> set[str]:
+    """Staged paths whose index bytes equal ``MERGE_HEAD``'s: the incoming side's, not this branch's.
+
+    Empty outside a merge. A merge commit's ``--cached`` diff against ``HEAD`` also lists every
+    file that came in from the other parent; gating those would blame this branch for the
+    incoming side's debt (an unformatted file on ``dev`` fails every merge of ``dev``).
+    """
+    if subprocess.run(
+        ["git", "rev-parse", "--verify", "-q", "MERGE_HEAD"], capture_output=True
+    ).returncode:
+        return set()
+    same: set[str] = set()
+    for path in paths:
+        mine = subprocess.run(["git", "rev-parse", f":{path}"], capture_output=True, text=True)
+        theirs = subprocess.run(
+            ["git", "rev-parse", f"MERGE_HEAD:{path}"], capture_output=True, text=True
+        )
+        if mine.returncode == 0 and mine.stdout == theirs.stdout and theirs.returncode == 0:
+            same.add(path)
+    return same
+
+
 def changed_files(diff_args: list[str]) -> tuple[list[str], list[str]]:
     """``(added, modified)`` Python paths for a git diff selector.
 
@@ -97,38 +144,60 @@ def changed_files(diff_args: list[str]) -> tuple[list[str], list[str]]:
     ``src/spectramr/models/x.py`` but silently MISSES ``src/x.py``. The whole-file gate
     this replaces had exactly that hole -- it only ever worked because everything in
     this repo happens to sit one level down, under ``src/spectramr/``.
+
+    A renamed or copied file (``R``/``C``) is returned as modified under its NEW path;
+    its added lines are taken against the source by :func:`added_lines_by_file`.
     """
-    out = _git("diff", "--name-status", "--diff-filter=ACM", *diff_args)
+    out = _git("diff", "--name-status", *_DIFF_FLAGS, *diff_args)
     added: list[str] = []
     modified: list[str] = []
     for line in out.splitlines():
         if not line.strip():
             continue
-        status, _, path = line.partition("\t")
+        fields = line.split("\t")
+        status, path = fields[0], fields[-1]
         if not _in_scope(path):
             continue
         if status.startswith("A"):
             added.append(path)
-        else:  # C (copied) counts as new content too, but git reports it rarely.
+        else:  # M, or R/C paired with a source: inherited lines are not this change's.
             modified.append(path)
     return added, modified
 
 
-def added_lines(diff_args: list[str], path: str) -> set[int]:
-    """1-indexed line numbers this change ADDS to ``path``, in the post-image.
+def added_lines_by_file(diff_args: list[str]) -> dict[str, set[int]]:
+    """1-indexed line numbers this change ADDS, per post-image path, from one diff.
 
-    ``-U0`` so the hunk headers carry no context lines -- a context line is code the
-    change did not touch, and blaming it for a finding there is the whole bug.
+    One unscoped diff rather than one per file: a pathspec naming only the new path of a
+    rename hides its source, and git then reports every line as added. ``-U0`` so the
+    hunk headers carry no context lines -- a context line is code the change did not
+    touch. A pure rename has no ``+++`` line and no hunks, so a section is keyed on
+    ``rename to``/``copy to`` as well and defaults to the empty set. Headers are read
+    only before a section's first hunk, where an added line reading ``++ x`` cannot
+    pose as ``+++``.
     """
-    out = _git("diff", "-U0", *diff_args, "--", path)
-    lines: set[int] = set()
+    out = _git("diff", "-U0", *_DIFF_FLAGS, *diff_args)
+    result: dict[str, set[int]] = {}
+    current: str | None = None
+    in_header = False
     for raw in out.splitlines():
-        m = _HUNK.match(raw)
-        if m:
-            start = int(m.group(1))
-            count = int(m.group(2)) if m.group(2) is not None else 1
-            lines.update(range(start, start + count))
-    return lines
+        if raw.startswith("diff --git "):
+            current, in_header = None, True
+        elif in_header and raw.startswith(("rename to ", "copy to ")):
+            current = raw.split(" ", 2)[2]
+            result.setdefault(current, set())
+        elif in_header and raw.startswith("+++ "):
+            target = raw[4:].split("\t", 1)[0]  # git appends a TAB when the path has a space
+            current = None if target == "/dev/null" else target.removeprefix("b/")
+            if current is not None:
+                result.setdefault(current, set())
+        elif m := _HUNK.match(raw):
+            in_header = False
+            if current is not None:
+                start = int(m.group(1))
+                count = int(m.group(2)) if m.group(2) is not None else 1
+                result[current].update(range(start, start + count))
+    return result
 
 
 def drifted(paths: list[str]) -> list[str]:
@@ -207,6 +276,10 @@ def main() -> int:
         ap.error("--base and --head are both required unless --staged is given")
 
     added, modified = changed_files(diff_args)
+    if args.staged:
+        incoming = arrived_from_merge_head(added + modified)
+        added = [p for p in added if p not in incoming]
+        modified = [p for p in modified if p not in incoming]
     if not added and not modified:
         print("No changed Python files.")
         return 0
@@ -241,7 +314,7 @@ def main() -> int:
         violations.append(f"{_rel(path)}: not ruff-formatted  [new file]")
 
     # Modified files: only findings on lines this change added.
-    scoped = {p: added_lines(diff_args, p) for p in modified}
+    scoped = added_lines_by_file(diff_args) if modified else {}
     for f in ruff_findings(modified):
         loc = f.get("location") or {}
         path = _rel(f["filename"])

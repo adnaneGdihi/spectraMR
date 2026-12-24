@@ -25,6 +25,7 @@ from spectramr.models.diffusion.reverse_integrity import (
     verify_partition,
     verify_state,
 )
+from spectramr.models.diffusion.reverse_physics_constants import HOOKED_REVERSE_MODES
 
 pytestmark = pytest.mark.unit
 
@@ -270,3 +271,124 @@ def test_the_counter_resets_on_every_sample_call() -> None:
     first = sampler.last_integrity_steps_verified
     sampler.sample(meas, mask, start_timestep=7)
     assert sampler.last_integrity_steps_verified == first
+
+
+def _noisy(mode: str, model: _Model, order: str) -> PhysicsInformedColdDiffusion:
+    return PhysicsInformedColdDiffusion(
+        model=model,
+        num_timesteps=8,
+        max_acceleration=4.0,
+        center_fraction=0.08,
+        dc_method="hard",
+        reverse_mode=mode,
+        reverse_clip_ratio=1.5,
+        refine_alpha=0.5 if mode == "reveal_refine_dc" else None,
+        support_radius=2 if mode == "support_ordered_dc" else None,
+        kspace_log_scaled=False,
+        integrity_check="raise",
+        sampler_sigma=50.0,
+        sampler_seed=0,
+        noise_order=order,
+    )
+
+
+@pytest.mark.parametrize("mode", sorted(HOOKED_REVERSE_MODES))
+def test_after_bound_noise_skips_the_ceiling_but_keeps_every_other_invariant(mode) -> None:
+    model, meas, mask = _problem()
+    sampler = _noisy(mode, model, "after_bound")
+    out = sampler.sample(meas, mask, start_timestep=7)
+    stats = sampler.reverse_stats
+    assert stats["integrity_steps_verified"] == stats["effective_steps"] > 0
+    assert stats["reverse_physics"]["noise_order"] == "after_bound"
+    # PLANTED: the same output against the clamp's ceiling is what the skip lets through.
+    obs = sampler._observed_support(meas, mask, 1e-8)
+    ceil = sampler._magnitude_ceiling(meas, obs, 1e-8)
+    with pytest.raises(ReverseIntegrityError) as info:
+        verify_state(out, meas, obs, ceil=ceil, dc_hard=True, where="test")
+    assert info.value.invariant == "magnitude_ceiling"
+
+
+def test_after_bound_still_checks_the_clamp_on_the_bounded_mean(monkeypatch) -> None:
+    """PLANTED: a clamp that bounds nothing is caught before the noise is added."""
+    import spectramr.models.diffusion.kspace_process as kp
+
+    monkeypatch.setattr(kp, "clamp_to_magnitude_ceiling", lambda x, ceil, eps: x)
+    model, meas, mask = _problem(gain=50.0)
+    with pytest.raises(ReverseIntegrityError, match="bounded mean before noise") as info:
+        _noisy("replace_freeze_dc", model, "after_bound").sample(meas, mask, start_timestep=7)
+    assert info.value.invariant == "magnitude_ceiling"
+
+
+def test_before_bound_noise_stays_under_the_checked_ceiling() -> None:
+    model, meas, mask = _problem()
+    sampler = _noisy("replace_freeze_dc", model, "before_bound")
+    sampler.sample(meas, mask, start_timestep=7)
+    assert sampler.reverse_stats["integrity_steps_verified"] > 0
+
+
+# ---------------------------------------------------------------------------
+# The measured-bin invariant of every DC writer.
+# ---------------------------------------------------------------------------
+
+
+def test_every_dc_writer_has_a_measured_bin_invariant() -> None:
+    from spectramr.infrastructure.physics.data_consistency import VALID_DC_METHODS
+    from spectramr.models.diffusion.reverse_integrity_dc import MEASURED_BIN_INVARIANTS
+
+    assert set(MEASURED_BIN_INVARIANTS) == set(VALID_DC_METHODS) | {"unconstrained"}
+
+
+@pytest.mark.parametrize("writer", ["none", "wiener", ""])
+def test_a_writer_without_an_invariant_raises(writer) -> None:
+    from spectramr.models.diffusion.reverse_integrity_dc import measured_bin_invariant
+
+    with pytest.raises(ValueError, match="no measured-bin invariant"):
+        measured_bin_invariant(writer, "measured")
+
+
+def test_fitted_trust_replaces_the_writers_invariant() -> None:
+    from spectramr.models.diffusion.reverse_integrity_dc import measured_bin_invariant
+
+    assert measured_bin_invariant("noise_adaptive", "fitted_decay") == "observed_discrepancy"
+    assert measured_bin_invariant("soft", "measured") == "measured_ceiling"
+
+
+def test_a_blended_measured_bin_above_max_ceil_y_is_refused() -> None:
+    from spectramr.models.diffusion.reverse_integrity_dc import verify_measured_ceiling
+
+    x, meas, obs, ceil = _state()
+    ceil = torch.full_like(ceil, 1e-3)
+    verify_measured_ceiling(x, meas, obs, ceil, "soft", where="t")  # |x| == |y| on obs
+    row = int((obs[0, 0, :, 0] > 0).nonzero()[0])
+    x[0, 0, row, 0] = meas[0].abs().max() * 4 + 1.0
+    _raises("measured_ceiling", verify_measured_ceiling, x, meas, obs, ceil, "soft", where="t")
+    verify_measured_ceiling(x, meas, obs, ceil, "hard", where="t")  # a pinning writer is unbounded
+
+
+def _soft_sampler(mode: str, model: _Model, log_scaled: bool) -> PhysicsInformedColdDiffusion:
+    from spectramr.infrastructure.physics.data_consistency import SoftDataConsistency
+
+    model.dc_layer = SoftDataConsistency(lambda_init=1.0, log_scaled=log_scaled)
+    return PhysicsInformedColdDiffusion(
+        model=model,
+        num_timesteps=8,
+        max_acceleration=4.0,
+        center_fraction=0.08,
+        dc_method="soft",
+        dc_weight=1.0,
+        reverse_mode=mode,
+        reverse_clip_ratio=1.5,
+        refine_alpha=0.5 if mode == "reveal_refine_dc" else None,
+        support_radius=2 if mode == "support_ordered_dc" else None,
+        kspace_log_scaled=log_scaled,
+        integrity_check="raise",
+    )
+
+
+@pytest.mark.parametrize("log_scaled", [False, True])
+@pytest.mark.parametrize("mode", sorted(HOOKED_REVERSE_MODES))
+def test_a_blending_dc_keeps_every_measured_bin_under_its_ceiling(mode, log_scaled) -> None:
+    model, meas, mask = _problem(gain=3.0)
+    sampler = _soft_sampler(mode, model, log_scaled)
+    sampler.sample(meas, mask, start_timestep=7)
+    assert sampler.reverse_stats["integrity_steps_verified"] > 0

@@ -28,8 +28,12 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from typing import Any
 
 import torch
+
+from spectramr.core.seed_lookup import fixed_seed
+from spectramr.core.seeding import derive_seed, generator_from_seed
 
 from ..group_actions import G_NUIS, G_PERT, GroupActionEntry
 from ..types import MetricEvaluationDataset, MetricSet, RankingResult
@@ -52,19 +56,16 @@ class ESDConfig:
     seed_by_sample: bool = False
 
 
-def _safe_metric(metric, pred, target) -> float:
+def _safe_metric(metric: Any, pred: Any, target: Any) -> float:
     try:
         return float(metric(pred, target))
     except Exception:
         return float("nan")
 
 
-_SEED_MASK = (1 << 63) - 1
-
-
 def _mix_seed(sample_seed: int, salt: int) -> int:
     """Stable per-(sample, group-entry) seed for reproducible Haar draws."""
-    return (abs(int(sample_seed)) * 1_000_003 + salt) & _SEED_MASK
+    return derive_seed(abs(int(sample_seed)), "esd_mix", (salt,))
 
 
 class ESDRanker(BaseRanker):
@@ -88,7 +89,7 @@ class ESDRanker(BaseRanker):
         N = min(self.config.max_pairs, dataset.n_samples)
         stride = max(1, dataset.n_samples // N)
         pairs = [(s.clean, s.degraded, s.seed) for s in dataset.samples[::stride][:N]]
-        gen = torch.Generator().manual_seed(0xC0FFEE)
+        gen = generator_from_seed(fixed_seed("esd_probe"))
 
         scores: dict[str, float] = {}
         ig_per_metric: dict[str, dict[str, float]] = {}
@@ -156,7 +157,7 @@ class ESDRanker(BaseRanker):
                     clean, hat, base, pseed = pb
                     base_abs = abs(base) + self.config.eps
                     g = (
-                        torch.Generator().manual_seed(_mix_seed(pseed, e_idx))
+                        generator_from_seed(_mix_seed(pseed, e_idx))
                         if self.config.seed_by_sample
                         else gen
                     )
@@ -178,7 +179,7 @@ class ESDRanker(BaseRanker):
                     clean, hat, base, pseed = pb
                     # Salt past the nuisance group so the two groups draw independently.
                     g = (
-                        torch.Generator().manual_seed(_mix_seed(pseed, n_nuis + e_idx))
+                        generator_from_seed(_mix_seed(pseed, n_nuis + e_idx))
                         if self.config.seed_by_sample
                         else gen
                     )

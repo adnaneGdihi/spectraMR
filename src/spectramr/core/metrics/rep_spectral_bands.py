@@ -9,8 +9,9 @@ Bands use the radius normalised to Nyquist on each axis,
 :math:`\rho=\sqrt{(k_y/(H/2))^2+(k_x/(W/2))^2}`: ``low`` below 1/8 (periods above
 16 pixels, the scale of tissue contrast), ``mid`` from 1/8 to 3/8, ``high`` from
 3/8 (periods under 5.3 pixels: edges and fine detail). The three partition the
-grid, and every energy is divided by the batch's pixel count, so the bands of a
-column sum to the Rep-BV total it splits.
+grid, and every energy is divided by the slice's pixel count, so the bands of a
+column sum to the Rep-BV total it splits. Each term is formed per slice and the batch
+value is the mean over slices, so it does not depend on how slices are batched.
 
 With :math:`\hat f,\hat t` the (orthonormal) k-space of prediction and reference and
 :math:`\psi` the reference's global phase, per band :math:`K`:
@@ -53,19 +54,18 @@ amplified band reads a negative deficit, which ``band_corrected_mse`` charges.
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import Any
 
 import torch
 from torch import Tensor
 
+from spectramr.core.metrics.batch_memo import memo
 from spectramr.core.metrics.coil_manifold import (
     as_complex_coils,
     require_complex_maps,
     unit_maps,
 )
 from spectramr.core.metrics.context import MetricContext
-from spectramr.core.metrics.registry import register_metric
-from spectramr.core.metrics.rep_bias_variance import _align, _context
+from spectramr.core.metrics.rep_bv_ops import align, sample_mean
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
 
 __all__ = ["BAND_EDGES", "BAND_NAMES", "band_masks", "band_terms"]
@@ -91,10 +91,10 @@ def _power(z: Tensor) -> Tensor:
 
 
 def _band_sums(values: Tensor) -> Tensor:
-    """``[B, H, W]`` per-bin values -> ``[3]`` band sums per pixel of the batch."""
-    b, h, w = values.shape
+    """``[B, H, W]`` per-bin values -> ``[B, 3]`` band sums per pixel of each slice."""
+    _, h, w = values.shape
     masks = band_masks(h, w, values.device, values.dtype)
-    return torch.einsum("bhw,khw->k", values, masks) / (b * h * w)
+    return torch.einsum("bhw,khw->bk", values, masks) / (h * w)
 
 
 def _kspace(tensor: Tensor | None, *, field: str, metric: str) -> Tensor:
@@ -104,7 +104,11 @@ def _kspace(tensor: Tensor | None, *, field: str, metric: str) -> Tensor:
 
 
 def _reference_noise(t: Tensor, maps: Tensor | None, *, metric: str) -> Tensor:
-    """``[3]`` noise energy of the reference per band, from its coil null space."""
+    """``[B, 3]`` noise energy of each reference slice per band, from its coil null space."""
+    return memo("band_noise", lambda: _reference_noise_of(t, maps, metric=metric), t, maps)
+
+
+def _reference_noise_of(t: Tensor, maps: Tensor | None, *, metric: str) -> Tensor:
     images = ifft2c(t)
     maps = require_complex_maps(maps, images, metric=metric)
     coils = images.shape[1]
@@ -113,8 +117,9 @@ def _reference_noise(t: Tensor, maps: Tensor | None, *, metric: str) -> Tensor:
     unit, norm2 = unit_maps(maps)
     residual = images - unit * (unit.conj() * images).sum(1, keepdim=True)
     spectrum = _power(fft2c(residual * norm2.sqrt().unsqueeze(1)))
-    total = norm2.sum()
-    scale = coils / (coils - 1) * norm2.numel() / total.clamp(min=torch.finfo(total.dtype).tiny)
+    total = norm2.sum(dim=(1, 2)).unsqueeze(1)
+    pixels = norm2.shape[1] * norm2.shape[2]
+    scale = coils / (coils - 1) * pixels / total.clamp(min=torch.finfo(total.dtype).tiny)
     noise = _band_sums(spectrum) * scale
     return torch.where(total > 0, noise, torch.full_like(noise, float("nan")))
 
@@ -122,10 +127,15 @@ def _reference_noise(t: Tensor, maps: Tensor | None, *, metric: str) -> Tensor:
 def _pair(metric: str, prediction: Tensor, target: Tensor | None) -> tuple[Tensor, Tensor]:
     """``(f, e^{i psi} t)``: complex k-space of both, the reference phase-aligned to ``f``."""
     f = _kspace(prediction, field="prediction", metric=metric)
-    t = _kspace(target, field="target", metric=metric)
-    if t.shape != f.shape:
-        raise ValueError(f"{metric}: target {tuple(t.shape)} vs prediction {tuple(f.shape)}.")
-    return f, _align(t, f)
+
+    def compute() -> Tensor:
+        t = _kspace(target, field="target", metric=metric)
+        if t.shape != f.shape:
+            raise ValueError(f"{metric}: target {tuple(t.shape)} vs prediction {tuple(f.shape)}.")
+        return align(t, f)
+
+    # ``f`` can be the prediction itself, which a held value must not keep alive.
+    return f, memo("band_aligned_target", compute, prediction, target)
 
 
 def _rep_variance(
@@ -136,7 +146,12 @@ def _rep_variance(
     g = _kspace(ctx.pred_alt, field="pred_alt", metric=metric)
     if g.shape != f.shape:
         raise ValueError(f"{metric}: pred_alt {tuple(g.shape)} vs prediction {tuple(f.shape)}.")
-    return 0.5 * _band_sums(_power(f - _align(g, f)))
+    return memo(
+        "band_rep_variance",
+        lambda: 0.5 * _band_sums(_power(f - align(g, f))),
+        prediction,
+        ctx.pred_alt,
+    )
 
 
 def _cross_power(
@@ -189,111 +204,23 @@ _TERMS = {
 def band_terms(
     metric: str, term: str, prediction: Tensor, target: Tensor | None, ctx: MetricContext
 ) -> Tensor:
-    """``[3]`` values of ``term`` (low, mid, high) for one batch; an unknown term raises."""
+    """``[3]`` values of ``term`` (low, mid, high) for one batch; an unknown term raises.
+
+    The mean over slices of the per-slice values; a slice without map support is left out.
+    """
     if term not in _TERMS:
         raise ValueError(f"{metric}: unknown band term {term!r}; known: {sorted(_TERMS)}.")
-    return _TERMS[term](metric, prediction, target, ctx)
 
+    def compute() -> Tensor:
+        return sample_mean(_TERMS[term](metric, prediction, target, ctx))
 
-class _BandMetric:
-    """One band of one term: ``band_terms(...)[band]``."""
-
-    name, term, band = "", "", 0
-
-    def __call__(
-        self,
-        prediction: Tensor,
-        target: Tensor | None = None,
-        *,
-        context: MetricContext | None = None,
-        **kwargs: Any,
-    ) -> Tensor:
-        ctx = _context(self.name, context, kwargs)
-        return band_terms(self.name, self.term, prediction, target, ctx)[self.band]
-
-
-def _contract(needs: tuple[str, ...], direction: str) -> dict[str, Any]:
-    # The context flag routes the map-free cross power through the k-space path too.
-    flags = {"requires_reference": True, "requires_measurement_context": True}
-    return {**flags, "needs": needs, "direction": direction}
-
-
-_MSE = _DEFICIT = _contract(("coil_maps",), "lower")
-_BIAS = _contract(("coil_maps", "pred_alt"), "lower")
-_CROSS = _contract((), "higher")
-_INPUT = _contract(("y_kspace",), "higher")
-
-
-@register_metric("band_corrected_mse_low", **_MSE)
-class BandCorrectedMSELow(_BandMetric):
-    name, term, band = "band_corrected_mse_low", "corrected_mse", 0
-
-
-@register_metric("band_corrected_mse_mid", **_MSE)
-class BandCorrectedMSEMid(_BandMetric):
-    name, term, band = "band_corrected_mse_mid", "corrected_mse", 1
-
-
-@register_metric("band_corrected_mse_high", **_MSE)
-class BandCorrectedMSEHigh(_BandMetric):
-    name, term, band = "band_corrected_mse_high", "corrected_mse", 2
-
-
-@register_metric("band_bias_squared_low", **_BIAS)
-class BandBiasSquaredLow(_BandMetric):
-    name, term, band = "band_bias_squared_low", "bias_squared", 0
-
-
-@register_metric("band_bias_squared_mid", **_BIAS)
-class BandBiasSquaredMid(_BandMetric):
-    name, term, band = "band_bias_squared_mid", "bias_squared", 1
-
-
-@register_metric("band_bias_squared_high", **_BIAS)
-class BandBiasSquaredHigh(_BandMetric):
-    name, term, band = "band_bias_squared_high", "bias_squared", 2
-
-
-@register_metric("band_cross_power_low", **_CROSS)
-class BandCrossPowerLow(_BandMetric):
-    name, term, band = "band_cross_power_low", "cross_power", 0
-
-
-@register_metric("band_cross_power_mid", **_CROSS)
-class BandCrossPowerMid(_BandMetric):
-    name, term, band = "band_cross_power_mid", "cross_power", 1
-
-
-@register_metric("band_cross_power_high", **_CROSS)
-class BandCrossPowerHigh(_BandMetric):
-    name, term, band = "band_cross_power_high", "cross_power", 2
-
-
-@register_metric("band_signal_deficit_low", **_DEFICIT)
-class BandSignalDeficitLow(_BandMetric):
-    name, term, band = "band_signal_deficit_low", "signal_deficit", 0
-
-
-@register_metric("band_signal_deficit_mid", **_DEFICIT)
-class BandSignalDeficitMid(_BandMetric):
-    name, term, band = "band_signal_deficit_mid", "signal_deficit", 1
-
-
-@register_metric("band_signal_deficit_high", **_DEFICIT)
-class BandSignalDeficitHigh(_BandMetric):
-    name, term, band = "band_signal_deficit_high", "signal_deficit", 2
-
-
-@register_metric("band_input_cross_power_low", **_INPUT)
-class BandInputCrossPowerLow(_BandMetric):
-    name, term, band = "band_input_cross_power_low", "input_cross_power", 0
-
-
-@register_metric("band_input_cross_power_mid", **_INPUT)
-class BandInputCrossPowerMid(_BandMetric):
-    name, term, band = "band_input_cross_power_mid", "input_cross_power", 1
-
-
-@register_metric("band_input_cross_power_high", **_INPUT)
-class BandInputCrossPowerHigh(_BandMetric):
-    name, term, band = "band_input_cross_power_high", "input_cross_power", 2
+    # The three band columns of a term are one computation.
+    return memo(
+        f"band_terms:{term}",
+        compute,
+        prediction,
+        target,
+        ctx.coil_maps,
+        ctx.pred_alt,
+        ctx.y_kspace,
+    )

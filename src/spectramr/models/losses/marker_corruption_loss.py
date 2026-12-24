@@ -27,7 +27,7 @@ from torch import Tensor, nn
 from spectramr.models.losses.registry import register_loss
 
 
-@register_loss("marker_corruption", aliases=["MarkerCorruptionLoss", "marker"])
+@register_loss("marker_corruption")
 class MarkerCorruptionLoss(nn.Module):
     r"""Marker-anchored corruption loss for VF training.
 
@@ -70,26 +70,17 @@ class MarkerCorruptionLoss(nn.Module):
             **kwargs: Ignored (protocol compliance).
 
         Returns:
-            Scalar loss tensor.
-
-        forward method for MarkerCorruptionLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            prediction (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            marker_mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            ideal_marker (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
-        if marker_mask is None or ideal_marker is None:
-            # Fallback: plain L1 if marker info is not available
-            return nn.functional.l1_loss(prediction, target)
+            Scalar loss tensor."""
+        missing = [
+            name
+            for name, value in (("marker_mask", marker_mask), ("ideal_marker", ideal_marker))
+            if value is None
+        ]
+        if missing:
+            raise ValueError(
+                f"marker_corruption needs {' and '.join(missing)} from the digital twin; "
+                "the caller supplied none, and a plain L1 here would train a different objective."
+            )
 
         # ── Marker region L1 ──
         # Expand mask to match prediction channels

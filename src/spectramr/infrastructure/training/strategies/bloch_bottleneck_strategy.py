@@ -20,10 +20,12 @@ Wired components:
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 import torch
 
+from spectramr.data.batch_types import read_batch_field
 from spectramr.models.blocks.spgr_signal import spgr_signal, spin_echo_signal
 
 from .multi_param_mapping_strategy import OneShotMultiParameterStrategy
@@ -31,6 +33,10 @@ from .multi_param_mapping_strategy import OneShotMultiParameterStrategy
 
 class BlochBottleneckStrategy(OneShotMultiParameterStrategy):
     """Forced-Bloch bottleneck with arbitrary-contrast decoding."""
+
+    capabilities = replace(
+        OneShotMultiParameterStrategy.capabilities, paradigm="bloch_bottleneck", workflows=None
+    )
 
     lambda_decode: float = 0.5
     lambda_identity: float = 0.1
@@ -65,14 +71,23 @@ class BlochBottleneckStrategy(OneShotMultiParameterStrategy):
             input_batch=input_batch, target_batch=target_batch, epoch=epoch, **kwargs
         )
         batch = self._resolve_legacy_batch(input_batch, kwargs)
-        if not isinstance(batch, dict):
-            return base
-
-        params = batch.get("predicted_params")
-        target = batch.get("target_contrast")
-        target_seq = batch.get("target_sequence")
-        if params is None or target is None or target_seq is None:
-            return base
+        params = read_batch_field(batch, "predicted_params")
+        target = read_batch_field(batch, "target_contrast")
+        target_seq = read_batch_field(batch, "target_sequence")
+        absent = [
+            n
+            for n, v in (
+                ("predicted_params", params),
+                ("target_contrast", target),
+                ("target_sequence", target_seq),
+            )
+            if v is None
+        ]
+        if absent:
+            raise ValueError(
+                f"bloch_bottleneck requires batch fields {absent}; no data producer emits them, "
+                "so the decode and identity terms would be silently skipped."
+            )
 
         decoded = self._decode(params, target_seq)
         decode_l = self.lambda_decode * (decoded - target).abs().mean()
@@ -84,8 +99,8 @@ class BlochBottleneckStrategy(OneShotMultiParameterStrategy):
             else torch.zeros((), device=decoded.device)
         )
         identity_l = torch.zeros((), device=decoded.device)
-        src_seq = batch.get("source_sequence")
-        src = batch.get("source_contrast")
+        src_seq = read_batch_field(batch, "source_sequence")
+        src = read_batch_field(batch, "source_contrast")
         if src is not None and src_seq is not None:
             decoded_src = self._decode(params, src_seq)
             identity_l = self.lambda_identity * (decoded_src - src).abs().mean()

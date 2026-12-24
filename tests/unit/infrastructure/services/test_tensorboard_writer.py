@@ -12,6 +12,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+import torch
 
 from spectramr.config.schemas.enums import TrackingService
 from spectramr.config.schemas.logging import LoggingConfigSchema
@@ -44,6 +45,9 @@ class RecordingWriter:
 
     def add_text(self, tag, body, global_step=None):
         self.calls.append(("text", tag, body, global_step))
+
+    def add_embedding(self, mat, metadata=None, metadata_header=None, tag=None, global_step=None):
+        self.calls.append(("embedding", tuple(mat.shape), len(metadata), metadata_header, tag, global_step))
 
     def add_hparams(self, hparams, metrics):
         self.calls.append(("hparams", dict(hparams), dict(metrics)))
@@ -119,6 +123,13 @@ class TestGating:
         assert not writer.enabled
         assert not recording, "a disabled writer must not construct a SummaryWriter"
 
+    def test_a_disabled_writer_never_imports_tensorboard(self, monkeypatch) -> None:
+        """The import is deferred to the first enabled writer (~300 modules at launch)."""
+        monkeypatch.setattr(tbw, "SummaryWriter", tbw._UNRESOLVED)
+        TensorBoardWriter(Path("/runs/a"), _config(enabled=False))
+        TensorBoardWriter(Path("/runs/a"), _config(), is_rank_zero=False)
+        assert tbw.SummaryWriter is tbw._UNRESOLVED
+
     def test_a_non_zero_rank_gets_no_writer(self, recording) -> None:
         """DDP: one event dir per run, owned by rank 0, or the scalars interleave."""
         writer = TensorBoardWriter(Path("/runs/a"), _config(), is_rank_zero=False)
@@ -140,6 +151,7 @@ class TestGating:
         writer.grouped_scalars("adv", {"g": 1.0}, 1)
         writer.images({"val": object()}, 1)
         writer.text("config", "body")
+        writer.embedding(object(), [["a"]], ["k"], "emb", 1)
         writer.record_hparam_metric("psnr", 30.0)
         writer.hparams({"lr": 1e-4})
         writer.flush()
@@ -243,18 +255,13 @@ class TestHistogramCadence:
     tensor. The cadence gate is a training-loop performance invariant
     (non-negotiable #9), not a preference."""
 
-    class _Param:
-        def __init__(self) -> None:
-            self.requires_grad = True
-            self.grad = None
-
     class _Model:
         def __init__(self, touched: list) -> None:
             self._touched = touched
 
         def named_parameters(self):
             self._touched.append(True)
-            return iter([("enc.w", TestHistogramCadence._Param())])
+            return iter([("enc.w", torch.nn.Parameter(torch.ones(1)))])
 
     def test_an_off_cadence_step_returns_before_touching_a_tensor(
         self, recording, tmp_path
@@ -278,3 +285,29 @@ class TestHistogramCadence:
     def test_the_default_cadence_is_coarse(self) -> None:
         """A per-step default would put a sync in the hot loop for every arm."""
         assert LoggingConfigSchema().intervals.histogram == 1000
+
+
+def test_embedding_writes_one_projector_row_per_sample(recording, tmp_path) -> None:
+    import torch
+
+    writer = TensorBoardWriter(tmp_path, _config())
+    writer.embedding(torch.zeros(3, 5), [["s1", "4"], ["s2", "4"], ["s3", "2"]], ["subject_id", "R"], "embeddings/bottleneck", 7)
+    [call] = [c for c in recording[0].calls if c[0] == "embedding"]
+    assert call == ("embedding", (3, 5), 3, ["subject_id", "R"], "embeddings/bottleneck", 7)
+
+
+def test_histograms_read_this_ranks_shard_and_skip_released_parameters(recording, tmp_path) -> None:
+    """FSDP2 weights refuse ``.numpy()``; ZeRO-3 leaves an empty placeholder behind."""
+    class Sharded(torch.nn.Parameter):
+        def to_local(self):
+            return torch.ones(2)
+
+    model = torch.nn.Module()
+    model.register_parameter("sharded", Sharded(torch.zeros(4)))
+    model.register_parameter("released", torch.nn.Parameter(torch.empty(0)))
+    seen = {}
+    w = TensorBoardWriter(tmp_path, LoggingConfigSchema(intervals={"histogram": 100}))
+    recording[0].add_histogram = lambda tag, values, step: seen.update({tag: values})
+    w.histograms(model, step=100, prefix="train")
+    assert list(seen) == ["train/weights/sharded"]
+    assert seen["train/weights/sharded"].shape == (2,)

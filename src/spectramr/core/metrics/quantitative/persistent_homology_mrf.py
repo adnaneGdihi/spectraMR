@@ -125,10 +125,7 @@ def persistence_lifetimes(points: torch.Tensor) -> torch.Tensor:
     return diag[:, 1]
 
 
-@register_metric(
-    "persistence_diameter",
-    aliases=["mrf_persistence_diameter", "h0_diameter"],
-)
+@register_metric("persistence_diameter")
 class PersistenceDiameterMetric:
     r"""Lipschitz-monotonic :math:`M_0` identifier from a trajectory diagram.
 
@@ -158,15 +155,10 @@ class PersistenceDiameterMetric:
     def name(self) -> str:
         return "persistence_diameter"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return True
+    higher_is_better = True
 
 
-@register_metric(
-    "mrf_persistence_stability",
-    aliases=["mrf_bottleneck", "ph_stability"],
-)
+@register_metric("mrf_persistence_stability")
 class MRFParameterStabilityMetric:
     r"""Cohen-Steiner stability surrogate: bottleneck distance between diagrams.
 
@@ -196,9 +188,7 @@ class MRFParameterStabilityMetric:
     def name(self) -> str:
         return "mrf_persistence_stability"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
 
 # ---------------------------------------------------------------------------
@@ -271,10 +261,7 @@ def topological_completeness_certificate(mask: torch.Tensor, *, fov_pixels: int)
     return kspace_sampling_pattern_h0_certificate(mask, critical_scale=fov_pixels / 4.0)
 
 
-@register_metric(
-    "topological_mask_certificate",
-    aliases=["tcc", "mask_completeness"],
-)
+@register_metric("topological_mask_certificate")
 class TopologicalMaskCertificate:
     r"""Registered metric: count of unkilled H_0 classes at the Nyquist scale.
 
@@ -311,6 +298,4 @@ class TopologicalMaskCertificate:
     def name(self) -> str:
         return "topological_mask_certificate"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False

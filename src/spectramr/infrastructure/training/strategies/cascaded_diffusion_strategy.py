@@ -20,6 +20,7 @@ that sample, and returns their sum. Both stages use the scheduler built by
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, ClassVar, cast
 
 import torch
@@ -31,6 +32,7 @@ from spectramr.infrastructure.training.utils.cascade_sampler import (
 )
 
 from .reconstruction import ReconstructionTrainingStrategy
+from .rng_streams import validation_seed
 
 #: ``training.diffusion`` fields this strategy reads; any other explicitly set field raises.
 _READ_DIFFUSION_FIELDS = frozenset(
@@ -49,6 +51,12 @@ _READ_DIFFUSION_FIELDS = frozenset(
 
 class CascadedDiffusionStrategy(ReconstructionTrainingStrategy):
     """Stage 1 on the low band, stage 2 on the high-pass residual given stage 1's output."""
+
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities, paradigm="cascaded_diffusion", workflows=None
+    )
+
+    inference_family: ClassVar[str | None] = "cascaded_diffusion"
 
     inline_losses: ClassVar[frozenset[str] | None] = frozenset()
     folds_image_losses: ClassVar[bool | None] = True
@@ -69,7 +77,7 @@ class CascadedDiffusionStrategy(ReconstructionTrainingStrategy):
             )
 
     def _setup_strategy_specific_components(self) -> None:
-        self._verify_strategy_config(expected_modes=("cascaded_diffusion",))
+        self._verify_strategy_config()
         self._refuse_inert_diffusion_knobs()
         validation = getattr(self.config, "validation", None)
         schedule = resolve_cascade_schedule(
@@ -77,7 +85,7 @@ class CascadedDiffusionStrategy(ReconstructionTrainingStrategy):
             validation.sampling.steps if validation is not None else None,
         )
         self.scheduler = schedule.build_scheduler(self.device)
-        self._seed = int(self.config.run.seed)
+        self._seed = validation_seed("cascaded_diffusion")
         self._sampler = CascadeSampler(
             cast(nn.Module, self.env.generator), self.scheduler, schedule
         )
@@ -152,4 +160,4 @@ class CascadedDiffusionStrategy(ReconstructionTrainingStrategy):
         lr_image, _ = self._prepare_generator_inputs(batch_context, input_batch, validation=True)
         y = self._apply_input_conditioning(lr_image, batch_context)
         out_channels = int(self.config.model.out_channels)
-        return self._cascade_sampler().sample(y, out_channels, self._seed + 1)
+        return self._cascade_sampler().sample(y, out_channels, self._seed)

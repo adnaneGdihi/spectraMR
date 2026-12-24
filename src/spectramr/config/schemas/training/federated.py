@@ -1,13 +1,13 @@
 """Federated Learning configuration schema.
 
-This module defines TrainingConfigFederated for federated learning paradigms.
+This module defines FederatedConfig, the ``training.federated`` block.
 """
 
 from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from .base import BaseTrainingConfigSchema
+from ..renames import reject_renamed_keys
 
 #: The rules FederatedRoundController implements; nothing reads FedProx/FedOpt/SCAFFOLD/FedNova
 #: knobs, so they are not advertised.
@@ -22,6 +22,10 @@ class FederatedConfig(BaseModel):
         "extra": "forbid",
         "frozen": True,
     }
+
+    _reject_renamed = model_validator(mode="before")(
+        classmethod(reject_renamed_keys("training.federated_config"))  # type: ignore[arg-type]
+    )
 
     num_clients: int = Field(
         default=3,
@@ -41,12 +45,6 @@ class FederatedConfig(BaseModel):
             "but each site keeps its own normalisation layers and is validated with them."
         ),
     )
-    client_fraction: float = Field(
-        default=1.0,
-        gt=0.0,
-        le=1.0,
-        description="Fraction of clients per round. Only 1.0: client subsampling is not implemented.",
-    )
     num_rounds: int = Field(
         default=10,
         ge=1,
@@ -62,30 +60,3 @@ class FederatedConfig(BaseModel):
                 f"aggregation_strategy must be one of {VALID_FED_AGGREGATIONS}, got {v!r}"
             )
         return v
-
-    @model_validator(mode="after")
-    def _enforce_min_active_clients(self) -> "FederatedConfig":
-        if self.client_fraction != 1.0:
-            raise ValueError(
-                f"client_fraction={self.client_fraction}: client subsampling is not "
-                "implemented; every client trains every round (1.0)"
-            )
-        return self
-
-
-class TrainingConfigFederated(BaseTrainingConfigSchema):
-    """Federated Learning training configuration.
-
-    Enforces federated-specific configurations.
-    """
-
-    model_config = {
-        "protected_namespaces": (),
-        "extra": "forbid",
-        "frozen": True,
-    }
-
-    federated_config: FederatedConfig = Field(
-        default_factory=FederatedConfig,
-        description="Federated learning configuration",
-    )

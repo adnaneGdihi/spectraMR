@@ -25,13 +25,6 @@ class GaussianCloud(nn.Module):
         volume_shape: tuple[int, int, int] = (128, 128, 128),
         init_scale: float = 0.1,
     ):
-        """__init__.
-
-        Args:
-            num_gaussians (int): Description.
-            volume_shape (tuple[int, int, int]): Description.
-            init_scale (float): Description.
-        """
         super().__init__()
         self.num_gaussians = num_gaussians
         self.volume_shape = volume_shape
@@ -65,38 +58,18 @@ class GaussianCloud(nn.Module):
 
     @property
     def get_xyz(self) -> Float[Tensor, "N 3"]:
-        """get_xyz.
-
-        Returns:
-            Float[Tensor, 'N 3']: Description.
-        """
         return self._xyz
 
     @property
     def get_scaling(self) -> Float[Tensor, "N 3"]:
-        """get_scaling.
-
-        Returns:
-            Float[Tensor, 'N 3']: Description.
-        """
         return self.scaling_activation(self._scale)
 
     @property
     def get_rotation(self) -> Float[Tensor, "N 4"]:
-        """get_rotation.
-
-        Returns:
-            Float[Tensor, 'N 4']: Description.
-        """
         return F.normalize(self._rotation, p=2, dim=-1)
 
     @property
     def get_opacity(self) -> Float[Tensor, "N 1"]:
-        """get_opacity.
-
-        Returns:
-            Float[Tensor, 'N 1']: Description.
-        """
         return self.opacity_activation(self._opacity)
 
     def build_covariance(self) -> Float[Tensor, "N 3 3"]:

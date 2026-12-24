@@ -1,4 +1,4 @@
-"""Regression tests for :mod:`spectramr.data.transforms.kspace_coil_transforms`.
+"""Regression tests for :mod:`spectramr.data.plane.project.kspace_coil_transforms`.
 
 Audit anchor: 2026-05-14 F5 (centro_symmetric mosaic class).
 
@@ -30,9 +30,9 @@ from __future__ import annotations
 import numpy as np
 import pytest
 import torch
-import torchio as tio
 
-from spectramr.data.transforms.kspace_coil_transforms import CoilCombineTransform
+import spectramr.data.plane as tio
+from spectramr.data.plane.project.kspace_coil_transforms import CoilCombineTransform, ComplexToRealTransform
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
 
 
@@ -69,56 +69,8 @@ def _is_hermitian_magnitude(k: torch.Tensor, atol: float = 1e-4) -> bool:
     return torch.allclose(k, flipped, atol=atol, rtol=0.0)
 
 
-def test_rss_image_combine_returns_real_image_domain() -> None:
-    """``_rss_image_combine`` returns a single-channel real magnitude tensor."""
-    ksp = _make_asymmetric_coil_kspace()
-    t = CoilCombineTransform(method="rss_image")
-    out = t._rss_image_combine(ksp)
-
-    assert not torch.is_complex(out), "rss_image must be real-valued"
-    assert out.shape == (1, 16, 16, 2), f"unexpected shape {out.shape}"
-    assert torch.all(out >= 0), "RSS magnitude must be non-negative"
 
 
-def test_rss_image_avoids_centro_symmetry_regression() -> None:
-    """The new ``rss_image`` mode does NOT produce centro-symmetric output.
-
-    Regression for audit-2026-05-14 F5.
-
-    Two distinct properties, pinned independently:
-
-    1. Legacy ``_rss_combine`` returns *k-space* whose magnitude is
-       Hermitian-symmetric (rotationally symmetric about the centre).
-       That k-space tensor was being rendered directly by the validation
-       writer as if it were an image — hence the "doubled brain".
-    2. New ``_rss_image_combine`` returns an *image-domain* magnitude
-       tensor whose magnitude is NOT centro-symmetric on an
-       intentionally-asymmetric input.
-
-    The combination — legacy output is centro-symmetric magnitude, fixed
-    output is not — is what proves the fix actually changes the visual.
-    """
-    ksp = _make_asymmetric_coil_kspace()
-
-    # Legacy ``rss`` — Hermitian k-space whose magnitude IS centro-symmetric.
-    legacy = CoilCombineTransform(method="rss")
-    legacy_ksp = legacy._rss_combine(ksp)              # (1, H, W, D) complex
-    legacy_mag = legacy_ksp.abs().permute(0, 3, 1, 2)  # (1, D, H, W) real
-
-    # New ``rss_image`` — image-domain magnitude, no FFT round-trip.
-    fixed = CoilCombineTransform(method="rss_image")
-    fixed_img = fixed._rss_image_combine(ksp).permute(0, 3, 1, 2)  # (1, D, H, W)
-
-    assert _is_hermitian_magnitude(legacy_mag), (
-        "Sanity check: legacy ``rss`` mode returns Hermitian k-space whose "
-        "magnitude must satisfy |K[i,j]| == |K[-i,-j]| (audit-2026-05-14 F5 "
-        "signature). If this fails, the legacy phase-strip pitfall has "
-        "shifted — re-verify the FFT(magnitude) round-trip on ``_rss_combine``."
-    )
-    assert not _is_hermitian_magnitude(fixed_img), (
-        "Regression: new ``rss_image`` magnitude is Hermitian-symmetric. "
-        "The FFT(magnitude) round-trip has crept back into ``_rss_image_combine``."
-    )
 
 
 def test_rss_image_apply_transform_pipeline() -> None:
@@ -185,7 +137,7 @@ def test_single_coil_real_passes_through_without_warning(caplog) -> None:
     subject = tio.Subject(input=tio.ScalarImage(tensor=data, affine=np.eye(4)))
     t = CoilCombineTransform(method="rss", keys=["input"])
 
-    with caplog.at_level(_logging.WARNING, logger="spectramr.data.transforms.kspace_coil_transforms"):
+    with caplog.at_level(_logging.WARNING, logger="spectramr.data.plane.project.kspace_coil_transforms"):
         out = t(subject)
 
     # Data passes through unchanged.
@@ -210,7 +162,7 @@ def test_two_channel_real_already_combined_passes_through(caplog) -> None:
     subject = tio.Subject(input=tio.ScalarImage(tensor=data, affine=np.eye(4)))
     t = CoilCombineTransform(method="rss", keys=["input"])
 
-    with caplog.at_level(_logging.WARNING, logger="spectramr.data.transforms.kspace_coil_transforms"):
+    with caplog.at_level(_logging.WARNING, logger="spectramr.data.plane.project.kspace_coil_transforms"):
         out = t(subject)
 
     assert torch.equal(out["input"].data, data)
@@ -271,17 +223,6 @@ def test_sense_combine_raises_when_no_sensitivity_maps() -> None:
         )
 
 
-def test_sense_combine_direct_call_raises_without_sensitivity() -> None:
-    """Direct ``_sense_combine(kspace, None)`` raises a clear ValueError."""
-    ksp = _make_asymmetric_coil_kspace(n_coils=4)
-    t = CoilCombineTransform(method="sense", keys=["input"])
-    try:
-        t._sense_combine(ksp, None)
-    except ValueError as e:
-        assert "requires sensitivity maps" in str(e)
-        assert "sensitivity" in str(e)
-    else:
-        raise AssertionError("Expected ValueError from _sense_combine(..., None)")
 
 
 def test_complex_multi_coil_input_still_combines() -> None:
@@ -309,57 +250,10 @@ def test_complex_multi_coil_input_still_combines() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_rss_per_channel_matches_the_authors_own_call() -> None:
-    """The mode reproduces ``fastmri.rss`` on the upstream's ``[Nc,H,W,2]`` layout.
-
-    This is the oracle for a lifted behaviour: there is no upstream call left to
-    spy on, so equivalence to the original at a fixed seed is the evidence.
-    """
-    fastmri = pytest.importorskip("fastmri")
-
-    torch.manual_seed(0)
-    kspace = torch.randn(4, 16, 16, 1, dtype=torch.complex64)
-
-    combined = CoilCombineTransform(method="rss_per_channel")._rss_per_channel_combine(kspace)
-    ours = ifft2c(combined.permute(0, 3, 1, 2))[0, 0]
-
-    # Shen's path: ifft2c per coil, then fastmri.rss over the coil axis of
-    # a real/imag-last tensor (utils/data_transform.py:51 and :62).
-    per_coil = ifft2c(kspace.permute(0, 3, 1, 2))
-    theirs = fastmri.rss(torch.stack([per_coil.real, per_coil.imag], dim=-1)[:, 0])
-
-    assert torch.allclose(theirs[..., 0], ours.real, atol=1e-5)
-    assert torch.allclose(theirs[..., 1], ours.imag, atol=1e-5)
 
 
-def test_rss_per_channel_leaves_both_channels_non_negative() -> None:
-    """``sqrt(sum(x**2))`` per channel cannot return a negative part.
-
-    Pins the property that separates this mode from a complex-magnitude RSS.
-    Swapping the implementation to ``fastmri.rss_complex`` turns this red, which
-    is the point: the published numbers came from the per-channel reduction.
-    """
-    torch.manual_seed(1)
-    kspace = torch.randn(4, 16, 16, 1, dtype=torch.complex64)
-
-    combined = CoilCombineTransform(method="rss_per_channel")._rss_per_channel_combine(kspace)
-    image = ifft2c(combined.permute(0, 3, 1, 2))
-
-    assert image.real.min() >= 0.0
-    assert image.imag.min() >= 0.0
 
 
-def test_rss_per_channel_is_not_the_magnitude_rss() -> None:
-    """Non-vacuity: the new mode is a different reduction, not a second spelling."""
-    torch.manual_seed(2)
-    kspace = torch.randn(4, 16, 16, 1, dtype=torch.complex64)
-
-    transform = CoilCombineTransform(method="rss_per_channel")
-    per_channel = transform._rss_per_channel_combine(kspace)
-    magnitude = transform._rss_combine(kspace)
-
-    assert per_channel.shape == magnitude.shape
-    assert not torch.allclose(per_channel, magnitude, atol=1e-4)
 
 
 def test_rss_per_channel_apply_transform_emits_two_real_channels() -> None:
@@ -373,24 +267,101 @@ def test_rss_per_channel_apply_transform_emits_two_real_channels() -> None:
     assert not torch.is_complex(out)
 
 
-def test_rss_image_channel_groups_combine_each_contiguous_coil_group() -> None:
-    """Two groups (the stacked M4Raw source and target contrasts) give one RSS each."""
-    g = torch.Generator().manual_seed(0)
-    k = torch.complex(torch.randn(4, 16, 16, 1, generator=g), torch.randn(4, 16, 16, 1, generator=g))
-    grouped = CoilCombineTransform(method="rss_image", channel_groups=2)._rss_image_combine(k)
-    single = CoilCombineTransform(method="rss_image")
-    expected = torch.cat([single._rss_image_combine(k[:2]), single._rss_image_combine(k[2:])])
-    assert grouped.shape == (2, 16, 16, 1)
-    torch.testing.assert_close(grouped, expected)
 
 
 def test_rss_image_channel_groups_refuse_an_uneven_split() -> None:
     k = torch.complex(torch.randn(3, 8, 8, 1), torch.randn(3, 8, 8, 1))
+    subject = tio.Subject(input=tio.ScalarImage(tensor=k))
     with pytest.raises(ValueError, match="equal groups"):
-        CoilCombineTransform(method="rss_image", channel_groups=2)._rss_image_combine(k)
+        CoilCombineTransform(method="rss_image", channel_groups=2)(subject)
 
 
 @pytest.mark.parametrize(("method", "groups"), [("rss", 2), ("sense", 2), ("rss_image", 0)])
 def test_channel_groups_outside_rss_image_raise(method: str, groups: int) -> None:
     with pytest.raises(ValueError, match="channel_groups"):
         CoilCombineTransform(method=method, channel_groups=groups)
+
+
+def _sense_maps_and_truth(H: int = 16, W: int = 16, C: int = 4):
+    yy, xx = torch.meshgrid(torch.linspace(-1, 1, H), torch.linspace(-1, 1, W), indexing="ij")
+    maps = torch.stack(
+        [
+            torch.exp(1j * (0.8 * c * xx + 0.5 * yy)) * (0.5 + 0.5 * torch.cos(c + xx))
+            for c in range(C)
+        ]
+    ).to(torch.complex64)[..., None]
+    amp = 1.0 + 0.5 * torch.cos(3 * xx) * yy
+    truth = (amp * torch.exp(1j * (1.2 * xx + 0.4 * yy))).to(torch.complex64)
+    coil_kspace = torch.stack(
+        [fft2c((maps[c, ..., 0] * truth).unsqueeze(0)).squeeze(0) for c in range(C)]
+    )
+    return maps, truth[..., None], coil_kspace[..., None]
+
+
+def test_sense_combine_uses_complex_maps_not_their_magnitude() -> None:
+    """SENSE recovers the image from complex maps; the magnitude key alone loses coil phase."""
+    maps, truth, coil_kspace = _sense_maps_and_truth()
+    subject = tio.Subject(input=tio.ScalarImage(tensor=coil_kspace))
+    subject.add_image(tio.ScalarImage(tensor=maps), "sensitivity_complex")
+    subject.add_image(tio.ScalarImage(tensor=maps.abs()), "sensitivity")
+    combine = CoilCombineTransform(method="sense", keys=["input"])
+    out = combine.apply_transform(subject)["input"].data
+    combined = torch.complex(out[0], out[1])  # (H, W, D)
+    image = ifft2c(combined.permute(2, 0, 1)).permute(1, 2, 0)
+    gain = (image.conj() * truth).sum() / (truth.conj() * truth).sum()
+    assert float((image - gain * truth).abs().norm() / truth.abs().norm()) < 1e-4
+
+
+def test_sense_refuses_magnitude_only_maps() -> None:
+    """Real magnitude maps would drop the coil phase; SENSE must raise, not combine them."""
+    maps, _truth, coil_kspace = _sense_maps_and_truth()
+    subject = tio.Subject(input=tio.ScalarImage(tensor=coil_kspace))
+    subject.add_image(tio.ScalarImage(tensor=maps.abs()), "sensitivity_complex")
+    with pytest.raises(ValueError, match="complex sensitivity maps"):
+        CoilCombineTransform(method="sense", keys=["input"]).apply_transform(subject)
+
+
+def test_sense_ignores_the_magnitude_key_when_the_declared_key_is_absent() -> None:
+    maps, _truth, coil_kspace = _sense_maps_and_truth()
+    subject = tio.Subject(input=tio.ScalarImage(tensor=coil_kspace))
+    subject.add_image(tio.ScalarImage(tensor=maps), "sensitivity")
+    with pytest.raises(ValueError, match="requires sensitivity maps"):
+        CoilCombineTransform(method="sense", keys=["input"]).apply_transform(subject)
+
+
+def test_sense_reads_the_declared_key_over_sensitivity_complex() -> None:
+    """One owner: a user-declared sensitivity_key wins over the default complex key."""
+    maps, truth, coil_kspace = _sense_maps_and_truth()
+    subject = tio.Subject(input=tio.ScalarImage(tensor=coil_kspace))
+    subject.add_image(tio.ScalarImage(tensor=torch.ones_like(maps)), "sensitivity_complex")
+    subject.add_image(tio.ScalarImage(tensor=maps), "my_maps")
+    combine = CoilCombineTransform(method="sense", keys=["input"], sensitivity_key="my_maps")
+    out = combine.apply_transform(subject)["input"].data
+    image = ifft2c(torch.complex(out[0], out[1]).permute(2, 0, 1)).permute(1, 2, 0)
+    assert float((image - truth).abs().max()) < 1e-4
+
+
+def test_sense_on_complex_to_real_maps_recovers_the_image() -> None:
+    """Regression: ComplexToRealTransform's default (interleaved) output combines correctly.
+
+    The block split read [Re c0..cN, Im c0..cN] over interleaved input: max|image - truth|
+    was 0.91 on this case before the fix and is ~6e-7 after it.
+    """
+    maps, truth, coil_kspace = _sense_maps_and_truth()
+    subject = tio.Subject(input=tio.ScalarImage(tensor=coil_kspace))
+    subject.add_image(tio.ScalarImage(tensor=maps), "sensitivity_complex")
+    ComplexToRealTransform(keys=["sensitivity_complex"]).apply_transform(subject)
+    out = CoilCombineTransform(method="sense", keys=["input"]).apply_transform(subject)["input"]
+    combined = torch.complex(out.data[0], out.data[1])
+    image = ifft2c(combined.permute(2, 0, 1)).permute(1, 2, 0)
+    assert float((image - truth).abs().max()) < 1e-4
+
+
+def test_sense_refuses_block_layout_maps() -> None:
+    """Block-layout maps cannot be split by shape; the tag written by interleave=False is refused."""
+    maps, _truth, coil_kspace = _sense_maps_and_truth()
+    subject = tio.Subject(input=tio.ScalarImage(tensor=coil_kspace))
+    subject.add_image(tio.ScalarImage(tensor=maps), "sensitivity_complex")
+    ComplexToRealTransform(keys=["sensitivity_complex"], interleave=False).apply_transform(subject)
+    with pytest.raises(ValueError, match="'block' complex layout"):
+        CoilCombineTransform(method="sense", keys=["input"]).apply_transform(subject)

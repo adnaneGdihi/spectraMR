@@ -41,6 +41,11 @@ def test_quantitative_maps_under_structural_error() -> None:
     assert len(_errors(results)) == 1
 
 
+def test_the_maps_of_a_diffusion_series_are_quantitative() -> None:
+    data = SimpleNamespace(quantitative=SimpleNamespace(enabled=True))
+    assert _errors(_check(Regime.DIFFUSION_WEIGHTED, data=data)) == []
+
+
 def test_quantitative_maps_disabled_is_ok() -> None:
     data = SimpleNamespace(quantitative=SimpleNamespace(enabled=False))
     results = _check(Regime.STRUCTURAL, data=data)

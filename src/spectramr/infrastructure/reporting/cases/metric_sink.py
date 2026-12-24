@@ -28,10 +28,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-import torch
-
-from spectramr.core.metrics.scalar_transfer import fuse_to_host
+from spectramr.core.metrics.scalar_transfer import host_scalars
+from spectramr.core.seeding import SEED_STAMP_COLUMNS, seed_stamp
 
 logger = logging.getLogger(__name__)
 
@@ -88,7 +86,11 @@ class PerCallMetricSink:
         step: int | None = None,
         context: Mapping[str, Any] | None = None,
     ) -> None:
-        """Append one validation-case row. Only finite scalar metrics are kept.
+        """Append one validation-case row of metric values as floats.
+
+        ``metrics`` goes through :func:`host_scalars`: tensors are fetched in one
+        transfer, a ``NotApplicableSample`` is written as NaN, and a bool, string
+        or multi-element value raises ``TypeError`` naming the key.
 
         Args:
             context: Identity of what was evaluated — acceleration rung,
@@ -111,11 +113,8 @@ class PerCallMetricSink:
         row: dict[str, object] = {"case_id": str(case_id), "split": str(split)}
         if step is not None:
             row["step"] = int(step)
-        metric_names = {
-            str(k)
-            for k, v in (metrics or {}).items()
-            if isinstance(v, (int, float)) and not isinstance(v, bool)
-        }
+        metric_row = host_scalars(metrics).as_row()
+        metric_names = set(metric_row)
         for k, v in (context or {}).items():
             if v is None:
                 # Absent, not zero. A rung whose timestep could not be resolved
@@ -130,11 +129,7 @@ class PerCallMetricSink:
                 )
             row[key] = v
             self._context_keys.add(key)
-        for k, v in (metrics or {}).items():
-            if isinstance(v, bool):
-                continue
-            if isinstance(v, (int, float)):
-                row[str(k)] = float(v)
+        row.update(metric_row)
         self._rows.append(row)
         self.n_observed += 1
         if len(self._rows) > self.max_rows:
@@ -154,21 +149,21 @@ class PerCallMetricSink:
         import pandas as pd
 
         frame = pd.DataFrame(self._rows)
+        for column, value in seed_stamp().items():
+            frame[column] = value
         lead = [c for c in ("case_id", "split", "step") if c in frame.columns]
         declared = [c for c in CONTEXT_COLUMNS if c in self._context_keys and c in frame.columns]
         undeclared = sorted(
             c for c in self._context_keys if c in frame.columns and c not in CONTEXT_COLUMNS
         )
         lead = lead + declared + undeclared
+        lead = lead + [c for c in SEED_STAMP_COLUMNS if c in frame.columns]
         metric_cols = sorted(c for c in frame.columns if c not in lead)
         frame = frame[lead + metric_cols]
         out.parent.mkdir(parents=True, exist_ok=True)
         frame.to_csv(out, index=False)
         logger.info("per-case metrics: wrote %d rows to %s", len(frame), out)
         return out
-
-
-_SKIPPED_DEVICE_KEYS: set[str] = set()
 
 
 def feed_from_validation_loop(
@@ -186,30 +181,13 @@ def feed_from_validation_loop(
     (reconstruction among them) wrote no ``per_call_metrics.csv``. The training
     loop calls this after each ``validation_step``: when the strategy already
     observed a row for the batch (``n_observed`` moved past ``observed_before``)
-    nothing is added, so no batch is counted twice. Single-element tensors, on
-    any device, are fetched together in one transfer (``val_loss`` arrives on the
-    device); a multi-element tensor is skipped.
+    nothing is added, so no batch is counted twice. Values are converted by
+    :func:`host_scalars`, so all tensors (``val_loss`` arrives on the device) are
+    fetched in one transfer.
     """
     if sink is None or not sink.enabled or sink.n_observed > observed_before:
         return False
-    scalars: dict[str, float] = {}
-    tensors: dict[str, torch.Tensor] = {}
-    for key, value in (metrics or {}).items():
-        if isinstance(value, bool):
-            continue
-        if isinstance(value, (int, float, np.generic)):
-            scalars[str(key)] = float(value)
-        elif isinstance(value, torch.Tensor) and value.numel() == 1 and not value.is_complex():
-            tensors[str(key)] = value
-        elif isinstance(value, torch.Tensor) and key not in _SKIPPED_DEVICE_KEYS:
-            _SKIPPED_DEVICE_KEYS.add(key)
-            logger.warning(
-                "per_call_metrics: %r is a multi-element or complex tensor and is not "
-                "recorded per call; return a scalar to record it",
-                key,
-            )
-    if tensors:
-        scalars.update(zip(tensors, fuse_to_host(list(tensors.values())), strict=True))
+    scalars = host_scalars(metrics).as_row()
     if not scalars:
         return False
     sink.observe(

@@ -24,6 +24,7 @@ from spectramr.models.losses.computers.unified_vae import (
     UnifiedVQVAELossComputer,
 )
 from spectramr.models.losses.loss_key_registry import LossKeyRegistry, LossKeyValidator
+from tests.fixtures.run_losses import director_losses
 
 
 def _mse_only_config():
@@ -34,8 +35,8 @@ def _mse_only_config():
 
     return SimpleNamespace(
         losses=LossConfigSchema(
-            output_domain="image",
-            image_losses=[LossComponentConfig(name="mse", weight=1.0)],
+            policy={"output_domain": "image"},
+            image_losses=[LossComponentConfig(name="l2", weight=1.0)],
         )
     )
 
@@ -237,7 +238,7 @@ class TestBaseLossComputer:
     # Silent-NaN-collapse guard (2026-05-21 Round 16, F29)
     # ------------------------------------------------------------------
     def test_partial_nan_skip_is_silent_and_keeps_finite_component(self):
-        """One NaN component is benign — the survivor still contributes."""
+        """Outside training one NaN component is skipped and the survivor still contributes."""
         computer = UnifiedReconstructionLossComputer(
             config=MockConfig(), device=torch.device("cpu")
         )
@@ -245,9 +246,23 @@ class TestBaseLossComputer:
             "mse": torch.tensor(float("nan")),
             "l1": torch.tensor(2.0, requires_grad=True),
         }
-        total = computer._stack_components(comps, weights={"mse": 1.0, "l1": 1.0})
+        with torch.no_grad():
+            total = computer._stack_components(comps, weights={"mse": 1.0, "l1": 1.0})
         assert torch.isfinite(total).all()
         assert float(total.detach()) == pytest.approx(2.0)
+
+    def test_a_skipped_component_is_counted_on_device(self):
+        """PLANTED: the validation-time skip used to leave no trace in the logged counter."""
+        computer = UnifiedReconstructionLossComputer(
+            config=MockConfig(), device=torch.device("cpu")
+        )
+        comps = {"mse": torch.tensor(float("nan")), "l1": torch.tensor(2.0)}
+        with torch.no_grad():
+            computer._stack_components(comps, weights={"mse": 1.0, "l1": 1.0})
+            computer._stack_components(comps, weights={"mse": 1.0, "l1": 1.0})
+        reported: dict = {}
+        computer._nonfinite.report_into(reported, like=torch.tensor(0.0))
+        assert float(reported["loss_nonfinite_substitutions"]) == 2.0
 
     def test_all_nan_components_emit_silent_collapse_error(self, caplog):
         """All components NaN → loud ERROR (loss is 0, model not training)."""
@@ -260,7 +275,9 @@ class TestBaseLossComputer:
             "mse": torch.tensor(float("nan")),
             "l1": torch.tensor(float("inf")),
         }
-        with caplog.at_level(logging.ERROR, logger="spectramr.models.losses.computers.base"):
+        with torch.no_grad(), caplog.at_level(
+            logging.ERROR, logger="spectramr.models.losses.computers.base"
+        ):
             total = computer._stack_components(comps, weights={"mse": 1.0, "l1": 1.0})
         # total is exactly 0.0 (no contribution) — the dangerous case.
         assert float(total.detach()) == 0.0
@@ -497,7 +514,7 @@ class TestUnifiedReconstructionLossComputer:
             target=target,
             epoch=0,
             iteration=0,
-            losses_dict={"mse": mse_fn},
+            losses_dict={"l2": mse_fn},
         )
 
         # Keyed ``l2``, not ``mse`` -- the canonical name reaches the component
@@ -600,7 +617,10 @@ class TestUnifiedVAELossComputer:
     @pytest.fixture
     def setup(self):
         """Setup for VAE tests: a declared mse, since an undeclared reconstruction raises."""
-        computer = UnifiedVAELossComputer(config=_mse_only_config(), device=torch.device("cpu"))
+        cfg = _mse_only_config()
+        computer = UnifiedVAELossComputer(
+            config=cfg, device=torch.device("cpu"), losses=director_losses(cfg)
+        )
 
         batch_size, channels, height, width = 2, 2, 32, 32
         pred = torch.randn(batch_size, channels, height, width, requires_grad=True)
@@ -623,8 +643,8 @@ class TestUnifiedVAELossComputer:
         computer.reconstruction_name, computer.reconstruction_loss_fn = "l2", nn.MSELoss()
         computer._loss_weight_table = build_loss_weight_table(
             LossConfigSchema(
-                output_domain="image",
-                image_losses=[LossComponentConfig(name="mse", weight=1.0)],
+                policy={"output_domain": "image"},
+                image_losses=[LossComponentConfig(name="l2", weight=1.0)],
             )
         )
 
@@ -669,8 +689,8 @@ class TestUnifiedVQVAELossComputer:
         computer.reconstruction_name, computer.reconstruction_loss_fn = "l2", nn.MSELoss()
         computer._loss_weight_table = build_loss_weight_table(
             LossConfigSchema(
-                output_domain="image",
-                image_losses=[LossComponentConfig(name="mse", weight=1.0)],
+                policy={"output_domain": "image"},
+                image_losses=[LossComponentConfig(name="l2", weight=1.0)],
             )
         )
 

@@ -67,19 +67,19 @@ ALLOWLIST: dict[str, tuple[frozenset[str], str]] = {
         frozenset({"checkpoint_best", "checkpoint_epoch_", "checkpoint_last", "checkpoint_step_"}),
         f"{_CONVERTER} (entry point: the renames)",
     ),
-    "scripts/migrations/_checkpoint_v1_envelopes.py": (
+    "src/spectramr/infrastructure/checkpointing/migration/envelopes.py": (
         frozenset({"checkpoint_best", "quoted envelope key"}),
         f"{_CONVERTER} (envelope mapper)",
     ),
-    "scripts/migrations/_checkpoint_v1_load.py": (
+    "src/spectramr/infrastructure/checkpointing/migration/load.py": (
         frozenset({"CheckpointService", "best_ema", "checkpoint_best", "quoted envelope key"}),
         f"{_CONVERTER} (pre-1.0 reader: the service's safetensors shape, the EMA sidecar)",
     ),
-    "scripts/migrations/_checkpoint_v1_plan.py": (
+    "src/spectramr/infrastructure/checkpointing/migration/plan.py": (
         frozenset({"checkpoint_best"}),
         f"{_CONVERTER} (run classifier)",
     ),
-    "scripts/migrations/_checkpoint_v1_state.py": (
+    "src/spectramr/infrastructure/checkpointing/migration/state.py": (
         frozenset({"checkpoint_last", "quoted envelope key"}),
         f"{_CONVERTER} (file to RunState)",
     ),

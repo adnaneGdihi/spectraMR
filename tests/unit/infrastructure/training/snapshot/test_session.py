@@ -50,6 +50,7 @@ def test_a_due_step_writes_batch_model_and_strategy_stages(strategy, tmp_path) -
     with s.step("train", 1, _batch()):
         st.record("prepare", "input_prepared", {"input_prepared": torch.rand(2, 1, 8, 8)})
         strategy.env.models["generator"](torch.rand(2, 1, 8, 8))
+    s.drain()
     (manifest,) = tmp_path.rglob(MANIFEST)
     m = json.loads(manifest.read_text())
     names = [f"{x['group']}/{x['name']}" for x in m["stages"]]
@@ -71,6 +72,7 @@ def test_steps_past_the_budget_record_nothing(strategy, tmp_path) -> None:
         assert first is not None
     with s.step("train", 2, _batch()) as second:
         assert second is None and st.current() is None
+    s.drain()
     assert len(list(tmp_path.rglob(MANIFEST))) == 1
 
 
@@ -78,6 +80,7 @@ def test_the_snapshot_is_written_when_the_step_raises(strategy, tmp_path) -> Non
     s = SnapshotSession.build(strategy)
     with pytest.raises(RuntimeError), s.step("val", 5, _batch()):
         raise RuntimeError("diverged")
+    s.drain()
     (manifest,) = tmp_path.rglob(MANIFEST)
     assert manifest.parent.parent.name == "val"
 
@@ -131,4 +134,121 @@ def test_a_failing_loader_trace_is_noted_and_the_step_still_writes(strategy, tmp
     with s.step("train", 1, _batch()) as trace:
         pass
     assert "archive truncated" in trace.extra["loader_trace"]
+    s.drain()
     assert len(list(tmp_path.rglob(MANIFEST))) == 1
+
+
+def test_the_batch_stage_states_the_coil_map_calibration(strategy, tmp_path) -> None:
+    batch = _batch()
+    batch.metadata["espirit_calibration_source"] = ["kspace", "kspace"]
+    batch.metadata["espirit_acs_sampled_fraction"] = torch.tensor([1.0, 1.0])
+    s = SnapshotSession.build(strategy)
+    with s.step("train", 1, batch):
+        pass
+    s.drain()
+    (manifest,) = tmp_path.rglob(MANIFEST)
+    extra = json.loads(manifest.read_text())["extra"]
+    assert extra["batch/input_raw.espirit_calibration"] == (
+        "kspace: ACS window sampled fraction 1.000"
+    )
+
+
+def test_the_batch_stage_states_the_applied_coil_compression(strategy, tmp_path) -> None:
+    batch = _batch()
+    batch.metadata["coil_compression"] = ["svd_on_input;identity=false"] * 2
+    s = SnapshotSession.build(strategy)
+    assert s is not None
+    with s.step("train", 1, batch):
+        pass
+    s.drain()
+    (manifest,) = tmp_path.rglob(MANIFEST)
+    extra = json.loads(manifest.read_text())["extra"]
+    assert extra["batch/input_raw.coil_compression"] == "svd_on_input;identity=false"
+
+
+def test_the_batch_stage_states_which_kspace_the_loader_masked(strategy, tmp_path) -> None:
+    batch = _batch()
+    batch.metadata["mask_source_key"] = ["measured_kspace"] * 2
+    s = SnapshotSession.build(strategy)
+    assert s is not None
+    with s.step("train", 1, batch):
+        pass
+    s.drain()
+    (manifest,) = tmp_path.rglob(MANIFEST)
+    extra = json.loads(manifest.read_text())["extra"]
+    assert extra["batch/input_raw.mask_source"] == "measured_kspace"
+
+
+def test_a_whitened_batch_records_input_raw_in_raw_coils(strategy, tmp_path) -> None:
+    """input_raw shows raw coils on a coil-whitening arm, as validation scores them."""
+    from spectramr.infrastructure.physics.coil_basis import whiten_coils, zca_whitener
+
+    g = torch.Generator().manual_seed(0)
+    a = torch.randn(2, 2, dtype=torch.complex64, generator=g)
+    whiten, unwhiten = zca_whitener(a @ a.conj().T + torch.eye(2))
+    raw = torch.randn(2, 4, 8, 8, generator=g)
+    batch = TrainingBatch(
+        input=whiten_coils(raw, whiten),
+        target=whiten_coils(raw, whiten),
+        mask=torch.ones(2, 1, 8, 8),
+    )
+    batch.metadata["coil_unwhitener"] = unwhiten.expand(2, 2, 2).clone()
+    with SnapshotSession.build(strategy).step("train", 1, batch) as trace:
+        pass
+    stage = next(s for s in trace.stages if s.name == "input_raw")
+    torch.testing.assert_close(stage.tensors["input"], raw[:1], rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(stage.tensors["target"], raw[:1], rtol=1e-4, atol=1e-4)
+
+
+class _PostStage(nn.Module):
+    snapshot_stage = "post"
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x
+
+
+def test_a_post_stage_inside_the_model_is_recorded_without_an_env_physics(tmp_path, monkeypatch):
+    """``post`` stages are found by walking ``env.models``; the environment has no ``physics``."""
+    monkeypatch.setattr(session_mod.ViewPolicy, "from_config", classmethod(lambda cls, c: cls()))
+    strategy = _Strategy(tmp_path)
+    strategy.env.models = {"generator": nn.Sequential(nn.Conv2d(1, 1, 1), _PostStage())}
+    assert not hasattr(strategy.env, "physics")
+    s = SnapshotSession.build(strategy)
+    with s.step("train", 1, _batch()):
+        strategy.env.models["generator"](torch.rand(2, 1, 8, 8))
+    s.drain()
+    (manifest,) = tmp_path.rglob(MANIFEST)
+    names = [f"{x['group']}/{x['name']}" for x in json.loads(manifest.read_text())["stages"]]
+    assert "post/input[_PostStage]" in names and "post/output[_PostStage]" in names
+
+
+def test_a_slow_snapshot_write_does_not_hold_the_step(strategy, tmp_path, monkeypatch) -> None:
+    import threading
+
+    release = threading.Event()
+    s = SnapshotSession.build(strategy)
+    real = s.background._write
+    s.background._write = lambda trace, head: (release.wait(5), real(trace, head))[1]
+    with s.step("train", 1, _batch()):
+        pass
+    assert list(tmp_path.rglob(MANIFEST)) == []  # the step returned, the write is pending
+    release.set()
+    s.close()
+    (manifest,) = tmp_path.rglob(MANIFEST)
+    assert json.loads(manifest.read_text())["writer"]["mode"] == "background"
+
+
+def test_deferred_extras_resolve_on_the_training_thread(strategy, tmp_path) -> None:
+    import threading
+
+    seen: list[str] = []
+    s = SnapshotSession.build(strategy)
+    with s.step("train", 1, _batch()):
+        st.record(
+            "prepare",
+            "x",
+            {"x": torch.rand(1, 1, 4, 4)},
+            extra={"who": lambda: seen.append(threading.current_thread().name) or "ok"},
+        )
+    s.close()
+    assert seen == [threading.current_thread().name]

@@ -10,8 +10,10 @@ from torch import nn
 
 from spectramr.infrastructure.checkpointing import codecs
 from spectramr.infrastructure.distributed.checkpoint_adapters import (
-    DeepSpeedCheckpointAdapter,
     DefaultCheckpointAdapter,
+)
+from spectramr.infrastructure.distributed.checkpoint_adapters_deepspeed import (
+    DeepSpeedCheckpointAdapter,
 )
 from tests.unit.infrastructure.checkpointing.conftest import make_pipeline
 from tests.unit.infrastructure.checkpointing.test_capture import _capture

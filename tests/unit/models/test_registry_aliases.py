@@ -40,7 +40,6 @@ ALIAS_TABLE: dict[str, str] = {
     "trellis_mesh": "trellis_mesh_vae",
     "unrolled_list": "unrolled_reconstruction",
     "vit": "vision_transformer",
-    "vit_with_kan": "vit_kan",
     "vq_vae": "vqvae",
     # conditional_diffusion_cfg / multimodal_conditional_diffusion retired
     # 2026-08-12 (diffusion cleanup, phase 1.3) — zero arms, and both named a
@@ -132,58 +131,23 @@ def test_zerorf_is_not_rectified_flow() -> None:
     assert zerorf is not MODEL_REGISTRY["rectified_flow"]["class"]
 
 
-#: Names bound to a DIFFERENT class in ModelFactory's registry than in
-#: MODEL_REGISTRY, as measured on 2026-08-12. This is a ratchet, not an
-#: allowlist: the set may only shrink. Some pairs are benign (a ``*Generator``
-#: wrapper around the same model); others look like genuine swaps -- ``cycle_gan``
-#: -> CycleGAN vs ResNetGenerator, ``rl_scanner`` -> DeepQScannerAgent vs
-#: ActiveScanner. Untangling them changes real model bindings and is tracked
-#: separately; this test exists so the count cannot grow unnoticed.
-# ``enhanced_unet`` left this set when ``register_aliases`` stopped running as an
-# import-time side effect and became an explicit call from
-# ``populate_model_registry``. It is the one alias bound by direct assignment
-# rather than ``setdefault`` -- stubs.py calls that binding "unconditional" --
-# but the assignment only ever ran if the pass fired after the generators had
-# registered. It now always does, so the two registries agree. Do not re-add it
-# without re-reading that comment; a re-appearance means the timing regressed.
-KNOWN_CROSS_REGISTRY_DISAGREEMENTS = frozenset(
-    (
-        "attention_unet", "cycle_gan", "disentangled_vae",
-        "enhanced_kan_unet", "equivariant_unet",
-        "fusion_unet", "gaussian_splatting", "laplace_diffusion", "medical_dino",
-        "motion_inr", "pggs_pipeline", "physics_aware_gaussian_splatter", "pin_nerf",
-        "refined_kan_unet", "rl_scanner", "sparse_vae", "stable_vit", "structured_vae",
-        "uncertainty_wrapper", "vae", "vit_kan", "vq_vae",
-        "vqgan", "vqvae",
-    )  # fmt: skip
-)
+# Agreement between MODEL_REGISTRY and the factory buckets, for every name, is owned by
+# tests/unit/models/factories/test_model_factory.py::TestModelRegistryIsTheOneTable.
 
 
 @pytest.mark.registry_contract
-# Constructing a ModelFactory is not deprecated (the warning lives on
-# ``create_model``), and it is still the only thing that populates the
-# generator registry this test compares against — reading it IS the point.
-def test_no_new_name_binds_to_two_different_classes() -> None:
+def test_refined_kan_unet_has_one_name() -> None:
+    """kan_unet is the one name of RefinedKANUNet in both registries; the former names are gone."""
+    import importlib
+
+    from spectramr.models.diffusion.architectures.kan_unet import RefinedKANUNet
     from spectramr.models.factories.model_factory import ModelFactory
 
     populate_model_registry()
-    generators = ModelFactory()._registry._generators
-
-    disagreements = {
-        name
-        for name, factory_cls in generators.items()
-        if isinstance(MODEL_REGISTRY.get(name), dict)
-        and MODEL_REGISTRY[name].get("class") is not factory_cls
-    }
-    new = disagreements - KNOWN_CROSS_REGISTRY_DISAGREEMENTS
-    assert not new, (
-        f"{len(new)} name(s) now mean different classes in the two registries: "
-        f"{sorted(new)}. Which model a config gets would depend on which registry "
-        f"the build path asks. Bind the name once, or give the second class its own name."
-    )
-
-    fixed = KNOWN_CROSS_REGISTRY_DISAGREEMENTS - disagreements
-    assert not fixed, (
-        f"{sorted(fixed)} no longer disagree — remove them from "
-        f"KNOWN_CROSS_REGISTRY_DISAGREEMENTS so the ratchet keeps tightening."
-    )
+    assert [n for n, e in MODEL_REGISTRY.items() if e["class"] is RefinedKANUNet] == ["kan_unet"]
+    assert ModelFactory()._registry.get_generator_class("kan_unet") is RefinedKANUNet
+    for former in ("enhanced_kan_unet", "refined_kan_unet", "kan_diffusion"):
+        assert former not in VALID_MODEL_TYPES
+    variants = importlib.import_module("spectramr.models.generators.kan_variants")
+    assert not hasattr(variants, "EnhancedKANUNet")
+    assert not hasattr(variants, "RefinedKANUNet")

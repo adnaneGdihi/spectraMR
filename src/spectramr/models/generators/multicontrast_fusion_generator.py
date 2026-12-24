@@ -27,14 +27,6 @@ class CrossAttentionFusion(nn.Module):
         heads: int = 8,
         dropout: float = 0.1,
     ):
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            num_contrasts (int): Description.
-            heads (int): Description.
-            dropout (float): Description.
-        """
         super().__init__()
         self.channels = channels
         self.num_contrasts = num_contrasts
@@ -62,20 +54,7 @@ class CrossAttentionFusion(nn.Module):
             x: Input tensor of shape (batch, num_contrasts, channels, H, W)
 
         Returns:
-            Output tensor of shape (batch, channels, H, W)
-
-        forward method for CrossAttentionFusion.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Output tensor of shape (batch, channels, H, W)"""
         batch_size, num_contrasts, channels, height, width = x.shape
 
         # Add position embeddings
@@ -134,12 +113,6 @@ class FusionResBlock(nn.Module):
     """Residual block for decoder layers."""
 
     def __init__(self, in_channels: int, out_channels: int):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-        """
         super().__init__()
 
         self.conv1 = nn.Conv2d(in_channels, out_channels, kernel_size=3, padding=1)
@@ -161,25 +134,6 @@ class FusionResBlock(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for FusionResBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         residual = self.skip(x)
 
         out = self.conv1(x)
@@ -200,12 +154,6 @@ class AdaptiveFusionBlock(nn.Module):
     """Adaptive fusion block that learns optimal fusion weights for each contrast."""
 
     def __init__(self, channels: int, num_contrasts: int):
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            num_contrasts (int): Description.
-        """
         super().__init__()
         self.num_contrasts = num_contrasts
 
@@ -232,20 +180,7 @@ class AdaptiveFusionBlock(nn.Module):
                 (batch, channels, H, W)
 
         Returns:
-            Fused tensor of shape (batch, channels, H, W)
-
-        forward method for AdaptiveFusionBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            contrast_features (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Fused tensor of shape (batch, channels, H, W)"""
         batch_size, channels, height, width = contrast_features[0].shape
 
         # Apply gating to each contrast
@@ -302,7 +237,7 @@ class MultiContrastFusionGenerator(nn.Module, IGenerator):
         base_channels: int = 64,
         num_layers: int = 4,
         attention_heads: int = 8,
-        dropout_rate: float = 0.1,
+        dropout: float = 0.1,
         use_residual: bool = True,
         use_cross_attention: bool = True,
         use_adaptive_fusion: bool = True,
@@ -312,21 +247,6 @@ class MultiContrastFusionGenerator(nn.Module, IGenerator):
         conditioning_per_stream: int = 0,
         scale: int = 1,
     ):
-        """__init__.
-
-        Args:
-            n_contrasts (int): Description.
-            in_channels (int): Description.
-            out_channels (int): Description.
-            base_channels (int): Description.
-            num_layers (int): Description.
-            attention_heads (int): Description.
-            dropout_rate (float): Description.
-            use_residual (bool): Description.
-            use_cross_attention (bool): Description.
-            use_adaptive_fusion (bool): Description.
-            output_activation (Optional[str]): Description.
-        """
         super().__init__()
 
         # ``in_channels`` is the TOTAL width of the input tensor, matching every
@@ -376,14 +296,14 @@ class MultiContrastFusionGenerator(nn.Module, IGenerator):
                 n_frames=n_contrasts,
                 keys=attention_keys,
                 heads=attention_heads,
-                dropout=dropout_rate,
+                dropout=dropout,
             )
         elif use_cross_attention:
             self.fusion_attention = CrossAttentionFusion(
                 channels=encoder_out_channels,
                 num_contrasts=n_contrasts,
                 heads=attention_heads,
-                dropout=dropout_rate,
+                dropout=dropout,
             )
         else:
             # Fallback to original attention
@@ -391,7 +311,7 @@ class MultiContrastFusionGenerator(nn.Module, IGenerator):
                 channels=encoder_out_channels,
                 num_contrasts=n_contrasts,
                 heads=attention_heads,
-                dropout=dropout_rate,
+                dropout=dropout,
             )
 
         if use_adaptive_fusion:
@@ -581,20 +501,7 @@ class MultiContrastFusionGenerator(nn.Module, IGenerator):
                 (batch_size, n_contrasts * in_channels, H, W)
 
         Returns:
-            Output tensor of shape (batch_size, out_channels, H, W)
-
-        forward method for MultiContrastFusionGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Output tensor of shape (batch_size, out_channels, H, W)"""
         if x.shape[1] != self.expected_in_channels:
             raise ValueError(
                 f"expected {self.expected_in_channels} input channels: "
@@ -686,14 +593,6 @@ class MultiContrastAttention(nn.Module):
         heads: int = 8,
         dropout: float = 0.1,
     ):
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            num_contrasts (int): Description.
-            heads (int): Description.
-            dropout (float): Description.
-        """
         super().__init__()
         self.channels = channels
         self.num_contrasts = num_contrasts
@@ -718,20 +617,7 @@ class MultiContrastAttention(nn.Module):
             x: Input tensor of shape (batch, num_contrasts, channels, H, W)
 
         Returns:
-            Output tensor of shape (batch, channels, H, W)
-
-        forward method for MultiContrastAttention.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Output tensor of shape (batch, channels, H, W)"""
         batch_size, num_contrasts, channels, height, width = x.shape
 
         # Reshape for attention: (batch * H * W * num_contrasts, channels)
@@ -818,7 +704,7 @@ def create_multicontrast_fusion_generator(
         base_channels=base_channels,
         num_layers=num_layers,
         attention_heads=attention_heads,
-        dropout_rate=dropout_rate,
+        dropout=dropout_rate,
         use_residual=use_residual,
         output_activation=output_activation,
     )

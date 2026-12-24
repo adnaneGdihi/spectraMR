@@ -200,10 +200,13 @@ class TestPredictDataConsistencyLedger(unittest.TestCase):
         projected = strategy._project_onto_measurement(out, mask=mask, measured_kspace=conditioning)
         self.assertIs(projected, out)
 
-    def test_without_a_mask_the_loop_applies_nothing_and_notes_nothing(self):
+    def test_without_a_mask_the_loop_refuses_instead_of_skipping_dc(self):
+        from spectramr.domain.exceptions import ConfigurationError
+
         strategy = self._strategy(True)
         strategy.predict_dc.begin()
-        strategy.run_inference(torch.randn(1, 2, 8, 8), conditional=True)
+        with self.assertRaises(ConfigurationError):
+            strategy.run_inference(torch.randn(1, 2, 8, 8), conditional=True)
         self.assertFalse(strategy.predict_dc.applied_this_call)
 
     def test_off_knob_records_nothing(self):

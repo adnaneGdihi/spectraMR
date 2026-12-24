@@ -139,6 +139,8 @@ def _regenerate() -> int:
     )
     from tests.utils.config_load_baseline import is_baselined
 
+    import pytest
+
     lines: list[str] = []
     for config_path in ALL_CONFIGS:
         # A baselined arm does not construct, so it yields no measurement at
@@ -146,7 +148,14 @@ def _regenerate() -> int:
         if is_baselined(config_path):
             continue
         arm = Path(config_path).resolve().relative_to(repo_root()).as_posix()
-        for key in sorted(dropped_keys(config_path) - KNOWN_DROPPED_KEYS):
+        try:
+            measured = dropped_keys(config_path) - KNOWN_DROPPED_KEYS
+        except pytest.fail.Exception:
+            # Not baselined and does not load: there is no measurement, so its
+            # recorded pairs are carried unchanged rather than dropped or grown.
+            measured = recorded_dropped_keys(arm)
+            print(f"carried (does not load): {arm}")
+        for key in sorted(measured):
             lines.append(f"{arm} {key}")
 
     header = (

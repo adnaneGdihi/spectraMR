@@ -86,7 +86,7 @@ level halves spatial resolution while doubling feature channels.
 Attention U-Net
 ---------------
 
-**Registry:** ``attention_unet`` — **File:** ``attention_unet.py``
+**Registry:** ``configurable_unet`` with ``model_kwargs: {use_attention: true, attention_type: spatial}`` (the ``attention_unet`` name is retired)
 
 Augments skip connections with additive attention gates that learn to
 suppress irrelevant regions:
@@ -904,8 +904,8 @@ Quick Reference Table
      - ``UNet``
      - Reconstruction
      - Skip connections, multi-scale features
-   * - ``attention_unet``
-     - ``AttentionUNet``
+   * - ``configurable_unet`` (``use_attention: true``)
+     - ``UNet``
      - Reconstruction
      - Attention gates on skip connections
    * - ``swin_transformer``
@@ -1111,13 +1111,14 @@ variant status.  Returns :class:`DatasetComplianceReport` with a tiered
 Data Layer: Image Volume Utilities
 ====================================
 
-``data.datasets.utils.image_volume_utils`` provides:
+``data.index.image_volume_utils`` provides:
 
 * ``load_grayscale_png`` — normalised float32 ``(1, H, W)`` tensor.
 * ``load_grayscale_stack`` — stacks slice PNGs to ``(C, H, W, D)``.
-* ``list_png_files`` — sorted glob.
 * ``group_slices_by_prefix`` — groups slices into volumes by filename prefix.
-* ``find_common_png_stems`` — intersection of PNG stems across directories.
+
+``data.index.png_paired_index`` provides ``list_png_files`` (sorted glob) and
+``find_common_png_stems`` (intersection of PNG stems across directories).
 
 These helpers centralise the logic shared across TRELLIS dataset variants.
 
@@ -1126,7 +1127,7 @@ Diffusion-Transformer Backbones (k-space adapted)
 =================================================
 
 Four ``backbone_type`` values reachable from the k-space cold-diffusion stack:
-``dit``, ``uvit`` (alias ``u_vit``), ``hat`` and ``diffit``. Unlike the rest of
+``dit``, ``uvit``, ``hat`` and ``diffit``. Unlike the rest of
 this page they are *backbones*, not whole models — ``backbone_type`` selects the
 entire learnable network inside ``KSpaceColdDiffusionGenerator``, whose other
 children (``kspace_process``, ``dc_layer``, ``sense_projector``) hold no
@@ -1139,11 +1140,13 @@ parameters at all.
      in_channels: 8            # 4 coils, interleaved real/imag
      out_channels: 8
      model_kwargs:
-       backbone_type: dit
+       backbone:
+         type: dit
+         params:
+           patch_size: 8
+           num_layers: 12
+           num_heads: 6        # omit and it is derived from base_channels
        base_channels: 384      # the trunk's embedding width
-       patch_size: 8
-       depth: 12
-       heads: 6                # omit and it is derived from base_channels
        force_pure_kspace: true
        attention_type: none    # required — see below
 
@@ -1158,11 +1161,21 @@ on ``force_pure_kspace``, with nothing recording which.
 
 ``DomainStem`` (``models/generators/diffusion_transformer_stem.py``) is the
 single owner of that difference for all four. It embeds **both** views of the
-field — deriving the second through ``ifft2c``/``fft2c`` from the declared
-domain — and sums them, with a separate projection per view because a k-space
-patch is dominated by its distance from the centre and an image patch by local
-structure. ``DomainHead`` returns the prediction in the domain the caller passed
-in. ``feature_domain`` is therefore derived from ``force_pure_kspace`` and
+field on one grid: the other view (``ifft2c``/``fft2c`` of the declared domain)
+is filtered by a small full-resolution ``conv → GELU → conv`` where it is local,
+transformed back onto the input's grid, and concatenated with the input before
+the patch embedding. A k-space bin and an image pixel at the same index are
+unrelated locations, so adding the two views index by index would give each
+token, and each learned position, two meanings. The generator's k-space geometry
+planes pass through untransformed. ``DomainHead`` returns the prediction in the
+domain the caller passed in.
+
+Position tables refit to another grid differently per domain: in image space they
+are resampled bilinearly (fixed field of view); in k-space they are cropped or
+edge-extended about the centre bin (fixed bin spacing), so every frequency keeps
+its own code. Every adaLN/FiLM projection is ``SiLU → Linear``, as in DiT.
+Checkpoints from before these changes are refused by an architecture-version
+stamp rather than loaded into a different function. ``feature_domain`` is therefore derived from ``force_pure_kspace`` and
 load-bearing, not recorded and ignored.
 
 The trunks that consume those tokens are the published architectures.
@@ -1187,14 +1200,20 @@ What distinguishes each
        back down. Time rides as a token, not through adaLN. **Depth must be
        odd** so the halves pair around one middle block.
    * - ``hat``
-     - Window attention + conv channel attention
+     - Shifted-window attention + conv channel attention
      - Never patchifies — full resolution throughout, which suits k-space where
-       a patch stride discards the outer frequencies. ``window_size`` must tile
-       the field. ``cab_weight`` is a small correction, not an equal partner.
+       a patch stride discards the outer frequencies. Window attention carries a
+       relative-position bias and every second block shifts by half a window, as
+       published; the overlapping cross-attention block (OCAB) is not
+       implemented. Each block is FiLM-conditioned on the timestep.
+       ``window_size`` must tile the field. ``cab_weight`` is a small
+       correction, not an equal partner.
    * - ``diffit``
      - Time-dependent self-attention
-     - The timestep enters q, k and v additively rather than gating the block
-       output, so *what* a token attends to changes with the step. Paired with
+     - The timestep enters q and v additively rather than gating the block
+       output, so *what* a token attends to changes with the step. The paper's
+       key term is omitted: one vector added to every key is cancelled by the
+       softmax. Paired with
        ``dit``, which differs only in that mechanism.
 
 Two consequences worth knowing before declaring one

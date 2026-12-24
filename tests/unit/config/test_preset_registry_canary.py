@@ -21,7 +21,6 @@ are tested separately in :mod:`tests.unit.config.test_preset_system`.
 
 from __future__ import annotations
 
-from pathlib import Path
 
 import pytest
 

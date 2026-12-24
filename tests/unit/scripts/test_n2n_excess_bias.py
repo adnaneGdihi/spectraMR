@@ -35,7 +35,7 @@ def _eval(bias: dict[str, float], var: float = 1.0, nex: float = 4.0) -> dict[st
 
 
 def _floor() -> dict[str, float]:
-    # Planted floor rising with slice index, as on the sabine run.
+    # Planted floor rising with slice index, as on the cluster run.
     return {c: 1.0 + int(c.rsplit("/", 1)[-1]) for c in CASES}
 
 

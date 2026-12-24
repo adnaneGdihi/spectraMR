@@ -14,8 +14,9 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
+from spectramr.config.schemas.renames import reject_renamed_keys
 from spectramr.config.schemas.strictness import StrictSchema
 
 
@@ -63,6 +64,10 @@ class CertifiedRobustnessConfig(StrictSchema):
     sigma_smooth: float = Field(
         default=0.25, gt=0.0, description="Randomized-smoothing noise std for certified_radius."
     )
-    n_smooth_samples: int = Field(
+    num_smooth_samples: int = Field(
         default=32, ge=1, description="Monte-Carlo draws per input for certified_radius."
+    )
+
+    _reject_renamed = model_validator(mode="before")(
+        classmethod(reject_renamed_keys("training.certified_robustness"))  # type: ignore[arg-type]
     )

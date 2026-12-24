@@ -182,20 +182,7 @@ class DCNavigatorExtractor(nn.Module):
 
         Returns:
             Dictionary with ``"dc"``, ``"respiratory"``, ``"cardiac"``,
-            ``"residual"`` keys.
-
-        forward method for DCNavigatorExtractor.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            kspace_sequence (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            dict[str, torch.Tensor]: Dictionary containing tensor outputs.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            ``"residual"`` keys."""
         dc = self.extract_dc(kspace_sequence)
         components = self.decompose(dc)
         components["dc"] = dc

@@ -61,6 +61,8 @@ def test_a_graph_free_total_has_no_grad_fn(computer) -> None:
 
 class _Section:
     lambda_recon = 1.0
+    loss_type = "l1"
+    use_curriculum_scheduling = False
 
 
 class _Losses:

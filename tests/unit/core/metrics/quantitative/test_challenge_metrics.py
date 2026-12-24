@@ -155,23 +155,19 @@ def test_dgm_labels_14_are_the_freesurfer_ids():
 # ---------------------------------------------------------------------------
 
 
-def test_volume_similarity_flag_resolves_to_registered_metric():
-    """The compute_volume_similarity flag must map to a genuinely registered metric.
+def test_volume_consistency_flag_resolves_to_registered_metric():
+    """The compute_volume_consistency flag must map to a genuinely registered metric.
 
     Historical pitfall #16: ``volume_similarity`` was NOT registered, so enabling
     the flag produced a silent KeyError / NaN at validation.  Task 2 registered
-    ``volume_consistency`` with alias ``volume_similarity``; this test asserts the
-    alias resolves and the metric is callable.
+    ``volume_consistency``; this test asserts the flag resolves to it and the
+    metric is callable.
     """
-    from spectramr.core.metrics.registry import MetricsRegistry, get_metric
+    from spectramr.core.metrics.flag_map import metric_for_flag
+    from spectramr.core.metrics.registry import get_metric
 
-    # Alias must be present in the registry (Task-2 guarantee).
-    assert MetricsRegistry.is_registered("volume_similarity"), (
-        "volume_similarity is not registered; the flag compute_volume_similarity "
-        "is still inert (pitfall #16 facade)."
-    )
-    # get_metric must return a VolumeConsistencyMetric instance (not raise).
-    m = get_metric("volume_similarity")
+    # The flag names the canonical metric; get_metric must return a VolumeConsistencyMetric.
+    m = get_metric(metric_for_flag("compute_volume_consistency"))
     assert m is not None
     assert isinstance(
         m, cm.VolumeConsistencyMetric

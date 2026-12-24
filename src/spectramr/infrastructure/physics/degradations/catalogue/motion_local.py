@@ -31,12 +31,16 @@ from spectramr.infrastructure.physics.degradations.blocks.volume_warp import mm_
 from spectramr.infrastructure.physics.degradations.catalogue.motion_timing import (
     MOTION_TR_S,
     check_input,
-    run_as_volume,
 )
 from spectramr.infrastructure.physics.degradations.geometry import (
     AcquisitionGeometry,
     AcquisitionMode,
     voxel_mm_or_unit,
+)
+from spectramr.infrastructure.physics.degradations.native_call import (
+    NativeDomain,
+    call_native,
+    native_axis,
 )
 from spectramr.infrastructure.physics.degradations.volume.motion_schedules import (
     ENCODING,
@@ -168,6 +172,7 @@ def local_intermittent_motion_volume(
     return ifftnc(k, dims=ENCODING_DIMS[geometry.mode])
 
 
+@native_axis("local_intermittent_motion", domain=NativeDomain.COMPLEX, reads_voxel=True)
 def degrade_local_intermittent_motion(
     x: Tensor,
     theta: float,
@@ -176,4 +181,4 @@ def degrade_local_intermittent_motion(
     **kwargs,
 ) -> Tensor:
     """The 2-D kernel: a ``(B, C, H, W)`` slice, lines timed per ``ky`` (1 mm pixels if unknown)."""
-    return run_as_volume(local_intermittent_motion_volume, x, theta, seed, voxel_mm, **kwargs)
+    return call_native("local_intermittent_motion", x, theta, seed, voxel_mm=voxel_mm, **kwargs)

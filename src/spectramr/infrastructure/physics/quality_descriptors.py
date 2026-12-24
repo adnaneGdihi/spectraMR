@@ -21,7 +21,12 @@ from typing import Any
 import torch
 
 from spectramr.core.metrics.registry import MetricsRegistry, get_metric
+from spectramr.core.native_extension import extension_for, extension_submodule
+from spectramr.core.rank_select import kth_scalar
 from spectramr.data.nifti_export import parse_ismrmrd_geometry
+
+_dispatch = extension_submodule("quality_descriptors area resampling", "dispatch")
+extension_for("quality_descriptors area resampling", ("resample_area",))
 
 __all__ = [
     "QualityDescriptor",
@@ -113,7 +118,7 @@ def robust_scale(volume: torch.Tensor, percentile: float) -> float:
     """
     mags = volume.detach().abs().flatten().float()
     k = max(1, math.ceil(float(percentile) / 100.0 * mags.numel()))
-    scale = float(torch.kthvalue(mags, k).values)
+    scale = kth_scalar(mags, k)
     if not scale > 0.0:
         raise ValueError(
             f"the {percentile}th percentile of |volume| is {scale}; a volume with no "
@@ -215,7 +220,7 @@ def resample_to_spacing(
     # the correct downsampler: it AVERAGES, which is what both a larger in-plane
     # voxel and a thicker slice do to the signal.
     x5 = vol.float()[None, None]
-    coarse = F.interpolate(x5, size=new_shape, mode="area")
+    coarse = _dispatch.op("resample:area", x5, size=new_shape)
     if not return_to_source_grid:
         return coarse[0, 0]
     restored = F.interpolate(

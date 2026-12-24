@@ -17,12 +17,6 @@ class GraphConv(nn.Module):
     """Simple Graph Convolution Layer (Kipf & Welling)."""
 
     def __init__(self, in_features: int, out_features: int):
-        """__init__.
-
-        Args:
-            in_features (int): Description.
-            out_features (int): Description.
-        """
         super().__init__()
         self.linear = nn.Linear(in_features, out_features, bias=False)
         self.bias = nn.Parameter(torch.zeros(out_features))
@@ -34,21 +28,7 @@ class GraphConv(nn.Module):
 
         Args:
             x: Node features.
-            adj: Normalized adjacency matrix (A_hat).
-
-        forward method for GraphConv.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            adj (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Float[Tensor, 'B V Cout']: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            adj: Normalized adjacency matrix (A_hat)."""
         # AXW + b
         # Force broadcast of adj over batch
         # x: [B, V, C]
@@ -76,14 +56,6 @@ class TemplateDeformer(nn.Module):
         image_encoder_dims: list[int] = [16, 32, 64],
         hidden_dim: int = 128,
     ):
-        """__init__.
-
-        Args:
-            template_vertices (Float[Tensor, 'V 3']): Description.
-            template_faces (Int[Tensor, 'F 3']): Description.
-            image_encoder_dims (list[int]): Description.
-            hidden_dim (int): Description.
-        """
         super().__init__()
         self.register_buffer("template_vertices", template_vertices)
         self.register_buffer("template_faces", template_faces)
@@ -114,14 +86,6 @@ class TemplateDeformer(nn.Module):
         self.act = nn.ReLU(inplace=True)
 
     def _build_adjacency(self, vertices: Tensor, faces: Tensor) -> Tensor:
-        """_build_adjacency.
-
-        Args:
-            vertices (Tensor): Description.
-            faces (Tensor): Description.
-        Returns:
-            Tensor: Description.
-        """
         V = vertices.shape[0]
         adj = torch.eye(V, device=vertices.device)
 
@@ -152,20 +116,7 @@ class TemplateDeformer(nn.Module):
         return adj_norm
 
     def forward(self, image: Float[Tensor, "B 1 D H W"]) -> Float[Tensor, "B V 3"]:
-        """Predict deformed mesh vertices.
-
-        forward method for TemplateDeformer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            image (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Float[Tensor, 'B V 3']: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Predict deformed mesh vertices."""
         B = image.shape[0]
         V = self.template_vertices.shape[0]
 

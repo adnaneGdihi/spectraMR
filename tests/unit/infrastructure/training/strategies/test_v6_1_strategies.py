@@ -53,7 +53,7 @@ V6_1_STRATEGIES: list[tuple[str, str, str]] = [
     ("pnp",
      "spectramr.infrastructure.training.strategies.pnp_strategy",
      "PnPStrategy"),
-    ("caur",
+    ("concomitant_aware_recon",
      "spectramr.infrastructure.training.strategies.concomitant_aware_recon_strategy",
      "ConcomitantAwareReconStrategy"),
     ("xfield_fm",

@@ -7,7 +7,6 @@ from pydantic import ValidationError
 
 from spectramr.config.schemas.training.equivariance_conformal import (
     EquivarianceConformalConfig,
-    TrainingConfigEquivarianceConformal,
 )
 
 
@@ -44,18 +43,3 @@ def test_group_literal_enforced():
 def test_num_rotations_lower_bound():
     with pytest.raises(ValidationError):
         EquivarianceConformalConfig(num_rotations_K=0)
-
-
-def test_top_level_mounts_subblock():
-    top = TrainingConfigEquivarianceConformal(equivariance_conformal={})
-    assert top.equivariance_conformal.num_rotations_K == 8
-    assert top.equivariance_conformal.group == "SO2"
-
-
-def test_top_level_allows_extra_strategy_fields():
-    # BaseTrainingConfigSchema is extra="allow"; arbitrary sibling keys are OK.
-    top = TrainingConfigEquivarianceConformal(
-        equivariance_conformal={},
-        strategy_class="some.dotted.Path",
-    )
-    assert top.equivariance_conformal.alpha == 0.1

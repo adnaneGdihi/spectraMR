@@ -69,7 +69,7 @@ jobs:
     timeout-minutes: 120
     if: github.event_name == 'schedule' || inputs.only == 'all' || inputs.only == 'full-suite'
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-env
@@ -93,7 +93,7 @@ jobs:
     timeout-minutes: 20
     if: github.event_name == 'schedule' || inputs.only == 'all' || inputs.only == 'docs-strict'
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-env
@@ -117,7 +117,7 @@ jobs:
     timeout-minutes: 20
     if: github.event_name == 'schedule' || inputs.only == 'all' || inputs.only == 'supply-chain'
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-env
@@ -130,7 +130,7 @@ jobs:
           pip install pip-audit
           pip install --upgrade 'setuptools>=83.0.0'
       - run: pip-audit --skip-editable --progress-spinner off
-      - uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39  # v3.2.4
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
       # Scan root is `.github/`, NOT `.github/workflows/`. The composite action
       # at .github/actions/setup-env/action.yml is referenced by nine jobs
       # across both lanes and sits outside the narrower root, so the one tool
@@ -152,7 +152,7 @@ jobs:
     timeout-minutes: 20
     if: github.event_name == 'schedule' || inputs.only == 'all' || inputs.only == 'link-check'
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-env

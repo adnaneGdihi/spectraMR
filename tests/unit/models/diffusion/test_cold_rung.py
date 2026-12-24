@@ -140,3 +140,27 @@ class TestProcessRungMask:
     def test_a_process_without_a_cascade_raises(self) -> None:
         with pytest.raises(ValueError, match="no Cartesian cascade"):
             process_rung_mask(object(), P.kspace(), None)
+
+
+class TestRungMeasurement:
+    def test_a_grid_process_defers_to_the_rung_mask(self) -> None:
+        from types import SimpleNamespace
+
+        from spectramr.models.diffusion.cold_rung import rung_measurement
+
+        assert rung_measurement(SimpleNamespace(), torch.zeros(2).long(), torch.zeros(2, 4, 8, 8)) is None
+
+    def test_an_off_grid_process_is_validated_on_its_own_q_sample(self) -> None:
+        from types import SimpleNamespace
+
+        from spectramr.models.diffusion.cold_rung import rung_measurement
+
+        def q_sample(x, t):
+            return x * 3.0 + t.view(-1, 1, 1, 1), torch.ones(x.shape[0], 1, *x.shape[-2:])
+
+        process = SimpleNamespace(degrades_off_grid=True, q_sample=q_sample)
+        kspace = torch.randn(2, 4, 8, 8)
+        steps = torch.tensor([1, 5])
+        measurement, mask = rung_measurement(process, steps, kspace)
+        assert torch.equal(measurement, kspace * 3.0 + steps.view(-1, 1, 1, 1))
+        assert mask.shape == kspace.shape and mask.dtype == torch.float32

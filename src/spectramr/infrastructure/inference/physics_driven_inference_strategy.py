@@ -11,6 +11,7 @@ import torch
 from torch import nn
 
 from spectramr.config.schemas.enums import TrainingModeTypes
+from spectramr.infrastructure.physics.fft_ops import fftnc, ifftnc
 
 from .base_inference_strategy import BaseInferenceStrategy
 
@@ -34,6 +35,8 @@ class PhysicsDrivenInferenceStrategy(BaseInferenceStrategy):
         model: nn.Module,
         device: torch.device,
         config: dict[str, Any] | None = None,
+        *,
+        output_domain: str | None = None,
     ):
         """Initialize physics-driven inference strategy.
 
@@ -42,7 +45,7 @@ class PhysicsDrivenInferenceStrategy(BaseInferenceStrategy):
             device: Device to run inference on
             config: Configuration dictionary
         """
-        super().__init__(model, device, config)
+        super().__init__(model, device, config, output_domain=output_domain)
 
         # Extract physics config
         self.physics_config = self.config.get("physics", {})
@@ -55,21 +58,6 @@ class PhysicsDrivenInferenceStrategy(BaseInferenceStrategy):
 
         # Iterative refinement
         self.num_iterations = self.physics_config.get("num_iterations", 1)
-
-        # Initialize FFT transformer
-        self._fft = None
-        self._init_fft()
-
-    def _init_fft(self) -> None:
-        """Initialize FFT transformer for k-space operations."""
-        try:
-            from spectramr.infrastructure.physics.fft_ops import FFTTransformer
-
-            self._fft = FFTTransformer(device=self.device)
-            logger.info("Initialized FFTTransformer for physics inference")
-        except ImportError:
-            logger.warning("FFTTransformer not available, DC disabled")
-            self.dc_enabled = False
 
     @property
     def training_mode(self) -> TrainingModeTypes:
@@ -105,10 +93,10 @@ class PhysicsDrivenInferenceStrategy(BaseInferenceStrategy):
         metadata = {}
 
         # If input is k-space, convert to image
-        if is_kspace and self._fft is not None:
+        if is_kspace:
             if kspace is None:
                 kspace = input_tensor.clone()
-            input_image = self._fft.ifftnc(input_tensor, dims=(-2, -1))
+            input_image = ifftnc(input_tensor, dims=(-2, -1))
             metadata["original_kspace"] = kspace
         else:
             input_image = input_tensor
@@ -198,11 +186,8 @@ class PhysicsDrivenInferenceStrategy(BaseInferenceStrategy):
         Returns:
             Data-consistent reconstruction
         """
-        if self._fft is None:
-            return image
-
         # Transform to k-space
-        pred_kspace = self._fft.fftnc(image, dims=(-2, -1))
+        pred_kspace = fftnc(image, dims=(-2, -1))
 
         # Apply data consistency
         if self.dc_method == "hard":
@@ -214,7 +199,7 @@ class PhysicsDrivenInferenceStrategy(BaseInferenceStrategy):
             dc_kspace = pred_kspace * (1 - w * mask) + measured_kspace * (w * mask)
 
         # Transform back to image
-        return self._fft.ifftnc(dc_kspace, dims=(-2, -1))
+        return ifftnc(dc_kspace, dims=(-2, -1))
 
     def postprocess_output(
         self,
@@ -246,10 +231,11 @@ class PhysicsDrivenInferenceStrategy(BaseInferenceStrategy):
             # Convert real/imag to magnitude
             output = torch.sqrt(output[:, 0:1] ** 2 + output[:, 1:2] ** 2 + 1e-8)
 
-        # Normalize to [0, 1]
+        # Normalize to [0, 1] per sample, so the result does not depend on how rows are batched.
         if self.physics_config.get("normalize_output", True):
-            output = output - output.min()
-            output = output / (output.max() + 1e-8)
+            dims = tuple(range(1, output.ndim))
+            output = output - output.amin(dim=dims, keepdim=True)
+            output = output / (output.amax(dim=dims, keepdim=True) + 1e-8)
             output = torch.clamp(output, 0.0, 1.0)
 
         return output, metadata
@@ -290,7 +276,6 @@ class PhysicsDrivenInferenceStrategy(BaseInferenceStrategy):
                 "dc_method": self.dc_method,
                 "dc_weight": self.dc_weight,
                 "num_iterations": self.num_iterations,
-                "has_fft": self._fft is not None,
             }
         )
         return info

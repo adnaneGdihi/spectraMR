@@ -454,7 +454,8 @@ class TestPhysicsDrivenInferenceStrategy:
         assert "dc_method" in info
         assert "dc_weight" in info
         assert "num_iterations" in info
-        assert "has_fft" in info
+        # The FFT is fft_ops's, always present; the key that reported it is gone.
+        assert "has_fft" not in info
 
 
 class TestInferenceFactoryRegistration:
@@ -505,35 +506,15 @@ class TestInferenceFactoryRegistration:
         )
         assert strategy is not None
 
-    def test_factory_infers_disentangled_from_training_mode(self) -> None:
-        """Test factory correctly infers disentangled from training_mode."""
-        from spectramr.infrastructure.inference.inference_factory import (
-            InferenceStrategyFactory,
+    def test_the_training_strategy_class_declares_the_family(self) -> None:
+        """The family is read off the training strategy class, not off a config dict."""
+        from spectramr.infrastructure.training.strategies.disentangled_strategy import (
+            DisentangledTrainingStrategy,
         )
+        from spectramr.infrastructure.training.strategies.vae import VQVAETrainingStrategy
 
-        config = {"training": {"training_mode": "disentangled"}}
-        strategy_type = InferenceStrategyFactory._infer_strategy_type(config)
-        assert strategy_type == "disentangled"
-
-    def test_factory_infers_vqvae_from_training_mode(self) -> None:
-        """Test factory correctly infers vqvae from training_mode."""
-        from spectramr.infrastructure.inference.inference_factory import (
-            InferenceStrategyFactory,
-        )
-
-        config = {"training": {"training_mode": "vqvae"}}
-        strategy_type = InferenceStrategyFactory._infer_strategy_type(config)
-        assert strategy_type == "vqvae"
-
-    def test_factory_infers_disentangled_from_style_dim(self) -> None:
-        """Test factory infers disentangled from style_dim in model config."""
-        from spectramr.infrastructure.inference.inference_factory import (
-            InferenceStrategyFactory,
-        )
-
-        config = {"model": {"style_dim": 64}}
-        strategy_type = InferenceStrategyFactory._infer_strategy_type(config)
-        assert strategy_type == "disentangled"
+        assert DisentangledTrainingStrategy.inference_family == "disentangled"
+        assert VQVAETrainingStrategy.inference_family == "vqvae"
 
 
 class TestEnumRegistration:
@@ -766,31 +747,10 @@ class TestExtendedFactoryRegistration:
         assert mae_strategy is not None
 
     def test_detection_logic(self) -> None:
-        from spectramr.infrastructure.inference.inference_factory import (
-            InferenceStrategyFactory,
+        from spectramr.infrastructure.training.strategies.domain_adaptation import (
+            DomainAdaptationTrainingStrategy,
         )
+        from spectramr.infrastructure.training.strategies.pretraining import MAEPretrainingStrategy
 
-        assert (
-            InferenceStrategyFactory._infer_strategy_type(
-                {"training": {"training_mode": "domain_adaptation"}}
-            )
-            == "domain_adaptation"
-        )
-        assert (
-            InferenceStrategyFactory._infer_strategy_type(
-                {"training": {"training_mode": "latent_gan"}}
-            )
-            == "latent_gan"
-        )
-        assert (
-            InferenceStrategyFactory._infer_strategy_type(
-                {"training": {"training_mode": "latent_diffusion"}}
-            )
-            == "latent_diffusion"
-        )
-        assert (
-            InferenceStrategyFactory._infer_strategy_type(
-                {"training": {"training_mode": "mae"}}
-            )
-            == "mae"
-        )
+        assert DomainAdaptationTrainingStrategy.inference_family == "domain_adaptation"
+        assert MAEPretrainingStrategy.inference_family == "mae"

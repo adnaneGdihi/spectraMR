@@ -30,7 +30,6 @@ def _pair(h: int = 64) -> tuple[torch.Tensor, torch.Tensor]:
 
 def test_metric_is_registered_and_reachable_by_alias() -> None:
     assert "super_nyquist_fidelity" in list_available()
-    assert isinstance(get_metric("snf", sr_scale=2), SuperNyquistFidelity)
 
 
 def test_metric_declares_higher_is_better() -> None:

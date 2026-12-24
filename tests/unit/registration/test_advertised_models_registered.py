@@ -11,11 +11,9 @@ audit, runtime crash).
 Gate semantics (mirrors the architecture-fitness allowlist pattern):
 
 * An advertised name that is registered -> pass.
-* An advertised name that is NOT registered but IS in
-  ``tests/contracts/_known_unregistered_advertised.json`` -> xfail (known
-  backlog; the allowlist must shrink toward empty as impls are wired in).
-* An advertised name that is neither registered nor allow-listed -> HARD FAIL
-  (a NEW audit-surface lie / regression).
+* An advertised name that is not registered -> HARD FAIL (an audit-surface lie). The backlog
+  allowlist ``tests/contracts/_known_unregistered_advertised.json`` is empty and stays empty,
+  so there is no xfail path.
 
 Wave 1 (2026-05-22): 10 names wired into population (sugar_sdf, gs_mri,
 low_field_augmented, latent_aligner, compression_efficient_unet,
@@ -76,11 +74,9 @@ def _populated() -> None:
 @pytest.mark.registry_contract
 @pytest.mark.parametrize("name", sorted(set(VALID_MODEL_TYPES)), ids=lambda n: n)
 def test_advertised_model_type_resolves(name: str) -> None:
-    """Every VALID_MODEL_TYPES name resolves, else is a tracked backlog item."""
+    """Every VALID_MODEL_TYPES name resolves; the backlog allowlist is empty and stays so."""
     if name in MODEL_REGISTRY:
         return
-    if name in _BACKLOG:
-        pytest.xfail(f"{name} advertised but not registered (known backlog)")
     pytest.fail(
         f"NEW audit-surface lie: '{name}' is in VALID_MODEL_TYPES but not in "
         f"MODEL_REGISTRY after population, and not in the backlog allowlist "

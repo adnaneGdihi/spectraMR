@@ -30,7 +30,6 @@ __all__ = ["CrossFieldFM"]
     spatial_dims=(2,),
     input_domain="kspace",
     output_domain="image",
-    strict_kwargs=True,
 )
 class CrossFieldFM(nn.Module):
     """Swin-V2 U-Net with per-stage field FiLM and optional T1 / tissue heads."""

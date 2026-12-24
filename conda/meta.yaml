@@ -44,7 +44,6 @@ requirements:
     - pydantic-settings >=2.14
     - pillow >=12
     - pyyaml >=6
-    - h5py >=3.16
     - tqdm >=4.67
     - scipy >=1.17
     - pandas >=2.3
@@ -82,7 +81,7 @@ test:
   # Both of these are runnable in an env built from `run` alone, which is not
   # obvious given that torch is deliberately absent from it -- so it was measured,
   # not assumed (2026-09-03): `import spectramr` loads 88 modules and `spectramr
-  # --help` runs to completion, with torch, torchvision, torchmetrics, torchio and
+  # --help` runs to completion, with torch, torchvision, torchmetrics and
   # monai ALL absent from sys.modules afterwards. The package defers them through a
   # PEP 562 module __getattr__. If that ever stops being true, conda build fails
   # here rather than in a user's first command.

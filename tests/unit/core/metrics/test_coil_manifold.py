@@ -140,3 +140,19 @@ class TestLayoutsAndGuards:
             require_complex_maps(
                 maps, torch.zeros(1, _C, _N, _N, dtype=torch.complex64), metric="probe"
             )
+
+
+class TestCoilSupport:
+    def test_zero_only_where_no_pixel_has_a_map(self) -> None:
+        from spectramr.core.metrics.coil_manifold import coil_support
+
+        maps = _maps()
+        assert coil_support(maps).item() == pytest.approx((maps.abs() ** 2).sum().item())
+        assert coil_support(torch.zeros_like(maps)).item() == 0.0
+
+    def test_a_nan_map_is_nan_not_zero(self) -> None:
+        from spectramr.core.metrics.coil_manifold import coil_support
+
+        maps = _maps().clone()
+        maps[0, 0, 0, 0] = complex("nan")
+        assert torch.isnan(coil_support(maps))

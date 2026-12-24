@@ -1,6 +1,8 @@
 import torch
 from torch import nn
 
+from spectramr.core.compute_device import resolve_torch_device
+
 try:
     from .score_based_diffusion import ScoreBasedDiffusion
     from .unet_architectures import ViTHybridUNet
@@ -25,15 +27,8 @@ class ViTScoreDiffusion(nn.Module, ScoreBasedDiffusion):
         timesteps: int = 1000,
         **kwargs,
     ):
-        """__init__.
-
-        Args:
-            model_or_timesteps (Any): Description.
-            beta_schedule (Any): Description.
-            device (Any): Description.
-            timesteps (int): Description.
-        """
         nn.Module.__init__(self)
+        device = resolve_torch_device(str(device) if device else None, pipeline="train", source="ViTDiffusion(device=)").device
         if isinstance(model_or_timesteps, nn.Module):
             self.model = model_or_timesteps
             # Initialize diffusion with provided timesteps and schedule
@@ -41,7 +36,7 @@ class ViTScoreDiffusion(nn.Module, ScoreBasedDiffusion):
                 self,
                 timesteps=timesteps,
                 beta_schedule=beta_schedule,
-                device=(device or ("cuda" if torch.cuda.is_available() else "cpu")),
+                device=device,
             )
         else:
             self.model = None
@@ -51,33 +46,10 @@ class ViTScoreDiffusion(nn.Module, ScoreBasedDiffusion):
                     model_or_timesteps if isinstance(model_or_timesteps, int) else timesteps
                 ),
                 beta_schedule=beta_schedule,
-                device=(device or ("cuda" if torch.cuda.is_available() else "cpu")),
+                device=device,
             )
 
     def forward(self, x, t, cond=None):
-        """forward.
-
-        Args:
-            x (Any): Description.
-            t (Any): Description.
-            cond (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for ViTScoreDiffusion.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            t (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            cond (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         if self.model is None:
             raise RuntimeError(
                 "ViTScoreDiffusion has no wrapped model. Provide a model in the constructor.",
@@ -116,11 +88,10 @@ def create_vit_diffusion_model(
 ) -> tuple[ScoreBasedDiffusion, nn.Module]:
     """Factory function to create a ViT-based diffusion model and process.
 
-    Returns:
     A tuple containing the diffusion process and the ViT Hybrid U-Net model.
-
     """
-    device = kwargs.get("device", "cuda" if torch.cuda.is_available() else "cpu")
+    requested = kwargs.get("device")
+    device = resolve_torch_device(None if requested is None else str(requested), pipeline="train", source="create_vit_diffusion(device=)").device
 
     # Filter diffusion kwargs to accepted keys only
     diffusion_keys = {
@@ -136,7 +107,7 @@ def create_vit_diffusion_model(
     model = ViTHybridUNet(
         in_channels=in_channels,
         out_channels=out_channels,
-        time_dim=time_dim,
+        time_embedding_dim=time_dim,
         **kwargs,
     ).to(device)
 

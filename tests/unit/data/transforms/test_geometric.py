@@ -1,6 +1,6 @@
 """Tests for ``EnsureSpatialConsistency`` and ``SmartGeometricStandardization``.
 
-Targets ``spectramr.data.transforms.geometric``. These two TorchIO transforms
+Targets ``spectramr.data.plane.project.geometric``. These two TorchIO transforms
 are the spatial-alignment SSOT used by every dataset before the
 ``Queue / Sampler`` because TorchIO requires identical affines across
 images in a Subject.
@@ -17,13 +17,11 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+import spectramr_io.dispatch as sio_dispatch
 import torch
-import torchio as tio
 
-from spectramr.data.transforms.geometric import (
-    EnsureSpatialConsistency,
-    SmartGeometricStandardization,
-)
+import spectramr.data.plane as tio
+from spectramr.data.plane.project.geometric import EnsureSpatialConsistency, SmartGeometricStandardization
 
 
 def _make_subject(*, h: int, w: int, complex_data: bool = False) -> tio.Subject:

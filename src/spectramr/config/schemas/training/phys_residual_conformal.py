@@ -1,7 +1,6 @@
 r"""Schema for PR-CC: Physics-Residual Conformal hallucination certificate.
 
-Defines the ``training.phys_residual_conformal`` sub-block and the top-level
-``TrainingConfigPhysResidualConformal`` that mounts it. The strategy
+Defines the ``training.phys_residual_conformal`` sub-block. The strategy
 (:class:`~spectramr.infrastructure.training.strategies.phys_residual_conformal_strategy.PhysResidualConformalStrategy`)
 is a degenerate, no-gradient calibration pass: it loads a frozen tissue-parameter
 estimator, computes the physics-residual nonconformity score over a held-out
@@ -9,13 +8,7 @@ calibration split (re-rendering the observed contrast through the Bloch forward)
 and emits the split-conformal quantile + empirical coverage, optionally with
 Mondrian (per-:math:`B_0`) field stratification.
 
-Mounting (mirrors B-1 equivariance_conformal): the typed wrapper is registered in
-``spectramr/config/schemas/training/__init__.py``::
-
-    from .phys_residual_conformal import TrainingConfigPhysResidualConformal
-    _MODE_DISPATCH["phys_residual_conformal"] = "TrainingConfigPhysResidualConformal"
-
-The sub-block is also typed as an optional field of ``TrainingStrategyConfigSchema`` so a
+The sub-block is typed as an optional field of ``TrainingStrategyConfigSchema`` so a
 retired key is refused when the config loads, not when the strategy is built.
 """
 
@@ -26,7 +19,6 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ..renames import reject_renamed_keys
-from .base import BaseTrainingConfigSchema
 
 
 class PhysResidualConformalConfig(BaseModel):
@@ -63,15 +55,6 @@ class PhysResidualConformalConfig(BaseModel):
     )
 
 
-class TrainingConfigPhysResidualConformal(BaseTrainingConfigSchema):
-    """Top-level training config wrapper that mounts the PR-CC sub-block."""
-
-    model_config = ConfigDict(extra="allow", protected_namespaces=())
-
-    phys_residual_conformal: PhysResidualConformalConfig
-
-
 __all__ = [
     "PhysResidualConformalConfig",
-    "TrainingConfigPhysResidualConformal",
 ]

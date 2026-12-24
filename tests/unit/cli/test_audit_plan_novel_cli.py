@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import argparse
-import sys
 from pathlib import Path
 
 import pytest
 import torch
+
+
+#: The one arm that declares an `audit.ksd` block.
+_KSD_ARM = Path("experiments/inprogress/novel_2026/idea_7_ksd_defensibility_audit.yaml")
 
 
 def _make_args(**kwargs) -> argparse.Namespace:
@@ -21,7 +24,7 @@ def test_audit_ksd_smoke_mode_passes(capsys: pytest.CaptureFixture[str]) -> None
     from spectramr.cli.audit_plan_novel_cli import audit_ksd_cmd
 
     args = _make_args(
-        config=Path("dummy.yaml"),
+        config=_KSD_ARM,
         smoke=True,
         samples=None,
         score_module=None,
@@ -42,7 +45,7 @@ def test_audit_ksd_json_output_is_parseable(capsys: pytest.CaptureFixture[str]) 
     from spectramr.cli.audit_plan_novel_cli import audit_ksd_cmd
 
     args = _make_args(
-        config=Path("dummy.yaml"),
+        config=_KSD_ARM,
         smoke=True,
         samples=None,
         score_module=None,
@@ -62,7 +65,7 @@ def test_audit_ksd_missing_samples_returns_error(tmp_path: Path) -> None:
     from spectramr.cli.audit_plan_novel_cli import audit_ksd_cmd
 
     args = _make_args(
-        config=Path("dummy.yaml"),
+        config=_KSD_ARM,
         smoke=False,
         samples=tmp_path / "does_not_exist.pt",
         score_module=None,
@@ -81,7 +84,7 @@ def test_audit_ksd_loads_pt_samples(tmp_path: Path) -> None:
     samples_path = tmp_path / "samples.pt"
     torch.save(torch.randn(64, 5), samples_path)
     args = _make_args(
-        config=Path("dummy.yaml"),
+        config=_KSD_ARM,
         smoke=False,
         samples=samples_path,
         score_module=None,
@@ -162,6 +165,7 @@ def _score_field_unet(**overrides):
 def _write_checkpoint(tmp_path: Path, state_dict: dict) -> Path:
     from spectramr.infrastructure.checkpointing import codecs
     from spectramr.infrastructure.checkpointing.payload import build_meta
+    from tests.fixtures.manifest_stub import stub_manifest
 
     path = tmp_path / "ckpt" / "best.pt"
     meta = build_meta(
@@ -172,6 +176,7 @@ def _write_checkpoint(tmp_path: Path, state_dict: dict) -> Path:
         fmt="pt",
         topology={"world_size": 1, "parallel_strategy": "none"},
         best_metric={"name": "val_loss", "value": 0.1},
+        manifest=stub_manifest(),
     )
     codecs.write(path, {"meta": meta, "models": {"generator": state_dict}})
     return path
@@ -298,6 +303,7 @@ def test_infer_protocol_loads_a_checkpoint_the_framework_actually_wrote(
     from spectramr.cli.audit_plan_novel_cli import infer_protocol_cmd
     from spectramr.infrastructure.checkpointing.facade import CheckpointStore
     from spectramr.infrastructure.checkpointing.layout import CheckpointLayout
+    from tests.fixtures.manifest_stub import stub_manifest
     from tests.unit.infrastructure.checkpointing.conftest import FakeEarlyStopping
 
     model = _score_field_unet()
@@ -319,6 +325,7 @@ def test_infer_protocol_loads_a_checkpoint_the_framework_actually_wrote(
         strategy=None,
         parallel=None,
         early_stopping=FakeEarlyStopping(),
+        manifest=stub_manifest(),
         epoch=1,
         step=5,
         metric_name="val_loss",
@@ -327,3 +334,40 @@ def test_infer_protocol_loads_a_checkpoint_the_framework_actually_wrote(
 
     args = _infer_args(Path(written), _write_image(tmp_path))
     assert infer_protocol_cmd(args) == 0
+
+
+def test_audit_ksd_reads_the_arm_block_when_no_flag_is_given(capsys: pytest.CaptureFixture[str]) -> None:
+    """PLANTED: `audit.ksd` was validated but never read by the command."""
+    import json
+
+    from spectramr.cli.audit_plan_novel_cli import audit_ksd_cmd
+
+    args = _make_args(
+        config=_KSD_ARM, smoke=True, samples=None, score_module=None,
+        threshold=None, bootstrap=None, samples_count=None, json=True,
+    )
+    audit_ksd_cmd(args)
+    out = json.loads(capsys.readouterr().out)
+    assert out["threshold"] == 0.05 and out["n_samples"] == 256
+
+
+def test_audit_ksd_refuses_a_missing_config(tmp_path: Path) -> None:
+    from spectramr.cli.audit_plan_novel_cli import audit_ksd_cmd
+
+    args = _make_args(
+        config=tmp_path / "absent.yaml", smoke=True, samples=None, score_module=None,
+        threshold=None, bootstrap=None, samples_count=None, json=False,
+    )
+    assert audit_ksd_cmd(args) == 2
+
+
+def test_pt_samples_and_images_are_read_without_unpickling(tmp_path: Path) -> None:
+    from spectramr.cli.audit_plan_novel_cli import _load_image_tensor, _load_samples
+
+    torch.save({"samples": torch.ones(4, 2), "note": "x"}, tmp_path / "s.pt")
+    torch.save({"image": torch.ones(3, 3)}, tmp_path / "i.pt")
+    torch.save({"other": torch.ones(1)}, tmp_path / "bad.pt")
+    assert torch.equal(_load_samples(tmp_path / "s.pt"), torch.ones(4, 2))
+    assert _load_image_tensor(tmp_path / "i.pt").shape == (1, 1, 3, 3)
+    with pytest.raises(ValueError, match="must contain a Tensor or a dict with key 'samples'"):
+        _load_samples(tmp_path / "bad.pt")

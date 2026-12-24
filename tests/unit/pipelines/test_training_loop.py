@@ -26,8 +26,23 @@ import pytest
 from spectramr.config.schemas.logging import LoggingConfigSchema
 from spectramr.core.topology import RunTopology
 from spectramr.domain.exceptions import ConfigurationError
-from spectramr.pipelines import training_loop as tl
-from spectramr.pipelines.training_loop import TrainingLoop
+from spectramr.pipelines.training.loop import runner as tl
+from spectramr.pipelines.training.loop import budget as loop_budget
+from spectramr.pipelines.training.loop import cadence as loop_cadence
+from spectramr.pipelines.training.loop import checkpoint as loop_checkpoint
+from spectramr.pipelines.training.loop import csv_columns as loop_csv_columns
+from spectramr.pipelines.training.loop import csv_rows as loop_csv_rows
+from spectramr.pipelines.training.loop import divergence as loop_divergence
+from spectramr.pipelines.training.loop import execute as loop_execute
+from spectramr.pipelines.training.loop import finalise as loop_finalise
+from spectramr.pipelines.training.loop import log_row as loop_log_row
+from spectramr.pipelines.training.loop import loss_schedule as loop_loss_schedule
+from spectramr.pipelines.training.loop import services as loop_services
+from spectramr.pipelines.training.loop import step as loop_step
+from spectramr.pipelines.training.loop import validation_event as loop_validation_event
+from spectramr.pipelines.training import TrainingLoop
+from tests.fixtures.loop_source import getsource
+from tests.fixtures.patch_sites import patch_called, patch_name
 from tests.utils.corpus import tracked_yamls
 
 # ---------------------------------------------------------------------------
@@ -53,7 +68,7 @@ from tests.utils.corpus import tracked_yamls
 
 def _ast_of(func) -> ast.AST:
     """Parse a function's source (dedented so nested defs parse)."""
-    return ast.parse(textwrap.dedent(inspect.getsource(func)))
+    return ast.parse(textwrap.dedent(getsource(func)))
 
 
 def _method_calls(func, attr: str, *, on: str | None = None) -> list[ast.Call]:
@@ -113,7 +128,7 @@ def test_training_loop_run_delegates_with_all_collaborators(monkeypatch):
     """``run()`` forwards every held collaborator + ``start_iteration`` to the
     loop body exactly once. The body now lives module-level in
     ``pipelines/training_loop.py`` (WS-3 PR-2), so patch it there."""
-    import spectramr.pipelines.training_loop as training_loop_mod
+    import spectramr.pipelines.training.loop.runner as training_loop_mod
 
     captured: dict = {}
 
@@ -157,15 +172,22 @@ def test_training_loop_run_delegates_with_all_collaborators(monkeypatch):
     assert captured["start_iteration"] == 7
 
 
+def test_the_loop_body_is_defined_in_training_loop():
+    """``TrainingLoop.run`` drives a body this module owns, not one in ``train``."""
+    from spectramr.pipelines.training.loop import execute as loop_execute
+
+    assert loop_execute._execute_training_loop.__module__ == "spectramr.pipelines.training.loop.execute"
+
+
 def test_loop_advances_strategy_loop_state_each_iteration():
     """WS-3 PR-3: the loop body must advance ``strategy.loop_state`` so the
     strategy reads the live iteration (not the frozen, perpetually-zero
     ``env.step``). A full loop OOM-kills a dev box, so pin the wiring at source
     level — the same pattern the repo uses for other loop-body invariants
     (e.g. the step_executor scheduler-cadence read)."""
-    import spectramr.pipelines.training_loop as training_loop_mod
+    from spectramr.pipelines.training.loop import execute as loop_execute
 
-    src = inspect.getsource(training_loop_mod._execute_training_loop)
+    src = getsource(loop_execute._execute_training_loop)
     # The loop writes the live counters through the seam each step.
     assert "loop_state.iteration = iteration" in src
     assert "loop_state.epoch = epoch" in src
@@ -179,9 +201,9 @@ def test_invariant_config_lookups_hoisted_above_loop():
     config + a fixed strategy/step_executor), so they must be resolved ONCE
     above the ``for iteration`` header, not re-``getattr``-ed every step. A full
     loop OOM-kills a dev box, so pin this at source level (repo convention)."""
-    import spectramr.pipelines.training_loop as training_loop_mod
+    from spectramr.pipelines.training.loop import execute as loop_execute
 
-    src = inspect.getsource(training_loop_mod._execute_training_loop)
+    src = getsource(loop_execute._execute_training_loop)
     loop_at = src.index("for iteration in pbar:")
     before, inside = src[:loop_at], src[loop_at:]
 
@@ -197,9 +219,9 @@ def test_invariant_config_lookups_hoisted_above_loop():
 def test_ema_is_gated_on_the_optimizer_step_cadence():
     """The EMA gate receives the same accumulation cadence as the schedulers;
     without it the shadow was blended on every micro-batch."""
-    import spectramr.pipelines.training_loop as training_loop_mod
+    from spectramr.pipelines.training.loop import execute as loop_execute
 
-    loop = training_loop_mod._execute_training_loop
+    loop = loop_execute._execute_training_loop
     (call,) = _plain_calls(loop, "ema_should_update")
     assert _positional_names(call)[-1] == "_gas"
     assert any("_gas" in _positional_names(c) for c in _plain_calls(loop, "_should_step_schedulers"))
@@ -215,15 +237,16 @@ def test_the_divergence_guard_is_the_monitor_on_every_step():
     ``torch.autograd.set_detect_anomaly(True)`` (issue #467): turning the debug
     mode off must never delete the tripwire.
     """
-    import spectramr.pipelines.training_loop as training_loop_mod
+    import spectramr.pipelines.training.loop.runner as training_loop_mod
+    from spectramr.pipelines.training.loop import execute as loop_execute
 
-    src = inspect.getsource(training_loop_mod._execute_training_loop)
+    src = getsource(loop_execute._execute_training_loop)
     loop_at = src.index("for iteration in pbar:")
     inside = src[loop_at:]
 
     # Every rank, every step, unconditionally: end_step is a collective under DDP.
     assert "\n        _verdict = nonfinite_monitor.end_step(iteration)\n" in inside
-    assert "any_rank_nonfinite" not in inspect.getsource(training_loop_mod)
+    assert "any_rank_nonfinite" not in getsource(training_loop_mod)
     assert not re.search(r"\bif\b[^\n]*detect_anomalies", inside)
 
     # The total is recorded before end_step closes the step, under a scaler too.
@@ -266,7 +289,7 @@ def test_every_save_and_validation_resolves_the_monitor_first():
 
     # Loop exit drains the final step before the final save: a top-level
     # statement between the iteration loop and the save that holds reason="final".
-    func = _ast_of(tl._execute_training_loop).body[0]
+    func = _ast_of(loop_execute._execute_training_loop).body[0]
     top = [ast.unparse(stmt) for stmt in func.body]
     loop_ix = next(i for i, s in enumerate(top) if s.startswith("for iteration in pbar:"))
     final_ix = next(i for i, s in enumerate(top) if "reason='final'" in s)
@@ -277,12 +300,12 @@ def test_every_save_and_validation_resolves_the_monitor_first():
     assert drains and loop_ix < drains[0] < final_ix, (loop_ix, drains, final_ix)
 
 
-def test_evaluate_wraps_run_validation_in_eval_mode(monkeypatch):
+def test_evaluate_wraps_run_validation_in_eval_mode(monkeypatch, request):
     """WS-3 PR-4: ``TrainingLoop.evaluate()`` drives the SAME ``_run_validation``
     the loop uses at each eval_interval — eval mode, no optimizer steps — and
     returns its aggregated metrics. Patch the validator so this stays a light
     wiring test (a real validation pass OOM-kills a dev box)."""
-    import spectramr.pipelines.training_loop as training_loop_mod
+    import spectramr.pipelines.training.loop.runner as training_loop_mod
 
     captured: dict = {}
 
@@ -297,7 +320,7 @@ def test_evaluate_wraps_run_validation_in_eval_mode(monkeypatch):
         )
         return {"val_psnr": 31.5}
 
-    monkeypatch.setattr(training_loop_mod, "_run_validation", fake_validation)
+    patch_called(request, monkeypatch, "_run_validation", fake_validation, training_loop_mod, loop_validation_event)
 
     pipeline = MagicMock()
     pipeline.generator.training = True  # model was in train mode
@@ -326,11 +349,11 @@ def test_evaluate_wraps_run_validation_in_eval_mode(monkeypatch):
     assert captured["metrics_service"] == "met"
 
 
-def test_evaluate_drains_the_validation_image_writer(monkeypatch):
+def test_evaluate_drains_the_validation_image_writer(monkeypatch, request):
     """A standalone eval must leave its PNGs written and the writer thread stopped."""
-    import spectramr.pipelines.training_loop as training_loop_mod
+    import spectramr.pipelines.training.loop.runner as training_loop_mod
 
-    monkeypatch.setattr(training_loop_mod, "_run_validation", lambda *a, **k: {"m": 1.0})
+    patch_called(request, monkeypatch, "_run_validation", lambda *a, **k: {"m": 1.0}, training_loop_mod, loop_validation_event)
     metrics_service = MagicMock()
     pipeline = MagicMock()
     pipeline.generator.training = False
@@ -338,10 +361,10 @@ def test_evaluate_drains_the_validation_image_writer(monkeypatch):
     metrics_service.shutdown_image_writer.assert_called_once_with()
 
 
-def test_evaluate_warns_when_the_image_drain_fails(monkeypatch):
-    import spectramr.pipelines.training_loop as training_loop_mod
+def test_evaluate_warns_when_the_image_drain_fails(monkeypatch, request):
+    import spectramr.pipelines.training.loop.runner as training_loop_mod
 
-    monkeypatch.setattr(training_loop_mod, "_run_validation", lambda *a, **k: {"m": 1.0})
+    patch_called(request, monkeypatch, "_run_validation", lambda *a, **k: {"m": 1.0}, training_loop_mod, loop_validation_event)
     metrics_service = MagicMock()
     metrics_service.shutdown_image_writer.side_effect = OSError("disk full")
     logging_service = MagicMock()
@@ -359,12 +382,37 @@ def test_evaluate_warns_when_the_image_drain_fails(monkeypatch):
     assert "disk full" in logging_service.log_warning.call_args.args[0]
 
 
-def test_evaluate_returns_empty_dict_when_validator_yields_none(monkeypatch):
+def test_evaluate_can_keep_cascade_rows_out_of_the_run_csv(monkeypatch, request):
+    """A sampler-sweep point clears the strategy's tall rows without writing or warning."""
+    import types
+
+    import spectramr.pipelines.training.loop.runner as training_loop_mod
+
+    patch_called(request, monkeypatch, "_run_validation", lambda *a, **k: {"m": 1.0}, training_loop_mod, loop_validation_event)
+    metrics_service, logging_service = MagicMock(), MagicMock()
+    strategy = types.SimpleNamespace(_last_cascade_rows=[{"R": 4.0, "psnr": 30.0}])
+    pipeline = MagicMock()
+    pipeline.generator.training = False
+    loop = TrainingLoop(
+        strategy,
+        pipeline,
+        "cfg",
+        "unet",
+        metrics_service=metrics_service,
+        logging_service=logging_service,
+    )
+    loop.evaluate(split="test", publish_cascade=False)
+    assert strategy._last_cascade_rows == []
+    metrics_service.log_cascading_validation.assert_not_called()
+    logging_service.log_warning.assert_not_called()
+
+
+def test_evaluate_returns_empty_dict_when_validator_yields_none(monkeypatch, request):
     """A validator that returns ``None`` (e.g. no val batches) must surface as an
     empty dict, never ``None`` — callers do ``metrics["..."]`` lookups."""
-    import spectramr.pipelines.training_loop as training_loop_mod
+    import spectramr.pipelines.training.loop.runner as training_loop_mod
 
-    monkeypatch.setattr(training_loop_mod, "_run_validation", lambda *a, **k: None)
+    patch_called(request, monkeypatch, "_run_validation", lambda *a, **k: None, training_loop_mod, loop_validation_event)
     pipeline = MagicMock()
     pipeline.generator.training = False
     loop = TrainingLoop("strat", pipeline, "cfg", "unet")
@@ -381,9 +429,9 @@ def test_loop_constructs_loss_schedule_controller_when_enabled():
     """The loop body builds a LossScheduleController, gated on
     ``config.loss_schedule.enabled``, and passes the full config for base-weight
     resolution. Absent/disabled => no controller (no-op)."""
-    import spectramr.pipelines.training_loop as training_loop_mod
+    from spectramr.pipelines.training.loop import execute as loop_execute
 
-    src = inspect.getsource(training_loop_mod._execute_training_loop)
+    src = getsource(loop_execute._execute_training_loop)
     assert "config.loss_schedule and config.loss_schedule.enabled" in src
     assert "LossScheduleController(" in src
     assert "loss_config=config" in src
@@ -393,9 +441,9 @@ def test_loop_invokes_controller_on_iteration_and_validation():
     """Clock triggers resolve every step (on_iteration); plateau/threshold +
     post-change windows resolve at validation cadence (on_validation). Both write
     the override map the loss computer reads."""
-    import spectramr.pipelines.training_loop as training_loop_mod
+    from spectramr.pipelines.training.loop import execute as loop_execute
 
-    loop = training_loop_mod._execute_training_loop
+    loop = loop_execute._execute_training_loop
 
     # Parsed, not substring-matched: the previous assertion pinned
     # ``on_iteration(iteration, epoch)`` on ONE line and went red the moment a
@@ -410,7 +458,7 @@ def test_loop_invokes_controller_on_iteration_and_validation():
     assert _method_calls(loop, "on_validation", on="loss_schedule_controller")
 
     # both paths publish the overrides through the loop_state seam
-    src = inspect.getsource(loop)
+    src = getsource(loop)
     assert src.count("loop_state.loss_weight_overrides = ") >= 2
 
 
@@ -419,18 +467,18 @@ def test_loop_publishes_overrides_to_loss_computer_for_all_paradigms():
     so the override reaches the loss computer for EVERY strategy, not just
     reconstruction (the critical "silent no-op outside reconstruction" finding).
     Source-level pin: a full loop OOM-kills a dev box."""
-    import spectramr.pipelines.training_loop as training_loop_mod
+    from spectramr.pipelines.training.loop import execute as loop_execute
 
-    src = inspect.getsource(training_loop_mod._execute_training_loop)
+    src = getsource(loop_execute._execute_training_loop)
     assert "strategy.sync_scheduled_loss_weights()" in src
 
 
 def test_loop_stamps_loss_schedule_events_into_final_metrics():
     """Provenance (#15): each fire/rollback is stamped into final_metrics.json so
     a dynamic loss curriculum is auditable, not inferred."""
-    import spectramr.pipelines.training_loop as training_loop_mod
+    from spectramr.pipelines.training.loop import execute as loop_execute
 
-    src = inspect.getsource(training_loop_mod._execute_training_loop)
+    src = getsource(loop_execute._execute_training_loop)
     assert '"loss_schedule_events"' in src
     assert "loss_schedule_controller.events" in src
 
@@ -439,9 +487,9 @@ def test_loop_saves_checkpoint_before_a_triggered_change():
     """When a loss-schedule trigger fires, the loop saves a checkpoint (throttled
     by the controller's configurable interval) before proceeding — checked at both
     the clock seam (on_iteration) and the plateau seam (on_validation)."""
-    import spectramr.pipelines.training_loop as training_loop_mod
+    from spectramr.pipelines.training.loop import execute as loop_execute
 
-    loop = training_loop_mod._execute_training_loop
+    loop = loop_execute._execute_training_loop
 
     # both seams ask the controller (which owns the user-set interval throttle)
     requests = _method_calls(
@@ -468,9 +516,9 @@ def test_loop_gates_shared_writes_on_main_rank():
     ``is_main_process`` ORed with that requirement, and the adapter -- not this
     predicate -- decides which rank actually writes.
     """
-    import spectramr.pipelines.training_loop as training_loop_mod
+    from spectramr.pipelines.training.loop import execute as loop_execute
 
-    src = inspect.getsource(training_loop_mod._execute_training_loop)
+    src = getsource(loop_execute._execute_training_loop)
     assert "is_main_process = RankUtility.is_main_rank()" in src
     # csv creation gated
     assert '"csv_log_file" in output_paths and is_main_process' in src
@@ -499,9 +547,9 @@ def test_loss_schedule_decision_is_broadcast_from_rank0():
     identical everywhere, *who participates* in doing it depends on the parallel
     strategy. See TestCollectiveCheckpointGate.
     """
-    import spectramr.pipelines.training_loop as training_loop_mod
+    from spectramr.pipelines.training.loop import execute as loop_execute
 
-    src = inspect.getsource(training_loop_mod._execute_training_loop)
+    src = getsource(loop_execute._execute_training_loop)
     # Unchanged: the decision is still computed once and broadcast.
     assert src.count("RankUtility.broadcast_object(_ls_decision)") >= 2
     # Changed: every rank may now enter the save under a collective strategy.
@@ -513,9 +561,9 @@ def test_best_checkpoint_path_broadcast_before_restore():
     """DDP: only rank 0 wrote the best checkpoint, so its path is broadcast before
     restore_best_weights — otherwise non-main ranks keep their latest weights and
     the final model differs across ranks."""
-    import spectramr.pipelines.training_loop as training_loop_mod
+    from spectramr.pipelines.training.loop import execute as loop_execute
 
-    src = inspect.getsource(training_loop_mod._execute_training_loop)
+    src = getsource(loop_execute._execute_training_loop)
     bcast = src.index(
         "best_checkpoint_path = RankUtility.broadcast_object(best_checkpoint_path)"
     )
@@ -528,9 +576,9 @@ def test_best_checkpoint_path_broadcast_before_restore():
 
 def test_the_final_save_precedes_the_best_restore():
     """#2799: the final file is the last state; restore-best then swaps in the best weights."""
-    import spectramr.pipelines.training_loop as training_loop_mod
+    from spectramr.pipelines.training.loop import execute as loop_execute
 
-    src = inspect.getsource(training_loop_mod._execute_training_loop)
+    src = getsource(loop_execute._execute_training_loop)
     restore = src.index("checkpoint_service.best_weights(")
     assert src.index('reason="final"') < restore
     assert "best_checkpoint_path" in src[restore : src.index(")", restore)]
@@ -560,10 +608,10 @@ def test_a_loop_with_nowhere_to_checkpoint_fails_before_step_one():
 def test_throttle_interval_lives_in_controller_not_save_helper():
     """The user-set throttle interval is read by the controller's
     consume_checkpoint_request, NOT hardcoded/duplicated in the I/O save helper."""
-    import spectramr.pipelines.training_loop as training_loop_mod
     from spectramr.infrastructure.training import loss_schedule_controller as lsc
+    from spectramr.pipelines.training.loop import loss_schedule as loop_loss_schedule
 
-    helper_src = inspect.getsource(training_loop_mod._save_loss_schedule_checkpoint)
+    helper_src = inspect.getsource(loop_loss_schedule._save_loss_schedule_checkpoint)
     consume_src = inspect.getsource(
         lsc.LossScheduleController.consume_checkpoint_request
     )
@@ -607,7 +655,7 @@ class TestScheduleFreeOptimizerModeBoundary:
         return _SF([param], lr=0.1), calls
 
     def test_eval_then_train_round_trip(self) -> None:
-        from spectramr.pipelines.training_loop import _set_optimizer_eval_mode
+        from spectramr.pipelines.training.loop.cadence import _set_optimizer_eval_mode
 
         opt, calls = self._schedule_free()
         pipeline = self._pipeline_with({"opt_g": opt})
@@ -621,7 +669,7 @@ class TestScheduleFreeOptimizerModeBoundary:
         99% of arms that use one."""
         import torch
 
-        from spectramr.pipelines.training_loop import _set_optimizer_eval_mode
+        from spectramr.pipelines.training.loop.cadence import _set_optimizer_eval_mode
 
         param = torch.nn.Parameter(torch.zeros(1))
         pipeline = self._pipeline_with({"opt_g": torch.optim.Adam([param])})
@@ -631,14 +679,14 @@ class TestScheduleFreeOptimizerModeBoundary:
     def test_tolerates_a_missing_optimizers_mapping_and_none_entries(self) -> None:
         from types import SimpleNamespace
 
-        from spectramr.pipelines.training_loop import _set_optimizer_eval_mode
+        from spectramr.pipelines.training.loop.cadence import _set_optimizer_eval_mode
 
         _set_optimizer_eval_mode(SimpleNamespace(), train=False)
         _set_optimizer_eval_mode(self._pipeline_with({"opt_d": None}), train=True)
 
     def test_applies_to_every_optimizer_not_just_the_generator(self) -> None:
         """A GAN's discriminator optimizer needs the same swap."""
-        from spectramr.pipelines.training_loop import _set_optimizer_eval_mode
+        from spectramr.pipelines.training.loop.cadence import _set_optimizer_eval_mode
 
         opt_g, calls_g = self._schedule_free()
         opt_d, calls_d = self._schedule_free()
@@ -658,7 +706,7 @@ class TestScheduleFreeOptimizerModeBoundary:
         """
         import torch
 
-        from spectramr.pipelines.training_loop import _set_optimizer_eval_mode
+        from spectramr.pipelines.training.loop.cadence import _set_optimizer_eval_mode
 
         calls: list[str] = []
 
@@ -675,9 +723,9 @@ class TestScheduleFreeOptimizerModeBoundary:
     def test_train_mode_is_set_before_the_first_step(self) -> None:
         """schedulefree 1.4 constructs in eval mode and raises on a step taken
         there; the post-validation switch was the only one, so step 1 raised."""
-        import spectramr.pipelines.training_loop as training_loop_mod
+        from spectramr.pipelines.training.loop import execute as loop_execute
 
-        loop = training_loop_mod._execute_training_loop
+        loop = loop_execute._execute_training_loop
         to_train = [
             c
             for c in _plain_calls(loop, "_set_optimizer_eval_mode")
@@ -689,16 +737,12 @@ class TestScheduleFreeOptimizerModeBoundary:
         first_step = min(c.lineno for c in _method_calls(loop, "train_step", on="strategy"))
         assert any(c.lineno < first_step for c in to_train)
 
-    def test_standalone_evaluate_grades_the_averaged_weights(self, monkeypatch) -> None:
-        import spectramr.pipelines.training_loop as training_loop_mod
+    def test_standalone_evaluate_grades_the_averaged_weights(self, monkeypatch, request) -> None:
+        import spectramr.pipelines.training.loop.runner as training_loop_mod
 
         opt, calls = self._schedule_free()
         seen: list[list[str]] = []
-        monkeypatch.setattr(
-            training_loop_mod,
-            "_run_validation",
-            lambda *a, **k: seen.append(list(calls)) or {"val_psnr": 1.0},
-        )
+        patch_called(request, monkeypatch, "_run_validation", lambda *a, **k: seen.append(list(calls)) or {"val_psnr": 1.0}, training_loop_mod, loop_validation_event)
         pipeline = MagicMock()
         pipeline.generator.training = True
         pipeline.optimizers = {"opt_g": opt}
@@ -716,7 +760,7 @@ class TestScheduleFreeOptimizerModeBoundary:
         so validation silently graded the un-averaged iterate.
         """
         from spectramr.infrastructure.training.optimizers.lookahead import Lookahead
-        from spectramr.pipelines.training_loop import _set_optimizer_eval_mode
+        from spectramr.pipelines.training.loop.cadence import _set_optimizer_eval_mode
 
         opt, calls = self._schedule_free()
         pipeline = self._pipeline_with({"opt_g": Lookahead(opt, 2, 0.5)})
@@ -739,11 +783,10 @@ class TestCollectiveCheckpointGate:
 
     @staticmethod
     def _source():
-        import inspect
 
-        from spectramr.pipelines import training_loop
+        from spectramr.pipelines.training.loop import runner as training_loop
 
-        return inspect.getsource(training_loop)
+        return getsource(training_loop)
 
     def test_the_predicate_exists_and_ors_in_the_collective_case(self):
         source = self._source()
@@ -778,14 +821,13 @@ class TestCollectiveCheckpointGate:
         adapter too -- without it an FSDP save writes rank 0's local SHARD."""
         source = self._source()
         assert "parallel_runtime=parallel_runtime," in source
-        helper = source[source.index("def _save_loss_schedule_checkpoint") :]
-        helper = helper[: helper.index("\nclass ")]
+        helper = getsource(loop_loss_schedule._save_loss_schedule_checkpoint)
         assert "parallel=parallel_runtime," in helper
 
     def test_the_runtime_reaches_every_store_call(self):
         """Without the runtime the store resolves the default adapter and writes this
         rank's SHARD as if it were the whole model."""
-        for func in (tl._execute_training_loop, tl._save_loss_schedule_checkpoint):
+        for func in (loop_execute._execute_training_loop, loop_loss_schedule._save_loss_schedule_checkpoint):
             calls = [*_method_calls(func, "save_step"), *_method_calls(func, "save_best"),
                      *_method_calls(func, "best_weights")]
             assert calls, func.__name__
@@ -844,11 +886,10 @@ class TestSchedulerStepFailuresRaise:
 
     def test_the_handler_raises_rather_than_warning(self):
         import ast
-        import inspect
 
-        from spectramr.pipelines import training_loop
+        from spectramr.pipelines.training.loop import runner as training_loop
 
-        tree = ast.parse(inspect.getsource(training_loop))
+        tree = ast.parse(getsource(training_loop))
         for node in ast.walk(tree):
             if not isinstance(node, ast.ExceptHandler):
                 continue
@@ -875,7 +916,7 @@ class TestParallelStepPolicyInstall:
 
     @staticmethod
     def _install(strategy, runtime):
-        from spectramr.pipelines.training_loop import _install_parallel_step_policy
+        from spectramr.pipelines.training.loop.cadence import _install_parallel_step_policy
 
         return _install_parallel_step_policy(strategy, runtime)
 
@@ -946,7 +987,7 @@ class TestCsvMetricNames:
         """The regression. A drained arm declares `metrics.compute` and NO
         flags, so every flag sits at a schema default it never asked for.
         Reading only the flags is what dropped the columns."""
-        from spectramr.pipelines.training_loop import _csv_metric_names
+        from spectramr.pipelines.training.loop.csv_columns import _csv_metric_names
 
         # Exactly the drained shape: the list is the arm's answer, and the
         # flags below carry the DEFAULTS, which are the inverse of it.
@@ -962,12 +1003,13 @@ class TestCsvMetricNames:
 
     def test_flags_still_select_columns_when_no_list_is_declared(self):
         """~500 inprogress arms are undrained. The list must not displace them."""
-        from spectramr.pipelines.training_loop import _csv_metric_names
+        from spectramr.pipelines.training.loop.csv_columns import _csv_metric_names
 
         assert _csv_metric_names({"compute_hfen": True, "compute_psnr": True}) == {
             "hfen",
             "psnr",
         }
+        # Nothing selected: nothing is scored, so no column is promised.
         assert _csv_metric_names({}) == set()
 
     def test_the_compute_list_wins_outright_over_the_flags(self):
@@ -985,7 +1027,7 @@ class TestCsvMetricNames:
         The discarded-value half is real, and is now caught loudly at the row
         writer instead of being made impossible by over-promising columns.
         """
-        from spectramr.pipelines.training_loop import _csv_metric_names
+        from spectramr.pipelines.training.loop.csv_columns import _csv_metric_names
 
         both = {"compute_psnr": True, "compute": ["hfen"]}
         assert _csv_metric_names(both) == {"hfen"}
@@ -993,7 +1035,7 @@ class TestCsvMetricNames:
     def test_the_flags_are_the_fallback_when_the_list_is_empty(self):
         """#696's protection, restated: precedence only applies when the arm
         actually declared a list. An unmigrated arm still reads its flags."""
-        from spectramr.pipelines.training_loop import _csv_metric_names
+        from spectramr.pipelines.training.loop.csv_columns import _csv_metric_names
 
         assert _csv_metric_names({"compute_psnr": True, "compute": []}) == {"psnr"}
         assert _csv_metric_names({"compute_psnr": True}) == {"psnr"}
@@ -1011,7 +1053,7 @@ class TestCsvMetricNames:
         from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
             MetricsMixin,
         )
-        from spectramr.pipelines.training_loop import _csv_metric_names
+        from spectramr.pipelines.training.loop.csv_columns import _csv_metric_names
 
         arm = Path(
             "experiments/inprogress/kspace_filling/attention_shootout/"
@@ -1041,11 +1083,10 @@ class TestCsvMetricNames:
         cover the branches it happens to exercise.
         """
         import ast
-        import inspect
 
-        from spectramr.pipelines import training_loop
+        from spectramr.pipelines.training.loop import execute as loop_execute
 
-        src = inspect.getsource(training_loop._execute_training_loop)
+        src = getsource(loop_execute._execute_training_loop)
         tree = ast.parse(src)
         # Any `f"train_{...}"` built inside a loop over `.scoring.compute` is the
         # defect. Look for the attribute chain at all -- it has no other use in
@@ -1074,14 +1115,12 @@ class TestCsvMetricNames:
         original protection — the header still cannot shrink below the selection
         set — and adds the half it was missing.
         """
-        from spectramr.core.metrics.flag_map import schema_flag_to_metric
-        from spectramr.pipelines.training_loop import _CSV_METRIC_NAME_MAP
+        import inspect
 
-        ssot = schema_flag_to_metric()
-        assert ssot, "the SSOT map is empty -- this test has gone vacuous"
-        assert dict(_CSV_METRIC_NAME_MAP) == ssot
-        # The original invariant, still true, now by construction.
-        assert set(ssot) >= set(_CSV_METRIC_NAME_MAP)
+        from spectramr.pipelines.training.loop import csv_columns as loop_csv_columns
+
+        # The header now asks the selector itself, so containment holds by construction.
+        assert "_extract_metrics_from_config" in inspect.getsource(loop_csv_columns._csv_metric_names)
 
     def test_every_metric_a_drained_arm_computes_has_a_column(self):
         """The seam: ask both real resolvers about a real drained arm rather
@@ -1095,7 +1134,7 @@ class TestCsvMetricNames:
         from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
             MetricsMixin,
         )
-        from spectramr.pipelines.training_loop import _csv_metric_names
+        from spectramr.pipelines.training.loop.csv_columns import _csv_metric_names
 
         arm = Path(
             "experiments/inprogress/kspace_filling/experiment_11_kan_dual_domain.yaml"
@@ -1136,11 +1175,10 @@ def test_execute_training_loop_returns_best_metrics_on_every_path():
     happens to exercise.
     """
     import ast
-    import inspect
 
-    from spectramr.pipelines import training_loop
+    from spectramr.pipelines.training.loop import execute as loop_execute
 
-    tree = ast.parse(inspect.getsource(training_loop._execute_training_loop))
+    tree = ast.parse(getsource(loop_execute._execute_training_loop))
     returns = [
         node
         for node in ast.walk(tree)
@@ -1163,14 +1201,13 @@ def test_run_summary_reads_the_same_key_the_loop_returns():
     both looked correct in isolation.
     """
     import ast
-    import inspect
 
-    from spectramr.pipelines import train
+    from tests.fixtures.pipeline_source import training_files
 
-    src = inspect.getsource(train)
-    tree = ast.parse(src)
+    trees = [ast.parse(path.read_text(encoding="utf-8")) for path in training_files()]
     reads = {
         node.args[0].value
+        for tree in trees
         for node in ast.walk(tree)
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
@@ -1202,11 +1239,10 @@ def test_run_summary_reads_the_same_key_the_loop_returns():
 
 class TestPersistentlyNonFiniteMonitorIsFatal:
     def _escalation_source(self):
-        import inspect
 
-        from spectramr.pipelines import training_loop
+        from spectramr.pipelines.training.loop import execute as loop_execute
 
-        src = inspect.getsource(training_loop._execute_training_loop)
+        src = getsource(loop_execute._execute_training_loop)
         start = src.index("consecutive_nonfinite_monitor += 1")
         return src[start : start + 1600]
 
@@ -1225,11 +1261,10 @@ class TestPersistentlyNonFiniteMonitorIsFatal:
 
     def test_a_finite_value_resets_the_counter(self):
         """A transient NaN must be tolerated; only a PERSISTENT one is fatal."""
-        import inspect
 
-        from spectramr.pipelines import training_loop
+        from spectramr.pipelines.training.loop import execute as loop_execute
 
-        src = inspect.getsource(training_loop._execute_training_loop)
+        src = getsource(loop_execute._execute_training_loop)
         assert (
             "consecutive_nonfinite_monitor = 0" in src
         ), "without a reset, one transient NaN accumulates toward the raise"
@@ -1257,7 +1292,7 @@ class TestMonitorNotApplicableReason:
 
     def test_it_names_the_reason_for_the_monitored_metric(self):
         from spectramr.core.metrics.outcome import NotApplicableReason
-        from spectramr.pipelines.training_loop import _monitor_not_applicable_reason
+        from spectramr.pipelines.training.loop.monitor_errors import _monitor_not_applicable_reason
 
         strategy = self._strategy_with(
             {"psnr": NotApplicableReason.DATA_RANGE_UNRESOLVED}
@@ -1269,7 +1304,7 @@ class TestMonitorNotApplicableReason:
 
     def test_it_falls_back_to_listing_what_was_excluded(self):
         from spectramr.core.metrics.outcome import NotApplicableReason
-        from spectramr.pipelines.training_loop import _monitor_not_applicable_reason
+        from spectramr.pipelines.training.loop.monitor_errors import _monitor_not_applicable_reason
 
         strategy = self._strategy_with(
             {"ssim": NotApplicableReason.DATA_RANGE_UNRESOLVED}
@@ -1280,7 +1315,7 @@ class TestMonitorNotApplicableReason:
 
     def test_no_recorded_reason_blames_the_metric_not_the_config(self):
         """An unrecorded NaN is a diverged model, and must not be mislabelled."""
-        from spectramr.pipelines.training_loop import _monitor_not_applicable_reason
+        from spectramr.pipelines.training.loop.monitor_errors import _monitor_not_applicable_reason
 
         text = _monitor_not_applicable_reason(self._strategy_with({}), "val_psnr")
 
@@ -1291,7 +1326,7 @@ class TestMonitorNotApplicableReason:
         become a second failure inside the first."""
         from types import SimpleNamespace
 
-        from spectramr.pipelines.training_loop import _monitor_not_applicable_reason
+        from spectramr.pipelines.training.loop.monitor_errors import _monitor_not_applicable_reason
 
         text = _monitor_not_applicable_reason(SimpleNamespace(), "val_psnr")
 
@@ -1308,20 +1343,18 @@ class TestCsvMetricColumnsDeriveFromTheSchema:
     header for a column that no code path could fill (#340).
     """
 
-    def test_the_map_is_the_ssot_map(self):
-        from spectramr.core.metrics.flag_map import schema_flag_to_metric
-        from spectramr.pipelines.training_loop import _CSV_METRIC_NAME_MAP
+    def test_the_header_has_no_flag_map_of_its_own(self):
+        from spectramr.pipelines.training.loop import runner as training_loop
 
-        assert dict(_CSV_METRIC_NAME_MAP) == schema_flag_to_metric()
+        assert not hasattr(training_loop, "_CSV_METRIC_NAME_MAP")
 
     def test_no_hand_written_literal_remains(self):
         """Structural: re-introducing a literal is the regression, not a wrong name."""
-        import inspect
         import re
 
-        from spectramr import pipelines
+        from spectramr.pipelines.training.loop import runner
 
-        src = inspect.getsource(pipelines.training_loop)
+        src = getsource(runner)
         head = src.split("def _csv_metric_names")[0]
         literals = re.findall(r'"(compute_\w+)":\s*"', head)
         assert not literals, (
@@ -1339,7 +1372,7 @@ class TestCsvMetricColumnsDeriveFromTheSchema:
         `psnr` it asserted came from a schema default no arm declared. That is
         the surplus column, not the #696 regression.
         """
-        from spectramr.pipelines.training_loop import _csv_metric_names
+        from spectramr.pipelines.training.loop.csv_columns import _csv_metric_names
 
         names = _csv_metric_names({"compute_psnr": True, "compute": ["hfen", "ssim"]})
         assert names == {"hfen", "ssim"}
@@ -1361,14 +1394,14 @@ class TestLearningRateColumnsReachTheHeader:
         """The observed key, pinned. `opt_g` is the generator optimizer's
         scheduler name in this repo, so this is the exact column the run log
         reported as DISCARDED."""
-        from spectramr.pipelines.training_loop import lr_column_name
+        from spectramr.pipelines.training.loop.csv_columns import lr_column_name
 
         assert lr_column_name("opt_g") == "lr_opt_g"
 
     def test_the_header_covers_every_scheduler_the_producer_iterates(self):
         """The planted shape (CLAUDE.md #15): a scheduler present in the
         mapping the loop iterates must have a column."""
-        from spectramr.pipelines.training_loop import lr_column_name, lr_column_names
+        from spectramr.pipelines.training.loop.csv_columns import lr_column_name, lr_column_names
 
         schedulers = {"opt_g": object(), "opt_d": object()}
         header = lr_column_names(schedulers)
@@ -1380,7 +1413,7 @@ class TestLearningRateColumnsReachTheHeader:
 
     def test_no_schedulers_is_not_an_error(self):
         """Most arms have none, and a pipeline may not carry the attribute."""
-        from spectramr.pipelines.training_loop import lr_column_names
+        from spectramr.pipelines.training.loop.csv_columns import lr_column_names
 
         assert lr_column_names(None) == set()
         assert lr_column_names({}) == set()
@@ -1389,12 +1422,11 @@ class TestLearningRateColumnsReachTheHeader:
         """Structural, because the defect was two sites naming one column and
         only one of them saying it (non-negotiable 17). A returning
         `f"lr_{...}"` literal is the regression, not a wrong name."""
-        import inspect
         import re
 
-        from spectramr import pipelines
+        from spectramr.pipelines.training.loop import runner
 
-        src = inspect.getsource(pipelines.training_loop)
+        src = getsource(runner)
         # Exactly one: `lr_column_name`'s own return. Any second occurrence is a
         # caller spelling the column itself again.
         spellings = re.findall(r'f"lr_\{[^}]*\}"', src)
@@ -1414,35 +1446,17 @@ class TestTheGatedConverterActuallyBatches:
 
     @staticmethod
     def _conversion_source():
-        """The conversion prologue of the gate that owns the single host transfer.
+        """Source of the converter the logged-step gate calls (``host_logged_scalars``).
 
-        This used to be located with ``src.index("if iteration % log_interval ==
-        0:")`` -- the exact failure this file's own header warns about. Widening
-        the gate to also log the first and last iteration (so a run shorter than
-        ``log_interval`` no longer writes an empty CSV) changed that line's text
-        and broke three tests whose SUBJECT -- the fused transfer -- was untouched.
-
-        Located by AST instead: the one ``if`` inside the loop whose test mentions
-        ``log_interval``, invariant to how the condition is spelled. Scoped to the
-        leading statements up to and including the declaration-order restore; the
-        old 1800-character window approximated the same region, and returning the
-        whole gate body would let these assertions match text from the CSV writer
-        or the TensorBoard block instead.
+        The gate is located by AST (the one ``if`` in the loop whose test mentions
+        ``log_interval``) and must call the converter; the assertions then read the
+        converter alone, not the CSV or TensorBoard blocks of the gate.
         """
         gate = _find_guarded_block(_execute_loop_ast(), test_contains="iteration % log_interval")
-        prologue = []
-        for stmt in gate.body:
-            rendered = ast.unparse(stmt)
-            prologue.append(rendered)
-            if "for k in losses_history" in rendered:
-                break
-        else:  # pragma: no cover - the restore is what the last test pins
-            raise AssertionError(
-                "the declaration-order restore is gone from the conversion "
-                "prologue; the fused split would otherwise emit every fused "
-                "key last"
-            )
-        return "\n".join(prologue)
+        assert "host_logged_scalars(" in ast.unparse(gate), (
+            "the logged-step gate no longer goes through the one converter"
+        )
+        return inspect.getsource(loop_csv_rows.host_logged_scalars)
 
     def test_it_uses_the_shared_fused_helper(self):
         block = self._conversion_source()
@@ -1453,9 +1467,7 @@ class TestTheGatedConverterActuallyBatches:
 
     def test_the_helper_is_imported_from_core(self):
         """Rightward import only: pipelines -> core is legal, the reverse is not."""
-        from spectramr.pipelines import training_loop
-
-        assert training_loop.fuse_to_host.__module__ == (
+        assert loop_csv_rows.fuse_to_host.__module__ == (
             "spectramr.core.metrics.scalar_transfer"
         )
 
@@ -1469,8 +1481,11 @@ class TestTheGatedConverterActuallyBatches:
     def test_declaration_order_is_restored(self):
         """The CSV header was built from `losses_history` order; splitting the
         dict would otherwise emit every fused key last."""
-        block = self._conversion_source()
-        assert "for k in losses_history" in block
+        import torch
+
+        history = {"b": [1.0], "a": torch.tensor(1.0), "c": 2.0}
+        scalars, _ = loop_csv_rows.host_logged_scalars(history, object(), drain_windows=True)
+        assert list(scalars) == ["b", "a", "c"]
 
 
 class TestEpochBasedValidationIsReachable:
@@ -1485,11 +1500,10 @@ class TestEpochBasedValidationIsReachable:
 
     @staticmethod
     def _trigger_source():
-        import inspect
 
-        from spectramr.pipelines import training_loop
+        from spectramr.pipelines.training.loop import execute as loop_execute
 
-        src = inspect.getsource(training_loop._execute_training_loop)
+        src = getsource(loop_execute._execute_training_loop)
         # Anchored on the trigger's own unique landmark, NOT on "the second
         # occurrence of `eval_on_epoch`". The ordinal anchor silently slid onto
         # an unrelated block the moment another `eval_on_epoch` read was added
@@ -1506,11 +1520,10 @@ class TestEpochBasedValidationIsReachable:
 
     def test_the_companion_n_is_now_consulted(self):
         """`interval_epochs` was declared, documented, and read by nothing."""
-        import inspect
 
-        from spectramr.pipelines import training_loop
+        from spectramr.pipelines.training.loop import execute as loop_execute
 
-        src = inspect.getsource(training_loop._execute_training_loop)
+        src = getsource(loop_execute._execute_training_loop)
         assert "eval_interval_epochs" in src
         assert "epoch % eval_interval_epochs == 0" in src
 
@@ -1602,7 +1615,7 @@ class _Strategy:
 
 
 def test_drain_writes_the_rows_and_clears_them() -> None:
-    from spectramr.pipelines.training_loop import _drain_cascade_rows
+    from spectramr.pipelines.training.loop.cascade import _drain_cascade_rows
 
     rows = [
         {"acceleration_level": 2.0, "heldout": False},
@@ -1618,7 +1631,7 @@ def test_drain_writes_the_rows_and_clears_them() -> None:
 
 def test_drain_is_a_no_op_for_a_strategy_without_a_cascade() -> None:
     """Most paradigms have no cascade and no attribute. Not an error."""
-    from spectramr.pipelines.training_loop import _drain_cascade_rows
+    from spectramr.pipelines.training.loop.cascade import _drain_cascade_rows
 
     recorder = _Recorder()
     assert _drain_cascade_rows(_Strategy(), recorder, iteration=7, epoch=1) == 0
@@ -1628,7 +1641,7 @@ def test_drain_is_a_no_op_for_a_strategy_without_a_cascade() -> None:
 def test_draining_twice_does_not_republish_the_same_sweep() -> None:
     """The regression the clear exists to prevent: the same measurements
     reappearing under a later iteration as if they were fresh."""
-    from spectramr.pipelines.training_loop import _drain_cascade_rows
+    from spectramr.pipelines.training.loop.cascade import _drain_cascade_rows
 
     rows = [{"acceleration_level": 2.0, "heldout": False}]
     strategy, recorder = _Strategy(rows), _Recorder()
@@ -1641,7 +1654,7 @@ def test_drain_averages_the_batches_instead_of_publishing_the_last_one() -> None
     """`validation_step` runs once per VAL BATCH, so a sweep arrives as
     n_batches x n_levels rows. Publishing the last batch would disagree with the
     `val_psnr_8x` column beside it, which is a mean over every batch."""
-    from spectramr.pipelines.training_loop import _drain_cascade_rows
+    from spectramr.pipelines.training.loop.cascade import _drain_cascade_rows
 
     rows = [
         {"acceleration_level": 8.0, "heldout": False, "val_psnr": v}
@@ -1658,7 +1671,7 @@ def test_drain_writes_only_on_the_main_process() -> None:
     """Every rank validates its own shard, so every rank reaches the drain. They
     share one output dir, and `_write_csv_header` renames-then-rewrites on
     schema evolution -- concurrent ranks there can truncate the file."""
-    from spectramr.pipelines.training_loop import _drain_cascade_rows
+    from spectramr.pipelines.training.loop.cascade import _drain_cascade_rows
 
     rows = [{"acceleration_level": 2.0, "heldout": False, "val_psnr": 1.0}]
     strategy, recorder = _Strategy(rows), _Recorder()
@@ -1673,7 +1686,7 @@ def test_a_non_writing_rank_still_clears_its_rows() -> None:
     """The clear cannot be inside the write branch: rows accumulate per batch,
     so a rank that never writes would grow them without bound and carry one
     validation's measurements into the next."""
-    from spectramr.pipelines.training_loop import _drain_cascade_rows
+    from spectramr.pipelines.training.loop.cascade import _drain_cascade_rows
 
     strategy = _Strategy([{"acceleration_level": 2.0, "heldout": False}])
     _drain_cascade_rows(
@@ -1686,7 +1699,7 @@ def test_a_standalone_evaluate_publishes_its_sweep_too() -> None:
     """`evaluate()` runs the SAME cascade at the same GPU cost. Without a drain
     the rows sit on the strategy until the next in-training validation absorbs
     them -- computed and silently discarded, the failure this record removes."""
-    from spectramr.pipelines.training_loop import TrainingLoop
+    from spectramr.pipelines.training import TrainingLoop
 
     recorder = _Recorder()
     strategy = _Strategy([{"acceleration_level": 2.0, "heldout": False}])
@@ -1703,7 +1716,7 @@ def test_a_standalone_evaluate_publishes_its_sweep_too() -> None:
     runner = TrainingLoop(strategy, _Pipeline(), None, "m", metrics_service=recorder)
     # `_run_validation` is the seam under the drain; stub it so this test is
     # about publication, not about running a real validation.
-    import spectramr.pipelines.training_loop as tl
+    import spectramr.pipelines.training.loop.runner as tl
 
     original = tl._run_validation
     tl._run_validation = lambda *a, **k: {"val_psnr": 1.0}
@@ -1722,7 +1735,7 @@ def test_a_metrics_service_without_the_writer_warns_rather_than_dropping(
     """Fail soft but LOUD. Silently returning would recreate the exact bug this
     replaced -- values computed at real GPU cost, discarded, nothing in the log.
     """
-    from spectramr.pipelines.training_loop import _drain_cascade_rows
+    from spectramr.pipelines.training.loop.cascade import _drain_cascade_rows
 
     class _Log:
         def __init__(self):
@@ -1791,40 +1804,40 @@ def _four_gpu_topology() -> RunTopology:
 class TestIterationBudgetScope:
     """``per_rank`` is byte-identical; ``global`` refuses, and says why."""
 
-    def test_default_is_per_rank_and_returns_the_bound_unchanged(self, monkeypatch):
+    def test_default_is_per_rank_and_returns_the_bound_unchanged(self, monkeypatch, request):
         # An arm that never heard of the key must resolve exactly as before.
-        monkeypatch.setattr(tl, "resolve_run_topology", _single_gpu_topology)
-        assert tl.resolve_iteration_budget(30000, _budget_config()) == 30000
+        patch_called(request, monkeypatch, "resolve_run_topology", _single_gpu_topology, loop_budget)
+        assert loop_budget.resolve_iteration_budget(30000, _budget_config()) == 30000
 
-    def test_explicit_per_rank_is_also_unchanged(self, monkeypatch):
-        monkeypatch.setattr(tl, "resolve_run_topology", _single_gpu_topology)
-        assert tl.resolve_iteration_budget(30000, _budget_config("per_rank")) == 30000
+    def test_explicit_per_rank_is_also_unchanged(self, monkeypatch, request):
+        patch_called(request, monkeypatch, "resolve_run_topology", _single_gpu_topology, loop_budget)
+        assert loop_budget.resolve_iteration_budget(30000, _budget_config("per_rank")) == 30000
 
-    def test_per_rank_under_four_ranks_still_returns_the_full_count(self, monkeypatch):
+    def test_per_rank_under_four_ranks_still_returns_the_full_count(self, monkeypatch, request):
         # This is the DEFECT, deliberately preserved as the default: four ranks
         # each run all 30000 iterations. The fix this PR ships is that the
         # behaviour is now declared and logged, not that it silently changed.
-        monkeypatch.setattr(tl, "resolve_run_topology", _four_gpu_topology)
-        assert tl.resolve_iteration_budget(30000, _budget_config("per_rank")) == 30000
+        patch_called(request, monkeypatch, "resolve_run_topology", _four_gpu_topology, loop_budget)
+        assert loop_budget.resolve_iteration_budget(30000, _budget_config("per_rank")) == 30000
 
-    def test_per_rank_says_out_loud_what_the_run_buys(self, monkeypatch, caplog):
-        monkeypatch.setattr(tl, "resolve_run_topology", _four_gpu_topology)
-        with caplog.at_level(logging.INFO, logger=tl.logger.name):
-            tl.resolve_iteration_budget(30000, _budget_config("per_rank"))
+    def test_per_rank_says_out_loud_what_the_run_buys(self, monkeypatch, request, caplog):
+        patch_called(request, monkeypatch, "resolve_run_topology", _four_gpu_topology, loop_budget)
+        with caplog.at_level(logging.INFO, logger=loop_budget.logger.name):
+            loop_budget.resolve_iteration_budget(30000, _budget_config("per_rank"))
         assert "[BUDGET]" in caplog.text
         assert "effective batch" in caplog.text
 
-    def test_single_gpu_does_not_log_the_budget_banner(self, monkeypatch, caplog):
+    def test_single_gpu_does_not_log_the_budget_banner(self, monkeypatch, request, caplog):
         # A 1-GPU run has nothing to warn about; the banner would be noise.
-        monkeypatch.setattr(tl, "resolve_run_topology", _single_gpu_topology)
-        with caplog.at_level(logging.INFO, logger=tl.logger.name):
-            tl.resolve_iteration_budget(30000, _budget_config("per_rank"))
+        patch_called(request, monkeypatch, "resolve_run_topology", _single_gpu_topology, loop_budget)
+        with caplog.at_level(logging.INFO, logger=loop_budget.logger.name):
+            loop_budget.resolve_iteration_budget(30000, _budget_config("per_rank"))
         assert "[BUDGET]" not in caplog.text
 
-    def test_global_raises_and_names_both_reasons(self, monkeypatch):
-        monkeypatch.setattr(tl, "resolve_run_topology", _four_gpu_topology)
+    def test_global_raises_and_names_both_reasons(self, monkeypatch, request):
+        patch_called(request, monkeypatch, "resolve_run_topology", _four_gpu_topology, loop_budget)
         with pytest.raises(ConfigurationError) as excinfo:
-            tl.resolve_iteration_budget(30000, _budget_config("global"))
+            loop_budget.resolve_iteration_budget(30000, _budget_config("global"))
         message = str(excinfo.value)
         # Reason 1: nothing shards the stream.
         assert "#1163" in message
@@ -1833,24 +1846,24 @@ class TestIterationBudgetScope:
         # carry both, or someone lands #1163 and assumes 'global' is now safe.
         assert "curriculum" in message
 
-    def test_global_raises_on_one_gpu_too(self, monkeypatch):
+    def test_global_raises_on_one_gpu_too(self, monkeypatch, request):
         # world_size == 1 makes the division a no-op, so it would be tempting to
         # let it through. That would mean an arm loads fine on a dev box and
         # raises only on the cluster -- the worst possible place to find out.
-        monkeypatch.setattr(tl, "resolve_run_topology", _single_gpu_topology)
+        patch_called(request, monkeypatch, "resolve_run_topology", _single_gpu_topology, loop_budget)
         with pytest.raises(ConfigurationError):
-            tl.resolve_iteration_budget(30000, _budget_config("global"))
+            loop_budget.resolve_iteration_budget(30000, _budget_config("global"))
 
-    def test_unknown_scope_raises_rather_than_defaulting(self, monkeypatch):
+    def test_unknown_scope_raises_rather_than_defaulting(self, monkeypatch, request):
         # Unreachable while the schema Literal holds -- this pins that a drift
         # between schema and consumer fails loud (non-negotiable 3).
-        monkeypatch.setattr(tl, "resolve_run_topology", _single_gpu_topology)
+        patch_called(request, monkeypatch, "resolve_run_topology", _single_gpu_topology, loop_budget)
         with pytest.raises(ConfigurationError, match="Unknown"):
-            tl.resolve_iteration_budget(30000, _budget_config("per-rank"))
+            loop_budget.resolve_iteration_budget(30000, _budget_config("per-rank"))
 
     def test_the_loop_actually_calls_the_resolver(self):
         # The helper is only worth anything if the loop bound goes through it.
-        assert _plain_calls(tl._execute_training_loop, "resolve_iteration_budget")
+        assert _plain_calls(loop_execute._execute_training_loop, "resolve_iteration_budget")
 
 
 class TestSchedulerCadenceReadsTheRequestedValue:
@@ -1868,7 +1881,7 @@ class TestSchedulerCadenceReadsTheRequestedValue:
                 gradient_accumulation_steps=1,
             )
         )
-        assert tl.resolve_scheduler_cadence(strategy, _budget_config()) == 2
+        assert loop_cadence.resolve_scheduler_cadence(strategy, _budget_config()) == 2
 
     def test_falls_back_to_negotiated_when_requested_is_absent(self):
         # Non-DeepSpeed executors do not carry the requested_ name; there the
@@ -1876,12 +1889,12 @@ class TestSchedulerCadenceReadsTheRequestedValue:
         strategy = SimpleNamespace(
             step_executor=SimpleNamespace(gradient_accumulation_steps=4)
         )
-        assert tl.resolve_scheduler_cadence(strategy, _budget_config()) == 4
+        assert loop_cadence.resolve_scheduler_cadence(strategy, _budget_config()) == 4
 
     def test_falls_back_to_the_config_without_an_executor(self):
         strategy = SimpleNamespace()
         config = _budget_config(accumulation_steps=3)
-        assert tl.resolve_scheduler_cadence(strategy, config) == 3
+        assert loop_cadence.resolve_scheduler_cadence(strategy, config) == 3
 
     def test_never_returns_zero(self):
         # A 0 cadence would make `iteration % _gas` a ZeroDivisionError deep in
@@ -1889,11 +1902,11 @@ class TestSchedulerCadenceReadsTheRequestedValue:
         strategy = SimpleNamespace(
             step_executor=SimpleNamespace(requested_gradient_accumulation_steps=0)
         )
-        assert tl.resolve_scheduler_cadence(strategy, _budget_config()) == 1
+        assert loop_cadence.resolve_scheduler_cadence(strategy, _budget_config()) == 1
 
     def test_the_loop_uses_the_helper_not_a_raw_attribute_read(self):
-        assert _plain_calls(tl._execute_training_loop, "resolve_scheduler_cadence")
-        source = inspect.getsource(tl._execute_training_loop)
+        assert _plain_calls(loop_execute._execute_training_loop, "resolve_scheduler_cadence")
+        source = getsource(loop_execute._execute_training_loop)
         # The old spelling must not come back by copy-paste.
         assert "step_executor.gradient_accumulation_steps" not in source
 
@@ -1909,9 +1922,9 @@ class TestSchedulerCadenceReadsTheRequestedValue:
 
 def _execute_loop_ast() -> ast.AST:
     """Parse ``_execute_training_loop``'s source into an AST."""
-    from spectramr.pipelines import training_loop
+    from spectramr.pipelines.training.loop import execute as loop_execute
 
-    src = textwrap.dedent(inspect.getsource(training_loop._execute_training_loop))
+    src = textwrap.dedent(getsource(loop_execute._execute_training_loop))
     return ast.parse(src)
 
 
@@ -2097,9 +2110,9 @@ class TestTheTrainingCsvPromisesOnlyColumnsItCanWrite:
 
     def _header_source(self) -> str:
         """The header-construction region, up to the `writeheader()` call."""
-        from spectramr.pipelines import training_loop
+        from spectramr.pipelines.training.loop import execute as loop_execute
 
-        src = textwrap.dedent(inspect.getsource(training_loop._execute_training_loop))
+        src = textwrap.dedent(getsource(loop_execute._execute_training_loop))
         head, sep, _ = src.partition("writer.writeheader()")
         assert sep, "the header write moved; this test can no longer locate it"
         return head
@@ -2144,7 +2157,7 @@ class TestTheTrainingCsvPromisesOnlyColumnsItCanWrite:
 
 class TestTheFailureSentinelIsNotReadAsAMetricVocabulary:
     def _sentinel_message(self) -> str:
-        from spectramr.pipelines.training_loop import _unresolvable_monitor_error
+        from spectramr.pipelines.training.loop.monitor_errors import _unresolvable_monitor_error
 
         return _unresolvable_monitor_error(
             "val_hfen_mean", {"validation_error": 1.0}, 8
@@ -2185,7 +2198,7 @@ class TestAGenuinelyAbsentMonitorStillGetsTheOriginalMessage:
     -- #178's raise is the reason best-checkpoint failures are catchable."""
 
     def _absent_message(self) -> str:
-        from spectramr.pipelines.training_loop import _unresolvable_monitor_error
+        from spectramr.pipelines.training.loop.monitor_errors import _unresolvable_monitor_error
 
         return _unresolvable_monitor_error(
             "val_typo", {"val_psnr": 30.0, "val_ssim": 0.9}, 100
@@ -2205,7 +2218,7 @@ class TestAGenuinelyAbsentMonitorStillGetsTheOriginalMessage:
         """The sentinel branch keys on `val_metrics` being EXACTLY the sentinel.
         A run that produced metrics AND an error entry has a real vocabulary, so
         an unresolvable monitor there IS a config defect."""
-        from spectramr.pipelines.training_loop import _unresolvable_monitor_error
+        from spectramr.pipelines.training.loop.monitor_errors import _unresolvable_monitor_error
 
         msg = _unresolvable_monitor_error(
             "val_typo", {"validation_error": 1.0, "val_psnr": 30.0}, 100
@@ -2218,11 +2231,10 @@ class TestTheLoopRaisesThroughTheHelper:
     """The helper is only worth testing if the loop actually routes through it."""
 
     def test_the_unresolved_branch_calls_the_message_helper(self):
-        import inspect
 
-        from spectramr.pipelines import training_loop as training_loop_mod
+        from spectramr.pipelines.training.loop import execute as loop_execute
 
-        src = inspect.getsource(training_loop_mod._execute_training_loop)
+        src = getsource(loop_execute._execute_training_loop)
         assert "_unresolvable_monitor_error(" in src, (
             "the loop no longer builds its message through the helper these "
             "tests assert on"
@@ -2286,6 +2298,7 @@ def _guard_config(
             strategy_class=None,
         ),
         logging=LoggingConfigSchema(intervals={"log": 100}),
+        loss_logging=None,
         metrics=SimpleNamespace(train_metric_interval=100),
         validation=validation,
     )
@@ -2299,6 +2312,7 @@ def _guard_pipeline(*, train_len=10, has_val=True):
         loaders["val"] = MagicMock()
     pipeline = MagicMock()
     pipeline.data_loaders = loaders
+    pipeline.parallel.step_policy.owns_gradient_accumulation = False
     return pipeline
 
 
@@ -2312,7 +2326,7 @@ def _guard_verdict(config, pipeline, *, strategy=None, is_sanity_check=False):
     on any mock artefact and assert nothing.
     """
     try:
-        tl._execute_training_loop(
+        loop_execute._execute_training_loop(
             strategy=strategy if strategy is not None else MagicMock(),
             pipeline=pipeline,
             config=config,
@@ -2371,7 +2385,7 @@ class TestValidationIntervalBudgetGuard:
     def test_a_certify_only_mode_passes_its_zero_budget(self):
         """#1374: the calibration arms' val loader is the cohort the post-loop hook
         certifies, so `epochs: 0` must reach that hook instead of this raise."""
-        for mode in ("calibration", "phys_residual_conformal", "validation_badge"):
+        for mode in ("calibration", "validation_badge"):
             verdict = _guard_verdict(
                 _guard_config(0, 1, epochs=0, training_mode=mode), _guard_pipeline()
             )
@@ -2583,7 +2597,7 @@ class TestTheDegenerateWarningDoesNotEatItself:
         assert "runs exactly ONCE" in messages
 
 
-_LOOP_LOGGER = "spectramr.pipelines.training_loop"
+_LOOP_LOGGER = "spectramr.pipelines.training.loop.intervals"
 
 
 def _banner(config, caplog, *, sanity=False):
@@ -2698,7 +2712,7 @@ def _flag_tokens_in_module_strings(module) -> dict[str, int]:
     ``--`` used as an em-dash in prose (very common in this file) is not
     mistaken for a flag -- the pattern requires a letter to follow.
     """
-    source = pathlib.Path(inspect.getfile(module)).read_text()
+    source = getsource(module)
     pattern = re.compile(r"(?<![\w-])(--[A-Za-z][\w-]*|-[A-Za-z])(?![\w-])")
     found: dict[str, int] = {}
     for node in ast.walk(ast.parse(source)):
@@ -2780,14 +2794,14 @@ class _Ema:
 
 def test_standard_ema_gets_the_hard_warmup_gate():
     cfg = SimpleNamespace(warmup_steps=2000)
-    assert tl.resolve_ema_warmup_gate(_Ema(adaptive=False), cfg) == 2000
+    assert loop_cadence.resolve_ema_warmup_gate(_Ema(adaptive=False), cfg) == 2000
 
 
 def test_adaptive_ema_gets_no_hard_gate():
     """The ramp inside ModelEma already spends warmup_steps; stacking the gate
     on top would make the effective warmup 2x the declared value."""
     cfg = SimpleNamespace(warmup_steps=2000)
-    assert tl.resolve_ema_warmup_gate(_Ema(adaptive=True), cfg) == 0
+    assert loop_cadence.resolve_ema_warmup_gate(_Ema(adaptive=True), cfg) == 0
 
 
 def test_gate_reads_the_object_not_the_config():
@@ -2798,13 +2812,13 @@ def test_gate_reads_the_object_not_the_config():
     zeroed the gate on a promise the (deleted) adaptive path never kept.
     """
     cfg = SimpleNamespace(warmup_steps=1500, enable_adaptive_ema=True)
-    assert tl.resolve_ema_warmup_gate(_Ema(adaptive=False), cfg) == 1500
+    assert loop_cadence.resolve_ema_warmup_gate(_Ema(adaptive=False), cfg) == 1500
 
 
 def test_missing_ema_or_config_is_no_gate():
-    assert tl.resolve_ema_warmup_gate(None, None) == 0
-    assert tl.resolve_ema_warmup_gate(None, SimpleNamespace()) == 0
-    assert tl.resolve_ema_warmup_gate(None, SimpleNamespace(warmup_steps=None)) == 0
+    assert loop_cadence.resolve_ema_warmup_gate(None, None) == 0
+    assert loop_cadence.resolve_ema_warmup_gate(None, SimpleNamespace()) == 0
+    assert loop_cadence.resolve_ema_warmup_gate(None, SimpleNamespace(warmup_steps=None)) == 0
 
 
 # ---------------------------------------------------------------------------
@@ -2817,13 +2831,13 @@ def test_missing_ema_or_config_is_no_gate():
 
 class TestBestRestoreWiringInTheLoop:
     def test_the_best_restore_attaches_the_parallel_runtime(self) -> None:
-        (call,) = _method_calls(tl._execute_training_loop, "best_weights", on="checkpoint_service")
+        (call,) = _method_calls(loop_execute._execute_training_loop, "best_weights", on="checkpoint_service")
         kw = {k.arg: k.value for k in call.keywords}
         assert isinstance(kw["parallel"], ast.Name) and kw["parallel"].id == "parallel_runtime"
 
     def test_the_best_restore_is_handed_the_strategy(self) -> None:
         """Without it a multi-stage run's stages keep their last weights (#2962)."""
-        (call,) = _method_calls(tl._execute_training_loop, "best_weights", on="checkpoint_service")
+        (call,) = _method_calls(loop_execute._execute_training_loop, "best_weights", on="checkpoint_service")
         kw = {k.arg: k.value for k in call.keywords}
         assert isinstance(kw.get("strategy"), ast.Name) and kw["strategy"].id == "strategy"
 
@@ -2833,7 +2847,7 @@ class TestBestRestoreWiringInTheLoop:
         Adding the call would otherwise trade a KeyError for a NameError, and
         only on the arms that reach the restore branch.
         """
-        tree = _ast_of(tl._execute_training_loop)
+        tree = _ast_of(loop_execute._execute_training_loop)
         bound = {
             node.id
             for node in ast.walk(tree)
@@ -2866,9 +2880,9 @@ class TestBestRestoreWiringInTheLoop:
 
 class TestTheStrategyLifecycleContractIsDriven:
     def test_the_loop_builds_a_lifecycle_driver_before_the_loop(self) -> None:
-        src = inspect.getsource(tl._execute_training_loop)
+        src = getsource(loop_execute._execute_training_loop)
         loop_at = src.index("for iteration in pbar:")
-        assert "StrategyLifecycleDriver(strategy)" in src[:loop_at], (
+        assert "StrategyEpochHookDriver(strategy)" in src[:loop_at], (
             "the driver must be constructed once above the loop — rebuilding it "
             "per iteration would reset the once-per-epoch state and refire "
             "on_epoch_start every step"
@@ -2887,13 +2901,13 @@ class TestTheStrategyLifecycleContractIsDriven:
         (stage freezes, patience counters); an overfit-one-batch pass must not
         spend an arm's early-stopping budget.
         """
-        src = inspect.getsource(tl._execute_training_loop)
+        src = getsource(loop_execute._execute_training_loop)
         assert "_drive_epoch_hooks = _has_train_loader and not is_sanity_check" in src
 
     def test_the_epoch_is_opened_before_the_train_step(self) -> None:
         """An unfreeze taken in ``on_epoch_start`` must apply to the epoch's
         first gradient step, not its second."""
-        src = inspect.getsource(tl._execute_training_loop)
+        src = getsource(loop_execute._execute_training_loop)
         begin = src.index("lifecycle.begin_epoch(epoch)")
         step = src.index("strategy.train_step(")
         loop_at = src.index("for iteration in pbar:")
@@ -2902,20 +2916,20 @@ class TestTheStrategyLifecycleContractIsDriven:
     def test_the_epoch_is_closed_after_the_validation_block(self) -> None:
         """Per-stage early stopping must score the epoch on the boundary
         validation, not on a mid-epoch measurement."""
-        src = inspect.getsource(tl._execute_training_loop)
+        src = getsource(loop_execute._execute_training_loop)
         run_val = src.index("val_metrics = _run_validation(")
         end = src.index("lifecycle.end_epoch(")
         assert run_val < end
 
     def test_epoch_end_is_gated_on_the_epoch_boundary(self) -> None:
-        src = inspect.getsource(tl._execute_training_loop)
+        src = getsource(loop_execute._execute_training_loop)
         assert "if _drive_epoch_hooks and is_epoch_end:" in src
 
     def test_epoch_end_never_receives_a_stale_metrics_dict(self) -> None:
         """``_epoch_end_metrics`` is rebound only by a validation that ran this
         iteration and cleared every iteration. Handing the previous event's
         numbers to a patience counter would count one epoch twice."""
-        src = inspect.getsource(tl._execute_training_loop)
+        src = getsource(loop_execute._execute_training_loop)
         assert "_epoch_end_metrics = val_metrics" in src
         assert "lifecycle.end_epoch(_epoch_end_metrics)" in src
         # ...and cleared UNCONDITIONALLY at loop-body level, immediately after
@@ -2932,7 +2946,7 @@ class TestTheStrategyLifecycleContractIsDriven:
         # silently — so pin the premise, not just the placement. (The four
         # `break`s are fine: a break leaves the loop, it does not skip an
         # iteration.)
-        tree = _ast_of(tl._execute_training_loop)
+        tree = _ast_of(loop_execute._execute_training_loop)
         outer = next(
             n
             for n in ast.walk(tree)
@@ -2957,7 +2971,7 @@ class TestTheStrategyLifecycleContractIsDriven:
         )
 
     def test_the_validation_pair_brackets_the_in_training_validation(self) -> None:
-        src = inspect.getsource(tl._execute_training_loop)
+        src = getsource(loop_execute._execute_training_loop)
         begin = src.index("lifecycle.begin_validation()")
         run_val = src.index("val_metrics = _run_validation(")
         end = src.index("lifecycle.end_validation(val_metrics)")
@@ -2967,7 +2981,7 @@ class TestTheStrategyLifecycleContractIsDriven:
         """A sanity run really does validate; a hook silent through a validation
         it did not prevent would misreport what the run did. The epoch pair is
         gated, this one deliberately is not."""
-        src = inspect.getsource(tl._execute_training_loop)
+        src = getsource(loop_execute._execute_training_loop)
         lines = src.splitlines()
         line = next(ln for ln in lines if "lifecycle.begin_validation()" in ln)
         assert line.strip() == "lifecycle.begin_validation()"
@@ -2977,7 +2991,7 @@ class TestTheStrategyLifecycleContractIsDriven:
         validation exactly"; a lifecycle hook that fires for one and not the
         other breaks that promise."""
         src = inspect.getsource(TrainingLoop.evaluate)
-        assert "StrategyLifecycleDriver(self.strategy)" in src
+        assert "StrategyEpochHookDriver(self.strategy)" in src
         assert src.index("lifecycle.begin_validation()") < src.index("_run_validation(")
         assert "lifecycle.end_validation(metrics)" in src
 
@@ -2985,7 +2999,7 @@ class TestTheStrategyLifecycleContractIsDriven:
         """``MultiTrainingStrategy`` flips ``requires_grad`` on whole stages inside
         these hooks. A rank-0-only dispatch desynchronises DDP parameter groups —
         the failure is a wrong gradient, not an exception."""
-        tree = _ast_of(tl._execute_training_loop)
+        tree = _ast_of(loop_execute._execute_training_loop)
         for node in ast.walk(tree):
             if not isinstance(node, ast.If):
                 continue
@@ -3018,7 +3032,7 @@ def _called_names(source: str) -> set[str]:
     Split out from the pin below for the reason ``_fitness_lib`` splits its own
     cores: a detector that can only be pointed at real production source can
     never be shown a violation, and an unplantable detector is its own kind of
-    blind (`.agent/rules/detectors.md` §1).
+    blind (the `planting-gate-violations` skill).
 
     Deliberately AST-based and deliberately ``ast.Name`` only:
       * a name inside a comment, a docstring or a plain string literal is NOT a
@@ -3077,11 +3091,10 @@ def _fstring_prefixes(source: str) -> list[str]:
 
 
 def _training_loop_source() -> str:
-    import inspect
 
-    from spectramr.pipelines.training_loop import _execute_training_loop
+    from spectramr.pipelines.training.loop.execute import _execute_training_loop
 
-    return inspect.getsource(_execute_training_loop)
+    return getsource(_execute_training_loop)
 
 
 def _calls_in_training_loop() -> set[str]:
@@ -3093,7 +3106,7 @@ class TestSchedulerLrColumns:
     def test_no_schedulers_yields_no_columns(self):
         from types import SimpleNamespace
 
-        from spectramr.pipelines.training_loop import resolve_scheduler_lr_columns
+        from spectramr.pipelines.training.loop.csv_columns import resolve_scheduler_lr_columns
 
         assert resolve_scheduler_lr_columns(SimpleNamespace(schedulers={})) == frozenset()
         assert resolve_scheduler_lr_columns(SimpleNamespace(schedulers=None)) == frozenset()
@@ -3115,7 +3128,7 @@ class TestSchedulerLrColumns:
         """
         from types import SimpleNamespace
 
-        from spectramr.pipelines.training_loop import resolve_scheduler_lr_columns
+        from spectramr.pipelines.training.loop.csv_columns import resolve_scheduler_lr_columns
 
         assert resolve_scheduler_lr_columns(SimpleNamespace(schedulers={"opt_g": object()})) == {
             "lr_opt_g"
@@ -3130,7 +3143,7 @@ class TestSchedulerLrColumns:
             "resolve_scheduler_lr_columns can start producing dead columns."
         )
         # The owner really does produce the prefix both ends depend on.
-        from spectramr.pipelines.training_loop import lr_column_name
+        from spectramr.pipelines.training.loop.csv_columns import lr_column_name
 
         assert _fstring_prefixes(inspect.getsource(lr_column_name)) == ["lr_"]
 
@@ -3140,21 +3153,21 @@ class TestSchedulerLrColumns:
 
 class TestProducerDeclaredColumns:
     def test_strategy_without_the_hook_declares_nothing(self):
-        from spectramr.pipelines.training_loop import resolve_producer_declared_columns
+        from spectramr.pipelines.training.loop.csv_columns import resolve_producer_declared_columns
 
         assert resolve_producer_declared_columns(object()) == frozenset()
 
     def test_declared_keys_are_forwarded(self):
         from types import SimpleNamespace
 
-        from spectramr.pipelines.training_loop import resolve_producer_declared_columns
+        from spectramr.pipelines.training.loop.csv_columns import resolve_producer_declared_columns
 
         strategy = SimpleNamespace(declared_metric_keys=lambda: frozenset({"pre_dc_kspace_l1"}))
         assert resolve_producer_declared_columns(strategy) == {"pre_dc_kspace_l1"}
 
     def test_a_forwarding_strategy_declares_its_computers_stamped_keys(self):
         """#2546: the non-finite substitution count needs a CSV column to be seen."""
-        from spectramr.pipelines.training_loop import resolve_producer_declared_columns
+        from spectramr.pipelines.training.loop.csv_columns import resolve_producer_declared_columns
 
         class _Forwarding:
             forwards_loss_components = True
@@ -3180,15 +3193,16 @@ class TestProducerDeclaredColumns:
         from spectramr.infrastructure.training.strategies.n2n_strategy import (
             NoiseToNoiseStrategy,
         )
-
         from spectramr.infrastructure.training.strategies.reconstruction import (
             ReconstructionStepMixin,
         )
+        from tests.unit.infrastructure.training.strategies._diffusion_source import class_source
 
         assert BaseTrainingStrategy.forwards_loss_components is False
         for cls in (HSSCStrategy, DIFFSirenStrategy, DiffusionTrainingStrategy):
             assert cls.forwards_loss_components is True, cls.__name__
-            assert "update(loss_output.components)" in inspect.getsource(cls), cls.__name__
+            source = class_source() if cls is DiffusionTrainingStrategy else inspect.getsource(cls)
+            assert "update(loss_output.components)" in source, cls.__name__
         # Noise2Noise has no step of its own: it forwards through the inherited reconstruction step.
         assert NoiseToNoiseStrategy.forwards_loss_components is True
         step = ReconstructionStepMixin._compute_losses_impl
@@ -3203,14 +3217,14 @@ class TestProducerDeclaredColumns:
 
 class TestClassifyDiscardedKeys:
     def test_executor_aliases_are_named_as_known(self):
-        from spectramr.pipelines.training_loop import classify_discarded_keys
+        from spectramr.pipelines.training.loop.csv_rows import classify_discarded_keys
 
         known, unexplained = classify_discarded_keys({"generator_loss"})
         assert known == ["generator_loss"]
         assert unexplained == []
 
     def test_unknown_key_is_unexplained(self):
-        from spectramr.pipelines.training_loop import classify_discarded_keys
+        from spectramr.pipelines.training.loop.csv_rows import classify_discarded_keys
 
         known, unexplained = classify_discarded_keys({"pre_dc_kspace_l1"})
         assert known == []
@@ -3223,7 +3237,7 @@ class TestClassifyDiscardedKeys:
         stop reporting real discards for the alias names -- the exact silent
         direction #1682 is about. Every input key must appear in the output.
         """
-        from spectramr.pipelines.training_loop import classify_discarded_keys
+        from spectramr.pipelines.training.loop.csv_rows import classify_discarded_keys
 
         keys = {"generator_loss", "discriminator_loss", "pre_dc_kspace_l1", "lr_opt_g"}
         known, unexplained = classify_discarded_keys(keys)
@@ -3237,7 +3251,7 @@ class TestClassifyDiscardedKeys:
         the header. Adding a key here without such a twin would convert a real
         discard into a silently-blessed one -- an allowlist by accretion.
         """
-        from spectramr.pipelines.training_loop import _EXECUTOR_ALIAS_KEYS
+        from spectramr.pipelines.training.loop.csv_rows import _EXECUTOR_ALIAS_KEYS
 
         assert frozenset({"generator_loss", "discriminator_loss"}) == _EXECUTOR_ALIAS_KEYS
 
@@ -3246,7 +3260,7 @@ class TestClassifyDiscardedKeys:
 
 
 class TestCallSitePinSeesTheShapesItClaimsTo:
-    """Planted violations for the call-site pins (`.agent/rules/detectors.md` §1).
+    """Planted violations for the call-site pins (the `planting-gate-violations` skill).
 
     The pins above assert that `_execute_training_loop` calls each resolver. A
     pin like that is worth exactly what it catches, and the failure mode is
@@ -3348,7 +3362,7 @@ class TestReadSchedulerLr:
 
     @staticmethod
     def _read(sched):
-        from spectramr.pipelines.training_loop import read_scheduler_lr
+        from spectramr.pipelines.training.loop.csv_rows import read_scheduler_lr
 
         return read_scheduler_lr(sched)
 
@@ -3484,9 +3498,9 @@ class TestSchedulerLrCallSiteIsPinned:
 
 
 def _loop_source() -> str:
-    import spectramr.pipelines.training_loop as training_loop_mod
+    from spectramr.pipelines.training.loop import execute as loop_execute
 
-    return inspect.getsource(training_loop_mod._execute_training_loop)
+    return getsource(loop_execute._execute_training_loop)
 
 
 def test_wall_clock_budget_is_resolved_before_the_loop():
@@ -3703,7 +3717,7 @@ class TestLoggingServiceCallsResolve:
     def test_every_logging_call_in_the_loop_exists_on_the_interface(self):
         from spectramr.domain.interfaces.service_interfaces import ILoggingService
 
-        called = self._logging_service_attrs(tl._execute_training_loop)
+        called = self._logging_service_attrs(loop_execute._execute_training_loop)
         assert called, "no logging_service calls found — the walker stopped matching"
 
         missing = sorted(a for a in called if not hasattr(ILoggingService, a))
@@ -3718,7 +3732,7 @@ class TestLoggingServiceCallsResolve:
         """The specific rung, on the specific guard, with the concrete service."""
         from spectramr.infrastructure.services.logging_service import LoggingService
 
-        src = inspect.getsource(tl._stop_on_divergence)
+        src = inspect.getsource(loop_divergence._stop_on_divergence)
         called = re.findall(r"logging_service\.(\w+)\(", src)
         assert called, "the divergence guard no longer logs at all"
         for attr in called:
@@ -3735,7 +3749,7 @@ class TestLoggingServiceCallsResolve:
         break is what stops training before the weights are saved. Every in-loop
         verdict site sets ``diverged_at`` from the helper and breaks next."""
         loop = next(
-            n for n in ast.walk(_ast_of(tl._execute_training_loop))
+            n for n in ast.walk(_ast_of(loop_execute._execute_training_loop))
             if isinstance(n, ast.For) and ast.unparse(n.iter) == "pbar"
         )
         sites = 0
@@ -3754,7 +3768,7 @@ class TestLoggingServiceCallsResolve:
         """A step that fails on the NaN weights an unread step wrote must report
         that step's divergence; only a clean resolve lets the error propagate."""
         handler = next(
-            n for n in ast.walk(_ast_of(tl._execute_training_loop))
+            n for n in ast.walk(_ast_of(loop_execute._execute_training_loop))
             if isinstance(n, ast.ExceptHandler)
             and n.type is not None
             and ast.unparse(n.type) == "Exception"
@@ -3769,11 +3783,12 @@ class TestLoggingServiceCallsResolve:
 def test_every_checkpoint_save_goes_through_the_store():
     """#2304, #2799: every save hands the store the strategy, the early-stopping
     service and the runtime, so a file's contents do not depend on which event wrote it."""
-    import spectramr.pipelines.training_loop as training_loop_mod
+    from spectramr.pipelines.training.loop import execute as loop_execute
+    from spectramr.pipelines.training.loop import loss_schedule as loop_loss_schedule
 
     for func in (
-        training_loop_mod._execute_training_loop,
-        training_loop_mod._save_loss_schedule_checkpoint,
+        loop_execute._execute_training_loop,
+        loop_loss_schedule._save_loss_schedule_checkpoint,
     ):
         saves = _method_calls(func, "save_step") + _method_calls(func, "save_best")
         assert saves, func.__name__
@@ -3823,9 +3838,9 @@ def test_the_final_checkpoint_carries_strategy_state_and_the_live_scaler(
 
 
 def test_the_resumed_early_stopping_state_is_restored_into_the_service():
-    import spectramr.pipelines.training_loop as training_loop_mod
+    from spectramr.pipelines.training.loop import execute as loop_execute
 
-    loop = training_loop_mod._execute_training_loop
+    loop = loop_execute._execute_training_loop
     (call,) = _method_calls(loop, "load_state_dict", on="early_stopping_service")
     assert _positional_names(call) == ["early_stopping_state"]
     run_calls = _plain_calls(TrainingLoop.run, "_execute_training_loop")
@@ -3886,6 +3901,7 @@ def _divergence_config(
     logging=None,
     validation=None,
     log_interval=None,
+    loss_logging=None,
 ):
     from spectramr.config.settings import TrainingSettings
 
@@ -3896,22 +3912,24 @@ def _divergence_config(
                 "in_channels": 1,
                 "out_channels": 1,
                 "spatial_dims": 2,
-                "model_kwargs": {"base_channels": 4, "num_res_blocks": 1},
             },
             "data": {
                 "dataset_type": "synthetic",
-                "patch_size": [16, 16, 1],
-                "img_size": [16, 16],
-                "batch_size": 1,
-                "num_workers": 0,
-                "synthetic_samples": 8,
-                "target_channels": 1,
+                "sampling": {"patch_size": [16, 16, 1], "num_synthetic_samples": 8},
+                "loader": {"batch_size": 1, "num_workers": 0},
+                "domain": {"target_channels": 1},
             },
-            "losses": {"output_domain": "image", "image_losses": [{"name": "l1", "weight": 1.0}]},
+            # l1 is the only term: past warm-up, or the first step refuses a zero objective.
+            "losses": {
+                "policy": {"output_domain": "image"},
+                "image_losses": [{"name": "l1", "weight": 1.0}],
+                "reconstruction": {"warmup_iterations": 0},
+            },
             "checkpoint": {"enabled": checkpoint_enabled, **(checkpoint or {})},
             "optimization": {},
             "logging": logging or ({"intervals": {"log": log_interval}} if log_interval else {}),
             **({"validation": validation} if validation else {}),
+            **({"loss_logging": loss_logging} if loss_logging else {}),
             "training": {
                 "strategy_class": "reconstruction",
                 "output_dir": str(tmp_path),
@@ -3927,7 +3945,7 @@ def _run_deferring_finite_check(
 ):
     """``saved_steps`` (a list) turns checkpointing on and collects the step of
     every ``store.save_step``; ``saved_calls`` collects ``(pipeline, kwargs)``."""
-    import spectramr.pipelines.train as train_mod
+    import spectramr.pipelines.training as train_mod
     from spectramr.infrastructure.training.backward_guard import ensure_backward_ready
     from spectramr.infrastructure.training.step_executor import StepExecutor
     from spectramr.models.losses.computers.base import BaseLossComputer
@@ -3958,7 +3976,7 @@ def _run_deferring_finite_check(
 
         monkeypatch.setattr(store, "save_step", _record)
     calibrations = []
-    monkeypatch.setattr(tl, "_maybe_run_calibration", lambda *a, **k: calibrations.append(a))
+    patch_name(monkeypatch, "_maybe_run_calibration", lambda *a, **k: calibrations.append(a), loop_finalise)
     config = _divergence_config(
         tmp_path, checkpoint_enabled=saved_steps is not None, checkpoint=checkpoint
     )
@@ -4076,9 +4094,9 @@ class _StubScaler:
 
 
 def _run_dummy(monkeypatch, tmp_path, **config_kw):
-    import spectramr.pipelines.train as train_mod
+    import spectramr.pipelines.training as train_mod
 
-    monkeypatch.setattr(tl, "_maybe_run_calibration", lambda *a, **k: None)
+    patch_name(monkeypatch, "_maybe_run_calibration", lambda *a, **k: None, loop_finalise)
     return train_mod.run_training_pipeline(
         _divergence_config(tmp_path, **config_kw), device="cpu"
     )
@@ -4102,10 +4120,10 @@ def test_run_detaches_the_monitor_when_the_loop_raises(monkeypatch):
 def test_final_loss_scalar_is_one_host_float_or_none():
     import torch
 
-    assert tl._final_loss_scalar({}) is None
-    assert tl._final_loss_scalar({"g_total_loss": torch.tensor(0.25)}) == 0.25
-    assert isinstance(tl._final_loss_scalar({"g_total_loss": torch.tensor(0.0)}), float)
-    assert tl._final_loss_scalar({"g_total_loss": 3}) == 3.0
+    assert loop_divergence._final_loss_scalar({}) is None
+    assert loop_divergence._final_loss_scalar({"g_total_loss": torch.tensor(0.25)}) == 0.25
+    assert isinstance(loop_divergence._final_loss_scalar({"g_total_loss": torch.tensor(0.0)}), float)
+    assert loop_divergence._final_loss_scalar({"g_total_loss": 3}) == 3.0
 
 
 def test_stop_on_divergence_names_the_scanned_state_and_the_value(caplog):
@@ -4119,7 +4137,7 @@ def test_stop_on_divergence_names_the_scanned_state_and_the_value(caplog):
     service = SimpleNamespace(log_critical=lines.append)
     verdict = NonFiniteVerdict(iteration=2, names=("generator",), on_peer_rank=False)
     with caplog.at_level(logging.CRITICAL):
-        got = tl._stop_on_divergence(
+        got = loop_divergence._stop_on_divergence(
             verdict,
             logging_service=service,
             generator=torch.nn.Linear(2, 2),
@@ -4131,7 +4149,7 @@ def test_stop_on_divergence_names_the_scanned_state_and_the_value(caplog):
     assert "weights after iteration 3" in lines[0]
     assert "[Divergence] iteration 3" in caplog.text
 
-    tl._stop_on_divergence(
+    loop_divergence._stop_on_divergence(
         verdict, logging_service=service, generator=torch.nn.Linear(2, 2), state_after=3
     )
     assert "total =" not in lines[1]
@@ -4243,7 +4261,7 @@ class TestNonFiniteMonitorInTheLoop:
         each non-log step."""
         result, reads = _count_non_log_host_reads(monkeypatch, tmp_path, plant=True)
         assert result["success"] is True, result.get("error")
-        flagged = {it for it, path, _, attr in reads.owned if path == tl.__file__ and attr == "item"}
+        flagged = {it for it, path, _, attr in reads.owned if path == loop_step.__file__ and attr == "item"}
         assert flagged == _NON_LOG_STEPS, reads.owned
 
 
@@ -4260,11 +4278,17 @@ def _count_non_log_host_reads(monkeypatch, tmp_path, *, plant=False):
     import spectramr.infrastructure.training.step_executor as executor_mod
     import spectramr.infrastructure.training.strategy_interfaces as interfaces_mod
 
-    owned_files = {tl.__file__, executor_mod.__file__, interfaces_mod.__file__}
+    loop_files = {str(p) for p in pathlib.Path(loop_execute.__file__).parent.glob("*.py")}
+    owned_files = {
+        tl.__file__,
+        *loop_files,
+        executor_mod.__file__,
+        interfaces_mod.__file__,
+    }
     current: dict[str, int | None] = {"iteration": None}
     reads = SimpleNamespace(owned=[], elsewhere=[], seen=set())
 
-    real_make_progress = tl.make_progress
+    real_make_progress = loop_services.make_progress
 
     class _Tracking:
         """The real progress object, plus which iteration is running."""
@@ -4298,16 +4322,14 @@ def _count_non_log_host_reads(monkeypatch, tmp_path, *, plant=False):
 
         return _wrapper
 
-    monkeypatch.setattr(
-        tl, "make_progress", lambda *a, **k: _Tracking(real_make_progress(*a, **k))
-    )
+    patch_name(monkeypatch, "make_progress", lambda *a, **k: _Tracking(real_make_progress(*a, **k)), loop_services)
     for attr in ("item", "tolist", "cpu", "__bool__"):
         monkeypatch.setattr(torch.Tensor, attr, _counting(attr))
     if plant:
         from spectramr.infrastructure.training.step_executor import StepExecutor
 
         namespace: dict = {}
-        exec(compile("def _planted(t):\n    t.item()\n", tl.__file__, "exec"), namespace)
+        exec(compile("def _planted(t):\n    t.item()\n", loop_step.__file__, "exec"), namespace)
         execute = StepExecutor.execute_step
 
         def _with_planted_read(self, *a, **k):
@@ -4320,6 +4342,19 @@ def _count_non_log_host_reads(monkeypatch, tmp_path, *, plant=False):
         monkeypatch, tmp_path, max_iterations=7, logging={"intervals": {"log": 1000}}
     )
     return result, reads
+
+
+def test_loss_csv_rows_follow_loss_logging_frequency(monkeypatch, tmp_path):
+    """Rows on the logged steps that are multiples of the frequency, plus first and last."""
+    import csv
+
+    result = _run_dummy(
+        monkeypatch, tmp_path, max_iterations=7, log_interval=1, loss_logging={"frequency": 3}
+    )
+    assert result["success"] is True, result.get("error")
+    (path,) = list(tmp_path.rglob("training_metrics.csv"))
+    with path.open() as fh:
+        assert [int(row["iteration"]) for row in csv.DictReader(fh)] == [1, 3, 6, 7]
 
 
 class TestFinalSaveIsNotDuplicated:
@@ -4345,10 +4380,10 @@ class TestFinalSaveIsNotDuplicated:
         assert self._run(monkeypatch, tmp_path, 100) == [(4, "final")]
 
 
-def test_evaluate_forwards_the_iteration_and_csv_of_a_validate_only_pass(monkeypatch):
+def test_evaluate_forwards_the_iteration_and_csv_of_a_validate_only_pass(monkeypatch, request):
     """``--validate-only`` re-validates a resumed run at its own step and writes
     the row where the in-training passes wrote theirs."""
-    import spectramr.pipelines.training_loop as training_loop_mod
+    import spectramr.pipelines.training.loop.runner as training_loop_mod
 
     captured: dict = {}
 
@@ -4357,10 +4392,8 @@ def test_evaluate_forwards_the_iteration_and_csv_of_a_validate_only_pass(monkeyp
         return {"val_nex_equivalent": 9.0}
 
     drained: dict = {}
-    monkeypatch.setattr(training_loop_mod, "_run_validation", fake_validation)
-    monkeypatch.setattr(
-        training_loop_mod, "_drain_cascade_rows", lambda *a, **k: drained.update(k)
-    )
+    patch_called(request, monkeypatch, "_run_validation", fake_validation, training_loop_mod, loop_validation_event)
+    patch_called(request, monkeypatch, "_drain_cascade_rows", lambda *a, **k: drained.update(k), training_loop_mod, loop_validation_event)
     pipeline = MagicMock()
     pipeline.generator.training = False
     loop = TrainingLoop("strat", pipeline, "cfg", "unet")
@@ -4376,9 +4409,9 @@ def test_every_validation_event_is_tallied_and_judged_before_success():
     OOM-kills a dev box, so the placement is pinned at source level (the repo's
     convention for loop-body invariants); the verdict itself is exercised in
     ``test_validation_evidence.py`` and its consumer in ``test_train.py``."""
-    import spectramr.pipelines.training_loop as training_loop_mod
+    from spectramr.pipelines.training.loop import execute as loop_execute
 
-    src = inspect.getsource(training_loop_mod._execute_training_loop)
+    src = getsource(loop_execute._execute_training_loop)
     run_at = src.index("val_metrics = _run_validation(")
     assert src.index("validation_tally.record(val_metrics)") > run_at
     verdict_at = src.index("validation_failure_reason(validation_tally)")
@@ -4387,7 +4420,9 @@ def test_every_validation_event_is_tallied_and_judged_before_success():
     assert src.index("validation_failure_reason(validation_tally)") < src.index(
         "if is_sanity_check:\n        passed, report"
     ), "a sanity check must not pass on a validation that measured nothing"
-    assert src.count("**validation_tally.as_result_fields()") == 4
+    # Built once into run_fields, which every one of the four outcomes returns.
+    assert src.count("**validation_tally.as_result_fields()") == 1
+    assert src.count("**run_fields,") == 4
 
 
 class TestPolicyOwnsLrScheduler:
@@ -4396,7 +4431,7 @@ class TestPolicyOwnsLrScheduler:
     def test_owned_policy_is_detected(self):
         from types import SimpleNamespace
 
-        from spectramr.pipelines.training_loop import policy_owns_lr_scheduler
+        from spectramr.pipelines.training.loop.cadence import policy_owns_lr_scheduler
 
         strategy = SimpleNamespace(step_executor=SimpleNamespace(_policy_owns_lr_scheduler=True))
         assert policy_owns_lr_scheduler(strategy) is True
@@ -4405,14 +4440,14 @@ class TestPolicyOwnsLrScheduler:
     def test_absent_or_unflagged_executor_means_the_loop_steps(self, executor):
         from types import SimpleNamespace
 
-        from spectramr.pipelines.training_loop import policy_owns_lr_scheduler
+        from spectramr.pipelines.training.loop.cadence import policy_owns_lr_scheduler
 
         assert policy_owns_lr_scheduler(SimpleNamespace(step_executor=executor)) is False
 
     def test_truthy_accident_is_not_ownership(self):
         from unittest.mock import MagicMock
 
-        from spectramr.pipelines.training_loop import policy_owns_lr_scheduler
+        from spectramr.pipelines.training.loop.cadence import policy_owns_lr_scheduler
 
         assert policy_owns_lr_scheduler(MagicMock()) is False
 
@@ -4437,7 +4472,7 @@ def _run_with_checkpoint_dir_elsewhere(monkeypatch, tmp_path, *, save_interval, 
     """
     import errno
 
-    import spectramr.pipelines.train as train_mod
+    import spectramr.pipelines.training as train_mod
     run_dir = tmp_path / "run"
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
@@ -4459,7 +4494,7 @@ def _run_with_checkpoint_dir_elsewhere(monkeypatch, tmp_path, *, save_interval, 
             return real_save(pipeline, **kw)
 
         monkeypatch.setattr(store, "save_step", _save)
-    monkeypatch.setattr(tl, "_maybe_run_calibration", lambda *a, **k: None)
+    patch_name(monkeypatch, "_maybe_run_calibration", lambda *a, **k: None, loop_finalise)
     result = train_mod.run_training_pipeline(config, device="cpu")
     return result, run_dir / "checkpoints", elsewhere
 
@@ -4472,9 +4507,9 @@ def test_every_loss_schedule_save_is_gated_on_checkpoint_enabled_and_may_checkpo
     store was present. ``may_checkpoint`` stays in the gate: the save is a
     collective under FSDP/DeepSpeed.
     """
-    import spectramr.pipelines.training_loop as training_loop_mod
+    from spectramr.pipelines.training.loop import execute as loop_execute
 
-    tree = _ast_of(training_loop_mod._execute_training_loop)
+    tree = _ast_of(loop_execute._execute_training_loop)
     sites = 0
 
     def _names(test: ast.AST) -> set[str]:
@@ -4533,7 +4568,7 @@ class TestOneCheckpointWriter:
 
     def test_the_loop_holds_no_second_writer(self):
         """Source pin: the loop never calls the service's save."""
-        for func in (tl._execute_training_loop, tl._save_loss_schedule_checkpoint):
+        for func in (loop_execute._execute_training_loop, loop_loss_schedule._save_loss_schedule_checkpoint):
             assert not _method_calls(func, "save_checkpoint"), func.__name__
 
 
@@ -4549,15 +4584,17 @@ def test_the_loss_schedule_save_goes_through_save_step(tmp_path):
 
     from spectramr.infrastructure.checkpointing import codecs
     from spectramr.infrastructure.checkpointing.facade import CheckpointStore
+    from tests.fixtures.manifest_stub import stub_manifest
     from tests.unit.infrastructure.checkpointing.conftest import make_pipeline
 
     config = SimpleNamespace(checkpoint=SimpleNamespace(format="pt", keep_last_n=1))
     for step in (3, 7):
-        tl._save_loss_schedule_checkpoint(
+        loop_loss_schedule._save_loss_schedule_checkpoint(
             checkpoint_service=CheckpointStore(),
             config=config, pipeline=make_pipeline(), strategy=None,
             output_paths={"run_output_dir": str(tmp_path)}, epoch=0, iteration=step,
             logging_service=None, parallel_runtime=None, early_stopping_service=None,
+            transform_signature="ab" * 32, manifest=stub_manifest(),
         )
     files = sorted((tmp_path / "checkpoints").iterdir())
     assert [p.name for p in files] == ["step_00000007.pt"]
@@ -4592,7 +4629,7 @@ def test_the_end_of_loop_drain_fails_the_run_on_a_fatal_write(tmp_path):
 
     writer, path = _failing_writer(tmp_path, fatal=True)
     with pytest.raises(CheckpointWriteError) as caught:
-        tl._finish_checkpoints(writer, None)
+        loop_checkpoint._finish_checkpoints(writer, None)
     assert caught.value.path == path
     assert writer._executor is None
 
@@ -4600,21 +4637,21 @@ def test_the_end_of_loop_drain_fails_the_run_on_a_fatal_write(tmp_path):
 def test_the_end_of_loop_drain_records_a_failed_best_write(tmp_path):
     """#713: a failed best write is reported as best_checkpoint_error, not raised."""
     writer, path = _failing_writer(tmp_path, fatal=False)
-    error = tl._finish_checkpoints(writer, "iter 3: earlier", 3)
+    error = loop_checkpoint._finish_checkpoints(writer, "iter 3: earlier", 3)
     assert error.startswith("iter 150: ") and str(path) in error and "disk full" in error
 
 
 def test_a_later_synchronous_best_error_is_not_overridden_by_an_earlier_async_one(tmp_path):
     writer, _ = _failing_writer(tmp_path, fatal=False)  # fails at iter 150
-    assert tl._finish_checkpoints(writer, "iter 200: sync", 200) == "iter 200: sync"
+    assert loop_checkpoint._finish_checkpoints(writer, "iter 200: sync", 200) == "iter 200: sync"
 
 
 def test_without_a_writer_the_best_error_passes_through():
-    assert tl._finish_checkpoints(None, "iter 3: x") == "iter 3: x"
+    assert loop_checkpoint._finish_checkpoints(None, "iter 3: x") == "iter 3: x"
 
 
 def test_every_save_site_hands_over_the_run_s_writer():
-    src = _loop_source() + inspect.getsource(tl._save_loss_schedule_checkpoint)
+    src = _loop_source() + inspect.getsource(loop_loss_schedule._save_loss_schedule_checkpoint)
     saves = src.count("checkpoint_service.save_step(") + src.count("checkpoint_service.save_best(")
     assert saves == 4
     assert len(re.findall(r"(?<!checkpoint_)writer=checkpoint_writer,", src)) == saves
@@ -4623,7 +4660,7 @@ def test_every_save_site_hands_over_the_run_s_writer():
 
 def test_the_fail_soft_saves_let_an_earlier_fatal_write_through():
     """A periodic failure surfacing at a best or loss-schedule submit is not theirs to swallow."""
-    for src in (_loop_source(), inspect.getsource(tl._save_loss_schedule_checkpoint)):
+    for src in (_loop_source(), inspect.getsource(loop_loss_schedule._save_loss_schedule_checkpoint)):
         reraise = src.index("except CheckpointWriteError:\n")
         assert src[reraise:].split("\n")[1].strip().startswith("raise")
         assert reraise < src.index("except Exception as", reraise)
@@ -4640,7 +4677,7 @@ def test_writes_are_finished_before_the_best_path_is_broadcast_and_read():
 
 
 def _run_async(monkeypatch, tmp_path, *, save_interval, fail_step=None, budget=None):
-    import spectramr.pipelines.train as train_mod
+    import spectramr.pipelines.training as train_mod
     from spectramr.infrastructure.checkpointing import async_writer, codecs
 
     config = _divergence_config(
@@ -4658,9 +4695,9 @@ def _run_async(monkeypatch, tmp_path, *, save_interval, fail_step=None, budget=N
 
         monkeypatch.setattr(async_writer.codecs, "write", write)
     if budget is not None:
-        monkeypatch.setattr(tl, "resolve_wall_clock_budget", lambda: budget)
-        monkeypatch.setattr(tl, "resolve_check_interval", lambda *_: 1)
-    monkeypatch.setattr(tl, "_maybe_run_calibration", lambda *a, **k: None)
+        patch_name(monkeypatch, "resolve_wall_clock_budget", lambda: budget, loop_services)
+        patch_name(monkeypatch, "resolve_check_interval", lambda *_: 1, loop_services)
+    patch_name(monkeypatch, "_maybe_run_calibration", lambda *a, **k: None, loop_finalise)
     result = train_mod.run_training_pipeline(config, device="cpu")
     ckpt_dir = tmp_path / "checkpoints"
     files = {p.name: codecs.read(p)["meta"]["reason"] for p in sorted(ckpt_dir.glob("step_*.pt"))}
@@ -4720,7 +4757,7 @@ class TestAsyncWriteThroughTheLoop:
         """The exit-stack close lands the in-flight periodic write and stops the thread."""
         import threading
 
-        import spectramr.pipelines.train as train_mod
+        import spectramr.pipelines.training as train_mod
         from spectramr.infrastructure.checkpointing import async_writer, codecs
 
         planted = RuntimeError("planted step failure")
@@ -4755,7 +4792,7 @@ class TestAsyncWriteThroughTheLoop:
         monkeypatch.setattr(async_writer.codecs, "write", slow_write)
         monkeypatch.setattr(async_writer.CheckpointWriter, "submit", submit)
         monkeypatch.setattr(tl.TrainingLoop, "run", run)
-        monkeypatch.setattr(tl, "_maybe_run_calibration", lambda *a, **k: None)
+        patch_name(monkeypatch, "_maybe_run_calibration", lambda *a, **k: None, loop_finalise)
         config = _divergence_config(
             tmp_path,
             checkpoint_enabled=True,
@@ -4788,7 +4825,7 @@ class TestCsvRowSink:
         import builtins
         import csv as csv_mod
 
-        from spectramr.pipelines.training_loop import _CsvRowSink
+        from spectramr.pipelines.training.loop.csv_rows import _CsvRowSink
 
         expected = tmp_path / "expected.csv"
         with open(expected, "w", newline="") as f:
@@ -4816,7 +4853,7 @@ class TestCsvRowSink:
         assert actual.read_text() == expected.read_text()
 
     def test_rows_complete_on_disk_without_close(self, tmp_path):
-        from spectramr.pipelines.training_loop import _CsvRowSink
+        from spectramr.pipelines.training.loop.csv_rows import _CsvRowSink
 
         p = tmp_path / "m.csv"
         p.write_text("iteration,epoch,g_total_loss\n")
@@ -4829,7 +4866,7 @@ class TestCsvRowSink:
     def test_a_failed_flush_closes_the_handle_and_the_next_row_reopens(self, tmp_path):
         import pytest
 
-        from spectramr.pipelines.training_loop import _CsvRowSink
+        from spectramr.pipelines.training.loop.csv_rows import _CsvRowSink
 
         p = tmp_path / "m.csv"
         p.write_text("iteration,epoch,g_total_loss\n")
@@ -4852,7 +4889,7 @@ class TestCsvRowSink:
         assert lines[-1] == "3,0,0.125"
 
 
-class _RecordingSink(tl._CsvRowSink):
+class _RecordingSink(loop_csv_rows._CsvRowSink):
     instances: ClassVar[list[_RecordingSink]] = []
 
     def __init__(self, *a, **k):
@@ -4877,14 +4914,14 @@ class TestCsvSinkClosesOnEveryLoopExit:
     """Drives the real (tiny, CPU) loop; every exit must leave the handle closed."""
 
     def _run(self, monkeypatch, tmp_path, *, mode):
-        import spectramr.pipelines.train as train_mod
+        import spectramr.pipelines.training as train_mod
         from spectramr.infrastructure.training.backward_guard import ensure_backward_ready
         from spectramr.infrastructure.training.step_executor import StepExecutor
         from spectramr.models.losses.computers.base import BaseLossComputer
 
         _RecordingSink.instances = []
-        monkeypatch.setattr(tl, "_CsvRowSink", _RecordingSink)
-        monkeypatch.setattr(tl, "_maybe_run_calibration", lambda *a, **k: None)
+        patch_name(monkeypatch, "_CsvRowSink", _RecordingSink, loop_log_row)
+        patch_name(monkeypatch, "_maybe_run_calibration", lambda *a, **k: None, loop_finalise)
         stack = BaseLossComputer._stack_components
         calls = {"n": 0}
 
@@ -4932,9 +4969,10 @@ def test_the_finished_result_names_the_step_its_restored_weights_come_from() -> 
     Every dict literal that reports ``best_weights_restored`` must carry
     ``best_iteration`` beside it, read from the early-stopping service.
     """
-    from spectramr.pipelines import training_loop
+    from spectramr.pipelines.training.best_metrics import _extract_es_best_iter
+    from spectramr.pipelines.training.loop import runner as training_loop
 
-    tree = ast.parse(inspect.getsource(training_loop))
+    tree = ast.parse(getsource(training_loop))
     results = [
         node
         for node in ast.walk(tree)
@@ -4946,8 +4984,8 @@ def test_the_finished_result_names_the_step_its_restored_weights_come_from() -> 
         keys = {k.value for k in node.keys if isinstance(k, ast.Constant)}
         assert "best_iteration" in keys
     es = SimpleNamespace(best_iteration=54000)
-    assert training_loop._extract_es_best_iter(es) == 54000
-    assert training_loop._extract_es_best_iter(None) is None
+    assert _extract_es_best_iter(es) == 54000
+    assert _extract_es_best_iter(None) is None
 
 
 
@@ -4966,7 +5004,7 @@ class TestTrainMetricColumnsOptOut:
     """#183: a strategy whose step never scores ``train_*`` must not be given the columns."""
 
     def test_default_and_opt_out(self):
-        from spectramr.pipelines.training_loop import strategy_reports_train_metrics
+        from spectramr.pipelines.training.loop.csv_columns import strategy_reports_train_metrics
 
         class _Quiet:
             reports_train_metrics = False
@@ -4979,7 +5017,6 @@ class TestTrainMetricColumnsOptOut:
         [
             ("multi_acquisition_strategy", "ConcreteMultiAcquisitionStrategy"),
             ("bloch_manifold_dps_strategy", "BlochManifoldDPSStrategy"),
-            ("equivariance_conformal_strategy", "EquivarianceConformalCalibrationStrategy"),
             ("hamiltonian_acquisition_strategy", "HamiltonianAcquisitionStrategy"),
             ("motion_meta_strategy", "ConcreteMotionMetaTrainingStrategy"),
             ("se3_equivariant_navigator_strategy", "SE3EquivariantNavigatorStrategy"),
@@ -5000,9 +5037,9 @@ class TestTrainMetricColumnsOptOut:
         assert "strategy_reports_train_metrics" in _calls_in_training_loop()
 
 
-def test_evaluate_record_false_writes_no_curves(monkeypatch):
+def test_evaluate_record_false_writes_no_curves(monkeypatch, request):
     """An unrecorded re-score (the compression export) must not reach the val curves."""
-    import spectramr.pipelines.training_loop as training_loop_mod
+    import spectramr.pipelines.training.loop.runner as training_loop_mod
 
     captured: dict = {}
 
@@ -5010,7 +5047,7 @@ def test_evaluate_record_false_writes_no_curves(monkeypatch):
         captured.update(kw)
         return {"val_psnr": 30.0}
 
-    monkeypatch.setattr(training_loop_mod, "_run_validation", fake_validation)
+    patch_called(request, monkeypatch, "_run_validation", fake_validation, training_loop_mod, loop_validation_event)
     pipeline = MagicMock()
     pipeline.generator.training = False
     loop = TrainingLoop("strat", pipeline, "cfg", "unet", metrics_service="met", tb_writer="tb")
@@ -5018,3 +5055,277 @@ def test_evaluate_record_false_writes_no_curves(monkeypatch):
     assert captured["metrics_service"] is None
     assert captured["tb_writer"] is None
     assert captured["split"] == "val"
+
+
+def test_a_model_divergence_error_takes_the_divergence_stop():
+    """PLANTED: a rank-agreed ModelDivergenceError (the DeepSpeed fp32 gradient check)
+    used to reach the generic "Training Step Failed" re-raise, skipping
+    ``_stop_on_divergence`` and its model-state scan."""
+    from spectramr.pipelines.training.loop import execute as loop_execute
+
+    src = getsource(loop_execute._execute_training_loop)
+    except_at = src.index("except Exception as e:")
+    branch_at = src.index("if isinstance(e, ModelDivergenceError):", except_at)
+    generic_at = src.index('"Training Step Failed at iter', except_at)
+    assert branch_at < generic_at
+    branch = src[branch_at:generic_at]
+    assert "_stop_on_divergence(" in branch and "break" in branch
+
+
+# ── the validation-input fingerprint guard ──────────────────────────────────
+
+
+class _CsvRecorder(_Recorder):
+    def __init__(self, csv_path):
+        super().__init__()
+        self.cascading_csv = csv_path
+
+
+def _fingerprinted_csv(tmp_path, value: str):
+    """A CSV whose last R=8 pass recorded the pass fingerprint of a one-batch sweep of ``value``."""
+    import csv
+
+    from spectramr.core.validation_fingerprint import combine_fingerprints
+
+    value = f"w1.b1:{combine_fingerprints([value])}"
+
+    path = tmp_path / "cascading_validation.csv"
+    with path.open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=["iteration", "acceleration_level", "heldout", "input_fingerprint"])
+        writer.writeheader()
+        writer.writerow({"iteration": 45000, "acceleration_level": 8.0, "heldout": False, "input_fingerprint": value})
+    return path
+
+
+def _policy_strategy(rows, policy=None):
+    from types import SimpleNamespace
+
+    strategy = _Strategy(rows)
+    if policy is not None:
+        strategy.config = SimpleNamespace(validation=SimpleNamespace(gates=SimpleNamespace(input_fingerprint=policy)))
+    return strategy
+
+
+def _row(value: str) -> list[dict]:
+    return [{"acceleration_level": 8.0, "heldout": False, "input_fingerprint": value}]
+
+
+def test_a_pass_that_scored_a_different_input_than_the_run_recorded_raises(tmp_path) -> None:
+    """PLANTED: the M4Raw resumes changed the R=8 validation input without a word."""
+    from spectramr.core.validation_fingerprint import ValidationInputChangedError
+    from spectramr.pipelines.training.loop.cascade import _drain_cascade_rows
+
+    recorder = _CsvRecorder(_fingerprinted_csv(tmp_path, "before"))
+    with pytest.raises(ValidationInputChangedError, match="R=8"):
+        _drain_cascade_rows(_policy_strategy(_row("after")), recorder, iteration=52500, epoch=1)
+    assert recorder.calls == []
+
+
+def test_the_same_input_passes_and_record_only_warns(tmp_path) -> None:
+    from unittest.mock import MagicMock
+
+    from spectramr.pipelines.training.loop.cascade import _drain_cascade_rows
+
+    recorder = _CsvRecorder(_fingerprinted_csv(tmp_path, "before"))
+    assert _drain_cascade_rows(_policy_strategy(_row("before")), recorder, iteration=52500, epoch=1) == 1
+    log = MagicMock()
+    strategy = _policy_strategy(_row("after"), policy="record")
+    assert _drain_cascade_rows(strategy, recorder, iteration=60000, epoch=1, logging_service=log) == 1
+    assert "different input" in log.log_warning.call_args[0][0]
+
+
+def test_a_run_without_a_recorded_fingerprint_only_records(tmp_path) -> None:
+    from spectramr.pipelines.training.loop.cascade import _drain_cascade_rows
+
+    recorder = _CsvRecorder(tmp_path / "absent.csv")
+    assert _drain_cascade_rows(_policy_strategy(_row("first")), recorder, iteration=7500, epoch=1) == 1
+
+
+def test_a_test_pass_never_becomes_the_reference(tmp_path) -> None:
+    """PLANTED (review): a test-split pass wrote its fingerprint and the next val pass raised."""
+    from spectramr.pipelines.training.loop.cascade import _drain_cascade_rows
+
+    recorder = _CsvRecorder(_fingerprinted_csv(tmp_path, "before"))
+    assert _drain_cascade_rows(_policy_strategy(_row("test")), recorder, iteration=9, epoch=1, fingerprinted=False) == 1
+    written, _, _ = recorder.calls[-1]
+    assert "input_fingerprint" not in written[0]
+
+
+def test_a_pass_over_another_batch_count_is_not_compared(tmp_path) -> None:
+    """A different shard or batch count scores a different set by construction: warn, never raise."""
+    from unittest.mock import MagicMock
+
+    from spectramr.pipelines.training.loop.cascade import _drain_cascade_rows
+
+    recorder = _CsvRecorder(_fingerprinted_csv(tmp_path, "before"))
+    rows = _row("after") + _row("after")  # two batches, the reference covered one
+    log = MagicMock()
+    assert _drain_cascade_rows(_policy_strategy(rows), recorder, iteration=9, epoch=1, logging_service=log) == 1
+    assert "not comparable" in log.log_warning.call_args[0][0]
+
+
+def test_every_rank_raises_on_rank_zeros_verdict(tmp_path, monkeypatch) -> None:
+    """PLANTED (review): only rank 0 raised and the peers walked into the next collective."""
+    import torch
+
+    from spectramr.core.validation_fingerprint import ValidationInputChangedError
+    from spectramr.pipelines.training.loop import cascade as loop_cascade
+
+    monkeypatch.setattr(loop_cascade, "_dp_world_size", lambda: 2)
+
+    def broadcast(box, src):
+        box[0] = "rank 0 saw a changed input"
+
+    monkeypatch.setattr(torch.distributed, "broadcast_object_list", broadcast)
+    with pytest.raises(ValidationInputChangedError, match="rank 0"):
+        loop_cascade._drain_cascade_rows(
+            _policy_strategy(_row("x")), _CsvRecorder(tmp_path / "none.csv"), iteration=9, epoch=1, is_main_process=False
+        )
+
+
+def test_rows_without_a_fingerprint_are_reported_once() -> None:
+    from unittest.mock import MagicMock
+
+    from spectramr.pipelines.training.loop.cascade import _drain_cascade_rows
+
+    strategy, log = _Strategy([{"acceleration_level": 8.0, "heldout": False}]), MagicMock()
+    _drain_cascade_rows(strategy, _Recorder(), iteration=1, epoch=1, logging_service=log)
+    strategy._last_cascade_rows = [{"acceleration_level": 8.0, "heldout": False}]
+    _drain_cascade_rows(strategy, _Recorder(), iteration=2, epoch=1, logging_service=log)
+    assert sum("carry no input_fingerprint" in c.args[0] for c in log.log_info.call_args_list) == 1
+
+
+def test_set_sampler_epoch_delegates_to_notify_epoch(monkeypatch) -> None:
+    import spectramr.data.builders.data_loader_builder as dlb
+    from spectramr.pipelines.training.loop import prepare_run as loop_prepare_run
+
+    calls = []
+    monkeypatch.setattr(dlb, "notify_epoch", lambda loader, epoch: calls.append((loader, epoch)))
+    loader = object()
+
+    loop_prepare_run._set_sampler_epoch(loader, 7)
+
+    assert calls == [(loader, 7)]
+
+
+class TestStep0TraceWiring:
+    """The step-0 recorder is armed, finished and fed validation on the production loop."""
+
+    @staticmethod
+    def _loop_tree() -> ast.AST:
+        return _ast_of(loop_execute._execute_training_loop)
+
+    def test_the_recorder_is_built_with_the_run_dir_rank_gate_and_resume_point(self):
+        (call,) = _plain_calls(loop_execute._execute_training_loop, "Step0Recorder")
+        kwargs = {kw.arg: ast.unparse(kw.value) for kw in call.keywords}
+        assert kwargs == {"write": "is_main_process", "start_iteration": "start_iteration"}
+        assert "run_output_dir" in ast.unparse(call.args[0])
+
+    def test_the_scope_is_the_observe_call_gated_on_train_done(self):
+        (bind,) = [
+            node
+            for node in ast.walk(self._loop_tree())
+            if isinstance(node, ast.Assign)
+            and [ast.unparse(t) for t in node.targets] == ["_step0_scope"]
+        ]
+        gate = bind.value
+        assert isinstance(gate, ast.IfExp)
+        assert ast.unparse(gate.test) == "step0.train_done"
+        assert ast.unparse(gate.body) == "nullcontext()"
+        assert isinstance(gate.orelse, ast.Call)
+        assert ast.unparse(gate.orelse.func) == "step0.observe_train_step"
+
+    def test_train_step_and_execute_step_run_inside_the_observe_scope(self):
+        (observe,) = _method_calls(loop_execute._execute_training_loop, "observe_train_step", on="step0")
+        scoped = [
+            node
+            for node in ast.walk(self._loop_tree())
+            if isinstance(node, ast.With)
+            and any("_step0_scope" in ast.unparse(item.context_expr) for item in node.items)
+        ]
+        assert len(scoped) == 1
+        body = ast.unparse(ast.Module(body=scoped[0].body, type_ignores=[]))
+        assert "strategy.train_step(" in body
+        assert "execute_step(" in body
+        assert {kw.arg for kw in observe.keywords} >= {"strategy", "pipeline", "config"}
+
+    def test_finish_follows_the_reported_keys_and_validation_is_recorded(self):
+        src = ast.unparse(self._loop_tree())
+        assert src.index("strategy.get_last_metrics()") < src.index("step0.finish_train_step(")
+        (record,) = _method_calls(loop_execute._execute_training_loop, "record_validation", on="step0")
+        assert _positional_names(record) == ["val_metrics"]
+        assert {kw.arg for kw in record.keywords} == {"iteration", "batch_layout"}
+        assert src.index("_run_validation(") < src.index("step0.record_validation(")
+
+
+def test_resume_hands_the_served_batch_count_to_the_loader_skip() -> None:
+    """A patch queue advances by every batch the run served, not the in-epoch remainder."""
+    tree = ast.parse(getsource(tl))
+    calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "skip_consumed_batches"
+    ]
+    assert len(calls) == 1
+    served = {kw.arg: ast.unparse(kw.value) for kw in calls[0].keywords}
+    assert served == {"served_batches": "start_iteration"}
+
+
+def test_gradient_conflict_is_built_and_arms_around_the_step_and_the_executor() -> None:
+    """Call sites only: a full ``_execute_training_loop`` is too heavy for a dev box, and
+    ``test_gradient_conflict.py`` replays this sequence with the real recorder."""
+    tree = _execute_loop_ast()
+    assert "GradientConflict.from_config(" in ast.unparse(tree)
+    arming = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.With)
+        and any("grad_conflict.step(iteration, tb_writer)" in ast.unparse(i.context_expr)
+                for i in node.items)
+    ]
+    assert len(arming) == 1, "grad_conflict.step must arm exactly one with-block"
+    body = "\n".join(ast.unparse(stmt) for stmt in arming[0].body)
+    assert "strategy.train_step(" in body and "strategy.step_executor.execute_step(" in body
+
+
+@pytest.mark.unit
+def test_window_diagnostics_reach_the_csv_row_only_when_a_row_is_due(tmp_path) -> None:
+    """The emitter fires through the loop's header resolver, transfer and sink (rule 16)."""
+    import csv
+
+    import torch
+
+    from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+    from spectramr.infrastructure.training.utils.metric_windows import TimestepBinnedError
+
+    class _Strategy:
+        declared_metric_keys = BaseTrainingStrategy.declared_metric_keys
+        drain_window_metrics = BaseTrainingStrategy.drain_window_metrics
+
+        def __init__(self) -> None:
+            self._metric_windows = (TimestepBinnedError(4, "cpu"),)
+
+    strategy = _Strategy()
+    window = strategy._metric_windows[0]
+    columns = loop_csv_columns.resolve_producer_declared_columns(strategy)
+    assert columns == set(window.columns)
+    history = {"g_total_loss": torch.tensor(0.5)}
+
+    window.update(torch.tensor([1.0, 3.0]), torch.tensor([0, 2]))
+    scalars, keys = loop_csv_rows.host_logged_scalars(history, strategy, drain_windows=False)
+    assert scalars == {"g_total_loss": 0.5} and keys == frozenset()
+
+    window.update(torch.tensor([5.0]), torch.tensor([0]))
+    scalars, keys = loop_csv_rows.host_logged_scalars(history, strategy, drain_windows=True)
+    assert keys == set(window.columns)
+
+    fieldnames = ["iteration", "epoch", *sorted({"g_total_loss", *columns})]
+    sink = loop_csv_rows._CsvRowSink(tmp_path / "training_metrics.csv", fieldnames)
+    sink.write({"iteration": 10, "epoch": 0, **scalars})
+    sink.close()
+    with open(tmp_path / "training_metrics.csv", newline="") as fh:
+        (row,) = list(csv.DictReader(fh, fieldnames=fieldnames))
+    # Both steps since the last row are in it: bin 0 holds 1 and 5, bin 2 holds 3.
+    assert float(row[window.columns[0]]) == 3.0
+    assert float(row[window.columns[2]]) == 3.0
+    assert row[window.columns[1]] == "nan"

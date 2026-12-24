@@ -27,9 +27,9 @@ class TrainingMode(str, Enum):
     KAN = "kan"
     KSpace_COLD_DIFFUSION = "kspace_cold_diffusion"
     DOMAIN_ADAPTATION = "domain_adaptation"
-    THREE_D_GENERATION = "3d_generation"
+    VOLUMETRIC = "volumetric"
     DISENTANGLED = "disentangled"
-    OPERATOR_ID = "operator_id"
+    OPERATOR_ID_BCH = "operator_id_bch"
 
 
 class GANLossType(str, Enum):
@@ -154,23 +154,6 @@ class OptimizerType(str, Enum):
     SCHEDULEFREE_SGD = "schedulefree_sgd"  # [schedulefree]
 
 
-#: Accepted spellings that normalise onto an :class:`OptimizerType` value. Kept
-#: beside the enum (not in the registry) because the config-layer validator needs
-#: it and ``config/`` cannot import ``infrastructure/`` — the layer rule points
-#: inward only, so the enum can be checked *against* the registry but never
-#: derived *from* it.
-OPTIMIZER_ALIASES: dict[str, str] = {
-    "adam_w": "adamw",
-    "adamw_8bit": "adamw8bit",
-    "adam_8bit": "adam8bit",
-    "bnb_adamw": "adamw8bit",
-    "bnb_adam": "adam8bit",
-    "rms_prop": "rmsprop",
-    "n_adam": "nadam",
-    "r_adam": "radam",
-    "schedule_free_adamw": "schedulefree_adamw",
-    "schedule_free_sgd": "schedulefree_sgd",
-}
 
 #: Every canonical optimizer name, as a frozenset for O(1) membership.
 OPTIMIZER_NAMES: frozenset[str] = frozenset(m.value for m in OptimizerType)
@@ -224,6 +207,26 @@ class Regime(str, Enum):
     OPTICAL = "optical"
 
 
+class ConfigKind(StrEnum):
+    """What a campaign arm or raw YAML runs: a training arm or a checkpoint operation (SPEC-LIFECYCLE-001 X3)."""
+
+    TRAIN = "train"
+    OPERATION = "operation"
+
+
+class LifecycleStage(StrEnum):
+    """Where a training strategy or checkpoint operation sits in a model's life (SPEC-LIFECYCLE-001 X1)."""
+
+    PRETRAIN = "pretrain"
+    OBJECTIVE = "objective"
+    CONSOLIDATE = "consolidate"
+    ADAPT = "adapt"
+    CALIBRATE = "calibrate"
+    COMPRESS = "compress"
+    TUNE = "tune"
+    EVALUATE = "evaluate"
+
+
 class Task(str, Enum):
     """What the arm is *doing* to the signal (orthogonal to the regime).
 
@@ -238,9 +241,8 @@ class Task(str, Enum):
     it, and no YAML in the corpus declared it; the only segmentation the
     framework has is *metrics* (``schemas/metrics.py``) plus SynthSeg region
     caching, and a task you can score but not train is not a task an arm can
-    declare. Note ``loss_recommender.TaskType.SEGMENTATION`` and
-    ``adaptive_hyperparameter_config.SEGMENTATION`` are unrelated enums with
-    their own vocabularies — they were never this one.
+    declare. Note ``loss_recommender.TaskType.SEGMENTATION`` is an unrelated enum with its
+    own vocabulary — it was never this one.
     """
 
     RECONSTRUCTION = "reconstruction"
@@ -252,6 +254,12 @@ class Task(str, Enum):
     PARAMETER_MAPPING = "parameter_mapping"
     MOTION_CORRECTION = "motion_correction"
     ACQUISITION_DESIGN = "acquisition_design"
+
+
+class Cohort(StrEnum):
+    """Audit cohorts an arm may declare under ``workflow.cohort`` (the one vocabulary)."""
+
+    KSPACE_FILLING = "kspace_filling"
 
 
 class Axis(str, Enum):
@@ -381,10 +389,9 @@ class TrackingService(str, Enum):  # noqa: UP042 — matches the other 17
     it and mean it: those are evaluation arms that deliberately want no writer.
     Retiring the spelling would break them for no gain.
 
-    W&B is deliberately absent. `logging.wandb_project` / `wandb_entity` are
-    inert (KNOWN_UNCONSUMED, issue #675), so a W&B run configured through this
-    framework is configured through nothing -- accepting the value would be the
-    facade this enum exists to remove. Zero committed arms declare it, so
+    W&B is deliberately absent, and `logging.wandb_project` / `wandb_entity` are
+    REMOVALS records (issue #675): accepting the value would be the facade this
+    enum exists to remove. Zero committed arms declare it, so
     refusing it costs no migration.
     """
 
@@ -434,11 +441,13 @@ class ProgressMode(str, Enum):  # noqa: UP042 — matches the other 17
 
 
 class GradientClipMethod(str, Enum):
-    """Valid gradient clipping methods."""
+    """Gradient clipping methods a production clip hook runs.
+
+    Only ``norm``: the strategy and AMP clip hooks and DeepSpeed's ``gradient_clipping``
+    all clip by global norm, so ``value`` was accepted and silently clipped by norm.
+    """
 
     NORM = "norm"
-    VALUE = "value"
-    NORM_TYPE = "norm_type"
 
 
 class ActivationFunction(str, Enum):
@@ -467,6 +476,7 @@ class SelectionRule(StrEnum):
 
     NONE = "none"
     GUARDED_RING_FIDELITY = "guarded_ring_fidelity"
+    GUARDED_HFEN_VS_ZF = "guarded_hfen_vs_zf"
 
 
 class MetricMode(str, Enum):
@@ -643,7 +653,7 @@ class SignalDomain(str, Enum):
     This vocabulary previously existed as bare strings in four places that had
     drifted apart: ``domain/workflows/profiles.py`` knew ``spectrum`` but not
     ``latent``; ``config/schemas/loss.py`` hardcoded the opposite pair;
-    ``data/datasets/axis_exposure.py`` knew only three; and
+    ``data/axis_exposure.py`` knew only three; and
     ``models/capabilities.Domain`` — the most complete of the four, and therefore
     the one these members are taken from — knew all seven.
 
@@ -736,23 +746,50 @@ DIFFUSION_PARADIGM_ALIASES: dict[str, str] = {
 
 
 class CompressionQuantization(StrEnum):
-    """Post-training weight quantization of ``compression.quantization.method``.
+    """``quantization.method`` of the ``compress_ptq`` operation (8-bit symmetric, per layer)."""
 
-    Weight-only, symmetric, per-tensor; activations and biases stay fp32.
-    """
-
-    NONE = "none"
-    INT8_WEIGHT = "int8_weight"
-    INT4_WEIGHT = "int4_weight"
+    INT8_WEIGHT = "int8_weight"  # weights only, one scale per tensor, no calibration data
+    INT8_STATIC = "int8_static"  # per-channel weights and calibrated per-tensor activations
 
 
 class CompressionPruning(StrEnum):
-    """Post-training pruning of ``compression.pruning.method``."""
+    """``pruning.method`` of the ``prune_static`` operation."""
 
-    NONE = "none"
     L1_GLOBAL = "l1_global"  # global magnitude threshold over every prunable weight
     L2_FILTER = "l2_filter"  # per-layer: zero the output filters with the smallest L2 norm
-    RANDOM = "random"  # unstructured, seeded from run.seed (a pruning control)
+    RANDOM = "random"  # unstructured, seeded from the parent's run seed (a pruning control)
+
+
+class TwinSeverityAxis(StrEnum):
+    """A simulator axis the held-out severity readout scales (``severity_laws.SEVERITY_LAWS``)."""
+
+    MOTION = "motion"
+    B0 = "b0"
+    B1 = "b1"
+    NOISE = "noise"
+    GIBBS = "gibbs"
+    EDDY_CURRENT = "eddy_current"
+    GRADIENT_NONLINEARITY = "gradient_nonlinearity"
+    CHEMICAL_SHIFT = "chemical_shift"
+    SPIKE_NOISE = "spike_noise"
+    RF_ZIPPER = "rf_zipper"
+    RF_CROSSTALK = "rf_crosstalk"
+    SUBVOXEL_SHIFT = "subvoxel_shift"
+
+
+class HeldOutLevelKind(StrEnum):
+    """Which operator produces a held-out validation level (``held_out_level_blocker``)."""
+
+    SEVERITY = "severity"
+    VALIDATION_TWIN = "validation_twin"
+    ACCELERATION = "acceleration"
+
+
+class TwinDomain(StrEnum):
+    """The domain a validation twin corrupts the loaded input in (``loader_serves_kspace``)."""
+
+    IMAGE = "image"
+    KSPACE = "kspace"
 
 
 __all__ = [
@@ -763,12 +800,14 @@ __all__ = [
     "NoiseSchedule",
     "AccelerationSchedule",
     "OptimizerType",
-    "OPTIMIZER_ALIASES",
     "OPTIMIZER_NAMES",
     # Workflow vocabulary (imaging-regime x task contract)
     "Modality",
     "Regime",
+    "ConfigKind",
+    "LifecycleStage",
     "Task",
+    "Cohort",
     "Axis",
     "ArtifactOrigin",
     "Maturity",
@@ -793,6 +832,9 @@ __all__ = [
     "DIFFUSION_PARADIGM_ALIASES",
     "CompressionQuantization",
     "CompressionPruning",
+    "TwinSeverityAxis",
+    "HeldOutLevelKind",
+    "TwinDomain",
     # Legacy enums (from domain/entities/enums)
     "LossTypes",
     "SchedulerTypes",
@@ -801,3 +843,148 @@ __all__ = [
     "DataFormatTypes",
     "OptimizationTypes",
 ]
+
+
+# --- SPEC-LIFECYCLE-001 I10: split role (data/splits/split_guard.py) ---------------------------
+
+
+class SplitRole(StrEnum):
+    """Which guard a loader build runs (SPEC-LIFECYCLE-001 I10).
+
+    ``TRAINING`` builds a real train/val pair, which must be subject-disjoint.
+    ``EVALUATION`` builds a test, calibration or inference copy whose train half points at the
+    served manifest on purpose, so only the served side is hashed.
+    """
+
+    TRAINING = "training"
+    EVALUATION = "evaluation"
+
+
+__all__ += ["SplitRole"]
+
+
+# GroupAxis lives in spectramr.config.group_axis so the CLI can read its values without this package.
+from spectramr.config.group_axis import GroupAxis  # noqa: E402
+
+__all__ += ["GroupAxis"]
+
+
+# --- SPEC-LIFECYCLE-001 H7: shift axis (config/schemas/evaluation_protocol.py) ---------------
+
+
+class ShiftAxis(StrEnum):
+    """One axis along which an evaluation differs from training (SPEC-LIFECYCLE-001 H7).
+
+    ``field``, ``vendor`` and ``anatomy`` share their spellings with ``GroupAxis``.
+    """
+
+    FIELD = "field"
+    VENDOR = "vendor"
+    ACCELERATION = "acceleration"
+    MASK = "mask"
+    SNR = "snr"
+    ANATOMY = "anatomy"
+    MOTION = "motion"
+
+
+__all__ += ["ShiftAxis"]
+
+
+# --- volume tensors: domain, complex layout and on-disk dtype ------------------------------
+
+
+class VolumeDomain(StrEnum):
+    """Which space a tensor lives in, so k-space and image tensors are not interchangeable."""
+
+    KSPACE = "kspace"
+    IMAGE = "image"
+
+
+class ComplexLayout(StrEnum):
+    """How a complex tensor is carried: ``native`` complex dtype, ``interleaved`` (..., 2),
+    ``channel_stacked`` (C*2, ...) with real then imag adjacent per channel, or ``split``."""
+
+    NATIVE = "native"
+    INTERLEAVED = "interleaved"
+    CHANNEL_STACKED = "channel_stacked"
+    SPLIT = "split"
+
+
+class BatchLayoutInvariant(StrEnum):
+    """The checks ``data.layout_check`` runs on a route's first batch; each may be waived per arm."""
+
+    RANK = "rank"
+    DEPTH = "depth"
+    COMPLEX_DTYPE = "complex_dtype"
+    CHANNEL_PARITY = "channel_parity"
+    CONTAINER = "container"
+    KEYS = "keys"
+    KSPACE_SCALE_ROWS = "kspace_scale_rows"
+
+
+__all__ += ["BatchLayoutInvariant"]
+
+
+class DiskDtype(StrEnum):
+    """Element types a stored volume may use."""
+
+    INT16 = "int16"
+    UINT16 = "uint16"
+    FLOAT16 = "float16"
+    FLOAT32 = "float32"
+    FLOAT64 = "float64"
+
+
+__all__ += ["ComplexLayout", "DiskDtype", "VolumeDomain"]
+
+
+# --- data.domain.output: what the loader hands the model ---------------------------------------
+
+
+class OutputDomain(StrEnum):
+    """``data.domain.output``: the representation the loader delivers.
+
+    ``image`` and ``kspace`` are read by every route that serves that signal. The other three are
+    conversions only the ``preprocessed`` route performs: ``kspace_complex`` keeps k-space native
+    complex (as ``kspace`` does there), ``kspace_2ch`` carries it real and channel-stacked, and
+    ``graph`` replaces ``input`` with a node/edge dict built from an image.
+    """
+
+    IMAGE = "image"
+    KSPACE = "kspace"
+    KSPACE_COMPLEX = "kspace_complex"
+    KSPACE_2CH = "kspace_2ch"
+    GRAPH = "graph"
+
+    @property
+    def serves_kspace(self) -> bool:
+        """Whether the delivered ``input``/``target`` carry k-space, in any layout."""
+        return self in _KSPACE_OUTPUTS
+
+    @property
+    def complex_layout(self) -> "ComplexLayout | None":
+        """How the delivered k-space is carried; ``None`` when no k-space is delivered."""
+        if self == OutputDomain.KSPACE_2CH:
+            return ComplexLayout.CHANNEL_STACKED
+        return ComplexLayout.NATIVE if self.serves_kspace else None
+
+
+_KSPACE_OUTPUTS = frozenset(
+    {OutputDomain.KSPACE, OutputDomain.KSPACE_COMPLEX, OutputDomain.KSPACE_2CH}
+)
+
+#: The ``data.domain.output`` values only the ``preprocessed`` route reads.
+PREPROCESSED_ONLY_OUTPUTS = frozenset(
+    {OutputDomain.KSPACE_COMPLEX, OutputDomain.KSPACE_2CH, OutputDomain.GRAPH}
+)
+
+
+class GraphRepresentation(StrEnum):
+    """``data.domain.graph_type``: how ``output: graph`` turns an image into a graph."""
+
+    GRID_8 = "grid_8"  # every pixel a node, 8-connected
+    GRID_4 = "grid_4"  # every pixel a node, 4-connected
+    PATCH_GRAPH = "patch_graph"  # mean-pooled patches as nodes, 4-connected
+
+
+__all__ += ["PREPROCESSED_ONLY_OUTPUTS", "GraphRepresentation", "OutputDomain"]

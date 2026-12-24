@@ -11,7 +11,7 @@ with no training config, so routing it through the director would mean
 name of following a rule that was never about this.
 
 The precedent is already committed:
-``spectramr.data.datasets.m4raw_repetition_groups`` says in its own docstring that
+``spectramr.data.index.m4raw_repetition_groups`` says in its own docstring that
 this grouping logic belongs under ``src/spectramr/data/`` and *not* in
 ``scripts/sim2rank``, and both the sweep and the CLI import it from here.
 

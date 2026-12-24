@@ -377,7 +377,7 @@ class SlidingWindowSchema(BaseModel):
         lt=1.0,
         description="Overlap fraction between adjacent patches",
     )
-    mode: str = Field(
+    mode: Literal["gaussian", "constant"] = Field(
         default="gaussian",
         description="Blending mode: 'gaussian' or 'constant'",
     )

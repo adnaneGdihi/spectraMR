@@ -6,9 +6,21 @@ scalar-only filtering, stable column order, memory cap, and CSV round-trip.
 
 from __future__ import annotations
 
-import pandas as pd
+import math
 
+import pandas as pd
+import pytest
+
+from spectramr.core import seeding
 from spectramr.infrastructure.reporting.cases.metric_sink import PerCallMetricSink
+from tests.unit.core.metrics._host_scalar_grid import NOT_APPLICABLE, VALUE_GRID
+from tests.unit.infrastructure.training.strategies._diffusion_source import method_source
+
+
+@pytest.fixture(autouse=True)
+def _no_seed_plan(monkeypatch):
+    # The plan is process-global; one installed by an earlier test in the worker adds columns.
+    monkeypatch.setattr(seeding, "_ACTIVE", None)
 
 
 def test_disabled_sink_is_noop(tmp_path):
@@ -19,19 +31,67 @@ def test_disabled_sink_is_noop(tmp_path):
     assert not (tmp_path / "per_call_metrics.csv").exists()
 
 
-def test_observe_keeps_only_finite_scalars(tmp_path):
+def test_observe_writes_scalar_metrics(tmp_path):
     sink = PerCallMetricSink(enabled=True)
-    sink.observe(case_id="c0", metrics={"psnr": 30.0, "ok": True, "name": "x",
-                                        "ssim": 0.9}, step=5)
+    sink.observe(case_id="c0", metrics={"psnr": 30.0, "ssim": 0.9}, step=5)
     out = sink.write(tmp_path)
     assert out is not None and out.exists()
     df = pd.read_csv(out)
     assert set(df.columns) >= {"case_id", "split", "step", "psnr", "ssim"}
-    # bool + str metrics are dropped
-    assert "ok" not in df.columns
-    assert "name" not in df.columns
     assert df.loc[0, "psnr"] == 30.0
     assert df.loc[0, "step"] == 5
+
+
+@pytest.mark.parametrize(("factory", "expected"), VALUE_GRID)
+def test_observe_applies_the_host_scalars_rule(factory, expected, tmp_path):
+    sink = PerCallMetricSink(enabled=True)
+    metrics = {"psnr": 30.0, "probe": factory()}
+    if expected is TypeError:
+        with pytest.raises(TypeError, match="'probe'"):
+            sink.observe(case_id="c0", metrics=metrics)
+        assert sink.n_observed == 0
+        return
+    sink.observe(case_id="c0", metrics=metrics)
+    df = pd.read_csv(sink.write(tmp_path))
+    assert "probe" in df.columns
+    if expected == NOT_APPLICABLE:
+        assert math.isnan(df.loc[0, "probe"])
+    else:
+        assert df.loc[0, "probe"] == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(("factory", "expected"), VALUE_GRID)
+def test_the_loop_feed_applies_the_host_scalars_rule(factory, expected):
+    from spectramr.infrastructure.reporting.cases.metric_sink import feed_from_validation_loop
+
+    sink = PerCallMetricSink(enabled=True)
+    metrics = {"psnr": 30.0, "probe": factory()}
+    feed = {"step": 1, "batch_index": 0, "observed_before": 0}
+    if expected is TypeError:
+        with pytest.raises(TypeError, match="'probe'"):
+            feed_from_validation_loop(sink, metrics, **feed)
+        assert sink.n_observed == 0
+        return
+    assert feed_from_validation_loop(sink, metrics, **feed)
+    value = sink._rows[0]["probe"]
+    assert type(value) is float
+    if expected == NOT_APPLICABLE:
+        assert math.isnan(value)
+    else:
+        assert value == pytest.approx(expected)
+
+
+def test_a_0d_tensor_real_score_gets_a_column(tmp_path):
+    """The critic scores arrived as 0-d tensors and their columns vanished."""
+    import torch
+
+    sink = PerCallMetricSink(enabled=True)
+    sink.observe(
+        case_id="c0", metrics={"real_score": torch.tensor(0.6), "fake_score": torch.tensor(0.4)}
+    )
+    df = pd.read_csv(sink.write(tmp_path))
+    assert df.loc[0, "real_score"] == pytest.approx(0.6)
+    assert df.loc[0, "fake_score"] == pytest.approx(0.4)
 
 
 def test_column_order_is_stable(tmp_path):
@@ -209,9 +269,7 @@ def test_every_declared_context_column_is_actually_emitted():
         summarize_batch_identity,
     )
 
-    producers = inspect.getsource(
-        DiffusionTrainingStrategy._compute_validation_metrics
-    ) + inspect.getsource(summarize_batch_identity)
+    producers = method_source(DiffusionTrainingStrategy._compute_validation_metrics) + inspect.getsource(summarize_batch_identity)
 
     never_emitted = [name for name in CONTEXT_COLUMNS if f'"{name}"' not in producers]
     assert not never_emitted, (
@@ -243,10 +301,9 @@ def test_the_loop_feeds_only_batches_the_strategy_did_not():
     assert sink.n_rows == 2
     mark = sink.n_observed
     feed_from_validation_loop(
-        sink, {"ssim": torch.tensor(0.9), "flag": True}, step=5, batch_index=2, observed_before=mark
+        sink, {"ssim": torch.tensor(0.9)}, step=5, batch_index=2, observed_before=mark
     )
     assert sink._rows[-1]["ssim"] == pytest.approx(0.9)
-    assert "flag" not in sink._rows[-1]
 
 
 def test_n_observed_keeps_counting_past_the_row_cap():
@@ -287,7 +344,7 @@ def test_numpy_scalars_are_recorded():
     assert sink._rows[0]["psnr"] == 30.5
 
 
-def test_a_scalar_tensor_is_recorded_and_a_map_is_skipped():
+def test_a_scalar_tensor_is_recorded_and_a_map_raises():
     """``val_loss`` arrives as a 0-dim device tensor; it used to be dropped from every row."""
     import torch
 
@@ -297,7 +354,26 @@ def test_a_scalar_tensor_is_recorded_and_a_map_is_skipped():
     )
 
     sink = PerCallMetricSink(enabled=True)
-    metrics = {"val_loss": torch.tensor(0.25), "psnr": 30.0, "error_map": torch.ones(2, 2)}
+    metrics = {"val_loss": torch.tensor(0.25), "psnr": 30.0}
     assert feed_from_validation_loop(sink, metrics, step=1, batch_index=0, observed_before=0)
     assert sink._rows[0]["val_loss"] == 0.25
-    assert "error_map" not in sink._rows[0]
+    with pytest.raises(TypeError, match="'error_map'"):
+        feed_from_validation_loop(
+            sink, {**metrics, "error_map": torch.ones(2, 2)}, step=1, batch_index=1,
+            observed_before=sink.n_observed,
+        )
+
+
+def test_per_call_csv_carries_the_seed_columns_after_the_identity_columns(tmp_path):
+    from spectramr.core import seeding
+
+    seeding.install_plan(seeding.SeedPlan(master=3, split=42))
+    try:
+        sink = PerCallMetricSink(enabled=True)
+        sink.observe(case_id="a", metrics={"psnr": 20.0}, step=1)
+        frame = pd.read_csv(sink.write(tmp_path))
+    finally:
+        seeding._ACTIVE = None
+    cols = list(frame.columns)
+    assert cols[-1] == "psnr" and set(seeding.SEED_STAMP_COLUMNS) <= set(cols)
+    assert frame["seed"].iloc[0] == 3

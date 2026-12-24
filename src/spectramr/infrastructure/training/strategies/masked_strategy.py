@@ -6,12 +6,16 @@ Implements Masked Image Modeling (MIM) in image or k-space.
 """
 
 import logging
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
 import torch.nn as nn
 
+from spectramr.config.schemas.enums import LifecycleStage
+from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
 from spectramr.infrastructure.training.strategies.patch_masking import create_patch_mask
+from spectramr.infrastructure.training.strategies.rng_streams import validation_sample_generators
 
 logger = logging.getLogger(__name__)
 
@@ -121,15 +125,18 @@ class MaskedPretrainingStrategy(ReconstructionTrainingStrategy):
         - Baevski et al. (2023): Data2vec: A General Framework for Self-supervised Learning
     """
 
-    #: Loss ownership (issue #1918). Hands env.losses to UnifiedMAELossComputer as losses_dict -- which ACCEPTS
-    #: the argument and never reads it, so route 4 is a facade here and every
-    #: declared image loss is silently discarded (issue #1918).
-    #: The computer does compute image-space l2 + l1 against the target, hence the
-    #: inline declaration. CAVEAT: their weights come from the legacy
-    #: config.losses.reconstruction.lambda_l2 / lambda_l1 section, NOT from the
-    #: loss-weight table, so a declared lambda on those two names is not honoured.
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities,
+        paradigm="masked",
+        workflows=None,
+        lifecycle_stage=LifecycleStage.PRETRAIN,
+    )
+
+    #: Loss ownership: the MAE computer scores l1/l2 inline at their table weights and
+    #: every other declared image loss from the builder's modules (route 4).
     inline_losses: ClassVar[frozenset[str]] = frozenset({"l1", "l2"})
-    folds_image_losses: ClassVar[bool] = False
+    folds_image_losses: ClassVar[bool] = True
+    validation_forward_takes_batch_data: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -138,13 +145,6 @@ class MaskedPretrainingStrategy(ReconstructionTrainingStrategy):
         patch_size: int = 16,
         **kwargs: Any,
     ) -> None:
-        """__init__.
-
-        Args:
-            env (Any): Description.
-            mask_ratio (float): Description.
-            patch_size (int): Description.
-        """
         super().__init__(env=env, **kwargs)
         self.mask_ratio = mask_ratio
         self.patch_size = patch_size
@@ -152,6 +152,18 @@ class MaskedPretrainingStrategy(ReconstructionTrainingStrategy):
     def _create_patch_mask(self, B: int, H: int, W: int, device: torch.device) -> torch.Tensor:
         """``[B, 1, H, W]`` boolean patch mask (True = masked), from the shared owner."""
         return create_patch_mask(B, H, W, self.patch_size, self.mask_ratio, device)
+
+    def _validation_forward(
+        self, input_batch: torch.Tensor, batch_context: dict[str, Any], **kwargs: Any
+    ) -> torch.Tensor:
+        """Validate on the masked input the model trains on; each sample's mask is keyed by its slice."""
+        b, _, h, w = input_batch.shape
+        streams = validation_sample_generators("masked", kwargs.get("batch_data"), b)
+        mask = create_patch_mask(
+            b, h, w, self.patch_size, self.mask_ratio, input_batch.device, sample_generators=streams
+        )
+        input_batch = input_batch.masked_fill(mask, 0.5)
+        return super()._validation_forward(input_batch, batch_context, **kwargs)
 
     def _compute_losses_impl(
         self,
@@ -201,6 +213,7 @@ class MaskedPretrainingStrategy(ReconstructionTrainingStrategy):
             pred=reconstructed,
             target=target_batch,
             epoch=epoch,
+            iteration=resolve_loop_iteration(self),
             losses_dict=env_losses,
         )
         total_loss = loss_output.total

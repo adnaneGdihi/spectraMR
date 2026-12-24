@@ -10,7 +10,6 @@ project paths.
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 import pytest
@@ -183,3 +182,58 @@ def test_file_validator_rejects_directory(tmp_path: Path) -> None:
 def test_file_validator_rejects_missing(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="File does not exist"):
         PathNormalizer.normalize_and_validate_file(str(tmp_path / "ghost.txt"))
+
+
+# ---------------------------------------------------------------------------
+# normalize_declared / declared_form
+# ---------------------------------------------------------------------------
+
+
+def test_a_relative_path_resolves_and_keeps_its_declaration(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("SPECTRAMR_ROOT", raising=False)
+    monkeypatch.delenv("SPECTRAMR_LEGACY_CLUSTER_PREFIX", raising=False)
+    monkeypatch.chdir(tmp_path)
+    got = PathNormalizer.normalize_declared("./databases/x")
+    assert got == str(tmp_path.resolve() / "databases" / "x")
+    assert PathNormalizer.declared_form(got) == ("databases/x", "cwd")
+    assert Path(got) == PathNormalizer.normalize_and_validate("./databases/x")
+
+
+def test_the_base_token_names_spectramr_root_not_its_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("SPECTRAMR_ROOT", str(tmp_path))
+    got = PathNormalizer.normalize_declared("databases/x")
+    assert got == str(tmp_path.resolve() / "databases" / "x")
+    assert (got.declared, got.base) == ("databases/x", "SPECTRAMR_ROOT")
+
+
+def test_an_absolute_path_is_declared_absolute(tmp_path: Path) -> None:
+    got = PathNormalizer.normalize_declared(str(tmp_path / "a" / ".." / "b"))
+    assert PathNormalizer.declared_form(got) == ((tmp_path.resolve() / "b").as_posix(), None)
+
+
+def test_a_legacy_cluster_prefix_is_declared_relative_to_the_root(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("SPECTRAMR_LEGACY_CLUSTER_PREFIX", "/old/cluster/")
+    got = PathNormalizer.normalize_declared("/old/cluster/databases/x", root_dir=tmp_path)
+    assert got == str(tmp_path.resolve() / "databases" / "x")
+    assert (got.declared, got.base) == ("databases/x", "given")
+
+
+def test_a_declared_path_survives_pickle_and_compares_as_its_string(tmp_path: Path) -> None:
+    import copy
+    import pickle
+
+    got = PathNormalizer.normalize_declared("x", root_dir=tmp_path)
+    for back in (pickle.loads(pickle.dumps(got)), copy.deepcopy(got)):
+        assert back == got == str(got)
+        assert (back.declared, back.base) == ("x", "given")
+
+
+def test_a_plain_string_is_declared_as_written() -> None:
+    assert PathNormalizer.declared_form("./data") == ("./data", "cwd")
+    assert PathNormalizer.declared_form("/abs/data") == ("/abs/data", None)

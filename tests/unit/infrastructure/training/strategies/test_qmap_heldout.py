@@ -5,18 +5,19 @@ from __future__ import annotations
 import torch
 
 from spectramr.infrastructure.training.strategies.qmap_conformal import SubjectResiduals
-from spectramr.infrastructure.training.strategies.qmap_gauge_prior import parse_gain_ratio_prior
+from spectramr.config.schemas.training.calibrated_qmap import GainRatioPriorSchema
+from spectramr.infrastructure.training.strategies.qmap_gauge_prior import gain_ratio_prior
 from spectramr.infrastructure.training.strategies.qmap_heldout import (
     heldout_pass,
     heldout_readings,
 )
 
-PRIOR = parse_gain_ratio_prior(
-    {
-        "weight": 1.0,
-        "T2": {"median": 4.2, "std_log": 0.16},
-        "FLAIR": {"median": 0.51, "std_log": 0.29},
-    }
+PRIOR = gain_ratio_prior(
+    GainRatioPriorSchema(
+        weight=1.0,
+        T2={"median": 4.2, "std_log": 0.16},
+        FLAIR={"median": 0.51, "std_log": 0.29},
+    )
 )
 
 

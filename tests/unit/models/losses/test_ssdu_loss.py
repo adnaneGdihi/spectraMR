@@ -63,6 +63,24 @@ def test_multi_mask_rejects_a_prerolled_stack_it_cannot_pair() -> None:
         MultiMaskSSDULoss()(preds, img, context={"target_kspace": y, "theta_masks": [theta, theta]})
 
 
+def test_multi_mask_refuses_one_prediction_scored_on_several_thetas() -> None:
+    """The deleted fallback averaged one reconstruction over K Theta, K - 1 of them inside its input."""
+    img, y, theta = _case(5)
+    for masks in ([theta, theta], [theta], torch.stack([theta, theta])):
+        with pytest.raises(ValueError, match="pre-rolled"):
+            MultiMaskSSDULoss()(img, img, context={"target_kspace": y, "theta_masks": masks})
+
+
+def test_multi_mask_takes_the_strategy_stack_of_theta_masks() -> None:
+    img, y, theta = _case(6)
+    preds, masks = torch.stack([img, 2 * img]), torch.stack([theta, 1 - theta])
+    as_list = MultiMaskSSDULoss()(
+        preds, img, context={"target_kspace": y, "theta_masks": [theta, 1 - theta]}
+    )
+    stacked = MultiMaskSSDULoss()(preds, img, context={"target_kspace": y, "theta_masks": masks})
+    torch.testing.assert_close(stacked, as_list)
+
+
 def test_multi_mask_refuses_robust_weights_it_would_drop() -> None:
     img = torch.randn(1, 2, 8, 8)
     with pytest.raises(ValueError, match="does not apply"):

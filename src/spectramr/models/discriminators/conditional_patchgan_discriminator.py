@@ -32,8 +32,8 @@ class ConditionalPatchGANDiscriminator(IDiscriminator, nn.Module, metaclass=Modu
         in_channels: int = 1,
         cond_channels: int = 1,
         ndf: int = 64,
-        n_layers: int = 3,
-        spectral_norm: bool = False,
+        num_layers: int = 3,
+        use_spectral_norm: bool = False,
     ):
         """Initialize ConditionalPatchGANDiscriminator.
 
@@ -41,16 +41,16 @@ class ConditionalPatchGANDiscriminator(IDiscriminator, nn.Module, metaclass=Modu
             in_channels: Number of channels in the input image.
             cond_channels: Number of channels in the conditional input.
             ndf: Number of discriminator filters in the first conv layer.
-            n_layers: Number of conv layers in the discriminator.
-            spectral_norm: If True, use spectral normalization.
+            num_layers: Number of conv layers in the discriminator.
+            use_spectral_norm: If True, use spectral normalization.
 
         """
         super().__init__()
         self.in_channels = in_channels
         self.cond_channels = cond_channels
         self.ndf = ndf
-        self.n_layers = n_layers
-        self.spectral_norm = spectral_norm
+        self.num_layers = num_layers
+        self.spectral_norm = use_spectral_norm
 
         # The total number of input channels is the sum of image and conditional
         # channels
@@ -72,7 +72,7 @@ class ConditionalPatchGANDiscriminator(IDiscriminator, nn.Module, metaclass=Modu
         self.layers.append(nn.LeakyReLU(0.2, inplace=True))
 
         nf_mult = 1
-        for n in range(1, n_layers):
+        for n in range(1, num_layers):
             nf_mult_prev = nf_mult
             nf_mult = min(2**n, 8)
             self.layers.append(
@@ -90,7 +90,7 @@ class ConditionalPatchGANDiscriminator(IDiscriminator, nn.Module, metaclass=Modu
             self.feature_layers.append(len(self.layers) - 3)  # conv layer index
 
         nf_mult_prev = nf_mult
-        nf_mult = min(2**n_layers, 8)
+        nf_mult = min(2**num_layers, 8)
         self.layers.append(
             self._create_conv_layer(
                 ndf * nf_mult_prev,
@@ -122,14 +122,6 @@ class ConditionalPatchGANDiscriminator(IDiscriminator, nn.Module, metaclass=Modu
         out_channels: int,
         **kwargs,
     ) -> nn.Module:
-        """_create_conv_layer.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-        Returns:
-            nn.Module: Description.
-        """
         conv = nn.Conv2d(in_channels, out_channels, **kwargs)
         if self.spectral_norm:
             return nn.utils.spectral_norm(conv)
@@ -139,20 +131,7 @@ class ConditionalPatchGANDiscriminator(IDiscriminator, nn.Module, metaclass=Modu
         """Forward pass through the discriminator.
 
         For conditional discriminators, x should be the concatenated input
-        of image and conditional tensors.
-
-        forward method for ConditionalPatchGANDiscriminator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        of image and conditional tensors."""
         for layer in self.layers:
             x = layer(x)
         return x
@@ -188,11 +167,6 @@ class ConditionalPatchGANDiscriminator(IDiscriminator, nn.Module, metaclass=Modu
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "ConditionalPatchGANDiscriminator"
 
     def get_parameter_count(self) -> int:

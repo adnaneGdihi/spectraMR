@@ -101,10 +101,16 @@ class ColoredConsoleFormatter(std_logging.Formatter):
 
     def format(self, record: std_logging.LogRecord) -> str:
         """Format a log record with colors and clean layout."""
+        # Same contract as logging.Formatter.format: handlers we upgrade in place
+        # (pytest's LogCaptureHandler) read record.message afterwards.
+        record.message = record.getMessage()
         if not self._use_color:
             # Plain fallback for non-TTY (pipes, files, CI)
             ts = datetime.fromtimestamp(record.created).strftime("%H:%M:%S")
-            return f"{ts} [{record.levelname:<8s}] {record.name}: {record.getMessage()}"
+            plain = f"{ts} [{record.levelname:<8s}] {record.name}: {record.message}"
+            if record.exc_info and record.exc_info[0] is not None:
+                plain += f"\n{self.formatException(record.exc_info)}"
+            return plain
 
         R = self._RESET
         ts = datetime.fromtimestamp(record.created).strftime("%H:%M:%S")
@@ -124,7 +130,7 @@ class ColoredConsoleFormatter(std_logging.Formatter):
         name_str = f"{self._CYAN}{short_name}{R}"
 
         # Message color varies by level
-        msg = record.getMessage()
+        msg = record.message
         if record.levelno >= std_logging.ERROR:
             msg_str = f"{self._BOLD}{self._RED}{msg}{R}"
         elif record.levelno >= std_logging.WARNING:

@@ -32,6 +32,8 @@ from typing import Any
 import numpy as np
 import torch
 
+from spectramr.core.quantile import robust_quantile
+from spectramr.core.seeding import generator_from_seed
 from spectramr.infrastructure.physics.scanner_frame import (
     matrix_to_ras,
     require_shared_frame,
@@ -237,7 +239,7 @@ def sample_residual(
             "no foreground voxel lies inside the ball; check the mask, center and ball_radius_mm"
         )
     if n_in_ball > max_points:
-        gen = torch.Generator().manual_seed(seed)
+        gen = generator_from_seed(seed)
         index = index[torch.randperm(n_in_ball, generator=gen)[:max_points]].sort().values
     residual = field[index] @ rigid_matrix.T
     return points[index], residual, n_in_ball
@@ -289,7 +291,7 @@ def register_session_pair(
     norms = residual.norm(dim=1)
     centre = [round(float(c), 1) for c in out.center]
     stats = (out.n_foreground, n_in_ball, points.shape[0], float(norms.mean()))
-    quantiles = torch.quantile(norms, torch.tensor([0.5, 0.95], dtype=norms.dtype)).tolist()
+    quantiles = robust_quantile(norms, (0.5, 0.95)).tolist()
     logger.info(
         "pair registered about RAS centre %s: |omega|=%.4f rad, |t|=%.2f mm; foreground %d, "
         "in ball %d, kept %d; residual mean/median/p95 = %.2f/%.2f/%.2f mm",

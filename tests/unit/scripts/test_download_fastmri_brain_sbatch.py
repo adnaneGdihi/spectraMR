@@ -232,6 +232,6 @@ def test_a_task_refuses_to_append_to_a_foreign_tail(tmp_path, s3) -> None:
 
 def test_the_header_names_the_account_not_a_partition_and_keeps_the_floor() -> None:
     text = SBATCH.read_text()
-    assert "#SBATCH --partition" not in text and "#SBATCH --account=johnsson" in text
+    assert "#SBATCH --partition" not in text and "\n#SBATCH --account=" in text
     assert "FLOOR_GB=${FLOOR_GB:-400}" in text
     assert "--dependency=afterany" in text

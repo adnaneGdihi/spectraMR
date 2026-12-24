@@ -238,3 +238,54 @@ class TestArtifactsRoundTripThroughTheAggregator:
         write_inference_run_summary(tmp_path, duration_sec=1.0)
         payload = json.loads((tmp_path / "run_summary.json").read_text())
         assert "iterations_per_sec" not in payload
+
+
+class TestDeclaredDataRange:
+    """`infer` scores with the arm's declared data_range, as validation does."""
+
+    def test_declared_range_reaches_the_metric(self, tmp_path):
+        pred = torch.full((1, 1, 16, 16), 0.5)
+        target = torch.zeros_like(pred)
+        values = {}
+        for data_range in (1.0, 2.0):
+            ev = InferenceEvaluator(["psnr"], data_range=data_range)
+            ev.observe(case_id="s", prediction=pred, target=target)
+            (outcome,) = ev.outcomes()
+            assert outcome.status == STATUS_COMPUTED
+            values[data_range] = outcome.values["s"]
+        # PSNR rises by 20*log10(2) when the declared range doubles.
+        assert values[2.0] - values[1.0] == pytest.approx(6.0206, abs=1e-3)
+
+    def test_metric_that_cannot_take_the_range_is_a_declared_skip(self, monkeypatch):
+        from spectramr.core.metrics import registry as registry_mod
+
+        monkeypatch.setattr(
+            registry_mod.MetricsRegistry, "get", lambda name, **kw: lambda pred, target: pred.mean()
+        )
+        ev = InferenceEvaluator(["mae"], data_range=2.0)
+        ev.observe(case_id="s", prediction=torch.ones(1, 1, 4, 4), target=torch.zeros(1, 1, 4, 4))
+        (outcome,) = ev.outcomes()
+        assert outcome.status == STATUS_SKIPPED
+        assert outcome.reason == "declared_data_range_not_accepted"
+
+
+def test_a_network_metric_is_built_once_for_all_cases(monkeypatch) -> None:
+    from spectramr.core.metrics import instance_reuse
+
+    built: list[str] = []
+
+    class _Net(torch.nn.Module):
+        def forward(self, prediction: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+            return (prediction - target).abs().mean()
+
+    def get(name: str, **kwargs: object) -> torch.nn.Module:
+        built.append(name)
+        return _Net()
+
+    monkeypatch.setattr(instance_reuse.MetricsRegistry, "get", get)
+    ev = InferenceEvaluator(["dists"])
+    for i in range(3):
+        ev.observe(case_id=str(i), prediction=torch.zeros(1, 1, 4, 4), target=torch.ones(1, 1, 4, 4))
+    assert built == ["dists"]
+    values = ev.outcomes()[0].values
+    assert values is not None and list(values.values()) == [1.0, 1.0, 1.0]

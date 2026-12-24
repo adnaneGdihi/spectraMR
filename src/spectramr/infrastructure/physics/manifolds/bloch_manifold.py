@@ -22,6 +22,7 @@ Idea 5 of TODO/audit/audit_plan_novel.md depends on this module.
 from __future__ import annotations
 
 import logging
+import math
 from typing import Final
 
 import torch
@@ -120,14 +121,7 @@ class BlochRelaxationManifold(RiemannianManifold):
         """
         if self._cached_grid is not None:
             return self._interpolate_metric_cache(theta)
-        original_shape = theta.shape
-        theta_flat = theta.reshape(-1, 3)
-        gs = []
-        for i in range(theta_flat.shape[0]):
-            g_i = self._fisher_at_single_point(theta_flat[i])
-            gs.append(g_i)
-        G = torch.stack(gs, dim=0).reshape(*original_shape[:-1], 3, 3)
-        return G
+        return self._fisher_at_points(theta.reshape(-1, 3)).reshape(*theta.shape[:-1], 3, 3)
 
     def refresh_metric_cache(self) -> None:
         """Re-tabulate the metric grid; call every N epochs.
@@ -147,15 +141,13 @@ class BlochRelaxationManifold(RiemannianManifold):
             axes.append(torch.linspace(lo, hi, R))
         m0, t1, t2 = torch.meshgrid(*axes, indexing="ij")
         grid_pts = torch.stack([m0, t1, t2], dim=-1).reshape(-1, 3)
-        gs = []
-        for i in range(grid_pts.shape[0]):
-            gs.append(self._fisher_at_single_point(grid_pts[i]))
-        cache = torch.stack(gs, dim=0).reshape(R, R, R, 3, 3)
-        self._cached_grid = cache
+        self._cached_grid = self._fisher_at_points(grid_pts).reshape(R, R, R, 3, 3)
 
     def _interpolate_metric_cache(self, theta: torch.Tensor) -> torch.Tensor:
         """Trilinear interpolation of the cached metric grid."""
         assert self._cached_grid is not None
+        if self._cached_grid.device != theta.device:
+            self._cached_grid = self._cached_grid.to(theta.device)
         R = self.cache_resolution
         bounds = self.cache_bounds
         original_shape = theta.shape
@@ -212,19 +204,12 @@ class BlochRelaxationManifold(RiemannianManifold):
         # M0 is parameterised θ_0, T1 is θ_1, T2 is θ_2.
         gap = theta[..., 1] - theta[..., 2]  # T1 - T2
         is_boundary = gap < _EPS
-        if not is_boundary.any():
-            return v
-        # outward normal of c(θ) = T2 - T1 is (0, -1, +1); normalise so the
-        # projection v - ⟨v, n̂⟩ n̂ removes exactly the component along n.
-        normal_raw = torch.tensor([0.0, -1.0, 1.0], dtype=v.dtype, device=v.device)
-        normal = normal_raw / normal_raw.norm()
-        dot = (v * normal).sum(dim=-1, keepdim=True)
-        projected = torch.where(
-            is_boundary.unsqueeze(-1),
-            v - dot * normal,
-            v,
-        )
-        return projected
+        # The outward unit normal of c(θ) = T2 - T1 is (0, -n, +n); the projection
+        # v - ⟨v, n̂⟩ n̂ removes exactly the component along it.
+        n = 1.0 / math.sqrt(2.0)
+        dot = n * v[..., 2] - n * v[..., 1]
+        tangent = torch.stack([v[..., 0], v[..., 1] + n * dot, v[..., 2] - n * dot], dim=-1)
+        return torch.where(is_boundary.unsqueeze(-1), tangent, v)
 
     def exp_map(
         self,
@@ -237,11 +222,10 @@ class BlochRelaxationManifold(RiemannianManifold):
         h = 1.0 / max(n_steps, 1)
         x = theta
         velocity = v
-        for _ in range(n_steps):
-            x_next = x + h * velocity
-            x_next = self._reflect_to_manifold(x_next)
-            velocity = self.project_tangent(x_next, velocity)
-            x = x_next
+        for step in range(n_steps):
+            if step:
+                velocity = self.project_tangent(x, velocity)
+            x = self._reflect_to_manifold(x + h * velocity)
         return x
 
     def log_map(
@@ -297,13 +281,12 @@ class BlochRelaxationManifold(RiemannianManifold):
 
     # ---- helpers ---------------------------------------------------- #
 
-    def _fisher_at_single_point(self, theta: torch.Tensor) -> torch.Tensor:
-        """Compute g(θ) at a single point via autograd of the Bloch signal."""
+    @torch.enable_grad()
+    def _fisher_at_points(self, theta: torch.Tensor) -> torch.Tensor:
+        """g(θ) of each row of ``[N, 3]``, via one autograd pass of the Bloch signal."""
         theta_req = theta.detach().clone().requires_grad_(True)
-        # Pseudo-image of shape [1, 1, 1, 1] containing this single voxel.
-        M0 = theta_req[0:1].reshape(1, 1, 1, 1)
-        T1 = theta_req[1:2].reshape(1, 1, 1, 1)
-        T2 = theta_req[2:3].reshape(1, 1, 1, 1)
+        # Pseudo-image batch [N, 1, 1, 1], one voxel per point.
+        M0, T1, T2 = (theta_req[:, d].reshape(-1, 1, 1, 1) for d in range(3))
         alpha = torch.tensor(self.flip_angle_rad, device=theta.device)
 
         def _bloch_fwd(t1: torch.Tensor, t2: torch.Tensor, pd: torch.Tensor) -> torch.Tensor:
@@ -321,18 +304,12 @@ class BlochRelaxationManifold(RiemannianManifold):
         if self.use_bloch_checkpoint:
             import torch.utils.checkpoint as torch_ckpt
 
-            signal = torch_ckpt.checkpoint(_bloch_fwd, T1, T2, M0, use_reentrant=False).reshape(1)
+            signal = torch_ckpt.checkpoint(_bloch_fwd, T1, T2, M0, use_reentrant=False)
         else:
-            signal = _bloch_fwd(T1, T2, M0).reshape(1)  # scalar signal
-        # Jacobian ∂s/∂θ (single output ⇒ one autograd.grad call).
-        grads = torch.autograd.grad(
-            outputs=signal,
-            inputs=theta_req,
-            create_graph=False,
-            retain_graph=False,
-        )[0]  # [3]
-        J = grads.unsqueeze(0)  # [1, 3]
-        g = (J.transpose(0, 1) @ J) / (self.sigma_signal**2)
+            signal = _bloch_fwd(T1, T2, M0)
+        # Each signal depends on its own row only, so the sum's gradient is every ∂s/∂θ.
+        J = torch.autograd.grad(signal.sum(), theta_req)[0]  # [N, 3]
+        g = (J.unsqueeze(-1) * J.unsqueeze(-2)) / (self.sigma_signal**2)
         # Add a small isotropic regulariser for numerical safety.
         g = g + 1e-6 * torch.eye(3, dtype=g.dtype, device=g.device)
         return g.detach()

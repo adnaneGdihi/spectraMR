@@ -41,3 +41,20 @@ def test_arms_declare_their_source(arm, source):
 
     settings = TrainingSettings.from_yaml(_ARMS / arm)
     assert settings.training.disentangled_vae.physics_source == source
+
+
+@pytest.mark.parametrize("family", [None, "vae", "disentangled"])
+def test_inference_family_is_optional_and_closed(family):
+    assert DisentangledVAEConfig(inference_family=family).inference_family == family
+
+
+def test_unknown_inference_family_raises():
+    with pytest.raises(ValidationError, match="inference_family"):
+        DisentangledVAEConfig(inference_family="reconstruction")
+
+
+def test_anatomy_reduction_defaults_to_the_old_literal_and_refuses_non_scalar():
+    assert DisentangledVAEConfig().anatomy_reduction == "mean"
+    assert DisentangledVAEConfig(anatomy_reduction="sum").anatomy_reduction == "sum"
+    with pytest.raises(ValidationError, match="anatomy_reduction"):
+        DisentangledVAEConfig(anatomy_reduction="none")

@@ -129,12 +129,6 @@ INTENTIONAL_EXEMPT: dict[str, str] = {
         "eigenvalue Laplacian via fftfreq), for the Helmholtz-Hodge decomposition. A "
         "PDE solver like conformal_geometry; fft2c would break the eigenvalue algebra."
     ),
-    "src/spectramr/models/losses/phase_stego_score.py": (
-        "Phase-only forward map FFT(exp(i*arg(x))) for a steganography-detection "
-        "statistic — a forward transform of the phase unit vector with no "
-        "reconstruction / k-space round-trip. Centering is irrelevant to the "
-        "spectral-energy statistic the score consumes."
-    ),
     "src/spectramr/core/metrics/srf_bound.py": (
         "Radial power-spectrum band energies of a REAL magnitude image (forward "
         "FFT only, no reconstruction). It does its own fftshift and builds the "
@@ -163,7 +157,6 @@ LEGACY_EXEMPT_BUDGET: dict[str, int] = {
     # torch.fft.* calls) — stale budget entry removed per the "drop the entry"
     # contract of test_legacy_budget_entries_still_violate.
     "src/spectramr/infrastructure/physics/dipole.py": 2,
-    "src/spectramr/infrastructure/physics/implementations/fft_operator.py": 8,
     "src/spectramr/infrastructure/physics/motion_correction.py": 3,
     "src/spectramr/infrastructure/physics/motion_simulation.py": 1,
     "src/spectramr/infrastructure/physics/qsm.py": 6,
@@ -463,16 +456,15 @@ def test_the_aliased_call_shape_is_out_of_scope_by_construction(
     ``5b982f331`` the corpus holds 20 such sites across 6 files: 16 NumPy
     calls on real image-domain features (the same class as the
     ``no_reference_extended`` / ``nr_texture`` exemptions) and 4 routed
-    through the SSOT's own ``FFTTransformer``. None is a violation of the
-    rule as written.
+    through the SSOT's own wrapper class. None is a violation of the rule as
+    written.
 
-    The four routed through ``FFTTransformer`` USED to reach its *uncentered*
-    family (``fft2`` -> ``fft_volume_spatial``, no shifts) rather than ``fft2c``
-    -- dossier D13 finding V1. #1350 resolved it: those call sites now use
-    ``fft2c`` / ``fftnc``, and the uncentered family was renamed
-    ``*_uncentered`` so no caller can reach it without naming the convention.
-    The remaining ``self.fft.*`` receivers this matcher cannot see are therefore
-    centred; the blindness is unchanged, what it hides is not.
+    The four wrapper calls USED to reach its *uncentered* family (``fft2`` ->
+    ``fft_volume_spatial``, no shifts) rather than ``fft2c`` -- dossier D13
+    finding V1. #1350 resolved it, and the wrapper class has since been retired:
+    every such site calls the ``fft_ops`` functions by name, which the matcher
+    does not need to see through. The blindness to aliased receivers is
+    unchanged.
 
     This test does not endorse the gap; it pins it, so the day someone widens
     the matcher to aliased receivers the change is deliberate and this is the

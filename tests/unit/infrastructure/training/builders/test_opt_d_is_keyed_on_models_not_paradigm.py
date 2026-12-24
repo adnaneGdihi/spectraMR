@@ -25,6 +25,7 @@ import pytest
 torch = pytest.importorskip("torch")
 import torch.nn as nn  # noqa: E402
 
+from spectramr.config.schemas.trainable_selection import TrainableSelectionSchema  # noqa: E402
 from spectramr.infrastructure.training.builders.optimization_builder import (  # noqa: E402
     OptimizationBuilder,
 )
@@ -56,6 +57,7 @@ class _Opt:
         self.optimizer = _Optimizer()
         self.scheduler = None
         self.mixed_precision = False
+        self.trainable = TrainableSelectionSchema()
 
 
 class _Training:
@@ -66,6 +68,7 @@ class _Training:
     """
 
     gan = None
+    strategy_class = None  # unset: the paradigm comes from training_mode
     max_iterations = 100
 
     def __init__(self, training_mode: str) -> None:

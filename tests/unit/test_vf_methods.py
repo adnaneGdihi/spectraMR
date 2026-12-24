@@ -419,7 +419,7 @@ class TestDynamicMRNeRF:
             num_frequencies=4,
             hidden_dim=32,
             num_layers=3,
-            im_size=(16, 16),
+            image_size=(16, 16),
         )
 
     def test_render_image_shape(self, nerf):

@@ -18,11 +18,8 @@ from typing import Any
 import torch
 from torch import nn
 
-from spectramr.config.schemas.training.pmps import (
-    AcquisitionParam,
-    ProtocolSamplingConfig,
-    TrainingConfigPairedSynthesis,
-)
+from spectramr.config.schemas.training.pmps import AcquisitionParam, ProtocolSamplingConfig
+from spectramr.config.schemas.training.pmps_blocks import PairedSynthesisConfig
 from spectramr.data.pmps_shard_writer import write_manifest, write_pair
 from spectramr.infrastructure.checkpointing.restore import weights
 from spectramr.infrastructure.training.schedulers.diffusion_scheduler import DiffusionScheduler
@@ -55,17 +52,15 @@ class SynthesisGeometry:
     width: int
 
 
-def require_paired_synthesis_config(training: Any) -> TrainingConfigPairedSynthesis:
-    """Validate the arm's ``training`` extras against the Stage-C schema, refusing unknown keys.
-
-    ``training:`` loads through ``TrainingStrategyConfigSchema`` (``extra="allow"``), so the
-    Stage-C keys arrive unvalidated; this is where they are read and checked.
-    """
-    extras = dict(getattr(training, "model_extra", None) or {})
-    unknown = sorted(set(extras) - set(TrainingConfigPairedSynthesis.model_fields))
-    if unknown:
-        raise ValueError(f"PairedSynthesisStrategy does not read training.{unknown}")
-    return TrainingConfigPairedSynthesis.model_validate(extras)
+def require_paired_synthesis_config(training: Any) -> PairedSynthesisConfig:
+    """The arm's validated ``training.paired_synthesis`` block; absent raises."""
+    block = getattr(training, "paired_synthesis", None)
+    if block is None:
+        raise ValueError(
+            "PairedSynthesisStrategy requires the training.paired_synthesis block "
+            "(n_synthetic_pairs, output_root, tissue_prior, corruption, ...)"
+        )
+    return block
 
 
 def _protocol(p: AcquisitionParam) -> dict[str, float]:
@@ -139,7 +134,7 @@ def run_paired_synthesis(
     prior: nn.Module,
     scheduler: DiffusionScheduler,
     residual_loss: nn.Module,
-    cfg: TrainingConfigPairedSynthesis,
+    cfg: PairedSynthesisConfig,
     geometry: SynthesisGeometry,
     provenance: dict[str, Any],
 ) -> dict[str, Any]:

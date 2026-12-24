@@ -10,7 +10,7 @@ from tests.utils.repo_scripts import require_repo_file
 
 
 def _net(**kw) -> LoRAModulationNet:
-    return LoRAModulationNet(width=24, n_blocks=2, **kw)
+    return LoRAModulationNet(width=24, num_blocks=2, **kw)
 
 
 def _f(b_s, b_t, n=2):
@@ -35,7 +35,7 @@ def test_forward_shape() -> None:
 def test_field_is_load_bearing_after_perturbation(width, n_blocks, spatial) -> None:
     # Pinned at BOTH toy and production dims (width=48,n_blocks=3) per the prior-review lesson.
     torch.manual_seed(0)
-    m = LoRAModulationNet(width=width, n_blocks=n_blocks, lora_rank=4).eval()
+    m = LoRAModulationNet(width=width, num_blocks=n_blocks, lora_rank=4).eval()
     _activate(m)
     x = torch.rand(2, 1, spatial, spatial)
     o1 = m(x, field_strength=torch.tensor([0.1, 0.1]), field_strength_target=torch.tensor([7.0, 7.0]))
@@ -47,7 +47,7 @@ def test_field_is_load_bearing_after_perturbation(width, n_blocks, spatial) -> N
 def test_rank_zero_is_field_blind_ablation(width, n_blocks, spatial) -> None:
     # lora_rank=0 -> the shared backbone ignores the field (the one-knob control); still
     # translates (non-degenerate), just field-agnostically. Pinned at production dims too.
-    m = LoRAModulationNet(width=width, n_blocks=n_blocks, lora_rank=0).eval()
+    m = LoRAModulationNet(width=width, num_blocks=n_blocks, lora_rank=0).eval()
     x = torch.rand(2, 1, spatial, spatial)
     o1 = m(x, field_strength=torch.tensor([0.1, 0.1]), field_strength_target=torch.tensor([7.0, 7.0]))
     o2 = m(x, field_strength=torch.tensor([3.0, 3.0]), field_strength_target=torch.tensor([1.0, 1.0]))
@@ -76,8 +76,8 @@ def test_freeze_field_is_param_matched_and_field_blind() -> None:
     # PARAM-MATCHED field-blind control (#17): identical params to the field-conditioned arm,
     # but the constant field makes the (active) adapter field-invariant.
     torch.manual_seed(0)
-    free = LoRAModulationNet(width=48, n_blocks=3, lora_rank=4, freeze_field=False)
-    frozen = LoRAModulationNet(width=48, n_blocks=3, lora_rank=4, freeze_field=True)
+    free = LoRAModulationNet(width=48, num_blocks=3, lora_rank=4, freeze_field=False)
+    frozen = LoRAModulationNet(width=48, num_blocks=3, lora_rank=4, freeze_field=True)
     assert sum(p.numel() for p in free.parameters()) == sum(p.numel() for p in frozen.parameters())
     _activate(frozen)
     frozen.eval()

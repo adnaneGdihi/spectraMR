@@ -124,7 +124,7 @@ class _LossAutoMock(MagicMock):
 
 
 def _build_env(strategy_key: str, device: torch.device) -> MagicMock:
-    """Thin re-use of the convergence env builder pattern."""
+    """Thin reuse of the convergence env builder pattern."""
     from spectramr.infrastructure.training.builders.optimization_builder import (
         OptimizationBuilder,
     )
@@ -216,7 +216,6 @@ def _build_env(strategy_key: str, device: torch.device) -> MagicMock:
     env.optimizers = {"opt_g": opt_g, "opt_d": opt_d}
     env.schedulers = {}
     env.losses = {}
-    env.physics = {}
     env.data_loaders = {}
     env.metrics = {}
     env.scaler = None

@@ -1,14 +1,12 @@
-"""``test/report.html`` holds the summary tables, the distributions and every slice."""
+"""The test pass writes its summary tables and distribution figure, and no HTML page."""
 
 from __future__ import annotations
-
-import json
 
 import pytest
 
 from spectramr.infrastructure.reporting.test_split.report import (
     DISTRIBUTIONS_PNG,
-    write_test_report,
+    write_test_outputs,
 )
 
 from .test_summary import _rows
@@ -16,15 +14,13 @@ from .test_summary import _rows
 pytestmark = pytest.mark.unit
 
 
-def test_the_page_carries_tables_figure_and_gallery(tmp_path) -> None:
+def test_tables_and_figure_without_a_page(tmp_path) -> None:
     _rows(tmp_path)
-    meta = tmp_path / "test_metrics.json"
-    meta.write_text(json.dumps({"manifest": "m.json", "n_cases": 4}))
-    page = write_test_report(tmp_path, meta).read_text()
-    assert (tmp_path / DISTRIBUTIONS_PNG).is_file()
-    assert "m.json" in page and "<h3>contrast</h3>" in page and "data-theme" in page
-    assert page.count("<img loading='lazy'") == 4 + 1  # every slice, plus the distributions figure
+    figure = write_test_outputs(tmp_path)
+    assert figure is not None and (tmp_path / DISTRIBUTIONS_PNG).is_file()
+    assert (tmp_path / "summary_by_group.csv").is_file()
+    assert not list(tmp_path.glob("*.html"))
 
 
-def test_no_rows_no_page(tmp_path) -> None:
-    assert write_test_report(tmp_path) is None
+def test_no_rows_no_figure(tmp_path) -> None:
+    assert write_test_outputs(tmp_path) is None

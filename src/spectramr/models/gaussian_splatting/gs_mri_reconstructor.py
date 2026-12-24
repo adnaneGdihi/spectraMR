@@ -24,14 +24,6 @@ class GSMRReconstructor(nn.Module):
         init_scale: float = 0.1,
         adaptive_hparams: dict | None = None,
     ):
-        """__init__.
-
-        Args:
-            volume_shape (tuple[int, int, int]): Description.
-            num_gaussians (int): Description.
-            init_scale (float): Description.
-            adaptive_hparams (Optional[dict]): Description.
-        """
         super().__init__()
         self.cloud = GaussianCloud(
             num_gaussians=num_gaussians,
@@ -53,22 +45,7 @@ class GSMRReconstructor(nn.Module):
         Args:
             k_coords: Coordinates in k-space.
             iter_step: Current training iteration (for adaptive control).
-            training: Whether to enable adaptive densification.
-
-        forward method for GSMRReconstructor.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            k_coords (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            iter_step (int): Expected input tensor.
-            training (bool): Expected input tensor.
-
-        Returns:
-            Complex[Tensor, 'B K']: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            training: Whether to enable adaptive densification."""
         # Batch learning:
         # We share the same single GaussianCloud across the batch (assuming single volume reconstruction)
         # OR is this learning a prior?

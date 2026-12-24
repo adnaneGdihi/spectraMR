@@ -39,7 +39,7 @@ class TestRegistration:
     def test_registered_name(self) -> None:
         assert "blurring_diffusion" in MODEL_REGISTRY
         entry = MODEL_REGISTRY["blurring_diffusion"]
-        assert entry["training_mode"] == "diffusion"
+        assert entry["mode"] == "diffusion"
 
     def test_constructible_with_no_args(self) -> None:
         # Factory path constructs with filtered kwargs; defaults must work.

@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from spectramr.cli import profile_cli
+from spectramr.cli import profile_child, profile_cli
 from spectramr.cli.profile_command import PROFILE_CHILD_OVERRIDES
 
 # ------------------------------------------------------------- registration
@@ -38,9 +38,9 @@ def test_profile_dispatches_to_the_handler():
 def test_profile_is_flagged_as_a_heavy_startup_command():
     """The parent loads the arm's config before it can resolve the run dir, so
     it pays the torch import too — without this the CLI looks frozen."""
-    from spectramr.cli.app import _HEAVY_STARTUP_COMMANDS
+    from spectramr.cli.startup_notice import HEAVY_STARTUP_COMMANDS
 
-    assert "profile" in _HEAVY_STARTUP_COMMANDS
+    assert "profile" in HEAVY_STARTUP_COMMANDS
 
 
 @pytest.mark.parametrize(
@@ -310,8 +310,8 @@ def test_an_unrecognized_crash_still_propagates_and_records(fake_run, monkeypatc
 
 
 _SRC = "/repo/src/spectramr"
-_TRAIN_FRAME = f"{_SRC}/pipelines/training_loop.py _execute_training_loop:812;"
-_VAL_FRAME = f"{_SRC}/pipelines/train.py _run_validation:1955;"
+_TRAIN_FRAME = f"{_SRC}/pipelines/training/loop/execute.py _execute_training_loop:812;"
+_VAL_FRAME = f"{_SRC}/pipelines/training/validation/run.py _run_validation:1955;"
 
 
 def _profile_with_stacks() -> str:
@@ -551,11 +551,11 @@ def test_a_hung_child_is_stopped_at_the_cap(tmp_path, monkeypatch):
     import sys
     import time
 
-    monkeypatch.setattr(profile_cli, "TIMEOUT_GRACE_S", 5)
+    monkeypatch.setattr(profile_child, "TIMEOUT_GRACE_S", 5)
     argv = [sys.executable, "-c", "import time; time.sleep(60)"]
     started = time.monotonic()
     code = profile_cli._run_child(argv, tmp_path / "log", timeout_s=0.5)
-    assert code == profile_cli.TIMEOUT_EXIT_CODE
+    assert code == profile_child.TIMEOUT_EXIT_CODE
     assert time.monotonic() - started < 30
 
 
@@ -563,11 +563,11 @@ def test_a_child_that_ignores_the_interrupt_is_killed_after_the_grace(tmp_path, 
     import sys
     import time
 
-    monkeypatch.setattr(profile_cli, "TIMEOUT_GRACE_S", 1)
+    monkeypatch.setattr(profile_child, "TIMEOUT_GRACE_S", 1)
     deaf = "import signal, time; signal.signal(signal.SIGINT, signal.SIG_IGN); time.sleep(60)"
     started = time.monotonic()
     code = profile_cli._run_child([sys.executable, "-c", deaf], tmp_path / "log", timeout_s=0.5)
-    assert code == profile_cli.TIMEOUT_EXIT_CODE
+    assert code == profile_child.TIMEOUT_EXIT_CODE
     assert time.monotonic() - started < 30
 
 
@@ -579,7 +579,7 @@ def test_a_grandchild_holding_the_output_pipe_is_stopped_at_the_cap(tmp_path, mo
     import sys
     import time
 
-    monkeypatch.setattr(profile_cli, "TIMEOUT_GRACE_S", 1)
+    monkeypatch.setattr(profile_child, "TIMEOUT_GRACE_S", 1)
     pid_file = tmp_path / "grandchild.pid"
     child = (
         "import subprocess, sys, time\n"
@@ -590,7 +590,7 @@ def test_a_grandchild_holding_the_output_pipe_is_stopped_at_the_cap(tmp_path, mo
     )
     started = time.monotonic()
     code = profile_cli._run_child([sys.executable, "-c", child], tmp_path / "log", timeout_s=1)
-    assert code == profile_cli.TIMEOUT_EXIT_CODE
+    assert code == profile_child.TIMEOUT_EXIT_CODE
     assert time.monotonic() - started < 30
     grandchild = int(pid_file.read_text())
     deadline = time.monotonic() + 5

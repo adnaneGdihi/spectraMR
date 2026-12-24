@@ -1,52 +1,145 @@
 """Per-rank CPU random streams that survive a checkpoint resume.
 
-Several strategies (SSDU split and noise, the EI group draw, the ambient
-diffusion split, the physics-equivariant SSL operator draw) own a
-``torch.Generator`` seeded from the config. Seeded identically on every rank,
-each rank draws the same split or group element at every step, so data
-parallelism divides the stochastic diversity by the world size; never saved,
-a requeued run replays the sequence from step 0. These helpers seed the stream
-per rank and carry its state through the base ``strategy_state_dict``, which
-saves the attributes a strategy names in ``checkpointed_streams``.
+Several strategies (SSDU split and noise, the EI group draw, the ambient diffusion split, the
+physics-equivariant SSL operator draw) own a ``torch.Generator`` drawn from the run's seed plan
+(``core.seeding``). Seeded identically on every rank, each rank would draw the same split or group
+element at every step, so the plan keys these streams by data rank. These helpers build the stream and
+carry its state through the base ``strategy_state_dict``, which saves the attributes a strategy names
+in ``checkpointed_streams``.
 
-The checkpoint holds rank 0's state only (rank 0 is the only process that
-reaches the save), the same constraint the global ``rng_state`` restore in
-``checkpointing.resume`` is rank-gated on. Rank 0 therefore resumes its
-saved stream exactly, and every other rank reseeds from a draw of that saved
-state offset by its rank: a deterministic continuation, distinct across ranks,
-that neither replays the rank's original sequence nor copies rank 0's.
+The checkpoint holds rank 0's state only (rank 0 is the only process that reaches the save). Rank 0
+resumes its saved stream exactly; every other rank reseeds from a digest of that saved state and its
+own rank (stream ``stream_resume``): a deterministic continuation, distinct across ranks, that neither
+replays the rank's original sequence nor copies rank 0's.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+import hashlib
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import replace
 from typing import Any
 
 import torch
 
-from spectramr.core.env import distributed_rank
-from spectramr.core.parallel_groups import current_dp_layout
+from spectramr.core.data_rank import data_rank
+from spectramr.core.seeding import SeedPlan, generator_from_seed, require_plan
 
-__all__ = ["generator_states", "rank_seeded_generator", "restore_generator_states", "stream_rank"]
+__all__ = [
+    "generator_states",
+    "restore_generator_states",
+    "run_plan",
+    "stacked_sample_draws",
+    "strategy_generator",
+    "validation_generator",
+    "validation_sample_generators",
+    "validation_sample_seeds",
+    "validation_seed",
+]
 
-_SEED_SPAN = 1 << 62
+
+def run_plan() -> SeedPlan:
+    """The run's installed seed plan, keyed to this process's data rank."""
+    return replace(require_plan(), data_rank=data_rank())
 
 
-def stream_rank() -> int:
-    """This process's data-parallel rank, ``0`` outside a distributed launch.
+def strategy_generator(
+    stream: str, component: str, split_root: int | None = None
+) -> torch.Generator:
+    """A CPU generator on ``stream`` (``strategy_rng`` or ``strategy_split``) for one component.
 
-    Ranks that share one data replica (tensor, context, spatial or pipeline peers)
-    must draw the same timesteps and masks, so a non-trivial mesh keys the stream by
-    data-parallel rank. Without an active mesh it is the global rank, read from the
-    launcher's environment so it is correct before ``init_process_group``.
+    ``split_root`` is a strategy's own ``split_seed`` field, which stands in for ``run.seeds.split``.
     """
-    layout = current_dp_layout()
-    return layout.rank if layout is not None else (distributed_rank() or 0)
+    plan = run_plan()
+    return (plan if split_root is None else replace(plan, split=split_root)).generator(
+        stream, component
+    )
 
 
-def rank_seeded_generator(seed: int) -> torch.Generator:
-    """A CPU generator seeded ``seed + rank``; single-process runs keep ``seed``."""
-    return torch.Generator(device="cpu").manual_seed(int(seed) + stream_rank())
+def validation_seed(component: str, batch: int = 0, split_root: int | None = None) -> int:
+    """The fixed seed of one component's validation draw for batch ``batch``, below 2**31."""
+    plan = run_plan()
+    plan = plan if split_root is None else replace(plan, split=split_root)
+    return plan.stream("validation_draw", component, int(batch)) % (2**31 - 2**16)
+
+
+def validation_generator(
+    component: str,
+    batch: int = 0,
+    device: str | torch.device = "cpu",
+    split_root: int | None = None,
+) -> torch.Generator:
+    return generator_from_seed(validation_seed(component, batch, split_root), device)
+
+
+def validation_sample_generators(
+    component: str, batch: Any, rows: int, split_root: int | None = None
+) -> list[torch.Generator]:
+    """One CPU generator per row, seeded by that row's ``(file_id, slice_index)`` alone.
+
+    A row's draw is then independent of the batch size and of its position in the batch.
+    ``rows`` a multiple of the ids (depth folded into the batch, depth-minor) keys each depth
+    plane by its index as well; whole volumes carry no ``slice_index`` and start at slice 0.
+
+    Raises:
+        ValueError: ``batch`` lacks ``file_id``, or ``slice_index`` for single slices, or they do
+            not divide ``rows``.
+    """
+    get = batch.get if hasattr(batch, "get") else (lambda _k: None)
+    ids = get("file_id")
+    ids = [ids] if isinstance(ids, str) else [str(i) for i in ids or ()]
+    slices = get("slice_index")
+    if slices is None and rows > len(ids) > 0:
+        slices = [0] * len(ids)
+    missing = ([] if ids else ["file_id"]) + (["slice_index"] if slices is None else [])
+    if missing:
+        raise ValueError(
+            f"The validation batch carries no {missing}, which key each sample's {component} "
+            "split; a batch-wide draw would make val_loss depend on the batch size."
+        )
+    slices = torch.as_tensor(slices).reshape(-1).tolist()
+    if len(ids) != len(slices) or rows % len(ids):
+        raise ValueError(
+            f"{rows} row(s) but {len(ids)} file_id(s) and {len(slices)} slice_index(es)."
+        )
+    depth = rows // len(ids)
+    plan = run_plan()
+    plan = plan if split_root is None else replace(plan, split=split_root)
+    return [
+        plan.generator(
+            "validation_draw", component, f"{fid}|{int(sl)}" + (f"|{j}" if depth > 1 else "")
+        )
+        for fid, sl in zip(ids, slices, strict=True)
+        for j in range(depth)
+    ]
+
+
+def validation_sample_seeds(
+    component: str, batch: Any, rows: int, split_root: int | None = None
+) -> list[int]:
+    """One int seed per row, the first draw of that row's :func:`validation_sample_generators` stream."""
+    gens = validation_sample_generators(component, batch, rows, split_root)
+    return [int(torch.randint(0, 2**31 - 1, (1,), generator=g)) for g in gens]
+
+
+def stacked_sample_draws(
+    draw: Callable[..., torch.Tensor],
+    sample_generators: Sequence[torch.Generator],
+    rows: int,
+    shape: tuple[int, ...],
+    batch_generator: torch.Generator | None = None,
+) -> torch.Tensor:
+    """``draw(shape)`` from each row's own generator, stacked on axis 1: ``(shape[0], rows, ...)``.
+
+    Raises:
+        ValueError: not one generator per row, or a batch generator passed as well.
+    """
+    if batch_generator is not None or len(sample_generators) != rows:
+        raise ValueError(
+            f"sample_generators needs one generator per sample ({rows}) and no batch "
+            f"generator; got {len(sample_generators)}, generator={batch_generator is not None}."
+        )
+    return torch.stack([draw(shape, generator=g) for g in sample_generators], dim=1)
 
 
 def generator_states(owner: Any, names: Iterable[str]) -> dict[str, torch.Tensor]:
@@ -62,7 +155,7 @@ def restore_generator_states(owner: Any, states: Mapping[str, torch.Tensor] | No
     """
     if not states:
         return
-    rank = stream_rank()
+    rank = data_rank()
     for name, state in states.items():
         generator = getattr(owner, name, None)
         if not isinstance(generator, torch.Generator):
@@ -75,7 +168,6 @@ def restore_generator_states(owner: Any, states: Mapping[str, torch.Tensor] | No
         if rank == 0:
             generator.set_state(saved)
             continue
-        source = torch.Generator(device="cpu")
-        source.set_state(saved)
-        base = int(torch.randint(0, _SEED_SPAN, (1,), generator=source))
-        generator.manual_seed((base + rank) % _SEED_SPAN)
+        digest = hashlib.blake2b(saved.numpy().tobytes(), digest_size=8).digest()
+        plan = SeedPlan(master=int.from_bytes(digest, "big") >> 1, data_rank=rank)
+        generator.set_state(plan.generator("stream_resume", name).get_state())

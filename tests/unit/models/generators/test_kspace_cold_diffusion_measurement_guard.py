@@ -37,10 +37,9 @@ _MODEL_KWARGS = {
     "sampling_steps": 28,
     "time_embedding_dim": 32,
     "num_physical_coils": 4,
-    "use_complex_conv": True,
     "activation": "complex",
     "force_pure_kspace": True,
-    "backbone_type": "complex_unet",
+    "backbone": {"type": "complex_unet"},
     "attention_type": "none",
     "process_type": "cold_diffusion",
     "dc_method": "hard",
@@ -52,6 +51,8 @@ _MODEL_KWARGS = {
     # generator now refuses to guess the domain (issue #1281).
     "kspace_log_scaled": False,
     "kspace_feature_norm": "rms",
+    # No S-map planes: the fixtures feed the 8 coil channels only.
+    "condition_with_smaps": False,
 }
 
 
@@ -68,6 +69,21 @@ def generator():
     torch.manual_seed(0)
     cls = MODEL_REGISTRY["kspace_cold_diffusion"]["class"]
     return cls(in_channels=8, out_channels=8, **_MODEL_KWARGS)
+
+
+@pytest.fixture(scope="module")
+def clip_only_generator():
+    """The output bound without DC: the one case a batch mismatch warns instead of raising."""
+    populate_model_registry()
+    torch.manual_seed(0)
+    cls = MODEL_REGISTRY["kspace_cold_diffusion"]["class"]
+    kwargs = {
+        **_MODEL_KWARGS,
+        "dc_method": "none",
+        "reverse_dc": "unconstrained",
+        "reverse_sampling_mode": "replace_freeze_dc",
+    }
+    return cls(in_channels=8, out_channels=8, **kwargs)
 
 
 def _measurement(batch: int = 2, size: int = 64):
@@ -90,36 +106,19 @@ def test_training_forward_raises_when_the_measurement_is_absent(generator) -> No
         generator(measured, torch.tensor([6, 6]), mask=mask)
 
 
-def test_batch_mismatch_warns_instead_of_raising(generator, caplog) -> None:
-    """A mismatch has a legitimate cause (D>1), so it must warn, not raise.
+def test_batch_mismatch_refuses_when_the_clip_is_declared(clip_only_generator) -> None:
+    """A declared ceiling that cannot be applied per sample must raise, not run unbounded.
 
-    Skipping the ceiling for a genuine 5-D batch was a priced decision that
-    predates this guard; raising would break every D>1 arm to fix a D=1 cohort's
-    problem. Only the silence was the defect.
+    A 5-D batch (D>1) flattens to B*D measurement rows; the per-sample ceiling cannot
+    broadcast onto it, so the declared bound refuses rather than silently dropping.
     """
     measured, mask = _measurement(batch=2)
+    generator = clip_only_generator
     generator.train()
-    generator._warned_measurement_batch = False
-    with caplog.at_level("WARNING"):
+    with pytest.raises(ValueError, match="cannot apply"):
         generator(
             measured, torch.tensor([6, 6]), mask=mask, kspace_measured=measured[:1]
         )
-    assert "cannot broadcast" in caplog.text
-
-
-def test_the_batch_mismatch_warning_is_emitted_once_per_instance(
-    generator, caplog
-) -> None:
-    """30,000 identical warnings would bury the log this exists to make readable."""
-    measured, mask = _measurement(batch=2)
-    generator.train()
-    generator._warned_measurement_batch = False
-    with caplog.at_level("WARNING"):
-        for _ in range(3):
-            generator(
-                measured, torch.tensor([6, 6]), mask=mask, kspace_measured=measured[:1]
-            )
-    assert caplog.text.count("cannot broadcast") == 1
 
 
 def test_the_bound_actually_holds_when_the_measurement_is_supplied(generator) -> None:
@@ -150,14 +149,44 @@ def test_the_bound_actually_holds_when_the_measurement_is_supplied(generator) ->
     )
 
 
-def test_eval_forward_is_unaffected(generator) -> None:
-    """The reverse sampler runs without a measurement and applies its own bound."""
+def test_eval_forward_without_the_measurement_refuses_when_dc_is_on(generator) -> None:
+    """The DC layer would be skipped in silence; the message names what is missing."""
+    measured, mask = _measurement()
+    generator.eval()
+    with torch.no_grad(), pytest.raises(ValueError, match=r"no `kspace_measured`.*generator_dc=False"):
+        generator(measured, torch.tensor([6, 6]), mask=mask)
+
+
+def test_eval_forward_runs_when_the_caller_owns_dc_or_passes_both(generator) -> None:
+    """The reverse sampler passes ``generator_dc=False``; a measured forward passes both."""
     measured, mask = _measurement()
     generator.eval()
     with torch.no_grad():
-        out = generator(measured, torch.tensor([6, 6]), mask=mask)
-    x_out = out[0] if isinstance(out, tuple) else out
-    assert torch.isfinite(x_out).all()
+        bare = generator(measured, torch.tensor([6, 6]), mask=mask, generator_dc=False)
+        both = generator(measured, torch.tensor([6, 6]), mask=mask, kspace_measured=measured)
+    for out in (bare, both):
+        x_out = out[0] if isinstance(out, tuple) else out
+        assert torch.isfinite(x_out).all()
+
+
+def test_a_declared_passthrough_without_the_measurement_refuses_in_both_modes() -> None:
+    """Reached past the DC guard only when no DC layer is built, so a stub drives it."""
+    from types import SimpleNamespace
+
+    from spectramr.models.generators.kspace_cold_diffusion.forward_dc import apply_dc
+
+    stub = SimpleNamespace(
+        dc_layer=None,
+        _dc_passthrough_size=4,
+        _train_reverse_operators=False,
+        _assert_measurement_reaches_declared_mechanisms=lambda *a: None,
+    )
+    x = torch.zeros(1, 8, 16, 16)
+    with pytest.raises(ValueError, match=r"dc_passthrough_center_size.*no kspace_measured and no mask"):
+        apply_dc(stub, True, {}, x)
+    with pytest.raises(ValueError, match=r"no kspace_measured, so"):
+        apply_dc(stub, True, {"mask": torch.ones(1, 1, 16, 16)}, x)
+    apply_dc(stub, False, {}, x)
 
 
 # --------------------------------------------------------------------------
@@ -204,6 +233,8 @@ def test_the_probe_hook_is_empty_when_no_mechanism_is_declared() -> None:
         if k not in ("output_kspace_clip_ratio", "output_kspace_clip_reference")
     }
     bare_kwargs["dc_method"] = "none"
+    bare_kwargs["reverse_dc"] = "unconstrained"
+    bare_kwargs["reverse_sampling_mode"] = "replace_freeze_dc"
     bare = cls(in_channels=8, out_channels=8, **bare_kwargs)
     assert bare.dc_layer is None, "dc_method='none' must disable model-internal DC"
     assert bare._output_kspace_clip_ratio is None
@@ -268,7 +299,7 @@ def test_the_hook_makes_the_declared_mechanisms_change_the_output(generator) -> 
             lambda *a, **k: None
         )
         try:
-            without = generator(measured, torch.tensor([14, 14]))
+            without = generator(measured, torch.tensor([14, 14]), mask=hook_kwargs["mask"])
         finally:
             generator._assert_measurement_reaches_declared_mechanisms = original
     a = with_dc[0] if isinstance(with_dc, tuple) else with_dc
@@ -288,7 +319,8 @@ def test_declared_dc_without_a_mask_raises_rather_than_skipping(generator) -> No
     """
     measured, _ = _measurement()
     generator.train()
-    with pytest.raises(ValueError, match="no `mask`"):
+    # Architecture v2 refuses any forward without the rung mask, before DC is reached.
+    with pytest.raises(ValueError, match="needs mask="):
         generator(measured, torch.tensor([14, 14]), kspace_measured=measured)
 
 
@@ -303,13 +335,71 @@ def test_the_output_clip_alone_does_not_require_a_mask() -> None:
     cls = MODEL_REGISTRY["kspace_cold_diffusion"]["class"]
     clip_only = dict(_MODEL_KWARGS)
     clip_only["dc_method"] = "none"
+    clip_only["reverse_dc"] = "unconstrained"
+    clip_only["reverse_sampling_mode"] = "replace_freeze_dc"
     model = cls(in_channels=8, out_channels=8, **clip_only)
     if model.dc_layer is not None:
         pytest.skip("dc_method='none' still built a DC layer; not this subject")
     assert model._output_kspace_clip_ratio is not None
-    measured, _ = _measurement()
+    measured, mask = _measurement()
     model.train()
     with torch.no_grad():
-        out = model(measured, torch.tensor([14, 14]), kspace_measured=measured)
+        # The backbone reads the rung mask on every forward; the clip itself does not.
+        out = model(measured, torch.tensor([14, 14]), kspace_measured=measured, mask=mask)
     x_out = out[0] if isinstance(out, tuple) else out
     assert torch.isfinite(x_out).all()
+
+
+# --------------------------------------------------------------------------
+# An M4Raw cohort arm trains through the sampler's per-call operators
+# --------------------------------------------------------------------------
+
+_ARM_11B = "experiments/inprogress/kspace_filling/experiment_11b_diff_varnet.yaml"
+
+
+def _shrunk_cohort_generator():
+    """experiment_11b's generator as the production resolver builds it, at test width.
+
+    Its backbone does DC internally (no ``dc_layer``) and it declares an output clip,
+    and as an M4Raw cohort arm it is built with ``train_reverse_operators``.
+    """
+    from spectramr.config.settings import TrainingSettings
+    from spectramr.infrastructure.builders.generator_kwargs import resolve_full_generator_kwargs
+    from spectramr.models.factories.model_factory import get_model_factory
+    from spectramr.models.registry import get_model_class
+
+    settings = TrainingSettings.from_yaml(_ARM_11B)
+    small = {**settings.model.model_kwargs, "base_channels": 8, "num_res_blocks": 1}
+    settings = settings.model_copy(
+        update={"model": settings.model.model_copy(update={"model_kwargs": small})}
+    )
+    model_type = settings.model.model_type
+    resolved = resolve_full_generator_kwargs(
+        settings, model_cls=get_model_class(model_type), device="cpu"
+    )
+    torch.manual_seed(0)
+    return get_model_factory().create_generator(
+        model_type,
+        in_channels=settings.model.in_channels,
+        out_channels=settings.model.out_channels,
+        _declared_keys=resolved.declared_keys,
+        **resolved.kwargs,
+    )
+
+
+def test_the_probe_hook_supplies_the_mask_the_per_call_operators_read() -> None:
+    """The training forward of a cohort arm needs ``kspace_measured`` AND ``mask``.
+
+    The hook gave the mask only to arms with a ``dc_layer`` or a passthrough, so
+    ``audit --probe`` on experiment_11b raised "per-call operators ... mask=absent".
+    """
+    from spectramr.models.diffusion.reverse_training import operators_in_training
+
+    gen = _shrunk_cohort_generator()
+    assert gen.dc_layer is None and operators_in_training(gen), "fixture no longer the 11b shape"
+    x = torch.randn(2, 8, 64, 64)
+    kwargs = gen.synthetic_forward_probe_kwargs(x)
+    assert {"kspace_measured", "mask"} <= set(kwargs)
+    gen.train()
+    out = gen(x, torch.tensor([3, 3]), **kwargs)
+    assert torch.isfinite(out[0] if isinstance(out, tuple) else out).all()

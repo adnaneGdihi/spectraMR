@@ -46,7 +46,7 @@ def test_ssdu_keys_registered_and_resolvable():
     )
 
     paths = TrainingStrategyFactory.STRATEGY_CLASS_PATHS
-    for key in ("self_supervised_reconstruction", "ssdu", "robust_ssdu"):
+    for key in ("ssdu", "robust_ssdu"):
         assert key in paths
         assert paths[key].endswith("ssdu_strategy.SSDUReconstructionStrategy")
 
@@ -157,3 +157,44 @@ class TestScoreStructuralZeros:
                 noisier2noise_correction=True,
                 noise_std_estimate=0.02,
             )
+
+
+def test_a_non_default_noise_model_is_refused_even_without_the_correction():
+    """Planted: ssdu.noise_model was read into the strategy and never used."""
+    with pytest.raises(ValidationError, match="nothing reads"):
+        SSDUTrainingConfigSchema(noise_model="ncchi_magnitude")
+
+
+# --- split density (SPEC-LIFECYCLE-001 S3) ----------------------------------
+def test_split_density_defaults_to_uniform_with_no_std():
+    cfg = SSDUTrainingConfigSchema()
+    assert cfg.split_density == "uniform" and cfg.split_density_std is None
+
+
+def test_gaussian_split_density_needs_its_std_and_uniform_refuses_one():
+    assert SSDUTrainingConfigSchema(split_density="gaussian", split_density_std=0.3).split_density_std == 0.3
+    for kwargs in (
+        {"split_density": "gaussian"},
+        {"split_density_std": 0.3},
+        {"split_density": "gaussian", "split_density_std": 0.0},
+        {"split_density": "poisson"},
+    ):
+        with pytest.raises(ValidationError):
+            SSDUTrainingConfigSchema(**kwargs)
+
+
+def test_the_split_grid_is_declared_from_the_training_block_alone():
+    from spectramr.config.schemas.training.base import TrainingStrategyConfigSchema
+
+    block = {"theta_fraction": 0.3, "num_masks": 4, "split_density": "gaussian", "split_density_std": 0.25}
+    ssdu = TrainingStrategyConfigSchema(ssdu=block).ssdu
+    assert ssdu.model_dump(include=set(block)) == block
+
+
+def test_acs_lines_defaults_to_zero_and_is_valid_under_either_density():
+    assert SSDUTrainingConfigSchema().acs_lines == 0
+    assert SSDUTrainingConfigSchema(acs_lines=24).acs_lines == 24
+    assert SSDUTrainingConfigSchema(split_density="gaussian", split_density_std=0.3, acs_lines=8).acs_lines == 8
+    for bad in (-1, 2.5, "many"):
+        with pytest.raises(ValidationError):
+            SSDUTrainingConfigSchema(acs_lines=bad)

@@ -1,0 +1,458 @@
+{
+ "eval_forward": {
+  "abs_sum": 67.65261406547506,
+  "dtype": "torch.float32",
+  "ramp_sum": 0.4298392412940445,
+  "shape": [
+   2,
+   4,
+   32,
+   32
+  ],
+  "sq_sum": 1.260881575597654,
+  "sum": -1.0663287297647912
+ },
+ "eval_forward_dc": {
+  "abs_sum": 3671.9940049100405,
+  "dtype": "torch.float32",
+  "ramp_sum": 29.79989114432697,
+  "shape": [
+   2,
+   4,
+   32,
+   32
+  ],
+  "sq_sum": 4558.265405488634,
+  "sum": -19.08121917238168
+ },
+ "num_parameters": 640584,
+ "state_dict": {
+  "backbone.backbone.bottleneck.activation.bias": [
+   1,
+   32,
+   1,
+   1
+  ],
+  "backbone.backbone.bottleneck.conv1.weight_imag": [
+   32,
+   16,
+   3,
+   3
+  ],
+  "backbone.backbone.bottleneck.conv1.weight_real": [
+   32,
+   16,
+   3,
+   3
+  ],
+  "backbone.backbone.bottleneck.conv2.weight_imag": [
+   32,
+   32,
+   3,
+   3
+  ],
+  "backbone.backbone.bottleneck.conv2.weight_real": [
+   32,
+   32,
+   3,
+   3
+  ],
+  "backbone.backbone.bottleneck_gain.proj.1.bias": [
+   16
+  ],
+  "backbone.backbone.bottleneck_gain.proj.1.weight": [
+   16,
+   256
+  ],
+  "backbone.backbone.downs.0.adapter.weight_imag": [
+   16,
+   8,
+   1,
+   1
+  ],
+  "backbone.backbone.downs.0.adapter.weight_real": [
+   16,
+   8,
+   1,
+   1
+  ],
+  "backbone.backbone.downs.0.downsample.0.weight_imag": [
+   16,
+   16,
+   3,
+   3
+  ],
+  "backbone.backbone.downs.0.downsample.0.weight_real": [
+   16,
+   16,
+   3,
+   3
+  ],
+  "backbone.backbone.downs.0.time_gain.proj.1.bias": [
+   16
+  ],
+  "backbone.backbone.downs.0.time_gain.proj.1.weight": [
+   16,
+   256
+  ],
+  "backbone.backbone.downs.0.unet_block.activation.bias": [
+   1,
+   16,
+   1,
+   1
+  ],
+  "backbone.backbone.downs.0.unet_block.fusion_proj.weight_imag": [
+   16,
+   32,
+   1,
+   1
+  ],
+  "backbone.backbone.downs.0.unet_block.fusion_proj.weight_real": [
+   16,
+   32,
+   1,
+   1
+  ],
+  "backbone.backbone.downs.0.unet_block.i_conv_1.conv.weight_imag": [
+   16,
+   16,
+   3,
+   3
+  ],
+  "backbone.backbone.downs.0.unet_block.i_conv_1.conv.weight_real": [
+   16,
+   16,
+   3,
+   3
+  ],
+  "backbone.backbone.downs.0.unet_block.i_conv_2.conv.weight_imag": [
+   16,
+   16,
+   3,
+   3
+  ],
+  "backbone.backbone.downs.0.unet_block.i_conv_2.conv.weight_real": [
+   16,
+   16,
+   3,
+   3
+  ],
+  "backbone.backbone.downs.0.unet_block.i_gn.proj.bias": [
+   16
+  ],
+  "backbone.backbone.downs.0.unet_block.i_gn.proj.weight": [
+   16,
+   256
+  ],
+  "backbone.backbone.downs.0.unet_block.k_conv_1.weight_imag": [
+   16,
+   16,
+   3,
+   3
+  ],
+  "backbone.backbone.downs.0.unet_block.k_conv_1.weight_real": [
+   16,
+   16,
+   3,
+   3
+  ],
+  "backbone.backbone.downs.0.unet_block.k_conv_2.weight_imag": [
+   16,
+   16,
+   3,
+   3
+  ],
+  "backbone.backbone.downs.0.unet_block.k_conv_2.weight_real": [
+   16,
+   16,
+   3,
+   3
+  ],
+  "backbone.backbone.final_conv.weight_imag": [
+   2,
+   8,
+   1,
+   1
+  ],
+  "backbone.backbone.final_conv.weight_real": [
+   2,
+   8,
+   1,
+   1
+  ],
+  "backbone.backbone.initial_conv.weight_imag": [
+   8,
+   8,
+   3,
+   3
+  ],
+  "backbone.backbone.initial_conv.weight_real": [
+   8,
+   8,
+   3,
+   3
+  ],
+  "backbone.backbone.time_mlp.0.bias": [
+   1024
+  ],
+  "backbone.backbone.time_mlp.0.weight": [
+   1024,
+   256
+  ],
+  "backbone.backbone.time_mlp.2.bias": [
+   256
+  ],
+  "backbone.backbone.time_mlp.2.weight": [
+   256,
+   1024
+  ],
+  "backbone.backbone.ups.0.adapter.weight_imag": [
+   16,
+   32,
+   1,
+   1
+  ],
+  "backbone.backbone.ups.0.adapter.weight_real": [
+   16,
+   32,
+   1,
+   1
+  ],
+  "backbone.backbone.ups.0.time_gain.proj.1.bias": [
+   16
+  ],
+  "backbone.backbone.ups.0.time_gain.proj.1.weight": [
+   16,
+   256
+  ],
+  "backbone.backbone.ups.0.unet_block.activation.bias": [
+   1,
+   16,
+   1,
+   1
+  ],
+  "backbone.backbone.ups.0.unet_block.fusion_proj.weight_imag": [
+   16,
+   32,
+   1,
+   1
+  ],
+  "backbone.backbone.ups.0.unet_block.fusion_proj.weight_real": [
+   16,
+   32,
+   1,
+   1
+  ],
+  "backbone.backbone.ups.0.unet_block.i_conv_1.conv.weight_imag": [
+   16,
+   16,
+   3,
+   3
+  ],
+  "backbone.backbone.ups.0.unet_block.i_conv_1.conv.weight_real": [
+   16,
+   16,
+   3,
+   3
+  ],
+  "backbone.backbone.ups.0.unet_block.i_conv_2.conv.weight_imag": [
+   16,
+   16,
+   3,
+   3
+  ],
+  "backbone.backbone.ups.0.unet_block.i_conv_2.conv.weight_real": [
+   16,
+   16,
+   3,
+   3
+  ],
+  "backbone.backbone.ups.0.unet_block.i_gn.proj.bias": [
+   16
+  ],
+  "backbone.backbone.ups.0.unet_block.i_gn.proj.weight": [
+   16,
+   256
+  ],
+  "backbone.backbone.ups.0.unet_block.k_conv_1.weight_imag": [
+   16,
+   16,
+   3,
+   3
+  ],
+  "backbone.backbone.ups.0.unet_block.k_conv_1.weight_real": [
+   16,
+   16,
+   3,
+   3
+  ],
+  "backbone.backbone.ups.0.unet_block.k_conv_2.weight_imag": [
+   16,
+   16,
+   3,
+   3
+  ],
+  "backbone.backbone.ups.0.unet_block.k_conv_2.weight_real": [
+   16,
+   16,
+   3,
+   3
+  ],
+  "backbone.backbone.ups.0.upsample_conv.weight_imag": [
+   16,
+   32,
+   3,
+   3
+  ],
+  "backbone.backbone.ups.0.upsample_conv.weight_real": [
+   16,
+   32,
+   3,
+   3
+  ],
+  "backbone.backbone.ups.1.adapter.weight_imag": [
+   8,
+   16,
+   1,
+   1
+  ],
+  "backbone.backbone.ups.1.adapter.weight_real": [
+   8,
+   16,
+   1,
+   1
+  ],
+  "backbone.backbone.ups.1.time_gain.proj.1.bias": [
+   8
+  ],
+  "backbone.backbone.ups.1.time_gain.proj.1.weight": [
+   8,
+   256
+  ],
+  "backbone.backbone.ups.1.unet_block.activation.bias": [
+   1,
+   8,
+   1,
+   1
+  ],
+  "backbone.backbone.ups.1.unet_block.fusion_proj.weight_imag": [
+   8,
+   16,
+   1,
+   1
+  ],
+  "backbone.backbone.ups.1.unet_block.fusion_proj.weight_real": [
+   8,
+   16,
+   1,
+   1
+  ],
+  "backbone.backbone.ups.1.unet_block.i_conv_1.conv.weight_imag": [
+   8,
+   8,
+   3,
+   3
+  ],
+  "backbone.backbone.ups.1.unet_block.i_conv_1.conv.weight_real": [
+   8,
+   8,
+   3,
+   3
+  ],
+  "backbone.backbone.ups.1.unet_block.i_conv_2.conv.weight_imag": [
+   8,
+   8,
+   3,
+   3
+  ],
+  "backbone.backbone.ups.1.unet_block.i_conv_2.conv.weight_real": [
+   8,
+   8,
+   3,
+   3
+  ],
+  "backbone.backbone.ups.1.unet_block.i_gn.proj.bias": [
+   8
+  ],
+  "backbone.backbone.ups.1.unet_block.i_gn.proj.weight": [
+   8,
+   256
+  ],
+  "backbone.backbone.ups.1.unet_block.k_conv_1.weight_imag": [
+   8,
+   8,
+   3,
+   3
+  ],
+  "backbone.backbone.ups.1.unet_block.k_conv_1.weight_real": [
+   8,
+   8,
+   3,
+   3
+  ],
+  "backbone.backbone.ups.1.unet_block.k_conv_2.weight_imag": [
+   8,
+   8,
+   3,
+   3
+  ],
+  "backbone.backbone.ups.1.unet_block.k_conv_2.weight_real": [
+   8,
+   8,
+   3,
+   3
+  ],
+  "backbone.backbone.ups.1.upsample_conv.weight_imag": [
+   8,
+   16,
+   3,
+   3
+  ],
+  "backbone.backbone.ups.1.upsample_conv.weight_real": [
+   8,
+   16,
+   3,
+   3
+  ],
+  "diffusion_num_timesteps": [],
+  "kspace_generator_arch_version": [],
+  "kspace_pe_gap_rule": [],
+  "network_kspace_units_none": [
+   1
+  ],
+  "output_residual_none": [
+   1
+  ],
+  "timestep_embedding_scale_unit_interval": [
+   1
+  ]
+ },
+ "train_forward": [
+  {
+   "abs_sum": 3671.9940049100405,
+   "dtype": "torch.float32",
+   "ramp_sum": 29.79989114432697,
+   "shape": [
+    2,
+    4,
+    32,
+    32
+   ],
+   "sq_sum": 4558.265405488634,
+   "sum": -19.08121917238168
+  },
+  {
+   "abs_sum": 67.65261406547506,
+   "dtype": "torch.float32",
+   "ramp_sum": 0.4298392412940445,
+   "shape": [
+    2,
+    4,
+    32,
+    32
+   ],
+   "sq_sum": 1.260881575597654,
+   "sum": -1.0663287297647912
+  }
+ ]
+}

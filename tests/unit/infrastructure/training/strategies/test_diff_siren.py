@@ -16,6 +16,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
+from spectramr.infrastructure.training.loop_state import LoopState  # noqa: E402
 from spectramr.infrastructure.training.strategies.diff_siren import (  # noqa: E402
     DIFFSirenStrategy,
 )
@@ -45,6 +46,7 @@ class _IdentityModel:
 
 def _strategy(lncc):
     s = DIFFSirenStrategy.__new__(DIFFSirenStrategy)
+    s.loop_state = LoopState()
     s.device = torch.device("cpu")
     s.env = SimpleNamespace(losses={})
     s.model = _IdentityModel()
@@ -85,3 +87,45 @@ def test_lncc_success_contributes_to_total() -> None:
     assert "loss_lncc" in out
     assert "g_total_loss" in out
     assert out["g_total_loss"].requires_grad
+
+
+def test_the_weighted_reconstruction_total_is_not_weighted_again(monkeypatch) -> None:
+    """The computer's total is already weighted; ``lambda_l1`` (default 10) multiplied it again."""
+    from spectramr.config.settings import TrainingSettings
+    from spectramr.infrastructure.training.strategies import diff_siren
+    from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+
+    settings = TrainingSettings.settings_from_dict(
+        {
+            "model": {"model_type": "unet"},
+            "data": {"dataset_type": "synthetic"},
+            "optimization": {},
+            "logging": {},
+            "losses": {
+                "policy": {"output_domain": "image"},
+                "image_losses": [{"name": "mse", "weight": 1.0}],
+            },
+        }
+    )
+    model = _IdentityModel()
+    env = SimpleNamespace(config=settings, generator=model, losses={"mse": torch.nn.MSELoss()})
+
+    def _bare_init(self, env=None, device=None, **_kw):
+        self.env, self.config, self.device = env, env.config, torch.device("cpu")
+
+    monkeypatch.setattr(BaseTrainingStrategy, "__init__", _bare_init)
+    s = DIFFSirenStrategy(env=env)
+    s.loop_state = SimpleNamespace(iteration=2000, loss_weight_overrides={})
+    pred_in, target = torch.randn(1, 1, 8, 8), torch.randn(1, 1, 8, 8)
+
+    out = s._compute_losses_impl(pred_in, target, epoch=0)
+    expected = torch.nn.functional.mse_loss(pred_in, target) + out["loss_lncc"]
+    torch.testing.assert_close(out["g_total_loss"].detach(), expected.detach())
+    assert diff_siren.LAMBDA_LNCC == 0.1 and s.curriculum_switch_epoch == 10
+
+
+def test_total_is_reconstruction_plus_weighted_lncc() -> None:
+    s = _strategy(lncc=lambda p, t: (p - t).abs().mean() + 1.0)
+    x = torch.randn(1, 1, 8, 8)
+    out = s._compute_losses_impl(x, x, epoch=0, batch=None)
+    assert torch.equal(out["g_total_loss"], out["loss_recon"] + out["loss_lncc"])

@@ -12,6 +12,7 @@ The probe is the locally-runnable, scientifically-rigorous proof that PR-CC
    outputs a (rho, T1, T2) parameter map (via ``predict_parameters`` or a
    3-channel forward); otherwise the residual would be ill-defined.
 
+Dispatched by ``spectramr audit --probe`` on an ``operation: phys_residual_conformal`` YAML.
 Returns a :class:`ProbeResult`; never raises (the audit CLI maps it to an exit
 code). A coverage/flagging violation or a non-param-map model returns
 ``passed=False, severity="error"`` -- a hard gate.
@@ -31,7 +32,7 @@ from spectramr.infrastructure.calibration.phys_residual_certificate import (
 from spectramr.infrastructure.validation.forward_probe import ProbeResult
 
 _CATEGORY = "phys_residual_conformal_coverage"
-_YAML_KEYS = ["training.phys_residual_conformal"]
+_YAML_KEYS = ["block"]
 
 
 def _phantom_params(device: Any, h: int = 24, w: int = 24) -> torch.Tensor:
@@ -97,8 +98,12 @@ def _check_param_map_model(config: Any, device: Any) -> tuple[bool, str]:
         )
 
 
-def phys_residual_conformal_probe(config: Any, device: str = "cpu") -> ProbeResult:
-    """Run the PR-CC Tier-2 mechanism + contract probe."""
+def phys_residual_conformal_probe(block: Any, config: Any, device: str = "cpu") -> ProbeResult:
+    """Run the PR-CC Tier-2 mechanism + contract probe.
+
+    ``block`` is the operation YAML's ``PhysResidualConformalOpConfig`` (or its dict); ``config`` the
+    source run's settings, which name the model whose contract is checked.
+    """
     t0 = time.perf_counter()
 
     def _fail(message: str, fix_hint: str | None = None, tb: str | None = None) -> ProbeResult:
@@ -115,18 +120,16 @@ def phys_residual_conformal_probe(config: Any, device: str = "cpu") -> ProbeResu
         )
 
     try:
-        cfg = getattr(getattr(config, "training", None), "phys_residual_conformal", None)
+        cfg = block
+        if isinstance(cfg, dict):
+            from spectramr.config.schemas.phys_residual_op import PhysResidualConformalOpConfig
+
+            cfg = PhysResidualConformalOpConfig.model_validate(cfg)
         if cfg is None:
             return _fail(
-                "no training.phys_residual_conformal block to probe.",
-                fix_hint="add a phys_residual_conformal block with tr_ms/te_ms.",
+                "no operation block to probe.",
+                fix_hint="declare block: with tr_ms/te_ms/default_b0/seed.",
             )
-        if isinstance(cfg, dict):
-            from spectramr.config.schemas.training.phys_residual_conformal import (
-                PhysResidualConformalConfig,
-            )
-
-            cfg = PhysResidualConformalConfig(**cfg)
 
         acquisition = {"TR": cfg.tr_ms, "TE": cfg.te_ms, "TI": cfg.ti_ms}
         alpha = cfg.alpha

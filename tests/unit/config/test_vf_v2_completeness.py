@@ -2,7 +2,7 @@
 
 The v2 standard (established by the cold-diffusion locus ablation and
 applied across the vf/ campaign) requires three deployment-matched
-validation fields to be present and enabled:
+validation fields:
 
 * ``validation.sampler_steps`` — equal to the deployment sampler steps.
   Without this, the validation curve at 10 steps optimistically
@@ -12,7 +12,7 @@ validation fields to be present and enabled:
   cold-diffusion paradigm pitfall where models overfit to the in-
   distribution severity curriculum.
 * ``validation.hallucination_test.enabled`` — feature-insertion sweep
-  for clinical defensibility.
+  for clinical defensibility, on exactly the arms whose strategy computes it.
 
 Plus every v2 YAML must validate cleanly through ``TrainingSettings``
 (the load-bearing entrypoint that the orchestrator uses).
@@ -21,6 +21,7 @@ Plus every v2 YAML must validate cleanly through ``TrainingSettings``
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -32,6 +33,11 @@ VF_DIR = Path(__file__).resolve().parents[3] / "experiments" / "inprogress" / "v
 
 def _v2_yamls() -> list[Path]:
     return tracked_yamls(VF_DIR, "*_v2.yaml", recursive=False)
+
+
+# Arms whose held-out operator is being built: empty since every vf/_v2 arm is served
+# (plans/f5b-held-out-operators-2026-11-20.md, cohort PR 6). It may only stay empty.
+_AWAITING_OPERATORS: frozenset[str] = frozenset()
 
 
 @pytest.fixture(scope="module", params=_v2_yamls(), ids=lambda p: p.name)
@@ -54,7 +60,7 @@ class TestV2Loads:
 
 
 class TestV2ValidationFields:
-    """The three plan-mandated validation fields must be present & set.
+    """The three plan-mandated validation fields are declared where they run.
 
     All three moved in phase 10a and are read here at their CANONICAL paths,
     resolved through ``RENAMES`` rather than transcribed::
@@ -88,23 +94,69 @@ class TestV2ValidationFields:
         )
         assert v2_settings.validation.sampling.steps >= 1
 
-    def test_held_out_severity_eval_enabled(
-        self, v2_settings: TrainingSettings
+    def test_held_out_evaluation_is_declared_where_it_can_run(
+        self, v2_yaml: Path, v2_settings: TrainingSettings
     ) -> None:
-        assert v2_settings.validation.gates.held_out_severity_eval is True, (
-            "validation.held_out_severity_eval=True is required by the "
-            "v2 standard so the cold-diffusion / multi-physics severity "
-            "grid is exercised at validation time."
+        """A declared held-out evaluation must evaluate something; an arm without one
+        must run a strategy that cannot serve held-out levels (declared = what runs)."""
+        from spectramr.infrastructure.training.strategy_factory import declared_strategy_class
+        from spectramr.infrastructure.training.utils.held_out_severity import (
+            declared_held_out_levels,
         )
 
-    def test_hallucination_test_enabled(
+        gates = v2_settings.validation.gates
+        cls = declared_strategy_class(v2_settings)
+        if gates.held_out_severity_eval:
+            served = cls is not None and bool(declared_held_out_levels(cls, v2_settings))
+            if v2_yaml.name in _AWAITING_OPERATORS:
+                assert not served, f"{v2_yaml.name} is now served; remove it from the pending set"
+                return
+            assert served, "held_out_severity_eval is on but no held-out levels are declared"
+            return
+        probe = v2_settings.model_copy(
+            update={
+                "validation": v2_settings.validation.model_copy(
+                    update={
+                        "gates": gates.model_copy(
+                            update={
+                                "held_out_severity_eval": True,
+                                "held_out_severity_grid": [1.25],
+                            }
+                        )
+                    }
+                )
+            }
+        )
+        from spectramr.infrastructure.training.utils.held_out_severity import held_out_blocker
+
+        assert cls is not None and held_out_blocker(cls, probe) is not None, (
+            f"{cls.__name__ if cls else '?'} can serve held-out levels; declare them"
+        )
+
+    def test_hallucination_test_is_enabled_exactly_where_it_is_computed(
         self, v2_settings: TrainingSettings
     ) -> None:
-        ht = v2_settings.validation.gates.hallucination_test
-        assert ht.enabled is True, (
-            "validation.hallucination_test.enabled=True is required by "
-            "the v2 standard (clinical-defensibility hook)."
-        )
+        from spectramr.infrastructure.training.strategy_factory import declared_strategy_class
+
+        cls: Any = declared_strategy_class(v2_settings)
+        assert cls is not None
+        blocker = cls.hallucination_test_blocker(v2_settings)
+        enabled = v2_settings.validation.gates.hallucination_test.enabled
+        assert enabled is (blocker is None), blocker or f"{cls.__name__} computes it; enable it"
+
+
+def test_the_tto_arm_builds_the_network_of_the_checkpoint_it_freezes() -> None:
+    """The warm start matches names and shapes, so a changed scan order would load silently."""
+    from spectramr.infrastructure.checkpointing.layout import CheckpointLayout
+
+    tto: Any = TrainingSettings.from_yaml(VF_DIR / "experiment_vf_tto_v2.yaml")
+    parent: Any = TrainingSettings.from_yaml(VF_DIR / f"{tto.checkpoint.produced_by_arm}.yaml")
+
+    best = CheckpointLayout.for_run(parent.training.output_dir).best_path(parent.checkpoint.format)
+    assert Path(tto.model.checkpoint_path) == best
+    assert tto.model.model_dump(exclude={"checkpoint_path"}) == parent.model.model_dump(
+        exclude={"checkpoint_path"}
+    )
 
 
 class TestProofArmsAreDropped:

@@ -1,9 +1,11 @@
 """Bloch-manifold Schrodinger bridge for ULF-to-HF translation (PR-4 / idea N-A).
 
-This is the **I2SB** bridge -- a stochastic interpolant whose endpoints are
-DATA rather than data-to-noise: ``x0`` is the ULF (ultra-low-field) source and
-``x1`` is the HF (high-field) target (Liu et al. 2023, *I2SB: Image-to-Image
-Schrodinger Bridge*). On top of the bridge velocity-matching objective we add
+This is the :class:`~.i2sb_strategy.I2SBStrategy` bridge (Liu et al. 2023, *I2SB:
+Image-to-Image Schrodinger Bridge*), whose velocity loss it shares through
+:class:`~.i2sb_strategy.BridgeVelocityLossMixin`; ``x1`` is the HF (high-field) target.
+``x0`` is the published ULF ``source`` endpoint when the batch carries one; the
+declared arm has none and bridges Gaussian noise to the image, in training and in
+validation alike (seeded per batch). On top of the bridge velocity-matching objective we add
 the part no published Schrodinger bridge has: a **Bloch-manifold-consistency**
 penalty that constrains the bridge's predicted clean endpoint to lie on the
 manifold of physically realizable spin signals.
@@ -58,15 +60,14 @@ strategy.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
-import torch.nn.functional as torch_functional
 
-from spectramr.data.batch_types import read_batch_field
 from spectramr.infrastructure.physics.manifolds import BlochRelaxationManifold
 
+from .i2sb_strategy import BridgeVelocityLossMixin
 from .stochastic_interpolants_strategy import StochasticInterpolantsStrategy
 
 # Default tabulated-metric resolution for the Bloch Fisher manifold. > 0 routes
@@ -77,7 +78,7 @@ from .stochastic_interpolants_strategy import StochasticInterpolantsStrategy
 _DEFAULT_BLOCH_CACHE_RESOLUTION = 16
 
 
-class BlochSchrodingerBridgeStrategy(StochasticInterpolantsStrategy):
+class BlochSchrodingerBridgeStrategy(BridgeVelocityLossMixin, StochasticInterpolantsStrategy):
     """I2SB data↔data bridge with a Bloch-manifold-consistency penalty.
 
     Args:
@@ -92,6 +93,8 @@ class BlochSchrodingerBridgeStrategy(StochasticInterpolantsStrategy):
             Must be a non-negative int — anything else **raises** (pitfall #15).
         **kwargs: Forwarded to :class:`StochasticInterpolantsStrategy`.
     """
+
+    capabilities = replace(StochasticInterpolantsStrategy.capabilities, paradigm="bloch_schrodinger_bridge")
 
     #: Loss ownership (issue #1918). mse_loss(pred, true_velocity) regresses the drift; declared
     #: ``losses.image_losses`` fold onto the endpoint estimate x1_hat = x0 + pred.
@@ -163,88 +166,13 @@ class BlochSchrodingerBridgeStrategy(StochasticInterpolantsStrategy):
         dist = self.manifold.geodesic_distance(pts, proj)  # [N]
         return (dist**2).mean()
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
-        gen = getattr(self.env, "generator", None)
-        # ``read_batch_field``, not ``isinstance(batch, dict)``: the loop delivers a
-        # ``TrainingBatch`` dataclass, so the isinstance leg is False and the
-        # ``else`` handed the WHOLE BATCH OBJECT on as if it were a tensor.
-        target = read_batch_field(batch, "target")
-        if gen is None or target is None:
-            return {"loss_total": torch.tensor(0.0, device=self.device)}
-
-        x1 = target
-        x0 = read_batch_field(batch, "source")
-        if x0 is None:
-            x0 = torch.randn_like(x1)
-
-        b = x1.shape[0]
-        t = torch.rand(b, device=x1.device).view(b, *([1] * (x1.dim() - 1)))
-        z = torch.randn_like(x1)
-        sigma_t = self._sigma(t)
-        sigma_dot = self._sigma_dot(t)
-
-        i_t = (1 - t) * x0 + t * x1 + sigma_t * z
-        true_velocity = (x1 - x0) + sigma_dot * z
-
-        # Dispatch via signature introspection (inherited from
-        # FlowMatchingStrategy); never except-TypeError to branch, so a genuine
-        # in-forward TypeError propagates instead of being silently retried.
-        if self._generator_accepts_time(gen):
-            pred = gen(i_t, t.flatten())
-        else:
-            pred = gen(i_t)
-
-        velocity_loss = torch_functional.mse_loss(pred, true_velocity)
-
-        # Predicted clean endpoint estimator: x0 + b_theta approx x1 (drift part).
-        x1_hat = x0 + pred
+    def _manifold_term(self, x1_hat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if self.lambda_bloch != 0.0:
-            bloch_loss = self._bloch_manifold_penalty(x1_hat)
+            raw = self._bloch_manifold_penalty(x1_hat)
         else:
-            # Trivial I2SB limit: skip the (potentially expensive) manifold
-            # back-prop entirely, but still report the key as zero.
-            bloch_loss = x1.new_zeros(())
-
-        total = velocity_loss + self.lambda_bloch * bloch_loss
-        components = {
-            "loss_sb_velocity": velocity_loss.detach(),
-            "loss_bloch_manifold": bloch_loss.detach(),
-        }
-        aux = self._apply_builder_image_losses(x1_hat, x1, components)
-        if aux is not None:
-            total = total + aux
-        return {"loss_total": total, **components}
-
-    @torch.no_grad()
-    def sample(
-        self,
-        velocity_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
-        x0: torch.Tensor,
-        n_steps: int = 50,
-        stochastic: bool = False,
-        epsilon: float = 0.1,
-    ) -> torch.Tensor:
-        """ULF→HF inference: Euler-integrate the bridge ODE from ``x0`` (ULF).
-
-        Inherits the stochastic-interpolant integrator: ``dx/dt = b(t, x)``
-        from ``t=0`` (source ``x0``) to ``t=1`` (HF estimate). ``stochastic``
-        adds the bridge diffusion term. The output has the same shape as
-        ``x0``.
-        """
-        return super().sample(
-            velocity_fn,
-            x0,
-            n_steps=n_steps,
-            stochastic=stochastic,
-            epsilon=epsilon,
-        )
+            # Trivial I2SB limit: skip the manifold back-prop but still report the key as zero.
+            raw = x1_hat.new_zeros(())
+        return self.lambda_bloch * raw, raw
 
 
 __all__ = ["BlochSchrodingerBridgeStrategy"]

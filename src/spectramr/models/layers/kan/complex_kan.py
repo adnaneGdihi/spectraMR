@@ -11,9 +11,11 @@ This effectively replaces the linear weights in ComplexConv2d with KAN functions
 import torch
 import torch.nn as nn
 
+from spectramr.models.initialization import kan_layer
 from spectramr.models.layers.kan.fastkanconv import FastKANConvLayer
 
 
+@kan_layer
 class ComplexFastKANConvLayer(nn.Module):
     """
     Complex-Valued FastKAN Convolution.
@@ -56,24 +58,6 @@ class ComplexFastKANConvLayer(nn.Module):
         dropout: float = 0.0,
         independent_components: bool = True,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            kernel_size (Union[int, tuple[int, int]]): Description.
-            stride (Union[int, tuple[int, int]]): Description.
-            padding (Union[int, tuple[int, int], str]): Description.
-            dilation (Union[int, tuple[int, int]]): Description.
-            groups (int): Description.
-            bias (bool): Description.
-            grid_min (float): Description.
-            grid_max (float): Description.
-            num_grids (int): Description.
-            kan_type (str): Description.
-            dropout (float): Description.
-            independent_components (bool): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -81,11 +65,6 @@ class ComplexFastKANConvLayer(nn.Module):
 
         # Helper to build a KAN layer
         def build_kan():
-            """build_kan.
-
-            Returns:
-                Any: Description.
-            """
             return FastKANConvLayer(
                 in_channels=in_channels,
                 out_channels=out_channels,
@@ -120,20 +99,7 @@ class ComplexFastKANConvLayer(nn.Module):
                or [B, Cin, H, W] (Complex64/128)
 
         Returns:
-            [B, 2*Cout, H, W] (Stacked Real/Imag)
-
-        forward method for ComplexFastKANConvLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            [B, 2*Cout, H, W] (Stacked Real/Imag)"""
         # 1. Parse Input
         if torch.is_complex(x):
             x_real = x.real

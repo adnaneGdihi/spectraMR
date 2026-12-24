@@ -99,3 +99,8 @@ class TestColdPLossesRegistryRouting:
         m, x_start, t = self._setup(monkeypatch)
         with pytest.raises(ValueError, match="Unsupported loss type"):
             m.p_losses(_ScaledIdentity(), x_start, t, loss_type="nope")
+
+
+def test_cold_diffusion_requires_explicit_device():
+    with pytest.raises(TypeError):
+        ChiSquareColdDiffusion(timesteps=4)

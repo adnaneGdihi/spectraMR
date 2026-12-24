@@ -535,7 +535,7 @@ class TestValidationSamplerSteps:
         # dropped and validation silently runs the full chain.
         import inspect
 
-        from spectramr.infrastructure.training.strategies.diffusion import (
+        from spectramr.infrastructure.training.strategies.diffusion.validation_keys import (
             _SAMPLER_STEP_PARAM_NAMES,
         )
 
@@ -924,3 +924,8 @@ def test_cfg_schedule_is_read_and_reaches_the_provenance_record():
     record = gen.cfg_guidance_record
     assert record["cfg_schedule"] == {"condition": {"type": "step", "high": 3.0, "low": 1.0}}
     assert gen._cfg.schedule.weight_at("condition", 0.0) == 3.0
+
+
+def test_no_volume_only_latent_shape_helper_on_a_2d_only_generator():
+    """The generator is 2-D only; a helper indexing a fifth axis had no caller and no valid input."""
+    assert not hasattr(LatentDiffusionGenerator, "get_latent_shape")

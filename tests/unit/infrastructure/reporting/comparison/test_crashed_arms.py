@@ -49,7 +49,7 @@ def cohort(tmp_path):
 
 def _compare(cohort, tmp_path, **kw):
     return generate_comparison(
-        [cohort], tmp_path / "cmp", formats=("png",), dpi=40, html_report=False, **kw
+        [cohort], tmp_path / "cmp", formats=("png",), dpi=40, **kw
     )
 
 

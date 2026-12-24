@@ -11,13 +11,16 @@ from __future__ import annotations
 import types
 
 import pytest
+from tests.utils.tkbn_oracle import tkbn_backend  # noqa: F401
 import torch
 
 from spectramr.infrastructure.distributed.owned_modules import OwnedParameter
 from spectramr.infrastructure.physics.fft_ops import fft2c
 from spectramr.infrastructure.physics.implementations.nufft_operator import NUFFTOperator
-from spectramr.infrastructure.training.strategies import pilot_strategy as pilot_mod
 from spectramr.infrastructure.training.strategies.pilot_strategy import PILOTStrategy
+
+
+pytestmark = pytest.mark.usefixtures("tkbn_backend")
 
 
 def _ns(**kw):
@@ -82,19 +85,11 @@ class TestPILOTSampledInput:
         b = s._sampled_input(_LR)
         assert not torch.allclose(a, b), "moving the trajectory did not change the UNet input"
 
-    def test_validation_grades_the_same_sampled_input(self, monkeypatch):
+    def test_validation_grades_the_same_sampled_input(self):
         s = _make_pilot(torch.nn.Parameter(torch.randn(8, 2) * 0.1))
-        seen: dict = {}
-        parent = PILOTStrategy.__mro__[1]
-
-        def _stub(self, input_batch, batch_context, **kw):
-            seen["x"] = input_batch
-            return input_batch
-
-        monkeypatch.setattr(parent, "_validation_forward", _stub, raising=False)
-        s._validation_forward(_LR, {})
-        assert torch.allclose(seen["x"], s._sampled_input(_LR))
-        assert not torch.allclose(seen["x"], _LR)
+        seen = s.undersampled_input(_LR, {})
+        assert torch.allclose(seen, s._sampled_input(_LR))
+        assert not torch.allclose(seen, _LR)
 
 
 class TestPILOTNufftRoundTrip:
@@ -104,7 +99,7 @@ class TestPILOTNufftRoundTrip:
         grid = torch.arange(-n // 2, n // 2, dtype=torch.float32) / n
         ky, kx = torch.meshgrid(grid, grid, indexing="ij")
         traj = torch.stack([kx.flatten(), ky.flatten()], dim=-1)
-        s = _wire_sampling(_make_pilot(torch.nn.Parameter(traj)), 1, n * n, (n, n))
+        s = _wire_sampling(_make_pilot(torch.nn.Parameter(traj, requires_grad=False)), 1, n * n, (n, n))
         image = torch.randn(1, 1, n, n, dtype=torch.complex64)
 
         samples = s._nufft.forward(image) / n
@@ -117,7 +112,7 @@ class TestPILOTNufftRoundTrip:
         grid = torch.arange(-n // 2, n // 2, dtype=torch.float32) / n
         ky, kx = torch.meshgrid(grid, grid, indexing="ij")
         traj = torch.stack([kx.flatten(), ky.flatten()], dim=-1)
-        s = _wire_sampling(_make_pilot(torch.nn.Parameter(traj)), 1, n * n, (n, n))
+        s = _wire_sampling(_make_pilot(torch.nn.Parameter(traj, requires_grad=False)), 1, n * n, (n, n))
         image = torch.randn(1, 1, n, n, dtype=torch.complex64)
         samples = s._nufft.forward(image) / n
         back = s._nufft.adjoint(samples, dcf=torch.ones(1, 1, n * n)) / n
@@ -130,7 +125,7 @@ class TestPILOTNufftRoundTrip:
 # ---------------------------------------------------------------------------
 #
 # 2026-05-31 audit bug — ``__init__`` used ``getattr(self.config.model.
-# model_kwargs, "n_shots", 16)``. ``model_kwargs`` is a ``dict[str, Any]``, so
+# model_kwargs, "num_shots", 16)``. ``model_kwargs`` is a ``dict[str, Any]``, so
 # getattr never finds the key as an attribute and always returns the 16/256
 # defaults — any YAML override of these knobs was a silent no-op. The fix uses
 # dict ``.get()``, validates ``> 0`` (raise, no silent fallback), and stamps
@@ -168,7 +163,7 @@ def _make_pilot_via_init(monkeypatch, *, model_kwargs, codesign_enabled=False, f
     config = _ns(
         model=_ns(model_kwargs=model_kwargs),
         acquisition=_ns(codesign=codesign),
-        data=_ns(sampling=_ns(patch_size=(256, 256, 1))),
+        data=_ns(sampling=_ns(patch_size=(256, 256, 1)), nufft_backend="torchkbnufft"),
         undersampling=_ns(adaptive=_ns(mask_learning_rate=1e-4)),
     )
 
@@ -190,7 +185,7 @@ class TestPILOTKnobsAreRead:
         the trajectory size. Pre-fix getattr() ignored these (4096 = 16*256);
         post-fix the trajectory has 8*64 = 512 points."""
         s = _make_pilot_via_init(
-            monkeypatch, model_kwargs={"n_shots": 8, "samples_per_shot": 64}
+            monkeypatch, model_kwargs={"num_shots": 8, "samples_per_shot": 64}
         )
         assert s._n_shots == 8
         assert s._samples_per_shot == 64
@@ -200,6 +195,18 @@ class TestPILOTKnobsAreRead:
             "uses the 16/256 defaults (4096 points)"
         )
         assert s._trajectory.shape == (512, 2)
+
+    def test_trajectory_is_frozen_when_codesign_is_disabled(self, monkeypatch):
+        s = _make_pilot_via_init(monkeypatch, model_kwargs={}, codesign_enabled=False)
+        assert not s._trajectory.requires_grad
+        # A frozen trajectory is not an owned module: DDP raises on a module with no trainable params.
+        assert "_trajectory" not in s._owned_modules
+
+    def test_the_owned_module_is_declared_only_with_codesign(self):
+        for enabled in (True, False):
+            cfg = _ns(acquisition=_ns(codesign=_ns(enabled=enabled)))
+            names = [n for n, _ in PILOTStrategy.owned_module_declarations(cfg)]
+            assert ("_trajectory" in names) is enabled
 
     def test_defaults_when_kwargs_absent(self, monkeypatch):
         """Empty model_kwargs → documented 16/256 defaults (4096 points)."""
@@ -212,9 +219,9 @@ class TestPILOTKnobsAreRead:
         """No silent fallback (pitfall #9): n_shots <= 0 must raise."""
         import pytest
 
-        with pytest.raises(ValueError, match="n_shots must be > 0"):
+        with pytest.raises(ValueError, match="num_shots must be > 0"):
             _make_pilot_via_init(
-                monkeypatch, model_kwargs={"n_shots": 0, "samples_per_shot": 64}
+                monkeypatch, model_kwargs={"num_shots": 0, "samples_per_shot": 64}
             )
 
     def test_non_positive_samples_per_shot_raises(self, monkeypatch):
@@ -223,7 +230,7 @@ class TestPILOTKnobsAreRead:
 
         with pytest.raises(ValueError, match="samples_per_shot must be > 0"):
             _make_pilot_via_init(
-                monkeypatch, model_kwargs={"n_shots": 4, "samples_per_shot": -3}
+                monkeypatch, model_kwargs={"num_shots": 4, "samples_per_shot": -3}
             )
 
 
@@ -305,16 +312,11 @@ class TestPILOTFeasibilityPhysicalUnits:
 
 
 class TestPILOTKnobs:
-    def test_nufft_is_required_and_raises_without_torchkbnufft(self, monkeypatch):
-        monkeypatch.setattr(pilot_mod, "TORCHKBNUFFT_AVAILABLE", False)
-        with pytest.raises(ImportError, match="torchkbnufft"):
-            _make_pilot_via_init(monkeypatch, model_kwargs={"n_shots": 2, "samples_per_shot": 8})
-
     def test_codesign_without_a_field_of_view_raises(self, monkeypatch):
         with pytest.raises(ValueError, match="field_of_view_m"):
             _make_pilot_via_init(
                 monkeypatch,
-                model_kwargs={"n_shots": 2, "samples_per_shot": 8},
+                model_kwargs={"num_shots": 2, "samples_per_shot": 8},
                 codesign_enabled=True,
                 fov_m=None,
             )

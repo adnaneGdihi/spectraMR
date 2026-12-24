@@ -45,6 +45,240 @@ where ``strategy: 'none'`` with ``fsdp.enabled: true`` would silently shard, or
 where ``strategy: 'fsdp'`` alone would raise only after the whole training
 environment had been built.
 
+Choosing a strategy
+-------------------
+
+The conditions below follow from what each backend splits and from what this framework
+accepts. Where one backend overtakes another in speed has not been measured here, so
+time both on your own arm before a long run.
+
+Every supported strategy
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+*Data parallelism* gives each GPU different samples. *Model parallelism* gives several GPUs
+parts of the same sample's work. They are two separate settings: ``parallel.strategy`` picks
+the data-parallel backend, and ``parallel.mesh`` adds model-parallel axes to ``ddp`` or
+``fsdp``. FSDP and ZeRO divide the stored model state between ranks, but each rank still
+runs the whole model on its own samples, so they are data parallelism.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 14 32 24
+
+   * - Setting
+     - Kind
+     - What each GPU holds
+     - Training strategies
+   * - ``strategy: none``
+     - none
+     - everything
+     - all
+   * - ``strategy: dp``
+     - data
+     - the whole model, a slice of the batch (one process)
+     - ``replicated``
+   * - ``strategy: ddp``
+     - data
+     - the whole model, its own batch
+     - ``replicated``
+   * - ``strategy: fsdp``; ``full_shard``, ``shard_grad_op``, ``hybrid_shard``
+     - data
+     - a shard of parameters, gradients and optimizer state, its own batch
+     - ``sharded``
+   * - ``strategy: fsdp``; ``no_shard``
+     - data
+     - the whole model, its own batch
+     - ``sharded``
+   * - ``strategy: deepspeed``; ``zero_stage: 0``
+     - data
+     - the whole model, its own batch
+     - ``replicated``
+   * - ``zero_stage: 1`` / ``2``
+     - data
+     - the parameters, and a shard of optimizer state (stage 2: and of gradients)
+     - ``replicated``
+   * - ``zero_stage: 3``
+     - data
+     - a shard of parameters, gradients and optimizer state
+     - ``sharded``
+   * - ``mesh.tensor``
+     - model
+     - some attention heads and MLP units of each block
+     - as its ``ddp`` or ``fsdp``
+   * - ``mesh.context``
+     - model
+     - part of the token sequence
+     - as its ``ddp`` or ``fsdp``
+   * - ``mesh.spatial``
+     - model
+     - a depth slab of the volume
+     - as its ``ddp`` or ``fsdp``
+   * - ``mesh.pipeline``
+     - model
+     - some cascades of an unrolled network
+     - ``pipelined`` (``reconstruction``)
+
+*Replicated* and *sharded* are what a training strategy declares it supports; see
+`Which training strategies run under which backend`_.
+
+**What combines.** Any one mesh axis with ``ddp`` or ``fsdp``, and ``tensor`` with
+``context``. ``fsdp`` with ``no_shard`` takes neither ``context`` nor ``spatial``. Every other
+pair of axes is refused, and so is a mesh axis with ``none``, ``dp``
+or ``deepspeed``.
+
+How ranks share an epoch
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+``spectramr_io`` owns the rule (``plane_shard``). Every rank computes the same shuffled order
+from the run seed and the pass, and rank ``r`` of ``N`` takes items ``r, r + N, ...``.
+Augmentation draws are keyed by the sample and not by the rank, so ``N`` ranks together serve
+the samples, with the same augmentations, that one rank would.
+
+- **Training** repeats a few items so every rank runs the same number of steps; unequal steps
+  would hang the job. A patch queue splits its subjects, and each rank fills its own queue.
+- **Validation** repeats nothing: the ranks together score each sample once, and a cap
+  (``validation.loader.num_batches``) covers the samples one rank would score. The reduced
+  metrics cover every rank; the cascading CSV covers rank 0's share. With
+  ``validation.loader.shard_across_ranks: false`` every rank scores the whole set, and
+  ``fsdp`` and ZeRO-3 require that.
+- **Test** is never split: every rank scores the whole set, so ``final_eval.json`` is complete.
+- ``data.loader.batch_size`` is per rank, so the global batch grows with ``N``.
+- Ranks that share a sample (mesh peers) take the same share.
+
+Refused above one data-parallel rank: a multi-domain order, a patch queue whose subjects give
+different patch counts, a training share smaller than one batch, and fewer sharded validation
+samples (after the cap) than ranks. The run's provenance records each
+loader's rank and world.
+
+Start from what limits the run:
+
+#. **Nothing: the arm fits and is fast enough.** Use ``none``. To run many arms, give each
+   its own GPU in a job array; that wastes nothing on communication.
+#. **Time per epoch, and the model fits on one GPU.** Use ``ddp``.
+#. **Memory, from parameters, gradients or optimizer state.** Use DeepSpeed ``zero_stage``
+   1 or 2, then ``fsdp`` or stage 3 if the parameters alone are too large.
+#. **Memory, from activations** (large slices, 3D volumes, long token sequences). No
+   data-parallel backend helps, because each rank still holds the activations of its own
+   batch. Lower ``data.loader.batch_size`` with gradient accumulation, use mixed precision
+   or gradient checkpointing, or split the model with a ``parallel.mesh`` axis.
+
+To tell the last two apart, compare the peak memory of a training step with the state
+memory in this table. It counts bytes per parameter on each rank, for Adam in float32 on
+``N`` data-parallel ranks, without activations and communication buffers. An EMA shadow
+adds 4 bytes, or ``4 / N`` under ``fsdp``.
+
+==============================  ==========  ==========  ============  ==============
+strategy                        parameters  gradients   Adam moments  total, N = 4
+==============================  ==========  ==========  ============  ==============
+``none``, ``ddp``, ZeRO-0       4           4           8             16
+ZeRO-1                          4           4           8 / N         10
+ZeRO-2                          4           4 / N       8 / N         7
+ZeRO-3, ``fsdp`` full shard     4 / N       4 / N       8 / N         4
+==============================  ==========  ==========  ============  ==============
+
+A model of 50 million parameters holds 0.8 GB of state under ``ddp``. Sharding it saves at
+most that much, which is little on a 16 GB card.
+
+Data-parallel backends
+~~~~~~~~~~~~~~~~~~~~~~
+
+.. list-table::
+   :header-rows: 1
+   :widths: 12 44 44
+
+   * - Strategy
+     - Serves best when
+     - Falls short when
+   * - ``none``
+     - The arm fits on one GPU; sweeps and ablations; debugging. Every training strategy
+       and optimizer runs under it.
+     - One GPU is too slow or too small.
+   * - ``dp``
+     - A quick trial on one node without a launcher. The loader's batch is split over the
+       GPUs, so the global batch does not change.
+     - Almost always slower than ``ddp``: one Python process drives every GPU, and the
+       model is copied again at each forward. One node only, no ``sync_batch_norm``, and
+       refused with a single visible GPU.
+   * - ``ddp``
+     - The model fits on one GPU and the goal is throughput. The default for several GPUs:
+       any optimizer, several optimizers (GANs), EMA and ``sync_batch_norm``.
+     - It saves no memory. The global batch grows with the rank count, so the learning rate
+       and sample budget need review. Small batches or a fast step leave communication
+       dominant, most of all between nodes. A parameter that gets no gradient needs
+       ``find_unused_parameters``, which costs time.
+   * - ``deepspeed`` stage 1 or 2
+     - Adam moments, and gradients at stage 2, are a large share of memory and the
+       parameters still fit. Diffusion arms can use it: their strategy declares
+       ``replicated``.
+     - One rank: it shards nothing and still pays for the engine and its buffers
+       (``reduce_bucket_size``). Adam, AdamW and Adagrad only. Two optimizers need
+       ``allow_multi_engine: true``, and deadlock if they step at different cadences.
+       ``sync_batch_norm`` is accepted but has no effect.
+   * - ``deepspeed`` stage 3
+     - The parameters themselves do not fit, or optimizer state has to move to the CPU or
+       NVMe.
+     - It adds a parameter gather to each forward and backward. Only training strategies
+       that declare ``sharded`` may use it, which excludes diffusion. Two optimizers and
+       ``torch.compile`` are refused. Leave EMA off: the config is accepted, but no code
+       gathers the parameters for the EMA update (from reading the code, not a run).
+   * - ``deepspeed`` with ``offload_optimizer``
+     - Stage 1 to 3 is still too large and host memory is free. Also useful on one GPU.
+     - Slower steps, bound by PCIe and by the job's CPU cores. Adam and AdamW only.
+       ZenFlow shortens the wait but takes over gradient accumulation, and at stage 3 it
+       cannot run a convolutional model.
+   * - ``fsdp``
+     - The same need as stage 3, in plain PyTorch: large transformers with
+       ``auto_wrap_policy: transformer_block``, sharded EMA, or a mesh axis beside it.
+       ``hybrid_shard`` keeps the parameter traffic inside a node.
+     - Models too small to repay the parameter gathers. Only ``sharded`` training
+       strategies, which excludes diffusion. Models with complex parameters run in float32
+       only. ``cpu_offload`` is expected to fail at the first gradient norm on NCCL, which
+       cannot reduce host tensors (not run on a GPU).
+
+Model-parallel axes
+~~~~~~~~~~~~~~~~~~~
+
+An axis splits one sample's work, so it is the remedy for activations. It needs ``ddp`` or
+``fsdp``, and each one fits few models:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 12 44 44
+
+   * - ``mesh`` axis
+     - Serves best when
+     - Falls short when
+   * - ``tensor``
+     - Wide DiT, U-ViT or HAT backbones, with many heads and large MLPs, on GPUs of one
+       node.
+     - Convolutional models have nothing to split and are refused. It adds an all-reduce to
+       every block, so a slow link between the peers dominates.
+   * - ``context``
+     - Long token sequences on DiT or U-ViT: high resolution or small patches.
+     - Each peer still holds the full keys and values, so memory does not fall by the full
+       factor. The token count must divide by the axis. HAT, gradient checkpointing and
+       ``torch.compile`` are refused.
+   * - ``spatial``
+     - 3D convolutional models whose volume does not fit on one GPU.
+     - 2D models. Thin slabs spend their time exchanging halos. Models with ``LayerNorm``,
+       ``sync_batch_norm`` and ``torch.compile`` are refused.
+   * - ``pipeline``
+     - Deep unrolled cascades (``nc_pdnet``, ``unrolled_reconstruction``) whose stages cost
+       about the same.
+     - Few or uneven cascades leave stages idle. EMA, gradient accumulation and
+       ``torch.compile`` are refused, and BatchNorm needs one microbatch. The speed-up on
+       GPUs is not measured.
+
+Across nodes
+~~~~~~~~~~~~
+
+Keep ``tensor``, ``context``, ``spatial`` and ``pipeline`` peers inside a node and let the
+data-parallel ranks span nodes: peers communicate inside every forward, while data-parallel
+ranks average gradients once per step. ``ddp`` and ZeRO-1 or 2 tolerate a slow network best.
+Stage 3 and full-shard ``fsdp`` gather parameters across it on every step, so prefer
+``hybrid_shard`` there. No strategy has been run on more than one node with NCCL in this
+framework yet.
+
 The device mesh
 ---------------
 
@@ -77,7 +311,8 @@ input gradient, and the weights after one SGD step), on every rank, with the wei
 required identical across the tensor group. Parameter names are unchanged and a
 checkpoint gathers to full shapes on save and slices on load, so it is interchangeable
 with an unsplit model's; saving is therefore entered by every rank. Tensor peers draw
-the same strategy random streams (timesteps, masks), keyed by data-parallel rank.
+the same strategy random streams (timesteps, masks), keyed by data-parallel rank. The first
+forward of a tensor, context or spatial run compares the peers' inputs and raises if they differ.
 
 Under ``fsdp`` the split comes first and ``fully_shard`` then shards over the
 data-parallel dims of the same mesh only (``dp_shard``, or ``dp_replicate x dp_shard``
@@ -156,7 +391,8 @@ The generator's convolutions, norms and upsamplers are converted to their
 depth-split forms, which exchange halos and reduce statistics over the ``sp``
 group; the converted model must then reproduce the unsplit model on a synthetic
 volume (``parallel.spatial_probe_shape``, else ``data.sampling.patch_size``) before
-training starts, or the run raises. Every peer gathers the split outputs, so the
+training starts, or the run raises. A float32 disagreement is settled in float64, because
+rounding at a ReLU or max-pool tie moves whole gradient entries. Every peer gathers the split outputs, so the
 loss sees the full volume, and the gather's backward scales this peer's slab of
 the gradient by ``N``. Averaging the gradients over ``dp x sp`` then gives the
 unsplit gradient.
@@ -198,7 +434,7 @@ FSDP2 reduce-scatter them under ``fsdp`` (the stage is sharded over its data-par
 group), and clips by the norm summed over every stage. Checkpoints gather the stages
 into the unsplit model's keys, so ``spectramr infer`` loads them single-process; resuming
 needs the same pipeline size. Only a strategy declaring ``"pipelined"`` in its own
-``parallel_compat`` may run it (``reconstruction`` does), in float32 or mixed precision,
+``parallel_compat`` may run it (``reconstruction`` and ``physics_driven`` do), in float32 or mixed precision,
 without EMA, compile, gradient accumulation, CPU offload, or another model-parallel
 axis (the cascades are 2-D and have no token trunk, see above). Every other combination
 raises at audit or build.
@@ -252,8 +488,17 @@ declaration honoured, not a downgrade.
 The launcher does **not** rewrite ``parallel.strategy``. Forcing it to ``"ddp"``
 on every distributed launch would make ``fsdp`` and ``deepspeed`` unreachable
 from this entry point, overwriting the declaration before dispatch ever saw it.
-``num_devices``/``num_nodes`` *are* overwritten, because those are observed
-facts about the launcher rather than declarations.
+``num_devices``/``num_nodes`` are overwritten with the observed counts. When the
+YAML authors either one, the launch must match it first, or ``train-distributed``
+raises ``DeclaredWorldSizeError``. ``data.loader.batch_size`` is per rank, so the
+rank count fixes the arm's global batch and sample budget: an arm written for
+2 GPUs at batch 2 that starts on one GPU would train half its samples. An arm
+that leaves both unset keeps the observed counts.
+
+An array campaign grants every task the same ``slurm_defaults.gpus``.
+``campaign submit`` therefore refuses an array whose grant differs from an
+arm's ``parallel.num_devices``, and a multi-GPU array whose arm declares none.
+Put arms with a different rank count in their own campaign.
 
 There is no auto-detection. A config that names a strategy will not start a
 process group on its own, and forgetting ``torchrun`` is an **error** for every
@@ -324,12 +569,22 @@ When ``RANK`` is unset but ``WORLD_SIZE`` is declared (a hand-rolled ``srun``
 without ``torchrun``), the rank is read from ``SLURM_PROCID``. Without a declared
 ``WORLD_SIZE`` it is not, because ``srun -n N`` then runs N independent jobs.
 
-Under DDP/FSDP/DeepSpeed each loader is rebuilt around a ``DistributedSampler``.
-The rewrap keeps the source loader's generator, timeout, multiprocessing context
-and pin-memory device, refuses a loader built with a custom ``batch_sampler``, and
-logs a warning when it replaces a custom sampler.
+Under DDP/FSDP/DeepSpeed each training loader serves its rank's share of its own order (see
+`How ranks share an epoch`_). A loader with a custom sampler or ``batch_sampler`` is refused.
 
-The one custom sampler it does not replace is the MRIxFields
+The validation loader is split the same way by default, so each rank scores 1/N
+of the validation set and the per-R cascading CSV (written by rank 0) covers rank
+0's share. Set ``validation.loader.shard_across_ranks: false`` to keep it whole:
+every rank then scores the batches a single-GPU run would, which makes a
+multi-GPU arm's selection comparable with its single-GPU siblings at single-GPU
+validation cost. Only DDP, FSDP and DeepSpeed read the switch; the other
+strategies never split validation. Sharded validation gives each sample to exactly
+one rank (no padding), and the reduced metric is the sample-weighted mean. Under
+FSDP and under ZeRO-3 the forward gathers parameters across ranks, so a rank with
+fewer batches would hang its peers: those strategies refuse ``shard_across_ranks:
+true`` at config load and at build, and need ``false`` declared.
+
+The one custom sampler it does not replace is
 ``VolumeBlockedSliceSampler``, whose volume-blocked order is what keeps slice
 expansion affordable. Each rank gets a **static share of the containers**: those
 that share a volume stay together, so a volume is decoded on one rank rather than
@@ -504,7 +759,8 @@ refused elsewhere rather than advertised and ignored.
 ZeRO-3, DeepCompile and ZenFlow
 -------------------------------
 
-All three are wired and declarable. Each carries one non-obvious way to get a
+All three are wired and declarable, but not together: ZenFlow needs the optimizer on
+the CPU and DeepCompile needs it on the GPU. Each carries one non-obvious way to get a
 *successful run of a different experiment*, so read the note that goes with it.
 
 .. code-block:: yaml
@@ -517,9 +773,9 @@ All three are wired and declarable. Each carries one non-obvious way to get a
        offload_optimizer: 'cpu'
        stage3_gather_16bit_weights_on_model_save: true
 
-       compile:                 # DeepCompile
-         enabled: true
-         passes: ['z3']
+       # compile:               # DeepCompile: only with offload_optimizer: 'none'
+       #   enabled: true
+       #   passes: ['z3']
 
        zenflow:                 # importance-aware offloaded updates
          enabled: true
@@ -551,6 +807,22 @@ cannot.
 parameter-partitioning collectives and therefore requires ``zero_stage: 3``;
 ``z1`` targets stage 1/2. The schema rejects a mismatch.
 
+*DeepSpeed compiles a small library on first use.* It needs a C++ compiler and
+``nccl.h``; the header comes with the pip NCCL package torch installs, and the
+build is pointed at it. If the build fails, the audit and the training start both
+report the compiler's error, before the engine is built.
+
+*The optimizer must stay on the GPU.* DeepCompile leaves its gradients where an offloaded
+optimizer never reads them. On DeepSpeed 0.19.6 a small network then keeps exactly its
+starting loss for 200 steps, at stages 1, 2 and 3, with no error. The schema refuses
+``compile.enabled`` with any ``offload_optimizer`` other than ``none``.
+
+*Measured on one V100, 400 steps.* On b3 (``z1``) DeepCompile trains to the same loss,
+but steps 100-400 take 96.8 s against 97.8 s without it, and the run spends several more
+minutes compiling. Time an arm before turning it on. Under ``z3``, b4 fails at the first
+step with ``mat2 must be a matrix, got 1-D tensor``: the pass fetches sharded weights
+inside the compiled graph, so a layer that runs outside it sees an empty weight.
+
 **ZenFlow requires CPU offload, and takes over gradient accumulation.**
 It ranks gradient columns by importance, applies the top ``topk_ratio`` every
 step and the remainder every ``update_interval`` steps, so the offloaded
@@ -578,10 +850,12 @@ field, and DeepSpeed branches on ``zenflow_config == None``. Emitting
 ``"zenflow": {}`` for a disabled block would construct a full-default config and
 turn ZenFlow **on**, so the generator omits the key entirely.
 
-The full-stack reference arm is
-``workflow_baselines/b4_..._zero3_deepcompile_zenflow.yaml``. Unlike b2/b3 it is
-**not** a single-knob comparison against b1 — three mechanisms co-vary — so use
-b3 (ZeRO-2 alone) as the intermediate when attributing a delta.
+**ZenFlow under ZeRO-3 cannot run a convolutional model.** DeepSpeed transposes every
+weight that is not 1-D, which fails on a convolution kernel. The engine builder refuses
+the pair and names the weights; turn ZenFlow off, or use ``zero_stage: 2``.
+
+The ZeRO-3 reference arm is ``workflow_baselines/b4_..._zero3_offload.yaml``: b1 with
+sharded parameters and the optimizer on the CPU, without ZenFlow or DeepCompile.
 
 Two limitations to know before committing GPU time:
 
@@ -642,7 +916,7 @@ would train its own copy of those parameters, and DeepSpeed's ZeRO optimizers ha
 declares both tokens; diffusion declares ``replicated``.
 
 A strategy whose owned parameters exist only under some configuration
-(``model.conditioning.enabled`` via the conditioning mixin, ``uncertainty.enabled`` in
+(``model.conditioning.enabled`` via the conditioning mixin, a ``masked_uncertainty_multi_contrast`` loss entry in
 GeoMamba-ULF, ``uncertainty_weighting`` in the one-shot multi-parameter strategy) is
 left undeclared: the declaration is per class, so the audit cannot tell the two cases
 apart yet.
@@ -666,7 +940,8 @@ goes now is a property of the backend:
                                       recommended order
 ``deepspeed`` z0/1/2   after Stage A  ``initialize()`` must receive an
                                       already-compiled module
-``deepspeed`` z3       **refused**    measured crash; use DeepCompile instead
+``deepspeed`` z3       **refused**    measured crash; DeepCompile is the only
+                                      option, for a model with no graph break
 =====================  =============  =============================================
 
 The measurements behind each row are in

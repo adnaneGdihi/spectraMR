@@ -32,7 +32,7 @@ from torch import Tensor
 from spectramr.core.metrics.evaluation_metrics import BaseMetric
 from spectramr.core.metrics.registry import register_metric
 
-Image = torch.Tensor
+type Image = torch.Tensor
 
 
 def _to_numpy(t: Tensor) -> np.ndarray:
@@ -65,7 +65,7 @@ def _equal_width_ece(confs: np.ndarray, correct: np.ndarray, n_bins: int) -> flo
 # ── PR-8a Brier score ────────────────────────────────────────────────────────
 
 
-@register_metric("brier_score", aliases=["brier", "brier_loss"])
+@register_metric("brier_score")
 class BrierScore(BaseMetric):
     r"""Brier score — mean squared error between predicted probabilities and
     the (binary / one-hot) outcomes.
@@ -96,7 +96,7 @@ class BrierScore(BaseMetric):
 # ── PR-8b Adaptive ECE (equal-mass / quantile bins) ──────────────────────────
 
 
-@register_metric("adaptive_ece", aliases=["aece", "adaptive_calibration_error"])
+@register_metric("adaptive_ece")
 class AdaptiveECE(BaseMetric):
     r"""Adaptive ECE — ECE with equal-**mass** bins instead of equal-width.
 
@@ -158,7 +158,7 @@ class AdaptiveECE(BaseMetric):
 # ── PR-8c Classwise ECE (multi-class calibration) ─────────────────────────────
 
 
-@register_metric("classwise_ece", aliases=["cwece", "class_wise_ece"])
+@register_metric("classwise_ece")
 class ClasswiseECE(BaseMetric):
     r"""Classwise ECE — mean over classes of the per-class (one-vs-rest) ECE.
 

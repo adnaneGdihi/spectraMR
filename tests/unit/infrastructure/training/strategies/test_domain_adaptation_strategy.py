@@ -46,31 +46,6 @@ class SimpleDomainDiscriminator(nn.Module):
         return torch.sigmoid(self.fc(x))
 
 
-@pytest.fixture(autouse=True)
-def _patch_loss_builder():
-    """Stub LossBuilder so the strategy's UnifiedGANLossComputer (built at
-    construction) does not exercise real loss-building on the incompatible
-    MagicMock config. The 2026-07-01 L1 fix made that computer fail loud on an
-    invalid config instead of swallowing the error; the reconstruction terms it
-    would build are not what these tests assert (they check the separately-
-    computed domain-discriminator loss)."""
-    builder = MagicMock()
-    bi = builder.return_value
-    for _m in (
-        "build_reconstruction_losses",
-        "build_adversarial_losses",
-        "build_regularization_losses",
-        "build_physics_losses",
-        "build_latent_losses",
-    ):
-        getattr(bi, _m).return_value = bi
-    bi.build.return_value = {}
-    with patch(
-        "spectramr.infrastructure.training.builders.loss_builder.LossBuilder", builder
-    ):
-        yield
-
-
 @pytest.fixture
 def mock_domain_adaptation_state() -> MagicMock:
     """Create mock training state for domain adaptation."""
@@ -78,6 +53,8 @@ def mock_domain_adaptation_state() -> MagicMock:
     state.device = torch.device("cpu")
     state.step = 0
     state.epoch = 0
+    # The director's stack; these tests assert the domain-discriminator loss only.
+    state.losses = {}
 
     # Mock config
     state.config = MagicMock()
@@ -89,6 +66,7 @@ def mock_domain_adaptation_state() -> MagicMock:
     state.config.optimization.precision.enabled = False
     # schema defaults; bare MagicMock fails StandardOptimizerStepper's raise-on-unknown
     state.config.optimization.gradient.clip.enabled = False
+    state.config.optimization.gradient.activation_offload = "none"
     state.config.optimization.gradient.clip.method = "norm"
     state.config.optimization.gradient.clip.value = 1.0
     # mixed_precision.py validates amp_dtype against a fixed set; a bare
@@ -124,6 +102,7 @@ def mock_domain_adaptation_state() -> MagicMock:
     state.config.losses.reconstruction.warmup_iterations = 0
     state.config.losses.gan = MagicMock()
     state.config.losses.gan.enable_adversarial = False
+    state.config.losses.gan.lambda_domain = 0.0
 
     # Mock models
     gen = SimpleDomainAdaptationGenerator()
@@ -260,6 +239,10 @@ class TestDomainAdaptationValidation:
         mock_resolve.return_value = mock_logging
 
         strategy = DomainAdaptationTrainingStrategy(env=mock_domain_adaptation_state)
+        # A failing computer now raises; stub it so the step's own contract is tested.
+        strategy._get_validation_metrics_computer = lambda cfg: MagicMock(
+            compute=lambda *a: {"psnr": 30.0}
+        )
 
         # validation_step now takes input_batch + target_batch directly
         # (the old (batch, epoch) signature was removed when the
@@ -273,6 +256,19 @@ class TestDomainAdaptationValidation:
         # Verify metrics are scalars
         for key, value in metrics.items():
             assert isinstance(value, (int, float)), f"{key} should be scalar"
+
+
+    @patch("spectramr.infrastructure.di.di_container.resolve_service")
+    def test_metric_failure_raises(self, mock_resolve, mock_domain_adaptation_state):
+        strategy = DomainAdaptationTrainingStrategy(env=mock_domain_adaptation_state)
+
+        def _boom(cfg):
+            raise RuntimeError("metrics broke")
+
+        strategy._get_validation_metrics_computer = _boom
+        x = torch.randn(2, 1, 8, 8)
+        with pytest.raises(RuntimeError, match="metrics broke"):
+            strategy.compute_metrics(x, x)
 
 
 class TestDomainAdaptationTrainingStep:
@@ -368,3 +364,23 @@ class TestLiveIterationReachesTheLossComputer:
         strategy._compute_losses_impl(inputs, targets, 0, iteration=0)
 
         assert seen["iteration"] == 99
+
+
+def test_lambda_domain_is_read_through_the_weight_table():
+    """A written ``lambda_domain`` reaches the strategy through the weight table."""
+    from types import SimpleNamespace
+
+    from spectramr.config.schemas.loss import LossConfigSchema
+    from spectramr.models.losses.static_weight import static_loss_weight
+
+    strategy = DomainAdaptationTrainingStrategy.__new__(DomainAdaptationTrainingStrategy)
+    strategy.config = SimpleNamespace(losses=LossConfigSchema(gan={"lambda_domain": 0.25}))
+    assert static_loss_weight(strategy._weight_table, "lambda_domain") == 0.25
+
+
+def test_the_zero_domain_loss_is_made_on_the_device(monkeypatch):
+    strategy = DomainAdaptationTrainingStrategy.__new__(DomainAdaptationTrainingStrategy)
+    strategy.device, strategy.domain_discriminator = torch.device("cpu"), None
+    monkeypatch.setattr(torch, "tensor", None)
+    loss = strategy.compute_domain_loss(torch.zeros(1), torch.zeros(1))
+    assert loss.shape == () and loss.dtype == torch.float32 and not loss

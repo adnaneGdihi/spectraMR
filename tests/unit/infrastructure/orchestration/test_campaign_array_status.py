@@ -9,10 +9,8 @@ task 0's state: a TIMEOUT task was recorded ``completed`` once task 0 finished,
 from __future__ import annotations
 
 from spectramr.infrastructure.orchestration.campaign_orchestrator import CampaignOrchestrator
-from spectramr.infrastructure.orchestration.campaign_state import (
-    CampaignState,
-    ExperimentStatus,
-)
+from spectramr.infrastructure.orchestration.campaign_state import CampaignState
+from spectramr.infrastructure.orchestration.campaign_status import ExperimentStatus
 from spectramr.infrastructure.orchestration.slurm_backend import (
     JobStatus,
     parse_array_task_lines,
@@ -81,3 +79,22 @@ def test_planted_job_keyed_status_gives_every_arm_task_zeros_state(tmp_path) -> 
     state = CampaignState.load(tmp_path / "campaign_state.json")
     read = {e.name: by_job[e.slurm_job_id].normalised_state for e in state.experiments}
     assert set(read.values()) == {"completed"}  # b timed out and c is running
+
+
+def test_a_failed_sacct_poll_leaves_array_arms_unchanged(tmp_path, monkeypatch) -> None:
+    _campaign(tmp_path)
+    orch = CampaignOrchestrator(base_dir=str(tmp_path), dry_run=True)
+
+    def _sacct_down(ids):
+        raise RuntimeError("sacct failed for array jobs [500] (exit 1): slurmdbd unreachable")
+
+    monkeypatch.setattr(orch.slurm, "query_array_task_status", _sacct_down)
+    monkeypatch.setattr(orch.slurm, "query_batch_status", lambda ids: {})
+    for _ in range(3):
+        state = orch.check_progress(str(tmp_path))
+    assert {e.name: e.status for e in state.experiments} == {
+        "a": "submitted",
+        "b": "submitted",
+        "c": "submitted",
+    }
+    assert all(not e.is_terminal for e in state.experiments)

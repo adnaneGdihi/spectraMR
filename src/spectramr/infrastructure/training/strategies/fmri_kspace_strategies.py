@@ -27,7 +27,7 @@ from typing import Any, ClassVar
 import torch
 import torch.nn.functional as F
 
-from spectramr.config.schemas.enums import Regime, Task
+from spectramr.config.schemas.enums import LifecycleStage, Regime, Task
 from spectramr.infrastructure.physics.epi_forward import (
     apply_epi_distortion,
     beltrami_from_b0,
@@ -38,6 +38,9 @@ from spectramr.infrastructure.physics.manifolds.beltrami_4d import (
 from spectramr.infrastructure.training.builders.environment import TrainingEnvironment
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
 from spectramr.infrastructure.training.strategies.loss_folding import declared_loss_weights
+from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
+    validation_prepared_input,
+)
 from spectramr.models.capabilities import StrategyCapabilities
 
 
@@ -50,6 +53,14 @@ class SpatiotemporalAdaptiveSFCReconStrategy(BaseTrainingStrategy):
     4D Beltrami time warp. No scan order is built (#2363).
     """
 
+    capabilities = StrategyCapabilities(
+        paradigm="spatiotemporal_adaptive_sfc_recon",
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
+    )
+
+    #: Validation is one ``generator(x)`` forward graded as an image, which this family runs.
+    inference_family: ClassVar[str | None] = "reconstruction"
+
     #: The whole objective is inline: an L1 fidelity term plus the two Beltrami
     #: regularisers; no builder module is folded (#1768).
     inline_losses: ClassVar[frozenset[str] | None] = frozenset({"l1"})
@@ -60,13 +71,11 @@ class SpatiotemporalAdaptiveSFCReconStrategy(BaseTrainingStrategy):
         cfg = getattr(self.config.training, "spatiotemporal_adaptive_sfc_recon", None)
         self.lambda_mu = float(getattr(cfg, "lambda_mu", 0.01)) if cfg else 0.01
         self.lambda_T = float(getattr(cfg, "lambda_t", 0.01)) if cfg else 0.01
-        weight = declared_loss_weights(self.config).get("l1")
-        if weight is None:
+        if declared_loss_weights(self.config).get("l1") is None:
             raise ValueError(
                 "SpatiotemporalAdaptiveSFCReconStrategy computes an inline L1 term whose "
                 "weight lives on losses.image_losses: declare `- {name: l1, weight: <w>}`."
             )
-        self.lambda_l1 = float(weight)
 
     def _compute_losses_impl(
         self,
@@ -79,25 +88,34 @@ class SpatiotemporalAdaptiveSFCReconStrategy(BaseTrainingStrategy):
         # Predict reconstruction at the input rank.
         recon = self.generator_model(input_batch)
         recon_loss = F.l1_loss(recon, target_batch)
-        # 4D Beltrami regulariser over the spatiotemporal reconstruction.
-        if recon.dim() == 5:  # [B, C, T, H, W]
-            # mu/nu come from the model OUTPUT so both regularisers carry a gradient.
-            x = recon[:, 0]  # [B, T, H, W] — first channel, grad-carrying
-            _, T, _, _ = x.shape
-            mu = 0.1 * x.diff(dim=-1, prepend=x[..., :1])  # [B,T,H,W]
+        # Beltrami regulariser: spatial on [B,C,H,W] and [B,C,T,H,W]; temporal needs 5-D.
+        if recon.dim() not in (4, 5):
+            raise ValueError(
+                f"{type(self).__name__} expects a [B,C,H,W] or [B,C,T,H,W] reconstruction; "
+                f"got {tuple(recon.shape)}."
+            )
+        x = recon[:, 0]  # grad-carrying first channel: [B,H,W] or [B,T,H,W]
+        mu = 0.1 * x.diff(dim=-1, prepend=x[..., :1])
+        beltrami_reg = mu.pow(2).mean()
+        if recon.dim() == 5:
+            T = x.shape[1]
             nu = 0.05 * torch.tanh(x.mean(dim=(-2, -1)))  # [B, T]
-            beltrami_reg = mu.pow(2).mean()
             # Smoothness is the warp's second difference; its normalised first
             # difference reduced to a first-frame intensity bias (#2363).
             phi_temporal = SeparableBeltrami4DSolver.time_warp(nu, T)
             temporal_reg = (
                 phi_temporal.diff(n=2, dim=-1).abs().mean() if T >= 3 else recon.new_zeros(())
             )
+        elif self.lambda_T > 0:
+            raise ValueError(
+                f"{type(self).__name__}: lambda_t={self.lambda_T} needs a 5-D [B,C,T,H,W] "
+                f"batch but the loader delivered {tuple(recon.shape)}; set lambda_t: 0 or "
+                "supply a temporal loader."
+            )
         else:
-            beltrami_reg = recon.new_zeros(())
             temporal_reg = recon.new_zeros(())
         total = (
-            self.lambda_l1 * recon_loss
+            self._live_loss_weight("l1") * recon_loss
             + self.lambda_mu * beltrami_reg
             + self.lambda_T * temporal_reg
         )
@@ -117,6 +135,10 @@ class BeltramiEPIDistortionStrategy(BaseTrainingStrategy):
     and matches the simulated EPI to the observation.
     """
 
+    inference_requires: ClassVar[str | None] = (
+        "Its generator predicts a B0 displacement field, not an image."
+    )
+
     #: EPI readout physics, tagged for BOTH regimes that use an EPI readout -- a
     #: precise claim, not an inflated one. The generator predicts a dB0 field (Hz),
     #: apply_epi_distortion simulates the readout INLINE (real gyromagnetic ratio,
@@ -130,8 +152,10 @@ class BeltramiEPIDistortionStrategy(BaseTrainingStrategy):
     #: Its four fmri_* siblings are deliberately UNTAGGED (they degrade to plain
     #: L1/DSM without their conformal inputs). See docs/reference/workflow_backlog.md.
     capabilities: ClassVar[StrategyCapabilities] = StrategyCapabilities(
+        paradigm="beltrami_epi_distortion",
         workflows=frozenset({Regime.FUNCTIONAL, Regime.DIFFUSION_WEIGHTED}),
         tasks=frozenset({Task.RECONSTRUCTION}),
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
     )
 
     #: The objective is the simulated-EPI residual plus the mu penalty, both
@@ -144,6 +168,19 @@ class BeltramiEPIDistortionStrategy(BaseTrainingStrategy):
         cfg = getattr(self.config.training, "beltrami_epi_distortion", None)
         self.t_esp = float(getattr(cfg, "t_esp", 0.5e-3)) if cfg else 0.5e-3
         self.lambda_mu = float(getattr(cfg, "lambda_mu", 0.01)) if cfg else 0.01
+        if declared_loss_weights(self.config).get("beltrami_epi_residual") is None:
+            raise ValueError(
+                "BeltramiEPIDistortionStrategy computes the simulated-EPI residual inline; "
+                "its weight lives on losses.image_losses: declare "
+                "`- {name: beltrami_epi_residual, weight: <w>}`."
+            )
+        pe_axis = getattr(self.config.data, "phase_encode_axis", None)
+        if pe_axis not in (-2, -1):
+            raise ValueError(
+                "BeltramiEPIDistortionStrategy requires data.phase_encode_axis (-2 or -1); "
+                f"got {pe_axis!r}."
+            )
+        self.phase_encode_axis = int(pe_axis)
 
     def _compute_losses_impl(
         self,
@@ -154,13 +191,17 @@ class BeltramiEPIDistortionStrategy(BaseTrainingStrategy):
     ) -> dict[str, torch.Tensor]:
         del epoch
         delta_b0 = self.generator_model(input_batch)
-        simulated = apply_epi_distortion(target_batch, delta_b0, t_esp=self.t_esp)
+        simulated = apply_epi_distortion(
+            target_batch, delta_b0, t_esp=self.t_esp, phase_encode_axis=self.phase_encode_axis
+        )
         residual = F.l1_loss(simulated, input_batch)
         # The Beltrami coefficient is real and bounded by construction;
         # a soft penalty on its magnitude discourages large warps.
-        mu = beltrami_from_b0(delta_b0, t_esp=self.t_esp)
+        mu = beltrami_from_b0(
+            delta_b0, t_esp=self.t_esp, phase_encode_axis=self.phase_encode_axis
+        )
         mu_reg = mu.abs().pow(2).mean()
-        total = residual + self.lambda_mu * mu_reg
+        total = self._live_loss_weight("beltrami_epi_residual") * residual + self.lambda_mu * mu_reg
         return {
             "g_total_loss": total,
             "beltrami_epi_residual": residual.detach(),
@@ -180,11 +221,13 @@ class BeltramiEPIDistortionStrategy(BaseTrainingStrategy):
         grade a corrected image with.
         """
         del kwargs
-        input_batch = input_batch.to(self.device, non_blocking=True)
+        input_batch = validation_prepared_input(self, input_batch.to(self.device, non_blocking=True))
         target_batch = target_batch.to(self.device, non_blocking=True)
         self.generator_model.eval()
         delta_b0 = self.generator_model(input_batch)
-        simulated = apply_epi_distortion(target_batch, delta_b0, t_esp=self.t_esp)
+        simulated = apply_epi_distortion(
+            target_batch, delta_b0, t_esp=self.t_esp, phase_encode_axis=self.phase_encode_axis
+        )
         computer = self._get_validation_metrics_computer(self.config)
         metrics = {
             f"val_{name}": value

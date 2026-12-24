@@ -63,7 +63,6 @@ def _build_radial_weight(
 
 @register_loss(
     name="focal_frequency_radial",
-    aliases=["RadialFocalFrequencyLoss", "ffl_radial", "focal_frequency_parabolic"],
     domain="agnostic",
 )
 class FocalFrequencyLoss(nn.Module):

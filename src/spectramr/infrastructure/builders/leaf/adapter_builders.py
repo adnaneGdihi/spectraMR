@@ -19,7 +19,11 @@ import logging
 from typing import Any
 
 from spectramr.config.schemas.adapters import AdaptersConfigSchema
-from spectramr.data.adapters.registry import get_adapter, get_adapter_capabilities
+from spectramr.data.adapters.registry import (
+    PostModelContext,
+    get_adapter,
+    get_adapter_capabilities,
+)
 from spectramr.models.capabilities import VALID_INSERTION_POINTS
 
 logger = logging.getLogger(__name__)
@@ -98,25 +102,73 @@ def apply_chain(chain: list[Any], x: Any) -> Any:
     return x
 
 
-def apply_pre_model(
-    chains: dict[str, list[Any]], input_batch: Any, target_batch: Any
-) -> tuple[Any, Any]:
-    """Apply the ``pre_model`` chain to input and target, the one owner for train and validation.
+def declared_chain_domain(adapters_cfg: AdaptersConfigSchema | None, hook: str) -> str | None:
+    """The domain the declared ``hook`` chain leaves its tensor in, or ``None`` if no step changes it.
 
-    Both paths must hand the model the same tensor; a validation that skips this grades
-    the model on a different input than it trained on.
+    Read from the registered ``bridges_from``/``bridges_to`` of each enabled step, so the
+    answer is the chain's declaration rather than a guess from tensor shapes.
+    """
+    import spectramr.data.adapters  # noqa: F401  (registers the adapters)
+
+    domain = None
+    for step in getattr(adapters_cfg, hook, None) or []:
+        caps = get_adapter_capabilities(step.name) if getattr(step, "enabled", True) else None
+        if caps is None:
+            continue
+        to = caps.bridges_to.get("domain")
+        if to is not None and to != caps.bridges_from.get("domain"):
+            domain = str(to)
+    return domain
+
+
+def apply_pre_model(chains: dict[str, list[Any]], input_batch: Any) -> Any:
+    """Apply the ``pre_model`` chain to the model input; train and validation both call this.
+
+    The target is never touched here: it is transformed only by ``pre_loss_target``
+    (see :func:`apply_pre_loss_target`).
     """
     chain = chains.get("pre_model") or []
-    if not chain:
-        return input_batch, target_batch
-    if input_batch is not None:
-        input_batch = apply_chain(chain, input_batch)
-    if target_batch is not None:
-        target_batch = apply_chain(chain, target_batch)
-    return input_batch, target_batch
+    if not chain or input_batch is None:
+        return input_batch
+    return apply_chain(chain, input_batch)
 
 
-__all__ = ["HOOKS", "AdapterChainBuilder", "apply_chain", "apply_pre_model"]
+def apply_pre_loss_target(chains: dict[str, list[Any]], target_batch: Any) -> Any:
+    """Apply the ``pre_loss_target`` chain to the ground truth (the one owner, train and validation)."""
+    chain = chains.get("pre_loss_target") or []
+    if not chain or target_batch is None:
+        return target_batch
+    return apply_chain(chain, target_batch)
+
+
+def apply_post_model(
+    chains: dict[str, list[Any]], output: Any, context: PostModelContext
+) -> Any:
+    """Apply the ``post_model`` chain to the generator output; train and validation both call this.
+
+    An adapter that needs a batch shape (a gather's depth, an unflatten's ``h, w``) derives
+    its call kwargs from ``context`` through ``post_model_kwargs``, which raises when the
+    shape is absent.
+    """
+    chain = chains.get("post_model") or []
+    if not chain or output is None:
+        return output
+    for adapter in chain:
+        derive = getattr(adapter, "post_model_kwargs", None)
+        output = adapter(output, **(derive(context) if derive is not None else {}))
+    return output
+
+
+__all__ = [
+    "HOOKS",
+    "AdapterChainBuilder",
+    "PostModelContext",
+    "apply_chain",
+    "apply_post_model",
+    "apply_pre_loss_target",
+    "apply_pre_model",
+    "declared_chain_domain",
+]
 # VALID_INSERTION_POINTS re-exported for callers that need to validate
 # YAML hook names against the canonical set.
 assert set(HOOKS) == set(VALID_INSERTION_POINTS), "HOOKS and VALID_INSERTION_POINTS must agree."

@@ -135,3 +135,39 @@ def test_the_computer_hands_the_contract_to_psnr_and_ssim() -> None:
     assert math.isnan(before["psnr"]) and math.isnan(before["ssim"]), before
     for key in ("psnr", "ssim"):
         assert after[key] == pytest.approx(declared[key], abs=1e-6), (key, after, declared)
+
+
+def test_declared_data_range_reads_data_first_then_the_fallback_block() -> None:
+    from types import SimpleNamespace
+
+    from spectramr.core.metrics.data_range_contract import declared_data_range
+
+    undeclared = SimpleNamespace(data=SimpleNamespace(processing=SimpleNamespace(data_range=None)))
+    declared = SimpleNamespace(data=SimpleNamespace(processing=SimpleNamespace(data_range=1.0)))
+    assert declared_data_range(undeclared) is None
+    assert declared_data_range(undeclared, {"data_range": 2.0}) == 2.0
+    assert declared_data_range(undeclared, SimpleNamespace(data_range=3.0)) == 3.0
+    assert declared_data_range(declared, {"data_range": 2.0}) == 1.0
+    assert declared_data_range(SimpleNamespace()) is None
+
+
+def test_the_slice_range_keyword_is_one_name() -> None:
+    from spectramr.core.metrics.data_range_contract import SLICE_DATA_RANGE_KWARG
+    from spectramr.infrastructure.training.utils import metric_data_range
+
+    assert metric_data_range.SLICE_DATA_RANGE_KWARG is SLICE_DATA_RANGE_KWARG
+
+
+def test_the_range_metrics_of_a_batch_read_the_target_extent_once(monkeypatch) -> None:
+    transfers: list[int] = []
+    real = torch.Tensor.tolist
+    monkeypatch.setattr(torch.Tensor, "tolist", lambda t: transfers.append(t.numel()) or real(t))
+    target = torch.rand(2, 1, 64, 64)
+    names = ("psnr", "ssim", "clinical_ssim", "uqi")
+    ranges = [resolve_image_data_range(target, None, metric_name=n) for n in names]
+    assert ranges == [1.0] * len(names)
+    assert transfers.count(2) == 1
+    target.sub_(2.0)  # an in-place edit is a new target
+    with pytest.raises(MetricNotApplicableError):
+        resolve_image_data_range(target.mul_(4.0), None, metric_name="psnr")
+    assert transfers.count(2) == 2

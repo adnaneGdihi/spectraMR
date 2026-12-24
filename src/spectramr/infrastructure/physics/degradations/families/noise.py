@@ -33,7 +33,8 @@ ENTRIES = (
         description="Complex Gaussian k-space noise (→Rician)",
         severity=SeveritySpec(
             (_P("snr", "dB", 40.0, 2.0, endpoint_kwargs=("snr_max_db", "snr_min_db")),),
-            notes="k-space AWGN; theta ramps SNR down, so the physical minimum is the "
+            notes="k-space AWGN at a power SNR (snr_convention power_db: signal power over "
+            "total complex noise power); theta ramps SNR down, so the physical minimum is the "
             "most-degraded end.",
         ),
         affects=BOTH,

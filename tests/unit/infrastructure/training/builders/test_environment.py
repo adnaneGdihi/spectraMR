@@ -47,15 +47,18 @@ def test_from_components_minimal_satisfies_contract():
     assert env.config is cfg
     # Absent collections default to empty dicts (never None — the loop indexes them).
     assert env.losses == {}
-    assert env.physics == {}
     assert env.data_loaders == {}
     assert env.metrics == {}
     assert env.schedulers == {}
     assert env.scaler is None
+    assert env.data_groups is None  # data.groups unset: no group vocabulary
+    assert env.data_split is None  # no director built: no SplitProvenance to stamp
     # The vestigial frozen ``step`` field was removed (WS-3 follow-up): the live
     # iteration SSOT is ``strategy.loop_state.iteration``, not env.step. Guard
     # that the inert seam is not reintroduced.
     assert not hasattr(env, "step")
+    # The physics dict held only an FFTTransformer nothing read; fft_ops owns the FFT.
+    assert not hasattr(env, "physics")
 
 
 def test_from_components_resolves_string_device():

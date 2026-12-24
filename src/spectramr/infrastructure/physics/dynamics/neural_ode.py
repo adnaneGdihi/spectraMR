@@ -49,32 +49,13 @@ class NeuralODEDynamics(nn.Module):
             t: Tensor of time points to evaluate (T,)
 
         Returns:
-            States at times t: (Batch, T, LatentDim, ...)
-
-        forward method for NeuralODEDynamics.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            z0 (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            States at times t: (Batch, T, LatentDim, ...)"""
 
         # odeint requires func(t, z) signature and must be nn.Module for adjoint
         class ODEFunc(nn.Module):
             """ODEFunc class."""
 
             def __init__(self, drift_net):
-                """__init__.
-
-                Args:
-                    drift_net (Any): Description.
-                """
                 super().__init__()
                 self.drift_net = drift_net
 
@@ -85,27 +66,6 @@ class NeuralODEDynamics(nn.Module):
                 # Blueprint assumes drift_net(z, t).
                 # We map the time tensor to the batch.
                 # t is a scalar during integration step.
-                """forward.
-
-                        Args:
-                            t (Any): Description.
-                            z (Any): Description.
-                        Returns:
-                            Any: Description.
-
-                forward method for ODEFunc.
-
-                Executes PyTorch tensor operations.
-
-                Args:
-                    t (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-                    z (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-                Returns:
-                    torch.Tensor: Output tensor with shape matching the operation.
-
-                Hardware/Device Context:
-                    Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
                 t_expand = (
                     t.expand(z.shape[0], 1) if isinstance(t, torch.Tensor) and t.ndim == 0 else t
                 )

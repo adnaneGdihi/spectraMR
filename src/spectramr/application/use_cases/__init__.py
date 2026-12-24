@@ -2,7 +2,7 @@
 """Application Use Cases Package.
 
 The live use cases are imported directly (not re-exported here) by their
-consumers: ``HPOUseCase`` (CLI ``hpo``) and ``NRMetricValidationUseCase`` (CLI
+consumers: ``NRMetricValidationUseCase`` (CLI
 ``meta-evaluate``). ``MRFDictlessMatcher`` moved to
 ``spectramr.domain.services.mrf_dictless_matching`` (the MRF training strategies
 now import it rightward, infrastructure → domain, instead of leftward into this

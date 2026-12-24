@@ -13,7 +13,6 @@ _KW = {
     "base_channels": 16,
     "timesteps": 5,
     "spatial_dims": 2,
-    "num_layers": 3,
     "conditional_translation": True,
     "use_contrast_guidance": True,
     "num_contrasts": 4,

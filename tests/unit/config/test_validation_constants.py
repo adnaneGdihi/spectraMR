@@ -41,7 +41,7 @@ def test_contrast_threaded_strategies_is_the_ssot_set() -> None:
 
 
 def test_privileged_and_multi_modes_registered():
-    for mode in ("privileged_learning", "privileged", "multi"):
+    for mode in ("privileged_learning", "multi"):
         assert mode in VALID_TRAINING_MODES, f"{mode} missing from VALID_TRAINING_MODES"
 
 
@@ -95,3 +95,12 @@ def test_advertised_modes_are_all_dispatchable() -> None:
 
 def test_cascaded_diffusion_mode_registered() -> None:
     assert "cascaded_diffusion" in VALID_TRAINING_MODES
+
+
+def test_no_second_owner_of_optimizer_scheduler_or_metric_defaults() -> None:
+    # These tables were never read; the schema owns every default. Kept out so a
+    # reader cannot mistake a stale copy for the value a run trains with.
+    import spectramr.config.validation_constants as vc
+
+    for name in ("OPTIMIZER_DEFAULTS", "SCHEDULER_DEFAULTS", "METRIC_DEFAULTS", "FIELD_VALIDATION_SPECS"):
+        assert not hasattr(vc, name), name

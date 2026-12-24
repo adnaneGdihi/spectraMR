@@ -1,4 +1,4 @@
-"""Unit tests for :mod:`spectramr.data.transforms.hardware_unwarp`.
+"""Unit tests for :mod:`spectramr.data.plane.project.hardware_unwarp`.
 
 The image is a linear ramp in world coordinates, so trilinear resampling is exact and an
 axis-order mistake in the ``grid_sample`` grid would show up as a wrong slope; an identity
@@ -17,15 +17,16 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
-import torchio as tio
 
+import spectramr.data.plane as tio
+from spectramr.data.chain.registry import TRANSFORM_REGISTRY, build_transform
 from spectramr.data.hardware_warp_artifacts import identity_artifact, load_artifact, write_artifact
-from spectramr.data.transforms.hardware_unwarp import HardwareUnwarp
-from spectramr.data.transforms.registry import TRANSFORM_REGISTRY, build_transform
+from spectramr.data.plane.project.hardware_unwarp import HardwareUnwarp
 from spectramr.infrastructure.physics.hardware_warp_commutator import (
     HarmonicGradientBasis,
     ball_points,
 )
+from tests.utils.sitk_oracle import require_sitk
 
 pytestmark = [pytest.mark.unit]
 
@@ -170,7 +171,9 @@ def test_complex_image_is_resampled_per_component(tmp_path: Path) -> None:
 def test_registered_and_buildable_from_the_registry(tmp_path: Path) -> None:
     path = write_artifact(identity_artifact(**KNOBS), tmp_path / "identity.json")
     entry = TRANSFORM_REGISTRY["hardware_unwarp"]
-    assert entry.cls is HardwareUnwarp
+    from spectramr.data.plane import project as plane_project
+
+    assert entry.cls is plane_project.HardwareUnwarp
     assert entry.produces == ("hardware_warp_displacement",)
     built = build_transform("hardware_unwarp", artifact_path=str(path))
     assert built.unit_id == KNOBS["unit_id"]
@@ -219,18 +222,6 @@ class TestRefusals:
 class TestCentreAndHeaderFrame:
     """The artifact is RAS about ``center_mm``; a NIfTI header read by TorchIO must land there."""
 
-    def test_centre_shift_is_a_translation_of_the_field(self, tmp_path: Path) -> None:
-        path, _coeffs, _ = _planted_artifact(tmp_path)
-        centre = torch.tensor([7.0, -11.0, 4.0], dtype=torch.float64)
-        artifact = load_artifact(path)
-        artifact["center_mm"] = centre.tolist()
-        centred = write_artifact(artifact, tmp_path / "centred.json")
-        shifted_affine = AFFINE.clone()
-        shifted_affine[:3, 3] -= centre
-        field_centred, _ = HardwareUnwarp(artifact_path=centred).displacement_mm(SHAPE, AFFINE)
-        field_origin, _ = HardwareUnwarp(artifact_path=path).displacement_mm(SHAPE, shifted_affine)
-        assert torch.allclose(field_centred, field_origin, atol=1e-9)
-        assert float(field_centred.abs().max()) > 0.5, "the planted field must not be trivial here"
 
     @staticmethod
     def _sessions_and_expected(n_voxels: int = 36):
@@ -261,9 +252,10 @@ class TestCentreAndHeaderFrame:
         after = float(np.abs(got - expected)[interior].mean())
         return before, after
 
+    @pytest.mark.differential
     def test_exact_artifact_in_ras_unwarps_a_corner_origin_nifti(self, tmp_path: Path) -> None:
         """The planted warp, converted to the contract's frame by hand, must undo the session."""
-        sitk = pytest.importorskip("SimpleITK")
+        sitk = require_sitk()
         from spectramr.infrastructure.physics.scanner_frame import LPS_TO_RAS
 
         synth, poses, images = self._sessions_and_expected()
@@ -308,11 +300,12 @@ class TestCentreAndHeaderFrame:
         )
         assert min(after_naive, after_uncentred) > before
 
+    @pytest.mark.differential
     def test_registered_artifact_unwarps_the_session_it_was_calibrated_from(
         self, tmp_path: Path
     ) -> None:
         """Two sessions -> SimpleITK registration -> artifact -> TorchIO unwarp, one chain."""
-        sitk = pytest.importorskip("SimpleITK")
+        sitk = require_sitk()
         from spectramr.infrastructure.physics import repeat_session_registration as rsr
         from spectramr.infrastructure.physics.hardware_warp_calibration import (
             calibrate_hardware_warp,
@@ -373,3 +366,38 @@ class TestCentreAndHeaderFrame:
         radius = np.linalg.norm(synth.grid, axis=1).reshape(expected.shape)
         interior = (expected > 0.3) & (radius < 60.0)
         assert float(np.abs(got - direct)[interior].max()) < 1e-3
+
+
+@pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
+@pytest.mark.parametrize("shape", [(1, 6, 5, 1), (3, 6, 5, 1), (3, 6, 5, 4)])
+@pytest.mark.parametrize("strided", [False, True])
+def test_channel_stack_matches_frozen_hardware_unwarp_expression(dtype, shape, strided):
+    from spectramr.data.volume_types import complex_to_channel_stacked
+
+    g = torch.Generator().manual_seed(0)
+    x = torch.randn(*shape, 2, generator=g, dtype=torch.float32 if dtype == torch.complex64 else torch.float64)
+    x = torch.view_as_complex(x.contiguous())
+    if strided:
+        x = x.permute(0, 2, 1, 3).contiguous().permute(0, 2, 1, 3)
+        assert not x.is_contiguous() or x.shape[1] == 1
+    old = torch.view_as_real(x).permute(0, 4, 1, 2, 3).flatten(0, 1)
+    new = complex_to_channel_stacked(x, dim=0)
+    assert torch.equal(new, old)
+    assert new.dtype == old.dtype and new.shape == old.shape
+    assert new.data_ptr() != torch.view_as_real(x).data_ptr()
+
+
+
+
+def test_float64_data_keeps_the_torch_kernel_and_matches_float32(tmp_path: Path, monkeypatch) -> None:
+    from tests.unit.infrastructure.physics._sio_spy import spy_ops
+
+    path, _, _ = _planted_artifact(tmp_path)
+    s32 = _subject()
+    s64 = _subject()
+    s64["input"].set_data(s64["input"].data.double())
+    seen = spy_ops(monkeypatch)
+    out64 = HardwareUnwarp(artifact_path=path)(s64)["input"].data
+    assert seen == [] and out64.dtype == torch.float64
+    out32 = HardwareUnwarp(artifact_path=path)(s32)["input"].data
+    assert torch.allclose(out64.float(), out32, atol=1e-5)

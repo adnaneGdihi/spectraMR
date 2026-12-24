@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 import torch
 
+from spectramr.core.seeding import SEED_RULE_VERSION
 from spectramr.infrastructure.checkpointing import codecs
 from spectramr.infrastructure.checkpointing.capture import check_strategy_models
 from spectramr.infrastructure.checkpointing.resume import resume
@@ -49,17 +50,25 @@ def test_director_run_converts_to_step_and_best_files(run) -> None:
     assert meta["native_tag"] is None
 
 
+def _with_seeds(path):
+    """A converted file predates the seed handler, so resume refuses it; these tests stamp one."""
+    state = codecs.read(path)
+    state["meta"]["seeds"] = {"master": 42, "rule_version": SEED_RULE_VERSION}
+    codecs.write(path, state)
+    return path
+
+
 @pytest.mark.parametrize(
     "name", ["checkpoint_epoch_0000_step_000002.pt", "checkpoint_epoch_0001_step_000004.pt"]
 )
 def test_converted_step_resumes_at_the_same_step_with_the_same_rng_stream(run, name) -> None:
-    """Review Focus 5: an in-flight carya run, converted, then resumed."""
+    """Review Focus 5: an in-flight cluster run, converted, then resumed."""
     run_dir = run("director_run")
     converter().main([str(run_dir)])
     expected = EXPECTED[f"director_run/{name}"]
     step = expected["step"]
     result = resume(
-        run_dir / "checkpoints" / f"step_{step:08d}.safetensors",
+        _with_seeds(run_dir / "checkpoints" / f"step_{step:08d}.safetensors"),
         make_pipeline(),
         strategy=None,
         parallel=None,
@@ -145,7 +154,7 @@ def test_deepspeed_step_resumes_from_its_tag_with_the_same_rng_stream(run) -> No
     expected = EXPECTED["deepspeed_run/checkpoint_epoch_0001_step_000004.pt"]
     native = FakeNativeAdapter(frozenset({"generator"}))
     result = resume(
-        run_dir / "checkpoints" / "step_00000004.safetensors",
+        _with_seeds(run_dir / "checkpoints" / "step_00000004.safetensors"),
         make_pipeline(),
         strategy=None,
         parallel=native_runtime(native),

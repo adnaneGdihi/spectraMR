@@ -89,9 +89,9 @@ def test_cli_audit_routes_ei_arm_to_ei_probe():
     """The audit --probe dispatch must route EI arms to ei_forward_probe."""
     import inspect
 
-    from spectramr.cli import app
+    from spectramr.cli.commands import audit_one
 
-    src = inspect.getsource(app._audit_one)
+    src = inspect.getsource(audit_one._audit_one)
     assert "ei_forward_probe" in src
     assert "equivariant_imaging" in src
 

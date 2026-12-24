@@ -22,9 +22,11 @@ from typing import Any, ClassVar
 
 import torch
 
-from spectramr.config.schemas.enums import Regime, Task
+from spectramr.config.schemas.enums import LifecycleStage, Regime, Task
 from spectramr.models.capabilities import StrategyCapabilities
 
+from .base import PAST_WARMUP
+from .listed_loss_build import build_listed_losses
 from .reconstruction import ReconstructionTrainingStrategy
 
 
@@ -37,15 +39,30 @@ class MRSQuantificationStrategy(ReconstructionTrainingStrategy):
         - ``resonance_params``: ``[B, 4*M, H, W]`` optional supervised target
     """
 
+    routed_loss_kwargs: ClassVar[frozenset[str]] = frozenset(
+        {"mrs_fid_residual", "mrs_prior_knowledge"}
+    )
+
+    #: Terms weighed inline by train_step; the image_losses fold must skip them.
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset(
+        {
+            "pinn",
+            "mrs_fid_residual",
+            "mrs_prior_knowledge",
+        }
+    )
+
     #: The trainable backing for mri_spectroscopy. PARAMETER_MAPPING only — this
     #: strategy reconstructs nothing, and the profile supports nothing else.
     capabilities: ClassVar[StrategyCapabilities] = StrategyCapabilities(
+        paradigm="mrs_quantification",
         workflows=frozenset({Regime.SPECTROSCOPIC}),
         tasks=frozenset({Task.PARAMETER_MAPPING}),
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
     )
 
     def _setup_strategy_specific_components(self) -> None:
-        self._verify_strategy_config(expected_modes=("mrs_quantification", "reconstruction"))
+        self._verify_strategy_config()
         if getattr(self, "logging_service", None):
             self._log_config_features(self.logging_service)
 
@@ -108,9 +125,11 @@ class MRSQuantificationStrategy(ReconstructionTrainingStrategy):
             str(getattr(cfg, "parameter_activation", "softplus")) if cfg is not None else "softplus"
         )
 
-        self._lambda_fid = self._get_loss_weight("mrs_fid_residual")
-        self._lambda_prior = self._get_loss_weight("mrs_prior_knowledge")
-        if max(self._lambda_fid, self._lambda_prior) <= 0.0:
+        declared = [
+            self._get_loss_weight(name, iteration=PAST_WARMUP)
+            for name in ("mrs_fid_residual", "mrs_prior_knowledge")
+        ]
+        if max(declared) <= 0.0:
             raise ValueError(
                 "No SPECTROSCOPIC loss carries a non-zero weight, so this arm "
                 "would train as a plain regressor while advertising MRS "
@@ -209,6 +228,18 @@ class MRSQuantificationStrategy(ReconstructionTrainingStrategy):
                 "looking residual. t_s is in SECONDS."
             )
 
+    def _mrs_losses(self) -> dict[str, torch.nn.Module]:
+        built = getattr(self, "_mrs_loss_modules", None)
+        if built is None:
+            built = build_listed_losses(
+                self.config.losses,
+                ("mrs_fid_residual", "mrs_prior_knowledge"),
+                self.device,
+                fixed={"mrs_fid_residual": {"forward_model": self._signal_model.fn}},
+            )
+            self._mrs_loss_modules = built
+        return built
+
     def _compute_losses_impl(
         self,
         input_batch: Any = None,
@@ -236,11 +267,6 @@ class MRSQuantificationStrategy(ReconstructionTrainingStrategy):
             raise ValueError(f"'t_s' must be a 1-D [T] time axis; got {tuple(time_axis.shape)}.")
         self._check_time_axis(time_axis)
 
-        from spectramr.models.losses.spectroscopy_losses import (
-            MRSFIDResidualLoss,
-            MRSPriorKnowledgeLoss,
-        )
-
         amplitudes, frequencies, linewidths, phases = self.predict_resonance_parameters(
             fid_channels
         )
@@ -253,11 +279,13 @@ class MRSQuantificationStrategy(ReconstructionTrainingStrategy):
         # measured_fid) — six positional tensors, NOT (pred, target). Through
         # ComposedLoss it would bind pred -> t_s and target -> amplitudes and
         # raise a shape error that reads like a data bug.
-        if self._lambda_fid > 0.0:
+        lambda_fid = self._live_loss_weight("mrs_fid_residual")
+        lambda_prior = self._live_loss_weight("mrs_prior_knowledge")
+        if lambda_fid > 0.0:
             measured = self._fid_channels_to_complex(fid_channels)  # [B, H, W, T]
             # [B, M, H, W] -> [B, H, W, M]: lorentzian_fid broadcasts the
             # resonance params over the leading dims and sums over the LAST one.
-            loss_fid = MRSFIDResidualLoss(forward_model=self._signal_model.fn)(
+            loss_fid = self._mrs_losses()["mrs_fid_residual"](
                 t_s=time_axis,
                 amplitudes=amplitudes.permute(0, 2, 3, 1),
                 frequencies_hz=frequencies.permute(0, 2, 3, 1),
@@ -266,12 +294,12 @@ class MRSQuantificationStrategy(ReconstructionTrainingStrategy):
                 measured_fid=measured,
             )
             components["loss_mrs_fid_residual"] = loss_fid.detach()
-            total = total + self._lambda_fid * loss_fid
+            total = total + lambda_fid * loss_fid
 
-        if self._lambda_prior > 0.0:
-            loss_prior = MRSPriorKnowledgeLoss()(amplitudes=amplitudes, linewidths_hz=linewidths)
+        if lambda_prior > 0.0:
+            loss_prior = self._mrs_losses()["mrs_prior_knowledge"](amplitudes=amplitudes, linewidths_hz=linewidths)
             components["loss_mrs_prior_knowledge"] = loss_prior.detach()
-            total = total + self._lambda_prior * loss_prior
+            total = total + lambda_prior * loss_prior
 
         prediction = torch.cat([amplitudes, frequencies, linewidths, phases], dim=1)
 

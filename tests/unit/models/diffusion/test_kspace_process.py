@@ -15,9 +15,11 @@ from spectramr.models.diffusion.kspace_process import (
     KSpaceUndersamplingProcess,
     PhysicsInformedColdDiffusion,
     measured_write_ceiling,
+    member_generator,
     paired_magnitude,
     resolve_sampling_steps,
 )
+from tests.unit.models.diffusion._sampler_over_process import sampler_over  # noqa: E402 -- the file's imports follow its docstring
 
 
 class TestKSpaceUndersamplingProcess:
@@ -126,14 +128,6 @@ class TestKSpaceUndersamplingProcess:
             center_region.float().min() == 1.0
         ), f"Center frequencies must always be sampled, got min {center_region.float().min()}"
 
-    def test_acceleration_schedule(self, process: KSpaceUndersamplingProcess) -> None:
-        """Test acceleration schedule is correct."""
-        schedule = process.get_acceleration_schedule()
-
-        assert len(schedule) == process.num_timesteps
-        assert schedule[0] == 1.0, "R(0) should be 1"
-        assert abs(schedule[-1] - process.max_accel) < 0.01, "R(T) should be max_accel"
-
     def test_mask_determinism_with_seed(self) -> None:
         """Test that same seed produces same masks."""
         process1 = KSpaceUndersamplingProcess(
@@ -214,7 +208,7 @@ class TestPhysicsInformedColdDiffusion:
 
     @pytest.fixture
     def diffusion(self, mock_model) -> PhysicsInformedColdDiffusion:
-        return PhysicsInformedColdDiffusion(
+        return sampler_over(
             model=mock_model,
             num_timesteps=10,
             max_acceleration=4.0,
@@ -277,12 +271,46 @@ class TestPhysicsInformedColdDiffusion:
         reverse-diffusion.
         """
         with pytest.raises(ValueError, match="dc_method"):
-            PhysicsInformedColdDiffusion(
+            sampler_over(
                 model=mock_model,
                 num_timesteps=10,
                 max_acceleration=4.0,
                 center_fraction=0.08,
                 dc_method="bogus",
+                kspace_log_scaled=False,
+            )
+
+    def test_no_dc_builds_under_an_unconstrained_reverse_loop(self, mock_model) -> None:
+        """The nc-control arm (dc_method none, reverse_dc unconstrained) builds and samples.
+
+        Regression for experiment_43_nc_control_gridded: the generator accepted
+        ``none`` and forwarded it, and this constructor raised at every validation.
+        """
+        diff = sampler_over(
+            model=mock_model,
+            num_timesteps=10,
+            max_acceleration=4.0,
+            center_fraction=0.08,
+            dc_method="none",
+            reverse_mode="replace_freeze_dc",
+            reverse_dc="unconstrained",
+            kspace_log_scaled=False,
+        )
+        measurement = torch.randn(1, 2, 32, 32)
+        mask = torch.ones(1, 1, 32, 32)
+        mask[:, :, :, ::4] = 0
+        assert diff.sample(measurement, mask).shape == measurement.shape
+
+    def test_no_dc_is_refused_where_the_loop_writes_dc(self, mock_model) -> None:
+        """``none`` under a per-step DC loop has no operator to run, so it raises at build."""
+        with pytest.raises(ValueError, match="unconstrained"):
+            sampler_over(
+                model=mock_model,
+                num_timesteps=10,
+                max_acceleration=4.0,
+                center_fraction=0.08,
+                dc_method="none",
+                reverse_mode="replace_freeze_dc",
                 kspace_log_scaled=False,
             )
 
@@ -300,7 +328,7 @@ class TestPhysicsInformedColdDiffusion:
         )
 
         mock_model.dc_layer = AdaptiveDataConsistency()
-        diff = PhysicsInformedColdDiffusion(
+        diff = sampler_over(
             model=mock_model,
             num_timesteps=10,
             max_acceleration=4.0,
@@ -324,7 +352,7 @@ class TestPhysicsInformedColdDiffusion:
     ) -> None:
         """A learned dc_method with no ``model.dc_layer`` to delegate to must
         fail loudly (pitfall #9), never silently skip DC."""
-        diff = PhysicsInformedColdDiffusion(
+        diff = sampler_over(
             model=mock_model,  # bare identity model, no dc_layer attribute
             num_timesteps=10,
             max_acceleration=4.0,
@@ -386,7 +414,7 @@ class TestSamplerScheduleReuse:
     def test_reuses_model_kspace_process_as_ssot(self) -> None:
         """The sampler reuses the model's configured process, not a fresh default."""
         model = self._model_with_process()
-        diffusion = PhysicsInformedColdDiffusion(
+        diffusion = sampler_over(
             model=model,
             num_timesteps=28,
             max_acceleration=32.0,
@@ -404,7 +432,7 @@ class TestSamplerScheduleReuse:
     def test_reused_process_degrades_identically_to_training(self) -> None:
         """The sampler's per-timestep mask must match the model's training mask."""
         model = self._model_with_process()
-        diffusion = PhysicsInformedColdDiffusion(
+        diffusion = sampler_over(
             model=model,
             num_timesteps=28,
             max_acceleration=32.0,
@@ -420,22 +448,24 @@ class TestSamplerScheduleReuse:
                 train_mask, sampler_mask
             ), f"sampler mask at t={t_val} must match the training mask"
 
-    def test_falls_back_to_constructed_process_without_model_attr(self) -> None:
-        """A model exposing no ``kspace_process`` keeps the legacy construct path."""
+    def test_a_model_without_a_process_is_refused(self) -> None:
+        """No library-default process is built: that was the train/sample desync."""
 
         class Bare(torch.nn.Module):
             def forward(self, x, t, **_kw):
                 return x
 
-        diffusion = PhysicsInformedColdDiffusion(
-            model=Bare(),
-            num_timesteps=10,
-            max_acceleration=4.0,
-            center_fraction=0.08,
-            kspace_log_scaled=False,
-        )
-        assert isinstance(diffusion.process, KSpaceUndersamplingProcess)
-        assert diffusion.process.max_accel == 4.0
+        with pytest.raises(TypeError, match="exposes no kspace_process"):
+            PhysicsInformedColdDiffusion(model=Bare(), num_timesteps=10, kspace_log_scaled=False)
+
+    def test_a_stated_acceleration_that_disagrees_with_the_process_is_refused(self) -> None:
+        with pytest.raises(ValueError, match=r"max_acceleration=4\.0 disagrees"):
+            PhysicsInformedColdDiffusion(
+                model=self._model_with_process(),
+                num_timesteps=28,
+                max_acceleration=4.0,
+                kspace_log_scaled=False,
+            )
 
 
 class TestDynamicMask:
@@ -507,68 +537,6 @@ class TestDynamicMask:
         assert self._n_distinct(masks) == 1
 
 
-class TestApplyDataConsistency:
-    """KSpaceUndersamplingProcess.apply_data_consistency soft/hard/raise.
-
-    Regression for the byte-identical soft==hard branch (a silent no-op that
-    ignored ``lambda_weight`` — pitfall #15) and the missing raise-on-unknown
-    (pitfall #9).
-    """
-
-    @pytest.fixture
-    def process(self) -> KSpaceUndersamplingProcess:
-        return KSpaceUndersamplingProcess(num_timesteps=10, seed=0)
-
-    def test_hard_replaces_measured_bins(
-        self, process: KSpaceUndersamplingProcess
-    ) -> None:
-        pred = torch.zeros(1, 2, 8, 8)
-        meas = torch.ones(1, 2, 8, 8)
-        mask = torch.zeros(1, 1, 8, 8)
-        mask[..., :4, :] = 1.0  # sample the top half
-        out = process.apply_data_consistency(pred, meas, mask, method="hard")
-        assert torch.allclose(out[..., :4, :], torch.ones(1, 2, 4, 8))
-        assert torch.allclose(out[..., 4:, :], torch.zeros(1, 2, 4, 8))
-
-    def test_soft_is_not_hard_and_uses_lambda(
-        self, process: KSpaceUndersamplingProcess
-    ) -> None:
-        """Soft DC must produce the closed-form blend, NOT a hard replacement."""
-        pred = torch.zeros(1, 2, 8, 8)
-        meas = torch.ones(1, 2, 8, 8)
-        mask = torch.ones(1, 1, 8, 8)  # fully sampled isolates the blend
-        hard = process.apply_data_consistency(pred, meas, mask, method="hard")
-        soft = process.apply_data_consistency(
-            pred, meas, mask, method="soft", lambda_weight=0.5
-        )
-        # closed form at m=1: (0 + 0.5*1)/(1 + 0.5) = 1/3, NOT hard's 1.0
-        assert not torch.allclose(soft, hard)
-        assert torch.allclose(soft, torch.full_like(soft, 1.0 / 3.0), atol=1e-6)
-
-    def test_soft_lambda_controls_blend(
-        self, process: KSpaceUndersamplingProcess
-    ) -> None:
-        pred = torch.zeros(1, 2, 4, 4)
-        meas = torch.ones(1, 2, 4, 4)
-        mask = torch.ones(1, 1, 4, 4)
-        small = process.apply_data_consistency(
-            pred, meas, mask, method="soft", lambda_weight=0.1
-        )
-        large = process.apply_data_consistency(
-            pred, meas, mask, method="soft", lambda_weight=10.0
-        )
-        # larger lambda -> closer to the measurement (1.0)
-        assert large.mean() > small.mean()
-        assert large.mean() > 0.9  # 10/11 ≈ 0.909
-
-    def test_unknown_method_raises(self, process: KSpaceUndersamplingProcess) -> None:
-        pred = torch.zeros(1, 2, 4, 4)
-        meas = torch.ones(1, 2, 4, 4)
-        mask = torch.ones(1, 1, 4, 4)
-        with pytest.raises(ValueError, match="Unknown data-consistency method"):
-            process.apply_data_consistency(pred, meas, mask, method="bogus")
-
-
 class TestReverseModeReplaceFreeze:
     """The corrected ``replace_freeze`` reverse process vs legacy ``additive``.
 
@@ -595,7 +563,7 @@ class TestReverseModeReplaceFreeze:
 
     @staticmethod
     def _make(model, reverse_mode: str, reverse_clip_ratio: float = 4.0):
-        return PhysicsInformedColdDiffusion(
+        return sampler_over(
             model=model,
             num_timesteps=10,
             max_acceleration=4.0,
@@ -607,7 +575,7 @@ class TestReverseModeReplaceFreeze:
         )
 
     def test_default_reverse_mode_is_additive(self, huge_model) -> None:
-        diff = PhysicsInformedColdDiffusion(model=huge_model, num_timesteps=10, kspace_log_scaled=False)
+        diff = sampler_over(model=huge_model, num_timesteps=10, kspace_log_scaled=False)
         assert diff.reverse_mode == "additive"
 
     def test_unknown_reverse_mode_raises_at_construction(self, huge_model) -> None:
@@ -740,7 +708,7 @@ class TestReverseModeReplaceFreeze:
             def forward(self, x, t, **_kw):
                 return torch.full_like(x, 3.0)
 
-        diff = PhysicsInformedColdDiffusion(
+        diff = sampler_over(
             model=ModelBase2(),
             num_timesteps=10,
             max_acceleration=8.0,
@@ -780,7 +748,7 @@ class TestReverseModeReplaceFreeze:
         dc_weight: float = 1.0,
         reverse_clip_ratio: float = 4.0,
     ):
-        return PhysicsInformedColdDiffusion(
+        return sampler_over(
             model=model,
             num_timesteps=10,
             max_acceleration=4.0,
@@ -798,6 +766,42 @@ class TestReverseModeReplaceFreeze:
         mask = torch.zeros(b, 1, h, w)
         mask[:, :, :, cols[0] : cols[1]] = 1.0
         return measurement, mask
+
+    @pytest.mark.parametrize(("observed_input", "restored"), [("measurement", True), ("state", False)])
+    def test_the_denoiser_reads_the_measurement_on_observed_bins_when_declared(
+        self, observed_input, restored
+    ) -> None:
+        """Under ``reverse_observed_input: measurement`` every call sees the measurement on the
+        observed bins; the default hands it the state, which an unconstrained step has rewritten."""
+
+        class Recording(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.inputs: list[torch.Tensor] = []
+
+            def forward(self, x, t, **_kw):
+                self.inputs.append(x.detach().clone())
+                return torch.full_like(x, 0.5)
+
+        torch.manual_seed(5)
+        measurement, mask = self._band()
+        model = Recording()
+        sampler_over(
+            model=model,
+            num_timesteps=10,
+            max_acceleration=4.0,
+            center_fraction=0.08,
+            dc_method="hard",
+            reverse_mode="replace_freeze_dc",
+            reverse_clip_ratio=4.0,
+            kspace_log_scaled=False,
+            reverse_dc="unconstrained",
+            observed_input=observed_input,
+        ).sample(measurement, mask)
+        assert len(model.inputs) > 1
+        m = mask.expand_as(measurement) > 0
+        same = [torch.equal(x[m], measurement[m]) for x in model.inputs]
+        assert all(same) is restored
 
     def test_replace_freeze_dc_is_a_valid_mode(self, huge_model) -> None:
         diff = self._make_dc(huge_model, "replace_freeze_dc", "hard")
@@ -955,6 +959,49 @@ class TestReverseModeReplaceFreeze:
         # Wiener trust blends observed lines away from the raw measurement.
         assert not torch.allclose(out * m, measurement * m, atol=1e-2)
 
+    @staticmethod
+    def _wiener_gains_per_step(monkeypatch=None, reverse_mode: str = "replace_freeze_dc") -> list[float]:
+        """The Wiener gain each DC call of one trajectory applied."""
+        from spectramr.infrastructure.physics.wiener_gain_dc import WienerGainDataConsistency
+
+        measurement, mask = TestReverseModeReplaceFreeze._band(cols=(10, 22))
+        measurement = measurement + 4.0  # a centre with signal, so the gain fit is defined
+        scales = iter([1 / 1.2, 1 / 1.5, 1 / 1.8, 1 / 1.3, 1 / 1.7] * 4)
+
+        class ModelWithWiener(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.dc_layer = WienerGainDataConsistency(log_scaled=False, learnable_beta=False)
+
+            def forward(self, x, t, **_kw):
+                return measurement * next(scales)  # each step under-scales differently
+
+        model = ModelWithWiener()
+        if monkeypatch is not None:  # the per-step refit this replaced
+            monkeypatch.setattr(model.dc_layer, "begin_trajectory", lambda: None)
+        gains: list[float] = []
+        model.dc_layer.register_forward_hook(lambda m, *_: gains.append(float(m._last_gain)))
+        TestReverseModeReplaceFreeze._make_dc(model, reverse_mode, "wiener_gain").sample(
+            measurement, mask
+        )
+        return gains
+
+    def test_replace_freeze_dc_applies_one_wiener_gain_per_trajectory(self, monkeypatch) -> None:
+        """PLANTED: re-fitting per step gave each step's reveals the gain of that step."""
+        per_step = self._wiener_gains_per_step(monkeypatch)
+        once = self._wiener_gains_per_step()
+        assert len(once) > 1
+        assert max(per_step) - min(per_step) > 0.2
+        assert max(once) - min(once) < 1e-6
+
+    def test_the_additive_loop_applies_one_wiener_gain_per_trajectory(self, monkeypatch) -> None:
+        """The additive loop's DC goes through p_sample with a per-step mask; one gain still holds."""
+        per_step = self._wiener_gains_per_step(monkeypatch, reverse_mode="additive")
+        once = self._wiener_gains_per_step(reverse_mode="additive")
+        assert len(once) > 1
+        assert max(per_step) - min(per_step) > 0.2
+        assert max(once) - min(once) < 1e-6
+
 
 class TestSoftDCReachesTheGeneratorsOwnDCLayer:
     """Non-negotiable 16: the findings-3/6 fix is real only if the PRODUCTION
@@ -978,7 +1025,7 @@ class TestSoftDCReachesTheGeneratorsOwnDCLayer:
             out_channels=2,
             base_channels=8,
             num_res_blocks=1,
-            backbone_type="complex_unet",
+            backbone={"type": "complex_unet"},
             attention_type="none",
             timesteps=8,
             sampling_steps=4,
@@ -1090,7 +1137,7 @@ class TestReverseInputLabelPairing:
     def test_executed_calls_input_support_matches_their_own_label(self, mode):
         process = self._ladder()
         model = self._InputSupportRecorder(process)
-        sampler = PhysicsInformedColdDiffusion(
+        sampler = sampler_over(
             model=model,
             num_timesteps=29,
             max_acceleration=32.0,
@@ -1133,7 +1180,7 @@ class TestReverseCallsCarryTheCurrentSupport:
         process = TestReverseInputLabelPairing._ladder()
         model = TestReverseCallsCarryTheCurrentSupport._KwargRecorder(process)
         knob = {"reveal_refine_dc": {"refine_alpha": 0.5}, "support_ordered_dc": {"support_radius": 2}}
-        sampler = PhysicsInformedColdDiffusion(
+        sampler = sampler_over(
             model=model,
             num_timesteps=29,
             max_acceleration=32.0,
@@ -1175,7 +1222,7 @@ class TestReverseCallsCarryTheCurrentSupport:
         process = phantom.process()
         assert process.line_dim is not None, "the phantom ladder is line-structured"
         model = self._KwargRecorder(process)
-        sampler = PhysicsInformedColdDiffusion(
+        sampler = sampler_over(
             model=model, num_timesteps=phantom.T, max_acceleration=8.0, kspace_log_scaled=False
         )
         lines = torch.zeros(1, 64, dtype=torch.bool)
@@ -1189,6 +1236,58 @@ class TestReverseCallsCarryTheCurrentSupport:
         torch.testing.assert_close(kw["acquired"], expected)
         assert kw["mask"].shape == (1, 1, 64, 64), "a per-channel support is reduced to a plane"
         assert torch.equal(kw["mask"], support[:, :1])
+
+
+class TestInternalDCBackbonesGetTheMeasurement:
+    """An internal-DC backbone trains with ``kspace_measured`` = its input on its support;
+    every reverse call must pass the same, and no other backbone gets the kwarg (audit F2)."""
+
+    class _Recorder(TestReverseCallsCarryTheCurrentSupport._KwargRecorder):
+        def __init__(self, process, consumes: bool):
+            super().__init__(process)
+            self.consumes_measurement = consumes
+
+    @staticmethod
+    def _run(mode: str, consumes: bool):
+        process = TestReverseInputLabelPairing._ladder()
+        model = TestInternalDCBackbonesGetTheMeasurement._Recorder(process, consumes)
+        knob = {"reveal_refine_dc": {"refine_alpha": 0.5}, "support_ordered_dc": {"support_radius": 2}}
+        sampler = sampler_over(
+            model=model,
+            num_timesteps=29,
+            max_acceleration=32.0,
+            dc_method="hard",
+            reverse_mode=mode,
+            sampling_steps=8,
+            kspace_log_scaled=False,
+            **knob.get(mode, {}),
+        )
+        torch.manual_seed(0)
+        x = torch.randn(1, 2, 64, 64)
+        _, mask = process.q_sample(x, torch.full((1,), 6, dtype=torch.long))
+        sampler.sample(x * mask, mask, start_timestep=6)
+        return model.calls
+
+    @pytest.mark.parametrize("mode", sorted(VALID_REVERSE_MODES))
+    def test_every_call_carries_the_input_on_its_support(self, mode):
+        calls = self._run(mode, consumes=True)
+        assert calls
+        for x, kw in calls:
+            assert "kspace_measured" in kw, "PLANTED: the pre-fix call shape omits it"
+            torch.testing.assert_close(kw["kspace_measured"], x * kw["mask"])
+
+    @pytest.mark.parametrize("mode", sorted(VALID_REVERSE_MODES))
+    def test_other_backbones_are_called_exactly_as_before(self, mode):
+        for _, kw in self._run(mode, consumes=False):
+            assert set(kw) == {"mask", "acquired", "generator_dc"}
+            assert kw["generator_dc"] is False
+
+    @pytest.mark.parametrize("mode", sorted(VALID_REVERSE_MODES))
+    def test_the_generator_dc_stays_off_in_every_reverse_call(self, mode):
+        """PLANTED: #3556 handed the state as ``kspace_measured`` with nothing turning off the
+        generator's own DC, so it ran on committed model bins and the sampler applied DC again."""
+        for _, kw in self._run(mode, consumes=True):
+            assert kw.get("generator_dc") is False
 
 
 def _exp11_process(min_center_fraction):
@@ -1322,7 +1421,6 @@ class _CountingStub(torch.nn.Module):
 def _sampler(min_center_fraction, reverse_mode="replace_freeze_dc"):
     from spectramr.models.diffusion.kspace_process import (
         KSpaceUndersamplingProcess,
-        PhysicsInformedColdDiffusion,
     )
 
     process = KSpaceUndersamplingProcess(
@@ -1339,7 +1437,7 @@ def _sampler(min_center_fraction, reverse_mode="replace_freeze_dc"):
     process.eval()
     model = _CountingStub(process)
     model.eval()
-    sampler = PhysicsInformedColdDiffusion(
+    sampler = sampler_over(
         model,
         num_timesteps=28,
         dc_method="hard",
@@ -1366,22 +1464,30 @@ class TestInertStepSkipping:
         """The load-bearing property: a skipped step must be a PURE no-op."""
         import dataclasses
 
-        from spectramr.models.diffusion import kspace_process as kp
+        from spectramr.models.diffusion import reveal_plan
+        from spectramr.models.diffusion.kspace_process import (
+            reverse_replace_freeze,
+            reverse_replace_freeze_dc,
+        )
 
         sampler, model, process = _sampler(0.02, mode)
         measurement, mask = _r2_measurement(process)
         with_skip = sampler.sample(measurement, mask)
         calls_with_skip = len(model.calls)
 
-        planned = kp.plan_reveals
+        planned = reveal_plan.plan_reveals
+        patched = []
 
         def never_inert(*args, **kwargs):
+            patched.append(1)
             plan = planned(*args, **kwargs)
             return dataclasses.replace(plan, active=(True,) * len(plan.active))
 
-        monkeypatch.setattr(kp, "plan_reveals", never_inert)
+        for loop in (reverse_replace_freeze, reverse_replace_freeze_dc):
+            monkeypatch.setattr(loop, "plan_reveals", never_inert)
         full_sampler, full_model, _ = _sampler(0.02, mode)
         without_skip = full_sampler.sample(measurement, mask)
+        assert patched, "the patched plan_reveals was never reached"
 
         assert torch.equal(with_skip, without_skip)
         assert calls_with_skip < len(full_model.calls)
@@ -1496,7 +1602,6 @@ class TestTimestepFloor:
         """
         from spectramr.models.diffusion.kspace_process import (
             KSpaceUndersamplingProcess,
-            PhysicsInformedColdDiffusion,
         )
 
         kwargs = {
@@ -1515,7 +1620,7 @@ class TestTimestepFloor:
             process.eval()
             model = _CountingStub(process)
             model.eval()
-            sampler = PhysicsInformedColdDiffusion(
+            sampler = sampler_over(
                 model,
                 num_timesteps=28,
                 dc_method="hard",
@@ -1535,7 +1640,6 @@ class TestTimestepFloor:
         """Every timestep the loop evaluates must be one training can draw."""
         from spectramr.models.diffusion.kspace_process import (
             KSpaceUndersamplingProcess,
-            PhysicsInformedColdDiffusion,
         )
 
         process = KSpaceUndersamplingProcess(
@@ -1550,7 +1654,7 @@ class TestTimestepFloor:
         process.eval()
         model = _CountingStub(process)
         model.eval()
-        sampler = PhysicsInformedColdDiffusion(
+        sampler = sampler_over(
             model,
             num_timesteps=28,
             dc_method="hard",
@@ -1669,9 +1773,9 @@ class TestBandLocalMagnitudeCeiling:
         never READ keeps exactly one entry while still rebuilding on every
         call, and that shape passed a previous version of this check.
         """
-        from spectramr.models.diffusion.kspace_process import (
+        from spectramr.models.diffusion.kspace_process import band_local_magnitude_ceiling
+        from spectramr.models.diffusion.kspace_process.magnitude_ceiling import (
             _radial_band_partition,
-            band_local_magnitude_ceiling,
         )
 
         _radial_band_partition.cache_clear()
@@ -1684,19 +1788,21 @@ class TestBandLocalMagnitudeCeiling:
 
 
 class TestClipReferenceWiring:
-    def test_default_is_the_legacy_global_max(self):
+    def test_default_is_the_owners_band_local(self):
+        from spectramr.models.diffusion.kspace_process import DEFAULT_CLIP_REFERENCE
+
         sampler, _model, _process = _sampler(0.02)
-        assert sampler.clip_reference == "global_max"
+        assert DEFAULT_CLIP_REFERENCE == "band_local"
+        assert sampler.clip_reference == DEFAULT_CLIP_REFERENCE
 
     def test_unknown_reference_raises_at_build(self):
         from spectramr.models.diffusion.kspace_process import (
             KSpaceUndersamplingProcess,
-            PhysicsInformedColdDiffusion,
         )
 
         process = KSpaceUndersamplingProcess(num_timesteps=8, mask_type="equispaced")
         with pytest.raises(ValueError, match="clip_reference"):
-            PhysicsInformedColdDiffusion(
+            sampler_over(
                 _CountingStub(process),
                 num_timesteps=8,
                 dc_method="hard",
@@ -1708,7 +1814,6 @@ class TestClipReferenceWiring:
         """An over-energetic model must be clamped harder under band_local."""
         from spectramr.models.diffusion.kspace_process import (
             KSpaceUndersamplingProcess,
-            PhysicsInformedColdDiffusion,
         )
 
         class Loud(torch.nn.Module):
@@ -1738,7 +1843,7 @@ class TestClipReferenceWiring:
             process.eval()
             model = Loud(process)
             model.eval()
-            sampler = PhysicsInformedColdDiffusion(
+            sampler = sampler_over(
                 model,
                 num_timesteps=28,
                 dc_method="hard",
@@ -1830,15 +1935,46 @@ class TestResolveUndersamplingKwargs:
         resolved = resolve_undersampling_kwargs(None, {"max_acceleration": 12.0})
         assert resolved["max_acceleration"] == 12.0
 
-    def test_acceleration_config_wins_over_overrides(self):
+    @pytest.mark.parametrize(
+        ("field", "over_key", "mine", "theirs"),
+        [
+            ("max_acceleration", "max_acceleration", 32.0, 8.0),
+            ("mask_seed", "seed", 1, 2),
+            ("center_fraction", "center_fraction", 0.08, 0.04),
+            ("schedule_type", "schedule_type", "step", "linear"),
+            ("enforce_nested", "enforce_nested", False, True),
+        ],
+    )
+    def test_a_disagreement_between_the_surfaces_raises(self, field, over_key, mine, theirs):
+        """Plant: the block used to win silently; one fact stated twice now raises (NN17)."""
         from spectramr.models.diffusion.kspace_process import (
             resolve_undersampling_kwargs,
         )
 
-        resolved = resolve_undersampling_kwargs(
-            {"max_acceleration": 32.0}, {"max_acceleration": 8.0}
+        with pytest.raises(ValueError, match=f"undersampling.{field}=.*{over_key}="):
+            resolve_undersampling_kwargs({field: mine}, {over_key: theirs})
+
+    def test_agreeing_surfaces_build_the_value(self):
+        from spectramr.models.diffusion.kspace_process import (
+            resolve_undersampling_kwargs,
         )
-        assert resolved["max_acceleration"] == 32.0
+
+        resolved = resolve_undersampling_kwargs({"mask_seed": 7}, {"seed": 7})
+        assert resolved["seed"] == 7
+
+    def test_an_undeclared_schema_default_neither_wins_nor_conflicts(self):
+        """``model_fields_set``, not the dump: a schema default is not a declaration."""
+        from spectramr.config.schemas.acceleration import AccelerationConfigSchema
+        from spectramr.models.diffusion.kspace_process import (
+            resolve_undersampling_kwargs,
+        )
+
+        cfg = AccelerationConfigSchema(**self._accel_block(max_acceleration=16.0))
+        assert "mask_seed" not in cfg.model_fields_set
+        assert resolve_undersampling_kwargs(cfg, {"seed": 3})["seed"] == 3
+        # Declared nowhere: the block's schema default, as before.
+        bare = AccelerationConfigSchema(acceleration_range=[2.0, 4.0])
+        assert resolve_undersampling_kwargs(bare)["max_acceleration"] == bare.max_acceleration
 
     def test_acceleration_range_reaches_schedule_kwargs(self):
         """Without it the step schedule spans [1, max], so t=0 is the identity."""
@@ -2179,13 +2315,15 @@ class TestInertStepReport:
         assert _planted(masks).inert_step_report((4, 4)) == []
 
     def test_step_schedule_pigeonhole_is_visible(self):
-        """28 levels over 7 rungs leave exactly 28 - 7 levels with nothing to do.
+        """28 levels over 7 rungs leave at most 28 - 7 levels with nothing to do.
+
+        The native enforce_nested splits one rung into two realised masks, so one fewer.
 
         This is the forward-side twin of issue #535: the nested cascade is fine
         (leak-free), but the timestep axis is degenerate inside each rung.
         """
         inert = _exp11_cascade(enforce_nested=True).inert_step_report((64, 64))
-        assert len(inert) == 28 - 7
+        assert 28 - 8 <= len(inert) <= 28 - 7
 
 
 class TestRemovedLineEnergyStats:
@@ -2311,7 +2449,7 @@ class TestSamplerDeterminismValidation:
             def forward(self, x, t, **_kw):
                 return x
 
-        return PhysicsInformedColdDiffusion(
+        return sampler_over(
             model=_Identity(),
             num_timesteps=10,
             max_acceleration=4.0,
@@ -2649,7 +2787,7 @@ class TestReverseTrajectoryStartTimestep:
         self, process: KSpaceUndersamplingProcess, dc_method: str
     ) -> tuple["TestReverseTrajectoryStartTimestep._SpyModel", PhysicsInformedColdDiffusion]:
         model = self._SpyModel(process)
-        sampler = PhysicsInformedColdDiffusion(
+        sampler = sampler_over(
             model=model,
             num_timesteps=self.TIMESTEPS,
             sampling_steps=self.TIMESTEPS,
@@ -2922,22 +3060,20 @@ class TestIdentityRungResolution:
         )
         assert "train_identity_rung" not in kwargs
 
-    def test_a_declared_false_beats_an_override_saying_true(self) -> None:
+    def test_a_declared_false_against_an_override_saying_true_raises(self) -> None:
         """The falsy-``or`` reversion, pinned.
 
         ``False or True`` is ``True``, so reading this key with an ``or`` chain
-        would silently switch the rung ON for an arm that turned it off.
+        would silently switch the rung ON for an arm that turned it off; a
+        declared ``False`` is a declaration, so the two surfaces disagree.
 
         The second half is what makes the first half discriminating: a resolver
-        that ignored ``overrides`` altogether would satisfy "declared False
-        wins" for the wrong reason.
+        that ignored ``overrides`` altogether would never see the conflict.
         """
         from spectramr.models.diffusion.kspace_process import resolve_undersampling_kwargs
 
-        declared_off = resolve_undersampling_kwargs(
-            {"train_identity_rung": False}, {"train_identity_rung": True}
-        )
-        assert declared_off["train_identity_rung"] is False
+        with pytest.raises(ValueError, match="train_identity_rung"):
+            resolve_undersampling_kwargs({"train_identity_rung": False}, {"train_identity_rung": True})
 
         # Absent on the arm -> the override is the live source of the value.
         from_override = resolve_undersampling_kwargs({}, {"train_identity_rung": True})
@@ -3005,7 +3141,6 @@ def _stochastic_sampler(sigma: float, seed: int | None = 7):
     """``_sampler`` with the C6 knobs on, so two calls can be compared stream for stream."""
     from spectramr.models.diffusion.kspace_process import (
         KSpaceUndersamplingProcess,
-        PhysicsInformedColdDiffusion,
     )
 
     process = KSpaceUndersamplingProcess(
@@ -3022,7 +3157,7 @@ def _stochastic_sampler(sigma: float, seed: int | None = 7):
     process.eval()
     model = _CountingStub(process)
     model.eval()
-    sampler = PhysicsInformedColdDiffusion(
+    sampler = sampler_over(
         model,
         num_timesteps=28,
         dc_method="hard",
@@ -3081,6 +3216,29 @@ class TestEnsembleSeedOffset:
         diffusion = TestSamplerDeterminismValidation._build(sampler_sigma=0.1, sampler_seed=7)
         with pytest.raises(ValueError, match="seed_offset"):
             diffusion._reseed_sampler_generator(bad)
+
+
+class TestMemberGenerator:
+    """``member_generator`` is the one owner of ``seed + offset`` (Stage A shares it)."""
+
+    def test_member_stream_is_seed_plus_offset(self) -> None:
+        drawn = torch.randn(6, generator=member_generator(11, 3))
+        assert torch.equal(drawn, torch.randn(6, generator=torch.Generator().manual_seed(14)))
+
+    def test_the_sampler_stream_is_the_member_stream(self) -> None:
+        diffusion = TestSamplerDeterminismValidation._build(sampler_sigma=0.1, sampler_seed=7)
+        diffusion._reseed_sampler_generator(0)
+        legacy = torch.randn(5, generator=torch.Generator().manual_seed(7))
+        assert torch.equal(torch.randn(5, generator=diffusion._active_sampler_generator()), legacy)
+
+    def test_no_seed_is_entropy_not_the_default_state(self) -> None:
+        default = torch.randn(8, generator=torch.Generator())
+        assert not torch.equal(torch.randn(8, generator=member_generator(None, 0)), default)
+
+    @pytest.mark.parametrize("bad", [-1, True, 1.5])
+    def test_an_illegal_offset_is_refused(self, bad) -> None:
+        with pytest.raises(ValueError, match="seed_offset"):
+            member_generator(7, bad)
 
 
 # ---------------------------------------------------------------------------
@@ -3164,7 +3322,8 @@ def test_every_reverse_mode_has_exactly_one_loop():
     """``VALID_REVERSE_MODES`` is what the build validates against and
     ``_REVERSE_LOOPS`` is what ``sample`` dispatches on; a mode in one and not the
     other passes the build and raises at the first validation."""
-    from spectramr.models.diffusion.kspace_process import _REVERSE_LOOPS, VALID_REVERSE_MODES
+    from spectramr.models.diffusion.kspace_process import VALID_REVERSE_MODES
+    from spectramr.models.diffusion.kspace_process.reverse_dispatch import _REVERSE_LOOPS
 
     assert set(_REVERSE_LOOPS) == set(VALID_REVERSE_MODES)
 
@@ -3175,7 +3334,6 @@ def test_sample_refuses_a_mode_with_no_loop():
     through to a default loop (non-negotiable 3)."""
     from spectramr.models.diffusion.kspace_process import (
         KSpaceUndersamplingProcess,
-        PhysicsInformedColdDiffusion,
     )
 
     class _Model(torch.nn.Module):
@@ -3188,7 +3346,7 @@ def test_sample_refuses_a_mode_with_no_loop():
         def forward(self, x, t, **_kw):
             return x
 
-    sampler = PhysicsInformedColdDiffusion(
+    sampler = sampler_over(
         model=_Model(),
         num_timesteps=4,
         reverse_mode="replace_freeze_dc",
@@ -3244,6 +3402,20 @@ class TestMeasuredWriteCeiling:
         ceil, measurement, measured = self._inputs()
         write = measured_write_ceiling(ceil, measurement, measured, "soft")
         assert float(write[measured].min()) == float(paired_magnitude(measurement)[measured].min())
+
+    def test_a_guard_excursion_on_a_measured_bin_passes_unchanged(self):
+        """PLANTED: ``max(1.3 env, |y|)`` cut a whitened-guard bin written at ``y + 2 sigma``."""
+        from spectramr.models.diffusion.kspace_process import clamp_to_magnitude_ceiling
+
+        sigma = 0.1
+        ceil = torch.full((1, 1, 1, 2), 1.3)  # 1.3x a unit envelope
+        measurement = torch.tensor([[[[1.3, 0.0]], [[0.0, 0.0]]]])  # bin 0 measured at |y| = 1.3
+        measured = torch.tensor([[[[True, False]]]])
+        x = torch.tensor([[[[1.3 + 2 * sigma, 2.0]], [[0.0, 0.0]]]])  # guard bin, 2x proposal
+        write = measured_write_ceiling(ceil, measurement, measured, "whitened_guard")
+        out = clamp_to_magnitude_ceiling(x, write)
+        assert float(out[0, 0, 0, 0]) == float(x[0, 0, 0, 0])
+        assert float(out[0, 0, 0, 1]) == pytest.approx(1.3)
 
     def test_the_legacy_freeze_loop_keeps_an_outer_band_pinned(self):
         """PLANTED: ``replace_freeze`` hard-pins, then clamped the whole plane."""
@@ -3413,11 +3585,9 @@ def test_the_generator_records_the_clamp_statistics_in_training_only():
     """Wiring pin: the stats are taken from the tensor about to be clamped, in training."""
     import inspect
 
-    from spectramr.models.generators.kspace_cold_diffusion_generator import (
-        KSpaceColdDiffusionGenerator,
-    )
+    from spectramr.models.generators.kspace_cold_diffusion.forward_clip import clip_and_return
 
-    src = inspect.getsource(KSpaceColdDiffusionGenerator.forward)
+    src = inspect.getsource(clip_and_return)
     stats = src.index("self.last_clip_stats = ceiling_binding_stats(x_out, _ceil)")
     clamp = src.index("x_out = clamp_to_magnitude_ceiling(x_out, _ceil, 1e-8)")
     assert stats < clamp
@@ -3474,7 +3644,7 @@ class TestDynamicMaskHostReads:
 
     @staticmethod
     def _batch(b: int, partial: bool) -> torch.Tensor:
-        x = torch.randn(b, 2, 16, 32)
+        x = torch.randn(b, 2, 16, 64)
         if partial:
             x[..., :4] = 0
             x[..., -4:] = 0
@@ -3507,7 +3677,7 @@ class TestDynamicMaskHostReads:
 
         self._patch(monkeypatch, record)
         _, masks = process.q_sample(x, t)
-        assert masks.shape == (4, 1, 16, 32)
+        assert masks.shape == (4, 1, 16, 64)
 
     @pytest.mark.parametrize("partial", [False, True])
     def test_host_transfers_do_not_scale_with_the_batch(self, monkeypatch, partial) -> None:
@@ -3544,7 +3714,6 @@ class TestReverseDcUnconstrained:
     def _freeze_dc(reverse_dc: str, integrity_check: str = "off"):
         from spectramr.models.diffusion.kspace_process import (
             KSpaceUndersamplingProcess,
-            PhysicsInformedColdDiffusion,
         )
 
         process = KSpaceUndersamplingProcess(
@@ -3559,7 +3728,7 @@ class TestReverseDcUnconstrained:
             schedule_kwargs={"acceleration_range": [2.0, 4.0, 8.0, 10.0, 12.0, 16.0, 32.0]},
         )
         process.eval()
-        sampler = PhysicsInformedColdDiffusion(
+        sampler = sampler_over(
             _MixingStub(process).eval(),
             num_timesteps=28,
             dc_method="hard",
@@ -3592,10 +3761,9 @@ class TestReverseDcUnconstrained:
 
     @pytest.mark.parametrize("mode", ["additive", "replace_freeze"])
     def test_loops_where_it_would_not_change_the_trajectory_refuse_it(self, mode):
-        from spectramr.models.diffusion.kspace_process import PhysicsInformedColdDiffusion
 
         with pytest.raises(ValueError, match="reverse_dc='unconstrained'"):
-            PhysicsInformedColdDiffusion(
+            sampler_over(
                 _CountingStub(None),
                 num_timesteps=28,
                 reverse_mode=mode,
@@ -3645,7 +3813,7 @@ class TestSamplerAppliesTheLayerOffSupportAsTrainingDoes:
         )
         field = torch.randn(1, 2, 32, 32)
         model = TestSamplerAppliesTheLayerOffSupportAsTrainingDoes._FixedField(field)
-        sampler = PhysicsInformedColdDiffusion(
+        sampler = sampler_over(
             model=model,
             num_timesteps=8,
             max_acceleration=4.0,
@@ -3674,3 +3842,601 @@ class TestSamplerAppliesTheLayerOffSupportAsTrainingDoes:
         out, field, mask, _ = self._sample("hard")
         unmeasured = mask.expand_as(out) == 0
         assert torch.equal(out[unmeasured], field.expand_as(out)[unmeasured])
+
+
+class TestCommittedNoiseLevelReachesTheReverseDC:
+    """``noise_sigma_source: committed`` end to end: generator.sample -> sampler -> Wiener dc_layer."""
+
+    @staticmethod
+    def _generator():
+        from spectramr.models.generators.kspace_cold_diffusion_generator import (
+            KSpaceColdDiffusionGenerator,
+        )
+
+        return KSpaceColdDiffusionGenerator(
+            in_channels=2,
+            out_channels=2,
+            base_channels=8,
+            num_res_blocks=1,
+            backbone={"type": "complex_unet"},
+            attention_type="none",
+            timesteps=8,
+            sampling_steps=4,
+            dc_method="wiener_gain",
+            dc_noise_sigma_source="committed",
+            reverse_sampling_mode="replace_freeze_dc",
+            kspace_log_scaled=False,
+            force_pure_kspace=True,
+            condition_with_smaps=False,
+            acceleration_type="equispaced",
+            base_acceleration=1.0,
+            max_acceleration=4.0,
+            center_fraction=0.08,
+        )
+
+    @staticmethod
+    def _measurement():
+        torch.manual_seed(3)
+        measurement = torch.randn(2, 2, 32, 32)
+        mask = torch.zeros(2, 1, 32, 32)
+        mask[:, :, :, 10:20] = 1.0
+        return measurement, mask
+
+    def test_the_layer_weighs_against_the_handed_sigma(self) -> None:
+        gen = self._generator()
+        measurement, mask = self._measurement()
+        sigma = torch.tensor([0.2, 0.4])
+        out = gen.sample(measurement, mask=mask, inference_timesteps=4, measurement_noise_sigma=sigma)
+        assert torch.isfinite(out).all()
+        torch.testing.assert_close(gen.dc_layer._last_sigma2, (sigma**2).mean())
+
+    def test_sampling_without_sigma_raises(self) -> None:
+        """PLANTED: the reverse DC would otherwise use the rim estimate silently."""
+        gen = self._generator()
+        measurement, mask = self._measurement()
+        with pytest.raises(ValueError, match="no measurement_noise_sigma"):
+            gen.sample(measurement, mask=mask, inference_timesteps=4)
+
+
+def test_band_local_ceiling_running_min_matches_band_loop() -> None:
+    """The cummin running minimum must equal the per-band loop it replaced, including empty bands."""
+    from spectramr.models.diffusion import kspace_process as kp
+
+    gen = torch.Generator().manual_seed(0)
+    measurement = torch.randn(2, 8, 32, 32, generator=gen) * torch.rand(2, 8, 32, 32, generator=gen)
+    measurement = measurement * (torch.rand(2, 8, 32, 32, generator=gen) > 0.6)
+    got = kp.band_local_magnitude_ceiling(measurement, 1.3, log_scaled=True)
+
+    mag = kp.paired_magnitude(measurement * (measurement != 0))
+    h, w = mag.shape[-2], mag.shape[-1]
+    band = kp.magnitude_ceiling._radial_band_partition(h, w, 16, 1e-8, mag.device)
+    per_pixel = mag.amax(dim=1, keepdim=True)
+    flat = per_pixel.flatten(2)
+    observed = flat * (flat > 1e-8)
+    index = band.flatten().view(1, 1, -1).expand(flat.shape[0], 1, -1)
+    ceilings = flat.new_zeros((flat.shape[0], 1, 16)).scatter_reduce(
+        dim=-1, index=index, src=observed, reduce="amax", include_self=True
+    )
+    running = ceilings[..., 0].clone()
+    for b in range(16):
+        current = ceilings[..., b]
+        running = torch.where(current > 1e-8, torch.minimum(running, current), running)
+        ceilings[..., b] = running
+    expected = kp.apply_ceiling_ratio(
+        ceilings[..., band.flatten()].reshape(flat.shape[0], 1, h, w), 1.3, True
+    ).clamp_min(1e-8)
+    torch.testing.assert_close(got, expected, rtol=0, atol=0)
+
+
+def test_the_guaranteed_core_plane_is_the_accelerators_core_on_the_line_axis() -> None:
+    from spectramr.models.diffusion.kspace_process import KSpaceUndersamplingProcess
+
+    process = KSpaceUndersamplingProcess(
+        num_timesteps=8,
+        max_acceleration=4.0,
+        mask_type="density_nested",
+        center_fraction=0.25,
+        mask_direction="phase",
+        phase_encode_axis=-1,
+    )
+    plane = process.guaranteed_core_plane((16, 16), torch.device("cpu"))
+    lines = process.mask_generator._get_accelerator("density_nested").accelerator.guaranteed_core_lines(
+        16, 16, torch.device("cpu")
+    )
+    assert plane.shape == (1, 1, 16, 16)
+    assert torch.equal(plane[0, 0, 0] > 0, lines)
+    assert bool((plane[0, 0] == plane[0, 0, :1]).all())  # constant along the readout rows
+
+
+def test_a_point_mask_has_no_guaranteed_core_plane() -> None:
+    """PLANTED: density_nested without mask_direction builds a 2-D point mask."""
+    from spectramr.models.diffusion.kspace_process import KSpaceUndersamplingProcess
+
+    process = KSpaceUndersamplingProcess(num_timesteps=8, max_acceleration=4.0, mask_type="density_nested")
+    with pytest.raises(ValueError, match="mask_direction"):
+        process.guaranteed_core_plane((16, 16), torch.device("cpu"))
+
+
+@pytest.mark.parametrize(
+    ("family", "direction"), [("density_nested", "phase"), ("random", None)]
+)
+def test_the_guaranteed_core_plane_is_kept_by_every_rung_and_built_once(family, direction):
+    """Line core for a line family, the declared 2-D disc for ``random``; cached per shape."""
+    from spectramr.models.diffusion.kspace_process import (
+        KSpaceUndersamplingProcess,
+        resolve_undersampling_kwargs,
+    )
+
+    ladder = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0]
+    arm = {
+        "acceleration_type": family,
+        "max_acceleration": 32.0,
+        "center_fraction": 0.08,
+        "min_center_fraction": 0.02,
+        "acceleration_range": ladder,
+        "mask_direction": direction,
+        "schedule_type": "step",
+        "mask_seed": 42,
+        "enforce_nested": True,
+    }
+    kwargs = resolve_undersampling_kwargs(arm, phase_encode_axis=-1)
+    process = KSpaceUndersamplingProcess(num_timesteps=len(ladder), **kwargs)
+    core = process.guaranteed_core_plane((64, 64), torch.device("cpu"))
+    assert core.shape == (1, 1, 64, 64) and core.sum() > 0
+    for t in range(len(ladder)):
+        assert bool((process.mask_at(t, (64, 64)).reshape(64, 64) > 0)[core[0, 0] > 0].all())
+    assert process.guaranteed_core_plane((64, 64), torch.device("cpu")) is core
+
+
+# ---------------------------------------------------------------------------
+# Batched dynamic-mask budget: bit-identical to a per-sample loop over the same seeds
+# ---------------------------------------------------------------------------
+
+#: The C0/C5 ladder shape: 35 rungs, geometric from R=1 to R=32.
+_LADDER_35 = [32.0 ** (i / 34) for i in range(35)]
+
+
+def _process_35(axis: int = -1):
+    from spectramr.models.diffusion.kspace_process import (
+        KSpaceUndersamplingProcess,
+        resolve_undersampling_kwargs,
+    )
+
+    arm = {
+        "acceleration_type": "density_nested",
+        "base_acceleration": 1.0,
+        "max_acceleration": 32.0,
+        "center_fraction": 0.08,
+        "min_center_fraction": 0.02,
+        "acceleration_range": _LADDER_35,
+        "mask_direction": "phase",
+        "schedule_type": "step",
+        "mask_seed": 42,
+        "enforce_nested": True,
+        "enable_dynamic_mask": True,
+    }
+    kwargs = resolve_undersampling_kwargs(arm, phase_encode_axis=axis)
+    return KSpaceUndersamplingProcess(num_timesteps=35, **kwargs)
+
+
+def _frozen_dynamic_lines(draw, acquired, core, seed, budget):
+    """``acquired_line_budget.dynamic_lines`` for one sample, at its rung budget."""
+    n = draw.shape[-1]
+    generator = torch.Generator(device="cpu").manual_seed(int(seed))
+    shuffle = torch.randperm(n, generator=generator).to(draw.device)
+    priority = core.long() * (4 * n) + draw.long() * (2 * n) + shuffle
+    order = torch.argsort(priority, descending=True)
+    ranked = acquired[order]
+    take = ranked & (torch.cumsum(ranked.long(), dim=0) <= budget)
+    return torch.zeros_like(acquired).scatter(0, order, take)
+
+
+def _frozen_generate_dynamic(p, batch_size, timesteps, image_shape, device, acquired, seeds):
+    """A per-sample loop: one-item ``timestep_masks`` draws + ``_budget_dynamic_draws`` by hand."""
+    from spectramr.infrastructure.physics.sampling.native_spec import masks, native_spec
+    from spectramr.models.diffusion.acquired_line_budget import lines_to_plane
+
+    def budget_draw(draw, acq, seed, t):
+        key = (int(image_shape[0]), int(image_shape[1]))
+        ranking = p._line_ranking(key)
+        p._check_core_fits(ranking, acq[None], key)
+        across = -2 if p.line_dim == -1 else -1
+        drawn = (draw[0] > 0).any(dim=across).to(acq.device)
+        table = masks.acquired_budget(ranking.kept, acq.sum()[None], ranking.num_lines, strict=True)
+        core = p._budget_core_on(ranking, key, acq.device)
+        lines = _frozen_dynamic_lines(drawn, acq, core, seed, table[0, t])
+        return lines_to_plane(lines[None], key, p.line_dim)[0].to(draw.device, draw.dtype)
+
+    spec = native_spec(p.mask_generator._get_accelerator(p.mask_type).accelerator)
+    row = timesteps.detach().reshape(-1)[:batch_size].long()
+    if acquired is not None and p.line_dim is not None:
+        partial = ~acquired.all(dim=-1).to(row.device)
+        steps, flags = torch.stack([row, partial.long()]).cpu().tolist()
+    else:
+        steps, flags = row.cpu().tolist(), [0] * batch_size
+    drawn = []
+    for i in range(batch_size):
+        mask = masks.timestep_masks(
+            spec.family, spec.params, spec.schedule, [steps[i]], seed=int(p.seed),
+            indices=[seeds[i]], shape=image_shape, dtype=torch.bool,
+        )[0]  # fmt: skip
+        drawn.append(budget_draw(mask, acquired[i], seeds[i], steps[i]) if flags[i] else mask)
+    return torch.stack(drawn, dim=0).to(device)
+
+
+def _m4raw_support(n: int, acquired: int) -> torch.Tensor:
+    lo = (n - acquired) // 2 - 2
+    s = torch.zeros(n, dtype=torch.bool)
+    s[lo : lo + acquired] = True
+    return s
+
+
+_SUPPORTS = {
+    "195": lambda b: _m4raw_support(256, 195).expand(b, -1).clone(),
+    "198": lambda b: _m4raw_support(256, 198).expand(b, -1).clone(),
+    "mixed": lambda b: torch.stack(
+        [torch.ones(256, dtype=torch.bool), _m4raw_support(256, 195), _m4raw_support(256, 198),
+         torch.ones(256, dtype=torch.bool)][:b]
+    ),
+    "full": lambda b: torch.ones(b, 256, dtype=torch.bool),
+    "none": lambda b: None,
+}
+
+
+@pytest.mark.parametrize("batch", [1, 4])
+@pytest.mark.parametrize("support", sorted(_SUPPORTS))
+def test_batched_dynamic_masks_are_bit_identical_to_the_per_sample_loop(batch, support) -> None:
+    """Every rung 0..34: same masks, and the global RNG is never read (keyed seeds, U6)."""
+    shape, device = (16, 256), torch.device("cpu")
+    old_p, new_p = _process_35(), _process_35()
+    acquired = _SUPPORTS[support](batch)
+    for start in range(0, 35, batch):
+        steps = torch.tensor([(start + k) % 35 for k in range(batch)])
+        seeds = old_p._dynamic_seeds(batch, start)
+        old = _frozen_generate_dynamic(old_p, batch, steps, shape, device, acquired, seeds)
+        torch.manual_seed(1000 + start)
+        state = torch.get_rng_state()
+        new = new_p._generate_batch_masks_dynamic(batch, steps, shape, device, acquired, step=start)
+        assert torch.equal(new, old), f"rung batch {steps.tolist()} differs"
+        assert old.dtype == new.dtype
+        assert torch.equal(torch.get_rng_state(), state)
+
+
+@pytest.mark.parametrize("batch", [1, 4])
+def test_eval_mode_reads_the_cascade_not_the_dynamic_draw(batch) -> None:
+    """Eval (cascade) masks over 195 lines: unchanged path, independent of the RNG state."""
+    p = _process_35().eval()
+    acquired = _SUPPORTS["195"](batch)
+    x = torch.randn(batch, 2, 16, 256) * acquired[:, None, None, :]
+    for start in range(0, 35, batch):
+        steps = torch.tensor([(start + k) % 35 for k in range(batch)])
+        torch.manual_seed(start)
+        _, masks = p.q_sample(x, steps)
+        expected = p.cascade_batch_masks(steps, (16, 256), torch.device("cpu"), acquired=acquired)
+        assert torch.equal(masks, expected)
+
+
+def test_a_core_on_a_never_acquired_line_still_raises_in_a_mixed_batch() -> None:
+    p = _process_35()
+    bad = torch.ones(256, dtype=torch.bool)
+    bad[126:130] = False  # punches the ACS core
+    acquired = torch.stack([torch.ones(256, dtype=torch.bool), bad])
+    with pytest.raises(ValueError, match="ACS core"):
+        p._generate_batch_masks_dynamic(2, torch.tensor([34, 34]), (16, 256), torch.device("cpu"), acquired)
+
+
+class TestUndeclaredDensityPower:
+    """Owner decision 2026-11-20: an arm declares the density_power it runs.
+
+    The resolver still applies 1.6 to an undeclared block (trained runs rebuild from a
+    declared block that predates the decision) but says so; the audit refuses it.
+    """
+
+    def test_an_undeclared_block_runs_the_stated_value_and_warns(self, caplog):
+        from spectramr.config.schemas.acceleration import AccelerationConfigSchema
+        from spectramr.models.diffusion.kspace_process import (
+            UNDECLARED_DENSITY_POWER,
+            resolve_undersampling_kwargs,
+        )
+
+        with caplog.at_level("WARNING", logger="spectramr.models.diffusion.kspace_process"):
+            resolved = resolve_undersampling_kwargs(AccelerationConfigSchema(), {})
+        assert resolved["schedule_kwargs"]["density_power"] == UNDECLARED_DENSITY_POWER == 1.6
+        assert any(
+            "Declare `density_power: 1.6` under `undersampling:`" in r.getMessage()
+            for r in caplog.records
+        )
+
+    @pytest.mark.parametrize(
+        ("block", "overrides"),
+        [
+            ({"density_power": 1.6}, {}),
+            ({}, {"schedule_kwargs": {"density_power": 1.6}}),
+        ],
+    )
+    def test_a_declared_block_is_silent(self, caplog, block, overrides):
+        from spectramr.config.schemas.acceleration import AccelerationConfigSchema
+        from spectramr.models.diffusion.kspace_process import (
+            resolve_undersampling_kwargs,
+            undeclared_density_power,
+        )
+
+        cfg = AccelerationConfigSchema(**block)
+        assert undeclared_density_power(cfg, overrides) is None
+        with caplog.at_level("WARNING", logger="spectramr.models.diffusion.kspace_process"):
+            resolved = resolve_undersampling_kwargs(cfg, overrides)
+        assert resolved["schedule_kwargs"]["density_power"] == 1.6
+        assert not any("density_power is not declared" in r.getMessage() for r in caplog.records)
+
+    def test_a_dump_cannot_declare_it(self):
+        """A model_dump carries the 2.0 default whether or not it was declared."""
+        from spectramr.config.schemas.acceleration import AccelerationConfigSchema
+        from spectramr.models.diffusion.kspace_process import undeclared_density_power
+
+        dumped = AccelerationConfigSchema(density_power=1.6).model_dump()
+        message = undeclared_density_power(dumped, None, block_path="training.scoring_ladder.undersampling")
+        assert message is not None and "under `training.scoring_ladder.undersampling:`" in message
+
+    @pytest.mark.parametrize(
+        ("block", "overrides"),
+        [
+            ({"acceleration_type": "random"}, {}),
+            ({}, {"acceleration_type": "spiral"}),
+        ],
+    )
+    def test_a_family_that_does_not_read_it_is_silent_and_unchanged(self, caplog, block, overrides):
+        """The family is resolved as ``mask_type`` is; the inert 1.6 still reaches the kwargs."""
+        from spectramr.config.schemas.acceleration import AccelerationConfigSchema
+        from spectramr.models.diffusion.kspace_process import (
+            resolve_undersampling_kwargs,
+            undeclared_density_power,
+        )
+
+        cfg = AccelerationConfigSchema(**block)
+        assert undeclared_density_power(cfg, overrides) is None
+        with caplog.at_level("WARNING", logger="spectramr.models.diffusion.kspace_process"):
+            resolved = resolve_undersampling_kwargs(cfg, overrides)
+        assert resolved["schedule_kwargs"]["density_power"] == 1.6
+        assert not any("density_power is not declared" in r.getMessage() for r in caplog.records)
+
+
+class TestInertDensityPower:
+    """A ``density_power`` declared on a family that does not read it is named as inert."""
+
+    @pytest.mark.parametrize(
+        ("block", "overrides"),
+        [
+            ({"acceleration_type": "random", "density_power": 1.6}, {}),
+            ({"acceleration_type": "radial"}, {"schedule_kwargs": {"density_power": 1.6}}),
+        ],
+    )
+    def test_a_declaration_on_a_non_reader_is_inert(self, block, overrides):
+        from spectramr.config.schemas.acceleration import AccelerationConfigSchema
+        from spectramr.models.diffusion.kspace_process import inert_density_power
+
+        message = inert_density_power(AccelerationConfigSchema(**block), overrides)
+        assert message is not None and "does not read it" in message
+
+    @pytest.mark.parametrize(
+        "block",
+        [
+            {"acceleration_type": "density_nested", "density_power": 1.6},
+            {"acceleration_type": "random"},
+        ],
+    )
+    def test_a_reader_or_an_absent_declaration_is_not(self, block):
+        from spectramr.config.schemas.acceleration import AccelerationConfigSchema
+        from spectramr.models.diffusion.kspace_process import inert_density_power
+
+        assert inert_density_power(AccelerationConfigSchema(**block), {}) is None
+
+
+# resolve_sampling_field: the one rule every sampling fact resolves by (Bend C4)
+@pytest.mark.parametrize(
+    ("block", "kwargs", "schema_value", "default", "built"),
+    [
+        ("random", None, "random", "variable_density", "random"),
+        (None, "random", "variable_density", "variable_density", "random"),
+        ("random", "random", "random", "variable_density", "random"),
+        (None, None, "density_nested", "variable_density", "density_nested"),
+        (None, None, None, "variable_density", "variable_density"),
+        (None, None, None, None, None),
+        (0, None, 0, 42, 0),
+    ],
+)
+def test_one_declaration_builds_and_none_takes_the_default(
+    block, kwargs, schema_value, default, built
+) -> None:
+    from spectramr.models.diffusion.kspace_process import resolve_sampling_field
+
+    assert resolve_sampling_field(block, kwargs, schema_value, default, conflict="x") == built
+
+
+def test_two_disagreeing_declarations_refuse_with_both_values() -> None:
+    from spectramr.models.diffusion.kspace_process import resolve_sampling_field
+
+    with pytest.raises(ValueError, match="'random' vs 'radial'"):
+        resolve_sampling_field("random", "radial", "random", None, conflict="{block!r} vs {kwargs!r}")
+
+
+def test_sampling_surfaces_read_declared_from_fields_set_and_from_key_presence() -> None:
+    from spectramr.config.schemas.acceleration import AccelerationConfigSchema
+    from spectramr.models.diffusion.kspace_process import SamplingSurfaces
+
+    bare = SamplingSurfaces.read(AccelerationConfigSchema(), {"acceleration_type": "random"})
+    assert bare.of("mask_type") == (None, "random", "variable_density")
+    mapping = SamplingSurfaces.read({"acceleration_type": "radial"}, None)
+    assert mapping.of("mask_type") == ("radial", None, "radial")
+
+
+def test_the_kwargs_surface_holds_only_the_sampling_keys_it_reads() -> None:
+    """The generator side is read by name; a key outside the table never reaches a fact."""
+    from spectramr.models.diffusion.kspace_process import (
+        SAMPLING_KWARG_KEYS,
+        SamplingSurfaces,
+        sampling_kwargs,
+    )
+
+    kw = {"acceleration_type": "random", "seed": 0, "phase_encode_axis": -1, "depth": 4}
+    assert sampling_kwargs(kw) == {"acceleration_type": "random", "seed": 0, "phase_encode_axis": -1}
+    assert sampling_kwargs(None) == {}
+    assert {"schedule_kwargs", "phase_encode_axis", "acceleration_type", "seed"} <= set(SAMPLING_KWARG_KEYS)
+    read = SamplingSurfaces.read({"acceleration_type": "random"}, kw)
+    assert read.resolve("seed") == 0 and read.kwargs.get("phase_encode_axis") == -1
+
+
+class TestReverseDispatchDecisions:
+    """The pure decisions the reverse loops call (proven in execute/reverse_dispatch)."""
+
+    def test_every_mode_runs_its_own_loop_unfrozen(self) -> None:
+        from spectramr.models.diffusion.kspace_process.reverse_dispatch import (
+            _REVERSE_LOOPS,
+            reverse_loop_key,
+        )
+
+        assert {m: reverse_loop_key(m, False) for m in VALID_REVERSE_MODES} == {
+            m: m for m in _REVERSE_LOOPS
+        }
+
+    def test_a_frozen_call_runs_the_frozen_loop_only_for_a_freezable_mode(self) -> None:
+        from spectramr.models.diffusion.kspace_process import reverse_loop_key
+        from spectramr.models.diffusion.reverse_freeze import FREEZABLE_REVERSE_MODES
+
+        for mode in FREEZABLE_REVERSE_MODES:
+            assert reverse_loop_key(mode, True) == "replace_freeze_dc"
+        with pytest.raises(ValueError, match="cannot freeze"):
+            reverse_loop_key("single_call_dc", True)
+        with pytest.raises(ValueError, match="no reverse loop"):
+            reverse_loop_key("replace_freeze_dc_t1", False)
+
+    @pytest.mark.parametrize(
+        ("dc", "reverse_dc", "reveals", "overwrite", "inert"),
+        [
+            ("hard", "per_step", False, False, True),
+            ("hard", "per_step", True, False, False),
+            ("hard", "per_step", False, True, False),
+            ("hard", "unconstrained", False, False, False),
+            ("soft", "per_step", False, False, False),
+        ],
+    )
+    def test_only_a_provably_inert_step_is_skipped(self, dc, reverse_dc, reveals, overwrite, inert):
+        from spectramr.models.diffusion.kspace_process import step_is_inert
+
+        assert step_is_inert(dc, reverse_dc, reveals, overwrite) is inert
+
+    def test_the_terminal_rewrite_is_the_t0_modes_last_unfrozen_call(self) -> None:
+        from spectramr.models.diffusion.kspace_process import terminal_overwrite
+
+        assert terminal_overwrite("replace_freeze_dc_t0", False, True)
+        assert not terminal_overwrite("replace_freeze_dc_t0", True, True)
+        assert not terminal_overwrite("replace_freeze_dc_t0", False, False)
+        assert not terminal_overwrite("replace_freeze_dc", False, True)
+
+    def test_an_unknown_dc_writer_has_no_measured_ceiling(self) -> None:
+        from spectramr.models.diffusion.kspace_process import measured_bin_bound
+
+        assert measured_bin_bound("hard") == "unbounded"
+        assert measured_bin_bound("whitened_guard") == "unbounded"
+        assert measured_bin_bound("soft") == "max_ceil_measured"
+        assert measured_bin_bound("unconstrained") == "max_ceil_measured"
+        for writer in ("none", "wiener"):
+            with pytest.raises(ValueError, match="no measured-bin ceiling"):
+                measured_bin_bound(writer)
+
+
+@pytest.mark.parametrize("name", ["prepare_generation_kwargs", "apply_data_consistency"])
+def test_uncalled_process_helpers_stay_deleted(name: str) -> None:
+    # Production DC runs through infrastructure/physics/data_consistency, not the process.
+    assert not hasattr(KSpaceUndersamplingProcess, name)
+
+
+class TestFamilyKnobs:
+    """pattern_path / pf_fraction / sigma_scaling reach the accelerator or raise."""
+
+    @staticmethod
+    def _resolve(**block):
+        from spectramr.config.schemas.acceleration import AccelerationConfigSchema
+        from spectramr.models.diffusion.kspace_process import resolve_undersampling_kwargs
+
+        return resolve_undersampling_kwargs(AccelerationConfigSchema(**block), {})
+
+    def test_declared_knob_is_forwarded_through_schedule_kwargs(self):
+        kwargs = self._resolve(
+            acceleration_type="partial_fourier", max_acceleration=2.0, pf_fraction=0.6
+        )
+        assert kwargs["schedule_kwargs"]["pf_fraction"] == 0.6
+
+    def test_knob_the_family_does_not_read_raises(self):
+        with pytest.raises(ValueError, match="does not read it"):
+            self._resolve(acceleration_type="variable_density", sigma_scaling=0.3)
+
+    def test_learned_pattern_without_a_path_raises(self):
+        with pytest.raises(ValueError, match=r"requires undersampling\.pattern_path"):
+            self._resolve(acceleration_type="learned_pattern")
+
+    def test_partial_fourier_above_its_limit_is_refused_by_name(self):
+        with pytest.raises(ValueError, match="supports at most R=2"):
+            self._resolve(acceleration_type="partial_fourier", max_acceleration=8.0)
+
+
+class TestDynamicMaskStepIsSyncFree:
+    """The per-step dynamic draw reads no device value back (non-negotiable 9)."""
+
+    @staticmethod
+    def _process():
+        from spectramr.models.diffusion.kspace_process import KSpaceUndersamplingProcess
+
+        return KSpaceUndersamplingProcess(
+            num_timesteps=8, max_acceleration=8.0, base_acceleration=2.0, center_fraction=0.08,
+            mask_type="random_cartesian", seed=3, mask_direction="phase", phase_encode_axis=-1,
+            enable_dynamic_mask=True, enforce_nested=True,
+        )  # fmt: skip
+
+    def test_seeds_stay_a_host_tensor_and_repeat_per_step(self):
+        p = self._process()
+        a = p._dynamic_seeds(4, 5)
+        assert a.device.type == "cpu" and a.dtype == torch.int64
+        assert torch.equal(a, p._dynamic_seeds(4, 5)) and not torch.equal(a, p._dynamic_seeds(4, 6))
+
+    def test_ranks_that_share_a_sample_draw_the_same_masks(self, monkeypatch):
+        """PLANTED: keyed by global rank, a tensor-split model's peers mask one sample differently."""
+        from spectramr.core import parallel_groups as groups
+
+        monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+
+        def seeds(global_rank: int, dp_rank: int):
+            monkeypatch.setattr(torch.distributed, "get_rank", lambda *_: global_rank)
+            layout = groups.DPLayout(dp_rank, 2, None, 0, True, ("dp", "tp"), (2, 2))
+            monkeypatch.setattr(groups, "_ACTIVE", layout)
+            return self._process()._dynamic_seeds(4, 5)
+
+        assert torch.equal(seeds(0, 0), seeds(1, 0))
+        assert not torch.equal(seeds(0, 0), seeds(2, 1))
+
+    def test_the_nesting_warning_table_is_built_once_not_per_step(self, monkeypatch):
+        from spectramr.infrastructure.physics.sampling.accelerators import cold_diffusion
+
+        built = []
+        real = cold_diffusion.build_cascade
+        monkeypatch.setattr(
+            cold_diffusion, "build_cascade", lambda *a, **k: built.append(1) or real(*a, **k)
+        )
+        p = self._process()
+        for _ in range(4):
+            p.mask_generator.generate_batch_masks(
+                2, torch.randint(0, 8, (2,)), (32, 32), pattern="random_cartesian"
+            )
+        assert len(built) == 1
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+    def test_a_cuda_step_runs_under_sync_debug_error(self):
+        device = torch.device("cuda")
+        p = self._process()
+        p.mask_generator.device = device
+        timesteps = torch.randint(0, 8, (4,), device=device)
+        p._generate_batch_masks_dynamic(4, timesteps, (64, 64), device, step=0)  # warm
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            p._generate_batch_masks_dynamic(4, timesteps, (64, 64), device, step=1)
+        finally:
+            torch.cuda.set_sync_debug_mode("default")

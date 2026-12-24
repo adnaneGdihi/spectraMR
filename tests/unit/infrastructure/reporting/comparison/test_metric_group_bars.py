@@ -7,7 +7,7 @@ matplotlib.use("Agg")
 import pandas as pd
 import pytest
 
-from spectramr.infrastructure.reporting.catalog.examples_payloads import (
+from spectramr.infrastructure.reporting.catalog.examples_payloads_runs import (
     make_paired_rows,
     make_paired_subjects,
 )

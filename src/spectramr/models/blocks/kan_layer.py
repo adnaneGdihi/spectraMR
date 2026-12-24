@@ -17,42 +17,13 @@ import math
 import torch
 from torch import nn
 
+from spectramr.models.blocks.kan_layer_dist import _gather_samples_across_ranks
+from spectramr.models.initialization import kan_layer
+
 _logger = logging.getLogger(__name__)
 
 
-def _gather_samples_across_ranks(x_flat: torch.Tensor) -> torch.Tensor:
-    """Make every rank fit the grid to the same sample set.
-
-    ``update_grid_from_samples`` re-fits knots AND solves least-squares for the
-    matching coefficients. Run per-rank on a ``DistributedSampler`` shard, each
-    rank solves a different (grid, coefficient) pair; DDP then broadcasts
-    ``grid`` -- a persistent buffer -- from rank 0 while ``spline_weight`` is a
-    parameter that is not re-broadcast, so the pair that was solved together is
-    split apart and the gate function every rank evaluates is one nobody fitted.
-
-    Gathering here rather than broadcasting the result keeps the fit
-    deterministic and identical on every rank without depending on which rank
-    happens to be authoritative. Ranks are truncated to the global minimum count
-    so the all-gather is shape-safe.
-    """
-    from spectramr.core.parallel_groups import dp_group, dp_world_size
-
-    dist = torch.distributed
-    if not dist.is_available() or not dist.is_initialized() or dp_world_size() < 2:
-        return x_flat
-    # Over the data-parallel group: the grid is fitted to the batches each replica saw.
-    group = dp_group()
-    counts = torch.tensor([x_flat.shape[0]], device=x_flat.device)
-    dist.all_reduce(counts, op=dist.ReduceOp.MIN, group=group)
-    n = int(counts.item())
-    if n == 0:
-        return x_flat
-    local = x_flat[:n].contiguous()
-    buckets = [torch.empty_like(local) for _ in range(dp_world_size())]
-    dist.all_gather(buckets, local, group=group)
-    return torch.cat(buckets, dim=0)
-
-
+@kan_layer
 class KANLayer(nn.Module):
     """A single Kolmogorov-Arnold layer.
 
@@ -304,39 +275,3 @@ class KANLayer(nn.Module):
         self.collect_samples = bool(enabled)
         if not enabled:
             self._collected_samples.clear()
-
-
-class KANMLP(nn.Module):
-    """Sequential KAN: a stack of KANLayers with no inter-layer activation.
-
-    The univariate functions inside each KANLayer already provide non-linearity,
-    so no extra activation is required between layers (Liu et al. 2024 §2.4).
-    """
-
-    def __init__(
-        self,
-        dims: list[int],
-        grid_size: int = 5,
-        spline_order: int = 3,
-        grid_range: tuple[float, float] = (-1.0, 1.0),
-    ) -> None:
-        super().__init__()
-        if len(dims) < 2:
-            raise ValueError("KANMLP requires at least input and output dims")
-        layers = []
-        for i in range(len(dims) - 1):
-            layers.append(
-                KANLayer(
-                    dims[i],
-                    dims[i + 1],
-                    grid_size=grid_size,
-                    spline_order=spline_order,
-                    grid_range=grid_range,
-                )
-            )
-        self.layers = nn.ModuleList(layers)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        for layer in self.layers:
-            x = layer(x)
-        return x

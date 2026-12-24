@@ -209,3 +209,35 @@ def test_restore_moves_device_resident_cuda_blobs_back_to_cpu():
 
     passed = set_all.call_args.args[0]
     assert all(p is c for p, c in zip(passed, cpu_blobs, strict=True))
+
+
+def test_gathering_rank_streams_in_one_process_is_a_no_op() -> None:
+    from spectramr.core.rng_state import gather_rank_rng_states
+
+    assert gather_rank_rng_states() is None
+
+
+def _gather_worker(rank: int, store: str) -> None:
+    import torch.distributed as dist
+
+    from spectramr.core.rng_state import gather_rank_rng_states, restore_rng_state
+
+    dist.init_process_group("gloo", init_method=f"file://{store}", rank=rank, world_size=2)
+    try:
+        torch.manual_seed(100 + rank)
+        states = gather_rank_rng_states()
+        assert states is not None and len(states) == 2
+        for peer, state in enumerate(states):
+            torch.manual_seed(100 + peer)
+            expected = torch.rand(3)
+            torch.manual_seed(0)
+            restore_rng_state(state)
+            assert torch.equal(torch.rand(3), expected), (rank, peer)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_two_ranks_gather_each_others_streams_in_rank_order(tmp_path) -> None:
+    import torch.multiprocessing as mp
+
+    mp.spawn(_gather_worker, args=(str(tmp_path / "store"),), nprocs=2, join=True)

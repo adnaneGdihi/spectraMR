@@ -165,11 +165,24 @@ if __name__ == "__main__":
 # newly added attention type is covered the moment it is advertised.
 # ─────────────────────────────────────────────────────────────────────────────
 
-_BLOCK_ATTENTION_TYPES = sorted(
-    __import__(
-        "spectramr.models.blocks.attention_domains", fromlist=["x"]
-    ).COMPLEX_UNET_BLOCK_ATTENTION
-)
+def _complex_unet_attention_types() -> list[str]:
+    """Every registered name attention_plan plans (rather than refuses) on complex_unet."""
+    from spectramr.models.blocks.attention_plan import AttentionPlan, attention_plan
+    from spectramr.models.blocks.kspace_attention_registry import registered_kspace_attention
+
+    return sorted(
+        n
+        for n in registered_kspace_attention()
+        if isinstance(
+            attention_plan(
+                "complex_unet", n, force_pure_kspace=True, use_complex_conv=True, out_channels=None
+            ),
+            AttentionPlan,
+        )
+    )
+
+
+_BLOCK_ATTENTION_TYPES = _complex_unet_attention_types()
 
 
 def _acquisition_mask(H: int = 32, W: int = 32) -> "torch.Tensor":
@@ -216,7 +229,10 @@ def test_every_attention_type_is_identity_at_init(attention_type: str) -> None:
         feature_domain="kspace",
         attention_type=attention_type,
         kspace_feature_norm="rms",
-        kan_dual_domain_kwargs={"max_dense_attn_tokens": 256},
+        # Only kan_dual_domain reads this; any other type refuses an unread key.
+        kan_dual_domain_kwargs=(
+            {"max_dense_attn_tokens": 256} if attention_type == "kan_dual_domain" else {}
+        ),
         num_contrasts=4,
         phase_safe_dim=64,
         # CC-OLMPA attends to a source contrast; the other types never read this.
@@ -242,9 +258,9 @@ def test_every_attention_type_is_identity_at_init(attention_type: str) -> None:
         for h in handles:
             h.remove()
 
-    if attention_type in ("none", "cross_contrast_olmpa"):
-        # `none` has no block attention; cross_contrast_olmpa lives at the
-        # bottleneck (`cc_olmpa`), covered in test_attention.py.
+    if attention_type in ("none", "bridge_only", "cross_contrast_olmpa"):
+        # `none` and `bridge_only` have no block attention; cross_contrast_olmpa lives
+        # at the bottleneck (`cc_olmpa`), covered in test_attention.py.
         assert rhos == []
         return
 
@@ -1019,3 +1035,20 @@ def test_geometry_gain_refuses_an_image_domain_unet():
             feature_domain="image",
             kspace_geometry_gain_planes=6,
         )
+
+
+@pytest.mark.parametrize("dim", [32, 33, 256])
+def test_the_cached_sinusoid_is_bit_identical_to_the_per_call_build(dim):
+    """The frequency vector is cached per device; every call returns the old formula's bits."""
+    model = ComplexUNet(
+        in_channels=8, out_channels=8, features=(8, 16), img_size=(32, 32), attention_type="none"
+    )
+    t = torch.tensor([0.0, 1.0, 17.0, 34.0])
+    half = dim // 2
+    freqs = torch.exp(torch.arange(half) * -(torch.log(torch.tensor(10000.0)) / (half - 1)))
+    arg = t[:, None] * freqs[None, :]
+    expected = torch.cat([torch.sin(arg), torch.cos(arg)], dim=-1)
+    if dim % 2:
+        expected = torch.nn.functional.pad(expected, (0, 1))
+    for _ in range(2):
+        assert torch.equal(model._get_sinusoidal_embedding(t, dim), expected)

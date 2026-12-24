@@ -27,6 +27,7 @@ layer (``models/``, ``core/metrics/``) without a leftward dependency violation
 
 from __future__ import annotations
 
+import functools
 import importlib
 import importlib.metadata
 import logging
@@ -39,9 +40,12 @@ logger = logging.getLogger(__name__)
 #: Environment variable naming extra plugin module paths to import.
 PLUGIN_ENV_VAR = "SPECTRAMR_PLUGINS"
 
+#: Loaded only by ``populate_model_registry``, after the in-tree walk.
+MODEL_ENTRY_POINT_GROUP = "spectramr.models"
+
 #: Decorator-backed entry-point groups handled by :func:`discover_plugins`.
 ENTRY_POINT_GROUPS: tuple[str, ...] = (
-    "spectramr.models",
+    MODEL_ENTRY_POINT_GROUP,
     "spectramr.losses",
     "spectramr.metrics",
     "spectramr.datasets",
@@ -50,6 +54,8 @@ ENTRY_POINT_GROUPS: tuple[str, ...] = (
 #: Strategies are a dotted-path dict (not a decorator registry), so their
 #: entry-point group is consumed by the strategy factory, not here.
 STRATEGY_ENTRY_POINT_GROUP = "spectramr.strategies"
+
+_ALL_GROUPS = (*ENTRY_POINT_GROUPS, STRATEGY_ENTRY_POINT_GROUP)
 
 # --- discovery cache (idempotency) ----------------------------------------
 #: Entry-point groups already scanned. Per GROUP, because scanning is the cost.
@@ -74,6 +80,19 @@ def _reset_discovery_cache() -> None:
     """Clear the idempotency cache (test seam only)."""
     _discovered_groups.clear()
     _imported_paths.clear()
+    _all_entry_points.cache_clear()
+    _installed_entry_point_groups.cache_clear()
+
+
+@functools.cache
+def _all_entry_points() -> importlib.metadata.EntryPoints:
+    """Every installed entry-point; one scan reads the metadata of each distribution on disk."""
+    return importlib.metadata.entry_points()
+
+
+def entry_points_of(group: str) -> list[importlib.metadata.EntryPoint]:
+    """The entry-points declared for ``group``, from the one scan of the process."""
+    return list(_all_entry_points().select(group=group))
 
 
 def _import_path(path: str, *, source: str) -> None:
@@ -167,7 +186,7 @@ def _discover_entry_points(group: str) -> None:
         return
     _discovered_groups.add(group)
     try:
-        eps = importlib.metadata.entry_points(group=group)
+        eps = entry_points_of(group)
     except Exception as exc:  # pragma: no cover - importlib edge cases
         logger.debug("entry-point enumeration failed for %s: %s", group, exc)
         return
@@ -196,6 +215,35 @@ def discover_plugins(group: str) -> None:
     _discover_env_paths()
 
 
+def plugin_sources_present() -> bool:
+    """True when ``SPECTRAMR_PLUGINS`` names a module or any spectramr entry-point group is non-empty.
+
+    ``config.plugins.paths`` is not visible here; the config loader checks it itself.
+    """
+    return bool(_env_paths()) or bool(_installed_entry_point_groups())
+
+
+def plugins_may_import_before_models() -> bool:
+    """True when a plugin module could import before the in-tree model walk has run.
+
+    ``SPECTRAMR_PLUGINS`` and the loss, metric and dataset entry points are imported by whichever
+    registry populates first. A ``spectramr.models`` entry point is not: only
+    ``populate_model_registry`` loads it, after its walk. Strategy entry points are read as dotted
+    paths.
+    """
+    late = {MODEL_ENTRY_POINT_GROUP, STRATEGY_ENTRY_POINT_GROUP}
+    return bool(_env_paths()) or bool(_installed_entry_point_groups() - late)
+
+
+@functools.cache
+def _installed_entry_point_groups() -> frozenset[str]:
+    """Non-empty spectramr groups; all of them if unknowable."""
+    try:
+        return frozenset(g for g in _ALL_GROUPS if entry_points_of(g))
+    except Exception:  # cannot tell, so assume a plugin may exist
+        return frozenset(_ALL_GROUPS)
+
+
 def resolve_plugin_provenance() -> dict[str, object]:
     """Return the resolved plugin sources for provenance stamping (pitfall #15c).
 
@@ -205,9 +253,9 @@ def resolve_plugin_provenance() -> dict[str, object]:
     pulled in.
     """
     entry_points: dict[str, list[str]] = {}
-    for group in (*ENTRY_POINT_GROUPS, STRATEGY_ENTRY_POINT_GROUP):
+    for group in _ALL_GROUPS:
         try:
-            eps = importlib.metadata.entry_points(group=group)
+            eps = entry_points_of(group)
             names = sorted(getattr(ep, "name", "?") for ep in eps)
         except Exception:  # pragma: no cover
             names = []

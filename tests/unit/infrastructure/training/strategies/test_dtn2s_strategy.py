@@ -13,6 +13,10 @@ import types
 import pytest
 import torch
 
+from spectramr.infrastructure.training.loop_state import LoopState
+from tests.utils.amp_helper_stub import amp_off_helper
+from tests.utils.weight_table_stub import weight_table
+
 
 class TestMaskLeavesVisibleContext:
     """The masked input must retain context for the model to read (#1028).
@@ -34,7 +38,9 @@ class TestMaskLeavesVisibleContext:
         )
 
         strat = DTN2SStrategy.__new__(DTN2SStrategy)
+        strat.loop_state = LoopState()
         strat._phi_a = strat._phi_b = strat._mask = None
+        strat._loss_weight_table = weight_table({"l2": 1.0})
         cfg = types.SimpleNamespace(
             training=types.SimpleNamespace(
                 dtn2s=DTN2STrainingConfigSchema(receptive_window=recv)
@@ -157,3 +163,63 @@ def test_a_training_step_reaches_the_backbone_and_trains_it() -> None:
     assert torch.isfinite(losses["g_total_loss"])
     losses["g_total_loss"].backward()
     assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in backbone.parameters())
+
+
+def test_validation_step_scores_the_j_invariant_estimator_on_an_image() -> None:
+    """The real validation_step dispatch: a rank-4 image reaches the rank-3 backbone through the mask."""
+    from spectramr.data.batch_types import BatchAdapter
+    from spectramr.infrastructure.training.strategies.dtn2s_strategy import DTN2SStrategy
+    from spectramr.models.generators.windowed_sequence_denoiser import WindowedSequenceDenoiser
+
+    scored: list[torch.Tensor] = []
+
+    class _Computer:
+        def get_metric_names(self) -> list[str]:
+            return ["psnr"]
+
+    class _Probe(DTN2SStrategy):
+        prepares_model_input = False
+        device = torch.device("cpu")
+        validation_metrics_computer = _Computer()
+
+        def _score_validation_output(self, output, target_batch):
+            scored.append(output)
+            return {"psnr": 1.0}
+
+    torch.manual_seed(0)
+    backbone = WindowedSequenceDenoiser(receptive_half_width=4, hidden_channels=8)
+    strat = _Probe.__new__(_Probe)
+    strat.loop_state = LoopState()
+    strat.amp_helper = amp_off_helper()
+    strat._phi_a = strat._phi_b = strat._mask = None
+    strat.config = TestMaskLeavesVisibleContext._strategy(4).config
+    strat._loss_weight_table = weight_table({"l2": 1.0})
+    strat.logging_service = types.SimpleNamespace(log_warning=lambda *a, **k: None)
+    strat.env = types.SimpleNamespace(generator=backbone)
+    img = torch.randn(2, 1, 16, 16)
+    batch = BatchAdapter.from_dict({"input": img, "target": img})
+    out = strat.validation_step(batch.input, batch.target)
+    assert out["psnr"] == 1.0 and torch.isfinite(out["val_loss"])
+    assert scored[0].shape == img.shape
+    backbone.eval()
+    with torch.no_grad():
+        assert torch.allclose(scored[0], strat._validation_forward(img, {}))
+
+
+def test_the_backbone_sees_the_blocked_positions_zeroed_and_the_rest_unchanged() -> None:
+    seen: list[torch.Tensor] = []
+
+    class Echo(torch.nn.Module):
+        receptive_half_width = 4
+
+        def forward(self, s: torch.Tensor) -> torch.Tensor:
+            seen.append(s)
+            return s
+
+    strat = TestBackboneMustFitTheMask._strategy(Echo(), recv=4)
+    x = torch.randn(2, 1, 16, 16)
+    strat._compute_losses_impl(x, x, epoch=0)
+    strat._validation_forward(x, {})
+    mask, sequence = strat._resolve_mask(x), strat._phi_a.linearize(x)
+    for s in seen:
+        assert (s[..., mask] == 0).all() and torch.equal(s[..., ~mask], sequence[..., ~mask])

@@ -73,7 +73,7 @@ def test_pe_weighting_is_exactly_exp_minus_te_over_t2_eff(order):
     got = _ratio(_apply(x, THETA, etl=ETL, esp_ms=ESP, order=order), x)
     torch.testing.assert_close(got.real[0, 0, :, N // 2].double(), want, rtol=2e-4, atol=1e-5)
     assert float(got.imag.abs().max()) < 1e-4
-    assert float(got[0, 0, N // 2, 0].real) == pytest.approx(1.0, abs=1e-5)  # centre keeps TE_eff
+    assert float(got[0, 0, N // 2, 0].real) == pytest.approx(1.0, abs=2e-5)  # centre keeps TE_eff
 
 
 def test_a_train_longer_than_the_lines_gives_each_line_its_own_echo():

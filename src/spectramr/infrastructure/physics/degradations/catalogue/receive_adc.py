@@ -11,6 +11,7 @@ import math
 import torch
 from torch import Tensor
 
+from spectramr.core.rank_select import argsort
 from spectramr.infrastructure.physics.degradations._common import _ensure_complex
 from spectramr.infrastructure.physics.degradations.catalogue.receive_common import (
     acquisition_ranks,
@@ -19,11 +20,15 @@ from spectramr.infrastructure.physics.degradations.catalogue.receive_common impo
     positive,
     receive_op,
     subject_peak,
-    two_d,
 )
 from spectramr.infrastructure.physics.degradations.geometry import (
     AcquisitionGeometry,
     AcquisitionMode,
+)
+from spectramr.infrastructure.physics.degradations.native_call import (
+    NativeDomain,
+    call_native,
+    native_axis,
 )
 from spectramr.infrastructure.physics.fft_ops import fftnc, ifftnc
 from spectramr.infrastructure.physics.per_sample_rng import per_sample_rand
@@ -206,7 +211,7 @@ def coil_dropout(
     b, c, d, h, _ = x.shape
     n_drop = min(math.ceil(theta * max_fraction * c - 1e-9), c // 2)
     u = per_sample_rand(b, c + 1, generator=control_generator(x.device, seed), device=x.device)
-    coil_rank = u[:, :c].argsort(dim=1).argsort(dim=1)
+    coil_rank = argsort(argsort(u[:, :c], dim=1), dim=1)
     dead = (coil_rank < n_drop).view(b, c, 1, 1, 1)
     x = _ensure_complex(x)
     if mode == "full":
@@ -219,7 +224,25 @@ def coil_dropout(
     return torch.where(dead, out, x)
 
 
-receiver_gain_drift_2d = two_d(receiver_gain_drift)
-adc_clipping_2d = two_d(adc_clipping)
-adc_quantization_2d = two_d(adc_quantization)
-coil_dropout_2d = two_d(coil_dropout)
+@native_axis("receiver_gain_drift", domain=NativeDomain.COMPLEX)
+def receiver_gain_drift_2d(x: Tensor, theta: float, seed: int = 0, **kw) -> Tensor:
+    """The 2-D kernel of ``receiver_gain_drift``."""
+    return call_native("receiver_gain_drift", x, theta, seed, **kw)
+
+
+@native_axis("adc_clipping", domain=NativeDomain.COMPLEX)
+def adc_clipping_2d(x: Tensor, theta: float, seed: int = 0, **kw) -> Tensor:
+    """The 2-D kernel of ``adc_clipping``."""
+    return call_native("adc_clipping", x, theta, seed, **kw)
+
+
+@native_axis("adc_quantization", domain=NativeDomain.COMPLEX)
+def adc_quantization_2d(x: Tensor, theta: float, seed: int = 0, **kw) -> Tensor:
+    """The 2-D kernel of ``adc_quantization``."""
+    return call_native("adc_quantization", x, theta, seed, **kw)
+
+
+@native_axis("coil_dropout", domain=NativeDomain.COMPLEX)
+def coil_dropout_2d(x: Tensor, theta: float, seed: int = 0, **kw) -> Tensor:
+    """The 2-D kernel of ``coil_dropout``."""
+    return call_native("coil_dropout", x, theta, seed, **kw)

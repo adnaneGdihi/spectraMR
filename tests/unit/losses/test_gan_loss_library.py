@@ -431,3 +431,10 @@ class TestGetGanLoss:
         with pytest.raises((ValueError, TypeError)):
             # Calling without real_outputs should fail or behave per implementation
             g_fn(fake)
+
+
+def test_create_gan_loss_system_requires_explicit_device():
+    from spectramr.models.losses.gan_loss_library import create_gan_loss_system
+
+    with pytest.raises(TypeError):
+        create_gan_loss_system("wgan", "m", 1.0, 0.0, 1.0, 0.0, 0.0)

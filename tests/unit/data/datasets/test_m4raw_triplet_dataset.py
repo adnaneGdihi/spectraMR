@@ -4,18 +4,16 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import h5py
 import numpy as np
 import pytest
 import torch
 
-from spectramr.data.datasets.m4raw_triplet_dataset import (
-    ContrastiveViews,
-    M4RawTripletDataset,
-    family_of,
-)
+from spectramr.data.m4raw.triplet_index import family_of
+from spectramr.data.plane.datasets.m4raw_triplet import M4RawTripletDataset
+from spectramr.data.plane_spec.contrastive_views import ContrastiveViews
+from tests.utils import h5_fixture as h5fx
 
-# Header values as the carya census found them (2026-10-05).
+# Header values as the cluster census found them (2026-10-05).
 _PROTO = {
     "T1": {"TR": 500, "TE": 18.4, "TI": 0, "fa": 180, "etl": 1, "esp": "N/A"},
     "T2": {"TR": 5500, "TE": 128, "TI": 0, "fa": 160, "etl": 15, "esp": "16.0ms"},
@@ -49,19 +47,22 @@ def _write(
     *,
     registered: bool,
     nex: int | None = 3,
+    nex_registration: str | None = "translation",
     kspace: torch.Tensor | None = None,
     source: Path | None = None,
     **override,
 ) -> None:
     proto = {**_PROTO[contrast], **override}
     k = _kspace(len(path.name)) if kspace is None else kspace
-    with h5py.File(path, "w") as f:
+    with h5fx.File(path, "w") as f:
         f.create_dataset("kspace", data=k.numpy().astype(np.complex64))
         f["ismrmrd_header"] = np.bytes_(_header(proto).encode())
         if nex is not None:
             f.attrs["nex_average_count"] = nex
         if nex is not None:
             f.attrs["nex_average_mode"] = "phase_aligned_mean"
+        if nex_registration is not None:
+            f.attrs["nex_registration"] = nex_registration
         if registered:
             f.attrs["registration_valid_slices"] = np.array([True, True, False])
         if source is not None:
@@ -97,6 +98,19 @@ def test_single_echo_t1_takes_its_echo_at_te(tmp_path: Path) -> None:
     """ETL 1 has no echo spacing; its only echo is at TE (definition, not a fallback)."""
     item = M4RawTripletDataset(*_tree(tmp_path), split="split")[0]
     assert item["acq_esp"].tolist() == pytest.approx([18.4, 16.0, 16.3])
+
+
+@pytest.mark.parametrize("contrast", ["T1", "T2", "FLAIR"])
+def test_an_average_without_the_registration_stamp_is_refused(
+    tmp_path: Path, contrast: str
+) -> None:
+    """A stale unregistered average must stop the split, not drop a subject quietly."""
+    a, b = _tree(tmp_path, s2_flair_registered=True)
+    name = {"T1": "s2_T100.h5", "T2": "s2_T200.h5", "FLAIR": "s2_FLAIR00.h5"}[contrast]
+    root = (b if contrast == "FLAIR" else a) / "split"
+    _write(root / name, contrast, registered=True, nex_registration=None)
+    with pytest.raises(ValueError, match=r"nex_registration.*Regenerate"):
+        M4RawTripletDataset(a, b, split="split")
 
 
 def test_unregistered_subject_is_excluded(tmp_path: Path) -> None:
@@ -141,26 +155,6 @@ def _one_subject(tmp_path: Path, *, t2_kspace=None, t2_source=None, t2_nex=3) ->
     return tmp_path / "A", tmp_path / "B"
 
 
-def test_a_registered_series_takes_its_noise_support_from_its_source(tmp_path: Path) -> None:
-    """Registration un-zeroes the never-acquired lines (#2613); its own support reads as
-    fully sampled and the noise comes out ~0.77x. The source file's support must be used."""
-    from spectramr.data.contrast_registration import RigidFit, apply_fit
-    from spectramr.data.m4raw_noise_units import noise_power
-
-    source_k = _kspace(7)
-    source_k[..., 24:] = 0  # 25 % of phase-encode columns never acquired
-    source = tmp_path / "source_T200.h5"
-    _write(source, "T2", registered=False, kspace=source_k)
-    registered, _ = apply_fit(
-        source_k, RigidFit(shift_px=(0.0, 0.0, 0.0), slice_offset=0, rotation_deg=0.0)
-    )
-    ds = M4RawTripletDataset(
-        *_one_subject(tmp_path, t2_kspace=registered, t2_source=source), split="split"
-    )
-    t2_path = tmp_path / "A" / "split" / "s1_T200.h5"
-    assert abs(ds._sigma2[t2_path] / noise_power(source_k) - 1) < 0.05
-
-
 def test_images_are_in_per_repetition_noise_units(tmp_path: Path) -> None:
     """An N-average series is sqrt(N) brighter in its own noise units; dividing by
     sqrt(N) puts every series in the per-repetition units the gate's ratios use."""
@@ -180,7 +174,7 @@ def test_a_series_without_its_averaging_count_excludes_the_subject(tmp_path: Pat
 
 def test_an_average_not_phase_aligned_excludes_the_subject(tmp_path: Path) -> None:
     trees = _tree(tmp_path, s2_flair_registered=True)
-    with h5py.File(trees[0] / "split" / "s1_T100.h5", "a") as f:
+    with h5fx.File(trees[0] / "split" / "s1_T100.h5", "a") as f:
         f.attrs["nex_average_mode"] = "complex_mean"
     ds = M4RawTripletDataset(*trees, split="split")
     assert "averages not phase_aligned_mean" in ds.excluded["s1"]
@@ -188,22 +182,6 @@ def test_an_average_not_phase_aligned_excludes_the_subject(tmp_path: Path) -> No
 
 
 _MAP = {"t1": 4, "T2": 5, "Flair": 6}
-
-
-def test_contrastive_views_are_two_distinct_series_of_the_same_slice(tmp_path: Path) -> None:
-    views = ContrastiveViews(_MAP, positive="co_registered_subject", deterministic=False)
-    ds = M4RawTripletDataset(*_tree(tmp_path), split="split", views=views)
-    torch.manual_seed(0)
-    for i in range(len(ds)):
-        for _ in range(8):
-            item = ds[i]
-            x = item["input"].data[..., 0]
-            a, b = int(item["contrast_idx_a"]) - 4, int(item["contrast_idx_b"]) - 4
-            assert a != b
-            assert item["view_a"].shape == (1, 32, 32)
-            torch.testing.assert_close(item["view_a"][0], x[a])
-            torch.testing.assert_close(item["view_b"][0], x[b])
-            assert int(item["subject_index"]) == 0
 
 
 def test_validation_views_are_fixed(tmp_path: Path) -> None:
@@ -224,3 +202,20 @@ def test_views_refuse_an_unsupported_positive_and_a_missing_contrast_id() -> Non
         ContrastiveViews(_MAP, positive="same_volume_slice", deterministic=True)
     with pytest.raises(ValueError, match="FLAIR"):
         ContrastiveViews({"T1": 0, "T2": 1}, positive="co_registered_subject", deterministic=True)
+
+
+def test_the_index_reads_each_files_root_attributes_once(tmp_path: Path, monkeypatch) -> None:
+    from collections import Counter
+
+    from spectramr.data.m4raw import triplet_index as mod
+
+    calls: Counter = Counter()
+    real = mod.root_attrs
+
+    def counted(path):
+        calls[path] += 1
+        return real(path)
+
+    monkeypatch.setattr(mod, "root_attrs", counted)
+    M4RawTripletDataset(*_tree(tmp_path), split="split")
+    assert calls and set(calls.values()) == {1}

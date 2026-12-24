@@ -5,13 +5,18 @@ Read by ``UlfReDegradationTTAStrategy`` via ``config.training.ulf_redegrad_tta``
 
 from __future__ import annotations
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
+from spectramr.config.schemas.renames import reject_renamed_keys
 from spectramr.config.schemas.strictness import StrictSchema
 
 
 class UlfReDegradationTTAConfig(StrictSchema):
     """Re-degradation-consistency test-time-adaptation knobs (B-2.10)."""
+
+    _reject_renamed = model_validator(mode="before")(
+        classmethod(reject_renamed_keys("training.ulf_redegrad_tta"))  # type: ignore[arg-type]
+    )
 
     adaptation_steps: int = Field(
         default=8,

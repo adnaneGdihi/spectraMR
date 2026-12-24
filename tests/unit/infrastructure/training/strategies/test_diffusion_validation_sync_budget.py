@@ -49,6 +49,7 @@ def _count_host_transfers():
 def _strategy(*, writer: object | None = None) -> MagicMock:
     mock = MagicMock()
     mock.config = SimpleNamespace(
+        metrics=None,
         data=SimpleNamespace(
             processing=DataProcessingConfigSchema(
                 enable_kspace_normalization=False, enable_log_scaling=False

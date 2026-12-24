@@ -1,9 +1,8 @@
 """Data augmentation configuration schema."""
 
-from typing import Any
-
 from pydantic import BaseModel, Field, model_validator
 
+from .augmentation_groups import AUGMENTATION_MEMBER_FLAGS, OneOfGroupSchema
 from .renames import reject_renamed_keys
 
 
@@ -16,7 +15,6 @@ class AugmentationConfigSchema(BaseModel):
         >>> config = AugmentationConfigSchema(
         ...     enabled=True,
         ...     probability=0.8,
-        ...     intensity_range=(0.0, 1.0),
         ... )
     """
 
@@ -28,9 +26,7 @@ class AugmentationConfigSchema(BaseModel):
         "frozen": True,
     }
 
-    _reject_renamed = model_validator(mode="before")(
-        classmethod(reject_renamed_keys("data.augmentation"))  # type: ignore[arg-type]
-    )
+    _reject_renamed = model_validator(mode="before")(reject_renamed_keys("data.augmentation"))
 
     enabled: bool = Field(
         default=False,
@@ -40,7 +36,12 @@ class AugmentationConfigSchema(BaseModel):
         default=0.5,
         ge=0,
         le=1,
-        description="Probability of applying augmentation",
+        description=(
+            "Probability of each degradation transform (intensity, noise, blur, "
+            "ghosting, spike, anisotropy); applies to degradation transforms only. "
+            "Flip, rotation, elastic deformation, B0 distortion and the forward "
+            "operator use their own prob_* fields."
+        ),
     )
 
     # Spatial augmentations
@@ -83,10 +84,11 @@ class AugmentationConfigSchema(BaseModel):
         ge=0,
         description="Alpha parameter for elastic deformation",
     )
-    elastic_sigma: float = Field(
-        default=4.0,
-        ge=0,
-        description="Sigma parameter for elastic deformation",
+    prob_elastic: float = Field(
+        default=0.3,
+        ge=0.0,
+        le=1.0,
+        description="Probability of elastic deformation",
     )
 
     # Intensity augmentations
@@ -153,48 +155,6 @@ class AugmentationConfigSchema(BaseModel):
         description="Enable bias field (B1) inhomogeneity simulation",
     )
 
-    enable_forward_operator: bool = Field(
-        default=False,
-        description=(
-            "Replace the input, with probability prob_forward_operator, by a ULF "
-            "image simulated from the HF target through simulate_ulf_from_hf "
-            "(B0 shift, Maxwell, T2* blur, Rician noise). Train chain only: "
-            "validation keeps the measured input."
-        ),
-    )
-    prob_forward_operator: float = Field(
-        default=0.5,
-        ge=0,
-        le=1,
-        description="Per-subject probability of the forward-operator replacement",
-    )
-    forward_operator_kwargs: dict[str, Any] = Field(
-        default_factory=dict,
-        description=(
-            "SimulateULFFromHF constructor kwargs (field_strength_t, target_snr_db, "
-            "b0_distortion_strength, t2_star_blur_sigma, ...). An unknown key raises "
-            "when the pipeline is built; source_image/output_image are fixed."
-        ),
-    )
-
-    @model_validator(mode="after")
-    def _forward_operator_keys_are_owned(self) -> "AugmentationConfigSchema":
-        owned = {"source_image", "output_image", "keep_source", "p"} & set(
-            self.forward_operator_kwargs
-        )
-        if owned:
-            raise ValueError(
-                f"data.augmentation.forward_operator_kwargs may not set {sorted(owned)}: "
-                "the augmentation always reads target and writes input, and its "
-                "probability is prob_forward_operator."
-            )
-        if self.forward_operator_kwargs and not self.enable_forward_operator:
-            raise ValueError(
-                "data.augmentation.forward_operator_kwargs is set but "
-                "enable_forward_operator is false, so nothing reads it."
-            )
-        return self
-
     enable_b0_distortion: bool = Field(
         default=False,
         description="Enable B0 geometric distortion (susceptibility artifacts)",
@@ -250,7 +210,7 @@ class AugmentationConfigSchema(BaseModel):
     num_spikes: int = Field(
         default=1,
         ge=0,
-        description="Number of spikes",
+        description="Exact number of spikes placed in every augmented sample",
     )
     spike_intensity: tuple[float, float] = Field(
         default=(0.1, 1.0),
@@ -276,36 +236,32 @@ class AugmentationConfigSchema(BaseModel):
         description="Acceleration factor for k-space undersampling",
     )
 
-    # Advanced augmentations
-    enable_mixup: bool = Field(
-        default=False,
-        description="Enable mixup augmentation",
-    )
-    mixup_alpha: float = Field(
-        default=0.2,
-        ge=0,
-        description="Alpha parameter for mixup",
-    )
-
-    enable_cutmix: bool = Field(
-        default=False,
-        description="Enable cutmix augmentation",
-    )
-    cutmix_alpha: float = Field(
-        default=0.2,
-        ge=0,
-        description="Alpha parameter for cutmix",
-    )
-
     # Custom transform config
-    transforms: dict[str, Any] = Field(
+    transforms: dict[str, OneOfGroupSchema] = Field(
         default_factory=dict,
-        description="Custom transforms configuration",
-    )
-    intensity_range: tuple[float, float] = Field(
-        default=(0.0, 1.0),
-        description="Input intensity range (for normalization)",
+        description=(
+            "Named OneOf groups: {group: {members: {RandomNoise: 1, RandomBlur: 2}}}. Each "
+            "group replaces its members, at the first one's position, by one weighted draw."
+        ),
     )
 
+    @model_validator(mode="after")
+    def _groups_name_enabled_members_once(self) -> "AugmentationConfigSchema":
+        seen: dict[str, str] = {}
+        for group, spec in self.transforms.items():
+            for member in spec.members:
+                if not getattr(self, AUGMENTATION_MEMBER_FLAGS[member]):
+                    raise ValueError(
+                        f"augmentation.transforms.{group}: {member} is not enabled "
+                        f"({AUGMENTATION_MEMBER_FLAGS[member]} is false)"
+                    )
+                if member in seen:
+                    raise ValueError(
+                        f"augmentation.transforms: {member} is in groups {seen[member]!r} "
+                        f"and {group!r}"
+                    )
+                seen[member] = group
+        return self
 
-__all__ = ["AugmentationConfigSchema"]
+
+__all__ = ["AUGMENTATION_MEMBER_FLAGS", "AugmentationConfigSchema", "OneOfGroupSchema"]

@@ -1,115 +1,111 @@
 import logging
 import os
-import random
+from typing import TYPE_CHECKING, Any
 
-import numpy as np
 import torch
 
 from spectramr.core.compute_device import resolve_torch_device
-from spectramr.core.worker_seeding import seed_worker
-from spectramr.infrastructure.config.env_resolver import configure_cache_environment
+from spectramr.core.io_device import keep_compiled_kernels
+from spectramr.core.seed_libraries import seed_libraries
+from spectramr.core.seeding import Determinism, SeedPlan
+from spectramr.infrastructure.config.env_resolver import (
+    configure_cache_environment,
+    resolve_cache_root,
+)
+
+if TYPE_CHECKING:
+    from spectramr.config.settings import TrainingSettings
 
 logger = logging.getLogger(__name__)
-
-# ``seed_worker`` is the canonical per-worker RNG hook, now homed in
-# ``core.worker_seeding`` so ``data`` and ``infrastructure`` share one copy. It
-# is re-exported here for the historical ``spectramr.accelerator.seed_worker``
-# import path.
-__all__ = ["seed_worker"]
 
 
 def seed_everything(
     seed: int,
     *,
     rank: int = 0,
-    deterministic: bool = True,
-    allow_tf32: bool = True,
+    deterministic: bool | Determinism = Determinism.WARN,
+    allow_tf32: bool = False,
+    float32_matmul_precision: str = "highest",
+    precision_source: str = "default",
 ) -> int:
     """Seed torch / numpy / random (+ CUDA) and apply the determinism policy.
 
-    Single Source of Truth for process-level seeding, shared by BOTH
-    :func:`initialize_accelerator` (the canonical CLI entry point) and the
-    training pipeline's seed call (``shared.utils.seed_control.set_global_seed``
-    delegates here). Previously the pipeline re-seeded WITHOUT
-    ``use_deterministic_algorithms`` or the DDP rank offset, silently diverging
-    from the accelerator's policy — this collapses both onto one implementation.
+    Single Source of Truth for process-level seeding from a bare seed number.
+    :func:`initialize_accelerator` takes a ``SeedPlan`` and calls
+    ``core.seed_libraries.seed_libraries`` directly, the same owner this wraps.
 
     Args:
         seed: Base seed.
         rank: DDP rank. The effective seed is ``seed + rank`` so each rank draws
             different data augmentations, while weight init (seeded before the
             rank split, or with the same seed across ranks) stays shared.
-        deterministic: True → cuDNN ``benchmark=False`` / ``deterministic=True``
-            plus ``torch.use_deterministic_algorithms(warn_only=True)``. False →
-            enable the cuDNN autotuner (``benchmark=True``) for speed. Never both
-            at once (a contradiction: the autotuner re-introduces the run-to-run
-            variance the determinism flag removes).
-        allow_tf32: TensorFloat-32 for cuDNN convolutions and fp32 matmuls on
-            Ampere+ — a large fp32 throughput win for ~10 bits of mantissa.
-            Defaults to True, which is the behaviour this codebase already had;
-            it is a parameter here so it has ONE owner and a logged value.
+        deterministic: ``off`` / ``warn`` / ``strict`` (``training.deterministic``;
+            legacy True -> warn, False -> off). ``warn``: cuDNN deterministic, no
+            autotuner, ``use_deterministic_algorithms(warn_only=True)``. ``strict``
+            raises on a non-deterministic op and needs ``CUBLAS_WORKSPACE_CONFIG``.
+            ``off`` enables the autotuner (``benchmark=True``).
+        allow_tf32: TensorFloat-32 for cuDNN convolutions and fp32 matmuls
+            (``optimization.precision.allow_tf32``). Defaults to False so a
+            caller that forgets the config runs true fp32, which is what V100 and
+            P100 run anyway; TF32 on Ada only is what made seeds incomparable
+            across GPU families. TF32 is a separate axis from ``deterministic``:
+            it is reproducible, merely lower-precision.
+        float32_matmul_precision: ``optimization.precision.float32_matmul_precision``;
+            must agree with ``allow_tf32`` (the schema refuses a contradiction).
+        precision_source: Where the two precision values came from, for the log.
 
-            It previously had none. ``training_utils.initialize_device`` set
-            ``matmul.allow_tf32 = True`` *and* ``cudnn.benchmark = True``
-            unconditionally, making it a second writer to globals this function
-            owns — and the two disagreed about ``benchmark``. Because that
-            function is reached lazily through ``_DEFAULT_DEVICE``, whichever
-            ran last won, so a run that asked for determinism could be silently
-            un-determinized. Those two lines are gone; this is the only writer.
-
-            Note TF32 is *not* the same axis as ``deterministic``: TF32 is
-            reproducible, merely lower-precision. It is kept separate so an arm
-            can have bit-for-bit reproducibility and TF32 throughput at once.
-            ``SafeComplexAutocast`` still disables TF32 for the duration of a
-            complex autocast block and restores it on exit — a scoped override
-            of this global, not a competing owner.
+        The policy is written and read back by
+        :func:`spectramr.core.fp32_precision.apply_fp32_precision`, which raises
+        when torch does not hold what was declared. ``SafeComplexAutocast`` is a
+        scoped override of it, not a competing owner.
 
     Returns:
         The effective (rank-offset) seed that was applied.
     """
-    worker_seed = seed + rank
-    torch.manual_seed(worker_seed)
-    np.random.seed(worker_seed)
-    random.seed(worker_seed)
-    if torch.cuda.is_available():
-        # ``manual_seed_all`` covers every visible CUDA device; harmless when the
-        # run is CPU-only-in-practice but CUDA happens to be importable.
-        torch.cuda.manual_seed_all(worker_seed)
-
-    # Determinism policy is device-agnostic: CPU ops (scatter / index reductions,
-    # some pooling backward passes) also have non-deterministic variants, so the
-    # policy cannot live behind a cuda-available gate. A single coherent choice.
-    if deterministic:
-        torch.backends.cudnn.benchmark = False
-        torch.backends.cudnn.deterministic = True
-        # warn_only: a non-deterministic op warns instead of hard-failing.
-        torch.use_deterministic_algorithms(True, warn_only=True)
-    else:
-        torch.backends.cudnn.benchmark = True
-        torch.backends.cudnn.deterministic = False
-
-    # Orthogonal to the determinism policy above: TF32 is reproducible, just
-    # lower-precision. Set unconditionally so the value is never left at
-    # whatever a previous process-level writer happened to leave it at.
-    torch.backends.cuda.matmul.allow_tf32 = allow_tf32
-    torch.backends.cudnn.allow_tf32 = allow_tf32
-    logger.info(
-        "[Accelerator] determinism=%s cudnn.benchmark=%s allow_tf32=%s",
-        deterministic,
-        torch.backends.cudnn.benchmark,
-        allow_tf32,
+    plan = SeedPlan(master=seed, data_rank=rank, determinism=Determinism.coerce(deterministic))
+    return seed_libraries(
+        plan,
+        allow_tf32=allow_tf32,
+        float32_matmul_precision=float32_matmul_precision,
+        precision_source=precision_source,
     )
 
-    return worker_seed
+
+def resolved_enable_cudnn(settings: "TrainingSettings") -> bool:
+    """Resolve ``training.enable_cudnn``; an absent ``training`` block keeps cuDNN on."""
+    training = settings.training
+    return True if training is None else training.enable_cudnn
+
+
+def apply_enable_cudnn(enabled: bool) -> None:
+    """The only writer of ``torch.backends.cudnn.enabled``; warns when it turns cuDNN off."""
+    if not enabled and torch.backends.cudnn.enabled:
+        logger.warning(
+            "[Accelerator] cuDNN disabled by configuration (training.enable_cudnn=False): "
+            "convolutions and RNNs use PyTorch's native CUDA kernels."
+        )
+    torch.backends.cudnn.enabled = enabled
+
+
+def resolved_fp32_precision(settings: "TrainingSettings") -> dict[str, Any]:
+    """``optimization.precision``'s fp32 policy as keyword arguments for the seeders."""
+    precision = settings.optimization.precision
+    return {
+        "allow_tf32": precision.allow_tf32,
+        "float32_matmul_precision": precision.float32_matmul_precision,
+        "precision_source": "optimization.precision",
+    }
 
 
 def initialize_accelerator(
     device_str: str | None,
-    seed: int | None = None,
-    rank: int = 0,
-    deterministic: bool = True,
+    plan: SeedPlan,
     *,
     pipeline: str = "train",
+    enable_cudnn: bool = True,
+    allow_tf32: bool = False,
+    float32_matmul_precision: str = "highest",
+    precision_source: str = "default",
 ) -> torch.device:
     """
     Initialize the accelerator (GPU/CPU), set seeds, and configure precision.
@@ -123,32 +119,29 @@ def initialize_accelerator(
 
     Args:
         device_str: Device string ('cuda', 'cpu', 'cuda:0', 'auto', or None→auto)
-        seed: Random seed for reproducibility. Defaults to 42 if None.
-        rank: DDP rank for multi-GPU training (default 0 for single GPU)
+        plan: The run's ``SeedPlan`` (``SeedPlan.from_settings(settings, rank)``).
+            Its ``master`` seeds the run, ``data_rank`` offsets it per DDP rank,
+            and its ``determinism`` sets the cuDNN policy: ``warn`` by default,
+            ``off`` enables the autotuner (``benchmark=True``) for speed at the
+            cost of run-to-run reproducibility.
         pipeline: Caller name; the accelerated-run contract applies when it is
             in ``HEAVY_PIPELINES``.
-        deterministic: If True (default), configure cuDNN for bit-for-bit
-            reproducibility (``deterministic=True``, ``benchmark=False``, plus
-            ``torch.use_deterministic_algorithms(warn_only=True)``). If False,
-            enable the cuDNN autotuner (``benchmark=True``) for speed at the
-            cost of run-to-run reproducibility. The previous SSOT set BOTH
-            ``benchmark=True`` and ``deterministic=True`` — a contradiction
-            (the autotuner re-introduces run-to-run variance the determinism
-            flag is meant to remove).
+        enable_cudnn: ``training.enable_cudnn``. False sets
+            ``torch.backends.cudnn.enabled = False`` (and keeps the autotuner
+            off), routing convolutions and RNNs to PyTorch's native CUDA
+            kernels; a WARNING is logged.
+        allow_tf32, float32_matmul_precision, precision_source: the fp32
+            policy from :func:`resolved_fp32_precision`, applied with the seeds.
 
     Returns:
         torch.device object
 
     Note:
-        For DDP training, each rank gets a seed offset (seed + rank) to ensure
-        different data augmentations across GPUs. Model weights should be
+        For DDP training, each rank gets a seed offset (``plan.data_rank``) to
+        ensure different data augmentations across GPUs. Model weights should be
         initialized BEFORE calling this with rank > 0, or use the same seed
         across ranks for weight init.
     """
-    # Use default seed if None
-    if seed is None:
-        seed = 42
-
     # Env-var fallbacks for callers that didn't pre-set them at module
     # import time (the canonical pre-set lives in src/main.py before
     # ``import torch``, which is too late by the time we get here).
@@ -156,7 +149,7 @@ def initialize_accelerator(
     # ``TODO/audit/15_entry_points_bootstrap_cli.md`` F13.
     os.environ.setdefault(
         "PYTORCH_CUDA_ALLOC_CONF",
-        "expandable_segments:True,max_split_size_mb:512",
+        "garbage_collection_threshold:0.9",
     )
 
     # Configure the library caches for cluster/local environments through the
@@ -173,16 +166,22 @@ def initialize_accelerator(
     # `import deepspeed` kept writing into a cluster $HOME — an opaque
     # PermissionError/OSError out of a third-party import, before any config is
     # read or any device is selected.
-    configure_cache_environment()
+    cache_root = resolve_cache_root()
+    configure_cache_environment(cache_root)
 
-    # DDP-aware seeding + determinism policy via the shared SSOT, so the
-    # training pipeline's seed call (set_global_seed → seed_everything) cannot
-    # drift from this canonical entry point.
-    worker_seed = seed_everything(seed, rank=rank, deterministic=deterministic)
+    # apply_enable_cudnn runs first: seed_libraries reads it to decide cudnn.benchmark.
+    apply_enable_cudnn(enable_cudnn)
+    worker_seed = seed_libraries(
+        plan,
+        allow_tf32=allow_tf32,
+        float32_matmul_precision=float32_matmul_precision,
+        precision_source=precision_source,
+    )
 
     # Device resolution + the accelerated-run contract live in ONE place.
     # Raises AcceleratorRequiredError instead of degrading to CPU.
     decision = resolve_torch_device(device_str, pipeline=pipeline, source="cli/config")
+    keep_compiled_kernels(decision.device, cache_root)
 
     logger.info(
         "[DEVICE] %s -> %s (accelerated=%s, source=%s) | Rank: %s, Seed: %s, Deterministic: %s",
@@ -190,9 +189,9 @@ def initialize_accelerator(
         decision.device,
         decision.accelerated,
         decision.source,
-        rank,
+        plan.data_rank,
         worker_seed,
-        deterministic,
+        plan.determinism.value,
     )
     if not decision.accelerated and torch.cuda.is_available():
         logger.warning(

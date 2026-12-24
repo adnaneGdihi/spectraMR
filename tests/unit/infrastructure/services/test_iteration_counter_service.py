@@ -619,3 +619,18 @@ class TestRealisticTrainingScenarios:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_rng_state_round_trips_through_the_accelerator_backend():
+    from tests.utils.fake_cuda_backend import FakeCudaBackend, replace_backend
+
+    fake = FakeCudaBackend()
+    previous = replace_backend(fake)
+    try:
+        counter = IterationCounterService(Mock(max_iterations=-1, max_steps_per_epoch=-1))
+        state = counter.get_state()
+        assert len(state["rng_state"]["cuda"]) == 2
+        counter.restore_state(state)
+    finally:
+        replace_backend(previous)
+    assert ("set_rng_state_all", (2,)) in fake.calls

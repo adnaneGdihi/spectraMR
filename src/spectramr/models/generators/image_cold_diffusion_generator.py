@@ -1,16 +1,16 @@
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 from torch import Tensor, nn
 
-from spectramr.infrastructure.physics.digital_twin_simulator import DigitalTwinSimulator
+from spectramr.infrastructure.physics.digital_twin.provider import KwargsTwinBuild, TwinProvider
+from spectramr.models.closed_kwargs import closed_kwargs_params
 from spectramr.models.diffusion.architectures.image_cold_diffusion_unet import (
     ImageColdDiffusionUNet,
 )
 from spectramr.models.generators.mixins.diffusion import DiffusionMixin
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
-
 
 _DEGRADATION_TYPES = frozenset({"noise", "physical"})
 
@@ -36,6 +36,8 @@ class ImageColdDiffusionGenerator(nn.Module, DiffusionMixin, IGenerator):
     - Timestep-conditioned denoising backbones
     - Cross-contrast conditioning via FiLM embeddings
     """
+
+    kwargs_params: ClassVar[type] = closed_kwargs_params("ImageColdDiffusionKwargs", ())
 
     def __init__(
         self,
@@ -74,8 +76,11 @@ class ImageColdDiffusionGenerator(nn.Module, DiffusionMixin, IGenerator):
             # Note: degradation_ranges IS a valid DigitalTwinSimulator param — keep it.
             _config_only_keys = {"enabled"}
             dt_kwargs = {k: v for k, v in dt_kwargs.items() if k not in _config_only_keys}
-            self.simulator = DigitalTwinSimulator(
-                **dt_kwargs,
+            # The declared im_size is built up front, as before; other sizes follow the data.
+            declared = dt_kwargs.pop("im_size", None)
+            self.simulator = TwinProvider(
+                KwargsTwinBuild(dt_kwargs),
+                size=None if declared is None else (int(declared[0]), int(declared[1])),
             )
             # Cold schedule ranges from 1.0 -> 0.0 (Clean -> Corrupted interpolation weighting in reverse)
             # wait, schedule is normalized timestep t/T.
@@ -171,22 +176,7 @@ class ImageColdDiffusionGenerator(nn.Module, DiffusionMixin, IGenerator):
     ) -> Tensor:
         """
         Forward pass for training and validation.
-        The input `x` is already corrupted (x_t) by DiffusionTrainingStrategy.q_sample().
-
-        forward method for ImageColdDiffusionGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            cond (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        The input `x` is already corrupted (x_t) by DiffusionTrainingStrategy.q_sample()."""
         if t is None:
             # Default to t=0 if no timestep provided
             t = torch.zeros(x.shape[0], device=x.device, dtype=torch.long)

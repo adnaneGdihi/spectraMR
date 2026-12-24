@@ -13,7 +13,7 @@ STAGE_2 = {"input_conditioning": "stage_1_output", "prediction_target": "high_pa
 
 def _gen(**kw: object) -> CascadedDiffusionGenerator:
     torch.manual_seed(0)
-    args: dict = {"features": (4, 8), "time_dim": 8, "stage_1": STAGE_1, "stage_2": STAGE_2}
+    args: dict = {"features": (4, 8), "time_embedding_dim": 8, "stage_1": STAGE_1, "stage_2": STAGE_2}
     args.update(kw)
     return CascadedDiffusionGenerator(**args)
 

@@ -36,7 +36,6 @@ from __future__ import annotations
 
 import inspect
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -54,7 +53,6 @@ F6_REFACTORED = [
     # diffeomorphic_recon left: it reads the reconstruction seam, not the batch dict.
     "coord_kspace_gen_strategy.py",
     # Round 6 — 13 remaining legacy strategies refactored in bulk
-    "spin_sde_strategy.py",
     "bloch_bottleneck_strategy.py",
     "low_rank_sparse_strategy.py",
     "stochastic_interpolants_strategy.py",
@@ -64,7 +62,7 @@ F6_REFACTORED = [
     "girf_aware_strategy.py",
     "qspace_diffusion_strategy.py",
     "adversarial_robustness_strategy.py",
-    "scas_strategy.py",
+    # scas left: it requires a tensor input and reads its scout from the raw ``batch`` kwarg.
     "qsm_pipeline_strategy.py",
     "cross_contrast_kspace_diffusion_strategy.py",
 ]
@@ -170,9 +168,9 @@ def test_f6_refactored_strategy_does_not_use_legacy_batch_positional(filename: s
 
 
 def test_f6_round_6_queue_resolved() -> None:
-    """All 13 round-6 strategies now refactored — only JEPA remains queued."""
-    assert len(F6_REFACTORED) == 15, (
-        f"Expected 15 refactored strategies (2 round-5 + 13 round-6), "
+    """Round 6 is resolved: scas left the list when it stopped reading a legacy batch."""
+    assert len(F6_REFACTORED) == 13, (
+        f"Expected 13 refactored strategies (2 round-5 + 11 round-6), "
         f"got {len(F6_REFACTORED)}. Update F6_REFACTORED."
     )
     assert "jepa_strategy.py" in F6_QUEUED_FOR_ROUND_7_PLUS, (

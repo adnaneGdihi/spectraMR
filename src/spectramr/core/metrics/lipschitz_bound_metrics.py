@@ -154,11 +154,6 @@ def _resolve_module(kwargs: dict[str, Any], ctx: MetricContext) -> nn.Module | N
 
 @register_metric(
     "composed_spectral_norm_bound",
-    aliases=[
-        "lipschitz_bound",
-        "global_lipschitz_bound",
-        "spectral_norm_product",
-    ],
     requires_reference=False,
     direction="lower",
 )
@@ -179,11 +174,7 @@ class ComposedSpectralNormBound:
     def name(self) -> str:
         return "composed_spectral_norm_bound"
 
-    @property
-    def higher_is_better(self) -> bool:
-        # A large Lipschitz bound = a reconstructor that can amplify a worst-case
-        # perturbation more (less robust) -> smaller is better.
-        return False
+    higher_is_better = False
 
     def __call__(
         self,
@@ -213,7 +204,6 @@ class ComposedSpectralNormBound:
 
 @register_metric(
     "max_layer_spectral_norm",
-    aliases=["max_layer_lipschitz", "worst_layer_spectral_norm"],
     requires_reference=False,
     direction="lower",
 )
@@ -228,9 +218,7 @@ class MaxLayerSpectralNorm:
     def name(self) -> str:
         return "max_layer_spectral_norm"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(
         self,

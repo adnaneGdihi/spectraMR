@@ -31,3 +31,15 @@ def test_non_divisible_extent_keeps_the_border_strip() -> None:
 def test_patch_outside_the_image_raises(patch: int) -> None:
     with pytest.raises(ValueError, match="patch_size"):
         create_patch_mask(1, 64, 64, patch, 0.5, torch.device("cpu"))
+
+
+def test_a_generator_per_sample_makes_a_mask_independent_of_the_batch() -> None:
+    cpu = torch.device("cpu")
+    streams = [torch.Generator().manual_seed(s) for s in (1, 2, 3)]
+    together = create_patch_mask(3, 64, 64, 16, 0.5, cpu, sample_generators=streams)
+    alone = create_patch_mask(
+        1, 64, 64, 16, 0.5, cpu, sample_generators=[torch.Generator().manual_seed(3)]
+    )
+    assert torch.equal(together[2], alone[0])
+    with pytest.raises(ValueError, match="one generator per sample"):
+        create_patch_mask(2, 64, 64, 16, 0.5, cpu, sample_generators=streams)

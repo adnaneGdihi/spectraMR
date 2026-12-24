@@ -12,7 +12,6 @@ import types
 
 import pytest
 import torch
-import torch.nn as nn
 
 from spectramr.models.losses.registry import create_loss
 
@@ -206,6 +205,16 @@ class TestPerceptualLoss:
 
         loss_fn = create_loss("perceptual")
         assert isinstance(loss_fn, PerceptualLoss)
+
+    def test_metrics_use_single_imagenet_normalisation(self):
+        # Metric features must match the loss path: normalised once, not twice.
+        from spectramr.models.losses.perceptual_loss import PerceptualLoss
+
+        x, y = _img(), _img(seed=1)
+        loss_fn = PerceptualLoss(layer_weights={"relu5_4": 1.0}, compute_metrics=True)
+        loss, metrics = loss_fn(x, y)
+        assert metrics["pred_mean"] == pytest.approx(x.mean().item(), abs=1e-5)
+        assert metrics["feat_diff_relu5_4"] == pytest.approx(loss.item(), rel=1e-5)
 
 
 # ===========================================================================

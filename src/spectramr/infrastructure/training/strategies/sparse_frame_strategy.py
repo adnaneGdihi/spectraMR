@@ -25,17 +25,33 @@ grad-carrying ``g_total_loss`` key (the key the loop reads for backward).
 
 from __future__ import annotations
 
-from typing import Any
+from dataclasses import replace
+from typing import Any, ClassVar
 
 import torch
 
+from spectramr.models.losses.entry_kwargs import resolve_entry_kwargs
 from spectramr.models.losses.registry import create_loss
+from spectramr.models.losses.weights import listed_entry_kwargs
 
 from .reconstruction import ReconstructionTrainingStrategy
 
 
 class SparseFrameStrategy(ReconstructionTrainingStrategy):
     """Train a learnable sparsifying frame with coherence optimisation (A-6.5)."""
+
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities, paradigm="sparse_frame", workflows=None
+    )
+
+    routed_loss_kwargs: ClassVar[frozenset[str]] = frozenset({"frame_coherence"})
+    #: The values are read from ``training.sparse_frame``; a list entry may not set them.
+    fixed_loss_kwargs: ClassVar[dict[str, dict[str, Any]]] = {
+        "frame_coherence": {
+            "penalty": "training.sparse_frame.coherence_penalty",
+            "beta": "training.sparse_frame.coherence_beta",
+        }
+    }
 
     def _setup_strategy_specific_components(self) -> None:
         super()._setup_strategy_specific_components()
@@ -45,7 +61,14 @@ class SparseFrameStrategy(ReconstructionTrainingStrategy):
         penalty = str(getattr(cfg, "coherence_penalty", "smooth_max")) if cfg else "smooth_max"
         beta = float(getattr(cfg, "coherence_beta", 1000.0)) if cfg else 1000.0
         # The loss constructor validates both and raises on an unknown penalty or bad beta.
-        self._coherence_loss = create_loss("frame_coherence", penalty=penalty, beta=beta)
+        self._coherence_loss = create_loss(
+            "frame_coherence",
+            **resolve_entry_kwargs(
+                "frame_coherence",
+                listed_entry_kwargs(self.config.losses, "frame_coherence"),
+                {"penalty": penalty, "beta": beta},
+            ),
+        )
         self.sparse_frame_provenance: dict[str, Any] = {
             "lambda_coherence": self._lambda_coherence,
             "lambda_parseval": self._lambda_parseval,
@@ -93,7 +116,12 @@ class SparseFrameStrategy(ReconstructionTrainingStrategy):
             coh = self._coherence_loss(frame=gen)
             losses["frame_coherence"] = coh.detach()
             extra = lam_c * coh if extra is None else extra + lam_c * coh
-        if lam_p > 0.0 and hasattr(gen, "parseval_penalty"):
+        if lam_p > 0.0:
+            if not hasattr(gen, "parseval_penalty"):
+                raise ValueError(
+                    f"lambda_parseval={lam_p} > 0 but generator {type(gen).__name__} exposes "
+                    "no parseval_penalty(); the tightness penalty has nothing to act on."
+                )
             par = gen.parseval_penalty()
             losses["frame_parseval"] = par.detach()
             extra = lam_p * par if extra is None else extra + lam_p * par
@@ -101,11 +129,11 @@ class SparseFrameStrategy(ReconstructionTrainingStrategy):
             losses["g_total_loss"] = total + extra
         return losses
 
-    def validation_step(self, input_batch: Any, target_batch: Any, **kwargs: Any) -> Any:
-        """Emit the mutual-coherence witness alongside the usual metrics."""
-        metrics = super().validation_step(input_batch, target_batch, **kwargs)
-        if isinstance(metrics, dict):
-            gen = getattr(self.env, "generator", None)
-            if hasattr(gen, "mutual_coherence"):
-                metrics["val_mutual_coherence"] = float(gen.mutual_coherence())
-        return metrics
+    def _validation_witnesses(
+        self, input_batch: Any, target_batch: Any, batch_context: Any
+    ) -> dict[str, float]:
+        """The mutual-coherence witness alongside the usual metrics."""
+        gen = getattr(self.env, "generator", None)
+        if hasattr(gen, "mutual_coherence"):
+            return {"val_mutual_coherence": float(gen.mutual_coherence())}
+        return {}

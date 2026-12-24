@@ -428,11 +428,11 @@ def config_gan() -> dict[str, Any]:
                 "coil_processing": "rss",
             },
             "output": {"type": "kspace", "representation": "complex"},
-            "batch_size": 32,
-            "patch_size": [64, 64],
+            "loader": {"batch_size": 32},
+            "sampling": {"patch_size": [64, 64]},
         },
         "model": {"model_type": "standard_unet", "in_channels": 2, "out_channels": 2},
-        "optimization": {"learning_rate": 0.0002},
+        "optimization": {"optimizer": {"learning_rate": 0.0002}},
     }
 
 
@@ -449,7 +449,7 @@ def config_diffusion() -> dict[str, Any]:
                 "coil_processing": "rss",
             },
             "output": {"type": "kspace", "representation": "complex"},
-            "batch_size": 32,
+            "loader": {"batch_size": 32},
             "physics": {"acceleration": 1},
         },
         "model": {"model_type": "diffusion_unet"},
@@ -466,7 +466,7 @@ def config_reconstruction() -> dict[str, Any]:
             "source": {"type": "fastmri_h5"},
             "input": {"type": "kspace", "representation": "complex", "acceleration": 4},
             "output": {"type": "kspace", "representation": "complex"},
-            "batch_size": 32,
+            "loader": {"batch_size": 32},
         },
         "model": {"model_type": "standard_unet", "in_channels": 2, "out_channels": 2},
         "physics": {"data_consistency": True},
@@ -482,7 +482,7 @@ def config_vae() -> dict[str, Any]:
             "source": {"type": "fastmri_h5"},
             "input": {"type": "image", "representation": "magnitude"},
             "output": {"type": "image", "representation": "magnitude"},
-            "batch_size": 32,
+            "loader": {"batch_size": 32},
         },
         "model": {
             "model_type": "vae",
@@ -513,7 +513,7 @@ def config_ssl() -> dict[str, Any]:
                     "data_type": "image",
                 },
             ],
-            "batch_size": 32,
+            "loader": {"batch_size": 32},
         },
         "model": {"model_type": "ssl_encoder", "in_channels": 1, "out_channels": 1},
     }
@@ -527,7 +527,7 @@ def config_domain_adaptation() -> dict[str, Any]:
         "data": {
             "source": {"type": "fastmri_h5"},
             "target": {"type": "nifti"},
-            "batch_size": 32,
+            "loader": {"batch_size": 32},
         },
         "model": {
             "model_type": "da_unet",
@@ -546,8 +546,8 @@ def config_image_translation() -> dict[str, Any]:
             "source": {"type": "nifti_paired"},
             "input": {"type": "image", "representation": "magnitude"},
             "output": {"type": "image", "representation": "magnitude"},
-            "batch_size": 32,
-            "patch_size": [320, 320],
+            "loader": {"batch_size": 32},
+            "sampling": {"patch_size": [320, 320]},
         },
         "model": {
             "model_type": "translation_unet",
@@ -566,7 +566,7 @@ def config_latent_diffusion() -> dict[str, Any]:
             "source": {"type": "fastmri_h5"},
             "input": {"type": "latent_codes", "vae_checkpoint": "checkpoints/vae.pt"},
             "output": {"type": "latent_codes"},
-            "batch_size": 32,
+            "loader": {"batch_size": 32},
         },
         "model": {
             "model_type": "latent_diffusion_unet",

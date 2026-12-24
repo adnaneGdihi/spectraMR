@@ -16,6 +16,7 @@ def create_mock_training_env(
     opt_g: Optimizer | None = None,
     opt_d: Optimizer | None = None,
     model_type: str = "reconstruction",
+    losses: dict[str, nn.Module] | None = None,
 ) -> Any:
     """Create a mock TrainingEnvironment for testing strategies.
 
@@ -30,6 +31,7 @@ def create_mock_training_env(
         opt_g: Generator optimizer (optional, defaults to MagicMock).
         opt_d: Discriminator optimizer (optional).
         model_type: Model type string for environment.
+        losses: The director's loss stack (``env.losses``); empty by default.
 
     Returns:
         MagicMock: A mock object mimicking TrainingEnvironment.
@@ -94,7 +96,7 @@ def create_mock_training_env(
     env.model_type = model_type
 
     # Losses
-    env.losses = {}
+    env.losses = dict(losses or {})
     env.loss_function = {}  # Alias
 
     return env

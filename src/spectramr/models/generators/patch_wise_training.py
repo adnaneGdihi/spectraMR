@@ -6,6 +6,7 @@ super-resolution on limited GPU memory.
 """
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -40,6 +41,14 @@ class InferenceConfig:
     use_tta: bool = False  # Test-time augmentation
 
 
+#: Blend weight per mode over the [-1, 1] patch grid (Y, X).
+_BLEND_WEIGHTS: dict[str, Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = {
+    "gaussian": lambda Y, X: torch.exp(-0.5 * (Y**2 + X**2) / 0.5**2),
+    "cosine": lambda Y, X: 0.5 * (torch.cos(torch.pi * Y) + 1) * 0.5 * (torch.cos(torch.pi * X) + 1),
+    "linear": lambda Y, X: (1 - torch.abs(Y)) * (1 - torch.abs(X)),
+}
+
+
 class PatchExtractor:
     """Extract overlapping patches from images for memory-efficient processing.
 
@@ -47,11 +56,6 @@ class PatchExtractor:
     """
 
     def __init__(self, config: PatchConfig):
-        """__init__.
-
-        Args:
-            config (PatchConfig): Description.
-        """
         self.config = config
         self.patch_cache = {}
 
@@ -208,18 +212,11 @@ class PatchExtractor:
 
         Y, X = torch.meshgrid(y_coords, x_coords, indexing="ij")
 
-        if mode == "gaussian":
-            # Gaussian falloff from center
-            sigma = 0.5
-            weights = torch.exp(-0.5 * (Y**2 + X**2) / sigma**2)
-        elif mode == "cosine":
-            # Cosine blending
-            weights = 0.5 * (torch.cos(torch.pi * Y) + 1) * 0.5 * (torch.cos(torch.pi * X) + 1)
-        else:  # linear
-            # Linear blending
-            weights = (1 - torch.abs(Y)) * (1 - torch.abs(X))
-
-        return weights
+        if mode not in _BLEND_WEIGHTS:
+            raise ValueError(
+                f"Unknown blend mode {mode!r}; expected 'gaussian', 'cosine' or 'linear'."
+            )
+        return _BLEND_WEIGHTS[mode](Y, X)
 
 
 class VariablePatchSampler:
@@ -229,11 +226,6 @@ class VariablePatchSampler:
     """
 
     def __init__(self, config: PatchConfig):
-        """__init__.
-
-        Args:
-            config (PatchConfig): Description.
-        """
         self.config = config
         self.size_distribution = self._create_size_distribution()
 
@@ -276,95 +268,6 @@ class VariablePatchSampler:
         return [self.sample_patch_size() for _ in range(batch_size)]
 
 
-class MemoryEfficientTrainer:
-    """Memory-efficient trainer using patch-based processing.
-
-    Processes large images in patches to fit within GPU memory constraints.
-    """
-
-    def __init__(
-        self,
-        model: nn.Module,
-        patch_config: PatchConfig,
-        device: torch.device = torch.device(
-            "cuda" if torch.cuda.is_available() else "cpu",
-        ),
-    ):
-        """__init__.
-
-        Args:
-            model (nn.Module): Description.
-            patch_config (PatchConfig): Description.
-            device (torch.device): Description.
-        """
-        self.model = model.to(device)
-        self.device = device
-        self.patch_extractor = PatchExtractor(patch_config)
-        self.patch_sampler = VariablePatchSampler(patch_config)
-        self.config = patch_config
-
-    def train_step(
-        self,
-        hr_batch: torch.Tensor,
-        lr_batch: torch.Tensor,
-    ) -> dict[str, float]:
-        """Perform training step with patch-based processing.
-
-        Args:
-            hr_batch: High-resolution batch [B, C, H, W]
-            lr_batch: Low-resolution batch [B, C, H, W]
-
-        Returns:
-            Dictionary of training metrics
-
-        """
-        batch_size = hr_batch.shape[0]
-        total_loss = 0.0
-        processed_patches = 0
-
-        # Sample different patch sizes for this batch
-        patch_sizes = self.patch_sampler.get_batch_patch_sizes(batch_size)
-
-        for i in range(batch_size):
-            hr_image = hr_batch[i : i + 1]  # [1, C, H, W]
-            lr_image = lr_batch[i : i + 1]  # [1, C, H, W]
-            patch_size = patch_sizes[i]
-
-            # Extract patches
-            hr_patches, hr_info = self.patch_extractor.extract_patches(
-                hr_image.squeeze(0),
-                patch_size,
-            )
-            lr_patches, lr_info = self.patch_extractor.extract_patches(
-                lr_image.squeeze(0),
-                patch_size,
-            )
-
-            # Process patches in smaller batches
-            patch_batch_size = min(self.config.batch_size, len(hr_patches))
-
-            for j in range(0, len(hr_patches), patch_batch_size):
-                hr_patch_batch = hr_patches[j : j + patch_batch_size].to(self.device)
-                lr_patch_batch = lr_patches[j : j + patch_batch_size].to(self.device)
-
-                # Forward pass
-                with torch.amp.autocast():
-                    output = self.model(lr_patch_batch)
-                    loss = nn.functional.mse_loss(output, hr_patch_batch)
-
-                # Backward pass (assuming optimizer is handled externally)
-                loss.backward()
-
-                total_loss += loss.item() * len(hr_patch_batch)
-                processed_patches += len(hr_patch_batch)
-
-        return {
-            "loss": total_loss / processed_patches,
-            "patches_processed": processed_patches,
-            "avg_patch_size": sum(patch_sizes) / len(patch_sizes),
-        }
-
-
 class OnTheFlyInference:
     """On-the-fly inference with overlap-tile strategy.
 
@@ -372,11 +275,6 @@ class OnTheFlyInference:
     """
 
     def __init__(self, config: InferenceConfig):
-        """__init__.
-
-        Args:
-            config (InferenceConfig): Description.
-        """
         self.config = config
         self.patch_extractor = PatchExtractor(
             PatchConfig(
@@ -469,32 +367,6 @@ class OnTheFlyInference:
         return (pred1 + pred2 + pred3 + pred4) / 4
 
 
-def create_memory_efficient_trainer(
-    model: nn.Module,
-    patch_size: int = 128,
-    overlap: int = 32,
-) -> MemoryEfficientTrainer:
-    """Factory function for memory-efficient trainer.
-
-    Args:
-        model: Neural network model
-        patch_size: Size of training patches
-        overlap: Overlap between patches
-
-    Returns:
-        Configured MemoryEfficientTrainer
-
-    """
-    config = PatchConfig(
-        patch_size=patch_size,
-        overlap=overlap,
-        batch_size=4,
-        size_variation=True,
-    )
-
-    return MemoryEfficientTrainer(model, config)
-
-
 def create_otf_inference(
     tile_size: int = 512,
     overlap: int = 64,
@@ -546,15 +418,5 @@ if __name__ == "__main__":
     sampler = VariablePatchSampler(config)
     sizes = [sampler.sample_patch_size() for _ in range(10)]
     logger.debug(f"Sampled patch sizes: {sizes}")
-
-    # Test memory efficient trainer
-    model = nn.Conv2d(1, 1, 3, padding=1)
-    trainer = create_memory_efficient_trainer(model)
-
-    hr_batch = torch.rand(2, 1, 256, 256)
-    lr_batch = torch.rand(2, 1, 64, 64)
-
-    metrics = trainer.train_step(hr_batch, lr_batch)
-    logger.debug(f"Training metrics: {metrics}")
 
     logger.debug("Patch-wise processing test completed successfully!")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 
 from spectramr.infrastructure.logging.console import (
     ColoredConsoleFormatter,
@@ -21,9 +22,29 @@ def test_plain_fallback_without_color():
     assert "\033[" not in line
 
 
+def test_plain_fallback_keeps_the_traceback_of_logger_exception():
+    """Non-TTY sinks (SLURM logs, an HPO trial's train.log) must show what ``-v`` asked for."""
+    try:
+        raise ValueError("boom")
+    except ValueError:
+        exc_info = sys.exc_info()
+    record = logging.LogRecord("spectramr.x", logging.ERROR, __file__, 1, "failed", None, exc_info)
+    line = ColoredConsoleFormatter(use_color=False).format(record)
+    assert line.splitlines()[0].endswith("spectramr.x: failed")
+    assert "Traceback (most recent call last)" in line and "ValueError: boom" in line
+
+
 def test_colored_line_carries_badge_and_message():
     line = ColoredConsoleFormatter(use_color=True).format(_record(logging.WARNING))
     assert "WRN" in line and "hello" in line and "\033[" in line
+
+
+def test_format_sets_record_message_in_both_modes():
+    """A handler upgraded in place (pytest's caplog) reads ``record.message`` afterwards."""
+    for use_color in (False, True):
+        rec = logging.LogRecord("spectramr.x", logging.WARNING, __file__, 1, "n=%d", (3,), None)
+        ColoredConsoleFormatter(use_color=use_color).format(rec)
+        assert rec.message == "n=3"
 
 
 def test_long_logger_names_are_abbreviated_but_keep_the_leaf():

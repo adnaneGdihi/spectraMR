@@ -42,8 +42,8 @@ _DATA_LOCATOR_FIELDS = ("index_path", "paired_manifest_path", "preprocessing_dir
 # Dataset types whose samples are generated on the fly, for which no locator is
 # meaningful. Verified against `dataset_instantiator`: both
 # `_create_synthetic_dataset` and `_create_pde_synthetic_dataset` build tensors
-# in-process and never read `source.root`.
-_GENERATED_DATASET_TYPES = frozenset({"synthetic", "pde_synthetic"})
+# in-process and never read `source.root`; staging_routes marks flow_synthetic NoFiles.
+_GENERATED_DATASET_TYPES = frozenset({"synthetic", "pde_synthetic", "flow_synthetic"})
 
 
 def _declared_data_locator(data_cfg) -> str | None:
@@ -59,6 +59,9 @@ def _declared_data_locator(data_cfg) -> str | None:
         value = getattr(data_cfg.source, field)
         if value:
             return value
+    # The co-registered M4Raw triplet reads its trees from data.m4raw_triplet, not data.source.
+    if data_cfg.m4raw_triplet is not None:
+        return data_cfg.m4raw_triplet.t2_registered_root
     return None
 
 
@@ -451,10 +454,8 @@ def test_cohort_version_test_does_not_rank_the_accepted_set():
 #
 # This replaces `test_ldm_cohort_metadata_version_matches_config_version`, which
 # asserted the two must be EQUAL. That is the conflation, not the invariant, and
-# the repo had already elected against it: `tests/unit/config/schemas/
-# test_defaults_provider.py` fixed the provider default to None and asserts
-# `metadata.version` must never be a config tier -- "even the *current* tier is
-# wrong here". Two enforcers, opposite rules, one of them defence-in-depth for
+# the repo had already elected against it: `metadata.version` must never be a
+# config tier -- "even the *current* tier is wrong here". Two enforcers, opposite rules, one of them defence-in-depth for
 # the losing side (non-negotiable 17), so the loser's enforcement is deleted
 # rather than kept in sync.
 #

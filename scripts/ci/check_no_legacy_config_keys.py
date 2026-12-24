@@ -15,7 +15,7 @@ carried the key: every loss-list ``- name:``, every metadata ``name:``. The
 comment claimed the block was confirmed; nothing confirmed it.
 
 Scope is the **loadable** corpus only -- files carrying ``config_version`` 6.0 or
-6.1. The ~613 files still at ``5.0`` are rejected by ``validate_config_version``
+6.1. The ~613 files still at ``5.0`` are rejected by the ``TrainingSettings`` version gate
 before the schema is ever constructed, so a retired key there cannot break a run;
 they are deferred wholesale in ``TODO/backlog_config_version_5_0_corpus.md``.
 ``campaigns/`` loads through ``CampaignConfigSchema``, a separate root, and is

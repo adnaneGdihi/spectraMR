@@ -49,13 +49,13 @@ M4RAW_SPLITS = (
 
 def _build_h5_tree(root: Path) -> Path:
     """A minimal stand-in for the M4Raw layout the builder's subpaths expect."""
-    h5py = pytest.importorskip("h5py")
+    from tests.utils import h5_fixture as h5fx
     databases = root / "databases"
     for split, subjects in M4RAW_SPLITS:
         d = databases / "m4raw/data" / split / split
         d.mkdir(parents=True, exist_ok=True)
         for subject in subjects:
-            with h5py.File(d / f"{subject}.h5", "w") as f:
+            with h5fx.File(d / f"{subject}.h5", "w") as f:
                 f.create_dataset(
                     "kspace", data=np.zeros((2, 4, 16, 16), dtype=np.complex64)
                 )
@@ -73,10 +73,13 @@ def _run(monkeypatch, cwd: Path, *argv: str) -> int:
 # ── the round trip ────────────────────────────────────────────────────
 
 
-def test_emitted_manifest_resolves_through_the_real_loader(tmp_path, monkeypatch):
-    """The consumer is the oracle, not the builder's own docstring."""
-    from spectramr.data.datasets.universal_dataset import parse_fastmri_index
+def test_the_real_loader_refuses_what_this_builder_emits(tmp_path, monkeypatch):
+    """The consumer is the oracle: the loader reads manifest v1 only, and this builder still
+    writes manifest_version 3.0, so its output is refused by name until it is ported to the
+    crate (``tools/manifest/regenerate_manifests.py`` writes the v1 files)."""
+    from spectramr.data.index.manifest_v1 import ManifestRefusedError, read_v1
 
+    monkeypatch.setenv("PROJECT_ROOT", str(tmp_path))
     databases = _build_h5_tree(tmp_path)
     rc = _run(
         monkeypatch,
@@ -88,17 +91,8 @@ def test_emitted_manifest_resolves_through_the_real_loader(tmp_path, monkeypatch
         "m4raw_multicoil_val",
     )
     assert rc == 0
-
-    records = parse_fastmri_index(str(tmp_path / "data/manifests/m4raw_train.json"))
-    assert len(records) == 2
-    for record in records:
-        # ``primary_path`` is the key FastMRISubjectBuilder reads, remapped from
-        # the builder's ``relative_path`` by parse_fastmri_index.
-        assert Path(record["primary_path"]).exists()
-        # ``shape`` lets the queue builder's patch-compatibility filter check
-        # spatial extent WITHOUT loading the volume; a manifest missing it makes
-        # that filter materialise the whole corpus (universal_dataset.py:447).
-        assert record["shape"] == [2, 4, 16, 16]
+    with pytest.raises(ManifestRefusedError, match=r'unsupported manifest_version "3\.0"'):
+        read_v1(tmp_path / "data/manifests/m4raw_train.json", knob="data.source.index_path")
 
 
 def test_val_manifest_is_written_under_its_own_name(tmp_path, monkeypatch):
@@ -261,7 +255,7 @@ def test_every_dataset_name_in_the_usage_docstring_is_a_real_key():
 
 def _build_nex_tree(root: Path) -> Path:
     """M4Raw's real naming: ``<patient>_<contrast><NN>``, repetitions in NN."""
-    h5py = pytest.importorskip("h5py")
+    from tests.utils import h5_fixture as h5fx
     d = root / "databases/m4raw/data/multicoil_train/multicoil_train"
     d.mkdir(parents=True, exist_ok=True)
     stems = (
@@ -271,7 +265,7 @@ def _build_nex_tree(root: Path) -> Path:
         "2022061008_T101", "2022061008_T102",
     )
     for stem in stems:
-        with h5py.File(d / f"{stem}.h5", "w") as f:
+        with h5fx.File(d / f"{stem}.h5", "w") as f:
             f.create_dataset("kspace", data=np.zeros((2, 4, 16, 16), dtype=np.complex64))
     return root / "databases"
 
@@ -341,34 +335,33 @@ def test_dry_run_reports_the_filtered_count_and_destination(tmp_path, monkeypatc
 # copying it onto the record the dataset reads.
 
 
-def test_fastmri_acquisition_reaches_the_loader_as_contrast(tmp_path):
-    from spectramr.data.datasets.universal_dataset import parse_fastmri_index
-
-    h5py = pytest.importorskip("h5py")
+def test_fastmri_acquisition_reaches_the_record_as_contrast(tmp_path):
+    from tests.utils import h5_fixture as h5fx
     data_root = tmp_path / "databases/fastmri/multicoil_train"
     data_root.mkdir(parents=True)
     for stem, acquisition in (("file_brain_AXT2_1", b"AXT2"), ("file_brain_2", "AXFLAIR")):
-        with h5py.File(data_root / f"{stem}.h5", "w") as f:
+        with h5fx.File(data_root / f"{stem}.h5", "w") as f:
             f.create_dataset("kspace", data=np.zeros((2, 4, 16, 8), dtype=np.complex64))
             f.attrs["acquisition"] = acquisition
-    with h5py.File(data_root / "file_no_attr.h5", "w") as f:
+    with h5fx.File(data_root / "file_no_attr.h5", "w") as f:
         f.create_dataset("kspace", data=np.zeros((2, 16, 8), dtype=np.complex64))
     out = tmp_path / "manifest.json"
 
     RCM.create_manifest(data_root, tmp_path / "databases", "*.h5", out, "h5")
 
-    records = parse_fastmri_index(str(out), data_root=str(data_root))
+    # The builder stamps the attribute; the v1 loader does not read this file (refused above).
+    records = json.loads(out.read_text())["records"]
     contrasts = {r["file_id"]: r.get("contrast") for r in records}
     assert contrasts == {"file_brain_AXT2_1": "AXT2", "file_brain_2": "AXFLAIR", "file_no_attr": None}
 
 
 def test_fastmri_patient_id_reaches_the_record(tmp_path):
     """split_manifest.py keeps a patient's volumes on one side by this key."""
-    h5py = pytest.importorskip("h5py")
+    from tests.utils import h5_fixture as h5fx
     data_root = tmp_path / "databases/fastmri/multicoil_train"
     data_root.mkdir(parents=True)
     for stem, patient in (("file_brain_1", b"abc123"), ("file_brain_2", None)):
-        with h5py.File(data_root / f"{stem}.h5", "w") as f:
+        with h5fx.File(data_root / f"{stem}.h5", "w") as f:
             f.create_dataset("kspace", data=np.zeros((2, 4, 16, 8), dtype=np.complex64))
             if patient is not None:
                 f.attrs["patient_id"] = patient
@@ -381,3 +374,19 @@ def test_fastmri_patient_id_reaches_the_record(tmp_path):
         "file_brain_1": "abc123",
         "file_brain_2": None,
     }
+
+
+@pytest.mark.parametrize(
+    ("key", "subpath", "manifest"),
+    [
+        ("fastmri_knee_singlecoil_val", "knee/fastmri/singlecoil_val/singlecoil_val", "fastmri_knee_singlecoil_val.json"),
+        ("fastmri_brain_multicoil_val", "brain/fastmri/multicoil_val", "fastmri_brain_multicoil_val.json"),
+    ],
+)
+def test_the_official_fastmri_validation_sets_are_built_apart_from_the_train_split(key, subpath, manifest):
+    """The ports' test split is the official validation archive, never a half of the train manifest."""
+    cfg = RCM.DATASET_CONFIGS[key]
+    assert cfg["subpath"] == subpath
+    assert cfg["manifest"] == f"data/manifests/{manifest}"
+    train_manifests = {c["manifest"] for k, c in RCM.DATASET_CONFIGS.items() if "_val" not in k and "fastmri" in k}
+    assert cfg["manifest"] not in train_manifests

@@ -2,7 +2,8 @@
 
 Three fields are consumed:
 
-- ``frequency`` (``execution_engine.py``): log losses every N steps.
+- ``frequency`` (``training_loop.py``, via :func:`resolve_loss_row_every`): the loss CSV
+  row cadence, on the steps ``logging.intervals.log`` already transfers to the host.
 - ``output_dir`` (``pinn_strategy.py``, ``hpo.py``): directory for per-step loss CSV files.
 - ``csv_path`` (``hpo.py``, ``paired_arms_audit.py``): the loss CSV itself.
 
@@ -35,7 +36,10 @@ class LossLoggingConfigSchema(BaseModel):
     frequency: int = Field(
         default=1,
         ge=1,
-        description="Log losses every N steps",
+        description=(
+            "Write a loss CSV row every N steps: 1 (every logged step) or a multiple of "
+            "logging.intervals.log"
+        ),
     )
     output_dir: str | None = Field(
         default=None,
@@ -47,4 +51,22 @@ class LossLoggingConfigSchema(BaseModel):
     )
 
 
-__all__ = ["LossLoggingConfigSchema"]
+def resolve_loss_row_every(
+    loss_logging: LossLoggingConfigSchema | None, log_interval: int
+) -> int:
+    """The step cadence of loss CSV rows; raises unless it rides ``logging.intervals.log``.
+
+    Rows are written only on logged steps, the loop's one host transfer, so a cadence finer
+    than ``log_interval`` or off its multiples cannot be honoured without new syncs.
+    """
+    every = 1 if loss_logging is None else loss_logging.frequency
+    if every != 1 and every % log_interval != 0:
+        raise ValueError(
+            f"loss_logging.frequency={every} must be 1 or a multiple of "
+            f"logging.intervals.log={log_interval}: loss CSV rows are written only on "
+            "logged steps. Set it to 1, or to a multiple of the log interval."
+        )
+    return every
+
+
+__all__ = ["LossLoggingConfigSchema", "resolve_loss_row_every"]

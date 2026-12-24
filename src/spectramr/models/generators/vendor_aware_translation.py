@@ -29,7 +29,6 @@ __all__ = ["VendorAwareTranslation"]
     output_domain="image",
     supports_contrast_conditioning=True,
     supports_vendor_conditioning=True,
-    strict_kwargs=True,
 )
 class VendorAwareTranslation(nn.Module):
     """U-Net generator conditioned on ``contrast_idx`` and ``vendor_id``."""
@@ -43,7 +42,7 @@ class VendorAwareTranslation(nn.Module):
         depth: int = 4,
         acquisition_embedding_dim: int = 128,
         n_contrasts: int = 1,
-        n_vendors: int = 1,
+        num_vendors: int = 1,
         vendor_init: Literal["zero", "random"] = "zero",
     ) -> None:
         super().__init__()
@@ -56,7 +55,7 @@ class VendorAwareTranslation(nn.Module):
         self.n_contrasts = n_contrasts
         self.contrast_table = nn.Embedding(n_contrasts, acquisition_embedding_dim)
         self.vendor_prompt = VendorPromptEmbedding(
-            n_vendors, acquisition_embedding_dim, zero_init=vendor_init == "zero"
+            num_vendors, acquisition_embedding_dim, zero_init=vendor_init == "zero"
         )
         self.backbone = UNet(
             UNetConfig(

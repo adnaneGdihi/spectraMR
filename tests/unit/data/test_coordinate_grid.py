@@ -3,16 +3,13 @@ from __future__ import annotations
 
 import pytest
 import torch
-import torchio as tio
 
 from spectramr.config.schemas.data import (
     CoordinateEmissionConfigSchema,
     DataConfigSchema,
 )
-from spectramr.data.transforms.coordinate_grid import (
-    CoordinateGridTransform,
-    _make_normalized_grid,
-)
+import spectramr.data.plane as tio
+from spectramr.data.plane.project.coordinate_grid import CoordinateGridTransform
 
 
 # ── Schema ──────────────────────────────────────────────────────────────────
@@ -40,33 +37,14 @@ def test_data_config_threads_emit_coordinates_block() -> None:
 # ── Grid construction ──────────────────────────────────────────────────────
 
 
-def test_normalized_grid_3d_has_correct_shape() -> None:
-    g = _make_normalized_grid((4, 4, 2), normalize=True)
-    assert g.shape == (3, 4, 4, 2)
 
 
-def test_normalized_grid_2d_has_correct_shape() -> None:
-    g = _make_normalized_grid((8, 8), normalize=True)
-    assert g.shape == (2, 8, 8)
 
 
-def test_normalized_grid_range_is_pm1() -> None:
-    g = _make_normalized_grid((4, 4, 4), normalize=True)
-    assert g.min() == pytest.approx(-1.0)
-    assert g.max() == pytest.approx(1.0)
 
 
-def test_unnormalized_grid_holds_integer_indices() -> None:
-    g = _make_normalized_grid((3, 4, 2), normalize=False)
-    # Last axis values should run [0, 1] for size 2.
-    assert torch.allclose(g[2, 0, 0, :], torch.tensor([0.0, 1.0]))
 
 
-def test_single_voxel_axis_collapses_to_zero() -> None:
-    """Avoid divide-by-zero: shape with a 1-voxel axis ⇒ that axis is all 0."""
-    g = _make_normalized_grid((4, 4, 1), normalize=True)
-    assert g.shape == (3, 4, 4, 1)
-    assert torch.all(g[2] == 0.0)
 
 
 # ── Transform on a TorchIO Subject ─────────────────────────────────────────

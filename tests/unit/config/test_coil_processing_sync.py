@@ -20,6 +20,11 @@ from spectramr.config.schemas.loader import (
     _sync_coil_processing_to_legacy,
 )
 
+
+def _bridges(raw):
+    """The two bridges in the order settings load runs them."""
+    return _sync_coil_processing_to_legacy(_derive_coil_processing_from_legacy(raw))
+
 # ---------------------------------------------------------------------------
 # _derive_coil_processing_from_legacy — legacy mode → full 4-axis block.
 # ---------------------------------------------------------------------------
@@ -49,7 +54,7 @@ def test_derive_each_legacy_mode(mode, axes):
 
 
 def test_derive_noop_without_mode():
-    raw = {"data": {"batch_size": 4}}
+    raw = {"data": {"loader": {"batch_size": 4}}}
     out = _derive_coil_processing_from_legacy(dict(raw))
     assert "physics" not in out or "coil_processing" not in out.get("physics", {})
 
@@ -58,7 +63,7 @@ def test_derive_merges_partial_block_user_wins():
     # The already-migrated partial block (compression only) gets completed with
     # the svd-derived combine/output, but the user's compression sub-block wins.
     raw = {
-        "data": {"coil_processing_mode": "svd", "num_virtual_coils": 1},
+        "data": {"coils": {"processing_mode": "svd", "num_virtual_coils": 1}},
         "physics": {
             "coil_processing": {
                 "compression": {"method": "svd", "num_virtual_coils": 8}
@@ -75,7 +80,7 @@ def test_derive_merges_partial_block_user_wins():
 def test_derive_user_output_override_wins():
     # A user who wants svd to keep complex coils (a NEW combo) overrides output.
     raw = {
-        "data": {"coil_processing_mode": "svd", "num_virtual_coils": 4},
+        "data": {"coils": {"processing_mode": "svd", "num_virtual_coils": 4}},
         "physics": {
             "coil_processing": {"output": {"channels": "complex"}}
         },
@@ -128,15 +133,37 @@ def test_sync_svd_calibration_lines():
     assert out["data"]["coils"]["svd_calibration_lines"] == 24
 
 
-def test_sync_new_block_wins_over_conflicting_legacy_mode():
+def test_sync_refuses_a_declared_mode_the_block_does_not_derive():
     raw = {
         "data": {"coil_processing_mode": "rss"},
         "physics": {
             "coil_processing": {"compression": {"method": "svd", "num_virtual_coils": 2}}
         },
     }
-    out = _sync_coil_processing_to_legacy(raw)
-    assert out["data"]["coils"]["processing_mode"] == "svd"
+    with pytest.raises(ValueError, match=r"disagrees with physics\.coil_processing"):
+        _bridges(raw)
+
+
+@pytest.mark.parametrize(
+    ("block", "mode"),
+    [
+        ({"output": {"channels": "real_interleaved"}}, "flatten"),
+        ({"combine": {"method": "rss"}, "output": {"domain": "image", "channels": "magnitude"}}, "rss_image"),
+        ({"combine": {"method": "rss"}, "output": {"domain": "source", "channels": "magnitude"}}, "magnitude"),
+    ],
+)
+def test_sync_derives_an_undeclared_mode_from_the_block(block, mode):
+    out = _bridges({"physics": {"coil_processing": block}})
+    assert out["data"]["coils"]["processing_mode"] == mode
+
+
+def test_sync_a_block_without_a_legacy_mode_keeps_the_declared_one():
+    raw = {
+        "data": {"coils": {"processing_mode": "none"}},
+        "physics": {"coil_processing": {"output": {"domain": "image", "channels": "real_interleaved"}}},
+    }
+    out = _bridges(raw)
+    assert out["data"]["coils"]["processing_mode"] == "none"
 
 
 def test_sync_none_leaves_legacy_mode_untouched():
@@ -144,7 +171,7 @@ def test_sync_none_leaves_legacy_mode_untouched():
         "data": {"coil_processing_mode": "rss"},
         "physics": {"coil_processing": {"compression": {"method": "none"}}},
     }
-    out = _sync_coil_processing_to_legacy(raw)
+    out = _bridges(raw)
     # Reads back the LEGACY spelling on purpose. Every other case here asserts
     # the canonical `data.coils.processing_mode`, because that is where the sync
     # writes; this one asserts the input is passed through UNTOUCHED, so it must
@@ -160,13 +187,13 @@ def test_sync_gcc_raises_not_implemented():
 
 
 def test_sync_noop_without_new_block():
-    raw = {"data": {"coil_processing_mode": "svd"}}
+    raw = {"data": {"coils": {"processing_mode": "svd"}}}
     out = _sync_coil_processing_to_legacy(dict(raw))
     assert out == raw
 
 
 def test_sync_noop_without_physics_block():
-    raw = {"data": {"batch_size": 4}}
+    raw = {"data": {"loader": {"batch_size": 4}}}
     out = _sync_coil_processing_to_legacy(dict(raw))
     assert out == raw
 
@@ -284,3 +311,63 @@ class TestTheDeriveReaderFollowsTheDrain:
             "compression"
         ]
         assert comp["num_virtual_coils"] == 4
+
+
+# ---------------------------------------------------------------------------
+# Declared coil mode vs the block: refused at load time, on the bridged document.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "mode,method",
+    [("svd", "none"), ("none", "svd"), ("rss", "svd"), ("svd", "gcc")],
+)
+def test_refuses_mode_and_compression_block_that_disagree(mode, method):
+    raw = {
+        "data": {"coils": {"processing_mode": mode}},
+        "physics": {"coil_processing": {"compression": {"method": method}}},
+    }
+    with pytest.raises(ValueError, match=r"disagrees with physics\.coil_processing"):
+        _bridges(raw)
+
+
+def test_refuses_legacy_spelling_of_the_declared_mode():
+    raw = {
+        "data": {"coil_processing_mode": "svd"},
+        "physics": {"coil_processing": {"compression": {"method": "none"}}},
+    }
+    with pytest.raises(ValueError, match="disagrees"):
+        _bridges(raw)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        {"data": {"coils": {"processing_mode": "svd"}}},
+        {"data": {"coils": {"processing_mode": "svd"}},
+         "physics": {"coil_processing": {"compression": {"method": "svd"}}}},
+        {"data": {"coils": {"processing_mode": "rss"}},
+         "physics": {"coil_processing": {"combine": {"method": "rss"}}}},
+        {"data": {"coils": {"processing_mode": "none"}},
+         "physics": {"coil_processing": {"compression": {"method": "none"}}}},
+        {"physics": {"coil_processing": {"compression": {"method": "svd"}}}},
+    ],
+)
+def test_agreeing_or_undeclared_shapes_pass(raw):
+    _bridges(raw)
+
+
+def test_loading_a_disagreeing_arm_raises(tmp_path):
+    import yaml
+
+    from spectramr.config.settings import TrainingSettings
+
+    arm = "experiments/inprogress/novel_2026/breakthrough_galois_qsm.yaml"
+    with open(arm, encoding="utf-8") as fh:
+        raw = yaml.safe_load(fh)
+    # The shape the 25 stale arms declared: svd mode, rss block.
+    raw["physics"] = {"coil_processing": {"compression": {"method": "none"}, "combine": {"method": "rss"}}}
+    planted = tmp_path / "planted.yaml"
+    planted.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"disagrees with physics\.coil_processing"):
+        TrainingSettings.from_yaml(str(planted))

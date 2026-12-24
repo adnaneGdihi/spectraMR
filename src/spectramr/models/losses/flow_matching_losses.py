@@ -81,7 +81,6 @@ def _flow_matching_loss(
 
 @register_loss(
     name="conditional_flow_matching",
-    aliases=["cfm", "CFMLoss", "flow_matching"],
     domain="image",
 )
 class ConditionalFlowMatchingLoss(nn.Module):
@@ -121,7 +120,6 @@ class ConditionalFlowMatchingLoss(nn.Module):
 
 @register_loss(
     name="rectified_flow",
-    aliases=["RectifiedFlowLoss", "reflow"],
     domain="image",
 )
 class RectifiedFlowLoss(nn.Module):
@@ -178,7 +176,6 @@ def _hungarian_pair(x0: torch.Tensor, x1: torch.Tensor) -> torch.Tensor:
 
 @register_loss(
     name="ot_conditional_flow_matching",
-    aliases=["ot_cfm", "OTCFMLoss", "ot_flow_matching"],
     domain="image",
 )
 class OTConditionalFlowMatchingLoss(nn.Module):

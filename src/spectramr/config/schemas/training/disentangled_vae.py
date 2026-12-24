@@ -22,6 +22,7 @@ from pydantic import Field
 from spectramr.config.schemas.strictness import StrictSchema
 
 PhysicsSource = Literal["fixed_t1w_64mt_3t", "paired_field_stamps", "single_field"]
+InferenceFamily = Literal["vae", "disentangled"]
 
 
 class DisentangledVAEConfig(StrictSchema):
@@ -34,6 +35,29 @@ class DisentangledVAEConfig(StrictSchema):
             "the loader's per-row field stamps, or none (single-field self-reconstruction)."
         ),
     )
+    w_translation: float = Field(
+        default=10.0, ge=0.0, description="Weight of the cross-domain translation term."
+    )
+    w_anatomy: float = Field(
+        default=5.0, ge=0.0, description="Weight of the latent anatomy-consistency term."
+    )
+    w_perceptual: float = Field(
+        default=0.1, ge=0.0, description="Weight of the perceptual term inside the translation loss."
+    )
+    anatomy_reduction: Literal["mean", "sum"] = Field(
+        default="mean",
+        description=(
+            "Reduction of the latent anatomy MSE. `none` is not accepted: the term is "
+            "weighted and summed as a scalar."
+        ),
+    )
+    inference_family: InferenceFamily | None = Field(
+        default=None,
+        description=(
+            "The inference strategy that serves the checkpoint. Absent: `disentangled` for a "
+            "model_type naming a disentangled generator, `vae` otherwise."
+        ),
+    )
 
 
-__all__ = ["DisentangledVAEConfig", "PhysicsSource"]
+__all__ = ["DisentangledVAEConfig", "InferenceFamily", "PhysicsSource"]

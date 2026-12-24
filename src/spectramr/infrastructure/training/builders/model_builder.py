@@ -13,6 +13,8 @@ import torch.nn as nn
 import torch.utils.checkpoint  # [FIX] Added for gradient checkpointing
 
 from spectramr.config.settings import TrainingSettings
+from spectramr.core.seed_streams import SeedStream
+from spectramr.core.seeding import require_plan
 from spectramr.infrastructure.builders.generator_kwargs import (
     apply_gradient_checkpointing,
     resolve_generator_kwargs,
@@ -23,15 +25,23 @@ from spectramr.infrastructure.builders.leaf.model_builders import (
     EncoderBuilder,
     GeneratorBuilder,
 )
+from spectramr.infrastructure.builders.model_kwarg_relocations import (
+    refuse_misplaced_model_kwargs,
+    warn_swallowed_model_kwargs,
+)
+from spectramr.infrastructure.builders.network_settings import check_network_settings
+from spectramr.infrastructure.builders.warm_start import WarmStart, resolve_warm_start
 from spectramr.infrastructure.checkpointing.restore import read_part, weights
 from spectramr.infrastructure.optimization.ema import ModelEma  # [FIX] Added for EMA
+from spectramr.models.initialization.initializer import initialize_weights
+from spectramr.models.initialization.report import InitializationReport
+from spectramr.models.registry import get_model_class
+from spectramr.models.registry_capability_queries import resolve_model_spatial_dims
 
 from .base import Builder
 
-#: model_kwargs keys this builder reads itself (warm-start), not the model's constructor.
-BUILDER_READ_MODEL_KWARGS: frozenset[str] = frozenset(
-    {"vae_checkpoint_path", "freeze_vae", "backbone_checkpoint"}
-)
+#: model_kwargs keys this builder reads itself: none (it reads model.warm_start).
+BUILDER_READ_MODEL_KWARGS: frozenset[str] = frozenset()
 
 logger = logging.getLogger(__name__)
 
@@ -83,11 +93,17 @@ class ModelBuilder(Builder):
         self._checkpoint_layout = dict(checkpoint_layout or {})
         self._models: dict[str, nn.Module] = {}
         self._ema: ModelEma | None = None
+        self._initialization: InitializationReport | None = None
 
     @property
     def ema(self) -> ModelEma | None:
         """Access the built EMA model if configured."""
         return self._ema
+
+    @property
+    def initialization(self) -> InitializationReport | None:
+        """What ``model.initialization`` did to the generator, once it is built."""
+        return self._initialization
 
     def build_generator(self) -> "ModelBuilder":
         """Build generator/main reconstruction model.
@@ -109,8 +125,18 @@ class ModelBuilder(Builder):
             ValueError: If model creation fails
         """
         try:
+            from spectramr.models.init_registry import populate_model_registry
+
+            # Config loading validates names only, so the registry reads below need the walk.
+            populate_model_registry()
+            # Raises on a YAML rank that contradicts the registry, before any module is built.
+            resolve_model_spatial_dims(self._config.model)
+            judged = refuse_misplaced_model_kwargs(self._config)
+            warn_swallowed_model_kwargs(self._config.model.model_type, judged)
+            # The class the audit probe resolves, so steps keyed on it (3b') run here too.
+            model_cls = get_model_class(self._config.model.model_type)
             gen_kwargs = {
-                **resolve_generator_kwargs(self._config, device=self._device),
+                **resolve_generator_kwargs(self._config, model_cls=model_cls, device=self._device),
                 **self._checkpoint_layout,
             }
 
@@ -124,6 +150,12 @@ class ModelBuilder(Builder):
                 generator_builder.with_parameter(k, v)
 
             generator = generator_builder.validate().build()
+            # Before warm start, EMA and resume, so every restore overwrites the scheme.
+            self._initialization = initialize_weights(
+                generator,
+                self._config.model.initialization,
+                seed=require_plan().stream(SeedStream.MODEL_INIT),
+            )
 
             # Before gradient checkpointing wraps any module, so the state-dict names
             # still match the checkpoint's, and before train(), which also puts a
@@ -151,38 +183,45 @@ class ModelBuilder(Builder):
         builders never warm-start: they load their own checkpoint next.
         """
         model_cfg = getattr(self._config, "model", None)
-        vae, freeze = self._stage1_vae()
+        warm = self._warm_start_spec()
+        vae, freeze = warm.vae_checkpoint_path, warm.freeze_vae
         if vae:
-            loader = _autoencoder_loader(generator)
+            loader = _autoencoder_loader(generator, warm)
             try:
                 state = read_part(vae, "generator")
             except FileNotFoundError as exc:
                 # A missing stage-1 VAE would leave stage 2 training in a random latent space.
                 raise FileNotFoundError(
-                    f"vae_checkpoint_path={vae} does not exist. Stage 2 LDM requires a "
+                    f"{warm.path_of('vae_checkpoint_path')}={vae} does not exist. "
+                    "Stage 2 LDM requires a "
                     "frozen Stage-1 VAE checkpoint. Training writes "
                     "'checkpoints/best.<format>'; convert a pre-1.0 run first with "
                     "scripts/migrations/convert_checkpoints_v1.py."
                 ) from exc
             loader(state, freeze=freeze, source=str(vae))
-        backbone = (getattr(model_cfg, "model_kwargs", None) or {}).get("backbone_checkpoint")
+        backbone = warm.backbone_checkpoint
         if backbone:
             # A stage-2 model built on a pretrained stage-1 network (frozen_backbone_with_head).
             loader = getattr(generator, "load_backbone_state", None)
             if loader is None:
                 raise ValueError(
-                    f"model_kwargs.backbone_checkpoint is set but {type(generator).__name__} "
-                    "has no load_backbone_state; nothing would load it"
+                    f"{warm.path_of('backbone_checkpoint')} is set but "
+                    f"{type(generator).__name__} has no load_backbone_state; nothing would load it"
                 )
             loader(read_part(backbone, "generator"), source=str(backbone))
+        if warm.mean_checkpoint and not hasattr(generator, "mean_net"):
+            raise ValueError(
+                f"{warm.path_of('mean_checkpoint')} is set but {type(generator).__name__} has no "
+                "mean_net; nothing would load it"
+            )
         ckpt_path = getattr(model_cfg, "checkpoint_path", None)
         if ckpt_path:
-            weights(ckpt_path, "generator", generator, policy="overlap")
+            report = weights(ckpt_path, "generator", generator, policy="overlap")
+            check_network_settings(report, model_cfg)
 
-    def _stage1_vae(self) -> tuple[str | None, bool]:
-        """The builder's one reader of ``vae_checkpoint_path`` and ``freeze_vae`` (default on)."""
-        model_kwargs = getattr(getattr(self._config, "model", None), "model_kwargs", None) or {}
-        return model_kwargs.get("vae_checkpoint_path"), bool(model_kwargs.get("freeze_vae", True))
+    def _warm_start_spec(self) -> WarmStart:
+        """The builder's one reader of the warm start: ``model.warm_start``."""
+        return resolve_warm_start(getattr(self._config, "model", None))
 
     def _freeze_stage1_vae(self, generator: nn.Module) -> None:
         """Freeze the stage-1 VAE of a build that loads its own checkpoint next.
@@ -191,9 +230,10 @@ class ModelBuilder(Builder):
         freeze is the warm-start's and no file is read; the checkpoint supplies the
         weights afterwards. The constructor froze it on every build before #2880.
         """
-        vae, freeze = self._stage1_vae()
-        if vae and freeze:
-            _autoencoder_loader(generator)(
+        warm = self._warm_start_spec()
+        vae = warm.vae_checkpoint_path
+        if vae and warm.freeze_vae:
+            _autoencoder_loader(generator, warm)(
                 generator.state_dict(), freeze=True, source=f"{vae} (frozen before loading)"
             )
 
@@ -411,6 +451,8 @@ class ModelBuilder(Builder):
         Raises:
             ValueError: The EMA declaration cannot be honoured (e.g. adaptive
                 with a zero-length ramp). Never silently disables EMA.
+            RuntimeError: EMA is declared but no generator exists yet, or building
+                the shadow failed for any other reason (the cause is chained).
         """
         if (
             not hasattr(self._config, "ema")
@@ -421,8 +463,10 @@ class ModelBuilder(Builder):
             return self
 
         if "generator" not in self._models:
-            logger.warning("Tried to build EMA before generator. Skipping.")
-            return self
+            raise RuntimeError(
+                "config.ema.enabled is set but build_ema ran before build_generator; "
+                "there is no generator to shadow."
+            )
 
         try:
             generator = self._models["generator"]
@@ -473,14 +517,13 @@ class ModelBuilder(Builder):
                     f"Initialized ModelEma for generator with decay={decay}, warmup={warmup}"
                 )
         except ValueError:
-            # An unhonourable EMA declaration must be loud. Falling through to
-            # ``self._ema = None`` here would disable EMA for the whole run
-            # behind a WARNING while validation silently graded live weights
-            # (non-negotiable 3).
             raise
-        except Exception as e:
-            logger.warning(f"Failed to build EMA model: {e}")
-            self._ema = None
+        except Exception as exc:
+            # A declared EMA that cannot be built must stop the run: ``None`` here would
+            # grade live weights as EMA for the whole run (non-negotiable 3).
+            raise RuntimeError(
+                f"config.ema.enabled is set but the EMA shadow could not be built: {exc}"
+            ) from exc
 
         return self
 
@@ -529,11 +572,11 @@ class ModelBuilder(Builder):
         return dict(self._models)  # Return copy for immutability
 
 
-def _autoencoder_loader(generator: nn.Module) -> Any:
+def _autoencoder_loader(generator: nn.Module, warm: WarmStart | None = None) -> Any:
     loader = getattr(generator, "load_autoencoder_state", None)
     if loader is None:
         raise ValueError(
-            f"model.model_kwargs.vae_checkpoint_path is set but "
+            f"{(warm or WarmStart()).path_of('vae_checkpoint_path')} is set but "
             f"{type(generator).__name__} loads no stage-1 autoencoder."
         )
     return loader

@@ -30,8 +30,8 @@ def get_discriminator(in_channels=1, **kwargs):
     """Gets the PatchGAN discriminator.
     For a fair comparison, we can use the same discriminator across models.
 
-    ``**kwargs`` reaches ``PatchGANDiscriminator``: ``ndf``, ``n_layers`` and
-    ``spectral_norm`` are real knobs there, and dropping them made every one
+    ``**kwargs`` reaches ``PatchGANDiscriminator``: ``ndf``, ``num_layers`` and
+    ``use_spectral_norm`` are real knobs there, and dropping them made every one
     unreachable through this getter (non-negotiable 8). An unknown key now raises
     from the constructor rather than being discarded (non-negotiable 3).
     """
@@ -51,15 +51,6 @@ class KANGenerator(nn.Module):
         opt: dict | None = None,
         **kwargs,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            bilinear (bool): Description.
-            norm_layer (type[nn.Module]): Description.
-            opt (dict | None): Description.
-        """
         super().__init__()
         self.model = get_generator(
             in_channels=in_channels,
@@ -71,13 +62,6 @@ class KANGenerator(nn.Module):
         )
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-        """
         return self.model(x)
 
 
@@ -88,21 +72,17 @@ class KANGenerator(nn.Module):
 class KANDiscriminator(nn.Module):
     """KAN-based discriminator wrapper class."""
 
-    def __init__(self, in_channels=1, **kwargs):
-        """__init__.
-
+    def __init__(self, in_channels=1, ndf=64, num_layers=3, use_spectral_norm=True):
+        """
         Args:
-            in_channels (Any): Description.
+            ndf (Any): PatchGAN base width.
+            num_layers (Any): PatchGAN depth.
+            use_spectral_norm (Any): PatchGAN spectral normalisation.
         """
         super().__init__()
-        self.model = get_discriminator(in_channels, **kwargs)
+        self.model = get_discriminator(
+            in_channels, ndf=ndf, num_layers=num_layers, use_spectral_norm=use_spectral_norm
+        )
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-        """
         return self.model(x)

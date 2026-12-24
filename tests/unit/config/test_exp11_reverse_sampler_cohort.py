@@ -97,10 +97,33 @@ def _expected_envelope(cfg: dict) -> str:
     return "per_sample_radial" if geometry in _RADIAL_ENVELOPE_GEOMETRIES else "per_sample"
 
 
-def _uniformity_key(cfg: dict) -> tuple[object, object, object]:
+#: Arms that keep their baseline's envelope on purpose: (sub-cohort, metadata.name) ->
+#: (the envelope kept, why). Only the envelope is exempt; mode and clip ratio still compare.
+_KEPT_BASELINE_ENVELOPE = {
+    ("relaunch_c0", name): (
+        "per_sample",
+        "one-factor mask arm: keeps C0's envelope so it is not a second factor "
+        "(tests/audit/test_kspace_relaunch_c0_cohort_diff.py)",
+    )
+    for name in (
+        "experiment_11_c0_mask_random",
+        "experiment_11_c0_mask_random_seed43",
+        "experiment_11_c0_mask_random_seed44",
+    )
+}
+
+
+def _arm_name(cfg: dict) -> object:
+    return (cfg.get("metadata") or {}).get("name")
+
+
+def _uniformity_key(group: str, cfg: dict) -> tuple[object, object, object]:
     """The reverse knobs, with an envelope that follows the arm's own mask read as one value."""
     mode, ratio, envelope = _reverse_knobs(cfg)
-    if envelope is not None and envelope == _expected_envelope(cfg):
+    kept = _KEPT_BASELINE_ENVELOPE.get((group, _arm_name(cfg)))
+    if envelope is not None and (
+        envelope == _expected_envelope(cfg) or (kept is not None and envelope == kept[0])
+    ):
         envelope = "geometry-matched"
     return mode, ratio, envelope
 
@@ -147,7 +170,7 @@ def _mixed_groups(entries: list[tuple[str, dict]]) -> dict[str, set]:
     groups: dict[str, set] = collections.defaultdict(set)
     for group, cfg in entries:
         if _declared_reverse_variable(cfg) is None:
-            groups[group].add(_uniformity_key(cfg))
+            groups[group].add(_uniformity_key(group, cfg))
     return {g: settings for g, settings in groups.items() if len(settings) > 1}
 
 
@@ -314,3 +337,35 @@ def test_a_group_mixing_masks_is_uniform_when_each_arm_matches_its_mask() -> Non
     assert _mixed_groups([(".", rows), (".", points)]) == {}
     mismatched = _on_mask(_arm("replace_freeze_dc", envelope="per_sample"), "random")
     assert _mixed_groups([(".", rows), (".", points), (".", mismatched)]) != {}
+
+
+def test_every_kept_envelope_exception_is_live() -> None:
+    """A stale exception (arm gone, or now geometry-matched) must be dropped, not left to rot."""
+    skip_if_public_export("experiments/ does not ship; the exp11 cohort is empty here")
+    present = {(_sub_cohort(p), _arm_name(_load(p))): _load(p) for p in _YAMLS}
+    for key, (kept, _reason) in _KEPT_BASELINE_ENVELOPE.items():
+        assert key in present, f"{key} is excepted but is not a cold-sampler arm of the cohort"
+        cfg = present[key]
+        assert _reverse_knobs(cfg)[2] == kept, f"{key} no longer keeps {kept!r}"
+        assert _expected_envelope(cfg) != kept, f"{key} is geometry-matched; drop the exception"
+
+
+def _named(cfg: dict, name: str) -> dict:
+    return {**cfg, "metadata": {**cfg["metadata"], "name": name}}
+
+
+def test_planted_kept_envelope_exception_exempts_only_the_envelope() -> None:
+    """PLANTED: an excepted arm that also changes mode, ratio or envelope still splits the group."""
+    group, name = next(iter(_KEPT_BASELINE_ENVELOPE))
+    base = _on_mask(_arm("single_call_dc", envelope="per_sample"), "density_nested")
+    excepted = _named(_on_mask(_arm("single_call_dc", envelope="per_sample"), "random"), name)
+    assert _mixed_groups([(group, base), (group, excepted)]) == {}
+    for planted in (
+        _named(_on_mask(_arm("single_call_dc", 4.0, envelope="per_sample"), "random"), name),
+        _named(_on_mask(_arm("replace_freeze_dc", envelope="per_sample"), "random"), name),
+        _named(_on_mask(_arm("single_call_dc", envelope="off"), "random"), name),
+    ):
+        assert _mixed_groups([(group, base), (group, planted)]) != {}
+    unlisted = _named(excepted, "experiment_11_c0_mask_random_seed99")
+    assert _mixed_groups([(group, base), (group, unlisted)]) != {}
+    assert _mixed_groups([("elsewhere", base), ("elsewhere", excepted)]) != {}

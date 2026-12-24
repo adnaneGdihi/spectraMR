@@ -58,8 +58,8 @@ def amp_helper():
 
 @pytest.fixture
 def amp_policy():
-    """Mock AMP policy."""
-    return MagicMock()
+    """Mock AMP policy; the accumulation flag must be a real bool (non-bool raises)."""
+    return MagicMock(owns_gradient_accumulation=False)
 
 
 @pytest.fixture
@@ -200,7 +200,7 @@ class TestGradientAccumulation:
             "name": "gen",
         }
 
-        # global_step=2 → (2+1)%4 = 3 ≠ 0 → no step
+        # global_step=2 → 2%4 ≠ 0 → no step
         trainer.execute_step([config], epoch=0, global_step=2)
         kw = amp_policy.backward_and_step.call_args.kwargs
         assert kw["perform_step"] is False
@@ -222,10 +222,33 @@ class TestGradientAccumulation:
             "name": "gen",
         }
 
-        # global_step=3 → (3+1)%4 = 0 → step!
-        trainer.execute_step([config], epoch=0, global_step=3)
+        # global_step=4 → 4%4 == 0 → step!
+        trainer.execute_step([config], epoch=0, global_step=4)
         kw = amp_policy.backward_and_step.call_args.kwargs
         assert kw["perform_step"] is True
+
+    @pytest.mark.parametrize("gas", [1, 2, 4])
+    def test_one_based_loop_zeroes_at_window_start_and_steps_after_gas_micro_batches(
+        self, amp_helper, amp_policy, gas
+    ):
+        trainer = StepExecutor(
+            amp_helper=amp_helper, amp_policy=amp_policy, gradient_accumulation_steps=gas
+        )
+        model = torch.nn.Linear(4, 4)
+        opt = MagicMock()
+        stepped, zeroed = [], []
+        opt.zero_grad.side_effect = lambda **_: zeroed.append(it)
+        amp_policy.backward_and_step.side_effect = lambda *a, **kw: (
+            stepped.append(it) if kw["perform_step"] else None
+        )
+        for it in range(1, 13):
+            trainer.execute_step(
+                [{"optimizer": opt, "closure": lambda: _connected_loss(1.0), "model": model, "name": "g"}],
+                epoch=0,
+                global_step=it,
+            )
+        assert stepped == list(range(gas, 13, gas))
+        assert zeroed == list(range(1, 13, gas))
 
     def test_loss_scaled_by_accumulation(self, amp_helper, amp_policy):
         trainer = StepExecutor(
@@ -493,7 +516,7 @@ class TestDDPNoSyncUnderAccumulation:
             amp_policy=amp_policy,
             gradient_accumulation_steps=accumulation,
         )
-        for step in range(steps):
+        for step in range(1, steps + 1):
             trainer.execute_step(
                 [
                     {
@@ -512,7 +535,7 @@ class TestDDPNoSyncUnderAccumulation:
 
     def test_suppressed_on_every_micro_batch_but_the_boundary(self, amp_helper, amp_policy):
         model = self._run(amp_helper, amp_policy, steps=4, accumulation=4)
-        # steps 0,1,2 accumulate; step 3 is the boundary and must sync. Entered twice
+        # steps 1,2,3 accumulate; step 4 is the boundary and must sync. Entered twice
         # per accumulating micro-batch: around the forward (DDP) and around backward (FSDP).
         assert model.entered == 6
 
@@ -654,7 +677,7 @@ class TestActivationOffload:
         model = torch.nn.Sequential(torch.nn.Linear(4, 8), torch.nn.Tanh(), torch.nn.Linear(8, 1))
         x = torch.randn(3, 4)
         amp_helper = MagicMock(enabled=False)
-        amp_policy = MagicMock()
+        amp_policy = MagicMock(owns_gradient_accumulation=False)
         amp_policy.backward_and_step.side_effect = lambda loss, **_: loss.backward()
         if record is not None:
             real = torch.autograd.graph.save_on_cpu
@@ -706,7 +729,7 @@ class TestActivationOffload:
             head = torch.nn.Linear(8, 1)
             model = torch.nn.ModuleList([block, head])
             x = torch.randn(3, 4)
-            amp_policy = MagicMock()
+            amp_policy = MagicMock(owns_gradient_accumulation=False)
             amp_policy.backward_and_step.side_effect = lambda loss, **_: loss.backward()
             ex = StepExecutor(
                 amp_helper=MagicMock(enabled=False),
@@ -728,3 +751,61 @@ class TestActivationOffload:
     def test_unknown_value_raises(self, amp_helper, amp_policy):
         with pytest.raises(ValueError, match="activation_offload='gpu'"):
             StepExecutor(amp_helper=amp_helper, amp_policy=amp_policy, activation_offload="gpu")
+
+
+# ---------------------------------------------------------------------------
+# Several step configs for one optimizer (losses.gan.disc_updates >= 2)
+# ---------------------------------------------------------------------------
+
+
+class TestRepeatedOptimizer:
+    """[D, D, G] under a GradScaler raised ``unscale_() is being called after step()``."""
+
+    def _run(self, n_critic: int, accumulation: int = 1) -> int:
+        from spectramr.infrastructure.training.optimizers.amp_policy import AMPPolicy
+
+        scaler = torch.amp.GradScaler("cpu")
+        updates: list[int] = []
+        real_update = scaler.update
+        scaler.update = lambda *a, **k: (updates.append(1), real_update(*a, **k))[1]
+        helper = MagicMock(scaler=scaler)
+        helper.get_autocast_context.return_value = contextlib.nullcontext()
+        executor = StepExecutor(
+            amp_helper=helper,
+            amp_policy=AMPPolicy(),
+            gradient_accumulation_steps=accumulation,
+            enable_memory_monitoring=False,
+        )
+        critic, gen = torch.nn.Linear(4, 1), torch.nn.Linear(4, 4)
+        opt_d = torch.optim.SGD(critic.parameters(), lr=0.1)
+        opt_g = torch.optim.SGD(gen.parameters(), lr=0.1)
+        x = torch.randn(3, 4)
+        configs = [
+            {"optimizer": opt_d, "closure": lambda: critic(x).mean(), "model": critic}
+            for _ in range(n_critic)
+        ]
+        configs.append(
+            {"optimizer": opt_g, "closure": lambda: gen(x).pow(2).mean(), "model": gen}
+        )
+        executor.execute_step(configs, epoch=0, global_step=0)
+        return len(updates)
+
+    def test_one_critic_update_keeps_a_single_deferred_scaler_update(self) -> None:
+        assert self._run(n_critic=1) == 1
+
+    def test_two_critic_updates_step_under_a_grad_scaler(self) -> None:
+        assert self._run(n_critic=2) == 2
+
+    def test_a_repeated_optimizer_with_accumulation_is_refused(self) -> None:
+        with pytest.raises(ValueError, match="gradient_accumulation_steps"):
+            self._run(n_critic=2, accumulation=2)
+
+
+@pytest.mark.parametrize(("gas", "step", "boundary"), [(1, 1, True), (2, 1, False), (2, 2, True)])
+def test_is_step_boundary_is_the_accumulation_boundary(gas, step, boundary):
+    from unittest.mock import MagicMock
+
+    executor = StepExecutor(
+        MagicMock(), MagicMock(owns_gradient_accumulation=False), gradient_accumulation_steps=gas
+    )
+    assert executor.is_step_boundary(step) is boundary

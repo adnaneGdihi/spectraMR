@@ -32,17 +32,6 @@ class FourierKANEncoder(nn.Module):
         use_complex_conv: bool = False,
         use_gabor: bool = False,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            latent_dim (int): Description.
-            num_bases (int): Description.
-            max_frequency (float): Description.
-            basis_trainable (bool): Description.
-            use_complex_conv (bool): Description.
-            use_gabor (bool): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.latent_dim = latent_dim
@@ -102,25 +91,6 @@ class FourierKANEncoder(nn.Module):
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         # Encoder
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            tuple[torch.Tensor, torch.Tensor]: Description.
-
-        forward method for FourierKANEncoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = self.pool(self.enc1(x))
         x = self.pool(self.enc2(x))
         x = self.pool(self.enc3(x))
@@ -138,14 +108,6 @@ class FourierKANEncoder(nn.Module):
         return mu, logvar
 
     def reparameterize(self, mu: torch.Tensor, logvar: torch.Tensor) -> torch.Tensor:
-        """reparameterize.
-
-        Args:
-            mu (torch.Tensor): Description.
-            logvar (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         std = torch.exp(0.5 * logvar)
         eps = torch.randn_like(std)
         return mu + eps * std

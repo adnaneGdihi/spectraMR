@@ -60,13 +60,6 @@ class QuaternionLinear(nn.Module):
         out_features: int,
         bias: bool = True,
     ) -> None:
-        """__init__.
-
-        Args:
-            in_features (int): Description.
-            out_features (int): Description.
-            bias (bool): Description.
-        """
         super().__init__()
         self.in_features = in_features
         self.out_features = out_features
@@ -126,23 +119,7 @@ class QuaternionLinear(nn.Module):
             x_r, x_i, x_j, x_k: Input quaternion components (batch, in_features)
 
         Returns:
-            Output quaternion components (batch, out_features)
-
-        forward method for QuaternionLinear.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x_r (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            x_i (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            x_j (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            x_k (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Output quaternion components (batch, out_features)"""
         # Compute each component of the Hamilton product
         y_r = (
             F.linear(x_r, self.W_r)
@@ -195,23 +172,7 @@ class QuaternionReLU(nn.Module):
         j: torch.Tensor,
         k: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Apply quaternion ReLU.
-
-        forward method for QuaternionReLU.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            r (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            i (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            j (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            k (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Apply quaternion ReLU."""
         # Compute magnitude
         mag = torch.sqrt(r**2 + i**2 + j**2 + k**2 + 1e-8)
 
@@ -243,13 +204,6 @@ class QuaternionINR(nn.Module):
         out_channels: int = 2,
         num_coils: int = 1,
     ) -> None:
-        """__init__.
-
-        Args:
-            hidden_dims (tuple[int, ...]): Description.
-            out_channels (int): Description.
-            num_coils (int): Description.
-        """
         super().__init__()
         self.out_channels = out_channels
         self.num_coils = num_coils
@@ -275,20 +229,7 @@ class QuaternionINR(nn.Module):
             coords: 3D coordinates (batch, 3) in [-1, 1]
 
         Returns:
-            Signal values (batch, out_channels * num_coils)
-
-        forward method for QuaternionINR.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            coords (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Signal values (batch, out_channels * num_coils)"""
         batch = coords.shape[0]
 
         # Convert to pure quaternion: (0, x, y, z)

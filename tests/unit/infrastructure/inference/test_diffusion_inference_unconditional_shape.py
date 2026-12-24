@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import torch
 
+from spectramr.data.normalization.kspace_spec import KSpaceNormalizationSpec
 from spectramr.infrastructure.inference.diffusion_inference_strategy import (
     DiffusionInferenceStrategy,
 )
@@ -24,6 +25,7 @@ def _bare_strategy(diffusion_config: dict) -> DiffusionInferenceStrategy:
     strat = DiffusionInferenceStrategy.__new__(DiffusionInferenceStrategy)
     strat.diffusion_config = diffusion_config
     strat.device = torch.device("cpu")
+    strat._kspace_norm = KSpaceNormalizationSpec()  # an arm without k-space normalization
     return strat
 
 

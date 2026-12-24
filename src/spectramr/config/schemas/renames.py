@@ -136,6 +136,9 @@ class RenameRecord:
     #: exception — there the block cannot pre-exist in any file, so refusing
     #: would refuse every file. Opt in per record, never globally.
     create_destination_block: bool = False
+    #: False for a record outside ``RENAMES`` (a study file key), which the migration script
+    #: never sees; the message then tells the user to edit by hand.
+    migratable: bool = True
     #: Dotted path of the schema class whose validator serves this record.
     #:
     #: ``None`` means "the top-level block of ``legacy``" — what every record
@@ -201,6 +204,8 @@ class RenameRecord:
                 " NOTE: the sense is inverted — the replacement means the "
                 "opposite, so negate the value as well as the key."
             )
+        if not self.migratable:
+            return head + "\nEdit the key by hand: the migration script does not rewrite this file kind."
         return head + "\nFix automatically:  python scripts/ci/migrate_config_keys.py <file>"
 
 
@@ -306,16 +311,65 @@ def _index(records: list[RenameRecord]) -> dict[str, RenameRecord]:
 #: construction; what still needs checking before a promotion is any caller that
 #: hard-codes a legacy spelling WITHOUT going through them.
 #:
-#: Test YAML fixtures are NOT that population, contrary to the obvious guess:
-#: all 65 tracked YAMLs under `tests/` declare `6.0` (42) or `5.0` (23), so none
-#: of them reaches the loader and none can break a promotion. That is also why
-#: `migrate_config_keys.py` reports "no retired keys found" over `tests/` unless
-#: you pass `--all-versions` -- it skips every one of them.
+#: Test YAML fixtures ARE part of the corpus: 41 under `tests/` load at `1.0`
+#: (the audit corpus, `minimal_settings`, the operator-id smoke), so run the gate
+#: over `tests src/spectramr/config/presets scripts` as well as its default roots.
 #:
 #: So: measure the Python population before adding a name here. The countdown
 #: alone will tell you a record is free when it is not.
 _DRAINED: frozenset[str] = frozenset(
     {
+        "data.batch_size",
+        "data.bidirectional_mode",
+        "data.coil_processing_mode",
+        "data.data_root",
+        "data.index_path",
+        "data.max_prefetch",
+        "data.normalization_type",
+        "data.num_virtual_coils",
+        "data.num_workers",
+        "data.patch_size",
+        "data.persistent_workers",
+        "data.pin_memory",
+        "data.prefetch_factor",
+        "data.queue_length",
+        "data.samples_per_volume",
+        "data.split_strategy",
+        "data.target_channels",
+        "data.transforms",
+        "data.validation_index_path",
+        "data.validation_split",
+        "logging.enable_tensorboard",
+        "logging.experiment_name",
+        "logging.level",
+        "logging.log_difference_images",
+        "logging.log_dir",
+        "logging.log_input_images",
+        "logging.log_interval",
+        "logging.log_validation_images",
+        "logging.max_images_per_batch",
+        "logging.save_interval",
+        "logging.save_validation_images",
+        "logging.silent",
+        "logging.tracking_service",
+        "logging.validation_image_interval",
+        "losses.output_domain",
+        "optimization.betas",
+        "optimization.discriminator_learning_rate",
+        "optimization.gradient_clip_value",
+        "optimization.learning_rate",
+        "optimization.optimizer_type",
+        "optimization.use_amp",
+        "optimization.use_gradient_checkpointing",
+        "optimization.weight_decay",
+        "validation.compute_image_metrics",
+        "validation.domain",
+        "validation.enable_visualization",
+        "validation.eval_interval",
+        "validation.metrics",
+        "validation.output_transform",
+        "validation.primary_metric",
+        "validation.visualization_interval",
         "data.data_layout",
         "data.enable_graph_encoding",
         "data.expose_acquisition_params",
@@ -364,6 +418,9 @@ _DRAINED: frozenset[str] = frozenset(
         "data.preprocessing_dir",
         "data.rescale_images",
         "data.rescale_percentiles",
+        # 2026-11-18 @ 7066f8b09: 0 staged in both root sets.
+        "data.rescale_range",
+        "data.reserved_cores",
         "data.sessions",
         "data.slice_2d",
         # The rename PRESERVES the leaf (`data.svd_calibration_lines` ->
@@ -396,6 +453,7 @@ _DRAINED: frozenset[str] = frozenset(
         # would break those 35 arms at load.
         "optimization.gradient_checkpointing",
         "optimization.lookahead",
+        "optimization.momentum",
         "optimization.nesterov",
         "optimization.param_group_overrides",
         "validation.hallucination_test",
@@ -420,6 +478,52 @@ _DRAINED: frozenset[str] = frozenset(
         #     already unloadable on the version alone. Same as `data.output_domain`
         #     above: this adds a SECOND blocker for whenever that corpus is revived.
         "validation.val_batch_size",
+        # 2026-11-26: drained in experiments/ and tests/ (#4395-#4401); no Python config
+        # input spells the legacy key (AST scan of dict literals and schema kwargs).
+        "data.allow_unpaired",
+        "data.enable_slab_mode",
+        "data.normalize_images",
+        "data.train_sites",
+        "optimization.compile_dynamic",
+        "optimization.compile_fullgraph",
+        "optimization.enable_memory_monitoring",
+        "validation.eval_on_epoch",
+        "validation.frequency_steps",
+        "validation.num_validation_batches",
+        "validation.val_chunk_size",
+        # 2026-11-26 wave 2: 0 staged in both gate root sets, and no Python config input
+        # (dict literal, block dict, schema kwarg, subscript, dotted string) spells them.
+        "data.contrasts",
+        "data.data_range",
+        "data.holdout_site",
+        "data.kspace_percentile",
+        "data.log_scaling",
+        "data.log_scaling_center_fraction",
+        "data.normalization_kwargs",
+        "data.normalize_kspace",
+        "data.single_contrast",
+        "logging.enable_experiment_tracking",
+        "logging.log_to_console",
+        "logging.log_to_file",
+        "logging.notes",
+        "logging.run_name",
+        "logging.tags",
+        "optimization.compile_backend",
+        "optimization.compile_mode",
+        "optimization.compile_model",
+        "optimization.enable_gradient_clipping",
+        "optimization.generator_learning_rate",
+        "optimization.gradient_accumulation_steps",
+        "optimization.gradient_clip_method",
+        "optimization.memory_safety_margin",
+        "optimization.optimizer_kwargs",
+        "validation.frequency_epochs",
+        "validation.num_samples",
+        # wave 3: their last test inputs moved to canonical paths.
+        "data.paired_manifest_path",
+        "optimization.beta1",
+        "optimization.beta2",
+        "optimization.eps",
     }
 )
 
@@ -445,8 +549,34 @@ def _folds(pairs: list[tuple[str, str]], reason: str) -> list[RenameRecord]:
 
 
 #: Every retired config key. Keyed by dotted legacy path.
+def _into_training_block(block: str, leaves: list[str]) -> list[RenameRecord]:
+    """Flat ``training.<leaf>`` refused: the knob lives in the typed ``training.<block>``."""
+    return [
+        RenameRecord(
+            legacy=f"training.{leaf}",
+            canonical=f"training.{block}.{leaf}",
+            since="2026-11-26",
+            reason=(
+                f"The strategy's own knobs are the typed `training.{block}` block, validated at "
+                "load; flat they were untyped extras of the `extra='allow'` training block."
+            ),
+            mount="training",
+        )
+        for leaf in leaves
+    ]
+
+
 RENAMES: dict[str, RenameRecord] = _index(
     [
+        RenameRecord(
+            legacy="model.z_dim",
+            canonical="model.latent_dim",
+            since="2026-11-24",
+            reason=(
+                "The standard latent-width name. The field now defaults to None and pushes "
+                "nothing, where `z_dim` swept 256 into every constructor that named it."
+            ),
+        ),
         # Naming convention (tests/unit/config/test_naming_convention.py).
         RenameRecord(
             legacy="training.ulf_map.data_weight_ratio",
@@ -470,11 +600,18 @@ RENAMES: dict[str, RenameRecord] = _index(
             mount="training.privileged",
         ),
         RenameRecord(
-            legacy="training.dispersion_bloch_ae.n_pools",
-            canonical="training.dispersion_bloch_ae.num_pools",
-            since="2026-10-25",
-            reason="Counts are `num_<thing>`.",
-            mount="training.dispersion_bloch_ae",
+            legacy="training.certified_robustness.n_smooth_samples",
+            canonical="training.certified_robustness.num_smooth_samples",
+            since="2026-11-13",
+            reason="Counts are spelled `num_<thing>`.",
+            mount="training.certified_robustness",
+        ),
+        RenameRecord(
+            legacy="certification.pac_bayes.n_mc_samples",
+            canonical="certification.pac_bayes.num_mc_samples",
+            since="2026-11-13",
+            reason="Counts are spelled `num_<thing>`.",
+            mount="certification.pac_bayes",
         ),
         RenameRecord(
             legacy="training.bloch_equivariant_translation.use_bloch_checkpoint",
@@ -516,6 +653,7 @@ RENAMES: dict[str, RenameRecord] = _index(
         RenameRecord(
             legacy="training.scattering_besov.lambda_l1",
             canonical="losses.image_losses",
+            mount="training.scattering_besov",
             since="2026-09-03",
             reason=(
                 "The inline L1 weight of the scattering_besov strategy was read from its own "
@@ -529,6 +667,7 @@ RENAMES: dict[str, RenameRecord] = _index(
         RenameRecord(
             legacy="training.steerable_synthesis.lambda_l1",
             canonical="losses.image_losses",
+            mount="training.steerable_synthesis",
             since="2026-09-03",
             reason=(
                 "The inline L1 weight of the steerable_synthesis strategy was read from its own "
@@ -542,6 +681,7 @@ RENAMES: dict[str, RenameRecord] = _index(
         RenameRecord(
             legacy="training.brenier_synthesis.lambda_l1",
             canonical="losses.image_losses",
+            mount="training.brenier_synthesis",
             since="2026-09-03",
             reason=(
                 "The inline L1 weight of the brenier_synthesis strategy was read from its own "
@@ -555,6 +695,7 @@ RENAMES: dict[str, RenameRecord] = _index(
         RenameRecord(
             legacy="training.ulf_redegrad_tta.lambda_l1",
             canonical="losses.image_losses",
+            mount="training.ulf_redegrad_tta",
             since="2026-09-03",
             reason=(
                 "The inline L1 weight of the ulf_redegrad_tta strategy was read from its own "
@@ -568,6 +709,7 @@ RENAMES: dict[str, RenameRecord] = _index(
         RenameRecord(
             legacy="training.cartoon_texture_safe.lambda_l1",
             canonical="losses.image_losses",
+            mount="training.cartoon_texture_safe",
             since="2026-09-03",
             reason=(
                 "The inline L1 weight of the cartoon_texture_safe strategy was read from its own "
@@ -581,6 +723,7 @@ RENAMES: dict[str, RenameRecord] = _index(
         RenameRecord(
             legacy="training.monotone_field.lambda_l1",
             canonical="losses.image_losses",
+            mount="training.monotone_field",
             since="2026-09-03",
             reason=(
                 "The inline L1 weight of the monotone_field strategy was read from its own "
@@ -594,6 +737,7 @@ RENAMES: dict[str, RenameRecord] = _index(
         RenameRecord(
             legacy="training.field_conditioned_inr.lambda_l1",
             canonical="losses.image_losses",
+            mount="training.field_conditioned_inr",
             since="2026-09-03",
             reason=(
                 "The inline L1 weight of the field_conditioned_inr strategy was read from its own "
@@ -607,6 +751,7 @@ RENAMES: dict[str, RenameRecord] = _index(
         RenameRecord(
             legacy="training.field_fno.lambda_l1",
             canonical="losses.image_losses",
+            mount="training.field_fno",
             since="2026-09-03",
             reason=(
                 "The inline L1 weight of the field_fno strategy was read from its own "
@@ -620,6 +765,7 @@ RENAMES: dict[str, RenameRecord] = _index(
         RenameRecord(
             legacy="training.bloch_field.lambda_l1",
             canonical="losses.image_losses",
+            mount="training.bloch_field",
             since="2026-09-03",
             reason=(
                 "The inline L1 weight of the bloch_field strategy was read from its own "
@@ -633,6 +779,7 @@ RENAMES: dict[str, RenameRecord] = _index(
         RenameRecord(
             legacy="training.field_wiener.lambda_l1",
             canonical="losses.image_losses",
+            mount="training.field_wiener",
             since="2026-09-03",
             reason=(
                 "The inline L1 weight of the field_wiener strategy was read from its own "
@@ -646,6 +793,7 @@ RENAMES: dict[str, RenameRecord] = _index(
         RenameRecord(
             legacy="training.koopman_field.lambda_l1",
             canonical="losses.image_losses",
+            mount="training.koopman_field",
             since="2026-09-03",
             reason=(
                 "The inline L1 weight of the koopman_field strategy was read from its own "
@@ -659,6 +807,7 @@ RENAMES: dict[str, RenameRecord] = _index(
         RenameRecord(
             legacy="training.fisher_rao_geodesic.lambda_l1",
             canonical="losses.image_losses",
+            mount="training.fisher_rao_geodesic",
             since="2026-09-03",
             reason=(
                 "The inline L1 weight of the fisher_rao_geodesic strategy was read from its own "
@@ -672,6 +821,7 @@ RENAMES: dict[str, RenameRecord] = _index(
         RenameRecord(
             legacy="training.lora_modulation.lambda_l1",
             canonical="losses.image_losses",
+            mount="training.lora_modulation",
             since="2026-09-03",
             reason=(
                 "The inline L1 weight of the lora_modulation strategy was read from its own "
@@ -685,6 +835,7 @@ RENAMES: dict[str, RenameRecord] = _index(
         RenameRecord(
             legacy="training.mccann_field_path.lambda_l1",
             canonical="losses.image_losses",
+            mount="training.mccann_field_path",
             since="2026-09-03",
             reason=(
                 "The inline L1 weight of the mccann_field_path strategy was read from its own "
@@ -698,6 +849,7 @@ RENAMES: dict[str, RenameRecord] = _index(
         RenameRecord(
             legacy="training.recoverability_vib.lambda_recon",
             canonical="losses.image_losses",
+            mount="training.recoverability_vib",
             since="2026-09-03",
             reason=(
                 "The inline L1 weight of the recoverability_vib strategy was read from its own "
@@ -746,6 +898,28 @@ RENAMES: dict[str, RenameRecord] = _index(
                 "Two spellings of one seed. `training.seed` WON at runtime "
                 "(pipelines/train.py prefers it), so 96 arms setting the root "
                 "key were writing the loser. Both now name `run.seed`."
+            ),
+            create_destination_block=True,
+        ),
+        RenameRecord(
+            legacy="training.meta",
+            canonical="training.meta_learning",
+            since="2026-11-26",
+            reason=(
+                "The meta-learning strategy now reads `training.meta_learning` only "
+                "(knobs `inner_lr`, `num_inner_steps`, `first_order`)."
+            ),
+            mount="training",
+        ),
+        RenameRecord(
+            legacy="data.flow_synthetic.seed",
+            canonical="run.seeds.flow_synthetic",
+            mount="data.flow_synthetic",
+            since="2026-11-29",
+            reason=(
+                "A seed is a fact about the run, and the seed handler records every named stream "
+                "under run.seeds. The value 0 is the stream's default, so an arm that declared 0 "
+                "only drops the key."
             ),
             create_destination_block=True,
         ),
@@ -900,22 +1074,6 @@ RENAMES: dict[str, RenameRecord] = _index(
                 (
                     "optimization.enable_memory_monitoring",
                     "optimization.memory.enable_monitoring",
-                ),
-                (
-                    "optimization.memory_monitoring_interval",
-                    "optimization.memory.monitoring_interval",
-                ),
-                (
-                    "optimization.enable_memory_fragmentation_mitigation",
-                    "optimization.memory.enable_fragmentation_mitigation",
-                ),
-                (
-                    "optimization.memory_cleanup_interval",
-                    "optimization.memory.cleanup_interval",
-                ),
-                (
-                    "optimization.optimize_batch_size_for_memory",
-                    "optimization.memory.enable_batch_size_optimization",
                 ),
                 (
                     "optimization.memory_safety_margin",
@@ -1219,7 +1377,7 @@ RENAMES: dict[str, RenameRecord] = _index(
                 "`superseded_by` field, so the fixer and the validator cannot "
                 "disagree about which spelling wins."
             ),
-            posture="fold",
+            posture="raise",
             superseded_by="validation.val_batch_size",
         ),
         *_folds(
@@ -1247,10 +1405,7 @@ RENAMES: dict[str, RenameRecord] = _index(
             "-> `metrics.compute: [psnr, ssim]` migration, so the two surfaces "
             "read the same way -- and `compute_image_metrics` becomes "
             "`enable_image_metrics` because it is a switch, which `compute_` "
-            "beside a `compute` list would disguise. `validation_metric` is "
-            "deliberately NOT folded onto `primary` despite naming the same "
-            "idea: the defaults differ ('loss' vs 'psnr'), so folding would "
-            "silently repoint the 53 arms that set it.",
+            "beside a `compute` list would disguise.",
         ),
         *_folds(
             [
@@ -1360,9 +1515,7 @@ RENAMES: dict[str, RenameRecord] = _index(
             ],
             "Which image panels are written, and how many. The log/save "
             "distinction is kept on the leaf because the two are genuinely "
-            "different sinks (TensorBoard vs disk) and bootstrap.py ORs them. "
-            "`save_images_per_epoch` is NOT folded in: nothing reads it and 882 "
-            "arms set it, so a tidy home would imply it works.",
+            "different sinks (TensorBoard vs disk) and bootstrap.py ORs them.",
         ),
         *_folds(
             [
@@ -1376,9 +1529,8 @@ RENAMES: dict[str, RenameRecord] = _index(
             ],
             "The experiment-tracking backend. `enable_experiment_tracking` "
             "becomes the block's bare `enabled` gate. The two `wandb_*` fields "
-            "are NOT folded in: W&B is deferred, so a non-null value now RAISES "
-            "rather than being silently accepted and ignored (issue #675, "
-            "`LoggingConfigSchema._refuse_deferred_wandb`).",
+            "are NOT folded in: W&B is deferred, so they are REMOVALS records "
+            "(issue #675).",
         ),
         *_folds(
             [
@@ -1451,7 +1603,7 @@ RENAMES: dict[str, RenameRecord] = _index(
                 "block rather than being folded, so their inertness stays "
                 "visible (issue #680)."
             ),
-            posture="fold",
+            posture="raise",
         ),
         # The first record to use `mount`, and the reason the field exists.
         RenameRecord(
@@ -1475,7 +1627,7 @@ RENAMES: dict[str, RenameRecord] = _index(
                 "The other 25 asked for 1000, which is also the default, so they "
                 "were unaffected by luck rather than by design (issue #980)."
             ),
-            posture="fold",
+            posture="raise",
         ),
         # ── #421: `losses.reconstruction` duplicated three `losses.physics` pairs ──
         # Both spellings canonicalise to the SAME loss, so the moment a config is
@@ -1500,6 +1652,20 @@ RENAMES: dict[str, RenameRecord] = _index(
         # validates, stamps into provenance and controls nothing (non-negotiable 8).
         # All four retired gates had zero readers anywhere in `src/` and zero
         # corpus declarations.
+        RenameRecord(
+            legacy="losses.gan.lambda_nce",
+            canonical="losses.image_losses",
+            mount="losses.gan",
+            since="2026-12-17",
+            posture="raise",
+            reason=(
+                "The CUT PatchNCE weight lived on a GAN-block field no list entry could reach, "
+                "so a `cut_patch_nce` entry's weight and kwargs were ignored (it read back the "
+                "schema default). The loss-weight table is the one owner: declare "
+                "`- {name: cut_patch_nce, weight: <w>}` on losses.image_losses. The 8 arms "
+                "that declared the field were migrated."
+            ),
+        ),
         RenameRecord(
             legacy="losses.reconstruction.lambda_snr_preserving",
             canonical="losses.physics.lambda_snr_preserving",
@@ -1631,26 +1797,223 @@ RENAMES: dict[str, RenameRecord] = _index(
             ),
         ),
         RenameRecord(
+            legacy="losses.reconstruction.lambda_kspace",
+            canonical="losses.reconstruction.lambda_spectral_kspace",
+            since="2026-11-27",
+            mount="losses.reconstruction",
+            posture="raise",
+            reason=(
+                "Duplicate of `lambda_spectral_kspace`: both weighed the `spectral_kspace` loss. Zero corpus arms declared it."
+            ),
+        ),
+        RenameRecord(
+            legacy="losses.reconstruction.enable_kspace",
+            canonical="losses.reconstruction.enable_spectral_kspace",
+            since="2026-11-27",
+            mount="losses.reconstruction",
+            posture="raise",
+            reason=(
+                "Gate of the retired `lambda_kspace`; the loss is `spectral_kspace`. Zero corpus arms declared it."
+            ),
+        ),
+        RenameRecord(
+            legacy="losses.reconstruction.lambda_frequency_domain",
+            canonical="losses.reconstruction.lambda_frequency_domain_consistency",
+            since="2026-11-27",
+            mount="losses.reconstruction",
+            posture="raise",
+            reason=(
+                "The field is named after the loss it weighs, `frequency_domain_consistency`. Zero corpus arms declared it."
+            ),
+        ),
+        RenameRecord(
+            legacy="losses.reconstruction.enable_frequency_domain",
+            canonical="losses.reconstruction.enable_frequency_domain_consistency",
+            since="2026-11-27",
+            mount="losses.reconstruction",
+            posture="raise",
+            reason=(
+                "Gate renamed with `lambda_frequency_domain` so the pair names its loss. Zero corpus arms declared it."
+            ),
+        ),
+        RenameRecord(
+            legacy="metrics.compute_ndc",
+            canonical="metrics.compute_ndc_diffusion",
+            since="2026-11-27",
+            mount="metrics",
+            posture="raise",
+            reason=(
+                "Duplicate of `compute_ndc_diffusion`; `compute_ndc` resolved to no registered metric. Zero corpus arms declared it."
+            ),
+        ),
+        RenameRecord(
+            legacy="metrics.compute_fwhm",
+            canonical="metrics.compute_spectral_linewidth",
+            since="2026-11-27",
+            mount="metrics",
+            posture="raise",
+            reason=(
+                "Duplicate of `compute_spectral_linewidth`; the registered metric is `spectral_linewidth`. Zero corpus arms declared it."
+            ),
+        ),
+        RenameRecord(
+            legacy="metrics.compute_gsr",
+            canonical="metrics.compute",
+            since="2026-11-27",
+            mount="metrics",
+            posture="raise",
+            reason=(
+                "Select the registered metric by its one name: `metrics.compute: [ghosting_ratio]`. Zero corpus arms declared it."
+            ),
+        ),
+        RenameRecord(
+            legacy="metrics.compute_ghosting_ratio",
+            canonical="metrics.compute",
+            since="2026-12-01",
+            mount="metrics",
+            posture="raise",
+            reason=(
+                "Select the registered metric by its one name: `metrics.compute: [ghosting_ratio]`. Zero corpus arms declared it."
+            ),
+        ),
+        RenameRecord(
+            legacy="metrics.compute_ghosting_fraction",
+            canonical="metrics.compute",
+            since="2026-12-18",
+            mount="metrics",
+            posture="raise",
+            reason=(
+                "The flag gave the metric `ghosting_ratio` a second name through a flag-map alias; select it by its one name: `metrics.compute: [ghosting_ratio]`. Zero corpus arms declared it."
+            ),
+        ),
+        RenameRecord(
+            legacy="data.split.few_shot.n_subjects",
+            canonical="data.split.few_shot.num_subjects",
+            since="2026-12-01",
+            mount="data.split.few_shot",
+            posture="raise",
+            reason="Counts are `num_<thing>` (test_naming_convention).",
+        ),
+        RenameRecord(
+            legacy="training.disentangled.use_fno_epg",
+            canonical="training.disentangled.enable_fno_epg",
+            since="2026-12-01",
+            mount="training.disentangled",
+            posture="raise",
+            reason="Boolean switches are `enable_<thing>` (test_naming_convention).",
+        ),
+        RenameRecord(
+            legacy="metrics.compute_volume_similarity",
+            canonical="metrics.compute_volume_consistency",
+            since="2026-11-27",
+            mount="metrics",
+            posture="raise",
+            reason=(
+                "The flag is named after the registered metric `volume_consistency`. Zero corpus arms declared it."
+            ),
+        ),
+        RenameRecord(
             legacy="training.quality_matching.use_acquisition_prior",
             canonical="training.quality_matching.enable_acquisition_prior",
             since="2026-10-25",
             reason="Boolean switches are `enable_<thing>` (test_naming_convention).",
             mount="training.quality_matching",
         ),
-        # Scoring-only store removed (#2664 reversed): SENSE, Rep-BV and the
-        # certificate now score with the batch's own maps. DELETE the key; do
-        # not copy its value to `coil_maps_root`, which is the training store.
+        # Seed handler (B3): each field becomes a `run.seeds` key; the value is now a ROOT the
+        # handler derives from (identity for `quality_matching_fit`), so a moved number does not
+        # reproduce the old draws except for that stream.
         RenameRecord(
-            legacy="data.coil_maps_reference_root",
-            canonical="data.coil_maps_root",
-            since="2026-11-01",
-            posture="raise",
-            reason=(
-                "The all-repetitions scoring store leaked the leave-one-out "
-                "reference into Rep-BV and SENSE metrics; scoring now uses the "
-                "training maps in `data.coil_maps_root` (input-repetition store). "
-                "Delete this key; it has no replacement."
-            ),
+            legacy="training.doob_bridge.val_seed",
+            canonical="run.seeds.validation",
+            since="2026-11-29",
+            reason="The validation init noise is the `validation` seed stream (hashed from the root).",
+            mount="training.doob_bridge",
+            create_destination_block=True,
+        ),
+        RenameRecord(
+            legacy="training.field_cold_diffusion.sampler_seed",
+            canonical="run.seeds.sampler",
+            since="2026-11-29",
+            reason="The start-noise draw is the `sampler` seed stream (hashed from the root).",
+            mount="training.field_cold_diffusion",
+            create_destination_block=True,
+        ),
+        RenameRecord(
+            legacy="training.equivariance_conformal.seed",
+            canonical="run.seeds.sampler",
+            since="2026-11-29",
+            reason="The rotation draws are the `sampler` seed stream (hashed from the root).",
+            mount="training.equivariance_conformal",
+            create_destination_block=True,
+        ),
+        RenameRecord(
+            legacy="training.quality_matching.fit_seed",
+            canonical="run.seeds.quality_matching_fit",
+            since="2026-11-29",
+            reason="A fixed-by-design stream: the value is used as is, so the old draws are kept.",
+            mount="training.quality_matching",
+            create_destination_block=True,
+        ),
+        RenameRecord(
+            legacy="training.diffusion_type",
+            canonical="training.diffusion.type",
+            since="2026-11-26",
+            reason="Flat diffusion/data keys moved into their nested blocks in v5.0.",
+        ),
+        RenameRecord(
+            legacy="training.timesteps",
+            canonical="training.diffusion.timesteps",
+            since="2026-11-26",
+            reason="Flat diffusion/data keys moved into their nested blocks in v5.0.",
+        ),
+        RenameRecord(
+            legacy="training.degradation_type",
+            canonical="training.diffusion.degradation",
+            since="2026-11-26",
+            reason="Flat diffusion/data keys moved into their nested blocks in v5.0.",
+        ),
+        RenameRecord(
+            legacy="training.trajectory_type",
+            canonical="data.trajectory",
+            since="2026-11-26",
+            reason="Flat diffusion/data keys moved into their nested blocks in v5.0.",
+        ),
+        RenameRecord(
+            legacy="undersampling.rate",
+            canonical="undersampling.base_acceleration",
+            since="2026-11-26",
+            reason="One spelling per knob; no loadable config declared `rate`.",
+        ),
+        RenameRecord(
+            legacy="data.datasets.data_path",
+            canonical="data.datasets.path",
+            since="2026-11-26",
+            mount="data.datasets",
+            reason="One key per dataset folder; `path` won silently when both were set, "
+            "and no loadable config declared `data_path`.",
+        ),
+        *_into_training_block(
+            "paired_synthesis",
+            ["n_synthetic_pairs", "protocol_sampling", "output_format", "output_root",
+             "defensibility_threshold", "write_rejected", "parallel_shards", "tissue_prior",
+             "corruption"],
+        ),
+        *_into_training_block(
+            "hardware_warp_calibration",
+            ["max_degree", "min_degree", "ball_radius_mm", "basis_points_per_axis",
+             "identifiability_floor", "pose_set_path", "artifact_path", "readout_term",
+             "unit_id", "software_version"],
+        ),
+        *_into_training_block(
+            "corruption_calibration",
+            ["ulf_corruption", "hf_corruption", "mmd", "calibration_iters"],
+        ),
+        *_into_training_block(
+            "data_efficiency_harness",
+            ["downstream_translator_model", "downstream_translator_kwargs",
+             "real_paired_manifest", "synthetic_paired_manifest", "settings",
+             "n_seeds_per_setting", "loso_n_folds", "primary_metric", "secondary_metrics",
+             "bootstrap_n_resamples", "multiple_comparison_correction"],
         ),
     ]
 )
@@ -1954,7 +2317,7 @@ def reject_renamed_keys(
         **removals_for_block(block, removals),
     }
 
-    def _validator(_cls: type, data: Any) -> Any:
+    def _validator(cls: type, data: Any) -> Any:
         if not isinstance(data, dict) or not retired:
             return data
         hits = [retired[k] for k in data if k in retired]

@@ -11,8 +11,8 @@ from __future__ import annotations
 import pytest
 import torch
 
-from spectramr.models.baselines import BaselineAdapter, CoilHandling, FFTNorm
-from spectramr.models.baselines._base import UpstreamLossFamily
+from spectramr.models.baselines import BaselineAdapter
+from spectramr.models.baselines._base_enums import CoilHandling, FFTNorm, UpstreamLossFamily
 
 
 class _CompleteAdapter(BaselineAdapter):
@@ -269,9 +269,33 @@ def test_the_check_runs_after_abstractness_is_known() -> None:
     """
     from abc import ABCMeta
 
-    from spectramr.models.baselines import _base
+    from spectramr.models.baselines import _base_meta
 
     assert issubclass(type(BaselineAdapter), ABCMeta)
-    assert type(BaselineAdapter) is _base._BaselineAdapterMeta
+    assert type(BaselineAdapter) is _base_meta._BaselineAdapterMeta
     assert not hasattr(BaselineAdapter, "__init_subclass_validates__")
     assert hasattr(BaselineAdapter, "_validate_concrete_declarations")
+
+
+def test_the_upstream_network_is_what_the_snapshot_records() -> None:
+    """The authors' diffusion objects call ``adapter.upstream`` and never ``forward``,
+    so the snapshot hooks follow ``SNAPSHOT_NETWORK`` to it (audit S5 on the baselines)."""
+    from spectramr.core import snapshot_trace as st
+    from spectramr.core.snapshot_trace import View
+    from spectramr.infrastructure.training.snapshot.hooks import ModelHooks
+
+    class _Upstream(_CompleteAdapter):
+        def __init__(self) -> None:
+            super().__init__()
+            self.upstream = torch.nn.Conv2d(2, 2, 1)
+
+        def training_loss(self, x_0, batch=None):
+            return self.upstream(x_0).abs().mean()
+
+    assert BaselineAdapter.SNAPSHOT_NETWORK == "upstream"
+    adapter = _Upstream()
+    ModelHooks({"generator": adapter}, lambda kind: View())
+    trace = st.SnapshotTrace(phase="train", step=0)
+    with st.active(trace):
+        adapter.training_loss(torch.ones(1, 2, 4, 4))
+    assert [s.name for s in trace.stages] == ["input[generator]", "output[generator]"]

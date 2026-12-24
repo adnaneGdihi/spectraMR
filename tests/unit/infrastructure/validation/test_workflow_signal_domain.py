@@ -168,7 +168,7 @@ def test_the_check_is_wired_into_the_audit_run() -> None:
     """
     import inspect
 
-    source = inspect.getsource(ConfigHealthChecker)
+    source = inspect.getsource(ConfigHealthChecker.run_all_checks)
     assert "self.check_workflow_signal_domain(config)" in source
 
 

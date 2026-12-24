@@ -41,7 +41,7 @@ class OptimizerBuilder(FluentBuilder[optim.Optimizer]):
     Example:
         >>> builder = OptimizerBuilder(config, params=model.parameters())
         >>> optimizer = (builder
-        ...     .with_type("Adam")
+        ...     .with_type("adam")
         ...     .with_learning_rate(1e-3)
         ...     .with_weight_decay(1e-4)
         ...     .validate()
@@ -105,7 +105,7 @@ class OptimizerBuilder(FluentBuilder[optim.Optimizer]):
         """Set optimizer type.
 
         Args:
-            optimizer_type: Optimizer class name (Adam, SGD, AdamW, etc)
+            optimizer_type: Registered optimizer name, spelled exactly (adam, sgd, adamw, ...)
 
         Returns:
             self for chaining
@@ -237,8 +237,11 @@ class OptimizerBuilder(FluentBuilder[optim.Optimizer]):
             # whole run behind it, and nothing would have raised.
             optimizer = self._config.optimization.optimizer
             disc_lr = optimizer.discriminator_learning_rate
+            gen_lr = optimizer.generator_learning_rate
             if self._role == "discriminator" and disc_lr is not None:
                 self._learning_rate = disc_lr
+            elif self._role == "generator" and gen_lr is not None:
+                self._learning_rate = gen_lr
             else:
                 self._learning_rate = optimizer.learning_rate
 
@@ -281,7 +284,8 @@ class OptimizerBuilder(FluentBuilder[optim.Optimizer]):
         # spec from builder-local defaults, so `fit(...)` and `spectramr train`
         # trained different objectives off the same YAML (pitfall #13b, the
         # loss-weight-resolver disease in the optimizer subsystem).
-        candidate: dict[str, Any] = dict(resolve_optimizer_spec(self._config.optimization).params)
+        resolved = resolve_optimizer_spec(self._config.optimization, role=self._role)
+        candidate: dict[str, Any] = dict(resolved.params)
         if self._weight_decay is not None:
             candidate["weight_decay"] = self._weight_decay
         if self._betas is not None:
@@ -290,7 +294,7 @@ class OptimizerBuilder(FluentBuilder[optim.Optimizer]):
             candidate["eps"] = self._eps
         candidate.update(self._kwargs)
 
-        name = str(self._optimizer_type).lower()
+        name = str(self._optimizer_type)
         accepted = accepted_optimizer_kwargs(name)
         spec = OptimizerSpec(
             name=name,
@@ -303,6 +307,8 @@ class OptimizerBuilder(FluentBuilder[optim.Optimizer]):
             # path (``resolve_optimizer_spec``) keeps the stricter policy, and it
             # is the one experiment YAMLs go through.
             params={k: v for k, v in candidate.items() if k in accepted},
+            weight_decay_exclude=resolved.weight_decay_exclude,
+            category_ratios=resolved.category_ratios,
         )
 
         target = self._model if self._model is not None else self._params

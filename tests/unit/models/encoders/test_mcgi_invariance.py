@@ -97,11 +97,3 @@ def test_rank_transform_false_is_the_non_invariant_twin() -> None:
     enc = _encoder(rank_transform=False)
     assert isinstance(enc.rank, torch.nn.Identity)
     assert not torch.allclose(enc(x), enc(_mono(x)), atol=1e-3)
-
-
-def test_registered_strict_so_unknown_model_kwargs_fail_the_build() -> None:
-    from spectramr.models.init_registry import populate_model_registry
-    from spectramr.models.registry import is_strict_kwargs
-
-    populate_model_registry()
-    assert is_strict_kwargs("mcgi_encoder")

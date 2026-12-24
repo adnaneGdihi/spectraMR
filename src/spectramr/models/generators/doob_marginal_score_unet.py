@@ -48,8 +48,8 @@ class DoobMarginalScoreUNet(nn.Module):
         in_channels: int = 1,
         out_channels: int = 1,
         width: int = 64,
-        time_dim: int = 64,
-        n_blocks: int = 3,
+        time_embedding_dim: int = 64,
+        num_blocks: int = 3,
     ) -> None:
         super().__init__()
         if in_channels != 1 or out_channels != 1:
@@ -57,13 +57,13 @@ class DoobMarginalScoreUNet(nn.Module):
                 "DoobMarginalScoreUNet is magnitude-only (1->1); "
                 f"got in={in_channels}, out={out_channels}."
             )
-        if n_blocks < 1:
-            raise ValueError(f"n_blocks must be >= 1; got {n_blocks}.")
+        if num_blocks < 1:
+            raise ValueError(f"num_blocks must be >= 1; got {num_blocks}.")
         self.width = int(width)
-        self.n_blocks = int(n_blocks)
+        self.n_blocks = int(num_blocks)
         self.time_embed = nn.Sequential(
-            SinusoidalPositionEmbedding(time_dim),
-            nn.Linear(time_dim, time_dim),
+            SinusoidalPositionEmbedding(time_embedding_dim),
+            nn.Linear(time_embedding_dim, time_embedding_dim),
             nn.SiLU(),
         )
         self.body_in = nn.Conv2d(in_channels, self.width, 3, padding=1)
@@ -72,7 +72,7 @@ class DoobMarginalScoreUNet(nn.Module):
         )
         # Per-block time-FiLM heads (gamma, beta) from the time embedding; zero-init so the
         # block starts as identity-modulated (gamma=1, beta=0) -> stable training start.
-        self.film = nn.ModuleList(nn.Linear(time_dim, 2 * self.width) for _ in range(self.n_blocks))
+        self.film = nn.ModuleList(nn.Linear(time_embedding_dim, 2 * self.width) for _ in range(self.n_blocks))
         for lin in self.film:
             nn.init.zeros_(lin.weight)
             nn.init.zeros_(lin.bias)

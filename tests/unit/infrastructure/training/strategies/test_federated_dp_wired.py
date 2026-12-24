@@ -59,7 +59,7 @@ def _loader_env(num_samples: int) -> SimpleNamespace:
 
 def _data(batch_size: int = 8) -> DataConfigSchema:
     """A minimal valid DataConfigSchema (only batch_size matters here)."""
-    return DataConfigSchema(batch_size=batch_size)
+    return DataConfigSchema(loader={"batch_size": batch_size})
 
 
 def _real_config(

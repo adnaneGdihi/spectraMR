@@ -47,33 +47,12 @@ from spectramr.infrastructure.physics.dispersion import (
     dispersion_rates_voxelwise,
     magnitude_stack_unknowns,
 )
+from spectramr.models.physics_ae.disp_bloch_ae_helpers import (
+    _as_channel,
+    _per_field_times,
+    _softplus_positive,
+)
 from spectramr.models.registry import register_model
-
-
-def _softplus_positive(x: torch.Tensor, floor: float = 1e-6) -> torch.Tensor:
-    """Map an unconstrained head to a strictly positive quantity."""
-    return nn.functional.softplus(x) + floor
-
-
-def _per_field_times(name: str, values: object, n_fields: int) -> tuple[float, ...]:
-    """Validate a per-field TR or TE declaration: one positive time per field."""
-    if values is None:
-        raise ValueError(
-            f"DL-BAE requires model_kwargs.{name}: one time (s) per entry of "
-            "fields_present. The render depends on it, so there is no default (#1712)."
-        )
-    times = tuple(float(v) for v in values)  # type: ignore[attr-defined]
-    if len(times) != n_fields or any(t <= 0.0 for t in times):
-        raise ValueError(
-            f"{name} must name one positive time (s) per field ({n_fields}); got {times!r}."
-        )
-    return times
-
-
-def _as_channel(value: float | torch.Tensor, like: torch.Tensor) -> torch.Tensor:
-    """A scalar or ``[M']`` time as a ``[1, M', 1, 1]`` tensor on ``like``'s device."""
-    t = torch.as_tensor(value, dtype=like.dtype, device=like.device)
-    return t.view(1, -1, 1, 1) if t.ndim == 1 else t
 
 
 @register_model(
@@ -92,7 +71,7 @@ class DispersionBlochAutoencoder(nn.Module):
     Args:
         fields_present: Distinct :math:`B_0` values (Tesla) in the input stack,
             in channel order. Its length is :math:`M`.
-        n_pools: Number of BPP relaxation pools :math:`P`.
+        num_pools: Number of BPP relaxation pools :math:`P`.
         hidden_channels: Encoder hidden width.
         depth: Number of encoder conv blocks.
         init_tau_c: Initial correlation time (s), used to bias the tau head.
@@ -111,7 +90,7 @@ class DispersionBlochAutoencoder(nn.Module):
     def __init__(
         self,
         fields_present: tuple[float, ...] | list[float] = (0.05, 0.3, 1.5, 3.0, 7.0),
-        n_pools: int = 1,
+        num_pools: int = 1,
         hidden_channels: int = 32,
         depth: int = 3,
         init_tau_c: float = 1e-8,
@@ -132,13 +111,13 @@ class DispersionBlochAutoencoder(nn.Module):
                 "fields_present must be DISTINCT: repeated fields add no rank to "
                 f"the dispersion fit. Got {fields!r}."
             )
-        n_pools = int(n_pools)
-        if n_pools < 1:
-            raise ValueError(f"n_pools must be >= 1; got {n_pools}.")
-        required = magnitude_stack_unknowns(n_pools)
+        num_pools = int(num_pools)
+        if num_pools < 1:
+            raise ValueError(f"num_pools must be >= 1; got {num_pools}.")
+        required = magnitude_stack_unknowns(num_pools)
         if len(fields) < required:
             raise ValueError(
-                f"DL-BAE is under-determined: a {n_pools}-pool latent has {required} "
+                f"DL-BAE is under-determined: a {num_pools}-pool latent has {required} "
                 f"unknowns per voxel and one magnitude per field supplies {len(fields)} "
                 f"({fields!r}); it needs M >= {required} distinct fields."
             )
@@ -148,7 +127,7 @@ class DispersionBlochAutoencoder(nn.Module):
         if not (0.0 < low < high):
             raise ValueError(f"tau_c_bounds must satisfy 0 < min < max; got {tau_c_bounds!r}.")
 
-        self.n_pools = n_pools
+        self.n_pools = num_pools
         self.tau_c_min, self.tau_c_max = low, high
         self.register_buffer("fields", torch.tensor(fields, dtype=torch.float32))
         # [M] protocol per field, broadcast over [B, M, H, W] in decode.
@@ -167,8 +146,8 @@ class DispersionBlochAutoencoder(nn.Module):
         self.head_rho = nn.Conv2d(trunk_out, 1, 3, padding=1)
         self.head_a0 = nn.Conv2d(trunk_out, 1, 3, padding=1)
         self.head_c0 = nn.Conv2d(trunk_out, 1, 3, padding=1)
-        self.head_b = nn.Conv2d(trunk_out, n_pools, 3, padding=1)
-        self.head_tau = nn.Conv2d(trunk_out, n_pools, 3, padding=1)
+        self.head_b = nn.Conv2d(trunk_out, num_pools, 3, padding=1)
+        self.head_tau = nn.Conv2d(trunk_out, num_pools, 3, padding=1)
 
         # Bias the tau head so the initial tau_c lands near `init_tau_c` after
         # the sigmoid-in-log-space squash, rather than at an arbitrary corner of

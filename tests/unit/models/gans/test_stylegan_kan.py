@@ -58,7 +58,7 @@ class TestAdaINMechanismFires:
 class TestStyleKANGANMechanismFires:
     def test_full_model_tree_contains_kans(self) -> None:
         """The assembled generator carries KANs in mapping AND every AdaIN."""
-        model = StyleKANGAN(out_channels=1, z_dim=32, w_dim=32, img_size=8)
+        model = StyleKANGAN(out_channels=1, latent_dim=32, w_dim=32, image_size=8)
         assert isinstance(model.mapping_network.mapping, KAN)
         adains = [m for m in model.modules() if isinstance(m, AdaIN)]
         assert adains, "no AdaIN blocks in the synthesis tree"
@@ -68,7 +68,7 @@ class TestStyleKANGANMechanismFires:
 
     def test_forward_finite(self) -> None:
         torch.manual_seed(0)
-        model = StyleKANGAN(out_channels=1, z_dim=32, w_dim=32, img_size=8)
+        model = StyleKANGAN(out_channels=1, latent_dim=32, w_dim=32, image_size=8)
         out = model(torch.randn(1, 32))
         assert out.shape == (1, 1, 8, 8)
         assert torch.isfinite(out).all()

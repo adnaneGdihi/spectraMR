@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
+from spectramr.config.schemas.renames import reject_renamed_keys
 from spectramr.config.schemas.strictness import StrictSchema
 
 
@@ -14,8 +15,12 @@ class DoobBridgeConfig(StrictSchema):
     is a score-based SDEdit reverse from a noised source. ``strength`` is the meaningful
     one-knob (source-anchored vs unconditional); ``h_scale`` scales the score (0 = a
     denoiser-off sanity floor, NOT a clean no-translation control); ``eta`` adds DDIM
-    stochasticity; ``val_seed`` fixes the validation init for reproducible monitoring.
+    stochasticity; ``run.seeds.validation`` fixes the validation init for reproducible monitoring.
     """
+
+    _reject_renamed = model_validator(mode="before")(
+        classmethod(reject_renamed_keys("training.doob_bridge"))  # type: ignore[arg-type]
+    )
 
     timesteps: int = Field(default=1000, ge=1, description="DDPM training timesteps.")
     beta_schedule: str = Field(
@@ -44,11 +49,6 @@ class DoobBridgeConfig(StrictSchema):
         default=0.0,
         ge=0.0,
         description="DDIM stochasticity (the g dW term); 0 = deterministic reverse.",
-    )
-    val_seed: int = Field(
-        default=0,
-        ge=0,
-        description="Fixed seed for the validation SDEdit init (reproducible monitoring).",
     )
     anchor_scale: int = Field(
         default=0,

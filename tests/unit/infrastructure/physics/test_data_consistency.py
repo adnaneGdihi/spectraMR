@@ -7,6 +7,7 @@ import torch
 
 from spectramr.infrastructure.physics.data_consistency import (
     AdaptiveDataConsistency,
+    HardDataConsistency,
     NoiseAdaptiveDataConsistency,
     NoiseAdjustedDataConsistency,
     NoiseSimulatingDataConsistency,
@@ -651,9 +652,9 @@ class TestNoiseAdaptiveDataConsistency:
         noise = (torch.randn(1, 1, H, W) + 1j * torch.randn(1, 1, H, W)) * sigma
         mask = torch.ones(1, 1, H, W)
         dc = NoiseAdaptiveDataConsistency(beta=1.0)
-        s2 = dc.estimate_noise_variance(noise.abs() ** 2, mask)
+        s2 = dc.estimate_noise_variance(noise.abs() ** 2, mask, 1)
         expected = 2.0 * sigma**2  # E[|noise|^2] for complex Gaussian
-        assert 0.25 * expected < float(s2.mean()) < 4.0 * expected
+        assert abs(float(s2.mean()) / expected - 1.0) < 0.35
 
     def test_noise_sigma_override(self):
         H = W = 16
@@ -731,6 +732,44 @@ class TestNoiseAdaptiveDataConsistency:
         held = mask.bool().expand_as(out)
         assert float((out - measured).abs()[held].max()) <= radius * sigma * (1 + 1e-5)
         assert torch.equal(out[~held], k_pred[~held])
+
+    @pytest.mark.parametrize("seed", [0, 1, 2])
+    def test_the_trust_radius_disc_is_bit_identical_to_its_inline_formula(self, seed):
+        """The disc moved to ``residual_disc.project_residual``; the layer's output did not."""
+        torch.manual_seed(seed)
+        sigma, radius = 0.3, 3.0
+        measured = torch.randn(2, 4, 16, 16, dtype=torch.cfloat)
+        k_pred = measured + 2.0 * torch.randn(2, 4, 16, 16, dtype=torch.cfloat)
+        k_pred[:, :, :2] = measured[:, :, :2]  # k == y exercises the eps floor
+        mask = (torch.rand(2, 1, 16, 16) > 0.4).float()
+        dc = NoiseAdaptiveDataConsistency(beta=1.0)
+        out = dc(
+            k_pred, measured, mask, is_kspace_domain=True, noise_sigma=sigma, trust_radius=radius
+        )
+        offset = k_pred - measured
+        disc = radius * dc._noise_power(dc._measured_power(measured), mask, sigma, 4).sqrt()
+        trusted = measured + offset * (disc / offset.abs().clamp_min(dc.eps)).clamp(max=1.0)
+        power = dc._measured_power(measured)
+        lam = dc._compute_lambda(power, dc._noise_power(power, mask, sigma, 4), (16, 16))
+        expected = torch.where(
+            mask.bool().expand_as(k_pred), (1.0 - lam) * trusted + lam * measured, k_pred
+        )
+        assert bool((offset.abs() > disc).any()) and bool((offset.abs() < disc).any())
+        assert torch.equal(out, expected)
+
+    def test_the_trust_radius_reuses_the_noise_estimate_of_the_blend(self, monkeypatch):
+        """One ``sigma^2`` estimate serves both the Wiener weight and the disc."""
+        torch.manual_seed(0)
+        measured = torch.randn(2, 4, 16, 16, dtype=torch.cfloat)
+        mask = (torch.rand(2, 1, 16, 16) > 0.4).float()
+        dc = NoiseAdaptiveDataConsistency()
+        calls = []
+        real = dc.estimate_noise_variance
+        monkeypatch.setattr(
+            dc, "estimate_noise_variance", lambda *a: calls.append(1) or real(*a)
+        )
+        dc(measured * 1.5, measured, mask, is_kspace_domain=True, trust_radius=3.0)
+        assert len(calls) == 1
 
     def test_the_new_arguments_default_to_the_wiener_blend(self):
         """Without them the layer is ``lam = |y|^2 / (|y|^2 + softplus(beta) sigma^2)``."""
@@ -889,6 +928,8 @@ def _power() -> torch.Tensor:
 
 # Median of an exponential of mean sigma^2: what a median estimator converges to.
 _NOISE_MEDIAN = _SIGMA**2 * math.log(2.0)
+# Mean noise power E|n|^2: what estimate_noise_variance returns after its median-to-mean rescale.
+_NOISE_POWER = _SIGMA**2
 
 
 def _fixed_annulus_estimate(power: torch.Tensor, mask: torch.Tensor) -> tuple[int, float]:
@@ -911,8 +952,8 @@ class TestNoiseEstimateOnMeasuredSupport:
         n = int(mask.sum())
         assert int(region.sum()) == max(1, -(-n // 10))
         assert bool((region <= (mask > 0)).all())
-        sigma2 = float(dc.estimate_noise_variance(_power(), mask))
-        assert abs(sigma2 / _NOISE_MEDIAN - 1.0) < 0.3
+        sigma2 = float(dc.estimate_noise_variance(_power(), mask, 1))
+        assert abs(sigma2 / _NOISE_POWER - 1.0) < 0.3
 
     @pytest.mark.parametrize("accel", (16, 32))
     @pytest.mark.parametrize("kind", ("variable_density", "gaussian"))
@@ -923,8 +964,8 @@ class TestNoiseEstimateOnMeasuredSupport:
         count, old = _fixed_annulus_estimate(power, mask)
         assert count == 0
         assert old > 5.0 * _NOISE_MEDIAN
-        new = float(NoiseAdaptiveDataConsistency().estimate_noise_variance(power, mask))
-        assert abs(new / _NOISE_MEDIAN - 1.0) < 0.3
+        new = float(NoiseAdaptiveDataConsistency().estimate_noise_variance(power, mask, 1))
+        assert abs(new / _NOISE_POWER - 1.0) < 0.3
 
     @pytest.mark.parametrize("accel", _ACCELERATIONS)
     @pytest.mark.parametrize("kind", ("variable_density", "gaussian"))
@@ -944,8 +985,8 @@ class TestNoiseEstimateOnMeasuredSupport:
         assert float(power[naive].median()) < 1e-12
         support = (mask > 0) & (power > 1e-12)
         assert bool((dc.noise_region(support) <= support).all())
-        sigma2 = float(dc.estimate_noise_variance(power, mask))
-        assert abs(sigma2 / _NOISE_MEDIAN - 1.0) < 0.3
+        sigma2 = float(dc.estimate_noise_variance(power, mask, 1))
+        assert abs(sigma2 / _NOISE_POWER - 1.0) < 0.3
 
     def test_noise_region_takes_a_bool_or_float_support(self):
         mask = _gaussian(8)
@@ -956,9 +997,9 @@ class TestNoiseEstimateOnMeasuredSupport:
         masks = [_variable_density(32), _central_band(4), _gaussian(8)]
         power = _power().expand(3, -1, -1, -1)
         dc = NoiseAdaptiveDataConsistency()
-        batched = dc.estimate_noise_variance(power, torch.cat(masks)).flatten()
+        batched = dc.estimate_noise_variance(power, torch.cat(masks), 1).flatten()
         single = torch.stack(
-            [dc.estimate_noise_variance(power[:1], m).flatten()[0] for m in masks]
+            [dc.estimate_noise_variance(power[:1], m, 1).flatten()[0] for m in masks]
         )
         assert torch.equal(batched, single)
 
@@ -966,14 +1007,14 @@ class TestNoiseEstimateOnMeasuredSupport:
         mask = torch.cat([_central_band(4), torch.zeros(1, 1, _GRID, _GRID)])
         power = _power().expand(2, -1, -1, -1)
         with pytest.raises(ValueError, match=r"sample\(s\) \[1\] have no measured"):
-            NoiseAdaptiveDataConsistency().estimate_noise_variance(power, mask)
+            NoiseAdaptiveDataConsistency().estimate_noise_variance(power, mask, 1)
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
     def test_the_cuda_empty_support_check_does_not_sync(self):
         mask = _central_band(4).cuda()
         power = _power().cuda()
         dc = NoiseAdaptiveDataConsistency()
-        dc.estimate_noise_variance(power, mask)  # builds the coordinate cache
+        dc.estimate_noise_variance(power, mask, 1)  # builds the coordinate cache
         torch.cuda.synchronize()
         torch.cuda.set_sync_debug_mode("error")
         try:
@@ -981,16 +1022,15 @@ class TestNoiseEstimateOnMeasuredSupport:
         finally:
             torch.cuda.set_sync_debug_mode("default")
 
-    def test_a_supplied_variance_skips_the_estimate(self, monkeypatch):
+    def test_a_declared_sigma_and_signal_power_need_no_measured_power(self, monkeypatch):
         dc = NoiseAdaptiveDataConsistency()
         y = torch.randn(1, 2, _GRID, _GRID, dtype=torch.complex64)
-        mask = _central_band(4)
-        monkeypatch.setattr(dc, "estimate_noise_variance", pytest.fail)
-        sigma2 = torch.full((1, 1, 1, 1), 0.5)
-        lam = dc._compute_lambda(y, mask, None, sigma2=sigma2)
+        k_pred, mask = y + 1.0, _central_band(4)
         power = (y.abs() ** 2).mean(dim=1, keepdim=True)
-        beta = torch.nn.functional.softplus(dc.beta)
-        torch.testing.assert_close(lam, power / (power + beta * sigma2 + dc.eps))
+        call = {"is_kspace_domain": True, "noise_sigma": 0.5}
+        expected = dc(k_pred, y, mask, **call)
+        monkeypatch.setattr(dc, "_measured_power", pytest.fail)
+        assert torch.equal(dc(k_pred, y, mask, signal_power=power, **call), expected)
 
     @pytest.mark.parametrize("frac", (0.0, -0.1, 1.5))
     def test_noise_support_frac_outside_unit_interval_raises(self, frac):
@@ -1058,8 +1098,8 @@ class TestNoiseAdjustedDataConsistency:
         dc = NoiseAdjustedDataConsistency()
         padded = measured.clone()
         padded[..., -4:] = 0.0
-        unpadded = dc.mean_measured_power(measured[..., :-4], mask[..., :-4])
-        assert torch.allclose(dc.mean_measured_power(padded, mask), unpadded)
+        unpadded = dc._signal_power(dc._measured_power(measured[..., :-4]), mask[..., :-4])
+        assert torch.allclose(dc._signal_power(dc._measured_power(padded), mask), unpadded)
 
     def test_a_caller_supplied_signal_power_is_refused(self) -> None:
         measured, mask = self._peaked(), torch.ones(1, 1, 16, 16)
@@ -1073,17 +1113,17 @@ class TestNoiseAdjustedDataConsistency:
             )
 
     def test_the_generator_builds_it_for_noise_adjusted_and_not_soft(self) -> None:
-        """Wiring pin: the alias branch is gone (building the generator is a cpu_tests job)."""
-        import inspect
-
-        from spectramr.models.generators.kspace_cold_diffusion_generator import (
-            KSpaceColdDiffusionGenerator,
+        """Wiring pin: ``noise_adjusted`` resolves to its own layer, not the soft one."""
+        from spectramr.infrastructure.physics.data_consistency import SoftDataConsistency
+        from spectramr.infrastructure.physics.dc_plan import DCPlan
+        from spectramr.models.generators.kspace_cold_diffusion.dc_layer_factory import (
+            build_dc_layer,
         )
 
-        src = inspect.getsource(KSpaceColdDiffusionGenerator)
-        assert 'self.dc_method == "noise_adjusted":' in src
-        assert "NoiseAdjustedDataConsistency(\n                beta=self.dc_weight, log_scaled=dc_log_scaled\n            )" in src
-        assert 'or self.dc_method == "noise_adjusted"' not in src
+        layer = build_dc_layer(DCPlan("noise_adjusted", None), dc_weight=0.5, log_scaled=True)
+        assert type(layer) is NoiseAdjustedDataConsistency
+        soft = build_dc_layer(DCPlan("soft", None), dc_weight=0.5, log_scaled=True)
+        assert type(soft) is SoftDataConsistency
 
 
 class TestLinearDomainBlendGradients:
@@ -1096,7 +1136,7 @@ class TestLinearDomainBlendGradients:
 
     @staticmethod
     def _operands(seed: int = 0):
-        from spectramr.data.transforms.normalization import compress_kspace_log
+        from spectramr.data.normalization.kspace_log import compress_kspace_log
 
         g = torch.Generator().manual_seed(seed)
         mag = torch.cat(
@@ -1145,3 +1185,306 @@ class TestLinearDomainBlendGradients:
         for name, p in layer.named_parameters():
             if p.grad is not None:
                 assert torch.isfinite(p.grad).all(), f"{kind}: non-finite grad on {name}"
+
+
+def test_noise_adaptive_layer_records_the_sigma2_it_weighed_against() -> None:
+    """``_last_sigma2`` is what the snapshot provenance stamps as the applied noise level."""
+    from spectramr.infrastructure.physics.data_consistency import NoiseAdaptiveDataConsistency
+
+    torch.manual_seed(0)
+    layer = NoiseAdaptiveDataConsistency(log_scaled=False)
+    z = torch.randn(2, 8, 16, 16)
+    mask = torch.ones(2, 1, 16, 16)
+    layer(z, z, mask, is_kspace_domain=True, noise_sigma=torch.tensor([0.1, 0.3]))
+    torch.testing.assert_close(layer._last_sigma2, torch.tensor((0.01 + 0.09) / 2))
+
+
+_NO_DC_SPELLINGS = [None, "", "none", "None", "NONE", "off", "Off", "disabled", " none "]
+
+
+@pytest.mark.parametrize("spelling", _NO_DC_SPELLINGS)
+def test_every_no_dc_spelling_canonicalises_to_none(spelling) -> None:
+    from spectramr.infrastructure.physics.data_consistency import canonical_dc_method
+
+    assert canonical_dc_method(spelling) == "none"
+
+
+def test_a_real_dc_method_passes_through_canonicalisation() -> None:
+    from spectramr.infrastructure.physics.data_consistency import canonical_dc_method
+
+    assert canonical_dc_method("wiener_gain") == "wiener_gain"
+    assert canonical_dc_method("Hard") == "Hard"  # only the no-DC spellings fold; a typo still raises downstream
+
+
+@pytest.mark.parametrize("spelling", [*_NO_DC_SPELLINGS, "hard", "wiener_gain"])
+def test_the_three_no_dc_readers_agree(spelling) -> None:
+    """PLANTED: dc_settings lowercased, the health checker and generator matched exactly, so "None" split them."""
+    from types import SimpleNamespace
+
+    from spectramr.infrastructure.physics.data_consistency import canonical_dc_method
+    from spectramr.infrastructure.physics.dc_settings import resolve_effective_dc
+    from spectramr.infrastructure.validation.config_health_checker import ConfigHealthChecker
+
+    generator_disabled = canonical_dc_method(spelling) == "none"
+    config = SimpleNamespace(
+        model=SimpleNamespace(model_kwargs={"dc_method": spelling}),
+        physics=None,
+    )
+    settings_disabled = not resolve_effective_dc(config).enabled
+    audit = SimpleNamespace(
+        model=SimpleNamespace(model_kwargs={"dc_method": spelling}),
+        physics=SimpleNamespace(data_consistency=SimpleNamespace(enabled=True)),
+    )
+    result = ConfigHealthChecker().check_dc_method_physics_consistency(audit)
+    audit_disabled = not result.passed and "disable sentinel" in result.message
+    assert generator_disabled == settings_disabled == audit_disabled, (
+        generator_disabled,
+        settings_disabled,
+        audit_disabled,
+    )
+
+
+class TestSoftDCInterleavedMask:
+    """A real-stacked mask (R0, I0, R1, I1, ...) must reach coil c through channel 2c."""
+
+    @staticmethod
+    def _stack(z: torch.Tensor) -> torch.Tensor:
+        return torch.stack([z.real, z.imag], dim=2).flatten(1, 2)
+
+    def test_coil_varying_masks_reach_their_own_coils(self) -> None:
+        """PLANTED: slicing the first C channels gave coil 1 coil 0's imag-channel copy of the mask
+        and coil 2 coil 1's -- unmeasured bins of coils 2-3 moved toward a zero "measurement"."""
+        from spectramr.infrastructure.physics.data_consistency import SoftDataConsistency
+
+        torch.manual_seed(0)
+        B, C, H, W = 1, 4, 8, 8
+        k_pred = torch.randn(B, C, H, W, dtype=torch.complex64)
+        y = torch.randn(B, C, H, W, dtype=torch.complex64)
+        coil_masks = torch.zeros(B, C, H, W)
+        for c in range(C):
+            coil_masks[:, c, :, c::C] = 1.0  # each coil samples different columns
+        mask8 = coil_masks.repeat_interleave(2, dim=1)  # real-stacked, one copy per R/I channel
+        dc = SoftDataConsistency(lambda_init=1.0, learnable=False)
+        out = dc(self._stack(k_pred), measured_kspace=self._stack(y), mask=mask8, is_kspace_domain=True)
+        k_out = torch.complex(out[:, 0::2], out[:, 1::2])
+        unmeasured = coil_masks == 0
+        torch.testing.assert_close(k_out[unmeasured], k_pred[unmeasured])
+        lam = float(dc.lam)
+        measured = coil_masks > 0
+        torch.testing.assert_close(k_out[measured], ((k_pred + lam * y) / (1 + lam))[measured])
+
+    def test_a_mask_of_unexplained_width_is_refused(self) -> None:
+        from spectramr.infrastructure.physics.data_consistency import SoftDataConsistency
+
+        dc = SoftDataConsistency(lambda_init=1.0, learnable=False)
+        z = torch.zeros(1, 8, 4, 4)
+        with pytest.raises(ValueError, match="3 channels"):
+            dc(z, measured_kspace=z, mask=torch.ones(1, 3, 4, 4), is_kspace_domain=True)
+
+
+class TestNoiseEstimatorIsUnbiased:
+    """One owner for sigma^2: the parent estimator returns the mean noise power at any coil count."""
+
+    @staticmethod
+    def _noise_power(coils: int, sigma2: float, seed: int = 0) -> torch.Tensor:
+        gen = torch.Generator().manual_seed(seed)
+        n = torch.complex(
+            torch.randn(1, coils, 256, 256, generator=gen), torch.randn(1, coils, 256, 256, generator=gen)
+        ) * (sigma2 / 2) ** 0.5
+        return (n.abs() ** 2).mean(dim=1, keepdim=True)
+
+    @pytest.mark.parametrize("coils", (1, 4))
+    def test_pure_noise_gives_sigma2_within_3_percent(self, coils):
+        """PLANTED: the median alone reads x0.69 at one coil and x0.92 at four."""
+        power = self._noise_power(coils, 0.5)
+        mask = torch.ones(1, 1, 256, 256)
+        dc = NoiseAdaptiveDataConsistency()
+        est = float(dc.estimate_noise_variance(power, mask, coils))
+        assert abs(est / 0.5 - 1.0) < 0.03
+        raw_median = float(power.flatten()[dc.noise_region(mask).flatten()].median())
+        assert raw_median / 0.5 < 0.95  # what the uncorrected estimator returned
+
+    def test_the_wiener_layer_uses_the_same_estimate(self):
+        from spectramr.infrastructure.physics.wiener_gain_dc import WienerGainDataConsistency
+
+        gen = torch.Generator().manual_seed(1)
+        y = torch.complex(torch.randn(1, 4, 64, 64, generator=gen), torch.randn(1, 4, 64, 64, generator=gen))
+        support = torch.ones(1, 1, 64, 64)
+        layer = WienerGainDataConsistency(log_scaled=False)
+        stacked = torch.stack([y.real, y.imag], dim=2).flatten(1, 2)
+        wiener = layer._trajectory_sigma2(stacked, support, y, support)
+        parent = NoiseAdaptiveDataConsistency().estimate_noise_variance((y.abs() ** 2).mean(1, keepdim=True), support, 4)
+        torch.testing.assert_close(wiener, parent)
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+    def test_the_estimate_does_not_sync(self):
+        mask = _central_band(4).cuda()
+        power = _power().cuda()
+        dc = NoiseAdaptiveDataConsistency()
+        dc.estimate_noise_variance(power, mask, 1)  # coordinate cache
+        torch.cuda.synchronize()
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            dc.estimate_noise_variance(power, mask, 1)
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
+
+
+class TestAdaptiveLayersBlendOnLinearKspace:
+    """adaptive/kan_adaptive under log scaling commute with the compression, like the other blends."""
+
+    @staticmethod
+    def _inputs():
+        from spectramr.data.normalization.kspace_log import compress_kspace_log
+
+        gen = torch.Generator().manual_seed(3)
+        pred = torch.randn(2, 8, 16, 16, generator=gen) * 3.0
+        y = torch.randn(2, 8, 16, 16, generator=gen) * 3.0
+        mask = torch.zeros(2, 1, 16, 16)
+        mask[..., ::3] = 1.0
+        mask[..., 6:10] = 1.0
+        return pred, y, mask, compress_kspace_log(pred, channel_dim=1), compress_kspace_log(y, channel_dim=1)
+
+    @pytest.mark.parametrize("kind", ("adaptive", "kan_adaptive"))
+    def test_compressed_call_equals_compressed_linear_result(self, kind):
+        """PLANTED: without log_scaled the layer blended log1p values (5.9e-2 off)."""
+        from spectramr.data.normalization.kspace_log import compress_kspace_log
+        from spectramr.infrastructure.physics.kan_data_consistency import KANAdaptiveDataConsistency
+
+        torch.manual_seed(0)
+        layer = AdaptiveDataConsistency() if kind == "adaptive" else KANAdaptiveDataConsistency()
+        pred, y, mask, pred_c, y_c = self._inputs()
+        with torch.no_grad():
+            reference = compress_kspace_log(layer(pred, y, mask, is_kspace_domain=True), channel_dim=1)
+            layer.log_scaled = True
+            out = layer(pred_c, y_c, mask, is_kspace_domain=True)
+            torch.testing.assert_close(out, reference, rtol=1e-5, atol=1e-6)
+            layer.log_scaled = False
+            stale = layer(pred_c, y_c, mask, is_kspace_domain=True)
+        assert (stale - reference).abs().max() > 1e-3
+
+    def test_kan_trust_ignores_unmeasured_bins(self):
+        """PLANTED: the log-magnitude scale was taken over unmeasured zeros too."""
+        from spectramr.infrastructure.physics.kan_data_consistency import KANAdaptiveDataConsistency
+
+        torch.manual_seed(0)
+        layer = KANAdaptiveDataConsistency()
+        _, y, mask, _, _ = self._inputs()
+        yc = torch.complex(y[:, 0::2], y[:, 1::2])
+        other = yc.clone()
+        other[mask.expand_as(other) == 0] = 0.0  # zero-filled unmeasured bins
+        with torch.no_grad():
+            lam_a = layer._compute_lambda(yc, mask)
+            lam_b = layer._compute_lambda(other, mask)
+        measured = mask.expand_as(lam_a) > 0
+        torch.testing.assert_close(lam_a[measured], lam_b[measured])
+
+
+class TestHardDCMaskPerCoefficient:
+    """Hard DC observes a coefficient as a whole, whatever layout its mask arrives in."""
+
+    def test_interleaved_mask_with_differing_halves_pins_whole_coefficients(self):
+        """PLANTED: per-real-channel masking left half a coefficient unpinned (error 1.02)."""
+        torch.manual_seed(0)
+        rec = torch.randn(1, 4, 8, 8)
+        obs = torch.randn(1, 4, 8, 8)
+        mask = torch.zeros(1, 4, 8, 8)
+        mask[:, 0, :, ::2] = 1.0  # Re of coil 0 says observed, Im of coil 0 says not
+        mask[:, 3, :, 1::2] = 1.0  # Im of coil 1 only
+        out = HardDataConsistency()(rec, kspace_obs=obs, mask=mask, is_kspace_domain=True)
+        coil0 = mask[:, 0].bool()
+        coil1 = mask[:, 3].bool()
+        torch.testing.assert_close(out[:, 0][coil0], obs[:, 0][coil0])
+        torch.testing.assert_close(out[:, 1][coil0], obs[:, 1][coil0])
+        torch.testing.assert_close(out[:, 2][coil1], obs[:, 2][coil1])
+        torch.testing.assert_close(out[:, 3][coil1], obs[:, 3][coil1])
+
+    def test_a_per_coil_mask_reaches_both_halves(self):
+        rec = torch.zeros(1, 4, 8, 8)
+        obs = torch.ones(1, 4, 8, 8)
+        mask = torch.zeros(1, 2, 8, 8)
+        mask[:, 0, :, :4] = 1.0
+        mask[:, 1, :, 4:] = 1.0
+        out = HardDataConsistency()(rec, kspace_obs=obs, mask=mask, is_kspace_domain=True)
+        torch.testing.assert_close(out[:, 0:2], mask[:, :1].expand(1, 2, 8, 8))
+        torch.testing.assert_close(out[:, 2:4], mask[:, 1:].expand(1, 2, 8, 8))
+
+
+class TestExplicitImageDomainIsHonoured:
+    """``is_kspace_domain=False`` selects the image path; only ``None`` infers."""
+
+    def test_hard_dc_explicit_false_takes_the_image_path(self):
+        from spectramr.infrastructure.physics.data_consistency import HardDataConsistency
+        from spectramr.infrastructure.physics.fft_ops import ifft2c
+
+        torch.manual_seed(0)
+        truth = torch.complex(torch.randn(1, 1, 8, 8), torch.randn(1, 1, 8, 8))
+        kspace = fft2c(truth)
+        mask = torch.ones(1, 1, 8, 8)
+        image = torch.randn(1, 2, 8, 8)  # real/imag image, even channel count
+        out = HardDataConsistency()(image, kspace, mask, is_kspace_domain=False)
+        # Full mask on the image path returns the measured image, interleaved.
+        expected = ifft2c(kspace)
+        assert torch.allclose(out[:, 0], expected.real[:, 0], atol=1e-5)
+        assert torch.allclose(out[:, 1], expected.imag[:, 0], atol=1e-5)
+
+    def test_hard_dc_default_still_infers_kspace(self):
+        from spectramr.infrastructure.physics.data_consistency import HardDataConsistency
+
+        k_pred = torch.randn(1, 2, 8, 8)
+        k_obs = torch.randn(1, 2, 8, 8)
+        out = HardDataConsistency()(k_pred, k_obs, torch.ones(1, 1, 8, 8))
+        assert torch.equal(out, k_obs)
+
+
+@pytest.mark.parametrize("hw", [(16, 16), (15, 17)], ids=str)
+def test_adaptive_dc_full_trust_returns_the_sense_combined_image(hw) -> None:
+    """With smaps, mask = 1 and lambda = 1 the output is the SENSE image of the measurement.
+
+    The measurement is ``fft2c(x * S)``, so the SENSE combine returns ``x`` when
+    ``sum_c |S_c|^2 = 1``. A half-FOV-shifted coil operator returned ``x`` rolled by
+    ``N // 2`` instead.
+    """
+    torch.manual_seed(0)
+    x = torch.randn(1, 1, *hw, dtype=torch.complex64)
+    smaps = torch.randn(1, 4, *hw, dtype=torch.complex64)
+    smaps = smaps / smaps.abs().pow(2).sum(1, keepdim=True).sqrt()
+    dc = AdaptiveDataConsistency().eval()
+    last = dc.noise_estimator[-2]
+    with torch.no_grad():
+        last.weight.zero_()
+        last.bias.fill_(50.0)  # sigmoid(50) == 1.0 in float32
+        out = dc(
+            torch.zeros_like(x),
+            measured_kspace=fft2c(x * smaps),
+            mask=torch.ones(1, 1, *hw),
+            sensitivity_maps=smaps,
+            is_kspace_domain=False,
+        )
+    assert torch.allclose(out, x, atol=1e-5)
+
+
+class TestNoiseAdaptiveLayersNeedTheMeasurement:
+    """A noise-adaptive blend handed no measurement raises; returning the prediction skipped DC."""
+
+    @pytest.mark.parametrize("layer_cls", [NoiseAdaptiveDataConsistency, NoiseAdjustedDataConsistency])
+    def test_a_missing_measurement_raises(self, layer_cls):
+        layer = layer_cls(log_scaled=False)
+        pred = torch.randn(1, 2, 8, 8)
+        with pytest.raises(ValueError, match="needs the measured k-space"):
+            layer(pred, None, torch.ones(1, 1, 8, 8), is_kspace_domain=True)
+        with pytest.raises(ValueError, match="needs the measured k-space"):
+            layer(pred, pred, None, is_kspace_domain=True)
+
+
+def test_noise_adaptive_coord_order_is_spectramr_io_and_matches_stable_torch():
+    from tests.utils.select_spy import observe_select
+
+    dc = NoiseAdaptiveDataConsistency(beta=1.0)
+    with observe_select() as calls:
+        dc._build_coords(6, 8, torch.device("cpu"))
+    assert calls == ["select:argsort", "select:argsort"]
+    r = dc._coord_radius.flatten()
+    want = torch.argsort(r, descending=True, stable=True)
+    assert torch.equal(dc._coord_order, want)
+    assert torch.equal(dc._coord_rank, torch.argsort(want))

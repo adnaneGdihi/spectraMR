@@ -60,7 +60,6 @@ HEAVY_PIPELINES: frozenset[str] = frozenset(
         "sanity_check",
         "experiment",
         "infer",
-        "infer_dataset",
         "predict",
         "validate",
         "evaluate",
@@ -70,6 +69,7 @@ HEAVY_PIPELINES: frozenset[str] = frozenset(
         "distributed",
         "campaign",
         "probe",
+        "checkpoint_op",
         # PGGS reconstruction (Gaussian splatting + latent diffusion + test-time
         # optimisation) runs models; ungated it fell back to CPU without an opt-in.
         "pggs",
@@ -125,11 +125,10 @@ def cpu_opt_in_from_env(environ: Mapping[str, str] | None = None) -> bool:
 
 
 def _validate_cuda_spec(spec: str) -> None:
-    """Reject ``cuda:x`` — a malformed index must not resolve to device 0."""
-    if ":" not in spec:
-        return
-    _, _, index = spec.partition(":")
-    if not index.isdigit():
+    """Accept only ``cuda`` and ``cuda:<ASCII digits>``; ``cuda:x`` must not resolve to device 0."""
+    name, sep, index = spec.partition(":")
+    # str.isdigit alone accepts "²" and "٣", which torch.device cannot parse.
+    if name != "cuda" or (sep and not (index.isascii() and index.isdigit())):
         raise ValueError(f"Malformed CUDA device {spec!r}; expected 'cuda' or 'cuda:<int>'.")
 
 
@@ -258,10 +257,24 @@ def resolve_torch_device(
     except AttributeError:  # torch build without MPS
         mps_available = False
 
-    return resolve_compute_device(
+    decision = resolve_compute_device(
         requested,
         pipeline=pipeline,
         cuda_available=bool(torch.cuda.is_available()),
         mps_available=mps_available,
         source=source,
     )
+    # The pure policy cannot know how many devices there are; ``cuda:7`` on a 2-GPU node is a
+    # broken request, not a device, so it raises here rather than at the first tensor.
+    if decision.device.startswith("cuda:"):
+        index, count = int(decision.device.split(":", 1)[1]), torch.cuda.device_count()
+        if index >= count:
+            raise AcceleratorRequiredError(
+                f"device={decision.device!r} was requested for the {pipeline!r} pipeline, but "
+                f"this process sees {count} CUDA device(s) (valid: cuda:0..cuda:{count - 1})."
+            )
+    # The device is handed to spectramr_io here, once: a CUDA run on a cuda-less wheel raises now.
+    from spectramr.core.io_device import require_io_serves
+
+    require_io_serves(decision.device)
+    return decision

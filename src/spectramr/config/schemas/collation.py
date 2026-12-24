@@ -30,7 +30,7 @@ class CollationConfigSchema(BaseModel):
         - 'robust': Fallback strategy with None filtering
         - 'graph': PyTorch Geometric graph batching
         - 'sequence': Variable-length sequence padding
-        - 'mixed': Multi-modal data collation
+        - 'flow': Stacks the complex k-space slice dicts of 'flow_synthetic'
 
     Example YAML:
         ```yaml
@@ -40,6 +40,7 @@ class CollationConfigSchema(BaseModel):
             padding_mode: "zeros"       # Pad with zeros
             padding_value: 0.0          # Value for padding
             allow_variable_shapes: false
+            train_unequal_extents: raise  # or pad: zero-pad unequal train samples
             squeeze_depth_dim: null     # Auto-derive from patch_size
             validate_nans: true         # Safety check
             log_strategy_selection: true
@@ -68,9 +69,9 @@ class CollationConfigSchema(BaseModel):
             "slab",
             "graph",
             "sequence",
-            "mixed",
             "robust",
             "physics",
+            "flow",
             # "universal" removed 2026-08-09. CollateStrategyFactory has no such
             # class and COMPATIBILITY_MAP dropped it (audit A8), but this Literal
             # -- the vocabulary a YAML is actually validated against -- kept
@@ -85,7 +86,7 @@ class CollationConfigSchema(BaseModel):
             "Collation strategy name. Options: 'image' (general tensor collation), "
             "'slab' (2.5D mode), 'physics' (non-Cartesian), "
             "'robust' (fallback), 'graph' (PyG), 'sequence' (variable-length), "
-            "'mixed' (multi-modal). If None, auto-selected based on dataset_type and enable_slab_mode."
+            "'flow' (flow_synthetic). If None, auto-selected based on dataset_type and enable_slab_mode."
         ),
     )
 
@@ -135,6 +136,18 @@ class CollationConfigSchema(BaseModel):
         ),
     )
 
+    train_unequal_extents: Literal["raise", "pad"] = Field(
+        default="raise",
+        description=(
+            "What the TRAINING collate does when samples in one batch differ in "
+            "spatial extent. 'raise' refuses the batch and names the shapes; "
+            "'pad' zero-pads to the batch maximum. Training has no un-pad step and "
+            "no loss mask, so padded zeros enter the loss as real pixels. "
+            "Validation always pads and un-pads (split_padded_batches). "
+            "Only used when strategy='image' or 'slab'."
+        ),
+    )
+
     squeeze_depth_dim: bool | None = Field(
         default=None,
         description=(
@@ -170,6 +183,24 @@ class CollationConfigSchema(BaseModel):
     )
 
     # ========== Validators ==========
+
+    @field_validator("strategy", mode="before")
+    @classmethod
+    def refuse_removed_strategy(cls, v: object) -> object:
+        """``mixed`` was schema-legal but ``CollateStrategyFactory`` could not build it."""
+        if v == "mixed":
+            valid = sorted(
+                a
+                for a in typing.get_args(
+                    typing.get_args(cls.model_fields["strategy"].annotation)[0]
+                )
+                if isinstance(a, str)
+            )
+            raise ValueError(
+                "data.collation.strategy: 'mixed' was removed because it could never be built "
+                f"from a config (it needs a per-modality strategies dict). Valid options: {valid}"
+            )
+        return v
 
     @field_validator("strategy")
     @classmethod

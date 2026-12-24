@@ -11,13 +11,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 
-try:
-    from spectramr.infrastructure.physics.m4_operator import Operator_A_m4
-
-    M4_OPERATOR_AVAILABLE = True
-except ImportError:
-    M4_OPERATOR_AVAILABLE = False
-
+from spectramr.infrastructure.physics.m4_operator import Operator_A_m4
 from spectramr.models.blocks.swin import SwinBlock
 from spectramr.models.registry import register_model
 
@@ -133,7 +127,6 @@ class PMAVarNet(nn.Module):
         in_channels: int = 1,
         out_channels: int = 1,
         num_cascades: int = 10,
-        **kwargs: Any,
     ) -> None:
         super().__init__()
         self.num_cascades = num_cascades
@@ -141,10 +134,7 @@ class PMAVarNet(nn.Module):
         self.out_channels = out_channels
 
         # The exact mathematical physics operator
-        if M4_OPERATOR_AVAILABLE:
-            self.operator = Operator_A_m4()
-        else:
-            self.operator = None
+        self.operator = Operator_A_m4()
 
         # Learnable step size parameter per cascade
         self.eta = nn.ParameterList([nn.Parameter(torch.tensor(0.1)) for _ in range(num_cascades)])
@@ -169,26 +159,10 @@ class PMAVarNet(nn.Module):
                     Optionally 'y_meas'.
 
         Returns:
-            Reconstructed image [B, N_con, H, W].
-
-        forward method for PMAVarNet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Reconstructed image [B, N_con, H, W]."""
         # Parse inputs
         y_meas = kwargs.get("y_meas", x)  # [B, N_con, Nc, N_k]
         maps_dict = kwargs.get("maps_dict", {})
-
-        if self.operator is None:
-            raise RuntimeError("Operator_A_m4 is required for PMAVarNet.")
 
         B, N_con, Nc, N_k = y_meas.shape
 

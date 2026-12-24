@@ -12,12 +12,14 @@ Architecture:
 - Random patch masking during pretraining
 """
 
+from collections.abc import Sequence
 from typing import ClassVar
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
+from spectramr.core.seeding import generator_from_seed
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
 
@@ -32,14 +34,6 @@ class PatchEmbed3D(nn.Module):
         in_channels: int = 1,
         embed_dim: int = 768,
     ):
-        """__init__.
-
-        Args:
-            img_size (tuple[int, int, int]): Description.
-            patch_size (tuple[int, int, int]): Description.
-            in_channels (int): Description.
-            embed_dim (int): Description.
-        """
         super().__init__()
         # Normalize scalars/lists to 3-tuples
         if isinstance(img_size, int):
@@ -75,20 +69,7 @@ class PatchEmbed3D(nn.Module):
         self.norm = nn.LayerNorm(embed_dim)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Embed 3D patches. Handles both 4D [B,C,H,W] and 5D [B,C,H,W,D] inputs.
-
-        forward method for PatchEmbed3D.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Embed 3D patches. Handles both 4D [B,C,H,W] and 5D [B,C,H,W,D] inputs."""
         # Auto-expand 2D [B,C,H,W] → 3D [B,C,H,W,1] for Conv3d compatibility
         if x.dim() == 4:
             x = x.unsqueeze(-1)
@@ -111,16 +92,6 @@ class Attention(nn.Module):
         attn_drop: float = 0.0,
         proj_drop: float = 0.0,
     ):
-        """__init__.
-
-        Args:
-            dim (int): Description.
-            num_heads (int): Description.
-            qkv_bias (bool): Description.
-            qk_scale (Optional[float]): Description.
-            attn_drop (float): Description.
-            proj_drop (float): Description.
-        """
         super().__init__()
         self.num_heads = num_heads
         head_dim = dim // num_heads
@@ -132,25 +103,6 @@ class Attention(nn.Module):
         self.proj_drop = nn.Dropout(proj_drop)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for Attention.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         B, N, C = x.shape
         qkv = (
             self.qkv(x).reshape(B, N, 3, self.num_heads, C // self.num_heads).permute(2, 0, 3, 1, 4)
@@ -173,36 +125,11 @@ class DropPath(nn.Module):
     """
 
     def __init__(self, drop_prob: float = 0.0, scale_by_keep: bool = True):
-        """__init__.
-
-        Args:
-            drop_prob (float): Description.
-            scale_by_keep (bool): Description.
-        """
         super().__init__()
         self.drop_prob = drop_prob
         self.scale_by_keep = scale_by_keep
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for DropPath.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         if self.drop_prob == 0.0 or not self.training:
             return x
 
@@ -233,20 +160,6 @@ class MaeTransformerBlock(nn.Module):
         act_layer: nn.Module = nn.GELU,
         norm_layer: nn.Module = nn.LayerNorm,
     ):
-        """__init__.
-
-        Args:
-            dim (int): Description.
-            num_heads (int): Description.
-            mlp_ratio (float): Description.
-            qkv_bias (bool): Description.
-            qk_scale (Optional[float]): Description.
-            drop (float): Description.
-            attn_drop (float): Description.
-            drop_path (float): Description.
-            act_layer (nn.Module): Description.
-            norm_layer (nn.Module): Description.
-        """
         super().__init__()
         self.norm1 = norm_layer(dim)
         self.attn = Attention(
@@ -269,25 +182,6 @@ class MaeTransformerBlock(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for MaeTransformerBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = x + self.drop_path(self.attn(self.norm1(x)))
         x = x + self.drop_path(self.mlp(self.norm2(x)))
         return x
@@ -304,15 +198,6 @@ class ViTEncoder(nn.Module):
         mlp_ratio: float = 4.0,
         num_patches: int = 512,
     ):
-        """__init__.
-
-        Args:
-            embed_dim (int): Description.
-            depth (int): Description.
-            num_heads (int): Description.
-            mlp_ratio (float): Description.
-            num_patches (int): Description.
-        """
         super().__init__()
         self.cls_token = nn.Parameter(torch.zeros(1, 1, embed_dim))
         self.pos_embed = nn.Parameter(torch.zeros(1, num_patches + 1, embed_dim))
@@ -338,45 +223,14 @@ class ViTEncoder(nn.Module):
         self.initialize_weights()
 
     def initialize_weights(self):
-        # Weight initialization handled by centralized weight_initialization module
-        """initialize_weights.
-
-        Returns:
-            Any: Description.
-        """
+        # No-op: the layers keep PyTorch's default initialisation.
         pass
 
     def _init_weights(self, m):
-        # Weight initialization handled by centralized weight_initialization module
-        """_init_weights.
-
-        Args:
-            m (Any): Description.
-        Returns:
-            Any: Description.
-        """
+        # No-op: the layers keep PyTorch's default initialisation.
         pass
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for ViTEncoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.encode_positioned(x + self.pos_embed[:, 1 : x.shape[1] + 1, :])
 
     def encode_positioned(self, x: torch.Tensor) -> torch.Tensor:
@@ -408,17 +262,6 @@ class MAEEncoder(nn.Module):
         num_heads: int = 12,
         mlp_ratio: float = 4.0,
     ):
-        """__init__.
-
-        Args:
-            img_size (tuple[int, int, int]): Description.
-            patch_size (tuple[int, int, int]): Description.
-            in_channels (int): Description.
-            embed_dim (int): Description.
-            depth (int): Description.
-            num_heads (int): Description.
-            mlp_ratio (float): Description.
-        """
         super().__init__()
         self.patch_embed = PatchEmbed3D(
             img_size=img_size,
@@ -435,21 +278,7 @@ class MAEEncoder(nn.Module):
         )
 
     def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-        """Forward pass with masking.
-
-        forward method for MAEEncoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass with masking."""
         # Embed all patches
         x = self.patch_embed(x)  # (B, num_patches, embed_dim)
 
@@ -483,73 +312,59 @@ class MAEGenerator(nn.Module, IGenerator):
 
     def __init__(
         self,
-        img_size: tuple[int, int, int] = (64, 64, 64),
+        image_size: tuple[int, int, int] = (64, 64, 64),
         patch_size: tuple[int, int, int] = (16, 16, 16),
         in_channels: int = 1,
-        embed_dim: int = 768,
+        embedding_dim: int = 768,
         encoder_depth: int = 12,
         decoder_depth: int = 8,
         num_heads: int = 12,
         mlp_ratio: float = 4.0,
         mask_ratio: float = 0.75,
-        **kwargs,
     ):
-        """__init__.
-
-        Args:
-            img_size (tuple[int, int, int]): Description.
-            patch_size (tuple[int, int, int]): Description.
-            in_channels (int): Description.
-            embed_dim (int): Description.
-            encoder_depth (int): Description.
-            decoder_depth (int): Description.
-            num_heads (int): Description.
-            mlp_ratio (float): Description.
-            mask_ratio (float): Description.
-        """
         super().__init__()
         # Normalize scalars/lists to 3-tuples
-        if isinstance(img_size, int):
-            img_size = (img_size, img_size, img_size)
-        elif isinstance(img_size, (list, tuple)) and len(img_size) == 2:
-            img_size = (img_size[0], img_size[1], 1)
-        img_size = tuple(img_size)
+        if isinstance(image_size, int):
+            image_size = (image_size, image_size, image_size)
+        elif isinstance(image_size, (list, tuple)) and len(image_size) == 2:
+            image_size = (image_size[0], image_size[1], 1)
+        image_size = tuple(image_size)
         if isinstance(patch_size, int):
             patch_size = (patch_size, patch_size, patch_size)
         elif isinstance(patch_size, (list, tuple)) and len(patch_size) == 2:
             patch_size = (patch_size[0], patch_size[1], 1)
         patch_size = tuple(patch_size)
         # [FIX] Clamp depth patch to img depth when img is 2D (depth=1)
-        if img_size[2] == 1 and patch_size[2] > 1:
+        if image_size[2] == 1 and patch_size[2] > 1:
             patch_size = (patch_size[0], patch_size[1], 1)
-        self.img_size = img_size
+        self.img_size = image_size
         self.patch_size = patch_size
         self.in_channels = in_channels
-        self.embed_dim = embed_dim
+        self.embed_dim = embedding_dim
         self.mask_ratio = mask_ratio
 
         # Encoder
         self.encoder = MAEEncoder(
-            img_size=img_size,
+            img_size=image_size,
             patch_size=patch_size,
             in_channels=in_channels,
-            embed_dim=embed_dim,
+            embed_dim=embedding_dim,
             depth=encoder_depth,
             num_heads=num_heads,
             mlp_ratio=mlp_ratio,
         )
 
         # Decoder
-        self.decoder_embed = nn.Linear(embed_dim, embed_dim, bias=True)
-        self.mask_token = nn.Parameter(torch.zeros(1, 1, embed_dim))
+        self.decoder_embed = nn.Linear(embedding_dim, embedding_dim, bias=True)
+        self.mask_token = nn.Parameter(torch.zeros(1, 1, embedding_dim))
         self.decoder_pos_embed = nn.Parameter(
-            torch.zeros(1, self.encoder.patch_embed.num_patches + 1, embed_dim),
+            torch.zeros(1, self.encoder.patch_embed.num_patches + 1, embedding_dim),
         )
 
         self.decoder_blocks = nn.ModuleList(
             [
                 MaeTransformerBlock(
-                    dim=embed_dim,
+                    dim=embedding_dim,
                     num_heads=num_heads,
                     mlp_ratio=mlp_ratio,
                     qkv_bias=True,
@@ -562,10 +377,10 @@ class MAEGenerator(nn.Module, IGenerator):
             ],
         )
 
-        self.decoder_norm = nn.LayerNorm(embed_dim)
+        self.decoder_norm = nn.LayerNorm(embedding_dim)
         patch_size = self.encoder.patch_embed.patch_size
         self.decoder_pred = nn.Linear(
-            embed_dim,
+            embedding_dim,
             patch_size[0] * patch_size[1] * patch_size[2] * in_channels,
             bias=True,
         )
@@ -573,23 +388,11 @@ class MAEGenerator(nn.Module, IGenerator):
         self.initialize_weights()
 
     def initialize_weights(self):
-        # Weight initialization handled by centralized weight_initialization module
-        """initialize_weights.
-
-        Returns:
-            Any: Description.
-        """
+        # No-op: the layers keep PyTorch's default initialisation.
         pass
 
     def _init_weights(self, m):
-        # Weight initialization handled by centralized weight_initialization module
-        """_init_weights.
-
-        Args:
-            m (Any): Description.
-        Returns:
-            Any: Description.
-        """
+        # No-op: the layers keep PyTorch's default initialisation.
         pass
 
     def patchify(self, imgs: torch.Tensor) -> torch.Tensor:
@@ -627,8 +430,9 @@ class MAEGenerator(nn.Module, IGenerator):
         self,
         x: torch.Tensor,
         mask_ratio: float,
+        mask_seed: int | Sequence[int] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Apply random masking to patches."""
+        """Apply random masking to patches; ``mask_seed`` pins the draw, one seed per sample if a sequence."""
         N, L, D = x.shape  # batch, length, dim
         len_keep = int(L * (1 - mask_ratio))
         if len_keep >= L:
@@ -636,7 +440,18 @@ class MAEGenerator(nn.Module, IGenerator):
             ids_restore = torch.arange(L, device=x.device).expand(N, L)
             return x, torch.zeros(N, L, device=x.device), ids_restore
 
-        noise = torch.rand(N, L, device=x.device)  # noise in [0, 1]
+        if isinstance(mask_seed, Sequence):
+            if len(mask_seed) != N:
+                raise ValueError(f"mask_seed needs one seed per sample ({N}); got {len(mask_seed)}.")
+            streams = [generator_from_seed(int(s), x.device) for s in mask_seed]
+            noise = torch.stack([torch.rand(L, device=x.device, generator=g) for g in streams])
+        else:
+            stream = (
+                None
+                if mask_seed is None
+                else generator_from_seed(int(mask_seed), x.device)
+            )
+            noise = torch.rand(N, L, device=x.device, generator=stream)  # noise in [0, 1]
 
         # Sort noise for each sample
         # ascend: small is keep, large is remove
@@ -658,13 +473,14 @@ class MAEGenerator(nn.Module, IGenerator):
         self,
         x: torch.Tensor,
         mask_ratio: float,
+        mask_seed: int | Sequence[int] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Forward pass through encoder with masking."""
         vit = self.encoder.encoder
         # Positions are added before masking so each visible patch keeps its spatial embedding.
         x = self.encoder.patch_embed(x)
         x = x + vit.pos_embed[:, 1 : x.shape[1] + 1, :]
-        x, mask, ids_restore = self.random_masking(x, mask_ratio)
+        x, mask, ids_restore = self.random_masking(x, mask_ratio, mask_seed)
         x = vit.encode_positioned(x)
 
         return x, mask, ids_restore
@@ -715,33 +531,21 @@ class MAEGenerator(nn.Module, IGenerator):
         Args:
             x: Input tensor [B, C, H, W, D] or [B, C, H, W]
             **kwargs: ``disable_spatial_masking=True`` encodes every patch (the
-                      k-space MAE path masks the input itself); other keys from the
-                      strategy dispatch (``batch``, ``iteration``) are ignored.
-
-        forward method for MAEGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+                      k-space MAE path masks the input itself); ``mask_seed`` pins the patch draw; other keys from the
+                      strategy dispatch (``batch``, ``iteration``) are ignored."""
         ratio = 0.0 if kwargs.get("disable_spatial_masking", False) else self.mask_ratio
-        return self.generate(x, mask_ratio=ratio)
+        return self.generate(x, mask_ratio=ratio, mask_seed=kwargs.get("mask_seed"))
 
     def generate(
         self,
         x: torch.Tensor,
         mask_ratio: float | None = None,
+        mask_seed: int | Sequence[int] | None = None,
         **kwargs,
     ) -> torch.Tensor:
         """Generate reconstruction from input."""
         mask_ratio = mask_ratio if mask_ratio is not None else self.mask_ratio
-        latent, mask, ids_restore = self.forward_encoder(x, mask_ratio)
+        latent, _mask, ids_restore = self.forward_encoder(x, mask_ratio, mask_seed)
         pred = self.unpatchify(self.forward_decoder(latent, ids_restore))
         # A 2-D [B,C,H,W] input is embedded as depth 1; return it at the input's rank so a
         # loss against the 4-D target does not broadcast to [B,B,H,W,W].
@@ -761,11 +565,6 @@ class MAEGenerator(nn.Module, IGenerator):
         return "mae_mri"
 
     def __repr__(self) -> str:
-        """__repr__.
-
-        Returns:
-            str: Description.
-        """
         return (
             f"MAEGenerator(name={self.name}, "
             f"img_size={self.img_size}, "

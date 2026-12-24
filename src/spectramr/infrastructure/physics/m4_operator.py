@@ -7,20 +7,14 @@ adjoint A_m4^H as a differentiable nn.Module.
 from __future__ import annotations
 
 import logging
+from typing import ClassVar
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
-
-try:
-    import torchkbnufft as tkbn
-
-    TORCHKBNUFFT_AVAILABLE = True
-except ImportError:
-    TORCHKBNUFFT_AVAILABLE = False
-    tkbn = None
+from spectramr.infrastructure.physics.nufft import dispatch as nufft_dispatch
 
 logger = logging.getLogger(__name__)
 
@@ -109,25 +103,25 @@ class Operator_A_m4(nn.Module):
     .. math::
 
         \\mathcal{O}_{A\\_m4}(x) = \\mathcal{F}_{NUFFT}(x \\odot S \\odot e^{-i \\gamma B_0 t} \\odot \\sin(\alpha))"""
+    IS_PHYSICS_MODULE: ClassVar[bool] = True
+
 
     def __init__(
         self,
         im_size: tuple[int, int] = (256, 256),
         readout_time: float = 0.005,
         norm_nufft: bool = True,
+        nufft_backend: str = nufft_dispatch.DEFAULT,
     ) -> None:
         super().__init__()
         self.im_size = im_size
         self.readout_time = readout_time
-        # torchkbnufft >=1.4 removed `norm` from __init__;
-        # it must be passed at forward-time instead.
-        self._nufft_norm: str | None = "ortho" if norm_nufft else None
-
-        if TORCHKBNUFFT_AVAILABLE:
-            self.nufft = tkbn.KbNufft(im_size=im_size)
-            self.adjnufft = tkbn.KbNufftAdjoint(im_size=im_size)
-        else:
-            logger.warning("TorchKbNufft not found. M4 Operator will fail on execution.")
+        nufft_dispatch.check(nufft_backend)
+        self.nufft_backend = nufft_backend
+        self._nufft_norm = "ortho" if norm_nufft else "none"
+        self._register_load_state_dict_pre_hook(
+            nufft_dispatch.drop_retired_tables("nufft", "adjnufft")
+        )
 
     def forward(
         self,
@@ -152,21 +146,7 @@ class Operator_A_m4(nn.Module):
                 - dcf: [B, 1, N_k] density compensation (optional)
 
         Returns:
-            Simulated k-space y [B, Nc, N_k]
-
-        forward method for Operator_A_m4.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x_tissue (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            maps_dict (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Simulated k-space y [B, Nc, N_k]"""
         # 1. Flip Angle Shading (Task 4.8)
         if "alpha" in maps_dict and maps_dict["alpha"] is not None:
             x = x_tissue * torch.sin(maps_dict["alpha"])
@@ -195,10 +175,7 @@ class Operator_A_m4(nn.Module):
             return kx
 
         _reject_mask_off_grid(maps_dict)
-        if not TORCHKBNUFFT_AVAILABLE:
-            raise RuntimeError("TorchKbNufft required for NUFFT.")
-
-        kx = self.nufft(x, ktraj, norm=self._nufft_norm)  # [B, Nc, N_k]
+        kx = nufft_dispatch.forward(self.nufft_backend, x, ktraj, norm=self._nufft_norm)
 
         # 6. Pre-Whitening (Task 4.6)
         if "Psi" in maps_dict and maps_dict["Psi"] is not None:
@@ -238,9 +215,9 @@ class Operator_A_m4(nn.Module):
             x = self._cartesian_adjoint(kx, maps_dict)
         else:
             _reject_mask_off_grid(maps_dict)
-            if not TORCHKBNUFFT_AVAILABLE:
-                raise RuntimeError("TorchKbNufft required for NUFFT.")
-            x = self.adjnufft(kx, ktraj, norm=self._nufft_norm)  # [B, Nc, H, W]
+            x = nufft_dispatch.adjoint(
+                self.nufft_backend, kx, ktraj, self.im_size, norm=self._nufft_norm
+            )
 
         # 3. Adjoint Coil Sensitivities (Coil Combination)
         if "S_map" in maps_dict and maps_dict["S_map"] is not None:

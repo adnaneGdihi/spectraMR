@@ -13,7 +13,6 @@ import torch
 
 from spectramr.models.losses.spectral_loss import LogSpectralLoss
 
-
 # ---------------------------------------------------------------------------
 # Construction
 # ---------------------------------------------------------------------------
@@ -129,7 +128,7 @@ def test_gradient_flows() -> None:
 
 def test_log1p_compressed_kspace_is_compressed_a_second_time() -> None:
     """The docstring's claim: no decompression, so the term scores log(1 + log1p(m))."""
-    from spectramr.data.transforms.normalization import compress_kspace_log
+    from spectramr.data.normalization.kspace_log import compress_kspace_log
 
     torch.manual_seed(0)
     raw_pred = 30.0 * torch.randn(1, 2, 16, 16, dtype=torch.complex64)

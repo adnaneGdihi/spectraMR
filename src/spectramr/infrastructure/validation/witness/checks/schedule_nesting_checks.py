@@ -15,6 +15,7 @@ from spectramr.infrastructure.validation.witness.checks.schedule_certification_c
     _matrix,
     _not_applicable,
     build_process_from_config,
+    subject_settings,
 )
 from spectramr.infrastructure.validation.witness.registry import (
     Severity,
@@ -45,7 +46,7 @@ _NEST_NAME = "schedule.nesting_leakfree"
 )
 def schedule_nesting_leakfree(subject: WitnessSubject) -> WitnessVerdict:
     """Leak-free ⇔ nested masks ⇔ the reverse theory is statable at every level."""
-    process = build_process_from_config(subject.raw_config)
+    process = build_process_from_config(subject.raw_config, subject_settings(subject))
     if process is None:
         return _not_applicable(_NEST_NAME, Tier.T1)
     shape = _matrix(subject.raw_config)
@@ -119,7 +120,7 @@ _INERT_NAME = "schedule.no_inert_steps"
 )
 def schedule_no_inert_steps(subject: WitnessSubject) -> WitnessVerdict:
     """Every level of the cascade should remove something."""
-    process = build_process_from_config(subject.raw_config)
+    process = build_process_from_config(subject.raw_config, subject_settings(subject))
     if process is None:
         return _not_applicable(_INERT_NAME, Tier.T1)
     shape = _matrix(subject.raw_config)

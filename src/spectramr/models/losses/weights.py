@@ -39,7 +39,7 @@ import math
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, get_args
+from typing import TYPE_CHECKING, Any, NoReturn, get_args
 
 from spectramr.config.schemas.loss import LOSS_LIST_DOMAINS
 from spectramr.domain.exceptions import ConfigurationError
@@ -67,7 +67,6 @@ LAMBDA_SECTIONS: tuple[str, ...] = (
     "diffusion",
     "gan",
     "physics",
-    "registration",
     "ssl",
     "spatial",
     "evidential",
@@ -110,6 +109,18 @@ NAME_ALIASES: dict[str, str] = {
     "r1_penalty": "r1",
 }
 
+#: ``lambda_<x>`` schema fields whose ``<x>`` is not the registry name of the loss they weigh.
+#: Applied only to a ``lambda_``-prefixed query, so it never makes a loss list entry a second
+#: spelling: ``mse`` in ``image_losses`` is an unknown name, ``lambda_mse`` is a field.
+FIELD_SUFFIX_LOSS_NAMES: dict[str, str] = {
+    "marker": "marker_corruption",
+    "cycle": "cycle_consistency",
+    "identity": "identity_preservation",
+    "mse": "l2",
+    "patch_nce": "cut_patch_nce",
+    "pde": "helmholtz_pde",
+}
+
 #: The historical hardcoded warm-up set, duplicated in ``strategies/base.py`` and
 #: ``unified_diffusion_reconstruction.py``. Kept as the DEFAULT for
 #: ``losses.reconstruction.warmup_losses`` so behaviour is unchanged, but it is now
@@ -141,6 +152,7 @@ def canonical_loss_name(name: str) -> str:
     """
     if name.startswith("lambda_"):
         name = name[len("lambda_") :]
+        name = FIELD_SUFFIX_LOSS_NAMES.get(name.lower(), name)
     name = NAME_ALIASES.get(name.lower(), name)
     return LossRegistry.canonical_name(name)
 
@@ -227,6 +239,10 @@ _LIST_READER = (
     "models.losses.weights.build_loss_weight_table -> _declared_list_entries: "
     "getattr(loss_config, list_name) over LOSS_LISTS (runtime-built name)"
 )
+_ENABLE_READER = (
+    "models.losses.weights.build_loss_weight_table -> _enable_flag_declarations: "
+    "getattr(section, flag) over model_fields_set (runtime-built name)"
+)
 _TABLE_READER = (
     "models.losses.weights.build_loss_weight_table: getattr(reconstruction, ...) "
     "for the table-level warm-up knobs"
@@ -268,6 +284,16 @@ def accessor_read_paths() -> dict[str, str]:
         if field_name.startswith("lambda_")
     }
     paths.update({f"losses.{list_name}": _LIST_READER for list_name in LOSS_LISTS})
+    # ``composed.components`` is read as one more declaration list.
+    paths["losses.composed.components"] = _LIST_READER
+    # An ``enable_<x>`` flag is read only where its lambda exists in the same section.
+    for section_name, section_cls in _lambda_sections():
+        for field_name in section_cls.model_fields:
+            if not field_name.startswith("enable_"):
+                continue
+            lam = ENABLE_FLAG_LAMBDAS.get(field_name, "lambda_" + field_name[len("enable_") :])
+            if lam in section_cls.model_fields:
+                paths[f"losses.{section_name}.{field_name}"] = _ENABLE_READER
     # Read off ``reconstruction`` by literal name in ``build_loss_weight_table``; see
     # the two-oracle test above for why these two are safe to name here.
     paths["losses.reconstruction.warmup_iterations"] = _TABLE_READER
@@ -316,7 +342,15 @@ class LossWeightTable(Mapping[str, LossWeightSpec]):
     def __len__(self) -> int:
         return len(self._specs)
 
-    def weight(self, name: str, *, iteration: int = 0) -> float:
+    def in_warmup(self, iteration: int) -> bool:
+        """True while the warm-up window is open at ``iteration``."""
+        return iteration < self.warmup_iterations
+
+    def warmup_holds(self, canonical: str, iteration: int) -> bool:
+        """The warm-up gate: ``canonical`` weighs 0.0 at ``iteration``. Its one predicate."""
+        return iteration < self.warmup_iterations and canonical in self.warmup_losses
+
+    def weight(self, name: str, *, iteration: int) -> float:
         """Static weight for ``name``. Raises when the loss is declared nowhere."""
         return resolve_loss_weight(self, name, iteration=iteration)
 
@@ -387,9 +421,34 @@ ENABLE_FLAG_LAMBDAS: dict[str, str] = {
     "enable_recon": "lambda_recon",
     "enable_marker_loss": "lambda_marker",
     "enable_prior_loss": "lambda_prior",
-    "enable_lncc": "lambda_sim",
-    "enable_smoothness": "lambda_smooth",
 }
+
+
+def _flag_for(lambda_field: str) -> str:
+    return next(
+        (f for f, lam in ENABLE_FLAG_LAMBDAS.items() if lam == lambda_field),
+        "enable_" + lambda_field[len("lambda_") :],
+    )
+
+
+def term_disabled_by_flag(section: Any, lambda_field: str) -> bool:
+    """True when the author wrote ``enable_<x>: false`` for the term ``lambda_field`` weights."""
+    flag = _flag_for(lambda_field)
+    return flag in (getattr(section, "model_fields_set", ()) or ()) and getattr(section, flag) is False
+
+
+def section_term_enabled(section: Any, lambda_field: str) -> bool:
+    """Whether ``section`` leaves the term weighted by ``lambda_field`` in force.
+
+    The one reading of an ``enable_<x>`` flag: an explicit value wins, an unwritten flag
+    is its schema default. A lambda written without its flag is a weight declaration the
+    table honours, but not a flag, so it does not make a term reconstruction-managed.
+    """
+    flag = _flag_for(lambda_field)
+    fields = type(section).model_fields
+    if flag not in fields:
+        return False
+    return bool(getattr(section, flag))
 
 
 def _enable_flag_declarations(
@@ -397,8 +456,8 @@ def _enable_flag_declarations(
 ) -> tuple[dict[str, str], dict[str, list[tuple[str, float]]]]:
     """Terms switched off by ``enable_<x>: false``, and terms enabled by ``enable_<x>: true``.
 
-    ``enable_<x>: false`` on a term the author weighted on the lambda surface disables it
-    (weight 0.0, the source named). ``enable_<x>: true`` with no written lambda declares the
+    An explicit ``enable_<x>: false`` disables the term (weight 0.0, the source named),
+    whether or not the author also wrote its lambda. ``enable_<x>: true`` with no written lambda declares the
     term at the schema default, which is what the walker this table replaces did. The second
     mapping is only consulted when no other surface declares the term.
     """
@@ -417,9 +476,8 @@ def _enable_flag_declarations(
             # (``losses.reconstruction.lambda_l1``) is classified the same whichever flag
             # declared it.
             source = f"losses.{section_name}.{lam}"
-            if getattr(section, flag) is False:
-                if lam in written:
-                    disabled[_loss_name_for_field(lam)] = source
+            if term_disabled_by_flag(section, lam):
+                disabled[_loss_name_for_field(lam)] = source
             elif getattr(section, flag) is True and lam not in written:
                 default = type(section).model_fields[lam].default
                 if isinstance(default, (int, float)) and not isinstance(default, bool):
@@ -466,6 +524,11 @@ def _declared_list_entries(
     return found
 
 
+def listed_entries(loss_config: Any, name: str) -> list[tuple[str, float, bool]]:
+    """The list-surface declarations of ``name`` as ``(source, weight, enabled)``."""
+    return _declared_list_entries(loss_config).get(canonical_loss_name(name), [])
+
+
 def declared_list_kwargs(loss_config: Any) -> dict[str, dict[str, Any]]:
     """Per-entry ``kwargs:`` written on the list surface, keyed by entry source.
 
@@ -482,6 +545,22 @@ def declared_list_kwargs(loss_config: Any) -> dict[str, dict[str, Any]]:
             if kwargs and raw is not None:
                 stamped[f"losses.{list_name}[{raw}]"] = dict(kwargs)
     return stamped
+
+
+def listed_entry_kwargs(loss_config: Any, name: str) -> dict[str, Any]:
+    """The ``kwargs:`` of the list entries naming ``name``; entries that disagree raise."""
+    canonical = canonical_loss_name(name)
+    found: list[dict[str, Any]] = []
+    composed = getattr(getattr(loss_config, "composed", None), "components", None) or []
+    entries = [e for n in LOSS_LISTS for e in getattr(loss_config, n, None) or []] + list(composed)
+    for entry in entries:
+        raw = entry.get("name") if isinstance(entry, dict) else getattr(entry, "name", None)
+        if raw is not None and canonical_loss_name(str(raw)) == canonical:
+            kwargs = entry.get("kwargs") if isinstance(entry, dict) else entry.kwargs
+            found.append(dict(kwargs or {}))
+    if any(k != found[0] for k in found):
+        raise ConfigurationError(f"Loss {name!r} is listed with different kwargs: {found}.")
+    return found[0] if found else {}
 
 
 def _reject_foreign_model(loss_config: Any) -> None:
@@ -523,10 +602,11 @@ def build_loss_weight_table(
     doubles (``SimpleNamespace``, ``MagicMock``) are not Pydantic models and pass.
     """
     if loss_config is None:
+        # No losses block resolves exactly as an empty one: the default window holds the default set.
         return LossWeightTable(
             {},
             warmup_iterations=DEFAULT_WARMUP_ITERATIONS,
-            warmup_losses=frozenset(),
+            warmup_losses=frozenset(canonical_loss_name(n) for n in LEGACY_WARMUP_LOSSES),
         )
     _reject_foreign_model(loss_config)
 
@@ -588,16 +668,15 @@ def build_loss_weight_table(
             warmup_gated=name in warmup_losses,
         )
 
-    for name in disabled:
+    for name, flag_source in disabled.items():
         spec = specs.get(name)
-        if spec is not None:
-            specs[name] = LossWeightSpec(
-                name=name,
-                weight=0.0,
-                enabled=False,
-                source=spec.source,
-                warmup_gated=spec.warmup_gated,
-            )
+        specs[name] = LossWeightSpec(
+            name=name,
+            weight=0.0,
+            enabled=False,
+            source=flag_source if spec is None else spec.source,
+            warmup_gated=name in warmup_losses if spec is None else spec.warmup_gated,
+        )
 
     if conflicts:
         raise ConfigurationError(
@@ -637,6 +716,32 @@ def _reject_unknown_warmup_names(warmup_losses: frozenset[str], declared: set[st
         )
 
 
+def refuse_default_gated_objective(
+    config: Any, table: LossWeightTable, live: list[str], *, subject: str
+) -> None:
+    """Refuse an objective whose ``live`` terms the default warm-up holds at zero, unwritten by the arm.
+
+    The one owner of the predicate: an empty ``live`` list, a window of zero iterations,
+    a warm-up the arm authored, or any live term outside the gated set all pass.
+    """
+    losses = config.losses
+    recon = losses.reconstruction if losses is not None else None
+    fields = getattr(recon, "model_fields_set", None)
+    authored = isinstance(fields, (set, frozenset)) and bool(
+        {"warmup_losses", "warmup_iterations"} & fields
+    )
+    if authored or table.warmup_iterations <= 0 or not live:
+        return
+    if not all(table[n].warmup_gated for n in live):
+        return
+    raise ConfigurationError(
+        f"{subject} trains only {live}, all in the default warm-up set, so it would be "
+        f"weighted 0.0 for the first {table.warmup_iterations} iterations. Declare "
+        "`losses.reconstruction.warmup_iterations: 0` (or `warmup_losses: []`) to train it "
+        "from step 0, or write the warm-up you intend."
+    )
+
+
 def is_loss_configured(table: LossWeightTable, name: str) -> bool:
     """Is ``name`` REQUESTED by this config? A configuration question, not a temporal one.
 
@@ -665,8 +770,8 @@ def resolve_loss_weight(
     table: LossWeightTable,
     name: str,
     *,
+    iteration: int,
     scheduled: Mapping[str, float] | None = None,
-    iteration: int = 0,
     declared_only: bool = False,
 ) -> float:
     """The hot path: a pure lookup. No config walk, no ``model_dump``, no allocation.
@@ -702,7 +807,7 @@ def resolve_loss_weight(
         fallback = _schema_defaults().get(canonical)
         if fallback is not None:
             _section, default = fallback
-            if canonical in table.warmup_losses and iteration < table.warmup_iterations:
+            if table.warmup_holds(canonical, iteration):
                 return 0.0
             return default
 
@@ -711,19 +816,87 @@ def resolve_loss_weight(
         # `adversarial` resolved to 1.0 or 0.01 (100x apart), `kl_divergence` to 1.0 or
         # 1e-4 (10,000x apart), purely by which computer the strategy happened to build.
         # Refuse to guess (pitfall #9/#15).
-        raise ConfigurationError(
-            f"Loss '{name}' is active but its weight is declared nowhere, and no "
-            f"`lambda_{canonical}` field exists in any losses section to default from. "
-            f"Refusing to invent a weight (CLAUDE.md #9/#15).\n"
-            f"Fix: declare it explicitly — add `- {{name: {canonical}, weight: <w>}}` to "
-            f"`losses.image_losses`, or add a `lambda_{canonical}` field to the schema."
-        )
+        refuse_undeclared_loss(name)
 
     if not spec.enabled:
         return 0.0
-    if spec.warmup_gated and iteration < table.warmup_iterations:
+    if table.warmup_holds(canonical, iteration):
         return 0.0
     return spec.weight
+
+
+def refuse_undeclared_loss(name: str) -> NoReturn:
+    """Raise for ``name``, which has no declaration and no ``lambda_<name>`` schema field."""
+    canonical = canonical_loss_name(name)
+    raise ConfigurationError(
+        f"Loss '{name}' is active but its weight is declared nowhere, and no "
+        f"`lambda_{canonical}` field exists in any losses section to default from. "
+        f"Refusing to invent a weight (CLAUDE.md #9/#15).\n"
+        f"Fix: declare it explicitly — add `- {{name: {canonical}, weight: <w>}}` to "
+        f"`losses.image_losses`, or add a `lambda_{canonical}` field to the schema."
+    )
+
+
+def refuse_unwritten_live_loss(name: str) -> NoReturn:
+    """Raise for an inline term the arm neither writes nor schedules (owner 2026-11-22).
+
+    The live per-step reader takes no schema default: an unwritten inline term used to
+    weigh 0.0 there (#2280) and train nothing without a word.
+    """
+    canonical = canonical_loss_name(name)
+    raise ConfigurationError(
+        f"Loss '{name}' is computed inline by this strategy, but the arm does not write its "
+        f"weight and no loss_schedule rule sets it. A schema default is not read here: "
+        f"inline terms must be written.\n"
+        f"Fix: add `- {{name: {canonical}, weight: <w>}}` to `losses.image_losses` (or write "
+        f"`lambda_{canonical}` in its losses section); weight 0.0 declares the term off."
+    )
+
+
+#: Why a loss term's applied weight is zero. Static causes hold at every iteration;
+#: transient ones hold only at this iteration. ``computer_schedule`` (a computer's own
+#: ``_get_loss_weight`` schedule zeroed a nonzero SSOT weight) and ``caller_supplied``
+#: (the caller passed the weight) are assigned by ``BaseLossComputer``, not by
+#: :func:`zero_weight_cause`. The one owner of this classification.
+STATIC_ZERO_CAUSES = frozenset({"disabled", "declared_zero", "undeclared_default"})
+TRANSIENT_ZERO_CAUSES = frozenset({"scheduled", "warmup", "computer_schedule", "caller_supplied"})
+
+
+def zero_weight_cause(
+    table: LossWeightTable,
+    name: str,
+    *,
+    iteration: int,
+    scheduled: Mapping[str, float] | None = None,
+    declared_only: bool = False,
+) -> str | None:
+    """Why :func:`resolve_loss_weight` returns 0.0 for these arguments, or ``None`` if it does not.
+
+    Walks the same precedence and returns the branch: ``scheduled``, ``disabled``,
+    ``warmup``, ``declared_zero`` or ``undeclared_default``. Raises where the resolver
+    raises. Called off the hot path, by the step-0 trace only.
+    """
+    canonical = canonical_loss_name(name)
+    if scheduled:
+        override = scheduled.get(canonical, scheduled.get(name))
+        if override is not None:
+            return "scheduled" if float(override) == 0.0 else None
+    spec = table.get(canonical)
+    if spec is None:
+        if declared_only:
+            return "undeclared_default"
+        fallback = _schema_defaults().get(canonical)
+        if fallback is None:
+            resolve_loss_weight(table, name, iteration=iteration)  # raises: declared nowhere
+            return None
+        if table.warmup_holds(canonical, iteration):
+            return "warmup"
+        return "undeclared_default" if fallback[1] == 0.0 else None
+    if not spec.enabled:
+        return "disabled"
+    if table.warmup_holds(canonical, iteration):
+        return "warmup"
+    return "declared_zero" if spec.weight == 0.0 else None
 
 
 def lambda_schema_default(section: str, field: str) -> float | None:

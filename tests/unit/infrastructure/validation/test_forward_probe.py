@@ -245,6 +245,24 @@ class _TissueTupleModel(torch.nn.Module):
         return {"rho": self.rho(x), "t1": self.t1(x)}, mu, torch.zeros_like(mu)
 
 
+class _ParameterFreeSolver(torch.nn.Module):
+    """A classical solver: input-dependent output, no weights, declared as such."""
+
+    parameter_free = True
+
+    def __init__(self, in_channels: int = 1, out_channels: int = 1, **kwargs: Any):
+        super().__init__()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return 2.0 * x
+
+
+class _UndeclaredEmptyModel(_ParameterFreeSolver):
+    """Zero parameters without the declaration: a network whose layers did not register."""
+
+    parameter_free = False
+
+
 @pytest.fixture
 def _patch_registry(monkeypatch: pytest.MonkeyPatch) -> None:
     """Register the test models against the lazy registry import.
@@ -263,6 +281,8 @@ def _patch_registry(monkeypatch: pytest.MonkeyPatch) -> None:
         "contrast_cond": _ContrastConditionedModel,
         "style_cond": _StyleConditionedModel,
         "tissue_tuple": _TissueTupleModel,
+        "parameter_free": _ParameterFreeSolver,
+        "undeclared_empty": _UndeclaredEmptyModel,
     }
 
     def _fake_get_model_class(name: str) -> Any:
@@ -279,6 +299,19 @@ def test_probe_passes_on_well_formed_model(_patch_registry: None) -> None:
     assert result.passed
     assert result.category == "forward_pass_shape"
     assert result.elapsed_seconds >= 0.0
+
+
+def test_a_parameter_free_solver_passes_without_a_backward(_patch_registry: None) -> None:
+    """Nothing to train, so no gradient to check: a pass that says so, not a failure."""
+    result = synthetic_forward_probe(_cfg(model_type="parameter_free"), device="cpu", backward=True)
+    assert result.passed, result.message
+    assert "backward not applicable: parameter-free" in result.message
+
+
+def test_an_undeclared_empty_model_fails_the_probe(_patch_registry: None) -> None:
+    result = synthetic_forward_probe(_cfg(model_type="undeclared_empty"), device="cpu")
+    assert not result.passed
+    assert result.category == "parameter_free_declaration"
 
 
 def test_probe_unwraps_a_tuple_holding_a_dict_of_maps(_patch_registry: None) -> None:
@@ -602,6 +635,50 @@ def test_probe_supplies_timesteps_for_diffusion_models(
         f"diffusion-like probe should pass; got "
         f"{result.category}: {result.message}"
     )
+
+
+class _RequiresTimestepsModel(torch.nn.Module):
+    """Optional ``timesteps`` that raises on None, as the k-space cold-diffusion generator."""
+
+    requires_timesteps = True
+
+    def __init__(self, in_channels: int = 1, out_channels: int = 1, **kwargs: Any):
+        super().__init__()
+        self.conv = torch.nn.Conv2d(in_channels, out_channels, 3, padding=1)
+
+    def forward(self, x: torch.Tensor, timesteps: torch.Tensor | None = None) -> torch.Tensor:
+        if timesteps is None:
+            raise ValueError("received no timesteps")
+        return self.conv(x) + timesteps.float().mean()
+
+
+class _OptionalTimestepsModel(_RequiresTimestepsModel):
+    """None selects a different mode here, so the probe must keep passing None."""
+
+    requires_timesteps = False
+
+    def forward(self, x: torch.Tensor, timesteps: torch.Tensor | None = None) -> torch.Tensor:
+        assert timesteps is None, "a schedule-less probe must not invent a timestep"
+        return self.conv(x)
+
+
+@pytest.mark.parametrize(
+    ("model_cls", "fed"),
+    [(_RequiresTimestepsModel, "0 (no schedule declared"), (_OptionalTimestepsModel, None)],
+)
+def test_a_schedule_less_probe_feeds_t0_only_to_a_model_that_requires_it(
+    monkeypatch: pytest.MonkeyPatch, model_cls, fed
+) -> None:
+    """PLANTED (PnP arm, no schedule): the probe owns the t it feeds and records it."""
+    from spectramr.models import registry as registry_mod
+
+    monkeypatch.setattr(registry_mod, "get_model_class", lambda name: model_cls)
+    result = synthetic_forward_probe(_cfg(model_type="timed"), device="cpu", backward=False)
+    assert result.passed, f"{result.category}: {result.message}"
+    if fed is None:
+        assert "timesteps" not in result.inputs
+    else:
+        assert result.inputs["timesteps"].startswith(fed)
 
 
 def test_probe_save_images_writes_pngs(
@@ -1355,8 +1432,8 @@ def test_the_probe_builds_its_losses_on_the_probes_device(
     saw it. ``meta`` gives that without a GPU: it is a real non-CPU device, and a
     module left on CPU compares unequal to it exactly as ``cuda:0`` did.
     """
+    import spectramr.infrastructure.training.strategies.listed_loss_build as _loss_registry
     import spectramr.models.losses.computers.unified_diffusion_reconstruction as _computers
-    import spectramr.models.losses.registry as _loss_registry
     from spectramr.infrastructure.validation.forward_probe import _configured_loss_total
 
     class _BufferLoss(torch.nn.Module):
@@ -1381,7 +1458,7 @@ def test_the_probe_builds_its_losses_on_the_probes_device(
 
     config = types.SimpleNamespace(
         losses=types.SimpleNamespace(
-            image_losses=[types.SimpleNamespace(name="stub_loss", enabled=True)],
+            image_losses=[types.SimpleNamespace(name="stub_loss", enabled=True, kwargs={})],
             policy=types.SimpleNamespace(output_domain="image"),
         )
     )
@@ -1399,3 +1476,41 @@ def test_the_probe_builds_its_losses_on_the_probes_device(
                 f"pred/target are on {y.device}; the computer will drop the term "
                 f"with a warning and the probe will score a partial objective"
             )
+
+
+def _probe_losses(entries: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch):
+    """The modules ``_configured_loss_total`` hands the loss computer for ``entries``."""
+    import spectramr.models.losses.computers.unified_diffusion_reconstruction as _computers
+    from spectramr.config.schemas.loss import LossConfigSchema
+    from spectramr.infrastructure.validation.forward_probe import _configured_loss_total
+
+    captured: dict[str, Any] = {}
+
+    class _SpyComputer:
+        def __init__(self, config: Any, device: Any) -> None: ...
+
+        def compute(self, **kwargs: Any) -> Any:
+            captured.update(kwargs["losses_dict"])
+            return types.SimpleNamespace(total=torch.zeros(1, requires_grad=True))
+
+    monkeypatch.setattr(_computers, "UnifiedReconstructionLossComputer", _SpyComputer)
+    losses = LossConfigSchema(image_losses=entries, policy={"output_domain": "image"})
+    y = torch.zeros(1, 1, 16, 16)
+    _configured_loss_total(types.SimpleNamespace(losses=losses), y, y)
+    assert captured, "the probe never reached the loss computer -- test is vacuous"
+    return captured
+
+
+def test_the_probe_builds_a_loss_with_its_entry_kwargs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An entry ``kwargs:`` reaches the probe's module; with none the module is the default."""
+    from spectramr.models.losses.registry import create_loss
+
+    with_kwargs = _probe_losses(
+        [{"name": "ssim", "weight": 1.0, "kwargs": {"window_size": 7}}], monkeypatch
+    )["ssim"]
+    default = _probe_losses([{"name": "ssim", "weight": 1.0}], monkeypatch)["ssim"]
+
+    assert with_kwargs.window_size == 7
+    assert default.window_size == create_loss("ssim").window_size
+    x, t = torch.rand(1, 1, 32, 32), torch.rand(1, 1, 32, 32)
+    assert not torch.isclose(with_kwargs(x, t), default(x, t))

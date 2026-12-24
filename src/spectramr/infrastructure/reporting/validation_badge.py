@@ -30,7 +30,7 @@ for clinical-pilot eligibility.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -54,6 +54,29 @@ _CERTIFICATE_GATES: dict[str, str] = {
 }
 
 
+# Calibration operation name -> certificate letter (the manifest keys its certificates by operation).
+_OPERATION_LETTERS: dict[str, str] = {
+    "r1_conformal": "r1_cdfc",
+    "r2_chd": "r2_chd",
+    "pathology_recall": "r4_prc",
+    "pac_bayes": "r5_pac_bayes",
+}
+
+#: The gates some certificate feeds, i.e. the ones a badge can ever pass.
+PRODUCIBLE_GATES: tuple[str, ...] = tuple(sorted(set(_CERTIFICATE_GATES.values())))
+
+
+def require_producible_gates(required: Sequence[str]) -> None:
+    """Raise for a required gate no certificate feeds: it would be a constant ``eligible=False``."""
+    unfed = sorted(set(required) - set(_CERTIFICATE_GATES.values()))
+    if unfed:
+        raise ValueError(
+            f"validation badge gates {unfed} are fed by no certificate "
+            f"({sorted(_CERTIFICATE_GATES)}), so the badge could never be eligible; "
+            "declare only gates a certificate produces."
+        )
+
+
 def _gate_from_artefact(letter: str, path: str) -> GateResult:
     """Map one upstream certificate JSON to its gate.
 
@@ -67,42 +90,46 @@ def _gate_from_artefact(letter: str, path: str) -> GateResult:
     except (OSError, json.JSONDecodeError) as exc:
         return GateResult(passed=False, details=f"{letter}: unreadable artefact ({exc})")
     try:
-        return _evaluate_artefact(letter, data)
+        return _EVALUATE[letter](letter, data)
     except (KeyError, TypeError, ValueError) as exc:
         return GateResult(passed=False, details=f"{letter}: malformed artefact ({exc!r})")
 
 
-def _evaluate_artefact(letter: str, data: dict) -> GateResult:
-    """Gate verdict for one parsed certificate payload."""
-    if letter == "r1_cdfc":
-        coverage = data.get("empirical_coverage")
-        target = 1.0 - float(data["alpha"])
-        passed = coverage is not None and float(coverage) >= target
-        return GateResult(
-            passed=passed,
-            details=f"{letter}: empirical coverage {coverage} vs target {target:.3f}",
-            threshold=target,
-            observed=None if coverage is None else float(coverage),
-        )
-    if letter == "r2_chd":
-        tight = bool(data.get("bound_is_tight", False))
-        fpr = data.get("empirical_fpr")
-        passed = tight and fpr is not None and float(fpr) <= float(data["beta"])
-        return GateResult(
-            passed=passed,
-            details=f"{letter}: empirical FPR {fpr}, DKW bound tight={tight}",
-            threshold=float(data["beta"]),
-            observed=None if fpr is None else float(fpr),
-        )
-    if letter == "r4_prc":
-        return GateResult(
-            passed=bool(data.get("is_certified", False)),
-            details=f"{letter}: certified={data.get('is_certified')}",
-        )
+def _coverage_gate(letter: str, data: dict) -> GateResult:
+    coverage = data.get("empirical_coverage")
+    target = 1.0 - float(data["alpha"])
     return GateResult(
+        passed=coverage is not None and float(coverage) >= target,
+        details=f"{letter}: empirical coverage {coverage} vs target {target:.3f}",
+        threshold=target,
+        observed=None if coverage is None else float(coverage),
+    )
+
+
+def _hallucination_gate(letter: str, data: dict) -> GateResult:
+    tight = bool(data.get("bound_is_tight", False))
+    fpr = data.get("empirical_fpr")
+    return GateResult(
+        passed=tight and fpr is not None and float(fpr) <= float(data["beta"]),
+        details=f"{letter}: empirical FPR {fpr}, DKW bound tight={tight}",
+        threshold=float(data["beta"]),
+        observed=None if fpr is None else float(fpr),
+    )
+
+
+#: Gate verdict per certificate letter, from its parsed payload.
+_EVALUATE: dict[str, Callable[[str, dict], GateResult]] = {
+    "r1_cdfc": _coverage_gate,
+    "r2_chd": _hallucination_gate,
+    "r4_prc": lambda letter, data: GateResult(
+        passed=bool(data.get("is_certified", False)),
+        details=f"{letter}: certified={data.get('is_certified')}",
+    ),
+    "r5_pac_bayes": lambda letter, data: GateResult(
         passed=bool(data.get("is_non_vacuous", False)),
         details=f"{letter}: non-vacuous={data.get('is_non_vacuous')}, bound={data.get('bound')}",
-    )
+    ),
+}
 
 
 @dataclass(frozen=True)
@@ -203,6 +230,37 @@ class ValidationBadge:
                 )
         return cls.from_gates(gates, required_gates=req)
 
+    @classmethod
+    def from_manifest_certificates(
+        cls,
+        certificates: Mapping[str, Mapping],
+        required_gates: Sequence[str] | None = None,
+    ) -> ValidationBadge:
+        """Build the badge from ``manifest.certificates`` (keyed by operation), failing closed.
+
+        The verdict per certificate is the one ``from_certificate_paths`` applies to the JSON
+        artefact; a required gate with no certificate in the manifest is recorded as failed.
+        """
+        req = tuple(required_gates) if required_gates is not None else DEFAULT_REQUIRED_GATES
+        gates: dict[str, GateResult] = {}
+        for operation, letter in _OPERATION_LETTERS.items():
+            if operation not in certificates:
+                continue
+            try:
+                gates[_CERTIFICATE_GATES[letter]] = _EVALUATE[letter](
+                    letter, dict(certificates[operation])
+                )
+            except (KeyError, TypeError, ValueError) as exc:
+                gates[_CERTIFICATE_GATES[letter]] = GateResult(
+                    passed=False, details=f"{letter}: malformed certificate ({exc!r})"
+                )
+        for gate in req:
+            if gate not in gates:
+                gates[gate] = GateResult(
+                    passed=False, details=f"no certificate in the manifest feeds gate {gate!r}"
+                )
+        return cls.from_gates(gates, required_gates=req)
+
     def to_dict(self) -> dict:
         """JSON-friendly serialisation."""
         return {
@@ -230,68 +288,10 @@ class ValidationBadge:
         return out
 
 
-@dataclass(frozen=True)
-class BadgeAuditResult:
-    """Outcome of the ``validation_badge_gates_complete`` audit hook.
-
-    Attributes:
-        passed: ``True`` iff the badge is clinical-pilot-eligible.
-        missing_gates: Required gates absent from the badge.
-        failed_gates: Required gates present but with ``passed = False``.
-        message: Single human-readable summary line.
-    """
-
-    passed: bool
-    missing_gates: tuple[str, ...]
-    failed_gates: tuple[str, ...]
-    message: str
-
-
-def validation_badge_gates_complete(badge: ValidationBadge) -> BadgeAuditResult:
-    """Tier-1 audit hook — refuses clinical-pilot eligibility without all gates green.
-
-    Implements the audit-hook contract from
-    ``TODO/backlog_ulf_radiologist_acceptance_roadmap.md`` ULF-PR-26.
-    A run cannot be marked "clinical-pilot-eligible" if any required
-    gate is missing or failing — silent fallbacks at this gate would
-    leak unsafe models into pilot deployment (CLAUDE.md pitfall #9).
-
-    Args:
-        badge: A :class:`ValidationBadge` produced by the nightly
-            validation pipeline.
-
-    Returns:
-        :class:`BadgeAuditResult` with ``passed = badge.eligible`` plus
-        diagnostic detail (which gates are missing or failing). The
-        regulatory CLI (ULF-PR-27) consults this to decide whether to
-        emit the bundle.
-    """
-    if badge.eligible:
-        return BadgeAuditResult(
-            passed=True,
-            missing_gates=(),
-            failed_gates=(),
-            message=(
-                f"All {len(badge.required_gates)} required gates passed — clinical-pilot eligible."
-            ),
-        )
-    parts: list[str] = []
-    if badge.missing_gates:
-        parts.append(f"missing: {list(badge.missing_gates)}")
-    if badge.failed_gates:
-        parts.append(f"failed: {list(badge.failed_gates)}")
-    return BadgeAuditResult(
-        passed=False,
-        missing_gates=badge.missing_gates,
-        failed_gates=badge.failed_gates,
-        message="Validation badge NOT eligible — " + "; ".join(parts) + ".",
-    )
-
-
 __all__ = [
     "DEFAULT_REQUIRED_GATES",
-    "BadgeAuditResult",
+    "PRODUCIBLE_GATES",
     "GateResult",
     "ValidationBadge",
-    "validation_badge_gates_complete",
+    "require_producible_gates",
 ]

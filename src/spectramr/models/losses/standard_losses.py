@@ -23,7 +23,7 @@ def _check_reduction(reduction: str) -> None:
         raise ValueError(f"reduction={reduction!r} is not one of {sorted(_REDUCTIONS)}")
 
 
-@register_loss(name="l1", aliases=["mae", "mean_absolute_error"], domain="agnostic")
+@register_loss(name="l1", domain="agnostic")
 class L1Loss(MetricsAwareLossMixin, nn.L1Loss):
     """L1 Loss (Mean Absolute Error) with optional metrics.
 
@@ -35,12 +35,6 @@ class L1Loss(MetricsAwareLossMixin, nn.L1Loss):
     """
 
     def __init__(self, reduction: str = "mean", compute_metrics: bool = False):
-        """__init__.
-
-        Args:
-            reduction (str): Description.
-            compute_metrics (bool): Description.
-        """
         _check_reduction(reduction)
         super().__init__(reduction=reduction)
         self.compute_metrics_flag = compute_metrics
@@ -51,14 +45,6 @@ class L1Loss(MetricsAwareLossMixin, nn.L1Loss):
     def forward(  # type: ignore[override]
         self, pred: torch.Tensor, target: torch.Tensor
     ) -> torch.Tensor | tuple[torch.Tensor, dict[str, float]]:
-        """forward.
-
-        Args:
-            pred (torch.Tensor): Description.
-            target (torch.Tensor): Description.
-        Returns:
-            torch.Tensor | tuple[torch.Tensor, dict[str, float]]: Description.
-        """
         if pred.is_complex() or target.is_complex():
             diff = pred - target
             diff_mag = torch.sqrt(diff.real.square() + diff.imag.square() + 1e-12)
@@ -111,7 +97,7 @@ class L1Loss(MetricsAwareLossMixin, nn.L1Loss):
         }
 
 
-@register_loss(name="l2", aliases=["mse", "mean_squared_error"], domain="agnostic")
+@register_loss(name="l2", domain="agnostic")
 class MSELoss(MetricsAwareLossMixin, nn.MSELoss):
     """L2 Loss (Mean Squared Error) with optional metrics.
 
@@ -123,12 +109,6 @@ class MSELoss(MetricsAwareLossMixin, nn.MSELoss):
     """
 
     def __init__(self, reduction: str = "mean", compute_metrics: bool = False):
-        """__init__.
-
-        Args:
-            reduction (str): Description.
-            compute_metrics (bool): Description.
-        """
         _check_reduction(reduction)
         super().__init__(reduction=reduction)
         self.compute_metrics_flag = compute_metrics
@@ -138,14 +118,6 @@ class MSELoss(MetricsAwareLossMixin, nn.MSELoss):
     def forward(  # type: ignore[override]
         self, pred: torch.Tensor, target: torch.Tensor
     ) -> torch.Tensor | tuple[torch.Tensor, dict[str, float]]:
-        """forward.
-
-        Args:
-            pred (torch.Tensor): Description.
-            target (torch.Tensor): Description.
-        Returns:
-            torch.Tensor | tuple[torch.Tensor, dict[str, float]]: Description.
-        """
         if pred.is_complex() or target.is_complex():
             diff = pred - target
             squared_err = diff.real.square() + diff.imag.square()
@@ -202,9 +174,9 @@ class MSELoss(MetricsAwareLossMixin, nn.MSELoss):
 # `huber` alias intentionally dropped — `huber` is the canonical name of the
 # diffusion-Huber loss in `diffusion_losses.py:78`. The standard `smooth_l1`
 # handle remains; if you specifically want PyTorch's `nn.SmoothL1Loss`
-# semantics, use `smooth_l1` (or the legacy alias `diffusion_huber`). See
+# semantics, use `smooth_l1`. See
 # TODO/audit/12_losses.md F3.
-@register_loss(name="smooth_l1", aliases=["diffusion_huber"], domain="agnostic")
+@register_loss(name="smooth_l1", domain="agnostic")
 class SmoothL1Loss(nn.SmoothL1Loss):
     """Smooth L1 Loss (Huber Loss).
     Mathematical Formulation:
@@ -226,66 +198,40 @@ class SmoothL1Loss(nn.SmoothL1Loss):
         return super().forward(pred, target)
 
 
-@register_loss(
-    name="bce", aliases=["binary_crossentropy", "binary_cross_entropy"], domain="agnostic"
-)
+@register_loss(name="bce", domain="agnostic")
 class BCELoss(nn.BCELoss):
     """Binary Cross Entropy Loss."""
 
     pass
 
 
-@register_loss(name="bce_with_logits", aliases=["bce_logits", "bcewithlogits"], domain="agnostic")
+@register_loss(name="bce_with_logits", domain="agnostic")
 class BCEWithLogitsLoss(nn.BCEWithLogitsLoss):
     """Binary Cross Entropy with Logits Loss."""
 
     pass
 
 
-@register_loss(name="cross_entropy", aliases=["crossentropy", "ce"], domain="agnostic")
+@register_loss(name="cross_entropy", domain="agnostic")
 class CrossEntropyLoss(nn.CrossEntropyLoss):
     """Cross Entropy Loss."""
 
     pass
 
 
-@register_loss(name="tv", aliases=["total_variation"])
+@register_loss(name="tv")
 class TotalVariationLoss(nn.Module):
     """Total Variation Loss."""
-
-    def __init__(self, reduction: str = "mean") -> None:
-        """__init__.
-
-        Args:
-            reduction (str): Description.
-        """
-        super().__init__()
-        self.reduction = reduction
 
     def forward(
         self, pred: torch.Tensor, target: torch.Tensor | None = None, **kwargs: Any
     ) -> torch.Tensor:
-        """forward.
-
+        """
         Args:
             pred (torch.Tensor): Prediction tensor
             target (torch.Tensor, optional): Ignored. Target image.
         Returns:
             torch.Tensor: Total variation loss penalty.
-
-        forward method for TotalVariationLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            pred (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
         """
         x = pred
         if x.ndim < 3:

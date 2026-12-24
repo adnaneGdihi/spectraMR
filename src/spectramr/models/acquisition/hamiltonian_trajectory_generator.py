@@ -89,7 +89,6 @@ class HamiltonianTrajectoryGenerator(nn.Module):
         omega_0: float = 30.0,
         gamma_hz_per_t: float = 42.577478e6,
         fov_m: float = 0.22,
-        **_ignored: Any,
     ) -> None:
         super().__init__()
         if num_shots < 1:

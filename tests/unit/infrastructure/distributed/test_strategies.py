@@ -13,9 +13,11 @@ from types import SimpleNamespace
 import pytest
 
 from spectramr.infrastructure.distributed.checkpoint_adapters import (
-    DeepSpeedCheckpointAdapter,
     DefaultCheckpointAdapter,
     FSDPCheckpointAdapter,
+)
+from spectramr.infrastructure.distributed.checkpoint_adapters_deepspeed import (
+    DeepSpeedCheckpointAdapter,
 )
 from spectramr.infrastructure.distributed.strategies import (
     DataParallelStrategy,
@@ -283,3 +285,104 @@ class TestMultiEngineAdmission:
             _require_multi_engine_admissible(
                 self._ds(), {"opt_g": 1, "opt_d": 2, "opt_x": 3}
             )
+
+
+class TestValidationShardingSwitch:
+    """``validation.loader.shard_across_ranks: false`` keeps every rank on the single-GPU val set."""
+
+    @staticmethod
+    def _indices(strategy_cls, monkeypatch, shard: bool | None) -> dict[str, list[int]]:
+        from types import SimpleNamespace
+
+        import torch
+        from torch.utils.data import DataLoader, TensorDataset
+
+        import spectramr.infrastructure.distributed.strategies as mod
+        from spectramr.infrastructure.distributed.strategy_registry import ParallelContext
+
+        monkeypatch.setattr(mod, "dp_world_size", lambda: 2)
+        monkeypatch.setattr(mod, "dp_rank", lambda: 0)
+        # ``None`` means the key is absent, which the strategy reads as sharded.
+        config = SimpleNamespace(
+            run=SimpleNamespace(seed=0),
+            validation=SimpleNamespace(loader=SimpleNamespace(shard_across_ranks=True if shard is None else shard)),
+        )
+        data = TensorDataset(torch.arange(8))
+        loaders = {"train": DataLoader(data, batch_size=2), "val": DataLoader(data, batch_size=2)}
+        ctx = ParallelContext(config=config, device=torch.device("cpu"), parallel=None)
+        out = strategy_cls().prepare_data_loaders(loaders, ctx)
+        return {k: [int(v) for b in loader for v in b[0].tolist()] for k, loader in out.items()}
+
+    @pytest.mark.parametrize("name", ["DDPStrategy", "FSDPStrategy", "DeepSpeedStrategy"])
+    def test_unsharded_val_scores_every_sample_on_each_rank(self, name, monkeypatch) -> None:
+        import spectramr.infrastructure.distributed.strategies as mod
+
+        got = self._indices(getattr(mod, name), monkeypatch, shard=False)
+        assert got["val"] == list(range(8))
+        assert len(got["train"]) == 4  # training is still split
+
+    @pytest.mark.parametrize("shard", [True, None])
+    def test_default_and_true_shard_validation(self, shard, monkeypatch) -> None:
+        """PLANTED: without the switch rank 0 sees half the validation set."""
+        import spectramr.infrastructure.distributed.strategies as mod
+
+        assert len(self._indices(mod.DeepSpeedStrategy, monkeypatch, shard=shard)["val"]) == 4
+
+
+@pytest.mark.parametrize("name", ["DDPStrategy", "FSDPStrategy", "DeepSpeedStrategy"])
+def test_plane_loaders_are_whole_on_one_rank_and_sharded_on_two(name, monkeypatch) -> None:
+    """Test is never split (``final_eval.json`` is rank 0's cases); val follows the switch."""
+    from types import SimpleNamespace
+
+    import torch
+
+    import spectramr.infrastructure.distributed.strategies as mod
+    from spectramr.data.plane.loader import SubjectsLoader
+    from spectramr.infrastructure.distributed.strategy_registry import ParallelContext
+
+    config = SimpleNamespace(
+        run=SimpleNamespace(seed=0),
+        validation=SimpleNamespace(loader=SimpleNamespace(shard_across_ranks=False)),
+    )
+    ctx = ParallelContext(config=config, device=torch.device("cpu"), parallel=None)
+    loaders = {k: object.__new__(SubjectsLoader) for k in ("train", "val", "test")}
+    got = getattr(mod, name)().prepare_data_loaders(loaders, ctx)
+    assert got.keys() == loaders.keys()
+    assert all(got[k] is loaders[k] for k in loaders)
+    monkeypatch.setattr(mod, "dp_world_size", lambda: 2)
+    monkeypatch.setattr(mod, "dp_rank", lambda: 1)
+    calls: list[tuple] = []
+    monkeypatch.setattr(
+        SubjectsLoader, "sharded", lambda self, rank, world, *, pad: calls.append((rank, world, pad))
+    )
+    got = getattr(mod, name)().prepare_data_loaders(loaders, ctx)
+    assert got["val"] is loaders["val"] and got["test"] is loaders["test"]
+    assert calls == [(1, 2, True)]
+    calls.clear()
+    got = mod._wrap_with_distributed_samplers({**loaders, "extra": None}, shard_val=True)
+    assert calls == [(1, 2, True), (1, 2, False)]
+    assert got["test"] is loaders["test"] and got["extra"] is None
+
+
+def test_ddp_shuffle_is_the_single_rank_sampler_stream(monkeypatch) -> None:
+    from spectramr.core import seeding
+    from spectramr.core.seed_streams import SAMPLER_KIND_RESUMABLE, SeedStream
+    from spectramr.data.builders import data_loader_builder
+    from spectramr.infrastructure.distributed import strategies
+
+    seen: set[int] = set()
+    monkeypatch.setattr(
+        data_loader_builder,
+        "wrap_with_distributed_sampler",
+        lambda loader, **kw: seen.add(kw["seed"]) or loader,
+    )
+    plan = seeding.SeedPlan(master=5)
+    monkeypatch.setattr(seeding, "_ACTIVE", plan)
+    monkeypatch.setattr(strategies, "dp_world_size", lambda: 2)
+    strategies._wrap_with_distributed_samplers({"train": object(), "val": object()})
+    assert seen == {plan.stream(SeedStream.SAMPLER_ORDER, SAMPLER_KIND_RESUMABLE)}
+    # The shuffle must agree on every data rank.
+    other = seeding.SeedPlan(master=5, data_rank=3)
+    assert other.stream(SeedStream.SAMPLER_ORDER, SAMPLER_KIND_RESUMABLE) == plan.stream(
+        SeedStream.SAMPLER_ORDER, SAMPLER_KIND_RESUMABLE
+    )

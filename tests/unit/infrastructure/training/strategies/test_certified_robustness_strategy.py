@@ -159,3 +159,23 @@ def test_schema_rejects_unknown_attack_norm() -> None:
 
     with pytest.raises(ValidationError):
         CertifiedRobustnessConfig(attack_norm="garbage")
+
+
+def test_one_validation_pass_sweeps_the_weights_once(monkeypatch) -> None:
+    import spectramr.infrastructure.training.strategies.certified_robustness_strategy as mod
+
+    parent = mod.AdversarialRobustnessStrategy
+    monkeypatch.setattr(parent, "validation_step", lambda self, *a, **k: {})
+    strat = _strategy_with(lam=0.0)
+    calls: list[int] = []
+    strat._bound_metric = lambda model: calls.append(1) or float(len(calls))
+    strat._max_layer_metric = lambda model: 1.0
+    key = "val_composed_spectral_norm_bound"
+    strat.reset_validation_metrics()
+    assert [strat.validation_step(None, None)[key] for _ in range(3)] == [1.0] * 3
+    strat.finalize_validation()
+    # A new pass, and a step outside any pass, score the current weights.
+    strat.reset_validation_metrics()
+    assert strat.validation_step(None, None)[key] == 2.0
+    strat.finalize_validation()
+    assert [strat.validation_step(None, None)[key] for _ in range(2)] == [3.0, 4.0]

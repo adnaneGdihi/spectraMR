@@ -29,7 +29,7 @@ def test_coil_graph_shapes():
 def test_spectral_transformer_combine():
     """Verify combination logic and weight summation."""
     B, C, H, W = 2, 4, 16, 16
-    model = SpectralGraphTransformer(in_channels=2, top_k_eigen=2, embed_dim=16).to(
+    model = SpectralGraphTransformer(in_channels=2, top_k_eigen=2, embedding_dim=16).to(
         device
     )
 

@@ -10,6 +10,7 @@ produce.
 from __future__ import annotations
 
 from spectramr.infrastructure.validation.paired_arms_diff_paths import DEFAULT_DIFF_PATHS
+from tests.utils.corpus import tracked_yamls
 
 
 class TestAllowListIdentity:
@@ -62,6 +63,8 @@ class TestNexTargetAblationIsRepresentable:
     def test_the_nex_ablation_factors_are_exempt(self) -> None:
         for path in (
             "data.target_mode",
+            "data.r2r_covariance_source",
+            "data.noise_covariance_root",
             "data.r2r_alpha",
             "data.r2r_split_angle_deg",
             "data.r2r_whitening",
@@ -91,16 +94,46 @@ class TestNexTargetAblationIsRepresentable:
         from spectramr.infrastructure.validation.paired_arms_audit import audit_paired_arms
 
         cohort = Path(__file__).resolve().parents[3] / "experiments/inprogress/n2n"
-        arms = sorted(cohort.glob("*.yaml"))
+        arms = tracked_yamls(cohort, recursive=False)
         if len(arms) < 2:
             pytest.skip("n2n cohort not present")
 
+        import yaml
+
+        target_mode = {
+            p: (yaml.safe_load(p.read_text(encoding="utf-8")).get("data") or {}).get("target_mode")
+            for p in arms
+        }
         for a, b in itertools.combinations(arms, 2):
-            report = audit_paired_arms(str(a), str(b))
+            allowed = set(DEFAULT_DIFF_PATHS)
+            # The cohort's one attention ablation; attention stays a reported diff everywhere else.
+            if "_attn_none_" in a.stem or "_attn_none_" in b.stem:
+                allowed.add("model.model_kwargs.attention_type")
+            # A pairing follows its target mode, so it may differ only where the mode does.
+            if target_mode[a] != target_mode[b]:
+                allowed.add("data.n2n_pairing")
+            report = audit_paired_arms(str(a), str(b), allowed_diff_paths=allowed)
             assert report.passed, (
                 f"{a.stem} vs {b.stem} reports unexempted diffs: "
                 f"{getattr(report, 'diffs', None)}"
             )
+
+    def test_a_pairing_difference_under_one_target_mode_is_reported(self, tmp_path) -> None:
+        """Unset ``n2n_pairing`` is valid under every target mode, so the mode does not fix it."""
+        import yaml
+
+        from spectramr.infrastructure.validation.paired_arms_audit import audit_paired_arms
+
+        arm = {"metadata": {"group": "g"}, "data": {"target_mode": "r2r"}}
+        paired = {"metadata": {"group": "g"}, "data": {"target_mode": "r2r", "n2n_pairing": "ordered"}}
+        a, b = tmp_path / "a.yaml", tmp_path / "b.yaml"
+        a.write_text(yaml.safe_dump(arm), encoding="utf-8")
+        b.write_text(yaml.safe_dump(paired), encoding="utf-8")
+
+        report = audit_paired_arms(a, b)
+
+        assert not report.passed
+        assert "data.n2n_pairing" in report.render()
 
     def test_an_unrelated_knob_is_still_caught(self) -> None:
         """Anti-vacuity: the exemptions must not have blanketed ``data.*``."""

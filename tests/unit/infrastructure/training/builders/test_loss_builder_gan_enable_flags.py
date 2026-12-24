@@ -20,6 +20,7 @@ from __future__ import annotations
 import pytest
 
 from spectramr.config.schemas.loss import LossConfigSchema
+from spectramr.domain.exceptions import ConfigurationError
 from spectramr.infrastructure.training.builders.loss_builder import LossBuilder
 
 
@@ -59,7 +60,7 @@ def test_an_enabled_gradient_penalty_keeps_its_declared_weight():
 
 
 def test_the_schema_default_alone_does_not_buy_a_penalty():
-    """``lambda_gp`` defaults to 10.0 and ``enable_gradient_penalty`` to False."""
+    """``lambda_gp`` defaults to 1.0 and ``enable_gradient_penalty`` to False."""
     assert _composite().lambda_gp == 0.0
 
 
@@ -70,3 +71,14 @@ def test_a_disabled_feature_matching_is_not_built():
 
 def test_an_enabled_feature_matching_keeps_its_declared_weight():
     assert _composite(enable_feature_matching=True, feature_matching=2.0).lambda_feat_match == 2.0
+
+
+def test_wgan_gp_without_a_penalty_is_refused():
+    """``wgan-gp`` is the schema default; without the penalty the critic is unconstrained."""
+    with pytest.raises(ConfigurationError, match="no gradient penalty would be applied"):
+        _composite(gan_loss_type="wgan-gp")
+
+
+def test_wgan_gp_with_its_penalty_builds():
+    built = _composite(gan_loss_type="wgan-gp", enable_gradient_penalty=True, lambda_gp=10.0)
+    assert built.lambda_gp == 10.0

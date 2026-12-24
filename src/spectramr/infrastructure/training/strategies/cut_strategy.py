@@ -22,12 +22,12 @@ Design (why a bespoke two-optimiser ``train_step``):
     plain metric names.
 
 Two subtleties this strategy handles:
-    1. **Encoder-feature hook** — :meth:`_encode_features` registers forward hooks on the
-       encoder half of ``cyclegan_generator`` (the ReLUs after the input+downsampling
-       convs, plus the first ResnetBlocks), captures their outputs, and returns them as an
-       equal-length list. ``feat_source = _encode_features(x)`` and
-       ``feat_translated = _encode_features(G(x))`` feed ``cut_patch_nce`` via its required
-       ``context`` dict (it RAISES on a length/shape mismatch).
+    1. **Encoder features** — the encoder half of ``cyclegan_generator`` (the ReLUs after
+       the input+downsampling convs, plus the first ResnetBlocks) yields one feature map
+       per layer. ``feat_source`` is hooked on the forward that makes ``y = G(x)``;
+       ``feat_translated = _encode_features(y)`` runs only the encoder. Both feed
+       ``cut_patch_nce`` via its required ``context`` dict (it RAISES on a length/shape
+       mismatch).
     2. **PatchNCE MLP is trained** — ``cut_patch_nce``'s ``_PatchSampleMLP`` builds its
        per-channel projection heads *lazily* (on first observation of each channel count),
        so at construction its ``parameters()`` are EMPTY. :meth:`_materialize_nce_heads`
@@ -39,12 +39,14 @@ Two subtleties this strategy handles:
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 import torch.nn as nn
 
-from spectramr.core.module_utils import unwrap_model
+from spectramr.config.schemas.enums import LifecycleStage
+from spectramr.core.module_utils import has_buffers_or_dropout, unwrap_model
+from spectramr.domain.exceptions import ConfigurationError
 from spectramr.infrastructure.distributed.owned_modules import OWNED_MODULE
 from spectramr.infrastructure.training.step_io import accepts_step_io
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
@@ -55,8 +57,12 @@ from spectramr.infrastructure.training.strategies.base import BaseTrainingStrate
 from spectramr.infrastructure.training.strategies.cyclegan_strategy import (
     _lsgan_d_loss,
     _lsgan_g_loss,
+    shares_fake_across_steps,
+    unpaired_gan_adv_weight,
 )
-from spectramr.infrastructure.training.strategies.loss_folding import unpaired_source_terms
+from spectramr.infrastructure.training.strategies.listed_loss_build import build_listed_losses
+from spectramr.infrastructure.training.strategies.loss_folding import declared_loss_weights
+from spectramr.infrastructure.training.strategies.loss_folding_apply import unpaired_source_terms
 from spectramr.infrastructure.training.strategies.mixins.adversarial import (
     AdversarialMixin,
 )
@@ -64,17 +70,26 @@ from spectramr.infrastructure.training.strategies.mixins.adversarial import (
 # Import the concrete model / loss classes so their ``@register_*`` decorators run
 # (the registry lookup below then resolves independent of two-phase populate
 # ordering). ``ResnetBlock`` is needed to identify the encoder resblocks to hook.
+from spectramr.infrastructure.training.strategies.validation_windowing import (
+    chunk_size_of,
+    chunked_forward,
+)
+from spectramr.models.capabilities import StrategyCapabilities
 from spectramr.models.discriminators.patchgan_discriminator import (  # noqa: F401
     PatchGANDiscriminator,
 )
-from spectramr.models.generators.cycle_gan import (  # noqa: F401
+from spectramr.models.generators.cycle_gan import (
     ResnetBlock,
     ResNetGenerator,
 )
+from spectramr.models.initialization.initializer import refuse_non_default_scheme
 from spectramr.models.losses.cut_contrastive_loss import CUTPatchNCELoss
+from spectramr.models.losses.static_weight import static_loss_weight
 from spectramr.models.registry import get_model_class
 
 logger = logging.getLogger(__name__)
+
+_NCE = "cut_patch_nce"
 
 
 class CUTTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
@@ -85,6 +100,16 @@ class CUTTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
     owns a ``cut_patch_nce`` loss module, and registers the loss's projection-head
     params on the generator optimizer so the PatchNCE head trains with ``G``.
     """
+
+    capabilities = StrategyCapabilities(paradigm="cut", lifecycle_stage=LifecycleStage.OBJECTIVE)
+
+    #: Validation is one ``generator(x)`` forward graded as an image, which this family runs.
+    inference_family: ClassVar[str | None] = "reconstruction"
+    routed_loss_kwargs: ClassVar[frozenset[str]] = frozenset({_NCE})
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset({_NCE})
+    folds_image_losses: ClassVar[bool | None] = True
+    #: Neither train_step nor validation_step runs _prepare_model_input: both feed the input as loaded.
+    prepares_model_input: ClassVar[bool] = False
 
     # parallel_compat: The NCE loss (its projection heads) is an owned module, built and wrapped
     # in __init__ on every rank, and called through forward_of.
@@ -125,6 +150,12 @@ class CUTTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
         primary_gen = getattr(env, "generator", None) if env is not None else None
         primary_disc = getattr(env, "discriminator", None) if env is not None else None
 
+        if not isinstance(primary_gen, nn.Module):
+            refuse_non_default_scheme(
+                self.config.model.initialization,
+                type(self).__name__,
+                "with no env generator it builds its own outside the model builder",
+            )
         self.generator: nn.Module = (
             primary_gen if isinstance(primary_gen, nn.Module) else gen_cls(in_ch, out_ch)
         )
@@ -133,7 +164,9 @@ class CUTTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
         )
         # The only trainable state of the NCE term is its per-channel projection
         # head (``sampler``); the loss itself is otherwise a fixed contrastive op.
-        self.nce_loss: CUTPatchNCELoss = CUTPatchNCELoss()
+        self.nce_loss: CUTPatchNCELoss = build_listed_losses(
+            self.config.losses, (_NCE,), getattr(self, "device", torch.device("cpu"))
+        )[_NCE]
 
         device = getattr(self, "device", torch.device("cpu"))
         for module in (self.generator, self.discriminator, self.nce_loss):
@@ -296,10 +329,30 @@ class CUTTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
         return out, feats
 
     def _encode_features(self, x: torch.Tensor) -> list[torch.Tensor]:
-        """Encoder feature maps captured while forwarding ``x`` through ``G`` — the
-        ``feat_source`` / ``feat_translated`` lists consumed by ``cut_patch_nce``."""
-        _out, feats = self._forward_with_feats(x)
+        """Encoder feature maps of ``x`` — the ``feat_source`` / ``feat_translated``
+        lists consumed by ``cut_patch_nce``. A bare generator stops at the last
+        feature layer, since nothing reads its decoder output here."""
+        wanted = self._encoder_submodules()
+        layers = self._encoder_prefix(wanted[-1])
+        if layers is None:
+            return self._forward_with_feats(x)[1]
+        wanted_ids = {id(m) for m in wanted}
+        feats: list[torch.Tensor] = []
+        for layer in layers:
+            x = layer(x)
+            if id(layer) in wanted_ids:
+                feats.append(x)
         return feats
+
+    def _encoder_prefix(self, last: nn.Module) -> list[nn.Module] | None:
+        """The generator layers up to ``last``, or ``None`` when the whole forward must run."""
+        gen = self.forward_of("generator")
+        # DDP and compile wrappers need their own forward; a subclass may not run ``.model`` in order.
+        if type(gen) is not ResNetGenerator:
+            return None
+        layers = list(gen.model)
+        stop = next(i for i, layer in enumerate(layers) if layer is last) + 1
+        return None if any(map(has_buffers_or_dropout, layers[stop:])) else layers[:stop]
 
     # ------------------------------------------------------------------ #
     # Batch / weight resolution
@@ -327,13 +380,16 @@ class CUTTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
         return real_a.to(device), real_b.to(device)
 
     def _nce_weight(self) -> float:
-        """Read ``lambda_nce`` from the config SSOT (``losses.gan``)."""
-        gan_cfg = self.config.losses.gan if self.config.losses is not None else None
-        if gan_cfg is None:
-            raise ValueError(
-                "CUTTrainingStrategy requires a `losses.gan:` block (the home of lambda_nce)."
+        """The declared ``cut_patch_nce`` weight, read through the loss-weight table."""
+        if _NCE not in declared_loss_weights(self.config):
+            raise ConfigurationError(
+                "CUTTrainingStrategy requires `- {name: cut_patch_nce, weight: <w>}` on "
+                "losses.image_losses (it replaces the retired losses.gan.lambda_nce)."
             )
-        return float(gan_cfg.lambda_nce)
+        return static_loss_weight(self._weight_table, _NCE)
+
+    def _adv_weight(self) -> float:
+        return unpaired_gan_adv_weight(self, "CUTTrainingStrategy")
 
     # ------------------------------------------------------------------ #
     # Loss computation (the required extension point + mechanism-fires probe)
@@ -343,6 +399,7 @@ class CUTTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
         input_batch: Any = None,
         target_batch: Any = None,
         epoch: int = 0,
+        source_pass: tuple[torch.Tensor, list[torch.Tensor]] | None = None,
         **kwargs: Any,
     ) -> dict[str, torch.Tensor]:
         """Compute the CUT generator losses for one unpaired batch.
@@ -360,9 +417,9 @@ class CUTTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
         lambda_nce = self._nce_weight()
 
         # feat_source is captured on the SAME forward that produces the translation
-        # ``y`` (two forwards total: G(x) and G(y)); both feat lists carry gradients
+        # ``y`` (G(x), then the encoder on y); both feat lists carry gradients
         # so PatchNCE trains the encoder end-to-end.
-        y, feat_source = self._forward_with_feats(real_a)
+        y, feat_source = source_pass or self._forward_with_feats(real_a)
         feat_translated = self._encode_features(y)
 
         adv_g = _lsgan_g_loss(self.forward_of("discriminator")(y))
@@ -381,7 +438,7 @@ class CUTTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
                 "widths must match the warm-up in _materialize_nce_heads."
             )
 
-        g_total = adv_g + lambda_nce * nce
+        g_total = self._adv_weight() * adv_g + lambda_nce * nce
         # Declared ``role: source`` image losses (e.g. MIND-SSC) lock structure to the input.
         extra, components = unpaired_source_terms(self, y, real_a)
         if extra is not None:
@@ -416,12 +473,18 @@ class CUTTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
         step_configs: list[dict[str, Any]] = []
 
         env = self.env
+        shared: dict[str, Any] = {}
 
         def d_closure() -> torch.Tensor:
             self.discriminator.requires_grad_(True)
             disc = self.forward_of("discriminator")
-            with torch.no_grad():
-                y = self.forward_of("generator")(real_a)
+            if shares_fake_across_steps(self.forward_of("generator")):
+                with self._capture_model_output(module=self.generator):
+                    shared["source_pass"] = self._forward_with_feats(real_a)
+                y = shared["source_pass"][0].detach()
+            else:
+                with torch.no_grad():
+                    y = self.forward_of("generator")(real_a)
             d_loss = _lsgan_d_loss(disc(real_b), disc(y))
             with torch.no_grad():
                 self._last_step_metrics["d_total_loss"] = d_loss.detach()
@@ -450,11 +513,6 @@ class CUTTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
             # the env primary only when it is a ``cyclegan_generator`` and builds
             # its own otherwise, so hooking the env module would install the hook
             # on something this strategy never forwards.
-            #
-            # Armed TIGHTLY around the forward: ``d_closure`` above also runs
-            # ``self.generator(real_a)`` (under ``no_grad``) to make its fake, and
-            # a flag left armed across the whole step would let that overwrite the
-            # stash so the snapshot showed D's fake instead of G's output.
             with self._capture_model_output(
                 module=self.generator,
                 input_batch=real_a,
@@ -463,7 +521,10 @@ class CUTTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
                 batch=batch,
             ):
                 losses = self._compute_losses_impl(
-                    input_batch=real_a, target_batch=real_b, epoch=epoch
+                    input_batch=real_a,
+                    target_batch=real_b,
+                    epoch=epoch,
+                    source_pass=shared.pop("source_pass", None),
                 )
             g_total = losses["g_total_loss"]
             # I3: route the detached G-losses through the base NaN/Inf anomaly guard
@@ -483,11 +544,6 @@ class CUTTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
         )
         return step_configs
 
-    def _backward_and_step(
-        self, losses: dict[str, torch.Tensor], epoch: int, step: int = 0
-    ) -> None:
-        """No-op: the custom ``train_step`` owns backward/step (mirrors GAN)."""
-
     # ------------------------------------------------------------------ #
     # Validation
     # ------------------------------------------------------------------ #
@@ -497,7 +553,7 @@ class CUTTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
     ) -> torch.Tensor:
         """Validation prediction is the A->B translation ``generator(input)``."""
         self.generator.eval()
-        return self.generator(input_batch)
+        return chunked_forward(self.generator, input_batch, {}, chunk_size_of(self.config))
 
     @torch.no_grad()
     def validation_step(
@@ -511,9 +567,5 @@ class CUTTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
         pred = self._validation_forward(input_batch)
         computer = getattr(self, "validation_metrics_computer", None)
         if computer is not None and target_batch is not None:
-            try:
-                return dict(computer.compute(pred, target_batch))
-            except Exception as exc:  # pragma: no cover - defensive; never break val
-                logger.warning("validation metric computation failed: %s", exc)
-                return {}
+            return dict(computer.compute(pred, target_batch))
         return {}

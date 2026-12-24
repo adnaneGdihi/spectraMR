@@ -1,39 +1,10 @@
 """Single resolver for the transform applied before validation metrics (#931).
 
-Issue #931 reported ``metrics.transform`` as an inert knob with no reader.
-Measurement says otherwise, and the difference decides the fix.
-
-``MetricsMixin._compute_training_metrics`` -- reached from nine live strategies
-(``diffusion``, ``gan``, ``vae``, ``reconstruction``, the two disentangled
-strategies, ``field_cocycle``, and the ``adversarial`` mixin) -- passes the
-``metrics`` block straight into ``_apply_metric_transforms``. So the knob *is*
-read on the training-metrics path; the validation path reads
-``validation.scoring.output_transform`` instead. Probed on the pre-fix tree:
-
-===========================  =====  ==================
-declared value               arms   behaviour
-===========================  =====  ==================
-``ifft_magnitude``              12   fires
-``ifft_sense_adjoint``          57   fires
-``ifft_mag_combine``           143   **silent no-op**
-``ifft_mag``                     3   **silent no-op**
-===========================  =====  ==================
-
-What is dead is not the knob. It is the *spelling*: the dispatcher's
-``if/elif`` chain has no ``else``, so a name no branch matches falls out of the
-bottom and the tensors are returned unchanged. 146 arms name a transform that
-does not exist and are told nothing.
-
-**``ifft_mag_combine`` is deliberately NOT aliased to ``ifft_magnitude``.** The
-two are operationally identical -- the implementation deleted in ``e57c21021``
-was pair-R/I, ``ifft2c``, ``abs``, RSS, exactly today's ``ifft_magnitude`` --
-so an alias is tempting and was the first thing tried. It is wrong here:
-aliasing activates all 146, and **112 of them have ``losses.output_domain`` and
-``infer_output_domain`` BOTH equal to ``image``**. Firing an IFFT on an image
-output does not give those arms "what they declared", it gives them the Fourier
-magnitude of an image. The declaration is a copy-paste from a k-space sibling,
-not an intent, and the honest response to 146 arms naming a non-existent
-transform is to say so (pitfall #9), not to guess which one they meant.
+A name no dispatcher branch implements raises (pitfall #9; #931 found 146 arms
+naming ``ifft_mag_combine``/``ifft_mag`` and silently scoring raw tensors).
+**``ifft_mag_combine`` is deliberately NOT aliased to ``ifft_magnitude``**: 112 of
+those arms output images, where an IFFT gives the Fourier magnitude of an image
+rather than a coil combine, so each arm needs a human decision.
 
 **``ifft_target_magnitude`` is the one asymmetric transform.** Every other name
 treats prediction and target alike, which is right only when both live in one
@@ -53,27 +24,25 @@ k-space prediction is combined the same way, and a single-image prediction (EI,
 SSDU) is taken as it is. The combine is owned by
 :func:`spectramr.core.metrics.sense_image_metrics.sense_scoring_pair`, which the
 ``sense_psnr``/``sense_ssim`` metrics also call; with no maps it raises rather
-than falling back to RSS.
+than falling back to RSS. ``sense_weighted_magnitude`` is the same without the division.
 
-Precedence for the value that runs, highest first:
+**One declaration, one measurement** (owner ruling 2026-11-20).
+``validation.scoring.output_transform`` is the canonical declaration; when it is
+undeclared, validation scores under its schema default. ``metrics.transform`` is the
+training-metrics input and may only restate that value: one that names anything else
+would make ``train_<m>`` and ``val_<m>`` different measurements under one name, so
+:func:`resolve_metric_transform` refuses it with :class:`MetricTransformDisagreementError`
+(``strict=True``, the audit). The runtime call (``strict=False``) warns instead and
+keeps the pre-ruling per-path winner -- ``metrics.transform`` on the training path,
+the scoring key on the validation path -- so the ``active/`` and ``training/`` arms
+that still disagree keep their numbers; the audit's
+``plan.metric_transform_is_the_declared_one`` refuses them. The proven decision is
+``verification/bend/measure/metric_transform``.
 
-1. an explicit name handed in by the caller (``diffusion.py`` resolves its own);
-2. ``validation.scoring.transform`` / ``validation.scoring.output_transform``.
-
-``metrics_config`` contributes **suppression only** (``domain: none``); it never
-supplies a name here. On the training path the metrics block arrives *as* the
-first argument, which is how that path keeps reading ``metrics.transform`` --
-unchanged from before this module existed.
-
-**Declaring the winning key at all is the decision.** A source present but set
-to ``none`` resolves to "no transform" and stops the cascade rather than
-falling through. An *unset* field (Python ``None``) is absent and does fall
-through.
-
-``domain: none`` is a separate, stronger switch: it suppresses transforms
-entirely, including the caller's auto-magnitude gate, and is reported as
-``suppressed`` rather than as ``name is None`` because the two drive different
-behaviour downstream.
+Otherwise, highest first: ``domain: none`` (reported as ``suppressed``: it also
+switches off the caller's auto-magnitude gate); a name the caller hands in
+(``diffusion.py``); the scoring declaration; the schema default. A declared ``none``
+is a declaration ("no transform"); an unset field (Python ``None``) is absent.
 """
 
 from __future__ import annotations
@@ -83,6 +52,8 @@ from typing import Any, NamedTuple
 
 import torch
 
+from spectramr.core.metrics.sense_image_metrics import SENSE_TRANSFORMS
+from spectramr.domain.exceptions import ConfigurationError
 from spectramr.infrastructure.training.strategies.mixins.utils import (
     _get_config_value,
     _scoring_leaf,
@@ -98,7 +69,7 @@ IMPLEMENTED_METRIC_TRANSFORMS: frozenset[str] = frozenset(
         "ifft_sense_adjoint",
         "ifft_target_magnitude",
         "magnitude",
-        "sense_magnitude",
+        *SENSE_TRANSFORMS,
     }
 )
 
@@ -110,6 +81,8 @@ _NO_TRANSFORM_SENTINELS: frozenset[str] = frozenset({"", "none", "null"})
 
 #: The value of ``domain`` that switches metric transforms off wholesale.
 _SUPPRESSION_SENTINEL = "none"
+_TRAINING = "metrics.transform"
+_SCORING = "validation.scoring.output_transform"
 
 
 class MetricTransformResolution(NamedTuple):
@@ -159,55 +132,95 @@ def _is_suppressed(validation_config: Any, metrics_config: Any) -> bool:
     return False
 
 
+class MetricTransformDisagreementError(ConfigurationError):
+    """``metrics.transform`` names another transform than the one validation scores with."""
+
+
+def scoring_default() -> str | None:
+    """The schema default of ``validation.scoring.output_transform``, canonicalised (a dict read)."""
+    from spectramr.config.schemas.validation import ValidationScoringConfigSchema
+
+    field = ValidationScoringConfigSchema.model_fields["output_transform"]
+    return canonical_metric_transform(field.default)
+
+
+def metric_transform_disagreement(training: Any, scoring: Any) -> str | None:
+    """Why ``metrics.transform`` (``training``) contradicts the scored transform, or None.
+
+    The scored transform is the declared ``scoring`` value, else the schema default.
+    """
+    if training is None:
+        return None
+    named = canonical_metric_transform(training)
+    scored = scoring_default() if scoring is None else canonical_metric_transform(scoring)
+    if named == scored:
+        return None
+    where = "is" if scoring is not None else "is undeclared, so validation scores under"
+    return (
+        f"metrics.transform={named!r} but validation.scoring.output_transform {where} "
+        f"{scored!r}: train_<m> and val_<m> would be different measurements under one "
+        "name. Remove metrics.transform (validation.scoring.output_transform is the "
+        f"canonical spelling) or make it name {scored!r}."
+    )
+
+
+def metric_transform_inputs(first: Any, metrics: Any, fallback: Any = None) -> tuple[Any, Any]:
+    """``(metrics.transform, validation.scoring.output_transform)`` as declared, raw."""
+    training = _get_config_value(first, "transform", None)
+    if training is None:
+        training = _get_config_value(metrics, "transform", None)
+    scoring = _scoring_leaf(first, "output_transform")
+    if scoring is None:
+        scoring = _scoring_leaf(fallback, "output_transform")
+    return training, scoring
+
+
+_WARNED: set[str] = set()
+
+
 def resolve_metric_transform(
     validation_config: Any = None,
     metrics_config: Any = None,
     *,
     caller_override: Any = None,
     fallback_validation_config: Any = None,
+    strict: bool = False,
 ) -> MetricTransformResolution:
     """Resolve the transform that will actually run.
 
-    ``fallback_validation_config`` preserves the two-stage lookup the dispatcher
-    has always had: callers hand in a config, and only if it declares nothing
-    does ``self.config.validation`` get consulted. Collapsing that to a single
-    source would silently drop the fallback for any caller passing a narrowed
-    or per-level config.
+    ``validation_config`` is the dispatcher's first slot: the validation block, or the
+    ``metrics`` block on the training path. ``fallback_validation_config`` supplies the
+    scoring key only when the first slot declares none.
 
-    See the module docstring for precedence and why ``metrics_config``
-    contributes suppression but never a name.
+    Raises:
+        MetricTransformDisagreementError: under ``strict`` when ``metrics.transform``
+            contradicts the scored transform. Without ``strict`` that case warns
+            and returns the per-path winner the run has always used.
     """
+    training, scoring = metric_transform_inputs(
+        validation_config, metrics_config, fallback_validation_config
+    )
+    conflict = metric_transform_disagreement(training, scoring)
+    if conflict is not None and strict:
+        raise MetricTransformDisagreementError(conflict)
+
     if _is_suppressed(validation_config, metrics_config) or _is_suppressed(
         fallback_validation_config, None
     ):
         return MetricTransformResolution(name=None, source=None, suppressed=True)
-
-    candidates: tuple[tuple[str, Any], ...] = (
-        ("caller", caller_override),
-        (
-            "validation.scoring.transform",
-            _scoring_leaf(validation_config, "transform"),
-        ),
-        (
-            "validation.scoring.output_transform",
-            _scoring_leaf(validation_config, "output_transform"),
-        ),
-        (
-            "validation.scoring.transform",
-            _scoring_leaf(fallback_validation_config, "transform"),
-        ),
-        (
-            "validation.scoring.output_transform",
-            _scoring_leaf(fallback_validation_config, "output_transform"),
-        ),
-    )
-
-    for source, declared in candidates:
-        if declared is None:
-            continue  # unset -- fall through to the next source
-        return MetricTransformResolution(name=canonical_metric_transform(declared), source=source)
-
-    return MetricTransformResolution(name=None, source=None)
+    if caller_override is not None:
+        return MetricTransformResolution(canonical_metric_transform(caller_override), "caller")
+    if conflict is not None:
+        if conflict not in _WARNED:
+            _WARNED.add(conflict)
+            logger.warning("[metrics] %s The audit refuses this arm.", conflict)
+        # Transitional: the first slot's own metrics.transform still wins on its path.
+        first = _get_config_value(validation_config, "transform", None)
+        if first is not None:
+            return MetricTransformResolution(canonical_metric_transform(first), _TRAINING)
+    if scoring is not None:
+        return MetricTransformResolution(canonical_metric_transform(scoring), _SCORING)
+    return MetricTransformResolution(name=scoring_default(), source=None)
 
 
 def declared_metric_transforms(
@@ -221,7 +234,6 @@ def declared_metric_transforms(
     reported wherever it is written.
     """
     sources = (
-        ("validation.scoring.transform", _scoring_leaf(validation_config, "transform")),
         (
             "validation.scoring.output_transform",
             _scoring_leaf(validation_config, "output_transform"),
@@ -273,10 +285,14 @@ def kspace_rss_magnitude(kspace: torch.Tensor) -> torch.Tensor:
 
 __all__ = [
     "IMPLEMENTED_METRIC_TRANSFORMS",
+    "MetricTransformDisagreementError",
     "MetricTransformResolution",
     "canonical_metric_transform",
     "declared_metric_transforms",
     "image_magnitude",
     "kspace_rss_magnitude",
+    "metric_transform_disagreement",
+    "metric_transform_inputs",
     "resolve_metric_transform",
+    "scoring_default",
 ]

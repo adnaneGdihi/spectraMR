@@ -64,7 +64,6 @@ lambda_log_spectral -> log_spectral
 lambda_magnitude_tv -> magnitude_tv
 lambda_marker -> marker_corruption
 lambda_mse -> l2
-lambda_nce -> nce
 lambda_patch_nce -> cut_patch_nce
 lambda_pde -> helmholtz_pde
 lambda_perceptual -> perceptual

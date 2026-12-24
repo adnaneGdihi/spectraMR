@@ -21,6 +21,9 @@ from collections.abc import Callable
 
 import torch
 
+from spectramr.core.device_backend import backend_for
+from spectramr.core.rank_select import argsort
+
 #: Fraction of the readout axis, at each end, that the per-line noise variance is read from.
 NOISE_EDGE_FRACTION = 0.05
 #: Ridge added to the prior covariance, relative to its mean diagonal, so the precision exists.
@@ -40,9 +43,9 @@ def line_budget(width: int, acceleration: float, center_fraction: float) -> tupl
     return total, centre
 
 
-def centre_mask(width: int, centre: int) -> torch.Tensor:
-    """Boolean ``[width]`` mask of the ``centre`` lines around ``width // 2``."""
-    mask = torch.zeros(width, dtype=torch.bool)
+def centre_mask(width: int, centre: int, device: torch.device | None = None) -> torch.Tensor:
+    """Boolean ``[width]`` mask of the ``centre`` lines around ``width // 2``, built on ``device``."""
+    mask = torch.zeros(width, dtype=torch.bool, device=device)
     lo = width // 2 - centre // 2
     mask[lo : lo + centre] = True
     return mask
@@ -63,11 +66,14 @@ def random_line_masks(
     The masks are built on ``support``'s device: only the CPU draws travel host to device.
     """
     device = torch.device("cpu") if support is None else support.device
-    seed = centre_mask(width, centre).to(device)
-    draws = torch.rand(batch, width, generator=generator).to(device, non_blocking=True)
+    seed = centre_mask(width, centre, device)
+    draws = torch.rand(batch, width, generator=generator)
+    if backend_for(device).is_accelerator:  # a pageable copy blocks the host
+        draws = draws.pin_memory()
+    draws = draws.to(device, non_blocking=True)
     allowed = ~seed.unsqueeze(0) if support is None else support & ~seed
     draws = draws.masked_fill(~allowed, 2.0).masked_fill(seed, 3.0)
-    picks = draws.argsort(dim=1)[:, : total - centre]
+    picks = argsort(draws, dim=1)[:, : total - centre]
     masks = seed.unsqueeze(0).repeat(batch, 1)
     masks.scatter_(1, picks, True)
     return masks

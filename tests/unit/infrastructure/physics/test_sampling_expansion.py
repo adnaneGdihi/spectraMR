@@ -64,7 +64,6 @@ from spectramr.infrastructure.physics.sampling import (
     create_mask_generator,
 )
 
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -254,18 +253,6 @@ class TestMaskGeneratorAllModes:
 
 class TestMaskGeneratorPDFHelpers:
     """Coverage for the static PDF helpers."""
-
-    def test_gaussian_pdf_normalizes_to_one(self) -> None:
-        pdf = MaskGenerator.get_gaussian_pdf(100, std_scale=4.0)
-        assert pdf.shape == (100,)
-        assert np.isclose(pdf.sum(), 1.0)
-        # Peaks at centre
-        assert pdf.argmax() in (49, 50)
-
-    def test_gaussian_pdf_zero_input_returns_uniform(self) -> None:
-        # Trivial case; len=1 makes the sum nonzero but is a useful smoke test.
-        pdf = MaskGenerator.get_gaussian_pdf(1)
-        assert np.isclose(pdf.sum(), 1.0)
 
     def test_variable_density_pdf_normalizes(self) -> None:
         pdf = MaskGenerator.get_variable_density_pdf(100, density_power=2.0)
@@ -610,10 +597,12 @@ class TestPartialFourierKSpaceAccelerator:
         with pytest.raises(ValueError, match="line_axis"):
             PartialFourierKSpaceAccelerator(num_timesteps=1000, line_axis="z")  # type: ignore[arg-type]
 
-    def test_max_acceleration_capped_at_two(self) -> None:
-        """Per source docs, PF max acceleration is theoretically 2.0."""
-        acc = PartialFourierKSpaceAccelerator(num_timesteps=1000, pf_fraction=0.5, max_acceleration=10.0)
-        assert acc.max_acceleration == 2.0
+    def test_max_acceleration_above_two_is_refused(self) -> None:
+        """PF max acceleration is theoretically 2.0; a higher declaration raises, not clamps."""
+        with pytest.raises(ValueError, match="supports at most R=2"):
+            PartialFourierKSpaceAccelerator(
+                num_timesteps=1000, pf_fraction=0.5, max_acceleration=10.0
+            )
 
 
 class TestNestedKSpaceAccelerator:
@@ -686,28 +675,38 @@ class TestFractionalVariableDensityAccelerator:
 class TestLearnedPatternAccelerator:
     SHAPE = (1, 32, 32)
 
-    def test_fallback_no_pattern(self) -> None:
-        """With no pattern_path, falls back to VDS."""
-        acc = LearnedPatternAccelerator(num_timesteps=10, max_acceleration=4.0, seed=42)
-        mask = acc.get_acceleration_mask(self.SHAPE, timestep=5)
-        assert mask.shape == self.SHAPE
-        assert mask.dtype == torch.bool
-        assert mask.sum().item() > 0
+    def test_no_pattern_raises_and_never_falls_back(self) -> None:
+        with pytest.raises(ValueError, match="needs pattern_path"):
+            LearnedPatternAccelerator(num_timesteps=10, max_acceleration=4.0, seed=42)
 
-    def test_fallback_missing_file_path(self) -> None:
+    def test_missing_file_path_raises_naming_it(self) -> None:
         acc = LearnedPatternAccelerator(
             num_timesteps=10,
             max_acceleration=4.0,
             pattern_path="/tmp/nonexistent_pattern_x9z.pt",
             seed=42,
         )
+        with pytest.raises(ValueError, match="nonexistent_pattern_x9z"):
+            acc.get_acceleration_mask(self.SHAPE, timestep=5)
+
+    @pytest.mark.parametrize("name", ["p.pt", "p.pth", "p.npy"])
+    def test_a_stored_pattern_is_the_mask(self, tmp_path, name) -> None:
+        pattern = torch.rand(1, *self.SHAPE[-2:]) > 0.5
+        path = tmp_path / name
+        if name.endswith(".npy"):
+            np.save(path, pattern.numpy())
+        else:
+            torch.save(pattern, path)
+        acc = LearnedPatternAccelerator(
+            num_timesteps=10, max_acceleration=4.0, pattern_path=str(path), seed=42
+        )
         mask = acc.get_acceleration_mask(self.SHAPE, timestep=5)
-        assert mask.shape == self.SHAPE
+        assert torch.equal(mask, pattern.expand(self.SHAPE))
 
     def test_existing_but_corrupt_pattern_raises(self, tmp_path) -> None:
         """An existing pattern file with an unsupported/corrupt format must RAISE,
         never silently degrade to variable-density sampling (pitfall #9/#10)."""
-        bad = tmp_path / "pattern.bin"  # unsupported extension -> ValueError -> RuntimeError
+        bad = tmp_path / "pattern.bin"  # unsupported extension
         bad.write_bytes(b"not a tensor")
         acc = LearnedPatternAccelerator(
             num_timesteps=10,
@@ -715,7 +714,7 @@ class TestLearnedPatternAccelerator:
             pattern_path=str(bad),
             seed=42,
         )
-        with pytest.raises(RuntimeError, match="failed to load configured pattern"):
+        with pytest.raises(ValueError, match="unsupported pattern format"):
             acc.get_acceleration_mask(self.SHAPE, timestep=5)
 
 
@@ -794,7 +793,6 @@ class TestColdDiffusionAccelerator:
             "nested",
             "equispaced",
             "fractional_variable_density",
-            "learned_pattern",
         ],
     )
     def test_supported_type_produces_valid_mask(self, accel_type: str) -> None:
@@ -814,11 +812,6 @@ class TestColdDiffusionAccelerator:
         with pytest.raises(ValueError, match="Unknown acceleration type"):
             ColdDiffusionAccelerator(num_timesteps=1000, acceleration_type="totally_not_real")
 
-    @pytest.mark.xfail(
-        reason="Worker-authored; apply_acceleration's 3D input contract may have "
-        "shifted (likely requires [B,C,H,W] not [B,H,W]). Cluster-run will revisit.",
-        strict=False,
-    )
     def test_apply_acceleration_3d(self) -> None:
         cd = create_kspace_accelerator(
             acceleration_type="uniform_cartesian",
@@ -831,8 +824,8 @@ class TestColdDiffusionAccelerator:
         assert acc_ks.shape == kspace.shape
         assert mask.shape == kspace.shape
         # Where mask==False, k-space must be zero.
-        zeros = (acc_ks == 0).logical_or(~mask)
-        assert zeros.all()
+        assert (acc_ks[~mask] == 0).all()
+        assert (acc_ks[mask] == kspace[mask]).all()
 
     def test_apply_acceleration_4d(self) -> None:
         cd = create_kspace_accelerator(
@@ -845,11 +838,6 @@ class TestColdDiffusionAccelerator:
         acc_ks, mask = cd.apply_acceleration(kspace, timestep=5)
         assert acc_ks.shape == kspace.shape
 
-    @pytest.mark.xfail(
-        reason="Worker-authored; invalid-dim guard may have moved or signature "
-        "evolved. Cluster-run will revisit.",
-        strict=False,
-    )
     def test_apply_acceleration_invalid_dim_raises(self) -> None:
         cd = create_kspace_accelerator(
             acceleration_type="uniform_cartesian", num_timesteps=10, seed=42
@@ -953,16 +941,6 @@ class TestAcceleratorMemoization:
     survives).
     """
 
-    def test_vd_priority_ranking_cached_once_across_timesteps(self) -> None:
-        acc = VariableDensityKSpaceAccelerator(
-            num_timesteps=100, max_acceleration=8.0, seed=7
-        )
-        shape = (1, 32, 32)
-        for t in (5, 40, 90):
-            acc.get_acceleration_mask(shape, timestep=t)
-        # One ranking shared across all timesteps for this shape/device.
-        assert len(acc._priority_cache) == 1
-
     def test_vd_mask_is_deterministic_and_nested(self) -> None:
         acc = VariableDensityKSpaceAccelerator(
             num_timesteps=100, max_acceleration=8.0, seed=7
@@ -976,43 +954,6 @@ class TestAcceleratorMemoization:
         # one mask's samples are a subset of the other's.
         a, b = m_early.bool(), m_late.bool()
         assert torch.equal(a & b, b) or torch.equal(a & b, a)
-
-    def test_vd_mask_matches_independent_topk_of_ranking(self) -> None:
-        """The emitted mask is exactly the top-K of the (public) ranking."""
-        acc = VariableDensityKSpaceAccelerator(
-            num_timesteps=100, max_acceleration=8.0, seed=7
-        )
-        shape = (1, 16, 16)
-        t = 30
-        mask = acc.get_acceleration_mask(shape, timestep=t)
-        ranking = acc._priority_ranking(1, 16, 16, torch.device("cpu"))
-        k = int(mask[0].sum().item())
-        expected = torch.zeros(1, 16, 16, dtype=torch.bool)
-        sel = ranking[:k]
-        expected[:, sel // 16, sel % 16] = True
-        assert torch.equal(mask.bool(), expected)
-
-    def test_radial_ordering_is_built_once_per_grid(self, monkeypatch) -> None:
-        """One golden-angle ordering per grid; every rung after that is a cache hit."""
-        from spectramr.infrastructure.physics import trajectories as traj_mod
-
-        calls = {"n": 0}
-        orig = traj_mod.TrajectoryFactory.get_radial_trajectory
-
-        def _counting(*args, **kwargs):
-            calls["n"] += 1
-            return orig(*args, **kwargs)
-
-        monkeypatch.setattr(
-            traj_mod.TrajectoryFactory, "get_radial_trajectory", staticmethod(_counting)
-        )
-
-        acc = RadialKSpaceAccelerator(num_timesteps=4, max_acceleration=4.0)
-        shape = (1, 24, 24)
-        for t in (1, 2, 3, 2):
-            acc.get_acceleration_mask(shape, timestep=t)
-        assert calls["n"] == 1
-        assert set(acc._sample_counts) == {(24, 24, 1), (24, 24, 2), (24, 24, 3)}
 
 
 def test_low_pass_is_reachable_from_config() -> None:
@@ -1058,3 +999,30 @@ def test_linear_honours_a_step_schedule() -> None:
     assert realised == pytest.approx(0.1, rel=0.10), (
         f"asked for 1/10 of k-space, got {realised:.4f}"
     )
+
+
+class TestNativeMaskBackend:
+    """The native-backed families: seeded draws and the declared-set mapping."""
+
+    def _mask(self, seed, t=5):
+        acc = create_kspace_accelerator(
+            acceleration_type="random_cartesian", num_timesteps=8, max_acceleration=8.0, seed=seed
+        )
+        return acc.get_acceleration_mask((1, 32, 32), t)
+
+    def test_same_seed_equal_different_seed_differs(self) -> None:
+        assert torch.equal(self._mask(3), self._mask(3))
+        assert not torch.equal(self._mask(3), self._mask(4))
+
+    def test_a_null_seed_is_seed_zero(self) -> None:
+        assert torch.equal(self._mask(None), self._mask(0))
+
+    def test_the_spec_names_the_native_family_and_core(self) -> None:
+        from spectramr.infrastructure.physics.sampling.native_spec import native_spec
+
+        acc = create_kspace_accelerator(
+            acceleration_type="density_nested", num_timesteps=8, center_fraction=0.08, seed=1
+        ).accelerator
+        spec = native_spec(acc)
+        assert spec.family == "density_nested"
+        assert spec.params["core_fraction"] == acc.core_fraction

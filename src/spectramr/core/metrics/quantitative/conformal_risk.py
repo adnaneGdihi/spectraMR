@@ -49,6 +49,7 @@ import torch
 from spectramr.core.metrics.context import MetricContext, resolve_context
 from spectramr.core.metrics.outcome import MetricNotApplicableError, NotApplicableReason
 from spectramr.core.metrics.registry import register_metric
+from spectramr.core.rank_select import kth_scalar
 from spectramr.infrastructure.physics.manifolds import BlochRelaxationManifold
 
 
@@ -88,10 +89,9 @@ def conformal_risk_lambda(
     # Allow at most ``k`` of the ``total`` residuals to exceed the radius.
     k = math.floor(alpha_prime * total)
     k = max(0, min(k, total - 1))
-    sorted_desc = flat.sort(descending=True).values
     # The (k+1)-th largest value: at most ``k`` residuals are strictly
     # greater than it, so R_hat(lambda_hat) <= k / total <= alpha_prime.
-    return float(sorted_desc[k].item())
+    return kth_scalar(flat, total - k)
 
 
 def coverage_fraction(residuals: torch.Tensor, radius: torch.Tensor | float) -> torch.Tensor:
@@ -147,7 +147,7 @@ class _QCRCBase:
         return d.reshape(b, -1)
 
 
-@register_metric("conformal_risk_control", aliases=["qCRC", "crc_radius"])
+@register_metric("conformal_risk_control")
 class ConformalRiskControlMetric(_QCRCBase):
     """Certified geodesic radius (lower is better) over a calibration cohort.
 
@@ -159,9 +159,7 @@ class ConformalRiskControlMetric(_QCRCBase):
     def name(self) -> str:
         return "conformal_risk_control"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(
         self,
@@ -173,7 +171,7 @@ class ConformalRiskControlMetric(_QCRCBase):
         return conformal_risk_lambda(residuals, self.alpha, self.loss_bound)
 
 
-@register_metric("qmap_conformal_coverage", aliases=["qCRC_coverage"])
+@register_metric("qmap_conformal_coverage")
 class QMapConformalCoverageMetric(_QCRCBase):
     """Realized coverage at the CRC-calibrated radius (higher is better)."""
 
@@ -181,9 +179,7 @@ class QMapConformalCoverageMetric(_QCRCBase):
     def name(self) -> str:
         return "qmap_conformal_coverage"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return True
+    higher_is_better = True
 
     def __call__(
         self,

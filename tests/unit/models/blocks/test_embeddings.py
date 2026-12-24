@@ -187,3 +187,12 @@ def test_the_kan_time_embedding_spans_the_horizon_it_is_given():
     with pytest.raises(TypeError, match="max_timesteps"):
         KANTimeEmbedding(16)  # type: ignore[call-arg]
     assert KANTimeEmbedding(16, max_timesteps=29).fourier_kan.max_positions == 29
+
+
+@pytest.mark.parametrize("name", ["AdvancedKANPositionalEmbedding", "HybridFourierKANEmbedding"])
+def test_unknown_kan_type_raises_instead_of_building_a_bspline_layer(name) -> None:
+    from spectramr.models.blocks import embeddings
+
+    with pytest.raises(ValueError, match="Unknown kan_type"):
+        getattr(embeddings, name)(dim=16, kan_type="rbf")
+    assert getattr(embeddings, name)(dim=16, kan_type="bspline") is not None

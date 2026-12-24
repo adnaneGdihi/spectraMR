@@ -19,6 +19,7 @@ provided in the batch.
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from typing import Any
 
 import torch
@@ -37,6 +38,10 @@ logger = logging.getLogger(__name__)
 
 class QSMPipelineStrategy(ReconstructionTrainingStrategy):
     """Differentiable end-to-end QSM pipeline."""
+
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities, paradigm="qsm_pipeline", workflows=None
+    )
 
     lambda_field: float = 0.1
     lambda_unwrap: float = 0.1
@@ -80,7 +85,7 @@ class QSMPipelineStrategy(ReconstructionTrainingStrategy):
         gy = x[..., :, 1:] - x[..., :, :-1]
         return gx.pow(2).mean() + gy.pow(2).mean()
 
-    def run_pipeline(self, batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    def run_pipeline(self, batch: Any) -> dict[str, torch.Tensor]:
         """Execute the four-stage pipeline; returns intermediate tensors."""
         out: dict[str, torch.Tensor] = {}
 
@@ -133,7 +138,7 @@ class QSMPipelineStrategy(ReconstructionTrainingStrategy):
             input_batch=input_batch, target_batch=target_batch, epoch=epoch, **kwargs
         )
         batch = self._resolve_legacy_batch(input_batch, kwargs)
-        if not isinstance(batch, dict):
+        if batch is None or isinstance(batch, torch.Tensor):
             return base
         # No silent fallback (pitfall #10): a failure inside the differentiable
         # QSM pipeline must propagate so audit/smoke fail loudly, instead of
@@ -141,7 +146,11 @@ class QSMPipelineStrategy(ReconstructionTrainingStrategy):
         # ``loss_qsm_pipeline_error`` that silently degrades QSM to a no-op recon.
         stages = self.run_pipeline(batch)
         if not stages:
-            return base
+            raise ValueError(
+                "qsm_pipeline requires batch['phase_echoes'] (with 'TE'), 'field_map' or "
+                "'wrapped_phase'; no data producer emits them, so the QSM pipeline would be "
+                "silently skipped."
+            )
 
         chi_target = batch.get("chi_target")
         chi_loss = stages["chi"].new_zeros(())

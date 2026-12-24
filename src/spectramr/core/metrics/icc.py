@@ -19,11 +19,6 @@ class ICCMetric:
     """Computes Intraclass Correlation Coefficient."""
 
     def __init__(self, mode: str = "oneway"):
-        """__init__.
-
-        Args:
-            mode (str): Description.
-        """
         self.mode = mode
 
     def calculate(self, measurements: np.ndarray | Float[Tensor, "N K"]) -> float:
@@ -95,12 +90,5 @@ class ICCMetric:
 
         return float(icc)
 
-    def __call__(self, measurements):
-        """__call__.
-
-        Args:
-            measurements (Any): Description.
-        Returns:
-            Any: Description.
-        """
+    def __call__(self, measurements: np.ndarray | Tensor) -> float:
         return self.calculate(measurements)

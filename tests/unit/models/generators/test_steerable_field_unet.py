@@ -12,7 +12,7 @@ from tests.utils.repo_scripts import require_repo_file
 def _net(use_equivariance: bool = True, use_field_conditioning: bool = True) -> SteerableFieldUNet:
     return SteerableFieldUNet(
         base_width=8,
-        n_blocks=3,
+        num_blocks=3,
         use_equivariance=use_equivariance,
         use_field_conditioning=use_field_conditioning,
     )
@@ -140,7 +140,7 @@ def test_registered() -> None:
 def test_contrast_widens_field_mlp_input() -> None:
     m = _net()
     m2 = SteerableFieldUNet(
-        base_width=8, n_blocks=3, use_contrast_conditioning=True, num_contrasts=3
+        base_width=8, num_blocks=3, use_contrast_conditioning=True, num_contrasts=3
     )
     assert m.field_mlp[0].in_features == 1
     assert m2.field_mlp[0].in_features == 1 + 3  # tau + num_contrasts
@@ -148,7 +148,7 @@ def test_contrast_widens_field_mlp_input() -> None:
 
 def test_contrast_requires_id_when_enabled() -> None:
     m = SteerableFieldUNet(
-        base_width=8, n_blocks=3, use_contrast_conditioning=True, num_contrasts=3
+        base_width=8, num_blocks=3, use_contrast_conditioning=True, num_contrasts=3
     )
     with pytest.raises(ValueError, match="contrast_id"):
         m(torch.rand(1, 1, 32, 32), field_strength=torch.tensor([3.0]))
@@ -160,7 +160,7 @@ def test_contrast_preserves_equivariance(s: int) -> None:
     # with conditioning on (the FiLM stays per-base-channel, broadcast over orientation).
     torch.manual_seed(0)
     m = SteerableFieldUNet(
-        base_width=8, n_blocks=3, use_contrast_conditioning=True, num_contrasts=3
+        base_width=8, num_blocks=3, use_contrast_conditioning=True, num_contrasts=3
     ).eval()
     x = torch.randn(2, 1, 32, 32)
     fs = torch.tensor([0.1, 3.0])
@@ -173,7 +173,7 @@ def test_contrast_preserves_equivariance(s: int) -> None:
 def test_contrast_changes_output_after_perturbation() -> None:
     torch.manual_seed(0)
     m = SteerableFieldUNet(
-        base_width=8, n_blocks=3, use_contrast_conditioning=True, num_contrasts=3
+        base_width=8, num_blocks=3, use_contrast_conditioning=True, num_contrasts=3
     ).eval()
     with torch.no_grad():
         m.field_mlp[-1].weight.normal_(0.0, 0.5)

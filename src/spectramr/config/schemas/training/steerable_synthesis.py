@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from pydantic import model_validator
+
+from spectramr.config.schemas.renames import reject_renamed_keys
 from spectramr.config.schemas.strictness import StrictSchema
 
 
@@ -12,3 +15,7 @@ class SteerableSynthesisConfig(StrictSchema):
     this block only carries the loss weight. The render is an L1 reconstruction of the
     target from the source, conditioned on the source field.
     """
+
+    _reject_renamed = model_validator(mode="before")(
+        classmethod(reject_renamed_keys("training.steerable_synthesis"))  # type: ignore[arg-type]
+    )

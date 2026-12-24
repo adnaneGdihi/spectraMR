@@ -21,7 +21,6 @@ def test_banding_region_mse_registered():
     assert metric.name == "banding_region_mse"
     assert metric.higher_is_better is False
     # alias resolves to the same class
-    assert type(get_metric("banding_mse")) is type(metric)
 
 
 def test_banding_region_mse_restricts_to_mask():

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from spectramr.data.transforms.tio_physics import REALISED_ACCELERATION_KEY
+from spectramr.data.subject_keys import REALISED_ACCELERATION_KEY
 from spectramr.infrastructure.reporting.test_split.degradation_guard import (
     DegradationGuard,
     declared_acceleration,

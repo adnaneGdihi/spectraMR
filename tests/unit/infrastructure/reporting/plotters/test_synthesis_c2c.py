@@ -2,7 +2,7 @@
 
 A run with no recorded report cases falls back to its saved PNG pairs, which carry a target
 and a prediction but no input (the loader refuses to invent one). The figure indexed
-``case["input"]`` unconditionally and raised ``KeyError: 'input'`` on the 2026-10-10 sabine
+``case["input"]`` unconditionally and raised ``KeyError: 'input'`` on the 2026-10-10 cluster
 smoke of ``experiment_32a_vae_hf_multicontrast``.
 """
 

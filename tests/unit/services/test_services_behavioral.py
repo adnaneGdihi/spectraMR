@@ -11,8 +11,8 @@ implementation:
   - RDPAccountant (pure class, no IO)
 
 Services requiring real cluster IO, GPU, or heavy third-party deps (e.g.
-the checkpoint store with real filesystem checkpoints, coil_sensitivity_service
-needing CUDA, pipeline_execution_service with full DI) are skipped with an
+the checkpoint store with real filesystem checkpoints,
+pipeline_execution_service with full DI) are skipped with an
 explicit reason.
 """
 
@@ -179,14 +179,14 @@ class TestMetricsTracker:
     def test_canary_construct(self, tmp_path) -> None:
         from spectramr.infrastructure.services.metrics_tracker import MetricsTracker
 
-        tracker = MetricsTracker(output_dir=str(tmp_path / "mt"), save_images=False)
+        tracker = MetricsTracker(output_dir=str(tmp_path / "mt"), save_images=False, device="cpu")
         assert tracker.current_metrics == {}
 
     @pytest.mark.unit
     def test_update_persists(self, tmp_path) -> None:
         from spectramr.infrastructure.services.metrics_tracker import MetricsTracker
 
-        tracker = MetricsTracker(output_dir=str(tmp_path / "mt2"), save_images=False)
+        tracker = MetricsTracker(output_dir=str(tmp_path / "mt2"), save_images=False, device="cpu")
         tracker.update_metric("psnr", 35.5)
         tracker.update_metric("ssim", 0.92)
         assert tracker.current_metrics["psnr"] == pytest.approx(35.5)
@@ -196,7 +196,7 @@ class TestMetricsTracker:
     def test_update_metrics_dict(self, tmp_path) -> None:
         from spectramr.infrastructure.services.metrics_tracker import MetricsTracker
 
-        tracker = MetricsTracker(output_dir=str(tmp_path / "mt3"), save_images=False)
+        tracker = MetricsTracker(output_dir=str(tmp_path / "mt3"), save_images=False, device="cpu")
         tracker.update_metrics({"loss_g": 0.3, "loss_d": 0.7})
         assert tracker.current_metrics["loss_g"] == pytest.approx(0.3)
 
@@ -204,7 +204,7 @@ class TestMetricsTracker:
     def test_reset_clears_state(self, tmp_path) -> None:
         from spectramr.infrastructure.services.metrics_tracker import MetricsTracker
 
-        tracker = MetricsTracker(output_dir=str(tmp_path / "mt4"), save_images=False)
+        tracker = MetricsTracker(output_dir=str(tmp_path / "mt4"), save_images=False, device="cpu")
         tracker.update_metric("some_val", 1.0)
         tracker.reset_metrics()
         assert tracker.current_metrics == {}
@@ -213,7 +213,7 @@ class TestMetricsTracker:
     def test_set_gauge_alias(self, tmp_path) -> None:
         from spectramr.infrastructure.services.metrics_tracker import MetricsTracker
 
-        tracker = MetricsTracker(output_dir=str(tmp_path / "mt5"), save_images=False)
+        tracker = MetricsTracker(output_dir=str(tmp_path / "mt5"), save_images=False, device="cpu")
         tracker.set_gauge("my_gauge", 99.0)
         assert tracker.current_metrics["my_gauge"] == pytest.approx(99.0)
 
@@ -223,7 +223,7 @@ class TestMetricsTracker:
 
         from spectramr.infrastructure.services.metrics_tracker import MetricsTracker
 
-        tracker = MetricsTracker(output_dir=str(tmp_path / "mt6"), save_images=False)
+        tracker = MetricsTracker(output_dir=str(tmp_path / "mt6"), save_images=False, device="cpu")
         tracker.log_metrics({"psnr": 30.0}, step=10, epoch=1, prefix="validation")
         assert tracker.validation_csv.exists()
         with open(tracker.validation_csv, newline="") as f:
@@ -234,7 +234,7 @@ class TestMetricsTracker:
     def test_get_latest_metrics_returns_copy(self, tmp_path) -> None:
         from spectramr.infrastructure.services.metrics_tracker import MetricsTracker
 
-        tracker = MetricsTracker(output_dir=str(tmp_path / "mt7"), save_images=False)
+        tracker = MetricsTracker(output_dir=str(tmp_path / "mt7"), save_images=False, device="cpu")
         tracker.update_metric("x", 5.0)
         copy = tracker.get_latest_metrics()
         copy["x"] = 999.0  # mutating the copy must not affect tracker
@@ -244,7 +244,7 @@ class TestMetricsTracker:
     def test_export_summary_report(self, tmp_path) -> None:
         from spectramr.infrastructure.services.metrics_tracker import MetricsTracker
 
-        tracker = MetricsTracker(output_dir=str(tmp_path / "mt8"), save_images=False)
+        tracker = MetricsTracker(output_dir=str(tmp_path / "mt8"), save_images=False, device="cpu")
         path = tracker.export_summary_report()
         import os
 
@@ -257,7 +257,7 @@ class TestMetricsTracker:
     def test_empty_best_metrics(self, tmp_path) -> None:
         from spectramr.infrastructure.services.metrics_tracker import MetricsTracker
 
-        tracker = MetricsTracker(output_dir=str(tmp_path / "mt9"), save_images=False)
+        tracker = MetricsTracker(output_dir=str(tmp_path / "mt9"), save_images=False, device="cpu")
         assert tracker.get_best_metrics() == {}
 
 
@@ -420,7 +420,7 @@ class TestEarlyStoppingService:
 
 
 def _make_iter_config(max_iterations: int = -1, max_steps_per_epoch: int = -1):
-    """Build a minimal BaseTrainingConfigSchema-like mock."""
+    """Build a minimal TrainingStrategyConfigSchema-like mock."""
     from unittest.mock import MagicMock
 
     cfg = MagicMock()
@@ -598,7 +598,7 @@ class TestDevicePolicy:
         assert policy.get_device() == torch.device("cpu")
 
     @pytest.mark.unit
-    def test_auto_policy_gives_cuda_or_raises(self) -> None:
+    def test_auto_policy_gives_cuda_or_raises(self, monkeypatch) -> None:
         """AUTO never quietly settles for CPU (non-negotiable 9b).
 
         Asserted ``device.type in ("cpu", "cuda")`` until job 8000966, i.e. the
@@ -614,6 +614,7 @@ class TestDevicePolicy:
             DevicePolicyType,
         )
 
+        monkeypatch.delenv("FORCE_CPU", raising=False)  # the CPU lane exports it
         policy = DevicePolicy(DevicePolicyConfig(policy_type=DevicePolicyType.AUTO))
 
         if torch.cuda.is_available():
@@ -625,12 +626,13 @@ class TestDevicePolicy:
 
     @pytest.mark.unit
     def test_specific_cpu_policy(self) -> None:
+        import torch
+
         from spectramr.infrastructure.services.device_policy import (
             DevicePolicy,
             DevicePolicyConfig,
             DevicePolicyType,
         )
-        import torch
 
         policy = DevicePolicy(
             DevicePolicyConfig(
@@ -699,19 +701,6 @@ class TestDevicePolicy:
         assert all(v.device.type == "cpu" for v in moved.values())
 
     @pytest.mark.unit
-    def test_is_device_available_cpu(self) -> None:
-        import torch
-
-        from spectramr.infrastructure.services.device_policy import (
-            DevicePolicy,
-            DevicePolicyConfig,
-            DevicePolicyType,
-        )
-
-        policy = DevicePolicy(DevicePolicyConfig(policy_type=DevicePolicyType.CPU))
-        assert policy.is_device_available(torch.device("cpu"))
-
-    @pytest.mark.unit
     def test_specific_missing_device_raises(self) -> None:
         from spectramr.infrastructure.services.device_policy import (
             DevicePolicy,
@@ -727,19 +716,6 @@ class TestDevicePolicy:
                 )
             )
 
-    @pytest.mark.unit
-    def test_get_device_info_has_type(self) -> None:
-        from spectramr.infrastructure.services.device_policy import (
-            DevicePolicy,
-            DevicePolicyConfig,
-            DevicePolicyType,
-        )
-
-        policy = DevicePolicy(DevicePolicyConfig(policy_type=DevicePolicyType.CPU))
-        info = policy.get_device_info()
-        assert info["type"] == "cpu"
-        assert "policy" in info
-
 
 class TestDeviceManager:
     @pytest.mark.unit
@@ -752,18 +728,10 @@ class TestDeviceManager:
         assert dm.get_device() == torch.device("cpu")
 
     @pytest.mark.unit
-    def test_list_devices_includes_cpu(self) -> None:
-        from spectramr.infrastructure.services.device_manager import DeviceManager
-
-        dm = DeviceManager(preferred_device="cpu")
-        devices = dm.list_devices()
-        assert "cpu" in devices
-
-    @pytest.mark.unit
     def test_unsupported_device_raises(self) -> None:
         from spectramr.infrastructure.services.device_manager import DeviceManager
 
-        with pytest.raises(ValueError, match="Unsupported device"):
+        with pytest.raises(ValueError, match="unrecognized"):
             DeviceManager(preferred_device="tpu")
 
     @pytest.mark.unit
@@ -797,10 +765,11 @@ class TestDeviceManager:
 class TestDevicePolicyFactories:
     @pytest.mark.unit
     def test_create_cpu_policy(self) -> None:
+        import torch
+
         from spectramr.infrastructure.services.device_policy import (
             create_cpu_device_policy,
         )
-        import torch
 
         p = create_cpu_device_policy()
         assert p.get_device() == torch.device("cpu")
@@ -824,25 +793,14 @@ class TestDevicePolicyFactories:
 
     @pytest.mark.unit
     def test_create_specific_policy(self) -> None:
+        import torch
+
         from spectramr.infrastructure.services.device_policy import (
             create_specific_device_policy,
         )
-        import torch
 
         p = create_specific_device_policy("cpu")
         assert p.get_device() == torch.device("cpu")
-
-    @pytest.mark.unit
-    def test_create_cuda_policy_with_fallback(self) -> None:
-        """CUDA policy with fallback_to_cpu should not raise on CPU-only environment."""
-        from spectramr.infrastructure.services.device_policy import (
-            create_cuda_device_policy,
-        )
-
-        p = create_cuda_device_policy(fallback_to_cpu=True)
-        # Should resolve to cpu or cuda without raising
-        device = p.get_device()
-        assert device.type in ("cpu", "cuda")
 
 
 # ---------------------------------------------------------------------------

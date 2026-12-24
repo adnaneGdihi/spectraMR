@@ -52,7 +52,7 @@ def structural_zero_lines(kspace: torch.Tensor) -> dict[int, int]:
 
 def _mask_line_dim(mask_plane: torch.Tensor) -> int | None:
     """The dimension the mask's kept lines index, or None when it has none."""
-    from spectramr.models.diffusion.reveal_attribution import resolve_line_axis
+    from spectramr.models.diffusion.reveal_lines import resolve_line_axis
 
     plane = mask_plane > 0
     if bool(plane.all()) or not bool(plane.any()):

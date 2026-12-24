@@ -27,6 +27,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import torch
+from torch import nn
 
 from spectramr.infrastructure.training.strategies.mixins.reconstruction import (
     ReconstructionMixin,
@@ -213,3 +214,36 @@ def test_mixin_propagates_field_strength_b0_alias() -> None:
     )
     assert "field_strength" in ctx
     assert torch.allclose(ctx["field_strength"], torch.tensor([7.0]))
+
+
+class _FieldGen(nn.Module):
+    def forward(self, x: torch.Tensor, field_strength: torch.Tensor | None = None) -> torch.Tensor:
+        return x
+
+
+def test_validation_context_carries_the_field_strength_training_conditions_on(monkeypatch) -> None:
+    from spectramr.data.batch_types import BatchAdapter
+
+    strat = _make_strategy(_FieldGen())
+    x = torch.zeros(2, 1, 4, 4)
+    batch = BatchAdapter.from_dict(
+        {"input": x, "target": x, "field_strength": torch.tensor([0.064, 3.0])}
+    )
+    seen: dict[str, Any] = {}
+
+    def _parent_step(self, input_batch, target_batch, *, batch_data=None, **kwargs):
+        seen.update(kwargs)
+        return {}
+
+    monkeypatch.setattr(ReconstructionTrainingStrategy, "validation_step", _parent_step)
+    strat.validation_step(x, x, batch_data=batch)
+    ctx = seen["batch_context"]
+    assert torch.equal(ctx["field_strength"], torch.tensor([0.064, 3.0]))
+    # and the generator-input seam turns it into the same kwarg training passes
+    monkeypatch.setattr(
+        ReconstructionTrainingStrategy,
+        "_prepare_generator_inputs",
+        lambda self, batch, *a, **k: (x, {}),
+    )
+    _, forward_kwargs = strat._prepare_generator_inputs(ctx)
+    assert torch.equal(forward_kwargs["field_strength"], ctx["field_strength"])

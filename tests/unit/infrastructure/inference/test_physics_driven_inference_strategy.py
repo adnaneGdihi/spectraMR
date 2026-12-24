@@ -85,3 +85,34 @@ class TestOwnLoopIsRecorded:
         )
         assert meta["dc_enabled"] is True and out.shape == image.shape
         assert strategy.predict_dc_provenance() == {"apply_at_predict": False}
+
+
+class TestOutputNormalizationIsPerSample:
+    """One forward used to carry one slice, so ``[0, 1]`` scaling was per slice; batching must keep it."""
+
+    @staticmethod
+    def _rows():
+        gen = torch.Generator().manual_seed(0)
+        x = torch.randn(4, 2, 5, 5, generator=gen)
+        return x * torch.tensor([1.0, 7.0, 0.1, 30.0]).view(-1, 1, 1, 1)
+
+    @staticmethod
+    def _strategy():
+        strategy = object.__new__(PhysicsDrivenInferenceStrategy)
+        strategy.physics_config = {}
+        return strategy
+
+    def test_a_batch_equals_its_rows_one_at_a_time(self):
+        strategy, x = self._strategy(), self._rows()
+        batched, _ = strategy.postprocess_output(x)
+        single = torch.cat([strategy.postprocess_output(x[i : i + 1])[0] for i in range(len(x))])
+        assert torch.equal(batched, single)
+
+    def test_each_row_equals_the_one_slice_formula(self):
+        strategy, x = self._strategy(), self._rows()
+        batched, _ = strategy.postprocess_output(x)
+        for i in range(len(x)):
+            row = torch.sqrt(x[i : i + 1, 0:1] ** 2 + x[i : i + 1, 1:2] ** 2 + 1e-8)
+            row = row - row.min()
+            row = torch.clamp(row / (row.max() + 1e-8), 0.0, 1.0)
+            assert torch.equal(batched[i : i + 1], row)

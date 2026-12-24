@@ -12,7 +12,9 @@ unsplit model's output slab, input gradient and (summed) parameter gradients.
 from __future__ import annotations
 
 import copy
-from collections.abc import Callable
+import logging
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from typing import Any, NamedTuple
 
 import torch
@@ -36,6 +38,8 @@ from spectramr.infrastructure.distributed.spatial.norms import (
     SpatialGroupNorm,
     SpatialInstanceNorm3d,
 )
+
+logger = logging.getLogger(__name__)
 
 #: Exact layer type -> its in-place adopter.
 ADOPTERS: dict[type[nn.Module], Callable[[Any, Any], nn.Module]] = {
@@ -160,6 +164,72 @@ def _compare(
     return SpatialReport(worst, split)
 
 
+def _any_rank(failures: list[str], group: Any, device: torch.device) -> bool:
+    flag = torch.tensor([float(bool(failures))], device=device)
+    dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=group)
+    return bool(flag.item())
+
+
+def _widen(t: torch.Tensor) -> torch.Tensor:
+    if t.is_complex():
+        return t.to(torch.complex128)
+    return t.double() if t.is_floating_point() else t
+
+
+@contextmanager
+def _in_double(model: nn.Module) -> Generator[None]:
+    """``model`` in float64 for the context; its own tensors come back untouched."""
+    params = [(p, p.data) for p in model.parameters()]
+    buffers = [(m, dict(m._buffers)) for m in model.modules()]
+    try:
+        for p, data in params:
+            p.data = _widen(data)
+        for m, own in buffers:
+            m._buffers.update({k: None if b is None else _widen(b) for k, b in own.items()})
+        yield
+    finally:
+        for p, data in params:
+            p.grad, p.data = None, data
+        for m, own in buffers:
+            m._buffers.update(own)
+
+
+def _run_gate(
+    reference: nn.Module,
+    model: nn.Module,
+    sample_shape: tuple[int, ...],
+    group: Any,
+    device: torch.device,
+    atol: float,
+    rtol: float,
+    seed: int,
+    dtype: torch.dtype = torch.float32,
+) -> tuple[list[str], SpatialReport]:
+    """One comparison on a synthetic volume of ``dtype``; buffers and modes are restored."""
+    saved = [{k: v.clone() for k, v in m.state_dict().items()} for m in (reference, model)]
+    modes = [m.training for m in (reference, model)]
+    try:
+        for m in (reference, model):
+            m.train()
+            for sub in m.modules():
+                if isinstance(sub, nn.modules.dropout._DropoutNd):
+                    sub.eval()
+        gen = torch.Generator(device="cpu").manual_seed(seed)
+        x = torch.randn(sample_shape, generator=gen).to(device, dtype)
+        failures = [f"weights differ across ranks: {n}" for n in _replicas_differ(model, group)][:3]
+        report = SpatialReport(0.0, ())
+        try:
+            report = _compare(reference, model, x, gen, group, atol, rtol, failures)
+        except Exception as exc:  # a shape error from a depth-mixing op is a failed check
+            failures.append(f"{type(exc).__name__}: {exc}")
+        return failures, report
+    finally:
+        for m, state, mode in zip((reference, model), saved, modes, strict=True):
+            m.load_state_dict(state)
+            m.train(mode)
+            m.zero_grad(set_to_none=True)
+
+
 def check_spatial_equivalence(
     reference: nn.Module,
     model: nn.Module,
@@ -177,35 +247,21 @@ def check_spatial_equivalence(
     """
     tensors = [*model.parameters(), *model.buffers()]
     device = tensors[0].device if tensors else torch.device("cpu")
-    saved = [{k: v.clone() for k, v in m.state_dict().items()} for m in (reference, model)]
-    modes = [m.training for m in (reference, model)]
-    try:
-        for m in (reference, model):
-            m.train()
-            for sub in m.modules():
-                if isinstance(sub, nn.modules.dropout._DropoutNd):
-                    sub.eval()
-        gen = torch.Generator(device="cpu").manual_seed(seed)
-        x = torch.randn(sample_shape, generator=gen).to(device)
-        failures = [f"weights differ across ranks: {n}" for n in _replicas_differ(model, group)][:3]
-        report = SpatialReport(0.0, ())
-        try:
-            report = _compare(reference, model, x, gen, group, atol, rtol, failures)
-        except Exception as exc:  # a shape error from a depth-mixing op is a failed check
-            failures.append(f"{type(exc).__name__}: {exc}")
-        flag = torch.tensor([float(bool(failures))], device=device)
-        dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=group)
-        if flag.item():
+    failures, report = _run_gate(reference, model, sample_shape, group, device, atol, rtol, seed)
+    if _any_rank(failures, group, device):
+        # A float32 rounding difference at a ReLU or max-pool tie moves a whole gradient entry.
+        # float64 removes the ties and keeps every real disagreement.
+        with _in_double(reference), _in_double(model):
+            wide, report = _run_gate(
+                reference, model, sample_shape, group, device, atol, rtol, seed, torch.float64
+            )
+        if _any_rank(wide, group, device):  # the first pass names the cause in the model's own dtype
             raise SpatialEquivalenceError(
                 "the depth-split model does not reproduce the unsplit one"
                 + (": " + "; ".join(failures[:5]) if failures else " on another rank")
             )
-        return report
-    finally:
-        for m, state, mode in zip((reference, model), saved, modes, strict=True):
-            m.load_state_dict(state)
-            m.train(mode)
-            m.zero_grad(set_to_none=True)
+        logger.info("[Spatial] split model proven in float64; float32 differed by rounding only")
+    return report
 
 
 def make_spatial(

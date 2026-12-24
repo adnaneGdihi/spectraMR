@@ -78,7 +78,7 @@ def test_mps_generator_bond_dim_propagates() -> None:
 
 def test_tjl_mrf_estimator_accepts_mrf_signal_shape() -> None:
     """The TJL regressor accepts (B, N, T, C) inputs directly (non-image path)."""
-    model = TJLMRFEstimator(time_dim=4, coil_dim=2, hash_dim=4, value_dim=8)
+    model = TJLMRFEstimator(time_embedding_dim=4, coil_dim=2, hash_dim=4, value_dim=8)
     sig = torch.randn(2, 16, 4, 2)
     out = model(sig)
     assert out.shape == (2, 16, model.out_channels)

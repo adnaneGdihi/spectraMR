@@ -16,15 +16,19 @@ ambient autocast.
 
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Mapping
+from typing import Any, ClassVar
 
 import torch
 from torch import nn
 
+from spectramr.config.schemas.child_node import ChildNode, child_node
 from spectramr.infrastructure.physics.multicoil_ei_operator import (
     MulticoilEIOperator,
     interleaved_to_complex,
 )
+from spectramr.models.child_slots import ChildSlot
+from spectramr.models.factories.child_builder import build_child
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
 
@@ -47,25 +51,28 @@ class CSPnPUNetSENSE(nn.Module, IGenerator):
     Args:
         in_channels: must be 2 (one complex image, real/imag interleaved).
         out_channels: must be 2.
-        num_iterations: unrolled proximal-gradient steps; the backbone is applied once per step.
-        backbone: registered model name of the denoiser, e.g. ``standard_unet``.
-        backbone_kwargs: kwargs for ``backbone``; channels are set here, not by the caller.
+        num_cascades: unrolled proximal-gradient steps; the backbone is applied once per step.
+        backbone: ``{type, params}`` of the denoiser, e.g. ``type: standard_unet``; the
+            channels are set here, not by ``params``.
 
-    The three knobs have no defaults: a misspelled ``model_kwargs`` key is dropped by the
+    The two knobs have no defaults: a misspelled ``model_kwargs`` key is dropped by the
     factory, and a default would then stand in for it silently.
 
     Raises:
         ValueError: on any knob outside its declared range or set.
     """
 
+    child_slots: ClassVar[Mapping[str, ChildSlot]] = {
+        "backbone": ChildSlot(forced=frozenset({"in_channels", "out_channels"}), swept=False),
+    }
+
     def __init__(
         self,
         in_channels: int = 2,
         out_channels: int = 2,
         *,
-        num_iterations: int,
-        backbone: str,
-        backbone_kwargs: dict[str, Any],
+        num_cascades: int,
+        backbone: ChildNode | Mapping[str, Any],
     ) -> None:
         super().__init__()
         if in_channels != 2 or out_channels != 2:
@@ -73,32 +80,24 @@ class CSPnPUNetSENSE(nn.Module, IGenerator):
                 "cs_pnp_unet_sense reconstructs one complex image, real/imag interleaved: "
                 f"in_channels and out_channels must be 2, got {in_channels} and {out_channels}."
             )
-        if isinstance(num_iterations, bool) or not isinstance(num_iterations, int):
+        if isinstance(num_cascades, bool) or not isinstance(num_cascades, int):
             raise ValueError(
-                f"cs_pnp_unet_sense num_iterations must be a positive integer, got {num_iterations!r}."
+                f"cs_pnp_unet_sense num_cascades must be a positive integer, got {num_cascades!r}."
             )
-        if num_iterations < 1:
+        if num_cascades < 1:
             raise ValueError(
-                f"cs_pnp_unet_sense num_iterations must be >= 1, got {num_iterations}."
+                f"cs_pnp_unet_sense num_cascades must be >= 1, got {num_cascades}."
             )
-        if not isinstance(backbone, str) or not backbone:
-            raise ValueError(f"cs_pnp_unet_sense backbone must be a model name, got {backbone!r}.")
-        if backbone.startswith("cs_"):
+        node = child_node(backbone, path="cs_pnp_unet_sense.backbone")
+        if node.type.startswith("cs_"):
             raise ValueError(
-                f"cs_pnp_unet_sense backbone {backbone!r} is itself a solver; "
+                f"cs_pnp_unet_sense backbone {node.type!r} is itself a solver; "
                 "the denoiser must be a learned network."
             )
-        if not isinstance(backbone_kwargs, dict):
-            raise ValueError(
-                f"cs_pnp_unet_sense backbone_kwargs must be a mapping, got {backbone_kwargs!r}."
-            )
-        self.num_iterations = num_iterations
-        self.backbone_name = backbone
-        # Deferred import: the factory imports the model packages.
-        from spectramr.models.factories.model_factory import get_model_factory
-
-        self.backbone = get_model_factory().create_generator(
-            backbone, **{**backbone_kwargs, "in_channels": 2, "out_channels": 2}
+        self.num_iterations = num_cascades
+        self.backbone_name = node.type
+        self.backbone = build_child(
+            CSPnPUNetSENSE, "backbone", node, forced={"in_channels": 2, "out_channels": 2}
         )
 
     @property
@@ -108,7 +107,7 @@ class CSPnPUNetSENSE(nn.Module, IGenerator):
             "solver": "proximal_gradient_unrolled",
             "objective": "0.5*||M F S x - y||^2 + learned prox",
             "regularization": f"learned:{self.backbone_name}",
-            "num_iterations": self.num_iterations,
+            "num_cascades": self.num_iterations,
             "step_size": "1/L, L = max_r sum_c |S_c(r)|^2",
             "prox": "residual, one backbone shared across iterations",
         }
@@ -130,12 +129,12 @@ class CSPnPUNetSENSE(nn.Module, IGenerator):
             if maps is not None and torch.is_complex(maps):
                 maps = maps.to(torch.complex64)
             operator = MulticoilEIOperator(maps, mask, where="at cs_pnp_unet_sense.forward()")
-            step = 1.0 / max(operator.lipschitz_bound(), 1e-12)
+            step = 1.0 / operator.lipschitz_bound().clamp_min(1e-12)
             b = interleaved_to_complex(x.float()).to(torch.complex64)
         est = b
         for _ in range(self.num_iterations):
             with torch.autocast(device_type=x.device.type, enabled=False):
-                z = est - step * (operator.adjoint(operator.forward(est)) - b)
+                z = est - step * (operator.normal(est) - b)
                 z_ri = torch.cat([z.real, z.imag], dim=1)
             delta = self.backbone(z_ri)
             with torch.autocast(device_type=x.device.type, enabled=False):

@@ -1,10 +1,24 @@
+from collections.abc import Mapping
+from typing import Any, ClassVar
+
 import torch
 import torch.nn as nn
 
+from spectramr.config.schemas.child_node import ChildNode
 from spectramr.infrastructure.optimization.tto import TestTimeOptimizer
+from spectramr.infrastructure.optimization.tto.physics_regularizer import DEFAULT_LAMBDA_SPARSITY
 from spectramr.infrastructure.physics.fft_ops import ifft2c
-from spectramr.models.gaussian_splatting.medgs import MedGS
-from spectramr.models.generators.latent_gaussian_diffusion import LatentGaussianDiffusion
+from spectramr.models.child_slots import ChildSlot
+from spectramr.models.factories.child_builder import build_child
+
+
+def _checked(value, name, types, minimum=None):
+    """Return ``value`` if it is a ``types`` (never a bool unless asked) and >= ``minimum``, else raise."""
+    if (isinstance(value, bool) and types is not bool) or not isinstance(value, types):
+        raise ValueError(f"{name} must be {types}; got {value!r}.")
+    if minimum is not None and not value >= minimum:
+        raise ValueError(f"{name} must be >= {minimum}; got {value!r}.")
+    return value
 
 
 class PGGSReconstructionPipeline(nn.Module):
@@ -17,21 +31,35 @@ class PGGSReconstructionPipeline(nn.Module):
     3. TTO: Test-Time Optimization for strict physics consistency.
     """
 
+    child_slots: ClassVar[Mapping[str, ChildSlot]] = {
+        "pags": ChildSlot(swept=False),
+        "lpd": ChildSlot(swept=False),
+    }
+
     def __init__(
         self,
-        medgs_model: MedGS,
-        lpd_model: LatentGaussianDiffusion | None = None,
+        pags: ChildNode | Mapping[str, Any],
+        lpd: ChildNode | Mapping[str, Any] | None = None,
         device: torch.device | None = None,
-        **kwargs,
+        enable_tto: bool = True,
+        tto_steps: int = 50,
+        tto_lambda_sparsity: float = DEFAULT_LAMBDA_SPARSITY,
+        tto_lambda_knn: float = 0.0,
+        tto_knn_k: int = 5,
     ):
-        """__init__.
-
+        """
         Args:
-            medgs_model (MedGS): Description.
-            lpd_model (Optional[LatentGaussianDiffusion]): Description.
-            device (torch.device): Description.
+            pags: ``{type, params}`` of the MedGS representation the TTO refines.
+            lpd: ``{type, params}`` of the latent physics diffusion, or ``None``.
+            enable_tto / tto_steps / tto_lambda_sparsity / tto_lambda_knn / tto_knn_k: the TTO
+                defaults ``forward`` uses; validated here, and a ``forward`` argument overrides.
         """
         super().__init__()
+        self.enable_tto = _checked(enable_tto, "enable_tto", bool)
+        self.tto_steps = _checked(tto_steps, "tto_steps", int, minimum=1)
+        self.tto_lambda_sparsity = float(_checked(tto_lambda_sparsity, "tto_lambda_sparsity", (int, float), minimum=0))
+        self.tto_lambda_knn = float(_checked(tto_lambda_knn, "tto_lambda_knn", (int, float), minimum=0))
+        self.tto_knn_k = _checked(tto_knn_k, "tto_knn_k", int, minimum=1)
         if device is None:
             # Resolved through the one device policy (non-negotiable 9b), not a
             # `"cuda" if available else "cpu"` default evaluated at import time.
@@ -40,8 +68,10 @@ class PGGSReconstructionPipeline(nn.Module):
             device = torch.device(
                 resolve_torch_device(None, pipeline="pggs", source="PGGSReconstructionPipeline").device
             )
-        self.medgs_model = medgs_model.to(device)
-        self.lpd_model = lpd_model.to(device) if lpd_model else None
+        self.medgs_model = build_child(PGGSReconstructionPipeline, "pags", pags).to(device)
+        self.lpd_model = (
+            build_child(PGGSReconstructionPipeline, "lpd", lpd).to(device) if lpd else None
+        )
         self.device = device
 
         # MedGS itself acts as the projector/representation
@@ -57,8 +87,8 @@ class PGGSReconstructionPipeline(nn.Module):
         sensitivity_maps: torch.Tensor | None = None,
         trajectory: torch.Tensor | None = None,
         num_inference_steps: int = 10,
-        enable_tto: bool = True,
-        tto_steps: int = 50,
+        enable_tto: bool | None = None,
+        tto_steps: int | None = None,
         tto_lr: float = 0.01,
         **kwargs,
     ) -> torch.Tensor:
@@ -80,6 +110,16 @@ class PGGSReconstructionPipeline(nn.Module):
             final_image: Reconstructed image (B, C_out, H, W).
         """
         self.eval()
+        enable_tto = self.enable_tto if enable_tto is None else enable_tto
+        tto_steps = self.tto_steps if tto_steps is None else tto_steps
+        removed = sorted(
+            k for k in kwargs if k.startswith(("tto_lambda_bloch", "tto_bloch_", "tto_lambda_div_free", "tto_div_"))
+        )
+        if removed:
+            raise ValueError(
+                f"{removed} were removed: Bloch and divergence TTO live in "
+                "validation.scoring.test_time_optimization and physics.leray_projection."
+            )
 
         # 1. Initialization (MedGS)
         # In this refactored pipeline, we use MedGS as the representation.
@@ -104,14 +144,9 @@ class PGGSReconstructionPipeline(nn.Module):
                 projector=current_cloud,  # MedGS acts as the projector
                 num_steps=tto_steps,
                 optimizer_lr=tto_lr,
-                lambda_sparsity=kwargs.get("tto_lambda_sparsity", 0.01),
-                lambda_knn=kwargs.get("tto_lambda_knn", 0.0),
-                knn_k=kwargs.get("tto_knn_k", 5),
-                lambda_bloch=kwargs.get("tto_lambda_bloch", 0.0),
-                bloch_t1_idx=kwargs.get("tto_bloch_t1_idx", 0),
-                bloch_t2_idx=kwargs.get("tto_bloch_t2_idx", 1),
-                lambda_div_free=kwargs.get("tto_lambda_div_free", 0.0),
-                div_vel_indices=kwargs.get("tto_div_vel_indices", (0, 1, 2)),
+                lambda_sparsity=kwargs.get("tto_lambda_sparsity", self.tto_lambda_sparsity),
+                lambda_knn=kwargs.get("tto_lambda_knn", self.tto_lambda_knn),
+                knn_k=kwargs.get("tto_knn_k", self.tto_knn_k),
                 device=self.device,
             )
 

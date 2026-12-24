@@ -329,11 +329,6 @@ def secure_temp_file(
     @contextmanager
     def _temp_file_manager():
         # Use system temp directory by default
-        """_temp_file_manager.
-
-        Returns:
-            Any: Description.
-        """
         if dir_path is None:
             dir_path_actual = tempfile.gettempdir()
         else:

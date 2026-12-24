@@ -13,6 +13,13 @@ import torch
 
 from spectramr.data.batch_types import BatchAdapter, TrainingBatch
 from spectramr.infrastructure.training.utils.data_adapters import TorchIOAdapter
+from spectramr.pipelines.training.loop.device_feed import open_feed
+
+
+def _moved(raw, device="cpu"):
+    """``raw`` through the feed, the one mover of a loader batch, then the adapter."""
+    (fed,) = open_feed([raw], device, 0)
+    return BatchAdapter.from_dict(fed)
 
 
 class TestDataLoaderBatchAdapterIntegration:
@@ -164,8 +171,7 @@ class TestTorchIOAdapterIntegration:
             "target": torch.randn(4, 36, 256, 256),
         }
 
-        batch = BatchAdapter.from_dict(batch_dict)
-        moved = batch.to("cpu")
+        moved = _moved(batch_dict)
 
         # Channels should be preserved
         assert moved.input.shape[1] == 36
@@ -185,12 +191,7 @@ class TestBatchShapeIntegrity:
         ]
 
         for shape in shapes:
-            batch = TrainingBatch(
-                input=torch.randn(*shape),
-                target=torch.randn(*shape),
-            )
-
-            moved = batch.to("cpu")
+            moved = _moved({"input": torch.randn(*shape), "target": torch.randn(*shape)})
 
             assert moved.input.shape == shape
             assert moved.target.shape == shape
@@ -200,17 +201,17 @@ class TestBatchShapeIntegrity:
         batch_size = 4
         channels = 36
 
-        batch = TrainingBatch(
-            input=torch.randn(batch_size, channels, 256, 256),
-            target=torch.randn(batch_size, channels, 256, 256),
-        )
+        raw = {
+            "input": torch.randn(batch_size, channels, 256, 256),
+            "target": torch.randn(batch_size, channels, 256, 256),
+        }
 
         # Extract batch size
-        extracted_size = batch.input.shape[0]
+        extracted_size = BatchAdapter.from_dict(raw).input.shape[0]
         assert extracted_size == batch_size
 
         # Move and verify
-        moved = batch.to("cpu")
+        moved = _moved(raw)
         assert moved.input.shape[0] == batch_size
 
     def test_batch_spatial_size_consistency(self):
@@ -261,7 +262,7 @@ class TestDeviceIntegrityAcrossPipeline:
         assert batch.input.device == initial_device
 
         # After device move
-        moved = batch.to("cpu")
+        moved = _moved(batch_dict)
         assert moved.input.device.type == "cpu"
         assert moved.target.device.type == "cpu"
         assert moved.mask.device.type == "cpu"
@@ -271,33 +272,17 @@ class TestDeviceIntegrityAcrossPipeline:
         num_coils = 18
         num_channels = num_coils * 2
 
-        batch = TrainingBatch(
-            input=torch.randn(4, num_channels, 256, 256),
-            target=torch.randn(4, num_channels, 256, 256),
-            mask=torch.ones(4, 1, 256, 256),
-        )
+        raw = {
+            "input": torch.randn(4, num_channels, 256, 256),
+            "target": torch.randn(4, num_channels, 256, 256),
+            "mask": torch.ones(4, 1, 256, 256),
+        }
 
         # All should be on CPU initially
-        assert batch.input.device.type == "cpu"
+        assert raw["input"].device.type == "cpu"
 
         # Move again (should still be CPU)
-        moved = batch.to("cpu")
-        assert moved.input.device.type == "cpu"
-        assert moved.target.device.type == "cpu"
-        assert moved.mask.device.type == "cpu"
-
-    def test_nonblocking_transfer_integrity(self):
-        """Test that non-blocking transfer maintains integrity."""
-        batch = TrainingBatch(
-            input=torch.randn(4, 2, 256, 256),
-            target=torch.randn(4, 2, 256, 256),
-            mask=torch.ones(4, 1, 256, 256),
-        )
-
-        # Non-blocking transfer should work
-        moved = batch.to("cpu", non_blocking=True)
-
-        # All should be on CPU
+        moved = _moved(raw)
         assert moved.input.device.type == "cpu"
         assert moved.target.device.type == "cpu"
         assert moved.mask.device.type == "cpu"
@@ -320,25 +305,25 @@ class TestDataTypeIntegrity:
 
     def test_dtype_preservation_through_device_move(self):
         """Test that dtypes are preserved through device movement."""
-        batch = TrainingBatch(
-            input=torch.randn(4, 2, 256, 256, dtype=torch.complex64),
-            target=torch.randn(4, 2, 256, 256, dtype=torch.float32),
+        moved = _moved(
+            {
+                "input": torch.randn(4, 2, 256, 256, dtype=torch.complex64),
+                "target": torch.randn(4, 2, 256, 256, dtype=torch.float32),
+            }
         )
-
-        moved = batch.to("cpu")
 
         assert moved.input.dtype == torch.complex64
         assert moved.target.dtype == torch.float32
 
     def test_mixed_dtype_batch(self):
         """Test batch with mixed dtypes."""
-        batch = TrainingBatch(
-            input=torch.randn(4, 2, 256, 256, dtype=torch.float32),
-            target=torch.randn(4, 2, 256, 256, dtype=torch.float32),
-            mask=torch.ones(4, 1, 256, 256, dtype=torch.bool),
+        moved = _moved(
+            {
+                "input": torch.randn(4, 2, 256, 256, dtype=torch.float32),
+                "target": torch.randn(4, 2, 256, 256, dtype=torch.float32),
+                "mask": torch.ones(4, 1, 256, 256, dtype=torch.bool),
+            }
         )
-
-        moved = batch.to("cpu")
 
         # All dtypes should be preserved
         assert moved.input.dtype == torch.float32
@@ -376,16 +361,16 @@ class TestMetadataIntegrity:
             "params": {"field_strength": 3.0, "seq_type": "FLAIR"},
         }
 
-        batch = TrainingBatch(
-            input=torch.randn(4, 2, 256, 256),
-            target=torch.randn(4, 2, 256, 256),
-            metadata=metadata,
+        moved = _moved(
+            {
+                "input": torch.randn(4, 2, 256, 256),
+                "target": torch.randn(4, 2, 256, 256),
+                **metadata,
+            }
         )
 
-        moved = batch.to("cpu")
-
         # Metadata should be identical
-        assert moved.metadata == batch.metadata
+        assert moved.metadata == metadata
         assert moved.metadata["acquisition_date"] == "2024-01-01"
 
 
@@ -457,7 +442,7 @@ class TestColdDiffusionDataFlow:
         assert batch.metadata["acceleration"] == 4.0
 
         # Verify device movement
-        moved = batch.to("cpu")
+        moved = _moved(batch_dict)
         assert moved.input.device.type == "cpu"
         assert moved.target.device.type == "cpu"
 

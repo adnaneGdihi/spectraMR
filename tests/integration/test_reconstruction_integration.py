@@ -57,6 +57,8 @@ def test_reconstruction_pipeline_execution():
     state.config.optimization.gradient.clip.enabled = False
     state.config.optimization.gradient.clip.value = 1.0
     state.config.optimization.precision.enabled = False
+    state.config.optimization.precision.dtype = "float32"
+    state.config.optimization.gradient.activation_offload = "none"
     state.config.optimization.gradient.accumulation_steps = 1
 
     # Logging config
@@ -65,6 +67,12 @@ def test_reconstruction_pipeline_execution():
 
     # Model config
     state.config.model.target_domain = "image"
+    state.config.model.model_domain = "image"
+    state.config.training.tall_sr.lambda_locality = 0.0  # no locality term on a plain Conv2d
+    state.config.model.conditioning.enabled = False
+    state.config.model.conditioning.injection = "film"
+    state.config.model.in_channels = 1  # the one-layer Conv2d(1, 1) above
+    state.config.model.out_channels = 1
 
     # BaseTrainingStrategy prioritizes env.config if env is present
     env.config = state.config
@@ -78,13 +86,13 @@ def test_reconstruction_pipeline_execution():
             "input": torch.randn(2, 1, 16, 16).to(device),
             "target": torch.randn(2, 1, 16, 16).to(device),
         }
-        metrics = strategy.train_step(batch, epoch=0)
+        # train_step returns step descriptors; the metrics are read after the closures run.
+        steps = strategy.train_step(batch, epoch=0)
+        assert isinstance(steps, list) and steps
+        for cfg in steps:
+            cfg["optimizer"].zero_grad(set_to_none=True)
+            loss = cfg["closure"]()
+            assert torch.isfinite(loss).all(), cfg["name"]
+            cfg["optimizer"].step()
 
-        assert metrics is not None
-        assert "g_total_loss" in metrics
-        # Check if l1 loss is present (aggregated or individual)
-        # Strategy might key it differently depending on mixin
-
-        # Also verify gradients
-        # We can check if optimizer step was called if we wrap it
-        # But for integration, just running without error is good first step.
+        assert "g_total_loss" in strategy.get_last_metrics()

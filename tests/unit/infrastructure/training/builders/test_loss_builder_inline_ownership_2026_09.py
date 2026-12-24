@@ -160,7 +160,6 @@ def test_a_non_empty_stack_never_resolves_the_strategy() -> None:
         ("spectra_tta_strategy", "SpectraTestTimeAdaptationStrategy"),
         ("fmri_surface_strategies", "RiemannianDFCDiffusionStrategy"),
         ("fmri_surface_strategies", "HRFManifoldDiffusionStrategy"),
-        ("phys_residual_conformal_strategy", "PhysResidualConformalStrategy"),
         ("multi_echo_b0_fit_strategy", "MultiEchoB0FitStrategy"),
         ("jepa_strategy", "JEPAStrategy"),
         ("beltrami_motion_cortical_strategies", "BeltramiMotionCorrectionStrategy"),

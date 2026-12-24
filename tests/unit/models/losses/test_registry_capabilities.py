@@ -23,7 +23,6 @@ def _isolated_registry() -> Iterator[None]:
     don't leak into other tests (or trip the duplicate-registration guard)."""
     snaps = {
         "_custom_losses": dict(LossRegistry._custom_losses),
-        "_aliases": dict(LossRegistry._aliases),
         "_loss_domains": dict(LossRegistry._loss_domains),
         "_loss_capabilities": dict(LossRegistry._loss_capabilities),
     }
@@ -99,23 +98,21 @@ def test_classmethod_and_module_fn_agree(_isolated_registry: None) -> None:
 
 
 class TestCanonicalName:
-    """``canonical_name`` is the public alias-resolution seam.
+    """``canonical_name`` folds case and nothing else: there is no alias table.
 
-    Before it existed, ``_aliases.get(n, n)`` was copy-pasted at four call sites and
-    every consumer that keyed on the RAW config name treated ``mae`` and ``l1`` as two
-    distinct losses — which is how the fold seam's ``{l1, l2, mse}`` skip-list could be
-    bypassed by spelling the same loss ``mae`` (a double-count).
+    A former alias (``mae``, ``mse``) is no longer rewritten to its canonical, so a
+    consumer that keys on it sees an unregistered name rather than a second spelling.
     """
 
-    def test_alias_resolves_to_canonical(self) -> None:
-        assert LossRegistry.canonical_name("mse") == "l2"
-        assert LossRegistry.canonical_name("mae") == "l1"
+    def test_a_former_alias_is_not_rewritten(self) -> None:
+        assert LossRegistry.canonical_name("mse") == "mse"
+        assert LossRegistry.canonical_name("mae") == "mae"
 
     def test_canonical_name_is_idempotent(self) -> None:
         assert LossRegistry.canonical_name("l2") == "l2"
 
     def test_case_insensitive(self) -> None:
-        assert LossRegistry.canonical_name("MSE") == "l2"
+        assert LossRegistry.canonical_name("L2") == "l2"
 
     def test_unregistered_name_passes_through(self) -> None:
         # Strategy-inline lambdas (e.g. pre_dc_kspace) have no registry entry, so
@@ -123,5 +120,6 @@ class TestCanonicalName:
         assert LossRegistry.canonical_name("pre_dc_kspace") == "pre_dc_kspace"
 
     def test_is_registered_agrees_with_canonical_name(self) -> None:
-        assert LossRegistry.is_registered("mse") is True
+        assert LossRegistry.is_registered("L2") is True
+        assert LossRegistry.is_registered("mse") is False
         assert LossRegistry.is_registered("definitely_not_a_loss") is False

@@ -24,6 +24,9 @@ from spectramr.config.schemas.validation import RecorruptedInferenceConfigSchema
 from spectramr.core.metrics.coil_manifold import as_complex_coils, as_interleaved
 from spectramr.data.batch_types import BatchAdapter
 from spectramr.infrastructure.physics.m4raw_noise import single_repetition_covariance
+from spectramr.infrastructure.training.strategies.mixins.recorrupted_covariance import (
+    model_unit_covariance,
+)
 
 _B, _C, _H, _W = 2, 4, 32, 32
 
@@ -56,8 +59,10 @@ def _input(zero_cols: int = 4, seed: int = 0) -> torch.Tensor:
 
 
 def _batch(x: torch.Tensor, scale: float = 10.0, **extra) -> object:
+    n = x.shape[0]
+    ids = {"file_id": ["a", "b", "c", "d"][:n], "slice_index": torch.arange(n)}
     return BatchAdapter.from_dict(
-        {"input": x, "target": x, "kspace_scale": torch.full((_B,), scale), **extra}
+        {"input": x, "target": x, "kspace_scale": torch.full((n,), scale), **ids, **extra}
     )
 
 
@@ -104,7 +109,7 @@ class TestTheKnob:
 class TestTheR2REstimator:
     def test_one_sample_with_a_zero_draw_is_the_plain_forward(self, monkeypatch) -> None:
         monkeypatch.setattr(
-            ri, "draw_r2r_noise", lambda chol, shape, gen: torch.zeros(shape, dtype=chol.dtype)
+            ri, "draw_r2r_noise", lambda chol, shape, **_: torch.zeros(shape, dtype=chol.dtype)
         )
         x = _input()
         out = _estimator(samples=1).predict(lambda v: 3.0 * v + 1.0, x, _batch(x))
@@ -142,7 +147,8 @@ class TestTheR2REstimator:
 
     def test_a_batch_without_its_scale_raises(self) -> None:
         x = _input()
-        batch = BatchAdapter.from_dict({"input": x, "target": x})
+        ids = {"file_id": ["a", "b"], "slice_index": torch.arange(_B)}
+        batch = BatchAdapter.from_dict({"input": x, "target": x, **ids})
         with pytest.raises(ValueError, match="kspace_scale"):
             _estimator().predict(lambda v: v, x, batch)
 
@@ -170,7 +176,7 @@ class TestTheR2REstimator:
         x = _input()
         estimator = _estimator(samples=2)
         first = estimator.predict(lambda v: v, x, _batch(x), batch_key=3)
-        other = estimator.predict(lambda v: v, x, _batch(x), batch_key=4)
+        other = estimator.predict(lambda v: v, x, _batch(x, slice_index=torch.tensor([7, 8])), batch_key=4)
         again = estimator.predict(lambda v: v, x, _batch(x), batch_key=3)
         assert torch.equal(first, again)
         assert not torch.allclose(first, other)
@@ -202,6 +208,63 @@ class TestTheR2REstimator:
         assert torch.equal(torch.rand(3), expected)
 
 
+def _alone(estimator, x: torch.Tensor, row: int, **extra) -> torch.Tensor:
+    """Row ``row`` scored as a batch of one that carries its own ``(file_id, slice_index)``."""
+    one = BatchAdapter.from_dict(
+        {
+            "input": x[row : row + 1],
+            "target": x[row : row + 1],
+            "kspace_scale": torch.full((1,), 10.0),
+            "file_id": [["a", "b", "c", "d"][row]],
+            "slice_index": torch.tensor([row]),
+            **{k: v[row : row + 1] for k, v in extra.items()},
+        }
+    )
+    return estimator.predict(lambda v: v, x[row : row + 1], one, batch_key=0)
+
+
+class TestADrawIsBatchSizeFree:
+    def test_r2r_recorruption_is_the_same_alone_and_in_a_batch(self) -> None:
+        x = torch.cat([_input(seed=0), _input(seed=1)])
+        together = _estimator(samples=3).predict(lambda v: v, x, _batch(x), batch_key=0)
+        for row in range(x.shape[0]):
+            assert torch.equal(together[row : row + 1], _alone(_estimator(samples=3), x, row))
+
+    def test_the_recorruption_follows_the_slice_not_its_position(self) -> None:
+        x = _input()
+        swapped = x.flip(0)
+        batch = BatchAdapter.from_dict(
+            {
+                "input": swapped,
+                "target": swapped,
+                "kspace_scale": torch.full((_B,), 10.0),
+                "file_id": ["b", "a"],
+                "slice_index": torch.tensor([1, 0]),
+            }
+        )
+        base = _estimator(samples=2).predict(lambda v: v, x, _batch(x), batch_key=0)
+        out = _estimator(samples=2).predict(lambda v: v, swapped, batch, batch_key=0)
+        assert torch.equal(out.flip(0), base)
+
+    def test_nullspace_recorruption_is_the_same_alone_and_in_a_batch(self) -> None:
+        x = torch.cat([_input(seed=0), _input(seed=1)])
+        maps = torch.cat([_maps(), _maps()])
+        together = _estimator("nullspace_r2r", samples=3).predict(
+            lambda v: v, x, _batch(x, sensitivity_complex=maps), batch_key=0
+        )
+        for row in range(x.shape[0]):
+            alone = _alone(
+                _estimator("nullspace_r2r", samples=3), x, row, sensitivity_complex=maps
+            )
+            assert torch.equal(together[row : row + 1], alone)
+
+    def test_a_batch_without_sample_identity_raises(self) -> None:
+        x = _input()
+        batch = BatchAdapter.from_dict({"input": x, "target": x, "kspace_scale": torch.ones(_B)})
+        with pytest.raises(ValueError, match=r"file_id|slice_index"):
+            _estimator().predict(lambda v: v, x, batch, batch_key=0)
+
+
 def _maps() -> torch.Tensor:
     yy, xx = torch.meshgrid(torch.linspace(-1, 1, _H), torch.linspace(-1, 1, _W), indexing="ij")
     centres = [(-0.6, -0.6), (0.6, -0.6), (-0.6, 0.6), (0.6, 0.6)]
@@ -226,9 +289,9 @@ class TestTheNullspaceEstimator:
         maps = _maps()
         batch = _batch(x, sensitivity_complex=maps)
         _estimator("nullspace_r2r", samples=3).predict(lambda v: seen.append(v) or v, x, batch)
-        assert len(halves) == 3
-        for fed, half in zip(seen, halves, strict=True):
-            torch.testing.assert_close(fed, as_interleaved(half))
+        assert len(halves) == 3 * _B  # one split per sample per forward
+        for j, fed in enumerate(seen):
+            torch.testing.assert_close(fed, as_interleaved(torch.cat(halves[j * _B : (j + 1) * _B])))
         assert not torch.allclose(seen[0], seen[1])
 
     def test_magnitude_maps_are_refused(self) -> None:
@@ -249,3 +312,18 @@ def test_the_per_mode_tables_cover_exactly_the_eligible_modes() -> None:
 
     assert set(mod._MODE_FIELDS) == mod.ELIGIBLE_TARGET_MODES
     assert set(mod._OTHER_MODES_STRENGTH) == mod.ELIGIBLE_TARGET_MODES
+
+
+def test_the_model_unit_covariance_is_the_drawn_one_over_the_scale_squared() -> None:
+    """The metrics' noise_cov and recorrupted inference read one Sigma_n and one scale."""
+    like = torch.zeros(3, 4, 2, 2, dtype=torch.complex64)
+    batch = BatchAdapter.from_dict(
+        {
+            "input": as_interleaved(like),
+            "target": as_interleaved(like),
+            "kspace_scale": torch.tensor([5.0]),
+        }
+    )
+    cov = model_unit_covariance(batch, "committed", like)
+    expected = single_repetition_covariance(dtype=torch.complex128) / 25.0
+    torch.testing.assert_close(cov, expected.expand(3, 4, 4))

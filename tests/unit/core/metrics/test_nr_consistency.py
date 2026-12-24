@@ -711,7 +711,6 @@ def test_nse_hall_perfect_recon_returns_nan():
 def test_nse_hall_registered_lower_is_better():
     reg = MetricsRegistry()
     assert "nse_hall" in reg.list_available()
-    assert get_metric("null_space_energy_hallucination").higher_is_better is False
 
 
 # --------------------------------------------------------------------------- #
@@ -783,14 +782,8 @@ def test_eta_null_no_reference_contract():
     assert MetricsRegistry.needs("eta_null") == ("mask",)
     assert get_metric("eta_null").higher_is_better is False
     # Paper-facing aliases resolve to the same metric.
-    assert get_metric("invented_null_energy").name == "eta_null"
 
 
-def test_kappa_alias_resolves_to_ndcr():
-    # The cold-diffusion trust functional T1 (kappa_T) IS the NDCR metric —
-    # aliased, not duplicated.
-    assert get_metric("kappa_T").name == "ndcr"
-    assert get_metric("t1_inconsistency").name == "ndcr"
 
 
 # --------------------------------------------------------------------------- #
@@ -854,7 +847,6 @@ def test_fabrication_excess_full_reference_contract():
     assert MetricsRegistry.requires_reference("fabrication_excess") is True
     assert MetricsRegistry.needs("fabrication_excess") == ("mask",)
     assert get_metric("fabrication_excess").higher_is_better is False
-    assert get_metric("H_T").name == "fabrication_excess"
 
 
 # ---------------------------------------------------------------------------
@@ -978,4 +970,88 @@ def test_null_band_energy_deficit_contract():
     assert MetricsRegistry.requires_reference("null_band_energy_deficit") is True
     assert MetricsRegistry.needs("null_band_energy_deficit") == ("mask",)
     assert get_metric("null_band_energy_deficit").higher_is_better is False
-    assert get_metric("null_fill_deficit").name == "null_band_energy_deficit"
+
+
+# --------------------------------------------------------------------------- #
+# Never-acquired phase-encode lines are not "unmeasured"                       #
+# --------------------------------------------------------------------------- #
+_NEVER = slice(0, 6)  # rows the scanner never wrote: zero in the per-coil target
+
+
+def _padded_truth() -> tuple[torch.Tensor, torch.Tensor]:
+    """A single-coil truth whose k-space rows ``_NEVER`` are exactly zero, and its k-space."""
+    k = fft2c(_complex_img(11))
+    k[..., _NEVER, :] = 0
+    return ifft2c(k), k
+
+
+def _fill_never(k: torch.Tensor, seed: int = 12) -> torch.Tensor:
+    """``k`` plus content on the never-acquired rows only."""
+    noise = torch.zeros_like(k)
+    noise[..., _NEVER, :] = fft2c(_complex_img(seed))[..., _NEVER, :]
+    return k + noise
+
+
+class TestAcquirableFilter:
+    """Content on never-acquired lines is neither error nor invented null energy."""
+
+    @staticmethod
+    def _ctx(k: torch.Tensor, mask: torch.Tensor) -> MetricContext:
+        from spectramr.core.metrics.acquired_bin_error import acquirable_bins
+
+        return MetricContext(mask=mask, acquirable=acquirable_bins(k))
+
+    def test_content_on_never_acquired_lines_does_not_score(self) -> None:
+        truth, k = _padded_truth()
+        mask = _cartesian_mask()  # rows _NEVER are outside the acquired band
+        ctx = self._ctx(k, mask)
+        zf = ifft2c(k * mask)
+        zf_filled = ifft2c(_fill_never(k * mask))
+        for name in ("fabrication_excess", "null_band_energy_deficit"):
+            metric = get_metric(name)
+            assert metric(zf_filled, truth, context=ctx) == pytest.approx(
+                metric(zf, truth, context=ctx), rel=1e-5
+            ), name
+        # The error lives only on never-acquired rows: no acquirable error to decompose.
+        assert math.isnan(get_metric("nse_hall")(ifft2c(_fill_never(k)), truth, context=ctx))
+        assert get_metric("eta_null")(zf_filled, truth, context=ctx) == pytest.approx(0.0, abs=1e-6)
+
+    def test_single_coil_zero_filled_reference_values_hold(self) -> None:
+        truth, k = _padded_truth()
+        mask = _cartesian_mask()
+        ctx = self._ctx(k, mask)
+        zf = ifft2c(k * mask)
+        assert get_metric("null_band_energy_deficit")(zf, truth, context=ctx) == pytest.approx(1.0, abs=1e-6)
+        assert get_metric("eta_null")(zf, truth, context=ctx) == pytest.approx(0.0, abs=1e-6)
+
+    def test_the_combined_image_hides_the_lines_the_per_coil_target_shows(self) -> None:
+        """Why the plane must come from the per-coil target: the SENSE combine smears it."""
+        from spectramr.core.metrics.acquired_bin_error import acquirable_bins
+
+        maps = _smooth_smaps()
+        coil_k = fft2c(maps * _blob())
+        coil_k[..., _NEVER, :] = 0
+        per_coil = acquirable_bins(coil_k)
+        combined = acquirable_bins(fft2c(sense_adjoint(coil_k, smaps=maps)))
+        assert not per_coil[..., _NEVER, :].any()
+        assert combined.all()
+
+        mask = _cartesian_mask()
+        truth = sense_adjoint(coil_k, smaps=maps)
+        filled = sense_adjoint(_fill_never(coil_k * mask), smaps=maps)
+        zf = sense_adjoint(coil_k * mask, smaps=maps)
+        with_plane = MetricContext(mask=mask, acquirable=per_coil)
+        # PLANTED: the image-FFT plane (what re-deriving it in the metric would read).
+        without = MetricContext(mask=mask, acquirable=combined)
+        metric = get_metric("eta_null")
+        assert metric(filled, truth, context=with_plane) != pytest.approx(
+            metric(filled, truth, context=without), rel=1e-3
+        )
+        # Multi-coil: the zero-filled image is not at the single-coil reference value 0.
+        assert metric(zf, truth, context=with_plane) > 1e-3
+
+    def test_eta_null_on_a_zero_prediction_is_nan(self) -> None:
+        truth, k = _padded_truth()
+        ctx = self._ctx(k, _cartesian_mask())
+        assert math.isnan(get_metric("eta_null")(torch.zeros_like(truth), truth, context=ctx))
+        assert math.isnan(get_metric("eta_null")(torch.zeros_like(truth), context=ctx))

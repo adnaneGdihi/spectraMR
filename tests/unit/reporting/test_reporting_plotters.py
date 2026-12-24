@@ -388,6 +388,21 @@ class TestGANDiagnostics:
         assert out is None
 
     @pytest.mark.unit
+    def test_retired_aliases_are_not_read(self, tmp_path: Path) -> None:
+        """One name per quantity: ``d_acc`` and ``gp_norm`` only."""
+        from spectramr.infrastructure.reporting.plotters.generative import gan_diagnostics
+
+        df = _make_long_df(metrics=["discriminator_acc", "gradient_penalty"])
+        assert gan_diagnostics.make(df, tmp_path / "gan_alias.pdf") is None
+
+    @pytest.mark.unit
+    def test_produces_file_with_gp_norm_alone(self, tmp_path: Path) -> None:
+        from spectramr.infrastructure.reporting.plotters.generative import gan_diagnostics
+
+        df = _make_long_df(methods=["gan"], metrics=["gp_norm"], n_steps=10)
+        assert gan_diagnostics.make(df, tmp_path / "gan_gp.pdf") is not None
+
+    @pytest.mark.unit
     def test_no_relevant_metrics_returns_none(self, tmp_path: Path) -> None:
         from spectramr.infrastructure.reporting.plotters.generative import gan_diagnostics
 
@@ -430,12 +445,13 @@ class TestVAEDiagnostics:
 class TestDiffusionDiagnostics:
 
     @pytest.mark.unit
-    def test_produces_file_with_loss_per_timestep(self, tmp_path: Path) -> None:
+    def test_produces_file_with_per_timestep_error(self, tmp_path: Path) -> None:
+        from spectramr.core.metrics.diagnostic_columns import timestep_columns
         from spectramr.infrastructure.reporting.plotters.generative import diffusion_diagnostics
 
         df = _make_long_df(
             methods=["ddpm"],
-            metrics=["loss_per_timestep"],
+            metrics=list(timestep_columns(1000)),
             n_steps=20,
         )
         out = diffusion_diagnostics.make(df, tmp_path / "diff.pdf")

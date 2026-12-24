@@ -23,6 +23,7 @@ from spectramr.models.diffusion.reverse_path import (
     sample_reverse_path,
     takes_coil_maps,
 )
+from spectramr.models.diffusion.kspace_process import KSpaceUndersamplingProcess
 from spectramr.models.diffusion.reverse_physics import resolve_reverse_physics_kwargs
 from spectramr.models.generators.kspace_cold_diffusion_generator import (
     KSpaceColdDiffusionGenerator,
@@ -43,7 +44,11 @@ class _Generator(torch.nn.Module):
     """Stand-in network behind the production ``sample()``."""
 
     sample = KSpaceColdDiffusionGenerator.sample
+    _sampler_kwargs = KSpaceColdDiffusionGenerator._sampler_kwargs
     mask_scope = KSpaceColdDiffusionGenerator.mask_scope
+    _dc_noise_kwargs = KSpaceColdDiffusionGenerator._dc_noise_kwargs
+    _sample_anchor = KSpaceColdDiffusionGenerator._sample_anchor
+    _anchor_core = KSpaceColdDiffusionGenerator._anchor_core
     last_reverse_stats = KSpaceColdDiffusionGenerator.last_reverse_stats
 
     def __init__(self, target, *, mode="replace_freeze_dc", dc="hard", sigma=0.0, passthrough=None):
@@ -54,11 +59,18 @@ class _Generator(torch.nn.Module):
         self.noise = torch.randn(1, *target.shape[1:], generator=torch.Generator().manual_seed(5))
         self.calls: list[int] = []
         self.num_timesteps = T
-        self.kspace_process = SimpleNamespace(max_accel=4.0, center_fraction=0.08)
+        self.kspace_process = KSpaceUndersamplingProcess(
+            num_timesteps=T,
+            base_acceleration=1.0,
+            max_acceleration=4.0,
+            center_fraction=0.08,
+            train_identity_rung=True,
+        )
         self.dc_method = dc
         self.dc_layer = _BlendDC()
         self._sampling_steps = STEPS
         self._sampler_name = "cold_mri"
+        self._noise_order_declared = False
         self._dc_method = dc
         self._dc_weight = 1.0
         self._reverse_mode = mode
@@ -70,9 +82,15 @@ class _Generator(torch.nn.Module):
         self._refine_alpha = None
         self._integrity_check = "off"
         self._reverse_physics = resolve_reverse_physics_kwargs(mode, dc, {})
+        self._freeze_from_acceleration = None
         self._kspace_log_scaled = False
         self._last_reverse_stats = None
         self._dc_passthrough_size = passthrough
+        self._forward_noise_sigma = 0.0
+        self.dc_noise_sigma_source = "estimate"
+        self._backbone_reads_measurement = False
+        self.backbone_type = "stub"
+        self._anchor_cores = {}
 
     def set_current_smaps(self, v):
         self._current_smaps = v
@@ -224,3 +242,129 @@ def test_measured_lines_are_split_with_the_chunks():
     )
     assert [s.shape[0] for s in seen] == [2, 2, 1]
     assert torch.equal(torch.cat(seen), lines)
+
+
+def test_the_noise_level_is_split_with_its_rows():
+    """Each chunk's DC must weigh its own rows' noise level, not row 0's."""
+    seen = []
+
+    class _Gen:
+        def sample(self, measurement, mask, inference_timesteps, smaps, start_timestep, **kw):
+            seen.append(kw["measurement_noise_sigma"].clone())
+            return measurement
+
+    x = torch.zeros(4, 2, 4, 4)
+    sigma = torch.tensor([0.1, 0.2, 0.3, 0.4])
+    sample_reverse_path(_Gen(), x, mask=None, steps=1, chunk_size=2, measurement_noise_sigma=sigma)
+    assert len(seen) == 2
+    torch.testing.assert_close(seen[0], sigma[:2])
+    torch.testing.assert_close(seen[1], sigma[2:])
+
+
+def _self_reads(fn, seen=None) -> set[str]:
+    """Attributes ``fn`` reads off ``self`` before (or without) assigning them.
+
+    Follows ``helper(self, ...)`` calls into module functions: the generator's methods
+    are one-line bindings of functions in the ``kspace_cold_diffusion`` package, and
+    ``sample()`` reads most of the stub through ``sampling_loop.reverse_loop(self, ...)``.
+    """
+    import ast
+    import inspect
+    import textwrap
+
+    seen = set() if seen is None else seen
+    if fn in seen:
+        return set()
+    seen.add(fn)
+    tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+    loads, stores, callees = set(), set(), []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "self":
+            (stores if isinstance(node.ctx, ast.Store) else loads).add(node.attr)
+        if (
+            isinstance(node, ast.Call)
+            and node.args
+            and isinstance(node.args[0], ast.Name)
+            and node.args[0].id == "self"
+        ):
+            callees.append(node.func)
+            # ``_built(self, "_name")`` is a required read spelled as a string.
+            named = getattr(node.func, "id", getattr(node.func, "attr", None))
+            if named == "_built" and len(node.args) > 1 and isinstance(node.args[1], ast.Constant):
+                loads.add(node.args[1].value)
+    for func in callees:
+        target = None
+        if isinstance(func, ast.Name):
+            target = fn.__globals__.get(func.id)
+        elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+            target = getattr(fn.__globals__.get(func.value.id), func.attr, None)
+        if inspect.isfunction(target):
+            loads |= _self_reads(target, seen)
+    return loads - stores
+
+
+def _stub_gaps(stub) -> list[str]:
+    borrowed = [
+        getattr(KSpaceColdDiffusionGenerator, name)
+        for name, value in vars(type(stub)).items()
+        if callable(value) and getattr(KSpaceColdDiffusionGenerator, name, None) is value
+    ]
+    reads = set().union(*(_self_reads(fn) for fn in borrowed))
+    return sorted(name for name in reads if not hasattr(stub, name))
+
+
+def test_the_stub_defines_every_attribute_the_borrowed_methods_read():
+    """The stub broke silently when ``sample()`` started reading ``_forward_noise_sigma`` (#3342)."""
+    assert _stub_gaps(_Generator(torch.zeros(1, 2, 8, 8))) == []
+
+
+def test_the_stub_guard_catches_a_missing_attribute():
+    """PLANTED: a stub without an attribute ``sample()`` reads is reported by name."""
+    stub = _Generator(torch.zeros(1, 2, 8, 8))
+    del stub._forward_noise_sigma
+    assert _stub_gaps(stub) == ["_forward_noise_sigma"]
+
+
+def test_chunked_reverse_stats_describe_the_whole_batch():
+    """Per-sample counts add, maxima take the max, the slope is a row-weighted mean."""
+    per_chunk = iter(
+        [
+            {"effective_steps": 4, "decay_unfitted": 1, "projection_rejected_steps": 2,
+             "band_divisor_max": 1.5, "clip_bind_fraction": 0.2, "decay_slope": -1.0},
+            {"effective_steps": 4, "decay_unfitted": 0, "projection_rejected_steps": 3,
+             "band_divisor_max": 1.2, "clip_bind_fraction": 0.4, "decay_slope": -4.0},
+        ]
+    )
+
+    class _Gen:
+        last_reverse_stats = None
+
+        def sample(self, measurement, **_kw):
+            self.last_reverse_stats = dict(next(per_chunk))
+            return measurement
+
+    gen = _Gen()
+    sample_reverse_path(gen, torch.zeros(3, 2, 4, 4), mask=None, steps=None, chunk_size=2)
+    assert gen.last_reverse_stats == {
+        "effective_steps": 4,
+        "decay_unfitted": 1,
+        "projection_rejected_steps": 5,
+        "band_divisor_max": 1.5,
+        "clip_bind_fraction": 0.4,
+        "decay_slope": -2.0,  # (2 rows * -1 + 1 row * -4) / 3
+    }
+
+
+def test_chunked_reverse_stats_omit_what_no_chunk_produced():
+    """Absent stays absent: an unfitted envelope is not reported as a zero slope."""
+
+    class _Gen:
+        last_reverse_stats = None
+
+        def sample(self, measurement, **_kw):
+            self.last_reverse_stats = {"effective_steps": 2, "decay_slope": None}
+            return measurement
+
+    gen = _Gen()
+    sample_reverse_path(gen, torch.zeros(3, 2, 4, 4), mask=None, steps=None, chunk_size=1)
+    assert gen.last_reverse_stats == {"effective_steps": 2, "decay_slope": None}

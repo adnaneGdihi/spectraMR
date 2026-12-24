@@ -36,7 +36,7 @@ def test_swin_mamba_kan_full_model():
     """Verify full model isotropic backbone."""
     B, C, H, W = 1, 2, 8, 8  # Use small H,W divisible by window=4
     model = SwinMambaKAN(
-        in_chans=2, embed_dim=16, depths=[1], num_heads=[2], window_size=4
+        in_chans=2, embedding_dim=16, depths=[1], num_heads=[2], window_size=4
     ).to(device)
     # Correct kwarg is depths not depth. Waiting for fix or checking implementation.
     # Code had depths.
@@ -51,7 +51,7 @@ def test_swin_mamba_kan_run(batch_size):
     """Run full model property test."""
     H, W = 16, 16  # Multiple of 4
     model = SwinMambaKAN(
-        in_chans=2, embed_dim=16, depths=[1, 1], num_heads=[2, 2], window_size=4
+        in_chans=2, embedding_dim=16, depths=[1, 1], num_heads=[2, 2], window_size=4
     ).to(device)
 
     x = torch.randn(batch_size, 2, H, W, device=device)

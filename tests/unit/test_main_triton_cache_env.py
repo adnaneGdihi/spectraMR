@@ -136,7 +136,8 @@ import os
 os.environ["FORCE_CPU"] = "true"
 import spectramr.cli  # the package `torchrun -m spectramr.cli` executes
 from spectramr.accelerator import initialize_accelerator
-initialize_accelerator(device_str="cpu", seed=42, pipeline="train")
+from spectramr.core.seeding import SeedPlan
+initialize_accelerator(device_str="cpu", plan=SeedPlan(master=42), pipeline="train")
 for key in ("TRITON_CACHE_DIR", "XDG_CACHE_HOME"):
     print(key + "=" + os.environ.get(key, "<unset>"))
 """

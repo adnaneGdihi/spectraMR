@@ -89,7 +89,6 @@ class FieldIdentityLoss(nn.Module):
 
 @register_loss(
     name="field_flow_velocity",
-    aliases=["field_flow"],
     domain="image",
     compatible_with=["field_flow", "cross_field_translation"],
 )

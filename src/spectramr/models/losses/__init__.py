@@ -13,6 +13,7 @@ from . import (  # noqa: F401  (imported for @register_loss side effects)
     acq_flow_lie_loss,
     acquisition_losses,
     ambient_consistency_loss,
+    anchored_l2,  # EWC / L2-SP parameter penalty (needs model=; applied by its owner)
     beltrami_diagnostic_loss,  # GeoMamba-ULF: quasi-conformal regularity diagnostic
     beta_tc_vae_loss,
     biophysical_flow_loss,
@@ -57,6 +58,7 @@ from . import (  # noqa: F401  (imported for @register_loss side effects)
     gan_loss_library,
     gradient_domain_consistency_loss,  # Multi-contrast: edge preservation under translation
     gradient_entropy_loss,  # vf_35: image-sharpness autofocus diagnostic
+    group_dro,  # SPEC-LIFECYCLE-001 F7: worst-group-weighted loss over the D12 groups
     gw_cross_field_loss,
     heteroscedastic_losses,  # MRIxFields2026 B-2.9: heteroscedastic_ulf NLL
     hfen_loss,
@@ -70,12 +72,12 @@ from . import (  # noqa: F401  (imported for @register_loss side effects)
     joint_multi_contrast_sparsity_loss,  # Multi-contrast: Bilgic 2011 coupled gradient sparsity
     kl_divergence,
     koopman_linearity_loss,  # koopman_fmri (DMD linearity residual)
-    latent_orthogonality_loss,  # pillar_05: z_p / z_a cross-covariance penalty
     kspace_consistency_tta_loss,
     kspace_magnitude_phase_loss,  # magnitude L1 + weighted phase; counters HF shrinkage
     kspace_physics_losses,  # K-space cold diffusion physics losses
     latent_consistency_loss,  # Experiment 32a
     latent_losses,
+    latent_orthogonality_loss,  # pillar_05: z_p / z_a cross-covariance penalty
     lesion_weighted_loss,  # Multi-contrast: anomaly-aware weighting (§7)
     lipschitz_penalty,  # A-8.3 CertRob: differentiable spectral Lipschitz penalty
     lpips_loss,
@@ -109,6 +111,7 @@ from . import (  # noqa: F401  (imported for @register_loss side effects)
     registration_extras,  # Losses guide §48/§50/§52 — MI + bending energy + inverse consistency
     regularizers,  # MRI-specific regularizers (wavelet, hessian, hermitian, hankel, low-rank, phase smoothness)
     rician_consistency_loss,  # Rician noise-aware consistency loss for MRI
+    ring_rung_normalized_loss,  # loss v4 (P1.3): per-ring x rung EMA-normalised complex L1
     scattering_besov_loss,  # B-1.3 MRIxFields2026 — wavelet-scattering + Besov detail prior
     se3_equivariance_defect,
     segmentation_equivariance_loss,  # Multi-contrast: frozen-segmenter cycle anchor (§2)

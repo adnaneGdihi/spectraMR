@@ -20,12 +20,16 @@ from spectramr.infrastructure.physics.degradations.catalogue.hardware_common imp
 )
 from spectramr.infrastructure.physics.degradations.catalogue.motion_timing import (
     check_input,
-    run_as_volume,
 )
 from spectramr.infrastructure.physics.degradations.geometry import (
     AcquisitionGeometry,
     AcquisitionMode,
     voxel_mm_or_unit,
+)
+from spectramr.infrastructure.physics.degradations.native_call import (
+    NativeDomain,
+    call_native,
+    native_axis,
 )
 from spectramr.infrastructure.physics.degradations.volume.motion_schedules import (
     ENCODING,
@@ -178,15 +182,17 @@ def mechanical_vibration_volume(
     return shift_lines(x, geometry, **shifts)
 
 
+@native_axis("gradient_scaling_drift", domain=NativeDomain.COMPLEX, reads_voxel=True)
 def gradient_scaling_drift_2d(
     x: Tensor, theta: float, seed: int = 0, *, voxel_mm=None, **kw: Any
 ) -> Tensor:
-    """2-D ``gradient_scaling_drift`` on ``(B, C, H, W)``: a one-slice ``SLICE_2D`` volume."""
-    return run_as_volume(gradient_scaling_drift_volume, x, theta, seed, voxel_mm, **kw)
+    """2-D ``gradient_scaling_drift`` on ``(B, C, H, W)``, run by spectramr_io."""
+    return call_native("gradient_scaling_drift", x, theta, seed, voxel_mm=voxel_mm, **kw)
 
 
+@native_axis("mechanical_vibration", domain=NativeDomain.COMPLEX, reads_voxel=True)
 def mechanical_vibration_2d(
     x: Tensor, theta: float, seed: int = 0, *, voxel_mm=None, **kw: Any
 ) -> Tensor:
-    """2-D ``mechanical_vibration`` on ``(B, C, H, W)``: a one-slice ``SLICE_2D`` volume."""
-    return run_as_volume(mechanical_vibration_volume, x, theta, seed, voxel_mm, **kw)
+    """2-D ``mechanical_vibration`` on ``(B, C, H, W)``, run by spectramr_io."""
+    return call_native("mechanical_vibration", x, theta, seed, voxel_mm=voxel_mm, **kw)

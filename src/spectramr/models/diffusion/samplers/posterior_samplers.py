@@ -26,6 +26,7 @@ import torch
 import torch.nn as nn
 
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
+from spectramr.infrastructure.physics.multicoil_ei_operator import MulticoilEIOperator
 from spectramr.infrastructure.physics.tangent_cg import cg_data_consistency
 
 from .registry import register_sampler
@@ -49,7 +50,7 @@ class _PosteriorSamplerBase:
         return (x_t - (1 - alpha_bar).sqrt() * eps) / alpha_bar.sqrt().clamp(min=1e-12)
 
 
-@register_sampler("dps_posterior", aliases=["DPSPosterior"])
+@register_sampler("dps_posterior")
 class DPSSampler(_PosteriorSamplerBase):
     """Diffusion Posterior Sampling — Chung et al. 2023.
 
@@ -88,7 +89,7 @@ class DPSSampler(_PosteriorSamplerBase):
         return x_t
 
 
-@register_sampler("pi_gdm", aliases=["PiGDM", "pseudoinverse_guided"])
+@register_sampler("pi_gdm")
 class PiGDMSampler(_PosteriorSamplerBase):
     """Pseudo-inverse Guided Diffusion Model — Song et al. 2023."""
 
@@ -184,7 +185,7 @@ class DDSSampler(_PosteriorSamplerBase):
         return x_t
 
 
-@register_sampler("dds", aliases=["DDS", "decomposed_diffusion"])
+@register_sampler("dds")
 class DDSReconSampler(nn.Module):
     """Generator-dispatch adapter for Decomposed Diffusion Sampling (SOTA T1 / step 2).
 
@@ -209,8 +210,8 @@ class DDSReconSampler(nn.Module):
 
     Extra constructor kwargs from the dispatch call (``max_acceleration``,
     ``center_fraction``, ``dc_method``, ``dc_weight``) are accepted and ignored;
-    the masked-FFT forward operator is derived from the supplied ``mask`` at
-    sample time (single-coil; SENSE coil maps are a future extension).
+    the forward operator is derived at sample time from the supplied ``mask``, and from the coil
+    maps when they are given: then ``x`` is one complex image as ``[re, im]`` and ``A = M F S``.
     """
 
     def __init__(
@@ -254,33 +255,48 @@ class DDSReconSampler(nn.Module):
         raise TypeError(f"DDS model {type(m).__name__} is not callable and lacks _model_forward.")
 
     @torch.no_grad()
-    def sample(self, measurement: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    def sample(
+        self,
+        measurement: torch.Tensor,
+        mask: torch.Tensor,
+        maps: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """Reverse-diffuse from undersampled k-space to an image estimate.
 
         Args:
             measurement: Acquired k-space ``y`` (complex or real), ``[B, C, H, W]``.
             mask: Sampling mask ``[B, 1, H, W]`` (broadcastable, 1 = sampled).
+            maps: Complex coil maps ``[B, C, H, W]``.
 
         Returns:
-            The real-valued image reconstruction, ``[B, C, H, W]``.
+            The real-valued image reconstruction, ``[B, C, H, W]``; with ``maps`` the one
+            complex image as ``[re, im]``, ``[B, 2, H, W]``.
         """
         device = measurement.device
         alphas_cumprod = self._alphas_cumprod(device)  # fail-loud on non-score model
         mask_c = mask.to(measurement.real.dtype if measurement.is_complex() else mask.dtype)
 
-        def forward_op(x: torch.Tensor) -> torch.Tensor:
-            return mask_c * fft2c(x)
+        if maps is None:
+            channels = measurement.shape[1]
 
-        def adjoint_op(k: torch.Tensor) -> torch.Tensor:
-            return ifft2c(mask_c * k).real
+            def forward_op(x: torch.Tensor) -> torch.Tensor:
+                return mask_c * fft2c(x)
 
-        shape = (measurement.shape[0], measurement.shape[1], *measurement.shape[-2:])
+            def adjoint_op(k: torch.Tensor) -> torch.Tensor:
+                return ifft2c(mask_c * k).real
+
+        else:
+            channels = 2
+            operator = MulticoilEIOperator(maps, mask_c, where="in the DDS sampler")
+            forward_op, adjoint_op = operator.forward, operator.model_input
+
+        shape = (measurement.shape[0], channels, *measurement.shape[-2:])
         x_t = torch.randn(shape, device=device)
         n_sched = alphas_cumprod.shape[0]
         # DDIM-style stride across the trained schedule.
-        ts = torch.linspace(n_sched - 1, 0, self.n_steps, device=device).round().long()
+        ts = torch.linspace(n_sched - 1, 0, self.n_steps, device=device).round().long().tolist()
         for i in range(self.n_steps):
-            t = int(ts[i].item())
+            t = ts[i]
             ab = alphas_cumprod[t]
             eps_pred = self._score(x_t, t, device)
             x0_hat = _PosteriorSamplerBase._x0_from_eps(x_t, eps_pred, ab)
@@ -292,8 +308,9 @@ class DDSReconSampler(nn.Module):
                 measurement,
                 n_iter=self.cg_iters,
                 lam=self.cg_lambda,
+                tol=None,  # an early stop would sync with the host every iteration
             )
-            t_prev = int(ts[i + 1].item()) if i + 1 < self.n_steps else 0
+            t_prev = ts[i + 1] if i + 1 < self.n_steps else 0
             ab_prev = alphas_cumprod[t_prev] if t_prev > 0 else torch.ones_like(ab)
             sigma = self.eta * ((1 - ab_prev) / (1 - ab) * (1 - ab / ab_prev)).clamp(min=0).sqrt()
             mean = ab_prev.sqrt() * x0_dc + (1 - ab_prev - sigma**2).clamp(min=0).sqrt() * eps_pred
@@ -302,7 +319,7 @@ class DDSReconSampler(nn.Module):
         return x_t
 
 
-@register_sampler("dynamic_dps", aliases=["ddps", "dynamic_diffusion_posterior"])
+@register_sampler("dynamic_dps")
 class DynamicDPSSampler(nn.Module):
     r"""Dynamic Diffusion Posterior Sampling — three dynamic-guidance variants.
 
@@ -412,14 +429,14 @@ class DynamicDPSSampler(nn.Module):
         shape = (measurement.shape[0], measurement.shape[1], *measurement.shape[-2:])
         x_t = torch.randn(shape, device=device)
         n_sched = alphas_cumprod.shape[0]
-        ts = torch.linspace(n_sched - 1, 0, self.n_steps, device=device).round().long()
+        ts = torch.linspace(n_sched - 1, 0, self.n_steps, device=device).round().long().tolist()
         for i in range(self.n_steps):
-            t = int(ts[i].item())
+            t = ts[i]
             ab = alphas_cumprod[t]
             eps_pred = self._score(x_t, t, device)
             x0_hat = _PosteriorSamplerBase._x0_from_eps(x_t, eps_pred, ab)
             x0_dc = self._guide(x0_hat, forward_op, adjoint_op, measurement, ab)
-            t_prev = int(ts[i + 1].item()) if i + 1 < self.n_steps else 0
+            t_prev = ts[i + 1] if i + 1 < self.n_steps else 0
             ab_prev = alphas_cumprod[t_prev] if t_prev > 0 else torch.ones_like(ab)
             sigma = self.eta * ((1 - ab_prev) / (1 - ab) * (1 - ab / ab_prev)).clamp(min=0).sqrt()
             mean = ab_prev.sqrt() * x0_dc + (1 - ab_prev - sigma**2).clamp(min=0).sqrt() * eps_pred

@@ -832,7 +832,6 @@ class TrainingProfiler:
             pass
 
     def __del__(self) -> None:
-        """__del__."""
         if (
             hasattr(self, "papi_initialized")
             and self.papi_initialized

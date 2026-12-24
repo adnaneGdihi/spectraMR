@@ -262,3 +262,16 @@ class TestSubjectResampling:
                 slice_ids=["a", "b"],
                 subject_ids=["s1", ""],
             )
+
+
+def test_tied_ranks_use_spectramr_io_argsort_and_give_midranks() -> None:
+    from spectramr.core.metrics.meta_evaluation.paired_comparison import spearman_rho
+    from tests.utils.select_spy import observe_select
+
+    with observe_select() as calls:
+        rho = spearman_rho([1.0, 2.0, 2.0, 3.0], [1.0, 3.0, 2.0, 4.0])
+    assert "select:argsort" in calls
+    # midranks [0, 1.5, 1.5, 3] vs [0, 2, 1, 3]
+    a = torch.tensor([0.0, 1.5, 1.5, 3.0]) - 1.5
+    b = torch.tensor([0.0, 2.0, 1.0, 3.0]) - 1.5
+    assert rho == pytest.approx(float((a * b).sum() / (a.norm() * b.norm())))

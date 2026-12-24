@@ -95,9 +95,7 @@ def test_entry_points_are_loaded(monkeypatch):
             return object()
 
     monkeypatch.setattr(
-        plugins.importlib.metadata,
-        "entry_points",
-        lambda group=None: [_FakeEP()] if group == "spectramr.models" else [],
+        plugins, "entry_points_of", lambda group: [_FakeEP()] if group == "spectramr.models" else []
     )
     plugins.discover_plugins("spectramr.models")
     assert loaded == ["my_unet"]
@@ -111,9 +109,7 @@ def test_entry_point_failure_warns_but_does_not_raise(monkeypatch, caplog):
             raise RuntimeError("boom")
 
     monkeypatch.setattr(
-        plugins.importlib.metadata,
-        "entry_points",
-        lambda group=None: [_BrokenEP()] if group == "spectramr.models" else [],
+        plugins, "entry_points_of", lambda group: [_BrokenEP()] if group == "spectramr.models" else []
     )
     import logging
 
@@ -247,12 +243,10 @@ def test_entry_point_strategy_short_name_resolves(monkeypatch):
         name = "my_plugin_strategy"
         value = target
 
-    import importlib.metadata
-
     monkeypatch.setattr(
-        importlib.metadata,
-        "entry_points",
-        lambda group=None: [_FakeEP()] if group == "spectramr.strategies" else [],
+        plugins,
+        "entry_points_of",
+        lambda group: [_FakeEP()] if group == "spectramr.strategies" else [],
     )
     # Reset the factory's lazy plugin-strategy cache so the fake EP is read.
     monkeypatch.setattr(sf, "_plugin_strategy_paths", None)
@@ -608,7 +602,7 @@ def test_out_of_tree_dataset_type_is_accepted_by_a_config(tmp_path):
             """
             import torch
             from torch.utils.data import Dataset
-            from spectramr.data.datasets.registry import register_dataset
+            from spectramr.data.builders.dataset_routes import register_dataset
 
             class _DS(Dataset):
                 def __len__(self): return 4
@@ -625,20 +619,42 @@ def test_out_of_tree_dataset_type_is_accepted_by_a_config(tmp_path):
     probe = textwrap.dedent(
         """
         from spectramr.config.settings import TrainingSettings as TS
+        from torch.utils.data import DataLoader
+        from spectramr.data.plane.director_build import plane_collate
+        import ds_plugin
         base = {"model": {"model_type": "unet"}, "optimization": {}, "logging": {}}
-        cfg = TS.settings_from_dict({**base, "data": {"dataset_type": "byoc_probe_dataset"}})
+        for strategy in (None, "image"):
+            try:
+                TS.settings_from_dict({**base, "data": {
+                    "dataset_type": "byoc_probe_dataset", "collation": {"strategy": strategy}}})
+                print("UNBUILDABLE_ACCEPTED:", strategy)
+            except ValueError as exc:
+                print("UNBUILDABLE_REJECTED:", strategy, "|", str(exc).replace("\\n", " "))
+        # A plugin type names a collation the build accepts; the loader is built up to one batch.
+        data = {"dataset_type": "byoc_probe_dataset", "collation": {"strategy": "robust"}}
+        cfg = TS.settings_from_dict({**base, "data": data})
         print("ACCEPTED:", cfg.data.dataset_type)
+        collate = plane_collate(cfg.data, "val", (8, 8, 1))
+        loader = DataLoader(ds_plugin._DS(), batch_size=2, collate_fn=collate)
+        print("BUILT:", tuple(next(iter(loader))["input"].shape))
         try:
-            TS.settings_from_dict({**base, "data": {"dataset_type": "not_a_dataset"}})
+            bogus = {"dataset_type": "not_a_dataset", "collation": {"strategy": "robust"}}
+            TS.settings_from_dict({**base, "data": bogus})
             print("BOGUS_ACCEPTED")
-        except ValueError:
-            print("BOGUS_REJECTED")
+        except ValueError as exc:
+            print("BOGUS_REJECTED:", str(exc).replace("\\n", " "))
         """
     )
+    from pathlib import Path
+
+    import spectramr
+
+    # The child must import the spectramr under test, not whatever the venv's editable install names.
+    src_root = str(Path(spectramr.__file__).resolve().parents[1])
     env = {
         **os.environ,
         "SPECTRAMR_PLUGINS": "ds_plugin",
-        "PYTHONPATH": str(tmp_path),
+        "PYTHONPATH": os.pathsep.join([str(tmp_path), src_root]),
         "SPECTRAMR_SUPPRESS_CLINICAL_WARNING": "1",
     }
     out = subprocess.run(
@@ -648,9 +664,16 @@ def test_out_of_tree_dataset_type_is_accepted_by_a_config(tmp_path):
         f"out-of-tree dataset_type was rejected.\nstdout={out.stdout[-1500:]}\n"
         f"stderr={out.stderr[-1500:]}"
     )
+    assert "BUILT: (2, 1, 8, 8)" in out.stdout, f"stdout={out.stdout[-1500:]}\nstderr={out.stderr[-1500:]}"
+    # Load refuses what the loader build would refuse, and suggests only what it accepts.
+    refusals = [line for line in out.stdout.splitlines() if line.startswith("UNBUILDABLE_")]
+    assert len(refusals) == 2 and all(r.startswith("UNBUILDABLE_REJECTED") for r in refusals), refusals
+    assert "'image'" not in refusals[0] and "'robust'" in refusals[0], refusals[0]
     # The gate must still be a gate: opening it to the registry must not open it
-    # to anything at all.
-    assert "BOGUS_REJECTED" in out.stdout, out.stdout[-800:]
+    # to anything at all, and the bogus type fails for being unknown, not for its collation.
+    bogus = next(line for line in out.stdout.splitlines() if line.startswith("BOGUS_"))
+    assert bogus.startswith("BOGUS_REJECTED") and "not_a_dataset" in bogus, bogus
+    assert "collation" not in bogus, bogus
 
 
 def test_datasets_is_a_declared_entry_point_group():
@@ -668,3 +691,96 @@ def test_datasets_is_a_declared_entry_point_group():
     assert 'discover_plugins("spectramr.datasets")' in source, (
         "the datasets entry-point group is declared but nothing discovers it"
     )
+
+
+class _EPs(list):
+    def select(self, group):
+        return [ep for ep in self if ep[0] == group]
+
+
+@pytest.mark.parametrize(
+    ("env", "eps", "present", "early"),
+    [
+        ("", _EPs(), False, False),
+        ("some.plugin", _EPs(), True, True),
+        ("", _EPs([("spectramr.losses", "x")]), True, True),
+        ("", _EPs([("spectramr.metrics", "x")]), True, True),
+        ("", _EPs([("spectramr.datasets", "x")]), True, True),
+        ("", _EPs([("spectramr.models", "x")]), True, False),
+        ("", _EPs([("spectramr.strategies", "x")]), True, False),
+        ("", _EPs([("unrelated.group", "x")]), False, False),
+    ],
+)
+def test_plugin_sources_present(monkeypatch, env, eps, present, early):
+    monkeypatch.setenv(plugins.PLUGIN_ENV_VAR, env)
+    monkeypatch.setattr(plugins.importlib.metadata, "entry_points", lambda: eps)
+    assert plugins.plugin_sources_present() is present
+    assert plugins.plugins_may_import_before_models() is early
+
+
+def test_plugin_sources_present_assumes_yes_when_it_cannot_tell(monkeypatch):
+    def _broken():
+        raise OSError("metadata unreadable")
+
+    monkeypatch.delenv(plugins.PLUGIN_ENV_VAR, raising=False)
+    monkeypatch.setattr(plugins.importlib.metadata, "entry_points", _broken)
+    assert plugins.plugin_sources_present() is True
+    assert plugins.plugins_may_import_before_models() is True
+
+
+def test_installed_distributions_are_scanned_once(monkeypatch):
+    """Presence checks, discovery, provenance and the strategy lookup share one scan."""
+    import spectramr.infrastructure.training.strategy_factory as sf
+
+    calls: list[int] = []
+    monkeypatch.setattr(
+        plugins.importlib.metadata, "entry_points", lambda: calls.append(1) or _EPs()
+    )
+    monkeypatch.setattr(sf, "_plugin_strategy_paths", None)
+    plugins.plugin_sources_present()
+    for group in plugins.ENTRY_POINT_GROUPS:
+        plugins.discover_plugins(group)
+    plugins.resolve_plugin_provenance()
+    sf._load_plugin_strategy_paths()
+    assert calls == [1]
+
+
+def _discovers_models(source: str) -> bool:
+    """Whether ``source`` calls ``discover_plugins`` on the model group, by name or by value."""
+    import ast
+
+    return any(
+        isinstance(n, ast.Call)
+        and ast.unparse(n.func).endswith("discover_plugins")
+        and any(
+            ast.unparse(arg).endswith("MODEL_ENTRY_POINT_GROUP")
+            or getattr(arg, "value", None) == "spectramr.models"
+            for arg in (*n.args, *(k.value for k in n.keywords))
+        )
+        for n in ast.walk(ast.parse(source))
+    )
+
+
+def test_only_the_model_registry_discovers_the_model_plugins() -> None:
+    """``plugins_may_import_before_models`` leaves the model group out for this reason."""
+    from pathlib import Path
+
+    import spectramr
+
+    root = Path(spectramr.__file__).parent
+    texts = {p.relative_to(root).as_posix(): p.read_text("utf-8") for p in root.rglob("*.py")}
+    owners = {n for n, t in texts.items() if "discover_plugins" in t and _discovers_models(t)}
+    assert owners == {"models/init_registry.py"}
+
+
+@pytest.mark.parametrize(
+    ("source", "found"),
+    [
+        ('discover_plugins("spectramr.models")', True),
+        ("plugins.discover_plugins(group=plugins.MODEL_ENTRY_POINT_GROUP)", True),
+        ('discover_plugins("spectramr.losses")', False),
+        ('# discover_plugins("spectramr.models")', False),
+    ],
+)
+def test_the_model_discovery_scan_sees_calls_only(source: str, found: bool) -> None:
+    assert _discovers_models(source) is found

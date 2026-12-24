@@ -32,6 +32,8 @@ from typing import Any, ClassVar
 
 import torch
 
+from spectramr.config.schemas.enums import LifecycleStage
+from spectramr.data.batch_types import read_batch_field
 from spectramr.infrastructure.physics.degradation_generators import build_generators
 from spectramr.infrastructure.physics.magnus_exponential import (
     assemble_omega,
@@ -39,9 +41,15 @@ from spectramr.infrastructure.physics.magnus_exponential import (
 )
 from spectramr.infrastructure.physics.structured_covariance import radial_to_grid
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.listed_loss_build import build_listed_losses
 from spectramr.infrastructure.training.strategies.mixins.kspace import KspaceMixin
-from spectramr.models.losses.complex.structured_gaussian_nll import StructuredGaussianNLL
-from spectramr.models.losses.image.pushforward_mmd import PushforwardMMD
+from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
+    validation_prepared_input,
+)
+from spectramr.infrastructure.training.strategies.operator_id_conditioning import (
+    resolve_conditioning,
+)
+from spectramr.models.capabilities import StrategyCapabilities
 
 logger = logging.getLogger(__name__)
 
@@ -49,14 +57,27 @@ logger = logging.getLogger(__name__)
 class OperatorIdBCHTrainingStrategy(BaseTrainingStrategy, KspaceMixin):
     """Lie-algebraic BCH effective-generator identification strategy.
 
-    Declared ``training_mode = "operator_id"``.
+    Declared ``training_mode = "operator_id_bch"``.
     """
 
-    training_mode = "operator_id"
+    capabilities = StrategyCapabilities(
+        paradigm="operator_id_bch",
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
+    )
+
+    inference_requires: ClassVar[str | None] = (
+        "Its generator takes a contrast index and a field coordinate, not an image."
+    )
+
+    training_mode = "operator_id_bch"
 
     # parallel_compat: Calls generator.build_lowrank outside the wrapped forward, so DDP/ZeRO
     # reduce no gradient for it and FSDP reads a shard.
     parallel_compat = frozenset()
+
+    routed_loss_kwargs: ClassVar[frozenset[str]] = frozenset(
+        {"structured_gaussian_nll", "pushforward_mmd"}
+    )
 
     #: Both terms are built and weighted here (``mmd_weight`` in
     #: ``training.operator_id``); no builder module is folded (#1956).
@@ -68,31 +89,30 @@ class OperatorIdBCHTrainingStrategy(BaseTrainingStrategy, KspaceMixin):
     def __init__(self, env: Any = None, **kwargs: Any) -> None:
         super().__init__(env=env, **kwargs)
         self._op_cfg = self._resolve_operator_config()
-        self.nll_loss = StructuredGaussianNLL()
-        self.mmd_loss = PushforwardMMD()
+        self._build_losses()
         # Generator basis is built lazily once the image size is known.
         self._generators: list | None = None
         self._det_modes: list[str] | None = None
         self._noise_modes: list[str] | None = None
         self._gen_shape: tuple[int, int, int] | None = None
 
+    def _build_losses(self) -> None:
+        built = build_listed_losses(
+            self.config.losses, ("structured_gaussian_nll", "pushforward_mmd"), self.device
+        )
+        self.nll_loss = built["structured_gaussian_nll"]
+        self.mmd_loss = built["pushforward_mmd"]
+
     # ── configuration ────────────────────────────────────────────────
     def _resolve_operator_config(self):
-        """Coerce ``config.training.operator_id`` to a typed ``OperatorIDConfig``."""
-        from spectramr.config.schemas.training.operator_id import OperatorIDConfig
-
-        raw = getattr(self.config.training, "operator_id", None)
-        if raw is None:
-            logger.info("[operator_id] no training.operator_id block found; using defaults.")
-            return OperatorIDConfig()
-        if isinstance(raw, OperatorIDConfig):
-            return raw
-        if isinstance(raw, dict):
-            return OperatorIDConfig.model_validate(raw)
-        # Pydantic sub-model or namespace: round-trip through a dict.
-        if hasattr(raw, "model_dump"):
-            return OperatorIDConfig.model_validate(raw.model_dump())
-        return OperatorIDConfig.model_validate(dict(raw))
+        """``config.training.operator_id`` (typed at load); an undeclared block is refused."""
+        cfg = self.config.training.operator_id
+        if cfg is None:
+            raise ValueError(
+                "OperatorIdBCHTrainingStrategy requires a training.operator_id block; "
+                "write the schema defaults out explicitly."
+            )
+        return cfg
 
     # ── input coercion ───────────────────────────────────────────────
     @staticmethod
@@ -128,22 +148,35 @@ class OperatorIdBCHTrainingStrategy(BaseTrainingStrategy, KspaceMixin):
         self._noise_modes = noise
         self._gen_shape = shape
 
-    def _conditioning(self, batch_size: int, device, **kwargs):
-        """Resolve the (contrast, field) coordinate u from the batch / kwargs."""
-        contrast_idx = kwargs.get("contrast_idx")
-        field_coord = kwargs.get("field_coord")
-        if contrast_idx is None:
-            contrast_idx = torch.zeros(batch_size, dtype=torch.long, device=device)
-        else:
-            contrast_idx = contrast_idx.to(device).reshape(-1).long()
-        if field_coord is None:
-            beta = float(torch.log10(torch.tensor(0.3)))
-            field_coord = torch.full((batch_size,), beta, device=device)
-        else:
-            field_coord = field_coord.to(device).reshape(-1).float()
-        return contrast_idx, field_coord
+    def _conditioning(self, batch_size: int, device, batch: Any = None):
+        """Resolve the (contrast, field) coordinate u from the batch, as the arm declares."""
+        return resolve_conditioning(self._op_cfg, batch_size, device, batch)
 
     # ── core loss ─────────────────────────────────────────────────────
+    def validation_step(
+        self,
+        input_batch: torch.Tensor,
+        target_batch: torch.Tensor,
+        batch_data: Any = None,
+        **kwargs: Any,
+    ) -> dict[str, float]:
+        """The training objective on the held-out pair, under the chains training applies."""
+        input_batch = validation_prepared_input(self, input_batch.to(self.device))
+        input_batch, target_batch = self._validation_chained_pair(
+            input_batch, target_batch.to(self.device)
+        )
+        laplace = getattr(self._op_cfg, "operator_posterior", "none") == "laplace"
+        self.env.generator.eval()
+        try:
+            # The Laplace posterior differentiates the NLL, so it needs autograd under no_grad.
+            with torch.enable_grad() if laplace else torch.no_grad():
+                losses = self._compute_losses_impl(
+                    input_batch, target_batch, epoch=0, batch=batch_data
+                )
+        finally:
+            self.env.generator.train()
+        return self._convert_metrics_to_floats({f"val_{k}": v for k, v in losses.items()})
+
     def _compute_losses_impl(
         self,
         input_batch: torch.Tensor,
@@ -158,8 +191,9 @@ class OperatorIdBCHTrainingStrategy(BaseTrainingStrategy, KspaceMixin):
                 framework's input role and what the M4Raw route delivers there.
             target_batch: Clean reference :math:`x` (the repetition mean).
             epoch: Current epoch.
-            kwargs: Optional ``contrast_idx`` / ``field_coord`` conditioning,
-                and ``unpaired`` (observed degraded pool for the MMD term).
+            kwargs: ``batch`` carries ``contrast_idx`` / ``field_coord`` (or
+                ``field_strength_t``) when conditioning is declared, and ``unpaired``
+                (observed degraded pool) while ``mmd_weight`` > 0.
         """
         if input_batch is None or target_batch is None:
             raise ValueError("operator_id requires paired input (degraded) and target (clean).")
@@ -171,7 +205,7 @@ class OperatorIdBCHTrainingStrategy(BaseTrainingStrategy, KspaceMixin):
         b, c, h, w = x.shape
         self._ensure_generators(c, h, w, x.device, x.dtype)
 
-        contrast_idx, field_coord = self._conditioning(b, x.device, **kwargs)
+        contrast_idx, field_coord = self._conditioning(b, x.device, kwargs.get("batch"))
         out = self.env.generator(contrast_idx, field_coord)
         severities = out["severities"]  # [B, K]
         rho_radial = out["rho_radial"]  # [B, bins]
@@ -187,14 +221,18 @@ class OperatorIdBCHTrainingStrategy(BaseTrainingStrategy, KspaceMixin):
 
         nll = self.nll_loss(residual, rho_grid, u, channels=c, height=h, width=w)
 
-        # Unpaired pushforward-MMD: match the twin-degraded clean marginal to
-        # the observed degraded marginal. Falls back to the paired degraded
-        # batch when no dedicated unpaired pool is supplied.
-        observed = kwargs.get("unpaired")
-        observed = self._to_complex_image(observed) if observed is not None else y
-        mmd = self.mmd_loss(x_deg, observed)
-
+        # Unpaired pushforward-MMD: twin-degraded clean marginal vs an observed pool.
         lam = float(self._op_cfg.mmd_weight)
+        if lam > 0.0:
+            pool = read_batch_field(kwargs.get("batch"), "unpaired")
+            if pool is None:
+                raise ValueError(
+                    f"operator_id.mmd_weight={lam} declares an unpaired MMD term, and this "
+                    "batch carries no 'unpaired' pool. Supply one or set mmd_weight: 0."
+                )
+            mmd = self.mmd_loss(x_deg, self._to_complex_image(pool.to(x.device)))
+        else:
+            mmd = x_deg.new_zeros((), dtype=torch.float32)
         total = nll + lam * mmd
 
         result = {

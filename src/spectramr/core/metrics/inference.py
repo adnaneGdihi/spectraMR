@@ -5,6 +5,7 @@ and other quantitative measures for assessing generation quality.
 """
 
 import logging
+from collections.abc import Mapping
 
 import torch
 import torch.nn.functional as F
@@ -31,7 +32,7 @@ class BaseEvaluationMetric:
 
     def compute(
         self, generated: torch.Tensor, real: torch.Tensor | None = None
-    ) -> dict[str, float]:
+    ) -> Mapping[str, float | str]:
         """Compute the evaluation metric.
 
         Args:
@@ -43,7 +44,7 @@ class BaseEvaluationMetric:
         """
         raise NotImplementedError("Subclasses must implement compute method")
 
-    def reset(self):
+    def reset(self) -> None:
         """Reset metric state."""
         pass
 
@@ -52,25 +53,12 @@ class PSNRMetric(BaseEvaluationMetric):
     """Peak Signal-to-Noise Ratio metric."""
 
     def __init__(self, device: torch.device):
-        """__init__.
-
-        Args:
-            device (torch.device): Description.
-        """
         super().__init__(device)
         self.metric = PSNR(device=device)
 
     def compute(
         self, generated: torch.Tensor, real: torch.Tensor | None = None
     ) -> dict[str, float]:
-        """compute.
-
-        Args:
-            generated (torch.Tensor): Description.
-            real (Optional[torch.Tensor]): Description.
-        Returns:
-            dict[str, float]: Description.
-        """
         if real is None:
             raise ValueError("PSNR requires real samples for comparison")
 
@@ -99,26 +87,12 @@ class SSIMMetric(BaseEvaluationMetric):
     """Structural Similarity Index Measure."""
 
     def __init__(self, device: torch.device, window_size: int = 11):
-        """__init__.
-
-        Args:
-            device (torch.device): Description.
-            window_size (int): Description.
-        """
         super().__init__(device)
         self.metric = SSIM(window_size=window_size, device=device)
 
     def compute(
         self, generated: torch.Tensor, real: torch.Tensor | None = None
     ) -> dict[str, float]:
-        """compute.
-
-        Args:
-            generated (torch.Tensor): Description.
-            real (Optional[torch.Tensor]): Description.
-        Returns:
-            dict[str, float]: Description.
-        """
         if real is None:
             raise ValueError("SSIM requires real samples for comparison")
 
@@ -146,27 +120,13 @@ class FIDMetric(BaseEvaluationMetric):
     """Fréchet Inception Distance for GAN evaluation."""
 
     def __init__(self, device: torch.device, inception_model: nn.Module | None = None):
-        """__init__.
-
-        Args:
-            device (torch.device): Description.
-            inception_model (Optional[nn.Module]): Description.
-        """
         super().__init__(device)
         self.metric = FID(device=device)
         # Inception model is handled internally by SSOT FID, but we keep the signature for compatibility
         # If inception_model is passed, we might ignore it or pass it if SSOT supports it.
         # SSOT FID currently handles its own model loading.
 
-    def update(self, generated: torch.Tensor, real: torch.Tensor | None = None):
-        """update.
-
-        Args:
-            generated (torch.Tensor): Description.
-            real (Optional[torch.Tensor]): Description.
-        Returns:
-            Any: Description.
-        """
+    def update(self, generated: torch.Tensor, real: torch.Tensor | None = None) -> None:
         if hasattr(self.metric, "fid") and self.metric.fid is not None:
             if generated.device != self.device:
                 generated = generated.to(self.device)
@@ -189,16 +149,8 @@ class FIDMetric(BaseEvaluationMetric):
                 self.metric.fid.update(real, real=True)
 
     def compute(
-        self, generated: torch.Tensor = None, real: torch.Tensor | None = None
-    ) -> dict[str, float]:
-        """compute.
-
-        Args:
-            generated (torch.Tensor): Description.
-            real (Optional[torch.Tensor]): Description.
-        Returns:
-            dict[str, float]: Description.
-        """
+        self, generated: torch.Tensor | None = None, real: torch.Tensor | None = None
+    ) -> Mapping[str, float | str]:
         if hasattr(self.metric, "fid") and self.metric.fid is not None:
             try:
                 # If arguments provided, update first
@@ -210,7 +162,7 @@ class FIDMetric(BaseEvaluationMetric):
                 return {"fid_error": str(e)}
 
         if generated is None or real is None:
-            return {"fid": 0.0}
+            return {"fid_error": "FID not computed: no accumulated state and no inputs given"}
 
         try:
             val = self.metric(real, generated)
@@ -218,12 +170,7 @@ class FIDMetric(BaseEvaluationMetric):
         except Exception as e:
             return {"fid_error": str(e)}
 
-    def reset(self):
-        """reset.
-
-        Returns:
-            Any: Description.
-        """
+    def reset(self) -> None:
         if hasattr(self.metric, "fid") and self.metric.fid is not None:
             self.metric.fid.reset()
 
@@ -232,46 +179,23 @@ class ISMetric(BaseEvaluationMetric):
     """Inception Score for GAN evaluation."""
 
     def __init__(self, device: torch.device, inception_model: nn.Module | None = None):
-        """__init__.
-
-        Args:
-            device (torch.device): Description.
-            inception_model (Optional[nn.Module]): Description.
-        """
         super().__init__(device)
         self.metric = IS(device=device)
 
-    def update(self, generated: torch.Tensor):
-        """update.
+    def update(self, generated: torch.Tensor) -> None:
+        self.metric.update(generated, generated)  # IS ignores target; the signature requires one
 
-        Args:
-            generated (torch.Tensor): Description.
-        Returns:
-            Any: Description.
-        """
-        self.metric.update(generated)
-
-    def compute(self, generated: torch.Tensor = None) -> dict[str, float]:
-        """compute.
-
-        Args:
-            generated (torch.Tensor): Description.
-        Returns:
-            dict[str, float]: Description.
-        """
+    def compute(
+        self, generated: torch.Tensor | None = None, real: torch.Tensor | None = None
+    ) -> dict[str, float]:
         if generated is not None:
-            self.metric.update(generated)
+            self.metric.update(generated, generated)
 
         # IS compute returns float
         val = self.metric.compute()
         return {"inception_score": val}
 
-    def reset(self):
-        """reset.
-
-        Returns:
-            Any: Description.
-        """
+    def reset(self) -> None:
         self.metric.reset()
 
 
@@ -293,7 +217,7 @@ class ParadigmSpecificEvaluator:
 
     def _initialize_metrics(self) -> dict[str, BaseEvaluationMetric]:
         """Initialize appropriate metrics for the training paradigm."""
-        metrics = {}
+        metrics: dict[str, BaseEvaluationMetric] = {}
 
         # Common metrics for all paradigms
         metrics["psnr"] = PSNRMetric(self.device)
@@ -325,7 +249,7 @@ class ParadigmSpecificEvaluator:
         generated: torch.Tensor,
         real: torch.Tensor | None = None,
         update_stats: bool = True,
-    ) -> dict[str, float]:
+    ) -> dict[str, float | str | bool]:
         """Evaluate generated samples.
 
         Args:
@@ -336,7 +260,7 @@ class ParadigmSpecificEvaluator:
         Returns:
             Dictionary with all metric values
         """
-        results = {}
+        results: dict[str, float | str | bool] = {}
 
         # 1. Base/Legacy Metrics
         for name, metric in self.metrics.items():
@@ -485,7 +409,7 @@ class ParadigmSpecificEvaluator:
 
         return results
 
-    def reset_metrics(self):
+    def reset_metrics(self) -> None:
         """Reset all metrics."""
         for metric in self.metrics.values():
             metric.reset()

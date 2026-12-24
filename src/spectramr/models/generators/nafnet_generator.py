@@ -20,25 +20,6 @@ class SimpleGate(nn.Module):
     """Simple Gate activation function from NAFNet."""
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for SimpleGate.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x1, x2 = x.chunk(2, dim=1)
         return x1 * x2
 
@@ -70,14 +51,6 @@ class NAFBlock(nn.Module):
         drop_out_rate: float = 0.0,
         time_embedding_dim: int | None = None,
     ):
-        """__init__.
-
-        Args:
-            c (int): Description.
-            DW_Expand (int): Description.
-            drop_out_rate (float): Description.
-            time_embedding_dim (int | None): Description.
-        """
         super().__init__()
 
         # Time embedding projection
@@ -161,27 +134,6 @@ class NAFBlock(nn.Module):
         self.gamma = nn.Parameter(torch.zeros((1, c, 1, 1)), requires_grad=True)
 
     def forward(self, inp: torch.Tensor, emb: torch.Tensor | None = None) -> torch.Tensor:
-        """forward.
-
-        Args:
-            inp (torch.Tensor): Description.
-            emb (torch.Tensor | None): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for NAFBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            inp (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            emb (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = inp
 
         # Time Embedding Injection (Add to input features)
@@ -229,24 +181,22 @@ class NAFNetGenerator(GradCheckpointingMixin, IGenerator, nn.Module):
         dec_blk_nums: list[int] = [1, 1, 1, 1],
         use_complex_conv: bool = False,
         contrast_emb_dim: int | None = None,
+        global_residual: bool = False,
         **kwargs,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            width (int): Description.
-            enc_blk_nums (list[int]): Description.
-            middle_blk_num (int): Description.
-            dec_blk_nums (list[int]): Description.
-            use_complex_conv (bool): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
         self.width = width
         self.use_complex_conv = use_complex_conv
+        if not isinstance(global_residual, bool):
+            raise TypeError(f"global_residual must be a bool, got {global_residual!r}.")
+        if global_residual and in_channels != out_channels:
+            raise ValueError(
+                "global_residual needs in_channels == out_channels, "
+                f"got {in_channels} != {out_channels}."
+            )
+        self.global_residual = global_residual
 
         # Determine Block Types
         if use_complex_conv:
@@ -382,22 +332,9 @@ class NAFNetGenerator(GradCheckpointingMixin, IGenerator, nn.Module):
     def forward(
         self, x: torch.Tensor, timesteps: torch.Tensor | None = None, **kwargs
     ) -> torch.Tensor:
-        """Forward pass through NAFNet with optional time conditioning.
-
-        forward method for NAFNetGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            timesteps (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass through NAFNet with optional time conditioning."""
         B, C, H, W = x.shape
+        inp = x
 
         # Time Embedding
         emb = None
@@ -460,6 +397,12 @@ class NAFNetGenerator(GradCheckpointingMixin, IGenerator, nn.Module):
         x = self.ending(x)
         x = self.output_activation(x)
 
+        if self.global_residual:
+            if x.shape != inp.shape:
+                raise ValueError(
+                    f"global_residual: output {tuple(x.shape)} != input {tuple(inp.shape)}."
+                )
+            x = x + inp
         return x
 
     def generate(self, z: torch.Tensor, **kwargs) -> torch.Tensor:

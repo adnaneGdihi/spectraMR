@@ -10,7 +10,14 @@ import torch
 
 from spectramr.domain.exceptions import ConfigurationError
 from spectramr.models.losses.computers.base import BaseLossComputer, LossOutput
-from spectramr.models.losses.weights import resolve_loss_weight
+from spectramr.models.losses.weights import (
+    LOSS_LISTS,
+    canonical_loss_name,
+    resolve_loss_weight,
+)
+
+#: Terms this computer evaluates itself; every other declared term comes from LossBuilder.
+_INLINE_TERMS = frozenset({"l1", "l2"})
 
 logger = logging.getLogger(__name__)
 
@@ -83,8 +90,13 @@ class UnifiedMAELossComputer(BaseLossComputer):
                 "so there is no reconstruction objective. Declare one under "
                 "losses.image_losses."
             )
-        mse_weight = resolve_loss_weight(table, "l2", iteration=iteration, declared_only=True)
-        l1_weight = resolve_loss_weight(table, "l1", iteration=iteration, declared_only=True)
+        scheduled = self.scheduled_weights
+        mse_weight = resolve_loss_weight(
+            table, "l2", scheduled=scheduled, iteration=iteration, declared_only=True
+        )
+        l1_weight = resolve_loss_weight(
+            table, "l1", scheduled=scheduled, iteration=iteration, declared_only=True
+        )
 
         mse_loss = self.mse_loss(pred, target)
         l1_loss = self.l1_loss(pred, target)
@@ -97,6 +109,17 @@ class UnifiedMAELossComputer(BaseLossComputer):
         if l1_weight > 0:
             components["l1_loss"] = weighted_l1
 
+        for name, loss_fn in self._builder_terms(kwargs.get("losses_dict")):
+            value = loss_fn(pred, target)
+            if not isinstance(value, torch.Tensor):
+                raise ConfigurationError(
+                    f"UnifiedMAELossComputer: loss {name!r} returned "
+                    f"{type(value).__name__}, not a scalar tensor."
+                )
+            term = value * self._get_loss_weight(name, iteration=iteration)
+            components[f"loss_{name}"] = term
+            total_loss = total_loss + term
+
         # Detached tensors, not ``float()``: two device syncs per step for a dict
         # no training-path caller reads.
         return LossOutput(
@@ -108,26 +131,31 @@ class UnifiedMAELossComputer(BaseLossComputer):
             },
         )
 
-    def compute_validation_metrics(
-        self,
-        pred: torch.Tensor,
-        target: torch.Tensor,
-        device: str | torch.device = "cpu",
-    ) -> dict[str, float]:
-        """Compute validation metrics for MAE reconstruction.
+    def _builder_terms(self, losses_dict: dict[str, Any] | None) -> list[tuple[str, Any]]:
+        """The declared terms other than l1/l2, as LossBuilder built them (``env.losses``).
 
-        Args:
-            pred: Reconstructed image tensor
-            target: Target image tensor
-            device: Device to compute metrics on
-
-        Returns:
-            Dictionary of metric values (PSNR, SSIM, MAE, etc.)
+        A declared entry the builder output lacks raises: dropping it would train an
+        objective the arm did not declare (#1918).
         """
-        from spectramr.core.metrics.evaluation import EvaluationMetrics
-
-        eval_metrics = EvaluationMetrics(device=str(device), config=self.config)
-        return eval_metrics.compute_all(pred, target)
+        built = losses_dict or {}
+        declared = getattr(self, "_declared_builder_terms", None)
+        if declared is None:
+            losses_cfg = getattr(self.config, "losses", None)
+            declared = self._declared_builder_terms = frozenset(
+                entry.name
+                for list_name in LOSS_LISTS
+                for entry in (getattr(losses_cfg, list_name, None) or [])
+                if entry.enabled
+                and entry.weight > 0
+                and canonical_loss_name(entry.name) not in _INLINE_TERMS
+            )
+        missing = sorted(declared - set(built))
+        if missing:
+            raise ConfigurationError(
+                f"UnifiedMAELossComputer: declared loss(es) {missing} were not handed over "
+                "as built by LossBuilder (losses_dict), so they would not be trained."
+            )
+        return [(name, built[name]) for name in sorted(declared)]
 
 
 __all__ = ["UnifiedMAELossComputer"]

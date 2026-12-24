@@ -48,6 +48,7 @@ from spectramr.core.compile_capability import (
     compile_backend_for,
     triton_available,
 )
+from spectramr.core.compute_device import resolve_torch_device
 
 logger = logging.getLogger(__name__)
 
@@ -286,8 +287,6 @@ def _device_type_of(device: Any) -> str:
         type_attr = getattr(device, "type", None)
         return type_attr if isinstance(type_attr, str) else str(device).split(":", 1)[0]
     try:
-        import torch
-
-        return "cuda" if torch.cuda.is_available() else "cpu"
+        return resolve_torch_device(None, pipeline="capability_query", source="device_type_of").device.split(":", 1)[0]
     except Exception:
         return "cpu"

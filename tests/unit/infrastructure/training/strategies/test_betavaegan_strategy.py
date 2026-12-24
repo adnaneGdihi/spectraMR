@@ -76,3 +76,16 @@ def test_generator_without_beta_tc_term_raises(monkeypatch) -> None:
     s.env = SimpleNamespace(generator=_PlainGen())
     with pytest.raises(TypeError, match="beta_tc_term"):
         BetaVAEGANStrategy.__init__(s)
+
+
+def test_declares_no_parallel_backend() -> None:
+    """beta_tc_term runs outside the wrapped forward, so no parallel backend is declared safe."""
+    assert BetaVAEGANStrategy.parallel_compat == frozenset()
+
+
+def test_the_strategy_defines_no_loss_impl_override_of_its_own() -> None:
+    from spectramr.infrastructure.training.strategies.betavaegan_strategy import (
+        BetaVAEGANStrategy,
+    )
+
+    assert "_compute_losses_impl" not in vars(BetaVAEGANStrategy)

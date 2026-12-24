@@ -14,7 +14,7 @@ from spectramr.infrastructure.physics.implementations.gaussian_fourier_op import
 from .gaussian_updater import GaussianUpdater
 from .kspace_renderer import KSpaceRenderer
 from .parameter_extractor import ParameterExtractor
-from .physics_regularizer import PhysicsRegularizer
+from .physics_regularizer import DEFAULT_LAMBDA_SPARSITY, PhysicsRegularizer
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +29,7 @@ class TestTimeOptimizer:
     Architecture: Uses composition of 4 specialized components:
     - ParameterExtractor: Handles multi-format Gaussian cloud parsing
     - KSpaceRenderer: Manages differentiable k-space rendering
-    - PhysicsRegularizer: Applies all 4 physics constraints
+    - PhysicsRegularizer: Applies sparsity and KNN regularization
     - GaussianUpdater: Updates original Gaussian with optimized params
 
     This composition reduces the main refine() method from CC=45 (Grade F)
@@ -41,14 +41,9 @@ class TestTimeOptimizer:
         projector: GaussianFourierProjector,
         num_steps: int = 50,
         optimizer_lr: float = 0.01,
-        lambda_sparsity: float = 0.001,
+        lambda_sparsity: float = DEFAULT_LAMBDA_SPARSITY,
         lambda_knn: float = 0.0,
         knn_k: int = 5,
-        lambda_bloch: float = 0.0,
-        bloch_t1_idx: int = 0,
-        bloch_t2_idx: int = 1,
-        lambda_div_free: float = 0.0,
-        div_vel_indices: tuple[int, int, int] = (0, 1, 2),
         device: torch.device = torch.device("cpu"),
     ):
         """
@@ -59,11 +54,6 @@ class TestTimeOptimizer:
             lambda_sparsity: Weight for opacity sparsity regularization.
             lambda_knn: Weight for KNN graph regularization.
             knn_k: Number of neighbors for KNN graph regularization.
-            lambda_bloch: Weight for Bloch constraint (T1/T2 physical plausibility).
-            bloch_t1_idx: Index of feature dimension corresponding to T1.
-            bloch_t2_idx: Index of feature dimension corresponding to T2.
-            lambda_div_free: Weight for Divergence-Free regularizer (4D Flow).
-            div_vel_indices: Indices of velocity components in output channels.
         """
         self.projector = projector
         self.num_steps = num_steps
@@ -79,11 +69,6 @@ class TestTimeOptimizer:
             lambda_sparsity=lambda_sparsity,
             lambda_knn=lambda_knn,
             knn_k=knn_k,
-            lambda_bloch=lambda_bloch,
-            bloch_t1_idx=bloch_t1_idx,
-            bloch_t2_idx=bloch_t2_idx,
-            lambda_div_free=lambda_div_free,
-            div_vel_indices=div_vel_indices,
             device=device,
         )
 

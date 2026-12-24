@@ -14,12 +14,6 @@ class DilatedResidualBlock(nn.Module):
     """
 
     def __init__(self, channels: int, dilation: int = 1):
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            dilation (int): Description.
-        """
         super().__init__()
         self.conv1 = nn.Conv2d(
             channels, channels, kernel_size=3, padding=dilation, dilation=dilation
@@ -32,25 +26,6 @@ class DilatedResidualBlock(nn.Module):
         self.act = nn.LeakyReLU(0.2, inplace=True)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for DilatedResidualBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         residual = x
         out = self.act(self.norm1(self.conv1(x)))
         out = self.norm2(self.conv2(out))
@@ -74,13 +49,6 @@ class DilatedResidualEncoder(nn.Module):
         features: list[int] = [64, 128, 256],
         dilations: list[int] = [1, 2, 4],
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            features (list[int]): Description.
-            dilations (list[int]): Description.
-        """
         super().__init__()
 
         layers = []
@@ -107,32 +75,13 @@ class DilatedResidualEncoder(nn.Module):
         self.out_channels = features[-1]
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for DilatedResidualEncoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.layers(x)
 
 
 @register_model(
     name="pinn_nerf",
     training_mode="reconstruction",
-    spatial_dims=(2, 3),
+    spatial_dims=(2,),
     input_domain="image",
     output_domain="image",
     accepts_complex=False,
@@ -160,19 +109,7 @@ class PINNNeRFGenerator(nn.Module):
         num_layers: int = 4,
         num_freqs: int = 10,
         output_domain: str = "image",  # [PHYSICS] New output domain control
-        **kwargs,  # Accept but ignore extra parameters from model factory (e.g., acceleration_config)
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            features (list[int]): Description.
-            hidden_dim (int): Description.
-            num_layers (int): Description.
-            num_freqs (int): Description.
-            output_domain (str): Description.
-        """
         super().__init__()
 
         self.output_domain = output_domain
@@ -215,6 +152,9 @@ class PINNNeRFGenerator(nn.Module):
             Reconstructed image (B, out_channels, H, W) or (B, N, out_channels)
             OR K-Space (B, Coils, H, W) if output_domain='kspace'
         """
+        if x.dim() != 4:
+            # The encoder is Conv2d and the query grid is 2-D; a volume has no path here.
+            raise ValueError(f"pinn_nerf takes [B, C, H, W]; got shape {tuple(x.shape)}.")
         B, C, H, W = x.shape
 
         # Handle complex k-space input: convert to magnitude
@@ -296,16 +236,6 @@ class PINNNeRFGenerator(nn.Module):
         return out
 
     def _make_grid(self, B, H, W, device):
-        """_make_grid.
-
-        Args:
-            B (Any): Description.
-            H (Any): Description.
-            W (Any): Description.
-            device (Any): Description.
-        Returns:
-            Any: Description.
-        """
         if isinstance(device, torch.device):
             device_key = (
                 f"{device.type}:{device.index}" if device.index is not None else device.type

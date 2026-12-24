@@ -11,6 +11,9 @@ Only foreground voxels are noised, denoised and graded. Masked maps (the NIST
 ``MAP_MASKED`` stacks) carry a ``(0, 0, 0)`` background that lies outside the
 manifold's support; scoring it would mostly measure clamped padding.
 
+The forward kernel scales each axis by its ``cache_bounds`` span (:func:`forward_draw`); the
+regression target ``u`` is measured in those units, so the ODE needs no further scale.
+
 Sign convention: the strategy regresses ``u = -log_map(theta_t, theta_0) / t``,
 the negative of the heat-kernel score, so the reverse step is ``exp(theta, -dt/2 * u)``.
 """
@@ -87,16 +90,34 @@ def points_to_maps(points: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
     return points.reshape(spatial_last).movedim(-1, 1)
 
 
+def forward_draw(
+    manifold: BlochRelaxationManifold,
+    theta0: torch.Tensor,
+    t: torch.Tensor | float,
+    noise: torch.Tensor,
+) -> torch.Tensor:
+    """The one forward kernel: a tangent draw of std ``sqrt(t) * (hi - lo)`` per axis, advanced by ``exp``.
+
+    Scaling by the manifold's ``cache_bounds`` span puts M0, T1 and T2 on one footing; a unit
+    draw is invisible on T1 (~10^3) and swamps M0 (~1). Training and the held-out pass both call this.
+    """
+    span = torch.tensor(
+        [hi - lo for lo, hi in manifold.cache_bounds], device=theta0.device, dtype=theta0.dtype
+    )
+    t = torch.as_tensor(t, device=theta0.device, dtype=theta0.dtype)
+    v = noise.to(theta0.dtype) * t.sqrt() * span
+    return manifold.exp_map(theta0, manifold.project_tangent(theta0, v), n_steps=4)
+
+
 def noise_points(
     manifold: BlochRelaxationManifold,
     theta0: torch.Tensor,
     t: float,
     generator: torch.Generator | None = None,
 ) -> torch.Tensor:
-    """The training forward kernel at a fixed ``t``: a tangent draw advanced by ``exp``."""
+    """The training forward kernel at a fixed ``t``."""
     noise = torch.randn(theta0.shape, generator=generator, device=theta0.device)
-    v = manifold.project_tangent(theta0, noise.to(theta0.dtype) * math.sqrt(t))
-    return manifold.exp_map(theta0, v, n_steps=4)
+    return forward_draw(manifold, theta0, t, noise)
 
 
 def denoise_points(
@@ -162,6 +183,7 @@ __all__ = [
     "TangentField",
     "denoise_points",
     "foreground_mask",
+    "forward_draw",
     "heldout_prediction",
     "maps_to_points",
     "noise_points",

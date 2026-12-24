@@ -45,8 +45,11 @@ def parallel_layout_defect(settings: object, strategy_cls: type | None) -> str |
         from spectramr.infrastructure.distributed.pipeline_parallel.plugin import (
             has_pipeline_hook,
         )
+        from spectramr.models.init_registry import populate_model_registry
         from spectramr.models.registry import MODEL_REGISTRY
 
+        # Config load no longer fills the registry; an empty one would pass every model.
+        populate_model_registry()
         model_type = str(getattr(getattr(settings, "model", None), "model_type", ""))
         model_cls = MODEL_REGISTRY.get(model_type, {}).get("class")
         if model_cls is not None and not has_pipeline_hook(model_cls):

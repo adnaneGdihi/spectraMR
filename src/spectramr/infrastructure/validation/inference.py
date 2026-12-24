@@ -122,21 +122,19 @@ def derive_tags(config: Any) -> list[Tag]:
 
     # ── paradigm ─────────────────────────────────────────────────────
     if training is not None:
-        tm = getattr(training, "training_mode", None)
-        sc = getattr(training, "strategy_class", None) or ""
-        paradigm = tm or None
-        if not paradigm and "diffusion" in str(sc).lower():
-            paradigm = "diffusion"
-        if not paradigm and "vae" in str(sc).lower():
-            paradigm = "vae"
-        if not paradigm and "gan" in str(sc).lower():
-            paradigm = "gan"
+        from spectramr.domain.exceptions import ConfigurationError
+        from spectramr.infrastructure.training.strategy_factory import paradigm_of
+
+        try:
+            paradigm = paradigm_of(config)
+        except ConfigurationError:
+            paradigm = None  # no strategy resolves; the strategy-registry check reports it
         if paradigm:
             tags.append(
                 Tag(
                     name="paradigm",
                     value=paradigm,
-                    derived_from=("training.training_mode", "training.strategy_class"),
+                    derived_from=("training.strategy_class",),
                 )
             )
 
@@ -294,12 +292,14 @@ def derive_tags(config: Any) -> list[Tag]:
 
 
 def recommend_inverse_adapter(config: Any) -> list[Recommendation]:
-    """AUDIT-R001 — invertible pre_model adapter without post_model inverse.
+    """AUDIT-R001 — invertible rank-changing pre_model adapter without post_model inverse.
 
     A 5D→4D slicer on ``pre_model`` without a 4D→5D gather on ``post_model``
     means the strategy emits 4D output where the dataset target is 5D.
-    The audit's check_data_model_compatibility may not catch this if it
-    only verifies ``pre_model``.
+    Only a ``spatial_dims`` change is checked: a domain change (image→k-space)
+    is bridged back by the strategy and ``losses.policy.output_domain``, and a
+    ``post_model`` step runs only on a strategy that applies the hook (the
+    strategy refuses the declaration otherwise).
     """
     from spectramr.data.adapters.registry import get_adapter_capabilities
 
@@ -311,9 +311,15 @@ def recommend_inverse_adapter(config: Any) -> list[Recommendation]:
     pre = getattr(adapters, "pre_model", None) or []
     post = getattr(adapters, "post_model", None) or []
     post_names = {s.name for s in post if getattr(s, "enabled", True)}
+    # A target put through the same step already matches the model output.
+    target_names = {
+        s.name
+        for s in (getattr(adapters, "pre_loss_target", None) or [])
+        if getattr(s, "enabled", True)
+    }
 
     for step in pre:
-        if not getattr(step, "enabled", True):
+        if not getattr(step, "enabled", True) or step.name in target_names:
             continue
         caps = get_adapter_capabilities(step.name)
         if caps is None or not caps.invertible:
@@ -322,7 +328,9 @@ def recommend_inverse_adapter(config: Any) -> list[Recommendation]:
         # bridges_to does NOT, the post-model arm needs to undo that
         # transformation.
         changed_keys = {
-            k for k in caps.bridges_from if caps.bridges_to.get(k) != caps.bridges_from[k]
+            k
+            for k in caps.bridges_from
+            if k == "spatial_dims" and caps.bridges_to.get(k) != caps.bridges_from[k]
         }
         if not changed_keys:
             continue
@@ -371,7 +379,7 @@ def contrast_id_consumer(config: Any) -> str | None:
 
     try:
         strategy_cls = TrainingStrategyFactory().get_strategy_class(config)
-    except Exception:  # an unresolvable strategy is reported by check_strategy_registry
+    except Exception:  # an unresolvable strategy is refuted by the plan's strategy_resolves_to_declared
         return None
     consumes = getattr(strategy_cls, "consumes_contrast_id", None)
     return strategy_cls.__name__ if callable(consumes) and consumes(config) else None
@@ -397,7 +405,8 @@ def recommend_multi_contrast_alignment(config: Any) -> list[Recommendation]:
 
     # Model side
     mt = getattr(model, "model_type", None)
-    from spectramr.models.registry import MODEL_REGISTRY, model_supports
+    from spectramr.models.registry import MODEL_REGISTRY
+    from spectramr.models.registry_capability_queries import model_supports
 
     # Read through ``model_supports``, not ``entry.get(...)``. This site used
     # to reach past the helper into the registry entry's top-level keys, which
@@ -619,9 +628,15 @@ def recommend_diffusion_visualization(config: Any) -> list[Recommendation]:
     training = getattr(config, "training", None)
     if training is None:
         return out
+    from spectramr.domain.exceptions import ConfigurationError
+    from spectramr.infrastructure.training.strategy_factory import paradigm_of
+
     sc = (getattr(training, "strategy_class", None) or "").lower()
-    tm = (getattr(training, "training_mode", None) or "").lower()
-    if "diffusion" not in sc and "diffusion" not in tm:
+    try:
+        paradigm = paradigm_of(config).lower()
+    except ConfigurationError:
+        paradigm = ""
+    if "diffusion" not in sc and "diffusion" not in paradigm:
         return out
 
     logging_cfg = getattr(config, "logging", None)
@@ -658,6 +673,18 @@ def recommend_diffusion_visualization(config: Any) -> list[Recommendation]:
     return out
 
 
+def _strategy_refuses_target_chain(config: Any) -> bool:
+    """The arm's strategy would refuse a declared ``pre_loss_target`` at construction."""
+    from spectramr.infrastructure.training.strategy_factory import TrainingStrategyFactory
+
+    try:
+        strategy_cls: Any = TrainingStrategyFactory().get_strategy_class(config)
+        converts = strategy_cls.converts_loader_target(config)
+        return bool(converts or strategy_cls.reads_raw_batch_target)
+    except Exception:  # an unresolvable strategy is the strategy-registry check's finding
+        return False
+
+
 def recommend_explicit_kspace_image_adapter(config: Any) -> list[Recommendation]:
     """AUDIT-R006 — k-space data + image-domain losses without explicit chain.
 
@@ -687,6 +714,7 @@ def recommend_explicit_kspace_image_adapter(config: Any) -> list[Recommendation]
         and output_domain == "image"
         and has_image_losses
         and not has_explicit_chain
+        and not _strategy_refuses_target_chain(config)
     ):
         out.append(
             Recommendation(

@@ -47,11 +47,14 @@ class LoopState:
             each step and read by the loss computer (via the strategy seam) to
             override a term's static config weight. Empty by default (no
             scheduling => existing static behavior).
+        final_iteration: The run's resolved last iteration, which is always logged; the
+            declared budget can differ (epoch budgets, sanity mode). None without a loop.
     """
 
     iteration: int = 0
     epoch: int = 0
     loss_weight_overrides: dict[str, float] = field(default_factory=dict)
+    final_iteration: int | None = None
 
 
 def resolve_loop_iteration(strategy: object) -> int:
@@ -59,16 +62,14 @@ def resolve_loop_iteration(strategy: object) -> int:
 
     The SSOT replacement for the frozen, perpetually-zero ``self.env.step``
     (pitfall #16): the training loop advances ``strategy.loop_state.iteration``
-    each step, so step-gated logic must read it here. Falls back to ``0`` when
-    ``loop_state`` is absent — a mixin constructed standalone in a unit test, or
-    direct/scripting construction — mirroring the historical
-    ``self.env.step if self.env else 0`` defensiveness so call sites stay safe
-    regardless of how ``strategy`` was built.
-
-    Using one helper (rather than a base-class property) keeps the mixins
-    — ``AdversarialMixin`` / k-space debug paths that are unit-tested with a
-    bare stub ``self`` that does not inherit the strategy base — from depending
-    on the MRO for the seam.
+    each step, so step-gated logic must read it here. A strategy with no
+    ``loop_state`` raises: an assumed 0 pins every warm-up at its start. A caller with
+    no loop (audit- or declare-time) passes an explicit iteration instead.
     """
     loop_state = getattr(strategy, "loop_state", None)
-    return loop_state.iteration if loop_state is not None else 0
+    if loop_state is None:
+        raise AttributeError(
+            f"{type(strategy).__name__} has no loop_state: the live iteration is unknown, "
+            "and 0 would pin every warm-up at its start."
+        )
+    return loop_state.iteration

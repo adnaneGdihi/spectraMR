@@ -75,7 +75,6 @@ def _uniform_temporal_laplacian(
 
 @register_loss(
     "storm",
-    aliases=["manifold_smoothness", "storm_regularization"],
     domain="image",
     workflows=frozenset({Regime.DYNAMIC}),
     tasks=frozenset({Task.RECONSTRUCTION}),

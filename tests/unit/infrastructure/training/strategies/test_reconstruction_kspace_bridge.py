@@ -34,7 +34,6 @@ from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
 from spectramr.infrastructure.training.strategies.reconstruction import (
     ReconstructionTrainingStrategy,
 )
-from spectramr.infrastructure.training.utils.transform_ops import FFTTransformer
 from spectramr.models.blocks.attention_domains import complex_to_interleaved
 
 
@@ -73,7 +72,6 @@ def _strategy(model_type: str, *, dataset_type: str = "kspace") -> Reconstructio
         ),
     )
     s.env = SimpleNamespace(generator=_Plain(), config=s.config)
-    s.fft_transformer = FFTTransformer(device=torch.device("cpu"))
     s.logging_service = None
     return s
 

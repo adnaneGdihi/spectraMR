@@ -2,6 +2,7 @@
 
 import torch
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.reconstruction import (
     ReconstructionTrainingStrategy,
 )
@@ -11,6 +12,7 @@ from spectramr.infrastructure.training.strategies.ssdu_strategy import (
     split_acquired_mask,
 )
 from spectramr.models.losses.ssdu_loss import SSDULoss
+from tests.utils.weight_table_stub import weight_table
 
 
 def test_split_is_disjoint_and_covers_acquired():
@@ -94,7 +96,9 @@ def test_robust_ssdu_strategy_wires_noisier2noise():
     """The strategy must consume the noisier2noise knob + the robust_ssdu mode."""
     import inspect
 
-    src = inspect.getsource(SSDUReconstructionStrategy)
+    from spectramr.infrastructure.training.strategies import ssdu_objective
+
+    src = inspect.getsource(SSDUReconstructionStrategy) + inspect.getsource(ssdu_objective)
     assert "inject_noisier_kspace" in src
     assert "noisier2noise" in src.lower()
     assert "robust_ssdu" in src
@@ -116,6 +120,7 @@ def test_it_declares_its_own_loss_ownership() -> None:
 
 def test_it_declares_the_ssdu_loss_columns_the_step_stamps() -> None:
     strategy = object.__new__(SSDUReconstructionStrategy)
+    strategy.loop_state = LoopState()
     strategy._ssdu_weights_cache = {"ssdu_normalized": 1.0, "l1": 0.5}
     assert strategy.declared_metric_keys() == {"loss_ssdu_normalized"}
 
@@ -197,7 +202,7 @@ def test_val_loss_is_the_ssdu_objective_on_a_fixed_split(_ssdu_run) -> None:
 def test_both_robust_arms_render_on_the_capture_context(_ssdu_run) -> None:
     """#2431: the loop's image capture carried no mask or measurement, so
     ``_measurement`` raised and neither arm ever saved a validation image."""
-    from spectramr.pipelines.train import visual_capture_inputs
+    from spectramr.pipelines.training.validation.visual_capture import visual_capture_inputs
 
     _, strategy, _, val = _ssdu_run
     x, _, context = visual_capture_inputs(strategy, val.input, val.target, val)
@@ -259,17 +264,17 @@ def test_the_network_is_handed_an_image_and_dc_gets_the_coils(_ssdu_run) -> None
 
 def test_the_correction_fires_at_validation(_ssdu_run, monkeypatch) -> None:
     """Eq. 36: validation returns the corrected image, not f(A^H y)."""
-    from spectramr.infrastructure.training.strategies import ssdu_strategy
+    from spectramr.infrastructure.training.strategies import ssdu_validation
 
     _, strategy, _, val = _ssdu_run
     calls = []
-    real = ssdu_strategy.noisier2noise_correct
+    real = ssdu_validation.noisier2noise_correct
 
     def spy(*args, **kwargs):
         calls.append(args[3])
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(ssdu_strategy, "noisier2noise_correct", spy)
+    monkeypatch.setattr(ssdu_validation, "noisier2noise_correct", spy)
     strategy.validation_step(val.input, val.target, batch_data=val)
     assert calls and all(a == strategy.alpha for a in calls)
 
@@ -345,11 +350,11 @@ def _ssdu_on_rank(monkeypatch, rank: int | None) -> SSDUReconstructionStrategy:
     """The real ``__init__`` over the arm's config, without building the model."""
     from types import SimpleNamespace
 
-    from spectramr.infrastructure.training.strategies import rng_streams
+    from spectramr.core import data_rank
     from tests.fixtures.self_supervised_batches import load_arm
 
     config = load_arm("ssdu_m4raw_r4")
-    monkeypatch.setattr(rng_streams, "distributed_rank", lambda: rank)
+    monkeypatch.setattr(data_rank, "distributed_rank", lambda: rank)
 
     def bare_init(self, env=None, device=None, **kwargs):
         self.config = config
@@ -400,6 +405,7 @@ def test_the_context_metrics_grade_the_ssdu_image_as_coil_kspace() -> None:
     maps = _complex(1, 4, h, w, seed=0)
     image = _complex(1, 1, h, w, seed=1)
     st = object.__new__(SSDUReconstructionStrategy)
+    st.loop_state = LoopState()
     st.n_coils = 4
     context = {
         "mask": torch.ones(1, 1, h, w),
@@ -420,10 +426,12 @@ def test_the_step_declares_the_adjoint_image_it_feeds_the_network() -> None:
     acquired[..., ::2] = 1.0
     y = as_interleaved(_complex(1, 1, h, w, seed=3)) * acquired
     st = object.__new__(SSDUReconstructionStrategy)
+    st.loop_state = LoopState()
     st.theta_fraction, st.num_masks, st.noisier2noise, st.n_coils = 0.4, 1, False, 1
     st._rng = torch.Generator().manual_seed(0)
     st.env = type("Env", (), {"losses": {"ssdu": lambda p, t, context: p.abs().mean()}})()
     st._ssdu_weights_cache = {"ssdu": 1.0}
+    st._loss_weight_table = weight_table({"ssdu": 1.0})
     st._prepare_batch_context = lambda *a, **k: {"mask": acquired, "measured_kspace": y}
     fed = torch.randn(1, 2, h, w)
     st._network = lambda ctx, kspace, mask, maps, **_: (fed, {}, ctx)
@@ -445,10 +453,12 @@ def _weighted_step(weight: float) -> float:
     acquired[..., ::2] = 1.0
     y = as_interleaved(_complex(1, 1, h, w, seed=3)) * acquired
     st = object.__new__(SSDUReconstructionStrategy)
+    st.loop_state = LoopState()
     st.theta_fraction, st.num_masks, st.noisier2noise, st.n_coils = 0.4, 1, False, 1
     st._rng = torch.Generator().manual_seed(0)
     st.env = type("Env", (), {"losses": {"ssdu": lambda p, t, context: torch.tensor(2.0)}})()
     st._ssdu_weights_cache = {"ssdu": weight}
+    st._loss_weight_table = weight_table({"ssdu": weight})
     st._prepare_batch_context = lambda *a, **k: {"mask": acquired, "measured_kspace": y}
     st._network = lambda ctx, kspace, mask, maps, **_: (torch.randn(1, 2, h, w), {}, ctx)
     st._generate_predictions = lambda lr, fk, bc: (0.5 * lr, {})
@@ -464,7 +474,7 @@ def test_the_ssdu_loss_carries_its_declared_weight() -> None:
 
 def test_the_vanilla_arm_scores_the_structural_zeros_with_the_normalised_loss(monkeypatch) -> None:
     """ssdu_m4raw_r4: Theta gains the columns off the acquired band, where y = 0."""
-    import spectramr.infrastructure.training.strategies.ssdu_strategy as ss
+    import spectramr.infrastructure.training.strategies.ssdu_objective as ss
     from tests.fixtures.self_supervised_batches import build_strategy, load_arm, real_batches
 
     config = load_arm("ssdu_m4raw_r4")
@@ -481,7 +491,7 @@ def test_the_vanilla_arm_scores_the_structural_zeros_with_the_normalised_loss(mo
 
 
 def test_num_masks_above_one_raises_instead_of_scoring_input_lines(monkeypatch) -> None:
-    """Planted: a second split's Theta overlaps the single forward's Lambda."""
+    """Planted: K splits declared with single-split losses, which would score one Theta (S2)."""
     from tests.fixtures.self_supervised_batches import load_arm
 
     config = load_arm("ssdu_m4raw_r4")
@@ -493,3 +503,8 @@ def test_num_masks_above_one_raises_instead_of_scoring_input_lines(monkeypatch) 
     )
     with pytest.raises(ValueError, match="num_masks=4"):
         SSDUReconstructionStrategy()
+
+
+def test_builds_own_model_input_without_an_instance() -> None:
+    """The audit reads the answer from the class, before any strategy is built."""
+    assert SSDUReconstructionStrategy.builds_own_model_input_for(object()) is True

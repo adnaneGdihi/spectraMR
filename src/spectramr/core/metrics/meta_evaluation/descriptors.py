@@ -25,6 +25,7 @@ from dataclasses import dataclass
 
 import torch
 
+from spectramr.core.device_backend import backend_for
 from spectramr.infrastructure.physics.fft_ops import fft2c
 
 
@@ -201,7 +202,7 @@ def residual_descriptor(
     # would yield parts on mixed devices (some ops default new tensors to
     # CPU) and break ``cat``/``stack``. Normalise to CPU once here — float64
     # is CPU-native and the tensors are tiny, so there is no perf cost.
-    if residual.is_cuda:
+    if backend_for(residual.device).is_accelerator:
         residual = residual.detach().to("cpu")
     parts = [
         radial_spectral_profile(residual, cfg.n_radial_bins),

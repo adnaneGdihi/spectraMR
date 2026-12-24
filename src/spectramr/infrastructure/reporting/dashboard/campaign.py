@@ -1,4 +1,4 @@
-"""The campaign report: the cross-arm comparison over a campaign's finished runs, then its site.
+"""The campaign report: the cross-arm comparison over a campaign's finished runs, then its hub.
 
 ``campaign evaluate`` and ``campaign watch`` call this, so a campaign is reported by the same
 figures and pages as ``spectramr report --compare`` + ``--dashboard``.
@@ -10,16 +10,33 @@ import json
 import logging
 from pathlib import Path
 
-from .runs import _run_dir
-from .site import build_site
-
 logger = logging.getLogger(__name__)
+
+
+def _run_dir(root: Path, exp: dict) -> Path | None:
+    """The folder under ``root`` holding ``exp``: its recorded ``output_dir``, else by name.
+
+    A name matches itself or ``name_<suffix>`` (``x_r4`` -> ``x_r4_m4raw``), never a longer
+    sibling (``theta1`` must not claim ``theta10``).
+    """
+    recorded = Path(exp.get("output_dir") or "").name
+    if recorded and (root / recorded).is_dir():
+        return root / recorded
+    name = exp.get("name", "")
+    hits = sorted(
+        d
+        for d in root.iterdir()
+        if d.is_dir() and (d.name == name or d.name.startswith(name + "_"))
+    )
+    exact = [d for d in hits if (d / "report").is_dir()]
+    return (exact or hits or [None])[0]
+
 
 
 def build_campaign_report(
     campaign_dir: str | Path, *, figures: str | list[str] = "all"
 ) -> dict[str, Path]:
-    """Report every run on disk, compare them into ``comparison/``, and render the dashboard.
+    """Report every run on disk, compare them into ``comparison/``, and build the campaign hub.
 
     ``figures="all"`` (the default) attempts every registered figure, per run and in the
     comparison; one without the data it needs is skipped with its reason in the manifest.
@@ -62,4 +79,6 @@ def build_campaign_report(
         )
     else:
         logger.info("campaign report: %d finished run(s) under %s; no comparison", len(found), root)
-    return build_site(root)
+    from ..hub import build_hub
+
+    return {"index": build_hub(root, root)}

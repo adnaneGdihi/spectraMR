@@ -10,17 +10,16 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from spectramr.data.datasets.png_paired_dataset import (
-    PngPairedDataset,
-    build_png_paired_index,
-)
+from spectramr.data.index.png_paired_index import build_png_paired_index
+from spectramr.data.plane.datasets.png_paired import PngPairedDataset
+from spectramr.data.plane.image import LabelMap
+from spectramr.data.plane.subject import Subject
+from tests.utils.png_fixture import write_png
 
 
 def _png(path, value: int):
-    from PIL import Image
-
     path.parent.mkdir(parents=True, exist_ok=True)
-    Image.fromarray(np.full((4, 4), value, dtype=np.uint8)).save(path)
+    write_png(path, np.full((4, 4), value, dtype=np.uint8))
 
 
 def _make_brats(root, lesion: bool = False):
@@ -37,9 +36,9 @@ def _make_brats(root, lesion: bool = False):
 def test_pairs_lr_and_hr_by_common_filename(tmp_path):
     _make_brats(tmp_path)
     recs = build_png_paired_index(tmp_path)
-    assert sorted(r["stem"] for r in recs) == ["img_001.png", "img_002.png"]
-    assert "A_LRSI" in recs[0]["input"]
-    assert "A_HRSI" in recs[0]["target"]
+    assert sorted(str(r["stem"]) for r in recs) == ["img_001.png", "img_002.png"]
+    assert "A_LRSI" in str(recs[0]["input"])
+    assert "A_HRSI" in str(recs[0]["target"])
 
 
 def test_unpaired_hr_only_excluded(tmp_path):
@@ -70,29 +69,6 @@ def test_missing_field_dir_raises(tmp_path):
 
 # ── dataset ───────────────────────────────────────────────────────────────────
 
-def test_dataset_getitem_returns_subject(tmp_path):
-    import torchio as tio
-
-    _make_brats(tmp_path)
-    ds = PngPairedDataset(build_png_paired_index(tmp_path))
-    assert len(ds) == 2
-    subj = ds[0]
-    assert isinstance(subj, tio.Subject)
-    assert "input" in subj and "target" in subj
-    # LR (50/255) is darker than HR (200/255)
-    assert float(subj["input"].tensor.mean()) < float(subj["target"].tensor.mean())
-
-
-def test_dataset_carries_lesion_labelmap(tmp_path):
-    import torchio as tio
-
-    _make_brats(tmp_path, lesion=True)
-    ds = PngPairedDataset(build_png_paired_index(tmp_path, lesion_dir="Lesion_map"))
-    subj = ds[0]  # img_001 (sorted first) → has lesion
-    assert "lesion" in subj
-    assert isinstance(subj["lesion"], tio.LabelMap)
-
-
 # ── schema (data.png_paired) ──────────────────────────────────────────────────
 
 def test_schema_defaults_disabled():
@@ -111,21 +87,22 @@ def test_schema_same_dir_raises():
         PngPairedConfigSchema(enabled=True, lr_dir="x", hr_dir="x")
 
 
-def test_dry_iter_returns_length_correct_stub_subjects() -> None:
-    """tio.Queue length probe works without a voxel read (the dry_iter contract).
+def test_dataset_getitem_returns_subject(tmp_path):
 
-    Regression for the '<Dataset>' object has no attribute 'dry_iter' crash
-    class (oracle_bssfp / exp_vf_29, 2026-06): a SubjectsDataset wrapped in a
-    tio.Queue must expose dry_iter yielding length-correct stub Subjects.
-    """
-    import torchio as tio
+    _make_brats(tmp_path)
+    ds = PngPairedDataset(build_png_paired_index(tmp_path))
+    assert len(ds) == 2
+    subj = ds[0]
+    assert isinstance(subj, Subject)
+    assert "input" in subj and "target" in subj
+    # LR (50/255) is darker than HR (200/255)
+    assert float(subj["input"].tensor.mean()) < float(subj["target"].tensor.mean())
 
-    from spectramr.data.datasets.png_paired_dataset import PngPairedDataset
 
-    ds = PngPairedDataset.__new__(PngPairedDataset)
-    ds.index = [{}, {}, {}]
-    stubs = ds.dry_iter()
-    assert len(stubs) == 3
-    for s in stubs:
-        assert isinstance(s, tio.Subject)
-        assert tuple(s["input"].tensor.shape) == (1, 1, 1, 1)
+def test_dataset_carries_lesion_labelmap(tmp_path):
+
+    _make_brats(tmp_path, lesion=True)
+    ds = PngPairedDataset(build_png_paired_index(tmp_path, lesion_dir="Lesion_map"))
+    subj = ds[0]  # img_001 (sorted first) → has lesion
+    assert "lesion" in subj
+    assert isinstance(subj["lesion"], LabelMap)

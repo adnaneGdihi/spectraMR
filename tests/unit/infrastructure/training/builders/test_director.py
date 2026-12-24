@@ -257,3 +257,28 @@ class TestParallelCompatGate:
         ):
             director.build_environment()
         model_builder.assert_not_called()
+
+
+class TestDeviceComesFromTheContainerOnly:
+    """The director never re-resolves a device: a CLI ``--device`` lives only in the container."""
+
+    def test_unbuilt_container_raises_instead_of_reading_run_device(self) -> None:
+        import pytest
+
+        config = _make_config()
+        config.run = MagicMock(device="cuda")
+        with (
+            patch(
+                "spectramr.infrastructure.di.resolve_service",
+                side_effect=RuntimeError("IDeviceManager not registered"),
+            ),
+            pytest.raises(RuntimeError, match="not registered"),
+        ):
+            TrainingEnvironmentDirector(config)  # type: ignore[arg-type]
+
+    def test_container_device_is_used(self) -> None:
+        manager = MagicMock()
+        manager.get_device.return_value = torch.device("cpu")
+        with patch("spectramr.infrastructure.di.resolve_service", return_value=manager):
+            director = TrainingEnvironmentDirector(_make_config())  # type: ignore[arg-type]
+        assert director._device == torch.device("cpu")

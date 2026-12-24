@@ -17,6 +17,7 @@ from spectramr.infrastructure.checkpointing import store
 from spectramr.infrastructure.checkpointing.key_drift import drift_hint, spectral_norm_drift
 from spectramr.infrastructure.checkpointing.layout import CheckpointLayout
 from spectramr.infrastructure.checkpointing.resume import resume
+from tests.fixtures.manifest_stub import stub_manifest
 from tests.unit.infrastructure.checkpointing.conftest import make_pipeline
 
 PLAIN = ["model.0.weight", "model.0.bias"]
@@ -62,6 +63,7 @@ def _save(tmp_path: Path, pipeline) -> Path:
         strategy=None,
         parallel=None,
         early_stopping=None,
+        manifest=stub_manifest(),
         reason="periodic",
         epoch=0,
         step=2,

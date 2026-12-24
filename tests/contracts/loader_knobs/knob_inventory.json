@@ -1,0 +1,444 @@
+{
+ "_comment": [
+  "Loader and queue knob inventory: where each is declared, its default, and who reads it.",
+  "where is file:line; token is the text that must still be on that line (checked by test_loader_knob_semantics)."
+ ],
+ "knobs": [
+  {
+   "name": "data.loader.batch_size",
+   "schema": {
+    "where": "src/spectramr/config/schemas/data/loader.py:61",
+    "token": "    batch_size:"
+   },
+   "default": 4,
+   "readers": [
+    {
+     "where": "src/spectramr/data/builders/queue_config.py:146",
+     "token": "batch_size = config.loader.batch_size"
+    }
+   ],
+   "note": "TorchIOQueueConfig states it, no default"
+  },
+  {
+   "name": "data.loader.num_workers",
+   "schema": {
+    "where": "src/spectramr/config/schemas/data/loader.py:63",
+    "token": "    num_workers:"
+   },
+   "default": 4,
+   "readers": [
+    {
+     "where": "src/spectramr/infrastructure/training/builders/data_builder.py:99",
+     "token": "num_workers = data_config.loader.num_workers"
+    },
+    {
+     "where": "src/spectramr/data/builders/loader_plan.py:172",
+     "token": "declared_train = data_config.loader.num_workers if num_workers is None else num_workers"
+    },
+    {
+     "where": "src/spectramr/data/builders/loader_plan.py:173",
+     "token": "train = clamp_worker_count(declared_train"
+    },
+    {
+     "where": "src/spectramr/data/builders/queue_config.py:147",
+     "token": "num_workers = config.loader.num_workers"
+    }
+   ],
+   "note": "clamped DOWN to the topology share; 0 passes through; TorchIOQueueConfig states it, no default"
+  },
+  {
+   "name": "data.loader.reserved_cores",
+   "schema": {
+    "where": "src/spectramr/config/schemas/data/loader.py:81",
+    "token": "    reserved_cores:"
+   },
+   "default": 2,
+   "readers": [
+    {
+     "where": "src/spectramr/data/builders/loader_plan.py:171",
+     "token": "reserved = int(data_config.loader.reserved_cores)"
+    },
+    {
+     "where": "src/spectramr/core/worker_policy.py:128",
+     "token": "usable = max(1, share - reserved_cores)"
+    }
+   ],
+   "note": "only lowers the clamp ceiling: inert when the declared count is 0 or the node CPU count is unknown, never takes workers below 1; unrelated to deepspeed pt_reserved_cores_perc"
+  },
+  {
+   "name": "data.loader.persistent_workers",
+   "schema": {
+    "where": "src/spectramr/config/schemas/data/loader.py:94",
+    "token": "    persistent_workers:"
+   },
+   "default": true,
+   "readers": [
+    {
+     "where": "src/spectramr/data/builders/loader_plan.py:181",
+     "token": "bool(data_config.loader.persistent_workers)"
+    },
+    {
+     "where": "src/spectramr/data/builders/loader_plan.py:195",
+     "token": "persistent_train=persistent and train.workers > 0"
+    },
+    {
+     "where": "src/spectramr/data/builders/queue_config.py:157",
+     "token": "persistent_workers = config.loader.persistent_workers"
+    }
+   ],
+   "note": "dataloader route: honored. queue route: the plane loads subjects on threads and stamps persistent_workers.applied as not applicable"
+  },
+  {
+   "name": "data.loader.prefetch_factor",
+   "schema": {
+    "where": "src/spectramr/config/schemas/data/loader.py:102",
+    "token": "    prefetch_factor:"
+   },
+   "default": "auto",
+   "readers": [
+    {
+     "where": "src/spectramr/data/builders/loader_plan.py:198",
+     "token": "prefetch_factor=resolve_plain_prefetch(data_config.loader.prefetch_factor)"
+    },
+    {
+     "where": "src/spectramr/data/builders/queue_config.py:156",
+     "token": "prefetch_factor = config.loader.prefetch_factor"
+    },
+    {
+     "where": "src/spectramr/data/plane_spec/prefetch_policy.py:27",
+     "token": "checked = validate_prefetch_factor(setting)"
+    }
+   ],
+   "note": "both routes read it through prefetch_policy: plain 'auto' = 2, queue 'auto' = one refill; the validation loader is plain"
+  },
+  {
+   "name": "data.loader.multiprocessing_context",
+   "schema": {
+    "where": "src/spectramr/config/schemas/data/loader.py:135",
+    "token": "    multiprocessing_context:"
+   },
+   "default": "forkserver",
+   "readers": [
+    {
+     "where": "src/spectramr/data/builders/loader_plan.py:201",
+     "token": "data_config.loader.multiprocessing_context"
+    },
+    {
+     "where": "src/spectramr/data/builders/queue_config.py:184",
+     "token": "multiprocessing_context=config.loader.multiprocessing_context"
+    },
+    {
+     "where": "src/spectramr/core/dataloader_workers.py:77",
+     "token": "if multiprocessing_context not in MULTIPROCESSING_CONTEXTS"
+    }
+   ],
+   "note": "validated and stamped not applicable: loader workers are threads"
+  },
+  {
+   "name": "data.loader.worker_timeout_s",
+   "schema": {
+    "where": "src/spectramr/config/schemas/data/loader.py:145",
+    "token": "    worker_timeout_s:"
+   },
+   "default": 1800.0,
+   "readers": [
+    {
+     "where": "src/spectramr/data/builders/loader_plan.py:201",
+     "token": "data_config.loader.worker_timeout_s"
+    },
+    {
+     "where": "src/spectramr/data/builders/queue_config.py:185",
+     "token": "worker_timeout_s=config.loader.worker_timeout_s"
+    },
+    {
+     "where": "src/spectramr/core/dataloader_workers.py:82",
+     "token": "if not worker_timeout_s >= 0"
+    }
+   ],
+   "note": "validated and stamped not applicable: loader workers are threads"
+  },
+  {
+   "name": "data.loader.pin_memory",
+   "schema": {
+    "where": "src/spectramr/config/schemas/data/loader.py:155",
+    "token": "    pin_memory:"
+   },
+   "default": true,
+   "readers": [
+    {
+     "where": "src/spectramr/data/builders/loader_plan.py:197",
+     "token": "pin_memory=pin_memory_decision(pin_memory, data_config, cuda_available=cuda_available)"
+    },
+    {
+     "where": "src/spectramr/data/builders/loader_plan.py:56",
+     "token": "wanted = bool(data_config.loader.pin_memory) if requested is None else bool(requested)"
+    },
+    {
+     "where": "src/spectramr/data/builders/queue_config.py:153",
+     "token": "pin_memory = config.loader.pin_memory"
+    }
+   ],
+   "note": "CUDA-gated once, in the director (resolve_pin_memory) for the plain, queue and validation loaders; TorchIOQueueConfig states it, no default"
+  },
+  {
+   "name": "data.loader.device_prefetch",
+   "schema": {
+    "where": "src/spectramr/config/schemas/data/loader.py:120",
+    "token": "    device_prefetch: int = Field("
+   },
+   "default": 0,
+   "readers": [
+    {
+     "where": "src/spectramr/data/builders/loader_plan.py:199",
+     "token": "device_prefetch=validate_device_prefetch(data_config.loader.device_prefetch)"
+    }
+   ],
+   "note": "read by the training loop, not the DataLoader: depth > 0 wraps the train iterator in spectramr_io.DevicePrefetcher; validation has its own knob, validation.loader.device_prefetch; stamped under data.train.device_prefetch"
+  },
+  {
+   "name": "validation.loader.device_prefetch",
+   "schema": {
+    "where": "src/spectramr/config/schemas/validation.py:195",
+    "token": "    device_prefetch: int = Field("
+   },
+   "default": 0,
+   "readers": [
+    {
+     "where": "src/spectramr/data/builders/loader_plan.py:203",
+     "token": "val_device_prefetch=validate_device_prefetch("
+    },
+    {
+     "where": "src/spectramr/pipelines/training/validation/loop.py:88",
+     "token": "vp._device_prefetch,"
+    }
+   ],
+   "note": "read by the validation loop through open_feed: depth > 0 wraps the validation iterator in spectramr_io.DevicePrefetcher, closed with the pass; stamped under data.val.device_prefetch"
+  },
+  {
+   "name": "validation.loader.num_workers",
+   "schema": {
+    "where": "src/spectramr/config/schemas/validation.py:115",
+    "token": "class ValidationLoaderConfigSchema"
+   },
+   "default": 0,
+   "readers": [
+    {
+     "where": "src/spectramr/data/builders/loader_plan.py:175",
+     "token": "declared_val = int(val_cfg.loader.num_workers) if val_cfg is not None else 0"
+    },
+    {
+     "where": "src/spectramr/data/builders/loader_plan.py:178",
+     "token": "val = clamp_worker_count(declared_val"
+    }
+   ],
+   "note": "validation loader worker count; every other worker knob is inherited from data.loader.*"
+  },
+  {
+   "name": "validation.loader.batch_size",
+   "schema": {
+    "where": "src/spectramr/config/schemas/validation.py:132",
+    "token": "    batch_size: int | None"
+   },
+   "default": null,
+   "readers": [
+    {
+     "where": "src/spectramr/infrastructure/training/builders/data_builder.py:85",
+     "token": "_val_bs = val_cfg.loader.batch_size"
+    },
+    {
+     "where": "src/spectramr/infrastructure/builders/directors/build_loader_request.py:30",
+     "token": "val_batch_size if val_batch_size is not None"
+    }
+   ]
+  },
+  {
+   "name": "data.sampling.patch_size",
+   "schema": {
+    "where": "src/spectramr/config/schemas/data/sampling.py:39",
+    "token": "    patch_size:"
+   },
+   "default": [
+    320,
+    320,
+    1
+   ],
+   "readers": [
+    {
+     "where": "src/spectramr/data/plane_spec/patch_plan.py:166",
+     "token": "declared = sampling.patch_size"
+    },
+    {
+     "where": "src/spectramr/infrastructure/builders/directors/build_prepare.py:86",
+     "token": "director.patch_plan = plan_patch("
+    },
+    {
+     "where": "src/spectramr/data/builders/queue_config.py:145",
+     "token": "patch_size = resolved_loader_patch(config.sampling, patch_size)"
+    },
+    {
+     "where": "src/spectramr/data/collation/strategy_selector.py:364",
+     "token": "patch_size = declared_patch_size(sampling, \"collation\")"
+    }
+   ],
+   "note": "auto needs a resolver and slice_size; the DataLoaderBuilders read the run's planned patch; TorchIOQueueConfig states it, no default"
+  },
+  {
+   "name": "data.sampling.samples_per_volume",
+   "schema": {
+    "where": "src/spectramr/config/schemas/data/sampling.py:68",
+    "token": "    samples_per_volume:"
+   },
+   "default": 8,
+   "readers": [
+    {
+     "where": "src/spectramr/config/schemas/data/data_rules.py:182",
+     "token": "samples_per_volume=data.sampling.samples_per_volume"
+    },
+    {
+     "where": "src/spectramr/data/builders/queue_config.py:139",
+     "token": "samples_per_volume = train_mode.sampler.samples_per_volume"
+    }
+   ],
+   "note": "ge=1 in the schema, so 0 and negatives raise on both routes"
+  },
+  {
+   "name": "data.sampling.queue_length",
+   "schema": {
+    "where": "src/spectramr/config/schemas/data/sampling.py:73",
+    "token": "    queue_length:"
+   },
+   "default": 200,
+   "readers": [
+    {
+     "where": "src/spectramr/config/schemas/data/data_rules.py:183",
+     "token": "queue_length=data.sampling.queue_length"
+    },
+    {
+     "where": "src/spectramr/data/builders/queue_config.py:140",
+     "token": "queue_length = train_mode.sampler.queue_length"
+    }
+   ]
+  },
+  {
+   "name": "data.modes.train.sampler.type",
+   "schema": {
+    "where": "src/spectramr/config/schemas/data/modes.py:31",
+    "token": "    type:"
+   },
+   "default": "uniform",
+   "readers": [
+    {
+     "where": "src/spectramr/data/builders/queue_config.py:162",
+     "token": "sampler_type = train_mode.sampler.type"
+    },
+    {
+     "where": "src/spectramr/infrastructure/builders/directors/build_loader_request.py:72",
+     "token": "queue_config.sampler_type == \"full\""
+    },
+    {
+     "where": "src/spectramr/data/plane/sampler_factory.py:89",
+     "token": "if stype not in PATCH_SAMPLER_TYPES"
+    }
+   ],
+   "note": "full routes training to the plain DataLoader; grid and temporal_* raise at the queue"
+  },
+  {
+   "name": "data.modes.train.sampler.samples_per_volume",
+   "schema": {
+    "where": "src/spectramr/config/schemas/data/modes.py:38",
+    "token": "    samples_per_volume:"
+   },
+   "default": 4,
+   "readers": [
+    {
+     "where": "src/spectramr/data/builders/queue_config.py:139",
+     "token": "samples_per_volume = train_mode.sampler.samples_per_volume"
+    }
+   ],
+   "note": "a declared train block replaces data.sampling.* wholesale"
+  },
+  {
+   "name": "data.modes.train.sampler.queue_length",
+   "schema": {
+    "where": "src/spectramr/config/schemas/data/modes.py:43",
+    "token": "    queue_length:"
+   },
+   "default": 100,
+   "readers": [
+    {
+     "where": "src/spectramr/data/builders/queue_config.py:140",
+     "token": "queue_length = train_mode.sampler.queue_length"
+    }
+   ]
+  },
+  {
+   "name": "data.modes.train.sampler.shuffle",
+   "schema": {
+    "where": "src/spectramr/config/schemas/data/modes.py:48",
+    "token": "    shuffle:"
+   },
+   "default": true,
+   "readers": [
+    {
+     "where": "src/spectramr/data/builders/loader_plan.py:47",
+     "token": "bool(train_mode.sampler.shuffle)"
+    }
+   ],
+   "note": "from_training_config sets shuffle_subjects_train / shuffle_patches_train; both plain routes read it"
+  },
+  {
+   "name": "data.modes.train.sampler.label_name",
+   "schema": {
+    "where": "src/spectramr/config/schemas/data/modes.py:67",
+    "token": "    label_name:"
+   },
+   "default": null,
+   "readers": [
+    {
+     "where": "src/spectramr/data/builders/queue_config.py:163",
+     "token": "sampler_label_name = train_mode.sampler.label_name"
+    },
+    {
+     "where": "src/spectramr/data/plane/sampler_factory.py:34",
+     "token": "getattr(sampler_config, \"label_name\", None)"
+    }
+   ]
+  },
+  {
+   "name": "data.modes.train.sampler.label_probabilities",
+   "schema": {
+    "where": "src/spectramr/config/schemas/data/modes.py:72",
+    "token": "    label_probabilities:"
+   },
+   "default": null,
+   "readers": [
+    {
+     "where": "src/spectramr/data/builders/queue_config.py:164",
+     "token": "sampler_label_probabilities = train_mode.sampler.label_probabilities"
+    },
+    {
+     "where": "src/spectramr/data/plane/sampler_factory.py:40",
+     "token": "getattr(sampler_config, \"label_probabilities\", None)"
+    }
+   ]
+  },
+  {
+   "name": "data.modes.train.sampler.probability_map",
+   "schema": {
+    "where": "src/spectramr/config/schemas/data/modes.py:79",
+    "token": "    probability_map:"
+   },
+   "default": null,
+   "readers": [
+    {
+     "where": "src/spectramr/data/builders/queue_config.py:165",
+     "token": "sampler_probability_map = train_mode.sampler.probability_map"
+    },
+    {
+     "where": "src/spectramr/data/plane/sampler_factory.py:49",
+     "token": "getattr(sampler_config, \"probability_map\", None)"
+    }
+   ]
+  }
+ ]
+}

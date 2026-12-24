@@ -108,12 +108,26 @@ Models with ``training_mode="reconstruction"``. These models typically map an in
           output_activation: str = "tanh",
           residual: bool = False,
           learnable_dc: bool = False,
+          dc_mode: str = "soft",
       ):
 
    ``residual: true`` makes each regulariser refine the estimate (``x + r(x)``, last conv
    zero-initialised) rather than replace it. ``learnable_dc: true`` trains one soft-DC
    step per unroll as ``softplus(raw)``, initialised at ``lambda_dc``. Both default off,
    which is what every existing arm ran.
+
+   ``dc_mode`` is ``soft`` (a gradient step of size ``lambda_dc``) or ``hard`` (measured
+   k-space replaces the prediction). An arm sets it with
+   ``physics.data_consistency.method``, which reaches the network only when
+   ``physics.data_consistency.enabled`` is true; any other method raises. With unit-norm
+   maps and ``lambda_dc = 1`` (the default), ``soft`` and ``hard`` are the same step wherever
+   the maps have support, so an arm that contrasts them needs another ``lambda_dc``.
+
+   The network takes one coil-combined image. The physics-driven strategy combines the
+   masked k-space with the batch's sensitivity maps, scaled to unit norm on their support,
+   and trains against the fully sampled k-space combined the same way. Score such an arm
+   with ``validation.scoring.output_transform: sense_magnitude``. ``spectramr infer`` refuses
+   it by name, because it has no mask or maps to combine with.
 
 **VarNet (Variational Network)**
    - **Registry Name:** ``varnet``
@@ -774,7 +788,7 @@ Models with ``training_mode="reconstruction"``. These models typically map an in
 
 **Digital Twin Simulator**
    - **Registry Name:** ``digital_twin_simulator``
-   - **Class:** ``spectramr.models.generators.digital_twin_simulator.DigitalTwinSimulator``
+   - **Class:** ``spectramr.models.generators.digital_twin_simulator.PatientDigitalTwinGenerator``
    - **Description:** Digital Twin for patient-specific MRI simulation.
 
    .. code-block:: python
@@ -1415,7 +1429,7 @@ Models with ``training_mode="vae"``.
 
 **Standard VAE**
    - **Registry Name:** ``vae``
-   - **Class:** ``spectramr.models.vae.vae.VAE``
+   - **Class:** ``spectramr.models.generators.vae_generator.VAEGenerator``
    - **Description:** Standard Convolutional Variational Autoencoder.
 
    .. code-block:: python
@@ -2523,7 +2537,7 @@ Rejected names
 --------------
 
 Twenty-four names with no implementation and no anchoring
-specification are recorded in ``spectramr.models.registry.REJECTED_NAMES``
+specification are recorded in ``spectramr.models.registry_rejected.REJECTED_NAMES``
 with a per-name rationale. They are absent from ``VALID_MODEL_TYPES``; the
 ``namespace_axis`` audit check surfaces the rationale as a fix hint if a
 YAML references one.

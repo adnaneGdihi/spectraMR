@@ -51,6 +51,7 @@ def _strategy(smaps: torch.Tensor | None) -> MagicMock:
             )
         ),
         model=SimpleNamespace(input_type="kspace", model_type="kspace_cold_diffusion"),
+        metrics=None,
         validation=SimpleNamespace(
             scoring=SimpleNamespace(
                 enable_image_metrics=True,

@@ -201,10 +201,6 @@ class QualityMatchingConfig(StrictSchema):
         default="differential_evolution",
         description="scipy optimiser driving the fit.",
     )
-    fit_seed: int = Field(
-        default=0,
-        description="Seed for both the optimiser and the degradation realisations.",
-    )
     min_gap_closed: float = Field(
         default=0.5,
         ge=0.0,
@@ -254,7 +250,7 @@ class QualityMatchingConfig(StrictSchema):
         default=1,
         ge=1,
         description=(
-            "Number of fit seeds (fit_seed, fit_seed+1, ...). The chain synthesised and "
+            "Number of fit seeds (run.seeds.quality_matching_fit, +1, ...). The chain synthesised and "
             "reported is the lowest-residual seed. The spread of theta across seeds is "
             "reported as theta_mean and theta_sd in the calibration artifact: that spread "
             "is the estimand for the paired-versus-unpaired comparison, not the sampling "
@@ -335,12 +331,10 @@ class QualityMatchingConfig(StrictSchema):
     def _axes_are_applicable(cls, v: list[str]) -> list[str]:
         # Constructing the chain runs the REAL axis validation, so the schema and the
         # runtime can never disagree about which axes are legal.
-        from spectramr.infrastructure.physics.degradation_chain import (
-            ChainLink,
-            DegradationChain,
-        )
+        from spectramr.core import native_extension
 
-        DegradationChain(links=tuple(ChainLink(axis=a, theta=0.5) for a in v))
+        chain = native_extension.extension_submodule("quality_matching.axes", "degradation_chain")
+        chain.DegradationChain([chain.ChainLink(a, 0.5) for a in v])
         return v
 
     @model_validator(mode="after")

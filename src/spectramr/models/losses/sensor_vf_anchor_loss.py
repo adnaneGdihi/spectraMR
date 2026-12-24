@@ -32,7 +32,6 @@ from spectramr.models.losses.registry import register_loss
 
 @register_loss(
     name="sensor_vf_anchor",
-    aliases=["SensorVFAnchorLoss", "vf_anchor"],
     domain="image",
 )
 class SensorVFAnchorLoss(nn.Module):

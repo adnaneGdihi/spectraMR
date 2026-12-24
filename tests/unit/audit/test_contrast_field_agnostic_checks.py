@@ -27,7 +27,13 @@ def _by_name(results):
     return {r.check_name: r for r in results}
 
 
-def _lcah_cfg(acq: dict | None, *, expose: bool = True, per_class: bool = False):
+def _lcah_cfg(
+    acq: dict | None,
+    *,
+    expose: bool = True,
+    per_class: bool = False,
+    model_kwargs: dict | None = None,
+):
     """Config stub. ``expose`` drives the per-sample route, ``per_class`` the other."""
     return SimpleNamespace(
         training=SimpleNamespace(acq_hypernetwork=acq),
@@ -37,15 +43,18 @@ def _lcah_cfg(acq: dict | None, *, expose: bool = True, per_class: bool = False)
                 acquisition_params=[{"TE": 80.0}] if per_class else None
             ),
         ),
-        model=SimpleNamespace(name="lcah_encoder", model_kwargs={}),
+        model=SimpleNamespace(name="lcah_encoder", model_kwargs=model_kwargs or {}),
     )
 
 
 def _dlbae_cfg(dl: dict | None, kwargs: dict | None = None):
+    """``num_pools`` / ``fields_present`` are model.model_kwargs (the model reads them)."""
+    dl = dict(dl) if dl is not None else None
+    owned = {k: dl.pop(k) for k in ("num_pools", "fields_present") if dl and k in dl}
     return SimpleNamespace(
         training=SimpleNamespace(dispersion_bloch_ae=dl),
         data=SimpleNamespace(),
-        model=SimpleNamespace(name="disp_bloch_ae", model_kwargs=kwargs or {}),
+        model=SimpleNamespace(name="disp_bloch_ae", model_kwargs={**owned, **(kwargs or {})}),
     )
 
 
@@ -68,7 +77,7 @@ class TestAcqHypernetworkChecks:
     def test_clean_arm_passes_both(self) -> None:
         res = _by_name(
             ConfigHealthChecker().check_acq_hypernetwork_config(
-                _lcah_cfg({"spectral_norm": True}, expose=True)
+                _lcah_cfg({}, expose=True)
             )
         )
         assert res["acq_vector_present"].passed
@@ -78,7 +87,7 @@ class TestAcqHypernetworkChecks:
         """Conditioning on a vector the pipeline never emits is a dead knob."""
         res = _by_name(
             ConfigHealthChecker().check_acq_hypernetwork_config(
-                _lcah_cfg({"spectral_norm": True}, expose=False)
+                _lcah_cfg({}, expose=False)
             )
         )
         assert not res["acq_vector_present"].passed
@@ -88,7 +97,7 @@ class TestAcqHypernetworkChecks:
         """A constant-per-contrast protocol is a legitimate second route."""
         res = _by_name(
             ConfigHealthChecker().check_acq_hypernetwork_config(
-                _lcah_cfg({"spectral_norm": True}, expose=False, per_class=True)
+                _lcah_cfg({}, expose=False, per_class=True)
             )
         )
         assert res["acq_vector_present"].passed
@@ -97,11 +106,20 @@ class TestAcqHypernetworkChecks:
         """A certificate-free ablation is legitimate, but must be visible."""
         res = _by_name(
             ConfigHealthChecker().check_acq_hypernetwork_config(
-                _lcah_cfg({"spectral_norm": False}, expose=True)
+                _lcah_cfg({}, expose=True, model_kwargs={"use_spectral_norm": False})
             )
         )
         assert not res["spectral_norm_enabled"].passed
         assert res["spectral_norm_enabled"].severity == "warning"
+
+    def test_the_check_reads_the_kwargs_that_build_the_network(self) -> None:
+        """A block-level flag cannot vouch for a network built without spectral norm."""
+        res = _by_name(
+            ConfigHealthChecker().check_acq_hypernetwork_config(
+                _lcah_cfg({"spectral_norm": True}, model_kwargs={"use_spectral_norm": False})
+            )
+        )
+        assert not res["spectral_norm_enabled"].passed
 
 
 class TestDispersionBlochAEChecks:

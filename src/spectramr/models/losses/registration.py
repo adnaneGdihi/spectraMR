@@ -12,7 +12,7 @@ from spectramr.models.losses.registry import register_loss
 # tailored to multi-contrast registration). The canonical disambiguated
 # handle for *this* implementation is `local_cross_correlation_loss`. See
 # TODO/audit/12_losses.md F2.
-@register_loss("local_cross_correlation_loss", aliases=["lncc_loss"])
+@register_loss("local_cross_correlation_loss")
 class LocalCrossCorrelationLoss(nn.Module):
     """Computes Local Normalized Cross Correlation (LNCC).
     Robust to intensity variations between scanners.
@@ -22,8 +22,7 @@ class LocalCrossCorrelationLoss(nn.Module):
         \\mathcal{L}_{LCC} = - \\mathbb{E} \\left[ \\frac{\\text{Cov}(\\hat{y}, y)^2}{\\text{Var}(\\hat{y}) \\text{Var}(y) + \\epsilon} \\right]"""
 
     def __init__(self, kernel_size: int = 9) -> None:
-        """__init__.
-
+        """
         Args:
             kernel_size: Side of the square local window.
         """
@@ -64,7 +63,7 @@ class LocalCrossCorrelationLoss(nn.Module):
         return -1.0 * torch.mean(cc)
 
 
-@register_loss("smoothness_loss", aliases=["smooth_loss", "flow_smoothness"])
+@register_loss("smoothness_loss")
 class SmoothnessLoss(nn.Module):
     """Penalizes jagged deformations to ensure physically realistic B0 maps.
     Mathematical Formulation:

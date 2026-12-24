@@ -17,6 +17,8 @@ contract test catches them. This driver pins:
 """
 from __future__ import annotations
 
+import functools
+import importlib.util
 import json
 from pathlib import Path
 
@@ -56,15 +58,20 @@ def _load_data_block(path: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def _index_path(data: dict) -> str:
+    """The arm's manifest selector: ``data.source.index_path``, or the flat legacy key."""
+    source = data.get("source")
+    nested = source.get("index_path") if isinstance(source, dict) else None
+    return nested or data.get("index_path") or ""
+
+
 def _migrated_arms() -> list[Path]:
     out: list[Path] = []
     for d in _ARM_DIRS:
         if not d.is_dir():
             continue
         for p in tracked_yamls(d, recursive=False):
-            data = _load_data_block(p)
-            ip = data.get("index_path", "") or ""
-            if "data/manifests/external/" in ip:
+            if "data/manifests/external/" in _index_path(_load_data_block(p)):
                 out.append(p)
     return out
 
@@ -75,6 +82,33 @@ def _expected_need(arm_name: str) -> int | None:
         if kw in name:
             return need
     return None
+
+
+@functools.cache
+def _generator():
+    """The manifest generator script, loaded as a module (``scripts/`` is not a package)."""
+    path = _REPO / "scripts" / "data" / "gen_external_dataset_manifests.py"
+    spec = importlib.util.spec_from_file_location("_gen_external_manifests", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _manifest(index_path: str) -> dict | None:
+    """The external manifest an arm selects.
+
+    ``data/manifests`` is generated and git-ignored, so a checkout that never ran
+    the generator has no file; the descriptor is then built from the tracked
+    catalog row, which is what the generator would write.
+    """
+    on_disk = _REPO / index_path
+    if on_disk.is_file():
+        return json.loads(on_disk.read_text())
+    gen = _generator()
+    rows = json.loads(gen.SRC.read_text())["datasets"] + list(gen.PENDING)
+    dataset_id = Path(index_path).stem
+    row = next((r for r in rows if r["id"] == dataset_id), None)
+    return None if row is None else gen.build_descriptor(row, gen.EXISTING.get(dataset_id))
 
 
 _MIGRATED = _migrated_arms()
@@ -101,10 +135,9 @@ def test_some_arms_were_migrated() -> None:
 
 @pytest.mark.parametrize("arm", _MIGRATED, ids=_IDS)
 def test_index_path_resolves_to_a_valid_external_manifest(arm: Path) -> None:
-    ip = _load_data_block(arm)["index_path"]
-    manifest_path = _REPO / ip
-    assert manifest_path.is_file(), f"{arm.name}: manifest {ip} does not exist"
-    manifest = json.loads(manifest_path.read_text())
+    ip = _index_path(_load_data_block(arm))
+    manifest = _manifest(ip)
+    assert manifest is not None, f"{arm.name}: {ip} is neither on disk nor in the catalog"
     assert manifest.get("data_root"), f"{ip}: external manifest has no data_root"
     assert manifest.get("source", {}).get(
         "needs"
@@ -118,7 +151,8 @@ def test_dataset_capability_matches_arm_physics(arm: Path) -> None:
     need = _expected_need(arm.stem)
     if need is None:
         pytest.skip(f"{arm.stem}: no physics-need keyword to assert")
-    manifest = json.loads((_REPO / _load_data_block(arm)["index_path"]).read_text())
+    manifest = _manifest(_index_path(_load_data_block(arm)))
+    assert manifest is not None, f"{arm.name}: its external manifest is not in the catalog"
     needs = manifest["source"]["needs"]
     if need not in needs and arm.stem in _B1_PENDING_CONFIRMATION:
         pytest.xfail(
@@ -183,7 +217,7 @@ def test_no_bart_or_ismrmrd_arm_left_unmigrated() -> None:
             if data.get("dataset_type") in (
                 "bart_kspace",
                 "ismrmrd_kspace",
-            ) and "data/manifests/external/" not in (data.get("index_path") or ""):
+            ) and "data/manifests/external/" not in _index_path(data):
                 stragglers.append(p.name)
     assert not stragglers, f"bart/ismrmrd arms missing index_path selector: {stragglers}"
 
@@ -211,16 +245,44 @@ def _has_enabled_loss(losses: object) -> bool:
     )
 
 
+def _strategy_owns_objective(arm: Path) -> bool:
+    """Whether the arm's strategy declares that it computes its whole objective inline."""
+    from spectramr.config.settings import TrainingSettings
+    from spectramr.infrastructure.training.strategies.loss_folding import (
+        declares_inline_objective,
+    )
+    from spectramr.infrastructure.training.strategy_factory import TrainingStrategyFactory
+
+    config = TrainingSettings.from_yaml(arm)
+    return declares_inline_objective(TrainingStrategyFactory().get_strategy_class(config))
+
+
 @pytest.mark.parametrize("arm", _all_arm_yamls(), ids=[p.stem for p in _all_arm_yamls()])
 def test_every_arm_declares_a_loss(arm: Path) -> None:
-    """Every VF / multi-acquisition / trajectory arm must declare a non-empty
-    ``losses:`` block. ``exp_vf_07`` was the lone arm with none, so its
-    LossBuilder built nothing and the pipeline aborted with "No losses were
-    built" (smoke 2026-06-15) — a crash the schema cannot catch because the key
-    is optional."""
+    """An arm declares an enabled loss, or its strategy owns the objective.
+
+    ``LossBuilder.validate()`` accepts an empty stack only for a strategy that
+    declares ``inline_losses`` with ``folds_image_losses = False``; any other arm
+    with no enabled loss aborts with "No losses were built", which the schema
+    cannot catch because the key is optional.
+    """
     doc = _yaml.load(arm.read_text())
     losses = doc.get("losses") if isinstance(doc, dict) else None
-    assert _has_enabled_loss(losses), (
-        f"{arm.name}: no enabled loss in `losses:` — LossBuilder will raise "
-        "'No losses were built'. Add an image/kspace/complex loss list."
+    if _has_enabled_loss(losses):
+        return
+    assert _strategy_owns_objective(arm), (
+        f"{arm.name}: no enabled loss in `losses:` and its strategy does not declare an "
+        "inline objective -- LossBuilder will raise 'No losses were built'."
     )
+
+
+def test_an_empty_stack_is_refused_for_a_strategy_that_folds_losses() -> None:
+    """Planted violation: the exemption must not cover a strategy fed by the builder."""
+    from spectramr.infrastructure.training.strategies.loss_folding import (
+        declares_inline_objective,
+    )
+    from spectramr.infrastructure.training.strategies.reconstruction import (
+        ReconstructionTrainingStrategy,
+    )
+
+    assert not declares_inline_objective(ReconstructionTrainingStrategy)

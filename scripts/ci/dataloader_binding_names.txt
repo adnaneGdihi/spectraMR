@@ -6,44 +6,46 @@
 # matches call sites against this list, so a new loader class in a new
 # dependency is picked up by regenerating rather than by editing a gate.
 #
-# 34 module(s) were not importable when this was generated,
+# 14 module(s) were not importable when this was generated,
 # so any loader they alone expose is NOT represented here:
-#   GPUtil
 #   ants
 #   beartype
-#   bitsandbytes
-#   deepspeed
-#   deepspeed.compile.util
 #   fastrad
 #   flash_attn
 #   keras
 #   mamba_ssm
 #   mamba_ssm.modules.mamba_simple
 #   mamba_ssm.ops.selective_scan_interface
-#   nvtx
-#   pydicom
 #   pypapi
-#   pysr
 #   radiomics
-#   ray
-#   sewar
-#   sigpy
-#   sigpy.mri
-#   sigpy.pytorch
-#   timm
-#   timm.layers
 #   tools.generate_feature_matrix
-#   torch_fidelity
-#   torch_geometric
-#   torch_geometric.data
-#   torchdiffeq
-#   transformers
-#   triton
-#   triton.language
+#   torchkbnufft
 #   xformers
 #   xformers.ops
+ClusterLoader
+DataListLoader
 DataLoader
+DenseDataLoader
+DistLinkNeighborLoader
+DistNeighborLoader
+GraphSAINTEdgeSampler
+GraphSAINTNodeSampler
+GraphSAINTRandomWalkSampler
+GraphSAINTSampler
+HGTLoader
+KGTripletLoader
+LinkLoader
+LinkNeighborLoader
+MultiEpochsDataLoader
+NeighborLoader
+NeighborSampler
+NodeLoader
+RandomNodeLoader
+RandomNodeSampler
+ShaDowKHopSampler
 SubjectsLoader
+TemporalDataLoader
 ThreadDataLoader
 TorchDataLoader
+ZipLoader
 _TorchDataLoader

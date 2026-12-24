@@ -3,8 +3,6 @@
 Fluent builders for creating individual training components:
 - Model Builders: GeneratorBuilder, DiscriminatorBuilder, EncoderBuilder, DecoderBuilder
 - Optimizer Builders: OptimizerBuilder
-- Data Builders: DatasetBuilder, DataLoaderBuilder
-- Physics Builders: FFTBuilder, MaskBuilder, DataConsistencyBuilder, PhysicsBuilder
 
 Loss builders are NOT here. The single owner is
 ``infrastructure/training/builders/loss_builder.py::LossBuilder``, reached via
@@ -16,10 +14,6 @@ outside the removed directors.
 for the same reason: ``TrainingPipelineDirector`` was their only caller.
 """
 
-from spectramr.infrastructure.builders.leaf.data_builders import (
-    DataLoaderBuilder,
-    DatasetBuilder,
-)
 from spectramr.infrastructure.builders.leaf.model_builders import (
     DecoderBuilder,
     DiscriminatorBuilder,
@@ -28,12 +22,6 @@ from spectramr.infrastructure.builders.leaf.model_builders import (
 )
 from spectramr.infrastructure.builders.leaf.optimizer_builders import (
     OptimizerBuilder,
-)
-from spectramr.infrastructure.builders.leaf.physics_builders import (
-    DataConsistencyBuilder,
-    FFTBuilder,
-    MaskBuilder,
-    PhysicsBuilder,
 )
 
 __all__ = [
@@ -44,12 +32,4 @@ __all__ = [
     "DecoderBuilder",
     # Optimizer builders
     "OptimizerBuilder",
-    # Data builders
-    "DatasetBuilder",
-    "DataLoaderBuilder",
-    # Physics builders
-    "FFTBuilder",
-    "MaskBuilder",
-    "DataConsistencyBuilder",
-    "PhysicsBuilder",
 ]

@@ -18,6 +18,7 @@ so an arm whose mask removes rows reconstructs bit for bit as before.
 
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -126,10 +127,21 @@ LINE_DECAY_AXES: dict[str | None, str] = {"y": "row", "x": "column", None: "row"
 
 
 def build_decay_axis(name: str, height: int, width: int, device: torch.device) -> DecayAxis:
-    """The axis ``name`` over an ``height x width`` plane; an unknown name raises."""
+    """The axis ``name`` over an ``height x width`` plane; an unknown name raises.
+
+    Cached per ``(name, height, width, device)``: the training forward fits an envelope
+    every step, and the radial build reads ``bins.max()`` back to the host. Callers
+    only read the axis tensors.
+    """
     if name not in DECAY_AXES:
         raise ValueError(f"decay axis {name!r} is not one of {sorted(DECAY_AXES)}.")
-    return DECAY_AXES[name](height, width, device)
+    return _cached_axis(name, int(height), int(width), torch.device(device))
+
+
+@functools.lru_cache(maxsize=64)
+def _cached_axis(name: str, height: int, width: int, device: torch.device) -> DecayAxis:
+    with torch.inference_mode(False), torch.no_grad():
+        return DECAY_AXES[name](height, width, device)
 
 
 __all__ = [

@@ -26,6 +26,7 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from spectramr.infrastructure.training.strategies import (  # noqa: E402
+    listed_loss_build as _build,
     vf_admm_strategy as mod,
 )
 from spectramr.infrastructure.training.strategies.vf_admm_strategy import (  # noqa: E402
@@ -58,7 +59,7 @@ def _run_setup(monkeypatch: pytest.MonkeyPatch) -> ConcreteVFADMMStrategy:
     """Run ``_setup_strategy_specific_components`` with all heavy deps faked."""
     sentinel = object()
     monkeypatch.setattr(mod, "build_simulator_from_config", lambda *a, **k: sentinel)
-    monkeypatch.setattr(mod, "create_loss", lambda *a, **k: _IdentityModule())
+    monkeypatch.setattr(_build, "create_loss", lambda *a, **k: _IdentityModule())
     monkeypatch.setattr(mod, "NoiseVarianceEstimator", _IdentityModule)
     # UnifiedReconstructionLossComputer is imported lazily inside the method.
     import spectramr.models.losses.computers.unified_diffusion_reconstruction as urc
@@ -120,18 +121,13 @@ def test_class_docstring_drops_false_data_consistency_step() -> None:
 
 def test_compute_losses_threads_undersampling_mask() -> None:
     """Train path must hand the twin's sampling mask to the generator."""
-    src = inspect.getsource(ConcreteVFADMMStrategy._compute_losses_impl)
+    src = inspect.getsource(ConcreteVFADMMStrategy._reconstruct)
     assert "undersampling_mask_kwargs(self.simulator)" in src
 
 
 def test_validation_threads_undersampling_mask() -> None:
-    """Val path must thread the mask too (else val DC differs from train).
-
-    Since the VF review (2026-09-03) the validation forward lives in
-    ``_score_at_current_twin``, the one corrupt-reconstruct-score pass that
-    ``validation_step`` runs for the in-distribution rate and for every
-    out-of-distribution rate; the mask must reach the generator there.
-    """
-    src = inspect.getsource(ConcreteVFADMMStrategy._score_at_current_twin)
-    assert "undersampling_mask_kwargs(self.simulator)" in src
+    """Both validation passes go through ``_reconstruct``, which threads the mask."""
+    for method in ("validation_step", "_score_at_current_twin"):
+        src = inspect.getsource(getattr(ConcreteVFADMMStrategy, method))
+        assert "self._reconstruct(" in src
     assert "_score_at_current_twin(" in inspect.getsource(ConcreteVFADMMStrategy.validation_step)

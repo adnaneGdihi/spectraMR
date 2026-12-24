@@ -160,7 +160,7 @@ class TestTheVocabularyIsClosed:
         ("relative", "required"),
         [
             (
-                "src/spectramr/infrastructure/validation/config_health_checker.py",
+                "src/spectramr/infrastructure/validation/config_health/loss_declarations.py",
                 "REINTERPRETED_LAMBDA_SOURCES",
             ),
             (
@@ -263,7 +263,9 @@ class TestModuleBackedLambdasAreRefused:
 
     def test_the_same_adversarial_weight_builds_once_the_flag_is_on(self):
         """The refusal above is about the missing module, not the lambda surface."""
-        losses = _build(_armed("gan", "lambda_adv", 1.0, enable_adversarial=True))
+        losses = _build(
+            _armed("gan", "lambda_adv", 1.0, enable_adversarial=True, gan_loss_type="wgan")
+        )
         assert "adversarial" in losses
 
     def test_the_message_names_all_four_domain_lists(self):
@@ -312,5 +314,7 @@ class TestDeclaredNamesIn:
         )
         from spectramr.models.losses.weights import canonical_loss_name
 
-        drifting = {n for n in STRATEGY_MANAGED_LOSSES if canonical_loss_name(n) != n}
-        assert drifting == {"content", "marker", "patch_nce"}, sorted(drifting)
+        drifting = {
+            n for n in STRATEGY_MANAGED_LOSSES if canonical_loss_name(f"lambda_{n}") != n
+        }
+        assert drifting == {"marker", "patch_nce"}, sorted(drifting)

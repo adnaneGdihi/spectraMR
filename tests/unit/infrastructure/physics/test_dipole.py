@@ -5,7 +5,11 @@ from __future__ import annotations
 import pytest
 import torch
 
-from spectramr.infrastructure.physics.dipole import dipole_kernel_centred, get_dipole_kernel_3d
+from spectramr.infrastructure.physics.dipole import (
+    apply_3d_dipole_kernel,
+    dipole_kernel_centred,
+    get_dipole_kernel_3d,
+)
 from spectramr.infrastructure.physics.fft_ops import centred_freqs
 
 
@@ -43,3 +47,20 @@ def test_voxel_mm_uses_physical_frequencies():
 def test_bad_b0_dim_raises():
     with pytest.raises(ValueError, match="b0_dim"):
         dipole_kernel_centred((4, 4, 4), 0)
+
+
+def test_a_repeated_grid_shares_one_kernel_that_autograd_can_use():
+    """Built once per grid and voxel size, even when the first build is in inference mode."""
+    chi = torch.randn(1, 1, 3, 10, 14)
+    with torch.inference_mode():
+        first = apply_3d_dipole_kernel(chi, pad_z=2)
+    kernel = get_dipole_kernel_3d((1, 1, 7, 10, 14))
+    assert kernel.shape == (1, 1, 7, 10, 14)
+    assert kernel.data_ptr() == get_dipole_kernel_3d((7, 10, 14)).data_ptr()
+    assert not torch.equal(kernel, get_dipole_kernel_3d((1, 1, 7, 10, 14), (2.0, 1.0, 1.0)))
+
+    leaf = chi.clone().requires_grad_()
+    out = apply_3d_dipole_kernel(leaf, pad_z=2)
+    out.square().sum().backward()
+    assert torch.equal(out.detach(), first)
+    assert leaf.grad is not None and bool(torch.isfinite(leaf.grad).all())

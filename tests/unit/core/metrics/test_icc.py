@@ -139,3 +139,10 @@ def test_single_rater_raises_tensor(mode: str) -> None:
     measurements = torch.tensor([[1.0], [2.0], [3.0]])  # shape (3, 1)
     with pytest.raises(ValueError, match="K>=2"):
         metric.calculate(measurements)
+
+
+def test_calling_the_metric_is_calculate() -> None:
+    rng = np.random.default_rng(0)
+    measurements = rng.normal(size=(12, 3))
+    metric = ICCMetric()
+    assert metric(measurements) == metric.calculate(measurements)

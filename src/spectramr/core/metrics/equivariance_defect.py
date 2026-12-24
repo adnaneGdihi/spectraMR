@@ -45,6 +45,7 @@ from collections.abc import Callable, Sequence
 import torch
 
 from spectramr.core.metrics.registry import register_metric
+from spectramr.core.quantile import robust_quantile
 
 SUPPORTED_GROUPS = ("SO2", "SE2")
 
@@ -242,11 +243,11 @@ def conformal_quantile(
     if level >= 1.0:
         return float(s.max().item())
     # torch.quantile uses linear interpolation; clamp level into [0, 1].
-    q = torch.quantile(s, max(0.0, min(1.0, level)))
+    q = robust_quantile(s, max(0.0, min(1.0, level)))
     return float(q.item())
 
 
-@register_metric(name="equivariance_defect", aliases=["equivariance_defect_score"])
+@register_metric(name="equivariance_defect")
 class EquivarianceDefectMetric:
     r"""Registered metric wrapping :func:`equivariance_defect_score`.
 
@@ -326,7 +327,7 @@ class EquivarianceDefectMetric:
             num_rotations=self.num_rotations,
             group=self.group,
             seed=self.seed,
-            coil_sensitivities=csm,  # type: ignore[arg-type]
+            coil_sensitivities=csm,
             max_shift_px=self.max_shift_px,
         )
         return float(per_sample.mean().item())
@@ -335,9 +336,7 @@ class EquivarianceDefectMetric:
     def name(self) -> str:
         return "equivariance_defect"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
 
 __all__ = [

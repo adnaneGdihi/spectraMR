@@ -57,18 +57,20 @@ References
 
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Mapping
+from typing import Any, ClassVar
 
 import torch
 import torch.nn as nn
 
-from spectramr.models.registry import (
-    get_model_class,
-    list_models_with_capability,
-    register_model,
-)
+from spectramr.config.schemas.child_node import ChildNode, child_node
+from spectramr.models.child_slots import ChildSlot
+from spectramr.models.factories.child_builder import build_child
+from spectramr.models.registry import register_model
 
 __all__ = ["CounterfactualHealthyGenerator"]
+
+_DEFAULT_BASE = ChildNode(type="geo_mamba_unet")
 
 
 @register_model(
@@ -80,11 +82,9 @@ class CounterfactualHealthyGenerator(nn.Module):
     r"""Wrap a healthy-trained generator to produce counterfactual + saliency.
 
     Args:
-        base_model_name: Name of a generator registered with
-            ``supports_contrast_conditioning=True``. Defaults to a
-            latent-diffusion-style backbone but works with any
-            contrast-capable model.
-        base_model_kwargs: Keyword args forwarded to the base generator.
+        base: ``{type, params}`` of a generator registered with
+            ``supports_contrast_conditioning=True``; its channels default to
+            ``in_channels`` / ``out_channels``.
         healthy_index: Integer contrast id treated as the "healthy" axis
             of the base generator. The wrapper uses this id at decode
             time to project pathological inputs onto the healthy prior.
@@ -92,34 +92,34 @@ class CounterfactualHealthyGenerator(nn.Module):
             reported to the audit ladder.
     """
 
+    child_slots: ClassVar[Mapping[str, ChildSlot]] = {
+        "base": ChildSlot(
+            defaulted=frozenset({"in_channels", "out_channels"}),
+            capability="supports_contrast_conditioning",
+            swept=False,
+        ),
+    }
+
     def __init__(
         self,
-        base_model_name: str = "geo_mamba_unet",
-        base_model_kwargs: dict[str, Any] | None = None,
+        base: ChildNode | Mapping[str, Any] = _DEFAULT_BASE,
         healthy_index: int = 0,
         in_channels: int = 1,
         out_channels: int = 1,
     ) -> None:
         super().__init__()
-        capable = list_models_with_capability("supports_contrast_conditioning")
-        if base_model_name == "counterfactual_healthy":
-            raise ValueError(
-                "CounterfactualHealthyGenerator cannot wrap itself — pick a "
-                f"contrast-capable backbone from {sorted(capable)}."
-            )
-        if base_model_name not in capable:
-            raise ValueError(
-                f"base_model_name {base_model_name!r} is not "
-                f"contrast-capable. Pick one of {sorted(capable)}."
-            )
+        node = child_node(base, path="counterfactual_healthy.base")
+        if node.type == "counterfactual_healthy":
+            raise ValueError("CounterfactualHealthyGenerator cannot wrap itself.")
         if healthy_index < 0:
             raise ValueError(f"healthy_index must be >= 0, got {healthy_index}")
-        kwargs = dict(base_model_kwargs or {})
-        kwargs.setdefault("in_channels", in_channels)
-        kwargs.setdefault("out_channels", out_channels)
-        cls = get_model_class(base_model_name)
-        self.base = cls(**kwargs)
-        self.base_name = base_model_name
+        self.base = build_child(
+            CounterfactualHealthyGenerator,
+            "base",
+            node,
+            defaults={"in_channels": in_channels, "out_channels": out_channels},
+        )
+        self.base_name = node.type
         self.healthy_index = healthy_index
         self.in_channels = in_channels
         self.out_channels = out_channels

@@ -99,22 +99,13 @@ def read_vocabulary(path: Path | None = None) -> set[str]:
 #: on: an entry that matches nothing is reported, so a rename or a deletion
 #: cannot leave a permanently-satisfied exemption behind.
 #:
-#: The first entry sits under ``infrastructure/`` while non-negotiable #7 names
-#: ``data/``. That is a KNOWN, deferred tension, not a silent exemption: the leaf
-#: builder is where the live train/val/inference path actually constructs, and
-#: moving it is a file move, which the data-layer plan sequences LAST (unit 6d)
-#: precisely because it relocates code other units are still registering. Until
-#: then this allow-list encodes today's truth rather than pretending otherwise.
+#: Production constructs loaders in the ``data/plane/`` entries only (reached through
+#: ``DataPipelineDirector.build_dataloaders``).
+#:
 #: Keys are ``Class.method`` where the site sits in a class, and a bare function
 #: name where it does not -- the spelling :func:`_qualified_spans` produces. A bare
 #: method name here would sanction that name on EVERY class in the file (``D05#8``).
 _ALLOWED: dict[str, tuple[tuple[str, str], ...]] = {
-    "src/spectramr/infrastructure/builders/leaf/data_builders.py": (
-        (
-            "DataLoaderBuilder.build",
-            "The single construction site for the live train / val / inference paths.",
-        ),
-    ),
     "src/spectramr/data/builders/data_loader_builder.py": (
         (
             "wrap_with_distributed_sampler",
@@ -122,38 +113,40 @@ _ALLOWED: dict[str, tuple[tuple[str, str], ...]] = {
             "canonical pattern is to reconstruct from the source loader's own knobs.",
         ),
     ),
-    # The four tio.SubjectsLoader sites this gate could not see before #1362.
-    # Recorded, not forgiven -- each states WHY it is tolerable today, and the
-    # one that is not says so.
-    "src/spectramr/data/builders/torchio_queue_builder.py": (
+    # The plane's loaders: threads of one process seeded by draw scope, so no worker_init_fn
+    # or generator exists to supply. Reached only through the director's plane entry.
+    "src/spectramr/data/plane/queue.py": (
         (
-            "TorchIOQueueBuilder.build_train_queue",
-            "SubjectsLoader over a tio.Queue with num_workers=0 hardcoded: the "
-            "queue owns its own workers, so the builder's worker seeding has "
-            "nothing to seed here.",
-        ),
-        (
-            "TorchIOQueueBuilder.build_val_queue",
-            "Same, val side. Constructs twice (queue-backed and dataset-backed); "
-            "the dataset-backed call already passes worker_init_fn.",
+            "Queue._subject_loader",
+            "The plane Queue's subject loader, as tio.Queue builds its own; its visits draw "
+            "from the pass's draw scope.",
         ),
     ),
-    "src/spectramr/data/builders/prefetching_queue.py": (
+    "src/spectramr/data/plane/device_queue.py": (
         (
-            "PrefetchingQueue._get_subjects_iterable",
-            "The train queue's internal subject loader, overriding tio.Queue's own so "
-            "it takes a prefetch_factor (#2673). No worker_init_fn, as in TorchIO: "
-            "torch seeds random/numpy/torch per worker, and seed_worker would reseed "
-            "NumPy and change existing runs' augmentation draws.",
+            "DeviceQueue._open",
+            "The device queue's subject loader, the counterpart of Queue._subject_loader: the "
+            "same loader settings and draw role, over the subjects the schedule needs next.",
         ),
     ),
-    "src/spectramr/data/datasets/preprocessed_dataset.py": (
+    "src/spectramr/data/plane/director_build.py": (
         (
-            "create_preprocessed_dataloader",
-            "KNOWN DEBT (#1362): the one loader with caller-controlled num_workers "
-            "and no worker_init_fn -- per-worker seeds are left to chance. "
-            "Allow-listed to make the gate honest about today, NOT to bless it; "
-            "routing it through the leaf builder is the fix.",
+            "build_plane_val_loader",
+            "The plane validation loader of DataPipelineDirector.build_dataloaders.",
+        ),
+        (
+            "_whole_items",
+            "The plane train loader of the plain and full_slice routes (the plane entry).",
+        ),
+        (
+            "_queue",
+            "The plane train loader over a plane Queue, popped on the calling thread "
+            "(the plane entry).",
+        ),
+        (
+            "_meta_tasks",
+            "The plane train loader of a meta_learning arm, tasks of the route's dataset "
+            "(the plane entry).",
         ),
     ),
 }
@@ -193,17 +186,12 @@ def _qualified_spans(tree: ast.AST) -> list[tuple[int, int, str]]:
     """Every function in ``tree`` as ``(start, end, qualified_name)``.
 
     Qualified by its enclosing **classes**, not just its own name -- ``D05#8``.
-    A bare ``node.name`` makes the allow-list ambiguous exactly where it is used:
-    ``infrastructure/builders/leaf/data_builders.py`` defines ``build`` on TWO
-    classes, ``DatasetBuilder`` (:165) and ``DataLoaderBuilder`` (:404), and the
-    entry naming ``"build"`` sanctioned both. Its own reason string already said
-    ``DataLoaderBuilder.build``, so the allow-list *documented* one method and
-    *exempted* two -- a loader constructed in ``DatasetBuilder.build`` would have
-    been accepted in silence.
+    A bare ``node.name`` makes an allow-list entry sanction every class that
+    defines the same method name.
 
-    Not a one-file quirk: **580 files under ``src/spectramr`` define a same-named
-    method on two or more classes**, so any future entry naming a common verb
-    (``build``, ``forward``, ``__init__``) inherits the same widening.
+    **580 files under ``src/spectramr`` define a same-named method on two or
+    more classes**, so any entry naming a common verb (``build``, ``forward``,
+    ``__init__``) would widen the same way.
 
     Descent, not ``ast.walk``, because the prefix has to accumulate along the
     path. A function nested inside a method still reports its own name last
@@ -303,10 +291,10 @@ def find_unsanctioned(
             else:
                 violations.append(
                     f"{rel}:{lineno}: loader constructed in {func!r}. "
-                    "Route through the leaf DataLoaderBuilder "
-                    "(infrastructure/builders/leaf/data_builders.py) instead — "
-                    "it supplies collate selection, worker seeding, and the "
-                    "prefetch/persistent knobs a hand-rolled call drops."
+                    "Route through DataPipelineDirector.build_dataloaders "
+                    "(data/plane/director_build.py) instead — it supplies collate "
+                    "selection, draw scoping and the loader-plan knobs a "
+                    "hand-rolled call drops."
                 )
     return violations, matched
 

@@ -5,6 +5,8 @@ from __future__ import annotations
 import pytest
 import torch
 
+from spectramr.infrastructure.training.loop_state import LoopState
+from tests.utils.amp_helper_stub import amp_off_helper
 from spectramr.infrastructure.training.strategies.ulf_map_strategy import (
     _fft2c_dc_index,
     _lowpass_otf,
@@ -320,6 +322,11 @@ def test_validation_step_end_to_end_without_contrast_id() -> None:
     from tests.utils.config_block_stub import block_stub
 
     strat = object.__new__(UlfMapStrategy)
+    strat.loop_state = LoopState()
+    strat.amp_helper = amp_off_helper()
+    # The objective is PnP's full reconstruction composition (covered elsewhere); here the
+    # chain only has to hand its g_total_loss through as val_loss.
+    strat._compute_losses = lambda *a, **k: ({"g_total_loss": torch.tensor(0.25)}, {})
     strat.env = types.SimpleNamespace(generator=torch.nn.Identity())
     strat._denoiser = lambda x: x
     strat._pnp_cfg = types.SimpleNamespace(enabled=True, rho=1.0, iterations=3)
@@ -336,6 +343,7 @@ def test_validation_step_end_to_end_without_contrast_id() -> None:
     strat.config = cfg
     out = strat.validation_step(torch.rand(2, 1, 16, 16), torch.rand(2, 1, 16, 16))
     assert isinstance(out, dict)
+    assert float(out["val_loss"]) == 0.25
 
 
 def test_ulf_map_declares_its_own_parallel_compat() -> None:

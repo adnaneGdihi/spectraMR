@@ -422,8 +422,9 @@ class TestSlabTargetModeDispatch:
 class TestFlatten3dTo2dStaysUnreachable:
     """A11. Neither delete nor wire — record why it must stay off.
 
-    Deleting removes `squeezing_collate`, a documented helper whose shape
-    contract has its own integration test class. WIRING it would double-flatten:
+    `squeezing_collate` was the only caller that set it, and it was deleted;
+    the shape contract is still pinned on the strategy in
+    `tests/integration/test_shape_contracts.py`. WIRING it would double-flatten:
     `pipelines/train.py` already performs the production 5D->4D validation
     flatten, so an arm that set the knob would flatten twice — the same class of
     defect as the double-normalization (#760) and the double-FFT (A4).
@@ -447,16 +448,216 @@ class TestFlatten3dTo2dStaysUnreachable:
     def test_the_production_flatten_lives_in_the_train_pipeline(self) -> None:
         """The capability is not missing — it is somewhere else, which is why
         exposing this one would duplicate it."""
-        from pathlib import Path
+        from tests.fixtures.pipeline_source import training_source
 
-        train = (
-            Path(__file__).resolve().parents[4]
-            / "src/spectramr/pipelines/train.py"
-        )
-        assert "5D→4D" in train.read_text(encoding="utf-8")
+        assert "5D→4D" in training_source("validation")
 
-    def test_the_standalone_helper_still_works(self) -> None:
-        """Unreachable from config is not the same as dead."""
-        from spectramr.data.collation.strategies import squeezing_collate
+    def test_the_squeezing_collate_helper_is_gone(self) -> None:
+        """Absence pin: the duplicate owner of this flag must not come back."""
+        import spectramr.data.collation.strategies as strategies
 
-        assert callable(squeezing_collate)
+        assert not hasattr(strategies, "squeezing_collate")
+
+
+def _collate_for(role: str, **collation: object):
+    """The image collate the leaf builder would build for ``role``."""
+    from spectramr.config.schemas.collation import CollationConfigSchema
+    from spectramr.data.collation.strategies import CollateStrategyFactory
+    from spectramr.data.collation.strategy_selector import CollationStrategySelector
+
+    name, kwargs = CollationStrategySelector.select_strategy(
+        config=CollationConfigSchema(**collation),
+        dataset_type="nifti_paired",
+        patch_size=(8, 8, 1),
+        role=role,
+    )
+    return CollateStrategyFactory.create(name, **kwargs)
+
+
+def _unequal_batch() -> list[dict]:
+    return [
+        {"input": torch.ones(1, 8, 8), "target": torch.ones(1, 8, 8)},
+        {"input": torch.ones(1, 6, 8), "target": torch.ones(1, 6, 8)},
+    ]
+
+
+def test_train_role_raises_on_unequal_extents() -> None:
+    """Padded zeros would enter the training loss with no mask; refuse instead."""
+    with pytest.raises(ValueError) as excinfo:
+        _collate_for("train").collate(_unequal_batch())
+    msg = str(excinfo.value)
+    assert "'input'" in msg
+    assert "(1, 8, 8)" in msg and "(1, 6, 8)" in msg
+    assert "data.collation.train_unequal_extents" in msg
+
+
+def test_train_role_stacks_equal_extents() -> None:
+    batch = [{"input": torch.ones(1, 8, 8)}, {"input": torch.zeros(1, 8, 8)}]
+    out = _collate_for("train").collate(batch)
+    assert out["input"].shape == (2, 1, 8, 8)
+    assert "input_padding" not in out
+
+
+def test_declared_pad_keeps_padding_record() -> None:
+    out = _collate_for("train", train_unequal_extents="pad").collate(_unequal_batch())
+    assert out["input"].shape == (2, 1, 8, 8)
+    assert out["input_padding"] == [None, [(0, 0), (1, 1), (0, 0)]]
+
+
+def test_val_role_still_pads() -> None:
+    """Validation un-pads with split_padded_batches, so it keeps padding under 'raise'."""
+    out = _collate_for("val").collate(_unequal_batch())
+    assert out["target"].shape == (2, 1, 8, 8)
+    assert out["target_padding"][1] == [(0, 0), (1, 1), (0, 0)]
+
+
+def test_unknown_unequal_extent_mode_raises() -> None:
+    with pytest.raises(ValueError, match="on_unequal_extent"):
+        ImageCollateStrategy(on_unequal_extent="crop")
+
+
+# --- Parity with the collate before the per-batch trims (oracle in _collate_oracle) ---
+
+
+def _m4raw_items(tmp_path, n: int = 4, transform=None) -> list:
+    from spectramr.data.plane.datasets.m4raw import M4RawRepetitionDataset
+    from spectramr.data.plane.project.complementary_rep_masking import ComplementaryRepMasking
+    from tests.fixtures import m4raw_slice_volumes as vols
+
+    files = vols.write_group(tmp_path / "data", "2022061001", seed=1)
+    vols.write_maps(tmp_path / "maps", files)
+    ds = M4RawRepetitionDataset(
+        files,
+        transform=transform
+        or ComplementaryRepMasking(
+            acceleration=4.0, center_fraction=0.08, mode="full_target", pattern="poisson_disk"
+        ),
+        single_contrast=True,
+        coil_processing_mode="none",
+        coil_maps_root=tmp_path / "maps",
+        coil_maps_missing="raise",
+        slice_level_records=True,
+        target_mode="phase_aligned_mean",
+        nex_target_exclude_input=True,
+        emit_alternate_input=True,
+    )
+    with torch.random.fork_rng():
+        torch.manual_seed(0)
+        return [ds[i] for i in range(n)]
+
+
+def _assert_same_batch(new: dict, old: dict) -> None:
+    assert list(new) == list(old)
+    for key in old:
+        a, b = new[key], old[key]
+        assert type(a) is type(b), key
+        if isinstance(b, torch.Tensor):
+            assert (a.shape, a.dtype, a.stride()) == (b.shape, b.dtype, b.stride()), key
+            assert torch.equal(a, b), key
+        else:
+            assert a == b, key
+
+
+def _outcome(strategy, batch):
+    try:
+        return "ok", strategy.collate(batch)
+    except Exception as exc:
+        return "raised", (type(exc), str(exc))
+
+
+
+
+def _dict_batches() -> dict[str, list[dict]]:
+    g = torch.Generator().manual_seed(0)
+    a = {"input": torch.randn(2, 8, 8, 1, generator=g), "contrast_idx": torch.tensor(1), "id": "a"}
+    b = {"input": torch.randn(2, 8, 8, 1, generator=g), "contrast_idx": torch.tensor(2), "id": "b"}
+    small = {**b, "input": torch.randn(2, 6, 8, 1, generator=g)}
+    coils = {**b, "input": torch.randn(3, 8, 8, 1, generator=g)}
+    nan = {**b, "input": torch.full((2, 8, 8, 1), float("nan"))}
+    return {
+        "plain": [a, b],
+        "partial_keys": [a, {k: v for k, v in b.items() if k != "id"}],
+        "extra_key": [a, {**b, "extra": torch.zeros(1)}],
+        "unequal_extent": [a, small],
+        "channel_mismatch": [a, coils],
+        "non_finite": [a, nan],
+        "single": [a],
+    }
+
+
+@pytest.mark.parametrize("name", list(_dict_batches()))
+@pytest.mark.parametrize("on_unequal_extent", ["pad", "raise"])
+def test_collate_matches_the_previous_collate_on_every_branch(name, on_unequal_extent) -> None:
+    from tests.unit.data.collation._collate_oracle import OracleImageCollate
+
+    batch = _dict_batches()[name]
+    kw = {"on_unequal_extent": on_unequal_extent, "squeeze_depth_dim": True}
+    (status, new), (old_status, old) = (
+        _outcome(ImageCollateStrategy(**kw), batch),
+        _outcome(OracleImageCollate(**kw), batch),
+    )
+    assert status == old_status
+    if status == "ok":
+        _assert_same_batch(new, old)
+    else:
+        assert new == old
+
+
+# --- one stacked tensor per producer-bound key group (the SSDU M4Raw batch) ---
+
+
+def _ssdu_route_items(tmp_path) -> list:
+    """The SSDU arm's chain on the fixture group: k-space normalization, then R=4 `same` masks."""
+    import spectramr.data.plane as tio
+    from spectramr.data.plane.project.complementary_rep_masking import ComplementaryRepMasking
+    from spectramr.data.plane.project.normalization import KSpaceNormalizationTransform
+
+    chain = tio.Compose(
+        [
+            KSpaceNormalizationTransform(
+                log_scaling=True,
+                center_fraction=0.094,
+                scale_domain="acs",
+                phase_encode_axis=-1,
+                scale_reference="input",
+            ),
+            ComplementaryRepMasking(acceleration=4.0, center_fraction=0.094, mode="same"),
+        ]
+    )
+    return _m4raw_items(tmp_path, transform=chain)
+
+
+def _ptr(t: torch.Tensor) -> int:
+    return t.untyped_storage().data_ptr()
+
+
+
+
+def _equal_but_distinct() -> list[dict[str, torch.Tensor]]:
+    a = torch.randn(2, 4, 4, 1)
+    return [{"input": a, "measured_kspace": a.clone()} for _ in range(2)]
+
+
+def _bound_in_some_samples() -> list[dict[str, torch.Tensor]]:
+    a, b = torch.randn(2, 4, 4, 1), torch.randn(2, 4, 4, 1)
+    return [{"input": a, "measured_kspace": a}, {"input": b, "measured_kspace": b.clone()}]
+
+
+@pytest.mark.parametrize("make", [_equal_but_distinct, _bound_in_some_samples])
+def test_a_pair_not_bound_in_every_sample_is_stacked_per_key(make) -> None:
+    out = ImageCollateStrategy().collate(make())
+    assert _ptr(out["input"]) != _ptr(out["measured_kspace"])
+    assert torch.equal(out["input"], out["measured_kspace"])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="pinning needs a CUDA runtime")
+def test_pin_batch_keeps_a_bound_pair_one_pinned_storage(tmp_path) -> None:
+    spectramr_io = pytest.importorskip("spectramr_io")
+    batch = ImageCollateStrategy(squeeze_depth_dim=True).collate(_ssdu_route_items(tmp_path))
+    pinned = spectramr_io.pin_batch(batch)
+    assert pinned["input"].is_pinned() and pinned["target"].is_pinned()
+    assert _ptr(pinned["measured_kspace"]) == _ptr(pinned["input"])
+    assert _ptr(pinned["kspace"]) == _ptr(pinned["target"])
+    on_device = spectramr_io.to_device(pinned, "cuda")
+    assert _ptr(on_device["measured_kspace"]) == _ptr(on_device["input"])
+    assert torch.equal(on_device["kspace"].cpu(), batch["kspace"])

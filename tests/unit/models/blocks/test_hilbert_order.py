@@ -399,8 +399,8 @@ class TestXDTA:
 
         # Tiny config — keeps wallclock under 5 s on CPU
         m = XDTA(
-            image_size=32, win_tok=8, d_model=32, n_blocks=2,
-            n_heads=2, win_attn=8, n_global=2, cross_every=2,
+            image_size=32, win_tok=8, d_model=32, num_blocks=2,
+            num_heads=2, win_attn=8, num_global=2, cross_every=2,
         )
         B = 1
         k_obs = torch.complex(torch.randn(B, 1, 32, 32), torch.randn(B, 1, 32, 32))
@@ -416,8 +416,8 @@ class TestXDTA:
 
     def test_unconditional_works(self) -> None:
         from spectramr.models.generators.xdta import XDTA
-        m = XDTA(image_size=32, win_tok=8, d_model=32, n_blocks=1,
-                 n_heads=2, win_attn=8, n_global=0, cross_every=1)
+        m = XDTA(image_size=32, win_tok=8, d_model=32, num_blocks=1,
+                 num_heads=2, win_attn=8, num_global=0, cross_every=1)
         B = 1
         k_obs = torch.complex(torch.randn(B, 1, 32, 32), torch.zeros(B, 1, 32, 32))
         mask = torch.ones(B, 1, 32, 32, dtype=torch.bool)

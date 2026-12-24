@@ -355,7 +355,6 @@ class SLATVAESlabToVolumeGenerator(nn.Module, IGenerator):
         occupancy_lambda: float = 1.0,
         sparsity_lambda: float = 0.001,
         beta_kl: float | None = None,
-        **_: Any,
     ) -> None:
         super().__init__()
         if beta_kl is not None:

@@ -63,7 +63,7 @@ RECON_FAMILY_MODES: frozenset[str] = frozenset(
 )
 
 #: Strategy keys that override ``_compute_losses_impl`` and fold the declarative lists in
-#: through ``loss_folding.fold_builder_image_losses`` (directly, or by inheriting a caller).
+#: through ``loss_folding_apply.fold_builder_image_losses`` (directly, or by inheriting a caller).
 #: For these the ``*_losses[].weight`` entry is the effective lambda.
 #:
 #: ``reconstruction`` is deliberately ABSENT: it *defines* ``_apply_builder_image_losses``
@@ -92,22 +92,44 @@ RECON_FAMILY_MODES: frozenset[str] = frozenset(
 FOLDING_STRATEGIES: frozenset[str] = frozenset(
     {
         "acq_hypernetwork",
+        "adaptive_sfc_hssc",
+        "bloch_equivariant_translation",
         "bloch_field",
+        "bloch_schrodinger_bridge",
         "bloch_synth",
         "confluence",
+        "conformal_diffusion_recon",
+        "cortical_conformal_fmri_recon",
+        "cortical_conformal_recon",
+        "cross_contrast_kspace_diffusion",
         "cross_field_translation",
+        "cycle_bloch",
+        "cycle_bloch_digital_twin",
         "dispersion_bloch_ae",
+        "distillation",
+        "edm",
         "field_cocycle",
         "field_conditioned_inr",
         "field_fno",
+        "field_guided_diffusion",
         "field_wiener",
+        "flow_matching",
+        "i2sb",
         "koopman_field",
         "monotone_field",
+        "motion_meta",
         "mrs_quantification",
+        "noise_adaptive_score",
         "perfusion_kinetic",
         "phase_contrast_flow",
+        "rectified_flow",
         "scattering_besov",
+        "spatiotemporal_mrf_recon",
+        "stochastic_interpolants",
+        "symplectic_bloch",
+        "teichmuller_cold_diffusion",
         "ulf_redegrad_tta",
+        "vf_consistency_distillation",
     }
 )
 
@@ -136,7 +158,6 @@ _COMPUTER_SECTIONS: tuple[str, ...] = (
     "diffusion",
     "gan",
     "physics",
-    "registration",
     "ssl",
     "spatial",
     "evidential",

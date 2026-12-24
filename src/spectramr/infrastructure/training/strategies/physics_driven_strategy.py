@@ -13,18 +13,22 @@ Recommendation: Run physics experiments in FP32.
 Synthesizes B0 field maps on-the-fly for Non-Cartesian training.
 """
 
+import inspect
 import re as _re
-from typing import Any
+from dataclasses import replace
+from typing import Any, ClassVar
 
 import torch
 
+from spectramr.core.fp32_precision import autocast_off
 from spectramr.core.module_utils import unwrap_model
 from spectramr.domain.interfaces.service_interfaces import ILoggingService
 from spectramr.infrastructure.physics.coordinate_utils import CoordinateSampler
 
-from .loss_folding import declared_loss_weights
+from .listed_loss_build import build_listed_losses
 from .offgrid_graph_path import OffGridGraphPath
-from .reconstruction import ReconstructionTrainingStrategy
+from .reconstruction import ReconstructionTrainingStrategy, _batch_contrast_id
+from .sense_combined_input import SenseCombinedInputMixin
 
 # Hoisted to module scope (NN#9): ``_generate_predictions`` runs every training
 # step; compiling this pattern per-call repeated the import lookup + compile
@@ -33,7 +37,7 @@ from .reconstruction import ReconstructionTrainingStrategy
 _KWARG_PAT = _re.compile(r"unexpected keyword argument ['\"]([^'\"]+)['\"]")
 
 
-class PhysicsDrivenTrainingStrategy(ReconstructionTrainingStrategy):
+class PhysicsDrivenTrainingStrategy(SenseCombinedInputMixin, ReconstructionTrainingStrategy):
     """Physics-informed training strategy with data consistency.
 
     Incorporates MRI physics constraints directly into training objective.
@@ -95,14 +99,23 @@ class PhysicsDrivenTrainingStrategy(ReconstructionTrainingStrategy):
     Attributes:
         state: TrainingState with physics-aware generators
         dc_operator: Data consistency projection module
-        fft_transformer: FFT operations with proper normalization (ortho)
         device: Torch device (typically CUDA)
         _b0_simulator: Optional B0 field map simulator
     """
 
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities, paradigm="physics_driven", workflows=None
+    )
+
     # parallel_compat: Calls the generator only through its wrapped forward and builds no parameters;
     # a permission is not inherited from the reconstruction parent, so it is stated here.
-    parallel_compat = frozenset({"replicated"})
+    # "pipelined": one optimizer over the generator's forward, no discriminator.
+    parallel_compat = frozenset({"replicated", "pipelined"})
+
+    routed_loss_kwargs: ClassVar[frozenset[str]] = frozenset({"bloch_residual"})
+
+    #: The parent's PDE residual plus the Bloch residual this class weighs inline.
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset({"pinn", "bloch_residual"})
 
     def __init__(
         self,
@@ -123,11 +136,17 @@ class PhysicsDrivenTrainingStrategy(ReconstructionTrainingStrategy):
             **kwargs,
         )
 
+    def _build_bloch_loss(self) -> torch.nn.Module:
+        return build_listed_losses(self.config.losses, ("bloch_residual",), self.device)[
+            "bloch_residual"
+        ]
+
     def _setup_strategy_specific_components(self) -> None:
         """Initialize strategy-specific components."""
         # Allow 'physics_driven' mode in addition to 'reconstruction'
-        self._verify_strategy_config(expected_modes=("reconstruction", "physics_driven"))
+        self._verify_strategy_config()
         self._log_config_features(self.logging_service)
+        self._combining()
 
         # [FIX 21] Warn if AMP is enabled for physics experiments
         if hasattr(self.config, "optimization"):
@@ -178,6 +197,10 @@ class PhysicsDrivenTrainingStrategy(ReconstructionTrainingStrategy):
                 self._offgrid_path.provenance(),
             )
 
+    def applies_data_consistency_itself(self, generator: Any) -> bool:
+        """The off-grid path applies the declared DC at the acquired samples of a trajectory-node generator."""
+        return getattr(generator, "node_source", None) == "trajectory"
+
     def _get_field_strength(self) -> float:
         """Extract field strength from physics config."""
         if hasattr(self.config, "physics"):
@@ -222,6 +245,32 @@ class PhysicsDrivenTrainingStrategy(ReconstructionTrainingStrategy):
             device=device,
         )
 
+    def _offer_forward_kwargs(
+        self,
+        lr_image: torch.Tensor,
+        forward_kwargs: dict[str, Any],
+        batch_context: dict[str, Any] | None,
+    ) -> None:
+        """Offer ``query_coords`` and the paired ``target`` to the generator.
+
+        Training and validation share it: ``b0_estimator`` needs the fixed scan, and
+        continuous-resolution models need the grid, in both.
+        """
+        if getattr(unwrap_model(self.env.generator), "use_coordinate_sampling", False):
+            forward_kwargs["query_coords"] = CoordinateSampler.get_full_grid(
+                batch_size=lr_image.shape[0], shape=lr_image.shape[-2:], device=self.device
+            )
+        hr_target = batch_context.get("hr") if batch_context else None
+        if hr_target is not None and "target" not in forward_kwargs:
+            forward_kwargs["target"] = hr_target
+        # Validation has no strip-retry, so an offer only goes to a forward that takes it.
+        gen = unwrap_model(self.env.generator)
+        params = inspect.signature(getattr(gen, "forward", gen)).parameters
+        if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            for name in ("target", "query_coords"):
+                if name not in params:
+                    forward_kwargs.pop(name, None)
+
     def _generate_predictions(
         self,
         lr_image: torch.Tensor,
@@ -232,7 +281,7 @@ class PhysicsDrivenTrainingStrategy(ReconstructionTrainingStrategy):
 
         # [FIX 21] Enforce FP32 for Physics-Driven models (FFT/Complex support)
         # We disable AMP for the forward pass of the generator
-        with torch.amp.autocast("cuda", enabled=False):
+        with autocast_off(self.device):
             if getattr(self, "_offgrid_path", None) is not None:
                 hr = batch_context["hr"]
                 b0_map = self.synthesize_b0_map(hr.shape[0], tuple(hr.shape[-2:]), hr.device)
@@ -241,30 +290,7 @@ class PhysicsDrivenTrainingStrategy(ReconstructionTrainingStrategy):
             if lr_image.is_floating_point():
                 lr_image = lr_image.float()
 
-            # [HYBRID-AWARE] Handle coordinate sampling for continuous resolution models
-            if getattr(unwrap_model(self.env.generator), "use_coordinate_sampling", False):
-                # We use the full grid for standard training context.
-                # In optimized pipelines, this could be a subset of points.
-                forward_kwargs["query_coords"] = CoordinateSampler.get_full_grid(
-                    batch_size=lr_image.shape[0],
-                    shape=lr_image.shape[-2:],
-                    device=self.device,
-                )
-
-            # [PAIRED-AWARE] Propagate the high-field target into
-            # ``forward_kwargs`` as ``target=`` so registration / paired
-            # physics models (e.g. ``b0_estimator``, which needs both
-            # moving and fixed scans to estimate B0 inhomogeneity from
-            # geometric distortion) can opt in via ``kwargs.get("target")``
-            # without a strategy-side branch on model type.  Models that
-            # don't consume ``target`` absorb it through their
-            # ``**kwargs`` and are unaffected.  Fixes the 2026-05-10
-            # ``exp_51_b0_estimation`` smoke crash where the b0_estimator
-            # raised "Expected at least 2 channels for concatenated input,
-            # got 1" because the strategy never gave it the fixed scan.
-            hr_target = batch_context.get("hr") if batch_context else None
-            if hr_target is not None and "target" not in forward_kwargs:
-                forward_kwargs["target"] = hr_target
+            self._offer_forward_kwargs(lr_image, forward_kwargs, batch_context)
 
             # [B0-AWARE] If physics.b0_simulation.enabled, synthesise an
             # off-resonance field and offer it to the forward model as
@@ -305,6 +331,11 @@ class PhysicsDrivenTrainingStrategy(ReconstructionTrainingStrategy):
                     break
                 except TypeError as exc:
                     m = _KWARG_PAT.search(str(exc))
+                    if m and m.group(1) == "b0_map":
+                        raise TypeError(
+                            "physics.b0_simulation is enabled but the generator rejects "
+                            "b0_map; disable the simulation or use an off-resonance-aware model."
+                        ) from exc
                     if m and m.group(1) in forward_kwargs:
                         forward_kwargs.pop(m.group(1))
                         continue
@@ -358,11 +389,23 @@ class PhysicsDrivenTrainingStrategy(ReconstructionTrainingStrategy):
         batch_data: Any = None,
         **kwargs: Any,
     ) -> dict[str, float]:
-        """Validate the off-grid path on the batch's own samples."""
-        if getattr(self, "_offgrid_path", None) is not None and kwargs.get("batch_context") is None:
-            kwargs["batch_context"] = self.validation_batch_context(
-                input_batch, target_batch, batch_data
+        """Validate on the batch's own samples (off-grid) and the prepared target (``target=`` offer)."""
+        if kwargs.get("batch_context") is None:
+            context = self.validation_batch_context(input_batch, target_batch, batch_data)
+            if context is None:
+                context = {"use_dc": False, "measured_kspace": None}
+                contrast = (
+                    _batch_contrast_id(batch_data, input_batch) if batch_data is not None else None
+                )
+                if contrast is not None:
+                    context["contrast_id"] = contrast
+            # Training's context carries the prepared target; a target-consuming generator needs it here too.
+            context = dict(context)
+            context.setdefault(
+                "hr",
+                self._validation_chained_target(target_batch.to(self.device, non_blocking=True)),
             )
+            kwargs["batch_context"] = context
         return super().validation_step(input_batch, target_batch, batch_data=batch_data, **kwargs)
 
     def _validation_forward(
@@ -374,7 +417,7 @@ class PhysicsDrivenTrainingStrategy(ReconstructionTrainingStrategy):
         """Validate the off-grid path on the clean measurement (B0 is a training augmentation)."""
         if getattr(self, "_offgrid_path", None) is None:
             return super()._validation_forward(input_batch, batch_context, **kwargs)
-        with torch.amp.autocast("cuda", enabled=False):
+        with autocast_off(self.device):
             return self._offgrid_path(self.env.generator, batch_context, None)
 
     def _physics_forward_fp32(
@@ -392,7 +435,7 @@ class PhysicsDrivenTrainingStrategy(ReconstructionTrainingStrategy):
         Returns:
             K-space data
         """
-        with torch.amp.autocast("cuda", enabled=False):
+        with autocast_off(image):
             # Cast to FP32/Complex64 explicitly
             image = image.float()
             if sensitivity_maps is not None:
@@ -412,20 +455,9 @@ class PhysicsDrivenTrainingStrategy(ReconstructionTrainingStrategy):
         # Call Parent for Standard Reconstruction Losses (L1, SSIM, Perceptual)
         losses = super()._compute_losses_impl(input_batch, target_batch, epoch, **kwargs)
 
-        # Bloch-residual weight comes from the loss-weight SSOT, NOT from
-        # ``config.losses.physics`` directly. That read (which the comment here used
-        # to call the SSOT) was wrong in both directions:
-        #   * ``lambda_bloch_residual`` DEFAULTS to 1.0 while ``enable_bloch_residual``
-        #     defaults to False, so an arm that never mentions the term saw 1.0 > 0 and
-        #     RAN a loss its own config disables;
-        #   * an arm on the declarative paradigm (``losses.kspace_losses: [bloch_residual]``,
-        #     no ``physics:`` block) has ``config.losses.physics is None``, so the guard
-        #     short-circuited and the term was SILENTLY SKIPPED at whatever weight the
-        #     rest of the system was applying.
-        # ``build_loss_weight_table`` reads both surfaces, honours the enable flag, and
-        # raises when they disagree. ``.get(..., 0.0)`` — not ``_get_loss_weight``, which
-        # RAISES on an undeclared loss — keeps "undeclared means off" intact.
-        lambda_bloch = declared_loss_weights(self.config).get("bloch_residual", 0.0)
+        # The Bloch residual is optional: the weight table reads both surfaces and the
+        # enable flag, and an arm that writes neither leaves the term off explicitly.
+        lambda_bloch = self._optional_live_weight("bloch_residual")
 
         if lambda_bloch > 0:
             # We need T1, T2 maps and M_pred.
@@ -488,9 +520,7 @@ class PhysicsDrivenTrainingStrategy(ReconstructionTrainingStrategy):
 
             # Initialize Loss if not present
             if not hasattr(self, "bloch_loss_fn"):
-                from spectramr.models.losses.physics_losses import BlochResidualLoss
-
-                self.bloch_loss_fn = BlochResidualLoss().to(self.device, non_blocking=True)
+                self.bloch_loss_fn = self._build_bloch_loss()
 
             bloch_loss = self.bloch_loss_fn(M_pred, T1, T2, PD)
             losses["bloch_loss"] = bloch_loss

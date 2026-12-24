@@ -101,3 +101,12 @@ def test_assert_no_errors_raises_only_on_failing_errors():
     assert_no_errors([WitnessVerdict("w", False, "meh", severity=Severity.WARNING)])
     with pytest.raises(WitnessGateError, match="witness error"):
         assert_no_errors([WitnessVerdict("w", False, "bad", severity=Severity.ERROR)])
+
+
+def test_scheduled_witnesses_reads_an_injected_registry_even_when_empty() -> None:
+    from spectramr.infrastructure.validation.witness.gate import scheduled_witnesses
+    from spectramr.infrastructure.validation.witness.registry import Tier, WitnessRegistry
+    from spectramr.infrastructure.validation.witness.subject import WitnessSubject
+
+    subject = WitnessSubject.for_ci(None, {})
+    assert list(scheduled_witnesses(subject, tiers=frozenset(Tier), registry=WitnessRegistry())) == []

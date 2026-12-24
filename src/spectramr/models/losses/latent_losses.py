@@ -21,7 +21,7 @@ from spectramr.models.losses.vq_losses import VQLoss  # Import canonical VQLoss
 _LATENT_REGULARIZATION_TYPES = ("l2", "sparsity", "diversity")
 
 
-@register_loss(name="latent_diffusion", aliases=["LatentDiffusionLoss"])
+@register_loss(name="latent_diffusion")
 class LatentDiffusionLoss(nn.Module):
     """Loss function for latent diffusion models.
 
@@ -37,12 +37,6 @@ class LatentDiffusionLoss(nn.Module):
         \\mathcal{L}_{LatentDiffusion} = \\| \\epsilon_\\theta(z_t, t) - \\epsilon \\|_2^2"""
 
     def __init__(self, prediction_type: str = "epsilon", aux_weight: float = 0.0):
-        """__init__.
-
-        Args:
-            prediction_type (str): Description.
-            aux_weight (float): Description.
-        """
         super().__init__()
         self.prediction_type = prediction_type
         self.aux_weight = aux_weight
@@ -61,22 +55,7 @@ class LatentDiffusionLoss(nn.Module):
             aux_loss: Optional auxiliary loss
 
         Returns:
-            Tuple of (total_loss, denoising_loss)
-
-        forward method for LatentDiffusionLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            predicted (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            aux_loss (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Tuple of (total_loss, denoising_loss)"""
         # Denoising matching loss
         denoising_loss = F.mse_loss(predicted, target)
 
@@ -88,7 +67,7 @@ class LatentDiffusionLoss(nn.Module):
         return total_loss, denoising_loss
 
 
-@register_loss(name="perceptual_latent", aliases=["PerceptualLatentLoss"])
+@register_loss(name="perceptual_latent")
 class PerceptualLatentLoss(nn.Module):
     r"""Perceptual loss computed in latent space.
 
@@ -110,13 +89,6 @@ class PerceptualLatentLoss(nn.Module):
         layers: tuple[str, ...] = ("conv1", "conv2", "conv3"),
         weights: tuple[float, ...] | None = None,
     ):
-        """__init__.
-
-        Args:
-            encoder (nn.Module): Description.
-            layers (tuple[str, ...]): Description.
-            weights (Optional[tuple[float, ...]]): Description.
-        """
         super().__init__()
         self.encoder = encoder
         self.layers = layers
@@ -159,21 +131,7 @@ class PerceptualLatentLoss(nn.Module):
             input2: Second input tensor
 
         Returns:
-            Perceptual loss
-
-        forward method for PerceptualLatentLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            input1 (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            input2 (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Perceptual loss"""
         # Clear features
         self.features.clear()
 
@@ -200,7 +158,7 @@ class PerceptualLatentLoss(nn.Module):
         return loss
 
 
-@register_loss(name="latent_regularization", aliases=["LatentRegularizationLoss"])
+@register_loss(name="latent_regularization")
 class LatentRegularizationLoss(nn.Module):
     r"""Regularization loss for latent space.
 
@@ -217,12 +175,6 @@ class LatentRegularizationLoss(nn.Module):
         \mathcal{L}_{LatentReg} = \lambda \mathbb{E}[ \|z\|_2^2 ]"""
 
     def __init__(self, regularization_type: str = "l2", weight: float = 1e-4):
-        """__init__.
-
-        Args:
-            regularization_type (str): Description.
-            weight (float): Description.
-        """
         super().__init__()
         if regularization_type not in _LATENT_REGULARIZATION_TYPES:
             raise ValueError(
@@ -239,20 +191,7 @@ class LatentRegularizationLoss(nn.Module):
             latent: Latent representation [B, latent_dim, ...]
 
         Returns:
-            Regularization loss
-
-        forward method for LatentRegularizationLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            latent (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Regularization loss"""
         if self.regularization_type == "l2":
             # L2 regularization on latent codes
             return self.weight * torch.mean(latent.pow(2))

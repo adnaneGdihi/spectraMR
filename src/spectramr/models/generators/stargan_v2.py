@@ -250,18 +250,24 @@ class StarGANv2Generator(nn.Module):
 
         Args:
             x: Input image, shape ``[B, img_channels, H, W]``.
-            s: Style vector, shape ``[B, style_dim]``.
+            s: Style vector, shape ``[B, style_dim]``, or ``[B, K, style_dim]`` to
+                render each ``x`` under ``K`` styles from one encoding.
 
         Returns:
             Translated image, shape ``[B, img_channels, H, W]`` (same spatial
-            size as ``x``).
+            size as ``x``); ``[B, K, img_channels, H, W]`` for ``K`` styles.
         """
         h = self.from_rgb(x)
         for block in self.encode:
             h = block(h)
+        n_styles = s.shape[1] if s.ndim == 3 else None
+        if n_styles is not None:
+            h = h.repeat_interleave(n_styles, dim=0)
+            s = s.flatten(0, 1)
         for block in self.decode:
             h = block(h, s)
-        return self.to_rgb(h)
+        out = self.to_rgb(h)
+        return out if n_styles is None else out.unflatten(0, (-1, n_styles))
 
 
 class MappingNetwork(nn.Module):

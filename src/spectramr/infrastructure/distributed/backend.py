@@ -21,15 +21,39 @@ what it used, rather than only what.
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, get_args
+
+from spectramr.config.schemas.base import DistBackend
+from spectramr.core.device_backend import backend_for
 
 logger = logging.getLogger(__name__)
 
 __all__ = ["resolve_distributed_backend"]
 
-#: Backends that require CUDA. NCCL on a CPU device is not a slow-but-working
-#: configuration -- it fails at collective time, well after startup.
-_CUDA_ONLY = frozenset({"nccl"})
+#: Backends that run on every device type. Any other backend is native to one device type (``nccl``
+#: is CUDA's) and fails at the first collective, long after startup, on another one.
+_PORTABLE = frozenset({"gloo", "mpi"})
+
+
+#: The names the schema accepts for ``parallel.backend``: the one list, not a second copy.
+_KNOWN = frozenset(get_args(DistBackend))
+
+
+def _known_backend(name: str, where: str) -> str:
+    """``name`` lower-cased, or a refusal: torch treats the spelling as case-insensitive and an
+    unknown name would otherwise surface only when the group is created."""
+    lowered = str(name).lower()
+    if lowered not in _KNOWN:
+        raise ValueError(
+            f"{where}={name!r} is not a process-group backend. Choose from: {sorted(_KNOWN)}."
+        )
+    return lowered
+
+
+def runs_on_device(backend: str) -> bool:
+    """Whether ``backend`` is tied to a device (NCCL): its rank must select and bind one before the
+    group exists. A portable backend (gloo, mpi) runs on the host and rejects a ``device_id``."""
+    return backend.lower() not in _PORTABLE
 
 
 def resolve_distributed_backend(
@@ -46,27 +70,38 @@ def resolve_distributed_backend(
         device: Resolved device, checked for the nccl/CPU contradiction.
 
     Returns:
-        ``(backend, source)`` with ``source`` in ``{"cli", "config", "default"}``.
+        ``(backend, source)`` with ``source`` in ``{"cli", "config", "device"}``; ``"device"``
+        means nothing declared one, so the resolved device's native backend is used.
     """
     parallel = getattr(config, "parallel", None)
 
+    declared = getattr(parallel, "backend", None)
     if cli_backend:
-        backend, source = cli_backend, "cli"
-    elif parallel is not None and "backend" in getattr(parallel, "model_fields_set", ()):
-        backend, source = parallel.backend, "config"
-    elif parallel is not None:
-        backend, source = parallel.backend, "default"
+        backend, source = _known_backend(cli_backend, "--backend"), "cli"
+    elif declared is not None:
+        backend, source = _known_backend(declared, "parallel.backend"), "config"
     else:
-        backend, source = "nccl", "default"
+        backend, source = None, "default"
 
-    device_type = getattr(device, "type", None) or (device if isinstance(device, str) else None)
-    if backend in _CUDA_ONLY and device_type is not None and "cuda" not in str(device_type):
+    if backend is None and device is None:
         raise ValueError(
-            f"parallel.backend={backend!r} (from {source}) requires CUDA, but the "
-            f"resolved device is {device_type!r}. Use backend: 'gloo' for CPU "
-            "collectives. NCCL on CPU does not degrade -- it fails at the first "
-            "collective, long after the run reports a successful start."
+            "No process-group backend was declared (--backend, parallel.backend) and no device "
+            "was given to take its native one from. Pass the run's device, or declare a backend."
         )
+    if device is not None:
+        device_backend = backend_for(device)
+        native = device_backend.collective_backend()
+        if backend is None:
+            # Nothing declared a backend: the device's own is the right one, never a CUDA default.
+            backend, source = native, "device"
+        elif backend not in _PORTABLE and backend != native:
+            raise ValueError(
+                f"parallel.backend={backend!r} (from {source}) is not a collective backend for "
+                f"a {device_backend.device_type!r} device, whose native one is {native!r}. Use "
+                f"backend: {native!r} or 'gloo'. A device-specific backend on the wrong device "
+                "does not degrade -- it fails at the first collective, long after the run "
+                "reports a successful start."
+            )
 
     logger.info("[Parallel] process-group backend=%s (source=%s)", backend, source)
     return backend, source

@@ -25,6 +25,11 @@ class _Factory:
 
     def __init__(self) -> None:
         self.built: list[tuple[str, dict]] = []
+        self.model_creator = self
+
+    def bound_generator_class(self, model_type: str) -> None:
+        """No explicit class binding: the schema falls back to the registered class."""
+        return None
 
     def create_generator(self, name: str, **kwargs) -> nn.Module:
         self.built.append((name, kwargs))
@@ -36,12 +41,16 @@ class _Factory:
 
 @pytest.fixture
 def factory(monkeypatch: pytest.MonkeyPatch) -> _Factory:
+    from spectramr.models.init_registry import populate_model_registry
+
+    populate_model_registry()
     stub = _Factory()
     monkeypatch.setattr("spectramr.models.factories.model_factory.get_model_factory", lambda: stub)
     return stub
 
 
-_KNOBS = {"num_iterations": 3, "backbone": "standard_unet", "backbone_kwargs": {"features": 8}}
+_NODE = {"type": "standard_unet", "params": {"features": 8}}
+_KNOBS = {"num_cascades": 3, "backbone": _NODE}
 
 
 def _model(**overrides) -> CSPnPUNetSENSE:
@@ -49,7 +58,7 @@ def _model(**overrides) -> CSPnPUNetSENSE:
 
 
 def test_backbone_is_built_with_the_models_channels(factory: _Factory) -> None:
-    _model(backbone_kwargs={"features": 8, "in_channels": 9})
+    _model()
     assert factory.built == [
         ("standard_unet", {"features": 8, "in_channels": 2, "out_channels": 2})
     ]
@@ -81,7 +90,7 @@ def test_backbone_receives_gradient_through_every_iteration(factory: _Factory) -
 
 def test_forward_raises_without_the_mask_or_complex_maps(factory: _Factory) -> None:
     model_input, mask, maps, _ = _problem(acceleration=4, noise=0.0)
-    model = _model(num_iterations=1)
+    model = _model(num_cascades=1)
     with pytest.raises(ValueError, match="needs the sampling mask"):
         model(model_input, sensitivity_maps=maps)
     with pytest.raises(ValueError, match="requires complex coil"):
@@ -91,11 +100,13 @@ def test_forward_raises_without_the_mask_or_complex_maps(factory: _Factory) -> N
 @pytest.mark.parametrize(
     ("kwargs", "match"),
     [
-        ({"num_iterations": 0}, "num_iterations must be >= 1"),
-        ({"num_iterations": 2.5}, "num_iterations must be a positive integer"),
-        ({"backbone": ""}, "backbone must be a model name"),
-        ({"backbone": "cs_l1_wavelet_sense"}, "is itself a solver"),
-        ({"backbone_kwargs": None}, "backbone_kwargs must be a mapping"),
+        ({"num_cascades": 0}, "num_cascades must be >= 1"),
+        ({"num_cascades": 2.5}, "num_cascades must be a positive integer"),
+        ({"backbone": {"type": ""}}, r"backbone must be \{type, params\}"),
+        ({"backbone": "standard_unet"}, r"backbone must be \{type, params\}"),
+        ({"backbone": {"type": "cs_l1_wavelet_sense"}}, "is itself a solver"),
+        ({"backbone": {**_NODE, "params": {"in_channels": 9}}}, "set by the parent"),
+        ({"backbone": {"type": "standard_unet", "params": {"nope": 1}}}, "declares no parameter"),
         ({"in_channels": 8}, "must be 2"),
     ],
 )

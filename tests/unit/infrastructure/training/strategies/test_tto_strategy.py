@@ -11,6 +11,7 @@ scale-invariant. These tests pin that contract on the extracted
 from __future__ import annotations
 
 import math
+import types
 
 import pytest
 
@@ -119,6 +120,9 @@ def _make_tto_strategy(img_size: tuple[int, int] = (16, 16)) -> ConcreteTTOStrat
     device = torch.device("cpu")
     # Plain device attribute (strategy is NOT an nn.Module).
     strat.device = device
+    strat.config = types.SimpleNamespace(
+        model=types.SimpleNamespace(model_domain="image", input_type="image"), adapters=None
+    )
     strat.kinematic_op = KinematicForwardOperator(im_size=img_size).to(device)
     strat.fiducial = VirtualFiducial(
         im_size=img_size, grid_spacing=4, sigma=2.0, learnable=False
@@ -135,7 +139,20 @@ def _make_tto_strategy(img_size: tuple[int, int] = (16, 16)) -> ConcreteTTOStrat
     strat.env = type("_Env", (), {"generator": gen, "device": device})()
     strat._lambda_dc = 1.0
     strat._lambda_tv = 0.1
+    strat._tto_lr, strat._tto_steps = 1e-2, 3
+    strat._max_translation, strat._max_rotation = 5.0, 0.05
+    strat._scan_key_now = None
     return strat
+
+
+def _scan(subject: str, slice_index: int, n: int = 1):
+    """The production TrainingBatch a loader that exposes subject_id / slice_index delivers."""
+    from spectramr.data.batch_types import BatchAdapter
+
+    x = torch.zeros(n, 2, 16, 16)
+    return BatchAdapter.from_dict(
+        {"input": x, "target": x, "subject_id": [subject] * n, "slice_index": torch.full((n,), slice_index)}
+    )
 
 
 def _make_kspace_input(img_size: tuple[int, int] = (16, 16)) -> torch.Tensor:
@@ -154,7 +171,7 @@ def test_train_loss_dict_excludes_item_backed_motion_diagnostics() -> None:
     strat = _make_tto_strategy()
     inp = _make_kspace_input()
 
-    losses = strat._compute_losses_impl(inp, inp, epoch=0)
+    losses = strat._compute_losses_impl(inp, inp, epoch=0, batch=_scan('a', 0))
 
     assert "max_translation" not in losses, (
         "max_translation must not be emitted from the per-step train loss dict "
@@ -182,7 +199,7 @@ def test_g_total_loss_is_grad_connected_to_motion_trajectory() -> None:
     strat = _make_tto_strategy()
     inp = _make_kspace_input()
 
-    losses = strat._compute_losses_impl(inp, inp, epoch=0)
+    losses = strat._compute_losses_impl(inp, inp, epoch=0, batch=_scan('a', 0))
     g_total = losses["g_total_loss"]
     assert g_total.requires_grad, "g_total_loss must be grad-connected (trainable)."
 
@@ -205,7 +222,6 @@ def test_validation_step_still_reports_motion_diagnostics() -> None:
     """
     strat = _make_tto_strategy()
     # validation_step uses self._to_device; provide a passthrough.
-    strat._to_device = lambda x: x  # type: ignore[method-assign]
     inp = _make_kspace_input()
 
     metrics = strat.validation_step(inp, inp)
@@ -217,3 +233,81 @@ def test_validation_step_still_reports_motion_diagnostics() -> None:
     assert metrics["max_rotation_deg"] == pytest.approx(
         strat.motion_traj.max_rotation * 180 / math.pi, rel=1e-5
     )
+
+
+def test_trajectory_resets_when_the_scan_changes_and_survives_within_a_scan() -> None:
+    strat = _make_tto_strategy()
+    inp = _make_kspace_input()
+    strat._compute_losses_impl(inp, inp, epoch=0, batch=_scan("a", 0))
+    assert strat.motion_traj.theta.abs().sum() == 0  # the 0.05 offset is another scan's motion
+    with torch.no_grad():
+        strat.motion_traj.theta.add_(0.02)
+    strat._compute_losses_impl(inp, inp, epoch=1, batch=_scan("a", 0))
+    assert strat.motion_traj.theta.abs().sum() > 0  # same scan: kept
+    strat._compute_losses_impl(inp, inp, epoch=2, batch=_scan("a", 1))
+    assert strat.motion_traj.theta.abs().sum() == 0  # next slice: fresh
+
+
+def test_batch_without_scan_identity_or_with_several_scans_raises() -> None:
+    from spectramr.data.batch_types import BatchAdapter
+
+    strat = _make_tto_strategy()
+    inp = _make_kspace_input()
+    anonymous = BatchAdapter.from_dict({"input": inp, "target": inp})
+    with pytest.raises(ValueError, match="subject_id"):
+        strat._compute_losses_impl(inp, inp, epoch=0, batch=anonymous)
+    two = BatchAdapter.from_dict(
+        {"input": inp.repeat(2, 1, 1, 1), "target": inp.repeat(2, 1, 1, 1), "subject_id": ["a", "b"]}
+    )
+    with pytest.raises(ValueError, match="one scan per batch"):
+        strat._compute_losses_impl(inp.repeat(2, 1, 1, 1), inp, epoch=0, batch=two)
+
+
+def test_declared_bounds_clamp_the_trajectory() -> None:
+    strat = _make_tto_strategy()
+    strat._max_translation, strat._max_rotation = 0.01, 0.02
+    theta = strat._bounded_theta(1)
+    assert theta[:, :2].abs().max() <= 0.01 + 1e-7
+    assert theta[:, 2].abs().max() <= 0.02 + 1e-7
+
+
+def test_validation_fits_a_fresh_trajectory_and_leaves_the_trained_one_alone() -> None:
+    strat = _make_tto_strategy()
+    before = strat.motion_traj.theta.detach().clone()
+    strat.validation_step(_make_kspace_input(), _make_kspace_input())
+    assert torch.equal(strat.motion_traj.theta, before)
+
+
+def test_setup_refuses_a_missing_tto_block_and_the_arm_declares_the_schema_defaults() -> None:
+    from pathlib import Path
+
+    from spectramr.config.schemas.training.tto import TTOConfig
+    from spectramr.config.settings import TrainingSettings
+
+    strat = ConcreteTTOStrategy.__new__(ConcreteTTOStrategy)
+    strat.config = types.SimpleNamespace(training=types.SimpleNamespace(tto=None))
+    with pytest.raises(ValueError, match=r"training\.tto"):
+        strat._setup_strategy_specific_components()
+    arm = Path(__file__).resolve().parents[5] / "experiments/inprogress/vf/experiment_vf_tto_v2.yaml"
+    assert TrainingSettings.from_yaml(str(arm)).training.tto == TTOConfig()
+
+
+def test_dc_loss_vanishes_for_the_true_image_and_the_true_motion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The measurement is ortho k-space, so H_theta(x) must be upright and at that scale."""
+    from spectramr.infrastructure.physics.fft_ops import fft2c
+
+    strat = _make_tto_strategy()
+    image = torch.randn(1, 1, 16, 16, dtype=torch.complex64)
+    pred = torch.cat([image.real, image.imag], dim=1)
+    monkeypatch.setattr(strat.env, "generator", lambda x, corrupted_fiducial: pred)
+    with torch.no_grad():
+        strat.motion_traj.theta.zero_()
+        strat.motion_traj.theta[:, 0] = 2.0  # two columns to the right on every line
+    y = fft2c(torch.roll(image, 2, dims=-1))
+    losses = strat._tto_losses(torch.cat([y.real, y.imag], dim=1))
+    assert float(losses["loss_dc"]) < 1e-2
+    with torch.no_grad():
+        strat.motion_traj.theta.zero_()
+    assert float(strat._tto_losses(torch.cat([y.real, y.imag], dim=1))["loss_dc"]) > 0.5

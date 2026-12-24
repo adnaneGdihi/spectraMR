@@ -93,3 +93,17 @@ def test_complex_input_is_passed_through_unchanged() -> None:
     x = torch.complex(torch.randn(1, 1, 8, 8), torch.randn(1, 1, 8, 8))
     out = loss(x, torch.zeros(1, 1, 8, 8, dtype=torch.complex64))
     assert torch.isfinite(out.abs()).all()
+
+
+@pytest.mark.parametrize("size", [(8, 8), (9, 7), (10, 12)])
+def test_fourier_forward_keeps_the_marker_layout(size: tuple[int, int]) -> None:
+    """The spectrum has DC at index 0, the layout the stored marker template uses.
+
+    The forward goes through ``fft2c`` (rule 2) and shifts back, which must equal
+    the plain orthonormal FFT on even and odd sizes alike.
+    """
+    loss = PhaseStegoScoreLoss(sigma_M=1.0, basis="fourier")
+    x = torch.complex(torch.randn(2, 1, *size), torch.randn(2, 1, *size))
+    phase_unit = torch.polar(torch.ones_like(x.abs()), torch.angle(x))
+    expected = torch.fft.fftn(phase_unit, dim=(-2, -1), norm="ortho")
+    torch.testing.assert_close(loss._phase_stego_forward(x), expected, atol=1e-5, rtol=1e-5)

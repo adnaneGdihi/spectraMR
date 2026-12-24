@@ -245,9 +245,9 @@ class TestRegistryIntegrity:
         expected_models = [
             "vae_fourier_kan_vae",
             "vae_wavelet_kan_vae",
-            "sparse_vae",
+            "sparse_vae_generator",
             "vqvae_generator",
-            "vqgan",
+            "vqgan_generator",
             "configurable_vae",
             "patch_latent_discriminator",
         ]
@@ -361,7 +361,6 @@ class TestRegistrationFormat:
             "acquisition",
             "acquisition_learning",
             "active_acquisition",
-            "adaptation",
             "bloch_field",
             # Pre-existing red on dev, repaired here: these three are registered
             # on live models and all dispatch, but this list (a fourth
@@ -370,6 +369,10 @@ class TestRegistrationFormat:
             "field_cocycle",
             "stargan_v2",
             "brenier_synthesis",
+            # Each of these three is a key of the strategy factory's class-path table.
+            "cascaded_diffusion",
+            "crlb_mrf_pulse_design",
+            "hardware_warp_calibration",
             "cold_diffusion",
             "compression",
             "corruption_calibration",
@@ -403,7 +406,7 @@ class TestRegistrationFormat:
             "meta_learning",
             "monotone_field",
             "multi_param_mapping",
-            "operator_id",
+            "operator_id_bch",
             "paired_synthesis",
             # siren_sens_net retagged here 2026-07-19 from the removed
             # "sensitivity_estimation" orphan (it named no strategy).

@@ -7,29 +7,9 @@ Distinct diffusion-based architectures for MRI reconstruction.
 import torch
 import torch.nn as nn
 
+from spectramr.models.generators.diffusion_variants_blocks import _ResBlock
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
-
-
-class _ResBlock(nn.Module):
-    def __init__(self, ch: int):
-        super().__init__()
-        self.block = nn.Sequential(
-            nn.GroupNorm(8, ch),
-            nn.SiLU(),
-            nn.Conv2d(ch, ch, 3, padding=1),
-            nn.GroupNorm(8, ch),
-            nn.SiLU(),
-            nn.Conv2d(ch, ch, 3, padding=1),
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return x + self.block(x)
-
-
-# ---------------------------------------------------------------------------
-# 1. Diffusion U-Net — standard denoising U-Net with timestep conditioning
-# ---------------------------------------------------------------------------
 
 
 @register_model(name="diffusion_unet", training_mode="diffusion", spatial_dims=(2,))
@@ -37,7 +17,7 @@ class DiffusionUNet(nn.Module, IGenerator):
     """U-Net denoiser with sinusoidal timestep embedding for diffusion models."""
 
     def __init__(
-        self, in_channels: int = 2, out_channels: int = 2, base_features: int = 64, **kwargs
+        self, in_channels: int = 2, out_channels: int = 2, base_features: int = 64
     ):
         super().__init__()
         bf = base_features
@@ -82,7 +62,7 @@ class DiffusionRecon(nn.Module, IGenerator):
     """Diffusion model specialized for MRI reconstruction with data consistency."""
 
     def __init__(
-        self, in_channels: int = 2, out_channels: int = 2, base_features: int = 64, **kwargs
+        self, in_channels: int = 2, out_channels: int = 2, base_features: int = 64
     ):
         super().__init__()
         bf = base_features
@@ -119,7 +99,6 @@ class PhysicsDiffusion(nn.Module, IGenerator):
         out_channels: int = 2,
         base_features: int = 64,
         dc_weight: float = 0.5,
-        **kwargs,
     ):
         super().__init__()
         bf = base_features
@@ -151,7 +130,6 @@ class SPIRiTDiffusion(nn.Module, IGenerator):
         out_channels: int = 2,
         base_features: int = 64,
         n_steps: int = 3,
-        **kwargs,
     ):
         super().__init__()
         self.denoiser = nn.Sequential(
@@ -184,8 +162,7 @@ class CouplingFlowDiffusion(nn.Module, IGenerator):
         in_channels: int = 2,
         out_channels: int = 2,
         base_features: int = 64,
-        n_coupling: int = 4,
-        **kwargs,
+        num_coupling: int = 4,
     ):
         super().__init__()
         bf = base_features
@@ -196,7 +173,7 @@ class CouplingFlowDiffusion(nn.Module, IGenerator):
                     nn.GELU(),
                     nn.Conv2d(bf, in_channels * 2, 3, padding=1),
                 )
-                for _ in range(n_coupling)
+                for _ in range(num_coupling)
             ]
         )
         self.denoiser = nn.Sequential(
@@ -222,7 +199,7 @@ class ConsistencyRegularized(nn.Module, IGenerator):
     """Diffusion model trained with consistency regularization for fast sampling."""
 
     def __init__(
-        self, in_channels: int = 2, out_channels: int = 2, base_features: int = 64, **kwargs
+        self, in_channels: int = 2, out_channels: int = 2, base_features: int = 64
     ):
         super().__init__()
         bf = base_features
@@ -254,7 +231,7 @@ class ScoreSDEGenerator(nn.Module, IGenerator):
     """Score-based SDE model with continuous noise level conditioning."""
 
     def __init__(
-        self, in_channels: int = 2, out_channels: int = 2, base_features: int = 64, **kwargs
+        self, in_channels: int = 2, out_channels: int = 2, base_features: int = 64
     ):
         super().__init__()
         bf = base_features
@@ -287,17 +264,16 @@ class HybridGSDiffusion(nn.Module, IGenerator):
         in_channels: int = 2,
         out_channels: int = 2,
         base_features: int = 64,
-        n_gaussians: int = 16,
-        **kwargs,
+        num_gaussians: int = 16,
     ):
         super().__init__()
         bf = base_features
         self.denoiser = nn.Sequential(
             nn.Conv2d(in_channels, bf, 3, padding=1), _ResBlock(bf), nn.Conv2d(bf, out_channels, 1)
         )
-        self.gaussian_centers = nn.Parameter(torch.randn(n_gaussians, 2) * 0.1)
-        self.gaussian_scales = nn.Parameter(torch.ones(n_gaussians) * 0.05)
-        self.gaussian_weights = nn.Parameter(torch.randn(n_gaussians, out_channels) * 0.01)
+        self.gaussian_centers = nn.Parameter(torch.randn(num_gaussians, 2) * 0.1)
+        self.gaussian_scales = nn.Parameter(torch.ones(num_gaussians) * 0.05)
+        self.gaussian_weights = nn.Parameter(torch.randn(num_gaussians, out_channels) * 0.01)
 
     def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
         pred = self.denoiser(x)

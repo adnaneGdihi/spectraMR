@@ -79,3 +79,34 @@ def test_returns_expected_fields() -> None:
     out = codesign_sampling(_low_freq_dataset(), budget=4, n_steps=20)
     assert {"mask", "gain", "mse_history", "learned_mse", "random_mse"} <= set(out)
     assert int(out["mask"].sum()) == 4
+
+
+def test_hard_mask_is_spectramr_io_topk_with_ties_by_lower_index() -> None:
+    from spectramr.infrastructure.physics.acquisition_codesign import LearnableSamplingMask
+    from tests.utils.select_spy import observe_select
+
+    m = LearnableSamplingMask(n_lines=8, budget=3)
+    with torch.no_grad():
+        m.logits.copy_(torch.tensor([0.0, 2.0, 1.0, 2.0, 2.0, 0.0, 2.0, 1.0]))
+    with observe_select() as calls:
+        hard = m.hard_mask()
+    assert calls == ["select:topk"]
+    assert hard.tolist() == [0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0]
+    # Values agree with torch.topk whatever its tie order.
+    assert torch.equal(m.logits.detach()[hard.bool()], torch.topk(m.logits.detach(), 3).values)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_hard_mask_on_cuda_needs_no_host_sync() -> None:
+    from spectramr.infrastructure.physics.acquisition_codesign import LearnableSamplingMask
+
+    m = LearnableSamplingMask(n_lines=16, budget=5)
+    want = m.hard_mask()
+    m.cuda()
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        got = m.hard_mask()
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    assert torch.equal(got.cpu(), want)

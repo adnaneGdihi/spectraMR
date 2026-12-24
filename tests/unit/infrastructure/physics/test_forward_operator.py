@@ -223,6 +223,17 @@ def test_data_consistency_hard_replaces_kspace_at_mask() -> None:
     assert diff < 1e-4, f"hard DC failed at measured locations: max diff = {diff:.3e}"
 
 
+def test_data_consistency_hard_keeps_unacquired_bins_of_prediction() -> None:
+    """Hard DC with an exact prediction returns the truth: unacquired bins are kept, not zeroed."""
+    h, w = 8, 8
+    mask = torch.zeros(1, 1, h, w)
+    mask[..., ::2, :] = 1.0
+    fwd = MultiCoilForwardOperator(coil_sensitivities=_identity_coils(1, h, w), mask=mask)
+    x_true = torch.complex(torch.randn(1, 1, h, w), torch.randn(1, 1, h, w))
+    x_dc = MultiCoilDataConsistency(fwd, mode="hard").forward(x_true, fwd.forward(x_true))
+    assert torch.allclose(x_dc, x_true, atol=1e-5)
+
+
 def test_data_consistency_soft_returns_residual_when_requested() -> None:
     """``return_residual=True`` returns a ``(x_dc, residual)`` tuple."""
     coils = _identity_coils(1, 8, 8)

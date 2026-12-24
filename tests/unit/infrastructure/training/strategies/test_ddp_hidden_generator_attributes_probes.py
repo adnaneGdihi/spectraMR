@@ -66,24 +66,6 @@ class _TimeNet(_Linear):
         self.synthetic_forward_probe_skip = set()
 
 
-class _SimNet(_Linear):
-    def __init__(self) -> None:
-        super().__init__()
-        self.simulator = SimpleNamespace(progressive_degradations=_Degrads([1, 2]))
-
-
-class _Degrads(list):
-    copied = False
-
-    def copy(self):
-        type(self).copied = True
-        return list(self)
-
-
-class _StopProbeError(Exception):
-    """Ends a production method once the probe under test has been exercised."""
-
-
 def _check_debug_time_attr_seen_through_ddp(rank: int) -> None:
     """The identity-collapse diagnostic reads the time attribute and the probe skip set inner."""
     from spectramr.infrastructure.training.strategies.diffusion import DiffusionTrainingStrategy
@@ -112,30 +94,6 @@ def _check_debug_time_attr_seen_through_ddp(rank: int) -> None:
     assert not any("IDENTITY COLLAPSE" in w for w in rec.warnings), rec.warnings
 
 
-def _check_simulator_probe_seen_through_ddp(rank: int) -> None:
-    """The progressive-degradation branch runs when the wrapped generator exposes a simulator."""
-    from spectramr.infrastructure.training.strategies.diffusion import DiffusionTrainingStrategy
-
-    x = torch.rand(1, 1, 4, 4)
-    s = object.__new__(DiffusionTrainingStrategy)
-    s.num_timesteps = 10
-    s.config = SimpleNamespace(
-        undersampling=SimpleNamespace(base_acceleration=1.0, max_acceleration=8.0),
-        model=SimpleNamespace(model_type="image_cold_diffusion"),
-    )
-    s.env = SimpleNamespace(generator=_ddp(_SimNet()), losses={})
-    s._prepare_validation_data = lambda *a: (x, x, torch.ones(1))
-
-    def _stop(*args, **kwargs):
-        raise _StopProbeError
-
-    s._generate_validation_prediction = _stop
-    _Degrads.copied = False
-    with pytest.raises(_StopProbeError):
-        s.get_validation_images(batch={}, input_batch=x, target_batch=x)
-    assert _Degrads.copied, "progressive-degradation branch was skipped under DDP"
-
-
 def _check_x_diffusion_forward_kwargs_gated_by_inner(rank: int) -> None:
     from spectramr.infrastructure.training.strategies.diffusion import (
         XDiffusionTrainingStrategy,
@@ -147,7 +105,9 @@ def _check_x_diffusion_forward_kwargs_gated_by_inner(rank: int) -> None:
         model=SimpleNamespace(model_type="x_diffusion"),
         training=SimpleNamespace(diffusion=SimpleNamespace(timesteps=10)),
     )
-    s.env = SimpleNamespace(generator=_ddp(_ScoreFree()), losses={})
+    # The objective is the declared loss stack; an empty one raises (no MSE fallback).
+    s.env = SimpleNamespace(generator=_ddp(_ScoreFree()), losses={"l2": torch.nn.MSELoss()})
+    s._get_loss_weight = lambda *a, **k: 1.0
     s._declare_model_input = lambda *a, **k: None
     s._loss_dict_reuse = {}
     x = torch.rand(1, 1, 4, 4)
@@ -157,7 +117,6 @@ def _check_x_diffusion_forward_kwargs_gated_by_inner(rank: int) -> None:
 
 SCENARIOS = {
     "debug_probes": _check_debug_time_attr_seen_through_ddp,
-    "simulator": _check_simulator_probe_seen_through_ddp,
     "x_diffusion_gen_forward": _check_x_diffusion_forward_kwargs_gated_by_inner,
 }
 
@@ -181,10 +140,6 @@ def _spawn(scenario: str) -> None:
 
 def test_debug_probes_read_the_inner_module_under_ddp() -> None:
     _spawn("debug_probes")
-
-
-def test_simulator_probe_reads_the_inner_module_under_ddp() -> None:
-    _spawn("simulator")
 
 
 def test_x_diffusion_gen_forward_is_gated_by_inner_under_ddp() -> None:

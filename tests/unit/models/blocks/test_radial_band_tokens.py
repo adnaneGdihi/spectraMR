@@ -28,10 +28,10 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from spectramr.models.blocks.radial_band_tokens import (  # noqa: E402
+from spectramr.models.blocks.radial_band_tokens import RadialBandTokens  # noqa: E402
+from spectramr.models.blocks.radial_band_tokens_defaults import (  # noqa: E402
     COMPOUNDED_LOG_CEILING,
     DEFAULT_MAX_LOG_SCALE,
-    RadialBandTokens,
 )
 
 #: Complex widths of a three-level decoder, in run order, and the grid each runs

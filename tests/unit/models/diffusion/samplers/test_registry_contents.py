@@ -47,14 +47,16 @@ def test_pula_module_exposes_three_samplers() -> None:
     assert {"pula", "mcg", "dps_mri"} <= available
 
 
-def test_aliases_dispatch_to_canonical() -> None:
-    """Common upper-case aliases route to the canonical samplers."""
+def test_only_the_exact_name_is_registered() -> None:
+    """One name per sampler: upper-case and alias spellings are not registered."""
     import importlib
 
     importlib.import_module("spectramr.models.diffusion.ddim_sampler")
     importlib.import_module("spectramr.models.diffusion.pula_sampler")
     from spectramr.models.diffusion.samplers import SamplerRegistry
 
-    assert SamplerRegistry.is_registered("DDIM") is True
-    assert SamplerRegistry.is_registered("PULA") is True
-    assert SamplerRegistry.is_registered("DPS") is True
+    assert SamplerRegistry.is_registered("ddim") is True
+    assert SamplerRegistry.is_registered("pula") is True
+    assert SamplerRegistry.is_registered("dps_mri") is True
+    for retired in ("DDIM", "PULA", "DPS"):
+        assert SamplerRegistry.is_registered(retired) is False

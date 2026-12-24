@@ -45,20 +45,7 @@ class SinusoidalPositionEmbedding(nn.Module):
             t: Timestep tensor [B] in [0, 1].
 
         Returns:
-            Embedding [B, dim].
-
-        forward method for SinusoidalPositionEmbedding.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            t (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Embedding [B, dim]."""
         device = t.device
         half_dim = self.dim // 2
         emb = math.log(10000) / (half_dim - 1)
@@ -100,21 +87,7 @@ class TissueResBlock(nn.Module):
             t_emb: Timestep embedding [B, time_dim].
 
         Returns:
-            Output features [B, C, H, W].
-
-        forward method for TissueResBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t_emb (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Output features [B, C, H, W]."""
         h = self.norm1(x)
         h = self.act(h)
         h = self.conv1(h)
@@ -216,21 +189,7 @@ class TissueDenoisingUNet(nn.Module):
             t: Timestep [B] in [0, T].
 
         Returns:
-            Predicted noise [B, tissue_channels, H, W].
-
-        forward method for TissueDenoisingUNet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x_noisy (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Predicted noise [B, tissue_channels, H, W]."""
         t_norm = t.float() / self.num_timesteps
         t_emb = self.time_embed(t_norm)
 
@@ -308,7 +267,6 @@ class TissueDiffusionGenerator(nn.Module, IGenerator):
         beta_start: float = 1e-4,
         beta_end: float = 0.02,
         dc_step_size: float = 0.1,
-        **kwargs,
     ):
         """Initialize tissue diffusion generator.
 
@@ -464,22 +422,7 @@ class TissueDiffusionGenerator(nn.Module, IGenerator):
                 If None, uses x as input (fallback).
 
         Returns:
-            Tuple of (predicted_noise, target_noise).
-
-        forward method for TissueDiffusionGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            tissue_maps (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Tuple of (predicted_noise, target_noise)."""
         B = x.shape[0]
         device = x.device
 

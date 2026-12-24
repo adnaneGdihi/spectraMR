@@ -51,6 +51,7 @@ from typing import Any
 
 import torch
 
+from spectramr.data.io_strategies import read_tensor_native
 from spectramr.infrastructure.calibration.score_registry import (
     register_calibration_score,
 )
@@ -75,7 +76,7 @@ def _load_marker_basis_factors(
             f"with `python scripts/data/generate_marker_artefacts.py` "
             f"or pass an explicit path."
         )
-    basis = torch.load(path, map_location="cpu", weights_only=True)
+    basis = read_tensor_native(Path(path))
     if basis.ndim != 2:
         raise ValueError(f"Marker basis must be 2-D (N, k); got shape {tuple(basis.shape)}.")
     gram = basis.conj().T @ basis

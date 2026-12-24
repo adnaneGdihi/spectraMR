@@ -10,11 +10,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import h5py
 import numpy as np
 import torch
 
 from spectramr.infrastructure.physics.fft_ops import fft2c
+from tests.utils import h5_fixture as h5fx
 
 SIZE, SLICES, PIXEL_MM, SLICE_MM = 64, 12, 0.9375, 5.0
 _BLOBS = (  # centre and radii as fractions of the grid, then amplitude
@@ -74,7 +74,7 @@ def write(path: Path, image: np.ndarray, *, real_storage: bool = False, **attrs:
     data = kspace(image)
     if real_storage:
         data = np.stack([data.real, data.imag], axis=-1).astype(np.float32)
-    with h5py.File(path, "w") as f:
+    with h5fx.File(path, "w") as f:
         f["kspace"] = data
         f["ismrmrd_header"] = header()
         f.attrs.update(attrs)

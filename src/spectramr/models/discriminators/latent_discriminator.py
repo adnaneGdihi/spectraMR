@@ -29,8 +29,8 @@ class LatentDiscriminator(IDiscriminator, nn.Module):
         self,
         latent_dim: int = 128,
         hidden_dims: tuple = (512, 256, 128),
-        spectral_norm: bool = True,
-        dropout_rate: float = 0.0,
+        use_spectral_norm: bool = True,
+        dropout: float = 0.0,
         hidden_dim: int = None,
     ):
         """Initialize Latent Discriminator.
@@ -38,8 +38,8 @@ class LatentDiscriminator(IDiscriminator, nn.Module):
         Args:
             latent_dim: Dimension of latent space
             hidden_dims: Hidden dimensions for MLP layers
-            spectral_norm: Whether to use spectral normalization
-            dropout_rate: Dropout rate for regularization
+            use_spectral_norm: Whether to use spectral normalization
+            dropout: Dropout rate for regularization
             hidden_dim: Legacy argument for hidden dimension (ignored if hidden_dims provided)
 
         """
@@ -54,8 +54,8 @@ class LatentDiscriminator(IDiscriminator, nn.Module):
 
         self.latent_dim = latent_dim
         self.hidden_dims = hidden_dims
-        self.spectral_norm = spectral_norm
-        self.dropout_rate = dropout_rate
+        self.spectral_norm = use_spectral_norm
+        self.dropout_rate = dropout
 
         # Build MLP discriminator
         layers = []
@@ -66,7 +66,7 @@ class LatentDiscriminator(IDiscriminator, nn.Module):
                 [
                     self._create_linear_layer(current_dim, hidden_dim),
                     nn.LeakyReLU(0.2, inplace=True),
-                    nn.Dropout(dropout_rate) if dropout_rate > 0 else nn.Identity(),
+                    nn.Dropout(dropout) if dropout > 0 else nn.Identity(),
                 ],
             )
             current_dim = hidden_dim
@@ -95,20 +95,7 @@ class LatentDiscriminator(IDiscriminator, nn.Module):
             z: Latent vector [B, latent_dim]
 
         Returns:
-            Discrimination probability [B, 1]
-
-        forward method for LatentDiscriminator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            z (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Discrimination probability [B, 1]"""
         return self.model(z)
 
     def discriminate(self, z: torch.Tensor, **kwargs) -> torch.Tensor:

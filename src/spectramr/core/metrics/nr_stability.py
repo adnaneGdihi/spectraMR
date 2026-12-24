@@ -38,6 +38,7 @@ from torch import Tensor
 
 from spectramr.core.metrics.context import MetricContext, resolve_context
 from spectramr.core.metrics.registry import register_metric
+from spectramr.core.seeding import rng_scope
 
 # ----------------------------------------------------------------------------
 # Shared helpers
@@ -97,7 +98,6 @@ def _foreground_mask(prediction: Tensor, ctx: MetricContext) -> Tensor:
 
 @register_metric(
     "lrjs",
-    aliases=["jacobian_spectral_norm", "recon_jacobian_norm"],
     requires_reference=False,
     needs=("reconstructor", "y_kspace"),
 )
@@ -135,10 +135,7 @@ class LocalReconstructionJacobianSpectralNorm:
     def name(self) -> str:
         return "lrjs"
 
-    @property
-    def higher_is_better(self) -> bool:
-        # An ill-conditioned reconstructor (large ||J||) amplifies noise — bad.
-        return False
+    higher_is_better = False
 
     def _call_recon(self, recon: Callable[..., Tensor], y: Tensor, ctx: MetricContext) -> Tensor:
         if ctx.coil_maps is not None:
@@ -206,7 +203,6 @@ class LocalReconstructionJacobianSpectralNorm:
 
 @register_metric(
     "fmed",
-    aliases=["forward_model_equivariance_defect"],
     requires_reference=False,
     needs=("reconstructor",),
 )
@@ -252,9 +248,7 @@ class ForwardModelEquivarianceDefect:
     def name(self) -> str:
         return "fmed"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(
         self,
@@ -322,7 +316,6 @@ class ForwardModelEquivarianceDefect:
 
 @register_metric(
     "pedu",
-    aliases=["posterior_disagreement", "ensemble_disagreement_uncertainty"],
     requires_reference=False,
     needs=("reconstructor", "generator"),
 )
@@ -367,9 +360,7 @@ class PosteriorEnsembleDisagreementUncertainty:
     def name(self) -> str:
         return "pedu"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def _call_recon(self, recon: Callable[..., Tensor], y: Tensor, ctx: MetricContext) -> Tensor:
         if ctx.coil_maps is not None:
@@ -419,21 +410,13 @@ class PosteriorEnsembleDisagreementUncertainty:
                 was_training = bool(getattr(recon, "training", False))
                 recon.train()  # type: ignore[attr-defined]
                 try:
-                    # Fork the global RNG so the per-sample ``torch.manual_seed``
-                    # below cannot leak into the surrounding process RNG — one
-                    # metric's RNG consumption must not cascade into another
-                    # metric's result (the contract-test drift, WS-2 6.3).
-                    # ``devices=[]`` skips the CUDA-state fork; the per-sample
-                    # seed is drawn from the LOCAL ``gen`` (unaffected by the
-                    # fork), so the sampled values are byte-identical.
-                    with torch.random.fork_rng(devices=[]):
-                        for _ in range(n_samples):
-                            # Seed the *global* dropout RNG deterministically
-                            # from ctx.generator so MC-dropout is reproducible.
-                            seed = int(torch.randint(0, 2**31 - 1, (1,), generator=gen).item())
-                            torch.manual_seed(seed)
+                    # The per-sample seed is drawn from the LOCAL ``gen`` and scoped, so one
+                    # metric's RNG use cannot leak into another's (WS-2 6.3).
+                    for _ in range(n_samples):
+                        seed = int(torch.randint(0, 2**31 - 1, (1,), generator=gen).item())
+                        with rng_scope("cpu", seed):
                             out = self._call_recon(recon, y0, ctx)
-                            samples.append(_to_mag_image(out).detach())
+                        samples.append(_to_mag_image(out).detach())
                 finally:
                     recon.train(was_training)  # type: ignore[attr-defined]
             elif ctx.mask is not None and y0 is not None:

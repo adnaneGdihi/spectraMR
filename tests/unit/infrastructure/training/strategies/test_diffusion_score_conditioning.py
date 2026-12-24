@@ -18,6 +18,7 @@ from spectramr.infrastructure.training.strategies.diffusion import DiffusionTrai
 from spectramr.models.generators.score_based_diffusion_generator import (
     ScoreBasedDiffusionGenerator,
 )
+from tests.utils.tiny_children import build_with_module
 
 pytestmark = pytest.mark.unit
 
@@ -35,8 +36,8 @@ class _Eps(nn.Module):
 
 def _sample(conditioned: bool, cond: torch.Tensor) -> torch.Tensor:
     torch.manual_seed(1)
-    gen = ScoreBasedDiffusionGenerator(
-        denoising_model=_Eps(2 if conditioned else 1), timesteps=T, device="cpu"
+    gen = build_with_module(
+        ScoreBasedDiffusionGenerator, _Eps(2 if conditioned else 1), timesteps=T, device="cpu"
     ).eval()
     host = MagicMock()
     host.num_timesteps = T

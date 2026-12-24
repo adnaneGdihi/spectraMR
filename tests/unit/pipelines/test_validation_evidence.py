@@ -26,6 +26,7 @@ _COUNTS = {
     "val_batches_attempted": 4.0,
     "val_samples_skipped_max": 8.0,
     "val_monitor_samples_skipped": 8.0,
+    "val_monitor_samples_not_applicable": 3.0,
 }
 
 
@@ -37,10 +38,24 @@ _COUNTS = {
         {"val_psnr": math.nan, "val_ssim": math.inf, **_COUNTS},
         {VALIDATION_FAILURE_SENTINEL: 1.0},
         {VALIDATION_FAILURE_SENTINEL: 1.0, **_COUNTS},
+        {
+            VALIDATION_FAILURE_SENTINEL: 1.0,
+            "val_batches_failed": 0.0,
+            "val_solver_status_converged": 0.0,
+        },
         {"val_flag": True},
         {"note": "text"},
     ],
-    ids=["none", "empty", "all-non-finite", "sentinel", "sentinel+counts", "bool", "str"],
+    ids=[
+        "none",
+        "empty",
+        "all-non-finite",
+        "sentinel",
+        "sentinel+counts",
+        "sentinel+solver",
+        "bool",
+        "str",
+    ],
 )
 def test_measuring_nothing_is_not_evidence(metrics) -> None:
     assert is_validation_evidence(metrics) is False

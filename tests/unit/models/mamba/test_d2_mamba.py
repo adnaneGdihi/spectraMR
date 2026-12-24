@@ -118,3 +118,22 @@ def test_forward_deterministic_with_cache(block: D2MambaBlock) -> None:
         out1 = block(x, domain="dual")
         out2 = block(x, domain="dual")
     assert torch.equal(out1, out2)
+
+
+def _zorder_reference(height: int, width: int) -> torch.Tensor:
+    """The per-pixel Morton loop the vectorised construction replaced."""
+
+    def interleave(x: int, y: int) -> int:
+        z = 0
+        for i in range(16):
+            z |= ((x & (1 << i)) << i) | ((y & (1 << i)) << (i + 1))
+        return z
+
+    codes = [interleave(j, i) for i in range(height) for j in range(width)]
+    return torch.argsort(torch.tensor(codes))
+
+
+@pytest.mark.parametrize(("height", "width"), [(8, 8), (6, 10), (17, 5), (32, 32)])
+def test_zorder_indices_match_the_per_pixel_morton_loop(height: int, width: int) -> None:
+    got = D2MambaBlock._get_zorder_indices(height, width, torch.device("cpu"))
+    assert torch.equal(got, _zorder_reference(height, width))

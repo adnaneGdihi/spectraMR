@@ -201,6 +201,15 @@ class TestComplexLinear:
 # =============================================================================
 
 
+def test_complex_linear_weight_has_the_real_layer_variance() -> None:
+    """PLANTED: without the 1/sqrt(2) on each part the complex weight carries twice the variance."""
+    torch.manual_seed(0)
+    layer = ComplexLinear(512, 512)
+    reference = torch.nn.Linear(512, 512).weight.detach().var()
+    complex_variance = layer.weight_real.detach().var() + layer.weight_imag.detach().var()
+    assert float(complex_variance) == pytest.approx(float(reference), rel=0.05)
+
+
 class TestComplexBatchNorm2d:
     """Test suite for ComplexBatchNorm2d layer."""
 

@@ -14,11 +14,13 @@ from collections.abc import Callable
 import torch
 from torch import Tensor
 
+from spectramr.core.device_backend import backend_for
+from spectramr.core.rank_select import argsort
+from spectramr.core.seeding import generator_from_seed
 from spectramr.infrastructure.physics.degradations.blocks.acquisition_timing import line_times
 from spectramr.infrastructure.physics.degradations.geometry import (
     AcquisitionGeometry,
     AcquisitionMode,
-    resolve_geometry,
 )
 from spectramr.infrastructure.physics.per_sample_rng import per_sample_normal_pair
 
@@ -33,7 +35,6 @@ __all__ = [
     "positive",
     "receive_op",
     "subject_peak",
-    "two_d",
 ]
 
 #: k-space axes encoded in each mode: a 2-D k-space per slice, or one 3-D k-space.
@@ -62,25 +63,13 @@ def receive_op(core: Callable[..., Tensor]) -> Callable[..., Tensor]:
     return impl
 
 
-def two_d(impl: Callable[..., Tensor]) -> Callable[..., Tensor]:
-    """The bare 2-D kernel ``kernel(x, theta, seed=0, **kw)`` of a mode implementation."""
-
-    def kernel(x: Tensor, theta: float, seed: int = 0, **kw) -> Tensor:
-        return impl(x, theta, seed, resolve_geometry(x, None), **kw)
-
-    kernel.__name__ = f"{impl.__name__}_2d"
-    return kernel
-
-
 def control_generator(device: torch.device, seed: int) -> torch.Generator:
     """A second stream for the artefact's control draws (block start, step time, dropped coils).
 
     Kept apart from the noise stream so a sample's noise does not depend on how many control
     values the batch drew first.
     """
-    g = torch.Generator(device=device)
-    g.manual_seed(int(seed) + _CONTROL_OFFSET)
-    return g
+    return generator_from_seed(int(seed) + _CONTROL_OFFSET, device)
 
 
 def acquisition_ranks(
@@ -92,10 +81,16 @@ def acquisition_ranks(
     time as a fraction of the scan, in ``[0, 1)``. Timing comes from ``line_times`` in every mode.
     """
     times = line_times(geometry, d, h, tr_s=1.0)
-    order = torch.argsort(times.flatten(), stable=True)
+    order = argsort(times.flatten())
     rank = torch.empty_like(order)
     rank[order] = torch.arange(order.numel())
-    return rank.view(d, h).to(device), (times / (times.max() + 1.0)).to(device)
+    tau = times / (times.max() + 1.0)
+    if backend_for(device).is_accelerator:  # a pageable copy blocks the host
+        return (
+            rank.view(d, h).pin_memory().to(device, non_blocking=True),
+            tau.pin_memory().to(device, non_blocking=True),
+        )
+    return rank.view(d, h).to(device), tau.to(device)
 
 
 def complex_white(shape: tuple[int, ...], g: torch.Generator, k: Tensor) -> Tensor:

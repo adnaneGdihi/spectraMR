@@ -4,7 +4,7 @@ Plan: TODO/backlog_paradigm_expansion_roadmap.md §PR-14.
 
 Four real methods now ship:
 
-- ``lora``         — low-rank ``A·B`` update around frozen ``nn.Linear``.
+- ``lora``         — ``models.lora`` low-rank update around frozen ``nn.Linear`` / ``nn.Conv2d``.
 - ``adapter``      — Houlsby-style bottleneck MLP after each matched
   ``nn.Linear`` with a residual connection.
 - ``prefix_tuning``— learnable prefix tokens prepended to the inputs
@@ -20,53 +20,15 @@ list used by LoRA.
 from __future__ import annotations
 
 import logging
-import math
 from typing import Any
 
 import torch
 import torch.nn as nn
 
+from spectramr.infrastructure.training.trainable_selection import select_parameter_names
+from spectramr.models.lora import LoRAConv2d, LoRALinear, inject_lora_adapters
+
 logger = logging.getLogger(__name__)
-
-
-class LoRAAdapter(nn.Module):
-    """A · B low-rank update wrapped around a frozen ``nn.Linear``."""
-
-    def __init__(
-        self,
-        base: nn.Linear,
-        rank: int = 8,
-        alpha: float = 16.0,
-        dropout: float = 0.0,
-    ) -> None:
-        super().__init__()
-        if rank <= 0:
-            raise ValueError(f"LoRA rank must be > 0, got {rank}")
-        self.base = base
-        for p in self.base.parameters():
-            p.requires_grad = False
-        in_features = base.in_features
-        out_features = base.out_features
-
-        # Initialize A with Kaiming, B at zero — preserves base behaviour at start.
-        self.lora_A = nn.Parameter(torch.empty(rank, in_features))
-        self.lora_B = nn.Parameter(torch.zeros(out_features, rank))
-        nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
-
-        self.dropout = nn.Dropout(dropout) if dropout > 0.0 else nn.Identity()
-        self.scaling = alpha / float(rank)
-        self.rank = rank
-        self.alpha = alpha
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        base_out = self.base(x)
-        x_drop = self.dropout(x)
-        # (B, ..., in) @ A^T → (B, ..., r); then @ B^T → (B, ..., out)
-        lora_out = (x_drop @ self.lora_A.t()) @ self.lora_B.t()
-        return base_out + self.scaling * lora_out
-
-    def extra_repr(self) -> str:  # pragma: no cover
-        return f"rank={self.rank}, alpha={self.alpha}"
 
 
 class AdapterModule(nn.Module):
@@ -78,8 +40,6 @@ class AdapterModule(nn.Module):
     def __init__(self, base: nn.Linear, bottleneck: int = 16, dropout: float = 0.0) -> None:
         super().__init__()
         self.base = base
-        for p in self.base.parameters():
-            p.requires_grad = False
         d = base.out_features
         self.down = nn.Linear(d, bottleneck)
         self.up = nn.Linear(bottleneck, d)
@@ -106,8 +66,6 @@ class PrefixModule(nn.Module):
     def __init__(self, base: nn.Linear, n_prefix: int = 8) -> None:
         super().__init__()
         self.base = base
-        for p in self.base.parameters():
-            p.requires_grad = False
         self.n_prefix = n_prefix
         self.prefix = nn.Parameter(torch.zeros(n_prefix, base.in_features))
         nn.init.normal_(self.prefix, std=0.02)
@@ -152,7 +110,7 @@ def _injected_adapter_param_ids(model: nn.Module) -> set[int]:
     """
     ids: set[int] = set()
     for module in model.modules():
-        if isinstance(module, LoRAAdapter):
+        if isinstance(module, LoRALinear | LoRAConv2d) and module.r > 0:
             ids.update((id(module.lora_A), id(module.lora_B)))
         elif isinstance(module, AdapterModule):
             ids.update(id(p) for p in (*module.down.parameters(), *module.up.parameters()))
@@ -170,7 +128,7 @@ def inject_peft(model: nn.Module, peft_cfg: Any) -> nn.Module:
 
     Returns:
         The same ``model`` with LoRA layers in place of matching
-        ``nn.Linear`` submodules.
+        ``nn.Linear`` / ``nn.Conv2d`` submodules (``models/lora.py`` is the one LoRA owner).
     """
     if peft_cfg is None or not peft_cfg.enabled:
         return model
@@ -180,12 +138,12 @@ def inject_peft(model: nn.Module, peft_cfg: Any) -> nn.Module:
     n_replaced = 0
 
     if method == "lora":
-        n_replaced = _walk_replace(
+        n_replaced = inject_lora_adapters(
             model,
-            targets,
-            lambda base: LoRAAdapter(
-                base, rank=peft_cfg.rank, alpha=peft_cfg.alpha, dropout=peft_cfg.dropout
-            ),
+            target_modules=targets,
+            rank=peft_cfg.rank,
+            alpha=peft_cfg.alpha,
+            dropout=peft_cfg.dropout,
         )
     elif method == "adapter":
         bottleneck = getattr(peft_cfg, "rank", 16) or 16
@@ -215,22 +173,15 @@ def inject_peft(model: nn.Module, peft_cfg: Any) -> nn.Module:
             "Expected one of: lora, adapter, prefix_tuning, bitfit."
         )
 
-    # Trainability: freeze base params, then unfreeze the right slice.
+    # Trainability: the adapters, plus the biases the method asks for; the one owner writes it.
     adapter_ids = _injected_adapter_param_ids(model)
-    for n, p in model.named_parameters():
-        is_adapter_param = id(p) in adapter_ids
-        if is_adapter_param:
-            p.requires_grad = True
-            continue
-        if method == "bitfit" and ("bias" in n.split(".")[-1]):
-            p.requires_grad = True
-            continue
-        if peft_cfg.bias_mode == "all" and ("bias" in n.split(".")[-1]):
-            p.requires_grad = True
-        elif peft_cfg.bias_mode == "lora_only":
-            p.requires_grad = is_adapter_param
-        else:
-            p.requires_grad = False
+    train_biases = method == "bitfit" or peft_cfg.bias_mode == "all"
+    keep = [
+        n
+        for n, p in model.named_parameters()
+        if id(p) in adapter_ids or (train_biases and "bias" in n.split(".")[-1])
+    ]
+    select_parameter_names(model, keep)
 
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     total = sum(p.numel() for p in model.parameters())
@@ -245,4 +196,4 @@ def inject_peft(model: nn.Module, peft_cfg: Any) -> nn.Module:
     return model
 
 
-__all__ = ["AdapterModule", "LoRAAdapter", "PrefixModule", "inject_peft"]
+__all__ = ["AdapterModule", "PrefixModule", "inject_peft"]

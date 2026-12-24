@@ -35,7 +35,7 @@ def _write_base_config(tmp_path: Path) -> Path:
         # loader's fold never gets a chance to rescue a flat spelling here --
         # it fails with "key 'optimizer' missing at level 1".
         "optimization": {"optimizer": {"learning_rate": 1e-3}},
-        "data": {"batch_size": 4},
+        "data": {"loader": {"batch_size": 4}},
         "training": {"output_dir": "results/base"},
         "model": {"model_kwargs": {"features": 32}},
     }
@@ -58,7 +58,7 @@ def test_grid_mode_produces_n_times_m_arms(tmp_path: Path) -> None:
         AblationAxisSchema(
             config_path="optimization.optimizer.learning_rate", values=[1e-4, 1e-3]
         ),
-        AblationAxisSchema(config_path="data.batch_size", values=[2, 4, 8]),
+        AblationAxisSchema(config_path="data.loader.batch_size", values=[2, 4, 8]),
     ]
     out_dir = tmp_path / "out"
 
@@ -83,7 +83,7 @@ def test_generated_arm_has_swept_fields_overridden(tmp_path: Path) -> None:
     bss = [2, 8]
     axes = [
         AblationAxisSchema(config_path="optimization.optimizer.learning_rate", values=lrs),
-        AblationAxisSchema(config_path="data.batch_size", values=bss),
+        AblationAxisSchema(config_path="data.loader.batch_size", values=bss),
     ]
     out_dir = tmp_path / "out"
 
@@ -95,7 +95,7 @@ def test_generated_arm_has_swept_fields_overridden(tmp_path: Path) -> None:
 
     arms = _load_generated(paths)
     # All overridden combos appear exactly once.
-    seen = {(a["optimization"]["optimizer"]["learning_rate"], a["data"]["batch_size"]) for a in arms}
+    seen = {(a["optimization"]["optimizer"]["learning_rate"], a["data"]["loader"]["batch_size"]) for a in arms}
     expected = {(lr, bs) for lr in lrs for bs in bss}
     assert seen == expected
     # Untouched fields preserved.
@@ -205,14 +205,14 @@ def test_single_value_axis_rejected_at_schema_level() -> None:
     via the public schema — defending the actionable-error contract.
     """
     with pytest.raises(pydantic.ValidationError):
-        AblationAxisSchema(config_path="data.batch_size", values=[4])
+        AblationAxisSchema(config_path="data.loader.batch_size", values=[4])
 
 
 def test_two_value_axis_combined_with_three_value_axis(tmp_path: Path) -> None:
     """Smallest legal cardinality (2) combines correctly with a larger axis."""
     base = _write_base_config(tmp_path)
     axes = [
-        AblationAxisSchema(config_path="data.batch_size", values=[2, 4]),
+        AblationAxisSchema(config_path="data.loader.batch_size", values=[2, 4]),
         AblationAxisSchema(
             config_path="optimization.optimizer.learning_rate", values=[1e-5, 1e-4, 1e-3]
         ),
@@ -237,6 +237,19 @@ def test_missing_base_config_raises_file_not_found(tmp_path: Path) -> None:
             axes=axes,
             output_dir=str(tmp_path / "out"),
         )
+
+
+def test_legacy_axis_path_lands_on_canonical_key(tmp_path: Path) -> None:
+    """A retired axis spelling is applied to the canonical key; the legacy leaf never survives."""
+    base = tmp_path / "base.yaml"
+    base.write_text(yaml.safe_dump({"data": {"batch_size": 4}, "training": {"output_dir": "x"}}))
+    axes = [AblationAxisSchema(config_path="data.batch_size", values=[2, 8])]
+    paths = AblationConfigGenerator.generate(
+        base_config_path=str(base), axes=axes, output_dir=str(tmp_path / "out")
+    )
+    arms = _load_generated(paths)
+    assert sorted(a["data"]["loader"]["batch_size"] for a in arms) == [2, 8]
+    assert all("batch_size" not in a["data"] for a in arms)
 
 
 def test_invalid_axis_path_raises_key_error(tmp_path: Path) -> None:
@@ -284,7 +297,7 @@ def test_random_mode_caps_samples_at_grid_size(tmp_path: Path) -> None:
         AblationAxisSchema(
             config_path="optimization.optimizer.learning_rate", values=[1e-5, 1e-4]
         ),
-        AblationAxisSchema(config_path="data.batch_size", values=[2, 4]),
+        AblationAxisSchema(config_path="data.loader.batch_size", values=[2, 4]),
     ]
     # Grid size is 4; ask for 100.
     paths = AblationConfigGenerator.generate(
@@ -305,7 +318,7 @@ def test_random_mode_is_seeded(tmp_path: Path) -> None:
         AblationAxisSchema(
             config_path="optimization.optimizer.learning_rate", values=[1e-5, 1e-4, 1e-3]
         ),
-        AblationAxisSchema(config_path="data.batch_size", values=[2, 4, 8]),
+        AblationAxisSchema(config_path="data.loader.batch_size", values=[2, 4, 8]),
     ]
     out_a = tmp_path / "outA"
     out_b = tmp_path / "outB"
@@ -327,8 +340,8 @@ def test_random_mode_is_seeded(tmp_path: Path) -> None:
     )
     arms_a = _load_generated(paths_a)
     arms_b = _load_generated(paths_b)
-    keys_a = [(c["optimization"]["optimizer"]["learning_rate"], c["data"]["batch_size"]) for c in arms_a]
-    keys_b = [(c["optimization"]["optimizer"]["learning_rate"], c["data"]["batch_size"]) for c in arms_b]
+    keys_a = [(c["optimization"]["optimizer"]["learning_rate"], c["data"]["loader"]["batch_size"]) for c in arms_a]
+    keys_b = [(c["optimization"]["optimizer"]["learning_rate"], c["data"]["loader"]["batch_size"]) for c in arms_b]
     assert keys_a == keys_b
 
 
@@ -342,7 +355,7 @@ def test_grid_mode_arm_ordering_is_deterministic(tmp_path: Path) -> None:
         AblationAxisSchema(
             config_path="optimization.optimizer.learning_rate", values=[1e-4, 1e-3]
         ),
-        AblationAxisSchema(config_path="data.batch_size", values=[2, 4, 8]),
+        AblationAxisSchema(config_path="data.loader.batch_size", values=[2, 4, 8]),
     ]
     out_a = tmp_path / "outA"
     out_b = tmp_path / "outB"
@@ -377,7 +390,7 @@ def test_summarise_sweep_lists_axes_and_total() -> None:
             label="lr",
         ),
         AblationAxisSchema(
-            config_path="data.batch_size", values=[2, 4, 8], label="bs"
+            config_path="data.loader.batch_size", values=[2, 4, 8], label="bs"
         ),
     ]
     summary = AblationConfigGenerator.summarise_sweep(axes)
@@ -385,3 +398,89 @@ def test_summarise_sweep_lists_axes_and_total() -> None:
     assert "bs" in summary
     assert "6" in summary  # 2 * 3
     assert "Ablation Sweep Summary" in summary
+
+
+# ── List-index and name-match path segments ─────────────────────────
+
+
+def _write_list_base(tmp_path: Path) -> Path:
+    """Base with a named list of loss entries, as in ``losses.image_losses``."""
+    base_cfg = {
+        "losses": {
+            "image_losses": [
+                {"name": "l1", "weight": 10.0},
+                {"name": "cubical_ph_w2", "weight": 1.0},
+                {"name": "beltrami_diagnostic", "weight": 0.05},
+            ]
+        },
+    }
+    base = tmp_path / "base.yaml"
+    base.write_text(yaml.safe_dump(base_cfg, sort_keys=False))
+    return base
+
+
+def test_index_segment_sweeps_one_list_entry(tmp_path: Path) -> None:
+    """``losses.image_losses[1].weight`` edits entry 1 and leaves the others alone."""
+    base = _write_list_base(tmp_path)
+    axes = [AblationAxisSchema(config_path="losses.image_losses[1].weight", values=[0.0, 0.5])]
+    paths = AblationConfigGenerator.generate(
+        base_config_path=str(base), axes=axes, output_dir=str(tmp_path / "out")
+    )
+    arms = _load_generated(paths)
+    assert sorted(a["losses"]["image_losses"][1]["weight"] for a in arms) == [0.0, 0.5]
+    for arm in arms:
+        assert arm["losses"]["image_losses"][0] == {"name": "l1", "weight": 10.0}
+        assert arm["losses"]["image_losses"][2] == {"name": "beltrami_diagnostic", "weight": 0.05}
+
+
+def test_name_segment_sweeps_the_named_entry(tmp_path: Path) -> None:
+    """``losses.image_losses[name=beltrami_diagnostic].weight`` resolves by name."""
+    base = _write_list_base(tmp_path)
+    axes = [
+        AblationAxisSchema(
+            config_path="losses.image_losses[name=beltrami_diagnostic].weight",
+            values=[0.0, 0.1],
+        )
+    ]
+    paths = AblationConfigGenerator.generate(
+        base_config_path=str(base), axes=axes, output_dir=str(tmp_path / "out")
+    )
+    arms = _load_generated(paths)
+    assert sorted(a["losses"]["image_losses"][2]["weight"] for a in arms) == [0.0, 0.1]
+    for arm in arms:
+        assert arm["losses"]["image_losses"][1]["weight"] == 1.0
+
+
+@pytest.mark.parametrize(
+    ("config_path", "exc", "fragment"),
+    [
+        ("losses.image_losses[3].weight", IndexError, "out of range"),
+        ("losses.image_losses[-1].weight", ValueError, "index"),
+        ("losses.image_losses[name=nope].weight", KeyError, "matches 0"),
+        ("losses.image_losses[name=].weight", ValueError, "name"),
+        ("losses.image_losses[one].weight", ValueError, "index"),
+        ("losses.image_losses[1][0].weight", TypeError, "list"),
+        ("losses[0].weight", TypeError, "list"),
+    ],
+)
+def test_bad_list_segment_raises(
+    tmp_path: Path, config_path: str, exc: type[Exception], fragment: str
+) -> None:
+    base = _write_list_base(tmp_path)
+    axes = [AblationAxisSchema(config_path=config_path, values=[0.0, 0.5])]
+    with pytest.raises(exc, match=fragment):
+        AblationConfigGenerator.generate(
+            base_config_path=str(base), axes=axes, output_dir=str(tmp_path / "out")
+        )
+
+
+def test_duplicate_name_segment_raises(tmp_path: Path) -> None:
+    """A name that matches two entries is ambiguous and must not pick one silently."""
+    base_cfg = {"losses": {"image_losses": [{"name": "l1"}, {"name": "l1"}]}}
+    base = tmp_path / "base.yaml"
+    base.write_text(yaml.safe_dump(base_cfg))
+    axes = [AblationAxisSchema(config_path="losses.image_losses[name=l1].weight", values=[0, 1])]
+    with pytest.raises(KeyError, match="matches 2"):
+        AblationConfigGenerator.generate(
+            base_config_path=str(base), axes=axes, output_dir=str(tmp_path / "out")
+        )

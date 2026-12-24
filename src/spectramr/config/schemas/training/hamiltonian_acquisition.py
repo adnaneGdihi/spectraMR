@@ -5,17 +5,8 @@ Defines the ``training.hamiltonian_acquisition`` sub-block read by
 potential :math:`V_\\theta`, the symplectic integrator, the hardware bounds, and
 the two auxiliary-loss weights.
 
-Mounting note (intentional, not a silent fallback):
-``BaseTrainingConfigSchema`` is ``extra="ignore"`` and
-``TrainingStrategyConfigSchema`` is ``extra="allow"``, so a YAML carrying
-``training.hamiltonian_acquisition`` validates without the central
-``schemas/training/__init__.py`` dispatch table being edited. The strategy
-coerces the raw mapping into :class:`HamiltonianAcquisitionConfig` at setup time
-(mirroring how ``TTOTrainingStrategy`` coerces ``training.tto``), giving typed
-attribute access downstream. To make the block a *typed* field on the base
-schema, add ``hamiltonian_acquisition`` to ``TrainingStrategyConfigSchema`` and
-register the mode in ``_MODE_DISPATCH`` — both are shared files and out of scope
-for this component.
+The strategy coerces the raw ``training.hamiltonian_acquisition`` mapping into
+:class:`HamiltonianAcquisitionConfig` at setup time, giving typed attribute access downstream.
 """
 
 from __future__ import annotations
@@ -90,6 +81,12 @@ class HamiltonianAcquisitionConfig(BaseModel):
         default=0.1,
         ge=0.0,
         description="Weight on the gradient/slew hardware-compliance penalty.",
+    )
+    energy_epsilon: float = Field(
+        default=1e-6,
+        gt=0.0,
+        description="Guard added to |H0| in the relative-drift denominator of the "
+        "energy-conservation loss; matters only when |H0| is near this value.",
     )
     num_trajectories_per_batch: int = Field(
         default=1,

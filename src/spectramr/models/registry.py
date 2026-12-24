@@ -17,9 +17,6 @@ from spectramr.config.schemas.enums import Regime, Task
 from spectramr.models.capabilities import Domain, ModelCapabilities
 
 MODEL_REGISTRY: dict[str, dict[str, Any]] = {}
-# Names registered with strict_kwargs=True. Kept beside the registry, not inside
-# its entries, which carry only the four documented keys.
-_STRICT_KWARG_MODELS: set[str] = set()
 
 
 def register_model(
@@ -54,7 +51,6 @@ def register_model(
     override: bool = False,
     workflows: "frozenset[Regime] | None" = None,
     tasks: "frozenset[Task] | None" = None,
-    strict_kwargs: bool = False,
 ):
     """Decorator to register a model class.
 
@@ -134,10 +130,6 @@ def register_model(
             silently clobber a decorator's full ``ModelCapabilities`` (the
             bloch_mamba_v2 scar) — which would disable the audit's
             compatibility checks for that model without any diagnostic.
-        strict_kwargs: True when the constructor has no ``**kwargs``. A
-            ``model_kwargs`` key the constructor does not accept then RAISES
-            at build time instead of being dropped (the swallow that made
-            ``base_channels``/``depth`` inert in the hilbert_mamba baseline).
     """
 
     capabilities = ModelCapabilities(
@@ -256,83 +248,12 @@ def register_model(
             "role": role,
             "capabilities": capabilities,
         }
-        if strict_kwargs:
-            _STRICT_KWARG_MODELS.add(name)
-        else:
-            _STRICT_KWARG_MODELS.discard(name)
         return cls
 
     return decorator
 
 
-# ---------------------------------------------------------------------------
-# Rejected aspirational model names (Phase 4 of
-# TODO/deleted_model_types_reimplementation_plan.md).
-#
-# These 24 names appeared in the d8ccb8452 deletion ledger with NO implementing
-# class anywhere. Unlike the Phase-3 set (glow, blurring_diffusion, ... — now
-# implemented) and the Phase-1 aliases (e.g. reversible_network → invertible_
-# network), these are rejected: each is either an under-specified umbrella name
-# with no anchor paper, a misfiled non-model (operator / procedure), or a
-# speculative variant already subsumed by an implemented family. Re-adding any
-# of them to VALID_MODEL_TYPES re-creates the "audit-surface lie" the deletion
-# fixed. The namespace-axis audit check consults this set to emit the rejection
-# rationale as the fix hint instead of a generic "NOT FOUND in registry".
-# ---------------------------------------------------------------------------
-REJECTED_NAMES: dict[str, str] = {
-    # Under-specified umbrella names — no anchor paper, so the name is
-    # marketing not specification. File a real impl under the chosen paper's
-    # specific name instead.
-    "advanced_vae_latent": "under-specified umbrella name; no anchor paper",
-    "attention_dense": "under-specified umbrella name; no anchor paper",
-    "autoregressive_decoder": "under-specified umbrella name; no anchor paper",
-    "contrastive_network": "under-specified umbrella name; no anchor paper",
-    "dense_prediction_unet": "under-specified umbrella name; no anchor paper",
-    "dynamic_unet": "under-specified umbrella name; no anchor paper",
-    "hyperspherical_network": "under-specified; use hyperspherical_vae instead",
-    "mesh_mri": "under-specified umbrella name; no anchor paper",
-    "uncertain_pyramid": "under-specified umbrella name; no anchor paper",
-    "universal_adapter": "under-specified umbrella name; no anchor paper",
-    "student_unet": "under-specified distillation stub; no anchor paper",
-    # Misfiled non-models — an operator or a procedure, not an architecture.
-    "max_pool": "a pooling operator, not a model architecture",
-    "pareto_optimization": "a multi-objective procedure, not a model",
-    # Subsumed by existing primitives / losses.
-    "epistemic_aleatoric": "covered by evidential + uncertainty losses on heads",
-    # Speculative GAN/VAE variants — no anchor paper; implemented families
-    # (glow, progressive_gan, hierarchical_vq_vae, hyperspherical_vae, moe_vae,
-    # beta_vae_gan) cover the scientifically-grounded cases.
-    "score_based_gan": "speculative variant; no anchor paper",
-    "sn_gan": "spectral-norm is a layer flag, not a distinct model",
-    "unet_gan": "speculative variant; use a discriminator + UNet generator",
-    "topographic_vae": "speculative variant; no anchor paper",
-    "recursive_cascade": "speculative variant; no anchor paper",
-    "recursive_residual": "speculative variant; no anchor paper",
-    "wasserstein_vae": "speculative variant; no anchor paper",
-    # TRELLIS speculative variants — the implemented trellis_*_vae set covers
-    # the structured-latent family; these have no formulation.
-    "trellis_diffusion": "speculative TRELLIS variant; no formulation",
-    "trellis_image_large": "speculative TRELLIS variant; no formulation",
-    "trellis_volume": "speculative TRELLIS variant; no formulation",
-}
-
-
-def is_strict_kwargs(name: str) -> bool:
-    """Return True if the registered model raises on unread ``model_kwargs``.
-
-    Unregistered names return False; the factory reports those itself.
-    """
-    return name in _STRICT_KWARG_MODELS
-
-
 def get_model_class(name: str) -> type[Any]:
-    """get_model_class.
-
-    Args:
-        name (str): Description.
-    Returns:
-        type[Any]: Description.
-    """
     if name not in MODEL_REGISTRY:
         raise ValueError(
             f"Model '{name}' not found in registry. Available: {list(MODEL_REGISTRY.keys())}"
@@ -341,75 +262,9 @@ def get_model_class(name: str) -> type[Any]:
 
 
 def get_model_mode(name: str) -> str:
-    """get_model_mode.
-
-    Args:
-        name (str): Description.
-    Returns:
-        str: Description.
-    """
     if name not in MODEL_REGISTRY:
         raise ValueError(f"Model '{name}' not found in registry.")
     return MODEL_REGISTRY[name]["mode"]
-
-
-def _boolean_capability_fields() -> frozenset[str]:
-    """The ``ModelCapabilities`` fields that are boolean flags.
-
-    Keyed on the annotation rather than on ``__dataclass_fields__`` wholesale,
-    because a truthiness read of a non-boolean field answers a question nobody
-    asked: ``spatial_dims=(2, 3)`` would make
-    ``model_supports(name, "spatial_dims")`` return True, which is neither
-    wrong-and-loud nor right.
-    """
-    return frozenset(
-        fname
-        for fname, f in ModelCapabilities.__dataclass_fields__.items()
-        if "bool" in str(f.type)
-    )
-
-
-def model_supports(name: str, capability: str) -> bool:
-    """Return True if the registered model declares the given boolean capability.
-
-    Reads the nested :class:`ModelCapabilities` -- the single owner of every
-    capability flag since #1916.
-
-    Raises on an unknown *capability*, and this replaces a documented silent
-    fallback. The old implementation was ``entry.get(capability, False)``
-    against a dict whose only keys were ``class``/``mode``/``capabilities``
-    plus two ad-hoc flags, so every nested flag name answered False without
-    erroring -- ``model_supports(m, "accepts_complex")`` was False for all 586
-    models while 18 genuinely declared it. A typo'd flag name was
-    indistinguishable from a model that does not have the capability, and both
-    read as a confident "no" (non-negotiable 3).
-
-    Returns False for an unknown *model*, which is deliberate and is not the
-    same fallback. A model name arriving here has already passed the registry
-    lookup that raises on an unknown name; the audit layer owns the loud
-    failure for a bad ``model_type``, and answering False keeps this helper
-    usable for "is this optional component present and capable?" probes.
-
-    Args:
-        name: Registered model name.
-        capability: A boolean field of :class:`ModelCapabilities`.
-
-    Raises:
-        ValueError: If ``capability`` is not a boolean capability field.
-    """
-    valid = _boolean_capability_fields()
-    if capability not in valid:
-        raise ValueError(
-            f"Unknown model capability {capability!r}. "
-            f"Valid boolean capabilities: {sorted(valid)}. "
-            f"Capability flags live on ModelCapabilities "
-            f"(spectramr/models/capabilities.py); declare new ones there and "
-            f"pass them through register_model()."
-        )
-    caps = get_model_capabilities(name)
-    if caps is None:
-        return False
-    return getattr(caps, capability) is True
 
 
 def get_model_capabilities(name: str) -> ModelCapabilities | None:
@@ -435,21 +290,6 @@ def get_model_capabilities(name: str) -> ModelCapabilities | None:
 def list_models() -> dict[str, dict[str, Any]]:
     """Return dictionary of all registered models."""
     return MODEL_REGISTRY.copy()
-
-
-def list_models_with_capability(capability: str) -> list[str]:
-    """Return all registered model names that declare ``capability=True``.
-
-    Reads the nested :class:`ModelCapabilities` through
-    :func:`model_supports`, so this list and that predicate cannot disagree.
-    Before #1916 they agreed only by accident: both read the ad-hoc top-level
-    keys, so both were blind to the same nested flags, and this function fed
-    the audit's "compatible models" fix hint -- which rendered
-    ``<no models declare this capability>`` for a capability 18 models declare.
-
-    Raises ValueError on an unknown capability, via :func:`model_supports`.
-    """
-    return [n for n in MODEL_REGISTRY if model_supports(n, capability)]
 
 
 # Note: Model discovery is handled in src/models/init_registry.py to avoid circular imports.

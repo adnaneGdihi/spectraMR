@@ -98,18 +98,14 @@ def test_sharpness_falls_under_noise_too_on_structured_data():
     side. On uniform-random 'anatomy' this does NOT hold, which is exactly why that
     substrate is banned above.
     """
-    from spectramr.infrastructure.physics.degradation_chain import (
-        ChainLink,
-        DegradationChain,
-    )
+    from spectramr_io.degradation_chain import ChainLink, DegradationChain
+
+    from spectramr.infrastructure.physics.chain_fitter import apply_chain
 
     clean = _phantom()
-    noisy = (
-        DegradationChain(links=(ChainLink(axis="complex_gaussian", theta=0.9),))
-        .apply(clean.unsqueeze(1), seed=1)
-        .squeeze(1)
-        .abs()
-    )
+    noisy = apply_chain(
+        DegradationChain([ChainLink("complex_gaussian", 0.9)]), clean.unsqueeze(1), seed=1
+    ).squeeze(1)
     d_clean = measure(clean, HEADER, attributes=["tenengrad_variance"])
     d_noisy = measure(noisy, HEADER, attributes=["tenengrad_variance"])
     assert d_noisy.attributes["tenengrad_variance"] < d_clean.attributes["tenengrad_variance"]
@@ -296,3 +292,26 @@ def test_robust_scale_ignores_a_single_hot_voxel():
     x = torch.ones(1, 100, 100)
     x[0, 0, 0] = 1e6
     assert robust_scale(x, 99.0) == pytest.approx(1.0)
+
+
+def test_robust_scale_is_spectramr_io_kthvalue_and_matches_torch() -> None:
+    from spectramr.infrastructure.physics.quality_descriptors import robust_scale
+    from tests.utils.select_spy import observe_kth_value
+
+    vol = torch.tensor([4.0, -4.0, 1.0, 2.0, 2.0, 3.0, 0.5, 9.0])
+    with observe_kth_value() as ranks:
+        got = robust_scale(vol, 75.0)
+    assert ranks == [6]
+    assert got == float(torch.kthvalue(vol.abs(), 6).values)
+
+
+def test_resample_to_spacing_runs_the_area_op_and_matches_torch(monkeypatch):
+    import torch.nn.functional as F
+
+    from tests.unit.infrastructure.physics._sio_spy import spy_ops
+
+    seen = spy_ops(monkeypatch)
+    vol = torch.rand(6, 16, 16)
+    out = resample_to_spacing(vol, (5.0, 1.0, 1.0), (5.0, 4.0, 4.0), return_to_source_grid=False)
+    assert ("resample:area", "cpu") in seen
+    torch.testing.assert_close(out, F.interpolate(vol[None, None], size=(6, 4, 4), mode="area")[0, 0])

@@ -22,6 +22,7 @@ from spectramr.infrastructure.physics.degradations.registry_queries import (
     requirement_free_degradations,
     slice_capable_degradations,
 )
+from spectramr.infrastructure.physics.degrade_seam import UnsupportedDegradationError
 
 M = AcquisitionMode
 AXES = (
@@ -206,9 +207,10 @@ def test_gain_drift_residual_is_modulation_not_a_global_rescale() -> None:
 
 
 @pytest.mark.parametrize("name", AXES)
-def test_double_precision_input_is_accepted(name) -> None:
+def test_double_precision_volume_is_accepted_and_a_double_slice_is_refused(name) -> None:
     x = _x(M.VOLUME_3D).to(torch.complex128)
     out = apply_degradation(name, x, 0.6, seed=2, geometry=GEOMS[M.VOLUME_3D])
     assert out.shape == x.shape and bool(torch.isfinite(out).all())
     real = torch.randn(1, 4, 16, 16, dtype=torch.float64)
-    assert bool(torch.isfinite(apply_degradation(name, real, 0.6, seed=2)).all())
+    with pytest.raises(UnsupportedDegradationError, match=name):  # the slice kernel is native
+        apply_degradation(name, real, 0.6, seed=2)

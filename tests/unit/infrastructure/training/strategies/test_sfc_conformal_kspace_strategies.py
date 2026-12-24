@@ -18,11 +18,13 @@ from typing import Any
 import pytest
 import torch
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.sfc_conformal_kspace_strategies import (
     AdaptiveSFCHSSCStrategy,
     ConformalDiffusionReconStrategy,
 )
 from spectramr.models.blocks.space_filling_curves import BeltramiSFCBlock
+from tests.utils.weight_table_stub import weight_table
 
 
 class _StubEnv:
@@ -46,7 +48,9 @@ def _bare_strategy(cls: type) -> Any:
     ``nn.Module``), so we can allocate an instance and attach only the
     attributes ``_compute_losses_impl`` reads.
     """
-    return object.__new__(cls)
+    strat = object.__new__(cls)
+    strat.loop_state = LoopState()
+    return strat
 
 
 class _StrictGenerator(torch.nn.Module):
@@ -87,6 +91,9 @@ def _make_sfc_strategy(generator: torch.nn.Module) -> AdaptiveSFCHSSCStrategy:
     strategy.sfc = BeltramiSFCBlock(grid_size=16, in_channels=1)
     strategy.lambda_mu = 0.01
     strategy.lambda_traj = 0.01
+    strategy.lambda_l1 = 1.0
+    strategy._declared_weights = {"l1": 1.0}
+    strategy._loss_weight_table = weight_table(strategy._declared_weights)
     strategy.device = None
     # What BaseTrainingStrategy.__init__ provides for owned modules (#2629).
     strategy.config = SimpleNamespace(parallel=None)
@@ -165,6 +172,9 @@ class TestAdaptiveSFCScanOrderKnob:
         gen = _SFCAwareGenerator()
         strategy = _bare_strategy(AdaptiveSFCHSSCStrategy)
         strategy.sfc = None
+        strategy.lambda_l1 = 1.0
+        strategy._declared_weights = {"l1": 1.0}
+        strategy._loss_weight_table = weight_table(strategy._declared_weights)
         strategy.env = _StubEnv(gen)
         out = strategy._compute_losses_impl(
             torch.randn(2, 1, 16, 16), torch.randn(2, 1, 16, 16), epoch=0
@@ -213,6 +223,9 @@ class TestConformalDiffusionReconStrategy:
         strategy.sigma_min = 1e-2
         strategy.sigma_max = 1.0
         strategy.dc = ConformalDataConsistency(alpha=1.0)
+        strategy._mse_weight = 1.0
+        strategy._declared_weights = {"l2": 1.0}
+        strategy._loss_weight_table = weight_table(strategy._declared_weights)
         strategy.env = _StubEnv(torch.nn.Conv2d(1, 1, kernel_size=1))
         return strategy
 
@@ -255,3 +268,23 @@ class TestConformalDiffusionReconStrategy:
         assert "g_total_loss" in out
         assert out["g_total_loss"].requires_grad
         assert "conformal_diffusion_dsm" in out
+
+
+def test_conformal_dc_runs_on_the_k_space_of_the_image_tensors() -> None:
+    """B7-11: a fully observed mask pulls the estimate onto the observed image (DC in k-space)."""
+    from spectramr.infrastructure.physics.data_consistency import ConformalDataConsistency
+    from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
+    from spectramr.infrastructure.training.strategies.sfc_conformal_losses import (
+        _complex_as_image,
+        _image_as_complex,
+    )
+
+    obs, est = torch.randn(2, 1, 8, 8), torch.randn(2, 1, 8, 8)
+    ones = torch.ones(2, 1, 8, 8)
+    k = ConformalDataConsistency(alpha=1.0)(
+        fft2c(_image_as_complex(est)),
+        y_tilde=fft2c(_image_as_complex(obs)),
+        mask=ones,
+        conformal_jacobian=ones,
+    )
+    assert torch.allclose(_complex_as_image(ifft2c(k), like=est), obs, atol=1e-5)

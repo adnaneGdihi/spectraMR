@@ -15,24 +15,28 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
-from spectramr.models.blocks.attention import CrossContrastOLMPA
 from spectramr.models.blocks.attention_domains import validate_feature_domain
+from spectramr.models.blocks.attention_plan import AttentionRefusal, attention_plan
 from spectramr.models.blocks.complex_channel_gain import ComplexChannelGain
 from spectramr.models.blocks.contrast_conditioning import fuse_contrast_embedding
+from spectramr.models.blocks.kspace_attention_registry import AttentionSite, build_kspace_attention
 from spectramr.models.blocks.kspace_geometry_gain import KSpaceGeometryGain
-from spectramr.models.blocks.radial_band_tokens import (
-    DEFAULT_MAX_LOG_SCALE,
-    RadialBandTokens,
-)
+from spectramr.models.blocks.radial_band_tokens import RadialBandTokens
+from spectramr.models.blocks.radial_band_tokens_defaults import DEFAULT_MAX_LOG_SCALE
 from spectramr.models.blocks.timestep_embedding import (
+    private_sinusoid_frequencies,
     sinusoidal_timestep_embedding,
     validate_timestep_scale,
 )
-from spectramr.models.generators.kspace_cold_diffusion_generator import (
+from spectramr.models.generators.kspace_cold_diffusion.unet_blocks.down_block import (
     KSpaceDownsampleBlock,
-    KSpaceUNetBlock,
+)
+from spectramr.models.generators.kspace_cold_diffusion.unet_blocks.unet_block import KSpaceUNetBlock
+from spectramr.models.generators.kspace_cold_diffusion.unet_blocks.up_block import (
     KSpaceUpsampleBlock,
 )
+from spectramr.models.generators.kwarg_namespace import keys_with_prefix
+from spectramr.models.interfaces.bottleneck import BottleneckLayout
 from spectramr.models.layers.complex_conv import ComplexConv2d
 from spectramr.models.layers.complex_norm import ComplexRMSNorm
 from spectramr.models.registry import register_model
@@ -164,17 +168,19 @@ class ComplexUNet(nn.Module):
                 f"got {self.kspace_feature_norm!r}."
             )
 
-        # CC-OLMPA cross-contrast attention (post-bottleneck)
-        attention_type = kwargs.pop("attention_type", "none")
-        attention_type_lc = str(attention_type).lower()
-        self.use_cc_olmpa = attention_type_lc == "cross_contrast_olmpa"
-        # Block-level attention is forwarded to KSpaceDownsample/Upsample blocks
-        # for any non-CC-OLMPA, non-none type. CC-OLMPA stays at the bottleneck
-        # only and the encoder/decoder blocks remain attention-free.
-        if self.use_cc_olmpa or attention_type_lc == "none":
-            self._block_attention_type = "none"
-        else:
-            self._block_attention_type = attention_type_lc
+        # The down/up blocks build ``plan.block``; a bottleneck attention (CC-OLMPA) leaves them none.
+        # ``bridge_out_channels`` is set only by the Fourier-bridge builder; a bare network plans None.
+        plan = attention_plan(
+            "complex_unet",
+            kwargs.pop("attention_type", None),
+            force_pure_kspace=self.feature_domain == "kspace",
+            use_complex_conv=True,
+            out_channels=kwargs.pop("bridge_out_channels", None),
+        )
+        if isinstance(plan, AttentionRefusal):
+            raise ValueError(f"ComplexUNet: {plan.reason}")
+        self.use_cc_olmpa = plan.bottleneck == "cross_contrast_olmpa"
+        self._block_attention_type = plan.block
         # Hyperparams forwarded to KANGatedDualDomainAttention when the
         # block-level attention is 'kan_dual_domain'.
         self._kan_dual_domain_kwargs = kwargs.pop("kan_dual_domain_kwargs", None) or {}
@@ -272,10 +278,11 @@ class ComplexUNet(nn.Module):
                 ComplexConv2d(ref_ch, bottleneck_out_channels // 2, kernel_size=1, bias=False)
             )
             self.ref_encoder = nn.ModuleList(ref_stages)
-            self.cc_olmpa = CrossContrastOLMPA(
-                in_channels=bottleneck_out_channels,
-                num_contrasts=1,  # one encoded source, projected to the trunk width
-                phase_safe_dim=kwargs.pop("phase_safe_dim", 128),
+            self.cc_olmpa = build_kspace_attention(
+                plan.bottleneck,
+                AttentionSite(bottleneck_out_channels, self.feature_domain, None, True),
+                {"phase_safe_dim": kwargs.pop("phase_safe_dim", 128)},
+                position="bottleneck",
             )
         else:
             self.cc_olmpa = None
@@ -339,7 +346,7 @@ class ComplexUNet(nn.Module):
         # Built LAST: a module constructed earlier consumes RNG draws and shifts
         # every later init, so the arm would stop being bit-identical to its
         # control for a reason unrelated to the mechanism. Literal pop keys, never
-        # a loop -- check_model_kwargs_are_read harvests those literals.
+        # a loop -- constructor_schema harvests those literals.
         bands = int(kwargs.pop("radial_band_tokens_bands", 0) or 0)
         rungs = kwargs.pop("radial_band_tokens_rungs", None)
         token_dim = int(kwargs.pop("radial_band_tokens_dim", 64))
@@ -380,7 +387,7 @@ class ComplexUNet(nn.Module):
         audit skips a signature carrying ``**kwargs``, and the inert-knob scan
         sees declared parameters only.
         """
-        unknown = sorted(k for k in leftover_kwargs if k.startswith("radial_band_tokens"))
+        unknown = keys_with_prefix(leftover_kwargs, "radial_band_tokens")
         if unknown:
             raise ValueError(
                 f"ComplexUNet: unrecognised radial band token knob(s) {unknown}. A knob in "
@@ -440,6 +447,14 @@ class ComplexUNet(nn.Module):
             return features
         return self.geometry_gain(features, geometry, stage)
 
+    def bottleneck_module(self) -> nn.Module:
+        """The post-norm bottleneck (``ExposesBottleneck``): an identity when the norm is off."""
+        return self.norm_bottleneck
+
+    def bottleneck_layout(self) -> BottleneckLayout:
+        """``ComplexConv2d`` features are real tensors interleaved ``[r0, i0, r1, i1, ...]``."""
+        return "interleaved_complex"
+
     def _make_stage_norm(self, complex_channels: int) -> nn.Module:
         """ComplexRMSNorm for ``kspace_feature_norm='rms'``, else identity."""
         if self.kspace_feature_norm == "rms":
@@ -482,9 +497,8 @@ class ComplexUNet(nn.Module):
     def _get_sinusoidal_embedding(self, timesteps: torch.Tensor, dim: int) -> torch.Tensor:
         """Generate sinusoidal timestep embeddings."""
         half_dim = dim // 2
-        emb = torch.log(torch.tensor(10000.0)) / (half_dim - 1)
-        emb = torch.exp(torch.arange(half_dim, device=timesteps.device) * -emb)
-        emb = timesteps[:, None].float() * emb[None, :]
+        freqs = private_sinusoid_frequencies(half_dim, timesteps.device)
+        emb = timesteps[:, None].float() * freqs[None, :]
         emb = torch.cat([torch.sin(emb), torch.cos(emb)], dim=-1)
         if dim % 2 == 1:
             emb = F.pad(emb, (0, 1))
@@ -493,22 +507,7 @@ class ComplexUNet(nn.Module):
     def forward(
         self, x: torch.Tensor, timesteps: torch.Tensor | None = None, **kwargs: Any
     ) -> torch.Tensor:
-        """Forward pass.
-
-        forward method for ComplexUNet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            timesteps (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
-        """
+        """Forward pass."""
         t_emb = None
         scale = validate_timestep_scale(kwargs.get("timestep_scale", "unit_interval"))
         if timesteps is not None and scale == "integer":
@@ -614,7 +613,7 @@ class ComplexUNet(nn.Module):
             B, C, H, W = current.shape
             target_seq = current.reshape(B, C, H * W).permute(0, 2, 1)
             source_seq = self._encode_reference(x).reshape(B, C, H * W).permute(0, 2, 1)
-            attended = self.cc_olmpa(target_seq, source_seq)
+            attended = self.cc_olmpa(target_seq, source_seq, grid=(H, W))
             current = attended.permute(0, 2, 1).reshape(B, C, H, W) + current
 
         # Decoder

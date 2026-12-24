@@ -2,7 +2,7 @@
 
 Two traps make a naive renderer silently wrong, and both are pinned here.
 
-1. ``LossWeightTable.weight(name)`` defaults to ``iteration=0``, so every
+1. ``LossWeightTable.weight(name, iteration=1_000_000)`` defaults to ``iteration=0``, so every
    warm-up-gated loss reads back 0.0000. A banner built on it announces
    ``adversarial λ=0.0000`` for an arm that trains it at 0.01 — which reads as
    "disabled" and is the exact failure the empty banner was replaced to fix.

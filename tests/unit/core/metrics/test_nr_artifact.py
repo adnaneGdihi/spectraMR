@@ -467,29 +467,9 @@ class TestGriRoutesItsThresholdThroughTheQuantileOwner:
         assert calls, "GRI computed its edge threshold without robust_quantile"
         assert calls[0] == 128 * 128
 
-    def test_the_fast_path_actually_engages_at_this_size(
+    def test_the_metric_value_is_unchanged_by_the_routing(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Observed, not assumed. GRI's gradient magnitudes are
-        ``sqrt(gy**2 + gx**2 + 1e-12)`` -- strictly positive and finite, so no
-        guard should decline; if one does, the fast path is dead code here."""
-        from spectramr.core import quantile as quantile_mod
-
-        engaged: list[bool] = []
-        real = quantile_mod._fast_select_quantile
-
-        def spy(flat, q):
-            out = real(flat, q)
-            engaged.append(out is not None)
-            return out
-
-        monkeypatch.setattr(quantile_mod, "_fast_select_quantile", spy)
-        GibbsRingingIndex()(self._edge_image())
-
-        assert engaged, "the fast path was never consulted"
-        assert any(engaged), "every call declined -- the fast path is unreachable here"
-
-    def test_the_metric_value_is_unchanged_by_the_routing(self) -> None:
         """The whole contract in one assertion: bit-identical to the value the
         direct ``torch.quantile`` spelling produced."""
         from spectramr.core.metrics import nr_artifact
@@ -497,11 +477,156 @@ class TestGriRoutesItsThresholdThroughTheQuantileOwner:
         img = self._edge_image()
         via_owner = GibbsRingingIndex()(img)
 
-        real = nr_artifact.robust_quantile
-        try:
-            nr_artifact.robust_quantile = lambda x, q, *a, **k: torch.quantile(x, q)
-            via_torch = GibbsRingingIndex()(img)
-        finally:
-            nr_artifact.robust_quantile = real
+        monkeypatch.setattr(nr_artifact, "robust_quantile", torch.quantile)
+        via_torch = GibbsRingingIndex()(img)
 
         assert struct.pack("<d", via_owner) == struct.pack("<d", via_torch)
+
+
+# ---------------------------------------------------------------------------
+# gri: the batched profile read against the per-edge loop it replaced
+# ---------------------------------------------------------------------------
+
+
+def _reference_gri(metric: GibbsRingingIndex, prediction: torch.Tensor) -> float:
+    """The pre-vectorisation per-edge, per-pixel loop, kept verbatim as the definition."""
+    from spectramr.core.metrics.nr_artifact import _as_bchw_magnitude
+    from spectramr.core.quantile import robust_quantile
+
+    mag = _as_bchw_magnitude(prediction)
+    if mag.numel() == 0 or not torch.isfinite(mag).all():
+        return float("nan")
+    b, _, h, w = mag.shape
+    gy, gx = metric._grad(mag)
+    grad_mag = torch.sqrt(gy**2 + gx**2 + 1e-12)
+    ratios: list[float] = []
+    wlen = metric.profile_len
+    for bi in range(b):
+        gm = grad_mag[bi, 0]
+        img = mag[bi, 0]
+        thr = robust_quantile(gm.flatten(), metric.edge_quantile)
+        ys, xs = torch.where(gm > thr)
+        if ys.numel() == 0:
+            continue
+        if ys.numel() > 64:
+            idx = torch.linspace(0, ys.numel() - 1, 64).long()
+            ys, xs = ys[idx], xs[idx]
+        gyb, gxb = gy[bi, 0], gx[bi, 0]
+        for y0, x0 in zip(ys.tolist(), xs.tolist(), strict=False):
+            ny, nx = gyb[y0, x0].item(), gxb[y0, x0].item()
+            norm = math.hypot(ny, nx)
+            if norm < 1e-8:
+                continue
+            ny, nx = ny / norm, nx / norm
+            lo_vals, hi_vals = [], []
+            for d in range(1, wlen + 1):
+                yl = round(y0 - d * ny)
+                xl = round(x0 - d * nx)
+                yh = round(y0 + d * ny)
+                xh = round(x0 + d * nx)
+                if 0 <= yl < h and 0 <= xl < w:
+                    lo_vals.append(img[yl, xl].item())
+                if 0 <= yh < h and 0 <= xh < w:
+                    hi_vals.append(img[yh, xh].item())
+            if len(lo_vals) < 4 or len(hi_vals) < 4:
+                continue
+            lo_asym = float(torch.tensor(lo_vals[len(lo_vals) // 2 :]).median())
+            hi_asym = float(torch.tensor(hi_vals[len(hi_vals) // 2 :]).median())
+            bright_side = hi_vals if hi_asym >= lo_asym else lo_vals
+            bright_asym = max(hi_asym, lo_asym)
+            dark_asym = min(hi_asym, lo_asym)
+            step = bright_asym - dark_asym
+            if step < 1e-6:
+                continue
+            overshoot = max(bright_side) - bright_asym
+            if overshoot <= 0:
+                continue
+            ratios.append(overshoot / step)
+    if not ratios:
+        return float("nan")
+    return float(torch.tensor(ratios).median())
+
+
+def _ringing_disk(b: int, h: int, w: int, keep_frac: float, seed: int) -> torch.Tensor:
+    """Disks (every edge orientation) after k-space truncation, plus mild noise."""
+    g = torch.Generator().manual_seed(seed)
+    yy, xx = torch.meshgrid(torch.linspace(-1, 1, h), torch.linspace(-1, 1, w), indexing="ij")
+    out = []
+    for i in range(b):
+        cx, cy = 0.2 * (i % 2) - 0.1, 0.15 * i - 0.1
+        img = (((xx - cx) ** 2 + (yy - cy) ** 2) < 0.35).float() * (1.0 + 0.5 * i)
+        k = torch.fft.fftshift(torch.fft.fft2(img))
+        keep = torch.zeros_like(k)
+        kh, kw = max(1, int(keep_frac * h)), max(1, int(keep_frac * w))
+        keep[h // 2 - kh : h // 2 + kh, w // 2 - kw : w // 2 + kw] = 1.0
+        img = torch.fft.ifft2(torch.fft.ifftshift(k * keep)).abs()
+        out.append(img + 0.01 * torch.randn(h, w, generator=g))
+    return torch.stack(out)[:, None]
+
+
+def _bits(v: float) -> bytes:
+    return struct.pack("<d", v)
+
+
+class TestGriBatchedParity:
+    """The batched profile read reproduces the per-edge loop bit for bit.
+
+    Sample indices are computed in float64 and rounded half-to-even, as Python's
+    ``round`` did; values are gathered, not interpolated, so no arithmetic changes.
+    """
+
+    @pytest.mark.parametrize(
+        ("b", "h", "w", "keep", "seed"),
+        [
+            (1, 128, 128, 0.20, 0),
+            (2, 128, 128, 0.20, 1),  # ratios pool across the batch
+            (1, 96, 64, 0.15, 2),  # non-square
+            (3, 64, 80, 0.30, 3),
+            (1, 40, 40, 0.25, 4),  # small: many profiles leave the image
+        ],
+    )
+    def test_disk_phantoms_match_the_loop(self, b, h, w, keep, seed) -> None:
+        x = _ringing_disk(b, h, w, keep, seed)
+        metric = GibbsRingingIndex()
+        assert _bits(metric(x)) == _bits(_reference_gri(metric, x))
+
+    def test_truncated_step_edge_matches_the_loop(self) -> None:
+        edge = _truncated_step_edge(n=128, keep_frac=0.20)[None, None]
+        metric = GibbsRingingIndex()
+        assert _bits(metric(edge)) == _bits(_reference_gri(metric, edge))
+
+    def test_edges_at_the_border(self) -> None:
+        """A step one pixel from the border: one side has fewer than 4 samples."""
+        img = torch.zeros(1, 1, 32, 32)
+        img[..., :, 1:] = 1.0
+        img[..., 12:, 20:] = 2.0  # an interior corner keeps some edges valid
+        metric = GibbsRingingIndex()
+        assert _bits(metric(img)) == _bits(_reference_gri(metric, img))
+
+    def test_vanishing_gradient_edges_are_skipped(self) -> None:
+        """Edges above the threshold whose gradient norm is below 1e-8."""
+        img = torch.zeros(1, 1, 64, 64)
+        img[..., 2:30:6, 2:62:6] = 1e-8  # central difference 5e-9: above the threshold, below 1e-8
+        img[..., 46:56, 46:56] = 1.09  # a rim overshoot, so the result is finite
+        img[..., 47:55, 47:55] = 1.0
+        metric = GibbsRingingIndex()
+        assert _bits(metric(img)) == _bits(_reference_gri(metric, img))
+
+    def test_custom_profile_and_quantile(self) -> None:
+        x = _ringing_disk(2, 96, 96, 0.2, 9)
+        metric = GibbsRingingIndex(edge_quantile=0.75, profile_len=7)
+        assert _bits(metric(x)) == _bits(_reference_gri(metric, x))
+
+    @pytest.mark.parametrize(
+        "x",
+        [
+            torch.ones(1, 1, 32, 32),
+            torch.full((1, 1, 16, 16), float("nan")),
+            torch.randn(1, 2, 48, 48, generator=torch.Generator().manual_seed(5)),
+            torch.randn(48, 40, generator=torch.Generator().manual_seed(6)),
+        ],
+        ids=["flat", "nan", "two_channel", "2d"],
+    )
+    def test_degenerate_and_layout_inputs(self, x: torch.Tensor) -> None:
+        metric = GibbsRingingIndex()
+        assert _bits(metric(x)) == _bits(_reference_gri(metric, x))

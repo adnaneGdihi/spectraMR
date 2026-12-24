@@ -6,6 +6,8 @@ import types
 
 import torch
 
+from spectramr.data.batch_types import BatchAdapter
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.field_guided_diffusion_strategy import (
     FieldGuidedDiffusionStrategy,
     compute_field_guided_diffusion_loss,
@@ -14,7 +16,9 @@ from spectramr.infrastructure.training.strategies.field_guided_diffusion_strateg
     q_sample,
 )
 from spectramr.models.generators.field_guided_score_unet import FieldGuidedScoreUNet
+from tests.utils.amp_helper_stub import amp_off_helper
 from tests.utils.config_block_stub import block_stub
+from tests.utils.host_reads import host_reads
 
 
 def _batch() -> dict:
@@ -45,7 +49,7 @@ def test_q_sample_shape_and_endpoints() -> None:
 def test_loss_keys_and_finite() -> None:
     acp = make_alphas_cumprod(50, "cosine")
     out = compute_field_guided_diffusion_loss(
-        FieldGuidedScoreUNet(width=16, time_dim=16), _batch(), alphas_cumprod=acp
+        FieldGuidedScoreUNet(width=16, time_embedding_dim=16), _batch(), alphas_cumprod=acp
     )
     assert {"loss_total", "loss_eps"} <= set(out)
     assert torch.isfinite(out["loss_total"])
@@ -54,7 +58,7 @@ def test_loss_keys_and_finite() -> None:
 def test_loss_reduces() -> None:
     torch.manual_seed(0)
     acp = make_alphas_cumprod(50, "cosine")
-    m = FieldGuidedScoreUNet(width=24, time_dim=16)
+    m = FieldGuidedScoreUNet(width=24, time_embedding_dim=16)
     opt = torch.optim.Adam(m.parameters(), lr=2e-3)
     batch = _batch()
     first = None
@@ -72,7 +76,7 @@ def test_loss_reduces() -> None:
 
 def test_sample_shape_matches_source() -> None:
     acp = make_alphas_cumprod(50, "cosine")
-    m = FieldGuidedScoreUNet(width=16, time_dim=16).eval()
+    m = FieldGuidedScoreUNet(width=16, time_embedding_dim=16).eval()
     src = torch.rand(2, 1, 16, 16)
     out = field_guided_sample(
         m,
@@ -90,7 +94,7 @@ def test_guidance_changes_output_after_training() -> None:
     # (scale=1) sampling must differ — the field-CFG mechanism is genuinely applied.
     torch.manual_seed(0)
     acp = make_alphas_cumprod(40, "cosine")
-    m = FieldGuidedScoreUNet(width=24, time_dim=16)
+    m = FieldGuidedScoreUNet(width=24, time_embedding_dim=16)
     opt = torch.optim.Adam(m.parameters(), lr=2e-3)
     batch = _batch()
     for _ in range(60):
@@ -115,9 +119,11 @@ def test_guidance_changes_output_after_training() -> None:
 
 def test_validation_step_end_to_end_no_batch_context_collision() -> None:
     # Drive the FULL validation_step chain (the batch_context double-pass regression).
-    acp_net = FieldGuidedScoreUNet(width=16, time_dim=16).eval()
+    acp_net = FieldGuidedScoreUNet(width=16, time_embedding_dim=16).eval()
     strat = object.__new__(FieldGuidedDiffusionStrategy)
     strat.env = types.SimpleNamespace(generator=acp_net)
+    strat.loop_state = LoopState()
+    strat.amp_helper = amp_off_helper()
     strat._fgd_timesteps = 30
     strat._fgd_schedule = "cosine"
     strat._fgd_guidance_scale = 2.0
@@ -137,8 +143,10 @@ def test_validation_step_end_to_end_no_batch_context_collision() -> None:
         torch.rand(2, 1, 16, 16),
         torch.rand(2, 1, 16, 16),
         field_strength_target=torch.tensor([7.0, 1.5]),
+        batch_data=BatchAdapter.from_dict(_batch()),
     )
-    assert isinstance(out, dict)  # returned without TypeError
+    assert isinstance(out, dict)
+    assert torch.isfinite(out["val_loss"])  # returned without TypeError
 
 
 def test_linear_schedule_total_noise_is_t_invariant() -> None:
@@ -225,7 +233,7 @@ def test_compute_losses_accepts_canonical_trainingbatch() -> None:
     tb = BatchAdapter.from_dict(_batch())
     strat = object.__new__(FieldGuidedDiffusionStrategy)
     strat.env = types.SimpleNamespace(
-        generator=FieldGuidedScoreUNet(width=16, time_dim=16)
+        generator=FieldGuidedScoreUNet(width=16, time_embedding_dim=16)
     )
     strat._fgd_timesteps = 10
     strat._fgd_schedule = "cosine"
@@ -328,7 +336,7 @@ def test_declared_image_loss_is_folded_onto_the_x0_estimate() -> None:
     """A declared image loss reaches the objective on the x0 estimate the sampler uses."""
     acp = make_alphas_cumprod(50, "cosine")
     batch = _batch()
-    model = FieldGuidedScoreUNet(width=16, time_dim=16)
+    model = FieldGuidedScoreUNet(width=16, time_embedding_dim=16)
 
     torch.manual_seed(7)
     off = compute_field_guided_diffusion_loss(model, batch, alphas_cumprod=acp)
@@ -355,3 +363,15 @@ def test_it_declares_folded_image_losses_with_an_empty_stack_as_design() -> None
     assert FieldGuidedDiffusionStrategy.__dict__["folds_image_losses"] is True
     assert FieldGuidedDiffusionStrategy.__dict__["empty_loss_stack_is_design"] is True
     assert FieldGuidedDiffusionStrategy.__dict__["inline_losses"] == frozenset()
+
+
+def test_the_sampler_reads_the_schedule_once_not_per_step() -> None:
+    acp = make_alphas_cumprod(40, "cosine")
+    m, src = FieldGuidedScoreUNet(width=16, time_embedding_dim=16).eval(), torch.rand(1, 1, 16, 16)
+
+    def run(n: int) -> int:
+        return host_reads(
+            lambda: field_guided_sample(m, src, torch.tensor([7.0]), alphas_cumprod=acp, n_steps=n)
+        )
+
+    assert run(12) == run(3)

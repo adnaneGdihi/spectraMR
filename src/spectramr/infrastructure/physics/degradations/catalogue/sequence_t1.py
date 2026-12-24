@@ -14,6 +14,7 @@ ringing along the inner loop. TI is the delay from the inversion to the first re
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import torch
 from torch import Tensor
@@ -21,7 +22,6 @@ from torch import Tensor
 from spectramr.infrastructure.physics.degradations.blocks.acquisition_timing import shot_index
 from spectramr.infrastructure.physics.degradations.catalogue.motion_timing import (
     check_input,
-    run_as_volume,
 )
 from spectramr.infrastructure.physics.degradations.catalogue.sequence_common import (
     apply_line_weights,
@@ -29,6 +29,11 @@ from spectramr.infrastructure.physics.degradations.catalogue.sequence_common imp
     ordered_line_times,
 )
 from spectramr.infrastructure.physics.degradations.geometry import AcquisitionGeometry
+from spectramr.infrastructure.physics.degradations.native_call import (
+    NativeDomain,
+    call_native,
+    native_axis,
+)
 
 __all__ = [
     "DEFAULT_FA_DEG",
@@ -117,6 +122,7 @@ def t1_shot_blur_volume(
     return apply_line_weights(x, w, geometry.mode)
 
 
-def degrade_t1_shot_blur(x: Tensor, theta: float, seed: int = 0, **kwargs) -> Tensor:
+@native_axis("t1_shot_blur", domain=NativeDomain.COMPLEX)
+def degrade_t1_shot_blur(x: Tensor, theta: float, seed: int = 0, **kwargs: Any) -> Tensor:
     """2-D slice ``(B, C, H, W)``: one inversion, one readout train over the phase-encode lines."""
-    return run_as_volume(t1_shot_blur_volume, x, theta, seed, **kwargs)
+    return call_native("t1_shot_blur", x, theta, seed, **kwargs)

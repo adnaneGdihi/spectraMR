@@ -6,8 +6,6 @@ B-4 Hamiltonian acquisition) into the framework:
 
 - ``STRATEGY_CLASS_PATHS`` (strategy factory) resolves each new training_mode
   to an importable class.
-- ``_MODE_DISPATCH`` (config schema) mounts the typed schemas (B-4 loads via
-  the base schema's ``extra="allow"``).
 - the new metrics and losses are registered.
 - each new experiment YAML loads via ``TrainingSettings.from_yaml``.
 """
@@ -23,14 +21,12 @@ torch = pytest.importorskip("torch")
 pytestmark = pytest.mark.integration
 
 _NEW_MODES = [
-    "equivariance_conformal",
     "bloch_manifold_dps",
     "se3_equivariant_navigator",
     "hamiltonian_acquisition",
 ]
 
 _NEW_YAMLS = {
-    "equivariance_conformal": "experiments/inprogress/vf/exp_p1_b1_equivariance_conformal.yaml",
     "bloch_manifold_dps": "experiments/inprogress/vf/exp_p2_b2_bloch_manifold_dps.yaml",
     "se3_equivariant_navigator": "experiments/inprogress/vf/exp_p3_b3_se3_navigator.yaml",
     "hamiltonian_acquisition": "experiments/inprogress/vf/exp_p7_b4_hamiltonian_acquisition.yaml",
@@ -46,14 +42,6 @@ def test_strategy_resolves(mode):
     module_name, cls_name = path.rsplit(".", 1)
     cls = getattr(importlib.import_module(module_name), cls_name)
     assert isinstance(cls, type)
-
-
-def test_schema_dispatch_mounts():
-    """B-1..B-3 have typed schema mounts; B-4 loads via the base (extra=allow)."""
-    from spectramr.config.schemas.training import _MODE_DISPATCH
-
-    for mode in ("equivariance_conformal", "bloch_manifold_dps", "se3_equivariant_navigator"):
-        assert mode in _MODE_DISPATCH
 
 
 @pytest.mark.parametrize("metric", ["equivariance_defect", "bloch_manifold_residual"])
@@ -80,4 +68,12 @@ def test_yaml_loads(mode):
     from spectramr.config.settings import TrainingSettings
 
     settings = TrainingSettings.from_yaml(str(require_repo_file(_NEW_YAMLS[mode])))
-    assert settings.training.training_mode == mode
+    from spectramr.infrastructure.training.strategy_factory import (
+        TrainingStrategyFactory,
+        declared_strategy_class,
+    )
+
+    # training_mode is retired: the arm must resolve the class registered under this key.
+    cls = declared_strategy_class(settings)
+    want = TrainingStrategyFactory.STRATEGY_CLASS_PATHS[mode]
+    assert cls is not None and f"{cls.__module__}.{cls.__qualname__}" == want

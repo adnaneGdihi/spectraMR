@@ -10,7 +10,7 @@ from spectramr.models.generators.field_conditioned_fno import FieldConditionedFN
 
 def _net(enable: bool = True) -> FieldConditionedFNO:
     return FieldConditionedFNO(
-        width=16, modes=8, n_layers=2, field_hidden=16, field_token_enable=enable
+        width=16, modes=8, num_layers=2, field_hidden=16, field_token_enable=enable
     )
 
 

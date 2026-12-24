@@ -11,7 +11,7 @@ from spectramr.models.generators.field_physics_score_unet import FieldPhysicsEmb
 
 
 def _prior() -> FieldPhysicsEmbeddedScoreUNet:
-    return FieldPhysicsEmbeddedScoreUNet(width=16, time_dim=8)
+    return FieldPhysicsEmbeddedScoreUNet(width=16, time_embedding_dim=8)
 
 
 def test_adapter_exposes_ple_score_model_interface() -> None:

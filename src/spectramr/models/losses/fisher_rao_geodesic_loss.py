@@ -92,11 +92,6 @@ def _arc_length_table(likelihood: str) -> torch.Tensor:
 
 @register_loss(
     name="fisher_rao_geodesic",
-    aliases=[
-        "fisher_rao_flow",
-        "fr_geodesic",
-        "information_geometry_geodesic",
-    ],
     domain="image",
 )
 class FisherRaoGeodesicLoss(nn.Module):

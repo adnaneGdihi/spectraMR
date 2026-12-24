@@ -57,7 +57,6 @@ class PairedSynthesisGenerator(nn.Module, IGenerator):
         ulf_corruption: nn.Module | None = None,
         hf_corruption: nn.Module | None = None,
         defensibility_threshold: float = 1.5,
-        **kwargs: Any,
     ) -> None:
         super().__init__()
         self._in_channels = in_channels

@@ -23,7 +23,7 @@ SEQUENCE_FAMILIES: dict[str, int] = {
 
 
 def parse_sequence_map(raw: Mapping[str, str] | None) -> dict[str, int]:
-    """Validate ``model_kwargs.bloch_sequence_by_contrast`` into contrast -> family code."""
+    """Validate ``training.disentangled.bloch_sequence_by_contrast`` into contrast -> family code."""
     if raw is None:
         return {}
     if not isinstance(raw, Mapping):
@@ -46,7 +46,7 @@ PROTOCOL_KEYS = ("TR", "TE", "TI")
 def parse_protocol_map(
     raw: Mapping[str, Mapping[str, float]] | None,
 ) -> dict[str, dict[str, float]]:
-    """Validate ``model_kwargs.bloch_protocol_by_contrast`` into contrast -> {TR, TE, TI} (ms).
+    """Validate ``training.disentangled.bloch_protocol_by_contrast`` into contrast -> {TR, TE, TI} (ms).
 
     The echo-train renders (spin echo, inversion recovery) take the acquisition each
     contrast was scanned with instead of the style code's unconstrained prediction: with a
@@ -173,7 +173,7 @@ def sequence_codes(
         raise ValueError(
             "Bloch synthesis needs each sample's sequence family, but the batch carries "
             "neither 'contrast_type' nor 'contrast'. Use a dataset that emits the M4Raw "
-            "contrast, and declare model_kwargs.bloch_sequence_by_contrast."
+            "contrast, and declare training.disentangled.bloch_sequence_by_contrast."
         )
     if isinstance(contrasts, str):
         contrasts = [contrasts]
@@ -183,7 +183,7 @@ def sequence_codes(
         if key not in seq_map:
             raise ValueError(
                 f"contrast {contrast!r} has no entry in "
-                f"model_kwargs.bloch_sequence_by_contrast {sorted(seq_map)}"
+                f"training.disentangled.bloch_sequence_by_contrast {sorted(seq_map)}"
             )
         codes.append(seq_map[key])
     return _expand(torch.tensor(codes, device=device, dtype=torch.long), n_rows)
@@ -206,7 +206,7 @@ def acquisition_params(
         raise ValueError(
             "the echo-train render needs each sample's acquisition, but the batch carries "
             "neither 'acquisition' nor 'contrast'. Use a dataset that emits the M4Raw "
-            "contrast, and declare model_kwargs.bloch_protocol_by_contrast."
+            "contrast, and declare training.disentangled.bloch_protocol_by_contrast."
         )
     if isinstance(contrasts, str):
         contrasts = [contrasts]
@@ -216,7 +216,7 @@ def acquisition_params(
         if key not in protocol:
             raise ValueError(
                 f"contrast {contrast!r} has no entry in "
-                f"model_kwargs.bloch_protocol_by_contrast {sorted(protocol)}"
+                f"training.disentangled.bloch_protocol_by_contrast {sorted(protocol)}"
             )
         rows.append(protocol[key])
     return {

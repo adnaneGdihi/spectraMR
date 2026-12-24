@@ -1,0 +1,107 @@
+{
+ "files": {},
+ "metrics": {
+  "val_batches_attempted": 2.0,
+  "val_batches_failed": 0.0,
+  "val_loss": 1.1483190953731537,
+  "val_psnr": 23.45263421535492,
+  "val_samples_skipped_max": 0.0
+ },
+ "metrics_service": [
+  [
+   "save_images_batch",
+   {
+    "fake_images": {
+     "abs_sum": 26.29311330243945,
+     "dtype": "torch.float32",
+     "ramp_sum": 1.2461516559715307,
+     "shape": [
+      1,
+      1,
+      8,
+      8
+     ],
+     "sq_sum": 13.425195473554199,
+     "sum": 26.29311330243945
+    },
+    "real_images": {
+     "abs_sum": 32.61480257473886,
+     "dtype": "torch.float32",
+     "ramp_sum": 0.06538342131626984,
+     "shape": [
+      1,
+      1,
+      8,
+      8
+     ],
+     "sq_sum": 19.28553647975943,
+     "sum": 32.61480257473886
+    }
+   }
+  ]
+ ],
+ "stub_saw": [
+  [
+   1,
+   1,
+   8,
+   8
+  ],
+  [
+   1,
+   1,
+   8,
+   8
+  ]
+ ],
+ "tb_writer": [
+  [
+   "__bool__",
+   {}
+  ],
+  [
+   "scalars",
+   {}
+  ],
+  [
+   "grouped_scalars",
+   {}
+  ],
+  [
+   "record_hparam_metric",
+   {}
+  ],
+  [
+   "record_hparam_metric",
+   {}
+  ],
+  [
+   "record_hparam_metric",
+   {}
+  ],
+  [
+   "record_hparam_metric",
+   {}
+  ],
+  [
+   "record_hparam_metric",
+   {}
+  ],
+  [
+   "flush",
+   {}
+  ],
+  [
+   "__bool__",
+   {}
+  ],
+  [
+   "images",
+   {}
+  ],
+  [
+   "flush",
+   {}
+  ]
+ ]
+}

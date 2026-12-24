@@ -19,8 +19,7 @@ import sys
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
-import yaml
-
+from spectramr.config.io import load_yaml_strict
 from spectramr.config.schemas.base import LAUNCH_REFUSED_STATUSES
 
 #: Verbs whose pipeline applies the refusal. The others never read the status,
@@ -35,7 +34,7 @@ def read_declared_status(config_path: str | Path) -> str | None:
     a closed vocabulary validated at load, so the file's spelling is what the
     pipeline sees.
     """
-    cfg = yaml.safe_load(Path(config_path).read_text()) or {}
+    cfg = load_yaml_strict(Path(config_path).read_text()) or {}
     metadata = cfg.get("metadata") if isinstance(cfg, dict) else None
     status = metadata.get("status") if isinstance(metadata, dict) else None
     return None if status is None else str(status)

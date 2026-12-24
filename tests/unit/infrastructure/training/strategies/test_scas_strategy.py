@@ -129,14 +129,12 @@ def test_eval_pass_uses_the_topk_budget_and_no_penalty(captured) -> None:
     assert (_kept_columns(captured["input"]).sum(dim=1) == round(0.25 * W)).all()
 
 
-def test_validation_forward_grades_the_hypernet_mask(captured) -> None:
+def test_validation_grades_the_hypernet_mask(captured) -> None:
     s = _strategy(training=False)
     x, raw = _batch()
     context = s.validation_batch_context(x, x, raw)
-    s._validation_forward(x, context)
-    first = captured["val_input"]
-    s._validation_forward(x, context)
-    assert torch.equal(first, captured["val_input"])
+    first = s.undersampled_input(x, context)
+    assert torch.equal(first, s.undersampled_input(x, context))
     assert (_kept_columns(first).sum(dim=1) == round(0.25 * W)).all()
 
 
@@ -147,7 +145,7 @@ def test_missing_scout_raises_and_names_the_producer(captured) -> None:
         s._compute_losses_impl(input_batch=x, target_batch=x, epoch=0, batch={"input": x})
     assert "input" in str(exc.value)
     with pytest.raises(ValueError, match="scout_acquisition"):
-        s._validation_forward(x, {"use_dc": False})
+        s.undersampled_input(x, {"use_dc": False})
 
 
 def test_scout_that_does_not_match_the_input_raises(captured) -> None:
@@ -232,3 +230,29 @@ def test_resume_rebuilds_and_restores_the_hypernet(captured) -> None:
     assert {id(p) for p in resumed._hypernet.parameters()} <= {
         id(p) for g in resumed.env.opt_g.param_groups for p in g["params"]
     }
+
+
+def test_validation_context_carries_the_measurement_when_the_generator_owns_dc() -> None:
+    s = _strategy(training=False)
+    s.env.config = types.SimpleNamespace(model=types.SimpleNamespace(input_type="image"))
+    x, raw = _batch()
+    raw = {**raw, "mask": torch.ones(3, 1, W, W), "measured_kspace": x}
+    assert s.validation_batch_context(x, x, raw)["use_dc"] is False
+    s.dc_layer = object()
+    context = s.validation_batch_context(x, x, raw)
+    assert context["use_dc"] is True
+    assert torch.equal(context["measured_kspace"], x)
+    assert isinstance(context["scout"], torch.Tensor)
+
+
+def test_baseline_and_test_slices_show_each_samples_own_mask(captured, monkeypatch) -> None:
+    x, batch = _batch()
+    s = _strategy(training=False)
+    monkeypatch.setattr(
+        recon_mod.ReconstructionTrainingStrategy,
+        "validation_step",
+        lambda self, i, t, **kw: {"shown": self.undersampled_input(i, kw["batch_context"])},
+    )
+    context = {"use_dc": False, "scout": s._scout_from(batch, x)}
+    shown = s.validation_step(x, x, batch_data=batch, batch_context=context)["shown"]
+    assert torch.equal(shown, s.undersampled_input(x, context)) and not torch.allclose(shown, x)

@@ -15,7 +15,7 @@ diffusion model. Optionally it also penalises the fitted ADC map against a
 reference ADC.
 
 This is the **real consumer** of the ``b_values`` batch key produced by
-:class:`spectramr.data.transforms.dwi_metadata.LoadDWIMetadata`, which previously
+:class:`spectramr.data.plane.project.dwi_metadata.LoadDWIMetadata`, which previously
 had no consumer (an inert facade — audit finding F3).
 
 The physics itself lives in
@@ -39,7 +39,6 @@ from spectramr.models.losses.registry import register_loss
 
 @register_loss(
     name="dwi_adc_monoexp",
-    aliases=["DWIADCMonoexpLoss", "adc_monoexp"],
     domain="image",
     workflows=frozenset({Regime.DIFFUSION_WEIGHTED}),
     tasks=frozenset({Task.RECONSTRUCTION, Task.PARAMETER_MAPPING}),

@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import ast
 import importlib
-import re
 from pathlib import Path
 
 import pytest
@@ -44,6 +43,23 @@ DELETED_STUBS = [
     SRC_ROOT / "models" / "weight_initialization.py",
     SRC_ROOT / "infrastructure" / "services" / "generation_3d_services.py",
     SRC_ROOT / "data" / "datasets" / "wrappers.py",
+    # Orphan modules pruned 2026-11-24 (TODO/ledger_dead_code_pruning_2026_11_24.md)
+    SRC_ROOT / "models" / "dev_experience",
+    SRC_ROOT / "models" / "utilities",
+    SRC_ROOT / "domain" / "interfaces" / "dataset_service_interface.py",
+    SRC_ROOT / "models" / "factories" / "discriminator_types.py",
+    SRC_ROOT / "models" / "factories" / "generator_types.py",
+    SRC_ROOT / "models" / "model_io.py",
+    SRC_ROOT / "models" / "feature_extraction.py",
+    SRC_ROOT / "models" / "analysis" / "results_analysis.py",
+    SRC_ROOT / "models" / "task_based_evaluation.py",
+    SRC_ROOT / "models" / "tuning" / "adaptive_hyperparameter_config.py",
+    SRC_ROOT / "models" / "tuning" / "robustness_evaluator.py",
+    SRC_ROOT / "models" / "blocks" / "stn_fiducial.py",
+    SRC_ROOT / "models" / "blocks" / "spectral_energy_alignment.py",
+    SRC_ROOT / "models" / "representations" / "biophysical_gaussian.py",
+    SRC_ROOT / "data" / "regions" / "synthseg_cli.py",
+    SRC_ROOT / "infrastructure" / "services" / "comprehensive_error_handling_service.py",
 ]
 
 
@@ -241,6 +257,38 @@ class TestConfigLayerImportHierarchy:
         assert hasattr(builder, "_loss_recommender")
 
 
+# Modules that define a strategy base class, not a registrable strategy.
+_STRATEGY_BASE_FILES = {"base", "standard_strategy"}
+
+
+def _registered_modules(factory_paths: dict[str, str]) -> set[str]:
+    """Module stems that hold at least one ``STRATEGY_CLASS_PATHS`` entry."""
+    return {path.rsplit(".", 1)[0].split(".")[-1] for path in factory_paths.values()}
+
+
+def _unregistered_strategy_modules(strategies_dir: Path, registered: set[str]) -> list[str]:
+    """Stems under ``strategies_dir`` that define a strategy class and have no entry.
+
+    A class is a strategy when its own name or one of its bases ends in ``Strategy``;
+    a module of helpers (controllers, hooks, ``nn.Module`` parts) holds none.
+    """
+    unregistered = []
+    for py_file in sorted(strategies_dir.glob("*.py")):
+        stem = py_file.stem
+        if stem.startswith("__") or stem in _STRATEGY_BASE_FILES or stem in registered:
+            continue
+        tree = ast.parse(py_file.read_text(encoding="utf-8"))
+        for node in tree.body:
+            if not isinstance(node, ast.ClassDef):
+                continue
+            names = [node.name] + [ast.unparse(base).split(".")[-1] for base in node.bases]
+            if any(name.endswith("Strategy") for name in names):
+                unregistered.append(stem)
+                break
+    return unregistered
+
+
+
 # ---------------------------------------------------------------------------
 # M2: Strategy factory registration completeness
 # ---------------------------------------------------------------------------
@@ -286,56 +334,34 @@ class TestStrategyRegistrationCompleteness:
         assert issubclass(cls, BaseTrainingStrategy)
 
     def test_all_strategy_files_have_registration(self, factory_paths):
-        """Every non-base strategy file should have at least one registry entry."""
+        """Every module that defines a strategy class has a registry entry."""
         strategies_dir = SRC_ROOT / "infrastructure" / "training" / "strategies"
-        registered_modules = set()
-        for path in factory_paths.values():
-            module_path = path.rsplit(".", 1)[0]
-            # Extract just the filename part
-            parts = module_path.split(".")
-            if parts[-1] != "__init__":
-                registered_modules.add(parts[-1])
-
-        # Files that are infrastructure, not strategies themselves
-        INFRA_FILES = {
-            "__init__",
-            "base",
-            # "base_hooks" deleted in #1353 -- it was an identical, importerless
-            # second declaration of the four lifecycle hooks that base.py owns.
-            "lifecycle",
-            "simulator_builder",
-            "standard_strategy",
-            # Utility module exposing standalone IB-score helpers (no Strategy class);
-            # consumed by the active-acquisition strategy at runtime.
-            "ib_active_acquisition_nonlinear",
-        }
-
-        unregistered = []
-        for py_file in sorted(strategies_dir.glob("*.py")):
-            stem = py_file.stem
-            if stem in INFRA_FILES or stem.startswith("__"):
-                continue
-            # A module that defines no class at all cannot hold a strategy, so
-            # it is infrastructure by construction and needs no entry in the
-            # hand-written set above. `loss_folding.py` is the case that forced
-            # this: two pure functions, the SSOT for builder-image-loss folding,
-            # and it failed the check purely for not having been listed. The
-            # named set stays for modules that DO define a class without being a
-            # strategy (`base`, `standard_strategy`, ...), which cannot be
-            # derived this cheaply.
-            source = py_file.read_text(encoding="utf-8")
-            if not any(
-                line.startswith("class ") for line in source.splitlines()
-            ):
-                continue
-            if stem not in registered_modules:
-                unregistered.append(stem)
-
+        unregistered = _unregistered_strategy_modules(
+            strategies_dir, _registered_modules(factory_paths)
+        )
         assert not unregistered, (
             "Strategy files not registered in STRATEGY_CLASS_PATHS:\n"
             + "\n".join(f"  - {f}.py" for f in unregistered)
-            + "\nEither register them or mark as infrastructure."
+            + "\nRegister them, or list a base class in _STRATEGY_BASE_FILES."
         )
+
+    def test_an_unregistered_strategy_module_is_flagged(self, tmp_path):
+        """Planted: a strategy by its own name, and one only by its base's name."""
+        (tmp_path / "by_name.py").write_text("class PlantedStrategy:\n    pass\n")
+        (tmp_path / "by_base.py").write_text(
+            "from x import GANTrainingStrategy\n\n\nclass Planted(GANTrainingStrategy):\n    pass\n"
+        )
+        assert _unregistered_strategy_modules(tmp_path, set()) == ["by_base", "by_name"]
+        assert _unregistered_strategy_modules(tmp_path, {"by_base", "by_name"}) == []
+
+    def test_a_helper_module_needs_no_registration(self, tmp_path):
+        """A module whose classes are not strategies cannot hold a registry entry."""
+        (tmp_path / "helper.py").write_text(
+            "import torch.nn as nn\n\n\nclass RoundController:\n    pass\n\n\n"
+            "class Path(nn.Module):\n    pass\n"
+        )
+        (tmp_path / "functions.py").write_text("def f():\n    return 1\n")
+        assert _unregistered_strategy_modules(tmp_path, set()) == []
 
 
 # ---------------------------------------------------------------------------
@@ -353,7 +379,9 @@ class TestDeadStubFilesRemoved:
     )
     def test_stub_file_deleted(self, stub_path: Path):
         """Dead stub file must not exist."""
-        assert not stub_path.exists(), (
+        # A directory left holding only __pycache__ is a stale checkout, not the stub.
+        leftover = stub_path.is_dir() and not any(stub_path.rglob("*.py"))
+        assert leftover or not stub_path.exists(), (
             f"Dead stub file still exists: {stub_path.relative_to(SRC_ROOT)}\n"
             "This file was identified as dead code with zero importers."
         )
@@ -361,11 +389,8 @@ class TestDeadStubFilesRemoved:
     def test_no_imports_reference_deleted_stubs(self):
         """No source file should import from deleted stub modules."""
         deleted_modules = [
-            "spectramr.models.html_report_generator",
-            "spectramr.models.stability_analysis",
-            "spectramr.models.weight_initialization",
-            "spectramr.infrastructure.services.generation_3d_services",
-            "spectramr.data.datasets.wrappers",
+            "spectramr." + ".".join(p.relative_to(SRC_ROOT).with_suffix("").parts)
+            for p in DELETED_STUBS
         ]
         violations = []
         for py_file in SRC_ROOT.rglob("*.py"):

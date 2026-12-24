@@ -1,56 +1,50 @@
-"""Build a dataset loader's native index from an external manifest (Mechanism A).
+"""A self-indexed loader's native index from a manifest v1 (``data.source.index_path``).
 
-When an experiment selects a dataset via ``data.index_path:
-data/manifests/external/<id>.json``, the non-Cartesian / paired loaders
-(``bart_kspace``, ``ismrmrd_kspace``, ``oracle_bssfp``) build their index from the
-manifest's ``records[]`` + embedded ``data_root`` instead of re-globbing the disk.
-This makes ``index_path`` a genuinely *read* knob for every dataset family (no
-unread-knob facade — CLAUDE.md pitfall #15) and gives one SSOT for which files a
-run consumes (the populated manifest), removing the ``data_root``+glob duplication.
-
-The manifest is produced by ``scripts/data/gen_external_dataset_manifests.py
---populate`` (records are ``{'relative_path', 'file_id'}`` relative to
-``data_root``). This module is the pure path-construction half; per-file existence
-is enforced downstream by the dataset/reader.
+``bart_kspace``, ``ismrmrd_kspace`` and ``oracle_bssfp`` build their index from the manifest's
+records when ``data.source.index_path`` names one, instead of globbing ``data_root``. The
+manifest is read by ``spectramr_io`` (:func:`~spectramr.data.index.manifest_v1.read_v1`); this
+module only shapes the records into each loader's index. Per-file existence is enforced by the
+dataset's reader.
 """
 
 from __future__ import annotations
 
-import json
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from spectramr.data.metadata.path_resolver import PathResolver
+from spectramr.data.index.manifest_v1 import ManifestRead, read_v1
 
-__all__ = ["build_index_from_manifest", "read_external_manifest"]
+__all__ = ["build_index_from_manifest"]
+
+_KNOB = "data.source.index_path"
 
 
-def read_external_manifest(index_path: str | Path) -> dict[str, Any]:
-    """Load + validate a populated external manifest.
+def _paths(read: ManifestRead, *, file_pattern: str | None = None, **_: Any) -> list[str]:
+    recs = read.records
+    if file_pattern:
+        recs = [r for r in recs if file_pattern in Path(r["primary_path"]).stem]
+    return [r["primary_path"] for r in recs]
 
-    Raises ``FileNotFoundError`` if the manifest file is missing or its
-    ``records[]`` is empty (an empty record list means the extracted data was
-    never populated on the cluster — fail loud, never run on nothing), and
-    ``ValueError`` if it carries no ``data_root``.
-    """
-    p = Path(index_path)
-    if not p.is_file():
-        raise FileNotFoundError(f"external manifest not found: {p}")
-    manifest = json.loads(p.read_text())
-    data_root = manifest.get("data_root")
-    if not data_root:
+
+def _oracle(read: ManifestRead, *, oracle_b0_map: str | None = None, **_: Any) -> list[dict]:
+    if not oracle_b0_map:
         raise ValueError(
-            f"external manifest {p} has no 'data_root' (cannot resolve records). "
-            "In-house manifests use 'local_manifest' and a different load path."
+            "oracle_bssfp manifest index requires the shared b0_map from "
+            "data.oracle_bssfp.b0_map (the phase-cycled stack records pair "
+            "with one B0 reference under the manifest's data root)."
         )
-    records = manifest.get("records") or []
-    if not records:
-        raise FileNotFoundError(
-            f"external manifest {p} has an empty 'records[]' — the extracted data "
-            "was never populated. Run `gen_external_dataset_manifests.py --populate` "
-            "on the cluster where databases/external/ lives (no silent fallback)."
-        )
-    return manifest
+    b0 = str(read.root / oracle_b0_map)
+    return [{"stack": r["primary_path"], "b0_map": b0} for r in read.records]
+
+
+#: Loader file type -> the shape its index takes (flat paths, or oracle stack/B0 pairs).
+_SHAPES: dict[str, Callable[..., list[Any]]] = {
+    "bart": _paths,
+    "ismrmrd": _paths,
+    "twix": _paths,
+    "oracle_bssfp": _oracle,
+}
 
 
 def build_index_from_manifest(
@@ -60,44 +54,21 @@ def build_index_from_manifest(
     oracle_b0_map: str | None = None,
     file_pattern: str | None = None,
 ) -> list[Any]:
-    """Return the loader's native index from a populated external manifest.
+    """The loader's native index from the v1 manifest at ``index_path``.
 
-    - ``bart`` / ``ismrmrd`` / ``twix`` → ``[str(data_root / relative_path), ...]``
-      (the same flat-path shape ``build_bart_index`` / ``build_ismrmrd_index`` return;
-      the ``twix`` reader is ``spectramr.data.twix`` via ``TwixStrategy``).
-    - ``oracle_bssfp`` → ``[{'stack': ..., 'b0_map': ...}, ...]`` pairing each
-      stack record with the shared B0 map from the format sub-block
-      (``oracle_b0_map``, required for this format).
+    ``file_pattern`` keeps the bart/ismrmrd/twix records whose file stem contains it.
 
-    ``file_pattern`` (e.g. ``'b1map'``) restricts the bart/ismrmrd/twix records to
-    those whose ``relative_path`` stem contains it — the manifest analogue of the
-    ``build_bart_index`` glob filter. Without it a mixed-acquisition manifest
-    loads radial siblings into a Cartesian arm and crashes the canonicalizer
-    (F3 — ``data.bart.file_pattern`` was a read knob on the glob branch only,
-    pitfall #15).
-
-    Raises ``ValueError`` for an unsupported ``file_type`` (no silent fallback).
+    Raises:
+        ValueError: an unsupported ``file_type``, an empty manifest, or an oracle index without
+            its ``b0_map``; ``ManifestRefusedError`` for a missing, pickled or non-v1 manifest.
     """
-    manifest = read_external_manifest(index_path)
-    data_root = Path(PathResolver.resolve(manifest["data_root"]))
-    records = manifest["records"]
-
-    if file_type in ("bart", "ismrmrd", "twix"):
-        if file_pattern:
-            records = [r for r in records if file_pattern in Path(r["relative_path"]).stem]
-        return [str(data_root / r["relative_path"]) for r in records]
-
-    if file_type == "oracle_bssfp":
-        if not oracle_b0_map:
-            raise ValueError(
-                "oracle_bssfp manifest index requires the shared b0_map from "
-                "data.oracle_bssfp.b0_map (the phase-cycled stack records pair "
-                "with one absolute B0 reference)."
-            )
-        b0 = str(data_root / oracle_b0_map)
-        return [{"stack": str(data_root / r["relative_path"]), "b0_map": b0} for r in records]
-
-    raise ValueError(
-        f"build_index_from_manifest: unsupported file_type {file_type!r} "
-        "(supported: bart, ismrmrd, twix, oracle_bssfp)."
-    )
+    shape = _SHAPES.get(file_type)
+    if shape is None:
+        raise ValueError(
+            f"build_index_from_manifest: unsupported file_type {file_type!r} "
+            f"(supported: {', '.join(sorted(_SHAPES))})."
+        )
+    read = read_v1(index_path, knob=_KNOB)
+    if not read.records:
+        raise ValueError(f"{_KNOB}={str(index_path)!r} lists no records; nothing to load.")
+    return shape(read, oracle_b0_map=oracle_b0_map, file_pattern=file_pattern)

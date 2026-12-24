@@ -150,7 +150,7 @@ ENTRIES = (
             "min(1, theta / 0.05): fixed above a short ramp, so theta -> 0+ is continuous and only R "
             "grows over most of the axis (a threshold that ramps with theta competes with R and made "
             "the severity dip, measured over seeds). 20 ISTA iterations from the zero-filled image, "
-            "data consistency through fft_ops. Multislice runs the 2-D kernel per slice with one "
+            "data consistency on centred ortho FFTs. Multislice runs the 2-D kernel per slice with one "
             "ky mask, but the lambda reference p99 is the subject's, not each slice's; volumes use "
             "the 3-D Haar.",
         ),

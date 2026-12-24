@@ -74,18 +74,18 @@ def test_validation_pass_feeds_the_twin_the_marked_anatomy(monkeypatch) -> None:
     assert "val_marker_residual_after_magnitude" in scores
 
 
-def test_both_twin_call_sites_go_through_twin_input() -> None:
-    for fn in (
-        vfs.ConcreteVirtualFiducialStrategy._compute_losses_impl,
-        vfs.ConcreteVirtualFiducialStrategy._score_at_current_twin,
-    ):
-        assert "self._twin_input(" in inspect.getsource(fn)
+def test_the_twin_is_only_called_through_twin_input() -> None:
+    cls = vfs.ConcreteVirtualFiducialStrategy
+    assert "self._twin_input(" in inspect.getsource(cls._reconstruct)
+    for fn in (cls._compute_losses_impl, cls._score_at_current_twin):
+        source = inspect.getsource(fn)
+        assert "self._reconstruct(" in source and "self.simulator(" not in source
 
 
 def test_displacement_recovery_matches_the_twins_elastic_field() -> None:
     """Against the REAL twin (elastic motion, no B0/B1/noise-floor stages) the phase
     grid recovers the applied displacement along its gradient to well under a pixel."""
-    from spectramr.infrastructure.physics.digital_twin_simulator import DigitalTwinSimulator
+    from spectramr.infrastructure.physics.digital_twin.simulator import DigitalTwinSimulator
 
     torch.manual_seed(0)
     size = 64
@@ -93,7 +93,7 @@ def test_displacement_recovery_matches_the_twins_elastic_field() -> None:
         im_size=(size, size),
         enable_motion=True,
         motion_type="elastic",
-        motion_amplitude=1.5,
+        motion_amplitude_mm=1.5,
         enable_b0=False,
         enable_b1=False,
         snr_range=(1e4, 1e4),

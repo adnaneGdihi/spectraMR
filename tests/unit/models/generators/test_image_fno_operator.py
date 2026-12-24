@@ -10,28 +10,28 @@ from spectramr.models.generators.image_fno_operator import ImageFNOOperator
 
 @pytest.mark.unit
 def test_one_dimensional_shape_round_trip() -> None:
-    model = ImageFNOOperator(spatial_rank=1, n_layers=2, modes=4, dim=8)
+    model = ImageFNOOperator(spatial_rank=1, num_layers=2, modes=4, dim=8)
     out = model(torch.randn(2, 1, 32))
     assert out.shape == (2, 1, 32)
 
 
 @pytest.mark.unit
 def test_two_dimensional_shape_round_trip() -> None:
-    model = ImageFNOOperator(spatial_rank=2, n_layers=2, modes=4, dim=8)
+    model = ImageFNOOperator(spatial_rank=2, num_layers=2, modes=4, dim=8)
     out = model(torch.randn(2, 1, 32, 32))
     assert out.shape == (2, 1, 32, 32)
 
 
 @pytest.mark.unit
 def test_torchio_trailing_singletons_are_squeezed_to_the_declared_rank() -> None:
-    model = ImageFNOOperator(spatial_rank=1, n_layers=1, modes=4, dim=8)
+    model = ImageFNOOperator(spatial_rank=1, num_layers=1, modes=4, dim=8)
     x = torch.randn(2, 1, 32)
     torch.testing.assert_close(model(x.view(2, 1, 32, 1, 1)), model(x))
 
 
 @pytest.mark.unit
 def test_rank_mismatch_raises() -> None:
-    model = ImageFNOOperator(spatial_rank=1, n_layers=1, modes=4, dim=8)
+    model = ImageFNOOperator(spatial_rank=1, num_layers=1, modes=4, dim=8)
     with pytest.raises(ValueError, match="rank-1"):
         model(torch.randn(2, 1, 16, 16))
 
@@ -39,7 +39,7 @@ def test_rank_mismatch_raises() -> None:
 @pytest.mark.unit
 def test_spectral_weights_change_the_output() -> None:
     torch.manual_seed(0)
-    model = ImageFNOOperator(spatial_rank=2, n_layers=1, modes=4, dim=8)
+    model = ImageFNOOperator(spatial_rank=2, num_layers=1, modes=4, dim=8)
     x = torch.randn(1, 1, 32, 32)
     before = model(x).detach().clone()
     with torch.no_grad():

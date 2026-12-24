@@ -54,6 +54,10 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any
 
+from spectramr.infrastructure.training.optimizer_category_groups import (
+    require_category_parameters,
+    resolve_category_ratios,
+)
 from spectramr.infrastructure.training.optimizer_registry import (
     OptimizerRegistry,
     accepted_optimizer_kwargs,
@@ -137,6 +141,11 @@ class OptimizerSpec:
     dropped_defaults: tuple[str, ...] = ()
     #: Knobs the framework chose because the YAML left them unset (e.g. ``fused`` on CUDA).
     applied_defaults: tuple[str, ...] = ()
+    #: Parameter categories trained at weight_decay=0 (``optimizer.weight_decay_exclude``).
+    weight_decay_exclude: tuple[str, ...] = ()
+    #: ``get_differential_lr_param_groups`` kwargs of the declared categories
+    #: (``optimizer.category_groups``).
+    category_ratios: dict[str, float] = field(default_factory=dict)
 
     def as_provenance(self) -> dict[str, Any]:
         record: dict[str, Any] = {
@@ -165,6 +174,10 @@ class OptimizerSpec:
             record["dropped_defaults"] = list(self.dropped_defaults)
         if self.applied_defaults:
             record["applied_defaults"] = list(self.applied_defaults)
+        if self.weight_decay_exclude:
+            record["weight_decay_exclude"] = list(self.weight_decay_exclude)
+        if self.category_ratios:
+            record["category_groups"] = dict(self.category_ratios)
         return record
 
 
@@ -415,13 +428,6 @@ def _resolve_param_groups(
                 f"Top-level module prefixes are {available}. A key that matches "
                 "nothing would silently leave the arm on a uniform learning rate."
             )
-        if override.freeze:
-            # requires_grad_(False), not lr=0: a zero-LR group still accrues
-            # optimizer state and is still decoupled-weight-decayed by AdamW.
-            for param_name, param in named:
-                if assignment.get(param_name) == key:
-                    param.requires_grad_(False)
-            continue
         lr = (
             override.learning_rate
             if override.learning_rate is not None
@@ -478,7 +484,7 @@ def resolve_optimizer_spec(
 ) -> OptimizerSpec:
     """Resolve the config into an :class:`OptimizerSpec`. Pure; raises on conflict."""
     optimizer = _optimizer_block(optimization)
-    name = str(optimizer.type).lower()
+    name = str(optimizer.type)
     if OptimizerRegistry.get(name) is None:
         raise OptimizerConfigurationError(
             f"Unknown optimizer {name!r}. Available: {OptimizerRegistry.list_available()}."
@@ -486,9 +492,17 @@ def resolve_optimizer_spec(
 
     declared = _explicitly_set(optimizer)
     candidates, explicit = _candidate_kwargs(optimizer, declared)
+    critic_betas = getattr(optimizer, "discriminator_betas", None)
+    if role == "discriminator" and critic_betas is not None:
+        # Explicit, so an optimizer that takes no betas raises instead of dropping it.
+        candidates["betas"] = (float(critic_betas[0]), float(critic_betas[1]))
+        explicit.add("betas")
     forwarded, dropped = _partition_kwargs(name, candidates, explicit)
 
-    # Explicit per-optimizer LR (discriminator TTUR) wins over base * multiplier.
+    # Explicit per-optimizer LR (discriminator TTUR, generator_learning_rate) wins over base * multiplier.
+    generator_lr = getattr(optimizer, "generator_learning_rate", None)
+    if lr_override is None and role == "generator" and generator_lr is not None:
+        lr_override = generator_lr
     lr = (
         float(lr_override)
         if lr_override is not None
@@ -497,13 +511,33 @@ def resolve_optimizer_spec(
 
     # param_groups is keyed by the generator's named_parameters(); handed the
     # discriminator it raised on an unmatched prefix, or silently gave D the
-    # generator's per-group lr/weight decay/freeze on a matching one (#2308).
+    # generator's per-group lr/weight decay on a matching one (#2308).
     groups = _resolve_param_groups(
         optimizer,
         model if role == "generator" else None,
         base_lr=lr,
         base_weight_decay=float(forwarded.get("weight_decay", 0.0)),
     )
+
+    # Generator only, like param_groups: the categories are classified on the generator.
+    exclude = tuple(getattr(optimizer, "weight_decay_exclude", None) or ())
+    # The category groups are the generator's too.
+    category_block = optimizer
+    if role != "generator":
+        exclude = ()
+        category_block = None
+    if exclude and "weight_decay" not in forwarded:
+        raise OptimizerConfigurationError(
+            f"optimization.optimizer.weight_decay_exclude={list(exclude)} is declared, but "
+            f"optimizer {name!r} takes no weight_decay; there is no decay to exclude from."
+        )
+    if exclude and float(forwarded["weight_decay"]) <= 0:
+        raise OptimizerConfigurationError(
+            f"optimization.optimizer.weight_decay_exclude={list(exclude)} is declared, but "
+            f"weight_decay is {forwarded['weight_decay']}; there is no decay to exclude from."
+        )
+
+    category_ratios = resolve_category_ratios(category_block)
 
     lookahead_cfg = getattr(optimizer, "lookahead", None)
     lookahead = (
@@ -534,6 +568,8 @@ def resolve_optimizer_spec(
         role=role,
         dropped_defaults=dropped,
         applied_defaults=applied,
+        weight_decay_exclude=exclude,
+        category_ratios=category_ratios,
     )
 
 
@@ -575,14 +611,24 @@ def build_optimizer_from_spec(spec: OptimizerSpec, model_or_params: Any) -> Any:
     import torch.nn as nn
 
     params: Any
+    group_method = (
+        getattr(model_or_params, "get_differential_lr_param_groups", None)
+        if isinstance(model_or_params, nn.Module) and not spec.param_groups
+        else None
+    )
+    try:
+        require_category_parameters(group_method, spec.category_ratios)
+    except ValueError as exc:
+        raise OptimizerConfigurationError(str(exc)) from exc
     if spec.param_groups and isinstance(model_or_params, nn.Module):
         params = _param_group_dicts(spec, model_or_params)
         kwargs = {k: v for k, v in spec.params.items() if k != "weight_decay"}
     elif isinstance(model_or_params, nn.Module):
-        if hasattr(model_or_params, "get_differential_lr_param_groups"):
-            params = model_or_params.get_differential_lr_param_groups(
+        if group_method is not None:
+            params = group_method(
                 base_lr=spec.lr,
                 weight_decay=spec.params.get("weight_decay", 0.0),
+                **spec.category_ratios,
             )
         elif hasattr(model_or_params, "get_parameter_groups"):
             params = model_or_params.get_parameter_groups()
@@ -592,6 +638,23 @@ def build_optimizer_from_spec(spec: OptimizerSpec, model_or_params: Any) -> Any:
     else:
         params = model_or_params
         kwargs = dict(spec.params)
+
+    if spec.weight_decay_exclude:
+        if not isinstance(model_or_params, nn.Module):
+            raise OptimizerConfigurationError(
+                "optimization.optimizer.weight_decay_exclude needs the model to classify "
+                "parameters, but the optimizer was handed a bare parameter iterable."
+            )
+        from spectramr.infrastructure.training.weight_decay_exclusion import (
+            apply_weight_decay_exclusion,
+        )
+
+        params = apply_weight_decay_exclusion(
+            params,
+            model_or_params,
+            spec.weight_decay_exclude,
+            default_weight_decay=float(spec.params.get("weight_decay", 0.0)),
+        )
 
     optimizer = OptimizerRegistry.create(spec.name, params, lr=spec.lr, **kwargs)
 

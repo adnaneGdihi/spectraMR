@@ -18,25 +18,12 @@ except ImportError:  # pragma: no cover - sparse ops unavailable
 
 
 def _iter_parameters(module: nn.Module) -> Iterable[torch.nn.Parameter]:
-    """_iter_parameters.
-
-    Args:
-        module (nn.Module): Description.
-    Returns:
-        Iterable[torch.nn.Parameter]: Description.
-    """
     yield from module.parameters(recurse=False)
     for child in module.children():
         yield from _iter_parameters(child)
 
 
 def _convert_module_dtype(module: nn.Module, dtype: torch.dtype) -> None:
-    """_convert_module_dtype.
-
-    Args:
-        module (nn.Module): Description.
-        dtype (torch.dtype): Description.
-    """
     for param in _iter_parameters(module):
         if param.is_floating_point():
             param.data = param.data.to(dtype)
@@ -45,11 +32,6 @@ def _convert_module_dtype(module: nn.Module, dtype: torch.dtype) -> None:
 
 
 def _build_fp16_modules() -> tuple[type, ...]:
-    """_build_fp16_modules.
-
-    Returns:
-        tuple[type, ...]: Description.
-    """
     base: tuple[type, ...] = (
         nn.Conv1d,
         nn.Conv2d,

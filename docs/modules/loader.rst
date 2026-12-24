@@ -5,9 +5,8 @@ Asynchronous Data Loading
 
 **Where this lives:** ``src/spectramr/infrastructure/builders/directors/data_pipeline_director.py``
 (``DataPipelineDirector``, which resolves the policy) and
-``src/spectramr/infrastructure/builders/leaf/data_builders.py`` (``DataLoaderBuilder``,
-which constructs the loader). The data-SSOT rule confines loader construction to
-these builders — a higher layer never calls ``DataLoader(...)`` itself.
+``src/spectramr/data/plane/director_build.py``, which constructs the plane loaders.
+The data-SSOT rule confines loader construction to these — a higher layer never calls ``DataLoader(...)`` itself.
 
 High-Level Logic
 ----------------
@@ -32,15 +31,18 @@ Operational mechanisms:
     accelerator availability, because pinning is a no-op and a warning on a
     CPU-only run, and an explicit ``pin_memory: false`` is honoured rather than
     overwritten by a hardcoded ``True``.
-3.  **Prefetch depth.** ``data.loader.prefetch_factor`` (default ``2``) keeps
+3.  **Prefetch depth.** ``data.loader.prefetch_factor`` (default ``auto``: ``2`` on the plain route, one
+    queue refill on the patch-queue route) keeps
     ``prefetch_factor × num_workers`` samples in flight across all workers, so the
     GPU does not wait on Python overhead. ``persistent_workers`` (default
     ``True``) keeps worker processes alive between epochs, trading resident memory
     for the per-epoch respawn cost. It is forced off per loader where persistence
     cannot help or torch rejects it: a loader whose clamped worker count is ``0``
     (the validation default), and the single-pass loaders built by the inference,
-    ``make`` and ``data_utils`` paths. The TorchIO patch-queue path is unaffected,
-    because ``PrefetchingQueue`` does not pass persistence to its subject loader.
+    ``make`` and ``data_utils`` paths. On the patch-queue route the same flag keeps the
+    queue's subject workers alive across passes, and their draws equal those of freshly
+    spawned workers; an idle worker keeps its dataset copy and open file handles between
+    passes.
     The value each loader actually received is recorded as ``persistent`` beside
     its worker decision in the run provenance.
 4.  **Reserved cores.** ``data.loader.reserved_cores`` (default ``2``) withholds
@@ -60,7 +62,7 @@ Configuration
      loader:
        num_workers: 4          # a ceiling; clamped to this rank's core share
        pin_memory: true        # ANDed with accelerator availability
-       prefetch_factor: 2      # 2 x num_workers samples in flight
+       prefetch_factor: auto   # or an int: batches per worker (plain), subjects per worker (queue)
        persistent_workers: true   # forced off for 0-worker and single-pass loaders
        reserved_cores: 2          # ceiling = max(1, cpus_per_rank - reserved_cores)
 
@@ -74,9 +76,8 @@ Class Breakdown
 .. autoclass:: spectramr.infrastructure.builders.directors.data_pipeline_director.DataPipelineDirector
    :members:
 
-.. autoclass:: spectramr.infrastructure.builders.leaf.data_builders.DataLoaderBuilder
+.. automodule:: spectramr.data.plane.director_build
    :members:
-   :undoc-members:
 
 .. autoclass:: spectramr.config.schemas.data.DataLoaderConfigSchema
    :members:

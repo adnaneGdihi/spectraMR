@@ -412,6 +412,15 @@ class TestSecondPassDeclarations:
         assert not v.eligible
         assert v.reason is NotApplicableReason.MEASUREMENT_NOT_ROI_RESTRICTABLE
 
+    @pytest.mark.parametrize(
+        "key", ["intensity_quantile_dice_proxy", "intensity_quantile_dice_risk_proxy"]
+    )
+    def test_the_quantile_dice_proxies_are_not_restrictable(self, key: str) -> None:
+        # The proxy bins by intensity quantile of the whole image; inside a crop the
+        # quantiles are recomputed, so a restricted score is a different quantity.
+        assert policy_for(key).support is RoiSupport.NOT_RESTRICTABLE
+        assert not evaluate_eligibility(key, _blob_region()).eligible
+
 
 def _map_tier_keys() -> set[str]:
     from spectramr.core.metrics.regions import eligibility as elig

@@ -15,8 +15,11 @@ from spectramr.models.losses.weights import build_loss_weight_table
 
 
 def _declared(task: TaskType) -> dict[str, float]:
+    """Active declarations only: an explicit ``enable_<x>: false`` is a zero-weight entry."""
     config = LossRecommender().recommend(task_type=task).suggested_config
-    return {name: spec.weight for name, spec in build_loss_weight_table(config).items()}
+    return {
+        name: spec.weight for name, spec in build_loss_weight_table(config).items() if spec.enabled
+    }
 
 
 @pytest.mark.parametrize(
@@ -35,10 +38,11 @@ def test_a_disabled_recommendation_declares_no_weight() -> None:
     rs = LossRecommender().recommend(task_type=TaskType.SUPER_RESOLUTION, use_perceptual=False)
     config = rs.suggested_config
     assert config.reconstruction.enable_perceptual is False
-    assert "perceptual" not in build_loss_weight_table(config)
+    table = build_loss_weight_table(config)
+    assert "perceptual" not in table or not table["perceptual"].enabled
 
 
-def test_the_mse_alias_reaches_the_l2_flag() -> None:
+def test_the_denoising_l2_recommendation_reaches_the_l2_flag() -> None:
     config = LossRecommender().recommend(task_type=TaskType.DENOISING).suggested_config
     assert config.reconstruction.enable_l2 is True
     assert build_loss_weight_table(config)["l2"].weight == pytest.approx(1.0)

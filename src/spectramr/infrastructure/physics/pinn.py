@@ -224,12 +224,6 @@ class PINNModule(nn.Module):
     """Module for computing Physics-Informed losses."""
 
     def __init__(self, pde: PDE, weight: float = 1.0):
-        """__init__.
-
-        Args:
-            pde (PDE): Description.
-            weight (float): Description.
-        """
         super().__init__()
         self.pde = pde
         self.weight = weight
@@ -242,21 +236,7 @@ class PINNModule(nn.Module):
             coords: Optional coordinates.
 
         Returns:
-            Scalar loss value.
-
-        forward method for PINNModule.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            u (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            coords (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Scalar loss value."""
         residual = self.pde.compute_residual(u, coords if coords is not None else torch.empty(0))
         return self.weight * torch.mean(residual**2)
 

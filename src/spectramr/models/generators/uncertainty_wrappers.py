@@ -6,12 +6,15 @@ estimation in GAN-based MRI super-resolution models.
 """
 
 import logging
-from collections.abc import Callable
-from typing import Any
+from collections.abc import Callable, Mapping
+from typing import Any, ClassVar
 
 import torch
 from torch import nn
 
+from spectramr.config.schemas.child_node import ChildNode
+from spectramr.models.child_slots import ChildSlot
+from spectramr.models.factories.child_builder import build_child
 from spectramr.models.interfaces.models import IDiscriminator, IGenerator
 from spectramr.models.registry import register_model
 
@@ -26,12 +29,6 @@ class UncertaintyTrainingHook:
     """
 
     def __init__(self, n_mc_samples: int = 10, uncertainty_weight: float = 0.1):
-        """__init__.
-
-        Args:
-            n_mc_samples (int): Description.
-            uncertainty_weight (float): Description.
-        """
         self.n_mc_samples = n_mc_samples
         self.uncertainty_weight = uncertainty_weight
         self.uncertainty_history: list[float] = []
@@ -85,6 +82,7 @@ class UncertaintyTrainingHook:
         return self.uncertainty_history.copy()
 
 
+@register_model(name="uncertainty_wrapper", training_mode="reconstruction")
 class EnhancedUncertaintyWrapper(nn.Module):
     """Enhanced uncertainty wrapper with comprehensive uncertainty estimation.
 
@@ -92,30 +90,38 @@ class EnhancedUncertaintyWrapper(nn.Module):
     integration with training pipelines.
     """
 
+    child_slots: ClassVar[Mapping[str, ChildSlot]] = {
+        "base": ChildSlot(defaulted=frozenset({"in_channels", "out_channels"})),
+    }
+
     def __init__(
         self,
-        base_model: IGenerator | IDiscriminator,
+        base: ChildNode | Mapping[str, Any],
         mc_dropout_p: float = 0.1,
         use_deep_ensemble: bool = False,
-        n_ensemble: int = 5,
+        num_ensemble: int = 5,
         use_epistemic_uncertainty: bool = True,
         use_aleatoric_uncertainty: bool = False,
+        in_channels: int = 1,
+        out_channels: int = 1,
     ):
-        """__init__.
-
+        """
         Args:
-            base_model (Union[IGenerator, IDiscriminator]): Description.
-            mc_dropout_p (float): Description.
-            use_deep_ensemble (bool): Description.
-            n_ensemble (int): Description.
-            use_epistemic_uncertainty (bool): Description.
-            use_aleatoric_uncertainty (bool): Description.
+            base: ``{type, params}`` of the generator the wrapper adds uncertainty to; its
+                channels default to ``in_channels`` / ``out_channels``.
+            in_channels: Channels of the data; the base model's default input width.
+            out_channels: Channels of the target; the base model's default output width.
         """
         super().__init__()
-        self.base_model = base_model
+        self.base_model = build_child(
+            EnhancedUncertaintyWrapper,
+            "base",
+            base,
+            defaults={"in_channels": in_channels, "out_channels": out_channels},
+        )
         self.mc_dropout_p = mc_dropout_p
         self.use_deep_ensemble = use_deep_ensemble
-        self.n_ensemble = n_ensemble
+        self.n_ensemble = num_ensemble
         self.use_epistemic_uncertainty = use_epistemic_uncertainty
         self.use_aleatoric_uncertainty = use_aleatoric_uncertainty
 
@@ -171,11 +177,6 @@ class EnhancedUncertaintyWrapper(nn.Module):
 
         # Re-initialize weights with different random seed
         def init_weights(module: nn.Module) -> None:
-            """init_weights.
-
-            Args:
-                module (nn.Module): Description.
-            """
             if isinstance(module, (nn.Conv2d, nn.ConvTranspose2d, nn.Linear)):
                 nn.init.kaiming_normal_(
                     module.weight,
@@ -205,20 +206,7 @@ class EnhancedUncertaintyWrapper(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass with uncertainty estimation.
-
-        forward method for EnhancedUncertaintyWrapper.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass with uncertainty estimation."""
         if not self.uncertainty_enabled:
             return self.base_model.forward(x)
 
@@ -358,35 +346,11 @@ class MCDropout(nn.Module):
     """
 
     def __init__(self, p: float = 0.1):
-        """__init__.
-
-        Args:
-            p (float): Description.
-        """
         super().__init__()
         self.dropout = nn.Dropout(p)
         self.training = True  # Always in training mode for MC Dropout
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for MCDropout.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.dropout(x)
 
 
@@ -462,12 +426,6 @@ class MCDropoutGenerator(nn.Module, UncertaintyQuantificationMixin, IGenerator):
     """
 
     def __init__(self, base_generator: IGenerator, dropout_p: float = 0.1):
-        """__init__.
-
-        Args:
-            base_generator (IGenerator): Description.
-            dropout_p (float): Description.
-        """
         super().__init__()
         self.base_generator = base_generator
         self.mc_dropout = MCDropout(dropout_p)
@@ -479,20 +437,7 @@ class MCDropoutGenerator(nn.Module, UncertaintyQuantificationMixin, IGenerator):
         return f"MCDropout({self.base_generator.name})"
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass with optional MC dropout.
-
-        forward method for MCDropoutGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass with optional MC dropout."""
         x = self.mc_dropout(x)
         return self.base_generator.forward(x)
 
@@ -523,40 +468,20 @@ class DeepEnsembleGenerator(nn.Module):
     def __init__(
         self,
         generator_factory: Callable[..., nn.Module],
-        n_ensemble: int = 5,
+        num_ensemble: int = 5,
         generator_params: dict[str, Any] | None = None,
     ):
-        """__init__.
-
-        Args:
-            generator_factory (Callable[..., nn.Module]): Description.
-            n_ensemble (int): Description.
-            generator_params (Optional[dict[str, Any]]): Description.
-        """
         super().__init__()
-        self.n_ensemble = n_ensemble
+        self.n_ensemble = num_ensemble
         self.generator_params = generator_params or {}
 
         # Create ensemble members
         self.ensemble = nn.ModuleList(
-            [generator_factory(**self.generator_params) for _ in range(n_ensemble)],
+            [generator_factory(**self.generator_params) for _ in range(num_ensemble)],
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass through ensemble.
-
-        forward method for DeepEnsembleGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass through ensemble."""
         predictions = []
         for generator in self.ensemble:
             pred = generator.forward(x)
@@ -618,31 +543,12 @@ class UncertaintyAwareDiscriminator(nn.Module, UncertaintyQuantificationMixin):
     """
 
     def __init__(self, base_discriminator: IDiscriminator, dropout_p: float = 0.1):
-        """__init__.
-
-        Args:
-            base_discriminator (IDiscriminator): Description.
-            dropout_p (float): Description.
-        """
         super().__init__()
         self.base_discriminator = base_discriminator
         self.mc_dropout = MCDropout(dropout_p)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass with optional MC dropout.
-
-        forward method for UncertaintyAwareDiscriminator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass with optional MC dropout."""
         x = self.mc_dropout(x)
         return self.base_discriminator.forward(x)
 

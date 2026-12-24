@@ -21,7 +21,7 @@ import torch
 
 from spectramr.models.diffusion.kspace_process import paired_magnitude
 from spectramr.models.diffusion.reverse_hooks import prepare_reverse
-from spectramr.models.diffusion.reverse_physics import HOOKED_REVERSE_MODES
+from spectramr.models.diffusion.reverse_physics_constants import HOOKED_REVERSE_MODES
 from tests.unit.models.diffusion import _reverse_phantom as P
 
 pytestmark = pytest.mark.unit

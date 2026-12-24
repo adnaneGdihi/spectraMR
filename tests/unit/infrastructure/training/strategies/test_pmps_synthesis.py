@@ -10,6 +10,7 @@ import torch
 from torch import nn
 
 from spectramr.config.schemas.training.pmps import ProtocolSamplingConfig
+from spectramr.config.schemas.training.pmps_blocks import PairedSynthesisConfig
 from spectramr.infrastructure.training.schedulers.diffusion_scheduler import DiffusionScheduler
 from spectramr.infrastructure.training.strategies.pmps_synthesis import (
     protocol_pairs,
@@ -39,7 +40,6 @@ HF = {
 
 def stage_c_extras(tmp_path: Any, **overrides: Any) -> dict[str, Any]:
     extras: dict[str, Any] = {
-        "batch_size": 2,
         "n_synthetic_pairs": 3,
         "output_root": str(tmp_path / "pairs"),
         "output_format": "npz",
@@ -60,13 +60,18 @@ def stage_c_extras(tmp_path: Any, **overrides: Any) -> dict[str, Any]:
     return extras
 
 
-def test_validates_and_refuses_unknown_keys(tmp_path: Any) -> None:
-    cfg = require_paired_synthesis_config(SimpleNamespace(model_extra=stage_c_extras(tmp_path)))
+def stage_c_training(tmp_path: Any, **overrides: Any) -> SimpleNamespace:
+    block = PairedSynthesisConfig(**stage_c_extras(tmp_path, **overrides))
+    return SimpleNamespace(paired_synthesis=block, batch_size=2)
+
+
+def test_reads_the_typed_block_and_refuses_an_absent_or_misspelled_one(tmp_path: Any) -> None:
+    cfg = require_paired_synthesis_config(stage_c_training(tmp_path))
     assert cfg.tissue_prior.prediction_type == "sample"
-    with pytest.raises(ValueError, match="does not read"):
-        require_paired_synthesis_config(
-            SimpleNamespace(model_extra=stage_c_extras(tmp_path, n_synth=1))
-        )
+    with pytest.raises(ValueError, match="n_synth"):
+        stage_c_training(tmp_path, n_synth=1)
+    with pytest.raises(ValueError, match=r"training\.paired_synthesis"):
+        require_paired_synthesis_config(SimpleNamespace(paired_synthesis=None))
 
 
 def test_fixed_protocols_split_by_field_and_convert_flip_angle() -> None:

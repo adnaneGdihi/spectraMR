@@ -28,16 +28,6 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-try:
-    import h5py  # type: ignore
-except ImportError:
-    h5py = None
-
-try:
-    import nibabel as nib  # type: ignore
-except ImportError:
-    nib = None
-
 
 class ComplianceSeverity(Enum):
     """Severity levels for compliance issues."""
@@ -74,11 +64,6 @@ class ComplianceIssue:
     details: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        """to_dict.
-
-        Returns:
-            dict[str, Any]: Description.
-        """
         return {
             "severity": self.severity.name,
             "category": self.category,
@@ -101,11 +86,6 @@ class VariantStatus:
     issues: list[ComplianceIssue] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        """to_dict.
-
-        Returns:
-            dict[str, Any]: Description.
-        """
         return {
             "variant_type": self.variant_type,
             "path": self.path,
@@ -149,11 +129,6 @@ class DatasetComplianceReport:
     details: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        """to_dict.
-
-        Returns:
-            dict[str, Any]: Description.
-        """
         return {
             "dataset_key": self.dataset_key,
             "dataset_name": self.dataset_name,

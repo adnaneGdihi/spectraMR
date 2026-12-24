@@ -10,7 +10,6 @@ import torch.nn as nn
 
 from spectramr.models.blocks.block_registry import create_block
 from spectramr.models.interfaces.models import IGenerator
-from spectramr.models.reconstruction.unet import AttentionType, UNet
 from spectramr.models.registry import register_model
 
 
@@ -31,15 +30,11 @@ class UNetGenerator(IGenerator, nn.Module):
         out_channels: int = 1,
         bilinear: bool = False,
         output_activation: nn.Module | None = None,
-        **kwargs,
+        use_complex_conv: bool = False,
     ):
-        """__init__.
-
+        """
         Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            bilinear (bool): Description.
-            output_activation (Optional[nn.Module]): Description.
+            use_complex_conv (bool): Build the complex-valued double conv, down and up blocks.
         """
         super().__init__()
         self.in_channels = in_channels
@@ -56,7 +51,7 @@ class UNetGenerator(IGenerator, nn.Module):
         )
         assert isinstance(bilinear, bool), "bilinear must be a boolean"
 
-        self.use_complex_conv = kwargs.get("use_complex_conv", False)
+        self.use_complex_conv = use_complex_conv
 
         block_type = "unet_complex_double_conv" if self.use_complex_conv else "unet_double_conv"
         down_type = "unet_complex_down" if self.use_complex_conv else "unet_down"
@@ -90,28 +85,10 @@ class UNetGenerator(IGenerator, nn.Module):
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "unet"
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass through the UNet.
-
-        forward method for UNetGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass through the UNet."""
         x1 = self.inc(x)
         x2 = self.down1(x1)
         x3 = self.down2(x2)
@@ -139,56 +116,3 @@ class UNetGenerator(IGenerator, nn.Module):
     def get_parameter_count(self) -> int:
         """Count total parameters in the model."""
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
-
-
-class AttentionUNetGenerator(UNet):
-    """UNet Generator with integrated Attention mechanism.
-
-    Wraps the configurable UNet from spectramr.models.reconstruction.unet
-    pre-configured for attention.
-    """
-
-    def __init__(
-        self,
-        in_channels: int = 1,
-        out_channels: int = 1,
-        attention_type: str = "spatial",
-        **kwargs,
-    ):
-        # Map string attention type to Enum
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            attention_type (str): Description.
-        """
-        try:
-            attn_enum = AttentionType(attention_type.lower())
-        except ValueError as e:
-            valid = [a.value for a in AttentionType]
-            raise ValueError(
-                f"Unknown attention_type {attention_type!r}; expected one of {valid}"
-            ) from e
-
-        # Filter kwargs to match UNetConfig fields to avoid TypeErrors
-        # This is a robust way to handle "extra" kwargs passed by ModelFactory
-        valid_config_keys = UNet.__expected_kwargs__
-        config_kwargs = {k: v for k, v in kwargs.items() if k in valid_config_keys}
-
-        # Override/Set specific defaults for AttentionUNet
-        config_kwargs["in_channels"] = in_channels
-        config_kwargs["out_channels"] = out_channels
-        config_kwargs["use_attention"] = True
-        config_kwargs["attention_type"] = attn_enum
-
-        super().__init__(**config_kwargs)
-
-    @property
-    def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
-        return "attention_unet"

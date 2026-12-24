@@ -13,6 +13,8 @@ from typing import Any
 import torch
 from torch import nn
 
+from spectramr.core.compute_device import resolve_torch_device
+
 logger = logging.getLogger(__name__)
 
 
@@ -49,11 +51,6 @@ class AdaptiveUpdateScheduler:
     """
 
     def __init__(self, config: UpdateRatioConfig):
-        """__init__.
-
-        Args:
-            config (UpdateRatioConfig): Description.
-        """
         self.config = config
         self.stats_history = deque(maxlen=config.adaptation_window)
         self.current_d_updates = config.base_d_updates
@@ -127,25 +124,19 @@ class DynamicDiscriminatorTrainer:
         g_optimizer: torch.optim.Optimizer,
         d_optimizer: torch.optim.Optimizer,
         config: UpdateRatioConfig,
-        device: torch.device = torch.device(
-            "cuda" if torch.cuda.is_available() else "cpu",
-        ),
+        device: torch.device | None = None,
     ):
-        """__init__.
-
-        Args:
-            generator (nn.Module): Description.
-            discriminator (nn.Module): Description.
-            g_optimizer (torch.optim.Optimizer): Description.
-            d_optimizer (torch.optim.Optimizer): Description.
-            config (UpdateRatioConfig): Description.
-            device (torch.device): Description.
-        """
         self.generator = generator
         self.discriminator = discriminator
         self.g_optimizer = g_optimizer
         self.d_optimizer = d_optimizer
-        self.device = device
+        self.device = (
+            device
+            if device is not None
+            else torch.device(
+                resolve_torch_device(None, pipeline="train", source="DynamicDiscriminatorTrainer").device
+            )
+        )
 
         self.scheduler = AdaptiveUpdateScheduler(config)
         self.step_count = 0
@@ -318,7 +309,7 @@ def create_adaptive_trainer(
     if config is None:
         config = UpdateRatioConfig()
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = torch.device(resolve_torch_device(None, pipeline="train", source="create_dynamic_discriminator_trainer").device)
 
     # Move models to device
     generator = generator.to(device)

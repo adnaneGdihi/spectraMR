@@ -36,8 +36,8 @@ class TestTropicalSemiringConsistencyLoss:
         loss_fn = create_loss("tropical_semiring_consistency")
         assert isinstance(loss_fn, TropicalSemiringConsistencyLoss)
 
-    def test_registry_alias(self):
-        loss_fn = create_loss("tropical_mrf_consistency")
+    def test_registry_lookup(self):
+        loss_fn = create_loss("tropical_semiring_consistency")
         assert isinstance(loss_fn, TropicalSemiringConsistencyLoss)
 
     def test_registry_domain_is_image(self):

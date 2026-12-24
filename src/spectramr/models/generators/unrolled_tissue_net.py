@@ -98,7 +98,7 @@ class UnrolledTissueNet(nn.Module):
         in_channels: Must be 3, the [T1, T2, FLAIR] triplet in noise units.
         out_channels: Accepted for the registry contract; the output is the maps.
         base_channels: Width of the shared prior network.
-        iterations: Unrolled steps.
+        num_cascades: Unrolled steps.
         signal_floor: Noise-unit threshold of the voxels a gain is fitted on.
         rho_range, t1_range_ms, t2_range_ms: Bounds the maps are squashed into.
         initializer: ``conv`` (default) or ``contrast_transformer`` (B1: contrast
@@ -115,7 +115,7 @@ class UnrolledTissueNet(nn.Module):
         in_channels: int = 3,
         out_channels: int = 1,
         base_channels: int = 32,
-        iterations: int = 4,
+        num_cascades: int = 4,
         signal_floor: float = 3.0,
         rho_range: tuple[float, float] = (0.0, 1.0),
         t1_range_ms: tuple[float, float] = (50.0, 5000.0),
@@ -127,9 +127,9 @@ class UnrolledTissueNet(nn.Module):
         super().__init__()
         if in_channels != _N_CONTRASTS:
             raise ValueError(f"in_channels={in_channels}; the input is the 3-contrast triplet")
-        if iterations < 1:
-            raise ValueError(f"iterations={iterations}; at least one step is needed")
-        self.iterations = int(iterations)
+        if num_cascades < 1:
+            raise ValueError(f"num_cascades={num_cascades}; at least one step is needed")
+        self.iterations = int(num_cascades)
         self.signal_floor = float(signal_floor)
         self.checkpoint_iterations = bool(checkpoint_iterations)
         self._ranges = (tuple(rho_range), tuple(t1_range_ms), tuple(t2_range_ms))

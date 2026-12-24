@@ -289,9 +289,11 @@ class TestAdvancedKANPositionalEmbedding:
             patch("spectramr.models.blocks.embeddings.WavKANLayer", create=True),
             patch("spectramr.models.blocks.embeddings.KANLayer", create=True),
         ):
-            for kan_type in ["fast", "chebyshev", "wavelet", "standard"]:
+            for kan_type in ["fast", "chebyshev", "wavelet", "bspline"]:
                 embed = AdvancedKANPositionalEmbedding(dim=64, kan_type=kan_type)
                 assert embed.kan_type == kan_type
+            with pytest.raises(ValueError, match="Unknown kan_type"):
+                AdvancedKANPositionalEmbedding(dim=64, kan_type="standard")
 
     def test_forward_pass_single_sequence(self):
         """Test forward pass with single sequence."""

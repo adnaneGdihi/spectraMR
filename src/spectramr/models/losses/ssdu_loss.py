@@ -108,7 +108,7 @@ def _kspace_residual(
     return masked.pow(2).mean()
 
 
-@register_loss(name="ssdu", aliases=["SSDULoss"], domain="kspace")
+@register_loss(name="ssdu", domain="kspace")
 class SSDULoss(nn.Module):
     r"""Single-split SSDU loss.
 
@@ -158,26 +158,18 @@ class SSDULoss(nn.Module):
 
 @register_loss(
     name="multi_mask_ssdu",
-    aliases=["MultiMaskSSDULoss", "robust_ssdu"],
     domain="kspace",
 )
 class MultiMaskSSDULoss(nn.Module):
     r"""Multi-mask robust SSDU.
 
-    Averages the SSDU residual over a batch of independently-sampled
-    :math:`(\Lambda,\Theta)` partitions. Two usage patterns are
-    supported:
-
-    1. **Pre-rolled**: the strategy supplies ``context["theta_masks"]``
-       as a list of length :math:`N_{\text{masks}}` and the
-       reconstructor was already run :math:`N_{\text{masks}}` times,
-       producing ``prediction`` of shape
-       ``(N_masks, B, C, H, W)``. The loss then averages residuals.
-
-    2. **On-the-fly L1**: a simpler fallback used when only one
-       reconstruction is available — degenerates to single-split SSDU
-       averaged over multiple :math:`\Theta` masks (information leak,
-       provided as a warning for low-budget runs).
+    Averages the SSDU residual over independently-sampled
+    :math:`(\Lambda,\Theta)` partitions. The strategy runs the reconstructor
+    once per partition and supplies ``prediction`` stacked as
+    ``(N_masks, B, C, H, W)`` with ``context["theta_masks"]`` of the same
+    length, so every prediction is scored on the :math:`\Theta` its own input
+    never carried. A single prediction is refused: scoring it on several
+    :math:`\Theta` scores lines its input held.
 
     Args:
         norm: ``"l2"`` (default, paper) or ``"l1"``.
@@ -221,29 +213,16 @@ class MultiMaskSSDULoss(nn.Module):
         # A real accumulator: a complex prediction's own dtype would make the loss complex.
         real_dtype = prediction.real.dtype if prediction.is_complex() else prediction.dtype
         loss = prediction.new_zeros((), dtype=real_dtype)
-        # Pre-rolled: prediction has leading mask axis matching theta_masks
-        if prediction.dim() == 5 and prediction.shape[0] == len(theta_masks):
-            maps = context.get("coil_sensitivities")
-            for i, mk in enumerate(theta_masks):
-                pred_k = _predicted_kspace(prediction[i], maps)
-                diff = (pred_k - target_kspace) * _coerce_mask(mk, pred_k)
-                if self.norm == "l1":
-                    loss = loss + diff.abs().mean()
-                else:
-                    if diff.is_complex():
-                        diff = torch.view_as_real(diff)
-                    loss = loss + diff.pow(2).mean()
-            return loss / len(theta_masks)
-
-        if prediction.dim() == 5:
+        if prediction.dim() != 5 or prediction.shape[0] != len(theta_masks):
             raise ValueError(
-                f"MultiMaskSSDULoss got a pre-rolled prediction with {prediction.shape[0]} "
-                f"reconstructions but {len(theta_masks)} theta masks; they must pair one-to-one."
+                "MultiMaskSSDULoss needs a pre-rolled prediction (N_masks, B, C, H, W), one "
+                f"reconstruction per theta mask; got shape {tuple(prediction.shape)} for "
+                f"{len(theta_masks)} theta masks; they must pair one-to-one. One prediction "
+                "scored on several Theta is scored on lines its own input carried."
             )
-
-        # Single-prediction fallback: average over multiple holdouts
-        pred_k = _predicted_kspace(prediction, context.get("coil_sensitivities"))
-        for mk in theta_masks:
+        maps = context.get("coil_sensitivities")
+        for i, mk in enumerate(theta_masks):
+            pred_k = _predicted_kspace(prediction[i], maps)
             diff = (pred_k - target_kspace) * _coerce_mask(mk, pred_k)
             if self.norm == "l1":
                 loss = loss + diff.abs().mean()
@@ -251,4 +230,4 @@ class MultiMaskSSDULoss(nn.Module):
                 if diff.is_complex():
                     diff = torch.view_as_real(diff)
                 loss = loss + diff.pow(2).mean()
-        return loss / max(len(theta_masks), 1)
+        return loss / len(theta_masks)

@@ -56,7 +56,7 @@ class TestGraphAttentionBlockCanary:
     def test_canary_output_is_finite(self) -> None:
         block = GraphAttentionBlock(in_channels=16, out_channels=16, heads=4)
         block.eval()
-        x = torch.randn(2, 10, 16)
+        x = torch.randn(2, 20, 16)  # N > C: the block infers [B, N, C] only when N >= C
         out = block(x)
         assert torch.isfinite(out).all()
 
@@ -150,9 +150,9 @@ def test_concat_false_averages_heads() -> None:
         in_channels=8, out_channels=8, heads=3, concat_heads=False
     )
     block.eval()
-    x = torch.randn(1, 6, 8)
+    x = torch.randn(1, 12, 8)  # N > C, so the layout guess reads [B, N, C]
     out = block(x)
-    assert out.shape == (1, 6, 8)
+    assert out.shape == (1, 12, 8)
     assert torch.isfinite(out).all()
 
 

@@ -1,7 +1,6 @@
 r"""Schema for LCAH: Lipschitz-Certified Acquisition Hypernetwork (M3).
 
-Defines the ``training.acq_hypernetwork`` sub-block and the top-level
-``TrainingConfigAcqHypernetwork`` that mounts it. The strategy
+Defines the ``training.acq_hypernetwork`` sub-block. The strategy
 (:class:`~spectramr.infrastructure.training.strategies.hypernetwork_strategy.AcquisitionHypernetworkStrategy`)
 trains :class:`~spectramr.models.encoders.lcah_encoder.LCAHEncoder` -- a
 spectral-normalised hypernetwork emitting FiLM modulation for a target network,
@@ -18,22 +17,17 @@ networks spectral-normalised,
    \;\le\; L_w L_h\,\lVert\boldsymbol\varphi-\boldsymbol\varphi^\ast\rVert ,
 
 so the certified extrapolation radius is reportable at inference at no training
-cost. ``spectral_norm: false`` is permitted (it is a legitimate ablation) but the
-Tier-1 ``spectral_norm_enabled`` check warns, because the certificate is void
-without it.
+cost. ``model.model_kwargs.use_spectral_norm: false`` is permitted (it is a legitimate
+ablation) but the Tier-1 ``spectral_norm_enabled`` check warns, because the
+certificate is void without it.
 
-Mounting (mirrors M1 phys_residual_conformal): the typed wrapper is registered in
-``spectramr/config/schemas/training/__init__.py``::
-
-    from .acq_hypernetwork import TrainingConfigAcqHypernetwork
-    _MODE_DISPATCH["acq_hypernetwork"] = "TrainingConfigAcqHypernetwork"
 """
 
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .base import BaseTrainingConfigSchema
+from ..renames import reject_renamed_keys
 
 #: Canonical acquisition-vector layout, matching the SSOT
 #: ``ConditioningContext.acquisition`` ordering. Kept here so the schema, the
@@ -46,23 +40,21 @@ class AcqHypernetworkConfig(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
+    # `hyper_hidden` and `spectral_norm` duplicated model.model_kwargs, which builds the
+    # network; they are refused here, records in removals.py.
+    _reject_renamed = model_validator(mode="before")(
+        classmethod(reject_renamed_keys("training.acq_hypernetwork"))  # type: ignore[arg-type]
+    )
+
     hyper_layers: int = Field(
         default=2,
         ge=1,
         le=8,
         description="Depth of the hypernetwork h_psi mapping phi -> FiLM (gamma, beta).",
     )
-    hyper_hidden: int = Field(default=32, ge=1, description="Hypernetwork hidden width.")
     target_backbone: str = Field(
         default="lcah_encoder",
         description="Registered model name for the FiLM-modulated target f_theta.",
-    )
-    spectral_norm: bool = Field(
-        default=True,
-        description=(
-            "Spectral-normalise both networks. Required for the certificate to "
-            "be valid; false is an ablation only (Tier-1 warns)."
-        ),
     )
     lipschitz_target: float | None = Field(
         default=None,
@@ -95,16 +87,7 @@ class AcqHypernetworkConfig(BaseModel):
     )
 
 
-class TrainingConfigAcqHypernetwork(BaseTrainingConfigSchema):
-    """Top-level training config wrapper that mounts the LCAH sub-block."""
-
-    model_config = ConfigDict(extra="allow", protected_namespaces=())
-
-    acq_hypernetwork: AcqHypernetworkConfig
-
-
 __all__ = [
     "ACQUISITION_VECTOR_FIELDS",
     "AcqHypernetworkConfig",
-    "TrainingConfigAcqHypernetwork",
 ]

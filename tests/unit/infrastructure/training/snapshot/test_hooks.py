@@ -181,3 +181,91 @@ def test_every_tagged_class_is_a_module_that_declares_post() -> None:
         m = importlib.import_module(mod)
         for c in classes:
             assert getattr(m, c).snapshot_stage == "post", c
+
+
+class _Method(nn.Module):
+    """An adapter whose method calls its network directly, as an upstream diffusion object does."""
+
+    SNAPSHOT_NETWORK = "net"
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.net = _Net()
+
+    def forward(self, x: torch.Tensor):
+        return self.net(x)
+
+    def loss(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)[0].mean()
+
+
+def test_a_declared_network_called_directly_is_recorded_as_the_model() -> None:
+    """Without it the run records no model call: debug_snapshot_audit S5 on every baseline."""
+    adapter = _Method()
+    _hooks({"generator": _Wrapper(adapter)})
+    trace = st.SnapshotTrace(phase="train", step=0)
+    with st.active(trace):
+        adapter.loss(torch.ones(1, 2, 4, 4))
+    inp, _out = trace.stages
+    assert (inp.group, inp.name) == ("model", "input[generator]")
+    # Rendered by spectrum, not by the loader's authoritative k-space claim.
+    assert inp.views["arg.0"].kspace and not inp.views["arg.0"].authoritative
+
+
+def test_a_declared_network_inside_forward_records_one_call() -> None:
+    adapter = _Method()
+    _hooks({"generator": adapter})
+    trace = st.SnapshotTrace(phase="train", step=0)
+    with st.active(trace):
+        adapter(torch.ones(1, 2, 4, 4))
+    assert [s.name for s in trace.stages] == ["input[generator]", "output[generator]"]
+
+
+class _Conditioned(nn.Module):
+    def forward(self, x, *, kspace_measured, smaps, mask):
+        return x
+
+
+_KSPACE = View(kspace=True, authoritative=True, log_scaled=True)
+
+
+def test_a_mask_and_coil_maps_in_the_kwargs_are_not_rendered_as_a_spectrum() -> None:
+    """The stage view is the generator's; a spatial map or a mask must not inherit it."""
+    net = _Conditioned()
+    ModelHooks({"generator": net}, lambda kind: _KSPACE)
+    trace = st.SnapshotTrace(phase="val", step=0)
+    smaps = torch.complex(torch.rand(1, 4, 8, 8), torch.rand(1, 4, 8, 8))
+    with st.active(trace):
+        net(
+            torch.ones(1, 8, 8, 8),
+            kspace_measured=torch.ones(1, 8, 8, 8),
+            smaps=smaps,
+            mask=torch.ones(1, 8, 8, 8),
+        )
+    views = trace.stages[0].views
+    assert views["kw.smaps"] == View() and views["kw.mask"] == View()
+    assert views["arg.0"] == _KSPACE and views["kw.kspace_measured"] == _KSPACE
+
+
+class _LogDC(_DC):
+    def __init__(self, log_scaled: bool) -> None:
+        super().__init__()
+        self.log_scaled = log_scaled
+
+
+def _post_view(dc: nn.Module) -> View:
+    hooks = _hooks({})
+    hooks.attach_stages(dc)
+    trace = st.SnapshotTrace(phase="val", step=0)
+    with st.active(trace):
+        dc(torch.ones(1, 1, 2, 2))
+    return trace.stages[0].views["arg.0"]
+
+
+def test_a_post_stage_module_declares_its_own_log_state() -> None:
+    assert _post_view(_LogDC(True)) == View(kspace=True, log_scaled=True)
+    assert _post_view(_LogDC(False)) == View(kspace=True, log_scaled=False)
+
+
+def test_a_post_stage_module_without_a_log_state_keeps_the_plain_k_space_view() -> None:
+    assert _post_view(_DC()) == View(kspace=True)

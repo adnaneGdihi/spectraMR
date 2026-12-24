@@ -15,6 +15,7 @@ import pytest
 import torch
 
 from spectramr.infrastructure.services.metrics_tracker import MetricsTracker
+from tests.utils.png_fixture import open_png
 
 
 @pytest.fixture(autouse=True)
@@ -63,10 +64,10 @@ class TestMetricsTrackerImageSaving:
         )
 
     def test_image_directories_created(self, metrics_tracker_enabled, temp_metrics_dir):
-        """Test that image directories are created on initialization."""
+        """The two directories that are written to exist; no empty ``images/`` is left behind."""
         assert (temp_metrics_dir / "real_images").exists()
         assert (temp_metrics_dir / "fake_images").exists()
-        assert (temp_metrics_dir / "images").exists()
+        assert not (temp_metrics_dir / "images").exists()
 
     def test_save_images_batch_when_enabled(self, metrics_tracker_enabled):
         """Test that images ARE saved when save_images=True."""
@@ -360,9 +361,8 @@ class TestMetricsTrackerMultiChannelImageSaving:
         # — the RSS of two non-overlapping rectangular masks should yield
         # a structured grayscale image.
         import numpy as np
-        from PIL import Image as _PIL
 
-        with _PIL.open(real_paths[0]) as arr:
+        with open_png(real_paths[0]) as arr:
             pixels = np.asarray(arr).flatten()
         unique_values = len(np.unique(pixels))
         assert unique_values >= 2, "RSS of paired modalities must preserve structure"
@@ -423,12 +423,10 @@ class TestWhatABlackPngActuallyMeans:
     @staticmethod
     def _png(tracker, image):
         import numpy as np
-        from PIL import Image
-
         paths, _ = tracker.save_images_batch(
             real_images=image, fake_images=image, prefix="blk", epoch=0, step=0
         )
-        with Image.open(paths[0]) as arr:
+        with open_png(paths[0]) as arr:
             return np.asarray(arr)
 
     @pytest.mark.parametrize(
@@ -600,14 +598,12 @@ class TestTheFakeIsRenderedUnderTheRealsWindow:
     def _pair(tracker, real, fake, **kwargs):
         """Save one pair; return (real_px, fake_px, sidecar)."""
         import numpy as np
-        from PIL import Image
-
         real_paths, fake_paths = tracker.save_images_batch(
             real_images=real, fake_images=fake, prefix="cmp", epoch=0, step=0, **kwargs
         )
-        with Image.open(real_paths[0]) as arr:
+        with open_png(real_paths[0]) as arr:
             real_px = np.asarray(arr).astype(float)
-        with Image.open(fake_paths[0]) as arr:
+        with open_png(fake_paths[0]) as arr:
             fake_px = np.asarray(arr).astype(float)
         sidecar = json.loads(
             next(tracker.fake_images_dir.glob("*_render_windows.json")).read_text()

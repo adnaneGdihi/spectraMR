@@ -37,6 +37,7 @@ do not assume a uniform parse just because a name appears here.
 from __future__ import annotations
 
 import os
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 # Every env-var NAME lives in the sibling registry (300-LOC ceiling, NN20) and is
@@ -52,12 +53,13 @@ from spectramr.core.env_names import *  # noqa: F403
 # what this module consumes).
 from spectramr.core.env_names import (
     FORCE_CPU,
-    LOCAL_RANK,
-    SPECTRAMR_CACHE_ROOT,
-    SPECTRAMR_DATA_ROOT,
-    SPECTRAMR_SUPPRESS_CLINICAL_WARNING,
     PROJECT_ROOT,
-    RANK,
+    SPECTRAMR_CACHE_ROOT,
+    SPECTRAMR_DATA_BACKEND,
+    SPECTRAMR_DATA_ROOT,
+    SPECTRAMR_KERNELS,
+    SPECTRAMR_READER_BACKEND,
+    SPECTRAMR_SUPPRESS_CLINICAL_WARNING,
     WORLD_SIZE,
     XDG_CACHE_HOME,
 )
@@ -78,6 +80,7 @@ __all__ = [
     "as_bool",
     "as_int",
     "names",
+    "reject_retired_selector",
 ]
 
 
@@ -106,6 +109,50 @@ def as_bool(var: str, default: bool = False) -> bool:
     if v is None:
         return default
     return v.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def as_choice(
+    var: str,
+    allowed: Iterable[str],
+    default: str,
+    *,
+    kind: str,
+    environ: Mapping[str, str] | None = None,
+) -> str:
+    """The value of ``var`` when it names one of ``allowed``; ``default`` when unset.
+
+    Surrounding whitespace is ignored and case is not. Anything else raises, so a misspelt
+    selector never falls back to the default silently.
+    """
+    raw = (os.environ if environ is None else environ).get(var)
+    if raw is None:
+        return default
+    name = raw.strip()
+    options = sorted(allowed)
+    if name not in options:
+        raise ValueError(f"{var}={raw!r} is not a {kind}; allowed values: {options}")
+    return name
+
+
+#: Retired selector -> why it is gone, as worded in the refusal.
+_RETIRED_SELECTORS = {
+    SPECTRAMR_DATA_BACKEND: "the data-backend selector is retired: production loaders are "
+    "spectramr.data.plane.",
+    SPECTRAMR_KERNELS: "the data-kernel selector is retired: spectramr_io owns the ghosting "
+    "and spike kernels.",
+    SPECTRAMR_READER_BACKEND: "the python reader backend is retired: spectramr_io reads every "
+    "format and nothing falls back to h5py, nibabel, pydicom or SimpleITK.",
+}
+
+
+def reject_retired_selector(var: str, environ: Mapping[str, str] | None = None) -> None:
+    """Raise when the retired selector ``var`` is set to anything, empty included.
+
+    Its owning package calls it at import, so a launch script that still pins it fails.
+    """
+    value = (os.environ if environ is None else environ).get(var)
+    if value is not None:
+        raise ValueError(f"{var}={value!r} is set, but {_RETIRED_SELECTORS[var]} Unset {var}.")
 
 
 def as_int(var: str, default: int) -> int:

@@ -4,14 +4,20 @@ from __future__ import annotations
 
 import pytest
 import torch
-import torchio as tio
 
-from spectramr.data.transforms.registry import build_transform, transforms_producing
-from spectramr.data.transforms.synthetic_marker import SyntheticMarkerTransform
+import spectramr.data.plane as tio
+from spectramr.data.chain.registry import build_transform, transforms_producing
+from spectramr.data.plane.project.synthetic_marker import SyntheticMarkerTransform
+
+pytestmark = pytest.mark.usefixtures("plane_draws")
 
 
-def _subject(c: int = 1, h: int = 32, w: int = 32, d: int = 1) -> tio.Subject:
-    return tio.Subject(input=tio.ScalarImage(tensor=torch.rand(c, h, w, d) * 4.0))
+
+def _subject(
+    c: int = 1, h: int = 32, w: int = 32, d: int = 1, file_id: str | None = "vol_a"
+) -> tio.Subject:
+    meta = {} if file_id is None else {"file_id": file_id, "slice_index": 0}
+    return tio.Subject(input=tio.ScalarImage(tensor=torch.rand(c, h, w, d) * 4.0), **meta)
 
 
 def test_registered_as_producer_of_marker() -> None:
@@ -28,14 +34,30 @@ def test_marker_matches_input_and_peaks_at_amplitude() -> None:
     assert (marker > 0.5 * marker.max()).float().mean() < 0.2  # sparse dots, not a flood
 
 
-def test_seed_fixes_layout_and_none_redraws() -> None:
-    subj = _subject()
-    a = SyntheticMarkerTransform(seed=3)(subj)["marker"].data
-    b = SyntheticMarkerTransform(seed=3)(subj)["marker"].data
+def test_seed_fixes_one_layout_for_every_sample() -> None:
+    image = torch.rand(1, 32, 32, 1)
+    a, b = (
+        SyntheticMarkerTransform(seed=3)(
+            tio.Subject(input=tio.ScalarImage(tensor=image.clone()), file_id=fid)
+        )["marker"].data
+        for fid in ("vol_a", "vol_b")
+    )
     torch.testing.assert_close(a, b)
-    c1 = SyntheticMarkerTransform()(subj)["marker"].data
-    c2 = SyntheticMarkerTransform()(subj)["marker"].data
-    assert not torch.equal(c1, c2)
+
+
+def test_unseeded_layout_is_a_function_of_the_sample() -> None:
+    """The privileged teacher's marker is constant across epochs, and differs per sample."""
+    subj = _subject()
+    t = SyntheticMarkerTransform(run_seed=42)
+    first, again = t(subj)["marker"].data, t(subj)["marker"].data
+    torch.testing.assert_close(first, again, rtol=0, atol=0)
+    other = t(_subject(file_id="vol_b"))["marker"].data
+    assert not torch.equal(first, other)
+
+
+def test_unseeded_without_file_id_raises() -> None:
+    with pytest.raises(ValueError, match="file_id"):
+        SyntheticMarkerTransform()(_subject(file_id=None))
 
 
 def test_input_is_left_untouched() -> None:

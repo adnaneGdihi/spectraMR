@@ -31,7 +31,7 @@ from spectramr.infrastructure.services.metrics_tracker import MetricsTracker
 
 @pytest.fixture
 def tracker(tmp_path: Path) -> MetricsTracker:
-    return MetricsTracker(output_dir=str(tmp_path), model_type="diffusion")
+    return MetricsTracker(output_dir=str(tmp_path), model_type="diffusion", device="cpu")
 
 
 def _sweep(**metrics: float) -> list[dict]:
@@ -145,7 +145,32 @@ def test_only_the_image_dirs_that_get_written_are_created(tmp_path: Path):
     that the two live ones exist, is what makes this a gate: a re-added
     write-dead directory turns it red.
     """
-    MetricsTracker(output_dir=str(tmp_path), model_type="diffusion", save_images=True)
+    MetricsTracker(output_dir=str(tmp_path), model_type="diffusion", save_images=True, device="cpu")
 
     created = sorted(p.name for p in tmp_path.iterdir() if p.is_dir())
     assert created == ["fake_images", "real_images"]
+
+
+def test_compute_image_metrics_raises_on_unregistered_name(tracker: MetricsTracker) -> None:
+    """A misspelled metric name must fail loudly, not vanish at debug level."""
+    import torch
+
+    x = torch.rand(1, 1, 16, 16)
+    with pytest.raises(KeyError, match="not_a_metric"):
+        tracker.compute_image_metrics(x, x, ["psnr", "not_a_metric"])
+
+
+def test_auto_device_raises_without_an_accelerator_unless_cpu_is_opted_into(
+    tmp_path, monkeypatch
+) -> None:
+    import torch
+
+    from spectramr.core.compute_device import AcceleratorRequiredError
+    from spectramr.infrastructure.services.metrics_tracker import MetricsTracker
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: False, raising=False)
+    monkeypatch.delenv("FORCE_CPU", raising=False)
+    with pytest.raises(AcceleratorRequiredError):
+        MetricsTracker(output_dir=tmp_path, device="auto")
+    assert MetricsTracker(output_dir=tmp_path, device="cpu").device == "cpu"

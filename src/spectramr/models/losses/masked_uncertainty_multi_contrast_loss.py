@@ -31,14 +31,7 @@ import torch.nn as nn
 from spectramr.models.losses.registry import register_loss
 
 
-@register_loss(
-    name="masked_uncertainty_multi_contrast",
-    aliases=[
-        "MaskedUncertaintyMultiContrast",
-        "uncertainty_multi_contrast",
-        "kendall_gal_multi_contrast",
-    ],
-)
+@register_loss(name="masked_uncertainty_multi_contrast")
 class MaskedUncertaintyMultiContrastLoss(nn.Module):
     """Per-contrast uncertainty-weighted, foreground-masked L1.
 

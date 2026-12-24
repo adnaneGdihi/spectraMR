@@ -82,10 +82,6 @@ from .registry import register_ranker
 logger = logging.getLogger(__name__)
 
 
-def _empty(method: str) -> RankingResult:
-    return RankingResult(method=method, scores={}, ranks=[], diagnostics={})
-
-
 # ══════════════════════════════════════════════════════════════════════
 # DCMS — Differentiable Causal Mediation Score
 # (moved verbatim from scripts/sim2rank/causal_mediation.py)
@@ -667,7 +663,7 @@ def _cross_fit_regression(
     try:
         from sklearn.ensemble import HistGradientBoostingRegressor as _Reg
 
-        _kwargs = {"max_iter": 200, "max_depth": 6, "random_state": seed}
+        _kwargs: dict[str, float] = {"max_iter": 200, "max_depth": 6, "random_state": seed}
         _name = "HGBR"
     except ImportError:  # pragma: no cover
         from sklearn.linear_model import Ridge as _Reg
@@ -1154,17 +1150,17 @@ def _fit_per_rater_ordered_probit(
         if r_idx == 0:
             x0 = init_cuts.copy()
 
-            def _neg_ll(x: np.ndarray, q_=q_r, L_=L_r) -> float:
+            def _neg_ll(x: np.ndarray, q_: np.ndarray = q_r, likert_: np.ndarray = L_r) -> float:
                 cuts = np.sort(x)  # enforce ordering
-                return -_ordered_probit_loglik(cuts, 1.0, q_, L_)
+                return -_ordered_probit_loglik(cuts, 1.0, q_, likert_)
 
         else:
             x0 = np.concatenate([init_cuts, [1.0]])
 
-            def _neg_ll(x: np.ndarray, q_=q_r, L_=L_r) -> float:
+            def _neg_ll(x: np.ndarray, q_: np.ndarray = q_r, likert_: np.ndarray = L_r) -> float:
                 cuts = np.sort(x[:-1])
                 b = max(float(x[-1]), 1e-6)
-                return -_ordered_probit_loglik(cuts, b, q_, L_)
+                return -_ordered_probit_loglik(cuts, b, q_, likert_)
 
         # Identifiable box (see _CUTPOINT_BOUND / _BETA_BOUND). The reference rater has no
         # free β; a non-reference rater's last parameter is β, floored at 1e-6.
@@ -1735,7 +1731,7 @@ class DCMSRanker(BaseRanker):
 
     def rank(self, metric_set: MetricSet, dataset: MetricEvaluationDataset) -> RankingResult:
         if dataset.n_samples == 0:
-            return _empty(self.method_name)
+            return RankingResult.empty(self.method_name)
         names = metric_set.names()
         if self.task_performance is None:
             raise ValueError(
@@ -1844,7 +1840,7 @@ class ACSSRanker(BaseRanker):
 
     def rank(self, metric_set: MetricSet, dataset: MetricEvaluationDataset) -> RankingResult:
         if dataset.n_samples == 0:
-            return _empty(self.method_name)
+            return RankingResult.empty(self.method_name)
         names = metric_set.names()
         if self.likert is None:
             raise ValueError(
@@ -1942,7 +1938,7 @@ class HiBSLRanker(BaseRanker):
 
     def rank(self, metric_set: MetricSet, dataset: MetricEvaluationDataset) -> RankingResult:
         if dataset.n_samples == 0:
-            return _empty(self.method_name)
+            return RankingResult.empty(self.method_name)
         names = metric_set.names()
         obs = self.observations
         if obs is None:

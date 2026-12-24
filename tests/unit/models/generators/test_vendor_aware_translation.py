@@ -9,7 +9,7 @@ import torch
 
 from spectramr.models.generators.vendor_aware_translation import VendorAwareTranslation
 
-_TINY = {"base_channels": 4, "depth": 2, "acquisition_embedding_dim": 8, "n_vendors": 2}
+_TINY = {"base_channels": 4, "depth": 2, "acquisition_embedding_dim": 8, "num_vendors": 2}
 
 
 def _factory():

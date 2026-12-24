@@ -66,7 +66,7 @@ from .deep_image_prior import DeepImagePriorGenerator
 from .deeponet_generator import DeepONetGenerator
 from .diffdeur import DiffDeuR
 from .diffusion_sr_generator import DiffusionSRGenerator
-from .digital_twin_simulator import DigitalTwinSimulator
+from .digital_twin_simulator import PatientDigitalTwinGenerator  # noqa: E402
 from .disentangled_mri import DisentangledMRI
 from .edsr_generator import EDSRGenerator
 from .efficient_transformer import EfficientTransformerGenerator
@@ -259,7 +259,7 @@ from .unet3d_generator import UNet3DGenerator
 from .unet_2_5d_generator import UNet2_5DGenerator
 
 # Core verified generators
-from .unet_generator import AttentionUNetGenerator, UNetGenerator
+from .unet_generator import UNetGenerator  # noqa: E402
 from .unetr_generator import UNETRGenerator
 from .universal_multitask import (
     UniversalMultitaskDualContrastGenerator,
@@ -373,7 +373,7 @@ __all__ = [
     "DeepONetGenerator",
     "DiffDeuR",
     "DiffusionSRGenerator",
-    "DigitalTwinSimulator",
+    "PatientDigitalTwinGenerator",
     "DisentangledMRI",
     "EDSRGenerator",
     "EfficientTransformerGenerator",
@@ -436,7 +436,6 @@ __all__ = [
     "UNet2_5DGenerator",
     "UnrolledTissueNet",
     "MaskedContrastUNet",
-    "AttentionUNetGenerator",
     "UNETRGenerator",
     "UnrolledReconstructionGenerator",
     "VAE3DGenerator",
@@ -560,6 +559,25 @@ __all__ = [
     "ConditionalContinualVAEGenerator",
     "RLAcquisitionAgent",
     "SurgeryLoopAgent",
+    # Re-exported (imported above; listed so the public surface is explicit)
+    "AutoencoderPretrainGenerator",
+    "BlochParameterBottleneckGenerator",
+    "BlochLRSAttentionUNet",
+    "LanczosAttentionUNet",
+    "MPSAttentionUNet",
+    "TJLMRFEstimator",
+    "ToeplitzAttentionUNet",
+    "HeisenbergReconUNet",
+    "HyperbolicCineUNet",
+    "CounterfactualHealthyGenerator",
+    "CrossContrastCrossDomainGenerator",
+    "HypernetworkContrastGenerator",
+    "LatentDiffusionWithResidualHead",
+    "SIRENUniversalGenerator",
+    "SLATVAESlabToVolumeGenerator",
+    "SparseVAESlabToVolumeGenerator",
+    "UniversalMultitaskDualContrastGenerator",
+    "XDTA",
 ]
 
 # =========================================================================

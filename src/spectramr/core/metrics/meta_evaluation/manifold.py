@@ -16,6 +16,8 @@ from dataclasses import dataclass
 
 import torch
 
+from spectramr.core.rank_select import argsort, topk
+
 
 @dataclass
 class ManifoldConfig:
@@ -55,8 +57,7 @@ def build_knn_graph(
     sq = torch.cdist(embeddings.float(), embeddings.float(), p=2) ** 2
     # k-NN truncation per row.
     k = min(config.k_neighbors + 1, n)
-    knn_vals, knn_idx = torch.topk(-sq, k=k, dim=1)
-    knn_vals = -knn_vals  # smallest squared distances
+    knn_vals, knn_idx = topk(sq.detach(), k, dim=1, largest=False)
     # Use the kth-NN distances (excluding self) as the bandwidth pool.
     pool = knn_vals[:, 1:].flatten() if k > 1 else knn_vals.flatten()
     epsilon = config.epsilon if config.epsilon is not None else _auto_epsilon(pool)
@@ -91,7 +92,7 @@ def diffusion_eigenstructure(
     deg_inv_sqrt = torch.where(deg > 0, deg.pow(-0.5), torch.zeros_like(deg))
     sym = deg_inv_sqrt.unsqueeze(1) * weights * deg_inv_sqrt.unsqueeze(0)
     eigvals, eigvecs = torch.linalg.eigh(sym)
-    order = torch.argsort(eigvals, descending=True)
+    order = argsort(eigvals, descending=True)
     eigvals = eigvals[order]
     eigvecs = eigvecs[:, order]
     n_eigen = min(n_eigen, n)

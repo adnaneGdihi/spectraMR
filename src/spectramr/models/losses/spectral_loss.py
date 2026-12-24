@@ -6,7 +6,7 @@ from spectramr.infrastructure.physics.fft_ops import fft2c
 from spectramr.models.losses.registry import register_loss
 
 
-@register_loss(name="log_spectral", aliases=["LogSpectralLoss"], domain="agnostic")
+@register_loss(name="log_spectral", domain="agnostic")
 class LogSpectralLoss(nn.Module):
     r"""Log-Spectral Distance Loss.
 
@@ -33,32 +33,12 @@ class LogSpectralLoss(nn.Module):
         \mathcal{L}_{LogSpectral} = \| \log(|\hat{k}| + \epsilon) - \log(|k| + \epsilon) \|_1"""
 
     def __init__(self, eps: float = 1.0, skip_fft: bool = False):
-        """__init__.
-
-        Args:
-            eps (float): Description.
-            skip_fft (bool): Description.
-        """
         super().__init__()
         self.eps = eps
         self.skip_fft = skip_fft
 
     def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        """Compute Log-Spectral loss.
-
-        forward method for LogSpectralLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            pred (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Compute Log-Spectral loss."""
         # Handle complex inputs (convert to complex tensor if needed)
         pred_c = self._to_complex(pred)
         target_c = self._to_complex(target)

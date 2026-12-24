@@ -36,7 +36,7 @@ def _build(in_ch: int = 1, out_ch: int = 1) -> TALLSuperResolution:
         out_channels=out_ch,
         order=_ORDER,
         dim=8,
-        n_layers=2,
+        num_layers=2,
         d_state=8,
     )
 

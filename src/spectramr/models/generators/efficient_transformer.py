@@ -15,6 +15,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from spectramr.core.compute_device import resolve_torch_device
+from spectramr.core.device_backend import memory_backend
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.lora import LoRAAdapter
 from spectramr.models.registry import register_model
@@ -30,13 +32,6 @@ class LinearAttention(nn.Module):
     """Linear attention mechanism for efficient computation."""
 
     def __init__(self, dim: int, num_heads: int = 8, qkv_bias: bool = False):
-        """__init__.
-
-        Args:
-            dim (int): Description.
-            num_heads (int): Description.
-            qkv_bias (bool): Description.
-        """
         super().__init__()
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
@@ -53,25 +48,6 @@ class LinearAttention(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for LinearAttention.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         B, N, C = x.shape
 
         # Generate Q, K, V
@@ -111,14 +87,6 @@ class ChunkedSelfAttention(nn.Module):
         chunk_size: int = 1024,
         qkv_bias: bool = False,
     ):
-        """__init__.
-
-        Args:
-            dim (int): Description.
-            num_heads (int): Description.
-            chunk_size (int): Description.
-            qkv_bias (bool): Description.
-        """
         super().__init__()
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
@@ -129,25 +97,6 @@ class ChunkedSelfAttention(nn.Module):
         self.proj = nn.Linear(dim, dim)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for ChunkedSelfAttention.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         B, N, C = x.shape
 
         # Generate Q, K, V
@@ -189,17 +138,6 @@ class EfficientTransformerBlock(nn.Module):
         chunk_size: int = 1024,
         qkv_bias: bool = False,
     ):
-        """__init__.
-
-        Args:
-            dim (int): Description.
-            num_heads (int): Description.
-            mlp_ratio (float): Description.
-            use_lora (bool): Description.
-            use_linear_attn (bool): Description.
-            chunk_size (int): Description.
-            qkv_bias (bool): Description.
-        """
         super().__init__()
         self.norm1 = nn.LayerNorm(dim)
         self.norm2 = nn.LayerNorm(dim)
@@ -226,25 +164,6 @@ class EfficientTransformerBlock(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # Multi-head self-attention with residual connection
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for EfficientTransformerBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         attn_out = self.attn(self.norm1(x))
 
         if self.use_lora:
@@ -271,7 +190,7 @@ class EfficientTransformerGenerator(nn.Module):
         self,
         in_channels: int = 1,
         out_channels: int = 1,
-        embed_dim: int = 768,
+        embedding_dim: int = 768,
         depth: int = 12,
         num_heads: int = 12,
         mlp_ratio: float = 4.0,
@@ -281,44 +200,29 @@ class EfficientTransformerGenerator(nn.Module):
         patch_size: int = 16,
         upscale_factor: int = 4,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            embed_dim (int): Description.
-            depth (int): Description.
-            num_heads (int): Description.
-            mlp_ratio (float): Description.
-            use_lora (bool): Description.
-            use_linear_attn (bool): Description.
-            chunk_size (int): Description.
-            patch_size (int): Description.
-            upscale_factor (int): Description.
-        """
         super().__init__()
         self.patch_size = patch_size
         self.upscale_factor = upscale_factor
-        self.embed_dim = embed_dim
+        self.embed_dim = embedding_dim
 
         # Patch embedding
         self.patch_embed = nn.Conv2d(
             in_channels,
-            embed_dim,
+            embedding_dim,
             kernel_size=patch_size,
             stride=patch_size,
         )
 
         # Position embedding
         self.num_patches = (256 // patch_size) ** 2  # Assuming 256x256 input
-        self.pos_embed = nn.Parameter(torch.zeros(1, self.num_patches, embed_dim))
+        self.pos_embed = nn.Parameter(torch.zeros(1, self.num_patches, embedding_dim))
         self.pos_drop = nn.Dropout(0.1)
 
         # Transformer blocks
         self.blocks = nn.ModuleList(
             [
                 EfficientTransformerBlock(
-                    dim=embed_dim,
+                    dim=embedding_dim,
                     num_heads=num_heads,
                     mlp_ratio=mlp_ratio,
                     use_lora=use_lora,
@@ -329,29 +233,29 @@ class EfficientTransformerGenerator(nn.Module):
             ],
         )
 
-        self.norm = nn.LayerNorm(embed_dim)
+        self.norm = nn.LayerNorm(embedding_dim)
 
         # Reconstruction head
         self.reconstruction = nn.Sequential(
             nn.ConvTranspose2d(
-                embed_dim,
-                embed_dim // 2,
+                embedding_dim,
+                embedding_dim // 2,
                 kernel_size=upscale_factor,
                 stride=upscale_factor,
             ),
             nn.ReLU(inplace=True),
-            nn.Conv2d(embed_dim // 2, out_channels, 3, padding=1),
+            nn.Conv2d(embedding_dim // 2, out_channels, 3, padding=1),
         )
 
-        # Weight initialization handled by centralized weight_initialization module
+        # No-op: the layers keep PyTorch's default initialisation.
         pass
 
     def initialize_weights(self):
-        """Weight initialization handled by centralized weight_initialization module."""
+        """No-op: the layers keep PyTorch's default initialisation."""
         pass
 
     def _init_weights(self, m):
-        """Weight initialization handled by centralized weight_initialization module."""
+        """No-op: the layers keep PyTorch's default initialisation."""
         pass
 
     def get_parameter_count(self) -> int:
@@ -359,25 +263,6 @@ class EfficientTransformerGenerator(nn.Module):
         return sum(p.numel() for p in self.parameters())
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for EfficientTransformerGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         B, C, H, W = x.shape
 
         # Patch embedding
@@ -433,22 +318,11 @@ class EfficientTransformerGeneratorWrapper(nn.Module, IGenerator):
         use_linear_attn: bool = False,
         **kwargs,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            embed_dim (int): Description.
-            depth (int): Description.
-            num_heads (int): Description.
-            use_lora (bool): Description.
-            use_linear_attn (bool): Description.
-        """
         super().__init__()
         self.generator = EfficientTransformerGenerator(
             in_channels=in_channels,
             out_channels=out_channels,
-            embed_dim=embed_dim,
+            embedding_dim=embed_dim,
             depth=depth,
             num_heads=num_heads,
             use_lora=use_lora,
@@ -457,25 +331,6 @@ class EfficientTransformerGeneratorWrapper(nn.Module, IGenerator):
         )
 
     def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for EfficientTransformerGeneratorWrapper.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.generator(x)
 
     def generate(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
@@ -528,7 +383,7 @@ def create_efficient_transformer_generator(
 # Example usage and testing
 if __name__ == "__main__":
     # Test the efficient transformer generator
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = torch.device(resolve_torch_device("auto", pipeline="demo", source="__main__").device)
 
     # Create generator with memory-efficient settings
     generator = create_efficient_transformer_generator(
@@ -554,8 +409,9 @@ if __name__ == "__main__":
     logger.debug(f"Parameter count: {generator.get_parameter_count():,}")
 
     # Test memory usage during training
-    if torch.cuda.is_available():
-        torch.cuda.reset_peak_memory_stats()
+    backend = memory_backend()
+    if backend is not None:
+        backend.reset_peak_memory_stats()
         generator.train()
 
         # Forward pass with gradient computation
@@ -563,5 +419,5 @@ if __name__ == "__main__":
         loss = output.mean()
         loss.backward()
 
-        memory_used = torch.cuda.max_memory_allocated() / 1024**2  # MB
+        memory_used = backend.max_memory_allocated() / 1024**2  # MB
         logger.debug(".1f")

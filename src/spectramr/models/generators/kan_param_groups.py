@@ -1,47 +1,22 @@
 """The KAN parameter group: its ratios, its membership and its provenance record.
 
-``kan_lr_ratio`` and ``kan_weight_decay_ratio`` scale the learning rate and weight
-decay of the B-spline coefficients, ``KANLayer.spline_weight``, and of nothing else
-(#2105). Selecting whole KAN-tagged blocks put 25.9 % of the reference arm's model on
+``optimization.optimizer.category_groups.kan_spline`` scales the learning rate and
+weight decay of the B-spline coefficients, ``KANLayer.spline_weight``, and of nothing
+else (#2105). Selecting whole KAN-tagged blocks put 25.9 % of the reference arm's model on
 the reduced LR, so the KAN-vs-MLP matrix confounded the gate's parameterisation with
 a 10x learning rate on the attention block. Base weights, gates and biases stay at
-the base LR. The ratios are validated by :func:`resolve_kan_param_group_ratios`,
-which the build and the audit share.
+the base LR. The ratios are resolved by ``optimizer_category_groups``.
 """
 
 from __future__ import annotations
 
-import math
-from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from torch import nn
 
-#: The model_kwargs keys this module owns, with the value each takes when undeclared.
-KAN_RATIO_DEFAULTS: dict[str, float] = {"kan_lr_ratio": 1.0, "kan_weight_decay_ratio": 1.0}
-
 #: The key the KAN group's record is stamped under, inside ``provenance["model"]``.
 KAN_PARAM_GROUP_PROVENANCE_KEY = "kan_param_group"
-
-
-def _ratio(key: str, value: Any) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(
-            f"model_kwargs.{key} must be a positive number, got {value!r} ({type(value).__name__})."
-        )
-    ratio = float(value)
-    if not math.isfinite(ratio) or ratio <= 0:
-        raise ValueError(f"model_kwargs.{key} must be a positive finite number, got {ratio!r}.")
-    return ratio
-
-
-def resolve_kan_param_group_ratios(model_kwargs: Mapping[str, Any]) -> tuple[float, float]:
-    """``(kan_lr_ratio, kan_weight_decay_ratio)``; raises ``ValueError`` on a malformed value."""
-    # Literal reads: the model_kwargs read census collects ``.get("...")`` string literals.
-    lr = _ratio("kan_lr_ratio", model_kwargs.get("kan_lr_ratio", 1.0))
-    wd = _ratio("kan_weight_decay_ratio", model_kwargs.get("kan_weight_decay_ratio", 1.0))
-    return lr, wd
 
 
 def kan_spline_coefficients(model: nn.Module) -> list[nn.Parameter]:
@@ -102,8 +77,6 @@ def build_kan_param_groups(
 
 __all__ = [
     "KAN_PARAM_GROUP_PROVENANCE_KEY",
-    "KAN_RATIO_DEFAULTS",
     "build_kan_param_groups",
     "kan_spline_coefficients",
-    "resolve_kan_param_group_ratios",
 ]

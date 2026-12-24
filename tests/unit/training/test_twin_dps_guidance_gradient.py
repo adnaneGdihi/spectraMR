@@ -53,7 +53,7 @@ def twin_dps_stub(marker_template: Path) -> TwinLikelihoodDPSStrategy:
     strat.phase_stego_basis = "fourier"
     strat.guidance_callback_interval = 1
     strat._marker_template_path = str(marker_template)
-    strat._marker_template = None
+    strat._marker_template = {}
     strat._marker_score_loss = PhaseStegoScoreLoss(
         sigma_M=strat.sigma_M, basis=strat.phase_stego_basis
     )
@@ -110,7 +110,7 @@ class TestComputeGuidanceGradient:
             strat.phase_stego_basis = "fourier"
             strat.guidance_callback_interval = 1
             strat._marker_template_path = str(marker_template)
-            strat._marker_template = None
+            strat._marker_template = {}
             strat._marker_score_loss = PhaseStegoScoreLoss(
                 sigma_M=strat.sigma_M, basis=strat.phase_stego_basis
             )
@@ -164,3 +164,15 @@ class TestComputeGuidanceGradient:
         grad_scaled = twin_dps_stub.compute_guidance_gradient(x_t, _scaled_tweedie)
         # The two gradients must differ (different functions of x_t).
         assert not torch.allclose(grad_id, grad_scaled, atol=1e-4)
+
+
+def test_the_marker_template_is_read_once_per_device(twin_dps_stub, monkeypatch) -> None:
+    from spectramr.infrastructure.training.strategies import twin_dps_strategy as mod
+
+    twin_dps_stub._marker_template = {}
+    reads = []
+    real = mod.read_tensor_native
+    monkeypatch.setattr(mod, "read_tensor_native", lambda p: reads.append(p) or real(p))
+    cpu = torch.device("cpu")
+    first = twin_dps_stub._load_marker_template(cpu)
+    assert twin_dps_stub._load_marker_template(cpu) is first and len(reads) == 1

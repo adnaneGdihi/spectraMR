@@ -44,6 +44,7 @@ from typing import Any
 __all__ = [
     "WRAPPER_ATTRS",
     "WRAPPER_PREFIXES",
+    "has_buffers_or_dropout",
     "is_wrapped",
     "strip_wrapper_prefixes",
     "unwrap_model",
@@ -110,6 +111,27 @@ def unwrap_model[T](model: T) -> T:
         else:
             return inner  # type: ignore[no-any-return]
     return inner  # type: ignore[no-any-return]
+
+
+def uncompiled(model: Any) -> Any:
+    """The module under a ``torch.compile`` wrapper, which hides the type of what it wraps.
+
+    For a type check on a wrapper (FSDP root, DDP): :func:`unwrap_model` would peel those too.
+    """
+    return getattr(model, "_orig_mod", model)
+
+
+def has_buffers_or_dropout(module: Any) -> bool:
+    """True when skipping a forward of ``module`` could change a run.
+
+    A forward may update buffers (norm statistics, spectral-norm vectors) and advances the
+    random stream through dropout. Noise drawn by a functional call is not visible here.
+    """
+    from torch.nn.modules.dropout import _DropoutNd
+
+    return next(iter(module.buffers()), None) is not None or any(
+        isinstance(m, _DropoutNd) for m in module.modules()
+    )
 
 
 def is_wrapped(model: Any) -> bool:
@@ -189,3 +211,12 @@ def strip_wrapper_prefixes(state_dict: Mapping[str, Any]) -> dict[str, Any]:
         sources[name] = key
         stripped[name] = value
     return stripped
+
+
+def local_shard(t: Any) -> Any:
+    """This rank's part of ``t``, without a collective: a DTensor's shard, else ``t`` itself.
+
+    Empty for a parameter ZeRO-3 has released; a reader skips it and reports the count.
+    """
+    to_local = getattr(t, "to_local", None)
+    return (t if to_local is None else to_local()).detach()

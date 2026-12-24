@@ -12,7 +12,9 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-APP = Path(__file__).resolve().parents[3] / "src" / "spectramr" / "cli" / "app.py"
+APP = (
+    Path(__file__).resolve().parents[3] / "src" / "spectramr" / "cli" / "commands" / "report_parser.py"
+)
 
 
 def _cli_task_choices() -> list[str]:
@@ -24,7 +26,7 @@ def _cli_task_choices() -> list[str]:
     """
     src = APP.read_text()
     m = re.search(r'"--task",\s*default=None,\s*(?:#[^\n]*\n\s*)*choices=\[(.*?)\]', src, re.S)
-    assert m, "could not locate the report --task choices list in cli/app.py"
+    assert m, "could not locate the report --task choices list in cli/commands/report_parser.py"
     return sorted(re.findall(r'"([a-z_]+)"', m.group(1)))
 
 
@@ -83,7 +85,7 @@ def test_the_config_enum_agrees_with_both() -> None:
 def _cli_style_choices() -> list[str]:
     src = APP.read_text()
     m = re.search(r'"--style",\s*default=None,\s*(?:#[^\n]*\n\s*)*choices=\[(.*?)\]', src, re.S)
-    assert m, "could not locate the report --style choices list in cli/app.py"
+    assert m, "could not locate the report --style choices list in cli/commands/report_parser.py"
     return sorted(re.findall(r'"([a-z_]+)"', m.group(1)))
 
 

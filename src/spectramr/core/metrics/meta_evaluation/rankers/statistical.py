@@ -35,10 +35,6 @@ from .sim2rank import (
 )
 
 
-def _empty(method: str) -> RankingResult:
-    return RankingResult(method=method, scores={}, ranks=[], diagnostics={})
-
-
 class _StatisticalRanker(BaseRanker):
     """Shared config plumbing for the Gen-1 rankers."""
 
@@ -52,7 +48,7 @@ class ADRRanker(_StatisticalRanker):
 
     def rank(self, metric_set: MetricSet, dataset: MetricEvaluationDataset) -> RankingResult:
         if dataset.n_samples == 0:
-            return _empty(self.method_name)
+            return RankingResult.empty(self.method_name)
         scores: dict[str, float] = {}
         breakdowns: dict[str, dict[str, float]] = {}
         for name in metric_set.names():
@@ -89,7 +85,7 @@ class SCVRRanker(_StatisticalRanker):
 
     def rank(self, metric_set: MetricSet, dataset: MetricEvaluationDataset) -> RankingResult:
         if dataset.n_samples == 0:
-            return _empty(self.method_name)
+            return RankingResult.empty(self.method_name)
         scores: dict[str, float] = {}
         for name in metric_set.names():
             traj, _sev, contents, families = _build_trajectory_table(dataset, name)
@@ -110,7 +106,7 @@ class CDRSRanker(_StatisticalRanker):
 
     def rank(self, metric_set: MetricSet, dataset: MetricEvaluationDataset) -> RankingResult:
         if dataset.n_samples == 0:
-            return _empty(self.method_name)
+            return RankingResult.empty(self.method_name)
         scores: dict[str, float] = {}
         components: dict[str, tuple[float, float]] = {}
         for name in metric_set.names():

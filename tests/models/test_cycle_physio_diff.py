@@ -7,10 +7,9 @@ def test_cycle_physio_diff_initialization():
     model = CyclePhysioDiffGenerator(
         in_channels=1,
         out_channels=1,
-        img_size=64,
+        image_size=64,
         diffusion_timesteps=10,
         window_size=4,
-        conditional_translation=True,
     )
     assert model.name == "CyclePhysioDiff"
 
@@ -20,11 +19,10 @@ def test_cycle_physio_diff_forward_training():
     model = CyclePhysioDiffGenerator(
         in_channels=1,
         out_channels=1,
-        img_size=64,
+        image_size=64,
         diffusion_timesteps=10,
-        embed_dim=24,  # Small for test
+        embedding_dim=24,  # Small for test
         window_size=4,
-        conditional_translation=True,
     )
     model.train()
 
@@ -46,11 +44,10 @@ def test_cycle_physio_diff_inference():
     model = CyclePhysioDiffGenerator(
         in_channels=1,
         out_channels=1,
-        img_size=32,
+        image_size=32,
         diffusion_timesteps=5,
-        embed_dim=24,
+        embedding_dim=24,
         window_size=4,  # 32/4 = 8, divisible by 4
-        conditional_translation=True,
     )
     model.eval()
 

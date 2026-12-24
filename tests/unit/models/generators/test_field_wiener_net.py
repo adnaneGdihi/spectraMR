@@ -9,7 +9,7 @@ from spectramr.models.generators.field_wiener_net import FieldWienerNet
 
 
 def _net(**kw) -> FieldWienerNet:
-    return FieldWienerNet(width=24, n_blocks=2, **kw)
+    return FieldWienerNet(width=24, num_blocks=2, **kw)
 
 
 _HW = (64, 64)

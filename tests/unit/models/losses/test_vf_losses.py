@@ -126,3 +126,46 @@ class TestDiffusionVarianceCalibrationLoss:
         # d/d est of (est - 0.01)^2 at est = 0.5.
         assert est.grad is not None
         torch.testing.assert_close(est.grad, torch.tensor([2.0 * (0.5 - 0.01)]))
+
+
+@pytest.mark.parametrize(
+    "name", ["marker_masked_discriminator", "diffusion_variance_calibration"]
+)
+def test_a_marker_term_without_its_marker_inputs_raises_in_training(name: str) -> None:
+    """Both degrade to a plain L1 when the marker inputs are absent; training refuses that."""
+    x = torch.rand(1, 1, 4, 4)
+    module = create_loss(name)
+    module.train()
+    with pytest.raises(ValueError, match="allow_missing_marker"):
+        module(x, x)
+    module.eval()
+    assert float(module(x, x)) == 0.0
+    module.train()
+    module.allow_missing_marker = True
+    assert float(module(x, x)) == 0.0
+
+
+@pytest.mark.parametrize("batch, channels", [(1, 2), (4, 1), (4, 3)])
+def test_calibration_measures_unit_variance_whatever_the_batch_and_channels(
+    batch: int, channels: int
+) -> None:
+    """A [1,1,H,W] marker mask broadcast over B*C copies was divided by one copy's count."""
+    from spectramr.models.losses.vf_losses import DiffusionVarianceCalibrationLoss
+
+    target = torch.zeros(batch, channels, 8, 8)
+    # +-1 residual: variance exactly 1 in every voxel.
+    pred = torch.where(torch.arange(64).reshape(8, 8) % 2 == 0, 1.0, -1.0).expand_as(target)
+    est = torch.ones(batch)
+    loss = DiffusionVarianceCalibrationLoss(lambda_cal=1.0)(
+        pred, target, estimated_noise_var=est, marker_mask=torch.ones(1, 1, 8, 8)
+    )
+    # L1 is 1.0; the calibration term (est - measured)^2 is 0 only if measured == 1.
+    torch.testing.assert_close(loss, torch.tensor(1.0))
+
+
+@pytest.mark.parametrize("name", VF_LOSSES)
+def test_a_misspelled_constructor_kwarg_raises(name: str) -> None:
+    from spectramr.models.losses.registry import LossRegistry
+
+    with pytest.raises(TypeError, match="lambda_typo"):
+        LossRegistry.get_loss_class(name)(lambda_typo=1.0)

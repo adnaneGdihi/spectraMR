@@ -17,12 +17,23 @@ from __future__ import annotations
 import pytest
 import torch
 
+from spectramr.core.metrics.outcome import NotApplicableSample
 from spectramr.infrastructure.training.strategies.mixins import utils as u
 from spectramr.infrastructure.training.strategies.mixins.utils import (
     _callable_accepts_kwarg,
+    interleave_complex_channels,
     pick_present,
     timestep_kwarg_for,
 )
+
+
+def test_interleave_complex_channels_real_stacks_and_passes_real_through():
+    z = torch.complex(torch.tensor([[[[1.0]], [[3.0]]]]), torch.tensor([[[[2.0]], [[4.0]]]]))
+    out = interleave_complex_channels(z)
+    assert out.dtype == torch.float32
+    assert out.flatten().tolist() == [1.0, 2.0, 3.0, 4.0]  # [R0, I0, R1, I1]
+    real = torch.ones(1, 2, 2, 2)
+    assert interleave_complex_channels(real) is real
 
 
 class TestPickPresent:
@@ -190,6 +201,15 @@ class TestReduceOnDevice:
 
     def test_python_numbers_become_floats(self):
         assert u.reduce_on_device("n", 2) == 2.0 and isinstance(u.reduce_on_device("n", 2), float)
+
+    def test_a_not_applicable_sample_is_returned_unchanged(self):
+        na = NotApplicableSample("no_anatomy_under_the_coil_maps")
+        out = u.reduce_on_device("val_bias_squared", na)
+        assert out is na and out.reason == "no_anatomy_under_the_coil_maps"
+
+    def test_a_plain_nan_stays_a_plain_float(self):
+        out = u.reduce_on_device("m", float("nan"))
+        assert type(out) is float and out != out
 
     def test_an_unconvertible_value_raises_typeerror(self):
         import pytest

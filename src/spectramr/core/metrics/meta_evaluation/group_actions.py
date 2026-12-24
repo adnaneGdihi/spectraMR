@@ -29,6 +29,22 @@ from dataclasses import dataclass
 
 import torch
 
+from spectramr.core.native_extension import extension_for, extension_submodule
+
+_dispatch = extension_submodule("meta-evaluation group actions", "dispatch")
+extension_for("meta-evaluation group actions", ("resample_grid_sample", "resample_interpolate"))
+
+
+def _grid_sample(x: torch.Tensor, grid: torch.Tensor) -> torch.Tensor:
+    """Bilinear zero-padded ``F.grid_sample``; the op picks CPU or CUDA from the tensors."""
+    return _dispatch.op(
+        "resample:grid_sample",
+        x.contiguous(),
+        grid.contiguous(),
+        padding_mode="zeros",
+        align_corners=False,
+    )
+
 GroupAction = Callable[[torch.Tensor, torch.Tensor, dict], tuple[torch.Tensor, torch.Tensor]]
 
 
@@ -106,17 +122,11 @@ def _affine_translate(t: torch.Tensor, dx: float, dy: float) -> torch.Tensor:
     grid = torch.nn.functional.affine_grid(theta, list(t2.shape), align_corners=False)
     is_complex = torch.is_complex(t2)
     if is_complex:
-        real = torch.nn.functional.grid_sample(
-            t2.real.float(), grid, mode="bilinear", align_corners=False
-        )
-        imag = torch.nn.functional.grid_sample(
-            t2.imag.float(), grid, mode="bilinear", align_corners=False
-        )
+        real = _grid_sample(t2.real.float(), grid)
+        imag = _grid_sample(t2.imag.float(), grid)
         out = torch.complex(real, imag).to(t2.dtype)
     else:
-        out = torch.nn.functional.grid_sample(
-            t2.float(), grid, mode="bilinear", align_corners=False
-        ).to(t2.dtype)
+        out = _grid_sample(t2.float(), grid).to(t2.dtype)
     return out.view(orig)
 
 
@@ -179,8 +189,8 @@ def _bspline_warp(t: torch.Tensor, amp: float, params: dict) -> torch.Tensor:
     ctrl = ((torch.rand((1, 2, grid_h, grid_w), generator=gen) - 0.5) * 2 * amp).to(
         device=t2.device
     )
-    ctrl_up = torch.nn.functional.interpolate(
-        ctrl, size=(h, w), mode="bilinear", align_corners=False
+    ctrl_up = _dispatch.op(
+        "resample:interpolate", ctrl, size=(h, w), mode="bilinear", align_corners=False
     )
     yy, xx = torch.meshgrid(
         torch.linspace(-1, 1, h, device=t2.device),
@@ -199,17 +209,11 @@ def _bspline_warp(t: torch.Tensor, amp: float, params: dict) -> torch.Tensor:
         .repeat(n, 1, 1, 1)
     )
     if torch.is_complex(t2):
-        real = torch.nn.functional.grid_sample(
-            t2.real.float(), grid, mode="bilinear", align_corners=False
-        )
-        imag = torch.nn.functional.grid_sample(
-            t2.imag.float(), grid, mode="bilinear", align_corners=False
-        )
+        real = _grid_sample(t2.real.float(), grid)
+        imag = _grid_sample(t2.imag.float(), grid)
         out = torch.complex(real, imag).to(t2.dtype)
     else:
-        out = torch.nn.functional.grid_sample(
-            t2.float(), grid, mode="bilinear", align_corners=False
-        ).to(t2.dtype)
+        out = _grid_sample(t2.float(), grid).to(t2.dtype)
     return out.view(orig)
 
 

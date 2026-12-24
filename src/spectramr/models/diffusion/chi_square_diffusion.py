@@ -23,17 +23,6 @@ class ChiSquareDiffusion(Diffusion):
         gaussian_approximation_threshold: int = 30,
     ):
         # Set device intelligently - use CPU for compatibility
-        """__init__.
-
-        Args:
-            timesteps (int): Description.
-            beta_schedule (str): Description.
-            device (str): Description.
-            min_dof (int): Description.
-            max_dof (int): Description.
-            dof_schedule (str): Description.
-            gaussian_approximation_threshold (int): Description.
-        """
         if device is None:
             device = "cpu"
         # We call super().__init__ to get the beta schedule, but we won't
@@ -132,24 +121,14 @@ class ChiSquareColdDiffusion(ColdDiffusion):
         self,
         timesteps: int = 1000,
         beta_schedule: str = "linear",
-        device: str = "cuda",
+        *,
+        device: str,
         min_dof: int = 1,
         max_dof: int = 50,
         dof_schedule: str = "cosine",
         gaussian_approximation_threshold: int = 30,
         **kwargs,
     ):
-        """__init__.
-
-        Args:
-            timesteps (int): Description.
-            beta_schedule (str): Description.
-            device (str): Description.
-            min_dof (int): Description.
-            max_dof (int): Description.
-            dof_schedule (str): Description.
-            gaussian_approximation_threshold (int): Description.
-        """
         super().__init__(
             timesteps=timesteps,
             beta_schedule=beta_schedule,
@@ -185,18 +164,6 @@ class ChiSquareColdDiffusion(ColdDiffusion):
         loss_type="l1",
         cond=None,
     ):
-        """p_losses.
-
-        Args:
-            denoise_model (Any): Description.
-            x_start (Any): Description.
-            t (Any): Description.
-            noise (Any): Description.
-            loss_type (Any): Description.
-            cond (Any): Description.
-        Returns:
-            Any: Description.
-        """
         x_noisy = self.chi_square_sampler.q_sample(x_start=x_start, t=t, noise=noise)
 
         # Check if the denoise_model supports the 'cond' parameter

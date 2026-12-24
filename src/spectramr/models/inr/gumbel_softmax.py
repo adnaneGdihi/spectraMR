@@ -24,35 +24,10 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from jaxtyping import Float
 from torch import Tensor
 
-try:
-    from beartype import beartype
-    from jaxtyping import Float, jaxtyped
-
-    JAXTYPING_AVAILABLE = True
-except ImportError:
-    JAXTYPING_AVAILABLE = False
-
-    def jaxtyped(fn):
-        """jaxtyped.
-
-        Args:
-            fn (Any): Description.
-        Returns:
-            Any: Description.
-        """
-        return fn
-
-    def beartype(fn):
-        """beartype.
-
-        Args:
-            fn (Any): Description.
-        Returns:
-            Any: Description.
-        """
-        return fn
+from spectramr.core.shape_contracts import shape_checked
 
 
 class GumbelSoftmax(nn.Module):
@@ -83,8 +58,7 @@ class GumbelSoftmax(nn.Module):
         self.hard = hard
         self.eps = eps
 
-    @jaxtyped
-    @beartype
+    @shape_checked
     def forward(
         self,
         logits: Float[Tensor, "... num_classes"],
@@ -94,20 +68,7 @@ class GumbelSoftmax(nn.Module):
             logits: [..., K] unnormalized log probabilities
 
         Returns:
-            samples: [..., K] soft or hard categorical samples
-
-        forward method for GumbelSoftmax.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            logits (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Float[Tensor, '... num_classes']: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            samples: [..., K] soft or hard categorical samples"""
         if self.training:
             return self._gumbel_softmax_sample(logits, self.temperature, self.hard)
         else:
@@ -228,8 +189,7 @@ class CategoricalAnatomyEncoder(nn.Module):
             hard=hard_samples,
         )
 
-    @jaxtyped
-    @beartype
+    @shape_checked
     def forward(
         self,
         x: Float[Tensor, "batch channels depth height width"],
@@ -241,20 +201,7 @@ class CategoricalAnatomyEncoder(nn.Module):
         Returns:
             s: [B, K, D', H', W'] categorical spatial tensor
                During training: soft samples
-               During inference: hard one-hot per voxel
-
-        forward method for CategoricalAnatomyEncoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Float[Tensor, 'batch num_classes d_out h_out w_out']: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+               During inference: hard one-hot per voxel"""
         # Extract spatial features
         features = self.encoder(x)  # [B, F, D', H', W']
 
@@ -306,16 +253,10 @@ class CategoricalEntropyLoss(nn.Module):
     """
 
     def __init__(self, eps: float = 1e-8) -> None:
-        """__init__.
-
-        Args:
-            eps (float): Description.
-        """
         super().__init__()
         self.eps = eps
 
-    @jaxtyped
-    @beartype
+    @shape_checked
     def forward(
         self,
         s: Float[Tensor, "batch num_classes *spatial"],
@@ -325,20 +266,7 @@ class CategoricalEntropyLoss(nn.Module):
             s: [B, K, ...] soft categorical predictions
 
         Returns:
-            entropy: Scalar entropy loss
-
-        forward method for CategoricalEntropyLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            s (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Float[Tensor, '']: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            entropy: Scalar entropy loss"""
         # Clamp to avoid log(0)
         s_clamped = s.clamp(self.eps, 1.0 - self.eps)
 

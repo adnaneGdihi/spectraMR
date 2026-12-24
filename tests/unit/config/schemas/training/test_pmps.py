@@ -91,12 +91,12 @@ def test_an_unknown_contrast_is_still_rejected() -> None:
 
 def test_stage_c_requires_its_prior_and_corruption_sources() -> None:
     """Stage C loads both frozen stages, so neither source may be left out."""
-    from spectramr.config.schemas.training.pmps import TrainingConfigPairedSynthesis
+    from spectramr.config.schemas.training.pmps_blocks import PairedSynthesisConfig
 
     with pytest.raises(ValidationError, match="tissue_prior"):
-        TrainingConfigPairedSynthesis(output_root="out")
+        PairedSynthesisConfig(output_root="out")
     with pytest.raises(ValidationError, match="prediction_type"):
-        TrainingConfigPairedSynthesis(
+        PairedSynthesisConfig(
             output_root="out",
             tissue_prior={"checkpoint": "a", "part": "ema", "timesteps": 10,
                           "noise_schedule": "cosine", "prediction_type": "v"},
@@ -106,9 +106,9 @@ def test_stage_c_requires_its_prior_and_corruption_sources() -> None:
 
 def test_real_only_harness_needs_no_synthetic_manifest() -> None:
     """The n_synthetic 0 cell reads no synthetic pairs, so it names no manifest."""
-    from spectramr.config.schemas.training.pmps import TrainingConfigDataEfficiencyHarness
+    from spectramr.config.schemas.training.pmps_blocks import DataEfficiencyHarnessConfig
 
-    cfg = TrainingConfigDataEfficiencyHarness(
+    cfg = DataEfficiencyHarnessConfig(
         real_paired_manifest="real.json",
         settings=[{"name": "R10", "n_real": 10, "n_synthetic": 0}],
     )
@@ -116,10 +116,10 @@ def test_real_only_harness_needs_no_synthetic_manifest() -> None:
 
 
 def test_synthetic_cell_without_manifest_raises() -> None:
-    from spectramr.config.schemas.training.pmps import TrainingConfigDataEfficiencyHarness
+    from spectramr.config.schemas.training.pmps_blocks import DataEfficiencyHarnessConfig
 
     with pytest.raises(ValidationError, match="R10_S100"):
-        TrainingConfigDataEfficiencyHarness(
+        DataEfficiencyHarnessConfig(
             real_paired_manifest="real.json",
             settings=[
                 {"name": "R10", "n_synthetic": 0},

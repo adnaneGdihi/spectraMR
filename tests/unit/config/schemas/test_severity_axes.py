@@ -57,6 +57,15 @@ def test_reject_severity_overlap_names_the_axis_and_owner() -> None:
         reject_severity_overlap({"rician": 1}, degradation_ranges={"rician": 1})
 
 
+@pytest.mark.parametrize("bad", [(0.5, 0.2), (-0.1, 1.0), (0.0, 1.5), (0.1,)])
+def test_reject_degradation_range_bounds_refuses_a_pair_outside_the_unit_interval(bad) -> None:
+    from spectramr.config.schemas.severity_axes import reject_degradation_range_bounds
+
+    reject_degradation_range_bounds({"motion": (0.2, 0.5)})
+    with pytest.raises(ValueError, match=r"degradation_ranges\['motion'\]"):
+        reject_degradation_range_bounds({"motion": bad})
+
+
 def test_load_file(tmp_path) -> None:
     p = tmp_path / "axes.yaml"
     p.write_text("axes:\n  anything: {start: 2, end: 16, schedule: log}\n")

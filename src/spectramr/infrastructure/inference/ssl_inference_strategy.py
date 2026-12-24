@@ -26,6 +26,8 @@ class SSLInferenceStrategy(BaseInferenceStrategy):
         model: nn.Module,
         device: torch.device,
         config: dict[str, Any] | None = None,
+        *,
+        output_domain: str | None = None,
     ):
         """Initialize SSL inference strategy.
 
@@ -34,7 +36,7 @@ class SSLInferenceStrategy(BaseInferenceStrategy):
             device: Device to run inference on
             config: Configuration dictionary
         """
-        super().__init__(model, device, config)
+        super().__init__(model, device, config, output_domain=output_domain)
         self.ssl_config = self.config.get("ssl", {})
 
         # SSL-specific parameters

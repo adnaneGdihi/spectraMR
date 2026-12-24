@@ -16,18 +16,24 @@ import textwrap
 
 from spectramr.infrastructure.training.strategies.diffusion import DiffusionTrainingStrategy
 
+from ._diffusion_source import PREDICTION_STAGES, merged_function_tree
+
 _NAMED_HELPER = re.compile(r"``(_[a-z][a-z0-9_]*)``|^\s*-\s*(_[a-z][a-z0-9_]*):", re.MULTILINE)
 
 
-def _named_but_not_called(func) -> list[str]:
-    """Helpers the docstring names that the function body never calls on ``self``."""
+def _named_but_not_called(func, body: ast.AST | None = None) -> list[str]:
+    """Helpers the docstring names that the function body never calls on ``self``.
+
+    ``body`` is where the calls are read when ``func`` is a delegate and its body lives in stage modules.
+    """
     tree = ast.parse(textwrap.dedent(inspect.getsource(func)))
     node = tree.body[0]
     doc = ast.get_docstring(node) or ""
+    node_calls = body if body is not None else node
     named = {a or b for a, b in _NAMED_HELPER.findall(doc)}
     called = {
         c.func.attr
-        for c in ast.walk(node)
+        for c in ast.walk(node_calls)
         if isinstance(c, ast.Call)
         and isinstance(c.func, ast.Attribute)
         and isinstance(c.func.value, ast.Name)
@@ -42,7 +48,7 @@ def test_the_dead_mask_helper_is_gone():
 
 def test_the_orchestrator_docstring_names_only_called_helpers():
     func = DiffusionTrainingStrategy._generate_validation_prediction
-    assert _named_but_not_called(func) == []
+    assert _named_but_not_called(func, merged_function_tree(*PREDICTION_STAGES)) == []
 
 
 def test_every_named_helper_exists_on_the_class():

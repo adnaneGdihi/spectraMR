@@ -20,6 +20,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from spectramr.models.initialization import builds_layers_lazily
 from spectramr.models.interfaces.latent_access import SupportsLatentAccess
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
@@ -33,12 +34,23 @@ class VAEGeneratorConfig:
     out_channels: int = 1
     latent_dim: int = 256
     hidden_dims: tuple[int, ...] = (32, 64, 128, 256)
-    input_size: int = 64
+    input_size: int | None = None  # required; checked in __post_init__
     beta: float = 1.0  # KL weight for β-VAE
     use_batch_norm: bool = True
     dropout_rate: float = 0.0
 
+    def __post_init__(self) -> None:
+        """Refuse a missing or non-divisible input size instead of guessing one."""
+        if self.input_size is None:
+            raise ValueError("vae_generator needs model_kwargs.input_size (no default).")
+        stride = 2 ** len(self.hidden_dims)
+        if self.input_size % stride != 0:
+            raise ValueError(
+                f"input_size={self.input_size} must be divisible by 2**len(hidden_dims)={stride}."
+            )
 
+
+@builds_layers_lazily("fc_mu/fc_logvar are built on the first forward")
 class VAEEncoder(nn.Module):
     """VAE Encoder that maps inputs to latent distribution parameters."""
 
@@ -51,16 +63,6 @@ class VAEEncoder(nn.Module):
         use_batch_norm: bool = True,
         dropout_rate: float = 0.0,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            latent_dim (int): Description.
-            hidden_dims (tuple[int, ...]): Description.
-            input_size (int): Description.
-            use_batch_norm (bool): Description.
-            dropout_rate (float): Description.
-        """
         super().__init__()
 
         self.latent_dim = latent_dim
@@ -107,20 +109,7 @@ class VAEEncoder(nn.Module):
         return hidden_dims[-1] * (current_size**2)
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Encode input to latent distribution parameters.
-
-        forward method for VAEEncoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Encode input to latent distribution parameters."""
         h = self.encoder(x)
         h = torch.flatten(h, start_dim=1)
 
@@ -157,16 +146,6 @@ class VAEDecoder(nn.Module):
         use_batch_norm: bool = True,
         dropout_rate: float = 0.0,
     ):
-        """__init__.
-
-        Args:
-            out_channels (int): Description.
-            latent_dim (int): Description.
-            hidden_dims (tuple[int, ...]): Description.
-            output_size (int): Description.
-            use_batch_norm (bool): Description.
-            dropout_rate (float): Description.
-        """
         super().__init__()
 
         self.latent_dim = latent_dim
@@ -222,26 +201,16 @@ class VAEDecoder(nn.Module):
         self.decoder = nn.Sequential(*layers)
 
     def forward(self, z: torch.Tensor) -> torch.Tensor:
-        """Decode latent vector to reconstruction.
-
-        forward method for VAEDecoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            z (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Decode latent vector to reconstruction."""
         h = self.fc_decode(z)
         h = h.view(h.size(0), -1, self.initial_size, self.initial_size)
         return self.decoder(h)
 
 
-@register_model(name="vae_generator", training_mode="vae")
+@register_model(name="vae", training_mode="vae", spatial_dims=(2,), output_domain="image")
+@register_model(
+    name="vae_generator", training_mode="vae", spatial_dims=(2,), output_domain="image"
+)
 class VAEGenerator(nn.Module, IGenerator, SupportsLatentAccess):
     """Complete Variational Autoencoder for MRI super-resolution.
 
@@ -262,8 +231,7 @@ class VAEGenerator(nn.Module, IGenerator, SupportsLatentAccess):
         input_size: int | None = None,
         beta: float | None = None,
         use_batch_norm: bool | None = None,
-        dropout_rate: float | None = None,
-        **kwargs,  # Accept additional kwargs for compatibility
+        dropout: float | None = None,
     ):
         """Initialize VAE Generator.
 
@@ -277,8 +245,7 @@ class VAEGenerator(nn.Module, IGenerator, SupportsLatentAccess):
             input_size: Input image size (ignored if config provided)
             beta: KL weight for β-VAE (ignored if config provided)
             use_batch_norm: Whether to use batch normalization (ignored if config provided)
-            dropout_rate: Dropout rate (ignored if config provided)
-            **kwargs: Additional parameters ignored for compatibility
+            dropout: Dropout rate (ignored if config provided)
 
         """
         super().__init__()
@@ -298,10 +265,10 @@ class VAEGenerator(nn.Module, IGenerator, SupportsLatentAccess):
                         "latent_dim", latent_dim if latent_dim is not None else 256
                     ),
                     hidden_dims=tuple(model_kwargs.get("hidden_dims", (32, 64, 128, 256))),
-                    input_size=model_kwargs.get("input_size", 64),
+                    input_size=model_kwargs.get("input_size"),
                     beta=model_kwargs.get("beta", 1.0),
                     use_batch_norm=model_kwargs.get("use_batch_norm", True),
-                    dropout_rate=model_kwargs.get("dropout_rate", 0.0),
+                    dropout_rate=model_kwargs.get("dropout", 0.0),
                 )
             else:
                 self.config = config
@@ -311,10 +278,10 @@ class VAEGenerator(nn.Module, IGenerator, SupportsLatentAccess):
                 out_channels=out_channels if out_channels is not None else 1,
                 latent_dim=latent_dim if latent_dim is not None else 256,
                 hidden_dims=(hidden_dims if hidden_dims is not None else (32, 64, 128, 256)),
-                input_size=input_size if input_size is not None else 64,
+                input_size=input_size,
                 beta=beta if beta is not None else 1.0,
                 use_batch_norm=use_batch_norm if use_batch_norm is not None else True,
-                dropout_rate=dropout_rate if dropout_rate is not None else 0.0,
+                dropout_rate=dropout if dropout is not None else 0.0,
             )
 
         # Set instance attributes from config
@@ -391,20 +358,7 @@ class VAEGenerator(nn.Module, IGenerator, SupportsLatentAccess):
             x: Input tensor [B, C, H, W]
 
         Returns:
-            Tuple of (reconstructed_tensor, mu, logvar) for loss computation
-
-        forward method for VAEGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor, torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Tuple of (reconstructed_tensor, mu, logvar) for loss computation"""
         # [SAFETY] Ensure input is 4D (B, C, H, W)
         if x.ndim == 5 and x.shape[-1] == 1:
             x = x.squeeze(-1)
@@ -515,12 +469,11 @@ def create_vae_generator(
     in_channels: int = 1,
     out_channels: int = 1,
     latent_dim: int = 256,
-    input_size: int = 64,
+    input_size: int | None = None,
     beta: float = 1.0,
     hidden_dims: tuple[int, ...] = (32, 64, 128, 256),
     use_batch_norm: bool = True,
     dropout_rate: float = 0.0,
-    **kwargs,
 ) -> VAEGenerator:
     """Factory function for creating VAE generators.
 
@@ -533,7 +486,6 @@ def create_vae_generator(
         hidden_dims: Hidden dimensions for encoder/decoder
         use_batch_norm: Whether to use batch normalization
         dropout_rate: Dropout rate
-        **kwargs: Additional arguments passed to VAEGenerator
 
     Returns:
         Configured VAE generator
@@ -547,6 +499,5 @@ def create_vae_generator(
         beta=beta,
         hidden_dims=hidden_dims,
         use_batch_norm=use_batch_norm,
-        dropout_rate=dropout_rate,
-        **kwargs,
+        dropout=dropout_rate,
     )

@@ -21,11 +21,10 @@ the M4Raw loader, which was never at fault.
 
 from __future__ import annotations
 
-import logging
-
+import pytest
 import torch
 
-from spectramr.data.transforms.normalization import (
+from spectramr.data.normalization.kspace_log import (
     DECOMPRESS_MAGNITUDE_CEILING,
     compress_kspace_log,
     decompress_kspace_log,
@@ -99,31 +98,19 @@ def test_decompressing_an_uncompressed_tensor_destroys_the_image() -> None:
     )
 
 
-def test_render_refuses_to_decompress_what_cannot_be_compressed(caplog) -> None:
-    """A declared-log-scaled tensor above the ceiling is rendered as-is.
+def test_render_refuses_to_decompress_what_cannot_be_compressed() -> None:
+    """A declared-log-scaled tensor above the ceiling raises rather than render.
 
-    This is the half of the guard that was missing: the old check fired only
-    when decompression failed to EXPAND ``|k|max``, and spurious ``expm1``
-    always expands, so the catastrophic direction was the one that passed in
-    silence. ``experiment_11_attention_none`` declared ``enable_log_scaling:
-    true`` while its batch reached ``train_step`` uncompressed, and every
-    declared-k-space snapshot rendered an edge map with nothing in the log.
+    ``experiment_11_attention_none`` declared ``enable_log_scaling: true`` while its batch
+    reached ``train_step`` uncompressed. Neither ``expm1`` (an edge map) nor the raw tensor
+    (a render the declaration calls compressed) states what the tensor is, so the render
+    raises; the snapshot writer reports the step and the run goes on.
     """
-    k, truth = _phantom()  # peak 2407 — 27x the float32 log1p bound of ~88.7
+    k, _ = _phantom()  # peak 2407 — 27x the float32 log1p bound of ~88.7
     assert float(k.abs().max()) > DECOMPRESS_MAGNITUDE_CEILING
 
-    with caplog.at_level(logging.WARNING):
-        rendered = render_image_preview(k, in_kspace=True, authoritative=True, log_scaled=True)
-
-    assert rendered is not None
-    assert _corr(rendered[0, 0], truth) > 0.999, (
-        "the guard did not fire: a tensor declared log-scaled at |k|max 2407 "
-        "was expm1'd anyway, which is #682 wearing the fix's own clothes"
-    )
-    assert "refusing to decompress" in caplog.text
-    # Both readings must be offered: a pipeline tensor that was never
-    # compressed, OR a prediction that diverged in compressed units.
-    assert "never compressed" in caplog.text and "DIVERGED" in caplog.text
+    with pytest.raises(ValueError, match="compressed-domain ceiling"):
+        render_image_preview(k, in_kspace=True, authoritative=True, log_scaled=True)
 
 
 def test_render_still_decompresses_a_genuinely_compressed_tensor() -> None:

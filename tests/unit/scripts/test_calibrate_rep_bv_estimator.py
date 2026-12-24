@@ -115,19 +115,43 @@ def test_known_references_read_their_known_values(calibrate: Any) -> None:
 def test_wrong_maps_are_detected_as_bias_and_a_projection_shortfall(calibrate: Any) -> None:
     """Rolled maps leak anatomy into the reference's null space, so the noise trace
     is over-estimated: the identity's bias squared leaves zero (here negative, the
-    over-subtraction direction), its NEX-equivalent verdict fails, and the
-    projection falls short of the coil count."""
+    over-subtraction direction) and both NEX-equivalent verdicts fail."""
     right = calibrate.summarise(_rows(calibrate, range(4)))
     wrong = calibrate.summarise(_rows(calibrate, range(4), map_shift=6))
     floor = right["estimators"]["identity"]["noise_floor"]["mean"]
     assert abs(wrong["estimators"]["identity"]["bias_squared"]["mean"]) > 3 * abs(
         right["estimators"]["identity"]["bias_squared"]["mean"]
     ) + 0.05 * abs(floor)
-    assert wrong["verdicts"]["identity_nex_equivalent"]["pass"] is False
-    assert (
-        wrong["estimators"]["projection"]["nex_equivalent"]["mean"]
-        < right["estimators"]["projection"]["nex_equivalent"]["mean"]
+    # N_eq is NaN where the corrected MSE is not positive, which wrong maps make it on
+    # every slice: the verdicts must fail, not go missing.
+    for name in ("identity", "projection"):
+        assert wrong["estimators"][name]["nex_equivalent"]["n_finite"] == 0
+        assert wrong["verdicts"][f"{name}_nex_equivalent"]["pass"] is False
+        assert wrong["verdicts"][f"{name}_nex_equivalent"]["n_undefined"] == 4
+
+
+def test_one_undefined_slice_fails_the_verdict_the_finite_mean_would_pass(calibrate: Any) -> None:
+    """Three good slices read N_eq = 1 on their own; the fourth has wrong maps and no
+    N_eq. Averaging the finite three would pass a calibration that is not clean."""
+    rows = _rows(calibrate, range(3)) + _rows(calibrate, range(3, 4), map_shift=6)
+    summary = calibrate.summarise(rows)
+    for name in ("identity", "projection"):
+        assert summary["estimators"][name]["nex_equivalent"]["n_finite"] == 3
+        verdict = summary["verdicts"][f"{name}_nex_equivalent"]
+        assert verdict["n_undefined"] == 1
+        assert verdict["pass"] is False
+    assert summary["verdicts"]["identity_nex_equivalent"]["measured"] == pytest.approx(1.0, abs=0.15)
+
+
+def test_a_zero_map_slice_does_not_fail_the_nex_verdicts(calibrate: Any) -> None:
+    """A slice with no coil maps has no N_eq by construction and is reported as ``n_zero_map``."""
+    rows = calibrate.score_loader(
+        [_volume(range(4), zero_slice=2)], _computer(calibrate), torch.device("cpu"), None
     )
+    verdicts = calibrate.summarise(rows)["verdicts"]
+    for name in ("identity", "projection"):
+        assert verdicts[f"{name}_nex_equivalent"]["n_undefined"] == 0
+        assert verdicts[f"{name}_nex_equivalent"]["pass"] is True
 
 
 def test_a_batch_without_maps_is_refused(calibrate: Any) -> None:
@@ -245,7 +269,7 @@ def test_the_loader_is_built_at_the_validation_batch_size(calibrate: Any) -> Non
 
 
 def test_estimator_rows_pair_with_an_arms_final_eval_keys(calibrate: Any) -> None:
-    from spectramr.pipelines.test_pass import case_id
+    from spectramr.pipelines.test_pass_rows import case_id
 
     volume = _volume(range(3))
     rows = calibrate.score_loader([volume], _computer(calibrate), torch.device("cpu"), None)
@@ -267,6 +291,34 @@ def test_the_test_split_without_a_manifest_raises_rather_than_scoring_validation
         data=SimpleNamespace(source=SimpleNamespace(test_index_path=None)),
     )
     with pytest.raises(ValueError, match="No held-out test set"):
-        calibrate.build_loader(settings, "test", torch.device("cpu"))
+        calibrate.build_loader(settings, "test")
     with pytest.raises(ValueError, match="split must be"):
-        calibrate.build_loader(settings, "train", torch.device("cpu"))
+        calibrate.build_loader(settings, "train")
+
+
+def test_the_test_split_loader_leaves_the_batch_size_to_the_test_pass(
+    calibrate: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cluster job 18080914: passing the validation batch size as well raised
+    ``got multiple values for keyword argument 'val_batch_size'``."""
+    from types import SimpleNamespace
+
+    from spectramr.infrastructure.builders.directors import data_pipeline_director, test_split
+
+    seen: dict[str, Any] = {}
+
+    class _Director:
+        def __init__(self, config: Any, device: Any = None) -> None:
+            pass
+
+        def build_dataloaders(self, **kwargs: Any) -> tuple[None, str]:
+            seen.update(kwargs)
+            return None, "test-loader"
+
+    monkeypatch.setattr(test_split, "config_for_test_split", lambda config: config)
+    monkeypatch.setattr(data_pipeline_director, "DataPipelineDirector", _Director)
+    settings = SimpleNamespace(validation=SimpleNamespace(loader=SimpleNamespace(batch_size=4)))
+    assert calibrate.build_loader(settings, "test") == "test-loader"
+    assert seen["val_batch_size"] == test_split.TEST_BATCH_SIZE
+    assert seen["num_workers"] == 0
+    assert "device" not in seen

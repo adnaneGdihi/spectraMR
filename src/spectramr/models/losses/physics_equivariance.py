@@ -55,13 +55,9 @@ class BlochEquivarianceResidual(nn.Module):
     """Bloch-equivariant cross-field-strength translation loss (Idea 3).
 
     ``‖ B_θ(F^B_ULF(q)) − F^B_HF(q) ‖²`` over parameter-atlas samples q.
-    Caller supplies the two terms; the loss is just the weighted L2
-    residual.
+    Caller supplies the two terms; the loss is the L2 residual. Its weight is
+    owned by the strategy (``lambda_bloch_eq``).
     """
-
-    def __init__(self, weight: float = 1.0) -> None:
-        super().__init__()
-        self.weight = weight
 
     def forward(
         self,
@@ -71,7 +67,7 @@ class BlochEquivarianceResidual(nn.Module):
     ) -> dict[str, torch.Tensor]:
         residual = F.mse_loss(pred, target)
         return {
-            "loss": self.weight * residual,
+            "loss": residual,
             "bloch_equivariance_residual": residual,
         }
 

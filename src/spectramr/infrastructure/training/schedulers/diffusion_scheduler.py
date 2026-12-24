@@ -37,11 +37,6 @@ class DiffusionScheduler:
 
     def _setup_noise_schedule(self):
         # Beta schedule types are simple strings, not sampler types
-        """_setup_noise_schedule.
-
-        Returns:
-            Any: Description.
-        """
         BETA_LINEAR = "linear"
         BETA_COSINE = "cosine"
 
@@ -249,6 +244,7 @@ class DiffusionScheduler:
         x_t: torch.Tensor,
         predicted_noise: torch.Tensor,
         timesteps: torch.Tensor,
+        noise: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Single denoising step.
 
@@ -256,6 +252,7 @@ class DiffusionScheduler:
             x_t: Noisy tensor at timestep t
             predicted_noise: Predicted noise
             timesteps: Timestep tensor
+            noise: The posterior draw; ``None`` draws it from the global RNG
 
         Returns:
             Denoised tensor at timestep t-1
@@ -294,7 +291,8 @@ class DiffusionScheduler:
 
         # Determine if we inject noise (stochastic DDPM regime)
         # For DDIM this would be zero. We default to DDPM here as per exact variance schedule specs
-        noise = torch.randn_like(x_t, device=device)
+        if noise is None:
+            noise = torch.randn_like(x_t, device=device)
         # No noise when t == 0
         nonzero_mask = (timesteps > 0).float()
         nonzero_mask = nonzero_mask.view(-1, *([1] * (len(x_t.shape) - 1)))

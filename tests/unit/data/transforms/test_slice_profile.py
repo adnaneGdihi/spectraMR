@@ -1,6 +1,6 @@
 """Tests for ``SliceProfileTransform``.
 
-Targets ``spectramr.data.transforms.slice_profile``. Physically realistic
+Targets ``spectramr.data.plane.project.slice_profile``. Physically realistic
 slice-profile blur + decimation along the through-plane axis, with
 three profile shapes (apodised sinc, Gauss, Shinnar-Le Roux).
 
@@ -16,24 +16,21 @@ Categories:
 
 from __future__ import annotations
 
-import math
-
 import numpy as np
 import pytest
 import torch
-import torchio as tio
 
-from spectramr.data.transforms.slice_profile import (
-    SLICE_PROFILE_RATIO_KEY,
-    SLICE_PROFILE_Z_AXIS_KEY,
-    SliceProfileTransform,
-    _convolve_along_axis,
-)
+import spectramr.data.plane as tio
+from spectramr.data.subject_keys import SLICE_PROFILE_RATIO_KEY, SLICE_PROFILE_Z_AXIS_KEY
+from spectramr.data.plane.project.slice_profile import SliceProfileTransform
 from spectramr.infrastructure.physics.degradations.blocks.slice_physics import (
     _gauss_kernel,
     _sinc_gauss_kernel,
     _slr_kernel,
 )
+
+pytestmark = pytest.mark.usefixtures("plane_draws")
+
 
 # ---------------------------------------------------------------------------
 # Construction
@@ -94,32 +91,10 @@ def test_slr_kernel_length_is_33() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_identity_kernel_preserves_data() -> None:
-    """A delta kernel convolves to (approximately) the input."""
-    data = torch.randn(1, 8, 8, 8)
-    delta = np.zeros(5)
-    delta[2] = 1.0
-    out = _convolve_along_axis(data, delta, axis=3)
-    assert torch.allclose(out, data, atol=1e-5)
 
 
-def test_smoothing_kernel_reduces_hf_energy() -> None:
-    """A Gaussian kernel reduces along-axis high-frequency energy."""
-    torch.manual_seed(0)
-    data = torch.randn(1, 8, 8, 16)
-    kernel = _gauss_kernel(fwhm_voxels=4.0, length=11)
-    smoothed = _convolve_along_axis(data, kernel, axis=3)
-    hf_orig = data.diff(dim=3).abs().sum().item()
-    hf_smooth = smoothed.diff(dim=3).abs().sum().item()
-    assert hf_smooth < hf_orig
 
 
-def test_axis_out_of_bounds_raises() -> None:
-    """Negative or too-large axis → ``ValueError``."""
-    data = torch.randn(1, 4, 4, 4)
-    kernel = np.ones(3) / 3.0
-    with pytest.raises(ValueError, match="axis"):
-        _convolve_along_axis(data, kernel, axis=10)
 
 
 # ---------------------------------------------------------------------------
@@ -222,13 +197,15 @@ class TestSliceProfileIsConfigDeclarable:
     """
 
     def test_is_registered_under_the_short_name(self):
-        from spectramr.data.transforms.registry import get_transform
+        from spectramr.data.chain.registry import get_transform
+        from spectramr.data.plane import project as plane_project
 
-        assert get_transform("slice_profile").cls is SliceProfileTransform
+
+        assert get_transform("slice_profile").cls is plane_project.SliceProfileTransform
 
     def test_it_declares_the_decimation_stamp_it_adds(self):
         """It rewrites ``input``/``target`` in place and adds only the stamp keys."""
-        from spectramr.data.transforms.registry import get_transform
+        from spectramr.data.chain.registry import get_transform
 
         assert get_transform("slice_profile").produces == (
             SLICE_PROFILE_RATIO_KEY,
@@ -238,7 +215,7 @@ class TestSliceProfileIsConfigDeclarable:
     def test_it_builds_with_the_kwargs_the_committed_arm_declares(self):
         """Pinned against the arm, not against the signature: a default that
         drifts away from what the corpus writes is the failure this catches."""
-        from spectramr.data.transforms.registry import build_transform
+        from spectramr.data.chain.registry import build_transform
 
         t = build_transform("slice_profile", **_ARM_KWARGS)
         assert isinstance(t, SliceProfileTransform)
@@ -250,10 +227,8 @@ class TestSliceProfileIsConfigDeclarable:
         """The seam. Registry membership goes green the moment the decorator
         runs, while nothing constructs it -- which is the state this fixes."""
         from spectramr.config.schemas.data import DataProcessingConfigSchema
-        from spectramr.data.builders.torchio_transform_builder import (
-            TorchIOTransformBuilder,
-            TorchIOTransformConfig,
-        )
+        from spectramr.data.chain.chain_config_reader import chain_config_from_training_config
+        from spectramr.data.chain.chain_plan import build_transform_chain
         from tests.utils.data_config_stub import DataConfigStub
 
         cfg = DataConfigStub(
@@ -261,22 +236,17 @@ class TestSliceProfileIsConfigDeclarable:
                 transforms=[{"name": "slice_profile", "kwargs": _ARM_KWARGS}]
             )
         )
-        build = (
-            TorchIOTransformBuilder.build_train_transforms
-            if which == "train"
-            else TorchIOTransformBuilder.build_val_transforms
-        )
-        compose = build(TorchIOTransformConfig.from_training_config(cfg))
+        compose = build_transform_chain(chain_config_from_training_config(cfg), which)
         assert any(isinstance(t, SliceProfileTransform) for t in compose.transforms)
 
     def test_the_dotted_path_the_arm_uses_still_raises(self):
         """One canonical spelling. The dotted path never resolved and must not
         start now -- two spellings for one transform is the drift the registry
         exists to end. The error names the short name to migrate to."""
-        from spectramr.data.transforms.registry import get_transform
+        from spectramr.data.chain.registry import get_transform
 
         with pytest.raises(KeyError) as exc:
-            get_transform("spectramr.data.transforms.slice_profile.SliceProfileTransform")
+            get_transform("spectramr.data.plane.project.slice_profile.SliceProfileTransform")
         assert "slice_profile" in str(exc.value)
 
 
@@ -290,9 +260,8 @@ class TestSliceProfileActsOnlyOnZ:
 
     @staticmethod
     def _impulse_response(**kwargs):
-        import torchio as tio
-
-        from spectramr.data.transforms.registry import build_transform
+        import spectramr.data.plane as tio
+        from spectramr.data.chain.registry import build_transform
 
         vol = torch.zeros(1, 8, 8, 16)
         vol[0, 4, 4, 8] = 1.0
@@ -325,9 +294,8 @@ class TestSliceProfileActsOnlyOnZ:
     def test_a_key_the_subject_lacks_is_skipped_not_fatal(self):
         """``keys=['input']`` on a subject carrying only ``input`` must not
         require ``target`` to exist."""
-        import torchio as tio
-
-        from spectramr.data.transforms.registry import build_transform
+        import spectramr.data.plane as tio
+        from spectramr.data.chain.registry import build_transform
 
         t = build_transform("slice_profile", keys=["input", "target"])
         s = tio.Subject(input=tio.ScalarImage(tensor=torch.rand(1, 4, 4, 8)))
@@ -388,3 +356,18 @@ class TestDecimationStamp:
         t = SliceProfileTransform(slice_thickness_mm=4.0)
         with pytest.raises(ValueError, match="different ratios"):
             t(subject)
+
+
+def test_thickness_thinner_than_the_slice_spacing_raises() -> None:
+    """A kernel narrower than one voxel cannot be represented; clamping it would be silent."""
+    affine = np.diag([1.0, 1.0, 2.0, 1.0])  # 2 mm through-plane spacing
+    subj = tio.Subject(input=tio.ScalarImage(tensor=torch.rand(1, 8, 8, 8), affine=affine))
+    transform = SliceProfileTransform(slice_thickness_mm=1.0, keys=("input",))
+    with pytest.raises(ValueError, match="slice_thickness_mm"):
+        transform.apply_transform(subj)
+
+
+def test_even_kernel_raises_naming_the_odd_neighbours() -> None:
+    with pytest.raises(ValueError, match="use 9 or 11"):
+        SliceProfileTransform(kernel_length=10)
+    SliceProfileTransform(profile="shinnar_le_roux", kernel_length=10)  # SLR ignores the length

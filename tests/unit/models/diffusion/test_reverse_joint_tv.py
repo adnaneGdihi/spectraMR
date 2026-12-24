@@ -118,3 +118,25 @@ def test_the_sampler_reports_rejections_per_run(setting) -> None:
     plain = P.sampler(P.Oracle(target, proc), "replace_freeze_dc")
     plain.sample(meas, mask, start_timestep=P.HEAD)
     assert plain.reverse_stats["projection_rejected_steps"] is None
+
+
+def test_training_passes_the_gradient_straight_through_the_correction(setting) -> None:
+    """The TV correction is a constant to the gradient, so the cotangent arrives unchanged."""
+    proc, target, meas, mask = setting
+    leaf = target.clone().requires_grad_(True)
+    out = jtv.build_joint_tv(_sampler(proc, target), meas, mask)(leaf, mask, where="test")
+    assert not torch.allclose(out, leaf, rtol=1e-3), "the projection did nothing"
+    cotangent = torch.randn(out.shape, generator=torch.Generator().manual_seed(0))
+    out.backward(cotangent)
+    assert leaf.grad is not None
+    assert torch.allclose(leaf.grad, cotangent, rtol=1e-5, atol=1e-6)
+
+
+def test_the_output_does_not_depend_on_grad_mode(setting) -> None:
+    """Train equals sample: the training forward computes what the sampler computes."""
+    proc, target, meas, mask = setting
+    project = jtv.build_joint_tv(_sampler(proc, target), meas, mask)
+    with torch.no_grad():
+        sampled = project(target, mask, where="test")
+    trained = project(target.clone().requires_grad_(True), mask, where="test")
+    assert torch.equal(trained.detach(), sampled)

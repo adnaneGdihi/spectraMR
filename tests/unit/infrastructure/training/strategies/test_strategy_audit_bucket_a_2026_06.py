@@ -42,16 +42,14 @@ def test_standard_docstring_drops_unread_training_mode() -> None:
     assert "`training.training_mode`: 'standard' or 'custom'" not in doc
 
 
-def test_meta_learning_docstring_lists_real_homes() -> None:
+def test_meta_learning_docstring_names_the_one_home() -> None:
     from spectramr.infrastructure.training.strategies.meta_learning_strategy import (
         MetaLearningTrainingStrategy,
     )
 
     doc = MetaLearningTrainingStrategy.__doc__ or ""
-    # The docstring now lists the actual multi-home scan + aliases.
-    assert "model.adaptation_config" in doc
-    assert "config.meta_learning" in doc
-    assert "meta_lr_inner" in doc
+    assert "training.meta_learning" in doc
+    assert "num_inner_steps`` (default 1)" in doc
 
 
 def test_synthetic_pathology_guards_missing_total_key() -> None:
@@ -88,5 +86,8 @@ def test_sfc_conformal_missing_dc_inputs_raises_not_warns() -> None:
     assert (
         "conformal data-consistency is SKIPPED" not in src
     ), "the warn-and-run-plain-MSE degrade path is back — it must raise"
-    assert "raise ValueError(" in src
+    # The refusal moved from the class into the conformal loss module it delegates to.
+    from spectramr.infrastructure.training.strategies import sfc_conformal_losses
+
+    assert "raise ValueError(" in inspect.getsource(sfc_conformal_losses)
     assert "conformal_jacobian" in src

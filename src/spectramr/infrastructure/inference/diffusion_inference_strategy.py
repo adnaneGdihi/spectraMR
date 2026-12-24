@@ -11,11 +11,20 @@ import torch
 from torch import nn
 
 from spectramr.config.schemas.enums import TrainingModeTypes
-from spectramr.data.transforms.normalization import KSpaceNormalizationSpec
+from spectramr.core.module_utils import unwrap_model
+from spectramr.core.seed_streams import STREAM_SPECS, SeedStream
+from spectramr.core.seeding import require_plan, run_seed
+from spectramr.data.chain.normalization_plan import NormalizationPlan
+from spectramr.data.normalization.kspace_spec import KSpaceNormalizationSpec
+from spectramr.domain.exceptions import ConfigurationError
 from spectramr.infrastructure.inference.strided_sampling import ddim_step, strided_timesteps
 from spectramr.infrastructure.physics.data_consistency import HardDataConsistency
 from spectramr.infrastructure.training.schedulers.diffusion_scheduler import (
     DiffusionScheduler,
+)
+from spectramr.infrastructure.training.schedulers.pixel_reverse_chain import (
+    concat_input_condition,
+    sample_pixel_chain,
 )
 
 from .base_inference_strategy import BaseInferenceStrategy
@@ -23,6 +32,22 @@ from .multi_modal_inference import MultiModalInferenceMixin
 from .performance_optimization import InferencePerformanceOptimizer
 
 logger = logging.getLogger(__name__)
+
+
+def _declared_autocast_dtype(config: Any) -> torch.dtype | None:
+    """The autocast dtype ``optimization.precision`` declares; ``None`` means float32."""
+    from spectramr.infrastructure.training.mixed_precision import resolve_amp_precision
+
+    def _get(node: Any, key: str) -> Any:
+        return node.get(key) if isinstance(node, dict) else getattr(node, key, None)
+
+    precision = _get(_get(config or {}, "optimization") or {}, "precision") or {}
+    enabled, name = resolve_amp_precision(
+        bool(_get(precision, "enabled")), _get(precision, "dtype")
+    )
+    if not enabled:
+        return None
+    return torch.bfloat16 if name == "bf16" else torch.float16
 
 
 def _resolve_diffusion_config(config: Any) -> dict:
@@ -76,7 +101,7 @@ class DiffusionInferenceStrategy(BaseInferenceStrategy, MultiModalInferenceMixin
     denoising objectives (DDPM, cold diffusion, flow matching, etc.).
     """
 
-    #: The sampler normalises its input and de-normalises the sample itself.
+    #: The loader normalises; :meth:`run_inference` inverts it with the batch's scale.
     owns_kspace_normalization: bool = True
 
     def __init__(
@@ -84,6 +109,8 @@ class DiffusionInferenceStrategy(BaseInferenceStrategy, MultiModalInferenceMixin
         model: nn.Module,
         device: torch.device,
         config: dict[str, Any] | None = None,
+        *,
+        output_domain: str | None = None,
     ):
         """Initialize diffusion inference strategy with validation.
 
@@ -91,6 +118,7 @@ class DiffusionInferenceStrategy(BaseInferenceStrategy, MultiModalInferenceMixin
             model: The diffusion model (denoiser)
             device: Device to run inference on
             config: Configuration dictionary
+            output_domain: ``image`` or ``kspace``; decides whether the output is remapped.
 
         Raises:
             ValueError: If configuration parameters are invalid
@@ -99,7 +127,8 @@ class DiffusionInferenceStrategy(BaseInferenceStrategy, MultiModalInferenceMixin
         if not isinstance(model, nn.Module):
             raise TypeError(f"model must be nn.Module, got {type(model)}")
 
-        super().__init__(model, device, config)
+        super().__init__(model, device, config, output_domain=output_domain)
+        self._pixel_chain = None
 
         # Validate mixin initialization - with lenient error handling
         try:
@@ -114,7 +143,11 @@ class DiffusionInferenceStrategy(BaseInferenceStrategy, MultiModalInferenceMixin
         self.diffusion_config = _resolve_diffusion_config(self.config)
 
         # Initialize performance optimizer
-        self.performance_optimizer = InferencePerformanceOptimizer(device, self.diffusion_config)
+        self.autocast_dtype = _declared_autocast_dtype(self.config)
+        logger.info("[precision] diffusion sampling autocast dtype: %s", self.autocast_dtype)
+        self.performance_optimizer = InferencePerformanceOptimizer(
+            device, self.diffusion_config, autocast_dtype=self.autocast_dtype
+        )
 
         # Sampling parameters with validation
         self.num_inference_steps = self._validate_param(
@@ -233,14 +266,99 @@ class DiffusionInferenceStrategy(BaseInferenceStrategy, MultiModalInferenceMixin
             logger.info("Initializing Hard Data Consistency for Inference")
             self.dc_layer = HardDataConsistency()
 
-        # [MRI] Initialize Normalizer from the SSOT spec — the SAME knobs the
-        # training transform used (kspace_percentile / log_scaling /
-        # kspace_scale_domain). This used to read ``normalization_kwargs``, the
-        # IMAGE-normalization block, and never applied ``log_scaling``, so the
-        # model saw a different distribution than it trained on (issue #572).
-        data_config = self.config.get("data", {}) if self.config else {}
-        self.kspace_norm = KSpaceNormalizationSpec.from_data_config(data_config)
-        self.kspace_normalizer = self.kspace_norm if self.kspace_norm.enabled else None
+    @property
+    def kspace_norm(self) -> KSpaceNormalizationSpec:
+        """The arm's k-space spec, read off its :class:`NormalizationPlan`, as the loader's is."""
+        spec = getattr(self, "_kspace_norm", None)
+        if spec is None:
+            spec = NormalizationPlan.from_config(self.config).kspace
+            self._kspace_norm = spec
+        return spec
+
+    def settings_kwargs(self, settings: Any) -> dict[str, Any]:
+        """Condition on the loader's input, sampled as training's validation samples.
+
+        Raises:
+            ConfigurationError: The model's schedule horizon is not the one this strategy built.
+        """
+        from spectramr.infrastructure.training.strategies.diffusion.infer_route import (
+            pixel_chain_request,
+        )
+
+        request = pixel_chain_request(settings)
+        if request.horizon != self.num_train_timesteps:
+            raise ConfigurationError(
+                f"training.diffusion.timesteps={request.horizon} but the sampling schedule was "
+                f"built with {self.num_train_timesteps}."
+            )
+        self._pixel_chain = request
+        return {"conditional": True, "pixel_chain": request}
+
+    def sample_kwargs(self, batch: Any) -> dict[str, Any]:
+        """``draw_keys``: one ``(file_id, slice_index)`` per row, keying that row's draws.
+
+        Raises:
+            ValueError: The batch names no file_id or slice_index, or not one per row.
+        """
+        if self._pixel_chain is None:
+            return {}
+        missing = [k for k in ("file_id", "slice_index") if batch.get(k) is None]
+        if missing:
+            raise ValueError(f"The served batch carries no {missing}, which key its noise draws.")
+        ids = batch["file_id"]
+        ids = [ids] if isinstance(ids, str) else [str(i) for i in ids]
+        slices = torch.as_tensor(batch["slice_index"]).reshape(-1).tolist()
+        rows = int(batch["input"].shape[0])
+        if not len(ids) == len(slices) == rows:
+            raise ValueError(
+                f"{rows} row(s) but {len(ids)} file_id(s) and {len(slices)} slice_index(es)."
+            )
+        return {"draw_keys": [(i, int(s)) for i, s in zip(ids, slices, strict=True)]}
+
+    def draw_provenance(self) -> dict[str, Any] | None:
+        """The inference stream and the run seed it derives from; ``None`` off the pixel chain."""
+        if self._pixel_chain is None:
+            return None
+        spec = STREAM_SPECS[SeedStream.INFERENCE_DRAW]
+        return {
+            "stream": SeedStream.INFERENCE_DRAW.value,
+            "root": spec.root.value,
+            "root_seed": run_seed(),
+            "scope_keys": list(spec.scope),
+            "rank_class": spec.rank.value,
+        }
+
+    def _draw(self, keys: Any, rows: int) -> Any:
+        """Standard-normal draws, each row from its own sample-keyed generator.
+
+        Raises:
+            ValueError: ``keys`` is missing or not one per row.
+            RuntimeError: No SeedPlan is installed (the seed handler refuses unseeded draws).
+        """
+        if keys is None or len(keys) != rows:
+            raise ValueError(
+                f"The pixel chain needs one draw key per row ({rows}); got "
+                f"{None if keys is None else len(keys)}. The infer route supplies them."
+            )
+        plan = require_plan()
+        generators = [
+            plan.generator(SeedStream.INFERENCE_DRAW, str(fid), int(sl), device=self.device)
+            for fid, sl in keys
+        ]
+
+        def draw(shape: tuple[int, ...]) -> torch.Tensor:
+            row = (1, *shape[1:])
+            return torch.cat(
+                [torch.randn(row, generator=g, device=self.device) for g in generators]
+            )
+
+        return draw
+
+    def loader_input_channels(self, model_in_channels: int | None) -> int | None:
+        """The conditioned chain concatenates the sample's channels onto the loader's input."""
+        if model_in_channels is None or self._pixel_chain is None:
+            return model_in_channels
+        return model_in_channels - self._pixel_chain.out_channels
 
     def _validate_param(
         self,
@@ -442,6 +560,17 @@ class DiffusionInferenceStrategy(BaseInferenceStrategy, MultiModalInferenceMixin
             input_tensor = input_tensor.to(self.device)
 
         input_tensor = input_tensor.detach()
+        self._last_scale = None
+        kspace_scale = kwargs.get("kspace_scale")
+        if self.kspace_norm.enabled:
+            if kspace_scale is None:
+                raise ValueError(
+                    "data.processing declares k-space normalization, so the input is in units of "
+                    "the loader's scale; pass the batch's kspace_scale to invert it on the output."
+                )
+            self._last_scale = kspace_scale.to(self.device).reshape(
+                -1, *([1] * (input_tensor.dim() - 1))
+            )
 
         # For conditional diffusion, input_tensor is conditioning
         # For unconditional, we might need to generate noise
@@ -466,6 +595,23 @@ class DiffusionInferenceStrategy(BaseInferenceStrategy, MultiModalInferenceMixin
 
         return input_tensor
 
+    def _refuse_unappliable_dc(self, *, conditional: bool, mask: torch.Tensor | None) -> None:
+        """Raise when hard DC is declared but this call lacks the measurement or the mask."""
+        if self.dc_layer is None or (conditional and mask is not None):
+            return
+        missing = [
+            name
+            for name, absent in (("conditional=True", not conditional), ("mask", mask is None))
+            if absent
+        ]
+        raise ConfigurationError(
+            "physics.data_consistency is enabled with method 'hard', so "
+            "DiffusionInferenceStrategy must pin the measurement after every reverse step, "
+            f"but this call lacks {' and '.join(missing)}. `spectramr infer` passes neither "
+            "the sampling mask nor the measurement as conditioning to this strategy; score "
+            "the arm through the validation/test pass, or disable physics.data_consistency."
+        )
+
     def run_inference(self, input_tensor: torch.Tensor, **kwargs) -> torch.Tensor:
         """Run diffusion sampling with advanced features.
 
@@ -476,32 +622,21 @@ class DiffusionInferenceStrategy(BaseInferenceStrategy, MultiModalInferenceMixin
         Returns:
             Sampled output tensor
         """
-        # [MRI] Normalize Input/Conditioning
-        # We need to capture scale to denormalize later
-        norm_scale = None
-        if self.kspace_normalizer is not None:
-            # If conditioning is provided (e.g. undersampled kspace), normalize it
-            if input_tensor is not None and kwargs.get("conditional", False):
-                # channel_dim=1: (B, C, H, W) with real/imag interleaved along C.
-                input_tensor, norm_scale = self.kspace_norm.normalize(input_tensor, channel_dim=1)
-
-            # Also normalize initial_noise if provided (rare but possible)
-            if kwargs.get("initial_noise") is not None:
-                init_noise = kwargs.get("initial_noise")
-                # Reuse scale from conditioning if available, else compute new (risky if different)
-                # Usually initial_noise is a noisy version of conditioning or random
-                # If random, it is already N(0,1), so no normalization needed vs normalized data.
-                # If it is an image/kspace, normalize.
-                # Heuristic: if it looks like data (not N(0,1)), normalize.
-                pass
-
-        # Optimize model for inference
-        self.performance_optimizer.optimize_model(self.model)
+        # The input is the loader's output: already normalised, never normalised again here.
+        pixel_chain = kwargs.get("pixel_chain")
+        if pixel_chain is not None:
+            self._refuse_unappliable_dc(conditional=True, mask=kwargs.get("mask"))
+            return self._denormalize(self._sample_pixel_chain(input_tensor, pixel_chain, kwargs))
 
         # Extract parameters
         batch_size = kwargs.get("batch_size", 1)
         conditional = kwargs.get("conditional", False)
         initial_noise = kwargs.get("initial_noise")
+        dc_mask = kwargs.get("mask")
+        self._refuse_unappliable_dc(conditional=bool(conditional), mask=dc_mask)
+
+        # Optimize model for inference
+        self.performance_optimizer.optimize_model(self.model)
 
         # Determine conditioning and x_t
         if conditional:
@@ -547,51 +682,67 @@ class DiffusionInferenceStrategy(BaseInferenceStrategy, MultiModalInferenceMixin
             alpha_bar_prev = self.alphas_cumprod[visits[i + 1]] if i + 1 < len(visits) else 1.0
             x_t = ddim_step(x_t, noise_pred, self.alphas_cumprod[t], alpha_bar_prev, self.eta)
 
-            # [MRI] Apply Data Consistency
-            # We assume conditioning IS the measured k-space for Cold Diffusion
-            if self.dc_layer is not None and conditioning is not None:
-                # Attempt to get mask from kwargs
-                mask = kwargs.get("mask")
+            # [MRI] Hard DC after every reverse step; the conditioning is the measurement.
+            # ``_refuse_unappliable_dc`` already raised if the mask or conditioning is missing.
+            if self.dc_layer is not None:
+                is_kspace = self.diffusion_config.get("force_pure_kspace", False)
+                if not is_kspace and torch.is_complex(x_t):
+                    is_kspace = True
 
-                # If mask missing but we have conditioning (measured kspace),
-                # we can define mask as non-zeros of conditioning (assuming zero-filled)
-                # But safer to require mask.
-                if mask is not None:
-                    # Enforce consistency
-                    # Note: x_t is current estimate. kspace_obs is conditioning.
-                    # We assume x_t is in the same domain as conditioning (K-Space).
-                    # Check if we should warn about domain?
-                    # HardDataConsistency handles domain check inside, but we need to tell it
-                    # if we are in kspace domain to avoid unnecessary FFTs.
-                    # Cold Diffusion -> pure kspace -> is_kspace_domain=True
-
-                    # We can infer is_kspace_domain from config or context
-                    is_kspace = self.diffusion_config.get("force_pure_kspace", False)
-                    # Or heuristic:
-                    if not is_kspace and torch.is_complex(x_t):
-                        is_kspace = True
-
-                    x_t = self.dc_layer(
-                        reconstruction=x_t,
-                        kspace_obs=conditioning,
-                        mask=mask,
-                        is_kspace_domain=is_kspace,
-                    )
-                    own_dc_applied = True
+                x_t = self.dc_layer(
+                    reconstruction=x_t,
+                    kspace_obs=conditioning,
+                    mask=dc_mask,
+                    # None lets the layer infer the domain from the layout.
+                    is_kspace_domain=True if is_kspace else None,
+                )
+                own_dc_applied = True
 
         # The loop pinned the measured bins itself, so the predict-time hook in
         # ``BaseInferenceStrategy.infer`` must not project a second time.
         if own_dc_applied:
             self.note_data_consistency_applied("DiffusionInferenceStrategy.run_inference")
 
-        # [MRI] Denormalize output: bring sample back to the physical scale of
-        # the input. Without this, reconstructions are off by 1/scale (typically
-        # 10-100x). See findings booklet 2026-05-05 N-1.
-        if self.kspace_normalizer is not None and norm_scale is not None:
-            # Decompresses the log1p before rescaling when log_scaling is on.
-            x_t = self.kspace_norm.denormalize(x_t, norm_scale, channel_dim=1)
+        return self._denormalize(x_t)
 
-        return x_t
+    def _denormalize(self, sample: torch.Tensor) -> torch.Tensor:
+        """Invert the loader's k-space normalisation with the scale preprocessing recorded."""
+        scale = getattr(self, "_last_scale", None)
+        if scale is None:
+            return sample
+        # Decompresses the log1p before rescaling when log_scaling is on.
+        return self.kspace_norm.denormalize(sample, scale, channel_dim=1)
+
+    def _sample_pixel_chain(
+        self, condition: torch.Tensor, request: Any, kwargs: dict[str, Any]
+    ) -> torch.Tensor:
+        """Training's validation chain: noise in the sample's channels on the input's grid.
+
+        The model call mirrors the training forward: ``cat([x_t, condition])``, the step on
+        the keyword the network names, and the contrast index when the batch carries one.
+        """
+        from spectramr.infrastructure.training.strategies.mixins.utils import timestep_kwarg_for
+
+        net = unwrap_model(self.model)
+        time_kwarg = timestep_kwarg_for(net.forward)
+        extra = {"contrast_idx": kwargs["contrast_idx"]} if "contrast_idx" in kwargs else {}
+
+        def predict(x: torch.Tensor, t_vec: torch.Tensor) -> Any:
+            call = dict(extra)
+            if time_kwarg is not None:
+                call[time_kwarg] = t_vec
+            return self.model(concat_input_condition(x, condition), **call)
+
+        shape = (condition.shape[0], request.out_channels, *condition.shape[2:])
+        return sample_pixel_chain(
+            self.scheduler,
+            horizon=request.horizon,
+            steps=request.steps,
+            shape=shape,
+            predict=predict,
+            x0_prediction=request.x0_prediction,
+            draw=self._draw(kwargs.get("draw_keys"), condition.shape[0]),
+        )
 
     def postprocess_output(self, output_tensor: torch.Tensor, **kwargs) -> torch.Tensor:
         """Postprocess diffusion model output.
@@ -605,6 +756,14 @@ class DiffusionInferenceStrategy(BaseInferenceStrategy, MultiModalInferenceMixin
         """
         # Ensure output is detached
         output_tensor = output_tensor.detach().cpu()
+        if self.output_domain is None:
+            raise ValueError(
+                "DiffusionInferenceStrategy needs output_domain ('image' or 'kspace') to decide "
+                "whether its output is remapped to [0, 1]."
+            )
+        if self.output_domain == "kspace":
+            # k-space is signed and unbounded; a [0, 1] remap and clamp would destroy it.
+            return output_tensor
 
         # Apply final activation if specified
         final_activation = self.diffusion_config.get("final_activation", "")
@@ -637,6 +796,7 @@ class DiffusionInferenceStrategy(BaseInferenceStrategy, MultiModalInferenceMixin
                 "dynamic_thresholding": self.dynamic_thresholding,
                 "thresholding_percentile": self.thresholding_percentile,
                 "performance_stats": perf_stats,
+                "autocast_dtype": str(self.autocast_dtype) if self.autocast_dtype else "float32",
             }
         )
         return info

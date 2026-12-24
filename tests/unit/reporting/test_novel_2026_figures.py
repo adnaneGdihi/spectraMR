@@ -13,7 +13,6 @@ from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
-import pytest
 
 
 # Importing the package triggers registration of all plotters.

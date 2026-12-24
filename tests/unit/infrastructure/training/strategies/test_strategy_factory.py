@@ -23,6 +23,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from spectramr.domain.exceptions import ConfigurationError
+from spectramr.infrastructure.training.strategies.strategy_settings import STRATEGY_BLOCKS
 from spectramr.infrastructure.training.strategy_factory import TrainingStrategyFactory
 
 # ---------------------------------------------------------------------------
@@ -30,10 +31,18 @@ from spectramr.infrastructure.training.strategy_factory import TrainingStrategyF
 # ---------------------------------------------------------------------------
 
 
+def _no_strategy_blocks(training: MagicMock) -> None:
+    """Declare none of the strategy-owned ``training.<block>``s; a MagicMock would answer each."""
+    for name in STRATEGY_BLOCKS:
+        setattr(training, name, None)
+
+
 def _config_with_strategy_class(class_path: str) -> MagicMock:
     """Return a mock config that exposes config.training.strategy_class."""
     cfg = MagicMock()
     cfg.training.strategy_class = class_path
+    cfg.training.calibrated_qmap = None
+    _no_strategy_blocks(cfg.training)
     return cfg
 
 
@@ -49,6 +58,8 @@ def _config_with_training_mode(mode: str) -> MagicMock:
     cfg = MagicMock()
     cfg.training.strategy_class = None  # force fallback to training_mode
     cfg.training.training_mode = mode
+    cfg.training.calibrated_qmap = None  # an auto-vivified block would be truthy and refused
+    _no_strategy_blocks(cfg.training)
     return cfg
 
 
@@ -158,7 +169,7 @@ def test_declared_training_mode_beats_diffusion_lookalike_fields() -> None:
     ``_infer_from_schema`` returned DiffusionTrainingStrategy whenever
     ``training.timesteps`` or ``training.diffusion_type`` was truthy, and it ran
     *before* the training_mode lookup -- so an explicit ``training_mode: gan``
-    resolved to diffusion. Unreachable in production (``reject_flat_keys`` bars
+    resolved to diffusion. Unreachable in production (``RENAMES`` records bar
     both keys from the schema), but it silently inverted the priority order for
     every duck-typed caller. The rung is now gone.
     """
@@ -340,3 +351,17 @@ def test_multi_acquisition_strategy_registered() -> None:
     path = TrainingStrategyFactory.STRATEGY_CLASS_PATHS.get("multi_acquisition")
     assert path is not None
     assert path.endswith("ConcreteMultiAcquisitionStrategy")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "path",
+    ["spectramr.nonexistent_module.ghost.GhostStrategy", "nonexistent_strategy_xyzzy_999"],
+    ids=["dotted-path", "bare-token"],
+)
+def test_an_unloadable_strategy_class_is_a_configuration_error(path: str) -> None:
+    """The audit's checks catch ``ConfigurationError``; a bare ``ValueError`` crashed them."""
+    from spectramr.domain.exceptions import ConfigurationError
+
+    with pytest.raises(ConfigurationError, match="Failed to load strategy class"):
+        TrainingStrategyFactory()._load_strategy_class(path)

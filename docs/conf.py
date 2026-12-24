@@ -99,7 +99,6 @@ _try_extension("sphinx_copybutton")
 # that raises under the mock.
 _HEAVY_DEPS = [
     "torch",
-    "torchio",
     "monai",
     "torchkbnufft",
     "h5py",
@@ -276,6 +275,9 @@ exclude_patterns = [
     # Sphinx applies to an orphan page — this exclusion removes them from
     # *navigation*, not from *verification*.
     "audits/**",
+    # Dated design specs and implementation plans: internal, unshipped (public_allowlist.txt).
+    "superpowers/**",
+    "specs/lifecycle/**",
 ]
 
 # Don't fail the build on missing references inside autoapi-generated pages —

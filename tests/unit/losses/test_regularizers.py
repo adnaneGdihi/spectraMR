@@ -366,8 +366,8 @@ class TestHankelLowRankLoss:
         assert x.grad is not None
 
     def test_edge_small_kspace(self):
-        """k-space smaller than kernel → should return 0 (guard in forward)."""
-        loss_fn = HankelLowRankLoss(kernel_size=8)
+        """k-space smaller than kernel → 0 outside training (the training raise: test_missing_input)."""
+        loss_fn = HankelLowRankLoss(kernel_size=8).eval()
         x = _kspace_2ch(h=4, w=4)
         out = loss_fn(x)
         assert torch.isfinite(out) and out.item() == pytest.approx(0.0, abs=1e-9)
@@ -413,8 +413,8 @@ class TestPhaseSmoothnessComplexLoss:
         assert loss_fn(x).item() >= 0.0
 
     def test_property_real_only_input_returns_zero(self):
-        """Real-only input (no imaginary part) → zero phase → loss = 0."""
-        loss_fn = PhaseSmoothnessComplexLoss()
+        """Real-only input → zero phase → 0 outside training (the training raise: test_missing_input)."""
+        loss_fn = PhaseSmoothnessComplexLoss().eval()
         # Odd-channel real: no complex conversion → returns 0 by guard
         x = _img(c=1)
         out = loss_fn(x)

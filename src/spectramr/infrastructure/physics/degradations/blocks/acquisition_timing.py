@@ -9,6 +9,7 @@ from collections.abc import Callable
 
 import torch
 
+from spectramr.core.rank_select import argsort
 from spectramr.infrastructure.physics.degradations.geometry import (
     AcquisitionGeometry,
     AcquisitionMode,
@@ -48,7 +49,7 @@ def _volume(geom: AcquisitionGeometry, d: int, h: int) -> torch.Tensor:
     dy = ky - h // 2
     radius = ((dz * h) ** 2 + (dy * d) ** 2).flatten()
     rank = torch.empty(d * h, dtype=torch.long)
-    rank[torch.argsort(radius, stable=True)] = torch.arange(d * h)
+    rank[argsort(radius)] = torch.arange(d * h)
     return rank.view(d, h)
 
 
@@ -88,5 +89,5 @@ def shot_index(times: torch.Tensor, n_shots: int) -> torch.Tensor:
     if not 1 <= n_shots <= n:
         raise ValueError(f"n_shots must be in [1, {n}], got {n_shots}")
     rank = torch.empty(n, dtype=torch.long, device=times.device)
-    rank[torch.argsort(times.flatten(), stable=True)] = torch.arange(n, device=times.device)
+    rank[argsort(times.flatten())] = torch.arange(n, device=times.device)
     return (rank * n_shots // n).view_as(times)

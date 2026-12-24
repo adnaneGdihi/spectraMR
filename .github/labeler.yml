@@ -32,7 +32,7 @@ training:
   - changed-files:
       - any-glob-to-any-file:
           - src/spectramr/infrastructure/training/**
-          - src/spectramr/pipelines/train.py
+          - src/spectramr/pipelines/training/**
 
 config:
   - changed-files:

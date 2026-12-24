@@ -4,10 +4,11 @@ This module contains VAE and VQVAE training strategies.
 """
 
 import logging
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 
+from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.core.module_utils import unwrap_model
 from spectramr.infrastructure.training.contexts import TrainingEnvironment
 from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
@@ -16,13 +17,19 @@ from spectramr.infrastructure.training.precision_annotations import (
     VQVAEPrecisionManager,
 )
 from spectramr.infrastructure.training.step_io import accepts_step_io
-from spectramr.models.losses.latent_orthogonality_loss import (
-    LatentOrthogonalityLoss,
-    latent_cross_covariance,
+from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
+    validation_prepared_input,
 )
+from spectramr.infrastructure.training.strategies.validation_rng import fixed_validation_draws
+from spectramr.infrastructure.training.utils.metric_windows import LatentKLWindow
+from spectramr.models.capabilities import StrategyCapabilities
 from spectramr.models.losses.computers import (
     UnifiedVAELossComputer,
     UnifiedVQVAELossComputer,
+)
+from spectramr.models.losses.latent_orthogonality_loss import (
+    LatentOrthogonalityLoss,
+    latent_cross_covariance,
 )
 
 from .base import BaseTrainingStrategy
@@ -90,18 +97,25 @@ class VAETrainingStrategy(BaseTrainingStrategy):
         device: Torch device for computation
     """
 
+    capabilities = StrategyCapabilities(paradigm="vae", lifecycle_stage=LifecycleStage.OBJECTIVE)
+
+    inference_family: ClassVar[str | None] = "vae"
+
+    #: The step dict carries the computer's components verbatim, stamped count included.
+    forwards_loss_components: ClassVar[bool] = True
+
+    #: The structural terms ``UnifiedVAELossComputer`` stacks without a loss-list entry.
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset({"reconstruction", "kl"})
+
+    _kl_window: LatentKLWindow | None = None
+    _kl_window_skip_noted: bool = False
+
     def __init__(
         self,
         env: TrainingEnvironment | None = None,
         device: torch.device | None = None,
         **kwargs: object,
     ) -> None:
-        """__init__.
-
-        Args:
-            env (Optional[TrainingEnvironment]): Description.
-            device (Optional[torch.device]): Description.
-        """
         super().__init__(env=env, device=device, **kwargs)
 
         # Explicitly access env/config for execution graph validation
@@ -109,17 +123,22 @@ class VAETrainingStrategy(BaseTrainingStrategy):
         self._config = self.config
 
         # Initialize strategy-specific components using unified loss computer
-        self.loss_computer = UnifiedVAELossComputer(config=self.config, device=self.device)
+        self.loss_computer = UnifiedVAELossComputer(
+            config=self.config, device=self.device, losses=self.env.losses
+        )
 
         # Phase 4b-1: Initialize precision manager for explicit tracking
         self.precision_manager = VAEPrecisionManager(device=self.device)
+
+        self._kl_window = LatentKLWindow(self.device)
+        self._metric_windows = (self._kl_window,)
 
         self._setup_strategy_specific_components()
         self._refuse_inconsistent_latent_knobs()
 
     def _setup_strategy_specific_components(self) -> None:
         """Initialize VAE-specific components and perform validation."""
-        self._verify_strategy_config(expected_modes=("vae", "reconstruction"))
+        self._verify_strategy_config()
         self._log_config_features(self.logging_service)
 
     def _orthogonality_loss(self) -> LatentOrthogonalityLoss | None:
@@ -191,6 +210,7 @@ class VAETrainingStrategy(BaseTrainingStrategy):
             # True VAE model returning (reconstruction, mu, logvar, [z])
             hr_fakes, mu, logvar = output[0], output[1], output[2]
             z_eval = output[3] if len(output) > 3 else None
+            has_posterior = True
         elif isinstance(output, dict):
             # Dict output format
             hr_fakes = output.get("reconstruction", output.get("output", input_batch))
@@ -200,6 +220,7 @@ class VAETrainingStrategy(BaseTrainingStrategy):
                 torch.zeros(input_batch.shape[0], 1, device=input_batch.device),
             )
             z_eval = output.get("z", None)
+            has_posterior = "mu" in output and "logvar" in output
         else:
             hr_fakes = output
             # A model may return a BARE TENSOR and still be a real VAE, caching its
@@ -225,12 +246,14 @@ class VAETrainingStrategy(BaseTrainingStrategy):
             ):
                 mu, logvar = aux["mu"], aux["logvar"]
                 z_eval = aux.get("z")
+                has_posterior = True
             else:
                 # Genuinely not a VAE (e.g. a plain UNet) — reconstruction-only, with
                 # a zero KL contribution.
                 mu = torch.zeros(input_batch.shape[0], 1, device=input_batch.device)
                 logvar = torch.zeros(input_batch.shape[0], 1, device=input_batch.device)
                 z_eval = None
+                has_posterior = False
 
         # Phase 4b-1: Use precision manager to ensure KL numerical stability
         # Casts to FP32 for KL computation only (avoids 2-5% convergence loss)
@@ -260,11 +283,7 @@ class VAETrainingStrategy(BaseTrainingStrategy):
             )
 
         # [FIX] Use UnifiedVAELossComputer with losses_dict
-        env_losses = {}
-        if self.env and hasattr(self.env, "losses"):
-            env_losses = self.env.losses or {}
-        elif hasattr(self, "context") and self.context and hasattr(self.context, "loss_fn"):
-            env_losses = self.env.losses if self.env else {}
+        env_losses = getattr(self.env, "losses", None) or {}
 
         # Thread the live ``iteration`` so the computer's KL-anneal schedule
         # (beta ramps from kl_beta_start to kl_beta_end over kl_anneal_steps)
@@ -296,12 +315,12 @@ class VAETrainingStrategy(BaseTrainingStrategy):
             total_loss = total_loss + structural
             components = {**components, "structural_prior": structural}
 
-        # Get KL weight (beta for beta-VAE). Honor the configured value
-        # verbatim — a deliberate ``lambda_kl_divergence: 0`` (β=0, e.g. an
-        # autoencoder ablation) must stay 0. A previous override that promoted
-        # a zero weight to one silently inflated β=0 to β=1, scaling the
-        # ``kl_override`` term below against the user's intent (audit 2026-06).
-        kl_weight = self._get_loss_weight("kl_divergence", epoch)
+        # One KL weight owner: the computer's annealed beta x declared kl weight, also for kl_override.
+        kl_weight = self.loss_computer._get_loss_weight("kl", epoch, iteration=iteration)
+
+        kl_term = components.get("kl")
+        if kl_term is None:
+            kl_term = torch.zeros((), device=total_loss.device)
 
         # Build losses dict
         self._loss_dict_reuse.clear()
@@ -310,7 +329,7 @@ class VAETrainingStrategy(BaseTrainingStrategy):
             {
                 "g_total_loss": total_loss,
                 # UnifiedVAELossComputer stores the term as "kl" (#642).
-                "g_loss_kl": components.get("kl", torch.tensor(0.0, device=total_loss.device)),
+                "g_loss_kl": kl_term,
                 "kl_weight": kl_weight,
             }
         )
@@ -332,6 +351,19 @@ class VAETrainingStrategy(BaseTrainingStrategy):
                 total_loss = total_loss + aux_loss
                 self._loss_dict_reuse["loss_aux"] = aux_loss
             self._loss_dict_reuse["g_total_loss"] = total_loss
+
+        # Placeholder zeros and a non-Gaussian kl_override are not a posterior to rank.
+        kl_overridden = isinstance(output, dict) and output.get("kl_override") is not None
+        training = torch.is_grad_enabled() and unwrap_model(self.env.generator).training
+        record_kl = has_posterior and not kl_overridden and training
+        if self._kl_window is not None and record_kl:
+            self._kl_window.update(mu_fp32, logvar_fp32)
+        elif self._kl_window is not None and training and not self._kl_window_skip_noted:
+            self._kl_window_skip_noted = True
+            logger.info(
+                "[VAE] kl_latent_* CSV columns stay empty: %s.",
+                "the model's KL is a kl_override" if kl_overridden else "no Gaussian posterior",
+            )
 
         if "loss" not in self._loss_dict_reuse:
             self._loss_dict_reuse["loss"] = total_loss
@@ -367,22 +399,16 @@ class VAETrainingStrategy(BaseTrainingStrategy):
     ) -> dict[str, float]:
         # Use absolute import to avoid resolution errors
 
-        """validation_step.
-
-        Args:
-            batch (Any): Description.
-            input_batch (Optional[torch.Tensor]): Description.
-            target_batch (Optional[torch.Tensor]): Description.
-            epoch (int): Description.
-        Returns:
-            dict[str, float]: Description.
-        """
         if input_batch is None or target_batch is None:
             input_batch, target_batch = self._unpack_batch(batch)
+        input_batch = validation_prepared_input(self, input_batch)
+        # The declared chains, as base.train_step applies them before the loss.
+        input_batch, target_batch = self._validation_chained_pair(input_batch, target_batch)
 
         with torch.no_grad():
-            # VAE validation typically uses reconstruction error
-            vae_output = self.env.generator(input_batch)
+            # The reparameterisation draw is pinned per batch, so repeated passes agree.
+            with fixed_validation_draws(input_batch.device, kwargs.get("batch_idx", 0)):
+                vae_output = self.env.generator(input_batch)
 
             # Handle different output formats
             if isinstance(vae_output, tuple) and len(vae_output) >= 3:
@@ -438,25 +464,17 @@ class VAETrainingStrategy(BaseTrainingStrategy):
 
             # Standardized Metric Computation
             val_config = getattr(self.config, "validation", None)
-            compute_img_metrics = (
-                (val_config.scoring.enable_image_metrics if val_config else True)
-                if val_config
-                else True
-            )
+            compute_img_metrics = val_config.scoring.enable_image_metrics if val_config else True
 
             metrics = {}
             if compute_img_metrics:
                 # [Refactor] Use SSOT ValidationMetricsComputer
-                try:
-                    computer = self._get_validation_metrics_computer(self.config)
-                    computed = computer.compute(hr_fakes, target_batch)
+                computer = self._get_validation_metrics_computer(self.config)
+                computed = computer.compute(hr_fakes, target_batch)
 
-                    # Apply prefix
-                    for k, v in computed.items():
-                        metrics[f"val_{k}"] = v
-                except Exception as e:
-                    if hasattr(self, "logging_service") and logger.isEnabledFor(logging.WARNING):
-                        self.logging_service.log_warning("Validation metrics failed: %s", str(e))
+                # Apply prefix
+                for k, v in computed.items():
+                    metrics[f"val_{k}"] = v
 
             # Add VAE-specific metrics (only if mu/logvar are meaningful)
             if mu.numel() > 0:
@@ -560,18 +578,22 @@ class VQVAETrainingStrategy(BaseTrainingStrategy):
         perplexity: Current codebook usage perplexity metric
     """
 
+    capabilities = StrategyCapabilities(paradigm="vqvae", lifecycle_stage=LifecycleStage.OBJECTIVE)
+
+    inference_family: ClassVar[str | None] = "vqvae"
+
+    #: The step dict carries the computer's components verbatim, stamped count included.
+    forwards_loss_components: ClassVar[bool] = True
+
+    #: The structural terms ``UnifiedVQVAELossComputer`` stacks without a loss-list entry.
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset({"reconstruction", "vq_loss"})
+
     def __init__(
         self,
         env: TrainingEnvironment | None = None,
         device: torch.device | None = None,
         **kwargs: object,
     ) -> None:
-        """__init__.
-
-        Args:
-            env (Optional[TrainingEnvironment]): Description.
-            device (Optional[torch.device]): Description.
-        """
         super().__init__(env=env, device=device, **kwargs)
 
         # Explicitly access env/config for execution graph validation
@@ -588,7 +610,7 @@ class VQVAETrainingStrategy(BaseTrainingStrategy):
 
     def _setup_strategy_specific_components(self) -> None:
         """Initialize VQ-VAE-specific components and perform validation."""
-        self._verify_strategy_config(expected_modes=("vae", "vqvae", "reconstruction"))
+        self._verify_strategy_config()
         self._log_config_features(self.logging_service)
 
     def _compute_losses_impl(
@@ -644,16 +666,16 @@ class VQVAETrainingStrategy(BaseTrainingStrategy):
             perplexity = perplexity.float()
 
         # [FIX] Use UnifiedVQVAELossComputer with losses_dict
-        env_losses = {}
-        if self.env and hasattr(self.env, "losses"):
-            env_losses = self.env.losses or {}
-        elif hasattr(self, "context") and self.context and hasattr(self.context, "loss_fn"):
-            env_losses = self.env.losses if self.env else {}
+        env_losses = getattr(self.env, "losses", None) or {}
 
+        # Live loop iteration (loop_state seam): frozen at 0, every warm-up-gated term
+        # (``l1`` included) weighs 0.0 for the whole run.
+        iteration = resolve_loop_iteration(self)
         loss_output = self.loss_computer.compute(
             pred=reconstruction,
             target=target_batch,
             epoch=epoch,
+            iteration=iteration,
             vq_loss=vq_loss,
             perplexity=perplexity,
             losses_dict=env_losses,
@@ -671,9 +693,6 @@ class VQVAETrainingStrategy(BaseTrainingStrategy):
             self._loss_dict_reuse["loss"] = total_loss
 
         # [ENHANCEMENT] Compute training metrics (PSNR, SSIM, MAE) for monitoring.
-        # Live iteration (loop_state seam), not the frozen ``self.env.step``
-        # (=0) — restores the train-metric interval throttle (pitfall #16).
-        iteration = resolve_loop_iteration(self)
         train_metrics = self._compute_training_metrics(
             pred=reconstruction,
             target=target_batch,
@@ -713,6 +732,9 @@ class VQVAETrainingStrategy(BaseTrainingStrategy):
         """
         if input_batch is None or target_batch is None:
             input_batch, target_batch = self._unpack_batch(batch)
+        input_batch = validation_prepared_input(self, input_batch)
+        # The declared chains, as base.train_step applies them before the loss.
+        input_batch, target_batch = self._validation_chained_pair(input_batch, target_batch)
         # Use absolute import to avoid resolution errors
 
         with torch.no_grad():
@@ -723,28 +745,19 @@ class VQVAETrainingStrategy(BaseTrainingStrategy):
             if isinstance(vqvae_output, tuple) and len(vqvae_output) >= 2:
                 # VQ-VAE returns tuple: (reconstruction, vq_loss, ...)
                 hr_fakes = vqvae_output[0]
-                # CRITICAL FIX: Ensure vq_loss has requires_grad=True for backward
-                vq_loss = (
-                    vqvae_output[1]
-                    if len(vqvae_output) > 1
-                    else torch.tensor(0.0, device=hr_fakes.device, requires_grad=True)
-                )
+                vq_loss = vqvae_output[1]
             elif isinstance(vqvae_output, dict):
                 # Handle dict output
                 hr_fakes = vqvae_output.get(
                     "reconstruction", vqvae_output.get("output", input_batch)
                 )
-                # CRITICAL FIX: Ensure vq_loss has requires_grad=True for backward
                 vq_loss = vqvae_output.get("vq_loss")
                 if vq_loss is None:
-                    vq_loss = torch.tensor(0.0, device=hr_fakes.device, requires_grad=True)
-                elif not vq_loss.requires_grad:
-                    vq_loss = vq_loss.detach().requires_grad_(True)
+                    vq_loss = torch.zeros((), device=hr_fakes.device)
             else:
                 # Non-VQVAE model (e.g., UNet) - just use reconstruction
                 hr_fakes = vqvae_output
-                # CRITICAL FIX: Ensure vq_loss has requires_grad=True for backward
-                vq_loss = torch.tensor(0.0, device=vqvae_output.device, requires_grad=True)
+                vq_loss = torch.zeros((), device=vqvae_output.device)
 
             # Ensure tensors are on the same device
             if hr_fakes.device != target_batch.device:
@@ -757,16 +770,12 @@ class VQVAETrainingStrategy(BaseTrainingStrategy):
             metrics = {}
             if compute_img_metrics:
                 # [Refactor] Use SSOT ValidationMetricsComputer
-                try:
-                    computer = self._get_validation_metrics_computer(self.config)
-                    computed = computer.compute(hr_fakes, target_batch)
+                computer = self._get_validation_metrics_computer(self.config)
+                computed = computer.compute(hr_fakes, target_batch)
 
-                    # Apply prefix
-                    for k, v in computed.items():
-                        metrics[f"val_{k}"] = v
-                except Exception as e:
-                    if hasattr(self, "logging_service") and logger.isEnabledFor(logging.WARNING):
-                        self.logging_service.log_warning("Validation metrics failed: %s", str(e))
+                # Apply prefix
+                for k, v in computed.items():
+                    metrics[f"val_{k}"] = v
 
             # Add VQ-VAE specific metrics
             if vq_loss is not None:

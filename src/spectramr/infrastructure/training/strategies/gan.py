@@ -6,11 +6,14 @@ This module contains the GANTrainingStrategy for adversarial training.
 import logging
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import torch
 import torch.nn as nn
 
+from spectramr.config.schemas.enums import LifecycleStage
+from spectramr.core.parameter_free import strategy_builds_no_optimizer
+from spectramr.infrastructure.builders.leaf.adapter_builders import apply_pre_loss_target
 from spectramr.infrastructure.training.builders.environment import TrainingEnvironment
 from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
 from spectramr.infrastructure.training.optimization_utils import AsyncMetricsReporter
@@ -19,20 +22,39 @@ from spectramr.infrastructure.training.strategies.mixins.adversarial import (
     AdversarialMixin,
     _resolve_disc_updates,
     assemble_adversarial_step_configs,
+    attach_critic_window,
+    record_critic_diagnostics,
     set_critic_trainable,
 )
 from spectramr.infrastructure.training.strategy_helpers import (
     StrategyInitializationHelper,
 )
+from spectramr.infrastructure.training.utils.metric_windows import CriticDiagnosticsWindow
+from spectramr.models.capabilities import StrategyCapabilities
 
-from ..utils.training_utils import clamp_to_range
+from ..utils.training_utils import clamp_to_range, output_range_enforced
 from .base import BaseTrainingStrategy
 from .mixins.generator_conditioning import conditioning_kwargs
+from .validation_windowing import chunk_size_of, chunked_forward
 
 if TYPE_CHECKING:
     pass
 
 logger = logging.getLogger(__name__)
+
+
+def _critic_step_indices(config: Any, iteration: int, num_d_updates: int) -> range:
+    """Run-wide indices of this iteration's critic updates.
+
+    The critic updates ``disc_updates`` times on every ``disc_update_interval``-th
+    iteration, so ``ceil(iteration / interval) * disc_updates`` updates precede this one.
+    Derived from the iteration rather than counted, so a resumed run keeps its phase;
+    with one update per iteration the index is the iteration itself.
+    """
+    gan = config.losses.gan
+    interval = int(gan.disc_update_interval)
+    first = -(-int(iteration) // interval) * int(gan.disc_updates)
+    return range(first, first + num_d_updates)
 
 
 class GANTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
@@ -112,8 +134,28 @@ class GANTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
         - Early stopping if discriminator dominates
     """
 
+    capabilities = StrategyCapabilities(paradigm="gan", lifecycle_stage=LifecycleStage.OBJECTIVE)
+
+    inference_family: ClassVar[str | None] = "gan"
+    #: Neither train_step nor validation_step runs _prepare_model_input: both feed the input as loaded.
+    prepares_model_input: ClassVar[bool] = False
+    #: The critic step takes its loss from ``UnifiedGANLossComputer``.
+    reads_critic_loss_knobs: ClassVar[bool] = True
+
+    #: The train path applies the declared pre_loss_target chain to the target.
+    applies_pre_loss_target: ClassVar[bool] = True
+
+    #: The generator step stores the computer's components, stamped count included.
+    forwards_loss_components: ClassVar[bool] = True
+
     #: The batch's conditioning ids for this step (``conditioning_kwargs``); none until a step.
     _gen_conditioning: Mapping[str, torch.Tensor] = MappingProxyType({})
+
+    #: Run-wide index of the critic update whose closure is being built (lazy-R1 cadence).
+    _critic_step: int = 0
+
+    #: Window of the critic step's ``d_acc``/``gp_norm``; ``None`` where none is defined.
+    _critic_window: CriticDiagnosticsWindow | None = None
 
     def __init__(
         self,
@@ -121,12 +163,6 @@ class GANTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
         device: torch.device | None = None,
         **kwargs: object,
     ) -> None:
-        """__init__.
-
-        Args:
-            env (Optional[TrainingEnvironment]): Description.
-            device (Optional[torch.device]): Description.
-        """
         super().__init__(env=env, device=device, **kwargs)
 
         # Get validated config snapshot to reduce direct attribute access
@@ -147,11 +183,18 @@ class GANTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
 
     def _setup_strategy_specific_components(self) -> None:
         """Initialize GAN-specific components and perform validation."""
-        self.setup_adversarial(expected_modes=("gan",))
+        self.setup_adversarial()
         # Step counter used by ``train_step`` for D/G alternation cadence.
         # Without this, the first training step raises AttributeError. See
         # findings booklet 2026-05-05 ST-1.
         self._step_counter = 0
+        # Only this class's critic step reports the computer's diagnostics; an override does not.
+        self._critic_window = None
+        if (
+            type(self)._train_discriminator_step is GANTrainingStrategy._train_discriminator_step
+            and not strategy_builds_no_optimizer(type(self))
+        ):
+            self._critic_window = attach_critic_window(self, self.loss_computer.adversarial_loss_fn)
 
     def _profile(self, name: str, **metadata: Any):
         """Helper method to create profiling context manager."""
@@ -172,86 +215,6 @@ class GANTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
     ) -> tuple[torch.Tensor | None, dict[str, torch.Tensor]]:
         """``(term added to the generator objective, components)``; none by default."""
         return None, {}
-
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        """Compute GAN losses for logging and monitoring (NO BACKWARD).
-
-        In the GAN strategy, the actual optimization happens in `train_step` which
-        updates the Discriminator and Generator separately. This method is primarily
-        used to aggregate losses for the final metrics report.
-
-        Args:
-            input_batch: Low-resolution input tensor batch (or other model input).
-            target_batch: High-resolution ground truth tensor batch.
-            epoch: The current epoch index.
-            **kwargs: Additional keyword arguments.
-
-        Returns:
-            A dictionary containing:
-            - `g_total_loss`: The total generator loss (for reporting).
-            - `adversarial`: Adversarial component of generator loss.
-            - `l1`: Reconstruction component (if configured).
-            - Other configured loss components.
-        """
-
-        from spectramr.infrastructure.training.utils.training_utils import clamp_to_range
-
-        # Ensure generator is a Module
-        generator = self.env.generator
-        if not isinstance(generator, nn.Module):
-            # Fallback or error if not callable/module
-            # Mypy needs assurance. If it's not a Module, we can't call it easily.
-            # Assuming it's a Module for now as per BaseTrainingStrategy assumptions.
-            pass
-
-        # Forward pass
-        hr_fakes, auxiliary = self._split_generator_output(self.generator_model(input_batch))
-        if hr_fakes.device != target_batch.device:
-            hr_fakes = hr_fakes.to(target_batch.device)
-
-        if getattr(self.config.training, "enforce_output_range", False):
-            hr_fakes = clamp_to_range(hr_fakes, enable=True, telemetry=False)
-
-        components = {}
-        total_loss = None
-
-        env_losses: dict[str, Any] = {}
-        if self.env and hasattr(self.env, "losses"):
-            env_losses = self.env.losses or {}
-        elif hasattr(self, "context") and self.context and hasattr(self.context, "loss_fn"):
-            env_losses = self.env.losses if self.env else {}
-
-        # Add adversarial loss if discriminator is available
-        if self.discriminator_model:
-            # Reconstruct generator inputs (for loss computer)
-            # Forward pass happens in compute if pred not supplied, or we just pass pred
-            pass
-
-        loss_output = self.loss_computer.compute(
-            pred=hr_fakes,
-            target=target_batch,
-            epoch=epoch,
-            discriminator=self.discriminator_model,
-            losses_dict=env_losses,
-        )
-
-        total_loss = loss_output.total
-        components = loss_output.components
-        extra, extra_components = self._auxiliary_generator_loss(hr_fakes, auxiliary, target_batch)
-        if extra is not None:
-            total_loss = extra if total_loss is None else total_loss + extra
-            components = {**components, **extra_components}
-
-        if total_loss is None:
-            total_loss = torch.tensor(0.0, device=target_batch.device, requires_grad=True)
-
-        return {"g_total_loss": total_loss, **components}
 
     def _train_discriminator_step(
         self,
@@ -279,14 +242,11 @@ class GANTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
         Returns:
             A closure function that returns the computed `d_total_loss`.
         """
+        # Captured now: ``train_step`` sets it before building each critic closure.
+        critic_step = self._critic_step
 
         def d_closure() -> torch.Tensor:
             # Generate fake images (detached from graph)
-            """d_closure.
-
-            Returns:
-                torch.Tensor: Description.
-            """
             # The discriminator trains on its own step: re-enable grad on its
             # parameters (the generator step below freezes them). Toggling at
             # closure entry — not after — keeps the state correct through the
@@ -316,9 +276,11 @@ class GANTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
                 discriminator=discriminator,
                 epoch=epoch,
                 iteration=iteration,
+                critic_step=critic_step,
             )
 
             d_total = d_loss_output.total if hasattr(d_loss_output, "total") else d_loss_output
+            record_critic_diagnostics(self._critic_window, d_loss_output, discriminator)
 
             # Store detached metrics as TENSORS (no host transfer). float() here
             # fired a GPU sync per key every step; get_last_metrics() converts to
@@ -363,11 +325,6 @@ class GANTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
 
         def g_closure() -> torch.Tensor:
             # Generate fake images (attached to graph for gradients)
-            """g_closure.
-
-            Returns:
-                torch.Tensor: Description.
-            """
             # Keeps D's grads clean of the generator's objective; the D step re-enables.
             set_critic_trainable(discriminator, False)
 
@@ -378,7 +335,7 @@ class GANTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
             if hr_fakes.device != target_batch.device:
                 hr_fakes = hr_fakes.to(target_batch.device)
 
-            if getattr(self.config.training, "enforce_output_range", False):
+            if output_range_enforced(self.config):
                 hr_fakes = clamp_to_range(hr_fakes, enable=True, telemetry=False)
 
             # Called unguarded: ``setup_adversarial`` installs
@@ -393,6 +350,7 @@ class GANTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
                 discriminator=discriminator,
                 epoch=epoch,
                 iteration=iteration,
+                losses_dict=losses_dict,
             )
             g_total = g_loss_output.total if hasattr(g_loss_output, "total") else g_loss_output
             extra, extra_components = self._auxiliary_generator_loss(
@@ -426,7 +384,7 @@ class GANTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
                     )
                     self._last_step_metrics.update(
                         {
-                            k: float(v) if isinstance(v, torch.Tensor) else v
+                            k: v.detach() if isinstance(v, torch.Tensor) else v
                             for k, v in train_metrics.items()
                         }
                     )
@@ -474,10 +432,8 @@ class GANTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
         if input_batch is None or target_batch is None:
             input_batch, target_batch = self._unpack_batch(batch)
 
-        if input_batch is not None:
-            input_batch = self._to_device(input_batch)
-        if target_batch is not None:
-            target_batch = self._to_device(target_batch)
+        # This step bypasses base train_step, so the declared target chain is applied here.
+        target_batch = apply_pre_loss_target(self.adapter_chains, target_batch)
 
         # [FIX] Complex→Real guard: GAN train_step bypasses base training_step,
         # so we must convert complex tensors here to prevent CUDA kernel errors
@@ -512,20 +468,18 @@ class GANTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
         # State block used for metric reporting
         self._last_step_metrics = {}
 
-        # Steps 2 + 3: N critic updates, then one generator update. The assembly
-        # lives in ``AdversarialMixin`` so this cadence has ONE owner -- it was
-        # written out here AND in ``train_step_adversarial``, through different
-        # accessors, and only this copy runs (non-negotiable 17).
+        # Steps 2 + 3: N critic updates, then one generator update; one cadence owner.
+        critic_steps = iter(_critic_step_indices(config, iteration, num_d_updates))
+
+        def d_closure_factory() -> Any:
+            self._critic_step = next(critic_steps)
+            return self._train_discriminator_step(
+                input_batch, target_batch, discriminator, epoch, iteration, self.env.losses
+            )
+
         step_configs = assemble_adversarial_step_configs(
             num_d_updates=num_d_updates,
-            d_closure_factory=lambda: self._train_discriminator_step(
-                input_batch,
-                target_batch,
-                discriminator,
-                epoch,
-                iteration,
-                self.env.losses,
-            ),
+            d_closure_factory=d_closure_factory,
             g_closure=self._train_generator_step(
                 input_batch, target_batch, discriminator, epoch, iteration, self.env.losses
             ),
@@ -547,17 +501,6 @@ class GANTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
         exactly the optimization those comments describe.
         """
         return dict(getattr(self, "_last_step_metrics", {}))
-
-    def _backward_and_step(
-        self,
-        losses: dict[str, torch.Tensor],
-        epoch: int,
-        step: int = 0,
-    ) -> None:
-        """
-        Override to skip - custom train_step handles backward.
-        """
-        pass
 
     def _report_metrics(self, losses: dict[str, torch.Tensor], epoch: int) -> None:
         """Report metrics asynchronously."""
@@ -599,6 +542,8 @@ class GANTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
             A dictionary of validation metrics (e.g., `val_psnr`, `val_real_score`).
         """
         # [FIX] Complex→Real guard for validation
+        # train_step fits the chained target, so validation grades against the same one.
+        target_batch = apply_pre_loss_target(self.adapter_chains, target_batch)
         if torch.is_complex(input_batch):
             input_batch = torch.cat([input_batch.real, input_batch.imag], dim=1)
         if torch.is_complex(target_batch):
@@ -609,7 +554,9 @@ class GANTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
 
             # Single inference pass, with the batch's conditioning ids
             cond = conditioning_kwargs(self.generator_model, batch_data, getattr(self, "device", None))
-            hr_fakes = self.generator_model(input_batch, **cond)
+            hr_fakes = chunked_forward(
+                self.generator_model, input_batch, cond, chunk_size_of(self.config)
+            )
             if hr_fakes.device != target_batch.device:
                 hr_fakes = hr_fakes.to(target_batch.device)
 
@@ -618,7 +565,7 @@ class GANTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
                 hr_fakes = hr_fakes[0]
             hr_fakes, _ = self._split_generator_output(hr_fakes)
 
-            if getattr(self.config.training, "enforce_output_range", False):
+            if output_range_enforced(self.config):
                 hr_fakes = clamp_to_range(hr_fakes, enable=True, telemetry=False)
 
             # Reconstruction metrics
@@ -627,13 +574,8 @@ class GANTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
 
             metrics = {}
             if compute_img_metrics:
-                try:
-                    views = self._metric_transform_views(hr_fakes, target_batch, val_config)
-                    computed = views.compute(self.validation_metrics_computer)
-                    metrics.update(computed)
-                except Exception as e:
-                    if hasattr(self, "logging_service") and self.logging_service:
-                        self.logging_service.log_warning(f"Validation metrics failed: {e!s}")
+                views = self._metric_transform_views(hr_fakes, target_batch, val_config)
+                metrics.update(views.compute(self.validation_metrics_computer))
 
             # Compute discriminator scores if available
             disc_scores = {}
@@ -645,6 +587,7 @@ class GANTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
                 to_critic = self.loss_computer._to_critic
                 real_scores = disc(to_critic(target_batch))
                 fake_scores = disc(to_critic(hr_fakes))
+                # Python floats: HeldOutPass._tally compares only float scores, so a tensor would go untallied.
                 disc_scores = {
                     "real_score": real_scores.mean().detach().item(),
                     "fake_score": fake_scores.mean().detach().item(),
@@ -662,52 +605,3 @@ class GANTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
             )
 
             return validation_results
-
-    def _should_apply_r1_regularization(self, epoch: int | None, iteration: int = 0) -> bool:
-        """Determine if R1 regularization should be applied this step.
-
-        Uses iteration-based interval for iteration-based training.
-
-        Args:
-            epoch: Current epoch index (legacy, fallback)
-            iteration: Current iteration (preferred for iteration-based training)
-
-        Returns:
-            Whether to apply R1 regularization
-        """
-        # Use iteration-based interval for iteration-based training
-        try:
-            if self.config.losses and self.config.losses.gan:
-                interval = self.config.losses.gan.r1_interval
-            else:
-                interval = 16
-        except AttributeError:
-            # v6.0 default if not configured
-            interval = 16
-
-        if interval > 0:
-            # Prefer iteration if available
-            if iteration > 0:
-                return (iteration % interval) == 0
-            # Fallback to epoch if no iteration
-            if epoch is not None:
-                return (epoch % interval) == 0
-            return False
-
-        # Fallback to expected-value scaling based on probability
-        try:
-            if (
-                self.config.losses
-                and self.config.losses.gan
-                and hasattr(self.config.losses.gan, "r1_probability")
-            ):
-                probability = self.config.losses.gan.r1_probability
-            else:
-                probability = 1.0
-        except AttributeError:
-            # v6.0 default if not configured
-            probability = 1.0
-        # [PERF FIX] Avoid GPU→CPU sync: torch.rand generates scalar without .item()
-        should_apply = torch.rand(()) < probability  # Empty tuple creates 0-D tensor
-
-        return should_apply

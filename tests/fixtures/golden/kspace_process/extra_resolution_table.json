@@ -1,0 +1,185 @@
+{
+ "axis_conflict": {
+  "raised": "phase_encode_axis is declared twice: -2 from data.acquisition and -1 from model_kwargs. Declare it once."
+ },
+ "density": {
+  "base_acceleration": 1.0,
+  "center_fraction": 0.0325,
+  "enable_dynamic_mask": false,
+  "enforce_nested": false,
+  "mask_type": "variable_density",
+  "max_acceleration": 32.0,
+  "min_center_fraction": null,
+  "nested_tolerance": 0.5,
+  "schedule_kwargs": {
+   "density_power": 1.2
+  },
+  "schedule_type": "power_law",
+  "seed": 42,
+  "train_identity_rung": false
+ },
+ "dynamic": {
+  "base_acceleration": 1.0,
+  "center_fraction": 0.0325,
+  "enable_dynamic_mask": true,
+  "enforce_nested": false,
+  "mask_type": "variable_density",
+  "max_acceleration": 32.0,
+  "min_center_fraction": null,
+  "nested_tolerance": 0.5,
+  "schedule_kwargs": {
+   "density_power": 1.6
+  },
+  "schedule_type": "power_law",
+  "seed": 42,
+  "train_identity_rung": true
+ },
+ "empty": {
+  "base_acceleration": 1.0,
+  "center_fraction": 0.0325,
+  "enable_dynamic_mask": false,
+  "enforce_nested": false,
+  "mask_type": "variable_density",
+  "max_acceleration": 32.0,
+  "min_center_fraction": null,
+  "nested_tolerance": 0.5,
+  "schedule_kwargs": {
+   "density_power": 1.6
+  },
+  "schedule_type": "power_law",
+  "seed": 42,
+  "train_identity_rung": false
+ },
+ "field_conflict": {
+  "raised": "undersampling.max_acceleration=4.0 and model.model_kwargs.max_acceleration=8.0 declare the same sampling fact with different values. Declare it once (NN17)."
+ },
+ "nested": {
+  "base_acceleration": 1.0,
+  "center_fraction": 0.0325,
+  "enable_dynamic_mask": false,
+  "enforce_nested": true,
+  "mask_type": "variable_density",
+  "max_acceleration": 32.0,
+  "min_center_fraction": null,
+  "nested_tolerance": 0.1,
+  "schedule_kwargs": {
+   "density_power": 1.6
+  },
+  "schedule_type": "power_law",
+  "seed": 42,
+  "train_identity_rung": false
+ },
+ "phase_axis": {
+  "base_acceleration": 1.0,
+  "center_fraction": 0.0325,
+  "enable_dynamic_mask": false,
+  "enforce_nested": false,
+  "mask_direction": "phase",
+  "mask_type": "variable_density",
+  "max_acceleration": 32.0,
+  "min_center_fraction": null,
+  "nested_tolerance": 0.5,
+  "phase_encode_axis": -2,
+  "schedule_kwargs": {
+   "density_power": 1.6
+  },
+  "schedule_type": "power_law",
+  "seed": 42,
+  "train_identity_rung": false
+ },
+ "phase_no_axis": {
+  "raised": "undersampling.mask_direction='phase' needs the dataset's phase-encode axis, and this arm declares no data.acquisition.phase_encode_axis. Run `python scripts/phy"
+ },
+ "plain": {
+  "base_acceleration": 1.0,
+  "center_fraction": 0.1,
+  "enable_dynamic_mask": false,
+  "enforce_nested": false,
+  "mask_type": "variable_density",
+  "max_acceleration": 8.0,
+  "min_center_fraction": null,
+  "nested_tolerance": 0.5,
+  "schedule_kwargs": {
+   "density_power": 1.6
+  },
+  "schedule_type": "power_law",
+  "seed": 42,
+  "train_identity_rung": false
+ },
+ "readout_axis": {
+  "base_acceleration": 1.0,
+  "center_fraction": 0.0325,
+  "enable_dynamic_mask": false,
+  "enforce_nested": false,
+  "mask_direction": "readout",
+  "mask_type": "variable_density",
+  "max_acceleration": 32.0,
+  "min_center_fraction": null,
+  "nested_tolerance": 0.5,
+  "phase_encode_axis": -1,
+  "schedule_kwargs": {
+   "density_power": 1.6
+  },
+  "schedule_type": "power_law",
+  "seed": 42,
+  "train_identity_rung": false
+ },
+ "schedule_power": {
+  "base_acceleration": 1.0,
+  "center_fraction": 0.0325,
+  "enable_dynamic_mask": false,
+  "enforce_nested": false,
+  "mask_type": "variable_density",
+  "max_acceleration": 32.0,
+  "min_center_fraction": null,
+  "nested_tolerance": 0.5,
+  "schedule_kwargs": {
+   "density_power": 1.6
+  },
+  "schedule_type": "power_law",
+  "seed": 42,
+  "train_identity_rung": false
+ },
+ "seeded_zero": {
+  "base_acceleration": 1.0,
+  "center_fraction": 0.0,
+  "enable_dynamic_mask": false,
+  "enforce_nested": false,
+  "mask_type": "variable_density",
+  "max_acceleration": 32.0,
+  "min_center_fraction": null,
+  "nested_tolerance": 0.5,
+  "schedule_kwargs": {
+   "density_power": 1.6
+  },
+  "schedule_type": "power_law",
+  "seed": 42,
+  "train_identity_rung": false
+ },
+ "step_range": {
+  "base_acceleration": 1.0,
+  "center_fraction": 0.0325,
+  "enable_dynamic_mask": false,
+  "enforce_nested": false,
+  "mask_type": "variable_density",
+  "max_acceleration": 8.0,
+  "min_center_fraction": null,
+  "nested_tolerance": 0.5,
+  "schedule_kwargs": {
+   "acceleration_range": [
+    2.0,
+    4.0,
+    8.0
+   ],
+   "density_power": 1.6
+  },
+  "schedule_type": "step",
+  "seed": 42,
+  "train_identity_rung": false
+ },
+ "surfaces_read": {
+  "declared": [
+   "seed"
+  ]
+ }
+}

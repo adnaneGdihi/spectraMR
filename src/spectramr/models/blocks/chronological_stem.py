@@ -88,21 +88,7 @@ class ChronologicalKSpaceStem(nn.Module):
                 lines are sorted by PE index (identity permutation).
 
         Returns:
-            Chronological token sequence [B, Ky, D].
-
-        forward method for ChronologicalKSpaceStem.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            kspace (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            timestamps (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Chronological token sequence [B, Ky, D]."""
         B, C, Ky, Kx = kspace.shape
 
         if self.mode == "timestamp" and timestamps is not None:
@@ -149,20 +135,7 @@ class ChronologicalKSpaceUnstem(nn.Module):
             tokens: Token sequence [B, Ky, D].
 
         Returns:
-            K-space [B, C, Ky, Kx].
-
-        forward method for ChronologicalKSpaceUnstem.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            tokens (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            K-space [B, C, Ky, Kx]."""
         lines = self.line_unproj(tokens)  # [B, Ky, C * Kx]
         return rearrange(
             lines,

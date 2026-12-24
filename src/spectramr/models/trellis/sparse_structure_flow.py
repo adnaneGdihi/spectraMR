@@ -26,12 +26,6 @@ class TimestepEmbedder(nn.Module):
         hidden_size: int,
         frequency_embedding_size: int = 256,
     ) -> None:
-        """__init__.
-
-        Args:
-            hidden_size (int): Description.
-            frequency_embedding_size (int): Description.
-        """
         super().__init__()
         self.mlp = nn.Sequential(
             nn.Linear(frequency_embedding_size, hidden_size, bias=True),
@@ -58,15 +52,6 @@ class TimestepEmbedder(nn.Module):
         max_period: int = 10_000,
     ) -> torch.Tensor:
         # Use cached freqs if available and matching dimension
-        """timestep_embedding.
-
-        Args:
-            timesteps (torch.Tensor): Description.
-            dim (int): Description.
-            max_period (int): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         if hasattr(self, "freqs") and self.freqs.shape[0] == dim // 2:
             freqs = self.freqs
         else:
@@ -90,25 +75,6 @@ class TimestepEmbedder(nn.Module):
         self,
         timesteps: torch.Tensor,
     ) -> torch.Tensor:  # type: ignore[override]
-        """forward.
-
-        Args:
-            timesteps (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for TimestepEmbedder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            timesteps (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         embedding = self.timestep_embedding(
             timesteps,
             self.frequency_embedding_size,
@@ -138,26 +104,6 @@ class SparseStructureFlowModel(nn.Module):
         qk_rms_norm: bool = False,
         qk_rms_norm_cross: bool = False,
     ) -> None:
-        """__init__.
-
-        Args:
-            resolution (int): Description.
-            in_channels (int): Description.
-            model_channels (int): Description.
-            cond_channels (int): Description.
-            out_channels (int): Description.
-            num_blocks (int): Description.
-            num_heads (int | None): Description.
-            num_head_channels (int | None): Description.
-            mlp_ratio (float): Description.
-            patch_size (int): Description.
-            pe_mode (Literal['ape', 'rope']): Description.
-            use_fp16 (bool): Description.
-            use_checkpoint (bool): Description.
-            share_mod (bool): Description.
-            qk_rms_norm (bool): Description.
-            qk_rms_norm_cross (bool): Description.
-        """
         super().__init__()
         if pe_mode not in ["ape", "rope"]:
             raise ValueError(f"Unsupported position embedding mode: {pe_mode}")
@@ -239,32 +185,19 @@ class SparseStructureFlowModel(nn.Module):
 
     @property
     def device(self) -> torch.device:
-        """device.
-
-        Returns:
-            torch.device: Description.
-        """
         return next(self.parameters()).device
 
     def convert_to_fp16(self) -> None:
-        """convert_to_fp16."""
         self.blocks.apply(convert_module_to_f16)
         self.dtype = torch.float16
 
     def convert_to_fp32(self) -> None:
-        """convert_to_fp32."""
         self.blocks.apply(convert_module_to_f32)
         self.dtype = torch.float32
 
     def initialize_weights(self) -> None:
-        """initialize_weights."""
 
         def _basic_init(module: nn.Module) -> None:
-            """_basic_init.
-
-            Args:
-                module (nn.Module): Description.
-            """
             if isinstance(module, nn.Linear):
                 nn.init.xavier_uniform_(module.weight)
                 if module.bias is not None:
@@ -291,29 +224,6 @@ class SparseStructureFlowModel(nn.Module):
         timesteps: torch.Tensor,
         cond: torch.Tensor,
     ) -> torch.Tensor:  # type: ignore[override]
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            timesteps (torch.Tensor): Description.
-            cond (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for SparseStructureFlowModel.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            timesteps (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            cond (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         expected = [
             x.shape[0],
             self.in_channels,

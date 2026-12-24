@@ -1,0 +1,3 @@
+# Characterisation goldens are committed fixtures despite the repo-wide *.json / *.pt rules.
+!*.json
+!*.pt

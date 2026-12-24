@@ -44,9 +44,9 @@ def _base_sections() -> dict:
         "data": {
             "train_path": "/tmp/train",
             "val_path": "/tmp/val",
-            "batch_size": 2,
+            "loader": {"batch_size": 2},
         },
-        "optimization": {"learning_rate": 1e-4},
+        "optimization": {"optimizer": {"learning_rate": 1e-4}},
         "logging": {},
     }
 
@@ -157,8 +157,10 @@ def test_model_dump_round_trip_idempotent_for_kspace_config():
     settings = TrainingSettings(**cfg)
 
     # No top-level model_domain was supplied, so the round-trip must be a no-op:
-    # it must not raise, and the nested value must survive unchanged.
-    rebuilt = TrainingSettings(**settings.model_dump())
+    # it must not raise, and the nested value must survive unchanged. The dump is
+    # the one ``apply_overrides`` makes: a complete dump hands every schema default
+    # to the key-presence validators as if the author had declared it.
+    rebuilt = TrainingSettings(**settings.model_dump(exclude_unset=True))
     assert rebuilt.model.model_domain == "kspace"
     assert rebuilt.model.target_domain == settings.model.target_domain
 
@@ -336,7 +338,7 @@ def test_new_block_svd_drives_legacy_mode_via_from_yaml(tmp_path):
     settings = TrainingSettings.from_yaml(path)
 
     # The new block is preserved AND projected onto the legacy compression knobs
-    # that FastMRISubjectBuilder._apply_coil_processing / SVDCoilCompression read.
+    # that FastMRISubjectBuilder._apply_coil_processing / the chain svd transform read.
     assert settings.physics.coil_processing.compression.method == "svd"
     assert settings.data.coils.processing_mode == "svd"
     assert settings.data.coils.num_virtual_coils == 6
@@ -379,12 +381,12 @@ def test_settings_from_dict_minimal_without_config_version():
     assert settings.model.model_type == "unet"
 
 
-def test_flat_data_reserved_cores_folds_into_the_loader_block():
-    """`data` is extra="ignore": an unfolded flat knob would be silently discarded."""
+def test_flat_data_reserved_cores_is_refused():
+    """`data` is extra="ignore": the retired flat knob must raise, not be discarded."""
     cfg = _minimal_config()
     cfg.setdefault("data", {})["reserved_cores"] = 0
-    settings = TrainingSettings.settings_from_dict(cfg)
-    assert settings.data.loader.reserved_cores == 0
+    with pytest.raises(ValueError, match=r"`data\.reserved_cores` was renamed"):
+        TrainingSettings.settings_from_dict(cfg)
 
 
 def test_settings_from_dict_strips_config_version_if_present():
@@ -515,9 +517,9 @@ class TestExecutionLedgerIntegration:
 
     BASE: ClassVar[dict] = {
         "model": {"model_type": "unet"},
-        "data": {"batch_size": 2},
+        "data": {"loader": {"batch_size": 2}},
         "training": {"max_iterations": 10},
-        "optimization": {"learning_rate": 1e-4},
+        "optimization": {"optimizer": {"learning_rate": 1e-4}},
         "logging": {},
     }
 
@@ -552,20 +554,18 @@ class TestExecutionLedgerIntegration:
         assert dropped == [], f"clean config reported drops: {[s.path for s in dropped]}"
 
     def test_key_the_schema_ignores_is_recorded_at_its_dotted_path(self):
+        block = "undersampling"
         """DEFECT: the issue #550 mechanism, through the real loader.
 
         ``AccelerationConfigSchema`` is ``extra="ignore"``, so a key it does not
         declare is discarded while the YAML still shows it. That is exactly how
         ``min_center_fraction`` went missing and made the #534 ladder fix inert.
+        The drop is recorded at its dotted path under ``undersampling:``.
         """
         from spectramr.core.execution_ledger import ExecutionLedger, SubstitutionClass
 
         data = copy.deepcopy(self.BASE)
-        # `undersampling:`, the canonical block name since phase 11 renamed the
-        # root `acceleration:`. See the sibling test below for why writing the
-        # LEGACY name here does not merely rename the recorded path -- it makes
-        # the drop vanish from the ledger entirely.
-        data["undersampling"] = {"center_fraction": 0.08, "min_centre_fraction": 0.02}
+        data[block] = {"center_fraction": 0.08, "min_centre_fraction": 0.02}
 
         ledger = ExecutionLedger.begin_run(source="defect")
         TrainingSettings.settings_from_dict(data)
@@ -575,45 +575,10 @@ class TestExecutionLedgerIntegration:
             for s in ledger.substitutions
             if s.class_id is SubstitutionClass.EXTRA_IGNORE_DROPPED
         ]
-        hit = [s for s in dropped if s.path == "undersampling.min_centre_fraction"]
+        hit = [s for s in dropped if s.path == f"{block}.min_centre_fraction"]
         assert hit, [s.path for s in dropped]
         assert hit[0].requested == 0.02
         assert hit[0].severity == "error"
-
-    def test_a_root_renamed_block_hides_its_discarded_keys_from_the_ledger(self):
-        """KNOWN GAP, pinned so it is not rediscovered as a surprise.
-
-        `diff_declared_vs_resolved` descends only into `raw_keys & resolved_keys`.
-        A ROOT rename moves the whole block before that walk, so the raw document
-        names `acceleration:` while the resolved model carries `undersampling:`
-        -- the intersection is empty and every key the block discarded is
-        invisible. Same root cause as the `defaults_injected` miscount, one level
-        up.
-
-        This matters beyond a test: `check_declared_keys_are_not_discarded` (the
-        extra="ignore" census, 2,139 declarations across 430 arms) is blind to
-        exactly the block phase 11 renamed, and issue #681 counted 125 phantom
-        declarations under `undersampling:` -- which the ledger cannot see for
-        any arm still writing the legacy spelling. Flip this assertion when the
-        walker learns to follow root renames.
-        """
-        from spectramr.core.execution_ledger import ExecutionLedger, SubstitutionClass
-
-        data = copy.deepcopy(self.BASE)
-        data["acceleration"] = {"center_fraction": 0.08, "min_centre_fraction": 0.02}
-
-        ledger = ExecutionLedger.begin_run(source="root-rename-blindspot")
-        TrainingSettings.settings_from_dict(data)
-
-        dropped = [
-            s.path
-            for s in ledger.substitutions
-            if s.class_id is SubstitutionClass.EXTRA_IGNORE_DROPPED
-        ]
-        assert not [p for p in dropped if p.endswith("min_centre_fraction")], (
-            "the walker now follows root renames -- delete this test and tighten "
-            "the sibling above"
-        )
 
     def test_injected_defaults_are_counted_not_itemised(self):
         """A full config resolves hundreds of keys at their default.
@@ -774,7 +739,7 @@ class TestSchemaSelfDescription:
             )
 
     def test_the_self_description_tracks_the_constant_not_a_literal(self) -> None:
-        """The seam, matching `test_defaults_provider`'s equivalent case.
+        """The seam: the self-description is derived from the constant.
 
         Asserting the value alone passes on a hard-coded "1.0" that goes stale at
         the next bump — which is how this drifted from 6.0 in the first place. The
@@ -886,9 +851,9 @@ class TestRecorruptedInferenceNeedsAnR2RTarget:
     @staticmethod
     def _settings(target_mode: str, **knob):
         cfg = _minimal_config()
-        cfg["data"].update({"target_mode": target_mode, "coils": {"processing_mode": "none"}})
+        cfg["data"].update(target_mode=target_mode, coils={"processing_mode": "none"})
         if target_mode in ("r2r", "nullspace_r2r"):
-            cfg["data"]["val_target_mode"] = "phase_aligned_mean"
+            cfg["data"].update(val_target_mode="phase_aligned_mean", dataset_type="m4raw", n2n_pairing="ordered", pairing={"single_contrast": True})
         cfg["validation"] = {"scoring": {"recorrupted_inference": {"samples": 3, **knob}}}
         return TrainingSettings(**cfg)
 
@@ -984,11 +949,403 @@ class TestForwardNoiseExcludesSamplerSigma:
         return cfg
 
     def test_forward_noise_alone_loads(self) -> None:
-        settings = TrainingSettings(**self._cfg(forward_noise_sigma=0.2))
-        assert settings.model.model_kwargs["forward_noise_sigma"] == 0.2
+        node = {"type": "cartesian_mask", "params": {"forward_noise_sigma": 0.2}}
+        settings = TrainingSettings(**self._cfg(process=node))
+        assert settings.model.model_kwargs["process"]["params"]["forward_noise_sigma"] == 0.2
 
     def test_forward_noise_beside_sampler_sigma_is_refused(self) -> None:
         from pydantic import ValidationError
 
         with pytest.raises(ValidationError, match="declare one"):
-            TrainingSettings(**self._cfg(forward_noise_sigma=0.2, sampler_sigma=0.1))
+            TrainingSettings(
+                **self._cfg(
+                    process={"type": "cartesian_mask", "params": {"forward_noise_sigma": 0.2}},
+                    sampler_sigma=0.1,
+                )
+            )
+
+
+class TestHeldoutJudgeNeedsTheKspaceSeam:
+    """The judge is refused at load where no strategy hands it its references (NN 3, 16)."""
+
+    @staticmethod
+    def _cfg(model_type: str, *, knob: bool, compute: list[str] | None = None) -> dict:
+        cfg = _minimal_config()
+        cfg["model"] = {"model_type": model_type}
+        cfg["data"].update(
+            {
+                "dataset_type": "m4raw",
+                "target_mode": "rep_pair",
+                "nex_target_exclude_input": True,
+                "emit_heldout_repetitions": knob,
+            }
+        )
+        if compute is not None:
+            cfg["validation"] = {"scoring": {"compute": compute}}
+        return cfg
+
+    def test_accepted_on_cold_kspace_diffusion(self):
+        cfg = self._cfg(
+            "kspace_cold_diffusion", knob=True, compute=["ring_heldout_slope_dev_high_unmeasured"]
+        )
+        assert TrainingSettings(**cfg).data.emit_heldout_repetitions is True
+
+    def test_the_input_noise_gain_is_refused_on_any_other_model(self):
+        cfg = self._cfg("unet", knob=False, compute=["ring_input_noise_gain_high_measured"])
+        with pytest.raises(ValidationError, match="a held-out judge metric is read only"):
+            TrainingSettings(**cfg)
+
+    @pytest.mark.parametrize(
+        ("kwargs", "match"),
+        [
+            ({"knob": True}, r"data\.emit_heldout_repetitions is read only"),
+            (
+                {"knob": False, "compute": ["ring_unsupported_power_high_unmeasured"]},
+                "a held-out judge metric is read only",
+            ),
+        ],
+    )
+    def test_refused_on_any_other_model(self, kwargs, match):
+        with pytest.raises(ValidationError, match=match):
+            TrainingSettings(**self._cfg("unet", **kwargs))
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "ring_heldout_slope_high_measured",
+            "heldout_slope_dev_unmeasured",
+            "ring_input_noise_gain_outer_measured",
+        ],
+    )
+    def test_a_declared_judge_without_the_knob_is_refused(self, name):
+        cfg = self._cfg("kspace_cold_diffusion", knob=False, compute=[name])
+        with pytest.raises(ValidationError, match=r"without data\.emit_heldout_repetitions"):
+            TrainingSettings(**cfg)
+
+    @pytest.mark.parametrize(
+        "name", ["ring_spread_ratio_high", "heldout_sampler_spread_dev_unmeasured"]
+    )
+    def test_the_sampler_judge_is_refused_at_load_without_a_residual(self, name):
+        """PLANTED: otherwise it passes load and audit and raises one interval into training."""
+        cfg = self._cfg("kspace_cold_diffusion", knob=True, compute=[name])
+        with pytest.raises(ValidationError, match=r"declare validation\.sampling\.residual\.mode"):
+            TrainingSettings(**cfg)
+
+
+def _residual_config(**edits) -> dict:
+    """A config the Stage A residual loads under; ``edits`` breaks one precondition."""
+    cfg = _minimal_config()
+    kwargs = {"reverse_sampling_mode": "single_call_dc", "sampler_seed": 0}
+    kwargs.update(edits.pop("model_kwargs", {}))
+    cfg["model"] = {"model_type": edits.pop("model_type", "kspace_cold_diffusion"), "model_kwargs": kwargs}
+    cfg["data"].update(
+        {
+            "dataset_type": "m4raw",
+            "target_mode": "rep_pair",
+            "nex_target_exclude_input": True,
+            "emit_heldout_repetitions": edits.pop("knob", True),
+            "pairing": {"contrasts": edits.pop("contrasts", ["T1", "T2"])},
+        }
+    )
+    if edits.pop("cascade", True):
+        cfg["undersampling"] = {}
+    cfg["physics"] = {"data_consistency": {"noise_sigma_source": edits.pop("source", "committed")}}
+    sampling = {
+        "enable_multistep_cold": True,
+        "ensemble_samples": 2,
+        "residual": {"mode": "calibrated_gaussian"},
+    }
+    sampling.update(edits.pop("sampling", {}))
+    cfg["validation"] = {
+        "sampling": sampling,
+        "scoring": {
+            "compute": edits.pop("compute", ["ring_spread_ratio_high"]),
+            "enable_image_metrics": edits.pop("image_metrics", True),
+        },
+    }
+    assert not edits, edits
+    return cfg
+
+
+class TestResidualSamplerPreconditions:
+    """``validation.sampling.residual`` loads only where its draw and judge mean what they say."""
+
+    def test_the_declared_residual_loads_and_accepts_the_sampler_judge(self):
+        settings = TrainingSettings(**_residual_config())
+        assert settings.validation.sampling.residual.mode == "calibrated_gaussian"
+        assert settings.validation.sampling.residual.gap_edges == (1, 2, 4)
+
+    @pytest.mark.parametrize(
+        ("edits", "match"),
+        [
+            ({"model_type": "unet", "knob": False, "compute": []}, "read only by kspace_cold"),
+            ({"model_kwargs": {"reverse_sampling_mode": "additive"}}, "single_call_dc"),
+            ({"model_kwargs": {"sampler_sigma": 0.05}}, "second source of spread"),
+            ({"model_kwargs": {"sampler_seed": None}}, "declare sampler_seed"),
+            ({"knob": False}, "emit_heldout_repetitions"),
+            ({"source": "estimate"}, "committed or whitened"),
+            ({"sampling": {"ensemble_samples": 1}}, "ensemble_samples=1 draws none"),
+            ({"sampling": {"enable_multistep_cold": False}}, "enable_multistep_cold"),
+            ({"sampling": {"residual": {"mode": "texture"}}}, "residual.mode"),
+            ({"sampling": {"residual": {"mode": "calibrated_gaussian", "gap_edges": [2, 2]}}}, "strictly"),
+            ({"sampling": {"residual": {"mode": "calibrated_gaussian", "gate_tau": 0}}}, "gate_tau"),
+            ({"sampling": {"residual": {"mode": "calibrated_gaussian", "typo": 1}}}, "typo"),
+            ({"contrasts": None}, r"declare data\.pairing\.contrasts"),
+            ({"cascade": False}, "declare undersampling"),
+            ({"image_metrics": False}, "enable_image_metrics: false skips"),
+        ],
+    )
+    def test_every_precondition_refuses(self, edits, match):
+        with pytest.raises(ValidationError, match=match):
+            TrainingSettings(**_residual_config(**edits))
+
+    def test_log_scaled_kspace_is_refused(self):
+        cfg = _residual_config()
+        cfg["data"]["processing"] = {"enable_kspace_normalization": True, "enable_log_scaling": True}
+        with pytest.raises(ValidationError, match="enable_log_scaling: false"):
+            TrainingSettings(**cfg)
+
+    def test_the_residual_makes_a_sigma_zero_ensemble_stochastic(self):
+        """``reverse_is_stochastic`` is the one owner: no residual and sigma 0 stays refused."""
+        cfg = _residual_config(sampling={"residual": {"mode": "none"}}, compute=[])
+        with pytest.raises(ValidationError, match="needs a stochastic reverse sampler"):
+            TrainingSettings(**cfg)
+
+    def test_a_calibration_pass_loads_under_mode_none_with_a_calibration_split(self):
+        cfg = _residual_config(
+            sampling={"ensemble_samples": 1, "residual": {"mode": "none", "calibrate": True}},
+            compute=[],
+            model_kwargs={"sampler_seed": None},
+        )
+        cfg["data"]["source"] = {"calibration_index_path": "cal.json"}
+        assert TrainingSettings(**cfg).validation.sampling.residual.calibrate is True
+
+    @pytest.mark.parametrize(
+        ("residual", "source", "match"),
+        [
+            ({"mode": "calibrated_gaussian", "calibrate": True}, {"calibration_index_path": "c.json"}, "draws nothing"),
+            ({"mode": "none", "calibrate": True}, {}, "calibration_index_path"),
+        ],
+    )
+    def test_a_calibration_pass_is_refused_without_its_preconditions(self, residual, source, match):
+        cfg = _residual_config(sampling={"ensemble_samples": 1, "residual": residual}, compute=[])
+        cfg["data"]["source"] = source
+        with pytest.raises(ValidationError, match=match):
+            TrainingSettings(**cfg)
+
+    def test_a_calibration_pass_is_held_to_the_draw_conditions(self):
+        """It fits around the same single-call mean the draw uses."""
+        cfg = _residual_config(
+            sampling={"ensemble_samples": 1, "residual": {"mode": "none", "calibrate": True}},
+            compute=[],
+            source="estimate",
+        )
+        cfg["data"]["source"] = {"calibration_index_path": "cal.json"}
+        with pytest.raises(ValidationError, match=r"residual\.calibrate gates and scales"):
+            TrainingSettings(**cfg)
+
+    def test_the_mode_literal_is_the_provider_registry(self):
+        """Config may not import models, so the closed literal is pinned to the registry here."""
+        from typing import get_args
+
+        from spectramr.config.schemas.residual_sampling import (
+            RESIDUAL_MODES,
+            ResidualSamplingConfigSchema,
+        )
+        from spectramr.models.diffusion.residual_scales import RESIDUAL_SCALES
+
+        literal = set(get_args(ResidualSamplingConfigSchema.model_fields["mode"].annotation))
+        assert literal == set(RESIDUAL_MODES) == {"none", *RESIDUAL_SCALES}
+
+
+class TestWhitenedNoiseSourceIffWhitenedCoils:
+    """``noise_sigma_source: whitened`` and ``data.coils.whitening.enabled`` come together."""
+
+    @staticmethod
+    def _config(source: str | None, enabled: bool) -> dict:
+        cfg = _minimal_config()
+        cfg["model"] = {"model_type": "kspace_cold_diffusion"}
+        cfg["data"]["dataset_type"] = "m4raw"
+        cfg["data"]["coils"] = {"whitening": {"enabled": enabled}}
+        if source is not None:
+            cfg["physics"] = {"data_consistency": {"noise_sigma_source": source}}
+        return cfg
+
+    def test_whitened_without_whitened_coils_raises(self) -> None:
+        with pytest.raises(ValidationError, match="only whitened k-space has"):
+            TrainingSettings(**self._config("whitened", enabled=False))
+
+    @pytest.mark.parametrize("source", ["committed", "estimate", None])
+    def test_whitened_coils_with_another_source_raise(self, source) -> None:
+        with pytest.raises(ValidationError, match="Set noise_sigma_source: whitened"):
+            TrainingSettings(**self._config(source, enabled=True))
+
+    def test_a_model_kwargs_spelling_is_checked_too(self) -> None:
+        """Without a physics block the generator reads model_kwargs.dc_noise_sigma_source."""
+        cfg = self._config(None, enabled=False)
+        cfg["model"]["model_kwargs"] = {"dc_noise_sigma_source": "whitened"}
+        with pytest.raises(ValidationError, match="only whitened k-space has"):
+            TrainingSettings(**cfg)
+        cfg = self._config(None, enabled=True)
+        cfg["model"]["model_kwargs"] = {"dc_noise_sigma_source": "whitened"}
+        assert TrainingSettings(**cfg).data.coils.whitening.enabled
+
+    def test_the_pair_loads(self) -> None:
+        settings = TrainingSettings(**self._config("whitened", enabled=True))
+        assert settings.data.coils.whitening.enabled
+        assert settings.physics.data_consistency.noise_sigma_source == "whitened"
+
+    @pytest.mark.parametrize("source", ["committed", "estimate", None])
+    def test_neither_is_unchanged(self, source) -> None:
+        assert not TrainingSettings(**self._config(source, enabled=False)).data.coils.whitening.enabled
+
+
+def test_whitening_on_a_strategy_that_scores_whitened_raises() -> None:
+    """PLANTED: only k-space cold-diffusion validation maps whitened k-space back to raw."""
+    cfg = _minimal_config()
+    cfg["data"]["dataset_type"] = "m4raw"
+    cfg["data"]["coils"] = {"whitening": {"enabled": True}}
+    cfg["physics"] = {"data_consistency": {"noise_sigma_source": "whitened"}}
+    with pytest.raises(ValidationError, match="scored in raw coils only by k-space cold"):
+        TrainingSettings(**cfg)
+
+
+class TestCoilSubsetNeedsACoilAgnosticBackbone:
+    """``data.coils.dropout`` / ``eval_keep`` are refused at load off a coil_agnostic backbone."""
+
+    @staticmethod
+    def _config(backbone: str | None, *, whitened: bool = True, **coils) -> dict:
+        cfg = TestWhitenedNoiseSourceIffWhitenedCoils._config(
+            "whitened" if whitened else None, enabled=whitened
+        )
+        cfg["data"]["coils"].update(coils)
+        if backbone is not None:
+            cfg["model"]["model_kwargs"] = {"backbone": {"type": backbone}}
+        return cfg
+
+    @pytest.mark.parametrize(
+        "coils", [{"dropout": {"probability": 0.2}}, {"eval_keep": [0, 1]}]
+    )
+    @pytest.mark.parametrize("backbone", ["complex_unet", None, "no_such_backbone"])
+    def test_a_backbone_that_is_not_coil_agnostic_is_refused(self, backbone, coils) -> None:
+        with pytest.raises(ValidationError, match="only a coil_agnostic backbone"):
+            TrainingSettings(**self._config(backbone, **coils))
+
+    def test_the_coil_agnostic_backbone_loads(self) -> None:
+        cfg = self._config("sense_combined_unet", dropout={"probability": 0.2}, eval_keep=[1, 3])
+        cfg["validation"] = {"scoring": {"output_transform": "ifft_sense_adjoint"}}
+        coils = TrainingSettings(**cfg).data.coils
+        assert coils.dropout.probability == 0.2 and coils.eval_keep == [1, 3]
+        assert coils.eval_keep_reference == "full"
+
+    @pytest.mark.parametrize("transform", [None, "ifft_magnitude", "sense_magnitude"])
+    def test_a_full_coil_reference_off_the_sense_adjoint_is_refused(self, transform) -> None:
+        cfg = self._config("sense_combined_unet", eval_keep=[1, 3])
+        cfg["validation"] = {"scoring": {"output_transform": transform}}
+        with pytest.raises(ValidationError, match="has no such pairing"):
+            TrainingSettings(**cfg)
+        cfg["data"]["coils"]["eval_keep_reference"] = "subset"
+        assert TrainingSettings(**cfg).data.coils.eval_keep_reference == "subset"
+
+    def test_a_full_coil_reference_with_an_ensemble_is_refused_at_load(self) -> None:
+        cfg = self._config("sense_combined_unet", eval_keep=[1, 3])
+        cfg["validation"] = {
+            "scoring": {"output_transform": "ifft_sense_adjoint"},
+            "sampling": {"enable_multistep_cold": True, "ensemble_samples": 2},
+        }
+        cfg["model"]["model_kwargs"]["sampler_sigma"] = 0.1
+        with pytest.raises(ValidationError, match="ensemble_samples=2"):
+            TrainingSettings(**cfg)
+        cfg["data"]["coils"]["eval_keep_reference"] = "subset"
+        assert TrainingSettings(**cfg).validation.sampling.ensemble_samples == 2
+
+    def test_an_unwhitened_arm_is_refused(self) -> None:
+        cfg = self._config("sense_combined_unet", whitened=False, eval_keep=[0, 1])
+        with pytest.raises(ValidationError, match=r"need data\.coils\.whitening\.enabled"):
+            TrainingSettings(**cfg)
+
+    def test_an_arm_without_the_knobs_skips_the_lookup(self) -> None:
+        assert TrainingSettings(**self._config("complex_unet")).data.coils.eval_keep is None
+
+    @pytest.mark.parametrize(
+        ("backbone", "verdict"),
+        [("complex_unet", "refused"), ("sense_combined_unet", "loaded"), (None, "refused")],
+    )
+    def test_the_refusal_imports_no_models_module(self, backbone, verdict) -> None:
+        """PLANTED (invariant 5): the refusal reads the config-owned set, so running it in a
+        cold interpreter leaves ``spectramr.models`` unimported.
+
+        The validator is called on a stand-in because ``ModelConfigSchema``'s own
+        ``model_type`` check populates the model registry on every validation.
+        """
+        import os
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        code = (
+            "import sys\n"
+            "from types import SimpleNamespace as N\n"
+            "from spectramr.config.schemas.data import CoilsConfigSchema\n"
+            "from spectramr.config.settings import TrainingSettings\n"
+            "coils = CoilsConfigSchema(eval_keep=[0, 1], whitening={'enabled': True})\n"
+            f"kw = {{}} if {backbone!r} is None else {{'backbone': {{'type': {backbone!r}}}}}\n"
+            "model = N(model_type='kspace_cold_diffusion', model_kwargs=kw)\n"
+            "stand_in = N(data=N(coils=coils), model=model, physics=None, validation=None)\n"
+            "try:\n"
+            "    TrainingSettings._coil_subset_needs_a_coil_agnostic_backbone(stand_in)\n"
+            "    verdict = 'loaded'\n"
+            "except ValueError as e:\n"
+            "    verdict = 'refused' if 'coil_agnostic' in str(e) else str(e)\n"
+            "print(verdict, sum(m.startswith('spectramr.models') for m in sys.modules))\n"
+        )
+        root = Path(__file__).resolve().parents[3]
+        env = {
+            **os.environ,
+            # Keep the inherited path: the required spectramr_io wheel may be reached through it.
+            "PYTHONPATH": os.pathsep.join(
+                p for p in (str(root / "src"), os.environ.get("PYTHONPATH", "")) if p
+            ),
+            "SPECTRAMR_SUPPRESS_CLINICAL_WARNING": "1",
+        }
+        result = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True, env=env, cwd=root
+        )
+        assert result.returncode == 0, result.stderr[-2000:]
+        assert result.stdout.strip().splitlines()[-1] == f"{verdict} 0"
+
+
+def test_a_loss_row_cadence_off_the_log_cadence_is_refused_at_load():
+    """``loss_logging.frequency`` rides ``logging.intervals.log``; 50 under 100 cannot."""
+    cfg = _minimal_config()
+    cfg["loss_logging"] = {"frequency": 50}
+    with pytest.raises(ValidationError, match=r"multiple of logging\.intervals\.log"):
+        TrainingSettings(**cfg)
+    cfg["loss_logging"] = {"frequency": 500}
+    assert TrainingSettings(**cfg).loss_logging.frequency == 500
+
+
+def _kept_measurement_config(acceleration: float, trajectory: str | None = "cartesian") -> dict:
+    cfg = _minimal_config()
+    cfg["data"].update(
+        dataset_type="kspace",
+        trajectory=trajectory,
+        coils={"processing_mode": "rss_image", "keep_measurement": "validation"},
+        coil_maps_root="databases/m4raw/coil_maps_input_rep_acs20",
+    )
+    cfg["undersampling"] = {"base_acceleration": acceleration, "center_fraction": 0.08}
+    return cfg
+
+
+def test_kept_measurement_loads_where_the_loader_masks():
+    settings = TrainingSettings(**_kept_measurement_config(4.0))
+    assert settings.data.coils.keep_measurement == "validation"
+
+
+@pytest.mark.parametrize(
+    "acceleration,trajectory", [(1.0, "cartesian"), (4.0, "radial"), (4.0, None)],
+    ids=["fully_sampled", "non_cartesian", "no_trajectory"],
+)
+def test_kept_measurement_without_the_loader_mask_raises(acceleration, trajectory):
+    with pytest.raises(ValidationError, match="builds no loader mask"):
+        TrainingSettings(**_kept_measurement_config(acceleration, trajectory))

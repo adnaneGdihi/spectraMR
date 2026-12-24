@@ -11,6 +11,8 @@ from typing import Any
 import torch
 from torch import nn
 
+from spectramr.core.device_backend import backend_for, memory_backend
+
 logger = logging.getLogger(__name__)
 
 
@@ -92,7 +94,7 @@ class CUDAGraphWrapper:
                 _ = model(model_input, static_inputs["t"])
 
         # Capture graph
-        torch.cuda.synchronize()
+        backend_for(self.device).synchronize()
         graph = torch.cuda.CUDAGraph()
 
         with torch.cuda.graph(graph):
@@ -104,7 +106,7 @@ class CUDAGraphWrapper:
                 model_input = static_inputs["x_t"]
             static_outputs = model(model_input, static_inputs["t"])
 
-        torch.cuda.synchronize()
+        backend_for(self.device).synchronize()
 
         # Store graph and inputs/outputs
         self.graphs[graph_key] = graph
@@ -356,12 +358,14 @@ class InferencePerformanceOptimizer:
         device: torch.device,
         config: dict[str, Any],
         max_metric_history: int = 1000,
+        autocast_dtype: torch.dtype | None = None,
     ):
         """Initialize performance optimizer.
 
         Args:
             device: Device for inference
             config: Performance configuration
+            autocast_dtype: The arm's declared autocast dtype; ``None`` runs float32.
             max_metric_history: Maximum number of metric samples to keep (prevents unbounded RAM)
         """
         from collections import deque
@@ -374,12 +378,15 @@ class InferencePerformanceOptimizer:
         self.memory_efficient_sampler = MemoryEfficientSampler(device, config)
         self.cuda_graphs_enabled = config.get("use_cuda_graphs", False)
 
-        # Autocast defaults — set conservatively until optimize_model() is called
-        # so run_optimized_inference() never hits an AttributeError when invoked
-        # before optimize_model() (e.g. CUDA-graphs-only path).
-        self.enable_mixed_precision: bool = config.get("use_autocast", True)
-        self.autocast_enabled: bool = self.enable_mixed_precision and torch.cuda.is_available()
-        self.autocast_dtype: torch.dtype | None = torch.float16 if self.autocast_enabled else None
+        # Float32 unless the arm declared mixed precision: sampling in a reduced dtype
+        # the run was not trained in changes the reconstruction.
+        self.autocast_dtype: torch.dtype | None = autocast_dtype
+        self._backend = backend_for(device)
+        self._memory_backend = memory_backend(device)
+        self.autocast_enabled: bool = autocast_dtype is not None and self._backend.is_accelerator
+        self._autocast_type = (
+            self._backend.autocast_device_type() if self.autocast_enabled else None
+        )
 
         # Performance metrics with bounded history (using deque for O(1) popleft)
         self.inference_times = deque(maxlen=max_metric_history)
@@ -395,17 +402,6 @@ class InferencePerformanceOptimizer:
 
         # Additional optimizations
         model.eval()
-
-        # Enable autocast for mixed precision if available - validate consistency
-        self.enable_mixed_precision = self.config.get("use_autocast", True)
-
-        # Only enable autocast if using mixed precision AND CUDA is available
-        self.autocast_enabled = self.enable_mixed_precision and torch.cuda.is_available()
-
-        if self.autocast_enabled:
-            self.autocast_dtype = torch.float16  # Default dtype for autocast
-        else:
-            self.autocast_dtype = None
 
     def prepare_for_inference(
         self,
@@ -455,8 +451,8 @@ class InferencePerformanceOptimizer:
         start_time = time.time()
 
         # Use memory-efficient prediction with consistent autocast
-        if self.autocast_enabled and torch.cuda.is_available():
-            with torch.amp.autocast("cuda", dtype=self.autocast_dtype):
+        if self.autocast_enabled:
+            with torch.amp.autocast(self._autocast_type, dtype=self.autocast_dtype):
                 output = self.memory_efficient_sampler.efficient_predict_noise(
                     model, x_t, t, conditioning
                 )
@@ -471,8 +467,8 @@ class InferencePerformanceOptimizer:
         inference_time = time.time() - start_time
         self.inference_times.append(inference_time)
 
-        if torch.cuda.is_available():
-            memory_used = torch.cuda.memory_allocated() / 1024**3  # GB
+        if self._memory_backend is not None:
+            memory_used = self._memory_backend.memory_allocated(self.device) / 1024**3  # GB
             self.memory_usage.append(memory_used)
 
         return output

@@ -58,14 +58,14 @@ def profile(tmp_path):
         "stacks": [
             [
                 [
-                    "/x/spectramr/pipelines/training_loop.py _execute_training_loop:10;",
+                    "/x/spectramr/pipelines/training/loop/execute.py _execute_training_loop:10;",
                     f"{f} Net.slow:4;",
                 ],
                 {"cpu_samples": 0.75},
             ],
             [
                 [
-                    "/x/spectramr/pipelines/train.py _run_validation:5;",
+                    "/x/spectramr/pipelines/training/validation/run.py _run_validation:5;",
                     f"{f} Net.slow:4;",
                 ],
                 {"cpu_samples": 0.25},

@@ -22,14 +22,17 @@ from spectramr.infrastructure.validation.witness.checks.legacy_adapters import (
 )
 from spectramr.infrastructure.validation.witness.registry import (
     Severity,
+    Stage,
+    Subject,
+    Witness,
     WitnessVerdict,
 )
 
 BASE = {
     "model": {"model_type": "unet"},
-    "data": {"batch_size": 2},
+    "data": {"loader": {"batch_size": 2}},
     "training": {"max_iterations": 10, "training_mode": "reconstruction"},
-    "optimization": {"learning_rate": 1e-4},
+    "optimization": {"optimizer": {"learning_rate": 1e-4}},
     "logging": {},
 }
 
@@ -57,15 +60,31 @@ def test_all_three_legacy_stacks_are_registered():
     } <= names
 
 
-def test_one_gate_run_yields_verdicts_from_every_stack():
+@pytest.fixture
+def config_free_witness(monkeypatch):
+    """A planted witness that needs no config, so these tests do not depend on one existing."""
+    name = "meta.planted_config_free"
+    witness = Witness(
+        name=name,
+        fn=lambda _s: WitnessVerdict(name, True, "ran"),
+        category="meta",
+        stage=Stage.META,
+        tiers=frozenset(T01),
+        subjects=frozenset({Subject.NONE}),
+    )
+    monkeypatch.setitem(get_witness_registry()._witnesses, name, witness)
+    return name
+
+
+def test_one_gate_run_yields_verdicts_from_every_stack(config_free_witness):
     subject = WitnessSubject.for_audit(config_path=None, settings=_settings())
     verdicts = run_witnesses(subject, tiers=T01)
 
     sources = {v.witness_name.split(":")[0] for v in verdicts}
     assert "health" in sources, "ConfigHealthChecker did not run"
     assert "legacy.validator_registry" in sources, "ValidatorRegistry did not run"
-    # meta witnesses need no config at all and must run on every surface
-    assert any(v.witness_name.startswith("meta.") for v in verdicts)
+    # a witness that needs no config runs on every surface
+    assert config_free_witness in sources
 
 
 def test_no_witness_crashed_on_a_valid_config():
@@ -127,13 +146,13 @@ def test_validator_registry_findings_are_reported_but_never_blocking():
     )
 
 
-def test_ci_subject_does_not_schedule_settings_only_witnesses():
+def test_ci_subject_does_not_schedule_settings_only_witnesses(config_free_witness):
     """A corpus walk with no resolved settings must not crash or silently pass."""
     verdicts = run_witnesses(WitnessSubject.for_ci(None, {}), tiers=T01)
     names = {v.witness_name for v in verdicts}
     assert not any(n.startswith("health:") for n in names)
-    # ...but the config-free meta witness still runs.
-    assert any(n.startswith("meta.") for n in names)
+    # ...but a config-free witness still runs.
+    assert config_free_witness in names
 
 
 class TestVerdictBridge:

@@ -32,7 +32,7 @@ def test_forward_2d_shape_and_autograd() -> None:
         in_channels=1,
         out_channels=1,
         spatial_shape=(16, 16),
-        n_layers=2,
+        num_layers=2,
         modes=4,
         dim=8,
         d_state=4,
@@ -53,7 +53,7 @@ def test_forward_resolution_agnostic_same_rank() -> None:
     """
     m = CSMNOOperator(
         in_channels=1, out_channels=1, spatial_shape=(16, 16),
-        n_layers=1, modes=4, dim=8, d_state=4,
+        num_layers=1, modes=4, dim=8, d_state=4,
     )
     y = m(torch.randn(2, 1, 32, 32))
     assert y.shape == (2, 1, 32, 32)
@@ -76,7 +76,7 @@ def test_forward_non_pow2_validation_shape_hilbert() -> None:
     """
     m = CSMNOOperator(
         in_channels=1, out_channels=1, spatial_shape=(16, 16),
-        n_layers=1, modes=4, dim=8, d_state=4, scan_mode="hilbert_2d",
+        num_layers=1, modes=4, dim=8, d_state=4, scan_mode="hilbert_2d",
     )
     y = m(torch.randn(1, 1, 22, 30))  # would previously raise AssertionError
     assert y.shape == (1, 1, 22, 30)
@@ -92,7 +92,7 @@ def test_forward_rejects_rank_mismatch() -> None:
     """
     m = CSMNOOperator(
         in_channels=1, out_channels=1, spatial_shape=(16, 16),
-        n_layers=1, modes=4, dim=8, d_state=4,
+        num_layers=1, modes=4, dim=8, d_state=4,
     )
     with pytest.raises(ValueError, match="rank-2 spatial input"):
         m(torch.randn(1, 1, 8, 8, 8))
@@ -103,13 +103,13 @@ def test_scan_mode_dimension_mismatch_raises() -> None:
     with pytest.raises(ValueError, match="3-D spatial_shape"):
         CSMNOOperator(
             in_channels=1, out_channels=1, spatial_shape=(16, 16),
-            n_layers=1, modes=4, dim=8,
+            num_layers=1, modes=4, dim=8,
             scan_mode="hilbert_3d",
         )
     with pytest.raises(ValueError, match="2-D spatial_shape"):
         CSMNOOperator(
             in_channels=1, out_channels=1, spatial_shape=(8, 8, 8),
-            n_layers=1, modes=4, dim=8,
+            num_layers=1, modes=4, dim=8,
             scan_mode="hilbert_2d",
         )
 
@@ -117,7 +117,7 @@ def test_scan_mode_dimension_mismatch_raises() -> None:
 def test_physical_arc_off_keeps_only_scalar_delta() -> None:
     m = CSMNOOperator(
         in_channels=1, out_channels=1, spatial_shape=(16, 16),
-        n_layers=1, modes=4, dim=8, d_state=4,
+        num_layers=1, modes=4, dim=8, d_state=4,
         scan_mode="hilbert_2d", use_physical_arc=False,
     )
     # The delta_phys buffer is empty (not used) when fallback is on.
@@ -135,7 +135,7 @@ def test_forward_squeezes_torchio_trailing_singleton_2d() -> None:
     """
     m = CSMNOOperator(
         in_channels=1, out_channels=1, spatial_shape=(16, 16),
-        n_layers=1, modes=4, dim=8, d_state=4, scan_mode="hilbert_2d",
+        num_layers=1, modes=4, dim=8, d_state=4, scan_mode="hilbert_2d",
     )
     y = m(torch.randn(2, 1, 16, 16, 1))
     assert y.shape == (2, 1, 16, 16, 1)
@@ -149,7 +149,7 @@ def test_forward_squeezes_pde_trailing_singletons_1d() -> None:
     """
     m = CSMNOOperator(
         in_channels=1, out_channels=1, spatial_shape=(32,),
-        n_layers=1, modes=4, dim=8, d_state=4, scan_mode="raster_1d",
+        num_layers=1, modes=4, dim=8, d_state=4, scan_mode="raster_1d",
     )
     y = m(torch.randn(2, 1, 32, 1, 1))
     assert y.shape == (2, 1, 32, 1, 1)
@@ -160,7 +160,7 @@ def test_output_keeps_the_input_rank_for_the_metric() -> None:
     PSNR refused a ``[B, 1, X]`` prediction against that target."""
     m = CSMNOOperator(
         in_channels=1, out_channels=1, spatial_shape=(32,),
-        n_layers=1, modes=4, dim=8, d_state=4, scan_mode="raster_1d",
+        num_layers=1, modes=4, dim=8, d_state=4, scan_mode="raster_1d",
     )
     x = torch.randn(2, 1, 32, 1)
     assert m(x).shape == x.shape
@@ -172,13 +172,13 @@ def test_forward_does_not_squeeze_non_singleton_trailing_dim() -> None:
     """
     m = CSMNOOperator(
         in_channels=1, out_channels=1, spatial_shape=(16, 16),
-        n_layers=1, modes=4, dim=8, d_state=4, scan_mode="hilbert_2d",
+        num_layers=1, modes=4, dim=8, d_state=4, scan_mode="hilbert_2d",
     )
     with pytest.raises(ValueError, match="rank-2 spatial input"):
         m(torch.randn(2, 1, 16, 16, 4))
 
 
-_TINY = {"in_channels": 1, "out_channels": 1, "n_layers": 1, "modes": 2, "dim": 8, "d_state": 4}
+_TINY = {"in_channels": 1, "out_channels": 1, "num_layers": 1, "modes": 2, "dim": 8, "d_state": 4}
 
 
 def test_fixed_resolution_arc_step_is_one_scalar_at_n_to_minus_1_over_d() -> None:
@@ -212,7 +212,7 @@ def test_grad_checkpointing_matches_plain_forward_and_grads() -> None:
     """Checkpointing recomputes layer interiors; outputs and grads must not change."""
     m = CSMNOOperator(
         in_channels=1, out_channels=1, spatial_shape=(16, 16),
-        n_layers=2, modes=4, dim=8, d_state=4,
+        num_layers=2, modes=4, dim=8, d_state=4,
     )
     m.train()
     x = torch.randn(2, 1, 16, 16)
@@ -242,3 +242,31 @@ def test_arc_delta_validation_extent_keeps_construction_step(arc_step: str) -> N
     delta = _arc_delta(lin, (221, 221), arc_step, (128, 128))
     assert delta.shape == (221 * 221,)
     assert float(torch.mode(delta[1:]).values) == pytest.approx(1.0 / 128)
+
+
+def test_unknown_kernel_backend_raises() -> None:
+    with pytest.raises(ValueError, match="kernel_backend"):
+        CSMNOOperator(
+            in_channels=1,
+            out_channels=1,
+            spatial_shape=(16, 16),
+            num_layers=1,
+            modes=4,
+            dim=8,
+            d_state=4,
+            kernel_backend="bogus",
+        )
+
+
+def test_rect_3d_scan_on_2d_shape_raises() -> None:
+    with pytest.raises(ValueError, match="requires 3-D"):
+        CSMNOOperator(
+            in_channels=1,
+            out_channels=1,
+            spatial_shape=(16, 16),
+            num_layers=1,
+            modes=4,
+            dim=8,
+            d_state=4,
+            scan_mode="hilbert_3d_rect",
+        )

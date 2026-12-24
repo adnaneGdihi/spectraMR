@@ -33,7 +33,7 @@ class Base3DGenerator(nn.Module, IGenerator):
         output_activation: nn.Module | None = None,
         latent_shape: Sequence[int] | None = None,
         device: torch.device | str | None = None,
-        **kwargs,
+        output_dims: tuple[int, int, int] | None = None,
     ):
         """Initialize 3D generator with standardized parameters.
 
@@ -44,7 +44,7 @@ class Base3DGenerator(nn.Module, IGenerator):
             output_activation: Output activation function
             latent_shape: Optional spatial shape for sampled latents
             device: Device for latent sampling utilities
-            **kwargs: Additional model-specific parameters
+            output_dims: Output spatial dimensions; defaults to ``latent_shape``
 
         """
         super().__init__()
@@ -63,9 +63,8 @@ class Base3DGenerator(nn.Module, IGenerator):
 
         # Default output spatial dimensions mirror the latent shape
         self.output_dims: tuple[int, int, int] | None
-        self.output_dims = kwargs.get(
-            "output_dims",
-            tuple(int(dim) for dim in self.latent_shape),
+        self.output_dims = (
+            tuple(int(dim) for dim in self.latent_shape) if output_dims is None else output_dims
         )
 
     def forward(  # type: ignore[override]
@@ -75,20 +74,7 @@ class Base3DGenerator(nn.Module, IGenerator):
         """Simple identity forward pass with optional activation.
 
         Subclasses are expected to override this with the actual
-        generator logic. The default keeps unit tests lightweight.
-
-        forward method for Base3DGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        generator logic. The default keeps unit tests lightweight."""
 
         if x.ndim != 5:
             raise ValueError(

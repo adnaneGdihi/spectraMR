@@ -26,7 +26,6 @@ HOOK = "_setup_strategy_specific_components"
 #: Debt, not approval: each needs its constructor state traced before the call can go.
 KNOWN_DOUBLE_SETUP = frozenset(
     {
-        "diffusion.py::DiffusionTrainingStrategy",
         "domain_adaptation.py::DomainAdaptationTrainingStrategy",
         "gan.py::GANTrainingStrategy",
         "pretraining.py::MAEPretrainingStrategy",

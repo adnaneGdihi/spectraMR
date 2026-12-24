@@ -91,21 +91,7 @@ class MultiPhysicsBlochLayer(nn.Module):
                 - contrast_type: int or str indicating sequence type
 
         Returns:
-            Synthesized signal [B, 1, H, W] in [0, 1] range
-
-        forward method for MultiPhysicsBlochLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            tissue_params (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            metadata (dict[str, Any]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Synthesized signal [B, 1, H, W] in [0, 1] range"""
         # Extract tissue parameters
         rho = tissue_params["rho"]  # [0, 1]
         t1_ms = tissue_params["t1"]  # ms

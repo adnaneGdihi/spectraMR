@@ -1,11 +1,15 @@
-from typing import Any, final
+from typing import Any, ClassVar, final
 
 import torch
 
+from spectramr.config.schemas.enums import LifecycleStage
+from spectramr.data.batch_types import read_batch_field
 from spectramr.domain.exceptions import ConfigurationError
+from spectramr.infrastructure.physics.fft_ops import fftnc
 from spectramr.infrastructure.training.backward_guard import ensure_backward_ready
 from spectramr.infrastructure.training.contexts import TrainingEnvironment
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.models.capabilities import StrategyCapabilities
 
 
 class TttAdaptationStrategy(BaseTrainingStrategy):
@@ -74,7 +78,7 @@ class TttAdaptationStrategy(BaseTrainingStrategy):
 
     ## Configuration
 
-    - `training.training_mode`: 'test_time_adaptation' or 'reconstruction'
+    - `training.strategy_class`: 'ttt'
     - `training.ttt.num_adaptation_steps`: Optimization iterations (5-20)
     - `training.ttt.adaptation_lr`: Step size for gradients (1e-3 to 1e-2)
     - `training.ttt.adaptation_loss`: 'data_consistency', 'entropy', 'statistics'
@@ -121,16 +125,22 @@ class TttAdaptationStrategy(BaseTrainingStrategy):
         - Cai et al. (2021): Exploiting Unlabeled Data in Self-Training with Confidence-Amplified Consistency Regularization
     """
 
+    #: Loss ownership (the objective is the inline consistency term).
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset()
+    folds_image_losses: ClassVar[bool | None] = False
+
+    capabilities = StrategyCapabilities(
+        paradigm="ttt",
+        lifecycle_stage=LifecycleStage.ADAPT,
+        required_witnesses=("adapt_stage_declares_parent",),
+    )
+    prepares_model_input: ClassVar[bool] = False
+
     def __init__(
         self,
         env: TrainingEnvironment | None = None,
         **kwargs: Any,
     ) -> None:
-        """__init__.
-
-        Args:
-            env (Optional[TrainingEnvironment]): Description.
-        """
         super().__init__(env=env, **kwargs)
         # No second ``self._setup_strategy_specific_components()``: the base __init__
         # already runs it, and it is not idempotent once it adds optimizer param groups.
@@ -138,7 +148,6 @@ class TttAdaptationStrategy(BaseTrainingStrategy):
     def _setup_strategy_specific_components(self) -> None:
         # Get TTT parameters from config
         # Check if adaptation config exists (for meta-learning strategies)
-        """_setup_strategy_specific_components."""
         # Canonical home is the typed training.ttt block (TTT and meta-learning
         # are distinct paradigms; reading ttt from model.adaptation_config
         # conflated them). Fall back to the legacy adaptation_config for
@@ -183,10 +192,6 @@ class TttAdaptationStrategy(BaseTrainingStrategy):
         if input_batch is None or target_batch is None:
             input_batch, target_batch = self._unpack_batch(batch)
 
-        if input_batch is not None:
-            input_batch = self._to_device(input_batch)
-        if target_batch is not None:
-            target_batch = self._to_device(target_batch)
 
         def ttt_closure() -> torch.Tensor:
             """Run the N-1 inner adaptation steps, then return the final loss."""
@@ -195,7 +200,7 @@ class TttAdaptationStrategy(BaseTrainingStrategy):
 
                 # Forward pass and loss
                 losses = self._compute_losses_impl(
-                    input_batch, target_batch, epoch, step=step, **kwargs
+                    input_batch, target_batch, epoch, step=step, batch=batch, **kwargs
                 )
                 loss = losses["g_total_loss"]
 
@@ -231,13 +236,15 @@ class TttAdaptationStrategy(BaseTrainingStrategy):
                     target_batch,
                     epoch,
                     step=self.num_adaptation_steps - 1,
+                    batch=batch,
                     **kwargs,
                 )
             final_loss = final_losses["g_total_loss"]
 
             # Store final metrics
             self._last_step_metrics = {
-                k: v.item() if isinstance(v, torch.Tensor) else v for k, v in final_losses.items()
+                k: v.detach() if isinstance(v, torch.Tensor) else v
+                for k, v in final_losses.items()
             }
             return final_loss
 
@@ -257,41 +264,22 @@ class TttAdaptationStrategy(BaseTrainingStrategy):
         epoch: int,
         **kwargs: Any,
     ) -> dict[str, torch.Tensor]:
-        """Compute the self-supervised adaptation loss."""
-        # Precompute invariant k-space once if available
-        cached_mask = kwargs.get("mask")
-        cached_kspace = kwargs.get("kspace")
-        y_measured_cached: torch.Tensor | None = None
-
-        if cached_mask is not None:
-            if cached_kspace is not None:
-                y_measured_cached = cached_kspace
-            else:
-                with torch.no_grad():
-                    if hasattr(self, "context") and self.context and self.context.fft_transformer:
-                        y_measured_cached = (
-                            self.context.fft_transformer.fftnc(input_batch, dims=(-2, -1))
-                            * cached_mask
-                        )
-
-        # Forward pass
+        """Compute the data-consistency adaptation loss on the batch's mask and k-space."""
+        batch = kwargs.get("batch")
+        mask = read_batch_field(batch, "mask")
+        measured = read_batch_field(batch, "measured_kspace")
+        missing = [n for n, v in (("mask", mask), ("measured_kspace", measured)) if v is None]
+        if missing:
+            raise ValueError(
+                f"test_time_adaptation grades data consistency and needs {' and '.join(missing)} "
+                "on the batch, and this batch carries none."
+            )
         reconstructed = self.env.generator(input_batch)
-        loss = torch.tensor(0.0, device=self.device, requires_grad=True)
-        results = {}
-
-        if cached_mask is not None and y_measured_cached is not None:
-            if hasattr(self, "context") and self.context and self.context.fft_transformer:
-                k_pred = self.context.fft_transformer.fftnc(reconstructed, dims=(-2, -1))
-                k_diff = (k_pred - y_measured_cached) * cached_mask
-                dc_loss = torch.norm(k_diff) ** 2
-                loss = loss + self.consistency_weight * dc_loss
-                results["dc_loss"] = dc_loss
-        else:
-            tv_loss = torch.sum(
-                torch.abs(reconstructed[:, :, :, :-1] - reconstructed[:, :, :, 1:])
-            ) + torch.sum(torch.abs(reconstructed[:, :, :-1, :] - reconstructed[:, :, 1:, :]))
-            loss = loss + 0.01 * tv_loss
-            results["tv_loss"] = tv_loss
-
-        results["g_total_loss"] = loss
-        return results
+        mask = mask.to(reconstructed.device)
+        measured = measured.to(reconstructed.device)
+        k_diff = (fftnc(reconstructed, dims=(-2, -1)) - measured) * mask
+        dc_loss = torch.norm(k_diff) ** 2
+        return {
+            "g_total_loss": self.consistency_weight * dc_loss,
+            "dc_loss": dc_loss,
+        }

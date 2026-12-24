@@ -7,7 +7,9 @@ the timestep enters the **projections themselves** --
     q = x W_q + t W_qt,   k = x W_k + t W_kt,   v = x W_v + t W_vt
 
 -- so what a token attends *to* changes with the denoising step, not just how
-strongly the result is mixed back in. The paper's argument is that early steps
+strongly the result is mixed back in. ``t W_kt`` is omitted here: it adds the
+same vector to every key, which shifts each query's scores by one constant that
+the softmax cancels, so it cannot change the output. The paper's argument is that early steps
 need long-range layout and late steps need local detail, and a gate on a fixed
 attention map cannot express that.
 
@@ -26,23 +28,31 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
+from spectramr.models.blocks.grad_checkpointing import GradCheckpointingMixin
 from spectramr.models.generators.diffusion_transformer_stem import (
     DomainHead,
     DomainStem,
-    LearnedPositions,
     TimeConditioning,
     apply_contrast_conditioning,
     build_contrast_projection,
 )
-from spectramr.models.blocks.grad_checkpointing import GradCheckpointingMixin
+from spectramr.models.generators.physical_positions import (
+    PhysicalPatchPositions,
+    patch_position_code,
+    position_modules,
+)
+from spectramr.models.generators.token_geometry import TokenGeometry, stamp_token_geometry
+from spectramr.models.generators.transformer_arch_version import stamp_transformer_arch
+from spectramr.models.generators.transformer_positions import LearnedPositions
+from spectramr.models.initialization import mark_init_protected
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
 
 
 class TimeDependentAttention(nn.Module):
-    """TMSA: the timestep is projected into q, k and v additively.
+    """TMSA: the timestep is projected into q and v additively.
 
-    ``time_qkv`` is zero-initialised so the block starts as ordinary self
+    ``time_qv`` is zero-initialised so the block starts as ordinary self
     attention and the time pathway has to earn its contribution -- without that
     the random time projection perturbs every attention map before the spatial
     weights have learned anything.
@@ -54,16 +64,18 @@ class TimeDependentAttention(nn.Module):
             raise ValueError(f"dim={dim} must divide evenly into heads={heads}.")
         self.heads = heads
         self.qkv = nn.Linear(dim, dim * 3)
-        self.time_qkv = nn.Linear(dim, dim * 3)
+        self.time_qv = nn.Linear(dim, dim * 2)
         self.proj = nn.Linear(dim, dim)
-        nn.init.zeros_(self.time_qkv.weight)
-        nn.init.zeros_(self.time_qkv.bias)
+        nn.init.zeros_(self.time_qv.weight)
+        nn.init.zeros_(self.time_qv.bias)
+        mark_init_protected(self.time_qv, "zero time gate")
 
     def forward(self, x: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
         b, n, d = x.shape
-        qkv = self.qkv(x) + self.time_qkv(cond).unsqueeze(1)
-        q, k, v = qkv.reshape(b, n, 3, self.heads, d // self.heads).permute(2, 0, 3, 1, 4)
-        out = F.scaled_dot_product_attention(q, k, v)
+        hd = d // self.heads
+        q, k, v = self.qkv(x).reshape(b, n, 3, self.heads, hd).permute(2, 0, 3, 1, 4)
+        tq, tv = self.time_qv(cond).reshape(b, 2, self.heads, 1, hd).unbind(1)
+        out = F.scaled_dot_product_attention(q + tq, k, v + tv)
         return self.proj(out.transpose(1, 2).reshape(b, n, d))
 
 
@@ -113,14 +125,27 @@ class DiffiTBackbone(GradCheckpointingMixin, nn.Module, IGenerator):
         feature_domain: str = "kspace",
         max_timesteps: float | None = None,
         contrast_emb_dim: int | None = None,
+        log_scaled_channels: int = 0,
+        geometry_channels: int = 0,
+        geometry: TokenGeometry | None = None,
         **kwargs: Any,
     ):
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
-        self.stem = DomainStem(in_channels, dim, patch_size, feature_domain)
+        self.stem = DomainStem(
+            in_channels, dim, patch_size, feature_domain, log_scaled_channels, geometry_channels,
+            geometry,
+        )
         self.feature_domain = self.stem.feature_domain
-        self.positions = LearnedPositions(dim, max(1, int(image_size) // patch_size))
+        self.positions, self.physical_positions = position_modules(
+            self.stem.geometry.positions,
+            self.feature_domain,
+            lambda: LearnedPositions(
+                dim, max(1, int(image_size) // patch_size), self.feature_domain
+            ),
+            lambda: PhysicalPatchPositions(dim, self.stem.geometry.grid, patch_size),
+        )
         self.time = TimeConditioning(dim, max_timesteps=max_timesteps)
         # Built eagerly so the projection is part of the optimizer's parameter
         # set from the start. See
@@ -128,13 +153,17 @@ class DiffiTBackbone(GradCheckpointingMixin, nn.Module, IGenerator):
         # is sized this way and left at its default init.
         self.contrast_proj = build_contrast_projection(contrast_emb_dim, dim)
         self.blocks = nn.ModuleList(DiffiTBlock(dim, heads, mlp_ratio) for _ in range(depth))
-        self.head = DomainHead(dim, out_channels, patch_size)
+        self.head = DomainHead(dim, out_channels, patch_size, self.stem.geometry)
+        stamp_transformer_arch(self)
+        stamp_token_geometry(self, self.stem.geometry)
 
     def forward(
         self, x: torch.Tensor, timesteps: torch.Tensor | None = None, **kwargs: Any
     ) -> torch.Tensor:
         grid = self.stem.grid(x.shape[-2], x.shape[-1])
-        tokens = self.stem(x) + self.positions(grid)
+        tokens = self.stem(x) + patch_position_code(
+            self.positions, self.physical_positions, grid, kwargs.get("mask")
+        )
         cond = self.time(
             timesteps,
             x.shape[0],
@@ -153,7 +182,7 @@ class DiffiTBackbone(GradCheckpointingMixin, nn.Module, IGenerator):
                 if ckpt
                 else block(tokens, cond)
             )
-        return self.head(tokens, cond, grid)
+        return self.head.restore(self.head(tokens, cond, grid))
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
         return input_shape

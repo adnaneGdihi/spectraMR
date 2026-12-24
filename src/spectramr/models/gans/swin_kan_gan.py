@@ -9,14 +9,6 @@ from spectramr.models.registry import register_model
 
 
 def window_partition(x, window_size):
-    """window_partition.
-
-    Args:
-        x (Any): Description.
-        window_size (Any): Description.
-    Returns:
-        Any: Description.
-    """
     B, H, W, C = x.shape
 
     # Ensure H and W are divisible by window_size by padding if necessary
@@ -45,17 +37,6 @@ def window_partition(x, window_size):
 
 
 def window_reverse(windows, window_size, H, W, padding_info=None):
-    """window_reverse.
-
-    Args:
-        windows (Any): Description.
-        window_size (Any): Description.
-        H (Any): Description.
-        W (Any): Description.
-        padding_info (Any): Description.
-    Returns:
-        Any: Description.
-    """
     if padding_info is not None:
         H_orig, W_orig, pad_h, pad_w = padding_info
     else:
@@ -87,13 +68,6 @@ class FeedForwardKAN(nn.Module):
     """FeedForwardKAN class."""
 
     def __init__(self, dim, hidden_dim, dropout=0.0):
-        """__init__.
-
-        Args:
-            dim (Any): Description.
-            hidden_dim (Any): Description.
-            dropout (Any): Description.
-        """
         super().__init__()
         self.net = nn.Sequential(
             FastKANLayer(dim, hidden_dim),
@@ -104,25 +78,6 @@ class FeedForwardKAN(nn.Module):
         )
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for FeedForwardKAN.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.net(x)
 
 
@@ -142,20 +97,6 @@ class SwinTransformerKANBlock(nn.Module):
         attn_drop=0.0,
         norm_layer=nn.LayerNorm,
     ):
-        """__init__.
-
-        Args:
-            dim (Any): Description.
-            num_heads (Any): Description.
-            window_size (Any): Description.
-            shift_size (Any): Description.
-            mlp_ratio (Any): Description.
-            qkv_bias (Any): Description.
-            qk_scale (Any): Description.
-            drop (Any): Description.
-            attn_drop (Any): Description.
-            norm_layer (Any): Description.
-        """
         super().__init__()
         self.dim = dim
         self.num_heads = num_heads
@@ -180,29 +121,6 @@ class SwinTransformerKANBlock(nn.Module):
         self.mlp = FeedForwardKAN(dim=dim, hidden_dim=mlp_hidden_dim, dropout=drop)
 
     def forward(self, x, H, W):
-        """forward.
-
-        Args:
-            x (Any): Description.
-            H (Any): Description.
-            W (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for SwinTransformerKANBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            H (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            W (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         B, L, C = x.shape
         shortcut = x
         x = self.norm1(x)
@@ -273,41 +191,12 @@ class PatchMerging(nn.Module):
     """PatchMerging class."""
 
     def __init__(self, dim, norm_layer=nn.LayerNorm):
-        """__init__.
-
-        Args:
-            dim (Any): Description.
-            norm_layer (Any): Description.
-        """
         super().__init__()
         self.dim = dim
         self.reduction = nn.Linear(4 * dim, 2 * dim, bias=False)
         self.norm = norm_layer(4 * dim)
 
     def forward(self, x, H, W):
-        """forward.
-
-        Args:
-            x (Any): Description.
-            H (Any): Description.
-            W (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for PatchMerging.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            H (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            W (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         B, L, C = x.shape
         x = x.reshape(B, H, W, C)
         x0 = x[:, 0::2, 0::2, :]
@@ -338,21 +227,6 @@ class BasicLayer(nn.Module):
         norm_layer=nn.LayerNorm,
         downsample=None,
     ):
-        """__init__.
-
-        Args:
-            dim (Any): Description.
-            depth (Any): Description.
-            num_heads (Any): Description.
-            window_size (Any): Description.
-            mlp_ratio (Any): Description.
-            qkv_bias (Any): Description.
-            qk_scale (Any): Description.
-            drop (Any): Description.
-            attn_drop (Any): Description.
-            norm_layer (Any): Description.
-            downsample (Any): Description.
-        """
         super().__init__()
         self.blocks = nn.ModuleList(
             [
@@ -377,29 +251,6 @@ class BasicLayer(nn.Module):
             self.downsample = None
 
     def forward(self, x, H, W):
-        """forward.
-
-        Args:
-            x (Any): Description.
-            H (Any): Description.
-            W (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for BasicLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            H (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            W (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         for blk in self.blocks:
             x = blk(x, H, W)
         if self.downsample is not None:
@@ -415,110 +266,73 @@ class SwinKANGenerator(nn.Module):
 
     def __init__(
         self,
-        img_size=240,
+        image_size=240,
         patch_size=4,
         in_chans=1,
         num_classes=1,
-        embed_dim=96,
+        embedding_dim=96,
         depths=None,
         num_heads=None,
         window_size=7,
         mlp_ratio=4.0,
         qkv_bias=True,
         qk_scale=None,
-        drop_rate=0.0,
+        dropout=0.0,
         attn_drop_rate=0.0,
         norm_layer=nn.LayerNorm,
         **kwargs,
     ):
-        """__init__.
-
-        Args:
-            img_size (Any): Description.
-            patch_size (Any): Description.
-            in_chans (Any): Description.
-            num_classes (Any): Description.
-            embed_dim (Any): Description.
-            depths (Any): Description.
-            num_heads (Any): Description.
-            window_size (Any): Description.
-            mlp_ratio (Any): Description.
-            qkv_bias (Any): Description.
-            qk_scale (Any): Description.
-            drop_rate (Any): Description.
-            attn_drop_rate (Any): Description.
-            norm_layer (Any): Description.
-        """
         if num_heads is None:
             num_heads = [3, 6, 12]
         if depths is None:
             depths = [2, 2, 2]
         super().__init__()
         self.patch_embed = nn.Sequential(
-            nn.Conv2d(in_chans, embed_dim, kernel_size=patch_size, stride=patch_size),
+            nn.Conv2d(in_chans, embedding_dim, kernel_size=patch_size, stride=patch_size),
             Rearrange("b c h w -> b (h w) c"),
-            norm_layer(embed_dim),
+            norm_layer(embedding_dim),
         )
-        self.pos_drop = nn.Dropout(p=drop_rate)
+        self.pos_drop = nn.Dropout(p=dropout)
         self.layers = nn.ModuleList()
         for i in range(len(depths)):
             self.layers.append(
                 BasicLayer(
-                    dim=int(embed_dim * 2**i),
+                    dim=int(embedding_dim * 2**i),
                     depth=depths[i],
                     num_heads=num_heads[i],
                     window_size=window_size,
                     mlp_ratio=mlp_ratio,
                     qkv_bias=qkv_bias,
                     qk_scale=qk_scale,
-                    drop=drop_rate,
+                    drop=dropout,
                     attn_drop=attn_drop_rate,
                     norm_layer=norm_layer,
                     downsample=PatchMerging if (i < len(depths) - 1) else None,
                 ),
             )
 
-        final_dim = int(embed_dim * 2 ** (len(depths) - 1))
+        final_dim = int(embedding_dim * 2 ** (len(depths) - 1))
         self.norm = norm_layer(final_dim)
 
         # Decoder
         self.decoder = nn.Sequential(
-            nn.ConvTranspose2d(final_dim, embed_dim * 4, 4, 4),
-            nn.InstanceNorm2d(embed_dim * 4),
+            nn.ConvTranspose2d(final_dim, embedding_dim * 4, 4, 4),
+            nn.InstanceNorm2d(embedding_dim * 4),
             nn.GELU(),
-            nn.ConvTranspose2d(embed_dim * 4, embed_dim, 4, 4),
-            nn.InstanceNorm2d(embed_dim),
+            nn.ConvTranspose2d(embedding_dim * 4, embedding_dim, 4, 4),
+            nn.InstanceNorm2d(embedding_dim),
             nn.GELU(),
-            nn.ConvTranspose2d(embed_dim, in_chans, 3, 3, padding=1),
+            nn.ConvTranspose2d(embedding_dim, in_chans, 3, 3, padding=1),
             nn.Tanh(),
         )
         self.final_upsample = lambda x: F.interpolate(
             x,
-            size=(img_size, img_size),
+            size=(image_size, image_size),
             mode="bilinear",
             align_corners=False,
         )
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for SwinKANGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         H, W = x.shape[2] // 4, x.shape[3] // 4
         x = self.patch_embed(x)
         x = self.pos_drop(x)
@@ -552,39 +366,19 @@ def get_generator(
     norm_layer=nn.LayerNorm,
     **kwargs,
 ):
-    """get_generator.
-
-    Args:
-        in_channels (Any): Description.
-        out_channels (Any): Description.
-        img_size (Any): Description.
-        patch_size (Any): Description.
-        embed_dim (Any): Description.
-        depths (Any): Description.
-        num_heads (Any): Description.
-        window_size (Any): Description.
-        mlp_ratio (Any): Description.
-        qkv_bias (Any): Description.
-        qk_scale (Any): Description.
-        drop_rate (Any): Description.
-        attn_drop_rate (Any): Description.
-        norm_layer (Any): Description.
-    Returns:
-        Any: Description.
-    """
     return SwinKANGenerator(
         in_chans=in_channels,
         num_classes=out_channels,
-        img_size=img_size,
+        image_size=img_size,
         patch_size=patch_size,
-        embed_dim=embed_dim,
+        embedding_dim=embed_dim,
         depths=depths,
         num_heads=num_heads,
         window_size=window_size,
         mlp_ratio=mlp_ratio,
         qkv_bias=qkv_bias,
         qk_scale=qk_scale,
-        drop_rate=drop_rate,
+        dropout=drop_rate,
         attn_drop_rate=attn_drop_rate,
         norm_layer=norm_layer,
         **kwargs,

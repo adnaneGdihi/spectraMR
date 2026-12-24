@@ -13,6 +13,8 @@ from typing import Any
 
 import torch
 
+from spectramr.models.interfaces.bottleneck import chunk_finished, chunks_started
+
 ForwardFn = Callable[[torch.Tensor, Any, dict[str, Any]], Any]
 
 
@@ -67,8 +69,12 @@ def forward_in_chunks(
     untouched; otherwise the primary output of each chunk is concatenated.
     """
     batch = x.shape[0]
+    # Chunk boundaries for an embedding capture (models.interfaces.bottleneck); no-op otherwise.
+    chunks_started()
     if batch <= chunk_size:
-        return forward(x, timesteps, gen_kwargs)
+        out = forward(x, timesteps, gen_kwargs)
+        chunk_finished(batch)
+        return out
     parts = []
     for start in range(0, batch, chunk_size):
         stop = min(start + chunk_size, batch)
@@ -81,6 +87,7 @@ def forward_in_chunks(
         )
         out = forward(x[start:stop], chunk_ts, slice_batch_aligned(gen_kwargs, start, stop, batch))
         parts.append(_primary_output(out))
+        chunk_finished(stop - start)
     return torch.cat(parts, dim=0)
 
 

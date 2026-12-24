@@ -21,13 +21,13 @@ from __future__ import annotations
 
 import pytest
 
-torch = pytest.importorskip("torch")
-tio = pytest.importorskip("torchio")
+from tests.utils.nifti_records import on_disk
 
-from spectramr.data.datasets.universal_dataset import (  # noqa: E402
-    UniversalMRIDataset,
-    resolve_field_strength,
-)
+torch = pytest.importorskip("torch")
+tio = pytest.importorskip("spectramr.data.plane", exc_type=ImportError)
+
+from spectramr.data.index.contrasts import resolve_field_strength  # noqa: E402
+from spectramr.data.plane.datasets.universal import UniversalMRIDataset  # noqa: E402
 
 # --- pure helper ------------------------------------------------------------
 
@@ -56,24 +56,21 @@ def test_resolve_raises_on_non_positive_field():
 # --- dataset emission -------------------------------------------------------
 
 
-def _stub_dataset(monkeypatch, target_field_strength):
+def _stub_dataset(target_field_strength):
     ds = UniversalMRIDataset(
-        index=[{"primary_path": "/x/sub-0001_T1w_ulf.nii.gz", "contrast": "T1w"}],
+        route="nifti",
+        index=on_disk([{"primary_path": "/x/sub-0001_T1w_ulf.nii.gz", "contrast": "T1w"}]),
         io_strategy="nifti",
         paired_io_strategy="nifti",
         load_sensitivity=False,
         target_field_strength=target_field_strength,
     )
 
-    def _fake_build(_record):
-        return tio.Subject(input=tio.ScalarImage(tensor=torch.zeros(1, 4, 4, 4)))
-
-    monkeypatch.setattr(ds.subject_builder, "build", _fake_build)
     return ds
 
 
-def test_getitem_stamps_field_strength_target_when_configured(monkeypatch):
-    ds = _stub_dataset(monkeypatch, 3.0)
+def test_getitem_stamps_field_strength_target_when_configured():
+    ds = _stub_dataset(3.0)
     subject = ds[0]
     assert "field_strength_target" in subject
     fs = subject["field_strength_target"]
@@ -81,7 +78,7 @@ def test_getitem_stamps_field_strength_target_when_configured(monkeypatch):
     assert float(fs) == pytest.approx(3.0)
 
 
-def test_getitem_omits_field_strength_target_without_config(monkeypatch):
-    ds = _stub_dataset(monkeypatch, None)
+def test_getitem_omits_field_strength_target_without_config():
+    ds = _stub_dataset(None)
     subject = ds[0]
     assert "field_strength_target" not in subject

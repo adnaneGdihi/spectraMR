@@ -50,12 +50,6 @@ class BlochTransition(nn.Module):
     """
 
     def __init__(self, d_model: int, dt: float = 1.0) -> None:
-        """__init__.
-
-        Args:
-            d_model (int): Description.
-            dt (float): Description.
-        """
         super().__init__()
         self.d_model = d_model
         self.dt = dt
@@ -251,14 +245,6 @@ class BlochMambaBlock(nn.Module):
         physics_ratio: float = 0.5,
         dt: float = 1.0,
     ) -> None:
-        """__init__.
-
-        Args:
-            d_model (int): Description.
-            d_state (int): Description.
-            physics_ratio (float): Description.
-            dt (float): Description.
-        """
         super().__init__()
         self.d_model = d_model
         self.d_state = d_state
@@ -394,14 +380,6 @@ class BlochMamba(nn.Module):
         num_layers: int = 4,
         d_state: int = 16,
     ) -> None:
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            base_dim (int): Description.
-            num_layers (int): Description.
-            d_state (int): Description.
-        """
         super().__init__()
 
         # Input projection

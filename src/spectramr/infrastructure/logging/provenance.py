@@ -39,7 +39,7 @@ import re
 import socket
 import subprocess
 import sys
-from dataclasses import replace
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Any
 
@@ -48,11 +48,13 @@ from typing import Any
 # (they used to be reporting-only, and nothing consumed them). Aliased to their
 # former private names to keep this module's call sites unchanged.
 from spectramr.core.curriculum import resolve_curriculum_state
+from spectramr.core.parallel_groups import current_dp_layout
 from spectramr.core.resources import ALLOC_CPU_ENV as _ALLOC_CPU_ENV
 from spectramr.core.resources import ALLOC_GPU_ENV as _ALLOC_GPU_ENV
-from spectramr.core.resources import cgroup_memory_limit_gb as _cgroup_memory_limit_gb
+from spectramr.core.memory_headroom import cgroup_memory_limit_gb as _cgroup_memory_limit_gb
 from spectramr.core.resources import cpu_resources
 from spectramr.core.resources import env_int as _env_int
+from spectramr.core.seeding import SeedPlan, active_seeds_record
 
 _logger = logging.getLogger(__name__)
 
@@ -114,6 +116,51 @@ _NODE_COUNT_ENV = ("SLURM_NNODES", "SLURM_JOB_NUM_NODES")
 _BYTES_PER_GB = 1024**3
 
 
+
+def _resolved_paradigm(config: Any) -> str | None:
+    """The paradigm the arm's strategy class declares; None when no strategy resolves."""
+    from spectramr.domain.exceptions import ConfigurationError
+    from spectramr.infrastructure.training.strategy_factory import paradigm_of
+
+    try:
+        return paradigm_of(config)
+    except ConfigurationError:
+        return None
+
+
+def _declared_compute_budget(config: Any) -> dict[str, Any] | None:
+    """The strategy's declared compute budget (SPEC-LIFECYCLE-001 X8); None when no strategy resolves."""
+    from dataclasses import asdict
+
+    from spectramr.domain.exceptions import ConfigurationError
+    from spectramr.infrastructure.training.strategy_factory import declared_strategy_class
+
+    try:
+        cls = declared_strategy_class(config)
+    except ConfigurationError:
+        return None
+    budget = getattr(getattr(cls, "capabilities", None), "compute_budget", None)
+    return None if budget is None else asdict(budget)
+
+
+def _resolved_inference_family(config: Any) -> str | None:
+    """The inference family the arm's strategy class declares.
+
+    ``None`` only when the class declares none; a refusal is ``"unresolved: <message>"``
+    and any other failure ``"capture_failed: <type>"``, so the record says which happened.
+    """
+    from spectramr.domain.exceptions import ConfigurationError
+    from spectramr.infrastructure.training.strategy_factory import TrainingStrategyFactory
+
+    try:
+        strategy_cls = TrainingStrategyFactory().get_strategy_class(config)
+        return strategy_cls.resolve_inference_family(config)
+    except ConfigurationError as exc:
+        return f"unresolved: {exc}"
+    except Exception as exc:  # provenance never blocks training; surfaced, not swallowed
+        _logger.warning("inference-family provenance capture failed", exc_info=True)
+        return f"capture_failed: {type(exc).__name__}"
+
 def torch_runtime() -> dict[str, Any]:
     """Probe torch / CUDA / devices without crashing if torch is absent/broken.
 
@@ -134,6 +181,20 @@ def torch_runtime() -> dict[str, Any]:
     info["cuda_available"] = cuda_ok
     info["cudnn_benchmark"] = bool(torch.backends.cudnn.benchmark)
     info["cudnn_deterministic"] = bool(torch.backends.cudnn.deterministic)
+    info["determinism_policy"] = (
+        "off"
+        if not torch.are_deterministic_algorithms_enabled()
+        else "warn"
+        if torch.is_deterministic_algorithms_warn_only_enabled()
+        else "strict"
+    )
+    info["cudnn_enabled"] = bool(torch.backends.cudnn.enabled)
+    try:
+        from spectramr.core.fp32_precision import fp32_precision_state
+
+        info["fp32_precision"] = fp32_precision_state()
+    except Exception as exc:  # fail-open like every probe here
+        info["fp32_precision"] = {"error": str(exc)}
     devices: list[dict[str, Any]] = []
     if cuda_ok:
         for i in range(torch.cuda.device_count()):
@@ -365,9 +426,13 @@ def count_parameters(model: Any) -> dict[str, Any]:
 
     A model whose optimizer groups put its B-spline coefficients on a separate LR
     also carries the group's record (size, fraction of trainable, ratios) under
-    ``kan_param_group``; it is filled when the optimizer is built (#2105).
+    ``kan_param_group``; it is filled when the optimizer is built (#2105). The same
+    holds for ``weight_decay_exclusion`` (``optimization.optimizer.weight_decay_exclude``).
     """
     from spectramr.core.module_utils import unwrap_model
+    from spectramr.infrastructure.training.weight_decay_exclusion import (
+        WEIGHT_DECAY_EXCLUSION_PROVENANCE_KEY,
+    )
     from spectramr.models.generators.kan_param_groups import KAN_PARAM_GROUP_PROVENANCE_KEY
 
     try:
@@ -401,6 +466,12 @@ def count_parameters(model: Any) -> dict[str, Any]:
     kan_group = getattr(unwrap_model(model), "kan_param_group_record", None)
     if kan_group is not None:
         record[KAN_PARAM_GROUP_PROVENANCE_KEY] = dict(kan_group)
+    no_decay = getattr(unwrap_model(model), "weight_decay_exclusion_record", None)
+    if no_decay is not None:
+        record[WEIGHT_DECAY_EXCLUSION_PROVENANCE_KEY] = dict(no_decay)
+    selection = getattr(unwrap_model(model), "trainable_selection_record", None)
+    if selection is not None:
+        record["trainable_selection"] = dict(selection)
     return record
 
 
@@ -408,10 +479,10 @@ def data_split_provenance(pipeline: Any) -> dict[str, Any] | None:
     """The applied train/val/test partition the data pipeline recorded, or ``None``.
 
     ``DataPipelineDirector.split_provenance`` (subject ids, record counts and the
-    manifest sha256) is the one owner; this only copies it onto the run record.
+    manifest sha256) is the one owner; this writes its ``to_json`` form onto the run record.
     """
     stamp = getattr(pipeline, "data_split", None)
-    return dict(stamp) if stamp else None
+    return (stamp.to_json() or None) if stamp is not None else None
 
 
 # How far ``describe_dataloader`` will unwrap a dataset looking for the
@@ -443,7 +514,7 @@ def describe_dataloader(loader: Any) -> dict[str, Any]:
     Anything richer is dataset vocabulary, so it is *asked for* rather than
     guessed: a dataset, or anything it wraps, may expose
     ``provenance_counts() -> dict`` and its keys are merged in. Nothing is
-    derived from torchio's ``Queue.num_subjects``, which counts index entries
+    derived from the queue's ``num_subjects``, which counts index entries
     (here: (patient, contrast) groups) and would land a second, different number
     under a name a reader would take for a patient count -- the exact ambiguity
     this function exists to remove.
@@ -464,6 +535,15 @@ def describe_dataloader(loader: Any) -> dict[str, Any]:
     except (TypeError, AttributeError) as exc:
         incomplete.append(f"batches: {type(exc).__name__}")
 
+    for name in ("batch_size", "pin_memory", "prefetch_factor"):
+        if hasattr(loader, name):
+            counts[name] = getattr(loader, name)
+    if getattr(loader, "sampler", None) is not None:
+        counts["epoch_sampler"] = type(loader.sampler).__name__
+        share = getattr(loader.sampler, "share", None)
+        if share is not None:
+            counts["shard"] = {"rank": share.rank, "world": share.world, "pad": share.pad}
+
     dataset = getattr(loader, "dataset", None)
     if dataset is not None:
         try:
@@ -476,32 +556,44 @@ def describe_dataloader(loader: Any) -> dict[str, Any]:
     # ``dataset``. Walk both, and resolve each hop with an explicit ``is None``
     # rather than ``a or b`` -- an empty dataset is falsy, so the ``or`` idiom
     # would skip past a real (len 0) wrapper and mis-resolve the owner.
-    hook_owner = None
+    # Every hook on the chain is merged, outermost first: a queue and the dataset it
+    # pops from each know facts the other does not.
     node = dataset
     for _ in range(_UNWRAP_DEPTH):
         if node is None:
             break
         if callable(getattr(node, "provenance_counts", None)):
-            hook_owner = node
-            break
+            try:
+                extra = node.provenance_counts() or {}
+            except Exception as exc:  # a diagnostic count never blocks training
+                incomplete.append(f"provenance_counts: {type(exc).__name__}")
+                extra = {}
+            for key, value in extra.items():
+                # A key already on the record is a defect worth seeing, not honouring.
+                if key in counts:
+                    incomplete.append(f"provenance_counts shadowed {key!r}")
+                    continue
+                counts[key] = value
         nxt = getattr(node, "subjects_dataset", None)
         if nxt is None:
             nxt = getattr(node, "dataset", None)
         node = nxt
 
-    if hook_owner is not None:
+    # The applied unequal-extent policy of an image collate (pad or raise).
+    collate_owner = getattr(getattr(loader, "collate_fn", None), "__self__", None)
+    mode = getattr(collate_owner, "on_unequal_extent", None)
+    if mode is not None:
+        counts["collate_on_unequal_extent"] = mode
+
+
+    # The epoch-order sampler's decode/residency bound, at this loader's worker count
+    # (after any DDP rewrap, so a sharded sampler reports its own rank's share).
+    io_bound = getattr(getattr(loader, "sampler", None), "io_bound", None)
+    if callable(io_bound):
         try:
-            extra = hook_owner.provenance_counts() or {}
+            counts["epoch_order"] = io_bound(int(getattr(loader, "num_workers", 0) or 0))
         except Exception as exc:  # a diagnostic count never blocks training
-            incomplete.append(f"provenance_counts: {type(exc).__name__}")
-            extra = {}
-        for key, value in extra.items():
-            # ``batches``/``samples`` are the loader's own facts; a dataset that
-            # redefines them is a defect worth seeing, not worth honouring.
-            if key in counts:
-                incomplete.append(f"provenance_counts shadowed {key!r}")
-                continue
-            counts[key] = value
+            incomplete.append(f"epoch_order: {type(exc).__name__}")
 
     if incomplete:
         counts["incomplete"] = incomplete
@@ -529,7 +621,7 @@ def config_fingerprint(config: Any) -> str | None:
 
 
 def effective_batch_size(config: Any) -> dict[str, Any]:
-    """Resolve the *effective* batch = per-device x grad-accum x world-size.
+    """Resolve the *effective* batch = per-device x grad-accum x data-parallel size.
 
     The number that actually drives optimization, which the per-device
     ``data.batch_size`` alone hides — a frequent source of "why won't this
@@ -568,14 +660,18 @@ def effective_batch_size(config: Any) -> dict[str, Any]:
             world_source = "process_group"
     except Exception:  # pragma: no cover - provenance never blocks training
         _logger.debug("world size probe failed", exc_info=True)
+    # Model-parallel peers share one sample, so only the data-parallel size counts.
+    layout = current_dp_layout()
+    replicas = world if layout is None else layout.world_size
     effective = None
     if isinstance(per_device, int):
-        effective = per_device * int(accum) * world
+        effective = per_device * int(accum) * replicas
     return {
         "per_device": per_device,
         "grad_accum": int(accum),
         "world_size": world,
         "world_size_source": world_source,
+        "data_parallel_size": replicas,
         "effective": effective,
     }
 
@@ -619,6 +715,65 @@ def compile_provenance(config: Any, applied: Any = None) -> dict[str, Any]:
         record["incomplete"] = ["applied"]
     else:
         record["applied"] = {name: dict(entry) for name, entry in dict(applied).items()}
+    return record
+
+
+def initialization_provenance(config: Any, applied: Any = None) -> dict[str, Any]:
+    """The declared ``model.initialization`` block and what the build applied.
+
+    ``applied`` is the generator's ``InitializationReport`` (``TrainingEnvironment.
+    initialization``); ``None`` means the build never got that far, which goes in
+    ``incomplete`` rather than reading as "not initialised".
+    """
+    # Dumped off the schema, so a new field is stamped without a hand list.
+    record: dict[str, Any] = {"declared": config.model.initialization.model_dump(mode="json")}
+    if applied is None:
+        record["incomplete"] = ["applied"]
+    else:
+        record["applied"] = applied.to_dict()
+    return record
+
+
+def diagnostics_provenance(config: Any, generator: Any = None) -> dict[str, Any]:
+    """The declared ``logging.diagnostics`` block, dumped off the schema (every knob, rule 8).
+
+    With embeddings enabled and a generator, ``embeddings_applied`` names the hooked module
+    and its layout; a mid-run disable is recorded in ``analysis/embeddings/status.json``.
+    """
+    record: dict[str, Any] = {"declared": config.logging.diagnostics.model_dump(mode="json")}
+    if config.logging.diagnostics.embeddings.enabled and generator is not None:
+        from spectramr.infrastructure.training.embedding_pooling import declared_bottleneck
+
+        _, path, layout = declared_bottleneck(generator)
+        record["embeddings_applied"] = {
+            "module_path": path,
+            "layout": layout,
+            "status": "analysis/embeddings/status.json",
+        }
+    return record
+
+
+def fp32_precision_provenance(config: Any, torch_info: dict[str, Any]) -> dict[str, Any]:
+    """Declared ``optimization.precision`` fp32 policy beside the backend readback.
+
+    ``applied`` and the devices come from :func:`torch_runtime`, so the record
+    names which GPU family ran the matmuls the policy describes.
+    """
+    precision = getattr(getattr(config, "optimization", None), "precision", None)
+    record: dict[str, Any] = {
+        "declared": {
+            "allow_tf32": getattr(precision, "allow_tf32", None),
+            "float32_matmul_precision": getattr(precision, "float32_matmul_precision", None),
+        },
+        "devices": [
+            {"name": d.get("name"), "capability": d.get("capability")}
+            for d in torch_info.get("devices") or []
+        ],
+    }
+    if "fp32_precision" in torch_info:
+        record["applied"] = torch_info["fp32_precision"]
+    else:
+        record["incomplete"] = ["applied"]
     return record
 
 
@@ -857,6 +1012,15 @@ def make_run_id(run_name: str, started_at: datetime, git_short: str | None) -> s
     return f"{_slug(run_name)}-{stamp}-{git_short or 'nogit'}"
 
 
+def _seeds_record(config: Any) -> dict[str, Any] | None:
+    """The run's seed record: the installed plan's, else the config's own; None for a non-settings object."""
+    active = active_seeds_record()
+    if active is not None:
+        return active
+    seeds = getattr(getattr(config, "run", None), "seeds", None)
+    return None if seeds is None else SeedPlan.from_settings(config).provenance()
+
+
 def collect_run_provenance(
     config: Any,
     *,
@@ -879,12 +1043,20 @@ def collect_run_provenance(
         "run_name": run_name,
         "started_at": started_at.isoformat(timespec="seconds"),
         "seed": seed,
+        "seeds": _seeds_record(config),
         "device": str(device) if device is not None else None,
         "config_sha256": config_fingerprint(config),
         "model_type": getattr(getattr(config, "model", None), "model_type", None),
+        # The declared audit cohort scopes which refusals and witnesses the run was held to.
+        "cohort": getattr(getattr(getattr(config, "workflow", None), "cohort", None), "value", None),
         "training_mode": getattr(getattr(config, "training", None), "training_mode", None),
+        "paradigm": _resolved_paradigm(config),
+        "inference_family": _resolved_inference_family(config),
+        "compute_budget": _declared_compute_budget(config),
+        "strict_audit_gate": bool(getattr(getattr(config, "audit", None), "enforce_at_train", False)),
         "batch": effective_batch_size(config),
         "parallel": parallel_provenance(config),
+        "fp32_precision": fp32_precision_provenance(config, env.get("torch") or {}),
         "git": git,
         "env": env,
         "slurm": {k: os.environ.get(k) for k in _SLURM_FIELDS if os.environ.get(k)},
@@ -907,6 +1079,41 @@ def collect_run_provenance(
         record["metric_aggregation"] = aggregation_provenance()
     except Exception:  # provenance never BLOCKS training; surfaced, not swallowed.
         _logger.debug("metric aggregation provenance capture failed", exc_info=True)
+    try:
+        from spectramr.infrastructure.logging.io_backend_provenance import io_backend_provenance
+
+        record["io_backend"] = io_backend_provenance(record["device"])
+    except Exception:  # an absent entry is stamped inside the block; only the import can land here
+        _logger.debug("io backend provenance capture failed", exc_info=True)
+    try:
+        from spectramr.data.plane.writers.service import writer_backend_provenance
+
+        record["writer_backend"] = writer_backend_provenance()
+    except Exception:  # an invalid selector raises at writer import, not here
+        _logger.debug("writer backend provenance capture failed", exc_info=True)
+    try:
+        from spectramr.infrastructure.physics.sampling.mask_generator import poisson_backend
+
+        record["poisson_mask_backend"] = poisson_backend.poisson_backend_provenance()
+    except Exception:  # an invalid selector raises at sampling import, not here
+        _logger.debug("poisson mask backend provenance capture failed", exc_info=True)
+    try:
+        from spectramr.data.readers.reader_backend import reader_backend_provenance
+
+        record["reader_backend"] = reader_backend_provenance()
+    except Exception:  # an invalid selector raises at reader import, not here
+        _logger.debug("reader backend provenance capture failed", exc_info=True)
+    try:
+        from spectramr.data.precision import active_precision
+
+        record["data_precision"] = active_precision().provenance()
+    except Exception:  # the plan is validated when the schema loads, not here
+        _logger.debug("data precision provenance capture failed", exc_info=True)
+    from spectramr.infrastructure.training.precision_reconciliation import active_reconciled
+
+    reconciled = active_reconciled()
+    if reconciled is not None:
+        record["precision_reconciliation"] = reconciled.provenance()
     # Resolved device CAPABILITIES, distinct from ``torch_runtime``'s hardware
     # inventory above: that lists what is visible, this records what the run
     # concluded about it (native bf16, Triton, the compile backend) and where
@@ -952,13 +1159,41 @@ def collect_run_provenance(
     # the magnitude ceiling is referenced to — so a run's numbers are only
     # comparable to another run with the same pair (issue #536).
     try:
+        from spectramr.models.diffusion.kspace_process import DEFAULT_CLIP_REFERENCE
+        from spectramr.models.diffusion.reverse_path import (
+            CONDITIONING_MAPS_SOURCE,
+            takes_coil_maps,
+        )
+        from spectramr.models.generators.kspace_geometry_stamp import (
+            DEFAULT_PE_GAP_RULE,
+            PE_GAP_RULE_KNOB,
+        )
+
         diffusion = getattr(getattr(config, "training", None), "diffusion", None)
-        model_kwargs = getattr(getattr(config, "model", None), "model_kwargs", None) or {}
+        model_cfg = getattr(config, "model", None)
+        model_kwargs = getattr(model_cfg, "model_kwargs", None) or {}
+        pe_gap_rule = model_kwargs.get(PE_GAP_RULE_KNOB, DEFAULT_PE_GAP_RULE)
         if diffusion is not None:
             record["cold_diffusion"] = {
                 "degradation_source": getattr(diffusion, "degradation_source", None),
-                "clip_reference": model_kwargs.get("output_kspace_clip_reference", "global_max"),
+                "clip_reference": model_kwargs.get("output_kspace_clip_reference", DEFAULT_CLIP_REFERENCE),
+                "output_residual": model_kwargs.get("output_residual", "none"),
+                # Which ladder an unstamped checkpoint was asserted to be (None = none loaded).
+                "legacy_checkpoint_timesteps": model_kwargs.get("legacy_checkpoint_timesteps"),
+                "cross_horizon_weights": model_kwargs.get("cross_horizon_weights", "refuse"),
+                # Which values an unmarked checkpoint was declared to carry (None = none declared).
+                "legacy_checkpoint_markers": model_kwargs.get("legacy_checkpoint_markers"),
+                PE_GAP_RULE_KNOB: pe_gap_rule,
             }
+        elif getattr(model_cfg, "model_type", None) == "kspace_cold_diffusion":
+            # A k-space generator trained by another strategy still builds the pe_gap plane.
+            record["cold_diffusion"] = {PE_GAP_RULE_KNOB: pe_gap_rule}
+        # Only the diffusion strategy calibrates conditioning maps (#3781).
+        if diffusion is not None and takes_coil_maps(getattr(model_cfg, "model_type", None)):
+            from spectramr.infrastructure.physics.calibration_core import calibration_record
+
+            record["cold_diffusion"]["conditioning_maps_source"] = CONDITIONING_MAPS_SOURCE
+            record["cold_diffusion"]["conditioning_maps_calibration"] = calibration_record(config)
     except Exception:
         _logger.debug("cold-diffusion provenance capture failed", exc_info=True)
     # The resolved loss objective (non-negotiable 8's third obligation). A weight
@@ -974,13 +1209,41 @@ def collect_run_provenance(
     # having no caller outside a unit test -- the advertised-but-unwired shape
     # pitfall #16 is about, in the mechanism meant to enforce pitfall #15.
     try:
-        from spectramr.models.losses.weights import build_loss_weight_table, declared_list_kwargs
+        from spectramr.models.losses.build_set import r1_request_sources
+        from spectramr.models.losses.pre_dc_partition import PRE_DC_COLUMNS
+        from spectramr.models.losses.weights import (
+            build_loss_weight_table,
+            declared_list_kwargs,
+            is_loss_configured,
+        )
 
         losses_cfg = getattr(config, "losses", None)
         if losses_cfg is not None:
-            record["losses"] = build_loss_weight_table(losses_cfg).provenance()
+            table = build_loss_weight_table(losses_cfg)
+            record["losses"] = table.provenance()
             # Entry kwargs (e.g. comparison, profile) change the objective without moving a weight.
             record["losses"]["entry_kwargs"] = declared_list_kwargs(losses_cfg)
+            from spectramr.domain.exceptions import ConfigurationError
+            from spectramr.infrastructure.training.strategy_factory import declared_strategy_class
+
+            try:
+                strategy_cls = declared_strategy_class(config)
+            except ConfigurationError:
+                strategy_cls = None
+            record["losses"]["strategy_fixed_kwargs"] = dict(
+                getattr(strategy_cls, "fixed_loss_kwargs", None) or {}
+            )
+            if any(is_loss_configured(table, name) for name in PRE_DC_COLUMNS):
+                record["losses"]["pre_dc_l1_form"] = losses_cfg.reconstruction.pre_dc_l1_form
+            # R1 lands at its weight on every ``r1_interval``-th critic step only.
+            gan_cfg = losses_cfg.gan
+            if gan_cfg is not None and r1_request_sources(losses_cfg):
+                record["losses"]["r1_interval"] = gan_cfg.r1_interval
+                record["losses"]["r1_lazy_scaling"] = gan_cfg.r1_lazy_scaling
+            if gan_cfg is not None and gan_cfg.enable_adversarial:
+                record["losses"]["scale_critic_loss_by_lambda_adv"] = (
+                    gan_cfg.scale_critic_loss_by_lambda_adv
+                )
     except Exception:  # provenance never BLOCKS training; surfaced, not swallowed.
         _logger.debug("loss-weight provenance capture failed", exc_info=True)
     # Launcher resources (pitfall #15c — when started via ``spectramr launch`` the
@@ -1027,70 +1290,65 @@ def collect_run_provenance(
 
         topology = resolve_run_topology()
         record["topology"] = topology.to_dict()
-        record["workers"] = worker_provenance(config, topology)
     except Exception:
         _logger.debug("topology provenance capture failed", exc_info=True)
     return record
 
 
-def worker_provenance(config: Any, topology: Any) -> dict[str, Any]:
+def worker_provenance(decisions: Mapping[str, Any] | None) -> dict[str, Any]:
     """Declared vs actually-running dataloader worker counts, per role.
 
-    The clamp added with ``RunTopology`` lowers ``num_workers`` to this rank's
-    share of the node's cores, so from this release the number a YAML declares
-    and the number that runs can differ -- and nothing on disk said so. The
-    loaders themselves cannot answer it either: on the ``tio.Queue`` path the
-    outer ``SubjectsLoader`` is hardcoded to ``num_workers=0`` and the real
-    count lives on the Queue, so reading the DataLoader back would report 0 for
-    the very path this arm uses.
-
-    Rather than thread a record up through four transient builders, this
-    re-derives the decision by calling the SAME pure ``clamp_worker_count`` on
-    the SAME two inputs the director reads -- the declared count and the
-    topology. Both are pure config reads, so the answer is identical to what
-    ran by construction, not by bookkeeping that can drift.
-
-    Describes the TRAINING path (``data_builder`` -> ``build_dataloaders``).
-    ``pipelines/make.py`` and ``shared/utils/data_utils.py`` build their own
-    directors and may pass a different declared count; those are not covered.
+    ``DataPipelineDirector.worker_decisions`` is the one owner: it records what each
+    loader was built with after the topology clamp, and whether it persists. This
+    copies that record onto the run and derives nothing from config, so the record
+    cannot disagree with what ran. It is read after the environment is built, which
+    is why ``train.py`` stamps it there and not in ``collect_run_provenance``.
     """
-    from spectramr.core.worker_policy import clamp_worker_count
+    return {role: dict(rec) for role, rec in (decisions or {}).items()}
 
-    out: dict[str, Any] = {}
-    data_cfg = getattr(config, "data", None)
-    if data_cfg is not None:
-        reserved = int(getattr(getattr(data_cfg, "loader", None), "reserved_cores", 0))
-        declared = getattr(getattr(data_cfg, "loader", None), "num_workers", None)
-        if declared is not None:
-            train = clamp_worker_count(
-                int(declared),
-                topology,
-                role="train",
-                log=False,
-                reserved_cores=reserved,
-            )
-            # Mirrors the director's per-loader rule: torch rejects persistence
-            # with zero workers, so it is the knob AND a non-serial count.
-            persist = bool(getattr(data_cfg.loader, "persistent_workers", False))
-            out["train"] = replace(
-                train, persistent=persist and train.workers > 0
-            ).to_dict()
-    val_cfg = getattr(config, "validation", None)
-    if val_cfg is not None and data_cfg is not None:
-        declared = getattr(getattr(val_cfg, "loader", None), "num_workers", None)
-        if declared is not None:
-            val = clamp_worker_count(
-                int(declared),
-                topology,
-                role="val",
-                log=False,
-                reserved_cores=reserved,
-            )
-            persist = bool(getattr(data_cfg.loader, "persistent_workers", False))
-            out["val"] = replace(
-                val, persistent=persist and val.workers > 0
-            ).to_dict()
-    return out
+
+def digital_twin_provenance(config: Any, strategy: Any) -> dict[str, Any] | None:
+    """The twin's realised levels, or a multi-acquisition simulator's training values; else None.
+
+    Read after the strategy is built, from the simulator it trains with, so the record
+    names what was applied rather than re-deriving it from config.
+    """
+    from spectramr.config.schemas.theta_prior import theta_prior_sha256
+    from spectramr.infrastructure.physics.digital_twin.simulator import DigitalTwinSimulator
+    from spectramr.infrastructure.physics.multi_acquisition import MultiAcquisitionSimulator
+
+    macq = getattr(strategy, "macq", None)
+    if isinstance(macq, MultiAcquisitionSimulator):
+        from spectramr.infrastructure.physics.severity_scaling import training_values
+
+        return {
+            "simulator": type(macq).__name__,
+            "method": macq.method,
+            "training_values": training_values(macq),
+        }
+    from spectramr.infrastructure.physics.digital_twin.provider import TwinProvider
+
+    twin = getattr(strategy, "simulator", None)
+    if isinstance(twin, TwinProvider):
+        # A strategy holds its twin through the provider; the record reads the twin it built.
+        twin = twin.ran
+    if not isinstance(twin, DigitalTwinSimulator):
+        return None
+    from spectramr.infrastructure.training.strategies.ood_acceleration_readout import (
+        ood_accelerations,
+    )
+
+    # The held-out plan has its own record, provenance["held_out_eval"] (held_out_pass).
+    record = twin.realised_levels(ood_accelerations=ood_accelerations(config))
+    dt = getattr(getattr(config, "physics", None), "digital_twin", None)
+    prior = getattr(dt, "theta_prior", None)
+    # Declared-vs-applied: the full prior lives here, the checkpoint keeps only its hash.
+    record["theta_prior"] = (
+        None
+        if prior is None
+        else {"sha256": theta_prior_sha256(dt), "prior": prior.model_dump(mode="json")}
+    )
+    return record
 
 
 def hardware_summary(prov: dict[str, Any]) -> dict[str, Any]:
@@ -1522,6 +1780,7 @@ __all__ = [
     "cpu_resources",
     "data_split_provenance",
     "describe_dataloader",
+    "digital_twin_provenance",
     "effective_batch_size",
     "format_parallel_line",
     "format_provenance_lines",

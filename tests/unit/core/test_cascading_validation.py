@@ -27,6 +27,7 @@ from spectramr.core.cascading_validation import (
     check_round_trip,
     reconcile_skipped_levels,
 )
+from tests.unit.infrastructure.training.strategies._diffusion_source import package_files
 
 # ── the SSOT itself ──────────────────────────────────────────────────────────
 
@@ -61,13 +62,16 @@ def test_only_one_module_defines_the_sweep() -> None:
     repo = pathlib.Path(__file__).resolve().parents[3]
     offenders = []
     for rel in (
-        "src/spectramr/pipelines/training_loop.py",
-        "src/spectramr/infrastructure/training/strategies/diffusion.py",
+        *sorted(
+            str(p.relative_to(repo))
+            for p in (repo / "src/spectramr/pipelines/training/loop").glob("*.py")
+        ),
+        *package_files(),
     ):
         text = (repo / rel).read_text()
         for lit in ("[2, 8, 32]", "[2,8,32]"):
             if lit in text:
-                offenders.append(f"{rel} re-declares {lit}")
+                offenders.append(f"{rel} redeclares {lit}")
     assert not offenders, offenders
 
 
@@ -161,6 +165,43 @@ def test_repeated_severity_points_collapse_to_their_mean() -> None:
     (out,) = aggregate_cascade_rows(rows)
     assert out["val_psnr"] == pytest.approx(32.0)
     assert out["acceleration_level"] == 8.0
+
+
+def test_a_judge_ratio_row_is_its_pooled_sums_not_the_mean_of_batch_ratios() -> None:
+    """The tall row agrees with the flat column: numerator over denominator, pooled."""
+    name = "val_ring_unsupported_power_high_unmeasured"
+    rows = [
+        build_cascade_row(
+            acceleration_level=8,
+            heldout=False,
+            timestep=200,
+            metrics={name: num / den, f"{name}_num": num, f"{name}_den": den},
+        )
+        for num, den in ((1.0, 1.0), (3.0, 30.0))
+    ]
+    (out,) = aggregate_cascade_rows(rows)
+    assert out[name] == pytest.approx(4.0 / 31.0)
+
+
+def test_unequal_batches_pool_by_their_slice_count() -> None:
+    """PLANTED: 4 slices with sums 4/8 and 1 slice with 3/2 pool to exactly 0.7, not 1.0."""
+    name = "val_ring_unsupported_power_high_unmeasured"
+    rows = [
+        build_cascade_row(
+            acceleration_level=8,
+            heldout=False,
+            timestep=200,
+            metrics={
+                name: num / den,
+                f"{name}_num": num / slices,
+                f"{name}_den": den / slices,
+                "val_heldout_judge_slices": float(slices),
+            },
+        )
+        for num, den, slices in ((4.0, 8.0, 4), (3.0, 2.0, 1))
+    ]
+    (out,) = aggregate_cascade_rows(rows)
+    assert out[name] == pytest.approx(0.7)
 
 
 def test_aggregation_records_how_many_batches_it_averaged() -> None:
@@ -767,3 +808,27 @@ def test_all_bands_unmeasurable_reports_nothing_not_a_gain():
     assert out["val_band_gain_modulus_min"] is None
     assert out["val_band_worst_timestep"] is None
     assert out["val_band_count"] == 2.0, "the bands existed; only their gain did not"
+
+
+def test_a_pass_fingerprint_covers_every_batch_not_the_first() -> None:
+    """PLANTED: passing the first batch's fingerprint through would miss a change in batch 2."""
+    from spectramr.core.cascading_validation import aggregate_cascade_rows, build_cascade_row
+    from spectramr.core.validation_fingerprint import FINGERPRINT_KEY
+
+    def sweep(second: str) -> str:
+        rows = [
+            build_cascade_row(acceleration_level=8, heldout=False, timestep=3, metrics={}, input_fingerprint=fp)
+            for fp in ("first", second)
+        ]
+        return aggregate_cascade_rows(rows)[0][FINGERPRINT_KEY]
+
+    assert sweep("second") == sweep("second")
+    assert sweep("second") != sweep("changed")
+
+
+def test_a_row_without_a_fingerprint_carries_no_column() -> None:
+    from spectramr.core.cascading_validation import build_cascade_row
+    from spectramr.core.validation_fingerprint import FINGERPRINT_KEY
+
+    row = build_cascade_row(acceleration_level=8, heldout=False, timestep=3, metrics={})
+    assert FINGERPRINT_KEY not in row

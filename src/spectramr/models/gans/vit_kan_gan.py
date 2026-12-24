@@ -1,4 +1,5 @@
 import math
+from typing import ClassVar
 
 import torch
 import torch.nn.functional as F
@@ -6,6 +7,7 @@ from einops import rearrange
 from einops.layers.torch import Rearrange
 from torch import nn
 
+from spectramr.models.closed_kwargs import closed_kwargs_params
 from spectramr.models.layers.kan.kan_convs.kans.layers import FastKANLayer
 from spectramr.models.registry import register_model
 
@@ -14,36 +16,11 @@ class PreNorm(nn.Module):
     """PreNorm class."""
 
     def __init__(self, dim, fn):
-        """__init__.
-
-        Args:
-            dim (Any): Description.
-            fn (Any): Description.
-        """
         super().__init__()
         self.norm = nn.LayerNorm(dim)
         self.fn = fn
 
     def forward(self, x, **kwargs):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for PreNorm.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.fn(self.norm(x), **kwargs)
 
 
@@ -51,13 +28,6 @@ class FeedForwardKAN(nn.Module):
     """FeedForwardKAN class."""
 
     def __init__(self, dim, hidden_dim, dropout=0.0):
-        """__init__.
-
-        Args:
-            dim (Any): Description.
-            hidden_dim (Any): Description.
-            dropout (Any): Description.
-        """
         super().__init__()
         self.net = nn.Sequential(
             FastKANLayer(dim, hidden_dim),
@@ -68,25 +38,6 @@ class FeedForwardKAN(nn.Module):
         )
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for FeedForwardKAN.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.net(x)
 
 
@@ -94,14 +45,6 @@ class Attention(nn.Module):
     """Attention class."""
 
     def __init__(self, dim, heads=8, dim_head=64, dropout=0.0):
-        """__init__.
-
-        Args:
-            dim (Any): Description.
-            heads (Any): Description.
-            dim_head (Any): Description.
-            dropout (Any): Description.
-        """
         super().__init__()
         inner_dim = dim_head * heads
         project_out = not (heads == 1 and dim_head == dim)
@@ -119,25 +62,6 @@ class Attention(nn.Module):
         )
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for Attention.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         qkv = self.to_qkv(x).chunk(3, dim=-1)
         q, k, v = (rearrange(t, "b n (h d) -> b h n d", h=self.heads) for t in qkv)
 
@@ -150,16 +74,6 @@ class TransformerKAN(nn.Module):
     """TransformerKAN class."""
 
     def __init__(self, dim, depth, heads, dim_head, mlp_dim, dropout=0.0):
-        """__init__.
-
-        Args:
-            dim (Any): Description.
-            depth (Any): Description.
-            heads (Any): Description.
-            dim_head (Any): Description.
-            mlp_dim (Any): Description.
-            dropout (Any): Description.
-        """
         super().__init__()
         self.layers = nn.ModuleList([])
         for _ in range(depth):
@@ -181,25 +95,6 @@ class TransformerKAN(nn.Module):
             )
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for TransformerKAN.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         for attn, ff in self.layers:
             x = attn(x) + x
             x = ff(x) + x
@@ -210,6 +105,8 @@ class TransformerKAN(nn.Module):
 class ViTKANGenerator(nn.Module):
     """ViTKANGenerator class."""
 
+    kwargs_params: ClassVar[type] = closed_kwargs_params("ViTKANGeneratorKwargs", ())
+
     def __init__(
         self,
         in_channels: int = 2,
@@ -219,7 +116,7 @@ class ViTKANGenerator(nn.Module):
         num_classes: int | None = None,
         dim: int = 256,
         depth: int = 6,
-        heads: int = 8,
+        num_heads: int = 8,
         mlp_dim: int = 512,
         channels: int | None = None,
         dim_head: int = 64,
@@ -237,7 +134,7 @@ class ViTKANGenerator(nn.Module):
             num_classes: Alias for out_channels (legacy).
             dim: Transformer embedding dimension.
             depth: Number of transformer blocks.
-            heads: Number of attention heads.
+            num_heads: Number of attention heads.
             mlp_dim: MLP hidden dimension.
             channels: Alias for in_channels (legacy).
             dim_head: Attention head dimension.
@@ -271,7 +168,7 @@ class ViTKANGenerator(nn.Module):
         self.pos_embedding = nn.Parameter(torch.randn(1, num_patches, dim))
         self.dropout_layer = nn.Dropout(emb_dropout)
 
-        self.transformer = TransformerKAN(dim, depth, heads, dim_head, mlp_dim, dropout)
+        self.transformer = TransformerKAN(dim, depth, num_heads, dim_head, mlp_dim, dropout)
 
         self.mlp_head = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, patch_dim))
 
@@ -280,25 +177,6 @@ class ViTKANGenerator(nn.Module):
         self.patch_width = patch_width
 
     def forward(self, img):
-        """forward.
-
-        Args:
-            img (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for ViTKANGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            img (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = self.to_patch_embedding(img)
         b, n, _ = x.shape
 
@@ -358,23 +236,6 @@ def get_generator(
     emb_dropout=0.1,
     **kwargs,
 ):
-    """get_generator.
-
-    Args:
-        in_channels (Any): Description.
-        out_channels (Any): Description.
-        image_size (Any): Description.
-        patch_size (Any): Description.
-        dim (Any): Description.
-        depth (Any): Description.
-        heads (Any): Description.
-        mlp_dim (Any): Description.
-        dim_head (Any): Description.
-        dropout (Any): Description.
-        emb_dropout (Any): Description.
-    Returns:
-        Any: Description.
-    """
     return ViTKANGenerator(
         image_size=image_size,
         patch_size=patch_size,
@@ -382,7 +243,7 @@ def get_generator(
         channels=in_channels,
         dim=dim,
         depth=depth,
-        heads=heads,
+        num_heads=heads,
         mlp_dim=mlp_dim,
         dim_head=dim_head,
         dropout=dropout,

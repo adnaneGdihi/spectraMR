@@ -73,7 +73,7 @@ class TestEnvResolver:
         Asserting "cpu" here pinned the silent CPU fallback that non-negotiable
         9b exists to forbid: a heavy pipeline must reach an accelerator or RAISE.
         `auto` is what lets `resolve_compute_device` make that decision; a
-        hardcoded "cpu" default would pre-empt it and is the behaviour that once
+        hardcoded "cpu" default would preempt it and is the behaviour that once
         let a GPU-less node run ~100x slower and still report success.
         """
         assert resolve_device() == "auto"
@@ -107,19 +107,23 @@ class TestTrainingSettings:
             "  spatial_dims: 2\n"
             "data:\n"
             "  dataset_type: m4raw\n"
-            "  index_path: data/train.pkl\n"
-            "  validation_index_path: data/val.pkl\n"
+            "  source:\n"
+            "    index_path: data/train.pkl\n"
+            "    validation_index_path: data/val.pkl\n"
             "  known_dataset: m4raw_multicoil\n"
-            "  patch_size: [256, 256, 1]\n"
-            "  img_size: [256, 256]\n"
-            "  batch_size: 4\n"
+            "  sampling:\n"
+            "    patch_size: [256, 256, 1]\n"
+            "  loader:\n"
+            "    batch_size: 4\n"
             "optimization:\n"
-            "  learning_rate: 0.001\n"
-            "  optimizer_type: adamw\n"
+            "  optimizer:\n"
+            "    learning_rate: 0.001\n"
+            "    type: adamw\n"
             "  scheduler:\n"
             "    warmup_steps: 10\n"
             "logging:\n"
-            "  log_dir: test_logs\n"
+            "  sinks:\n"
+            "    dir: test_logs\n"
         )
         config_path.write_text(yaml_content)
         return config_path

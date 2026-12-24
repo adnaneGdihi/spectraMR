@@ -66,7 +66,7 @@ FAMILIES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ),
     (
         "Physics and certificates",
-        ("fig_b", "fig_c", "ksd_certificate", "certificate_summary", "fig_2_15_"),
+        ("fig_b", "fig_c", "ksd_certificate", "certificate_summary", "fig_2_15_", "theta_prior_audit"),
     ),
     ("Model internals", ("fig_4_",)),
 )
@@ -78,6 +78,7 @@ TITLES = {
     "bland_altman": "Bland-Altman agreement",
     "calibration_coverage": "Uncertainty calibration coverage",
     "certificate_summary": "Certificate summary",
+    "fig_conformal_maps": "Pixelwise conformal coverage and width",
     "cmp_coverage": "Which arm logged which metric",
     "cmp_effect_bars": "Differences against the baseline",
     "cmp_effect_forest": "Effect sizes against the baseline",
@@ -116,6 +117,7 @@ TITLES = {
     "fig_4_2_layer_drift": "Layer drift from initialisation",
     "fig_4_3_progress_strip": "Progress strip over training",
     "fig_4_4_image_embedding": "Image embedding",
+    "fig_4_5_weight_spectra": "Weight spectra per layer (stable rank, power-law alpha)",
     "fig_5_1_spectral_recovery": "Spectral recovery: error per k-space band over training",
     "fig_5_2_gain_over_input": "Gain over the input over training",
     "fig_5_3_training_health": "Training health: learning rate, loss spikes, non-finite steps",
@@ -142,6 +144,7 @@ TITLES = {
     "mri_a2_synthesis_c2c": "Contrast-to-contrast synthesis",
     "mri_recon_panel": "Reconstructions with error and radial k-space error",
     "qc_carpet": "Carpet and spike diagnostics",
+    "theta_prior_audit": "Drawn theta against the declared prior",
     "qc_group_strip": "Group IQM strip",
     "qc_subject_mosaic": "Per-subject QC mosaic",
     "significance_matrix": "Pairwise significance matrix",

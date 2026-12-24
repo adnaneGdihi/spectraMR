@@ -25,9 +25,9 @@ from spectramr.infrastructure.training.strategies.generative_refiner_strategy im
     _wiener_band_op,
     _wiener_recoverable_noise,
     compute_ulf_dps_loss,
-    refiner_sample,
     resolve_forward_operator,
 )
+from spectramr.infrastructure.training.strategies.generative_refiner_sampler import refiner_sample
 
 pytestmark = pytest.mark.unit
 

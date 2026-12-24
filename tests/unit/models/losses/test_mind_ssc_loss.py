@@ -54,53 +54,64 @@ class TestMINDSSCLoss:
 
         assert not torch.isnan(pred.grad).any()
 
-    def test_direction_set_is_symmetric(self):
-        """The descriptor neighbourhood must be closed under negation.
-
-        Regression: the old ``directions[:6]`` slice kept an asymmetric subset
-        (it dropped ``(1, 0)`` and ``(1, 1)`` while keeping their negatives),
-        which biased the descriptor by orientation. The full 8-neighbourhood is
-        symmetric: every ``(dx, dy)`` has its mirror ``(-dx, -dy)``.
-        """
+    def test_ssc_compares_the_four_neighbours_pairwise(self):
+        """MIND-SSC: 4 neighbour pairs, each at distance sqrt(2) times the radius."""
         loss_fn = MINDSSCLoss()
-        dirs = set(loss_fn.directions)
-        assert len(dirs) == 8
-        for dx, dy in dirs:
-            assert (-dx, -dy) in dirs, f"missing mirror of {(dx, dy)}"
+        assert len(loss_fn.pairs) == 4
+        for (ay, ax), (by, bx) in loss_fn.pairs:
+            assert (ay - by) ** 2 + (ax - bx) ** 2 == 2
+        assert loss_fn._compute_mind_descriptor(torch.rand(1, 3, 16, 16)).shape == (1, 12, 16, 16)
 
-    def test_descriptor_has_eight_directional_channels(self):
-        """Each input channel yields 8 directional MIND features."""
-        loss_fn = MINDSSCLoss()
-        desc = loss_fn._compute_mind_descriptor(torch.rand(1, 1, 16, 16))
-        assert desc.shape[1] == 8
+    def test_original_mind_compares_the_centre_with_a_symmetric_neighbourhood(self):
+        loss_fn = MINDSSCLoss(use_self_similarity=False)
+        offsets = {q for _, q in loss_fn.pairs}
+        assert len(offsets) == 8
+        assert all(p == (0, 0) for p, _ in loss_fn.pairs)
+        for dy, dx in offsets:
+            assert (-dy, -dx) in offsets
+        assert loss_fn._compute_mind_descriptor(torch.rand(1, 1, 16, 16)).shape[1] == 8
 
-
-def _reference_mind_descriptor(loss_fn: MINDSSCLoss, img: torch.Tensor) -> torch.Tensor:
-    """Per-direction loop with kernels rebuilt per call: the pre-vectorisation form."""
-    import torch.nn.functional as F
-
-    c = img.shape[1]
-    gaussian = loss_fn._compute_gaussian_kernel(loss_fn.patch_size, loss_fn.gaussian_sigma)
-    gaussian = gaussian.view(1, 1, loss_fn.patch_size, loss_fn.patch_size)
-    feats = []
-    for dx, dy in loss_fn.directions:
-        diff = (img - torch.roll(img, shifts=(dy, dx), dims=(-2, -1))) ** 2
-        feats.append(F.conv2d(diff, gaussian.repeat(c, 1, 1, 1), padding=loss_fn.padding, groups=c))
-    mind = torch.cat(feats, dim=1)
-    box = torch.ones(1, 1, loss_fn.patch_size, loss_fn.patch_size) / loss_fn.patch_size**2
-    box = box.repeat(mind.shape[1], 1, 1, 1)
-    mean = F.conv2d(mind, box, padding=loss_fn.padding, groups=mind.shape[1])
-    var = F.conv2d(mind**2, box, padding=loss_fn.padding, groups=mind.shape[1]) - mean**2
-    return mind / var.clamp(min=1e-6).sqrt()
+    @pytest.mark.parametrize("bad", [{"patch_size": 4}, {"patch_size": 0}, {"search_radius": 0}])
+    def test_an_unusable_geometry_raises(self, bad):
+        with pytest.raises(ValueError, match="MINDSSCLoss"):
+            MINDSSCLoss(**bad)
 
 
-def test_vectorised_descriptor_matches_the_per_direction_loop() -> None:
-    """One grouped conv over the stacked shifts equals eight per-direction convs."""
-    loss_fn = MINDSSCLoss()
-    img = torch.rand(2, 3, 20, 20, generator=torch.Generator().manual_seed(0))
+@pytest.mark.parametrize("ssc", [True, False])
+def test_descriptor_is_invariant_to_an_affine_intensity_change(ssc: bool) -> None:
+    """The property MIND is defined by: exp(-D/V) cancels a gain and ignores an offset."""
+    loss_fn = MINDSSCLoss(use_self_similarity=ssc).double()
+    img = torch.rand(2, 1, 24, 24, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
     torch.testing.assert_close(
-        loss_fn._compute_mind_descriptor(img), _reference_mind_descriptor(loss_fn, img)
+        loss_fn._compute_mind_descriptor(3.5 * img + 0.7),
+        loss_fn._compute_mind_descriptor(img),
+        rtol=1e-6,
+        atol=1e-8,
     )
+    assert float(loss_fn(3.5 * img + 0.7, img)) < 1e-12
+
+
+def test_descriptor_follows_the_published_definition() -> None:
+    """exp(-(D - min D) / V) with V the mean patch distance, checked on one interior pixel."""
+    loss_fn = MINDSSCLoss(patch_size=3, search_radius=2, use_self_similarity=False).double()
+    img = torch.rand(1, 1, 21, 21, dtype=torch.float64, generator=torch.Generator().manual_seed(1))
+    y = x = 10
+    kernel = loss_fn.gaussian_kernel[0, 0]
+    patch = lambda cy, cx: img[0, 0, cy - 1 : cy + 2, cx - 1 : cx + 2]  # noqa: E731
+    dist = torch.stack(
+        [(kernel * (patch(y, x) - patch(y + 2 * dy, x + 2 * dx)) ** 2).sum() for _, (dy, dx) in loss_fn.pairs]
+    )
+    dist = dist - dist.min()
+    expected = torch.exp(-dist / dist.mean())
+    got = loss_fn._compute_mind_descriptor(img)[0, :, y, x]
+    torch.testing.assert_close(got, expected, rtol=1e-9, atol=1e-12)
+
+
+def test_search_radius_is_read() -> None:
+    img = torch.rand(1, 1, 24, 24, generator=torch.Generator().manual_seed(2))
+    near = MINDSSCLoss(search_radius=1)._compute_mind_descriptor(img)
+    far = MINDSSCLoss(search_radius=3)._compute_mind_descriptor(img)
+    assert not torch.allclose(near, far)
 
 
 def test_mind_kernels_are_buffers_that_follow_the_module() -> None:
@@ -117,3 +128,13 @@ def test_mind_module_left_on_cpu_still_scores_a_cuda_batch() -> None:
         pytest.skip("needs a second device")
     img = torch.rand(1, 1, 16, 16, device="cuda")
     assert torch.isfinite(MINDSSCLoss()(img, img.flip(-1)))
+
+
+def test_descriptor_does_not_depend_on_the_intensity_scale_or_half_precision() -> None:
+    img = torch.rand(1, 1, 24, 24, generator=torch.Generator().manual_seed(3))
+    loss_fn = MINDSSCLoss()
+    reference = loss_fn._compute_mind_descriptor(img)
+    torch.testing.assert_close(loss_fn._compute_mind_descriptor(img * 1e-5), reference, rtol=1e-3, atol=1e-4)
+    half = loss_fn._compute_mind_descriptor(img.half())
+    assert half.dtype == torch.float32
+    torch.testing.assert_close(half, reference, rtol=0.0, atol=2e-2)

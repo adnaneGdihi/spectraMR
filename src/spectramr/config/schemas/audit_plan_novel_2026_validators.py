@@ -60,9 +60,6 @@ def _expose_flag(config: dict[str, Any], leaf: str) -> bool:
 def _validate_adaptive_sfc_paired_with_compatible_model(
     config: dict[str, Any],
 ) -> list[str]:
-    training_mode = config.get("training", {}).get("training_mode")
-    if training_mode != "adaptive_sfc_hssc":
-        return []
     model_type = config.get("model", {}).get("model_type")
     # Warn (not error) — strategy passes sfc_indices through **kwargs and
     # models that ignore it are still trained on the L1 objective with the
@@ -87,9 +84,6 @@ def _validate_adaptive_sfc_paired_with_compatible_model(
 def _validate_conformal_dc_requires_jacobian_field(
     config: dict[str, Any],
 ) -> list[str]:
-    training_mode = config.get("training", {}).get("training_mode")
-    if training_mode != "conformal_diffusion_recon":
-        return []
     # The strategy gracefully falls back to identity Jacobian + plain DC
     # when the batch lacks the field, so this is a warning rather than an
     # error. The user is meant to either populate the field via a transform
@@ -114,20 +108,13 @@ def _validate_conformal_dc_requires_jacobian_field(
 def _validate_cortical_recon_requires_flatten_grid(
     config: dict[str, Any],
 ) -> list[str]:
-    training_mode = config.get("training", {}).get("training_mode")
-    if training_mode not in {
-        "cortical_conformal_recon",
-        "cortical_conformal_fmri_recon",
-    }:
-        return []
     expose = _expose_flag(config, "cortex_flatten_grid")
     if not expose:
         return [
             "cortical_conformal_recon expects batch['cortex_flatten_grid'] from a "
             "precomputed conformal flattening service. Set "
-            "data.expose.cortex_flatten_grid: true once available, otherwise the "
-            "strategy degrades to a vanilla L1 reconstruction with a "
-            "Laplacian-difference regulariser."
+            "data.expose.cortex_flatten_grid: true; without it training and validation "
+            "raise at the first batch."
         ]
     return []
 
@@ -138,7 +125,7 @@ def _validate_cortical_recon_requires_flatten_grid(
 
 
 def _validate_teichmuller_schedule_in_cold_diffusion_only(
-    config: dict[str, Any],
+    config: dict[str, Any], strategy_keys: frozenset[str]
 ) -> list[str]:
     losses = config.get("losses") or {}
     image_losses = losses.get("image_losses") or []
@@ -149,16 +136,12 @@ def _validate_teichmuller_schedule_in_cold_diffusion_only(
     )
     if not declares:
         return []
-    training_mode = config.get("training", {}).get("training_mode")
-    if training_mode not in {
-        "teichmuller_cold_diffusion",
-        "cold_diffusion",
-    }:
+    if not strategy_keys & {"teichmuller_cold_diffusion", "cold_diffusion"}:
         return [
-            f"teichmuller_geodesic loss was declared with training_mode "
-            f"{training_mode!r}; the geodesic-schedule regulariser is only "
-            "meaningful under cold-diffusion-style training. Either switch to "
-            "training_mode: teichmuller_cold_diffusion or drop the loss."
+            f"teichmuller_geodesic loss was declared on strategy {sorted(strategy_keys)}; the "
+            "geodesic-schedule regulariser is only meaningful under cold-diffusion-style "
+            "training. Either switch to strategy_class: teichmuller_cold_diffusion or drop "
+            "the loss."
         ]
     return []
 
@@ -171,9 +154,6 @@ def _validate_teichmuller_schedule_in_cold_diffusion_only(
 def _validate_epi_phase_encode_direction_required(
     config: dict[str, Any],
 ) -> list[str]:
-    training_mode = config.get("training", {}).get("training_mode")
-    if training_mode != "beltrami_epi_distortion":
-        return []
     data_cfg = config.get("data") or {}
     pe_axis = data_cfg.get("phase_encode_axis")
     if pe_axis is None:
@@ -194,9 +174,6 @@ def _validate_epi_phase_encode_direction_required(
 def _validate_mrf_spiral_rotation_metadata_required(
     config: dict[str, Any],
 ) -> list[str]:
-    training_mode = config.get("training", {}).get("training_mode")
-    if training_mode != "spatiotemporal_mrf_recon":
-        return []
     mrf_cfg = config.get("mrf") or {}
     sched = mrf_cfg.get("spiral_rotation_schedule") or mrf_cfg.get("conformal_kspace_map")
     if sched is None:
@@ -215,9 +192,6 @@ def _validate_mrf_spiral_rotation_metadata_required(
 
 
 def _validate_mrf_pulse_sar_compliance(config: dict[str, Any]) -> list[str]:
-    training_mode = config.get("training", {}).get("training_mode")
-    if training_mode != "crlb_mrf_pulse_design":
-        return []
     mrf_cfg = config.get("mrf") or {}
     sar = mrf_cfg.get("sar_max_w_per_kg")
     gradient = mrf_cfg.get("gradient_slew_rate_t_per_m_per_s")
@@ -240,9 +214,6 @@ def _validate_mrf_pulse_sar_compliance(config: dict[str, Any]) -> list[str]:
 def _validate_mrf_harmonisation_phantom_calibration_required(
     config: dict[str, Any],
 ) -> list[str]:
-    training_mode = config.get("training", {}).get("training_mode")
-    if training_mode != "cross_scanner_mrf_harmonisation":
-        return []
     mrf_cfg = config.get("mrf") or {}
     calibration = mrf_cfg.get("phantom_calibration_path") or mrf_cfg.get("calibration_dataset")
     if calibration is None:
@@ -292,7 +263,7 @@ _RULES = [
             "flattening grid in the batch (SFC §5 / fMRI §3)."
         ),
         validator_fn=_validate_cortical_recon_requires_flatten_grid,
-        severity="warning",
+        severity="error",
         applies_to=[
             "cortical_conformal_recon",
             "cortical_conformal_fmri_recon",
@@ -306,6 +277,7 @@ _RULES = [
             "meaningless outside cold-diffusion training (SFC §6)."
         ),
         validator_fn=_validate_teichmuller_schedule_in_cold_diffusion_only,
+        reads_strategy_keys=True,
         severity="warning",
         # Triggers on every config; the validator's own body short-circuits
         # when the loss isn't declared, so the cost is negligible.

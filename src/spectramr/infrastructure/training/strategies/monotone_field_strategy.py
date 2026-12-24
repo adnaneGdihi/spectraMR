@@ -10,6 +10,7 @@ Pure helper :func:`compute_monotone_field_loss` holds the testable loss math.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
@@ -55,12 +56,18 @@ def compute_monotone_field_loss(
 class MonotoneFieldStrategy(ReconstructionTrainingStrategy):
     """Train the monotone field-ordered generator (B-2.6)."""
 
+    reads_raw_batch_target = True
+
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities, paradigm="monotone_field", workflows=None
+    )
+
     #: Loss ownership (mrixfields review 2026-09-03): folds the builder's other declared entries (calls the fold or the parent path).
     inline_losses: ClassVar[frozenset[str] | None] = frozenset({"l1"})
     folds_image_losses: ClassVar[bool | None] = True
 
     def _setup_strategy_specific_components(self) -> None:
-        self._verify_strategy_config(expected_modes=("monotone_field", "reconstruction"))
+        self._verify_strategy_config()
         if getattr(self, "logging_service", None):
             self._log_config_features(self.logging_service)
         cfg = getattr(self.config.training, "monotone_field", None)
@@ -85,7 +92,7 @@ class MonotoneFieldStrategy(ReconstructionTrainingStrategy):
         out = compute_monotone_field_loss(
             self.env.generator,
             batch,
-            lambda_l1=getattr(self, "_mf_lambda_l1", 1.0),
+            lambda_l1=self._live_loss_weight("l1"),
             lambda_monotone=getattr(self, "_mf_lambda_monotone", 0.0),
         )
         # Loss-SSOT seam: fold declarative image losses (hfen/ms_ssim) onto the inline

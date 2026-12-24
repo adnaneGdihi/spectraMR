@@ -98,10 +98,6 @@ class SobolConfig:
     specialisation_weight: float = 0.5
 
 
-def _empty(method: str) -> RankingResult:
-    return RankingResult(method=method, scores={}, ranks=[], diagnostics={})
-
-
 def severity_response_ratio(trajectory: torch.Tensor) -> float:
     r"""Variance of a trajectory explained by its severity trend, in ``[0, 1]``.
 
@@ -167,7 +163,7 @@ class SobolRanker(BaseRanker):
 
     def rank(self, metric_set: MetricSet, dataset: MetricEvaluationDataset) -> RankingResult:
         if dataset.n_samples == 0:
-            return _empty(self.method_name)
+            return RankingResult.empty(self.method_name)
 
         cfg = self.config
         w = float(cfg.specialisation_weight)

@@ -12,6 +12,7 @@ the strategy wires it to ``self.env.generator`` and the mrixfields batch.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
@@ -60,12 +61,18 @@ def compute_field_conditioned_inr_loss(
 class FieldConditionedINRStrategy(ReconstructionTrainingStrategy):
     """Train a field-conditioned SIREN INR for cross-field SR (B-2.8)."""
 
+    reads_raw_batch_target = True
+
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities, paradigm="field_conditioned_inr", workflows=None
+    )
+
     #: Loss ownership (mrixfields review 2026-09-03): folds the builder's other declared entries (calls the fold or the parent path).
     inline_losses: ClassVar[frozenset[str] | None] = frozenset({"l1"})
     folds_image_losses: ClassVar[bool | None] = True
 
     def _setup_strategy_specific_components(self) -> None:
-        self._verify_strategy_config(expected_modes=("field_conditioned_inr", "reconstruction"))
+        self._verify_strategy_config()
         if getattr(self, "logging_service", None):
             self._log_config_features(self.logging_service)
         cfg = getattr(self.config.training, "field_conditioned_inr", None)
@@ -96,7 +103,7 @@ class FieldConditionedINRStrategy(ReconstructionTrainingStrategy):
             self.env.generator,
             batch,
             use_field_conditioning=getattr(self, "_inr_use_field", True),
-            lambda_l1=getattr(self, "_inr_lambda_l1", 1.0),
+            lambda_l1=self._live_loss_weight("l1"),
         )
         # Loss-SSOT seam: fold declarative image losses (tv/log_spectral) onto the inline
         # objective; the inline l1 is skipped by the seam (no double-count). Here the folded

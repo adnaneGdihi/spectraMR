@@ -24,16 +24,21 @@ Tier-1 audit ``ib_beta_positive`` warns in this case.
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 
+from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.infrastructure.distributed.owned_modules import OWNED_MODULE
-from spectramr.infrastructure.physics.fft_ops import fft2c
+from spectramr.infrastructure.training.strategies.ib_vf_features import (
+    ib_features,
+)
 from spectramr.infrastructure.training.strategies.mixins.utils import pick_present
+from spectramr.infrastructure.training.strategies.simulator_builder import twin_image_target
 from spectramr.infrastructure.training.strategies.virtual_fiducial_strategy import (
     ConcreteVirtualFiducialStrategy,
 )
+from spectramr.models.capabilities import StrategyCapabilities
 from spectramr.models.encoders.nav_encoder_1d import NavEncoder1D
 from spectramr.models.losses.infonce_critic import InfoNCECritic
 
@@ -49,6 +54,12 @@ class IBVFTrainingStrategy(ConcreteVirtualFiducialStrategy):
     aggregation: ``_ib_term`` is added to whatever the parent
     strategy already returned.
     """
+
+    #: Loss ownership: the parent VF path binds every declared image loss but its inline marker term.
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset({"marker_corruption"})
+    folds_image_losses: ClassVar[bool | None] = True
+
+    capabilities = StrategyCapabilities(paradigm="ib_vf", lifecycle_stage=LifecycleStage.OBJECTIVE)
 
     # parallel_compat: The two critics and the navigator encoder are owned modules, built in
     # __init__ on every rank and run via call_owned.
@@ -80,6 +91,13 @@ class IBVFTrainingStrategy(ConcreteVirtualFiducialStrategy):
             cfg = IBVFConfig(**cfg)
         self.beta_plus = float(cfg.beta_plus)
         self.beta_minus = float(cfg.beta_minus)
+        if self.beta_plus > 0.0 or self.beta_minus > 0.0:
+            raise ValueError(
+                "ib_vf: z_m never enters the generator (the reconstruction model has no "
+                "navigator-conditioning input) and the navigator comes from a second twin draw, "
+                "so a positive beta_plus/beta_minus trains only the critics and nav_encoder. "
+                "The arm cannot train until the model takes a navigator-conditioning input."
+            )
         self.infonce_negatives_K = int(cfg.infonce_negatives_K)
         critic_kwargs = dict(
             temperature=float(cfg.infonce_temperature),
@@ -172,7 +190,7 @@ class IBVFTrainingStrategy(ConcreteVirtualFiducialStrategy):
         return -self.beta_plus * (-loss_max) + self.beta_minus * (-loss_min)
 
     def _ib_features(
-        self, target_complex: torch.Tensor
+        self, target_complex: torch.Tensor, batch: Any = None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         r"""Derive ``(z_m, theta_hat, anatomy_features)`` for the IB term.
 
@@ -193,32 +211,10 @@ class IBVFTrainingStrategy(ConcreteVirtualFiducialStrategy):
         All three are :math:`(B, d)` and flow gradients to both the generator
         and the InfoNCE critics. Returns ``None``-free tensors on ``self.device``.
         """
-        # Run the SSOT simulator (same instance/config as the parent loss path)
-        # to obtain the corrupted acquisition; never re-parse config or build a
-        # second simulator.
-        corrupted_image, _marker_prior, joint_clean = self.simulator(target_complex)
+        return ib_features(self, target_complex, batch)
 
-        # Centred k-space of corrupted and clean acquisitions; fft2c handles
-        # [B, C, H, W] (operates on the trailing two dims). Read the central
-        # readout line (DC line) as the 1-D navigator m(t) per sample.
-        k_corrupt = fft2c(corrupted_image)
-        k_clean = fft2c(joint_clean)
-        h = k_corrupt.shape[-2]
-        dc_row = h // 2
-        nav_corrupt = k_corrupt[..., dc_row, :]  # [B, C, W] complex
-        nav_clean = k_clean[..., dc_row, :]
-        # Collapse channels into the temporal axis so the navigator is [B, T].
-        nav_corrupt = nav_corrupt.reshape(nav_corrupt.shape[0], -1)
-        nav_clean = nav_clean.reshape(nav_clean.shape[0], -1)
-        nav_residual = nav_corrupt - nav_clean
-
-        # Encode with the strategy-owned 1-D navigator encoder (NOT the main
-        # generator, which reconstructs the 2-D image for the parent VF path).
-        # NavEncoder1D accepts a complex (B, T) sequence and splits real/imag.
-        z_m = self.call_owned("nav_encoder", nav_corrupt)
-        theta_hat = self.call_owned("nav_encoder", nav_residual)
-        anatomy_features = self.call_owned("nav_encoder", nav_clean)
-        return z_m, theta_hat, anatomy_features
+    #: Image, k-space and complex entries fold through ``_apply_domain_losses``; latent is dropped.
+    folded_loss_lists: ClassVar[frozenset[str] | None] = frozenset({"image_losses", "kspace_losses", "complex_losses"})
 
     def _compute_losses_impl(
         self,
@@ -237,7 +233,7 @@ class IBVFTrainingStrategy(ConcreteVirtualFiducialStrategy):
         # Resolve a dict batch (legacy callers) and forward the available
         # tensors to the parent under the canonical contract.
         resolved = self._resolve_legacy_batch(input_batch, kwargs)
-        if isinstance(resolved, dict):
+        if resolved is not None and not isinstance(resolved, torch.Tensor):
             kwargs.setdefault("batch", resolved)
 
         base = super()._compute_losses_impl(
@@ -252,16 +248,8 @@ class IBVFTrainingStrategy(ConcreteVirtualFiducialStrategy):
         target = pick_present(target_batch, input_batch)
         if target is None:
             return base
-        if target.ndim == 5:
-            mid = target.shape[-1] // 2
-            target = target[..., mid]
-        target_complex = self._to_complex(target)
-        if hasattr(self.config.data, "dataset_type") and self.config.data.dataset_type == "kspace":
-            from spectramr.infrastructure.physics.fft_ops import ifft2c
-
-            target_complex = ifft2c(target_complex)
-
-        z_m, theta_hat, anatomy_features = self._ib_features(target_complex)
+        target_complex = twin_image_target(self.config, target)
+        z_m, theta_hat, anatomy_features = self._ib_features(target_complex, kwargs.get("batch"))
         ib_loss = self._ib_term(z_m, theta_hat, anatomy_features)
 
         # Component entries are detached (parent convention); the live IB tensor

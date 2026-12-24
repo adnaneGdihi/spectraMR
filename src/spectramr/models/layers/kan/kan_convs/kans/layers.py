@@ -25,9 +25,12 @@ import torch.nn.functional as F
 from einops import einsum
 from torch import nn
 
+from spectramr.models.initialization import kan_layer
+
 from .utils import RadialBasisFunction
 
 
+@kan_layer
 class KANLayer(nn.Module):
     """KANLayer class."""
 
@@ -40,16 +43,6 @@ class KANLayer(nn.Module):
         base_activation=nn.GELU,
         grid_range=None,
     ):
-        """__init__.
-
-        Args:
-            input_features (Any): Description.
-            output_features (Any): Description.
-            grid_size (Any): Description.
-            spline_order (Any): Description.
-            base_activation (Any): Description.
-            grid_range (Any): Description.
-        """
         if grid_range is None:
             grid_range = [-1, 1]
         super().__init__()
@@ -100,25 +93,6 @@ class KANLayer(nn.Module):
 
     def forward(self, x):
         # Ensure input is 2D (batch_size, input_features)
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for KANLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         if x.dim() != 2:
             raise ValueError(
                 f"KANLayer expects a 2D input tensor (batch_size, features), but got shape {x.shape}",
@@ -177,6 +151,7 @@ class KANLayer(nn.Module):
         return self.prelu(self.layer_norm(combined_output))
 
 
+@kan_layer
 class KALNLayer(nn.Module):  # Kolmogorov Arnold Legendre Network (KAL-Net)
     """KALNLayer class."""
 
@@ -188,14 +163,6 @@ class KALNLayer(nn.Module):  # Kolmogorov Arnold Legendre Network (KAL-Net)
         base_activation=nn.SiLU,
     ):
         # Initialize the parent nn.Module class
-        """__init__.
-
-        Args:
-            input_features (Any): Description.
-            output_features (Any): Description.
-            degree (Any): Description.
-            base_activation (Any): Description.
-        """
         super().__init__()
 
         self.input_features = input_features
@@ -225,14 +192,6 @@ class KALNLayer(nn.Module):  # Kolmogorov Arnold Legendre Network (KAL-Net)
     # Cache to avoid recomputation of Legendre polynomials.
     def compute_legendre_polynomials(self, x, order):
         # Base case polynomials P0 and P1
-        """compute_legendre_polynomials.
-
-        Args:
-            x (Any): Description.
-            order (Any): Description.
-        Returns:
-            Any: Description.
-        """
         P0 = x.new_ones(x.shape)  # P0 = 1 for all x
         if order == 0:
             return P0.unsqueeze(-1)
@@ -249,25 +208,6 @@ class KALNLayer(nn.Module):  # Kolmogorov Arnold Legendre Network (KAL-Net)
     def forward(self, x):
         # Apply base activation to input and then linear transform with base
         # weights
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for KALNLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         base_output = F.linear(self.base_activation(x), self.base_weight)
 
         # Normalize x to the range [-1, 1] for stable Legendre polynomial computation
@@ -305,21 +245,14 @@ class SplineLinear(nn.Linear):
         init_scale: float = 0.1,
         **kw,
     ) -> None:
-        """__init__.
-
-        Args:
-            in_features (int): Description.
-            out_features (int): Description.
-            init_scale (float): Description.
-        """
         self.init_scale = init_scale
         super().__init__(in_features, out_features, bias=False, **kw)
 
     def reset_parameters(self) -> None:
-        """reset_parameters."""
         nn.init.trunc_normal_(self.weight, mean=0, std=self.init_scale)
 
 
+@kan_layer
 class FastKANLayer(nn.Module):
     """FastKANLayer class."""
 
@@ -334,18 +267,6 @@ class FastKANLayer(nn.Module):
         base_activation=nn.SiLU,
         spline_weight_init_scale: float = 0.1,
     ) -> None:
-        """__init__.
-
-        Args:
-            input_dim (int): Description.
-            output_dim (int): Description.
-            grid_min (float): Description.
-            grid_max (float): Description.
-            num_grids (int): Description.
-            use_base_update (bool): Description.
-            base_activation (Any): Description.
-            spline_weight_init_scale (float): Description.
-        """
         super().__init__()
         self.layernorm = nn.LayerNorm(input_dim)
         self.rbf = RadialBasisFunction(grid_min, grid_max, num_grids)
@@ -359,32 +280,8 @@ class FastKANLayer(nn.Module):
             self.base_activation = base_activation()
             self.base_linear = nn.Linear(input_dim, output_dim)
 
-    def forward(self, x, time_benchmark=False):
-        """forward.
-
-        Args:
-            x (Any): Description.
-            time_benchmark (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for FastKANLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            time_benchmark (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
-        if not time_benchmark:
-            spline_basis = self.rbf(self.layernorm(x))
-        else:
-            spline_basis = self.rbf(x)
+    def forward(self, x):
+        spline_basis = self.rbf(self.layernorm(x))
         ret = self.spline_linear(spline_basis.view(*spline_basis.shape[:-2], -1))
         if self.use_base_update:
             base = self.base_linear(self.base_activation(x))
@@ -394,17 +291,11 @@ class FastKANLayer(nn.Module):
 
 # This is inspired by Kolmogorov-Arnold Networks but using Chebyshev
 # polynomials instead of splines coefficients
+@kan_layer
 class ChebyKANLayer(nn.Module):
     """ChebyKANLayer class."""
 
     def __init__(self, input_dim, output_dim, degree):
-        """__init__.
-
-        Args:
-            input_dim (Any): Description.
-            output_dim (Any): Description.
-            degree (Any): Description.
-        """
         super().__init__()
         self.inputdim = input_dim
         self.outdim = output_dim
@@ -417,25 +308,6 @@ class ChebyKANLayer(nn.Module):
     def forward(self, x):
         # Since Chebyshev polynomial is defined in [-1, 1]
         # We need to normalize x to [-1, 1] using tanh
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for ChebyKANLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = torch.tanh(x)
         # View and repeat input degree + 1 times
         x = x.view((-1, self.inputdim, 1)).expand(
@@ -459,18 +331,11 @@ class ChebyKANLayer(nn.Module):
         return y
 
 
+@kan_layer
 class GRAMLayer(nn.Module):
     """GRAMLayer class."""
 
     def __init__(self, in_channels, out_channels, degree=3, act=nn.SiLU):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            out_channels (Any): Description.
-            degree (Any): Description.
-            act (Any): Description.
-        """
         super().__init__()
 
         self.in_channels = in_channels
@@ -494,11 +359,6 @@ class GRAMLayer(nn.Module):
         self.init_weights()
 
     def init_weights(self):
-        """init_weights.
-
-        Returns:
-            Any: Description.
-        """
         nn.init.normal_(
             self.beta_weights,
             mean=0.0,
@@ -510,26 +370,10 @@ class GRAMLayer(nn.Module):
         nn.init.xavier_uniform_(self.base_weights)
 
     def beta(self, n, m):
-        """beta.
-
-        Args:
-            n (Any): Description.
-            m (Any): Description.
-        Returns:
-            Any: Description.
-        """
         return (((m + n) * (m - n) * n**2) / (m**2 / (4.0 * n**2 - 1.0))) * self.beta_weights[n]
 
     # @lru_cache(maxsize=128) # This is commented out as it can cause errors with tensor inputs
     def gram_poly(self, x, degree):
-        """gram_poly.
-
-        Args:
-            x (Any): Description.
-            degree (Any): Description.
-        Returns:
-            Any: Description.
-        """
         p0 = x.new_ones(x.size())
 
         if degree == 0:
@@ -546,25 +390,6 @@ class GRAMLayer(nn.Module):
         return torch.stack(grams_basis, dim=-1)
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for GRAMLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         basis = F.linear(self.act(x), self.base_weights)
 
         x = torch.tanh(x).contiguous()
@@ -584,17 +409,11 @@ class GRAMLayer(nn.Module):
         return y
 
 
+@kan_layer
 class WavKANLayer(nn.Module):
     """WavKANLayer class."""
 
     def __init__(self, in_features, out_features, wavelet_type="mexican_hat"):
-        """__init__.
-
-        Args:
-            in_features (Any): Description.
-            out_features (Any): Description.
-            wavelet_type (Any): Description.
-        """
         super().__init__()
         self.in_features = in_features
         self.out_features = out_features
@@ -621,13 +440,6 @@ class WavKANLayer(nn.Module):
         self.bn = nn.BatchNorm1d(out_features)
 
     def wavelet_transform(self, x):
-        """wavelet_transform.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-        """
         if x.dim() == 2:
             x_expanded = x.unsqueeze(1)
         else:
@@ -658,13 +470,6 @@ class WavKANLayer(nn.Module):
             pi = math.pi
 
             def meyer_aux(v):
-                """meyer_aux.
-
-                Args:
-                    v (Any): Description.
-                Returns:
-                    Any: Description.
-                """
                 return torch.where(
                     v <= 1 / 2,
                     torch.ones_like(v),
@@ -676,13 +481,6 @@ class WavKANLayer(nn.Module):
                 )
 
             def nu(t):
-                """nu.
-
-                Args:
-                    t (Any): Description.
-                Returns:
-                    Any: Description.
-                """
                 return t**4 * (35 - 84 * t + 70 * t**2 - 20 * t**3)
 
             # Meyer wavelet calculation using the auxiliary function
@@ -714,25 +512,6 @@ class WavKANLayer(nn.Module):
         return wavelet_output
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for WavKANLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         wavelet_output = self.wavelet_transform(x)
         # You may like test the cases like Spl-KAN
         # wav_output = F.linear(wavelet_output, self.weight)
@@ -745,20 +524,11 @@ class WavKANLayer(nn.Module):
         return self.bn(combined_output)
 
 
+@kan_layer
 class JacobiKANLayer(nn.Module):
     """JacobiKANLayer class."""
 
     def __init__(self, input_dim, output_dim, degree, a=1.0, b=1.0, act=nn.SiLU):
-        """__init__.
-
-        Args:
-            input_dim (Any): Description.
-            output_dim (Any): Description.
-            degree (Any): Description.
-            a (Any): Description.
-            b (Any): Description.
-            act (Any): Description.
-        """
         super().__init__()
         self.inputdim = input_dim
         self.outdim = output_dim
@@ -786,25 +556,6 @@ class JacobiKANLayer(nn.Module):
 
     def forward(self, x):
         # shape = (batch_size, inputdim)
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for JacobiKANLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = torch.reshape(x, (-1, self.inputdim))
 
         basis = F.linear(self.act(x), self.base_weights)
@@ -854,18 +605,11 @@ class JacobiKANLayer(nn.Module):
         return y
 
 
+@kan_layer
 class BernsteinKANLayer(nn.Module):
     """BernsteinKANLayer class."""
 
     def __init__(self, input_dim, output_dim, degree, act=nn.SiLU):
-        """__init__.
-
-        Args:
-            input_dim (Any): Description.
-            output_dim (Any): Description.
-            degree (Any): Description.
-            act (Any): Description.
-        """
         super().__init__()
         self.inputdim = input_dim
         self.outdim = output_dim
@@ -892,14 +636,6 @@ class BernsteinKANLayer(nn.Module):
 
     # @lru_cache(maxsize=128) # This is commented out as it can cause errors with tensor inputs
     def bernstein_poly(self, x, degree):
-        """bernstein_poly.
-
-        Args:
-            x (Any): Description.
-            degree (Any): Description.
-        Returns:
-            Any: Description.
-        """
         bernsteins = torch.ones(
             x.shape + (self.degree + 1,),
             dtype=x.dtype,
@@ -912,25 +648,6 @@ class BernsteinKANLayer(nn.Module):
 
     def forward(self, x):
         # shape = (batch_size, inputdim)
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for BernsteinKANLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = torch.reshape(x, (-1, self.inputdim))
 
         basis = F.linear(self.act(x), self.base_weights)
@@ -951,6 +668,7 @@ class BernsteinKANLayer(nn.Module):
         return y
 
 
+@kan_layer
 class ReLUKANLayer(nn.Module):
     """ReLUKANLayer class."""
 
@@ -962,15 +680,6 @@ class ReLUKANLayer(nn.Module):
         output_size: int,
         train_ab: bool = True,
     ):
-        """__init__.
-
-        Args:
-            input_size (int): Description.
-            g (int): Description.
-            k (int): Description.
-            output_size (int): Description.
-            train_ab (bool): Description.
-        """
         super().__init__()
         self.g, self.k, self.r = g, k, 4 * g * g / ((k + 1) * (k + 1))
         self.input_size, self.output_size = input_size, output_size
@@ -990,25 +699,6 @@ class ReLUKANLayer(nn.Module):
         self.equal_size_conv = nn.Conv2d(1, output_size, (g + k, input_size))
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for ReLUKANLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = x[..., None]
         x1 = torch.relu(x - self.phase_low)
         x2 = torch.relu(self.phase_high - x)
@@ -1020,6 +710,7 @@ class ReLUKANLayer(nn.Module):
         return x
 
 
+@kan_layer
 class BottleNeckGRAMLayer(nn.Module):
     """BottleNeckGRAMLayer class."""
 
@@ -1032,16 +723,6 @@ class BottleNeckGRAMLayer(nn.Module):
         dim_reduction: float = 8,
         min_internal: int = 16,
     ):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            out_channels (Any): Description.
-            degree (Any): Description.
-            act (Any): Description.
-            dim_reduction (float): Description.
-            min_internal (int): Description.
-        """
         super().__init__()
 
         self.in_channels = in_channels
@@ -1077,11 +758,6 @@ class BottleNeckGRAMLayer(nn.Module):
         self.init_weights()
 
     def init_weights(self):
-        """init_weights.
-
-        Returns:
-            Any: Description.
-        """
         nn.init.normal_(
             self.beta_weights,
             mean=0.0,
@@ -1095,26 +771,10 @@ class BottleNeckGRAMLayer(nn.Module):
         nn.init.xavier_uniform_(self.outer_proj.weight)
 
     def beta(self, n, m):
-        """beta.
-
-        Args:
-            n (Any): Description.
-            m (Any): Description.
-        Returns:
-            Any: Description.
-        """
         return (((m + n) * (m - n) * n**2) / (m**2 / (4.0 * n**2 - 1.0))) * self.beta_weights[n]
 
     # @lru_cache(maxsize=128) # This is commented out as it can cause errors with tensor inputs
     def gram_poly(self, x, degree):
-        """gram_poly.
-
-        Args:
-            x (Any): Description.
-            degree (Any): Description.
-        Returns:
-            Any: Description.
-        """
         p0 = x.new_ones(x.size())
 
         if degree == 0:
@@ -1131,25 +791,6 @@ class BottleNeckGRAMLayer(nn.Module):
         return torch.stack(grams_basis, dim=-1)
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for BottleNeckGRAMLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         basis = F.linear(self.act(x), self.base_weights)
 
         x = self.inner_proj(x)

@@ -36,6 +36,21 @@ WIRED = "wired"
 FACADE = "facade"
 
 
+def _canonical_optimization(**knobs):
+    """Place each knob at its canonical `optimization` path, as RENAMES records it."""
+    from spectramr.config.schemas.renames import RENAMES
+
+    out: dict = {}
+    for key, value in knobs.items():
+        rec = RENAMES.get(f"optimization.{key}")
+        path = rec.canonical.split(".")[1:] if rec else [key]
+        node = out
+        for part in path[:-1]:
+            node = node.setdefault(part, {})
+        node[path[-1]] = value
+    return out
+
+
 def _optimizer_for(**knobs):
     """Build a real optimizer through the production builder path."""
     from spectramr.config.schemas.optimization import OptimizationConfigSchema
@@ -45,7 +60,7 @@ def _optimizer_for(**knobs):
     )
 
     config = OptimizationConfigSchema(
-        **{"learning_rate": 1e-3, "optimizer_type": "adam", **knobs}
+        **_canonical_optimization(**{"learning_rate": 1e-3, "optimizer_type": "adam", **knobs})
     )
     # _create_optimizer only reads self._config to hand it to OptimizerBuilder;
     # a stub keeps the test off the full TrainingSettings (which needs model+data).
@@ -113,7 +128,7 @@ def test_betas_is_not_overridden_by_beta1_beta2_defaults():
 def _augmentation_transforms(**knobs) -> list[str]:
     """Class names of the transforms the production factory actually composes."""
     from spectramr.config.schemas.augmentation import AugmentationConfigSchema
-    from spectramr.data.transforms.augmentation_factory import TorchIOAugmentationFactory
+    from spectramr.data.chain.augmentation_factory import TorchIOAugmentationFactory
 
     built = TorchIOAugmentationFactory.build(
         AugmentationConfigSchema(enabled=True, **knobs)
@@ -222,6 +237,11 @@ COERCED_BLOCKS = [
     "riemannian_bloch_diffusion",
     "privileged",
     "dtn2s",
+    "tto",
+    "spectra_tta",
+    "operator_id",
+    "meta_learning",
+    "federated_config",
     # Specs that already EXISTED and were merely never mounted -- these seven were
     # in BYPASSED_BLOCKS until 2026-08-02. Mounting them needed a `defer_build`
     # + deferred-import fix, because four of their modules import back into
@@ -238,11 +258,6 @@ COERCED_BLOCKS = [
 
 BYPASSED_BLOCKS = [
     "ssl",
-    "tto",
-    "federated",
-    "meta_learning",
-    "spectra_tta",
-    "operator_id",
 ]
 
 

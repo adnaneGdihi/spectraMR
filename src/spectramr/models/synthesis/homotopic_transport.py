@@ -55,12 +55,6 @@ class TransportPotentialNet(nn.Module):
         in_channels: int = 2,
         hidden_channels: int = 64,
     ) -> None:
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            hidden_channels (int): Description.
-        """
         super().__init__()
 
         self.net = nn.Sequential(
@@ -104,11 +98,6 @@ class IntensityTransformer(nn.Module):
     """
 
     def __init__(self, hidden_channels: int = 64) -> None:
-        """__init__.
-
-        Args:
-            hidden_channels (int): Description.
-        """
         super().__init__()
 
         self.net = nn.Sequential(
@@ -120,20 +109,7 @@ class IntensityTransformer(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Transform intensities.
-
-        forward method for IntensityTransformer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Transform intensities."""
         return self.net(x)
 
 
@@ -156,13 +132,6 @@ class HomotopicTransport(nn.Module):
         hidden_channels: int = 64,
         num_steps: int = 10,
     ) -> None:
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            hidden_channels (int): Description.
-            num_steps (int): Description.
-        """
         super().__init__()
 
         self.num_steps = num_steps

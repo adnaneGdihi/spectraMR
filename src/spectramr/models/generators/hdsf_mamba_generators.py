@@ -79,20 +79,7 @@ class HDSFMambaEncoder(nn.Module):
         """Process 3D volumetric tensor through HDSF.
 
         Args:
-            x: [B, C, D, H, W]
-
-        forward method for HDSFMambaEncoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            x: [B, C, D, H, W]"""
         B, C, D, H, W = x.shape
         # Enforce cubic block requirements for Hilbert3D (D,H,W must be equal power of 2 locally)
         # To handle any input, pad to multiple of block_size
@@ -195,7 +182,6 @@ class HDSFMambaUNet(nn.Module):
         d_state: int = 16,
         block_size: int = 16,
         dilation: int = 4,
-        **kwargs: Any,
     ) -> None:
         super().__init__()
         if features is None:
@@ -261,20 +247,7 @@ class HDSFMambaUNet(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Forward 3D pass.
-        Note: If input is 4D (no D), we add an artificial slice dim.
-
-        forward method for HDSFMambaUNet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        Note: If input is 4D (no D), we add an artificial slice dim."""
         is_4d = x.ndim == 4
         if is_4d:
             x = x.unsqueeze(2)  # [B, C, 1, H, W]
@@ -346,11 +319,10 @@ class HDSFHLDMamba(NestedGradCheckpointingMixin, nn.Module):
         d_model: int = 128,
         num_layers: int = 6,
         d_state: int = 16,
-        time_embed_dim: int = 256,
+        time_embedding_dim: int = 256,
         block_size: int = 16,
         dilation: int = 4,
         num_timesteps: int = DEFAULT_DIFFUSION_TIMESTEPS,
-        **kwargs: Any,
     ) -> None:
         super().__init__()
         # The builder injects training.diffusion.timesteps, the range t is drawn from (#2442).
@@ -363,9 +335,9 @@ class HDSFHLDMamba(NestedGradCheckpointingMixin, nn.Module):
 
         # Timestep embedding
         self.time_mlp = nn.Sequential(
-            nn.Linear(1, time_embed_dim),
+            nn.Linear(1, time_embedding_dim),
             nn.GELU(),
-            nn.Linear(time_embed_dim, d_model),
+            nn.Linear(time_embedding_dim, d_model),
         )
 
         self.encoder = HDSFMambaEncoder(d_model, num_layers, d_state, block_size, dilation)
@@ -382,19 +354,6 @@ class HDSFHLDMamba(NestedGradCheckpointingMixin, nn.Module):
         timesteps: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> torch.Tensor:
-        """forward method for HDSFHLDMamba.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            timesteps (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         is_4d = x.ndim == 4
         if is_4d:
             x = x.unsqueeze(2)

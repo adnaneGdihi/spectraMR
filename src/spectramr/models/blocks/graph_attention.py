@@ -105,22 +105,7 @@ class GraphAttentionBlock(nn.Module):
             time_vec: Readout time [B, 1, N] for B0-aware attention
 
         Returns:
-            Updated features [B, C', N] or [B, N, C']
-
-        forward method for GraphAttentionBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            trajectory (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            time_vec (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Updated features [B, C', N] or [B, N, C']"""
         # Handle input format
         if x.dim() == 3 and x.shape[1] != x.shape[2]:
             if x.shape[1] < x.shape[2]:  # [B, C, N] -> [B, N, C]
@@ -254,13 +239,6 @@ class LocalGraphAttentionBlock(GraphAttentionBlock):
         k_neighbors: int = 16,
         **kwargs,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            k_neighbors (int): Description.
-        """
         super().__init__(in_channels, out_channels, use_locality_mask=False, **kwargs)
         self.k_neighbors = k_neighbors
 

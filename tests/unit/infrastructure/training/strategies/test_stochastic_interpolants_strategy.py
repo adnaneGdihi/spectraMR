@@ -22,9 +22,20 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.stochastic_interpolants_strategy import (
     StochasticInterpolantsStrategy,
 )
+
+
+def _step(raw: dict, epoch: int = 0) -> dict:
+    """The production calling convention: prepared tensors plus the loop's TrainingBatch."""
+    from spectramr.data.batch_types import BatchAdapter
+
+    x_in = raw["input"] if "input" in raw else torch.zeros_like(raw["target"])
+    batch = BatchAdapter.from_dict({**raw, "input": x_in})
+    return {"input_batch": x_in, "target_batch": raw["target"], "epoch": epoch, "batch": batch}
+
 
 
 class _TimeGenRaisesReal:
@@ -73,6 +84,7 @@ class _NoTimeGen:
 
 def _make_strategy(gen):
     strat = StochasticInterpolantsStrategy.__new__(StochasticInterpolantsStrategy)
+    strat.loop_state = LoopState()
     strat.env = SimpleNamespace(generator=gen)
     strat.device = torch.device("cpu")
     return strat
@@ -90,21 +102,28 @@ class TestTimeDispatchDoesNotSwallowForwardError:
         # The old try/except would have retried gen(I_t) and hidden this.
         strat = _make_strategy(_TimeGenRaisesReal())
         with pytest.raises(TypeError, match="internal forward bug"):
-            strat._compute_losses_impl(input_batch=_batch())
+            strat._compute_losses_impl(**_step(_batch()))
 
     def test_time_conditioned_gen_called_with_time(self):
         gen = _TimeGen()
         strat = _make_strategy(gen)
-        out = strat._compute_losses_impl(input_batch=_batch())
+        out = strat._compute_losses_impl(**_step(_batch()))
         assert gen.last_nargs == 2
         assert "loss_total" in out
 
     def test_non_time_gen_called_without_time(self):
         gen = _NoTimeGen()
         strat = _make_strategy(gen)
-        out = strat._compute_losses_impl(input_batch=_batch())
+        out = strat._compute_losses_impl(**_step(_batch()))
         assert gen.last_nargs == 1
         assert "loss_total" in out
+
+
+class TestMissingGeneratorRaises:
+    def test_none_generator_raises_instead_of_a_zero_loss(self):
+        strat = _make_strategy(None)
+        with pytest.raises(RuntimeError, match="generator is None"):
+            strat._compute_losses_impl(**_step(_batch()))
 
 
 class TestSourceUsesIntrospectionNotTryExcept:
@@ -131,8 +150,9 @@ class TestModelInputContract:
     @staticmethod
     def _bare(recorder: dict) -> StochasticInterpolantsStrategy:
         s = object.__new__(StochasticInterpolantsStrategy)
+        s.loop_state = LoopState()
         s.device = torch.device("cpu")
-        s._resolve_legacy_batch = lambda input_batch, kwargs: input_batch  # type: ignore[method-assign]
+        s._resolve_legacy_batch = lambda input_batch, kwargs: kwargs.get("batch")  # type: ignore[method-assign]
 
         def _gen(x: torch.Tensor) -> torch.Tensor:  # 1-arg -> gen(I_t) branch
             recorder["model_saw"] = x
@@ -147,7 +167,7 @@ class TestModelInputContract:
         x1 = torch.randn(2, 1, 8, 8)
         x0 = torch.randn(2, 1, 8, 8)
 
-        s._compute_losses_impl(input_batch={"target": x1, "source": x0}, epoch=0)
+        s._compute_losses_impl(**_step({"target": x1, "source": x0}))
 
         assert declared() is not None, (
             "SI builds its model input inside the step and names it"
@@ -170,7 +190,7 @@ class TestModelInputContract:
         x1 = torch.randn(2, 1, 8, 8)
         x0 = torch.randn(2, 1, 8, 8)
 
-        s._compute_losses_impl(input_batch={"target": x1, "source": x0}, epoch=0)
+        s._compute_losses_impl(**_step({"target": x1, "source": x0}))
         tensors, _extra, _keys = declared()
         i_t = tensors["model_input"]
 
@@ -202,7 +222,13 @@ def test_it_declares_its_own_loss_ownership() -> None:
 
 def _image_cfg(weight: float) -> SimpleNamespace:
     entry = SimpleNamespace(name="l1", weight=weight, enabled=True, role="target")
-    return SimpleNamespace(losses=SimpleNamespace(image_losses=[entry]))
+    return SimpleNamespace(
+        losses=SimpleNamespace(
+            image_losses=[entry],
+            # past warm-up: l1 is warm-up gated by default and the fold obeys the gate
+            reconstruction=SimpleNamespace(warmup_iterations=0, warmup_losses=None),
+        )
+    )
 
 
 class _RecordingLoss:
@@ -224,14 +250,14 @@ def test_declared_image_loss_is_folded_onto_the_endpoint_estimate():
     off = _make_strategy(_NoTimeGen())
     off.config = _image_cfg(weight)
     off.env.losses = {}
-    loss_off = off._compute_losses_impl(input_batch=batch)["loss_total"]
+    loss_off = off._compute_losses_impl(**_step(batch))["loss_total"]
 
     torch.manual_seed(5)
     on = _make_strategy(_NoTimeGen())
     on.config = _image_cfg(weight)
     l1 = _RecordingLoss()
     on.env.losses = {"l1": l1}
-    out = on._compute_losses_impl(input_batch=batch)
+    out = on._compute_losses_impl(**_step(batch))
 
     assert "loss_l1" in out
     ((pred, target),) = l1.calls
@@ -248,6 +274,7 @@ class TestMeasurementConditionedSource:
 
         cls = TrainingStrategyFactory()._load_strategy_class("stochastic_interpolants")
         strat = cls.__new__(cls)
+        strat.loop_state = LoopState()
         strat.env = SimpleNamespace(generator=gen)
         strat.device = torch.device("cpu")
         return strat
@@ -266,20 +293,21 @@ class TestMeasurementConditionedSource:
         strat = self._factory_strategy(_NoTimeGen())
         b = _batch()
         b["input"] = torch.randn(2, 1, 8, 8)
-        strat._compute_losses_impl(input_batch=b)
+        strat._compute_losses_impl(**_step(b))
         tensors, _extra, _keys = declared()
         assert torch.equal(tensors["source_x0"], b["source"])
 
     def test_missing_measurement_raises(self):
         strat = self._factory_strategy(_NoTimeGen())
         with pytest.raises(ValueError, match="neither 'source' nor 'input'"):
-            strat._compute_losses_impl(input_batch={"target": torch.randn(2, 1, 8, 8)})
+            x1 = torch.randn(2, 1, 8, 8)
+            strat._compute_losses_impl(input_batch=None, target_batch=x1, epoch=0, batch={"target": x1})
 
     def test_endpoint_shape_mismatch_raises(self):
         strat = self._factory_strategy(_NoTimeGen())
         batch = {"target": torch.randn(2, 1, 8, 8), "input": torch.randn(2, 4, 8, 8)}
         with pytest.raises(ValueError, match="endpoints disagree"):
-            strat._compute_losses_impl(input_batch=batch)
+            strat._compute_losses_impl(**_step(batch))
 
 
 class TestValidationIntegratesTheVelocityField:
@@ -288,6 +316,7 @@ class TestValidationIntegratesTheVelocityField:
     @staticmethod
     def _strategy(gen, steps=None, chunk_size=8):
         strat = StochasticInterpolantsStrategy.__new__(StochasticInterpolantsStrategy)
+        strat.loop_state = LoopState()
         strat.env = SimpleNamespace(generator=gen)
         diff = SimpleNamespace(model_fields_set=set(), sampling_steps=100)
         strat.config = SimpleNamespace(
@@ -336,11 +365,11 @@ def test_arm_routes_undersampling_through_cartesian_masking():
     from pathlib import Path
 
     from spectramr.config.settings import TrainingSettings
-    from spectramr.data.builders.torchio_transform_builder import TorchIOTransformConfig
+    from spectramr.data.chain.chain_config_reader import chain_config_from_settings
 
     repo = Path(__file__).resolve().parents[5]
     arm = repo / "experiments/inprogress/promoted/exp_promoted_stochastic_interpolants.yaml"
-    cfg = TorchIOTransformConfig.from_settings(TrainingSettings.from_yaml(arm))
+    cfg = chain_config_from_settings(TrainingSettings.from_yaml(arm))
     assert cfg.trajectory_type == "cartesian"
 
 
@@ -363,14 +392,17 @@ class TestValidationScoresOnlyTheMeasuredRung:
     """The ODE starts from the loader's measurement, so only its rung may be labelled."""
 
     @staticmethod
-    def _strategy(levels, grid=None):
+    def _strategy(levels, accel=None):
         strat = StochasticInterpolantsStrategy.__new__(StochasticInterpolantsStrategy)
+        strat.loop_state = LoopState()
         strat.config = SimpleNamespace(
-            undersampling=SimpleNamespace(base_acceleration=4),
+            undersampling=SimpleNamespace(base_acceleration=4, max_acceleration=32),
             validation=SimpleNamespace(
                 cascade=SimpleNamespace(levels=levels),
                 gates=SimpleNamespace(
-                    held_out_severity_eval=grid is not None, held_out_severity_grid=grid
+                    held_out_severity_eval=accel is not None,
+                    held_out_severity_grid=None,
+                    held_out_accelerations=accel,
                 ),
             ),
             model=SimpleNamespace(model_kwargs={}),
@@ -385,9 +417,13 @@ class TestValidationScoresOnlyTheMeasuredRung:
         with pytest.raises(ValueError, match="can score only that rung"):
             self._strategy([8])._assert_single_measured_rung()
 
-    def test_held_out_grid_raises(self):
-        with pytest.raises(ValueError, match="held-out"):
-            self._strategy([4], grid=[12.0])._assert_single_measured_rung()
+    def test_held_out_accelerations_are_refused_by_the_blocker_not_the_rung_check(self):
+        from spectramr.infrastructure.training.utils.held_out_severity import held_out_blocker
+
+        strat = self._strategy([4], accel=[12.0])
+        strat._assert_single_measured_rung()
+        found = held_out_blocker(StochasticInterpolantsStrategy, strat.config)
+        assert found is not None and "can score only that rung" in found
 
     def test_measured_rung_passes(self):
         self._strategy([4])._assert_single_measured_rung()
@@ -402,5 +438,60 @@ def test_arm_declares_its_measured_rung_as_the_whole_ladder():
     arm = repo / "experiments/inprogress/promoted/exp_promoted_stochastic_interpolants.yaml"
     settings = TrainingSettings.from_yaml(arm)
     strat = StochasticInterpolantsStrategy.__new__(StochasticInterpolantsStrategy)
+    strat.loop_state = LoopState()
     strat.config = settings
     strat._assert_single_measured_rung()
+
+
+def test_validation_prediction_override_accepts_every_parent_keyword() -> None:
+    # The parent calls this with keyword-only arguments; a narrower override raises TypeError per batch.
+    from spectramr.infrastructure.training.strategies.diffusion import DiffusionTrainingStrategy
+
+    def keywords(fn) -> set[str]:
+        return {
+            p.name
+            for p in inspect.signature(fn).parameters.values()
+            if p.kind is inspect.Parameter.KEYWORD_ONLY
+        }
+
+    parent = keywords(DiffusionTrainingStrategy._generate_validation_prediction)
+    assert parent <= keywords(StochasticInterpolantsStrategy._generate_validation_prediction)
+
+
+def test_x1_is_the_prepared_target_not_the_loaders_raw_target(declared) -> None:
+    """Item 27: a ``pre_loss_target`` chain converts the target; the raw ``batch['target']`` is not x1."""
+    from spectramr.data.batch_types import BatchAdapter
+
+    strat = TestMeasurementConditionedSource._factory_strategy(_NoTimeGen())
+    x_in, prepared = torch.randn(2, 1, 8, 8), torch.randn(2, 1, 8, 8)
+    raw_kspace_like = torch.randn(2, 2, 8, 8)
+    batch = BatchAdapter.from_dict({"input": x_in, "target": raw_kspace_like})
+    strat._compute_losses_impl(input_batch=x_in, target_batch=prepared, epoch=0, batch=batch)
+    tensors, _extra, _keys = declared()
+    assert torch.equal(tensors["target"], prepared)
+    assert tensors["source_x0"].shape == prepared.shape
+
+
+def test_endpoint_estimate_of_the_exact_velocity_is_x1():
+    """No irreducible floor: an oracle velocity must score zero image loss (was ~0.5*sqrt((1-t)/t)*z)."""
+    batch = _batch()
+    x1, x0 = batch["target"], batch["source"]
+    torch.manual_seed(7)
+    b = x1.shape[0]
+    t = torch.rand(b).view(b, 1, 1, 1)
+    z = torch.randn_like(x1)
+    oracle = (x1 - x0) + StochasticInterpolantsStrategy._sigma_dot(t) * z
+
+    class _Oracle(_NoTimeGen):
+        def forward(self, x):
+            return oracle
+
+    torch.manual_seed(7)
+    strat = _make_strategy(_Oracle())
+    strat.config = _image_cfg(1.0)
+    l1 = _RecordingLoss()
+    strat.env.losses = {"l1": l1}
+    out = strat._compute_losses_impl(**_step(batch))
+    ((x1_hat, target),) = l1.calls
+    assert torch.allclose(x1_hat, target, atol=1e-3)
+    assert float(out["loss_l1"]) < 1e-3

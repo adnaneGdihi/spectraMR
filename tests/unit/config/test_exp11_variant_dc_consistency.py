@@ -43,7 +43,11 @@ from pathlib import Path
 import pytest
 
 from spectramr.config.settings import TrainingSettings
-from spectramr.infrastructure.physics.data_consistency import VALID_DC_METHODS
+from spectramr.infrastructure.physics.data_consistency import (
+    OFF_GRID_DC_METHODS,
+    VALID_DC_METHODS,
+)
+from spectramr.infrastructure.physics.dc_settings import is_disabled_dc_method
 from tests.utils.corpus import tracked_yamls
 from tests.utils.repo_scripts import skip_if_public_export
 
@@ -60,8 +64,8 @@ from tests.utils.repo_scripts import skip_if_public_export
 # converse, so an ADDITION to the generator was invisible to it by construction.
 # A one-directional check on a two-directional invariant fails only in the
 # direction that did not happen.
-_VALID_DC_METHODS = VALID_DC_METHODS
-_DISABLE_SENTINELS = (None, "", "none", "off", "disabled")
+# dc_plan builds the generator's method set as VALID | OFF_GRID (nufft_sample is off-grid).
+_VALID_DC_METHODS = VALID_DC_METHODS | OFF_GRID_DC_METHODS
 
 _COHORT_DIR = (
     Path(__file__).resolve().parents[3]
@@ -119,7 +123,7 @@ def test_variant_dc_config_is_consistent(yaml_path: Path) -> None:
     # Invariant 2 — no disable-sentinel dc_method while physics DC is enabled
     # (the strict-audit WARNING that exits 2).
     if model_dc_method != "__unset__":
-        assert model_dc_method not in _DISABLE_SENTINELS, (
+        assert not is_disabled_dc_method(model_dc_method), (
             f"{yaml_path.name}: model_kwargs.dc_method={model_dc_method!r} is a "
             f"disable sentinel while physics.data_consistency.enabled=true — "
             f"trips check_dc_method_physics_consistency (strict audit exits 2)."
@@ -142,12 +146,16 @@ def test_the_generator_validates_against_the_same_set_this_test_does() -> None:
     this file trivially satisfiable, so assert them directly rather than
     re-deriving the list.
     """
-    from spectramr.models.generators import kspace_cold_diffusion_generator as gen
+    from spectramr.infrastructure.physics import dc_plan
+    from spectramr.models.generators.kspace_cold_diffusion import dc_layer_factory as gen
 
-    assert gen.VALID_DC_METHODS is VALID_DC_METHODS, (
-        "the generator no longer validates against "
-        "physics.data_consistency.VALID_DC_METHODS — this test is now checking a "
-        "different vocabulary than the code it guards"
+    # The generator validates through dc_plan (which owns the SSOT import), not a module attribute.
+    assert gen.DCPlan is dc_plan.DCPlan, (
+        "the generator no longer builds its DC layer through physics.dc_plan -- this test "
+        "is now checking a different vocabulary than the code it guards"
+    )
+    assert dc_plan.VALID_DC_METHODS is VALID_DC_METHODS, (
+        "physics.dc_plan no longer validates against physics.data_consistency.VALID_DC_METHODS"
     )
     assert isinstance(VALID_DC_METHODS, frozenset) and VALID_DC_METHODS, (
         "VALID_DC_METHODS is empty or not a set; every DC assertion in this file "

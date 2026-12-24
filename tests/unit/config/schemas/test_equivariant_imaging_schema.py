@@ -160,3 +160,9 @@ class TestBandKnobs:
 
         with pytest.raises(ValidationError):
             TrainingConfigEquivariantImaging(**{field: "bogus"})
+
+
+def test_robust_correction_under_gaussian_noise_is_refused():
+    """Gaussian GSURE without the divergence term is the plain anchor over 2 sigma^2: not a correction."""
+    with pytest.raises(ValidationError, match="divergence"):
+        TrainingConfigEquivariantImaging(robust_correction=True, noise_std_estimate=0.01)

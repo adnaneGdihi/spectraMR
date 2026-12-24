@@ -70,8 +70,7 @@ class SparseVAEGenerator(nn.Module, IGenerator):
         sparsity_lambda: float = 0.001,
         sparsity_target: float = 0.05,
         use_batch_norm: bool = True,
-        dropout_rate: float = 0.0,
-        **kwargs,
+        dropout: float = 0.0,
     ):
         """Initialize Sparse VAE Generator.
 
@@ -84,7 +83,7 @@ class SparseVAEGenerator(nn.Module, IGenerator):
             sparsity_lambda: Weight for sparsity regularization
             sparsity_target: Target sparsity level (fraction of zeros)
             use_batch_norm: Whether to use batch normalization
-            dropout_rate: Dropout rate for regularization
+            dropout: Dropout rate for regularization
 
         """
         super().__init__()
@@ -127,21 +126,7 @@ class SparseVAEGenerator(nn.Module, IGenerator):
             apply_sparsity: Whether to apply sparsity mask
 
         Returns:
-            Reconstructed tensor [B, C, H, W]
-
-        forward method for SparseVAEGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            apply_sparsity (bool): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Reconstructed tensor [B, C, H, W]"""
         reconstruction, _, _, _ = self.vae.forward(x, apply_sparsity=apply_sparsity)
         if reconstruction.shape[2:] != x.shape[2:]:
             reconstruction = F.interpolate(
@@ -346,7 +331,6 @@ def create_sparse_vae_generator(
     sparsity_target: float = 0.05,
     use_batch_norm: bool = True,
     dropout_rate: float = 0.0,
-    **kwargs,
 ) -> SparseVAEGenerator:
     """Factory function for creating Sparse VAE Generators.
 
@@ -374,6 +358,5 @@ def create_sparse_vae_generator(
         sparsity_lambda=sparsity_lambda,
         sparsity_target=sparsity_target,
         use_batch_norm=use_batch_norm,
-        dropout_rate=dropout_rate,
-        **kwargs,
+        dropout=dropout_rate,
     )

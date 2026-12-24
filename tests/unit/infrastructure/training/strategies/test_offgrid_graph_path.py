@@ -5,11 +5,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
-import torchio as tio
 
-pytest.importorskip("torchkbnufft")
-
-from spectramr.data.transforms.non_cartesian import NonCartesianSimulationTransform
+import spectramr.data.plane as tio
+from spectramr.data.plane.project.non_cartesian import NonCartesianSimulationTransform
 from spectramr.infrastructure.training.strategies import offgrid_graph_path as ogp
 from spectramr.infrastructure.training.strategies.offgrid_graph_path import (
     OffGridGraphPath,
@@ -20,6 +18,13 @@ from spectramr.infrastructure.training.strategies.physics_driven_strategy import
 )
 from spectramr.models.generators import graph_unet_generator  # noqa: F401  (registers)
 from spectramr.models.registry import get_model_class
+from tests.utils.tkbn_oracle import (
+    needs_tkbn,
+    tkbn_backend,  # noqa: F401
+)
+
+pytestmark = pytest.mark.usefixtures("tkbn_backend")
+
 
 SIZE = 32
 
@@ -45,9 +50,10 @@ def _batch_context() -> dict:
     }
 
 
-def _dc_config(enabled: bool = True, method: str = "gradient", weight: float = 1.0):
+def _dc_config(enabled=True, method="gradient", weight=1.0, backend="torchkbnufft"):
     dc = SimpleNamespace(enabled=enabled, method=method, weight=weight)
-    return SimpleNamespace(physics=SimpleNamespace(data_consistency=dc))
+    data = SimpleNamespace(nufft_backend=backend)
+    return SimpleNamespace(physics=SimpleNamespace(data_consistency=dc), data=data)
 
 
 def _tiny_graph_unet(**kwargs):
@@ -58,7 +64,7 @@ def _tiny_graph_unet(**kwargs):
         hidden_dim=8,
         depth=1,
         k_neighbors=4,
-        im_size=(SIZE, SIZE),
+        image_size=(SIZE, SIZE),
         node_source="trajectory",
         time_embedding_dim=0,
         **kwargs,
@@ -83,6 +89,7 @@ def test_unknown_dc_method_raises():
     assert OffGridGraphPath(_dc_config(enabled=False, method="anything")).dc_method is None
 
 
+@needs_tkbn
 def test_nodes_carry_the_trajectory_and_the_adjoint_is_on_the_object_scale():
     context = _batch_context()
     seen = {}
@@ -105,6 +112,7 @@ def test_nodes_carry_the_trajectory_and_the_adjoint_is_on_the_object_scale():
 
 
 @pytest.mark.parametrize(("method", "weight"), [("gradient", 1.0), ("replace", 0.5)])
+@needs_tkbn
 def test_each_dc_mode_keeps_the_object_scale(method, weight):
     context = _batch_context()
     path = OffGridGraphPath(_dc_config(method=method, weight=weight))
@@ -119,6 +127,7 @@ def test_hard_replace_raises_because_every_sample_is_acquired():
         OffGridGraphPath(_dc_config(method="replace", weight=1.0))
 
 
+@needs_tkbn
 def test_off_resonance_changes_the_measurement_the_nodes_see():
     context = _batch_context()
     captured = []
@@ -129,6 +138,7 @@ def test_off_resonance_changes_the_measurement_the_nodes_see():
     assert not torch.allclose(captured[0][..., :2], captured[1][..., :2])
 
 
+@needs_tkbn
 def test_reachability_registry_to_physics_driven_strategy():
     """registry -> graph_unet(node_source=trajectory) -> PhysicsDriven runs the off-grid path."""
     generator = _tiny_graph_unet()
@@ -147,8 +157,12 @@ def test_reachability_registry_to_physics_driven_strategy():
     env.config.metrics.train_metric_interval = 0
     env.config.training.max_iterations = 0
     env.config.model.model_type = "graph_unet"
+    env.config.data.nufft_backend = "native"
     strategy = PhysicsDrivenTrainingStrategy(env=env, logging_service=MagicMock())
     assert isinstance(strategy._offgrid_path, OffGridGraphPath)
+    assert strategy._offgrid_path.provenance()["nufft_backend"] == "native"
+    # The declared DC is live on this path, so the inert-DC refusal must not stop the arm.
+    assert strategy._offgrid_path.dc_method == "gradient"
 
     context = _batch_context()
     with (
@@ -169,8 +183,84 @@ def test_reachability_registry_to_physics_driven_strategy():
 
 
 def test_gat_cap_pools_along_the_readout():
-    generator = _tiny_graph_unet(backbone_type="gat_unet", heads=2, gat_max_nodes=100)
+    generator = _tiny_graph_unet(backbone_type="gat_unet", num_heads=2, gat_max_nodes=100)
     nodes = torch.randn(1, 768, 5)
     out = generator(nodes)
     assert out.shape == (1, 768, 2)
     assert next(iter(generator._node_adjacency))[0] <= 100
+
+
+def _identity_image(backend: str) -> torch.Tensor:
+    path = OffGridGraphPath(_dc_config(enabled=False, backend=backend))
+    return path(lambda nodes: nodes[..., :2], _batch_context())
+
+
+@needs_tkbn
+def test_the_native_backend_gives_the_torchkbnufft_image():
+    # The gain normalisation divides out each back end own scale, so the images agree.
+    ref, got = _identity_image("torchkbnufft"), _identity_image("native")
+    assert float((got - ref).norm() / ref.norm()) < 5e-3
+
+
+@needs_tkbn
+def test_the_adjoint_takes_the_configured_backend(monkeypatch):
+    seen = []
+    real = ogp.nufft_dispatch.adjoint
+    path = OffGridGraphPath(_dc_config(enabled=False, backend="native"))
+    context = _batch_context()  # the simulation transform runs its own adjoint
+    monkeypatch.setattr(
+        ogp.nufft_dispatch, "adjoint", lambda be, *a: seen.append(be) or real(be, *a)
+    )
+    path(lambda nodes: nodes[..., :2], context)
+    assert seen and set(seen) == {"native"}
+
+
+def test_an_unknown_backend_raises_at_construction():
+    with pytest.raises(ValueError, match="nufft_backend must be one of"):
+        OffGridGraphPath(_dc_config(backend="finufft"))
+
+
+def test_provenance_names_the_backend():
+    assert OffGridGraphPath(_dc_config(backend="native")).provenance()["nufft_backend"] == "native"
+
+
+def _resimulated(backend: str) -> tuple[torch.Tensor, dict]:
+    ctx = _batch_context()
+    path = OffGridGraphPath(_dc_config(enabled=False, backend=backend))
+    traj, y = ctx["trajectory"][0].float(), ctx["measured_kspace"][:, 0].to(torch.complex64)
+    b0 = torch.linspace(-80.0, 80.0, SIZE * SIZE).view(1, 1, SIZE, SIZE)
+    return path._with_off_resonance(y, ctx["hr"], b0, traj, (SIZE, SIZE)), ctx
+
+
+@needs_tkbn
+def test_the_transition_resimulation_matches_the_old_pair_of_operators():
+    # Before routing: NUFFTForwardModel for the clean term, batch-expanded trajectories.
+    from spectramr.infrastructure.physics.nufft.time_segmented_nufft import TimeSegmentedNUFFT
+    from spectramr.infrastructure.physics.nufft_ops import NUFFTForwardModel
+    from spectramr.infrastructure.physics.trajectories import spiral_readout_times
+
+    got, ctx = _resimulated("torchkbnufft")
+    traj = ctx["trajectory"][0].float()
+    bt = traj.unsqueeze(0).expand(1, -1, -1)
+    image, y = ctx["hr"].to(torch.complex64), ctx["measured_kspace"][:, 0].to(torch.complex64)
+    omega = 2.0 * torch.pi * torch.linspace(-80.0, 80.0, SIZE * SIZE).view(1, 1, SIZE, SIZE)
+    t = spiral_readout_times((SIZE, SIZE), traj.shape[-1])
+    clean = NUFFTForwardModel(im_size=(SIZE, SIZE)).forward_project(image, bt)
+    bad = TimeSegmentedNUFFT(image_shape=(SIZE, SIZE))(image, omega, bt, readout_times=t)
+    alpha = y.abs().pow(2).sum((1, 2), keepdim=True).sqrt() / clean.abs().pow(2).sum(
+        (1, 2), keepdim=True
+    ).sqrt()
+    ref = y + alpha * (bad - clean)
+    assert float((got - ref).abs().max() / ref.abs().max()) < 1e-5
+
+
+def test_the_dc_layer_takes_the_run_backend():
+    path = OffGridGraphPath(_dc_config(backend="native"))
+    assert path._dc_layer((SIZE, SIZE), torch.device("cpu")).operator.nufft_backend == "native"
+
+
+@needs_tkbn
+def test_native_resimulation_agrees_with_the_transition_backend():
+    ref, _ = _resimulated("torchkbnufft")
+    got, _ = _resimulated("native")
+    assert float((got - ref).abs().max() / ref.abs().max()) < 5e-3

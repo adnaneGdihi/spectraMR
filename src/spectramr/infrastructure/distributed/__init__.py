@@ -27,7 +27,7 @@ from .distributed_training import (
 )
 from .fsdp_wrap import maybe_wrap_with_fsdp
 from .launcher import dispatch_for_campaign, launch_distributed
-from .peft_inject import LoRAAdapter, inject_peft
+from .peft_inject import inject_peft
 
 __all__ = [
     "DistributedAuditResult",
@@ -35,7 +35,6 @@ __all__ = [
     "DistributedMetricsCollector",
     "DistributedMetricsSnapshot",
     "DistributedTrainingContext",
-    "LoRAAdapter",
     "RankUtility",
     "dispatch_for_campaign",
     "inject_peft",

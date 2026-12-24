@@ -15,29 +15,31 @@ hooks for the dual-head loss.
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 
+from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.data.batch_types import read_batch_field
-from spectramr.data.transforms.acquisition_params_injector import (
-    infer_acquisition_params,
+from spectramr.infrastructure.builders.leaf.adapter_builders import (
+    apply_pre_loss_target,
+    apply_pre_model,
 )
-from spectramr.infrastructure.builders.leaf.adapter_builders import apply_pre_model
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
 from spectramr.infrastructure.physics.hermitian import (
     enforce_hermitian,
     hermitian_gaussian_noise,
 )
-from spectramr.infrastructure.physics.line_axis import line_axis_for
 from spectramr.infrastructure.physics.sampling import (
-    ACCELERATOR_TO_MASK_TYPE,
     MaskGenerator,
-    MaskType,
 )
-from spectramr.infrastructure.physics.sampling_registry import SamplingPatternRegistry
 from spectramr.infrastructure.training.builders.environment import TrainingEnvironment
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.rng_streams import validation_seed
+from spectramr.infrastructure.training.strategies.score_field_undersampling import (
+    undersampling_record,
+)
+from spectramr.models.capabilities import StrategyCapabilities
 from spectramr.models.diffusion.samplers import SamplerRegistry
 from spectramr.models.diffusion.samplers.annealed_langevin_dc import (
     complex_to_interleaved,
@@ -55,11 +57,30 @@ def _as_interleaved(x: torch.Tensor) -> torch.Tensor:
 class ScoreFieldTomographyStrategy(BaseTrainingStrategy):
     """Joint (x, c) denoising score matching with k-space Hermitian noise."""
 
+    validation_skips_input_preparation = (
+        "validation measures the target itself; the loaded input is not read after the chain"
+    )
+
+    capabilities = StrategyCapabilities(
+        paradigm="score_field_tomography",
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
+    )
+
+    inference_requires: ClassVar[str | None] = (
+        "It reconstructs with its own annealed sampler from the measurement and mask; "
+        "no inference strategy runs it."
+    )
+
     # Validation undersamples the target with the arm's ``undersampling:`` block
     # (``_validation_mask``); training is unconditional DSM on the target.
     applies_undersampling = True
     #: The one reconstruction sampler this strategy validates with.
     validation_sampler: str = "annealed_langevin_dc"
+
+    #: The objective is the sigma^2-weighted joint (x, c) score-matching loss, which no
+    #: registered loss computes; no declared loss is inline and none is folded.
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset()
+    folds_image_losses: ClassVar[bool | None] = False
 
     def __init__(self, env: TrainingEnvironment, **kwargs: Any) -> None:
         super().__init__(env=env, **kwargs)
@@ -143,63 +164,29 @@ class ScoreFieldTomographyStrategy(BaseTrainingStrategy):
         }
 
     def _resolve_condition(self, batch: Any, x: torch.Tensor) -> torch.Tensor:
-        """The acquisition vector ``c`` for ``x``: the batch's, else inferred.
+        """The acquisition vector ``c`` published on the batch.
 
-        Read from the batch when ``data.expose.acquisition_params`` publishes it,
-        else built from the static PHYSICS_REGISTRY by
-        :func:`infer_acquisition_params` and truncated / zero-padded to
-        ``cond_dim``. Training and validation share this so ``c*`` at sampling
-        time is the vector the score was trained on.
+        Training and validation share this, so ``c*`` at sampling time is the vector
+        the score was trained on. There is no inferred or registry fallback: a batch
+        without ``acquisition_params`` of width ``cond_dim`` raises.
         """
-        device = x.device
         published = read_batch_field(batch, "acquisition_params") if batch is not None else None
-        if isinstance(published, torch.Tensor):
-            return published.to(device).float()
-        c = infer_acquisition_params({"image": x}).to(device)
-        if c.shape[-1] > self.cond_dim:
-            return c[..., : self.cond_dim]
-        if c.shape[-1] < self.cond_dim:
-            pad = torch.zeros(x.shape[0], self.cond_dim - c.shape[-1], device=device)
-            c = torch.cat([c, pad], dim=-1)
-        return c
+        if not isinstance(published, torch.Tensor):
+            raise ValueError(
+                "ScoreFieldTomographyStrategy needs batch['acquisition_params'] "
+                "(TR, TE, TI, alpha, B0). Set data.expose.acquisition_params: true and "
+                "declare data.acquisition_metadata with a source that carries them."
+            )
+        if published.shape[-1] != self.cond_dim:
+            raise ValueError(
+                f"batch['acquisition_params'] has width {published.shape[-1]}, "
+                f"but the strategy's cond_dim is {self.cond_dim}."
+            )
+        return published.to(x.device).float()
 
     def _undersampling_record(self) -> dict[str, Any]:
         """The declared undersampling the validation mask is drawn from (raises on unsupported)."""
-        us = getattr(self.config, "undersampling", None)
-        if us is None:
-            raise ValueError(
-                "ScoreFieldTomographyStrategy validation reconstructs from undersampled "
-                "k-space and needs an `undersampling:` block (base_acceleration, "
-                "center_fraction)."
-            )
-        direction = getattr(us, "mask_direction", None)
-        acq = getattr(getattr(self.config, "data", None), "acquisition", None)
-        # Undeclared direction samples rows ('y', dim -2), MaskGenerator's native axis.
-        line_axis = (
-            line_axis_for(direction, getattr(acq, "phase_encode_axis", None))
-            if direction is not None
-            else "y"
-        )
-        raw = str(us.acceleration_type).strip().lower()
-        try:
-            mask_type = MaskType(raw)
-        except ValueError:
-            canonical = SamplingPatternRegistry.resolve(raw)  # raises on an unknown name
-            mask_type = ACCELERATOR_TO_MASK_TYPE.get(canonical)
-            if mask_type is None:
-                raise ValueError(
-                    f"undersampling.acceleration_type={raw!r} is accelerator-only and has no "
-                    f"static mask; supported: {sorted(ACCELERATOR_TO_MASK_TYPE)}"
-                ) from None
-        seed = us.mask_seed if us.mask_seed is not None else int(self.config.run.seed)
-        return {
-            "mask_type": mask_type.value,
-            "acceleration": float(us.base_acceleration),
-            "center_fraction": float(us.center_fraction),
-            "density_power": float(us.density_power),
-            "seed": int(seed),
-            "line_axis": line_axis,
-        }
+        return undersampling_record(self)
 
     def _validation_mask(self, height: int, width: int, device: torch.device) -> torch.Tensor:
         """Fixed-seed ``[1, 1, H, W]`` mask, cached per shape so ``val_psnr`` is comparable."""
@@ -229,7 +216,7 @@ class ScoreFieldTomographyStrategy(BaseTrainingStrategy):
                 num_levels=self.val_num_levels,
                 steps_per_level=self.val_steps_per_level,
                 step_size=self.val_step_size,
-                seed=int(self.config.run.seed),
+                seed=validation_seed("score_field_tomography"),
             )
             self._val_sampler = sampler
         return sampler
@@ -270,9 +257,8 @@ class ScoreFieldTomographyStrategy(BaseTrainingStrategy):
         PSNR/SSIM are computed on magnitude images, the convention of the cohort.
         """
         del kwargs
-        input_batch, target_batch = apply_pre_model(
-            self.adapter_chains, input_batch, target_batch
-        )
+        input_batch = apply_pre_model(self.adapter_chains, input_batch)
+        target_batch = apply_pre_loss_target(self.adapter_chains, target_batch)
         target = _as_interleaved(target_batch.to(self.device, non_blocking=True)).float()
         z_target = interleaved_to_complex(target)
         mask = self._validation_mask(target.shape[-2], target.shape[-1], target.device)

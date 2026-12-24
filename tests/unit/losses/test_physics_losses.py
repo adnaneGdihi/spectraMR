@@ -15,6 +15,7 @@ import pytest
 import torch
 
 from spectramr.models.losses.physics_losses import (
+    BackgroundSuppressionLoss,
     BlochResidualLoss,
     DataConsistencyLoss,
     DivergenceFreeLoss,
@@ -54,7 +55,7 @@ class TestGraphConsistencyLoss:
         loss_fn = GraphConsistencyLoss()
         pred = torch.randn(B, 16, 2)
         target = torch.randn(B, 16, 2)
-        out = loss_fn(pred, target)
+        out = loss_fn(pred, target, dcf=torch.rand(B, 16))
         assert torch.isfinite(out) and out.shape == ()
 
     def test_parametric_no_density_weighting(self):
@@ -528,7 +529,7 @@ class TestJacobianDeterminantLoss:
         assert out.item() == pytest.approx(0.0, abs=1e-7)
 
     def test_property_gradient_reaches_input(self):
-        flow = torch.randn(B, 2, H, W, requires_grad=True) * 0.1
+        flow = (torch.randn(B, 2, H, W) * 0.1).requires_grad_()
         loss_fn = JacobianDeterminantLoss()
         loss_fn(flow).backward()
         assert flow.grad is not None
@@ -596,3 +597,42 @@ class TestDataConsistencyLoss:
     def test_registry_lookup(self):
         loss_fn = create_loss("data_consistency")
         assert isinstance(loss_fn, DataConsistencyLoss)
+
+
+class TestBackgroundSuppressionLoss:
+
+    @pytest.mark.parametrize("shape", [(2, 2, 4, 8, 8), (2, 1, 4, 8, 8)])
+    def test_volume_mask_is_per_sample(self, shape):
+        # A (B,1,1,1) noise view on 5-D input broadcast against channels when B == C or C == 1.
+        torch.manual_seed(0)
+        gt = torch.rand(*shape)
+        pred = torch.rand(*shape)
+        out = BackgroundSuppressionLoss(use_fourier_bridge=False)(pred, gt)
+        expected = []
+        for b in range(shape[0]):
+            nl = torch.quantile(gt[b].reshape(-1), 0.1)
+            expected.append(pred[b] * (gt[b] < 1.5 * nl).float())
+        assert torch.allclose(out, torch.stack(expected).mean())
+
+    @pytest.mark.parametrize("complex_input", [True, False])
+    def test_bridge_transforms_target_once(self, complex_input):
+        # The masked-magnitude term never reads the target: one transform for the mask, one for pred.
+        torch.manual_seed(0)
+        if complex_input:
+            k_pred = torch.randn(2, 3, 16, 16, dtype=torch.complex64, requires_grad=True)
+            k_gt = torch.randn(2, 3, 16, 16, dtype=torch.complex64)
+        else:
+            k_pred = torch.randn(2, 6, 16, 16, requires_grad=True)
+            k_gt = torch.randn(2, 6, 16, 16)
+        loss_fn = BackgroundSuppressionLoss()
+        calls = []
+        inner = loss_fn.bridge._kspace_to_image
+        loss_fn.bridge._kspace_to_image = lambda k: (calls.append(1), inner(k))[1]
+        out = loss_fn(k_pred, k_gt)
+        out.backward()
+        assert len(calls) == 2
+        img_gt = inner(k_gt)
+        noise = torch.quantile(img_gt.reshape(2, -1), 0.1, dim=1).view(2, 1, 1, 1)
+        expected = (inner(k_pred) * (img_gt < 1.5 * noise).float()).abs().mean()
+        assert torch.allclose(out, expected)
+        assert torch.isfinite(k_pred.grad).all()

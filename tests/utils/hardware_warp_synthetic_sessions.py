@@ -20,6 +20,7 @@ from spectramr.infrastructure.physics.hardware_warp_commutator import (
     HarmonicGradientBasis,
     ball_points,
 )
+from tests.utils.sitk_oracle import require_sitk
 
 __all__ = ["SyntheticSessions", "rotation_matrix"]
 
@@ -113,7 +114,7 @@ class SyntheticSessions:
         return self.anatomy(head_frame).reshape(self.n, self.n, self.n)
 
     def sitk_image(self, array_xyz: np.ndarray):
-        import SimpleITK as sitk  # noqa: N813
+        sitk = require_sitk()
 
         image = sitk.GetImageFromArray(
             np.ascontiguousarray(array_xyz.transpose(2, 1, 0)).astype(np.float32)

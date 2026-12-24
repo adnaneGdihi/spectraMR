@@ -153,7 +153,7 @@ def _read_json(path: Path | str, what: str) -> Any:
 
 
 def load_pose_set(path: Path | str) -> dict[str, Any]:
-    """Read and validate a pose-set JSON; a contract violation is ``ValueError`` naming the key."""
+    """Read and validate a pose-set JSON; a contract violation is ``ValueError``."""
     return validate_pose_set(_read_json(path, "pose set"))
 
 
@@ -178,6 +178,8 @@ def load_pair_residuals(
     one cannot contribute an observation, so it is refused rather than skipped: a pose set may
     be certified for pose spread before its residuals exist, but it cannot be calibrated.
     """
+    from spectramr.data.readers.pt_dict import read_pt_dict
+
     out = []
     for i, pair in enumerate(pose_set["pairs"]):
         rel = pair["residual_path"]
@@ -189,7 +191,7 @@ def load_pair_residuals(
         path = Path(base_dir) / rel
         if not path.is_file():
             raise FileNotFoundError(f"pairs[{i}] residual not found: {path}")
-        payload = torch.load(path, map_location="cpu", weights_only=True)
+        payload = read_pt_dict(path, mmap=False)
         if not isinstance(payload, dict) or set(payload) != {"points", "residual"}:
             raise ValueError(f"{path}: expected a dict with exactly 'points' and 'residual'")
         points = torch.as_tensor(payload["points"], dtype=torch.float64)
@@ -267,8 +269,7 @@ def identity_artifact(
     software_version: str,
     center_mm: tuple[float, float, float] = (0.0, 0.0, 0.0),
 ) -> dict[str, Any]:
-    """An artifact whose warp is the identity (every coefficient zero), for pipelines with no
-    calibration to apply and for tests; ``n_pairs`` is 0 because nothing was measured."""
+    """An identity-warp artifact (every coefficient zero, ``n_pairs`` 0), for pipelines with no calibration."""
     degrees = [d for d in range(min_degree, max_degree + 1) for _ in range(2 * d + 1)]
     return validate_artifact(
         {

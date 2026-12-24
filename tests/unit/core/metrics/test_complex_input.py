@@ -19,7 +19,7 @@ from spectramr.core.metrics.computer import ValidationMetricsComputer
 from spectramr.core.metrics.registry import MetricsRegistry, register_metric
 from spectramr.core.metrics.types import ValidationMetricsConfig
 
-PHASE_METRICS = ("phase_mse", "ipen", "complex_hfen")
+PHASE_METRICS = ("phase_mse", "ipen", "complex_hfen", "kspace_error")
 
 
 def _phase_shifted_pair(shift: float = math.pi / 3) -> tuple[torch.Tensor, torch.Tensor]:
@@ -40,12 +40,11 @@ class TestRegistryDeclaration:
     def test_phase_metrics_declare_requires_complex(self, name: str) -> None:
         assert MetricsRegistry.requires_complex(name)
 
-    @pytest.mark.parametrize("name", ["psnr", "ssim", "mae", "kspace_error"])
+    @pytest.mark.parametrize("name", ["psnr", "ssim", "mae"])
     def test_magnitude_metrics_do_not(self, name: str) -> None:
         assert not MetricsRegistry.requires_complex(name)
 
     def test_alias_and_unknown_name(self) -> None:
-        assert MetricsRegistry.requires_complex("PhaseMSE")
         assert not MetricsRegistry.requires_complex("no_such_metric_867")
 
     def test_class_attribute_is_read_when_the_decorator_is_silent(self) -> None:
@@ -141,3 +140,41 @@ class TestComputerRouting:
         magnitude = torch.rand(2, 1, 16, 16) + 0.5
         out = _computer("mae", "phase_mse").compute(magnitude, magnitude, only=["mae"])
         assert set(out) == {"mae"}
+
+
+class TestInterleavedKSpace:
+    """Under domain="kspace" a real [B, 2C, H, W] stack is interleaved [R0, I0, R1, I1, ...]."""
+
+    @staticmethod
+    def _coils() -> torch.Tensor:
+        g = torch.Generator().manual_seed(0)
+        return torch.complex(torch.randn(2, 4, 8, 8, generator=g), torch.randn(2, 4, 8, 8, generator=g))
+
+    def test_interleaved_stack_folds_with_the_codebase_convention(self) -> None:
+        from spectramr.models.blocks.attention_domains import complex_to_interleaved
+
+        z = self._coils()
+        stacked = complex_to_interleaved(z)
+        assert torch.equal(as_phase_bearing("kspace_error", stacked, interleaved=True), z)
+        with pytest.raises(PhaseBlindInputError):
+            as_phase_bearing("kspace_error", stacked)  # image domain: may be 8 coil magnitudes
+
+    @pytest.mark.parametrize("layout", ["complex", "interleaved", "magnitude"])
+    def test_kspace_error_per_input_shape(self, layout: str) -> None:
+        from spectramr.models.blocks.attention_domains import complex_to_interleaved
+
+        z = self._coils()
+        rotated = z * torch.exp(torch.tensor(1j * math.pi / 3))
+        expected = float((rotated - z).abs().mean())
+        computer = _computer("kspace_error")
+        computer.domain = "kspace"
+        if layout == "magnitude":
+            with pytest.raises(PhaseBlindInputError):
+                computer.compute(rotated.abs()[:, :1], z.abs()[:, :1])
+            return
+        pair = (rotated, z) if layout == "complex" else tuple(map(complex_to_interleaved, (rotated, z)))
+        assert computer.compute(*pair)["kspace_error"] == pytest.approx(expected, rel=1e-5)
+
+    def test_odd_channel_kspace_is_still_refused(self) -> None:
+        with pytest.raises(PhaseBlindInputError):
+            as_phase_bearing("kspace_error", torch.rand(2, 3, 8, 8), interleaved=True)

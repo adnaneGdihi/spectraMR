@@ -29,42 +29,22 @@ from spectramr.infrastructure.distributed.owned_modules import OWNED_PARAM_GROUP
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
 from spectramr.infrastructure.training.builders.environment import TrainingEnvironment
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.loss_folding import declared_loss_weights
 from spectramr.infrastructure.training.strategies.owned_param_groups import add_owned_param_group
-from spectramr.infrastructure.training.strategies.rng_streams import rank_seeded_generator
+from spectramr.infrastructure.training.strategies.physics_equivariant_ssl_parts import (
+    _SUPPORTED_LATENT_OPERATOR_TYPES,
+    _SUPPORTED_OPERATORS,
+    _LinearLatentOperator,
+    _make_operator_pool,
+    _rotation_theta,
+)
+from spectramr.infrastructure.training.strategies.rng_streams import strategy_generator
+from spectramr.models.capabilities import StrategyCapabilities
+from spectramr.models.losses.entry_kwargs import resolve_entry_kwargs
+from spectramr.models.losses.registry import create_loss
+from spectramr.models.losses.weights import listed_entry_kwargs
 
 logger = logging.getLogger(__name__)
-
-# Operators that ``_apply_operator`` can dispatch on. Any ``operator_pool``
-# entry outside this set is rejected at construction (pitfall #9).
-_SUPPORTED_OPERATORS = frozenset({"fft_shift", "kspace_phase_shift", "rigid_rotation_small"})
-
-# Latent-operator families ``__init__`` knows how to build. Only the linear
-# family is implemented; an unknown value must raise, not degrade.
-_SUPPORTED_LATENT_OPERATOR_TYPES = frozenset({"linear"})
-
-
-class _LinearLatentOperator(nn.Module):
-    """Per-operator learnable matrix g_φ^{(k)} ∈ R^{d × d}."""
-
-    def __init__(self, latent_dim: int) -> None:
-        super().__init__()
-        self.matrix = nn.Parameter(torch.eye(latent_dim))
-
-    def forward(self, z: torch.Tensor) -> torch.Tensor:
-        return z @ self.matrix.T
-
-
-def _make_operator_pool(device: torch.device) -> list[str]:
-    """Return the default operator pool.
-
-    Each entry is a *string identifier* that ``_apply_operator`` knows
-    how to dispatch on. The two k-space operators are implemented via the
-    physics SSOT (``spectramr.infrastructure.physics.fft_ops``); the rigid
-    rotation is an image-domain affine. Only operators that are actually
-    implemented are advertised here — no silent unimplemented entries.
-    """
-    return ["fft_shift", "kspace_phase_shift", "rigid_rotation_small"]
-
 
 def _apply_operator(
     x: torch.Tensor, op: str, *, generator: torch.Generator | None = None
@@ -76,12 +56,10 @@ def _apply_operator(
     trajectories, motion fields) can be plugged in later.
     """
     if op == "fft_shift":
-        # Circularly shift the k-space lines (NOT the image) by a random
-        # integer offset, round-tripping through the physics SSOT so the
-        # operator lives in the frequency domain as advertised.
+        # One FIXED circular k-space shift: latent_ops["fft_shift"] is a single linear g, which
+        # is equivariant for one shift only (a random shift family has no common g).
         b, _, h, w = x.shape
-        sh = int(torch.randint(0, h, (1,), generator=generator).item()) if generator else h // 4
-        sw = int(torch.randint(0, w, (1,), generator=generator).item()) if generator else w // 4
+        sh, sw = h // 4, w // 4
         k = fft2c(x)
         k = torch.roll(k, shifts=(sh, sw), dims=(-2, -1))
         out = ifft2c(k)
@@ -99,7 +77,6 @@ def _apply_operator(
             delta_w = 0.05 * torch.randn(b, device=x.device)
         kh = torch.fft.fftshift(torch.fft.fftfreq(h, device=x.device))
         kw = torch.fft.fftshift(torch.fft.fftfreq(w, device=x.device))
-        # phase[b, h, w] = -2π (δ_h[b] k_h + δ_w[b] k_w)
         phase = (
             -2.0
             * torch.pi
@@ -112,13 +89,8 @@ def _apply_operator(
         return torch.real(out).to(x.dtype)
     if op == "rigid_rotation_small":
         b, _, _, _ = x.shape
-        angles = 0.1 * torch.randn(b, device=x.device)  # ~6 degrees std
-        theta = torch.zeros(b, 2, 3, device=x.device)
-        theta[:, 0, 0] = torch.cos(angles)
-        theta[:, 0, 1] = -torch.sin(angles)
-        theta[:, 1, 0] = torch.sin(angles)
-        theta[:, 1, 1] = torch.cos(angles)
-        grid = F.affine_grid(theta, x.shape, align_corners=False)
+        angles = 0.1 * torch.randn(b, generator=generator).to(x.device)  # ~6 degrees std
+        grid = F.affine_grid(_rotation_theta(angles), x.shape, align_corners=False)
         return F.grid_sample(x, grid, align_corners=False)
     raise ValueError(f"Unknown operator: {op}")
 
@@ -132,11 +104,31 @@ class PhysicsEquivariantSSLStrategy(BaseTrainingStrategy):
     producing a flat latent of size ``latent_dim``.
     """
 
+    capabilities = StrategyCapabilities(paradigm="physics_equivariant_ssl")
+
+    inference_requires: ClassVar[str | None] = (
+        "It trains a self-supervised encoder; there is no reconstruction to write."
+    )
+
+    # Training's generator call is not the one the default validation step makes (see base.py).
+    default_validation_mirrors_training: ClassVar[bool] = False
+    validation_output_is_image: ClassVar[bool] = False
+
     # parallel_compat: The latent operators and projection are bare groups on opt_g, refused under
     # ddp. Each rank draws its operator from a rank-seeded stream, so ranks train different
     # operators each step, and the projection is sized by the first encoder output.
     parallel_compat = frozenset({"replicated"})
     checkpointed_streams: ClassVar[tuple[str, ...]] = ("_rng",)
+
+    routed_loss_kwargs: ClassVar[frozenset[str]] = frozenset({"physics_equivariance"})
+    #: The equivariance residual is the registered ``physics_equivariance`` loss at its list
+    #: weight; its pair is latent, so no image loss is folded on top.
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset({"physics_equivariance"})
+    folds_image_losses: ClassVar[bool | None] = False
+    #: The strategy reads the unweighted residual and applies the list weight itself.
+    fixed_loss_kwargs: ClassVar[dict[str, dict[str, Any]]] = {
+        "physics_equivariance": {"weight": 1.0}
+    }
 
     @classmethod
     def owned_module_declarations(cls, config: Any) -> tuple[tuple[str, str], ...]:
@@ -215,7 +207,18 @@ class PhysicsEquivariantSSLStrategy(BaseTrainingStrategy):
         # Register the latent operators on opt_g or they never train.
         self._register_on_opt_g(self.latent_ops)
         # The operator-draw stream: one per rank, carried through the checkpoint.
-        self._rng = rank_seeded_generator(int(self.config.run.seed))
+        self._rng = strategy_generator("strategy_rng", "physics_equivariance")
+        if declared_loss_weights(self.config).get("physics_equivariance") is None:
+            raise ValueError(
+                "PhysicsEquivariantSSLStrategy trains the physics_equivariance residual; "
+                "declare `- {name: physics_equivariance, weight: <w>}` on losses.image_losses."
+            )
+        kwargs = resolve_entry_kwargs(
+            "physics_equivariance",
+            listed_entry_kwargs(self.config.losses, "physics_equivariance"),
+            self.fixed_loss_kwargs["physics_equivariance"],
+        )
+        self.equivariance_loss = create_loss("physics_equivariance", **kwargs)
 
     def _register_on_opt_g(self, module: nn.Module) -> None:
         """Add ``module``'s parameters to ``opt_g`` as one new param group."""
@@ -278,13 +281,13 @@ class PhysicsEquivariantSSLStrategy(BaseTrainingStrategy):
         op_name = self.operator_pool[idx]
         x = input_batch
         with torch.no_grad():
-            x_aug = _apply_operator(x.detach(), op_name)
+            x_aug = _apply_operator(x.detach(), op_name, generator=self._rng)
         z = self._encode(x)
         z_aug = self._encode(x_aug)
         z_predicted = self.latent_ops[op_name](z)
-        equivariance = F.mse_loss(z_aug, z_predicted)
+        equivariance = self.equivariance_loss(z_aug, z_predicted)["physics_equivariance"]
         variance_reg = self._vicreg_variance(z) + self._vicreg_variance(z_aug)
-        total = equivariance + self.lambda_var * variance_reg
+        total = self._live_loss_weight("physics_equivariance") * equivariance + self.lambda_var * variance_reg
         return {
             "g_total_loss": total,
             "phys_eq_residual": equivariance.detach(),

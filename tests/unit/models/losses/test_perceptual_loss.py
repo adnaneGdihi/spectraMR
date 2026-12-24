@@ -155,3 +155,24 @@ def test_feature_extractor_stops_early_and_matches_a_full_pass(stub_vgg) -> None
     assert len(got) == 2
     torch.testing.assert_close(got[0], ref[1])
     torch.testing.assert_close(got[1], ref[11])
+
+
+def test_finite_guard_raises_value_error() -> None:
+    """A non-finite input raises ``ValueError`` naming the tensor."""
+    from spectramr.models.losses.perceptual_loss import _assert_finite
+
+    _assert_finite(torch.ones(3), "unused")
+    with pytest.raises(ValueError, match="planted"):
+        _assert_finite(torch.tensor([1.0, float("inf")]), "planted")
+
+
+def test_dists_refuses_a_scale_reduced_to_one_pixel() -> None:
+    """A 1x1 feature map has no finite difference and no unbiased variance: NaN, so it raises."""
+    from spectramr.models.losses.perceptual_loss import DISTS
+
+    dists = DISTS.__new__(DISTS)
+    nn.Module.__init__(dists)
+    dists.num_layers = 2
+    dists._extract_features = lambda x: [torch.rand(1, 4, 2, 2), torch.rand(1, 4, 1, 1)]
+    with pytest.raises(ValueError, match="at least 2x2"):
+        dists(torch.rand(1, 1, 16, 16), torch.rand(1, 1, 16, 16))

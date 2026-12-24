@@ -17,12 +17,6 @@ class DomainDiscriminator(nn.Module):
     """Discriminator that predicts scanner/domain from features."""
 
     def __init__(self, feature_dim: int = 256, num_domains: int = 3):
-        """__init__.
-
-        Args:
-            feature_dim (int): Description.
-            num_domains (int): Description.
-        """
         super().__init__()
         self.network = nn.Sequential(
             nn.Linear(feature_dim, 128),
@@ -36,25 +30,6 @@ class DomainDiscriminator(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # Global average pooling if input is spatial
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for DomainDiscriminator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         if x.dim() == 4:
             x = torch.mean(x, dim=[2, 3])
         return self.network(x)
@@ -76,15 +51,6 @@ class ScannerInvariantEmbedding(nn.Module, IGenerator):
         embedding_dim: int = 256,
         num_domains: int = 3,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            base_features (int): Description.
-            embedding_dim (int): Description.
-            num_domains (int): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -139,20 +105,7 @@ class ScannerInvariantEmbedding(nn.Module, IGenerator):
         return self.domain_discriminator(features)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass: encode then decode.
-
-        forward method for ScannerInvariantEmbedding.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass: encode then decode."""
         z = self.encode(x)
         return self.decode(z)
 
@@ -162,27 +115,10 @@ class ScannerInvariantEmbedding(nn.Module, IGenerator):
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "scanner_invariant_embedding"
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return sum(p.numel() for p in self.parameters())
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         return input_shape

@@ -23,12 +23,12 @@ from typing import Any
 import torch
 import torch.nn as nn
 
-from spectramr.infrastructure.physics.non_cartesian_dc import (
+from spectramr.infrastructure.physics.nufft import dispatch as nufft_dispatch
+from spectramr.infrastructure.physics.nufft.time_segmented_nufft import TimeSegmentedNUFFT
+from spectramr.infrastructure.physics.nufft_data_consistency import (
     NC_DC_MODES,
     NonCartesianDataConsistency,
 )
-from spectramr.infrastructure.physics.nufft.time_segmented_nufft import TimeSegmentedNUFFT
-from spectramr.infrastructure.physics.nufft_ops import NUFFTForwardModel
 from spectramr.infrastructure.physics.trajectories import spiral_readout_times
 
 logger = logging.getLogger(__name__)
@@ -71,6 +71,8 @@ class OffGridGraphPath(nn.Module):
 
     def __init__(self, config: Any) -> None:
         super().__init__()
+        self.nufft_backend: str = config.data.nufft_backend
+        nufft_dispatch.check(self.nufft_backend)
         dc = config.physics.data_consistency
         self.dc_method: str | None = None
         self.dc_weight = float(dc.weight)
@@ -88,7 +90,6 @@ class OffGridGraphPath(nn.Module):
                     "so the generator never reaches the image. Use a weight in [0, 1) or 'gradient'."
                 )
             self.dc_method = dc.method
-        self._ops: dict[tuple[int, int], NUFFTForwardModel] = {}
         self._dc: dict[tuple[int, int], NonCartesianDataConsistency] = {}
         self._b0_ops: dict[tuple[int, int], TimeSegmentedNUFFT] = {}
         self._gain: dict[tuple, torch.Tensor] = {}
@@ -97,26 +98,24 @@ class OffGridGraphPath(nn.Module):
         """What the path applies, for the run record."""
         return {
             "node_source": "trajectory",
+            "nufft_backend": self.nufft_backend,
             "dc_method": self.dc_method,
             "dc_step": self.dc_weight if self.dc_method else None,
         }
 
-    def _op(self, im_size: tuple[int, int], device: torch.device) -> NUFFTForwardModel:
-        if im_size not in self._ops:
-            self._ops[im_size] = NUFFTForwardModel(im_size=im_size).to(device)
-        return self._ops[im_size]
-
-    def _adjoint_gain(self, op, traj, dcf, im_size, device) -> torch.Tensor:
+    def _adjoint_gain(self, traj, dcf, im_size, device) -> torch.Tensor:
         """DC gain of ``A^H W A`` (its response to a constant image), cached per trajectory.
 
-        torchkbnufft's pair is not unit-gain (about 3e4 on a 256x256 spiral), so dividing it
+        The unnormalised pair is not unit-gain (about 3e4 on a 256x256 spiral), so dividing it
         out puts the adjoint image on the scale of the object that produced the samples.
         """
         key = (traj.shape[-1], im_size, str(device))
         if key not in self._gain:
             with torch.no_grad():
                 one = torch.ones(1, 1, *im_size, dtype=torch.complex64, device=device)
-                psf = op.adjoint_project(op.forward_project(one, traj) * dcf, traj).abs()
+                be = self.nufft_backend
+                y = nufft_dispatch.forward(be, one, traj) * dcf
+                psf = nufft_dispatch.adjoint(be, y, traj, im_size).abs()
                 h, w = im_size
                 centre = psf[..., h // 4 : h - h // 4, w // 4 : w - w // 4]
                 self._gain[key] = centre.mean().clamp_min(1e-12)
@@ -126,13 +125,16 @@ class OffGridGraphPath(nn.Module):
         """Re-simulate the measurement with the B0 map, keeping the stored measurement's scale."""
         device = y.device
         if im_size not in self._b0_ops:
-            self._b0_ops[im_size] = TimeSegmentedNUFFT(image_shape=im_size).to(device)
+            self._b0_ops[im_size] = TimeSegmentedNUFFT(
+                image_shape=im_size, nufft_backend=self.nufft_backend
+            ).to(device)
         readout = spiral_readout_times(im_size, traj.shape[-1], device=device)
-        batch_traj = traj.unsqueeze(0).expand(hr.shape[0], -1, -1)
         image = hr.to(torch.complex64)
-        clean = self._op(im_size, device).forward_project(image, batch_traj)
+        # One backend for both, so their difference is only the B0 term; the shared (2, M)
+        # trajectory is planned once per batch.
+        clean = nufft_dispatch.forward(self.nufft_backend, image, traj)
         omega = 2.0 * math.pi * b0_hz.float()  # Hz -> rad/s, the operator's unit
-        corrupted = self._b0_ops[im_size](image, omega, batch_traj, readout_times=readout)
+        corrupted = self._b0_ops[im_size](image, omega, traj, readout_times=readout)
         # alpha is 1 when hr is the image the loader simulated from; otherwise it rescales.
         dims = (1, 2)
         alpha = y.abs().pow(2).sum(dims, keepdim=True).sqrt() / clean.abs().pow(2).sum(
@@ -199,10 +201,9 @@ class OffGridGraphPath(nn.Module):
             # Blend at the samples, then one gain-normalised adjoint keeps the object scale.
             samples = dc(samples, y, traj, dcf=weights, is_sample_domain=True)
 
-        op = self._op(im_size, device)
-        image = op.adjoint_project(samples * weights, traj) / self._adjoint_gain(
-            op, traj, weights, im_size, device
-        )
+        image = nufft_dispatch.adjoint(
+            self.nufft_backend, samples * weights, traj, im_size
+        ) / self._adjoint_gain(traj, weights, im_size, device)
         if self.dc_method == "gradient":
             image = dc(image, y, traj, dcf=weights)
         return image.abs()
@@ -211,6 +212,7 @@ class OffGridGraphPath(nn.Module):
         if im_size not in self._dc:
             self._dc[im_size] = NonCartesianDataConsistency(
                 im_size=im_size,
+                nufft_backend=self.nufft_backend,
                 mode=self.dc_method,
                 step_size=self.dc_weight,
                 lambda_dc=self.dc_weight if self.dc_method == "replace" else 1.0,

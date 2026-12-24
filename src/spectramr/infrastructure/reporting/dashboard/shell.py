@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from spectramr.data.plane.writers.service import WRITER
 
 from .theme import script, stylesheet
 
@@ -111,25 +112,23 @@ PREVIEW_WIDTH = 1200  # px: a ~420 px tile at 2-3x density
 
 
 def preview(png: Path) -> Path:
-    """A downscaled WebP of ``png`` in ``_preview/`` beside it, rebuilt when the PNG is newer.
+    """A downscaled lossless WebP of ``png`` in ``_preview/``, rebuilt when the PNG is newer.
 
     Report PNGs are drawn at 600 dpi (~4000 px, ~2 MB each); a gallery tile needs a
     tenth of that. The full-resolution file stays one click away.
     """
-    from PIL import Image, UnidentifiedImageError
+    from spectramr.data.io_native_routes import load_rgb_native
 
     out = png.parent / "_preview" / f"{png.stem}.webp"
     if out.exists() and out.stat().st_mtime >= png.stat().st_mtime:
         return out
     try:
-        with Image.open(png) as im:
-            if im.width <= PREVIEW_WIDTH:
-                return png
-            out.parent.mkdir(exist_ok=True)
-            small = im.convert("RGBA" if "A" in im.getbands() else "RGB")
-            small.thumbnail((PREVIEW_WIDTH, PREVIEW_WIDTH * 4))
-            small.save(out, "WEBP", quality=88, method=4)
-    except (OSError, UnidentifiedImageError) as exc:  # a truncated download must not sink the page
+        pixels = load_rgb_native(png)
+        if pixels.shape[1] <= PREVIEW_WIDTH:
+            return png
+        out.parent.mkdir(exist_ok=True)
+        WRITER.write_lossless_webp(out, pixels, max_size=(PREVIEW_WIDTH, PREVIEW_WIDTH * 4))
+    except (OSError, ValueError) as exc:  # a truncated download must not sink the page
         logger.warning("no preview for %s (%s); the tile links the original", png, exc)
         return png
     return out

@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING, Any
 import torch
 import torch.nn as nn
 
-from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
 from spectramr.infrastructure.training.optimization_utils import (
     AsyncMetricsReporter,
     OptimizationMetrics,
@@ -19,8 +18,9 @@ from spectramr.infrastructure.training.optimization_utils import (
 from spectramr.infrastructure.training.strategy_helpers import (
     StrategyInitializationHelper,
 )
-from spectramr.infrastructure.training.utils.training_utils import clamp_to_range
+from spectramr.infrastructure.training.utils.metric_windows import CriticDiagnosticsWindow
 from spectramr.models.losses.computers import UnifiedGANLossComputer
+from spectramr.models.losses.critic_diagnostics import critic_diagnostic_columns
 
 if TYPE_CHECKING:
     from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
@@ -73,6 +73,43 @@ def set_critic_trainable(critic: Any, trainable: bool) -> None:
         critic.requires_grad_(trainable)
 
 
+def run_keeping_critic_metrics(strategy: Any, closure: Callable[[], Any]) -> Any:
+    """Run a generator closure that replaces ``_last_step_metrics``; keep the critic's ``d_*`` rows.
+
+    The critic closure runs first and writes its losses into the step metrics. A base
+    generator closure then assigns a fresh dict, which left every ``d_*`` column empty.
+    """
+    critic = {k: v for k, v in strategy._last_step_metrics.items() if k.startswith("d_")}
+    result = closure()
+    strategy._last_step_metrics = {**critic, **strategy._last_step_metrics}
+    return result
+
+
+def attach_critic_window(strategy: Any, adversarial: Any) -> CriticDiagnosticsWindow | None:
+    """Add a critic-diagnostics window for the columns ``adversarial`` defines, or none.
+
+    ``adversarial`` is the module whose discriminator loss ``UnifiedGANLossComputer`` runs, so
+    the declared columns are exactly the ones its critic step fills.
+    """
+    columns = critic_diagnostic_columns(adversarial)
+    if not columns:
+        return None
+    window = CriticDiagnosticsWindow(columns, strategy.device)
+    strategy._metric_windows = (*getattr(strategy, "_metric_windows", ()), window)
+    return window
+
+
+def record_critic_diagnostics(
+    window: CriticDiagnosticsWindow | None, d_out: Any, discriminator: Any
+) -> None:
+    """Add one critic step's ``LossOutput.metrics`` to ``window``, on a training step only."""
+    if window is None or not torch.is_grad_enabled():
+        return
+    if not getattr(discriminator, "training", False):
+        return
+    window.update(getattr(d_out, "metrics", None) or {})
+
+
 def assemble_adversarial_step_configs(
     *,
     num_d_updates: int,
@@ -85,14 +122,7 @@ def assemble_adversarial_step_configs(
 ) -> list[dict[str, Any]]:
     """N discriminator step-configs, then exactly one generator step-config.
 
-    THE cadence, in one place. Two implementations of this assembly existed --
-    ``AdversarialMixin.train_step_adversarial`` and
-    ``GANTrainingStrategy.train_step`` -- reachable through different accessors
-    (``self.state.opt_d`` vs ``self.env.opt_d``) and therefore easy to change in
-    one and not the other. Only the GAN one runs in production, so a divergence
-    would have surfaced as a wrong *training schedule*, not an error: N critic
-    updates per generator update is the definition of the paradigm, and nothing
-    downstream re-checks it (non-negotiable 17).
+    THE cadence, in one place: ``GANTrainingStrategy.train_step`` is its only caller.
 
     ``d_closure_factory`` is called once per discriminator update rather than
     reused, because each step needs its own closure over a fresh forward pass.
@@ -120,12 +150,10 @@ def assemble_adversarial_step_configs(
 class AdversarialMixin:
     """Mixin for adversarial training (GAN) logic."""
 
-    def setup_adversarial(
-        self: "BaseTrainingStrategy", expected_modes: tuple[str, ...] = ("gan",)
-    ) -> None:
+    def setup_adversarial(self: "BaseTrainingStrategy") -> None:
         """Initialize adversarial components."""
         if hasattr(self, "_verify_strategy_config"):
-            self._verify_strategy_config(expected_modes=expected_modes)
+            self._verify_strategy_config()
 
         if hasattr(self, "_log_config_features") and hasattr(self, "logging_service"):
             self._log_config_features(self.logging_service)
@@ -136,6 +164,7 @@ class AdversarialMixin:
         self.loss_computer = UnifiedGANLossComputer(
             config=config,
             device=device,
+            losses=self.env.losses,
         )
 
         # Announce the objective from the loss-weight SSOT, not the ``enable_*`` /
@@ -210,162 +239,9 @@ class AdversarialMixin:
         should_apply = torch.rand(()) < probability
         return should_apply
 
-    def train_step_adversarial(
-        self: "BaseTrainingStrategy",
-        batch: Any,
-        epoch: int,
-        input_batch: torch.Tensor | None = None,
-        target_batch: torch.Tensor | None = None,
-        **kwargs: Any,
-    ) -> list[dict[str, Any]]:
-        """
-        Adversarial training step returning closures for the Trainer.
-        """
-        self._step_counter += 1
-
-        if input_batch is None or target_batch is None:
-            input_batch, target_batch = self._unpack_batch(batch)
-
-        if input_batch is not None:
-            input_batch = self._to_device(input_batch)
-        if target_batch is not None:
-            target_batch = self._to_device(target_batch)
-
-        iteration = kwargs.get("iteration", kwargs.get("step", 0))
-        config = self.env.config if hasattr(self, "env") and self.env else self.state.config
-        num_d_updates = _resolve_disc_updates(config, iteration=iteration)
-
-        # State block used for metric reporting
-        self._last_step_metrics = {}
-
-        def make_d_closure():
-            """make_d_closure.
-
-            Returns:
-                Any: Description.
-            """
-
-            def d_closure() -> torch.Tensor:
-                """d_closure.
-
-                Returns:
-                    torch.Tensor: Description.
-                """
-                set_critic_trainable(self.discriminator_model, True)
-                with torch.no_grad():
-                    hr_fakes = self.generator_model(input_batch)
-
-                if hr_fakes.device != target_batch.device:
-                    hr_fakes = hr_fakes.to(target_batch.device)
-
-                # Called unguarded: ``setup_adversarial`` installs
-                # ``UnifiedGANLossComputer`` unconditionally, so the deleted
-                # ``hasattr``/``is None`` fallback could only route an unexpected
-                # computer down a second critic feed that disagreed with
-                # ``gan.py``'s. A computer lacking the method must fail loudly (NN3).
-                d_loss_output = self.loss_computer.compute_discriminator_loss(
-                    real=target_batch,
-                    fake=hr_fakes,
-                    discriminator=self.discriminator_model,
-                    epoch=epoch,
-                    iteration=iteration,
-                )
-
-                d_total = d_loss_output.total if hasattr(d_loss_output, "total") else d_loss_output
-
-                # Store detached metrics. Keep them on-device — `get_last_metrics`
-                # resolves to Python floats at a coarser cadence, so no per-step
-                # D2H sync happens inside the closure (NN#9).
-                with torch.no_grad():
-                    self._last_step_metrics["d_total_loss"] = d_total.detach()
-                    if hasattr(d_loss_output, "components"):
-                        for k, v in d_loss_output.components.items():
-                            self._last_step_metrics[f"d_{k}"] = v.detach()
-
-                return d_total
-
-            return d_closure
-
-        def g_closure() -> torch.Tensor:
-            """g_closure.
-
-            Returns:
-                torch.Tensor: Description.
-            """
-            set_critic_trainable(self.discriminator_model, False)
-            hr_fakes = self.generator_model(input_batch)
-
-            if hr_fakes.device != target_batch.device:
-                hr_fakes = hr_fakes.to(target_batch.device)
-
-            if hasattr(self.config, "training") and getattr(
-                self.config.training, "enforce_output_range", False
-            ):
-                hr_fakes = clamp_to_range(hr_fakes, enable=True, telemetry=False)
-
-            # Called unguarded: ``setup_adversarial`` installs
-            # ``UnifiedGANLossComputer`` unconditionally, so the deleted
-            # ``hasattr``/``is None`` fallback could only route an unexpected
-            # computer down a second critic feed -- raw here, realified in
-            # ``gan.py`` -- or, with no critic, silently swap the whole
-            # adversarial objective for plain L1. Both must now fail loudly (NN3).
-            g_loss_output = self.loss_computer.compute_generator_loss(
-                pred=hr_fakes,
-                target=target_batch,
-                discriminator=self.discriminator_model,
-                epoch=epoch,
-                iteration=iteration,
-            )
-            g_total = g_loss_output.total if hasattr(g_loss_output, "total") else g_loss_output
-
-            # Store detached metrics. Keep them on-device — `get_last_metrics`
-            # resolves to Python floats at a coarser cadence, so no per-step
-            # D2H sync happens inside the closure (NN#9).
-            with torch.no_grad():
-                if g_total is not None:
-                    self._last_step_metrics["g_total_loss"] = g_total.detach()
-                if hasattr(g_loss_output, "components"):
-                    for k, v in g_loss_output.components.items():
-                        key = f"g_{k}" if not str(k).startswith("loss_") else k
-                        self._last_step_metrics[key] = v.detach()
-
-                if hasattr(self, "_compute_training_metrics"):
-                    # Live iteration (loop_state seam), not the frozen
-                    # ``self.env.step`` (=0) — restores the train-metric
-                    # interval throttle (pitfall #16).
-                    current_step = resolve_loop_iteration(self)
-                    train_metrics = self._compute_training_metrics(
-                        pred=hr_fakes,
-                        target=target_batch,
-                        config=self.config,
-                        current_step=current_step,
-                    )
-                    self._last_step_metrics.update(
-                        {
-                            k: v.detach() if isinstance(v, torch.Tensor) else v
-                            for k, v in train_metrics.items()
-                        }
-                    )
-
-            return g_total
-
-        return assemble_adversarial_step_configs(
-            num_d_updates=num_d_updates,
-            d_closure_factory=make_d_closure,
-            g_closure=g_closure,
-            discriminator=self.discriminator_model,
-            generator=self.generator_model,
-            opt_d=self.state.opt_d,
-            opt_g=self.state.opt_g,
-        )
-
     def get_last_metrics(self) -> dict[str, Any]:
         """Return the detached component metrics, ON-DEVICE (#707).
 
-        The explicit ``.detach().item()`` here was the clearest case: the closures
-        at ``:227`` and ``:309`` store these on-device with a comment saying
-        ``get_last_metrics`` converts them, and `training_loop` then called it on
-        every iteration. The sync count per step never dropped -- it only moved.
-        Values are already detached at the store sites, so this is a plain copy.
+        Values are already detached on-device at the store sites, so this is a plain copy.
         """
         return dict(getattr(self, "_last_step_metrics", {}))

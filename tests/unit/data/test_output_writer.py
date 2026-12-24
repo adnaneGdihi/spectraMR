@@ -15,7 +15,7 @@ from spectramr.config.schemas.data import (
     OutputChannelSchema,
     TemporalOutputSchema,
 )
-from spectramr.data.writers.output_writer import OutputWriter, write_output
+from spectramr.data.plane.writers.output_writer import OutputWriter, write_output
 
 # ── Schema validation ───────────────────────────────────────────────────────
 
@@ -218,8 +218,8 @@ def test_writer_applies_frame_axis_out_without_a_frame_order(
 ) -> None:
     """Axis placement needs only the config -- it must not need ``frame_order``.
 
-    This is the production call shape: ``pipelines/infer.py::_save_output`` is
-    file-driven and passes no ``frame_order`` at all. While the permute sat
+    This is the production call shape: the infer director writes without a
+    ``frame_order``. While the permute sat
     inside the ``frame_order is not None`` guard, a cine arm declaring
     ``frame_axis_out: 3`` silently got its frames written on axis 0.
 
@@ -292,10 +292,6 @@ def test_writer_temporal_disabled_skips_reordering(tmp_path: Path) -> None:
 
 
 def test_writer_h5_format(tmp_path: Path) -> None:
-    try:
-        import h5py  # noqa: F401
-    except ImportError:
-        pytest.skip("h5py not installed")
     cfg = ModeOutputSchema(format="h5")
     writer = OutputWriter(cfg, tmp_path)
     paths = writer.write(tensor=torch.ones(1, 2, 2, 2), subject_id="x")
@@ -303,10 +299,6 @@ def test_writer_h5_format(tmp_path: Path) -> None:
 
 
 def test_writer_nifti_format(tmp_path: Path) -> None:
-    try:
-        import nibabel  # noqa: F401
-    except ImportError:
-        pytest.skip("nibabel not installed")
     cfg = ModeOutputSchema(format="nifti")
     writer = OutputWriter(cfg, tmp_path)
     paths = writer.write(tensor=torch.ones(1, 2, 2, 2), subject_id="x")
@@ -336,3 +328,21 @@ def test_writer_filename_template_supports_idx_placeholder(tmp_path: Path) -> No
     writer = OutputWriter(cfg, tmp_path)
     paths = writer.write(tensor=torch.zeros(1, 2, 2, 2), subject_id="sub-z", idx=42)
     assert paths[0].name == "sub-z_idx42_pred.npy"
+
+
+def test_nifti_output_is_published_by_the_native_encoder_once(tmp_path: Path, monkeypatch) -> None:
+    """A killed inference job must not leave a torn NIfTI under the final name."""
+    from spectramr.data.plane.writers import registry
+
+    calls: list[Path] = []
+    real = registry.encoder_for("nifti_gz")
+
+    def spy(path, payload):
+        calls.append(Path(path))
+        real(path, payload)
+
+    monkeypatch.setitem(registry._ENCODERS, "nifti_gz", spy)
+    writer = OutputWriter(config=ModeOutputSchema(), output_dir=tmp_path)
+    paths = writer.write(torch.zeros(4, 4, 4), subject_id="s", file_id="s_pred")
+    assert calls == paths == [tmp_path / "s_pred.nii.gz"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["s_pred.nii.gz"]

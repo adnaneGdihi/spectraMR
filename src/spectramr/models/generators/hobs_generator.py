@@ -27,15 +27,6 @@ class HoBSGenerator(nn.Module, IGenerator):
         out_channels: int = 2,  # Complex k-space
         _learnable_biophysics: bool = True,
     ):
-        """__init__.
-
-        Args:
-            num_gaussians (int): Description.
-            temp_dim (int): Description.
-            in_channels (int): Description.
-            out_channels (int): Description.
-            _learnable_biophysics (bool): Description.
-        """
         super().__init__()
         self.num_gaussians = num_gaussians
         self.out_channels = out_channels
@@ -73,29 +64,6 @@ class HoBSGenerator(nn.Module, IGenerator):
         # Extract physics params
         # Default to Spin Echo with some dummy vals if not provided
         # TODO: Enforce strict sequence parameter validation
-        """forward.
-
-        Args:
-            x (Optional[torch.Tensor]): Description.
-            k_trajectory (Optional[torch.Tensor]): Description.
-            output_type (str): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for HoBSGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            k_trajectory (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            output_type (str): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         sequence_type = kwargs.get("sequence_type", "spin_echo")
         te = kwargs.get("te", 10.0)
         tr = kwargs.get("tr", 1000.0)
@@ -170,30 +138,11 @@ class HoBSGenerator(nn.Module, IGenerator):
         return signal
 
     def generate(self, noise: torch.Tensor) -> torch.Tensor:
-        """generate.
-
-        Args:
-            noise (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         return self.forward()
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "HoBSGenerator"
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         return input_shape

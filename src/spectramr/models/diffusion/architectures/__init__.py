@@ -31,14 +31,6 @@ if importlib.util.find_spec(".kan_blocks", __name__):
 
 # --- Full U-Net Architectures ---
 
-if importlib.util.find_spec(".enhanced_kan_unet", __name__):
-    try:
-        from .enhanced_kan_unet import EnhancedKANUNet  # noqa: F401
-
-        __all__.append("EnhancedKANUNet")
-    except ImportError:
-        pass
-
 if importlib.util.find_spec(".kan_unet", __name__):
     try:
         from . import kan_unet as _kan_unet

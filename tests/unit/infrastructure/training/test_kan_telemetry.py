@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
-
 import pytest
 import torch
 from torch import nn
@@ -14,6 +12,7 @@ from spectramr.infrastructure.training.kan_telemetry import (
     kan_telemetry_due,
     kan_telemetry_keys,
 )
+from tests.unit.infrastructure.training.strategies._diffusion_source import method_source
 
 pytestmark = pytest.mark.unit
 
@@ -38,6 +37,14 @@ class _CountingGenerator:
         self.calls["get_kan_trust_map_telemetry"] += 1
         return {"kan_trust/mean": torch.tensor(0.7)}
 
+    def get_attention_gamma_telemetry(self) -> dict[str, torch.Tensor]:
+        self.calls["get_attention_gamma_telemetry"] += 1
+        return {"attention_gamma/mean_abs": torch.tensor(0.1)}
+
+    def get_parameter_norm_telemetry(self) -> dict[str, torch.Tensor]:
+        self.calls["get_parameter_norm_telemetry"] += 1
+        return {"param_norm/dc_layer": torch.tensor(1.0)}
+
 
 @pytest.mark.parametrize(("n_steps", "interval"), [(20, 5), (12, 4), (7, 1)])
 def test_helpers_are_called_once_per_log_interval(monkeypatch, n_steps, interval) -> None:
@@ -49,7 +56,12 @@ def test_helpers_are_called_once_per_log_interval(monkeypatch, n_steps, interval
         if step % interval:
             assert row == {}
         else:
-            assert set(row) == {"kan_gate/img", "kan_trust/mean"}
+            assert set(row) == {
+                "kan_gate/img",
+                "kan_trust/mean",
+                "attention_gamma/mean_abs",
+                "param_norm/dc_layer",
+            }
             assert all(isinstance(v, torch.Tensor) for v in row.values())
 
 
@@ -108,7 +120,7 @@ def test_the_diffusion_step_routes_through_the_gated_collector() -> None:
         DiffusionTrainingStrategy,
     )
 
-    src = inspect.getsource(DiffusionTrainingStrategy._compute_losses_impl)
+    src = method_source(DiffusionTrainingStrategy._compute_losses_impl)
     assert "collect_kan_telemetry(inner, current_step, self._cached_log_interval)" in src
     assert "torch.as_tensor(float(v))" not in src
 
@@ -117,3 +129,34 @@ def test_header_keys_match_what_collection_emits() -> None:
     gen = _CountingGenerator()
     assert kan_telemetry_keys(gen) == set(collect_kan_telemetry(gen, 5, 5))
     assert kan_telemetry_keys(object()) == frozenset()
+
+
+class _PolicyWithNorm:
+    def __init__(self, norm):
+        self.last_pre_clip_grad_norm = norm
+
+
+def test_grad_norm_is_read_at_the_log_cadence_only():
+    from spectramr.infrastructure.training.kan_telemetry import (
+        GRAD_NORM_KEY,
+        collect_grad_norm_telemetry,
+        grad_norm_telemetry_keys,
+    )
+
+    policy = _PolicyWithNorm(torch.tensor(0.7))
+    assert grad_norm_telemetry_keys(policy) == {GRAD_NORM_KEY}
+    assert collect_grad_norm_telemetry(policy, step=10, log_interval=10) == {
+        GRAD_NORM_KEY: policy.last_pre_clip_grad_norm
+    }
+    assert collect_grad_norm_telemetry(policy, step=11, log_interval=10) == {}
+
+
+def test_grad_norm_is_absent_for_a_policy_that_records_none():
+    from spectramr.infrastructure.training.kan_telemetry import (
+        collect_grad_norm_telemetry,
+        grad_norm_telemetry_keys,
+    )
+
+    assert grad_norm_telemetry_keys(object()) == frozenset()
+    assert collect_grad_norm_telemetry(object(), step=10, log_interval=10) == {}
+    assert collect_grad_norm_telemetry(_PolicyWithNorm(None), step=10, log_interval=10) == {}

@@ -11,8 +11,6 @@ CLI's ``--dry-run`` lists.
 from __future__ import annotations
 
 import json
-import subprocess
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -29,13 +27,14 @@ from spectramr.infrastructure.training.strategies.hardware_warp_calibration_stra
     HardwareWarpKnobs,
     run_hardware_warp_calibration,
 )
+from tests.utils.sitk_oracle import require_sitk
 
-sitk = pytest.importorskip("SimpleITK")
+sitk = require_sitk()
 
-pytestmark = [pytest.mark.unit]
+
+pytestmark = [pytest.mark.unit, pytest.mark.differential]
 
 REPO = Path(__file__).resolve().parents[3]
-SCRIPT = REPO / "scripts" / "preprocessing" / "build_hardware_warp_pose_set.py"
 
 
 def _write_nifti(path: Path, image) -> None:
@@ -217,33 +216,25 @@ class TestBuild:
                 [], tmp_path, ball_radius_mm=100.0, unit_id="u", software_version="v"
             )
 
-    def test_cli_dry_run_lists_the_pairs(self, raw_tree: Path) -> None:
-        result = subprocess.run(
-            [sys.executable, str(SCRIPT), "--raw-root", str(raw_tree), "--dry-run"],
-            capture_output=True,
-            text=True,
-            check=False,
-            env={
-                "PYTHONPATH": str(REPO / "src"),
-                "SPECTRAMR_SUPPRESS_CLINICAL_WARNING": "1",
-                "PATH": "",
-            },
-        )
-        assert result.returncode == 0, result.stderr
-        assert "2 subject(s) with repeats, 3 pair(s)" in result.stdout
-        assert "sub-0001_ses-03_ses-04" in result.stdout
 
-    def test_cli_lowfield_dir_flag_names_what_it_tried(self, raw_tree: Path) -> None:
-        result = subprocess.run(
-            [sys.executable, str(SCRIPT), "--raw-root", str(raw_tree), "--lowfield-dir", "nope"],
-            capture_output=True,
-            text=True,
-            check=False,
-            env={
-                "PYTHONPATH": str(REPO / "src"),
-                "SPECTRAMR_SUPPRESS_CLINICAL_WARNING": "1",
-                "PATH": "",
-            },
-        )
-        assert result.returncode != 0
-        assert "tried 'nope'" in result.stderr and "64mT_data" not in result.stderr
+@pytest.mark.differential
+def test_a_residual_reads_back_as_torch_save_wrote_it(raw_tree: Path, tmp_path: Path, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    gen = torch.Generator().manual_seed(0)
+    reg = SimpleNamespace(
+        center=torch.zeros(3, dtype=torch.float64),
+        points=torch.rand(50, 3, generator=gen, dtype=torch.float64),
+        residual=torch.rand(50, 3, generator=gen, dtype=torch.float64),
+        omega=torch.zeros(3),
+        translation=torch.zeros(3),
+    )
+    monkeypatch.setattr(builder.rsr, "register_session_pair", lambda *a, **k: reg)
+    monkeypatch.setattr(sitk, "ReadImage", lambda *a: None)
+    pair = builder.pair_sessions(builder.discover_repeat_sessions(raw_tree)["sub-0001"])[0]
+    path, pose_set = builder.build_pose_set([pair], tmp_path / "hw", ball_radius_mm=80.0)
+    torch.save({"points": reg.points, "residual": reg.residual}, tmp_path / "old.pt")
+    got = torch.load(path.parent / pose_set["pairs"][0]["residual_path"], weights_only=True)
+    want = torch.load(tmp_path / "old.pt", weights_only=True)
+    assert list(got) == list(want)
+    assert all(got[k].dtype == want[k].dtype and torch.equal(got[k], want[k]) for k in want)

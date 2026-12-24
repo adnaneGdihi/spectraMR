@@ -2,20 +2,21 @@
 
 from __future__ import annotations
 
+import numpy as np
 import pandas as pd
-from PIL import Image
 
 from spectramr.infrastructure.reporting.dashboard.catalog import (
     catalog_page,
     catalog_page_from_disk,
 )
+from tests.utils.png_fixture import write_png
 
 
 def _tree(root):
     (root / "figures").mkdir(parents=True)
     (root / "tables").mkdir()
     for fid in ("cmp_mosaic", "fig_1_2_learning_curves", "ksd_certificate"):
-        Image.new("RGB", (64, 32)).save(root / "figures" / f"{fid}.png")
+        write_png(root / "figures" / f"{fid}.png", np.zeros((32, 64, 3), np.uint8))
     pd.DataFrame({"arm": ["a"], "psnr": [30.0]}).to_csv(
         root / "tables" / "tab_2_1_main_results.csv", index=False
     )

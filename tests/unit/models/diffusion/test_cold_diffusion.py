@@ -1,3 +1,4 @@
+from typing import Any, cast
 from unittest.mock import MagicMock
 
 import pytest
@@ -271,3 +272,83 @@ class TestProgressiveMaskDirection:
             half = 0.5 * x.abs().sum().item()
             assert (random_branch > half) is expect_more
             assert (fixed_branch > half) is expect_more
+
+
+class TestColdDiffusionDeviceContract:
+    """The device comes from ``core.compute_device``, never from ``torch.cuda.is_available()``."""
+
+    def test_unspecified_device_raises_on_a_host_without_an_accelerator(self, monkeypatch):
+        from spectramr.core.compute_device import AcceleratorRequiredError
+
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        monkeypatch.delenv("FORCE_CPU", raising=False)
+        with pytest.raises(AcceleratorRequiredError):
+            ColdDiffusion(timesteps=4)
+
+    def test_explicit_cpu_is_honoured(self, monkeypatch):
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        assert ColdDiffusion(timesteps=4, device="cpu").device == "cpu"
+
+    def test_cuda_request_without_cuda_raises(self, monkeypatch):
+        from spectramr.core.compute_device import AcceleratorRequiredError
+
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        with pytest.raises(AcceleratorRequiredError):
+            ColdDiffusion(timesteps=4, device="cuda")
+
+
+class _SteppedAccelerator:
+    """A mask that depends on the timestep, and counts how often it is built."""
+
+    def __init__(self):
+        self.calls = []
+
+    def get_acceleration_mask(self, shape, timestep, device):
+        self.calls.append(int(timestep))
+        mask = torch.zeros(shape, device=device)
+        mask[..., : max(1, shape[-1] - int(timestep) % shape[-1])] = 1.0
+        return mask
+
+
+def test_kspace_mask_degrade_matches_the_per_sample_loop_and_builds_one_mask_per_timestep():
+    accelerator = _SteppedAccelerator()
+    cd = ColdDiffusion(
+        timesteps=100,
+        degradation_type="kspace_mask",
+        accelerator=cast(Any, accelerator),
+        device="cpu",
+    )
+    x = torch.randn(5, 2, 8, 16)
+    t = torch.tensor([3, 7, 3, 7, 3])
+    expected = torch.zeros_like(x)
+    for i in range(x.shape[0]):
+        expected[i] = x[i] * accelerator.get_acceleration_mask(x.shape[1:], t[i].item(), x.device)
+    accelerator.calls.clear()
+
+    out = cd._degrade(x, t)
+
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    assert sorted(accelerator.calls) == [3, 7]
+
+
+def test_blur_degrade_matches_the_per_sample_loop_including_the_unblurred_samples():
+    cd = ColdDiffusion(timesteps=100, degradation_type="blur", device="cpu")
+    x = torch.randn(4, 2, 40, 40)
+    t = torch.tensor([0, 30, 99, 60])
+    sigma = 5.0 * t.float() / cd.timesteps
+    expected = torch.zeros_like(x)
+    for b in range(x.shape[0]):
+        s = sigma[b].item()
+        if s <= 1e-3:
+            expected[b] = x[b]
+            continue
+        k = torch.arange(21).float() - 10
+        k = torch.exp(-(k**2) / (2 * s**2))
+        k = k / k.sum()
+        weight = (k[:, None] * k[None, :]).expand(2, 1, 21, 21)
+        expected[b] = torch.nn.functional.conv2d(x[b : b + 1], weight, padding=10, groups=2)[0]
+
+    out = cd.gaussian_blur(x, t)
+
+    torch.testing.assert_close(out, expected, rtol=1e-5, atol=1e-6)
+    assert torch.equal(out[0], x[0])

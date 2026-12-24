@@ -29,7 +29,7 @@ import torch.nn as nn
 
 _GAN = {"enable_adversarial": True, "lambda_adv": 1.0, "gan_loss_type": "lsgan"}
 _BASE: dict = {
-    "image_losses": [{"name": "mse", "weight": 1.0, "enabled": True}],
+    "image_losses": [{"name": "l2", "weight": 1.0, "enabled": True}],
     "kspace_losses": [],
     "complex_losses": [],
     "policy": {"output_domain": "image"},

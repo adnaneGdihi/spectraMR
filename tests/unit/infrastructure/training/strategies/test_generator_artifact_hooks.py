@@ -17,6 +17,9 @@ from spectramr.infrastructure.training.strategies.mixins.model_validation import
 )
 from spectramr.models.factories.model_factory import ModelFactory
 
+# Importing the module registers the generator; run alone, nothing else imports it.
+from spectramr.models.generators import artifact_aware_augmentation  # noqa: F401
+
 BLOCK = {
     "artifacts": {
         "complex_gaussian": {"probability": 1.0, "severity": [0.5, 0.5]},

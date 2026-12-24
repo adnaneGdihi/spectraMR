@@ -18,9 +18,13 @@ from spectramr.infrastructure.training.strategies.mixins.validation_context impo
     SUPPLIED_FIELDS,
     alternate_input,
     batch_tensor,
-    coil_maps,
     context_metric_names,
     flatten_like,
+    heldout_presence,
+    heldout_repetitions,
+)
+from spectramr.infrastructure.training.strategies.mixins.validation_measurement import (
+    coil_maps,
     project_prediction,
 )
 
@@ -51,6 +55,26 @@ class TestRouting:
     def test_a_metric_needing_a_reconstructor_is_routed(self) -> None:
         assert "reconstructor" in SUPPLIED_FIELDS
         assert context_metric_names(_computer(["fmrs"])) == ("fmrs",)
+
+    def test_the_noise_covariance_metrics_are_routed_and_need_the_caller_s_covariance(self) -> None:
+        from spectramr.core.metrics.computer import ValidationMetricsComputer
+        from spectramr.core.metrics.types import ValidationMetricsConfig
+        from spectramr.infrastructure.training.strategies.mixins.validation_context_metrics import (
+            compute_context_metrics,
+        )
+
+        names = ["unobservable_error_fraction", "unobservable_white_fraction"]
+        assert "noise_cov" in SUPPLIED_FIELDS
+        assert context_metric_names(_computer(names)) == tuple(names)
+        computer = ValidationMetricsComputer(ValidationMetricsConfig.from_dict({"metrics": names}))
+        kspace = as_interleaved(_complex(1, 4, 8, 8, seed=6))
+        batch = {"mask": torch.ones(1, 1, 8, 8)}
+        model = types.SimpleNamespace(input_type="kspace", output_type="kspace")
+        with pytest.raises(ValueError, match="noise covariance"):
+            compute_context_metrics(
+                computer, tuple(names), kspace, kspace, kspace, batch, model, lambda x: x,
+                signal_domain="kspace",
+            )
 
     def test_the_held_out_line_metric_is_routed(self) -> None:
         assert "mask" in SUPPLIED_FIELDS
@@ -98,6 +122,12 @@ class TestShapes:
         with pytest.raises(ValueError, match="square-pads"):
             flatten_like(torch.zeros(2, 3, 4, 5), torch.zeros(2, 6, 4, 4), name="probe")
 
+    def test_a_volumetric_models_field_keeps_its_depth(self) -> None:
+        volume, like = torch.rand(1, 1, 4, 5, 3), torch.zeros(1, 2, 4, 5, 3)
+        assert torch.equal(flatten_like(volume, like, name="probe"), volume)
+        with pytest.raises(ValueError, match="square-pads"):
+            flatten_like(volume[..., :2], like, name="probe")
+
     def test_a_complex_input_alt_arrives_interleaved(self) -> None:
         alt = _complex(2, 4, 8, 8, 1, seed=1)
         out = alternate_input({"input_alt": alt}, torch.zeros(2, 8, 8, 8))
@@ -106,6 +136,24 @@ class TestShapes:
     def test_an_input_alt_in_another_layout_raises(self) -> None:
         with pytest.raises(ValueError, match="does not match input"):
             alternate_input({"input_alt": torch.zeros(2, 4, 8, 8)}, torch.zeros(2, 8, 8, 8))
+
+    def test_heldout_repetitions_arrive_in_the_targets_layout(self) -> None:
+        a = _complex(2, 4, 8, 8, 1, seed=2)
+        out = heldout_repetitions({"heldout_a": as_interleaved(a[..., 0])[..., None]}, a[..., 0])
+        assert set(out) == {"heldout_a"} and torch.equal(out["heldout_a"], a[..., 0])
+        assert heldout_repetitions({}, torch.zeros(2, 8, 8, 8)) == {}
+
+    def test_the_presence_flag_spreads_over_each_subjects_slices(self) -> None:
+        flag = torch.tensor([True, False])
+        out = heldout_presence({"heldout_b_present": flag}, torch.zeros(6, 8, 8, 8))
+        assert out.tolist() == [1.0, 1.0, 1.0, 0.0, 0.0, 0.0]
+        assert heldout_presence({}, torch.zeros(2, 8, 8, 8)) is None
+        with pytest.raises(ValueError, match="one per subject"):
+            heldout_presence({"heldout_b_present": flag}, torch.zeros(3, 8, 8, 8))
+
+    def test_a_heldout_repetition_in_another_layout_raises(self) -> None:
+        with pytest.raises(ValueError, match="target's layout"):
+            heldout_repetitions({"heldout_b": torch.zeros(2, 6, 8, 8)}, torch.zeros(2, 8, 8, 8))
 
 
 class TestProjection:
@@ -137,7 +185,7 @@ class TestComputeContextMetrics:
         return computer, prediction, batch, model
 
     def test_the_domain_is_an_explicit_argument(self) -> None:
-        from spectramr.infrastructure.training.strategies.mixins.validation_context import (
+        from spectramr.infrastructure.training.strategies.mixins.validation_context_metrics import (
             compute_context_metrics,
         )
 
@@ -153,9 +201,52 @@ class TestComputeContextMetrics:
         )
         assert float(out["val_rep_variance"]) > 0
 
+    def test_the_cross_error_reads_the_second_repetition_from_the_batch(self) -> None:
+        from spectramr.core.metrics.computer import ValidationMetricsComputer
+        from spectramr.core.metrics.types import ValidationMetricsConfig
+        from spectramr.infrastructure.training.strategies.mixins.validation_context_metrics import (
+            compute_context_metrics,
+        )
+
+        assert "alt_kspace" in SUPPLIED_FIELDS
+        computer = ValidationMetricsComputer(
+            ValidationMetricsConfig.from_dict({"metrics": ["rep_cross_error"]})
+        )
+        _, prediction, batch, _ = self._args()
+        args = (computer, ("rep_cross_error",), prediction, prediction, prediction, batch)
+        kspace_model = types.SimpleNamespace(input_type="kspace", output_type="kspace")
+        out = compute_context_metrics(*args, kspace_model, lambda x: x, signal_domain="kspace")
+        assert "val_rep_cross_error" in out
+        image_model = types.SimpleNamespace(input_type="image", output_type="image")
+        with pytest.raises(ValueError, match="second repetition in k-space"):
+            compute_context_metrics(*args, image_model, lambda x: x, signal_domain="kspace")
+
+    def test_the_measurement_and_repetition_are_read_in_the_loaded_layout(self) -> None:
+        """The model's input is a converted image; ``input_alt`` and y stay as the loader served them."""
+        from spectramr.core.metrics.computer import ValidationMetricsComputer
+        from spectramr.core.metrics.types import ValidationMetricsConfig
+        from spectramr.infrastructure.training.strategies.mixins.validation_context_metrics import (
+            compute_context_metrics,
+        )
+
+        computer = ValidationMetricsComputer(
+            ValidationMetricsConfig.from_dict({"metrics": ["rep_cross_error"]})
+        )
+        _, prediction, batch, _ = self._args()
+        loaded = as_interleaved(_complex(2, 4, 6, 10, seed=6))
+        prepared = torch.rand(2, 1, 6, 10)  # what an image model is fed after kspace_to_image
+        model = types.SimpleNamespace(input_type="kspace", output_type="kspace")
+        args = (computer, ("rep_cross_error",), prediction, prediction, prepared, batch, model)
+        with pytest.raises(ValueError):
+            compute_context_metrics(*args, lambda x: x, signal_domain="kspace")
+        out = compute_context_metrics(
+            *args, lambda x: x, signal_domain="kspace", loaded_input=loaded
+        )
+        assert "val_rep_cross_error" in out
+
     def test_pred_alt_equal_to_the_prediction_raises(self) -> None:
         """Planted: a forward that returns the same tensor for both repetitions."""
-        from spectramr.infrastructure.training.strategies.mixins.validation_context import (
+        from spectramr.infrastructure.training.strategies.mixins.validation_context_metrics import (
             compute_context_metrics,
         )
 
@@ -174,7 +265,7 @@ class TestComputeContextMetrics:
         """
         import torch
 
-        from spectramr.infrastructure.training.strategies.mixins.validation_context import (
+        from spectramr.infrastructure.training.strategies.mixins.validation_context_metrics import (
             compute_context_metrics,
         )
 
@@ -193,7 +284,7 @@ class TestModelRerunMetrics:
     def _run(self, rank_transform: bool, input_type: str = "image") -> dict[str, float]:
         from spectramr.core.metrics.computer import ValidationMetricsComputer
         from spectramr.core.metrics.types import ValidationMetricsConfig
-        from spectramr.infrastructure.training.strategies.mixins.validation_context import (
+        from spectramr.infrastructure.training.strategies.mixins.validation_context_metrics import (
             compute_context_metrics,
         )
         from spectramr.models.encoders.mcgi_encoder import MCGIEncoder
@@ -227,7 +318,7 @@ class TestSamplingMask:
     def _call(self, batch):
         from spectramr.core.metrics.computer import ValidationMetricsComputer
         from spectramr.core.metrics.types import ValidationMetricsConfig
-        from spectramr.infrastructure.training.strategies.mixins.validation_context import (
+        from spectramr.infrastructure.training.strategies.mixins.validation_context_metrics import (
             compute_context_metrics,
         )
 
@@ -291,7 +382,7 @@ class TestScoringMapsAreTheBatchMaps:
 
     def _context(self, batch, prediction, target, names) -> dict[str, float]:
         from spectramr.core.metrics.computer import create_validation_metrics_computer
-        from spectramr.infrastructure.training.strategies.mixins.validation_context import (
+        from spectramr.infrastructure.training.strategies.mixins.validation_context_metrics import (
             compute_context_metrics,
         )
 
@@ -329,3 +420,91 @@ class TestScoringMapsAreTheBatchMaps:
         assert got["val_reference_noise_corrected_mse"] == pytest.approx(
             float(metric(prediction, target, context=ctx)), rel=1e-5
         )
+
+
+class TestMeasurementOperands:
+    """``data.coils.keep_measurement``: y, mask and maps on the acquisition grid, any input_type."""
+
+    def _batch(self, height: int = 6, width: int = 8, pad: int = 2) -> dict:
+        y = as_interleaved(_complex(2, 3, height, width, seed=7)).unsqueeze(-1)  # (B, 2C, H, W, 1)
+        mask = torch.nn.functional.pad(torch.ones(2, 1, height, width), (pad // 2, pad // 2))
+        return {
+            "measured_kspace": y,
+            "mask": mask,  # already square-padded by the loop, as on a TrainingBatch
+            "sensitivity_complex": _complex(2, 3, height, width, seed=8).unsqueeze(-1),
+            "measurement_grid": torch.tensor([[height, width], [height, width]]),
+        }
+
+    def test_absent_without_the_marker(self) -> None:
+        from spectramr.infrastructure.training.strategies.mixins.validation_measurement import (
+            measurement_operands,
+        )
+
+        batch = self._batch()
+        del batch["measurement_grid"]
+        assert measurement_operands(batch, torch.zeros(2, 1, 6, 10)) is None
+
+    def test_operands_sit_on_the_grid_and_the_window_inverts_the_pad(self) -> None:
+        from spectramr.infrastructure.training.strategies.mixins.validation_measurement import (
+            measurement_operands,
+        )
+
+        batch = self._batch()
+        kept = measurement_operands(batch, torch.zeros(2, 1, 6, 10))
+        assert kept.window == (0, 1, 6, 8)
+        assert kept.y_kspace.shape == (2, 3, 6, 8) and torch.is_complex(kept.y_kspace)
+        assert kept.mask.shape == (2, 1, 6, 8) and bool((kept.mask == 1).all())
+        assert kept.crop(torch.zeros(2, 1, 6, 10)).shape == (2, 1, 6, 8)
+
+    def test_a_missing_operand_raises(self) -> None:
+        from spectramr.infrastructure.training.strategies.mixins.validation_measurement import (
+            measurement_operands,
+        )
+
+        batch = self._batch()
+        del batch["sensitivity_complex"]
+        with pytest.raises(ValueError, match="sensitivity_complex"):
+            measurement_operands(batch, torch.zeros(2, 1, 6, 10))
+
+    @pytest.mark.parametrize("pad", [0, 2], ids=["unpadded", "loop_square_pad"])
+    def test_an_image_arm_gets_y_from_the_kept_measurement(self, pad) -> None:
+        """The maps the metric sees come from the kept operands, padded with the image."""
+        from spectramr.infrastructure.training.strategies.mixins.validation_context_metrics import (
+            compute_context_metrics,
+        )
+
+        seen = {}
+
+        def compute(prediction, target, only, context):
+            seen["y"], seen["maps"] = context.y_kspace, context.coil_maps
+            return {}
+
+        computer = types.SimpleNamespace(compute=compute)
+        image = torch.rand(2, 1, 6, 8 + pad)
+        model = types.SimpleNamespace(input_type="image", output_type="image")
+        batch = self._batch(pad=pad)
+        compute_context_metrics(
+            computer, ("null_space_residual",), image, image, image, batch, model,
+            lambda x: x, signal_domain="image",
+        )
+        assert seen["y"].shape == (2, 3, 6, 8)
+        assert seen["maps"].shape == (2, 3, 6, 8 + pad)
+        left = pad // 2
+        torch.testing.assert_close(
+            seen["maps"][..., left : left + 8], batch["sensitivity_complex"][..., 0]
+        )
+        if pad:
+            assert float(seen["maps"][..., :left].abs().max()) == 0.0
+        del batch["measurement_grid"]
+        if pad:
+            with pytest.raises(ValueError, match="sensitivity_complex"):
+                compute_context_metrics(
+                    computer, ("null_space_residual",), image, image, image, batch, model,
+                    lambda x: x, signal_domain="image",
+                )
+        else:
+            compute_context_metrics(
+                computer, ("null_space_residual",), image, image, image, batch, model,
+                lambda x: x, signal_domain="image",
+            )
+            assert seen["y"] is None

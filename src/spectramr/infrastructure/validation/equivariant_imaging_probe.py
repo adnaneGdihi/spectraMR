@@ -88,9 +88,9 @@ def _rep_mask(config: Any) -> torch.Tensor | None:
     R fallback reads the compressed-sensing default, not the transform's R. The
     support is the whole axis; the partial-FOV band is data, not configuration.
     """
-    from spectramr.data.transforms.complementary_rep_masking import draw_rep_masks
-    from spectramr.data.transforms.registry import build_transform
-    from spectramr.data.transforms.rep_mask_patterns import CARTESIAN_1D, draw_rep_masks_2d
+    from spectramr.data.chain.registry import build_transform
+    from spectramr.data.rep_mask_lines import draw_rep_masks
+    from spectramr.data.rep_mask_patterns import CARTESIAN_1D, draw_rep_masks_2d
 
     data = getattr(config, "data", None)
     entries = getattr(getattr(data, "processing", None), "transforms", None) or []
@@ -117,8 +117,7 @@ def _rep_mask(config: Any) -> torch.Tensor | None:
 
 def _build_model(config: Any) -> torch.nn.Module:
     """Instantiate the configured recon model (signature-filtered kwargs)."""
-    import inspect
-
+    from spectramr.models.constructor_filter import declared_constructor_kwargs
     from spectramr.models.init_registry import populate_model_registry
     from spectramr.models.registry import get_model_class
 
@@ -131,14 +130,7 @@ def _build_model(config: Any) -> torch.nn.Module:
         "out_channels": getattr(config.model, "out_channels", 2),
         **model_kwargs,
     }
-    try:
-        sig = inspect.signature(cls.__init__)
-        accepts_var_kw = any(p.kind == p.VAR_KEYWORD for p in sig.parameters.values())
-        if not accepts_var_kw:
-            candidate = {k: v for k, v in candidate.items() if k in sig.parameters}
-    except (TypeError, ValueError):
-        pass
-    return cls(**candidate)
+    return cls(**declared_constructor_kwargs(cls, candidate, site="equivariant_imaging_probe"))
 
 
 def ei_forward_probe(config: Any, device: str = "cpu") -> ProbeResult:

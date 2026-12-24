@@ -10,12 +10,10 @@ The five sites the audit flagged are all now routed through the SSOT:
 - ``src/pipelines/parallel.py:_apply_distributed_samplers`` — delegates to
   ``spectramr.data.builders.data_loader_builder.wrap_with_distributed_sampler``.
 - ``src/cli/app.py:_load_clean_volumes_from_pt`` — delegates to
-  ``spectramr.data.datasets.meta_eval_clean_refs.load_clean_volumes``.
-- ``src/cli/app.py:_load_clean_volumes_from_h5`` — imports
-  ``synthesize_pseudo_gt`` from ``spectramr.data.datasets.pseudo_gt_reference``
+  ``spectramr.data.sources.meta_eval_clean_refs.load_clean_volumes``.
+- ``data/datasets/meta_eval_clean_refs.py:load_clean_volumes_from_h5`` — imports
+  ``synthesize_pseudo_gt`` from ``spectramr.data.pseudo_gt_reference``
   instead of ``scripts.sim2rank.ground_truth``; the physics module opens no file.
-- ``src/infrastructure/inference/streaming_inference.py`` — uses
-  ``spectramr.data.io_strategies.lazy_load_nifti`` instead of ``nibabel.load``.
 """
 
 from __future__ import annotations
@@ -36,11 +34,11 @@ def test_pipelines_make_no_longer_instantiates_dataloader_directly() -> None:
     assert "DataPipelineDirector" in src
 
 
-def test_pipelines_parallel_no_longer_instantiates_dataloader_directly() -> None:
-    """``_apply_distributed_samplers`` delegates to the builder SSOT."""
-    from spectramr.pipelines import parallel
+def test_distributed_sampler_wrap_does_not_instantiate_dataloader_directly() -> None:
+    """``_wrap_with_distributed_samplers`` delegates to the builder SSOT."""
+    from spectramr.infrastructure.distributed import strategies
 
-    src = inspect.getsource(parallel._apply_distributed_samplers)
+    src = inspect.getsource(strategies._wrap_with_distributed_samplers)
     # Allow type-annotation mentions; check for the constructor call only.
     assert "DataLoader(\n" not in src and " DataLoader(" not in src
     assert "wrap_with_distributed_sampler" in src
@@ -48,22 +46,22 @@ def test_pipelines_parallel_no_longer_instantiates_dataloader_directly() -> None
 
 def test_cli_meta_eval_pt_loader_delegates_to_dataset_ssot() -> None:
     """The CLI's ``.pt`` clean-refs path imports from the canonical dataset."""
-    from spectramr.cli import app
+    from spectramr.cli.commands import meta_evaluate_inputs
 
-    src = inspect.getsource(app._load_clean_volumes_from_pt)
+    src = inspect.getsource(meta_evaluate_inputs._load_clean_volumes_from_pt)
     # No raw torch.load here any more.
     assert "torch.load(" not in src
     assert "load_clean_volumes" in src
-    assert "spectramr.data.datasets.meta_eval_clean_refs" in src
+    assert "spectramr.data.sources.meta_eval_clean_refs" in src
 
 
 def test_cli_h5_loader_imports_pseudo_gt_from_the_data_layer() -> None:
     """The CLI's H5 path imports ``synthesize_pseudo_gt`` from ``data/`` (rule 7)."""
-    from spectramr.cli import app
+    from spectramr.data.sources import meta_eval_clean_refs
 
-    src = inspect.getsource(app._load_clean_volumes_from_h5)
+    src = inspect.getsource(meta_eval_clean_refs.load_clean_volumes_from_h5)
     assert (
-        "from spectramr.data.datasets.pseudo_gt_reference import synthesize_pseudo_gt"
+        "from spectramr.data.pseudo_gt_reference import synthesize_pseudo_gt"
         in src
     )
 
@@ -71,9 +69,9 @@ def test_cli_h5_loader_imports_pseudo_gt_from_the_data_layer() -> None:
 def test_synthesize_pseudo_gt_canonical_home() -> None:
     """``synthesize_pseudo_gt`` lives in ``data/``; the physics module keeps no file read."""
     import spectramr.infrastructure.physics.m4raw_pseudo_gt as physics
-    from spectramr.data.datasets.pseudo_gt_reference import synthesize_pseudo_gt
+    from spectramr.data.pseudo_gt_reference import synthesize_pseudo_gt
 
-    assert synthesize_pseudo_gt.__module__ == "spectramr.data.datasets.pseudo_gt_reference"
+    assert synthesize_pseudo_gt.__module__ == "spectramr.data.pseudo_gt_reference"
     assert "h5py" not in inspect.getsource(physics)
     assert not hasattr(physics, "synthesize_pseudo_gt")
 
@@ -84,27 +82,18 @@ def test_scripts_ground_truth_is_thin_shim() -> None:
     from scripts.sim2rank.ground_truth import (
         synthesize_pseudo_gt as legacy,
     )
-    from spectramr.data.datasets.pseudo_gt_reference import (
+    from spectramr.data.pseudo_gt_reference import (
         synthesize_pseudo_gt as canonical,
     )
 
     assert legacy is canonical
 
 
-def test_streaming_inference_uses_io_strategies_for_nifti() -> None:
-    """``streaming_inference.py`` no longer imports ``nibabel`` directly."""
-    from spectramr.infrastructure.inference import streaming_inference
-
-    src = inspect.getsource(streaming_inference)
-    assert "import nibabel" not in src
-    assert "lazy_load_nifti" in src
-
-
 def test_meta_eval_dataset_round_trips_pt_files(tmp_path: Path) -> None:
     """End-to-end smoke: build the dataset on a tmp dir of ``.pt`` files."""
     import torch
 
-    from spectramr.data.datasets.meta_eval_clean_refs import load_clean_volumes
+    from spectramr.data.sources.meta_eval_clean_refs import load_clean_volumes
 
     for i in range(3):
         torch.save(torch.randn(1, 4, 4), tmp_path / f"subj_{i}.pt")
@@ -121,7 +110,7 @@ def test_meta_eval_dataset_handles_dict_payloads(tmp_path: Path) -> None:
     """Dict payloads with ``image`` / ``clean`` keys are unwrapped."""
     import torch
 
-    from spectramr.data.datasets.meta_eval_clean_refs import load_clean_volumes
+    from spectramr.data.sources.meta_eval_clean_refs import load_clean_volumes
 
     torch.save({"image": torch.randn(1, 4, 4)}, tmp_path / "with_image.pt")
     torch.save({"clean": torch.randn(1, 4, 4)}, tmp_path / "with_clean.pt")
@@ -135,7 +124,7 @@ def test_meta_eval_dataset_skips_non_tensor_payloads(tmp_path: Path) -> None:
     """Files whose payload isn't a tensor (after dict-unwrap) are silently skipped."""
     import torch
 
-    from spectramr.data.datasets.meta_eval_clean_refs import load_clean_volumes
+    from spectramr.data.sources.meta_eval_clean_refs import load_clean_volumes
 
     torch.save({"image": torch.randn(1, 4, 4)}, tmp_path / "ok.pt")
     torch.save({"image": "not_a_tensor"}, tmp_path / "bad.pt")
@@ -146,20 +135,22 @@ def test_meta_eval_dataset_skips_non_tensor_payloads(tmp_path: Path) -> None:
 
 def test_meta_eval_dataset_raises_on_missing_dir(tmp_path: Path) -> None:
     """Missing directory raises ``FileNotFoundError`` (no silent fallback)."""
-    from spectramr.data.datasets.meta_eval_clean_refs import MetaEvalCleanRefsDataset
+    from spectramr.data.sources.meta_eval_clean_refs import MetaEvalCleanRefsDataset
 
     with pytest.raises(FileNotFoundError):
         MetaEvalCleanRefsDataset(tmp_path / "does_not_exist")
 
 
-def test_layering_lint_phase4_check_passes() -> None:
-    """The lint script's ``no direct DataLoader outside src/data/`` check is green."""
+def test_dataloader_construction_gate_passes() -> None:
+    """The gate that owns ``no direct DataLoader outside src/data/`` is green on this tree."""
     import subprocess
+    import sys
 
     repo_root = Path(__file__).resolve().parents[2]
     result = subprocess.run(
-        ["bash", str(repo_root / "scripts" / "ci" / "check_layering.sh")],
-        capture_output=True, text=True, timeout=60,
+        [sys.executable, str(repo_root / "scripts" / "ci" / "check_dataloader_construction_ssot.py")],
+        capture_output=True, text=True, timeout=120,
     )
     output = result.stdout + result.stderr
-    assert "PASS  no direct DataLoader outside src/data/" in output, output
+    assert result.returncode == 0, output
+    assert "DataLoader construction SSOT: OK" in output, output

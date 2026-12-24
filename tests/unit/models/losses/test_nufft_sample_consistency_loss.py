@@ -54,14 +54,13 @@ def test_a_perfect_reconstruction_scores_zero() -> None:
     assert float(NUFFTSampleConsistencyLoss()(x0, x0, sample_measurement=measurement)) < 1e-4
 
 
-def test_the_gridded_state_is_not_sample_consistent() -> None:
-    """Gridding is one adjoint step, so ``x_t`` does not reproduce its own samples.
-
-    This is the gap the term exists to close; a zero here would mean the
-    non-Cartesian arm had nothing to learn.
-    """
+def test_the_least_squares_state_nearly_reproduces_its_samples() -> None:
+    """``x_t`` is the least-squares estimate of its samples, so it scores far below a 10%
+    amplitude error; what the model still has to learn is the unmeasured k-space."""
     x0, x_t, measurement = _degrade(2)
-    assert float(NUFFTSampleConsistencyLoss()(x_t, x0, sample_measurement=measurement)) > 1e-3
+    loss = NUFFTSampleConsistencyLoss()
+    state = float(loss(x_t, x0, sample_measurement=measurement))
+    assert state < 0.1 * float(loss(0.9 * x0, x0, sample_measurement=measurement))
 
 
 def test_unacquired_samples_carry_no_weight() -> None:
@@ -94,11 +93,14 @@ def test_unacquired_samples_carry_no_weight() -> None:
 
 
 def test_the_value_is_comparable_across_rungs() -> None:
-    """Normalising by the acquired count keeps rungs on one scale."""
+    """Normalising by the acquired count keeps rungs on one scale.
+
+    Scored on a fixed 10% amplitude error: ``x_t`` itself fits its samples by construction.
+    """
     scores = [
         float(
             NUFFTSampleConsistencyLoss()(
-                _degrade(r)[1], _degrade(r)[0], sample_measurement=_degrade(r)[2]
+                0.9 * _degrade(r)[0], _degrade(r)[0], sample_measurement=_degrade(r)[2]
             )
         )
         for r in range(len(LADDER))
@@ -162,7 +164,7 @@ def test_coil_count_disagreement_raises() -> None:
 
 def _log_scaled_measurement() -> tuple[torch.Tensor, object]:
     """A compressed x_0 and the LINEAR measurement a log-scaled process publishes."""
-    from spectramr.data.transforms.normalization import compress_kspace_log
+    from spectramr.data.normalization.kspace_log import compress_kspace_log
 
     process = NonCartesianSpokeProcess(
         num_spokes=128,

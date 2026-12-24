@@ -9,10 +9,11 @@ Formerly located in composite.py, extracted during Phase 5 cleanup.
 import torch
 import torch.nn as nn
 
+from spectramr.models.losses.missing_input import zero_or_raise
 from spectramr.models.losses.registry import register_loss
 
 
-@register_loss(name="deep_supervision", aliases=["DeepSupervisionLoss"])
+@register_loss(name="deep_supervision")
 class DeepSupervisionLoss(nn.Module):
     r"""Computes loss on intermediate layer outputs to improve gradient flow.
 
@@ -35,12 +36,6 @@ class DeepSupervisionLoss(nn.Module):
         \mathcal{L}_{DeepSupervision} = w \sum_{l} \mathcal{L}_{base}(\hat{y}^{(l)}, y)"""
 
     def __init__(self, base_loss_fn: nn.Module | None = None, weight: float = 0.1) -> None:
-        """__init__.
-
-        Args:
-            base_loss_fn (nn.Module): Description.
-            weight (float): Description.
-        """
         super().__init__()
         self.base_loss_fn = base_loss_fn if base_loss_fn is not None else nn.L1Loss()
         self.weight = weight
@@ -58,23 +53,14 @@ class DeepSupervisionLoss(nn.Module):
             target: Ground truth target with shape [B, C, H, W]
 
         Returns:
-            Total deep supervision loss (scalar tensor)
-
-        forward method for DeepSupervisionLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            intermediate_outputs (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Total deep supervision loss (scalar tensor)"""
         if not intermediate_outputs:
-            return torch.tensor(0.0, device=target.device, dtype=target.dtype)
+            return zero_or_raise(
+                self,
+                target,
+                missing="the generator returned no intermediate outputs",
+                opt_out="allow_missing_intermediates",
+            )
 
         total_loss = torch.tensor(0.0, device=target.device, dtype=target.dtype)
 

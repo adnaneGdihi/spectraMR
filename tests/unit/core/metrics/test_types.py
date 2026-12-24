@@ -132,10 +132,12 @@ def test_from_dict_custom_weight() -> None:
 
 
 def test_from_dict_none_returns_defaults() -> None:
-    """``from_dict(None)`` returns the documented psnr+ssim+mse default set."""
+    """``from_dict(None)`` returns the one default: the schema's default-on metrics."""
+    from spectramr.core.metrics.flag_map import default_metric_names
+
     cfg = ValidationMetricsConfig.from_dict(None)
-    names = {m.name for m in cfg.metrics}
-    assert names == {"psnr", "ssim", "mse"}
+    names = [m.name for m in cfg.metrics]
+    assert names == list(default_metric_names()) == ["mae", "mse", "psnr", "ssim"]
     assert cfg.primary_metric == "psnr"
 
 
@@ -176,7 +178,7 @@ def test_from_dict_declared_empty_metrics_builds_no_metrics(declared) -> None:
 def test_from_dict_undeclared_metrics_keeps_defaults(d) -> None:
     """No ``metrics`` value at all is the undeclared case: the documented default applies."""
     cfg = ValidationMetricsConfig.from_dict(d)
-    assert {m.name for m in cfg.metrics} == {"psnr", "ssim", "mse"}
+    assert {m.name for m in cfg.metrics} == {"mae", "mse", "psnr", "ssim"}
     assert cfg.primary_metric == d.get("primary_metric", "psnr")
 
 

@@ -1,4 +1,4 @@
-"""``core.metrics.reciprocal`` is a leaf, and ``import spectramr.pipelines.train`` stays light."""
+"""``core.metrics.reciprocal`` is a leaf, and ``import spectramr.pipelines.training.pipeline.run`` stays light."""
 
 import subprocess
 import sys
@@ -8,7 +8,7 @@ import pytest
 
 def _loaded(*modules: str) -> list[str]:
     code = (
-        f"import sys, spectramr.pipelines.train;print([m for m in {modules!r} if m in sys.modules])"
+        f"import sys, spectramr.pipelines.training.pipeline.run;print([m for m in {modules!r} if m in sys.modules])"
     )
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
     return eval(out.stdout.strip().splitlines()[-1])

@@ -54,12 +54,14 @@ import logging
 from collections.abc import Mapping
 from typing import Any
 
+from spectramr.core.memory_budget_declared import enforce_after_epoch0
+
 logger = logging.getLogger(__name__)
 
 #: The lifecycle contract, in the order a run drives it. ``base.py`` is the
 #: single declaring owner (D16 §4 step 1); this tuple is what the driver knows
 #: how to dispatch, and what the wiring tests enumerate.
-LIFECYCLE_HOOKS: tuple[str, ...] = (
+EPOCH_HOOKS: tuple[str, ...] = (
     "on_epoch_start",
     "on_epoch_end",
     "on_validation_start",
@@ -67,7 +69,7 @@ LIFECYCLE_HOOKS: tuple[str, ...] = (
 )
 
 
-class StrategyLifecycleDriver:
+class StrategyEpochHookDriver:
     """Fire a strategy's lifecycle hooks at the right boundaries, once each.
 
     The driver is cheap to poll: :meth:`begin_epoch` is called every iteration
@@ -89,6 +91,7 @@ class StrategyLifecycleDriver:
         self._started_epoch: int | None = None
         self._pending_epoch_end: int | None = None
         self._driven: set[str] = set()
+        self._budget_checked = False
         self._missing: set[str] = set()
 
     @property
@@ -158,7 +161,18 @@ class StrategyLifecycleDriver:
             return None
         self._pending_epoch_end = None
         self._dispatch("on_epoch_end", completed, dict(metrics or {}))
+        self._enforce_budget_once()
         return completed
+
+    def _enforce_budget_once(self) -> None:
+        # SPEC-LIFECYCLE-001 X8: the first completed epoch's measured peak against the declaration.
+        if self._budget_checked:
+            return
+        self._budget_checked = True
+        caps = getattr(self._strategy, "capabilities", None)
+        budget = getattr(caps, "compute_budget", None)
+        if budget is not None:
+            enforce_after_epoch0(budget.peak_memory_gb, self._strategy.device)
 
     def begin_validation(self) -> None:
         """Fire ``on_validation_start`` immediately before a validation pass."""

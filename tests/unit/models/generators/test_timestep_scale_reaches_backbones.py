@@ -32,10 +32,12 @@ def _generator(backbone: str, scale: str | None, **extra):
         base_channels=24,
         num_layers=2,
         attention_type="none",
-        backbone_type=backbone,
+        backbone={"type": backbone},
         condition_with_smaps=False,
         timesteps=T,
         dc_method="none",
+        reverse_dc="unconstrained",
+        reverse_sampling_mode="replace_freeze_dc",
         kspace_log_scaled=False,
         **({"force_pure_kspace": True, "image_size": (32, 32)}
            if backbone in {"kspace_ar", "kspace_masked"} else {}),
@@ -81,10 +83,13 @@ def _seen_timesteps(model) -> list[tuple[float, str, float | None]]:
     try:
         with torch.no_grad():
             # The v2 generator builds its geometry planes from the rung mask.
+            # swin_diff_rec and diff_varnet run their own DC and refuse a forward without it.
+            x = torch.randn(1, 2, 32, 32)
             model(
-                torch.randn(1, 2, 32, 32),
+                x,
                 timesteps=torch.tensor([STEP]),
                 mask=torch.ones(1, 1, 32, 32),
+                kspace_measured=x,
             )
     finally:
         for p in patches:

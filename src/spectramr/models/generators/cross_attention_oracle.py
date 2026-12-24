@@ -33,7 +33,9 @@ class MarkerCrossAttention(nn.Module):
 
     The marker residual ΔM = (corrupted_marker - ideal_marker) is a pure
     representation of the PSF and noise floor. This module encodes ΔM into
-    a degradation token and uses it to condition the anatomy reconstruction.
+    a 4x4 grid of degradation tokens (16 keys/values) that the anatomy tokens
+    attend over. A single key/value token would make the softmax an identity
+    and the output independent of the queries.
 
     Args:
         embed_dim: Embedding dimension for attention.
@@ -59,9 +61,8 @@ class MarkerCrossAttention(nn.Module):
             nn.GELU(),
             nn.GroupNorm(32, 128),
             nn.AdaptiveAvgPool2d((4, 4)),
-            nn.Flatten(),
-            nn.Linear(128 * 16, embed_dim),
         )
+        self.oracle_proj = nn.Linear(128, embed_dim)
 
         # Cross-attention: anatomy queries × degradation keys/values
         self.cross_attn = nn.MultiheadAttention(embed_dim, num_heads=num_heads, batch_first=True)
@@ -86,24 +87,10 @@ class MarkerCrossAttention(nn.Module):
             marker_residual: ΔM = corrupted_marker - ideal_marker [B, 2, H, W].
 
         Returns:
-            Conditioned features [B, N, D].
-
-        forward method for MarkerCrossAttention.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            anatomy_features (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            marker_residual (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Conditioned features [B, N, D]."""
         # Encode degradation from marker residual
-        degradation_token = self.oracle_encoder(marker_residual)  # [B, D]
-        degradation_token = degradation_token.unsqueeze(1)  # [B, 1, D]
+        degradation_map = self.oracle_encoder(marker_residual)  # [B, 128, 4, 4]
+        degradation_token = self.oracle_proj(degradation_map.flatten(2).transpose(1, 2))  # [B, 16, D]
 
         # Ensure anatomy features have sequence dimension
         if anatomy_features.dim() == 2:
@@ -145,7 +132,7 @@ class CrossAttentionOracleUNet(nn.Module):
         in_channels: Input channels (2 for real/imag).
         out_channels: Output channels (2 for real/imag).
         features: Feature dimensions per encoder level.
-        embed_dim: Cross-attention embedding dimension.
+        embedding_dim: Cross-attention embedding dimension.
         num_heads: Number of attention heads.
         oracle_channels: Channels for the marker residual (2 = real/imag).
         use_marker: ``False`` builds no cross-attention branch, so the network is the
@@ -157,7 +144,7 @@ class CrossAttentionOracleUNet(nn.Module):
         in_channels: int = 2,
         out_channels: int = 2,
         features: list[int] | None = None,
-        embed_dim: int = 256,
+        embedding_dim: int = 256,
         num_heads: int = 8,
         oracle_channels: int = 2,
         use_marker: bool = True,
@@ -172,7 +159,7 @@ class CrossAttentionOracleUNet(nn.Module):
             features = [32, 64, 128, 256]
 
         self.features = features
-        self.embed_dim = embed_dim
+        self.embed_dim = embedding_dim
 
         # ── Encoder ──
         self.encoders = nn.ModuleList()
@@ -191,13 +178,13 @@ class CrossAttentionOracleUNet(nn.Module):
         # ``cross_attention`` attribute and passes no marker, and no parameter idles.
         if use_marker:
             self.to_tokens = nn.AdaptiveAvgPool2d((4, 4))
-            self.token_proj = nn.Linear(bottleneck_ch * 16, embed_dim)
+            self.token_proj = nn.Linear(bottleneck_ch, embedding_dim)
             self.cross_attention = MarkerCrossAttention(
-                embed_dim=embed_dim,
+                embed_dim=embedding_dim,
                 num_heads=num_heads,
                 oracle_channels=oracle_channels,
             )
-            self.from_tokens = nn.Linear(embed_dim, bottleneck_ch * 16)
+            self.from_tokens = nn.Linear(embedding_dim, bottleneck_ch)
 
         # ── Decoder ──
         self.upconvs = nn.ModuleList()
@@ -213,7 +200,7 @@ class CrossAttentionOracleUNet(nn.Module):
         self.output_conv = nn.Conv2d(features[0], out_channels, kernel_size=1)
 
         # ── Latent head (for distillation) ──
-        self.latent_dim = embed_dim
+        self.latent_dim = embedding_dim
         self.latent_head = nn.Identity()  # Z_teacher = cross-attn output
 
         logger.info(
@@ -221,7 +208,7 @@ class CrossAttentionOracleUNet(nn.Module):
             in_channels,
             out_channels,
             features,
-            embed_dim,
+            embedding_dim,
             sum(p.numel() for p in self.parameters()),
         )
 
@@ -254,22 +241,7 @@ class CrossAttentionOracleUNet(nn.Module):
 
         Returns:
             Reconstruction [B, out_channels, H, W].
-            If return_latent: (reconstruction, Z_latent).
-
-        forward method for CrossAttentionOracleUNet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            marker_residual (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            return_latent (bool): Expected input tensor.
-
-        Returns:
-            torch.Tensor | tuple[torch.Tensor, torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            If return_latent: (reconstruction, Z_latent)."""
         # ── Encoder ──
         skip_connections = []
         h = x
@@ -286,18 +258,16 @@ class CrossAttentionOracleUNet(nn.Module):
         if marker_residual is not None and self.use_marker:
             # Spatial → tokens
             tokens = self.to_tokens(h)  # [B, C_b, 4, 4]
-            tokens = tokens.flatten(1)  # [B, C_b * 16]
-            tokens = self.token_proj(tokens)  # [B, embed_dim]
+            tokens = self.token_proj(tokens.flatten(2).transpose(1, 2))  # [B, 16, embed_dim]
 
             # Cross-attend with degradation
-            conditioned = self.cross_attention(tokens, marker_residual)
+            conditioned = self.cross_attention(tokens, marker_residual)  # [B, 16, embed_dim]
 
-            # Extract latent for distillation
-            z_latent = conditioned.squeeze(1)  # [B, embed_dim]
+            # Latent for distillation: token mean keeps the [B, embed_dim] contract
+            z_latent = conditioned.mean(dim=1)
 
             # Tokens → spatial
-            h_recon = self.from_tokens(z_latent)  # [B, C_b * 16]
-            h_recon = h_recon.view(B, C_b, 4, 4)
+            h_recon = self.from_tokens(conditioned).transpose(1, 2).reshape(B, C_b, 4, 4)
 
             # Upsample back to bottleneck spatial size
             h = h + F.interpolate(h_recon, size=(H_b, W_b), mode="bilinear", align_corners=False)

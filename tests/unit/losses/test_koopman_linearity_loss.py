@@ -45,8 +45,8 @@ class TestKoopmanLinearityLoss:
         # domain metadata recorded as "image"
         assert LossRegistry._loss_domains["koopman_linearity"]["domain"] == "image"
 
-    def test_registry_alias_resolves(self):
-        loss_fn = create_loss("koopman_dmd_residual")
+    def test_registry_lookup(self):
+        loss_fn = create_loss("koopman_linearity")
         assert isinstance(loss_fn, KoopmanLinearityLoss)
 
     # -- Primitive exercised --------------------------------------------------

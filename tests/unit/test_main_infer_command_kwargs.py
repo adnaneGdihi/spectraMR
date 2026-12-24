@@ -11,7 +11,11 @@ from __future__ import annotations
 
 import inspect
 
+import pytest
+
+from spectramr.config.schemas.seeds import RunSeedsSchema
 from spectramr.pipelines.infer import run_inference_pipeline
+from tests.unit.test_accelerator import restore_cudnn_flags  # noqa: F401  (fixture)
 from tests.utils.repo_scripts import require_repo_file
 
 
@@ -70,24 +74,6 @@ def test_main_infer_command_does_not_pass_banned_kwargs() -> None:
 # ── Determinism knob wiring (2026-06 determinism SSOT) ─────────────────
 
 
-def test_resolved_determinism_reads_training_knob() -> None:
-    """``main._resolved_determinism`` must honour config.training.deterministic."""
-    import types
-
-    from spectramr.main import _resolved_determinism
-
-    on = types.SimpleNamespace(training=types.SimpleNamespace(deterministic=True))
-    off = types.SimpleNamespace(training=types.SimpleNamespace(deterministic=False))
-    missing = types.SimpleNamespace(training=types.SimpleNamespace())
-    no_training = types.SimpleNamespace(training=None)
-
-    assert _resolved_determinism(on) is True
-    assert _resolved_determinism(off) is False
-    # Reproducible-by-default: absent knob means deterministic.
-    assert _resolved_determinism(missing) is True
-    assert _resolved_determinism(no_training) is True
-
-
 def test_infer_command_resolves_seed_and_determinism_from_config(
     monkeypatch, tmp_path
 ) -> None:
@@ -115,7 +101,8 @@ def test_infer_command_resolves_seed_and_determinism_from_config(
 
     with open(require_repo_file("experiments/inprogress/dummy/dummy_gan.yaml"), encoding="utf-8") as fh:
         raw = yaml.safe_load(fh)
-    raw.setdefault("training", {})["deterministic"] = False
+    raw.setdefault("training", {})["deterministic"] = "off"
+    raw["training"]["enable_cudnn"] = False
     # `seed` is a fact about the RUN. Both `training.seed` and the top-level `seed` were
     # retired to `run.seed` on 2026-07-31 with posture=raise, so a fixture declaring
     # either fails to construct.
@@ -125,9 +112,17 @@ def test_infer_command_resolves_seed_and_determinism_from_config(
 
     captured = {}
 
-    def fake_init(device, seed=None, rank=0, deterministic=True, *, pipeline="train"):
-        captured["init"] = (device, seed, deterministic)
+    def fake_init(
+        device,
+        plan=None,
+        *,
+        pipeline="train",
+        enable_cudnn=True,
+        **_policy,
+    ):
+        captured["init"] = (device, plan.master, plan.determinism)
         captured["pipeline"] = pipeline
+        captured["enable_cudnn"] = enable_cudnn
 
     monkeypatch.setattr(main_mod, "initialize_accelerator", fake_init)
     monkeypatch.setattr(
@@ -143,10 +138,11 @@ def test_infer_command_resolves_seed_and_determinism_from_config(
     )
     main_mod.infer_command(args)
 
-    assert captured["init"] == ("cpu", 777, False), (
+    assert captured["init"] == ("cpu", 777, "off"), (
         "infer_command must resolve seed/determinism from --config, "
         "not hardcode (42, deterministic=True)"
     )
+    assert captured["enable_cudnn"] is False, "training.enable_cudnn never reached infer"
     assert captured["pipeline"] == "infer", (
         "infer_command must tag the accelerator init with pipeline='infer'; it "
         "defaults to 'train', so dropping it would silently grade the inference "
@@ -159,7 +155,7 @@ def test_main_no_longer_hardcodes_cudnn_override() -> None:
 
     They overrode the cudnn policy AFTER ``initialize_accelerator`` on every
     command, making ``config.training.deterministic`` unreadable-by-design.
-    The policy now lives in ``initialize_accelerator(deterministic=...)``.
+    The policy now lives in ``SeedPlan.determinism``.
     """
     import inspect
 
@@ -168,3 +164,73 @@ def test_main_no_longer_hardcodes_cudnn_override() -> None:
     src = inspect.getsource(main_mod)
     assert "cudnn.benchmark = False" not in src
     assert "cudnn.deterministic = True" not in src
+
+
+@pytest.mark.usefixtures("restore_cudnn_flags")
+@pytest.mark.parametrize("pipeline", ["infer", "predict"])
+@pytest.mark.parametrize("declared", [False, None])
+def test_inference_preamble_applies_the_declared_cudnn_flag(
+    monkeypatch, tmp_path, pipeline, declared
+) -> None:
+    """``infer``/``predict`` take no ``--override``: the YAML key is the only source."""
+    import torch
+    import yaml
+
+    from spectramr.main import begin_inference_run
+
+    with open(require_repo_file("experiments/inprogress/dummy/dummy_gan.yaml"), encoding="utf-8") as fh:
+        raw = yaml.safe_load(fh)
+    if declared is not None:
+        raw.setdefault("training", {})["enable_cudnn"] = declared
+    cfg = tmp_path / "cfg.yaml"
+    cfg.write_text(yaml.safe_dump(raw), encoding="utf-8")
+
+    torch.backends.cudnn.enabled = declared is not None
+    _settings, device = begin_inference_run(cfg, "cpu", pipeline=pipeline)
+    assert str(device) == "cpu"
+    assert torch.backends.cudnn.enabled is (declared is None)
+    # The default determinism is off, so the autotuner runs wherever cuDNN does.
+    assert torch.backends.cudnn.benchmark is (declared is None)
+
+
+def test_infer_command_forwards_the_legacy_timesteps_assertion(monkeypatch, tmp_path) -> None:
+    """``--legacy-checkpoint-timesteps`` reaches the settings resolver and the pipeline's record."""
+    import argparse
+    import types
+
+    import spectramr.main as main_mod
+    from spectramr.infrastructure.validation import inference_settings
+
+    seen: dict = {}
+    settings = types.SimpleNamespace(
+        data=types.SimpleNamespace(loader=types.SimpleNamespace(worker_affinity="none")),
+        logging=None,
+        run=types.SimpleNamespace(seed=1, device=None, seeds=RunSeedsSchema()),
+        training=None,
+        optimization=types.SimpleNamespace(
+            precision=types.SimpleNamespace(allow_tf32=False, float32_matmul_precision="highest")
+        ),
+    )
+
+    def fake_resolve(config_path, checkpoint_path, **kw):
+        seen["resolve"] = kw
+        return settings, {}
+
+    monkeypatch.setattr(inference_settings, "resolve_inference_settings", fake_resolve)
+    monkeypatch.setattr(main_mod, "_apply_log_level", lambda _s: None)
+    monkeypatch.setattr(main_mod, "initialize_accelerator", lambda *a, **k: "cpu")
+    monkeypatch.setattr(
+        "spectramr.pipelines.run_inference_pipeline",
+        lambda **kw: seen.update(pipeline=kw) or {"success": True},
+    )
+    args = argparse.Namespace(
+        config=None, checkpoint=tmp_path / "ckpt.pt", input=tmp_path / "in",
+        output=tmp_path / "out", device="cpu", legacy_checkpoint_timesteps=29,
+        pe_gap_rule="column", reverse_mode="replace_freeze_dc", reverse_observed_input="state",
+    )
+    main_mod.infer_command(args)
+    assert seen["resolve"]["legacy_checkpoint_timesteps"] == 29
+    assert seen["pipeline"]["legacy_checkpoint_timesteps"] == 29
+    assert seen["resolve"]["pe_gap_rule"] == seen["pipeline"]["pe_gap_rule"] == "column"
+    for key, value in (("reverse_mode", "replace_freeze_dc"), ("reverse_observed_input", "state")):
+        assert seen["resolve"][key] == seen["pipeline"][key] == value

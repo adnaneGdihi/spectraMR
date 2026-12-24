@@ -122,7 +122,7 @@ def _check_record(record, strategy: str, attentions: int) -> None:
 def _scenario_ddp(rank: int) -> None:
     from spectramr.infrastructure.distributed.state_io import PassthroughStateIO
     from spectramr.infrastructure.distributed.strategies import DDPStrategy
-    from spectramr.infrastructure.training.strategies.rng_streams import stream_rank
+    from spectramr.core.data_rank import data_rank as stream_rank
 
     ctx = _context("ddp")
     assert stream_rank() == 0, "tp and cp peers of the one replica share its random stream"

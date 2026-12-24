@@ -9,6 +9,7 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import pandas as pd
 
+from spectramr.core.metrics.diagnostic_columns import TIMESTEP_SQERR_PREFIX, column_index
 from spectramr.infrastructure.reporting.metadata import RunMetadata, stamp_figure, write_sidecar
 from spectramr.infrastructure.reporting.style import save_figure, use_default_style
 
@@ -25,13 +26,14 @@ def make(
         return None
     out_path = Path(out_path)
 
-    metric_per_t = "loss_per_timestep"  # convention for binned loss-vs-t
+    per_t = _error_by_timestep(df)
     quality_vs_nfe = "psnr_vs_nfe"
     cfg_sweep = "psnr_vs_cfg"
 
     rows: list[tuple[str, str, str]] = []
+    if not per_t.empty:
+        rows.append((TIMESTEP_SQERR_PREFIX, "per-sample MSE", "timestep t (bin start)"))
     for m, ylabel, xlabel in (
-        (metric_per_t, "noise-pred loss", "timestep t"),
         (quality_vs_nfe, "PSNR", "NFE"),
         (cfg_sweep, "PSNR", "CFG scale"),
     ):
@@ -44,6 +46,13 @@ def make(
     fig, axes = plt.subplots(1, len(rows), figsize=(2.6 * len(rows), 2.0), squeeze=False)
     for i, (m, ylab, xlab) in enumerate(rows):
         ax = axes[0][i]
+        if m == TIMESTEP_SQERR_PREFIX:
+            ax.plot(per_t.index, per_t.values, color="#0072B2", marker="o", markersize=2)
+            ax.set_yscale("log")
+            ax.set_xlabel(xlab)
+            ax.set_ylabel(ylab)
+            ax.set_title("error vs timestep (last 25% of steps)", fontsize=8)
+            continue
         sub = df[df["metric"] == m]
         # Use 'step' column as the abscissa (binned timestep / NFE / scale)
         med = sub.groupby("step")["value"].median()
@@ -61,3 +70,16 @@ def make(
     if metadata is not None:
         write_sidecar(primary, metadata)
     return primary
+
+
+def _error_by_timestep(df: pd.DataFrame) -> pd.Series:
+    """Median per-bin error over the last quarter of logged steps, indexed by bin start."""
+    starts = {m: column_index(m, TIMESTEP_SQERR_PREFIX) for m in df["metric"].unique()}
+    starts = {m: t for m, t in starts.items() if t is not None}
+    sub = df[df["metric"].isin(starts)].dropna(subset=["value"])
+    if sub.empty:
+        return pd.Series(dtype=float)
+    sub = sub[sub["step"] >= sub["step"].quantile(0.75)]
+    per_bin = sub.groupby("metric")["value"].median()
+    per_bin.index = [starts[m] for m in per_bin.index]
+    return per_bin.sort_index()

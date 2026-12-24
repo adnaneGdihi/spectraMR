@@ -9,7 +9,7 @@ from spectramr.models.generators.mrf_pulse_design import MRFPulseDesign
 
 
 def _model() -> MRFPulseDesign:
-    return MRFPulseDesign(n_tr=8, alpha_init_rad=1.0, tr_init_ms=10.0, k_max=0.9)
+    return MRFPulseDesign(num_tr=8, alpha_init_rad=1.0, tr_init_ms=10.0, k_max=0.9)
 
 
 def test_forward_broadcasts_one_design_over_the_batch() -> None:
@@ -37,16 +37,16 @@ def test_design_is_trainable() -> None:
 
 @pytest.mark.parametrize(
     "kwargs",
-    [{"n_tr": 1}, {"k_max": 1.0}, {"alpha_init_rad": 0.0}],
+    [{"num_tr": 1}, {"k_max": 1.0}, {"alpha_init_rad": 0.0}],
 )
 def test_invalid_construction_raises(kwargs: dict) -> None:
-    base = {"n_tr": 8, "alpha_init_rad": 1.0, "tr_init_ms": 10.0}
+    base = {"num_tr": 8, "alpha_init_rad": 1.0, "tr_init_ms": 10.0}
     with pytest.raises(ValueError):
         MRFPulseDesign(**{**base, **kwargs})
 
 
 def test_min_tr_bounds_every_reachable_design() -> None:
-    model = MRFPulseDesign(n_tr=8, alpha_init_rad=1.0, tr_init_ms=10.0, k_max=0.9)
+    model = MRFPulseDesign(num_tr=8, alpha_init_rad=1.0, tr_init_ms=10.0, k_max=0.9)
     with torch.no_grad():
         model.mu_raw.copy_(torch.tensor([0.0, -1e3]).expand(8, 2))
     assert model.min_tr_ms == pytest.approx(5.5)

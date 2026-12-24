@@ -17,10 +17,12 @@ from typing import Any
 
 import numpy as np
 import torch
-from PIL import Image
 
+from spectramr.core import cpu_meter
+from spectramr.core.compute_device import resolve_torch_device
 from spectramr.core.metrics import compute_metric, list_available
 from spectramr.core.metrics.metric_directions import resolve_direction
+from spectramr.core.quantile import robust_quantile
 from spectramr.domain.interfaces.service_interfaces import IMetricsService
 
 logger = logging.getLogger(__name__)
@@ -132,7 +134,7 @@ class MetricsTracker(IMetricsService):
 
         # Setup device
         if device == "auto":
-            self.device = "cuda" if torch.cuda.is_available() else "cpu"
+            self.device = resolve_torch_device("auto", pipeline="train", source="MetricsTracker(device=auto)").device
         else:
             self.device = device
 
@@ -487,8 +489,9 @@ class MetricsTracker(IMetricsService):
                 )
                 metrics[metric_name] = float(value) if value is not None else 0.0
                 logger.debug(f"✓ Computed {metric_name}: {metrics[metric_name]:.4f}")
-            except KeyError:
-                logger.debug(f"⚠ Metric '{metric_name}' not in registry")
+            except KeyError as exc:
+                # A misspelled name is a config error, not a metric to skip quietly.
+                raise KeyError(f"Metric '{metric_name}' is not registered.") from exc
             except Exception as e:
                 # Do NOT substitute 0.0 — for higher-is-better metrics (PSNR/SSIM)
                 # a fake 0.0 is a catastrophic value that corrupts running
@@ -964,8 +967,8 @@ class MetricsTracker(IMetricsService):
             finite_max = float(finite.max().item())
 
             # Whole-image percentiles (the legacy floor).
-            vmin = torch.quantile(finite, 0.005).item()
-            vmax_whole = torch.quantile(finite, 0.995).item()
+            vmin = robust_quantile(finite, 0.005).item()
+            vmax_whole = robust_quantile(finite, 0.995).item()
 
             # Foreground-aware ceiling. ``threshold`` separates
             # background noise from anatomy: median is robust to a few
@@ -983,7 +986,7 @@ class MetricsTracker(IMetricsService):
                 # spike without saturating; combined with the legacy
                 # 0.5% lower percentile the brain fills the dynamic
                 # range cleanly.
-                vmax = torch.quantile(fg_pixels, 0.95).item()
+                vmax = robust_quantile(fg_pixels, 0.95).item()
                 if vmax <= vmin:
                     vmax = vmax_whole
             else:
@@ -1188,7 +1191,8 @@ class MetricsTracker(IMetricsService):
                 )
             self._pending_images = self._image_executor.submit(self._write_images, jobs)
             if previous is not None:
-                previous.result()
+                with cpu_meter.waiting("image_writer"):
+                    previous.result()
 
     def _wait_pending_locked(self) -> None:
         pending, self._pending_images = self._pending_images, None
@@ -1202,7 +1206,10 @@ class MetricsTracker(IMetricsService):
 
     @staticmethod
     def _write_image(array: np.ndarray, mode: str, path: Path) -> None:
-        Image.fromarray(array, mode=mode).save(path)
+        # Deferred: importing the tracker (e.g. while building the plane spec) must not load the native plane.
+        from spectramr.data.plane.writers.service import WRITER
+
+        WRITER.write_image(path, array, mode=mode)
 
     def drain(self) -> None:
         """Block until queued PNG writes finish; re-raise the worker's error, if any."""

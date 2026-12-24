@@ -20,32 +20,6 @@ from spectramr.infrastructure.training.strategies.disentangled_strategy import (
 )
 
 
-@pytest.fixture(autouse=True)
-def _patch_loss_builder_ssot():
-    """Stub LossBuilder so the disentangled strategy's UnifiedDisentangledLossComputer
-    constructs without exercising real loss-building on the MagicMock config. The
-    2026-07-01 L1 fix made that computer fail loud on an invalid config (e.g. a
-    MagicMock losses.output_domain) instead of swallowing it; these tests exercise
-    the loss-weight helpers, not loss composition."""
-    from unittest.mock import MagicMock as _MM
-    builder = _MM()
-    bi = builder.return_value
-    for _m in (
-        "build_reconstruction_losses",
-        "build_adversarial_losses",
-        "build_regularization_losses",
-        "build_physics_losses",
-        "build_latent_losses",
-    ):
-        getattr(bi, _m).return_value = bi
-    bi.build.return_value = {}
-    with patch(
-        "spectramr.infrastructure.training.builders.loss_builder.LossBuilder", builder
-    ):
-        yield
-
-
-
 class TestGradientFlowIntegrity:
     """Verify gradient computation remains intact after SSOT refactoring."""
 
@@ -60,6 +34,7 @@ class TestGradientFlowIntegrity:
         # Set weights that will be used in loss computation
         config.losses.reconstruction.lambda_recon = 10.0
         config.losses.reconstruction.lambda_l1 = 10.0
+        config.losses.reconstruction.loss_type = "l1"
         config.losses.reconstruction.lambda_hist = 2.0
         config.losses.reconstruction.lambda_ffl = 1.5
         config.losses.latent.lambda_kl = 0.01
@@ -73,9 +48,11 @@ class TestGradientFlowIntegrity:
         # (pitfall #9); mixed_precision.py validates amp_dtype. A bare MagicMock
         # fails both — supply valid values (stale-fixture repair, 2026-07-01).
         config.optimization.gradient.clip.method = "norm"
+        config.optimization.gradient.activation_offload = "none"
         config.optimization.gradient.clip.value = 1.0
         config.optimization.precision.dtype = "float32"
         config.training = MagicMock()
+        config.training.disentangled = None  # absent block: the schema defaults
         config.training.training_mode = "disentangled"
         config.training.strategy_class = "disentangled"
         config.losses.gan = MagicMock()
@@ -88,6 +65,7 @@ class TestGradientFlowIntegrity:
         config.losses.ssl = MagicMock()
         config.losses.ssl.enable_ssl = False
         config.physics = None
+        config.validation = None
 
         return config
 
@@ -96,6 +74,8 @@ class TestGradientFlowIntegrity:
         env = MagicMock()
         env.config = minimal_config
         env.device = torch.device("cpu")
+        # The director's stack: the declared reconstruction loss_type "l1" (#2016).
+        env.losses = {"l1": torch.nn.L1Loss()}
 
         state = MagicMock()
         state.config = minimal_config
@@ -110,7 +90,7 @@ class TestGradientFlowIntegrity:
             strategy = DisentangledTrainingStrategy(env=env, state=state)
 
             # Get weight from config
-            weight = strategy._get_loss_weight("lambda_hist", 0.0)
+            weight = strategy._get_loss_weight("lambda_hist", 0.0, iteration=0)
 
             # Should be Python float, NOT tensor
             assert isinstance(weight, float), f"Expected float, got {type(weight)}"
@@ -270,6 +250,7 @@ class TestStrategyGradientIntegration:
 
         config.losses.reconstruction.lambda_recon = 10.0
         config.losses.reconstruction.lambda_l1 = 10.0
+        config.losses.reconstruction.loss_type = "l1"
         config.losses.reconstruction.lambda_hist = 2.5
 
         config.losses.latent.lambda_kl = 0.01
@@ -279,9 +260,11 @@ class TestStrategyGradientIntegration:
         config.optimization = MagicMock()
         config.optimization.gradient.clip.enabled = False
         config.optimization.gradient.clip.method = "norm"
+        config.optimization.gradient.activation_offload = "none"
         config.optimization.gradient.clip.value = 1.0
         config.optimization.precision.dtype = "float32"
         config.training = MagicMock()
+        config.training.disentangled = None  # absent block: the schema defaults
         config.training.training_mode = "disentangled"
         config.training.strategy_class = "disentangled"
         config.losses.gan = MagicMock()
@@ -293,10 +276,12 @@ class TestStrategyGradientIntegration:
         config.losses.ssl = MagicMock()
         config.losses.ssl.enable_ssl = False
         config.physics = None
+        config.validation = None
 
         env = MagicMock()
         env.config = config
         env.device = torch.device("cpu")
+        env.losses = {"l1": torch.nn.L1Loss()}
 
         state = MagicMock()
         state.config = config

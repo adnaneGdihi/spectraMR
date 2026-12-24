@@ -17,7 +17,6 @@ Everything works with a YAML stub and a temporary preset registry
 
 from __future__ import annotations
 
-import tempfile
 from pathlib import Path
 
 import pytest

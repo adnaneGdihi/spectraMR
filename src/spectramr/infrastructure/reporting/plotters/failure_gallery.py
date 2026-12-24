@@ -28,14 +28,14 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from spectramr.infrastructure.reporting.metadata import RunMetadata, stamp_figure, write_sidecar
+from spectramr.infrastructure.reporting.metadata import RunMetadata, stamp_figure
 from spectramr.infrastructure.reporting.plotters._comparison_helpers import (
     _format_metric_str,
     add_image_panel,
     add_residual_histogram,
     l1,
 )
-from spectramr.infrastructure.reporting.style import use_default_style, save_plot
+from spectramr.infrastructure.reporting.style import save_plot, use_default_style
 
 
 def _load_array(value: Any) -> np.ndarray | None:

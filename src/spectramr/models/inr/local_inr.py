@@ -26,13 +26,6 @@ class PatchCoordinator(nn.Module):
         patch_size: tuple[int, int, int],
         overlap: float = 0.25,
     ):
-        """__init__.
-
-        Args:
-            volume_shape (tuple[int, int, int]): Description.
-            patch_size (tuple[int, int, int]): Description.
-            overlap (float): Description.
-        """
         super().__init__()
         self.volume_shape = volume_shape
         self.patch_size = patch_size
@@ -133,15 +126,6 @@ class LocalINR(nn.Module):
         hidden_features: int = 64,
         hidden_layers: int = 3,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            z_geo_dim (int): Description.
-            z_phy_dim (int): Description.
-            hidden_features (int): Description.
-            hidden_layers (int): Description.
-        """
         super().__init__()
 
         self.encoder = DisentangledEncoder(
@@ -169,22 +153,7 @@ class LocalINR(nn.Module):
             coords: Coordinates to query in local frame [-1, 1].
             contrast_volume: Volume defining contrast (defines physics).
                If None, uses local_volume (self-reco).
-               If provided, we use local_volume for z_geo and contrast_volume for z_phy.
-
-        forward method for LocalINR.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            local_volume (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            coords (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            contrast_volume (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Float[Tensor, 'B N 1']: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+               If provided, we use local_volume for z_geo and contrast_volume for z_phy."""
         # Encode Geometry
         z_geo, _ = self.encoder(local_volume)
 
@@ -211,14 +180,6 @@ class INRVolume(nn.Module):
         in_channels: int = 1,
         hidden_features: int = 64,
     ):
-        """__init__.
-
-        Args:
-            volume_shape (tuple[int, int, int]): Description.
-            patch_size (tuple[int, int, int]): Description.
-            in_channels (int): Description.
-            hidden_features (int): Description.
-        """
         super().__init__()
         self.coordinator = PatchCoordinator(volume_shape, patch_size)
         self.local_inr = LocalINR(in_channels=in_channels, hidden_features=hidden_features)

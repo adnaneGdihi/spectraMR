@@ -16,6 +16,8 @@ from pathlib import Path
 
 import pandas as pd
 
+from spectramr.core.seeding import SEED_STAMP_COLUMNS
+
 from .metric_names import parse_metric_name
 
 PER_CALL_CSV = "per_call_metrics.csv"
@@ -23,6 +25,7 @@ PER_CALL_CSV = "per_call_metrics.csv"
 #: Bookkeeping columns of ``per_call_metrics.csv`` that are not metrics.
 ID_COLUMNS: frozenset[str] = frozenset(
     {
+        *SEED_STAMP_COLUMNS,
         "case_id",
         "split",
         "step",

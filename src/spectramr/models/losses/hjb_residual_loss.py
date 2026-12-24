@@ -49,7 +49,6 @@ from spectramr.models.losses.registry import register_loss
 
 @register_loss(
     name="hjb_residual",
-    aliases=["hjb_trajectory", "hjb_waveform"],
     domain="image",
 )
 class HJBResidualLoss(nn.Module):

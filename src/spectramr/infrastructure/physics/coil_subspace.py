@@ -36,7 +36,7 @@ exists to prevent.
 **Not to be confused with two other things this repository calls a null space.**
 :mod:`spectramr.models.losses.null_space_loss` penalises the k-space *sampling*
 null space :math:`(1-M)` and is supervised; ``ClinicalTrustAnalyzer.
-compute_null_space_residual`` computes the data-consistency residual at
+compute_data_consistency_residual`` computes the data-consistency residual at
 *measured* locations, which is the range space. This is the per-pixel COIL
 subspace and needs no reference image.
 """

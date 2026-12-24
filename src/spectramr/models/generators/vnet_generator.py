@@ -16,19 +16,13 @@ from torch import nn
 
 from spectramr.models.registry import register_model
 
-from .base_3d_generator import Base3DGenerator, standardize_3d_params
+from .base_3d_generator import Base3DGenerator
 
 
 class VNetResidualBlock(nn.Module):
     """Residual block for VNet architecture."""
 
     def __init__(self, in_channels: int, out_channels: int):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-        """
         super().__init__()
         self.conv1 = nn.Conv3d(
             in_channels,
@@ -56,25 +50,6 @@ class VNetResidualBlock(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for VNetResidualBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         residual = self.residual(x)
 
         out = self.conv1(x)
@@ -93,12 +68,6 @@ class VNetEncoderBlock(nn.Module):
     """Encoder block with downsampling for VNet."""
 
     def __init__(self, in_channels: int, out_channels: int):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-        """
         super().__init__()
         self.residual_block = VNetResidualBlock(in_channels, out_channels)
         self.downsample = nn.Conv3d(
@@ -113,25 +82,6 @@ class VNetEncoderBlock(nn.Module):
         self.prelu = nn.PReLU(out_channels)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for VNetEncoderBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = self.residual_block(x)
         x = self.downsample(x)
         x = self.bn(x)
@@ -143,12 +93,6 @@ class VNetDecoderBlock(nn.Module):
     """Decoder block with upsampling for VNet."""
 
     def __init__(self, in_channels: int, out_channels: int):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-        """
         super().__init__()
         self.upsample = nn.ConvTranspose3d(
             in_channels,
@@ -166,27 +110,6 @@ class VNetDecoderBlock(nn.Module):
         x: torch.Tensor,
         skip: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            skip (Optional[torch.Tensor]): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for VNetDecoderBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            skip (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = self.upsample(x)
         x = self.bn(x)
         x = self.prelu(x)
@@ -237,18 +160,12 @@ class VNetGenerator(Base3DGenerator):
         # Convert VNet-specific parameters to standardized features tuple
         features = tuple(base_channels * (2**i) for i in range(num_levels))
 
-        # Standardize parameters
-        params = standardize_3d_params(
+        super().__init__(
             in_channels=in_channels,
             out_channels=out_channels,
             features=features,
             output_activation=output_activation,
-            depth=16,  # Default spatial dimensions
-            height=16,
-            width=16,
         )
-
-        super().__init__(**params)
         self.base_channels = base_channels
         self.num_levels = num_levels
 
@@ -290,7 +207,7 @@ class VNetGenerator(Base3DGenerator):
         self._initialize_weights()
 
     def _initialize_weights(self):
-        """Weight initialization handled by centralized weight_initialization module."""
+        """No-op: the layers keep PyTorch's default initialisation."""
         pass
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:

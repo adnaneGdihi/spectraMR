@@ -19,10 +19,9 @@ _COHORT = Path("experiments/inprogress/10_paradigms")
 _PRETRAIN = _COHORT / "exp_06_masked_autoencoder.yaml"
 _DOWNSTREAM = _COHORT / "exp_06_mae_downstream_probe.yaml"
 _TINY = {
-    "spatial_dims": 2,
-    "img_size": [16, 16],
+    "image_size": [16, 16],
     "patch_size": 4,
-    "embed_dim": 16,
+    "embedding_dim": 16,
     "encoder_depth": 1,
     "decoder_depth": 1,
     "num_heads": 2,

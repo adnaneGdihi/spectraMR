@@ -16,7 +16,7 @@ def _model(mode: str = "lowpass", **kw) -> MoDLULFGenerator:
     torch.manual_seed(0)
     cutoff = {"blur_cutoff": 0.5} if mode == "lowpass" else {}
     return MoDLULFGenerator(
-        features=8, num_layers=3, iterations=3, data_consistency=mode, **cutoff, **kw
+        features=8, num_layers=3, num_cascades=3, data_consistency=mode, **cutoff, **kw
     )
 
 

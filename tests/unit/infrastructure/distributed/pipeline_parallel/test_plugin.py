@@ -77,7 +77,7 @@ def test_batchnorm_with_several_microbatches_is_refused() -> None:
     )
 
     model = UnrolledReconstructionGenerator(
-        in_channels=2, out_channels=2, num_unrolls=2, features=4
+        in_channels=2, out_channels=2, num_cascades=2, features=4
     )
     with pytest.raises(RuntimeError, match="BatchNorm"):
         split_generator_for_pipeline({"generator": model}, _ctx(microbatches=2))

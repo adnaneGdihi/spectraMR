@@ -6,14 +6,14 @@ wiring, KD-tree matcher, alias / shim, campaign manifests)."""
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import torch
 import yaml
+
 from tests.utils.optional_backends import requires_cuda_for_mamba
 from tests.utils.repo_scripts import require_repo_file
-
 
 # --- Real Mamba in BiMamba4DBlock / MRFMambaBlock4D -------------------------
 
@@ -42,7 +42,7 @@ def test_bimamba_4d_conv1d_fallback_runs() -> None:
 def test_mrf_tangent_score_consumes_sequence_fingerprint() -> None:
     from spectramr.models.generators.mrf_models import MRFTangentScore
     m = MRFTangentScore(
-        hidden=16, n_layers=2, fp_dim=8, time_dim=8, use_mamba_fp_encoder=True,
+        hidden=16, num_layers=2, fp_dim=8, time_embedding_dim=8, use_mamba_fp_encoder=True,
     )
     theta = torch.tensor([[1.0, 0.1, 1.0, 0.0, 1.0]])
     t = torch.tensor([0.5])
@@ -53,7 +53,7 @@ def test_mrf_tangent_score_consumes_sequence_fingerprint() -> None:
 
 def test_mrf_tangent_score_falls_back_to_mlp_encoder() -> None:
     from spectramr.models.generators.mrf_models import MRFTangentScore
-    m = MRFTangentScore(hidden=16, n_layers=2, fp_dim=8, use_mamba_fp_encoder=False)
+    m = MRFTangentScore(hidden=16, num_layers=2, fp_dim=8, use_mamba_fp_encoder=False)
     theta = torch.tensor([[1.0, 0.1, 1.0, 0.0, 1.0]])
     t = torch.tensor([0.5])
     out = m(theta, t, fingerprint=torch.randn(1, 8))
@@ -105,7 +105,7 @@ def test_mask_generator_4d_per_timepoint_runs() -> None:
 
 
 def test_cortical_surface_dataset_falls_back_when_no_companion(tmp_path: Path) -> None:
-    from spectramr.data.datasets.fmri_dataset import CorticalSurfaceDataset
+    from spectramr.data.plane.datasets.cortical_surface import CorticalSurfaceDataset
     np.save(tmp_path / "vol.npy", np.random.randn(4, 8, 8, 1).astype("float32"))
     ds = CorticalSurfaceDataset(tmp_path)
     sample = ds[0]
@@ -114,7 +114,7 @@ def test_cortical_surface_dataset_falls_back_when_no_companion(tmp_path: Path) -
 
 
 def test_cortical_surface_dataset_loads_npy_companion(tmp_path: Path) -> None:
-    from spectramr.data.datasets.fmri_dataset import CorticalSurfaceDataset
+    from spectramr.data.plane.datasets.cortical_surface import CorticalSurfaceDataset
     np.save(tmp_path / "vol.npy", np.random.randn(4, 8, 8, 1).astype("float32"))
     grid = np.random.randn(8, 8, 2).astype("float32")
     np.save(tmp_path / "vol_cortex_flatten.npy", grid)
@@ -145,16 +145,10 @@ def test_conformal_flattening_harmonic_keeps_uv_in_disk() -> None:
 # --- Metric alias ----------------------------------------------------------
 
 
-def test_cross_scanner_metric_alias_resolves() -> None:
-    from spectramr.core.metrics.registry import MetricsRegistry
-    instance = MetricsRegistry.get("cross_scanner_t1_t2_concordance")
-    assert instance.name == "cross_scanner_t1t2_concordance"
-
-
 # --- Director wiring -------------------------------------------------------
 
 
-def test_sfc_conformal_fmri_keys_wrapper_populates_jacobian() -> None:
+def test_sfc_conformal_fmri_keys_wrapper_refuses_jacobian_without_producer() -> None:
     from spectramr.data.builders.sfc_conformal_fmri_keys_wrapper import (
         SFCConformalFMRIKeysWrapper,
     )
@@ -165,13 +159,14 @@ def test_sfc_conformal_fmri_keys_wrapper_populates_jacobian() -> None:
         def __getitem__(self, _):
             return {"image": torch.randn(1, 1, 8, 8)}
 
-    wrapper = SFCConformalFMRIKeysWrapper(
-        _Stub(), expose_conformal_jacobian=True, expose_glm_design_matrix=True,
-        glm_design_n_timepoints=8,
-    )
-    sample = wrapper[0]
-    assert "conformal_jacobian" in sample
-    assert "design_matrix" in sample
+    # No producer supplies a real Jacobian, so the wrapper raises instead of fabricating one.
+    wrapper = SFCConformalFMRIKeysWrapper(_Stub(), expose_conformal_jacobian=True)
+    with pytest.raises(ValueError, match="_conformal_jacobian_override"):
+        wrapper[0]
+
+    sample = SFCConformalFMRIKeysWrapper(
+        _Stub(), expose_glm_design_matrix=True, glm_design_n_timepoints=8
+    )[0]
     assert sample["design_matrix"].shape == (1, 8)
 
 
@@ -183,7 +178,7 @@ def test_mrf_dictless_matcher_round_trip() -> None:
         MRFDictlessMatcher,
     )
     from spectramr.models.generators.mrf_models import ConformalFPEmbedding
-    model = ConformalFPEmbedding(fingerprint_length=16, embedding_dim=5, hidden=16, n_blocks=2)
+    model = ConformalFPEmbedding(fingerprint_length=16, embedding_dim=5, hidden=16, num_blocks=2)
     matcher = MRFDictlessMatcher(model, device="cpu")
     dict_fp = torch.randn(8, 16)
     dict_params = torch.tensor([
@@ -213,7 +208,8 @@ def test_campaign_manifests_parse() -> None:
         path = require_repo_file(f"experiments/campaigns/{cohort}.yaml")
         parsed = yaml.safe_load(path.read_text())
         assert parsed["name"] == cohort
-        assert len(parsed["experiments"]) == 10
+        # mrf_2026 dropped its blocked idea_1/idea_2 arms (and their ablations).
+        assert len(parsed["experiments"]) == (6 if cohort == "mrf_2026_cohort" else 10)
         # Every config path referenced must actually exist.
         for entry in parsed["experiments"]:
             assert (root / entry["config"]).is_file()

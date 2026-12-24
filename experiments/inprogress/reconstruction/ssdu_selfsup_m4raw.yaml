@@ -33,7 +33,7 @@ model:
   in_channels: 2                             # real/imag interleaved (expects_real_imag_interleaved)
   out_channels: 2
   model_kwargs:
-    num_unrolls: 5
+    num_cascades: 5
     features: 64
     # M4Raw 0.3T is 4-coil. The coil dimension is handled by the model's
     # MultiCoilForwardOperator (num_coils), NOT folded into in_channels — SSDU
@@ -41,7 +41,7 @@ model:
     # (physics.coil_processing.combine = none below).
     num_coils: 4
     output_activation: none
-    img_size: [256, 256]
+    image_size: [256, 256]
 
 training:
   input_domain: kspace
@@ -60,16 +60,23 @@ training:
     n_coils: 4                               # the measurement carries 4 coils (#2349)
 
 data:
+  staging:
+    mode: node_local
+    root: /tmp
   # The declared undersampling block reached no route: the subject builder sets
   # input = full k-space and nothing masked it (cohort review 2026-09-02, T0.6).
   # A Cartesian trajectory routes the block through the loader's masking.
   trajectory: cartesian
+  # M4Raw T1, T2 and FLAIR phase-encode along the last axis, so `mask_direction: phase` drops columns.
+  acquisition:
+    phase_encode_axis: -1
+    acquired_pe_lines: {FLAIR: 198, T1: 195, T2: 195}
   dataset_type: kspace
   caching:
     strategy: none
   datasets:
   - name: m4raw_multicoil
-    path: databases/m4raw/data/multicoil_train
+    path: databases/m4raw/data_slicechunked/multicoil_train
   augmentation:
     enabled: false
     probability: 0.5
@@ -90,7 +97,14 @@ data:
   domain:
     target_channels: 8
   processing:
-    enable_kspace_normalization: false
+    # Unit image scale, so PSNR and SSIM have a range. Measured on the centred window that every
+    # mask keeps, so no unacquired k-space enters the scale.
+    enable_kspace_normalization: true
+    kspace_percentile: 0.95
+    kspace_scale_domain: acs_window
+    kspace_scale_reference: input
+    log_scaling_center_fraction: 0.07
+    data_range: 1.0
     enable_image_normalization: false
     # Coil maps for the 4-coil multi-coil data consistency (#2349).
     transforms:
@@ -106,9 +120,9 @@ data:
     samples_per_volume: 4
     queue_length: 100
   source:
-    root: databases/m4raw/data/multicoil_train
-    index_path: data/manifests/m4raw_train.json
-    validation_index_path: data/manifests/m4raw_multicoil_val.json
+    root: databases/m4raw/data_slicechunked/multicoil_train
+    index_path: data/manifests/m4raw_train_slicechunked.json
+    validation_index_path: data/manifests/m4raw_multicoil_val_slicechunked.json
 optimization:
   lr_scheduler_strategy: cosine
 
@@ -133,6 +147,7 @@ physics:
     output: {domain: kspace, channels: real_interleaved}
   data_consistency:
     enabled: true
+    method: soft
     weight: 1.0
     interval: 1
   kspace:
@@ -151,7 +166,8 @@ validation:
     batch_size: 2
   scoring:
     domain: image
-    output_transform: ifft_target_magnitude
+    # |S^H F^H k| against sum|S|^2 |x|: noise outside the head, where the maps are zero, is not scored.
+    output_transform: sense_weighted_magnitude
   visualization:
     enabled: true
     interval: 2000
@@ -188,16 +204,14 @@ early_stopping:
 metadata:
   name: SSDU self-supervised reconstruction (M4Raw 0.3T)
   primary_metric: val_ssim  # the arm's own selection metric (reconstruction review 2026-09-03)
-  baseline: baseline_m4raw_unet_4x  # the cohort's plain U-Net on the same M4Raw manifests and 4x Cartesian route (reconstruction review 2026-09-03)
+  baseline: null  # the cohort's arms are scored against another reference; compare with val_zf_*
   description: >-
     Reference-free accelerated reconstruction via self-supervised k-space
     splitting (Yaman et al., MRM 2020). Lambda/Theta partition scored by the
     registered ssdu k-space loss; no fully-sampled target required.
     Hypothesis: SSDU self-supervised k-space splitting recovers diagnostic-quality
     4x-accelerated M4Raw 0.3T reconstructions WITHOUT any fully-sampled target.
-    Primary metric: val_ssim (image domain; no metric transform runs -- the arm
-    declared ifft_mag_combine, which no branch ever dispatched, and it was
-    removed in #937).
+    Primary metric: val_ssim (image domain, against the coil-weighted image of the full k-space).
     Scope note: this is a standalone reference-free experiment, NOT a member of the
     supervised architecture survey in this cohort. Training strategy, loss domain,
     supervision signal, and coil handling all co-vary with the supervised arms, so a
@@ -235,6 +249,7 @@ losses:
 undersampling:
   base_acceleration: 4.0
   center_fraction: 0.08
+  mask_direction: phase
 
 reporting:
   enabled: true
@@ -264,3 +279,5 @@ reporting:
   fail_on_error: false
 run:
   seed: 42
+  seeds:
+    split: 42

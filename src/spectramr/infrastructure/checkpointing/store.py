@@ -24,6 +24,7 @@ from spectramr.infrastructure.checkpointing.layout import (
     native_tag,
     validate_format,
 )
+from spectramr.infrastructure.checkpointing.manifest import Manifest
 from spectramr.infrastructure.checkpointing.retention import prune, validate_keep_last_n
 from spectramr.infrastructure.distributed.checkpoint_adapters import resolve_checkpoint_adapter
 from spectramr.infrastructure.distributed.distributed_training import RankUtility
@@ -98,8 +99,11 @@ def save_step(
     reason: str,
     epoch: int,
     step: int,
-    config_fingerprint: str | None = None,
+    transform_signature: str | None = None,
     writer: CheckpointWriter | None = None,
+    data_position: dict[str, int] | None = None,
+    rank_rng: list[dict[str, Any]] | None = None,
+    manifest: Manifest,
 ) -> Path:
     """Write ``step_{step}.{fmt}`` and apply ``keep_last_n``; raises if the write fails.
 
@@ -138,7 +142,10 @@ def save_step(
             "reason": reason,
             "epoch": epoch,
             "step": step,
-            "config_fingerprint": config_fingerprint,
+            "transform_signature": transform_signature,
+            "data_position": data_position,
+            "rank_rng": rank_rng,
+            "manifest": manifest,
         },
         writer=writer,
         then=apply_retention,
@@ -160,8 +167,9 @@ def save_best(
     step: int,
     metric_name: str,
     metric_value: float,
-    config_fingerprint: str | None = None,
+    transform_signature: str | None = None,
     writer: CheckpointWriter | None = None,
+    manifest: Manifest,
 ) -> Path:
     """Replace ``best.{fmt}``; there is always exactly one, and it is never pruned.
 
@@ -189,7 +197,8 @@ def save_best(
             "epoch": epoch,
             "step": step,
             "best_metric": best,
-            "config_fingerprint": config_fingerprint,
+            "transform_signature": transform_signature,
+            "manifest": manifest,
         },
         writer=writer,
     )

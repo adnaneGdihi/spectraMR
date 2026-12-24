@@ -12,9 +12,9 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from .. import plotters, tables
 from spectramr.core.run_artifacts import read_parity
 
+from .. import plotters, tables
 from ..aggregator import eval_source
 from ..metadata import detect_metadata, run_provenance
 from ..plotters.differences import IDENTITY_FIGURES
@@ -22,7 +22,7 @@ from ..plotters.distributions import SLICE_FIGURES
 from ..run_status import status_notes
 from ..style import select_style, set_panel_labels
 from .all_metric_figures import cohort_figures, curve_names, more_curves, sweeps, table_metrics
-from .arms import load_arms, resolve_runs
+from .arms import load_arms, resolve_runs, with_reverse_passes
 from .figure_set import comparison_figure_ids
 from .metric_selection import PHASES, check_phases, discover_metrics, select_metrics, union
 from .phase_tables import latex_table, phase_table, wide
@@ -49,7 +49,10 @@ _SOURCE_LABELS = {
 }
 
 
-def _source_cell(run_dir) -> str:
+def _source_cell(run_dir, test_dir=None) -> str:
+    if test_dir is not None:
+        # parity.json judges the default pass only; a reverse override is not expected to match it.
+        return f"`{Path(test_dir).relative_to(run_dir)}/` re-run (reverse-loop override)"
     source = eval_source(run_dir)
     if source != "inference":
         return _SOURCE_LABELS[source]
@@ -66,7 +69,7 @@ def _summary(path: Path, arms, figures, reasons, tables_, view: str) -> None:
     lines += ["", "| arm | run directory | step | status | inference source |", "|---|---|---|---|---|"]
     lines += [
         f"| {lab} | `{arms.run_dirs[lab]}` | {arms.steps.get(lab, '—')} | {_status_label(arms, lab)} "
-        f"| {_source_cell(arms.run_dirs[lab])} |"
+        f"| {_source_cell(arms.run_dirs[lab], arms.test_dirs.get(lab))} |"
         for lab in arms.labels
     ]
     if arms.excluded:
@@ -108,7 +111,6 @@ def generate_comparison(
     formats: tuple[str, ...] = ("pdf", "png"),
     dpi: int = 600,
     panel_labels: bool = True,
-    html_report: bool = True,
     metrics: str | list[str] | None = None,
     phases: tuple[str, ...] = PHASES,
     max_panels: int = 12,
@@ -121,7 +123,10 @@ def generate_comparison(
     """Render the comparison of ``runs`` (run dirs or roots holding them) into ``out_dir``.
 
     ``baseline`` names the arm the others are tested against (a label after
-    shortening). Returns ``{"figures", "tables", "out_dir", "summary", "html"}``.
+    shortening). Every reverse-keyed ``inference/reverse_<key>/`` pass of a run is
+    one more arm, ``<label>@<key>``, differing from it in the test phase only;
+    ``labels`` name the runs, before that expansion. Returns ``{"figures", "tables", "out_dir", "summary", "arms"}``;
+    the campaign hub (``report --dashboard``) renders the page from what is written here.
 
     ``figures`` is ``None`` for the default comparison set, ``"all"`` for every
     registered figure (each soft-skips without its data), or a list of ids.
@@ -131,8 +136,8 @@ def generate_comparison(
     ``train`` / ``test`` (inference) are read. The long table of every metric by
     arm and phase is always written to ``data/``.
     """
-    run_dirs = resolve_runs(list(runs))
-    arms = load_arms(run_dirs, labels=labels, view=view)
+    run_dirs, labels, test_dirs = with_reverse_passes(resolve_runs(list(runs)), labels)
+    arms = load_arms(run_dirs, labels=labels, view=view, test_dirs=test_dirs)
     if baseline is not None and baseline in arms.excluded:
         raise ValueError(
             f"baseline {baseline!r} is excluded ({arms.excluded[baseline].label}); "
@@ -161,7 +166,7 @@ def generate_comparison(
     }
     for fid in (*SLICE_FIGURES, *IDENTITY_FIGURES):
         per_fig.setdefault(fid, {})["slice_df"] = arms.per_case
-    for fid in ("fig_4_1_weight_trajectory", "fig_4_2_layer_drift"):
+    for fid in ("fig_4_1_weight_trajectory", "fig_4_2_layer_drift", "fig_4_5_weight_spectra"):
         per_fig.setdefault(fid, {})["weight_runs"] = arms.run_dirs
     per_fig.setdefault("fig_4_4_image_embedding", {})["arm_cases"] = arms.cases
     wanted = union(chosen) if chosen is not None else None
@@ -250,6 +255,7 @@ def generate_comparison(
 
     runs = [
         {"arm": lab, "run_dir": str(arms.run_dirs[lab]), "included": True, **s.to_dict()}
+        | ({"test_dir": str(arms.test_dirs[lab])} if lab in arms.test_dirs else {})
         for lab, s in arms.status.items()
     ] + [
         {"arm": lab, "run_dir": str(arms.excluded_dirs[lab]), "included": False, **s.to_dict()}
@@ -263,24 +269,10 @@ def generate_comparison(
         figure_reasons=reasons,
         runs=runs,
     )
-    html = None
-    if html_report:
-        try:
-            from ..dashboard import comparison_page, write_plotly_asset
-
-            html = comparison_page(
-                out_dir,
-                baseline=baseline,
-                title=f"Comparison: {len(arms.labels)} arms, {view} view",
-                plotly_js=write_plotly_asset(out_dir / "_assets"),
-            )
-        except Exception as exc:  # the figures are the deliverable; HTML is a view of them
-            logger.warning("comparison html failed: %s", exc)
     return {
         "figures": figures,
         "tables": tables_out,
         "out_dir": out_dir,
         "summary": summary,
-        "html": html,
         "arms": arms.labels,
     }

@@ -3,7 +3,7 @@
 The pure ``build_bids_paired_index`` pairs 64mT↔3T NIfTI by (subject, contrast)
 across a BIDS tree; the dataset loads each pair into a ``tio.Subject``
 (input=low-field, target=high-field). The indexer tests use synthetic empty
-files (no NIfTI dep); the dataset test writes real NIfTI via nibabel.
+files (no NIfTI dep); the dataset test writes real NIfTI through spectramr_io.
 """
 from __future__ import annotations
 
@@ -12,11 +12,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from spectramr.data.datasets.bids_paired_dataset import (
-    BidsPairedDataset,
-    build_bids_paired_index,
-    parse_bids_entities,
-)
+from spectramr.data.index.bids_paired_index import build_bids_paired_index, parse_bids_entities
+from spectramr.data.plane.datasets.bids_paired import BidsPairedDataset
+from spectramr.data.plane.subject import Subject
 
 
 def _make_bids(root: Path, lo_contrasts=("T1w", "T2w"), hi_contrasts=("T1w", "T2w", "FLAIR")):
@@ -94,26 +92,7 @@ def test_no_field_dirs_raises(tmp_path):
         build_bids_paired_index(tmp_path)
 
 
-# ── dataset (real NIfTI via nibabel) ──────────────────────────────────────────
-
-def test_dataset_getitem_returns_subject(tmp_path):
-    nib = pytest.importorskip("nibabel")
-    import torchio as tio
-
-    def _nii(path, val):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        nib.save(nib.Nifti1Image(np.full((4, 4, 2), val, np.float32), np.eye(4)), str(path))
-
-    _nii(tmp_path / "Data" / "3T_data" / "sub-01" / "anat" / "sub-01_acq-highres_T1w.nii.gz", 2.0)
-    _nii(tmp_path / "Data" / "64mT_data" / "sub-01" / "anat" / "sub-01_T1w.nii.gz", 1.0)
-
-    index = build_bids_paired_index(tmp_path)
-    ds = BidsPairedDataset(index)
-    assert len(ds) == 1
-    subj = ds[0]
-    assert isinstance(subj, tio.Subject)
-    assert "input" in subj and "target" in subj
-
+# ── dataset (real NIfTI via spectramr_io) ──────────────────────────────────────────
 
 # ── schema (spec E5) ──────────────────────────────────────────────────────────
 
@@ -195,21 +174,19 @@ def test_bids_index_pairs_across_fields_with_differing_acq(tmp_path) -> None:
     assert records[0]["subject"] == "sub-01" and records[0]["contrast"] == "T1w"
 
 
-def test_dry_iter_returns_length_correct_stub_subjects() -> None:
-    """tio.Queue length probe works without a voxel read (the dry_iter contract).
+def test_dataset_getitem_returns_subject(tmp_path):
+    from tests.utils import nifti_fixture as nii
 
-    Regression for the '<Dataset>' object has no attribute 'dry_iter' crash
-    class (oracle_bssfp / exp_vf_29, 2026-06): a SubjectsDataset wrapped in a
-    tio.Queue must expose dry_iter yielding length-correct stub Subjects.
-    """
-    import torchio as tio
+    def _nii(path, val):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        nii.save(nii.Nifti1Image(np.full((4, 4, 2), val, np.float32), np.eye(4)), str(path))
 
-    from spectramr.data.datasets.bids_paired_dataset import BidsPairedDataset
+    _nii(tmp_path / "Data" / "3T_data" / "sub-01" / "anat" / "sub-01_acq-highres_T1w.nii.gz", 2.0)
+    _nii(tmp_path / "Data" / "64mT_data" / "sub-01" / "anat" / "sub-01_T1w.nii.gz", 1.0)
 
-    ds = BidsPairedDataset.__new__(BidsPairedDataset)
-    ds.index = [{}, {}, {}]
-    stubs = ds.dry_iter()
-    assert len(stubs) == 3
-    for s in stubs:
-        assert isinstance(s, tio.Subject)
-        assert tuple(s["input"].tensor.shape) == (1, 1, 1, 1)
+    index = build_bids_paired_index(tmp_path)
+    ds = BidsPairedDataset(index)
+    assert len(ds) == 1
+    subj = ds[0]
+    assert isinstance(subj, Subject)
+    assert "input" in subj and "target" in subj

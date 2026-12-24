@@ -15,7 +15,7 @@ from spectramr.config.schemas.loss import LossConfigSchema
 class ConfigBuilder:
     """Builds training configurations with fluent API."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         """Initialize config builder."""
         from spectramr.models.losses.loss_recommender import LossRecommender
 
@@ -67,7 +67,7 @@ class ConfigBuilder:
         Returns:
             self for chaining
         """
-        self._config_dict["data"]["batch_size"] = batch_size
+        self._config_dict["data"].setdefault("loader", {})["batch_size"] = batch_size
         return self
 
     def with_learning_rate(self, lr: float) -> "ConfigBuilder":
@@ -79,7 +79,7 @@ class ConfigBuilder:
         Returns:
             self for chaining
         """
-        self._config_dict["optimization"]["learning_rate"] = lr
+        self._config_dict["optimization"].setdefault("optimizer", {})["learning_rate"] = lr
         return self
 
     def with_epochs(self, epochs: int) -> "ConfigBuilder":
@@ -91,7 +91,7 @@ class ConfigBuilder:
         Returns:
             self for chaining
         """
-        self._config_dict["optimization"]["num_epochs"] = epochs
+        self._config_dict.setdefault("training", {})["epochs"] = epochs
         return self
 
     def with_optimizer(self, optimizer: str = "adam") -> "ConfigBuilder":
@@ -103,7 +103,7 @@ class ConfigBuilder:
         Returns:
             self for chaining
         """
-        self._config_dict["optimization"]["optimizer"] = optimizer
+        self._config_dict["optimization"].setdefault("optimizer", {})["type"] = optimizer
         return self
 
     def enable_metrics(self) -> "ConfigBuilder":
@@ -123,7 +123,7 @@ class ConfigBuilder:
             self for chaining
         """
         self._config_dict["optimization"] = self._config_dict.get("optimization", {})
-        self._config_dict["optimization"]["use_amp"] = True
+        self._config_dict["optimization"].setdefault("precision", {})["enabled"] = True
         return self
 
     def add_curriculum_learning(self) -> "ConfigBuilder":
@@ -209,10 +209,10 @@ class ConfigBuilder:
         if "model_type" not in self._config_dict["model"]:
             raise ValueError("Model type not specified")
 
-        if "batch_size" not in self._config_dict["data"]:
+        if "batch_size" not in self._config_dict["data"].get("loader", {}):
             raise ValueError("Batch size not specified")
 
-        if "learning_rate" not in self._config_dict["optimization"]:
+        if "learning_rate" not in self._config_dict["optimization"].get("optimizer", {}):
             raise ValueError("Learning rate not specified")
 
         return True
@@ -290,16 +290,16 @@ class ConfigBuilder:
         Returns:
             Path to saved file
         """
-        path = Path(path)
+        out = Path(path)
 
-        if path.suffix == ".yaml" or path.suffix == ".yml":
-            self.to_yaml(str(path))
-        elif path.suffix == ".json":
-            self.to_json(str(path))
+        if out.suffix == ".yaml" or out.suffix == ".yml":
+            self.to_yaml(str(out))
+        elif out.suffix == ".json":
+            self.to_json(str(out))
         else:
-            raise ValueError(f"Unsupported format: {path.suffix}")
+            raise ValueError(f"Unsupported format: {out.suffix}")
 
-        return path
+        return out
 
     def _prepare_for_yaml(self, config_dict: dict[str, Any]) -> dict[str, Any]:
         """Prepare config dictionary for YAML serialization.
@@ -338,15 +338,19 @@ class ConfigBuilder:
             lines.append(f"Model: {config['model'].get('model_type', 'Not specified')}")
 
         if config.get("data"):
-            lines.append(f"Batch size: {config['data'].get('batch_size', 'Not specified')}")
+            batch = config["data"].get("loader", {}).get("batch_size", "Not specified")
+            lines.append(f"Batch size: {batch}")
 
         if config.get("optimization"):
             opt = config["optimization"]
-            lines.append(f"Optimizer: {opt.get('optimizer', 'adam').upper()}")
-            lines.append(f"Learning rate: {opt.get('learning_rate', 'Not specified')}")
-            lines.append(f"Epochs: {opt.get('num_epochs', 'Not specified')}")
+            optimizer = opt.get("optimizer", {})
+            lines.append(f"Optimizer: {optimizer.get('type', 'adam').upper()}")
+            lines.append(f"Learning rate: {optimizer.get('learning_rate', 'Not specified')}")
+            lines.append(
+                f"Epochs: {self._config_dict.get('training', {}).get('epochs', 'Not specified')}"
+            )
 
-            if opt.get("use_amp"):
+            if opt.get("precision", {}).get("enabled"):
                 lines.append("Mixed precision: Enabled")
 
         if self._task_type:

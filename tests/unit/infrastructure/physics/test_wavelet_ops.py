@@ -93,3 +93,89 @@ def test_single_axis_haar_is_the_pairwise_sum_and_difference() -> None:
         psi.analyse_axis(torch.zeros(3), -1)
     with pytest.raises(ValueError, match="odd length"):
         psi.synthesise_axis(torch.zeros(3), -1)
+
+
+def test_the_device_constants_are_built_once() -> None:
+    """The CPU-lane half of the sync guard: a second call reuses the first call's tensors."""
+    psi = OrthogonalWavelet2D("db4", 2)
+    x = torch.randn(1, 1, 32, 32, dtype=torch.complex64)
+    assert all(a is b for a, b in zip(psi._filters(x), psi._filters(x), strict=True))
+    assert psi._taps(32, 8, x.device) is psi._taps(32, 8, x.device)
+    assert psi.detail_mask(32, 32) is psi.detail_mask(32, 32, device=x.device)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="sync debug mode needs CUDA")
+def test_the_transform_copies_nothing_to_the_device_per_call() -> None:
+    """Forward, inverse and the detail mask run with no host sync."""
+    psi = OrthogonalWavelet2D("db4", 2)
+    x = torch.randn(2, 1, 32, 32, dtype=torch.complex64, device="cuda")
+    psi.inverse(psi.forward(x))
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        out = psi.inverse(psi.forward(x))
+        psi.detail_mask(32, 32, device=x.device)
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    torch.testing.assert_close(out, x, atol=1e-5, rtol=0)
+
+
+def _gather_reference(psi: OrthogonalWavelet2D, x: torch.Tensor, inverse: bool) -> torch.Tensor:
+    """The per-axis filter path the GEMM levels replaced, kept as the definition."""
+    h, w = x.shape[-2:]
+    out = x.clone()
+    for level in (reversed(range(psi.levels)) if inverse else range(psi.levels)):
+        hh, ww = h >> level, w >> level
+        band = out[..., :hh, :ww]
+        if inverse:
+            band = psi.synthesise_axis(psi.synthesise_axis(band, -2), -1)
+        else:
+            band = psi.analyse_axis(psi.analyse_axis(band, -1), -2)
+        out = out.clone()
+        out[..., :hh, :ww] = band
+    return out
+
+
+@pytest.mark.parametrize("dtype", [torch.float64, torch.complex128])
+def test_the_gemm_levels_equal_the_filter_path_on_a_rectangular_image(dtype: torch.dtype) -> None:
+    torch.manual_seed(0)
+    psi = OrthogonalWavelet2D("db4", 3)
+    x = torch.randn(2, 1, 80, 48, dtype=dtype)
+    coeffs = psi.forward(x)
+    assert coeffs.dtype == dtype
+    torch.testing.assert_close(coeffs, _gather_reference(psi, x, inverse=False), rtol=0, atol=1e-12)
+    torch.testing.assert_close(psi.inverse(coeffs), _gather_reference(psi, coeffs, inverse=True), rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize(("name", "levels"), [("db4", 1), ("db4", 2), ("haar", 3)])
+def test_gradients_flow_through_both_directions(name: str, levels: int) -> None:
+    """LISTA trains through Psi; from level 2 on, each level reads the slice the last one wrote."""
+    psi = OrthogonalWavelet2D(name, levels)
+    x = torch.randn(1, 1, 16, 16, dtype=torch.complex128, requires_grad=True)
+    assert torch.autograd.gradcheck(lambda v: psi.inverse(psi.forward(v) * 2.0), (x,))
+
+
+def test_the_matmuls_run_without_tf32_or_autocast_and_restore_the_flag(monkeypatch) -> None:
+    """TF32 (on by default on Ada) would round Psi far from orthonormal; no CPU result shows it."""
+    matmul = torch.backends.cuda.matmul
+    saved = matmul.allow_tf32
+    matmul.allow_tf32 = True
+    try:
+        psi = OrthogonalWavelet2D("db4", 2)
+        seen: list[bool] = []
+        build = psi.matrix
+
+        def spy(*args, **kwargs):
+            seen.append(matmul.allow_tf32)
+            return build(*args, **kwargs)
+
+        monkeypatch.setattr(psi, "matrix", spy)
+        x = torch.randn(1, 1, 32, 32, dtype=torch.complex64)
+        with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+            coeffs = psi.forward(x)
+        assert seen and not any(seen)
+        assert matmul.allow_tf32 is True
+        assert coeffs.dtype == torch.complex64
+        torch.testing.assert_close(psi.inverse(coeffs), x, rtol=0, atol=1e-5)
+    finally:
+        matmul.allow_tf32 = saved

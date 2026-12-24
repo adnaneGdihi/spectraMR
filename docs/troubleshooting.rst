@@ -384,9 +384,8 @@ concluding anything about the model.
 Distributed (DDP) validation metrics are summed across ranks
 =============================================================
 
-Under DDP the validation loader is wrapped in a ``DistributedSampler``
-(:func:`spectramr.pipelines.parallel._apply_distributed_samplers`) which *shards
-and pads* the val set, so each rank validates only ``~1/world_size`` of it.
+Under DDP each rank serves its share of the validation set, without padding
+(:meth:`spectramr.data.plane.loader.SubjectsLoader.sharded`), so each rank validates only ``~1/world_size`` of it.
 :func:`spectramr.pipelines.train._all_reduce_val_metrics` all-reduce-sums the
 per-metric running-sums, the per-metric finite-sample counts and the sample
 count as one vector before dividing, giving the correct sample-weighted global
@@ -411,10 +410,22 @@ and the validation CSV carries two coverage columns:
 - ``val_monitor_samples_skipped``: the samples the ``early_stopping.metric``
   column left out, present when early stopping is enabled and its metric resolves.
 
-When the early-stopping metric has no finite value in a pass, the pass logs a
-warning naming it, even if other columns such as ``psnr`` are finite. The
-training loop raises once the monitor stays non-finite for ``patience``
-validation events.
+The one exception is the ``early_stopping.metric`` column. If any sample of it
+is non-finite, or a batch did not emit it, the pass reads NaN in that column and
+is not selectable: it never writes a best checkpoint, and a ``+inf`` sample
+reads ``+inf`` instead, with the same effect. ``val_monitor_coverage`` is the
+share of samples with a finite value, and the pass logs a warning naming the
+column. The training loop raises once the monitor is unselectable for ``patience``
+consecutive validation events; every other column keeps its finite mean and its
+skipped count.
+
+A sample the metric declared not applicable leaves the count instead: the map-weighted
+metrics (``null_space_residual*``, ``reference_noise_corrected_mse``, ``nex_equivalent``,
+``bias_squared``) are undefined on a slice with no anatomy under the coil maps, and report it
+as ``no_anatomy_under_the_coil_maps``. Such a sample counts in neither the numerator nor the
+denominator of ``val_monitor_coverage``, and ``val_monitor_samples_not_applicable`` reports how
+many there were. Any other non-finite sample, including a NaN from a non-finite input, still
+makes the pass unselectable, and so does a pass where every sample was not applicable.
 
 
 Volumes of unequal depth are validated one at a time
@@ -431,6 +442,26 @@ splits a padded batch into one batch per volume, each cut back to its own extent
 flatten and before ``validation.per_batch_rows`` cuts slices. The
 ``validation.loader.num_batches`` cap still counts loader batches. Batches the
 collate did not pad, such as M4Raw's equal-depth volumes, pass through unchanged.
+
+
+Training batch refused: samples differ in spatial extent
+========================================================
+
+Training has no counterpart to that split and nothing masks the loss, so a
+zero-padded training batch would be scored as if the padding were anatomy. The
+training collate therefore raises on a batch whose samples differ in extent, and
+the message names the key and the shapes. Fix the extents at the source
+(``data.crop_or_pad``, ``data.resample``, or ``data.loader.batch_size: 1``), or
+declare the padding deliberate:
+
+.. code-block:: yaml
+
+   data:
+     collation:
+       train_unequal_extents: pad   # default: raise
+
+Validation always pads and un-pads, whatever this knob says. The applied value is
+recorded per loader in the run provenance as ``collate_on_unequal_extent``.
 
 
 Mixed precision: ``precision.dtype`` selects the autocast dtype
@@ -599,7 +630,7 @@ DDP is config-driven via ``config.parallel`` (``ParallelismConfigSchema``) and
 launched with ``torchrun``; the ``train-distributed`` CLI verb forces
 ``parallel.strategy='ddp'`` and ``num_devices=WORLD_SIZE`` when a torchrun launch
 is detected (:func:`spectramr.pipelines.distributed.run_distributed_training`).
-Data is sharded with a ``DistributedSampler``; very large models can shard
+Each rank serves its share of every epoch; very large models can shard
 parameters with FSDP (``parallel.fsdp.enabled: true``, ``mixed_precision: bf16``).
 
 :doc:`distributed_training` carries the launch commands for single-node and
@@ -633,7 +664,7 @@ validation metric compares against a 1-channel magnitude target; a strategy
 
 **Root cause**: ``torch.quantile`` sorts the reduced dimension and refuses any
 reduced length above ``2**24`` (~16.7M) elements. The digital-twin marker
-embedder (``infrastructure/physics/digital_twin_simulator.py``) derives the
+embedder (``infrastructure/physics/digital_twin/simulator.py``) derives the
 tissue-intensity scale from a 0.75 quantile of the anatomy magnitude; on the
 **single-coil** path it flattens the *whole* tensor, so a larger **validation**
 batch tips over the cap and every validation batch raises → *"Validation

@@ -19,12 +19,6 @@ class GaussianFourierProjection(nn.Module):
     """Gaussian Fourier embeddings for noise levels."""
 
     def __init__(self, embed_dim: int = 256, scale: float = 30.0):
-        """__init__.
-
-        Args:
-            embed_dim (int): Description.
-            scale (float): Description.
-        """
         super().__init__()
         # Randomly sampled weights for Fourier features
         # W ~ N(0, scale^2)
@@ -33,25 +27,6 @@ class GaussianFourierProjection(nn.Module):
 
     def forward(self, x: Float[Tensor, B]) -> Float[Tensor, "B Embed"]:
         # x_proj = x * W * 2 * pi
-        """forward.
-
-        Args:
-            x (Float[Tensor, B]): Description.
-        Returns:
-            Float[Tensor, 'B Embed']: Description.
-
-        forward method for GaussianFourierProjection.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Float[Tensor, 'B Embed']: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x_proj = x[:, None] * self.W[None, :] * 2 * math.pi
         return torch.cat([torch.sin(x_proj), torch.cos(x_proj)], dim=-1)
 
@@ -60,36 +35,11 @@ class Dense(nn.Module):
     """Linear layer with activation."""
 
     def __init__(self, input_dim: int, output_dim: int):
-        """__init__.
-
-        Args:
-            input_dim (int): Description.
-            output_dim (int): Description.
-        """
         super().__init__()
         self.dense = nn.Linear(input_dim, output_dim)
         self.act = nn.SiLU()  # Swish activation
 
     def forward(self, x: Tensor) -> Tensor:
-        """forward.
-
-        Args:
-            x (Tensor): Description.
-        Returns:
-            Tensor: Description.
-
-        forward method for Dense.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.act(self.dense(x))
 
 
@@ -103,14 +53,6 @@ class ScoreNetwork(nn.Module):
         ch_mult: list[int] = [1, 2, 2, 2],
         num_res_blocks: int = 2,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            nf (int): Description.
-            ch_mult (list[int]): Description.
-            num_res_blocks (int): Description.
-        """
         super().__init__()
         self.act = nn.SiLU()
         self.in_channels = in_channels
@@ -174,27 +116,6 @@ class ScoreNetwork(nn.Module):
     ) -> Float[Tensor, "B C D H W"]:
         # Embed time
         # [B, nf*4]
-        """forward.
-
-        Args:
-            x (Float[Tensor, 'B C D H W']): Description.
-            t (Float[Tensor, B]): Description.
-        Returns:
-            Float[Tensor, 'B C D H W']: Description.
-
-        forward method for ScoreNetwork.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Float[Tensor, 'B C D H W']: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         embed = self.embed(t)
 
         # Initial conv
@@ -239,13 +160,6 @@ class ResnetBlock(nn.Module):
     """Pre-activation ResNet block with GroupNorm and Time Embedding."""
 
     def __init__(self, in_ch, out_ch, time_emb_dim):
-        """__init__.
-
-        Args:
-            in_ch (Any): Description.
-            out_ch (Any): Description.
-            time_emb_dim (Any): Description.
-        """
         super().__init__()
         self.norm1 = nn.GroupNorm(4, in_ch)
         self.conv1 = nn.Conv3d(in_ch, out_ch, 3, padding=1)
@@ -264,27 +178,6 @@ class ResnetBlock(nn.Module):
         self.act = nn.SiLU()
 
     def forward(self, x, t_emb):
-        """forward.
-
-        Args:
-            x (Any): Description.
-            t_emb (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for ResnetBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            t_emb (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         h = self.act(self.norm1(x))
         h = self.conv1(h)
 
@@ -302,34 +195,10 @@ class Downsample(nn.Module):
     """Downsample class."""
 
     def __init__(self, channels):
-        """__init__.
-
-        Args:
-            channels (Any): Description.
-        """
         super().__init__()
         self.op = nn.Conv3d(channels, channels, 3, stride=2, padding=1)
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for Downsample.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.op(x)
 
 
@@ -337,32 +206,8 @@ class Upsample(nn.Module):
     """Upsample class."""
 
     def __init__(self, channels):
-        """__init__.
-
-        Args:
-            channels (Any): Description.
-        """
         super().__init__()
         self.op = nn.ConvTranspose3d(channels, channels, 4, stride=2, padding=1)
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for Upsample.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.op(x)

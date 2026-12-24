@@ -107,7 +107,7 @@ class VAEEncoder(nn.Module, IModel):
 
     def _init_weights(self, module: nn.Module):
         """Initialize network weights."""
-        # Weight initialization handled by centralized weight_initialization module
+        # No-op: the layers keep PyTorch's default initialisation.
         pass
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -117,20 +117,7 @@ class VAEEncoder(nn.Module, IModel):
             x: Input tensor [B, C, H, W]
 
         Returns:
-            Tuple of (mu, log_var) for latent distribution
-
-        forward method for VAEEncoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Tuple of (mu, log_var) for latent distribution"""
         # Encode
         x = self.encoder(x)
 

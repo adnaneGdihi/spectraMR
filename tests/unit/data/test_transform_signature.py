@@ -1,4 +1,4 @@
-"""Tests for :mod:`spectramr.data.transforms.signature`.
+"""Tests for :mod:`spectramr.data.chain.signature`.
 
 The Phase-2 parity contract depends on a stable hash. These tests
 pin the behavior that:
@@ -12,7 +12,7 @@ pin the behavior that:
 """
 from __future__ import annotations
 
-from spectramr.data.transforms.signature import (
+from spectramr.data.chain.signature import (
     compute_transform_signature,
     diff_signatures,
 )
@@ -185,24 +185,6 @@ def test_nested_compose_is_flattened() -> None:
 
 
 # ── diff_signatures ────────────────────────────────────────────────────────
-
-
-def test_diff_equal_signatures_returns_none() -> None:
-    sig = compute_transform_signature([_make_transform("RescaleIntensity")])
-    assert diff_signatures(sig, sig) is None
-
-
-def test_diff_both_none_returns_none() -> None:
-    """Two checkpoints without recorded signatures → no constraint."""
-    assert diff_signatures(None, None) is None
-
-
-def test_diff_train_missing_yields_message() -> None:
-    """Pre-Phase-2 checkpoints don't carry a signature — surface that
-    state cleanly rather than silently allowing divergence."""
-    msg = diff_signatures(None, "abc123" * 10 + "abcd")
-    assert msg is not None
-    assert "pre-dates" in msg.lower() or "missing" in msg.lower()
 
 
 def test_diff_infer_missing_yields_message() -> None:

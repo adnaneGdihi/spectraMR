@@ -124,20 +124,7 @@ class BiasFieldGenerator(nn.Module):
             features: [B, C, H_feat, W_feat] content features from encoder
 
         Returns:
-            bias_field: [B, 1, H_out, W_out] multiplicative field ∈ [0.3, 3.0]
-
-        forward method for BiasFieldGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            features (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            bias_field: [B, 1, H_out, W_out] multiplicative field ∈ [0.3, 3.0]"""
         B, H_feat, W_feat = features.shape[0], features.shape[2], features.shape[3]
         H_out, W_out = self.output_resolution
         device = features.device
@@ -213,12 +200,6 @@ class AdaIN(nn.Module):
     """
 
     def __init__(self, style_dim: int, num_features: int):
-        """__init__.
-
-        Args:
-            style_dim (int): Description.
-            num_features (int): Description.
-        """
         super().__init__()
         self.norm = nn.InstanceNorm2d(num_features, affine=False, eps=1e-3)
         self.fc = nn.Linear(style_dim, num_features * 2)
@@ -233,27 +214,6 @@ class AdaIN(nn.Module):
     def forward(self, x: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
         # x: [B, C, H, W] (Content)
         # s: [B, Style_Dim] (Style)
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            s (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for AdaIN.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            s (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         h = self.fc(s)
         h = h.view(h.size(0), h.size(1), 1, 1)
         gamma, beta = torch.chunk(h, chunks=2, dim=1)
@@ -270,12 +230,6 @@ class ResBlock(nn.Module):
     """Residual Block with optional AdaIN injection."""
 
     def __init__(self, dim: int, style_dim: int = None):
-        """__init__.
-
-        Args:
-            dim (int): Description.
-            style_dim (int): Description.
-        """
         super().__init__()
         self.conv1 = nn.Conv2d(dim, dim, 3, 1, 1, padding_mode="reflect")
         self.conv2 = nn.Conv2d(dim, dim, 3, 1, 1, padding_mode="reflect")
@@ -287,27 +241,6 @@ class ResBlock(nn.Module):
         )  # [FIX] inplace=False to prevent gradient corruption
 
     def forward(self, x: torch.Tensor, s: torch.Tensor = None) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            s (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for ResBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            s (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         h = self.conv1(x)
         h = self.norm(h) if self.norm else self.adain(h, s)
         h = self.act(h)
@@ -324,13 +257,6 @@ class ContentEncoder(nn.Module):
     """
 
     def __init__(self, in_channels: int = 1, dim: int = 64, n_downsample: int = 2):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            dim (int): Description.
-            n_downsample (int): Description.
-        """
         super().__init__()
         # [FIX] Use larger epsilon in InstanceNorm to prevent gradient explosion
         # Default eps=1e-5 causes instability when input variance is near-zero
@@ -360,25 +286,6 @@ class ContentEncoder(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # [FIX] Handle 5D input for 2.5D slab mode
         # [B, C, D, H, W] -> [B, C*D, H, W]
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for ContentEncoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         original_shape = None
         if x.ndim == 5:
             original_shape = x.shape
@@ -431,15 +338,6 @@ class StyleEncoder(nn.Module):
         n_downsample: int = 4,
         use_vae: bool = False,  # [NEW] VAE mode flag
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            dim (int): Description.
-            style_dim (int): Description.
-            n_downsample (int): Description.
-            use_vae (bool): Description.
-        """
         super().__init__()
         self.use_vae = use_vae
 
@@ -466,25 +364,6 @@ class StyleEncoder(nn.Module):
         self.output_dim = style_dim
 
     def forward(self, x: torch.Tensor) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor | tuple[torch.Tensor, torch.Tensor]: Description.
-
-        forward method for StyleEncoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor | tuple[torch.Tensor, torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         if x.ndim == 5:
             b, c, d, h, w = x.shape
             if d == 1:
@@ -517,7 +396,6 @@ class BiophysicalBoundsActivation(nn.Module):
     """Bounds physical parameters to strictly valid physiological ranges."""
 
     def __init__(self):
-        """__init__."""
         super().__init__()
         # Define strict physiological bounds: [min, max]
         self.bounds = {
@@ -536,33 +414,6 @@ class BiophysicalBoundsActivation(nn.Module):
         t2star_raw: torch.Tensor,
         adc_raw: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
-        """forward.
-
-        Args:
-            rho_raw (torch.Tensor): Description.
-            t1_raw (torch.Tensor): Description.
-            t2_raw (torch.Tensor): Description.
-            t2star_raw (torch.Tensor): Description.
-            adc_raw (torch.Tensor | None): Description.
-        Returns:
-            dict[str, torch.Tensor]: Description.
-
-        forward method for BiophysicalBoundsActivation.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            rho_raw (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t1_raw (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t2_raw (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t2star_raw (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            adc_raw (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            dict[str, torch.Tensor]: Dictionary containing tensor outputs.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         rho = (
             torch.sigmoid(rho_raw) * (self.bounds["rho"][1] - self.bounds["rho"][0])
             + self.bounds["rho"][0]
@@ -596,11 +447,6 @@ class SequenceParameterMLP(nn.Module):
     """Predicts sequence parameters (TR, TE, TI, alpha) from style code."""
 
     def __init__(self, style_dim: int):
-        """__init__.
-
-        Args:
-            style_dim (int): Description.
-        """
         super().__init__()
         self.mlp = nn.Sequential(
             nn.Linear(style_dim, 128),
@@ -612,25 +458,6 @@ class SequenceParameterMLP(nn.Module):
         self.softplus = nn.Softplus(beta=1.0)
 
     def forward(self, style: torch.Tensor) -> dict[str, torch.Tensor]:
-        """forward.
-
-        Args:
-            style (torch.Tensor): Description.
-        Returns:
-            dict[str, torch.Tensor]: Description.
-
-        forward method for SequenceParameterMLP.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            style (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            dict[str, torch.Tensor]: Dictionary containing tensor outputs.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         out = self.mlp(style)
         # TR: ~10 to >5000 ms
         tr = 10.0 + self.softplus(out[:, 0:1]) * 1000.0
@@ -667,17 +494,6 @@ class Generator(nn.Module):
         include_adc: bool = False,  # For DWI support
         n_upsample: int = 2,  # [NEW] Number of upsampling layers
     ):
-        """__init__.
-
-        Args:
-            content_dim (int): Description.
-            style_dim (int): Description.
-            n_res (int): Description.
-            out_channels (int): Description.
-            output_tissue_params (bool): Description.
-            include_adc (bool): Description.
-            n_upsample (int): Description.
-        """
         super().__init__()
         self.output_tissue_params = output_tissue_params
         self.include_adc = include_adc
@@ -748,27 +564,6 @@ class Generator(nn.Module):
     def forward(
         self, content: torch.Tensor, style: torch.Tensor
     ) -> torch.Tensor | dict[str, torch.Tensor]:
-        """forward.
-
-        Args:
-            content (torch.Tensor): Description.
-            style (torch.Tensor): Description.
-        Returns:
-            torch.Tensor | dict[str, torch.Tensor]: Description.
-
-        forward method for Generator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            content (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            style (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor | dict[str, torch.Tensor]: Dictionary containing tensor outputs.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = content
         for block in self.res_blocks:
             # [FIX] Issue #1: Do not inject style into anatomy (tissue parameters)
@@ -814,10 +609,20 @@ class Generator(nn.Module):
             return self.final(x)
 
 
+# ``he_normal`` is the schema-wide spelling of Kaiming normal; an unlisted name raises.
+_WEIGHT_INIT_ALIASES = {
+    "kaiming": "kaiming",
+    "he_normal": "kaiming",
+    "xavier": "xavier",
+    "xavier_normal": "xavier",
+    "normal": "normal",
+}
+
+
 @register_model(
     name="disentangled_mri",
     training_mode="reconstruction",
-    spatial_dims=(2,),
+    spatial_dims=(2, 3),
     input_domain="image",
     output_domain="image",
     accepts_complex=False,
@@ -836,8 +641,8 @@ class DisentangledMRI(nn.Module, IGenerator):
         out_channels: Number of output channels
         dim: Base feature dimension
         style_dim: Dimension of style vector
-        n_downsample: Number of downsample layers in content encoder
-        n_res: Number of residual blocks in generator
+        num_downsample: Number of downsample layers in content encoder
+        num_res: Number of residual blocks in generator
         output_tissue_params: If True, decoder outputs tissue params (ρ, T1, T2)
         enable_bloch_synthesis: If True, synthesize images via Bloch equations
         enable_bias_field: If True, generate and apply multiplicative bias field [NEW]
@@ -850,8 +655,8 @@ class DisentangledMRI(nn.Module, IGenerator):
         out_channels: int = 1,
         dim: int = 64,
         style_dim: int = 8,
-        n_downsample: int = 2,
-        n_res: int = 4,
+        num_downsample: int = 2,
+        num_res: int = 4,
         output_tissue_params: bool = False,
         enable_bloch_synthesis: bool = False,
         include_adc: bool = False,  # For DWI support
@@ -862,26 +667,17 @@ class DisentangledMRI(nn.Module, IGenerator):
         weight_init: str = "kaiming",  # [FIX] Configurable initialization: 'kaiming', 'xavier', 'normal'
         # Aliases for config compatibility
         anatomy_dim: int | None = None,
-        **kwargs,  # Ignore extra kwargs for forward compatibility
+        latent_dim: int | None = None,
+        output_mode: str | None = None,
+        num_classes: int | None = None,
+        model_kwargs: dict[str, Any] | None = None,
     ):
-        """__init__.
-
+        """
         Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            dim (int): Description.
-            style_dim (int): Description.
-            n_downsample (int): Description.
-            n_res (int): Description.
-            output_tissue_params (bool): Description.
-            enable_bloch_synthesis (bool): Description.
-            include_adc (bool): Description.
-            enable_bias_field (bool): Description.
-            bias_field_order (str): Description.
-            use_vae (bool): Description.
-            spatial_dims (int): Description.
-            weight_init (str): Description.
-            anatomy_dim (int | None): Description.
+            latent_dim (int | None): Overrides ``style_dim`` when set.
+            output_mode (str | None): ``tissue_params`` sets ``output_tissue_params``.
+            num_classes (int | None): Size of the class embedding added to the style code.
+            model_kwargs (dict | None): Legacy nested bag read for the same keys as the direct ones.
         """
         super().__init__()
         # Use anatomy_dim if provided (config alias for dim)
@@ -889,55 +685,46 @@ class DisentangledMRI(nn.Module, IGenerator):
             dim = anatomy_dim
 
         # Support z_dim as alias for style_dim (common in VAE configs)
-        if "z_dim" in kwargs:
-            style_dim = kwargs["z_dim"]
+        if latent_dim is not None:
+            style_dim = latent_dim
 
-        # [FIX] Handle output_mode passed as direct kwarg (factory passes them directly)
-        if "output_mode" in kwargs:
-            output_mode = kwargs["output_mode"]
-            if output_mode == "tissue_params":
-                output_tissue_params = True
-        if "enable_bloch_synthesis" in kwargs:
-            enable_bloch_synthesis = kwargs["enable_bloch_synthesis"]
-        if "include_adc" in kwargs:
-            include_adc = kwargs["include_adc"]
-        if "enable_bias_field" in kwargs:
-            enable_bias_field = kwargs["enable_bias_field"]
-        if "bias_field_order" in kwargs:
-            bias_field_order = kwargs["bias_field_order"]
-        if "weight_init" in kwargs:
-            weight_init = kwargs["weight_init"]
+        if output_mode == "tissue_params":
+            output_tissue_params = True
 
-        # Also check nested model_kwargs for backward compatibility
-        if "model_kwargs" in kwargs:
-            if "output_mode" in kwargs["model_kwargs"]:
-                output_mode = kwargs["model_kwargs"]["output_mode"]
+        # Legacy nested bag: model_kwargs={"output_mode": ..., "num_classes": ...}.
+        if model_kwargs is not None:
+            if "output_mode" in model_kwargs:
+                output_mode = model_kwargs["output_mode"]
                 if output_mode == "tissue_params":
                     output_tissue_params = True
-            if "enable_bloch_synthesis" in kwargs["model_kwargs"]:
-                enable_bloch_synthesis = kwargs["model_kwargs"]["enable_bloch_synthesis"]
-            if "include_adc" in kwargs["model_kwargs"]:
-                include_adc = kwargs["model_kwargs"]["include_adc"]
-            if "enable_bias_field" in kwargs["model_kwargs"]:
-                enable_bias_field = kwargs["model_kwargs"]["enable_bias_field"]
-            if "bias_field_order" in kwargs["model_kwargs"]:
-                bias_field_order = kwargs["model_kwargs"]["bias_field_order"]
-            if "weight_init" in kwargs["model_kwargs"]:
-                weight_init = kwargs["model_kwargs"]["weight_init"]
+            if "enable_bloch_synthesis" in model_kwargs:
+                enable_bloch_synthesis = model_kwargs["enable_bloch_synthesis"]
+            if "include_adc" in model_kwargs:
+                include_adc = model_kwargs["include_adc"]
+            if "enable_bias_field" in model_kwargs:
+                enable_bias_field = model_kwargs["enable_bias_field"]
+            if "bias_field_order" in model_kwargs:
+                bias_field_order = model_kwargs["bias_field_order"]
+            if "weight_init" in model_kwargs:
+                weight_init = model_kwargs["weight_init"]
 
         self.output_tissue_params = output_tissue_params
         self.enable_bloch_synthesis = enable_bloch_synthesis
         self.include_adc = include_adc
         self.enable_bias_field = enable_bias_field  # [NEW]
         self.bias_field_order = bias_field_order  # [NEW]
-        self.weight_init = weight_init  # [NEW]
+        if weight_init not in _WEIGHT_INIT_ALIASES:
+            raise ValueError(
+                f"Unknown weight_init {weight_init!r}; expected one of {sorted(_WEIGHT_INIT_ALIASES)}."
+            )
+        self.weight_init = _WEIGHT_INIT_ALIASES[weight_init]
 
         self.use_vae = use_vae  # [VAE] Store for reparameterization
 
-        if "num_classes" in kwargs:
-            self.num_classes = kwargs["num_classes"]
-        elif "model_kwargs" in kwargs and "num_classes" in kwargs["model_kwargs"]:
-            self.num_classes = kwargs["model_kwargs"]["num_classes"]
+        if num_classes is not None:
+            self.num_classes = num_classes
+        elif model_kwargs is not None and "num_classes" in model_kwargs:
+            self.num_classes = model_kwargs["num_classes"]
         else:
             self.num_classes = None
 
@@ -950,7 +737,7 @@ class DisentangledMRI(nn.Module, IGenerator):
         self._d_depth = 16 if spatial_dims == 3 else 1
         eff_in_channels = in_channels * self._d_depth
 
-        self.enc_c = ContentEncoder(eff_in_channels, dim, n_downsample)
+        self.enc_c = ContentEncoder(eff_in_channels, dim, num_downsample)
         self.enc_s = StyleEncoder(eff_in_channels, dim, style_dim, use_vae=use_vae)
         # The disentangled_vae strategy conditions on [TR, TE, TI, B0]; built here so the
         # optimizer and a fresh state_dict both see the projection (#2388).
@@ -960,11 +747,11 @@ class DisentangledMRI(nn.Module, IGenerator):
         self.gen = Generator(
             self.enc_c.output_dim,
             style_dim,
-            n_res,
+            num_res,
             out_channels,
             output_tissue_params=output_tissue_params,
             include_adc=include_adc,
-            n_upsample=n_downsample,  # [FIX] Match encoder downsampling
+            n_upsample=num_downsample,  # [FIX] Match encoder downsampling
         )
 
         # [NEW] Bias field generator for receive coil sensitivity modeling
@@ -1046,30 +833,25 @@ class DisentangledMRI(nn.Module, IGenerator):
             if torch.isinf(param).any():
                 raise RuntimeError(f"Inf detected in {name} weights after initialization!")
 
-    def _check_nan(self, tensor: torch.Tensor | dict, name: str):
-        """Check tensor or dict of tensors for NaN/Inf."""
-        if isinstance(tensor, dict):
-            for k, v in tensor.items():
-                self._check_nan(v, f"{name}[{k}]")
+    @staticmethod
+    def _check_nan(tensor: torch.Tensor | tuple | dict | None, name: str) -> None:
+        """Raise on NaN/Inf in a tensor or any map of a dict, with one host read per call."""
+        named = tensor.items() if isinstance(tensor, dict) else ((None, tensor),)
+        maps: dict[str, Any] = {
+            name if k is None else f"{name}[{k}]": t for k, t in named if t is not None
+        }
+        if not maps:
             return
-
-        if tensor is None:
+        bad = torch.stack([~torch.isfinite(t).all() for t in maps.values()])
+        if not bool(bad.any()):
             return
-
-        if torch.isnan(tensor).any() or torch.isinf(tensor).any():
-            nan_count = torch.isnan(tensor).sum().item()
-            inf_count = torch.isinf(tensor).sum().item()
-            stats = (
-                f"min={tensor.min():.4f}, max={tensor.max():.4f}, mean={tensor.mean():.4f}"
-                if tensor.numel() > 0
-                else "empty"
-            )
-            raise RuntimeError(
-                f"NaN/Inf detected in {name}!\n"
-                f"  NaNs: {nan_count}/{tensor.numel()}\n"
-                f"  Infs: {inf_count}\n"
-                f"  Stats: {stats}"
-            )
+        name, tensor = list(maps.items())[bad.tolist().index(True)]
+        raise RuntimeError(
+            f"NaN/Inf detected in {name}!\n"
+            f"  NaNs: {torch.isnan(tensor).sum().item()}/{tensor.numel()}\n"
+            f"  Infs: {torch.isinf(tensor).sum().item()}\n"
+            f"  Stats: min={tensor.min():.4f}, max={tensor.max():.4f}, mean={tensor.mean():.4f}"
+        )
 
     def _init_weights(self, m):
         """Initialize weights to prevent initial explosion."""
@@ -1081,7 +863,6 @@ class DisentangledMRI(nn.Module, IGenerator):
             elif self.weight_init == "xavier":
                 nn.init.xavier_normal_(m.weight)
             else:
-                # Default Normal
                 nn.init.normal_(m.weight, 0.0, 0.02)
 
             if m.bias is not None:
@@ -1094,20 +875,10 @@ class DisentangledMRI(nn.Module, IGenerator):
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "DisentangledMRI"
 
     @property
     def in_channels(self) -> int:
-        """in_channels.
-
-        Returns:
-            int: Description.
-        """
         return self._in_channels
 
     @property
@@ -1126,21 +897,9 @@ class DisentangledMRI(nn.Module, IGenerator):
         return self.gen
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return sum(p.numel() for p in self.parameters())
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         return input_shape
 
     def forward(
@@ -1148,7 +907,8 @@ class DisentangledMRI(nn.Module, IGenerator):
         x_content_source: torch.Tensor,
         x_style_source: torch.Tensor = None,
         class_idx: torch.Tensor = None,
-    ) -> tuple[torch.Tensor | dict, torch.Tensor, torch.Tensor]:
+        return_content: bool = False,
+    ) -> tuple[Any, ...]:
         """Forward pass for disentangled synthesis.
 
         Args:
@@ -1156,27 +916,13 @@ class DisentangledMRI(nn.Module, IGenerator):
             x_style_source: Image to extract contrast from (e.g., T2)
                            If None, uses same image (self-reconstruction)
             class_idx: Optional condition label tensor of shape [B]
+            return_content: Append the content code the output was decoded from
 
         Returns:
             Tuple of (output, mu, logvar) for VAE strategy compatibility.
             output: Either image tensor or dict of tissue params {rho, t1, t2, t2star, chi, adc}
             mu: Style encoding
-            logvar: Style log-variance (zeros when use_vae is off)
-
-        forward method for DisentangledMRI.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x_content_source (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            x_style_source (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            class_idx (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor | dict, torch.Tensor, torch.Tensor]: Dictionary containing tensor outputs.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            logvar: Style log-variance (zeros when use_vae is off)"""
         # Input validation
         if torch.isnan(x_content_source).any():
             logger = logging.getLogger(__name__)
@@ -1224,8 +970,7 @@ class DisentangledMRI(nn.Module, IGenerator):
         if self.use_vae:
             # VAE mode: unpack mu and logvar, apply reparameterization
             mu, logvar = style_output
-            self._check_nan(mu, "StyleEncoder mu")
-            self._check_nan(logvar, "StyleEncoder logvar")
+            self._check_nan({"mu": mu, "logvar": logvar}, "StyleEncoder")
             style = self.reparameterize(mu, logvar)
         else:
             # Deterministic mode: style is the output directly
@@ -1255,7 +1000,7 @@ class DisentangledMRI(nn.Module, IGenerator):
                 )
 
         # 5. Return VAE-compatible tuple (output, mu, logvar)
-        return output, mu, logvar
+        return (output, mu, logvar, content) if return_content else (output, mu, logvar)
 
     def reparameterize(self, mu: torch.Tensor, logvar: torch.Tensor) -> torch.Tensor:
         """VAE Reparameterization Trick: z = mu + sigma * epsilon.
@@ -1323,6 +1068,16 @@ class DisentangledMRI(nn.Module, IGenerator):
         idx = class_idx.to(style.device).clamp(0, self.class_embedding.num_embeddings - 1)
         return style + self.class_embedding(idx)
 
+    def restyle_tissue(
+        self, tissue: dict[str, torch.Tensor], style: torch.Tensor
+    ) -> dict[str, torch.Tensor]:
+        """``decode_tissue(content, style)`` from the maps of an earlier decode of that content.
+
+        Tissue maps and the bias field depend on the content alone, so only the sequence
+        parameters are computed again. An image decoder injects style and has no such reuse.
+        """
+        return {**tissue, **self.sequence_mlp(style)}
+
     def decode_tissue(self, content: torch.Tensor, style: torch.Tensor) -> Any:
         """The one decode: gen, then sequence params (tissue mode), then the bias field.
 
@@ -1386,13 +1141,6 @@ class BlochRegressor(nn.Module):
     """
 
     def __init__(self, style_dim: int, hidden_dim: int = 32, out_dim: int = 4):
-        """__init__.
-
-        Args:
-            style_dim (int): Description.
-            hidden_dim (int): Description.
-            out_dim (int): Description.
-        """
         super().__init__()
         self.net = nn.Sequential(
             nn.Linear(style_dim, hidden_dim),
@@ -1404,23 +1152,4 @@ class BlochRegressor(nn.Module):
         )
 
     def forward(self, style: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            style (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for BlochRegressor.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            style (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.net(style)

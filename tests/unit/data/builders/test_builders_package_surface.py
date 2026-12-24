@@ -70,4 +70,4 @@ def test_the_surviving_validate_name_is_a_different_function() -> None:
     `DatasetBuildConfig` and shared only the name."""
     from spectramr.config.schemas.validator_registry import _validate_dataset_config
 
-    assert _validate_dataset_config({"data": {"patch_size": 16}}) == []
+    assert _validate_dataset_config({"data": {"sampling": {"patch_size": 16}}}) == []

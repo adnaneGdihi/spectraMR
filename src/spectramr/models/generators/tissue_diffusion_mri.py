@@ -34,19 +34,6 @@ class _TissueResBlock(nn.Module):
         self.time_proj = nn.Linear(time_dim, ch)
 
     def forward(self, x: torch.Tensor, t_emb: torch.Tensor) -> torch.Tensor:
-        """forward method for _TissueResBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t_emb (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         h = self.act(self.norm1(x))
         h = self.conv1(h)
         h = h + self.time_proj(t_emb)[..., None, None]
@@ -72,20 +59,7 @@ class _SimpleBlochForward(nn.Module):
 
         Args:
             tissue_maps: [B, tissue_channels, H, W] where channels are
-                         [PD, T1, T2, T2*, ADC, χ]. Only first 3 used.
-
-        forward method for _SimpleBlochForward.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            tissue_maps (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+                         [PD, T1, T2, T2*, ADC, χ]. Only first 3 used."""
         pd = tissue_maps[:, 0:1].clamp(min=1e-6)
         t1 = tissue_maps[:, 1:2].clamp(min=1e-3)
         t2 = tissue_maps[:, 2:3].clamp(min=1e-3)
@@ -101,15 +75,16 @@ class TissueDiffusionMRIGenerator(IGenerator, nn.Module):
         self,
         in_channels: int = 1,
         out_channels: int = 1,
-        **kwargs: Any,
+        num_timesteps: int = 1000,
+        tissue_channels: int = 6,
+        base_channels: int = 64,
     ) -> None:
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
-        self.n_steps = kwargs.get("num_timesteps", kwargs.get("n_steps", 1000))
+        self.n_steps = num_timesteps
 
-        tissue_channels: int = kwargs.get("tissue_channels", 6)
-        base_dim: int = kwargs.get("base_dim", 64)
+        base_dim = base_channels
         time_dim = base_dim * 4
 
         # Time embedding
@@ -148,19 +123,6 @@ class TissueDiffusionMRIGenerator(IGenerator, nn.Module):
     def forward(
         self, x: torch.Tensor, timesteps: torch.Tensor | None = None, **kwargs: Any
     ) -> torch.Tensor:
-        """forward method for TissueDiffusionMRIGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            timesteps (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         t_emb = None
         if timesteps is not None:
             t_emb = self._sinusoidal_embedding(timesteps, self._time_dim)

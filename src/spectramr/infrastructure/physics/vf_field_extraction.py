@@ -81,21 +81,7 @@ class MarkerB0FromDisplacement(nn.Module):
             marker_mask: Binary mask for each marker ``[N_markers, 1, H, W]``.
 
         Returns:
-            B0 field map ``[B, 1, H, W]`` in Hz.
-
-        forward method for MarkerB0FromDisplacement.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            marker_image (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            marker_mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            B0 field map ``[B, 1, H, W]`` in Hz."""
         B, _, H, W = marker_image.shape
         b0_map = torch.zeros(B, 1, H, W, device=marker_image.device)
 
@@ -170,22 +156,7 @@ class MarkerB0FromDualEcho(nn.Module):
             marker_mask: Optional mask to restrict to marker region.
 
         Returns:
-            B0 map ``[B, 1, H, W]`` in Hz.
-
-        forward method for MarkerB0FromDualEcho.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            echo1 (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            echo2 (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            marker_mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            B0 map ``[B, 1, H, W]`` in Hz."""
         # Phase difference: angle(S2 · S1*)
         # Contract: echo1/echo2 are COMPLEX (docstring). Real inputs would make
         # .conj() a no-op and angle() collapse to 0/π, silently yielding a bogus
@@ -263,22 +234,7 @@ class MarkerB1TransmitDoubleAngle(nn.Module):
             marker_mask: Optional spatial mask.
 
         Returns:
-            B1+ scale map ``[B, 1, H, W]`` (1.0 = perfect calibration).
-
-        forward method for MarkerB1TransmitDoubleAngle.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            signal_alpha (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            signal_2alpha (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            marker_mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            B1+ scale map ``[B, 1, H, W]`` (1.0 = perfect calibration)."""
         eps = 1e-8
         e1 = self.e1
         # Measured double-angle ratio R = S_2α / S_α (spoiled-GRE steady state).
@@ -360,22 +316,7 @@ class MarkerB1TransmitAFI(nn.Module):
             marker_mask: Optional spatial mask.
 
         Returns:
-            B1+ scale ``[B, 1, H, W]``.
-
-        forward method for MarkerB1TransmitAFI.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            signal_1 (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            signal_2 (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            marker_mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            B1+ scale ``[B, 1, H, W]``."""
         r = signal_2 / (signal_1 + 1e-8)
         n = self.n_eff
 
@@ -449,21 +390,7 @@ class MarkerB1ReceiveInversion(nn.Module):
             marker_mask: Spatial mask for marker region.
 
         Returns:
-            B1- sensitivity map ``[B, C, H, W]``.
-
-        forward method for MarkerB1ReceiveInversion.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            measured_signal (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            marker_mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            B1- sensitivity map ``[B, C, H, W]``."""
         b1_receive = measured_signal / (self.s_bloch + 1e-8)
 
         if marker_mask is not None:
@@ -514,21 +441,7 @@ class LarmorDriftTracker(nn.Module):
             dt: Temporal sampling interval (seconds).
 
         Returns:
-            B0 drift ``[N_timepoints]`` in Hz.
-
-        forward method for LarmorDriftTracker.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            time_series_signal (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            dt (float): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            B0 drift ``[N_timepoints]`` in Hz."""
         if time_series_signal.ndim == 1:
             time_series_signal = time_series_signal.unsqueeze(0)
 
@@ -616,20 +529,7 @@ class SusceptibilityB0Solver(nn.Module):
             chi_map: Susceptibility map ``[B, 1, H, W]`` in ppm.
 
         Returns:
-            B0 perturbation ``[B, 1, H, W]`` in Hz.
-
-        forward method for SusceptibilityB0Solver.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            chi_map (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            B0 perturbation ``[B, 1, H, W]`` in Hz."""
         B, C, H, W = chi_map.shape
         dipole = self._build_dipole_kernel_2d(H, W, chi_map.device)
 
@@ -692,22 +592,7 @@ class BlochSiegertB1Estimator(nn.Module):
             marker_mask: Optional spatial mask.
 
         Returns:
-            B1+ scale map ``[B, 1, H, W]`` (relative units).
-
-        forward method for BlochSiegertB1Estimator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            signal_pos (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            signal_neg (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            marker_mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            B1+ scale map ``[B, 1, H, W]`` (relative units)."""
         # Phase difference cancels B0: Δφ = φ_+ - φ_- = 2·φ_BS
         phase_diff = torch.angle(signal_pos * signal_neg.conj())
         phi_bs = phase_diff / 2.0  # Single BS shift
@@ -778,21 +663,7 @@ class SSFPBandingB0Estimator(nn.Module):
             marker_mask: Marker region mask ``[1, 1, H, W]``.
 
         Returns:
-            B0 gradient estimate ``[B, 1, H, W]`` in Hz/pixel.
-
-        forward method for SSFPBandingB0Estimator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            ssfp_image (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            marker_mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            B0 gradient estimate ``[B, 1, H, W]`` in Hz/pixel."""
         B, _, H, W = ssfp_image.shape
 
         # Extract marker profile along PE (vertical) direction
@@ -870,22 +741,7 @@ class STEAMSpinEchoB1Estimator(nn.Module):
             marker_mask: Optional spatial mask.
 
         Returns:
-            B1+ scale map ``[B, 1, H, W]`` (1.0 = perfect calibration).
-
-        forward method for STEAMSpinEchoB1Estimator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            signal_steam (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            signal_se (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            marker_mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            B1+ scale map ``[B, 1, H, W]`` (1.0 = perfect calibration)."""
         ratio = signal_steam / (signal_se + 1e-8)
         ratio = ratio.clamp(0.0, 1.0)
 
@@ -942,21 +798,7 @@ class K0PhaseDriftTracker(nn.Module):
                 uses spatially-masked k-space centre instead of global.
 
         Returns:
-            B0 drift ``[T]`` in Hz relative to first timepoint.
-
-        forward method for K0PhaseDriftTracker.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            kspace_timeseries (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            marker_mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            B0 drift ``[T]`` in Hz relative to first timepoint."""
         T = kspace_timeseries.shape[0]
 
         if marker_mask is not None:
@@ -1030,21 +872,7 @@ class PhaseUnwrappingSeed(nn.Module):
             marker_mask: Binary mask for marker region ``[1, 1, H, W]``.
 
         Returns:
-            Unwrapped phase ``[B, 1, H, W]`` in radians.
-
-        forward method for PhaseUnwrappingSeed.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            wrapped_phase (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            marker_mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Unwrapped phase ``[B, 1, H, W]`` in radians."""
         B, C, H, W = wrapped_phase.shape
 
         # True phase at marker location from known B0

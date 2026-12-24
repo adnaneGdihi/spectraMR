@@ -40,7 +40,6 @@ def _non_negative_int(key: str, value: object) -> int:
     training_mode="reconstruction",
     spatial_dims=(2,),
     accepts_complex=False,
-    strict_kwargs=True,
 )
 class DifferentiableRenderingGenerator(IGenerator, nn.Module):
     """Backbone + residual refinement + DiffSliceSim slice-profile renderer."""

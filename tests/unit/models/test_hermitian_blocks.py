@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 import torch
 
 from spectramr.models.blocks.hermitian_equivariant import (
@@ -90,3 +91,52 @@ def test_imaginary_part_of_row_zero_is_inert() -> None:
         y = layer(x)
         layer.w_imag[:, :, 0].normal_()
         assert torch.allclose(layer(x), y, atol=1e-14)
+
+
+def test_spectral_init_fno_uses_one_over_in_out_scale() -> None:
+    torch.manual_seed(0)
+    layer = HermitianSpectralConv2d(4, 8, modes1=3, modes2=3, spectral_init="fno")
+    for w in (layer.w_real, layer.w_imag):
+        assert float(w.abs().max()) <= 1.0 / (4 * 8)
+
+
+def test_spectral_init_default_is_legacy() -> None:
+    torch.manual_seed(1)
+    default = HermitianSpectralConv2d(4, 8, modes1=3, modes2=3)
+    torch.manual_seed(1)
+    legacy = HermitianSpectralConv2d(4, 8, modes1=3, modes2=3, spectral_init="legacy")
+    assert torch.equal(default.w_real, legacy.w_real)
+    assert torch.equal(default.w_imag, legacy.w_imag)
+
+
+def test_spectral_init_unknown_value_raises() -> None:
+    with pytest.raises(ValueError, match="spectral_init"):
+        HermitianSpectralConv2d(4, 8, modes1=3, modes2=3, spectral_init="xavier")
+
+
+def test_hermitian_fno_global_residual_adds_the_input() -> None:
+    from spectramr.models.generators.hermitian_fno_unet import HermitianFNO
+
+    torch.manual_seed(0)
+    plain = HermitianFNO(in_channels=1, out_channels=1, width=8, modes=4, depth=2).eval()
+    skip = HermitianFNO(
+        in_channels=1, out_channels=1, width=8, modes=4, depth=2, global_residual=True
+    ).eval()
+    skip.load_state_dict(plain.state_dict())
+    x = torch.randn(1, 1, 16, 16)
+    with torch.no_grad():
+        assert torch.allclose(skip(x), plain(x) + x, atol=1e-6)
+
+
+def test_hermitian_fno_global_residual_refuses_channel_mismatch() -> None:
+    from spectramr.models.generators.hermitian_fno_unet import HermitianFNO
+
+    with pytest.raises(ValueError, match="global_residual"):
+        HermitianFNO(in_channels=1, out_channels=2, width=8, modes=4, depth=2, global_residual=True)
+
+
+def test_hermitian_fno_global_residual_refuses_non_bool() -> None:
+    from spectramr.models.generators.hermitian_fno_unet import HermitianFNO
+
+    with pytest.raises(TypeError, match="global_residual"):
+        HermitianFNO(in_channels=1, out_channels=1, width=8, modes=4, depth=2, global_residual="yes")

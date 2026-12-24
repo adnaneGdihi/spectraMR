@@ -179,19 +179,32 @@ DeepSpeed is deliberately excluded from the ``[all]`` and ``[dev]`` extras::
 (~100 ms) rather than after the cluster node has built the whole training
 environment.
 
-Backend flags are not per-arm knobs
-------------------------------------
+Backend flags are process-level
+-------------------------------
 
-TF32 and the cuDNN autotuner are process-level, set once by
+TF32, cuDNN and its autotuner are process-level, set once by
+:func:`spectramr.accelerator.initialize_accelerator` /
 :func:`spectramr.accelerator.seed_everything` and logged
-(``[Accelerator] determinism=… cudnn.benchmark=… allow_tf32=…``).
+(``[Accelerator] determinism=… cudnn.enabled=… cudnn.benchmark=… allow_tf32=…
+float32_matmul_precision=… (source=…)``).
 
-* ``allow_tf32`` defaults **on**. It is reproducible, merely lower-precision, and
-  is deliberately a *separate axis* from determinism — an arm can have
-  bit-for-bit reproducibility and TF32 matmul throughput at once.
+* TF32 defaults **off**: runs are true fp32 on every GPU family. V100 and P100
+  have no TF32, so a TF32 run on Ada is not comparable to the same seed on the
+  other nodes. An arm opts in with ``optimization.precision.allow_tf32: true``
+  and ``float32_matmul_precision: high`` (or ``medium``); the two must agree, and
+  the schema refuses a contradictory pair. After applying the policy the
+  accelerator reads the backend flags back and raises if torch holds anything
+  else; ``provenance.json`` stamps the declared and applied values under
+  ``fp32_precision`` together with the GPU name and compute capability. TF32 is
+  a separate axis from determinism: it is reproducible, merely lower-precision.
 * ``cudnn.benchmark`` follows ``deterministic``. The autotuner is **not** a free
   win: it re-benchmarks on every new input shape, so variable patch sizes, coil
   counts and last-batch remainders can make it a net loss.
+* ``training.enable_cudnn`` (default ``true``) is the one per-arm backend knob.
+  ``false`` disables cuDNN (and the autotuner) and logs a WARNING: convolutions
+  and RNNs fall back to PyTorch's native CUDA kernels, which are slower and may
+  use more memory. Use it only to isolate a cuDNN-specific fault or source of
+  nondeterminism, and measure the cost on the target GPU before an arm keeps it.
 
 Start from a reference arm, not from scratch
 ---------------------------------------------
@@ -211,8 +224,8 @@ members differ from the control in exactly one respect:
      - ``parallel:`` only, FSDP
    * - ``b3_..._deepspeed``
      - ``parallel:`` only, DeepSpeed ZeRO-2
-   * - ``b4_..._zero3_deepcompile_zenflow``
-     - ZeRO-3 + DeepCompile + ZenFlow
+   * - ``b4_..._zero3_offload``
+     - ``parallel:`` only, DeepSpeed ZeRO-3, optimizer on the CPU
 
 That single-knob discipline is the point: none of b2–b4 may change *what* is
 optimised, only how it is scheduled and where it lives, so a seed-matched
@@ -251,6 +264,85 @@ background thread, and a failed write surfaces at the next save or at the end of
 loop. Set it to ``false`` to write on the training thread. ``data.loader.persistent_workers``
 also defaults to ``true`` (workers, and their per-worker caches, stay alive between epochs).
 
+Transforms on the accelerator
+=============================
+
+When the run's device is a CUDA device, the transform chain (augmentation, degradation and
+normalization) of a training or validation loader runs there. No key turns it on: the device is
+the run's own (``run.device``, or ``--device``). The workers read the items and stack them
+untransformed, the feed copies the batch, and the chain runs on the copy before the step sees it. The random
+draws are keyed by the same seed, pass and sample index as on the CPU, so a batch matches the CPU
+chain within the tolerance ``spectramr_io`` declares for each stage; it is not bitwise equal.
+``device: cpu`` runs the chain in the workers.
+
+The coil head of a dataset (``coil_processing_mode: rss``, ``rss_image``, ``flatten``, ``magnitude``)
+is the first stage there: the workers read and stack every coil, and the device combines them. The
+batch copied is then larger by the number of coils, except under ``flatten``. The head stays in the
+workers, with one warning and the reason in the record, when a coil-map store is checked against the
+combined k-space, when another step of the source follows it (M4Raw triplets, Cartesian BART), when
+the device refuses it on item 0, or when the patch queue below fits the device only with combined
+volumes.
+
+On the patch queue's route each volume is copied raw when the first of its patches is to be served,
+goes through the whole chain once, and is cut on the device; volume statistics are therefore those of
+the whole volume, as on the CPU. The patches, their corners, their order and the point a resumed run
+continues from are the CPU queue's for the same seed. The volumes are read in the order their first
+patch is served, so a refill does not wait for every volume of the fill. A thread of the feed pulls
+the volumes and runs their chains, ahead of the training step by ``data.loader.device_prefetch``
+batches.
+
+The run's queue record states what the device holds at most, under ``device_bound``:
+
+* ``max_patches_waiting``: ``queue_length + samples_per_volume - 2 + batch_size`` cut patches,
+* ``max_batches``: ``device_prefetch + 2`` finished batches (those ready, the one being made and the
+  one in the training step), and ``max_patches``, the patches of both,
+* ``max_volumes``: the raw volumes one batch first needs, at most ``batch_size``.
+
+The first volume shows what a patch and a volume weigh. When the bound does not fit in the memory
+free at that point, the coils are combined in the workers again, and if that is not enough the run
+goes on with the CPU queue from its first patch, with the same draws.
+It logs one warning, which names the ``queue_length`` that would fit, or the other settings to lower
+when none does, and ``chain_device`` records the reason. The memory a training step allocates later
+is not known then and is not counted. A run resumed from a checkpoint whose transforms ran on the
+CPU keeps its patch queue there.
+
+A loader keeps its whole chain on the CPU, with one warning that names the reason, when
+
+* its route is a meta-learning collate, a multi-domain balancer or ``enable_slice_2d``,
+* its patch sampler reads a voxel map (``weighted``, ``label``),
+* a stage has no device form, takes no image of the items' dtype, or would change the items through
+  host code (item 0 is tried on the device at the build),
+* the batch is assembled by a collate other than ``image``, or precision is not single.
+
+A batch the device refuses once the run is going (a later item on another grid, or of another dtype,
+than item 0) is made by the host chain with the same draws and copied over; on the patch queue's
+route that is every batch with a patch of a refused volume. The run logs one warning per loader and
+counts these batches.
+
+``data_split.plane.chain`` in the run's provenance records, for ``train`` and ``val``, the
+``chain_device`` that applied (``cuda``, ``cpu`` or ``cpu (<reason>)``), ``host_stages`` and
+``device_stages``; ``coil_head`` says where a coil head runs, when the dataset has one.
+``transform_chain`` in ``run_summary.json`` repeats it at the end of the run with
+``host_batches``, the refused batches of all ranks, and ``host_batch_reason``. A checkpoint
+operation puts the same record in its report under ``data.chain``.
+
+Calibration, the checkpoint operations and the sanity check keep batches or move them themselves, so
+the chain runs on the device and each batch is copied back to host memory.
+
+Validation holds one whole volume on the device at a time, whatever ``validation.loader.device_prefetch``
+says, because a volume is scored slice by slice and a raw multi-coil volume can take gigabytes.
+``device_prefetch: 0`` in the record above says that this applied. Batches of single slices are
+prefetched as declared.
+
+A checkpoint records the device type of its training chain. Resuming it with the chain on another
+one is refused, because the training inputs would change at the resume step; ``--validate-only``
+warns instead. A file written before the record existed counts as ``cpu``.
+
+Data checks (a NaN in a batch, a stage's error) are read without waiting for the GPU, so one may be
+raised a few steps after its batch. Before a checkpoint is written, every rank waits for the checks
+of the batches its steps have used, and a failure on one rank stops all of them. A batch that was
+only prefetched does not count.
+
 Node-local data staging
 -----------------------
 
@@ -260,8 +352,40 @@ the k-space files the train, validation and test indices name (and, for M4Raw, t
 files they use) under ``data.staging.root`` (default ``/tmp``) once, in the main process before
 any worker starts, and reads the copies. The default ``off`` reads in place.
 
-Jobs that share a node serialise on one lock and reuse each other's copy; a copy interrupted by
-a kill is discarded and made again. A set that does not leave ``min_free_gb`` free raises;
-``when_full: read_in_place`` is the explicit, logged opt-out. Wired so far: M4Raw and the fastMRI-style HDF5 route (``kspace`` / ``image`` with an index); other dataset types read in place.
+Copies live in a per-user directory (``<root>/<user>/spectramr_stage``, mode 0700) and are
+versioned by the source's size, mtime and ctime, so a changed source, including one replaced by
+``cp -p``, ``rsync -a`` or ``tar``, is copied again and never overwrites a file another job has
+open. A source that changes while it is copied leaves no copy. Jobs on a node share copies per file and never copy one twice; a copy interrupted by a
+kill is discarded and made again. Each staging call is one set of files, and the process holds a
+shared lease on that set (one file descriptor per call) so a set in use is never evicted. A file
+shared by several sets is removed only when none of them remains. When a set does not leave ``min_free_gb`` free, ``when_full: evict``
+(the default) removes this user's least-recently-used entries that no live job holds and that were
+last used more than ``evict_min_age_hours`` ago. If that still does not fit, ``when_full_after_evict``
+decides: ``read_in_place`` (the default, logged as a warning) or ``raise``. ``when_full: raise``
+skips eviction. Under torch.distributed, ranks meet after the data build on a gloo group with
+``barrier_timeout_s``, so copy time does not count against the NCCL timeout. Wired so far: M4Raw
+and the fastMRI-style HDF5 route (``kspace`` / ``image`` with an index); other dataset types read
+in place.
+
+``data.staging.when`` says when the copies are made. ``before`` (the default) finishes them before
+the first batch. ``during`` starts training on the shared filesystem at once and copies the files
+while the run reads:
+
+* the files of the running pass are copied first, in the order the loader uses them, on at most two
+  threads, and each file is read from its copy once that is complete;
+* a dataset whose file order is unknown is named in the log, and its files are copied in the order
+  they were queued;
+* a file that cannot be copied stays on the shared filesystem, smaller ones are still tried, and one
+  warning gives the count;
+* on a tmpfs root, ``min_free_gb`` applies to the job's memory limit and to the node's available
+  memory as well as to the disk. A set over the job's limit evicts nothing;
+* the audit refuses ``during`` when the installed spectramr_io cannot redirect reads;
+* inputs copied as whole directories (coil maps, BART pairs, image folders) are still copied before
+  the first batch, and the log names them;
+* ``provenance.json`` records the files copied, the bytes and the time to finish under
+  ``data_staging.background``, rewritten when the run ends. ``readers.served`` and
+  ``readers.source`` count this run's file opens from a copy and from the source in the main
+  process. The run's end waits at most ten seconds for a copy that hangs.
+
 The maintainer-tree ``simulate_staging.py`` models the mechanism on a synthetic tree; it does not
 measure any cluster.

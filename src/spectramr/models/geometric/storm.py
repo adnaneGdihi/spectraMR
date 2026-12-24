@@ -84,14 +84,6 @@ class ManifoldLaplacian(nn.Module):
         sigma: float = 1.0,
         learnable_sigma: bool = True,
     ):
-        """__init__.
-
-        Args:
-            num_frames (int): Description.
-            nav_dim (int): Description.
-            sigma (float): Description.
-            learnable_sigma (bool): Description.
-        """
         super().__init__()
 
         self.num_frames = num_frames
@@ -111,11 +103,6 @@ class ManifoldLaplacian(nn.Module):
 
     @property
     def sigma(self) -> float:
-        """sigma.
-
-        Returns:
-            float: Description.
-        """
         return self.log_sigma.exp()
 
     def forward(
@@ -129,20 +116,7 @@ class ManifoldLaplacian(nn.Module):
 
         Returns:
             L: [B, T, T] batch of Laplacians
-            W: [B, T, T] batch of affinity matrices
-
-        forward method for ManifoldLaplacian.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            navigators (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            W: [B, T, T] batch of affinity matrices"""
         B, T, D = navigators.shape
 
         # Encode navigators
@@ -193,15 +167,6 @@ class GraphImagePrior(nn.Module):
         hidden_dim: int = 64,
         gcn_layers: int = 3,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            num_frames (int): Description.
-            hidden_dim (int): Description.
-            gcn_layers (int): Description.
-        """
         super().__init__()
 
         self.num_frames = num_frames
@@ -299,21 +264,7 @@ class GraphImagePrior(nn.Module):
 
         Returns:
             X: [B, T, C, H, W] generated dynamic sequence
-            A: [B, T, T] learned adjacency (if return_graph)
-
-        forward method for GraphImagePrior.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            z (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            return_graph (bool): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor | None]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            A: [B, T, T] learned adjacency (if return_graph)"""
         B, C, H, W = z.shape
         device = z.device
 

@@ -62,14 +62,6 @@ class BlochSimulator(nn.Module):
         M0: float = 1.0,
         dt: float = 0.1,
     ) -> None:
-        """__init__.
-
-        Args:
-            T1 (float): Description.
-            T2 (float): Description.
-            M0 (float): Description.
-            dt (float): Description.
-        """
         super().__init__()
         self.register_buffer("T1", torch.tensor(T1))
         self.register_buffer("T2", torch.tensor(T2))
@@ -92,23 +84,7 @@ class BlochSimulator(nn.Module):
             off_resonance: B0 off-resonance (batch,) in rad/ms
 
         Returns:
-            Updated magnetization (batch, 3)
-
-        forward method for BlochSimulator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            M (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            flip_angle (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            phase (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            off_resonance (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Updated magnetization (batch, 3)"""
         Mx, My, Mz = M[:, 0], M[:, 1], M[:, 2]
 
         # 1. RF rotation (around axis in xy-plane at angle 'phase')
@@ -222,13 +198,6 @@ class LearnableSequence(nn.Module):
         init_flip_angle: float = 10.0,
         init_TR: float = 10.0,
     ) -> None:
-        """__init__.
-
-        Args:
-            num_pulses (int): Description.
-            init_flip_angle (float): Description.
-            init_TR (float): Description.
-        """
         super().__init__()
 
         # Learnable parameters (unconstrained)
@@ -284,15 +253,6 @@ class DiffSEQ(nn.Module):
         T2: float = 100.0,
         sar_weight: float = 0.01,
     ) -> None:
-        """__init__.
-
-        Args:
-            num_pulses (int): Description.
-            recon_net (nn.Module | None): Description.
-            T1 (float): Description.
-            T2 (float): Description.
-            sar_weight (float): Description.
-        """
         super().__init__()
 
         self.sequence = LearnableSequence(num_pulses)
@@ -335,21 +295,7 @@ class DiffSEQ(nn.Module):
             target_T2: Ground truth T2 (optional)
 
         Returns:
-            (signal, loss_dict)
-
-        forward method for DiffSEQ.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            target_T1 (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target_T2 (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, dict]: Dictionary containing tensor outputs.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            (signal, loss_dict)"""
         # Simulate sequence
         signal = self.simulate()
 

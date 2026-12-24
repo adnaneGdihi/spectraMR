@@ -108,7 +108,7 @@ class TestPCGrad:
         """autograd.grad can return a non-contiguous gradient (e.g. through a transpose).
 
         ``view(-1)`` raised on it and killed physics 50 and 51 at step 1 once their
-        discriminator was built (sabine job 17886489).
+        discriminator was built (cluster job 17886489).
         """
         g_p = torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]).t()
         g_s = -torch.tensor([[1.0, 0.5], [0.0, 1.0], [1.0, 0.0]]).t()

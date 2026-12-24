@@ -22,7 +22,7 @@ reads after training has finished:
 
 Reference tensors are returned **unnormalized** — evaluation metrics
 must operate on the original signal range, not the [-1, 1] training
-input range that :mod:`spectramr.infrastructure.io.adapters` applies.
+input range used for training.
 
 Manifest-style ``.pkl`` files (paths only, no MRI data) are
 explicitly out of scope — those are config and remain loaded inline.
@@ -36,38 +36,48 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from spectramr.data.io_strategies import (
+    load_tensor_from_file,
+    read_tensor_native,
+)
+from spectramr.data.precision import active_precision
+from spectramr.data.readers import Selector, read
+
 logger = logging.getLogger(__name__)
+
+
+def _held_float(t: torch.Tensor) -> torch.Tensor:
+    """Real data as the plan's float; a complex reference is refused, never reduced to a part."""
+    if t.is_complex():
+        raise TypeError(
+            f"evaluation reference is complex ({t.dtype}); an image-space reference must be real "
+            "(store the magnitude, or evaluate through the k-space route)"
+        )
+    return active_precision().as_float(t)
 
 
 # ── Internal primitives ─────────────────────────────────────────────────────
 
 
 def _load_pt(path: Path) -> torch.Tensor:
-    """Load a ``.pt`` tensor (data, not a checkpoint).
-
-    Uses ``weights_only=True`` so an attacker who controls the path
-    can't trigger arbitrary code execution via pickle.
-    """
-    return torch.load(str(path), map_location="cpu", weights_only=True)
+    """Load a ``.pt`` tensor (data, not a checkpoint); the Rust reader never unpickles code."""
+    return read_tensor_native(path)
 
 
 def _load_npy(path: Path) -> torch.Tensor:
     """Load a ``.npy`` array as a float32 tensor."""
-    return torch.from_numpy(np.load(str(path))).float()
+    return _held_float(load_tensor_from_file(path))
 
 
 def _load_nifti(path: Path) -> torch.Tensor:
     """Load a NIfTI volume as a float32 tensor.
 
     No normalization applied — evaluation references must keep the
-    original intensity range. (Contrast with
-    :func:`spectramr.infrastructure.io.adapters.load_nifti`, which
-    rescales to [-1, 1] for training-input ingestion.)
+    original intensity range, unlike training-input ingestion, which
+    rescales to [-1, 1].
     """
-    import nibabel as nib
-
-    img = nib.load(str(path))
-    return torch.from_numpy(img.get_fdata()).float()
+    array = read(path).array
+    return array.to(active_precision().float_dtype(array.dtype))
 
 
 def _load_h5_reference(path: Path) -> torch.Tensor | None:
@@ -77,13 +87,24 @@ def _load_h5_reference(path: Path) -> torch.Tensor | None:
     ``reconstruction``, ``kspace``. Returns ``None`` if no recognised
     key is present.
     """
-    import h5py
-
-    with h5py.File(str(path), "r") as f:
-        for key in ("data", "image", "reconstruction", "kspace"):
-            if key in f:
-                return torch.from_numpy(f[key][()]).float()
+    for key in ("data", "image", "reconstruction", "kspace"):
+        try:
+            return _held_float(read(path, Selector(key=key)).array)
+        except KeyError:
+            continue
     return None
+
+
+def _npz_names(path: Path) -> list[str]:
+    """The member names of an ``.npz``, as ``NpzFile.files`` lists them; no array read."""
+    from spectramr.data.readers.containers import list_members
+
+    return [m.name for m in list_members(path)]
+
+
+def _npz_member(path: Path, name: str) -> torch.Tensor:
+    """One ``.npz`` member, as ``np.load(path)[name]`` holds it."""
+    return read(path, Selector(key=name)).array
 
 
 # ── Role-aware public API ───────────────────────────────────────────────────
@@ -144,16 +165,16 @@ def load_paired_samples(
     if not p.exists():
         logger.debug("paired_samples: %s does not exist", p)
         return []
-    data = np.load(str(p))
-    if "inputs" not in data or "targets" not in data:
+    names = _npz_names(p)
+    if "inputs" not in names or "targets" not in names:
         logger.warning(
             "paired_samples: %s lacks required 'inputs'/'targets' keys (found %s)",
             p,
-            list(data.keys()),
+            names,
         )
         return []
-    inputs = torch.from_numpy(data["inputs"]).float()
-    targets = torch.from_numpy(data["targets"]).float()
+    inputs = _held_float(_npz_member(p, "inputs"))
+    targets = _held_float(_npz_member(p, "targets"))
     return [(inputs[i], targets[i]) for i in range(len(inputs))]
 
 
@@ -175,8 +196,7 @@ def load_per_sample_metrics(path: str | Path) -> dict[str, np.ndarray] | None:
     if not p.exists():
         logger.debug("per_sample_metrics: %s does not exist", p)
         return None
-    data = np.load(str(p))
-    return {key: data[key] for key in data.files}
+    return {key: _npz_member(p, key).numpy() for key in _npz_names(p)}
 
 
 def load_uncertainty_bundle(
@@ -200,22 +220,18 @@ def load_uncertainty_bundle(
     if not p.exists():
         logger.debug("uncertainty_bundle: %s does not exist", p)
         return None
-    data = np.load(str(p))
+    names = _npz_names(p)
     required = ("predictions", "targets", "uncertainties")
-    missing = [k for k in required if k not in data]
+    missing = [k for k in required if k not in names]
     if missing:
         logger.warning(
             "uncertainty_bundle: %s missing required keys %s (found %s)",
             p,
             missing,
-            list(data.keys()),
+            names,
         )
         return None
-    return (
-        torch.from_numpy(data["predictions"]).float(),
-        torch.from_numpy(data["targets"]).float(),
-        torch.from_numpy(data["uncertainties"]).float(),
-    )
+    return tuple(_npz_member(p, k).float() for k in required)  # type: ignore[return-value]
 
 
 __all__ = [

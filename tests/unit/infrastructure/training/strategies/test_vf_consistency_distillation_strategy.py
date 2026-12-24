@@ -20,9 +20,11 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 import torch.nn as nn
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.vf_consistency_distillation_strategy import (
     VFConsistencyDistillationStrategy,
 )
@@ -49,6 +51,7 @@ def _make_strategy(beta0: float = 0.5, im_size: tuple[int, int] = (16, 16)):
     Returns ``(strategy, generator)``.
     """
     strat = object.__new__(VFConsistencyDistillationStrategy)
+    strat.loop_state = LoopState()
     gen = _TinyGenerator()
     strat.env = SimpleNamespace(generator=gen)
     strat.device = torch.device("cpu")
@@ -73,7 +76,7 @@ def _batch(im_size: tuple[int, int] = (16, 16)):
 
 def test_loss_dict_has_three_scalar_keys():
     strat, _ = _make_strategy(beta0=0.5)
-    losses = strat._compute_losses_impl(input_batch=_batch())
+    losses = strat._compute_losses_impl(target_batch=_batch()["target"])
     for key in ("loss_total", "loss_consistency", "loss_vf_anchor"):
         assert key in losses, f"missing {key}"
         t = losses[key]
@@ -84,7 +87,7 @@ def test_loss_dict_has_three_scalar_keys():
 def test_ema_teacher_state_updates_across_two_steps():
     strat, _ = _make_strategy(beta0=0.5)
 
-    strat._compute_losses_impl(input_batch=_batch())
+    strat._compute_losses_impl(target_batch=_batch()["target"])
     assert strat._ema_teacher is not None, "EMA teacher must be created on first step"
     # Snapshot teacher weights after step 1.
     snap = {k: v.clone() for k, v in strat._ema_teacher.state_dict().items()}
@@ -94,7 +97,7 @@ def test_ema_teacher_state_updates_across_two_steps():
         for p in strat.env.generator.parameters():
             p.add_(1.0)
 
-    strat._compute_losses_impl(input_batch=_batch())
+    strat._compute_losses_impl(target_batch=_batch()["target"])
     after = strat._ema_teacher.state_dict()
 
     moved = any(
@@ -106,7 +109,7 @@ def test_ema_teacher_state_updates_across_two_steps():
 def test_ema_teacher_is_detached_from_student():
     """EMA teacher params must not require grad (it is a frozen target)."""
     strat, gen = _make_strategy(beta0=0.5)
-    strat._compute_losses_impl(input_batch=_batch())
+    strat._compute_losses_impl(target_batch=_batch()["target"])
     assert all(not p.requires_grad for p in strat._ema_teacher.parameters())
     # And it is a distinct module, not the student object.
     assert strat._ema_teacher is not gen
@@ -115,7 +118,7 @@ def test_ema_teacher_is_detached_from_student():
 def test_vf_anchor_is_exercised_and_nonzero():
     """beta0 > 0 -> the VF marker is built and the anchor term is real."""
     strat, _ = _make_strategy(beta0=1.0)
-    losses = strat._compute_losses_impl(input_batch=_batch())
+    losses = strat._compute_losses_impl(target_batch=_batch()["target"])
     assert strat._vf_marker is not None, "VF marker m* must be materialised"
     assert losses["loss_vf_anchor"].item() > 0.0, "anchor must contribute when beta0>0"
 
@@ -123,16 +126,29 @@ def test_vf_anchor_is_exercised_and_nonzero():
 def test_vf_marker_is_data_independent():
     """The marker m* must not depend on the batch (target-leak-free)."""
     strat, _ = _make_strategy(beta0=1.0)
-    strat._compute_losses_impl(input_batch=_batch())
+    strat._compute_losses_impl(target_batch=_batch()["target"])
     m1 = strat._vf_marker.clone()
     # Different batch -> identical marker.
-    strat._compute_losses_impl(input_batch={"target": torch.randn(2, 1, 16, 16)})
+    strat._compute_losses_impl(target_batch=torch.randn(2, 1, 16, 16))
     assert torch.allclose(m1, strat._vf_marker), "marker must be data-independent"
+
+
+def test_vf_marker_follows_the_image_size():
+    """A second batch of another size gets its own marker; the same size reuses the cache."""
+    strat, _ = _make_strategy(beta0=1.0)
+    strat.vf_im_size = None
+    strat._compute_losses_impl(target_batch=_batch((16, 16))["target"])
+    first = strat._vf_marker
+    strat._compute_losses_impl(target_batch=_batch((16, 16))["target"])
+    assert strat._vf_marker is first
+    losses = strat._compute_losses_impl(target_batch=_batch((16, 24))["target"])
+    assert torch.isfinite(losses["loss_total"])
+    assert strat._vf_marker.shape[-2:] == strat._vf_mask.shape[-2:] == (16, 24)
 
 
 def test_beta0_zero_drops_anchor_term():
     strat, _ = _make_strategy(beta0=0.0)
-    losses = strat._compute_losses_impl(input_batch=_batch())
+    losses = strat._compute_losses_impl(target_batch=_batch()["target"])
     assert losses["loss_vf_anchor"].item() == 0.0
     # loss_total reduces to the consistency term (plain consistency distillation).
     assert torch.allclose(losses["loss_total"], losses["loss_consistency"])
@@ -147,6 +163,29 @@ def test_sample_returns_same_shape_in_few_steps():
         assert torch.isfinite(out).all()
 
 
+def test_validation_uses_the_consistency_sampler():
+    strat, _ = _make_strategy()
+    target = torch.randn(2, 1, 16, 16)
+    calls = []
+    strat.sample = lambda gen, x, n_steps: calls.append(n_steps) or x
+    out = strat._generate_validation_prediction(target, target, None, None, {"batch_idx": 0})
+    assert calls == [strat.num_consistency_steps] and out.shape == target.shape
+
+
+def test_validation_starts_from_the_input_plus_unit_noise_not_bare_noise():
+    strat, _ = _make_strategy()
+    target = torch.randn(2, 1, 16, 16)
+    inputs = [torch.zeros_like(target), torch.ones_like(target) * 5.0]
+    starts = []
+    strat.sample = lambda gen, x, n_steps: starts.append(x) or x
+    for inp in inputs:
+        strat._generate_validation_prediction(inp, target, None, None, {"batch_idx": 0})
+    # Same fixed draw per batch_idx, so the start differs by exactly the input.
+    assert torch.allclose(starts[1] - starts[0], inputs[1] - inputs[0], atol=1e-5)
+    with pytest.raises(ValueError, match="differ in shape"):
+        strat._generate_validation_prediction(target[:, :, :8], target, None, None, {"batch_idx": 0})
+
+
 def test_sample_rejects_too_many_steps():
     strat, gen = _make_strategy(beta0=0.5)
     x = torch.randn(1, 1, 16, 16)
@@ -157,11 +196,21 @@ def test_sample_rejects_too_many_steps():
     raise AssertionError("sample must reject n_steps > 4")
 
 
-def test_no_generator_returns_zero_total():
+def test_a_missing_generator_is_refused():
     strat, _ = _make_strategy(beta0=0.5)
     strat.env = SimpleNamespace(generator=None)
-    losses = strat._compute_losses_impl(input_batch=_batch())
-    assert losses["loss_total"].item() == 0.0
+    with pytest.raises(ValueError, match="a generator"):
+        strat._compute_losses_impl(target_batch=_batch()["target"])
+
+
+def test_the_prepared_target_is_trained_on_not_the_raw_batch_field(declared):
+    """``pre_loss_target`` lands the target in the image domain before this hook."""
+    strat, _ = _make_strategy(beta0=1.0)
+    raw, prepared = torch.randn(2, 1, 16, 16), torch.randn(2, 1, 16, 16)
+    strat._compute_losses_impl(input_batch={"target": raw}, target_batch=prepared)
+    assert torch.equal(declared()[0]["target"], prepared)
+    with pytest.raises(ValueError, match="a target batch"):
+        strat._compute_losses_impl(input_batch={"target": raw})
 
 
 # ---------------------------------------------------------------------------
@@ -195,7 +244,7 @@ def test_declares_the_student_input_not_the_clean_target(declared):
     strat.env = SimpleNamespace(generator=student)
     batch = _batch()
 
-    strat._compute_losses_impl(input_batch=batch)
+    strat._compute_losses_impl(input_batch=batch, target_batch=batch["target"])
 
     assert declared() is not None
     tensors, extra, in_kspace_keys = declared()
@@ -218,13 +267,14 @@ def test_teacher_input_rides_alongside_and_differs_from_the_student_input(declar
     — and `model_input` is the student's because that is the network receiving
     gradient.
     """
+    torch.manual_seed(0)
     strat, _ = _make_strategy(beta0=0.0)
     # num_consistency_steps=2 makes the two knots distinct for every n_idx draw.
     strat.num_consistency_steps = 2
     student = _RecordingStudent()
     strat.env = SimpleNamespace(generator=student)
 
-    strat._compute_losses_impl(input_batch=_batch())
+    strat._compute_losses_impl(target_batch=_batch()["target"])
     tensors, _extra, _keys = declared()
 
     assert "teacher_input" in tensors
@@ -281,7 +331,7 @@ class TestForwardDispatchIsIntrospectedNotSwallowed:
         strat.env = SimpleNamespace(generator=_ExplodingStudent())
 
         try:
-            strat._compute_losses_impl(input_batch=_batch())
+            strat._compute_losses_impl(target_batch=_batch()["target"])
         except TypeError as exc:
             assert "three frames inside" in str(exc)
         else:
@@ -296,7 +346,7 @@ class TestForwardDispatchIsIntrospectedNotSwallowed:
         strat, _ = _make_strategy(beta0=0.5)
         strat.env = SimpleNamespace(generator=_TimelessStudent())
 
-        losses = strat._compute_losses_impl(input_batch=_batch())
+        losses = strat._compute_losses_impl(target_batch=_batch()["target"])
 
         assert torch.isfinite(losses["loss_total"])
         assert losses["loss_total"].requires_grad
@@ -368,7 +418,13 @@ def test_the_ema_teacher_copies_the_inner_module_of_a_wrapper() -> None:
 
 def _image_cfg(weight: float) -> SimpleNamespace:
     entry = SimpleNamespace(name="l1", weight=weight, enabled=True, role="target")
-    return SimpleNamespace(losses=SimpleNamespace(image_losses=[entry]))
+    return SimpleNamespace(
+        losses=SimpleNamespace(
+            image_losses=[entry],
+            # past warm-up: l1 is warm-up gated by default and the fold obeys the gate
+            reconstruction=SimpleNamespace(warmup_iterations=0, warmup_losses=None),
+        )
+    )
 
 
 class _RecordingLoss:
@@ -390,14 +446,14 @@ def test_declared_image_loss_is_folded_onto_the_student_clean_estimate():
     off, _ = _make_strategy(beta0=0.5)
     off.config = _image_cfg(weight)
     off.env.losses = {}
-    loss_off = off._compute_losses_impl(input_batch=batch)["loss_total"]
+    loss_off = off._compute_losses_impl(input_batch=batch, target_batch=batch["target"])["loss_total"]
 
     torch.manual_seed(3)
     on, _ = _make_strategy(beta0=0.5)
     on.config = _image_cfg(weight)
     l1 = _RecordingLoss()
     on.env.losses = {"l1": l1}
-    out = on._compute_losses_impl(input_batch=batch)
+    out = on._compute_losses_impl(input_batch=batch, target_batch=batch["target"])
 
     assert "loss_l1" in out
     ((pred, target),) = l1.calls

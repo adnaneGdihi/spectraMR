@@ -24,23 +24,21 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any, ClassVar
 
 import torch
 import torch.nn.functional as F
 
-from spectramr.core.metrics.context import MetricContext
 from spectramr.core.metrics.registry import MetricsRegistry
-from spectramr.core.metrics.robustness_metrics import _psnr
-from spectramr.data.batch_types import TrainingBatch
-from spectramr.infrastructure.builders.leaf.adapter_builders import apply_pre_model
+from spectramr.data.batch_types import TrainingBatch, with_batch_fields
+from spectramr.infrastructure.training.strategies.adversarial_robustness_steps import (
+    attack_validation_metrics,
+)
 from spectramr.models.capabilities import StrategyCapabilities
 
 from .mixins.utils import pick_present
-from .mixins.validation_context import fold_depth
 from .reconstruction import ReconstructionTrainingStrategy
-from .validation_chunking import reconstruction_output
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +59,7 @@ _ADVERSARIAL_KNOBS: tuple[str, ...] = (
     "clean_weight",
     "adv_weight",
     "sigma_smooth",
-    "n_smooth_samples",
+    "num_smooth_samples",
 )
 _LIPSCHITZ_KNOBS: frozenset[str] = frozenset(
     {"lambda_lipschitz", "target_sigma", "n_power_iterations"}
@@ -73,37 +71,45 @@ class AdversarialRobustnessStrategy(ReconstructionTrainingStrategy):
 
     capabilities: ClassVar[StrategyCapabilities] = dataclasses.replace(
         ReconstructionTrainingStrategy.capabilities,
+        paradigm="adversarial_robustness",
         emitted_metrics=ATTACK_VALIDATION_KEYS,
     )
     #: Whether this class reads the Lipschitz knobs of the shared config block.
     reads_lipschitz_knobs: ClassVar[bool] = False
+    objective_needs_input_grad: ClassVar[bool] = True  # PGD/FGSM take grad w.r.t. the input
+    validation_feeds_loaded_input: ClassVar[bool] = True  # super().validation_step scores it
 
     epsilon: float = 0.01
     attack_steps: int = 5
     attack_norm: str = "linf"  # "linf" | "l2"
     sigma_smooth: float = 0.25
-    n_smooth_samples: int = 32
+    num_smooth_samples: int = 32
     clean_weight: float = 0.1
     adv_weight: float = 0.9
 
     def _setup_strategy_specific_components(self) -> None:
         super()._setup_strategy_specific_components()
         self._configure_adversarial_knobs(
-            getattr(getattr(self.config, "training", None), "certified_robustness", None)
+            getattr(self.config.training, "certified_robustness", None)
         )
 
     def _configure_adversarial_knobs(self, cfg: Any) -> None:
         """Read, validate and stamp the adversarial knobs (pitfall 15)."""
-        if cfg is not None:
-            unread = sorted(set(getattr(cfg, "model_fields_set", ())) & _LIPSCHITZ_KNOBS)
-            if unread and not self.reads_lipschitz_knobs:
-                raise ValueError(
-                    f"training.certified_robustness sets {unread}, which "
-                    f"{type(self).__name__} never reads; use training_mode: "
-                    "certified_robustness for the Lipschitz penalty."
-                )
-            for knob in _ADVERSARIAL_KNOBS:
-                setattr(self, knob, type(getattr(type(self), knob))(getattr(cfg, knob)))
+        if cfg is None:
+            raise ValueError(
+                f"{type(self).__name__} needs a training.certified_robustness block: the PGD "
+                "budget, the clean/adversarial weights and the smoothing certificate are read "
+                "from it, and a class-attribute default would train an undeclared attack."
+            )
+        unread = sorted(set(getattr(cfg, "model_fields_set", ())) & _LIPSCHITZ_KNOBS)
+        if unread and not self.reads_lipschitz_knobs:
+            raise ValueError(
+                f"training.certified_robustness sets {unread}, which "
+                f"{type(self).__name__} never reads; use training_mode: "
+                "certified_robustness for the Lipschitz penalty."
+            )
+        for knob in _ADVERSARIAL_KNOBS:
+            setattr(self, knob, type(getattr(type(self), knob))(getattr(cfg, knob)))
         if self.attack_norm != "linf":
             raise ValueError(
                 f"attack_norm={self.attack_norm!r}: the attack-time validation pass scores an "
@@ -161,7 +167,7 @@ class AdversarialRobustnessStrategy(ReconstructionTrainingStrategy):
 
     def _radius_metric(self) -> Any:
         return MetricsRegistry.get(
-            "certified_radius", sigma=self.sigma_smooth, n_samples=self.n_smooth_samples
+            "certified_radius", sigma=self.sigma_smooth, n_samples=self.num_smooth_samples
         )
 
     @staticmethod
@@ -173,9 +179,9 @@ class AdversarialRobustnessStrategy(ReconstructionTrainingStrategy):
         """
         if isinstance(batch, TrainingBatch):
             return pick_present(input_batch, batch.input), pick_present(target_batch, batch.target)
-        if isinstance(batch, dict):
+        if isinstance(batch, Mapping):  # a collated dict; TrainingBatch is handled above
             return (
-                pick_present(input_batch, batch.get("kspace"), batch.get("input")),
+                pick_present(input_batch, batch.get("input")),
                 pick_present(target_batch, batch.get("target")),
             )
         return input_batch, target_batch
@@ -183,14 +189,8 @@ class AdversarialRobustnessStrategy(ReconstructionTrainingStrategy):
     @staticmethod
     def _with_input(batch: Any, adv_x: torch.Tensor) -> Any:
         """The same batch carrying the attacked input, in the batch's own container."""
-        if isinstance(batch, TrainingBatch):
-            return dataclasses.replace(batch, input=adv_x)
-        if isinstance(batch, dict):
-            adv_batch = dict(batch)
-            adv_batch["kspace"] = adv_x
-            if "input" in batch:
-                adv_batch["input"] = adv_x
-            return adv_batch
+        if isinstance(batch, dict | TrainingBatch):
+            return with_batch_fields(batch, input=adv_x)
         return batch
 
     def _compute_losses_impl(
@@ -277,29 +277,4 @@ class AdversarialRobustnessStrategy(ReconstructionTrainingStrategy):
         Both PSNRs come from one scorer against one target, so the drop is not
         mixed with the data-range handling of the registry's ``val_psnr``.
         """
-        if self.validation_reads_context_measurement:
-            raise ValueError(
-                f"{type(self).__name__} reads its measurement from the batch context, so a "
-                "PGD on the tensor handed to the forward would perturb an ignored input."
-            )
-        x, target = apply_pre_model(self.adapter_chains, input_batch, target_batch)
-        ctx = batch_context or {"use_dc": False, "measured_kspace": None}
-
-        def forward(z: torch.Tensor) -> torch.Tensor:
-            return fold_depth(reconstruction_output(self._validation_forward(z, ctx)))[0]
-
-        target = fold_depth(target)[0]
-        with torch.no_grad():
-            clean = forward(x).to(target.device)
-        drop_metric = MetricsRegistry.get(
-            "adversarial_psnr_drop", epsilon=self.epsilon, steps=self.attack_steps
-        )
-        drop = float(drop_metric(clean, target, model=forward, model_input=x))
-        clean_psnr = _psnr(clean, target)
-        radius = self._radius_metric()(context=MetricContext(reconstructor=forward), model_input=x)
-        return {
-            "val_attack_clean_psnr": clean_psnr,
-            "val_attack_psnr": clean_psnr - drop,
-            "val_attack_psnr_drop": drop,
-            "val_attack_certified_radius": float(radius),
-        }
+        return attack_validation_metrics(self, input_batch, target_batch, batch_context)

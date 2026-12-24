@@ -134,8 +134,8 @@ def test_validation_step_declares_batch_data():
 
 
 def test_fno_epg_path_backpropagates_a_predicted_b1_plus_map():
-    """`use_fno_epg` arms (experiment 51) crashed at the first backward: the predicted B1+
-    map reached the surrogate, which edited a tensor autograd had saved (sabine, 2026-10-08)."""
+    """`enable_fno_epg` arms (experiment 51) crashed at the first backward: the predicted B1+
+    map reached the surrogate, which edited a tensor autograd had saved (cluster run, 2026-10-08)."""
     from spectramr.infrastructure.physics.fno_epg import FNOEPGSurrogate
 
     torch.manual_seed(0)

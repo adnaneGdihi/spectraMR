@@ -1,6 +1,6 @@
 """Tests for the normalization SSOT.
 
-Targets ``spectramr.data.transforms.normalization``. The module is the single
+Targets ``spectramr.data.plane.project.normalization``. The module is the single
 source of truth for normalization across datasets, training strategies,
 and TorchIO transforms — every consumer must delegate here, so the
 tests verify the documented contracts:
@@ -20,21 +20,22 @@ from typing import ClassVar
 
 import pytest
 import torch
-import torchio as tio
 
-from spectramr.data.transforms.normalization import (
-    DECOMPRESS_MAGNITUDE_CEILING,
-    NormalizationConfig,
-    NormalizationStrategy,
-    compress_kspace_log,
+import spectramr.data.plane as tio
+from spectramr.data.normalization.image_math import (
     compute_magnitude,
-    decompress_kspace_log,
     denormalize_percentile,
     normalize_minmax,
     normalize_percentile,
     normalize_tensor,
     normalize_zscore,
 )
+from spectramr.data.normalization.kspace_log import (
+    DECOMPRESS_MAGNITUDE_CEILING,
+    compress_kspace_log,
+    decompress_kspace_log,
+)
+from spectramr.data.normalization.strategy import NormalizationConfig, NormalizationStrategy
 
 
 class TestLogKspaceCompression:
@@ -132,7 +133,7 @@ class TestSSOTRobustKspaceNormalization:
 
     @pytest.mark.parametrize("log_scaling", [False, True])
     def test_round_trip_complex(self, log_scaling):
-        from spectramr.data.transforms.normalization import (
+        from spectramr.data.normalization.kspace_robust import (
             denormalize_kspace_robust,
             normalize_kspace_robust,
         )
@@ -144,7 +145,7 @@ class TestSSOTRobustKspaceNormalization:
 
     @pytest.mark.parametrize("log_scaling", [False, True])
     def test_round_trip_real_stacked(self, log_scaling):
-        from spectramr.data.transforms.normalization import (
+        from spectramr.data.normalization.kspace_robust import (
             denormalize_kspace_robust,
             normalize_kspace_robust,
         )
@@ -158,7 +159,7 @@ class TestSSOTRobustKspaceNormalization:
         assert torch.allclose(back, stk, atol=1e-2, rtol=1e-2)
 
     def test_log_scaling_compresses_dynamic_range(self):
-        from spectramr.data.transforms.normalization import normalize_kspace_robust
+        from spectramr.data.normalization.kspace_robust import normalize_kspace_robust
 
         z = self._ksp()
         lin, _ = normalize_kspace_robust(z, percentile=0.95, log_scaling=False)
@@ -166,7 +167,7 @@ class TestSSOTRobustKspaceNormalization:
         assert log.abs().max() < lin.abs().max() / 3
 
     def test_precomputed_scale_is_used(self):
-        from spectramr.data.transforms.normalization import normalize_kspace_robust
+        from spectramr.data.normalization.kspace_robust import normalize_kspace_robust
 
         z = self._ksp()
         fixed = torch.tensor(4.0)
@@ -389,7 +390,7 @@ class TestKSpaceImageDomainScale:
 
     def test_matches_the_image_rss_quantile(self) -> None:
         """It equals the quantile of |RSS(ifft2c(k))| — the definition."""
-        from spectramr.data.transforms.normalization import kspace_image_domain_scale
+        from spectramr.data.normalization.kspace_scale import kspace_image_domain_scale
 
         torch.manual_seed(0)
         img = torch.randn(3, 16, 16, dtype=torch.complex64)  # (coils, H, W)
@@ -407,10 +408,8 @@ class TestKSpaceImageDomainScale:
         Guards the migration: swapping the domains silently would change what
         the network is trained on.
         """
-        from spectramr.data.transforms.normalization import (
-            compute_magnitude,
-            kspace_image_domain_scale,
-        )
+        from spectramr.data.normalization.image_math import compute_magnitude
+        from spectramr.data.normalization.kspace_scale import kspace_image_domain_scale
 
         img = torch.zeros(1, 32, 32, dtype=torch.complex64)
         img[:, 8:24, 8:24] = 1.0
@@ -422,7 +421,7 @@ class TestKSpaceImageDomainScale:
 
     def test_accepts_real_interleaved_layout(self) -> None:
         """Real/imag interleaved along the channel axis gives the same scale."""
-        from spectramr.data.transforms.normalization import kspace_image_domain_scale
+        from spectramr.data.normalization.kspace_scale import kspace_image_domain_scale
 
         torch.manual_seed(1)
         img = torch.randn(2, 16, 16, dtype=torch.complex64)
@@ -438,16 +437,13 @@ class TestKSpaceImageDomainScale:
             rtol=1e-4,
         )
 
-    def test_odd_channel_count_falls_back_to_kspace_magnitude(self) -> None:
-        """An odd channel count is not a real/imag stack — do not invent phase."""
-        from spectramr.data.transforms.normalization import (
-            compute_magnitude,
-            kspace_image_domain_scale,
-        )
+    def test_odd_channel_count_raises(self) -> None:
+        """PLANTED: an odd width is not the declared Re/Im stack; no scale in other units."""
+        from spectramr.data.normalization.kspace_scale import kspace_image_domain_scale
 
         x = torch.rand(3, 8, 8)  # cannot be real/imag interleaved
-        expected = torch.quantile(compute_magnitude(x).flatten().float(), 0.9)
-        assert torch.allclose(kspace_image_domain_scale(x, percentile=0.9), expected, rtol=1e-4)
+        with pytest.raises(ValueError, match="interleaved"):
+            kspace_image_domain_scale(x, percentile=0.9)
 
 
 class TestKSpaceNormalizationScaleDomain:
@@ -455,19 +451,16 @@ class TestKSpaceNormalizationScaleDomain:
 
     def test_unknown_scale_domain_raises(self) -> None:
         """No silent fallback to a default domain (pitfall #9)."""
-        from spectramr.data.transforms.normalization import KSpaceNormalizationTransform
+        from spectramr.data.plane.project.normalization import KSpaceNormalizationTransform
 
         with pytest.raises(ValueError, match="Unknown scale_domain"):
             KSpaceNormalizationTransform(scale_domain="parseval")
 
     def test_image_domain_publishes_the_image_scale(self) -> None:
         """The published kspace_scale is the one actually divided by."""
-        import torchio as tio
-
-        from spectramr.data.transforms.normalization import (
-            KSpaceNormalizationTransform,
-            kspace_image_domain_scale,
-        )
+        import spectramr.data.plane as tio
+        from spectramr.data.normalization.kspace_scale import kspace_image_domain_scale
+        from spectramr.data.plane.project.normalization import KSpaceNormalizationTransform
         from spectramr.infrastructure.physics.fft_ops import fft2c
 
         torch.manual_seed(2)
@@ -488,9 +481,8 @@ class TestKSpaceNormalizationScaleDomain:
 
     def test_the_source_contrast_takes_its_own_scale(self) -> None:
         """A 10x brighter source leaves the target's scale and values untouched (#2452)."""
-        import torchio as tio
-
-        from spectramr.data.transforms.normalization import KSpaceNormalizationTransform
+        import spectramr.data.plane as tio
+        from spectramr.data.plane.project.normalization import KSpaceNormalizationTransform
 
         torch.manual_seed(4)
         target = torch.randn(2, 8, 8, 1) * 30
@@ -511,7 +503,7 @@ class TestKSpaceNormalizationScaleDomain:
         assert torch.equal(dim["kspace"].data, bright["kspace"].data)
         # Each contrast lands on its own unit range, so the source is scale-free too.
         assert torch.allclose(dim["kspace_source"].data, bright["kspace_source"].data, rtol=1e-5)
-        own = transform.spec.compute_scale(source, channel_dim=0)
+        own = transform.spec.compute_scale(source, channel_dim=0, reference="target")
         assert torch.allclose(dim["kspace_source"].data, source / own, rtol=1e-5)
 
     def test_the_second_repetition_shares_the_input_scale(self) -> None:
@@ -520,9 +512,8 @@ class TestKSpaceNormalizationScaleDomain:
         Unlisted, it was served raw beside a normalized input -- ~22x larger on
         arm G's config -- so the model was graded on an input far off its range.
         """
-        import torchio as tio
-
-        from spectramr.data.transforms.normalization import KSpaceNormalizationTransform
+        import spectramr.data.plane as tio
+        from spectramr.data.plane.project.normalization import KSpaceNormalizationTransform
 
         torch.manual_seed(3)
         raw = {k: torch.randn(2, 8, 8, 1) * 30 for k in ("kspace", "input", "input_alt")}
@@ -531,6 +522,35 @@ class TestKSpaceNormalizationScaleDomain:
         scale = out["kspace_scale"]
         assert torch.allclose(out["input_alt"].data * scale, raw["input_alt"], rtol=1e-4)
         assert torch.allclose(out["input"].data * scale, raw["input"], rtol=1e-4)
+
+    def test_the_heldout_repetitions_share_the_target_scale(self) -> None:
+        """The judge compares them with the prediction: one scale, or the slope reads s."""
+        import spectramr.data.plane as tio
+        from spectramr.data.plane.project.normalization import KSpaceNormalizationTransform
+
+        torch.manual_seed(4)
+        # target_alt: the second reference of val_target_mode all_other_reps.
+        keys = ("target", "input", "heldout_a", "heldout_b", "target_alt")
+        raw = {k: torch.randn(2, 8, 8, 1) * 30 for k in keys}
+        subject = tio.Subject(**{k: tio.ScalarImage(tensor=v.clone()) for k, v in raw.items()})
+        out = KSpaceNormalizationTransform(log_scaling=False)(subject)
+        scale = out["kspace_scale"]
+        for key in keys:
+            assert torch.allclose(out[key].data * scale, raw[key], rtol=1e-4), key
+
+    def test_the_full_coil_reference_shares_the_target_scale(self) -> None:
+        """``eval_keep_reference: full`` scores the image metrics against it, on one scale."""
+        import spectramr.data.plane as tio
+        from spectramr.data.plane.project.normalization import KSpaceNormalizationTransform
+        from spectramr.data.stage_common.stage_keys import FULL_COIL_REFERENCE_KEY
+
+        torch.manual_seed(5)
+        keys = ("target", "input", FULL_COIL_REFERENCE_KEY)
+        raw = {k: torch.randn(2, 8, 8, 1) * 30 for k in keys}
+        subject = tio.Subject(**{k: tio.ScalarImage(tensor=v.clone()) for k, v in raw.items()})
+        out = KSpaceNormalizationTransform(log_scaling=False)(subject)
+        scale = out["kspace_scale"]
+        assert torch.allclose(out[FULL_COIL_REFERENCE_KEY].data * scale, raw[FULL_COIL_REFERENCE_KEY], rtol=1e-4)
 
 
 class TestImageDomainScaleAxes:
@@ -569,7 +589,7 @@ class TestImageDomainScaleAxes:
     )
     def test_torchio_layout_c_h_w_d(self, slices, coils, h, w):
         """TorchIO ``(2C, H, W, D)`` with channel_dim=0."""
-        from spectramr.data.transforms.normalization import kspace_image_domain_scale
+        from spectramr.data.normalization.kspace_scale import kspace_image_domain_scale
 
         img, k = self._phantom(slices, coils, h, w)
         stacked = torch.empty(coils * 2, h, w, slices)
@@ -581,7 +601,7 @@ class TestImageDomainScaleAxes:
 
     def test_batched_layout_b_c_h_w(self):
         """Inference ``(B, 2C, H, W)`` with channel_dim=1."""
-        from spectramr.data.transforms.normalization import kspace_image_domain_scale
+        from spectramr.data.normalization.kspace_scale import kspace_image_domain_scale
 
         img, k = self._phantom(2, 3, 32, 32)  # slices axis reused as batch
         stacked = torch.empty(2, 6, 32, 32)
@@ -593,7 +613,7 @@ class TestImageDomainScaleAxes:
 
     def test_too_few_spatial_axes_raises(self):
         """A tensor with no (H, W) after the channel axis cannot form an image."""
-        from spectramr.data.transforms.normalization import kspace_image_domain_scale
+        from spectramr.data.normalization.kspace_scale import kspace_image_domain_scale
 
         with pytest.raises(ValueError, match="two spatial axes"):
             kspace_image_domain_scale(torch.randn(4, 8), channel_dim=0)
@@ -612,7 +632,7 @@ class TestKSpaceNormalizationSpec:
 
     def test_from_dict_and_from_object_agree(self):
         """Inference passes a dict, training a pydantic model."""
-        from spectramr.data.transforms.normalization import KSpaceNormalizationSpec
+        from spectramr.data.normalization.kspace_spec import KSpaceNormalizationSpec
 
         class _Obj:
             normalize_kspace = True
@@ -626,18 +646,18 @@ class TestKSpaceNormalizationSpec:
 
     def test_disabled_spec_is_a_no_op_with_unit_scale(self):
         """Callers never branch on ``enabled`` themselves."""
-        from spectramr.data.transforms.normalization import KSpaceNormalizationSpec
+        from spectramr.data.normalization.kspace_spec import KSpaceNormalizationSpec
 
         spec = KSpaceNormalizationSpec.from_data_config(dict(self.CFG, normalize_kspace=False))
         x = torch.randn(1, 4, 8, 8)
-        out, scale = spec.normalize(x)
+        out, scale = spec.normalize(x, reference="target")
         assert out is x and float(scale) == 1.0
         assert spec.denormalize(x, scale) is x
 
     @pytest.mark.parametrize("domain", ["kspace", "image"])
     @pytest.mark.parametrize("log_scaling", [False, True])
     def test_round_trip(self, domain, log_scaling):
-        from spectramr.data.transforms.normalization import KSpaceNormalizationSpec
+        from spectramr.data.normalization.kspace_spec import KSpaceNormalizationSpec
         from spectramr.infrastructure.physics.fft_ops import fft2c
 
         spec = KSpaceNormalizationSpec.from_data_config(
@@ -650,12 +670,12 @@ class TestKSpaceNormalizationSpec:
         x = torch.empty(1, 4, 16, 16)
         x[:, 0::2], x[:, 1::2] = k.real, k.imag
 
-        normed, scale = spec.normalize(x, channel_dim=1)
+        normed, scale = spec.normalize(x, channel_dim=1, reference="target")
         restored = spec.denormalize(normed, scale, channel_dim=1)
         assert torch.allclose(restored, x, rtol=1e-3, atol=1e-4 * x.abs().max())
 
     def test_unknown_scale_domain_raises(self):
-        from spectramr.data.transforms.normalization import KSpaceNormalizationSpec
+        from spectramr.data.normalization.kspace_spec import KSpaceNormalizationSpec
 
         with pytest.raises(ValueError, match="scale_domain"):
             KSpaceNormalizationSpec(scale_domain="parseval")
@@ -667,7 +687,7 @@ class TestKSpaceNormalizationSpec:
     def test_log_compressed_needs_both_knobs(self, normalize, log_scaling, expected):
         """#2353: ``normalize`` is a no-op when disabled, so ``log_scaling`` alone
         compresses nothing and a reader that trusted it would ``expm1`` raw k-space."""
-        from spectramr.data.transforms.normalization import KSpaceNormalizationSpec
+        from spectramr.data.normalization.kspace_spec import KSpaceNormalizationSpec
 
         spec = KSpaceNormalizationSpec.from_data_config(
             dict(self.CFG, normalize_kspace=normalize, log_scaling=log_scaling)
@@ -676,14 +696,14 @@ class TestKSpaceNormalizationSpec:
 
     def test_log_compressed_agrees_with_what_normalize_does(self):
         """The predicate is pinned to the behaviour, not to the flag values."""
-        from spectramr.data.transforms.normalization import KSpaceNormalizationSpec
+        from spectramr.data.normalization.kspace_spec import KSpaceNormalizationSpec
 
         x = torch.randn(1, 4, 8, 8) * 50
         for normalize in (True, False):
             spec = KSpaceNormalizationSpec.from_data_config(
                 dict(self.CFG, normalize_kspace=normalize, log_scaling=True)
             )
-            out, scale = spec.normalize(x, channel_dim=1)
+            out, scale = spec.normalize(x, channel_dim=1, reference="target")
             linear = x / scale
             assert (not torch.allclose(out, linear)) is spec.log_compressed
 
@@ -740,7 +760,7 @@ class TestKSpaceNormalizationSpecReadsTheNestedBlock:
 
     def test_reads_the_declared_nested_values(self):
         """The regression: this resolved to every default before the fix."""
-        from spectramr.data.transforms.normalization import KSpaceNormalizationSpec
+        from spectramr.data.normalization.kspace_spec import KSpaceNormalizationSpec
 
         spec = KSpaceNormalizationSpec.from_data_config(self._data())
 
@@ -751,7 +771,7 @@ class TestKSpaceNormalizationSpecReadsTheNestedBlock:
 
     def test_center_fraction_comes_from_the_block(self):
         """Parity with the transform, which is handed the same 0.25 default."""
-        from spectramr.data.transforms.normalization import KSpaceNormalizationSpec
+        from spectramr.data.normalization.kspace_spec import KSpaceNormalizationSpec
 
         assert KSpaceNormalizationSpec.from_data_config(self._data()).center_fraction == 0.25
         spec = KSpaceNormalizationSpec.from_data_config(self._data(log_scaling_center_fraction=0.1))
@@ -762,7 +782,7 @@ class TestKSpaceNormalizationSpecReadsTheNestedBlock:
         from types import SimpleNamespace
 
         from spectramr.config.schemas.data import DataProcessingConfigSchema
-        from spectramr.data.transforms.normalization import KSpaceNormalizationSpec
+        from spectramr.data.normalization.kspace_spec import KSpaceNormalizationSpec
 
         data = SimpleNamespace(
             processing=DataProcessingConfigSchema(**self.ARM),
@@ -778,7 +798,7 @@ class TestKSpaceNormalizationSpecReadsTheNestedBlock:
         """Nothing declared anywhere: a standalone strategy, a dataless paradigm."""
         from types import SimpleNamespace
 
-        from spectramr.data.transforms.normalization import KSpaceNormalizationSpec
+        from spectramr.data.normalization.kspace_spec import KSpaceNormalizationSpec
 
         for empty in ({}, SimpleNamespace()):
             spec = KSpaceNormalizationSpec.from_data_config(empty)
@@ -794,7 +814,7 @@ class TestKSpaceNormalizationSpecReadsTheNestedBlock:
         """
         from types import SimpleNamespace
 
-        from spectramr.data.transforms.normalization import KSpaceNormalizationSpec
+        from spectramr.data.normalization.kspace_spec import KSpaceNormalizationSpec
 
         partial = SimpleNamespace(
             enable_kspace_normalization=True,
@@ -815,7 +835,7 @@ class TestKSpaceNormalizationSpecReadsTheNestedBlock:
 
     def test_explicit_none_raises_for_a_non_nullable_knob(self):
         """An explicit None must not read as the schema default."""
-        from spectramr.data.transforms.normalization import KSpaceNormalizationSpec
+        from spectramr.data.normalization.kspace_spec import KSpaceNormalizationSpec
 
         with pytest.raises(ValueError, match="kspace_percentile"):
             KSpaceNormalizationSpec.from_data_config(
@@ -828,7 +848,7 @@ class TestKSpaceNormalizationSpecReadsTheNestedBlock:
 
     def test_nullable_center_fraction_may_be_none(self):
         """The one knob with a real null meaning: 'use the full magnitude'."""
-        from spectramr.data.transforms.normalization import KSpaceNormalizationSpec
+        from spectramr.data.normalization.kspace_spec import KSpaceNormalizationSpec
 
         spec = KSpaceNormalizationSpec.from_data_config(
             {"processing": dict(self.ARM, log_scaling_center_fraction=None)}
@@ -839,7 +859,7 @@ class TestKSpaceNormalizationSpecReadsTheNestedBlock:
         """A checkpoint's stored `data` dict predates the block; honour it, loudly."""
         import logging
 
-        from spectramr.data.transforms.normalization import KSpaceNormalizationSpec
+        from spectramr.data.normalization.kspace_spec import KSpaceNormalizationSpec
 
         flat = {
             "normalize_kspace": True,
@@ -857,14 +877,12 @@ class TestKSpaceNormalizationSpecReadsTheNestedBlock:
     def test_nested_resolution_matches_what_the_transform_is_handed(self):
         """The fallback's stated job: reproduce the transform's normalization.
 
-        ``TorchIOTransformBuilder`` reads the same block and hands those values
+        The transform chain reads the same block and hands those values
         to ``KSpaceNormalizationTransform``. If the two resolvers disagree, the
         fallback silently trains on a different distribution than the chain.
         """
-        from spectramr.data.transforms.normalization import (
-            KSpaceNormalizationSpec,
-            KSpaceNormalizationTransform,
-        )
+        from spectramr.data.normalization.kspace_spec import KSpaceNormalizationSpec
+        from spectramr.data.plane.project.normalization import KSpaceNormalizationTransform
 
         block = self._data().processing
         transform = KSpaceNormalizationTransform(
@@ -884,12 +902,12 @@ class TestImageNormalizationSpecResolution:
 
     @staticmethod
     def _spec(nt, dt=None, **kw):
-        from spectramr.data.transforms.normalization import ImageNormalizationSpec
+        from spectramr.data.normalization.image_spec import ImageNormalizationSpec
 
         return ImageNormalizationSpec.from_declared(nt, dt, kw or None)
 
     def test_declared_type_wins(self) -> None:
-        from spectramr.data.transforms.normalization import NormalizationStrategy
+        from spectramr.data.normalization.strategy import NormalizationStrategy
 
         spec = self._spec("percentile", "nifti_paired")
         assert spec.source == "declared"
@@ -902,7 +920,7 @@ class TestImageNormalizationSpecResolution:
         on the dataset's internal pass. Resolving them to "none" would have
         trained those arms on unnormalized intensities — the single most
         dangerous way this port could have gone wrong."""
-        from spectramr.data.transforms.normalization import NormalizationStrategy
+        from spectramr.data.normalization.strategy import NormalizationStrategy
 
         for dtype in ("contrast_aware_paired", "nifti_paired"):
             spec = self._spec("none", dtype)
@@ -921,7 +939,7 @@ class TestImageNormalizationSpecResolution:
         """The schema Literal and the strategy enum were named independently:
         the config says ``robust_percentile`` / ``standard`` where the enum says
         PERCENTILE / ZSCORE. 270 corpus arms use ``robust_percentile``."""
-        from spectramr.data.transforms.normalization import NormalizationStrategy
+        from spectramr.data.normalization.strategy import NormalizationStrategy
 
         assert (
             self._spec("robust_percentile", "nifti").config.strategy
@@ -954,20 +972,80 @@ class TestResolveImageNormalization:
 
     @staticmethod
     def _resolve(**overrides):
-        from spectramr.data.transforms.normalization import resolve_image_normalization
+        from spectramr.data.normalization.image_spec import resolve_image_normalization
 
         kwargs = {
             "normalization_type": "percentile",
             "dataset_type": "nifti",
             "normalization_kwargs": None,
             "kspace_normalization_enabled": False,
+            "coil_processing_mode": "none",
         }
         kwargs.update(overrides)
         return resolve_image_normalization(**kwargs)
 
+    @pytest.mark.parametrize(
+        ("dataset_type", "normalization_type", "kwargs"),
+        [
+            ("kspace", "percentile", None),
+            ("fastmri_brain", "robust_percentile", None),
+            ("m4raw", "minmax", None),
+            ("kspace", "standard", None),
+            ("fastmri", "percentile", {"clamp": False, "out_range": (-1.0, 1.0)}),
+        ],
+    )
+    def test_a_clamping_or_shifting_normaliser_on_served_kspace_raises(
+        self, dataset_type, normalization_type, kwargs
+    ) -> None:
+        """``input`` IS the k-space image there; a clamp zeroes every negative Re/Im."""
+        with pytest.raises(ValueError, match="would run on complex k-space"):
+            self._resolve(
+                dataset_type=dataset_type,
+                normalization_type=normalization_type,
+                normalization_kwargs=kwargs,
+            )
+
+    @pytest.mark.parametrize(
+        ("dataset_type", "coil_mode", "normalization_type", "kwargs", "kspace_norm"),
+        [
+            ("kspace", "svd", "robust_percentile", {"clamp": False}, False),
+            ("kspace", "none", "robust_percentile", None, True),
+            ("kspace", "rss_image", "minmax", None, False),
+            ("kspace", "magnitude", "percentile", None, False),
+            ("nifti", "none", "minmax", None, False),
+            ("kspace", "none", "none", None, False),
+        ],
+    )
+    def test_a_pure_divide_or_a_magnitude_input_is_accepted(
+        self, dataset_type, coil_mode, normalization_type, kwargs, kspace_norm
+    ) -> None:
+        self._resolve(
+            dataset_type=dataset_type,
+            coil_processing_mode=coil_mode,
+            normalization_type=normalization_type,
+            normalization_kwargs=kwargs,
+            kspace_normalization_enabled=kspace_norm,
+        )
+
+    def test_the_accepted_kspace_normaliser_is_one_scalar_divide(self) -> None:
+        """Negative Re/Im survive, and the ratio to the raw tensor is one constant."""
+        from spectramr.data.plane.project.normalization import ImageNormalizationTransform
+
+        spec = self._resolve(
+            dataset_type="kspace",
+            normalization_type="robust_percentile",
+            normalization_kwargs={"clamp": False},
+        )
+        raw = torch.randn(4, 8, 8, 1) * 30
+        image = tio.ScalarImage(tensor=raw.clone())
+        out = ImageNormalizationTransform(spec)(tio.Subject(kspace=image, input=image))
+        ratio = raw / out["input"].data
+        assert (out["input"].data < 0).any()
+        assert torch.allclose(ratio, ratio.flatten()[0].expand_as(ratio), rtol=1e-5)
+
     def test_kspace_normalization_takes_precedence_and_says_so(self, caplog) -> None:
         """An arm that normalizes k-space gets NO image normalization."""
-        with caplog.at_level("INFO", logger="spectramr.data.transforms.normalization"):
+        with caplog.at_level("INFO", logger="spectramr.data.normalization.image_spec"):
             spec = self._resolve(
                 normalization_type="robust_percentile", kspace_normalization_enabled=True
             )
@@ -977,7 +1055,7 @@ class TestResolveImageNormalization:
 
     def test_precedence_over_none_is_silent(self, caplog) -> None:
         """Nothing was declared, so there is nothing to report as skipped."""
-        with caplog.at_level("INFO", logger="spectramr.data.transforms.normalization"):
+        with caplog.at_level("INFO", logger="spectramr.data.normalization.image_spec"):
             spec = self._resolve(normalization_type="none", kspace_normalization_enabled=True)
         assert spec is None
         assert "SKIPPED" not in caplog.text
@@ -993,7 +1071,7 @@ class TestResolveImageNormalization:
         to ``from_declared`` and gets PERCENTILE back, identical to what the
         canonical spelling resolves to.
         """
-        from spectramr.data.transforms.normalization import NormalizationStrategy
+        from spectramr.data.normalization.strategy import NormalizationStrategy
 
         folded = self._resolve(normalization_type="robust_percentile")
         canonical = self._resolve(normalization_type="percentile")
@@ -1023,7 +1101,7 @@ class TestResolveImageNormalization:
         assert spec.source == "contrast_aware_legacy_default"
 
     def test_the_resolved_spec_is_logged_once_with_its_source(self, caplog) -> None:
-        with caplog.at_level("INFO", logger="spectramr.data.transforms.normalization"):
+        with caplog.at_level("INFO", logger="spectramr.data.normalization.image_spec"):
             self._resolve(normalization_type="percentile", normalization_kwargs={"clamp": False})
         lines = [
             r.getMessage()
@@ -1056,9 +1134,9 @@ class TestTheLegacyDefaultIsTheDATASETsDEFAULT:
     """
 
     def test_it_matches_what_the_subject_builder_used_to_build(self) -> None:
-        from spectramr.data.datasets.contrast_aware import ContrastConfig
-        from spectramr.data.transforms.normalization import (
-            _CONTRAST_AWARE_LEGACY_DEFAULT,
+        from spectramr.data.index.contrast_records import ContrastConfig
+        from spectramr.data.normalization.image_spec import _CONTRAST_AWARE_LEGACY_DEFAULT
+        from spectramr.data.normalization.strategy import (
             NormalizationConfig,
             NormalizationStrategy,
         )
@@ -1078,9 +1156,7 @@ class TestTheLegacyDefaultIsTheDATASETsDEFAULT:
         """``min_scale`` is the one parameter torchio's RescaleIntensity had no
         equivalent for. Losing it means amplifying background noise on a
         low-signal ULF volume."""
-        from spectramr.data.transforms.normalization import (
-            _CONTRAST_AWARE_LEGACY_DEFAULT,
-        )
+        from spectramr.data.normalization.image_spec import _CONTRAST_AWARE_LEGACY_DEFAULT
 
         assert _CONTRAST_AWARE_LEGACY_DEFAULT.min_scale == 0.05
 
@@ -1090,7 +1166,7 @@ class TestImageNormalizationTransformAppliesOnce:
 
     @staticmethod
     def _subject(data):
-        import torchio as tio
+        import spectramr.data.plane as tio
 
         return tio.Subject(
             input=tio.ScalarImage(tensor=data.clone()),
@@ -1100,11 +1176,9 @@ class TestImageNormalizationTransformAppliesOnce:
     def test_output_equals_a_single_ssot_application(self) -> None:
         import torch
 
-        from spectramr.data.transforms.normalization import (
-            ImageNormalizationSpec,
-            ImageNormalizationTransform,
-            normalize_tensor,
-        )
+        from spectramr.data.normalization.image_math import normalize_tensor
+        from spectramr.data.normalization.image_spec import ImageNormalizationSpec
+        from spectramr.data.plane.project.normalization import ImageNormalizationTransform
 
         torch.manual_seed(0)
         data = torch.rand(1, 8, 8, 1) * 100.0
@@ -1121,10 +1195,8 @@ class TestImageNormalizationTransformAppliesOnce:
         normalizer. Percentile+clamp is NOT idempotent here, so it can."""
         import torch
 
-        from spectramr.data.transforms.normalization import (
-            ImageNormalizationSpec,
-            ImageNormalizationTransform,
-        )
+        from spectramr.data.normalization.image_spec import ImageNormalizationSpec
+        from spectramr.data.plane.project.normalization import ImageNormalizationTransform
 
         torch.manual_seed(0)
         data = torch.rand(1, 8, 8, 1) * 100.0
@@ -1137,12 +1209,10 @@ class TestImageNormalizationTransformAppliesOnce:
     def test_kspace_keys_are_left_alone(self) -> None:
         """Image normalizers clamp and shift, which destroys complex k-space."""
         import torch
-        import torchio as tio
 
-        from spectramr.data.transforms.normalization import (
-            ImageNormalizationSpec,
-            ImageNormalizationTransform,
-        )
+        import spectramr.data.plane as tio
+        from spectramr.data.normalization.image_spec import ImageNormalizationSpec
+        from spectramr.data.plane.project.normalization import ImageNormalizationTransform
 
         data = torch.randn(2, 8, 8, 1) * 50.0
         subject = tio.Subject(kspace=tio.ScalarImage(tensor=data.clone()))
@@ -1155,10 +1225,8 @@ class TestImageNormalizationTransformAppliesOnce:
         move between two arms that look identically configured."""
         import torch
 
-        from spectramr.data.transforms.normalization import (
-            ImageNormalizationSpec,
-            ImageNormalizationTransform,
-        )
+        from spectramr.data.normalization.image_spec import ImageNormalizationSpec
+        from spectramr.data.plane.project.normalization import ImageNormalizationTransform
 
         spec = ImageNormalizationSpec.from_declared("none", "nifti_paired")
         out = ImageNormalizationTransform(spec)(self._subject(torch.rand(1, 4, 4, 1)))
@@ -1177,10 +1245,8 @@ class TestPercentileDividesRatherThanClips:
     def test_values_above_the_percentile_are_not_flattened(self) -> None:
         import torch
 
-        from spectramr.data.transforms.normalization import (
-            ImageNormalizationSpec,
-            ImageNormalizationTransform,
-        )
+        from spectramr.data.normalization.image_spec import ImageNormalizationSpec
+        from spectramr.data.plane.project.normalization import ImageNormalizationTransform
 
         data = torch.cat([torch.ones(1, 1, 99, 1), torch.full((1, 1, 1, 1), 50.0)], 2)
         spec = ImageNormalizationSpec.from_declared(
@@ -1210,7 +1276,7 @@ class TestUnknownTypeRaisesInTheConfigVocabulary:
 
     @staticmethod
     def _resolve(value):
-        from spectramr.data.transforms.normalization import ImageNormalizationSpec
+        from spectramr.data.normalization.image_spec import ImageNormalizationSpec
 
         return ImageNormalizationSpec.from_declared(value, None, None)
 
@@ -1225,9 +1291,7 @@ class TestUnknownTypeRaisesInTheConfigVocabulary:
 
     def test_message_quotes_the_config_spellings_not_the_enum_members(self) -> None:
         """``standard`` must appear; ``zscore`` is not writable in YAML."""
-        from spectramr.data.transforms.normalization import (
-            IMPLEMENTED_NORMALIZATION_TYPES,
-        )
+        from spectramr.data.normalization.strategy import IMPLEMENTED_NORMALIZATION_TYPES
 
         with pytest.raises(ValueError) as excinfo:
             self._resolve("scalar")
@@ -1243,19 +1307,20 @@ class TestUnknownTypeRaisesInTheConfigVocabulary:
         assert isinstance(excinfo.value.__cause__, ValueError)
         assert "normalization strategy" in str(excinfo.value.__cause__)
 
-    def test_the_builder_re_exports_the_same_object(self) -> None:
-        """One definition. A copy in the builder is how the two sets drift."""
-        from spectramr.data.builders import torchio_transform_builder
-        from spectramr.data.transforms import normalization
+    def test_the_chain_modules_hold_no_copy(self) -> None:
+        """One definition. A copy in the chain builder is how the two sets drift."""
+        from spectramr.data.chain import chain_config, chain_layout_steps, chain_plan, chain_steps
+        from spectramr.data.normalization import strategy as normalization
 
-        assert (
-            torchio_transform_builder.IMPLEMENTED_NORMALIZATION_TYPES
-            is normalization.IMPLEMENTED_NORMALIZATION_TYPES
-        )
+        for module in (chain_config, chain_layout_steps, chain_plan, chain_steps):
+            assert (
+                getattr(module, "IMPLEMENTED_NORMALIZATION_TYPES", normalization.IMPLEMENTED_NORMALIZATION_TYPES)
+                is normalization.IMPLEMENTED_NORMALIZATION_TYPES
+            )
 
     def test_robust_percentile_is_not_in_the_set_but_still_resolves(self) -> None:
         """The one licensed gap: folded upstream, accepted here, not advertised."""
-        from spectramr.data.transforms.normalization import (
+        from spectramr.data.normalization.strategy import (
             IMPLEMENTED_NORMALIZATION_TYPES,
             NormalizationStrategy,
         )
@@ -1291,7 +1356,7 @@ class TestKSpaceNormalizationSurvivesPatchExtraction:
         return tio.Subject(input=tio.ScalarImage(tensor=k))
 
     def _normalized(self) -> tio.Subject:
-        from spectramr.data.transforms.normalization import KSpaceNormalizationTransform
+        from spectramr.data.plane.project.normalization import KSpaceNormalizationTransform
 
         return KSpaceNormalizationTransform(percentile=0.95, log_scaling=True)(self._subject())
 
@@ -1325,8 +1390,8 @@ class TestKSpaceNormalizationSurvivesPatchExtraction:
         A ``log1p``-compressed float32 magnitude cannot exceed ~44, so a patch
         anywhere near the input's 2500 proves the compression was discarded.
         """
-        from spectramr.data.transforms.geometric import EnsureSpatialConsistency
-        from spectramr.data.transforms.normalization import KSpaceNormalizationTransform
+        from spectramr.data.plane.project.geometric import EnsureSpatialConsistency
+        from spectramr.data.plane.project.normalization import KSpaceNormalizationTransform
 
         chain = tio.Compose(
             [
@@ -1368,7 +1433,7 @@ class TestAcsScaleDomain:
         return k * mask.view(1, 256, 1, 1)
 
     def test_the_band_is_centred_on_the_dc_row(self) -> None:
-        from spectramr.data.transforms.normalization import acs_band_rows
+        from spectramr.data.normalization.kspace_scale import acs_band_rows
 
         assert acs_band_rows(256, 0.02) == slice(126, 131)
         assert acs_band_rows(256, 0.0001) == slice(128, 129)
@@ -1379,21 +1444,19 @@ class TestAcsScaleDomain:
         [(260, slice(120, 141)), (270, slice(124, 146))],
     )
     def test_the_band_width_rounds_as_the_masks_do(self, width: int, band: slice) -> None:
-        from spectramr.data.transforms.normalization import acs_band_rows
+        from spectramr.data.normalization.kspace_scale import acs_band_rows
 
         assert acs_band_rows(width, 0.08) == band
 
     def test_a_zero_floor_lets_a_zero_fraction_mean_no_band(self) -> None:
-        from spectramr.data.transforms.normalization import acs_band_rows
+        from spectramr.data.normalization.kspace_scale import acs_band_rows
 
         rows = acs_band_rows(256, 0.0, min_lines=0)
         assert rows.stop - rows.start == 0
 
     def test_acs_is_in_the_one_advertised_domain_set(self) -> None:
-        from spectramr.data.transforms.normalization import (
-            KSPACE_SCALE_DOMAINS,
-            KSpaceNormalizationTransform,
-        )
+        from spectramr.data.normalization.kspace_scale import KSPACE_SCALE_DOMAINS
+        from spectramr.data.plane.project.normalization import KSpaceNormalizationTransform
 
         assert "acs" in KSPACE_SCALE_DOMAINS
         # A second, narrower class-level set would misstate what the transform accepts.
@@ -1411,7 +1474,7 @@ class TestAcsScaleDomain:
         self, domain: str, fraction: float | None, log_scaling: bool
     ) -> None:
         """On this phantom ``image`` moves 1.7 % and the k-space patch 3.7x."""
-        from spectramr.data.transforms.normalization import KSpaceNormalizationSpec
+        from spectramr.data.normalization.kspace_spec import KSpaceNormalizationSpec
 
         k, u = self._kspace(), self._undersampled(self._kspace())
         acs = KSpaceNormalizationSpec(
@@ -1428,11 +1491,17 @@ class TestAcsScaleDomain:
             center_fraction=fraction,
             log_scaling=log_scaling,
         )
-        assert torch.equal(acs.compute_scale(k), acs.compute_scale(u))
-        assert not torch.allclose(other.compute_scale(k), other.compute_scale(u), rtol=1e-3)
+        assert torch.equal(
+            acs.compute_scale(k, reference="target"), acs.compute_scale(u, reference="input")
+        )
+        assert not torch.allclose(
+            other.compute_scale(k, reference="target"),
+            other.compute_scale(u, reference="input"),
+            rtol=1e-3,
+        )
 
     def test_a_band_wider_than_the_acquired_core_is_not_invariant(self) -> None:
-        from spectramr.data.transforms.normalization import KSpaceNormalizationSpec
+        from spectramr.data.normalization.kspace_spec import KSpaceNormalizationSpec
 
         k = self._kspace()
         wide = KSpaceNormalizationSpec(
@@ -1442,21 +1511,27 @@ class TestAcsScaleDomain:
             center_fraction=0.25,
             phase_encode_axis=-2,
         )
-        assert not torch.equal(wide.compute_scale(k), wide.compute_scale(self._undersampled(k)))
+        assert not torch.equal(
+            wide.compute_scale(k, reference="target"),
+            wide.compute_scale(self._undersampled(k), reference="input"),
+        )
 
     def test_batched_layout_matches_the_torchio_layout(self) -> None:
-        from spectramr.data.transforms.normalization import KSpaceNormalizationSpec
+        from spectramr.data.normalization.kspace_spec import KSpaceNormalizationSpec
 
         k = self._kspace()
         spec = KSpaceNormalizationSpec(
             enabled=True, scale_domain="acs", center_fraction=0.02, phase_encode_axis=-2
         )
         batched = k.squeeze(-1).unsqueeze(0)
-        assert torch.allclose(spec.compute_scale(k), spec.compute_scale(batched, channel_dim=1))
+        assert torch.allclose(
+            spec.compute_scale(k, reference="target"),
+            spec.compute_scale(batched, channel_dim=1, reference="target"),
+        )
 
     @pytest.mark.parametrize("fraction", [None, 0.0, 1.5])
     def test_acs_without_a_band_raises(self, fraction: float | None) -> None:
-        from spectramr.data.transforms.normalization import KSpaceNormalizationSpec
+        from spectramr.data.normalization.kspace_spec import KSpaceNormalizationSpec
 
         with pytest.raises(ValueError, match="scale_domain='acs'"):
             KSpaceNormalizationSpec(
@@ -1465,7 +1540,7 @@ class TestAcsScaleDomain:
 
     def test_acs_without_a_phase_encode_axis_raises(self) -> None:
         """The band runs along the phase-encode axis; there is no default (#2160)."""
-        from spectramr.data.transforms.normalization import KSpaceNormalizationSpec
+        from spectramr.data.normalization.kspace_spec import KSpaceNormalizationSpec
 
         with pytest.raises(ValueError, match="phase_encode_axis"):
             KSpaceNormalizationSpec(scale_domain="acs", center_fraction=0.02)
@@ -1487,28 +1562,35 @@ class TestAcsScaleDomain:
 
     def test_the_band_follows_a_column_phase_encode_axis(self) -> None:
         """M4Raw / fastMRI brain: the mask keeps columns, so the band must be columns."""
-        from spectramr.data.transforms.normalization import KSpaceNormalizationSpec
+        from spectramr.data.normalization.kspace_spec import KSpaceNormalizationSpec
 
         k, u = self._column_case()
         columns = KSpaceNormalizationSpec(
             enabled=True, scale_domain="acs", center_fraction=0.05, phase_encode_axis=-1
         )
-        assert torch.equal(columns.compute_scale(k), columns.compute_scale(u))
+        assert torch.equal(
+            columns.compute_scale(k, reference="target"), columns.compute_scale(u, reference="input")
+        )
         batched = k.squeeze(-1).unsqueeze(0)
-        assert torch.allclose(columns.compute_scale(k), columns.compute_scale(batched, channel_dim=1))
+        assert torch.allclose(
+            columns.compute_scale(k, reference="target"),
+            columns.compute_scale(batched, channel_dim=1, reference="target"),
+        )
 
     def test_a_row_band_on_column_undersampled_data_is_not_invariant(self) -> None:
         """PLANTED: the pre-#2160 band (always rows) under a column mask."""
-        from spectramr.data.transforms.normalization import KSpaceNormalizationSpec
+        from spectramr.data.normalization.kspace_spec import KSpaceNormalizationSpec
 
         k, u = self._column_case()
         rows = KSpaceNormalizationSpec(
             enabled=True, scale_domain="acs", center_fraction=0.05, phase_encode_axis=-2
         )
-        assert not torch.equal(rows.compute_scale(k), rows.compute_scale(u))
+        assert not torch.equal(
+            rows.compute_scale(k, reference="target"), rows.compute_scale(u, reference="input")
+        )
 
     def test_the_axis_is_read_from_data_acquisition(self) -> None:
-        from spectramr.data.transforms.normalization import KSpaceNormalizationSpec
+        from spectramr.data.normalization.kspace_spec import KSpaceNormalizationSpec
 
         data = {
             "processing": {
@@ -1546,7 +1628,7 @@ class TestKSpaceScaleReference:
 
     @staticmethod
     def _transform(reference: str | None = None):
-        from spectramr.data.transforms.normalization import KSpaceNormalizationTransform
+        from spectramr.data.plane.project.normalization import KSpaceNormalizationTransform
 
         kwargs = {} if reference is None else {"scale_reference": reference}
         return KSpaceNormalizationTransform(percentile=0.95, log_scaling=False, **kwargs)
@@ -1568,54 +1650,23 @@ class TestKSpaceScaleReference:
             subject, raw = self._subject(*keys)
             transform = self._transform(reference)
             out = transform(subject)
-            expected = transform.spec.compute_scale(raw[expected_ref], channel_dim=0)
+            expected = transform.spec.compute_scale(
+                raw[expected_ref],
+                channel_dim=0,
+                reference="input" if expected_ref == "input" else "target",
+            )
             assert torch.equal(out["kspace_scale"], expected)
 
     def test_input_scales_every_image_by_the_inputs_quantile(self) -> None:
         subject, raw = self._subject("kspace", "input", "input_alt")
         transform = self._transform("input")
         out = transform(subject)
-        expected = transform.spec.compute_scale(raw["input"], channel_dim=0)
+        expected = transform.spec.compute_scale(raw["input"], channel_dim=0, reference="input")
         assert torch.equal(out["kspace_scale"], expected)
-        target_scale = transform.spec.compute_scale(raw["kspace"], channel_dim=0)
+        target_scale = transform.spec.compute_scale(raw["kspace"], channel_dim=0, reference="target")
         assert not torch.allclose(expected, target_scale, rtol=0.5)
         for key in ("kspace", "input", "input_alt"):
             assert torch.allclose(out[key].data * expected, raw[key], rtol=1e-4, atol=1e-5)
-
-    @pytest.mark.parametrize("reference", ["target", "input"])
-    def test_a_published_measurement_sets_the_input_scale_and_is_never_served(
-        self, reference: str
-    ) -> None:
-        """``input`` recorrupted as ``y + a*z`` with ``a*z`` large; ``y`` published.
-
-        Under "input" the scale is ``y``'s; under "target" the key is ignored.
-        Either way it is removed, so it never reaches a batch.
-        """
-        from spectramr.data.transforms.normalization import MEASURED_INPUT_KEY
-
-        subject, raw = self._subject("kspace", "input")
-        measured = raw["input"].clone()
-        recorrupted = measured + 500.0 * torch.randn_like(measured)
-        subject["input"].set_data(recorrupted.clone())
-        subject.add_image(tio.ScalarImage(tensor=measured.clone()), MEASURED_INPUT_KEY)
-        transform = self._transform(reference)
-        out = transform(subject)
-        ref = measured if reference == "input" else raw["kspace"]
-        assert torch.equal(out["kspace_scale"], transform.spec.compute_scale(ref, channel_dim=0))
-        y_az = transform.spec.compute_scale(recorrupted, channel_dim=0)
-        assert not torch.allclose(out["kspace_scale"], y_az, rtol=0.5)
-        assert MEASURED_INPUT_KEY not in out
-        assert torch.allclose(out["input"].data * out["kspace_scale"], recorrupted, rtol=1e-4)
-
-    def test_only_an_input_referenced_normalizer_consumes_the_measurement(self) -> None:
-        """The dataset publishes the key on this answer, so it must not over-claim."""
-        from spectramr.data.transforms.normalization import consumes_measured_input
-
-        assert consumes_measured_input(tio.Compose([tio.Lambda(lambda x: x), self._transform("input")]))
-        assert consumes_measured_input(self._transform("input"))
-        assert not consumes_measured_input(self._transform("target"))
-        assert not consumes_measured_input(tio.Compose([tio.Lambda(lambda x: x)]))
-        assert not consumes_measured_input(None)
 
     def test_input_without_an_input_image_raises_by_name(self) -> None:
         """PLANTED: no silent fall-through to the target (pitfall #9)."""
@@ -1624,7 +1675,7 @@ class TestKSpaceScaleReference:
             self._transform("input")(subject)
 
     def test_an_unknown_reference_is_rejected(self) -> None:
-        from spectramr.data.transforms.normalization import KSpaceNormalizationSpec
+        from spectramr.data.normalization.kspace_spec import KSpaceNormalizationSpec
 
         with pytest.raises(ValueError, match="Unknown scale_reference"):
             self._transform("kspace")
@@ -1633,7 +1684,7 @@ class TestKSpaceScaleReference:
 
     def test_the_resolver_reads_the_declared_reference(self) -> None:
         """A stored config predating the knob resolves to what it trained under."""
-        from spectramr.data.transforms.normalization import KSpaceNormalizationSpec
+        from spectramr.data.normalization.kspace_spec import KSpaceNormalizationSpec
 
         processing = {
             "enable_kspace_normalization": True,
@@ -1654,7 +1705,7 @@ class TestTheAcsWindowScaleSurvivesA2DMask:
 
     @staticmethod
     def _scene() -> tuple[torch.Tensor, torch.Tensor]:
-        from spectramr.data.transforms.rep_mask_patterns import calibration_region
+        from spectramr.data.rep_mask_patterns import calibration_region
         from spectramr.infrastructure.physics.fft_ops import fft2c
 
         gen = torch.Generator().manual_seed(3)
@@ -1665,7 +1716,7 @@ class TestTheAcsWindowScaleSurvivesA2DMask:
         return kspace, kspace * mask[None, :, :, None]
 
     def _spec(self, domain: str):
-        from spectramr.data.transforms.normalization import KSpaceNormalizationSpec
+        from spectramr.data.normalization.kspace_spec import KSpaceNormalizationSpec
 
         return KSpaceNormalizationSpec(
             enabled=True, percentile=0.95, scale_domain=domain, center_fraction=0.125,
@@ -1675,17 +1726,24 @@ class TestTheAcsWindowScaleSurvivesA2DMask:
     def test_the_window_scale_is_the_same_on_the_reference_and_the_mask(self) -> None:
         full, masked = self._scene()
         spec = self._spec("acs_window")
-        assert torch.equal(spec.compute_scale(full), spec.compute_scale(masked))
+        assert torch.equal(
+            spec.compute_scale(full, reference="target"),
+            spec.compute_scale(masked, reference="input"),
+        )
 
     def test_the_line_band_is_not(self) -> None:
         """Planted: whole phase-encode lines are not inside a 2-D mask."""
         full, masked = self._scene()
         band = self._spec("acs")
-        assert not torch.allclose(band.compute_scale(full), band.compute_scale(masked), rtol=1e-3)
+        assert not torch.allclose(
+            band.compute_scale(full, reference="target"),
+            band.compute_scale(masked, reference="input"),
+            rtol=1e-3,
+        )
 
     def test_the_masks_and_the_scale_share_one_window(self) -> None:
-        from spectramr.data.transforms.normalization import acs_window
-        from spectramr.data.transforms.rep_mask_patterns import calibration_region
+        from spectramr.data.normalization.kspace_scale import acs_window
+        from spectramr.data.rep_mask_patterns import calibration_region
 
         for h, w, f in ((256, 256, 0.08), (255, 200, 0.1), (64, 64, 0.0)):
             n = round(w * f)
@@ -1697,7 +1755,7 @@ class TestTheAcsWindowScaleSurvivesA2DMask:
             assert (rows.stop - rows.start, cols.stop - cols.start) == (n, n)
 
     def test_acs_window_without_a_fraction_raises(self) -> None:
-        from spectramr.data.transforms.normalization import KSpaceNormalizationSpec
+        from spectramr.data.normalization.kspace_spec import KSpaceNormalizationSpec
 
         with pytest.raises(ValueError, match="acs_window"):
             KSpaceNormalizationSpec(enabled=True, scale_domain="acs_window", center_fraction=None)
@@ -1721,7 +1779,7 @@ class TestLoaderNormalization:
         ],
     )
     def test_the_verdict(self, batch, scale, expected) -> None:
-        from spectramr.data.transforms.normalization import (
+        from spectramr.data.normalization.loader_state import (
             LoaderNormalization,
             loader_normalization,
         )
@@ -1730,7 +1788,7 @@ class TestLoaderNormalization:
 
     def test_a_training_batch_marker_is_read_from_its_metadata(self) -> None:
         from spectramr.data.batch_types import BatchAdapter
-        from spectramr.data.transforms.normalization import (
+        from spectramr.data.normalization.loader_state import (
             LoaderNormalization,
             loader_normalization,
         )
@@ -1742,11 +1800,11 @@ class TestLoaderNormalization:
         assert loader_normalization(batch, None) is LoaderNormalization.APPLIED
 
     def test_the_transforms_output_reads_as_applied(self) -> None:
-        from spectramr.data.transforms.normalization import (
-            KSpaceNormalizationTransform,
+        from spectramr.data.normalization.loader_state import (
             LoaderNormalization,
             loader_normalization,
         )
+        from spectramr.data.plane.project.normalization import KSpaceNormalizationTransform
 
         torch.manual_seed(0)
         k = torch.randn(2, 16, 16, 1)
@@ -1755,3 +1813,145 @@ class TestLoaderNormalization:
             tio.Subject(input=tio.ScalarImage(tensor=k))
         )
         assert loader_normalization(subject, subject["kspace_scale"]) is LoaderNormalization.APPLIED
+
+
+@pytest.mark.parametrize(("shape", "channel_dim"), [((8, 16, 16), 0), ((2, 6, 8, 8), 1)])
+def test_log_magnitude_rescale_matches_index_select_reference(
+    shape: tuple[int, ...], channel_dim: int
+) -> None:
+    """The strided-pair form must equal the index_select/stack form, values and grads."""
+    from spectramr.data.normalization.kspace_log import _log_magnitude_rescale
+
+    def reference(data: torch.Tensor) -> torch.Tensor:
+        cd = channel_dim % data.ndim
+        idx = torch.arange(data.shape[cd])
+        real = data.index_select(cd, idx[0::2])
+        imag = data.index_select(cd, idx[1::2])
+        mag = torch.sqrt(real * real + imag * imag + 1e-8)
+        factor = torch.log1p(mag) / mag.clamp_min(1e-8)
+        return torch.stack([real * factor, imag * factor], dim=cd + 1).reshape(data.shape)
+
+    gen = torch.Generator().manual_seed(0)
+    x = torch.randn(*shape, generator=gen)
+    xa = x.clone().requires_grad_(True)
+    xb = x.clone().requires_grad_(True)
+    out_a = _log_magnitude_rescale(xa, torch.log1p, channel_dim, 1e-8)
+    out_b = reference(xb)
+    torch.testing.assert_close(out_a, out_b, rtol=1e-6, atol=1e-7)
+    torch.testing.assert_close(
+        torch.autograd.grad(out_a.pow(2).sum(), xa)[0],
+        torch.autograd.grad(out_b.pow(2).sum(), xb)[0],
+        rtol=1e-5,
+        atol=1e-6,
+    )
+
+
+def test_paired_nifti_types_inherit_the_legacy_default_from_the_config_owner() -> None:
+    from spectramr.config.schemas.data.constants import PAIRED_NIFTI_DATASET_TYPES
+    from spectramr.data.normalization.image_spec import ImageNormalizationSpec
+
+    for dataset_type in sorted(PAIRED_NIFTI_DATASET_TYPES):
+        spec = ImageNormalizationSpec.from_declared("none", dataset_type)
+        assert spec.source == "contrast_aware_legacy_default", dataset_type
+
+
+def _reference_normalize_percentile(
+    data: torch.Tensor,
+    percentile: float = 0.99,
+    eps: float = 1e-8,
+    out_range: tuple[float, float] = (0.0, 1.0),
+    clamp: bool = True,
+    min_scale: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pre-optimisation body of ``normalize_percentile``, kept as the test oracle.
+
+    Uses ``torch.quantile`` directly, which the guarded selection path is
+    bit-identical to below the element cap (see ``tests/unit/core/test_quantile.py``).
+    """
+    magnitude = compute_magnitude(data, eps=eps)
+    scale = torch.quantile(magnitude.flatten().float(), percentile)
+    scale = torch.clamp(scale, min=max(eps, min_scale))
+    normalized = data / scale
+    out_min, out_max = out_range
+    if out_min != 0.0 or out_max != 1.0:
+        if clamp:
+            normalized = torch.clamp(normalized, 0.0, 1.0)
+        normalized = normalized * (out_max - out_min) + out_min
+    elif clamp:
+        normalized = torch.clamp(normalized, out_min, out_max)
+    if torch.isnan(normalized).any():
+        normalized = torch.nan_to_num(normalized, nan=out_range[0])
+    return normalized, scale
+
+
+def _same_bits(a: torch.Tensor, b: torch.Tensor) -> bool:
+    if a.is_complex():
+        a, b = torch.view_as_real(a), torch.view_as_real(b)
+    if a.shape != b.shape or a.dtype != b.dtype:
+        return False
+    a_bytes = a.contiguous().reshape(-1).view(torch.uint8)
+    b_bytes = b.contiguous().reshape(-1).view(torch.uint8)
+    return bool(torch.equal(a_bytes, b_bytes))
+
+
+class TestNormalizePercentileMatchesTheReference:
+    """Bitwise parity, including the planted inputs the guards exist for."""
+
+    @staticmethod
+    def _planted(kind: str) -> torch.Tensor:
+        g = torch.Generator().manual_seed(3)
+        x = torch.rand(4, 64, 64, generator=g)
+        if kind == "nan":
+            x.view(-1)[::997] = float("nan")
+        elif kind == "inf":
+            x.view(-1)[::1001] = float("inf")
+        elif kind == "negzero_selected":
+            x[x < 0.6] = -0.0
+        elif kind == "equal":
+            x.fill_(0.37)
+        return x
+
+    @pytest.mark.parametrize("kind", ["plain", "nan", "inf", "negzero_selected", "equal"])
+    @pytest.mark.parametrize("clamp", [False, True])
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+    def test_real_inputs(self, kind: str, clamp: bool, dtype: torch.dtype) -> None:
+        x = self._planted(kind).to(dtype)
+        got, scale = normalize_percentile(x, percentile=0.99, clamp=clamp)
+        want, want_scale = _reference_normalize_percentile(x, percentile=0.99, clamp=clamp)
+        assert _same_bits(got, want)
+        assert _same_bits(scale, want_scale)
+
+    @pytest.mark.parametrize("kind", ["plain", "nan", "negzero_selected"])
+    @pytest.mark.parametrize("out_range", [(0.0, 1.0), (-1.0, 1.0)])
+    def test_complex_inputs_with_out_range(self, kind: str, out_range: tuple[float, float]) -> None:
+        re = self._planted(kind)
+        x = torch.complex(re, torch.flip(re, dims=(-1,)))
+        got, scale = normalize_percentile(x, percentile=0.99, out_range=out_range, clamp=False)
+        want, want_scale = _reference_normalize_percentile(
+            x, percentile=0.99, out_range=out_range, clamp=False
+        )
+        assert _same_bits(got, want)
+        assert _same_bits(scale, want_scale)
+
+    def test_odd_length_median(self) -> None:
+        g = torch.Generator().manual_seed(4)
+        x = torch.rand(4097, generator=g)
+        got, scale = normalize_percentile(x, percentile=0.5, clamp=False)
+        want, want_scale = _reference_normalize_percentile(x, percentile=0.5, clamp=False)
+        assert _same_bits(got, want)
+        assert _same_bits(scale, want_scale)
+
+    def test_tiny_input_matches_reference(self) -> None:
+        x = torch.tensor([[0.5, -0.25], [1.0, 2.0]])
+        got, _ = normalize_percentile(x, percentile=0.99, clamp=False)
+        want, _ = _reference_normalize_percentile(x, percentile=0.99, clamp=False)
+        assert _same_bits(got, want)
+
+
+# --- one tensor bound to two keys stays one tensor (target/kspace on M4Raw) ---
+
+
+def _kspace_norm():
+    from spectramr.data.plane.project.normalization import KSpaceNormalizationTransform
+
+    return KSpaceNormalizationTransform(log_scaling=True)

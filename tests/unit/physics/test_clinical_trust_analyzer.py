@@ -54,7 +54,7 @@ class TestNullSpaceResidual:
 
         kspace = fft2c(image.to(torch.complex64))
 
-        trust_map, residual = analyzer.compute_null_space_residual(image, kspace)
+        trust_map, residual = analyzer.compute_data_consistency_residual(image, kspace)
         assert trust_map.shape == (1, 1, 16, 16)
         assert residual.abs().max() < 1e-4, "Perfect recon should have zero residual"
 
@@ -72,7 +72,7 @@ class TestNullSpaceResidual:
         # Predict something totally different
         prediction = image_real + 5.0 * torch.randn_like(image_real)
 
-        trust_map, _ = analyzer.compute_null_space_residual(prediction, kspace)
+        trust_map, _ = analyzer.compute_data_consistency_residual(prediction, kspace)
         assert trust_map.sum() > 0, "Hallucination should produce nonzero trust map"
 
     def test_masked_residual(self):
@@ -88,7 +88,7 @@ class TestNullSpaceResidual:
         mask = torch.zeros(1, 1, 16, 16)
         mask[:, :, 6:10, :] = 1.0  # Sample center lines
 
-        trust_map, _ = analyzer.compute_null_space_residual(image, kspace, mask=mask)
+        trust_map, _ = analyzer.compute_data_consistency_residual(image, kspace, mask=mask)
         assert trust_map.shape == (1, 1, 16, 16)
 
 

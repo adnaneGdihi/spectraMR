@@ -1,3 +1,4 @@
+import dataclasses
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -26,7 +27,6 @@ class TrainingBatch:
                 +target: Tensor
                 +mask: Tensor?
                 +metadata: Dict
-                +to(device)
             }
     """
 
@@ -56,56 +56,6 @@ class TrainingBatch:
     # turns on that distinction; see ``resolve_axes_for``.
     axes: frozenset[Axis] | None = None
     metadata: dict[str, Any] = field(default_factory=dict)  # Filenames, slice indices, etc.
-
-    def to(self, device: str | torch.device, non_blocking: bool = False) -> "TrainingBatch":
-        """Move all tensors in the batch to the specified device.
-
-        Handles both torch.Tensor objects and TorchIO Image objects.
-        # TorchIO Images store tensors in .tensor attribute but don't have .to() method.
-        For batched data, extracts tensors and returns them (images are single-sample only).
-        """
-
-        def move_to_device(obj, device, non_blocking):
-            """Helper to move various object types to device."""
-            if obj is None:
-                return None
-
-            # Handle dictionaries recursively
-            if isinstance(obj, dict):
-                return {k: move_to_device(v, device, non_blocking) for k, v in obj.items()}
-
-            # Handle lists/tuples recursively
-            if isinstance(obj, list):
-                return [move_to_device(v, device, non_blocking) for v in obj]
-            if isinstance(obj, tuple):
-                return tuple(move_to_device(v, device, non_blocking) for v in obj)
-
-            # Handle TorchIO Image objects (have .tensor attribute but no .to())
-            if hasattr(obj, "tensor") and not hasattr(obj, "to"):
-                # Extract tensor and move it
-                # Note: Don't reconstruct Image object - batches may have extra dimensions
-                tensor = obj.tensor
-                return tensor.to(device, non_blocking=non_blocking)
-
-            # Handle torch.Tensor objects (have .to() method)
-            if hasattr(obj, "to") and callable(obj.to):
-                return obj.to(device, non_blocking=non_blocking)
-
-            # Return object as-is if it can't be moved
-            return obj
-
-        return TrainingBatch(
-            input=move_to_device(self.input, device, non_blocking),
-            target=move_to_device(self.target, device, non_blocking),
-            mask=move_to_device(self.mask, device, non_blocking),
-            coil_maps=move_to_device(self.coil_maps, device, non_blocking),
-            # Carried, not moved: `axes` is a claim about the tensors, not a
-            # tensor. Omitting it here would make a batch lose its axis identity
-            # at the device boundary -- every consumer runs AFTER `.to()`, so the
-            # field would read `None` at literally every point that reads it.
-            axes=self.axes,
-            metadata={k: move_to_device(v, device, non_blocking) for k, v in self.metadata.items()},
-        )
 
     def __getitem__(self, key: int | str) -> Any:
         """
@@ -175,6 +125,47 @@ class TrainingBatch:
             return default
 
 
+def _unwrap_tio(value: Any) -> Any:
+    """Unwrap TorchIO nested image dict to its ``"data"`` tensor."""
+    if isinstance(value, dict) and "data" in value:
+        t = value["data"]
+        if isinstance(t, torch.Tensor):
+            return t
+    return value
+
+
+def resolve_coil_maps(batch_data: Any) -> Any:
+    """The coil maps a mapping carries under any of :data:`COIL_MAP_ALIASES`, or ``None``.
+
+    The one owner of the spelling reconciliation: ``BatchAdapter.from_dict`` binds
+    its result to ``TrainingBatch.coil_maps`` and ``read_batch_field`` answers a
+    coil spelling on a plain mapping with it. Two different spellings both present
+    is a producer disagreeing with itself: pick neither, raise.
+    """
+    present = [k for k in COIL_MAP_ALIASES if batch_data.get(k) is not None]
+    if len(present) > 1:
+        first = _unwrap_tio(batch_data[present[0]])
+        for other in present[1:]:
+            candidate = _unwrap_tio(batch_data[other])
+            # One object under two spellings agrees with itself; only distinct tensors are compared.
+            same = candidate is first or (
+                isinstance(first, torch.Tensor)
+                and isinstance(candidate, torch.Tensor)
+                and first.shape == candidate.shape
+                and torch.equal(first, candidate)
+            )
+            if not same:
+                raise ValueError(
+                    f"Batch carries conflicting coil sensitivity maps under "
+                    f"{present!r}. These are aliases for one tensor "
+                    "(TrainingBatch.coil_maps); emitting two different "
+                    "values means the producer disagrees with itself about "
+                    "which coils the sample was acquired with. Emit exactly "
+                    "one."
+                )
+    return _unwrap_tio(batch_data[present[0]]) if present else None
+
+
 def read_batch_field(batch: Any, *names: str, default: Any = None) -> Any:
     """Read the first non-``None`` field among ``names`` off a batch of any shape.
 
@@ -229,8 +220,14 @@ def read_batch_field(batch: Any, *names: str, default: Any = None) -> Any:
     # `.get` already swallows the KeyError that `__getitem__` raises for an
     # unknown key, so no membership pre-check is needed.
     if isinstance(batch, dict | TrainingBatch):
+        # A plain mapping whose coil spellings disagree is refused for every field, as
+        # from_dict refuses it; its coil spellings all answer the one resolved map.
+        coil_maps = resolve_coil_maps(batch) if isinstance(batch, dict) else None
         for name in names:
-            value = batch.get(name)
+            if isinstance(batch, dict) and name in COIL_MAP_ALIASES:
+                value = coil_maps
+            else:
+                value = batch.get(name)
             if value is not None:
                 return value
         return default
@@ -240,6 +237,48 @@ def read_batch_field(batch: Any, *names: str, default: Any = None) -> Any:
         if value is not None:
             return value
     return default
+
+
+def batch_as_mapping(
+    batch: Any,
+    *,
+    with_core: bool,
+    coil_maps_key: str = "coil_maps",
+    copy_dict: bool = True,
+) -> dict[str, Any]:
+    """Flatten a dict or :class:`TrainingBatch` into a key -> value mapping; anything else is ``{}``.
+
+    A TrainingBatch contributes its metadata, then its bound ``mask`` and ``coil_maps`` (rebound
+    under ``coil_maps_key``), plus ``input``/``target`` when ``with_core``; a bound field wins over
+    a same-named metadata entry. A dict is copied unless ``copy_dict`` is False.
+    """
+    if isinstance(batch, dict):
+        return dict(batch) if copy_dict else batch
+    probe = ("input", "target", "mask", "coil_maps")
+    if not any(hasattr(batch, name) for name in probe):
+        return {}
+    merged: dict[str, Any] = {}
+    metadata = getattr(batch, "metadata", None)
+    if isinstance(metadata, dict):
+        merged.update(metadata)
+    for name in probe if with_core else ("mask", "coil_maps"):
+        value = getattr(batch, name, None)
+        if value is not None:
+            merged[coil_maps_key if name == "coil_maps" else name] = value
+    return merged
+
+
+def batch_side_fields(batch: Any) -> dict[str, Any]:
+    """A fresh dict of a batch's fields; a TrainingBatch contributes everything but input/target."""
+    return batch_as_mapping(batch, with_core=False)
+
+
+def with_batch_fields(batch: Any, **fields: Any) -> Any:
+    """``batch`` with ``fields`` added, in its own container (non-core keys go to metadata)."""
+    if isinstance(batch, TrainingBatch):
+        core = {k: fields.pop(k) for k in ("input", "target", "mask", "coil_maps") if k in fields}
+        return dataclasses.replace(batch, metadata={**batch.metadata, **fields}, **core)
+    return {**batch, **fields}
 
 
 def align_scale_to_batch(
@@ -388,14 +427,6 @@ class BatchAdapter:
                 values.
         """
 
-        def _extract_tio(value: Any) -> Any:
-            """Unwrap TorchIO nested image dict to its ``"data"`` tensor."""
-            if isinstance(value, dict) and "data" in value:
-                t = value["data"]
-                if isinstance(t, torch.Tensor):
-                    return t
-            return value
-
         # Core canonical keys. The coil aliases join them so a bound map is not
         # ALSO duplicated into metadata under its original name.
         core_keys = {"input", "target", "mask", *COIL_MAP_ALIASES}
@@ -411,38 +442,14 @@ class BatchAdapter:
                 f"Update your data pipeline to use canonical naming."
             )
 
-        # Resolve the coil maps from whichever spelling arrived. Two DIFFERENT
-        # spellings both present is a producer disagreeing with itself: pick
-        # neither, because guessing which is authoritative is exactly the kind
-        # of silent choice that produced the five-name split.
-        present = [k for k in COIL_MAP_ALIASES if batch_data.get(k) is not None]
-        if len(present) > 1:
-            first = _extract_tio(batch_data[present[0]])
-            for other in present[1:]:
-                candidate = _extract_tio(batch_data[other])
-                same = (
-                    isinstance(first, torch.Tensor)
-                    and isinstance(candidate, torch.Tensor)
-                    and first.shape == candidate.shape
-                    and torch.equal(first, candidate)
-                )
-                if not same:
-                    raise ValueError(
-                        f"Batch carries conflicting coil sensitivity maps under "
-                        f"{present!r}. These are aliases for one tensor "
-                        "(TrainingBatch.coil_maps); emitting two different "
-                        "values means the producer disagrees with itself about "
-                        "which coils the sample was acquired with. Emit exactly "
-                        "one."
-                    )
-        coil_maps = _extract_tio(batch_data[present[0]]) if present else None
+        coil_maps = resolve_coil_maps(batch_data)
 
         return TrainingBatch(
             coil_maps=coil_maps,
             axes=axes,
-            input=_extract_tio(batch_data["input"]),
-            target=None if has_stack else _extract_tio(batch_data["target"]),
-            mask=_extract_tio(batch_data.get("mask")),
+            input=_unwrap_tio(batch_data["input"]),
+            target=None if has_stack else _unwrap_tio(batch_data["target"]),
+            mask=_unwrap_tio(batch_data.get("mask")),
             metadata={k: v for k, v in batch_data.items() if k not in core_keys},
         )
 
@@ -451,12 +458,18 @@ class TargetlessSampleError(ValueError):
     """A supervised step was handed a sample that has no target."""
 
 
+#: Batch keys the device feed leaves on the host: ``reject_targetless_samples`` and the per-sample
+#: SSDU validation split read them as values, which on the device would cost a sync per batch.
+HOST_KEYS: frozenset[str] = frozenset({"has_target", "file_id", "slice_index"})
+
+
 def reject_targetless_samples(batch: Any, *, strategy: str) -> None:
     """Raise when a supervised step is handed samples that have no target.
 
     ``UniversalMRIDataset`` stamps ``has_target=False`` on unpaired manifest
     records. An absent flag means a paired sample, so the common path is one
-    dict lookup and no device sync. Runs on the CPU batch, before ``.to()``.
+    dict lookup and no device sync. ``has_target`` is a ``HOST_KEYS`` entry, so the feed
+    leaves it on the host.
     """
     if isinstance(batch, TrainingBatch):
         flags = batch.metadata.get("has_target")

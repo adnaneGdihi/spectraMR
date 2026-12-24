@@ -5,16 +5,20 @@ checkpoint:
   save_interval: 10
 config_version: '5.0'
 data:
-  batch_size: 2
   dataset_type: synthetic
-  num_workers: 0
-  patch_size:
-  - 64
-  - 64
-  - 1
+  loader:
+    batch_size: 2
+    num_workers: 0
+  sampling:
+    patch_size:
+    - 64
+    - 64
+    - 1
 logging:
-  log_dir: ./tests/output/gan
-  log_interval: 1
+  sinks:
+    dir: ./tests/output/gan
+  intervals:
+    log: 1
 loss:
   gan:
     lambda_adv: 1.0
@@ -41,11 +45,13 @@ objectives:
     gan_loss_type: vanilla
     lambda_adv: 1.0
 optimization:
-  beta1: 0.5
-  beta2: 0.999
-  learning_rate: 0.0002
-  optimizer_type: adam
-  use_amp: false
+  optimizer:
+    beta1: 0.5
+    beta2: 0.999
+    type: adam
+    learning_rate: 0.0002
+  precision:
+    enabled: false
 task: reconstruction
 training:
   device: cpu
@@ -57,8 +63,9 @@ training:
 training_mode: gan
 validation:
   enabled: true
-  eval_interval: 2
 
+  schedule:
+    interval_steps: 2
 workflow:
   regime: mri_structural
   task: reconstruction

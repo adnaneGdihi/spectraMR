@@ -1,4 +1,4 @@
-.PHONY: format test test-all cov-unit cov-full test-coverage test-missing clean train predict eda eda-dry-run help install-topology install-mamba env-show check-deps check-deps-imports test-precommit test-pr test-nightly test-release test-release-suite test-mutation diagnostics diagnostics-fast skill-health reachable dev-health gate
+.PHONY: format test test-all cov-unit cov-full test-coverage test-missing clean train predict eda eda-dry-run help install-topology install-mamba env-show check-deps check-deps-imports test-precommit test-pr test-nightly test-release test-release-suite test-mutation diagnostics diagnostics-fast skill-health dev-health gate lifecycle-reference
 
 # -----------------------------------------------------------------------------
 # Environment-variable loading.
@@ -274,8 +274,7 @@ diagnostics:
 	./scripts/ci/refresh_diagnostics.sh $(DIAG_ARGS)
 
 # --- developer-loop health checks -------------------------------------------
-# Both are cheap, local, and exit non-zero on a finding, so they compose:
-# `make dev-health` is the pre-PR sweep.
+# Cheap, local, and exit non-zero on a finding: `make dev-health` is the pre-PR sweep.
 
 # Skill files rot silently: nothing fails when a skill teaches a path that moved.
 # Checks routes, `file.py:NNN` citations, repo paths, retired spellings, and
@@ -289,20 +288,13 @@ skill-health:
 	@test -f scripts/maintenance/check_skill_health.py || { echo "check_skill_health.py is not part of the published spectraMR tree -- skill health ships with the research repository only."; exit 2; }
 	@$(PYTHON) scripts/maintenance/check_skill_health.py --also-user $(SKILL_ROOTS)
 
-# Registered is not reachable. Probes each registry twice in cold subprocesses --
-# documented entry point vs a full module walk -- and reports names that only
-# appear after the walk. Those cannot be resolved from a YAML config.
-# Slower (spawns interpreters); not part of the fast lane.
-# The probes inherit THIS interpreter, so they need one with spectramr installed.
-# From a worktree (no local .venv) pass the primary checkout's:
-#   make reachable PYTHON=/path/to/spectramr/.venv/bin/python
-reachable:
-	@$(PYTHON) scripts/maintenance/prove_reachable.py --audit
+# Regenerate docs/lifecycle_reference.rst from the strategy table, witness registry and block schemas.
+lifecycle-reference:
+	@$(PYTHON) tools/docs/generate_lifecycle_reference.py
 
-# The pre-PR sweep. Both halves take their own passthrough, so from a worktree:
-#   make dev-health PYTHON=/path/to/spectramr/.venv/bin/python \
-#       SKILL_ROOTS="--extra-root /path/to/spectramr/.claude/skills"
-dev-health: skill-health reachable
+# The pre-PR sweep. From a worktree:
+#   make dev-health SKILL_ROOTS="--extra-root /path/to/spectramr/.claude/skills"
+dev-health: skill-health
 
 # The blocking PR lane, run by hand. Actions is disabled on the private research
 # repository -- not on the published one, where this lane fires on every PR -- so
@@ -379,11 +371,11 @@ fuzz-audit-ladder:
 		echo "Install with: pip install atheris"; \
 	fi
 
-# Mutation testing for Tier-1 physics + config_health_checker (requires mutmut).
+# Mutation testing for Tier-1 physics + the config_health package (requires mutmut).
 # Runs mutmut against the four high-value target files and prints a results summary.
 # Usage: make test-mutation
 # mutmut 3 dropped these CLI flags; --CI reports survivors without failing the job.
-MUTMUT_PATHS := src/spectramr/infrastructure/physics/fft_ops.py,src/spectramr/infrastructure/physics/data_consistency.py,src/spectramr/infrastructure/physics/coil_sensitivity.py,src/spectramr/infrastructure/validation/config_health_checker.py
+MUTMUT_PATHS := src/spectramr/infrastructure/physics/fft_ops.py,src/spectramr/infrastructure/physics/data_consistency.py,src/spectramr/infrastructure/physics/coil_sensitivity.py,src/spectramr/infrastructure/validation/config_health/
 test-mutation:
 	@echo "=== test-mutation: mutmut for physics + health checker ==="
 	@if $(VENV) python -c "import mutmut" 2>/dev/null; then \

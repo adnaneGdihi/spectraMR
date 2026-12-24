@@ -38,6 +38,7 @@ import torch
 
 from spectramr.application.use_cases.nr_validation.cards import spearman
 from spectramr.core.metrics.meta_evaluation.types import MetricEvaluationDataset
+from spectramr.core.rank_select import argsort
 
 NAN = float("nan")
 
@@ -208,7 +209,7 @@ def _auroc(y_bin: torch.Tensor, scores: torch.Tensor) -> float:
         if n_pos == 0 or n_neg == 0:
             return NAN
         # Average ranks (1-based) with tie handling.
-        order = torch.argsort(sc)
+        order = argsort(sc)
         ranks = torch.empty_like(sc)
         ranks[order] = torch.arange(1, sc.shape[0] + 1, dtype=torch.float64)
         # Resolve ties to average rank.
@@ -686,9 +687,6 @@ def register_nr_quality_index(model: NRQualityIndexModel) -> None:
     MetricsRegistry._needs.pop(name, None)
     MetricsRegistry._requires_context.pop(name, None)
     MetricsRegistry._requires_reference.pop(name, None)
-    # Drop any aliases that pointed at this canonical name (defensive; we set none).
-    for alias in [a for a, t in list(MetricsRegistry._aliases.items()) if t == name]:
-        MetricsRegistry._aliases.pop(alias, None)
 
     # Bind the live model onto the class so the no-arg registry constructor
     # (``cls._metrics[name]()``) still resolves it.

@@ -18,23 +18,12 @@ class TrellisImportError(ImportError):
     """Specialised import error for TRELLIS integration."""
 
     def __init__(self, message: str, hint: str | None = None) -> None:
-        """__init__.
-
-        Args:
-            message (str): Description.
-            hint (str | None): Description.
-        """
         if hint:
             message = f"{message}\nHint: {hint}"
         super().__init__(message)
 
 
 def _default_trellis_root() -> Path:
-    """_default_trellis_root.
-
-    Returns:
-        Path: Description.
-    """
     return Path(__file__).resolve().parents[3] / "TRELLIS-main"
 
 

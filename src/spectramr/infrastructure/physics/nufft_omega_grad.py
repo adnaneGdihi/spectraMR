@@ -82,9 +82,10 @@ class _NUFFTAdjoint(torch.autograd.Function):
 
 
 def _operator_ops(operator: Any) -> tuple[Op, Op]:
+    # This module owns the omega gradient, so the NUFFT owner sees a trajectory without one.
     return (
-        lambda x, w: operator.nufft_obj(x, w),
-        lambda y, w: operator.adj_nufft_obj(y, w),
+        lambda x, w: operator.forward_at(x, w.detach()),
+        lambda y, w: operator.adjoint_at(y, w.detach()),
     )
 
 

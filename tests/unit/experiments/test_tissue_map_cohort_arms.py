@@ -52,9 +52,9 @@ def test_the_arm_builds_the_model_it_names(arm: str, model_type: str) -> None:
 @pytest.mark.parametrize("arm", ARMS)
 def test_b2_and_its_control_train_and_select_the_same_way(arm: str) -> None:
     settings = TrainingSettings.from_yaml(str(ROOT / arm))
-    mk = settings.model.model_kwargs
-    assert mk["gain_mode"] == "projected" and mk["contrast_dropout"] == 0.3
-    assert set(mk["gain_ratio_prior"]) == {"weight", "T2", "FLAIR"}
+    qmap = settings.training.calibrated_qmap
+    assert qmap.gain_mode == "projected" and qmap.contrast_dropout == 0.3
+    assert qmap.gain_ratio_prior is not None
     assert settings.data.dataset_type == "m4raw_triplet"
     assert settings.metrics.best_metric_name == "val_psnr_loo"
 

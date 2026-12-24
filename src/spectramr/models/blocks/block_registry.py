@@ -68,7 +68,7 @@ except ImportError:  # pragma: no cover - keep registry usable without trellis
 def create_block(block_type: str, **kwargs: Any) -> nn.Module:
     """Factory that returns the CONCRETE block instance.
 
-    Removes the BlockLayer shim, allowing full JIT graph capture.
+    Returns the block itself, allowing full JIT graph capture.
 
     Args:
         block_type: String identifier for block (in BLOCK_REGISTRY)
@@ -86,50 +86,6 @@ def create_block(block_type: str, **kwargs: Any) -> nn.Module:
 
     block_class = BLOCK_REGISTRY[block_type]
     return block_class(**kwargs)
-
-
-class BlockLayer(nn.Module):
-    """Universal dispatcher for instantiating block types.
-
-    DEPRECATED: Use create_block() instead to avoid graph breaks.
-
-    Args:
-        block_type: String identifier for block (in BLOCK_REGISTRY)
-        **kwargs: Configuration parameters for the block
-    """
-
-    def __init__(self, block_type: str, **kwargs: Any) -> None:
-        """__init__.
-
-        Args:
-            block_type (str): Description.
-        """
-        super().__init__()
-        import warnings
-
-        warnings.warn(
-            "BlockLayer is deprecated and inhibits JIT compilation. Use create_block() instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        self._block = create_block(block_type, **kwargs)
-
-    def forward(self, x: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
-        """Delegate to instantiated block strategy.
-
-        forward method for BlockLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
-        return self._block(x, *args, **kwargs)
 
 
 # Global registry: Maps string identifiers to block classes
@@ -155,11 +111,6 @@ def register_block(name: str) -> Any:
     def decorator(
         cls: type[IBlockStrategy],
     ) -> type[IBlockStrategy]:
-        """decorator.
-
-        Returns:
-            type[IBlockStrategy]: Description.
-        """
         if name in BLOCK_REGISTRY:
             msg = (
                 f"Block '{name}' already registered. Choose different name or unregister existing."
@@ -237,16 +188,6 @@ class SelfAttentionStrategy(IBlockStrategy):
         bias: bool = True,
         norm_eps: float = 1e-5,
     ):
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            num_heads (int): Description.
-            dropout (float): Description.
-            ff_multiplier (float): Description.
-            bias (bool): Description.
-            norm_eps (float): Description.
-        """
         super().__init__()
         if channels % num_heads != 0:
             raise ValueError("channels must be divisible by num_heads")
@@ -288,13 +229,6 @@ class SelfAttentionStrategy(IBlockStrategy):
         return seq.transpose(1, 2).reshape(batch, self.channels, height, width)
 
     def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         seq, height, width = self._flatten(x)
         attn_input = self.attn_norm(seq)
         attn_output, _ = self.attention(attn_input, attn_input, attn_input)
@@ -318,13 +252,6 @@ class CrossAttentionStrategy(IBlockStrategy):
         num_heads: int = 8,
         context_channels: int | None = None,
     ):
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            num_heads (int): Description.
-            context_channels (int | None): Description.
-        """
         super().__init__()
         self.channels = channels
         self.context_channels = context_channels or channels
@@ -349,14 +276,6 @@ class CrossAttentionStrategy(IBlockStrategy):
     def forward(
         self, x: torch.Tensor, context: torch.Tensor | None = None, **kwargs
     ) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            context (torch.Tensor | None): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         if context is None:
             raise ValueError("context tensor must be provided for cross attention")
 
@@ -392,23 +311,11 @@ class SpatialAttentionStrategy(IBlockStrategy):
     """
 
     def __init__(self, in_channels: int):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-        """
         super().__init__()
         self.conv = nn.Conv2d(in_channels, 1, kernel_size=1)
         self.sigmoid = nn.Sigmoid()
 
     def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         attn = self.conv(x)
         attn = self.sigmoid(attn)
         return x * attn
@@ -432,15 +339,6 @@ if TrellisMultiHeadAttention is not None:
             qk_rms_norm: bool = True,
             ff_multiplier: int = 4,
         ):
-            """__init__.
-
-            Args:
-                channels (int): Description.
-                num_heads (int): Description.
-                use_rope (bool): Description.
-                qk_rms_norm (bool): Description.
-                ff_multiplier (int): Description.
-            """
             super().__init__()
             self.channels = channels
             self.num_heads = num_heads
@@ -461,13 +359,6 @@ if TrellisMultiHeadAttention is not None:
             )
 
         def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
-            """forward.
-
-            Args:
-                x (torch.Tensor): Description.
-            Returns:
-                torch.Tensor: Description.
-            """
             bsz, channels, height, width = x.shape
             seq = x.view(bsz, channels, height * width).transpose(1, 2)
             seq_norm = self.norm(seq)
@@ -486,11 +377,6 @@ class DiffusionAttentionStrategy(IBlockStrategy):
     """
 
     def __init__(self, channels: int):
-        """__init__.
-
-        Args:
-            channels (int): Description.
-        """
         super().__init__()
         self.channels = channels
         # Ensure num_groups is a divisor of channels for stability
@@ -500,13 +386,6 @@ class DiffusionAttentionStrategy(IBlockStrategy):
         self.proj = nn.Conv2d(channels, channels, 1)
 
     def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         B, C, H, W = x.shape
         h = self.norm(x)
         qkv = self.qkv(h)
@@ -548,16 +427,6 @@ if MultiHeadAttention is not None:
             qk_rms_norm: bool = False,
             qk_rms_norm_cross: bool = False,
         ):
-            """__init__.
-
-            Args:
-                channels (int): Description.
-                ctx_channels (int): Description.
-                num_heads (int): Description.
-                use_rope (bool): Description.
-                qk_rms_norm (bool): Description.
-                qk_rms_norm_cross (bool): Description.
-            """
             super().__init__()
             self.channels = channels
             self.ctx_channels = ctx_channels
@@ -571,14 +440,6 @@ if MultiHeadAttention is not None:
             )
 
         def forward(self, x: torch.Tensor, context: torch.Tensor, **kwargs) -> torch.Tensor:
-            """forward.
-
-            Args:
-                x (torch.Tensor): Description.
-                context (torch.Tensor): Description.
-            Returns:
-                torch.Tensor: Description.
-            """
             return self.attn(x, context)
 
     @register_block("trellis_self_attention_rms")
@@ -595,14 +456,6 @@ if MultiHeadAttention is not None:
             ff_multiplier: int = 4,
             use_rope: bool = False,
         ):
-            """__init__.
-
-            Args:
-                channels (int): Description.
-                num_heads (int): Description.
-                ff_multiplier (int): Description.
-                use_rope (bool): Description.
-            """
             super().__init__()
             self.channels = channels
             self.num_heads = num_heads
@@ -623,13 +476,6 @@ if MultiHeadAttention is not None:
             )
 
         def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
-            """forward.
-
-            Args:
-                x (torch.Tensor): Description.
-            Returns:
-                torch.Tensor: Description.
-            """
             bsz, channels, height, width = x.shape
             seq = x.view(bsz, channels, height * width).transpose(1, 2)
             seq_norm = self.norm(seq)
@@ -667,14 +513,6 @@ if TransformerBlock is not None:
             mlp_ratio: float = 4.0,
             qkv_bias: bool = True,
         ):
-            """__init__.
-
-            Args:
-                channels (int): Description.
-                num_heads (int): Description.
-                mlp_ratio (float): Description.
-                qkv_bias (bool): Description.
-            """
             super().__init__()
             self.block = TransformerBlock(
                 channels=channels,
@@ -684,13 +522,6 @@ if TransformerBlock is not None:
             )
 
         def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
-            """forward.
-
-            Args:
-                x (torch.Tensor): Description.
-            Returns:
-                torch.Tensor: Description.
-            """
             return self.block(x)
 
 
@@ -705,23 +536,10 @@ if AbsolutePositionEmbedder is not None:
         """
 
         def __init__(self, channels: int, in_channels: int = 3):
-            """__init__.
-
-            Args:
-                channels (int): Description.
-                in_channels (int): Description.
-            """
             super().__init__()
             self.embedder = AbsolutePositionEmbedder(channels=channels, in_channels=in_channels)
 
         def forward(self, positions: torch.Tensor, **kwargs) -> torch.Tensor:
-            """forward.
-
-            Args:
-                positions (torch.Tensor): Description.
-            Returns:
-                torch.Tensor: Description.
-            """
             return self.embedder(positions)
 
 
@@ -739,24 +557,10 @@ class UNetDoubleConvStrategy(IBlockStrategy):
     """
 
     def __init__(self, in_channels: int, out_channels: int, mid_channels: int | None = None):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            mid_channels (int | None): Description.
-        """
         super().__init__()
         self.double_conv = DoubleConv(in_channels, out_channels, mid_channels)
 
     def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         return self.double_conv(x)
 
 
@@ -765,26 +569,12 @@ class UNetComplexDoubleConvStrategy(IBlockStrategy):
     """Complex Double convolution block for U-Net."""
 
     def __init__(self, in_channels: int, out_channels: int, mid_channels: int | None = None):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            mid_channels (int | None): Description.
-        """
         super().__init__()
         from .convolutional import ComplexDoubleConv
 
         self.double_conv = ComplexDoubleConv(in_channels, out_channels, mid_channels)
 
     def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         return self.double_conv(x)
 
 
@@ -802,14 +592,6 @@ class UNetAdaGNDoubleConvStrategy(IBlockStrategy):
         time_emb_dim: int = 128,
         **kwargs,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            mid_channels (int | None): Description.
-            time_emb_dim (int): Description.
-        """
         super().__init__()
         from .convolutional import AdaGNDoubleConv
 
@@ -821,14 +603,6 @@ class UNetAdaGNDoubleConvStrategy(IBlockStrategy):
         )
 
     def forward(self, x: torch.Tensor, emb: torch.Tensor = None, **kwargs) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            emb (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         if emb is None:
             raise ValueError("AdaGN strategy requires 'emb' argument")
         return self.double_conv(x, emb)
@@ -848,14 +622,6 @@ class UNetComplexAdaGNDoubleConvStrategy(IBlockStrategy):
         time_emb_dim: int = 128,
         **kwargs,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            mid_channels (int | None): Description.
-            time_emb_dim (int): Description.
-        """
         super().__init__()
         from .convolutional import ComplexAdaGNDoubleConv
 
@@ -867,14 +633,6 @@ class UNetComplexAdaGNDoubleConvStrategy(IBlockStrategy):
         )
 
     def forward(self, x: torch.Tensor, emb: torch.Tensor = None, **kwargs) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            emb (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         if emb is None:
             raise ValueError("AdaGN strategy requires 'emb' argument")
         return self.double_conv(x, emb)
@@ -888,12 +646,6 @@ class UNetDownStrategy(IBlockStrategy):
     """
 
     def __init__(self, in_channels: int, out_channels: int):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-        """
         super().__init__()
         self.maxpool_conv = nn.Sequential(
             nn.MaxPool2d(2),
@@ -901,13 +653,6 @@ class UNetDownStrategy(IBlockStrategy):
         )
 
     def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         return self.maxpool_conv(x)
 
 
@@ -918,12 +663,6 @@ class UNetComplexDownStrategy(IBlockStrategy):
     """
 
     def __init__(self, in_channels: int, out_channels: int):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-        """
         super().__init__()
         from .convolutional import ComplexDoubleConv
 
@@ -934,13 +673,6 @@ class UNetComplexDownStrategy(IBlockStrategy):
         )
 
     def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         return self.maxpool_conv(x)
 
 
@@ -951,13 +683,6 @@ class UNetAdaGNDownStrategy(IBlockStrategy):
     """
 
     def __init__(self, in_channels: int, out_channels: int, time_emb_dim: int = 128):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            time_emb_dim (int): Description.
-        """
         super().__init__()
         from .convolutional import AdaGNDoubleConv
 
@@ -969,14 +694,6 @@ class UNetAdaGNDownStrategy(IBlockStrategy):
         )
 
     def forward(self, x: torch.Tensor, emb: torch.Tensor = None, **kwargs) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            emb (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         if emb is None:
             raise ValueError("AdaGN strategy requires 'emb' argument")
         x = self.pool(x)
@@ -990,13 +707,6 @@ class UNetComplexAdaGNDownStrategy(IBlockStrategy):
     """
 
     def __init__(self, in_channels: int, out_channels: int, time_emb_dim: int = 128):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            time_emb_dim (int): Description.
-        """
         super().__init__()
         from .convolutional import ComplexAdaGNDoubleConv
 
@@ -1008,14 +718,6 @@ class UNetComplexAdaGNDownStrategy(IBlockStrategy):
         )
 
     def forward(self, x: torch.Tensor, emb: torch.Tensor = None, **kwargs) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            emb (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         if emb is None:
             raise ValueError("AdaGN strategy requires 'emb' argument")
         x = self.pool(x)
@@ -1033,14 +735,6 @@ class UNetComplexUpStrategy(IBlockStrategy):
         bilinear: bool = True,
         mid_channels: int | None = None,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            bilinear (bool): Description.
-            mid_channels (int | None): Description.
-        """
         super().__init__()
         from .convolutional import ComplexDoubleConv
 
@@ -1065,14 +759,6 @@ class UNetComplexUpStrategy(IBlockStrategy):
         self.conv = ComplexDoubleConv(concat_c, out_channels, mid_channels)
 
     def forward(self, x1: torch.Tensor, x2: torch.Tensor, **kwargs) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x1 (torch.Tensor): Description.
-            x2 (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         x1 = self.up(x1)
         diffY = x2.size()[2] - x1.size()[2]
         diffX = x2.size()[3] - x1.size()[3]
@@ -1098,14 +784,6 @@ class UNetUpStrategy(IBlockStrategy):
         bilinear: bool = True,
         mid_channels: int | None = None,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            bilinear (bool): Description.
-            mid_channels (int | None): Description.
-        """
         super().__init__()
         self.out_channels = out_channels
         self.bilinear = bilinear
@@ -1135,14 +813,6 @@ class UNetUpStrategy(IBlockStrategy):
         self.conv = DoubleConv(concat_c, out_channels, mid_channels)
 
     def forward(self, x1: torch.Tensor, x2: torch.Tensor, **kwargs) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x1 (torch.Tensor): Description.
-            x2 (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         x1 = self.up(x1)
         diffY = x2.size()[2] - x1.size()[2]
         diffX = x2.size()[3] - x1.size()[3]
@@ -1166,15 +836,6 @@ class UNetAdaGNUpStrategy(IBlockStrategy):
         mid_channels: int | None = None,
         time_emb_dim: int = 128,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            bilinear (bool): Description.
-            mid_channels (int | None): Description.
-            time_emb_dim (int): Description.
-        """
         super().__init__()
         from .convolutional import AdaGNDoubleConv
 
@@ -1200,15 +861,6 @@ class UNetAdaGNUpStrategy(IBlockStrategy):
     def forward(
         self, x1: torch.Tensor, x2: torch.Tensor, emb: torch.Tensor = None, **kwargs
     ) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x1 (torch.Tensor): Description.
-            x2 (torch.Tensor): Description.
-            emb (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         if emb is None:
             raise ValueError("AdaGN strategy requires 'emb' argument")
         x1 = self.up(x1)
@@ -1234,15 +886,6 @@ class UNetComplexAdaGNUpStrategy(IBlockStrategy):
         mid_channels: int | None = None,
         time_emb_dim: int = 128,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            bilinear (bool): Description.
-            mid_channels (int | None): Description.
-            time_emb_dim (int): Description.
-        """
         super().__init__()
         from .convolutional import ComplexAdaGNDoubleConv
 
@@ -1265,15 +908,6 @@ class UNetComplexAdaGNUpStrategy(IBlockStrategy):
     def forward(
         self, x1: torch.Tensor, x2: torch.Tensor, emb: torch.Tensor = None, **kwargs
     ) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x1 (torch.Tensor): Description.
-            x2 (torch.Tensor): Description.
-            emb (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         if emb is None:
             raise ValueError("AdaGN strategy requires 'emb' argument")
         x1 = self.up(x1)
@@ -1300,25 +934,11 @@ class UNetOutConvStrategy(IBlockStrategy):
         out_channels: int,
         activation: nn.Module | None = None,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            activation (nn.Module | None): Description.
-        """
         super().__init__()
         self.conv = nn.Conv2d(in_channels, out_channels, kernel_size=1)
         self.activation = activation or nn.Identity()
 
     def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         return self.activation(self.conv(x))
 
 
@@ -1332,26 +952,11 @@ class LayerNormStrategy(IBlockStrategy):
         eps: float = 1e-6,
         strategy: str = "pre",
     ):
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            eps (float): Description.
-            strategy (str): Description.
-        """
         super().__init__()
         self.strategy = strategy
         self.norm = nn.LayerNorm(channels, eps=eps)
 
     def forward(self, x: torch.Tensor, layer_fn: Callable | None = None, **kwargs) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            layer_fn (Callable | None): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         if layer_fn is None:
             return self.norm(x)
 
@@ -1376,14 +981,6 @@ class ResidualBlockStrategy(IBlockStrategy):
         stride: int = 1,
         padding: int = 1,
     ):
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            kernel_size (int): Description.
-            stride (int): Description.
-            padding (int): Description.
-        """
         super().__init__()
         self.block = ResidualBlock(
             channels=channels,
@@ -1393,13 +990,6 @@ class ResidualBlockStrategy(IBlockStrategy):
         )
 
     def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         return self.block(x)
 
 
@@ -1417,14 +1007,6 @@ class PreActResidualBlockStrategy(IBlockStrategy):
         stride: int = 1,
         padding: int = 1,
     ):
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            kernel_size (int): Description.
-            stride (int): Description.
-            padding (int): Description.
-        """
         super().__init__()
         self.block = PreActResidualBlock(
             channels=channels,
@@ -1434,13 +1016,6 @@ class PreActResidualBlockStrategy(IBlockStrategy):
         )
 
     def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         return self.block(x)
 
 
@@ -1463,19 +1038,6 @@ class UnifiedResidualBlockStrategy(IBlockStrategy):
         use_shortcut: bool = True,
         pre_activation: bool = False,
     ):
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            kernel_size (int): Description.
-            stride (int): Description.
-            padding (int): Description.
-            bias (bool): Description.
-            activation (str): Description.
-            skip_scale (float): Description.
-            use_shortcut (bool): Description.
-            pre_activation (bool): Description.
-        """
         super().__init__()
         self.block = UnifiedResidualBlock(
             channels=channels,
@@ -1490,13 +1052,6 @@ class UnifiedResidualBlockStrategy(IBlockStrategy):
         )
 
     def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         return self.block(x)
 
 
@@ -1527,17 +1082,6 @@ class WindowAttentionStrategy(IBlockStrategy):
         proj_drop: float = 0.0,
         qk_scale: float | None = None,
     ):
-        """__init__.
-
-        Args:
-            dim (int): Description.
-            window_size (int): Description.
-            num_heads (int): Description.
-            qkv_bias (bool): Description.
-            attn_drop (float): Description.
-            proj_drop (float): Description.
-            qk_scale (float | None): Description.
-        """
         super().__init__()
         self.block = WindowAttention(
             dim=dim,
@@ -1550,14 +1094,6 @@ class WindowAttentionStrategy(IBlockStrategy):
         )
 
     def forward(self, x: torch.Tensor, mask: torch.Tensor | None = None, **kwargs) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            mask (torch.Tensor | None): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         return self.block(x, mask=mask)
 
 
@@ -1580,19 +1116,6 @@ class SwinBlockStrategy(IBlockStrategy):
         attn_dropout: float = 0.0,
         drop_path: float = 0.0,
     ):
-        """__init__.
-
-        Args:
-            dim (int): Description.
-            num_heads (int): Description.
-            window_size (int): Description.
-            shift_size (int): Description.
-            mlp_ratio (float): Description.
-            qkv_bias (bool): Description.
-            dropout (float): Description.
-            attn_dropout (float): Description.
-            drop_path (float): Description.
-        """
         super().__init__()
         self.block = SwinBlock(
             dim=dim,
@@ -1609,14 +1132,6 @@ class SwinBlockStrategy(IBlockStrategy):
     def forward(
         self, x: torch.Tensor, input_resolution: tuple[int, int] | None = None, **kwargs
     ) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            input_resolution (tuple[int, int] | None): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         return self.block(x, input_resolution=input_resolution)
 
 
@@ -1673,7 +1188,6 @@ if TrellisSelfAttention2D is not None:
 
 __all__ = [
     "IBlockStrategy",
-    "BlockLayer",
     "create_block",
     "BLOCK_REGISTRY",
     "register_block",

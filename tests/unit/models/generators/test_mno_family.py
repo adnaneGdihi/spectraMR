@@ -48,7 +48,7 @@ def test_variant_registered_for_reconstruction(name: str) -> None:
 
 _KW2D = dict(
     in_channels=1, out_channels=1, spatial_shape=(16, 16),
-    n_layers=1, modes=4, dim=8, d_state=4,
+    num_layers=1, modes=4, dim=8, d_state=4,
 )
 
 
@@ -117,7 +117,7 @@ def test_g_mno_forward_shape() -> None:
     pytest.importorskip("scipy")
     m = GMNOOperator(
         in_channels=1, out_channels=1, spatial_shape=(8, 8, 8),
-        n_layers=1, modes=2, dim=4, d_state=4,
+        num_layers=1, modes=2, dim=4, d_state=4,
     )
     y = m(torch.randn(1, 1, 8, 8, 8))
     assert y.shape == (1, 1, 8, 8, 8)
@@ -131,7 +131,7 @@ def test_g_mno_forward_resolution_agnostic_same_rank() -> None:
     pytest.importorskip("scipy")
     m = GMNOOperator(
         in_channels=1, out_channels=1, spatial_shape=(8, 8, 8),
-        n_layers=1, modes=2, dim=4, d_state=4,
+        num_layers=1, modes=2, dim=4, d_state=4,
     )
     y = m(torch.randn(1, 1, 6, 6, 6))
     assert y.shape == (1, 1, 6, 6, 6)
@@ -146,7 +146,7 @@ def test_g_mno_forward_rejects_rank_mismatch() -> None:
     pytest.importorskip("scipy")
     m = GMNOOperator(
         in_channels=1, out_channels=1, spatial_shape=(8, 8, 8),
-        n_layers=1, modes=2, dim=4, d_state=4,
+        num_layers=1, modes=2, dim=4, d_state=4,
     )
     with pytest.raises(ValueError, match="3-D only"):
         m(torch.randn(1, 1, 16, 16))
@@ -156,7 +156,7 @@ def test_g_mno_rejects_2d_shape() -> None:
     with pytest.raises(ValueError, match="3-D"):
         GMNOOperator(
             in_channels=1, out_channels=1, spatial_shape=(16, 16),
-            n_layers=1,
+            num_layers=1,
         )
 
 
@@ -189,7 +189,7 @@ def test_me_mno_oh_3d_forward() -> None:
     m = MEMNOOperator(
         symmetry_group="oh",
         in_channels=1, out_channels=1, spatial_shape=(8, 8, 8),
-        n_layers=1, modes=2, dim=4, d_state=4,
+        num_layers=1, modes=2, dim=4, d_state=4,
         scan_mode="hilbert_3d",
     )
     y = m(torch.randn(1, 1, 8, 8, 8))
@@ -201,7 +201,7 @@ def test_me_mno_oh_requires_3d_backbone() -> None:
         MEMNOOperator(
             symmetry_group="oh",
             in_channels=1, out_channels=1, spatial_shape=(16, 16),
-            n_layers=1, modes=4, dim=8, d_state=4,
+            num_layers=1, modes=4, dim=8, d_state=4,
         )
 
 
@@ -210,7 +210,7 @@ def test_me_mno_d4_requires_2d_backbone() -> None:
         MEMNOOperator(
             symmetry_group="d4",
             in_channels=1, out_channels=1, spatial_shape=(8, 8, 8),
-            n_layers=1, modes=2, dim=4, d_state=4,
+            num_layers=1, modes=2, dim=4, d_state=4,
             scan_mode="hilbert_3d",
         )
 
@@ -225,7 +225,7 @@ def test_me_mno_oh_is_exactly_equivariant() -> None:
     m = MEMNOOperator(
         symmetry_group="oh",
         in_channels=1, out_channels=1, spatial_shape=(4, 4, 4),
-        n_layers=1, modes=2, dim=4, d_state=4,
+        num_layers=1, modes=2, dim=4, d_state=4,
         scan_mode="hilbert_3d",
     )
     m.eval()
@@ -244,7 +244,7 @@ def test_me_mno_oh_is_exactly_equivariant() -> None:
 def test_me_mno_forwards_grad_checkpointing_to_backbone() -> None:
     m = MEMNOOperator(
         symmetry_group="identity", in_channels=1, out_channels=1,
-        spatial_shape=(16, 16), n_layers=1, modes=4, dim=8, d_state=4,
+        spatial_shape=(16, 16), num_layers=1, modes=4, dim=8, d_state=4,
     )
     m.set_grad_checkpointing(True)
     assert m.backbone.grad_checkpointing is True

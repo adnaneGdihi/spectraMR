@@ -1,6 +1,7 @@
 import torch
 import torch.nn.functional as F
 
+from spectramr.core.compute_device import resolve_torch_device
 from spectramr.models.diffusion.base_diffusion import Diffusion
 
 
@@ -69,19 +70,11 @@ class ScoreBasedDiffusion(Diffusion):
         entropy_lambda=0.1,
         ssim_lambda=0.5,
     ):
-        # Set device to CPU if CUDA is not available or None
-        """__init__.
-
-        Args:
-            timesteps (Any): Description.
-            beta_schedule (Any): Description.
-            device (Any): Description.
-            gradient_lambda (Any): Description.
-            entropy_lambda (Any): Description.
-            ssim_lambda (Any): Description.
-        """
-        if device is None or (device == "cuda" and not torch.cuda.is_available()):
-            device = "cpu"
+        # The accelerated-run contract picks the device: an unspecified or unavailable one raises
+        # instead of landing on CPU; CPU only when the caller asks for it.
+        device = resolve_torch_device(
+            None if device is None else str(device), pipeline="train", source="ScoreBasedDiffusion(device=)"
+        ).device
         self.device = device
 
         super().__init__(timesteps, beta_schedule, device)
@@ -105,17 +98,6 @@ class ScoreBasedDiffusion(Diffusion):
 
     def p_losses(self, denoise_model, x_start, t, noise=None, loss_type="l1"):
         # Ensure all input tensors are on the correct device
-        """p_losses.
-
-        Args:
-            denoise_model (Any): Description.
-            x_start (Any): Description.
-            t (Any): Description.
-            noise (Any): Description.
-            loss_type (Any): Description.
-        Returns:
-            Any: Description.
-        """
         x_start = x_start.to(self.device)
         t = t.to(self.device)
         if noise is not None:

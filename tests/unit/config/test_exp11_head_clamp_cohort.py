@@ -5,7 +5,7 @@ carried none of the cohort's scale guards. ``test_exp11_reverse_sampler_cohort``
 pins two of them, the reverse mode and ``reverse_clip_ratio``; those bound only the
 reverse loop. This module pins the other two, which bound the generator's output
 during training: ``output_kspace_clip_ratio`` (absent means the clamp never runs)
-and ``output_kspace_clip_reference`` (absent means ``global_max``, a ceiling
+and ``output_kspace_clip_reference`` (absent means ``band_local`` since PR 2a; the cohort declares it, a ceiling
 referenced to the DC peak rather than to the band). It also pins the KAN arm's
 ``kspace_feature_norm: rms``. That pin is per-arm on purpose: whether ``rms`` should
 stay cohort-wide is open on #2117, whose proposed resolution is a variant arm

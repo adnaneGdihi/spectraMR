@@ -46,7 +46,7 @@ def _gram(features: torch.Tensor) -> torch.Tensor:
     return gram / (c * h * w)
 
 
-@register_loss(name="gram_style", aliases=["GramStyleLoss", "style_loss"], domain="image")
+@register_loss(name="gram_style", domain="image")
 class GramStyleLoss(nn.Module):
     r"""Texture-statistics matching via VGG Gram matrices.
 

@@ -13,9 +13,11 @@ References:
 """
 
 import math
-from typing import Final, Literal
+from typing import Final
 
 import torch
+
+from spectramr.core.native_extension import extension_submodule
 
 #: SSOT for the trajectory vocabulary (#1097): consumers import these, so a name cannot
 #: be ACCEPTED without being ROUTABLE -- drift between those two sets was the bug.
@@ -32,6 +34,10 @@ SPIRAL_GOLDEN_ANGLE: Final[float] = math.pi * (3.0 - math.sqrt(5.0))
 #: Spiral ADC dwell time (s). The generator's slew-limited transition uses it, and so does the
 #: per-sample readout time that off-resonance simulation needs.
 SPIRAL_DWELL_S: Final[float] = 4e-6
+
+
+def _masks():
+    return extension_submodule("the radial and EPI trajectories", "masks", ("trajectory",))
 
 
 class TrajectoryFactory:
@@ -70,39 +76,10 @@ class TrajectoryFactory:
                 - trajectory: (2, N) tensor in [-π, π]
                 - dcf: (N,) density compensation weights
         """
-        N = max(im_size)
-        if samples_per_spoke is None:
-            samples_per_spoke = N
-
-        # Spoke angles
-        if golden_angle:
-            # Radial-MRI golden angle: π·(√5 − 1)/2 ≈ 111.246° (Winkelmann 2007),
-            # NOT the 2-D phyllotaxis angle π·(3 − √5) ≈ 137.508°.
-            ga = torch.pi * (5**0.5 - 1) / 2
-            angles = torch.arange(num_spokes, device=device) * ga
-        else:
-            # Uniform angles
-            angles = torch.arange(num_spokes, device=device) * torch.pi / num_spokes
-
-        # Radial samples from -0.5 to 0.5 (normalized k-space)
-        r = torch.linspace(-0.5, 0.5, samples_per_spoke, device=device)
-
-        # Outer product: (spokes, samples)
-        kx = r.unsqueeze(0) * torch.cos(angles.unsqueeze(1))
-        ky = r.unsqueeze(0) * torch.sin(angles.unsqueeze(1))
-
-        # Flatten and scale to [-π, π]
-        kx = kx.flatten() * 2 * torch.pi
-        ky = ky.flatten() * 2 * torch.pi
-
-        trajectory = torch.stack([kx, ky], dim=0)
-
-        # DCF: Ram-Lak (proportional to |r|, avoid division by zero at DC)
-        r_flat = torch.abs(r).repeat(num_spokes)
-        dcf = r_flat / (r_flat.sum() + 1e-8) * r_flat.numel()
-        dcf[dcf == 0] = dcf[dcf > 0].min()  # Avoid zero weight at DC
-
-        return trajectory, dcf.to(device)
+        params: dict[str, object] = {"num_spokes": num_spokes, "golden_angle": golden_angle}
+        if samples_per_spoke is not None:
+            params["samples_per_spoke"] = samples_per_spoke
+        return _masks().trajectory("radial", tuple(im_size), params, device=device)
 
     @staticmethod
     def get_spiral_trajectory(
@@ -215,32 +192,11 @@ class TrajectoryFactory:
         Returns:
             Tuple of (trajectory, dcf)
         """
-        H, W = im_size
         if acceleration < 1:
             raise ValueError(f"acceleration must be >= 1, got {acceleration}")
-        num_pe = H // acceleration  # Phase encoding lines (floor of H / acceleration)
-
-        kx_line = torch.linspace(-0.5, 0.5, W, device=device)
-        ky_lines = torch.linspace(-0.5, 0.5, num_pe, device=device)
-
-        all_kx = []
-        all_ky = []
-
-        for i, ky in enumerate(ky_lines):
-            if i % 2 == 0:
-                all_kx.append(kx_line)
-            else:
-                all_kx.append(kx_line.flip(0))  # Alternating readout direction
-            all_ky.append(torch.full((W,), ky, device=device))
-
-        kx = torch.cat(all_kx) * 2 * torch.pi
-        ky = torch.cat(all_ky) * 2 * torch.pi
-        trajectory = torch.stack([kx, ky], dim=0)
-
-        # Uniform DCF for Cartesian
-        dcf = torch.ones(trajectory.shape[1], device=device)
-
-        return trajectory, dcf
+        return _masks().trajectory(
+            "epi", tuple(im_size), {"acceleration": acceleration}, device=device
+        )
 
 
 def default_spiral_samples_per_arm(im_size: tuple[int, int]) -> int:
@@ -270,63 +226,3 @@ def spiral_readout_times(
             "interleaves; the readout timing of this trajectory is undefined."
         )
     return (torch.arange(num_samples, device=device) % per_arm).float() * dt
-
-
-def get_trajectory(
-    trajectory_type: Literal["radial", "golden_angle", "spiral", "epi"] = "radial",
-    im_size: tuple[int, int] = (320, 320),
-    **kwargs,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Convenience function to get trajectory by name.
-
-    Args:
-        trajectory_type: Type of trajectory
-        im_size: Image dimensions
-        **kwargs: Additional arguments for specific trajectory
-
-    Returns:
-        Tuple of (trajectory, dcf)
-    """
-    if trajectory_type == "radial":
-        return TrajectoryFactory.get_radial_trajectory(im_size, **kwargs)
-    elif trajectory_type == "golden_angle":
-        return TrajectoryFactory.get_radial_trajectory(im_size, golden_angle=True, **kwargs)
-    elif trajectory_type == "spiral":
-        return TrajectoryFactory.get_spiral_trajectory(im_size, **kwargs)
-    elif trajectory_type == "epi":
-        return TrajectoryFactory.get_epi_trajectory(im_size, **kwargs)
-    else:
-        # ``cartesian`` lands here deliberately: it is a legal `data.trajectory` but not
-        # a NUFFT family, so asking for it here is a caller bug, not a missing branch.
-        raise ValueError(f"Unknown trajectory type: {trajectory_type}")
-
-
-def compute_dcf(
-    trajectory: torch.Tensor,
-    im_size: tuple[int, int] = (256, 256),
-    grid_size: tuple[int, int] | None = None,
-    num_iterations: int = 10,
-) -> torch.Tensor:
-    """Compute Density Compensation Function (DCF) using Pipe's iterative method.
-
-    Args:
-        trajectory: Non-Cartesian trajectory [2, N] (normalized to [-pi, pi])
-        im_size: Image size (H, W)
-        grid_size: Oversampled grid size (default: 2*im_size)
-        num_iterations: Number of iterations for Pipe's method
-
-    Returns:
-        dcf: Density compensation weights [N]
-    """
-    try:
-        import torchkbnufft as tkbn
-    except ImportError:
-        raise ImportError("torchkbnufft is required for iteratively computing DCF.")
-
-    dcf = tkbn.calc_density_compensation_function(
-        traj=trajectory,
-        im_size=im_size,
-        grid_size=grid_size,
-        num_iterations=num_iterations,
-    )
-    return dcf.squeeze()

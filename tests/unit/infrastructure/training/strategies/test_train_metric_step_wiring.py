@@ -146,7 +146,7 @@ def test_metrics_throttle_honours_current_step() -> None:
     spy = _SpyComputer()
     # ``training_metrics_computer`` is a lazy property backed by ``_training_computer``.
     mixin._training_computer = spy  # type: ignore[attr-defined]
-    mixin._metric_transform_views = lambda p, t, c: MetricViews(p, t)  # type: ignore[attr-defined]
+    mixin._metric_transform_views = lambda p, t, c, **_: MetricViews(p, t)  # type: ignore[attr-defined]
 
     config = type(
         "Cfg",

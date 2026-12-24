@@ -29,3 +29,18 @@ def test_the_2d_variant_covers_the_tail_and_pads_a_small_image():
     x = torch.randn(2, 1, 12, 7)
     out = sliding_window_inference_2d(x, (6, 8), lambda p: 2 * p)
     torch.testing.assert_close(out, 2 * x)
+
+
+def test_every_window_call_is_declared_a_partial_view() -> None:
+    from spectramr.infrastructure.inference.sliding_window import sliding_window_inference_2d
+    from spectramr.models.interfaces.bottleneck import partial_view_reason
+
+    seen: list[str | None] = []
+
+    def predictor(x: torch.Tensor) -> torch.Tensor:
+        seen.append(partial_view_reason())
+        return x
+
+    sliding_window_inference_2d(torch.ones(1, 1, 8, 8), (4, 4), predictor)
+    assert seen and all(r == "2-D sliding-window inference" for r in seen)
+    assert partial_view_reason() is None

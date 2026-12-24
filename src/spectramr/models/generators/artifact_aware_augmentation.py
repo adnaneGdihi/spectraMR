@@ -49,7 +49,6 @@ EVAL_SEED = 1234
     output_domain="kspace",
     accepts_complex=False,
     expects_real_imag_interleaved=True,
-    strict_kwargs=True,
 )
 class ArtifactRobustGenerator(nn.Module, IGenerator):
     """U-Net trained on artifact-corrupted k-space, conditioned on a learned artifact detector."""

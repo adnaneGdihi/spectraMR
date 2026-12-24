@@ -93,7 +93,7 @@ class TestCapabilityNegotiation:
     def test_a_truthy_accident_does_not_hand_over_the_scheduler(self) -> None:
         from unittest.mock import MagicMock
 
-        executor = StepExecutor(_Helper(), MagicMock())
+        executor = StepExecutor(_Helper(), MagicMock(owns_gradient_accumulation=False))
         assert executor._policy_owns_lr_scheduler is False
 
     def test_deepspeed_policy_declares_scheduler_ownership(self) -> None:

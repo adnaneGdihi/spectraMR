@@ -5,7 +5,10 @@ The metrics computer defers every real 0-d tensor to one fused host transfer
 device scalar, or boolean-indexes by a device mask forces its own sync first,
 which makes that fusion a facade. The ``_legacy_*`` functions below are frozen
 copies of the pre-#2163 bodies: they are the numerical oracle for the rewrite
-and the planted violations that prove the sync guard turns red.
+and the planted violations that prove the sync guard turns red. All three now
+score each slice alone and average the slices, so the oracle is the legacy body
+applied per slice (``_per_sample``); ``phase_mse``'s cut is relative to each
+slice's target peak.
 """
 
 from __future__ import annotations
@@ -63,6 +66,20 @@ def _legacy_robust_psnr(pred, target, thresh=1e-5, percentile=0.999):
     )
 
 
+def _per_sample(legacy):
+    """The reference under the per-sample convention: each sample graded alone, then averaged."""
+
+    def score(pred, target):
+        scores = [legacy(pred[i : i + 1], target[i : i + 1]) for i in range(pred.shape[0])]
+        return torch.stack([torch.as_tensor(s, dtype=torch.float64) for s in scores]).mean()
+
+    return score
+
+
+def _legacy_robust_psnr_per_sample(pred, target):
+    return _per_sample(_legacy_robust_psnr)(pred, target)
+
+
 def _legacy_phase_mse(pred, target):
     if pred.dim() == 4 and pred.size(1) == 2:
         pred_c = torch.complex(pred[:, 0], pred[:, 1])
@@ -71,10 +88,10 @@ def _legacy_phase_mse(pred, target):
         pred_c, target_c = pred, target
     else:
         pred_c, target_c = fft2c(pred), fft2c(target)
-    magnitude_mask = torch.abs(target_c) > 0.05
+    magnitude_mask = torch.abs(target_c) > 0.05 * torch.abs(target_c).max()
     diff = torch.angle(torch.exp(1j * (torch.angle(pred_c) - torch.angle(target_c))))
     if magnitude_mask.sum() == 0:
-        return torch.tensor(0.0, device=pred.device)
+        return torch.tensor(float("nan"), device=pred.device)
     return (diff[magnitude_mask] ** 2).mean()
 
 
@@ -110,9 +127,9 @@ def _new(name):
 def _legacy(name):
     hfen = HFENMetric()
     return {
-        "hfen": lambda p, t: _legacy_hfen(hfen, p, t),
-        "robust": _legacy_robust_psnr,
-        "phase": _legacy_phase_mse,
+        "hfen": _per_sample(lambda p, t: _legacy_hfen(hfen, p, t)),
+        "robust": _legacy_robust_psnr_per_sample,
+        "phase": _per_sample(_legacy_phase_mse),
     }[name]
 
 
@@ -235,9 +252,9 @@ def test_phase_mse_matches_legacy_on_edge_cases(case):
     t = torch.randn(1, 2, 16, 16)
     p = torch.randn(1, 2, 16, 16)
     if case == "empty_mask_two_channel":
-        t = t * 1e-3
+        t = t * 0.0
     elif case == "empty_mask_complex":
-        t = torch.complex(t[:, :1], t[:, 1:]) * 1e-3
+        t = torch.complex(t[:, :1], t[:, 1:]) * 0.0
         p = torch.complex(p[:, :1], p[:, 1:])
     elif case == "partial_mask":
         t[..., :8] *= 1e-3
@@ -245,15 +262,17 @@ def test_phase_mse_matches_legacy_on_edge_cases(case):
         t[..., :8] = 0.0
         p[..., :8] = float("nan")
     new = PhaseMSE()(p, t)
-    _assert_same(new, _legacy_phase_mse(p, t))
     if case.startswith("empty_mask"):
-        assert float(new) == 0.0
+        # A slice with no support has no phase to score: NaN, not a perfect 0.
+        assert torch.isnan(new)
+        return
+    _assert_same(new, _legacy_phase_mse(p, t))
 
 
-def test_hfen_matches_legacy_on_zero_target():
+def test_hfen_is_nan_on_zero_target():
+    """A target with no edges has no edge error to normalise: NaN, not the old 8.7e10."""
     pred, target = torch.rand(1, 1, 24, 24), torch.zeros(1, 1, 24, 24)
-    metric = HFENMetric()
-    _assert_same(metric(pred, target), _legacy_hfen(metric, pred, target))
+    assert torch.isnan(HFENMetric()(pred, target))
 
 
 # --- the real CUDA sync check, where an accelerator exists -----------------------

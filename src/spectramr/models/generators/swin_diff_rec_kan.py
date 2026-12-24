@@ -20,8 +20,8 @@ from torch.utils.checkpoint import checkpoint
 from spectramr.infrastructure.physics.conditioning import PhysicsInformedConditioning
 from spectramr.infrastructure.physics.data_consistency_layer import MaskedReplacementDataConsistency
 from spectramr.models.blocks.complex_blocks import ComplexResBlock
-from spectramr.models.blocks.swin import SwinBlock
 from spectramr.models.blocks.grad_checkpointing import GradCheckpointingMixin
+from spectramr.models.blocks.swin import SwinBlock
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.layers.kan.complex_kan import ComplexFastKANConvLayer
 from spectramr.models.registry import register_model
@@ -41,16 +41,6 @@ class KANResBlock(nn.Module):
         kan_type: str = "RBF",
         num_grids: int = 4,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            emb_dim (int): Description.
-            dropout (float): Description.
-            kan_type (str): Description.
-            num_grids (int): Description.
-        """
         super().__init__()
 
         # in_channels/out_channels are for the COMPLEX inputs (so effectively half for real/imag parts internal logic if we used ComplexConv)
@@ -97,27 +87,6 @@ class KANResBlock(nn.Module):
             self.shortcut = nn.Identity()
 
     def forward(self, x: torch.Tensor, emb: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            emb (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for KANResBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            emb (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         h = self.norm1(x)
         # KANs have their own internal activations (splines), so we often skip pre-activation like ReLU.
         # But we kept GroupNorm.
@@ -157,23 +126,6 @@ class SwinDiffRecKAN(GradCheckpointingMixin, nn.Module, IGenerator):
         kan_num_grids: int = 4,
         **kwargs,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            image_size (int): Description.
-            base_channels (int): Description.
-            channel_mults (Sequence[int]): Description.
-            num_res_blocks (int): Description.
-            swin_depth (int): Description.
-            swin_heads (int): Description.
-            swin_window_size (int): Description.
-            physics_emb_dim (int): Description.
-            dropout (float): Description.
-            kan_type (str): Description.
-            kan_num_grids (int): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -285,13 +237,6 @@ class SwinDiffRecKAN(GradCheckpointingMixin, nn.Module, IGenerator):
 
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         return input_shape
 
     def forward(
@@ -304,33 +249,6 @@ class SwinDiffRecKAN(GradCheckpointingMixin, nn.Module, IGenerator):
         **kwargs: Any,
     ) -> torch.Tensor:
         # [FIX] Alias for strategy compatibility
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            timesteps (torch.Tensor): Description.
-            acceleration (torch.Tensor | None): Description.
-            mask (torch.Tensor | None): Description.
-            measured_kspace (torch.Tensor | None): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for SwinDiffRecKAN.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            timesteps (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            acceleration (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            measured_kspace (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         if measured_kspace is None:
             measured_kspace = kwargs.get("kspace_measured")
 
@@ -398,19 +316,9 @@ class SwinDiffRecKAN(GradCheckpointingMixin, nn.Module, IGenerator):
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "SwinDiffRecKAN"
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return sum(p.numel() for p in self.parameters())
 
     def generate(self, z: torch.Tensor, **kwargs) -> torch.Tensor:

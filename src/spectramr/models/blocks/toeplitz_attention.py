@@ -86,9 +86,11 @@ class ToeplitzSpectralAttention(nn.Module):
         # Per-head generating sequence of the Toeplitz operator. Length 2N
         # gives access to all symmetric off-diagonals.
         self.tau = nn.Parameter(torch.zeros(num_heads, 2 * token_len) + 1.0 / (2.0 * token_len))
-        # Heuristic init: a Gaussian decay so attention is initially local.
+        # Heuristic init: a Gaussian decay so attention is initially local. Entry m
+        # holds lag m (m < N) or lag m - 2N (circular), so the peak sits at lag 0.
         with torch.no_grad():
-            idx = torch.arange(2 * token_len) - token_len
+            idx = torch.arange(2 * token_len)
+            idx = torch.where(idx < token_len, idx, idx - 2 * token_len)
             sigma = max(1.0, token_len / 8.0)
             window = torch.exp(-0.5 * (idx.float() / sigma) ** 2)
             window = window / window.sum()

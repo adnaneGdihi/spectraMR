@@ -285,9 +285,7 @@ class TestStrategyRegistration:
         from spectramr.infrastructure.training.strategy_factory import TrainingStrategyFactory
         factory = TrainingStrategyFactory()
         assert "privileged_learning" in factory.STRATEGY_CLASS_PATHS
-        assert "privileged" in factory.STRATEGY_CLASS_PATHS
         assert "slice_to_volume" in factory.STRATEGY_CLASS_PATHS
-        assert "2d_to_3d" in factory.STRATEGY_CLASS_PATHS
 
     def test_strategy_classes_importable(self) -> None:
         from spectramr.infrastructure.training.strategies.privileged_learning_strategy import (
@@ -331,10 +329,9 @@ def test_tall_2d_sanity_shape(order: int, feat: int, side: int) -> None:
 
 
 def test_tall_wrong_feature_dim_raises() -> None:
-    """Passing x with wrong feature_dim produces mismatched shapes (no silent reshape)."""
-    m = TALL(order=2, feature_dim=4)  # expects C=4
+    """A channel count other than feature_dim raises, wider or narrower (no silent reshape)."""
+    m = TALL(order=2, feature_dim=4)
     m.eval()
-    x = torch.randn(1, 8, 4, 4)  # C=8 — wrong
-    # The cell-feature MLP will reject the wrong channel count.
-    with pytest.raises((RuntimeError, Exception)):
-        m(x)
+    for channels in (8, 2):
+        with pytest.raises(ValueError, match="feature_dim=4"):
+            m(torch.randn(1, channels, 4, 4))

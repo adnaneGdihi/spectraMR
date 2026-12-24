@@ -65,23 +65,27 @@ in this framework takes it. It is validated against the ids at runtime by
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
-from typing import Any
+from collections.abc import Callable, Mapping
+from typing import Any, ClassVar
 
 import torch
 from torch import nn
 
+from spectramr.config.schemas.child_node import ChildNode, child_node
 from spectramr.models.blocks.contrast_conditioning import (
     broadcast_conditioning_map,
     contrast_sequence_dim,
 )
+from spectramr.models.child_slots import ChildSlot
 from spectramr.models.discriminators.sense_bridge_discriminator import (
+    _PATCH_GAN,
     _REPR_CHANNELS,
     IMAGE_REPRS,
     SenseBridge,
 )
+from spectramr.models.factories.child_builder import build_child
 from spectramr.models.interfaces.models import IDiscriminator
-from spectramr.models.registry import MODEL_REGISTRY, register_model
+from spectramr.models.registry import register_model
 
 logger = logging.getLogger(__name__)
 
@@ -128,24 +132,27 @@ class ContrastConditionedSenseBridgeDiscriminator(IDiscriminator, nn.Module):
             ``in_channels + cond_channels``.
         image_repr: ``"magnitude"`` or ``"complex"``, as for the unconditioned
             critic.
-        inner_critic: registry name of the critic applied after the bridge.
-        critic_kwargs: forwarded to that critic's constructor.
+        critic: ``{type, params}`` of the critic applied after the bridge; the parent sets its
+            ``in_channels`` to ``in_channels + cond_channels``.
         num_contrasts: one-hot width for ``contrast_idx``. Must match the arm's
             ``data.multi_contrast.n_contrasts``.
-        time_embed_dim: width of the sinusoidal ``t`` embedding.
+        time_embedding_dim: width of the sinusoidal ``t`` embedding.
         cond_channels: channels the conditioning is projected to before being
             broadcast and concatenated. Small on purpose -- it widens the inner
             critic's first convolution.
     """
 
+    child_slots: ClassVar[Mapping[str, ChildSlot]] = {
+        "critic": ChildSlot(role="discriminator", forced=frozenset({"in_channels"})),
+    }
+
     def __init__(
         self,
         in_channels: int = 1,
         image_repr: str = "magnitude",
-        inner_critic: str = "patch_gan",
-        critic_kwargs: dict[str, Any] | None = None,
+        critic: ChildNode | Mapping[str, Any] = _PATCH_GAN,
         num_contrasts: int = 3,
-        time_embed_dim: int = 64,
+        time_embedding_dim: int = 64,
         cond_channels: int = 8,
     ) -> None:
         super().__init__()
@@ -161,14 +168,9 @@ class ContrastConditionedSenseBridgeDiscriminator(IDiscriminator, nn.Module):
                 f"presents {expected} channel(s) to the inner critic. Set "
                 f"model.discriminator_component.kwargs.in_channels={expected}."
             )
-        if inner_critic not in MODEL_REGISTRY:
+        if time_embedding_dim < 2:
             raise ValueError(
-                f"inner_critic={inner_critic!r} is not registered. Register it with "
-                f"@register_model, or name one of the discriminators that already is."
-            )
-        if time_embed_dim < 2:
-            raise ValueError(
-                f"time_embed_dim must be >= 2 for a sin/cos split; got {time_embed_dim}."
+                f"time_embedding_dim must be >= 2 for a sin/cos split; got {time_embedding_dim}."
             )
         if cond_channels < 1:
             raise ValueError(
@@ -179,34 +181,44 @@ class ContrastConditionedSenseBridgeDiscriminator(IDiscriminator, nn.Module):
 
         self.sense_bridge = SenseBridge(image_repr=image_repr)
         self.in_channels = in_channels
-        self.inner_critic_name = inner_critic
+        self._critic_node = child_node(critic, path="sense_bridge_patchgan_conditioned.critic")
         self.num_contrasts = num_contrasts
-        self.time_embed_dim = time_embed_dim
+        self.time_embed_dim = time_embedding_dim
         self.cond_channels = cond_channels
 
         # ``contrast_sequence_dim`` is the one owner of "how wide is t + contrast"
         # and raises when num_contrasts < 2, which is the case where a one-hot
         # carries no information.
-        self.cond_dim = contrast_sequence_dim(time_embed_dim, num_contrasts, enabled=True)
+        self.cond_dim = contrast_sequence_dim(time_embedding_dim, num_contrasts, enabled=True)
         self.cond_proj = nn.Linear(self.cond_dim, cond_channels)
 
-        entry = MODEL_REGISTRY[inner_critic]
-        critic_cls = entry["class"] if isinstance(entry, dict) else entry
-        self.critic = critic_cls(in_channels=in_channels + cond_channels, **(critic_kwargs or {}))
+        self.critic = build_child(
+            ContrastConditionedSenseBridgeDiscriminator,
+            "critic",
+            self._critic_node,
+            forced={"in_channels": in_channels + cond_channels},
+        )
+
+    @property
+    def inner_critic_name(self) -> str:
+        """The registered type of the critic applied after the bridge."""
+        return self._critic_node.type
 
     @property
     def image_repr(self) -> str:
         """The bridge's representation. One owner, read through."""
         return self.sense_bridge.image_repr
 
-    def set_smaps_provider(self, provider: Callable[[int], torch.Tensor | None]) -> None:
+    def set_smaps_provider(
+        self, provider: Callable[[int], torch.Tensor | None], *, kspace_log_scaled: bool
+    ) -> None:
         """Install the coil-sensitivity provider on the bridge.
 
         Same seam as the unconditioned critic: ``diffusion.py`` wires it with a
         ``getattr`` that does nothing when absent, so this delegation must exist
         or the bridge is silently unprovisioned.
         """
-        self.sense_bridge.set_smaps_provider(provider)
+        self.sense_bridge.set_smaps_provider(provider, kspace_log_scaled=kspace_log_scaled)
 
     def _cond_map(
         self,

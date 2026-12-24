@@ -19,9 +19,12 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
+
+from spectramr.infrastructure.training.sampler_sweep import SweepFacts, swept_guidance, swept_steps
 
 from .reconstruction import ReconstructionTrainingStrategy
 
@@ -42,10 +45,8 @@ def make_alphas_cumprod(
         acp = acp / acp[0].clamp_min(1e-12)
         return acp[:timesteps].clamp(1e-5, 1.0)
     if kind == "linear":
-        # Rescale the canonical 1000-step linear betas (1e-4..2e-2) by 1000/timesteps
-        # so the integrated noise is approximately T-invariant (IDDPM rescaling) —
-        # otherwise a small `timesteps` under-noises x_T and the DDIM init (pure noise)
-        # mismatches the model's t=T marginal. Clamp to keep 1-beta in (0, 1].
+        # 1000-step linear betas rescaled by 1000/T (IDDPM), so a small T still noises x_T to
+        # the pure noise DDIM starts from. Clamped to keep 1-beta in (0, 1].
         scale = 1000.0 / float(timesteps)
         betas = torch.linspace(1e-4, 2e-2, timesteps, device=device, dtype=dtype) * scale
         betas = betas.clamp(1e-4, 0.999)
@@ -128,13 +129,13 @@ def field_guided_sample(
     """
     timesteps = alphas_cumprod.shape[0]
     n = max(1, min(int(n_steps), timesteps))
-    idx = torch.linspace(timesteps - 1, 0, n, device=src.device).round().long()
+    idx = torch.linspace(timesteps - 1, 0, n, device=src.device).round().long().tolist()
     bsz = src.shape[0]
     ones = torch.ones(bsz, device=src.device)
     zeros = torch.zeros(bsz, device=src.device)
     x = torch.randn_like(src)
     for i in range(n):
-        t = int(idx[i])
+        t = idx[i]
         t_batch = torch.full((bsz,), t, device=src.device, dtype=torch.long)
         eps = model(
             x,
@@ -155,28 +156,28 @@ def field_guided_sample(
             )
             eps = eps_u + guidance_scale * (eps - eps_u)
         a_t = alphas_cumprod[t]
-        # Data-range guard. CFG EXTRAPOLATES (guidance_scale=3.0 in b35_field_cfg), so
-        # eps can leave the region the model was trained on, and x0_hat is fed straight
-        # back into the DDIM update below -- the error compounds across every step.
-        # Unclamped, the b35 run reached PSNR -20.8 dB with NEGATIVE SSIM. Images are
-        # [0,1]; the loose [-1,2] bound only kills divergence. The sibling samplers
-        # already do this (ulf_dps:100, generative_refiner:148, doob_bridge:142) -- its
-        # absence here was a divergent-sibling omission, not a deliberate difference.
+        # Data-range guard: CFG extrapolates, and x0_hat feeds the next DDIM update, so the
+        # error compounds (unclamped, b35_field_cfg reached PSNR -20.8 dB, negative SSIM).
+        # Images are [0,1]; the loose [-1,2] bound only kills divergence, as in the siblings.
         x0_hat = ((x - (1.0 - a_t).sqrt() * eps) / a_t.sqrt().clamp_min(1e-6)).clamp(-1.0, 2.0)
         if i < n - 1:
-            a_next = alphas_cumprod[int(idx[i + 1])]
+            a_next = alphas_cumprod[idx[i + 1]]
             x = a_next.sqrt() * x0_hat + (1.0 - a_next).sqrt() * eps
         else:
             x = x0_hat
-    # Final clamp to the [0,1] data range. The per-step x0_hat clamp above only bounds the
-    # DDIM divergence; the returned sample must land in [0,1] or the image metrics grade it
-    # off-scale (b35_field_cfg reached PSNR -3.22 dB / SSIM 0.004 with the intermediate
-    # clamp alone). The sibling samplers already clamp on return (doob_bridge:160).
+    # The per-step clamp only bounds divergence; the sample must land in [0,1] or the metrics
+    # grade it off-scale (b35_field_cfg: PSNR -3.22 dB with the intermediate clamp alone).
     return x.clamp(0.0, 1.0)
 
 
 class FieldGuidedDiffusionStrategy(ReconstructionTrainingStrategy):
     """Train a source-conditioned, continuous-field-guided diffusion model (B-3.5)."""
+
+    reads_raw_batch_target = True
+
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities, paradigm="field_guided_diffusion", workflows=None
+    )
 
     #: Loss ownership (mrixfields review 2026-09-03): the eps-matching term is computed inline; declared
     #: ``losses.image_losses`` are folded onto the x0 estimate the sampler also uses (against the target).
@@ -185,7 +186,7 @@ class FieldGuidedDiffusionStrategy(ReconstructionTrainingStrategy):
     empty_loss_stack_is_design: ClassVar[bool] = True
 
     def _setup_strategy_specific_components(self) -> None:
-        self._verify_strategy_config(expected_modes=("field_guided_diffusion", "reconstruction"))
+        self._verify_strategy_config()
         if getattr(self, "logging_service", None):
             self._log_config_features(self.logging_service)
         cfg = getattr(self.config.training, "field_guided_diffusion", None)
@@ -195,6 +196,11 @@ class FieldGuidedDiffusionStrategy(ReconstructionTrainingStrategy):
         self._fgd_guidance_scale = float(getattr(cfg, "guidance_scale", 3.0)) if cfg else 3.0
         self._fgd_sampling_steps = int(getattr(cfg, "sampling_steps", 50)) if cfg else 50
         self._acp_cache: dict[tuple, torch.Tensor] = {}
+
+    def sampler_sweep_facts(self) -> SweepFacts:
+        """Both sweep axes reach the DDIM field-CFG sampler; the validation forward pins its draws."""
+        trained = self._fgd_guidance_prob > 0.0
+        return SweepFacts("field_guided_ddim", True, True, trained, self._fgd_timesteps)
 
     def _alphas_cumprod(self, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
         key = (self._fgd_timesteps, self._fgd_schedule, str(device), str(dtype))
@@ -261,11 +267,10 @@ class FieldGuidedDiffusionStrategy(ReconstructionTrainingStrategy):
             )
         acp = self._alphas_cumprod(src.device, src.dtype)
         gen = self.env.generator
-        n_steps = getattr(self, "_fgd_sampling_steps", 50)
-        gscale = getattr(self, "_fgd_guidance_scale", 3.0)
-        # val_chunk_size: the reverse-sampling loop (up to 2 forward passes/step for
-        # CFG) over a full val batch can OOM (the same failure cold-diffusion hit). When
-        # set, sample in micro-batches so the knob is load-bearing, not an inert no-op.
+        n_steps = swept_steps(self) or getattr(self, "_fgd_sampling_steps", 50)
+        gscale = swept_guidance(self) or getattr(self, "_fgd_guidance_scale", 3.0)
+        # The reverse loop (2 forwards per step under CFG) over a full val batch can OOM;
+        # validation.loader.chunk_size samples it in micro-batches.
         val_cfg = getattr(self.config, "validation", None)
         chunk = int((val_cfg.loader.chunk_size if val_cfg else 0) or 0)
         b_t = b_t if torch.is_tensor(b_t) else torch.as_tensor(b_t, device=src.device)

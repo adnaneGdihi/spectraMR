@@ -128,14 +128,14 @@ def _make_mock_config_training_mode(mode: str) -> Any:
     ``strategy_class`` is explicitly set to None so Priority-1 is skipped
     and the factory falls through to Priority-3 (training_mode).
     """
-    training_mock = MagicMock()
-    # Priority-1 guard: strategy_class must be falsy
-    training_mock.strategy_class = None
-    # Priority-2 guard: diffusion_type and timesteps must be absent/falsy
-    training_mock.diffusion_type = None
-    training_mock.timesteps = None
-    # Priority-3: this is what we're testing
-    training_mock.training_mode = mode
+    # A namespace, not a MagicMock: every settings block a MagicMock invents reads as
+    # declared, and the factory refuses a block the resolved strategy does not read.
+    training_mock = types.SimpleNamespace(
+        strategy_class=None,  # Priority-1 guard: strategy_class must be falsy
+        diffusion_type=None,  # Priority-2 guard: diffusion_type and timesteps falsy
+        timesteps=None,
+        training_mode=mode,  # Priority-3: this is what we're testing
+    )
 
     config_mock = MagicMock()
     config_mock.training = training_mock
@@ -148,10 +148,12 @@ def _make_mock_config_strategy_class(strategy_class_path: str) -> Any:
 
     ``training_mode`` is absent so Priority-1 is hit directly.
     """
-    training_mock = MagicMock()
-    training_mock.strategy_class = strategy_class_path
-    # Ensure training_mode doesn't accidentally match
-    training_mock.training_mode = None
+    training_mock = types.SimpleNamespace(
+        strategy_class=strategy_class_path,
+        training_mode=None,  # Ensure training_mode doesn't accidentally match
+        diffusion_type=None,
+        timesteps=None,
+    )
 
     config_mock = MagicMock()
     config_mock.training = training_mock

@@ -246,7 +246,6 @@ class FourierShiftOperator(_Task2Mixin, IGenerator, nn.Module):
         in_channels: int = 2,
         out_channels: int = 2,
         correction: str = "marker",
-        **kwargs: Any,
     ) -> None:
         super().__init__()
         if correction not in ("marker", "none"):
@@ -268,18 +267,6 @@ class FourierShiftOperator(_Task2Mixin, IGenerator, nn.Module):
         return "fourier_shift_op"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for FourierShiftOperator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = _ensure_real_stacked(x)  # guard: complex64 → [B, 2, H, W] real
         marker_prior = kwargs.get("marker_prior")
         B, C, H, W = x.shape
@@ -342,7 +329,6 @@ class SphericalHarmonicFitter(_Task2Mixin, IGenerator, nn.Module):
         in_channels: int = 2,
         out_channels: int = 2,
         max_order: int = 3,
-        **kwargs: Any,
     ) -> None:
         super().__init__()
         self.max_order = max_order
@@ -371,18 +357,6 @@ class SphericalHarmonicFitter(_Task2Mixin, IGenerator, nn.Module):
         return torch.stack(terms, dim=0)  # [num_terms, H*W]
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for SphericalHarmonicFitter.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = _ensure_real_stacked(x)  # guard: complex64 → [B, 2, H, W] real
         marker_prior = kwargs.get("marker_prior")
         if marker_prior is not None:
@@ -454,7 +428,6 @@ class STNWarpBlock(_Task2Mixin, IGenerator, nn.Module):
         self,
         in_channels: int = 2,
         out_channels: int = 2,
-        **kwargs: Any,
     ) -> None:
         super().__init__()
         self.flow_net = nn.Sequential(
@@ -477,18 +450,6 @@ class STNWarpBlock(_Task2Mixin, IGenerator, nn.Module):
         return "stn_warp"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for STNWarpBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = _ensure_real_stacked(x)  # guard: complex64 → [B, 2, H, W] real
         marker_prior = kwargs.get("marker_prior")
         B, C, H, W = x.shape
@@ -542,18 +503,6 @@ class _ResBlock1D(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward method for _ResBlock1D.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return F.relu(self.block(x) + x, inplace=True)
 
 
@@ -577,7 +526,6 @@ class EddyPredictor1D(_Task2Mixin, IGenerator, nn.Module):
         out_channels: int = 2,
         hidden_dim: int = 64,
         num_blocks: int = 3,
-        **kwargs: Any,
     ) -> None:
         super().__init__()
         self.stem = nn.Conv1d(in_channels, hidden_dim, 3, padding=1)
@@ -620,18 +568,6 @@ class EddyPredictor1D(_Task2Mixin, IGenerator, nn.Module):
         return phase_err.mean(dim=-1)
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for EddyPredictor1D.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = _ensure_real_stacked(x)  # guard: complex64 → [B, 2, H, W] real
         marker_prior = kwargs.get("marker_prior")
         B, C, H, W = x.shape
@@ -687,7 +623,6 @@ class RichardsonLucyFilter(_Task2Mixin, IGenerator, nn.Module):
         in_channels: int = 2,
         out_channels: int = 2,
         num_iters: int = 20,
-        **kwargs: Any,
     ) -> None:
         super().__init__()
         self.num_iters = num_iters
@@ -707,18 +642,6 @@ class RichardsonLucyFilter(_Task2Mixin, IGenerator, nn.Module):
         return "richardson_lucy"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for RichardsonLucyFilter.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = _ensure_real_stacked(x)  # guard: complex64 → [B, 2, H, W] real
         marker_prior = kwargs.get("marker_prior")
         psf_fft = kwargs.get("psf_fft")
@@ -787,18 +710,6 @@ class _SIRENLayer(nn.Module):
                 nn.init.uniform_(self.linear.weight, -bound, bound)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward method for _SIRENLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return torch.sin(self.omega * self.linear(x))
 
 
@@ -822,7 +733,6 @@ class PINNHelmholtzBlock(_Task2Mixin, IGenerator, nn.Module):
         out_channels: int = 2,
         hidden_dim: int = 128,
         num_layers: int = 4,
-        **kwargs: Any,
     ) -> None:
         super().__init__()
         self.stem = nn.Conv2d(in_channels, hidden_dim, 3, padding=1)
@@ -839,18 +749,6 @@ class PINNHelmholtzBlock(_Task2Mixin, IGenerator, nn.Module):
         return "pinn_helmholtz"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for PINNHelmholtzBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = _ensure_real_stacked(x)  # guard: complex64 → [B, 2, H, W] real
         h = self.stem(x)
         h = self.backbone(h)
@@ -897,7 +795,6 @@ class PreWhiteningLayer(_Task2Mixin, IGenerator, nn.Module):
         self,
         in_channels: int = 2,
         out_channels: int = 2,
-        **kwargs: Any,
     ) -> None:
         super().__init__()
         # Init as exact identity matrix (no random perturbation)
@@ -914,18 +811,6 @@ class PreWhiteningLayer(_Task2Mixin, IGenerator, nn.Module):
         return "pre_whitening_layer"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for PreWhiteningLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = _ensure_real_stacked(x)  # guard: complex64 → [B, 2, H, W] real
         marker_prior = kwargs.get("marker_prior")
         B, C, H, W = x.shape
@@ -987,7 +872,6 @@ class RigidAffineKabsch(_Task2Mixin, IGenerator, nn.Module):
         self,
         in_channels: int = 2,
         out_channels: int = 2,
-        **kwargs: Any,
     ) -> None:
         super().__init__()
         self.localization = nn.Sequential(
@@ -1025,18 +909,6 @@ class RigidAffineKabsch(_Task2Mixin, IGenerator, nn.Module):
         return "rigid_affine_kabsch"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for RigidAffineKabsch.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = _ensure_real_stacked(x)  # guard: complex64 → [B, 2, H, W] real
         marker_prior = kwargs.get("marker_prior")
         B, C, H, W = x.shape
@@ -1119,7 +991,6 @@ class DIPUNet(_Task2Mixin, IGenerator, nn.Module):
         in_channels: int = 2,
         out_channels: int = 2,
         features: list[int] | None = None,
-        **kwargs: Any,
     ) -> None:
         super().__init__()
         if features is None:
@@ -1172,18 +1043,6 @@ class DIPUNet(_Task2Mixin, IGenerator, nn.Module):
         return "dip_unet"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for DIPUNet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = _ensure_real_stacked(x)  # guard: complex64 → [B, 2, H, W] real
         marker_prior = kwargs.get("marker_prior")
         _, _, H, W = x.shape
@@ -1232,7 +1091,6 @@ class SVDProjectionLayer(_Task2Mixin, IGenerator, nn.Module):
         in_channels: int = 2,
         out_channels: int = 2,
         rank: int = 3,
-        **kwargs: Any,
     ) -> None:
         super().__init__()
         self.rank = rank
@@ -1244,18 +1102,6 @@ class SVDProjectionLayer(_Task2Mixin, IGenerator, nn.Module):
         return "svd_projection"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for SVDProjectionLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = _ensure_real_stacked(x)  # guard: complex64 → [B, 2, H, W] real
         marker_prior = kwargs.get("marker_prior")
         B, C, H, W = x.shape

@@ -35,20 +35,6 @@ class _DinoFeatureAdapter(nn.Module):
         self.out_dim = out_dim
 
     def forward(self, tokens: torch.Tensor, h: int, w: int) -> torch.Tensor:
-        """forward method for _DinoFeatureAdapter.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            tokens (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            h (int): Expected input tensor.
-            w (int): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         # tokens: [B, N, D] → [B, C, H, W]
         B = tokens.shape[0]
         out = self.proj(tokens)  # [B, N, C]
@@ -70,18 +56,6 @@ class _RefinementBlock(nn.Module):
         self.act = nn.SiLU()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward method for _RefinementBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.act(x + self.block(x))
 
 
@@ -93,20 +67,21 @@ class DINOTrellisGenerator(IGenerator, nn.Module):
         self,
         in_channels: int = 1,
         out_channels: int = 1,
-        **kwargs: Any,
+        dino_encoder: dict[str, Any] | None = None,
+        num_stages: int = 3,
+        refinement_channels: int = 64,
     ) -> None:
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
 
         # DINO config
-        dino_config = kwargs.get("dino_encoder", {})
+        dino_config = {} if dino_encoder is None else dino_encoder
         dino_dim: int = dino_config.get("embed_dim", 768)
         patch_size: int = dino_config.get("patch_size", 14)
         freeze: bool = dino_config.get("freeze_backbone", True)
 
-        num_stages: int = kwargs.get("num_stages", 3)
-        ref_ch: int = kwargs.get("refinement_channels", 64)
+        ref_ch = refinement_channels
 
         # Lightweight surrogate for DINOv2 (no external dependency)
         # In production, replace with timm or torchvision DINOv2
@@ -149,18 +124,6 @@ class DINOTrellisGenerator(IGenerator, nn.Module):
         return "dino_trellis"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for DINOTrellisGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         B, C, H, W = x.shape
 
         # Patch embedding

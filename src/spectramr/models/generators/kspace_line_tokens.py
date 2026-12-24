@@ -12,11 +12,11 @@ from typing import Any
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 from spectramr.models.generators.diffusion_transformer_stem import (
     TimeConditioning,
+    adaln_projection,
     apply_contrast_conditioning,
     build_contrast_projection,
     modulate,
@@ -139,10 +139,8 @@ class LineHead(nn.Module):
         super().__init__()
         self.line_axis, self.channels = validate_line_axis(line_axis), int(channels)
         self.norm = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
-        self.modulation = nn.Linear(dim, 2 * dim)
+        self.modulation = adaln_projection(dim, 2)
         self.proj = nn.Linear(dim, channels * line_len)
-        nn.init.zeros_(self.modulation.weight)
-        nn.init.zeros_(self.modulation.bias)
         # Non-zero like DomainHead: a zero head is the measurement-independent
         # output the Tier-2 probe rejects.
         nn.init.trunc_normal_(self.proj.weight, std=0.02)
@@ -154,21 +152,6 @@ class LineHead(nn.Module):
         b, n, _ = out.shape
         out = out.reshape(b, n, self.channels, -1)  # [B, N, C, L]
         return out.permute(0, 2, 1, 3) if self.line_axis == -2 else out.permute(0, 2, 3, 1)
-
-
-class LinePositions(nn.Module):
-    """Learned per-line position table, resampled if a field has another line count."""
-
-    def __init__(self, dim: int, n: int):
-        super().__init__()
-        self.table = nn.Parameter(torch.zeros(1, n, dim))
-        nn.init.trunc_normal_(self.table, std=0.02)
-
-    def forward(self, n: int) -> torch.Tensor:
-        if n == self.table.shape[1]:
-            return self.table
-        t = F.interpolate(self.table.transpose(1, 2), size=n, mode="linear", align_corners=False)
-        return t.transpose(1, 2)
 
 
 class LineTrunk(nn.Module):

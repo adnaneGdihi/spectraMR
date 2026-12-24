@@ -102,9 +102,9 @@ def test_redirecting_the_write_root_does_not_change_name_resolution(monkeypatch)
 def test_results_root_matches_the_convention_the_health_checker_enforces():
     """If the enforced location ever moves, this constant must move with it."""
     assert RESULTS_ROOT.parts == CONVENTION_PARTS == ("experiments", "results")
-    checker = Path("src/spectramr/infrastructure/validation/config_health_checker.py")
-    if checker.is_file():
-        assert "experiments/results/" in checker.read_text(encoding="utf-8")
+    checker = Path("src/spectramr/infrastructure/validation/config_health/identity_paths.py")
+    assert checker.is_file()
+    assert "experiments/results/" in checker.read_text(encoding="utf-8")
 
 
 # ----------------------------------------------------- resolve_profile_paths

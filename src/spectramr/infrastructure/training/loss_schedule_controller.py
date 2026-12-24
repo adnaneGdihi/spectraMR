@@ -121,7 +121,7 @@ class LossScheduleController:
         start_iteration: int = 0,
         start_epoch: int = 0,
     ) -> None:
-        """Args:
+        """
         config: The validated ``loss_schedule`` block.
         loss_config: The full training settings (or anything exposing
             ``.losses`` / ``.objectives``), used to resolve a target term's

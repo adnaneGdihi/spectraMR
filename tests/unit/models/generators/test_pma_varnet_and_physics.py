@@ -262,3 +262,27 @@ class TestLplusSOperator:
         L, S = op(x)
         assert not torch.isnan(L).any()
         assert not torch.isnan(S).any()
+
+
+class TestOperatorImportIsHard:
+    """Operator_A_m4 is imported unconditionally; a failing import must propagate."""
+
+    def test_module_binds_operator_unconditionally(self) -> None:
+        from spectramr.infrastructure.physics.m4_operator import Operator_A_m4
+        from spectramr.models.generators import pma_varnet
+
+        assert pma_varnet.Operator_A_m4 is Operator_A_m4
+        assert not hasattr(pma_varnet, "M4_OPERATOR_AVAILABLE")
+        assert isinstance(PMAVarNet(in_channels=1, num_cascades=1).operator, Operator_A_m4)
+
+    def test_failing_operator_import_propagates(self) -> None:
+        import subprocess
+        import sys
+
+        code = (
+            "import sys; sys.modules['spectramr.infrastructure.physics.m4_operator'] = None;"
+            "import spectramr.models.generators.pma_varnet"
+        )
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        assert out.returncode != 0
+        assert "ModuleNotFoundError" in out.stderr

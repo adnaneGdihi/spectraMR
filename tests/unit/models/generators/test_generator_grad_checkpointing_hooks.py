@@ -16,6 +16,7 @@ from spectramr.models.generators import (
     hilbert_mamba_generators,
     temporal_coherence_4d,
 )
+from tests.utils.optional_backends import requires_cuda_for_mamba
 
 
 def _ct():
@@ -46,13 +47,13 @@ def _hld():
     from spectramr.models.generators.hdsf_mamba_generators import HDSFHLDMamba
 
     return HDSFHLDMamba(
-        in_channels=1, d_model=8, num_layers=1, d_state=4, time_embed_dim=8, block_size=4
+        in_channels=1, d_model=8, num_layers=1, d_state=4, time_embedding_dim=8, block_size=4
     )
 
 
 def _gat():
     return graph_unet_generator.GraphUNetGenerator(
-        backbone_type="gat_unet", hidden_dim=8, depth=2, heads=2, im_size=(8, 8)
+        backbone_type="gat_unet", hidden_dim=8, depth=2, num_heads=2, image_size=(8, 8)
     )
 
 
@@ -82,7 +83,16 @@ def _grads(model: torch.nn.Module, x: torch.Tensor) -> list[torch.Tensor]:
     return [p.grad.clone() for p in model.parameters() if p.grad is not None]
 
 
-@pytest.mark.parametrize("name", sorted(CASES))
+_MAMBA_CASES = {"hw_mamba", "mm_mamba", "hdsf_hld_mamba"}
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        pytest.param(n, marks=requires_cuda_for_mamba) if n in _MAMBA_CASES else n
+        for n in sorted(CASES)
+    ],
+)
 def test_hook_checkpoints_and_keeps_the_gradients(name, monkeypatch) -> None:
     monkeypatch.setenv("SPECTRAMR_ALLOW_MAMBA_FALLBACK", "1")
     factory, shape, module, attr = CASES[name]

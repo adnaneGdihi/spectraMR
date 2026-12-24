@@ -58,7 +58,6 @@ def ambient_consistency_residual(
 
 @register_loss(
     name="ambient_consistency",
-    aliases=["AmbientConsistency", "ambient_dps_consistency"],
     domain="kspace",
 )
 class AmbientConsistencyLoss(nn.Module):

@@ -1,0 +1,157 @@
+{
+ "certification": {
+  "allocation": {
+   "argmax_level": 1,
+   "max_level_share": 0.5627721935170079,
+   "ok": false,
+   "per_level": [
+    {
+     "bins_removed": 512,
+     "energy_fraction": 0.49308001226407766,
+     "share": 0.5627721935170079,
+     "t": 1
+    },
+    {
+     "bins_removed": 171,
+     "energy_fraction": 0.16930072771277963,
+     "share": 0.1932297792024857,
+     "t": 2
+    },
+    {
+     "bins_removed": 85,
+     "energy_fraction": 0.0840638596425708,
+     "share": 0.095945488581716,
+     "t": 3
+    },
+    {
+     "bins_removed": 51,
+     "energy_fraction": 0.05488669055431101,
+     "share": 0.06264440348394382,
+     "t": 4
+    },
+    {
+     "bins_removed": 34,
+     "energy_fraction": 0.032129240548799405,
+     "share": 0.036670403849182194,
+     "t": 5
+    },
+    {
+     "bins_removed": 25,
+     "energy_fraction": 0.024076920719604995,
+     "share": 0.02747996501478619,
+     "t": 6
+    },
+    {
+     "bins_removed": 18,
+     "energy_fraction": 0.018625262253084543,
+     "share": 0.021257766350878192,
+     "t": 7
+    }
+   ],
+   "threshold": 0.5
+  },
+  "inert_steps": [],
+  "leak_free": true,
+  "leaks": []
+ },
+ "defects": [],
+ "defects_acquired": [],
+ "defects_support": [],
+ "energy": [
+  {
+   "bins_removed": 512,
+   "energy_fraction": 0.49308001226407766,
+   "share": 0.5627721935170079,
+   "t": 1
+  },
+  {
+   "bins_removed": 171,
+   "energy_fraction": 0.16930072771277963,
+   "share": 0.1932297792024857,
+   "t": 2
+  },
+  {
+   "bins_removed": 85,
+   "energy_fraction": 0.0840638596425708,
+   "share": 0.095945488581716,
+   "t": 3
+  },
+  {
+   "bins_removed": 51,
+   "energy_fraction": 0.05488669055431101,
+   "share": 0.06264440348394382,
+   "t": 4
+  },
+  {
+   "bins_removed": 34,
+   "energy_fraction": 0.032129240548799405,
+   "share": 0.036670403849182194,
+   "t": 5
+  },
+  {
+   "bins_removed": 25,
+   "energy_fraction": 0.024076920719604995,
+   "share": 0.02747996501478619,
+   "t": 6
+  },
+  {
+   "bins_removed": 18,
+   "energy_fraction": 0.018625262253084543,
+   "share": 0.021257766350878192,
+   "t": 7
+  }
+ ],
+ "floor": 1,
+ "inert": [],
+ "ladder": [
+  [
+   0.0,
+   1.0,
+   1.0,
+   1024.0
+  ],
+  [
+   1.0,
+   2.0,
+   2.0,
+   512.0
+  ],
+  [
+   2.0,
+   3.0,
+   3.002932551319648,
+   341.0
+  ],
+  [
+   3.0,
+   4.0,
+   4.0,
+   256.0
+  ],
+  [
+   4.0,
+   5.0,
+   4.995121951219512,
+   205.0
+  ],
+  [
+   5.0,
+   6.0,
+   5.988304093567251,
+   171.0
+  ],
+  [
+   6.0,
+   7.0,
+   7.013698630136986,
+   146.0
+  ],
+  [
+   7.0,
+   8.0,
+   8.0,
+   128.0
+  ]
+ ],
+ "leaks": []
+}

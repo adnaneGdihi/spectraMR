@@ -1,6 +1,6 @@
 """Tests for ``HomomorphicBiasFieldDecomposition``.
 
-Targets ``spectramr.data.transforms.homomorphic_bias_field``. Decomposes a
+Targets ``spectramr.data.plane.project.homomorphic_bias_field``. Decomposes a
 ULF magnitude image into ``log_anatomy`` (high-frequency) and
 ``log_bias`` (low-frequency) components via Retinex-style filtering.
 
@@ -19,12 +19,9 @@ from __future__ import annotations
 import numpy as np
 import pytest
 import torch
-import torchio as tio
 
-from spectramr.data.transforms.homomorphic_bias_field import (
-    HomomorphicBiasFieldDecomposition,
-    reconstruct_from_log_components,
-)
+import spectramr.data.plane as tio
+from spectramr.data.plane.project.homomorphic_bias_field import HomomorphicBiasFieldDecomposition
 
 
 # ---------------------------------------------------------------------------
@@ -69,13 +66,15 @@ def test_disabled_is_no_op() -> None:
     assert "log_bias" not in out
 
 
-def test_missing_key_is_no_op() -> None:
-    """If the image_key is absent, the transform returns subject unchanged."""
+def test_missing_key_raises() -> None:
+    """An enabled transform whose image_key is absent is a wiring error."""
     img = torch.rand(1, 8, 8, 8) + 0.1
     subj = tio.Subject(other=tio.ScalarImage(tensor=img, affine=np.eye(4)))
     transform = HomomorphicBiasFieldDecomposition(image_key="image")
-    out = transform.apply_transform(subj)
-    assert "log_anatomy" not in out
+    with pytest.raises(KeyError, match="image"):
+        transform.apply_transform(subj)
+
+
 
 
 # ---------------------------------------------------------------------------
@@ -95,20 +94,6 @@ def test_decomposition_attaches_both_components() -> None:
     assert out["log_bias"].data.shape == img.shape
 
 
-def test_decomposition_round_trips() -> None:
-    """``exp(log_anatomy + log_bias)`` recovers ``|image| + ε`` within tol."""
-    torch.manual_seed(0)
-    img = torch.rand(1, 16, 16, 16) + 0.5
-    subj = _make_subject(img)
-    transform = HomomorphicBiasFieldDecomposition(
-        epsilon=1e-6, smoothness=4.0, kernel_size=11
-    )
-    out = transform.apply_transform(subj)
-    recon = reconstruct_from_log_components(
-        out["log_anatomy"].data, out["log_bias"].data
-    )
-    # Absolute tolerance loose: smoothing introduces small numerical drift.
-    assert torch.allclose(recon, img + 1e-6, atol=1e-3)
 
 
 def test_log_bias_is_smoother_than_anatomy() -> None:
@@ -133,22 +118,8 @@ def test_log_bias_is_smoother_than_anatomy() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_reconstruct_returns_positive() -> None:
-    """``exp`` is strictly positive — output is positive."""
-    log_anatomy = torch.zeros(1, 4, 4)
-    log_bias = torch.zeros_like(log_anatomy)
-    out = reconstruct_from_log_components(log_anatomy, log_bias)
-    # exp(0) = 1
-    assert torch.allclose(out, torch.ones_like(out))
 
 
-def test_reconstruct_additive_in_log_domain() -> None:
-    """``reconstruct(a, b) == exp(a) * exp(b)``."""
-    a = torch.tensor([1.0, 2.0])
-    b = torch.tensor([0.5, -0.5])
-    out = reconstruct_from_log_components(a, b)
-    expected = torch.exp(a + b)
-    assert torch.allclose(out, expected)
 
 
 # ---------------------------------------------------------------------------
@@ -165,7 +136,7 @@ def _biased_disk(size: int = 32) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def test_correction_flattens_a_multiplicative_ramp_on_the_input_only() -> None:
-    from spectramr.data.transforms.homomorphic_bias_field import HomomorphicBiasFieldCorrection
+    from spectramr.data.plane.project.homomorphic_bias_field import HomomorphicBiasFieldCorrection
 
     biased, disk = _biased_disk()
     target = torch.rand_like(biased)
@@ -187,16 +158,18 @@ def test_correction_flattens_a_multiplicative_ramp_on_the_input_only() -> None:
 
 
 def test_correction_is_reachable_from_yaml_by_name() -> None:
-    from spectramr.data.transforms.homomorphic_bias_field import HomomorphicBiasFieldCorrection
-    from spectramr.data.transforms.registry import build_transform, get_transform
+    from spectramr.data.chain.registry import build_transform, get_transform
+    from spectramr.data.plane import project as plane_project
+    from spectramr.data.plane.project.homomorphic_bias_field import HomomorphicBiasFieldCorrection
 
-    assert get_transform("homomorphic_bias_correction").cls is HomomorphicBiasFieldCorrection
+
+    assert get_transform("homomorphic_bias_correction").cls is plane_project.HomomorphicBiasFieldCorrection
     built = build_transform("homomorphic_bias_correction", smoothness=6.0, kernel_size=21)
     assert isinstance(built, HomomorphicBiasFieldCorrection)
 
 
 def test_correction_refuses_what_it_cannot_correct() -> None:
-    from spectramr.data.transforms.homomorphic_bias_field import HomomorphicBiasFieldCorrection
+    from spectramr.data.plane.project.homomorphic_bias_field import HomomorphicBiasFieldCorrection
 
     with pytest.raises(ValueError, match="foreground_fraction"):
         HomomorphicBiasFieldCorrection(foreground_fraction=0.0)

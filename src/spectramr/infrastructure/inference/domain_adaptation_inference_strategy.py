@@ -12,7 +12,7 @@ from torch import nn
 
 from spectramr.config.schemas.enums import TrainingModeTypes
 
-from .base_inference_strategy import BaseInferenceStrategy
+from .base_inference_strategy import BaseInferenceStrategy, remap_signed_per_sample
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +37,8 @@ class DomainAdaptationInferenceStrategy(BaseInferenceStrategy):
         model: nn.Module,
         device: torch.device,
         config: dict[str, Any] | None = None,
+        *,
+        output_domain: str | None = None,
     ):
         """Initialize domain adaptation inference strategy.
 
@@ -45,7 +47,7 @@ class DomainAdaptationInferenceStrategy(BaseInferenceStrategy):
             device: Device to run inference on
             config: Configuration dictionary
         """
-        super().__init__(model, device, config)
+        super().__init__(model, device, config, output_domain=output_domain)
 
         # Extract domain adaptation config
         self.da_config = self.config.get("domain_adaptation", {})
@@ -162,8 +164,7 @@ class DomainAdaptationInferenceStrategy(BaseInferenceStrategy):
 
         # Unnormalize [-1, 1] -> [0, 1] if typically used in CycleGAN
         if self.da_config.get("unnormalize", True):
-            if output.min() < 0:
-                output = (output + 1.0) / 2.0
+            output = remap_signed_per_sample(output)
 
         output = torch.clamp(output, 0.0, 1.0)
 

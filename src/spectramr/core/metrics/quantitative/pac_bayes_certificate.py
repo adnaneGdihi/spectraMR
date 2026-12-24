@@ -154,7 +154,7 @@ def pac_bayes_bernstein_bound(
     return empirical_risk + sqrt_term + higher_order
 
 
-@register_metric("pac_bayes_certificate", aliases=["pac_bayes", "pb_bound"])
+@register_metric("pac_bayes_certificate")
 class PACBayesCertificate:
     r"""Per-batch PAC-Bayes-Bernstein risk-bound metric.
 
@@ -216,6 +216,4 @@ class PACBayesCertificate:
     def name(self) -> str:
         return "pac_bayes_certificate"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False

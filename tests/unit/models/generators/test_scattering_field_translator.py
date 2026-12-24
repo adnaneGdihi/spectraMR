@@ -9,7 +9,7 @@ from spectramr.models.generators.scattering_field_translator import ScatteringFi
 
 
 def _net(**kw) -> ScatteringFieldTranslator:
-    return ScatteringFieldTranslator(width=24, n_blocks=2, **kw)
+    return ScatteringFieldTranslator(width=24, num_blocks=2, **kw)
 
 
 def test_forward_shape() -> None:

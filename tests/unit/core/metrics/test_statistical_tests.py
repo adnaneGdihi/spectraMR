@@ -129,3 +129,12 @@ class TestDkwRequiredN:
             StatisticalTests.dkw_required_n(0.0, 0.05)
         with pytest.raises(ValueError, match="eps"):
             StatisticalTests.dkw_required_n(0.1, 0.0)
+
+
+def test_bootstrap_percentiles_are_numpys() -> None:
+    import numpy as np
+    import spectramr_io
+
+    stats = np.random.default_rng(0).standard_normal(1000)
+    got = spectramr_io.percentile_numpy(stats, (2.5, 97.5))
+    assert got == [float(np.percentile(stats, q)) for q in (2.5, 97.5)]

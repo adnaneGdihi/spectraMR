@@ -33,7 +33,7 @@ def _resolve_norm(norm: str) -> int:
     raise ValueError(f"norm must be 'l1' or 'l2', got {norm!r}")
 
 
-@register_loss(name="cycle_consistency", aliases=["cycle", "CycleConsistencyLoss"], domain="image")
+@register_loss(name="cycle_consistency", domain="image")
 class CycleConsistencyLoss(nn.Module):
     r"""Reconstructed-after-roundtrip identity penalty.
 
@@ -62,7 +62,7 @@ class CycleConsistencyLoss(nn.Module):
         return F.mse_loss(prediction, target)
 
 
-@register_loss(name="identity_preservation", aliases=["identity", "IdentityLoss"], domain="image")
+@register_loss(name="identity_preservation", domain="image")
 class IdentityPreservationLoss(nn.Module):
     r"""Identity loss: when the input is already in the target domain,
     the translator should leave it unchanged.

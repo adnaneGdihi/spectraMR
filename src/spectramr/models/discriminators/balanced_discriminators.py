@@ -37,13 +37,12 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from spectramr.models.registry import register_model
-
 # Imported hard. Under `except ImportError: IDiscriminator = nn.Module` the class
 # below silently changed base depending on whether a first-party import resolved --
 # present meant "not an nn.Module", absent meant "is one" -- so the same source
 # defined two different types and nothing reported which one you got (NN3, NN18).
 from spectramr.models.interfaces import IDiscriminator
+from spectramr.models.registry import register_model
 
 # Import PatchGAN as backbone
 try:
@@ -72,17 +71,8 @@ class RealESRGANDiscriminator(IDiscriminator, nn.Module):
         num_feat: int = 64,
         skip_connection: bool = True,
         use_sigmoid: bool = True,
-        spectral_norm: bool = False,
+        use_spectral_norm: bool = False,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            num_feat (int): Description.
-            skip_connection (bool): Description.
-            use_sigmoid (bool): Description.
-            spectral_norm (bool): Description.
-        """
         super().__init__()
         if PatchGANDiscriminator is None:
             raise ImportError("PatchGANDiscriminator not available in this environment")
@@ -90,20 +80,12 @@ class RealESRGANDiscriminator(IDiscriminator, nn.Module):
         self.backbone = PatchGANDiscriminator(
             in_channels=in_channels,
             ndf=num_feat,
-            n_layers=3,
-            spectral_norm=spectral_norm,
+            num_layers=3,
+            use_spectral_norm=use_spectral_norm,
         )
         self.use_sigmoid = use_sigmoid
 
     def forward(self, x: torch.Tensor, return_features: bool = False) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            return_features (bool): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         if return_features:
             y, features = self.backbone(x, return_features=True)
         else:
@@ -249,7 +231,7 @@ def create_balanced_discriminator(
         discriminator = discriminator_class(
             in_channels=in_channels,
             num_feat=width,
-            spectral_norm=spectral_norm,
+            use_spectral_norm=spectral_norm,
         )
     else:
         raise ValueError(

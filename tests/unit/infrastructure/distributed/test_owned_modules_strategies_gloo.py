@@ -104,11 +104,16 @@ def _build(which: str):
             config=config, device="cpu", generator=model, opt_g=optimizer
         )
         return Cls(env), "mu_head", {}
+    from spectramr.config.schemas.loss import LossConfigSchema
     from spectramr.infrastructure.training.strategies.sfc_conformal_kspace_strategies import (
         AdaptiveSFCHSSCStrategy as Cls,
     )
 
     config.training = SimpleNamespace(seed=0, adaptive_sfc_hssc=None)
+    # The strategy's inline l1 weight is read from the declared list, as on a real arm.
+    config.losses = LossConfigSchema.model_validate(
+        {"policy": {"output_domain": "image"}, "image_losses": [{"name": "l1", "weight": 1.0}]}
+    )
     env = create_mock_training_env(config=config, device="cpu", generator=model, opt_g=optimizer)
     return (
         Cls(env),

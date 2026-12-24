@@ -39,7 +39,7 @@ TASK1_MODELS = [
         {"num_power_iters": 2, "chans": 8},
     ),
     ("vcc_varnet", VCCVarNetGenerator, {"num_cascades": 2, "chans": 8}),
-    ("ls_ista", LSISTAGenerator, {"num_iters": 2, "rank": 2}),
+    ("ls_ista", LSISTAGenerator, {"num_cascades": 2, "rank": 2}),
     ("hard_dc_forcing", HardDCForcingGenerator, {"num_cascades": 2, "chans": 16}),
     ("pdhg_recon", PDHGReconGenerator, {"num_iters": 2}),
     (

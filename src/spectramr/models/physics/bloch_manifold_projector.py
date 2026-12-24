@@ -97,7 +97,7 @@ class BlochManifoldProjector(nn.Module):
         param_bounds: Mapping with keys ``T1``, ``T2``, ``M0`` each a
             ``(lo, hi)`` tuple in milliseconds (T1/T2) / arbitrary (M0).
             Iterates are clamped to these box bounds.
-        n_inner_iterations: Number of Gauss-Newton inner iterations.
+        num_inner_iterations: Number of Gauss-Newton inner iterations.
             Kept small (default 10) — the cost is
             ``O(n_inner * K * n_voxels)``.
         gn_damping: Levenberg-Marquardt damping :math:`\lambda` added to
@@ -127,7 +127,7 @@ class BlochManifoldProjector(nn.Module):
         self,
         pulse_sequence: str = "spgr",
         param_bounds: dict[str, tuple[float, float]] | None = None,
-        n_inner_iterations: int = 10,
+        num_inner_iterations: int = 10,
         gn_damping: float = 1e-4,
         flip_angles_deg: tuple[float, ...] = _DEFAULT_FLIP_ANGLES_DEG,
         tr_ms: float = _DEFAULT_TR_MS,
@@ -145,9 +145,9 @@ class BlochManifoldProjector(nn.Module):
                 "fallback, CLAUDE.md #9)."
             )
         self.pulse_sequence = seq
-        self.n_inner = int(n_inner_iterations)
+        self.n_inner = int(num_inner_iterations)
         if self.n_inner < 1:
-            raise ValueError("n_inner_iterations must be >= 1.")
+            raise ValueError("num_inner_iterations must be >= 1.")
         self.damping = float(gn_damping)
         self.barrier_weight = float(barrier_weight)
         self.tr_ms = float(tr_ms)

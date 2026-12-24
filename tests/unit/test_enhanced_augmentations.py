@@ -1,15 +1,21 @@
 import pytest
 import torch
-import torchio as tio
 
 from spectramr.config.schemas.augmentation import AugmentationConfigSchema
-from spectramr.data.transforms.augmentation_factory import TorchIOAugmentationFactory
+import spectramr.data.plane as tio
+from spectramr.data.chain.augmentation_factory import TorchIOAugmentationFactory
+
+pytestmark = pytest.mark.usefixtures("plane_draws")
+
 
 
 @pytest.fixture
 def sample_subject():
-    """Create a dummy TorchIO subject."""
-    return tio.Subject(mri=tio.ScalarImage(tensor=torch.rand(1, 64, 64, 32)))
+    """A paired subject: degradations apply to ``input`` and leave ``target`` alone."""
+    image = torch.rand(1, 64, 64, 32)
+    return tio.Subject(
+        input=tio.ScalarImage(tensor=image.clone()), target=tio.ScalarImage(tensor=image)
+    )
 
 
 def test_ghosting_integration(sample_subject):
@@ -25,8 +31,9 @@ def test_ghosting_integration(sample_subject):
     assert pipeline is not None
 
     transformed = pipeline(sample_subject)
-    assert transformed.mri.data.shape == sample_subject.mri.data.shape
-    assert not torch.allclose(transformed.mri.data, sample_subject.mri.data)
+    assert transformed.input.data.shape == sample_subject.input.data.shape
+    assert torch.equal(transformed.target.data, sample_subject.target.data)
+    assert not torch.allclose(transformed.input.data, sample_subject.input.data)
 
 
 def test_spike_integration(sample_subject):
@@ -41,10 +48,14 @@ def test_spike_integration(sample_subject):
     pipeline = TorchIOAugmentationFactory.build(config)
     assert pipeline is not None
 
-    transformed = pipeline(sample_subject)
-    assert transformed.mri.data.shape == sample_subject.mri.data.shape
-    # Spikes add noise/stripes
-    assert not torch.allclose(transformed.mri.data, sample_subject.mri.data)
+    # The declared count is exact, so every draw places three spikes and moves the input.
+    torch.manual_seed(0)
+    for _ in range(8):
+        transformed = pipeline(sample_subject)
+        assert transformed.input.data.shape == sample_subject.input.data.shape
+        assert torch.equal(transformed.target.data, sample_subject.target.data)
+        assert len(transformed.history[-1].spikes_positions["input"]) == 3
+        assert not torch.allclose(transformed.input.data, sample_subject.input.data)
 
 
 def test_anisotropy_integration(sample_subject):
@@ -59,9 +70,10 @@ def test_anisotropy_integration(sample_subject):
     assert pipeline is not None
 
     transformed = pipeline(sample_subject)
-    assert transformed.mri.data.shape == sample_subject.mri.data.shape
+    assert transformed.input.data.shape == sample_subject.input.data.shape
+    assert torch.equal(transformed.target.data, sample_subject.target.data)
     # Anisotropy blurs/pixelates in some dimensions
-    assert not torch.allclose(transformed.mri.data, sample_subject.mri.data)
+    assert not torch.allclose(transformed.input.data, sample_subject.input.data)
 
 
 def test_multiple_augmentations(sample_subject):

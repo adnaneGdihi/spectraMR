@@ -50,7 +50,7 @@ class BrenierICNN(nn.Module):
         in_channels: int = 1,
         out_channels: int = 1,
         hidden_channels: int = 32,
-        n_layers: int = 3,
+        num_layers: int = 3,
         map_scale_init: float = 0.1,
         enforce_convexity: bool = True,
         intensity_adaptation: str = "none",
@@ -73,7 +73,7 @@ class BrenierICNN(nn.Module):
         self.icnn = InputConvexNeuralNetwork(
             in_channels=1,
             hidden_channels=hidden_channels,
-            n_layers=n_layers,
+            n_layers=num_layers,
             field_dim=field_dim,  # source field (+ contrast one-hot) conditions the potential
             map_scale_init=map_scale_init,
             enforce_convexity=enforce_convexity,

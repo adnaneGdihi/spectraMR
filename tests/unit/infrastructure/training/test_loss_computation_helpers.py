@@ -92,9 +92,9 @@ def test_compute_deep_supervision_empty_outputs():
 
 @pytest.mark.unit
 def test_reconstruction_helper_default_state():
-    """Default reconstruction helper has no FFT transformer or DC layer."""
+    """Default reconstruction helper has no DC layer; the FFT is ``fft_ops``'s."""
     helper = ReconstructionLossHelper()
-    assert helper.fft_transformer is None
+    assert not hasattr(helper, "fft_transformer")
     assert helper.dc_layer is None
 
 

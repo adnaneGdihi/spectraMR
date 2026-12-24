@@ -115,6 +115,13 @@ def test_lipschitz_bound_dominates_the_power_iteration() -> None:
     assert estimate <= op.lipschitz_bound() * (1 + 1e-9)
 
 
+def test_a_non_positive_tensor_bound_is_refused_not_clamped() -> None:
+    op = _operator()
+    solver = FISTAMBIRSolver(op, step_size=None, lipschitz=torch.zeros((), dtype=torch.float64))
+    with pytest.raises(RuntimeError, match="positive bound"):
+        solver(adjoint_measurement=torch.zeros(1, 1, 32, 32, dtype=torch.complex128))
+
+
 def test_wavelet_objective_decreases() -> None:
     """FISTA is not monotone, but the objective falls across the run and settles."""
     torch.manual_seed(3)

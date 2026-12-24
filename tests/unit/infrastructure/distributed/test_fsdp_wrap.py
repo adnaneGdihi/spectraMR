@@ -122,7 +122,7 @@ class TestShardUnitSelection:
     def _units(model, **cfg):
         from types import SimpleNamespace
 
-        from spectramr.infrastructure.distributed.fsdp_wrap import _select_units
+        from spectramr.infrastructure.distributed.fsdp_wrap_plan import _select_units
 
         base = {"auto_wrap_policy": "size_based", "min_num_params": 1, "transformer_layer_cls": []}
         base.update(cfg)
@@ -144,6 +144,20 @@ class TestShardUnitSelection:
 
     def test_size_based_parent_takes_what_its_children_did_not(self) -> None:
         assert self._units(self._net(), min_num_params=500) == ["0"]
+
+    def test_size_based_never_picks_a_container_without_a_forward(self) -> None:
+        """PLANTED: fully_shard refuses a ModuleList, so picking one stopped the run at build."""
+
+        class Encoder(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.levels = nn.ModuleList([nn.Linear(4, 64), nn.Linear(64, 4)])
+
+            def forward(self, x):
+                return self.levels[1](self.levels[0](x))
+
+        net = nn.Sequential(Encoder(), nn.Linear(4, 4))
+        assert self._units(net, min_num_params=500) == ["0"]
 
     def test_transformer_block_selects_by_class_name(self) -> None:
         units = self._units(

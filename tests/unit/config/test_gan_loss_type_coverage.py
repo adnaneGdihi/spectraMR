@@ -91,7 +91,9 @@ class TestGANLossTypeExecution:
         self, gan_loss_type: str, expected_registry_name: str
     ):
         """_build_composite_gan() must produce losses['adversarial'] as nn.Module."""
-        settings = _make_gan_settings(gan_loss_type)
+        # wgan-gp is refused without the penalty that defines it.
+        extra = {"enable_gradient_penalty": True} if gan_loss_type == "wgan-gp" else None
+        settings = _make_gan_settings(gan_loss_type, extra)
         losses = _invoke_build_composite_gan(settings)
 
         assert "adversarial" in losses, (

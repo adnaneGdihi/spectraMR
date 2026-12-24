@@ -10,13 +10,15 @@ from spectramr.infrastructure.physics.degradations.families import (
     exact,
     native_2d,
 )
+from spectramr.infrastructure.physics.degradations.slice2d.native_kernels import (
+    degrade_radial_undersampling,
+)
 from spectramr.infrastructure.physics.degradations.slice2d.sampling_cartesian import (
     degrade_cartesian_undersampling,
     degrade_partial_fourier,
     degrade_variable_density_cartesian,
 )
 from spectramr.infrastructure.physics.degradations.slice2d.sampling_vd_radial import (
-    degrade_radial_undersampling,
     degrade_variable_density_2d,
 )
 from spectramr.infrastructure.physics.degradations.spec import ActivationGate, Realisation

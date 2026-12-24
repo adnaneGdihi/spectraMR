@@ -1,0 +1,1597 @@
+{
+ "bypass_unparsable": 0,
+ "compact": true,
+ "corpus": {
+  "arm_status": {
+   "experiments/inprogress/coil_processing/exp_coil_chain_off.yaml": "partial",
+   "experiments/inprogress/coil_processing/exp_coil_svd_espirit_sense.yaml": "partial",
+   "experiments/inprogress/cold_diffusion/experiment_12_physics_cold_diffusion.yaml": "partial",
+   "experiments/inprogress/cold_diffusion/experiment_12_physics_cold_diffusion_v2.yaml": "partial",
+   "experiments/inprogress/conformal/exp_conformal_calibration_kspace.yaml": "partial",
+   "experiments/inprogress/conformal/exp_pac_bayes_certificate.yaml": "partial",
+   "experiments/inprogress/conformal/exp_pathology_recall_certificate.yaml": "partial",
+   "experiments/inprogress/conformal/exp_validation_badge.yaml": "partial",
+   "experiments/inprogress/diffusion/exp_pnp_red_spectral_normed.yaml": "partial",
+   "experiments/inprogress/diffusion/experiment_11_fourier_bridge.yaml": "partial",
+   "experiments/inprogress/diffusion/experiment_11_timestep_accelerated_cold_diffusion.yaml": "partial",
+   "experiments/inprogress/diffusion/experiment_11_timestep_accelerated_fourier.yaml": "partial",
+   "experiments/inprogress/diffusion/experiment_11a_swin_diff_rec_fourier.yaml": "partial",
+   "experiments/inprogress/diffusion/experiment_11b_diff_varnet_fourier.yaml": "partial",
+   "experiments/inprogress/diffusion/experiment_11e_nafnet_fourier.yaml": "partial",
+   "experiments/inprogress/diffusion/experiment_23_cold_diffusion_dynamic_masks.yaml": "partial",
+   "experiments/inprogress/diffusion/experiment_40_zero_shot_cold_diffusion.yaml": "partial",
+   "experiments/inprogress/dummy/dummy_graph_cold_diffusion.yaml": "partial",
+   "experiments/inprogress/dummy/dummy_kspace_cold_diffusion.yaml": "partial",
+   "experiments/inprogress/dummy/dummy_latent_diffusion.yaml": "partial",
+   "experiments/inprogress/dummy/dummy_validation_run.yaml": "partial",
+   "experiments/inprogress/exp_11_variant/exp11v_11a_swin_diff_rec.yaml": "partial",
+   "experiments/inprogress/exp_11_variant/exp11v_11b_diff_varnet.yaml": "partial",
+   "experiments/inprogress/exp_11_variant/exp11v_11e_nafnet.yaml": "partial",
+   "experiments/inprogress/exp_11_variant/experiment_11a_swin_diff_rec_standardized.yaml": "partial",
+   "experiments/inprogress/exp_11_variant/experiment_11b_spade_cold_diffusion.yaml": "partial",
+   "experiments/inprogress/exp_11_variant/experiment_11f_mamba_cold_diffusion.yaml": "partial",
+   "experiments/inprogress/kspace_filling/ablations/experiment_11_boundary_log_kspace.yaml": "proven",
+   "experiments/inprogress/kspace_filling/ablations/experiment_11_ema_ablation_emawarmup_off.yaml": "proven",
+   "experiments/inprogress/kspace_filling/ablations/experiment_11_ema_ablation_emawarmup_on.yaml": "proven",
+   "experiments/inprogress/kspace_filling/ablations/experiment_11_init_kaiming_normal.yaml": "proven",
+   "experiments/inprogress/kspace_filling/ablations/experiment_11_kan_adam_eps.yaml": "proven",
+   "experiments/inprogress/kspace_filling/ablations/experiment_11_kan_gamma_lr.yaml": "proven",
+   "experiments/inprogress/kspace_filling/ablations/experiment_11_linear_kspace.yaml": "proven",
+   "experiments/inprogress/kspace_filling/ablations/experiment_11_spectral_prior_weight.yaml": "proven",
+   "experiments/inprogress/kspace_filling/ablations/reverse/experiment_11_reverse_additive.yaml": "proven",
+   "experiments/inprogress/kspace_filling/ablations/reverse/experiment_11_reverse_additive_normalized.yaml": "proven",
+   "experiments/inprogress/kspace_filling/ablations/reverse/experiment_11_reverse_additive_normalized_acs_scale.yaml": "proven",
+   "experiments/inprogress/kspace_filling/ablations/reverse/experiment_11_reverse_additive_normalized_decay.yaml": "proven",
+   "experiments/inprogress/kspace_filling/ablations/reverse/experiment_11_reverse_additive_normalized_even_ladder.yaml": "proven",
+   "experiments/inprogress/kspace_filling/ablations/reverse/experiment_11_reverse_additive_normalized_horizon_band.yaml": "proven",
+   "experiments/inprogress/kspace_filling/ablations/reverse/experiment_11_reverse_decay_envelope.yaml": "proven",
+   "experiments/inprogress/kspace_filling/ablations/reverse/experiment_11_reverse_fitted_trust.yaml": "proven",
+   "experiments/inprogress/kspace_filling/ablations/reverse/experiment_11_reverse_joint_tv.yaml": "proven",
+   "experiments/inprogress/kspace_filling/ablations/reverse/experiment_11_reverse_measurement_input.yaml": "proven",
+   "experiments/inprogress/kspace_filling/ablations/reverse/experiment_11_reverse_noise_adaptive.yaml": "proven",
+   "experiments/inprogress/kspace_filling/ablations/reverse/experiment_11_reverse_refine.yaml": "proven",
+   "experiments/inprogress/kspace_filling/ablations/reverse/experiment_11_reverse_replace_freeze_dc.yaml": "proven",
+   "experiments/inprogress/kspace_filling/ablations/reverse/experiment_11_reverse_single_call.yaml": "proven",
+   "experiments/inprogress/kspace_filling/ablations/reverse/experiment_11_reverse_spirit.yaml": "proven",
+   "experiments/inprogress/kspace_filling/ablations/reverse/experiment_11_reverse_support_ordered.yaml": "proven",
+   "experiments/inprogress/kspace_filling/ablations/reverse/experiment_11_reverse_terminal_t0.yaml": "proven",
+   "experiments/inprogress/kspace_filling/ablations_kan_dual_domain/experiment_11_kan_ablation_cnn_adc.yaml": "proven",
+   "experiments/inprogress/kspace_filling/ablations_kan_dual_domain/experiment_11_kan_ablation_global_kspace.yaml": "proven",
+   "experiments/inprogress/kspace_filling/ablations_kan_dual_domain/experiment_11_kan_ablation_image_only.yaml": "proven",
+   "experiments/inprogress/kspace_filling/ablations_kan_dual_domain/experiment_11_kan_ablation_kspace_only.yaml": "proven",
+   "experiments/inprogress/kspace_filling/ablations_kan_dual_domain/experiment_11_kan_ablation_legacy_dual_domain.yaml": "proven",
+   "experiments/inprogress/kspace_filling/ablations_kan_dual_domain/experiment_11_kan_ablation_legacy_dual_domain_no_geometry_planes.yaml": "proven",
+   "experiments/inprogress/kspace_filling/ablations_kan_dual_domain/experiment_11_kan_ablation_legacy_dual_domain_support_plane_only.yaml": "proven",
+   "experiments/inprogress/kspace_filling/ablations_kan_dual_domain/experiment_11_kan_ablation_mlp_gates.yaml": "proven",
+   "experiments/inprogress/kspace_filling/ablations_kan_dual_domain/experiment_11_kan_ablation_no_cross.yaml": "proven",
+   "experiments/inprogress/kspace_filling/ablations_kan_dual_domain/experiment_11_kan_ablation_no_csg.yaml": "proven",
+   "experiments/inprogress/kspace_filling/ablations_kan_dual_domain/experiment_11_kan_ablation_no_sense.yaml": "proven",
+   "experiments/inprogress/kspace_filling/attention_enhancements/experiment_11_attn_kan_baseline.yaml": "proven",
+   "experiments/inprogress/kspace_filling/attention_enhancements/experiment_11_attn_kan_combined.yaml": "proven",
+   "experiments/inprogress/kspace_filling/attention_enhancements/experiment_11_attn_kan_smap.yaml": "proven",
+   "experiments/inprogress/kspace_filling/attention_enhancements/experiment_11_attn_kan_sparse.yaml": "proven",
+   "experiments/inprogress/kspace_filling/attention_enhancements/experiment_11_attn_kan_wavelet.yaml": "proven",
+   "experiments/inprogress/kspace_filling/attention_enhancements/experiment_11_attn_mlp_baseline.yaml": "proven",
+   "experiments/inprogress/kspace_filling/attention_enhancements/experiment_11_attn_mlp_combined.yaml": "proven",
+   "experiments/inprogress/kspace_filling/attention_enhancements/experiment_11_attn_mlp_smap.yaml": "proven",
+   "experiments/inprogress/kspace_filling/attention_enhancements/experiment_11_attn_mlp_sparse.yaml": "proven",
+   "experiments/inprogress/kspace_filling/attention_enhancements/experiment_11_attn_mlp_wavelet.yaml": "proven",
+   "experiments/inprogress/kspace_filling/attention_shootout/experiment_11_attention_channel.yaml": "proven",
+   "experiments/inprogress/kspace_filling/attention_shootout/experiment_11_attention_hermitian.yaml": "proven",
+   "experiments/inprogress/kspace_filling/attention_shootout/experiment_11_attention_kan_dual_domain.yaml": "proven",
+   "experiments/inprogress/kspace_filling/attention_shootout/experiment_11_attention_kan_dual_domain_smap.yaml": "proven",
+   "experiments/inprogress/kspace_filling/attention_shootout/experiment_11_attention_kan_dual_domain_sparse.yaml": "proven",
+   "experiments/inprogress/kspace_filling/attention_shootout/experiment_11_attention_kernelized.yaml": "proven",
+   "experiments/inprogress/kspace_filling/attention_shootout/experiment_11_attention_none.yaml": "proven",
+   "experiments/inprogress/kspace_filling/attention_shootout/experiment_11_attention_null_space.yaml": "proven",
+   "experiments/inprogress/kspace_filling/attention_shootout/experiment_11_attention_self.yaml": "proven",
+   "experiments/inprogress/kspace_filling/attention_shootout/experiment_11_attention_sparse.yaml": "proven",
+   "experiments/inprogress/kspace_filling/attention_shootout/experiment_11_attention_wavelet_freq.yaml": "proven",
+   "experiments/inprogress/kspace_filling/baselines_regular/baseline_cs_l1_wavelet_single_pass.yaml": "proven",
+   "experiments/inprogress/kspace_filling/baselines_regular/baseline_e2e_varnet.yaml": "proven",
+   "experiments/inprogress/kspace_filling/baselines_regular/baseline_e2e_varnet_sme.yaml": "proven",
+   "experiments/inprogress/kspace_filling/baselines_regular/baseline_modl.yaml": "proven",
+   "experiments/inprogress/kspace_filling/baselines_regular/baseline_score_mri.yaml": "proven",
+   "experiments/inprogress/kspace_filling/baselines_regular/baseline_sense_ls_single_pass.yaml": "proven",
+   "experiments/inprogress/kspace_filling/baselines_regular/baseline_unet_single_pass.yaml": "proven",
+   "experiments/inprogress/kspace_filling/baselines_regular/baseline_varnet_single_pass.yaml": "partial",
+   "experiments/inprogress/kspace_filling/coil_agnostic/experiment_11_c0_coil_agnostic.yaml": "proven",
+   "experiments/inprogress/kspace_filling/coil_agnostic/experiment_11_c0_coil_agnostic_seed43.yaml": "proven",
+   "experiments/inprogress/kspace_filling/coil_agnostic/experiment_11_c0_coil_agnostic_seed44.yaml": "proven",
+   "experiments/inprogress/kspace_filling/dc_shootout/experiment_11_dc_adaptive.yaml": "proven",
+   "experiments/inprogress/kspace_filling/dc_shootout/experiment_11_dc_hard.yaml": "proven",
+   "experiments/inprogress/kspace_filling/dc_shootout/experiment_11_dc_kan_adaptive.yaml": "proven",
+   "experiments/inprogress/kspace_filling/dc_shootout/experiment_11_dc_noise_adaptive.yaml": "proven",
+   "experiments/inprogress/kspace_filling/dc_shootout/experiment_11_dc_noise_adjusted.yaml": "proven",
+   "experiments/inprogress/kspace_filling/dc_shootout/experiment_11_dc_soft.yaml": "proven",
+   "experiments/inprogress/kspace_filling/dc_shootout/experiment_11_dc_target_aware_fsdc.yaml": "proven",
+   "experiments/inprogress/kspace_filling/dc_shootout/experiment_11_dc_wiener_fixed_beta.yaml": "proven",
+   "experiments/inprogress/kspace_filling/experiment_11_acquired_masked.yaml": "proven",
+   "experiments/inprogress/kspace_filling/experiment_11_adam_eps.yaml": "proven",
+   "experiments/inprogress/kspace_filling/experiment_11_band_gain.yaml": "proven",
+   "experiments/inprogress/kspace_filling/experiment_11_band_tokens.yaml": "proven",
+   "experiments/inprogress/kspace_filling/experiment_11_image_terms_half.yaml": "proven",
+   "experiments/inprogress/kspace_filling/experiment_11_kan_dual_domain.yaml": "proven",
+   "experiments/inprogress/kspace_filling/experiment_11_kfn_none.yaml": "proven",
+   "experiments/inprogress/kspace_filling/experiment_11_kspace_cold_diffusion.yaml": "proven",
+   "experiments/inprogress/kspace_filling/experiment_11_kspace_cold_diffusion_gaussian.yaml": "proven",
+   "experiments/inprogress/kspace_filling/experiment_11_kspace_cold_diffusion_imgdomain_ablation.yaml": "proven",
+   "experiments/inprogress/kspace_filling/experiment_11_kspace_cold_diffusion_perceptual.yaml": "proven",
+   "experiments/inprogress/kspace_filling/experiment_11_kspace_cold_diffusion_radial.yaml": "proven",
+   "experiments/inprogress/kspace_filling/experiment_11_kspace_cold_diffusion_random.yaml": "proven",
+   "experiments/inprogress/kspace_filling/experiment_11_kspace_cold_diffusion_rep_pair.yaml": "proven",
+   "experiments/inprogress/kspace_filling/experiment_11_kspace_cold_diffusion_sampled.yaml": "proven",
+   "experiments/inprogress/kspace_filling/experiment_11_kspace_cold_diffusion_spiral.yaml": "proven",
+   "experiments/inprogress/kspace_filling/experiment_11_kspace_cold_diffusion_variable_density.yaml": "proven",
+   "experiments/inprogress/kspace_filling/experiment_11_kspace_cold_diffusion_varnet.yaml": "partial",
+   "experiments/inprogress/kspace_filling/experiment_11_ladder_29.yaml": "proven",
+   "experiments/inprogress/kspace_filling/experiment_11_midring_c0_t29.yaml": "proven",
+   "experiments/inprogress/kspace_filling/experiment_11_phase_dose.yaml": "proven",
+   "experiments/inprogress/kspace_filling/experiment_11_sense_bridge_critic.yaml": "proven",
+   "experiments/inprogress/kspace_filling/experiment_11_slice_records.yaml": "proven",
+   "experiments/inprogress/kspace_filling/experiment_11a_swin_diff_rec.yaml": "partial",
+   "experiments/inprogress/kspace_filling/experiment_11b_diff_varnet.yaml": "partial",
+   "experiments/inprogress/kspace_filling/experiment_11e_nafnet.yaml": "proven",
+   "experiments/inprogress/kspace_filling/experiment_130_ti_ccd.yaml": "proven",
+   "experiments/inprogress/kspace_filling/experiment_cross_contrast_kspace_diffusion.yaml": "proven",
+   "experiments/inprogress/kspace_filling/experiment_cross_contrast_kspace_diffusion_noprior_baseline.yaml": "proven",
+   "experiments/inprogress/kspace_filling/experiment_cross_contrast_kspace_diffusion_noprior_flair.yaml": "proven",
+   "experiments/inprogress/kspace_filling/experiment_cross_contrast_kspace_diffusion_refenc.yaml": "proven",
+   "experiments/inprogress/kspace_filling/experiment_cross_contrast_kspace_diffusion_t2_to_flair.yaml": "proven",
+   "experiments/inprogress/kspace_filling/loss_simple/experiment_11_loss_l1_dual.yaml": "proven",
+   "experiments/inprogress/kspace_filling/loss_simple/experiment_11_loss_l1_kspace.yaml": "proven",
+   "experiments/inprogress/kspace_filling/loss_simple/experiment_11_loss_v3.yaml": "proven",
+   "experiments/inprogress/kspace_filling/midring_fidelity/experiment_11_midring_c0.yaml": "proven",
+   "experiments/inprogress/kspace_filling/midring_fidelity/experiment_11_midring_n1_hot.yaml": "proven",
+   "experiments/inprogress/kspace_filling/midring_fidelity/experiment_11_midring_r1_ratio_lo.yaml": "proven",
+   "experiments/inprogress/kspace_filling/midring_fidelity/experiment_11_midring_r2_ratio_hi.yaml": "proven",
+   "experiments/inprogress/kspace_filling/midring_fidelity/experiment_11_midring_w1_ringband.yaml": "proven",
+   "experiments/inprogress/kspace_filling/midring_fidelity/experiment_11_midring_x1_combined.yaml": "proven",
+   "experiments/inprogress/kspace_filling/nc_graph/experiment_43_nc_control_gridded.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_dit_image.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_dit_image_lr3e4.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_dit_image_lr3e4_seed43.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_dit_image_lr3e4_seed44.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_dit_image_seed43.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_dit_image_seed44.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_line_masked.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_line_masked_lr3e4.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_line_masked_lr3e4_seed43.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_line_masked_lr3e4_seed44.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_line_masked_seed43.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_line_masked_seed44.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_lr3e4.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_lr3e4_seed43.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_lr3e4_seed44.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_noise.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_noise_seed43.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_noise_seed44.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_seed43.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_seed44.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_w11_noise.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_w11_noise_lr3e4.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_w11_noise_lr3e4_seed43.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_w11_noise_lr3e4_seed44.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_w11_noise_seed43.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_w11_noise_seed44.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_w16.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_w16_lr3e4.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_w16_lr3e4_seed43.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_w16_lr3e4_seed44.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_w16_noise.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_w16_noise_lr3e4.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_w16_noise_lr3e4_seed43.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_w16_noise_lr3e4_seed44.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_w16_noise_seed43.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_w16_noise_seed44.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_w16_seed43.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_w16_seed44.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_w5.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_w5_lr3e4.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_w5_lr3e4_seed43.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_w5_lr3e4_seed44.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_w5_seed43.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_w5_seed44.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_w7.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_w7_lr3e4.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_w7_lr3e4_seed43.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_w7_lr3e4_seed44.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_w7_seed43.yaml": "proven",
+   "experiments/inprogress/kspace_filling/phase5_transformers/experiment_11_c5_w7_seed44.yaml": "proven",
+   "experiments/inprogress/kspace_filling/plateau_screen/experiment_11_screen_dit_all.yaml": "proven",
+   "experiments/inprogress/kspace_filling/plateau_screen/experiment_11_screen_dit_eps.yaml": "proven",
+   "experiments/inprogress/kspace_filling/plateau_screen/experiment_11_screen_dit_loss.yaml": "proven",
+   "experiments/inprogress/kspace_filling/plateau_screen/experiment_11_screen_dit_rep_pair.yaml": "proven",
+   "experiments/inprogress/kspace_filling/plateau_screen/experiment_11_screen_dit_residual.yaml": "proven",
+   "experiments/inprogress/kspace_filling/plateau_screen/experiment_11_screen_swin_eps.yaml": "partial",
+   "experiments/inprogress/kspace_filling/plateau_screen/experiment_11_screen_swin_loss.yaml": "partial",
+   "experiments/inprogress/kspace_filling/plateau_screen/experiment_11_screen_swin_rep_pair.yaml": "partial",
+   "experiments/inprogress/kspace_filling/plateau_screen/experiment_11_screen_unet_all.yaml": "proven",
+   "experiments/inprogress/kspace_filling/plateau_screen/experiment_11_screen_unet_rep_pair.yaml": "proven",
+   "experiments/inprogress/kspace_filling/plateau_screen/experiment_11_screen_unet_residual.yaml": "proven",
+   "experiments/inprogress/kspace_filling/plateau_screen/experiment_11_screen_unet_same_excitation.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_attn_bridge_only.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_attn_bridge_only_seed43.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_attn_bridge_only_seed44.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_attn_channel.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_attn_channel_seed43.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_attn_channel_seed44.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_attn_dual_domain.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_attn_dual_domain_seed43.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_attn_dual_domain_seed44.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_attn_hermitian_null_space.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_attn_hermitian_null_space_seed43.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_attn_hermitian_null_space_seed44.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_attn_null_space_dual_domain.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_attn_null_space_dual_domain_seed43.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_attn_null_space_dual_domain_seed44.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_attn_sparse.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_attn_sparse_seed43.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_attn_sparse_seed44.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_attn_wavelet_freq.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_attn_wavelet_freq_seed43.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_attn_wavelet_freq_seed44.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_dc_hard.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_dc_hard_seed43.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_dc_hard_seed44.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_dc_wiener_fixed_beta.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_dc_wiener_fixed_beta_seed43.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_dc_wiener_fixed_beta_seed44.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_mask_random.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_mask_random_seed43.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_mask_random_seed44.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_opt_eps6_lr5e5.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_opt_eps6_lr5e5_seed43.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_opt_eps6_lr5e5_seed44.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_opt_eps8_lr2e5.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_opt_eps8_lr2e5_seed43.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_opt_eps8_lr2e5_seed44.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_output_residual_input.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_output_residual_input_seed43.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_output_residual_input_seed44.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_seed43.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_seed44.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_seed45.yaml": "proven",
+   "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_seed46.yaml": "proven",
+   "experiments/inprogress/kspace_filling/seeds/experiment_11_attention_none_seed43.yaml": "proven",
+   "experiments/inprogress/kspace_filling/seeds/experiment_11_attention_none_seed44.yaml": "proven",
+   "experiments/inprogress/kspace_filling/sharpness/experiment_11_sharp_baseline.yaml": "proven",
+   "experiments/inprogress/kspace_filling/sota_backbones/experiment_11_sota_diffit.yaml": "proven",
+   "experiments/inprogress/kspace_filling/sota_backbones/experiment_11_sota_dit.yaml": "proven",
+   "experiments/inprogress/kspace_filling/sota_backbones/experiment_11_sota_dit_image.yaml": "proven",
+   "experiments/inprogress/kspace_filling/sota_backbones/experiment_11_sota_hat.yaml": "proven",
+   "experiments/inprogress/kspace_filling/sota_backbones/experiment_11_sota_hat_w8.yaml": "proven",
+   "experiments/inprogress/kspace_filling/sota_backbones/experiment_11_sota_kspace_ar.yaml": "proven",
+   "experiments/inprogress/kspace_filling/sota_backbones/experiment_11_sota_kspace_ar_residual.yaml": "proven",
+   "experiments/inprogress/kspace_filling/sota_backbones/experiment_11_sota_kspace_former.yaml": "proven",
+   "experiments/inprogress/kspace_filling/sota_backbones/experiment_11_sota_kspace_masked.yaml": "proven",
+   "experiments/inprogress/kspace_filling/sota_backbones/experiment_11_sota_kspace_masked_residual.yaml": "proven",
+   "experiments/inprogress/kspace_filling/sota_backbones/experiment_11_sota_uvit.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/ablations/fastmri_brain_experiment_11_boundary_log_kspace.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/ablations/fastmri_brain_experiment_11_ema_ablation_emawarmup_off.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/ablations/fastmri_brain_experiment_11_ema_ablation_emawarmup_on.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/ablations/fastmri_brain_experiment_11_init_kaiming_normal.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/ablations/fastmri_brain_experiment_11_kan_adam_eps.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/ablations/fastmri_brain_experiment_11_kan_gamma_lr.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/ablations/fastmri_brain_experiment_11_linear_kspace.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/ablations/fastmri_brain_experiment_11_spectral_prior_weight.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/ablations/reverse/fastmri_brain_experiment_11_reverse_additive.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/ablations/reverse/fastmri_brain_experiment_11_reverse_additive_normalized.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/ablations/reverse/fastmri_brain_experiment_11_reverse_additive_normalized_acs_scale.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/ablations/reverse/fastmri_brain_experiment_11_reverse_additive_normalized_decay.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/ablations/reverse/fastmri_brain_experiment_11_reverse_additive_normalized_even_ladder.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/ablations/reverse/fastmri_brain_experiment_11_reverse_additive_normalized_horizon_band.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/ablations/reverse/fastmri_brain_experiment_11_reverse_decay_envelope.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/ablations/reverse/fastmri_brain_experiment_11_reverse_fitted_trust.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/ablations/reverse/fastmri_brain_experiment_11_reverse_joint_tv.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/ablations/reverse/fastmri_brain_experiment_11_reverse_noise_adaptive.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/ablations/reverse/fastmri_brain_experiment_11_reverse_refine.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/ablations/reverse/fastmri_brain_experiment_11_reverse_replace_freeze_dc.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/ablations/reverse/fastmri_brain_experiment_11_reverse_single_call.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/ablations/reverse/fastmri_brain_experiment_11_reverse_spirit.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/ablations/reverse/fastmri_brain_experiment_11_reverse_support_ordered.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/ablations/reverse/fastmri_brain_experiment_11_reverse_terminal_t0.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/ablations_kan_dual_domain/fastmri_brain_experiment_11_kan_ablation_cnn_adc.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/ablations_kan_dual_domain/fastmri_brain_experiment_11_kan_ablation_global_kspace.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/ablations_kan_dual_domain/fastmri_brain_experiment_11_kan_ablation_image_only.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/ablations_kan_dual_domain/fastmri_brain_experiment_11_kan_ablation_kspace_only.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/ablations_kan_dual_domain/fastmri_brain_experiment_11_kan_ablation_legacy_dual_domain.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/ablations_kan_dual_domain/fastmri_brain_experiment_11_kan_ablation_mlp_gates.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/ablations_kan_dual_domain/fastmri_brain_experiment_11_kan_ablation_no_cross.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/ablations_kan_dual_domain/fastmri_brain_experiment_11_kan_ablation_no_csg.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/ablations_kan_dual_domain/fastmri_brain_experiment_11_kan_ablation_no_sense.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/attention_enhancements/fastmri_brain_experiment_11_attn_kan_baseline.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/attention_enhancements/fastmri_brain_experiment_11_attn_kan_combined.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/attention_enhancements/fastmri_brain_experiment_11_attn_kan_smap.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/attention_enhancements/fastmri_brain_experiment_11_attn_kan_sparse.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/attention_enhancements/fastmri_brain_experiment_11_attn_kan_wavelet.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/attention_enhancements/fastmri_brain_experiment_11_attn_mlp_baseline.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/attention_enhancements/fastmri_brain_experiment_11_attn_mlp_combined.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/attention_enhancements/fastmri_brain_experiment_11_attn_mlp_smap.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/attention_enhancements/fastmri_brain_experiment_11_attn_mlp_sparse.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/attention_enhancements/fastmri_brain_experiment_11_attn_mlp_wavelet.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/attention_shootout/fastmri_brain_experiment_11_attention_channel.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/attention_shootout/fastmri_brain_experiment_11_attention_hermitian.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/attention_shootout/fastmri_brain_experiment_11_attention_kan_dual_domain.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/attention_shootout/fastmri_brain_experiment_11_attention_kan_dual_domain_smap.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/attention_shootout/fastmri_brain_experiment_11_attention_kan_dual_domain_sparse.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/attention_shootout/fastmri_brain_experiment_11_attention_kernelized.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/attention_shootout/fastmri_brain_experiment_11_attention_none.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/attention_shootout/fastmri_brain_experiment_11_attention_null_space.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/attention_shootout/fastmri_brain_experiment_11_attention_self.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/attention_shootout/fastmri_brain_experiment_11_attention_sparse.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/attention_shootout/fastmri_brain_experiment_11_attention_wavelet_freq.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/baselines_regular/fastmri_brain_baseline_unet_single_pass.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/baselines_regular/fastmri_brain_baseline_varnet_single_pass.yaml": "partial",
+   "experiments/inprogress/kspace_filling_fastmri_brain/coil_agnostic/fastmri_brain_experiment_11_c0_coil_agnostic.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/coil_agnostic/fastmri_brain_experiment_11_c0_coil_agnostic_seed43.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/coil_agnostic/fastmri_brain_experiment_11_c0_coil_agnostic_seed44.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/fastmri_brain_experiment_11_band_gain.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/fastmri_brain_experiment_11_band_tokens.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/fastmri_brain_experiment_11_kan_dual_domain.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/fastmri_brain_experiment_11_kfn_none.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/fastmri_brain_experiment_11_kspace_cold_diffusion.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/fastmri_brain_experiment_11_kspace_cold_diffusion_gaussian.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/fastmri_brain_experiment_11_kspace_cold_diffusion_imgdomain_ablation.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/fastmri_brain_experiment_11_kspace_cold_diffusion_perceptual.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/fastmri_brain_experiment_11_kspace_cold_diffusion_radial.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/fastmri_brain_experiment_11_kspace_cold_diffusion_random.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/fastmri_brain_experiment_11_kspace_cold_diffusion_sampled.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/fastmri_brain_experiment_11_kspace_cold_diffusion_spiral.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/fastmri_brain_experiment_11_kspace_cold_diffusion_variable_density.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/fastmri_brain_experiment_11_kspace_cold_diffusion_varnet.yaml": "partial",
+   "experiments/inprogress/kspace_filling_fastmri_brain/fastmri_brain_experiment_11_sense_bridge_critic.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/fastmri_brain_experiment_11a_swin_diff_rec.yaml": "partial",
+   "experiments/inprogress/kspace_filling_fastmri_brain/fastmri_brain_experiment_11b_diff_varnet.yaml": "partial",
+   "experiments/inprogress/kspace_filling_fastmri_brain/fastmri_brain_experiment_11e_nafnet.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/loss_simple/fastmri_brain_experiment_11_loss_l1_dual.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/loss_simple/fastmri_brain_experiment_11_loss_l1_kspace.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/loss_simple/fastmri_brain_experiment_11_loss_v3.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/nc_graph/fastmri_brain_experiment_43_nc_control_gridded.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/sharpness/fastmri_brain_experiment_11_sharp_baseline.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/sota_backbones/fastmri_brain_experiment_11_sota_diffit.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/sota_backbones/fastmri_brain_experiment_11_sota_dit.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/sota_backbones/fastmri_brain_experiment_11_sota_dit_image.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/sota_backbones/fastmri_brain_experiment_11_sota_hat.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/sota_backbones/fastmri_brain_experiment_11_sota_hat_w8.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/sota_backbones/fastmri_brain_experiment_11_sota_kspace_former.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_brain/sota_backbones/fastmri_brain_experiment_11_sota_uvit.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/ablations/fastmri_knee_experiment_11_boundary_log_kspace.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/ablations/fastmri_knee_experiment_11_ema_ablation_emawarmup_off.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/ablations/fastmri_knee_experiment_11_ema_ablation_emawarmup_on.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/ablations/fastmri_knee_experiment_11_init_kaiming_normal.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/ablations/fastmri_knee_experiment_11_kan_adam_eps.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/ablations/fastmri_knee_experiment_11_kan_gamma_lr.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/ablations/fastmri_knee_experiment_11_linear_kspace.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/ablations/fastmri_knee_experiment_11_spectral_prior_weight.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/ablations/reverse/fastmri_knee_experiment_11_reverse_additive.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/ablations/reverse/fastmri_knee_experiment_11_reverse_additive_normalized.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/ablations/reverse/fastmri_knee_experiment_11_reverse_additive_normalized_acs_scale.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/ablations/reverse/fastmri_knee_experiment_11_reverse_additive_normalized_decay.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/ablations/reverse/fastmri_knee_experiment_11_reverse_additive_normalized_even_ladder.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/ablations/reverse/fastmri_knee_experiment_11_reverse_additive_normalized_horizon_band.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/ablations/reverse/fastmri_knee_experiment_11_reverse_decay_envelope.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/ablations/reverse/fastmri_knee_experiment_11_reverse_fitted_trust.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/ablations/reverse/fastmri_knee_experiment_11_reverse_joint_tv.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/ablations/reverse/fastmri_knee_experiment_11_reverse_noise_adaptive.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/ablations/reverse/fastmri_knee_experiment_11_reverse_refine.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/ablations/reverse/fastmri_knee_experiment_11_reverse_replace_freeze_dc.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/ablations/reverse/fastmri_knee_experiment_11_reverse_single_call.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/ablations/reverse/fastmri_knee_experiment_11_reverse_spirit.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/ablations/reverse/fastmri_knee_experiment_11_reverse_support_ordered.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/ablations/reverse/fastmri_knee_experiment_11_reverse_terminal_t0.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/ablations_kan_dual_domain/fastmri_knee_experiment_11_kan_ablation_cnn_adc.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/ablations_kan_dual_domain/fastmri_knee_experiment_11_kan_ablation_global_kspace.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/ablations_kan_dual_domain/fastmri_knee_experiment_11_kan_ablation_image_only.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/ablations_kan_dual_domain/fastmri_knee_experiment_11_kan_ablation_kspace_only.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/ablations_kan_dual_domain/fastmri_knee_experiment_11_kan_ablation_legacy_dual_domain.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/ablations_kan_dual_domain/fastmri_knee_experiment_11_kan_ablation_mlp_gates.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/ablations_kan_dual_domain/fastmri_knee_experiment_11_kan_ablation_no_cross.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/ablations_kan_dual_domain/fastmri_knee_experiment_11_kan_ablation_no_csg.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/ablations_kan_dual_domain/fastmri_knee_experiment_11_kan_ablation_no_sense.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/attention_enhancements/fastmri_knee_experiment_11_attn_kan_baseline.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/attention_enhancements/fastmri_knee_experiment_11_attn_kan_combined.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/attention_enhancements/fastmri_knee_experiment_11_attn_kan_smap.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/attention_enhancements/fastmri_knee_experiment_11_attn_kan_sparse.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/attention_enhancements/fastmri_knee_experiment_11_attn_kan_wavelet.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/attention_enhancements/fastmri_knee_experiment_11_attn_mlp_baseline.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/attention_enhancements/fastmri_knee_experiment_11_attn_mlp_combined.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/attention_enhancements/fastmri_knee_experiment_11_attn_mlp_smap.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/attention_enhancements/fastmri_knee_experiment_11_attn_mlp_sparse.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/attention_enhancements/fastmri_knee_experiment_11_attn_mlp_wavelet.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/attention_shootout/fastmri_knee_experiment_11_attention_channel.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/attention_shootout/fastmri_knee_experiment_11_attention_hermitian.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/attention_shootout/fastmri_knee_experiment_11_attention_kan_dual_domain.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/attention_shootout/fastmri_knee_experiment_11_attention_kan_dual_domain_smap.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/attention_shootout/fastmri_knee_experiment_11_attention_kan_dual_domain_sparse.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/attention_shootout/fastmri_knee_experiment_11_attention_kernelized.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/attention_shootout/fastmri_knee_experiment_11_attention_none.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/attention_shootout/fastmri_knee_experiment_11_attention_null_space.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/attention_shootout/fastmri_knee_experiment_11_attention_self.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/attention_shootout/fastmri_knee_experiment_11_attention_sparse.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/attention_shootout/fastmri_knee_experiment_11_attention_wavelet_freq.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/baselines_regular/fastmri_knee_baseline_unet_single_pass.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/baselines_regular/fastmri_knee_baseline_varnet_single_pass.yaml": "partial",
+   "experiments/inprogress/kspace_filling_fastmri_knee/fastmri_knee_experiment_11_band_gain.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/fastmri_knee_experiment_11_band_tokens.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/fastmri_knee_experiment_11_kan_dual_domain.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/fastmri_knee_experiment_11_kfn_none.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/fastmri_knee_experiment_11_kspace_cold_diffusion.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/fastmri_knee_experiment_11_kspace_cold_diffusion_gaussian.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/fastmri_knee_experiment_11_kspace_cold_diffusion_imgdomain_ablation.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/fastmri_knee_experiment_11_kspace_cold_diffusion_perceptual.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/fastmri_knee_experiment_11_kspace_cold_diffusion_radial.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/fastmri_knee_experiment_11_kspace_cold_diffusion_random.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/fastmri_knee_experiment_11_kspace_cold_diffusion_sampled.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/fastmri_knee_experiment_11_kspace_cold_diffusion_spiral.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/fastmri_knee_experiment_11_kspace_cold_diffusion_variable_density.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/fastmri_knee_experiment_11_kspace_cold_diffusion_varnet.yaml": "partial",
+   "experiments/inprogress/kspace_filling_fastmri_knee/fastmri_knee_experiment_11_sense_bridge_critic.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/fastmri_knee_experiment_11a_swin_diff_rec.yaml": "partial",
+   "experiments/inprogress/kspace_filling_fastmri_knee/fastmri_knee_experiment_11b_diff_varnet.yaml": "partial",
+   "experiments/inprogress/kspace_filling_fastmri_knee/fastmri_knee_experiment_11e_nafnet.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/loss_simple/fastmri_knee_experiment_11_loss_l1_dual.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/loss_simple/fastmri_knee_experiment_11_loss_l1_kspace.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/loss_simple/fastmri_knee_experiment_11_loss_v3.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/nc_graph/fastmri_knee_experiment_43_nc_control_gridded.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/sharpness/fastmri_knee_experiment_11_sharp_baseline.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/sota_backbones/fastmri_knee_experiment_11_sota_diffit.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/sota_backbones/fastmri_knee_experiment_11_sota_dit.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/sota_backbones/fastmri_knee_experiment_11_sota_dit_image.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/sota_backbones/fastmri_knee_experiment_11_sota_hat.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/sota_backbones/fastmri_knee_experiment_11_sota_hat_w8.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/sota_backbones/fastmri_knee_experiment_11_sota_kspace_former.yaml": "proven",
+   "experiments/inprogress/kspace_filling_fastmri_knee/sota_backbones/fastmri_knee_experiment_11_sota_uvit.yaml": "proven",
+   "experiments/inprogress/multi_contrast/exp_kspace_cross_attention.yaml": "partial",
+   "experiments/inprogress/pillars/exp_pillar_02_control_kspace_mask.yaml": "partial",
+   "experiments/inprogress/pillars/exp_pillar_02_control_no_focal.yaml": "partial",
+   "experiments/inprogress/pillars/exp_pillar_02_rician_cold_diffusion.yaml": "partial",
+   "experiments/inprogress/ulf_physics/exp_caur_64mT_baseline.yaml": "partial",
+   "experiments/inprogress/ulf_physics/exp_ulf_03_physics_guided_diffusion.yaml": "partial",
+   "experiments/inprogress/ulf_physics/exp_ulf_03_physics_guided_diffusion_unconstrained.yaml": "partial",
+   "experiments/inprogress/ulf_physics/exp_ulf_06_langevin_ensemble.yaml": "partial",
+   "experiments/inprogress/ulf_physics/exp_ulf_06_langevin_ensemble_k1_control.yaml": "partial",
+   "experiments/inprogress/ulf_physics/exp_ulf_06_langevin_ensemble_sigma0_reference.yaml": "partial",
+   "experiments/inprogress/unpaired_ulf/exp_up_01_paired_kspace_cold_diffusion.yaml": "partial",
+   "experiments/inprogress/unpaired_ulf/exp_up_01_paired_kspace_cold_diffusion_seed43.yaml": "partial",
+   "experiments/inprogress/unpaired_ulf/exp_up_01_paired_kspace_cold_diffusion_seed44.yaml": "partial"
+  },
+  "arms": {
+   "partial": 56,
+   "proven": 399
+  },
+  "intents_failed": {
+   "coil_maps_read_only_the_guaranteed_core": 0,
+   "declared_attention_is_built": 0,
+   "declared_dc_method_is_built_in_its_noise_basis": 0,
+   "declared_losses_reach": 0,
+   "declared_mask_family_is_built": 0,
+   "declared_metrics_measured": 0,
+   "declared_model_kwargs_reach_the_constructor": 0,
+   "metric_transform_is_the_declared_one": 0,
+   "network_units_inverted_once_before_dc": 0,
+   "noise_basis_matches_served_coils": 0,
+   "output_domain_decided_by_declaration": 0,
+   "strategy_resolves_to_declared": 0
+  }
+ },
+ "inventory": {
+  "rule:coil_map_source": "uncovered",
+  "rule:forward_process": "uncovered",
+  "rule:generator_builder": "uncovered",
+  "rule:kspace_accelerator": "partial",
+  "rule:kspace_undersampling_process": "partial",
+  "rule:model_builder": "uncovered",
+  "rule:nex_shift_store": "uncovered",
+  "rule:noise_covariance_store": "uncovered",
+  "rule:training_settings": "partial"
+ },
+ "inventory_stale": 0,
+ "reasons": {
+  "dispatch/spatial_rank|binding|spectramr.models.registry:resolve_model_spatial_dims": "resolve_model_spatial_dims moved from models/registry.py to models/registry_capability_queries.py in the registry split; the same owner is bound there with 0 untaken lines and branches.",
+  "dispatch/spatial_rank|coverage|src/spectramr/models/registry.py::resolve_model_spatial_dims|untaken_branches": "resolve_model_spatial_dims moved from models/registry.py to models/registry_capability_queries.py in the registry split; the same owner is bound there with 0 untaken lines and branches.",
+  "dispatch/spatial_rank|coverage|src/spectramr/models/registry.py::resolve_model_spatial_dims|untaken_lines": "resolve_model_spatial_dims moved from models/registry.py to models/registry_capability_queries.py in the registry split; the same owner is bound there with 0 untaken lines and branches."
+ },
+ "sets": {
+  "construct/acquired_budget": {
+   "bend_mutations": {
+    "count": 21,
+    "failed": 21
+   },
+   "binding": {
+    "spectramr.infrastructure.physics.sampling.schedule:get_acceleration_factor": false,
+    "spectramr.infrastructure.training.strategies.diffusion.timesteps:_curriculum_timestep_cap": false,
+    "spectramr.infrastructure.training.strategies.diffusion.timesteps:sample_timesteps": false,
+    "spectramr.models.diffusion.acquired_line_budget:acquired_budget": false,
+    "spectramr.models.diffusion.acquired_line_budget:budget_lines": false,
+    "spectramr.models.diffusion.acquired_line_budget:core_budget_defect": false,
+    "spectramr.models.diffusion.kspace_process.ladder_declared:min_meaningful_timestep": false,
+    "spectramr.models.diffusion.kspace_process.process_budget:acquired_support": false
+   },
+   "coverage": {
+    "src/spectramr/infrastructure/physics/sampling/schedule.py::get_acceleration_factor": {
+     "untaken_branches": 1,
+     "untaken_lines": 1
+    },
+    "src/spectramr/infrastructure/training/strategies/diffusion/timesteps.py::_curriculum_timestep_cap": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/training/strategies/diffusion/timesteps.py::sample_timesteps": {
+     "untaken_branches": 4,
+     "untaken_lines": 8
+    },
+    "src/spectramr/models/diffusion/acquired_line_budget.py::acquired_budget": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/models/diffusion/acquired_line_budget.py::budget_lines": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/models/diffusion/acquired_line_budget.py::core_budget_defect": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/models/diffusion/kspace_process/ladder_declared.py::min_meaningful_timestep": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/models/diffusion/kspace_process/process_budget.py::acquired_support": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    }
+   },
+   "mutants": {
+    "errors": 0,
+    "not_killed": [
+     "spectramr.infrastructure.physics.sampling.schedule:get_acceleration_factor|bool|range_is_explicit and hasattr(self, 'acceleration_range') and isinstance(self.acceleration_range, list) and (len(self.acceleration_range) > 0)|0",
+     "spectramr.infrastructure.physics.sampling.schedule:get_acceleration_factor|cmp|ratio < 0.5|0",
+     "spectramr.infrastructure.training.strategies.diffusion.timesteps:sample_timesteps|bool|self.config.training.timestep_sampling_strategy or 'uniform'|0",
+     "spectramr.infrastructure.training.strategies.diffusion.timesteps:sample_timesteps|cmp|strategy == 'balanced_high_t'|0",
+     "spectramr.infrastructure.training.strategies.diffusion.timesteps:sample_timesteps|cmp|strategy == 'importance'|0",
+     "spectramr.infrastructure.training.strategies.diffusion.timesteps:sample_timesteps|if|strategy == 'balanced_high_t'|0",
+     "spectramr.infrastructure.training.strategies.diffusion.timesteps:sample_timesteps|if|strategy == 'importance'|0",
+     "spectramr.infrastructure.training.strategies.diffusion.timesteps:sample_timesteps|if|strategy not in _VALID_SAMPLING_STRATEGIES|0",
+     "spectramr.models.diffusion.acquired_line_budget:core_budget_defect|cmp|budget > n_core|0",
+     "spectramr.models.diffusion.acquired_line_budget:core_budget_defect|if|budget > n_core|0"
+    ],
+    "seed_failures": {},
+    "stale_equivalents": 0,
+    "total": 35
+   }
+  },
+  "construct/attention_selection": {
+   "bend_mutations": {
+    "count": 25,
+    "failed": 25
+   },
+   "binding": {
+    "spectramr.models.blocks.attention_plan:attention_plan": true
+   },
+   "bypass": {},
+   "coverage": {
+    "src/spectramr/models/blocks/attention_plan.py::_sites": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/models/blocks/attention_plan.py::attention_plan": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/models/blocks/attention_plan.py::attention_seam": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/models/blocks/attention_plan.py::attention_sites": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/models/blocks/attention_plan.py::fourier_bridge_built": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    }
+   },
+   "mutants": {
+    "errors": 0,
+    "not_killed": [],
+    "seed_failures": {},
+    "stale_equivalents": 0,
+    "total": 38
+   }
+  },
+  "construct/calibration_region": {
+   "bend_mutations": {
+    "count": 18,
+    "failed": 18
+   },
+   "binding": {
+    "spectramr.infrastructure.physics.calibration_core:calibration_admission": true
+   },
+   "bypass": {},
+   "coverage": {
+    "src/spectramr/infrastructure/physics/calibration_core.py::_largest_centred_square": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/physics/calibration_core.py::_unchecked": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/physics/calibration_core.py::_unknown_region": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/physics/calibration_core.py::box_defect": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/physics/calibration_core.py::calibration_admission": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/physics/calibration_core.py::core_extent": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/physics/calibration_core.py::read_core": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    }
+   },
+   "mutants": {
+    "errors": 0,
+    "not_killed": [],
+    "seed_failures": {},
+    "stale_equivalents": 0,
+    "total": 29
+   },
+   "reach": {
+    "spectramr.infrastructure.physics.calibration_core:calibration_admission": {
+     "predict": "fired",
+     "train": "fired",
+     "validation": "fired"
+    }
+   }
+  },
+  "construct/dc_selection": {
+   "bend_mutations": {
+    "count": 21,
+    "failed": 21
+   },
+   "binding": {
+    "spectramr.infrastructure.physics.dc_plan:dc_layer_plan": true,
+    "spectramr.infrastructure.physics.dc_plan:dc_plan_from_kwargs": true,
+    "spectramr.infrastructure.physics.dc_settings:resolve_effective_dc": true
+   },
+   "bypass": {},
+   "coverage": {
+    "src/spectramr/infrastructure/physics/dc_plan.py::_guard_plan": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/physics/dc_plan.py::dc_layer_plan": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/physics/dc_plan.py::dc_partition_defect": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/physics/dc_plan.py::dc_plan_from_kwargs": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/physics/dc_settings.py::_get": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/physics/dc_settings.py::_resolved": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/physics/dc_settings.py::is_disabled_dc_method": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/physics/dc_settings.py::resolve_effective_dc": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/physics/dc_settings.py::ssot_pairs": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    }
+   },
+   "mutants": {
+    "errors": 0,
+    "not_killed": [],
+    "seed_failures": {},
+    "stale_equivalents": 0,
+    "total": 69
+   },
+   "reach": {
+    "spectramr.infrastructure.physics.dc_plan:dc_layer_plan": {
+     "predict": "fired",
+     "train": "fired",
+     "validation": "not_fired"
+    },
+    "spectramr.infrastructure.physics.dc_plan:dc_plan_from_kwargs": {
+     "predict": "fired",
+     "train": "fired",
+     "validation": "not_fired"
+    },
+    "spectramr.infrastructure.physics.dc_settings:resolve_effective_dc": {
+     "predict": "fired",
+     "train": "fired",
+     "validation": "not_fired"
+    }
+   }
+  },
+  "construct/network_seat": {
+   "bend_mutations": {
+    "count": 18,
+    "failed": 18
+   },
+   "binding": {
+    "spectramr.models.generators.bridge_seats:bridge_seat_plan": true,
+    "spectramr.models.generators.kspace_cold_diffusion.kwarg_refusals.seat_facts:network_seat_plan": true
+   },
+   "bypass": {},
+   "coverage": {
+    "src/spectramr/models/generators/bridge_seats.py::_rules": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/models/generators/bridge_seats.py::bridge_seat_plan": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/models/generators/kspace_cold_diffusion/kwarg_refusals/seat_facts.py::bridge_seat_facts": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/models/generators/kspace_cold_diffusion/kwarg_refusals/seat_facts.py::network_seat_inputs": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/models/generators/kspace_cold_diffusion/kwarg_refusals/seat_facts.py::network_seat_plan": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    }
+   },
+   "mutants": {
+    "errors": 0,
+    "not_killed": [],
+    "seed_failures": {},
+    "stale_equivalents": 0,
+    "total": 37
+   },
+   "reach": {
+    "spectramr.models.generators.bridge_seats:bridge_seat_plan": {
+     "predict": "fired",
+     "train": "fired",
+     "validation": "not_fired"
+    },
+    "spectramr.models.generators.kspace_cold_diffusion.kwarg_refusals.seat_facts:network_seat_plan": {
+     "predict": "fired",
+     "train": "fired",
+     "validation": "not_fired"
+    }
+   }
+  },
+  "construct/undersampling_resolution": {
+   "bend_mutations": {
+    "count": 7,
+    "failed": 7
+   },
+   "binding": {
+    "spectramr.models.diffusion.kspace_process.sampling_surfaces:resolve_sampling_field": true
+   },
+   "bypass": {},
+   "coverage": {
+    "src/spectramr/models/diffusion/kspace_process/sampling_surfaces.py::_first_declared": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/models/diffusion/kspace_process/sampling_surfaces.py::resolve_sampling_field": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    }
+   },
+   "mutants": {
+    "errors": 0,
+    "not_killed": [],
+    "seed_failures": {},
+    "stale_equivalents": 0,
+    "total": 7
+   },
+   "reach": {
+    "spectramr.models.diffusion.kspace_process.sampling_surfaces:resolve_sampling_field": {
+     "predict": "fired",
+     "train": "fired",
+     "validation": "not_fired"
+    }
+   }
+  },
+  "contribute/inline_weight": {
+   "bend_mutations": {
+    "count": 4,
+    "failed": 4
+   },
+   "binding": {
+    "spectramr.infrastructure.training.strategies.base_support.loss_weights:_live_or_static_weight": true
+   },
+   "coverage": {
+    "src/spectramr/infrastructure/training/strategies/base_support/loss_weights.py::_live_or_static_weight": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    }
+   },
+   "mutants": {
+    "errors": 0,
+    "not_killed": [],
+    "seed_failures": {},
+    "stale_equivalents": 0,
+    "total": 4
+   }
+  },
+  "contribute/loss_lists": {
+   "bend_mutations": {
+    "count": 12,
+    "failed": 12
+   },
+   "binding": {
+    "spectramr.infrastructure.training.strategies.loss_folding:unreachable_losses": true,
+    "spectramr.infrastructure.validation.witness.checks.loss_ownership_checks:ownership_outcome": true
+   },
+   "coverage": {
+    "src/spectramr/infrastructure/training/strategies/loss_folding.py::unreachable_losses": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/validation/witness/checks/loss_ownership_checks.py::ownership_outcome": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    }
+   },
+   "mutants": {
+    "errors": 0,
+    "not_killed": [],
+    "seed_failures": {},
+    "stale_equivalents": 0,
+    "total": 10
+   }
+  },
+  "contribute/loss_reachability": {
+   "bend_mutations": {
+    "count": 11,
+    "failed": 11
+   },
+   "binding": {
+    "spectramr.infrastructure.training.strategies.loss_folding:fold_weights": true,
+    "spectramr.infrastructure.training.strategies.loss_folding:unreachable_image_losses": true
+   },
+   "coverage": {
+    "src/spectramr/infrastructure/training/strategies/loss_folding.py::fold_weights": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/training/strategies/loss_folding.py::unreachable_image_losses": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/training/strategies/loss_folding.py::unreachable_losses": {
+     "untaken_branches": 1,
+     "untaken_lines": 1
+    }
+   },
+   "mutants": {
+    "errors": 0,
+    "not_killed": [],
+    "seed_failures": {},
+    "stale_equivalents": 0,
+    "total": 16
+   }
+  },
+  "contribute/warmup_gate": {
+   "bend_mutations": {
+    "count": 19,
+    "failed": 19
+   },
+   "binding": {
+    "spectramr.infrastructure.training.strategies.base_support.loss_weights:_get_loss_weight": true,
+    "spectramr.infrastructure.training.strategies.base_support.loss_weights:_live_loss_weight": true,
+    "spectramr.infrastructure.training.strategies.pipeline_strategy:_refuse_default_gated_stage_loss": true,
+    "spectramr.models.losses.computers.unified_vae:_refuse_default_gated_reconstruction": true,
+    "spectramr.models.losses.weights:LossWeightTable.warmup_holds": true
+   },
+   "coverage": {
+    "src/spectramr/infrastructure/training/strategies/base_support/loss_weights.py::_get_loss_weight": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/training/strategies/base_support/loss_weights.py::_live_loss_weight": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/training/strategies/pipeline_strategy.py::_refuse_default_gated_stage_loss": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/models/losses/computers/unified_vae.py::_refuse_default_gated_reconstruction": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/models/losses/weights.py::LossWeightTable.warmup_holds": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    }
+   },
+   "mutants": {
+    "errors": 0,
+    "not_killed": [],
+    "seed_failures": {},
+    "stale_equivalents": 0,
+    "total": 10
+   }
+  },
+  "declare/coil_basis_admissibility": {
+   "bend_mutations": {
+    "count": 11,
+    "failed": 11
+   },
+   "binding": {
+    "spectramr.config.schemas.coil_basis_rules:coil_basis_refusals": true
+   },
+   "bypass": {},
+   "coverage": {
+    "src/spectramr/config/schemas/coil_basis_rules.py::coil_basis_refusals": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    }
+   },
+   "mutants": {
+    "errors": 0,
+    "not_killed": [],
+    "seed_failures": {},
+    "stale_equivalents": 0,
+    "total": 19
+   },
+   "reach": {
+    "spectramr.config.schemas.coil_basis_rules:coil_basis_refusals": {
+     "predict": "fired",
+     "train": "fired",
+     "validation": "not_fired"
+    }
+   }
+  },
+  "dispatch/name_resolution": {
+   "bend_mutations": {
+    "count": 10,
+    "failed": 10
+   },
+   "binding": {
+    "spectramr.infrastructure.physics.sampling_registry:SamplingPatternRegistry.resolve": true,
+    "spectramr.models.losses.weights:canonical_loss_name": true
+   },
+   "coverage": {
+    "src/spectramr/infrastructure/physics/sampling_registry.py::SamplingPatternRegistry.resolve": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/models/losses/weights.py::canonical_loss_name": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    }
+   },
+   "mutants": {
+    "errors": 0,
+    "not_killed": [],
+    "seed_failures": {},
+    "stale_equivalents": 0,
+    "total": 5
+   }
+  },
+  "dispatch/output_domain": {
+   "bend_mutations": {
+    "count": 14,
+    "failed": 14
+   },
+   "binding": {
+    "spectramr.infrastructure.training.utils.domain_inference:resolve_output_domain": true
+   },
+   "bypass": {},
+   "coverage": {
+    "src/spectramr/infrastructure/training/utils/domain_inference.py::_data_leaf": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/training/utils/domain_inference.py::_get_attr_safe": {
+     "untaken_branches": 1,
+     "untaken_lines": 1
+    },
+    "src/spectramr/infrastructure/training/utils/domain_inference.py::_get_declared_path": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/training/utils/domain_inference.py::declared_coil_mode": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/training/utils/domain_inference.py::loader_serves_kspace": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/training/utils/domain_inference.py::registered_output_domain": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/training/utils/domain_inference.py::resolve_output_domain": {
+     "untaken_branches": 1,
+     "untaken_lines": 0
+    }
+   },
+   "mutants": {
+    "errors": 0,
+    "not_killed": [],
+    "seed_failures": {},
+    "stale_equivalents": 0,
+    "total": 59
+   }
+  },
+  "dispatch/paradigm_resolution": {
+   "bend_mutations": {
+    "count": 7,
+    "failed": 7
+   },
+   "binding": {
+    "spectramr.infrastructure.training.strategy_factory:paradigm_of": true,
+    "spectramr.infrastructure.training.strategy_factory:strategy_keys": true
+   },
+   "coverage": {
+    "src/spectramr/infrastructure/training/strategy_factory.py::_declared_name": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/training/strategy_factory.py::_field": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/training/strategy_factory.py::declared_strategy_class": {
+     "untaken_branches": 1,
+     "untaken_lines": 1
+    },
+    "src/spectramr/infrastructure/training/strategy_factory.py::declared_strategy_key": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/training/strategy_factory.py::paradigm_of": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/training/strategy_factory.py::strategy_keys": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    }
+   },
+   "mutants": {
+    "errors": 0,
+    "not_killed": [],
+    "seed_failures": {},
+    "stale_equivalents": 0,
+    "total": 15
+   }
+  },
+  "dispatch/spatial_rank": {
+   "bend_mutations": {
+    "count": 7,
+    "failed": 7
+   },
+   "binding": {
+    "spectramr.models.registry:get_model_capabilities": false,
+    "spectramr.models.registry_capability_queries:resolve_model_spatial_dims": true
+   },
+   "coverage": {
+    "src/spectramr/models/registry.py::get_model_capabilities": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/models/registry_capability_queries.py::resolve_model_spatial_dims": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    }
+   },
+   "mutants": {
+    "errors": 0,
+    "not_killed": [],
+    "seed_failures": {},
+    "stale_equivalents": 0,
+    "total": 21
+   }
+  },
+  "dispatch/strategy_selection": {
+   "bend_mutations": {
+    "count": 8,
+    "failed": 8
+   },
+   "binding": {
+    "spectramr.infrastructure.training.strategy_factory:TrainingStrategyFactory.get_strategy_class": true
+   },
+   "coverage": {
+    "src/spectramr/infrastructure/training/strategy_factory.py::TrainingStrategyFactory.get_strategy_class": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/training/strategy_factory.py::_refuse_unread_strategy_blocks": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    }
+   },
+   "mutants": {
+    "errors": 0,
+    "not_killed": [],
+    "seed_failures": {},
+    "stale_equivalents": 0,
+    "total": 6
+   }
+  },
+  "execute/batch_field_selection": {
+   "bend_mutations": {
+    "count": 11,
+    "failed": 11
+   },
+   "binding": {
+    "spectramr.data.batch_types:BatchAdapter.from_dict": true,
+    "spectramr.data.batch_types:read_batch_field": true
+   },
+   "coverage": {
+    "src/spectramr/data/batch_types.py::BatchAdapter.from_dict": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/data/batch_types.py::_unwrap_tio": {
+     "untaken_branches": 3,
+     "untaken_lines": 3
+    },
+    "src/spectramr/data/batch_types.py::read_batch_field": {
+     "untaken_branches": 6,
+     "untaken_lines": 6
+    },
+    "src/spectramr/data/batch_types.py::resolve_coil_maps": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    }
+   },
+   "mutants": {
+    "errors": 0,
+    "not_killed": [
+     "spectramr.data.batch_types:BatchAdapter.from_dict|cmp|'kspace_reps' in batch_data|0",
+     "spectramr.data.batch_types:BatchAdapter.from_dict|if| for k, v in batch_data.items() if k not in core_keys|0",
+     "spectramr.data.batch_types:_unwrap_tio|cmp|'data' in value|0",
+     "spectramr.data.batch_types:_unwrap_tio|if|isinstance(t, torch.Tensor)|0",
+     "spectramr.data.batch_types:_unwrap_tio|if|isinstance(value, dict) and 'data' in value|0",
+     "spectramr.data.batch_types:read_batch_field|cmp|value is not None|0",
+     "spectramr.data.batch_types:read_batch_field|if|batch is None|0",
+     "spectramr.data.batch_types:read_batch_field|if|value is not None|0",
+     "spectramr.data.batch_types:resolve_coil_maps|bool|candidate is first or (isinstance(first, torch.Tensor) and isinstance(candidate, torch.Tensor) and (first.shape == candidate.shape) and torch.equal(first, candi|0",
+     "spectramr.data.batch_types:resolve_coil_maps|cmp|first.shape == candidate.shape|0",
+     "spectramr.data.batch_types:resolve_coil_maps|not|not same|0"
+    ],
+    "seed_failures": {},
+    "stale_equivalents": 0,
+    "total": 35
+   }
+  },
+  "execute/dc_application": {
+   "bend_mutations": {
+    "count": 9,
+    "failed": 9
+   },
+   "binding": {
+    "spectramr.infrastructure.training.strategies.mixins.reconstruction:ReconstructionMixin._prepare_batch_context_reconstruction": true,
+    "spectramr.infrastructure.training.strategies.reconstruction:ReconstructionStepMixin._prepare_batch_context": true,
+    "spectramr.infrastructure.training.strategies.reconstruction:ReconstructionStepMixin.validation_batch_context": true,
+    "spectramr.infrastructure.training.strategy_helpers:StrategyInitializationHelper.initialize_data_consistency": true,
+    "spectramr.infrastructure.training.strategy_helpers:StrategyInitializationHelper.refuse_unconsumed_data_consistency": true
+   },
+   "coverage": {
+    "src/spectramr/infrastructure/training/strategies/mixins/reconstruction.py::ReconstructionMixin._prepare_batch_context_reconstruction": {
+     "untaken_branches": null,
+     "untaken_lines": null
+    },
+    "src/spectramr/infrastructure/training/strategies/mixins/reconstruction.py::_as_aux_mapping": {
+     "untaken_branches": null,
+     "untaken_lines": null
+    },
+    "src/spectramr/infrastructure/training/strategies/reconstruction.py::ReconstructionStepMixin._prepare_batch_context": {
+     "untaken_branches": null,
+     "untaken_lines": null
+    },
+    "src/spectramr/infrastructure/training/strategies/reconstruction.py::ReconstructionStepMixin.validation_batch_context": {
+     "untaken_branches": null,
+     "untaken_lines": null
+    },
+    "src/spectramr/infrastructure/training/strategy_helpers.py::StrategyInitializationHelper.initialize_data_consistency": {
+     "untaken_branches": null,
+     "untaken_lines": null
+    },
+    "src/spectramr/infrastructure/training/strategy_helpers.py::StrategyInitializationHelper.refuse_unconsumed_data_consistency": {
+     "untaken_branches": null,
+     "untaken_lines": null
+    }
+   },
+   "mutants": {
+    "errors": 0,
+    "not_killed": [
+     "spectramr.infrastructure.training.strategies.mixins.reconstruction:ReconstructionMixin._prepare_batch_context_reconstruction|bool|config and hasattr(config.model, 'input_type')|0",
+     "spectramr.infrastructure.training.strategies.mixins.reconstruction:ReconstructionMixin._prepare_batch_context_reconstruction|bool|hasattr(val, 'data') and isinstance(val.data, torch.Tensor)|0",
+     "spectramr.infrastructure.training.strategies.mixins.reconstruction:ReconstructionMixin._prepare_batch_context_reconstruction|bool|isinstance(val, dict) and 'data' in val and isinstance(val['data'], torch.Tensor)|0",
+     "spectramr.infrastructure.training.strategies.mixins.reconstruction:ReconstructionMixin._prepare_batch_context_reconstruction|bool|raw_batch and isinstance(raw_batch, dict)|0",
+     "spectramr.infrastructure.training.strategies.mixins.reconstruction:ReconstructionMixin._prepare_batch_context_reconstruction|cmp|'data' in val|0",
+     "spectramr.infrastructure.training.strategies.mixins.reconstruction:ReconstructionMixin._prepare_batch_context_reconstruction|if|hasattr(self, 'logging_service') and self.logging_service|0",
+     "spectramr.infrastructure.training.strategies.mixins.reconstruction:ReconstructionMixin._prepare_batch_context_reconstruction|if|hasattr(val, 'data') and isinstance(val.data, torch.Tensor)|0",
+     "spectramr.infrastructure.training.strategies.mixins.reconstruction:ReconstructionMixin._prepare_batch_context_reconstruction|if|isinstance(val, dict) and 'data' in val and isinstance(val['data'], torch.Tensor)|0",
+     "spectramr.infrastructure.training.strategies.mixins.reconstruction:ReconstructionMixin._prepare_batch_context_reconstruction|if|isinstance(val, torch.Tensor)|0",
+     "spectramr.infrastructure.training.strategies.mixins.reconstruction:ReconstructionMixin._prepare_batch_context_reconstruction|if|key in kwargs|0",
+     "spectramr.infrastructure.training.strategies.reconstruction:ReconstructionStepMixin._prepare_batch_context|if|isinstance(loss_mask, dict)|0",
+     "spectramr.infrastructure.training.strategies.reconstruction:ReconstructionStepMixin._prepare_batch_context|if|isinstance(loss_mask, torch.Tensor)|0",
+     "spectramr.infrastructure.training.strategies.reconstruction:ReconstructionStepMixin.validation_batch_context|bool|batch_data is None or not (self.validates_on_batch_context or self._owns_dc_layer())|0",
+     "spectramr.infrastructure.training.strategies.reconstruction:ReconstructionStepMixin.validation_batch_context|if|batch_data is None or not (self.validates_on_batch_context or self._owns_dc_layer())|0",
+     "spectramr.infrastructure.training.strategies.reconstruction:ReconstructionStepMixin.validation_batch_context|return|return None|0",
+     "spectramr.infrastructure.training.strategy_helpers:StrategyInitializationHelper.initialize_data_consistency|if|hasattr(strategy, 'logging_service')|0",
+     "spectramr.infrastructure.training.strategy_helpers:StrategyInitializationHelper.refuse_unconsumed_data_consistency|if|consumer is not None|0",
+     "spectramr.infrastructure.training.strategy_helpers:StrategyInitializationHelper.refuse_unconsumed_data_consistency|if|hasattr(strategy, 'logging_service')|0",
+     "spectramr.infrastructure.training.strategy_helpers:StrategyInitializationHelper.refuse_unconsumed_data_consistency|if|not isinstance(gen, torch.nn.Module)|0"
+    ],
+    "seed_failures": {
+     "0": [
+      "tests/verification/bend/test_bend_dc_application.py::test_every_class_has_one_verdict"
+     ],
+     "16": [
+      "tests/verification/bend/test_bend_dc_application.py::test_every_class_has_one_verdict"
+     ],
+     "42": [
+      "tests/verification/bend/test_bend_dc_application.py::test_every_class_has_one_verdict"
+     ]
+    },
+    "stale_equivalents": 0,
+    "total": 46
+   }
+  },
+  "execute/validation_mirrors_training": {
+   "bend_mutations": {
+    "count": 17,
+    "failed": 17
+   },
+   "binding": {
+    "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step": true,
+    "spectramr.infrastructure.training.strategies.mixins.kspace:KspaceMixin._prepare_model_input": true,
+    "spectramr.infrastructure.training.strategies.mixins.metrics_mixin:validation_prepared_input": true
+   },
+   "coverage": {
+    "src/spectramr/infrastructure/training/strategies/base.py::BaseTrainingStrategy.train_step": {
+     "untaken_branches": null,
+     "untaken_lines": null
+    },
+    "src/spectramr/infrastructure/training/strategies/mixins/kspace.py::KspaceMixin._prepare_model_input": {
+     "untaken_branches": null,
+     "untaken_lines": null
+    },
+    "src/spectramr/infrastructure/training/strategies/mixins/metrics_mixin.py::validation_prepared_input": {
+     "untaken_branches": null,
+     "untaken_lines": null
+    }
+   },
+   "mutants": {
+    "errors": 0,
+    "not_killed": [
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|bool|actual_target_ch != expected_target_ch and type(self).target_width_guard_deferral(self.config) is None|0",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|bool|input_batch is None or target_batch is None|0",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|bool|input_batch_prepared is not None and hasattr(self.config.model, 'in_channels') and (not _builds_own_model_input)|0",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|bool|input_batch_prepared is not None and torch.is_complex(input_batch_prepared)|0",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|bool|target_batch is not None and hasattr(self.config.model, 'out_channels') and (not _builds_own_model_input)|0",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|bool|target_batch is not None and torch.is_complex(target_batch)|0",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|cmp|actual_ch != expected_ch|0",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|cmp|actual_target_ch != expected_target_ch|0",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|cmp|input_batch is None|0",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|cmp|input_batch is not None|0",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|cmp|input_batch_prepared is not None|0",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|cmp|input_batch_prepared is not None|1",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|cmp|loss_total is None|0",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|cmp|loss_total is None|1",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|cmp|pre_model_shape is None|0",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|cmp|target_batch is None|0",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|cmp|target_batch is None|1",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|cmp|target_batch is not None|0",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|cmp|target_batch is not None|1",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|cmp|target_batch is not None|2",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|cmp|type(self).target_width_guard_deferral(self.config) is None|0",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|if|actual_ch != expected_ch|0",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|if|actual_target_ch != expected_target_ch and type(self).target_width_guard_deferral(self.config) is None|0",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|if|input_batch is None or target_batch is None|0",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|if|input_batch is not None|0",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|if|input_batch_prepared is not None and hasattr(self.config.model, 'in_channels') and (not _builds_own_model_input)|0",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|if|input_batch_prepared is not None and torch.is_complex(input_batch_prepared)|0",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|if|loss_total is None|0",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|if|loss_total is None|1",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|if|not hasattr(self, '_complex_guard_logged')|0",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|if|not hasattr(self, '_complex_target_guard_logged')|0",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|if|not self.generator_model.training|0",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|if|self.discriminator_model is not None and (not self.discriminator_model.training)|0",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|if|snapshot_trace.is_active()|0",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|if|target_batch is not None and hasattr(self.config.model, 'out_channels') and (not _builds_own_model_input)|0",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|if|target_batch is not None and torch.is_complex(target_batch)|0",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|if|target_batch is not None|0",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|not|not _builds_own_model_input|0",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|not|not _builds_own_model_input|1",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|not|not hasattr(self, '_complex_guard_logged')|0",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|not|not hasattr(self, '_complex_target_guard_logged')|0",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|not|not self.discriminator_model.training|0",
+     "spectramr.infrastructure.training.strategies.base:BaseTrainingStrategy.train_step|not|not self.generator_model.training|0",
+     "spectramr.infrastructure.training.strategies.mixins.kspace:KspaceMixin._prepare_model_input|bool|model_domain == 'image' and is_input_kspace|0",
+     "spectramr.infrastructure.training.strategies.mixins.kspace:KspaceMixin._prepare_model_input|bool|model_domain == 'kspace' and (not is_input_kspace)|0",
+     "spectramr.infrastructure.training.strategies.mixins.kspace:KspaceMixin._prepare_model_input|bool|not isinstance(data, torch.Tensor) and hasattr(data, 'get')|0",
+     "spectramr.infrastructure.training.strategies.mixins.kspace:KspaceMixin._prepare_model_input|cmp|image.dim() == 3|0",
+     "spectramr.infrastructure.training.strategies.mixins.kspace:KspaceMixin._prepare_model_input|cmp|image.dim() == 4|0",
+     "spectramr.infrastructure.training.strategies.mixins.kspace:KspaceMixin._prepare_model_input|cmp|kspace.dim() == 3|0",
+     "spectramr.infrastructure.training.strategies.mixins.kspace:KspaceMixin._prepare_model_input|if|image.dim() == 3|0",
+     "spectramr.infrastructure.training.strategies.mixins.kspace:KspaceMixin._prepare_model_input|if|image.dim() == 4|0",
+     "spectramr.infrastructure.training.strategies.mixins.kspace:KspaceMixin._prepare_model_input|if|image.is_complex()|0",
+     "spectramr.infrastructure.training.strategies.mixins.kspace:KspaceMixin._prepare_model_input|if|kspace.dim() == 3|0",
+     "spectramr.infrastructure.training.strategies.mixins.kspace:KspaceMixin._prepare_model_input|if|kspace.dim() == 4|0",
+     "spectramr.infrastructure.training.strategies.mixins.kspace:KspaceMixin._prepare_model_input|if|kspace.is_complex()|0",
+     "spectramr.infrastructure.training.strategies.mixins.kspace:KspaceMixin._prepare_model_input|if|value is None|0"
+    ],
+    "seed_failures": {
+     "0": [
+      "tests/verification/bend/test_bend_validation_mirrors_training.py::test_no_validation_silently_skips_the_preparation_training_runs"
+     ],
+     "16": [
+      "tests/verification/bend/test_bend_validation_mirrors_training.py::test_no_validation_silently_skips_the_preparation_training_runs"
+     ],
+     "42": [
+      "tests/verification/bend/test_bend_validation_mirrors_training.py::test_no_validation_silently_skips_the_preparation_training_runs"
+     ]
+    },
+    "stale_equivalents": 0,
+    "total": 89
+   }
+  },
+  "measure/metric_selection": {
+   "bend_mutations": {
+    "count": 11,
+    "failed": 11
+   },
+   "binding": {
+    "spectramr.infrastructure.training.strategies.mixins.metrics_mixin:MetricsMixin._extract_metrics_from_config": true,
+    "spectramr.infrastructure.training.strategies.mixins.validation_metric_set:validation_metric_set": true
+   },
+   "coverage": {
+    "src/spectramr/infrastructure/training/strategies/mixins/metrics_mixin.py::MetricsMixin._extract_metrics_from_config": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/training/strategies/mixins/validation_metric_set.py::cohort_metric_refusal": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/training/strategies/mixins/validation_metric_set.py::scoring_compute_names": {
+     "untaken_branches": 1,
+     "untaken_lines": 1
+    },
+    "src/spectramr/infrastructure/training/strategies/mixins/validation_metric_set.py::validation_metric_set": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    }
+   },
+   "mutants": {
+    "errors": 0,
+    "not_killed": [],
+    "seed_failures": {},
+    "stale_equivalents": 0,
+    "total": 25
+   }
+  },
+  "measure/metric_transform": {
+   "bend_mutations": {
+    "count": 11,
+    "failed": 11
+   },
+   "binding": {
+    "spectramr.infrastructure.training.utils.metric_transform:resolve_metric_transform": true
+   },
+   "bypass": {},
+   "coverage": {
+    "src/spectramr/infrastructure/training/utils/metric_transform.py::_is_suppressed": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/training/utils/metric_transform.py::canonical_metric_transform": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/training/utils/metric_transform.py::metric_transform_disagreement": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/training/utils/metric_transform.py::metric_transform_inputs": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/training/utils/metric_transform.py::resolve_metric_transform": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/training/utils/metric_transform.py::scoring_default": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    }
+   },
+   "mutants": {
+    "errors": 0,
+    "not_killed": [],
+    "seed_failures": {},
+    "stale_equivalents": 0,
+    "total": 39
+   }
+  },
+  "measure/selection_admissibility": {
+   "bend_mutations": {
+    "count": 20,
+    "failed": 20
+   },
+   "binding": {
+    "spectramr.infrastructure.training.strategies.diffusion.cascade_stamps:_stamp_accel_mean": false,
+    "spectramr.infrastructure.training.strategies.diffusion.cascade_stamps:_stamp_zf_normalised_mean": false,
+    "spectramr.infrastructure.training.strategies.selection_rules:apply_selection_rule": false,
+    "spectramr.infrastructure.validation.config_health.checkpoint_selection:CheckpointSelectionHealthChecks.check_selection_rule_metrics_declared": false
+   },
+   "coverage": {
+    "src/spectramr/infrastructure/training/strategies/diffusion/cascade_stamps.py::_all_not_applicable": {
+     "untaken_branches": 1,
+     "untaken_lines": 1
+    },
+    "src/spectramr/infrastructure/training/strategies/diffusion/cascade_stamps.py::_stamp_accel_mean": {
+     "untaken_branches": 1,
+     "untaken_lines": 1
+    },
+    "src/spectramr/infrastructure/training/strategies/diffusion/cascade_stamps.py::_stamp_zf_normalised_mean": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/training/strategies/selection_rules.py::apply_selection_rule": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/validation/config_health/checkpoint_selection.py::CheckpointSelectionHealthChecks.check_selection_rule_metrics_declared": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    }
+   },
+   "mutants": {
+    "errors": 0,
+    "not_killed": [
+     "spectramr.infrastructure.training.strategies.diffusion.cascade_stamps:_all_not_applicable|bool|values and all((isinstance(v, NotApplicableSample) for v in values))|0",
+     "spectramr.infrastructure.training.strategies.diffusion.cascade_stamps:_all_not_applicable|if|values and all((isinstance(v, NotApplicableSample) for v in values))|0",
+     "spectramr.infrastructure.training.strategies.diffusion.cascade_stamps:_all_not_applicable|return|return None|0",
+     "spectramr.infrastructure.training.strategies.diffusion.cascade_stamps:_stamp_accel_mean|bool|metric_names or ()|0",
+     "spectramr.infrastructure.training.strategies.diffusion.cascade_stamps:_stamp_accel_mean|cmp|marked is not None|0",
+     "spectramr.infrastructure.training.strategies.diffusion.cascade_stamps:_stamp_accel_mean|if|not cascading_levels|0",
+     "spectramr.infrastructure.training.strategies.diffusion.cascade_stamps:_stamp_zf_normalised_mean|cmp|marked is not None|0"
+    ],
+    "seed_failures": {},
+    "stale_equivalents": 0,
+    "total": 34
+   }
+  },
+  "measure/validation_metric_keys": {
+   "bend_mutations": {
+    "count": 12,
+    "failed": 12
+   },
+   "binding": {
+    "spectramr.infrastructure.services.metric_keys:early_stop_monitor_candidates": true,
+    "spectramr.infrastructure.services.metric_keys:resolve_metric_key": true,
+    "spectramr.infrastructure.training.strategies.base_support.capabilities:validation_emits_rung_keys_only": true,
+    "spectramr.infrastructure.training.strategies.complex_kspace_diffusion_strategy:ComplexKspaceDiffusionStrategy.validation_emits_rung_keys_only": true,
+    "spectramr.infrastructure.training.strategies.diffusion.facts:validation_emits_rung_keys_only": true
+   },
+   "coverage": {
+    "src/spectramr/infrastructure/services/metric_keys.py::early_stop_monitor_candidates": {
+     "untaken_branches": 3,
+     "untaken_lines": 2
+    },
+    "src/spectramr/infrastructure/services/metric_keys.py::resolve_metric_key": {
+     "untaken_branches": 1,
+     "untaken_lines": 1
+    },
+    "src/spectramr/infrastructure/training/strategies/base_support/capabilities.py::validation_emits_rung_keys_only": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/training/strategies/complex_kspace_diffusion_strategy.py::ComplexKspaceDiffusionStrategy.validation_emits_rung_keys_only": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/infrastructure/training/strategies/diffusion/facts.py::validation_emits_rung_keys_only": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    }
+   },
+   "mutants": {
+    "errors": 0,
+    "not_killed": [
+     "spectramr.infrastructure.services.metric_keys:early_stop_monitor_candidates|bool|key and key not in candidates|0",
+     "spectramr.infrastructure.services.metric_keys:early_stop_monitor_candidates|cmp|monitor_key in ('val_loss', 'loss')|0",
+     "spectramr.infrastructure.services.metric_keys:early_stop_monitor_candidates|if|monitor_key in ('val_loss', 'loss')|0",
+     "spectramr.infrastructure.services.metric_keys:resolve_metric_key|if|not available|0",
+     "spectramr.infrastructure.services.metric_keys:resolve_metric_key|return|return None|1",
+     "spectramr.infrastructure.training.strategies.base_support.capabilities:validation_emits_rung_keys_only|return|return False|0",
+     "spectramr.infrastructure.training.strategies.complex_kspace_diffusion_strategy:ComplexKspaceDiffusionStrategy.validation_emits_rung_keys_only|return|return False|0",
+     "spectramr.infrastructure.training.strategies.diffusion.facts:validation_emits_rung_keys_only|cmp|config.undersampling is not None|0"
+    ],
+    "seed_failures": {},
+    "stale_equivalents": 0,
+    "total": 15
+   }
+  },
+  "physics/line_axis": {
+   "bend_mutations": {
+    "count": 9,
+    "failed": 9
+   },
+   "binding": {
+    "spectramr.infrastructure.physics.line_axis:line_axis_for": true
+   },
+   "coverage": {
+    "src/spectramr/infrastructure/physics/line_axis.py::line_axis_for": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    }
+   },
+   "mutants": {
+    "errors": 0,
+    "not_killed": [],
+    "seed_failures": {},
+    "stale_equivalents": 0,
+    "total": 12
+   }
+  },
+  "runtime/device_contract": {
+   "bend_mutations": {
+    "count": 13,
+    "failed": 13
+   },
+   "binding": {
+    "spectramr.core.compute_device:resolve_compute_device": true
+   },
+   "coverage": {
+    "src/spectramr/core/compute_device.py::_validate_cuda_spec": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/core/compute_device.py::cpu_opt_in_from_env": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    },
+    "src/spectramr/core/compute_device.py::resolve_compute_device": {
+     "untaken_branches": 0,
+     "untaken_lines": 0
+    }
+   },
+   "mutants": {
+    "errors": 0,
+    "not_killed": [
+     "spectramr.core.compute_device:resolve_compute_device|if|heavy|0",
+     "spectramr.core.compute_device:resolve_compute_device|if|heavy|1"
+    ],
+    "seed_failures": {},
+    "stale_equivalents": 0,
+    "total": 34
+   }
+  }
+ }
+}

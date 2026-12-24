@@ -33,8 +33,7 @@ from spectramr.data.nifti_export import (
     write_slice_last_nifti,
     zooms_from_affine,
 )
-
-nib = pytest.importorskip("nibabel")
+from tests.utils import nifti_fixture as nii
 
 
 def ismrmrd_xml(
@@ -148,7 +147,8 @@ class TestTheAffineDeclaresTheSliceAxis:
         )
 
     def test_voxel_sizes_come_back_in_slice_row_col_order(self) -> None:
-        sizes = nib.affines.voxel_sizes(self.geom().affine())
+        affine = self.geom().affine()
+        sizes = np.sqrt((affine[:3, :3] ** 2).sum(axis=0))
         assert tuple(sizes) == pytest.approx((5.0, 0.7, 0.5))
 
     def test_stepping_the_slice_index_moves_only_through_plane(self) -> None:
@@ -210,7 +210,7 @@ class TestTheWrittenFileIsTheVolumeThatWasWritten:
         out = tmp_path / "v.nii.gz"
         # What a slice-last export would have produced.
         transposed = vol.permute(1, 2, 0).numpy()
-        nib.save(nib.Nifti1Image(transposed, np.eye(4)), str(out))
+        nii.save(nii.Nifti1Image(transposed, np.eye(4)), str(out))
         with pytest.raises(ExportVerificationError, match="slice axis moved"):
             verify_slice_first_nifti(out, vol)
 
@@ -521,3 +521,57 @@ def test_slice_last_verify_rejects_a_slice_first_file(tmp_path):
     path = write_slice_first_nifti(tmp_path / "v.nii.gz", vol, _geom_shw(3, 5, 7))
     with pytest.raises(ExportVerificationError, match="slice axis moved"):
         verify_slice_last_nifti(path, vol, (3.0, 0.5, 0.75))
+
+
+def _reconspace_header(prefix: str = "", root: str = "ismrmrdHeader", recon: str | None = None) -> str:
+    """A header whose ``reconSpace`` is ``recon``; ``prefix`` is ``ns0:`` or ``""`` (default namespace)."""
+    def t(name: str, body: str) -> str:
+        return f"<{prefix}{name}>{body}</{prefix}{name}>"
+
+    def xyz(name: str, x: str, y: str, z: str) -> str:
+        return t(name, t("x", x) + t("y", y) + t("z", z))
+
+    if recon is None:
+        recon = xyz("matrixSize", "256", "256", "1") + xyz("fieldOfView_mm", "240", "240", "5")
+    decl = f' xmlns:{prefix[:-1]}="http://www.ismrm.org/ISMRMRD"' if prefix else ' xmlns="http://www.ismrm.org/ISMRMRD"'
+    enc = t("encoding", t("encodedSpace", xyz("matrixSize", "512", "256", "1")) + t("reconSpace", recon))
+    return f"<{prefix}{root}{decl}>{enc}</{prefix}{root}>"
+
+
+class TestGeometryAgreesWithTheIsmrmrdHeaderOwner:
+    """The geometry parser against ``spectramr_io.ismrmrd_header``, the header's one owner."""
+
+    @pytest.mark.parametrize("prefix", ["", "ns0:"])
+    def test_spacing_equals_the_owners_recon_fields(self, prefix) -> None:
+        from spectramr.data.ismrmrd_header import read_ismrmrd_header
+
+        text = _reconspace_header(prefix)
+        fields = read_ismrmrd_header(text)
+        (mx, my, _mz), (fx, fy, fz) = fields["recon_matrix"], fields["recon_fov_mm"]
+        geom = parse_ismrmrd_geometry(text.encode(), n_slices=18, rows=my, cols=mx)
+        assert (geom.col_mm, geom.row_mm, geom.slice_mm) == pytest.approx((fx / mx, fy / my, fz))
+        assert (geom.recon_rows, geom.recon_cols) == (my, mx)
+
+    def test_a_header_held_in_a_one_element_array_reads(self) -> None:
+        raw = np.array([_reconspace_header().encode()])
+        assert parse_ismrmrd_geometry(raw, n_slices=18, rows=256, cols=256).col_mm == pytest.approx(240 / 256)
+
+    @pytest.mark.parametrize(
+        "recon",
+        [
+            "",
+            "<matrixSize><x>256</x><y>256</y><z>1</z></matrixSize>",
+            "<matrixSize><x>256</x><y>256</y></matrixSize>"
+            "<fieldOfView_mm><x>240</x><y>240</y><z>5</z></fieldOfView_mm>",
+            "<matrixSize><x>wide</x><y>256</y><z>1</z></matrixSize>"
+            "<fieldOfView_mm><x>240</x><y>240</y><z>5</z></fieldOfView_mm>",
+        ],
+        ids=["empty", "no_fov", "matrix_without_z", "non_numeric"],
+    )
+    def test_an_incomplete_reconspace_raises(self, recon) -> None:
+        with pytest.raises(GeometryUnavailableError):
+            parse_ismrmrd_geometry(_reconspace_header(recon=recon), n_slices=18, rows=256, cols=256)
+
+    def test_a_root_other_than_ismrmrd_header_raises(self) -> None:
+        with pytest.raises(GeometryUnavailableError, match="not ISMRMRD"):
+            parse_ismrmrd_geometry(_reconspace_header(root="header"), n_slices=18, rows=256, cols=256)

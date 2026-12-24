@@ -1,0 +1,1120 @@
+{
+ "4d": {
+  "cartesian_lines|per_timepoint=False": {
+   "ones": 1152,
+   "sha": "6736a764d6596c693408",
+   "shape": [
+    3,
+    2,
+    32,
+    24
+   ]
+  },
+  "cartesian_lines|per_timepoint=True": {
+   "ones": 1152,
+   "sha": "6736a764d6596c693408",
+   "shape": [
+    3,
+    2,
+    32,
+    24
+   ]
+  }
+ },
+ "bins": {
+  "cols": [
+   0,
+   1,
+   3,
+   4,
+   5,
+   7,
+   8,
+   9,
+   10,
+   12,
+   13,
+   14,
+   16,
+   17,
+   18,
+   20,
+   20
+  ],
+  "rows": [
+   0,
+   1,
+   5,
+   10,
+   16,
+   23,
+   28,
+   32,
+   32,
+   32,
+   28,
+   23,
+   16,
+   10,
+   5,
+   1,
+   0
+  ]
+ },
+ "masks": {
+  "cartesian_lines|3x48x40|R2|s0": {
+   "ones": 960,
+   "sha": "1ea7737b45445b2ac92d",
+   "shape": [
+    48,
+    40
+   ]
+  },
+  "cartesian_lines|3x48x40|R2|s7": {
+   "ones": 960,
+   "sha": "9c362ecfefe0d60ce079",
+   "shape": [
+    48,
+    40
+   ]
+  },
+  "cartesian_lines|3x48x40|R4|s0": {
+   "ones": 480,
+   "sha": "e9038c8fb326ec2da6f4",
+   "shape": [
+    48,
+    40
+   ]
+  },
+  "cartesian_lines|3x48x40|R4|s7": {
+   "ones": 480,
+   "sha": "ff761a4c2662dafb1fdd",
+   "shape": [
+    48,
+    40
+   ]
+  },
+  "cartesian_lines|3x48x40|R8|s0": {
+   "ones": 240,
+   "sha": "437f0a133ce009a76b9f",
+   "shape": [
+    48,
+    40
+   ]
+  },
+  "cartesian_lines|3x48x40|R8|s7": {
+   "ones": 240,
+   "sha": "1021fa9e1bb0ec96c7da",
+   "shape": [
+    48,
+    40
+   ]
+  },
+  "cartesian_lines|64x64|R2|s0": {
+   "ones": 2048,
+   "sha": "22dd69c66b6182971dd3",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "cartesian_lines|64x64|R2|s7": {
+   "ones": 2048,
+   "sha": "bfeda654c86422d4dae7",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "cartesian_lines|64x64|R4|s0": {
+   "ones": 1024,
+   "sha": "49037632d7e17b519c75",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "cartesian_lines|64x64|R4|s7": {
+   "ones": 1024,
+   "sha": "c922cde9b150923679e4",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "cartesian_lines|64x64|R8|s0": {
+   "ones": 512,
+   "sha": "c0bb4c4e18ef445eda3f",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "cartesian_lines|64x64|R8|s7": {
+   "ones": 512,
+   "sha": "5e40891192a35c2a1af0",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "cartesian_peripheral|3x48x40|R2|s0": {
+   "ones": 2640,
+   "sha": "e9e01a9b2efd7582c9de",
+   "shape": [
+    3,
+    48,
+    40
+   ]
+  },
+  "cartesian_peripheral|3x48x40|R2|s7": {
+   "ones": 2640,
+   "sha": "e9e01a9b2efd7582c9de",
+   "shape": [
+    3,
+    48,
+    40
+   ]
+  },
+  "cartesian_peripheral|3x48x40|R4|s0": {
+   "ones": 1320,
+   "sha": "2668823ac42628a30188",
+   "shape": [
+    3,
+    48,
+    40
+   ]
+  },
+  "cartesian_peripheral|3x48x40|R4|s7": {
+   "ones": 1320,
+   "sha": "2668823ac42628a30188",
+   "shape": [
+    3,
+    48,
+    40
+   ]
+  },
+  "cartesian_peripheral|3x48x40|R8|s0": {
+   "ones": 720,
+   "sha": "9cf9f51723160915aa55",
+   "shape": [
+    3,
+    48,
+    40
+   ]
+  },
+  "cartesian_peripheral|3x48x40|R8|s7": {
+   "ones": 720,
+   "sha": "9cf9f51723160915aa55",
+   "shape": [
+    3,
+    48,
+    40
+   ]
+  },
+  "cartesian_peripheral|64x64|R2|s0": {
+   "ones": 1920,
+   "sha": "933b5e51a37f85e5aa26",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "cartesian_peripheral|64x64|R2|s7": {
+   "ones": 1920,
+   "sha": "933b5e51a37f85e5aa26",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "cartesian_peripheral|64x64|R4|s0": {
+   "ones": 960,
+   "sha": "dca1a4778c47724a1281",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "cartesian_peripheral|64x64|R4|s7": {
+   "ones": 960,
+   "sha": "dca1a4778c47724a1281",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "cartesian_peripheral|64x64|R8|s0": {
+   "ones": 512,
+   "sha": "990e4d1bd264b828dd44",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "cartesian_peripheral|64x64|R8|s7": {
+   "ones": 512,
+   "sha": "990e4d1bd264b828dd44",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "equispaced|3x48x40|R2|s0": {
+   "ones": 1000,
+   "sha": "2b1fd5a425299e706c38",
+   "shape": [
+    48,
+    40
+   ]
+  },
+  "equispaced|3x48x40|R2|s7": {
+   "ones": 1000,
+   "sha": "2b1fd5a425299e706c38",
+   "shape": [
+    48,
+    40
+   ]
+  },
+  "equispaced|3x48x40|R4|s0": {
+   "ones": 560,
+   "sha": "919f191f884e492305e9",
+   "shape": [
+    48,
+    40
+   ]
+  },
+  "equispaced|3x48x40|R4|s7": {
+   "ones": 560,
+   "sha": "919f191f884e492305e9",
+   "shape": [
+    48,
+    40
+   ]
+  },
+  "equispaced|3x48x40|R8|s0": {
+   "ones": 320,
+   "sha": "60dbdf547e4648d0d84b",
+   "shape": [
+    48,
+    40
+   ]
+  },
+  "equispaced|3x48x40|R8|s7": {
+   "ones": 320,
+   "sha": "60dbdf547e4648d0d84b",
+   "shape": [
+    48,
+    40
+   ]
+  },
+  "equispaced|64x64|R2|s0": {
+   "ones": 2240,
+   "sha": "a57b1ed8e6047aac40bf",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "equispaced|64x64|R2|s7": {
+   "ones": 2240,
+   "sha": "a57b1ed8e6047aac40bf",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "equispaced|64x64|R4|s0": {
+   "ones": 1280,
+   "sha": "6a435963d20d96dc4e29",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "equispaced|64x64|R4|s7": {
+   "ones": 1280,
+   "sha": "6a435963d20d96dc4e29",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "equispaced|64x64|R8|s0": {
+   "ones": 768,
+   "sha": "dc5a7d94b28c98b93d66",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "equispaced|64x64|R8|s7": {
+   "ones": 768,
+   "sha": "dc5a7d94b28c98b93d66",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "gaussian|3x48x40|R2|s0": {
+   "ones": 960,
+   "sha": "244b13e087413cd9d3ff",
+   "shape": [
+    48,
+    40
+   ]
+  },
+  "gaussian|3x48x40|R2|s7": {
+   "ones": 960,
+   "sha": "d40db4fb2814c0e59720",
+   "shape": [
+    48,
+    40
+   ]
+  },
+  "gaussian|3x48x40|R4|s0": {
+   "ones": 480,
+   "sha": "fa52caae2a5ab94051b4",
+   "shape": [
+    48,
+    40
+   ]
+  },
+  "gaussian|3x48x40|R4|s7": {
+   "ones": 480,
+   "sha": "14e6bae5b20267e8308a",
+   "shape": [
+    48,
+    40
+   ]
+  },
+  "gaussian|3x48x40|R8|s0": {
+   "ones": 240,
+   "sha": "f09421835d4b08a8cbf9",
+   "shape": [
+    48,
+    40
+   ]
+  },
+  "gaussian|3x48x40|R8|s7": {
+   "ones": 240,
+   "sha": "db5bc9a02e3c521daefb",
+   "shape": [
+    48,
+    40
+   ]
+  },
+  "gaussian|64x64|R2|s0": {
+   "ones": 2048,
+   "sha": "77fa75e13a7e5b022302",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "gaussian|64x64|R2|s7": {
+   "ones": 2048,
+   "sha": "fac266e3be04dba67a93",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "gaussian|64x64|R4|s0": {
+   "ones": 1024,
+   "sha": "d87e6d8b652fc66c5d24",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "gaussian|64x64|R4|s7": {
+   "ones": 1024,
+   "sha": "7e00b992f0623057c00c",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "gaussian|64x64|R8|s0": {
+   "ones": 512,
+   "sha": "1f24164991ada74ea855",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "gaussian|64x64|R8|s7": {
+   "ones": 512,
+   "sha": "0c8cce450ee6c5af718c",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "radial|3x48x40|R2|s0": {
+   "ones": 2679,
+   "sha": "e1e345c44a491d640d4b",
+   "shape": [
+    3,
+    48,
+    40
+   ]
+  },
+  "radial|3x48x40|R2|s7": {
+   "ones": 2679,
+   "sha": "e1e345c44a491d640d4b",
+   "shape": [
+    3,
+    48,
+    40
+   ]
+  },
+  "radial|3x48x40|R4|s0": {
+   "ones": 1473,
+   "sha": "05b0de682c49f28376f4",
+   "shape": [
+    3,
+    48,
+    40
+   ]
+  },
+  "radial|3x48x40|R4|s7": {
+   "ones": 1473,
+   "sha": "05b0de682c49f28376f4",
+   "shape": [
+    3,
+    48,
+    40
+   ]
+  },
+  "radial|3x48x40|R8|s0": {
+   "ones": 753,
+   "sha": "0a4707b7efa251c9bfa7",
+   "shape": [
+    3,
+    48,
+    40
+   ]
+  },
+  "radial|3x48x40|R8|s7": {
+   "ones": 753,
+   "sha": "0a4707b7efa251c9bfa7",
+   "shape": [
+    3,
+    48,
+    40
+   ]
+  },
+  "radial|64x64|R2|s0": {
+   "ones": 1639,
+   "sha": "6bf12f2833f28dae2bcf",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "radial|64x64|R2|s7": {
+   "ones": 1639,
+   "sha": "6bf12f2833f28dae2bcf",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "radial|64x64|R4|s0": {
+   "ones": 907,
+   "sha": "3f46024fb9c341a55eb0",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "radial|64x64|R4|s7": {
+   "ones": 907,
+   "sha": "3f46024fb9c341a55eb0",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "radial|64x64|R8|s0": {
+   "ones": 451,
+   "sha": "49c9b5cd16ad74d9901b",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "radial|64x64|R8|s7": {
+   "ones": 451,
+   "sha": "49c9b5cd16ad74d9901b",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "random|3x48x40|R2|s0": {
+   "ones": 960,
+   "sha": "95e0e2ffe3e5d00f6843",
+   "shape": [
+    48,
+    40
+   ]
+  },
+  "random|3x48x40|R2|s7": {
+   "ones": 960,
+   "sha": "cf5d00bf9ad879309af1",
+   "shape": [
+    48,
+    40
+   ]
+  },
+  "random|3x48x40|R4|s0": {
+   "ones": 480,
+   "sha": "c8f2acba3e126294153f",
+   "shape": [
+    48,
+    40
+   ]
+  },
+  "random|3x48x40|R4|s7": {
+   "ones": 480,
+   "sha": "0b6b11aa1b7247c153d7",
+   "shape": [
+    48,
+    40
+   ]
+  },
+  "random|3x48x40|R8|s0": {
+   "ones": 240,
+   "sha": "63e9a56f35d4944e6aa9",
+   "shape": [
+    48,
+    40
+   ]
+  },
+  "random|3x48x40|R8|s7": {
+   "ones": 240,
+   "sha": "741a35b3654a37effbe4",
+   "shape": [
+    48,
+    40
+   ]
+  },
+  "random|64x64|R2|s0": {
+   "ones": 2048,
+   "sha": "043b1643a21ccb9936d1",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "random|64x64|R2|s7": {
+   "ones": 2048,
+   "sha": "f44177c3547396959ce9",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "random|64x64|R4|s0": {
+   "ones": 1024,
+   "sha": "db88f3d3977cdc76a98a",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "random|64x64|R4|s7": {
+   "ones": 1024,
+   "sha": "5d2e2be0c4522063391e",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "random|64x64|R8|s0": {
+   "ones": 512,
+   "sha": "94fe5f89a966725a2c83",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "random|64x64|R8|s7": {
+   "ones": 512,
+   "sha": "3ec107025c3dd65dea0b",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "sle_kappa|3x48x40|R2|s0": {
+   "ones": 2880,
+   "sha": "c8cd783a1c99cfda3c18",
+   "shape": [
+    3,
+    48,
+    40
+   ]
+  },
+  "sle_kappa|3x48x40|R2|s7": {
+   "ones": 2880,
+   "sha": "93872c9a0f61671807f5",
+   "shape": [
+    3,
+    48,
+    40
+   ]
+  },
+  "sle_kappa|3x48x40|R4|s0": {
+   "ones": 1440,
+   "sha": "03998c7d3f8550427300",
+   "shape": [
+    3,
+    48,
+    40
+   ]
+  },
+  "sle_kappa|3x48x40|R4|s7": {
+   "ones": 1440,
+   "sha": "0c14a6334f7a3aaa3853",
+   "shape": [
+    3,
+    48,
+    40
+   ]
+  },
+  "sle_kappa|3x48x40|R8|s0": {
+   "ones": 720,
+   "sha": "756fcee6d500b3d842dc",
+   "shape": [
+    3,
+    48,
+    40
+   ]
+  },
+  "sle_kappa|3x48x40|R8|s7": {
+   "ones": 720,
+   "sha": "ab3226c3eea5fd090dde",
+   "shape": [
+    3,
+    48,
+    40
+   ]
+  },
+  "sle_kappa|64x64|R2|s0": {
+   "ones": 2048,
+   "sha": "7e3b525f637edc27042d",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "sle_kappa|64x64|R2|s7": {
+   "ones": 2048,
+   "sha": "6d93fabd3c72ac8ca930",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "sle_kappa|64x64|R4|s0": {
+   "ones": 1024,
+   "sha": "53576a159cd0b7b57700",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "sle_kappa|64x64|R4|s7": {
+   "ones": 1024,
+   "sha": "2e78542930c4ab8f4969",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "sle_kappa|64x64|R8|s0": {
+   "ones": 512,
+   "sha": "c11cd7d262d5988ee08c",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "sle_kappa|64x64|R8|s7": {
+   "ones": 512,
+   "sha": "9fd27df30c117fd9b359",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "spiral|3x48x40|R2|s0": {
+   "ones": 1683,
+   "sha": "d5d36ce42140b092ef34",
+   "shape": [
+    3,
+    48,
+    40
+   ]
+  },
+  "spiral|3x48x40|R2|s7": {
+   "ones": 1683,
+   "sha": "d5d36ce42140b092ef34",
+   "shape": [
+    3,
+    48,
+    40
+   ]
+  },
+  "spiral|3x48x40|R4|s0": {
+   "ones": 1617,
+   "sha": "cef9bad3d44375166d19",
+   "shape": [
+    3,
+    48,
+    40
+   ]
+  },
+  "spiral|3x48x40|R4|s7": {
+   "ones": 1617,
+   "sha": "cef9bad3d44375166d19",
+   "shape": [
+    3,
+    48,
+    40
+   ]
+  },
+  "spiral|3x48x40|R8|s0": {
+   "ones": 1380,
+   "sha": "11d3d4bced85b19aeeb9",
+   "shape": [
+    3,
+    48,
+    40
+   ]
+  },
+  "spiral|3x48x40|R8|s7": {
+   "ones": 1380,
+   "sha": "11d3d4bced85b19aeeb9",
+   "shape": [
+    3,
+    48,
+    40
+   ]
+  },
+  "spiral|64x64|R2|s0": {
+   "ones": 2221,
+   "sha": "4ee11a9f34ee80595980",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "spiral|64x64|R2|s7": {
+   "ones": 2221,
+   "sha": "4ee11a9f34ee80595980",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "spiral|64x64|R4|s0": {
+   "ones": 1301,
+   "sha": "35097629d694afdc7a44",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "spiral|64x64|R4|s7": {
+   "ones": 1301,
+   "sha": "35097629d694afdc7a44",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "spiral|64x64|R8|s0": {
+   "ones": 665,
+   "sha": "be643f8552dd94e5e6a1",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "spiral|64x64|R8|s7": {
+   "ones": 665,
+   "sha": "be643f8552dd94e5e6a1",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "uniform_cartesian|3x48x40|R2|s0": {
+   "ones": 960,
+   "sha": "1ea7737b45445b2ac92d",
+   "shape": [
+    48,
+    40
+   ]
+  },
+  "uniform_cartesian|3x48x40|R2|s7": {
+   "ones": 960,
+   "sha": "9c362ecfefe0d60ce079",
+   "shape": [
+    48,
+    40
+   ]
+  },
+  "uniform_cartesian|3x48x40|R4|s0": {
+   "ones": 480,
+   "sha": "e9038c8fb326ec2da6f4",
+   "shape": [
+    48,
+    40
+   ]
+  },
+  "uniform_cartesian|3x48x40|R4|s7": {
+   "ones": 480,
+   "sha": "ff761a4c2662dafb1fdd",
+   "shape": [
+    48,
+    40
+   ]
+  },
+  "uniform_cartesian|3x48x40|R8|s0": {
+   "ones": 240,
+   "sha": "437f0a133ce009a76b9f",
+   "shape": [
+    48,
+    40
+   ]
+  },
+  "uniform_cartesian|3x48x40|R8|s7": {
+   "ones": 240,
+   "sha": "1021fa9e1bb0ec96c7da",
+   "shape": [
+    48,
+    40
+   ]
+  },
+  "uniform_cartesian|64x64|R2|s0": {
+   "ones": 2048,
+   "sha": "22dd69c66b6182971dd3",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "uniform_cartesian|64x64|R2|s7": {
+   "ones": 2048,
+   "sha": "bfeda654c86422d4dae7",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "uniform_cartesian|64x64|R4|s0": {
+   "ones": 1024,
+   "sha": "49037632d7e17b519c75",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "uniform_cartesian|64x64|R4|s7": {
+   "ones": 1024,
+   "sha": "c922cde9b150923679e4",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "uniform_cartesian|64x64|R8|s0": {
+   "ones": 512,
+   "sha": "c0bb4c4e18ef445eda3f",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "uniform_cartesian|64x64|R8|s7": {
+   "ones": 512,
+   "sha": "5e40891192a35c2a1af0",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "variable_density|3x48x40|R2|s0": {
+   "ones": 960,
+   "sha": "a305e47463f9f6e2e527",
+   "shape": [
+    48,
+    40
+   ]
+  },
+  "variable_density|3x48x40|R2|s7": {
+   "ones": 960,
+   "sha": "9c362ecfefe0d60ce079",
+   "shape": [
+    48,
+    40
+   ]
+  },
+  "variable_density|3x48x40|R4|s0": {
+   "ones": 480,
+   "sha": "e9038c8fb326ec2da6f4",
+   "shape": [
+    48,
+    40
+   ]
+  },
+  "variable_density|3x48x40|R4|s7": {
+   "ones": 480,
+   "sha": "ff761a4c2662dafb1fdd",
+   "shape": [
+    48,
+    40
+   ]
+  },
+  "variable_density|3x48x40|R8|s0": {
+   "ones": 240,
+   "sha": "437f0a133ce009a76b9f",
+   "shape": [
+    48,
+    40
+   ]
+  },
+  "variable_density|3x48x40|R8|s7": {
+   "ones": 240,
+   "sha": "b8b0374d0740af580235",
+   "shape": [
+    48,
+    40
+   ]
+  },
+  "variable_density|64x64|R2|s0": {
+   "ones": 2048,
+   "sha": "3fa3fd72b7c06970f2fc",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "variable_density|64x64|R2|s7": {
+   "ones": 2048,
+   "sha": "28e36311cc8f1cbd775a",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "variable_density|64x64|R4|s0": {
+   "ones": 1024,
+   "sha": "49037632d7e17b519c75",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "variable_density|64x64|R4|s7": {
+   "ones": 1024,
+   "sha": "c922cde9b150923679e4",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "variable_density|64x64|R8|s0": {
+   "ones": 512,
+   "sha": "c0bb4c4e18ef445eda3f",
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "variable_density|64x64|R8|s7": {
+   "ones": 512,
+   "sha": "5e40891192a35c2a1af0",
+   "shape": [
+    64,
+    64
+   ]
+  }
+ },
+ "pdf": {
+  "vd|32": {
+   "abs_sum": 1.0,
+   "dtype": "torch.float64",
+   "ramp_sum": 0.03225806451612904,
+   "shape": [
+    32
+   ],
+   "sq_sum": 0.07184150509943374,
+   "sum": 1.0
+  },
+  "vd|65": {
+   "abs_sum": 1.0,
+   "dtype": "torch.float64",
+   "ramp_sum": -9.75781955236954e-19,
+   "shape": [
+    65
+   ],
+   "sq_sum": 0.03576642588581945,
+   "sum": 1.0
+  }
+ },
+ "poisson": {
+  "s0|slope0.0": {
+   "ones": 132,
+   "sha": "d2219f08cd2ec9cc20f7",
+   "shape": [
+    40,
+    36
+   ]
+  },
+  "s0|slope1.5": {
+   "ones": 40,
+   "sha": "6bfe91170f9d11671b61",
+   "shape": [
+    40,
+    36
+   ]
+  },
+  "s7|slope0.0": {
+   "ones": 129,
+   "sha": "f2c4e50d3763879f563d",
+   "shape": [
+    40,
+    36
+   ]
+  },
+  "s7|slope1.5": {
+   "ones": 41,
+   "sha": "7667468d7b06b8b92666",
+   "shape": [
+    40,
+    36
+   ]
+  }
+ },
+ "sle": {
+  "kappa2": {
+   "ones": 480,
+   "sha": "f507175ab8a4b39e0794",
+   "shape": [
+    48,
+    40
+   ]
+  },
+  "kappa4": {
+   "message": "sle_kappa draws kappa=2 with no extra options, got kappa=4.0, []",
+   "raises": "ValueError"
+  }
+ }
+}

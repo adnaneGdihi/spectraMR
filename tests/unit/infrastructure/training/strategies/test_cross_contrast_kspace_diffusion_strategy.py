@@ -32,6 +32,7 @@ import pytest
 import torch
 
 from spectramr.infrastructure.physics.fft_ops import ifft2c
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.cross_contrast_kspace_diffusion_strategy import (
     CrossContrastKspaceDiffusionStrategy,
 )
@@ -59,6 +60,7 @@ def _identity_gen() -> _RecordingGen:
 
 def _make_strategy(gen: _RecordingGen) -> CrossContrastKspaceDiffusionStrategy:
     s = CrossContrastKspaceDiffusionStrategy.__new__(CrossContrastKspaceDiffusionStrategy)
+    s.loop_state = LoopState()
     s.env = types.SimpleNamespace(generator=gen)
     return s
 
@@ -454,7 +456,13 @@ def test_it_declares_its_own_loss_ownership() -> None:
 
 def _image_cfg(weight: float) -> types.SimpleNamespace:
     entry = types.SimpleNamespace(name="l1", weight=weight, enabled=True, role="target")
-    return types.SimpleNamespace(losses=types.SimpleNamespace(image_losses=[entry]))
+    return types.SimpleNamespace(
+        losses=types.SimpleNamespace(
+            image_losses=[entry],
+            # past warm-up: l1 is warm-up gated by default and the fold obeys the gate
+            reconstruction=types.SimpleNamespace(warmup_iterations=0, warmup_losses=None),
+        )
+    )
 
 
 class _RecordingLoss:

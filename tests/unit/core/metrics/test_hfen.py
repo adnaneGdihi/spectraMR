@@ -92,12 +92,6 @@ class TestHFENMetric:
         score = compute_metric("hfen", x, x)
         assert score == pytest.approx(0.0, abs=1e-5)
 
-    def test_registry_alias_resolution(self):
-        """HFEN aliases should resolve."""
-        for alias in ["HFEN", "HighFrequencyErrorNorm"]:
-            metric = get_metric(alias)
-            assert isinstance(metric, HFENMetric)
-
     def test_multichannel_input(self):
         """Multi-channel inputs should work."""
         hfen = HFENMetric()
@@ -106,3 +100,48 @@ class TestHFENMetric:
         score = hfen(pred, target)
         assert isinstance(score, torch.Tensor) and score.dim() == 0
         assert score >= 0
+
+
+class TestHFENPerSlice:
+    """Each slice is its own ratio; the batch value is the mean of the slices' ratios."""
+
+    @staticmethod
+    def _slices() -> torch.Tensor:
+        g = torch.Generator().manual_seed(0)
+        return torch.rand(2, 1, 32, 32, generator=g)
+
+    def test_scaled_prediction_scores_abs_c_minus_one_per_slice(self):
+        target = self._slices()
+        scale = torch.tensor([0.5, 1.75]).view(2, 1, 1, 1)
+        score = HFENMetric()(scale * target, target)
+        assert float(score) == pytest.approx((0.5 + 0.75) / 2, rel=1e-5)
+
+    def test_zero_prediction_scores_one(self):
+        target = self._slices()
+        assert float(HFENMetric()(torch.zeros_like(target), target)) == pytest.approx(1.0, rel=1e-6)
+
+    def test_a_slice_does_not_depend_on_its_batch_mate(self):
+        """The old ratio of batch sums weighted a slice by its LoG energy: a dim slice moved."""
+        target = self._slices()
+        target[1] *= 0.1  # a dim batch-mate
+        pred = target + 0.05 * torch.randn(target.shape, generator=torch.Generator().manual_seed(1))
+        metric = HFENMetric()
+        alone = [float(metric(pred[i : i + 1], target[i : i + 1])) for i in range(2)]
+        assert float(metric(pred, target)) == pytest.approx(sum(alone) / 2, rel=1e-5)
+        pooled = (metric._apply_log(pred) - metric._apply_log(target)).abs().sum() / metric._apply_log(
+            target
+        ).abs().sum()
+        assert float(pooled) != pytest.approx(sum(alone) / 2, rel=1e-2)
+
+    def test_zero_target_is_nan_and_drops_out_of_a_mixed_batch(self):
+        target = self._slices()
+        pred = target * 1.5
+        zero_batch = HFENMetric()(pred, torch.zeros_like(target))
+        assert torch.isnan(zero_batch)
+        target[0] = 0.0
+        assert float(HFENMetric()(pred, target)) == pytest.approx(0.5, rel=1e-5)
+
+    def test_depth_last_volume_is_scored_per_depth_slice(self):
+        target = self._slices().permute(1, 2, 3, 0).unsqueeze(0)  # [1, 1, H, W, D=2]
+        scale = torch.tensor([0.5, 1.75])
+        assert float(HFENMetric()(target * scale, target)) == pytest.approx(0.625, rel=1e-5)

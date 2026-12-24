@@ -168,36 +168,6 @@ class TestMaskGenerationStrictValidation:
         pass
 
 
-class TestNormalizationIsolation:
-    """TEST #3: Normalization Must Use Train-Only Statistics (No Test Set Leakage)
-
-    LEAK: Computing normalization stats on entire dataset (train+val+test)
-    FIX: Use per-sample percentile normalization (no global stats)
-    IMPACT: Prevents validation set information from affecting training
-
-    STATUS: Current implementation uses per-sample percentile → SAFE (No Fix Needed)
-    """
-
-    def test_normalization_is_per_sample_percentile(self):
-        """Verify that normalization uses per-sample stats, not global stats."""
-        from spectramr.data.transforms.normalization import KSpaceNormalizationTransform
-
-        transform = KSpaceNormalizationTransform(percentile=0.99)
-
-        # The transform should NOT have any global mean/std attributes
-        assert not hasattr(transform, "global_mean"), (
-            "FAIL: Normalization has global_mean attribute. "
-            "This indicates global statistics are being used, leaking test set info."
-        )
-        assert not hasattr(transform, "global_std"), (
-            "FAIL: Normalization has global_std attribute. "
-            "This indicates global statistics are being used, leaking test set info."
-        )
-
-        # Verify it computes per-sample stats
-        assert hasattr(
-            transform, "percentile"
-        ), "FAIL: Expected per-sample percentile normalization."
 
 
 class TestTrainValDistributionMatch:

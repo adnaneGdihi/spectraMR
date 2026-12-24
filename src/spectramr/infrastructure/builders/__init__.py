@@ -14,7 +14,7 @@ what that stack and the data layer actually consume:
 
   - Phase 0 (core): ``BuilderBase``, ``FluentBuilder``, ``DirectorBuilder``,
     ``BuilderRegistry``
-  - Phase 1 (leaf): model, optimizer, data, physics and adapter builders
+  - Phase 1 (leaf): model, optimizer and adapter builders
   - Phase 2 (directors): ``DataPipelineDirector`` (the data SSOT, ``pipelines/make.py``)
 
 Loss construction is **not** here: the single owner is
@@ -38,12 +38,6 @@ from spectramr.infrastructure.builders.core.base_builder import (
     FluentBuilder,
 )
 
-# Data builders
-from spectramr.infrastructure.builders.leaf.data_builders import (
-    DataLoaderBuilder,
-    DatasetBuilder,
-)
-
 # Phase 1: Leaf Component Builders
 # Model builders
 from spectramr.infrastructure.builders.leaf.model_builders import (
@@ -56,14 +50,6 @@ from spectramr.infrastructure.builders.leaf.model_builders import (
 # Optimizer builders
 from spectramr.infrastructure.builders.leaf.optimizer_builders import (
     OptimizerBuilder,
-)
-
-# Physics builders
-from spectramr.infrastructure.builders.leaf.physics_builders import (
-    DataConsistencyBuilder,
-    FFTBuilder,
-    MaskBuilder,
-    PhysicsBuilder,
 )
 from spectramr.infrastructure.builders.registry import BuilderRegistry
 
@@ -80,12 +66,4 @@ __all__ = [
     "DecoderBuilder",
     # Phase 1: Optimizer Builders
     "OptimizerBuilder",
-    # Phase 1: Data Builders
-    "DatasetBuilder",
-    "DataLoaderBuilder",
-    # Phase 1: Physics Builders
-    "FFTBuilder",
-    "MaskBuilder",
-    "DataConsistencyBuilder",
-    "PhysicsBuilder",
 ]

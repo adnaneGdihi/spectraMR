@@ -19,6 +19,12 @@ import torch
 from spectramr.models.diffusion import cold_mri_sampler  # noqa: F401
 from spectramr.models.diffusion.cold_mri_sampler import ColdMRISampler
 from spectramr.models.diffusion.samplers import SamplerRegistry, get_sampler
+from tests.unit.models.diffusion._sampler_over_process import with_process
+
+
+def _stub(num_timesteps: int, **process: float) -> Mock:
+    """A mock denoiser carrying the forward process the sampler reuses."""
+    return with_process(Mock(), num_timesteps, **process)
 
 
 def test_cold_mri_is_registered() -> None:
@@ -27,10 +33,9 @@ def test_cold_mri_is_registered() -> None:
     assert SamplerRegistry.get_class("cold_mri") is ColdMRISampler
 
 
-def test_cold_mri_alias_is_registered() -> None:
-    """The ``ColdMRI`` alias dispatches to the same class."""
-    assert SamplerRegistry.is_registered("ColdMRI")
-    assert SamplerRegistry.get_class("ColdMRI") is ColdMRISampler
+def test_cold_mri_has_one_name() -> None:
+    """The ``ColdMRI`` class-name spelling is not a second name."""
+    assert not SamplerRegistry.is_registered("ColdMRI")
 
 
 def test_get_sampler_returns_object_with_sample_method() -> None:
@@ -38,12 +43,13 @@ def test_get_sampler_returns_object_with_sample_method() -> None:
     sampler = get_sampler(
         "cold_mri",
         kspace_log_scaled=False,
-        model=Mock(),
+        model=_stub(10),
         num_timesteps=10,
     )
     assert isinstance(sampler, ColdMRISampler)
     assert hasattr(sampler, "sample")
     assert callable(sampler.sample)
+    assert sampler.diffusion is sampler._diffusion
 
 
 def test_constructor_forwards_kwargs() -> None:
@@ -51,7 +57,7 @@ def test_constructor_forwards_kwargs() -> None:
     sampler = get_sampler(
         "cold_mri",
         kspace_log_scaled=False,
-        model=Mock(),
+        model=_stub(7, max_acceleration=4.0, center_fraction=0.08),
         num_timesteps=7,
         max_acceleration=4.0,
         center_fraction=0.08,
@@ -71,7 +77,7 @@ def test_reverse_mode_kwargs_forwarded() -> None:
     sampler = get_sampler(
         "cold_mri",
         kspace_log_scaled=False,
-        model=Mock(),
+        model=_stub(7),
         num_timesteps=7,
         reverse_mode="replace_freeze",
         reverse_clip_ratio=2.5,
@@ -83,7 +89,7 @@ def test_reverse_mode_kwargs_forwarded() -> None:
 
 def test_reverse_mode_defaults_to_additive() -> None:
     """Omitting the knob preserves the legacy additive loop (no behavior change)."""
-    sampler = get_sampler("cold_mri", model=Mock(), num_timesteps=7, kspace_log_scaled=False)
+    sampler = get_sampler("cold_mri", model=_stub(7), num_timesteps=7, kspace_log_scaled=False)
     assert sampler._diffusion.reverse_mode == "additive"
 
 
@@ -111,7 +117,7 @@ def _make_sampler(num_timesteps: int = 10) -> ColdMRISampler:
     """A registry-resolved sampler whose wrapped diffusion can be spied on."""
     return get_sampler(
         "cold_mri",
-        model=Mock(),
+        model=_stub(num_timesteps),
         num_timesteps=num_timesteps,
         kspace_log_scaled=False,
     )
@@ -220,7 +226,7 @@ def test_sampler_determinism_kwargs_reach_the_wrapped_diffusion() -> None:
     sampler = get_sampler(
         "cold_mri",
         kspace_log_scaled=False,
-        model=Mock(),
+        model=_stub(7),
         num_timesteps=7,
         sampler_sigma=0.25,
         sampler_seed=11,
@@ -243,7 +249,7 @@ def test_sampler_determinism_kwargs_default_to_the_deterministic_sampler() -> No
 def test_illegal_sampler_sigma_is_refused_at_construction() -> None:
     with pytest.raises(ValueError, match="sampler_sigma"):
         get_sampler(
-            "cold_mri", kspace_log_scaled=False, model=Mock(), num_timesteps=7, sampler_sigma=-1.0
+            "cold_mri", kspace_log_scaled=False, model=_stub(7), num_timesteps=7, sampler_sigma=-1.0
         )
 
 
@@ -314,12 +320,12 @@ def test_measured_lines_defaults_to_full_support() -> None:
 def test_integrity_check_reaches_the_wrapped_diffusion() -> None:
     """A wrapper that dropped the argument would construct with the check off."""
     sampler = get_sampler(
-        "cold_mri", kspace_log_scaled=False, model=Mock(), num_timesteps=7, integrity_check="raise"
+        "cold_mri", kspace_log_scaled=False, model=_stub(7), num_timesteps=7, integrity_check="raise"
     )
     assert sampler._diffusion.integrity_check == "raise"
     with pytest.raises(ValueError, match="reverse_integrity_check"):
         get_sampler(
-            "cold_mri", kspace_log_scaled=False, model=Mock(), num_timesteps=7, integrity_check="x"
+            "cold_mri", kspace_log_scaled=False, model=_stub(7), num_timesteps=7, integrity_check="x"
         )
 
 
@@ -328,7 +334,7 @@ def test_reverse_physics_reaches_the_wrapped_diffusion() -> None:
     sampler = get_sampler(
         "cold_mri",
         kspace_log_scaled=False,
-        model=Mock(),
+        model=_stub(7),
         num_timesteps=7,
         reverse_mode="support_ordered_dc",
         dc_method="noise_adaptive",
@@ -344,7 +350,7 @@ def test_reverse_physics_reaches_the_wrapped_diffusion() -> None:
     unconstrained = get_sampler(
         "cold_mri",
         kspace_log_scaled=False,
-        model=Mock(),
+        model=_stub(7),
         num_timesteps=7,
         reverse_mode="replace_freeze_dc",
         reverse_dc="unconstrained",
@@ -352,7 +358,7 @@ def test_reverse_physics_reaches_the_wrapped_diffusion() -> None:
     assert unconstrained._diffusion.physics.reverse_dc == "unconstrained"
     with pytest.raises(ValueError, match="reverse_projection"):
         get_sampler(
-            "cold_mri", kspace_log_scaled=False, model=Mock(), num_timesteps=7, projection="grappa"
+            "cold_mri", kspace_log_scaled=False, model=_stub(7), num_timesteps=7, projection="grappa"
         )
 
 
@@ -366,7 +372,7 @@ def test_refine_alpha_reaches_the_wrapped_diffusion() -> None:
         get_sampler(
             "cold_mri",
             kspace_log_scaled=False,
-            model=Mock(),
+            model=_stub(7),
             num_timesteps=7,
             reverse_mode="replace_freeze_dc",
             refine_alpha=0.5,
@@ -386,3 +392,28 @@ def test_an_undeclared_step_count_is_the_shared_default_not_the_horizon() -> Non
 
     assert _make_sampler(num_timesteps=1000)._diffusion.sampling_steps == DEFAULT_SAMPLING_STEPS
     assert _make_sampler(num_timesteps=10)._diffusion.sampling_steps == 10
+
+
+def test_measurement_noise_sigma_reaches_the_wrapped_diffusion() -> None:
+    """A registry-resolved sampler must hand the committed noise level to its DC calls."""
+    sigma = torch.tensor([0.1, 0.2])
+    sampler = get_sampler(
+        "cold_mri", model=_stub(7), num_timesteps=7, kspace_log_scaled=False,
+        measurement_noise_sigma=sigma,
+    )
+    assert sampler._diffusion._dc_noise_kwargs()["noise_sigma"] is sigma
+    assert _make_sampler()._diffusion._dc_noise_kwargs() == {}
+
+
+def test_the_noise_order_reaches_the_wrapped_diffusion() -> None:
+    """The wrapper declares no ``**kwargs``; an unlisted ``noise_order`` would be dropped."""
+    sampler = get_sampler(
+        "cold_mri",
+        kspace_log_scaled=False,
+        model=_stub(7),
+        num_timesteps=7,
+        reverse_mode="replace_freeze_dc",
+        sampler_sigma=0.1,
+        noise_order="after_bound",
+    )
+    assert sampler._diffusion.physics.noise_order == "after_bound"

@@ -380,9 +380,10 @@ class TrainingConfigTrajectoryRecon(BaseModel):
         "supervise Delta_k against Delta_k_true. Requires the dataset to emit them "
         "(ismrmrd_kspace.emit_paired_trajectory=true).",
     )
-    trajectory_units: Literal["cycles_per_fov", "rad_per_pixel"] = Field(
+    trajectory_units: Literal["cycles_per_fov"] = Field(
         default="cycles_per_fov",
-        description="Units the trajectory metric grades in (must match the dataset).",
+        description="Units the trajectory metric grades in; only cycles_per_fov is graded, "
+        "so rad_per_pixel is refused at load.",
     )
     girf_param_dim: int = Field(
         default=256,

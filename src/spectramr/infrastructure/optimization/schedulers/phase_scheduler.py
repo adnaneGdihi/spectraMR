@@ -12,25 +12,11 @@ class PhaseScheduler:
     """
 
     def __init__(self, warmup_epochs: int = 5, dynamics_epochs: int = 20, total_epochs: int = 100):
-        """__init__.
-
-        Args:
-            warmup_epochs (int): Description.
-            dynamics_epochs (int): Description.
-            total_epochs (int): Description.
-        """
         self.warmup_epochs = warmup_epochs
         self.dynamics_epochs = dynamics_epochs
         self.total_epochs = total_epochs
 
     def get_phase(self, current_epoch: int) -> str:
-        """get_phase.
-
-        Args:
-            current_epoch (int): Description.
-        Returns:
-            str: Description.
-        """
         if current_epoch < self.warmup_epochs:
             return "warmup"
         elif current_epoch < (self.warmup_epochs + self.dynamics_epochs):
@@ -39,14 +25,6 @@ class PhaseScheduler:
             return "joint"
 
     def update_model_state(self, model: torch.nn.Module, epoch: int):
-        """update_model_state.
-
-        Args:
-            model (torch.nn.Module): Description.
-            epoch (int): Description.
-        Returns:
-            Any: Description.
-        """
         phase = self.get_phase(epoch)
         # Assuming model has methods to freeze/unfreeze
         # Or checking attribute names.

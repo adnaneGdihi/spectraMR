@@ -1,7 +1,8 @@
 from pathlib import Path
 
-import h5py
 import numpy as np
+
+from tests.utils import h5_fixture as h5fx
 
 
 def create_mock_data(root="data/processed/dummy_fastmri"):
@@ -31,7 +32,7 @@ def create_mock_data(root="data/processed/dummy_fastmri"):
         # Target (RSS)
         target = np.abs(kspace).sum(axis=1)  # Simple mock RSS
 
-        with h5py.File(fname, "w") as f:
+        with h5fx.File(fname, "w") as f:
             f.create_dataset("kspace", data=kspace)
             f.create_dataset("reconstruction_rss", data=target)
             f.attrs["acquisition"] = "AXT2"

@@ -15,28 +15,26 @@ class TestValidationConfigSchema:
         schema = ValidationConfigSchema(
             enabled=False,
             split=0.1,
-            eval_interval=500,
-            validation_batch_size=8,
-            validation_metric="psnr",
+            schedule={"interval_steps": 500},
+            loader={"batch_size": 8},
         )
         assert schema.enabled is False
         assert schema.split == 0.1
         assert schema.schedule.interval_steps == 500
         assert schema.loader.batch_size == 8
-        assert schema.validation_metric == "psnr"
 
     def test_validation(self):
         with pytest.raises(ValidationError):
             ValidationConfigSchema(split=1.5)
         with pytest.raises(ValidationError):
-            ValidationConfigSchema(eval_interval=0)
+            ValidationConfigSchema(schedule={"interval_steps": 0})
 
     def test_sync_intervals(self):
         # Test canonical field names (aliases removed)
-        schema = ValidationConfigSchema(eval_interval=500)
+        schema = ValidationConfigSchema(schedule={"interval_steps": 500})
         assert schema.schedule.interval_steps == 500
 
-        schema = ValidationConfigSchema(frequency_epochs=5)
+        schema = ValidationConfigSchema(schedule={"interval_epochs": 5})
         assert schema.schedule.interval_epochs == 5
 
         schema = ValidationConfigSchema(split=0.3)

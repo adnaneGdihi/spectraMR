@@ -18,7 +18,7 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, Dataset
 
-from spectramr.data.builders.site_balancer import build_balancer
+from spectramr.data.builders.multi_domain_loaders import build_balancer
 from spectramr.infrastructure.training.strategies.privileged_learning_strategy import (
     PrivilegedLearningStrategy,
 )
@@ -186,9 +186,9 @@ def _settings(privileged: dict):
     from spectramr.config.settings import TrainingSettings
 
     return TrainingSettings(
-        data={"train_path": "/tmp/t", "val_path": "/tmp/v", "batch_size": 2},
+        data={"train_path": "/tmp/t", "val_path": "/tmp/v", "loader": {"batch_size": 2}},
         model={"model_type": "unet", "in_channels": 1, "out_channels": 1},
-        optimization={"learning_rate": 1e-2},
+        optimization={"optimizer": {"learning_rate": 1e-2}},
         logging={},
         training={"training_mode": "privileged_learning", "privileged": privileged},
     )
@@ -307,3 +307,19 @@ class TestTeacherStage:
 
         with pytest.raises(ValueError, match="no 'marker'"):
             s.validation_step(x, x, batch_data={})
+
+
+def test_delta_scales_the_student_gradient_linearly() -> None:
+    """delta was applied as the reversal lambda and as the loss weight (delta^2)."""
+
+    def student_grad(delta: float) -> torch.Tensor:
+        torch.manual_seed(0)
+        s = _strategy(delta=delta)
+        s._alpha = 0.0  # isolate the domain term
+        out = _call(s, {"domain_label": torch.tensor([0.0, 1.0])})
+        s.env.generator.zero_grad()
+        out["g_total_loss"].backward()
+        return torch.cat([p.grad.flatten() for p in s.env.generator.parameters()])
+
+    ratio = student_grad(0.2).norm() / student_grad(0.1).norm()
+    assert ratio.item() == pytest.approx(2.0, rel=0.05)

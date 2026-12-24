@@ -14,6 +14,7 @@ inherited validators, an enum that drifts from the union it documents.
 from __future__ import annotations
 
 import pytest
+from pydantic import ValidationError
 
 from spectramr.config.schemas.enums import (
     DIFFUSION_PARADIGM_ALIASES,
@@ -132,15 +133,14 @@ class TestInheritedMechanismsSurviveTheSplit:
             "chi_square",
         ],
     )
-    def test_the_nested_rename_fold_fires_on_every_variant(self, tag: str) -> None:
-        """`fold_renamed_keys("training.diffusion")` is mounted on the BASE.
+    def test_the_nested_rename_is_refused_on_every_variant(self, tag: str) -> None:
+        """The `training.diffusion` rename mount sits on the BASE, so every variant inherits it.
 
-        The union dissolves the single class the mount used to sit on, so this
-        asserts per variant rather than once -- otherwise `num_timesteps` would
-        keep folding on `cold` and silently stop on the strict variants, where
-        `extra="forbid"` would turn it into a hard error instead.
+        Asserted per variant: a variant that lost the mount would absorb
+        `num_timesteps` as an extra (`cold`) instead of refusing it.
         """
-        assert _block(type=tag, num_timesteps=250).timesteps == 250
+        with pytest.raises(ValidationError, match=r"training\.diffusion\.timesteps"):
+            _block(type=tag, num_timesteps=250)
 
     def test_every_variant_is_frozen(self) -> None:
         for variant in (

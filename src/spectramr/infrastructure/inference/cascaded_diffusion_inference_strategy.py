@@ -36,8 +36,10 @@ class CascadedDiffusionInferenceStrategy(BaseInferenceStrategy):
         model: nn.Module,
         device: torch.device,
         config: dict[str, Any] | None = None,
+        *,
+        output_domain: str | None = None,
     ):
-        super().__init__(model, device, config)
+        super().__init__(model, device, config, output_domain=output_domain)
         conditioning = _section(self.config, "model", "conditioning") or {}
         if conditioning.get("enabled") and conditioning.get("sources"):
             raise ValueError(

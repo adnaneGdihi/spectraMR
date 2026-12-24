@@ -27,6 +27,8 @@ from typing import Any
 
 import torch
 
+from spectramr.core.device_backend import current_accelerator_backend
+
 logger = logging.getLogger(__name__)
 
 
@@ -65,12 +67,16 @@ def _spawn_worker(
     try:
         # Select the device BEFORE creating the group, so NCCL binds this rank's GPU
         # rather than whatever the current context happens to be.
-        if torch.cuda.is_available():
-            torch.cuda.set_device(rank % torch.cuda.device_count())
+        accelerator = current_accelerator_backend()
+        if accelerator is not None:
+            accelerator.set_device(rank % accelerator.device_count())
         _init_process_group(rank, world_size, backend)
         run_fn(rank=rank, world_size=world_size, settings=settings)
-    finally:
-        _destroy_process_group()
+    except BaseException:
+        # Teardown waits for collectives the peers are still in; exit and let spawn stop them.
+        logger.exception("[Launcher] Rank %d failed", rank)
+        raise
+    _destroy_process_group()
 
 
 def launch_distributed(

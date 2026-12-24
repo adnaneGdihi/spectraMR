@@ -73,7 +73,7 @@ def _gaussian_lowpass(
     return x
 
 
-@register_loss(name="high_frequency_residual", aliases=["HighFrequencyResidualLoss"])
+@register_loss(name="high_frequency_residual")
 class HighFrequencyResidualLoss(nn.Module):
     """L1 loss between high-frequency residuals of prediction and target.
 

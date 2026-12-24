@@ -6,11 +6,13 @@ from unittest.mock import MagicMock, patch
 from spectramr.pipelines.ablation import run_ablation_pipeline
 
 
+# The settings are a MagicMock, so the logging block is stubbed out: it is not under test here.
+@patch("spectramr.pipelines.ablation.apply_logging_config")
 @patch("spectramr.pipelines.ablation.Path.exists", return_value=True)
 @patch("spectramr.pipelines.ablation.TrainingSettings.from_yaml")
 @patch("spectramr.pipelines.ablation.DataBuilder")
 def test_run_ablation_pipeline_success(
-    mock_builder_cls, mock_settings_cls, mock_exists
+    mock_builder_cls, mock_settings_cls, mock_exists, mock_logging
 ):
     """Test successful execution of ablation pipeline."""
     # Mock settings
@@ -31,7 +33,7 @@ def test_run_ablation_pipeline_success(
         "ablation_50pct": mock_loader,
     }
 
-    results = run_ablation_pipeline(Path("config.yaml"))
+    results = run_ablation_pipeline(Path("config.yaml"), [0.1, 0.5])
 
     assert results["success"] is True
     assert "ablation_10pct" in results["fractions"]
@@ -39,11 +41,13 @@ def test_run_ablation_pipeline_success(
     assert results["fractions"]["ablation_10pct"]["status"] == "completed"
 
 
+# The settings are a MagicMock, so the logging block is stubbed out: it is not under test here.
+@patch("spectramr.pipelines.ablation.apply_logging_config")
 @patch("spectramr.pipelines.ablation.Path.exists", return_value=True)
 @patch("spectramr.pipelines.ablation.TrainingSettings.from_yaml")
 @patch("spectramr.pipelines.ablation.DataBuilder")
 def test_run_ablation_pipeline_failure(
-    mock_builder_cls, mock_settings_cls, mock_exists
+    mock_builder_cls, mock_settings_cls, mock_exists, mock_logging
 ):
     """Test handling of ablation failure."""
     # Mock settings
@@ -60,7 +64,7 @@ def test_run_ablation_pipeline_failure(
         "ablation_10pct": mock_loader,
     }
 
-    results = run_ablation_pipeline(Path("config.yaml"))
+    results = run_ablation_pipeline(Path("config.yaml"), [0.1, 0.5])
 
     assert results["success"] is False
     assert results["fractions"]["ablation_10pct"]["status"] == "failed"

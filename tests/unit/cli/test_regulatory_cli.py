@@ -131,3 +131,22 @@ def test_regulatory_subcommand_appears_in_help(capsys, monkeypatch) -> None:
     assert exc.value.code == 0
     out = capsys.readouterr().out
     assert "regulatory" in out
+
+
+def test_the_badge_command_reads_the_manifest_of_a_checkpoint(tmp_path, monkeypatch, capsys) -> None:
+    from tests.fixtures.calibration_cohort import Scale, cohort
+    from tests.unit.infrastructure.checkpoint_ops._calibration_support import run_through_runner
+
+    block = {"beta": 0.2, "delta": 0.05, "n_calibration": 10, "seed": 0}
+    _, _, out = run_through_runner(
+        tmp_path, monkeypatch, "r2_chd", block, Scale(0.0), cohort(per_subject=8)
+    )
+    argv = ["badge", "--checkpoint", str(out), "--gates", "hallucination"]
+    rc = main([*argv, "--out", str(tmp_path / "b.json")])
+    badge = json.loads(capsys.readouterr().out)
+    gate = badge["gates"]["hallucination"]
+    assert gate["threshold"] == block["beta"] and gate["observed"] is not None
+    assert rc == (0 if badge["eligible"] else 1)
+    assert json.loads((tmp_path / "b.json").read_text()) == badge
+    with pytest.raises(ValueError, match="iqm"):
+        main(["badge", "--checkpoint", str(out), "--gates", "iqm"])

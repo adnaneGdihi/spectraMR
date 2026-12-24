@@ -306,7 +306,7 @@ class TestTheAppliedHalfSeesThroughTheQueue:
         ``_transform`` moves again, which is the failure class W3 exists to
         close, so it is worth the real-library import.
         """
-        tio = pytest.importorskip("torchio")
+        from spectramr.data import plane as tio
 
         subject = tio.Subject(image=tio.ScalarImage(tensor=torch.rand(1, 8, 8, 4)))
         queue = tio.Queue(
@@ -354,6 +354,34 @@ class TestLinearization:
         impostor.mode = "bilinear"  # e.g. an upsampler
         record = build_snapshot_provenance(_config(), model=impostor)
         assert record["model_input_linearization"] == []
+
+
+@pytest.mark.unit
+class TestTokenGeometry:
+    def test_the_stem_reports_the_geometry_it_was_built_with(self) -> None:
+        from spectramr.models.generators.diffusion_transformer_stem import DomainStem
+        from spectramr.models.generators.physical_positions import PhysicalLinePositions
+        from spectramr.models.generators.token_geometry import TokenGeometry
+
+        geometry = TokenGeometry(stem="overlap", grid="odd_dc_centred", positions="physical")
+        stem = DomainStem(4, 8, 5, "kspace", geometry=geometry)
+        lines = PhysicalLinePositions(8, kind="learned_physical")
+        record = build_snapshot_provenance(_config(), model=torch.nn.Sequential(stem, lines))
+        assert record["model_token_geometry"] == [
+            {
+                "module": "DomainStem",
+                "stem": "overlap",
+                "tail": "none",
+                "grid": "odd_dc_centred",
+                "positions": "physical",
+                "patch_size": 5,
+            },
+            {"module": "PhysicalLinePositions", "positions": "learned_physical"},
+        ]
+
+    def test_no_patch_stem_and_a_mock_model_record_nothing(self) -> None:
+        assert "model_token_geometry" not in build_snapshot_provenance(_config(), model=torch.nn.Conv2d(1, 1, 3))
+        assert "model_token_geometry" not in build_snapshot_provenance(_config(), model=MagicMock())
 
 
 @pytest.mark.unit
@@ -514,6 +542,21 @@ def test_an_empty_provenance_record_does_not_publish_a_hollow_identity() -> None
     assert run_identity()["identity_source"] == "fallback"
 
 
+def _pipeline_calls() -> set[str]:
+    """Names called anywhere in the training pipeline package (the phases live in submodules)."""
+    import ast
+    import pathlib
+
+    import spectramr.pipelines.training as train_pkg
+
+    names: set[str] = set()
+    for path in pathlib.Path(train_pkg.__file__).parent.rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                names.add(node.func.id)
+    return names
+
+
 def test_the_pipeline_actually_publishes_the_identity() -> None:
     """Wiring, by AST rather than by grep.
 
@@ -521,17 +564,7 @@ def test_the_pipeline_actually_publishes_the_identity() -> None:
     calls it. A call-site regex under-counts precisely where the code is tidiest,
     so the check walks the parsed module for the call by name.
     """
-    import ast
-    import inspect
-
-    from spectramr.pipelines import train as train_mod
-
-    tree = ast.parse(inspect.getsource(train_mod))
-    called = {
-        node.func.id
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-    }
+    called = _pipeline_calls()
     assert "set_run_identity" in called, (
         "the training pipeline never publishes the run identity, so every "
         "snapshot would fall back to a minted one"
@@ -804,6 +837,8 @@ def test_declared_block_stamps_the_scoring_estimator() -> None:
             coil_manifold_projection=True,
             recorrupted_inference={"samples": 5},
             measurement_maps="metrics",
+            divergence_projection={"weight_mm2": 100.0},
+            test_time_optimization=None,
         )
     )
     declared = build_snapshot_provenance(config)["declared"]
@@ -811,6 +846,8 @@ def test_declared_block_stamps_the_scoring_estimator() -> None:
         "coil_manifold_projection": True,
         "measurement_maps": "metrics",
         "recorrupted_inference": {"samples": 5, "alpha": None, "angle_deg": None},
+        "divergence_projection": {"weight_mm2": 100.0},
+        "test_time_optimization": None,
     }
 
 
@@ -824,6 +861,8 @@ def test_the_scoring_stamp_records_an_absent_estimator_as_null() -> None:
         "coil_manifold_projection": False,
         "measurement_maps": "off",
         "recorrupted_inference": None,
+        "divergence_projection": None,
+        "test_time_optimization": None,
     }
 
 
@@ -945,7 +984,7 @@ def test_a_dynamic_arm_records_that_neither_knob_reached_training() -> None:
         "mask_seed": {
             "declared": 42,
             "fixed_cascade": 42,
-            "training": "per_sample_global_rng",
+            "training": "per_sample_keyed_seed_step_rank_sample",
         },
     }
 
@@ -974,18 +1013,7 @@ def test_mask_scope_is_absent_without_a_kspace_process() -> None:
 
 def test_the_training_pipeline_stamps_mask_scope_into_run_provenance() -> None:
     """Wiring, by AST: the record is inert unless ``train.py`` calls it."""
-    import ast
-    import inspect
-
-    from spectramr.pipelines import train as train_mod
-
-    tree = ast.parse(inspect.getsource(train_mod))
-    called = {
-        node.func.id
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-    }
-    assert "mask_scope" in called
+    assert "mask_scope" in _pipeline_calls()
 
 
 # --- The mask family is reported as applied, never as a schema default (#2508) ---
@@ -1047,10 +1075,10 @@ def test_a_pattern_the_config_states_is_reported_verbatim() -> None:
 
 def test_the_applied_half_states_what_the_loader_mask_did() -> None:
     """The applied pattern comes from the transform that ran, with its arguments."""
-    from spectramr.data.transforms.tio_physics import PhysicsInformedMasking
+    from spectramr.data.plane.project.tio_physics import PhysicsInformedMasking
 
     dataset = _FakeDataset(
-        _FakeCompose([PhysicsInformedMasking(acceleration=4, center_fraction=0.08)])
+        _FakeCompose([PhysicsInformedMasking(mask_direction="y", acceleration=4, center_fraction=0.08)])
     )
     (record,) = build_snapshot_provenance(_config(), dataset=dataset)["applied"]["transforms"]
     assert record["name"] == "PhysicsInformedMasking"
@@ -1058,6 +1086,33 @@ def test_the_applied_half_states_what_the_loader_mask_did() -> None:
     assert record["params"]["center_fraction"] == 0.08
     assert record["applied"]["pattern"] == "uniform_random_outer_lines"
     assert record["applied"]["acceleration_applies_to"] == "non_acs_lines"
+    assert record["applied"]["masks"].startswith("measured_kspace where the item serves it")
+
+
+class TestEspiritCalibration:
+    """What the coil-map calibration read, observed on the batch (rule 14)."""
+
+    def test_a_masked_input_calibration_is_named_with_its_acs_coverage(self) -> None:
+        from spectramr.data.batch_types import TrainingBatch
+        from spectramr.infrastructure.training.snapshot_provenance import espirit_calibration
+
+        batch = TrainingBatch(
+            input=torch.zeros(2),
+            target=torch.zeros(2),
+            metadata={
+                "espirit_calibration_source": ["input", "input"],
+                "espirit_acs_sampled_fraction": torch.tensor([0.5, 0.5]),
+            },
+        )
+        assert espirit_calibration(batch) == "input: ACS window sampled fraction 0.500"
+
+    def test_a_batch_without_the_stamps_says_not_recorded(self) -> None:
+        from spectramr.infrastructure.training.snapshot_provenance import (
+            REALISED_NOT_RECORDED,
+            espirit_calibration,
+        )
+
+        assert espirit_calibration({"input": torch.zeros(1)}) == REALISED_NOT_RECORDED
 
 
 class TestRealisedAcceleration:
@@ -1072,11 +1127,16 @@ class TestRealisedAcceleration:
         assert realised_acceleration({"realised_acceleration": value}) == 3.241
 
     def test_a_training_batch_carries_it_in_metadata(self) -> None:
+        from spectramr.data.batch_types import TrainingBatch
         from spectramr.infrastructure.training.snapshot_provenance import (
             realised_acceleration,
         )
 
-        batch = SimpleNamespace(metadata={"realised_acceleration": torch.tensor([256 / 79])})
+        batch = TrainingBatch(
+            input=torch.zeros(1),
+            target=torch.zeros(1),
+            metadata={"realised_acceleration": torch.tensor([256 / 79])},
+        )
         assert realised_acceleration(batch) == 3.241
 
     def test_mixed_line_counts_are_all_named(self) -> None:
@@ -1088,9 +1148,8 @@ class TestRealisedAcceleration:
         assert realised_acceleration(batch) == "3.241, 3.265"
 
     def test_a_two_dimensional_rep_mask_reports_its_bin_ratio(self) -> None:
-        import torchio as tio
-
-        from spectramr.data.transforms.complementary_rep_masking import ComplementaryRepMasking
+        import spectramr.data.plane as tio
+        from spectramr.data.plane.project.complementary_rep_masking import ComplementaryRepMasking
         from spectramr.infrastructure.training.snapshot_provenance import (
             realised_acceleration,
         )
@@ -1175,3 +1234,208 @@ def test_the_loader_sampling_pattern_is_stamped_as_declared() -> None:
         _undersampling_config(base_acceleration=8.0, sampling_pattern="variable_density_1d")
     )
     assert record["declared"]["undersampling"]["sampling_pattern"] == "variable_density_1d"
+
+
+def test_a_wiener_layer_stamps_its_declared_source_and_applied_noise_level() -> None:
+    from spectramr.infrastructure.physics.wiener_gain_dc import WienerGainDataConsistency
+    from spectramr.infrastructure.training.snapshot_provenance import dc_noise_level
+
+    layer = WienerGainDataConsistency(log_scaled=False)
+    layer._last_sigma2.fill_(0.25)
+    config = SimpleNamespace(physics=SimpleNamespace(data_consistency=SimpleNamespace(noise_sigma_source="committed")))
+    record = dc_noise_level(config, SimpleNamespace(dc_layer=layer))
+    assert record == {"declared_source": "committed", "applied_sigma2_mean": 0.25}
+    assert dc_noise_level(config, SimpleNamespace(dc_layer=None)) is None
+
+
+def test_dc_noise_level_stamps_the_whitened_guard() -> None:
+    from spectramr.infrastructure.physics.whitened_guard_dc import WhitenedGuardDataConsistency
+    from spectramr.infrastructure.training.snapshot_provenance import dc_noise_level
+
+    layer = WhitenedGuardDataConsistency(guard_radius=3.0, log_scaled=False)
+    layer._last_bind_fraction.fill_(0.125)
+    config = SimpleNamespace(physics=SimpleNamespace(data_consistency=SimpleNamespace(noise_sigma_source="committed")))
+    record = dc_noise_level(config, SimpleNamespace(dc_layer=layer))
+    assert record == {
+        "declared_source": "committed",
+        "guard_radius": 3.0,
+        "noise_basis": "committed",
+        "applied_bind_fraction": 0.125,
+    }
+
+
+def test_dc_noise_level_stamps_the_identity_basis_of_a_whitened_guard() -> None:
+    from spectramr.infrastructure.physics.whitened_guard_dc import WhitenedGuardDataConsistency
+    from spectramr.infrastructure.training.snapshot_provenance import dc_noise_level
+
+    layer = WhitenedGuardDataConsistency(guard_radius=3.0, log_scaled=False, noise_basis="identity")
+    config = SimpleNamespace(physics=SimpleNamespace(data_consistency=SimpleNamespace(noise_sigma_source="whitened")))
+    record = dc_noise_level(config, SimpleNamespace(dc_layer=layer))
+    assert (record["declared_source"], record["noise_basis"]) == ("whitened", "identity")
+
+
+def test_bridge_attention_record_is_read_off_the_bridge() -> None:
+    from spectramr.infrastructure.training.snapshot_provenance import bridge_attention
+
+    record = {"attention_type": "kan_dual_domain", "built": True, "reason": "built"}
+    model = torch.nn.Module()
+    model.backbone = SimpleNamespace(phase_safe_attention_record=record)
+    assert bridge_attention(model) == record
+    assert bridge_attention(torch.nn.Module()) is None
+
+
+class _SeatedGenerator(torch.nn.Module):
+    def applied_record(self) -> dict:
+        return {"bridge": "fourier", "seats": ["log1p"], "output_residual": "none"}
+
+
+def test_the_generator_bridge_record_is_read_off_the_built_model() -> None:
+    """Contract section 4: the seat comes from the generator itself, through any wrapper."""
+    from spectramr.infrastructure.training.snapshot_provenance import generator_bridge
+
+    wrapped = torch.nn.Module()
+    wrapped.module = _SeatedGenerator()
+    record = build_snapshot_provenance(_config(), model=wrapped)
+    assert record["applied"]["generator_bridge"] == _SeatedGenerator().applied_record()
+    assert generator_bridge(MagicMock()) is None
+    assert generator_bridge(torch.nn.Module()) is None
+
+
+# ---------------------------------------------------------------------------
+# data.coils.whitening: declared beside the transform's own applied record
+# ---------------------------------------------------------------------------
+
+
+def test_coil_whitening_is_stamped_declared_and_applied() -> None:
+    import torch
+
+    import spectramr.data.plane as tio
+    from spectramr.config.schemas.data import CoilsConfigSchema
+    from spectramr.data.plane.project.coil_whitening import CoilWhitening
+
+    config = _config()
+    config.data.coils = CoilsConfigSchema(whitening={"enabled": True, "source": "committed"})
+    transform = CoilWhitening(source="committed", dataset_type="m4raw")
+    transform(tio.Subject(input=tio.ScalarImage(tensor=torch.randn(8, 6, 10, 1))))
+    record = build_snapshot_provenance(config, dataset=_FakeDataset(_FakeCompose([transform])))
+    declared = record["declared"]["coil_whitening"]
+    assert {k: declared[k] for k in ("enabled", "source")} == {
+        "enabled": True,
+        "source": "committed",
+    }
+    assert declared["bases"]["validation_metrics"] == "raw"
+    assert declared["bases"]["input_prepared"].startswith("whitened")
+    (applied,) = record["applied"]["transforms"]
+    assert applied["name"] == "CoilWhitening"
+    assert applied["applied"]["factor"] == "zca" and applied["applied"]["coils"] == "4"
+
+
+def test_an_arm_without_a_coils_block_stamps_no_whitening() -> None:
+    assert "coil_whitening" not in build_snapshot_provenance(_config())["declared"]
+
+
+def test_coil_subset_is_stamped_declared_and_applied_without_running() -> None:
+    """With loader workers the main-process transforms never run; the record is the declaration."""
+    from spectramr.config.schemas.data import CoilsConfigSchema
+    from spectramr.data.plane.project.coil_subset import CoilDropout, CoilSubset
+
+    config = _config()
+    config.data.coils = CoilsConfigSchema(dropout={"probability": 0.3}, eval_keep=[1, 3])
+    chain = _FakeCompose([CoilDropout(probability=0.3, min_coils=2), CoilSubset(keep=(1, 3))])
+    record = build_snapshot_provenance(config, dataset=_FakeDataset(chain))
+    declared = record["declared"]["coil_subset"]
+    assert declared["dropout"] == {"probability": 0.3, "min_coils": 2}
+    assert declared["eval_keep"] == [1, 3]
+    dropout, subset = record["applied"]["transforms"]
+    assert dropout["applied"]["probability"] == "0.3" and dropout["applied"]["min_coils"] == "2"
+    assert subset["applied"]["keep"] == "1,3"
+    assert declared["eval_keep_reference"] == "full"
+    assert subset["applied"]["reference"] == "full"
+    families = declared["reference_by_family"]
+    assert families["image_metrics"].startswith("full-coil target")
+    assert families["per_coil_kspace_metrics"] == "kept coils of the target"
+
+
+def test_a_subset_reference_is_stamped_per_family() -> None:
+    from spectramr.config.schemas.data import CoilsConfigSchema
+
+    config = _config()
+    config.data.coils = CoilsConfigSchema(eval_keep=[1, 3], eval_keep_reference="subset")
+    declared = build_snapshot_provenance(config)["declared"]["coil_subset"]
+    assert declared["eval_keep_reference"] == "subset"
+    assert set(declared["reference_by_family"].values()) == {"kept coils of the target"}
+
+
+def test_dropout_alone_stamps_no_eval_keep_reference() -> None:
+    from spectramr.config.schemas.data import CoilsConfigSchema
+
+    config = _config()
+    config.data.coils = CoilsConfigSchema(dropout={"probability": 0.3})
+    declared = build_snapshot_provenance(config)["declared"]["coil_subset"]
+    assert "eval_keep_reference" not in declared
+
+
+def test_an_arm_without_a_coil_subset_stamps_none() -> None:
+    from spectramr.config.schemas.data import CoilsConfigSchema
+
+    config = _config()
+    config.data.coils = CoilsConfigSchema()
+    assert "coil_subset" not in build_snapshot_provenance(config)["declared"]
+
+
+def test_keep_measurement_is_stamped_declared_and_applied() -> None:
+    from spectramr.config.schemas.data import CoilsConfigSchema
+    from spectramr.data.plane.project.kept_measurement import KeptMeasurementCheck
+
+    config = _config()
+    config.data.coils = CoilsConfigSchema(processing_mode="rss_image", keep_measurement="validation")
+    config.data.coil_maps_root = "databases/m4raw/coil_maps"
+    record = build_snapshot_provenance(config, dataset=_FakeDataset(_FakeCompose([KeptMeasurementCheck()])))
+    declared = record["declared"]["keep_measurement"]
+    assert declared["mode"] == "validation"
+    assert declared["coil_maps_root"] == "databases/m4raw/coil_maps"
+    (applied,) = record["applied"]["transforms"]
+    assert "sensitivity_complex" in applied["applied"]["keys"]
+
+
+def test_an_arm_that_keeps_no_measurement_stamps_none() -> None:
+    from spectramr.config.schemas.data import CoilsConfigSchema
+
+    config = _config()
+    config.data.coils = CoilsConfigSchema()
+    assert "keep_measurement" not in build_snapshot_provenance(config)["declared"]
+
+
+def test_the_scoring_stamp_records_a_declared_test_time_optimization() -> None:
+    from spectramr.config.schemas.validation import ValidationScoringConfigSchema
+
+    config = _config()
+    config.validation = SimpleNamespace(
+        scoring=ValidationScoringConfigSchema(
+            test_time_optimization={"objective": "bloch_signal", "weight": 2.0, "steps": 3}
+        )
+    )
+    stamped = build_snapshot_provenance(config)["declared"]["validation_scoring"]
+    assert stamped["test_time_optimization"] == {
+        "objective": "bloch_signal", "weight": 2.0, "steps": 3, "learning_rate": 0.01
+    }
+
+
+def test_an_acquired_input_chain_states_its_target_is_not_ground_truth():
+    """Rule 14 on acquired input: provenance carries AcquiredMeasurement's applied record."""
+    from spectramr.data.chain.chain_config import TransformChainConfig
+    from spectramr.data.chain.chain_plan import build_transform_chain
+
+    config = TransformChainConfig(
+        coil_processing_mode="rss_image",
+        trajectory_type="cartesian",
+        acceleration=1.0,
+        keep_measurement="acquired",
+        phase_encode_axis=-1,
+    )
+    out: list[dict] = []
+    chain = build_transform_chain(config, "val")
+    snapshot_provenance._flatten_transforms(chain, out, 0)
+    (record,) = [r for r in out if r["name"] == "AcquiredMeasurement"]
+    assert record["applied"]["target"] == "not ground truth: an acquired input has none"
+    assert record["applied"]["retrospective_undersampling"].startswith("none")

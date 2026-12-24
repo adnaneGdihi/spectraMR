@@ -2,18 +2,7 @@ import pytest
 import torch
 
 from spectramr.data.batch_types import BatchAdapter, TrainingBatch
-
-# ==============================================================================
-# Helpers and Mocks
-# ==============================================================================
-
-
-class MockTorchIOImage:
-    """Mocks a TorchIO image object which has a `.tensor` but no `.to()`."""
-
-    def __init__(self, tensor):
-        self.tensor = tensor
-
+from spectramr.pipelines.training.loop.device_feed import open_feed
 
 # ==============================================================================
 # Regular Behavior (Happy Path)
@@ -57,20 +46,25 @@ def test_training_batch_creation_and_access():
     assert "missing_key" not in batch
 
 
-def test_training_batch_to_device():
-    """Test the recursively moving to device behavior of TrainingBatch."""
-    # We'll use CPU to CPU so we don't require CUDA for testing, but we verify it returns new tensors correctly.
+def test_feed_moves_a_batch_to_device():
+    """The feed moves nested metadata recursively and leaves scalars alone."""
     input_t = torch.zeros(1, 1, 2, 2)
     target_t = torch.ones(1, 1, 2, 2)
 
-    batch = TrainingBatch(
-        input=input_t,
-        target=target_t,
-        metadata={"list": [torch.ones(1)], "dict": {"t": torch.zeros(1)}, "scalar": 5},
+    (moved,) = open_feed(
+        [
+            {
+                "input": input_t,
+                "target": target_t,
+                "list": [torch.ones(1)],
+                "dict": {"t": torch.zeros(1)},
+                "scalar": 5,
+            }
+        ],
+        "cpu",
+        0,
     )
-
-    # Move to 'cpu' explicitly
-    device_batch = batch.to("cpu")
+    device_batch = BatchAdapter.from_dict(moved)
 
     assert torch.equal(device_batch.input, input_t)
     assert torch.equal(device_batch.target, target_t)
@@ -115,10 +109,10 @@ def test_batch_adapter_missing_keys():
         BatchAdapter.from_dict({"input": torch.ones(1)})
 
 
-def test_training_batch_to_device_with_none():
-    """Test `.to()` handling `None` values gracefully."""
-    batch = TrainingBatch(input=torch.ones(1), target=torch.ones(1), mask=None)
-    device_batch = batch.to("cpu")
+def test_feed_handles_none_values_gracefully():
+    raw = {"input": torch.ones(1), "target": torch.ones(1), "mask": None}
+    (moved,) = open_feed([raw], "cpu", 0)
+    device_batch = BatchAdapter.from_dict(moved)
 
     assert device_batch.mask is None
 
@@ -149,22 +143,6 @@ def test_batch_adapter_with_torchio_mock():
     assert batch.metadata["subject_id"] == ["subj_1"]
 
 
-def test_torchio_image_to_device():
-    """Test that TorchIO mock objects without `.to` are converted by extracting `.tensor`."""
-    input_t = torch.zeros(2, 2)
-    mock_tio_img = MockTorchIOImage(input_t)
-
-    # We cheat the type hinting slightly for test purposes
-    batch = TrainingBatch(input=mock_tio_img, target=torch.ones(2, 2))  # type: ignore
-
-    # The `to` function should extract the `.tensor` attribute from `MockTorchIOImage`
-    device_batch = batch.to("cpu")
-
-    # The extracted object should now be a pure tensor, not a MockTorchIOImage
-    assert isinstance(device_batch.input, torch.Tensor)
-    assert torch.equal(device_batch.input, input_t)
-
-
 # ==============================================================================
 # Gradient Flow Audit (CRITICAL)
 # ==============================================================================
@@ -173,16 +151,14 @@ def test_torchio_image_to_device():
 def test_gradient_flow_preservation():
     """
     Test the backpropagation graph.
-    Ensure that `TrainingBatch.to()` does not accidentally detach tensors that require gradients.
+    Ensure that the feed does not accidentally detach tensors that require gradients.
     """
     # Initialize batch where inputs require gradients
     input_t = torch.tensor([1.0, 2.0], requires_grad=True)
     target_t = torch.tensor([3.0, 4.0], requires_grad=True)
 
-    batch = TrainingBatch(input=input_t, target=target_t)
-
-    # Move batch to device (even if it's the same device, it recreates the batch)
-    device_batch = batch.to("cpu")
+    (moved,) = open_feed([{"input": input_t, "target": target_t}], "cpu", 0)
+    device_batch = BatchAdapter.from_dict(moved)
 
     # Assert requires_grad is strictly preserved
     assert device_batch.input.requires_grad is True
@@ -210,8 +186,8 @@ def test_detached_flow_preservation():
     input_t = torch.tensor([1.0, 2.0], requires_grad=False)
     target_t = torch.tensor([3.0, 4.0], requires_grad=False)
 
-    batch = TrainingBatch(input=input_t, target=target_t)
-    device_batch = batch.to("cpu")
+    (moved,) = open_feed([{"input": input_t, "target": target_t}], "cpu", 0)
+    device_batch = BatchAdapter.from_dict(moved)
 
     assert device_batch.input.requires_grad is False
     assert device_batch.target.requires_grad is False

@@ -230,21 +230,7 @@ class MorphologicalRadialLinearizer(nn.Module):
         Returns:
             Tuple of:
             - sequence: Routed patch tokens ``[B, N_patches, token_dim]``.
-            - mask: Binary tissue mask ``[B, N_patches, 1]`` or ``None``.
-
-        forward method for MorphologicalRadialLinearizer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            generate_mask (bool): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor | None]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            - mask: Binary tissue mask ``[B, N_patches, 1]`` or ``None``."""
         from einops import rearrange
 
         if not self.is_3d:

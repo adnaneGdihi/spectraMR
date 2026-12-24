@@ -18,7 +18,16 @@ from matplotlib.patches import Patch
 from matplotlib.ticker import MaxNLocator
 
 from ..metadata import RunMetadata
-from ._bars import GAP, HATCH, arm_colours, arm_groups, decorate, draw_bar, grouped_positions, wrap_label
+from ._bars import (
+    GAP,
+    HATCH,
+    arm_colours,
+    arm_groups,
+    decorate,
+    draw_bar,
+    grouped_positions,
+    wrap_label,
+)
 from ._grid import MAX_PANELS, new_grid, write_chunks
 from .effect_forest import adjusted_p
 from .metric_bars import _label

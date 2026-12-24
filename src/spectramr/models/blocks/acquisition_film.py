@@ -31,6 +31,7 @@ import torch
 from torch import nn
 
 from spectramr.models.blocks.acquisition_conditioning import AcquisitionEmbedding
+from spectramr.models.param_roles import register_param_role
 
 __all__ = ["ACQUISITION_FILM_KEYS", "AcquisitionTableFiLM", "acquisition_table"]
 
@@ -74,6 +75,7 @@ def acquisition_table(
     return table
 
 
+@register_param_role("film")
 class AcquisitionTableFiLM(nn.Module):
     """FiLM the contrast embedding by its contrast's acquisition parameters."""
 

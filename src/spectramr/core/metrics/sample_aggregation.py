@@ -25,9 +25,10 @@ because it restates numbers the corpus has already recorded: a run from before
 this change and a run after it are not comparable, and nothing else in the
 artifact would say so.
 
-Not in scope here, and still batch-composition dependent: metrics that are a
-*ratio* of batch-level reductions (``NRMSE``, ``NMSE``). They inherit the
-sample-weighted epoch mean but keep their own Jensen term.
+The ratio metrics (``NRMSE``, ``NMSE``, ``FSIM``, ``VIF``, ``hfen``), ``robust_mri_psnr``,
+``clinical_ssim`` and ``phase_mse`` follow the same rule: each sample is normalised by its
+own range, energy, pooling weights or tissue support, and the batch score is the mean of
+those.
 """
 
 from __future__ import annotations
@@ -37,6 +38,7 @@ from torch import Tensor
 
 __all__ = [
     "PSNR_REDUCTION",
+    "RATIO_METRIC_REDUCTION",
     "SAMPLE_AXIS_MIN_NDIM",
     "VALIDATION_EPOCH_WEIGHTING",
     "aggregation_provenance",
@@ -46,6 +48,9 @@ __all__ = [
 
 #: How :class:`~spectramr.core.metrics.evaluation_metrics.PSNR` reduces a batch.
 PSNR_REDUCTION = "per_sample_mean"
+
+#: How ``NRMSE``, ``NMSE`` and ``robust_mri_psnr`` reduce a batch.
+RATIO_METRIC_REDUCTION = "per_sample_mean"
 
 #: How ``_run_validation`` reduces its per-batch metric values into an epoch value.
 VALIDATION_EPOCH_WEIGHTING = "sample"
@@ -108,9 +113,11 @@ def aggregation_provenance() -> dict[str, str]:
     tree implements, so a reader can tell a run made under it from one made before.
 
     Returns:
-        ``{"psnr_reduction": ..., "validation_epoch_weighting": ...}``.
+        The three convention keys: ``psnr_reduction``, ``ratio_metric_reduction``
+        and ``validation_epoch_weighting``.
     """
     return {
         "psnr_reduction": PSNR_REDUCTION,
+        "ratio_metric_reduction": RATIO_METRIC_REDUCTION,
         "validation_epoch_weighting": VALIDATION_EPOCH_WEIGHTING,
     }

@@ -254,7 +254,6 @@ spectramr audit experiments/inprogress/<paradigm>/<arm>.yaml --probe     # adds 
 |---|---|
 | Anything, from scratch | `experiments/templates/comprehensive_config_template.yaml` (`model_type: unet`, `training_mode: reconstruction`) |
 | Self-supervised reconstruction | `experiments/inprogress/reconstruction/ssdu_selfsup_m4raw.yaml` (`model_type: unrolled_reconstruction`) |
-| Score-based diffusion | `experiments/inprogress/diffusion/experiment_96_sde_diffusion.yaml` (`model_type: score_based_diffusion`) |
 | Complex-valued reconstruction | `experiments/inprogress/workflow_baselines/b1_structural_recon_m4raw.yaml` (`model_type: complex_unet`) |
 
 Copy-and-modify is cheaper than writing from scratch.

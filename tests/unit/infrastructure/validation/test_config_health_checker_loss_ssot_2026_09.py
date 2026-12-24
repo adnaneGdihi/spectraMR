@@ -163,7 +163,7 @@ class TestDualSurfaceDeclarationIsFlagged:
         [
             # Aliases collapse onto one canonical name, so the duplication is real
             # even when the two surfaces are spelled differently.
-            ({"reconstruction": {"lambda_l2": 1.0}}, "mse"),
+            ({"reconstruction": {"lambda_l2": 1.0}}, "l2"),
             # ``{"diffusion": {"lambda_mse": ...}}`` also aliases onto ``l2`` but is
             # NOT a duplicate -- a computer reads it as the diffusion-term weight.
             # Its behaviour is pinned in TestComputerResolvedLambdaIsExempt.
@@ -304,20 +304,20 @@ class TestCheckIsWiredIntoTheAuditRun:
 PINNED_L2 = {
     "reconstruction": {"lambda_l2": 1.0},
     "diffusion": {"lambda_mse": 1.0},
-    "image_losses": [{"name": "mse", "weight": 1.0, "enabled": True}],
+    "image_losses": [{"name": "l2", "weight": 1.0, "enabled": True}],
     "policy": {"output_domain": "image"},
 }
 UNPINNED_L2 = {
     "reconstruction": {"lambda_l2": 0.0},
     "diffusion": {"lambda_mse": 0.0},
-    "image_losses": [{"name": "mse", "weight": 0.0, "enabled": True}],
+    "image_losses": [{"name": "l2", "weight": 0.0, "enabled": True}],
     "policy": {"output_domain": "image"},
 }
 
 TRIPLE_SOURCE_L2 = {
     "reconstruction": {"lambda_l2": 1.0, "lambda_perceptual": 0.0},
     "diffusion": {"lambda_mse": 1.0},
-    "image_losses": [{"name": "mse", "weight": 1.0, "enabled": True}],
+    "image_losses": [{"name": "l2", "weight": 1.0, "enabled": True}],
     "kspace_losses": [{"name": "complex_l1", "weight": 1.0, "enabled": True}],
     "complex_losses": [],
     "policy": {"output_domain": "kspace"},
@@ -329,7 +329,7 @@ class TestComputerResolvedLambdaIsExempt:
         """Deleting it would remove the diffusion-term knob, not a duplicate."""
         block = {
             "diffusion": {"lambda_mse": 1.0},
-            "image_losses": [{"name": "mse", "weight": 1.0, "enabled": True}],
+            "image_losses": [{"name": "l2", "weight": 1.0, "enabled": True}],
             "policy": {"output_domain": "image"},
         }
         assert _failures(block) == []
@@ -338,7 +338,7 @@ class TestComputerResolvedLambdaIsExempt:
         """A plain reconstruction lambda beside the same list entry still fires."""
         block = {
             "reconstruction": {"lambda_l2": 1.0},
-            "image_losses": [{"name": "mse", "weight": 1.0, "enabled": True}],
+            "image_losses": [{"name": "l2", "weight": 1.0, "enabled": True}],
             "policy": {"output_domain": "image"},
         }
         assert len(_failures(block)) == 1
@@ -367,7 +367,7 @@ class TestComputerResolvedLambdaIsExempt:
 
         block = {
             "diffusion": {"lambda_mse": 0.0},
-            "image_losses": [{"name": "mse", "weight": 1.0, "enabled": True}],
+            "image_losses": [{"name": "l2", "weight": 1.0, "enabled": True}],
             "policy": {"output_domain": "image"},
         }
         with pytest.raises(ConfigurationError, match="DIFFERENT weights"):
@@ -433,7 +433,7 @@ class TestPinnedLambdaIsExempt:
 
     def test_an_unparseable_source_segment_is_not_read_as_permission(self):
         """A shape the parser cannot read must not authorise a deletion (#9)."""
-        from spectramr.infrastructure.validation.config_health_checker import (
+        from spectramr.infrastructure.validation.config_health.loss_declarations import (
             _pins_materialised_agreement,
         )
 

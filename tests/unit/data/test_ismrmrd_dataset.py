@@ -11,31 +11,24 @@ import numpy as np
 import pytest
 
 from spectramr.config.schemas.data import IsmrmrdConfigSchema
-from spectramr.data.datasets.ismrmrd_dataset import (
-    IsmrmrdKspaceDataset,
-    build_ismrmrd_index,
-)
+from spectramr.data.index.ismrmrd_index import build_ismrmrd_index
+from spectramr.data.plane.datasets.ismrmrd import IsmrmrdKspaceDataset
+from spectramr.data.plane.subject import Subject
+from tests.utils.tkbn_oracle import require_tkbn
 
 
 def _write_mrd(path, n_acq=12, n_coil=2, n_samp=16, traj_dim=2):
-    import h5py
+    """A one-slice spiral file through the one ISMRMRD writer (the standard acquisition header)."""
+    from spectramr_io.testing import ismrmrd as h
 
-    head_dt = np.dtype(
-        [
-            ("number_of_samples", "<u2"),
-            ("active_channels", "<u2"),
-            ("trajectory_dimensions", "<u2"),
-        ]
-    )
-    vlen = h5py.vlen_dtype(np.float32)
-    acq_dt = np.dtype([("head", head_dt), ("traj", vlen), ("data", vlen)])
-    arr = np.empty(n_acq, dtype=acq_dt)
+    heads, data, _ = h.acquisitions(
+        rows=[((), 0, 0)] * n_acq, ns=n_samp, nc=n_coil, channels=tuple(range(n_coil)),
+        td=traj_dim, seed=0,
+    )  # fmt: skip
+    heads["idx"]["slice"] = 0
     rng = np.random.default_rng(0)
-    for i in range(n_acq):
-        arr["head"][i] = (n_samp, n_coil, traj_dim)
-        arr["data"][i] = rng.standard_normal(2 * n_coil * n_samp).astype(np.float32)
-        # normalized [-0.5, 0.5] trajectory (ISMRMRD convention)
-        arr["traj"][i] = (rng.random(traj_dim * n_samp).astype(np.float32) - 0.5)
+    # normalized [-0.5, 0.5] trajectory (ISMRMRD convention)
+    traj = [(rng.random((n_samp, traj_dim)) - 0.5).astype(np.float32) for _ in range(n_acq)]
     xml = (
         '<?xml version="1.0"?>'
         '<ismrmrdHeader xmlns="http://www.ismrm.org/ISMRMRD">'
@@ -43,13 +36,10 @@ def _write_mrd(path, n_acq=12, n_coil=2, n_samp=16, traj_dim=2):
         "<encodedSpace><matrixSize><x>16</x><y>16</y><z>1</z></matrixSize>"
         "</encodedSpace></encoding></ismrmrdHeader>"
     )
-    with h5py.File(path, "w") as f:
-        g = f.create_group("dataset")
-        g.create_dataset("data", data=arr)
-        g.create_dataset("xml", data=np.array([xml], dtype=object),
-                         dtype=h5py.string_dtype())
+    h.write(path, heads, data, traj, xml=xml)
 
 
+@pytest.mark.differential
 def test_build_index_lists_ismrmrd_files(tmp_path):
     _write_mrd(tmp_path / "vol1.h5")
     _write_mrd(tmp_path / "vol2.mrd")
@@ -58,26 +48,9 @@ def test_build_index_lists_ismrmrd_files(tmp_path):
     assert len(idx) == 2  # .h5 + .mrd, not .txt
 
 
-def test_recon_uses_measured_trajectory(tmp_path):
-    pytest.importorskip("torchkbnufft")
-    import torchio as tio
-
-    _write_mrd(tmp_path / "spiral.h5")
-    cfg = IsmrmrdConfigSchema(
-        enabled=True, im_size=[16, 16], density_compensation="iterative"
-    )
-    ds = IsmrmrdKspaceDataset(build_ismrmrd_index(tmp_path), cfg)
-    assert len(ds) == 1
-    subj = ds[0]
-    assert isinstance(subj, tio.Subject)
-    assert "input" in subj and "target" in subj and "kspace" in subj
-    recon = subj["target"].tensor  # (C, H, W, 1)
-    assert recon.shape[-3:] == (16, 16, 1)
-    assert recon.std() > 0  # mechanism fires — non-degenerate recon
-
-
+@pytest.mark.differential
 def test_im_size_falls_back_to_header(tmp_path):
-    pytest.importorskip("torchkbnufft")
+    require_tkbn()
     _write_mrd(tmp_path / "spiral.h5")
     cfg = IsmrmrdConfigSchema(enabled=True, im_size=None)  # → header matrixSize 16
     subj = IsmrmrdKspaceDataset(build_ismrmrd_index(tmp_path), cfg)[0]
@@ -114,7 +87,7 @@ def test_schema_paired_trajectory_fields():
 
 
 def test_resolve_nominal_file(tmp_path):
-    from spectramr.data.datasets.ismrmrd_dataset import resolve_nominal_file
+    from spectramr.data.index.file_lookup import resolve_nominal_file
 
     (tmp_path / "spiral_monitored.h5").write_text("x")
     nom = tmp_path / "spiral_nominal.h5"
@@ -126,6 +99,7 @@ def test_resolve_nominal_file(tmp_path):
         resolve_nominal_file(measured, "*does_not_exist*")
 
 
+@pytest.mark.differential
 def test_build_index_excludes_nominal(tmp_path):
     _write_mrd(tmp_path / "spiral_monitored.h5")
     _write_mrd(tmp_path / "spiral_nominal.h5")
@@ -133,8 +107,9 @@ def test_build_index_excludes_nominal(tmp_path):
     assert len(idx) == 1 and "monitored" in idx[0]
 
 
+@pytest.mark.differential
 def test_emit_paired_trajectory(tmp_path):
-    pytest.importorskip("torchkbnufft")
+    require_tkbn()
     _write_mrd(tmp_path / "spiral_monitored.h5")
     _write_mrd(tmp_path / "spiral_nominal.h5")
     cfg = IsmrmrdConfigSchema(
@@ -149,21 +124,19 @@ def test_emit_paired_trajectory(tmp_path):
     assert subj["trajectory_measured"].shape == subj["trajectory_nominal"].shape
 
 
-def test_dry_iter_returns_length_correct_stub_subjects() -> None:
-    """tio.Queue length probe works without a voxel read (the dry_iter contract).
+@pytest.mark.differential
+def test_recon_uses_measured_trajectory(tmp_path):
+    require_tkbn()
 
-    Regression for the '<Dataset>' object has no attribute 'dry_iter' crash
-    class (oracle_bssfp / exp_vf_29, 2026-06): a SubjectsDataset wrapped in a
-    tio.Queue must expose dry_iter yielding length-correct stub Subjects.
-    """
-    import torchio as tio
-
-    from spectramr.data.datasets.ismrmrd_dataset import IsmrmrdKspaceDataset
-
-    ds = IsmrmrdKspaceDataset.__new__(IsmrmrdKspaceDataset)
-    ds.index = ['a', 'b', 'c']
-    stubs = ds.dry_iter()
-    assert len(stubs) == 3
-    for s in stubs:
-        assert isinstance(s, tio.Subject)
-        assert tuple(s["input"].tensor.shape) == (1, 1, 1, 1)
+    _write_mrd(tmp_path / "spiral.h5")
+    cfg = IsmrmrdConfigSchema(
+        enabled=True, im_size=[16, 16], density_compensation="iterative"
+    )
+    ds = IsmrmrdKspaceDataset(build_ismrmrd_index(tmp_path), cfg)
+    assert len(ds) == 1
+    subj = ds[0]
+    assert isinstance(subj, Subject)
+    assert "input" in subj and "target" in subj and "kspace" in subj
+    recon = subj["target"].tensor  # (C, H, W, 1)
+    assert recon.shape[-3:] == (16, 16, 1)
+    assert recon.std() > 0  # mechanism fires — non-degenerate recon

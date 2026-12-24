@@ -27,6 +27,7 @@ the B0 FIELD, the operator is learned end-to-end, and the roll-out is continuous
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 import torch
@@ -53,7 +54,7 @@ class KoopmanFieldPropagator(nn.Module):
         out_channels: int = 1,
         width: int = 48,
         koopman_dim: int = 32,
-        n_blocks: int = 2,
+        num_blocks: int = 2,
         use_koopman_semigroup: bool = True,
         kernel_size: int = 3,
     ) -> None:
@@ -63,8 +64,8 @@ class KoopmanFieldPropagator(nn.Module):
                 f"KoopmanFieldPropagator is magnitude-only (1->1); got in={in_channels}, "
                 f"out={out_channels}."
             )
-        if n_blocks < 1:
-            raise ValueError(f"n_blocks must be >= 1; got {n_blocks}.")
+        if num_blocks < 1:
+            raise ValueError(f"num_blocks must be >= 1; got {num_blocks}.")
         if koopman_dim < 2:
             raise ValueError(f"koopman_dim must be >= 2; got {koopman_dim}.")
         if not isinstance(use_koopman_semigroup, bool):
@@ -73,7 +74,7 @@ class KoopmanFieldPropagator(nn.Module):
             )
         self.width = int(width)
         self.koopman_dim = int(koopman_dim)
-        self.n_blocks = int(n_blocks)
+        self.n_blocks = int(num_blocks)
         self.use_koopman_semigroup = bool(use_koopman_semigroup)
         pad = kernel_size // 2
 
@@ -82,14 +83,14 @@ class KoopmanFieldPropagator(nn.Module):
 
         # Encoder phi: x -> latent observable z (keeps spatial dims).
         enc: list[nn.Module] = [_conv(1, width), nn.SiLU()]
-        for _ in range(n_blocks):
+        for _ in range(num_blocks):
             enc += [_conv(width, width), nn.GroupNorm(min(8, width), width), nn.SiLU()]
         enc += [_conv(width, self.koopman_dim, k=1, p=0)]
         self.encoder = nn.Sequential(*enc)
 
         # Decoder psi: latent -> image.
         dec: list[nn.Module] = [_conv(self.koopman_dim, width, k=1, p=0), nn.SiLU()]
-        for _ in range(n_blocks):
+        for _ in range(num_blocks):
             dec += [_conv(width, width), nn.GroupNorm(min(8, width), width), nn.SiLU()]
         dec += [_conv(width, 1, k=1, p=0)]
         self.decoder = nn.Sequential(*dec)
@@ -126,26 +127,38 @@ class KoopmanFieldPropagator(nn.Module):
         *,
         field_strength: torch.Tensor,
         field_strength_target: torch.Tensor,
+        extra_fields: Sequence[tuple[torch.Tensor, torch.Tensor]] = (),
         **_: Any,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
+        """Render ``x`` at the target field.
+
+        ``extra_fields`` lists further ``(source, target)`` pairs for the same ``x``: the result
+        is then a tuple, one image per pair, all decoded from one encoder pass.
+        """
         if torch.is_complex(x):
             raise ValueError("KoopmanFieldPropagator expects magnitude (real) input.")
+        z_s = self.encoder(x)
+        pairs = ((field_strength, field_strength_target), *extra_fields)
+        images = tuple(self.decoder(self._propagate(z_s, s, t)) for s, t in pairs)
+        return images if extra_fields else images[0]
+
+    def _propagate(
+        self, z_s: torch.Tensor, field_strength: torch.Tensor, field_strength_target: torch.Tensor
+    ) -> torch.Tensor:
+        """The latent moved from the source field to the target field."""
         tau_s = _log10(field_strength).reshape(-1)
         tau_t = _log10(field_strength_target).reshape(-1)
-        if tau_s.shape[0] != x.shape[0] or tau_t.shape[0] != x.shape[0]:
+        if tau_s.shape[0] != z_s.shape[0] or tau_t.shape[0] != z_s.shape[0]:
             # No silent size-1 broadcast of one field across the batch (pitfall #9).
             raise ValueError(
-                f"field batch ({tau_s.shape[0]},{tau_t.shape[0]}) != input batch {x.shape[0]}; "
+                f"field batch ({tau_s.shape[0]},{tau_t.shape[0]}) != input batch {z_s.shape[0]}; "
                 "pass one (field_strength, field_strength_target) pair per sample."
             )
         dtau = tau_t - tau_s  # [B] continuous field gap
-        z_s = self.encoder(x)
         if self.use_koopman_semigroup:
             assert self.generator is not None
-            z_t = koopman_continuous_propagate(z_s, self.generator, dtau)
-        else:
-            assert self.field_mlp is not None
-            b, _, h, w = z_s.shape
-            tau_map = torch.stack([tau_s, tau_t], dim=1)[:, :, None, None].expand(b, 2, h, w)
-            z_t = z_s + self.field_mlp(torch.cat([z_s, tau_map.to(z_s)], dim=1))
-        return self.decoder(z_t)
+            return koopman_continuous_propagate(z_s, self.generator, dtau)
+        assert self.field_mlp is not None
+        b, _, h, w = z_s.shape
+        tau_map = torch.stack([tau_s, tau_t], dim=1)[:, :, None, None].expand(b, 2, h, w)
+        return z_s + self.field_mlp(torch.cat([z_s, tau_map.to(z_s)], dim=1))

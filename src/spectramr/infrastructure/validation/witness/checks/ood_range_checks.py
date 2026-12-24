@@ -16,6 +16,10 @@ Registration is by import (the witness package walk).
 
 from __future__ import annotations
 
+from spectramr.infrastructure.validation.witness.checks.declared_readout import (
+    declared_readout_verdict,
+    reader_defect,
+)
 from spectramr.infrastructure.validation.witness.checks.undersampling_checks import (
     _resolve_strategy,
 )
@@ -54,17 +58,18 @@ def ood_range_defect(settings: object, strategy_cls: type | None) -> str | None:
     # The intra-block conditions (twin disabled, twin not undersampling) are
     # owned by ``DigitalTwinConfig``'s validator and fail at load; only the
     # cross-object question is asked here.
-    problems: list[str] = []
-    if strategy_cls is None:
-        problems.append("the training strategy could not be resolved")
-    elif not _strategy_reads_it(strategy_cls):
-        problems.append(
-            f"{strategy_cls.__name__} does not read it (no {READER_FLAG} in its MRO; the "
+    problem = reader_defect(
+        strategy_cls,
+        lambda cls: None
+        if _strategy_reads_it(cls)
+        else (
+            f"{cls.__name__} does not read it (no {READER_FLAG} in its MRO; the "
             "readers are the virtual_fiducial and vf_admm strategies)"
-        )
-    if not problems:
+        ),
+    )
+    if problem is None:
         return None
-    return f"{KEY}={list(declared)} is declared but " + "; ".join(problems) + "."
+    return f"{KEY}={list(declared)} is declared but {problem}."
 
 
 @register_witness(
@@ -86,38 +91,21 @@ def ood_acceleration_range_is_read(subject: WitnessSubject) -> WitnessVerdict:
     twin = getattr(getattr(settings, "physics", None), "digital_twin", None)
     declared = getattr(twin, "ood_acceleration_range", None)
     if not declared:
-        return WitnessVerdict(
-            witness_name=_NAME,
-            passed=True,
-            message="no out-of-distribution acceleration range declared",
-            severity=Severity.INFO,
+        return declared_readout_verdict(
+            _NAME,
             category=_CATEGORY,
-            stage=Stage.DECLARE,
-            tier=Tier.T1,
+            defect=None,
+            message="no out-of-distribution acceleration range declared",
         )
     strategy_cls = _resolve_strategy(settings)
-    message = ood_range_defect(settings, strategy_cls)
-    if message is None:
-        return WitnessVerdict(
-            witness_name=_NAME,
-            passed=True,
-            message=(
-                f"{KEY}={list(declared)} is re-scored by {strategy_cls.__name__}.validation_step "
-                f"at {len(declared)} rung(s) beside the in-distribution "
-                f"{getattr(twin, 'acceleration', '?')}x"
-            ),
-            severity=Severity.INFO,
-            category=_CATEGORY,
-            stage=Stage.DECLARE,
-            tier=Tier.T1,
-        )
-    return WitnessVerdict(
-        witness_name=_NAME,
-        passed=False,
-        message=message,
-        severity=Severity.ERROR,
-        category=_CATEGORY,
-        stage=Stage.DECLARE,
-        tier=Tier.T1,
-        yaml_keys=(KEY,),
+    defect = ood_range_defect(settings, strategy_cls)
+    served = (
+        ""
+        if defect is not None
+        else f"{KEY}={list(declared)} is re-scored by {strategy_cls.__name__}.validation_step "
+        f"at {len(declared)} rung(s) beside the in-distribution "
+        f"{getattr(twin, 'acceleration', '?')}x"
+    )
+    return declared_readout_verdict(
+        _NAME, category=_CATEGORY, defect=defect, message=served, yaml_keys=(KEY,)
     )

@@ -7,6 +7,7 @@ import types
 import pytest
 import torch
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.confluence_strategy import (
     ConfluenceStrategy,
     compute_confluence_losses,
@@ -43,6 +44,7 @@ def test_builder_image_losses_folded_onto_consensus_via_seam() -> None:
     from spectramr.models.losses.hfen_loss import HFENLoss
 
     strat = object.__new__(ConfluenceStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(
         generator=_net(), losses={"l1": CharbonnierLoss(), "hfen": HFENLoss()})
     strat.config = types.SimpleNamespace(losses=types.SimpleNamespace(
@@ -104,6 +106,7 @@ def test_validation_renders_consensus_mean() -> None:
     # (the actual deliverable), so the metric reflects the claimed variance reduction (#18).
     net = _net().eval()
     strat = object.__new__(ConfluenceStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=net)
     strat._cf_contrast = True
     batch = _batch()
@@ -134,6 +137,7 @@ def test_validation_exposes_collapse_monitor_and_caches_visual() -> None:
     # #9: it must also cache the graded consensus so the image-capture path saves it.
     net = _net().eval()
     strat = object.__new__(ConfluenceStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=net)
     strat._cf_contrast = True
     batch = _batch()
@@ -156,6 +160,7 @@ def test_validation_exposes_collapse_monitor_and_caches_visual() -> None:
 def test_validation_falls_back_to_single_input_without_tuple() -> None:
     net = _net().eval()
     strat = object.__new__(ConfluenceStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=net)
     strat._cf_contrast = True
     pred = strat._validation_forward(
@@ -174,6 +179,7 @@ def test_compute_losses_accepts_canonical_trainingbatch() -> None:
 
     tb = BatchAdapter.from_dict(_batch())
     strat = object.__new__(ConfluenceStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=_net())
     strat._cf_lambda_consensus = 1.0
     strat._cf_contrast = True
@@ -185,6 +191,7 @@ def test_compute_losses_rejects_tensor_batch() -> None:
     import pytest
 
     strat = object.__new__(ConfluenceStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=_net())
     strat._cf_lambda_consensus = 1.0
     strat._cf_contrast = True
@@ -199,6 +206,7 @@ def test_compute_losses_requires_sources() -> None:
     import pytest
 
     strat = object.__new__(ConfluenceStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=_net())
     strat._cf_lambda_consensus = 1.0
     strat._cf_contrast = True
@@ -238,3 +246,24 @@ def test_missing_source_fields_raise() -> None:
     del batch["source_field_strengths"]
     with pytest.raises(ValueError, match="source_field_strengths"):
         compute_confluence_losses(_net(), batch, lambda_consensus=1.0)
+
+
+def test_the_collapse_witness_is_emitted_with_the_validation_metrics() -> None:
+    strat = object.__new__(ConfluenceStrategy)
+    strat.loop_state = LoopState()
+
+    def _fake(self, input_batch, target_batch, **kwargs):
+        self._last_intersource_std = 0.25
+        return {"val_psnr": 30.0}
+
+    from spectramr.infrastructure.training.strategies.reconstruction import (
+        ReconstructionTrainingStrategy,
+    )
+
+    orig = ReconstructionTrainingStrategy.validation_step
+    ReconstructionTrainingStrategy.validation_step = _fake
+    try:
+        out = strat.validation_step(torch.zeros(1), torch.zeros(1))
+    finally:
+        ReconstructionTrainingStrategy.validation_step = orig
+    assert out["val_intersource_std"] == 0.25

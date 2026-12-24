@@ -22,13 +22,6 @@ class AttentionFusionBlock(IFusionStrategy):
         num_inputs: int = 2,
         reduction_ratio: int = 16,
     ):
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            num_inputs (int): Description.
-            reduction_ratio (int): Description.
-        """
         super().__init__()
         self.num_inputs = num_inputs
 
@@ -86,12 +79,6 @@ class FeatureFusionBlock(IFusionStrategy):
     """Feature-level fusion with channel attention and spatial attention."""
 
     def __init__(self, channels: int, num_inputs: int = 2):
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            num_inputs (int): Description.
-        """
         super().__init__()
         self.num_inputs = num_inputs
 
@@ -161,12 +148,6 @@ class MultiScaleFusionBlock(IFusionStrategy):
     """Multi-scale fusion for combining features at different resolutions."""
 
     def __init__(self, channels: int, num_scales: int = 3):
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            num_scales (int): Description.
-        """
         super().__init__()
         self.num_scales = num_scales
 
@@ -238,13 +219,6 @@ class AdaptiveFusionBlock(IFusionStrategy):
         num_inputs: int = 2,
         temperature: float = 1.0,
     ):
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            num_inputs (int): Description.
-            temperature (float): Description.
-        """
         super().__init__()
         self.num_inputs = num_inputs
         self.temperature = temperature
@@ -306,12 +280,6 @@ class ResidualFusionBlock(IFusionStrategy):
     """Residual fusion that preserves input information."""
 
     def __init__(self, channels: int, num_inputs: int = 2):
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            num_inputs (int): Description.
-        """
         super().__init__()
         self.num_inputs = num_inputs
 
@@ -370,13 +338,6 @@ class MultiModalFusionBlock(IFusionStrategy):
         num_modalities: int = 3,
         fusion_type: str = "attention",
     ):
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            num_modalities (int): Description.
-            fusion_type (str): Description.
-        """
         super().__init__()
         self.num_modalities = num_modalities
         self.fusion_type = fusion_type

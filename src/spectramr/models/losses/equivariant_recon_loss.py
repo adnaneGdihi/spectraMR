@@ -35,7 +35,6 @@ from spectramr.models.losses.registry import register_loss
 
 @register_loss(
     name="equivariant_ssl_recon",
-    aliases=["EquivariantImagingLoss", "ei_loss", "equivariant_recon"],
     domain="image",
 )
 class EquivariantSSLReconLoss(nn.Module):

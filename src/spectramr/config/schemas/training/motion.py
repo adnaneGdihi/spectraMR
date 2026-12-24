@@ -8,9 +8,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-from .base import BaseTrainingConfigSchema
-
-VALID_MOTION_TYPES = ("smooth", "abrupt", "respiratory", "cardiac", "rigid", "elastic")
+# The trajectories ``KinematicForwardOperator.generate_random_motion`` implements; any other value raised mid-run.
+VALID_MOTION_TYPES = ("smooth", "sudden")
 
 
 class MotionConfig(BaseModel):
@@ -34,7 +33,7 @@ class MotionConfig(BaseModel):
         le=3.14159,
         description="Maximum rotation (radians) for random motion corruption (0, pi]",
     )
-    motion_type: Literal["smooth", "abrupt", "respiratory", "cardiac", "rigid", "elastic"] = Field(
+    motion_type: Literal["smooth", "sudden"] = Field(
         default="smooth",
         description=f"Type of motion trajectory. One of: {VALID_MOTION_TYPES}",
     )
@@ -42,10 +41,11 @@ class MotionConfig(BaseModel):
         default=None,
         ge=0,
         description=(
-            "Single-task control: draw one motion trajectory from this seed and reuse it "
-            "for every training batch. None draws a new random trajectory per batch "
-            "(meta-training). Validation always draws random motion, so both arms are "
-            "scored on the same distribution."
+            "Single-task control: draw one motion trajectory and reuse it for every training "
+            "batch; the value keys the `motion_trajectory` seed stream (derived from run.seed), "
+            "so it selects the mode and the trajectory (not a run.seeds key). None draws a new "
+            "random trajectory per batch (meta-training). Validation always draws random motion, "
+            "so both arms are scored on the same distribution."
         ),
     )
 
@@ -57,21 +57,4 @@ class MotionConfig(BaseModel):
         return v
 
 
-class TrainingConfigMotion(BaseTrainingConfigSchema):
-    """Configuration for Motion Meta-Learning paradigm."""
-
-    model_config = {
-        "protected_namespaces": (),
-        "extra": "ignore",
-        "frozen": True,
-    }
-
-    training_mode: Literal["motion_meta", "motion", "meta_learning"] = Field(default="motion_meta")
-
-    motion: MotionConfig = Field(
-        default_factory=MotionConfig,
-        description="Motion Meta-Training specific configuration",
-    )
-
-
-__all__ = ["MotionConfig", "TrainingConfigMotion"]
+__all__ = ["MotionConfig"]

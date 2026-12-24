@@ -25,8 +25,14 @@ import math
 import pytest
 import torch
 
+from spectramr.core.metrics.acquired_bin_error import acquirable_bins
 from spectramr.core.metrics.computer import ValidationMetricsComputer
 from spectramr.core.metrics.context import MetricContext
+from spectramr.core.metrics.heldout_ring_judge import HELDOUT_RING_METRICS
+from spectramr.core.metrics.heldout_sampler_judge import KINDS as SAMPLER_KINDS
+from spectramr.core.metrics.heldout_sampler_judge import SAMPLER_JUDGE_METRICS
+from spectramr.core.metrics.heldout_selector import COMPOSITES
+from spectramr.core.metrics.input_noise_gain import INPUT_NOISE_GAIN_METRICS
 from spectramr.core.metrics.registry import MetricsRegistry
 from spectramr.core.metrics.types import MetricSpec, ValidationMetricsConfig
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
@@ -36,9 +42,39 @@ from spectramr.infrastructure.training.strategies.diffusion import (
 )
 
 WANTED = DiffusionTrainingStrategy._MEASUREMENT_AWARE_METRICS
+_JUDGE = frozenset(HELDOUT_RING_METRICS) | frozenset(COMPOSITES)
+_SAMPLER_STEMS = {
+    stem for kind, (stem, *_) in SAMPLER_KINDS.items() if kind not in ("selector", "rings_closed")
+}
 
 #: What the ten attention_shootout arms actually declare today.
 _SHIPPED_SCORING_COMPUTE = ["psnr", "robust_mri_psnr", "hfen"]
+#: ``_batch``'s 8-line centre band measures every bin at rho < 1/2, so these rings have no
+#: unmeasured bin and are NaN by declaration, not by failure.
+_EMPTY_BY_CONSTRUCTION = frozenset(
+    {
+        "ring_power_ratio_mid1_unmeasured",
+        "ring_power_ratio_mid2_unmeasured",
+        *(
+            f"{stem}_{ring}_unmeasured"
+            for stem in (
+                "ring_heldout_slope",
+                "ring_unsupported_power",
+                "ring_power_over_signal",
+                "ring_heldout_slope_dev",
+                "ring_power_over_signal_dev",
+            )
+            for ring in ("mid1", "mid2")
+        ),
+        # The selector averages three rings and is NaN when any ring is.
+        "heldout_slope_dev_unmeasured",
+        # The sampler judge on the same empty rings; its composite needs all three, and the
+        # high ring's coherence needs mean power there, which a zero-filled mean has none of.
+        *(f"{name}_{ring}" for name in _SAMPLER_STEMS for ring in ("mid1", "mid2")),
+        "ring_coherence_gap_high",
+        "heldout_sampler_spread_dev_unmeasured",
+    }
+)
 
 
 class _Recorder:
@@ -52,14 +88,20 @@ class _Recorder:
 
 
 class _SpyComputer:
-    """Records the call the seam makes, so the context itself can be asserted."""
+    """Records the call the seam makes, so the context itself can be asserted.
 
-    def __init__(self) -> None:
+    Configured without the held-out judge unless ``judge`` is set: its names need references
+    these tests do not serve, and the seam computes their pooling sums.
+    """
+
+    def __init__(self, judge: bool = False) -> None:
         self.calls: list[dict] = []
+        self.judge = judge
 
     def compute(self, pred, target, *, only=None, **kwargs):
         self.calls.append({"pred": pred, "target": target, "only": only, **kwargs})
-        return dict.fromkeys(only or (), 0.5)
+        names = [n for n in only or () if self.judge or n not in _JUDGE]
+        return dict.fromkeys(names, 0.5)
 
 
 def _computer(names: list[str]) -> ValidationMetricsComputer:
@@ -78,6 +120,29 @@ def _host(logging_service: _Recorder | None = None) -> DiffusionTrainingStrategy
 def _interleaved(k: torch.Tensor) -> torch.Tensor:
     """Complex ``[B,C,H,W]`` -> real/imag interleaved ``[B,2C,H,W]`` (the model's layout)."""
     return torch.cat([k.real, k.imag], dim=1)
+
+
+def _context(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> MetricContext:
+    """Every field the seam's names read: the held-out judge's references and Sigma_n too."""
+    return MetricContext(
+        mask=mask,
+        y_kspace=fft2c(target) * mask,
+        pred_kspace=pred,
+        heldout_a=target,
+        heldout_b=target,
+        acquirable=acquirable_bins(target),
+        pred_alt=0.5 * pred,
+        # A residual sampler's members: two draws around pred on the unmeasured bins.
+        members=pred + 0.1 * torch.randn(2, *pred.shape, dtype=pred.dtype) * (1.0 - mask),
+        mu=pred,
+        residual_free=mask == 0,
+        residual_gate=mask == 0,
+        member_noise_factor=torch.eye(pred.shape[1], dtype=torch.complex64),
+        generator=torch.Generator().manual_seed(0),
+        # The unobservable-error fractions: one uniform coil and a white noise level.
+        coil_maps=torch.ones_like(target),
+        noise_cov=0.01 * torch.eye(pred.shape[1], dtype=torch.complex64),
+    )
 
 
 def _batch(fill: float = 1.0, h: int = 16, w: int = 16):
@@ -109,12 +174,15 @@ def test_the_shipped_configured_set_intersects_to_nothing() -> None:
 def test_the_widened_set_scores_on_the_context() -> None:
     """The fires-test: every declared name resolves to a finite number."""
     pred, target, _, mask = _batch(fill=0.0)
-    ctx = MetricContext(mask=mask, y_kspace=fft2c(target) * mask, pred_kspace=pred)
+    ctx = _context(pred, target, mask)
     out = _computer([*_SHIPPED_SCORING_COMPUTE, *WANTED]).compute(
         pred, target, only=WANTED, context=ctx
     )
     assert set(out) == set(WANTED)
-    assert all(math.isfinite(v) for v in out.values()), out
+    assert all(math.isfinite(v) for k, v in out.items() if k not in _EMPTY_BY_CONSTRUCTION), out
+    assert all(math.isnan(out[k]) for k in _EMPTY_BY_CONSTRUCTION), out
+    # mid1 and mid2 have no unmeasured bin, so the gate opened nothing there.
+    assert out["heldout_sampler_rings_closed"] == 2.0
     # The do-nothing signature, on a literally zero-filled reconstruction. ndcr is not
     # in it once the seam hands over pred_kspace: it then reads the coil k-space, not the image.
     assert out["eta_null"] == pytest.approx(0.0, abs=1e-5)
@@ -142,7 +210,7 @@ def test_the_measurement_aware_pass_owns_its_keys() -> None:
     """
     pred, target, _, mask = _batch(fill=0.0)
     computer = _computer([*_SHIPPED_SCORING_COMPUTE, *WANTED])
-    ctx = MetricContext(mask=mask, y_kspace=fft2c(target) * mask, pred_kspace=pred)
+    ctx = _context(pred, target, mask)
 
     context_free = dict(computer.compute(pred, target))
     measurement_aware = dict(computer.compute(pred, target, only=WANTED, context=ctx))
@@ -152,7 +220,8 @@ def test_the_measurement_aware_pass_owns_its_keys() -> None:
     )
 
     merged = merge_metric_passes(context_free, measurement_aware)
-    assert all(math.isfinite(merged[k]) for k in WANTED), merged
+    finite = (k for k in WANTED if k not in _EMPTY_BY_CONSTRUCTION)
+    assert all(math.isfinite(merged[k]) for k in finite), merged
     # The names the main pass owns are untouched by the merge. (Compared
     # NaN-aware: robust_mri_psnr is itself N/A on this synthetic complex input,
     # and ``nan == nan`` is False -- which would make this assert about float
@@ -253,12 +322,18 @@ def test_the_seam_passes_complex_images_and_the_acquired_kspace() -> None:
     out = _host()._measurement_aware_metrics(
         _interleaved(pred), _interleaved(target), _interleaved(measured), spy, mask
     )
-    assert set(out) == set(WANTED)
+    # No second forward ran, so the input-noise gain is not asked for at all.
+    assert set(out) == set(WANTED) - _JUDGE - set(INPUT_NOISE_GAIN_METRICS) - set(SAMPLER_JUDGE_METRICS)
     call, k_call = spy.calls
     image_wanted = tuple(n for n in WANTED if n not in DiffusionTrainingStrategy._K_SPACE_METRICS)
     assert call["only"] == image_wanted
     # The acquired / unacquired bins are scored on the per-coil k-space, not the image.
-    assert k_call["only"] == DiffusionTrainingStrategy._K_SPACE_METRICS
+    # The sampler judge only on the model's own pass (score_sampler), never by default.
+    assert k_call["only"] == tuple(
+        n
+        for n in DiffusionTrainingStrategy._K_SPACE_METRICS
+        if n not in INPUT_NOISE_GAIN_METRICS and n not in SAMPLER_JUDGE_METRICS
+    )
     assert k_call["pred"].shape == (1, 1, 16, 16) and torch.is_complex(k_call["pred"])
     ctx = call["context"]
     assert isinstance(ctx, MetricContext)
@@ -313,3 +388,151 @@ def test_the_acquired_bin_metrics_are_scored_on_the_per_coil_kspace_not_the_imag
     expected = float((noise[sel].abs().pow(2).sum() / target[sel].abs().pow(2).sum()).sqrt())
     assert out[ACQUIRED_NAME] == pytest.approx(expected, rel=1e-4)
     assert out[UNACQUIRED_NAME] == pytest.approx(0.0, abs=1e-5)
+
+
+# --- 4. the held-out judge reaches the seam -----------------------------------
+def test_the_seam_hands_the_heldout_repetitions_to_the_kspace_pass() -> None:
+    """``references`` arrive as complex coils in the context of both passes."""
+    pred, target, measured, mask = _batch(fill=0.0)
+    spy = _SpyComputer(judge=True)
+    present = torch.tensor([True])
+    refs = {
+        "heldout_a": _interleaved(target),
+        "heldout_b": _interleaved(2 * target),
+        "heldout_b_present": present,
+    }
+    out = _host()._measurement_aware_metrics(
+        _interleaved(pred), _interleaved(target), _interleaved(measured), spy, mask, references=refs
+    )
+    ctx = spy.calls[1]["context"]
+    assert torch.equal(ctx.heldout_a, target) and torch.equal(ctx.heldout_b, 2 * target)
+    assert ctx.heldout_b_present is present
+    # Every judge name the k-space pass returned carries its pooling sums, as host floats.
+    for name in HELDOUT_RING_METRICS:  # a composite has no sums of its own
+        assert isinstance(out[f"{name}_num"], float) and isinstance(out[f"{name}_den"], float)
+
+
+def test_declaring_only_the_selector_emits_its_constituent_sums_and_pools() -> None:
+    """PLANTED against ``judge_sum_columns(tuple(k_space))``: the selector alone must still bring
+    its three rings' sums, or the pass keeps the mean of per-batch ratios."""
+    from spectramr.core.metrics.pooled_ratio import pool_ratio_columns
+
+    (selector,) = COMPOSITES
+    pred, target, measured, _ = _batch(fill=0.9, h=32, w=32)
+    mask = torch.zeros(1, 1, 32, 32)
+    mask[..., 14:18, :] = 1.0
+    mask[..., ::4, :] = 1.0
+    refs = {
+        "heldout_a": _interleaved(target),
+        "heldout_b": _interleaved(target),
+        "heldout_b_present": torch.tensor([True]),
+    }
+    out = _host()._measurement_aware_metrics(
+        _interleaved(pred),
+        _interleaved(target),
+        _interleaved(measured),
+        _computer([selector]),
+        mask,
+        references=refs,
+    )
+    sums = {f"{n}{p}" for n in COMPOSITES[selector] for p in ("_num", "_den")}
+    assert sums <= set(out), sorted(set(out))
+    assert math.isfinite(out[selector])
+    pooled = pool_ratio_columns({f"val_{k}": v for k, v in out.items()})
+    assert pooled[f"val_{selector}"] == pytest.approx(out[selector], rel=1e-5)
+
+
+@pytest.mark.parametrize(
+    ("name", "field"),
+    [
+        ("ring_heldout_slope_high_unmeasured", "heldout_a"),
+        ("ring_unsupported_power_high_unmeasured", "heldout_b"),
+        ("ring_heldout_slope_high_unmeasured", "heldout_b"),
+    ],
+)
+def test_a_declared_judge_without_its_reference_stops_the_validation(name, field) -> None:
+    """PLANTED: the real computer re-raises a ValueError, so a starved judge is never NaN."""
+    pred, target, measured, mask = _batch(fill=0.0)
+    refs = {"heldout_a": _interleaved(target)} if field != "heldout_a" else {}
+    with pytest.raises(ValueError, match=field):
+        _host()._measurement_aware_metrics(
+            _interleaved(pred),
+            _interleaved(target),
+            _interleaved(measured),
+            _computer([name]),
+            mask,
+            references=refs,
+        )
+
+
+def test_the_judge_is_routed_through_the_kspace_pass() -> None:
+    from spectramr.core.metrics.heldout_ring_judge import HELDOUT_RING_METRICS
+
+    k_space = set(DiffusionTrainingStrategy._K_SPACE_METRICS)
+    assert set(HELDOUT_RING_METRICS) <= k_space
+    assert not MetricsRegistry.is_registered("whitened_dc_residual")  # returns with Sigma_n
+    assert DiffusionTrainingStrategy.routes_context_metric("ring_unsupported_power_high_unmeasured")
+
+
+def test_the_seam_hands_the_per_coil_acquirable_plane_to_both_passes() -> None:
+    """Never-acquired lines are read off the per-coil target; the combined image smears them."""
+    from spectramr.core.metrics.acquired_bin_error import acquirable_bins
+
+    pred, target, measured, mask = _batch(fill=0.0)
+    target = target.clone()
+    target[..., :3] = 0  # never-acquired columns
+    spy = _SpyComputer()
+    _host()._measurement_aware_metrics(
+        _interleaved(pred), _interleaved(target), _interleaved(measured), spy, mask
+    )
+    expected = acquirable_bins(target)
+    assert not expected[..., :3].any()
+    for call in spy.calls:
+        assert torch.equal(call["context"].acquirable, expected)
+
+
+@pytest.mark.parametrize("interleaved", [False, True])
+def test_baseline_and_model_pass_form_the_target_terms_once(monkeypatch, interleaved) -> None:
+    """One target, two passes: one SENSE image, spectrum, bin plane and noise floor of it."""
+    from spectramr.core.metrics import acquired_bin_error, batch_memo, ring_power
+    from spectramr.infrastructure.physics import fft_ops
+
+    names = ["null_band_energy_deficit", "nse_hall", "unacquired_bin_nrmse", "ring_target_snr_high"]
+    batch_memo.clear()
+    pred, target, measured, mask = _batch(fill=0.5)
+    if interleaved:
+        pred, target, measured = (_interleaved(t) for t in (pred, target, measured))
+    alone = []
+    for p in (measured, pred):
+        batch_memo.clear()
+        alone.append(
+            _host()._measurement_aware_metrics(p, target, measured, _computer(names), mask)
+        )
+    batch_memo.clear()
+
+    calls: dict[str, int] = {}
+
+    def spy(module, name: str) -> None:
+        real = getattr(module, name)
+
+        def counted(*args, **kwargs):
+            calls[name] = calls.get(name, 0) + 1
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, counted)
+
+    spy(acquired_bin_error, "acquirable_bins")
+    spy(ring_power, "noise_floor")
+    spy(fft_ops, "fft2c")
+    held = [target]
+    del target
+    shared = [
+        _host()._measurement_aware_metrics(p, held[0], measured, _computer(names), mask)
+        for p in (measured, pred)
+    ]
+    assert shared == alone and all(math.isfinite(v) for out in shared for v in out.values())
+    # Three spectra: the target's, the baseline's and the prediction's.
+    assert calls == {"acquirable_bins": 1, "noise_floor": 1, "fft2c": 3}
+    held.clear()
+    for slot in ("measurement_target_kspace", "measurement_target_image", "noise_floor"):
+        assert not batch_memo._SLOTS[slot], slot

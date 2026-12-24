@@ -38,10 +38,16 @@ import numpy as np
 import torch
 from torch import Tensor
 
+from spectramr.core.fp32_precision import autocast_off
 from spectramr.core.metrics.evaluation_metrics import BaseMetric
 from spectramr.core.metrics.registry import register_metric
 
 type Image = torch.Tensor
+
+
+def _fft2c_numpy(image: np.ndarray) -> np.ndarray:
+    """Centred orthonormal 2-D spectrum, the convention of ``fft2c`` (which ``core`` may not import)."""
+    return np.fft.fftshift(np.fft.fft2(np.fft.ifftshift(image), norm="ortho"))
 
 
 def _to_numpy(t: Tensor) -> np.ndarray:
@@ -58,7 +64,7 @@ def _flatten_pair(p: Tensor, q: Tensor) -> tuple[np.ndarray, np.ndarray]:
 # ── #12 DISTS ────────────────────────────────────────────────────────────────
 
 
-@register_metric("dists", aliases=["DISTS", "structure_texture_similarity"])
+@register_metric("dists")
 class DISTSMetric(BaseMetric):
     """DISTS — Structure & Texture Similarity in deep features.
 
@@ -102,17 +108,14 @@ class DISTSMetric(BaseMetric):
         if target.device != target_device:
             target = target.to(target_device)
         # Defeat any outer autocast — VGG19 is a fp32-only path.
-        with (
-            torch.amp.autocast("cuda", enabled=False),
-            torch.amp.autocast("cpu", enabled=False),
-        ):
+        with autocast_off():
             return self._impl(preds.float(), target.float()).detach()
 
 
 # ── Focal Frequency Distance ────────────────────────────────────────────────
 
 
-@register_metric("focal_frequency", aliases=["FocalFrequency", "ffl"])
+@register_metric("focal_frequency")
 class FocalFrequencyMetric(BaseMetric):
     """Focal Frequency distance — a non-saturating spectral-fidelity metric.
 
@@ -142,17 +145,14 @@ class FocalFrequencyMetric(BaseMetric):
         preds = preds.to(self._device).float()
         target = target.to(self._device).float()
         # Defeat any outer autocast — spectral L2 numerics must stay fp32.
-        with (
-            torch.amp.autocast("cuda", enabled=False),
-            torch.amp.autocast("cpu", enabled=False),
-        ):
+        with autocast_off():
             return self._impl(preds, target).detach()
 
 
 # ── #17 Mutual Information ──────────────────────────────────────────────────
 
 
-@register_metric("mutual_information", aliases=["mi", "MI"])
+@register_metric("mutual_information")
 class MutualInformationMetric(BaseMetric):
     r"""Parzen-window mutual information :math:`I(\hat{x}; x)`.
 
@@ -183,7 +183,7 @@ class MutualInformationMetric(BaseMetric):
 # ── #21 Edge-Preservation Index ─────────────────────────────────────────────
 
 
-@register_metric("edge_preservation_index", aliases=["epi", "EPI"])
+@register_metric("edge_preservation_index")
 class EdgePreservationIndex(BaseMetric):
     r"""Edge-preservation index — Pearson correlation of intensity gradients
     on a Sobel-edge mask. Higher is better, range :math:`[-1, 1]`.
@@ -214,10 +214,11 @@ class EdgePreservationIndex(BaseMetric):
 # ── #23 Radial k-space Error ────────────────────────────────────────────────
 
 
-@register_metric("radial_k_error", aliases=["radial_kspace_error"])
+@register_metric("radial_k_error")
 class RadialKSpaceError(BaseMetric):
     r"""Mean ``|F·x̂ - F·x|`` binned by radial k-space frequency.
 
+    ``F`` is the centred orthonormal transform, so the value does not grow with the grid size.
     Returns a scalar — the mean over the radial bins. Lower is better.
     Use the plotter ``mri_recon_panel`` (its radial k-error column) for the per-radius curve.
     """
@@ -229,9 +230,7 @@ class RadialKSpaceError(BaseMetric):
         while p.ndim > 2:
             p = p[p.shape[0] // 2]
             t = t[t.shape[0] // 2]
-        fp = np.fft.fftshift(np.fft.fft2(p))
-        ft = np.fft.fftshift(np.fft.fft2(t))
-        err = np.abs(fp - ft)
+        err = np.abs(_fft2c_numpy(p - t))  # the transform is linear
         h, w = err.shape
         cy, cx = h // 2, w // 2
         y, x = np.indices(err.shape)
@@ -251,7 +250,7 @@ class RadialKSpaceError(BaseMetric):
 # ── #28 Average Surface Distance ────────────────────────────────────────────
 
 
-@register_metric("average_surface_distance", aliases=["asd", "ASD"])
+@register_metric("average_surface_distance")
 class AverageSurfaceDistanceMetric(BaseMetric):
     r"""Mean of all surface-to-surface distances between two binary masks.
 
@@ -280,7 +279,7 @@ class AverageSurfaceDistanceMetric(BaseMetric):
 # ── #29 Target Registration Error ───────────────────────────────────────────
 
 
-@register_metric("target_registration_error", aliases=["tre", "TRE"])
+@register_metric("target_registration_error")
 class TargetRegistrationErrorMetric(BaseMetric):
     r"""Mean Euclidean distance between paired anatomical landmarks.
 
@@ -303,7 +302,7 @@ class TargetRegistrationErrorMetric(BaseMetric):
 # ── #30 Folding Fraction ────────────────────────────────────────────────────
 
 
-@register_metric("folding_fraction", aliases=["jacobian_negative_fraction"])
+@register_metric("folding_fraction")
 class FoldingFraction(BaseMetric):
     r"""Fraction of voxels with ``det(J(φ)) ≤ 0`` in a deformation field.
 
@@ -339,7 +338,7 @@ class FoldingFraction(BaseMetric):
 # ── #31 DVF MAE ─────────────────────────────────────────────────────────────
 
 
-@register_metric("dvf_mae", aliases=["DVFMAE", "displacement_field_mae"])
+@register_metric("dvf_mae")
 class DVFMAEMetric(BaseMetric):
     r"""Mean abs error between predicted and ground-truth displacement fields.
 
@@ -359,7 +358,7 @@ class DVFMAEMetric(BaseMetric):
 # ── #32 Through-Plane FWHM ──────────────────────────────────────────────────
 
 
-@register_metric("through_plane_fwhm", aliases=["tp_fwhm", "z_fwhm"])
+@register_metric("through_plane_fwhm")
 class ThroughPlaneFWHM(BaseMetric):
     r"""FWHM of the line-spread function along the through-plane axis.
 
@@ -399,7 +398,7 @@ class ThroughPlaneFWHM(BaseMetric):
 # ── #34/#35 Bland–Altman bias + Limits of Agreement ─────────────────────────
 
 
-@register_metric("bland_altman_bias", aliases=["ba_bias"])
+@register_metric("bland_altman_bias")
 class BlandAltmanBias(BaseMetric):
     r"""Mean of ``(\hat{x} − x)`` across all elements (target → 0)."""
 
@@ -408,7 +407,7 @@ class BlandAltmanBias(BaseMetric):
         return torch.tensor(float(diff.mean()), device=self.device)
 
 
-@register_metric("limits_of_agreement_upper", aliases=["loa_upper"])
+@register_metric("limits_of_agreement_upper")
 class LimitsOfAgreementUpper(BaseMetric):
     r"""Bland-Altman upper limit of agreement: :math:`\bar d + 1.96 s_d`."""
 
@@ -420,7 +419,7 @@ class LimitsOfAgreementUpper(BaseMetric):
         )
 
 
-@register_metric("limits_of_agreement_lower", aliases=["loa_lower"])
+@register_metric("limits_of_agreement_lower")
 class LimitsOfAgreementLower(BaseMetric):
     r"""Bland-Altman lower limit of agreement: :math:`\bar d − 1.96 s_d`."""
 
@@ -432,7 +431,7 @@ class LimitsOfAgreementLower(BaseMetric):
         )
 
 
-@register_metric("abs_bland_altman_bias", aliases=["abs_ba_bias"])
+@register_metric("abs_bland_altman_bias")
 class AbsBlandAltmanBias(BaseMetric):
     r"""Size of the Bland-Altman bias, :math:`|\bar d|`: darkening and brightening both raise it."""
 
@@ -441,7 +440,7 @@ class AbsBlandAltmanBias(BaseMetric):
         return torch.tensor(abs(float(diff.mean())), device=self.device)
 
 
-@register_metric("limits_of_agreement_halfwidth", aliases=["loa_halfwidth"])
+@register_metric("limits_of_agreement_halfwidth")
 class LimitsOfAgreementHalfwidth(BaseMetric):
     r"""Half-width of the Bland-Altman limits of agreement, :math:`1.96 s_d`."""
 
@@ -455,7 +454,7 @@ class LimitsOfAgreementHalfwidth(BaseMetric):
 # ── #36 ICC(3,1) ─────────────────────────────────────────────────────────────
 
 
-@register_metric("icc_3_1", aliases=["icc", "ICC", "icc_two_way"])
+@register_metric("icc_3_1")
 class ICC3_1Metric(BaseMetric):
     r"""Intra-class correlation coefficient ICC(3,1) (Shrout & Fleiss 1979).
 
@@ -490,7 +489,7 @@ class ICC3_1Metric(BaseMetric):
 # ── #37 Coefficient of Variation ────────────────────────────────────────────
 
 
-@register_metric("coefficient_of_variation", aliases=["cv", "CV"])
+@register_metric("coefficient_of_variation")
 class CoefficientOfVariation(BaseMetric):
     r"""CV = σ / |μ| computed on the prediction tensor.
 
@@ -509,7 +508,7 @@ class CoefficientOfVariation(BaseMetric):
 # ── #39 Detection sensitivity / specificity ─────────────────────────────────
 
 
-@register_metric("detection_sensitivity", aliases=["sensitivity", "recall"])
+@register_metric("detection_sensitivity")
 class DetectionSensitivity(BaseMetric):
     r"""TP / (TP + FN) on a thresholded binary detection task."""
 
@@ -528,7 +527,7 @@ class DetectionSensitivity(BaseMetric):
         return torch.tensor(tp / denom, device=self.device)
 
 
-@register_metric("detection_specificity", aliases=["specificity"])
+@register_metric("detection_specificity")
 class DetectionSpecificity(BaseMetric):
     r"""TN / (TN + FP) on a thresholded binary detection task."""
 
@@ -550,7 +549,7 @@ class DetectionSpecificity(BaseMetric):
 # ── #40 AUROC / AUPRC ───────────────────────────────────────────────────────
 
 
-@register_metric("auroc", aliases=["AUROC", "roc_auc"])
+@register_metric("auroc")
 class AUROCMetric(BaseMetric):
     r"""Area under the ROC curve. ``preds`` are continuous scores."""
 
@@ -565,7 +564,7 @@ class AUROCMetric(BaseMetric):
             return torch.tensor(float("nan"), device=self.device)
 
 
-@register_metric("auprc", aliases=["AUPRC", "average_precision"])
+@register_metric("auprc")
 class AUPRCMetric(BaseMetric):
     r"""Area under the Precision-Recall curve."""
 
@@ -583,7 +582,7 @@ class AUPRCMetric(BaseMetric):
 # ── #41 Expected Calibration Error ──────────────────────────────────────────
 
 
-@register_metric("expected_calibration_error", aliases=["ece", "ECE"])
+@register_metric("expected_calibration_error")
 class ExpectedCalibrationError(BaseMetric):
     r"""ECE = :math:`\sum_b \tfrac{|B_b|}{N}\,|\mathrm{acc}(B_b) - \mathrm{conf}(B_b)|`.
 
@@ -616,7 +615,7 @@ class ExpectedCalibrationError(BaseMetric):
 # ── #42 NLL / bits-per-dim ──────────────────────────────────────────────────
 
 
-@register_metric("nll_bits_per_dim", aliases=["bits_per_dim", "bpd", "nll"])
+@register_metric("nll_bits_per_dim")
 class NLLBitsPerDim(BaseMetric):
     r""":math:`-\frac{1}{N}\sum \log p(x) / \log 2` from a per-element NLL tensor.
 
@@ -634,7 +633,7 @@ class NLLBitsPerDim(BaseMetric):
 # ── #45 Wasserstein-1 / Sliced Wasserstein ─────────────────────────────────
 
 
-@register_metric("wasserstein_1d", aliases=["wasserstein_1", "w1"])
+@register_metric("wasserstein_1d")
 class Wasserstein1D(BaseMetric):
     r"""1-D Wasserstein distance between flattened distributions."""
 
@@ -653,7 +652,7 @@ class Wasserstein1D(BaseMetric):
         return torch.tensor(d, device=self.device)
 
 
-@register_metric("sliced_wasserstein", aliases=["sw", "swd"])
+@register_metric("sliced_wasserstein")
 class SlicedWassersteinMetric(BaseMetric):
     r"""Mean of 1-D Wasserstein distances over random projections.
 
@@ -687,7 +686,7 @@ class SlicedWassersteinMetric(BaseMetric):
 # ── #47 MMD as metric ──────────────────────────────────────────────────────
 
 
-@register_metric("mmd_metric", aliases=["mmd_distance"])
+@register_metric("mmd_metric")
 class MMDMetric(BaseMetric):
     r"""Multi-bandwidth Gaussian-kernel MMD² as a feature-distribution
     distance. Re-uses the existing MMD loss for parity. Lower is better.
@@ -714,7 +713,7 @@ class MMDMetric(BaseMetric):
 # ── #49 Noise residual whiteness ───────────────────────────────────────────
 
 
-@register_metric("residual_whiteness", aliases=["whiteness", "noise_whiteness"])
+@register_metric("residual_whiteness")
 class ResidualWhiteness(BaseMetric):
     r"""Spectral flatness of the noise residual.
 
@@ -733,7 +732,7 @@ class ResidualWhiteness(BaseMetric):
         residual = residual.astype(np.float64).squeeze()
         while residual.ndim > 2:
             residual = residual[residual.shape[0] // 2]
-        f = np.fft.fftshift(np.fft.fft2(residual))
+        f = _fft2c_numpy(residual)
         psd = np.abs(f) ** 2 + 1e-12
         # Spectral flatness = exp(mean(log psd)) / mean(psd)
         sf = float(np.exp(np.mean(np.log(psd))) / np.mean(psd))
@@ -743,7 +742,7 @@ class ResidualWhiteness(BaseMetric):
 # ── #50 Cohen's κ for inter-rater agreement ─────────────────────────────────
 
 
-@register_metric("cohen_kappa", aliases=["kappa", "cohens_kappa"])
+@register_metric("cohen_kappa")
 class CohenKappa(BaseMetric):
     r"""Cohen's κ inter-rater agreement, weighted variant for ordinal Likert.
 

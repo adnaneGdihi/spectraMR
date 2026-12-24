@@ -2,7 +2,7 @@
 
 The backbone is the stage-1 ``contrast_agnostic_encoder`` with the same widths, so its
 checkpoint loads strictly (``load_backbone_state``, called by ``ModelBuilder`` from
-``model_kwargs.backbone_checkpoint``). The head is a U-Net decoder that takes the
+``model.warm_start.backbone_checkpoint``). The head is a U-Net decoder that takes the
 encoder's stage outputs as skips; with ``contrast_conditioning`` a learned per-contrast
 offset is added at the bottleneck. ``freeze_backbone`` stops the encoder's gradients,
 and ``get_parameter_groups`` hands the optimizer only what trains.

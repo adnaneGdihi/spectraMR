@@ -34,8 +34,7 @@ class ComplexSignalAttention(ComplexChannelAttention):
     """
 
     def __init__(self, complex_channels: int, reduction: int = 4):
-        """__init__.
-
+        """
         Args:
             complex_channels (int): Complex channel count ``C`` (input is
                 ``[B, 2C, H, W]`` interleaved).
@@ -55,11 +54,8 @@ class DualDomainAttention(nn.Module):
     """
 
     def __init__(self, in_channels: int, reduction: int = 4, *, feature_domain: str):
-        """__init__.
-
+        """
         Args:
-            in_channels (int): Description.
-            reduction (int): Description.
             feature_domain (str): Domain of the input feature map,
                 ``"kspace"`` or ``"image"``. Derived from
                 ``force_pure_kspace`` by the caller — raises on anything else.
@@ -75,25 +71,9 @@ class DualDomainAttention(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # x: (B, 2*C, H, W) - Interleaved, in ``self.feature_domain``
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
+        """
         Returns:
-            torch.Tensor: Description.
-
-        forward method for DualDomainAttention.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor, same domain as the input.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            torch.Tensor: Output tensor, same domain as the input."""
         h = interleaved_to_complex(x)
 
         # Derive the two views from the declared input domain. Under "kspace"

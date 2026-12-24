@@ -10,14 +10,17 @@ restored after, so the training stream is unchanged whether or not snapshots run
 
 from __future__ import annotations
 
+import itertools
 import random
 from collections.abc import Iterator
+from contextlib import AbstractContextManager, nullcontext
 from typing import Any
 
 import numpy as np
 import torch
 
-from spectramr.core.snapshot_trace import SnapshotTrace
+from spectramr.core.snapshot_trace import SnapshotTrace, record
+from spectramr.data.stage_common.traced_members import keep_changed, plane
 
 _MAX_DEPTH = 4
 #: A file list of thousands of subjects holds no generator; do not walk all of it.
@@ -73,19 +76,72 @@ def source_dataset(dataset: Any) -> Any:
     return getattr(dataset, "subjects_dataset", dataset)
 
 
-def trace_sample(trace: SnapshotTrace, dataset: Any, index: int, seed: int) -> None:
-    """Fetch ``dataset[index]`` under ``trace`` without advancing any training RNG."""
-    ds = source_dataset(dataset)
+def _draw_scope(dataset: Any, index: int, seed: int, phase: str) -> AbstractContextManager:
+    """A plane dataset draws only inside a ``draw_scope``, which its loader opens per sample;
+    the re-fetch opens one seeded from the step. Other datasets need none."""
+    if not type(dataset).__module__.startswith("spectramr.data.plane."):
+        return nullcontext()
+    from spectramr.data.plane import draws
+
+    role = phase if phase in draws.ROLES else None
+    return draws.draw_scope(index, seed=seed, role=role)
+
+
+def _trace_chain(chain: Any, item: Any, index: int) -> None:
+    """Run ``item`` through the device chain and record one ``loader`` stage per device stage."""
+    from spectramr.data.plane import draws
+
+    root, pass_index, _ = draws.stage_key()
+    count = itertools.count()
+
+    def held(tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        # Copies on the chain's device: the change test compares them later, on the writer thread.
+        return {k: v.detach().to(chain.device, copy=True) for k, v in tensors.items()}
+
+    before: list[dict[str, torch.Tensor]] = []
+
+    def output(tensors: dict[str, torch.Tensor]) -> None:
+        before.append(tensors)
+        record("loader", "dataset_output", {k: plane(v) for k, v in tensors.items()})
+
+    if chain.coil_head is None:
+        output(held(chain.stage_tensors(item)))
+
+    def on_stage(name: str, batch: Any) -> None:
+        now = held(chain.stage_tensors(batch, batched=True))
+        if not before:  # the dataset's coil head, which ends its item
+            if (taken := chain.coil_head.record) is not None:
+                shown = {k: plane(now[key]) for k, key in taken.keys.items() if key in now}
+                record("loader", taken.name, shown, params=dict(taken.params))
+            output(now)
+            return
+        shown = {k: plane(v) for k, v in now.items()}
+        settle = keep_changed(before[0], now)
+        record("loader", f"{next(count):02d}_{name}", shown, settle=settle)
+        before[0] = now
+
+    chain.run_item(item, (root, pass_index, [index]), on_stage)
+
+
+def trace_sample(
+    trace: SnapshotTrace, dataset: Any, index: int, seed: int, device_chain: Any = None
+) -> None:
+    """Fetch ``dataset[index]`` under ``trace`` without advancing any training RNG. With the
+    loader's ``device_chain`` the item goes through that chain on its device, stage by stage."""
+    ds = source_dataset(dataset if device_chain is None else device_chain.view)
     held = [(g, _state(g)) for g in _generators(ds)]
     py_state, np_state = random.getstate(), np.random.get_state()
     batched = trace.batched
     trace.batched = False
     try:
-        with torch.random.fork_rng(devices=[]):
-            torch.manual_seed(seed)
+        with torch.random.fork_rng(devices=[]), _draw_scope(ds, index, seed, trace.phase):
+            # Not torch.manual_seed: it also reseeds every GPU generator, which nothing here restores.
+            torch.default_generator.manual_seed(seed)
             random.seed(seed)
             np.random.seed(seed % 2**32)
-            ds[index % len(ds)]
+            item = ds[index % len(ds)]
+            if device_chain is not None:
+                _trace_chain(device_chain, item, index)
     finally:
         trace.batched = batched
         random.setstate(py_state)

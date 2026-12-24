@@ -36,7 +36,7 @@ def _args() -> argparse.Namespace:
 
 @pytest.mark.skipif(not Path(_YAML).exists(), reason="sample inprogress YAML absent")
 def test_audit_blocks_on_compat_error(_isolated_rules: None, capsys) -> None:
-    from spectramr.cli.app import _audit_one
+    from spectramr.cli.commands.audit_one import _audit_one
 
     cm.register_rule(
         lambda ctx: [
@@ -55,9 +55,10 @@ def test_audit_blocks_on_compat_error(_isolated_rules: None, capsys) -> None:
 
 
 @pytest.mark.skipif(not Path(_YAML).exists(), reason="sample inprogress YAML absent")
-def test_audit_clean_when_no_compat_rules(_isolated_rules: None) -> None:
-    from spectramr.cli.app import _audit_one
+def test_audit_clean_when_no_compat_rules(_isolated_rules: None, capsys) -> None:
+    from spectramr.cli.commands.audit_one import _audit_one
 
     cm._RULES[:] = []  # no rules -> compat contributes nothing
     rc = _audit_one(_args(), _YAML)
     assert rc in (0, 1)  # YAML's own state (1 = pre-existing warning), not a compat error
+    assert "compat:" not in capsys.readouterr().out

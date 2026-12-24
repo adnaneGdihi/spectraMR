@@ -59,14 +59,6 @@ class GroupConv2d(nn.Module):
         kernel_size: int = 3,
         groups: int = 4,
     ) -> None:
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            kernel_size (int): Description.
-            groups (int): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -136,12 +128,6 @@ class DEQBlock(nn.Module):
         channels: int,
         groups: int = 4,
     ) -> None:
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            groups (int): Description.
-        """
         super().__init__()
         self.channels = channels
         self.groups = groups
@@ -200,12 +186,6 @@ class AndersonAcceleration:
     """
 
     def __init__(self, m: int = 5, beta: float = 1.0) -> None:
-        """__init__.
-
-        Args:
-            m (int): Description.
-            beta (float): Description.
-        """
         self.m = m
         self.beta = beta
         self.reset()
@@ -289,16 +269,6 @@ class EqDEQ(nn.Module):
         tol: float = 1e-4,
         use_anderson: bool = True,
     ) -> None:
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            hidden_channels (int): Description.
-            groups (int): Description.
-            max_iters (int): Description.
-            tol (float): Description.
-            use_anderson (bool): Description.
-        """
         super().__init__()
         self.max_iters = max_iters
         self.tol = tol

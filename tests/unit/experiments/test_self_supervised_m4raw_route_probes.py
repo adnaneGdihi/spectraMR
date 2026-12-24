@@ -16,6 +16,7 @@ from __future__ import annotations
 import pytest
 import torch
 
+
 H, W, ZERO_FILL = 48, 250, 50
 CENTER_FRACTION, ACCELERATION = 0.094, 4.0
 #: M4Raw T1/T2/FLAIR share one 256x256 grid (docs/CLUSTER_DATA_LAYOUT.md);
@@ -115,9 +116,8 @@ def test_the_measurement_is_the_masked_input(maps_run) -> None:
 
 def test_the_maps_are_espirit_on_the_masked_input(maps_run) -> None:
     """The store (repetition 0, ACS 24) equals per-load ESPIRiT on the masked input."""
-    import torchio as tio
-
-    from spectramr.data.transforms.registry import build_transform
+    import spectramr.data.plane as tio
+    from spectramr.data.chain.registry import build_transform
 
     train, _, _ = maps_run
     maps = train.metadata["sensitivity_complex"]
@@ -130,8 +130,8 @@ def test_the_maps_are_espirit_on_the_masked_input(maps_run) -> None:
 
 def test_the_validation_target_is_the_leave_one_out_mean(maps_run) -> None:
     """Of the repetitions registered onto the input (``nex_registration: translation``)."""
-    from spectramr.data.datasets.m4raw_dataset import _average_reps
-    from spectramr.data.datasets.m4raw_registration import estimate_shift
+    from spectramr.data.m4raw.nex import _average_reps
+    from spectramr.data.m4raw_registration import estimate_shift
 
     _, val, reps = maps_run
     shifts = [(0.0, 0.0)] + [estimate_shift(reps[0], r) for r in reps[1:]]
@@ -153,12 +153,14 @@ def test_the_multicoil_selector_is_emitted_on_this_batch(maps_run) -> None:
     yield a finite val_reference_noise_corrected_mse; without it there is no best
     checkpoint. No network: the prediction is a random coil-combined image."""
     from spectramr.core.metrics.computer import create_validation_metrics_computer
-    from spectramr.infrastructure.training.strategies.equivariant_imaging_ops import (
+    from spectramr.infrastructure.training.strategies.equivariant_imaging_metrics import (
         context_metric_kspace,
     )
     from spectramr.infrastructure.training.strategies.mixins.validation_context import (
-        compute_context_metrics,
         context_metric_names,
+    )
+    from spectramr.infrastructure.training.strategies.mixins.validation_context_metrics import (
+        compute_context_metrics,
     )
     from tests.fixtures.self_supervised_batches import load_arm
 

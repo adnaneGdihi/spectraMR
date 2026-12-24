@@ -30,6 +30,8 @@ from torch.utils.data import DataLoader, Dataset  # noqa: E402
 
 pytestmark = [pytest.mark.slow]
 
+_PATCH_GAN_NODE = {"type": "patch_gan", "params": {"ndf": 8, "num_layers": 2}}
+
 
 class _Pairs(Dataset):
     def __init__(self, n: int = 4, size: int = 64) -> None:
@@ -100,6 +102,39 @@ def test_discriminator_on_a_diffusion_arm_actually_trains():
     assert not torch.equal(gen_before, gen.conv.weight.detach())
 
 
+def test_the_training_loop_drains_critic_accuracy_on_a_diffusion_arm(monkeypatch):
+    """The LSGAN critic step fills ``d_acc`` and the real loop drains it (rule 16)."""
+    from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+    from spectramr.pipelines.fit import fit
+
+    drained: list[dict[str, float]] = []
+    real_drain = BaseTrainingStrategy.drain_window_metrics
+
+    def _spy(self):
+        out = real_drain(self)
+        drained.append({k: float(v) for k, v in out.items()})
+        return out
+
+    monkeypatch.setattr(BaseTrainingStrategy, "drain_window_metrics", _spy)
+    disc = nn.Conv2d(1, 1, 3, padding=1)
+    result = fit(
+        _TimestepConv(),
+        DataLoader(_Pairs(), batch_size=2),
+        paradigm="diffusion",
+        discriminator=disc,
+        opt_d=torch.optim.Adam(disc.parameters(), lr=1e-3),
+        device="cpu",
+        max_iterations=3,
+        config=_adversarial_config(),
+    )
+
+    assert result.get("success") is True, result.get("error")
+    accuracies = [row["d_acc"] for row in drained if "d_acc" in row]
+    assert accuracies, f"no drained row carried d_acc: {drained}"
+    assert all(0.0 <= a <= 1.0 for a in accuracies)
+    assert not any("gp_norm" in row for row in drained), "this arm has no gradient penalty"
+
+
 def test_a_diffusion_arm_without_a_discriminator_is_unchanged():
     """ADDITIVE: no discriminator means the base generator-only step, as before.
 
@@ -127,7 +162,9 @@ def test_step_configs_are_n_critic_updates_then_one_generator():
     assert hasattr(DiffusionTrainingStrategy, "train_step")
     import inspect
 
-    source = inspect.getsource(DiffusionTrainingStrategy.train_step)
+    from spectramr.infrastructure.training.strategies.diffusion import adversarial_step
+
+    source = inspect.getsource(DiffusionTrainingStrategy.train_step) + inspect.getsource(adversarial_step)
     assert "assemble_adversarial_step_configs" in source, (
         "the diffusion adversarial step must use the shared cadence composer, "
         "not a third copy of the N-then-one assembly"
@@ -272,7 +309,7 @@ def test_both_capability_readers_agree_now_that_one_owner_is_elected():
         DiffusionTrainingStrategy,
     )
     from spectramr.models.init_registry import populate_model_registry
-    from spectramr.models.registry import model_supports
+    from spectramr.models.registry_capability_queries import model_supports
 
     populate_model_registry()
 
@@ -377,7 +414,7 @@ def test_neither_critic_reader_re_derives_the_component_name():
     The owner MOVED in #1921. ``models/losses/computers/unified_gan.py`` needs
     the same fact and may not import ``infrastructure/`` (non-negotiable 5), so
     the resolution now lives at
-    ``models.losses.critic_domain.critic_component_name`` and the strategy-side
+    ``models.losses.critic_domain_config.critic_component_name`` and the strategy-side
     ``DiffusionTrainingStrategy._critic_component_name`` is a thin delegate.
     A move is not a second owner: this test follows the owner rather than
     grandfathering a copy, and still fails if any reader re-derives the name.
@@ -395,7 +432,7 @@ def test_neither_critic_reader_re_derives_the_component_name():
     from spectramr.infrastructure.training.strategies.diffusion import (
         DiffusionTrainingStrategy,
     )
-    from spectramr.models.losses import critic_domain
+    from spectramr.models.losses import critic_domain_config
 
     def _executable_body(fn) -> str:
         node = ast.parse(textwrap.dedent(inspect.getsource(fn))).body[0]
@@ -404,7 +441,7 @@ def test_neither_critic_reader_re_derives_the_component_name():
             body = body[1:]
         return "\n".join(ast.unparse(n) for n in body)
 
-    owner = _executable_body(critic_domain.critic_component_name)
+    owner = _executable_body(critic_domain_config.critic_component_name)
     assert "discriminator_component" in owner, (
         "the elected owner stopped reading the field it owns -- this test is "
         "no longer checking anything"
@@ -415,8 +452,8 @@ def test_neither_critic_reader_re_derives_the_component_name():
     )
 
     readers = {
-        "critic_domain.critic_accepts_complex": critic_domain.critic_accepts_complex,
-        "critic_domain.critic_input_domain": critic_domain.critic_input_domain,
+        "critic_domain_config.critic_accepts_complex": critic_domain_config.critic_accepts_complex,
+        "critic_domain_config.critic_input_domain": critic_domain_config.critic_input_domain,
         "DiffusionTrainingStrategy._critic_component_name": (
             DiffusionTrainingStrategy._critic_component_name
         ),
@@ -455,15 +492,16 @@ def test_the_unified_gan_computer_shares_the_elected_owner():
     src = inspect.getsource(unified_gan)
     assert "discriminator_component" not in src, (
         "unified_gan.py re-derives the critic name; it must call "
-        "critic_domain.critic_input_domain / critic_accepts_complex"
+        "critic_domain_config.critic_input_domain / critic_accepts_complex"
     )
     imported = {
         n.name
         for node in ast.walk(ast.parse(src))
-        if isinstance(node, ast.ImportFrom) and (node.module or "").endswith("critic_domain")
+        if isinstance(node, ast.ImportFrom)
+        and (node.module or "").endswith(("critic_domain", "critic_domain_config"))
         for n in node.names
     }
-    assert {"critic_input_domain", "generator_output_domain", "resolve_conversion"} <= imported, (
+    assert {"critic_input_domain", "loss_output_domain", "resolve_conversion"} <= imported, (
         f"unified_gan.py must consume the elected seam helpers; imports {imported}"
     )
 
@@ -529,7 +567,7 @@ def test_the_sense_bridge_critic_fires_with_smaps_inside_both_closures():
         def forward(self, x, *args, **kwargs):
             return self.conv(x)
 
-    critic = _SpyCritic(in_channels=1, critic_kwargs={"ndf": 8, "n_layers": 2})
+    critic = _SpyCritic(in_channels=1, critic=_PATCH_GAN_NODE)
     before = [p.detach().clone() for p in critic.critic.parameters()]
 
     result = fit(
@@ -825,7 +863,7 @@ def test_a_conditioned_critic_is_given_its_payload_in_both_closures():
             )
             return super().forward(x, timesteps=timesteps, contrast_idx=contrast_idx)
 
-    critic = _SpyCritic(in_channels=1, critic_kwargs={"ndf": 8, "n_layers": 2}, num_contrasts=3)
+    critic = _SpyCritic(in_channels=1, critic=_PATCH_GAN_NODE, num_contrasts=3)
     result = _run_fit_with_critic(critic, "sense_bridge_patchgan_conditioned")
 
     assert result.get("success") is True, result.get("error")
@@ -867,7 +905,7 @@ def test_an_unaware_critic_is_called_exactly_as_before():
             kwargs_seen.append(dict(kwargs))
             return super().forward(x)
 
-    critic = _StrictCritic(in_channels=1, critic_kwargs={"ndf": 8, "n_layers": 2})
+    critic = _StrictCritic(in_channels=1, critic=_PATCH_GAN_NODE)
     result = _run_fit_with_critic(critic, "sense_bridge_patchgan")
 
     assert result.get("success") is True, result.get("error")
@@ -929,7 +967,7 @@ def test_the_critic_scores_the_target_its_fake_was_prepared_against(monkeypatch)
     monkeypatch.setattr(DiffusionTrainingStrategy, "_align_for_critic", staticmethod(_record_real))
 
     critic = ContrastConditionedSenseBridgeDiscriminator(
-        in_channels=1, critic_kwargs={"ndf": 8, "n_layers": 2}, num_contrasts=3
+        in_channels=1, critic=_PATCH_GAN_NODE, num_contrasts=3
     )
     result = _run_fit_with_critic(
         critic,
@@ -994,7 +1032,7 @@ def test_a_batch_that_needs_no_preparation_reaches_the_critic_unchanged(monkeypa
     monkeypatch.setattr(DiffusionTrainingStrategy, "_align_for_critic", staticmethod(_record_real))
 
     critic = ContrastConditionedSenseBridgeDiscriminator(
-        in_channels=1, critic_kwargs={"ndf": 8, "n_layers": 2}, num_contrasts=3
+        in_channels=1, critic=_PATCH_GAN_NODE, num_contrasts=3
     )
     # No ``enable_kspace_normalization``: the preparation has nothing to do.
     result = _run_fit_with_critic(critic, "sense_bridge_patchgan_conditioned")
@@ -1009,3 +1047,42 @@ def test_a_batch_that_needs_no_preparation_reaches_the_critic_unchanged(monkeypa
     assert all(r.ndim == 4 and r.shape[1] == 8 for r in scored), (
         f"unexpected real shapes reaching the critic: {[tuple(r.shape) for r in scored]}"
     )
+
+
+def test_r1_fires_on_the_discriminator_step_of_a_diffusion_arm(monkeypatch):
+    """Production path: a requested R1 is computed in the D step, on its interval only."""
+    from spectramr.models.losses.gan_loss_library import R1RegularizationLoss
+    from spectramr.pipelines.fit import fit
+
+    penalties: list[torch.Tensor] = []
+    forward = R1RegularizationLoss.forward
+
+    def spy(self, discriminator, real_images, *args, **kwargs):
+        out = forward(self, discriminator, real_images, *args, **kwargs)
+        penalties.append(out.detach())
+        return out
+
+    monkeypatch.setattr(R1RegularizationLoss, "forward", spy)
+    config = _adversarial_config()
+    config["losses"]["gan"] = {
+        **config["losses"].get("gan", {}),
+        "enable_r1": True,
+        "lambda_r1": 1.0,
+        "r1_interval": 2,
+    }
+    disc = nn.Conv2d(1, 1, 3, padding=1)
+
+    result = fit(
+        _TimestepConv(),
+        DataLoader(_Pairs(n=8), batch_size=2),
+        paradigm="diffusion",
+        discriminator=disc,
+        opt_d=torch.optim.Adam(disc.parameters(), lr=1e-3),
+        device="cpu",
+        max_iterations=4,
+        config=config,
+    )
+
+    assert result.get("success") is True, result.get("error")
+    assert len(penalties) == 2, f"4 critic steps at interval 2 owe 2 penalties, got {len(penalties)}"
+    assert all(torch.isfinite(p) and p > 0 for p in penalties)

@@ -23,19 +23,33 @@ import numpy as np
 import torch
 from scipy.optimize import differential_evolution, minimize
 
-from spectramr.infrastructure.physics.degradation_chain import ChainLink, DegradationChain
-from spectramr.infrastructure.physics.degradations import DEGRADATION_REGISTRY
+from spectramr.core import native_extension
+from spectramr.infrastructure.physics.degrade_seam import degrade_chain
 from spectramr.infrastructure.physics.quality_descriptors import measure_attributes
+
+_chain = native_extension.extension_submodule("chain fitting", "degradation_chain")
+ChainLink = _chain.ChainLink
+DegradationChain = _chain.DegradationChain
 
 __all__ = [
     "DegenerateFitError",
     "FitResult",
-    "acquisition_warm_start",
+    "apply_chain",
+    "check_fit",
     "fit_chain",
-    "warm_start_theta",
 ]
 
 _METHODS = ("differential_evolution", "nelder_mead")
+
+
+def _native_dtype(x: torch.Tensor) -> torch.Tensor:
+    # The chain's native kernels take complex64 or float32 only; the device is kept.
+    return x.detach().to(dtype=torch.complex64 if x.is_complex() else torch.float32).contiguous()
+
+
+def apply_chain(chain: DegradationChain, x: torch.Tensor, *, seed: int) -> torch.Tensor:
+    """``chain`` on ``x`` (``(B, C, H, W)``, on ``x``'s device) through the degradation seam."""
+    return degrade_chain(chain, _native_dtype(x), seed)
 
 
 class DegenerateFitError(RuntimeError):
@@ -61,64 +75,6 @@ class FitResult:
     n_evals: int
     method: str
     seed: int
-
-
-def warm_start_theta(axis: str, target_value: float, *, param: str | None = None) -> float:
-    """Invert the axis's declared affine severity; clamped to ``[0, 1]``.
-
-    ``PhysicalParam.value_at`` is affine, so this inverse is exact where the target
-    lies inside the declared range and saturates outside it. Handles decreasing
-    parameters (e.g. ``complex_gaussian``'s SNR, 40 dB -> 2 dB) because the span is
-    signed.
-
-    Only meaningful when ``target_value`` is expressed in the axis's OWN declared
-    units. It is not a general warm start for arbitrary no-reference attributes --
-    inverting a blur severity in pixels against a Tenengrad variance is a category
-    error.
-    """
-    spec = DEGRADATION_REGISTRY[axis].severity
-    if param is None:
-        p = spec.primary
-    else:
-        p = next((q for q in spec.params if q.name == param), None)
-        if p is None:
-            declared = ", ".join(q.name for q in spec.params)
-            raise KeyError(
-                f"{param!r} is not a declared parameter of {axis!r} (declared: {declared})"
-            )
-    span = p.at_theta_max - p.at_theta_min
-    if span == 0.0:
-        return 0.0
-    theta = (float(target_value) - p.at_theta_min) / span
-    return float(min(1.0, max(0.0, theta)))
-
-
-def acquisition_warm_start(
-    axes: Sequence[str],
-    snr_delta_db: float,
-    *,
-    default: float = 0.5,
-) -> list[float]:
-    """``theta0`` with the noise axis set from an acquisition-derived SNR prediction.
-
-    The noise axis is DISCOVERED from the registry -- any axis whose declared primary
-    parameter is an SNR in dB -- rather than matched against a hardcoded name. A
-    hardcoded ``"complex_gaussian"`` would silently stop applying the prior the moment
-    a chain used a different noise operator, and nothing would report it.
-
-    ``snr_delta_db`` is the predicted change relative to the axis's own CLEAN endpoint
-    (``at_theta_min``), so a -20 dB prediction on a 40 dB clean endpoint targets 20 dB
-    and inverts to the theta that realises it. Non-noise axes keep ``default``: the
-    acquisition says nothing about how much motion or blur to expect.
-    """
-    out: list[float] = []
-    for axis in axes:
-        primary = DEGRADATION_REGISTRY[axis].severity.primary
-        if primary.name == "snr" and primary.units == "dB":
-            out.append(warm_start_theta(axis, primary.at_theta_min + float(snr_delta_db)))
-        else:
-            out.append(float(default))
-    return out
 
 
 def _weighted_residual(
@@ -155,6 +111,8 @@ def fit_chain(
     method: str = "differential_evolution",
     min_gap_closed: float = 0.5,
     max_residual: float | None = None,
+    gate: bool = True,
+    requirements: Sequence[str] = (),
 ) -> FitResult:
     """Fit per-axis severities so ``x_hq``'s attributes match ``target``.
 
@@ -167,6 +125,10 @@ def fit_chain(
         theta0: optional warm start in ``[0, 1]^K``; defaults to mid-box.
         min_gap_closed: minimum fraction of the initial gap the fit must close.
         max_residual: absolute ceiling on the final weighted residual, or ``None``.
+        gate: apply :func:`check_fit` here; ``False`` leaves it to a caller that
+            chooses among several fits.
+        requirements: the inputs the caller holds (see ``degrade_seam.chain_requirements``); an
+            axis that needs one not listed raises when the chain is built.
 
     Raises:
         DegenerateFitError: the chain ran but closed less than ``min_gap_closed`` of
@@ -191,16 +153,16 @@ def fit_chain(
 
     w = dict(weights) if weights is not None else _default_weights(target, keys)
 
-    base = DegradationChain(links=tuple(ChainLink(axis=a, theta=0.5) for a in axes))
+    base = DegradationChain([ChainLink(a, 0.5) for a in axes], requirements)
     vol = x_hq if x_hq.dim() == 3 else x_hq.unsqueeze(0)
-    batched = vol.unsqueeze(1)
+    batched = _native_dtype(vol.unsqueeze(1))
 
     calls = {"n": 0}
 
     def _evaluate(thetas: Sequence[float]) -> float:
         calls["n"] += 1
         chain = base.with_thetas([float(t) for t in thetas])
-        out = chain.apply(batched, seed=seed).squeeze(1).abs()
+        out = degrade_chain(chain, batched, seed, requirements=requirements).squeeze(1)
         return _weighted_residual(measure_attributes(out, attributes=keys), target, w, keys)
 
     initial_residual = _weighted_residual(
@@ -253,7 +215,7 @@ def fit_chain(
         best = np.asarray(polished.x, dtype=float)
 
     fitted = base.with_thetas([float(t) for t in best])
-    out = fitted.apply(batched, seed=seed).squeeze(1).abs()
+    out = degrade_chain(fitted, batched, seed).squeeze(1)
     achieved = measure_attributes(out, attributes=keys)
     residual = _weighted_residual(achieved, target, w, keys)
 
@@ -261,27 +223,7 @@ def fit_chain(
         0.0 if initial_residual <= 0.0 else float(max(0.0, 1.0 - residual / initial_residual))
     )
 
-    if gap_closed < min_gap_closed:
-        raise DegenerateFitError(
-            f"the fitted chain closed only {gap_closed:.1%} of the initial gap "
-            f"(residual {initial_residual:.4g} -> {residual:.4g}), below the required "
-            f"{min_gap_closed:.0%}. Either the target is unreachable by degradation, "
-            f"or the declared axis set {list(axes)} cannot express it."
-        )
-    if max_residual is not None and residual > max_residual:
-        # Relative: the weights are 1/target^2, so the residual is a relative error norm.
-        raise DegenerateFitError(
-            f"the fitted chain's residual {residual:.4g} exceeds the absolute ceiling "
-            f"{max_residual:.4g}. The gap closed ({gap_closed:.1%}) is relative only, so "
-            "a fit can halve a large gap and still miss the target."
-        )
-    if all(t <= 1e-6 or t >= 1.0 - 1e-6 for t in best):
-        raise DegenerateFitError(
-            f"every fitted theta saturated on a box bound ({list(best)}), so the "
-            "search found no interior optimum and the chain is not calibrated."
-        )
-
-    return FitResult(
+    result = FitResult(
         chain=fitted,
         achieved=achieved,
         target=dict(target),
@@ -293,3 +235,37 @@ def fit_chain(
         method=method,
         seed=seed,
     )
+    if gate:
+        check_fit(result, min_gap_closed=min_gap_closed, max_residual=max_residual)
+    return result
+
+
+def check_fit(
+    result: FitResult, *, min_gap_closed: float, max_residual: float | None
+) -> None:
+    """Raise :class:`DegenerateFitError` unless ``result`` is an acceptable calibration.
+
+    The one owner of the fit's acceptance gates. A multi-seed caller applies it to the
+    seed it keeps, so one bad seed does not abort a fit another seed got right.
+    """
+    if result.gap_closed < min_gap_closed:
+        raise DegenerateFitError(
+            f"the fitted chain closed only {result.gap_closed:.1%} of the initial gap "
+            f"(residual {result.initial_residual:.4g} -> {result.residual:.4g}), below the "
+            f"required {min_gap_closed:.0%}. Either the target is unreachable by "
+            "degradation, or the declared axis set "
+            f"{[link.axis for link in result.chain.links]} cannot express it."
+        )
+    if max_residual is not None and result.residual > max_residual:
+        # Relative: the weights are 1/target^2, so the residual is a relative error norm.
+        raise DegenerateFitError(
+            f"the fitted chain's residual {result.residual:.4g} exceeds the absolute "
+            f"ceiling {max_residual:.4g}. The gap closed ({result.gap_closed:.1%}) is "
+            "relative only, so a fit can halve a large gap and still miss the target."
+        )
+    thetas = [link.theta for link in result.chain.links]
+    if all(t <= 1e-6 or t >= 1.0 - 1e-6 for t in thetas):
+        raise DegenerateFitError(
+            f"every fitted theta saturated on a box bound ({thetas}), so the "
+            "search found no interior optimum and the chain is not calibrated."
+        )

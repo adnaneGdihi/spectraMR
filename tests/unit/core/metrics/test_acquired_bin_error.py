@@ -115,12 +115,14 @@ def test_padded_zero_lines_do_not_move_either_value() -> None:
     assert plain[0] > 0 and plain[1] > 0
 
 
-def test_no_target_energy_on_the_set_is_zero_not_nan() -> None:
+def test_an_empty_set_is_nan_not_zero() -> None:
+    """A fully measured mask leaves no unacquired bin: no content to score, so NaN, not a perfect 0."""
     target = _target()
     full = torch.ones(1, 1, SIZE, SIZE)
     got = _score(target * 2, target, full)
-    assert got[ACQUIRED_NAME] == pytest.approx(1.0, abs=1e-5)
-    assert got[UNACQUIRED_NAME] == 0.0
+    assert float(got[ACQUIRED_NAME]) == pytest.approx(1.0, abs=1e-5)
+    assert math.isnan(got[UNACQUIRED_NAME])
+    assert math.isnan(bin_errors(target * 2, target, full)[1])
 
 
 def test_real_stacked_kspace_is_read_as_interleaved_complex() -> None:
@@ -143,3 +145,11 @@ def test_the_validation_computer_reaches_both_metrics_with_a_context() -> None:
     out = computer.compute(pred, target, context=MetricContext(mask=mask))
     assert out[ACQUIRED_NAME] > 0
     assert out[UNACQUIRED_NAME] == pytest.approx(0.0, abs=1e-6)
+
+
+def test_the_acquirable_rule_is_the_core_owner() -> None:
+    """One owner of "acquired lines" (V7): the metric re-exports core's rule, not a copy."""
+    from spectramr.core import acquired_lines
+    from spectramr.core.metrics import acquired_bin_error
+
+    assert acquired_bin_error.acquirable_bins is acquired_lines.acquirable_bins

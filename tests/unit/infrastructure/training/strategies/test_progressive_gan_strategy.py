@@ -124,7 +124,6 @@ class TestPhaseResolutionTargets:
     def test_train_step_resizes_target_and_logs_phase(self, monkeypatch) -> None:
         strat, gen, _ = _make_strategy(3, [10, 10, 10])
         strat.loop_state = SimpleNamespace(iteration=15)
-        strat._to_device = lambda t: t
         seen = {}
 
         def fake_step(self, batch, epoch, *, input_batch, target_batch, **kwargs):
@@ -172,3 +171,9 @@ class TestPhaseResolutionTargets:
         pred, tgt = torch.rand(2, 1, 4, 4), torch.rand(2, 1, 4, 4)
         strat._log_validation_images_to_tensorboard(pred, tgt, torch.rand(2, 1, 16, 16), {})
         assert strat._last_visual_pred.shape == strat._last_visual_target.shape == (2, 1, 4, 4)
+
+
+def test_no_schedule_and_no_iteration_budget_raises() -> None:
+    """Planted: the old [1]*num_phases fallback silently trained at the final resolution."""
+    with pytest.raises(ValueError, match="max_iterations"):
+        _make_strategy(3, None, max_iters=0)

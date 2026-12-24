@@ -141,16 +141,6 @@
       "20 axes"
     ],
     [
-      "scripts/sim2rank/style.py",
-      "category_palette",
-      "8 categories"
-    ],
-    [
-      "scripts/sim2rank/style.py",
-      "category_palette",
-      "86 metrics"
-    ],
-    [
       "scripts/sim2rank/xlsx_workbooks.py",
       "<module>",
       "173 metrics"

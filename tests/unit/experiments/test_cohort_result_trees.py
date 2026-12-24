@@ -18,9 +18,11 @@ from typing import Any
 import pytest
 import yaml
 
+from tests.utils.corpus import tracked_yamls
+
 _INPROGRESS = Path(__file__).resolve().parents[3] / "experiments" / "inprogress"
 _COHORTS = ("n2n", "self_supervised")
-_ARMS = sorted(arm for cohort in _COHORTS for arm in (_INPROGRESS / cohort).glob("*.yaml"))
+_ARMS = sorted(arm for cohort in _COHORTS for arm in tracked_yamls(_INPROGRESS / cohort, recursive=False))
 
 
 def _result_tree_error(cfg: dict[str, Any], cohort: str, arm: str) -> str | None:

@@ -13,7 +13,6 @@ Properties verified:
 
 from __future__ import annotations
 
-import math
 
 import pytest
 
@@ -192,15 +191,16 @@ def test_update_weights_processes_all_keys() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Edge: unknown schedule type falls back to base
+# Edge: unknown schedule type raises (no silent fallback)
 # ---------------------------------------------------------------------------
 
 
-def test_edge_unknown_schedule_type_returns_base() -> None:
+def test_edge_unknown_schedule_type_raises() -> None:
     from spectramr.infrastructure.training.loss_scheduler import LossScheduler
 
     sched = LossScheduler({"lam": {"type": "totally_unknown"}})
-    assert sched.get_value("lam", 7.0, step=100) == pytest.approx(7.0)
+    with pytest.raises(ValueError, match="totally_unknown"):
+        sched.get_value("lam", 7.0, step=100)
 
 
 # ---------------------------------------------------------------------------

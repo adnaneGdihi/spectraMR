@@ -44,6 +44,7 @@ class TestLatentDiffusionGenerator:
         assert not torch.isnan(output).any()
 
     def test_forward_3d(self):
+        """The custom AutoencoderKL is 2-D only, so a 3-D build is refused at construction."""
         config = LatentDiffusionGeneratorConfig(
             in_channels=1,
             out_channels=1,
@@ -53,12 +54,5 @@ class TestLatentDiffusionGenerator:
             spatial_dims=3,
             device="cpu",
         )
-        generator = LatentDiffusionGenerator(config)
-
-        # 3D input: (B, C, D, H, W)
-        # Latent shape: (B, 4, D/8, H/8, W/8)
-        x = torch.randn(1, 4, 2, 4, 4)
-        t = torch.randint(0, 5, (1,))
-        output = generator(x, timesteps=t)
-        assert output.shape == (1, 4, 2, 4, 4)
-        assert not torch.isnan(output).any()
+        with pytest.raises(ValueError, match="2D-only; got spatial_dims=3"):
+            LatentDiffusionGenerator(config)

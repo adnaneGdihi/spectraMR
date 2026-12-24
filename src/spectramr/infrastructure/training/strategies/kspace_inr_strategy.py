@@ -21,6 +21,7 @@ coordinate convention (``kspace_coordinate_grid``) with this strategy.
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
@@ -37,6 +38,10 @@ logger = logging.getLogger(__name__)
 
 class KSpaceINRStrategy(ReconstructionTrainingStrategy):
     """Per-slice SIREN k-space fit with a learned initialisation and an image-domain term."""
+
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities, paradigm="kspace_inr", workflows=None
+    )
 
     #: Loss ownership (issue #1918): the image-domain term is the builder's declared
     #: image losses on RSS(ifft2c(k)); the k-space DC term is not a canonical image loss.
@@ -75,7 +80,8 @@ class KSpaceINRStrategy(ReconstructionTrainingStrategy):
             self.first_order,
         )
 
-    def builds_own_model_input(self) -> bool:
+    @classmethod
+    def builds_own_model_input_for(cls, config: Any) -> bool:
         """The network is evaluated on k-space coordinates, not the loader's input."""
         return True
 

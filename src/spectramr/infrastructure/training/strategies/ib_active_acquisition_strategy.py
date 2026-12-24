@@ -23,51 +23,67 @@ build, so ``mode: nonlinear`` raises at construction.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
 from typing import Any, ClassVar
 
 import torch
 
-from spectramr.config.schemas.training.strategy_knobs_2026_08 import (
-    IBActiveAcquisitionTrainingConfigSchema,
-)
-from spectramr.infrastructure.builders.leaf.adapter_builders import apply_pre_model
+from spectramr.config.schemas.enums import LifecycleStage
+from spectramr.core.acquired_lines import acquired_lines
 from spectramr.infrastructure.training.builders.environment import TrainingEnvironment
 from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
 from spectramr.infrastructure.training.strategies.ib_acquisition_policy import (
-    LinePrior,
     apply_line_mask,
-    centre_mask,
     equispaced_line_mask,
-    ib_rollout,
     line_budget,
-    noise_signal_correlation,
     random_line_masks,
-    variance_rollout,
 )
+from spectramr.infrastructure.training.strategies.ib_active_acquisition_config import configure_ib
 from spectramr.infrastructure.training.strategies.ib_active_acquisition_nonlinear import (
-    ib_score_nonlinear,
     posterior_covariance_woodbury_update,
 )
-from spectramr.infrastructure.training.strategies.rng_streams import rank_seeded_generator
-from spectramr.models.diffusion.acquired_line_budget import acquired_lines_of, check_declared_lines
+from spectramr.infrastructure.training.strategies.ib_active_acquisition_select import (
+    VALID_MODES,
+    rollout_masks,
+    select_next_line,
+)
+from spectramr.infrastructure.training.strategies.rng_streams import (
+    strategy_generator,
+    validation_generator,
+)
+from spectramr.models.capabilities import StrategyCapabilities
+from spectramr.models.diffusion.acquired_line_budget import check_declared_lines
 from spectramr.models.losses.computers import UnifiedReconstructionLossComputer
 
 logger = logging.getLogger(__name__)
 
 #: The rollouts graded at every validation pass besides the random-mask ``val_*`` pass.
 POLICY_ROLLOUTS: tuple[str, ...] = ("ib", "variance", "equispaced")
-#: Validation random masks reseed from ``run.seed`` plus this offset at every pass.
-_VAL_SEED_OFFSET = 7919
 
 
 class IBActiveAcquisitionStrategy(BaseTrainingStrategy):
     """Random-mask reconstruction training with IB policy rollouts at validation."""
 
+    capabilities = StrategyCapabilities(
+        paradigm="ib_active_acquisition",
+        # The per-policy val_<policy>_<metric> copies follow the registry set and are not listed.
+        emitted_metrics=frozenset(
+            {
+                *(f"val_{policy}_psnr_gain" for policy in POLICY_ROLLOUTS),
+                "val_ib_noise_signal_corr",
+            }
+        ),
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
+    )
+
+    inference_requires: ClassVar[str | None] = (
+        "It masks the input with its learned acquisition policy before the forward; "
+        "infer does not load that policy."
+    )
+
     #: Advertised line-selection regimes. An unknown ``mode`` must raise
     #: rather than silently default to the linear-Gaussian path (pitfall #9).
-    VALID_MODES: frozenset[str] = frozenset({"linear_gaussian", "nonlinear"})
+    VALID_MODES: frozenset[str] = VALID_MODES
 
     inline_losses: ClassVar[frozenset[str] | None] = frozenset()
     folds_image_losses: ClassVar[bool | None] = True
@@ -91,51 +107,11 @@ class IBActiveAcquisitionStrategy(BaseTrainingStrategy):
         self.loss_computer = UnifiedReconstructionLossComputer(
             config=self.config, device=self.device
         )
-        self._ib_mask_generator = rank_seeded_generator(int(self.config.run.seed))
+        self._ib_mask_generator = strategy_generator("strategy_rng", "ib_mask")
 
     def _configure_ib(self, config: Any) -> None:
         """Read, validate and announce the IB knobs and the phase-encode axis."""
-        ib = config.training.ib_active_acquisition or IBActiveAcquisitionTrainingConfigSchema()
-        self.beta = float(ib.beta)
-        self.mode = str(ib.mode)
-        if self.mode not in self.VALID_MODES:
-            msg = (
-                f"IBActiveAcquisitionStrategy: unknown mode {self.mode!r}; "
-                f"expected one of {sorted(self.VALID_MODES)}."
-            )
-            raise ValueError(msg)
-        if self.mode == "nonlinear":
-            raise ValueError(
-                "IBActiveAcquisitionStrategy: mode 'nonlinear' scores lines with a diffusion "
-                "score model, and this strategy builds none for its validation rollout. Use "
-                "mode: linear_gaussian."
-            )
-        self.acceleration = float(ib.acceleration)
-        self.center_fraction = float(ib.center_fraction)
-        acquisition = getattr(config.data, "acquisition", None)
-        if acquisition is None:
-            raise ValueError(
-                "IBActiveAcquisitionStrategy masks phase-encode lines and needs "
-                "data.acquisition.phase_encode_axis; the arm declares no data.acquisition block."
-            )
-        self.phase_encode_axis = int(acquisition.phase_encode_axis)
-        self.acquired_pe_lines = acquisition.acquired_pe_lines
-        self.acquired_lines_record: dict[str, object] = {}
-        self.line_prior = LinePrior()
-        self._policy_masks: dict[str, torch.Tensor] | None = None
-        self._policy_key: tuple[int, int] | None = None
-        self._val_generator: torch.Generator | None = None
-        self._missing_prior_reported = False
-        self._noise_signal_corr: float | None = None
-        logger.info(
-            "[ib_active_acquisition] mode=%s beta=%g acceleration=%g center_fraction=%g "
-            "phase_encode_axis=%d; training masks are drawn in-strategy before pre_model.",
-            self.mode,
-            self.beta,
-            self.acceleration,
-            self.center_fraction,
-            self.phase_encode_axis,
-        )
+        configure_ib(self, config)
 
     def ib_provenance(self) -> dict[str, Any]:
         """The knobs the masks and rollouts were built from, stamped on the snapshots."""
@@ -167,7 +143,7 @@ class IBActiveAcquisitionStrategy(BaseTrainingStrategy):
     def _acquired_lines(self, kspace: torch.Tensor, split: str) -> torch.Tensor:
         """``[B, W]`` acquired phase-encode lines; checked against the declaration once per split."""
         plane_last = kspace.movedim(-1, 1) if kspace.ndim == 5 else kspace
-        acquired = acquired_lines_of(plane_last, self.phase_encode_axis)
+        acquired = acquired_lines(plane_last, self.phase_encode_axis)
         if split not in self.acquired_lines_record:
             self.acquired_lines_record[split] = check_declared_lines(
                 self.acquired_pe_lines, acquired, None
@@ -234,30 +210,7 @@ class IBActiveAcquisitionStrategy(BaseTrainingStrategy):
 
     def _rollout_masks(self, width: int) -> dict[str, torch.Tensor]:
         """The prior-driven policy masks; rebuilt whenever the prior or the width changes."""
-        key = (width, self.line_prior.rows)
-        if self._policy_masks is not None and self._policy_key == key:
-            return self._policy_masks
-        total, centre = line_budget(width, self.acceleration, self.center_fraction)
-        masks: dict[str, torch.Tensor] = {}
-        if self.line_prior.seen:
-            cov, noise = self.line_prior.covariance_and_noise()
-            if cov.shape[-1] != width:
-                raise ValueError(
-                    f"IB line prior was learned on {cov.shape[-1]} phase-encode lines; the "
-                    f"validation batch has {width}."
-                )
-            seed = centre_mask(width, centre)
-            masks["ib"] = ib_rollout(cov, noise, seed, total, self.beta, self.select_next_line)
-            masks["variance"] = variance_rollout(cov, noise, seed, total)
-            self._noise_signal_corr = noise_signal_correlation(cov, noise)
-        elif not self._missing_prior_reported:
-            self._missing_prior_reported = True
-            logger.warning(
-                "[ib_active_acquisition] validation before any training step: the line prior "
-                "is empty, so val_ib_* and val_variance_* are not reported for this pass."
-            )
-        self._policy_masks, self._policy_key = masks, key
-        return masks
+        return rollout_masks(self, width)
 
     def validation_step(
         self,
@@ -275,9 +228,7 @@ class IBActiveAcquisitionStrategy(BaseTrainingStrategy):
         width = input_batch.shape[pe_dim]
         total, centre = line_budget(width, self.acceleration, self.center_fraction)
         if self._val_generator is None:
-            self._val_generator = torch.Generator().manual_seed(
-                int(self.config.run.seed) + _VAL_SEED_OFFSET
-            )
+            self._val_generator = validation_generator("ib_val_masks")
         support = self._acquired_lines(input_batch, "val")
         random_masks = random_line_masks(
             input_batch.shape[0], width, total, centre, self._val_generator, support
@@ -286,11 +237,11 @@ class IBActiveAcquisitionStrategy(BaseTrainingStrategy):
         rollouts["equispaced"] = equispaced_line_mask(width, total, centre, support.all(0))
 
         def grade(mask: torch.Tensor) -> dict[str, float]:
-            # The inherited metric pass skips pre_model; apply it so validation sees the training input.
-            inp, tgt = apply_pre_model(
-                self.adapter_chains, apply_line_mask(input_batch, mask, pe_dim), target_batch
+            # The inherited step applies pre_model / pre_loss_target itself, so mask only.
+            inp = apply_line_mask(input_batch, mask, pe_dim)
+            return dict(
+                super(IBActiveAcquisitionStrategy, self).validation_step(inp, target_batch, **kwargs)
             )
-            return dict(super(IBActiveAcquisitionStrategy, self).validation_step(inp, tgt, **kwargs))
 
         metrics = {f"val_{k.removeprefix('val_')}": v for k, v in grade(random_masks).items()}
         for policy, mask in rollouts.items():
@@ -307,118 +258,7 @@ class IBActiveAcquisitionStrategy(BaseTrainingStrategy):
 
     # ---- IB policy -------------------------------------------------- #
 
-    @staticmethod
-    def select_next_line(
-        observed_mask: torch.Tensor,
-        current_estimate: torch.Tensor,
-        *,
-        posterior_cov_inv: torch.Tensor | None = None,
-        noise_var: float | torch.Tensor = 1.0,
-        beta: float = 1.0,
-        mode: str = "linear_gaussian",
-        score_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
-    ) -> int:
-        """Score every unobserved line and return the argmax.
-
-        This is a *fast* implementation of the linear-Gaussian closed form
-        L_IB(ℓ) = ½ log det(I + Σ_X|Y_obs A_ℓᵀ Σ_N,ℓ⁻¹ A_ℓ)
-                − β · ½ log det(I + Σ_N,ℓ⁻¹).
-
-        Args:
-            observed_mask: 1-D bool tensor of shape [H] marking acquired
-                phase-encode lines.
-            current_estimate: Last reconstruction (its last dimension sizes
-                the default identity prior in the linear-Gaussian path).
-            posterior_cov_inv: Posterior precision Σ_X|Y_obs⁻¹ for the
-                current observed state. If None, defaults to the
-                identity — the score then reduces to a no-prior baseline.
-            noise_var: Noise variance sigma_N^2: a scalar, or one value per line
-                (``[H]``), which makes the β term differ between lines.
-            beta: IB tradeoff.
-
-        Returns:
-            Integer index ``ℓ★`` of the unobserved line to acquire.
-        """
-        unobserved_mask = ~observed_mask.bool()
-        unobserved = unobserved_mask.nonzero(as_tuple=False).squeeze(-1)
-        if unobserved.numel() == 0:
-            return 0
-        d = (
-            current_estimate.shape[-1] if posterior_cov_inv is None else posterior_cov_inv.shape[-1]
-        )
-        # Default to identity prior for tractability.
-        if posterior_cov_inv is None:
-            posterior_cov_inv = torch.eye(d, device=current_estimate.device)
-
-        # No silent fallthrough: an unknown mode must raise here rather than
-        # quietly running the linear-Gaussian branch (pitfall #9).
-        if mode not in IBActiveAcquisitionStrategy.VALID_MODES:
-            msg = (
-                f"select_next_line: unknown mode {mode!r}; "
-                f"expected one of {sorted(IBActiveAcquisitionStrategy.VALID_MODES)}."
-            )
-            raise ValueError(msg)
-
-        if mode == "nonlinear":
-            if score_fn is None:
-                raise ValueError(
-                    "IB nonlinear-mode line selection requires a callable score_fn "
-                    "(typically the diffusion model's ∇log p_σ(x))."
-                )
-            # Solve sigma_inv x = I to obtain the posterior covariance
-            # diagonal; for diagonal-dominant precision matrices the linear
-            # solve is well-conditioned.
-            try:
-                sigma_post = torch.linalg.solve(
-                    posterior_cov_inv,
-                    torch.eye(d, device=posterior_cov_inv.device),
-                )
-            except RuntimeError as exc:
-                logger.warning(
-                    "IB nonlinear posterior solve failed (%s); falling back to "
-                    "identity posterior covariance — the IB score loses its "
-                    "prior signal for this step.",
-                    exc,
-                )
-                sigma_post = torch.eye(d, device=posterior_cov_inv.device)
-            scores = ib_score_nonlinear(
-                score_fn=score_fn,
-                current_estimate=current_estimate,
-                candidate_lines=unobserved_mask,
-                sigma_post=sigma_post,
-                noise_var=noise_var,
-                beta=beta,
-            )
-            best_idx = int(unobserved[scores.argmax()].item())
-            return best_idx
-
-        # ---- linear-Gaussian path (default) ---------------------- #
-        # Diagonal of Σ_post is needed for the per-line determinant
-        # update. We get it by one linear solve (Woodbury-equivalent on
-        # the dense form); for very large d the caller should pass a
-        # pre-computed factorisation via ``posterior_cov_inv``.
-        try:
-            diag = torch.linalg.solve(
-                posterior_cov_inv,
-                torch.eye(d, dtype=posterior_cov_inv.dtype, device=posterior_cov_inv.device),
-            ).diagonal()
-        except RuntimeError as exc:
-            logger.warning(
-                "IB linear-Gaussian posterior solve failed (%s); falling back "
-                "to a no-prior identity diagonal — the IB score loses its prior "
-                "signal for this step.",
-                exc,
-            )
-            diag = torch.ones(d, device=current_estimate.device)
-        noise = torch.as_tensor(noise_var, dtype=diag.dtype, device=diag.device)
-        log_det = 0.5 * torch.log(torch.clamp(1.0 + diag / (noise + 1e-12), min=1e-12))
-        # beta-weighted line cost 1/2 log(1 + 1/sigma_N,l^2): constant unless the noise varies per line.
-        cost = beta * 0.5 * torch.log1p(1.0 / (noise + 1e-12))
-        if cost.ndim:
-            cost = cost[unobserved]
-        scores = log_det[unobserved] - cost
-        best_idx = int(unobserved[scores.argmax()].item())
-        return best_idx
+    select_next_line = staticmethod(select_next_line)
 
     @staticmethod
     def update_posterior_precision(

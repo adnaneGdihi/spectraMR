@@ -22,15 +22,19 @@ are composed lazily (so config-validation construction stays cheap).
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 import torch.nn.functional as F
 
+from spectramr.config.schemas.enums import HeldOutLevelKind
 from spectramr.core.module_utils import unwrap_model
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.loss_folding import declared_loss_weights
 from spectramr.infrastructure.training.strategies.mixins.kspace import KspaceMixin
 from spectramr.infrastructure.training.strategies.mixins.utils import timestep_kwarg_for
+from spectramr.infrastructure.training.strategies.validation_rng import fixed_validation_draws
+from spectramr.models.capabilities import StrategyCapabilities
 from spectramr.models.diffusion.bloch_manifold_dps_sampler import (
     check_reverse_stride,
     rescaled_linear_betas,
@@ -56,11 +60,26 @@ def _cfg_get(block: Any, key: str, default: Any = None) -> Any:
 
 
 class BlochManifoldDPSStrategy(BaseTrainingStrategy, KspaceMixin):
+
+    validation_skips_input_preparation = (
+        "validation noises the target maps for one epsilon-prediction step; the loaded input is unused"
+    )
     # #183: the training step never scores train_* metrics; declare none.
+
+    capabilities = StrategyCapabilities(paradigm="bloch_manifold_dps")
+    inference_requires: ClassVar[str | None] = (
+        "Its generator is a score network that needs a noise level; validation is a "
+        "denoising probe, not a reconstruction."
+    )
     reports_train_metrics = False
 
     # parallel_compat: Runs the score network only through its wrapped forward and builds no parameters.
     parallel_compat = frozenset({"replicated"})
+
+    #: The objective is the epsilon-prediction MSE, weighted by its ``mse`` entry; the pair is
+    #: (noise estimate, noise), so no image loss is folded on top.
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset({"l2"})
+    folds_image_losses: ClassVar[bool | None] = False
 
     r"""DDPM training + Bloch-manifold-constrained DPS sampling.
 
@@ -68,6 +87,13 @@ class BlochManifoldDPSStrategy(BaseTrainingStrategy, KspaceMixin):
     is novel. Composes the score network (the generator) with a
     :class:`BlochManifoldDPSSampler` at inference.
     """
+
+    @classmethod
+    def held_out_level_blocker(cls, config: object, kind: HeldOutLevelKind) -> str | None:
+        return (
+            f"{cls.__name__} validates one denoise of the clean target and keeps the measurement "
+            f"model in its inference-time sampler, so it has no held-out {kind} operator"
+        )
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -95,6 +121,11 @@ class BlochManifoldDPSStrategy(BaseTrainingStrategy, KspaceMixin):
         self.register_diffusion_buffers(betas)
 
         self.prediction_type = str(_cfg_get(bm, "prediction_type", "epsilon"))
+        if declared_loss_weights(self.config).get("l2") is None:
+            raise ValueError(
+                "BlochManifoldDPSStrategy trains an epsilon-prediction MSE whose weight lives "
+                "on losses.image_losses: declare `- {name: l2, weight: <w>}`."
+            )
         self._sampler = None  # lazy — built on first validation/sample call
         # Diffusion strategies own their validation-image logging.
         self.logs_validation_images_in_step = True
@@ -202,17 +233,15 @@ class BlochManifoldDPSStrategy(BaseTrainingStrategy, KspaceMixin):
         if isinstance(pred, dict):
             pred = pred.get("image", pred.get("sample", next(iter(pred.values()))))
 
-        # Channel-align the prediction to the target/noise (models may emit
-        # a different channel count; truncate the larger).
         target = noise if self.prediction_type == "epsilon" else x0
-        if pred.shape[1] != target.shape[1]:
-            c = min(pred.shape[1], target.shape[1])
-            pred, target = pred[:, :c], target[:, :c]
-        if pred.shape[-2:] != target.shape[-2:]:
-            pred = F.interpolate(pred, size=target.shape[-2:], mode="nearest")
+        if pred.shape != target.shape:
+            raise ValueError(
+                f"BlochManifoldDPS: score output {tuple(pred.shape)} != target "
+                f"{tuple(target.shape)}; set the model's out_channels to the image channels."
+            )
 
         loss = F.mse_loss(pred, target)
-        return {"g_total_loss": loss, "diffusion_mse": loss.detach()}
+        return {"g_total_loss": self._live_loss_weight("l2") * loss, "diffusion_mse": loss.detach()}
 
     @torch.no_grad()
     def validation_step(
@@ -239,7 +268,9 @@ class BlochManifoldDPSStrategy(BaseTrainingStrategy, KspaceMixin):
         b = x0.shape[0]
         # Deterministic mid-timestep — keeps the val metric comparable run-to-run.
         t = torch.full((b,), self.num_timesteps // 2, device=x0.device, dtype=torch.long)
-        noise = torch.randn_like(x0)
+        # Pinned per batch: an unseeded draw moved the metric between passes of one batch.
+        with fixed_validation_draws(x0.device, kwargs.get("batch_idx", 0)):
+            noise = torch.randn_like(x0)
         x_t = self.q_sample(x0, t, noise)
 
         pred = self._forward_score(self.generator_model, x_t, t)
@@ -248,12 +279,11 @@ class BlochManifoldDPSStrategy(BaseTrainingStrategy, KspaceMixin):
         if isinstance(pred, dict):
             pred = pred.get("image", pred.get("sample", next(iter(pred.values()))))
 
-        # Align prediction channels/shape to x0 (models may emit a different count).
-        if pred.shape[1] != x0.shape[1]:
-            c = min(pred.shape[1], x0.shape[1])
-            pred, x0, x_t = pred[:, :c], x0[:, :c], x_t[:, :c]
-        if pred.shape[-2:] != x0.shape[-2:]:
-            pred = F.interpolate(pred, size=x0.shape[-2:], mode="nearest")
+        if pred.shape != x0.shape:
+            raise ValueError(
+                f"BlochManifoldDPS: score output {tuple(pred.shape)} != image "
+                f"{tuple(x0.shape)}; set the model's out_channels to the image channels."
+            )
 
         if self.prediction_type == "epsilon":
             shape = (-1, *([1] * (x0.ndim - 1)))
@@ -314,7 +344,7 @@ class BlochManifoldDPSStrategy(BaseTrainingStrategy, KspaceMixin):
                 projector_kwargs={
                     "pulse_sequence": str(_cfg_get(bm, "pulse_sequence", "spgr")),
                     "param_bounds": param_bounds,
-                    "n_inner_iterations": int(_cfg_get(bm, "projection_inner_iterations", 10)),
+                    "num_inner_iterations": int(_cfg_get(bm, "projection_inner_iterations", 10)),
                     "gn_damping": float(_cfg_get(bm, "projection_gn_damping", 1e-4)),
                 },
             ).to(self.device)

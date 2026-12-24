@@ -82,10 +82,11 @@ def test_typed_training_block_coerces_dict() -> None:
     assert block.beta_plus == pytest.approx(1.0)
 
 
-def test_ib_vf_audit_does_not_crash_on_dict_block() -> None:
-    """Loading an ib_vf YAML (ib_vf stays a dict) must not raise in the audit."""
+def test_ib_vf_audit_does_not_crash_on_a_loaded_arm() -> None:
+    """Loading an ib_vf YAML must not raise in the audit; the block now loads typed."""
     import warnings
 
+    from spectramr.config.schemas.training.vf_advanced import IBVFConfig
     from spectramr.config.settings import TrainingSettings
     from spectramr.infrastructure.validation.config_health_checker import (
         validate_config_health,
@@ -95,8 +96,7 @@ def test_ib_vf_audit_does_not_crash_on_dict_block() -> None:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         config = TrainingSettings.from_yaml(yaml_path)
-        # ib_vf is delivered as a raw dict by the extra="allow" schema
-        assert isinstance(getattr(config.training, "ib_vf", None), dict)
+        assert isinstance(config.training.ib_vf, IBVFConfig)
         # The audit must complete (it may report config errors, but never crash).
         report = validate_config_health(config)
     names = {r.check_name for r in report.results}
@@ -111,12 +111,10 @@ def test_ib_vf_audit_does_not_crash_on_dict_block() -> None:
 @pytest.mark.parametrize(
     "monitor, emitted",
     [
-        # cascade-strip: monitor carries _2x, validator emits the bare key
-        ("val_robust_mri_psnr_2x", "val_robust_mri_psnr"),
         # loss → min-mode mse proxy (recon-only validator, no aggregate loss)
         ("val_loss", "val_mse"),
-        # cascade-add: bare monitor, cascading validator suffixes the level
-        ("val_psnr", "val_psnr_2x"),
+        # namespace: an unprefixed monitor reads the val_ key the validator emits
+        ("psnr", "val_psnr"),
         # prefix strip: validator returns the unprefixed key
         ("val_ssim", "ssim"),
     ],
@@ -124,7 +122,7 @@ def test_ib_vf_audit_does_not_crash_on_dict_block() -> None:
 def test_early_stop_monitor_candidates_cover_smoke_mismatches(
     monitor: str, emitted: str
 ) -> None:
-    from spectramr.pipelines.train import early_stop_monitor_candidates
+    from spectramr.infrastructure.services.metric_keys import early_stop_monitor_candidates
 
     candidates = early_stop_monitor_candidates(monitor)
     assert candidates[0] == monitor, "exact monitor must be tried first"
@@ -136,7 +134,7 @@ def test_early_stop_monitor_candidates_cover_smoke_mismatches(
 
 def test_early_stop_exact_match_wins_over_alias() -> None:
     """If the validator emits the exact monitor, it must be chosen first."""
-    from spectramr.pipelines.train import early_stop_monitor_candidates
+    from spectramr.infrastructure.services.metric_keys import early_stop_monitor_candidates
 
     candidates = early_stop_monitor_candidates("val_psnr")
     emitted = {"val_psnr", "val_psnr_2x", "psnr"}

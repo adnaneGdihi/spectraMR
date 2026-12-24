@@ -11,7 +11,7 @@ from spectramr.models.generators.doob_residual_score_unet import DoobResidualSco
 
 
 def _net() -> DoobResidualScoreUNet:
-    return DoobResidualScoreUNet(width=16, n_blocks=2)
+    return DoobResidualScoreUNet(width=16, num_blocks=2)
 
 
 def test_forward_shape() -> None:

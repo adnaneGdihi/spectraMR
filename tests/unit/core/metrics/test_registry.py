@@ -1,18 +1,17 @@
 """Tests for the metrics registry singleton.
 
 Targets ``spectramr.core.metrics.registry``. Singleton dict-of-classes with
-case-insensitive aliases; canonical entry-points are
+case-insensitive canonical names (no aliases); canonical entry-points are
 ``register_metric``, ``get_metric``, ``compute_metric``,
 ``list_available``.
 
 Categories:
 
 - ``IMetric`` runtime-checkable Protocol
-- Decorator registration: name + aliases, alias dispatches to canonical
+- Decorator registration: a canonical name; a former alias raises naming its canonical
 - ``get_metric`` raises ``KeyError`` on unknown names with available list
 - ``list_available`` is sorted
-- ``is_registered`` works for both names and aliases
-- ``get_aliases`` returns the alias list for a metric
+- ``is_registered`` is true for canonical names only
 - ``compute_metric`` shorthand: instantiate + call in one step
 
 Implementation note: the registry is a class-level singleton populated
@@ -62,12 +61,10 @@ class _DummyMetric:
 @pytest.fixture(autouse=True)
 def _register_dummy():
     """Register the dummy metric for the duration of each test."""
-    register_metric("__dummy__", aliases=["__dummy_alias__", "DummyAlias"])(_DummyMetric)
+    register_metric("__dummy__")(_DummyMetric)
     yield
     # Clean up — purge only the dummy entries to leave production state intact.
     MetricsRegistry._metrics.pop("__dummy__", None)
-    for alias in ["__dummy_alias__", "dummyalias"]:
-        MetricsRegistry._aliases.pop(alias, None)
 
 
 # ---------------------------------------------------------------------------
@@ -100,16 +97,24 @@ def test_get_by_canonical_name() -> None:
     assert isinstance(metric, _DummyMetric)
 
 
-def test_get_by_alias() -> None:
-    """Aliases dispatch to the same canonical class."""
-    metric = get_metric("__dummy_alias__")
+def test_get_canonical_name_is_case_insensitive() -> None:
+    """Lower-casing is not an alias: a canonical name resolves in any case."""
+    metric = get_metric("__DUMMY__")
     assert isinstance(metric, _DummyMetric)
 
 
-def test_get_alias_is_case_insensitive() -> None:
-    """Aliases are stored lower-cased on registration."""
-    metric = get_metric("DummyAlias")
-    assert isinstance(metric, _DummyMetric)
+def test_a_former_alias_raises_naming_its_canonical() -> None:
+    """``l1`` was an alias of ``mae``; it is now an error that says so."""
+    with pytest.raises(KeyError, match="retired spelling; use 'mae'"):
+        get_metric("l1")
+    assert not MetricsRegistry.is_registered("l1")
+
+
+def test_no_alias_table_remains() -> None:
+    assert not hasattr(MetricsRegistry, "_aliases")
+    assert not hasattr(MetricsRegistry, "get_aliases")
+
+
 
 
 def test_get_unknown_name_raises_keyerror() -> None:
@@ -140,16 +145,10 @@ def test_list_available_is_sorted() -> None:
     assert available == sorted(available)
 
 
-def test_get_aliases_returns_list() -> None:
-    """``get_aliases`` returns all aliases for a metric."""
-    aliases = MetricsRegistry.get_aliases("__dummy__")
-    assert "__dummy_alias__" in aliases
-
-
-def test_is_registered_by_name_and_alias() -> None:
-    """``is_registered`` is true for both canonical and alias forms."""
+def test_is_registered_by_canonical_name() -> None:
+    """``is_registered`` is true for a canonical name in any case."""
     assert MetricsRegistry.is_registered("__dummy__") is True
-    assert MetricsRegistry.is_registered("__dummy_alias__") is True
+    assert MetricsRegistry.is_registered("__Dummy__") is True
     assert MetricsRegistry.is_registered("__unknown__") is False
 
 
@@ -296,8 +295,8 @@ def test_full_reference_metric_defaults() -> None:
             store.pop("__fr_default__", None)
 
 
-def test_needs_context_resolves_through_alias() -> None:
-    """needs()/needs_context() resolve an alias to the canonical key."""
+def test_needs_context_resolves_a_canonical_name_in_any_case() -> None:
+    """needs()/needs_context() lower-case the name and read the canonical key."""
 
     class _NRAlias:
         higher_is_better = False
@@ -306,11 +305,10 @@ def test_needs_context_resolves_through_alias() -> None:
             return 0.0
 
     try:
-        register_metric("__nr_alias__", aliases=["NRAliasUpper"], needs=("coil_maps",))(_NRAlias)
-        assert MetricsRegistry.needs("NRAliasUpper") == ("coil_maps",)
-        assert MetricsRegistry.needs_context("NRAliasUpper") is True
+        register_metric("__nr_alias__", needs=("coil_maps",))(_NRAlias)
+        assert MetricsRegistry.needs("__NR_Alias__") == ("coil_maps",)
+        assert MetricsRegistry.needs_context("__NR_Alias__") is True
     finally:
-        MetricsRegistry._aliases.pop("nraliasupper", None)
         for store in (
             MetricsRegistry._metrics,
             MetricsRegistry._needs,
@@ -447,7 +445,7 @@ class TestWorkflowTagIntegrity:
         from spectramr.core.metrics.registry import MetricsRegistry
 
         # snapshot()/restore() rather than three hand-picked dicts: this test
-        # used to save _metrics, _aliases and _workflow_tags and NOT _needs,
+        # used to save _metrics and _workflow_tags and NOT _needs,
         # _requires_context or _requires_reference, so the clear() below left
         # those three empty for the rest of the process. Every later
         # MetricsRegistry.needs() read then returned () -- a wrong value, not an
@@ -529,10 +527,10 @@ class TestWorkflowsAccessor:
 
         assert MetricsRegistry.workflows("psnr") is None
 
-    def test_alias_resolves_to_the_canonical_tag(self) -> None:
+    def test_a_canonical_name_in_another_case_resolves_to_the_tag(self) -> None:
         from spectramr.core.metrics.registry import MetricsRegistry
 
-        assert MetricsRegistry.workflows("CBFRMSE") == MetricsRegistry.workflows("cbf_rmse")
+        assert MetricsRegistry.workflows("CBF_RMSE") == MetricsRegistry.workflows("cbf_rmse")
 
     def test_unknown_name_is_agnostic(self) -> None:
         """Unknown must read as "applies everywhere" — the loud direction.
@@ -568,7 +566,6 @@ class TestInputSignatureAccessor:
 
     def test_declared_volume_signature_is_returned(self) -> None:
         assert MetricsRegistry.input_signature("through_plane_fwhm") == "volume_3d"
-        assert MetricsRegistry.input_signature("tp_fwhm") == "volume_3d"
 
     def test_undeclared_signature_is_an_image_pair(self) -> None:
         saved = MetricsRegistry.snapshot()

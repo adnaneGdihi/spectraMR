@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import pytest
 
 from spectramr.config.schemas.audit_plan_novel_validators import (
     _validate_acquisition_params_for_score_field,
@@ -61,9 +60,22 @@ def test_score_field_requires_acquisition_params() -> None:
 def test_score_field_with_acquisition_params_passes() -> None:
     cfg = {
         "training": {"training_mode": "score_field_tomography"},
-        "data": {"expose_acquisition_params": True},
+        "data": {
+            "expose_acquisition_params": True,
+            "acquisition_metadata": {"enabled": True, "source": "h5_attrs"},
+        },
     }
     assert _validate_acquisition_params_for_score_field(cfg) == []
+
+
+def test_score_field_needs_a_metadata_source_to_publish_the_vector() -> None:
+    """Rule 16: the flag alone publishes nothing; the vector comes from acquisition_metadata."""
+    cfg = {
+        "training": {"training_mode": "score_field_tomography"},
+        "data": {"expose": {"acquisition_params": True}},
+    }
+    msgs = _validate_acquisition_params_for_score_field(cfg)
+    assert msgs and "data.acquisition_metadata" in msgs[0]
 
 
 # ---- Idea 3 -------------------------------------------------------- #
@@ -188,26 +200,23 @@ def test_phys_eq_ssl_mlp_warns() -> None:
 def test_ksd_audit_requires_generative_mode() -> None:
     cfg = {
         "audit": {"ksd": {"enabled": True}},
-        "training": {"training_mode": "reconstruction"},
     }
-    msgs = _validate_ksd_audit_compatibility(cfg)
+    msgs = _validate_ksd_audit_compatibility(cfg, frozenset({"reconstruction"}))
     assert msgs and "generative" in msgs[0].lower()
 
 
 def test_ksd_audit_with_diffusion_passes() -> None:
     cfg = {
         "audit": {"ksd": {"enabled": True}},
-        "training": {"training_mode": "diffusion"},
     }
-    assert _validate_ksd_audit_compatibility(cfg) == []
+    assert _validate_ksd_audit_compatibility(cfg, frozenset({"diffusion"})) == []
 
 
 def test_ksd_disabled_always_passes() -> None:
     cfg = {
         "audit": {"ksd": {"enabled": False}},
-        "training": {"training_mode": "reconstruction"},
     }
-    assert _validate_ksd_audit_compatibility(cfg) == []
+    assert _validate_ksd_audit_compatibility(cfg, frozenset({"reconstruction"})) == []
 
 
 # ---- registry bootstrap ------------------------------------------- #
@@ -260,7 +269,12 @@ class TestExposeFlagsFollowTheDrain:
             _validate_acquisition_params_for_score_field,
         )
 
-        cfg = self._cfg({"expose": {"acquisition_params": True}})
+        cfg = self._cfg(
+            {
+                "expose": {"acquisition_params": True},
+                "acquisition_metadata": {"enabled": True, "source": "h5_attrs"},
+            }
+        )
         assert _validate_acquisition_params_for_score_field(cfg) == []
 
     def test_the_legacy_spelling_still_satisfies_it(self) -> None:
@@ -268,7 +282,12 @@ class TestExposeFlagsFollowTheDrain:
             _validate_acquisition_params_for_score_field,
         )
 
-        cfg = self._cfg({"expose_acquisition_params": True})
+        cfg = self._cfg(
+            {
+                "expose_acquisition_params": True,
+                "acquisition_metadata": {"enabled": True, "source": "h5_attrs"},
+            }
+        )
         assert _validate_acquisition_params_for_score_field(cfg) == []
 
     def test_neither_spelling_still_reports(self) -> None:
@@ -292,4 +311,3 @@ class TestExposeFlagsFollowTheDrain:
         joined = " ".join(findings)
         assert "data.expose.acquisition_params" in joined
         assert "data.expose_acquisition_params" not in joined
-

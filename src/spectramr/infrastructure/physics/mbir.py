@@ -61,7 +61,7 @@ class FISTAMBIRSolver(nn.Module):
         step_size: float | None = 0.5,
         regularization: str = "tv",
         wavelet: OrthogonalWavelet2D | None = None,
-        lipschitz: float | None = None,
+        lipschitz: float | torch.Tensor | None = None,
     ):
         super().__init__()
         if regularization not in REGULARIZATIONS:
@@ -78,9 +78,14 @@ class FISTAMBIRSolver(nn.Module):
             raise ValueError(
                 f"lambda_reg and num_iterations must be >= 0, got {lambda_reg}, {num_iterations}."
             )
-        if lipschitz is not None and not lipschitz > 0:
+        # A tensor bound is asserted on the device in forward: comparing it here syncs.
+        if lipschitz is not None and not torch.is_tensor(lipschitz) and not lipschitz > 0:
             raise ValueError(f"lipschitz must be a positive bound, got {lipschitz}.")
         self.A = forward_operator
+        # A^H A, fused where the operator provides it (iterations call nothing else on b).
+        self._normal = getattr(forward_operator, "normal", None) or (
+            lambda z: forward_operator.adjoint(forward_operator.forward(z))
+        )
         self.num_iterations = num_iterations
         self.lambda_reg = lambda_reg
         self.alpha = step_size
@@ -188,14 +193,16 @@ class FISTAMBIRSolver(nn.Module):
         # power iteration, which approaches it from below. ``step_size`` caps the
         # step; ``None`` takes exactly 1/L.
         if self.lipschitz is not None:
-            lam = x.real.new_tensor(self.lipschitz)
+            lam = torch.as_tensor(self.lipschitz, dtype=x.real.dtype, device=x.device)
+            if torch.is_tensor(self.lipschitz):
+                torch._assert_async(lam > 0, "lipschitz must be a positive bound")
         else:
             with torch.no_grad():
                 v = torch.randn_like(x)
                 v = v / (v.norm() + 1e-12)
                 lam = v.norm().real
                 for _ in range(8):
-                    av = self.A.adjoint(self.A.forward(v))
+                    av = self._normal(v)
                     lam = av.norm()  # ||A*A v|| / ||v|| with ||v|| = 1
                     v = av / (lam + 1e-12)
         inverse_l = 1.0 / lam.clamp_min(1e-8)
@@ -209,7 +216,7 @@ class FISTAMBIRSolver(nn.Module):
             # With y in hand the residual form keeps precision near the solution,
             # where A^H A z and b agree to most of their digits.
             if y is None:
-                gradient = self.A.adjoint(self.A.forward(z)) - b
+                gradient = self._normal(z) - b
             else:
                 gradient = self.A.adjoint(self.A.forward(z) - y)
 

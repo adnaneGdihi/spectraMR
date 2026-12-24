@@ -73,6 +73,7 @@ class CSMNOLayer(nn.Module):
         use_physical_arc: bool = True,
         disable_spectral: bool = False,
         activation: str = "gelu",
+        kernel_backend: str = "python",
     ) -> None:
         super().__init__()
         if spatial_dims not in (1, 2, 3):
@@ -97,7 +98,9 @@ class CSMNOLayer(nn.Module):
             self.spectral = nn.Identity() if disable_spectral else SpectralBranch3d(dim, modes)
             self.W = nn.Conv3d(dim, dim, kernel_size=1)
 
-        self.mamba = ContinuousSFCMamba(dim=dim, d_state=d_state, use_physical_arc=use_physical_arc)
+        self.mamba = ContinuousSFCMamba(
+            dim=dim, d_state=d_state, use_physical_arc=use_physical_arc, kernel_backend=kernel_backend
+        )
         self.act = _ACTIVATIONS[activation]()
 
     def forward(

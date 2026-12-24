@@ -10,6 +10,7 @@ This module provides physics-based components for MRI reconstruction including:
 import logging
 from typing import ClassVar
 
+import numpy as np
 import torch
 from torch import nn
 
@@ -20,23 +21,6 @@ from spectramr.infrastructure.physics.implementations import (  # noqa: F401  (i
     NUFFTOperator,
 )
 from spectramr.infrastructure.physics.registry import IForwardOperator, create_operator
-from spectramr.shared.utils.safe_io import safe_torch_load
-
-try:
-    import sigpy as sp
-
-    SIGPY_AVAILABLE = True
-except ImportError:
-    SIGPY_AVAILABLE = False
-    sp = None
-
-try:
-    import torchkbnufft as tkbn
-
-    TORCHKBNUFFT_AVAILABLE = True
-except ImportError:
-    TORCHKBNUFFT_AVAILABLE = False
-    tkbn = None
 
 logger = logging.getLogger(__name__)
 
@@ -46,17 +30,13 @@ logger = logging.getLogger(__name__)
 
 class OperatorProjectionDataConsistency(nn.Module):
     """Data consistency layer for reconstruction networks."""
+    IS_PHYSICS_MODULE: ClassVar[bool] = True
+
 
     #: Recorded as a ``post`` stage of the debug snapshot (``snapshot.hooks``).
     snapshot_stage: ClassVar[str] = "post"
 
     def __init__(self, operator: IForwardOperator, lambda_dc: float = 1.0):
-        """__init__.
-
-        Args:
-            operator (IForwardOperator): Description.
-            lambda_dc (float): Description.
-        """
         super().__init__()
         self.operator = operator
         self.lambda_dc = lambda_dc
@@ -77,23 +57,7 @@ class OperatorProjectionDataConsistency(nn.Module):
             coil_sens: Coil sensitivity maps [B, C, H, W, 2] (optional)
 
         Returns:
-            Data-consistent image [B, H, W, 2]
-
-        forward method for OperatorProjectionDataConsistency.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            pred_image (Image): Expected input tensor.
-            ref_kspace (KSpace): Expected input tensor.
-            mask (Mask): Expected input tensor.
-            coil_sens (CoilSens | None): Expected input tensor.
-
-        Returns:
-            Image: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Data-consistent image [B, H, W, 2]"""
         # Forward model: pred -> k-space
         pred_kspace = self.operator.forward(pred_image, coil_sens)
 
@@ -122,6 +86,8 @@ class OperatorProjectionDataConsistency(nn.Module):
 
 class CoilSensitivityEstimator(nn.Module):
     """Coil sensitivity map estimation using ESPIRiT."""
+    IS_PHYSICS_MODULE: ClassVar[bool] = True
+
 
     def __init__(
         self,
@@ -129,13 +95,6 @@ class CoilSensitivityEstimator(nn.Module):
         thresh: float = 0.02,
         kernel_size: int = 6,
     ):
-        """__init__.
-
-        Args:
-            calib_size (int): Description.
-            thresh (float): Description.
-            kernel_size (int): Description.
-        """
         super().__init__()
         self.calib_size = calib_size
         self.thresh = thresh
@@ -144,20 +103,12 @@ class CoilSensitivityEstimator(nn.Module):
     def estimate_espirit(
         self, kspace: KSpace, kernel_size: int = 6, threshold: float = 0.02
     ) -> CoilSens:
-        """ESPIRiT-based sensitivity estimation."""
+        """ESPIRiT-based sensitivity estimation, ``[B, C, H, W, 2]`` in and out like the others.
+
+        sigpy calibrates one complex ``(C, H, W)`` sample at a time.
+        """
         try:
             import sigpy.mri as mr
-
-            # Convert to numpy
-            kspace_np = kspace.detach().cpu().numpy()
-
-            # ESPIRiT
-            sens_np = mr.app.EspiritCalib(
-                kspace_np, calib_width=kernel_size, thresh=threshold
-            ).run()
-
-            # Convert back to torch
-            return torch.from_numpy(sens_np).to(kspace.device)
         except ImportError as exc:
             # No silent fallbacks (pitfall #9): an explicit "espirit" request
             # must surface the missing optional dependency rather than silently
@@ -169,6 +120,23 @@ class CoilSensitivityEstimator(nn.Module):
                 'install sigpy or use method="jsense" (or method="auto" for '
                 "an automatic JSENSE fallback)."
             ) from exc
+        if kspace.dim() != 5 or kspace.shape[-1] != 2:
+            raise ValueError(
+                f"estimate_espirit expects real/imag k-space [B, C, H, W, 2]; got {tuple(kspace.shape)}."
+            )
+        samples = torch.view_as_complex(kspace.detach().float().contiguous()).cpu().numpy()
+        maps = [
+            mr.app.EspiritCalib(
+                sample,
+                calib_width=self.calib_size,
+                kernel_width=kernel_size,
+                thresh=threshold,
+                show_pbar=False,
+            ).run()
+            for sample in samples
+        ]
+        sens = torch.from_numpy(np.stack(maps)).to(device=kspace.device, dtype=torch.complex64)
+        return torch.view_as_real(sens)
 
     def estimate_jsense(
         self, kspace: KSpace, num_iterations: int = 10, reg_param: float = 0.01
@@ -230,21 +198,7 @@ class CoilSensitivityEstimator(nn.Module):
             method: "espirit", "jsense", "rss", or "auto"
 
         Returns:
-            Estimated sensitivity maps [B, C, H, W, 2]
-
-        forward method for CoilSensitivityEstimator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            kspace (KSpace): Expected input tensor.
-            method (str): Expected input tensor.
-
-        Returns:
-            CoilSens: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Estimated sensitivity maps [B, C, H, W, 2]"""
         if method == "auto":
             # "auto" may downgrade to JSENSE ONLY when the optional sigpy
             # dependency is missing (ImportError). Any OTHER failure (NaN,
@@ -285,17 +239,6 @@ class BlochEquationSolver(nn.Module):
         diffusion_coeff: float = 0.0,  # Diffusion coefficient (mm^2/s)
         voxel_size: float = 1.0,  # Nominal voxel size in mm
     ):
-        """__init__.
-
-        Args:
-            t1 (float): Description.
-            t2 (float): Description.
-            tr (float): Description.
-            te (float): Description.
-            b0 (float): Description.
-            diffusion_coeff (float): Description.
-            voxel_size (float): Description.
-        """
         super().__init__()
         self.t1 = t1
         self.t2 = t2
@@ -504,24 +447,7 @@ class BlochEquationSolver(nn.Module):
             dt_waveform: Time step for gradient integration (s)
 
         Returns:
-            Signal [B, H, W, 2] (real, imag)
-
-        forward method for BlochEquationSolver.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            m0 (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            flip_angle (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            gradient_waveform (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            dt_waveform (float): Expected input tensor.
-            b0_map (Image | None): Expected input tensor.
-
-        Returns:
-            Image: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Signal [B, H, W, 2] (real, imag)"""
         if flip_angle is None:
             flip_angle = torch.full_like(m0[..., 0], torch.pi / 2)
 
@@ -614,13 +540,6 @@ class MRIReconstructionPipeline(nn.Module):
         dc_layer: OperatorProjectionDataConsistency,
         coil_estimator: CoilSensitivityEstimator | None = None,
     ):
-        """__init__.
-
-        Args:
-            operator (IForwardOperator): Description.
-            dc_layer (OperatorProjectionDataConsistency): Description.
-            coil_estimator (Optional[CoilSensitivityEstimator]): Description.
-        """
         super().__init__()
         self.operator = operator
         self.dc_layer = dc_layer
@@ -640,22 +559,7 @@ class MRIReconstructionPipeline(nn.Module):
             initial_image: Initial image estimate [B, H, W, 2] (optional)
 
         Returns:
-            Reconstructed image [B, H, W, 2]
-
-        forward method for MRIReconstructionPipeline.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            kspace (KSpace): Expected input tensor.
-            mask (Mask): Expected input tensor.
-            initial_image (Image | None): Expected input tensor.
-
-        Returns:
-            Image: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Reconstructed image [B, H, W, 2]"""
         # Estimate coil sensitivities if needed
         coil_sens = None
         if self.coil_estimator is not None and kspace.shape[1] > 1:
@@ -685,8 +589,8 @@ def create_physics_operator(operator_type: str = "fft2d", **kwargs) -> IForwardO
     ``fft2d``, ``nufft`` and ``multi_coil_fft`` are registered at import time by
     ``infrastructure.physics.implementations`` (no hardcoded if/elif fallback).
     An unknown ``operator_type`` raises ``ValueError`` (no silent fallback, pitfall #9).
-    Requesting ``nufft`` when ``torchkbnufft`` is unavailable raises (never silently
-    downgrades to FFT2D) because ``NUFFTOperator`` raises ``ImportError`` on construct.
+    Requesting ``nufft`` on a device with no NUFFT back end raises (never silently
+    downgrades to FFT2D).
     """
     try:
         return create_operator(operator_type, **kwargs)
@@ -723,75 +627,23 @@ def create_coil_estimator(
 # Utility functions
 
 
-def rss_coil_combine(kspace: torch.Tensor) -> torch.Tensor:
-    """Root sum of squares coil combination."""
-    # Convert to complex
-    kspace_complex = torch.complex(kspace[..., 0], kspace[..., 1])
-
-    # IFFT
-    image = ifft2c(kspace_complex)
-
-    # RSS combination
-    rss = torch.sqrt(torch.sum(torch.abs(image) ** 2, dim=1))
-
-    # Convert back to real/imag representation
-    return torch.stack([rss.real, rss.imag], dim=-1)
-
-
 def load_coil_sensitivity_maps(path: str) -> torch.Tensor:
     """Load pre-computed coil sensitivity maps from various formats."""
     from pathlib import Path
 
-    import numpy as np
+    from spectramr.data.io_strategies import load_tensor_from_file
 
     path = Path(path)
 
     if not path.exists():
         raise FileNotFoundError(f"Coil sensitivity file not found: {path}")
 
-    # Determine file format and load accordingly
-    if path.suffix.lower() in [".nii", ".nii.gz"]:
-        # NIfTI format
-        try:
-            import nibabel as nib
-
-            nii_img = nib.load(str(path))
-            coil_maps = torch.from_numpy(nii_img.get_fdata()).float()
-        except ImportError:
-            raise ImportError("nibabel required for NIfTI loading")
-
-    elif path.suffix.lower() in [".h5", ".hdf5"]:
-        # HDF5 format
-        try:
-            import h5py
-
-            with h5py.File(str(path), "r") as f:
-                # Try different dataset names
-                for name in [
-                    "coil_sensitivity",
-                    "coil_maps",
-                    "sensitivity",
-                    "sens",
-                    "data",
-                ]:
-                    if name in f:
-                        coil_maps = torch.from_numpy(f[name][()]).float()
-                        break
-                else:
-                    raise ValueError(f"No data found in {path}")
-        except ImportError:
-            raise ImportError("h5py required for HDF5 loading")
-
-    elif path.suffix.lower() == ".npy":
-        # NumPy format
-        coil_maps = torch.from_numpy(np.load(str(path))).float()
-
-    elif path.suffix.lower() == ".pt":
-        # PyTorch format
-        coil_maps = safe_torch_load(str(path), map_location="cpu").float()
-
-    else:
-        raise ValueError(f"Unsupported file format: {path.suffix}")
+    coil_maps = load_tensor_from_file(
+        path, h5_keys=("coil_sensitivity", "coil_maps", "sensitivity", "sens", "data")
+    )
+    # A complex map keeps its phase; only a real one is cast.
+    if not coil_maps.is_complex():
+        coil_maps = coil_maps.float()
 
     # Validate coil sensitivity maps
     if coil_maps.ndim < 3:

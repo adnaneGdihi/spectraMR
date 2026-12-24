@@ -19,6 +19,7 @@ import math
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from spectramr.infrastructure.validation.config_health_checker import ConfigHealthChecker
 from spectramr.infrastructure.validation.hardware_warp_pose_spread import (
@@ -72,28 +73,28 @@ def _settings(pose_set_path: Path | str, training_mode: str = TRAINING_MODE, **k
     from spectramr.config.schemas.base import CANONICAL_CONFIG_VERSION
     from spectramr.config.settings import TrainingSettings
 
-    training = {"training_mode": training_mode}
+    training: dict = {"training_mode": training_mode}
     if training_mode == TRAINING_MODE:
-        training.update(
-            {
-                "pose_set_path": str(pose_set_path),
-                "artifact_path": "experiments/results/hwc/artifact.pt",
-                "unit_id": "hyperfine_swoop_lumc",
-                "software_version": "unknown",
-                "basis_points_per_axis": 7,
-            }
-        )
-    training.update(knobs)
+        training["hardware_warp_calibration"] = {
+            "pose_set_path": str(pose_set_path),
+            "artifact_path": "experiments/results/hwc/artifact.pt",
+            "unit_id": "hyperfine_swoop_lumc",
+            "software_version": "unknown",
+            "basis_points_per_axis": 7,
+            **knobs,
+        }
+    else:
+        training.update(knobs)
     return TrainingSettings.settings_from_dict(
         {
             "config_version": CANONICAL_CONFIG_VERSION,
             "data": {
                 "train_path": "/tmp/train",
                 "val_path": "/tmp/val",
-                "batch_size": 2,
+                "loader": {"batch_size": 2},
                 "dataset_type": "mrixfields",
             },
-            "optimization": {"learning_rate": 1e-4},
+            "optimization": {"optimizer": {"learning_rate": 1e-4}},
             "logging": {},
             "model": {"model_type": "unet"},
             "training": training,
@@ -174,7 +175,7 @@ class TestNeverSilent:
         result = _check(_settings(missing))
         assert not result.passed and result.severity == "error"
         assert str(missing) in result.message
-        assert result.yaml_keys == ["training.pose_set_path"]
+        assert result.yaml_keys == ["training.hardware_warp_calibration.pose_set_path"]
 
     def test_not_json_fails(self, tmp_path: Path) -> None:
         broken = tmp_path / "broken.json"
@@ -201,13 +202,12 @@ class TestNeverSilent:
 
     def test_missing_required_knob_fails_naming_it(self, tmp_path: Path) -> None:
         pose_set = _write_pose_set(tmp_path / "ok.json", [_pair("sub-01", Z_AXIS)])
-        result = _check(_settings(pose_set, unit_id=None))
-        assert not result.passed and result.severity == "error"
-        assert "unit_id" in result.message
+        with pytest.raises(ValidationError, match="unit_id"):
+            _settings(pose_set, unit_id=None)
 
 
 class TestContractDefectsReachTheVerdict:
-    """Every refusal of the data owner is a failed verdict on ``training.pose_set_path``."""
+    """Every refusal of the data owner is a failed verdict on ``training.hardware_warp_calibration.pose_set_path``."""
 
     @pytest.mark.parametrize(
         ("overrides", "needle"),
@@ -230,7 +230,7 @@ class TestContractDefectsReachTheVerdict:
         result = _check(_settings(doc))
         assert not result.passed and result.severity == "error"
         assert "cannot be certified" in result.message and needle in result.message
-        assert result.yaml_keys == ["training.pose_set_path"]
+        assert result.yaml_keys == ["training.hardware_warp_calibration.pose_set_path"]
 
     @pytest.mark.parametrize(
         ("omega", "needle"),
@@ -279,7 +279,14 @@ class TestCommittedArms:
     def _arm(self, name: str, monkeypatch: pytest.MonkeyPatch):
         from spectramr.config.settings import TrainingSettings
 
-        monkeypatch.chdir(self.ARMS.parents[2])  # pose_set_path is repo-root relative
+        root = self.ARMS.parents[2]
+        pose_set = root / "databases" / "paired_hw_warp" / "pose_set.json"
+        if name == "exp_ulf_09_hardware_warp_from_repeats.yaml" and not pose_set.exists():
+            pytest.skip(
+                f"{pose_set} is machine-local (databases/ is gitignored); build it on the "
+                "data host from the Leiden 64 mT repeat sessions to run this arm check"
+            )
+        monkeypatch.chdir(root)  # pose_set_path is repo-root relative
         return TrainingSettings.from_yaml(str(self.ARMS / name))
 
     def test_main_arm_is_certified(self, monkeypatch: pytest.MonkeyPatch) -> None:

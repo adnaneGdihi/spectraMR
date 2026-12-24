@@ -3,8 +3,8 @@ r"""Stage-1 wrapper around `AutoencoderKL` for two-stage LDM training.
 A thin generator that exposes the AutoencoderKL used inside
 `LatentDiffusionGenerator` as a stand-alone trainable model. The point
 is to produce a checkpoint whose state-dict keys (``autoencoder.*``)
-slot directly into the stage-2 LDM via its
-``vae_checkpoint_path`` / ``freeze_vae`` kwargs — no manual key
+slot directly into the stage-2 LDM via ``model.warm_start``
+(``vae_checkpoint_path`` / ``freeze_vae``) — no manual key
 surgery required.
 
 Forward returns the reconstructed image; the training strategy
@@ -69,7 +69,6 @@ class AutoencoderPretrainGenerator(nn.Module, IGenerator):
         num_layers: int = 4,
         downsample_factor: int = 8,
         spatial_dims: int = 2,
-        **_: object,
     ) -> None:
         super().__init__()
         self.in_channels = in_channels

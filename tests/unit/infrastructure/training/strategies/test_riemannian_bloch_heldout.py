@@ -9,6 +9,7 @@ from spectramr.infrastructure.physics.manifolds import BlochRelaxationManifold
 from spectramr.infrastructure.training.strategies.riemannian_bloch_heldout import (
     HeldoutProtocol,
     foreground_mask,
+    forward_draw,
     heldout_prediction,
     maps_to_points,
     points_to_maps,
@@ -39,6 +40,16 @@ def test_protocol_step_count_and_validation():
         HeldoutProtocol(t_eval=1e-4, t_min=1e-3, step_size=0.05)
     with pytest.raises(ValueError, match="step_size"):
         HeldoutProtocol(t_eval=0.25, t_min=1e-3, step_size=0.0)
+
+
+def test_forward_draw_scales_each_axis_by_its_bounds_span():
+    manifold = _manifold()
+    theta0 = maps_to_points(_maps(b=4, h=8, w=8))
+    noise = torch.randn(theta0.shape, generator=torch.Generator().manual_seed(1))
+    moved = (forward_draw(manifold, theta0, 0.25, noise) - theta0).abs().mean(dim=0)
+    spans = torch.tensor([hi - lo for lo, hi in manifold.cache_bounds])
+    ratio = moved / spans
+    assert float(ratio.max() / ratio.min()) < 10.0  # unit noise would put T1 ~10^3 below M0
 
 
 def test_points_round_trip_keeps_each_voxel():

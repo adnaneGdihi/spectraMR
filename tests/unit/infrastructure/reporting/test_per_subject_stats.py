@@ -136,3 +136,50 @@ def test_fewer_than_two_subjects_is_refused(tmp_path: Path) -> None:
     b = per_slice.read_pass([_arm(tmp_path / "b.csv", rng, 0.0, drop=only_s0)])
     with pytest.raises(ValueError, match="paired test needs two"):
         compare_subjects(pair_on_slices(a, b, "val_psnr", "val_psnr"))
+
+
+# --- pooled ratio columns (the held-out judge and its selector) -----------------------
+SEL = "heldout_slope_dev_unmeasured"
+RING_COLS = [f"ring_heldout_slope_dev_{r}_unmeasured" for r in ("mid1", "mid2", "high")]
+
+
+def _pooled_arm(path: Path, scale: float, flair_slice: bool = True) -> Path:
+    """Two subjects, three slices each. Per slice the ring sums are <z,y> = s and P(z) = s*scale
+    times a slice weight, so every slice's slope is 1/scale but the weights differ by 50x."""
+    header = [*HEADER[:-1], f"val_{SEL}"]
+    header += [f"val_{c}{p}" for c in RING_COLS for p in ("_num", "_den")]
+    with path.open("w", newline="") as handle:
+        writer = csv.writer(handle, lineterminator="\n")
+        writer.writerow(header)
+        row = 0
+        for s in range(2):
+            for z, weight in enumerate((50.0, 1.0, 0.0 if flair_slice else 1.0)):
+                num = weight * (1.0 + 0.4 * (z == 1))  # the light slice over-commits more
+                den = weight * scale * (1.0 + 0.4 * (z == 1)) ** 2
+                per_slice_value = abs(num / den - 1) if den else float("nan")
+                sums = [v for _ in RING_COLS for v in (num, den)]
+                writer.writerow([1, 0, row, 1, f"s{s}", "T1", z, "r", "f", per_slice_value, *sums])
+                row += 1
+    return path
+
+
+def test_a_pooled_column_is_pooled_per_subject_not_averaged_per_slice(tmp_path: Path) -> None:
+    """PLANTED: the mean of per-slice |b - 1| gives the light slice the weight of the heavy one."""
+    a = per_slice.read_pass([_pooled_arm(tmp_path / "a.csv", 1.0)])
+    b = per_slice.read_pass([_pooled_arm(tmp_path / "b.csv", 1.3)])
+    paired = pair_on_slices(a, b, f"val_{SEL}", f"val_{SEL}")
+    num, den = 50.0 + 1.4, 50.0 + 1.4**2
+    assert paired.table["a"].to_numpy() == pytest.approx([abs(num / den - 1)] * 2)
+    assert paired.table["b"].to_numpy() == pytest.approx([abs(num / (1.3 * den) - 1)] * 2)
+    slice_mean = per_slice.subject_means(per_slice.slice_values(a, f"val_{SEL}")[0])
+    assert not np.allclose(slice_mean.to_numpy(), paired.table["a"].to_numpy(), atol=0.05)
+    assert paired.n_slices == 6 and paired.nonfinite_dropped == {"a": 0, "b": 0}
+
+
+def test_a_subject_without_eligible_slices_is_dropped_and_counted(tmp_path: Path) -> None:
+    path = _pooled_arm(tmp_path / "a.csv", 1.0)
+    text = path.read_text().splitlines()
+    zeroed = [",".join(r.split(",")[:10] + ["0.0"] * 6) if ",s0," in r else r for r in text]
+    path.write_text("\n".join(zeroed) + "\n")
+    values, dropped = per_slice.subject_values(per_slice.read_pass([path]), f"val_{SEL}")
+    assert list(values.index) == ["s1"] and dropped == 1

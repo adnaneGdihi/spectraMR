@@ -26,7 +26,6 @@ from spectramr.infrastructure.physics.degradations.blocks.volume_fields import (
 )
 from spectramr.infrastructure.physics.degradations.catalogue.motion_timing import (
     check_input,
-    run_as_volume,
 )
 from spectramr.infrastructure.physics.degradations.catalogue.transmit_signal import (
     DEFAULT_SEQUENCE,
@@ -34,15 +33,19 @@ from spectramr.infrastructure.physics.degradations.catalogue.transmit_signal imp
     apply_transmit,
     calibrated_kappa,
     check_signal_args,
-    lift_maps,
     object_support,
 )
 from spectramr.infrastructure.physics.degradations.geometry import (
     AcquisitionGeometry,
     voxel_mm_or_unit,
 )
+from spectramr.infrastructure.physics.degradations.native_call import (
+    NativeDomain,
+    call_native,
+    native_axis,
+)
 from spectramr.infrastructure.physics.degradations.volume.fields_maps import field_coords
-from spectramr.infrastructure.physics.digital_twin_simulator import GAMMA_BAR_HZ_PER_T
+from spectramr.infrastructure.physics.digital_twin.kspace_phase import GAMMA_BAR_HZ_PER_T
 
 __all__ = [
     "DIELECTRIC_AMPLITUDE",
@@ -66,7 +69,6 @@ _DEFAULT_EPS_R = 50.0
 #: Share of the centre-bright term in the map shape; the rest is a seeded smooth field.
 _CENTRE_WEIGHT = 0.7
 _CENTRE_SIGMA = 0.5
-_MAPS = ("kappa_map",)
 
 
 def centre_bright_shape(
@@ -175,15 +177,17 @@ def dielectric_b1_volume(
     return apply_transmit(x, kappa, **signal)
 
 
+@native_axis("b1_transmit", domain=NativeDomain.KEEP_REAL, reads_voxel=True)
 def degrade_b1_transmit(
     x: Tensor, theta: float, seed: int = 0, *, voxel_mm=None, **kwargs: Any
 ) -> Tensor:
     """2-D ``b1_transmit`` on ``(B, C, H, W)``; ``voxel_mm`` comes from the slice geometry."""
-    return run_as_volume(b1_transmit_volume, x, theta, seed, voxel_mm, **lift_maps(kwargs, _MAPS))
+    return call_native("b1_transmit", x, theta, seed, voxel_mm=voxel_mm, **kwargs)
 
 
+@native_axis("dielectric_b1", domain=NativeDomain.KEEP_REAL, reads_voxel=True)
 def degrade_dielectric_b1(
     x: Tensor, theta: float, seed: int = 0, *, voxel_mm=None, **kwargs: Any
 ) -> Tensor:
     """2-D ``dielectric_b1`` on ``(B, C, H, W)``; ``voxel_mm`` comes from the slice geometry."""
-    return run_as_volume(dielectric_b1_volume, x, theta, seed, voxel_mm, **kwargs)
+    return call_native("dielectric_b1", x, theta, seed, voxel_mm=voxel_mm, **kwargs)

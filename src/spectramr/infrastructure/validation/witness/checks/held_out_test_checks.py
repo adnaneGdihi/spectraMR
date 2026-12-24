@@ -14,7 +14,10 @@ that also selects the checkpoint. Two witnesses:
 * ``held_out_test_split_disjoint`` -- ERROR. When a test manifest is declared
   and present, no subject or file of it may appear in the training pool
   (train + validation manifests). The scan lives in
-  ``spectramr.data.split_leakage.analyze_test_split_leakage`` (data SSOT).
+  ``spectramr.data.splits.split_leakage.analyze_test_split_leakage`` (data SSOT).
+* ``calibration_split_disjoint`` -- ERROR. No subject or file of a declared
+  ``data.source.calibration_index_path`` may appear in the train, validation or
+  test manifest (``analyze_calibration_split_leakage``).
 * ``paired_route_holdout_site`` -- ERROR. ``data.split.holdout_site`` on a
   paired manifest raises at load (its records carry subject ids, not sites);
   the audit refuses the arm first (``holdout_site_on_paired_route``).
@@ -24,11 +27,12 @@ Registration is by import (the witness package walk).
 
 from __future__ import annotations
 
-from spectramr.data.metadata.paired_partition import (
+from spectramr.data.index.paired_partition import (
     declares_test_set_in,
     holdout_site_on_paired_route,
 )
 from spectramr.infrastructure.validation.witness.registry import (
+    Applicability,
     Severity,
     Stage,
     Subject,
@@ -40,6 +44,7 @@ from spectramr.infrastructure.validation.witness.subject import WitnessSubject
 
 __all__ = [
     "REPORTING_ROLES",
+    "calibration_split_disjoint",
     "declares_held_out_test",
     "held_out_test_declared",
     "held_out_test_split_disjoint",
@@ -50,6 +55,7 @@ _CATEGORY = "protocol"
 _DECLARED = "held_out_test_declared"
 _DISJOINT = "held_out_test_split_disjoint"
 _PAIRED_HOLDOUT = "paired_route_holdout_site"
+_CALIBRATION = "calibration_split_disjoint"
 
 #: ``metadata.role`` / ``metadata.tags.role`` values whose numbers are the ones
 #: a paper quotes. Ablations, variants and comparisons inherit their reference's
@@ -143,10 +149,21 @@ def held_out_test_declared(subject: WitnessSubject) -> WitnessVerdict:
 )
 def held_out_test_split_disjoint(subject: WitnessSubject) -> WitnessVerdict:
     """Error when the declared test set overlaps the training pool."""
-    from spectramr.data.split_leakage import analyze_test_split_leakage
+    from spectramr.data.splits.split_leakage import analyze_test_split_leakage
+    from spectramr.data.splits.split_leakage_core import SplitStatus
 
     report = analyze_test_split_leakage(subject.settings)
-    if report.status == "leak":
+    if report.status == SplitStatus.REFUSED:
+        return WitnessVerdict(
+            witness_name=_DISJOINT,
+            passed=False,
+            message=f"LOADER REFUSES: {report.detail}",
+            severity=Severity.ERROR,
+            category=_CATEGORY,
+            stage=Stage.DECLARE,
+            tier=Tier.T1,
+        )
+    if report.status == SplitStatus.LEAK:
         sample = ", ".join(report.overlap[:8])
         return WitnessVerdict(
             witness_name=_DISJOINT,
@@ -165,7 +182,7 @@ def held_out_test_split_disjoint(subject: WitnessSubject) -> WitnessVerdict:
                 "data.source.validation_index_path",
             ),
         )
-    if report.status == "skipped":
+    if report.status == SplitStatus.SKIPPED:
         return WitnessVerdict(
             witness_name=_DISJOINT,
             passed=True,
@@ -183,6 +200,53 @@ def held_out_test_split_disjoint(subject: WitnessSubject) -> WitnessVerdict:
         category=_CATEGORY,
         stage=Stage.DECLARE,
         tier=Tier.T1,
+    )
+
+
+@register_witness(
+    _CALIBRATION,
+    category=_CATEGORY,
+    stage=Stage.DECLARE,
+    tiers=(Tier.T1,),
+    subjects=(Subject.SETTINGS,),
+    applicability=Applicability(kinds=frozenset({"train", "operation"})),
+    severity=Severity.ERROR,
+    description="A declared residual calibration manifest shares no subject with train/val/test",
+    fix_hint=(
+        "Rebuild data.source.calibration_index_path so no subject (or on-disk file) of it "
+        "appears in data.source.index_path, validation_index_path or test_index_path."
+    ),
+)
+def calibration_split_disjoint(subject: WitnessSubject) -> WitnessVerdict:
+    """Error when the residual calibration set overlaps a train, validation or test manifest."""
+    from spectramr.data.splits.split_leakage import analyze_calibration_split_leakage
+    from spectramr.data.splits.split_leakage_core import SplitStatus
+
+    report = analyze_calibration_split_leakage(subject.settings)
+    leak = report.status == SplitStatus.LEAK
+    if leak:
+        sample = ", ".join(report.overlap[:8])
+        message = f"CALIBRATION LEAK ({report.key_kind}-level): {report.detail} Overlap: {sample}"
+    elif report.status == SplitStatus.REFUSED:
+        message = f"LOADER REFUSES: {report.detail}"
+    else:
+        message = f"skipped: {report.detail}" if report.status == SplitStatus.SKIPPED else report.detail
+    return WitnessVerdict(
+        witness_name=_CALIBRATION,
+        passed=report.status not in (SplitStatus.LEAK, SplitStatus.REFUSED),
+        message=message,
+        severity=Severity.INFO if report.status == SplitStatus.SKIPPED else Severity.ERROR,
+        category=_CATEGORY,
+        stage=Stage.DECLARE,
+        tier=Tier.T1,
+        yaml_keys=(
+            "data.source.calibration_index_path",
+            "data.source.index_path",
+            "data.source.validation_index_path",
+            "data.source.test_index_path",
+        )
+        if leak
+        else (),
     )
 
 

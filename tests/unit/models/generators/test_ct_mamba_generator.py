@@ -6,7 +6,6 @@ import pytest
 import torch
 
 from spectramr.models.generators.ct_mamba_generator import CTMamba
-from spectramr.models.registry import is_strict_kwargs
 
 BATCH, H, W = 2, 8, 8
 D_MODEL, LAYERS, D_STATE = 16, 1, 4
@@ -92,10 +91,3 @@ def test_equal_scales_are_allowed_for_the_unit_control():
 def test_unknown_scan_backend_raises():
     with pytest.raises(ValueError, match="backend"):
         _model(scan_backend="gru")
-
-
-def test_ct_mamba_is_registered_strict():
-    from spectramr.models.init_registry import populate_model_registry
-
-    populate_model_registry()
-    assert is_strict_kwargs("ct_mamba")

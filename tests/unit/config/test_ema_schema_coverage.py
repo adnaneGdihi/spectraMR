@@ -38,7 +38,7 @@ import pytest
 CONSUMED_EMA_FIELDS = {
     "enabled",  # ModelBuilder.build_ema(): if not enabled, skip
     "decay",  # ModelBuilder.build_ema(): ModelEma(generator, decay=...)
-    "warmup",  # ModelBuilder.build_ema() + state.py — ramp effective_decay with num_updates
+    "warmup",  # ModelBuilder.build_ema() — ramp effective_decay with num_updates
     # --- #1294: the deterministic adaptive schedule, restored from the
     # deleted models/utils/adaptive_ema.py and now honoured by ModelEma. ---
     "enable_adaptive_ema",  # build_ema(): ModelEma(adaptive=...)
@@ -243,74 +243,35 @@ class TestEMABuilderExecution:
 
 
 class TestValidationSchemaFieldCoverage:
-    """ValidationConfigSchema fields vs ValidationService consumer audit.
+    """Every ``ValidationConfigSchema`` field has a named reader or is listed as unread."""
 
-    ValidationService.should_run_validation() reads eval_interval.
-    ValidationService.should_visualize() reads visualization_interval.
-    Many fields are schema-only (never read by the service).
-    """
-
-    # Fields actually consumed by ValidationService or DataBuilder
     CONSUMED_VALIDATION_FIELDS = {
-        "enabled",  # ValidationService: if not enabled, skip
-        "eval_interval",  # ValidationService.should_run_validation()
-        "frequency_steps",  # ValidationService: step-based frequency
-        "frequency_epochs",  # ValidationService: epoch-based frequency
-        "eval_on_epoch",  # ValidationService: end-of-epoch eval
-        "validation_dir",  # DataBuilder: separate val data path
-        "split",  # DataBuilder: train/val split fraction
-        "validation_batch_size",  # DataBuilder: val_batch_size override
-        "enable_visualization",  # ValidationService.should_visualize()
-        "visualization_interval",  # ValidationService.should_visualize()
-        "primary_metric",  # ValidationService: best model tracking
-        "validation_metric",  # ValidationService: metric to compare
-        "compute_image_metrics",  # ValidationService: metric computation
-        "output_transform",  # ValidationService: pre-metric transform
-        "domain",  # ValidationService: metric domain
-        "metrics",  # ValidationService: override metric list
-        "num_validation_batches",  # ValidationService: truncated validation
-        "num_samples",  # ValidationService: sample count cap
-        "shuffle_validation",  # DataBuilder: shuffle validation dataset
-        "val_chunk_size",  # DataBuilder: chunk size for validation loading
-        "val_batch_size",  # DataBuilder: alias of validation_batch_size for older YAMLs
+        "enabled",  # builders/data_builder.py: no validation loader when false
         "empty_cache_before_validation",  # pipelines/train.py:1941 getattr(_val_cfg, ...)
-        "input_dependence_tol",  # strategies/diffusion.py:2577,2784 input-dependence sanity gate
-        "multistep_cold_sampling",  # strategies/diffusion.py:3607 full reverse-trajectory val (2026-06-09 cold-diffusion fix)
-        # Sub-blocks the flat fields above were folded into; each leaf has its own reader.
+        # Sub-blocks; each leaf has its own reader.
         "cascade",  # strategies/diffusion.py: cascade levels
         "gates",  # strategies/diffusion.py: gates.input_dependence_tol
         "loader",  # builders/directors/test_split.py: validation.loader
         "per_batch_rows",  # pipelines/train.py: per-batch CSV rows
         "sampling",  # config/settings.py: sampling.ensemble_samples
         "schedule",  # pipelines/training_loop.py: schedule.interval_steps
+        "selection",  # strategies/selection_rules.py: checkpoint-selection rule and guards
         "scoring",  # core/metrics/computer.py: scoring.compute / scoring.primary
         "visualization",  # bootstrap.py: visualization.enabled
+        "export_kspace",  # pipelines/infer.py: held-out k-space export
     }
 
-    # VF-v2 (Virtual-Fiducial) validation knobs that are advertised + completeness-
-    # tested (tests/unit/config/test_vf_v2_completeness.py) but have NO runtime
-    # consumer in src/ yet — genuine NN#8 unwired knobs. Wiring them changes
-    # validation numerics and lives in the diffusion strategy / eval layer (WS-7),
-    # so they are flagged for that workstream, not wired here. Listed as known
-    # schema-only so the field-coverage audit stays honest (cf. the update_frequency
-    # KNOWN-GAP xfail above) rather than masking the gap by claiming consumption.
-    KNOWN_SCHEMA_ONLY_VALIDATION: set[str] = {
-        "sampler_steps",  # plan §15/A5.6 — validation reverse-diffusion steps (no consumer)
-        "held_out_severity_eval",  # held-out severity-grid opt-in (no consumer)
-        "hallucination_test",  # plan §13/A5.9 — hallucination sweep hook (no consumer)
-    }
+    KNOWN_UNREAD_VALIDATION_FIELDS = frozenset(
+        {"split"}  # the audit's validation_wiring check warns when it is declared
+    )
 
-    def test_all_validation_fields_classified(self):
-        """All ValidationConfigSchema fields must be in CONSUMED or SCHEMA_ONLY."""
+    def test_the_two_lists_are_exactly_the_schema_fields(self):
+        """A new field must be classified, and a removed one must leave its list."""
         from spectramr.config.schemas.validation import ValidationConfigSchema
 
-        all_fields = set(ValidationConfigSchema.model_fields.keys())
-        known = self.CONSUMED_VALIDATION_FIELDS | self.KNOWN_SCHEMA_ONLY_VALIDATION
-
-        unclassified = all_fields - known
-        assert not unclassified, (
-            f"New ValidationConfigSchema fields not classified:\n  {sorted(unclassified)}\n"
-            "Add to CONSUMED_VALIDATION_FIELDS or KNOWN_SCHEMA_ONLY_VALIDATION."
+        assert not self.CONSUMED_VALIDATION_FIELDS & self.KNOWN_UNREAD_VALIDATION_FIELDS
+        assert set(ValidationConfigSchema.model_fields) == (
+            self.CONSUMED_VALIDATION_FIELDS | self.KNOWN_UNREAD_VALIDATION_FIELDS
         )
 
 

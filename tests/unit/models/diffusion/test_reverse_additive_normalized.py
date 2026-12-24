@@ -205,3 +205,14 @@ def test_train_mode_reconstructs_what_eval_mode_does() -> None:
 
     outs, _ = phantom.module_mode_runs(NORMALIZED_ADDITIVE_REVERSE_MODE)
     assert all(torch.equal(out, outs[0]) for out in outs[1:])
+
+
+def test_the_terminal_increment_leaves_out_never_acquired_lines() -> None:
+    sampler = _sampler(_PerCall())
+    obs = torch.zeros(1, 1, H, W)
+    obs[:, :, 10:20] = 1.0
+    x = torch.zeros(B, C, H, W)
+    assert torch.equal(additive_increment(sampler, 0, [0], obs, x), 1.0 - obs)
+    sampler.measured_lines = (torch.arange(H) >= 4).repeat_interleave(W)[None]
+    terminal = additive_increment(sampler, 0, [0], obs, x)
+    assert terminal[:, :, :4].sum() == 0 and bool((terminal[:, :, 4:10] == 1).all())

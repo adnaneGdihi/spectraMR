@@ -28,7 +28,6 @@ from spectramr.core.metrics.stein.ksd import (
 # never_computed (a defect) on a sweep that has no such model.
 @register_metric(
     "kernelised_stein_discrepancy",
-    aliases=["ksd"],
     needs=("prior_model",),
 )
 class KernelisedSteinDiscrepancyMetric:
@@ -53,9 +52,7 @@ class KernelisedSteinDiscrepancyMetric:
     def name(self) -> str:
         return "kernelised_stein_discrepancy"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     @property
     def last_p_value(self) -> float | None:

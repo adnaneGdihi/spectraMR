@@ -21,11 +21,15 @@ Cleanup tracker (slow, opt-in with -m slow):
 from __future__ import annotations
 
 import ast
+import functools
+import importlib.util
 import json
 import re
 from pathlib import Path
 
 import pytest
+
+from ._fitness_lib import parse_file, read_source, src_files
 
 # ---------------------------------------------------------------------------
 # Paths
@@ -60,19 +64,24 @@ NONPACKAGE_ROOTS: frozenset[str] = frozenset({"scripts", "scratch", "runners", "
 # Maps a module-prefix to the set of prefixes it is FORBIDDEN from importing.
 # Ordered by specificity — more-specific layers first.
 LAYER_FORBIDDEN: dict[str, list[str]] = {
+    # core/ and domain/ sit below data/; data/ binds into them through seams such
+    # as core/dataset_type_names.py, never the reverse.
     "spectramr.core": [
+        "spectramr.data",
         "spectramr.infrastructure",
         "spectramr.application",
         "spectramr.pipelines",
         "spectramr.cli",
     ],
     "spectramr.config": [
+        "spectramr.data",
         "spectramr.infrastructure",
         "spectramr.application",
         "spectramr.pipelines",
         "spectramr.cli",
     ],
     "spectramr.domain": [
+        "spectramr.data",
         "spectramr.infrastructure",
         "spectramr.application",
         "spectramr.pipelines",
@@ -119,9 +128,12 @@ LAYER_FORBIDDEN: dict[str, list[str]] = {
 #: is the physics SSOT (``.claude/rules/physics.md``); a data transform that
 #: simulates noise, estimates coil maps or applies a forward operator needs it,
 #: and no port for it exists. The rest of ``infrastructure`` stays forbidden.
-#: ``core``/``domain`` are left as they are pending #1398.
+#: ``core``/``domain`` get only ``fft_ops``, the centred-FFT owner that rule 2 makes
+#: every k-space transform go through; their other physics imports stay debt.
 LAYER_EXEMPT: dict[str, list[str]] = {
     "spectramr.data": ["spectramr.infrastructure.physics"],
+    "spectramr.core": ["spectramr.infrastructure.physics.fft_ops"],
+    "spectramr.domain": ["spectramr.infrastructure.physics.fft_ops"],
 }
 
 
@@ -145,7 +157,91 @@ def _file_layer(py_file: Path, src_root: Path = SRC_ROOT) -> str | None:
     return None
 
 
-def _collect_imports(tree: ast.AST, *, absolute_only: bool = False) -> list[str]:
+def _module_name(py_file: Path, src_root: Path) -> str:
+    """Dotted name of a file under ``src_root`` (``pkg/__init__.py`` -> ``pkg``)."""
+    mod = str(py_file.relative_to(src_root.parent)).replace("/", ".").removesuffix(".py")
+    return mod.removesuffix(".__init__")
+
+
+def _package_of(py_file: Path, src_root: Path) -> str:
+    """The package a relative import in ``py_file`` resolves against."""
+    mod = _module_name(py_file, src_root)
+    return mod if py_file.name == "__init__.py" else mod.rpartition(".")[0]
+
+
+def _module_index(py_files: list[Path], src_root: Path) -> frozenset[str]:
+    """Every module and package dotted name, built once from the scan's own file list."""
+    names: set[str] = set()
+    for py_file in py_files:
+        mod = _module_name(py_file, src_root)
+        while mod:
+            names.add(mod)
+            mod = mod.rpartition(".")[0]
+    return frozenset(names)
+
+
+def _resolve_relative(name: str, level: int, package: str) -> str | None:
+    """``importlib.util.resolve_name``, with None when the dots climb past the root."""
+    try:
+        return importlib.util.resolve_name("." * level + name, package)
+    except ImportError:
+        return None
+
+
+_DYNAMIC_IMPORTERS = frozenset({"import_module", "__import__"})
+
+
+def _importer_aliases(nodes: list[ast.AST]) -> dict[str, str]:
+    """Local name -> importer, including ``from importlib import import_module as X``."""
+    aliases = {name: name for name in _DYNAMIC_IMPORTERS}
+    for node in nodes:
+        if isinstance(node, ast.ImportFrom) and node.module == "importlib" and not node.level:
+            aliases.update(
+                (a.asname, a.name) for a in node.names if a.asname and a.name in _DYNAMIC_IMPORTERS
+            )
+    return aliases
+
+
+def _dynamic_import(
+    node: ast.Call, package: str | None, aliases: dict[str, str] | None = None
+) -> str | None:
+    """Target of ``importlib.import_module("<literal>")`` / ``__import__("<literal>")``."""
+    aliases = {n: n for n in _DYNAMIC_IMPORTERS} if aliases is None else aliases
+    func = node.func
+    local = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
+    called = aliases.get(local) if isinstance(local, str) else None
+    if called is None or not node.args:
+        return None
+    arg = node.args[0]
+    # A non-literal name (variable, f-string, concatenation) is undecidable statically.
+    if not (isinstance(arg, ast.Constant) and isinstance(arg.value, str)):
+        return None
+    name = arg.value
+    if not name.startswith("."):
+        return name
+    if called != "import_module":
+        return None
+    pkg_node = node.args[1] if len(node.args) > 1 else None
+    pkg_node = next((k.value for k in node.keywords if k.arg == "package"), pkg_node)
+    if isinstance(pkg_node, ast.Constant) and isinstance(pkg_node.value, str):
+        anchor: str | None = pkg_node.value
+    elif isinstance(pkg_node, ast.Name) and pkg_node.id == "__package__":
+        anchor = package
+    else:
+        anchor = None
+    if anchor is None:
+        return None
+    level = len(name) - len(name.lstrip("."))
+    return _resolve_relative(name[level:], level, anchor)
+
+
+def _collect_imports(
+    tree: ast.AST,
+    *,
+    absolute_only: bool = False,
+    package: str | None = None,
+    modules: frozenset[str] = frozenset(),
+) -> list[str]:
     """Return all module names imported in an AST.
 
     ``ast.ImportFrom.module`` drops the leading dots, so ``from .tools import x``
@@ -153,33 +249,58 @@ def _collect_imports(tree: ast.AST, *, absolute_only: bool = False) -> list[str]
     of the same name.  ``absolute_only`` skips ``level > 0`` nodes for callers
     that match on a first segment; a relative import cannot resolve outside the
     package by construction, so this cannot hide a real violation.
+
+    With ``package`` (the importing file's package) a relative import is resolved
+    to its absolute name instead, and ``from pkg import name`` also yields
+    ``pkg.name`` when that is a module or package in ``modules`` -- so
+    ``from spectramr import data`` counts as importing ``spectramr.data`` without
+    turning every imported symbol into a module.  Literal
+    ``importlib.import_module`` / ``__import__`` targets are collected too.
     """
     names: list[str] = []
-    for node in ast.walk(tree):
+    nodes = list(ast.walk(tree))
+    aliases = _importer_aliases(nodes)
+    for node in nodes:
         if isinstance(node, ast.Import):
             names.extend(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
-            if node.module and not (absolute_only and node.level):
-                names.append(node.module)
+            if node.level and package is not None:
+                base = _resolve_relative(node.module or "", node.level, package)
+            elif absolute_only and node.level:
+                continue
+            else:
+                base = node.module
+            if not base:
+                continue
+            names.append(base)
+            candidates = (f"{base}.{alias.name}" for alias in node.names)
+            names.extend(c for c in candidates if c in modules)
+        elif isinstance(node, ast.Call):
+            target = _dynamic_import(node, package, aliases)
+            if target:
+                names.append(target)
     return names
 
 
-def _scan_violations(src_root: Path = SRC_ROOT) -> list[dict[str, str]]:
+def _scan_violations(
+    src_root: Path = SRC_ROOT, py_files: list[Path] | None = None
+) -> list[dict[str, str]]:
     """Walk ``src_root`` and return all layer-direction violations found."""
     violations: list[dict[str, str]] = []
-    for py_file in sorted(src_root.rglob("*.py")):
-        if "__pycache__" in str(py_file):
-            continue
+    py_files = src_files(src_root) if py_files is None else py_files
+    modules = _module_index(py_files, src_root)
+    for py_file in py_files:
         layer = _file_layer(py_file, src_root)
         if layer is None:
             continue
         forbidden = LAYER_FORBIDDEN[layer]
         exempt = LAYER_EXEMPT.get(layer, [])
         try:
-            tree = ast.parse(py_file.read_text(encoding="utf-8"))
+            tree = parse_file(py_file)
         except SyntaxError:
             continue
-        for imp in _collect_imports(tree):
+        package = _package_of(py_file, src_root)
+        for imp in dict.fromkeys(_collect_imports(tree, package=package, modules=modules)):
             if any(imp == e or imp.startswith(e + ".") for e in exempt):
                 continue
             for f in forbidden:
@@ -195,7 +316,9 @@ def _scan_violations(src_root: Path = SRC_ROOT) -> list[dict[str, str]]:
     return violations
 
 
-def _scan_nonpackage_imports(src_root: Path = SRC_ROOT) -> list[dict[str, str]]:
+def _scan_nonpackage_imports(
+    src_root: Path = SRC_ROOT, py_files: list[Path] | None = None
+) -> list[dict[str, str]]:
     """Return files under ``src_root`` importing a repo tree outside the wheel.
 
     ``src_root`` is a parameter for the same reason ``_file_layer`` takes one
@@ -206,17 +329,15 @@ def _scan_nonpackage_imports(src_root: Path = SRC_ROOT) -> list[dict[str, str]]:
     """
     violations: list[dict[str, str]] = []
     pattern = re.compile(r"\b(" + "|".join(sorted(NONPACKAGE_ROOTS)) + r")\b")
-    for py_file in sorted(src_root.rglob("*.py")):
-        if "__pycache__" in str(py_file):
-            continue
+    for py_file in src_files(src_root) if py_files is None else py_files:
         try:
-            source = py_file.read_text(encoding="utf-8")
+            source = read_source(py_file)
         except OSError:
             continue
         if not pattern.search(source):
             continue
         try:
-            tree = ast.parse(source)
+            tree = parse_file(py_file)
         except SyntaxError:
             continue
         for imp in _collect_imports(tree, absolute_only=True):
@@ -232,6 +353,13 @@ def _scan_nonpackage_imports(src_root: Path = SRC_ROOT) -> list[dict[str, str]]:
     return violations
 
 
+@functools.cache
+def _real_tree_scan() -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """Both scans of the real tree, once per session: the three tests below share them."""
+    py_files = src_files(SRC_ROOT)
+    return _scan_violations(SRC_ROOT, py_files), _scan_nonpackage_imports(SRC_ROOT, py_files)
+
+
 # Every top-level key the allowlist file is allowed to carry.  ``.get(key, [])``
 # turns a typo into an empty allowlist, which reddens the gate rather than
 # silencing it -- loud, but it names the wrong thing.  Reject the unknown key
@@ -245,6 +373,7 @@ _ALLOWLIST_KEYS = frozenset(
         "training_loop",
         "stray_prints",
         "raw_torch_fft",
+        "data_layer_io",
     }
 )
 
@@ -288,8 +417,7 @@ def test_no_new_layer_direction_violations() -> None:
     tests/architecture/_known_violations.json and include a comment
     explaining why it can't be fixed immediately.
     """
-    all_layer = _scan_violations()
-    all_nonpackage = _scan_nonpackage_imports()
+    all_layer, all_nonpackage = _real_tree_scan()
     layer_known, nonpackage_known = _load_allowlist()
 
     new_layer = _new_only(all_layer, layer_known)
@@ -323,8 +451,9 @@ def test_layer_allowlist_has_no_stale_entries() -> None:
     Actionable today, so unlike the debt report below this stays a hard failure
     (#629).
     """
-    found_layer = {_violation_key(v) for v in _scan_violations()}
-    found_nonpackage = {(v["file"], v["import"]) for v in _scan_nonpackage_imports()}
+    all_layer, all_nonpackage = _real_tree_scan()
+    found_layer = {_violation_key(v) for v in all_layer}
+    found_nonpackage = {(v["file"], v["import"]) for v in all_nonpackage}
     layer_known, nonpackage_known = _load_allowlist()
 
     stale_layer = [v for v in layer_known if _violation_key(v) not in found_layer]
@@ -363,8 +492,7 @@ def test_no_known_layer_violations_remain() -> None:
     Run ``pytest -m debt_tracker -rx`` to read them. An XPASS means the
     _known_violations.json allowlist can be cleared.
     """
-    all_layer = _scan_violations()
-    all_nonpackage = _scan_nonpackage_imports()
+    all_layer, all_nonpackage = _real_tree_scan()
     layer_known, nonpackage_known = _load_allowlist()
 
     still_present = [

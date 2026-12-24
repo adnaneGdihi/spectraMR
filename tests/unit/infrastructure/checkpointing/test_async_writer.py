@@ -245,3 +245,22 @@ def test_an_unrecognised_container_holding_a_tensor_raises() -> None:
     with pytest.raises(TypeError, match="set"):
         snapshot_to_cpu({"state": {torch.ones(1)}})
     assert snapshot_to_cpu({"state": Holder(w=1)})["state"]["w"] == 1
+
+
+def test_snapshot_sync_uses_the_device_backend() -> None:
+    from tests.utils.fake_cuda_backend import FakeCudaBackend, replace_backend
+
+    fake = FakeCudaBackend()
+    original = replace_backend(fake)
+    try:
+        real = async_writer._copy
+
+        def copy_on_cuda(state, devices):
+            devices.add("cuda")
+            return real(state, devices)
+
+        with patch.object(async_writer, "_copy", copy_on_cuda):
+            snapshot_to_cpu(make_run_state("pt"))
+        assert ("synchronize", (None,)) in fake.calls
+    finally:
+        replace_backend(original)

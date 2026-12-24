@@ -3,8 +3,6 @@
 Names only -- this module registers, it does not read. The parsed accessors live
 in :mod:`spectramr.core.env`, which re-exports every constant below, so
 ``from spectramr.core import env`` remains the one import every consumer needs.
-Split out in the Wave 0 exit-criterion work (#1400): ``env.py`` was 372 LOC
-against the 300 ceiling (NN20).
 
 The list mirrors ``.env.example`` at the repo root. Adding a new env var requires
 three lines: a constant here, a ``.env.example`` entry, and a getter in
@@ -13,13 +11,9 @@ three lines: a constant here, a ``.env.example`` entry, and a getter in
 **The constant must also be listed in ``__all__`` below.** ``env.names()`` is
 derived from it, and ``env.py`` imports from it, so a constant that is declared
 but not exported is invisible to every consumer *and* to the tests that check
-``.env.example`` coverage. That is exactly how ``SPECTRAMR_GPU_MEMORY_FRACTION``
-stayed unadvertised while its own resolver claimed it was "registered in
-core/env.py". Two tests fail loudly on the same slip now, and they are not
-redundant: ``test_env.py::test_all_constants_are_exported`` scans ``vars(env)``
-and so only sees constants that were successfully re-exported, while
-``test_env_names.py::test_all_constants_are_exported`` scans this module and
-catches the one that never left it.
+``.env.example`` coverage. Two tests catch that, and they are not redundant:
+``test_env.py::test_all_constants_are_exported`` scans ``vars(env)`` and so only
+sees re-exported constants, while ``test_env_names.py``'s scans this module.
 
 One family is deliberately absent: ``SPECTRAMR_LAUNCH_*`` is composed at runtime
 from a prefix in ``infrastructure.execution.backends`` and written by
@@ -31,6 +25,16 @@ module exists to prevent.
 """
 
 from __future__ import annotations
+
+# Section 9 lives in its own module (300-LOC ceiling); the names stay registered here through
+# ``__all__`` below, which is the one list ``core.env`` and the coverage tests read.
+from spectramr.core.env_names_scheduler import (
+    SPECTRAMR_APPTAINER_SIF,
+    SPECTRAMR_DOCKER_IMAGE,
+    SPECTRAMR_SLURM_ACCOUNT,
+    SPECTRAMR_SLURM_MAIL_USER,
+    SPECTRAMR_SLURM_PARTITION,
+)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 1. Path resolution
@@ -62,8 +66,8 @@ SPECTRAMR_NO_GPU_PROBE = "SPECTRAMR_NO_GPU_PROBE"
 #: `spectramr audit` on a login node. A malformed value RAISES rather than
 #: defaulting, and a live probe always wins over it.
 SPECTRAMR_TARGET_COMPUTE_CAPABILITY = "SPECTRAMR_TARGET_COMPUTE_CAPABILITY"
-# Per-process GPU memory cap applied by ``initialize_device`` — float in
-# (0, 1], default 0.85. Invalid values RAISE at device init (pitfall #9/#15).
+# Per-process GPU memory cap owned by ``core.memory_budget`` — float in
+# (0, 1], default 0.9. Invalid values RAISE (pitfall #9/#15).
 SPECTRAMR_GPU_MEMORY_FRACTION = "SPECTRAMR_GPU_MEMORY_FRACTION"
 PYTHONHASHSEED = "PYTHONHASHSEED"
 CUBLAS_WORKSPACE_CONFIG = "CUBLAS_WORKSPACE_CONFIG"
@@ -80,6 +84,18 @@ SPECTRAMR_ALLOW_MAMBA_FALLBACK = "SPECTRAMR_ALLOW_MAMBA_FALLBACK"
 #: whitespace (``plugins._env_paths``). A token that fails to import raises
 #: ``PluginImportError`` — and keeps raising on retry, by design.
 SPECTRAMR_PLUGINS = "SPECTRAMR_PLUGINS"
+#: RETIRED data-layer backend selector: any set value, empty included, RAISES at import of
+#: ``spectramr.data`` (``core.env.reject_retired_selector``).
+SPECTRAMR_DATA_BACKEND = "SPECTRAMR_DATA_BACKEND"
+#: RETIRED Poisson mask backend selector: the native draw is the only one. Any set value, empty
+#: included, RAISES at import of ``mask_generator.poisson_backend``.
+SPECTRAMR_POISSON_MASK_BACKEND = "SPECTRAMR_POISSON_MASK_BACKEND"
+#: RETIRED file-reader selector: the Rust readers are the only ones. Any set value, empty
+#: included, RAISES at import of ``data.readers.reader_backend``.
+SPECTRAMR_READER_BACKEND = "SPECTRAMR_READER_BACKEND"
+#: RETIRED data-kernel selector: ``spectramr_io`` owns the kernels. Any set value, empty
+#: included, RAISES at import of ``spectramr.data``.
+SPECTRAMR_KERNELS = "SPECTRAMR_KERNELS"
 #: Escalates execution-ledger substitution records from advisory to fatal.
 #: Read for membership in ``{"1", "true", "yes"}`` (``execution_ledger``), so
 #: unlike the bare-truthiness flags in section 6, ``=0`` here does mean off.
@@ -136,10 +152,19 @@ TORCH_CUDA_EAGER_CACHE_MANAGER = "TORCH_CUDA_EAGER_CACHE_MANAGER"
 
 OMP_NUM_THREADS = "OMP_NUM_THREADS"
 MKL_NUM_THREADS = "MKL_NUM_THREADS"
+#: Rayon pool size of ``spectramr_io``.
+RAYON_NUM_THREADS = "RAYON_NUM_THREADS"
 OPENBLAS_NUM_THREADS = "OPENBLAS_NUM_THREADS"
 #: CPU threads ``spectramr train`` gives OpenMP, MKL, OpenBLAS and torch. ``main.py``
 #: overwrites the three variables above, so this is the one knob.
 SPECTRAMR_CPU_THREADS = "SPECTRAMR_CPU_THREADS"
+#: ``spectramr_io`` compute backend (``rust`` | ``mkl`` | ``auto``) and MKL CBWR branch
+#: (``avx2`` | ``fastest``); unset leaves the extension's default. See ``core.native_runtime``.
+SPECTRAMR_IO_BACKEND = "SPECTRAMR_IO_BACKEND"
+SPECTRAMR_IO_MKL_CBWR = "SPECTRAMR_IO_MKL_CBWR"
+#: RETIRED spelling of ``SPECTRAMR_IO_MKL_CBWR``, which the extension never read. Any set value,
+#: empty included, RAISES in ``core.native_runtime.resolve_backend``.
+SPECTRAMR_IO_CBWR = "SPECTRAMR_IO_CBWR"
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 5. Distributed training (set by torchrun / launchers)
@@ -202,43 +227,6 @@ TORCH_METRICS_CACHE = "TORCH_METRICS_CACHE"
 #: it for NFS reasons.
 TRITON_CACHE_DIR = "TRITON_CACHE_DIR"
 
-# ─────────────────────────────────────────────────────────────────────────────
-# 9. Scheduler / container identity (site-specific — change these to move host)
-# ─────────────────────────────────────────────────────────────────────────────
-#
-# (Section 8 in `.env.example` is the sim2rank tooling, which lives entirely
-# under ``scripts/`` and so has no constant here — the numbering is kept in
-# step with that file rather than made contiguous.)
-# Read by ``infrastructure.execution.backends``, which carries the container
-# image names as module-level defaults (``spectramr:v6.1``, ``spectramr.sif``).
-# The Slurm account and mail address carry NO default -- both are site-specific,
-# so there is no value this tree could ship that is correct anywhere but one
-# cluster; an unresolved account is raised on at render time rather than
-# guessed. ``infrastructure.orchestration.slurm_backend``, the second submitter
-# that used to hardcode both and read no environment variable at all, now
-# delegates to the same ``ResourceSpec`` resolver (#1146).
-#
-# Still open: ``#SBATCH`` directives written literally in ``*.sbatch`` files are
-# parsed by Slurm rather than the shell, so no variable ever reaches them
-# (#1145). Those files are internal and are not part of the public tree.
-
-#: Slurm ``--account``. No default: an allocation name is site-specific, so
-#: ``SlurmBackend.render_directives`` raises when this is unset rather than
-#: emitting an ``--account`` line that sbatch rejects for an unrelated-looking
-#: reason.
-SPECTRAMR_SLURM_ACCOUNT = "SPECTRAMR_SLURM_ACCOUNT"
-#: Slurm ``--partition``. No default — when unset, ``backends.py`` omits the
-#: flag entirely and the cluster's own default partition applies.
-SPECTRAMR_SLURM_PARTITION = "SPECTRAMR_SLURM_PARTITION"
-#: Docker image tag for the container execution backend.
-SPECTRAMR_DOCKER_IMAGE = "SPECTRAMR_DOCKER_IMAGE"
-#: Slurm ``--mail-user`` for campaign-generated job scripts. No default -- when
-#: unset the ``#SBATCH --mail-user`` line is omitted entirely and Slurm applies
-#: its own policy, which is the correct behaviour for anyone who is not this
-#: site's original author.
-SPECTRAMR_SLURM_MAIL_USER = "SPECTRAMR_SLURM_MAIL_USER"
-#: Apptainer/Singularity ``.sif`` image for the container execution backend.
-SPECTRAMR_APPTAINER_SIF = "SPECTRAMR_APPTAINER_SIF"
 
 
 __all__ = [
@@ -255,47 +243,55 @@ __all__ = [
     "MASTER_ADDR",
     "MASTER_PORT",
     "MKL_NUM_THREADS",
+    "NO_COLOR",
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "PROJECT_ROOT",
+    "PYTHONHASHSEED",
+    "PYTORCH_CUDA_ALLOC_CONF",
+    "RANK",
+    "RAYON_NUM_THREADS",
     "SPECTRAMR_ALLOW_MAMBA_FALLBACK",
     "SPECTRAMR_APPTAINER_SIF",
     "SPECTRAMR_CACHE_ROOT",
     "SPECTRAMR_CLUSTER_ROOT",
+    "SPECTRAMR_CPU_THREADS",
+    "SPECTRAMR_DATA_BACKEND",
     "SPECTRAMR_DATA_ROOT",
     "SPECTRAMR_DEBUG",
     "SPECTRAMR_DEVICE",
     "SPECTRAMR_DIMENSION_CONTRACT",
-    "SPECTRAMR_DOCKER_IMAGE",
-    "SPECTRAMR_GPU_MEMORY_FRACTION",
-    "SPECTRAMR_LEDGER_STRICT",
-    "SPECTRAMR_WALL_CLOCK_DEADLINE",
-    "SPECTRAMR_WALL_CLOCK_MARGIN_S",
-    "SPECTRAMR_WALL_CLOCK_MARKER",
     "SPECTRAMR_DISPATCH_ALLOW_DRIFT",
     "SPECTRAMR_DISPATCH_RUN_BRANCH",
     "SPECTRAMR_DISPATCH_SNAPSHOT_RECORD",
+    "SPECTRAMR_DOCKER_IMAGE",
+    "SPECTRAMR_GPU_MEMORY_FRACTION",
+    "SPECTRAMR_IO_BACKEND",
+    "SPECTRAMR_IO_CBWR",
+    "SPECTRAMR_IO_MKL_CBWR",
+    "SPECTRAMR_KERNELS",
+    "SPECTRAMR_LEDGER_STRICT",
     "SPECTRAMR_LEGACY_ABS_PREFIXES",
     "SPECTRAMR_LEGACY_CLUSTER_PREFIX",
     "SPECTRAMR_LOG_LEVEL",
     "SPECTRAMR_NO_GPU_PROBE",
-    "SPECTRAMR_TARGET_COMPUTE_CAPABILITY",
     "SPECTRAMR_PLUGINS",
+    "SPECTRAMR_POISSON_MASK_BACKEND",
     "SPECTRAMR_QUIET",
+    "SPECTRAMR_READER_BACKEND",
     "SPECTRAMR_ROOT",
     "SPECTRAMR_SLURM_ACCOUNT",
     "SPECTRAMR_SLURM_MAIL_USER",
     "SPECTRAMR_SLURM_PARTITION",
     "SPECTRAMR_SUPPRESS_CLINICAL_WARNING",
-    "NO_COLOR",
-    "OMP_NUM_THREADS",
-    "OPENBLAS_NUM_THREADS",
-    "SPECTRAMR_CPU_THREADS",
-    "PROJECT_ROOT",
-    "PYTHONHASHSEED",
-    "PYTORCH_CUDA_ALLOC_CONF",
-    "RANK",
+    "SPECTRAMR_TARGET_COMPUTE_CAPABILITY",
+    "SPECTRAMR_WALL_CLOCK_DEADLINE",
+    "SPECTRAMR_WALL_CLOCK_MARGIN_S",
+    "SPECTRAMR_WALL_CLOCK_MARKER",
     "TMPDIR",
+    "TORCHINDUCTOR_CACHE_DIR",
     "TORCH_CUDA_EAGER_CACHE_MANAGER",
     "TORCH_HOME",
-    "TORCHINDUCTOR_CACHE_DIR",
     "TORCH_METRICS_CACHE",
     "TRITON_CACHE_DIR",
     "WORLD_SIZE",

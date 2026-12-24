@@ -25,6 +25,8 @@ import math
 
 import torch
 
+from spectramr.core.seeding import seed_global
+
 # ─────────────────────────────────────────────────────────────────────
 # 1. Shepp-Logan Phantom
 # ─────────────────────────────────────────────────────────────────────
@@ -126,7 +128,7 @@ def simulate_halbach_b0(
         B₀ deviation map [1, 1, H, W] in Hz.
     """
     if seed is not None:
-        torch.manual_seed(seed)
+        seed_global(seed)
 
     H, W = shape
     max_hz = off_center_hz if off_center else center_hz

@@ -15,7 +15,6 @@ import torch.nn as nn
 from spectramr.models.blocks.grad_checkpointing import GradCheckpointingMixin
 from spectramr.models.generators.kspace_line_tokens import (
     LineHead,
-    LinePositions,
     LineStem,
     LineTrunk,
     expand_batch,
@@ -23,6 +22,18 @@ from spectramr.models.generators.kspace_line_tokens import (
     validate_feature_domain_kspace,
     validate_line_axis,
 )
+from spectramr.models.generators.physical_positions import (
+    PhysicalLinePositions,
+    line_position_code,
+    position_modules,
+)
+from spectramr.models.generators.token_geometry import (
+    PosKind,
+    TokenGeometry,
+    stamp_token_geometry,
+)
+from spectramr.models.generators.transformer_arch_version import stamp_transformer_arch
+from spectramr.models.generators.transformer_positions import LinePositions
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
 
@@ -52,13 +63,19 @@ class KSpaceMaskedBackbone(GradCheckpointingMixin, nn.Module, IGenerator):
         feature_domain: str = "kspace",
         max_timesteps: float | None = None,
         contrast_emb_dim: int | None = None,
+        positions: PosKind = "learned",
     ):
         super().__init__()
         validate_feature_domain_kspace(feature_domain, "KSpaceMaskedBackbone")
         self.in_channels, self.out_channels = in_channels, out_channels
         self.line_axis = validate_line_axis(line_axis)
         self.stem = LineStem(in_channels, image_size, dim, self.line_axis)
-        self.positions = LinePositions(dim, image_size)
+        self.positions, self.physical_positions = position_modules(
+            positions,
+            feature_domain,
+            lambda: LinePositions(dim, image_size),
+            lambda: PhysicalLinePositions(dim, kind=positions),
+        )
         self.mask_token = nn.Parameter(torch.zeros(1, 1, dim))
         nn.init.trunc_normal_(self.mask_token, std=0.02)
         self.trunk = LineTrunk(
@@ -66,6 +83,8 @@ class KSpaceMaskedBackbone(GradCheckpointingMixin, nn.Module, IGenerator):
         )
         self.head = LineHead(dim, out_channels, image_size, self.line_axis)
         self._mask_checked: set[bool] = set()
+        stamp_transformer_arch(self)
+        stamp_token_geometry(self, TokenGeometry(positions=positions))
 
     def forward(
         self,
@@ -88,8 +107,11 @@ class KSpaceMaskedBackbone(GradCheckpointingMixin, nn.Module, IGenerator):
             raise ValueError(
                 f"{owner}: the mask has {support.shape[1]} lines but the field has {tok.shape[1]}."
             )
-        known = expand_batch(support, b, owner).unsqueeze(-1)
-        tok = torch.where(known, tok, self.mask_token.to(tok.dtype)) + self.positions(tok.shape[1])
+        natural = expand_batch(support, b, owner)
+        positions = line_position_code(
+            self.positions, self.physical_positions, tok.shape[1], natural
+        )
+        tok = torch.where(natural.unsqueeze(-1), tok, self.mask_token.to(tok.dtype)) + positions
         cond = self.trunk.condition(timesteps, b, x.device, kwargs)
         return self.head(self.trunk(tok, cond, self._checkpointing_active()), cond)
 

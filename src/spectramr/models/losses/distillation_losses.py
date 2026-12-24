@@ -34,7 +34,6 @@ from spectramr.models.losses.registry import register_loss
 
 @register_loss(
     name="knowledge_distillation",
-    aliases=["KDLoss", "kd", "hinton_distillation"],
     domain="agnostic",
 )
 class KnowledgeDistillationLoss(nn.Module):
@@ -93,7 +92,6 @@ class KnowledgeDistillationLoss(nn.Module):
 
 @register_loss(
     name="ema_self_distillation",
-    aliases=["EMADistillationLoss", "byol_loss", "self_distill_ema"],
     domain="agnostic",
 )
 class EMASelfDistillationLoss(nn.Module):

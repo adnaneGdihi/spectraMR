@@ -38,9 +38,9 @@ def test_explicit_base_loss_and_weight() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_empty_intermediate_returns_zero() -> None:
-    """No intermediates → loss = 0."""
-    loss = DeepSupervisionLoss()
+def test_empty_intermediate_returns_zero_outside_training() -> None:
+    """No intermediates → zero in eval; the training raise is pinned in test_missing_input."""
+    loss = DeepSupervisionLoss().eval()
     target = torch.randn(1, 1, 16, 16)
     out = loss([], target)
     assert out.item() == 0.0

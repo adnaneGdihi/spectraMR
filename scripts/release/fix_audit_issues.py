@@ -38,7 +38,6 @@ The rewrite is **idempotent**: a second invocation finds nothing to do.
 from __future__ import annotations
 
 import argparse
-import json
 import re
 import subprocess
 import sys

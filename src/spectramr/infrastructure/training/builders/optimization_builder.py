@@ -12,7 +12,11 @@ from torch.amp import GradScaler
 from torch.optim import Optimizer
 from torch.optim.lr_scheduler import _LRScheduler
 
-from spectramr.core.parameter_free import declares_parameter_free
+from spectramr.core.parameter_free import (
+    declares_parameter_free,
+    require_no_optimizer_model,
+    strategy_builds_no_optimizer,
+)
 from spectramr.infrastructure.builders.context import (
     BuilderContext,
     accepts_builder_context,
@@ -30,6 +34,7 @@ from spectramr.infrastructure.training.scheduler_resolution import (
     build_scheduler_from_spec,
     resolve_scheduler_spec,
 )
+from spectramr.infrastructure.training.trainable_selection import apply_for_optimizer
 
 from .base import Builder
 
@@ -151,7 +156,6 @@ class OptimizationBuilder(Builder):
                 caller never asked for it, so silently honouring nothing is not
                 a broken promise (the policy ``_partition_kwargs`` applies).
         """
-        optimizer_type = optimizer_type.lower()
         # Raises on an unknown name, with the available list -- no silent
         # fallback (NN#3). Doubles as the dispatch-table membership check.
         accepted = accepted_optimizer_kwargs(optimizer_type)
@@ -218,6 +222,19 @@ class OptimizationBuilder(Builder):
         #: A declared parameter-free generator gets no optimizer; empty is then valid.
         self._parameter_free = False
 
+    def _strategy_builds_no_optimizer(self) -> bool:
+        """Whether the configured strategy class declares ``builds_no_optimizer``.
+
+        Resolved only when ``training.strategy_class`` is a spelled path, so configs that
+        name no strategy keep the model-level answer alone.
+        """
+        training = getattr(self._config, "training", None)
+        if not isinstance(getattr(training, "strategy_class", None), str):
+            return False
+        from spectramr.infrastructure.training.strategy_factory import TrainingStrategyFactory
+
+        return strategy_builds_no_optimizer(TrainingStrategyFactory().get_strategy_class(self._config))
+
     def build_optimizers(self) -> "OptimizationBuilder":
         """Create optimizers for each trainable model.
 
@@ -230,29 +247,16 @@ class OptimizationBuilder(Builder):
         Raises:
             ValueError: If optimizer creation fails
         """
-        # Try to get training_mode from config.training (extra field) or config.task or deprecated top-level
-        training_mode = "reconstruction"
-        if self._config.training:
-            training_mode = getattr(
-                self._config.training,
-                "training_mode",
-                getattr(self._config.training, "task", "reconstruction"),
-            )
+        # The paradigm is declared by the strategy class; there is no default (a
+        # missing training_mode used to fall back to `task`, which names a task).
+        from spectramr.infrastructure.training.strategy_factory import paradigm_of
 
-        if not training_mode:
-            if hasattr(self._config, "training_mode"):
-                training_mode = self._config.training_mode
-            elif hasattr(self._config, "task"):
-                training_mode = self._config.task
-            else:
-                training_mode = "reconstruction"
-
-        training_mode = str(training_mode).lower()
+        paradigm = paradigm_of(self._config).lower()
         opt_config = self._config.optimization
 
         try:
             # Dual optimizers for GAN
-            if training_mode in [
+            if paradigm in [
                 "gan",
                 "latent_gan",
                 "cycle_bloch",
@@ -299,7 +303,7 @@ class OptimizationBuilder(Builder):
 
                 # Discriminator optimizer
                 if "discriminator" not in self._models:
-                    if training_mode in ["gan", "latent_gan"]:
+                    if paradigm in ["gan", "latent_gan"]:
                         raise ValueError("Discriminator model not found for GAN training")
                     else:
                         logger.info("No discriminator found, skipping opt_d creation")
@@ -322,6 +326,12 @@ class OptimizationBuilder(Builder):
                 if main_model is None:
                     main_model = next(iter(self._models.values()))
 
+                if self._strategy_builds_no_optimizer():
+                    # The strategy loads a fit and steps nothing: no opt_g, no scheduler.
+                    require_no_optimizer_model(main_model)
+                    self._parameter_free = True
+                    logger.info("Strategy builds no optimizer: none created.")
+                    return self
                 if declares_parameter_free(main_model):
                     # A classical solver: nothing to optimise, so no opt_g and no
                     # scheduler. train.py admits such a run only under --validate-only.
@@ -342,9 +352,9 @@ class OptimizationBuilder(Builder):
                 # Additive: an arm with no discriminator is untouched.
                 if "discriminator" in self._models:
                     logger.info(
-                        "Discriminator present under training_mode=%r (outside the "
+                        "Discriminator present under paradigm=%r (outside the "
                         "GAN-family list): building opt_d so the critic can be stepped.",
-                        training_mode,
+                        paradigm,
                     )
                     self._build_discriminator_optimizer(opt_config)
 
@@ -504,6 +514,7 @@ class OptimizationBuilder(Builder):
         # ``resolve_optimizer_spec`` derives the forwarded set from the
         # optimizer's own signature instead, so a newly-registered optimizer
         # works without editing a tuple here.
+        apply_for_optimizer(model_or_parameters, config, role=role)
         spec = resolve_optimizer_spec(
             config,
             role=role,

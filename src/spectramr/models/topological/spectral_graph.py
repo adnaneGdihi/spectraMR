@@ -22,11 +22,6 @@ class CoilGraph(nn.Module):
     """Computes Laplacian Positional Encodings from Multicoil Data."""
 
     def __init__(self, top_k_eigen: int = 8):
-        """__init__.
-
-        Args:
-            top_k_eigen (int): Description.
-        """
         super().__init__()
         self.top_k = top_k_eigen
 
@@ -36,20 +31,7 @@ class CoilGraph(nn.Module):
            x: [B, C, H, W] Multicoil images (magnitude or complex).
 
         Returns:
-           lpe: [B, C, k] Laplacian Positional Encodings.
-
-        forward method for CoilGraph.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+           lpe: [B, C, k] Laplacian Positional Encodings."""
         B, C, H, W = x.shape
 
         # 1. Compute Correlation Matrix
@@ -110,16 +92,7 @@ class CoilGraph(nn.Module):
 class SpectralGraphTransformer(nn.Module):
     """Transformer for learning coil combination weights."""
 
-    def __init__(self, in_channels=2, embed_dim=32, num_heads=4, num_layers=2, top_k_eigen=8):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            embed_dim (Any): Description.
-            num_heads (Any): Description.
-            num_layers (Any): Description.
-            top_k_eigen (Any): Description.
-        """
+    def __init__(self, in_channels=2, embedding_dim=32, num_heads=4, num_layers=2, top_k_eigen=8):
         super().__init__()
         self.coil_graph = CoilGraph(top_k_eigen)
 
@@ -134,16 +107,16 @@ class SpectralGraphTransformer(nn.Module):
         self.feat_embed = nn.Sequential(
             nn.AdaptiveAvgPool2d(1),
             nn.Flatten(),
-            nn.Linear(in_channels, embed_dim - top_k_eigen),
+            nn.Linear(in_channels, embedding_dim - top_k_eigen),
         )
 
         self.encoder_layer = nn.TransformerEncoderLayer(
-            d_model=embed_dim, nhead=num_heads, batch_first=True
+            d_model=embedding_dim, nhead=num_heads, batch_first=True
         )
         self.transformer = nn.TransformerEncoder(self.encoder_layer, num_layers=num_layers)
 
         self.head = nn.Sequential(
-            nn.Linear(embed_dim, 1),
+            nn.Linear(embedding_dim, 1),
             nn.Sigmoid(),  # Weights usually positive? Or complex combination?
             # "Adaptive Combination" usually essentially PCA or matched filter.
             # Let's output magnitude weights.
@@ -156,20 +129,7 @@ class SpectralGraphTransformer(nn.Module):
             x: [B, C, 2, H, W] (Complex split) or [B, C, H, W] (Magnitude)
 
         Returns:
-            combined: [B, 2, H, W]
-
-        forward method for SpectralGraphTransformer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            combined: [B, 2, H, W]"""
         if x.ndim == 5:  # [B, C, 2, H, W]
             input_feat = x.view(
                 x.shape[0], x.shape[1], -1, x.shape[-2], x.shape[-1]
@@ -214,9 +174,4 @@ class SpectralGraphTransformer(nn.Module):
 
 
 def create_spectral_graph() -> SpectralGraphTransformer:
-    """create_spectral_graph.
-
-    Returns:
-        SpectralGraphTransformer: Description.
-    """
     return SpectralGraphTransformer()

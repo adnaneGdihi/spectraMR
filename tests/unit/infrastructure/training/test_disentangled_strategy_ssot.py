@@ -15,34 +15,6 @@ from spectramr.infrastructure.training.strategies.disentangled_strategy import (
 )
 
 
-@pytest.fixture(autouse=True)
-def _patch_loss_builder_ssot():
-    """Stub LossBuilder so the disentangled strategy's UnifiedDisentangledLossComputer
-    constructs without exercising real loss-building on the MagicMock config. The
-    2026-07-01 L1 fix made that computer fail loud on an invalid config (e.g. a
-    MagicMock losses.output_domain) instead of swallowing it; these tests exercise
-    the loss-weight helpers, not loss composition."""
-    from unittest.mock import MagicMock as _MM
-    builder = _MM()
-    bi = builder.return_value
-    for _m in (
-        "build_reconstruction_losses",
-        "build_adversarial_losses",
-        "build_regularization_losses",
-        "build_physics_losses",
-        "build_latent_losses",
-    ):
-        getattr(bi, _m).return_value = bi
-    # The computer now requires its declared reconstruction loss to be built (#2016);
-    # the config doubles below declare loss_type "l1", so the stub builds exactly that.
-    bi.build.return_value = {"l1": torch.nn.L1Loss()}
-    with patch(
-        "spectramr.infrastructure.training.builders.loss_builder.LossBuilder", builder
-    ):
-        yield
-
-
-
 class TestDisentangledStrategySSOT:
     """Test DisentangledTrainingStrategy SSOT compliance."""
 
@@ -59,7 +31,7 @@ class TestDisentangledStrategySSOT:
         config.losses.reconstruction.lambda_recon = 10.0
         config.losses.reconstruction.lambda_l1 = 10.0
         config.losses.reconstruction.lambda_style = 1.0
-        config.losses.reconstruction.lambda_content = 1.0
+        config.losses.reconstruction.lambda_content_consistency = 1.0
         config.losses.reconstruction.lambda_bloch = 5.0
         config.losses.reconstruction.lambda_anat = 5.0
         config.losses.reconstruction.lambda_mind_ssc = 0.5
@@ -96,8 +68,8 @@ class TestDisentangledStrategySSOT:
         config.model.in_channels = 2
         config.model.target_domain = "image"
         config.model.model_type = "disentangled"
-        config.model.model_kwargs = {}  # a real mapping: validated by the strategy (#2611)
 
+        config.validation = None
         config.physics = MagicMock()
         config.physics.kspace.enable_kspace_recon = False
         config.physics.field_strength = 3.0
@@ -108,6 +80,7 @@ class TestDisentangledStrategySSOT:
         # (pitfall #9); mixed_precision.py validates amp_dtype. A bare MagicMock
         # fails both — supply valid values (stale-fixture repair, 2026-07-01).
         config.optimization.gradient.clip.method = "norm"
+        config.optimization.gradient.activation_offload = "none"
         config.optimization.gradient.clip.value = 1.0
         config.optimization.precision.dtype = "float32"
 
@@ -118,6 +91,7 @@ class TestDisentangledStrategySSOT:
         config.loss_schedules = MagicMock()
 
         config.training = MagicMock()
+        config.training.disentangled = None  # absent block: the schema defaults
         config.training.training_mode = "disentangled"
         config.training.strategy_class = "disentangled"
 
@@ -154,7 +128,8 @@ class TestDisentangledStrategySSOT:
         env = MagicMock()
         env.config = mock_config
         env.device = torch.device("cpu")
-        env.losses = {}
+        # The director's stack: the declared reconstruction loss_type "l1" (#2016).
+        env.losses = {"l1": torch.nn.L1Loss()}
 
         return env
 
@@ -381,6 +356,7 @@ class TestDisentangledStrategySSOTIntegration:
     def full_mock_config(self):
         """Create a complete mock config for integration testing."""
         config = MagicMock(spec=TrainingSettings)
+        config.validation = None
         config.losses = MagicMock()
         config.losses.reconstruction = MagicMock()
         config.losses.reconstruction.loss_type = "l1"
@@ -390,7 +366,7 @@ class TestDisentangledStrategySSOTIntegration:
         config.losses.reconstruction.lambda_recon = 10.0
         config.losses.reconstruction.lambda_l1 = 10.0
         config.losses.reconstruction.lambda_style = 1.0
-        config.losses.reconstruction.lambda_content = 1.0
+        config.losses.reconstruction.lambda_content_consistency = 1.0
         config.losses.reconstruction.lambda_bloch = 5.0
         config.losses.reconstruction.lambda_hist = 2.0
         config.losses.reconstruction.lambda_ffl = 1.5
@@ -410,7 +386,6 @@ class TestDisentangledStrategySSOTIntegration:
         config.model.in_channels = 2
         config.model.target_domain = "image"
         config.model.model_type = "disentangled"
-        config.model.model_kwargs = {}  # a real mapping: validated by the strategy (#2611)
 
         config.physics = MagicMock()
         config.physics.kspace.enable_kspace_recon = False
@@ -419,6 +394,7 @@ class TestDisentangledStrategySSOTIntegration:
         config.optimization = MagicMock()
         config.optimization.gradient.clip.enabled = False
         config.optimization.gradient.clip.method = "norm"
+        config.optimization.gradient.activation_offload = "none"
         config.optimization.gradient.clip.value = 1.0
         config.optimization.precision.dtype = "float32"
 
@@ -429,6 +405,7 @@ class TestDisentangledStrategySSOTIntegration:
         config.loss_schedules = MagicMock()
 
         config.training = MagicMock()
+        config.training.disentangled = None  # absent block: the schema defaults
         config.training.training_mode = "disentangled"
         config.training.strategy_class = "disentangled"
 
@@ -460,6 +437,7 @@ class TestDisentangledStrategySSOTIntegration:
         env.device = torch.device("cpu")
         # [FIX] Populate losses to satisfy fail-fast SSOT checks
         env.losses = {
+            "l1": torch.nn.L1Loss(),
             "perceptual": MagicMock(),
             "ssim": MagicMock(),
             "lpips": MagicMock(),

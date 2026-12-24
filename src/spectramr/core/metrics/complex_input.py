@@ -22,14 +22,22 @@ class PhaseBlindInputError(TypeError):
     """
 
 
-def as_phase_bearing(metric: str, tensor: torch.Tensor, role: str = "input") -> torch.Tensor:
+def as_phase_bearing(
+    metric: str, tensor: torch.Tensor, role: str = "input", *, interleaved: bool = False
+) -> torch.Tensor:
     """Return ``tensor`` as a complex tensor, or raise if it has no phase.
 
     Accepted layouts:
 
     * a complex-dtype tensor of any shape -- returned unchanged;
     * a real ``[B, 2, H, W]`` tensor in the ``[real, imag]`` layout used by
-      ``ComplexToRealTransform`` -- folded to complex ``[B, 1, H, W]``.
+      ``ComplexToRealTransform`` -- folded to complex ``[B, 1, H, W]``;
+    * with ``interleaved=True``, a real ``[B, 2C, H, W]`` tensor in the
+      ``[R0, I0, R1, I1, ...]`` layout (``real_stacked_to_complex``,
+      ``complex_to_interleaved``) -- folded to complex ``[B, C, H, W]``. The caller
+      sets it when the tensor is known to be k-space (the computer under
+      ``domain="kspace"``): k-space is never a magnitude, whereas ``2C`` real image
+      channels may be ``2C`` coil magnitudes, which shape alone cannot tell apart.
 
     Anything else is magnitude-only as far as this function can tell, and
     measuring its phase would report the phase of ``|x|``.
@@ -38,18 +46,21 @@ def as_phase_bearing(metric: str, tensor: torch.Tensor, role: str = "input") -> 
         metric: Registry name of the metric, for the error text.
         tensor: The prediction or reference about to be scored.
         role: ``"prediction"`` or ``"target"``, for the error text.
+        interleaved: Read an even channel count as interleaved real/imag pairs.
 
     Raises:
-        PhaseBlindInputError: ``tensor`` is real and not a 2-channel real/imag stack.
+        PhaseBlindInputError: ``tensor`` is real and not a real/imag stack.
     """
     if torch.is_complex(tensor):
         return tensor
-    if tensor.dim() == 4 and tensor.shape[1] == 2:
-        return torch.complex(tensor[:, 0:1].float(), tensor[:, 1:2].float())
+    channels = tensor.shape[1] if tensor.dim() == 4 else 0
+    if channels == 2 or (interleaved and channels > 0 and channels % 2 == 0):
+        return torch.complex(tensor[:, 0::2].float(), tensor[:, 1::2].float())
     raise PhaseBlindInputError(
         f"Metric '{metric}' is registered requires_complex=True but its {role} is a "
         f"real tensor of shape {tuple(tensor.shape)} (not complex, not [B, 2, H, W] "
-        "real/imag). Its phase is the phase of a magnitude image, not the "
+        "real/imag, and not an interleaved [B, 2C, H, W] k-space stack under "
+        "domain='kspace'). Its phase is the phase of a magnitude image, not the "
         "reconstruction's. Route the complex image to it (metric transforms keep "
         "one before taking abs()), or remove it from the metric set."
     )

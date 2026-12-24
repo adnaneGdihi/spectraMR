@@ -29,17 +29,9 @@ from __future__ import annotations
 
 import torch
 
+from spectramr.core.fp32_precision import autocast_off
+
 __all__ = ["dct1d", "dct2_neumann", "idct1d", "idct2_neumann"]
-
-
-def _autocast_off() -> torch.autocast:
-    """Context manager that disables CUDA autocast for FFT-heavy code.
-
-    Mirrors the pattern in ``fft_ops.py``: spectral transforms in half
-    precision accumulate large round-off and can produce NaN gradients,
-    so we force ``float32`` math inside the FFT region.
-    """
-    return torch.amp.autocast("cuda", enabled=False)
 
 
 def dct1d(x: torch.Tensor, dim: int = -1) -> torch.Tensor:
@@ -59,7 +51,7 @@ def dct1d(x: torch.Tensor, dim: int = -1) -> torch.Tensor:
     x = x.movedim(dim, -1)
     n = x.shape[-1]
 
-    with _autocast_off():
+    with autocast_off(x):
         xf = x.float()
         # Even-mirror reorder: [x0, x2, ..., x_{N-1}, ..., x3, x1]
         v = torch.cat([xf[..., ::2], xf[..., 1::2].flip(-1)], dim=-1)
@@ -93,7 +85,7 @@ def idct1d(x: torch.Tensor, dim: int = -1) -> torch.Tensor:
     x = x.movedim(dim, -1)
     n = x.shape[-1]
 
-    with _autocast_off():
+    with autocast_off(x):
         xf = x.float().clone()
         # Undo the orthonormal scaling applied in dct1d to recover the real
         # part R[k] = Re(vc[k] * exp(-i*pi*k/2n)) of the twiddled spectrum.

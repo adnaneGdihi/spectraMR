@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import math
 
+from tests.utils.repo_scripts import importorskip
+
 _DATA = {
     "final_leaderboard": [
         {"category": "Pixel", "metrics": [
@@ -17,6 +19,7 @@ _DATA = {
 
 
 def test_clustering_spanning_set_picks_the_lowest_composite_rank() -> None:
+    importorskip("scripts.generate_sim2rank_clustering")
     from scripts.generate_sim2rank_clustering import best_per_category, get_composite_rank
 
     assert best_per_category(_DATA, ["mae", "ssim", "psnr", "hfen"]) == {
@@ -27,6 +30,7 @@ def test_clustering_spanning_set_picks_the_lowest_composite_rank() -> None:
 
 
 def test_extended_plots_annotate_the_best_ranked_metrics() -> None:
+    importorskip("scripts.sim2rank_extended_plots")
     from scripts.sim2rank_extended_plots import top_by_composite_rank
 
     metrics = ["mae", "ssim", "psnr", "hfen"]
@@ -34,6 +38,7 @@ def test_extended_plots_annotate_the_best_ranked_metrics() -> None:
 
 
 def test_extended_plots_axis_lines_use_eight_hues_then_dash_them() -> None:
+    importorskip("scripts.sim2rank_extended_plots")
     from scripts.sim2rank_extended_plots import axis_style
     from spectramr.core.design_tokens import CATEGORICAL_DARK
 

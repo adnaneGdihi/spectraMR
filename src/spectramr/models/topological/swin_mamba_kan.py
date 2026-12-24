@@ -32,14 +32,6 @@ class MambaLayer(nn.Module):
     """Simplified Pure-Torch Mamba (Selective SSM) Layer."""
 
     def __init__(self, d_model, d_state=16, d_conv=4, expand=2):
-        """__init__.
-
-        Args:
-            d_model (Any): Description.
-            d_state (Any): Description.
-            d_conv (Any): Description.
-            expand (Any): Description.
-        """
         super().__init__()
         self.d_model = d_model
         # Delegate the selective-SSM to the official mamba_ssm kernel (via
@@ -50,25 +42,6 @@ class MambaLayer(nn.Module):
 
     def forward(self, x: torch.Tensor):
         # x: [B, L, D]
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            Any: Description.
-
-        forward method for MambaLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.mamba(x)
 
 
@@ -76,15 +49,6 @@ class SwinMambaKANBlock(nn.Module):
     """Hybrid Block: Swin + Mamba + KAN."""
 
     def __init__(self, dim, num_heads, window_size=7, shift_size=0, mlp_ratio=4.0):
-        """__init__.
-
-        Args:
-            dim (Any): Description.
-            num_heads (Any): Description.
-            window_size (Any): Description.
-            shift_size (Any): Description.
-            mlp_ratio (Any): Description.
-        """
         super().__init__()
         self.dim = dim
         self.norm1 = nn.LayerNorm(dim)
@@ -111,29 +75,6 @@ class SwinMambaKANBlock(nn.Module):
 
     def forward(self, x: torch.Tensor, H: int, W: int):
         # x: [B, L, C] where L = H*W
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            H (int): Description.
-            W (int): Description.
-        Returns:
-            Any: Description.
-
-        forward method for SwinMambaKANBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            H (int): Expected input tensor.
-            W (int): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         B, L, C = x.shape
         shortcut = x
         x_norm = self.norm1(x)
@@ -184,19 +125,10 @@ class SwinMambaKANBlock(nn.Module):
 class SwinMambaKAN(nn.Module):
     """Full Model."""
 
-    def __init__(self, in_chans=2, embed_dim=32, depths=[2, 2], num_heads=[2, 4], window_size=4):
-        """__init__.
-
-        Args:
-            in_chans (Any): Description.
-            embed_dim (Any): Description.
-            depths (Any): Description.
-            num_heads (Any): Description.
-            window_size (Any): Description.
-        """
+    def __init__(self, in_chans=2, embedding_dim=32, depths=[2, 2], num_heads=[2, 4], window_size=4):  # noqa: B006
         super().__init__()
         self.embed = nn.Sequential(
-            nn.Conv2d(in_chans, embed_dim, kernel_size=3, padding=1), nn.GELU()
+            nn.Conv2d(in_chans, embedding_dim, kernel_size=3, padding=1), nn.GELU()
         )
         self.pos_drop = nn.Dropout(p=0.0)
 
@@ -205,7 +137,7 @@ class SwinMambaKAN(nn.Module):
             layer = nn.ModuleList(
                 [
                     SwinMambaKANBlock(
-                        dim=embed_dim,  # Constant dim for backbon
+                        dim=embedding_dim,  # Constant dim for backbon
                         num_heads=num_heads[i_layer],
                         window_size=window_size,
                     )
@@ -224,29 +156,10 @@ class SwinMambaKAN(nn.Module):
             # I'll implement a simple isotropic backbone (constant dim).
             # Disregard 2**i_layer expansion for this demo unless I add downsampling.
 
-        self.final = nn.Linear(embed_dim, 2)  # Real/Imag
+        self.final = nn.Linear(embedding_dim, 2)  # Real/Imag
 
     def forward(self, x):
         # x: [B, C, H, W]
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for SwinMambaKAN.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         B, C, H, W = x.shape
         x = self.embed(x)
         x = x.permute(0, 2, 3, 1).contiguous()  # [B, H, W, Embed]
@@ -262,9 +175,4 @@ class SwinMambaKAN(nn.Module):
 
 
 def create_swin_mamba_kan() -> SwinMambaKAN:
-    """create_swin_mamba_kan.
-
-    Returns:
-        SwinMambaKAN: Description.
-    """
     return SwinMambaKAN()

@@ -217,7 +217,7 @@ def hallucination_index_ensemble(
 # ---------------------------------------------------------------------------
 
 
-@register_metric(name="feature_fidelity_index", aliases=["FFI", "ffi"])
+@register_metric(name="feature_fidelity_index")
 class FeatureFidelityIndexMetric:
     """Registered metric wrapping :func:`feature_fidelity_index`."""
 
@@ -231,12 +231,10 @@ class FeatureFidelityIndexMetric:
     def name(self) -> str:
         return "feature_fidelity_index"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return True
+    higher_is_better = True
 
 
-@register_metric(name="fabrication_rate", aliases=["FAB", "fab", "hallucination_rate"])
+@register_metric(name="fabrication_rate")
 class FabricationRateMetric:
     """Registered metric wrapping :func:`fabrication_rate`."""
 
@@ -250,9 +248,7 @@ class FabricationRateMetric:
     def name(self) -> str:
         return "fabrication_rate"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
 
 __all__ = [

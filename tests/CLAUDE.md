@@ -13,4 +13,5 @@
 
 Run one test: `pytest tests/unit/<area>/test_<mod>.py -v` (or `::test_name`).
 
-→ `.agent/rules/unit-test.md`, `.agent/rules/detectors.md`, `.claude/rules/change-discipline.md`
+→ `.claude/rules/change-discipline.md`, the
+`checking-physics-invariants` and `planting-gate-violations` skills

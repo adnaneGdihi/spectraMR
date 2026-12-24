@@ -25,18 +25,20 @@ import torch
 import yaml
 
 from spectramr.config.settings import TrainingSettings
-from spectramr.data.transforms.normalization import kspace_image_domain_scale
+from spectramr.data.normalization.kspace_scale import kspace_image_domain_scale
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import MetricsMixin
 from spectramr.infrastructure.training.strategies.mixins.model_validation import (
     ModelValidationMixin,
 )
+from tests.utils.corpus import tracked_yamls
 
 _COHORT = Path(__file__).resolve().parents[3] / "experiments" / "inprogress" / "n2n"
 #: Every arm, including the projection arm F and the theta sweep: the batch the
 #: host builds carries the maps, the alternate input, the scale and the
 #: covariance their scoring paths read.
-_ARMS = sorted(_COHORT.glob("n2n_*.yaml"))
+_ARMS = tracked_yamls(_COHORT, "n2n_*.yaml", recursive=False)
 
 
 class _Host(ModelValidationMixin, MetricsMixin):
@@ -50,12 +52,17 @@ class _Host(ModelValidationMixin, MetricsMixin):
         self.logging_service = None
         self.state = types.SimpleNamespace(config=config)
         self.generator_model = torch.nn.Identity()
+        self.loop_state = LoopState()
         self._prediction = prediction
 
     def _validation_forward(self, input_batch, batch_context, **kwargs):
         # A real network reads the input it is handed; the 1e-6 term keeps the
         # spy that honest, so the pred_alt guard (#2595) sees input_alt matter.
         return self._prediction + 1e-6 * input_batch.reshape_as(self._prediction)
+
+    def _validation_loss(self, input_batch, target_batch, prediction, batch_context, batch_data):
+        # The objective seam every real strategy has; val_loss itself is not under test here.
+        return torch.nn.functional.mse_loss(prediction.float(), target_batch.float())
 
 
 def _interleave(kspace: torch.Tensor) -> torch.Tensor:
@@ -252,12 +259,12 @@ def test_the_declared_range_changes_no_score_the_resolver_accepts(tmp_path: Path
         assert declared[key] == auto[key], (key, declared[key], auto[key])
 
 
-class TestTheFallbackScoresTheTransformedDomain:
-    """#2603: when the computer fails, the fallback ``val_psnr`` of a k-space arm.
+class TestAFailingMetricPassRaises:
+    """A k-space arm whose metric pass fails stops validation by name.
 
-    The raw tensors are 8-channel interleaved k-space. Scoring them as an image
-    gave a finite number in the wrong domain under the arm's declared range, so
-    the fallback must score the ``ifft_magnitude`` views or report NaN.
+    #2603 once gave this case a fallback ``val_psnr`` on the transformed views;
+    dc948468df removed every inline metric fallback (rule 3), so the failure
+    must surface rather than be scored in any domain.
     """
 
     def _host(self, *, fail_transform: bool) -> tuple[_Host, torch.Tensor, torch.Tensor]:
@@ -269,8 +276,7 @@ class TestTheFallbackScoresTheTransformedDomain:
         context_pass = computer.compute
 
         def _fail(*args, **kwargs):
-            # The coil-space certificate runs first and outside the fallback's
-            # try; only the full image-metric pass fails.
+            # The coil-space certificate runs first; only the full image-metric pass fails.
             if "context" in kwargs:
                 return context_pass(*args, **kwargs)
             raise RuntimeError("planted: the metrics computer failed")
@@ -283,28 +289,12 @@ class TestTheFallbackScoresTheTransformedDomain:
             host._metric_transform_views = _no_views
         return host, prediction, target
 
-    @staticmethod
-    def _raw_kspace_psnr(prediction: torch.Tensor, target: torch.Tensor) -> float:
-        """What the fallback used to report: channel 0 of raw k-space, range 1.0."""
-        mse = torch.nn.functional.mse_loss(prediction[:, :1], target[:, :1]).item()
-        return 10.0 * math.log10(1.0 / mse)
-
-    def test_it_scores_the_rss_image_the_computer_would_have(self) -> None:
+    def test_a_failed_computer_raises(self) -> None:
         host, prediction, target = self._host(fail_transform=False)
-        val_config = host.config.validation
-        views = host._metric_transform_views(prediction, target, val_config)
-        mse = torch.nn.functional.mse_loss(views.pred.float(), views.target.float()).item()
-        expected = 10.0 * math.log10(1.0 / mse)
+        with pytest.raises(RuntimeError, match="planted: the metrics computer failed"):
+            host.validation_step(prediction, target, batch_data=_batch_data(target, prediction))
 
-        metrics = host.validation_step(prediction, target, batch_data=_batch_data(target, prediction))
-        assert metrics["val_psnr"] == pytest.approx(expected, abs=1e-4)
-        assert abs(metrics["val_psnr"] - self._raw_kspace_psnr(prediction, target)) > 1.0
-
-    def test_a_failed_transform_reports_nan_with_the_reason(self, caplog) -> None:
+    def test_a_failed_transform_raises(self) -> None:
         host, prediction, target = self._host(fail_transform=True)
-        with caplog.at_level("WARNING"):
-            metrics = host.validation_step(
-                prediction, target, batch_data=_batch_data(target, prediction)
-            )
-        assert math.isnan(metrics["val_psnr"]), metrics
-        assert "output_type=kspace" in caplog.text, caplog.text
+        with pytest.raises(RuntimeError, match="planted: the metric transform failed"):
+            host.validation_step(prediction, target, batch_data=_batch_data(target, prediction))

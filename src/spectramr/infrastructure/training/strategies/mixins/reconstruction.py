@@ -11,6 +11,8 @@ from typing import Any
 import torch
 
 from spectramr.core.module_utils import unwrap_model
+from spectramr.data.batch_types import batch_as_mapping
+from spectramr.data.index.quantitative_records import INPUT_MAP_KEYS
 
 logger = logging.getLogger(__name__)
 
@@ -29,16 +31,17 @@ AUX_KEY_MAPPING: dict[str, tuple[str, ...]] = {
         "sensitivity",
         "coil_sensitivities",
     ),
-    # The explicit key FIRST: a masking transform writes the measurement
-    # there, while `kspace` is the fully sampled reference on both k-space
-    # routes, so reading it first trained EI on the reference (#2324).
-    "measured_kspace": ("measured_kspace", "kspace"),
+    # Only the explicit key: `kspace` is the fully sampled reference wherever a
+    # loader masks, so any fallback to it feeds the target in as the measurement.
+    "measured_kspace": ("measured_kspace",),
     "mask": ("mask",),
+    "magnitude": ("magnitude",),
     "trajectory": ("trajectory",),
     # Patch origin (i0, j0, k0, i1, j1, k1): picks a volume's simulated samples for its slice.
     "location": ("location",),
     "slice_indices": ("slice_indices",),
     "dcf": ("dcf", "sampling_density"),
+    "b_values": ("b_values",),
     "field_strength": ("field_strength", "b0", "field"),
     "field_strength_target": ("field_strength_target",),
     # Domain conditioning axes consumed by AdaptiveConditioner via
@@ -56,6 +59,8 @@ AUX_KEY_MAPPING: dict[str, tuple[str, ...]] = {
     # scout-conditioned density penalty was dead every batch).
     "scout": ("scout",),
 }
+# Added outside the literal, which the batch-key census reads with ast.literal_eval.
+AUX_KEY_MAPPING |= {key: (key,) for key in INPUT_MAP_KEYS.values()}
 
 
 def _as_aux_mapping(batch: Any) -> dict[str, Any]:
@@ -67,22 +72,9 @@ def _as_aux_mapping(batch: Any) -> dict[str, Any]:
     parked in ``metadata``. Anything else returns empty, which is the old
     behaviour for an unrecognised batch.
     """
-    if isinstance(batch, dict):
-        return batch
-    fields = ("input", "target", "mask", "coil_maps")
-    if not any(hasattr(batch, name) for name in fields):
-        return {}
-    merged: dict[str, Any] = {}
-    metadata = getattr(batch, "metadata", None)
-    if isinstance(metadata, dict):
-        merged.update(metadata)
-    for name in fields:
-        value = getattr(batch, name, None)
-        if value is not None:
-            # `coil_maps` is the dataclass spelling; AUX_KEY_MAPPING reads
-            # the dataset spellings, so bind it under one it recognises.
-            merged["coil_sensitivities" if name == "coil_maps" else name] = value
-    return merged
+    return batch_as_mapping(
+        batch, with_core=True, coil_maps_key="coil_sensitivities", copy_dict=False
+    )
 
 
 class ReconstructionMixin:
@@ -240,12 +232,23 @@ class ReconstructionMixin:
         input_type = (
             config.model.input_type if (config and hasattr(config.model, "input_type")) else "image"
         )
-        if input_type == "kspace" and "measured_kspace" not in batch:
+        # An input that _prepare_model_input converted from k-space is an image;
+        # using it as measured k-space would make the bridge IFFT an image.
+        if (
+            input_type == "kspace"
+            and "measured_kspace" not in batch
+            and not getattr(self, "_input_converted_to_image", False)
+        ):
             batch["measured_kspace"] = input_batch
 
-        batch["use_dc"] = (
-            getattr(self, "dc_layer", None) is not None
-            and batch.get("measured_kspace") is not None
-            and batch.get("mask") is not None
-        )
+        has_layer = getattr(self, "dc_layer", None) is not None
+        missing = [k for k in ("measured_kspace", "mask") if batch.get(k) is None]
+        if has_layer and missing:
+            from spectramr.domain.exceptions import ConfigurationError
+
+            raise ConfigurationError(
+                f"physics.data_consistency is declared and a DC layer is built, but the batch "
+                f"carries no {' / '.join(missing)}; DC would be silently skipped."
+            )
+        batch["use_dc"] = has_layer
         return batch

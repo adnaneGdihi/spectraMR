@@ -7,6 +7,8 @@ through ``SamplerRegistry``; an oracle two-head stub observes every call.
 
 from __future__ import annotations
 
+import inspect
+
 from types import SimpleNamespace
 
 import pytest
@@ -15,6 +17,8 @@ import torch.nn as nn
 
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
 from spectramr.infrastructure.services.metric_keys import early_stop_monitor_candidates
+from spectramr.infrastructure.training.strategies.rng_streams import validation_seed
+from spectramr.infrastructure.training.strategies.score_field_undersampling import score_field_mask_seed
 from spectramr.infrastructure.training.strategy_factory import TrainingStrategyFactory
 from spectramr.models.diffusion.samplers.annealed_langevin_dc import (
     AnnealedLangevinDCSampler,
@@ -45,7 +49,7 @@ def _undersampling(**over) -> SimpleNamespace:
         "center_fraction": 0.125,
         "density_power": 1.5,
         "mask_seed": None,
-        "mask_direction": None,
+        "mask_direction": "y",
     }
     kw.update(over)
     return SimpleNamespace(**kw)
@@ -60,6 +64,7 @@ def _strategy(model: nn.Module, phase_encode_axis=None, **us_over):
             scoring=SimpleNamespace(compute=["psnr", "ssim"], primary="psnr")
         ),
         metrics=SimpleNamespace(domain="image"),
+        data=SimpleNamespace(),  # always present on a real config; the block below is optional
     )
     if phase_encode_axis is not None:
         config.data = SimpleNamespace(
@@ -99,7 +104,7 @@ def test_validation_step_reconstructs_through_the_registered_sampler(monkeypatch
     # resolution maps the arm's ``val_psnr`` onto ``psnr``.
     assert {"psnr", "ssim"} <= set(metrics)
     assert "psnr" in early_stop_monitor_candidates("val_psnr")
-    assert built and built[0]["num_levels"] == 5 and built[0]["seed"] == 7
+    assert built and built[0]["num_levels"] == 5 and built[0]["seed"] == validation_seed("score_field_tomography")
     assert len(model.conds) == 5 * 3 + 1
     assert all(torch.equal(c, acq) for c in model.conds)  # fixed c* from the batch
     assert model.training  # train mode restored
@@ -118,7 +123,7 @@ def test_validation_mask_reads_the_declared_block() -> None:
     assert mask.shape == (1, 1, 32, 32)
     assert rows[14:18].all()  # ACS = int(0.125 * 32) centred lines
     assert rows[::4].all()  # equispaced R=4
-    assert strat._undersampling_record()["seed"] == 7
+    assert strat._undersampling_record()["seed"] == score_field_mask_seed(None)
 
 
 def test_mask_direction_resolves_through_the_phase_encode_axis() -> None:
@@ -174,7 +179,44 @@ def test_complex_image_from_the_ifft_adapter_is_interleaved_for_the_model() -> N
     model = _OracleScoreField(truth, cond_dim=5)
     strat = _strategy(model)
     z = interleaved_to_complex(truth)
-    via_complex = strat.validation_step(z, z, batch_data=None)
-    via_real = strat.validation_step(truth, truth, batch_data=None)
+    batch = {"acquisition_params": torch.full((2, 5), 3.0)}
+    via_complex = strat.validation_step(z, z, batch_data=batch)
+    via_real = strat.validation_step(truth, truth, batch_data=batch)
     assert via_complex["psnr"] == pytest.approx(via_real["psnr"])
-    assert model.conds[0].shape == (2, 5)  # inferred c*, padded to cond_dim
+    assert model.conds[0].shape == (2, 5)
+
+
+def test_score_field_batch_without_the_vector_raises() -> None:
+    """Rule 3: no published vector is an error, not a registry T1w constant."""
+    truth = torch.rand(2, 2, 8, 8)
+    strat = _strategy(_OracleScoreField(truth, cond_dim=5))
+    with pytest.raises(ValueError, match="acquisition_params"):
+        strat._resolve_condition({"image": truth}, truth)
+    with pytest.raises(ValueError, match="acquisition_params"):
+        strat._resolve_condition(None, truth)
+
+
+def test_score_field_condition_is_the_published_vector() -> None:
+    truth = torch.rand(2, 2, 8, 8)
+    strat = _strategy(_OracleScoreField(truth, cond_dim=5))
+    acq = torch.tensor([[500.0, 10.0, 0.0, 1.5708, 3.0]] * 2)
+    assert torch.equal(strat._resolve_condition({"acquisition_params": acq}, truth), acq)
+
+
+def test_score_field_rejects_a_vector_of_the_wrong_width() -> None:
+    truth = torch.rand(2, 2, 8, 8)
+    strat = _strategy(_OracleScoreField(truth, cond_dim=5))
+    with pytest.raises(ValueError, match="width 3"):
+        strat._resolve_condition({"acquisition_params": torch.zeros(2, 3)}, truth)
+
+
+def test_an_undeclared_mask_direction_is_refused() -> None:
+    model = _OracleScoreField(torch.zeros(1, 2, 8, 8), 5)
+    with pytest.raises(ValueError, match="mask_direction"):
+        _strategy(model, mask_direction=None)._undersampling_record()
+
+
+def test_tomography_reads_no_run_seed() -> None:
+    from spectramr.infrastructure.training.strategies import score_field_tomography_strategy
+
+    assert "run.seed" not in inspect.getsource(score_field_tomography_strategy)

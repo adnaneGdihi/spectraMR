@@ -38,7 +38,6 @@ def _projector(in_dim: int, hidden: int, out_dim: int, depth: int) -> nn.Sequent
     input_domain="image",
     output_domain="image",
     requires_paired_data=False,
-    strict_kwargs=True,
 )
 class ContrastAgnosticEncoder(nn.Module):
     """Encoder + projector; ``forward`` returns ``projection``, ``embedding`` and ``features``."""

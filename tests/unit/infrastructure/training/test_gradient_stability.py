@@ -61,6 +61,12 @@ class TestGradientStabilityManager:
         with pytest.raises(ValueError, match="Unknown clip_method"):
             mgr._perform_gradient_clipping(model)
 
+    def test_value_clip_method_raises(self) -> None:
+        """Value clipping is not a schema option, so it must not run here either."""
+        mgr = GradientStabilityManager(clip_method="value", monitor_gradients=False)
+        with pytest.raises(ValueError, match="Unknown clip_method"):
+            mgr._perform_gradient_clipping(self._model_with_grad())
+
     def test_known_clip_method_does_not_raise(self) -> None:
         """A valid clip_method must still clip without error (no regression)."""
         model = self._model_with_grad()

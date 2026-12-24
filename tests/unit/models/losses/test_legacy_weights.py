@@ -31,12 +31,12 @@ class TestSchemaDefaultsCountedAsDeclarations:
     default from a declaration, so 245 arms declaring `image_losses: [{l1, weight: 1.0}]`
     were training L1 at 10.0."""
 
-    def test_declared_list_weight_of_one_actually_trained_at_ten(self):
+    def test_declared_list_weight_of_one_is_trained_at_one(self):
         root = _root(
             output_domain="image", image_losses=[{"name": "l1", "weight": 1.0}]
         )
-        assert legacy_effective_weight(root, "l1", family="computer") == 10.0
-        assert legacy_effective_weight(root, "l1", family="recon") == 10.0
+        assert legacy_effective_weight(root, "l1", family="computer") == 1.0
+        assert legacy_effective_weight(root, "l1", family="recon") == 1.0
 
     def test_hfen_default_of_zero_meant_it_never_computed(self):
         """349 declarations across the corpus resolved to 0.0 and never fired."""

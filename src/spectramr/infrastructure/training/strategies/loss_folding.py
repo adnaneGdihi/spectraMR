@@ -22,9 +22,12 @@ from __future__ import annotations
 
 from typing import Any
 
-import torch
-
-from spectramr.models.losses.weights import build_loss_weight_table, canonical_loss_name
+from spectramr.models.losses.weights import (
+    LossWeightTable,
+    build_loss_weight_table,
+    canonical_loss_name,
+    resolve_loss_weight,
+)
 
 # The universal inline fidelity terms every type-B strategy computes directly (and
 # every mrixfields arm carries as a ``losses.image_losses: [{l1, 1.0}]`` placeholder).
@@ -36,11 +39,6 @@ from spectramr.models.losses.weights import build_loss_weight_table, canonical_l
 # and got folded ON TOP of the L1 the strategy already computed inline — a silent
 # double-count. Canonicalising closes that for every present and future alias.
 _INLINE_MANAGED = frozenset({"l1", "l2"})
-
-
-def _is_inline_managed(name: str, inline_managed: frozenset[str]) -> bool:
-    """True when ``name`` (under any alias) is a term the strategy computes inline."""
-    return canonical_loss_name(name) in inline_managed
 
 
 def inline_managed_with(*extra: str) -> frozenset[str]:
@@ -60,24 +58,36 @@ def inline_managed_with(*extra: str) -> frozenset[str]:
     return _INLINE_MANAGED | frozenset(canonical_loss_name(n) for n in extra)
 
 
-def declared_inline_losses(cls: type, *, below: type | None = None) -> frozenset[str] | None:
-    """The ``inline_losses`` a strategy class declares for itself, canonicalised.
+def declared_inline_losses(cls: type) -> frozenset[str] | None:
+    """The ``inline_losses`` a strategy class declares, canonicalised: the one owner.
 
     Walks the MRO and returns the first declaration found in a class's OWN
-    ``__dict__`` (``None`` values are "undeclared" and skipped). ``below`` stops
-    the walk before that class: the fold passes its own base so a subclass that
-    has not declared keeps the universal ``{l1, l2}`` skip set instead of
-    inheriting the base's (empty) declaration and double-counting its inline L1.
-    The witness passes no ``below`` and so sees the base's declaration for the
-    plain reconstruction arms.
+    ``__dict__`` (``None`` values are "undeclared" and skipped). The fold skips
+    exactly this set and the loss-ownership witness reads exactly this set, so a
+    name the strategy neither computes nor folds cannot pass the audit.
     """
     for klass in cls.__mro__:
-        if klass is below:
-            return None
         declared = klass.__dict__.get("inline_losses")
         if declared is not None:
             return frozenset(canonical_loss_name(n) for n in declared)
     return None
+
+
+def fold_skip_set(cls: type) -> frozenset[str]:
+    """:func:`declared_inline_losses` for a strategy that folds; raises when undeclared."""
+    declared = declared_inline_losses(cls)
+    if declared is None:
+        raise TypeError(
+            f"{cls.__name__} folds losses.image_losses but declares no inline_losses, so "
+            "the names it computes itself are unknown."
+        )
+    return declared
+
+
+def drop_inline(losses: dict[str, Any], cls: type) -> dict[str, Any]:
+    """``losses`` without the names ``cls`` weighs inline, so a hand-off never counts them twice."""
+    inline = fold_skip_set(cls)
+    return {n: fn for n, fn in losses.items() if canonical_loss_name(n) not in inline}
 
 
 def declared_folds_image_losses(cls: type) -> bool | None:
@@ -106,27 +116,87 @@ def declares_inline_objective(cls: type) -> bool:
     )
 
 
+#: The declarative loss lists ``LossBuilder`` builds into ``env.losses``.
+LOSS_LISTS: tuple[str, ...] = ("image_losses", "kspace_losses", "complex_losses", "latent_losses")
+
+# The methods whose override replaces the code a folded_loss_lists declaration describes.
+_LOSS_CODE = ("_compute_losses_impl", "train_step")
+
+
+def declared_folded_loss_lists(cls: type) -> frozenset[str] | None:
+    """The nearest ``folded_loss_lists`` declaration along the MRO, or None.
+
+    A declaration describes the loss code of the class that makes it, so a class that
+    overrides ``_compute_losses_impl`` or ``train_step`` below it without declaring
+    again is undeclared, not an heir to a claim about code it replaced.
+
+    Raises:
+        ValueError: the declaration names a list that does not exist, or contradicts
+            the class's ``folds_image_losses`` about ``image_losses``.
+    """
+    for klass in cls.__mro__:
+        declared = klass.__dict__.get("folded_loss_lists")
+        if declared is None:
+            if any(name in klass.__dict__ for name in _LOSS_CODE):
+                return None
+            continue
+        unknown = sorted(set(declared) - set(LOSS_LISTS))
+        if unknown:
+            raise ValueError(f"{cls.__name__}.folded_loss_lists names unknown lists {unknown}")
+        folds = declared_folds_image_losses(cls)
+        if folds is not None and folds != ("image_losses" in declared):
+            raise ValueError(
+                f"{cls.__name__} declares folds_image_losses={folds} but folded_loss_lists="
+                f"{sorted(declared)}: two declarations of one fact must agree"
+            )
+        return frozenset(declared)
+    return None
+
+
+def list_folding(cls: type) -> dict[str, bool | None]:
+    """Per loss list: True folded, False dropped, None undeclared (unverified)."""
+    declared = declared_folded_loss_lists(cls)
+    if declared is not None:
+        return {name: name in declared for name in LOSS_LISTS}
+    image = declared_folds_image_losses(cls)
+    return {name: image if name == "image_losses" else None for name in LOSS_LISTS}
+
+
+def unreachable_losses(
+    entries: Any,
+    inline: frozenset[str],
+    folding: dict[str, bool | None],
+    is_registered: Any,
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """``(lost, unverified)`` among declared ``(list, name)`` entries.
+
+    An entry reaches when the strategy computes it inline, or when the strategy folds
+    its list and the registry can build it. On a list whose folding is undeclared it
+    is unverified, never passed; everything else is dropped at runtime.
+    """
+    lost: list[tuple[str, str]] = []
+    unverified: list[tuple[str, str]] = []
+    for list_name, raw in entries:
+        if canonical_loss_name(str(raw)) in inline:
+            continue
+        folds = folding.get(list_name)
+        if folds is None:
+            unverified.append((list_name, str(raw)))
+        elif not (folds and is_registered(str(raw))):
+            lost.append((list_name, str(raw)))
+    return lost, unverified
+
+
 def unreachable_image_losses(
     names: Any,
     inline: frozenset[str],
     folds: bool,
     is_registered: Any,
 ) -> list[str]:
-    """Declared image-loss names that reach the objective by neither route.
-
-    A name reaches when the strategy computes it inline, or when the strategy
-    folds the builder's modules and the registry can build it. Everything else
-    is silently dropped at runtime -- the facade shape this rule exists to name.
-    """
-    out: list[str] = []
-    for raw in names:
-        canon = canonical_loss_name(str(raw))
-        if canon in inline:
-            continue
-        if folds and is_registered(str(raw)):
-            continue
-        out.append(str(raw))
-    return out
+    """Declared image-loss names that reach the objective by neither route."""
+    entries = [("image_losses", n) for n in names]
+    lost, _ = unreachable_losses(entries, inline, {"image_losses": folds}, is_registered)
+    return [raw for _, raw in lost]
 
 
 def scheduled_overrides(obj: Any) -> dict[str, float]:
@@ -157,147 +227,43 @@ def declared_loss_weights(config: Any) -> dict[str, float]:
     return {name: spec.weight for name, spec in table.items()}
 
 
-def fold_builder_image_losses(
-    env_losses: dict[str, Any] | None,
-    declared: dict[str, float],
+def fold_weights(
+    names: Any,
+    inline: frozenset[str],
+    table: LossWeightTable,
     scheduled: dict[str, float],
-    pred: torch.Tensor,
-    target: torch.Tensor,
-    components: dict[str, torch.Tensor],
-    inline_managed: frozenset[str] | None = None,
-) -> torch.Tensor | None:
-    """Fold the builder-composed declarative image losses onto an inline total.
+    iteration: int,
+) -> list[tuple[str, float]]:
+    """``(name, weight)`` for each builder module the fold applies, in order.
 
-    Args:
-        env_losses: the ``env.losses`` map (``name -> nn.Module``); ``None``/empty
-            returns ``None`` so inline-only arms stay byte-identical.
-        declared: static per-term weights from :func:`declared_loss_weights`.
-        scheduled: dynamic ``loop_state.loss_weight_overrides`` (curriculum); a
-            scheduled weight supersedes the static one, empty map = static behaviour.
-        pred, target: the strategy's grad-carrying image pair.
-        components: mutated in place — each folded term is written as
-            ``loss_<name>`` (detached) and the weighted sum as ``loss_builder_aux``.
-        inline_managed: canonical names this strategy computes inline, skipped so
-            declaring them never double-counts. Defaults to :data:`_INLINE_MANAGED`
-            (``l1``/``l2``); a strategy with extra inline terms passes
-            ``_INLINE_MANAGED | {...}``. Declaring such a term on
-            ``losses.image_losses`` is what lets the ``loss_schedule`` controller
-            resolve its base weight through the SSOT (see
-            :func:`~spectramr.models.losses.weights.resolve_loss_weight`) instead of
-            raising mid-run — the term's value stays the strategy's to compute.
+    A name computed inline is skipped. Every other name contributes the weight
+    :func:`resolve_loss_weight` applies at ``iteration`` (schedule, enable flag,
+    warm-up gate, declared weight), and is skipped only when that weight is zero.
 
-    Returns:
-        The weighted sum of the folded terms (grad-carrying), or ``None`` when
-        nothing folds. A builder loss that errors is raised, never silently dropped.
+    Raises:
+        ValueError: a name has no declared or scheduled weight (the fold would add a
+            term the arm never declared), or two names share a canonical name (one
+            term would be counted twice).
     """
-    if not env_losses:
-        return None
-    skip = _INLINE_MANAGED if inline_managed is None else inline_managed
-    extra: torch.Tensor | None = None
-    for name, module in env_losses.items():
-        if _is_inline_managed(name, skip):
-            continue
-        # `declared` is keyed canonically (it comes from the weight table), while
-        # `env.losses` is keyed by the raw YAML name — so canonicalise before lookup.
+    plan: list[tuple[str, float]] = []
+    seen: dict[str, str] = {}
+    for name in names:
         canon = canonical_loss_name(name)
-        # Scheduled (curriculum) override supersedes the static declared weight.
-        weight = scheduled.get(canon, scheduled.get(name, declared.get(canon, 1.0)))
-        if not weight:
+        if canon in inline:
             continue
-        value = module(pred, target)
-        if isinstance(value, dict):
-            # Explicit None checks, NOT `a or b`: a legitimately-zero loss tensor is
-            # falsy, so `value.get("loss") or next(...)` would fold an arbitrary
-            # diagnostic entry (e.g. a PSNR of 40) in place of the real 0.0 loss.
-            picked = value.get("loss")
-            if picked is None:
-                picked = value.get("loss_total")
-            if picked is None:
-                picked = next(iter(value.values()))
-            value = picked
-        elif isinstance(value, (tuple, list)):
-            value = value[0]
-        components[f"loss_{name}"] = value.detach()
-        term = weight * value
-        extra = term if extra is None else extra + term
-    if extra is not None:
-        components["loss_builder_aux"] = extra.detach()
-    return extra
-
-
-#: Roles a declared image loss can take (mirrors ``LossComponentConfig.role``).
-TARGET_ROLE = "target"
-SOURCE_ROLE = "source"
-#: Keys a loss may return its scalar under, in priority order.
-_SCALAR_KEYS = ("loss", "loss_total", "spectral_total")
-
-
-def declared_loss_roles(config: Any) -> dict[str, str]:
-    """Canonical name -> role for the enabled ``losses.image_losses`` entries."""
-    losses = getattr(config, "losses", None)
-    entries = getattr(losses, "image_losses", None) or []
-    return {canonical_loss_name(e.name): e.role for e in entries if e.enabled}
-
-
-def _scalar(value: Any) -> torch.Tensor:
-    if isinstance(value, dict):
-        for key in _SCALAR_KEYS:
-            if value.get(key) is not None:
-                return value[key]
-        return next(iter(value.values()))
-    if isinstance(value, (tuple, list)):
-        return value[0]
-    return value
-
-
-def fold_source_role_losses(
-    env_losses: dict[str, Any] | None,
-    roles: dict[str, str],
-    declared: dict[str, float],
-    scheduled: dict[str, float],
-    pred: torch.Tensor,
-    source: torch.Tensor,
-) -> tuple[torch.Tensor | None, dict[str, torch.Tensor]]:
-    """Weighted sum of the ``role: source`` image losses, compared against ``source``.
-
-    Returns ``(extra, components)``: ``extra`` is the grad-carrying weighted sum (or
-    ``None`` when nothing folds); ``components`` holds each term detached as
-    ``loss_<name>``. Weights follow the same SSOT as :func:`fold_builder_image_losses`.
-    """
-    extra: torch.Tensor | None = None
-    components: dict[str, torch.Tensor] = {}
-    for name, module in (env_losses or {}).items():
-        canon = canonical_loss_name(name)
-        if roles.get(canon) != SOURCE_ROLE:
-            continue
-        weight = scheduled.get(canon, scheduled.get(name, declared.get(canon, 1.0)))
-        if not weight:
-            continue
-        value = _scalar(module(pred, source))
-        components[f"loss_{name}"] = value.detach()
-        term = weight * value
-        extra = term if extra is None else extra + term
-    return extra, components
-
-
-def unpaired_source_terms(
-    owner: Any, pred: torch.Tensor, source: torch.Tensor
-) -> tuple[torch.Tensor | None, dict[str, torch.Tensor]]:
-    """Source-role fold for an unpaired strategy, after refusing any target-role loss.
-
-    An unpaired batch has no pixel-aligned target, so a ``role: target`` image loss
-    would compare against the wrong domain. That raises instead of folding silently.
-    """
-    env_losses = getattr(getattr(owner, "env", None), "losses", None) or {}
-    roles = declared_loss_roles(owner.config)
-    targets = sorted(n for n in env_losses if roles.get(canonical_loss_name(n)) == TARGET_ROLE)
-    if targets:
-        raise ValueError(
-            f"{type(owner).__name__} is unpaired, but losses.image_losses declares "
-            f"{targets} with role 'target'. Set role: source on each loss that compares "
-            "against the input, or remove it."
-        )
-    scheduled = getattr(getattr(owner, "loop_state", None), "loss_weight_overrides", None) or {}
-    return fold_source_role_losses(
-        env_losses, roles, declared_loss_weights(owner.config), scheduled, pred, source
-    )
+        if canon in seen:
+            raise ValueError(
+                f"env.losses holds both {seen[canon]!r} and {name!r}, two spellings of "
+                f"{canon!r}: folding both would count the term twice. Declare it once."
+            )
+        seen[canon] = name
+        # Checked before the resolver, which would fall back to a schema default.
+        if canon not in table and scheduled.get(canon, scheduled.get(name)) is None:
+            raise ValueError(
+                f"env.losses holds {name!r}, but no loss list or lambda declares a weight "
+                f"for {canon!r}: folding it would add a term the arm does not declare."
+            )
+        weight = resolve_loss_weight(table, canon, scheduled=scheduled, iteration=iteration)
+        if weight:
+            plan.append((name, weight))
+    return plan

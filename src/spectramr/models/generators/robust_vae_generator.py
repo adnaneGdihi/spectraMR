@@ -22,13 +22,6 @@ class RobustEncoder(nn.Module):
         latent_dim: int = 256,
         hidden_dims: list | None = None,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            latent_dim (int): Description.
-            hidden_dims (Optional[list]): Description.
-        """
         super().__init__()
         if hidden_dims is None:
             hidden_dims = [32, 64, 128, 256]
@@ -74,20 +67,7 @@ class RobustEncoder(nn.Module):
             return x.view(1, -1).size(1)
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Forward pass through encoder
-
-        forward method for RobustEncoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass through encoder"""
         x = self.encoder(x)
         x = x.view(x.size(0), -1)
 
@@ -107,13 +87,6 @@ class RobustDecoder(nn.Module):
         out_channels: int = 1,
         hidden_dims: list | None = None,
     ):
-        """__init__.
-
-        Args:
-            latent_dim (int): Description.
-            out_channels (int): Description.
-            hidden_dims (Optional[list]): Description.
-        """
         super().__init__()
         if hidden_dims is None:
             hidden_dims = [256, 128, 64, 32]
@@ -155,20 +128,7 @@ class RobustDecoder(nn.Module):
         )
 
     def forward(self, z: torch.Tensor) -> torch.Tensor:
-        """Forward pass through decoder
-
-        forward method for RobustDecoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            z (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass through decoder"""
         x = self.fc_decode(z)
         x = x.view(x.size(0), -1, 16, 16)
 
@@ -197,14 +157,6 @@ class RobustVAEGenerator(nn.Module, IGenerator):
         hidden_dims: list | None = None,
         beta: float = 1.0,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            latent_dim (int): Description.
-            hidden_dims (Optional[list]): Description.
-            beta (float): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.latent_dim = latent_dim
@@ -232,20 +184,7 @@ class RobustVAEGenerator(nn.Module, IGenerator):
         self,
         x: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Forward pass through VAE
-
-        forward method for RobustVAEGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor, torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass through VAE"""
         mu, log_var = self.encoder(x)
         z = self.reparameterize(mu, log_var)
         recon = self.decoder(z)

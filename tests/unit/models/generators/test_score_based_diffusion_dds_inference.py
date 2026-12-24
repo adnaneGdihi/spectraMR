@@ -18,16 +18,19 @@ from spectramr.infrastructure.physics.fft_ops import fft2c
 from spectramr.models.generators.score_based_diffusion_generator import (
     ScoreBasedDiffusionGenerator,
 )
+from tests.utils.tiny_children import build_with_module
 
 
 def _tiny_score_gen(inference_sampler: str = "dds") -> ScoreBasedDiffusionGenerator:
     torch.manual_seed(0)
-    return ScoreBasedDiffusionGenerator(
-        denoising_model=nn.Conv2d(1, 1, 3, padding=1),
+    return build_with_module(
+        ScoreBasedDiffusionGenerator,
+        nn.Conv2d(1, 1, 3, padding=1),
         timesteps=10,
         in_channels=1,
         inference_sampler=inference_sampler,
         sampling_steps=4,
+        device="cpu",
     )
 
 
@@ -44,8 +47,9 @@ def test_sampler_name_read_from_inference_sampler():
 
 
 def test_sampler_name_defaults_to_ddim():
-    gen = ScoreBasedDiffusionGenerator(
-        denoising_model=nn.Conv2d(1, 1, 3, padding=1), timesteps=10, in_channels=1
+    gen = build_with_module(
+        ScoreBasedDiffusionGenerator, nn.Conv2d(1, 1, 3, padding=1), timesteps=10, in_channels=1,
+        device="cpu"
     )
     assert gen._sampler_name == "ddim"
 
@@ -71,9 +75,16 @@ def test_dynamic_dps_guidance_knobs_thread_to_sampler():
     """model_kwargs guidance_mode/sigma must reach the resolved DynamicDPSSampler."""
     from spectramr.models.diffusion.samplers.posterior_samplers import DynamicDPSSampler
 
-    gen = ScoreBasedDiffusionGenerator(
-        denoising_model=nn.Conv2d(1, 1, 3, padding=1), timesteps=10, in_channels=1,
-        inference_sampler="dynamic_dps", guidance_mode="ncchi", sigma=0.02, n_coils=4,
+    gen = build_with_module(
+        ScoreBasedDiffusionGenerator,
+        nn.Conv2d(1, 1, 3, padding=1),
+        timesteps=10,
+        in_channels=1,
+        inference_sampler="dynamic_dps",
+        guidance_mode="ncchi",
+        sigma=0.02,
+        num_coils=4,
+        device="cpu",
     )
     assert gen._sampler_kwargs["guidance_mode"] == "ncchi"
     measurement, mask = _measurement()
@@ -94,11 +105,11 @@ def test_score_prior_opts_out_of_input_invariant_probe():
 def test_diffusion_strategy_dispatches_dds_to_sample():
     """The score-validation branch routes posterior samplers (dds) to
     gen.sample(measurement, mask) — not the unconditional generate()."""
-    import inspect
 
-    from spectramr.infrastructure.training.strategies import diffusion as diff
+    from spectramr.infrastructure.training.strategies.diffusion import validation_keys
+    from tests.unit.infrastructure.training.strategies._diffusion_source import package_source
 
-    assert "dds" in diff._POSTERIOR_RECON_SAMPLERS
-    src = inspect.getsource(diff.DiffusionTrainingStrategy)
+    assert "dds" in validation_keys._POSTERIOR_RECON_SAMPLERS
+    src = package_source()
     assert "_POSTERIOR_RECON_SAMPLERS" in src
     assert "gen.sample(" in src and "kspace_measured" in src

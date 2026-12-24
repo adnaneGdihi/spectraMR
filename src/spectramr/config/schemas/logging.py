@@ -2,11 +2,11 @@
 
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .enums import ConsoleStream, LogLevel, ProgressMode, RankScope, TrackingService
+from .logging_diagnostics import LoggingDiagnosticsConfigSchema
 from .renames import (
-    fold_renamed_keys,
     folded_input_keys,
     folded_input_paths,
     reject_renamed_keys,
@@ -34,12 +34,6 @@ _LOG_SUBBLOCK = ConfigDict(extra="forbid", frozen=True)
 _UNREAD_1218 = (
     "NOT READ — nothing in src/ consumes it (KNOWN_UNCONSUMED ledger, "
     "tests/unit/config/test_schema_key_consumption.py). 1218 arms declare it "
-    'and this block is extra="ignore", so deleting the field would silently drop the key rather than fail the arm. '
-    "Wire it or retire it with a corpus migration; do not trust it today."
-)
-_UNREAD_893 = (
-    "NOT READ — nothing in src/ consumes it (KNOWN_UNCONSUMED ledger, "
-    "tests/unit/config/test_schema_key_consumption.py). 893 arms declare it "
     'and this block is extra="ignore", so deleting the field would silently drop the key rather than fail the arm. '
     "Wire it or retire it with a corpus migration; do not trust it today."
 )
@@ -154,21 +148,18 @@ class LoggingIntervalsConfigSchema(BaseModel):
         default=1000,
         ge=1,
         description=(
-            "Write weight/gradient histograms every N steps. Deliberately much "
-            "coarser than `log`: `add_histogram` moves every parameter to host "
-            "memory, which is a GPU sync per tensor (non-negotiable #9). Set it "
-            "low only for a short debugging run."
+            "Write weight/gradient histograms, and each layer's gradient share and "
+            "update-to-weight ratio (analysis/gradient_logs/gradient_norms.csv), every "
+            "N steps. Deliberately much coarser than `log`: `add_histogram` moves every "
+            "parameter to host memory, which is a GPU sync per tensor (non-negotiable "
+            "#9), and the ratio copies the weights once. Set it low only for a short "
+            "debugging run."
         ),
     )
 
 
 class LoggingImagesConfigSchema(BaseModel):
-    """Which image panels are written, and how many.
-
-    `save_images_per_epoch` is NOT here: nothing reads it (KNOWN_UNCONSUMED),
-    and 882 arms set it. It stays flat on the parent rather than gaining a tidy
-    home that would imply it works.
-    """
+    """Which image panels are written, and how many."""
 
     model_config = _LOG_SUBBLOCK
 
@@ -184,9 +175,8 @@ class LoggingImagesConfigSchema(BaseModel):
 class LoggingTrackingConfigSchema(BaseModel):
     """The experiment-tracking backend.
 
-    `wandb_project` and `wandb_entity` are NOT here: both are inert
-    (KNOWN_UNCONSUMED), so a W&B run configured through them is configured
-    through nothing. They stay flat -- see the parent's note and issue #675.
+    W&B is deferred (#675): `logging.wandb_project` / `wandb_entity` are
+    REMOVALS records, refused at load.
     """
 
     model_config = _LOG_SUBBLOCK
@@ -223,7 +213,7 @@ class LoggingSnapshotsConfigSchema(BaseModel):
 
     Named `snapshots`, not `debug_snapshots`: that is the retired scalar's own
     name, and a destination block may not share it (a migrated arm would fold
-    into itself). See `fold_renamed_keys`.
+    into itself).
     """
 
     model_config = _LOG_SUBBLOCK
@@ -321,9 +311,8 @@ class LoggingConfigSchema(BaseModel):
     }
 
     # ---- phase 10b: grouped sub-blocks -----------------------------------
-    # The flat spellings still LOAD -- `fold_renamed_keys` moves each into its
-    # sub-block before validation -- but they are gone from Python. This block
-    # is `extra="ignore"`, so a key the fold table forgot does not raise, it
+    # The flat spellings are refused and gone from Python. This block is
+    # `extra="ignore"`, so a key the rename table forgot does not raise, it
     # VANISHES and the arm runs on the default (#550). The totality pin is
     # `test_renames.py::TestPhase10bFoldTableIsTotal`.
     identity: LoggingIdentityConfigSchema = Field(default_factory=LoggingIdentityConfigSchema)
@@ -339,12 +328,14 @@ class LoggingConfigSchema(BaseModel):
         default_factory=LoggingDistributedConfigSchema
     )
     progress: LoggingProgressConfigSchema = Field(default_factory=LoggingProgressConfigSchema)
+    diagnostics: LoggingDiagnosticsConfigSchema = Field(
+        default_factory=LoggingDiagnosticsConfigSchema
+    )
 
     __folded_input_keys__ = folded_input_keys("logging")
     __folded_input_paths__ = folded_input_paths("logging")
 
-    # Retired flat spellings, BOTH postures. `reject_renamed_keys` raises on
-    # the ones already driven to zero; `fold_renamed_keys` moves the rest.
+    # Retired flat spellings: `reject_renamed_keys` raises on each, naming its canonical path.
     #
     # The reject half is not optional here even while the raise set is small.
     # This block is `extra="ignore"`, so a raise-posture record with nothing
@@ -356,72 +347,17 @@ class LoggingConfigSchema(BaseModel):
     _reject_renamed = model_validator(mode="before")(
         classmethod(reject_renamed_keys("logging"))  # type: ignore[arg-type]
     )
-    _fold_renamed = model_validator(mode="before")(
-        classmethod(fold_renamed_keys("logging"))  # type: ignore[arg-type]
-    )
-
     # ---- ungrouped: inert, and flatness is the tell ----------------------
-    # All nine below are carried by KNOWN_UNCONSUMED in
+    # Those below are carried by KNOWN_UNCONSUMED in
     # tests/unit/config/test_schema_key_consumption.py -- nothing outside
     # config/schemas/ reads them. `log_gradients` is the odd one: it IS read,
-    # but its two group-mates (`log_weights`, `log_activations`) are not, so
-    # there is no group left to put it in. `wandb_project` / `wandb_entity`
-    # are a second odd pair (#675): "carried by KNOWN_UNCONSUMED" is still
-    # true of them for the rg-unreachable measurement, but unlike the other
-    # seven they are no longer merely inert -- a non-null declaration RAISES
-    # (see `_refuse_deferred_wandb` below), so "nothing reads them" describes
-    # the census, not their runtime behaviour.
-
-    # Experiment tracking
-
-    # Tracking service
-    # `wandb_project` / `wandb_entity` are unconsumed like their seven
-    # siblings above -- but unlike them they do not stay silently inert.
-    # `logging:` is extra="ignore", so DELETING these fields would silently
-    # downgrade a real declaration to a discarded phantom key, joining the
-    # ~420 arms that already declare phantom `enable_wandb` / `project_name`
-    # (#675). W&B is deferred by owner decision (2026-08-12); TensorBoard is
-    # the only tracking backend (`TrackingService`, `#932`). The fields are
-    # retained ONLY so that declaring either one RAISES via
-    # `_refuse_deferred_wandb` below, instead of vanishing.
-    wandb_project: str | None = Field(
-        default=None,
-        description=(
-            "DEFERRED -- Weights & Biases is not implemented. TensorBoard is "
-            "the only tracking backend (see TrackingService). This field is "
-            "retained ONLY so that declaring it RAISES: `logging:` is "
-            'extra="ignore", so deleting it would silently discard the key '
-            "instead of failing the arm."
-        ),
-    )
-    wandb_entity: str | None = Field(
-        default=None,
-        description="DEFERRED -- see `wandb_project`. Declaring it raises.",
-    )
-
-    @field_validator("wandb_project", "wandb_entity")
-    @classmethod
-    def _refuse_deferred_wandb(cls, value: str | None, info: ValidationInfo) -> None:
-        if value is None:
-            return None
-        raise ValueError(
-            f"logging.{info.field_name}: Weights & Biases is not implemented and is "
-            "deferred by owner decision (2026-08-12). TensorBoard is the only tracking "
-            f"backend. Remove `{info.field_name}` from this arm."
-        )
+    # but its two group-mates (`log_weights`, `log_activations`) were not and
+    # are removed, so there is no group left to put it in.
 
     # Logging intervals
     log_gradients: bool = Field(
         default=False,
         description="Log gradient statistics",
-    )
-    log_weights: bool = Field(
-        default=False,
-        description="Log model weight statistics",
-    )
-    log_activations: bool = Field(
-        default=False,
-        description="Log activation statistics",
     )
 
     # Progress bar settings
@@ -444,13 +380,6 @@ class LoggingConfigSchema(BaseModel):
     log_validation_graphs: bool = Field(
         default=True,
         description=("Log training/validation loss graphs to TensorBoard. " + _UNREAD_1218),
-    )
-
-    # Filesystem image saving (validation)
-    save_images_per_epoch: int = Field(
-        default=4,
-        ge=0,
-        description=("Number of image samples to save per epoch (0 = disabled). " + _UNREAD_893),
     )
 
     # ── Report-case recording (feeds the end-of-training figure pipeline) ──

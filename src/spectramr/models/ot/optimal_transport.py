@@ -214,13 +214,6 @@ class VelocityFieldNetwork(nn.Module):
         hidden_dim: int = 128,
         num_layers: int = 4,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            hidden_dim (int): Description.
-            num_layers (int): Description.
-        """
         super().__init__()
 
         self.time_embed = nn.Sequential(
@@ -248,21 +241,7 @@ class VelocityFieldNetwork(nn.Module):
             t: [B] or scalar time in [0, 1]
 
         Returns:
-            v: [B, C, H, W] velocity field
-
-        forward method for VelocityFieldNetwork.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            v: [B, C, H, W] velocity field"""
         B, C, H, W = x.shape
 
         # Time embedding

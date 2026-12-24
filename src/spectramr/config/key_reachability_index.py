@@ -20,12 +20,10 @@ from pathlib import Path
 
 from spectramr.config.key_reachability_collect import _FileCollector
 from spectramr.config.key_reachability_model import _Index
+from spectramr.config.key_reader_roots import is_declaration, is_stamp_only, reader_source_roots
 
-#: ``src/spectramr`` -- the only tree a read site may come from.
+#: ``src/spectramr``; read sites come from it and from first-party plugin ``src/`` trees.
 PACKAGE_DIR = Path(__file__).resolve().parents[1]
-
-#: Reads declared here are the schema declaring itself, never consumption.
-SCHEMA_ZONE = PACKAGE_DIR / "config" / "schemas"
 
 #: Extra trees consulted for liveness evidence only (never for read sites).
 EVIDENCE_DIR_NAMES = ("runners", "scripts", "tools")
@@ -61,17 +59,23 @@ _IMPLICITLY_CALLED = frozenset(
 # ---------------------------------------------------------------------------
 
 
-def _source_files() -> list[tuple[Path, str, bool]]:
+def _source_files(
+    root: Path = PACKAGE_DIR.parents[1], *, include_plugins: bool = True
+) -> list[tuple[Path, str, bool]]:
     """Every ``.py`` the analysis reads: (path, repo-relative name, read-zone).
 
-    Read-zone is the package minus ``config/schemas/``: a schema module naming
-    its own field is a declaration, not consumption. The other trees contribute
-    liveness evidence only.
+    Read-zone is :func:`reader_source_roots` minus the package's ``config/schemas/``
+    and the stamp-only modules: naming a field there is a declaration or a provenance copy, not consumption. The
+    other trees contribute liveness evidence only.
     """
-    root = PACKAGE_DIR.parents[1]
     found: list[tuple[Path, str, bool]] = [
-        (path, str(path.relative_to(root)), SCHEMA_ZONE not in path.parents)
-        for path in sorted(PACKAGE_DIR.rglob("*.py"))
+        (
+            path,
+            str(path.relative_to(root)),
+            not (is_declaration(path, root) or is_stamp_only(path, root)),
+        )
+        for reader_root in reader_source_roots(root, include_plugins=include_plugins)
+        for path in sorted(reader_root.rglob("*.py"))
     ]
     for name in EVIDENCE_DIR_NAMES:
         directory = root / name
@@ -83,7 +87,7 @@ def _source_files() -> list[tuple[Path, str, bool]]:
     return found
 
 
-def _collect_index() -> _Index:
+def _collect_index(root: Path = PACKAGE_DIR.parents[1], *, include_plugins: bool = True) -> _Index:
     index = _Index(
         scopes=[],
         classes={},
@@ -93,7 +97,7 @@ def _collect_index() -> _Index:
         live_scopes=set(),
         live_classes={},
     )
-    for path, rel, read_zone in _source_files():
+    for path, rel, read_zone in _source_files(root, include_plugins=include_plugins):
         try:
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         except (SyntaxError, UnicodeDecodeError, OSError):

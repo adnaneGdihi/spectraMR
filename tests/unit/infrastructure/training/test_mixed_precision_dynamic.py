@@ -220,3 +220,33 @@ def test_sharded_reduce_with_a_cpu_grad_beside_a_cuda_grad(monkeypatch):
 
 if __name__ == "__main__":
     pytest.main([__file__])
+
+
+def test_safe_complex_autocast_restores_a_medium_policy(monkeypatch):
+    """The scoped fp32 override must not wreck an opt-in 'medium' policy on exit."""
+    from spectramr.core.fp32_precision import (
+        apply_fp32_precision,
+        assert_fp32_precision,
+        fp32_precision_state,
+    )
+    from spectramr.infrastructure.training.mixed_precision import SafeComplexAutocast
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    try:
+        apply_fp32_precision(True, "medium")
+        with SafeComplexAutocast(device_type="cpu", dtype=torch.bfloat16):
+            assert fp32_precision_state()["float32_matmul_precision"] == "highest"
+            assert torch.backends.cudnn.allow_tf32 is False
+        assert_fp32_precision(True, "medium")
+    finally:
+        apply_fp32_precision(False, "highest")
+
+
+def test_the_device_is_required_where_a_cuda_default_used_to_hide_it() -> None:
+    """``SafeComplexAutocast`` and ``ComplexGradScaler`` used to assume ``"cuda"``."""
+    from spectramr.infrastructure.training.mixed_precision import SafeComplexAutocast
+
+    with pytest.raises(TypeError, match="device_type"):
+        SafeComplexAutocast()  # type: ignore[call-arg]
+    with pytest.raises(TypeError, match="device"):
+        ComplexGradScaler()  # type: ignore[call-arg]

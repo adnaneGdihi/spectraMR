@@ -269,9 +269,10 @@ registered. Silencing them would hide the gap rather than close it.
 
    Reachability is ``MetricsRegistry.is_registered``, which consults the
    **alias** table. Counting against the canonical metric dictionary alone
-   under-reports it: ``compute_fwhm``, ``compute_gsr``, ``compute_ndc`` and
-   ``compute_volume_similarity`` each name an alias of a canonical metric and are
-   perfectly selectable. ``MetricsRegistry.list_available()`` likewise returns
+   under-reports it. The four flags that once spelled a short metric name
+   (``compute_fwhm``, ``compute_gsr``, ``compute_ndc``,
+   ``compute_volume_similarity``) are retired by ``RENAMES`` records and now
+   raise at load, naming the flag named after the registered metric. ``MetricsRegistry.list_available()`` likewise returns
    canonical names only — use ``is_registered`` to ask whether a name resolves.
 
 .. _metric-reachability:
@@ -503,6 +504,32 @@ step).
      - lower = better
      - The same energy as a share of the prediction's supported energy.
        ``coil_null_space_metrics``.
+   * - ``unobservable_error_fraction``
+     - lower = better
+     - Wiener (LMMSE) share of the coil-combined error :math:`e` that the
+       acquisition cannot correct at the scan's SNR,
+       :math:`\lambda\,\mathrm{Re}\langle e,(G+\lambda I)^{-1}e\rangle/\langle e,e\rangle`
+       with :math:`G=A^{H}A`, :math:`A=MFW^{-1}\hat S` (prewhitened, unit maps) and
+       :math:`\lambda=\sigma^2/\tau^2` (noise over the target's support power).
+       0 = pinned by the data, 1 = exact null space. One uniform coil reduces
+       it to the unsampled share plus :math:`\lambda/(1+\lambda)` of the sampled
+       share. Excludes the coil null space (``null_space_residual``). Needs
+       ``mask``, ``coil_maps`` and ``noise_cov``. A slice below
+       :math:`\lambda=2.5\times10^{-4}` (validated on synthetic maps only) is
+       left out of the pooled sums. ``unobservable_error_metrics``.
+   * - ``unobservable_white_fraction``
+     - lower = better
+     - :math:`(\lambda/N)\,\mathrm{tr}(G+\lambda I)^{-1}` by one fixed
+       Rademacher probe: the same fraction for a white error, the
+       acquisition's own blindness. ``unobservable_error_fraction`` above it
+       means the error sits in poorly conditioned (high g-factor) directions.
+       ``unobservable_error_metrics``.
+   * - ``unobservable_valid_fraction``
+     - higher = better
+     - Share of the batch's slices the two fractions above describe; a slice
+       below the :math:`\lambda` floor, with a non-positive-definite
+       ``noise_cov`` or a zero target is left out. 0 explains a ``nan``.
+       ``unobservable_error_metrics``.
    * - ``rep_variance``
      - lower = better
      - Half the mean squared difference between the model's outputs on two
@@ -517,6 +544,20 @@ step).
      - lower = better
      - ``reference_noise_corrected_mse`` minus ``rep_variance``: the
        estimator's squared bias per pixel. ``rep_bias_variance``.
+   * - ``rep_cross_error``
+     - lower = better
+     - Mean real inner product of the residuals against two repetitions the
+       model did not read: the error per pixel with no noise level and no coil
+       maps, unaffected by differences specific to one repetition. Valid when
+       the reference is the mean of exactly two repetitions, one of them
+       ``input_alt``. ``rep_bias_variance``.
+   * - ``rep_heldout_error``
+     - lower = better
+     - Squared distance to the third repetition alone: the error per pixel plus
+       one repetition's noise, a constant across arms. The column to read for a
+       model that takes ``input_alt`` as an input (``n2n_pairing:
+       kernel_source``). Same validity limit as ``rep_cross_error``.
+       ``rep_bias_variance``.
    * - ``nex_equivalent``
      - higher = better
      - The number of averaged repetitions whose noise energy equals the
@@ -553,6 +594,8 @@ step).
        Raises when the batch carries no maps; a one-virtual-coil arm keeps the
        RSS pair. ``sense_image_metrics``, which also owns the combine behind the
        ``sense_magnitude`` value of ``validation.scoring.output_transform``.
+       The value ``sense_weighted_magnitude`` keeps the coil weighting
+       :math:`\sum_c |S_c|^2` on both images instead of dividing by it.
 
 When ``validation.scoring.coil_manifold_projection: true`` the scored output is
 first projected onto the coil manifold, :math:`\hat{s}\hat{s}^{H}\hat{x}`; the
@@ -569,9 +612,10 @@ by the per-sample ``kspace_scale``; ``nullspace_r2r`` takes the input half of
 average precedes the projection, and the knob raises on any other
 ``data.target_mode``.
 
-``kspace_cold_diffusion`` validation calibrates its coil maps from the fully
-sampled reference, so its ``ifft_sense_adjoint`` image metrics, its zero-filled
-baseline and its measurement-aware metrics are scored with oracle maps. When
+``kspace_cold_diffusion`` validation calibrates its coil maps from the unmasked
+measured input, as training does, so its ``ifft_sense_adjoint`` image metrics,
+its zero-filled baseline and its measurement-aware metrics are scored with maps
+that see the whole ACS window, which a high-R rung may not acquire. When
 ``validation.scoring.measurement_maps: metrics`` is declared, each rung's
 prediction is scored a second time with maps calibrated from that rung's masked
 measurement (``estimate_smaps_from_measurement``, the estimator predict uses),
@@ -579,10 +623,109 @@ under ``val_<m>_measmaps``, ``val_zf_<m>_measmaps`` and, over the cascade,
 ``val_<m>_measmaps_mean`` and ``val_hfen_measmaps_vs_zf_mean``. The re-scored image
 metrics are ``psnr``, ``robust_mri_psnr``, ``hfen``, ``ssim`` and
 ``power_spectrum_consistency`` where the arm computes them. Both families share
-the oracle ``data_range``, so they differ only through the maps. The prediction
-is still conditioned on the oracle maps; ``val_measmaps_applied`` is 1 per scored
+the primary ``data_range``, so they differ only through the maps. The prediction
+is still conditioned on the unmasked-input maps; ``val_measmaps_applied`` is 1 per scored
 rung and 0 on a single-coil rung, which has no sensitivity profile and is
 skipped.
+
+Held-out repetition judge (``kspace_cold_diffusion``)
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+With ``data.emit_heldout_repetitions: true`` the M4Raw validation split also
+serves ``heldout_a`` (the last repetition other than the input), ``heldout_b``
+(the first; under ``val_target_mode: rep_pair`` that is the target) and the
+per-sample flag ``heldout_b_present``. A group with two repetitions (FLAIR) has
+no ``heldout_b``: it is zero-filled so batches collate, and the flag is False.
+The references are registered and phase-aligned to the input and cross the
+target's decompression and ``kspace_scale``. With :math:`\langle u,v\rangle_j=
+\operatorname{Re}\sum_{k\in j}\bar u_k v_k` over ring :math:`j` of ``ring_power``
+(measured or unmeasured acquirable bins), :math:`\mathbb E\langle y_a,y_b\rangle_j=P_j(x)`:
+
+.. list-table:: Held-out repetition judge
+   :header-rows: 1
+   :widths: 30 12 58
+
+   * - Metric
+     - Direction
+     - Definition / home
+   * - ``ring_heldout_slope_<ring>_<split>``
+     - report only (two-sided)
+     - :math:`\langle z,y_a\rangle_j/P_j(z)`: 1 for the posterior mean, below 1 for output no held-out acquisition confirms
+       (fabrication, retained input noise), above 1 for shrinkage.
+       ``heldout_ring_judge``.
+   * - ``ring_unsupported_power_<ring>_<split>``
+     - lower = better
+     - :math:`(P_j(z)-\langle z,y_a\rangle_j)/\langle y_a,y_b\rangle_j`: 0 for the
+       mean, :math:`V_j/P_j(x)` for an exact posterior sample.
+       ``heldout_ring_judge``.
+   * - ``ring_power_over_signal_<ring>_<split>``
+     - report only (two-sided)
+     - :math:`P_j(z)/\langle y_a,y_b\rangle_j`. ``heldout_ring_judge``.
+   * - ``ring_heldout_slope_dev_*``, ``ring_power_over_signal_dev_*``
+     - lower = better
+     - :math:`|r-1|` of the two report-only ratios: the forms to select on.
+   * - ``heldout_slope_dev_unmeasured``
+     - lower = better
+     - Mean over mid1, mid2 and high of ``ring_heldout_slope_dev_<ring>_unmeasured``, each
+       pooled over the pass; NaN when any ring is. The checkpoint selector of the
+       deterministic-mean arms. ``heldout_selector``.
+
+Every kind pools only the samples with ``heldout_b_present`` (three or more
+repetitions). On a 2-repetition group the one held-out repetition is the
+``rep_pair`` validation target, which the checkpoint selector reads, so **FLAIR
+has no independent judge under rep_pair** and contributes nothing.
+
+Each judge column is a ratio of sums. Beside it the seam emits
+``<name>_num``, ``<name>_den`` per scored slice and ``heldout_judge_slices``,
+and the validation pass
+(and its per-rung rows) reports numerator over denominator pooled over the whole
+pass (``pooled_ratio``; per-rung rows weight by ``heldout_judge_slices``), not the
+mean of per-batch ratios; the cascade ``_mean``
+is the mean of the pooled rungs. A pass with no eligible sample -- a FLAIR-only
+split -- reads NaN and is logged once. The configuration is refused at load when
+the knob or a judge metric sits on an arm whose ``model.model_type`` is not
+``kspace_cold_diffusion``, when a judge metric is declared without the knob, and
+when ``coils.processing_mode`` is anything but ``none`` or ``flatten``.
+``whitened_dc_residual`` is not registered yet: it returns with the
+:math:`\Sigma_n` wiring.
+
+**Selecting a checkpoint on the judge.** The deterministic posterior mean has slope 1 on
+the unmeasured bins of every ring, and :math:`z=c\,m` has slope :math:`1/c`, so
+``heldout_slope_dev_unmeasured`` rises for a shrunk (blurred) output and for an
+over-committed one alike. ``ring_unsupported_power`` is not a selector: it is negative for
+every :math:`c<1` and would keep the blurriest checkpoint. The rings are averaged after
+pooling rather than pooled together, so that over-commitment in one ring and shrinkage in
+another do not cancel. A ring with unmeasured bins but no prediction power has no slope and
+makes the value NaN instead of being dropped; early stopping ignores a NaN pass. On the
+``density_nested`` masks every ring keeps unmeasured bins at rungs 2, 8 and 32; a mask family
+that closes a ring at a validation rung makes every pass NaN and selects nothing, so the
+audit witness ``heldout_selector.rings_open`` (error) builds the arm's masks at its scored
+rungs and refuses that arm before launch. A pooled column that reaches
+``pool_ratio_columns`` without its ``_num``/``_den`` sums raises ``MissingSumsError``
+rather than keeping the mean of per-batch ratios; the report marks such a column unavailable. Declare
+the name in ``validation.scoring.compute`` with ``data.emit_heldout_repetitions: true`` and
+select with ``early_stopping.metric: val_heldout_slope_dev_unmeasured_mean`` and
+``mode: min`` (``metrics.best_metric_name`` must match). The estimate's noise floor grows
+as :math:`P_j(z)` falls, most in the high ring; the three constituent columns show which
+ring drives a selection.
+
+**Validation size.** ``validation.loader.num_batches`` × ``batch_size`` caps the number of
+validation *records*, spread evenly over the set (``strided_validation_subset``). On the
+M4Raw group route (``slice_level_records`` off) a record is one (subject, contrast) volume
+of 18 slices, ordered subject-major with contrasts FLAIR, T1, T2 (30 subjects, 90 groups in
+``multicoil_val``). Read from the code (group records, no depth crop, 5D to 4D flatten;
+the log line ``[5D→4D RESHAPE] Flattened input_batch: (2, ..., 18)`` confirms it on a run),
+``num_batches: 15`` at ``batch_size: 2`` is 30 groups (about 540 slices; 8 FLAIR, 14 T1,
+8 T2), so 22 subjects reach the judge. ``num_batches: 30`` lands on
+FLAIR and T2 only. Whole subjects need the whole set: ``num_batches: null`` (or 45 at
+batch 2), 90 groups and 1080 judge-eligible T1/T2 slices from 30 subjects.
+
+**Paired comparison.** Under ``validation.per_batch_rows: true`` (and
+``validation.loader.batch_size: 1``) each slice lands in ``logs/validation_batches.csv``
+with its ``_num``/``_den`` sums. ``spectramr report --exp-dir <cohort> --compare`` and the
+campaign evaluator pair two arms on slice identity and pool each subject's sums before
+the paired tests and the subject-resampling bootstrap CI (``per_subject_stats``), so a
+judge column is compared per subject as a ratio of sums, not as a mean of slice ratios.
 
 ---
 
@@ -645,7 +788,7 @@ and halve its range. On mixed-sign data that contract can still differ between
 two batch compositions; declare ``metrics.data_range`` to pin it.
 
 **How the image range is resolved.** ``resolve_image_data_range``
-(``core/metrics/evaluation_metrics.py``) is the one resolver for PSNR, SSIM and
+(``core/metrics/evaluation_metrics/image_data_range.py``) is the one resolver for PSNR, SSIM and
 ``clinical_ssim``, and for the fallback ``val_psnr`` the validation mixin writes
 when the metrics computer fails. It takes the first of three sources that
 applies, and the run log names the one it took (``[Metrics] image data_range``):
@@ -1286,6 +1429,32 @@ Relative error in k-space:
    \text{KSE} = \frac{\|\mathcal{F}(x) - \mathcal{F}(\hat{x})\|_2}{\|\mathcal{F}(x)\|_2}
 
 
+K-Space Error, combined and per coil
+------------------------------------
+
+**Registry names:** ``kspace_error_combined`` and ``kspace_error_per_coil`` — **Lower is better** ✗
+
+``kspace_error`` scores whichever complex image the scoring transform hands it. These two
+names fix the input. ``kspace_error_combined`` compares the spectrum of the one
+coil-combined image (``ifft_sense_adjoint``, ``sense_magnitude``,
+``sense_weighted_magnitude``, ``magnitude``) and
+refuses multi-coil input:
+
+.. math::
+
+   \text{KSE}_{\text{comb}} = \operatorname{mean}_k \lvert \mathcal{F}(\hat{x}) - \mathcal{F}(x) \rvert
+
+``kspace_error_per_coil`` compares every coil's spectrum (``ifft_magnitude``, or scoring
+domain ``kspace`` on multi-coil data) and refuses a single complex channel:
+
+.. math::
+
+   \text{KSE}_{\text{coil}} = \frac{1}{C}\sum_{c} \operatorname{mean}_k \lvert \mathcal{F}(\hat{x}_c) - \mathcal{F}(x_c) \rvert
+
+The M4Raw k-space filling cohort (``data.dataset_type: m4raw`` with
+``model.model_type: kspace_cold_diffusion``) must declare one of these; it is refused
+``kspace_error``. Other arms may use any of the three.
+
 Complex HFEN
 -------------
 
@@ -1801,6 +1970,14 @@ Full Registry Table
      - Generative
    * - ``kspace_error``
      - ``KSpaceError``
+     - ↓
+     - K-Space
+   * - ``kspace_error_combined``
+     - ``KSpaceErrorCombined``
+     - ↓
+     - K-Space
+   * - ``kspace_error_per_coil``
+     - ``KSpaceErrorPerCoil``
      - ↓
      - K-Space
    * - ``ktrans``

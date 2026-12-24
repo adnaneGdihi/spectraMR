@@ -9,10 +9,7 @@ Use the table of contents below to navigate.
 │   12   DataConsistencyConfig       hard / soft DC + noise sim  │
 │   93   CoilSensitivityConfig       ESPIRiT, calibration ACS    │
 │  146   KSpaceConfig                Hermitian, zero-pad recon   │
-│  190   RegularizationConfig        TV, wavelet, sparsity       │
-│  274   IterativeRefinementConfig   unrolled steps, DC weight   │
-│  314   PhaseCorrectionConfig       per-voxel phase fitting     │
-│  347   B0CorrectionConfig          B0 unwarping during recon   │
+│  190   RegularizationConfig        TV, wavelet                 │
 │  382   B0SimulationConfig          synthetic B0 augmentation   │
 │  423   MotionCorrectionConfig      runtime motion correction   │
 │  459   CompressedSensingConfig     CS sampling pattern + recon │
@@ -35,7 +32,12 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .enums import AccelerationSchedule, reject_log_schedule
 from .renames import reject_renamed_keys
-from .severity_axes import SeverityAxis, reject_severity_overlap
+from .severity_axes import (
+    SeverityAxis,
+    reject_degradation_range_bounds,
+    reject_severity_overlap,
+)
+from .theta_prior import ThetaPriorConfig
 
 
 class DataConsistencyConfig(BaseModel):
@@ -121,8 +123,9 @@ class DataConsistencyConfig(BaseModel):
         description="Apply data consistency every N iterations",
     )
     method: str = Field(
-        default="projection_2d_consistency",
-        description="Method for data consistency: projection_2d_consistency, adaptive_soft_dc, etc.",
+        default="hard",
+        description="Method for data consistency; one of VALID_DC_METHODS in "
+        "spectramr.infrastructure.physics.data_consistency (e.g. hard, soft).",
     )
     train_noise_level: float = Field(
         default=0.0,
@@ -153,6 +156,22 @@ class DataConsistencyConfig(BaseModel):
         "(_apply_observed_dc) never added noise — so a non-zero value here made "
         "training and the path that reports the numbers two different mechanisms.",
     )
+    noise_sigma_source: Literal["estimate", "committed", "whitened"] = Field(
+        default="estimate",
+        description="Where a Wiener DC layer ('wiener_gain', 'noise_adaptive') gets the "
+        "measurement noise level it weighs each measured bin's power against. "
+        "'estimate' (default) takes the median power of the outermost 10% of the "
+        "MEASURED bins; on a disc or point mask those bins are the signal-rich rim, "
+        "which inflated sigma^2 5-26x in a synthetic check and lowered trust in the "
+        "measurement. 'committed' uses the measured M4Raw single-repetition covariance "
+        "(infrastructure.physics.m4raw_noise), coil-mean, divided by each sample's "
+        "kspace_scale: M4Raw only (4 coils), and a batch without kspace_scale raises. "
+        "'whitened' is unit noise per coil divided by kspace_scale, for k-space the coil "
+        "whitening transform has whitened (any coil count); it requires "
+        "data.coils.whitening.enabled, and that requires it. 'whitened_guard' accepts 'committed' (clamp in the "
+        "committed covariance's basis) or 'whitened' (identity basis). Inert under every "
+        "other method.",
+    )
     noise_type: str = Field(
         default="gaussian",
         description="Noise model for the simulated acquisition noise. Only "
@@ -164,6 +183,31 @@ class DataConsistencyConfig(BaseModel):
         "is declared. Read by 'hard' DC and the SimpleDataConsistency fallback; "
         "the soft/learned methods build layers that take no noise parameters.",
     )
+    guard_radius: float | None = Field(
+        default=None,
+        description="Clamp radius c of 'method: whitened_guard', in whitened noise "
+        "standard deviations: each measured bin's residual k_pred - y is whitened by the "
+        "noise basis of noise_sigma_source (the committed M4Raw covariance, or the identity "
+        "on whitened k-space) at the sample's noise level and every whitened channel "
+        "is clamped to |w_c| <= c; nothing is blended. c = 3 binds on e^-9 ~ 1.2e-4 of pure "
+        "noise channels. Refused here under any other method; whitened_guard's builder "
+        "requires it (finite, > 0), along with a committed or whitened noise_sigma_source "
+        "and linear k-space.",
+    )
+
+    @model_validator(mode="after")
+    def _guard_radius_belongs_to_whitened_guard(self) -> "DataConsistencyConfig":
+        if self.method != "whitened_guard" and self.guard_radius is not None:
+            raise ValueError(
+                f"physics.data_consistency.guard_radius is read only by method: whitened_guard, "
+                f"not {self.method!r}."
+            )
+        return self
+
+
+#: The DC defaults every ``model_kwargs`` reader falls back to, owned by the schema fields above.
+DEFAULT_DC_METHOD: str = DataConsistencyConfig.model_fields["method"].default
+DEFAULT_DC_NOISE_SIGMA_SOURCE: str = DataConsistencyConfig.model_fields["noise_sigma_source"].default
 
 
 class CoilSensitivityConfig(BaseModel):
@@ -199,11 +243,6 @@ class CoilSensitivityConfig(BaseModel):
     estimation_type: str = Field(
         default="dynamic",
         description="Type of estimation: dynamic (per-volume), static (per-dataset), or hybrid",
-    )
-    calibration_region_size: int = Field(
-        default=24,
-        ge=4,
-        description="Size of calibration region for sensitivity estimation",
     )
     num_threads: int = Field(
         default=4,
@@ -285,6 +324,11 @@ class RegularizationConfig(BaseModel):
         "frozen": True,
     }
 
+    # The unread sparsity fields are refused here; records in removals.py.
+    _reject_renamed = model_validator(mode="before")(
+        classmethod(reject_renamed_keys("physics.regularization"))  # type: ignore[arg-type]
+    )
+
     # Total Variation (TV) regularization
     enable_tv: bool = Field(
         default=False,
@@ -320,21 +364,6 @@ class RegularizationConfig(BaseModel):
         description="Number of wavelet decomposition levels",
     )
 
-    # Sparsity regularization
-    enable_sparsity: bool = Field(
-        default=False,
-        description="Enable sparsity regularization",
-    )
-    sparsity_weight: float = Field(
-        default=0.001,
-        ge=0,
-        description="Weight for sparsity regularization",
-    )
-    sparsity_type: str = Field(
-        default="l1",
-        description="Sparsity type: l1, l0, or log",
-    )
-
     # Additional regularization fields (added for schema compliance)
     physics_penalty_weight: float = Field(
         default=0.0,
@@ -345,122 +374,6 @@ class RegularizationConfig(BaseModel):
         default=0.0,
         ge=0,
         description="Weight for L2 penalty regularization",
-    )
-
-
-class IterativeRefinementConfig(BaseModel):
-    """Iterative refinement configuration.
-
-    Iterative refinement applies the trained model multiple times
-    with data consistency corrections between iterations.
-
-    Example:
-        >>> iter_config = IterativeRefinementConfig(
-        ...     enabled=True,
-        ...     num_steps=3,
-        ...     dc_weight=1.0,
-        ... )
-    """
-
-    model_config = {
-        "protected_namespaces": (),
-        "extra": "ignore",
-        "frozen": True,
-    }
-
-    enabled: bool = Field(
-        default=False,
-        description="Enable iterative refinement during inference",
-    )
-    num_steps: int = Field(
-        default=1,
-        ge=1,
-        description="Number of refinement iterations",
-    )
-    dc_weight: float = Field(
-        default=1.0,
-        ge=0,
-        description="Weight for data consistency in refinement iterations",
-    )
-    residual_learning: bool = Field(
-        default=False,
-        description="Use residual learning (learn updates rather than direct reconstruction)",
-    )
-
-
-class PhaseCorrectionConfig(BaseModel):
-    """Phase correction configuration.
-
-    Phase errors can occur in MRI due to B0 inhomogeneity, motion, etc.
-    Phase correction attempts to estimate and correct these errors.
-
-    Example:
-        >>> phase_config = PhaseCorrectionConfig(
-        ...     enable_phase_estimation=True,
-        ...     estimation_method="voxel_wise",
-        ... )
-    """
-
-    model_config = {
-        "protected_namespaces": (),
-        "extra": "ignore",
-        "frozen": True,
-    }
-
-    enable_phase_estimation: bool = Field(
-        default=False,
-        description="Estimate and correct phase errors",
-    )
-    estimation_method: str = Field(
-        default="voxel_wise",
-        description="Phase estimation method: voxel_wise, region_wise, or global",
-    )
-    phase_smoothing: bool = Field(
-        default=True,
-        description="Apply spatial smoothing to estimated phase",
-    )
-
-
-# Deprecated spelling (doubled ``n``). The YAML key is ``phase_correction`` (a
-# field, unaffected by the class rename), so this alias is a pure import-compat
-# shim for any external code referencing the old class name. Silent by design:
-# a ``DeprecationWarning`` from ``spectramr.*`` is promoted to a test error, so it
-# cannot be a warning. Remove 2026-08. WS-1 round-2 closure (2026-07-02).
-PhaseCorrectionnConfig = PhaseCorrectionConfig
-
-
-class B0CorrectionConfig(BaseModel):
-    """B0 field inhomogeneity correction configuration.
-
-    B0 inhomogeneity causes frequency shifts and image distortions
-    that can be partially corrected.
-
-    Example:
-        >>> b0_config = B0CorrectionConfig(
-        ...     enable_b0_correction=True,
-        ...     num_shim_orders=2,
-        ... )
-    """
-
-    model_config = {
-        "protected_namespaces": (),
-        "extra": "ignore",
-        "frozen": True,
-    }
-
-    enable_b0_correction: bool = Field(
-        default=False,
-        description="Apply B0 field inhomogeneity correction",
-    )
-    num_shim_orders: int = Field(
-        default=2,
-        ge=0,
-        le=3,
-        description="Number of shim orders (0-3) for B0 correction",
-    )
-    estimate_from_data: bool = Field(
-        default=True,
-        description="Estimate B0 map from acquired data",
     )
 
 
@@ -553,7 +466,6 @@ class CompressedSensingConfig(BaseModel):
         ...     enabled=True,
         ...     sampling_pattern="cartesian",
         ...     sparsity_transform="wavelet",
-        ...     reconstruction_algorithm="iterative_soft_thresh",
         ... )
     """
 
@@ -562,6 +474,11 @@ class CompressedSensingConfig(BaseModel):
         "extra": "ignore",
         "frozen": True,
     }
+
+    # `reconstruction_algorithm` was never read; refused here, record in removals.py.
+    _reject_renamed = model_validator(mode="before")(
+        classmethod(reject_renamed_keys("physics.compressed_sensing"))  # type: ignore[arg-type]
+    )
 
     enabled: bool = Field(
         default=False,
@@ -579,10 +496,6 @@ class CompressedSensingConfig(BaseModel):
     sparsity_transform: str = Field(
         default="wavelet",
         description="Sparsity domain: wavelet, dictionary, total_variation, fourier",
-    )
-    reconstruction_algorithm: str = Field(
-        default="iterative_soft_thresh",
-        description="Reconstruction method: iterative_soft_thresh, ista, fista, admm, prox_grad",
     )
     num_iterations: int = Field(
         default=10,
@@ -615,6 +528,17 @@ class CompressedSensingConfig(BaseModel):
     )
 
 
+#: The advertised ``physics.pinn.pde_type`` set: ``laplace``/``helmholtz`` run in the PINN
+#: sensitivity strategy, the rest are the residuals ``get_pde`` builds for the reconstruction PINN.
+PINN_PDE_TYPES: tuple[str, ...] = (
+    "laplace",
+    "helmholtz",
+    "wave_equation",
+    "bloch_equation",
+    "maxwell_regularizer",
+)
+
+
 class PINNConfig(BaseModel):
     """Physics-Informed Neural Network (PINN) configuration.
 
@@ -642,7 +566,11 @@ class PINNConfig(BaseModel):
     )
     pde_type: str = Field(
         default="wave_equation",
-        description="Type of PDE: wave_equation, bloch_equation",
+        description=(
+            "Type of PDE: laplace, helmholtz (PINN sensitivity strategy; helmholtz needs "
+            "k_sq > 0 on the helmholtz_pde loss entry), wave_equation, bloch_equation, "
+            "maxwell_regularizer"
+        ),
     )
     boundary_condition: str = Field(
         default="dirichlet",
@@ -657,6 +585,14 @@ class PINNConfig(BaseModel):
         default=0.1,
         ge=0.0,
         description="Weight for PDE residual loss",
+    )
+    lambda_pde_max: float | None = Field(
+        default=None,
+        ge=0.0,
+        description=(
+            "Cap on the adaptive PDE weight (PINN sensitivity strategy); None caps it at "
+            "losses.pinn.lambda_pde"
+        ),
     )
 
     # ==================== PINN TRAINING HYPERPARAMETERS ====================
@@ -680,6 +616,13 @@ class PINNConfig(BaseModel):
         description="Save sensitivity map visualizations every N epochs",
     )
 
+    @field_validator("pde_type")
+    @classmethod
+    def _pde_type_is_advertised(cls, value: str) -> str:
+        if value.lower() not in PINN_PDE_TYPES:
+            raise ValueError(f"physics.pinn.pde_type={value!r} is not one of {list(PINN_PDE_TYPES)}")
+        return value
+
 
 class BlochSimulationConfig(BaseModel):
     """Bloch simulation configuration.
@@ -689,8 +632,6 @@ class BlochSimulationConfig(BaseModel):
     Example:
         >>> bloch_config = BlochSimulationConfig(
         ...     enabled=True,
-        ...     target_tr=3000.0,
-        ...     target_te=100.0,
         ... )
     """
 
@@ -700,19 +641,14 @@ class BlochSimulationConfig(BaseModel):
         "frozen": True,
     }
 
+    # `target_te`/`target_tr` were never read; refused here, records in removals.py.
+    _reject_renamed = model_validator(mode="before")(
+        classmethod(reject_renamed_keys("physics.bloch_simulation"))  # type: ignore[arg-type]
+    )
+
     enabled: bool = Field(
         default=False,
         description="Enable Bloch simulation",
-    )
-    target_tr: float = Field(
-        default=3000.0,
-        ge=0.0,
-        description="Target Repetition Time (TR) in ms",
-    )
-    target_te: float = Field(
-        default=100.0,
-        ge=0.0,
-        description="Target Echo Time (TE) in ms",
     )
 
 
@@ -873,6 +809,11 @@ class DigitalTwinConfig(BaseModel):
         "frozen": True,
     }
 
+    # Retired keys are refused here, not ignored under extra="ignore" (removals.py).
+    _reject_renamed = model_validator(mode="before")(
+        classmethod(reject_renamed_keys("physics.digital_twin"))  # type: ignore[arg-type]
+    )
+
     enabled: bool = Field(
         default=False,
         description="Enable the Digital Twin simulator during training",
@@ -907,8 +848,16 @@ class DigitalTwinConfig(BaseModel):
         description="Dictionary mapping degradation type to its (min, max) multiplier range",
     )
 
+    @field_validator("degradation_ranges")
+    @classmethod
+    def _ranges_remap_into_unit_interval(
+        cls, v: dict[str, tuple[float, float]]
+    ) -> dict[str, tuple[float, float]]:
+        reject_degradation_range_bounds(v)
+        return v
+
     # ── Severity ramp over diffusion timesteps ──
-    # The counterpart of undersampling's acceleration_schedule. Until these
+    # The counterpart of undersampling's schedule_type. Until these
     # existed, degradation_ranges was remapped from the corruption factor
     # LINEARLY and there was no way to say otherwise -- the ramp shape was a
     # hardcoded assumption rather than a declared one.
@@ -917,7 +866,7 @@ class DigitalTwinConfig(BaseModel):
         description=(
             "Shape of the severity ramp over diffusion timesteps, applied to every "
             "axis unless overridden per-axis. Same vocabulary as "
-            "undersampling.acceleration_schedule -- linear, polynomial, power_law, "
+            "undersampling.schedule_type -- linear, polynomial, power_law, "
             "exponential, step -- because it is the same ramp, on severity instead "
             "of acceleration. 'linear' (the default) is the identity and reproduces "
             "the behaviour of every config written before this field existed. "
@@ -938,6 +887,7 @@ class DigitalTwinConfig(BaseModel):
             "static at full strength, so a schedule on it could never fire."
         ),
     )
+
     @field_validator("degradation_schedule", "degradation_schedules")
     @classmethod
     def _no_log_schedule(cls, v: Any) -> Any:
@@ -973,18 +923,42 @@ class DigitalTwinConfig(BaseModel):
         )
         return self
 
-    # ── Marker configuration ──
     @model_validator(mode="after")
-    def _severity_schedules_can_fire(self) -> "DigitalTwinConfig":
-        """A per-axis schedule that names an unknown or static axis is an unread knob.
+    def _voxel_spacing_matches_its_source(self) -> "DigitalTwinConfig":
+        declared = self.voxel_spacing_mm
+        if self.voxel_spacing_source == "declared":
+            if declared is None or min(declared) <= 0:
+                raise ValueError(
+                    "physics.digital_twin.voxel_spacing_source: declared needs "
+                    "voxel_spacing_mm: [row_mm, col_mm], both positive"
+                )
+        elif declared is not None:
+            raise ValueError(
+                "physics.digital_twin.voxel_spacing_mm is set while voxel_spacing_source is "
+                "'header', which reads the loader's per-sample size; set "
+                "voxel_spacing_source: declared to use it"
+            )
+        return self
 
-        Both failures are silent otherwise: an unknown key is simply never looked
-        up, and an axis absent from ``progressive_degradations`` is held at
-        effective cf 1.0 by ``_get_effective_cf``, so its ramp shape is never
-        consulted. Validate against ``known_degradation_axes()`` rather than a
-        hand-written set, so a newly registered degradation is legal the day it
-        lands (pitfall #15).
-        """
+    @model_validator(mode="after")
+    def _undersampling_declares_mask_axis(self) -> "DigitalTwinConfig":
+        """An undersampling twin must name the axis its line mask drops (non-negotiable 3)."""
+        undersamples = self.enable_undersampling and (
+            self.acceleration > 1.0 or self.ood_acceleration_range is not None
+        )
+        if undersamples and self.mask_axis is None:
+            raise ValueError(
+                "physics.digital_twin.mask_axis is unset while the twin undersamples "
+                "(enable_undersampling: true). Declare mask_axis: 'phase' or 'readout' "
+                "(resolved through data.acquisition.phase_encode_axis). The former unset "
+                "default masked rows (dim -2), which is the readout on M4Raw T1/T2/FLAIR "
+                "data, so it is no longer inferred."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _ood_range_has_an_in_distribution_rate(self) -> "DigitalTwinConfig":
+        """An out-of-distribution acceleration range needs an undersampling twin below it."""
         if self.ood_acceleration_range is not None:
             # Both conditions live on this block, so this validator is their one
             # owner; the witness ``ood_acceleration_range_is_read`` keeps only the
@@ -1003,19 +977,25 @@ class DigitalTwinConfig(BaseModel):
                     "to be out of. Declare enable_undersampling: true (with the training "
                     "acceleration) or delete the range."
                 )
-        if not self.degradation_schedules:
-            return self
-        from spectramr.infrastructure.physics.digital_twin_simulator import (
-            known_degradation_axes,
-        )
+            in_distribution = [r for r in self.ood_acceleration_range if r <= self.acceleration]
+            if in_distribution:
+                raise ValueError(
+                    f"physics.digital_twin.ood_acceleration_range rungs {in_distribution} do "
+                    f"not exceed the training acceleration {self.acceleration:g}, so they are "
+                    "not out of distribution. Declare rungs above it."
+                )
+        return self
 
-        known = known_degradation_axes()
-        unknown = sorted(k for k in self.degradation_schedules if k not in known)
-        if unknown:
-            raise ValueError(
-                f"degradation_schedules names unknown axes {unknown}. Valid: {sorted(known)}."
-            )
-        if self.progressive_degradations:
+    @model_validator(mode="after")
+    def _schedules_name_progressive_axes(self) -> "DigitalTwinConfig":
+        """A schedule on an axis held static by ``progressive_degradations`` is an unread knob.
+
+        An axis absent from a non-empty ``progressive_degradations`` is held at effective
+        cf 1.0 by ``_get_effective_cf``, so its ramp shape is never consulted. Whether a
+        key names a known axis is registry-dependent and owned by
+        ``infrastructure.physics.twin_levels.validate_degradation_knobs``.
+        """
+        if self.degradation_schedules and self.progressive_degradations:
             static = sorted(
                 k for k in self.degradation_schedules if k not in self.progressive_degradations
             )
@@ -1029,6 +1009,7 @@ class DigitalTwinConfig(BaseModel):
                 )
         return self
 
+    # ── Marker configuration ──
     marker_type: Literal["gaussian", "cross", "none"] = Field(
         default="gaussian",
         description=(
@@ -1090,6 +1071,13 @@ class DigitalTwinConfig(BaseModel):
         description="When apply_as_transform is on, skip VF marker embedding "
         "(markers are a VF concept). Off → embed markers in the data transform.",
     )
+    theta_prior: ThetaPriorConfig | None = Field(
+        default=None,
+        description="Randomisation prior over the twin's severity axes: per axis a family "
+        "(uniform, log_uniform, choice, fixed) and bounds on the multiplier of its base knob, "
+        "drawn once per training step. None (default) draws nothing and trains at the "
+        "configured levels. Its hash is stamped into every checkpoint manifest.",
+    )
     motion_severity: float = Field(
         default=1.0,
         ge=0.0,
@@ -1108,11 +1096,14 @@ class DigitalTwinConfig(BaseModel):
         # default now declare it explicitly, so nothing changed for them.
         description="Enable motion corruption",
     )
-    max_translation: float = Field(
+    max_translation_mm: float = Field(
         default=5.0,
         ge=0.0,
         le=30.0,
-        description="Max rigid translation in pixels",
+        description=(
+            "Max rigid translation in millimetres; the twin converts it to pixels with the "
+            "resolved in-plane voxel size (voxel_spacing_source)."
+        ),
     )
     max_rotation: float = Field(
         default=0.05,
@@ -1120,11 +1111,30 @@ class DigitalTwinConfig(BaseModel):
         le=0.5,
         description="Max rigid rotation in radians",
     )
-    motion_amplitude: float = Field(
+    motion_amplitude_mm: float = Field(
         default=3.0,
         ge=0.0,
         le=20.0,
-        description="Peak displacement for periodic/random_shot/elastic motion (pixels)",
+        description=(
+            "Peak displacement for periodic/random_shot/elastic motion, in millimetres "
+            "(converted to pixels like max_translation_mm)."
+        ),
+    )
+    voxel_spacing_source: Literal["header", "declared"] = Field(
+        default="header",
+        description=(
+            "Where the in-plane voxel size (mm) that turns the motion knobs into pixels "
+            "comes from: 'header' is the per-sample size the loader stamps from the file's "
+            "ISMRMRD header, 'declared' is voxel_spacing_mm. Without a stamped size the twin "
+            "uses 1.0 mm and says so (WARNING and provenance fov_source: default_1mm)."
+        ),
+    )
+    voxel_spacing_mm: tuple[float, float] | None = Field(
+        default=None,
+        description=(
+            "(row, col) voxel size in mm; required when voxel_spacing_source is 'declared', "
+            "refused when it is 'header'."
+        ),
     )
     motion_frequency: float = Field(
         default=2.0,
@@ -1140,15 +1150,24 @@ class DigitalTwinConfig(BaseModel):
     )
 
     # ── SNR / Noise ──
+    # Power-SNR equivalents (-10*log10 2) of the former amplitude defaults 10 and 25 dB, so an
+    # arm on the defaults realises the noise it did before the twin adopted power SNR.
     snr_min: float = Field(
-        default=10.0,
+        default=6.9897,
         ge=1.0,
-        description="Minimum target SNR in dB",
+        description="Minimum target power SNR in dB (signal power over complex noise power)",
     )
     snr_max: float = Field(
-        default=25.0,
+        default=21.9897,
         ge=1.0,
-        description="Maximum target SNR in dB",
+        description="Maximum target power SNR in dB (signal power over complex noise power)",
+    )
+    noise_covariance: Literal["white", "committed_m4raw"] = Field(
+        default="white",
+        description="Coil correlation of the receiver noise. white: independent per channel. "
+        "committed_m4raw: the measured 4-coil M4Raw covariance at the same mean per-coil "
+        "power; needs 4-coil k-space and refuses a coil-less volume. Stamped into the twin's "
+        "provenance.",
     )
 
     # ── B0 / B1 ──
@@ -1198,16 +1217,30 @@ class DigitalTwinConfig(BaseModel):
             "Which k-space lines the undersampling mask drops: 'phase' (the "
             "phase-encode lines) or 'readout'. Resolved through "
             "data.acquisition.phase_encode_axis, and required to be declared when "
-            "set. Unset keeps the historical row (dim -2) mask, which is the readout "
-            "on M4Raw T1/T2/FLAIR data, so any arm that means phase-encode "
-            "undersampling must set 'phase'."
+            "set. Required whenever the twin undersamples (enable_undersampling with "
+            "acceleration > 1 or an ood_acceleration_range): the historical unset "
+            "default masked rows (dim -2), which is the readout on M4Raw "
+            "T1/T2/FLAIR data, so an unset axis is refused at load."
+        ),
+    )
+    center_fraction: float = Field(
+        default=0.08,
+        gt=0.0,
+        lt=1.0,
+        description=(
+            "Fraction of the mask's lines in the always-acquired ACS centre. It floors "
+            "the kept lines, so the highest realisable acceleration is "
+            "N / int(N * center_fraction) for N lines along the masked axis (12.8x at "
+            "N=256, 0.08); the twin refuses `acceleration` or an "
+            "`ood_acceleration_range` rung above that cap."
         ),
     )
     ood_acceleration_range: list[float] | None = Field(
         default=None,
         description=(
             "Out-of-distribution accelerations the twin-driven validation step "
-            "re-scores at, each above 1.0 and strictly ascending, e.g. [16.0, 32.0]. "
+            "re-scores at, strictly ascending, each above `acceleration` and at most the "
+            "cap `center_fraction` allows (see there), e.g. [10.0, 12.0] at N=256. "
             "For every entry R the twin undersamples at R instead of `acceleration`, "
             "the model is run again and the scores are written as "
             "`val_ood_{R}x_<metric>` beside the in-distribution `val_<metric>`; "
@@ -1231,7 +1264,7 @@ class DigitalTwinConfig(BaseModel):
         if len(value) == 0:
             raise ValueError(
                 "physics.digital_twin.ood_acceleration_range is empty; delete the key "
-                "or list the accelerations to re-score at, e.g. [16.0, 32.0]."
+                "or list the accelerations to re-score at, e.g. [10.0, 12.0]."
             )
         for index, entry in enumerate(value):
             if entry <= 1.0:
@@ -1262,11 +1295,16 @@ class DigitalTwinConfig(BaseModel):
         default=False,
         description="Enable fat-water chemical shift displacement",
     )
-    chemical_shift_pixels: float = Field(
-        default=3.0,
+    chemical_shift_hz: float = Field(
+        default=1171.875,
         ge=0.0,
-        le=15.0,
-        description="Chemical shift displacement in pixels along readout",
+        le=6000.0,
+        description=(
+            "Fat-water frequency offset in Hz. The shift in pixels is Hz x N_readout x dwell "
+            "(b0_dwell_time, or the declared scanner profile's), at the native readout length; "
+            "the default is 3 px at N=256 and the default dwell, and differs in pixels at "
+            "other matrix sizes."
+        ),
     )
 
     # ── Eddy currents ──
@@ -1415,6 +1453,15 @@ class ConcomitantFieldConfig(BaseModel):
         default=None,
         description="URI of an explicit gradient waveform. None → trapezoid assumed.",
     )
+    voxel_size_mm: tuple[float, float, float] = Field(
+        default=(1.0, 1.0, 1.0),
+        description="Voxel size (mm) the concomitant phasor is evaluated on.",
+    )
+    readout_time_s: float = Field(
+        default=1e-3,
+        gt=0.0,
+        description="Readout duration (s) the concomitant phase accumulates over.",
+    )
 
 
 class RelaxationPriorsConfig(BaseModel):
@@ -1472,6 +1519,9 @@ class CoilEstimationConfig(BaseModel):
     enabled: bool = True
     kernel_size: int = Field(default=6, ge=1)
     acs_size: int = Field(default=24, ge=1)
+    # Conditioning maps of k-space cold diffusion: the input's full ACS (the behaviour
+    # before this knob), or only k-space every mask of the ladder keeps (calibration_core).
+    calibration_region: Literal["full_input_acs", "guaranteed_core"] = "full_input_acs"
     eigen_threshold: float = Field(default=0.95, gt=0, le=1)
     maps_path: str | None = None
 
@@ -1585,11 +1635,12 @@ class SubvoxelRegistrationConfig(BaseModel):
             "modulo one period; 0.35 gives 23% occupancy and 0.003 px."
         ),
     )
-    marker_seed: int = Field(
-        default=0,
+    marker_seed: int | None = Field(
+        default=None,
         description=(
-            "Seeds the jitter draw. The fiducial is an ABSOLUTE reference, so it "
-            "must be byte-identical across runs, processes and nodes."
+            "Deprecated alias of run.seeds.marker (24 arms set it, so it is kept; setting both "
+            "raises). Seeds the jitter draw. The fiducial is an ABSOLUTE reference, so it "
+            "must be byte-identical across runs, processes and nodes; unset = the stream's 0."
         ),
     )
     max_shift_px: float = Field(
@@ -1634,7 +1685,7 @@ class SubvoxelRegistrationConfig(BaseModel):
         description=(
             "Resolution the marker must remain VISIBLE at, per axis, in mm. "
             "Setting this switches the fiducial to physical units. It is not the "
-            "sampling grid: preprocess_ulf_paired.py resamples the 64mT volume "
+            "sampling grid: the since-removed preprocess_ulf_paired.py resampled the 64mT volume "
             "onto the 3T grid, so the stored spacing is 0.22-0.49 mm while the "
             "64mT scanner resolved 1.6-1.7 mm in-plane. Sizing the marker against "
             "the grid makes it 3-7x too fine to survive in the ULF channel, i.e. "
@@ -2203,6 +2254,10 @@ def subvoxel_input_channels(macq: Any) -> int:
     return int(macq.n_frames) * per_frame + int(bool(getattr(psf, "enabled", False)))
 
 
+#: The multi-acquisition methods whose synthesis reads ``b1_range`` (a B1 transmit field).
+MACQ_B1_METHODS: tuple[str, ...] = ("double_angle", "afi", "bloch_siegert", "mrf")
+
+
 class MultiAcquisitionConfig(BaseModel):
     """Faithful multi-acquisition synthesis for VF field-mapping arms.
 
@@ -2385,6 +2440,50 @@ class MultiAcquisitionConfig(BaseModel):
             "on super-resolution arms."
         ),
     )
+
+    b1_range: tuple[float, float] | None = Field(
+        default=None,
+        description=(
+            "Range (lo, hi) of the smooth B1 transmit scale the simulator draws. "
+            "Read by double_angle / afi / bloch_siegert (null = (0.7, 1.3)) and mrf "
+            "(null = no B1 inhomogeneity, B1 = 1). Refused on any other method. A "
+            "held-out severity level s scales the deviation from 1."
+        ),
+    )
+    temporal_noise_std: float | None = Field(
+        default=None,
+        gt=0.0,
+        description=(
+            "lowrank_temporal only: std of the Gaussian noise on the multi-echo "
+            "series, as a fraction of the clean series' std (null = 0.1). A held-out "
+            "severity level s multiplies it."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _b1_range_is_read_and_positive(self) -> "MultiAcquisitionConfig":
+        if self.b1_range is None:
+            return self
+        lo, hi = self.b1_range
+        if self.method not in MACQ_B1_METHODS:
+            raise ValueError(
+                f"physics.multi_acquisition.b1_range is read only by {list(MACQ_B1_METHODS)}, "
+                f"not method={self.method!r}."
+            )
+        if not (0.0 < lo <= hi):
+            raise ValueError(
+                f"physics.multi_acquisition.b1_range={self.b1_range} needs 0 < lo <= hi."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _temporal_noise_std_is_read(self) -> "MultiAcquisitionConfig":
+        if self.temporal_noise_std is not None and self.method != "lowrank_temporal":
+            raise ValueError(
+                "physics.multi_acquisition.temporal_noise_std is read only by "
+                f"lowrank_temporal, not method={self.method!r}."
+            )
+        return self
 
     @model_validator(mode="after")
     def _require_method_when_enabled(self) -> "MultiAcquisitionConfig":
@@ -2662,6 +2761,11 @@ class PhysicsConfigSchema(BaseModel):
         "frozen": True,
     }
 
+    # Unread blocks removed on 2026-11-13 are refused here; records in removals.py.
+    _reject_renamed = model_validator(mode="before")(
+        classmethod(reject_renamed_keys("physics"))  # type: ignore[arg-type]
+    )
+
     # Data consistency
     data_consistency: DataConsistencyConfig = Field(
         default_factory=DataConsistencyConfig,
@@ -2690,24 +2794,6 @@ class PhysicsConfigSchema(BaseModel):
     regularization: RegularizationConfig = Field(
         default_factory=RegularizationConfig,
         description="Spatial regularization configuration",
-    )
-
-    # Iterative refinement
-    iterative_refinement: IterativeRefinementConfig = Field(
-        default_factory=IterativeRefinementConfig,
-        description="Iterative refinement configuration",
-    )
-
-    # Phase correction
-    phase_correction: PhaseCorrectionConfig = Field(
-        default_factory=PhaseCorrectionConfig,
-        description="Phase error correction configuration",
-    )
-
-    # B0 correction
-    b0_correction: B0CorrectionConfig = Field(
-        default_factory=B0CorrectionConfig,
-        description="B0 field inhomogeneity correction configuration",
     )
 
     # B0 simulation (for training augmentation)
@@ -2808,10 +2894,6 @@ __all__ = [
     "CoilSensitivityConfig",
     "KSpaceConfig",
     "RegularizationConfig",
-    "IterativeRefinementConfig",
-    "PhaseCorrectionConfig",
-    "PhaseCorrectionnConfig",  # deprecated alias (doubled-n typo); remove 2026-08
-    "B0CorrectionConfig",
     "B0SimulationConfig",
     "MotionCorrectionConfig",
     "CompressedSensingConfig",

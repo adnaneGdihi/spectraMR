@@ -1,3 +1,4 @@
+import pytest
 import torch
 
 from spectramr.models.diffusion.simple_diffusion_process import SimpleDiffusionProcess
@@ -39,3 +40,17 @@ class TestSimpleDiffusionProcess:
 
         pred_noise = diff.predict_noise(x, t)
         assert pred_noise.shape == x.shape
+
+
+@pytest.mark.parametrize("dim", [8, 16, 33, 64, 128])
+def test_timestep_embedding_bit_identical_to_pre_shared_ladder(dim):
+    import torch
+
+    from spectramr.models.diffusion.simple_diffusion_process import SimpleDiffusionProcess
+    half = dim // 2
+    t = torch.linspace(0.0, 999.0, 5)
+    freqs = torch.exp(torch.arange(half) * -(torch.log(torch.tensor(10000.0)) / (half - 1)))
+    args = t[:, None] * freqs[None, :]
+    want = torch.cat([torch.sin(args), torch.cos(args)], dim=-1)
+    got = SimpleDiffusionProcess._get_timestep_embedding(None, t, dim)
+    assert torch.equal(got[:, : 2 * half], want)

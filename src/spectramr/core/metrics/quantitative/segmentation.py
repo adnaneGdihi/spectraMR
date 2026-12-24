@@ -17,6 +17,8 @@ from typing import Protocol, runtime_checkable
 
 import torch
 
+from spectramr.core.quantile import robust_quantile
+
 
 @runtime_checkable
 class ISegmenter(Protocol):
@@ -53,7 +55,7 @@ class LabelDiceBackend:
         # mostly-background brain MRI a global-quantile scheme ties the lower edges to
         # 0 and collapses classes 1..k to empty (a degenerate proxy that would mask
         # hallucination); foreground-only quantiles avoid that.
-        qs = torch.linspace(0.0, 1.0, self.n_classes + 1, device=x.device, dtype=x.dtype)[1:-1]
+        qs = torch.linspace(0.0, 1.0, self.n_classes + 1, dtype=x.dtype)[1:-1].tolist()
         labels = torch.zeros_like(x, dtype=torch.long)
         for i in range(b):
             xi = x[i]
@@ -62,7 +64,7 @@ class LabelDiceBackend:
                 continue
             fg_vals = xi[fg]
             if fg_vals.max() > fg_vals.min():
-                edges = torch.quantile(fg_vals, qs)
+                edges = robust_quantile(fg_vals, qs)
                 edges = torch.cummax(edges, dim=0).values  # monotone non-decreasing
                 eps = (fg_vals.max() - fg_vals.min()) * 1e-4 + 1e-8
                 for k in range(1, edges.numel()):  # force strictly increasing

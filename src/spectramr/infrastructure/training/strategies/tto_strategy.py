@@ -20,16 +20,23 @@ Reference:
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 
+from spectramr.config.schemas.enums import HeldOutLevelKind, LifecycleStage
+from spectramr.data.batch_types import read_batch_field
+from spectramr.data.plane_spec.patch_plan import declared_patch_size
 from spectramr.infrastructure.physics.kinematic_forward import KinematicForwardOperator
 from spectramr.infrastructure.physics.virtual_fiducial import (
     MotionTrajectory,
     VirtualFiducial,
 )
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
+    validation_prepared_input,
+)
+from spectramr.models.capabilities import StrategyCapabilities
 
 logger = logging.getLogger(__name__)
 
@@ -48,8 +55,31 @@ class ConcreteTTOStrategy(BaseTrainingStrategy):
         motion_traj: Learnable motion trajectory (the ONLY optimized parameters).
     """
 
+    @classmethod
+    def held_out_level_blocker(cls, config: object, kind: HeldOutLevelKind) -> str | None:
+        return (
+            f"{cls.__name__} is zero-shot with no ground truth (its validation target is its "
+            f"input), so a held-out {kind} level has nothing to be scored against"
+        )
+
+    capabilities = StrategyCapabilities(
+        paradigm="test_time_optimization",
+        # val_psnr here is -10 log10 of the DC loss, not the registered psnr.
+        emitted_metrics=frozenset({"max_translation_px", "max_rotation_deg", "val_psnr"}),
+        lifecycle_stage=LifecycleStage.ADAPT,
+        required_witnesses=("adapt_stage_declares_parent",),
+    )
+
+    inference_requires: ClassVar[str | None] = (
+        "It optimises motion parameters against the measurement at test time; there is "
+        "no single forward to run."
+    )
+
     # #183: the training step never scores train_* metrics; declare none.
     reports_train_metrics = False
+
+    # val_psnr is a DC-loss proxy; no metric transform is ever applied.
+    scores_output_transform = False
 
     # parallel_compat: Owns the motion trajectory and freezes the wrapped generator.
     parallel_compat = frozenset()
@@ -73,7 +103,13 @@ class ConcreteTTOStrategy(BaseTrainingStrategy):
 
     def _setup_strategy_specific_components(self) -> None:
         """Initialize physics operators and freeze network weights."""
-        _ps = self.config.data.sampling.patch_size
+        _tto = self.config.training.tto
+        if _tto is None:
+            raise ValueError(
+                "ConcreteTTOStrategy requires a training.tto block; "
+                "write the schema defaults out explicitly."
+            )
+        _ps = declared_patch_size(self.config.data.sampling, "the TTO strategy")
         _is = getattr(self.config.data, "image_size", None)
         if _ps and len(_ps) >= 2:
             img_size = (int(_ps[0]), int(_ps[1]))
@@ -86,6 +122,7 @@ class ConcreteTTOStrategy(BaseTrainingStrategy):
         # Physics operators
         self.kinematic_op = KinematicForwardOperator(
             im_size=img_size,
+            nufft_backend=self.config.data.nufft_backend,
         ).to(self.device)
 
         self.fiducial = VirtualFiducial(
@@ -118,44 +155,24 @@ class ConcreteTTOStrategy(BaseTrainingStrategy):
             existing = {p for g in opt.param_groups for p in g["params"]}
             new_params = [p for p in self.motion_traj.parameters() if p not in existing]
             if new_params:
-                tto_lr = 1e-3
-                opt.add_param_group({"params": new_params, "lr": tto_lr})
-                # opt_g's scheduler was built before this added group; re-sync
-                # its base_lrs so scheduler.step() does not raise a zip()
-                # length mismatch at iter ~T_0 (smoke audit 2026-06-03, F7d).
-                self._sync_schedulers_after_param_group_addition(tto_lr)
+                self._pending_theta_group = new_params
+                self._opt_g_for_theta = opt
 
-        # SSOT: read TTO regularization weights from config.training.tto.
-        # The base schema types ``tto`` as ``Any`` (to avoid a
-        # circular import with src/config/schemas/training/tto.py),
-        # so coerce here to the strongly-typed ``TTOConfig`` before
-        # attribute access. Accepts dict-form (from YAML through the
-        # base schema's ``extra="allow"`` path), an already-typed
-        # ``TTOConfig`` instance, or ``None`` (in which case the
-        # strategy falls back to declared defaults).
-        from spectramr.config.schemas.training.tto import TTOConfig as _TTOConfig
-
-        _tto_raw = getattr(self.config.training, "tto", None)
-        if _tto_raw is None:
-            _tto = _TTOConfig()
-        elif isinstance(_tto_raw, _TTOConfig):
-            _tto = _tto_raw
-        elif isinstance(_tto_raw, dict):
-            _tto = _TTOConfig(**_tto_raw)
-        else:
-            # Some other Pydantic model with the right shape — duck-type
-            # via model_dump if available; otherwise pass through.
-            try:
-                _tto = _TTOConfig(**_tto_raw.model_dump())
-            except Exception as _exc:
-                raise TypeError(
-                    f"[TTO Strategy] config.training.tto has unsupported type "
-                    f"{type(_tto_raw).__name__}; expected dict, TTOConfig, or "
-                    f"None. Underlying error: {_exc}"
-                ) from _exc
 
         self._lambda_tv = _tto.lambda_tv
         self._lambda_dc = _tto.lambda_dc
+        self._tto_lr = _tto.learning_rate
+        self._tto_steps = _tto.num_steps
+        self._max_translation = _tto.max_translation
+        self._max_rotation = _tto.max_rotation
+        self._scan_key_now: tuple[tuple[str, str], ...] | None = None
+
+        new_params = getattr(self, "_pending_theta_group", None)
+        if new_params:
+            self._opt_g_for_theta.add_param_group({"params": new_params, "lr": self._tto_lr})
+            # opt_g's scheduler predates this group; re-sync base_lrs so scheduler.step() does not
+            # raise a zip() length mismatch (smoke audit F7d).
+            self._sync_schedulers_after_param_group_addition(self._tto_lr)
 
         logger.info(
             "[TTO Strategy] Setup complete: im_size=%s, lines=%d, λ_dc=%.3f, λ_tv=%.3f",
@@ -210,10 +227,54 @@ class ConcreteTTOStrategy(BaseTrainingStrategy):
         Returns:
             Loss dict with 'g_total_loss'.
         """
+        self._begin_scan(kwargs.get("batch"), input_batch.shape[0])
+        return self._tto_losses(input_batch)
+
+    def _bounded_theta(self, batch_size: int) -> torch.Tensor:
+        """The trajectory clamped to the declared ``max_translation`` (px) / ``max_rotation`` (rad)."""
+        theta = self.motion_traj(batch_size=batch_size)
+        bound = theta.new_tensor([self._max_translation, self._max_translation, self._max_rotation])
+        bound = bound.view(1, 3, 1)
+        return torch.maximum(torch.minimum(theta, bound), -bound)
+
+    def _begin_scan(self, batch: Any, count: int) -> None:
+        """Zero the trajectory (and its optimizer state) whenever the scan changes.
+
+        One ``theta`` serves the whole batch, so a batch must be one (subject, slice) and a
+        trajectory never carries another scan's motion.
+        """
+        subject = read_batch_field(batch, "file_id", "subject_id")
+        if subject is None:
+            raise ValueError(
+                "ConcreteTTOStrategy fits one motion trajectory per scan and needs "
+                "batch['subject_id'] (or 'file_id') to know when the scan changes; the loader emitted none."
+            )
+        slice_idx = read_batch_field(batch, "slice_index", "slice_idx")
+        subject = [subject] if isinstance(subject, str) else list(subject)
+        if slice_idx is None:
+            slices = [None] * len(subject)
+        else:
+            slices = torch.as_tensor(slice_idx).flatten().tolist()
+        key = tuple(dict.fromkeys((str(a), str(b)) for a, b in zip(subject, slices, strict=True)))
+        if len(subject) != count or len(key) != 1:
+            raise ValueError(
+                f"ConcreteTTOStrategy needs one scan per batch (loader.batch_size: 1); got {count} "
+                f"images over scans {list(key)}."
+            )
+        if key == self._scan_key_now:
+            return
+        self._scan_key_now = key
+        with torch.no_grad():
+            self.motion_traj.theta.zero_()
+        opt = getattr(self.env, "opt_g", None)
+        if opt is not None:
+            opt.state.pop(self.motion_traj.theta, None)
+
+    def _tto_losses(self, input_batch: torch.Tensor) -> dict[str, torch.Tensor]:
         B = input_batch.shape[0]
 
         # 1. Current motion estimate
-        theta_hat = self.motion_traj(batch_size=B)
+        theta_hat = self._bounded_theta(B)
 
         # 2. Corrupt fiducial with estimated motion
         fiducial_image = self.fiducial(batch_size=B).to(self.device)
@@ -284,6 +345,17 @@ class ConcreteTTOStrategy(BaseTrainingStrategy):
             "loss_tv": loss_tv.detach(),
         }
 
+    def _fit_scan_trajectory(self, input_data: torch.Tensor) -> None:
+        """Test-time fit of a fresh trajectory to this scan: ``num_steps`` Adam steps at ``learning_rate``."""
+        with torch.no_grad():
+            self.motion_traj.theta.zero_()
+        opt = torch.optim.Adam([self.motion_traj.theta], lr=self._tto_lr)
+        with torch.enable_grad():
+            for _ in range(self._tto_steps):
+                opt.zero_grad(set_to_none=True)
+                self._tto_losses(input_data)["g_total_loss"].backward()
+                opt.step()
+
     def validation_step(
         self,
         input_batch: torch.Tensor,
@@ -314,7 +386,7 @@ class ConcreteTTOStrategy(BaseTrainingStrategy):
         else:
             input_data = val_batch
 
-        input_data = self._to_device(input_data)
+        input_data = validation_prepared_input(self, input_data)
 
         # Handle 5D TorchIO volumes
         if input_data.ndim == 5:
@@ -328,6 +400,8 @@ class ConcreteTTOStrategy(BaseTrainingStrategy):
             # snapshot, so arm it here. ``snapshot_source("val")`` is the OUTER
             # manager so the phase is still "val" when the emit runs on exit --
             # without it the record would claim the training data chain.
+            trained_theta = self.motion_traj.theta.detach().clone()
+            self._fit_scan_trajectory(input_data)
             with (
                 self.snapshot_source("val"),
                 self._capture_model_output(
@@ -338,7 +412,9 @@ class ConcreteTTOStrategy(BaseTrainingStrategy):
                     batch=batch_data,
                 ),
             ):
-                losses = self._compute_losses_impl(input_data, input_data, epoch=0)
+                losses = self._tto_losses(input_data)
+            with torch.no_grad():
+                self.motion_traj.theta.copy_(trained_theta)
             # Use negative DC loss as PSNR proxy (monotonically increasing with quality)
             dc_loss = float(losses.get("loss_dc", torch.tensor(1.0)))
             dc_psnr = -10.0 * torch.log10(torch.tensor(dc_loss + 1e-10)).item()

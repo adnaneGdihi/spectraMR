@@ -2,48 +2,22 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from spectramr.core.volume_layout import fold_depth_into_batch, unfold_depth_from_batch
+from spectramr.models.initialization import kan_layer
+
 
 class PolynomialFunction(nn.Module):
     """PolynomialFunction class."""
 
     def __init__(self, degree: int = 3):
-        """__init__.
-
-        Args:
-            degree (int): Description.
-        """
         super().__init__()
         self.degree = degree
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for PolynomialFunction.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return torch.stack([x**i for i in range(self.degree)], dim=-1)
 
     @property
     def num_grids(self):
-        """num_grids.
-
-        Returns:
-            Any: Description.
-        """
         return self.degree
 
 
@@ -57,14 +31,6 @@ class BSplineFunction(nn.Module):
         degree: int = 3,
         num_basis: int = 8,
     ):
-        """__init__.
-
-        Args:
-            grid_min (float): Description.
-            grid_max (float): Description.
-            degree (int): Description.
-            num_basis (int): Description.
-        """
         super().__init__()
         self.degree = degree
         self.num_basis = num_basis
@@ -75,15 +41,6 @@ class BSplineFunction(nn.Module):
         )  # Uniform knots
 
     def basis_function(self, i, k, t):
-        """basis_function.
-
-        Args:
-            i (Any): Description.
-            k (Any): Description.
-            t (Any): Description.
-        Returns:
-            Any: Description.
-        """
         if k == 0:
             return ((self.knots[i] <= t) & (t < self.knots[i + 1])).float()
         left_num = (t - self.knots[i]) * self.basis_function(i, k - 1, t)
@@ -102,25 +59,6 @@ class BSplineFunction(nn.Module):
 
     def forward(self, x):
         # x = x.squeeze()  # Removed to support broadcasting for arbitrary shapes
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for BSplineFunction.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         basis_functions = torch.stack(  # type: ignore
             [self.basis_function(i, self.degree, x) for i in range(self.num_basis)],
             dim=-1,
@@ -129,11 +67,6 @@ class BSplineFunction(nn.Module):
 
     @property
     def num_grids(self):
-        """num_grids.
-
-        Returns:
-            Any: Description.
-        """
         return self.num_basis
 
 
@@ -141,34 +74,10 @@ class ChebyshevFunction(nn.Module):
     """ChebyshevFunction class."""
 
     def __init__(self, degree: int = 4):
-        """__init__.
-
-        Args:
-            degree (int): Description.
-        """
         super().__init__()
         self.degree = degree
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for ChebyshevFunction.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         chebyshev_polynomials = [torch.ones_like(x), x]
         for _n in range(2, self.degree):
             chebyshev_polynomials.append(
@@ -178,11 +87,6 @@ class ChebyshevFunction(nn.Module):
 
     @property
     def num_grids(self):
-        """num_grids.
-
-        Returns:
-            Any: Description.
-        """
         return self.degree
 
 
@@ -190,37 +94,12 @@ class FourierBasisFunction(nn.Module):
     """FourierBasisFunction class."""
 
     def __init__(self, num_frequencies: int = 4, period: float = 1.0):
-        """__init__.
-
-        Args:
-            num_frequencies (int): Description.
-            period (float): Description.
-        """
         super().__init__()
         assert num_frequencies % 2 == 0, "num_frequencies must be even"
         self.num_frequencies = num_frequencies
         self.period = nn.Parameter(torch.Tensor([period]), requires_grad=False)
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for FourierBasisFunction.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         frequencies = torch.arange(1, self.num_frequencies // 2 + 1, device=x.device)
         sin_components = torch.sin(
             2 * torch.pi * frequencies * x[..., None] / self.period,
@@ -236,11 +115,6 @@ class FourierBasisFunction(nn.Module):
 
     @property
     def num_grids(self):
-        """num_grids.
-
-        Returns:
-            Any: Description.
-        """
         return self.num_frequencies
 
 
@@ -254,51 +128,20 @@ class RadialBasisFunction(nn.Module):
         num_grids: int = 4,
         denominator: float = None,
     ):
-        """__init__.
-
-        Args:
-            grid_min (float): Description.
-            grid_max (float): Description.
-            num_grids (int): Description.
-            denominator (float): Description.
-        """
         super().__init__()
         grid = torch.linspace(grid_min, grid_max, num_grids)
         self.grid = torch.nn.Parameter(grid, requires_grad=False)
         self.denominator = denominator or (grid_max - grid_min) / (num_grids - 1)
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for RadialBasisFunction.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return torch.exp(-(((x[..., None] - self.grid) / self.denominator) ** 2))
 
     @property
     def num_grids(self):
-        """num_grids.
-
-        Returns:
-            Any: Description.
-        """
         return len(self.grid)
 
 
+@kan_layer
 class SplineConv2D(nn.Conv2d):
     """SplineConv2D class."""
 
@@ -316,20 +159,6 @@ class SplineConv2D(nn.Conv2d):
         padding_mode: str = "zeros",
         **kw,
     ) -> None:
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            kernel_size (Union[int, tuple[int, int]]): Description.
-            stride (Union[int, tuple[int, int]]): Description.
-            padding (Union[int, tuple[int, int]]): Description.
-            dilation (Union[int, tuple[int, int]]): Description.
-            groups (int): Description.
-            bias (bool): Description.
-            init_scale (float): Description.
-            padding_mode (str): Description.
-        """
         self.init_scale = init_scale
         super().__init__(
             in_channels,
@@ -345,15 +174,20 @@ class SplineConv2D(nn.Conv2d):
         )
 
     def reset_parameters(self) -> None:
-        # nn.init.trunc_normal_(self.weight, mean=0, std=self.init_scale)  #
-        # Commented out - WeightInitializationManager will handle this
-        """reset_parameters."""
+        """Truncated normal at ``init_scale``, zero bias.
+
+        Drawn from a private generator: ``FastKANConvLayer`` re-initialises this
+        weight straight after construction, so a draw from the global stream
+        would only shift the seeded weights of every layer built after it.
+        """
+        nn.init.trunc_normal_(
+            self.weight, mean=0.0, std=self.init_scale, generator=torch.Generator().manual_seed(0)
+        )
         if self.bias is not None:
-            # nn.init.zeros_(self.bias)  # Commented out - WeightInitializationManager
-            # will handle this
-            pass  # Keep structure but no initialization
+            nn.init.zeros_(self.bias)
 
 
+@kan_layer
 class FastKANConvLayer(nn.Module):
     """FastKANConvLayer class."""
 
@@ -377,27 +211,6 @@ class FastKANConvLayer(nn.Module):
         kan_type: str = "RBF",
         dropout=0.0,
     ) -> None:
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            kernel_size (Union[int, tuple[int, int]]): Description.
-            stride (Union[int, tuple[int, int]]): Description.
-            padding (Union[int, tuple[int, int], str]): Description.
-            dilation (Union[int, tuple[int, int]]): Description.
-            groups (int): Description.
-            bias (bool): Description.
-            grid_min (float): Description.
-            grid_max (float): Description.
-            num_grids (int): Description.
-            use_base_update (bool): Description.
-            base_activation (Any): Description.
-            spline_weight_init_scale (float): Description.
-            padding_mode (str): Description.
-            kan_type (str): Description.
-            dropout (Any): Description.
-        """
         super().__init__()
 
         # Handle "same" padding
@@ -472,32 +285,10 @@ class FastKANConvLayer(nn.Module):
         # # Commented out - WeightInitializationManager will handle this
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for FastKANConvLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
-        # Handle 5D multi-coil/volumetric input: [B, C, D, H, W] → [B*D, C, H, W]
-        reshaped_5d = False
+        # Handle 5D multi-coil/volumetric input: [B, C, H, W, D] → [B*D, C, H, W]
         original_shape = x.shape
         if x.ndim == 5:
-            reshaped_5d = True
-            B, C, D, H, W = x.shape
-            x = x.reshape(B * D, C, H, W)
+            (x,), _ = fold_depth_into_batch(x)
 
         batch_size, channels, height, width = x.shape
 
@@ -527,9 +318,8 @@ class FastKANConvLayer(nn.Module):
             ret = ret + base
 
         # Restore 5D shape if input was 5D
-        if reshaped_5d:
-            out_C = ret.shape[1]
-            ret = ret.reshape(B, D, out_C, height, width).permute(0, 2, 1, 3, 4)
+        if len(original_shape) == 5:
+            ret = unfold_depth_from_batch(ret, original_shape)
 
         return ret
 

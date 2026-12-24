@@ -24,13 +24,6 @@ class FeedForward(nn.Module):
     """Feed-forward network with depthwise convolution."""
 
     def __init__(self, dim: int, ffn_expansion_factor: int = 2.66, bias: bool = False):
-        """__init__.
-
-        Args:
-            dim (int): Description.
-            ffn_expansion_factor (int): Description.
-            bias (bool): Description.
-        """
         super().__init__()
 
         hidden_features = int(dim * ffn_expansion_factor)
@@ -48,20 +41,7 @@ class FeedForward(nn.Module):
         self.project_out = nn.Conv2d(hidden_features, dim, kernel_size=1, bias=bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass through feed-forward network.
-
-        forward method for FeedForward.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass through feed-forward network."""
         x = self.project_in(x)
         x1, x2 = self.dwconv(x).chunk(2, dim=1)
         x = F.gelu(x1) * x2
@@ -73,13 +53,6 @@ class Attention(nn.Module):
     """Multi-head self-attention module."""
 
     def __init__(self, dim: int, num_heads: int = 8, bias: bool = False):
-        """__init__.
-
-        Args:
-            dim (int): Description.
-            num_heads (int): Description.
-            bias (bool): Description.
-        """
         super().__init__()
         self.num_heads = num_heads
         self.temperature = nn.Parameter(torch.ones(num_heads, 1, 1))
@@ -97,20 +70,7 @@ class Attention(nn.Module):
         self.project_out = nn.Conv2d(dim, dim, kernel_size=1, bias=bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass through attention module.
-
-        forward method for Attention.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass through attention module."""
         b, c, h, w = x.shape
 
         qkv = self.qkv_dwconv(self.qkv(x))
@@ -148,15 +108,6 @@ class RestormerBlock(nn.Module):
         bias: bool = False,
         LayerNorm_type: str = "WithBias",
     ):
-        """__init__.
-
-        Args:
-            dim (int): Description.
-            num_heads (int): Description.
-            ffn_expansion_factor (int): Description.
-            bias (bool): Description.
-            LayerNorm_type (str): Description.
-        """
         super().__init__()
 
         self.norm1 = LayerNorm(dim, LayerNorm_type)
@@ -165,20 +116,7 @@ class RestormerBlock(nn.Module):
         self.ffn = FeedForward(dim, ffn_expansion_factor, bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass through transformer block.
-
-        forward method for RestormerBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass through transformer block."""
         x = x + self.attn(self.norm1(x))
         x = x + self.ffn(self.norm2(x))
         return x
@@ -188,12 +126,6 @@ class LayerNorm(nn.Module):
     """Layer normalization with different implementations."""
 
     def __init__(self, dim: int, LayerNorm_type: str = "WithBias"):
-        """__init__.
-
-        Args:
-            dim (int): Description.
-            LayerNorm_type (str): Description.
-        """
         super().__init__()
         if LayerNorm_type == "BiasFree":
             self.body = nn.InstanceNorm2d(dim, affine=False)
@@ -201,20 +133,7 @@ class LayerNorm(nn.Module):
             self.body = nn.InstanceNorm2d(dim, affine=True)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass through layer normalization.
-
-        forward method for LayerNorm.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass through layer normalization."""
         h, w = x.shape[-2:]
         return self.body(x)
 
@@ -435,20 +354,7 @@ class RestormerGenerator(nn.Module, IGenerator):
             x: Input tensor of shape [N, C, H, W]
 
         Returns:
-            Output tensor of shape [N, out_channels, H*scale, W*scale]
-
-        forward method for RestormerGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Output tensor of shape [N, out_channels, H*scale, W*scale]"""
         # Patch embedding
         inp_enc_level1 = self.patch_embed(x)
 

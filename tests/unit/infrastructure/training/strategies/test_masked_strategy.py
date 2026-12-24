@@ -142,44 +142,26 @@ def test_samples_get_independent_masks() -> None:
 
 
 def test_it_declares_its_own_loss_ownership() -> None:
-    """Issue #1918: it hands env.losses to a computer that accepts losses_dict and never reads it.
+    """Read off ``__dict__``: the flag must be this class's own claim, not the parent's.
 
-    Read off ``__dict__``, never the inherited value: this class sits under
-    ``ReconstructionTrainingStrategy``, whose ``folds_image_losses = True`` is truthful for ITSELF and
-    becomes a lie the moment a subclass replaces ``_compute_losses_impl``. An
-    inherited True makes the audit's ``image_losses_reach_the_objective`` witness
-    PASS every declared ``losses.image_losses`` entry on this strategy's arms
-    while the training step discards them.
+    The MAE computer scores l1/l2 inline and every other declared image loss from
+    the builder's modules, so the hand-off is a real fold.
     """
-    assert MaskedPretrainingStrategy.__dict__["folds_image_losses"] is False
+    assert MaskedPretrainingStrategy.__dict__["folds_image_losses"] is True
     assert MaskedPretrainingStrategy.__dict__["inline_losses"] == frozenset({"l1", "l2"})
 
 
-def test_the_mae_computer_discards_the_losses_dict_it_accepts() -> None:
-    """The empirical half of issue #1918: route 4 is a facade for this computer.
+def test_the_mae_computer_trains_a_declared_entry_it_is_handed() -> None:
+    """A declared ``ssim`` handed over as ``losses_dict`` is called once and stacked.
 
-    ``MaskedPretrainingStrategy._compute_losses_impl`` forwards ``env.losses`` to
-    ``UnifiedMAELossComputer.compute`` as ``losses_dict``. The keyword is accepted
-    (``**kwargs``) and never read, so every module ``LossBuilder`` built from
-    ``losses.image_losses`` is silently discarded. Source text cannot show that --
-    the call site looks identical to a real fold -- so this runs the REAL computer
-    and watches.
-
-    The second half is the control that keeps this from being vacuous: the same
-    spy handed to a computer that DOES fold is called exactly once and lands in
-    ``components``. Without it a malformed spy would make the first half pass
-    while proving nothing (memory: same-helper-on-both-sides-is-vacuous).
-
-    ``ssim`` is the probe, not ``l1``: the MAE computer emits its own ``l1_loss``
-    component, so a name-in-components assertion on ``l1`` passes while the spy is
-    never called -- the exact false green this test exists to avoid.
+    ``ssim`` is the probe, not ``l1``: the computer emits its own l1 component, so a
+    name-in-components assertion on ``l1`` would pass without the module being called.
+    An undeclared entry is the control: it must not be called.
     """
     import torch
 
-    from spectramr.models.losses.computers import (
-        UnifiedMAELossComputer,
-        UnifiedReconstructionLossComputer,
-    )
+    from spectramr.config.settings import TrainingSettings
+    from spectramr.models.losses.computers import UnifiedMAELossComputer
 
     pred = torch.randn(2, 1, 8, 8)
     target = torch.randn(2, 1, 8, 8)
@@ -193,32 +175,30 @@ def test_the_mae_computer_discards_the_losses_dict_it_accepts() -> None:
 
         return calls, spy
 
-    dropped_calls, dropped_spy = make_spy()
-    from spectramr.config.settings import TrainingSettings
+    def arm(image_losses: list[dict[str, object]]) -> TrainingSettings:
+        return TrainingSettings.settings_from_dict(
+            {
+                "model": {"model_type": "unet"},
+                "data": {"dataset_type": "synthetic"},
+                "optimization": {},
+                "logging": {},
+                "losses": {"policy": {"output_domain": "image"}, "image_losses": image_losses},
+            }
+        )
 
-    mse_arm = TrainingSettings.settings_from_dict(
-        {
-            "model": {"model_type": "unet"},
-            "data": {"dataset_type": "synthetic"},
-            "optimization": {},
-            "logging": {},
-            "losses": {"output_domain": "image", "image_losses": [{"name": "mse", "weight": 1.0}]},
-        }
-    )
-    dropped = UnifiedMAELossComputer(config=mse_arm, device=torch.device("cpu")).compute(
-        pred=pred, target=target, losses_dict={"ssim": dropped_spy}
-    )
-    assert dropped_calls == [], "UnifiedMAELossComputer called a losses_dict entry -- it now folds"
-    assert not [k for k in dropped.components if "ssim" in k], (
-        f"declared loss reached components after all: {sorted(dropped.components)}"
-    )
+    mse = {"name": "l2", "weight": 1.0}
+    declared_calls, declared_spy = make_spy()
+    declared = UnifiedMAELossComputer(
+        config=arm([mse, {"name": "ssim", "weight": 0.5}]), device=torch.device("cpu")
+    ).compute(pred=pred, target=target, iteration=5000, losses_dict={"ssim": declared_spy})
+    assert declared_calls == [1]
+    assert [k for k in declared.components if "ssim" in k]
 
-    folded_calls, folded_spy = make_spy()
-    folded = UnifiedReconstructionLossComputer(config=None, device=torch.device("cpu")).compute(
-        pred=pred, target=target, losses_dict={"ssim": folded_spy}
+    undeclared_calls, undeclared_spy = make_spy()
+    UnifiedMAELossComputer(config=arm([mse]), device=torch.device("cpu")).compute(
+        pred=pred, target=target, iteration=5000, losses_dict={"ssim": undeclared_spy}
     )
-    assert folded_calls == [1], "the control computer did not fold -- the spy itself is broken"
-    assert [k for k in folded.components if "ssim" in k]
+    assert undeclared_calls == []
 
 
 def test_patch_mask_has_one_owner() -> None:
@@ -231,3 +211,44 @@ def test_patch_mask_has_one_owner() -> None:
     torch.manual_seed(11)
     direct = create_patch_mask(2, 64, 96, 16, 0.5, torch.device("cpu"))
     assert torch.equal(via_strategy, direct)
+
+
+def test_validation_forward_masks_the_input_with_a_fixed_mask(monkeypatch) -> None:
+    from spectramr.infrastructure.training.strategies.reconstruction import (
+        ReconstructionTrainingStrategy,
+    )
+
+    seen = []
+    monkeypatch.setattr(
+        ReconstructionTrainingStrategy,
+        "_validation_forward",
+        lambda self, x, ctx, **kw: seen.append(x.clone()) or x,
+    )
+    s = _strategy(patch_size=4, mask_ratio=0.5)
+    x = torch.ones(2, 1, 16, 16)
+    batch = {"file_id": ["a", "b"], "slice_index": [0, 1]}
+    s._validation_forward(x, {}, batch_idx=3, batch_data=batch)
+    s._validation_forward(x, {}, batch_idx=4, batch_data=batch)
+    assert torch.equal(seen[0], seen[1]) and (seen[0] == 0.5).any() and (seen[0] == 1.0).any()
+
+
+def test_a_slices_validation_mask_is_the_same_at_any_batch_size(monkeypatch) -> None:
+    from spectramr.core import seeding
+    from spectramr.core.seeding import SeedPlan
+    from spectramr.infrastructure.training.strategies.reconstruction import (
+        ReconstructionTrainingStrategy,
+    )
+
+    monkeypatch.setattr(seeding, "_ACTIVE", SeedPlan(master=7, split=42))
+    monkeypatch.setattr(ReconstructionTrainingStrategy, "_validation_forward", lambda self, x, ctx, **kw: x)
+    s = _strategy(patch_size=4, mask_ratio=0.5)
+    ids = ["a", "b", "c", "d"]
+    whole = s._validation_forward(
+        torch.ones(4, 1, 16, 16), {}, batch_data={"file_id": ids, "slice_index": [0, 1, 2, 3]}
+    )
+    for i in (0, 3):
+        alone = s._validation_forward(
+            torch.ones(1, 1, 16, 16), {}, batch_data={"file_id": [ids[i]], "slice_index": [i]}
+        )
+        assert torch.equal(alone[0], whole[i])
+    assert not torch.equal(whole[0], whole[1])

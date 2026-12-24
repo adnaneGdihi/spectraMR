@@ -52,20 +52,6 @@ class LatentUNet(nn.Module):
         dropout: float = 0.1,
         context_dim: int | None = None,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            time_emb_dim (int): Description.
-            cond_channels (int): Description.
-            base_channels (int): Description.
-            channel_mult (tuple[int, ...]): Description.
-            num_res_blocks (int): Description.
-            attention_levels (tuple[int, ...]): Description.
-            dropout (float): Description.
-            context_dim (Optional[int]): Description.
-        """
         super().__init__()
 
         self.in_channels = in_channels
@@ -214,6 +200,7 @@ class LatentUNet(nn.Module):
         # Upsampling blocks
         for i, mult in enumerate(self.channel_mult_rev):
             out_channels_dec = base_channels * mult
+            level = len(channel_mult) - 1 - i  # encoder level at this resolution
 
             # Calculate input channels after skip connection
             # The skip connection comes from the encoder level with 'mult' channels.
@@ -253,8 +240,8 @@ class LatentUNet(nn.Module):
                         out_channels_dec,
                         time_emb_dim,
                         dropout,
-                        use_attention=i in attention_levels,
-                        context_dim=context_dim if i in attention_levels else None,
+                        use_attention=level in attention_levels,
+                        context_dim=context_dim if level in attention_levels else None,
                     ),
                 )
                 iin_channels_dec = out_channels_dec  # Update for next block
@@ -291,24 +278,6 @@ class LatentUNet(nn.Module):
 
         Returns:
             Output latent tensor [B, out_channels, H, W]
-
-        forward method for LatentUNet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            cond (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            time_context (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            contrast_context (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            text_context (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
         """
         # Time embedding
         if time_context is not None:
@@ -448,16 +417,6 @@ class LatentDiffusionResBlock(nn.Module):
         use_attention: bool = False,
         context_dim: int | None = None,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            time_emb_dim (int): Description.
-            dropout (float): Description.
-            use_attention (bool): Description.
-            context_dim (Optional[int]): Description.
-        """
         super().__init__()
 
         self.use_attention = use_attention
@@ -476,13 +435,6 @@ class LatentDiffusionResBlock(nn.Module):
 
         # Heuristic for groups if helper not available (just in case)
         def get_groups(c):
-            """get_groups.
-
-            Args:
-                c (Any): Description.
-            Returns:
-                Any: Description.
-            """
             return min(32, c // 2) if c > 4 else 1
 
         self.norm1 = AdaptiveGroupNorm(in_channels, get_groups(in_channels), time_emb_dim)
@@ -520,21 +472,6 @@ class LatentDiffusionResBlock(nn.Module):
 
         Returns:
             Output tensor [B, out_channels, H, W]
-
-        forward method for LatentDiffusionResBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            emb (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            context (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
         """
         # First convolution
         h = self.norm1(x, emb)
@@ -564,11 +501,6 @@ class SelfAttention(nn.Module):
     """Self-attention mechanism for latent features."""
 
     def __init__(self, channels: int):
-        """__init__.
-
-        Args:
-            channels (int): Description.
-        """
         super().__init__()
         self.channels = channels
         self.mha = nn.MultiheadAttention(channels, num_heads=8, batch_first=True)
@@ -588,25 +520,13 @@ class SelfAttention(nn.Module):
 
         Returns:
             Output tensor [B, C, H, W]
-
-        forward method for SelfAttention.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
         """
         size = x.shape[-2:]
         x = x.view(-1, self.channels, size[0] * size[1]).transpose(1, 2)
 
         x_ln = self.ln(x)
-        attention_value, _ = self.mha(x_ln, x_ln, x_ln)
+        # need_weights=False keeps nn.MultiheadAttention on its fused attention path.
+        attention_value, _ = self.mha(x_ln, x_ln, x_ln, need_weights=False)
         attention_value = attention_value + x
         attention_value = self.ff_self(attention_value) + attention_value
 
@@ -628,14 +548,6 @@ class CrossAttention(nn.Module):
         heads: int = 8,
         dim_head: int = 64,
     ):
-        """__init__.
-
-        Args:
-            query_dim (int): Description.
-            context_dim (int): Description.
-            heads (int): Description.
-            dim_head (int): Description.
-        """
         super().__init__()
         inner_dim = dim_head * heads
         context_dim = context_dim if context_dim is not None else query_dim
@@ -655,20 +567,6 @@ class CrossAttention(nn.Module):
         Args:
             x: Query features [B, C, H, W]
             context: Context features [B, Tokens, Dim]
-
-        forward method for CrossAttention.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            context (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
         """
         if context is None:
             return x
@@ -689,10 +587,8 @@ class CrossAttention(nn.Module):
         v = v.view(b, -1, self.heads, self.dim_head).permute(0, 2, 1, 3)
 
         # Attention
-        dots = torch.matmul(q, k.transpose(-1, -2)) * self.scale
-        attn = dots.softmax(dim=-1)
+        out = F.scaled_dot_product_attention(q, k, v, scale=self.scale)
 
-        out = torch.matmul(attn, v)
         out = out.permute(0, 2, 1, 3).contiguous().view(b, -1, self.heads * self.dim_head)
 
         return self.to_out(out).permute(0, 2, 1).contiguous().view(b, c, h, w) + x

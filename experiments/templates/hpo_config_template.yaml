@@ -1,0 +1,81 @@
+# Base arm of the HPO template study (experiments/hpo/templates/hpo_config_template.hpo.yaml). A
+# complete arm; a study file references it with `base:` and leaves it unchanged:
+#   spectramr hpo experiments/hpo/templates/hpo_config_template.hpo.yaml --check
+config_version: '1.0'
+metadata:
+  name: hpo_config_template
+  description: Template for a hyperparameter search over a standard U-Net reconstruction arm
+run:
+  device: auto
+model:
+  model_type: standard_unet
+  in_channels: 1
+  out_channels: 1
+  model_kwargs:
+    features:
+    - 64
+    - 128
+    - 256
+    - 512
+data:
+  dataset_type: image
+  caching:
+    strategy: none
+    staging_behavior: full
+    cleanup_trigger: session_end
+  datasets:
+  - data_root: ./data
+    name: migrated_dataset
+    shape_spec:
+      mode: fixed
+      sizes:
+      - - 1
+        - 256
+        - 256
+    type: mri_2d
+  augmentation:
+    enabled: false
+  loader:
+    batch_size: 4
+    num_workers: 4
+  coils:
+    processing_mode: rss
+training:
+  training_mode: reconstruction
+  epochs: 100
+  output_dir: experiments/results/hpo_config_template
+optimization:
+  optimizer:
+    # beta1/beta2 stay undeclared: the template study varies `type`, and sgd takes no betas.
+    type: adam
+    learning_rate: 0.0002
+    weight_decay: 1.0e-05
+metrics:
+  compute:
+  - psnr
+  - ssim
+  - mse
+early_stopping:
+  enabled: true
+  patience: 15
+logging:
+  sinks:
+    level: info
+  tracking:
+    enabled: true
+    service: tensorboard
+    enable_tensorboard: true
+  images:
+    log_validation: true
+    log_difference: true
+    save_validation: true
+  log_validation_graphs: true
+losses:
+  policy:
+    output_domain: image
+  image_losses:
+  - name: l2
+    weight: 1.0
+    enabled: true
+  kspace_losses: []
+  complex_losses: []

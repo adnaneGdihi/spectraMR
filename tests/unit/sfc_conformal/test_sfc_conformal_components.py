@@ -9,14 +9,16 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 # Force-populate registries.
 import spectramr.models.generators  # noqa: F401
 import spectramr.models.diffusion  # noqa: F401
 import spectramr.models.losses  # noqa: F401
+from spectramr.infrastructure.training.loop_state import LoopState
+from tests.utils.weight_table_stub import weight_table
 
 
 def test_conformal_geomamba_ulf_registered_and_runs() -> None:
@@ -126,14 +128,13 @@ def _patched(strategy_cls, *, generator: nn.Module):
     inst.device = torch.device("cpu")
     inst.env = SimpleNamespace(
         models={"generator": generator},
+        generator=generator,
         device=torch.device("cpu"),
         config=inst.config,
     )
-    # generator_model is a property on BaseTrainingStrategy; install one
-    # that resolves via env so all four strategies receive their model.
-    type(inst).generator_model = property(  # type: ignore[assignment]
-        lambda s: s.env.models["generator"]
-    )
+    inst._loss_weight_table = weight_table({"l1": 1.0, "l2": 1.0})
+    inst._mse_weight = 1.0
+    inst.loop_state = LoopState()
     return inst
 
 
@@ -229,5 +230,57 @@ def test_cortical_conformal_recon_strategy_smoke() -> None:
     strat = _patched(CorticalConformalReconStrategy, generator=_ConstantModel())
     strat.lambda_curv = 0.1
     x = torch.randn(1, 1, 16, 16)
-    out = strat._compute_losses_impl(x, x, epoch=0)
+    ax = torch.linspace(-1, 1, 16)
+    yy, xx = torch.meshgrid(ax, ax, indexing="ij")
+    grid = torch.stack([xx, yy], dim=-1).unsqueeze(0)
+    out = strat._compute_losses_impl(x, x, epoch=0, batch={"cortex_flatten_grid": grid})
     assert torch.isfinite(out["g_total_loss"])
+    with pytest.raises(ValueError, match="cortex_flatten_grid"):
+        strat._compute_losses_impl(x, x, epoch=0, batch={})
+
+
+def test_beltrami_motion_validation_scores_the_mu_head_path() -> None:
+    from spectramr.infrastructure.physics.conformal_geometry import LinearBeltramiSolver
+    from spectramr.infrastructure.training.strategies.beltrami_motion_cortical_strategies import (
+        BeltramiMotionCorrectionStrategy,
+    )
+
+    class _Computer:
+        def compute(self, pred, target):
+            return {"mse": torch.mean((pred - target) ** 2)}
+
+    strat = _patched(BeltramiMotionCorrectionStrategy, generator=_ConstantModel())
+    strat.grid_size, strat.k_max, strat.lambda_smooth = 16, 0.9, 1e-3
+    strat.solver = LinearBeltramiSolver(max_iter=10, tol=1e-3)
+    strat.mu_head = nn.Sequential(nn.Conv2d(1, 2, 3, padding=1))
+    strat._owned_modules = {"mu_head": strat.mu_head}
+    strat._owned_wrappers = {}
+    strat._validation_computer = _Computer()
+    x = torch.randn(1, 1, 32, 32)
+    out = strat.validation_step(x, x)
+    assert "val_mse" in out and "val_beltrami_motion_residual" in out
+
+
+def test_beltrami_motion_validation_metrics_are_at_the_input_resolution() -> None:
+    from spectramr.infrastructure.physics.conformal_geometry import LinearBeltramiSolver
+    from spectramr.infrastructure.training.strategies.beltrami_motion_cortical_strategies import (
+        BeltramiMotionCorrectionStrategy,
+    )
+
+    seen: list[tuple[int, ...]] = []
+
+    class _Computer:
+        def compute(self, pred, target):
+            seen.append(tuple(pred.shape[-2:]) + tuple(target.shape[-2:]))
+            return {"mse": torch.mean((pred - target) ** 2)}
+
+    strat = _patched(BeltramiMotionCorrectionStrategy, generator=_ConstantModel())
+    strat.grid_size, strat.k_max, strat.lambda_smooth = 16, 0.9, 1e-3
+    strat.solver = LinearBeltramiSolver(max_iter=10, tol=1e-3)
+    strat.mu_head = nn.Sequential(nn.Conv2d(1, 2, 3, padding=1))
+    strat._owned_modules = {"mu_head": strat.mu_head}
+    strat._owned_wrappers = {}
+    strat._validation_computer = _Computer()
+    x = torch.randn(1, 1, 48, 48)
+    strat.validation_step(x, x)
+    assert seen == [(48, 48, 48, 48)]

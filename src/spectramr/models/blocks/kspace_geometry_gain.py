@@ -22,7 +22,8 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from spectramr.models.blocks.kspace_attention_kernels import crop_to_level_grid
+from spectramr.models.blocks.kspace_grid_geometry import crop_to_level_grid
+from spectramr.models.initialization import mark_init_protected
 
 
 class KSpaceGeometryGain(nn.Module):
@@ -52,6 +53,7 @@ class KSpaceGeometryGain(nn.Module):
         for conv in self.maps:
             nn.init.zeros_(conv.weight)
             nn.init.zeros_(conv.bias)
+            mark_init_protected(conv, "zero per-bin gain: starts at identity")
 
     def forward(self, features: torch.Tensor, planes: torch.Tensor, stage: int) -> torch.Tensor:
         """Scale ``features`` per bin and complex channel.

@@ -37,9 +37,11 @@ EXPECTED_BLOCKS: frozenset[str] = frozenset(
         "bloch_signal_encoder",
         "cross_attention",
         "cross_domain_attention",
+        "diff_slice_sim",
         "diffusion_attention",
         "feature_fusion",
         "graph_attention",
+        "instrument_keyed_attention",
         "kspace_radial_swin",
         "layer_norm",
         "local_graph_attention",
@@ -78,6 +80,7 @@ EXPECTED_BLOCKS: frozenset[str] = frozenset(
         "unet_out_conv",
         "unet_up",
         "unified_residual_block",
+        "velocity_field_head",
         "window_attention",
     }
 )

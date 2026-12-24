@@ -26,10 +26,10 @@ torch = pytest.importorskip("torch")
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c  # noqa: E402
 from spectramr.models.losses.critic_domain import (  # noqa: E402
     DomainAdaptedCritic,
-    critic_component_name,
     resolve_conversion,
     to_critic_input,
 )
+from spectramr.models.losses.critic_domain_config import critic_component_name  # noqa: E402
 
 #: 4 coils written interleaved, the layout the generator emits.
 _COILS = 4

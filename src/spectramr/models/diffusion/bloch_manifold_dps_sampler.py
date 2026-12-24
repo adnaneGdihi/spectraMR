@@ -34,10 +34,13 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from functools import partial
 
 import torch
 import torch.nn as nn
 
+from spectramr.core.module_utils import unwrap_model
+from spectramr.core.timestep_kwarg import timestep_kwarg_for
 from spectramr.infrastructure.physics.fft_ops import (
     fft2c,
     ifft2c,
@@ -194,15 +197,10 @@ class BlochManifoldDPSSampler(nn.Module):
     # Tweedie posterior-mean estimate
     # ------------------------------------------------------------------ #
     def _call_score(self, x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
-        """Invoke the score network, tolerating common call signatures."""
-        try:
-            return self.score_network(x, timesteps=t)
-        except TypeError:
-            pass
-        try:
-            return self.score_network(x, t)
-        except TypeError:
-            return self.score_network(x)
+        """Call the score network, binding the timestep as the training strategy does."""
+        net = unwrap_model(self.score_network)
+        name = timestep_kwarg_for(getattr(net, "forward", net))
+        return self.score_network(x, **({name: t} if name else {}))
 
     def tweedie_x0(self, x_t: torch.Tensor, t: torch.Tensor, t_idx: int) -> torch.Tensor:
         r"""Tweedie posterior-mean :math:`\hat x_0(x_t)`.
@@ -226,21 +224,21 @@ class BlochManifoldDPSSampler(nn.Module):
     # ------------------------------------------------------------------ #
     # The novel guidance + projection step
     # ------------------------------------------------------------------ #
-    def likelihood_gradient(
+    def _estimate_and_gradient(
         self,
         x_t: torch.Tensor,
         x0_fn: Callable[[torch.Tensor], torch.Tensor],
         measured_kspace: torch.Tensor,
         smaps: torch.Tensor | None,
         mask: torch.Tensor | None,
-    ) -> torch.Tensor:
-        r"""DPS gradient :math:`-\zeta\,\nabla_{x_t}\tfrac12\lVert A\hat x_0-y\rVert^2`.
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        r"""``x0_fn(x_t)`` and the DPS gradient through it, from one network call.
 
-        Computed with autograd through the Tweedie map ``x0_fn``. Returns a
-        tensor the same shape/dtype as ``x_t``.
+        The gradient is :math:`-\zeta\,\nabla_{x_t}\tfrac12\lVert A\hat x_0-y\rVert^2`, with
+        the shape and dtype of ``x_t``.
         """
         if self.zeta == 0.0:
-            return torch.zeros_like(x_t)
+            return x0_fn(x_t), torch.zeros_like(x_t)
         # sample() runs under @torch.no_grad(); re-enable grad locally so the
         # DPS gradient through the Tweedie map can be taken.
         with torch.enable_grad():
@@ -251,7 +249,7 @@ class BlochManifoldDPSSampler(nn.Module):
             # zeta transfers across resolutions and stays numerically stable.
             loss = 0.5 * (residual.abs() ** 2).mean()
             (grad,) = torch.autograd.grad(loss, x_leaf, create_graph=False)
-        return -self.zeta * grad.detach()
+        return x0.detach(), -self.zeta * grad.detach()
 
     def project(self, x0: torch.Tensor) -> torch.Tensor:
         """Project a Tweedie estimate onto the Bloch manifold."""
@@ -305,31 +303,30 @@ class BlochManifoldDPSSampler(nn.Module):
 
         n = self.sampling_steps if num_steps is None else min(num_steps, self.sampling_steps)
         # Evenly spaced timestep indices, descending.
-        step_idx = torch.linspace(self.num_timesteps - 1, 0, n, device=device).round().long()
+        step_idx = (
+            torch.linspace(self.num_timesteps - 1, 0, n, device=device).round().long().tolist()
+        )
 
         trace: list[float] = []
-        for i, t_idx_t in enumerate(step_idx):
-            t_idx = int(t_idx_t.item())
+        for i, t_idx in enumerate(step_idx):
             t = torch.full((shape[0],), t_idx, device=device, dtype=torch.long)
 
-            def _x0_fn(z: torch.Tensor, _ti: int = t_idx) -> torch.Tensor:
-                tt = torch.full((z.shape[0],), _ti, device=z.device, dtype=torch.long)
-                with torch.enable_grad():
-                    return self.tweedie_x0(z, tt, _ti)
+            # 1. Tweedie estimate of the clean image, and the DPS likelihood gradient on x_t.
+            x0_hat, grad = self._estimate_and_gradient(
+                x_t,
+                partial(self.tweedie_x0, t=t, t_idx=t_idx),
+                measured_kspace,
+                coil_sensitivities,
+                mask,
+            )
 
-            # 1. Likelihood gradient (DPS) on x_t.
-            grad = self.likelihood_gradient(x_t, _x0_fn, measured_kspace, coil_sensitivities, mask)
-
-            # 2. Tweedie estimate of the clean image.
-            x0_hat = self.tweedie_x0(x_t, t, t_idx)
-
-            # 3. Manifold projection (the novelty) — snap to physical signals.
+            # 2. Manifold projection (the novelty) — snap to physical signals.
             if (i % self.projection_every) == 0:
                 if return_trace:
                     trace.append(float(self.projector.residual(x0_hat).mean().item()))
                 x0_hat = self.project(x0_hat)
 
-            # 4. Reverse-step update toward x_{t-1} using the projected x0.
+            # 3. Reverse-step update toward x_{t-1} using the projected x0.
             x_t = self._reverse_step(x_t, x0_hat, t_idx, step_idx, i, grad, generator)
 
         x_final = x_t
@@ -342,7 +339,7 @@ class BlochManifoldDPSSampler(nn.Module):
         x_t: torch.Tensor,
         x0_hat: torch.Tensor,
         t_idx: int,
-        step_idx: torch.Tensor,
+        step_idx: list[int],
         i: int,
         likelihood_grad: torch.Tensor,
         generator: torch.Generator | None,
@@ -350,7 +347,7 @@ class BlochManifoldDPSSampler(nn.Module):
         """One DDIM / DDPM reverse step from ``x_t`` toward ``x_{t_prev}``."""
         a_bar_t = self.alphas_cumprod[t_idx].to(x_t.real.dtype)
         if i + 1 < len(step_idx):
-            t_prev = int(step_idx[i + 1].item())
+            t_prev = step_idx[i + 1]
             a_bar_prev = self.alphas_cumprod[t_prev].to(x_t.real.dtype)
         else:
             a_bar_prev = torch.ones_like(a_bar_t)

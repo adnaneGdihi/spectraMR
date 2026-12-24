@@ -40,15 +40,12 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from spectramr.models.diffusion.reverse_bound import bound_estimate
 from spectramr.models.diffusion.reverse_envelope import (
     normalize_band_energy,
     observed_band_envelope,
 )
-from spectramr.models.diffusion.reverse_hooks import (
-    bound_estimate,
-    prepare_reverse,
-    refine_estimate,
-)
+from spectramr.models.diffusion.reverse_hooks import prepare_reverse, refine_estimate
 from spectramr.models.diffusion.reverse_integrity import check_coverage, check_step
 
 if TYPE_CHECKING:
@@ -69,9 +66,12 @@ def additive_increment(
     obs: Tensor,
     x: Tensor,
 ) -> Tensor:
-    """Unmeasured coefficients step ``i`` contributes: ``M(next) - M(current)``, or all at the end."""
+    """Unmeasured coefficients step ``i`` contributes: ``M(next) - M(current)``, or all at the end.
+
+    Never-acquired lines are left out: their zeros would dilute the terminal band energy.
+    """
     if i + 1 >= len(timestep_schedule):
-        return 1.0 - obs
+        return sampler.open_plane(obs)
     batch, device = x.shape[0], x.device
 
     def _mask(t_key: int) -> Tensor:
@@ -128,7 +128,7 @@ def sample_additive_normalized(
         max_divisor = torch.maximum(max_divisor, divisor.amax())
         # ``write_ceil`` holds the acquired lines at or above their own modulus,
         # since the band-local ceiling can sit below an outer band's measured peak (#2310).
-        written_x0 = bound_estimate(sampler, written_x0, obs, ctx, eps)
+        written_x0 = bound_estimate(sampler, written_x0, obs, ctx, eps, step=i)
 
         total = total + written_x0 * increment
         writes = writes + increment

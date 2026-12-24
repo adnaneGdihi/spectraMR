@@ -91,7 +91,7 @@ def test_integration_dc_layer_instantiates():
 def test_fft_operator_forward_shape():
     """FFT2DOperator.forward([B, C, H, W] complex) returns same shape."""
     from spectramr.infrastructure.physics.implementations import FFT2DOperator
-    op = FFT2DOperator(normalized=True, center=True)
+    op = FFT2DOperator()
     b, c, h, w = 1, 1, 16, 16
     g = torch.Generator().manual_seed(0)
     x = torch.randn(b, c, h, w, generator=g) + 1j * torch.randn(b, c, h, w, generator=g)
@@ -104,7 +104,7 @@ def test_fft_operator_forward_shape():
 def test_fft_operator_round_trip():
     """FFT2DOperator.forward followed by adjoint recovers original."""
     from spectramr.infrastructure.physics.implementations import FFT2DOperator
-    op = FFT2DOperator(normalized=True, center=True)
+    op = FFT2DOperator()
     b, c, h, w = 1, 1, 16, 16
     g = torch.Generator().manual_seed(1)
     x = torch.randn(b, c, h, w, generator=g) + 1j * torch.randn(b, c, h, w, generator=g)

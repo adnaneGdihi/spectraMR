@@ -23,7 +23,7 @@ def test_guided_sr_to_4d_projects_volume_and_passes_4d_through() -> None:
         GuidedSuperResolutionStrategy,
     )
 
-    vol = torch.zeros(2, 1, 3, 8, 8)  # [B, C, D, H, W]
+    vol = torch.zeros(2, 1, 8, 8, 3)  # [B, C, H, W, D]
     out = GuidedSuperResolutionStrategy._to_4d(vol)
     assert out.shape == (6, 1, 8, 8)  # depth folded into batch
 

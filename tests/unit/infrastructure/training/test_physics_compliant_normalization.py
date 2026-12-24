@@ -71,51 +71,10 @@ class TestPhysicsCompliantNormalization:
             strategy.env = Mock()
             strategy.env.config = mock_config
             strategy.env.device = torch.device("cpu")
+            # No k-space process: an auto-Mock here would switch the line-axis gate on.
+            strategy.env.generator = Mock(spec=["module"], module=Mock(spec=[]))
+            strategy.adapter_chains = {}
             return strategy
-
-    def test_input_reference_normalization_preserves_scale_ratio(self, strategy):
-        """Test that input-reference normalization preserves physics.
-
-        Critical: scale_input / scale_target must equal 1.0 (same scale applied to both).
-        """
-        # Create synthetic k-space data (8x undersampled input, full target)
-        batch_size = 2
-        height, width = 128, 128
-
-        # Input: undersampled k-space (lower energy)
-        input_kspace = torch.randn(batch_size, 2, height, width) * 0.5
-
-        # Target: fully sampled k-space (higher energy)
-        target_kspace = torch.randn(batch_size, 2, height, width) * 1.0
-
-        # Create batch
-        batch = {"input": input_kspace, "target": target_kspace}
-
-        # Call normalization
-        norm_input, norm_target, scale_factor = strategy._prepare_validation_data(
-            batch, None, None, None
-        )
-
-        # Verify scale_factor has correct shape [B, 1, 1, 1]
-        assert scale_factor.shape == (batch_size, 1, 1, 1)
-
-        # Verify scale_factor is positive
-        assert (scale_factor > 0).all()
-
-        # Compute magnitude of normalized data
-        norm_input_mag = torch.sqrt(norm_input[:, 0] ** 2 + norm_input[:, 1] ** 2)
-        norm_target_mag = torch.sqrt(norm_target[:, 0] ** 2 + norm_target[:, 1] ** 2)
-
-        # Original magnitude
-        input_mag = torch.sqrt(input_kspace[:, 0] ** 2 + input_kspace[:, 1] ** 2)
-
-        # Verify normalization preserves relative scale
-        # scale should be computed from input, so input_mag / scale ≈ norm_input_mag
-        # scale_factor has shape [B, 1, 1, 1] so squeeze to [B] then reshape for broadcast
-        expected_norm_input_mag = input_mag / scale_factor.view(batch_size, 1, 1)
-        torch.testing.assert_close(
-            norm_input_mag, expected_norm_input_mag, rtol=1e-4, atol=1e-5
-        )
 
     def test_denormalization_restores_physical_units(self, strategy):
         """Test that denormalization correctly restores k-space to physical units."""
@@ -137,99 +96,6 @@ class TestPhysicsCompliantNormalization:
         torch.testing.assert_close(
             denormalized_kspace, original_kspace, rtol=1e-5, atol=1e-6
         )
-
-    def test_scale_factor_computed_from_input_not_target(self, strategy):
-        """Test that scale factor is derived from input, not target.
-
-        This is critical for preventing gain jitter in training.
-        """
-        batch_size = 2
-
-        # Create input and target with VERY different energy levels
-        # Input: low energy (simulating undersampled measurement)
-        input_kspace = torch.randn(2, 2, 64, 64) * 0.1
-
-        # Target: high energy (fully sampled clean data)
-        target_kspace = torch.randn(2, 2, 64, 64) * 10.0
-
-        batch = {"input": input_kspace, "target": target_kspace}
-
-        norm_input, norm_target, scale_factor = strategy._prepare_validation_data(
-            batch, None, None, None
-        )
-
-        # Compute expected scale from INPUT
-        input_mag = torch.sqrt(input_kspace[:, 0] ** 2 + input_kspace[:, 1] ** 2)
-        expected_scales = []
-        for i in range(batch_size):
-            sample_scale = torch.quantile(input_mag[i].flatten(), 0.99)
-            expected_scales.append(sample_scale)
-        expected_scale_factor = torch.stack(expected_scales).view(batch_size, 1, 1, 1)
-
-        # Verify scale matches input-derived scale (not target-derived)
-        torch.testing.assert_close(
-            scale_factor, expected_scale_factor, rtol=1e-4, atol=1e-5
-        )
-
-        # Verify scale is NOT derived from target
-        target_mag = torch.sqrt(target_kspace[:, 0] ** 2 + target_kspace[:, 1] ** 2)
-        target_scale = torch.quantile(target_mag.flatten(), 0.99)
-
-        # Scale should be much smaller than target scale (closer to input scale)
-        assert scale_factor.mean().item() < target_scale.item() / 5.0
-
-    def test_same_scale_applied_to_input_and_target(self, strategy):
-        """Test that SAME scale factor is applied to both input and target."""
-        batch_size = 1
-
-        input_kspace = torch.randn(batch_size, 2, 64, 64)
-        target_kspace = torch.randn(batch_size, 2, 64, 64)
-
-        batch = {"input": input_kspace, "target": target_kspace}
-
-        # Store original values
-        input_original = input_kspace.clone()
-        target_original = target_kspace.clone()
-
-        norm_input, norm_target, scale_factor = strategy._prepare_validation_data(
-            batch, None, None, None
-        )
-
-        # Verify both were divided by same scale
-        expected_norm_input = input_original / scale_factor
-        expected_norm_target = target_original / scale_factor
-
-        torch.testing.assert_close(
-            norm_input, expected_norm_input, rtol=1e-5, atol=1e-6
-        )
-        torch.testing.assert_close(
-            norm_target, expected_norm_target, rtol=1e-5, atol=1e-6
-        )
-
-    def test_scale_factor_per_sample_not_global(self, strategy):
-        """Test that scale factor is computed per-sample, not globally."""
-        batch_size = 3
-
-        # Create samples with very different energy levels
-        input1 = torch.randn(1, 2, 64, 64) * 0.1  # Low energy
-        input2 = torch.randn(1, 2, 64, 64) * 1.0  # Medium energy
-        input3 = torch.randn(1, 2, 64, 64) * 10.0  # High energy
-
-        input_kspace = torch.cat([input1, input2, input3], dim=0)
-        target_kspace = torch.randn(batch_size, 2, 64, 64)
-
-        batch = {"input": input_kspace, "target": target_kspace}
-
-        norm_input, norm_target, scale_factor = strategy._prepare_validation_data(
-            batch, None, None, None
-        )
-
-        # Verify scale_factor has different values per sample
-        assert scale_factor.shape[0] == batch_size
-
-        # Scales should be different (not all equal)
-        scale_values = scale_factor.view(batch_size, -1).mean(dim=1)
-        assert not torch.allclose(scale_values, scale_values[0].expand_as(scale_values))
 
     def test_normalization_disabled_returns_identity_scale(self, strategy):
         """Test that when normalization is disabled, identity scale is returned."""

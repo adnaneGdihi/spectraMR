@@ -22,6 +22,8 @@ import types
 
 import torch
 
+from spectramr.config.schemas.training.disentangled_vae import DisentangledVAEConfig
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.disentangled_vae_strategy import (
     DisentangledVAETrainingStrategy,
 )
@@ -40,6 +42,9 @@ class _RecordingComputer:
 
     def __init__(self) -> None:
         self.calls: list[dict] = []
+
+    def _get_loss_weight(self, *args, **kwargs) -> float:
+        return 0.0
 
     def compute(self, **kwargs):
         self.calls.append(kwargs)
@@ -65,8 +70,11 @@ def test_reconstruction_threads_iteration_to_loss_computer():
     s.logging_service = None
     s.device = torch.device("cpu")
     s._loss_dict_reuse = {}
-    s.env = types.SimpleNamespace(losses={}, step=0)
-    s.config = types.SimpleNamespace(model=types.SimpleNamespace(model_type="unet"))
+    s.env = types.SimpleNamespace(losses={}, step=0, generator=torch.nn.Identity())
+    s.config = types.SimpleNamespace(
+        model=types.SimpleNamespace(model_type="unet"),
+        training=types.SimpleNamespace(tall_sr=None),
+    )
     # Stub the forward / context helpers — we only exercise the loss seam.
     s._prepare_batch_context = lambda *a, **k: {"hr": target, "use_dc": False}
     s._prepare_generator_inputs = lambda *a, **k: (target, {})
@@ -93,9 +101,11 @@ def test_vae_threads_iteration_to_loss_computer():
     s.loss_computer = rec
     s.device = torch.device("cpu")
     s._loss_dict_reuse = {}
-    s.env = types.SimpleNamespace(
-        generator=lambda _x: (recon, mu, logvar), losses={}, step=0
-    )
+    class _Gen(torch.nn.Module):
+        def forward(self, _x):
+            return recon, mu, logvar
+
+    s.env = types.SimpleNamespace(generator=_Gen(), losses={}, step=0)
     s.config = types.SimpleNamespace(model=types.SimpleNamespace(model_type="vae"))
     s.precision_manager = types.SimpleNamespace(
         prepare_latent_for_kl_computation=lambda m, lv: (m, lv)
@@ -122,8 +132,8 @@ def test_disentangled_vae_threads_iteration_to_loss_computer():
     z = torch.zeros(1, 4, 2, 2)
 
     class _Gen:
-        def __call__(self, _img, _phys):
-            return recon, mu, logvar
+        def __call__(self, _img, _phys, *, return_content):
+            return recon, mu, logvar, z
 
         def encode_content(self, _img):
             return z
@@ -138,8 +148,16 @@ def test_disentangled_vae_threads_iteration_to_loss_computer():
     s.config = types.SimpleNamespace(
         training=types.SimpleNamespace(kl_anneal_end=0.0001)
     )
-    s._get_loss_weight = lambda *a, **k: 0.0
+    s._live_loss_weight = lambda *a, **k: 0.0
+    s.loop_state = LoopState(iteration=_ITER)  # the seam the training loop advances
+    block = DisentangledVAEConfig()  # what setup binds when the arm declares no block
+    s._term_weights = {
+        "w_translation": block.w_translation,
+        "w_anatomy": block.w_anatomy,
+        "w_perceptual": block.w_perceptual,
+    }
     s._anatomy_criterion = lambda a, b: torch.zeros((), requires_grad=True)
+    s._compute_training_metrics = lambda *a, **k: {}
 
     s._compute_losses_impl(img, img, epoch=0, iteration=_ITER)
 

@@ -28,6 +28,8 @@ from typing import Any, Protocol, runtime_checkable
 
 import torch
 
+from spectramr.core.rank_select import kth_scalar
+
 
 @runtime_checkable
 class IConformalCalibrator(Protocol):
@@ -184,8 +186,7 @@ class ConformalCalibrator:
         if k > n:
             self._quantile = float("inf")
         else:
-            sorted_scores, _ = torch.sort(all_scores)
-            self._quantile = float(sorted_scores[k - 1].item())
+            self._quantile = kth_scalar(all_scores, k)
         return self
 
     def predict(
@@ -238,4 +239,18 @@ class ConformalCalibrator:
         return score[mask]
 
 
-__all__ = ["ConformalCalibrator", "IConformalCalibrator", "foreground_mask"]
+def conformal_p_value(sorted_scores: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+    """``p = (1 + #{s_i >= s_new}) / (n + 1)`` per entry of ``s``; ties count against ``s`` (U2).
+
+    ``sorted_scores`` is the ascending ``[n]`` calibration vector, the result has the shape of
+    ``s`` (float64) and a minimum of ``1 / (n + 1)``. One ``searchsorted`` per call, on the table's device.
+    """
+    if sorted_scores.ndim != 1 or sorted_scores.numel() == 0:
+        raise ValueError(f"sorted_scores must be a non-empty 1-D tensor; got {tuple(sorted_scores.shape)}.")
+    n = sorted_scores.numel()
+    s = s.to(device=sorted_scores.device, dtype=sorted_scores.dtype)
+    at_least = n - torch.searchsorted(sorted_scores, s.contiguous(), right=False)
+    return (1 + at_least).to(torch.float64) / (n + 1)
+
+
+__all__ = ["ConformalCalibrator", "IConformalCalibrator", "conformal_p_value", "foreground_mask"]

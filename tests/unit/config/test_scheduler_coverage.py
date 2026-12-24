@@ -149,12 +149,12 @@ class TestLrSchedulerStrategyGhostField:
         with pytest.raises(ConfigurationError, match="not_a_scheduler"):
             resolve_scheduler_spec(cfg, max_iterations=1000)
 
-    def test_lr_scheduler_strategy_default_is_cosine(self):
-        """The schema default is 'cosine' — verify it matches what users expect."""
+    def test_lr_scheduler_strategy_default_is_cosine_annealing(self):
+        """The schema default is 'cosine_annealing', the registered name (one name per class)."""
         from spectramr.config.schemas.optimization import OptimizationConfigSchema
 
         config = OptimizationConfigSchema()
-        assert config.lr_scheduler_strategy == "cosine", (
+        assert config.lr_scheduler_strategy == "cosine_annealing", (
             f"Expected default 'cosine', got '{config.lr_scheduler_strategy}'.\n"
             "If the default changed, update YAML templates accordingly."
         )
@@ -183,9 +183,12 @@ class TestBuildSchedulersWithDict:
         from spectramr.config.schemas.metrics import MetricsConfigSchema
         from spectramr.config.schemas.model import ModelConfigSchema
         from spectramr.config.schemas.optimization import OptimizationConfigSchema
+        from spectramr.config.schemas.training.base import TrainingStrategyConfigSchema
         from spectramr.config.settings import TrainingSettings
 
+        # The optimizer layout follows the paradigm the strategy class declares; there is no default.
         return TrainingSettings(
+            training=TrainingStrategyConfigSchema(strategy_class="reconstruction"),
             model=ModelConfigSchema(),
             data=DataConfigSchema(),
             optimization=OptimizationConfigSchema(scheduler={"type": scheduler_type, **params}),

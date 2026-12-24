@@ -36,7 +36,6 @@ from spectramr.models.losses.registry import register_loss
 
 @register_loss(
     name="noise2noise",
-    aliases=["Noise2NoiseLoss", "n2n"],
     domain="image",
 )
 class Noise2NoiseLoss(nn.Module):

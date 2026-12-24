@@ -1,0 +1,69 @@
+{
+ "plain": {
+  "batches_per_epoch": 3,
+  "epoch0": [
+   [
+    4,
+    0
+   ],
+   [
+    3,
+    1
+   ],
+   [
+    5,
+    2
+   ]
+  ],
+  "epoch1": [
+   [
+    0,
+    4
+   ],
+   [
+    1,
+    5
+   ],
+   [
+    3,
+    2
+   ]
+  ],
+  "resume_at": 4,
+  "resume_continuation": [
+   [
+    1,
+    5
+   ],
+   [
+    3,
+    2
+   ]
+  ]
+ },
+ "queue": {
+  "batches_per_epoch": 6,
+  "epoch0": [
+   "1ba37615f7397707",
+   "389ec0c8cee57cdf",
+   "368ea5264b243996",
+   "5a43102576ed838e",
+   "d0a3c32075acd0a0",
+   "c9e28c2b42e129c0"
+  ],
+  "epoch1": [
+   "857f60c78fcd2745",
+   "3dd8092da6c13ced",
+   "978836d0d96737c0",
+   "417695e72d28bf60",
+   "03bb806caeb03632",
+   "ba5c1d14fcfb5ccc"
+  ],
+  "resume_at": 9,
+  "resume_continuation": [
+   "417695e72d28bf60",
+   "03bb806caeb03632",
+   "ba5c1d14fcfb5ccc"
+  ]
+ }
+}

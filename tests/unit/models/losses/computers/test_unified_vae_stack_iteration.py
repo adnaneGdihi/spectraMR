@@ -21,7 +21,16 @@ import torch
 from torch import nn
 
 from spectramr.config.settings import TrainingSettings
+from spectramr.domain.exceptions import ConfigurationError
 from spectramr.models.losses.computers import UnifiedVAELossComputer, UnifiedVQVAELossComputer
+from tests.fixtures.run_losses import director_losses
+
+
+def _built(cls: type, config: object, **kwargs: object) -> object:
+    """``cls`` built as its strategy builds it: the VAE computer reads the director's stack."""
+    if cls is UnifiedVAELossComputer:
+        kwargs["losses"] = director_losses(config)
+    return cls(config=config, **kwargs)
 
 
 class _Constant(nn.Module):
@@ -54,13 +63,13 @@ def _pair() -> tuple[torch.Tensor, torch.Tensor]:
 
 
 _PERCEPTUAL = {
-    "image_losses": [{"name": "mse", "weight": 1.0}, {"name": "perceptual", "weight": 3.7}]
+    "image_losses": [{"name": "l2", "weight": 1.0}, {"name": "perceptual", "weight": 3.7}]
 }
 
 
 def _computer(cls: type, losses: dict) -> UnifiedVAELossComputer | UnifiedVQVAELossComputer:
     """Built on an mse-only config so ``LossBuilder`` loads no VGG; the weights are ``losses``'."""
-    computer = cls(config=_settings({"image_losses": [{"name": "mse", "weight": 1.0}]}))
+    computer = _built(cls, _settings({"image_losses": [{"name": "l2", "weight": 1.0}]}))
     computer.config = _settings(losses)
     return computer
 
@@ -94,19 +103,18 @@ def test_inside_the_warmup_window_the_gated_term_is_absent(cls) -> None:
 
 
 def test_the_kl_term_is_weighted_at_the_annealed_beta() -> None:
-    computer = UnifiedVAELossComputer(
-        config=_settings(
-            {"image_losses": [{"name": "mse", "weight": 1.0}]},
-            training={
-                "vae": {
-                    "anneal_kl_beta": True,
-                    "kl_beta_start": 0.0,
-                    "kl_beta_end": 1.0,
-                    "kl_anneal_steps": 100,
-                }
-            },
-        )
+    settings = _settings(
+        {"image_losses": [{"name": "l2", "weight": 1.0}]},
+        training={
+            "vae": {
+                "anneal_kl_beta": True,
+                "kl_beta_start": 0.0,
+                "kl_beta_end": 1.0,
+                "kl_anneal_steps": 100,
+            }
+        },
     )
+    computer = UnifiedVAELossComputer(config=settings, losses=director_losses(settings))
     computer.reconstruction_name = "l2"  # the declared mse (_PERCEPTUAL)
     computer.reconstruction_loss_fn = _Constant(5.0)
     pred, target = _pair()
@@ -118,3 +126,38 @@ def test_the_kl_term_is_weighted_at_the_annealed_beta() -> None:
         kl = float(out.components["kl"])
         assert kl == pytest.approx(2.0)  # 0.5 * sum(mu**2) over 4 dims
         assert float(out.total) == pytest.approx(5.0 + beta * kl)
+
+
+_L1_ONLY = {"image_losses": [{"name": "l1", "weight": 2.0}]}
+
+
+@pytest.mark.parametrize("cls", [UnifiedVAELossComputer, UnifiedVQVAELossComputer])
+def test_a_reconstruction_held_by_the_default_warmup_is_refused(cls) -> None:
+    """``l1`` is in the default warm-up set; gated, it left the latent term training alone."""
+    with pytest.raises(ConfigurationError, match="default warm-up set"):
+        cls(config=_settings(_L1_ONLY))
+
+
+@pytest.mark.parametrize("cls", [UnifiedVAELossComputer, UnifiedVQVAELossComputer])
+@pytest.mark.parametrize("warmup, first_step", [(0, 10.0), (100, None)])
+def test_an_authored_warmup_is_honoured(cls, warmup: int, first_step: float | None) -> None:
+    computer = _built(
+        cls, _settings({**_L1_ONLY, "reconstruction": {"warmup_iterations": warmup}})
+    )
+    computer.reconstruction_loss_fn = _Constant(5.0)
+    pred, target = _pair()
+
+    out = computer.compute(pred, target, iteration=0)
+
+    if first_step is None:
+        assert "reconstruction" not in out.components
+    else:
+        assert float(out.total) == pytest.approx(first_step)
+    assert float(computer.compute(pred, target, iteration=100).total) == pytest.approx(10.0)
+
+
+def test_a_second_ungated_reconstruction_term_keeps_the_default_warmup_legal() -> None:
+    settings = _settings(
+        {"image_losses": [{"name": "l1", "weight": 1.0}, {"name": "l2", "weight": 1.0}]}
+    )
+    UnifiedVAELossComputer(config=settings, losses=director_losses(settings))

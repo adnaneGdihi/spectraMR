@@ -20,6 +20,7 @@ import torch
 from torch import nn
 
 from spectramr.config.schemas.enums import TrainingModeTypes
+from spectramr.core.volume_layout import from_depth_second, to_depth_second
 
 from .base_inference_strategy import BaseInferenceStrategy
 
@@ -60,10 +61,12 @@ class GeoMambaULFInferenceStrategy(BaseInferenceStrategy):
     ) -> torch.Tensor:
         if input_tensor.ndim != 5:
             raise ValueError(
-                f"GeoMamba-ULF inference expects (B, C, D, H, W); got {tuple(input_tensor.shape)}"
+                f"GeoMamba-ULF inference expects the loader's (B, C, H, W, D); "
+                f"got {tuple(input_tensor.shape)}"
             )
 
-        volume = input_tensor
+        # The loader is depth last; the unwarp and GeoMambaUNet read depth second.
+        volume = to_depth_second(input_tensor)
 
         # Optional physical unwarp (B0 / Maxwell). Lazily import to
         # avoid the heavy physics module load when unused.
@@ -74,7 +77,8 @@ class GeoMambaULFInferenceStrategy(BaseInferenceStrategy):
         mask: torch.Tensor | None = None
         if isinstance(mask_obj, torch.Tensor):
             mt = cast(torch.Tensor, mask_obj)
-            mask = mt.to(self.device) if mt.device != self.device else mt
+            mt = mt.to(self.device) if mt.device != self.device else mt
+            mask = to_depth_second(mt)
 
         contrast_id = kwargs.get("contrast_id", self.config.get("contrast_id", 0))
         if not isinstance(contrast_id, torch.Tensor):
@@ -86,20 +90,19 @@ class GeoMambaULFInferenceStrategy(BaseInferenceStrategy):
                 device=self.device,
             )
 
-        with torch.no_grad():
-            output = self.model(
-                volume,
-                mask=mask,
-                contrast_id=contrast_id,
+        output = self.model(
+            volume,
+            mask=mask,
+            contrast_id=contrast_id,
+        )
+        # Some models return dicts (cf. ReconstructionInferenceStrategy).
+        if isinstance(output, dict):
+            output = (
+                output.get("reconstruction")
+                or output.get("output")
+                or next(iter(output.values()))
             )
-            # Some models return dicts (cf. ReconstructionInferenceStrategy).
-            if isinstance(output, dict):
-                output = (
-                    output.get("reconstruction")
-                    or output.get("output")
-                    or next(iter(output.values()))
-                )
-        return output
+        return from_depth_second(output)
 
     def postprocess_output(self, output_tensor: torch.Tensor, **_kwargs: Any) -> torch.Tensor:
         out = output_tensor.detach().cpu()

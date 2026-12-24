@@ -18,6 +18,7 @@ import torch.nn as nn
 
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
 from spectramr.infrastructure.physics.group_actions import DihedralGroup
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.equivariant_imaging_strategy import (
     EquivariantImagingStrategy,
     equivariant_imaging_branches,
@@ -123,7 +124,9 @@ def test_strategy_routes_equivariance_through_registered_loss():
     facade target), not a private re-implementation — asserted from source."""
     import inspect
 
-    src = inspect.getsource(EquivariantImagingStrategy)
+    from spectramr.infrastructure.training.strategies import equivariant_imaging_step
+
+    src = inspect.getsource(EquivariantImagingStrategy) + inspect.getsource(equivariant_imaging_step)
     assert "transformed_recon" in src
     assert "EquivariantSSLReconLoss" in src
     # measurement-consistency anchor is present (prevents the trivial f≡const).
@@ -147,11 +150,21 @@ def test_it_declares_its_own_loss_ownership() -> None:
 def test_only_the_multicoil_operator_arm_builds_its_own_model_input() -> None:
     """#2240: with ``multicoil_operator`` the strategy SENSE-combines the coils, so the
     loaded batch width is not what the network sees and the base guard must defer."""
-    st = object.__new__(EquivariantImagingStrategy)
-    st.multicoil_operator = True
-    assert st.builds_own_model_input() is True
-    st.multicoil_operator = False
-    assert st.builds_own_model_input() is False
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    def cfg(multicoil: bool) -> SimpleNamespace:
+        ei = SimpleNamespace(multicoil_operator=multicoil)
+        return SimpleNamespace(training=SimpleNamespace(equivariant_imaging=ei))
+
+    domains = "spectramr.infrastructure.training.strategies.equivariant_imaging_strategy.model_domains"
+    build = EquivariantImagingStrategy.builds_own_model_input_for
+    with patch(domains, return_value=(False, False)):
+        assert build(cfg(True)) is True
+        assert build(cfg(False)) is False
+    # A k-space network consumes the measurement itself, so the loader width is what it sees.
+    with patch(domains, return_value=(True, True)):
+        assert build(cfg(True)) is False
 
 
 # ---------------------------------------------------------------------------
@@ -224,7 +237,7 @@ def test_validation_without_the_batch_is_still_refused(_multicoil_run) -> None:
 def test_the_validation_image_renders_on_the_capture_context(_multicoil_run) -> None:
     """#2431: the loop's image capture handed the forward a bare context, so the
     operator raised on every pass and no validation image was ever saved."""
-    from spectramr.pipelines.train import visual_capture_inputs
+    from spectramr.pipelines.training.validation.visual_capture import visual_capture_inputs
 
     strategy, _, val = _multicoil_run
     x, _, context = visual_capture_inputs(strategy, val.input, val.target, val)
@@ -291,8 +304,14 @@ def test_the_undeclared_transform_scores_kspace_magnitude() -> None:
 def test_the_arms_declare_the_target_transform() -> None:
     from tests.fixtures.self_supervised_batches import load_arm
 
-    for arm in ("ei_unet_m4raw_r4", "ei_control_mc_only_m4raw_r4", "ei_multicoil_m4raw_r4"):
-        assert load_arm(arm).validation.scoring.output_transform == "ifft_target_magnitude"
+    # The multicoil arm scores the SENSE-combined image since #3287; both are image views.
+    expected = {
+        "ei_unet_m4raw_r4": "ifft_target_magnitude",
+        "ei_control_mc_only_m4raw_r4": "ifft_target_magnitude",
+        "ei_multicoil_m4raw_r4": "sense_magnitude",
+    }
+    for arm, transform in expected.items():
+        assert load_arm(arm).validation.scoring.output_transform == transform
 
 
 def test_an_image_network_owns_its_zero_filled_baseline(_multicoil_run) -> None:
@@ -392,11 +411,11 @@ def _ei_on_rank(monkeypatch, rank: int | None) -> EquivariantImagingStrategy:
     """The real ``__init__`` over the arm's config, without building the model."""
     from types import SimpleNamespace
 
-    from spectramr.infrastructure.training.strategies import rng_streams
+    from spectramr.core import data_rank
     from tests.fixtures.self_supervised_batches import load_arm
 
     config = load_arm("ei_multicoil_m4raw_r4")
-    monkeypatch.setattr(rng_streams, "distributed_rank", lambda: rank)
+    monkeypatch.setattr(data_rank, "distributed_rank", lambda: rank)
 
     def bare_init(self, env=None, device=None, **kwargs):
         self.config = config
@@ -435,6 +454,7 @@ def _stub_step(alpha: float) -> tuple[EquivariantImagingStrategy, list[int], dic
     mask = _partial_mask(n, n)
     y = as_interleaved(mask * fft2c(_complex(1, 1, n, n, seed=4)))
     st = object.__new__(EquivariantImagingStrategy)
+    st.loop_state = LoopState()
     st.multicoil_operator, st._consumes_kspace, st._emits_kspace = False, False, False
     st._group, st._rng, st.n_group_samples = DihedralGroup(), torch.Generator().manual_seed(0), 2
     st.measurement_target, st.alpha, st._gsure = "measured", alpha, None
@@ -503,6 +523,7 @@ def test_the_context_metrics_grade_the_network_image_as_coil_kspace(multicoil) -
     maps = maps / maps.abs().pow(2).sum(1, keepdim=True).sqrt()
     image = _complex(1, 1, h, w, seed=1)
     st = object.__new__(EquivariantImagingStrategy)
+    st.loop_state = LoopState()
     st.multicoil_operator, st._emits_kspace = multicoil, False
     context = {"coil_sensitivities": maps, "mask": torch.ones(1, 1, h, w)}
     graded, domain = st._context_metric_prediction(as_interleaved(image), context)
@@ -513,6 +534,7 @@ def test_the_context_metrics_grade_the_network_image_as_coil_kspace(multicoil) -
 
 def test_a_kspace_network_is_graded_on_its_own_output() -> None:
     st = object.__new__(EquivariantImagingStrategy)
+    st.loop_state = LoopState()
     st.multicoil_operator, st._emits_kspace = True, True
     raw = torch.randn(1, 8, 12, 20)
     graded, domain = st._context_metric_prediction(raw, {})
@@ -528,6 +550,7 @@ def test_the_step_declares_the_tensor_the_network_is_fed_once() -> None:
     mask = _partial_mask(n, n)
     y = as_interleaved(mask * fft2c(_complex(1, 1, n, n, seed=2)))
     st = object.__new__(EquivariantImagingStrategy)
+    st.loop_state = LoopState()
     st.multicoil_operator, st._consumes_kspace, st._emits_kspace = False, False, False
     st._group, st._rng, st.n_group_samples = DihedralGroup(), torch.Generator().manual_seed(0), 2
     st.measurement_target, st.alpha, st._gsure = "measured", 1.0, None
@@ -560,6 +583,7 @@ class TestTheAnchorCarriesItsDeclaredWeight:
     @staticmethod
     def _strategy(config):
         st = object.__new__(EquivariantImagingStrategy)
+        st.loop_state = LoopState()
         st.config = config
         return st
 
@@ -569,17 +593,19 @@ class TestTheAnchorCarriesItsDeclaredWeight:
         assert self._strategy(load_arm("rep_ei_m4raw_r2"))._anchor_weight() == pytest.approx(1.0)
 
     def test_a_declared_weight_reaches_the_anchor(self, monkeypatch) -> None:
-        import spectramr.infrastructure.training.strategies.equivariant_imaging_strategy as mod
+        from tests.utils.weight_table_stub import weight_table
 
-        monkeypatch.setattr(mod, "declared_loss_weights", lambda config: {"masked_kspace_l2": 0.25})
-        assert self._strategy(object())._anchor_weight() == pytest.approx(0.25)
+        st = self._strategy(object())
+        st._loss_weight_table = weight_table({"masked_kspace_l2": 0.25})
+        assert st._anchor_weight() == pytest.approx(0.25)
 
     def test_planted_a_missing_declaration_raises(self, monkeypatch) -> None:
-        import spectramr.infrastructure.training.strategies.equivariant_imaging_strategy as mod
+        from tests.utils.weight_table_stub import weight_table
 
-        monkeypatch.setattr(mod, "declared_loss_weights", lambda config: {"l1": 0.0})
+        st = self._strategy(object())
+        st._loss_weight_table = weight_table({"l1": 0.0})
         with pytest.raises(ValueError, match="no entry for it"):
-            self._strategy(object())._anchor_weight()
+            st._anchor_weight()
 
 
 # ---------------------------------------------------------------------------
@@ -600,7 +626,7 @@ def _band_arm(**knobs):
 
 
 def test_the_band_knobs_take_a_training_step_and_project_the_target(monkeypatch) -> None:
-    import spectramr.infrastructure.training.strategies.equivariant_imaging_strategy as eis
+    import spectramr.infrastructure.training.strategies.equivariant_imaging_step as eis
 
     calls = []
     real = eis.band_project
@@ -643,3 +669,41 @@ def test_val_loss_is_the_training_anchor_not_an_image_vs_kspace_l1(_multicoil_ru
     metrics = strategy.validation_step(val.input, val.target, batch_data=val)
     ratio = float(metrics["val_loss"]) / float(train_loss["loss_consistency"])
     assert 0.1 < ratio < 10.0, f"val_loss {metrics['val_loss']} is off the anchor's scale"
+
+
+def test_infer_refuses_the_unrolled_arm_it_cannot_build_a_h_y_for() -> None:
+    """The unrolled net reads A^H y, built only inside the training step."""
+    import types
+
+    import spectramr.models.generators  # noqa: F401  (populates the registry)
+
+    config = types.SimpleNamespace(
+        model=types.SimpleNamespace(model_type="unrolled_reconstruction"),
+        training=types.SimpleNamespace(
+            equivariant_imaging=types.SimpleNamespace(multicoil_operator=True)
+        ),
+    )
+    assert "A^H y" in (EquivariantImagingStrategy.standalone_infer_blocker(config) or "")
+
+
+class _SumSink:
+    """Every grad-enabled weighted term reported while armed."""
+
+    def __init__(self) -> None:
+        self.terms: dict[str, torch.Tensor] = {}
+
+    def observe_term(self, name, value, weight, *, grad_enabled, zero_cause) -> None:
+        if grad_enabled:
+            self.terms[name] = (weight * value).detach()
+
+
+@pytest.mark.parametrize("alpha", [0.0, 0.5])
+def test_the_reported_terms_sum_to_the_training_loss(alpha: float) -> None:
+    from spectramr.core.step0_probe import armed
+
+    sink = _SumSink()
+    with armed(sink):
+        _, _, losses = _stub_step(alpha=alpha)
+    expected = {"loss_consistency", "loss_equivariance"} if alpha else {"loss_consistency"}
+    assert set(sink.terms) == expected
+    torch.testing.assert_close(sum(sink.terms.values()), losses["loss"].detach())

@@ -37,16 +37,21 @@ and changes nothing (non-negotiable 8, pitfall #15/#16).
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
+
+from spectramr.config.schemas.physics import DEFAULT_DC_METHOD, DEFAULT_DC_NOISE_SIGMA_SOURCE
 
 __all__ = [
     "DC_SSOT_KEYS",
     "SUPPORTED_NOISE_TYPES",
     "DCKnobReadership",
+    "dc_inert_reason",
+    "declared_dc_knobs",
     "inert_dc_knobs",
-    "schema_defaults",
     "resolve_effective_dc",
+    "schema_defaults",
     "ssot_pairs",
 ]
 
@@ -66,6 +71,8 @@ DC_SSOT_KEYS: tuple[tuple[str, str], ...] = (
     ("train_noise_level", "train_noise_level"),
     ("eval_noise_level", "eval_noise_level"),
     ("noise_type", "noise_type"),
+    ("dc_noise_sigma_source", "noise_sigma_source"),
+    ("dc_guard_radius", "guard_radius"),
 )
 
 #: Noise models the DC layers actually implement.
@@ -81,20 +88,25 @@ SUPPORTED_NOISE_TYPES: frozenset[str] = frozenset({"gaussian"})
 #: ``use_dc`` and ``dc_method`` are read by every method and so are absent.
 DCKnobReadership: dict[str, frozenset[str]] = {
     # Every branch that passes the value somewhere: lambda_init / beta /
-    # hf_lambda / weight. 'hard' is deliberately NOT here.
+    # hf_lambda / weight / blend. 'hard' is deliberately NOT here.
     "dc_weight": frozenset(
-        {"soft", "noise_adjusted", "noise_adaptive", "target_aware_fsdc", "wiener_gain"}
+        {"soft", "noise_adjusted", "noise_adaptive", "target_aware_fsdc", "wiener_gain", "nufft_sample"}
     ),
-    # Only the layers whose constructors accept a noise level: HardDataConsistency
-    # and the SimpleDataConsistency fallback. The learned/soft layers do not.
+    # Only HardDataConsistency's constructor accepts a train/eval noise level and type;
+    # the learned, soft and Wiener-family layers take none.
     "train_noise_level": frozenset({"hard"}),
     "eval_noise_level": frozenset({"hard"}),
     "noise_type": frozenset({"hard"}),
+    # The Wiener-family layers weigh measured power against a noise level; nothing else
+    # does. noise_adjusted subclasses noise_adaptive and is fed the same way.
+    "dc_noise_sigma_source": frozenset(
+        {"noise_adaptive", "noise_adjusted", "wiener_gain", "whitened_guard"}
+    ),
+    "dc_guard_radius": frozenset({"whitened_guard"}),
 }
 
-#: Methods handled by a branch that constructs ``SimpleDataConsistency``, which
-#: accepts both a weight and the noise levels. Anything not named in the
-#: generator's explicit branches lands here.
+#: Methods the generator builds an explicit DC layer for; any other method is
+#: refused there (and by ``VALID_DC_METHODS``) before a knob is read.
 _EXPLICIT_METHODS = frozenset(
     {
         "soft",
@@ -105,10 +117,26 @@ _EXPLICIT_METHODS = frozenset(
         "hard",
         "target_aware_fsdc",
         "wiener_gain",
+        "whitened_guard",
+        "nufft_sample",
     }
 )
 
-_DISABLE_SENTINELS = frozenset({"", "none", "off", "disabled"})
+#: ``dc_method`` value meaning "no data consistency"; the other spellings normalise to it.
+#: Only an unconstrained reverse loop may run it (``reverse_physics.resolve_reverse_physics``).
+DISABLED_DC_METHOD: str = "none"
+#: Every "no DC" spelling, compared case-insensitively; YAML ``null`` is the fifth.
+DISABLED_DC_SPELLINGS: frozenset[str] = frozenset({"", "none", "off", "disabled"})
+
+
+def is_disabled_dc_method(value: object) -> bool:
+    """Whether a declared ``dc_method`` means "no data consistency" (``None`` included)."""
+    return value is None or (isinstance(value, str) and value.strip().lower() in DISABLED_DC_SPELLINGS)
+
+
+def canonical_dc_method(value: object) -> str:
+    """The declared ``dc_method`` with every "no DC" spelling as ``'none'``; others unchanged."""
+    return DISABLED_DC_METHOD if is_disabled_dc_method(value) else str(value)
 
 
 @dataclass(frozen=True)
@@ -129,18 +157,29 @@ class ResolvedDC:
     source: str
 
 
+def _get(obj: Any, name: str) -> Any:
+    """``obj.name`` for a settings object, ``obj[name]`` for a raw mapping (predict's config)."""
+    if isinstance(obj, Mapping):
+        return obj.get(name)
+    return getattr(obj, name, None)
+
+
 def ssot_pairs(dc: Any) -> tuple[tuple[str, Any], ...]:
     """``(kwarg_name, value)`` for every key ``physics.data_consistency`` owns.
 
     Args:
-        dc: A ``DataConsistencyConfig`` (or anything exposing its fields).
+        dc: A ``DataConsistencyConfig`` (or anything exposing its fields), or a raw
+            mapping, which carries only the keys it declares.
 
     Returns:
         One pair per row of :data:`DC_SSOT_KEYS` the object actually carries.
     """
     pairs = []
     for kwarg, field in DC_SSOT_KEYS:
-        if hasattr(dc, field):
+        if isinstance(dc, Mapping):
+            if field in dc:
+                pairs.append((kwarg, dc[field]))
+        elif hasattr(dc, field):
             pairs.append((kwarg, getattr(dc, field)))
     return tuple(pairs)
 
@@ -154,19 +193,21 @@ def reads_knob(method: str | None, knob: str) -> bool:
 
     Returns:
         False when DC is disabled. True when the method is not one of the
-        generator's explicit branches, because the ``SimpleDataConsistency``
-        fallback accepts every knob here.
+        generator's explicit branches: the generator refuses such a method, so
+        the knob audit leaves it to that error.
     """
-    if method is None or str(method).lower() in _DISABLE_SENTINELS:
+    if is_disabled_dc_method(method):
         return False
     if knob not in DCKnobReadership:
         return True
     if method not in _EXPLICIT_METHODS:
-        return True  # SimpleDataConsistency fallback accepts all of them
+        return True  # the generator raises on it; no inert-knob finding to add
     return method in DCKnobReadership[knob]
 
 
-def resolve_effective_dc(config: Any) -> ResolvedDC:
+def resolve_effective_dc(
+    config: Any = None, *, model_kwargs: Mapping[str, Any] | None = None
+) -> ResolvedDC:
     """Resolve the DC settings the generator will see, with SSOT precedence.
 
     Mirrors ``generator_kwargs`` step 3c: ``physics.data_consistency`` wins
@@ -175,30 +216,29 @@ def resolve_effective_dc(config: Any) -> ResolvedDC:
     when the physics block is absent entirely.
 
     Args:
-        config: A ``TrainingSettings``-shaped object.
+        config: A ``TrainingSettings``-shaped object, or the raw config mapping predict holds.
+        model_kwargs: Instead of ``config``: a generator's resolved kwargs, read by name.
 
     Returns:
         The resolved settings. ``enabled`` is False when no DC layer is built.
     """
-    model = getattr(config, "model", None)
-    model_kwargs = dict(getattr(model, "model_kwargs", {}) or {}) if model else {}
+    if model_kwargs is not None:
+        values = {kwarg: model_kwargs[kwarg] for kwarg, _field in DC_SSOT_KEYS if kwarg in model_kwargs}
+        return _resolved(values, model_kwargs, "model_kwargs")
+    model = _get(config, "model")
+    declared = dict(_get(model, "model_kwargs") or {}) if model else {}
+    physics = _get(config, "physics")
+    dc = _get(physics, "data_consistency") if physics is not None else None
+    if dc is None:
+        return resolve_effective_dc(model_kwargs=declared)
+    return _resolved(dict(ssot_pairs(dc)), declared, "physics")
 
-    physics = getattr(config, "physics", None)
-    dc = getattr(physics, "data_consistency", None) if physics is not None else None
 
-    if dc is not None:
-        values = dict(ssot_pairs(dc))
-        source = "physics"
-    else:
-        values = {k: model_kwargs[k] for k, _ in DC_SSOT_KEYS if k in model_kwargs}
-        source = "model_kwargs"
-
+def _resolved(values: dict[str, Any], model_kwargs: Mapping[str, Any], source: str) -> ResolvedDC:
     enabled = bool(values.get("use_dc", model_kwargs.get("use_dc", True)))
-    method = values.get("dc_method", model_kwargs.get("dc_method", "hard"))
-    if method is not None and str(method).lower() in _DISABLE_SENTINELS:
-        enabled = False
-        method = None
-
+    method = values.get("dc_method", model_kwargs.get("dc_method", DEFAULT_DC_METHOD))
+    if is_disabled_dc_method(method):
+        enabled, method = False, None
     return ResolvedDC(enabled=enabled, method=method, values=values, source=source)
 
 
@@ -215,39 +255,44 @@ def schema_defaults() -> dict[str, Any]:
     return {kwarg: fields[field].default for kwarg, field in DC_SSOT_KEYS}
 
 
-def inert_dc_knobs(config: Any) -> tuple[tuple[str, Any, str], ...]:
-    """DC knobs this arm declares that its resolved ``dc_method`` cannot read.
+def dc_inert_reason(method: str, knob: str) -> str:
+    """Why ``knob`` cannot matter under ``method``: one wording for the checker and the fate."""
+    return f"dc_method={method!r} builds a layer that takes no {knob!r} parameter"
 
-    Only knobs whose declared value **differs from the schema default** are
-    reported: emitting every defaulted field would make the finding a tautology
-    (a ``model_dump`` presence test is always true), and a defaulted value is not
-    something the author chose.
 
-    Args:
-        config: A ``TrainingSettings``-shaped object.
+def declared_dc_knobs(config: Any) -> tuple[tuple[str, Any, str, bool], ...]:
+    """``(kwarg, value, method, read)`` per declared DC knob; empty when no DC layer is built.
 
-    Returns:
-        ``(kwarg_name, declared_value, reason)`` triples, empty when clean.
+    Declared means the value **differs from the schema default**: ``model_dump`` emits
+    every field, so presence is a tautology, and a default is not the author's choice.
     """
     resolved = resolve_effective_dc(config)
     if not resolved.enabled or resolved.method is None:
         return ()
-
+    method = resolved.method
     defaults = schema_defaults()
-    findings = []
+    declared = []
     for knob in DCKnobReadership:
-        if knob not in resolved.values:
-            continue
-        value = resolved.values[knob]
+        value = resolved.values.get(knob)
         if value is None or value == defaults.get(knob):
             continue
-        if reads_knob(resolved.method, knob):
-            continue
-        findings.append(
-            (
-                knob,
-                value,
-                f"dc_method={resolved.method!r} builds a layer that takes no {knob!r} parameter",
-            )
-        )
-    return tuple(findings)
+        declared.append((knob, value, method, reads_knob(method, knob)))
+    return tuple(declared)
+
+
+def inert_dc_knobs(config: Any) -> tuple[tuple[str, Any, str], ...]:
+    """``(kwarg, value, reason)`` per :func:`declared_dc_knobs` row the method cannot read."""
+    return tuple(
+        (knob, value, dc_inert_reason(method, knob))
+        for knob, value, method, read in declared_dc_knobs(config)
+        if not read
+    )
+
+
+def noise_sigma_source(config: Any) -> str:
+    """``dc_noise_sigma_source`` as the generator resolves it, for training and predict alike.
+
+    Accepts a settings object or the raw mapping predict holds; an arm declaring the
+    source in ``model.model_kwargs`` (no ``physics`` block) agrees with the generator.
+    """
+    return str(resolve_effective_dc(config).values.get("dc_noise_sigma_source", DEFAULT_DC_NOISE_SIGMA_SOURCE))

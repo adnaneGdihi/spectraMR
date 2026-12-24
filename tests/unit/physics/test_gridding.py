@@ -2,7 +2,6 @@
 
 Covers:
   - RadialDCF
-  - IterativeDCF
   - KaiserBesselKernel
 """
 
@@ -12,7 +11,6 @@ import math
 
 import pytest
 import torch
-
 
 # ---------------------------------------------------------------------------
 # helpers
@@ -38,11 +36,10 @@ def _radial_traj(n_spokes: int, n_per_spoke: int) -> torch.Tensor:
 def test_canary_gridding_imports():
     """All public symbols import cleanly."""
     from spectramr.infrastructure.physics.gridding import (
-        RadialDCF,
-        IterativeDCF,
         KaiserBesselKernel,
+        RadialDCF,
     )
-    assert all([RadialDCF, IterativeDCF, KaiserBesselKernel])
+    assert all([RadialDCF, KaiserBesselKernel])
 
 
 @pytest.mark.physics
@@ -54,17 +51,6 @@ def test_canary_radial_dcf_trivial():
     w = dcf(traj)
     assert w.shape == (32,)
     assert (w >= 0).all()
-
-
-@pytest.mark.physics
-def test_canary_iterative_dcf_trivial():
-    """IterativeDCF forward on a small trajectory completes."""
-    from spectramr.infrastructure.physics.gridding import IterativeDCF
-    dcf = IterativeDCF(num_iters=3)
-    traj = _radial_traj(4, 8)   # [32, 2]
-    w = dcf(traj)
-    assert w.shape == (32,)
-    assert (w > 0).all()
 
 
 @pytest.mark.physics
@@ -118,29 +104,6 @@ def test_radial_dcf_central_sample_weight():
     traj = _radial_traj(n_spokes, n_per_spoke)
     w = dcf(traj)
     # The normalised weight is well-defined; just check no NaN
-    assert not torch.isnan(w).any()
-
-
-# ---------------------------------------------------------------------------
-# Parametrized — IterativeDCF
-# ---------------------------------------------------------------------------
-
-@pytest.mark.physics
-@pytest.mark.parametrize(
-    "n_pts, n_iters",
-    [
-        (16, 3),
-        (32, 5),
-        (64, 3),
-    ],
-    ids=["n16-it3", "n32-it5", "n64-it3"],
-)
-def test_iterative_dcf_shape(n_pts, n_iters):
-    from spectramr.infrastructure.physics.gridding import IterativeDCF
-    dcf = IterativeDCF(num_iters=n_iters)
-    traj = _radial_traj(4, n_pts // 4)[: n_pts]
-    w = dcf(traj)
-    assert w.shape == (n_pts,)
     assert not torch.isnan(w).any()
 
 
@@ -208,16 +171,6 @@ def test_radial_dcf_raises_bad_traj_shape():
 
 
 @pytest.mark.physics
-def test_iterative_dcf_raises_wrong_rank():
-    """IterativeDCF forward requires [N, 2] input."""
-    from spectramr.infrastructure.physics.gridding import IterativeDCF
-    dcf = IterativeDCF(num_iters=2)
-    bad_traj = torch.rand(4, 8, 2)  # 3-D instead of 2-D
-    with pytest.raises(ValueError):
-        dcf(bad_traj)
-
-
-@pytest.mark.physics
 def test_radial_dcf_raises_zero_spokes():
     """RadialDCF init must raise ValueError for num_spokes < 1."""
     from spectramr.infrastructure.physics.gridding import RadialDCF
@@ -241,11 +194,3 @@ def test_kb_kernel_raises_bad_params():
         KaiserBesselKernel(kernel_width=0.0, beta=13.9)
     with pytest.raises(ValueError):
         KaiserBesselKernel(kernel_width=4.0, beta=0.0)
-
-
-@pytest.mark.physics
-def test_iterative_dcf_raises_bad_params():
-    """IterativeDCF init must raise ValueError for non-positive kernel_width/beta."""
-    from spectramr.infrastructure.physics.gridding import IterativeDCF
-    with pytest.raises(ValueError):
-        IterativeDCF(kernel_width=0.0, beta=13.9)

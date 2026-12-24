@@ -12,12 +12,6 @@ class GraphConstruct(nn.Module):
     """GraphConstruct class."""
 
     def __init__(self, k=8, distance="euclidean"):
-        """__init__.
-
-        Args:
-            k (Any): Description.
-            distance (Any): Description.
-        """
         super().__init__()
         self.k = k
         self.distance = distance
@@ -26,25 +20,6 @@ class GraphConstruct(nn.Module):
         # x: [B, N, D]
         # Compute pairwise distance
         # Return k-NN edge index
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for GraphConstruct.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         if self.distance == "euclidean":
             dist = torch.cdist(x, x)
         elif self.distance == "cosine":
@@ -66,13 +41,6 @@ class DifferentiableGraphModule(nn.Module):
     """
 
     def __init__(self, in_dim, out_dim, k=8):
-        """__init__.
-
-        Args:
-            in_dim (Any): Description.
-            out_dim (Any): Description.
-            k (Any): Description.
-        """
         super().__init__()
         self.k = k
         self.graph_construct = GraphConstruct(k=k)
@@ -82,25 +50,6 @@ class DifferentiableGraphModule(nn.Module):
 
     def forward(self, x):
         # x: [B, N, D]
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for DifferentiableGraphModule.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         edge_index = self.graph_construct(x)
         # We need positions for GraphKANLayer, but here we treat features as positions for graph construction
         # and also as features for message passing.
@@ -142,17 +91,7 @@ class GraphCutsNeural(nn.Module):
         features=[32, 64, 128],
         patch_size=16,
         k=8,
-        **kwargs,
     ):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            out_channels (Any): Description.
-            features (Any): Description.
-            patch_size (Any): Description.
-            k (Any): Description.
-        """
         super().__init__()
         self.patch_size = patch_size
         self.k = k
@@ -169,28 +108,13 @@ class GraphCutsNeural(nn.Module):
 
     def forward(self, x):
         # x: [B, C, H, W]
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for GraphCutsNeural.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         B, C, H, W = x.shape
         # Patchify
         p = self.patch_size
+        if H % p or W % p:
+            raise ValueError(
+                f"graph_cuts_neural needs H and W divisible by patch_size={p}; got {(H, W)}."
+            )
         x_patches = x.unfold(2, p, p).unfold(3, p, p)
         # [B, C, H/p, W/p, p, p]
         h_dim, w_dim = x_patches.shape[2], x_patches.shape[3]
@@ -205,9 +129,10 @@ class GraphCutsNeural(nn.Module):
         out_flat = self.readout(h)
 
         # Unpatchify
-        out_patches = out_flat.view(B, h_dim, w_dim, C, p, p)
+        # The readout width fixes the output channels; the input's C need not match.
+        out_patches = out_flat.view(B, h_dim, w_dim, -1, p, p)
         out_patches = out_patches.permute(0, 3, 1, 4, 2, 5).contiguous()
-        out = out_patches.view(B, C, H, W)
+        out = out_patches.view(B, -1, h_dim * p, w_dim * p)
 
         if self.training:
             # Return features/graph for spectral loss calculation?

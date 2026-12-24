@@ -7,7 +7,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import pandas as pd
 
-from spectramr.infrastructure.reporting.catalog.examples_payloads import make_phase_table
+from spectramr.infrastructure.reporting.catalog.examples_payloads_runs import make_phase_table
 from spectramr.infrastructure.reporting.comparison.group_bars import _draw, make
 
 from .test__bars import starts_at_zero

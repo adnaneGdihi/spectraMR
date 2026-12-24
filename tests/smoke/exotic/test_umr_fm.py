@@ -48,7 +48,7 @@ def test_mim_loss_masking(device, input_kspace):
 def test_umr_fm_forward(device, input_kspace):
     """Verify UMR-FM forward pass and loss computation."""
     model = UniversalFoundationModel(
-        in_chans=2, embed_dim=16, depths=[2], num_heads=[2], window_size=4
+        in_chans=2, embedding_dim=16, depths=[2], num_heads=[2], window_size=4
     ).to(device)
 
     model.train()
@@ -71,7 +71,7 @@ def test_umr_fm_forward(device, input_kspace):
 def test_umr_fm_inference(device, input_kspace):
     """Verify inference mode (no loss returned)."""
     model = UniversalFoundationModel(
-        in_chans=2, embed_dim=16, depths=[2], num_heads=[2], window_size=4
+        in_chans=2, embedding_dim=16, depths=[2], num_heads=[2], window_size=4
     ).to(device)
 
     model.eval()
@@ -90,7 +90,7 @@ def test_create_umr_fm_pretrained_raises():
         create_umr_fm(
             pretrained=True,
             in_chans=2,
-            embed_dim=16,
+            embedding_dim=16,
             depths=[2],
             num_heads=[2],
             window_size=4,
@@ -102,7 +102,7 @@ def test_create_umr_fm_default_builds():
     model = create_umr_fm(
         pretrained=False,
         in_chans=2,
-        embed_dim=16,
+        embedding_dim=16,
         depths=[2],
         num_heads=[2],
         window_size=4,

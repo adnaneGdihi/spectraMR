@@ -13,9 +13,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from spectramr.infrastructure.training.strategies.jepa_strategy import (  # noqa: E402
-    multi_block_mask,
-)
+from spectramr.infrastructure.training.strategies.jepa_masks import multi_block_mask  # noqa: E402
 from spectramr.infrastructure.training.strategies.jepa_targets import GEOMETRY_DIM  # noqa: E402
 
 
@@ -59,7 +57,13 @@ def _jepa(seed: int):
     s._target_encoder = None
     s._predictor = None
     # What BaseTrainingStrategy.__init__ sets up for owned modules (#2629).
-    s.config, s.device = SimpleNamespace(parallel=None), torch.device("cpu")
+    s.config, s.device = (
+        SimpleNamespace(
+        parallel=None,
+        optimization=SimpleNamespace(optimizer=SimpleNamespace(learning_rate=2e-4)),
+    ),
+        torch.device("cpu"),
+    )
     s._owned_modules, s._owned_wrappers = {}, {}
     return s
 
@@ -134,7 +138,14 @@ def _resolved_jepa():
     s.env = SimpleNamespace(generator=gen, opt_g=torch.optim.Adam(gen.parameters()))
     s._target_encoder = s._predictor = s._probe = None
     s.adapter_chains = {}
-    s.config, s.device = SimpleNamespace(parallel=None), torch.device("cpu")
+    s.loop_state = SimpleNamespace(iteration=1, epoch=0)
+    s.config, s.device = (
+        SimpleNamespace(
+        parallel=None,
+        optimization=SimpleNamespace(optimizer=SimpleNamespace(learning_rate=2e-4)),
+    ),
+        torch.device("cpu"),
+    )
     s._owned_modules, s._owned_wrappers = {}, {}
     s._validation_computer = SimpleNamespace(
         get_metric_names=lambda: [], reset=lambda: None, finalize=lambda: {}
@@ -200,3 +211,9 @@ def test_pre_model_chain_feeds_training_and_validation() -> None:
     metrics = s.validation_step(volume, volume, batch_data=batch)
     assert (1, 2, 3, 16, 16) in calls[2:]
     assert torch.isfinite(torch.tensor(metrics["val_loss"]))
+
+
+def test_the_predictor_group_trains_at_the_declared_learning_rate():
+    s = _jepa(0)
+    s._ensure_modules(5)
+    assert s.env.opt_g.param_groups[-1]["lr"] == 2e-4

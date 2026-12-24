@@ -17,6 +17,8 @@ from pathlib import Path
 
 import pytest
 
+from ._fitness_lib import parse_file, src_files
+
 pytestmark = pytest.mark.architecture
 
 STRATEGIES = Path("src/spectramr/infrastructure/training/strategies")
@@ -62,8 +64,9 @@ _GENERATOR_NAMES = frozenset({"generator", "generator_model", "gen", "model"})
 
 #: ``class -> methods`` reviewed as safe: no gradient flows through them.
 _REVIEWED_SAFE: dict[str, frozenset[str]] = {
-    # Sets the progressive-growing phase; changes module state, computes nothing.
-    "ProgressiveGANStrategy": frozenset({"set_phase"}),
+    # set_phase changes module state and current_resolution returns an int from the
+    # phase counter; neither runs a tensor through the model.
+    "ProgressiveGANStrategy": frozenset({"set_phase", "current_resolution"}),
 }
 
 
@@ -98,8 +101,8 @@ def _declares(cls: ast.ClassDef) -> bool:
 
 def _classes() -> dict[str, tuple[str, ast.ClassDef]]:
     out: dict[str, tuple[str, ast.ClassDef]] = {}
-    for path in sorted(STRATEGIES.rglob("*.py")):
-        for node in ast.parse(path.read_text()).body:
+    for path in src_files(STRATEGIES):
+        for node in parse_file(path).body:
             if isinstance(node, ast.ClassDef):
                 out[node.name] = (str(path.relative_to(STRATEGIES)), node)
     return out

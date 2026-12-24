@@ -122,12 +122,12 @@ class TestModelLoadingForInference:
             },
             "data": {
                 "dataset_type": "synthetic",
-                "batch_size": 4,  # Train batch size
-                "image_size": [128, 128],
+                "loader": {"batch_size": 4},  # Train batch size
+                "sampling": {"patch_size": [128, 128, 1]},
                 "acceleration": 4,
-                "normalize_kspace": True,  # CRITICAL
+                "processing": {"enable_kspace_normalization": True},  # CRITICAL
             },
-            "optimization": {"learning_rate": 1e-4, "num_epochs": 10},
+            "optimization": {"optimizer": {"learning_rate": 1e-4}, "num_epochs": 10},
             "training": {"training_mode": "reconstruction"},
             "losses": {"reconstruction": {"lambda_l1": 1.0}},
             "physics": {
@@ -149,12 +149,10 @@ class TestModelLoadingForInference:
             "model": train_config["model"],  # MUST match
             "data": {
                 "dataset_type": "fastmri_knee",  # Different source OK
-                "batch_size": 1,  # Inference often uses batch_size=1
-                "image_size": train_config["data"]["image_size"],  # MUST match
+                "loader": {"batch_size": 1},  # Inference often uses batch_size=1
+                "sampling": train_config["data"]["sampling"],  # MUST match
                 "acceleration": train_config["data"]["acceleration"],  # MUST match
-                "normalize_kspace": train_config["data"][
-                    "normalize_kspace"
-                ],  # MUST match
+                "processing": train_config["data"]["processing"],  # MUST match
             },
             "physics": {
                 "data_consistency": {
@@ -169,12 +167,10 @@ class TestModelLoadingForInference:
 
         # Validate critical fields match
         assert inference_config["model"] == train_config["model"]
+        assert inference_config["data"]["sampling"] == train_config["data"]["sampling"]
         assert (
-            inference_config["data"]["image_size"] == train_config["data"]["image_size"]
-        )
-        assert (
-            inference_config["data"]["normalize_kspace"]
-            == train_config["data"]["normalize_kspace"]
+            inference_config["data"]["processing"]
+            == train_config["data"]["processing"]
         )
         assert (
             inference_config["physics"]["data_consistency"]["eval_noise_level"]
@@ -356,17 +352,17 @@ class TestInferenceWithDifferentStrategies:
         base = {
             "config_version": "1.0",
             "metadata": {"name": "inference", "output_dir": str(tmp_path)},
-            "logging": {"experiment_name": "inference"},
+            "logging": {"identity": {"experiment": "inference"}},
             "model": {"in_channels": 2, "out_channels": 2, "base_channels": 16},
             "data": {
                 "dataset_type": "synthetic",
-                "batch_size": 1,
-                "image_size": [64, 64],
+                "loader": {"batch_size": 1},
+                "sampling": {"patch_size": [64, 64, 1]},
             },
             "physics": {
                 "data_consistency": {"enabled": True, "eval_noise_level": 0.005}
             },
-            "optimization": {"learning_rate": 1e-4},
+            "optimization": {"optimizer": {"learning_rate": 1e-4}},
         }
 
         strategies = {
@@ -374,11 +370,12 @@ class TestInferenceWithDifferentStrategies:
             "diffusion": {
                 "model_type": "kspace_cold_diffusion_generator",
                 "training": {
-                    "diffusion": {"num_timesteps": 100, "cold_diffusion": True}
+                    "diffusion": {"timesteps": 100, "cold_diffusion": True}
                 },
             },
             "vae": {
                 "model_type": "vae_generator",
+                "model_kwargs": {"input_size": 64},
                 "training": {"vae": {"latent_dim": 64}},
             },
         }
@@ -388,6 +385,8 @@ class TestInferenceWithDifferentStrategies:
             config = base.copy()
             config["model"]["model_type"] = strategy_config["model_type"]
 
+            if "model_kwargs" in strategy_config:
+                config["model"]["model_kwargs"] = strategy_config["model_kwargs"]
             if "training" in strategy_config:
                 config["training"] = strategy_config["training"]
 

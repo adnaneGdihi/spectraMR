@@ -5,7 +5,7 @@ Two halves, deliberately in one package:
 * **Optimizer classes** — ``lars``, ``lamb``, ``lion``, ``lookahead``, and the
   optional-extra wrappers. Canonical home, beside the registry that dispatches
   them (``../optimizer_registry.py``).
-* **Step policies / steppers** — ``amp_policy``, ``standard_optimizer_stepper``.
+* **Step policy** — ``amp_policy``.
 
 The submodule imports below are **load-bearing, not tidiness**: they are what
 runs the ``@register_optimizer`` decorators. A decorator in a module nothing
@@ -30,7 +30,6 @@ from .lars import LARS
 from .lion import Lion
 from .lookahead import Lookahead
 from .schedulefree_optimizers import supports_schedule_free_modes
-from .standard_optimizer_stepper import StandardOptimizerStepper
 
 __all__ = [
     "LAMB",
@@ -38,6 +37,5 @@ __all__ = [
     "AMPPolicy",
     "Lion",
     "Lookahead",
-    "StandardOptimizerStepper",
     "supports_schedule_free_modes",
 ]

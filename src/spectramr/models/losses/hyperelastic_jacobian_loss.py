@@ -39,7 +39,7 @@ from torch import Tensor, nn
 from spectramr.models.losses.registry import register_loss
 
 
-@register_loss("hyperelastic_jacobian", aliases=["jacobian_det", "incompressibility"])
+@register_loss("hyperelastic_jacobian")
 class HyperelasticJacobianLoss(nn.Module):
     r"""Penalise deformation fields that violate tissue incompressibility.
 
@@ -156,22 +156,7 @@ class HyperelasticJacobianLoss(nn.Module):
                 Otherwise, falls back to using `prediction` directly.
 
         Returns:
-            Scalar loss value.
-
-        forward method for HyperelasticJacobianLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            prediction (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            intermediate_outputs (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Scalar loss value."""
         if intermediate_outputs is not None and len(intermediate_outputs) > 0:
             # Assume deformation field is provided in the intermediates
             u = intermediate_outputs[0]

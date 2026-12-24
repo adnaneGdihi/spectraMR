@@ -28,6 +28,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.fixtures.pipeline_source import pipeline_source
 from tests.utils.repo_scripts import require_repo_file
 
 _HELPER_REL = "scripts/common/wall_clock.sh"
@@ -422,11 +423,9 @@ def test_prod_implies_resume() -> None:
 @pytest.mark.unit
 def test_a_run_clears_a_stale_marker_before_training() -> None:
     """Left behind, it requeues a run that has already finished -- forever."""
-    import inspect
 
-    from spectramr.pipelines import train
 
-    src = inspect.getsource(train.run_training_pipeline)
+    src = pipeline_source()
     assert "resolve_yield_marker_path(run_dir).unlink(missing_ok=True)" in src
 
 
@@ -446,7 +445,7 @@ def test_the_dispatcher_also_clears_it_before_launching() -> None:
 @pytest.mark.unit
 def test_the_marker_records_where_to_resume(tmp_path: Path, monkeypatch) -> None:
     from spectramr.core.env_names import SPECTRAMR_WALL_CLOCK_MARKER
-    from spectramr.pipelines.train import _write_yield_marker
+    from spectramr.pipelines.training.pipeline.run_artifacts import _write_yield_marker
 
     marker = tmp_path / "nested" / "yield.json"
     monkeypatch.setenv(SPECTRAMR_WALL_CLOCK_MARKER, str(marker))
@@ -463,7 +462,7 @@ def test_the_whole_chain_hands_off(tmp_path: Path, monkeypatch) -> None:
     """Link 1 yields where the launcher said to; link 2 finds it there."""
     from spectramr.cli import manifest_dispatch as md
     from spectramr.core.env_names import SPECTRAMR_WALL_CLOCK_MARKER
-    from spectramr.pipelines.train import _write_yield_marker
+    from spectramr.pipelines.training.pipeline.run_artifacts import _write_yield_marker
 
     marker = md.yield_marker_path(tmp_path / "dispatch", "arm", 0)
     monkeypatch.setenv(SPECTRAMR_WALL_CLOCK_MARKER, str(marker))
@@ -596,11 +595,9 @@ def test_the_resume_stamp_is_rank_gated() -> None:
     torn read that fails open and records nothing. The process-group arms are
     precisely the ones that chain.
     """
-    import inspect
 
-    from spectramr.pipelines import train
 
-    src = inspect.getsource(train.run_training_pipeline)
+    src = pipeline_source()
     assert "if _resume_record and _is_rank_zero:" in src
 
 
@@ -669,3 +666,20 @@ class TestYieldNeedsACleanExit:
     def test_no_marker_returns_the_training_exit_code(self, tmp_path, monkeypatch) -> None:
         rc, requeued = self._run(tmp_path, monkeypatch, train_rc=3, write_marker=False)
         assert rc == 3 and requeued == []
+
+
+@pytest.mark.unit
+def test_a_hung_requeue_call_is_a_refusal_not_a_hang(monkeypatch, tmp_path, capsys) -> None:
+    import subprocess
+
+    from spectramr.cli import manifest_dispatch as md
+
+    def hung(argv, **kwargs):
+        assert kwargs.get("timeout"), "scontrol must be called with a timeout"
+        raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+    monkeypatch.setattr(md.subprocess, "run", hung)
+    monkeypatch.setenv("SLURM_JOB_ID", "777")
+
+    assert md.requeue_this_task(tmp_path / "m.json") is False
+    assert "NOT finished" in capsys.readouterr().err

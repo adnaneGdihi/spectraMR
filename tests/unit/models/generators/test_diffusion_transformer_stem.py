@@ -11,67 +11,23 @@ from __future__ import annotations
 import pytest
 import torch
 
-from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
-from spectramr.models.blocks.attention_domains import (
-    complex_to_interleaved,
-    interleaved_to_complex,
-)
+from spectramr.models.blocks.attention_domains import complex_to_interleaved
+from spectramr.models.blocks.timestep_embedding import sinusoidal_timestep_embedding
 from spectramr.models.generators.diffusion_transformer_stem import (
     DomainHead,
     DomainStem,
-    LearnedPositions,
     TimeConditioning,
     TokenAttention,
+    adaln_projection,
     apply_contrast_conditioning,
-    both_domain_views,
     build_contrast_projection,
     modulate,
 )
-from spectramr.models.blocks.timestep_embedding import sinusoidal_timestep_embedding
 
 SIZE = 32
 CHANNELS = 8
 DIM = 64
 PATCH = 4
-
-
-# ---------------------------------------------------------------------------
-# both_domain_views: the transform is the whole point
-# ---------------------------------------------------------------------------
-
-
-def test_the_declared_domain_view_is_returned_untouched() -> None:
-    """The view that already IS the input must not be round-tripped through FFT.
-
-    An implementation that transformed both would accumulate ``ifft2c(fft2c(x))``
-    error on the branch that needed nothing done to it.
-    """
-    x = torch.randn(2, CHANNELS, SIZE, SIZE)
-    k_view, _ = both_domain_views(x, "kspace")
-    assert k_view is x
-    _, image_native = both_domain_views(x, "image")
-    assert image_native is x
-
-
-def test_the_derived_view_is_the_real_transform() -> None:
-    """The second view is ``ifft2c``/``fft2c`` of the first, not a copy."""
-    x = torch.randn(2, CHANNELS, SIZE, SIZE)
-    _, i_view = both_domain_views(x, "kspace")
-    expected = complex_to_interleaved(ifft2c(interleaved_to_complex(x)))
-    assert torch.allclose(i_view, expected, atol=1e-6)
-
-    k_view, _ = both_domain_views(x, "image")
-    expected_k = complex_to_interleaved(fft2c(interleaved_to_complex(x)))
-    assert torch.allclose(k_view, expected_k, atol=1e-6)
-
-
-def test_the_two_domains_do_not_produce_the_same_pair() -> None:
-    """The planted facade: a stem that ignored the domain would tie here."""
-    x = torch.randn(2, CHANNELS, SIZE, SIZE)
-    as_kspace = both_domain_views(x, "kspace")
-    as_image = both_domain_views(x, "image")
-    assert not torch.allclose(as_kspace[0], as_image[0], atol=1e-4)
-    assert not torch.allclose(as_kspace[1], as_image[1], atol=1e-4)
 
 
 def test_an_unknown_domain_raises() -> None:
@@ -118,11 +74,13 @@ def test_an_odd_channel_count_raises() -> None:
         DomainStem(7, DIM, PATCH, "kspace")
 
 
-def test_each_view_gets_its_own_projection() -> None:
-    """Sharing one filter bank would force k-space and image onto one scale."""
-    stem = DomainStem(CHANNELS, DIM, PATCH, "kspace")
-    assert stem.proj_kspace is not stem.proj_image
-    assert not torch.allclose(stem.proj_kspace.weight, stem.proj_image.weight)
+def test_the_patch_embedding_reads_the_lifted_field() -> None:
+    """Both views reach one patch projection, already on one grid."""
+    stem = DomainStem(CHANNELS + 2, DIM, PATCH, "kspace", geometry_channels=2)
+    assert stem.proj.in_channels == stem.lift.out_channels == 2 * CHANNELS + 2
+    x = torch.randn(2, CHANNELS + 2, SIZE, SIZE)
+    expected = stem.proj(stem.lift(x)).flatten(2).transpose(1, 2)
+    assert torch.equal(stem(x), expected)
 
 
 # ---------------------------------------------------------------------------
@@ -151,7 +109,8 @@ def test_head_is_input_sensitive_at_init() -> None:
     a = head(torch.randn(2, grid[0] * grid[1], DIM), cond, grid)
     b = head(torch.randn(2, grid[0] * grid[1], DIM), cond, grid)
     assert not torch.allclose(a, b, atol=1e-6)
-    assert torch.equal(head.modulation.weight, torch.zeros_like(head.modulation.weight))
+    proj = head.modulation[1]
+    assert torch.equal(proj.weight, torch.zeros_like(proj.weight))
 
 
 def test_unpatchify_is_the_inverse_of_patchify_ordering() -> None:
@@ -183,10 +142,11 @@ def test_time_conditioning_separates_timesteps() -> None:
     assert not torch.allclose(out[0], out[1], atol=1e-5)
 
 
-def test_time_conditioning_without_timesteps_uses_step_zero() -> None:
-    """The bridge does not always pass a step; conditioning on 0 beats crashing."""
+def test_time_conditioning_without_timesteps_raises() -> None:
+    """PLANTED: a missing step used to condition on 0 in silence."""
     cond = TimeConditioning(DIM)
-    assert cond(None, 3, torch.device("cpu")).shape == (3, DIM)
+    with pytest.raises(ValueError, match="received no timesteps"):
+        cond(None, 3, torch.device("cpu"))
 
 
 def test_time_conditioning_broadcasts_a_single_step() -> None:
@@ -323,16 +283,35 @@ def test_apply_contrast_conditioning_raises_on_an_unreconcilable_width() -> None
     assert "999" in message and str(DIM) in message and "SomeBackbone" in message
 
 
-def test_positions_resample_to_a_grid_the_table_was_not_built_for() -> None:
-    """An arm may validate at a different matrix size than it trains on."""
-    pos = LearnedPositions(DIM, reference_grid=8)
-    assert pos((8, 8)).shape == (1, 64, DIM)
-    assert pos((4, 4)).shape == (1, 16, DIM)
-
-
 def test_token_attention_rejects_an_indivisible_head_count() -> None:
     with pytest.raises(ValueError, match="divide evenly"):
         TokenAttention(DIM, heads=7)
+
+
+def test_token_attention_over_windows_matches_attention_per_window() -> None:
+    """A leading windows dim is a batch dim: ``[B, W, N, D]`` equals ``[B*W, N, D]``."""
+    attn = TokenAttention(DIM, heads=4)
+    x = torch.randn(2, 3, 5, DIM)
+    assert torch.allclose(attn(x), attn(x.reshape(6, 5, DIM)).reshape(2, 3, 5, DIM), atol=1e-6)
+
+
+def test_token_attention_broadcasts_a_per_window_mask_over_the_batch() -> None:
+    attn = TokenAttention(DIM, heads=4)
+    x = torch.randn(2, 3, 5, DIM)
+    mask = torch.randn(3, 4, 5, 5)
+    per_window = attn(x.reshape(6, 5, DIM), attn_mask=mask.repeat(2, 1, 1, 1))
+    assert torch.allclose(attn(x, attn_mask=mask), per_window.reshape(2, 3, 5, DIM), atol=1e-6)
+
+
+def test_adaln_projection_is_zero_at_init_and_nonlinear_in_cond() -> None:
+    """DiT's adaLN is ``SiLU -> Linear``; without the SiLU it is linear in ``cond``."""
+    proj = adaln_projection(DIM, 2)
+    assert isinstance(proj[0], torch.nn.SiLU)
+    assert torch.equal(proj(torch.randn(3, DIM)), torch.zeros(3, 2 * DIM))
+    with torch.no_grad():
+        proj[1].weight.normal_()
+    a, b = torch.randn(1, DIM), torch.randn(1, DIM)
+    assert not torch.allclose(proj(a + b) - proj[1].bias, proj(a) + proj(b) - 2 * proj[1].bias)
 
 
 def test_modulate_is_the_identity_at_zero() -> None:
@@ -364,3 +343,44 @@ def test_unit_interval_divides_exactly_once() -> None:
         got = cond(t, 1, t.device, max_timesteps=29.0)
         ref = cond.mlp(sinusoidal_timestep_embedding(t / 29.0, DIM))
     assert torch.allclose(got, ref)
+
+
+@pytest.mark.parametrize("bad", [-2, 3, CHANNELS + 2])
+def test_an_impossible_log_scaled_count_is_refused(bad: int) -> None:
+    with pytest.raises(ValueError, match="log_scaled_channels"):
+        DomainStem(CHANNELS, DIM, PATCH, "kspace", log_scaled_channels=bad)
+
+
+def _compressed_kspace(coils: int = 4) -> torch.Tensor:
+    from spectramr.data.normalization.kspace_log import compress_kspace_log
+
+    return compress_kspace_log(torch.randn(2, coils, SIZE, SIZE, dtype=torch.complex64) * 3.0)
+
+
+def test_the_stem_embeds_the_linear_image_view() -> None:
+    """The stem's image projection sees ifft2c of the decompressed spectrum."""
+    torch.manual_seed(0)
+    x = complex_to_interleaved(_compressed_kspace())
+    stem = DomainStem(CHANNELS, DIM, PATCH, "kspace", log_scaled_channels=CHANNELS)
+    plain = DomainStem(CHANNELS, DIM, PATCH, "kspace")
+    plain.load_state_dict(stem.state_dict())
+    tokens = stem(x)
+    assert torch.isfinite(tokens).all()
+    assert not torch.allclose(tokens, plain(x), atol=1e-4)
+
+
+def test_odd_grid_stem_tiles_the_field_without_nyquist_and_the_head_restores_it() -> None:
+    from spectramr.models.generators.token_geometry import TokenGeometry
+
+    geometry = TokenGeometry(grid="odd_dc_centred")
+    stem = DomainStem(CHANNELS, DIM, 5, "kspace", geometry=geometry)
+    head = DomainHead(DIM, CHANNELS, 5, geometry)
+    assert stem.grid(16, 16) == (3, 3)
+    with pytest.raises(ValueError, match="15x15"):
+        DomainStem(CHANNELS, DIM, 4, "kspace", geometry=geometry).grid(16, 16)
+    tokens = stem(torch.randn(1, CHANNELS, 16, 16))
+    field = head(tokens, torch.randn(1, DIM), (3, 3))
+    assert tokens.shape == (1, 9, DIM) and field.shape == (1, CHANNELS, 15, 15)
+    restored = head.restore(field)
+    assert restored.shape == (1, CHANNELS, 16, 16) and torch.equal(restored[..., 1:, 1:], field)
+    assert not restored[..., 0, :].any() and not restored[..., :, 0].any()

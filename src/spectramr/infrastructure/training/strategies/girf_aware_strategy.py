@@ -21,10 +21,12 @@ Loss = parent recon fidelity
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from typing import Any
 
 import torch
 
+from spectramr.data.batch_types import read_batch_field, with_batch_fields
 from spectramr.infrastructure.distributed.owned_modules import OWNED_PARAM_GROUP
 from spectramr.infrastructure.physics.girf import (
     GIRFKernel,
@@ -40,6 +42,10 @@ logger = logging.getLogger(__name__)
 
 class GIRFAwareStrategy(ReconstructionTrainingStrategy):
     """Reconstruction with learnable GIRF correction on requested gradients."""
+
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities, paradigm="girf_aware", workflows=None
+    )
 
     # parallel_compat: The GIRF kernel is a bare group on opt_g, refused under ddp. It is built
     # only when a batch carries gradient_waveform, sized and rebuilt from that batch, so its
@@ -82,46 +88,33 @@ class GIRFAwareStrategy(ReconstructionTrainingStrategy):
         # F6 (round 6 2026-05-17): orchestrator-kwargs canonical signature.
         # See TODO/audit/smoke_audit_20260516.md §F6.
         batch = self._resolve_legacy_batch(input_batch, kwargs)
-        if not isinstance(batch, dict):
-            return super()._compute_losses_impl(
-                input_batch=input_batch, target_batch=target_batch, epoch=epoch, **kwargs
+        waveform = read_batch_field(batch, "gradient_waveform")
+        if waveform is None:
+            raise ValueError(
+                "girf_aware requires batch['gradient_waveform']; no data producer emits it, so "
+                "the GIRF correction and ridge would be silently skipped."
             )
-
-        waveform = batch.get("gradient_waveform")
-        if waveform is not None and waveform.dim() == 3:
-            n_axes = waveform.shape[1]
-            girf = self._ensure_girf(n_axes, waveform.device)
-            corrected = apply_girf(waveform, girf.kernel)
-            traj = waveform_to_trajectory(corrected, dt=self.dt)
-            patched = dict(batch)
-            patched["trajectory"] = traj
-            patched["corrected_gradient_waveform"] = corrected
-            base = super()._compute_losses_impl(
-                input_batch=input_batch,
-                target_batch=target_batch,
-                epoch=epoch,
-                **{**kwargs, "batch": patched},
+        if waveform.dim() != 3:
+            raise ValueError(
+                f"girf_aware expects gradient_waveform [B, n_axes, T]; got {tuple(waveform.shape)}."
             )
-            ridge = self.lambda_ridge * girf.delta_distance()
-            base["loss_girf_ridge"] = ridge
-            for total_key in ("loss_total", "g_total_loss"):
-                if total_key in base:
-                    base[total_key] = base[total_key] + ridge
-                    break
-            return base
-
-        # No waveform → degrade to parent path with a tiny no-op ridge.
+        n_axes = waveform.shape[1]
+        girf = self._ensure_girf(n_axes, waveform.device)
+        corrected = apply_girf(waveform, girf.kernel)
+        traj = waveform_to_trajectory(corrected, dt=self.dt)
+        patched = with_batch_fields(
+            batch, trajectory=traj, corrected_gradient_waveform=corrected
+        )
         base = super()._compute_losses_impl(
             input_batch=input_batch,
             target_batch=target_batch,
             epoch=epoch,
-            **kwargs,
+            **{**kwargs, "batch": patched},
         )
-        if self._girf is not None:
-            ridge = self.lambda_ridge * self._girf.delta_distance()
-            base["loss_girf_ridge"] = ridge
-            for total_key in ("loss_total", "g_total_loss"):
-                if total_key in base:
-                    base[total_key] = base[total_key] + ridge
-                    break
+        ridge = self.lambda_ridge * girf.delta_distance()
+        base["loss_girf_ridge"] = ridge
+        for total_key in ("loss_total", "g_total_loss"):
+            if total_key in base:
+                base[total_key] = base[total_key] + ridge
+                break
         return base

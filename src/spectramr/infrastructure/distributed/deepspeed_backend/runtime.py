@@ -12,6 +12,25 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from spectramr.infrastructure.distributed.deepspeed_backend.flat_order import (
+    align_flat_buffer_order,
+    flat_buffer_element_size,
+    refuse_round_robin_gradients,
+)
+from spectramr.infrastructure.distributed.deepspeed_backend.runtime_deepcompile import (
+    _activate_deepcompile,
+    _assert_deepcompile_supported,
+)
+from spectramr.infrastructure.distributed.deepspeed_backend.runtime_fp32_guard import (
+    _fp32_overflow_check_absent,
+    _raise_if_nonfinite_gradients,
+)
+from spectramr.infrastructure.distributed.deepspeed_backend.scalar_clip_guard import (
+    refuse_scalar_params_under_fp32_clipping,
+)
+from spectramr.infrastructure.distributed.deepspeed_backend.zenflow_guard import (
+    refuse_zenflow_on_conv_weights,
+)
 from spectramr.infrastructure.training.strategy_interfaces import IStepPolicy
 
 logger = logging.getLogger(__name__)
@@ -134,6 +153,12 @@ def cpu_adam_class(*, zenflow: bool) -> Any:
     return ZenFlowCPUAdam if zenflow else DeepSpeedCPUAdam
 
 
+def _world_size() -> int:
+    import torch.distributed as dist
+
+    return dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
+
+
 def initialize_deepspeed_engine(
     *,
     model: Any,
@@ -153,6 +178,11 @@ def initialize_deepspeed_engine(
     deepspeed = require_deepspeed()
     if config.get("compile", {}).get("deepcompile"):
         _assert_deepcompile_supported(model)
+    refuse_scalar_params_under_fp32_clipping(config, model)
+    refuse_zenflow_on_conv_weights(config, model)
+    if optimizer is not None:
+        refuse_round_robin_gradients(config, _world_size())
+        align_flat_buffer_order(optimizer, flat_buffer_element_size(config, optimizer))
     engine, ds_optimizer, _, ds_scheduler = deepspeed.initialize(
         model=model,
         optimizer=optimizer,
@@ -167,155 +197,6 @@ def initialize_deepspeed_engine(
     )
     _activate_deepcompile(engine, config)
     return engine, ds_optimizer, ds_scheduler
-
-
-def _deepcompile_device(model: Any) -> Any:
-    """The device this rank compiles on: the model's, else the current CUDA device."""
-    import torch
-
-    params = getattr(model, "parameters", None)
-    if callable(params):
-        first = next(iter(params()), None)
-        if first is not None:
-            return first.device
-    if torch.cuda.is_available():
-        return torch.device("cuda", torch.cuda.current_device())
-    return torch.device("cpu")
-
-
-def _assert_deepcompile_supported(model: Any) -> None:
-    """Refuse DeepCompile on a GPU family Inductor cannot target, before ``initialize``.
-
-    DeepCompile lowers through Inductor (DeepSpeed's CUDA accelerator default), so
-    it inherits Triton's sm_70 floor; on a P100 the failure otherwise surfaces at
-    the first compiled step, after the allocation has been paid for.
-    """
-    from spectramr.core.compile_capability import compile_backend_for, triton_available
-    from spectramr.core.device_capabilities import capability_of_device
-
-    device = _deepcompile_device(model)
-    compile_backend_for(
-        device.type, triton=triton_available(), capability=capability_of_device(device)
-    )
-
-
-def _activate_deepcompile(engine: Any, config: dict[str, Any]) -> None:
-    """Call ``engine.compile()`` when the ds_config asked for DeepCompile.
-
-    **This is the half that makes the config real.** With
-    ``compile.deepcompile: true`` and no ``engine.compile()``, DeepSpeed emits
-    exactly one ``log_dist_once`` line on rank 0 --
-
-        "DeepCompile is enabled but engine.compile() has not been called;
-         executing without DeepCompile until compile() runs."
-
-    -- and runs eagerly. A once-only, rank-0, startup-time log line on a cluster
-    is indistinguishable from silence, so the knob would be declared, accepted
-    by DeepSpeed, faithfully stamped into provenance, and inert: pitfall #16
-    with a paper trail arguing it worked.
-
-    Raises rather than warns on failure. Compilation is the arm's performance
-    claim; a run that silently falls back to eager is reporting throughput
-    numbers that belong to a different configuration -- the same reasoning that
-    made the torch.compile path stop swallowing its exceptions.
-    """
-    if not config.get("compile", {}).get("deepcompile"):
-        return
-    compile_fn = getattr(engine, "compile", None)
-    if compile_fn is None:
-        raise RuntimeError(
-            "parallel.deepspeed.compile.enabled is set but this DeepSpeed engine "
-            "has no compile(). DeepCompile needs deepspeed>=0.17; upgrade the "
-            "[deepspeed] extra or set compile.enabled: false."
-        )
-    compile_fn()
-    logger.info(
-        "[DeepSpeed] DeepCompile active: passes=%s (engine.compile() called)",
-        config["compile"].get("passes") or "default",
-    )
-
-
-def _fp32_overflow_check_absent(engine: Any) -> bool:
-    """True when DeepSpeed will not check gradients for overflow itself.
-
-    ``engine.py`` enables ``check_grad_overflow`` only for fp16 (and bf16 when
-    configured), so fp32 ZeRO never skips a non-finite step.
-    """
-    return not (engine.fp16_enabled() or engine.bfloat16_enabled())
-
-
-def _flatten_tensors(obj: Any) -> list[Any]:
-    import torch
-
-    if isinstance(obj, torch.Tensor):
-        return [obj]
-    if isinstance(obj, dict):
-        obj = list(obj.values())
-    if isinstance(obj, list | tuple):
-        return [t for item in obj for t in _flatten_tensors(item)]
-    return []
-
-
-def _local_gradients(engine: Any) -> list[Any]:
-    """The gradients this rank holds after ``engine.backward`` at a boundary.
-
-    Stage 0 keeps the reduced gradients on the module parameters. ZeRO 1-3 keep
-    this rank's partition in the optimizer's averaged-gradient buffers, which is
-    what ``engine.step`` consumes, so checking it checks what reaches the weights.
-    Finding none is an error, never a silent pass.
-    """
-    if engine.zero_optimization_stage() == 0:
-        grads = [p.grad for p in engine.module.parameters() if p.grad is not None]
-    else:
-        buffers = getattr(engine.optimizer, "averaged_gradients", None)
-        if buffers is None:
-            raise RuntimeError(
-                "fp32 DeepSpeed gradient check cannot locate this ZeRO stage's "
-                "gradient partitions (optimizer has no averaged_gradients); refusing "
-                "to step unverified."
-            )
-        grads = _flatten_tensors(buffers)
-    if not grads:
-        raise RuntimeError(
-            "fp32 DeepSpeed gradient check found no gradients at an accumulation "
-            "boundary; refusing to step unverified."
-        )
-    return grads
-
-
-def _raise_if_nonfinite_gradients(engine: Any) -> None:
-    """Raise when any rank holds a non-finite gradient at this optimizer step.
-
-    One fused norm per (device, dtype) group; the agreed flag is all-reduced
-    across ranks so every rank raises together. The single ``.item()`` is the
-    deliberate per-optimizer-step host read (performance.md, rule 9 exception).
-    """
-    import torch
-
-    from spectramr.infrastructure.training.nonfinite_monitor import process_group_spans_ranks
-
-    by_group: dict[tuple[Any, Any], list[Any]] = {}
-    grads = _local_gradients(engine)
-    for grad in grads:
-        by_group.setdefault((grad.device, grad.dtype), []).append(grad)
-    # Offloaded partitions live on the CPU, and NCCL reduces only accelerator tensors,
-    # so each group's verdict moves to the engine's device before stacking.
-    device = getattr(engine, "device", None) or grads[0].device
-    group_flags = [
-        (~torch.isfinite(torch.stack(torch._foreach_norm(group)))).any().to(device)
-        for group in by_group.values()
-    ]
-    flag = torch.stack(group_flags).any().to(torch.float32).reshape(1)
-    if process_group_spans_ranks():
-        torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MAX)
-    if flag.item() > 0:
-        stage = engine.zero_optimization_stage()
-        raise RuntimeError(
-            f"Non-finite gradient at optimizer step {engine.global_steps} on at least one "
-            f"rank (fp32 DeepSpeed, ZeRO stage {stage}). DeepSpeed's overflow check is off "
-            "outside fp16/bf16, so engine.step() would apply NaN to every weight; "
-            "refusing to step (check the loss terms and the coil maps)."
-        )
 
 
 class DeepSpeedStepPolicy(IStepPolicy):
@@ -340,6 +221,9 @@ class DeepSpeedStepPolicy(IStepPolicy):
         #: keyed by ``id(optimizer)`` so one policy can serve several engines
         #: if ``allow_multi_engine`` is ever enabled.
         self._engines: dict[int, Any] = engines or {}
+        #: Global gradient norm of the last optimizer step, before the engine clips it;
+        #: a 0-d device tensor, None until an fp32 step has run.
+        self.last_pre_clip_grad_norm: Any = None
 
     def register(self, optimizer: Any, engine: Any) -> None:
         self._engines[id(optimizer)] = engine
@@ -394,5 +278,5 @@ class DeepSpeedStepPolicy(IStepPolicy):
         engine.backward(loss)
         # Before step(): once the engine applies a NaN gradient the weights are gone.
         if engine.is_gradient_accumulation_boundary() and _fp32_overflow_check_absent(engine):
-            _raise_if_nonfinite_gradients(engine)
+            self.last_pre_clip_grad_norm = _raise_if_nonfinite_gradients(engine)
         engine.step()

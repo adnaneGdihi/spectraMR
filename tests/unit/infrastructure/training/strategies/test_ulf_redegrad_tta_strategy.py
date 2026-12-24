@@ -7,8 +7,9 @@ import types
 import torch
 import torch.nn.functional as F
 
-from spectramr.infrastructure.training.strategies.ulf_map_strategy import ulf_degrade
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.ulf_lowpass_operator import UlfLowpassOperator
+from spectramr.infrastructure.training.strategies.ulf_map_strategy import ulf_degrade
 from spectramr.infrastructure.training.strategies.ulf_redegrad_tta_strategy import (
     UlfReDegradationTTAStrategy,
     compute_redegrad_tta_train_loss,
@@ -16,6 +17,7 @@ from spectramr.infrastructure.training.strategies.ulf_redegrad_tta_strategy impo
 )
 from spectramr.models.generators.field_conditioned_inr import FieldConditionedINR
 from tests.utils.config_block_stub import block_stub
+from tests.utils.weight_table_stub import weight_table
 
 
 def _net() -> FieldConditionedINR:
@@ -44,6 +46,7 @@ def test_builder_image_losses_folded_via_seam() -> None:
     from spectramr.models.losses.hfen_loss import HFENLoss
 
     strat = object.__new__(UlfReDegradationTTAStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(
         generator=_net(), losses={"l1": CharbonnierLoss(), "hfen": HFENLoss()})
     strat.config = types.SimpleNamespace(losses=types.SimpleNamespace(
@@ -118,6 +121,21 @@ def test_high_lr_does_not_diverge() -> None:
     assert res <= base + 1e-8  # divergence rolled back to base
 
 
+def test_one_forward_per_iterate_renders_the_lowest_residual_one() -> None:
+    torch.manual_seed(0)
+    m = _net().eval()
+    src, b_t = torch.rand(1, 1, 16, 16), torch.tensor([7.0])
+    renders: list[torch.Tensor] = []
+    hook = m.register_forward_hook(lambda _m, _i, out: renders.append(out.detach().clone()))
+    out = redegrad_tta_render(m, src, b_t, adaptation_steps=6, adaptation_lr=5e-2,
+                              consistency_weight=1.0, blur_cutoff=0.5)
+    hook.remove()
+    assert len(renders) == 7  # the base weights and the six updates, once each
+    best = min(renders, key=lambda r: float(F.mse_loss(ulf_degrade(r, 0.5), src)))
+    assert torch.equal(out, best.clamp(0.0, 1.0))
+    assert all(p.grad is None for p in m.parameters())
+
+
 def test_params_restored_after_adaptation() -> None:
     # Per-sample TTA: the base model must be RESTORED after rendering (no cross-sample
     # weight leakage).
@@ -158,6 +176,7 @@ def test_validation_forward_raises_without_field() -> None:
     import pytest
 
     strat = object.__new__(UlfReDegradationTTAStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=_net())
     strat.config = types.SimpleNamespace(
         validation=block_stub("validation", val_chunk_size=0)
@@ -187,6 +206,7 @@ def test_validation_defaults_to_per_sample_adaptation() -> None:
     # batch size 1.
     rec = _RecINR()
     strat = object.__new__(UlfReDegradationTTAStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=rec)
     strat._tta_steps, strat._tta_lr = 2, 1e-3
     strat._tta_weight = 1.0
@@ -222,6 +242,8 @@ def test_compute_losses_accepts_canonical_trainingbatch() -> None:
 
     tb = BatchAdapter.from_dict(_batch())
     strat = object.__new__(UlfReDegradationTTAStrategy)
+    strat.loop_state = LoopState()
+    strat._loss_weight_table = weight_table({"l1": 1.0})
     strat.env = types.SimpleNamespace(generator=_net())
 
     out = strat._compute_losses_impl(
@@ -275,3 +297,26 @@ def test_tta_consistency_uses_the_per_contrast_forward_op() -> None:
     a = redegrad_tta_render(m, src, torch.tensor([3.0]), contrast_id=torch.tensor([0]), **kw)
     b = redegrad_tta_render(m, src, torch.tensor([3.0]), contrast_id=torch.tensor([1]), **kw)
     assert not torch.allclose(a, b)
+
+
+def test_a_non_default_consistency_weight_is_refused_as_inert() -> None:
+    import types
+
+    import pytest
+
+    from spectramr.infrastructure.training.strategies.ulf_redegrad_tta_strategy import (
+        UlfReDegradationTTAStrategy,
+    )
+
+    strat = object.__new__(UlfReDegradationTTAStrategy)
+    strat.loop_state = LoopState()
+    strat._verify_strategy_config = lambda: None
+    strat.config = types.SimpleNamespace(
+        training=types.SimpleNamespace(
+            ulf_redegrad_tta=types.SimpleNamespace(
+                adaptation_steps=8, adaptation_lr=1e-4, consistency_weight=2.0
+            )
+        )
+    )
+    with pytest.raises(ValueError, match="inert"):
+        strat._setup_strategy_specific_components()

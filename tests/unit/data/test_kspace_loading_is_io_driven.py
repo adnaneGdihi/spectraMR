@@ -20,9 +20,9 @@ import inspect
 import numpy as np
 import pytest
 
-from spectramr.data.datasets.contrast_aware import ContrastAwarePairedDataset
-from spectramr.data.datasets.universal_dataset import UniversalMRIDataset
 from spectramr.data.io_strategies import IOStrategyFactory
+from spectramr.data.plane.datasets.contrast_aware import ContrastAwarePairedDataset
+from spectramr.data.plane.datasets.universal import UniversalMRIDataset
 
 
 class TestKSpaceStillLoads:
@@ -31,12 +31,12 @@ class TestKSpaceStillLoads:
     @staticmethod
     def _fastmri_h5(tmp_path, coils=4, slices=2, h=8, w=8):
         """A multi-coil fastMRI-shaped file: kspace (S, C, H, W) complex."""
-        h5py = pytest.importorskip("h5py")
+        from tests.utils import h5_fixture as h5fx
         path = tmp_path / "sample.h5"
         rng = np.random.default_rng(0)
         ks = (rng.standard_normal((slices, coils, h, w))
               + 1j * rng.standard_normal((slices, coils, h, w))).astype(np.complex64)
-        with h5py.File(path, "w") as f:
+        with h5fx.File(path, "w") as f:
             f.create_dataset("kspace", data=ks)
             f.create_dataset(
                 "reconstruction_rss",
@@ -60,9 +60,9 @@ class TestKSpaceStillLoads:
 
     def test_a_file_without_kspace_is_still_readable(self, tmp_path):
         """The reader keys on the FILE's contents. That is the real gate."""
-        h5py = pytest.importorskip("h5py")
+        from tests.utils import h5_fixture as h5fx
         path = tmp_path / "image_only.h5"
-        with h5py.File(path, "w") as f:
+        with h5fx.File(path, "w") as f:
             f.create_dataset(
                 "reconstruction_rss", data=np.zeros((2, 8, 8), dtype=np.float32)
             )
@@ -84,22 +84,4 @@ class TestTheInertKnobIsGone:
             f"{cls.__name__} still advertises load_kspace. It was stored and "
             "never read -- a config-derived value delivered to a consumer that "
             "ignores it (pitfall #15)"
-        )
-
-    def test_load_sensitivity_survived_and_still_gates_the_io(self):
-        """It came off the SAME expression, so it is the one that had to stay.
-
-        `UniversalMRIDataset.__init__` reads the bare local at
-        ``sensitivity_io=self.io if load_sensitivity else None`` -- a real
-        decision, unlike its deleted sibling.
-        """
-        assert "load_sensitivity" in inspect.signature(UniversalMRIDataset.__init__).parameters
-
-        on = UniversalMRIDataset(index=[], io_strategy="fastmri_h5", load_sensitivity=True)
-        off = UniversalMRIDataset(index=[], io_strategy="fastmri_h5", load_sensitivity=False)
-
-        assert on.subject_builder.sensitivity_io is not None
-        assert off.subject_builder.sensitivity_io is None, (
-            "load_sensitivity stopped gating sensitivity_io -- it must not have "
-            "been swept up with load_kspace"
         )

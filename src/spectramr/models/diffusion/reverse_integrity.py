@@ -24,10 +24,15 @@ The invariants, and the loops that promise them:
 ``observed_pinned``
     under hard data consistency the measured coefficients equal the
     measurement. All loops when ``dc_method == 'hard'``.
+``whitened_guard`` / ``wiener_gain``
+    the measured-bin disc of the guard and the ``alpha * k_hat`` unmeasured bins of
+    the Wiener layer; see :mod:`~spectramr.models.diffusion.reverse_integrity_dc`.
 ``magnitude_ceiling``
     no unmeasured coefficient exceeds the per-sample ceiling. Every loop except
     ``additive``, which has no bound; enabling the check there reports the
-    first step that overshoots instead of letting it compound.
+    first step that overshoots instead of letting it compound. Under
+    ``reverse_noise_order: after_bound`` at ``sampler_sigma > 0`` it is checked
+    on the clamped estimate before the noise, since the noise follows the clamp.
 ``partition``
     a step reveals only coefficients neither measured nor already committed.
     The loops that reveal through ``_reveal_support``.
@@ -99,8 +104,6 @@ def verify_state(
     where: str,
 ) -> None:
     """Check ``shape``, ``finite``, ``observed_pinned`` and ``magnitude_ceiling`` on ``x``."""
-    from spectramr.models.diffusion.kspace_process import paired_magnitude
-
     if x.shape != measurement.shape:
         raise ReverseIntegrityError(
             "shape", f"{where}: state {tuple(x.shape)} != measurement {tuple(measurement.shape)}"
@@ -118,14 +121,21 @@ def verify_state(
                 "observed_pinned", f"{where}: measured coefficient moved by {float(drift):.3e}"
             )
     if ceil is not None:
-        unmeasured = 1.0 - (per_coefficient_support(obs, x) > 0).to(ceil.dtype)
-        excess = (paired_magnitude(x) - ceil * (1.0 + _REL_TOL)) * unmeasured
-        worst = excess.amax()
-        if bool(worst > _ABS_TOL):
-            raise ReverseIntegrityError(
-                "magnitude_ceiling",
-                f"{where}: a written coefficient exceeds the ceiling by {float(worst):.3e}",
-            )
+        verify_ceiling(x, obs, ceil, where=where)
+
+
+def verify_ceiling(x: Tensor, obs: Tensor, ceil: Tensor, *, where: str) -> None:
+    """No unmeasured coefficient of ``x`` exceeds ``ceil``."""
+    from spectramr.models.diffusion.kspace_process import paired_magnitude
+
+    unmeasured = 1.0 - (per_coefficient_support(obs, x) > 0).to(ceil.dtype)
+    excess = (paired_magnitude(x) - ceil * (1.0 + _REL_TOL)) * unmeasured
+    worst = excess.amax()
+    if bool(worst > _ABS_TOL):
+        raise ReverseIntegrityError(
+            "magnitude_ceiling",
+            f"{where}: a written coefficient exceeds the ceiling by {float(worst):.3e}",
+        )
 
 
 def verify_partition(reveal: Tensor, committed: Tensor, obs: Tensor, *, where: str) -> None:
@@ -194,13 +204,38 @@ def check_step(
     where = f"{sampler.reverse_mode} step {step} (t={t})"
     if reveal is not None and committed is not None:
         verify_partition(reveal, committed, obs, where=where)
-    pinned = sampler.dc_method == "hard" and sampler.physics.reverse_dc != "unconstrained"
+    # Function-local: reverse_integrity_dc imports this module's error type.
+    from spectramr.models.diffusion.kspace_process import UNCONSTRAINED_WRITER
+    from spectramr.models.diffusion.reverse_integrity_dc import (
+        check_guard_state,
+        measured_bin_invariant,
+        verify_measured_ceiling,
+    )
+
+    writer = sampler.dc_method if sampler.physics.reverse_dc == "per_step" else UNCONSTRAINED_WRITER
+    invariant = measured_bin_invariant(writer, sampler.physics.dc_trust)
+    # Under after_bound the state carries post-clamp noise; check_bounded_mean owns the ceiling.
+    if sampler.sampler_sigma > 0 and sampler.physics.noise_order == "after_bound":
+        ceil = None
+    pinned = invariant == "observed_pinned"
     verify_state(x, measurement, obs, ceil=ceil, dc_hard=pinned, where=where)
+    if invariant == "measured_ceiling" and ceil is not None:
+        verify_measured_ceiling(x, measurement, obs, ceil, writer, where=where)
+    check_guard_state(sampler, x, measurement, obs, where=where)
     if trust_radius is not None:
         verify_observed_discrepancy(
             x, measurement, obs, trust_radius, log_scaled=sampler.kspace_log_scaled, where=where
         )
     sampler.last_integrity_steps_verified += 1
+
+
+def check_bounded_mean(
+    sampler: PhysicsInformedColdDiffusion, x0: Tensor, obs: Tensor, ceil: Tensor
+) -> None:
+    """Verify the clamped estimate against ``ceil`` before ``after_bound`` adds its noise."""
+    if sampler.integrity_check == "off":
+        return
+    verify_ceiling(x0, obs, ceil, where=f"{sampler.reverse_mode} bounded mean before noise")
 
 
 def check_monotone(
@@ -231,10 +266,12 @@ def check_coverage(sampler: PhysicsInformedColdDiffusion, written: Tensor, obs: 
 __all__ = [
     "VALID_INTEGRITY_CHECKS",
     "ReverseIntegrityError",
+    "check_bounded_mean",
     "check_coverage",
     "check_monotone",
     "check_step",
     "validate_integrity_check",
+    "verify_ceiling",
     "verify_coverage",
     "verify_monotone",
     "verify_observed_discrepancy",

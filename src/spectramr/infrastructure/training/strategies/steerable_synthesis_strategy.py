@@ -14,6 +14,7 @@ genuinely load-bearing (avoids the fixed-target inert-knob trap).
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
@@ -37,12 +38,18 @@ def compute_steerable_synthesis_loss(
 class SteerableSynthesisStrategy(ReconstructionTrainingStrategy):
     """Train a steerable C_4-equivariant cross-field synthesiser (B-1.4)."""
 
+    reads_raw_batch_target = True
+
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities, paradigm="steerable_synthesis", workflows=None
+    )
+
     #: Loss ownership (mrixfields review 2026-09-03): computes its objective inline and folds NOTHING else: any other declared image loss is a decoy.
     inline_losses: ClassVar[frozenset[str] | None] = frozenset({"l1"})
     folds_image_losses: ClassVar[bool | None] = False
 
     def _setup_strategy_specific_components(self) -> None:
-        self._verify_strategy_config(expected_modes=("steerable_synthesis", "reconstruction"))
+        self._verify_strategy_config()
         if getattr(self, "logging_service", None):
             self._log_config_features(self.logging_service)
         cfg = getattr(self.config.training, "steerable_synthesis", None)
@@ -62,7 +69,7 @@ class SteerableSynthesisStrategy(ReconstructionTrainingStrategy):
                 f"mrixfields dataset; got {type(batch)!r}."
             )
         return compute_steerable_synthesis_loss(
-            self.env.generator, batch, lambda_l1=getattr(self, "_ss_lambda_l1", 1.0)
+            self.env.generator, batch, lambda_l1=self._live_loss_weight("l1")
         )
 
     def validation_step(

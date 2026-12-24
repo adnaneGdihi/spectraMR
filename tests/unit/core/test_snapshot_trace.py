@@ -61,3 +61,31 @@ def test_suspended_hides_the_trace() -> None:
     with st.active(trace), st.suspended():
         st.record("batch", "x", {"x": torch.ones(1)})
     assert trace.stages == []
+
+
+def test_settle_runs_each_deferred_stage_once() -> None:
+    calls: list[str] = []
+
+    def prune(stage: st.Stage) -> None:
+        calls.append(stage.name)
+        stage.tensors = {}
+
+    trace = st.SnapshotTrace(phase="train", step=0)
+    with st.active(trace):
+        st.record("loader", "read", {"x": torch.ones(1, 2, 2)}, settle=prune)
+    assert set(trace.stages[0].tensors) == {"x"}
+    trace.settle()
+    trace.settle()
+    assert calls == ["read"] and trace.stages[0].tensors == {}
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_a_device_tensor_is_copied_to_pinned_memory_without_a_wait() -> None:
+    x = torch.arange(16.0, device="cuda").reshape(2, 2, 2, 2)
+    trace = st.SnapshotTrace(phase="train", step=0)
+    with st.active(trace):
+        st.record("model", "output[g]", {"out": x})
+    x.zero_()  # queued after the copy on the same stream
+    trace.settle()
+    host = trace.stages[0].tensors["out"]
+    assert host.is_pinned() and torch.equal(host, torch.arange(8.0).reshape(1, 2, 2, 2))

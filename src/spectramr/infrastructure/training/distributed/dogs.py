@@ -12,13 +12,6 @@ class DistributedVolumeTrainer:
     """
 
     def __init__(self, global_model: nn.Module, num_nodes: int = 4, lr: float = 0.001):
-        """__init__.
-
-        Args:
-            global_model (nn.Module): Description.
-            num_nodes (int): Description.
-            lr (float): Description.
-        """
         self.global_model = global_model
         self.num_nodes = num_nodes
         self.lr = lr

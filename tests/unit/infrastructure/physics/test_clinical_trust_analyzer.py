@@ -10,7 +10,7 @@ Categories:
   the iFFT of the raw k-space (no residual above noise)
 - Trust map is non-zero when the prediction has bogus high-frequency
   content above the noise floor
-- ``compute_null_space_residual`` returns a complex k-space residual
+- ``compute_data_consistency_residual`` returns a complex k-space residual
 - Forward/adjoint operator overrides are respected
 """
 
@@ -78,7 +78,7 @@ def test_perfect_prediction_yields_zero_trust_map() -> None:
     img = torch.complex(torch.randn(1, 1, H, W), torch.randn(1, 1, H, W))
     raw_k = fft2c(img)
     analyzer = ClinicalTrustAnalyzer(noise_threshold_sigma=3.0)
-    trust_map, _ = analyzer.compute_null_space_residual(img, raw_k)
+    trust_map, _ = analyzer.compute_data_consistency_residual(img, raw_k)
     # Below the noise floor → relu zeros it out.
     assert trust_map.abs().max().item() < 1e-3
 
@@ -89,7 +89,7 @@ def test_kspace_residual_complex() -> None:
     img = torch.complex(torch.randn(1, 1, 8, 8), torch.randn(1, 1, 8, 8))
     raw_k = fft2c(img)
     analyzer = ClinicalTrustAnalyzer()
-    _, k_res = analyzer.compute_null_space_residual(img, raw_k)
+    _, k_res = analyzer.compute_data_consistency_residual(img, raw_k)
     assert torch.is_complex(k_res)
 
 
@@ -110,7 +110,7 @@ def test_high_freq_hallucination_detected() -> None:
         torch.randn(1, 1, H, W) * 100.0,
     )
     analyzer = ClinicalTrustAnalyzer(noise_threshold_sigma=1.0)
-    trust_map, _ = analyzer.compute_null_space_residual(bogus, raw_k)
+    trust_map, _ = analyzer.compute_data_consistency_residual(bogus, raw_k)
     # Some pixel in the trust map exceeds zero (residual above noise).
     assert trust_map.max().item() > 0.0
 
@@ -133,7 +133,7 @@ def test_custom_forward_operator_used() -> None:
     img = torch.randn(1, 1, 8, 8, dtype=torch.complex64)
     raw_k = fft2c(img)
     analyzer = ClinicalTrustAnalyzer(forward_operator=_RecorderFwd())
-    analyzer.compute_null_space_residual(img, raw_k)
+    analyzer.compute_data_consistency_residual(img, raw_k)
     assert "x" in captured
 
 
@@ -152,7 +152,7 @@ def test_mask_zeroes_unsampled_residual() -> None:
     )
     mask = torch.zeros(1, 1, 8, 8)  # nothing measured
     analyzer = ClinicalTrustAnalyzer(use_adjoint=False)
-    _, k_res = analyzer.compute_null_space_residual(bogus, raw_k, mask=mask)
+    _, k_res = analyzer.compute_data_consistency_residual(bogus, raw_k, mask=mask)
     assert k_res.abs().max().item() == 0.0
 
 

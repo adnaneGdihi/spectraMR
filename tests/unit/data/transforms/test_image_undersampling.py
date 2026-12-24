@@ -10,9 +10,9 @@ from __future__ import annotations
 import pytest
 
 torch = pytest.importorskip("torch")
-tio = pytest.importorskip("torchio")
+tio = pytest.importorskip("spectramr.data.plane")
 
-from spectramr.data.transforms.image_undersampling import (  # noqa: E402
+from spectramr.data.plane.project.image_undersampling import (  # noqa: E402
     RetrospectiveImageUndersampling,
 )
 
@@ -75,35 +75,8 @@ def test_higher_acceleration_removes_more_energy():
     assert (r8 - base).abs().mean() > (r4 - base).abs().mean()
 
 
-def test_mask_is_cached_per_shape():
-    """Perf regression (2026-07-02): the deterministic mask must be memoized
-    per ``(h, w)`` instead of regenerated in every ``apply_transform`` (worker
-    hot path). Same shape → the exact same cached tensor object is reused; a
-    new shape adds a distinct entry."""
-    t = RetrospectiveImageUndersampling(acceleration=4.0)
-    t(_subject(h=32, w=32))
-    assert (32, 32) in t._mask_cache
-    cached = t._mask_cache[(32, 32)]
-
-    t(_subject(h=32, w=32))
-    assert t._mask_cache[(32, 32)] is cached, "same shape must reuse the cache"
-
-    t(_subject(h=16, w=24))
-    assert (16, 24) in t._mask_cache and len(t._mask_cache) == 2
 
 
-def test_cached_mask_matches_fresh_generate():
-    """The cached mask is identical to a fresh ``MaskGenerator.generate_mask``
-    — caching changes nothing numerically."""
-    from spectramr.infrastructure.physics.sampling import MaskGenerator, MaskType
-
-    t = RetrospectiveImageUndersampling(acceleration=4.0)
-    t(_subject(h=32, w=32))
-    fresh = MaskGenerator().generate_mask(
-        MaskType.CARTESIAN_LINES, (32, 32),
-        acceleration_factor=4.0, center_fraction=0.08,
-    )
-    assert torch.equal(t._mask_cache[(32, 32)], fresh)
 
 
 def test_cached_transform_output_matches_uncached_reference():

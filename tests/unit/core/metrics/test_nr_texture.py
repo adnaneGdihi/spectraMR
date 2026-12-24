@@ -101,7 +101,6 @@ def test_contract_flags() -> None:
     # SAVS declares its foreground-mask need.
     assert MetricsRegistry.needs("savs") == ("foreground_mask",)
     # Alias resolution.
-    assert MetricsRegistry._canonical("bemd") == "bemd_ier"
 
 
 def test_self_declared_directions() -> None:
@@ -372,3 +371,19 @@ def test_no_metric_raises_valueerror() -> None:
             m(torch.zeros(1, 1, 16, 16), context=MetricContext())
         except ValueError as e:  # pragma: no cover - guard
             pytest.fail(f"{key} raised ValueError on degenerate input: {e}")
+
+
+@pytest.mark.parametrize(("key", "n_topk"), [("pgle", 1), ("pid", 1)])
+def test_knn_selection_runs_through_spectramr_io(key: str, n_topk: int) -> None:
+    from spectramr.core.metrics import nr_texture
+    from tests.utils.select_spy import observe_select
+
+    img = torch.rand(1, 1, 48, 48, generator=torch.Generator().manual_seed(0))
+    with observe_select() as calls:
+        val = get_metric(key)(img)
+    assert calls == ["select:topk"] * n_topk and math.isfinite(val)
+    # Ties keep the lower index; torch.topk agrees on the values.
+    w = torch.tensor([[1.0, 0.5, 0.5, 0.2], [0.5, 1.0, 0.3, 0.3], [0.5, 0.3, 1.0, 0.3]])
+    v, i = nr_texture.topk(w, 3, dim=1)
+    assert i.tolist() == [[0, 1, 2], [1, 0, 2], [2, 0, 1]]
+    assert torch.equal(v, torch.topk(w, 3, dim=1).values)

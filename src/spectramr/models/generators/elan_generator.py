@@ -21,13 +21,6 @@ class ELAB(nn.Module):
     """Efficient Local Attention Block."""
 
     def __init__(self, n_feat: int, reduction: int = 8, bias: bool = False):
-        """__init__.
-
-        Args:
-            n_feat (int): Description.
-            reduction (int): Description.
-            bias (bool): Description.
-        """
         super().__init__()
         self.n_feat = n_feat
         self.reduction = reduction
@@ -47,20 +40,7 @@ class ELAB(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass through ELAB.
-
-        forward method for ELAB.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass through ELAB."""
         x1 = self.conv1(x)
         x1 = self.act(x1)
 
@@ -79,13 +59,6 @@ class ELANBlock(nn.Module):
     """ELAN Block with local and global attention."""
 
     def __init__(self, n_feat: int, reduction: int = 8, bias: bool = False):
-        """__init__.
-
-        Args:
-            n_feat (int): Description.
-            reduction (int): Description.
-            bias (bool): Description.
-        """
         super().__init__()
         self.n_feat = n_feat
 
@@ -100,20 +73,7 @@ class ELANBlock(nn.Module):
         self.act = nn.ReLU(inplace=True)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass through ELAN block.
-
-        forward method for ELANBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass through ELAN block."""
         x1 = self.conv1(x)
         x1 = self.act(x1)
 
@@ -134,13 +94,6 @@ class Upsampler(nn.Module):
     """Upsampling module for ELAN."""
 
     def __init__(self, n_feat: int, scale: int, bias: bool = False):
-        """__init__.
-
-        Args:
-            n_feat (int): Description.
-            scale (int): Description.
-            bias (bool): Description.
-        """
         super().__init__()
         self.scale = scale
 
@@ -160,20 +113,7 @@ class Upsampler(nn.Module):
             raise ValueError(f"Unsupported scale factor: {scale}")
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass through upsampler.
-
-        forward method for Upsampler.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass through upsampler."""
         return self.up(x)
 
 
@@ -190,7 +130,7 @@ class ELANGenerator(nn.Module, IGenerator):
         in_channels: int = 3,
         out_channels: int = 3,
         n_feat: int = 64,
-        n_blocks: int = 8,
+        num_blocks: int = 8,
         scale: int = 4,
         bias: bool = False,
     ):
@@ -200,7 +140,7 @@ class ELANGenerator(nn.Module, IGenerator):
             in_channels: Number of input channels
             out_channels: Number of output channels
             n_feat: Number of feature channels
-            n_blocks: Number of ELAN blocks
+            num_blocks: Number of ELAN blocks
             scale: Upscaling factor
             bias: Whether to use bias in convolutions
 
@@ -223,7 +163,7 @@ class ELANGenerator(nn.Module, IGenerator):
 
         # ELAN blocks
         self.elan_blocks = nn.ModuleList(
-            [ELANBlock(n_feat, bias=bias) for _ in range(n_blocks)],
+            [ELANBlock(n_feat, bias=bias) for _ in range(num_blocks)],
         )
 
         # Feature refinement
@@ -256,20 +196,7 @@ class ELANGenerator(nn.Module, IGenerator):
             x: Input tensor of shape [N, C, H, W]
 
         Returns:
-            Output tensor of shape [N, out_channels, H*scale, W*scale]
-
-        forward method for ELANGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Output tensor of shape [N, out_channels, H*scale, W*scale]"""
         # Feature extraction
         x = self.conv1(x)
 
@@ -336,6 +263,6 @@ def create_elan_generator(
         in_channels=in_channels,
         out_channels=out_channels,
         n_feat=n_feat,
-        n_blocks=n_blocks,
+        num_blocks=n_blocks,
         scale=scale,
     )

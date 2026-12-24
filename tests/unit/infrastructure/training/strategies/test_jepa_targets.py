@@ -57,6 +57,10 @@ def test_block_geometry_reads_centre_and_extent() -> None:
     assert torch.allclose(geom, torch.tensor([0.3, 0.75, 0.2, 0.5]))
 
 
-def test_flatten_volume_rows_lays_slices_sample_after_sample() -> None:
-    vol = torch.arange(2 * 3).float().view(2, 1, 3, 1, 1)
-    assert flatten_volume_rows(vol).flatten().tolist() == [0, 1, 2, 3, 4, 5]
+def test_flatten_volume_rows_folds_a_depth_last_batch_slice_by_slice() -> None:
+    vol = torch.randn(2, 1, 6, 4, 3)  # [B, C, H, W, D], D != H != W
+    rows = flatten_volume_rows(vol)
+    assert rows.shape == (6, 1, 6, 4)
+    for b in range(2):
+        for d in range(3):
+            assert torch.equal(rows[b * 3 + d], vol[b, :, :, :, d])

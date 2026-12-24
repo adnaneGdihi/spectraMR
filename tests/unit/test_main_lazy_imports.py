@@ -64,7 +64,7 @@ def test_cuda_alloc_conf_set_before_torch_import():
 
     PyTorch reads this env var exactly once, when the CUDA caching allocator is
     first initialised (at/just after ``import torch``). An assignment placed
-    *after* the import is silently inert — ``expandable_segments:True`` never
+    *after* the import is silently inert — the allocator setting never
     takes effect and fragmentation OOMs are not mitigated despite the setting
     being present (the ``experiment_11_attention_wavelet_freq`` 2026-07-02 crash:
     2.88 GiB free on a 31 GiB GPU yet a 132 MiB alloc failed). This guard pins
@@ -85,7 +85,7 @@ def test_cuda_alloc_conf_set_before_torch_import():
     assert alloc_line < torch_import_line, (
         "PYTORCH_CUDA_ALLOC_CONF is assigned AFTER `import torch` "
         f"(line {alloc_line + 1} vs {torch_import_line + 1}); PyTorch reads it only "
-        "at allocator init, so expandable_segments would be silently inert. Move "
+        "at allocator init, so the allocator setting would be silently inert. Move "
         "the CUDA memory-config block above `import torch`."
     )
 

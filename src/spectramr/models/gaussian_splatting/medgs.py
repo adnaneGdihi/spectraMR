@@ -24,17 +24,8 @@ class MedGS(BaseGaussianCloud):
         num_gaussians: int = 1000,
         volume_shape: tuple[int, int, int] = (128, 128, 128),
         poly_degree: int = 2,  # Quadratic trajectory
-        **kwargs,
     ):
-        """__init__.
-
-        Args:
-            num_gaussians (int): Description.
-            volume_shape (tuple[int, int, int]): Description.
-            poly_degree (int): Description.
-        """
-        base_kwargs = {k: v for k, v in kwargs.items() if k in ["scaling_modifier", "sh_degree"]}
-        super().__init__(num_gaussians=num_gaussians, volume_shape=volume_shape, **base_kwargs)
+        super().__init__(num_gaussians=num_gaussians, volume_shape=volume_shape)
 
         self.poly_degree = poly_degree
         c0 = self._xyz.data.clone()

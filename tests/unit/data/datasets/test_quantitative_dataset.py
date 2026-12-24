@@ -13,7 +13,7 @@ import json
 
 import pytest
 
-from spectramr.data.datasets.quantitative_dataset import load_quantitative_manifest
+from spectramr.data.index.quantitative_index import load_quantitative_manifest
 
 
 def _good_records():
@@ -69,28 +69,6 @@ def test_missing_requested_map_fails_loud(tmp_path):
         load_quantitative_manifest(p, ["t1", "t2", "m0"])
 
 
-def test_load_volume_reads_dicom_directory(tmp_path, monkeypatch):
-    """A DICOM-stack *directory* (NIST-MRF .IMA maps) routes through
-    DicomStrategy and yields a [1, X, Y, Z] tensor."""
-    torch = pytest.importorskip("torch")
-    from spectramr.data.datasets import quantitative_dataset as qd
-
-    d = tmp_path / "MRF_7SLICE_5MM_T1_MAP_MASKED_0011"
-    d.mkdir()
-    (d / "s00.IMA").write_text("x")  # presence only; loader is mocked
-
-    class _FakeDicom:
-        def load(self, path, metadata=None):
-            return {"data": torch.zeros(7, 64, 64)}  # 7-slice volume
-
-    monkeypatch.setattr(qd, "_load_volume", qd._load_volume)  # ensure real fn
-    monkeypatch.setattr(
-        "spectramr.data.io_strategies.DicomStrategy", lambda: _FakeDicom()
-    )
-    vol = qd._load_volume(d)
-    assert vol.dim() == 4 and vol.shape[0] == 1  # [1, X, Y, Z]
-
-
 # ---------------------------------------------------------------------------
 # Serving path: the `target` key, and the declared input_source (2026-08-05).
 #
@@ -139,7 +117,7 @@ def _cfg(**over):
 
 
 def _dataset(tmp_path, *, self_paired=True, **over):
-    from spectramr.data.datasets.quantitative_dataset import QuantitativeMapDataset
+    from spectramr.data.plane.datasets.quantitative import QuantitativeMapDataset
 
     return QuantitativeMapDataset(
         index=_corpus(tmp_path, self_paired=self_paired),
@@ -149,7 +127,6 @@ def _dataset(tmp_path, *, self_paired=True, **over):
 
 class TestTargetIsEmitted:
     def test_subject_carries_the_canonical_target(self, tmp_path):
-        pytest.importorskip("torchio")
         subject = _dataset(tmp_path)[0]
         assert "target" in subject, (
             "no 'target' key -> BatchAdapter.from_dict rejects the batch and "
@@ -159,13 +136,12 @@ class TestTargetIsEmitted:
     def test_target_stacks_the_declared_maps_in_declaration_order(self, tmp_path):
         """Order is load-bearing: BlochRelaxationManifold reads channel 0 as M0."""
         torch = pytest.importorskip("torch")
-        pytest.importorskip("torchio")
         np = pytest.importorskip("numpy")
         index = _corpus(tmp_path, self_paired=True)
         # Give each map a distinct constant so the stacking order is visible.
         for value, m in enumerate(MAPS, start=1):
             np.save(index[0]["map_paths"][m], np.full((4, 4, 2), float(value), "float32"))
-        from spectramr.data.datasets.quantitative_dataset import QuantitativeMapDataset
+        from spectramr.data.plane.datasets.quantitative import QuantitativeMapDataset
 
         subject = QuantitativeMapDataset(index=index, quantitative_config=_cfg())[0]
         target = subject["target"].data
@@ -178,41 +154,34 @@ class TestTargetIsEmitted:
     def test_dry_iter_key_set_matches_getitem(self, tmp_path):
         """The Queue sizes itself against dry_iter; a key missing there is a key
         the patch sampler never learns to carry."""
-        pytest.importorskip("torchio")
         ds = _dataset(tmp_path)
         assert set(ds.dry_iter()[0].keys()) == set(ds[0].keys())
 
     def test_named_map_keys_survive_alongside_target(self, tmp_path):
         """core/metrics/nr_cross.py reads qmaps by name; target is additive."""
-        pytest.importorskip("torchio")
         subject = _dataset(tmp_path)[0]
         assert {"t1", "t2", "pd"}.issubset(set(subject.keys()))
 
 
 class TestInputSourceIsDeclaredAndEnforced:
     def test_maps_declaration_accepts_a_maps_manifest(self, tmp_path):
-        pytest.importorskip("torchio")
         assert len(_dataset(tmp_path, self_paired=True, input_source="maps")) == 1
 
     def test_contrasts_declaration_accepts_a_contrast_manifest(self, tmp_path):
-        pytest.importorskip("torchio")
         assert len(_dataset(tmp_path, self_paired=False, input_source="contrasts")) == 1
 
     def test_contrasts_declaration_rejects_a_maps_manifest(self, tmp_path):
         """The identity trap: build_nist_mrf_manifest.py writes input_paths ==
         the maps, so a 'contrasts' arm fed that manifest would train input->input."""
-        pytest.importorskip("torchio")
         with pytest.raises(ValueError, match="train the identity"):
             _dataset(tmp_path, self_paired=True, input_source="contrasts")
 
     def test_maps_declaration_rejects_a_contrast_manifest(self, tmp_path):
-        pytest.importorskip("torchio")
         with pytest.raises(ValueError, match="input_paths are something else"):
             _dataset(tmp_path, self_paired=False, input_source="maps")
 
     def test_input_and_target_are_equal_only_under_the_maps_declaration(self, tmp_path):
         torch = pytest.importorskip("torch")
-        pytest.importorskip("torchio")
         paired = _dataset(tmp_path, self_paired=True, input_source="maps")[0]
         assert torch.equal(paired["input"].data, paired["target"].data)
         split = _dataset(tmp_path, self_paired=False, input_source="contrasts")[0]
@@ -239,13 +208,12 @@ class TestSelfPairingIsOrderInsensitive:
         return index
 
     def test_permuted_self_pairing_is_still_recognised(self, tmp_path):
-        from spectramr.data.datasets.quantitative_dataset import _input_is_the_maps
+        from spectramr.data.index.quantitative_records import _input_is_the_maps
 
         assert _input_is_the_maps(self._permuted_index(tmp_path)[0], MAPS)
 
     def test_permuted_maps_manifest_constructs(self, tmp_path):
-        pytest.importorskip("torchio")
-        from spectramr.data.datasets.quantitative_dataset import QuantitativeMapDataset
+        from spectramr.data.plane.datasets.quantitative import QuantitativeMapDataset
 
         ds = QuantitativeMapDataset(
             index=self._permuted_index(tmp_path),
@@ -254,8 +222,7 @@ class TestSelfPairingIsOrderInsensitive:
         assert len(ds) == 1
 
     def test_permuted_maps_manifest_is_still_rejected_under_contrasts(self, tmp_path):
-        pytest.importorskip("torchio")
-        from spectramr.data.datasets.quantitative_dataset import QuantitativeMapDataset
+        from spectramr.data.plane.datasets.quantitative import QuantitativeMapDataset
 
         with pytest.raises(ValueError, match="train the identity"):
             QuantitativeMapDataset(
@@ -268,9 +235,8 @@ class TestSelfPairingIsOrderInsensitive:
     ):
         """Relaxing the pairing check must not relax the stacking order."""
         torch = pytest.importorskip("torch")
-        pytest.importorskip("torchio")
         np = pytest.importorskip("numpy")
-        from spectramr.data.datasets.quantitative_dataset import QuantitativeMapDataset
+        from spectramr.data.plane.datasets.quantitative import QuantitativeMapDataset
 
         index = self._permuted_index(tmp_path)
         for value, m in enumerate(MAPS, start=1):

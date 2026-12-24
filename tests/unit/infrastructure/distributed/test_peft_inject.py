@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import pytest
 import torch
 import torch.nn as nn
 
 from spectramr.config.schemas.base import PEFTConfigSchema
-from spectramr.infrastructure.distributed.peft_inject import LoRAAdapter, inject_peft
+from spectramr.infrastructure.distributed.peft_inject import inject_peft
+from spectramr.models.lora import LoRALinear
 
 
 class _TwoLinears(nn.Module):
@@ -20,20 +22,17 @@ class _TwoLinears(nn.Module):
         return self.proj(self.qkv(x))
 
 
-def test_lora_adapter_identity_at_init() -> None:
-    """B is initialised to zero → adapter == base at init."""
-    base = nn.Linear(4, 4)
-    adapter = LoRAAdapter(base, rank=2, alpha=4.0)
-    x = torch.randn(2, 4)
-    assert torch.allclose(adapter(x), base(x), atol=1e-6)
-
-
-def test_lora_adapter_freezes_base() -> None:
-    base = nn.Linear(4, 4)
-    adapter = LoRAAdapter(base, rank=2, alpha=4.0)
-    assert not adapter.base.weight.requires_grad
-    assert adapter.lora_A.requires_grad
-    assert adapter.lora_B.requires_grad
+def test_injected_lora_is_identity_at_init_and_freezes_base() -> None:
+    """B is initialised to zero, so the adapted layer equals the base layer at init."""
+    model = _TwoLinears()
+    x = torch.randn(2, 8)
+    before = model(x)
+    cfg = PEFTConfigSchema(enabled=True, method="lora", rank=2, alpha=4.0, target_modules=["qkv"])
+    inject_peft(model, cfg)
+    assert torch.allclose(model(x), before, atol=1e-6)
+    assert not model.qkv.weight.requires_grad
+    assert model.qkv.lora_A.requires_grad
+    assert model.qkv.lora_B.requires_grad
 
 
 def test_inject_peft_replaces_target_modules() -> None:
@@ -47,9 +46,9 @@ def test_inject_peft_replaces_target_modules() -> None:
     )
     model = _TwoLinears()
     inject_peft(model, cfg)
-    # qkv and proj are LoRAAdapters; unrelated is still a plain Linear.
-    assert isinstance(model.qkv, LoRAAdapter)
-    assert isinstance(model.proj, LoRAAdapter)
+    # qkv and proj are LoRALinear; unrelated is still a plain Linear.
+    assert isinstance(model.qkv, LoRALinear)
+    assert isinstance(model.proj, LoRALinear)
     assert isinstance(model.unrelated, nn.Linear)
 
 
@@ -72,11 +71,17 @@ def test_inject_peft_bitfit_unfreezes_only_biases() -> None:
 
 
 def test_lora_rejects_zero_rank() -> None:
-    import pytest
-
-    base = nn.Linear(4, 4)
+    cfg = PEFTConfigSchema.model_construct(
+        enabled=True,
+        method="lora",
+        rank=0,
+        alpha=4.0,
+        dropout=0.0,
+        target_modules=["qkv"],
+        bias_mode="none",
+    )
     with pytest.raises(ValueError, match="rank"):
-        LoRAAdapter(base, rank=0)
+        inject_peft(_TwoLinears(), cfg)
 
 
 class _UNetLike(nn.Module):

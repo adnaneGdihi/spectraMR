@@ -36,7 +36,7 @@ from spectramr.models.losses.registry import register_loss
 _LN2 = math.log(2.0)
 
 
-@register_loss(name="nll_bits_per_dim", aliases=["bits_per_dim", "bpd"], domain="agnostic")
+@register_loss(name="nll_bits_per_dim", domain="agnostic")
 class NLLBitsPerDim(nn.Module):
     r"""Bits-per-dimension negative log-likelihood.
 

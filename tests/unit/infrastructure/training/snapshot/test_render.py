@@ -61,6 +61,36 @@ class TestTensorReport:
         assert "real-stacked" in r.note
 
 
+def _reference_stats(t: torch.Tensor) -> tuple:
+    """The statistics by definition: over a masked copy of the finite elements."""
+    x = t.abs().float() if t.is_complex() else t.float()
+    f = x[torch.isfinite(x)]
+    if f.numel() == 0:
+        return (None,) * 5
+    std = f.std().item() if f.numel() > 1 else 0.0
+    return f.min().item(), f.max().item(), f.mean().item(), std, f.abs().max().item()
+
+
+@pytest.mark.parametrize(
+    "t",
+    [
+        torch.linspace(-3.0, 2.0, 420).reshape(3, 4, 5, 7),
+        torch.linspace(-3.0, 2.0, 420).reshape(3, 4, 5, 7).transpose(1, 3),
+        torch.complex(torch.linspace(-1, 1, 64), torch.linspace(2, 5, 64)).reshape(1, 1, 8, 8),
+        torch.tensor([1.0, float("nan"), float("inf"), -4.0, 2.0]),
+        torch.tensor([float("nan"), 7.0]),
+        torch.full((2, 2), float("nan")),
+        torch.empty(0, 3),
+        torch.arange(6),
+    ],
+    ids=["dense", "strided", "complex", "partly_finite", "one_finite", "all_nan", "empty", "int"],
+)
+def test_report_statistics_match_their_definition(t: torch.Tensor) -> None:
+    r = tensor_report("x", t)
+    assert (r.min, r.max, r.mean, r.std, r.abs_max) == _reference_stats(t)
+    assert r.finite_count + r.nan_count + r.inf_count == t.numel()
+
+
 class TestImageDomainDoesNotAutoPairAsComplex:
     """Regression: paired-modality data (e.g. ULF/HF stacked as 2 channels)
     must NOT be re-paired as ``complex(ch0, ch1)`` in image domain. The
@@ -277,7 +307,7 @@ class TestSnapshotDecompressesLogScaledKspace:
     def _compressed_phantom():
         import torch
 
-        from spectramr.data.transforms.normalization import compress_kspace_log
+        from spectramr.data.normalization.kspace_log import compress_kspace_log
         from spectramr.infrastructure.physics.fft_ops import fft2c
 
         yy, xx = torch.meshgrid(torch.linspace(-1, 1, 64), torch.linspace(-1, 1, 64), indexing="ij")

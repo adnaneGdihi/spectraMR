@@ -25,6 +25,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
+from spectramr.models.initialization import mark_init_protected
+
 
 class SPADEBlock(nn.Module):
     """Spatially-adaptive feature modulation block.
@@ -87,6 +89,8 @@ class SPADEBlock(nn.Module):
         nn.init.ones_(self.gamma_conv.bias)
         nn.init.normal_(self.beta_conv.weight, mean=0.0, std=0.02)
         nn.init.zeros_(self.beta_conv.bias)
+        mark_init_protected(self.gamma_conv, "gamma ~ 1 (std-0.02 weights, bias 1): near-identity")
+        mark_init_protected(self.beta_conv, "beta ~ 0 (std-0.02 weights, bias 0): near-identity")
 
     def forward(self, h: Tensor, marker: Tensor) -> Tensor:
         """Apply SPADE modulation.

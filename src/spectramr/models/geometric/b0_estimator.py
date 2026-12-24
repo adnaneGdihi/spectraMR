@@ -13,13 +13,7 @@ class B0Estimator(nn.Module):
     Output: Displacement Field (Flow) and Corrected 64mT Image
     """
 
-    def __init__(self, input_shape=(160, 160), input_channels=2, **kwargs):
-        """__init__.
-
-        Args:
-            input_shape (Any): Description.
-            input_channels (Any): Description.
-        """
+    def __init__(self, input_shape=(160, 160), input_channels=2):
         super().__init__()
 
         # Encoder
@@ -47,15 +41,6 @@ class B0Estimator(nn.Module):
         self.transformer = SpatialTransformer(input_shape)
 
     def _conv_block(self, in_c, out_c, stride=1):
-        """_conv_block.
-
-        Args:
-            in_c (Any): Description.
-            out_c (Any): Description.
-            stride (Any): Description.
-        Returns:
-            Any: Description.
-        """
         return nn.Sequential(
             nn.Conv2d(in_c, out_c, 3, padding=1, stride=stride),
             nn.InstanceNorm2d(out_c),
@@ -67,8 +52,7 @@ class B0Estimator(nn.Module):
 
     def forward(self, moving_64mT, fixed_3T=None, **kwargs):
         # Concatenate inputs: [B, 2, H, W]
-        """forward.
-
+        """
         Args:
             moving_64mT: Either the moving 64mT image [B, 1, H, W] or a
                 concatenated [B, 2, H, W] tensor when called via the
@@ -77,21 +61,7 @@ class B0Estimator(nn.Module):
                 ``moving_64mT`` is assumed to be pre-concatenated and is
                 split along the channel dimension.
         Returns:
-            Tuple of (corrected_image, flow_field).
-
-        forward method for B0Estimator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            moving_64mT (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            fixed_3T (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Tuple of (corrected_image, flow_field)."""
         # B0 estimation needs paired (moving, fixed) input because B0
         # inhomogeneity is inferred from the geometric distortion between
         # the two scans. There is no single-image fallback that produces

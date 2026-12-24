@@ -20,6 +20,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from tests.utils.tkbn_oracle import require_tkbn
+
 torch = pytest.importorskip("torch")
 
 pytestmark = pytest.mark.unit
@@ -55,7 +57,7 @@ def _config() -> MagicMock:
     config.optimization.gradient.activation_offload = "none"
     config.optimization.precision.dtype = "float32"
     config.training = SimpleNamespace(seed=0, model_fields_set=set(), model_extra={})
-    config.model.model_kwargs = {"n_shots": 2, "samples_per_shot": 16}
+    config.model.model_kwargs = {"num_shots": 2, "samples_per_shot": 16}
     return config
 
 
@@ -99,6 +101,7 @@ def _build(which: str, config: MagicMock):
         config.acquisition.codesign = CodesignConfig(enabled=True, field_of_view_m=0.2)
         config.undersampling.adaptive.mask_learning_rate = 1e-2
         config.data.sampling.patch_size = [8, 8]
+        config.data.nufft_backend = "torchkbnufft"  # the schema default; a mock is refused
     optimizer = torch.optim.SGD(model.parameters(), lr=1e-2)
     env = create_mock_training_env(config=config, device="cpu", generator=model, opt_g=optimizer)
     if which == "multi_param":
@@ -109,6 +112,9 @@ def _build(which: str, config: MagicMock):
         from spectramr.infrastructure.training.strategies.spin_sde_strategy import (
             SpinSDEStrategy as Cls,
         )
+
+        # The construction refusal (nothing trains the SDE) is not under test here.
+        Cls._refuse_untrainable_sde = lambda self: None
     elif which == "loupe":
         from spectramr.infrastructure.training.strategies.loupe_strategy import (
             LOUPEStrategy as Cls,
@@ -177,12 +183,13 @@ def _step_once(rank: int, store: str, which: str, out_dir: str) -> None:
         dist.destroy_process_group()
 
 
+@pytest.mark.differential
 @pytest.mark.parametrize("which", sorted(_OWNED))
 def test_owned_parameter_is_identical_across_ranks_after_one_step(which: str) -> None:
     import torch.multiprocessing as mp
 
     if which == "pilot":
-        pytest.importorskip("torchkbnufft")
+        require_tkbn()
     with tempfile.TemporaryDirectory() as tmp:
         mp.spawn(_step_once, args=(os.path.join(tmp, "store"), which, tmp), nprocs=WORLD, join=True)
         peers = torch.load(os.path.join(tmp, "r0.pt"))

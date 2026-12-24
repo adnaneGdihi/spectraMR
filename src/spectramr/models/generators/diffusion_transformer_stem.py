@@ -7,11 +7,13 @@ stem that patch-embeds whichever tensor it was handed silently means two
 different things depending on ``force_pure_kspace``.
 
 This module is the one owner of that difference for all four backbones. The stem
-embeds **both** views of the field and sums them, deriving the second through
-``ifft2c``/``fft2c`` from the declared domain, exactly as ``DualDomainAttention``
-already conjugates its two branches. ``feature_domain`` therefore selects which
-view needs the transform rather than being recorded and ignored (pitfall 15), and
-the head returns the prediction in the domain the caller passed in.
+embeds **both** views of the field: the other view is filtered where it is local
+and transformed back onto the input's grid before the patch embedding
+(:class:`~spectramr.models.generators.diffusion_transformer_views.CrossDomainLift`),
+so token ``(i, j)`` holds one location, not a k-space band summed with an
+unrelated image region. ``feature_domain`` selects which view needs the transform
+rather than being recorded and ignored (pitfall 15), and the head returns the
+prediction in the domain the caller passed in.
 
 The transformer trunks that consume these tokens are the published architectures;
 only the stem and head are the k-space adaptation.
@@ -23,18 +25,25 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
-from spectramr.models.blocks.attention_domains import (
-    complex_to_interleaved,
-    interleaved_to_complex,
-    validate_feature_domain,
-)
 from spectramr.models.blocks.contrast_conditioning import require_contrast_rows
 from spectramr.models.blocks.timestep_embedding import sinusoidal_timestep_embedding
+from spectramr.models.generators.diffusion_transformer_views import CrossDomainLift
+from spectramr.models.generators.token_geometry import TokenGeometry, token_geometry_record
+from spectramr.models.generators.token_stem_modules import (
+    CircularTail,
+    OverlapPatchEmbed,
+    crop_nyquist,
+    pad_nyquist,
+)
+from spectramr.models.initialization import mark_init_protected
 
 
 class TokenAttention(nn.Module):
-    """Multi-head self-attention over ``[B, N, D]`` tokens via SDPA."""
+    """Multi-head self-attention over ``[*batch, N, D]`` tokens via SDPA.
+
+    Extra leading dims (HAT's ``[B, windows, N, D]``) let a per-window mask
+    broadcast over the batch instead of being copied once per sample.
+    """
 
     def __init__(self, dim: int, heads: int):
         super().__init__()
@@ -45,11 +54,11 @@ class TokenAttention(nn.Module):
         self.proj = nn.Linear(dim, dim)
 
     def forward(self, x: torch.Tensor, attn_mask: torch.Tensor | None = None) -> torch.Tensor:
-        b, n, d = x.shape
-        qkv = self.qkv(x).reshape(b, n, 3, self.heads, d // self.heads)
-        q, k, v = qkv.permute(2, 0, 3, 1, 4)
+        *lead, n, d = x.shape
+        qkv = self.qkv(x).reshape(*lead, n, 3, self.heads, d // self.heads)
+        q, k, v = qkv.movedim(-3, 0).transpose(-3, -2)
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
-        return self.proj(out.transpose(1, 2).reshape(b, n, d))
+        return self.proj(out.transpose(-3, -2).reshape(*lead, n, d))
 
 
 def modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
@@ -61,21 +70,17 @@ def modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor) -> torch
     return x * (1.0 + scale.unsqueeze(1)) + shift.unsqueeze(1)
 
 
-def both_domain_views(x: torch.Tensor, feature_domain: str) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return ``(kspace_view, image_view)`` of an interleaved field.
+def adaln_projection(dim: int, chunks: int) -> nn.Sequential:
+    """``SiLU -> Linear(dim, chunks * dim)``, zero-initialised, as DiT's adaLN-Zero.
 
-    Args:
-        x: ``[B, 2C, H, W]`` interleaved real/imag, living in ``feature_domain``.
-        feature_domain: ``"kspace"`` or ``"image"`` -- which one ``x`` already is.
-
-    Returns:
-        Both views, each ``[B, 2C, H, W]`` interleaved. The one matching
-        ``feature_domain`` is ``x`` itself, untransformed.
+    The SiLU is what makes the modulation a nonlinear function of the conditioning;
+    the conditioning MLP ends in a ``Linear``, and two linears compose into one.
     """
-    h = interleaved_to_complex(x)
-    if feature_domain == "kspace":
-        return x, complex_to_interleaved(ifft2c(h))
-    return complex_to_interleaved(fft2c(h)), x
+    proj = nn.Linear(dim, chunks * dim)
+    nn.init.zeros_(proj.weight)
+    nn.init.zeros_(proj.bias)
+    mark_init_protected(proj, "adaLN-Zero modulation")
+    return nn.Sequential(nn.SiLU(), proj)
 
 
 class TimeConditioning(nn.Module):
@@ -105,12 +110,15 @@ class TimeConditioning(nn.Module):
         max_timesteps: float | None = None,
         scale: str = "unit_interval",
     ) -> torch.Tensor:
-        """Embed ``timesteps``; a caller that passes none conditions on step 0.
+        """Embed ``timesteps``; ``None`` raises, since step 0 would be a silent guess.
 
         ``scale="integer"`` embeds the step index and ignores both horizons.
         """
         if timesteps is None:
-            timesteps = torch.zeros(batch, device=device)
+            raise ValueError(
+                "TimeConditioning received no timesteps; pass one per sample or a single "
+                "broadcast step."
+            )
         t = timesteps.float().flatten()
         if t.numel() == 1 and batch > 1:
             t = t.expand(batch)
@@ -189,33 +197,42 @@ def apply_contrast_conditioning(
 
 
 class DomainStem(nn.Module):
-    """Patch-embed both domain views of an interleaved field into tokens.
+    """Patch-embed both domain views of an interleaved field, merged on one grid, into tokens.
 
-    Each view gets its OWN projection: the two carry different statistics (a
-    k-space patch is dominated by its distance from the centre, an image patch by
-    local structure), so sharing weights would force one scale on both.
+    ``geometry_channels`` trailing channels are the generator's k-space geometry
+    planes; they pass through the lift untransformed. ``geometry``: see :mod:`token_geometry`.
     """
 
-    def __init__(self, in_channels: int, dim: int, patch_size: int, feature_domain: str):
+    def __init__(
+        self,
+        in_channels: int,
+        dim: int,
+        patch_size: int,
+        feature_domain: str,
+        log_scaled_channels: int = 0,
+        geometry_channels: int = 0,
+        geometry: TokenGeometry | None = None,
+    ):
         super().__init__()
-        if in_channels % 2 != 0:
-            raise ValueError(
-                f"DomainStem expects an interleaved real/imag field with an even "
-                f"channel count, got in_channels={in_channels}."
-            )
-        self.feature_domain = validate_feature_domain(feature_domain)
+        self.geometry = geometry or TokenGeometry()
+        self.lift = CrossDomainLift(
+            in_channels, feature_domain, geometry_channels, log_scaled_channels
+        )
+        self.feature_domain = self.lift.feature_domain
         self.patch_size = int(patch_size)
         self.dim = int(dim)
-        self.proj_kspace = nn.Conv2d(in_channels, dim, self.patch_size, stride=self.patch_size)
-        self.proj_image = nn.Conv2d(in_channels, dim, self.patch_size, stride=self.patch_size)
+        c, p = self.lift.out_channels, self.patch_size
+        overlap = self.geometry.stem == "overlap"
+        self.proj = OverlapPatchEmbed(c, dim, p) if overlap else nn.Conv2d(c, dim, p, stride=p)
 
     def grid(self, height: int, width: int) -> tuple[int, int]:
         """Token grid for a field of this size, or raise if it does not tile.
 
         Cropping or padding to fit would change the field of view of every arm
         that happens to pick a non-dividing size, and in k-space a crop discards
-        the highest frequencies outright (pitfall 9).
+        the highest frequencies outright (pitfall 9). The odd grid drops Nyquist first.
         """
+        height, width = height - self.geometry.odd, width - self.geometry.odd
         if height % self.patch_size or width % self.patch_size:
             raise ValueError(
                 f"patch_size={self.patch_size} does not tile a {height}x{width} field. "
@@ -223,18 +240,23 @@ class DomainStem(nn.Module):
             )
         return height // self.patch_size, width // self.patch_size
 
+    def token_geometry_record(self) -> dict[str, object]:
+        """What this stem built, for the ``model_token_geometry`` provenance scan."""
+        return token_geometry_record(self.geometry, self.patch_size)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """``[B, 2C, H, W]`` -> ``[B, N, D]`` tokens."""
         self.grid(x.shape[-2], x.shape[-1])
-        k_view, i_view = both_domain_views(x, self.feature_domain)
-        tokens = self.proj_kspace(k_view) + self.proj_image(i_view)
-        return tokens.flatten(2).transpose(1, 2)
+        h = self.lift(x)
+        if self.geometry.odd:  # after the lift, so its FFTs see the full N
+            h = crop_nyquist(h)
+        return self.proj(h).flatten(2).transpose(1, 2)
 
 
 class DomainHead(nn.Module):
     """Project tokens back to an interleaved field in the stem's input domain.
 
-    The adaLN modulation is zero-initialised, so the head starts as a plain
+    The adaLN modulation (:func:`adaln_projection`) is zero-initialised, so the head starts as a plain
     ``LayerNorm -> Linear``; the projection deliberately is NOT. DiT zero-inits
     its final layer so the whole model emits zero at step 0, and that is exactly
     the measurement-independent output this framework's Tier-2 probe rejects --
@@ -244,17 +266,21 @@ class DomainHead(nn.Module):
     blocks' adaLN-Zero gates, which are kept.
     """
 
-    def __init__(self, dim: int, out_channels: int, patch_size: int):
+    def __init__(
+        self, dim: int, out_channels: int, patch_size: int, geometry: TokenGeometry | None = None
+    ):
         super().__init__()
         self.patch_size = int(patch_size)
         self.out_channels = int(out_channels)
+        self.geometry = geometry or TokenGeometry()
         self.norm = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
-        self.modulation = nn.Linear(dim, 2 * dim)
+        self.modulation = adaln_projection(dim, 2)
         self.proj = nn.Linear(dim, patch_size * patch_size * out_channels)
-        nn.init.zeros_(self.modulation.weight)
-        nn.init.zeros_(self.modulation.bias)
         nn.init.trunc_normal_(self.proj.weight, std=0.02)
         nn.init.zeros_(self.proj.bias)
+        mark_init_protected(self.proj, "output head: small, not zero")
+        if self.geometry.tail == "circular3x3":
+            self.tail = CircularTail(self.out_channels)
 
     def forward(
         self, tokens: torch.Tensor, cond: torch.Tensor, grid: tuple[int, int]
@@ -265,30 +291,9 @@ class DomainHead(nn.Module):
         gh, gw = grid
         p, c = self.patch_size, self.out_channels
         h = h.reshape(h.shape[0], gh, gw, p, p, c)
-        h = h.permute(0, 5, 1, 3, 2, 4)
-        return h.reshape(h.shape[0], c, gh * p, gw * p)
+        h = h.permute(0, 5, 1, 3, 2, 4).reshape(h.shape[0], c, gh * p, gw * p)
+        return self.tail(h) if self.geometry.tail == "circular3x3" else h
 
-
-class LearnedPositions(nn.Module):
-    """Interpolatable learned position table.
-
-    Held at a reference grid and resampled bilinearly, because an arm may
-    validate at a different matrix size than it trains on and a fixed table would
-    raise on the first such batch.
-    """
-
-    def __init__(self, dim: int, reference_grid: int):
-        super().__init__()
-        self.reference_grid = int(reference_grid)
-        self.table = nn.Parameter(torch.zeros(1, dim, reference_grid, reference_grid))
-        nn.init.trunc_normal_(self.table, std=0.02)
-
-    def forward(self, grid: tuple[int, int]) -> torch.Tensor:
-        """``[1, N, D]`` positions for a ``grid`` token layout."""
-        gh, gw = grid
-        table = self.table
-        if (gh, gw) != (self.reference_grid, self.reference_grid):
-            table = nn.functional.interpolate(
-                table, size=(gh, gw), mode="bilinear", align_corners=False
-            )
-        return table.flatten(2).transpose(1, 2)
+    def restore(self, field: torch.Tensor) -> torch.Tensor:
+        """Re-insert the Nyquist row and column the odd grid dropped, as zeros."""
+        return pad_nyquist(field) if self.geometry.odd else field

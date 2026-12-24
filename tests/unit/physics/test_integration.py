@@ -65,12 +65,25 @@ class TestCoilSensitivityEstimatorNoSilentFallback:
         else:
             pytest.skip("sigpy installed; ImportError branch unreachable")
 
-    def test_forward_auto_still_falls_back_to_jsense_on_missing_sigpy(self):
+    def test_forward_auto_still_falls_back_to_jsense_on_missing_sigpy(self, monkeypatch):
         """auto MAY downgrade to JSENSE on a missing-dependency ImportError."""
+        import sys
+
+        # Absent whether or not this environment installed it.
+        monkeypatch.setitem(sys.modules, "sigpy", None)
+        monkeypatch.setitem(sys.modules, "sigpy.mri", None)
         cse = CoilSensitivityEstimator()
         ks = _kspace_real_last(1, 4, 16, 16)
         out = cse.forward(ks, method="auto")
         assert out.shape == (1, 4, 16, 16, 2)
+        assert torch.isfinite(out).all()
+
+    def test_espirit_keeps_the_real_last_layout(self):
+        """ESPIRiT reads and returns ``[B, C, H, W, 2]``; sigpy calibrates per sample."""
+        pytest.importorskip("sigpy.mri")
+        cse = CoilSensitivityEstimator(calib_size=12)
+        out = cse.forward(_kspace_real_last(2, 4, 16, 16), method="espirit")
+        assert out.shape == (2, 4, 16, 16, 2)
         assert torch.isfinite(out).all()
 
     def test_forward_auto_propagates_genuine_espirit_error(self, monkeypatch):

@@ -194,10 +194,10 @@ def _runnable_config():
             "data": {
                 "train_path": "/tmp/train",
                 "val_path": "/tmp/val",
-                "batch_size": 2,
+                "loader": {"batch_size": 2},
                 "dataset_type": "mrixfields",
             },
-            "optimization": {"learning_rate": 1e-4},
+            "optimization": {"optimizer": {"learning_rate": 1e-4}},
             "logging": {},
             "model": {"model_type": "unet"},
             "workflow": {"regime": "mri_structural", "task": "synthesis"},

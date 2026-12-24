@@ -13,7 +13,7 @@ Each axis's worst-case physical amount is computed from the profile, then **scal
 theta**, so the axis stays monotone in severity *and* differs between scanners (0.3 T
 fat-water shift is ~10x smaller than 3 T). Passing the raw scanner parameters straight to
 a degrader is the trap that made ``chemical_shift`` theta-INVARIANT:
-``_delegate_chemical_shift`` ignores ``shift_pixels`` and computes a fixed physical shift
+the ``chemical_shift`` kernel ignores ``shift_pixels`` and computes a fixed physical shift
 the moment ``b0_T``/``bw`` are supplied. The conditions therefore pass a theta-scaled
 ``shift_pixels`` and never the raw ``b0_T``/``bw``.
 
@@ -42,7 +42,7 @@ from spectramr.infrastructure.physics.degradations.geometry import (
 )
 from spectramr.infrastructure.physics.degradations.registry import DEGRADATION_REGISTRY
 from spectramr.infrastructure.physics.degradations.spec import ActivationGate
-from spectramr.infrastructure.physics.digital_twin_simulator import (
+from spectramr.infrastructure.physics.digital_twin.kspace_phase import (
     DEFAULT_CHI_PPM,
     chemical_shift_pixels,
 )

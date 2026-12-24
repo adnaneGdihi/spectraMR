@@ -9,6 +9,8 @@ tensor branch multiplies it in -- and ``_stack_components`` then multiplied by
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from torch import nn
@@ -41,7 +43,7 @@ class _LibraryAdversarial:
 
 
 def _computer(adversarial: object) -> UnifiedDiffusionLossComputer:
-    computer = UnifiedDiffusionLossComputer(config=None)
+    computer = UnifiedDiffusionLossComputer(config=SimpleNamespace(losses=None))
     computer._loss_weight_table = LossWeightTable(
         {
             "adversarial": LossWeightSpec(

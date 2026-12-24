@@ -21,6 +21,7 @@ import torch
 import torch.nn.functional as F
 
 from spectramr.core.module_utils import unwrap_model
+from spectramr.core.volume_layout import fold_depth_into_batch
 
 #: Width of the positional query :func:`block_geometry` returns: centre (y, x), extent (h, w).
 GEOMETRY_DIM = 4
@@ -86,11 +87,8 @@ def block_geometry(mask: torch.Tensor) -> torch.Tensor:
 
 
 def flatten_volume_rows(x: torch.Tensor) -> torch.Tensor:
-    """``(B, C, D, H, W)`` volumes as ``(B*D, C, H, W)`` slices, sample after sample."""
-    if x.dim() == 5:
-        b, c, d, h, w = x.shape
-        return x.permute(0, 2, 1, 3, 4).reshape(b * d, c, h, w)
-    return x
+    """``[B, C, H, W, D]`` volumes as ``(B*D, C, H, W)`` slices, sample after sample."""
+    return fold_depth_into_batch(x)[0][0]
 
 
 __all__ = [

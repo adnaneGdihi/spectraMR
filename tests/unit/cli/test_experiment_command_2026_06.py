@@ -15,6 +15,7 @@ import argparse
 import pytest
 
 from spectramr import main as main_mod
+from tests.unit.test_accelerator import restore_cudnn_flags  # noqa: F401  (fixture)
 
 
 def test_experiment_command_applies_knobs_and_runs_pipeline(monkeypatch):
@@ -59,8 +60,11 @@ def test_experiment_command_honours_config_seed_and_determinism(monkeypatch):
     config load + overrides with the config-resolved policy."""
     captured = {}
 
-    def fake_init(device, seed, deterministic=True):
-        captured["init"] = (device, seed, deterministic)
+    def fake_init(
+        device, plan, *, pipeline="train", enable_cudnn=True, **_policy
+    ):
+        captured["init"] = (device, plan.master, plan.determinism)
+        captured["enable_cudnn"] = enable_cudnn
 
     monkeypatch.setattr(main_mod, "initialize_accelerator", fake_init)
     monkeypatch.setattr(
@@ -72,14 +76,19 @@ def test_experiment_command_honours_config_seed_and_determinism(monkeypatch):
         experiment="exp_determinism", max_epochs=1, checkpoint_interval=1,
         resume=None, device="cpu", seed=None,
         # `training.deterministic` was NOT renamed; only the seed moved.
-        override=["training.deterministic=false", "run.seed=1234"],
+        override=[
+            "training.deterministic=strict",
+            "run.seed=1234",
+            "training.enable_cudnn=false",
+        ],
     )
     main_mod.experiment_command(args)
 
-    assert captured["init"] == ("cpu", 1234, False), (
+    assert captured["init"] == ("cpu", 1234, "strict"), (
         "experiment_command must resolve seed/determinism from the "
         "post-override config, not hardcode (42, deterministic=True)"
     )
+    assert captured["enable_cudnn"] is False, "training.enable_cudnn never reached experiment"
 
 
 def test_experiment_command_does_not_use_dead_director():
@@ -107,3 +116,31 @@ def test_experiment_command_propagates_pipeline_failure(monkeypatch):
     with pytest.raises(SystemExit) as exc:
         main_mod.experiment_command(args)
     assert exc.value.code == 1
+
+
+@pytest.mark.usefixtures("restore_cudnn_flags")
+def test_experiment_cudnn_override_is_live_at_the_pipeline(monkeypatch):
+    """The real accelerator runs; the flags are read where the pipeline starts."""
+    import torch
+
+    from spectramr.infrastructure.logging.provenance import torch_runtime
+
+    seen = {}
+
+    def fake_run(settings, device=None, resume_path=None, **kw):
+        seen["state"] = (torch.backends.cudnn.enabled, torch.backends.cudnn.benchmark)
+        seen["provenance"] = torch_runtime()["cudnn_enabled"]
+        return {"success": True}
+
+    monkeypatch.setattr("spectramr.pipelines.run_training_pipeline", fake_run)
+    torch.backends.cudnn.enabled = True
+    args = argparse.Namespace(
+        config="experiments/inprogress/dummy/dummy_gan.yaml",
+        experiment="exp_cudnn", max_epochs=1, checkpoint_interval=1,
+        resume=None, device="cpu", seed=None,
+        override=["training.enable_cudnn=false"],
+    )
+    main_mod.experiment_command(args)
+    # off is not spellable as an override (a bare off parses as a boolean), so only cuDNN is overridden.
+    assert seen["state"] == (False, False)
+    assert seen["provenance"] is False

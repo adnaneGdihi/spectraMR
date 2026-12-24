@@ -44,14 +44,18 @@ class _ParamNet(torch.nn.Module):
         return self.body(x)
 
 
+def _losses(**prior_kwargs: object):
+    from spectramr.config.schemas.loss import LossComponentConfig, LossConfigSchema
+
+    entries = [LossComponentConfig(name="mrs_prior_knowledge", weight=1.0, kwargs=prior_kwargs)]
+    return LossConfigSchema(policy={"output_domain": "image"}, image_losses=entries)
+
+
 def _strategy(**overrides: object) -> MRSQuantificationStrategy:
     strat = object.__new__(MRSQuantificationStrategy)
     strat.env = types.SimpleNamespace(generator=_ParamNet(), losses={})
-    strat.config = types.SimpleNamespace(
-        losses=types.SimpleNamespace(
-            image_losses=[], kspace_losses=[], complex_losses=[]
-        )
-    )
+    strat.device = torch.device("cpu")
+    strat.config = types.SimpleNamespace(losses=_losses())
     strat._num_points = _T
     strat._dwell_time_s = _DWELL
     strat._num_resonances = _M
@@ -61,10 +65,14 @@ def _strategy(**overrides: object) -> MRSQuantificationStrategy:
     # stub would let the strategy pass while dispatching to physics the
     # SignalModelRegistry never vouched for.
     strat._signal_model = get_signal_model("mrs_lorentzian")
-    strat._lambda_fid = 1.0
-    strat._lambda_prior = 0.0
+    weights = {"_lambda_fid": 1.0, "_lambda_prior": 0.0}
+    names = {"mrs_fid_residual": "_lambda_fid", "mrs_prior_knowledge": "_lambda_prior"}
+    strat._live_loss_weight = lambda name: weights[names[name]]
     for key, value in overrides.items():
-        setattr(strat, key, value)
+        if key in weights:
+            weights[key] = value
+        else:
+            setattr(strat, key, value)
     return strat
 
 
@@ -301,6 +309,20 @@ def test_no_weighted_loss_raises_rather_than_training_a_plain_regressor() -> Non
         training=types.SimpleNamespace(mrs_quantification=None),
     )
     strat._verify_strategy_config = lambda **_: None
-    strat._get_loss_weight = lambda _name: 0.0
+    strat._get_loss_weight = lambda _name, **_: 0.0
     with pytest.raises(ValueError, match="non-zero weight"):
         strat._setup_strategy_specific_components()
+
+
+def test_prior_entry_kwargs_reach_the_built_loss_once() -> None:
+    strat = _strategy(config=types.SimpleNamespace(losses=_losses(max_linewidth_hz=9.0)))
+    built = strat._mrs_losses()
+    assert built["mrs_prior_knowledge"].max_linewidth_hz == 9.0
+    assert built["mrs_fid_residual"].forward_model is strat._signal_model.fn
+    assert strat._mrs_losses() is built
+
+
+def test_prior_unknown_entry_kwarg_raises() -> None:
+    strat = _strategy(config=types.SimpleNamespace(losses=_losses(bogus=1)))
+    with pytest.raises(Exception, match="bogus"):
+        strat._mrs_losses()

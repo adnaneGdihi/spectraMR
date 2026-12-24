@@ -1,0 +1,13 @@
+{
+  "_comment": [
+    "Violations the loader-knob contract currently tolerates.",
+    "Shrink, never grow: a NEW violation fails the suite, and a fixed one must be removed here (the suite checks).",
+    "kind: applied = the built object ignores the knob; validated = a bad value does not raise; stamped = the applied value is absent from the run provenance.",
+    "A name tagged [val] is the validation loader; the modes-block precedence is characterized in test_loader_knob_semantics.py."
+  ],
+  "known_unread": [],
+  "default_disagreements": [
+    "modes.queue_length",
+    "modes.samples_per_volume"
+  ]
+}

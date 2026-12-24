@@ -79,9 +79,8 @@ def _hilbert_2d_indices(h: int, w: int) -> np.ndarray:
     Returns:
         1D array of length h*w: permutation from raster to Hilbert order.
     """
-    assert h == w and (h & (h - 1)) == 0, (
-        f"Hilbert 2D requires square power-of-2 dims, got ({h}, {w})"
-    )
+    if not (h == w and (h & (h - 1)) == 0):
+        raise ValueError(f"Hilbert 2D requires square power-of-2 dims, got ({h}, {w})")
     matrix = _hilbert_2d_matrix(h)
     return np.argsort(matrix.flatten())
 
@@ -206,9 +205,8 @@ def _hilbert_3d_indices(d: int, h: int, w: int) -> np.ndarray:
     Returns:
         1D array of length d*h*w: permutation from raster to Hilbert order.
     """
-    assert d == h == w and (d & (d - 1)) == 0, (
-        f"Hilbert 3D requires cubic power-of-2 dims, got ({d}, {h}, {w})"
-    )
+    if not (d == h == w and (d & (d - 1)) == 0):
+        raise ValueError(f"Hilbert 3D requires cubic power-of-2 dims, got ({d}, {h}, {w})")
     matrix = _hilbert_3d_matrix(d)
     return np.argsort(matrix.flatten())
 
@@ -427,20 +425,7 @@ class ImageTopologyLinearizer(nn.Module):
             x: Input tensor ``[B, C, H, W]`` or ``[B, C, D, H, W]``.
 
         Returns:
-            Permuted flat tensor ``[B, C, seq_len]``.
-
-        forward method for ImageTopologyLinearizer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Permuted flat tensor ``[B, C, seq_len]``."""
         B, C = x.shape[:2]
         x_flat = x.reshape(B, C, -1)
         return x_flat[:, :, self.forward_idx]

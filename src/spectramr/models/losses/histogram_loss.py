@@ -4,7 +4,7 @@ import torch.nn as nn
 from spectramr.models.losses.registry import register_loss
 
 
-@register_loss(name="histogram_consistency", aliases=["HistogramConsistencyLoss"], domain="image")
+@register_loss(name="histogram_consistency", domain="image")
 class HistogramConsistencyLoss(nn.Module):
     """Differentiable Histogram Consistency Loss.
 
@@ -39,14 +39,6 @@ class HistogramConsistencyLoss(nn.Module):
         max_val: float = 1.0,
         sigma: float | None = None,
     ) -> None:
-        """__init__.
-
-        Args:
-            bins (int): Description.
-            min_val (float): Description.
-            max_val (float): Description.
-            sigma (float): Description.
-        """
         super().__init__()
         self.bins = bins
         self.min_val = min_val
@@ -86,21 +78,7 @@ class HistogramConsistencyLoss(nn.Module):
         """
         Args:
            input: Input tensor [B, C, H, W]
-           target: Target tensor [B, C, H, W]
-
-        forward method for HistogramConsistencyLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            input (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+           target: Target tensor [B, C, H, W]"""
         # Handle multi-channel: treat each channel separately or flatten?
         # Usually we want consistent intensity distribution regardless of position.
 

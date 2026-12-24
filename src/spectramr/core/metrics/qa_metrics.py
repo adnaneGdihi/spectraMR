@@ -29,9 +29,10 @@ from spectramr.core.metrics.evaluation_metrics import BaseMetric
 from spectramr.core.metrics.monai_compat import call_surface_metric
 from spectramr.core.metrics.registry import register_metric
 from spectramr.core.metrics.tissue_segmentation import _otsu_thresholds
+from spectramr.core.quantile import robust_quantile
 
 
-@register_metric("hd95", aliases=["HD95", "hausdorff_95"])
+@register_metric("hd95")
 class HD95Metric(BaseMetric):
     """Hausdorff Distance — 95th Percentile.
 
@@ -121,7 +122,7 @@ class HD95Metric(BaseMetric):
         return result
 
 
-@register_metric("qi1", aliases=["QI1", "quality_index_1"])
+@register_metric("qi1")
 class QI1Metric(BaseMetric):
     """Quality Index 1 — Artifact-in-Background Detection.
 
@@ -202,7 +203,7 @@ class QI1Metric(BaseMetric):
         # full target image — robust to a handful of bright outliers
         # and largely insensitive to the small artefact deposits
         # themselves, which occupy << 5% of the volume.
-        signal_p95 = torch.quantile(target.flatten(), 0.95)
+        signal_p95 = robust_quantile(target.flatten(), 0.95)
         # A corner voxel is "artefact" if it carries a substantial
         # fraction of the foreground signal — i.e. it should have
         # been air. Threshold = 30% of the foreground reference,
@@ -220,7 +221,6 @@ class QI1Metric(BaseMetric):
 
 @register_metric(
     "wm2max",
-    aliases=["WM2Max", "wm_to_max"],
     workflows=frozenset({Regime.STRUCTURAL}),
 )
 class WM2MaxMetric(BaseMetric):
@@ -269,15 +269,15 @@ class WM2MaxMetric(BaseMetric):
         flat = preds.flatten()
 
         # Foreground mask: voxels above noise floor
-        p02 = torch.quantile(flat, 0.02) if flat.numel() > 0 else torch.tensor(0.0)
+        p02 = robust_quantile(flat, 0.02) if flat.numel() > 0 else torch.tensor(0.0)
         fg = flat[flat > p02]
 
         if fg.numel() < 10:
             return torch.tensor(0.0, device=self.device)
 
         # WM proxy: voxels between 60th–90th percentile of foreground
-        p60 = torch.quantile(fg, 0.60)
-        p90 = torch.quantile(fg, 0.90)
+        p60 = robust_quantile(fg, 0.60)
+        p90 = robust_quantile(fg, 0.90)
         wm_mask = (preds > p60) & (preds < p90)
         wm_voxels = preds[wm_mask]
 
@@ -287,7 +287,7 @@ class WM2MaxMetric(BaseMetric):
         wm_median = wm_voxels.median()
 
         # 95th percentile of entire image
-        p95 = torch.quantile(flat, 0.95)
+        p95 = robust_quantile(flat, 0.95)
 
         if p95 < 1e-8:
             return torch.tensor(0.0, device=self.device)

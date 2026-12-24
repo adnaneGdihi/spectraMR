@@ -1,6 +1,6 @@
 """The single owner of k-space sampling-pattern names.
 
-Four maps used to name these patterns -- ``sampling._ACCELERATOR_REGISTRY``, the
+Four maps used to name these patterns -- ``sampling.registry._ACCELERATOR_REGISTRY``, the
 ``MaskType`` enum, two private alias dicts in ``training/utils/kspace_masks.py``,
 and a fourth registry in ``clinical_sampling.py`` that no module imported. They
 overlapped without agreeing, so a name could mean different things depending on
@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from typing import Any, ClassVar
 
-from spectramr.infrastructure.physics.sampling import _ACCELERATOR_REGISTRY
+from spectramr.infrastructure.physics.sampling.registry import _ACCELERATOR_REGISTRY
 
 
 class SamplingPatternRegistry:

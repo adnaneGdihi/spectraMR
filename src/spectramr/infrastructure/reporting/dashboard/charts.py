@@ -190,7 +190,7 @@ def oriented_effects(
         [LOWER, HIGHER],
         default="",
     )
-    s["direction"] = np.where(declared != "", declared, s["metric"].map(dirs).fillna(""))
+    s["direction"] = np.where(declared != "", declared, s["metric"].map(lambda m: dirs.get(m, "")))
     s = s[s["direction"] != ""]
     sign = np.where(s["direction"] == HIGHER, 1.0, -1.0)
     k = np.where(s["mean_diff"] != 0, s["cohens_d"] / s["mean_diff"], np.nan)

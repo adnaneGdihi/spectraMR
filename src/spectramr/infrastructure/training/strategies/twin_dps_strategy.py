@@ -28,10 +28,14 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import torch
 
+from spectramr.config.schemas.enums import HeldOutLevelKind
+from spectramr.data.io_strategies import read_tensor_native
 from spectramr.infrastructure.training.strategies.diffusion import (
     DiffusionTrainingStrategy,
 )
@@ -47,6 +51,15 @@ class TwinLikelihoodDPSStrategy(DiffusionTrainingStrategy):
     Tweedie estimator, and reverse-sampler scaffolding. The override
     is confined to the marker-side likelihood contribution.
     """
+
+    @classmethod
+    def held_out_level_blocker(cls, config: object, kind: HeldOutLevelKind) -> str | None:
+        return (
+            f"{cls.__name__} takes its measurement likelihood from a caller-side DPS sampler, "
+            f"so it has no held-out {kind} operator"
+        )
+
+    capabilities = replace(DiffusionTrainingStrategy.capabilities, paradigm="twin_dps")
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -64,13 +77,19 @@ class TwinLikelihoodDPSStrategy(DiffusionTrainingStrategy):
         # measured ``y`` + forward operator). We therefore do NOT mirror it
         # onto ``self`` as a dead, never-read attribute (CLAUDE.md pitfall #15).
         self.lambda_M = float(td.lambda_M)
+        if self.lambda_M > 0.0:
+            raise ValueError(
+                f"training.twin_dps.lambda_M={self.lambda_M} needs a per-step sampler hook in "
+                "DiffusionTrainingStrategy that calls compute_guidance_gradient; none exists, so "
+                "the marker guidance would not run. Set lambda_M: 0 (single-likelihood DPS)."
+            )
         self.sigma_M = float(td.sigma_M)
         self.phase_stego_basis = td.phase_stego_basis
         self.guidance_callback_interval = int(td.guidance_callback_interval)
         # Lazy marker template load (deferred to first sampling call so
         # construction is cheap during config validation).
         self._marker_template_path = str(td.marker_template_path)
-        self._marker_template: torch.Tensor | None = None
+        self._marker_template: dict[torch.device, torch.Tensor] = {}
         self._marker_score_loss = PhaseStegoScoreLoss(
             sigma_M=self.sigma_M, basis=self.phase_stego_basis
         )
@@ -85,11 +104,10 @@ class TwinLikelihoodDPSStrategy(DiffusionTrainingStrategy):
         )
 
     def _load_marker_template(self, device: torch.device) -> torch.Tensor:
-        if self._marker_template is None:
-            self._marker_template = torch.load(
-                self._marker_template_path, map_location=device, weights_only=True
-            )
-        return self._marker_template.to(device)
+        if device not in self._marker_template:
+            template = read_tensor_native(Path(self._marker_template_path))
+            self._marker_template[device] = template.to(device)
+        return self._marker_template[device]
 
     def marker_score(self, x_0_hat: torch.Tensor) -> torch.Tensor:
         r"""Compute the marker-likelihood loss for a Tweedie estimate.

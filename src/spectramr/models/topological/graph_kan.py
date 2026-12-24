@@ -29,7 +29,7 @@ def knn_graph(x: torch.Tensor, k: int = 5):
     """
     # Simple pairwise distance (O(N^2) memory!)
     # Safe for N < 5000 approx on reasonable GPU.
-    # For large N, we'd need grid hasing or Faiss, but keeping it pure torch here.
+    # For large N, we'd need grid hashing or Faiss, but keeping it pure torch here.
 
     # dist = (x_i - x_j)^2
     # [B, N, 1, D] - [B, 1, N, D]
@@ -51,14 +51,6 @@ class GraphKANLayer(nn.Module):
     """GNN Layer utilizing KANs for Message Passing."""
 
     def __init__(self, in_features: int, out_features: int, k: int = 5, grid_size: int = 5):
-        """__init__.
-
-        Args:
-            in_features (int): Description.
-            out_features (int): Description.
-            k (int): Description.
-            grid_size (int): Description.
-        """
         super().__init__()
         self.k = k
         self.in_features = in_features
@@ -86,56 +78,15 @@ class GraphKANLayer(nn.Module):
         Args:
             h: Node features [B, N, F]
             pos: Node positions [B, N, 3] (or D)
-            edge_index: Optional [B, N, k] neighbor indices. If None, computed.
-
-        forward method for GraphKANLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            h (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            pos (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            edge_index (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            edge_index: Optional [B, N, k] neighbor indices. If None, computed."""
         B, N, F = h.shape
-        D = pos.shape[-1]
 
         if edge_index is None:
             edge_index = knn_graph(pos, k=self.k)
 
-        # Gather neighbors
-        # edge_index: [B, N, k]
-        # h: [B, N, F]
-        # We need to gather h_j for each i
-
-        # Expand h for gathering: [B, N, F] -> [B, N, k, F]? No.
-        # We use torch.gather. Flatten indices?
-
-        flat_indices = edge_index.contiguous().view(B, N * self.k)
-        # Expand h to [B, N, F] -> gather needs valid dim indices.
-        # We need batch-aware gather or loop over batch.
-
-        # Easy way: simple loop for now (B is usually small 1 or 2)
-        # Or advanced indexing.
-
-        h_j_list = []
-        # pos_j_list = []
-        for b in range(B):
-            idx = edge_index[b]  # [N, k]
-            # h[b]: [N, F]
-            h_j_b = h[b][idx]  # [N, k, F]
-            h_j_list.append(h_j_b)
-
-            # p_j_b = pos[b][idx]
-            # pos_j_list.append(p_j_b)
-
-        h_j = torch.stack(h_j_list, dim=0)  # [B, N, k, F]
-        # pos_j = torch.stack(pos_j_list, dim=0)
+        # One batched indexed read: h_j[b, i, n] = h[b, edge_index[b, i, n]].
+        batch_index = torch.arange(B, device=h.device).view(B, 1, 1)
+        h_j = h[batch_index, edge_index]  # [B, N, k, F]
 
         # Prepare Message Inputs
         h_i = h.unsqueeze(2).expand(-1, -1, self.k, -1)  # [B, N, k, F]
@@ -150,7 +101,7 @@ class GraphKANLayer(nn.Module):
 
         # Compute Messages
         # Flatten [B, N, k, 2F] -> [M, 2F]
-        msg_flat = msg_in.view(-1, msg_in.shape[-1])
+        msg_flat = msg_in.reshape(-1, msg_in.shape[-1])
         m_ij = self.kan_msg(msg_flat)  # [M, Out]
         m_ij = m_ij.view(B, N, self.k, self.out_features)
 
@@ -159,7 +110,7 @@ class GraphKANLayer(nn.Module):
 
         # Update
         update_in = torch.cat([h, aggr], dim=-1)  # [B, N, In+Out]
-        update_flat = update_in.view(-1, update_in.shape[-1])
+        update_flat = update_in.reshape(-1, update_in.shape[-1])
         h_prime = self.kan_update(update_flat)
         h_prime = h_prime.view(B, N, self.out_features)
 
@@ -175,13 +126,6 @@ class GraphKAN(nn.Module):
     """Graph-KAN Model for Non-Cartesian Reconstruction."""
 
     def __init__(self, in_features=2, hidden_dim=32, num_layers=3):
-        """__init__.
-
-        Args:
-            in_features (Any): Description.
-            hidden_dim (Any): Description.
-            num_layers (Any): Description.
-        """
         super().__init__()
         self.embedding = nn.Linear(in_features, hidden_dim)
 
@@ -198,34 +142,17 @@ class GraphKAN(nn.Module):
            pos: [B, N, 3] Coordinates
 
         Returns:
-           out: [B, N, 2] Refined k-space or image space?
-
-        forward method for GraphKAN.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            pos (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+           out: [B, N, 2] Refined k-space or image space?"""
         h = self.embedding(x)
 
+        # The positions do not change between layers, so neither does the k-NN graph.
+        edge_index = knn_graph(pos, k=self.layers[0].k) if len(self.layers) else None
         for layer in self.layers:
-            h = layer(h, pos)
+            h = layer(h, pos, edge_index)
 
         out = self.readout(h)
         return out
 
 
 def create_graph_kan() -> GraphKAN:
-    """create_graph_kan.
-
-    Returns:
-        GraphKAN: Description.
-    """
     return GraphKAN()

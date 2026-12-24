@@ -262,3 +262,23 @@ class TestVarianceWeightedTGV:
         x = torch.randn(1, 1, H, W, device=device)
         out = tgv(x)
         assert out.shape == x.shape
+
+
+def test_espirit_batch_matches_per_sample_calls():
+    """The calibration is batched over B; each sample's map equals its own call."""
+    torch.manual_seed(0)
+    block = DirichletESPIRiTBlock(kernel_size=4)
+    kspace = torch.randn(3, 4, 32, 32, dtype=torch.cfloat)
+    batched = block(kspace, center_fraction=0.3)
+    single = torch.cat([block(kspace[b : b + 1], center_fraction=0.3) for b in range(3)])
+    # A singular vector is defined up to a unit phase, the same for every coil of a sample.
+    phase = (batched * single.conj()).sum(dim=(1, 2, 3), keepdim=True)
+    assert torch.allclose(batched, single * phase / phase.abs(), atol=1e-4)
+
+
+def test_espirit_refuses_the_knobs_it_never_honoured():
+    """Only the dominant singular vector is used: no threshold, one map."""
+    with pytest.raises(TypeError):
+        DirichletESPIRiTBlock(kernel_size=4, threshold=0.05)
+    with pytest.raises(ValueError, match="num_maps"):
+        DirichletESPIRiTBlock(kernel_size=4, num_maps=2)

@@ -8,12 +8,10 @@ import torch
 from torch import nn
 
 from spectramr.models.interfaces.models import IGenerator
-from spectramr.models.registry import register_model
 
 from .vqvae import VQVAE
 
 
-@register_model(name="vqgan", training_mode="gan")
 class VQGAN(nn.Module, IGenerator):
     """Vector Quantized Generative Adversarial Network for MRI super-resolution.
 
@@ -138,7 +136,7 @@ class VQGAN(nn.Module, IGenerator):
 
     def _init_weights(self, module: nn.Module):
         """Initialize network weights."""
-        # Weight initialization handled by centralized weight_initialization module
+        # No-op: the layers keep PyTorch's default initialisation.
         pass
 
     @property

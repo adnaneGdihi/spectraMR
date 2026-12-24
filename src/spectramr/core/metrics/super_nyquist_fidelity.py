@@ -61,7 +61,6 @@ from spectramr.infrastructure.physics.band_partition import (
 
 @register_metric(
     "super_nyquist_fidelity",
-    aliases=["snf", "SuperNyquistFidelity"],
     direction="higher",
 )
 class SuperNyquistFidelity:

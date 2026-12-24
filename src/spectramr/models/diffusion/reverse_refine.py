@@ -38,9 +38,8 @@ import torch
 
 from spectramr.models.diffusion.reveal_plan import plan_reveals
 from spectramr.models.diffusion.reverse_hooks import (
-    bound_estimate,
+    call_operators,
     prepare_reverse,
-    refine_estimate,
 )
 from spectramr.models.diffusion.reverse_integrity import check_coverage, check_step
 
@@ -122,8 +121,7 @@ def sample_reveal_refine(
         terminal = t_idx
         x0 = sampler.denoise(x, t, torch.clamp(obs + committed, max=1.0))
         where = f"{REFINE_REVERSE_MODE} step {i} (t={t_idx})"
-        x0 = refine_estimate(sampler, x0, measurement, obs, ctx, where=where)
-        x0 = bound_estimate(sampler, x0, obs, ctx, eps)
+        x0 = call_operators(sampler, x0, measurement, obs, ctx, eps, step=i, where=where)
 
         refined = (1.0 - alpha) * x + alpha * x0
         own_new = torch.clamp(reveal + obs, 0.0, 1.0)

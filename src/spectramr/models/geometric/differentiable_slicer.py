@@ -25,11 +25,6 @@ class DifferentiableSlicer(nn.Module):
     """Computes soft occupancy of a mesh on a query grid (slice)."""
 
     def __init__(self, sigma: float = 1.0):
-        """__init__.
-
-        Args:
-            sigma (float): Description.
-        """
         super().__init__()
         self.sigma = sigma  # Smoothing parameter for the sigmoid (if used for binary prob)
 
@@ -47,22 +42,7 @@ class DifferentiableSlicer(nn.Module):
             query_points: 3D coordinates of the slice plane.
 
         Returns:
-            Occupancy values [0, 1] (soft).
-
-        forward method for DifferentiableSlicer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            vertices (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            faces (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            query_points (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Float[Tensor, 'B H W']: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Occupancy values [0, 1] (soft)."""
         # Calculate Winding Number
         # W(p) = 1/4pi * sum_i Omega_i(p)
         # where Omega_i is solid angle of triangle i subtended at p.

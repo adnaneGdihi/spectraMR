@@ -255,15 +255,16 @@ def _copy(src: Path, tmp_path: Path) -> Path:
 
 
 def _diffusion_arm(tmp_path: Path) -> Path:
-    """The MSE arm with ``losses.diffusion.lambda_mse: 1.0`` restored.
+    """The arm with ``losses.diffusion.lambda_mse: 1.0`` and a literal ``mse`` domain entry.
 
-    The live arm no longer declares it (the cohort's doubled MSE was removed), so
-    the copy puts back the raw-read shape the deny-list exists for.
+    The live arm canonicalised its domain entry to ``l2`` and no longer declares the
+    diffusion knob, so the copy restores both: the raw-read shape the deny-list exists for.
     """
     arm = _copy(_DIFFUSION_ARM, tmp_path)
     text = arm.read_text()
     assert "\n  diffusion:\n    lambda_mse" not in text, "premise: the live arm dropped it"
-    arm.write_text(text.replace("\nlosses:\n", "\nlosses:\n  diffusion:\n    lambda_mse: 1.0\n", 1))
+    text = text.replace("\nlosses:\n", "\nlosses:\n  diffusion:\n    lambda_mse: 1.0\n", 1)
+    arm.write_text(text.replace("  - name: l2\n", "  - name: mse\n", 1))
     return arm
 
 

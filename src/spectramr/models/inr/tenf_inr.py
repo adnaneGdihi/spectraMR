@@ -37,13 +37,6 @@ class FourierFeatures(nn.Module):
         num_frequencies: int = 128,
         scale: float = 10.0,
     ):
-        """__init__.
-
-        Args:
-            in_dim (int): Description.
-            num_frequencies (int): Description.
-            scale (float): Description.
-        """
         super().__init__()
 
         # Random Fourier features (Gaussian)
@@ -52,11 +45,6 @@ class FourierFeatures(nn.Module):
 
     @property
     def out_dim(self) -> int:
-        """out_dim.
-
-        Returns:
-            int: Description.
-        """
         return self.B.shape[1] * 2
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -66,20 +54,7 @@ class FourierFeatures(nn.Module):
             x: [..., in_dim] coordinates
 
         Returns:
-            [..., out_dim] Fourier features
-
-        forward method for FourierFeatures.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            [..., out_dim] Fourier features"""
         x_proj = 2 * torch.pi * (x @ self.B)
         return torch.cat([torch.cos(x_proj), torch.sin(x_proj)], dim=-1)
 
@@ -105,15 +80,6 @@ class SpatialBasisINR(nn.Module):
         num_layers: int = 4,
         num_frequencies: int = 128,
     ):
-        """__init__.
-
-        Args:
-            coord_dim (int): Description.
-            rank (int): Description.
-            hidden_dim (int): Description.
-            num_layers (int): Description.
-            num_frequencies (int): Description.
-        """
         super().__init__()
 
         self.rank = rank
@@ -140,20 +106,7 @@ class SpatialBasisINR(nn.Module):
             coords: [N, 2] or [N, 3] spatial coordinates
 
         Returns:
-            [N, R] basis function values
-
-        forward method for SpatialBasisINR.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            coords (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            [N, R] basis function values"""
         features = self.fourier(coords)
         return self.mlp(features)
 
@@ -179,15 +132,6 @@ class TemporalBasisINR(nn.Module):
         periodic: bool = True,
         period: float = 1.0,
     ):
-        """__init__.
-
-        Args:
-            rank (int): Description.
-            hidden_dim (int): Description.
-            num_layers (int): Description.
-            periodic (bool): Description.
-            period (float): Description.
-        """
         super().__init__()
 
         self.rank = rank
@@ -235,20 +179,7 @@ class TemporalBasisINR(nn.Module):
             t: [T, 1] time coordinates
 
         Returns:
-            [T, R] temporal coefficients
-
-        forward method for TemporalBasisINR.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            t (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            [T, R] temporal coefficients"""
         t_encoded = self.encode_time(t)
         return self.mlp(t_encoded)
 
@@ -284,21 +215,7 @@ class TensorFactorizedINR(nn.Module, IGenerator):
         spatial_layers: int = 4,
         temporal_layers: int = 3,
         periodic: bool = True,
-        **kwargs,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            spatial_dim (int): Description.
-            rank (int): Description.
-            spatial_hidden (int): Description.
-            temporal_hidden (int): Description.
-            spatial_layers (int): Description.
-            temporal_layers (int): Description.
-            periodic (bool): Description.
-        """
         super().__init__()
 
         self.in_channels = in_channels
@@ -334,21 +251,7 @@ class TensorFactorizedINR(nn.Module, IGenerator):
             temporal_coords: [T, 1] temporal coordinates in [0, 1]
 
         Returns:
-            [T, N, C] signal values
-
-        forward method for TensorFactorizedINR.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            spatial_coords (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            temporal_coords (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            [T, N, C] signal values"""
         # Spatial basis: [N, R*C]
         u = self.spatial_net(spatial_coords)
         u = u.view(-1, self.out_channels, self.rank)  # [N, C, R]
@@ -491,13 +394,31 @@ class CPTensorINR(TensorFactorizedINR):
     Adds explicit regularization on the tensor rank.
     """
 
-    def __init__(self, *args, l2_reg: float = 0.01, **kwargs):
-        """__init__.
-
-        Args:
-            l2_reg (float): Description.
-        """
-        super().__init__(*args, **kwargs)
+    def __init__(
+        self,
+        in_channels: int = 1,
+        out_channels: int = 1,
+        spatial_dim: int = 2,
+        rank: int = 32,
+        spatial_hidden: int = 256,
+        temporal_hidden: int = 128,
+        spatial_layers: int = 4,
+        temporal_layers: int = 3,
+        periodic: bool = True,
+        *,
+        l2_reg: float = 0.01,
+    ):
+        super().__init__(
+            in_channels=in_channels,
+            out_channels=out_channels,
+            spatial_dim=spatial_dim,
+            rank=rank,
+            spatial_hidden=spatial_hidden,
+            temporal_hidden=temporal_hidden,
+            spatial_layers=spatial_layers,
+            temporal_layers=temporal_layers,
+            periodic=periodic,
+        )
         self.l2_reg = l2_reg
 
     def regularization_loss(self) -> torch.Tensor:

@@ -159,13 +159,10 @@ class TestStrategyPathsMeetEnumCoverage:
 
     # Known modes that intentionally alias to another strategy
     ALIASED_MODES = {
-        "swarm",  # → reconstruction
         "rectified_flow",  # → diffusion
-        "dual_task",  # → reconstruction
-        "flow_matching",  # → diffusion
         "ssl",  # → mae pretraining
-        "n2n",  # → noise_to_noise
-        "test_time_optimization",  # → tto
+        "n2n",  # → NoiseToNoiseStrategy
+        "test_time_optimization",  # → ConcreteTTOStrategy
         # ── DOCUMENTED GAPS: enum values with no strategy_class_paths entry ──
         # These modes exist in TrainingMode enum but are not yet wired up.
         # EITHER add a strategy path OR add a dedicated strategy class.
@@ -176,7 +173,6 @@ class TestStrategyPathsMeetEnumCoverage:
         "pretraining",  # DELETED MODE: use 'mae' or 'ssl' instead
         "kan",  # DELETED MODE: KAN is an architecture axis, not a paradigm
         "kspace_cold_diffusion",  # SCHEMA_ONLY: use 'diffusion' + diffusion.degradation=kspace_mask
-        "3d_generation",  # SCHEMA_ONLY: no 3D generation strategy implemented
     }
 
     def test_training_mode_enum_values_have_strategy_path(self):

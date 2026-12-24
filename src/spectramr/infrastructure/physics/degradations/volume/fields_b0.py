@@ -16,7 +16,6 @@ from torch import Tensor
 from spectramr.infrastructure.physics.degradations._common import (
     _ensure_complex,
     _generator,
-    readout_offset_px,
     reject_override_with_endpoint,
 )
 from spectramr.infrastructure.physics.degradations.blocks.volume_fields import (
@@ -34,6 +33,7 @@ from spectramr.infrastructure.physics.degradations.volume.fields_maps import (
     check_volume,
     field_coords,
 )
+from spectramr.infrastructure.physics.digital_twin.image_geometry import readout_offset_px
 from spectramr.infrastructure.physics.dipole import dipole_kernel_centred
 from spectramr.infrastructure.physics.fft_ops import fftnc, ifftnc
 from spectramr.infrastructure.physics.per_sample_rng import per_sample_randn

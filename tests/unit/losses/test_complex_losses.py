@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import pytest
 import torch
-import torch.nn as nn
 
 from spectramr.models.losses.complex_losses import (
     ComplexL1Loss,
@@ -235,6 +234,14 @@ class TestLogSpectralPhaseLoss:
         out = loss_fn(x, y)
         assert torch.isfinite(out)
 
+    def test_edge_tiny_complex_input_grad_finite(self):
+        # |z|^2 underflows in complex64 below ~1e-19; angle() backward then gave NaN.
+        x = (torch.randn(1, 1, 4, 4) * 1e-20 + 1j * torch.randn(1, 1, 4, 4) * 1e-20)
+        x = x.to(torch.complex64).requires_grad_(True)
+        t = torch.randn(1, 1, 4, 4, dtype=torch.complex64)
+        LogSpectralPhaseLoss()(x, t).backward()
+        assert torch.isfinite(x.grad.real).all() and torch.isfinite(x.grad.imag).all()
+
     def test_edge_large_magnitude(self):
         loss_fn = LogSpectralPhaseLoss()
         x = torch.full((B, 2, H, W), 1e3)
@@ -374,9 +381,20 @@ class TestFrequencyDomainLoss:
 
 class TestSENSEAdjointL1Loss:
 
-    def test_canary_returns_zero_without_smaps(self):
-        """When smaps=None, returns zero tensor (startup / no-coil mode)."""
+    def test_canary_raises_without_smaps_in_training(self):
+        """A training-mode fidelity term refuses to contribute a silent zero."""
+        x = _real_2ch()
+        with pytest.raises(ValueError, match="smaps=None"):
+            SENSEAdjointL1Loss()(x, x, smaps=None)
+
+    @pytest.mark.parametrize("opt_out", ["eval", "allow_missing_smaps"])
+    def test_canary_returns_zero_without_smaps_when_declared(self, opt_out: str):
+        """Eval mode and the explicit no-coil opt-out keep the zero."""
         loss_fn = SENSEAdjointL1Loss()
+        if opt_out == "eval":
+            loss_fn.eval()
+        else:
+            loss_fn.allow_missing_smaps = True
         x = _real_2ch()
         out = loss_fn(x, x, smaps=None)
         assert torch.isfinite(out) and out.item() == pytest.approx(0.0, abs=1e-9)

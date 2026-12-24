@@ -28,18 +28,6 @@ class ConvBlock2D(nn.Module):
         norm_layer: nn.Module | None = None,
         activation: nn.Module | None = nn.ReLU(inplace=True),
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            kernel_size (int): Description.
-            stride (int): Description.
-            padding (int): Description.
-            bias (bool): Description.
-            norm_layer (Optional[nn.Module]): Description.
-            activation (Optional[nn.Module]): Description.
-        """
         super().__init__()
         self.conv = nn.Conv2d(
             in_channels,
@@ -53,25 +41,6 @@ class ConvBlock2D(nn.Module):
         self.activation = activation
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for ConvBlock2D.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = self.conv(x)
         if self.norm:
             x = self.norm(x)
@@ -89,13 +58,6 @@ class DoubleConv(nn.Module):
         out_channels: int,
         mid_channels: int | None = None,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            mid_channels (Optional[int]): Description.
-        """
         super().__init__()
         if not mid_channels:
             mid_channels = out_channels
@@ -121,25 +83,6 @@ class DoubleConv(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for DoubleConv.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.double_conv(x)
 
 
@@ -155,13 +98,6 @@ class ComplexDoubleConv(nn.Module):
         out_channels: int,
         mid_channels: int | None = None,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            mid_channels (Optional[int]): Description.
-        """
         super().__init__()
         if not mid_channels:
             mid_channels = out_channels
@@ -189,25 +125,6 @@ class ComplexDoubleConv(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for ComplexDoubleConv.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.double_conv(x)
 
 
@@ -221,14 +138,6 @@ class AdaGNDoubleConv(nn.Module):
         emb_channels: int,
         mid_channels: int | None = None,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            emb_channels (int): Description.
-            mid_channels (Optional[int]): Description.
-        """
         super().__init__()
         if not mid_channels:
             mid_channels = out_channels
@@ -267,27 +176,6 @@ class AdaGNDoubleConv(nn.Module):
         # Let's keep it as conv -> norm(with cond) -> act to match the original intent of this block,
         # but note that for strict invertibility in diffusion, pre-act (norm->cond->act->conv) is preferred.
         # Since this is just a DoubleConv, we'll leave it as is, but ensure the norm itself applies the conditioning correctly.
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            emb (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for AdaGNDoubleConv.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            emb (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = self.conv1(x)
         x = self.norm1(x, emb)
         x = self.act1(x)
@@ -308,14 +196,6 @@ class ComplexAdaGNDoubleConv(nn.Module):
         emb_channels: int,
         mid_channels: int | None = None,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            emb_channels (int): Description.
-            mid_channels (Optional[int]): Description.
-        """
         super().__init__()
         if not mid_channels:
             mid_channels = out_channels
@@ -343,27 +223,6 @@ class ComplexAdaGNDoubleConv(nn.Module):
     def forward(self, x: torch.Tensor, emb: torch.Tensor) -> torch.Tensor:
         # x is (B, 2*Cin, H, W)
         # Similar to AdaGNDoubleConv, we apply conv -> norm(with cond) -> act
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            emb (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for ComplexAdaGNDoubleConv.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            emb (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = self.conv1(x)
         # Output is (B, 2*Cmid, H, W). Norm treats it as 2*Cmid channels.
         x = self.norm1(x, emb)
@@ -386,15 +245,6 @@ class ResConvBlock(nn.Module):
         padding: int = 1,
         bias: bool = False,
     ):
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            kernel_size (int): Description.
-            stride (int): Description.
-            padding (int): Description.
-            bias (bool): Description.
-        """
         super().__init__()
         self.conv1 = nn.Conv2d(
             channels,
@@ -425,25 +275,6 @@ class ResConvBlock(nn.Module):
             )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for ResConvBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         residual = x
 
         out = self.conv1(x)
@@ -475,18 +306,6 @@ class ConvBlock3D(nn.Module):
         norm_layer: nn.Module | None = None,
         activation: nn.Module | None = nn.ReLU(inplace=True),
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            kernel_size (int): Description.
-            stride (int): Description.
-            padding (int): Description.
-            bias (bool): Description.
-            norm_layer (Optional[nn.Module]): Description.
-            activation (Optional[nn.Module]): Description.
-        """
         super().__init__()
         self.conv = nn.Conv3d(
             in_channels,
@@ -500,25 +319,6 @@ class ConvBlock3D(nn.Module):
         self.activation = activation
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for ConvBlock3D.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = self.conv(x)
         if self.norm:
             x = self.norm(x)
@@ -536,13 +336,6 @@ class DoubleConv3D(nn.Module):
         out_channels: int,
         mid_channels: int | None = None,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            mid_channels (Optional[int]): Description.
-        """
         super().__init__()
         if not mid_channels:
             mid_channels = out_channels
@@ -556,25 +349,6 @@ class DoubleConv3D(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for DoubleConv3D.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.double_conv(x)
 
 
@@ -589,15 +363,6 @@ class ResConvBlock3D(nn.Module):
         padding: int = 1,
         bias: bool = False,
     ):
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            kernel_size (int): Description.
-            stride (int): Description.
-            padding (int): Description.
-            bias (bool): Description.
-        """
         super().__init__()
         self.conv1 = nn.Conv3d(
             channels,
@@ -628,25 +393,6 @@ class ResConvBlock3D(nn.Module):
             )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for ResConvBlock3D.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         residual = x
 
         out = self.conv1(x)

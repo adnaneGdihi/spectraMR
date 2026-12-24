@@ -1,0 +1,3218 @@
+{
+"anatomical[0]": [
+"ok",
+[
+"tensor",
+"torch.bool",
+[
+1,
+5,
+7,
+9
+],
+"da2fc361bce6da2a04a1e5a7b73def549b676504"
+]
+],
+"anatomical[1]": [
+"ok",
+[
+"tensor",
+"torch.bool",
+[
+1,
+5,
+7,
+9
+],
+"bae9ca4d4b8ff2fd34bd9f9af66157f87eada3db"
+]
+],
+"anatomical[2]": [
+"ok",
+[
+"tensor",
+"torch.bool",
+[
+1,
+5,
+7,
+9
+],
+"aa5a857e08841cb08a6e945e6bb1158cac682796"
+]
+],
+"anatomical[3]": [
+"ok",
+[
+"tensor",
+"torch.bool",
+[
+1,
+5,
+7,
+9
+],
+"c04ba6ff075efd13fe9750d31ab86c9389919d03"
+]
+],
+"anatomical[4]": [
+"ok",
+[
+"tensor",
+"torch.bool",
+[
+1,
+5,
+7,
+9
+],
+"8f6b59fc2deb37ca255cb1590dcc94e95d764783"
+]
+],
+"anatomical[5]": [
+"ok",
+[
+"tensor",
+"torch.bool",
+[
+1,
+5,
+7,
+9
+],
+"45adefe74b84a86e02ce71fb9cfc400c2cc76c4a"
+]
+],
+"anatomical[6]": [
+"ValueError",
+"Anatomical label must be one of ('Left', 'Right', 'Posterior', 'Anterior', 'Inferior', 'Superior') not X"
+],
+"bounds[0]": [
+"ok",
+[
+"repr",
+"NoneType",
+"None"
+]
+],
+"bounds[10]": [
+"ValueError",
+"Bounds values must be integers greater or equal to zero, not \"a\" of type <class 'str'>"
+],
+"bounds[11]": [
+"ValueError",
+"Bounds parameter must be an integer or a tuple of 3 or 6 integers, not ()"
+],
+"bounds[1]": [
+"ok",
+[
+"tuple",
+[
+[
+"repr",
+"int",
+"0"
+],
+[
+"repr",
+"int",
+"0"
+],
+[
+"repr",
+"int",
+"0"
+],
+[
+"repr",
+"int",
+"0"
+],
+[
+"repr",
+"int",
+"0"
+],
+[
+"repr",
+"int",
+"0"
+]
+]
+]
+],
+"bounds[2]": [
+"ok",
+[
+"tuple",
+[
+[
+"repr",
+"int",
+"3"
+],
+[
+"repr",
+"int",
+"3"
+],
+[
+"repr",
+"int",
+"3"
+],
+[
+"repr",
+"int",
+"3"
+],
+[
+"repr",
+"int",
+"3"
+],
+[
+"repr",
+"int",
+"3"
+]
+]
+]
+],
+"bounds[3]": [
+"ok",
+[
+"tuple",
+[
+[
+"repr",
+"int",
+"1"
+],
+[
+"repr",
+"int",
+"1"
+],
+[
+"repr",
+"int",
+"2"
+],
+[
+"repr",
+"int",
+"2"
+],
+[
+"repr",
+"int",
+"3"
+],
+[
+"repr",
+"int",
+"3"
+]
+]
+]
+],
+"bounds[4]": [
+"ok",
+[
+"tuple",
+[
+[
+"repr",
+"int",
+"1"
+],
+[
+"repr",
+"int",
+"2"
+],
+[
+"repr",
+"int",
+"3"
+],
+[
+"repr",
+"int",
+"4"
+],
+[
+"repr",
+"int",
+"5"
+],
+[
+"repr",
+"int",
+"6"
+]
+]
+]
+],
+"bounds[5]": [
+"ValueError",
+"Bounds parameter must be an integer or a tuple of 3 or 6 integers, not (1, 2)"
+],
+"bounds[6]": [
+"ValueError",
+"Bounds parameter must be an integer or a tuple of 3 or 6 integers, not (1, 2, 3, 4)"
+],
+"bounds[7]": [
+"ValueError",
+"Bounds values must be integers greater or equal to zero, not \"-1\" of type <class 'int'>"
+],
+"bounds[8]": [
+"ValueError",
+"Bounds values must be integers greater or equal to zero, not \"(1, -2, 3)\" of type <class 'int'>"
+],
+"bounds[9]": [
+"TypeError",
+"'float' object is not iterable"
+],
+"bounds_mask[0]": [
+"ok",
+[
+"tensor",
+"torch.bool",
+[
+1,
+4,
+5,
+6
+],
+"2d823c8a0f41d766bab8f5593b6187a5d9e7883b"
+]
+],
+"bounds_mask[1]": [
+"ok",
+[
+"tensor",
+"torch.bool",
+[
+1,
+4,
+5,
+6
+],
+"79a0e769e37ac7906dfc074369b22a9ab9226595"
+]
+],
+"bounds_mask[2]": [
+"ok",
+[
+"tensor",
+"torch.bool",
+[
+1,
+4,
+5,
+6
+],
+"6aa1a51d82c41e72efdcd85eb32d38c09e57da46"
+]
+],
+"bounds_numpy_ints": [
+"ok",
+[
+"tuple",
+[
+[
+"repr",
+"int",
+"1"
+],
+[
+"repr",
+"int",
+"1"
+],
+[
+"repr",
+"int",
+"2"
+],
+[
+"repr",
+"int",
+"2"
+],
+[
+"repr",
+"int",
+"3"
+],
+[
+"repr",
+"int",
+"3"
+]
+]
+]
+],
+"mask_callable_int": [
+"ok",
+[
+"repr",
+"bool",
+"False"
+]
+],
+"mask_callable_len": [
+"ok",
+[
+"repr",
+"bool",
+"True"
+]
+],
+"masking[0][0]": [
+"ok",
+[
+"tensor",
+"torch.bool",
+[
+1,
+4,
+6,
+8
+],
+"030dd6cb3f13bc578337410b45ac7573a7f513ae"
+]
+],
+"masking[0][1]": [
+"ok",
+[
+"tensor",
+"torch.bool",
+[
+1,
+4,
+6,
+8
+],
+"030dd6cb3f13bc578337410b45ac7573a7f513ae"
+]
+],
+"masking[0][2]": [
+"ok",
+[
+"tensor",
+"torch.bool",
+[
+1,
+4,
+6,
+8
+],
+"030dd6cb3f13bc578337410b45ac7573a7f513ae"
+]
+],
+"masking[10][0]": [
+"ok",
+[
+"tensor",
+"torch.bool",
+[
+1,
+4,
+6,
+8
+],
+"8638a10fbc865d566ac19e69456e32f12a3915f6"
+]
+],
+"masking[10][1]": [
+"ok",
+[
+"tensor",
+"torch.bool",
+[
+1,
+4,
+6,
+8
+],
+"8638a10fbc865d566ac19e69456e32f12a3915f6"
+]
+],
+"masking[10][2]": [
+"ok",
+[
+"tensor",
+"torch.bool",
+[
+1,
+4,
+6,
+8
+],
+"8638a10fbc865d566ac19e69456e32f12a3915f6"
+]
+],
+"masking[11][0]": [
+"ok",
+[
+"tensor",
+"torch.bool",
+[
+1,
+4,
+6,
+8
+],
+"efc0edcc1b0d95aa424a23928d65274bb580864d"
+]
+],
+"masking[11][1]": [
+"ok",
+[
+"tensor",
+"torch.bool",
+[
+1,
+4,
+6,
+8
+],
+"efc0edcc1b0d95aa424a23928d65274bb580864d"
+]
+],
+"masking[11][2]": [
+"ok",
+[
+"tensor",
+"torch.bool",
+[
+1,
+4,
+6,
+8
+],
+"efc0edcc1b0d95aa424a23928d65274bb580864d"
+]
+],
+"masking[12][0]": [
+"ValueError",
+"Bounds parameter must be an integer or a tuple of 3 or 6 integers, not (1, 2)"
+],
+"masking[12][1]": [
+"ValueError",
+"Bounds parameter must be an integer or a tuple of 3 or 6 integers, not (1, 2)"
+],
+"masking[12][2]": [
+"ValueError",
+"Bounds parameter must be an integer or a tuple of 3 or 6 integers, not (1, 2)"
+],
+"masking[13][0]": [
+"ValueError",
+"Masking method must be one of:\n 1) A callable object, such as a function\n 2) The name of a label map in the subject (['img', 'seg'])\n 3) An anatomical label ('Left', 'Right', 'Posterior', 'Anterior', 'Inferior', 'Superior', 'L', 'R', 'P', 'A', 'I', 'S')\n 4) A bounds parameter (int, tuple of 3 ints, or tuple of 6 ints)\n The passed value, \"3.5\", of type \"<class 'float'>\", is not valid"
+],
+"masking[13][1]": [
+"ValueError",
+"Masking method must be one of:\n 1) A callable object, such as a function\n 2) The name of a label map in the subject (['img', 'seg'])\n 3) An anatomical label ('Left', 'Right', 'Posterior', 'Anterior', 'Inferior', 'Superior', 'L', 'R', 'P', 'A', 'I', 'S')\n 4) A bounds parameter (int, tuple of 3 ints, or tuple of 6 ints)\n The passed value, \"3.5\", of type \"<class 'float'>\", is not valid"
+],
+"masking[13][2]": [
+"ValueError",
+"Masking method must be one of:\n 1) A callable object, such as a function\n 2) The name of a label map in the subject (['img', 'seg'])\n 3) An anatomical label ('Left', 'Right', 'Posterior', 'Anterior', 'Inferior', 'Superior', 'L', 'R', 'P', 'A', 'I', 'S')\n 4) A bounds parameter (int, tuple of 3 ints, or tuple of 6 ints)\n The passed value, \"3.5\", of type \"<class 'float'>\", is not valid"
+],
+"masking[14][0]": [
+"ValueError",
+"Masking method must be one of:\n 1) A callable object, such as a function\n 2) The name of a label map in the subject (['img', 'seg'])\n 3) An anatomical label ('Left', 'Right', 'Posterior', 'Anterior', 'Inferior', 'Superior', 'L', 'R', 'P', 'A', 'I', 'S')\n 4) A bounds parameter (int, tuple of 3 ints, or tuple of 6 ints)\n The passed value, \"(1.5, 2, 3)\", of type \"<class 'tuple'>\", is not valid"
+],
+"masking[14][1]": [
+"ValueError",
+"Masking method must be one of:\n 1) A callable object, such as a function\n 2) The name of a label map in the subject (['img', 'seg'])\n 3) An anatomical label ('Left', 'Right', 'Posterior', 'Anterior', 'Inferior', 'Superior', 'L', 'R', 'P', 'A', 'I', 'S')\n 4) A bounds parameter (int, tuple of 3 ints, or tuple of 6 ints)\n The passed value, \"(1.5, 2, 3)\", of type \"<class 'tuple'>\", is not valid"
+],
+"masking[14][2]": [
+"ValueError",
+"Masking method must be one of:\n 1) A callable object, such as a function\n 2) The name of a label map in the subject (['img', 'seg'])\n 3) An anatomical label ('Left', 'Right', 'Posterior', 'Anterior', 'Inferior', 'Superior', 'L', 'R', 'P', 'A', 'I', 'S')\n 4) A bounds parameter (int, tuple of 3 ints, or tuple of 6 ints)\n The passed value, \"(1.5, 2, 3)\", of type \"<class 'tuple'>\", is not valid"
+],
+"masking[15][0]": [
+"ValueError",
+"Bounds values must be integers greater or equal to zero, not \"-2\" of type <class 'int'>"
+],
+"masking[15][1]": [
+"ValueError",
+"Bounds values must be integers greater or equal to zero, not \"-2\" of type <class 'int'>"
+],
+"masking[15][2]": [
+"ValueError",
+"Bounds values must be integers greater or equal to zero, not \"-2\" of type <class 'int'>"
+],
+"masking[1][0]": [
+"ok",
+[
+"tensor",
+"torch.bool",
+[
+1,
+4,
+6,
+8
+],
+"db3dc00e9c28c3ff67ecac5416f7197b257fa224"
+]
+],
+"masking[1][1]": [
+"ok",
+[
+"tensor",
+"torch.bool",
+[
+1,
+4,
+6,
+8
+],
+"db3dc00e9c28c3ff67ecac5416f7197b257fa224"
+]
+],
+"masking[1][2]": [
+"ok",
+[
+"tensor",
+"torch.bool",
+[
+1,
+4,
+6,
+8
+],
+"db3dc00e9c28c3ff67ecac5416f7197b257fa224"
+]
+],
+"masking[2][0]": [
+"ok",
+[
+"tensor",
+"torch.bool",
+[
+1,
+4,
+6,
+8
+],
+"63e660986ea556ac6752587bb6ea3d0fccae7389"
+]
+],
+"masking[2][1]": [
+"ok",
+[
+"tensor",
+"torch.bool",
+[
+1,
+4,
+6,
+8
+],
+"33b8f21fd470a4fcbf606ad49ab2a07ed736a8b6"
+]
+],
+"masking[2][2]": [
+"ok",
+[
+"tensor",
+"torch.bool",
+[
+1,
+4,
+6,
+8
+],
+"f1837a9ab9bdff2faff6f3c271f17cb03bf9e037"
+]
+],
+"masking[3][0]": [
+"ValueError",
+"Masking method must be one of:\n 1) A callable object, such as a function\n 2) The name of a label map in the subject (['img', 'seg'])\n 3) An anatomical label ('Left', 'Right', 'Posterior', 'Anterior', 'Inferior', 'Superior', 'L', 'R', 'P', 'A', 'I', 'S')\n 4) A bounds parameter (int, tuple of 3 ints, or tuple of 6 ints)\n The passed value, \"img\", of type \"<class 'str'>\", is not valid"
+],
+"masking[3][1]": [
+"ValueError",
+"Masking method must be one of:\n 1) A callable object, such as a function\n 2) The name of a label map in the subject (['img', 'seg'])\n 3) An anatomical label ('Left', 'Right', 'Posterior', 'Anterior', 'Inferior', 'Superior', 'L', 'R', 'P', 'A', 'I', 'S')\n 4) A bounds parameter (int, tuple of 3 ints, or tuple of 6 ints)\n The passed value, \"img\", of type \"<class 'str'>\", is not valid"
+],
+"masking[3][2]": [
+"ValueError",
+"Masking method must be one of:\n 1) A callable object, such as a function\n 2) The name of a label map in the subject (['img', 'seg'])\n 3) An anatomical label ('Left', 'Right', 'Posterior', 'Anterior', 'Inferior', 'Superior', 'L', 'R', 'P', 'A', 'I', 'S')\n 4) A bounds parameter (int, tuple of 3 ints, or tuple of 6 ints)\n The passed value, \"img\", of type \"<class 'str'>\", is not valid"
+],
+"masking[4][0]": [
+"ok",
+[
+"tensor",
+"torch.bool",
+[
+1,
+4,
+6,
+8
+],
+"83c1f124347a5e2966bc897cd7e1dad90dfc5de0"
+]
+],
+"masking[4][1]": [
+"ok",
+[
+"tensor",
+"torch.bool",
+[
+1,
+4,
+6,
+8
+],
+"83c1f124347a5e2966bc897cd7e1dad90dfc5de0"
+]
+],
+"masking[4][2]": [
+"ok",
+[
+"tensor",
+"torch.bool",
+[
+1,
+4,
+6,
+8
+],
+"83c1f124347a5e2966bc897cd7e1dad90dfc5de0"
+]
+],
+"masking[5][0]": [
+"ok",
+[
+"tensor",
+"torch.bool",
+[
+1,
+4,
+6,
+8
+],
+"810206b5accfffe50a551959a51a39fdc91bd9fd"
+]
+],
+"masking[5][1]": [
+"ok",
+[
+"tensor",
+"torch.bool",
+[
+1,
+4,
+6,
+8
+],
+"810206b5accfffe50a551959a51a39fdc91bd9fd"
+]
+],
+"masking[5][2]": [
+"ok",
+[
+"tensor",
+"torch.bool",
+[
+1,
+4,
+6,
+8
+],
+"810206b5accfffe50a551959a51a39fdc91bd9fd"
+]
+],
+"masking[6][0]": [
+"ValueError",
+"Masking method must be one of:\n 1) A callable object, such as a function\n 2) The name of a label map in the subject (['img', 'seg'])\n 3) An anatomical label ('Left', 'Right', 'Posterior', 'Anterior', 'Inferior', 'Superior', 'L', 'R', 'P', 'A', 'I', 'S')\n 4) A bounds parameter (int, tuple of 3 ints, or tuple of 6 ints)\n The passed value, \"a\", of type \"<class 'str'>\", is not valid"
+],
+"masking[6][1]": [
+"ValueError",
+"Masking method must be one of:\n 1) A callable object, such as a function\n 2) The name of a label map in the subject (['img', 'seg'])\n 3) An anatomical label ('Left', 'Right', 'Posterior', 'Anterior', 'Inferior', 'Superior', 'L', 'R', 'P', 'A', 'I', 'S')\n 4) A bounds parameter (int, tuple of 3 ints, or tuple of 6 ints)\n The passed value, \"a\", of type \"<class 'str'>\", is not valid"
+],
+"masking[6][2]": [
+"ValueError",
+"Masking method must be one of:\n 1) A callable object, such as a function\n 2) The name of a label map in the subject (['img', 'seg'])\n 3) An anatomical label ('Left', 'Right', 'Posterior', 'Anterior', 'Inferior', 'Superior', 'L', 'R', 'P', 'A', 'I', 'S')\n 4) A bounds parameter (int, tuple of 3 ints, or tuple of 6 ints)\n The passed value, \"a\", of type \"<class 'str'>\", is not valid"
+],
+"masking[7][0]": [
+"ValueError",
+"Masking method must be one of:\n 1) A callable object, such as a function\n 2) The name of a label map in the subject (['img', 'seg'])\n 3) An anatomical label ('Left', 'Right', 'Posterior', 'Anterior', 'Inferior', 'Superior', 'L', 'R', 'P', 'A', 'I', 'S')\n 4) A bounds parameter (int, tuple of 3 ints, or tuple of 6 ints)\n The passed value, \"S\", of type \"<class 'str'>\", is not valid"
+],
+"masking[7][1]": [
+"ValueError",
+"Masking method must be one of:\n 1) A callable object, such as a function\n 2) The name of a label map in the subject (['img', 'seg'])\n 3) An anatomical label ('Left', 'Right', 'Posterior', 'Anterior', 'Inferior', 'Superior', 'L', 'R', 'P', 'A', 'I', 'S')\n 4) A bounds parameter (int, tuple of 3 ints, or tuple of 6 ints)\n The passed value, \"S\", of type \"<class 'str'>\", is not valid"
+],
+"masking[7][2]": [
+"ValueError",
+"Masking method must be one of:\n 1) A callable object, such as a function\n 2) The name of a label map in the subject (['img', 'seg'])\n 3) An anatomical label ('Left', 'Right', 'Posterior', 'Anterior', 'Inferior', 'Superior', 'L', 'R', 'P', 'A', 'I', 'S')\n 4) A bounds parameter (int, tuple of 3 ints, or tuple of 6 ints)\n The passed value, \"S\", of type \"<class 'str'>\", is not valid"
+],
+"masking[8][0]": [
+"ValueError",
+"Masking method must be one of:\n 1) A callable object, such as a function\n 2) The name of a label map in the subject (['img', 'seg'])\n 3) An anatomical label ('Left', 'Right', 'Posterior', 'Anterior', 'Inferior', 'Superior', 'L', 'R', 'P', 'A', 'I', 'S')\n 4) A bounds parameter (int, tuple of 3 ints, or tuple of 6 ints)\n The passed value, \"nope\", of type \"<class 'str'>\", is not valid"
+],
+"masking[8][1]": [
+"ValueError",
+"Masking method must be one of:\n 1) A callable object, such as a function\n 2) The name of a label map in the subject (['img', 'seg'])\n 3) An anatomical label ('Left', 'Right', 'Posterior', 'Anterior', 'Inferior', 'Superior', 'L', 'R', 'P', 'A', 'I', 'S')\n 4) A bounds parameter (int, tuple of 3 ints, or tuple of 6 ints)\n The passed value, \"nope\", of type \"<class 'str'>\", is not valid"
+],
+"masking[8][2]": [
+"ValueError",
+"Masking method must be one of:\n 1) A callable object, such as a function\n 2) The name of a label map in the subject (['img', 'seg'])\n 3) An anatomical label ('Left', 'Right', 'Posterior', 'Anterior', 'Inferior', 'Superior', 'L', 'R', 'P', 'A', 'I', 'S')\n 4) A bounds parameter (int, tuple of 3 ints, or tuple of 6 ints)\n The passed value, \"nope\", of type \"<class 'str'>\", is not valid"
+],
+"masking[9][0]": [
+"ok",
+[
+"tensor",
+"torch.bool",
+[
+1,
+4,
+6,
+8
+],
+"8139abe62aed27a46e98846eafdd4bca116143b2"
+]
+],
+"masking[9][1]": [
+"ok",
+[
+"tensor",
+"torch.bool",
+[
+1,
+4,
+6,
+8
+],
+"8139abe62aed27a46e98846eafdd4bca116143b2"
+]
+],
+"masking[9][2]": [
+"ok",
+[
+"tensor",
+"torch.bool",
+[
+1,
+4,
+6,
+8
+],
+"8139abe62aed27a46e98846eafdd4bca116143b2"
+]
+],
+"mean": [
+"ok",
+[
+"tensor",
+"torch.bool",
+[
+1,
+4,
+5,
+6
+],
+"66fb59cddb87ce0a62ab97dda16e54913586414c"
+]
+],
+"ones": [
+"ok",
+[
+"tensor",
+"torch.bool",
+[
+1,
+4,
+5,
+6
+],
+"833fc42a6d58aa4a50f22c970394ef2f638965bb"
+]
+],
+"params[0][1.0][False]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"1.0"
+],
+[
+"float",
+"1.0"
+],
+[
+"float",
+"1.0"
+]
+]
+]
+],
+"params[0][1.0][True]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"0.0"
+],
+[
+"float",
+"2.0"
+],
+[
+"float",
+"0.0"
+],
+[
+"float",
+"2.0"
+],
+[
+"float",
+"0.0"
+],
+[
+"float",
+"2.0"
+]
+]
+]
+],
+"params[0][None][False]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"1.0"
+],
+[
+"float",
+"1.0"
+],
+[
+"float",
+"1.0"
+]
+]
+]
+],
+"params[0][None][True]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"0.0"
+],
+[
+"float",
+"1.0"
+],
+[
+"float",
+"0.0"
+],
+[
+"float",
+"1.0"
+],
+[
+"float",
+"0.0"
+],
+[
+"float",
+"1.0"
+]
+]
+]
+],
+"params[10][1.0][False]": [
+"ok",
+[
+"tuple",
+[]
+]
+],
+"params[10][1.0][True]": [
+"ValueError",
+"If \"p\" is a sequence, it must have length 2, 3 or 6, not 0"
+],
+"params[10][None][False]": [
+"ok",
+[
+"tuple",
+[]
+]
+],
+"params[10][None][True]": [
+"ValueError",
+"If \"p\" is a sequence, it must have length 2, 3 or 6, not 0"
+],
+"params[11][1.0][False]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"-1.0"
+],
+[
+"float",
+"-1.0"
+],
+[
+"float",
+"-1.0"
+]
+]
+]
+],
+"params[11][1.0][True]": [
+"ValueError",
+"If p is a sequence, the second value must be equal or greater than the first, but it is (2.0, 0.0)"
+],
+"params[11][None][False]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"-1.0"
+],
+[
+"float",
+"-1.0"
+],
+[
+"float",
+"-1.0"
+]
+]
+]
+],
+"params[11][None][True]": [
+"ValueError",
+"If p is a sequence, the second value must be equal or greater than the first, but it is (0.0, -1.0)"
+],
+"params[12][1.0][False]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"2.0"
+],
+[
+"float",
+"1.0"
+]
+]
+]
+],
+"params[12][1.0][True]": [
+"ValueError",
+"If p is a sequence, the second value must be equal or greater than the first, but it is (2.0, 1.0)"
+],
+"params[12][None][False]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"2.0"
+],
+[
+"float",
+"1.0"
+]
+]
+]
+],
+"params[12][None][True]": [
+"ValueError",
+"If p is a sequence, the second value must be equal or greater than the first, but it is (2.0, 1.0)"
+],
+"params[1][1.0][False]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"0.5"
+],
+[
+"float",
+"0.5"
+],
+[
+"float",
+"0.5"
+]
+]
+]
+],
+"params[1][1.0][True]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"0.5"
+],
+[
+"float",
+"1.5"
+],
+[
+"float",
+"0.5"
+],
+[
+"float",
+"1.5"
+],
+[
+"float",
+"0.5"
+],
+[
+"float",
+"1.5"
+]
+]
+]
+],
+"params[1][None][False]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"0.5"
+],
+[
+"float",
+"0.5"
+],
+[
+"float",
+"0.5"
+]
+]
+]
+],
+"params[1][None][True]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"0.0"
+],
+[
+"float",
+"0.5"
+],
+[
+"float",
+"0.0"
+],
+[
+"float",
+"0.5"
+],
+[
+"float",
+"0.0"
+],
+[
+"float",
+"0.5"
+]
+]
+]
+],
+"params[2][1.0][False]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+]
+]
+]
+],
+"params[2][1.0][True]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+],
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+],
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+]
+]
+]
+],
+"params[2][None][False]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+]
+]
+]
+],
+"params[2][None][True]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+],
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+],
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+]
+]
+]
+],
+"params[3][1.0][False]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+],
+[
+"float",
+"3.0"
+]
+]
+]
+],
+"params[3][1.0][True]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"0.0"
+],
+[
+"float",
+"2.0"
+],
+[
+"float",
+"-1.0"
+],
+[
+"float",
+"3.0"
+],
+[
+"float",
+"-2.0"
+],
+[
+"float",
+"4.0"
+]
+]
+]
+],
+"params[3][None][False]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+],
+[
+"float",
+"3.0"
+]
+]
+]
+],
+"params[3][None][True]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"0.0"
+],
+[
+"float",
+"1.0"
+],
+[
+"float",
+"0.0"
+],
+[
+"float",
+"2.0"
+],
+[
+"float",
+"0.0"
+],
+[
+"float",
+"3.0"
+]
+]
+]
+],
+"params[4][1.0][False]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+],
+[
+"float",
+"3.0"
+],
+[
+"float",
+"4.0"
+],
+[
+"float",
+"5.0"
+],
+[
+"float",
+"6.0"
+]
+]
+]
+],
+"params[4][1.0][True]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+],
+[
+"float",
+"3.0"
+],
+[
+"float",
+"4.0"
+],
+[
+"float",
+"5.0"
+],
+[
+"float",
+"6.0"
+]
+]
+]
+],
+"params[4][None][False]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+],
+[
+"float",
+"3.0"
+],
+[
+"float",
+"4.0"
+],
+[
+"float",
+"5.0"
+],
+[
+"float",
+"6.0"
+]
+]
+]
+],
+"params[4][None][True]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+],
+[
+"float",
+"3.0"
+],
+[
+"float",
+"4.0"
+],
+[
+"float",
+"5.0"
+],
+[
+"float",
+"6.0"
+]
+]
+]
+],
+"params[5][1.0][False]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+]
+]
+]
+],
+"params[5][1.0][True]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+],
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+],
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+]
+]
+]
+],
+"params[5][None][False]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+]
+]
+]
+],
+"params[5][None][True]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+],
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+],
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+]
+]
+]
+],
+"params[6][1.0][False]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"0.5"
+],
+[
+"float",
+"0.10000000149011612"
+],
+[
+"float",
+"0.20000000298023224"
+]
+]
+]
+],
+"params[6][1.0][True]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"0.5"
+],
+[
+"float",
+"1.5"
+],
+[
+"float",
+"0.8999999985098839"
+],
+[
+"float",
+"1.1000000014901161"
+],
+[
+"float",
+"0.7999999970197678"
+],
+[
+"float",
+"1.2000000029802322"
+]
+]
+]
+],
+"params[6][None][False]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"0.5"
+],
+[
+"float",
+"0.10000000149011612"
+],
+[
+"float",
+"0.20000000298023224"
+]
+]
+]
+],
+"params[6][None][True]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"0.0"
+],
+[
+"float",
+"0.5"
+],
+[
+"float",
+"0.0"
+],
+[
+"float",
+"0.10000000149011612"
+],
+[
+"float",
+"0.0"
+],
+[
+"float",
+"0.20000000298023224"
+]
+]
+]
+],
+"params[7][1.0][False]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+],
+[
+"float",
+"3.0"
+]
+]
+]
+],
+"params[7][1.0][True]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"0.0"
+],
+[
+"float",
+"2.0"
+],
+[
+"float",
+"-1.0"
+],
+[
+"float",
+"3.0"
+],
+[
+"float",
+"-2.0"
+],
+[
+"float",
+"4.0"
+]
+]
+]
+],
+"params[7][None][False]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+],
+[
+"float",
+"3.0"
+]
+]
+]
+],
+"params[7][None][True]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"0.0"
+],
+[
+"float",
+"1.0"
+],
+[
+"float",
+"0.0"
+],
+[
+"float",
+"2.0"
+],
+[
+"float",
+"0.0"
+],
+[
+"float",
+"3.0"
+]
+]
+]
+],
+"params[8][1.0][False]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"2.0"
+],
+[
+"float",
+"2.0"
+],
+[
+"float",
+"2.0"
+]
+]
+]
+],
+"params[8][1.0][True]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"-1.0"
+],
+[
+"float",
+"3.0"
+],
+[
+"float",
+"-1.0"
+],
+[
+"float",
+"3.0"
+],
+[
+"float",
+"-1.0"
+],
+[
+"float",
+"3.0"
+]
+]
+]
+],
+"params[8][None][False]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"2.0"
+],
+[
+"float",
+"2.0"
+],
+[
+"float",
+"2.0"
+]
+]
+]
+],
+"params[8][None][True]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"0.0"
+],
+[
+"float",
+"2.0"
+],
+[
+"float",
+"0.0"
+],
+[
+"float",
+"2.0"
+],
+[
+"float",
+"0.0"
+],
+[
+"float",
+"2.0"
+]
+]
+]
+],
+"params[9][1.0][False]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+],
+[
+"float",
+"3.0"
+],
+[
+"float",
+"4.0"
+]
+]
+]
+],
+"params[9][1.0][True]": [
+"ValueError",
+"If \"p\" is a sequence, it must have length 2, 3 or 6, not 4"
+],
+"params[9][None][False]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+],
+[
+"float",
+"3.0"
+],
+[
+"float",
+"4.0"
+]
+]
+]
+],
+"params[9][None][True]": [
+"ValueError",
+"If \"p\" is a sequence, it must have length 2, 3 or 6, not 4"
+],
+"params_constraint[0][0]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"0.0"
+],
+[
+"float",
+"1.0"
+],
+[
+"float",
+"0.0"
+],
+[
+"float",
+"1.0"
+],
+[
+"float",
+"0.0"
+],
+[
+"float",
+"1.0"
+]
+]
+]
+],
+"params_constraint[0][1]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"0.0"
+],
+[
+"float",
+"1.0"
+],
+[
+"float",
+"0.0"
+],
+[
+"float",
+"1.0"
+],
+[
+"float",
+"0.0"
+],
+[
+"float",
+"1.0"
+]
+]
+]
+],
+"params_constraint[0][2]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"0.0"
+],
+[
+"float",
+"1.0"
+],
+[
+"float",
+"0.0"
+],
+[
+"float",
+"1.0"
+],
+[
+"float",
+"0.0"
+],
+[
+"float",
+"1.0"
+]
+]
+]
+],
+"params_constraint[0][3]": [
+"ValueError",
+"If p is a sequence, the first value must be greater than 1, but it is 0.0"
+],
+"params_constraint[0][4]": [
+"ValueError",
+"If \"p\" is a sequence, its values must be of type \"<class 'int'>\", not \"<class 'tuple'>\""
+],
+"params_constraint[0][5]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"0.0"
+],
+[
+"float",
+"1.0"
+],
+[
+"float",
+"0.0"
+],
+[
+"float",
+"1.0"
+],
+[
+"float",
+"0.0"
+],
+[
+"float",
+"1.0"
+]
+]
+]
+],
+"params_constraint[1][0]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+],
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+],
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+]
+]
+]
+],
+"params_constraint[1][1]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+],
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+],
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+]
+]
+]
+],
+"params_constraint[1][2]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+],
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+],
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+]
+]
+]
+],
+"params_constraint[1][3]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+],
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+],
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+]
+]
+]
+],
+"params_constraint[1][4]": [
+"ValueError",
+"If \"p\" is a sequence, its values must be of type \"<class 'int'>\", not \"<class 'tuple'>\""
+],
+"params_constraint[1][5]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+],
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+],
+[
+"float",
+"1.0"
+],
+[
+"float",
+"2.0"
+]
+]
+]
+],
+"params_constraint[2][0]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"0.0"
+],
+[
+"float",
+"0.0"
+],
+[
+"float",
+"0.0"
+],
+[
+"float",
+"1.0"
+],
+[
+"float",
+"0.0"
+],
+[
+"float",
+"3.0"
+]
+]
+]
+],
+"params_constraint[2][1]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"0.0"
+],
+[
+"float",
+"0.0"
+],
+[
+"float",
+"0.0"
+],
+[
+"float",
+"1.0"
+],
+[
+"float",
+"0.0"
+],
+[
+"float",
+"3.0"
+]
+]
+]
+],
+"params_constraint[2][2]": [
+"ValueError",
+"If p is a sequence, the second value must be smaller than 2, but it is 3.0"
+],
+"params_constraint[2][3]": [
+"ValueError",
+"If p is a sequence, the first value must be greater than 1, but it is 0.0"
+],
+"params_constraint[2][4]": [
+"ValueError",
+"If \"p\" is a sequence, its values must be of type \"<class 'int'>\", not \"<class 'tuple'>\""
+],
+"params_constraint[2][5]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"0.0"
+],
+[
+"float",
+"0.0"
+],
+[
+"float",
+"0.0"
+],
+[
+"float",
+"1.0"
+],
+[
+"float",
+"0.0"
+],
+[
+"float",
+"3.0"
+]
+]
+]
+],
+"params_four_sequence": [
+"ValueError",
+"If \"scales\" is a sequence, it must have length 2, 3 or 6, not 4"
+],
+"parse_degrees[0]": [
+"ok",
+[
+"tuple",
+[
+[
+"repr",
+"int",
+"-2"
+],
+[
+"repr",
+"int",
+"2"
+]
+]
+]
+],
+"parse_degrees[1]": [
+"ok",
+[
+"tuple",
+[
+[
+"repr",
+"int",
+"1"
+],
+[
+"repr",
+"int",
+"3"
+]
+]
+]
+],
+"parse_degrees[2]": [
+"ValueError",
+"If degrees is a single number, it must be positive, not -1"
+],
+"parse_degrees[3]": [
+"ValueError",
+"If degrees is a sequence, the second value must be equal or greater than the first, but it is (3, 1)"
+],
+"parse_degrees[4]": [
+"ValueError",
+"If degrees is not a single number, it must be a sequence of len 2, not (1, 2, 3)"
+],
+"parse_translation[0]": [
+"ok",
+[
+"tuple",
+[
+[
+"repr",
+"int",
+"-2"
+],
+[
+"repr",
+"int",
+"2"
+]
+]
+]
+],
+"parse_translation[1]": [
+"ok",
+[
+"tuple",
+[
+[
+"repr",
+"int",
+"1"
+],
+[
+"repr",
+"int",
+"3"
+]
+]
+]
+],
+"parse_translation[2]": [
+"ValueError",
+"If translation is a single number, it must be positive, not -1"
+],
+"parse_translation[3]": [
+"ValueError",
+"If translation is a sequence, the second value must be equal or greater than the first, but it is (3, 1)"
+],
+"parse_translation[4]": [
+"ValueError",
+"If translation is not a single number, it must be a sequence of len 2, not (1, 2, 3)"
+],
+"range[0][0]": [
+"ok",
+[
+"tuple",
+[
+[
+"repr",
+"int",
+"-1"
+],
+[
+"repr",
+"int",
+"1"
+]
+]
+]
+],
+"range[0][1]": [
+"ok",
+[
+"tuple",
+[
+[
+"repr",
+"int",
+"0"
+],
+[
+"repr",
+"int",
+"1"
+]
+]
+]
+],
+"range[0][2]": [
+"ok",
+[
+"tuple",
+[
+[
+"repr",
+"int",
+"-1"
+],
+[
+"repr",
+"int",
+"1"
+]
+]
+]
+],
+"range[0][3]": [
+"ok",
+[
+"tuple",
+[
+[
+"repr",
+"int",
+"1"
+],
+[
+"repr",
+"int",
+"1"
+]
+]
+]
+],
+"range[0][4]": [
+"ok",
+[
+"tuple",
+[
+[
+"repr",
+"int",
+"-1"
+],
+[
+"repr",
+"int",
+"1"
+]
+]
+]
+],
+"range[0][5]": [
+"ValueError",
+"If x is a single number, it must be of type <class 'float'>, not 1"
+],
+"range[10][0]": [
+"ValueError",
+"x values must be numbers, not ab"
+],
+"range[10][1]": [
+"ValueError",
+"x values must be numbers, not ab"
+],
+"range[10][2]": [
+"ValueError",
+"x values must be numbers, not ab"
+],
+"range[10][3]": [
+"ValueError",
+"x values must be numbers, not ab"
+],
+"range[10][4]": [
+"ValueError",
+"x values must be numbers, not ab"
+],
+"range[10][5]": [
+"ValueError",
+"x values must be numbers, not ab"
+],
+"range[11][0]": [
+"ValueError",
+"If x is not a single number, it must be a sequence of len 2, not None"
+],
+"range[11][1]": [
+"ValueError",
+"If x is not a single number, it must be a sequence of len 2, not None"
+],
+"range[11][2]": [
+"ValueError",
+"If x is not a single number, it must be a sequence of len 2, not None"
+],
+"range[11][3]": [
+"ValueError",
+"If x is not a single number, it must be a sequence of len 2, not None"
+],
+"range[11][4]": [
+"ValueError",
+"If x is not a single number, it must be a sequence of len 2, not None"
+],
+"range[11][5]": [
+"ValueError",
+"If x is not a single number, it must be a sequence of len 2, not None"
+],
+"range[12][0]": [
+"ValueError",
+"x values must be numbers, not (1, 'a')"
+],
+"range[12][1]": [
+"ValueError",
+"x values must be numbers, not (1, 'a')"
+],
+"range[12][2]": [
+"ValueError",
+"x values must be numbers, not (1, 'a')"
+],
+"range[12][3]": [
+"ValueError",
+"x values must be numbers, not (1, 'a')"
+],
+"range[12][4]": [
+"ValueError",
+"x values must be numbers, not (1, 'a')"
+],
+"range[12][5]": [
+"ValueError",
+"x values must be numbers, not (1, 'a')"
+],
+"range[1][0]": [
+"ok",
+[
+"tuple",
+[
+[
+"repr",
+"int",
+"0"
+],
+[
+"repr",
+"int",
+"0"
+]
+]
+]
+],
+"range[1][1]": [
+"ok",
+[
+"tuple",
+[
+[
+"repr",
+"int",
+"0"
+],
+[
+"repr",
+"int",
+"0"
+]
+]
+]
+],
+"range[1][2]": [
+"ok",
+[
+"tuple",
+[
+[
+"repr",
+"int",
+"0"
+],
+[
+"repr",
+"int",
+"0"
+]
+]
+]
+],
+"range[1][3]": [
+"ValueError",
+"If x is a single number, it must be greater than 1, not 0"
+],
+"range[1][4]": [
+"ok",
+[
+"tuple",
+[
+[
+"repr",
+"int",
+"0"
+],
+[
+"repr",
+"int",
+"0"
+]
+]
+]
+],
+"range[1][5]": [
+"ValueError",
+"If x is a single number, it must be of type <class 'float'>, not 0"
+],
+"range[2][0]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"-2.5"
+],
+[
+"float",
+"2.5"
+]
+]
+]
+],
+"range[2][1]": [
+"ok",
+[
+"tuple",
+[
+[
+"repr",
+"int",
+"0"
+],
+[
+"float",
+"2.5"
+]
+]
+]
+],
+"range[2][2]": [
+"ValueError",
+"If x is a single number, it must be smaller than 2, not 2.5"
+],
+"range[2][3]": [
+"ok",
+[
+"tuple",
+[
+[
+"repr",
+"int",
+"1"
+],
+[
+"float",
+"2.5"
+]
+]
+]
+],
+"range[2][4]": [
+"ValueError",
+"If x is a single number, it must be of type <class 'int'>, not 2.5"
+],
+"range[2][5]": [
+"ok",
+[
+"tuple",
+[
+[
+"float",
+"-2.5"
+],
+[
+"float",
+"2.5"
+]
+]
+]
+],
+"range[3][0]": [
+"ValueError",
+"If x is a single number, it must be positive, not -1"
+],
+"range[3][1]": [
+"ValueError",
+"If x is a single number, it must be positive, not -1"
+],
+"range[3][2]": [
+"ValueError",
+"If x is a single number, it must be positive, not -1"
+],
+"range[3][3]": [
+"ValueError",
+"If x is a single number, it must be positive, not -1"
+],
+"range[3][4]": [
+"ValueError",
+"If x is a single number, it must be positive, not -1"
+],
+"range[3][5]": [
+"ValueError",
+"If x is a single number, it must be positive, not -1"
+],
+"range[4][0]": [
+"ok",
+[
+"tuple",
+[
+[
+"repr",
+"int",
+"1"
+],
+[
+"repr",
+"int",
+"2"
+]
+]
+]
+],
+"range[4][1]": [
+"ok",
+[
+"tuple",
+[
+[
+"repr",
+"int",
+"1"
+],
+[
+"repr",
+"int",
+"2"
+]
+]
+]
+],
+"range[4][2]": [
+"ok",
+[
+"tuple",
+[
+[
+"repr",
+"int",
+"1"
+],
+[
+"repr",
+"int",
+"2"
+]
+]
+]
+],
+"range[4][3]": [
+"ok",
+[
+"tuple",
+[
+[
+"repr",
+"int",
+"1"
+],
+[
+"repr",
+"int",
+"2"
+]
+]
+]
+],
+"range[4][4]": [
+"ok",
+[
+"tuple",
+[
+[
+"repr",
+"int",
+"1"
+],
+[
+"repr",
+"int",
+"2"
+]
+]
+]
+],
+"range[4][5]": [
+"ValueError",
+"If \"x\" is a sequence, its values must be of type \"<class 'float'>\", not \"<class 'tuple'>\""
+],
+"range[5][0]": [
+"ValueError",
+"If x is a sequence, the second value must be equal or greater than the first, but it is (2, 1)"
+],
+"range[5][1]": [
+"ValueError",
+"If x is a sequence, the second value must be equal or greater than the first, but it is (2, 1)"
+],
+"range[5][2]": [
+"ValueError",
+"If x is a sequence, the second value must be equal or greater than the first, but it is (2, 1)"
+],
+"range[5][3]": [
+"ValueError",
+"If x is a sequence, the second value must be equal or greater than the first, but it is (2, 1)"
+],
+"range[5][4]": [
+"ValueError",
+"If x is a sequence, the second value must be equal or greater than the first, but it is (2, 1)"
+],
+"range[5][5]": [
+"ValueError",
+"If x is a sequence, the second value must be equal or greater than the first, but it is (2, 1)"
+],
+"range[6][0]": [
+"ok",
+[
+"tuple",
+[
+[
+"repr",
+"int",
+"-3"
+],
+[
+"repr",
+"int",
+"3"
+]
+]
+]
+],
+"range[6][1]": [
+"ValueError",
+"If x is a sequence, the first value must be greater than 0, but it is -3"
+],
+"range[6][2]": [
+"ValueError",
+"If x is a sequence, the second value must be smaller than 2, but it is 3"
+],
+"range[6][3]": [
+"ValueError",
+"If x is a sequence, the first value must be greater than 1, but it is -3"
+],
+"range[6][4]": [
+"ok",
+[
+"tuple",
+[
+[
+"repr",
+"int",
+"-3"
+],
+[
+"repr",
+"int",
+"3"
+]
+]
+]
+],
+"range[6][5]": [
+"ValueError",
+"If \"x\" is a sequence, its values must be of type \"<class 'float'>\", not \"<class 'tuple'>\""
+],
+"range[7][0]": [
+"ok",
+[
+"tuple",
+[
+[
+"repr",
+"int",
+"0"
+],
+[
+"repr",
+"int",
+"1"
+]
+]
+]
+],
+"range[7][1]": [
+"ok",
+[
+"tuple",
+[
+[
+"repr",
+"int",
+"0"
+],
+[
+"repr",
+"int",
+"1"
+]
+]
+]
+],
+"range[7][2]": [
+"ok",
+[
+"tuple",
+[
+[
+"repr",
+"int",
+"0"
+],
+[
+"repr",
+"int",
+"1"
+]
+]
+]
+],
+"range[7][3]": [
+"ValueError",
+"If x is a sequence, the first value must be greater than 1, but it is 0"
+],
+"range[7][4]": [
+"ok",
+[
+"tuple",
+[
+[
+"repr",
+"int",
+"0"
+],
+[
+"repr",
+"int",
+"1"
+]
+]
+]
+],
+"range[7][5]": [
+"ValueError",
+"If \"x\" is a sequence, its values must be of type \"<class 'float'>\", not \"<class 'list'>\""
+],
+"range[8][0]": [
+"ValueError",
+"If x is not a single number, it must be a sequence of len 2, not (1,)"
+],
+"range[8][1]": [
+"ValueError",
+"If x is not a single number, it must be a sequence of len 2, not (1,)"
+],
+"range[8][2]": [
+"ValueError",
+"If x is not a single number, it must be a sequence of len 2, not (1,)"
+],
+"range[8][3]": [
+"ValueError",
+"If x is not a single number, it must be a sequence of len 2, not (1,)"
+],
+"range[8][4]": [
+"ValueError",
+"If x is not a single number, it must be a sequence of len 2, not (1,)"
+],
+"range[8][5]": [
+"ValueError",
+"If x is not a single number, it must be a sequence of len 2, not (1,)"
+],
+"range[9][0]": [
+"ValueError",
+"If x is not a single number, it must be a sequence of len 2, not (1, 2, 3)"
+],
+"range[9][1]": [
+"ValueError",
+"If x is not a single number, it must be a sequence of len 2, not (1, 2, 3)"
+],
+"range[9][2]": [
+"ValueError",
+"If x is not a single number, it must be a sequence of len 2, not (1, 2, 3)"
+],
+"range[9][3]": [
+"ValueError",
+"If x is not a single number, it must be a sequence of len 2, not (1, 2, 3)"
+],
+"range[9][4]": [
+"ValueError",
+"If x is not a single number, it must be a sequence of len 2, not (1, 2, 3)"
+],
+"range[9][5]": [
+"ValueError",
+"If x is not a single number, it must be a sequence of len 2, not (1, 2, 3)"
+],
+"range_negative_single": [
+"ValueError",
+"If scales is a single number, it must be positive, not -1"
+],
+"validation[0]": [
+"ValueError",
+"Center argument must be \"image\" or \"origin\", not \"x\""
+],
+"validation[10]": [
+"ValueError",
+"locked_borders must be 0, 1, or 2"
+],
+"validation[11]": [
+"ValueError",
+"Interpolation \"foo\" of type <class 'str'> must be a string among the supported values: ['nearest', 'linear', 'bspline', 'gaussian', 'label_gaussian', 'hamming', 'cosine', 'welch', 'lanczos', 'blackman']"
+],
+"validation[12]": [
+"ValueError",
+"All axes must be 0, 1 or 2, but found \"3\" with type <class 'int'>"
+],
+"validation[13]": [
+"ValueError",
+"All axes must be 0, 1 or 2, but found \"5\" with type <class 'int'>"
+],
+"validation[14]": [
+"ValueError",
+"All axes must be 0, 1 or 2, but found \"1.5\" with type <class 'float'>"
+],
+"validation[15]": [
+"ValueError",
+"Probability must be a number in [0, 1], not 2"
+],
+"validation[16]": [
+"ValueError",
+"Axes cannot be None"
+],
+"validation[17]": [
+"ValueError",
+"Axes must be in (0, 1, 2), not \"(3,)\""
+],
+"validation[18]": [
+"ValueError",
+"If restore is a single number, it must be smaller than 1, not 2"
+],
+"validation[19]": [
+"ValueError",
+"If num_spikes is a single number, it must be positive, not -1"
+],
+"validation[1]": [
+"ValueError",
+"Value for default_pad_value must be \"minimum\", \"otsu\", \"mean\" or a number"
+],
+"validation[20]": [
+"ValueError",
+"If num_spikes is a single number, it must be of type <class 'int'>, not 1.5"
+],
+"validation[21]": [
+"ValueError",
+"If intensity_range is a sequence, the second value must be equal or greater than the first, but it is (3, 1)"
+],
+"validation[22]": [
+"ValueError",
+"If std is a single number, it must be positive, not -1"
+],
+"validation[23]": [
+"ValueError",
+"If std is a sequence, the second value must be equal or greater than the first, but it is (0.5, 0.1)"
+],
+"validation[24]": [
+"ValueError",
+"If std is a sequence, the second value must be equal or greater than the first, but it is (0.0, -1.0)"
+],
+"validation[25]": [
+"ValueError",
+"If \"std\" is a sequence, it must have length 2, 3 or 6, not 4"
+],
+"validation[26]": [
+"TypeError",
+"Order must be an int, not <class 'float'>"
+],
+"validation[27]": [
+"ValueError",
+"Order must be a positive int, not -1"
+],
+"validation[28]": [
+"ValueError",
+"If log_gamma is a sequence, the second value must be equal or greater than the first, but it is (1, 0)"
+],
+"validation[29]": [
+"ValueError",
+"If log_gamma is not a single number, it must be a sequence of len 2, not a"
+],
+"validation[2]": [
+"ValueError",
+"default_pad_label must be a number, but it is \"a\""
+],
+"validation[3]": [
+"ValueError",
+"Interpolation \"foo\" of type <class 'str'> must be a string among the supported values: ['nearest', 'linear', 'bspline', 'gaussian', 'label_gaussian', 'hamming', 'cosine', 'welch', 'lanczos', 'blackman']"
+],
+"validation[4]": [
+"ValueError",
+"If \"isotropic\" is True, the value for \"scales\" must have length 1 or 2, but \"(1, 2, 3)\" was passed. If you want to set isotropic scaling, use a single value or two values as a range for the scaling factor. Refer to the documentation for more information."
+],
+"validation[5]": [
+"ValueError",
+"If scales is a sequence, the second value must be equal or greater than the first, but it is (2.0, 0.0)"
+],
+"validation[6]": [
+"ValueError",
+"If \"degrees\" is a sequence, it must have length 2, 3 or 6, not 4"
+],
+"validation[7]": [
+"ValueError",
+"The number of control points for axis 0 must be an integer greater than 3, not 3"
+],
+"validation[8]": [
+"ValueError",
+"Setting locked_borders to 2 and using less than 5 controlpoints results in an identity transform. Lock fewer borders or use more control points."
+],
+"validation[9]": [
+"ValueError",
+"The maximum displacement at each control point for axis 0 must be a number greater or equal to 0, not -1"
+]
+}

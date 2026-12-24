@@ -81,9 +81,9 @@ class TestReconstructionLossExecution:
         ("hfen", {"enable_hfen": True, "lambda_hfen": 1.0}),
         ("ffl", {"enable_ffl": True, "lambda_ffl": 1.0}),
         (
-            "kspace",
-            {"enable_kspace": True, "lambda_kspace": 1.0},
-        ),  # registry: 'spectral_kspace' or 'kspace_consistency'
+            "spectral_kspace",
+            {"enable_spectral_kspace": True, "lambda_spectral_kspace": 1.0},
+        ),
         ("frequency", {"enable_frequency": True, "lambda_frequency": 1.0}),
         ("log_spectral", {"enable_log_spectral": True, "lambda_log_spectral": 1.0}),
         ("tv", {"enable_tv": True, "lambda_tv": 1.0}),
@@ -152,8 +152,6 @@ class TestReconstructionLossExecution:
         # These keys have a mismatch between the schema enable flag name and the
         # LossBuilder registry_map — the loss is silently not created even when enabled.
         KNOWN_REGISTRY_MAPPING_GAPS = {
-            "kspace",  # enable_kspace=True emits 'kspace' but no registry entry for it
-            # (closest: 'spectral_kspace'). Fix: add registry_map["kspace"] = "spectral_kspace"
         }
 
         settings = _make_minimal_settings(

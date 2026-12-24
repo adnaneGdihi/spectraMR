@@ -31,15 +31,14 @@ def _critic(**kw):
     defaults = {
         "in_channels": 1,
         "image_repr": "magnitude",
-        "inner_critic": "patch_gan",
-        "critic_kwargs": {"ndf": 8, "n_layers": 2},
+        "critic": {"type": "patch_gan", "params": {"ndf": 8, "num_layers": 2}},
         "num_contrasts": 3,
     }
     defaults.update(kw)
     populate_model_registry()
     d = ContrastConditionedSenseBridgeDiscriminator(**defaults)
     smaps = torch.randn(4, _COILS, _SIZE, _SIZE, dtype=torch.complex64)
-    d.set_smaps_provider(lambda b: smaps[:b])
+    d.set_smaps_provider(lambda b: smaps[:b], kspace_log_scaled=False)
     return d
 
 
@@ -143,14 +142,14 @@ class TestItRaisesRatherThanScoringUnconditioned:
         [
             ({"image_repr": "phase"}, "not a known representation"),
             ({"in_channels": 2}, "contradicts image_repr"),
-            ({"inner_critic": "not_registered_anywhere"}, "not registered"),
-            ({"time_embed_dim": 1}, "time_embed_dim"),
+            ({"critic": {"type": "not_registered_anywhere"}}, "is not a registered"),
+            ({"time_embedding_dim": 1}, "time_embedding_dim"),
             ({"cond_channels": 0}, "cond_channels"),
         ],
     )
     def test_construction_refuses_a_contradictory_config(self, kwargs, match) -> None:
         populate_model_registry()
-        args = {"inner_critic": "patch_gan", "critic_kwargs": {"ndf": 8, "n_layers": 2}}
+        args = {"critic": {"type": "patch_gan", "params": {"ndf": 8, "num_layers": 2}}}
         args.update(kwargs)
         with pytest.raises(ValueError, match=match):
             ContrastConditionedSenseBridgeDiscriminator(**args)
@@ -163,7 +162,7 @@ class TestItRaisesRatherThanScoringUnconditioned:
         """
         populate_model_registry()
         d = ContrastConditionedSenseBridgeDiscriminator(
-            inner_critic="patch_gan", critic_kwargs={"ndf": 8, "n_layers": 2}
+            critic={"type": "patch_gan", "params": {"ndf": 8, "num_layers": 2}}
         )
         with pytest.raises(RuntimeError, match="smaps provider"):
             d(
@@ -200,7 +199,7 @@ class TestRegistration:
 
     def test_the_census_is_no_longer_zero(self) -> None:
         """Half 1 asserted 0 aware critics; half 2's whole point is to move it."""
-        from spectramr.infrastructure.validation.config_health_checker import (
+        from spectramr.infrastructure.validation.config_health.multi_contrast import (
             _contrast_aware_critics,
         )
 

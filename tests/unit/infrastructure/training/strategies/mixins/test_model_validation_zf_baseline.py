@@ -83,16 +83,23 @@ def test_missing_input_or_target_yields_nothing() -> None:
     )
 
 
-def test_cuda_oom_is_never_swallowed() -> None:
+def test_an_accelerator_oom_is_never_swallowed() -> None:
+    """Driven by the fake backend, so it holds on a CPU-only node too."""
+    from tests.utils.fake_cuda_backend import FakeCudaBackend, FakeOutOfMemoryError, replace_backend
+
     class _Boom(_Computer):
         def compute(self, *a, **k):
-            raise torch.cuda.OutOfMemoryError("boom")
+            raise FakeOutOfMemoryError("boom")
 
-    host = _Host()
-    with pytest.raises(torch.cuda.OutOfMemoryError):
-        host._zero_filled_baseline_metrics(
-            torch.rand(1, 1, 2, 2), torch.rand(1, 1, 2, 2), _Boom(), None, None
-        )
+    previous = replace_backend(FakeCudaBackend())
+    try:
+        host = _Host()
+        with pytest.raises(FakeOutOfMemoryError):
+            host._zero_filled_baseline_metrics(
+                torch.rand(1, 1, 2, 2), torch.rand(1, 1, 2, 2), _Boom(), None, None
+            )
+    finally:
+        replace_backend(previous)
 
 
 def test_the_diffusion_strategy_owns_its_own_baseline() -> None:

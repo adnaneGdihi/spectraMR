@@ -292,10 +292,8 @@ class TALL(nn.Module):
             n_cells = x_pooled.shape[-3] * x_pooled.shape[-2] * x_pooled.shape[-1]
             feat = x_pooled.permute(0, 2, 3, 4, 1).reshape(B, n_cells, C)
         feature_dim = self.policy[0].in_features
-        if feature_dim > C:
-            feat = F.pad(feat, (0, feature_dim - C))
-        elif feature_dim < C:
-            feat = feat[..., :feature_dim]
+        if feature_dim != C:
+            raise ValueError(f"TALL built with feature_dim={feature_dim} got {C} input channels")
         return feat
 
     # ──────────────────────────────────────────────────────────────────

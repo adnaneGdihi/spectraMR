@@ -222,7 +222,7 @@ def _interleave(z: torch.Tensor) -> torch.Tensor:
 
 class TestKspaceToImageDecompresses:
     def test_log_scaled_returns_the_image_of_the_uncompressed_plane(self):
-        from spectramr.data.transforms.normalization import compress_kspace_log
+        from spectramr.data.normalization.kspace_log import compress_kspace_log
         from spectramr.infrastructure.physics.fft_ops import ifft2c
         from spectramr.models.losses.physics_losses import kspace_to_image
 
@@ -233,7 +233,7 @@ class TestKspaceToImageDecompresses:
 
     def test_without_the_flag_the_compressed_plane_is_not_the_image(self):
         """The defect the flag closes: iFFT of compressed k-space is another object."""
-        from spectramr.data.transforms.normalization import compress_kspace_log
+        from spectramr.data.normalization.kspace_log import compress_kspace_log
         from spectramr.infrastructure.physics.fft_ops import ifft2c
         from spectramr.models.losses.physics_losses import kspace_to_image
 
@@ -252,7 +252,7 @@ class TestKspaceToImageDecompresses:
         assert torch.equal(bridge._kspace_to_image(_interleave(k)), torch.abs(ifft2c(k)))
 
     def test_the_bridge_forwards_its_flag(self):
-        from spectramr.data.transforms.normalization import compress_kspace_log
+        from spectramr.data.normalization.kspace_log import compress_kspace_log
         from spectramr.infrastructure.physics.fft_ops import ifft2c
 
         k = _coil_kspace()
@@ -261,7 +261,7 @@ class TestKspaceToImageDecompresses:
         torch.testing.assert_close(got, torch.abs(ifft2c(k)), rtol=1e-4, atol=1e-5)
 
     def test_complex_spatial_gradient_scores_zero_on_the_target_either_way_and_images_when_flagged(self):
-        from spectramr.data.transforms.normalization import compress_kspace_log
+        from spectramr.data.normalization.kspace_log import compress_kspace_log
 
         loss = ComplexGradientLoss()
         k = _coil_kspace()
@@ -272,7 +272,7 @@ class TestKspaceToImageDecompresses:
         assert float(loss(target, target)) == pytest.approx(0.0, abs=1e-7)
 
     def test_sense_adjoint_phase_declares_its_bridge_and_decompresses(self):
-        from spectramr.data.transforms.normalization import compress_kspace_log
+        from spectramr.data.normalization.kspace_log import compress_kspace_log
         from spectramr.models.losses.physics_losses import SENSEAdjointPhaseLoss
 
         loss = SENSEAdjointPhaseLoss()
@@ -284,3 +284,161 @@ class TestKspaceToImageDecompresses:
         loss.log_scaled = False
         unflagged = loss(k, k * 0, maps)
         torch.testing.assert_close(flagged, unflagged, rtol=1e-4, atol=1e-5)
+
+
+def test_fourier_bridge_transforms_the_target_only_when_it_owns_it() -> None:
+    from spectramr.models.losses.physics_losses import DifferentiableFourierBridge
+
+    seen: dict[str, torch.Tensor] = {}
+
+    def recorder(pred: torch.Tensor, target: torch.Tensor, **_: object) -> torch.Tensor:
+        seen["target"] = target
+        return (pred - target).abs().mean()
+
+    k_pred = torch.randn(1, 1, 8, 8, dtype=torch.complex64)
+    k_target = torch.randn(1, 1, 8, 8, dtype=torch.complex64)
+
+    owned = DifferentiableFourierBridge(spatial_loss_fn=recorder, bridge_target=True)
+    owned(k_pred, k_target)
+    assert not torch.equal(seen["target"], k_target)  # converted once, by the bridge
+
+    adapter_owned = DifferentiableFourierBridge(spatial_loss_fn=recorder, bridge_target=False)
+    adapter_owned(k_pred, k_target)
+    assert seen["target"] is k_target  # pre_loss_target already delivered it; no second FFT
+
+
+# --- leaf-loss defects (2026-11-14) ---------------------------------------------------------
+
+
+def test_graph_consistency_refuses_density_weighting_without_dcf() -> None:
+    """It used to return the unweighted mean, silently dropping the density compensation."""
+    from spectramr.models.losses.physics_losses import GraphConsistencyLoss
+
+    pred, target = torch.rand(2, 2, 8, 8), torch.rand(2, 2, 8, 8)
+    with pytest.raises(ValueError, match="dcf"):
+        GraphConsistencyLoss(density_weighting=True)(pred, target)
+    assert torch.isfinite(GraphConsistencyLoss(density_weighting=False)(pred, target))
+
+
+def test_physics_constraint_forward_makes_no_host_sync(monkeypatch) -> None:
+    from spectramr.models.losses.physics_losses import PhysicsConstraintLoss
+
+    loss_fn = PhysicsConstraintLoss(smoothness_weight=0.1, energy_weight=0.1, kspace_weight=0.1)
+    pred = torch.rand(2, 1, 8, 8, requires_grad=True)
+    target, kspace = torch.rand(2, 1, 8, 8), torch.rand(2, 1, 8, 8)
+    expected, _ = loss_fn(pred, target, kspace_target=kspace)
+
+    def _no_item(self):
+        raise AssertionError(".item() called in forward")
+
+    monkeypatch.setattr(torch.Tensor, "item", _no_item)
+    total, metrics = loss_fn(pred, target, kspace_target=kspace)
+    monkeypatch.undo()
+    torch.testing.assert_close(total, expected, rtol=0, atol=0)
+    assert set(metrics) == {
+        "loss/physics_smoothness", "loss/physics_energy", "loss/physics_kspace"
+    }
+    assert all(isinstance(v, torch.Tensor) and not v.requires_grad for v in metrics.values())
+
+
+@pytest.mark.parametrize("n", [10, 11, 1024, 1025, 101 * 37])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_row_quantile_is_bit_identical_to_torch_quantile(n: int, dtype: torch.dtype) -> None:
+    from spectramr.models.losses.physics_losses import _row_quantile
+
+    gen = torch.Generator().manual_seed(n)
+    x = torch.rand(3, n, generator=gen, dtype=dtype) * 5
+    for flat in (x, (x * 4).round()):  # the rounded copy carries ties
+        torch.testing.assert_close(
+            _row_quantile(flat, 0.1), torch.quantile(flat, 0.1, dim=1, keepdim=True), rtol=0, atol=0
+        )
+
+
+def test_focal_frequency_rejects_an_unknown_kwarg() -> None:
+    """It took **kwargs and never read them, so a misspelled YAML key was dropped."""
+    with pytest.raises(TypeError, match="not_a_knob"):
+        LossRegistry.get_loss_class("focal_frequency")(not_a_knob=3.0)
+
+
+def test_kspace_to_image_names_an_odd_channel_count() -> None:
+    """A 1-channel real tensor failed deep in a reshape with "shape '[2, 0, 2, ...]' is invalid"."""
+    from spectramr.models.losses.physics_losses import kspace_to_image
+
+    with pytest.raises(ValueError, match="interleave real/imag"):
+        kspace_to_image(torch.rand(2, 1, 8, 8))
+    assert kspace_to_image(torch.rand(2, 2, 8, 8)).shape == (2, 1, 8, 8)
+
+
+class TestSharedKspaceImages:
+    """Inside ``shared_kspace_images`` each operand is inverse-transformed once."""
+
+    def test_same_operand_shares_one_image_and_matches_the_unshared_value(self) -> None:
+        from spectramr.models.losses.physics_losses import kspace_to_image, shared_kspace_images
+
+        k = torch.randn(2, 6, 8, 8, dtype=torch.double)
+        want = kspace_to_image(k, return_complex=True)
+        with shared_kspace_images():
+            a = kspace_to_image(k, return_complex=True)
+            b = kspace_to_image(k, return_complex=True)
+            mag = kspace_to_image(k)
+            other = kspace_to_image(k, return_complex=True, log_scaled=True)
+        assert a is b
+        assert other is not a
+        torch.testing.assert_close(a, want, rtol=0, atol=0)
+        torch.testing.assert_close(mag, want.abs(), rtol=0, atol=0)
+        assert kspace_to_image(k, return_complex=True) is not a  # no sharing outside the scope
+
+    def test_in_place_changes_miss_the_cache(self) -> None:
+        from spectramr.models.losses.physics_losses import kspace_to_image, shared_kspace_images
+
+        k = torch.randn(1, 2, 4, 4, dtype=torch.double)
+        with shared_kspace_images():
+            first = kspace_to_image(k, return_complex=True)
+            k.mul_(2.0)
+            after_operand = kspace_to_image(k, return_complex=True)
+            after_operand.mul_(3.0)
+            after_image = kspace_to_image(k, return_complex=True)
+        assert after_operand is not first
+        assert after_image is not after_operand
+        torch.testing.assert_close(after_image, 2.0 * first, rtol=0, atol=1e-12)
+
+    def test_gradients_through_the_shared_image_equal_separate_bridges(self) -> None:
+        from spectramr.models.losses.physics_losses import kspace_to_image, shared_kspace_images
+
+        k = torch.randn(1, 4, 6, 6, dtype=torch.double, requires_grad=True)
+
+        def loss() -> torch.Tensor:
+            return kspace_to_image(k).square().sum() + kspace_to_image(k, return_complex=True).real.sum()
+
+        (want,) = torch.autograd.grad(loss(), k)
+        with shared_kspace_images():
+            (got,) = torch.autograd.grad(loss(), k)
+        torch.testing.assert_close(got, want, rtol=0, atol=1e-12)
+
+
+def test_a_no_grad_image_is_never_handed_to_a_grad_consumer() -> None:
+    from spectramr.models.losses.physics_losses import kspace_to_image, shared_kspace_images
+
+    k = torch.randn(1, 2, 4, 4, requires_grad=True)
+    with shared_kspace_images():
+        with torch.no_grad():
+            kspace_to_image(k, return_complex=True)
+        assert kspace_to_image(k, return_complex=True).requires_grad
+
+
+def test_a_target_image_is_shared_between_no_grad_and_grad_consumers() -> None:
+    from spectramr.models.losses.physics_losses import kspace_to_image, shared_kspace_images
+
+    target = torch.randn(1, 2, 4, 4)
+    with shared_kspace_images():
+        with torch.no_grad():
+            first = kspace_to_image(target, return_complex=True)
+        assert kspace_to_image(target, return_complex=True) is first
+
+
+def test_inference_mode_inside_the_scope_does_not_cache() -> None:
+    from spectramr.models.losses.physics_losses import kspace_to_image, shared_kspace_images
+
+    k = torch.randn(1, 2, 4, 4)
+    with shared_kspace_images(), torch.inference_mode():
+        assert kspace_to_image(k, return_complex=True) is not kspace_to_image(k, return_complex=True)

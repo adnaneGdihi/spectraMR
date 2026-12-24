@@ -63,15 +63,14 @@ class IsotonicConstrainedGenerator(IGenerator, nn.Module):
         self,
         in_channels: int = 2,
         out_channels: int = 2,
-        **kwargs: Any,
+        feature_dim: int = 64,
+        num_layers: int = 8,
+        num_constraints: int = 4,
     ) -> None:
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
 
-        feature_dim: int = kwargs.get("feature_dim", 64)
-        num_layers: int = kwargs.get("num_layers", 8)
-        num_constraints: int = kwargs.get("num_constraints", 4)
 
         # GroupNorm and SiLU are gone: mean subtraction and SiLU's dip both break
         # monotonicity (#2404). LeakyReLU is strictly increasing.
@@ -92,18 +91,6 @@ class IsotonicConstrainedGenerator(IGenerator, nn.Module):
         return "isotonic_constrained"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for IsotonicConstrainedGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.out_conv(self.backbone(self.intro(x)))
 
     def generate(self, z: torch.Tensor, **kwargs: Any) -> torch.Tensor:

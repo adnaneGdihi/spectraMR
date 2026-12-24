@@ -19,6 +19,8 @@ import matplotlib
 import numpy as np
 import torch
 
+from tests.utils.repo_scripts import importorskip
+
 matplotlib.use("Agg")
 
 REPO = Path(__file__).resolve().parents[2]
@@ -44,6 +46,15 @@ class _Spec:
 
 
 def test_sim2rank_figure_entry_points_restore_rcparams(tmp_path, monkeypatch):
+    # None of these ship in the public export.
+    importorskip("scripts.sim2rank.degradation_snapshots")
+    importorskip("scripts.sim2rank.per_axis_figures")
+    importorskip("scripts.sim2rank.run_all_generations")
+    importorskip("scripts.sim2rank.run_meta_eval_all_datasets")
+    importorskip("scripts.sim2rank.sim2rank_diagnostics")
+    importorskip("scripts.sim2rank.simulator_calibration")
+    importorskip("scripts.sim2rank.figures")
+    importorskip("scripts.sim2rank.visualization")
     import scripts.sim2rank.degradation_snapshots as ds
     import scripts.sim2rank.per_axis_figures as pa
     import scripts.sim2rank.run_all_generations as rag

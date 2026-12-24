@@ -21,6 +21,7 @@ from spectramr.infrastructure.physics.subpixel_registration import (
     estimate_subpixel_shifts,
     fourier_shift,
 )
+from tests.unit.infrastructure.physics._sio_spy import spy_ops
 
 
 def _smooth_image(b: int = 2, h: int = 64, w: int = 64, seed: int = 0) -> torch.Tensor:
@@ -324,3 +325,49 @@ def test_centred_transforms_are_public_and_round_trip() -> None:
     f = centred_freqs(8, torch.device("cpu"), torch.float32)
     assert float(f[4]) == pytest.approx(0.0)  # DC sits at n // 2
     assert float(f[0]) == pytest.approx(-0.5)
+
+
+def _torch_route(x: torch.Tensor, shifts: torch.Tensor) -> torch.Tensor:
+    """``fourier_shift`` on its differentiable torch body: a grad-requiring shift tensor selects it."""
+    return fourier_shift(x, torch.zeros_like(shifts, requires_grad=True) + shifts).detach()
+
+
+class TestFourierShiftRouting:
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.complex64])
+    def test_native_op_fires_and_matches_the_torch_body(self, monkeypatch, dtype) -> None:
+        seen = spy_ops(monkeypatch)
+        x = _smooth_image(2, 32, 30).expand(2, 3, 32, 30).to(dtype)
+        d = (torch.rand(2, 3, 2, generator=torch.Generator().manual_seed(1)) - 0.5) * 6
+        got = fourier_shift(x, d)
+        assert seen == [("transform:fourier_shift", "cpu")]
+        ref = _torch_route(x, d)
+        assert got.dtype == ref.dtype
+        assert (got - ref).abs().max() <= 5e-7 * ref.abs().max()
+
+    def test_host_rows_equal_the_tensor(self, monkeypatch) -> None:
+        x = _smooth_image(2, 16, 16).expand(2, 3, 16, 16)
+        d = torch.rand(2, 3, 2, generator=torch.Generator().manual_seed(2)) * 4 - 2
+        assert torch.equal(fourier_shift(x, d.tolist()), fourier_shift(x, d))
+
+    def test_planted_sign_flip_and_axis_swap_are_caught(self) -> None:
+        x = _smooth_image(1, 32, 32).expand(1, 1, 32, 32)
+        d = torch.tensor([[[2.5, -1.25]]])
+        got = fourier_shift(x, d)
+        for planted in (_torch_route(x, -d), _torch_route(x, d.flip(-1))):
+            assert (got - planted).abs().max() > 1e-2 * x.abs().max()
+
+    def test_a_tensor_that_requires_grad_runs_the_torch_body(self, monkeypatch) -> None:
+        seen = spy_ops(monkeypatch)
+        x = _smooth_image(1, 16, 16).expand(1, 1, 16, 16).clone().requires_grad_()
+        out = fourier_shift(x, torch.zeros(1, 1, 2))
+        out.sum().backward()
+        assert seen == [] and x.grad is not None
+
+    def test_three_dimensional_input_runs_the_torch_body(self, monkeypatch) -> None:
+        seen = spy_ops(monkeypatch)
+        out = fourier_shift(torch.rand(1, 1, 4, 4, 4), torch.zeros(1, 1, 3))
+        assert seen == [] and out.shape == (1, 1, 4, 4, 4)
+
+    def test_a_held_precision_raises_naming_the_op(self) -> None:
+        with pytest.raises(TypeError, match="fourier_shift computes in float32 or float64"):
+            fourier_shift(torch.rand(1, 1, 8, 8).half(), torch.zeros(1, 1, 2))

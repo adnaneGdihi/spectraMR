@@ -26,7 +26,8 @@ Two clauses, because the first has a blind spot the second covers:
 
 Scope is values under ``experiments/``. ``logging.identity.experiment`` is
 excluded, and the reason is stronger than "it is a label rather than a
-location": NOTHING under ``src/`` reads it. Its only two mentions are a
+location": only a log label under ``src/`` reads it (``simulator_builder.py`` hands it to the digital
+twin as a warn-once key). Its other two mentions are a
 ``renames.py`` row and an entry in ``paired_arms_diff_paths.DEFAULT_DIFF_PATHS``
 -- the allow-list of paths two paired arms may legitimately DIFFER on. Seven
 names are in fact shared by fourteen arms, three of them a control arm carrying

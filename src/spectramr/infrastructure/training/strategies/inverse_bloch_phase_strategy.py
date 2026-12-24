@@ -9,7 +9,7 @@ Tikhonov smoothness prior on a ``phase_residual`` map: once the slowly-varying
 background phase is removed, the residual should be spatially smooth.
 
 The ``phase_residual`` key is produced by
-:class:`~spectramr.data.transforms.phase_residual.PhaseResidualTransform`
+:class:`~spectramr.data.plane.project.phase_residual.PhaseResidualTransform`
 (background-removed measured phase) — add it to the arm's transform pipeline.
 When the key is absent the smoothness term is simply not added.
 
@@ -28,9 +28,12 @@ multi-parameter heads + Kendall weighting "for free".
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from typing import Any
 
 import torch
+
+from spectramr.data.batch_types import read_batch_field
 
 from .multi_param_mapping_strategy import OneShotMultiParameterStrategy
 
@@ -46,6 +49,10 @@ class InverseBlochPhaseStrategy(OneShotMultiParameterStrategy):
     inherited multi-parameter heads. See the module docstring for why the true
     inverse-Bloch residual is unimplemented (roadmap).
     """
+
+    capabilities = replace(
+        OneShotMultiParameterStrategy.capabilities, paradigm="inverse_bloch_phase", workflows=None
+    )
 
     # Phase-residual smoothness weight; overridable via the typed
     # training.inverse_bloch_phase block (previously a hardcoded 0.01).
@@ -82,7 +89,8 @@ class InverseBlochPhaseStrategy(OneShotMultiParameterStrategy):
             input_batch=input_batch, target_batch=target_batch, epoch=epoch, **kwargs
         )
 
-        has_residual = isinstance(batch, dict) and "phase_residual" in batch
+        residual = read_batch_field(batch, "phase_residual")
+        has_residual = residual is not None
         if not has_residual and self.lambda_phase_smooth > 0.0:
             # The Tikhonov phase-smoothness prior is this strategy's defining
             # term, and it was silently skipped whenever the key was absent --
@@ -103,7 +111,7 @@ class InverseBlochPhaseStrategy(OneShotMultiParameterStrategy):
                 "Or set lambda_phase_smooth: 0.0 to run without the prior."
             )
         if has_residual:
-            smooth = self._phase_residual_smoothness(batch["phase_residual"])
+            smooth = self._phase_residual_smoothness(residual)
             base["loss_phase_smooth"] = self.lambda_phase_smooth * smooth
             for total_key in ("loss_total",):
                 if total_key in base:

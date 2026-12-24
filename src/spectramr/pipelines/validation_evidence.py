@@ -26,6 +26,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from spectramr.infrastructure.training.held_out_pass import describes_the_pass
+
 #: What a strategy returns when validation could not produce a prediction at all.
 #: A finite float, so it must never count as evidence: ``validation_metrics.csv``
 #: holding a single ``validation_error, 1.0`` row was exactly the #181 evidence.
@@ -40,6 +42,7 @@ NON_EVIDENCE_KEYS: frozenset[str] = frozenset(
         "val_samples_skipped_max",
         "val_monitor_samples_skipped",
         "val_monitor_coverage",
+        "val_monitor_samples_not_applicable",
     }
 )
 
@@ -49,7 +52,7 @@ def is_validation_evidence(metrics: Mapping[str, Any] | None) -> bool:
     if not metrics:
         return False
     for key, value in metrics.items():
-        if key in NON_EVIDENCE_KEYS or isinstance(value, bool):
+        if key in NON_EVIDENCE_KEYS or describes_the_pass(key) or isinstance(value, bool):
             continue
         if isinstance(value, (int, float)) and math.isfinite(float(value)):
             return True

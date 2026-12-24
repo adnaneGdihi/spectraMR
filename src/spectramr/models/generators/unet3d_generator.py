@@ -7,8 +7,8 @@ Supports volumetric medical imaging with full 3D convolutions.
 Follows SOLID principles with single responsibility and dependency injection.
 """
 
+from collections.abc import Sequence
 from itertools import pairwise
-from typing import Any
 
 import torch
 from torch import nn
@@ -47,33 +47,35 @@ class UNet3DGenerator(Base3DGenerator):
         features: tuple[int, ...] = (32, 64, 128, 256),
         trilinear: bool = True,
         output_activation: nn.Module | None = None,
-        **kwargs,
+        depth: int = 16,
+        height: int = 16,
+        width: int = 16,
+        latent_shape: Sequence[int] | None = None,
+        output_dims: tuple[int, int, int] | None = None,
+        device: torch.device | str | None = None,
     ):
         # Standardize parameters for backward compatibility while allowing
         # callers to override the default spatial dimensions.
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            features (tuple[int, ...]): Description.
-            trilinear (bool): Description.
-            output_activation (Optional[nn.Module]): Description.
         """
-        standardized_kwargs: dict[str, Any] = dict(kwargs)
-        standardized_kwargs.setdefault("depth", 16)
-        standardized_kwargs.setdefault("height", 16)
-        standardized_kwargs.setdefault("width", 16)
+        Args:
+            depth (int): Volume depth; checked to be a positive integer.
+            height (int): Volume height; checked to be a positive integer.
+            width (int): Volume width; checked to be a positive integer.
+            latent_shape (Sequence[int] | None): Spatial shape for sampled latents.
+            output_dims (tuple[int, int, int] | None): Output spatial dimensions.
+            device (torch.device | str | None): Device for latent sampling utilities.
+        """
+        standardize_3d_params(depth=depth, height=height, width=width)
 
-        params: dict[str, Any] = standardize_3d_params(
+        super().__init__(
             in_channels=in_channels,
             out_channels=out_channels,
             features=features,
             output_activation=output_activation,
-            **standardized_kwargs,
+            latent_shape=latent_shape,
+            device=device,
+            output_dims=output_dims,
         )
-
-        super().__init__(**params)
         if not trilinear:
             # Up3D's transposed conv assumes the input carries half the concatenated
             # channels, which a doubling feature ladder never does.

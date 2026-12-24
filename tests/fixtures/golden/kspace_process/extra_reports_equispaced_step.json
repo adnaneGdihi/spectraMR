@@ -1,0 +1,235 @@
+{
+ "certification": {
+  "allocation": {
+   "argmax_level": 2,
+   "max_level_share": 0.6118309163962833,
+   "ok": false,
+   "per_level": [
+    {
+     "bins_removed": 0,
+     "energy_fraction": 0.0,
+     "share": 0.0,
+     "t": 1
+    },
+    {
+     "bins_removed": 352,
+     "energy_fraction": 0.3433908909707837,
+     "share": 0.6118309163962833,
+     "t": 2
+    },
+    {
+     "bins_removed": 0,
+     "energy_fraction": 0.0,
+     "share": 0.0,
+     "t": 3
+    },
+    {
+     "bins_removed": 128,
+     "energy_fraction": 0.12650200315275945,
+     "share": 0.22539280612863863,
+     "t": 4
+    },
+    {
+     "bins_removed": 0,
+     "energy_fraction": 0.0,
+     "share": 0.0,
+     "t": 5
+    },
+    {
+     "bins_removed": 64,
+     "energy_fraction": 0.05940954730735429,
+     "share": 0.10585195684424699,
+     "t": 6
+    },
+    {
+     "bins_removed": 32,
+     "energy_fraction": 0.03194884837540125,
+     "share": 0.05692432063083109,
+     "t": 7
+    }
+   ],
+   "threshold": 0.5
+  },
+  "inert_steps": [
+   1,
+   3,
+   5
+  ],
+  "leak_free": false,
+  "leaks": [
+   {
+    "consecutive_bins": 96,
+    "leak_fraction": 0.375,
+    "reintroduced_bins": 96,
+    "t": 2
+   },
+   {
+    "consecutive_bins": 0,
+    "leak_fraction": 0.375,
+    "reintroduced_bins": 96,
+    "t": 3
+   },
+   {
+    "consecutive_bins": 0,
+    "leak_fraction": 0.25,
+    "reintroduced_bins": 32,
+    "t": 4
+   },
+   {
+    "consecutive_bins": 0,
+    "leak_fraction": 0.25,
+    "reintroduced_bins": 32,
+    "t": 5
+   },
+   {
+    "consecutive_bins": 32,
+    "leak_fraction": 0.5,
+    "reintroduced_bins": 32,
+    "t": 7
+   }
+  ]
+ },
+ "defects": [],
+ "defects_acquired": [
+  "at 2 acquired lines: 0-line ACS core off the acquired support or not below the top budget round(2*n_acq/32), or too few acquired for distinct rungs (R=16). Lower undersampling.min_center_fraction or the rung count (#2160).",
+  "at 3 acquired lines: 0-line ACS core off the acquired support or not below the top budget round(2*n_acq/32), or too few acquired for distinct rungs (R=16). Lower undersampling.min_center_fraction or the rung count (#2160).",
+  "at 6 acquired lines: 0-line ACS core off the acquired support or not below the top budget round(2*n_acq/32), or too few acquired for distinct rungs (R=16). Lower undersampling.min_center_fraction or the rung count (#2160)."
+ ],
+ "defects_support": [
+  "at 2 acquired lines: the masks at t=[0, 1, 2, 3, 4, 5, 6, 7] keep never-acquired bins, so R is not counted over the acquired support (family 'equispaced' is not budgeted)",
+  "at 6 acquired lines: the masks at t=[0, 1, 2, 3, 4, 5, 6, 7] keep never-acquired bins, so R is not counted over the acquired support (family 'equispaced' is not budgeted)",
+  "at 12 acquired lines: the masks at t=[0, 1, 2, 3, 4, 5, 6, 7] keep never-acquired bins, so R is not counted over the acquired support (family 'equispaced' is not budgeted)"
+ ],
+ "energy": [
+  {
+   "bins_removed": 0,
+   "energy_fraction": 0.0,
+   "share": 0.0,
+   "t": 1
+  },
+  {
+   "bins_removed": 352,
+   "energy_fraction": 0.3433908909707837,
+   "share": 0.6118309163962833,
+   "t": 2
+  },
+  {
+   "bins_removed": 0,
+   "energy_fraction": 0.0,
+   "share": 0.0,
+   "t": 3
+  },
+  {
+   "bins_removed": 128,
+   "energy_fraction": 0.12650200315275945,
+   "share": 0.22539280612863863,
+   "t": 4
+  },
+  {
+   "bins_removed": 0,
+   "energy_fraction": 0.0,
+   "share": 0.0,
+   "t": 5
+  },
+  {
+   "bins_removed": 64,
+   "energy_fraction": 0.05940954730735429,
+   "share": 0.10585195684424699,
+   "t": 6
+  },
+  {
+   "bins_removed": 32,
+   "energy_fraction": 0.03194884837540125,
+   "share": 0.05692432063083109,
+   "t": 7
+  }
+ ],
+ "floor": 0,
+ "inert": [
+  1,
+  3,
+  5
+ ],
+ "ladder": [
+  [
+   0.0,
+   2.0,
+   2.0,
+   512.0
+  ],
+  [
+   1.0,
+   2.0,
+   2.0,
+   512.0
+  ],
+  [
+   2.0,
+   4.0,
+   4.0,
+   256.0
+  ],
+  [
+   3.0,
+   4.0,
+   4.0,
+   256.0
+  ],
+  [
+   4.0,
+   8.0,
+   8.0,
+   128.0
+  ],
+  [
+   5.0,
+   8.0,
+   8.0,
+   128.0
+  ],
+  [
+   6.0,
+   16.0,
+   16.0,
+   64.0
+  ],
+  [
+   7.0,
+   16.0,
+   16.0,
+   64.0
+  ]
+ ],
+ "leaks": [
+  {
+   "consecutive_bins": 96,
+   "leak_fraction": 0.375,
+   "reintroduced_bins": 96,
+   "t": 2
+  },
+  {
+   "consecutive_bins": 0,
+   "leak_fraction": 0.375,
+   "reintroduced_bins": 96,
+   "t": 3
+  },
+  {
+   "consecutive_bins": 0,
+   "leak_fraction": 0.25,
+   "reintroduced_bins": 32,
+   "t": 4
+  },
+  {
+   "consecutive_bins": 0,
+   "leak_fraction": 0.25,
+   "reintroduced_bins": 32,
+   "t": 5
+  },
+  {
+   "consecutive_bins": 32,
+   "leak_fraction": 0.5,
+   "reintroduced_bins": 32,
+   "t": 7
+  }
+ ]
+}

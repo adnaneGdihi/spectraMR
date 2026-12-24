@@ -49,17 +49,6 @@ class EDSRGenerator(IGenerator, nn.Module):
         skip_scale: float = 1.0,
         output_activation: nn.Module | None = None,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            num_features (int): Description.
-            num_blocks (int): Description.
-            scale_factor (int): Description.
-            skip_scale (float): Description.
-            output_activation (Optional[nn.Module]): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -127,20 +116,7 @@ class EDSRGenerator(IGenerator, nn.Module):
             x: Input tensor [B, C, H, W]
 
         Returns:
-            Output tensor [B, out_channels, H*scale_factor, W*scale_factor]
-
-        forward method for EDSRGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Output tensor [B, out_channels, H*scale_factor, W*scale_factor]"""
         # Initial feature extraction
         head = self.head(x)
 

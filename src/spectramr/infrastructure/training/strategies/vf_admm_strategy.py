@@ -21,32 +21,57 @@ loss weights come from ``config.losses.reconstruction`` (SSOT).
 from __future__ import annotations
 
 import logging
-from typing import Any, ClassVar
+from typing import Any, ClassVar, NamedTuple
 
 import torch
 
+from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.infrastructure.physics.vf_operators import MarkerPriorProjection
 from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
 from spectramr.infrastructure.training.strategies.coil_map_metric_context import (
     coil_map_metric_context,
+    routes_coil_map_metric,
 )
+from spectramr.infrastructure.training.strategies.listed_loss_build import (
+    build_listed_losses,
+)
+from spectramr.infrastructure.training.strategies.loss_folding import drop_inline
+from spectramr.infrastructure.training.strategies.mixins.twin_held_out import TwinSeverityLevels
 from spectramr.infrastructure.training.strategies.ood_acceleration_readout import (
     ood_acceleration_readout,
     ood_accelerations,
 )
 from spectramr.infrastructure.training.strategies.simulator_builder import (
+    acquired_kwargs,
     build_simulator_from_config,
+    crop_like_twin,
+    post_twin_crop_kwargs,
+    twin_image_target,
     undersampling_mask_kwargs,
 )
+from spectramr.infrastructure.training.strategies.validation_rng import fixed_validation_draws
+from spectramr.infrastructure.training.utils.domain_inference import loss_inverts_kspace_target
 from spectramr.infrastructure.training.utils.metric_views import MetricViews
 from spectramr.models.blocks.vf_modules import NoiseVarianceEstimator
-from spectramr.models.losses.registry import create_loss
+from spectramr.models.capabilities import StrategyCapabilities
+from spectramr.models.losses.vf_losses import declared_vf_weight
 
 logger = logging.getLogger(__name__)
 
 
-class ConcreteVFADMMStrategy(BaseTrainingStrategy):
+class _Reconstruction(NamedTuple):
+    """One degrade-and-reconstruct pass, as the loss and the validation score read it."""
+
+    pred: torch.Tensor
+    clean_norm: torch.Tensor
+    target_complex: torch.Tensor
+    corrupted_input: torch.Tensor
+    marker_prior: torch.Tensor
+    marker_prior_rs: torch.Tensor
+
+
+class ConcreteVFADMMStrategy(TwinSeverityLevels, BaseTrainingStrategy):
     """Single-pass reconstruction with marker-anchored prior projection.
 
     Per training step the loss path runs:
@@ -60,6 +85,38 @@ class ConcreteVFADMMStrategy(BaseTrainingStrategy):
         simulator: Digital Twin forward physics model (config-driven).
         noise_estimator: Marker-based noise variance estimator (monitoring).
     """
+
+    routed_loss_kwargs: ClassVar[frozenset[str]] = frozenset({"marker_prior", "marker_corruption"})
+    #: Loss ownership: image_losses reach the objective through the reconstruction loss
+    #: computer, except the marker term, which this strategy weighs inline.
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset({"marker_corruption"})
+    folds_image_losses: ClassVar[bool | None] = True
+    fixed_loss_kwargs: ClassVar[dict[str, dict[str, Any]]] = {"marker_prior": {"lambda_prior": 1.0}}
+    validation_skips_input_preparation = (
+        "validation corrupts the loaded target through the twin, as training does; "
+        "the loaded input never reaches the model"
+    )
+
+    capabilities = StrategyCapabilities(
+        paradigm="vf_admm",
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
+    )
+
+    inference_requires: ClassVar[str | None] = (
+        "It simulates its model input from the target with its digital twin (markers, "
+        "B0, motion, sampling), so a file handed to infer is not an input it was "
+        "trained or validated on."
+    )
+
+    @classmethod
+    def routes_context_metric(cls, name: str) -> bool:
+        """Validation hands coil maps and the twin's rate to the coil-map metrics only."""
+        return routes_coil_map_metric(name)
+
+    @classmethod
+    def converts_loader_target(cls, config: object) -> bool:
+        """The loss inverse-transforms a raw k-space target itself."""
+        return loss_inverts_kspace_target(config)
 
     synthesises_model_input: ClassVar[bool] = True
 
@@ -98,14 +155,17 @@ class ConcreteVFADMMStrategy(BaseTrainingStrategy):
 
         # ── Loss weights from config (SSOT) ──
         recon = self.config.losses.reconstruction
-        self._lambda_prior = recon.lambda_prior
-        self._lambda_marker = recon.lambda_marker
+        self._lambda_prior = declared_vf_weight(recon, "prior")
+        self._lambda_marker = declared_vf_weight(recon, "marker")
 
         # ── VF-specific losses (SSOT via registry; weights come from config) ──
-        self.loss_marker_prior = create_loss("marker_prior", lambda_prior=self._lambda_prior).to(
-            self.device
+        built = build_listed_losses(
+            self.config.losses,
+            ("marker_prior", "marker_corruption"),
+            self.device,
+            self.fixed_loss_kwargs,
         )
-        self.loss_marker = create_loss("marker_corruption").to(self.device)
+        self.loss_marker_prior, self.loss_marker = built["marker_prior"], built["marker_corruption"]
 
         # Noise variance estimator
         self.noise_estimator = NoiseVarianceEstimator()
@@ -133,14 +193,43 @@ class ConcreteVFADMMStrategy(BaseTrainingStrategy):
         zero = torch.zeros(1, device=tensor.device)
         return tensor / t_max_mag, zero, t_max_mag
 
-    def _to_complex(self, batch: torch.Tensor) -> torch.Tensor:
-        """Convert real-stacked tensor to complex."""
-        if torch.is_complex(batch):
-            return batch
-        C = batch.shape[1]
-        if C >= 2 and C % 2 == 0:
-            return torch.complex(batch[:, 0::2], batch[:, 1::2])
-        return batch.to(torch.complex64)
+    #: Every built entry goes to the loss computer as ``losses_dict``, whatever its list.
+    folded_loss_lists: ClassVar[frozenset[str] | None] = frozenset({"image_losses", "kspace_losses", "complex_losses", "latent_losses"})
+
+    def _reconstruct(self, target_complex: torch.Tensor, batch: Any = None) -> _Reconstruction:
+        """Degrade ``target_complex`` with the twin as it is set now, normalise, run the network."""
+        corrupted_image, marker_prior, _joint = self.simulator(
+            target_complex,
+            **acquired_kwargs(batch, target_complex),
+            **post_twin_crop_kwargs(self),
+        )
+        target_complex = crop_like_twin(self.simulator, target_complex)
+
+        clean_norm, t_min, t_max = self._normalize_to_range(target_complex)
+        if target_complex.is_complex():
+            corrupted_norm = corrupted_image / t_max
+            marker_prior_norm = marker_prior / t_max
+        else:
+            corrupted_norm = 2.0 * (corrupted_image - t_min) / (t_max - t_min + 1e-8) - 1.0
+            marker_prior_norm = marker_prior
+
+        marker_prior_rs = (
+            torch.cat([marker_prior_norm.real, marker_prior_norm.imag], dim=1)
+            if torch.is_complex(marker_prior_norm)
+            else marker_prior_norm
+        )
+        corrupted_input = torch.cat([corrupted_norm.real, corrupted_norm.imag], dim=1)
+        # When the twin undersampled this batch, hand the sampling mask to the
+        # generator so its data-consistency cascades enforce consistency
+        # against the measured k-space (no-op kwarg for non-undersampling arms).
+        pred = self.generator_model(
+            corrupted_input,
+            marker_prior=marker_prior_rs,
+            **undersampling_mask_kwargs(self.simulator),
+        )
+        return _Reconstruction(
+            pred, clean_norm, target_complex, corrupted_input, marker_prior_norm, marker_prior_rs
+        )
 
     def _compute_losses_impl(
         self,
@@ -159,80 +248,30 @@ class ConcreteVFADMMStrategy(BaseTrainingStrategy):
         Returns:
             Loss dict with 'g_total_loss' and components.
         """
-        if target_batch.ndim == 5:
-            mid = target_batch.shape[-1] // 2
-            target_batch = target_batch[..., mid]
-
-        target_complex = self._to_complex(target_batch)
-
-        # [DOMAIN CORRECTION] Convert k-space to image domain if needed
-        # The Digital Twin simulator expects image-domain inputs for motion/marker simulation
-        if hasattr(self.config.data, "dataset_type") and self.config.data.dataset_type == "kspace":
-            from spectramr.infrastructure.physics.fft_ops import FFTTransformer
-
-            fft = FFTTransformer(device=self.device)
-            target_complex = fft.ifft2c(target_complex)
-
-        # 1. Simulate degradation via Digital Twin
-        corrupted_image, marker_prior, _joint = self.simulator(target_complex)
-
-        # 1.b Normalize!
-        clean_norm, t_min, t_max = self._normalize_to_range(target_complex)
-        if target_complex.is_complex():
-            corrupted_norm = corrupted_image / t_max
-            marker_prior_norm = marker_prior / t_max
-        else:
-            corrupted_norm = 2.0 * (corrupted_image - t_min) / (t_max - t_min + 1e-8) - 1.0
-            marker_prior_norm = marker_prior
-
-        # 2. Get marker mask
-        marker_mask = self.simulator.marker_mask.to(self.device)
-
-        # Convert complex marker_prior to real-stacked
-        if torch.is_complex(marker_prior_norm):
-            marker_prior_rs = torch.cat([marker_prior_norm.real, marker_prior_norm.imag], dim=1)
-        else:
-            marker_prior_rs = marker_prior_norm
-
-        # Expand mask for MarkerPriorProjection
-        proj_mask = marker_mask
-        if marker_prior_rs.shape[1] != proj_mask.shape[1]:
-            proj_mask = proj_mask.expand_as(marker_prior_rs)
-
-        # 3. Build prior projection for this batch
-        prior_proj = MarkerPriorProjection(
-            marker_mask=proj_mask,
-            marker_prior=marker_prior_rs,
-        ).to(self.device)
-
-        # 4. Prepare input
-        corrupted_input = torch.cat([corrupted_norm.real, corrupted_norm.imag], dim=1)
+        # ``validation_step`` hands over the pass it also scores.
+        rec = kwargs.get("reconstruction") or self._reconstruct(
+            twin_image_target(self.config, target_batch), kwargs.get("batch")
+        )
+        pred, clean_norm, marker_prior_norm = rec.pred, rec.clean_norm, rec.marker_prior
         clean_target = torch.cat([clean_norm.real, clean_norm.imag], dim=1)
 
-        # 5. Forward through generator (learned regulariser)
-        gen = self.generator_model
-        # Coerce marker to real-stacked [B, 2, H, W] to match corrupted_input
-        marker_prior_real = (
-            torch.cat([marker_prior_norm.real, marker_prior_norm.imag], dim=1)
-            if torch.is_complex(marker_prior_norm)
-            else marker_prior_norm
-        )
-        # When the twin undersampled this batch, hand the sampling mask to the
-        # generator so its data-consistency cascades enforce consistency
-        # against the measured k-space (no-op kwarg for non-undersampling arms).
-        pred = gen(
-            corrupted_input,
-            marker_prior=marker_prior_real,
-            **undersampling_mask_kwargs(self.simulator),
-        )
+        # Prior projection for this batch
+        marker_mask = self.simulator.marker_mask.to(self.device)
+        proj_mask = marker_mask
+        if rec.marker_prior_rs.shape[1] != proj_mask.shape[1]:
+            proj_mask = proj_mask.expand_as(rec.marker_prior_rs)
+        prior_proj = MarkerPriorProjection(
+            marker_mask=proj_mask,
+            marker_prior=rec.marker_prior_rs,
+        ).to(self.device)
 
-        # 6. Apply prior projection (anchor marker voxels)
+        # Apply prior projection (anchor marker voxels)
         pred_anchored = prior_proj(pred)
 
-        # 7. Compute standard reconstruction losses
+        # Compute standard reconstruction losses
         env_losses: dict[str, Any] = {}
         if self.env and hasattr(self.env, "losses"):
-            env_losses = self.env.losses or {}
+            env_losses = drop_inline(self.env.losses or {}, type(self))
 
         # Live iteration (loop_state seam). Frozen at 0 the warm-up gate never
         # opened, so ``l1`` — undeclared by these arms and resolved from the
@@ -264,12 +303,12 @@ class ConcreteVFADMMStrategy(BaseTrainingStrategy):
         )
 
         # Noise variance from marker (monitoring)
-        noise_var = self.noise_estimator(corrupted_input, marker_mask)
+        noise_var = self.noise_estimator(rec.corrupted_input, marker_mask)
 
         g_total_loss = (
             standard_recon_loss
-            + self._lambda_prior * loss_prior
-            + self._lambda_marker * loss_marker
+            + self._live_or_static_weight("prior", self._lambda_prior) * loss_prior
+            + self._live_or_static_weight("marker_corruption", self._lambda_marker) * loss_marker
         )
 
         # Ensure loss is real before backward
@@ -284,11 +323,11 @@ class ConcreteVFADMMStrategy(BaseTrainingStrategy):
         }
         step = resolve_loop_iteration(self)
         # validation_step reuses this impl in eval mode; #183 scores training steps only,
-        # on the magnitude pair ``_score_at_current_twin`` scores, with the complex pair
+        # on the magnitude pair ``_score`` scores, with the complex pair
         # kept for the phase metrics.
         if self.generator_model.training and self._training_metrics_due(self.config, step):
             pred_ri = pred.detach()
-            pred_c, clean = torch.complex(pred_ri[:, 0::2], pred_ri[:, 1::2]), clean_norm.detach()
+            pred_c, clean = _block_complex(pred_ri), clean_norm.detach()
             result.update(
                 self._score_training_views(
                     MetricViews(
@@ -312,24 +351,14 @@ class ConcreteVFADMMStrategy(BaseTrainingStrategy):
         **kwargs: Any,
     ) -> dict[str, float]:
         """Validate with deterministic degradation and image quality metrics."""
-        val_batch = (input_batch, target_batch)
         batch_idx = kwargs.get("batch_idx", 0)
-        if isinstance(val_batch, (list, tuple)):
-            target = val_batch[1]
-        elif isinstance(val_batch, dict):
-            target = val_batch.get("target", val_batch.get("hr"))
-        elif hasattr(val_batch, "target"):
-            target = val_batch.target
-        else:
-            target = val_batch
-
-        target = self._to_device(target)
+        target = self._validation_chained_target(target_batch)
 
         if target.ndim == 5:
             mid = target.shape[-1] // 2
             target = target[..., mid]
 
-        with torch.no_grad():
+        with torch.no_grad(), fixed_validation_draws(self.device, batch_idx):
             # #1190: calling ``_compute_losses_impl`` directly bypasses the
             # ``_compute_losses`` wrapper that emits the ``model_output``
             # snapshot, so arm it here. ``snapshot_source("val")`` is the OUTER
@@ -345,21 +374,11 @@ class ConcreteVFADMMStrategy(BaseTrainingStrategy):
                     batch=batch_data,
                 ),
             ):
-                losses = self._compute_losses_impl(target, target, epoch=0)
-
-            target_complex = self._to_complex(target)
-
-            # [DOMAIN CORRECTION] Convert k-space to image domain if needed
-            if (
-                hasattr(self.config.data, "dataset_type")
-                and self.config.data.dataset_type == "kspace"
-            ):
-                from spectramr.infrastructure.physics.fft_ops import FFTTransformer
-
-                fft = FFTTransformer(device=self.device)
-                target_complex = fft.ifft2c(target_complex)
-
-            scores = self._score_at_current_twin(target_complex, cache_visuals=True)
+                rec = self._reconstruct(twin_image_target(self.config, target), batch_data)
+                losses = self._compute_losses_impl(
+                    target, target, epoch=0, batch=batch_data, reconstruction=rec
+                )
+            scores = self._score(rec, cache_visuals=True)
 
         result = {k: float(v) for k, v in losses.items() if isinstance(v, torch.Tensor)}
         result.update(scores)
@@ -367,51 +386,34 @@ class ConcreteVFADMMStrategy(BaseTrainingStrategy):
         # Out-of-distribution rungs (physics.digital_twin.ood_acceleration_range):
         # the same corrupt-reconstruct-score pass with the twin held at each rung;
         # ``val_ood_accelerations`` is written on every step (0 when undeclared).
-        with torch.no_grad():
+        with torch.no_grad(), fixed_validation_draws(self.device, batch_idx):
             result.update(
                 ood_acceleration_readout(
                     self.simulator,
                     ood_accelerations(self.config),
-                    lambda: self._score_at_current_twin(target_complex, cache_visuals=False),
+                    lambda: self._score_at_current_twin(rec.target_complex, batch=batch_data),
                 )
             )
         return result
 
     def _score_at_current_twin(
-        self, target_complex: torch.Tensor, *, cache_visuals: bool
+        self, target_complex: torch.Tensor, *, batch: Any = None
     ) -> dict[str, float]:
-        """Corrupt ``target_complex`` with the twin as it is set now, reconstruct, score.
+        """Reconstruct at the twin's current setting and score: one pass per OOD rung."""
+        return self._score(self._reconstruct(target_complex, batch))
 
-        One pass for the in-distribution rung and for every OOD rung
-        (``at_acceleration`` on the twin is the only thing that changes).
-        Returns ``val_psnr`` plus the configured validation metrics under their
-        own keys; ``cache_visuals`` stores the magnitude pair for the
-        pipeline's image capture (the in-distribution pass only).
+    def _score(
+        self, rec: _Reconstruction, *, cache_visuals: bool = False
+    ) -> dict[str, float]:
+        """``val_psnr`` plus the configured validation metrics of one reconstruction.
+
+        ``cache_visuals`` stores the magnitude pair for the pipeline's image capture
+        (the in-distribution pass only).
         """
-        corrupted_image, marker_prior, _ = self.simulator(target_complex)
-
-        clean_norm, t_min, t_max = self._normalize_to_range(target_complex)
-        if target_complex.is_complex():
-            corrupted_norm = corrupted_image / t_max
-            marker_prior_norm = marker_prior / t_max
-        else:
-            corrupted_norm = 2.0 * (corrupted_image - t_min) / (t_max - t_min + 1e-8) - 1.0
-            marker_prior_norm = marker_prior
-
-        corrupted_input = torch.cat([corrupted_norm.real, corrupted_norm.imag], dim=1)
-        marker_prior_rs = (
-            torch.cat([marker_prior_norm.real, marker_prior_norm.imag], dim=1)
-            if torch.is_complex(marker_prior_norm)
-            else marker_prior_norm
-        )
-        pred = self.generator_model(
-            corrupted_input,
-            marker_prior=marker_prior_rs,
-            **undersampling_mask_kwargs(self.simulator),
-        )
-
+        clean_norm = rec.clean_norm
         # ADMM outputs real-stacked
-        pred_mag = torch.complex(pred[:, 0::2], pred[:, 1::2]).abs()
+        pred_c = _block_complex(rec.pred)
+        pred_mag = pred_c.abs()
         target_mag = clean_norm.abs()
         pm = pred_mag.unsqueeze(1) if pred_mag.ndim == 3 else pred_mag
         tm = target_mag.unsqueeze(1) if target_mag.ndim == 3 else target_mag
@@ -438,20 +440,21 @@ class ConcreteVFADMMStrategy(BaseTrainingStrategy):
         if computer is not None:
             # Outside the ``try``: an unmeasurable g-factor is a config defect, not a skipped metric.
             context = coil_map_metric_context(
-                computer, self.config, target_complex, float(self.simulator.acceleration)
+                computer, self.config, rec.target_complex, float(self.simulator.acceleration)
             )
             extra = {} if context is None else {"context": context}
-            try:
-                scores.update(
-                    {k: float(v) for k, v in computer.compute(pm, tm, **extra).items()}
-                )
-            except Exception as exc:
-                logger.warning(
-                    "[VFADMMStrategy] validation_metrics_computer failed; "
-                    "only val_psnr available this step: %s",
-                    exc,
-                )
+            # The complex pair feeds the phase metrics (kspace_error, phase_mse). A failing computer
+            # raises: swallowing it left val_psnr alone and a monitor on another metric failed later.
+            target_c = clean_norm if torch.is_complex(clean_norm) else None
+            views = MetricViews(pm, tm, pred_c, target_c)
+            scores.update({k: float(v) for k, v in views.compute(computer, **extra).items()})
         return scores
+
+
+def _block_complex(pred: torch.Tensor) -> torch.Tensor:
+    """Complex image from the generator's ``[re..., im...]`` block layout (as trained against)."""
+    half = pred.shape[1] // 2
+    return torch.complex(pred[:, :half], pred[:, half:])
 
 
 __all__ = ["ConcreteVFADMMStrategy"]

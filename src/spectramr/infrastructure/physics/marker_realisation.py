@@ -24,16 +24,10 @@ from collections.abc import Sequence
 import torch
 from torch import Tensor
 
+from spectramr.core.seeding import derive_seed, generator_from_seed
+
 FAMILIES = {"train": 0, "val": 1}
-_MASK64 = (1 << 64) - 1
 _SEED_SPACE = 1 << 30
-
-
-def _splitmix64(x: int) -> int:
-    x = (x + 0x9E3779B97F4A7C15) & _MASK64
-    x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & _MASK64
-    x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & _MASK64
-    return x ^ (x >> 31)
 
 
 def realisation_seed(base_seed: int, family: str, epoch: int, ordinal: int) -> int:
@@ -42,9 +36,7 @@ def realisation_seed(base_seed: int, family: str, epoch: int, ordinal: int) -> i
         raise ValueError(f"unknown marker family {family!r}; expected one of {sorted(FAMILIES)}")
     if family == "val":
         epoch = 0  # one checkpoint must score the same realisations every pass
-    h = int(base_seed) & _MASK64
-    for part in (FAMILIES[family], int(epoch), int(ordinal)):
-        h = _splitmix64(h ^ (part & _MASK64))
+    h = derive_seed(int(base_seed), "marker_realisation", (family, int(epoch), int(ordinal)))
     return 2 * (h % _SEED_SPACE) + FAMILIES[family]
 
 
@@ -69,7 +61,7 @@ def _jittered_centres(
     ]
     centres = [c.reshape(-1) for c in torch.meshgrid(*axes, indexing="ij")]
     if jitter > 0.0:
-        g = torch.Generator().manual_seed(int(seed))
+        g = generator_from_seed(seed)
         centres = [
             (c + (torch.rand(c.shape, generator=g) - 0.5) * (2.0 * jitter * sp)).clamp(
                 0.0, float(n) - 1.0

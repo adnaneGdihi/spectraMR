@@ -4,6 +4,7 @@ import pytest
 import torch
 import torch.nn as nn
 
+from spectramr.config.schemas.loss import LossConfigSchema, ReconstructionLossesConfig
 from spectramr.infrastructure.training.builders.environment import TrainingEnvironment
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
 from spectramr.infrastructure.training.strategies.diffusion import DiffusionTrainingStrategy
@@ -15,87 +16,18 @@ from tests.utils.data_config_stub import DataConfigStub
 
 
 # --- Helper Classes for Config ---
-class MockReconConfig:
-    def __init__(self):
-        self.enable_l1 = False
-        self.lambda_l1 = 0.0
-        self.enable_complex_l1 = False
-        self.lambda_complex_l1 = 0.0
-        self.enable_smooth_l1 = False
-        self.lambda_smooth_l1 = 0.0
-        # ``l2`` and ``mse`` are the same loss under alias collapse, so the two
-        # declarations must agree: the weight SSOT compares the raw declared values
-        # and rejects 0.0-beside-1.0 regardless of the ``enable_*`` flags.
-        self.enable_l2 = True
-        self.lambda_l2 = 1.0
-        self.enable_complex_mse = False
-        self.lambda_complex_mse = 0.0
-        self.enable_weighted_kspace_l1 = False
-        self.lambda_weighted_kspace_l1 = 0.0
-        self.enable_frequency = False
-        self.lambda_frequency = 0.0
-        self.enable_mse = True
-        self.lambda_mse = 1.0
-        self.enable_lpips = False
-        self.lambda_lpips = 0.0
-        self.enable_perceptual = False
-        self.lambda_perceptual = 0.0
-        self.enable_ssim = False
-        self.lambda_ssim = 0.0
-        self.enable_ms_ssim = False
-        self.lambda_ms_ssim = 0.0
-        self.enable_dists = False
-        self.lambda_dists = 0.0
-        self.enable_hfen = False
-        self.lambda_hfen = 0.0
-        self.enable_log_spectral = False
-        self.lambda_log_spectral = 0.0
-        self.enable_spectral_kspace = False
-        self.lambda_spectral_kspace = 0.0
-        self.enable_edge = False
-        self.lambda_edge = 0.0
-        self.lambda_sobel = 0.0
-        self.enable_mind_ssc = False
-        self.lambda_mind_ssc = 0.0
-        self.enable_hist = False
-        self.lambda_hist = 0.0
-        self.enable_ffl = False
-        self.lambda_ffl = 0.0
-        self.enable_latent_consistency = False
-        self.lambda_latent_consistency = 0.0
-        self.enable_tissue_bounds = False
-        self.lambda_tissue_bounds = 0.0
-        self.enable_gradient_penalty = False
-        self.lambda_gradient_penalty = 0.0
-        self.lambda_tv = 0.0
-        self.enable_kspace = False
-        self.lambda_kspace = 0.0
+def MockLossesConfig():  # noqa: N802 -- factory, so the call site is unchanged
+    """The real `losses:` schema with one enabled image loss.
 
-        # Added for diffusion strategy validation
-        self.frequency_weighted_l1_kspace_alpha = 1.0
-        self.enable_frequency_weighted_l1_kspace = False
-        self.lambda_frequency_weighted_l1_kspace = 0.0
-        self.enable_background_suppression = False
-        self.lambda_background_suppression = 0.0
-        self.enable_energy_conservation = False
-        self.lambda_energy_conservation = 0.0
-        self.enable_frequency_domain = False
-        self.lambda_frequency_domain = 0.0
-
-
-class MockGanConfig:
-    def __init__(self):
-        self.enable_adversarial = False
-        self.enable_r1 = False
-        self.lambda_gp = 0.0
-
-
-class MockPhysicsConfig:
-    def __init__(self):
-        self.enable_physics_constraint = False
-        self.lambda_physics_constraint = 0.0
-        self.enable_bloch_residual = False
-        self.lambda_bloch_residual = 0.0
+    The hand-written double restated every `enable_*`/`lambda_*` leaf and still
+    lacked what the loss builder reads off the block itself.
+    """
+    return LossConfigSchema(
+        policy={"output_domain": "image"},
+        reconstruction=ReconstructionLossesConfig(
+            enable_l1=True, lambda_l1=1.0, warmup_iterations=0
+        ),
+    )
 
 
 class MockKspaceConfig:
@@ -119,25 +51,6 @@ class MockPhysicsTopConfig:
         self.pinn.enabled = False
         self.digital_twin = MagicMock()
         self.digital_twin.enabled = False
-
-
-class MockLossesConfig:
-    def __init__(self):
-        self.reconstruction = MockReconConfig()
-        self.gan = MockGanConfig()
-        self.physics = MockPhysicsConfig()
-        self.adversarial = MagicMock()
-        self.adversarial.enable = False
-        self.regularization = MagicMock()
-        self.regularization.enable_kl = False
-        self.diffusion = MagicMock()
-        self.diffusion.enable = False
-        self.latent = MagicMock()
-        self.latent.enable = False
-        self.ssl = MagicMock()
-        self.ssl.enable = False
-        self.self_supervised = MagicMock()
-        self.self_supervised.enable = False
 
 
 def MockOptimizationConfig():  # noqa: N802 -- kept as a factory so call sites are unchanged
@@ -213,7 +126,7 @@ def MockDataConfig():  # noqa: N802 -- factory, so call sites are unchanged
 
 class MockDiffusionConfig:
     def __init__(self):
-        from spectramr.config.schemas.training.diffusion import TrainingConfigDiffusion
+        from spectramr.config.schemas.training.base import DiffusionTrainingConfigSchema
 
         self.timesteps = 1000
         self.num_timesteps = 1000
@@ -223,9 +136,10 @@ class MockDiffusionConfig:
         # second implementation of the schema missing fields the reader requires.
         # Sourced from the schema rather than restated: a third copy of these
         # numbers is how the defaults drift apart in the first place.
-        fields = TrainingConfigDiffusion.model_fields
+        fields = DiffusionTrainingConfigSchema.model_fields
         self.beta_start = fields["beta_start"].default
         self.beta_end = fields["beta_end"].default
+        self.prediction_type = fields["prediction_type"].default
 
 
 class MockTrainingConfig:
@@ -237,6 +151,7 @@ class MockTrainingConfig:
         self.model = MockModelConfig()
         self.physics = MockPhysicsTopConfig()
         self.data = MockDataConfig()
+        self.validation = None
         self.training = MagicMock()
         self.training.diffusion = MockDiffusionConfig()
         self.training.enforce_output_range = False
@@ -270,6 +185,7 @@ def mock_env():
     # We use a simple MagicMock and assign concrete config
     env = MagicMock()
     env.config = MockTrainingConfig()
+    env.losses = {}  # the director's stack
     env.device = torch.device("cpu")
 
     # Mock generator/discriminator
@@ -315,7 +231,6 @@ def test_gan_strategy_init(mock_resolve, mock_env, mock_state, mock_loss_compute
     assert hasattr(strategy, "loss_computer")
     # Check mixin methods
     assert hasattr(strategy, "setup_adversarial")
-    assert hasattr(strategy, "train_step_adversarial")
     # Check inheritance
     assert isinstance(strategy, BaseTrainingStrategy)
 

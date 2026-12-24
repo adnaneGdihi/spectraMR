@@ -1,62 +1,13 @@
-"""The KAN parameter-group ratios are validated once, for the build and the audit."""
+"""The KAN parameter group holds the B-spline coefficients and nothing else (#2105).
+
+The ratios are resolved by ``optimizer_category_groups`` (its own tests).
+"""
 
 from __future__ import annotations
 
-import math
-
 import pytest
 
-from spectramr.models.generators.kan_param_groups import (
-    KAN_RATIO_DEFAULTS,
-    resolve_kan_param_group_ratios,
-)
-
 pytestmark = pytest.mark.unit
-
-
-def test_undeclared_ratios_default_to_one() -> None:
-    assert resolve_kan_param_group_ratios({}) == (1.0, 1.0)
-    assert set(KAN_RATIO_DEFAULTS) == {"kan_lr_ratio", "kan_weight_decay_ratio"}
-
-
-def test_declared_ratios_are_returned() -> None:
-    assert resolve_kan_param_group_ratios({"kan_lr_ratio": 0.1, "kan_weight_decay_ratio": 1}) == (
-        0.1,
-        1.0,
-    )
-
-
-@pytest.mark.parametrize("key", sorted(KAN_RATIO_DEFAULTS))
-@pytest.mark.parametrize("bad", ["fast", "0.1", None, True, 0, -0.1, math.inf, math.nan])
-def test_a_malformed_ratio_is_refused_and_named(key: str, bad: object) -> None:
-    """PLANTED: every shape a YAML typo can take, string, null, bool, zero, negative, non-finite."""
-    with pytest.raises(ValueError, match=key):
-        resolve_kan_param_group_ratios({key: bad})
-
-
-def test_the_audit_refuses_what_the_build_refuses() -> None:
-    """Wiring: the strict audit fails a KAN ablation with a malformed ratio, at load."""
-    from pathlib import Path
-
-    import yaml
-
-    from spectramr.config.settings import TrainingSettings
-    from spectramr.infrastructure.validation.config_health_checker import ConfigHealthChecker
-
-    arm = (
-        Path(__file__).resolve().parents[4]
-        / "experiments/inprogress/kspace_filling/ablations_kan_dual_domain/experiment_11_kan_ablation_no_csg.yaml"
-    )
-    doc = yaml.safe_load(arm.read_text())
-    good = ConfigHealthChecker().check_reverse_sampling_declaration(
-        TrainingSettings.settings_from_dict(doc)
-    )
-    assert good.passed, good.message
-    doc["model"]["model_kwargs"]["kan_lr_ratio"] = "fast"
-    bad = ConfigHealthChecker().check_reverse_sampling_declaration(
-        TrainingSettings.settings_from_dict(doc)
-    )
-    assert not bad.passed and "kan_lr_ratio" in bad.message
 
 
 # --- #2105: the group holds the B-spline coefficients and nothing else ---------------------

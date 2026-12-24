@@ -1,15 +1,14 @@
 """Model Schema and Acceleration Schema Coverage Tests.
 
 PURPOSE:
-ModelConfigSchema has fields like weight_init_type, weight_init_gain,
-apply_weight_init, denoising_model, base_diffusion_config, z_dim,
+ModelConfigSchema has fields like base_diffusion_config, z_dim,
 kan_type, wavelet_type, wav_version, target_domain, etc.
 
 ModelBuilder reads some (model_type, in_channels, out_channels, model_kwargs,
 compile_model) but many are passed through only via model_kwargs or ignored.
 
 AccelerationConfigSchema has 20+ fields. The consumer (KSpaceMaskGenerator
-and TorchIOTransformBuilder) reads only a handful.
+and the chain-config reader) reads only a handful.
 
 This suite tracks:
   1. Which ModelConfigSchema fields ModelBuilder actually reads
@@ -41,13 +40,16 @@ CONSUMED_MODEL_FIELDS = {
     "base_channels",  # forwarded via model_kwargs or factory
     "depth",  # forwarded via model_kwargs or factory
     "checkpoint_path",  # ModelBuilder warm-start + pipeline_strategy stage-weight load
+    "warm_start",  # ModelBuilder via resolve_warm_start (stage-1 VAE / backbone weights)
+    "initialization",  # ModelBuilder.initialize_weights after construction
+    "allow_frozen_physics_override",  # trainable_selection + frozen_guard on a warm start
 }
 
 # Fields in ModelConfigSchema that go through model_kwargs or are NOT
 # directly read by ModelBuilder (they rely on the model implementation
 # to accept them as **kwargs)
 INDIRECTLY_CONSUMED = {
-    "z_dim",  # VAE latent dim — passed via model_kwargs
+    "latent_dim",  # VAE latent dim — passed via model_kwargs
     "kan_type",  # KAN architecture type — passed via model_kwargs
     "wavelet_type",  # WavKAN — passed via model_kwargs
     "wav_version",  # WavKAN version — passed via model_kwargs
@@ -61,11 +63,6 @@ INDIRECTLY_CONSUMED = {
 
 # Fields NOT consumed by ModelBuilder (schema-only)
 KNOWN_MODEL_SCHEMA_ONLY = {
-    "weight_init_type",  # Schema: init strategy; Builder: never applies init
-    "weight_init_gain",  # Schema: Xavier gain; Builder: no consumer
-    "weight_init_activation",  # Schema: He activation; Builder: no consumer
-    "apply_weight_init",  # Schema: master switch; Builder: never reads
-    "denoising_model",  # Schema: diffusion denoiser config; Factory: not wired
     "base_diffusion_config",  # Schema: diffusion process config; Factory: not wired
 }
 
@@ -92,6 +89,11 @@ CONSUMED_ACCELERATION_FIELDS = {
     "max_acceleration",  # ceiling of the R(t) schedule
     "schedule_type",  # selects the step/linear/power_law ladder
     "acceleration_range",  # the explicit step-ladder rungs
+    # Also read by ``resolve_undersampling_kwargs`` (kspace_process.py).
+    "enforce_nested",  # KSpaceAccelerator: coerce the cascade to nest
+    "nested_tolerance",  # KSpaceAccelerator: share of the raw draw nesting may delete
+    "train_identity_rung",  # opens the fully-sampled t=0 rung for training draws
+    "allow_non_acquirable_mask",  # config_health_checker: waives the line-axis acquirability check
 }
 
 # Legacy/deprecated that exist purely for YAML backwards-compat (no real consumer)
@@ -105,7 +107,6 @@ KNOWN_ACCELERATION_DEPRECATED = {
 
 # Fields that are schema-only (not deprecated, just unimplemented consumers)
 KNOWN_ACCELERATION_SCHEMA_ONLY = {
-    "acceleration_schedule",  # Schedule type — no scheduler reads this
     "schedule_steps",  # Steps to max accel — no consumer
     "schedule_power",  # Polynomial power — no consumer
     "mask_direction",  # Direction of masking — not in KSpaceMaskGenerator
@@ -144,54 +145,6 @@ class TestModelSchemaFieldCoverage:
             f"New ModelConfigSchema fields not classified:\n  {sorted(unclassified)}\n"
             "Add to CONSUMED_MODEL_FIELDS, INDIRECTLY_CONSUMED, or KNOWN_MODEL_SCHEMA_ONLY."
         )
-
-    def test_weight_init_is_schema_only(self):
-        """apply_weight_init=True has no effect — ModelBuilder never applies init.
-
-        This is a HIGH-PRIORITY gap: users configure weight initialization
-        expecting it to be applied, but ModelBuilder ignores all init fields.
-        """
-        import inspect
-
-        from spectramr.infrastructure.training.builders.model_builder import ModelBuilder
-
-        src = inspect.getsource(ModelBuilder)
-        weight_init_referenced = any(
-            field in src
-            for field in ["weight_init_type", "apply_weight_init", "weight_init_gain"]
-        )
-
-        if not weight_init_referenced:
-            pytest.xfail(
-                reason="KNOWN GAP: ModelConfigSchema has weight_init_type, "
-                "weight_init_gain, weight_init_activation, and apply_weight_init fields, "
-                "but ModelBuilder.build_generator() NEVER applies weight initialization.\n"
-                "Setting weight_init_type='xavier_uniform' in YAML has NO effect.\n"
-                "Fix: Add weight initialization logic to ModelBuilder.build_generator() "
-                "using spectramr.models.initialization.apply_weight_init(generator, config.model)"
-            )
-
-    def test_denoising_model_config_is_schema_only(self):
-        """model.denoising_model config is in schema but no consumer wires it."""
-        import inspect
-
-        from spectramr.infrastructure.training.builders.model_builder import ModelBuilder
-        from spectramr.models.factories.model_factory import ModelFactory
-
-        src_builder = inspect.getsource(ModelBuilder)
-        src_factory = inspect.getsource(ModelFactory)
-
-        if (
-            "denoising_model" not in src_builder
-            and "denoising_model" not in src_factory
-        ):
-            pytest.xfail(
-                reason="KNOWN GAP: model.denoising_model is in ModelConfigSchema "
-                "but neither ModelBuilder nor ModelFactory reads or forwards it. "
-                "Diffusion models that need a nested denoising_model config cannot "
-                "be configured this way.\n"
-                "Fix: Add denoising_model forwarding in ModelBuilder or ModelFactory."
-            )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -233,27 +186,6 @@ class TestAccelerationSchemaFieldCoverage:
             not new_gaps
         ), f"New unclassified AccelerationConfigSchema fields:\n  {sorted(new_gaps)}"
 
-    def test_acceleration_schedule_is_schema_only(self):
-        """acceleration_schedule enum is in schema but nothing reads it during training.
-
-        This means progressive k-space curriculum training is not implemented
-        despite being configurable — a significant missing feature.
-        """
-        import inspect
-
-        from spectramr.infrastructure.physics.sampling import MaskGenerator
-
-        src = inspect.getsource(MaskGenerator)
-        if "acceleration_schedule" not in src:
-            pytest.xfail(
-                reason="KNOWN GAP: AccelerationConfigSchema.acceleration_schedule "
-                "is defined (choices: linear, polynomial, exponential, step, power_law) "
-                "but KSpaceMaskGenerator never reads it. Progressive curriculum training "
-                "via accelerating k-space undersampling is silently not implemented.\n"
-                "Fix: Read acceleration_schedule in KSpaceMaskGenerator or "
-                "in a curriculum training mixin to ramp acceleration over training."
-            )
-
     def test_deprecated_fields_have_no_effect(self):
         """Deprecated acceleration fields must be schema-only (no silent consumer)."""
         import inspect
@@ -273,30 +205,27 @@ class TestAccelerationSchemaFieldCoverage:
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-class TestValidationDualFrequencyGap:
-    """ValidationConfigSchema has BOTH eval_interval AND frequency_steps.
+class TestValidationCadenceHasOneOwner:
+    """``schedule.interval_steps`` owns the step cadence.
 
-    Both control evaluation frequency but it's ambiguous which takes priority.
-    This tests the actual behavior of ValidationService.
+    ``eval_interval`` and ``frequency_steps`` are both retired and refused.
     """
 
-    def test_eval_interval_and_frequency_steps_are_distinct(self):
-        """Document that eval_interval and frequency_steps are separate fields
-        and clarify which one ValidationService.should_run_validation() uses."""
+    def test_the_one_field_owns_the_cadence(self):
         from spectramr.config.schemas.validation import ValidationConfigSchema
 
-        # Both fields exist
         fields = set(ValidationConfigSchema.model_fields.keys())
-        assert "eval_interval" in fields
-        assert "frequency_steps" in fields
+        assert "eval_interval" not in fields
+        assert "frequency_steps" not in fields
+        assert ValidationConfigSchema(schedule={"interval_steps": 250}).schedule.interval_steps == 250
+        with pytest.raises(ValueError, match=r"validation\.schedule\.interval_steps"):
+            ValidationConfigSchema.model_validate({"eval_interval": 250})
 
-        # Check their defaults
-        default = ValidationConfigSchema()
-        assert default.eval_interval == default.frequency_steps, (
-            "eval_interval and frequency_steps have different defaults but serve the same purpose. "
-            f"eval_interval={default.eval_interval}, frequency_steps={default.frequency_steps}. "
-            "One should be removed or the priority should be documented in ValidationService."
-        )
+    def test_frequency_steps_is_refused_and_names_the_field(self):
+        from spectramr.config.schemas.validation import ValidationConfigSchema
+
+        with pytest.raises(ValueError, match=r"validation\.schedule\.interval_steps"):
+            ValidationConfigSchema.model_validate({"frequency_steps": 250})
 
 
 if __name__ == "__main__":

@@ -33,7 +33,8 @@ from tests.utils.repo_scripts import require_repo_file
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _COHORT_REL = "experiments/inprogress/kspace_filling/sharpness"
 _BASELINE_REL = f"{_COHORT_REL}/experiment_11_sharp_baseline.yaml"
-_VARIANT_REL = f"{_COHORT_REL}/experiment_11_sharp_hfen.yaml"
+# The hfen arm was an exact copy of the cohort control (deleted 2026-11-26); the control is its twin.
+_VARIANT_REL = "experiments/inprogress/kspace_filling/attention_shootout/experiment_11_attention_none.yaml"
 
 
 def _baseline_path() -> Path:
@@ -45,6 +46,8 @@ def _variant_path() -> Path:
 
 # Selection is held IDENTICAL across the pair, so it is not a second variable.
 _SELECTION_METRIC = "val_hfen_vs_zf_mean"
+# Carried by every arm of the cohort since loss v2 (2026-10-25), so it is not a delta.
+_SHARED_IMAGE_TERM = "spectral_radial_prior"
 
 
 def _entries(settings: TrainingSettings, section: str) -> list[dict[str, Any]]:
@@ -77,11 +80,15 @@ def test_hfen_is_the_only_loss_delta(
         assert _entries(baseline, section) == _entries(
             variant, section
         ), f"{section} differs between the arms; the ablation is confounded (#17)."
-    assert _entries(baseline, "image_losses") == []
-    names = [e["name"] for e in _entries(variant, "image_losses")]
+    # Loss v2 added `spectral_radial_prior` to both arms; it must be the same entry.
+    shared = _entries(baseline, "image_losses")
+    assert [e["name"] for e in shared] == [_SHARED_IMAGE_TERM]
+    extra = [e for e in _entries(variant, "image_losses") if e not in shared]
+    names = [e["name"] for e in extra]
     assert names == [
         "hfen"
-    ], f"variant image_losses = {names!r}, expected exactly ['hfen']"
+    ], f"variant adds {names!r} over the baseline, expected exactly ['hfen']"
+    assert len(_entries(variant, "image_losses")) == len(shared) + 1
 
 
 def test_selection_metric_is_identical_and_not_psnr(
@@ -235,7 +242,7 @@ def test_shootout_arm_carries_the_hf_term_uniformly(path: Path) -> None:
     """Uniform across the family, so attention type stays the only variable."""
     settings = TrainingSettings.from_yaml(str(path))
     entries = _entries(settings, "image_losses")
-    assert [e["name"] for e in entries] == ["hfen"], (
+    assert [e["name"] for e in entries] == ["hfen", _SHARED_IMAGE_TERM], (
         f"{path.name} image_losses = {[e['name'] for e in entries]!r}; a term "
         "present on some arms and absent on others confounds the shootout (#17)."
     )

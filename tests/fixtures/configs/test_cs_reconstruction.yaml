@@ -5,16 +5,20 @@ checkpoint:
   save_interval: 10
 config_version: '5.0'
 data:
-  batch_size: 2
   dataset_type: synthetic
-  num_workers: 0
-  patch_size:
-  - 64
-  - 64
-  - 1
+  loader:
+    batch_size: 2
+    num_workers: 0
+  sampling:
+    patch_size:
+    - 64
+    - 64
+    - 1
 logging:
-  log_dir: ./tests/output/cs_reconstruction
-  log_interval: 1
+  sinks:
+    dir: ./tests/output/cs_reconstruction
+  intervals:
+    log: 1
 loss:
   reconstruction:
     loss_type: l1
@@ -37,9 +41,11 @@ model:
   out_channels: 2
   spatial_dims: 2
 optimization:
-  learning_rate: 0.0001
-  optimizer_type: adamw
-  use_amp: false
+  optimizer:
+    type: adamw
+    learning_rate: 0.0001
+  precision:
+    enabled: false
 physics:
   compressed_sensing:
     acceleration_factor: 4.0
@@ -61,8 +67,9 @@ objectives:
     lambda_l1: 1.0
 validation:
   enabled: true
-  eval_interval: 2
 
+  schedule:
+    interval_steps: 2
 workflow:
   regime: mri_structural
   task: reconstruction

@@ -87,13 +87,12 @@ class TestLossBuilder:
         config.losses.reconstruction.lambda_ms_ssim = 0.0
         config.losses.reconstruction.lambda_frequency = 0.0
         config.losses.reconstruction.lambda_weighted_kspace_l1 = 0.0
-        config.losses.reconstruction.lambda_kspace = 0.0
         config.losses.reconstruction.lambda_smooth_l1 = 0.0
         config.losses.reconstruction.lambda_energy_conservation = 0.0
         config.losses.reconstruction.lambda_phase_consistency = 0.0
         config.losses.reconstruction.lambda_magnitude_consistency = 0.0
         config.losses.reconstruction.lambda_phase_mismapping = 0.0
-        config.losses.reconstruction.lambda_frequency_domain = 0.0
+        config.losses.reconstruction.lambda_frequency_domain_consistency = 0.0
         config.losses.reconstruction.lambda_frequency_weighted_l1_kspace = 0.0
         config.losses.reconstruction.lambda_background_suppression = 0.0
         config.losses.reconstruction.spatial_losses_use_fourier_bridge = False
@@ -156,6 +155,7 @@ class TestLossBuilder:
         mock_config.losses.gan.lambda_adv = 1.0
         mock_config.losses.gan.enable_gradient_penalty = False
         mock_config.losses.gan.enable_feature_matching = False
+        mock_config.losses.gan.scale_critic_loss_by_lambda_adv = True
         mock_config.training.strategy_class = "gan_training"
         declare_build_set({"adversarial": 1.0})
 
@@ -168,6 +168,14 @@ class TestLossBuilder:
         # It might also be called for the strategy ("gan_standard" etc)
         calls = [args[0] for args, kwargs in mock_create_loss.call_args_list]
         assert "gan_composite" in calls
+        composite = next(k for a, k in mock_create_loss.call_args_list if a[0] == "gan_composite")
+        assert composite["critic_loss_weight"] is None
+
+        mock_create_loss.reset_mock()
+        mock_config.losses.gan.scale_critic_loss_by_lambda_adv = False
+        LossBuilder(mock_config, "cpu").build_adversarial_losses().build()
+        composite = next(k for a, k in mock_create_loss.call_args_list if a[0] == "gan_composite")
+        assert composite["critic_loss_weight"] == 1.0
 
     def test_introspection(self, mock_config, declare_build_set):
         declare_build_set({"l1": 1.0})

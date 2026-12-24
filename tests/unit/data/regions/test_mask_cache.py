@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import re
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -85,6 +86,39 @@ def _cache(tmp_path, file_id="v") -> RegionMaskCache:
             volumes=(_qc(file_id),),
         ),
     )
+
+
+class TestOneReadPerVolume:
+    def test_the_slices_of_one_volume_cost_one_decode(self, tmp_path, monkeypatch) -> None:
+        import spectramr.data.readers as readers
+
+        _write(tmp_path)
+        cache, real, calls = _cache(tmp_path), readers.read, []
+        monkeypatch.setattr(readers, "read", lambda *a, **k: calls.append(1) or real(*a, **k))
+        first = cache.labels("v", 0)
+        for s in range(3):
+            cache.labels("v", s)
+        assert len(calls) == 2 and torch.equal(first, cache.labels("v", 0))  # version, then labels
+
+    def test_a_rewritten_volume_is_read_again(self, tmp_path) -> None:
+        _write(tmp_path)
+        cache = _cache(tmp_path)
+        before = cache.labels("v", 0)
+        _write(tmp_path, vol=torch.full_like(_label_volume(), FS_THALAMUS))
+        assert not torch.equal(cache.labels("v", 0), before)
+
+    def test_the_decoded_volumes_are_bounded(self, tmp_path) -> None:
+        from spectramr.data.regions import mask_cache as mod
+
+        for i in range(mod._VOLUMES_KEPT + 3):
+            _write(tmp_path, f"v{i}.h5")
+        report = RegionCacheReport(
+            cache_dir=tmp_path, qc_floor=0.65, max_drop_rate=0.2, volumes=(_qc("v0"),)
+        )
+        cache = RegionMaskCache(tmp_path, report)
+        for i in range(mod._VOLUMES_KEPT + 3):
+            cache.labels(f"v{i}", 0)
+        assert len(cache._volumes) == mod._VOLUMES_KEPT
 
 
 class TestRoundTrip:
@@ -405,3 +439,22 @@ class TestLoadRegionCache:
         _write(tmp_path, "vol_a")
         with pytest.raises(FileNotFoundError, match=re.escape("report.json")):
             load_region_cache(tmp_path)
+
+
+class TestWriteVolumeCacheAtomic:
+    """The label cache is published through atomic_publish, never straight to its final name."""
+
+    def test_the_cache_file_is_published_through_atomic_publish(self, tmp_path, monkeypatch) -> None:
+        from spectramr.data.regions import mask_cache as mod
+        from spectramr.shared.utils.safe_io import atomic_publish as real
+
+        calls: list[Path] = []
+
+        def spy(filepath, write):
+            calls.append(Path(filepath))
+            real(filepath, write)
+
+        monkeypatch.setattr(mod, "atomic_publish", spy)
+        _write(tmp_path, "v.h5")
+        assert calls == [tmp_path / "v.npz"]
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["v.npz"]

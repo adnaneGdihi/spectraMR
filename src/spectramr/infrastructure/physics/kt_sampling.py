@@ -13,86 +13,54 @@ disjoint from :class:`~spectramr.infrastructure.physics.sampling_registry.Sampli
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 
 import torch
 
+from spectramr.core.native_extension import extension_submodule
 
-def _gaussian_log_density(grid: tuple[int, ...], sigma: float) -> torch.Tensor:
-    axes = [torch.linspace(-1.0, 1.0, n) for n in grid]
-    r2 = sum(g**2 for g in torch.meshgrid(*axes, indexing="ij"))
-    return -r2 / (2 * sigma**2)
-
-
-def _centre_box(grid: tuple[int, ...], fraction: float) -> torch.Tensor:
-    box = torch.zeros(grid, dtype=torch.bool)
-    index = []
-    for n in grid:
-        width = max(1, round(n * fraction))
-        start = n // 2 - width // 2
-        index.append(slice(start, start + width))
-    box[tuple(index)] = True
-    return box
+masks = extension_submodule("the k-t masks", "masks", ("kt_batch",))
 
 
 def kt_variable_density_mask(
     shape: tuple[int, ...],
     acceleration: float,
     *,
+    seed: int,
     grid_ndim: int = 2,
     center_fraction: float = 0.08,
     sigma: float = 0.3,
-    generator: torch.Generator | None = None,
+    device: torch.device | str = "cpu",
 ) -> torch.Tensor:
     """Gaussian variable-density k-t mask with a fully sampled centre.
 
     Every grid frame (one per leading index, e.g. ``(E, T)``) gets exactly
     ``round(N / acceleration)`` samples, ``N`` the grid size: the centre box, then
     points drawn without replacement with probability proportional to a Gaussian
-    in normalised coordinates (Gumbel top-k), independently per frame.
+    in normalised coordinates (Gumbel top-k), independently per frame, by
+    ``spectramr_io.masks.kt_batch`` on ``device``.
 
     Args:
         shape: ``(*leading, *grid)``; the last ``grid_ndim`` axes are the phase-encode grid.
         acceleration: ``R >= 1``, the same in every frame.
+        seed: stream seed; frame ``f`` draws uniforms ``f * N ...`` of it, so a mask is
+            reproducible from ``(seed, shape)`` on a CPU or a CUDA ``device`` alike.
         grid_ndim: 1 (``ky``) or 2 (``ky, kz``).
         center_fraction: centre box width per grid axis, as a fraction of that axis.
         sigma: Gaussian width in normalised ``[-1, 1]`` coordinates.
-        generator: CPU RNG for reproducible masks.
+        device: where the mask is drawn and returned; the run's accelerator for device-side masks.
 
     Returns:
         Bool tensor of ``shape``.
     """
     if grid_ndim not in (1, 2) or len(shape) < grid_ndim:
         raise ValueError(f"grid_ndim must be 1 or 2 and fit in shape {shape}; got {grid_ndim}")
-    if acceleration < 1.0:
-        raise ValueError(f"acceleration must be >= 1, got {acceleration}")
-    if sigma <= 0.0 or not 0.0 <= center_fraction < 1.0:
-        raise ValueError(
-            f"need sigma > 0 and 0 <= center_fraction < 1; got {sigma}, {center_fraction}"
-        )
-    grid = tuple(shape[len(shape) - grid_ndim :])
-    leading = tuple(shape[: len(shape) - grid_ndim])
-    n_points = 1
-    for n in grid:
-        n_points *= n
-    budget = round(n_points / acceleration)
-    centre = _centre_box(grid, center_fraction).flatten()
-    n_centre = int(centre.sum())
-    if n_centre > budget:
-        raise ValueError(
-            f"the centre box holds {n_centre} points but R={acceleration} allows {budget} "
-            f"per frame on a {grid} grid; lower center_fraction or acceleration"
-        )
-
-    frames = 1
-    for n in leading:
-        frames *= n
-    uniform = torch.rand((frames, n_points), generator=generator).clamp_(1e-12, 1.0 - 1e-7)
-    keys = _gaussian_log_density(grid, sigma).flatten() - torch.log(-torch.log(uniform))
-    keys = keys.masked_fill(centre, float("inf"))
-    chosen = keys.topk(budget, dim=1).indices
-    mask = torch.zeros((frames, n_points), dtype=torch.bool)
-    mask.scatter_(1, chosen, True)
+    grid = tuple(int(n) for n in shape[len(shape) - grid_ndim :])
+    frames = math.prod(shape[: len(shape) - grid_ndim])
+    mask = masks.kt_batch(
+        grid, acceleration, center_fraction, sigma, frames, int(seed), device=device, dtype=torch.bool
+    )
     return mask.reshape(shape)
 
 

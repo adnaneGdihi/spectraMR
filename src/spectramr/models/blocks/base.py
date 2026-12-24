@@ -14,7 +14,6 @@ class BaseGANBlock(nn.Module, IModel):
     """Base class for all GAN blocks following SOLID principles."""
 
     def __init__(self):
-        """__init__."""
         super().__init__()
 
     @property
@@ -30,20 +29,7 @@ class BaseGANBlock(nn.Module, IModel):
         """Forward pass for the GAN block.
 
         This method must be implemented by all subclasses to define the
-        block's specific behavior.
-
-        forward method for BaseGANBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        block's specific behavior."""
         raise NotImplementedError(
             "Subclasses of BaseGANBlock must implement the `forward` method.",
         )

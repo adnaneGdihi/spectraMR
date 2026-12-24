@@ -25,6 +25,7 @@ from spectramr.infrastructure.training.strategies.teichmuller_cold_diffusion_str
     TeichmullerColdDiffusionStrategy,
 )
 from tests.utils.mock_environment import create_mock_training_env
+from tests.utils.weight_table_stub import weight_table
 
 
 def _simple_model() -> torch.nn.Module:
@@ -45,6 +46,7 @@ def _mock_config(teichmuller: TeichmullerTrainingConfigSchema | None) -> MagicMo
     config.optimization.optimizer.learning_rate = 1e-3
     # schema defaults; bare MagicMock fails StandardOptimizerStepper's raise-on-unknown
     config.optimization.gradient.clip.enabled = False
+    config.optimization.gradient.activation_offload = "none"
     # mixed_precision.py validates amp_dtype; a bare MagicMock fails it
     config.optimization.precision.dtype = "float32"
     config.optimization.gradient.clip.method = "norm"
@@ -207,3 +209,119 @@ def test_schedule_head_checkpoint_keys_and_round_trip() -> None:
     fresh.load_strategy_state_dict(state)
     for key, value in saved.schedule_head.state_dict().items():
         assert torch.equal(fresh.schedule_head.state_dict()[key], value), key
+
+
+def test_infer_refusal_names_the_missing_sampler() -> None:
+    from spectramr.infrastructure.training.strategies.teichmuller_cold_diffusion_strategy import (
+        TeichmullerColdDiffusionStrategy,
+    )
+
+    assert TeichmullerColdDiffusionStrategy.inference_family is None
+    assert "no sampler" in TeichmullerColdDiffusionStrategy.inference_requires
+
+
+# ---------------------------------------------------------------------------
+# Loss ownership: both inline terms are weighted by training.teichmuller, every
+# declared image loss folds onto (restored, target), and a duplicate list entry for
+# the geodesic regulariser is refused instead of being silently re-weighted.
+# ---------------------------------------------------------------------------
+def test_a_declared_image_loss_folds_at_its_weight() -> None:
+    from types import SimpleNamespace
+
+    cfg = TeichmullerTrainingConfigSchema(spatial_size=8, n_steps=6)
+    strategy = _build_strategy(_simple_model(), teichmuller=cfg)
+    generator = strategy.generator_model
+    torch.manual_seed(11)  # an unseeded target made the float32 delta depend on test order
+    target = torch.randn(2, 1, 16, 16)
+    totals = []
+    for losses in ({}, {"hfen": lambda p, t: (p - t).pow(2).mean() + 0.25}):
+        strategy.env = SimpleNamespace(generator=generator, losses=losses)
+        strategy._declared_weights = {"hfen": 0.3}
+        strategy._loss_weight_table = weight_table(strategy._declared_weights)
+        torch.manual_seed(5)
+        totals.append(strategy._compute_losses_impl(input_batch=None, target_batch=target))
+    delta = float(totals[1]["g_total_loss"].detach()) - float(totals[0]["g_total_loss"].detach())
+    assert delta == pytest.approx(0.3 * float(totals[1]["loss_hfen"]), rel=1e-4)
+    # With nothing declared, the objective is exactly the two training-block terms.
+    expected = cfg.lambda_degrade * totals[0]["teich_cold_recon"] + (
+        cfg.lambda_teichmuller * totals[0]["teich_cold_geodesic_smoothness"]
+    )
+    assert float(totals[0]["g_total_loss"].detach()) == pytest.approx(float(expected.detach()))
+
+
+def test_a_listed_teichmuller_geodesic_is_refused() -> None:
+    from spectramr.config.schemas.loss import LossConfigSchema
+
+    cfg = TeichmullerTrainingConfigSchema(spatial_size=8, n_steps=6)
+    model = _simple_model()
+    config = _mock_config(cfg)
+    config.losses = LossConfigSchema(
+        policy={"output_domain": "image"},
+        image_losses=[{"name": "teichmuller_geodesic", "weight": 1.0}],
+    )
+    env = create_mock_training_env(
+        config=config,
+        device="cpu",
+        generator=model,
+        opt_g=torch.optim.SGD(model.parameters(), lr=1e-3),
+    )
+    with pytest.raises(ValueError, match="lambda_teichmuller"):
+        TeichmullerColdDiffusionStrategy(env)
+
+
+def test_a_listed_l1_is_refused() -> None:
+    """A listed l1 would fold onto the pair the inline restoration term already scores."""
+    from spectramr.config.schemas.loss import LossConfigSchema
+
+    cfg = TeichmullerTrainingConfigSchema(spatial_size=8, n_steps=6)
+    model = _simple_model()
+    config = _mock_config(cfg)
+    config.losses = LossConfigSchema(
+        policy={"output_domain": "image"}, image_losses=[{"name": "l1", "weight": 1.0}]
+    )
+    env = create_mock_training_env(
+        config=config,
+        device="cpu",
+        generator=model,
+        opt_g=torch.optim.SGD(model.parameters(), lr=1e-3),
+    )
+    with pytest.raises(ValueError, match="lambda_degrade"):
+        TeichmullerColdDiffusionStrategy(env)
+
+
+def test_validation_scores_the_degraded_target_not_the_loader_input() -> None:
+    cfg = TeichmullerTrainingConfigSchema(spatial_size=8, n_steps=6)
+    strategy = _build_strategy(_simple_model(), teichmuller=cfg)
+
+    class _Computer:
+        def compute(self, pred, target):
+            return {"mse": torch.mean((pred - target) ** 2)}
+
+    strategy._validation_computer = _Computer()
+    target = torch.randn(2, 1, 16, 16)
+    out = strategy.validation_step(torch.full_like(target, 1e6), target)
+    assert torch.isfinite(out["val_mse"]) and out["val_mse"] < 1e3  # input ignored
+    assert "val_teich_cold_recon" in out
+
+
+def test_a_step_forms_mu_for_the_drawn_step_only(monkeypatch) -> None:
+    from spectramr.infrastructure.training.strategies import (
+        teichmuller_cold_diffusion_strategy as mod,
+    )
+
+    cfg = TeichmullerTrainingConfigSchema(spatial_size=16, mu_t_max=0.7)
+    strategy = _build_strategy(_simple_model(), teichmuller=cfg)
+    strategy._loss_weight_table = weight_table({})
+    real, used = mod.teichmuller_mu_schedule, []
+
+    def spy(mu0, mu_t_end, r):
+        used.append(r.detach())
+        return real(mu0, mu_t_end, r)
+
+    monkeypatch.setattr(mod, "teichmuller_mu_schedule", spy)
+    x = torch.rand(2, 1, 16, 16)
+    torch.manual_seed(3)
+    strategy._compute_losses_impl(x, x, 0)
+    torch.manual_seed(3)
+    step = torch.randint(0, strategy.n_steps, (1,))
+    assert torch.equal(used[0], strategy._sample_schedule(x.device).detach()[step])

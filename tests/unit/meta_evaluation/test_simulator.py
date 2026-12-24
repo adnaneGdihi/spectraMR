@@ -161,7 +161,7 @@ def test_parametric_family_draw_is_trajectory_stable() -> None:
 
 
 @pytest.mark.parametrize(
-    "fn_name", ["degrade_gaussian_noise", "degrade_rician_noise", "degrade_gamma"]
+    "fn_name", ["degrade_gaussian_noise", "degrade_rician_noise_std_scaled", "degrade_gamma"]
 )
 def test_complex_degraders_preserve_phase(fn_name: str) -> None:
     """Magnitude-path degraders must not collapse a complex input to its real part."""

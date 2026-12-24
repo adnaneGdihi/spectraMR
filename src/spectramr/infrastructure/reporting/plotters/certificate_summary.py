@@ -8,8 +8,9 @@ recall lower-bound per pathology class (R4), the McAllester PAC-Bayes
 bound (R5), the validation badge eligibility flag, and the per-gate
 pass/fail strip.
 
-Consumes the JSON artefacts emitted by ``ConformalCalibrationStrategy``
-(under ``certification.<letter>.output_artefact``).
+Consumes ``manifest.certificates`` of a calibrated checkpoint (``certificates=``; the report
+routes it from ``<run>/operations/``) or the JSON artefacts emitted by
+``ConformalCalibrationStrategy`` (``certification.<letter>.output_artefact``).
 
 Uses the shared reporting style (:mod:`infrastructure.reporting.style`)
 + metadata stamper (:mod:`infrastructure.reporting.metadata`) — the
@@ -19,11 +20,12 @@ SSOT for project-wide figure aesthetics.
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from spectramr.infrastructure.reporting.metadata import RunMetadata, stamp_figure, write_sidecar
-from spectramr.infrastructure.reporting.style import use_default_style, save_plot
+from spectramr.infrastructure.reporting.metadata import RunMetadata, stamp_figure
+from spectramr.infrastructure.reporting.style import save_plot, use_default_style
 
 
 def _safe_load(path: str | Path | None) -> dict[str, Any] | None:
@@ -38,6 +40,23 @@ def _safe_load(path: str | Path | None) -> dict[str, Any] | None:
         return None
 
 
+def _from_manifest(certificates: Mapping[str, Mapping]) -> dict[str, dict[str, Any] | None]:
+    """Panel payloads keyed by panel title: the manifest's certificates and the badge they feed."""
+    from spectramr.infrastructure.reporting.validation_badge import (
+        PRODUCIBLE_GATES,
+        ValidationBadge,
+    )
+
+    badge = ValidationBadge.from_manifest_certificates(certificates, PRODUCIBLE_GATES)
+    return {
+        "R1 — Conformal coverage": dict(certificates.get("r1_conformal") or {}) or None,
+        "R2 — CHD slack": dict(certificates.get("r2_chd") or {}) or None,
+        "R4 — Pathology recall": dict(certificates.get("pathology_recall") or {}) or None,
+        "R5 — PAC-Bayes bound": dict(certificates.get("pac_bayes") or {}) or None,
+        "V.3 — Eligibility flag": badge.to_dict(),
+    }
+
+
 def render_certificate_summary(
     out_path: str | Path,
     r1_path: str | Path | None = None,
@@ -49,6 +68,7 @@ def render_certificate_summary(
     formats: tuple[str, ...] | None = None,
     dpi: int = 600,
     metadata: RunMetadata | None = None,
+    certificates: Mapping[str, Mapping] | None = None,
 ) -> Path:
     """Render the 2×3 certificate-summary figure to PNG.
 
@@ -59,13 +79,17 @@ def render_certificate_summary(
 
     use_default_style()
 
-    payloads = {
-        "R1 — Conformal coverage": _safe_load(r1_path),
-        "R2 — CHD slack": _safe_load(r2_path),
-        "R4 — Pathology recall": _safe_load(r4_path),
-        "R5 — PAC-Bayes bound": _safe_load(r5_path),
-        "V.3 — Eligibility flag": _safe_load(badge_path),
-    }
+    payloads = (
+        _from_manifest(certificates)
+        if certificates is not None
+        else {
+            "R1 — Conformal coverage": _safe_load(r1_path),
+            "R2 — CHD slack": _safe_load(r2_path),
+            "R4 — Pathology recall": _safe_load(r4_path),
+            "R5 — PAC-Bayes bound": _safe_load(r5_path),
+            "V.3 — Eligibility flag": _safe_load(badge_path),
+        }
+    )
 
     fig, axes = plt.subplots(2, 3, figsize=(14, 8))
     fig.suptitle(title, fontsize=14)

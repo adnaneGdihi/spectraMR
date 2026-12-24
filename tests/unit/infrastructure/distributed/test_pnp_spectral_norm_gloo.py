@@ -18,6 +18,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from spectramr.config.schemas.training.base import PnPTrainingConfigSchema
+
 torch = pytest.importorskip("torch")
 
 pytestmark = pytest.mark.unit
@@ -45,7 +47,9 @@ def _config() -> MagicMock:
         seed=0,
         model_fields_set=set(),
         model_extra={},
-        pnp=SimpleNamespace(enabled=True, spectral_norm_iters=1, denoiser_lipschitz_constant=1.0),
+        pnp=PnPTrainingConfigSchema(
+            enabled=True, spectral_norm_iters=1, denoiser_lipschitz_constant=1.0
+        ),
     )
     return config
 

@@ -22,9 +22,17 @@ READOUT = 64
 TIMESTEPS = 8
 
 #: One R per rung, as every arm in this cohort declares. The process reads this
-#: rather than ``get_acceleration_schedule()``, which reports a linear ramp
-#: regardless of what the arm asked for (#2114).
+#: rather than a linear ramp between 1 and max_accel, which ignores what the arm
+#: asked for (#2114).
 LADDER = [1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 10.0, 16.0]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _private_cache_root(tmp_path_factory):
+    """Builds read and write a private build cache, never the user's."""
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("SPECTRAMR_CACHE_ROOT", str(tmp_path_factory.mktemp("offgrid_cache")))
+        yield
 
 
 def _process(**overrides) -> NonCartesianSpokeProcess:
@@ -127,17 +135,11 @@ def test_the_trajectory_graph_does_not_move_with_the_rung() -> None:
     assert torch.equal(first, second), "the trajectory changed when a rung was drawn"
 
 
-def test_grid_data_consistency_raises_rather_than_pinning_interpolated_bins() -> None:
-    """Planted violation for the silent-fallback shape (non-negotiable 3).
-
-    A grid DC layer handed this process's output would pin gridded values as if
-    they had been measured. Returning a no-op mask would hide that; raising is
-    the contract.
-    """
+def test_process_declares_no_grid_data_consistency() -> None:
+    """A grid DC layer would pin interpolated bins as if they had been measured."""
     process = _process()
     assert process.supports_grid_data_consistency is False
-    with pytest.raises(NotImplementedError, match="off-grid"):
-        process.apply_data_consistency(torch.zeros(1), torch.zeros(1), torch.zeros(1))
+    assert not hasattr(process, "apply_data_consistency")
 
 
 def test_the_reverse_step_has_bins_to_reveal_at_every_transition() -> None:
@@ -277,8 +279,8 @@ def test_a_spoke_count_that_collapses_two_rungs_raises() -> None:
 def test_an_arm_without_a_declared_ladder_raises() -> None:
     """The spoke budget is num_spokes / R, so R must be the declared one.
 
-    Falling back to ``get_acceleration_schedule()`` would silently acquire a
-    ladder the arm never asked for (#2114).
+    Falling back to a linear ramp would silently acquire a ladder the arm never
+    asked for (#2114).
     """
     with pytest.raises(ValueError, match="needs an explicit"):
         _process(schedule_kwargs={})
@@ -351,7 +353,7 @@ class TestLogScaledKspace:
 
     @staticmethod
     def _pair(rung: int):
-        from spectramr.data.transforms.normalization import compress_kspace_log
+        from spectramr.data.normalization.kspace_log import compress_kspace_log
 
         x_linear = fft2c(_phantom(batch=1, channels=2)) * 40.0
         linear, flagged = _process(), _process(kspace_log_scaled=True)
@@ -371,14 +373,15 @@ class TestLogScaledKspace:
 
     @pytest.mark.parametrize("rung", [0, 3, 7])
     def test_x_t_is_the_compressed_linear_degradation(self, rung: int) -> None:
-        from spectramr.data.transforms.normalization import compress_kspace_log
+        from spectramr.data.normalization.kspace_log import compress_kspace_log
 
         x_t_lin, _, x_t_flag, _ = self._pair(rung)
-        torch.testing.assert_close(x_t_flag, compress_kspace_log(x_t_lin), rtol=1e-4, atol=1e-4)
+        # The log1p/expm1 round trip's ~1e-3 sample error passes through the CG solve.
+        torch.testing.assert_close(x_t_flag, compress_kspace_log(x_t_lin), rtol=1e-3, atol=1e-3)
 
     def test_without_the_flag_compressed_input_gives_a_different_degradation(self) -> None:
         """The defect: degrading the compressed plane is not compressing the degradation."""
-        from spectramr.data.transforms.normalization import compress_kspace_log
+        from spectramr.data.normalization.kspace_log import compress_kspace_log
 
         x_linear = fft2c(_phantom(batch=1, channels=2)) * 40.0
         t = torch.tensor([7])
@@ -389,3 +392,12 @@ class TestLogScaledKspace:
 
     def test_the_flag_defaults_off(self) -> None:
         assert _process().kspace_log_scaled is False
+
+
+def test_the_reverse_loop_reveals_spoke_coverage_not_the_cartesian_cascade() -> None:
+    """``cascade_batch_masks`` is what the reverse loop reads; it used to be the parent's
+    Cartesian ``density_nested`` cascade, so reveals ignored the spokes."""
+    process = _process()
+    t = torch.arange(TIMESTEPS)
+    masks = process.cascade_batch_masks(t, IM, torch.device("cpu"))
+    torch.testing.assert_close(masks[:, 0], process.grid_coverage)

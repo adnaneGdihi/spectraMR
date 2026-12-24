@@ -17,12 +17,14 @@ from torch import Tensor
 
 from spectramr.infrastructure.physics.degradations._common import _generator
 from spectramr.infrastructure.physics.degradations.blocks.volume_fields import smooth_random_field
-from spectramr.infrastructure.physics.degradations.catalogue.motion_timing import (
-    check_input,
-    run_as_volume,
-)
+from spectramr.infrastructure.physics.degradations.catalogue.motion_timing import check_input
 from spectramr.infrastructure.physics.degradations.geometry import AcquisitionGeometry
-from spectramr.infrastructure.physics.digital_twin_simulator import (
+from spectramr.infrastructure.physics.degradations.native_call import (
+    NativeDomain,
+    call_native,
+    native_axis,
+)
+from spectramr.infrastructure.physics.digital_twin.kspace_phase import (
     DEFAULT_CHI_PPM,
     chemical_shift_pixels,
 )
@@ -103,12 +105,12 @@ def chemical_shift_phase_volume(
     return x * gain
 
 
+@native_axis("chemical_shift_phase", domain=NativeDomain.KEEP_REAL)
 def degrade_chemical_shift_phase(x: Tensor, theta: float, seed: int = 0, **kwargs) -> Tensor:
-    """2-D kernel: ``x`` ``(B, C, H, W)`` as a one-slice volume."""
-    fat_map = kwargs.pop("fat_map", None)
-    if fat_map is not None:
-        kwargs["fat_map"] = fat_map.unsqueeze(2)
-    return run_as_volume(chemical_shift_phase_volume, x, theta, seed, None, **kwargs)
+    """2-D kernel on ``(B, C, H, W)``, run by spectramr_io; ``fat_map`` is ``(B or 1, 1, H, W)``."""
+    if kwargs.get("fat_map") is None:
+        kwargs.pop("fat_map", None)
+    return call_native("chemical_shift_phase", x, theta, seed, **kwargs)
 
 
 def chemical_shift_phase_condition(

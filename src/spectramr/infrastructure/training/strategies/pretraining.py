@@ -8,19 +8,28 @@ from typing import Any, ClassVar
 
 import torch
 
+from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.core.module_utils import unwrap_model
+from spectramr.core.seeding import generator_from_seed
+from spectramr.infrastructure.builders.leaf.adapter_builders import apply_pre_loss_target
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
 from spectramr.infrastructure.physics.sampling import MaskGenerator, MaskType
 from spectramr.infrastructure.training.contexts import TrainingEnvironment
+from spectramr.models.capabilities import StrategyCapabilities
 from spectramr.models.losses.computers import UnifiedMAELossComputer
 
 from .base import BaseTrainingStrategy
+from .mixins.utils import interleave_complex_channels
 from .patch_masking import create_patch_mask
-from .rng_streams import rank_seeded_generator
-
-#: Validation masks are fixed per validation sample: seed = base + batch_idx * stride + i.
-_VAL_MASK_SEED = 42
-_VAL_MASK_STRIDE = 1 << 16
+from .rng_streams import strategy_generator, validation_sample_seeds
+from .validation_windowing import (
+    crop_to,
+    pad_to,
+    padded_extent,
+    tile_batch,
+    tile_grid,
+    untile_batch,
+)
 
 
 def kspace_masked_input(
@@ -169,6 +178,14 @@ class MAEPretrainingStrategy(BaseTrainingStrategy):
         - Xie et al. (2022): An Empirical Study of Training Self-Supervised Vision Transformers
     """
 
+    validation_skips_input_preparation = (
+        "validation masks the loaded target as the MAE objective does; the loaded input is not the model input"
+    )
+
+    capabilities = StrategyCapabilities(paradigm="ssl", lifecycle_stage=LifecycleStage.PRETRAIN)
+
+    inference_family: ClassVar[str | None] = "mae"
+
     #: The training-mask stream: one per rank, carried through the checkpoint.
     checkpointed_streams: ClassVar[tuple[str, ...]] = ("_mask_rng",)
 
@@ -177,16 +194,11 @@ class MAEPretrainingStrategy(BaseTrainingStrategy):
         env: TrainingEnvironment | None = None,
         **kwargs: object,
     ) -> None:
-        """__init__.
-
-        Args:
-            env (Optional[TrainingEnvironment]): Description.
-        """
         super().__init__(env=env, **kwargs)
 
         # Initialize strategy-specific components using unified loss computer
         self.loss_computer = UnifiedMAELossComputer(config=self.config, device=self.device)
-        self._mask_rng = rank_seeded_generator(int(self.config.run.seed))
+        self._mask_rng = strategy_generator("strategy_rng", "mae_mask")
         self._setup_strategy_specific_components()
 
     def _mae_masking(self) -> tuple[str, float, int]:
@@ -222,27 +234,28 @@ class MAEPretrainingStrategy(BaseTrainingStrategy):
             gen_kwargs["disable_spatial_masking"] = True
             return kspace_masked_input(images, seeds, mask_ratio)
         if getattr(unwrap_model(self.env.generator), "owns_spatial_masking", False):
+            if seeds is None:
+                seeds = torch.randint(0, 2**31 - 1, (1,), generator=self._mask_rng).tolist()
+            # The model's own mask draw: one seed, or one per row on the validation path.
+            gen_kwargs["mask_seed"] = int(seeds[0]) if len(seeds) == 1 else [int(s) for s in seeds]
             return images
-        stream = self._mask_rng if seeds is None else torch.Generator().manual_seed(int(seeds[0]))
         height, width = images.shape[-2:]
         mask = create_patch_mask(
-            images.shape[0], height, width, patch_size, mask_ratio, images.device, stream
+            images.shape[0],
+            height,
+            width,
+            patch_size,
+            mask_ratio,
+            images.device,
+            self._mask_rng if seeds is None else None,
+            None if seeds is None else [generator_from_seed(int(s)) for s in seeds],
         )
         mask = mask.view(images.shape[0], *([1] * (images.dim() - 3)), height, width)
         return images.masked_fill(mask, 0.0)
 
     def _setup_strategy_specific_components(self) -> None:
         """Initialize MAE-specific components and perform validation."""
-        self._verify_strategy_config(
-            expected_modes=(
-                "self_supervised",
-                "ssl_pretraining",
-                "ssl",
-                "mae",
-                "mae_pretraining",
-                "reconstruction",
-            ),
-        )
+        self._verify_strategy_config()
         self._log_config_features(self.logging_service)
 
     def _compute_losses_impl(
@@ -267,16 +280,8 @@ class MAEPretrainingStrategy(BaseTrainingStrategy):
         Returns:
             Dictionary of loss tensors.
         """
-        # Handle both batch formats via the SSOT seam (rather than re-reading
-        # raw kwargs): _resolve_legacy_batch checks kwargs["batch"] then
-        # input_batch.
-        resolved = self._resolve_legacy_batch(input_batch, kwargs)
-        if isinstance(resolved, dict) and "target" in resolved:
-            # MAE uses batch dict format: 'target' is the High-Res image
-            input_batch = resolved["target"]
-        else:
-            # Use target_batch as input for MAE (self-supervised on high-res images)
-            input_batch = target_batch
+        # Self-supervised on the high-res image: the adapter-chained target_batch is the input.
+        input_batch = target_batch
 
         # The target is the clean image, captured before masking overwrites the
         # generator input; a corrupted target makes the identity map optimal (pitfall #20).
@@ -319,6 +324,35 @@ class MAEPretrainingStrategy(BaseTrainingStrategy):
 
         return self._loss_dict_reuse
 
+    def _tile_validation_input(
+        self, x: torch.Tensor
+    ) -> tuple[torch.Tensor, tuple[int, int] | None, tuple[int, int] | None]:
+        """Cut a whole slice into the generator's fixed ``img_size`` tiles, one tile per sample.
+
+        The position embedding is sized to ``img_size``, so a larger slice cannot go through
+        the network whole. A slice that is not a multiple of ``img_size`` is zero-padded
+        bottom and right; the caller crops the output back to the slice before grading. Each
+        tile carries its own mask, so the tiles are independent samples. Returns
+        ``(tiles, grid, slice_hw)``; ``grid`` and ``slice_hw`` are None when not tiled.
+        """
+        size = getattr(unwrap_model(self.env.generator), "img_size", None)
+        if size is None:
+            # No declared size: nothing to tile to, so the slice goes through as it is.
+            return x, None, None
+        img_h, img_w, img_d = (int(s) for s in size)
+        if x.ndim == 4 and img_d == 1 and tuple(x.shape[-2:]) != (img_h, img_w):
+            slice_hw = (int(x.shape[-2]), int(x.shape[-1]))
+            padded = (padded_extent(slice_hw[0], img_h), padded_extent(slice_hw[1], img_w))
+            grid = tile_grid(padded, (img_h, img_w))
+            return tile_batch(pad_to(x, padded), (img_h, img_w)), grid, slice_hw
+        expected = (img_h, img_w) if img_d == 1 else (img_h, img_w, img_d)
+        if tuple(x.shape[2:]) != expected:
+            raise ValueError(
+                f"MAE validation input {tuple(x.shape[2:])} does not match the model img_size "
+                f"{expected}, and only 2-D slices are tiled."
+            )
+        return x, None, None
+
     @torch.no_grad()
     def validation_step(
         self,
@@ -344,6 +378,11 @@ class MAEPretrainingStrategy(BaseTrainingStrategy):
 
         # MAE uses target as both input and reconstruction target.
         # Fall back to input if target is None (e.g. unlabelled SSL data).
+        if target_data is not None:
+            # base.train_step hands the loss the chained target, which MAE masks and fits.
+            target_data = interleave_complex_channels(
+                apply_pre_loss_target(getattr(self, "adapter_chains", None) or {}, target_data)
+            )
         source = target_data if target_data is not None else input_data
         if source is None:
             # Last resort: val_batch itself might be a raw tensor
@@ -356,14 +395,15 @@ class MAEPretrainingStrategy(BaseTrainingStrategy):
                 )
 
         input_batch = source.to(self.device, non_blocking=True)
+        batch_size = int(input_batch.shape[0])
+        input_batch, grid, slice_hw = self._tile_validation_input(input_batch)
 
         # Metrics grade against the clean image, captured before masking (pitfall #20).
         mae_target = input_batch
 
         gen_kwargs: dict[str, Any] = {}
-        seeds = [
-            _VAL_MASK_SEED + batch_idx * _VAL_MASK_STRIDE + i for i in range(input_batch.shape[0])
-        ]
+        # Keyed by each row's (file_id, slice_index), so a row's mask is the same at any batch size.
+        seeds = validation_sample_seeds("mae_mask", val_batch, input_batch.shape[0])
         input_batch = self._masked_generator_input(input_batch, seeds, gen_kwargs)
 
         self.env.generator.eval()
@@ -376,6 +416,11 @@ class MAEPretrainingStrategy(BaseTrainingStrategy):
             reconstruction = outputs[0]
         else:
             reconstruction = outputs
+
+        if grid is not None:
+            # Crop the padding off before anything is graded.
+            reconstruction = crop_to(untile_batch(reconstruction, batch_size, grid), slice_hw)
+            mae_target = crop_to(untile_batch(mae_target, batch_size, grid), slice_hw)
 
         # Standardized Metric Computation
         # ``validation`` is optional, so this must be guarded -- the shape every

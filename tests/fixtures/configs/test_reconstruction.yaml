@@ -7,17 +7,20 @@ checkpoint:
   save_on_epoch: true
 config_version: '5.0'
 data:
-  batch_size: 2
   dataset_type: synthetic
-  num_workers: 0
-  patch_size:
-  - 64
-  - 64
-  - 1
-  use_async_dataloader: false
+  loader:
+    batch_size: 2
+    num_workers: 0
+  sampling:
+    patch_size:
+    - 64
+    - 64
+    - 1
 logging:
-  log_dir: ./tests/output/reconstruction
-  log_interval: 1
+  sinks:
+    dir: ./tests/output/reconstruction
+  intervals:
+    log: 1
 loss:
   reconstruction:
     lambda_l1: 1.0
@@ -44,12 +47,14 @@ model:
   out_channels: 1
   spatial_dims: 2
 optimization:
-  learning_rate: 0.0001
   lr_scheduler_strategy: cosine
-  optimizer_type: adamw
-  use_amp: false
   warmup_steps: 0
-  weight_decay: 0.0001
+  optimizer:
+    type: adamw
+    learning_rate: 0.0001
+    weight_decay: 0.0001
+  precision:
+    enabled: false
 task: reconstruction
 training:
   epochs: 1
@@ -63,8 +68,9 @@ objectives:
     lambda_l1: 1.0
 validation:
   enabled: true
-  eval_interval: 2
 
+  schedule:
+    interval_steps: 2
 workflow:
   regime: mri_structural
   task: reconstruction

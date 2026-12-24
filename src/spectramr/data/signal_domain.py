@@ -15,6 +15,8 @@ how ``PhysicsSynchronization`` came to apply a second forward FFT to it
 
 from __future__ import annotations
 
+from spectramr.config.schemas.enums import OutputDomain
+
 #: ``dataset_type`` values that serve raw (multi-coil) k-space.
 #:
 #: Membership is the union of this set and a ``"kspace" in <type>`` substring
@@ -33,10 +35,17 @@ KSPACE_DATASET_TYPES: frozenset[str] = frozenset(
         "fastmri_multicoil",
         # Phase-contrast slices: input/target are multicoil k-space per encoding.
         "flow_synthetic",
+        # Multicoil samples off the grid; the target is an image.
+        "noncartesian_samples",
     }
 )
 
-__all__ = ["KSPACE_DATASET_TYPES", "is_kspace_dataset_type"]
+__all__ = [
+    "IMAGE_DOMAIN_COIL_MODES",
+    "KSPACE_DATASET_TYPES",
+    "is_complex_kspace_input",
+    "is_kspace_dataset_type",
+]
 
 
 def is_kspace_dataset_type(dataset_type: str | None) -> bool:
@@ -53,3 +62,42 @@ def is_kspace_dataset_type(dataset_type: str | None) -> bool:
         return False
     name = str(dataset_type)
     return "kspace" in name or name in KSPACE_DATASET_TYPES
+
+
+#: Coil modes whose output is one real magnitude image, not complex coil data; the dataset
+#: serves an image in them whatever its ``dataset_type`` says.
+IMAGE_DOMAIN_COIL_MODES: frozenset[str] = frozenset({"rss_image", "magnitude"})
+
+
+def is_complex_kspace_input(
+    dataset_type: str | None,
+    coil_processing_mode: str | None,
+    *,
+    coil_combine_pending: bool = False,
+    declared_output: str | None = None,
+) -> bool:
+    """Whether the served input is complex k-space at the chain position asked about.
+
+    ``rss_image`` collapses the coils to a real magnitude before the augmentation
+    and sync block, unless the combine is still pending there (it runs after the
+    loader's masking, so the input is still multi-coil complex k-space). The
+    augmentation block, the ``PhysicsSynchronization`` gate and predict's
+    interleaving all ask this one question; predict runs after every combine, so
+    it passes ``coil_combine_pending=False``.
+
+    Args:
+        dataset_type: The ``data.dataset_type`` value.
+        coil_processing_mode: The arm's ``coils.processing_mode``.
+        coil_combine_pending: Whether the ``rss_image`` combine has not yet run at
+            this position.
+        declared_output: The arm's ``data.domain.output``; a k-space value makes a
+            route that is not k-space by type (``preprocessed``) serve k-space.
+
+    Returns:
+        ``True`` when the input there is complex k-space, so intensity, artifact and
+        spatial transforms see complex data and a forward FFT must not be applied.
+    """
+    declares_kspace = declared_output is not None and OutputDomain(declared_output).serves_kspace
+    if not (declares_kspace or is_kspace_dataset_type(dataset_type)):
+        return False
+    return coil_combine_pending or coil_processing_mode not in IMAGE_DOMAIN_COIL_MODES

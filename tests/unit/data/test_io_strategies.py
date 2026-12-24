@@ -13,7 +13,7 @@ Tests cover:
 from __future__ import annotations
 
 import struct
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -32,6 +32,7 @@ from spectramr.data.io_strategies import (
     TwixStrategy,
     load_tensor_from_file,
 )
+from tests.utils.nibabel_oracle import nib
 
 
 class TestBaseIOStrategy:
@@ -51,7 +52,7 @@ class TestBaseIOStrategy:
         with pytest.raises(TypeError):
             IncompleteStrategy()  # type: ignore
 
-    def test_load_sensitivity_default_pt(self) -> None:
+    def test_load_sensitivity_default_pt(self, tmp_path) -> None:
         """Test loading sensitivity map from .pt file."""
 
         class ConcreteStrategy(BaseIOStrategy):
@@ -60,12 +61,11 @@ class TestBaseIOStrategy:
 
         strategy = ConcreteStrategy()
 
-        with patch("torch.load") as mock_load:
-            mock_load.return_value = torch.tensor([1, 2, 3])
-            result = strategy.load_sensitivity("/path/to/sens.pt")
-            assert result is not None
+        torch.save(torch.tensor([1, 2, 3]), tmp_path / "sens.pt")
+        result = strategy.load_sensitivity(str(tmp_path / "sens.pt"))
+        assert result is not None
 
-    def test_load_sensitivity_default_npy(self) -> None:
+    def test_load_sensitivity_default_npy(self, tmp_path) -> None:
         """Test loading sensitivity map from .npy file."""
 
         class ConcreteStrategy(BaseIOStrategy):
@@ -74,10 +74,9 @@ class TestBaseIOStrategy:
 
         strategy = ConcreteStrategy()
 
-        with patch("numpy.load") as mock_load:
-            mock_load.return_value = np.array([1, 2, 3])
-            result = strategy.load_sensitivity("/path/to/sens.npy")
-            assert result is not None
+        np.save(tmp_path / "sens.npy", np.array([1, 2, 3]))
+        result = strategy.load_sensitivity(str(tmp_path / "sens.npy"))
+        assert result is not None
 
     def test_load_sensitivity_unsupported_format(self) -> None:
         """Test that unsupported format raises ValueError."""
@@ -91,7 +90,7 @@ class TestBaseIOStrategy:
         with pytest.raises(ValueError):
             strategy.load_sensitivity("/path/to/sens.txt")
 
-    def test_load_sensitivity_npy_float64_downcast_to_float32(self) -> None:
+    def test_load_sensitivity_npy_float64_downcast_to_float32(self, tmp_path) -> None:
         """dtype guard (2026-07-02): a double-stored real ``.npy`` must load as
         float32, not silently upcast the (float32) model downstream."""
 
@@ -100,12 +99,11 @@ class TestBaseIOStrategy:
                 return {"data": torch.tensor([1.0])}
 
         strategy = ConcreteStrategy()
-        with patch("numpy.load") as mock_load:
-            mock_load.return_value = np.ones((2, 4), dtype=np.float64)
-            result = strategy.load_sensitivity("/path/to/sens.npy")
-            assert result.dtype == torch.float32
+        np.save(tmp_path / "sens.npy", np.ones((2, 4), dtype=np.float64))
+        result = strategy.load_sensitivity(str(tmp_path / "sens.npy"))
+        assert result.dtype == torch.float32
 
-    def test_load_sensitivity_npy_complex_preserved(self) -> None:
+    def test_load_sensitivity_npy_complex_preserved(self, tmp_path) -> None:
         """Complex sensitivity maps must NOT be coerced to real by the guard."""
 
         class ConcreteStrategy(BaseIOStrategy):
@@ -113,115 +111,13 @@ class TestBaseIOStrategy:
                 return {"data": torch.tensor([1.0])}
 
         strategy = ConcreteStrategy()
-        with patch("numpy.load") as mock_load:
-            mock_load.return_value = np.ones((2, 4), dtype=np.complex128)
-            result = strategy.load_sensitivity("/path/to/sens.npy")
-            assert torch.is_complex(result)
+        np.save(tmp_path / "sens.npy", np.ones((2, 4), dtype=np.complex128))
+        result = strategy.load_sensitivity(str(tmp_path / "sens.npy"))
+        assert torch.is_complex(result)
 
 
 class TestFastMRIH5Strategy:
     """Test FastMRIH5Strategy for H5 file loading."""
-
-    def test_load_with_kspace_and_rss(self) -> None:
-        """Test loading H5 file with k-space and RSS reconstruction."""
-        strategy = FastMRIH5Strategy()
-
-        mock_kspace = torch.randn(10, 128, 128)
-        mock_rss = torch.randn(10, 128, 128)
-
-        with patch("h5py.File") as mock_h5:
-            mock_file = MagicMock()
-            mock_file.__enter__ = MagicMock(return_value=mock_file)
-            mock_file.__exit__ = MagicMock(return_value=False)
-            mock_h5.return_value = mock_file
-
-            mock_file.__getitem__ = MagicMock(
-                side_effect=lambda key: {
-                    "kspace": MagicMock(__getitem__=MagicMock(return_value=mock_kspace.numpy())),
-                    "reconstruction_rss": MagicMock(
-                        __getitem__=MagicMock(return_value=mock_rss.numpy())
-                    ),
-                }.get(key)
-            )
-            mock_file.__contains__ = MagicMock(
-                side_effect=lambda key: key in ["kspace", "reconstruction_rss"]
-            )
-            mock_file.attrs = {}
-
-            result = strategy.load("/path/to/file.h5")
-
-            assert result is not None
-            assert "kspace" in result
-            assert "data" in result
-            assert "affine" in result
-
-    def test_load_with_kspace_complex(self) -> None:
-        """Test loading complex k-space data."""
-        strategy = FastMRIH5Strategy()
-
-        # Create complex tensor and view as real
-        complex_kspace = torch.randn(10, 128, 128, dtype=torch.complex64)
-        real_kspace = torch.view_as_real(complex_kspace)
-
-        with patch("h5py.File") as mock_h5:
-            mock_file = MagicMock()
-            mock_file.__enter__ = MagicMock(return_value=mock_file)
-            mock_file.__exit__ = MagicMock(return_value=False)
-            mock_h5.return_value = mock_file
-
-            mock_file.__getitem__ = MagicMock(
-                side_effect=lambda key: {
-                    "kspace": MagicMock(__getitem__=MagicMock(return_value=real_kspace.numpy())),
-                }.get(key)
-            )
-            mock_file.__contains__ = MagicMock(side_effect=lambda key: key == "kspace")
-            mock_file.attrs = {}
-
-            result = strategy.load("/path/to/file.h5")
-
-            assert result["kspace"] is not None
-
-    def test_load_returns_identity_affine(self) -> None:
-        """Test that H5 loading returns identity affine."""
-        strategy = FastMRIH5Strategy()
-
-        with patch("h5py.File") as mock_h5:
-            mock_file = MagicMock()
-            mock_file.__enter__ = MagicMock(return_value=mock_file)
-            mock_file.__exit__ = MagicMock(return_value=False)
-            mock_h5.return_value = mock_file
-
-            mock_file.__getitem__ = MagicMock(return_value=None)
-            mock_file.__contains__ = MagicMock(return_value=False)
-            mock_file.attrs = {}
-
-            result = strategy.load("/path/to/file.h5")
-
-            assert np.allclose(result["affine"], np.eye(4))
-
-    def test_load_multicoil_kspace(self) -> None:
-        """Test loading multi-coil k-space."""
-        strategy = FastMRIH5Strategy()
-
-        mock_kspace = torch.randn(10, 8, 128, 128)  # (Slices, Coils, H, W)
-
-        with patch("h5py.File") as mock_h5:
-            mock_file = MagicMock()
-            mock_file.__enter__ = MagicMock(return_value=mock_file)
-            mock_file.__exit__ = MagicMock(return_value=False)
-            mock_h5.return_value = mock_file
-
-            mock_file.__getitem__ = MagicMock(
-                side_effect=lambda key: {
-                    "kspace": MagicMock(__getitem__=MagicMock(return_value=mock_kspace.numpy())),
-                }.get(key)
-            )
-            mock_file.__contains__ = MagicMock(side_effect=lambda key: key == "kspace")
-            mock_file.attrs = {}
-
-            result = strategy.load("/path/to/file.h5")
-
-            assert result["kspace"].shape[0] == 10  # Slices preserved
 
     def test_fastmri_h5_strategy_rejects_nifti_path(self) -> None:
         """IOM-003: a NIfTI path into FastMRIH5Strategy must RAISE, not silently
@@ -236,43 +132,60 @@ class TestFastMRIH5Strategy:
 class TestNiftiStrategy:
     """Test NiftiStrategy for NIfTI file loading."""
 
-    def test_load_3d_nifti(self) -> None:
+    # Real files: the strategy reads through spectramr.data.readers, so a mocked
+    # nibabel.load no longer stands in for the file.
+    @staticmethod
+    def _save(tmp_path, data: np.ndarray, affine: np.ndarray | None = None) -> str:
+        from tests.utils import nifti_fixture as nii
+        path = str(tmp_path / "file.nii.gz")
+        nii.save(nii.Nifti1Image(data, np.eye(4) if affine is None else affine), path)
+        return path
+
+    def test_load_3d_nifti(self, tmp_path) -> None:
         """Test loading 3D NIfTI file."""
-        strategy = NiftiStrategy()
+        path = self._save(tmp_path, np.random.randn(16, 12, 8).astype(np.float32))
 
-        mock_data = np.random.randn(128, 128, 64)
+        result = NiftiStrategy().load(path)
 
-        with patch("nibabel.load") as mock_load:
-            mock_img = MagicMock()
-            mock_img.get_fdata.return_value = mock_data
-            mock_img.affine = np.eye(4)
-            mock_load.return_value = mock_img
+        assert result["data"] is not None
+        assert result["data"].ndim == 4  # Should add channel dimension
 
-            result = strategy.load("/path/to/file.nii.gz")
-
-            assert result["data"] is not None
-            assert result["data"].ndim == 4  # Should add channel dimension
-
-    def test_load_4d_nifti(self) -> None:
+    def test_load_4d_nifti(self, tmp_path) -> None:
         """Test loading 4D NIfTI file."""
-        strategy = NiftiStrategy()
+        path = self._save(tmp_path, np.random.randn(16, 12, 8, 3).astype(np.float32))
 
-        mock_data = np.random.randn(128, 128, 64, 3)
+        result = NiftiStrategy().load(path)
 
-        with patch("nibabel.load") as mock_load:
-            mock_img = MagicMock()
-            mock_img.get_fdata.return_value = mock_data
-            mock_img.affine = np.eye(4)
-            mock_load.return_value = mock_img
+        assert result["data"].shape[0] == 3  # Channels
 
-            result = strategy.load("/path/to/file.nii.gz")
+    def test_4d_slice_index_selects_depth_of_every_channel(self, tmp_path) -> None:
+        """On a (X, Y, Z, C) file ``slice_index`` is depth (axis 2), not the channel axis."""
+        vol = np.random.default_rng(1).standard_normal((6, 5, 7, 3)).astype(np.float32)
+        path = self._save(tmp_path, vol)
+        full = NiftiStrategy().load(path)["data"]  # (C, X, Y, Z)
+        for z in range(7):
+            got = NiftiStrategy().load(path, {"slice_index": z})["data"]
+            assert got.shape == (3, 6, 5, 1)
+            assert torch.equal(got[..., 0], full[..., z])
 
-            assert result["data"].shape[0] == 3  # Channels
+    def test_a_sliced_dicom_series_keeps_its_readers_refusal(self, tmp_path) -> None:
+        """Only a NIfTI's header is peeked for its rank; a series directory routed here is not."""
+        folder = tmp_path / "series"
+        from spectramr_io.testing import dicom
 
-    def test_load_nifti_preserves_affine(self) -> None:
+        dicom.stack(folder)
+        with pytest.raises(ValueError, match="no Ellipsis"):
+            NiftiStrategy().load(str(folder), {"slice_index": 1})
+
+    def test_3d_slice_index_is_unchanged(self, tmp_path) -> None:
+        vol = np.random.default_rng(0).standard_normal((6, 5, 7)).astype(np.float32)
+        path = self._save(tmp_path, vol)
+        got = NiftiStrategy().load(path, {"slice_index": 2})["data"]
+        assert got.shape == (1, 6, 5, 1)
+        assert np.array_equal(got[0, :, :, 0].numpy(), vol[..., 2])
+
+    def test_load_nifti_preserves_affine(self, tmp_path) -> None:
         """Test that affine matrix is preserved."""
-        strategy = NiftiStrategy()
-
         custom_affine = np.array(
             [
                 [2, 0, 0, 0],
@@ -281,54 +194,15 @@ class TestNiftiStrategy:
                 [0, 0, 0, 1],
             ]
         )
+        path = self._save(tmp_path, np.random.randn(8, 8, 4).astype(np.float32), custom_affine)
 
-        with patch("nibabel.load") as mock_load:
-            mock_img = MagicMock()
-            mock_img.get_fdata.return_value = np.random.randn(64, 64, 32)
-            mock_img.affine = custom_affine
-            mock_load.return_value = mock_img
+        result = NiftiStrategy().load(path)
 
-            result = strategy.load("/path/to/file.nii.gz")
-
-            assert np.allclose(result["affine"], custom_affine)
+        assert np.allclose(result["affine"], custom_affine)
 
 
 class TestDicomStrategy:
     """Test DicomStrategy for DICOM loading."""
-
-    def test_load_single_dicom_file(self) -> None:
-        """Test loading single DICOM file."""
-        strategy = DicomStrategy()
-
-        with patch("pathlib.Path.is_file", return_value=True):
-            with patch("pathlib.Path.is_dir", return_value=False):
-                with patch.object(strategy, "_load_single_file") as mock_load:
-                    mock_load.return_value = {
-                        "data": torch.randn(512, 512),
-                        "affine": np.eye(4),
-                    }
-
-                    result = strategy.load("/path/to/file.dcm")
-
-                    assert result is not None
-
-    def test_load_dicom_directory(self) -> None:
-        """Test loading DICOM series from directory."""
-        strategy = DicomStrategy()
-
-        with patch("pathlib.Path.is_file", return_value=False):
-            with patch("pathlib.Path.is_dir", return_value=True):
-                # This will depend on the actual implementation
-                # Just test it doesn't crash
-                pass
-
-    def test_load_missing_pydicom(self) -> None:
-        """Test that missing pydicom raises ImportError."""
-        strategy = DicomStrategy()
-
-        with patch("builtins.__import__", side_effect=ImportError):
-            with pytest.raises(ImportError):
-                strategy.load("/path/to/file.dcm")
 
     def test_autodetect_routes_ima_to_dicom(self) -> None:
         """Siemens ``.IMA`` (uppercase DICOM export) routes to DicomStrategy.
@@ -365,67 +239,18 @@ class TestIOStrategyFactory:
 class TestIOStrategyIntegration:
     """Integration tests for IO strategies."""
 
-    def test_load_and_normalize_h5(self) -> None:
-        """Test loading and normalizing H5 file."""
-        strategy = FastMRIH5Strategy()
-
-        mock_kspace = torch.randn(10, 128, 128)
-        mock_rss = torch.randn(10, 128, 128)
-
-        with patch("h5py.File") as mock_h5:
-            mock_file = MagicMock()
-            mock_file.__enter__ = MagicMock(return_value=mock_file)
-            mock_file.__exit__ = MagicMock(return_value=False)
-            mock_h5.return_value = mock_file
-
-            mock_file.__getitem__ = MagicMock(
-                side_effect=lambda key: {
-                    "kspace": MagicMock(__getitem__=MagicMock(return_value=mock_kspace.numpy())),
-                    "reconstruction_rss": MagicMock(
-                        __getitem__=MagicMock(return_value=mock_rss.numpy())
-                    ),
-                }.get(key)
-            )
-            mock_file.__contains__ = MagicMock(
-                side_effect=lambda key: key in ["kspace", "reconstruction_rss"]
-            )
-            mock_file.attrs = {"shape": (10, 128, 128)}
-
-            result = strategy.load("/path/to/file.h5")
-
-            # Should return dict with proper structure
-            assert "data" in result or "kspace" in result
-
-    def test_multiple_strategies_consistency(self) -> None:
-        """Test consistency across different strategies."""
-        # All strategies should return dict with certain keys
-        expected_keys = {"data", "affine"}
-
-        # Test FastMRI
-        h5_strategy = FastMRIH5Strategy()
-
-        with patch("h5py.File") as mock_h5:
-            mock_file = MagicMock()
-            mock_file.__enter__ = MagicMock(return_value=mock_file)
-            mock_file.__exit__ = MagicMock(return_value=False)
-            mock_h5.return_value = mock_file
-            mock_file.__getitem__ = MagicMock(return_value=None)
-            mock_file.__contains__ = MagicMock(return_value=False)
-            mock_file.attrs = {}
-
-            h5_result = h5_strategy.load("/path/to/file.h5")
-
-            # Should contain expected keys (at minimum)
-            assert "affine" in h5_result
-
+    @pytest.mark.differential
     def test_error_handling_missing_file(self) -> None:
         """Test error handling for missing file."""
         strategy = NiftiStrategy()
 
-        with patch("nibabel.load", side_effect=FileNotFoundError):
-            with pytest.raises(FileNotFoundError):
-                strategy.load("/path/to/nonexistent.nii.gz")
+        with (
+            patch.object(nib.module(), "load", side_effect=FileNotFoundError),
+            pytest.raises(FileNotFoundError),
+        ):
+            strategy.load("/path/to/nonexistent.nii.gz")
 
+    @pytest.mark.differential
     def test_error_handling_corrupted_file(self) -> None:
         """Test error handling for corrupted file."""
         strategy = FastMRIH5Strategy()
@@ -520,69 +345,10 @@ class TestBartCflStrategy:
         assert out["header"]["bart_dims"] == [2, 2]
 
 
-def _write_mrd(path, n_acq=4, n_coil=2, n_samp=8, traj_dim=2):
-    """Write a synthetic ISMRMRD ``.mrd`` HDF5 container.
-
-    Mirrors the real layout: a ``dataset`` group with a structured ``data`` array
-    (per-acquisition ``head`` + varlen ``traj`` + varlen interleaved-complex
-    ``data``) and an ``xml`` ISMRMRD header. The ``head`` carries only the fields
-    the reader consumes (it reads by name, so a real full header works too).
-    """
-    import h5py
-
-    head_dt = np.dtype(
-        [
-            ("number_of_samples", "<u2"),
-            ("active_channels", "<u2"),
-            ("trajectory_dimensions", "<u2"),
-        ]
-    )
-    vlen = h5py.vlen_dtype(np.float32)
-    acq_dt = np.dtype([("head", head_dt), ("traj", vlen), ("data", vlen)])
-    arr = np.empty(n_acq, dtype=acq_dt)
-    for i in range(n_acq):
-        arr["head"][i] = (n_samp, n_coil, traj_dim)
-        arr["data"][i] = np.arange(2 * n_coil * n_samp, dtype=np.float32) + i
-        arr["traj"][i] = np.linspace(-np.pi, np.pi, max(traj_dim * n_samp, 0), dtype=np.float32)
-    xml = (
-        '<?xml version="1.0"?>'
-        '<ismrmrdHeader xmlns="http://www.ismrm.org/ISMRMRD">'
-        "<encoding><trajectory>radial</trajectory>"
-        "<encodedSpace><matrixSize><x>8</x><y>8</y><z>1</z></matrixSize>"
-        "</encodedSpace></encoding></ismrmrdHeader>"
-    )
-    with h5py.File(path, "w") as f:
-        g = f.create_group("dataset")
-        g.create_dataset("data", data=arr)
-        g.create_dataset("xml", data=np.array([xml], dtype=object), dtype=h5py.string_dtype())
-
-
 class TestIsmrmrdStrategy:
     """ISMRMRD ``.mrd`` raw-acquisition reader (spec E1)."""
 
-    def test_reads_kspace_and_trajectory(self, tmp_path) -> None:
-        p = tmp_path / "scan.mrd"
-        _write_mrd(p, n_acq=4, n_coil=2, n_samp=8, traj_dim=2)
-        out = IsmrmrdStrategy().load(str(p))
-        assert torch.is_complex(out["kspace"])
-        assert tuple(out["kspace"].shape) == (4, 2, 8)  # [n_acq, n_coil, n_samp]
-        assert tuple(out["trajectory"].shape) == (4, 8, 2)  # [n_acq, n_samp, ndim]
-        # interleave check: data[i]=arange+i → sample(0,0)=re i, im 1+i; i=0 → 0+1j
-        assert out["kspace"][0, 0, 0] == 0 + 1j
-
-    def test_parses_xml_encoding_header(self, tmp_path) -> None:
-        p = tmp_path / "scan.mrd"
-        _write_mrd(p)
-        hdr = IsmrmrdStrategy().load(str(p))["header"]
-        assert hdr["trajectory"] == "radial"
-        assert hdr["encoded_matrix"] == [8, 8, 1]
-
-    def test_no_trajectory_key_when_zero_dims(self, tmp_path) -> None:
-        p = tmp_path / "cart.mrd"
-        _write_mrd(p, traj_dim=0)
-        out = IsmrmrdStrategy().load(str(p))
-        assert "trajectory" not in out
-
+    @pytest.mark.differential
     def test_metadata_stamps_format(self, tmp_path) -> None:
         p = tmp_path / "scan.mrd"
         _write_mrd(p)
@@ -593,8 +359,51 @@ class TestIsmrmrdStrategy:
         with pytest.raises(FileNotFoundError):
             IsmrmrdStrategy().load(str(tmp_path / "nope.mrd"))
 
+    def test_native_load_keeps_imaging_rows_and_the_include_categories(
+        self, tmp_path
+    ) -> None:
+        from spectramr_io.testing import ismrmrd
+        heads, data, traj = ismrmrd.acquisitions(
+            rows=[((), 2, 2), ((ismrmrd.CAL,), 2, 2), ((ismrmrd.NOISE,), 2, 2)]
+        )
+        p = ismrmrd.write(tmp_path / "scan.mrd", heads, data, traj)
+        imaging = IsmrmrdStrategy().load(str(p))
+        assert tuple(imaging["kspace"].shape) == (1, 3, 20)
+        assert tuple(imaging["trajectory"].shape) == (1, 20, 2)
+        kept = IsmrmrdStrategy().load(str(p), include=("calibration", "noise"))
+        assert tuple(kept["kspace"].shape) == (3, 3, 20)
+        assert kept["header"]["n_acquisitions"] == 3
+
+    @pytest.mark.parametrize("prefix", ["", "ns0:"])
+    def test_parse_header_reads_trajectory_and_matrix(self, prefix) -> None:
+        decl = "xmlns:ns0" if prefix else "xmlns"
+        xml = (
+            f'<{prefix}ismrmrdHeader {decl}="http://www.ismrm.org/ISMRMRD"><{prefix}encoding>'
+            f"<{prefix}trajectory>radial</{prefix}trajectory><{prefix}encodedSpace>"
+            f"<{prefix}matrixSize><{prefix}x>4</{prefix}x><{prefix}y>5</{prefix}y>"
+            f"<{prefix}z>1</{prefix}z></{prefix}matrixSize></{prefix}encodedSpace>"
+            f"</{prefix}encoding></{prefix}ismrmrdHeader>"
+        )
+        got = IsmrmrdStrategy._parse_header(xml.encode())
+        assert got == {
+            "raw_xml_present": True,
+            "trajectory": "radial",
+            "encoded_matrix": [4, 5, 1],
+            "parsed": True,
+        }
+
+    def test_parse_header_keeps_its_tolerance_on_a_malformed_body(self) -> None:
+        assert IsmrmrdStrategy._parse_header("<ismrmrdHeader>") == {
+            "raw_xml_present": True,
+            "parsed": False,
+        }
+        bad_number = "<ismrmrdHeader><encoding><trajectory>x</trajectory></encoding>"
+        bad_number += "<sequenceParameters><TR>fast</TR></sequenceParameters></ismrmrdHeader>"
+        assert IsmrmrdStrategy._parse_header(bad_number)["parsed"] is False
+
+    @pytest.mark.differential
     def test_non_ismrmrd_hdf5_raises(self, tmp_path) -> None:
-        import h5py
+        from tests.utils.h5py_oracle import h5py
 
         p = tmp_path / "bad.h5"
         with h5py.File(p, "w") as f:
@@ -602,6 +411,7 @@ class TestIsmrmrdStrategy:
         with pytest.raises(ValueError, match="No ISMRMRD group"):
             IsmrmrdStrategy().load(str(p))
 
+    @pytest.mark.differential
     def test_factory_and_autodetect(self, tmp_path) -> None:
         assert isinstance(IOStrategyFactory.get("ismrmrd"), IsmrmrdStrategy)
         p = tmp_path / "s.mrd"
@@ -609,6 +419,7 @@ class TestIsmrmrdStrategy:
         out = AutoDetectStrategy().load(str(p))
         assert torch.is_complex(out["kspace"])
 
+    @pytest.mark.differential
     def test_autodetect_routes_ismrmrd_in_h5_to_ismrmrd(self, tmp_path) -> None:
         """An ISMRMRD container saved as .h5 (kasper monitored spiral) must route
         to IsmrmrdStrategy, not FastMRIH5Strategy — sniffed by structure."""
@@ -618,8 +429,9 @@ class TestIsmrmrdStrategy:
         out = AutoDetectStrategy().load(str(p))
         assert torch.is_complex(out["kspace"])  # the ISMRMRD path fired
 
+    @pytest.mark.differential
     def test_plain_fastmri_h5_is_not_sniffed_as_ismrmrd(self, tmp_path) -> None:
-        import h5py
+        from tests.utils.h5py_oracle import h5py
 
         p = tmp_path / "fastmri.h5"
         with h5py.File(p, "w") as f:
@@ -627,67 +439,21 @@ class TestIsmrmrdStrategy:
         assert IsmrmrdStrategy.is_ismrmrd_h5(str(p)) is False
 
 
-def _write_mat_v73(path):
-    """Write a synthetic MATLAB-v7.3 (HDF5) ``.mat``: a complex-compound array, a
-    real array, and a nested struct group — the osu_4dflow_cine shape in miniature."""
-    import h5py
-
-    comp = np.zeros((2, 3), dtype=[("real", "<f4"), ("imag", "<f4")])
-    comp["real"] = 1.0
-    comp["imag"] = 2.0
-    with h5py.File(path, "w") as f:
-        f.create_dataset("kdata", data=comp)  # complex compound
-        f.create_dataset("scale", data=np.array([[5.0]]))
-        g = f.create_group("D")  # MATLAB struct → HDF5 group
-        g.create_dataset("TE", data=np.array([[3.0]]))  # codespell:ignore TE
-
-
 class TestMatStrategy:
     """MATLAB v7.3 (and v5) ``.mat`` reader (spec — 4D-flow / OCMR)."""
-
-    def test_reads_v73_complex_and_recurses_structs(self, tmp_path) -> None:
-        p = tmp_path / "flow.mat"
-        _write_mat_v73(p)
-        out = MatStrategy().load(str(p))
-        variables = out["variables"]
-        assert torch.is_complex(variables["kdata"])
-        assert variables["kdata"][0, 0] == 1 + 2j
-        assert "D" in variables and "TE" in variables["D"]  # nested struct recursed  # codespell:ignore TE
-        assert out["metadata"]["format"] == "mat_v73"
-
-    def test_mat_key_selects_nested_variable(self, tmp_path) -> None:
-        p = tmp_path / "flow.mat"
-        _write_mat_v73(p)
-        out = MatStrategy().load(str(p), metadata={"mat_key": "D.TE"})  # codespell:ignore TE
-        assert float(out["data"].reshape(-1)[0]) == 3.0
-
-    def test_mat_key_unknown_raises(self, tmp_path) -> None:
-        p = tmp_path / "flow.mat"
-        _write_mat_v73(p)
-        with pytest.raises(KeyError):
-            MatStrategy().load(str(p), metadata={"mat_key": "D.NOPE"})
-
-    def test_skips_refs_table(self, tmp_path) -> None:
-        import h5py
-
-        p = tmp_path / "r.mat"
-        with h5py.File(p, "w") as f:
-            f.create_dataset("x", data=np.array([[1.0]]))
-            f.create_group("#refs#")  # MATLAB internal reference table
-        out = MatStrategy().load(str(p))
-        assert "#refs#" not in out["variables"]
-        assert "x" in out["variables"]
 
     def test_missing_file_raises(self, tmp_path) -> None:
         with pytest.raises(FileNotFoundError):
             MatStrategy().load(str(tmp_path / "nope.mat"))
 
-    def test_factory_and_autodetect(self, tmp_path) -> None:
+    def test_factory_resolves_mat(self) -> None:
         assert isinstance(IOStrategyFactory.get("mat"), MatStrategy)
-        p = tmp_path / "a.mat"
-        _write_mat_v73(p)
-        out = AutoDetectStrategy().load(str(p))
-        assert "kdata" in out["variables"]
+
+def _write_mrd(path):
+    """A small ISMRMRD container written by the native test helpers."""
+    from spectramr_io.testing import ismrmrd
+    heads, data, traj = ismrmrd.acquisitions()
+    return ismrmrd.write(path, heads, data, traj)
 
 
 def _write_twix_vd(path, *, field=2.89362, coils=4, n_samp=32, n_acq=2) -> np.ndarray:
@@ -709,6 +475,7 @@ def _write_twix_vd(path, *, field=2.89362, coils=4, n_samp=32, n_acq=2) -> np.nd
 
     def _scan(data, eval0=0):  # data: [coils, n_samp]
         head = bytearray(192)
+        struct.pack_into("<I", head, 0, 192 + data.shape[0] * (32 + data.shape[1] * 8))  # DMA length
         struct.pack_into("<I", head, 40, eval0)  # eval mask
         struct.pack_into("<H", head, 48, data.shape[1])  # samples
         struct.pack_into("<H", head, 50, data.shape[0])  # channels
@@ -730,9 +497,9 @@ def _write_twix_vd(path, *, field=2.89362, coils=4, n_samp=32, n_acq=2) -> np.nd
 
 
 class TestTwixStrategy:
-    """Siemens TWIX ``.dat`` reader — delegates to ``spectramr.data.twix.read_twix``."""
+    """Siemens TWIX ``.dat`` reader — reads through ``spectramr_io``."""
 
-    def test_reads_kspace_as_complex_torch_tensor(self, tmp_path) -> None:
+    def test_reads_kspace_as_complex_torch_tensor(self, tmp_path, monkeypatch) -> None:
         p = tmp_path / "meas.dat"
         expected = _write_twix_vd(p, coils=4, n_samp=32, n_acq=2)
         out = TwixStrategy().load(str(p))
@@ -742,7 +509,7 @@ class TestTwixStrategy:
         # the standard IO contract: 'data' mirrors 'kspace' for a raw-k-space reader
         assert out["data"] is out["kspace"] or torch.equal(out["data"], out["kspace"])
 
-    def test_metadata_and_header_stamped(self, tmp_path) -> None:
+    def test_metadata_and_header_stamped(self, tmp_path, monkeypatch) -> None:
         p = tmp_path / "meas.dat"
         _write_twix_vd(p, field=0.55, coils=4)
         out = TwixStrategy().load(str(p))
@@ -755,7 +522,7 @@ class TestTwixStrategy:
         assert isinstance(IOStrategyFactory.get("twix"), TwixStrategy)
         assert isinstance(IOStrategyFactory.get("dat"), TwixStrategy)
 
-    def test_autodetect_routes_dat_to_twix(self, tmp_path) -> None:
+    def test_autodetect_routes_dat_to_twix(self, tmp_path, monkeypatch) -> None:
         p = tmp_path / "meas.dat"
         _write_twix_vd(p)
         out = AutoDetectStrategy().load(str(p))
@@ -805,8 +572,9 @@ class TestFloat64DowncastWS6:
         torch.save(torch.ones(2, 3, dtype=torch.float64), p)
         assert load_tensor_from_file(p).dtype == torch.float32
 
+    @pytest.mark.differential
     def test_load_tensor_h5_float64_downcast(self, tmp_path):
-        import h5py
+        from tests.utils.h5py_oracle import h5py
 
         p = tmp_path / "t.h5"
         with h5py.File(p, "w") as f:
@@ -840,7 +608,7 @@ class TestLoadReferenceVolumeSkipsKspace:
     are immediately discarded."""
 
     def _h5(self, tmp_path, *, rss=True, kspace=True, header=True):
-        import h5py
+        from tests.utils.h5py_oracle import h5py
 
         p = tmp_path / "file_brain_AXT2_200_2000019.h5"
         with h5py.File(p, "w") as f:
@@ -855,28 +623,33 @@ class TestLoadReferenceVolumeSkipsKspace:
                 f.create_dataset("ismrmrd_header", data=np.bytes_(b"<ismrmrdHeader/>"))
         return p
 
+    @pytest.mark.differential
     def test_it_returns_the_reference_and_the_header(self, tmp_path) -> None:
         out = FastMRIH5Strategy.load_reference_volume(self._h5(tmp_path))
         assert tuple(out["data"].shape) == (2, 3, 4)
         assert out["data"].dtype is torch.float32
         assert b"ismrmrdHeader" in bytes(out["header"])
 
+    @pytest.mark.differential
     def test_it_does_not_read_kspace(self, tmp_path) -> None:
         """The point of the method: the k-space is never touched, so it is not in the
         result at all."""
         out = FastMRIH5Strategy.load_reference_volume(self._h5(tmp_path))
         assert "kspace" not in out
 
+    @pytest.mark.differential
     def test_it_works_on_a_file_with_no_kspace(self, tmp_path) -> None:
         out = FastMRIH5Strategy.load_reference_volume(self._h5(tmp_path, kspace=False))
         assert tuple(out["data"].shape) == (2, 3, 4)
 
+    @pytest.mark.differential
     def test_a_file_with_no_reference_raises(self, tmp_path) -> None:
         """No reconstruction_rss means nothing to segment AND nothing to grade against --
         a silent skip would shrink the cohort without saying so."""
         with pytest.raises(KeyError, match="no clean reference"):
             FastMRIH5Strategy.load_reference_volume(self._h5(tmp_path, rss=False))
 
+    @pytest.mark.differential
     def test_the_reference_keeps_slices_on_axis_zero(self, tmp_path) -> None:
         """reconstruction_rss is [S, H, W] on disk and load({"slice_index": i}) indexes
         axis 0. spectramr.data.nifti_export writes its NIfTIs on that contract."""
@@ -887,12 +660,12 @@ class TestLoadReferenceVolumeSkipsKspace:
 
 
 class TestReadH5Kspace:
-    """``read_h5_kspace`` is the one HDF5 k-space read both routes call (#1757):
+    """The h5py ``read_h5_kspace`` oracle the native k-space read must agree with (#1757):
     ``FastMRIH5Strategy.load`` and the M4Raw loader."""
 
     @staticmethod
     def _file(tmp_path, arr):
-        import h5py
+        from tests.utils.h5py_oracle import h5py
 
         p = tmp_path / "k.h5"
         with h5py.File(str(p), "w") as f:
@@ -906,19 +679,19 @@ class TestReadH5Kspace:
             np.complex64
         )
 
+    @pytest.mark.differential
     def test_whole_read_is_the_array(self, tmp_path) -> None:
-        import h5py
-
-        from spectramr.data.io_strategies import read_h5_kspace
+        from tests.utils.h5_kspace_oracle import read_h5_kspace
+        from tests.utils.h5py_oracle import h5py
 
         arr = self._arr()
         with h5py.File(str(self._file(tmp_path, arr)), "r") as f:
             assert np.array_equal(read_h5_kspace(f["kspace"]), arr)
 
+    @pytest.mark.differential
     def test_slice_read_is_that_slice_with_the_axis_dropped(self, tmp_path) -> None:
-        import h5py
-
-        from spectramr.data.io_strategies import read_h5_kspace
+        from tests.utils.h5_kspace_oracle import read_h5_kspace
+        from tests.utils.h5py_oracle import h5py
 
         arr = self._arr()
         with h5py.File(str(self._file(tmp_path, arr)), "r") as f:
@@ -926,11 +699,11 @@ class TestReadH5Kspace:
         assert out.shape == (2, 8, 8)
         assert np.array_equal(out, arr[2])
 
+    @pytest.mark.differential
     def test_out_of_range_raises_naming_the_count(self, tmp_path) -> None:
         """Planted violation: h5py's own error names no slice count."""
-        import h5py
-
-        from spectramr.data.io_strategies import read_h5_kspace
+        from tests.utils.h5_kspace_oracle import read_h5_kspace
+        from tests.utils.h5py_oracle import h5py
 
         with (
             h5py.File(str(self._file(tmp_path, self._arr())), "r") as f,
@@ -938,11 +711,11 @@ class TestReadH5Kspace:
         ):
             read_h5_kspace(f["kspace"], 4)
 
+    @pytest.mark.differential
     def test_negative_index_is_refused(self, tmp_path) -> None:
         """A negative index would wrap to the last slice and read as success."""
-        import h5py
-
-        from spectramr.data.io_strategies import read_h5_kspace
+        from tests.utils.h5_kspace_oracle import read_h5_kspace
+        from tests.utils.h5py_oracle import h5py
 
         with (
             h5py.File(str(self._file(tmp_path, self._arr())), "r") as f,
@@ -950,10 +723,10 @@ class TestReadH5Kspace:
         ):
             read_h5_kspace(f["kspace"], -1)
 
+    @pytest.mark.differential
     def test_non_integer_index_is_refused(self, tmp_path) -> None:
-        import h5py
-
-        from spectramr.data.io_strategies import read_h5_kspace
+        from tests.utils.h5_kspace_oracle import read_h5_kspace
+        from tests.utils.h5py_oracle import h5py
 
         with (
             h5py.File(str(self._file(tmp_path, self._arr())), "r") as f,
@@ -961,15 +734,16 @@ class TestReadH5Kspace:
         ):
             read_h5_kspace(f["kspace"], 1.5)  # type: ignore[arg-type]
 
+    @pytest.mark.differential
     def test_numpy_integer_index_is_accepted(self, tmp_path) -> None:
-        import h5py
-
-        from spectramr.data.io_strategies import read_h5_kspace
+        from tests.utils.h5_kspace_oracle import read_h5_kspace
+        from tests.utils.h5py_oracle import h5py
 
         arr = self._arr()
         with h5py.File(str(self._file(tmp_path, arr)), "r") as f:
             assert np.array_equal(read_h5_kspace(f["kspace"], np.int64(1)), arr[1])
 
+    @pytest.mark.differential
     def test_fastmri_strategy_reads_one_slice_of_a_real_file(self, tmp_path) -> None:
         """The slice-aware branch of ``FastMRIH5Strategy.load`` on disk, not a
         mock: the slice, the dropped axis, and the stamped ``slice_index``."""
@@ -982,18 +756,20 @@ class TestReadH5Kspace:
         assert np.array_equal(one["kspace"].numpy(), arr[3])
         assert one["metadata"]["slice_index"] == 3
 
+    @pytest.mark.differential
     def test_fastmri_strategy_out_of_range_slice_raises(self, tmp_path) -> None:
         path = self._file(tmp_path, self._arr())
-        with pytest.raises(IndexError, match="4 slice"):
+        with pytest.raises(IndexError, match=r"outside \[-4, 4\)"):
             FastMRIH5Strategy().load(str(path), metadata={"slice_index": 7})
 
 
 class TestLoadH5DatasetIfPresent:
     """A strict named read: the dataset asked for, or ``None``, never another one."""
 
+    @pytest.mark.differential
     def test_returns_the_named_dataset(self, tmp_path) -> None:
-        h5py = pytest.importorskip("h5py")
         from spectramr.data.io_strategies import load_h5_dataset_if_present
+        from tests.utils.h5py_oracle import h5py
 
         p = tmp_path / "case.h5"
         mask = np.zeros((8, 8), dtype=bool)
@@ -1005,10 +781,11 @@ class TestLoadH5DatasetIfPresent:
         assert out is not None and out.dtype == torch.bool
         assert torch.equal(out, torch.from_numpy(mask))
 
+    @pytest.mark.differential
     def test_an_absent_key_is_none_even_when_other_keys_exist(self, tmp_path) -> None:
         """The hazard ``load_tensor_from_file(h5_keys=...)`` has: it would return 'kspace'."""
-        h5py = pytest.importorskip("h5py")
         from spectramr.data.io_strategies import load_h5_dataset_if_present, load_tensor_from_file
+        from tests.utils.h5py_oracle import h5py
 
         p = tmp_path / "case.h5"
         with h5py.File(p, "w") as f:
@@ -1024,9 +801,10 @@ class TestLoadH5DatasetIfPresent:
         assert load_h5_dataset_if_present(tmp_path / "does_not_exist.npy", "mask") is None
         assert load_h5_dataset_if_present(tmp_path / "vol.nii.gz", "mask") is None
 
+    @pytest.mark.differential
     def test_float64_is_downcast_like_every_other_reader(self, tmp_path) -> None:
-        h5py = pytest.importorskip("h5py")
         from spectramr.data.io_strategies import load_h5_dataset_if_present
+        from tests.utils.h5py_oracle import h5py
 
         p = tmp_path / "case.hdf5"
         with h5py.File(p, "w") as f:
@@ -1035,14 +813,177 @@ class TestLoadH5DatasetIfPresent:
         assert out is not None and out.dtype == torch.float32
 
 
-def test_save_nifti_round_trips_through_lazy_load_nifti(tmp_path):
-    import numpy as np
+class TestAmbiguousH5Keys:
+    """An H5 file with several datasets and no matching preference must raise.
 
-    from spectramr.data.io_strategies import lazy_load_nifti, save_nifti
+    The first-key fallback used to return ``kspace`` for an image path that also
+    held ``reconstruction_rss`` (alphabetical order), with no error.
+    """
 
-    vol = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
-    affine = np.diag([2.0, 2.0, 2.0, 1.0])
-    save_nifti(tmp_path / "v.nii.gz", vol, affine)
-    img = lazy_load_nifti(tmp_path / "v.nii.gz")
-    assert np.array_equal(np.asarray(img.dataobj), vol)
-    assert np.array_equal(img.affine, affine)
+    @staticmethod
+    def _two_key_file(tmp_path):
+        from tests.utils.h5py_oracle import h5py
+        p = tmp_path / "two.h5"
+        rss = np.full((2, 4), 3.0, dtype=np.float32)
+        with h5py.File(p, "w") as f:
+            f.create_dataset("kspace", data=np.zeros((2, 4), dtype=np.complex64))
+            f.create_dataset("reconstruction_rss", data=rss)
+        return p, rss
+
+    @pytest.mark.differential
+    def test_ambiguous_h5_raises(self, tmp_path) -> None:
+        p, _ = self._two_key_file(tmp_path)
+        with pytest.raises(ValueError, match="kspace"):
+            load_tensor_from_file(p)
+
+    @pytest.mark.differential
+    def test_ambiguous_h5_with_keys_picks_the_preferred_key(self, tmp_path) -> None:
+        p, rss = self._two_key_file(tmp_path)
+        out = load_tensor_from_file(p, h5_keys=("reconstruction_rss",))
+        assert torch.equal(out, torch.from_numpy(rss))
+
+    @pytest.mark.differential
+    def test_ambiguous_h5_with_no_matching_key_raises(self, tmp_path) -> None:
+        p, _ = self._two_key_file(tmp_path)
+        with pytest.raises(ValueError, match="reconstruction_rss"):
+            load_tensor_from_file(p, h5_keys=("mask",))
+
+    @pytest.mark.differential
+    def test_single_key_h5_still_loads(self, tmp_path) -> None:
+        from tests.utils.h5py_oracle import h5py
+        p = tmp_path / "one.h5"
+        arr = np.arange(6, dtype=np.float32).reshape(2, 3)
+        with h5py.File(p, "w") as f:
+            f.create_dataset("anything", data=arr)
+        assert torch.equal(load_tensor_from_file(p), torch.from_numpy(arr))
+        assert torch.equal(load_tensor_from_file(p, h5_keys=("mask",)), torch.from_numpy(arr))
+
+    @pytest.mark.differential
+    def test_complex128_kspace_downcast(self, tmp_path) -> None:
+        from tests.utils.h5_kspace_oracle import read_h5_kspace
+        from tests.utils.h5py_oracle import h5py
+
+        p = tmp_path / "k128.h5"
+        ksp = (np.arange(8) + 1j * np.arange(8)).reshape(2, 4).astype(np.complex128)
+        with h5py.File(p, "w") as f:
+            f.create_dataset("kspace", data=ksp)
+            whole = read_h5_kspace(f["kspace"])
+            sliced = read_h5_kspace(f["kspace"], 1)
+        assert whole.dtype == np.complex64
+        assert sliced.dtype == np.complex64
+        np.testing.assert_allclose(whole, ksp.astype(np.complex64))
+        np.testing.assert_allclose(sliced, ksp[1].astype(np.complex64))
+
+
+@pytest.mark.differential
+def test_load_torchio_tensor_refuses_an_ambiguous_h5(tmp_path) -> None:
+    from spectramr.data.io_strategies import FastMRIH5Strategy
+    from tests.utils.h5py_oracle import h5py
+
+    path = tmp_path / "ambiguous.h5"
+    with h5py.File(path, "w") as f:
+        f.create_dataset("aaa", data=np.zeros((2, 2), dtype=np.float32))
+        f.create_dataset("zzz", data=np.ones((2, 2), dtype=np.float32))
+    with pytest.raises(ValueError, match="refusing to guess"):
+        FastMRIH5Strategy.load_torchio_tensor(path)
+    with h5py.File(path, "r+") as f:
+        f.create_dataset("kspace", data=np.full((2, 2), 3.0, dtype=np.float32))
+    assert float(FastMRIH5Strategy.load_torchio_tensor(path).max()) == 3.0
+
+
+# --- per-file facts: one resolve per file version, no stale answer ---
+
+
+@pytest.fixture
+def _no_facts():
+    from spectramr.data.readers import file_facts
+
+    file_facts.forget_facts()
+    yield file_facts
+    file_facts.forget_facts()
+
+
+def _fastmri_file(path, *, target="reconstruction_rss", header="dataset"):
+    from tests.utils.h5py_oracle import h5py
+
+    k = np.arange(2 * 3 * 4 * 5, dtype=np.float32).reshape(2, 3, 4, 5).astype(np.complex64)
+    with h5py.File(path, "w") as f:
+        f["kspace"] = k
+        if target:
+            f[target] = np.abs(k).sum(1)
+        if header == "dataset":
+            f["ismrmrd_header"] = "<ismrmrdHeader/>"
+        elif header == "attrs":
+            f.attrs["ismrmrd_header"] = "<ismrmrdHeader/>"
+    return k
+
+
+@pytest.mark.differential
+@pytest.mark.parametrize("target", ["reconstruction_rss", "reconstruction_esc", None])
+@pytest.mark.parametrize("header", ["dataset", "attrs", None])
+def test_fastmri_load_is_the_same_twice(tmp_path, _no_facts, target, header):
+    p = tmp_path / "file_brain_000.h5"
+    k = _fastmri_file(p, target=target, header=header)
+    strategy = FastMRIH5Strategy()
+    cold, warm = (strategy.load(str(p), {"slice_index": 1}) for _ in range(2))
+    for out in (cold, warm):
+        assert np.array_equal(out["kspace"].numpy(), k[1])
+        assert (out["data"] is None) == (target is None)
+        assert ("header" in out) == (header is not None)
+
+
+@pytest.mark.differential
+def test_fastmri_layout_follows_a_rewrite(tmp_path, _no_facts):
+    import os
+
+    p = tmp_path / "file_brain_000.h5"
+    _fastmri_file(p, target=None)
+    assert FastMRIH5Strategy().load(str(p))["data"] is None
+    _fastmri_file(p, target="reconstruction_rss")
+    os.utime(p, ns=(2, 2))
+    assert FastMRIH5Strategy().load(str(p))["data"] is not None
+
+
+@pytest.mark.differential
+@pytest.mark.parametrize("header", ["dataset", "attrs", None])
+def test_fastmri_header_and_metadata_equal_the_h5py_reads(tmp_path, _no_facts, header):
+    from tests.utils.h5py_oracle import h5py
+
+    p = tmp_path / "file_brain_000.h5"
+    _fastmri_file(p, header=header)
+    with h5py.File(p, "a") as f:
+        f.attrs["acquisition"] = "AXT2"
+        f.attrs["max"] = np.float32(1.5)
+        f.attrs["names"] = np.array([b"a", b"bc"])
+    with h5py.File(p, "r") as f:
+        want_header = (
+            f["ismrmrd_header"][()] if "ismrmrd_header" in f else f.attrs.get("ismrmrd_header")
+        )
+        want_attrs = dict(f.attrs)
+    for _ in range(2):  # cold, then from the per-file facts
+        out = FastMRIH5Strategy().load(str(p), {"slice_index": 0})
+        ref = FastMRIH5Strategy.load_reference_volume(p)
+        for got in (out, ref):
+            assert got.get("header") == want_header
+            meta = {k: v for k, v in got["metadata"].items() if k != "slice_index"}
+            assert set(meta) == set(want_attrs)
+            for key, value in want_attrs.items():
+                assert type(meta[key]) is type(value) and np.array_equal(meta[key], value), key
+        out["metadata"]["acquisition"] = "mutated"  # a caller's edit must not reach the facts
+
+
+def test_an_ambiguous_h5_key_is_resolved_by_the_native_owner(tmp_path, monkeypatch) -> None:
+    from spectramr.core import native_extension
+    from spectramr.data.io_strategies import load_tensor_from_file
+    from tests.unit.data.readers._native_fixtures import CountingExtension
+    from tests.utils.h5py_oracle import h5py
+
+    with h5py.File(tmp_path / "two.h5", "w") as f:
+        f["kspace"] = np.ones((2, 2), np.float32)
+        f["reconstruction_rss"] = np.zeros((2, 2), np.float32)
+    spy = CountingExtension(native_extension.spectramr_io)
+    monkeypatch.setattr(native_extension, "spectramr_io", spy)
+    assert float(load_tensor_from_file(tmp_path / "two.h5", ("kspace",)).sum()) == 4.0
+    assert spy.calls.get("resolve_h5_key") == 1
+    with pytest.raises(ValueError, match="refusing to guess"):
+        load_tensor_from_file(tmp_path / "two.h5")

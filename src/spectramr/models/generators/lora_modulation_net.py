@@ -41,7 +41,7 @@ class LoRAModulationNet(nn.Module):
         in_channels: int = 1,
         out_channels: int = 1,
         width: int = 48,
-        n_blocks: int = 3,
+        num_blocks: int = 3,
         lora_rank: int = 4,
         kernel_size: int = 3,
         freeze_field: bool = False,
@@ -51,8 +51,8 @@ class LoRAModulationNet(nn.Module):
             raise ValueError(
                 f"LoRAModulationNet is magnitude-only (1->1); got in={in_channels}, out={out_channels}."
             )
-        if n_blocks < 1:
-            raise ValueError(f"n_blocks must be >= 1; got {n_blocks}.")
+        if num_blocks < 1:
+            raise ValueError(f"num_blocks must be >= 1; got {num_blocks}.")
         if not isinstance(freeze_field, bool):
             raise ValueError(f"freeze_field must be a bool; got {type(freeze_field).__name__}.")
         self.lora_rank = int(lora_rank)
@@ -69,11 +69,11 @@ class LoRAModulationNet(nn.Module):
             return FieldConditionedLoRAConv2d(cin, cout, k, rank=self.lora_rank, field_dim=2)
 
         self.lift = _lora(1, width)
-        self.block_convs = nn.ModuleList(_lora(width, width) for _ in range(2 * n_blocks))
-        self.norms = nn.ModuleList(nn.GroupNorm(min(8, width), width) for _ in range(2 * n_blocks))
+        self.block_convs = nn.ModuleList(_lora(width, width) for _ in range(2 * num_blocks))
+        self.norms = nn.ModuleList(nn.GroupNorm(min(8, width), width) for _ in range(2 * num_blocks))
         self.act = nn.SiLU()
         self.head = _lora(width, 1, k=1)
-        self.n_blocks = int(n_blocks)
+        self.n_blocks = int(num_blocks)
 
     def lora_rank_fraction(self) -> float:
         """Compliance bound r / max-rank(W) for the dominant width->width convs.

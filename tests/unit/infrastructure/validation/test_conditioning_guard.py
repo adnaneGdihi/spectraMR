@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from spectramr.infrastructure.validation.config_health_checker import ConfigHealthChecker
 
 
@@ -81,3 +83,51 @@ def test_passing_message_is_honest_about_runtime_propagation(monkeypatch):
     assert "consumed" not in r.message  # no over-claim of runtime consumption
     assert "supported by the strategy" in r.message
     assert "mechanism-fires guard" in r.message
+
+
+def _enabled_cfg(sources, strategy_class="field_cocycle"):
+    return SimpleNamespace(
+        model=SimpleNamespace(conditioning=SimpleNamespace(enabled=True, sources=sources)),
+        training=SimpleNamespace(strategy_class=strategy_class, training_mode=None),
+    )
+
+
+def test_real_strategy_rejects_a_source_it_does_not_consume():
+    # Planted: severity_vec is a registered encoder that field_cocycle never populates.
+    r = ConfigHealthChecker().check_conditioning_sources_supported(_enabled_cfg(["severity_vec"]))
+    assert not r.passed and r.severity == "error"
+    assert "severity_vec" in r.message and "field_strength" in r.message
+
+
+def test_real_strategy_accepts_a_source_it_consumes():
+    r = ConfigHealthChecker().check_conditioning_sources_supported(
+        _enabled_cfg(["field_strength", "contrast_id"])
+    )
+    assert r.passed
+
+
+def test_strategy_resolution_is_reached_and_not_swallowed(monkeypatch):
+    # The resolver was once called on the class, raising a TypeError that a bare except hid.
+    import spectramr.infrastructure.training.strategy_factory as sf
+
+    seen = []
+
+    def _boom(self, config):
+        seen.append(config)
+        raise TypeError("planted defect in our own code")
+
+    monkeypatch.setattr(sf.TrainingStrategyFactory, "get_strategy_class", _boom)
+    cfg = _enabled_cfg(["field_strength"])
+    with pytest.raises(TypeError, match="planted defect"):
+        ConfigHealthChecker().check_conditioning_sources_supported(cfg)
+    assert seen == [cfg]
+
+
+def test_unresolvable_strategy_enforces_source_validity_only():
+    checker = ConfigHealthChecker()
+    assert checker.check_conditioning_sources_supported(
+        _enabled_cfg(["field_strength"], strategy_class="no_such_strategy")
+    ).passed
+    assert not checker.check_conditioning_sources_supported(
+        _enabled_cfg(["made_up"], strategy_class="no_such_strategy")
+    ).passed

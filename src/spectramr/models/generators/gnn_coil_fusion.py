@@ -58,7 +58,6 @@ class GNNCoilFusion(GraphUNetGenerator):
         out_channels: int = 2,
         hidden_dim: int = 64,
         depth: int = 3,
-        **kwargs,
     ):
         """Initialize GNN Coil Fusion.
 
@@ -77,9 +76,4 @@ class GNNCoilFusion(GraphUNetGenerator):
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "gnn_coil_fusion"

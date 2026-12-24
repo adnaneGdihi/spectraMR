@@ -118,3 +118,37 @@ def test_unflatten_1d_to_spatial_rejects_non_3d() -> None:
     x = torch.randn(2, 3, 4, 5)
     with pytest.raises(ValueError, match=r"3-D tensor"):
         Unflatten1DtoSpatial()(x, h=4, w=5)
+
+
+@pytest.mark.parametrize(("axis", "shape"), [(2, (2, 3, 4, 5, 6)), (-1, (2, 3, 5, 6, 4))])
+def test_gather_inverts_slice_with_several_channels(axis: int, shape: tuple[int, ...]) -> None:
+    """With C > 1 the slicer must fold depth, not channels, into the batch."""
+    x = torch.randn(*shape)
+    sliced = Slice3Dto2D(axis=axis)(x)
+    depth = shape[axis]
+    for i in range(depth):  # slice i of sample 0 is x's depth plane i, all channels
+        assert torch.equal(sliced[i], x.select(axis, i)[0])
+    assert torch.equal(Gather2Dto3D(axis=axis)(sliced, depth=depth), x)
+
+
+def test_gather_reads_depth_from_the_pre_slice_input_shape() -> None:
+    from spectramr.data.adapters.registry import PostModelContext
+
+    ctx = PostModelContext(input_shape=(2, 1, 5, 6, 4))
+    assert Gather2Dto3D(axis=-1).post_model_kwargs(ctx) == {"depth": 4}
+    with pytest.raises(ValueError, match="input_shape"):
+        Gather2Dto3D().post_model_kwargs(PostModelContext())
+
+
+def test_gather_rejects_an_unknown_axis() -> None:
+    with pytest.raises(ValueError, match="depth axis"):
+        Gather2Dto3D(axis=1)
+
+
+def test_unflatten_reads_h_w_from_the_target_shape() -> None:
+    from spectramr.data.adapters.registry import PostModelContext
+
+    ctx = PostModelContext(target_shape=(2, 1, 4, 5))
+    assert Unflatten1DtoSpatial().post_model_kwargs(ctx) == {"h": 4, "w": 5}
+    with pytest.raises(ValueError, match="target_shape"):
+        Unflatten1DtoSpatial().post_model_kwargs(PostModelContext())

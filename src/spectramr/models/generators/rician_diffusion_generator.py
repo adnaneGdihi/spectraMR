@@ -5,10 +5,18 @@ Rician diffusion generator implementing the IGenerator interface.
 Uses Rician noise for modeling MRI-specific noise characteristics.
 """
 
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any, ClassVar
+
 import torch
 from torch import nn
 
+from spectramr.config.schemas.child_node import ChildNode
+from spectramr.models.child_slots import ChildSlot
 from spectramr.models.diffusion.rician_diffusion import RicianDiffusion
+from spectramr.models.factories.child_builder import build_child
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
 
@@ -19,30 +27,46 @@ class RicianDiffusionGenerator(IGenerator, nn.Module):
     Uses Rician noise which is characteristic of MRI magnitude images.
     """
 
+    child_slots: ClassVar[Mapping[str, ChildSlot]] = {
+        "denoising_model": ChildSlot(
+            defaulted=frozenset({"in_channels", "out_channels"}), swept=False
+        ),
+    }
+
     def __init__(
         self,
-        denoising_model: nn.Module,
+        denoising_model: ChildNode | Mapping[str, Any],
         timesteps: int = 1000,
         beta_schedule: str = "linear",
         device: str | None = None,
         v_min: float = 0.1,
         v_max: float = 10.0,
         v_schedule: str = "linear",
+        in_channels: int = 1,
+        out_channels: int = 1,
     ):
         """Initialize Rician Diffusion Generator.
 
         Args:
-            denoising_model: The neural network model that predicts noise
+            denoising_model: ``{type, params}`` of the model that predicts noise; its channels
+                default to ``in_channels`` / ``out_channels``
             timesteps: Number of diffusion timesteps
             beta_schedule: Schedule for beta values ("linear" or "cosine")
             device: Device to run on ("cuda" or "cpu")
             v_min: Minimum non-centrality parameter for Rician distribution
             v_max: Maximum non-centrality parameter for Rician distribution
             v_schedule: Schedule for non-centrality parameter
+            in_channels: Channels of the data; the denoiser's default input width
+            out_channels: Channels of the target; the denoiser's default output width
 
         """
         super().__init__()
-        self.denoising_model = denoising_model
+        self.denoising_model = build_child(
+            RicianDiffusionGenerator,
+            "denoising_model",
+            denoising_model,
+            defaults={"in_channels": in_channels, "out_channels": out_channels},
+        )
         self.diffusion = RicianDiffusion(
             timesteps=timesteps,
             beta_schedule=beta_schedule,

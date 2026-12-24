@@ -103,6 +103,12 @@ def _plane_amplitude(x: torch.Tensor) -> torch.Tensor:
     return c.abs().mean(dim=reduce_dims)
 
 
+def _bare_kwargs(model: torch.nn.Module) -> dict[str, bool]:
+    from spectramr.infrastructure.validation.energy_probe import bare_forward_kwargs
+
+    return bare_forward_kwargs(model)
+
+
 def _forward(model: torch.nn.Module, x: torch.Tensor, timestep: int) -> torch.Tensor:
     """Call the model, passing ``timesteps`` only when its forward accepts it.
 
@@ -116,7 +122,7 @@ def _forward(model: torch.nn.Module, x: torch.Tensor, timestep: int) -> torch.Te
     )
     if accepts:
         t = torch.full((x.shape[0],), int(timestep), device=x.device, dtype=torch.long)
-        out = model(x, timesteps=t)
+        out = model(x, timesteps=t, **_bare_kwargs(model))
     else:
         out = model(x)
     if not isinstance(out, torch.Tensor):

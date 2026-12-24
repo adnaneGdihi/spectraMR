@@ -5,10 +5,18 @@ Laplace diffusion generator implementing the IGenerator interface.
 Uses Laplace noise instead of Gaussian noise for sharper feature modeling.
 """
 
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any, ClassVar
+
 import torch
 from torch import nn
 
+from spectramr.config.schemas.child_node import ChildNode
+from spectramr.models.child_slots import ChildSlot
 from spectramr.models.diffusion.laplace_diffusion import LaplaceDiffusion
+from spectramr.models.factories.child_builder import build_child
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
 
@@ -19,24 +27,40 @@ class LaplaceDiffusionGenerator(IGenerator, nn.Module):
     Uses Laplace noise instead of Gaussian noise for modeling sharp features.
     """
 
+    child_slots: ClassVar[Mapping[str, ChildSlot]] = {
+        "denoising_model": ChildSlot(
+            defaulted=frozenset({"in_channels", "out_channels"}), swept=False
+        ),
+    }
+
     def __init__(
         self,
-        denoising_model: nn.Module,
+        denoising_model: ChildNode | Mapping[str, Any],
         timesteps: int = 1000,
         beta_schedule: str = "linear",
         device: str | None = None,
+        in_channels: int = 1,
+        out_channels: int = 1,
     ):
         """Initialize Laplace Diffusion Generator.
 
         Args:
-            denoising_model: The neural network model that predicts noise
+            denoising_model: ``{type, params}`` of the model that predicts noise; its channels
+                default to ``in_channels`` / ``out_channels``
             timesteps: Number of diffusion timesteps
             beta_schedule: Schedule for beta values ("linear" or "cosine")
             device: Device to run on ("cuda" or "cpu")
+            in_channels: Channels of the data; the denoiser's default input width
+            out_channels: Channels of the target; the denoiser's default output width
 
         """
         super().__init__()
-        self.denoising_model = denoising_model
+        self.denoising_model = build_child(
+            LaplaceDiffusionGenerator,
+            "denoising_model",
+            denoising_model,
+            defaults={"in_channels": in_channels, "out_channels": out_channels},
+        )
         self.diffusion = LaplaceDiffusion(
             timesteps=timesteps,
             beta_schedule=beta_schedule,

@@ -7,7 +7,6 @@ import csv
 import numpy as np
 import pytest
 import torch
-from PIL import Image
 
 from spectramr.infrastructure.reporting.test_split.degradation_guard import DegradationGuard
 from spectramr.infrastructure.reporting.test_split.slice_writer import (
@@ -16,6 +15,7 @@ from spectramr.infrastructure.reporting.test_split.slice_writer import (
     magnitude,
     render_panel,
 )
+from tests.utils.png_fixture import open_png
 
 pytestmark = pytest.mark.unit
 
@@ -59,7 +59,7 @@ def test_each_slice_is_rendered_and_indexed_with_its_realised_acceleration(tmp_p
     assert [r["slice_index"] for r in rows] == ["3", "4"]
     assert float(rows[0]["realised_acceleration"]) == pytest.approx(4.0)
     assert rows[0]["rate_source"] == "mask"
-    image = Image.open(tmp_path / rows[1]["image"])
+    image = open_png(tmp_path / rows[1]["image"])
     assert image.size == (32, 8)
     assert (tmp_path / "slices" / SLICE_INDEX_CSV).is_file()
 

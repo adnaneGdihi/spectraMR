@@ -9,11 +9,12 @@ datapath. The ``tta_adapter_only`` Tier-1 audit check enforces the freeze; the
 :class:`SpectraTestTimeAdaptationStrategy` enforces it at runtime.
 """
 
+
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
-from .base import BaseTrainingConfigSchema
+from ..renames import reject_renamed_keys
 
 
 class SpectraTTAConfig(BaseModel):
@@ -25,6 +26,10 @@ class SpectraTTAConfig(BaseModel):
         "frozen": True,
     }
 
+    _reject_renamed = model_validator(mode="before")(
+        classmethod(reject_renamed_keys("training.spectra_tta"))  # type: ignore[arg-type]
+    )
+
     lambda_consistency: float = Field(
         default=1.0,
         gt=0.0,
@@ -33,17 +38,6 @@ class SpectraTTAConfig(BaseModel):
             "(the only TTA loss; must be > 0 or there is nothing to adapt)."
         ),
     )
-    num_inner_steps: int = Field(
-        default=10,
-        ge=1,
-        le=1000,
-        description="Per-subject adaptation steps before the (adapted) forward pass.",
-    )
-    learning_rate: float = Field(
-        default=1.0e-4,
-        gt=0.0,
-        description="Inner-loop learning rate for the adapter/norm parameters.",
-    )
     freeze_backbone: bool = Field(
         default=True,
         description=(
@@ -51,23 +45,26 @@ class SpectraTTAConfig(BaseModel):
             "bounded-memory guarantee. False is debug-only."
         ),
     )
-
-
-class TrainingConfigSpectraTTA(BaseTrainingConfigSchema):
-    """Configuration for the SPECTRA test-time-adaptation paradigm."""
-
-    model_config = {
-        "protected_namespaces": (),
-        "extra": "ignore",
-        "frozen": True,
-    }
-
-    training_mode: Literal["spectra_tta"] = Field(default="spectra_tta")
-
-    spectra_tta: SpectraTTAConfig = Field(
-        default_factory=SpectraTTAConfig,
-        description="SPECTRA test-time-adaptation specific configuration.",
+    objective: Literal["kspace_consistency", "ssdu_holdout", "norm_stats_adapt"] = Field(
+        default="kspace_consistency",
+        description=(
+            "Weight-space TTA objective, pinned to the 'weights' kind of the tto objective "
+            "registry. ssdu_holdout needs training.max_iterations and image-domain input; "
+            "norm_stats_adapt takes no optimizer step, needs training.max_iterations as its batch "
+            "count and a model with BatchNorm-family layers."
+        ),
+    )
+    theta_fraction: float = Field(
+        default=0.4, gt=0.0, lt=1.0, description="ssdu_holdout: share of Omega minus Gamma in Theta."
+    )
+    holdout_fraction: float = Field(
+        default=0.1, gt=0.0, lt=1.0, description="ssdu_holdout: share of Omega in the early-stop set Gamma."
+    )
+    split_seed: int | None = Field(
+        default=None,
+        ge=0,
+        description="Deprecated alias of run.seeds.spectra_tta_split (unset keeps 0): ssdu_holdout's fixed Gamma split seed.",
     )
 
 
-__all__ = ["SpectraTTAConfig", "TrainingConfigSpectraTTA"]
+__all__ = ["SpectraTTAConfig"]

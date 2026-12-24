@@ -27,100 +27,26 @@ from __future__ import annotations
 
 import json
 import logging
-import math
+from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
-import torch
-
-from spectramr.core.module_utils import unwrap_model
+from spectramr.config.schemas.enums import LifecycleStage
+from spectramr.infrastructure.calibration import cohort
 from spectramr.infrastructure.checkpointing.restore import weights
 from spectramr.infrastructure.training.step_io import accepts_step_io
-from spectramr.models.blocks.kspace_geometry_encoding import support_forward_kwargs
 
 from .reconstruction import ReconstructionTrainingStrategy
+from .rng_streams import run_plan
 
 logger = logging.getLogger(__name__)
 
-
-def _batch_size(batch: Any) -> int:
-    """Number of images a calibration batch carries (batch axis of its input)."""
-    x, _ = _calibration_input_target(batch)
-    return len(x)
-
-
-def _select_images(batch: Any, keep: list[int]) -> Any:
-    """Keep the images at batch-axis positions ``keep`` from a dict or tuple batch.
-
-    Tensors and per-image lists whose length is the batch size are indexed; any other
-    field (scalars, shared metadata) is carried through unchanged.
-    """
-    n = _batch_size(batch)
-    index = torch.as_tensor(keep, dtype=torch.long)
-
-    def pick(value: Any) -> Any:
-        if isinstance(value, torch.Tensor) and value.dim() >= 1 and value.shape[0] == n:
-            return value[index]
-        if isinstance(value, (list, tuple)) and len(value) == n:
-            return type(value)(value[i] for i in keep)
-        return value
-
-    if isinstance(batch, dict):
-        return {k: pick(v) for k, v in batch.items()}
-    return type(batch)(pick(v) for v in batch)
-
-
-def _calibration_input_target(batch: Any) -> tuple[Any, Any]:
-    """Unpack a calibration batch to ``(model_input, target)`` for the runner.
-
-    Handles dict batches (``input`` / ``target``) and 2-tuples. The runner runs
-    the model on ``model_input`` itself, so this returns the INPUT, not a
-    prediction (distinct from ``_unpack_calibration_pair``, which returns a
-    prediction for the dice/CHD paths). The runner's default unpacker only
-    accepts 2-tuples, so dict batches would otherwise raise.
-    """
-    if isinstance(batch, dict):
-        return batch.get("input"), batch.get("target")
-    if isinstance(batch, (tuple, list)) and len(batch) >= 2:
-        return batch[0], batch[1]
-    raise ValueError(
-        "conformal calibration batch must be a dict with input/target or a "
-        f"(input, target) tuple; got {type(batch).__name__}"
-    )
-
-
-def _count_images(batches: list[Any]) -> int:
-    return sum(_batch_size(b) for b in batches)
-
-
-def _cap_images(batches: list[Any], n_requested: int) -> tuple[list[Any], int]:
-    """Keep exactly ``n_requested`` images from ``batches``; raise when there are fewer."""
-    available = _count_images(batches)
-    if available < n_requested:
-        raise ValueError(
-            f"n_calibration={n_requested} but the calibration half holds {available} "
-            "images; lower n_calibration or enlarge the calibration cohort."
-        )
-    kept: list[Any] = []
-    left = n_requested
-    for batch in batches:
-        if left == 0:
-            break
-        size = _batch_size(batch)
-        if size <= left:
-            kept.append(batch)
-            left -= size
-        else:
-            kept.append(_select_images(batch, list(range(left))))
-            left = 0
-    return kept, n_requested
-
-
-def _batch_to_device(batch: Any, device: torch.device) -> Any:
-    """Move the tensor fields of a dict or tuple batch to ``device``."""
-    if isinstance(batch, dict):
-        return {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
-    return type(batch)(v.to(device) if isinstance(v, torch.Tensor) else v for v in batch)
+# Names the strategy's callers and tests import; the owner is ``calibration.cohort``.
+_batch_size = cohort.batch_size
+_batch_to_device = cohort.batch_to_device
+_calibration_input_target = cohort.calibration_input_target
+_cap_images = cohort.cap_images
+_count_images = cohort.count_images
 
 
 def _lesion_recall_inputs(model: Any, batches: list[Any], classes: list[str]) -> dict:
@@ -139,6 +65,17 @@ class ConformalCalibrationStrategy(ReconstructionTrainingStrategy):
     plumbing, FFT transformer, and DC layer without re-implementing
     them, even though we never call ``optimizer.step()``.
     """
+
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities,
+        paradigm="calibration",
+        workflows=None,
+        lifecycle_stage=LifecycleStage.CALIBRATE,
+        required_witnesses=("calibration_split_disjoint",),
+    )
+    trains_nothing: ClassVar[bool] = True
+    prepares_model_input: ClassVar[bool] = False
+    validation_feeds_loaded_input: ClassVar[bool] = True  # super().validation_step scores it
 
     #: Canonical opt-in certificate keys, in evaluation order. Single source of
     #: truth for both ``__init__`` and ``_collect_enabled_certs`` so a test can
@@ -219,6 +156,20 @@ class ConformalCalibrationStrategy(ReconstructionTrainingStrategy):
         return hit KeyError('optimizer') in Trainer.execute_step."""
         return []
 
+    def _chained_calibration_batch(self, batch: Any) -> Any:
+        """The batch as validation hands it to the model: the declared adapter chains applied.
+
+        ``train_step`` is a no-op here, so the certificates are the only other forward;
+        without the chains they score the model on an input validation never showed it.
+        """
+        chains = getattr(self, "adapter_chains", None) or {}
+        if not (chains.get("pre_model") or chains.get("pre_loss_target")):
+            return batch
+        model_input, target = self._validation_chained_pair(*_calibration_input_target(batch))
+        if isinstance(batch, dict):
+            return {**batch, "input": model_input, "target": target}
+        return type(batch)([model_input, target, *batch[2:]])
+
     def run_calibration(self, dataloader: Any) -> dict[str, dict[str, Any]]:
         """Iterate the calibration loader once and emit the requested certificates.
 
@@ -231,14 +182,14 @@ class ConformalCalibrationStrategy(ReconstructionTrainingStrategy):
 
         # Lazy-import primitives so the strategy class is still importable when
         # downstream models / packages are missing.
-        from spectramr.infrastructure.calibration import (
-            CalibratedHallucinationDetector,
-            ConformalCalibrationRunner,
-            ConformalCalibrator,
-            PathologyRecallCertificate,
-            resolve_calibration_score,
+        from spectramr.infrastructure.calibration import PathologyRecallCertificate
+        from spectramr.infrastructure.calibration.chd_payload import chd_payload
+        from spectramr.infrastructure.calibration.dice_risk_payload import dice_risk_payload
+        from spectramr.infrastructure.calibration.r1_conformal_payload import r1_conformal_payload
+        from spectramr.infrastructure.reporting.validation_badge import (
+            ValidationBadge,
+            require_producible_gates,
         )
-        from spectramr.infrastructure.reporting.validation_badge import ValidationBadge
 
         reports: dict[str, dict[str, Any]] = {}
         model = getattr(self.env, "generator", None)
@@ -250,52 +201,31 @@ class ConformalCalibrationStrategy(ReconstructionTrainingStrategy):
             certified_ckpt = self._load_model_under_certification(model)
 
         # Materialise the cohort once: every certificate re-iterates it. Calibration
-        # and test are split by subject (no subject on both sides), seeded from run.seed.
-        batches: list[Any] = list(dataloader)
+        # and test are split by subject (no subject on both sides) on the plan's split root.
+        batches: list[Any] = [self._chained_calibration_batch(batch) for batch in dataloader]
         calib_all: list[Any] = []
         test_all: list[Any] = []
         split_info: dict[str, Any] = {}
         if {"conformal", "chd"} & set(self._enabled_certs):
-            calib_all, test_all, split_info = self._subject_split(batches, int(self.config.run.seed))
+            calib_all, test_all, split_info = self._subject_split(batches, self._split_seed())
 
         # Conformal / R1 — score function from the calibration-score registry.
         if "conformal" in self._enabled_certs:
             cc = cert_cfg.conformal
-            raw_score = resolve_calibration_score(cc.score_fn)
-            score_kwargs: dict[str, Any] = {}
-            if getattr(cc, "marker_basis_path", None) is not None:
-                score_kwargs["marker_basis_path"] = cc.marker_basis_path
-
-            def _bound_score(pred, target, _fn=raw_score, _kw=score_kwargs):
-                return _fn(pred, target, **_kw)
-
-            calibrator = ConformalCalibrator(
-                score_fn=_bound_score,
+            payload = r1_conformal_payload(
+                model,
+                calib_all,
+                test_all,
+                split_info,
+                score_fn=cc.score_fn,
                 alpha=cc.alpha,
                 foreground_threshold=cc.foreground_threshold,
-            )
-            runner = ConformalCalibrationRunner(
-                model=model,
-                calibrator=calibrator,
+                n_calibration=cc.n_calibration,
+                marker_basis_path=getattr(cc, "marker_basis_path", None),
                 device=self.device,
-                unpack_batch=_calibration_input_target,
+                checkpoint_path=certified_ckpt,
+                maps_dir=Path(cc.output_artefact).parent / "report_artifacts" if cc.maps else None,
             )
-            calib_batches, n_calib_images = _cap_images(calib_all, cc.n_calibration)
-            report = runner.run(calib_batches, test_all)
-            payload = {
-                "quantile": report.quantile,
-                "alpha": report.alpha,
-                "empirical_coverage": report.empirical_coverage,
-                "avg_set_size": report.avg_set_size,
-                "score_fn": cc.score_fn,
-                "foreground_threshold": cc.foreground_threshold,
-                "n_calibration_requested": cc.n_calibration,
-                "n_calibration_images": n_calib_images,
-                "n_calibration_pixels": report.n_calibration,
-                "n_test_images": _count_images(test_all),
-                "checkpoint_path": certified_ckpt,
-                **split_info,
-            }
             reports["r1_cdfc"] = payload
             self._write_artefact(cc.output_artefact, payload)
 
@@ -303,29 +233,18 @@ class ConformalCalibrationStrategy(ReconstructionTrainingStrategy):
         # FPR measured on the disjoint test half.
         if "chd" in self._enabled_certs:
             ch = cert_cfg.chd
-            calib_batches, n_calib_images = _cap_images(calib_all, ch.n_calibration)
-            cal_scores = self._foreground_scores(calib_batches, model, ch.foreground_threshold)
-            test_scores = self._foreground_scores(test_all, model, ch.foreground_threshold)
-            detector = CalibratedHallucinationDetector(beta=ch.beta, delta=ch.delta).fit(
-                cal_scores
+            payload = chd_payload(
+                model,
+                calib_all,
+                test_all,
+                split_info,
+                beta=ch.beta,
+                delta=ch.delta,
+                n_calibration=ch.n_calibration,
+                foreground_threshold=ch.foreground_threshold,
+                device=self.device,
+                checkpoint_path=certified_ckpt,
             )
-            payload = {
-                "beta": ch.beta,
-                "delta": ch.delta,
-                "threshold": detector.threshold,
-                "fpr_upper_bound": detector.fpr_upper_bound,
-                "dkw_slack": detector.fpr_upper_bound - ch.beta,
-                "bound_is_tight": detector.bound_is_tight,
-                "empirical_fpr": detector.empirical_fpr(test_scores),
-                "score_fn": "absolute_residual",
-                "foreground_threshold": ch.foreground_threshold,
-                "n_calibration_requested": ch.n_calibration,
-                "n_calibration_images": n_calib_images,
-                "n_calibration_pixels": detector.n_calibration,
-                "n_test_images": _count_images(test_all),
-                "checkpoint_path": certified_ckpt,
-                **split_info,
-            }
             reports["r2_chd"] = payload
             self._write_artefact(ch.output_artefact, payload)
 
@@ -360,14 +279,6 @@ class ConformalCalibrationStrategy(ReconstructionTrainingStrategy):
         # Dice-risk RCPS / B-1.7 — segment pred+target over the calibration cohort,
         # certify a Hoeffding upper bound on the expected Dice-risk (1 - Dice).
         if "dice_risk" in self._enabled_certs:
-            import torch
-
-            from spectramr.core.metrics.quantitative.segmentation import (
-                dice_score,
-                get_segmenter,
-            )
-            from spectramr.infrastructure.calibration import DiceRiskCertificate
-
             dr = cert_cfg.dice_risk
             # ANTI-#20: a Dice-risk certificate over an untrained model is
             # meaningless. Require an explicit checkpoint and load it into the
@@ -381,55 +292,23 @@ class ConformalCalibrationStrategy(ReconstructionTrainingStrategy):
                     "synthesis arm's <output_dir>/checkpoints/best.<format>."
                 )
             self._load_generator_checkpoint(model, ckpt_path)
-            segmenter = get_segmenter(dr.segmenter_backend, n_classes=dr.n_classes)
-            unit = str(getattr(dr, "independence_unit", "subject"))
-            risks: list[float] = []
-            per_unit: dict[str, list[float]] = {}
-            was_training = getattr(model, "training", False)
-            if hasattr(model, "eval"):
-                model.eval()
-            with torch.no_grad():
-                for batch in batches:
-                    pred, target = self._unpack_calibration_pair(batch, model)
-                    if pred is None or target is None:
-                        continue
-                    seg_p = segmenter.segment(pred)
-                    seg_t = segmenter.segment(target)
-                    d = dice_score(seg_p, seg_t, segmenter.n_classes)
-                    batch_risks = (1.0 - d).reshape(-1).tolist()
-                    risks.extend(batch_risks)
-                    if unit == "subject":
-                        for sid, risk in zip(
-                            self._subject_ids(batch, len(batch_risks)), batch_risks, strict=True
-                        ):
-                            per_unit.setdefault(sid, []).append(risk)
-            if was_training and hasattr(model, "train"):
-                model.train()
-            # One Hoeffding draw per INDEPENDENT unit (#1707): on a slice-served,
-            # co-registered cohort the slices of one subject are not independent,
-            # so ``n`` counts subjects and each draw is that subject's mean risk.
-            if unit == "subject":
-                draws = [sum(v) / len(v) for v in per_unit.values()]
-            else:
-                draws = risks
-            n = len(draws)
-            mean_risk = (sum(draws) / n) if n else 1.0
-            report = DiceRiskCertificate(alpha=dr.alpha, delta=dr.delta).certify(
-                mean_risk,
-                max(n, 1),
-                independence_unit=unit,
-                n_samples_scored=len(risks),
+            payload = dice_risk_payload(
+                model,
+                batches,
+                alpha=dr.alpha,
+                delta=dr.delta,
+                segmenter_backend=dr.segmenter_backend,
+                n_classes=dr.n_classes,
+                independence_unit=str(getattr(dr, "independence_unit", "subject")),
+                device=self.device,
+                checkpoint_path=str(ckpt_path),
             )
-            payload = report.to_dict()
-            # Provenance (#15): record WHICH checkpoint was certified so the verdict
-            # is attributable and reproducible.
-            payload["checkpoint_path"] = str(ckpt_path)
-            payload["segmenter_backend"] = dr.segmenter_backend
             reports["r6_dice_risk"] = payload
             self._write_artefact(dr.output_artefact, payload)
 
         # V.3 — bundles the upstream JSONs into a single ValidationBadge artefact.
         if "badge" in self._enabled_certs:
+            require_producible_gates(cert_cfg.badge.gates)
             badge = ValidationBadge.from_certificate_paths(
                 cert_cfg.badge.upstream_certificate_artefacts,
                 required_gates=cert_cfg.badge.gates,
@@ -440,217 +319,44 @@ class ConformalCalibrationStrategy(ReconstructionTrainingStrategy):
         return reports
 
     def _pac_bayes_payload(self, pac: Any, model: Any, batches: list[Any]) -> dict[str, Any]:
-        """Load Q's mean, estimate KL(Q||P) and the Gibbs risk, and certify; every knob stamped."""
-        from spectramr.infrastructure.calibration import PACBayesCertificate
-        from spectramr.infrastructure.calibration.pac_bayes_kl import (
-            gibbs_per_image_loss,
-            group_draws,
-            resolve_kl_estimator,
-        )
+        """Load Q's mean and the prior, then certify (the computation is ``pac_bayes_payload``)."""
+        from spectramr.infrastructure.calibration.pac_bayes_payload import pac_bayes_payload
         from spectramr.infrastructure.checkpointing.restore import read_part
 
         self._load_generator_checkpoint(model, pac.checkpoint_path)
         prior = read_part(Path(pac.prior_checkpoint_path), "generator")
-        posterior = dict(unwrap_model(model).named_parameters())
-        kl, n_params, distance = resolve_kl_estimator(pac.kl_estimator)(
-            posterior, prior, posterior_sigma=pac.posterior_sigma, prior_sigma=pac.prior_sigma
-        )
-        seed = int(self.config.run.seed)
-
-        def predict(batch: Any, net: Any) -> tuple[Any, Any]:
-            pred, target = self._unpack_calibration_pair(_batch_to_device(batch, self.device), net)
-            if pred is None:
-                raise ValueError("pac_bayes calibration batch carries no input/target pair.")
-            return pred, target
-
-        gibbs = gibbs_per_image_loss(
+        return pac_bayes_payload(
             model,
+            prior,
             batches,
-            predict,
-            risk_loss=pac.risk_loss,
-            posterior_sigma=pac.posterior_sigma,
-            n_mc_samples=pac.n_mc_samples,
-            seed=seed,
-            loss_bound=pac.loss_bound_M,
-            out_of_range=pac.loss_out_of_range,
-        )
-        ids = None
-        if pac.independence_unit == "subject":
-            ids = [sid for b in batches for sid in self._subject_ids(b, _batch_size(b))]
-        draws = group_draws(gibbs.per_image, ids)
-        # The bound needs E_Q[L_hat]; the MC mean gets a Hoeffding term at mc_delta.
-        mc_mean = sum(draws) / len(draws)
-        mc_term = pac.loss_bound_M * math.sqrt(
-            math.log(1.0 / pac.mc_delta) / (2 * pac.n_mc_samples)
-        )
-        cert = PACBayesCertificate(
-            delta=pac.delta - pac.mc_delta,
-            loss_bound_M=pac.loss_bound_M,
-            tv_tolerance=pac.tv_tolerance_tau,
-        )
-        payload = cert.certify(mc_mean + mc_term, kl, len(draws)).to_dict()
-        payload.update(
-            delta_total=pac.delta,
+            delta=pac.delta,
             mc_delta=pac.mc_delta,
-            mc_risk_mean=mc_mean,
-            mc_hoeffding_term=mc_term,
+            tv_tolerance_tau=pac.tv_tolerance_tau,
+            loss_bound_M=pac.loss_bound_M,
             kl_estimator=pac.kl_estimator,
             posterior_sigma=pac.posterior_sigma,
             prior_sigma=pac.prior_sigma,
-            n_parameters=n_params,
-            weight_distance_l2=distance,
-            n_mc_samples=pac.n_mc_samples,
-            mc_seed=seed,
-            mc_standard_error=gibbs.mc_standard_error,
+            num_mc_samples=pac.num_mc_samples,
             risk_loss=pac.risk_loss,
             loss_out_of_range=pac.loss_out_of_range,
-            n_losses_truncated=gibbs.n_truncated,
             independence_unit=pac.independence_unit,
-            n_samples_scored=len(gibbs.per_image),
+            seed=run_plan().stream_bits("strategy_rng", "pac_bayes_mc", bits=31),
+            device=self.device,
             checkpoint_path=str(pac.checkpoint_path),
             prior_checkpoint_path=str(pac.prior_checkpoint_path),
         )
-        return payload
 
-    def _subject_split(self, batches: list[Any], seed: int) -> tuple[list[Any], list[Any], dict]:
-        """Split the cohort into disjoint calibration and test halves by subject.
+    def _split_seed(self) -> int:
+        """Held-out subject split: shared by every rank, on the split root."""
+        return run_plan().split_seed("conformal_subject_split", "calibration")
 
-        Subjects are shuffled with ``seed`` and the first half calibrates. Every image
-        of a subject lands on one side, so the test half is exchangeable with, but
-        never the same subject as, the calibration half.
-        """
-        from spectramr.data.batch_types import read_batch_field
-
-        if any(read_batch_field(b, "subject_id") is None for b in batches):
-            raise ValueError(
-                "conformal/CHD calibration splits by subject and needs batch['subject_id'] on "
-                "the calibration (validation) loader; the M4Raw k-space val loader must emit it."
-            )
-        per_batch = [self._subject_ids(b, _batch_size(b)) for b in batches]
-        subjects = sorted({sid for ids in per_batch for sid in ids})
-        if len(subjects) < 2:
-            raise ValueError(
-                "conformal calibration splits by subject and needs at least 2 subjects; "
-                f"the cohort has {len(subjects)}."
-            )
-        order = torch.randperm(len(subjects), generator=torch.Generator().manual_seed(seed))
-        n_cal = len(subjects) // 2
-        cal_subjects = {subjects[i] for i in order[:n_cal].tolist()}
-        calib: list[Any] = []
-        test: list[Any] = []
-        for batch, ids in zip(batches, per_batch, strict=True):
-            cal_idx = [i for i, sid in enumerate(ids) if sid in cal_subjects]
-            test_idx = [i for i, sid in enumerate(ids) if sid not in cal_subjects]
-            if cal_idx:
-                calib.append(_select_images(batch, cal_idx))
-            if test_idx:
-                test.append(_select_images(batch, test_idx))
-        info = {
-            "split_unit": "subject",
-            "split_seed": seed,
-            "subjects_calibration_pool": n_cal,
-            "subjects_test": len(subjects) - n_cal,
-        }
-        return calib, test, info
-
-    def _foreground_scores(self, batches: list[Any], model: Any, threshold: float | None) -> Any:
-        """Absolute-residual scores of the foreground pixels over ``batches``."""
-        from spectramr.infrastructure.calibration.conformal import foreground_mask
-
-        if hasattr(model, "eval"):
-            model.eval()
-        parts: list[torch.Tensor] = []
-        with torch.no_grad():
-            for batch in batches:
-                on_device = _batch_to_device(batch, self.device)
-                pred, target = self._unpack_calibration_pair(on_device, model)
-                if pred is None:
-                    raise ValueError("CHD calibration batch carries no input/target pair.")
-                residual = (pred - target).abs()
-                mask = foreground_mask(target, threshold)
-                parts.append(residual[mask] if mask is not None else residual.flatten())
-        return torch.cat(parts)
-
-    @staticmethod
-    def _subject_ids(batch: Any, count: int) -> list[str]:
-        """One subject id per scored image, from ``batch['subject_id']`` (raises when absent).
-
-        The independence unit of the certificate is the subject; a batch that
-        carries no id cannot be grouped, and counting its images as draws is the
-        inflation #1707 describes, so it is refused rather than guessed.
-        """
-        from spectramr.data.batch_types import read_batch_field
-
-        ids = read_batch_field(batch, "subject_id")
-        if ids is None:
-            raise ValueError(
-                "certification.<dice_risk|pac_bayes>.independence_unit='subject' needs batch['subject_id'] "
-                "(the mrixfields and nifti_paired datasets emit it). Declare independence_unit: "
-                "'sample' only for a cohort whose scored images are independent draws."
-            )
-        if isinstance(ids, str):
-            ids = [ids]
-        ids = [str(i) for i in (ids.tolist() if hasattr(ids, "tolist") else list(ids))]
-        if len(ids) != count:
-            raise ValueError(
-                f"batch['subject_id'] has {len(ids)} entries for {count} scored images."
-            )
-        return ids
-
-    @staticmethod
-    def _unpack_calibration_pair(batch: Any, model: Any) -> tuple[Any, Any]:
-        """Return ``(prediction, target)`` from a calibration batch (defensive).
-
-        Accepts a dict batch (``input``/``target``) or a 2-tuple ``(input, target)``;
-        runs ``model(input)`` and unwraps tuple/dict outputs. Returns ``(None, None)``
-        when the batch shape is unrecognised (skipped, not silently mis-scored).
-        """
-        if isinstance(batch, dict):
-            x = batch.get("input")
-            target = batch.get("target")
-        elif isinstance(batch, (tuple, list)) and len(batch) >= 2:
-            x, target = batch[0], batch[1]
-        else:
-            return None, None
-        if x is None or target is None:
-            return None, None
-        # Field-conditioned generators REQUIRE their field kwargs; detect them by signature
-        # (no except-TypeError retry, which would mask a real error). A two-field forward
-        # (AnatomyFieldRenderer) gets source and target under their own names and the
-        # contrast it trained with, so the certificate is measured in distribution (#197).
-        import inspect
-
-        fwd = getattr(unwrap_model(model), "forward", model)
-        fwd_kwargs: dict[str, Any] = {}
-        try:
-            params = inspect.signature(fwd).parameters
-        except (TypeError, ValueError):
-            params = {}
-        get = batch.get if isinstance(batch, dict) else (lambda _k, _d=None: _d)
-        if "field_strength_target" in params:
-            for key in ("field_strength", "field_strength_target"):
-                if get(key) is not None:
-                    fwd_kwargs[key] = get(key)
-        elif "field_strength" in params:
-            fs = get("field_strength_target", get("field_strength"))
-            if fs is not None:
-                fwd_kwargs["field_strength"] = fs
-        if "contrast_id" in params and get("contrast_id") is not None:
-            fwd_kwargs["contrast_id"] = get("contrast_id")
-        # A geometry-plane generator raises without ``mask=``; the batch holds only the
-        # zero-filled measurement, whose non-zero support is the observation mask.
-        if isinstance(x, torch.Tensor):
-            fwd_kwargs.update(support_forward_kwargs(unwrap_model(model), x))
-        pred = model(x, **fwd_kwargs)
-        if isinstance(pred, tuple):
-            pred = pred[0]
-        if isinstance(pred, dict):
-            pred = pred.get("reconstruction", next(iter(pred.values())))
-        return pred, target
+    _subject_split = staticmethod(cohort.subject_split)
+    _subject_ids = staticmethod(cohort.subject_ids)
+    _unpack_calibration_pair = staticmethod(cohort.unpack_calibration_pair)
 
     def _load_model_under_certification(self, model: Any) -> str:
         """Load ``model.checkpoint_path`` (the producer arm's weights) strictly into ``model``."""
-        path = getattr(getattr(self.config, "model", None), "checkpoint_path", None)
+        path = getattr(self.config.model, "checkpoint_path", None)
         if not path:
             raise ValueError(
                 "model.checkpoint_path is required: the conformal and CHD certificates "
@@ -659,7 +365,7 @@ class ConformalCalibrationStrategy(ReconstructionTrainingStrategy):
                 "<output_dir>/checkpoints/best.<format> (checkpoint.produced_by_arm)."
             )
         if not Path(path).exists():
-            produced_by = getattr(getattr(self.config, "checkpoint", None), "produced_by_arm", None)
+            produced_by = getattr(self.config.checkpoint, "produced_by_arm", None)
             raise FileNotFoundError(
                 f"model.checkpoint_path not found: {path}. Run the producer arm "
                 f"(checkpoint.produced_by_arm={produced_by!r}) before calibrating."
@@ -706,3 +412,10 @@ class ValidationBadgeStrategy(ConformalCalibrationStrategy):
     resolve. Behaviour is identical to ``ConformalCalibrationStrategy``;
     the badge is rolled in via the same ``run_calibration`` call.
     """
+
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities,
+        paradigm="validation_badge",
+        workflows=None,
+        lifecycle_stage=None,
+    )

@@ -62,11 +62,6 @@ class EncoderConfig:
     use_residual: bool = False
 
     def __post_init__(self):
-        """__post_init__.
-
-        Returns:
-            Any: Description.
-        """
         if self.hidden_dims is None:
             self.hidden_dims = [32, 64, 128, 256]
         if self.attention_layers is None:
@@ -103,11 +98,6 @@ class DecoderConfig:
     output_activation: Literal["tanh", "sigmoid", "none"] = "tanh"
 
     def __post_init__(self):
-        """__post_init__.
-
-        Returns:
-            Any: Description.
-        """
         if self.hidden_dims is None:
             self.hidden_dims = [256, 128, 64, 32]
         if self.attention_layers is None:
@@ -122,12 +112,6 @@ class FlexibleEncoder(nn.Module):
         encoder_config: EncoderConfig,
         latent_config: LatentConfig,
     ):
-        """__init__.
-
-        Args:
-            encoder_config (EncoderConfig): Description.
-            latent_config (LatentConfig): Description.
-        """
         super().__init__()
         self.encoder_config = encoder_config
         self.latent_config = latent_config
@@ -225,7 +209,7 @@ class FlexibleEncoder(nn.Module):
         conv+attention encoder with attention enabled on all layers.
         """
         cfg = self.encoder_config
-        # Re-use the conv encoder but force attention on every layer
+        # Reuse the conv encoder but force attention on every layer
         original_attention = cfg.use_attention
         original_layers = list(cfg.attention_layers or [])
         cfg.use_attention = True
@@ -292,20 +276,7 @@ class FlexibleEncoder(nn.Module):
             x: Input tensor [B, C, H, W]
 
         Returns:
-            Dictionary with latent parameters
-
-        forward method for FlexibleEncoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            dict[str, torch.Tensor]: Dictionary containing tensor outputs.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Dictionary with latent parameters"""
         # Pass through encoder
         features = self.encoder(x)
         features_flat = features.view(features.size(0), -1)
@@ -334,12 +305,6 @@ class FlexibleDecoder(nn.Module):
         decoder_config: DecoderConfig,
         latent_config: LatentConfig,
     ):
-        """__init__.
-
-        Args:
-            decoder_config (DecoderConfig): Description.
-            latent_config (LatentConfig): Description.
-        """
         super().__init__()
         self.decoder_config = decoder_config
         self.latent_config = latent_config
@@ -497,20 +462,7 @@ class FlexibleDecoder(nn.Module):
             z: Latent tensor [B, latent_dim]
 
         Returns:
-            Reconstructed output [B, C, H, W]
-
-        forward method for FlexibleDecoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            z (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Reconstructed output [B, C, H, W]"""
         # Project from latent
         x = self.initial_projection(z)
 
@@ -531,12 +483,6 @@ class SelfAttention2D(nn.Module):
     """2D Self-Attention module."""
 
     def __init__(self, channels: int, num_heads: int = 8):
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            num_heads (int): Description.
-        """
         super().__init__()
         self.num_heads = num_heads
         self.mha = nn.MultiheadAttention(channels, num_heads, batch_first=True)
@@ -548,20 +494,7 @@ class SelfAttention2D(nn.Module):
         Args:
             x: [B, C, H, W]
         Returns:
-            [B, C, H, W]
-
-        forward method for SelfAttention2D.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            [B, C, H, W]"""
         B, C, H, W = x.shape
 
         # Flatten spatial dimensions
@@ -590,17 +523,6 @@ class ResBlock(nn.Module):
         dropout_rate: float = 0.0,
         upsample: bool = False,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            stride (int): Description.
-            use_batch_norm (bool): Description.
-            activation (str): Description.
-            dropout_rate (float): Description.
-            upsample (bool): Description.
-        """
         super().__init__()
         self.upsample = upsample
 
@@ -633,25 +555,6 @@ class ResBlock(nn.Module):
         self.activation = activations[activation]
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for ResBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         shortcut = self.shortcut(x)
 
         out = self.conv1(x)
@@ -677,13 +580,6 @@ class VectorQuantizer(nn.Module):
         embedding_dim: int,
         commitment_cost: float = 0.25,
     ):
-        """__init__.
-
-        Args:
-            num_embeddings (int): Description.
-            embedding_dim (int): Description.
-            commitment_cost (float): Description.
-        """
         super().__init__()
         self.num_embeddings = num_embeddings
         self.embedding_dim = embedding_dim
@@ -699,20 +595,7 @@ class VectorQuantizer(nn.Module):
             z: Latent tensor [B, D]
 
         Returns:
-            Tuple of (quantized, vq_loss, perplexity)
-
-        forward method for VectorQuantizer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            z (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor, torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Tuple of (quantized, vq_loss, perplexity)"""
         # Flatten if needed
         z_flat = z.view(-1, self.embedding_dim)
 

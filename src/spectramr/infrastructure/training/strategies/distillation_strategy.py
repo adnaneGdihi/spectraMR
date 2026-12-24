@@ -23,16 +23,34 @@ from typing import Any, ClassVar
 import torch
 import torch.nn.functional as F
 
+from spectramr.config.schemas.enums import HeldOutLevelKind, LifecycleStage
 from spectramr.core.module_utils import unwrap_model
+from spectramr.infrastructure.builders.network_settings import check_network_settings
 from spectramr.infrastructure.checkpointing.restore import weights
 from spectramr.infrastructure.distributed.owned_modules import sync_frozen_module
+from spectramr.infrastructure.physics.fft_ops import _to_complex
 from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
-from spectramr.infrastructure.training.strategies.simulator_builder import (
-    build_simulator_from_config,
+from spectramr.infrastructure.training.strategies.listed_loss_build import (
+    build_listed_losses,
 )
+from spectramr.infrastructure.training.strategies.loss_folding import (
+    declared_loss_weights,
+    scheduled_overrides,
+)
+from spectramr.infrastructure.training.strategies.loss_folding_apply import (
+    fold_builder_image_losses,
+)
+from spectramr.infrastructure.training.strategies.mixins.twin_held_out import TwinSeverityLevels
+from spectramr.infrastructure.training.strategies.simulator_builder import (
+    acquired_kwargs,
+    build_simulator_from_config,
+    crop_like_twin,
+    post_twin_crop_kwargs,
+)
+from spectramr.infrastructure.training.strategies.validation_rng import fixed_validation_draws
 from spectramr.infrastructure.training.utils.metric_views import MetricViews
-from spectramr.models.losses.registry import create_loss
+from spectramr.models.capabilities import StrategyCapabilities
 
 logger = logging.getLogger(__name__)
 
@@ -40,18 +58,23 @@ logger = logging.getLogger(__name__)
 # or grades the student on the loaded (really corrupted) input against the loaded reference.
 _VALIDATION_INPUTS = frozenset({"digital_twin", "loaded"})
 
+#: The registry name of the class ``_build_teacher`` constructs.
+_TEACHER_TYPE = "cross_attention_oracle_unet"
+
 
 def _build_teacher(config: Any) -> torch.nn.Module:
+    from spectramr.models.constructor_filter import declared_constructor_kwargs
     from spectramr.models.generators.cross_attention_oracle import CrossAttentionOracleUNet
 
+    extra = declared_constructor_kwargs(
+        CrossAttentionOracleUNet, config.model.model_kwargs or {}, site="distillation:teacher"
+    )
     return CrossAttentionOracleUNet(
-        in_channels=config.model.in_channels,
-        out_channels=config.model.out_channels,
-        **(config.model.model_kwargs or {}),
+        in_channels=config.model.in_channels, out_channels=config.model.out_channels, **extra
     )
 
 
-class ConcreteDistillationStrategy(BaseTrainingStrategy):
+class ConcreteDistillationStrategy(TwinSeverityLevels, BaseTrainingStrategy):
     """Teacher-Student distillation for marker-free inference.
 
     Phase 1 in init: loads the frozen Teacher (Method A) from checkpoint.
@@ -67,11 +90,51 @@ class ConcreteDistillationStrategy(BaseTrainingStrategy):
         simulator: Digital Twin for generating training pairs (config-driven).
     """
 
+    validation_skips_input_preparation = (
+        "the twin corrupts the target; the loaded input is read only when validation_input is declared 'loaded'"
+    )
+
+    @classmethod
+    def held_out_level_blocker(cls, config: Any, kind: HeldOutLevelKind) -> str | None:
+        if kind is HeldOutLevelKind.SEVERITY and cls._resolve_validation_input(config) == "loaded":
+            return (
+                "training.distillation.validation_input is 'loaded': validation skips the twin, "
+                "so there is no simulator to hold at a severity"
+            )
+        return super().held_out_level_blocker(config, kind)
+
+    capabilities = StrategyCapabilities(
+        paradigm="distillation",
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
+    )
+
+    inference_requires: ClassVar[str | None] = (
+        "It simulates its model input from the target with its digital twin (markers, "
+        "B0, motion, sampling), so a file handed to infer is not an input it was "
+        "trained or validated on."
+    )
+
+    @classmethod
+    def converts_loader_target(cls, config: object) -> bool:
+        """The loss brings a k-space loader target to image domain itself."""
+        from spectramr.infrastructure.training.utils.domain_inference import loader_serves_kspace
+
+        return loader_serves_kspace(config)
+
     # parallel_compat: The teacher is frozen and runs under no_grad, so it needs no reduction,
     # only rank 0's values (sync_frozen_module). The student is the wrapped env generator.
     parallel_compat = frozenset({"replicated"})
 
     synthesises_model_input: ClassVar[bool] = True
+
+    routed_loss_kwargs: ClassVar[frozenset[str]] = frozenset({"l1", "ssim", "hfen", "marker_corruption"})
+    #: The reconstruction, marker and latent-distillation terms are inline at their loss-table
+    #: weights; every other declared image loss folds onto (student prediction, clean target).
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset(
+        {"l1", "ssim", "hfen", "marker_corruption", "distill"}
+    )
+    folds_image_losses: ClassVar[bool | None] = True
+    empty_loss_stack_is_design: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -89,17 +152,25 @@ class ConcreteDistillationStrategy(BaseTrainingStrategy):
         self.simulator = build_simulator_from_config(self.config, self.device)
 
         # ── Losses ──
-        self.loss_l1 = create_loss("l1").to(self.device)
-        self.loss_ssim = create_loss("ssim").to(self.device)
-        self.loss_hfen = create_loss("hfen").to(self.device)
-        self.loss_marker = create_loss("marker_corruption").to(self.device)
+        built = build_listed_losses(
+            self.config.losses, ("l1", "ssim", "hfen", "marker_corruption"), self.device
+        )
+        self.loss_l1, self.loss_ssim, self.loss_hfen = built["l1"], built["ssim"], built["hfen"]
+        self.loss_marker = built["marker_corruption"]
 
-        recon = self.config.losses.reconstruction
-        self._lambda_l1 = recon.lambda_l1
-        self._lambda_ssim = recon.lambda_ssim
-        self._lambda_hfen = recon.lambda_hfen
-        self._lambda_marker = recon.lambda_marker  # SSOT: field added to schema
-        self._lambda_distill = recon.lambda_distill  # SSOT: field added to schema
+        # The loss-weight table reads the image_losses list and losses.reconstruction.lambda_*;
+        # an undeclared term is off, not its schema default.
+        self._declared_weights = declared_loss_weights(self.config)
+        self._lambda_l1, self._lambda_ssim, self._lambda_hfen, self._lambda_marker = (
+            self._declared_weights.get(name, 0.0)
+            for name in ("l1", "ssim", "hfen", "marker_corruption")
+        )
+        self._lambda_distill = self._declared_weights.get("distill", 0.0)
+        if not (self._lambda_l1 or self._lambda_ssim or self._lambda_hfen):
+            raise ValueError(
+                "ConcreteDistillationStrategy needs a declared l1, ssim or hfen weight "
+                "(losses.image_losses or losses.reconstruction.lambda_*)."
+            )
 
         # Teacher model: loaded from checkpoint
         self._teacher: torch.nn.Module | None = None
@@ -157,7 +228,8 @@ class ConcreteDistillationStrategy(BaseTrainingStrategy):
             return
         try:
             teacher = _build_teacher(self.config)
-            weights(teacher_path, "generator", teacher, policy="overlap")
+            report = weights(teacher_path, "generator", teacher, policy="overlap")
+            check_network_settings(report, self.config.model, model_type=_TEACHER_TYPE)
             teacher.to(self.device)
             teacher.eval()
             for param in teacher.parameters():
@@ -173,15 +245,6 @@ class ConcreteDistillationStrategy(BaseTrainingStrategy):
                 f"'{teacher_path}' was configured but the teacher failed to load ({e}). "
                 "Fix the path, or unset it to run without distillation."
             ) from e
-
-    def _to_complex(self, batch: torch.Tensor) -> torch.Tensor:
-        """Convert real-stacked tensor to complex."""
-        if torch.is_complex(batch):
-            return batch
-        C = batch.shape[1]
-        if C >= 2 and C % 2 == 0:
-            return torch.complex(batch[:, 0::2], batch[:, 1::2])
-        return batch.to(torch.complex64)
 
     def _compute_losses_impl(
         self,
@@ -201,7 +264,7 @@ class ConcreteDistillationStrategy(BaseTrainingStrategy):
         Returns:
             Loss dict.
         """
-        target_complex = self._to_complex(target_batch)
+        target_complex = _to_complex(target_batch)
         # Bring a k-space-delivered target into image domain once. The Digital
         # Twin, the reconstruction loss and the cached visuals are image-domain;
         # without this an svd-coil arm's clean target / REAL reference is raw
@@ -212,7 +275,12 @@ class ConcreteDistillationStrategy(BaseTrainingStrategy):
         target_complex = self._ensure_image_domain_target(target_complex)
 
         # 1. Digital Twin simulation (expects an image)
-        corrupted_image, marker_prior, _ = self.simulator(target_complex)
+        corrupted_image, marker_prior, _ = self.simulator(
+            target_complex,
+            **acquired_kwargs(kwargs.get("batch"), target_complex),
+            **post_twin_crop_kwargs(self),
+        )
+        target_complex = crop_like_twin(self.simulator, target_complex)
 
         # 2. Marker residual
         marker_mask = self.simulator.marker_mask.to(self.device)
@@ -261,9 +329,9 @@ class ConcreteDistillationStrategy(BaseTrainingStrategy):
         loss_hfen = self.loss_hfen(student_pred, clean_target)
 
         recon_loss = (
-            self._lambda_l1 * loss_l1
-            + self._lambda_ssim * loss_ssim
-            + self._lambda_hfen * loss_hfen
+            self._live_loss_weight("l1") * loss_l1
+            + self._live_or_static_weight("ssim", self._lambda_ssim) * loss_ssim
+            + self._live_or_static_weight("hfen", self._lambda_hfen) * loss_hfen
         )
 
         # 8. Marker corruption loss
@@ -281,7 +349,9 @@ class ConcreteDistillationStrategy(BaseTrainingStrategy):
             loss_distill = torch.tensor(0.0, device=self.device)
 
         g_total_loss = (
-            recon_loss + self._lambda_distill * loss_distill + self._lambda_marker * loss_marker
+            recon_loss
+            + self._live_or_static_weight("distill", self._lambda_distill) * loss_distill
+            + self._live_or_static_weight("marker_corruption", self._lambda_marker) * loss_marker
         )
 
         out: dict[str, Any] = {
@@ -292,6 +362,18 @@ class ConcreteDistillationStrategy(BaseTrainingStrategy):
             "loss_distill": loss_distill.detach(),
             "loss_marker": loss_marker.detach(),
         }
+        aux = fold_builder_image_losses(
+            getattr(self.env, "losses", None),
+            self._weight_table,
+            scheduled_overrides(self),
+            student_pred,
+            clean_target,
+            out,
+            inline_managed=self.inline_losses,
+            iteration=resolve_loop_iteration(self),
+        )
+        if aux is not None:
+            out["g_total_loss"] = g_total_loss + aux
         step = resolve_loop_iteration(self)
         if self.generator_model.training and self._training_metrics_due(self.config, step):
             # #183: the real-stacked pair validation_step scores, untransformed, so units match.
@@ -319,24 +401,21 @@ class ConcreteDistillationStrategy(BaseTrainingStrategy):
         With ``training.distillation.validation_input: loaded`` the twin is skipped: the
         student reads the loaded input scan and is scored against the loaded target.
         """
-        target_batch = self._to_device(target_batch)
         loaded = self._validation_input == "loaded"
-        if loaded:
-            input_batch = self._to_device(input_batch)
         if target_batch.ndim == 5:  # volumetric -> mid-slice (as in training)
             mid = target_batch.shape[-1] // 2
             target_batch = target_batch[..., mid]
             if loaded:
                 input_batch = input_batch[..., mid]
 
-        with torch.no_grad():
-            target_complex = self._to_complex(target_batch)
+        with torch.no_grad(), fixed_validation_draws(self.device, kwargs.get("batch_idx")):
+            target_complex = _to_complex(target_batch)
             # k-space → image once (see _compute_losses_impl) so the cached visual
             # target and val metrics are image-domain, not |k-space|.
             target_complex = self._ensure_image_domain_target(target_complex)
             if loaded:
                 # Real corruption: the loaded scan reaches the student untouched by the twin.
-                student_image = self._ensure_image_domain_target(self._to_complex(input_batch))
+                student_image = self._ensure_image_domain_target(_to_complex(input_batch))
                 if student_image.shape == target_complex.shape and torch.allclose(
                     student_image, target_complex
                 ):
@@ -347,7 +426,10 @@ class ConcreteDistillationStrategy(BaseTrainingStrategy):
                         "corrupted input."
                     )
             else:
-                student_image, _marker_prior, _ = self.simulator(target_complex)
+                student_image, _marker_prior, _ = self.simulator(
+                    target_complex,
+                    **acquired_kwargs(kwargs.get("batch_data"), target_complex),
+                )
             corrupted_input = torch.cat([student_image.real, student_image.imag], dim=1)
 
             # Blind student forward (no marker), honouring the return_latent API
@@ -373,8 +455,8 @@ class ConcreteDistillationStrategy(BaseTrainingStrategy):
             # siblings already use). Without it, train.py falls back to
             # generator(raw 1-ch input) into a 2-ch conv → raises → swallowed →
             # "visual_samples was never captured" (eval_c2/c3/c7, exp_c4).
-            self._last_visual_pred = self._to_complex(student_pred).abs().detach().cpu()
-            self._last_visual_target = self._to_complex(clean_target).abs().detach().cpu()
+            self._last_visual_pred = _to_complex(student_pred).abs().detach().cpu()
+            self._last_visual_target = _to_complex(clean_target).abs().detach().cpu()
 
         return {f"val_{k}": float(v) for k, v in computed.items()}
 

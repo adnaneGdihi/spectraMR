@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 
 class M4RawTripletConfigSchema(BaseModel):
-    """The two registration trees ``register_m4raw_contrasts.py`` writes onto T1.
+    """The two trees registered onto T1 (their producer, register_m4raw_contrasts.py, was removed).
 
     The T2->T1 tree also holds the T1 averages (as links), so T1 and T2 are read
     from it and FLAIR from the FLAIR->T1 tree.

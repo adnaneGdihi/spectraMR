@@ -22,7 +22,7 @@ from spectramr.models.diffusion.samplers import register_sampler
 from .base_diffusion import Diffusion
 
 
-@register_sampler(name="ddim", aliases=["DDIM"])
+@register_sampler(name="ddim")
 class DDIMSampler:
     """DDIM Sampler for generating samples from diffusion models.
 
@@ -44,14 +44,6 @@ class DDIMSampler:
         use_clipped_model_output: bool = False,
         dc_weight: float = 0.0,
     ):
-        """__init__.
-
-        Args:
-            diffusion (Diffusion): Description.
-            eta (float): Description.
-            use_clipped_model_output (bool): Description.
-            dc_weight (float): Description.
-        """
         self.diffusion = diffusion
         self.eta = eta
         self.use_clipped_model_output = use_clipped_model_output
@@ -244,6 +236,7 @@ class DDIMSampler:
         predicted_noise: torch.Tensor,
         t: torch.Tensor,
         num_inference_steps: int,
+        x0_correction: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Single DDIM sampling step.
 
@@ -252,6 +245,9 @@ class DDIMSampler:
             predicted_noise: Model's noise prediction
             t: Current timestep
             num_inference_steps: Total number of inference steps
+            x0_correction: Optional map applied to the clamped ``x_0`` estimate;
+                the step then continues from the corrected estimate and the
+                noise it implies (projection samplers).
 
         Returns:
             Updated sample for next step
@@ -259,10 +255,19 @@ class DDIMSampler:
         """
         # Get current timestep values
         alphas_cumprod_t = self._extract(self.alphas_cumprod, t, x.shape)
-        alphas_cumprod_prev_t = self._extract(self.alphas_cumprod_prev, t, x.shape)
-
-        # Get DDIM-specific values
-        ddim_sigma_t = self._extract(self.ddim_sigmas, t, x.shape)
+        # The loop visits every ``step_ratio``-th level, so the step lands on t - step_ratio,
+        # not t - 1; below level 0 the target is the clean sample (alpha_bar = 1).
+        t_prev = t - self.diffusion.timesteps // num_inference_steps
+        alphas_cumprod_prev_t = torch.where(
+            (t_prev >= 0).view(-1, *([1] * (x.dim() - 1))),
+            self._extract(self.alphas_cumprod, t_prev.clamp(min=0), x.shape),
+            torch.ones_like(alphas_cumprod_t),
+        )
+        ddim_sigma_t = (
+            self.eta
+            * torch.sqrt((1 - alphas_cumprod_prev_t) / (1 - alphas_cumprod_t))
+            * torch.sqrt(1 - alphas_cumprod_t / alphas_cumprod_prev_t)
+        )
 
         # Predict x_0 (original image) from noise prediction
         sqrt_one_minus_alphas_cumprod_t = self._extract(
@@ -277,18 +282,26 @@ class DDIMSampler:
         # Clip predicted x0 for stability
         pred_x0 = torch.clamp(pred_x0, -1.0, 1.0)
 
-        # Direction pointing to x_t
-        dir_xt = torch.sqrt(1.0 - alphas_cumprod_prev_t - ddim_sigma_t**2) * predicted_noise
-
-        # Compute x_{t-1}
-        x_prev = (
-            torch.sqrt(alphas_cumprod_prev_t)
-            * (
-                (x - torch.sqrt(1.0 - alphas_cumprod_t) * predicted_noise)
-                / torch.sqrt(alphas_cumprod_t)
+        if x0_correction is not None:
+            pred_x0 = x0_correction(pred_x0)
+            predicted_noise = (x - sqrt_alphas_cumprod_t * pred_x0) / sqrt_one_minus_alphas_cumprod_t
+            x_prev = (
+                torch.sqrt(alphas_cumprod_prev_t) * pred_x0
+                + torch.sqrt(1.0 - alphas_cumprod_prev_t - ddim_sigma_t**2) * predicted_noise
             )
-            + dir_xt
-        )
+        else:
+            # Direction pointing to x_t
+            dir_xt = torch.sqrt(1.0 - alphas_cumprod_prev_t - ddim_sigma_t**2) * predicted_noise
+
+            # Compute x_{t-1}
+            x_prev = (
+                torch.sqrt(alphas_cumprod_prev_t)
+                * (
+                    (x - torch.sqrt(1.0 - alphas_cumprod_t) * predicted_noise)
+                    / torch.sqrt(alphas_cumprod_t)
+                )
+                + dir_xt
+            )
 
         # Add noise if eta > 0
         if self.eta > 0:
@@ -331,15 +344,6 @@ class DDIMSamplerConfig:
         guidance_scale: float = 1.0,
         dc_weight: float = 0.0,
     ):
-        """__init__.
-
-        Args:
-            eta (float): Description.
-            num_inference_steps (int): Description.
-            use_clipped_model_output (bool): Description.
-            guidance_scale (float): Description.
-            dc_weight (float): Description.
-        """
         self.eta = eta
         self.num_inference_steps = num_inference_steps
         self.use_clipped_model_output = use_clipped_model_output

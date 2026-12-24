@@ -25,7 +25,7 @@ What a report contains
     |-- tables/
     |   |-- tab_2_1_main_results.{md,tex}
     |   `-- tab_2_4_dataset_descriptor.{md,tex}
-    |-- qc_report.html
+    |-- hub/                                   # the run's hub page (run/<run_id>.html)
     |-- report_manifest.json
     `-- report_summary.md                      # human-readable index
 
@@ -113,8 +113,8 @@ misspelled key is an error, never a silently ignored one.
 
       # Optional layers (all default on)
       qc_figures: true            # union the QC plotters into the preset
-      html_report: true           # assemble qc_report.html
-      interactive: true           # plotly layer inside qc_report.html
+      html_report: true           # write the run's hub page under report/hub/
+      interactive: true           # per-case plotly views on that page
       per_call_metrics: true      # emit <run_dir>/per_call_metrics.csv
 
       # Override the task preset (omit, or null, to use the preset)
@@ -245,7 +245,7 @@ Schema field reference
    * - ``html_report``
      - bool
      - ``true``
-     - Assemble ``qc_report.html`` (figures linked from ``figures/``).
+     - Write the run's hub page under ``report/hub/`` (figures linked from ``figures/``).
    * - ``interactive``
      - bool
      - ``true``
@@ -910,6 +910,7 @@ pass overrides through the plotter's ``**kwargs``.
 ``bland_altman``          Agreement (bias +/- 1.96 sigma limits)
 ``significance_matrix``   Pairwise Holm-Bonferroni-corrected p-values
 ``calibration_coverage``  Reliability diagram (empirical vs nominal coverage)
+``fig_conformal_maps``    Pixelwise conformal coverage and width maps (U5)
 ``ablation_heatmap``      Knob x knob -> metric heatmap
 ``acceleration_sweep``    Metric vs acceleration R, +/-1 sigma seed bands
 ``contact_sheet``         Thumbnail montage / index of every other PNG
@@ -943,8 +944,8 @@ pass overrides through the plotter's ``**kwargs``.
 aggregate frame — so it tracks whatever metrics and losses the run computed
 rather than a fixed IQM list. The mosaic and carpet consume the recorded
 ``report_cases`` arrays (or, in the standalone ``spectramr report`` path, the
-recovered ``real_images`` / ``fake_images`` PNG pairs). All three are bundled
-into ``qc_report.html`` when ``reporting.html_report`` is on, and gated per run by
+recovered ``real_images`` / ``fake_images`` PNG pairs). All three appear in the
+run's hub page figures when ``reporting.html_report`` is on, and are gated per run by
 ``reporting.qc_figures``.
 
 *Per-slice distributions, bivariate and embedding figures* (built on the per-slice
@@ -978,6 +979,9 @@ validation PNG pairs in ``logs/metrics``):
                                     ``best``
 ``fig_4_2_layer_drift``             Relative drift per layer group from the first
                                     checkpoint (a column per checkpoint, or per arm)
+``fig_4_5_weight_spectra``          Per weight matrix of the last checkpoint: stable rank
+                                    and the power-law alpha of its eigenvalue tail (Hill
+                                    estimator); 2-6 shaded as the trained range
 ``fig_4_3_progress_strip``          Target, prediction and error at evenly spaced passes
                                     (each pass its own sample); from the saved PNGs
 ``fig_4_4_image_embedding``         Target and prediction of each recorded case in a
@@ -1022,8 +1026,8 @@ each, and writes the dashboard ``index.html`` linking them (see `Dashboard`_).
 Dashboard
 ---------
 
-Every HTML page the reports write (the run ``qc_report.html``, ``comparison.html``, each
-contrast folder's page and the campaign ``index.html``) renders through one shell,
+Every HTML page the reports write (the campaign hub's home, campaign, run and report pages
+and the figure catalog) renders through one shell,
 :mod:`spectramr.infrastructure.reporting.dashboard`. It has one stylesheet built from
 :mod:`spectramr.core.design_tokens`, a light/dark switch that follows the system setting
 until the reader picks one, breadcrumbs back to the campaign, and a section nav.
@@ -1034,32 +1038,74 @@ needs is skipped with its reason in ``report_manifest.json``. The same is availa
 with ``--figures all`` (per run, or with ``--compare``), and in a run's YAML as
 ``reporting.figures: [all]``.
 
-``spectramr report -e <campaign> --dashboard`` rebuilds the site from outputs already on
-disk, without drawing a figure, so a downloaded campaign tree can be re-skinned:
+Campaign hub
+~~~~~~~~~~~~
+
+``spectramr report -e <root> --dashboard`` builds the campaign hub from outputs already on
+disk, without drawing a figure (:mod:`spectramr.infrastructure.reporting.hub`). ``<root>``
+is one run, one campaign, or a folder of campaigns such as a downloaded cluster tree.
+``--out-root`` sets where it is written. Without it, the hub goes into ``<root>`` itself, or
+into ``<run>/report/hub`` for a single run. Pass ``--out-root`` for a downloaded tree so the
+tree itself is never written:
 
 .. code-block:: bash
 
    spectramr report -e <campaign> --compare                 # comparison/ (figures, data)
    spectramr report -e <campaign> --contrast-pairs vs_baseline
-   spectramr report -e <campaign> --dashboard               # index.html over all of it
+   spectramr report -e <campaigns> --dashboard --out-root ~/dashboards/hub
 
-The campaign page reads ``campaign_state.json`` (runs, roles, status), the first
-``comparison*/data/metrics_long.csv`` and every ``contrasts/*/data/paired_stats.csv``.
-It shows:
+The hub has four kinds of page, linked by breadcrumbs:
 
-- **Leaderboard.** One dot per arm and headline metric (mean with a 95% interval), with
-  arms ordered by mean rank over those metrics. The best arm per metric is marked in the
-  accent colour and the baseline in grey.
-- **Ranks across every metric.** Metrics with a declared direction only.
-- **Contrasts.** Each contrast's Cohen's *d*, signed so that right of zero means better
-  than the baseline. When a paired test runs on a transformed scale (``1/N_eq (lower is
-  better)``), the scale's direction is used, not the metric's. Filled dots survive Holm
-  correction.
-- **Runs.** A table linking each run's QC report.
+- **Home** (``index.html``). Every campaign drawn as a row of a 1-D sampling mask, one line
+  per run: tested runs rise by their test score, crashed runs hang below the axis, finished
+  but untested runs are faint, and arms the campaign state lists but never wrote are
+  hollow. Below it, the cross-campaign test leaderboard (each run drawn from its own
+  zero-filled score), band metrics, the acceleration sweep, metric-vs-metric, training and
+  validation curves, the per-slice explorer and the runs table. A filter bar picks the
+  inference folder and shows archived (cancelled, ``.old``, ``acs20``, ``prefix``,
+  ``prev``) and smoke campaigns, which are hidden by default.
+- **Campaign** (``campaign/<name>.html``). The ``description`` from
+  ``campaign_state.json``, each arm's ``metadata`` (description, hypothesis, expected
+  outcome), and a table of the settings that differ between arms, read from each run's
+  ``resolved_config.json``. Each arm is marked against its own baseline: the baseline arm
+  it shares the most settings with, so a campaign with one baseline per R reads each arm
+  against its own cell. Keys present in only some runs are code-version drift and are
+  counted, not shown. Then the search space (parallel coordinates from the varied settings
+  to the test score), the same charts as the home page for this campaign only, and one
+  report figure shown for every arm side by side.
+- **Run** (``run/<run_id>.html``). Status, error, model, acceleration, hardware and the
+  best checkpoint; test results per inference folder; diagnostics grouped by what they
+  measure (coil null space, unmeasured k-space, error by k-space band, bias and variance,
+  data consistency, spectral power, stability, hallucination and uncertainty); training
+  curves; per-slice metrics with slice images; validation images with a step slider; debug
+  snapshots; and every end-of-run report figure by family. The TensorBoard command for the
+  run's gradient and weight histograms is printed on the page.
+- **Reports** (``reports.html`` and ``report/<campaign>--<folder>.html``). Every
+  ``comparison*/`` and ``contrasts/*/`` folder with a ``data/metrics_long.csv``: the
+  leaderboard, ranks, results table, contrast effects with Holm correction, figures and
+  downloads.
 
-Gallery tiles load a 1200 px WebP preview cached in ``figures/_preview/``; the full PNG
-and the PDF are one click away. Missing inputs drop their section rather than failing
-the page.
+**MLflow.** With the ``tracking`` extra (``pip install 'spectramr[tracking]'``),
+``--sync-mlflow`` first loads every run into a local MLflow store
+(``sqlite:///<out-root>/mlflow.db`` unless ``--tracking-uri`` says otherwise). Each campaign
+becomes one experiment, and each run carries its varied settings as parameters, its train and
+validation curves at their own steps (at most 2,000 points per curve), every test metric as
+``test/<inference folder>/<metric>``, and its validation image strips for MLflow's step
+slider. Other files stay linked by path. A run is synced again only when its files change.
+The run and campaign pages then link to the run in MLflow and to the campaign's compare view;
+the reports page prints the ``mlflow ui`` command:
+
+.. code-block:: bash
+
+   spectramr report -e <campaigns> --dashboard --sync-mlflow --out-root ~/dashboards/hub
+   mlflow ui --backend-store-uri sqlite:///$HOME/dashboards/hub/mlflow.db --port 5000
+
+Each run is read from its ``run_summary.json``, not from ``campaign_state.json``, which is
+often stale. When the nested ``campaigns/campaigns/`` mirror holds a second copy of an
+inference folder, the copy that finished last is shown. Figures and slice images are linked
+in place: the hub writes nothing into the tree it reads. Per-run curves and per-slice tables
+are small ``.js`` files loaded on demand, because browsers refuse ``fetch()`` of local JSON
+over ``file://``.
 
 Merged figures. ``mri_a7_kspace_recon`` is now drawn by ``mri_recon_panel`` (baseline
 column and radial k-space error included) and ``fig_3_1_metric_violin`` by
@@ -1091,6 +1137,9 @@ Table catalog
      - ``.md`` + ``.tex``
    * - ``tab_run_summary``
      - One row per ``(split, metric)`` for a single run
+     - ``.csv`` + ``.md`` + ``.tex``
+   * - ``tab_few_shot_learning_curve``
+     - Mean, std, min, max and seed count per (target site, n subjects, split, metric); runs that set ``data.split.few_shot``
      - ``.csv`` + ``.md`` + ``.tex``
 
 Metrics available to the tables
@@ -1211,8 +1260,10 @@ Interactive layer (plotly)
 --------------------------
 
 When ``reporting.interactive`` is on (the default) **and** :mod:`plotly` is
-installed, ``qc_report.html`` gains an interactive layer *beside* the static
-PNGs — the PNGs stay as the print/archival copy and the offline fallback. The
+installed, the run's hub page gains per-case views *beside* the static PNGs, for a run
+that recorded cases (``report_cases/``) or per-call metrics. The PNGs stay as the
+print/archival copy. The hub draws its own training curves, so the interactive learning
+curve below is no longer placed on a page. The
 builders live in :mod:`spectramr.infrastructure.reporting.interactive`; each
 returns an inline ``<div>`` or ``None`` (plotly absent, or no data), so the
 section degrades cleanly to the embedded PNG. Every interactive panel carries a
@@ -1484,7 +1535,7 @@ is produced by a registered plotter under ``plotters/`` (plus the plotly
 ``interactive/`` layer), styled through ``style.py``, and orchestrated by
 :func:`~spectramr.infrastructure.reporting.pipeline.generate_report`. The only
 sanctioned exceptions are the sim2rank meta-evaluation figures under
-``core/metrics/meta_evaluation/`` and dataset EDA under ``data/eda/``, reached by
+``core/metrics/meta_evaluation/`` and dataset EDA under ``infrastructure/reporting/eda/``, reached by
 the separate ``spectramr meta-evaluate`` and EDA paths, never by
 ``spectramr report``. A ratchet test,
 ``tests/unit/infrastructure/reporting/test_plotting_ssot_guard.py``, fails on any
@@ -1518,6 +1569,15 @@ becomes ``slices``. Absent artifacts leave the figure to soft-skip.
 ``mri_a12_fiducial_check`` is fed the recorded image cases like the other case
 plotters. The certificate figures (``certificate_summary``, ``ksd_certificate``) are registered through soft-skipping adapters
 and render when their certificate or result payload is routed.
+
+Theta-prior audit
+~~~~~~~~~~~~~~~~~
+
+``theta_prior_audit`` compares the theta draws a run logged (``theta_log.jsonl``) with the
+prior it declared (``physics.digital_twin.theta_prior`` in ``resolved_config.json``): per axis the
+share of draws per bin against the prior's mass for that bin, with the total-variation distance
+and the count of draws outside the declared support. A run that kept a theta log gets it
+without naming it; a run without one soft-skips.
 
 Validation loss in the learning curves
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

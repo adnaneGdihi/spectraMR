@@ -13,6 +13,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from spectramr.core.compute_device import resolve_torch_device
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
 
@@ -23,13 +24,6 @@ class ContrastFusionBlock(nn.Module):
     """Block for fusing features from multiple MRI contrasts."""
 
     def __init__(self, in_channels: int, out_channels: int, num_contrasts: int = 3):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            num_contrasts (int): Description.
-        """
         super().__init__()
         self.num_contrasts = num_contrasts
 
@@ -72,21 +66,7 @@ class ContrastFusionBlock(nn.Module):
         Args:
             hr_contrast: High-res main contrast [B, C, H, W]
             lr_contrasts: Low-res auxiliary contrasts
-            [B, num_contrasts, C, H, W]
-
-        forward method for ContrastFusionBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            hr_contrast (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            lr_contrasts (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            [B, num_contrasts, C, H, W]"""
         if lr_contrasts is None:
             # No auxiliary contrasts - return HR contrast features
             hr_encoded = self.contrast_encoders[0](hr_contrast)
@@ -129,15 +109,6 @@ class MultiContrastConditionalGenerator(nn.Module):
         base_channels: int = 64,
         num_residual_blocks: int = 16,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            num_aux_contrasts (int): Description.
-            base_channels (int): Description.
-            num_residual_blocks (int): Description.
-        """
         super().__init__()
         self.num_aux_contrasts = num_aux_contrasts
 
@@ -183,24 +154,10 @@ class MultiContrastConditionalGenerator(nn.Module):
         x: torch.Tensor,
         aux_contrasts: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Args:
+        """
         x: Input LR image [B, C, H, W]
         aux_contrasts: Auxiliary contrast images
-        [B, num_contrasts, C, H, W]
-
-        forward method for MultiContrastConditionalGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            aux_contrasts (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        [B, num_contrasts, C, H, W]"""
         # Initial feature extraction
         feat = self.conv_first(x)
 
@@ -243,12 +200,6 @@ class ConditionalResidualBlock(nn.Module):
     """Residual block with contrast conditioning."""
 
     def __init__(self, channels: int, num_aux_contrasts: int):
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            num_aux_contrasts (int): Description.
-        """
         super().__init__()
         self.channels = channels
         self.num_aux_contrasts = num_aux_contrasts
@@ -274,21 +225,7 @@ class ConditionalResidualBlock(nn.Module):
         x: torch.Tensor,
         aux_contrasts: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Forward pass with optional contrast conditioning.
-
-        forward method for ConditionalResidualBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            aux_contrasts (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass with optional contrast conditioning."""
         residual = x
 
         # Main residual path
@@ -316,17 +253,7 @@ class MultiContrastGenerator(nn.Module, IGenerator):
         num_aux_contrasts: int = 2,
         base_channels: int = 64,
         num_residual_blocks: int = 16,
-        **kwargs,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            num_aux_contrasts (int): Description.
-            base_channels (int): Description.
-            num_residual_blocks (int): Description.
-        """
         super().__init__()
         self.generator = MultiContrastConditionalGenerator(
             in_channels=in_channels,
@@ -348,27 +275,6 @@ class MultiContrastGenerator(nn.Module, IGenerator):
         aux_contrasts: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            aux_contrasts (Optional[torch.Tensor]): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for MultiContrastGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            aux_contrasts (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.generator(x, aux_contrasts)
 
     def generate(self, z: torch.Tensor, **kwargs) -> torch.Tensor:
@@ -400,21 +306,19 @@ def create_multi_contrast_generator(
     in_channels: int = 1,
     out_channels: int = 1,
     num_aux_contrasts: int = 2,
-    **kwargs,
 ) -> MultiContrastGenerator:
     """Factory function for multi-contrast generator."""
     return MultiContrastGenerator(
         in_channels=in_channels,
         out_channels=out_channels,
         num_aux_contrasts=num_aux_contrasts,
-        **kwargs,
     )
 
 
 # Example usage and testing
 if __name__ == "__main__":
     # Test the multi-contrast generator
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = torch.device(resolve_torch_device("auto", pipeline="demo", source="__main__").device)
 
     # Create generator
     generator = create_multi_contrast_generator(

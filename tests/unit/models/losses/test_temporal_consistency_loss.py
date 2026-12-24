@@ -33,7 +33,7 @@ def _build(**kwargs: object) -> LossBuilder:
     entry = LossComponentConfig(
         name="temporal_consistency", weight=1.0, enabled=True, kwargs=kwargs
     )
-    losses = LossConfigSchema(output_domain="image", image_losses=[entry])
+    losses = LossConfigSchema(policy={"output_domain": "image"}, image_losses=[entry])
     builder = LossBuilder(_ConfigShim(losses), device="cpu")  # type: ignore[arg-type]
     builder._build_list_based_losses()
     return builder
@@ -54,8 +54,6 @@ def test_unknown_kwarg_raises_at_build() -> None:
         _build(order=2)
 
 
-def test_registry_alias_resolves() -> None:
-    assert LossRegistry.get_loss_class("inter_frame_consistency") is TemporalConsistencyLoss
 
 
 def test_constant_offset_is_ignored_but_damped_motion_is_not() -> None:

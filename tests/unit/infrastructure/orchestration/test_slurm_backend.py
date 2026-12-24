@@ -228,6 +228,17 @@ class TestGenerateJobScript:
         assert "-O training.checkpoint_path=/parent/ckpt.pt" in out
         assert "-O optimization.optimizer.learning_rate=1e-4" in out
 
+    def test_an_override_value_reaches_train_as_one_unexpanded_argument(self) -> None:
+        value = "a b$HOME`x`\\\"c'd"
+        out = self._script(config_overrides={"metadata.description": value})
+        line = next(ln for ln in out.splitlines() if ln.lstrip().startswith('TRAIN_CMD="python'))
+        # The script's own two parses: the double-quoted assignment, then eval.
+        probe = line.strip() + '\nprint_args() { printf "%s\\n" "$@"; }\neval print_args ${TRAIN_CMD#python -m spectramr.cli train}'
+        argv = subprocess.run(
+            ["bash", "-c", probe], capture_output=True, text=True, check=True
+        ).stdout.splitlines()
+        assert f"metadata.description={value}" in argv
+
     def test_custom_slurm_params_override_defaults(self) -> None:
         out = self._script(
             slurm_params={"mem": "32GB", "gpus": 2, "time": "01:00:00"}
@@ -565,7 +576,7 @@ class TestGenerateArrayJobScript:
     # rather than pattern-matched (#2542).
     @staticmethod
     def _dispatch_argv(script: str, restart_count: str | None) -> list[str]:
-        body = script.split("cd /project/spectramr\n", 1)[1].split("TASK_EXIT_CODE=$?", 1)[0]
+        body = script.split("cd /project/spectramr || exit 3\n", 1)[1].split("TASK_EXIT_CODE=$?", 1)[0]
         body = body.replace("python -m spectramr.cli.manifest_dispatch", "echo DISPATCH")
         # The granted-GPU/core derivation is exercised on its own in
         # test_slurm_backend_topology.py; this helper observes the resume guard, so
@@ -669,3 +680,32 @@ class TestClinicalDisclaimerSuppression:
             base_dir="/project/spectramr",
         )
         assert "export SPECTRAMR_SUPPRESS_CLINICAL_WARNING=1" in script
+
+
+def test_failed_array_sacct_query_raises_instead_of_reporting_no_tasks(monkeypatch) -> None:
+    # An empty dict here reads every task as vanished; two polls then mark a running arm completed.
+    class _Failed:
+        returncode = 1
+        stdout = ""
+        stderr = "slurmdbd unreachable"
+
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: _Failed())
+    with pytest.raises(RuntimeError, match="slurmdbd unreachable"):
+        SLURMBackend(dry_run=False).query_array_task_status([500])
+
+
+def test_array_script_quotes_paths_with_spaces() -> None:
+    # Unquoted, `cd /data/my runs/...` ran `cd /data/my` and the task went on in the wrong directory.
+    base = "/data/my runs/tree"
+    script = SLURMBackend.generate_array_job_script(
+        manifest_path=f"{base}/out/manifest.txt",
+        n_tasks=2,
+        output_base=f"{base}/out",
+        base_dir=base,
+        dispatch_dir=f"{base}/out/dispatch",
+        slurm_params={"account": "acct"},
+    )
+    assert "\ncd '/data/my runs/tree' || exit 3\n" in script
+    assert "export PYTHONPATH='/data/my runs/tree'/src:" in script
+    assert "--manifest '/data/my runs/tree/out/manifest.txt'" in script
+    assert "--output-base '/data/my runs/tree/out'" in script

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import pytest
 
+from spectramr.config.schemas.enums import SplitRole
 from spectramr.infrastructure.builders.directors.test_split import (
+    config_for_calibration_split,
     config_for_test_split,
     declares_test_set,
 )
@@ -55,6 +57,36 @@ def test_no_declared_test_set_raises_instead_of_borrowing_validation(config):
         config_for_test_split(bare)
 
 
+def _with_calibration(config, path="calibration.json"):
+    source = config.data.source.model_copy(update={"calibration_index_path": path})
+    return config.model_copy(update={"data": config.data.model_copy(update={"source": source})})
+
+
+def test_the_calibration_split_validates_on_the_calibration_manifest_uncapped(config):
+    capped_loader = config.validation.loader.model_copy(update={"num_batches": 3, "num_samples": 9})
+    capped = _with_calibration(config).model_copy(
+        update={"validation": config.validation.model_copy(update={"loader": capped_loader})}
+    )
+    source = config_for_calibration_split(capped).data.source
+    assert (source.index_path, source.validation_index_path) == ("calibration.json",) * 2
+    assert (source.test_index_path, source.calibration_index_path) == (None, None)
+    loader = config_for_calibration_split(capped).validation.loader
+    assert (loader.num_batches, loader.num_samples) == (None, None)
+
+
+def test_the_test_split_drops_the_calibration_manifest(config):
+    assert config_for_test_split(_with_calibration(config)).data.source.calibration_index_path is None
+
+
+def test_no_declared_calibration_set_raises_instead_of_borrowing_validation(config):
+    from unittest.mock import MagicMock
+
+    with pytest.raises(ValueError, match="No residual calibration set"):
+        config_for_calibration_split(config)
+    with pytest.raises(ValueError, match="No residual calibration set"):
+        config_for_calibration_split(MagicMock())
+
+
 def test_config_owned_paired_test_is_declared_only_when_the_partition_names_one():
     from types import SimpleNamespace
 
@@ -76,16 +108,46 @@ def test_config_owned_paired_test_is_declared_only_when_the_partition_names_one(
 def test_the_test_loader_scores_one_slice_per_batch(config, monkeypatch):
     from spectramr.infrastructure.builders.directors import data_pipeline_director, test_split
 
-    seen = {}
+    seen, devices = {}, []
 
     class _Director:
-        def __init__(self, cfg):
-            pass
+        def __init__(self, cfg, device):
+            devices.append(device)
 
         def build_dataloaders(self, **kw):
             seen.update(kw)
             return None, "loader"
 
     monkeypatch.setattr(data_pipeline_director, "DataPipelineDirector", _Director)
-    assert test_split.build_test_loader(config, num_workers=0) == "loader"
-    assert seen == {"num_workers": 0, "val_batch_size": test_split.TEST_BATCH_SIZE}
+    assert test_split.build_test_loader(config, "cuda:0", num_workers=0) == "loader"
+    assert devices == ["cuda:0"], "the test pass transforms on the run's device"
+    # The test copy points both manifests at the test set: only the served side is guarded (I10).
+    assert seen == {
+        "num_workers": 0,
+        "val_batch_size": test_split.TEST_BATCH_SIZE,
+        "split_role": SplitRole.EVALUATION,
+        "val_only": True,
+    }
+
+
+def test_a_hint_test_side_is_pinned_by_its_subjects(config, tmp_path):
+    """``split.type: manifest`` + ``enable_test_split``: the test pass is the hint's test side."""
+    from tests.utils.manifest_v1 import build_m4raw_manifest
+
+    files = [(split, f"20220610{i:02d}", "T1", 1) for i, split in enumerate(
+        ("train", "train", "val", "test", "test"), start=1
+    )]
+    manifest = build_m4raw_manifest(tmp_path, files)
+    source = config.data.source.model_copy(
+        update={"index_path": str(manifest), "validation_index_path": None, "test_index_path": None}
+    )
+    split = config.data.split.model_copy(update={"type": "manifest"})
+    data = config.data.model_copy(
+        update={"source": source, "split": split, "enable_test_split": True}
+    )
+    arm = config.model_copy(update={"data": data})
+    assert declares_test_set(arm)
+    pinned = config_for_test_split(arm).data
+    assert pinned.split.type == "subjects"
+    assert sorted(pinned.split.val_subjects) == ["2022061004", "2022061005"]
+    assert pinned.enable_test_split is False

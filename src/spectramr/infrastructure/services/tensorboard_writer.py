@@ -38,16 +38,30 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from spectramr.config.schemas.enums import TrackingService
+from spectramr.core.module_utils import local_shard
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     import torch
 
     from spectramr.config.schemas.logging import LoggingConfigSchema
 
-try:  # pragma: no cover - import shape depends on the environment
-    from torch.utils.tensorboard import SummaryWriter
-except ImportError:  # pragma: no cover
-    SummaryWriter = None  # type: ignore[assignment]
+_UNRESOLVED: Any = object()
+#: Imported by the first writer that is enabled: ``torch.utils.tensorboard`` pulls in
+#: tensorboard, boto3 and botocore (about 300 modules), which a run with tracking off,
+#: a non-zero rank and ``spectramr audit`` never use. ``None`` once resolved means absent.
+SummaryWriter: Any = _UNRESOLVED
+
+
+def _resolve_summary_writer() -> None:
+    global SummaryWriter
+    if SummaryWriter is not _UNRESOLVED:
+        return
+    try:  # pragma: no cover - import shape depends on the environment
+        from torch.utils import tensorboard
+    except ImportError:  # pragma: no cover
+        SummaryWriter = None
+    else:
+        SummaryWriter = tensorboard.SummaryWriter
 
 
 logger = logging.getLogger(__name__)
@@ -93,6 +107,7 @@ class TensorBoardWriter:
 
         if not (self._requested and is_rank_zero):
             return
+        _resolve_summary_writer()
         if SummaryWriter is None:
             # `tensorboard` is in the `viz` EXTRA, not core, while `service`
             # defaults to `tensorboard`. So "missing" splits in two, and only
@@ -178,17 +193,25 @@ class TensorBoardWriter:
 
         Reads distributions rather than norms because that is what separates the
         failure modes -- a collapsed layer and a saturated one can share a norm
-        but never share a shape (pitfall #20).
+        but never share a shape (pitfall #20). A sharded model shows this rank's shard;
+        a parameter not held here (ZeRO-3 releases them) is counted and logged.
         """
         if not self.enabled or step % self._interval != 0:
             return
+        absent = 0
         for name, param in model.named_parameters():
             if not param.requires_grad:
                 continue
             safe = name.replace(".", "/")
-            self._writer.add_histogram(f"{prefix}/weights/{safe}", param, step)
+            weight = local_shard(param)
+            if weight.numel() == 0:
+                absent += 1
+                continue
+            self._writer.add_histogram(f"{prefix}/weights/{safe}", weight, step)
             if param.grad is not None:
-                self._writer.add_histogram(f"{prefix}/grads/{safe}", param.grad, step)
+                self._writer.add_histogram(f"{prefix}/grads/{safe}", local_shard(param.grad), step)
+        if absent:
+            logger.info("[TensorBoard] no histogram for %d parameters not held on this rank", absent)
 
     def text(self, tag: str, body: str, step: int = 0) -> None:
         """Free text, used for the resolved-config dump.
@@ -200,6 +223,16 @@ class TensorBoardWriter:
         if not self.enabled:
             return
         self._writer.add_text(tag, body, global_step=step)
+
+    def embedding(
+        self, mat: torch.Tensor, metadata: list[list[str]], header: list[str], tag: str, step: int
+    ) -> None:
+        """Projector rows (``add_embedding``): one row of ``mat`` per sample, labelled by ``metadata``."""
+        if not self.enabled:
+            return
+        self._writer.add_embedding(
+            mat, metadata=metadata, metadata_header=header, tag=tag, global_step=step
+        )
 
     def record_hparam_metric(self, name: str, value: Any) -> None:
         """Remember a metric for the HParams dashboard written at close."""

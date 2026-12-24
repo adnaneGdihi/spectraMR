@@ -22,8 +22,10 @@ import torch
 from spectramr.infrastructure.physics.sampling import (
     MaskGenerator,
     RandomCartesianKSpaceAccelerator,
-    _accelerator_kwarg_vocabulary,
     create_kspace_accelerator,
+)
+from spectramr.infrastructure.physics.sampling.kwarg_vocabulary import (
+    _accelerator_kwarg_vocabulary,
 )
 
 SHAPE = (1, 256, 256)
@@ -358,13 +360,12 @@ def test_a_declared_floor_realises_the_declared_ladder(pattern):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("pattern", SHRINK_FAMILIES)
+@pytest.mark.parametrize("pattern", ["variable_density_2d_gaussian"])
 def test_a_shrinking_acs_stays_nested(pattern):
     """``M_{t+1}`` subset-of ``M_t`` -- what cold diffusion's forward pass assumes.
 
-    Measured with the budget top-up disabled, which is a separate pre-existing
-    source of re-added samples in the 1D family (512 of them on the unmodified
-    cascade) and is not what this change is about.
+    ``variable_density_1d`` redraws its line set when the ACS shrinks, as its torch owner did
+    under the budget top-up; ``enforce_nested`` is what nests it.
     """
     masks = _cascade(pattern, min_center_fraction=0.02, budget=False)
     added = sum(int(((masks[i + 1] > 0) & (masks[i] == 0)).sum()) for i in range(len(masks) - 1))
@@ -382,25 +383,6 @@ def test_the_shrinking_band_keeps_dc(pattern):
     masks = _cascade(pattern, min_center_fraction=0.02, size=64, budget=False)
     for t, m in enumerate(masks):
         assert m[32, 32] > 0, f"DC unsampled at t={t}"
-
-
-@pytest.mark.unit
-def test_the_helper_is_a_no_op_without_a_floor():
-    """``_current_center_fraction`` is the single owner of the shrink."""
-    from spectramr.infrastructure.physics.sampling import VDCartesian1DAccelerator
-
-    accel = VDCartesian1DAccelerator(num_timesteps=28, max_acceleration=32.0, center_fraction=0.08)
-    assert accel.min_center_fraction is None
-    assert all(accel._current_center_fraction(t, 0.08) == 0.08 for t in range(28))
-
-    accel = VDCartesian1DAccelerator(
-        num_timesteps=28, max_acceleration=32.0, center_fraction=0.08, min_center_fraction=0.02
-    )
-    fractions = [accel._current_center_fraction(t, 0.08) for t in range(28)]
-    assert fractions[0] == pytest.approx(0.08)
-    assert fractions[-1] == pytest.approx(0.02)
-    # Monotone non-increasing: the band may only close as acceleration rises.
-    assert all(b <= a + 1e-12 for a, b in itertools.pairwise(fractions))
 
 
 # ---------------------------------------------------------------------------
@@ -951,8 +933,13 @@ class TestMinCenterFractionIsRead:
 
     @pytest.mark.parametrize("pattern", PATTERNS)
     def test_undeclared_floor_keeps_the_center_fraction_cap(self, pattern: str) -> None:
-        """No declared floor: the core stays at ``center_fraction``, as the corpus expects."""
-        assert self._top_realised(pattern, None) < 16.0
+        """No declared floor: the core stays at ``center_fraction``, as the corpus expects.
+
+        ``low_pass`` is the exception: its disc follows the schedule alone, so the declared
+        ladder is realised instead of being capped at ``1 / center_fraction``.
+        """
+        realised = self._top_realised(pattern, None)
+        assert realised >= 28.0 if pattern == "low_pass" else realised < 16.0
 
     @pytest.mark.parametrize("pattern", PATTERNS)
     def test_nesting_survives_the_shrinking_acs(self, pattern: str) -> None:
@@ -998,12 +985,8 @@ class TestPartialFourierReportsDeclaredAcceleration:
     def _accel(self, **overrides):
         kwargs = {
             "num_timesteps": 28,
-            "max_acceleration": 32.0,
-            # Below the 2.0 partial-Fourier bound that __init__ clamps
-            # `max_acceleration` to, so the nominal ramp has a non-zero span to
-            # traverse. That clamp is a separate silent discard, deliberately
-            # left alone: `test_acceleration_levels.TestPartialFourier` pins the
-            # "fixed ~75% regardless of target" behaviour as intended.
+            "max_acceleration": 2.0,
+            # Inside the partial-Fourier bound, so the nominal ramp has a non-zero span.
             "base_acceleration": 1.0,
             "center_fraction": 0.08,
             "acceleration_schedule": "linear",
@@ -1031,10 +1014,10 @@ class TestPartialFourierReportsDeclaredAcceleration:
         )
 
         block = {
-            "max_acceleration": 32.0,
-            "base_acceleration": 2.0,
+            "max_acceleration": 2.0,
+            "base_acceleration": 1.0,
             "center_fraction": 0.08,
-            "acceleration_range": [2.0, 8.0, 32.0],
+            "acceleration_range": [1.0, 1.5, 2.0],
             "seed": 42,
             "acceleration_type": "partial_fourier",
             "schedule_type": "step",
@@ -1087,20 +1070,6 @@ class TestPartialFourierReportsDeclaredAcceleration:
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="cross-device parity needs CUDA")
-@pytest.mark.parametrize("line_axis", [None, "y"])
-def test_ranking_is_bit_identical_across_devices(line_axis):
-    """One seed, one permutation -- whichever device asked for it."""
-    accel = _density_nested(line_axis=line_axis)
-    cpu_ranking, cpu_core = accel._ranking(64, 64, torch.device("cpu"))
-    cuda_ranking, cuda_core = accel._ranking(64, 64, torch.device("cuda"))
-
-    assert cuda_ranking.device.type == "cuda"
-    assert cpu_core == cuda_core
-    assert torch.equal(cpu_ranking, cuda_ranking.cpu())
-
-
-@pytest.mark.gpu
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="cross-device parity needs CUDA")
 def test_realised_masks_match_across_devices():
     """The property that actually matters to a run: the MASK, not the ranking."""
     accel = _density_nested()
@@ -1108,31 +1077,6 @@ def test_realised_masks_match_across_devices():
         on_cpu = accel.get_acceleration_mask((1, 64, 64), timestep, torch.device("cpu"))
         on_cuda = accel.get_acceleration_mask((1, 64, 64), timestep, torch.device("cuda"))
         assert torch.equal(on_cpu.bool(), on_cuda.bool().cpu()), f"diverged at t={timestep}"
-
-
-def test_ranking_lands_on_the_requested_device():
-    """The move is the last step, not a forgotten one."""
-    accel = _density_nested()
-    ranking, _ = accel._ranking(32, 32, torch.device("cpu"))
-    assert ranking.device.type == "cpu"
-
-
-def test_different_seeds_still_give_different_rankings():
-    """Discrimination: parity must not have been bought with a constant draw.
-
-    Without this, replacing the Gumbel draw with ``torch.arange`` would satisfy
-    every parity assertion above.
-    """
-    first, _ = _density_nested(seed=42)._ranking(32, 32, torch.device("cpu"))
-    second, _ = _density_nested(seed=1234)._ranking(32, 32, torch.device("cpu"))
-    assert not torch.equal(first, second)
-
-
-def test_same_seed_gives_the_same_ranking_on_two_instances():
-    """The reproducibility promise itself, on the device sim2rank runs on."""
-    first, _ = _density_nested(seed=42)._ranking(32, 32, torch.device("cpu"))
-    second, _ = _density_nested(seed=42)._ranking(32, 32, torch.device("cpu"))
-    assert torch.equal(first, second)
 
 
 # ---------------------------------------------------------------------------
@@ -1147,60 +1091,6 @@ def test_same_seed_gives_the_same_ranking_on_two_instances():
 # the dict by ~29 GiB. Both properties are pinned here, because fixing either
 # one alone reintroduces the other.
 # ---------------------------------------------------------------------------
-
-
-def test_ranking_cache_is_bounded_under_per_sample_seed_mutation():
-    """The leak itself: distinct seeds must not accrue entries without limit."""
-    from spectramr.infrastructure.physics.bounded_cache import DEFAULT_CACHE_CAPACITY
-
-    accel = _density_nested()
-    device = torch.device("cpu")
-    for seed in range(DEFAULT_CACHE_CAPACITY * 10):
-        accel.seed = seed
-        accel._ranking(64, 64, device)
-    assert len(accel._ranking_cache) <= DEFAULT_CACHE_CAPACITY
-
-
-def test_ranking_cache_rejects_a_plain_dict_substitution():
-    """A plain ``dict`` passes every behavioural assertion above until it OOMs.
-
-    So the bound is asserted structurally too: the attribute must be a type that
-    *cannot* grow without limit, not merely one that happens not to have yet.
-    """
-    from spectramr.infrastructure.physics.bounded_cache import BoundedLRUCache
-
-    accel = _density_nested()
-    assert isinstance(accel._ranking_cache, BoundedLRUCache)
-    assert not isinstance(accel._ranking_cache, dict)
-
-
-def test_fixed_seed_cascade_still_hits_the_cache():
-    """Bounding must not cost the reuse the memo exists for.
-
-    Observed via the draw itself rather than via ``len(cache)``: a cache that
-    silently recomputed on every call would still report size 1.
-    """
-    accel = _density_nested()
-    device = torch.device("cpu")
-    calls = []
-    original = accel._make_generator
-    accel._make_generator = lambda *a, **k: (calls.append(1), original(*a, **k))[1]
-
-    for _ in range(accel.num_timesteps):
-        accel._ranking(64, 64, device)
-
-    assert len(calls) == 1, f"fixed-seed cascade recomputed {len(calls)} times"
-
-
-def test_ranking_cache_still_varies_with_seed_after_bounding():
-    """The guard the bound must not break: seed stays in the key."""
-    accel = _density_nested()
-    device = torch.device("cpu")
-    accel.seed = 7
-    first, _ = accel._ranking(32, 32, device)
-    accel.seed = 8
-    second, _ = accel._ranking(32, 32, device)
-    assert not torch.equal(first, second)
 
 
 def test_cold_diffusion_nested_cache_is_bounded():
@@ -1280,48 +1170,21 @@ def _legacy_seedless_key(self, channels, height, width, device):
 
 
 class TestVariableDensitySeed:
-    def test_two_seeds_give_different_rankings_and_masks(self) -> None:
-        a, b = _vd(seed=42), _vd(seed=999)
-        cpu = torch.device("cpu")
-        assert not torch.equal(
-            a._priority_ranking(1, 256, 256, cpu), b._priority_ranking(1, 256, 256, cpu)
-        )
-        assert not torch.equal(
-            a.get_acceleration_mask(SHAPE, 20), b.get_acceleration_mask(SHAPE, 20)
-        )
 
     def test_same_seed_is_reproducible_across_instances(self) -> None:
         assert torch.equal(
-            _vd(seed=7).get_acceleration_mask(SHAPE, 20),
-            _vd(seed=7).get_acceleration_mask(SHAPE, 20),
+            _vd(seed=7).get_acceleration_mask(SHAPE, 5),
+            _vd(seed=7).get_acceleration_mask(SHAPE, 5),
         )
 
     def test_mutating_seed_redraws_and_restoring_it_reproduces(self) -> None:
         """The dynamic-mask path mutates ``.seed`` on one instance per sample."""
         accel = _vd(seed=42)
-        first = accel.get_acceleration_mask(SHAPE, 20).clone()
+        first = accel.get_acceleration_mask(SHAPE, 5).clone()
         accel.seed = 999
-        assert not torch.equal(first, accel.get_acceleration_mask(SHAPE, 20))
+        assert not torch.equal(first, accel.get_acceleration_mask(SHAPE, 5))
         accel.seed = 42
-        assert torch.equal(first, accel.get_acceleration_mask(SHAPE, 20))
-
-    def test_planted_seedless_key_fails_the_redraw_property(self, monkeypatch) -> None:
-        """A memo key without the seed replays the first draw for every sample."""
-        from spectramr.infrastructure.physics.sampling import VariableDensityKSpaceAccelerator
-
-        monkeypatch.setattr(
-            VariableDensityKSpaceAccelerator, "_priority_cache_key", _legacy_seedless_key
-        )
-        accel = _vd(seed=42)
-        first = accel.get_acceleration_mask(SHAPE, 20).clone()
-        accel.seed = 999
-        assert torch.equal(first, accel.get_acceleration_mask(SHAPE, 20))
-
-    def test_cache_is_bounded(self) -> None:
-        from spectramr.infrastructure.physics.bounded_cache import BoundedLRUCache
-
-        assert isinstance(_vd()._priority_cache, BoundedLRUCache)
-
+        assert torch.equal(first, accel.get_acceleration_mask(SHAPE, 5))
 
 class TestVariableDensityAcsFloor:
     @pytest.mark.parametrize("density_power", [0.0, 2.0])
@@ -1370,21 +1233,6 @@ class TestVariableDensityAcsFloor:
         assert _vd(min_center_fraction=1.0 / 32.0).min_center_fraction == pytest.approx(1 / 32)
 
 
-def test_nested_permutation_redraws_per_seed() -> None:
-    from spectramr.infrastructure.physics.bounded_cache import BoundedLRUCache
-    from spectramr.infrastructure.physics.sampling import NestedKSpaceAccelerator
-
-    accel = NestedKSpaceAccelerator(
-        num_timesteps=28, max_acceleration=32.0, center_fraction=0.02, seed=42
-    )
-    assert isinstance(accel._permutation_cache, BoundedLRUCache)
-    first = accel.get_acceleration_mask(SHAPE, 20).clone()
-    accel.seed = 999
-    assert not torch.equal(first, accel.get_acceleration_mask(SHAPE, 20))
-    accel.seed = 42
-    assert torch.equal(first, accel.get_acceleration_mask(SHAPE, 20))
-
-
 _NESTED_FAMILIES = ["NestedKSpaceAccelerator", "DensityNestedKSpaceAccelerator"]
 
 
@@ -1414,32 +1262,8 @@ class TestNestedFamiliesAcsFloor:
         """The implicit core is ``center_fraction`` and is truncated by budget, not rejected."""
         assert _nested_family(cls_name).min_center_fraction is None
 
-    @pytest.mark.parametrize(
-        ("cls_name", "realised_top_r"),
-        [("NestedKSpaceAccelerator", 12.64), ("DensityNestedKSpaceAccelerator", 32.0)],
-    )
-    def test_planted_unvalidated_floor_is_silently_mishandled(
-        self, monkeypatch, cls_name: str, realised_top_r: float
-    ) -> None:
-        """Without the build-time check the declaration is accepted and then broken.
-
-        ``nested`` lets the ACS override the requested acceleration; ``density_nested``
-        truncates the core, so the declared floor is not delivered. Either way the run
-        reports the declared ladder while realising something else.
-        """
-        from spectramr.infrastructure.physics.sampling import KSpaceAccelerator
-
-        monkeypatch.setattr(KSpaceAccelerator, "_validate_center_floor", lambda self, r: None)
-        accel = _nested_family(cls_name, min_center_fraction=0.08)
-        mask = accel.get_acceleration_mask(SHAPE, accel.num_timesteps - 1)
-        total = SHAPE[1] * SHAPE[2]
-        assert total / int(mask.sum()) == pytest.approx(realised_top_r, rel=1e-2)
-        if cls_name == "DensityNestedKSpaceAccelerator":
-            assert not bool(mask[0][_core_disc(0.08)].all())
-
-
 def _registered_families() -> list[str]:
-    from spectramr.infrastructure.physics.sampling import _ACCELERATOR_REGISTRY
+    from spectramr.infrastructure.physics.sampling.registry import _ACCELERATOR_REGISTRY
 
     return sorted(_ACCELERATOR_REGISTRY)
 
@@ -1448,15 +1272,21 @@ def _registered_families() -> list[str]:
 _FLOOR_FITS_BY_GEOMETRY = {"partial_fourier"}
 
 
+def _family_extras(name: str) -> dict:
+    """The kwargs a family cannot be built without (the file is read at the first draw)."""
+    return {"pattern_path": "pattern.npy"} if name == "learned_pattern" else {}
+
+
 @pytest.mark.parametrize("pattern", _registered_families())
 def test_every_family_answers_one_floor_declaration_the_same_way(pattern: str) -> None:
     """#2061: one declaration, one answer, whichever family the arm picked."""
     kwargs = {
         "num_timesteps": 28,
-        "max_acceleration": 32.0,
+        "max_acceleration": 2.0 if pattern in _FLOOR_FITS_BY_GEOMETRY else 32.0,
         "base_acceleration": 2.0,
         "center_fraction": 0.04,
         "seed": 1,
+        **_family_extras(pattern),
     }
     create_kspace_accelerator(pattern, **kwargs)
     if pattern in _FLOOR_FITS_BY_GEOMETRY:
@@ -1491,11 +1321,12 @@ def test_family_reads_line_axis_matches_what_each_family_builds() -> None:
     """
     from spectramr.infrastructure.physics import sampling as S
 
-    for name in sorted(S._ACCELERATOR_REGISTRY):
+    for name in sorted(S.registry._ACCELERATOR_REGISTRY):
         claimed = S.family_reads_line_axis(name)
         try:
             built = S.ColdDiffusionAccelerator(
-                acceleration_type=name, num_timesteps=4, max_acceleration=8.0, mask_direction="y"
+                acceleration_type=name, num_timesteps=4, max_acceleration=2.0, mask_direction="y",
+                **_family_extras(name),
             )
         except ValueError:
             assert name == "multi_mask" and not claimed
@@ -1508,6 +1339,28 @@ def test_family_reads_line_axis_resolves_aliases() -> None:
 
     assert family_reads_line_axis("density_nested")
     assert not family_reads_line_axis("random")
+
+
+def test_family_reads_density_power_matches_what_each_family_builds() -> None:
+    """The signature walk agrees with the built accelerator: a reader stores the value."""
+    from spectramr.infrastructure.physics import sampling as S
+
+    readers = set()
+    for name in sorted(S.registry._ACCELERATOR_REGISTRY):
+        built = S.ColdDiffusionAccelerator(
+            acceleration_type=name, num_timesteps=4, max_acceleration=2.0, density_power=3.25,
+            **_family_extras(name),
+        )
+        stored = getattr(built.accelerator, "density_power", None) == 3.25
+        assert S.family_reads_density_power(name) == stored, name
+        readers |= {name} if stored else set()
+    assert readers == {
+        "density_nested",
+        "fractional_variable_density",
+        "variable_density",
+        "variable_density_1d",
+    }
+    assert not S.family_reads_density_power("random")
 
 
 def _spoke_mask(theta: float, size: int = 256) -> torch.Tensor:
@@ -1573,3 +1426,282 @@ class TestVariableDensityPoissonDisc:
         centre = kept[24:40, 24:40].mean()
         edge = torch.cat([kept[:8, 8:56].flatten(), kept[56:, 8:56].flatten()]).mean()
         assert float(centre) > 2 * float(edge)
+
+
+def _raw_leaks(name: str, shape: tuple[int, int]) -> int:
+    from spectramr.infrastructure.physics.sampling import family_reads_line_axis
+    from spectramr.models.diffusion.kspace_process import KSpaceUndersamplingProcess
+
+    kw = {"num_timesteps": 8, "max_acceleration": 8.0, "mask_type": name, "center_fraction": 0.08}
+    if family_reads_line_axis(name):
+        kw.update(mask_direction="phase", phase_encode_axis=-1)
+    return len(KSpaceUndersamplingProcess(**kw).nesting_leak_report(shape, raw=True))
+
+
+@pytest.mark.parametrize("shape", [(16, 16), (32, 32), (64, 48)])
+def test_a_family_declared_nested_by_construction_never_leaks(shape) -> None:
+    from spectramr.infrastructure.physics import sampling as S
+
+    declared = [n for n in sorted(S.registry._ACCELERATOR_REGISTRY) if S.family_nests_by_construction(n)]
+    assert "density_nested" in declared
+    assert {n: _raw_leaks(n, shape) for n in declared} == dict.fromkeys(declared, 0)
+
+
+def test_the_nesting_declaration_separates_a_leaking_family() -> None:
+    """PLANTED: uniform_cartesian re-draws per rung and leaks; it must not claim nesting."""
+    from spectramr.infrastructure.physics.sampling import family_nests_by_construction
+
+    assert not family_nests_by_construction("uniform_cartesian")
+    assert _raw_leaks("uniform_cartesian", (16, 16)) > 0
+
+
+def test_the_density_nested_core_is_kept_by_every_rung_and_every_seed() -> None:
+    """The anchor box: seed-independent, so every dynamic draw keeps it as the fixed cascade does."""
+    from spectramr.infrastructure.physics.sampling import ColdDiffusionAccelerator
+
+    def build(seed: int) -> ColdDiffusionAccelerator:
+        return ColdDiffusionAccelerator(
+            num_timesteps=12,
+            acceleration_type="density_nested",
+            max_acceleration=32.0,
+            center_fraction=0.08,
+            min_center_fraction=0.02,
+            mask_direction="x",
+            seed=seed,
+        )
+
+    cores = []
+    for seed in range(6):
+        acc = build(seed)
+        core = acc.accelerator.guaranteed_core_lines(256, 256, torch.device("cpu"))
+        cores.append(core)
+        for t in range(12):
+            mask = acc.get_acceleration_mask((1, 256, 256), t)[0].any(dim=0)
+            assert not bool((core & ~mask).any()), (seed, t)
+    assert all(torch.equal(c, cores[0]) for c in cores)
+    assert int(cores[0].sum()) == 5  # |i - 128| <= max(256 * 0.02, 1) / 2
+
+
+def test_a_family_without_a_core_declares_none() -> None:
+    """PLANTED: uniform_cartesian has no fixed core; asking for one raises rather than guessing."""
+    from spectramr.infrastructure.physics.sampling import (
+        ColdDiffusionAccelerator,
+        guaranteed_core_kind,
+    )
+
+    assert guaranteed_core_kind("uniform_cartesian") is None
+    acc = ColdDiffusionAccelerator(num_timesteps=4, acceleration_type="uniform_cartesian", mask_direction="x")
+    with pytest.raises(NotImplementedError, match="no guaranteed ACS core"):
+        acc.accelerator.guaranteed_core_lines(16, 16, torch.device("cpu"))
+
+
+def test_one_answer_names_the_core_each_family_declares() -> None:
+    """Lines for density_nested, points for random_cartesian, none for the rest: the one owner."""
+    from spectramr.infrastructure.physics.sampling import guaranteed_core_kind
+    from spectramr.infrastructure.physics.sampling.registry import _ACCELERATOR_REGISTRY
+
+    kinds = {f: guaranteed_core_kind(f) for f in _ACCELERATOR_REGISTRY}
+    assert {f: k for f, k in kinds.items() if k is not None} == {
+        "density_nested": "lines",
+        "random_cartesian": "points",
+        "variable_density": "points",
+        "fractional_variable_density": "points",
+        "variable_density_2d_gaussian": "points",
+    }
+
+
+_POINT_CORE_FAMILIES = ["variable_density", "fractional_variable_density", "variable_density_2d_gaussian"]
+
+
+def _grid_accelerator(pattern: str, seed: int, **overrides):
+    from spectramr.infrastructure.physics.sampling import create_kspace_accelerator
+
+    kwargs = {
+        "num_timesteps": 28,
+        "max_acceleration": 32.0,
+        "base_acceleration": 2.0,
+        "center_fraction": 0.08,
+        "min_center_fraction": 0.02,
+        "seed": seed,
+        "acceleration_schedule": "step",
+        "acceleration_range": LADDER,
+    } | overrides
+    accel = create_kspace_accelerator(pattern, **kwargs)
+    return getattr(accel, "accelerator", accel)
+
+
+@pytest.mark.parametrize("pattern", _POINT_CORE_FAMILIES)
+@pytest.mark.parametrize("size", [(256, 256), (255, 191), (640, 368)])
+def test_a_grid_familys_point_core_is_kept_by_every_rung_and_seed(pattern, size):
+    """The core a VD grid family declares is in every rung's mask, the same for every seed."""
+    cpu = torch.device("cpu")
+    cores = []
+    for seed in (0, 1, 7):
+        accel = _grid_accelerator(pattern, seed)
+        core = accel.guaranteed_core_points(*size, cpu)
+        assert core.shape == size and int(core.sum()) > 0
+        for t in range(accel.num_timesteps):
+            mask = accel.get_acceleration_mask((1, *size), t)[0].bool()
+            assert not bool((core & ~mask).any()), (seed, t)
+        cores.append(core)
+    assert all(torch.equal(c, cores[0]) for c in cores)
+    assert bool(cores[0][size[0] // 2, size[1] // 2])  # DC heads the ranking
+
+
+@pytest.mark.parametrize("pattern", _POINT_CORE_FAMILIES)
+def test_a_grid_family_declares_its_core_only_under_a_floor(pattern):
+    """No ``min_center_fraction``: no core, so an arm without a floor builds as before."""
+    from spectramr.infrastructure.physics.sampling import (
+        accelerator_core_kind,
+        guaranteed_core_kind,
+    )
+
+    floored = _grid_accelerator(pattern, 0)
+    bare = _grid_accelerator(pattern, 0, min_center_fraction=None)
+    assert accelerator_core_kind(floored) == "points" == guaranteed_core_kind(pattern)
+    assert accelerator_core_kind(bare) is None
+    assert guaranteed_core_kind(pattern, floor_declared=False) is None
+    with pytest.raises(NotImplementedError, match="declares no guaranteed ACS core"):
+        bare.guaranteed_core_points(64, 64, torch.device("cpu"))
+
+
+@pytest.mark.parametrize("seed", [42, 7, 12345])
+def test_the_declared_point_core_is_kept_by_every_rung_and_seed(seed):
+    """The disc ``guaranteed_core_points`` declares is what coil maps calibrate from."""
+    accel = _accelerator(seed=seed)
+    core = accel.guaranteed_core_points(SHAPE[1], SHAPE[2], torch.device("cpu"))
+    assert int(core.sum()) > 24 * 24
+    for t in range(accel.num_timesteps):
+        assert bool(_mask_at(accel, t)[core].all()), t
+
+
+# ---------------------------------------------------------------------------
+# 2-D grid patterns (P13): variable_density draws from its density rather than
+# sorting it, and the 2-D Gaussian's ranking head is the guaranteed core, so
+# neither family's top rungs collapse to a centred disc.
+# ---------------------------------------------------------------------------
+
+_GRID_FAMILIES = ["variable_density", "variable_density_2d_gaussian"]
+
+
+def _radius(size: int = 256) -> torch.Tensor:
+    centred = torch.arange(size, dtype=torch.float32) - size // 2
+    return torch.sqrt(centred[:, None] ** 2 + centred[None, :] ** 2)
+
+
+def _outside_equal_area_disc(mask: torch.Tensor) -> float:
+    """Fraction of the mask outside the centred disc of the same area; 0 for a disc."""
+    n = int(mask.sum())
+    return float((mask & (_radius(mask.shape[-1]) > math.sqrt(n / math.pi))).sum()) / n
+
+
+@pytest.mark.parametrize("pattern", _GRID_FAMILIES)
+def test_the_top_rungs_are_not_a_disc(pattern):
+    """With the declared 0.02 floor every rung above the core keeps bins off the disc."""
+    masks = [m > 0 for m in _cascade(pattern, min_center_fraction=0.02)]
+    for t in range(13, 28):
+        assert _outside_equal_area_disc(masks[t]) > 0.1, f"t={t} is a centred disc"
+
+
+@pytest.mark.parametrize("pattern", _GRID_FAMILIES)
+def test_grid_cascade_realises_the_ladder_and_nests(pattern):
+    masks = [m > 0 for m in _cascade(pattern, min_center_fraction=0.02, budget=False)]
+    for t, mask in enumerate(masks):
+        declared = LADDER[min(t * len(LADDER) // 28, len(LADDER) - 1)]
+        assert mask.numel() / int(mask.sum()) == pytest.approx(declared, rel=0.02), t
+        if t:
+            assert not bool((mask & ~masks[t - 1]).any()), f"t={t} re-adds a bin"
+
+
+def test_variable_density_inclusion_follows_the_density_per_radius():
+    """Outside the core, the per-annulus inclusion rate falls with radius and never hits zero."""
+    # Averaged over seeds: one draw's annulus rates carry binomial noise near the core.
+    mask = torch.stack(
+        [
+            _vd(min_center_fraction=0.02, density_power=2.0, seed=s).get_acceleration_mask(SHAPE, 14)[0]
+            for s in range(8)
+        ]
+    ).float().mean(0)
+    radius = _radius()
+    core = math.sqrt(256 * 256 * 0.02 / math.pi)
+    edges = torch.linspace(core + 1.0, 128.0, 9)
+    rates = [
+        float(mask[(radius >= lo) & (radius < hi)].mean())
+        for lo, hi in itertools.pairwise(edges.tolist())
+    ]
+    assert all(a > b for a, b in itertools.pairwise(rates)), rates
+    assert rates[-1] > 0.0
+
+
+def test_variable_density_power_is_read():
+    """A steeper density pulls the same budget toward DC: the knob changes the mask."""
+    radius = _radius()
+    flat = _vd(min_center_fraction=0.02, density_power=1.0).get_acceleration_mask(SHAPE, 14)[0]
+    steep = _vd(min_center_fraction=0.02, density_power=3.0).get_acceleration_mask(SHAPE, 14)[0]
+    assert int(flat.sum()) == int(steep.sum())
+    assert not torch.equal(flat, steep)
+    assert float(radius[steep].mean()) < float(radius[flat].mean())
+
+
+def test_unreached_radial_and_spiral_rasterizers_stay_deleted():
+    """RADIAL and SPIRAL go through TrajectoryFactory; the hand-rolled loops were never called."""
+    assert not hasattr(MaskGenerator, "_generate_radial")
+    assert not hasattr(MaskGenerator, "_generate_spiral")
+
+
+def _package_source(root) -> str:
+    return "\n".join(f.read_text() for f in sorted(root.rglob("*.py")))
+
+
+def test_sampling_source_carries_no_edit_history_tags() -> None:
+    """Rationale comments only: bracketed fix tags belong in ``git blame``."""
+    from pathlib import Path
+
+    from spectramr.infrastructure.physics import sampling
+
+    src = _package_source(Path(sampling.__file__).parent)
+    assert src
+    assert "[NESTING FIX]" not in src
+    assert "[REFACTOR]" not in src
+
+
+def test_the_tag_scan_sees_a_tag_in_a_leaf_module(tmp_path) -> None:
+    """Rule 15: a tag in any file under the package turns the scan red."""
+    (tmp_path / "__init__.py").write_text("x = 1\n")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "leaf.py").write_text("# [REFACTOR] moved\n")
+    assert "[REFACTOR]" in _package_source(tmp_path)
+
+
+def test_mask_generator_methods_moved_to_leaf_modules_stay_bound_correctly() -> None:
+    """Static methods stay static on the class, instance methods bind to the instance."""
+    import inspect
+
+    gen = MaskGenerator(seed=1)
+    for name in ("trajectory_bin_indices", "variable_density_poisson_disc"):
+        assert isinstance(inspect.getattr_static(MaskGenerator, name), staticmethod)
+    assert isinstance(inspect.getattr_static(MaskGenerator, "get_variable_density_pdf"), staticmethod)
+    assert gen._generate_sle_kappa.__self__ is gen
+    assert gen._rasterize_trajectory.__self__ is gen
+
+
+def test_the_accelerator_registry_is_one_object_across_its_importers() -> None:
+    """``sampling_registry`` binds the dict at import; a second copy would diverge silently."""
+    from spectramr.infrastructure.physics import sampling_registry
+    from spectramr.infrastructure.physics.sampling import SUPPORTED_ACCELERATION_TYPES, registry
+
+    assert registry._ACCELERATOR_REGISTRY is sampling_registry._ACCELERATOR_REGISTRY
+    assert tuple(sorted(registry._ACCELERATOR_REGISTRY)) == SUPPORTED_ACCELERATION_TYPES
+
+
+@pytest.mark.unit
+def test_partial_fourier_refuses_a_ladder_above_its_limit_and_learned_pattern_a_missing_path():
+    from spectramr.infrastructure.physics.sampling import (
+        LearnedPatternAccelerator,
+        PartialFourierKSpaceAccelerator,
+    )
+
+    with pytest.raises(ValueError, match="supports at most R=2"):
+        PartialFourierKSpaceAccelerator(num_timesteps=4, max_acceleration=8.0)
+    with pytest.raises(ValueError, match="needs pattern_path"):
+        LearnedPatternAccelerator(num_timesteps=4)

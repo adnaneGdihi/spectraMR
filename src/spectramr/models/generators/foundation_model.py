@@ -17,13 +17,6 @@ class SelectiveSSM(nn.Module):
     """Selective State Space Model (simplified Mamba backbone)."""
 
     def __init__(self, d_model: int, d_state: int = 16, dt_rank: int = None):
-        """__init__.
-
-        Args:
-            d_model (int): Description.
-            d_state (int): Description.
-            dt_rank (int): Description.
-        """
         super().__init__()
         self.d_model = d_model
         self.d_state = d_state
@@ -45,20 +38,7 @@ class SelectiveSSM(nn.Module):
         Args:
             x: [B, L, D]
         Returns:
-            y: [B, L, D]
-
-        forward method for SelectiveSSM.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            y: [B, L, D]"""
         B, L, D = x.shape
 
         # Project input to get dt, B, C
@@ -150,14 +130,6 @@ class MambaBlock(nn.Module):
     """Enhanced Mamba/SSM Block with selective state space."""
 
     def __init__(self, d_model: int, d_state: int = 16, d_conv: int = 4, expand: int = 2):
-        """__init__.
-
-        Args:
-            d_model (int): Description.
-            d_state (int): Description.
-            d_conv (int): Description.
-            expand (int): Description.
-        """
         super().__init__()
         self.d_model = d_model
         self.d_inner = int(expand * d_model)
@@ -194,20 +166,7 @@ class MambaBlock(nn.Module):
         Args:
             x: [B, L, D]
         Returns:
-            output: [B, L, D]
-
-        forward method for MambaBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            output: [B, L, D]"""
         residual = x
         x = self.norm(x)
 
@@ -248,16 +207,6 @@ class FoundationModel(nn.Module, IGenerator):
         patch_size: int = 16,
         text_embedding_dim: int = 0,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            d_model (int): Description.
-            num_layers (int): Description.
-            patch_size (int): Description.
-            text_embedding_dim (int): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -284,29 +233,12 @@ class FoundationModel(nn.Module, IGenerator):
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "FoundationModel"
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return sum(p.numel() for p in self.parameters())
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         return input_shape
 
     def generate(self, z: torch.Tensor, **kwargs) -> torch.Tensor:
@@ -321,21 +253,7 @@ class FoundationModel(nn.Module, IGenerator):
             text_embedding: [B, text_embedding_dim] (optional)
 
         Returns:
-            Reconstructed image [B, C, H, W]
-
-        forward method for FoundationModel.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            text_embedding (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Reconstructed image [B, C, H, W]"""
         # Patch Embed
         x_embed = self.patch_embed(x)  # [B, D, H/p, W/p]
         B, D, H_p, W_p = x_embed.shape
@@ -349,8 +267,9 @@ class FoundationModel(nn.Module, IGenerator):
             x_seq = torch.cat([t_emb, x_seq], dim=1)
 
         # Mamba Layers
+        # MambaBlock adds its own residual; adding x_seq again made each layer 2x + f(x).
         for layer in self.layers:
-            x_seq = x_seq + layer(x_seq)
+            x_seq = layer(x_seq)
 
         # Remove Text Token if present
         if self.text_embedding_dim > 0 and x_seq.shape[1] > (H_p * W_p):

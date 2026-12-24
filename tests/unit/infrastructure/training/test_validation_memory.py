@@ -68,3 +68,16 @@ def test_the_reduced_peak_is_the_largest_rank_peak(monkeypatch) -> None:
     monkeypatch.setattr(trace, "_read", lambda: (10.0, 100.0))
     trace.end()
     assert "max peak over ranks=900 MiB" in lines[-1]
+
+
+def test_reads_memory_through_the_device_backend() -> None:
+    from tests.utils.fake_cuda_backend import FakeCudaBackend, replace_backend
+
+    fake = FakeCudaBackend()
+    previous = replace_backend(fake)
+    try:
+        trace = ValidationMemoryTrace("cuda", emit=[].append)
+        assert trace.enabled
+        assert trace._read() == (fake.allocated / (1 << 20), fake.peak / (1 << 20))
+    finally:
+        replace_backend(previous)

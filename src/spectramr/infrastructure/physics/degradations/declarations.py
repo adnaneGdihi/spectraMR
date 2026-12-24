@@ -117,13 +117,6 @@ KNOWN_COLLINEAR_PAIRS: Mapping[tuple[str, str], str] = {
         "echo (|cos| 0.89 in 2-D, 0.95 in multislice and 3-D). The echo train's ky-dependent "
         "PSF and a real fat distribution separate them."
     ),
-    ("flow_voids", "inflow_enhancement"): (
-        "Both act only inside the same seeded vessel map (one draw per sample from the seed), "
-        "voids scaling the vessel signal down by washout and inflow scaling it up by fresh "
-        "magnetisation, so their residuals share one support with opposite signs (|cos| ~0.99 "
-        "in multislice and 3-D). They differ in sign, velocity law and slice-order dependence, "
-        "which a measured vessel map or a signed score separates."
-    ),
     # slice_crosstalk saturates each slice by its neighbours' profile tails: a smooth per-slice
     # gain below 1, so on the volume phantom its residual is a multiple of |x|, like these.
     ("adc_clipping", "slice_crosstalk"): (

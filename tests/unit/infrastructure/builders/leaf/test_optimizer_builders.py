@@ -12,6 +12,21 @@ from __future__ import annotations
 
 
 
+def _canonical_optimization(**knobs):
+    """Place each knob at its canonical `optimization` path, as RENAMES records it."""
+    from spectramr.config.schemas.renames import RENAMES
+
+    out: dict = {}
+    for key, value in knobs.items():
+        rec = RENAMES.get(f"optimization.{key}")
+        path = rec.canonical.split(".")[1:] if rec else [key]
+        node = out
+        for part in path[:-1]:
+            node = node.setdefault(part, {})
+        node[path[-1]] = value
+    return out
+
+
 class _StubConfig:
     """Minimal stand-in for ``TrainingSettings``.
 
@@ -46,7 +61,7 @@ class TestOptimizerBuilderAgreesWithTheConfigResolver:
             def __init__(self, optimization):
                 self.optimization = optimization
 
-        return _Cfg(OptimizationConfigSchema(**overrides))
+        return _Cfg(OptimizationConfigSchema(**_canonical_optimization(**overrides)))
 
     @staticmethod
     def _group(optimizer):
@@ -124,7 +139,7 @@ class TestOptimizerBuilderHonoursTTUR:
 
         return _Cfg(
             OptimizationConfigSchema(
-                learning_rate=1e-4, discriminator_learning_rate=2.5e-5
+                optimizer={"learning_rate": 1e-4, "discriminator_learning_rate": 2.5e-5}
             )
         )
 
@@ -233,3 +248,37 @@ class TestTheLearningRateComesFromTheConfig:
     def test_without_ttur_the_discriminator_shares_the_base_rate(self) -> None:
         opt = self._build(role="discriminator", type="adamw", learning_rate=7.5e-4)
         assert opt.param_groups[0]["lr"] == 7.5e-4
+
+
+def test_the_leaf_builder_keeps_the_category_ratios() -> None:
+    """The leaf builder rebuilds its spec; dropping the ratios would train at 1.0 silently."""
+    import pytest
+    import torch.nn as nn
+
+    from spectramr.config.schemas.optimization import OptimizationConfigSchema
+    from spectramr.infrastructure.builders.leaf.optimizer_builders import OptimizerBuilder
+    from spectramr.models.blocks.kan_layer import KANLayer
+    from spectramr.models.generators.kspace_cold_diffusion_generator import (
+        KSpaceColdDiffusionGenerator,
+    )
+
+    class Tiny(nn.Module):
+        get_differential_lr_param_groups = KSpaceColdDiffusionGenerator.get_differential_lr_param_groups
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.kan = KANLayer(3, 2)
+            self.body = nn.Linear(2, 2)
+
+    class _Cfg:
+        optimization = OptimizationConfigSchema(
+            optimizer={
+                "learning_rate": 1e-3,
+                "category_groups": {"kan_spline": {"lr_multiplier": 0.1}},
+            }
+        )
+        model = None
+
+    opt = OptimizerBuilder(_Cfg()).with_model(Tiny()).build()
+    kan = next(g for g in opt.param_groups if g.get("name") == "kan")
+    assert kan["lr"] == pytest.approx(1e-4)

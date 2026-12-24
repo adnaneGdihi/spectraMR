@@ -6,7 +6,7 @@ matplotlib.use("Agg")
 
 import pandas as pd
 
-from spectramr.infrastructure.reporting.catalog.examples_payloads import make_phase_table
+from spectramr.infrastructure.reporting.catalog.examples_payloads_runs import make_phase_table
 from spectramr.infrastructure.reporting.comparison.coverage_matrix import coverage_grid, make
 
 ARMS = ["a", "b"]

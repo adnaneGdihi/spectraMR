@@ -56,7 +56,6 @@ __all__ = [
     "ALLOC_GPU_ENV_PER_NODE",
     "allocated_gpus_per_node",
     "cgroup_cpu_quota",
-    "cgroup_memory_limit_gb",
     "cpu_model",
     "cpu_resources",
     "env_int",
@@ -242,29 +241,6 @@ def cgroup_cpu_quota() -> float | None:
         return None
     if quota > 0 and period > 0:
         return round(quota / period, 2)
-    return None
-
-
-def cgroup_memory_limit_gb() -> float | None:
-    """Container memory ceiling in GB, or ``None`` when unlimited/absent.
-
-    Same trap as the CPU quota: inside a container ``psutil.virtual_memory()``
-    reports the *host's* RAM, so a run that OOM'd at 8 GB looks like it had 1 TB.
-    """
-    for path in (
-        "/sys/fs/cgroup/memory.max",  # cgroup v2
-        "/sys/fs/cgroup/memory/memory.limit_in_bytes",  # cgroup v1
-    ):
-        raw = read_first_line(path)
-        if not raw or raw == "max":
-            continue
-        try:
-            limit = int(raw)
-        except ValueError:
-            continue
-        # v1 encodes "unlimited" as a near-2^63 sentinel; treat >1 PB as unset.
-        if 0 < limit < 1024**5:
-            return round(limit / _BYTES_PER_GB, 2)
     return None
 
 

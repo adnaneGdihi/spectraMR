@@ -126,20 +126,6 @@ class BaseLoss(nn.Module):
             Tensor: The computed loss.
 
         Raises:
-            NotImplementedError: If the subclass does not implement this method.
-
-        forward method for BaseLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            pred (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            NotImplementedError: If the subclass does not implement this method."""
         # TODO: Subclasses must implement this method
         raise NotImplementedError("Subclasses must implement the forward method.")

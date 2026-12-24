@@ -65,7 +65,6 @@ def _soft_dice_per_class(p: torch.Tensor, t: torch.Tensor, smooth: float) -> tor
 
 @register_loss(
     name="segmentation_dice",
-    aliases=["SegmentationDiceLoss", "anti_hallucination_dice", "synthseg_dice"],
     domain="image",
 )
 class SegmentationDiceLoss(nn.Module):

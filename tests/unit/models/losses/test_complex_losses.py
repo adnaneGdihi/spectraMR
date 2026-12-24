@@ -315,7 +315,8 @@ def test_sense_adjoint_l1_raises_on_non_finite_smaps_during_training() -> None:
     target = torch.randn(1, 2, 8, 8)
     smaps = torch.randn(1, 2, 8, 8)
     smaps[0, 0, 0, 0] = float("nan")
-    with pytest.raises(ValueError, match="non-finite smaps"):
+    # A device-side assert: RuntimeError on CPU, an asynchronous device assert on CUDA.
+    with pytest.raises(RuntimeError, match="non-finite smaps"):
         loss(pred, target, smaps=smaps)
 
 
@@ -555,7 +556,7 @@ def test_the_support_floor_is_reachable_from_the_yaml_kwargs():
 # #2338: with the arm's log1p compression, the loss must decompress before its iFFT,
 # so it scores the same image it would score on the uncompressed plane.
 def test_sense_adjoint_l1_decompresses_when_log_scaled():
-    from spectramr.data.transforms.normalization import compress_kspace_log
+    from spectramr.data.normalization.kspace_log import compress_kspace_log
 
     torch.manual_seed(0)
     img_t = torch.randn(1, _COILS, 16, 16, dtype=torch.complex64)
@@ -585,3 +586,112 @@ def test_restrict_to_acquired_is_reached_through_the_computer_kwarg_filter() -> 
         ComplexL1Loss(restrict_to_acquired=True), pred, target, acquired=acquired, mask=acquired
     )
     assert loss == pytest.approx(1.0, abs=1e-4)
+
+
+def test_complex_l1_refuses_a_channel_mismatch_only_when_armed() -> None:
+    pred, target = _complex_tensor((1, 2, 4, 4)), _complex_tensor((1, 4, 4, 4))
+    with pytest.raises(ValueError, match="refuses to repeat or slice"):
+        ComplexL1Loss(refuse_channel_mismatch=True)(pred, target)
+    # Outside the M4Raw k-space cohort the historical repeat stands, so no arm changes.
+    assert ComplexL1Loss()(pred, target) == ComplexL1Loss()(pred.repeat(1, 2, 1, 1), target)
+
+
+def test_complex_l1_restricted_ignores_energy_planted_in_never_acquired_columns() -> None:
+    target = _complex_tensor((1, 2, 4, 6))
+    target[..., 4:] = 0.0
+    acquired = torch.zeros(1, 1, 4, 6)
+    acquired[..., :4] = 1.0
+    pred = target.clone()
+    pred[..., :4] += 0.5
+    planted = pred.clone()
+    planted[..., 4:] = 100.0 + 100.0j
+    loss = ComplexL1Loss(restrict_to_acquired=True)
+    assert loss(planted, target, acquired=acquired) == loss(pred, target, acquired=acquired)
+    assert ComplexL1Loss()(planted, target) > ComplexL1Loss()(pred, target)
+
+
+def _sense_pair() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    torch.manual_seed(3)
+    shape = (1, _COILS, 8, 8)
+    img_p = torch.complex(torch.randn(shape), torch.randn(shape))
+    img_t = torch.complex(torch.randn(shape), torch.randn(shape))
+    smaps = torch.complex(torch.rand(shape) + 0.5, torch.rand(shape) * 0.1)
+    return _interleaved_kspace(img_p), _interleaved_kspace(img_t), smaps
+
+
+def test_sense_adjoint_l1_componentwise_default_is_the_old_expression() -> None:
+    pred, target, smaps = _sense_pair()
+    loss = SENSEAdjointL1Loss()
+    loss.eval()
+    old = SENSEAdjointL1Loss(l1_form="componentwise")
+    old.eval()
+    assert torch.equal(loss(pred, target, smaps=smaps), old(pred, target, smaps=smaps))
+
+
+def test_sense_adjoint_l1_modulus_is_invariant_under_a_global_phase_and_componentwise_is_not() -> None:
+    pred, target, smaps = _sense_pair()
+    phase = torch.exp(torch.tensor(0.7j))
+
+    def rotated(k: torch.Tensor) -> torch.Tensor:
+        z = torch.view_as_complex(k.unflatten(1, (-1, 2)).movedim(2, -1).contiguous()) * phase
+        return torch.view_as_real(z).movedim(-1, 2).flatten(1, 2)
+
+    for form, invariant in (("modulus", True), ("componentwise", False)):
+        loss = SENSEAdjointL1Loss(l1_form=form)
+        loss.eval()
+        a = loss(pred, target, smaps=smaps)
+        b = loss(rotated(pred), rotated(target), smaps=smaps)
+        assert torch.allclose(a, b, rtol=1e-5) is invariant, form
+
+
+def test_sense_adjoint_l1_rejects_an_unknown_l1_form() -> None:
+    with pytest.raises(ValueError, match="l1_form"):
+        SENSEAdjointL1Loss(l1_form="hypot")
+
+
+def test_sense_adjoint_l1_shares_the_bridged_images_without_changing_the_value() -> None:
+    """Inside shared_kspace_images the raw operands' images are reused; value and grad unchanged."""
+    from spectramr.models.losses.physics_losses import kspace_to_image, shared_kspace_images
+
+    torch.manual_seed(0)
+    loss = SENSEAdjointL1Loss().double()
+    loss.train()
+    pred = torch.randn(1, 4, 8, 8, dtype=torch.double, requires_grad=True)
+    target = torch.randn(1, 4, 8, 8, dtype=torch.double)
+    smaps = torch.randn(1, 4, 8, 8, dtype=torch.double)
+    want = loss(pred, target, smaps=smaps)
+    (want_grad,) = torch.autograd.grad(want, pred)
+    with shared_kspace_images():
+        shared = kspace_to_image(pred, return_complex=True)
+        got = loss(pred, target, smaps=smaps)
+        assert kspace_to_image(pred, return_complex=True) is shared
+    (got_grad,) = torch.autograd.grad(got, pred)
+    torch.testing.assert_close(got, want, rtol=0, atol=0)
+    torch.testing.assert_close(got_grad, want_grad, rtol=0, atol=1e-12)
+
+
+def test_sense_adjoint_l1_normalized_computes_denominator_once(monkeypatch) -> None:
+    """Pred and target share the maps, so the floored sum|S|^2 is computed once and the
+    loss equals the per-image ``coil_combine_sense`` form exactly."""
+    import spectramr.infrastructure.physics.coil_sensitivity as cs
+
+    g = torch.Generator().manual_seed(5)
+    pred = torch.randn(2, 8, 12, 10, generator=g)
+    target = torch.randn(2, 8, 12, 10, generator=g)
+    smaps = torch.randn(2, 4, 12, 10, dtype=torch.complex64, generator=g)
+    loss = SENSEAdjointL1Loss(normalize=True)
+
+    from spectramr.models.losses.physics_losses import kspace_to_image
+
+    ip = kspace_to_image(pred, return_complex=True, log_scaled=False)
+    it = kspace_to_image(target, return_complex=True, log_scaled=False)
+    reference = torch.nn.functional.l1_loss(
+        torch.view_as_real(cs.coil_combine_sense(ip, smaps)),
+        torch.view_as_real(cs.coil_combine_sense(it, smaps)),
+    )
+
+    calls = []
+    real_floor = cs._support_floor
+    monkeypatch.setattr(cs, "_support_floor", lambda *a: calls.append(1) or real_floor(*a))
+    assert torch.equal(loss(pred, target, smaps=smaps), reference)
+    assert len(calls) == 1

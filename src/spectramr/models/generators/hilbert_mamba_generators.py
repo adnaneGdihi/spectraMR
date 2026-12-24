@@ -28,7 +28,6 @@ Reference:
 from __future__ import annotations
 
 import logging
-import math
 from typing import Any
 
 import torch
@@ -121,20 +120,7 @@ class _HilbertLinearize(nn.Module):
             x: ``[B, C, H, W]`` or ``[B, C, D, H, W]``.
 
         Returns:
-            Tuple of (sequence ``[B, C, L]``, original spatial shape).
-
-        forward method for _HilbertLinearize.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, tuple[int, ...]]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Tuple of (sequence ``[B, C, L]``, original spatial shape)."""
         spatial = x.shape[2:]
         lin = self._get_linearizer(spatial, x.device)
         return lin(x), spatial
@@ -171,20 +157,7 @@ class _MambaEncoder(GradCheckpointingMixin, nn.Module):
         self.norm = nn.LayerNorm(d_model)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Process [B, L, D] sequence through Mamba stack with residuals.
-
-        forward method for _MambaEncoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Process [B, L, D] sequence through Mamba stack with residuals."""
         ckpt = self._checkpointing_active()
         for layer in self.layers:
             x = x + (checkpoint(layer, x, use_reentrant=False) if ckpt else layer(x))
@@ -203,18 +176,6 @@ class _ConvStem(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward method for _ConvStem.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.proj(x)
 
 
@@ -230,18 +191,6 @@ class _ConvHead(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward method for _ConvHead.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.proj(x)
 
 
@@ -261,7 +210,6 @@ class _ConvHead(nn.Module):
     output_domain="image",
     accepts_complex=False,
     requires_paired_data=True,
-    strict_kwargs=True,
 )
 class MMMamba(NestedGradCheckpointingMixin, nn.Module):
     """Macro-Micro Nested Mamba for tractable 3D volumetric processing.
@@ -310,20 +258,7 @@ class MMMamba(NestedGradCheckpointingMixin, nn.Module):
         self.head = _ConvHead(d_model, out_channels)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward: ULF → HF with macro-micro hierarchy.
-
-        forward method for MMMamba.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward: ULF → HF with macro-micro hierarchy."""
         x, vol_shape = _squeeze_volume_to_2d(x)
         feat = self.stem(x)
         seq, shape = self.linearize(feat)  # [B, D, L]
@@ -378,7 +313,6 @@ class MMMamba(NestedGradCheckpointingMixin, nn.Module):
     output_domain="image",
     accepts_complex=False,
     requires_paired_data=True,
-    strict_kwargs=True,
 )
 class MDIMamba(nn.Module):
     """Multi-Directional Isotropic Mamba.
@@ -442,20 +376,7 @@ class MDIMamba(nn.Module):
         logger.info("[MDIMamba] modes=%s, d_model=%d", self.modes, d_model)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward: multi-directional average in spatial domain.
-
-        forward method for MDIMamba.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward: multi-directional average in spatial domain."""
         x, vol_shape = _squeeze_volume_to_2d(x)
         feat = self.stem(x)
         accum = torch.zeros_like(feat)
@@ -489,7 +410,6 @@ class MDIMamba(nn.Module):
     output_domain="image",
     accepts_complex=False,
     requires_paired_data=True,
-    strict_kwargs=True,
 )
 class TwoHalfDMamba(nn.Module):
     """2.5D Orthogonal Slice-to-Volume Mamba.
@@ -541,10 +461,6 @@ class TwoHalfDMamba(nn.Module):
         supports 5D input so no squeeze is needed for the 3D path.
         The 5D path handles full volumes with cross-plane Mamba.
 
-        forward method for TwoHalfDMamba.
-
-        Executes PyTorch tensor operations.
-
         Args:
             x (torch.Tensor, shape (B, C, H, W) or (B, C, H, W, D)):
                 TorchIO convention with depth as the last axis. Earlier
@@ -555,10 +471,7 @@ class TwoHalfDMamba(nn.Module):
                 [256, 256, 16]``).
 
         Returns:
-            torch.Tensor: Output tensor in the same shape convention as the input.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            torch.Tensor: Output tensor in the same shape convention as the input."""
         is_3d = x.dim() == 5
 
         if is_3d:
@@ -623,7 +536,6 @@ class TwoHalfDMamba(nn.Module):
     output_domain="image",
     accepts_complex=False,
     requires_paired_data=True,
-    strict_kwargs=True,
 )
 class HLDMamba(nn.Module):
     """Hilbert Latent Diffusion Mamba — 1D noise predictor for diffusion.
@@ -641,7 +553,7 @@ class HLDMamba(nn.Module):
         out_channels: Output channels (predicted noise, same as HF).
         d_model: Mamba model dimension.
         num_layers: Number of Mamba blocks.
-        time_embed_dim: Timestep embedding dimension.
+        time_embedding_dim: Timestep embedding dimension.
         linearization_mode: Linearization mode for Hilbert curve.
     """
 
@@ -652,7 +564,7 @@ class HLDMamba(nn.Module):
         d_model: int = 128,
         num_layers: int = 6,
         d_state: int = 16,
-        time_embed_dim: int = 256,
+        time_embedding_dim: int = 256,
         linearization_mode: str = "hilbert_2d",
         num_timesteps: int = DEFAULT_DIFFUSION_TIMESTEPS,
     ) -> None:
@@ -664,9 +576,9 @@ class HLDMamba(nn.Module):
 
         # Timestep embedding
         self.time_mlp = nn.Sequential(
-            nn.Linear(1, time_embed_dim),
+            nn.Linear(1, time_embedding_dim),
             nn.GELU(),
-            nn.Linear(time_embed_dim, d_model),
+            nn.Linear(time_embedding_dim, d_model),
         )
 
         self.encoder = _MambaEncoder(d_model, num_layers, d_state)
@@ -685,21 +597,7 @@ class HLDMamba(nn.Module):
             timesteps: Diffusion timesteps [B] (normalized 0→1).
 
         Returns:
-            Predicted noise [B, C_out, H, W].
-
-        forward method for HLDMamba.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            timesteps (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Predicted noise [B, C_out, H, W]."""
         x, vol_shape = _squeeze_volume_to_2d(x)
         feat = self.stem(x)
         seq, shape = self.linearize(feat)  # [B, D, L]
@@ -731,7 +629,6 @@ class HLDMamba(nn.Module):
     output_domain="image",
     accepts_complex=False,
     requires_paired_data=True,
-    strict_kwargs=True,
 )
 class HilbertMambaUNet(nn.Module):
     """Hilbert-Mamba U-Net — encoder-decoder with skip connections.
@@ -819,20 +716,7 @@ class HilbertMambaUNet(nn.Module):
         return self.linearize.reverse(processed, shape)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward: U-Net with Hilbert-Mamba at every level.
-
-        forward method for HilbertMambaUNet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward: U-Net with Hilbert-Mamba at every level."""
         x, vol_shape = _squeeze_volume_to_2d(x)
         skips = []
 

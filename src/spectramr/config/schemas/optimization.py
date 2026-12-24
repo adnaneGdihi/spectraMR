@@ -11,7 +11,7 @@ config-readability work groups them into named sub-blocks:
       gradient:  {accumulation_steps, enable_checkpointing, clip: {...}}
       precision: {enabled, dtype}
       compile:   {enabled, backend, mode, ...}
-      memory:    {enable_monitoring, cleanup_interval, safety_margin, ...}
+      memory:    {enable_monitoring, monitoring_interval, safety_margin}
 
 Grouping is not only cosmetic: it forces one home per knob. ``use_amp`` and
 ``amp_dtype`` become two fields of one ``precision`` decision, and the two
@@ -29,7 +29,7 @@ have silently started annealing all of them.
 
 The resolver now honours an **explicitly declared** family with no dict, and
 still returns ``None`` for a *defaulted* one (this field carries
-``default="cosine"``, and 305 arms declare neither). Declaring a strategy and
+``default="cosine_annealing"``, and 305 arms declare neither). Declaring a strategy and
 folding it therefore mean the same thing, so the fold is safe to attempt — the
 sub-block itself remains future work.
 
@@ -47,24 +47,27 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from .enums import OPTIMIZER_ALIASES, OPTIMIZER_NAMES
+from .enums import OPTIMIZER_NAMES, GradientClipMethod
 from .renames import (
-    fold_renamed_keys,
     folded_input_keys,
     folded_input_paths,
     reject_renamed_keys,
 )
+from .trainable_selection import TrainableSelectionSchema
 
 __all__ = [
+    "CategoryGroupSchema",
     "CompileConfigSchema",
     "GradientClipConfigSchema",
     "GradientConfigSchema",
     "LookaheadConfigSchema",
     "MemoryConfigSchema",
     "OptimizationConfigSchema",
+    "OptimizerCategory",
     "OptimizerConfigSchema",
     "ParamGroupOverrideSchema",
     "PrecisionConfigSchema",
+    "WeightDecayExcludeCategory",
 ]
 
 #: ``torch.compile`` modes. Closed because an unknown mode used to be accepted at
@@ -89,6 +92,13 @@ CompileMode = Literal[
 #: this codebase means the ground truth (``target_domain``, ``target_mode``,
 #: ``target_rate``), and ``modules`` is taken by ``peft.target_modules``.
 CompileTarget = Literal["generator", "discriminator", "encoder", "decoder"]
+
+#: ``optimization.optimizer.weight_decay_exclude`` categories, in assignment precedence.
+WeightDecayExcludeCategory = Literal["gamma", "position", "bias", "norm"]
+
+#: ``optimization.optimizer.category_groups`` keys: parameter categories the model's
+#: ``get_differential_lr_param_groups`` places in their own optimizer group.
+OptimizerCategory = Literal["kan_spline", "attention_gamma"]
 
 #: Compile knobs that do nothing at all under ``enabled: false`` -- they select
 #: which models are compiled, or bound the compilation, so with no compilation
@@ -127,12 +137,6 @@ class ParamGroupOverrideSchema(BaseModel):
     learning_rate: float | None = Field(default=None, gt=0)
     lr_multiplier: float | None = Field(default=None, gt=0)
     weight_decay: float | None = Field(default=None, ge=0)
-    freeze: bool = Field(
-        default=False,
-        description="Set requires_grad=False and exclude the group entirely. Not "
-        "the same as lr=0: a zero-LR group still accrues optimizer state and is "
-        "still decoupled-weight-decayed by AdamW.",
-    )
 
     @model_validator(mode="after")
     def _one_lr_home(self) -> "ParamGroupOverrideSchema":
@@ -143,6 +147,19 @@ class ParamGroupOverrideSchema(BaseModel):
                 f"lr_multiplier={self.lr_multiplier})"
             )
         return self
+
+
+class CategoryGroupSchema(BaseModel):
+    """The learning rate and weight decay of one model-defined parameter category.
+
+    The model decides which parameters belong to the category; the optimizer owns the
+    ratios. Each multiplies the base value of the group the parameters leave.
+    """
+
+    model_config = {"extra": "forbid", "frozen": True}
+
+    lr_multiplier: float = Field(default=1.0, gt=0, allow_inf_nan=False)
+    weight_decay_multiplier: float = Field(default=1.0, gt=0, allow_inf_nan=False)
 
 
 class LookaheadConfigSchema(BaseModel):
@@ -211,7 +228,7 @@ class OptimizerConfigSchema(BaseModel):
     type: str = Field(
         default="adamw",
         description="Optimizer name. Closed vocabulary — see OptimizerType in "
-        "config/schemas/enums.py. Normalised through OPTIMIZER_ALIASES; an "
+        "config/schemas/enums.py, spelled exactly (no aliases, no case fold); an "
         "unknown name raises at load time rather than at build time.",
     )
     learning_rate: float = Field(default=1e-5, gt=0)
@@ -238,6 +255,12 @@ class OptimizerConfigSchema(BaseModel):
         "beta1/beta2 fields; declaring both with DIFFERENT values raises. Read by "
         "resolve_optimizer_spec and forwarded to any optimizer whose signature "
         "accepts `betas` (adam, adamw, adamax, nadam, radam, lamb, lion).",
+    )
+    discriminator_betas: tuple[float, float] | None = Field(
+        default=None,
+        description="Adam-family beta pair for the discriminator's optimizer only. Unset, the "
+        "discriminator uses the same pair as the generator. Read by resolve_optimizer_spec "
+        "for role 'discriminator'; raises when the optimizer takes no `betas`.",
     )
     eps: float = Field(
         default=1e-8,
@@ -286,9 +309,58 @@ class OptimizerConfigSchema(BaseModel):
         "raises; so does declaring this against a model that exposes "
         "get_differential_lr_param_groups (two SSOTs for one decision).",
     )
+    weight_decay_exclude: tuple[WeightDecayExcludeCategory, ...] | None = Field(
+        default=None,
+        description="Parameter categories trained at weight_decay=0 in the generator's "
+        "optimizer: gamma (attention residual scalars and other single-element gates), "
+        "position (pos/position tables, parameters of modules declaring "
+        "weight_decay_category='position', and mask tokens), bias, norm (norm-layer parameters "
+        "and other non-bias 1-D parameters, the latter including model content such as "
+        "per-channel scales; provenance counts them apart as norm_layer and one_dim). A "
+        "parameter goes to "
+        "the first declared category that fits, in that order. Requires weight_decay > 0. "
+        "Each optimizer group is split, so per-group learning rates are kept. Read by "
+        "resolve_optimizer_spec; applied in build_optimizer_from_spec; stamped into "
+        "provenance as model.weight_decay_exclusion. Unset leaves every group unchanged; "
+        "categories that match no trainable parameter raise.",
+    )
+    category_groups: dict[OptimizerCategory, CategoryGroupSchema] | None = Field(
+        default=None,
+        description="Learning-rate and weight-decay multipliers of the parameter categories "
+        "the generator's get_differential_lr_param_groups groups apart: kan_spline (the "
+        "B-spline coefficients of every KANLayer) and attention_gamma (the residual "
+        "scalar of every attention block; it keeps the weight decay of the group it "
+        "leaves, so weight_decay_multiplier is refused). Read by "
+        "optimizer_category_groups.resolve_category_ratios; the former model_kwargs "
+        "spellings (kan_lr_ratio, kan_weight_decay_ratio, attention_gamma_lr_ratio) are "
+        "refused. A model whose method takes no declared category raises at optimizer build. "
+        "Stamped into provenance as optimizer.category_groups.",
+    )
     lookahead: LookaheadConfigSchema = Field(default_factory=LookaheadConfigSchema)
 
-    @field_validator("betas")
+    @field_validator("category_groups")
+    @classmethod
+    def _attention_gamma_takes_no_decay(
+        cls, value: dict[str, CategoryGroupSchema] | None
+    ) -> dict[str, CategoryGroupSchema] | None:
+        """attention_gamma keeps its source group's decay, so a multiplier would be inert."""
+        gamma = (value or {}).get("attention_gamma")
+        if gamma is not None and "weight_decay_multiplier" in gamma.model_fields_set:
+            raise ValueError(
+                "category_groups.attention_gamma.weight_decay_multiplier is refused: the "
+                "attention scalars keep the weight decay of the group they leave."
+            )
+        return value
+
+    @field_validator("weight_decay_exclude")
+    @classmethod
+    def _distinct_categories(cls, value: tuple[str, ...] | None) -> tuple[str, ...] | None:
+        """Reject a repeated category; unknown ones are already rejected by the Literal."""
+        if value is not None and len(set(value)) != len(value):
+            raise ValueError(f"weight_decay_exclude repeats a category: {list(value)}")
+        return value
+
+    @field_validator("betas", "discriminator_betas")
     @classmethod
     def _validate_betas(cls, value: tuple[float, float] | None) -> tuple[float, float] | None:
         """Validate the optional Adam beta pair (each in [0, 1])."""
@@ -304,21 +376,22 @@ class OptimizerConfigSchema(BaseModel):
     @field_validator("type")
     @classmethod
     def _canonical_optimizer_type(cls, value: str) -> str:
-        """Normalise and close the optimizer vocabulary at load time.
+        """Close the optimizer vocabulary at load time: the name must be canonical.
 
         Deliberately a validator returning ``str`` rather than an
         ``OptimizerType`` annotation: three live sites consume this field as a
         bare string, and ``str()`` on a ``(str, Enum)`` member yields
-        ``'OptimizerType.ADAMW'``, not ``'adamw'``.
+        ``'OptimizerType.ADAMW'``, not ``'adamw'``. No case fold and no alias:
+        one name per optimizer (old run records are rewritten offline by
+        ``scripts/migrations/translate_retired_names.py``).
         """
-        key = value.strip().lower()
-        key = OPTIMIZER_ALIASES.get(key, key)
-        if key not in OPTIMIZER_NAMES:
+        if value not in OPTIMIZER_NAMES:
             raise ValueError(
-                f"Unknown optimizer type {value!r}. Valid: {sorted(OPTIMIZER_NAMES)}. "
-                f"Aliases: {sorted(OPTIMIZER_ALIASES)}."
+                f"Unknown optimizer type {value!r}. Valid: {sorted(OPTIMIZER_NAMES)}; "
+                "a saved record with a retired spelling can be rewritten with "
+                "scripts/migrations/translate_retired_names.py"
             )
-        return key
+        return value
 
 
 class GradientClipConfigSchema(BaseModel):
@@ -327,9 +400,25 @@ class GradientClipConfigSchema(BaseModel):
     model_config = _SUBBLOCK
 
     enabled: bool = Field(default=False)
-    method: str = Field(default="norm", description="`norm` or `value`.")
+    method: str = Field(
+        default="norm",
+        description="`norm` (global norm). The only method every backend runs: the "
+        "framework clip hooks and DeepSpeed's gradient_clipping clip by norm alone.",
+    )
     #: Allowed None for the configs that write `null`.
     value: float | None = Field(default=1.0, ge=0)
+
+    @field_validator("method")
+    @classmethod
+    def _method_runs(cls, value: str) -> str:
+        supported = [m.value for m in GradientClipMethod]
+        if value not in supported:
+            raise ValueError(
+                f"optimization.gradient.clip.method={value!r} is not run by any backend: "
+                "the framework clip hooks and DeepSpeed's gradient_clipping clip by global "
+                f"norm only, so it would silently clip by norm. Supported: {supported}."
+            )
+        return value
 
 
 class GradientConfigSchema(BaseModel):
@@ -373,6 +462,9 @@ class PrecisionConfigSchema(BaseModel):
     ``dtype='float32'`` disables AMP even when ``enabled`` is true — a third
     state that was invisible while these were ``use_amp`` and ``amp_dtype`` at
     opposite ends of a 44-field wall.
+
+    ``allow_tf32`` and ``float32_matmul_precision`` are the fp32 backend policy,
+    applied by ``core.fp32_precision`` on every heavy entry point.
     """
 
     model_config = _SUBBLOCK
@@ -397,6 +489,32 @@ class PrecisionConfigSchema(BaseModel):
         if value not in allowed:
             raise ValueError(f"precision.dtype must be one of {sorted(allowed)}")
         return value
+
+    allow_tf32: bool = Field(
+        default=False,
+        description="TensorFloat-32 for fp32 cuBLAS matmuls AND cuDNN convolutions "
+        "(Ampere/Ada only; V100 and P100 have no TF32). False keeps runs true fp32, "
+        "so seeds compare across GPU families. Must agree with "
+        "float32_matmul_precision: false <-> 'highest', true <-> 'high'/'medium'.",
+    )
+    float32_matmul_precision: Literal["highest", "high", "medium"] = Field(
+        default="highest",
+        description="torch.set_float32_matmul_precision. 'high' is TF32, 'medium' "
+        "may use bf16 internally on hardware that has it. Read back after it is "
+        "applied; a mismatch raises.",
+    )
+
+    @model_validator(mode="after")
+    def _tf32_pair_is_coherent(self) -> "PrecisionConfigSchema":
+        """torch couples matmul TF32 to the matmul precision, so the pair must agree."""
+        if self.allow_tf32 != (self.float32_matmul_precision != "highest"):
+            raise ValueError(
+                f"precision.allow_tf32={self.allow_tf32} contradicts "
+                f"precision.float32_matmul_precision={self.float32_matmul_precision!r}: "
+                "use allow_tf32: false with 'highest', or allow_tf32: true with "
+                "'high' or 'medium'."
+            )
+        return self
 
 
 class CompileConfigSchema(BaseModel):
@@ -615,12 +733,23 @@ class MemoryConfigSchema(BaseModel):
 
     model_config = _SUBBLOCK
 
+    _reject_renamed = model_validator(mode="before")(
+        classmethod(reject_renamed_keys("optimization.memory"))  # type: ignore[arg-type]
+    )
+
     enable_monitoring: bool = Field(default=False)
-    monitoring_interval: int = Field(default=50, gt=0)
-    enable_fragmentation_mitigation: bool = Field(default=False)
-    cleanup_interval: int = Field(default=100, gt=0)
-    enable_batch_size_optimization: bool = Field(default=False)
-    safety_margin: float = Field(default=0.8, ge=0, le=1)
+    safety_margin: float = Field(
+        default=0.1,
+        ge=0,
+        lt=1,
+        description=(
+            "Share of the memory budget held back when a size is resolved from memory "
+            "(data.sampling.patch_size: auto): the patch budget is "
+            "core.memory_budget.memory_budget_bytes(device) * (1 - safety_margin). "
+            "Independent of the per-process cap SPECTRAMR_GPU_MEMORY_FRACTION, which "
+            "the budget already respects."
+        ),
+    )
 
 
 class OptimizationConfigSchema(BaseModel):
@@ -647,6 +776,7 @@ class OptimizationConfigSchema(BaseModel):
     precision: PrecisionConfigSchema = Field(default_factory=PrecisionConfigSchema)
     compile: CompileConfigSchema = Field(default_factory=CompileConfigSchema)
     memory: MemoryConfigSchema = Field(default_factory=MemoryConfigSchema)
+    trainable: TrainableSelectionSchema = Field(default_factory=TrainableSelectionSchema)
 
     # ------------------------------------------------------------------ #
     # Learning-rate scheduler — STILL FLAT, blocked on issue #662.
@@ -666,8 +796,8 @@ class OptimizationConfigSchema(BaseModel):
     # unstarted work.
     # ------------------------------------------------------------------ #
     lr_scheduler_strategy: str = Field(
-        default="cosine",
-        description="Scheduler family: cosine / cosine_annealing / "
+        default="cosine_annealing",
+        description="Scheduler family: cosine_annealing / "
         "cosine_annealing_warm_restarts / step / linear_decay / "
         "warmup / linear_warmup / constant. Read by resolve_scheduler_spec "
         "whenever scheduler.type is absent, including when there is no "
@@ -736,12 +866,7 @@ class OptimizationConfigSchema(BaseModel):
     __folded_input_keys__ = folded_input_keys("optimization")
     __folded_input_paths__ = folded_input_paths("optimization")
 
-    # Retired flat spellings. `reject_renamed_keys` raises on the ones already
-    # driven to zero; `fold_renamed_keys` moves the rest into their sub-block so
-    # the corpus can migrate on its own schedule. Both read one table.
+    # Retired flat spellings: `reject_renamed_keys` raises on each, naming its canonical path.
     _reject_renamed = model_validator(mode="before")(
         classmethod(reject_renamed_keys("optimization"))  # type: ignore[arg-type]
-    )
-    _fold_renamed = model_validator(mode="before")(
-        classmethod(fold_renamed_keys("optimization"))  # type: ignore[arg-type]
     )

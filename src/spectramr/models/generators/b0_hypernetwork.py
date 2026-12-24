@@ -1,6 +1,6 @@
 """B0-conditioned hypernetwork generator for field-specific output weights.
 
-A hypernetwork ``H_phi(B0)`` emits the weights of the last ``n_generated_tensors``
+A hypernetwork ``H_phi(B0)`` emits the weights of the last ``num_generated_tensors``
 parameter tensors of a template ResNet generator (its output conv by default).
 Every other parameter is an ordinary, field-independent parameter. The generated weights
 are applied with ``torch.func.functional_call`` under ``vmap``, so gradients
@@ -102,8 +102,8 @@ class B0ConditionedGenerator(nn.Module):
 
     Args:
         in_channels / out_channels: Image channels of the template generator.
-        ngf / n_blocks: Template ResNet generator size.
-        n_generated_tensors: The last N template parameter tensors (the output conv
+        ngf / num_blocks: Template ResNet generator size.
+        num_generated_tensors: The last N template parameter tensors (the output conv
             weight and bias with the default 2) are generated; the rest stay ordinary.
         hidden_dim / b0_embed_dim / num_layers: Hypernetwork size.
         b0_range: (min, max) field strength used to normalise the B0 input.
@@ -114,9 +114,9 @@ class B0ConditionedGenerator(nn.Module):
         in_channels: int = 1,
         out_channels: int = 1,
         ngf: int = 64,
-        n_blocks: int = 6,
+        num_blocks: int = 6,
         *,
-        n_generated_tensors: int = 2,
+        num_generated_tensors: int = 2,
         hidden_dim: int = 512,
         b0_embed_dim: int = 64,
         num_layers: int = 3,
@@ -125,8 +125,8 @@ class B0ConditionedGenerator(nn.Module):
         super().__init__()
         self._cfg = {
             "ngf": ngf,
-            "n_blocks": n_blocks,
-            "n_generated_tensors": int(n_generated_tensors),
+            "num_blocks": num_blocks,
+            "num_generated_tensors": int(num_generated_tensors),
             "hidden_dim": hidden_dim,
             "b0_embed_dim": b0_embed_dim,
             "num_layers": num_layers,
@@ -134,13 +134,13 @@ class B0ConditionedGenerator(nn.Module):
         }
         self.in_channels = int(in_channels)
         self.out_channels = int(out_channels)
-        self.base = ResNetGenerator(in_channels, out_channels, ngf=ngf, n_blocks=n_blocks)
+        self.base = ResNetGenerator(in_channels, out_channels, ngf=ngf, num_blocks=num_blocks)
 
         names = [n for n, _ in self.base.named_parameters()]
-        k = self._cfg["n_generated_tensors"]
+        k = self._cfg["num_generated_tensors"]
         if not 1 <= k <= len(names):
             raise ValueError(
-                f"n_generated_tensors={k} must be in [1, {len(names)}] "
+                f"num_generated_tensors={k} must be in [1, {len(names)}] "
                 "(the template's parameter tensor count)."
             )
         self._gen_names = names[-k:]

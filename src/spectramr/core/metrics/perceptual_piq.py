@@ -30,6 +30,8 @@ gracefully, exactly like the radiomic metrics under a missing ``pyradiomics``.
 
 from __future__ import annotations
 
+from typing import Any
+
 import torch
 
 from spectramr.core.metrics.evaluation_metrics import BaseMetric
@@ -84,7 +86,7 @@ class _PIQMetric(BaseMetric):
             t = F.interpolate(t, size=size, mode="bilinear", align_corners=False)
         return p, t
 
-    def compute_metric(self, preds: Image, target: Image, **kwargs) -> Tensor:
+    def compute_metric(self, preds: Image, target: Image, **kwargs: Any) -> Tensor:
         import warnings
 
         p, t = _prepare_pair(preds.to(self.device), target.to(self.device))
@@ -100,7 +102,7 @@ class _PIQMetric(BaseMetric):
 class _PIQMetricNR(_PIQMetric):
     """Base wrapper for piq *no-reference* metrics (single image; target ignored)."""
 
-    def compute_metric(self, preds: Image, target: Image, **kwargs) -> Tensor:
+    def compute_metric(self, preds: Image, target: Image, **kwargs: Any) -> Tensor:
         import warnings
 
         p, _ = _prepare_pair(preds.to(self.device), preds.to(self.device))
@@ -111,42 +113,42 @@ class _PIQMetricNR(_PIQMetric):
             return fn(p)
 
 
-@register_metric("haarpsi", aliases=["HaarPSI"])
+@register_metric("haarpsi")
 class HaarPSIMetric(_PIQMetric):
     """Haar wavelet Perceptual Similarity Index (higher is better)."""
 
     _PIQ_FN = "haarpsi"
 
 
-@register_metric("mdsi", aliases=["MDSI"])
+@register_metric("mdsi")
 class MDSIMetric(_PIQMetric):
     """Mean Deviation Similarity Index (lower is better)."""
 
     _PIQ_FN = "mdsi"
 
 
-@register_metric("vsi", aliases=["VSI"])
+@register_metric("vsi")
 class VSIMetric(_PIQMetric):
     """Visual Saliency-Induced Index (higher is better)."""
 
     _PIQ_FN = "vsi"
 
 
-@register_metric("dss", aliases=["DSS"])
+@register_metric("dss")
 class DSSMetric(_PIQMetric):
     """DCT Subband Similarity (higher is better)."""
 
     _PIQ_FN = "dss"
 
 
-@register_metric("ms_gmsd", aliases=["MS-GMSD", "multi_scale_gmsd"])
+@register_metric("ms_gmsd")
 class MSGMSDMetric(_PIQMetric):
     """Multi-Scale Gradient Magnitude Similarity Deviation (lower is better)."""
 
     _PIQ_FN = "multi_scale_gmsd"
 
 
-@register_metric("iw_ssim", aliases=["IW-SSIM", "information_weighted_ssim"])
+@register_metric("iw_ssim")
 class IWSSIMMetric(_PIQMetric):
     """Information-content-Weighted SSIM (Wang & Li, 2011; higher is better)."""
 
@@ -154,21 +156,21 @@ class IWSSIMMetric(_PIQMetric):
     _MIN_SIZE = 161  # piq requires at least 161x161
 
 
-@register_metric("srsim", aliases=["SR-SIM", "spectral_residual_sim"])
+@register_metric("srsim")
 class SRSIMMetric(_PIQMetric):
     """Spectral Residual based Similarity (Zhang & Li, 2012; higher is better)."""
 
     _PIQ_FN = "srsim"
 
 
-@register_metric("vif_p", aliases=["VIFp", "vif_pixel"])
+@register_metric("vif_p")
 class VIFpMetric(_PIQMetric):
     """Pixel-domain Visual Information Fidelity (Sheikh & Bovik; higher is better)."""
 
     _PIQ_FN = "vif_p"
 
 
-@register_metric("total_variation", aliases=["TotalVariation", "tv"], requires_reference=False)
+@register_metric("total_variation", requires_reference=False)
 class TotalVariationMetric(_PIQMetricNR):
     """Total Variation (no-reference; rises with noise / fine texture)."""
 

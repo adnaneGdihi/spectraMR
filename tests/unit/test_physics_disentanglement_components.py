@@ -1,10 +1,7 @@
-from unittest.mock import MagicMock, patch
-
 import torch
 import torch.nn as nn
 
-from spectramr.data.builders.torchio_subject_builder import FastMRISubjectBuilder
-from spectramr.data.metadata.physics_registry import get_physics_vector
+from spectramr.data.index.physics_registry import get_physics_vector
 from spectramr.models.generators.disentangled_mri import DisentangledMRI
 
 
@@ -52,28 +49,3 @@ class TestDisentangledMRI:
         physics = model.predict_physics(style)
         assert physics.shape == (2, 4)
         assert torch.all(physics >= 0) and torch.all(physics <= 1)  # Sigmoid output
-
-
-class TestSubjectBuilderPhysics:
-    @patch("spectramr.data.builders.torchio_subject_builder.get_physics_vector")
-    def test_physics_injection(self, mock_get_physics):
-        # Mock physics vector
-        mock_vec = torch.tensor([0.1, 0.2, 0.3, 0.4])
-        mock_get_physics.return_value = mock_vec
-
-        # Mock IO
-        mock_io = MagicMock()
-        mock_io.load.return_value = {"image": torch.randn(1, 32, 32)}
-
-        builder = FastMRISubjectBuilder(primary_io=mock_io)
-        record = {"primary_path": "/data/sub-01_T1w.nii.gz"}
-
-        subject = builder.build(record)
-
-        assert "physics" in subject
-        assert torch.equal(subject["physics"], mock_vec)
-        # `target_physics` used to be asserted here ("should fallback to same
-        # physics"). It is gone: tree-wide the input_physics/target_physics pair
-        # had 9 writes and 0 reads, so the fallback maintained a value nothing
-        # consumed (audit D21). `physics` itself stays and IS read.
-        assert "target_physics" not in subject

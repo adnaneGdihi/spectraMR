@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import pytest
+import torch
 
 from spectramr.infrastructure.checkpointing.payload import (
     CONVERTER,
+    CONVERTER_V2,
+    PARTS,
     SCHEMA_VERSION,
     NotARunStateError,
     SchemaVersionError,
     build_meta,
     validate,
 )
+from tests.fixtures.manifest_stub import stub_manifest
 
 TOPOLOGY = {"world_size": 1, "parallel_strategy": "none"}
 
@@ -24,14 +28,18 @@ def _meta(**over):
         "step": 100,
         "fmt": "pt",
         "topology": TOPOLOGY,
+        "manifest": stub_manifest(),
         **over,
     }
     return build_meta(**kwargs)
 
 
 def test_meta_carries_version_and_identity() -> None:
-    meta = _meta(config_fingerprint="abc", git_sha="deadbeef")
-    assert meta["schema_version"] == SCHEMA_VERSION == 1
+    meta = _meta()
+    assert meta["schema_version"] == SCHEMA_VERSION == 2
+    # Schema 2: the fingerprint and git sha live in the manifest only (one owner).
+    assert "config_fingerprint" not in meta and "git_sha" not in meta
+    assert meta["manifest"]["run"]["config_fingerprint"] == "cafe"
     assert (meta["role"], meta["reason"], meta["step"], meta["format"]) == (
         "step",
         "periodic",
@@ -40,6 +48,14 @@ def test_meta_carries_version_and_identity() -> None:
     )
     assert meta["spectramr_version"]
     assert meta["best_metric"] is None
+
+
+def test_meta_records_the_data_position_only_when_given() -> None:
+    assert "data_position" not in _meta()
+    position = {"epoch": 2, "batch_offset": 3, "batches_per_epoch": 7}
+    assert _meta(data_position=position)["data_position"] == position
+    with pytest.raises(ValueError, match=r"data_position\.batch_offset"):
+        _meta(data_position={"batch_offset": -1})
 
 
 def test_best_needs_its_metric_and_its_reason() -> None:
@@ -71,7 +87,7 @@ def test_validate_accepts_a_minimal_state() -> None:
     "state",
     [
         {"generator": {}, "optimizer_g": {}, "epoch": 1},  # pre-1.0 director envelope
-        {"meta": {"schema_version": 2}, "models": {}},
+        {"meta": {"schema_version": 3}, "models": {}},
         {"meta": {}, "models": {}},
     ],
 )
@@ -133,3 +149,31 @@ def test_validate_refuses_unknown_parts_and_missing_models() -> None:
 def test_validate_refuses_non_mappings() -> None:
     with pytest.raises(TypeError):
         validate([1, 2], source="x")
+
+
+def test_a_schema_1_file_is_refused_with_the_converter_and_its_run_dir() -> None:
+    state = {"meta": {"schema_version": 1}, "models": {}}
+    with pytest.raises(SchemaVersionError, match="schema 1") as caught:
+        validate(state, source="/r/run7/checkpoints/step_00000004.pt")
+    assert f"python {CONVERTER_V2} /r/run7" in str(caught.value)
+
+
+def test_validate_refuses_a_file_without_a_manifest_and_old_top_level_keys() -> None:
+    meta = _meta()
+    del meta["manifest"]
+    with pytest.raises(ValueError, match="manifest"):
+        validate({"meta": meta, "models": {}}, source="x")
+    with pytest.raises(ValueError, match=r"unknown meta key.*config_fingerprint"):
+        validate({"meta": {**_meta(), "config_fingerprint": "abc"}, "models": {}}, source="x")
+
+
+def test_ops_is_a_part_of_tensors_under_declared_producer_names() -> None:
+    assert "ops" in PARTS
+    history = {"lifecycle": {"stage": "consolidate", "parents": [], "history": ["fisher_diagonal"]}}
+    meta = _meta(manifest={**stub_manifest(), **history})
+    ok = {"meta": meta, "models": {}, "ops": {"fisher_diagonal": {"diag": {"w": torch.ones(2)}}}}
+    assert validate(ok, source="x") is ok
+    with pytest.raises(ValueError, match="does not declare"):
+        validate({**ok, "ops": {"swa": {"w": torch.ones(2)}}}, source="x")
+    with pytest.raises(ValueError, match="tensors only"):
+        validate({**ok, "ops": {"fisher_diagonal": {"alpha": 0.5}}}, source="x")

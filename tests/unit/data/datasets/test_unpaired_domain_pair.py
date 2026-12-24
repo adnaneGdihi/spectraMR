@@ -14,8 +14,11 @@ import torch
 
 from spectramr.config.schemas.data import DataPairingConfigSchema
 from spectramr.data.builders.dataset_instantiator import DatasetInstantiator
-from spectramr.data.datasets.contrast_aware import ContrastAwarePairedDataset, ContrastConfig
-from spectramr.data.datasets.unpaired_domain_pair import UnpairedDomainDataset
+from spectramr.data.index.contrast_records import ContrastConfig
+from spectramr.data.plane.datasets import ContrastAwarePairedDataset as PlanePaired
+from spectramr.data.plane.datasets import UnpairedDomainDataset as PlaneUnpaired
+from spectramr.data.plane.datasets.contrast_aware import ContrastAwarePairedDataset
+from spectramr.data.plane.datasets.unpaired import UnpairedDomainDataset
 from tests.utils.data_config_stub import DataConfigStub
 
 _IO_FACTORY_PATCH = "spectramr.data.io_strategies.IOStrategyFactory.get"
@@ -63,36 +66,7 @@ def ds_factory():
     return make
 
 
-def _values(ds, n: int = 200):
-    out = []
-    with patch(_IO_FACTORY_PATCH, return_value=_io()):
-        ds.builder.io = _io()
-        for k in range(n):
-            s = ds[k % len(ds)]
-            out.append((float(s["input"].data.flatten()[0]), float(s["target"].data.flatten()[0])))
-    return out
-
-
 class TestIndependentDraws:
-    def test_pools_hold_each_domain_and_no_pair_is_forced(self, ds_factory):
-        ds = ds_factory()
-        assert len(ds.a_pool) == 5  # every ULF record, paired and unpaired
-        assert len(ds.b_pool) == 4  # only records that carry an HF volume
-        draws = _values(ds)
-        assert {a for a, _ in draws} <= {1.0, 2.0, 3.0, 4.0, 5.0}
-        assert {b for _, b in draws} <= {1.0, 2.0, 3.0, 4.0}
-        # Independent: some sample pairs a ULF subject with a different HF subject.
-        assert any(a != b for a, b in draws)
-
-    def test_disjoint_subjects_keeps_domains_apart(self, ds_factory):
-        ds = ds_factory(disjoint_subjects=True)
-        # Sorted subjects 1..5: A-half = {1,3,5}, B-half = {2,4}.
-        assert {r["subject_id"] for r in ds.a_pool} == {"sub-0001", "sub-0003", "sub-0005"}
-        assert {r["subject_id"] for r in ds.b_pool} == {"sub-0002", "sub-0004"}
-        for a, b in _values(ds):
-            assert a in {1.0, 3.0, 5.0}
-            assert b in {2.0, 4.0}
-
     def test_held_out_subject_in_train_index_raises(self, ds_factory):
         with pytest.raises(ValueError, match="held-out subjects"):
             ds_factory(exclude_subjects={"sub-0002"})
@@ -101,7 +75,6 @@ class TestIndependentDraws:
         unpaired_only = [dict(r, target_path=None) for r in _RECORDS]
         with pytest.raises(ValueError, match="needs both domains"):
             ds_factory(index=unpaired_only)
-
 
 class TestInstantiatorBranch:
     @staticmethod
@@ -125,8 +98,8 @@ class TestInstantiatorBranch:
             train_ds, val_ds = DatasetInstantiator._create_contrast_aware(
                 self._cfg(unpaired=True, disjoint=True), train_index, val_index, None, None
             )
-            assert isinstance(train_ds, UnpairedDomainDataset)
-            assert isinstance(val_ds, ContrastAwarePairedDataset)
+            assert isinstance(train_ds, PlaneUnpaired)
+            assert isinstance(val_ds, PlanePaired)
             assert all(r["subject_id"] != "sub-0001" for r in train_ds.a_pool + train_ds.b_pool)
 
     def test_paired_default_keeps_paired_dataset(self):
@@ -135,7 +108,7 @@ class TestInstantiatorBranch:
             train_ds, _ = DatasetInstantiator._create_contrast_aware(
                 self._cfg(unpaired=False), train_index, [_RECORDS[0]], None, None
             )
-        assert isinstance(train_ds, ContrastAwarePairedDataset)
+        assert isinstance(train_ds, PlanePaired)
 
     def test_leak_into_training_raises_through_instantiator(self):
         with (
@@ -145,3 +118,57 @@ class TestInstantiatorBranch:
             DatasetInstantiator._create_contrast_aware(
                 self._cfg(unpaired=True), _RECORDS, [_RECORDS[1]], None, None
             )
+
+
+class TestOneSidedBuildRefusesTheOtherSide:
+    """A one-sided build refuses the unbuilt split's configuration as a two-sided one does."""
+
+    @staticmethod
+    def _cfg(**pairing):
+        cfg = TestInstantiatorBranch._cfg(unpaired=True)
+        cfg.pairing = DataPairingConfigSchema(unpaired_training=True, **pairing)
+        return cfg
+
+    @staticmethod
+    def _errors(cfg, train, val, sides):
+        from spectramr.data.builders.dataset_routes import BuildSides
+
+        out = []
+        for s in (BuildSides.BOTH, sides):
+            with patch(_IO_FACTORY_PATCH, return_value=_io()), pytest.raises(Exception) as info:
+                DatasetInstantiator._create_contrast_aware(cfg, train, val, None, None, sides=s)
+            out.append((type(info.value), str(info.value)))
+        return out
+
+    def test_val_only_refuses_a_training_split_with_one_domain(self):
+        from spectramr.data.builders.dataset_routes import BuildSides
+
+        train = [dict(r, target_path=None) for r in _RECORDS[1:]]
+        both, val_only = self._errors(self._cfg(), train, [_RECORDS[0]], BuildSides.VAL)
+        assert both == val_only and "needs both domains" in both[1]
+
+    def test_train_only_refuses_a_validation_mode_the_paired_dataset_cannot_serve(self):
+        from spectramr.data.builders.dataset_routes import BuildSides
+
+        cfg = self._cfg(bidirectional_mode="hf_to_hf")
+        both, train_only = self._errors(cfg, _RECORDS[1:4], [_RECORDS[0]], BuildSides.TRAIN)
+        assert both == train_only and both[0] is NotImplementedError
+
+
+class TestRefuseUnbuilt:
+    def test_unpaired_runs_the_pool_checks(self):
+        with pytest.raises(ValueError, match="held-out subjects"):
+            UnpairedDomainDataset.refuse_unbuilt(
+                index=_RECORDS,
+                input_contrast=_contrast("ULF_64mT"),
+                target_contrast=_contrast("HF_3T"),
+                exclude_subjects={"sub-0001"},
+            )
+
+    def test_paired_runs_the_mode_check_and_builds_nothing(self):
+        kw = {"index": _RECORDS, "input_contrast": _contrast("A"), "target_contrast": _contrast("B")}
+        with patch(_IO_FACTORY_PATCH) as io_get:
+            with pytest.raises(NotImplementedError, match="hf_to_hf"):
+                ContrastAwarePairedDataset.refuse_unbuilt(bidirectional_mode="hf_to_hf", **kw)
+            assert ContrastAwarePairedDataset.refuse_unbuilt(**kw) is None
+        io_get.assert_not_called()

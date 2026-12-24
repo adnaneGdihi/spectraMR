@@ -64,7 +64,7 @@ class FisherRaoGeodesicNet(nn.Module):
         in_channels: int = 1,
         out_channels: int = 1,
         width: int = 48,
-        n_blocks: int = 3,
+        num_blocks: int = 3,
         field_hidden: int = 32,
         use_fisher_rao_geometry: bool = True,
         use_contrast_conditioning: bool = False,
@@ -75,28 +75,28 @@ class FisherRaoGeodesicNet(nn.Module):
             raise ValueError(
                 f"FisherRaoGeodesicNet is magnitude-only (1->1); got in={in_channels}, out={out_channels}."
             )
-        if n_blocks < 1:
-            raise ValueError(f"n_blocks must be >= 1; got {n_blocks}.")
+        if num_blocks < 1:
+            raise ValueError(f"num_blocks must be >= 1; got {num_blocks}.")
         self.use_fisher_rao_geometry = bool(use_fisher_rao_geometry)
         self.use_contrast_conditioning = bool(use_contrast_conditioning)
         self.num_contrasts = int(num_contrasts)
         self.width = int(width)
         self.lift = nn.Conv2d(1, width, 3, padding=1)
-        self.blocks = nn.ModuleList(_conv_block(width, width) for _ in range(n_blocks))
+        self.blocks = nn.ModuleList(_conv_block(width, width) for _ in range(num_blocks))
         # Per-block FiLM (gamma, beta) from (log10 b_s, log10 b_t) [dim 2], plus a contrast
         # one-hot appended when conditioning is on; zero-init -> identity FiLM.
         cond_in = contrast_sequence_dim(2, self.num_contrasts, self.use_contrast_conditioning)
         self.field_mlp = nn.Sequential(
             nn.Linear(cond_in, field_hidden),
             nn.SiLU(),
-            nn.Linear(field_hidden, 2 * width * n_blocks),
+            nn.Linear(field_hidden, 2 * width * num_blocks),
         )
         nn.init.zeros_(self.field_mlp[-1].weight)
         nn.init.zeros_(self.field_mlp[-1].bias)
         self.head = nn.Conv2d(width, 1, 1)
         nn.init.zeros_(self.head.weight)  # delta=0 at init -> identity geodesic step
         nn.init.zeros_(self.head.bias)
-        self.n_blocks = int(n_blocks)
+        self.n_blocks = int(num_blocks)
 
     def forward(
         self,

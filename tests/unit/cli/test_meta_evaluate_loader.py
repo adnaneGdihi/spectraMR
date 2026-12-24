@@ -21,15 +21,17 @@ from pathlib import Path
 import pytest
 import torch
 
-from spectramr.cli.app import (
+from spectramr.cli.commands._shared import _resolve_device
+from spectramr.cli.commands.meta_evaluate import meta_evaluate
+from spectramr.cli.commands.meta_evaluate_inputs import (
     _load_clean_volumes,
-    _load_clean_volumes_from_h5,
     _load_clean_volumes_from_pt,
-    _resolve_device,
     _synthesize_phantom_volumes,
-    meta_evaluate,
 )
 from spectramr.core.compute_device import AcceleratorRequiredError
+from spectramr.data.sources.meta_eval_clean_refs import (
+    load_clean_volumes_from_h5 as _load_clean_volumes_from_h5,
+)
 
 
 def test_missing_input_directory_raises_file_not_found(tmp_path: Path) -> None:
@@ -108,7 +110,7 @@ def test_h5_loader_tags_volumes_with_subject_and_contrast(
         return None, None, x_gt_mag, torch.tensor(1.0)
 
     monkeypatch.setattr(
-        "spectramr.data.datasets.pseudo_gt_reference.synthesize_pseudo_gt",
+        "spectramr.data.pseudo_gt_reference.synthesize_pseudo_gt",
         fake_pseudo_gt,
     )
 
@@ -146,7 +148,7 @@ def test_h5_loader_contrast_whitelist_filters_groups(
             groups.append([p])
 
     monkeypatch.setattr(
-        "spectramr.data.datasets.pseudo_gt_reference.synthesize_pseudo_gt",
+        "spectramr.data.pseudo_gt_reference.synthesize_pseudo_gt",
         lambda group, device=torch.device("cpu"): (
             None,
             None,
@@ -179,7 +181,7 @@ def test_loader_dispatches_pt_before_h5(
         raise AssertionError("H5 path must not run when .pt files exist")
 
     monkeypatch.setattr(
-        "spectramr.data.datasets.native_grid.discover_native_grid",
+        "spectramr.data.index.native_grid.discover_native_grid",
         trip,
     )
 
@@ -241,13 +243,33 @@ def test_meta_evaluate_synthetic_2d_betting_stamps_summary(tmp_path: Path) -> No
     """Smoke the full synthetic 2-D + betting path; eval_mode + betting land in JSON."""
     import json
 
-    rc = meta_evaluate(_meta_args(tmp_path, betting=True))
+    # Three severities: on two, every rank statistic is +-1 and Sim2Rank refuses the tie.
+    rc = meta_evaluate(_meta_args(tmp_path, betting=True, severities=3))
     assert rc == 0
     summary = json.loads((tmp_path / "summary.json").read_text())
     assert summary["eval_mode"] == "2d"
     assert "betting" in summary and "aggregate" in summary["betting"]
 
 
+@pytest.fixture
+def light_fr_proxies(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Drop the VGG proxies (lpips, dists) from the harness default.
+
+    They ran a VGG forward thousands of times per test, which is a model run on the
+    workstation; the tests below pin routing and report shape, not the proxy pool.
+    """
+    import functools
+
+    from spectramr.application.use_cases import nr_metric_validation_use_case as uc
+
+    monkeypatch.setattr(
+        uc,
+        "NRMetricValidationConfig",
+        functools.partial(uc.NRMetricValidationConfig, fr_proxies=("psnr", "ssim")),
+    )
+
+
+@pytest.mark.usefixtures("light_fr_proxies")
 def test_meta_evaluate_tiers_routes_to_full_harness(tmp_path: Path) -> None:
     """``--tiers`` routes to the §8 harness: cards JSON, not the bare ranking."""
     import json
@@ -269,6 +291,7 @@ def test_meta_evaluate_tiers_routes_to_full_harness(tmp_path: Path) -> None:
         assert set(card["tiers"]) == {"concordance", "fr_proxy"}
 
 
+@pytest.mark.usefixtures("light_fr_proxies")
 def test_meta_evaluate_tiers_writes_report_and_persists_model(tmp_path: Path) -> None:
     """``--tiers --tables`` emits the §8.8 cards CSV/MD and persists the model."""
     import json
@@ -298,6 +321,7 @@ def test_meta_evaluate_tiers_writes_report_and_persists_model(tmp_path: Path) ->
     assert restored.feature_names == result["nr_metrics"]
 
 
+@pytest.mark.usefixtures("light_fr_proxies")
 def test_meta_evaluate_tiers_all_expands(tmp_path: Path) -> None:
     """``--tiers all`` expands to every advertised tier."""
     import json
@@ -431,11 +455,12 @@ def test_simulator_runs_end_to_end_on_cuda() -> None:
 
 
 def _brain_tree(root: Path) -> None:
-    import h5py
     import numpy as np
 
+    from tests.utils import h5_fixture as h5fx
+
     for pid in ("200_6002001", "200_6002002", "201_6002011"):
-        with h5py.File(str(root / f"file_brain_AXT1_{pid}.h5"), "w") as f:
+        with h5fx.File(str(root / f"file_brain_AXT1_{pid}.h5"), "w") as f:
             f.create_dataset("kspace", data=np.zeros((1, 4, 4), dtype=np.complex64))
             f.attrs["acquisition"] = "AXT1"
 
@@ -452,7 +477,7 @@ def test_brain_filenames_are_never_nex_averaged_across_exams(
         return None, None, torch.ones((1, 1, 4, 4)), torch.tensor(1.0)
 
     monkeypatch.setattr(
-        "spectramr.data.datasets.pseudo_gt_reference.synthesize_pseudo_gt", fake_pseudo_gt
+        "spectramr.data.pseudo_gt_reference.synthesize_pseudo_gt", fake_pseudo_gt
     )
     grid: dict[str, object] = {}
     volumes = _load_clean_volumes_from_h5(
@@ -471,6 +496,7 @@ def test_brain_filenames_are_never_nex_averaged_across_exams(
     ]
     assert grid["grid_linked"] is False and grid["row_label"] == "index"
     assert grid["min_reps"] == 1 and len(grid["contents"]) == 3
+    assert grid["nex_reduction"] == "phase_aligned_mean"
     with pytest.raises(ValueError, match="not an M4Raw"):
         _load_clean_volumes_from_h5(tmp_path, max_subjects=5, dataset_kind="m4raw")
 
@@ -484,7 +510,7 @@ def test_contrasts_apply_before_the_subject_cap(
             for r in (1, 2):
                 (tmp_path / f"{subj}_{c}{r:02d}.h5").write_bytes(b"")
     monkeypatch.setattr(
-        "spectramr.data.datasets.pseudo_gt_reference.synthesize_pseudo_gt",
+        "spectramr.data.pseudo_gt_reference.synthesize_pseudo_gt",
         lambda group, device=None: (None, None, torch.ones((1, 1, 4, 4)), torch.tensor(1.0)),
     )
     volumes = _load_clean_volumes_from_h5(
@@ -509,8 +535,45 @@ def test_skipped_contents_are_stamped(tmp_path: Path, monkeypatch: pytest.Monkey
             raise RuntimeError("bad file")
         return None, None, torch.ones((1, 1, 4, 4)), torch.tensor(1.0)
 
-    monkeypatch.setattr("spectramr.data.datasets.pseudo_gt_reference.synthesize_pseudo_gt", flaky)
+    monkeypatch.setattr("spectramr.data.pseudo_gt_reference.synthesize_pseudo_gt", flaky)
     grid: dict[str, object] = {}
     _load_clean_volumes_from_h5(tmp_path, max_subjects=2, max_contrasts=1, grid_out=grid)
     assert [r["content_id"] for r in grid["contents"]] == ["s1_T1"]
     assert grid["skipped_content_ids"] == ["s2_T1"]
+
+
+def test_a_failed_content_is_recorded_and_fails_the_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A skipped content or a synthetic-asset fallback must not end in exit 0."""
+    from spectramr.cli.commands.meta_evaluate_support import _content_failure_exit
+
+    for subj in ("s1", "s2"):
+        for r in (1, 2):
+            (tmp_path / f"{subj}_T1{r:02d}.h5").write_bytes(b"")
+
+    def flaky(group, device=None):
+        if "s2" in group[0].name:
+            raise RuntimeError("bad file")
+        return None, None, torch.ones((1, 1, 4, 4)), torch.tensor(1.0)
+
+    def no_assets(**kwargs):
+        raise ValueError("no coil images")
+
+    monkeypatch.setattr("spectramr.data.pseudo_gt_reference.synthesize_pseudo_gt", flaky)
+    monkeypatch.setattr(
+        "spectramr.infrastructure.physics.asset_preparation.prepare_metric_context", no_assets
+    )
+    grid: dict[str, object] = {}
+    assets: dict[str, object] = {}
+    _load_clean_volumes_from_h5(
+        tmp_path, max_subjects=2, max_contrasts=1, grid_out=grid, assets_out=assets
+    )
+    assert grid["load_failures"] == {"s2_T1": "RuntimeError: bad file"}
+    assert grid["asset_failures"] == {"s1_T1": "ValueError: no coil images"}
+    assert _content_failure_exit(grid, tmp_path / "summary.json") == 1
+    assert _content_failure_exit({"load_failures": {}, "asset_failures": {}}, tmp_path) == 0
+    assert _content_failure_exit({}, tmp_path) == 0
+
+    with pytest.raises(RuntimeError, match="no summary to record"):
+        _load_clean_volumes_from_h5(tmp_path, max_subjects=2, max_contrasts=1)

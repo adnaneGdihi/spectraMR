@@ -29,6 +29,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 import torch.nn as nn  # noqa: E402
+from tests.fixtures.run_losses import director_losses  # noqa: E402
 
 
 @pytest.fixture
@@ -37,7 +38,7 @@ def gan_computer():
     from spectramr.pipelines.fit import _resolve_fit_config
 
     config = _resolve_fit_config(None, paradigm="gan", epochs=1, max_iterations=2)
-    return UnifiedGANLossComputer(config, torch.device("cpu")), config
+    return UnifiedGANLossComputer(config, torch.device("cpu"), losses=director_losses(config)), config
 
 
 def _pair(size: int = 64):

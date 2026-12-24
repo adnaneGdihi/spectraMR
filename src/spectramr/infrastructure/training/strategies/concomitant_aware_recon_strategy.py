@@ -18,12 +18,15 @@ loud** in that case so the user explicitly switches to
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from typing import Any
 
 import torch
 
+from spectramr.data.batch_types import read_batch_field
+from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
+
 from .mixins.concomitant_aware_mixin import ConcomitantAwareMixin
-from .mixins.utils import pick_present
 from .reconstruction import ReconstructionTrainingStrategy
 
 logger = logging.getLogger(__name__)
@@ -41,6 +44,10 @@ class ConcomitantAwareReconStrategy(ConcomitantAwareMixin, ReconstructionTrainin
     and then pre-rotate the network input into the concomitant frame before the
     parent reconstruction loss is computed.
     """
+
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities, paradigm="concomitant_aware_recon", workflows=None
+    )
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -67,19 +74,10 @@ class ConcomitantAwareReconStrategy(ConcomitantAwareMixin, ReconstructionTrainin
 
     @staticmethod
     def _batch_image(batch: Any) -> torch.Tensor | None:
-        """Resolve the input image tensor from a tensor- or dict-batch."""
+        """Resolve the input image tensor from a tensor, dict or TrainingBatch."""
         if isinstance(batch, torch.Tensor):
             return batch
-        if isinstance(batch, dict):
-            return pick_present(
-                batch.get("lr"),
-                batch.get("input"),
-                batch.get("image"),
-                batch.get("kspace"),
-                batch.get("hr"),
-                batch.get("target"),
-            )
-        return None
+        return read_batch_field(batch, "input")
 
     def _ensure_concomitant_configured(self, image: torch.Tensor) -> None:
         """Configure the concomitant operator once, from the batch spatial shape."""
@@ -100,10 +98,10 @@ class ConcomitantAwareReconStrategy(ConcomitantAwareMixin, ReconstructionTrainin
         # the imaging gradient is placed on the slice-select (Gz) axis.
         self.configure_concomitant_correction(
             spatial_shape=(1, h, w),
-            voxel_size_mm=(1.0, 1.0, 1.0),
+            voxel_size_mm=tuple(float(v) for v in cfg.voxel_size_mm),
             gradient_amplitudes_mT_per_m=(0.0, 0.0, g_mt_per_m),
             field_strength_t=float(self.config.physics.field_strength),
-            readout_time_s=float(getattr(cfg, "readout_time_s", 1e-3)),
+            readout_time_s=float(cfg.readout_time_s),
         )
         # Strategy is NOT an nn.Module — store the operator's buffers on-device
         # via .to and register any learnable params on the generator optimizer
@@ -123,18 +121,21 @@ class ConcomitantAwareReconStrategy(ConcomitantAwareMixin, ReconstructionTrainin
     def _correct_input(self, image: torch.Tensor) -> torch.Tensor:
         """Pre-rotate ``image`` into the concomitant frame, keep input layout.
 
-        ``apply_concomitant_correction`` casts real → complex and multiplies by
-        :math:`e^{i\\phi_c}`. We project back to the host network's real channel
-        layout: interleaved real/imag when ``C`` is even, magnitude otherwise.
+        An interleaved real/imag input (even ``C``) is multiplied by :math:`e^{i\\phi_c}` as
+        complex pairs; any other layout is returned as it came.
         """
-        corrected = self.apply_concomitant_correction(image)
-        if not torch.is_complex(corrected):
-            return corrected
+        if not self.concomitant_enabled:
+            return image
         if image.ndim == 4 and image.shape[1] % 2 == 0 and not torch.is_complex(image):
             # [B, 2k, H, W] interleaved real/imag: recombine each (real, imag)
             # channel pair into a complex map, multiply by the concomitant
             # phasor, then split back to the network's interleaved real layout.
-            cplx = torch.complex(image[:, 0::2], image[:, 1::2]) * self.concomitant_op.phasor
+            cplx = torch.complex(image[:, 0::2], image[:, 1::2])
+            # The phasor is image-space; a k-space input is rotated in the image domain.
+            if str(self.config.model.input_type).lower() == "kspace":
+                cplx = fft2c(ifft2c(cplx) * self.concomitant_op.phasor)
+            else:
+                cplx = cplx * self.concomitant_op.phasor
             out = torch.empty_like(image)
             out[:, 0::2] = cplx.real
             out[:, 1::2] = cplx.imag
@@ -142,6 +143,15 @@ class ConcomitantAwareReconStrategy(ConcomitantAwareMixin, ReconstructionTrainin
         # Real magnitude / single-channel image: concomitant is a pure phase
         # effect, so the magnitude is unchanged — return the original (real) image.
         return image
+
+    def _validation_forward(
+        self, input_batch: torch.Tensor, batch_context: dict[str, Any], **kwargs: Any
+    ) -> torch.Tensor:
+        """Validate on the concomitant-corrected input, the one the training loss fits."""
+        self._ensure_concomitant_configured(input_batch)
+        return super()._validation_forward(
+            self._correct_input(input_batch), batch_context, **kwargs
+        )
 
     # ------------------------------------------------------------------
     # Loss
@@ -156,12 +166,14 @@ class ConcomitantAwareReconStrategy(ConcomitantAwareMixin, ReconstructionTrainin
     ) -> dict[str, torch.Tensor]:
         # Resolve the dict/tensor batch via the shared F6 helper.
         batch = self._resolve_legacy_batch(input_batch, kwargs)
-        image = self._batch_image(batch)
+        # Configure from the prepared tensor the correction is applied to, not the raw batch.
+        image = self._batch_image(input_batch)
         if image is None:
-            image = self._batch_image(input_batch)
+            image = self._batch_image(batch)
 
-        if image is not None:
-            self._ensure_concomitant_configured(image)
+        if image is None:
+            raise ValueError("concomitant_aware_recon needs the batch 'input' to configure its operator.")
+        self._ensure_concomitant_configured(image)
 
         # Apply the concomitant phase correction to the model INPUT directly and
         # forward the corrected tensor through the parent reconstruction loss.

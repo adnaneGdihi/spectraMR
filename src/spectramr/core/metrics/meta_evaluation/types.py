@@ -157,6 +157,11 @@ class RankingResult:
     ranks: list[str]
     diagnostics: dict[str, Any] = field(default_factory=dict)
 
+    @classmethod
+    def empty(cls, method: str) -> RankingResult:
+        """The result a ranker returns when it has nothing to rank."""
+        return cls(method=method, scores={}, ranks=[], diagnostics={})
+
     def standardize(self, universe: Iterable[str] = ()) -> dict[str, float]:
         """Return z-scored per-metric scores, covering ``scores`` and ``universe``.
 

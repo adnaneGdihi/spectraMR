@@ -11,11 +11,16 @@ from typing import Literal
 
 from pydantic import Field, model_validator
 
+from spectramr.config.schemas.renames import reject_renamed_keys
 from spectramr.config.schemas.strictness import StrictSchema
 
 
 class BlochFieldConfig(StrictSchema):
     """Bloch quantitative-parameter-bottleneck knobs (B-1.8)."""
+
+    _reject_renamed = model_validator(mode="before")(
+        classmethod(reject_renamed_keys("training.bloch_field"))  # type: ignore[arg-type]
+    )
 
 
 class BlochSynthConfig(StrictSchema):

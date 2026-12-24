@@ -22,21 +22,6 @@ def test_storm_registered_under_canonical_name() -> None:
     assert "storm" in list_available()
 
 
-def test_storm_aliases_resolve() -> None:
-    """Both advertised aliases must resolve to the same class."""
-    import spectramr.models.losses  # noqa: F401
-    from spectramr.models.losses.registry import create_loss
-
-    a = create_loss("storm", learn_laplacian=False, num_frames=4, nav_dim=8)
-    b = create_loss(
-        "manifold_smoothness", learn_laplacian=False, num_frames=4, nav_dim=8
-    )
-    c = create_loss(
-        "storm_regularization", learn_laplacian=False, num_frames=4, nav_dim=8
-    )
-    assert type(a) is type(b) is type(c)
-
-
 def test_storm_canonical_home_is_models_losses() -> None:
     """The class must be importable from the canonical losses path.
 

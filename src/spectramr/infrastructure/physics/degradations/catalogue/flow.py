@@ -1,4 +1,6 @@
-"""Flow axes: flow_ghosts, flow_voids, inflow_enhancement, on a slice, a multislice stack or a volume.
+"""Flow axes: flow_ghosts, flow_voids, on a slice, a multislice stack or a volume.
+
+inflow_enhancement runs on spectramr_io (``native_volume``).
 
 A vessel map selects the flowing pixels (the caller's ``vessel_map`` or seeded discs, see
 ``flow_vessels``). Ghosts modulate those pixels line by line in k-space; voids and inflow are
@@ -26,6 +28,11 @@ from spectramr.infrastructure.physics.degradations.geometry import (
     AcquisitionMode,
     voxel_mm_or_unit,
 )
+from spectramr.infrastructure.physics.degradations.native_call import (
+    NativeDomain,
+    call_native,
+    native_axis,
+)
 from spectramr.infrastructure.physics.fft_ops import fftnc, ifftnc
 
 __all__ = [
@@ -37,8 +44,6 @@ __all__ = [
     "flow_ghosts_2d",
     "flow_voids",
     "flow_voids_2d",
-    "inflow_enhancement",
-    "inflow_gain",
     "washout_factor",
 ]
 
@@ -47,7 +52,6 @@ FLOW_VOID_MAX_CM_S = 50.0  # theta = 1: the first zero, 2 thk / TE, at the defau
 INFLOW_MAX_CM_S = 50.0
 DEFAULT_SLICE_THICKNESS_MM = 5.0  # used when the geometry carries no slice thickness
 _MM_PER_MS_PER_CM_S = 0.01  # 1 cm/s = 10 mm/s = 0.01 mm/ms
-_SLICE_2D = AcquisitionGeometry(mode=AcquisitionMode.SLICE_2D, voxel_mm=None)
 
 
 def flow_ghosts(
@@ -89,9 +93,10 @@ def flow_ghosts(
     return (x5 + ghosts).view_as(x)
 
 
+@native_axis("flow_ghosts", domain=NativeDomain.COMPLEX)
 def flow_ghosts_2d(x: Tensor, theta: float, seed: int = 0, **kw) -> Tensor:
-    """The slice kernel of :func:`flow_ghosts`."""
-    return flow_ghosts(x, theta, seed, _SLICE_2D, **kw)
+    """The slice kernel of :func:`flow_ghosts`: options ``vessel_map``, ``tr_ms``, ``t_card_ms``, ``max_depth``."""
+    return call_native("flow_ghosts", x, theta, seed, **kw)
 
 
 def washout_factor(v_cm_s: float, te_ms: float, thickness_mm: float) -> float:
@@ -155,64 +160,9 @@ def flow_voids(
     return (x5 * (1.0 - vessel * (1.0 - f))).view_as(x)
 
 
+@native_axis("flow_voids", domain=NativeDomain.KEEP_REAL, reads_voxel=True)
 def flow_voids_2d(
     x: Tensor, theta: float, seed: int = 0, *, voxel_mm: tuple[float, ...] | None = None, **kw
 ) -> Tensor:
     """The slice kernel of :func:`flow_voids`; ``voxel_mm[0]`` is the thickness (None: 5 mm)."""
-    geometry = AcquisitionGeometry(mode=AcquisitionMode.SLICE_2D, voxel_mm=voxel_mm)
-    return flow_voids(x, theta, seed, geometry, **kw)
-
-
-def inflow_gain(
-    depth_mm: Tensor, v_cm_s: float, *, tr_ms: float, t1_ms: float, fa_deg: float
-) -> Tensor:
-    """Vessel signal over stationary-tissue steady state at ``depth_mm`` into the volume (float64).
-
-    Inflowing spins start fully relaxed (``M_0 = 1``) and see ``n = depth / (v TR)`` pulses, with
-    ``M_{n+1} = M_n cos(a) E1 + (1 - E1)``, ``E1 = exp(-TR / T1)``; the signal after pulse ``n`` is
-    ``M_n sin(a)``. The recursion solves to ``M_n = M_ss + (1 - M_ss)(E1 cos a)^n`` with
-    ``M_ss = (1 - E1) / (1 - E1 cos a)``, which also serves fractional ``n``; tissue sits at
-    ``M_ss sin(a)``, the spoiled-GRE steady state (Ernst & Anderson 1966; Haacke et al. 1999,
-    ch. 18 and 24), so the gain is ``M_n / M_ss``.
-    """
-    e1 = math.exp(-tr_ms / t1_ms)
-    ec = e1 * math.cos(math.radians(fa_deg))
-    m_ss = (1.0 - e1) / (1.0 - ec)
-    n = depth_mm.double() / (v_cm_s * _MM_PER_MS_PER_CM_S * tr_ms)
-    return (m_ss + (1.0 - m_ss) * ec**n) / m_ss
-
-
-def inflow_enhancement(
-    x: Tensor,
-    theta: float,
-    seed: int,
-    geometry: AcquisitionGeometry,
-    *,
-    vessel_map: Tensor | None = None,
-    tr_ms: float = 30.0,
-    t1_ms: float = 1500.0,
-    fa_deg: float = 30.0,
-    max_velocity_cm_s: float = INFLOW_MAX_CM_S,
-) -> Tensor:
-    """Inflow enhancement: vessel signal times :func:`inflow_gain` at ``v = 50 theta`` cm/s.
-
-    Depth is measured at the slice centre, ``(k + 1/2) voxel_mm[0]`` for index ``k`` along D with entry at
-    index 0 (1 mm if ``voxel_mm`` is unset), so the gain tends to 1 as ``v -> 0``. In a stack it is the spatial index, not the excitation rank: the
-    pulses a spin has seen depend on where it has travelled, not on when the stack is excited.
-    A real input stays real.
-    """
-    check_positive("inflow_enhancement", tr_ms=tr_ms, t1_ms=t1_ms, fa_deg=fa_deg)
-    if fa_deg > 90.0:
-        raise ValueError(f"inflow_enhancement: fa_deg must be <= 90 (cos a >= 0); got {fa_deg}")
-    if float(theta) <= 0.0:
-        return x
-    x5 = as_5d(x)
-    d = x5.shape[-3]
-    u = sample_draws(x5, seed)
-    vessel = resolve_vessels(x5, vessel_map, u, "inflow_enhancement", ndim_in=x.dim())
-    depth = (torch.arange(d, dtype=torch.float64) + 0.5) * voxel_mm_or_unit(geometry.voxel_mm)[0]
-    gain = inflow_gain(
-        depth, float(theta) * max_velocity_cm_s, tr_ms=tr_ms, t1_ms=t1_ms, fa_deg=fa_deg
-    )
-    gain = gain.to(device=x5.device, dtype=x5.real.dtype).view(1, 1, d, 1, 1)
-    return (x5 * (1.0 + vessel * (gain - 1.0))).view_as(x)
+    return call_native("flow_voids", x, theta, seed, voxel_mm=voxel_mm, **kw)

@@ -6,6 +6,8 @@ import types
 
 import torch
 
+from spectramr.data.batch_types import BatchAdapter
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.field_guided_diffusion_strategy import (
     make_alphas_cumprod,
 )
@@ -14,15 +16,17 @@ from spectramr.infrastructure.training.strategies.ulf_dps_strategy import (
     compute_ulf_dps_loss,
     ulf_dps_sample,
 )
-from spectramr.infrastructure.training.strategies.ulf_map_strategy import ulf_degrade
 from spectramr.infrastructure.training.strategies.ulf_lowpass_operator import UlfLowpassOperator
+from spectramr.infrastructure.training.strategies.ulf_map_strategy import ulf_degrade
 from spectramr.models.generators.field_guided_score_unet import FieldGuidedScoreUNet
+from tests.utils.amp_helper_stub import amp_off_helper
 from tests.utils.config_block_stub import block_stub
+from tests.utils.host_reads import host_reads
 
 
 def _net() -> FieldGuidedScoreUNet:
     # cond_channels=0: unconditional high-field prior (source enters only via DPS).
-    return FieldGuidedScoreUNet(cond_channels=0, width=16, time_dim=16)
+    return FieldGuidedScoreUNet(cond_channels=0, width=16, time_embedding_dim=16)
 
 
 def _batch() -> dict:
@@ -100,6 +104,8 @@ def test_validation_step_end_to_end_no_batch_context_collision() -> None:
     m = _net().eval()
     strat = object.__new__(UlfDpsStrategy)
     strat.env = types.SimpleNamespace(generator=m)
+    strat.loop_state = LoopState()
+    strat.amp_helper = amp_off_helper()
     strat._dps_timesteps = 30
     strat._dps_schedule = "cosine"
     strat._dps_sampling_steps = 5
@@ -116,8 +122,10 @@ def test_validation_step_end_to_end_no_batch_context_collision() -> None:
         torch.rand(2, 1, 16, 16),
         torch.rand(2, 1, 16, 16),
         field_strength_target=torch.tensor([7.0, 1.5]),
+        batch_data=BatchAdapter.from_dict(_batch()),
     )
-    assert isinstance(out, dict)  # no TypeError through the full chain
+    assert isinstance(out, dict)
+    assert torch.isfinite(out["val_loss"])  # no TypeError through the full chain
 
 
 class _RecScore(torch.nn.Module):
@@ -306,3 +314,14 @@ def test_setup_raises_without_ulf_lowpass_block() -> None:
     )
     with pytest.raises(ValueError, match=r"training\.ulf_lowpass"):
         strat._setup_strategy_specific_components()
+
+
+def test_the_sampler_reads_the_schedule_once_not_per_step() -> None:
+    acp, m, y = make_alphas_cumprod(40, "cosine"), _net().eval(), torch.rand(1, 1, 16, 16)
+
+    def run(n: int) -> int:
+        return host_reads(
+            lambda: ulf_dps_sample(m, y, torch.tensor([7.0]), alphas_cumprod=acp, n_steps=n)
+        )
+
+    assert run(12) == run(3)

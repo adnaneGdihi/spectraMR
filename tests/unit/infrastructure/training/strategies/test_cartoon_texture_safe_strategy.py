@@ -8,11 +8,13 @@ import pytest
 import torch
 from torch import nn
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.cartoon_texture_safe_strategy import (
     CartoonTextureSafeStrategy,
     compute_cartoon_texture_loss,
 )
 from spectramr.models.losses.cartoon_texture_loss import CartoonTextureSafeLoss
+from tests.utils.weight_table_stub import weight_table
 
 
 class _TinyRestorer(nn.Module):
@@ -61,8 +63,10 @@ def test_compute_losses_accepts_canonical_trainingbatch() -> None:
 
     tb = BatchAdapter.from_dict(_batch())
     strat = object.__new__(CartoonTextureSafeStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=_TinyRestorer())
     strat._ct_lambda_l1 = 1.0
+    strat._loss_weight_table = weight_table({"l1": strat._ct_lambda_l1})
     strat._ct_lambda_ct = 0.5
     strat._ct_loss = CartoonTextureSafeLoss(n_iter=5)
     out = strat._compute_losses_impl(input_batch=tb.input, target_batch=tb.target, epoch=0, batch=tb)
@@ -71,8 +75,10 @@ def test_compute_losses_accepts_canonical_trainingbatch() -> None:
 
 def test_compute_losses_rejects_tensor_batch() -> None:
     strat = object.__new__(CartoonTextureSafeStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=_TinyRestorer())
     strat._ct_lambda_l1 = 1.0
+    strat._loss_weight_table = weight_table({"l1": strat._ct_lambda_l1})
     strat._ct_lambda_ct = 0.5
     strat._ct_loss = CartoonTextureSafeLoss(n_iter=5)
     with pytest.raises(ValueError, match="mapping batch"):
@@ -85,6 +91,7 @@ def test_compute_losses_rejects_tensor_batch() -> None:
 def test_validation_forward_in_unit_range() -> None:
     m = _TinyRestorer().eval()
     strat = object.__new__(CartoonTextureSafeStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=m)
     strat._ct_loss = CartoonTextureSafeLoss(n_iter=5)
     pred = strat._validation_forward(torch.rand(2, 1, 32, 32), {}).detach()
@@ -95,6 +102,7 @@ def test_score_cartoon_emits_fidelity() -> None:
     torch.manual_seed(0)
     m = _TinyRestorer().eval()
     strat = object.__new__(CartoonTextureSafeStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=m)
     strat._ct_loss = CartoonTextureSafeLoss(n_iter=5)
     out = strat._score_cartoon(torch.rand(2, 1, 32, 32), torch.rand(2, 1, 32, 32), {})

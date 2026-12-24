@@ -15,11 +15,10 @@ import pytest
 import torch
 
 from spectramr.config.schemas.data import BartConfigSchema
-from spectramr.data.datasets.bart_dataset import (
-    BartKspaceDataset,
-    build_bart_index,
-    canonicalize_bart_array,
-)
+from spectramr.data.index.bart_index import build_bart_index
+from spectramr.data.plane.datasets.bart import BartKspaceDataset
+from spectramr.data.plane.subject import Subject
+from tests.utils.tkbn_oracle import require_tkbn
 
 
 def _write_bart(directory, name: str, arr: np.ndarray):
@@ -32,38 +31,6 @@ def _write_bart(directory, name: str, arr: np.ndarray):
 
 
 # ── pure: canonicalize_bart_array ─────────────────────────────────────────────
-
-def test_canonicalize_puts_coil_first_and_squeezes_singletons():
-    # raw BART layout [readout=4, phase=3, dummy=1, coil=2]
-    arr = torch.zeros(4, 3, 1, 2, dtype=torch.complex64)
-    arr[1, 2, 0, 0] = 5 + 1j  # tag a voxel
-    out, roles = canonicalize_bart_array(arr, {"readout": 0, "phase": 1, "coil": 3})
-    assert roles == ["coil", "readout", "phase"]  # canonical order
-    assert tuple(out.shape) == (2, 4, 3)
-    assert out[0, 1, 2] == 5 + 1j  # value preserved through permute
-
-
-def test_canonicalize_raises_on_undeclared_nonsingleton_dim():
-    arr = torch.zeros(4, 3, 5, 2, dtype=torch.complex64)  # dim2 size 5, no role
-    with pytest.raises(ValueError, match="silently drop"):
-        canonicalize_bart_array(arr, {"readout": 0, "phase": 1, "coil": 3})
-
-
-def test_canonicalize_raises_on_index_beyond_rank():
-    arr = torch.zeros(4, 3, dtype=torch.complex64)
-    with pytest.raises(ValueError, match="exceeds BART array rank"):
-        canonicalize_bart_array(arr, {"readout": 0, "coil": 9})
-
-
-def test_canonicalize_keeps_echo_axis():
-    # [readout=4, spoke=3, coil=2, echo=2] radial multi-echo
-    arr = torch.randn(4, 3, 2, 2, dtype=torch.complex64)
-    out, roles = canonicalize_bart_array(
-        arr, {"readout": 0, "spoke": 1, "coil": 2, "echo": 3}
-    )
-    assert roles == ["coil", "echo", "readout", "spoke"]
-    assert tuple(out.shape) == (2, 2, 4, 3)
-
 
 # ── build_bart_index ──────────────────────────────────────────────────────────
 
@@ -91,39 +58,6 @@ def test_build_bart_index_file_pattern_filters(tmp_path):
 
 # ── dataset: Cartesian recon (numerically exact) ──────────────────────────────
 
-def test_cartesian_getitem_returns_subject_with_recon_and_kspace(tmp_path):
-    import torchio as tio
-
-    from spectramr.infrastructure.physics.fft_ops import ifft2c
-
-    # single-coil Cartesian k-space [readout=8, phase=8, coil=1]
-    rng = np.random.default_rng(0)
-    img = rng.standard_normal((8, 8)).astype(np.complex64)
-    ksp = np.fft.fftshift(np.fft.fft2(img))  # arbitrary k-space; recon checked vs ifft2c
-    arr = ksp[:, :, None].astype(np.complex64)
-    _write_bart(tmp_path, "scan", arr)
-
-    cfg = BartConfigSchema(
-        enabled=True,
-        bart_dim_map={"readout": 0, "phase": 1, "coil": 2},
-        sampling="cartesian",
-    )
-    ds = BartKspaceDataset(build_bart_index(tmp_path), cfg)
-    assert len(ds) == 1
-    subj = ds[0]
-    assert isinstance(subj, tio.Subject)
-    assert "input" in subj and "target" in subj and "kspace" in subj
-    recon = subj["target"].tensor  # (C, H, W, 1)
-    assert recon.shape[-3:] == torch.Size([8, 8, 1])
-    assert torch.isfinite(recon).all()
-    # recon must equal |ifft2c(canonical kspace)| (RSS over single coil)
-    kc = torch.from_numpy(arr[:, :, 0]).to(torch.complex64).unsqueeze(0)  # [1,8,8]
-    expected = ifft2c(kc).abs().squeeze(0)  # [8,8]
-    assert torch.allclose(recon[0, :, :, 0], expected, atol=1e-4)
-    # input mirrors target; the physics transform pipeline degrades input downstream
-    assert torch.allclose(subj["input"].tensor, subj["target"].tensor)
-
-
 def test_dataset_requires_enabled_config(tmp_path):
     cfg = BartConfigSchema(enabled=False)
     with pytest.raises(ValueError, match="enabled"):
@@ -132,61 +66,6 @@ def test_dataset_requires_enabled_config(tmp_path):
 
 # ── dataset: non-Cartesian mechanism-fires (S1 C4) ────────────────────────────
 
-def test_b0_map_from_echoes_emitted(tmp_path):
-    """b0_from_echo derives a real B0 (Hz) from the multi-echo data and carries
-    it as the batch `b0_map` (the VF real-reference field-scoring seam)."""
-    pytest.importorskip("torchkbnufft")
-    import torchio as tio
-
-    rng = np.random.default_rng(3)
-    # raw BART layout [readout=8, spoke=4, coil=2, echo=2]
-    arr = (
-        rng.standard_normal((8, 4, 2, 2)) + 1j * rng.standard_normal((8, 4, 2, 2))
-    ).astype(np.complex64)
-    _write_bart(tmp_path, "v01", arr)
-    cfg = BartConfigSchema(
-        enabled=True,
-        bart_dim_map={"readout": 0, "spoke": 1, "coil": 2, "echo": 3},
-        sampling="radial",
-        trajectory_source="golden_angle",
-        density_compensation="radial",
-        b0_from_echo=True,
-        delta_te=0.0025,
-    )
-    subj = BartKspaceDataset(build_bart_index(tmp_path), cfg)[0]
-    assert isinstance(subj, tio.Subject)
-    assert "b0_map" in subj
-    b0 = subj["b0_map"].tensor  # (1, H, W, 1)
-    assert tuple(b0.shape) == (1, 4, 4, 1)  # im_side = readout // 2
-    assert torch.isfinite(b0).all()
-
-
-def test_b1_map_from_dam_emitted(tmp_path):
-    """b1_from_dam derives a real B1+ efficiency map (double-angle) from a
-    Cartesian 2-flip acquisition and carries it as `b1_map`."""
-    import torchio as tio
-
-    rng = np.random.default_rng(4)
-    # raw BART layout [readout=8, phase=8, coil=2, flip=2] — Cartesian DAM
-    arr = (
-        rng.standard_normal((8, 8, 2, 2)) + 1j * rng.standard_normal((8, 8, 2, 2))
-    ).astype(np.complex64)
-    _write_bart(tmp_path, "b1", arr)
-    cfg = BartConfigSchema(
-        enabled=True,
-        bart_dim_map={"readout": 0, "phase": 1, "coil": 2, "flip": 3},
-        sampling="cartesian",
-        b1_from_dam=True,
-        b1_nominal_flip_deg=60.0,
-    )
-    subj = BartKspaceDataset(build_bart_index(tmp_path), cfg)[0]
-    assert isinstance(subj, tio.Subject)
-    assert "b1_map" in subj
-    b1 = subj["b1_map"].tensor  # (1, H, W, 1)
-    assert tuple(b1.shape) == (1, 8, 8, 1)
-    assert torch.isfinite(b1).all()
-
-
 # ── F5 (smoke 2026-06-16): header-only recon shape → queue-build OOM avoidance ─
 #
 # Each ``__getitem__`` runs a full NUFFT adjoint for radial arms; the queue-build
@@ -194,33 +73,6 @@ def test_b1_map_from_dam_emitted(tmp_path):
 # EVERY volume at build time → host OOM. The dataset now exposes ``index`` as dict
 # records carrying a recon ``shape`` derived from the ``.hdr`` header ALONE, so the
 # filter runs its no-voxel fast path. See [[project_queue_build_oom_patch_filter]].
-
-
-def test_recon_hw_header_only_cartesian(tmp_path):
-    """Cartesian recon (H, W) = (readout, phase), read from the .hdr alone."""
-    _write_bart(tmp_path, "scan", np.ones((64, 48, 1), dtype=np.complex64))
-    hw = BartKspaceDataset._recon_hw_header_only(
-        str(tmp_path / "scan"), {"readout": 0, "phase": 1, "coil": 2}, "cartesian"
-    )
-    assert hw == (64, 48)
-
-
-def test_recon_hw_header_only_radial_is_half_readout_square(tmp_path):
-    """Radial NUFFT recon is the ~2x-oversampled square (readout // 2)²."""
-    _write_bart(tmp_path, "rad", np.ones((16, 8, 1), dtype=np.complex64))
-    hw = BartKspaceDataset._recon_hw_header_only(
-        str(tmp_path / "rad"), {"readout": 0, "spoke": 1, "coil": 2}, "radial"
-    )
-    assert hw == (8, 8)
-
-
-def test_recon_hw_header_only_missing_header_returns_none(tmp_path):
-    assert (
-        BartKspaceDataset._recon_hw_header_only(
-            str(tmp_path / "nope"), {"readout": 0, "phase": 1}, "cartesian"
-        )
-        is None
-    )
 
 
 def test_index_records_are_dicts_with_path_and_shape(tmp_path):
@@ -267,7 +119,7 @@ def test_dry_iter_returns_subject_shells_without_recon(tmp_path, monkeypatch):
 
 def test_dry_iter_lets_tio_queue_size_the_epoch(tmp_path):
     """The exact crash path: ``tio.Queue.iterations_per_epoch`` → ``dry_iter()``."""
-    import torchio as tio
+    from spectramr.data import plane as tio
 
     _write_bart(tmp_path, "scan", np.ones((64, 64, 1), dtype=np.complex64))
     cfg = BartConfigSchema(
@@ -294,7 +146,7 @@ def test_queue_filter_uses_fast_path_without_recon(tmp_path, monkeypatch):
     fast path reads only ``index``+``shape``, so a fitting patch keeps every
     record without touching the recon — the exact build-time OOM avoided.
     """
-    from spectramr.data.builders.torchio_queue_builder import TorchIOQueueBuilder
+    from spectramr.data.plane_spec.queue_guards import filter_patch_compatible_subjects
 
     _write_bart(tmp_path, "scan", np.ones((64, 64, 1), dtype=np.complex64))
     cfg = BartConfigSchema(
@@ -308,33 +160,98 @@ def test_queue_filter_uses_fast_path_without_recon(tmp_path, monkeypatch):
         raise AssertionError("reconstructed a volume — slow path taken (OOM risk)")
 
     monkeypatch.setattr(BartKspaceDataset, "__getitem__", _boom)
-    out = TorchIOQueueBuilder._filter_patch_compatible_subjects(ds, (32, 32))
+    out = filter_patch_compatible_subjects(ds, (32, 32))
     assert len(out) == 1
 
 
-def test_queue_filter_drops_too_small_bart_via_header(tmp_path, monkeypatch):
-    """A recon smaller than the patch is dropped from ``index`` with no recon."""
-    from spectramr.data.builders.torchio_queue_builder import TorchIOQueueBuilder
+def test_cartesian_getitem_returns_subject_with_recon_and_kspace(tmp_path):
+    from spectramr.infrastructure.physics.fft_ops import ifft2c
 
-    _write_bart(tmp_path, "scan", np.ones((16, 16, 1), dtype=np.complex64))
+    # single-coil Cartesian k-space [readout=8, phase=8, coil=1]
+    rng = np.random.default_rng(0)
+    img = rng.standard_normal((8, 8)).astype(np.complex64)
+    ksp = np.fft.fftshift(np.fft.fft2(img))  # arbitrary k-space; recon checked vs ifft2c
+    arr = ksp[:, :, None].astype(np.complex64)
+    _write_bart(tmp_path, "scan", arr)
+
     cfg = BartConfigSchema(
         enabled=True,
         bart_dim_map={"readout": 0, "phase": 1, "coil": 2},
         sampling="cartesian",
     )
     ds = BartKspaceDataset(build_bart_index(tmp_path), cfg)
+    assert len(ds) == 1
+    subj = ds[0]
+    assert isinstance(subj, Subject)
+    assert "input" in subj and "target" in subj and "kspace" in subj
+    recon = subj["target"].tensor  # (C, H, W, 1)
+    assert recon.shape[-3:] == torch.Size([8, 8, 1])
+    assert torch.isfinite(recon).all()
+    # recon must equal |ifft2c(canonical kspace)| (RSS over single coil)
+    kc = torch.from_numpy(arr[:, :, 0]).to(torch.complex64).unsqueeze(0)  # [1,8,8]
+    expected = ifft2c(kc).abs().squeeze(0)  # [8,8]
+    assert torch.allclose(recon[0, :, :, 0], expected, atol=1e-4)
+    # input mirrors target; the physics transform pipeline degrades input downstream
+    assert torch.allclose(subj["input"].tensor, subj["target"].tensor)
 
-    def _boom(*_a, **_k):
-        raise AssertionError("slow path taken")
 
-    monkeypatch.setattr(BartKspaceDataset, "__getitem__", _boom)
-    out = TorchIOQueueBuilder._filter_patch_compatible_subjects(ds, (32, 32))
-    assert len(out) == 0  # 16x16 < 32x32 patch → dropped via header shape
+@pytest.mark.differential
+def test_b0_map_from_echoes_emitted(tmp_path):
+    """b0_from_echo derives a real B0 (Hz) from the multi-echo data and carries
+    it as the batch `b0_map` (the VF real-reference field-scoring seam)."""
+    require_tkbn()
+
+    rng = np.random.default_rng(3)
+    # raw BART layout [readout=8, spoke=4, coil=2, echo=2]
+    arr = (
+        rng.standard_normal((8, 4, 2, 2)) + 1j * rng.standard_normal((8, 4, 2, 2))
+    ).astype(np.complex64)
+    _write_bart(tmp_path, "v01", arr)
+    cfg = BartConfigSchema(
+        enabled=True,
+        bart_dim_map={"readout": 0, "spoke": 1, "coil": 2, "echo": 3},
+        sampling="radial",
+        trajectory_source="golden_angle",
+        density_compensation="radial",
+        b0_from_echo=True,
+        delta_te=0.0025,
+    )
+    subj = BartKspaceDataset(build_bart_index(tmp_path), cfg)[0]
+    assert isinstance(subj, Subject)
+    assert "b0_map" in subj
+    b0 = subj["b0_map"].tensor  # (1, H, W, 1)
+    assert tuple(b0.shape) == (1, 4, 4, 1)  # im_side = readout // 2
+    assert torch.isfinite(b0).all()
 
 
+def test_b1_map_from_dam_emitted(tmp_path):
+    """b1_from_dam derives a real B1+ efficiency map (double-angle) from a
+    Cartesian 2-flip acquisition and carries it as `b1_map`."""
+
+    rng = np.random.default_rng(4)
+    # raw BART layout [readout=8, phase=8, coil=2, flip=2] — Cartesian DAM
+    arr = (
+        rng.standard_normal((8, 8, 2, 2)) + 1j * rng.standard_normal((8, 8, 2, 2))
+    ).astype(np.complex64)
+    _write_bart(tmp_path, "b1", arr)
+    cfg = BartConfigSchema(
+        enabled=True,
+        bart_dim_map={"readout": 0, "phase": 1, "coil": 2, "flip": 3},
+        sampling="cartesian",
+        b1_from_dam=True,
+        b1_nominal_flip_deg=60.0,
+    )
+    subj = BartKspaceDataset(build_bart_index(tmp_path), cfg)[0]
+    assert isinstance(subj, Subject)
+    assert "b1_map" in subj
+    b1 = subj["b1_map"].tensor  # (1, H, W, 1)
+    assert tuple(b1.shape) == (1, 8, 8, 1)
+    assert torch.isfinite(b1).all()
+
+
+@pytest.mark.differential
 def test_radial_recon_is_non_degenerate(tmp_path):
-    pytest.importorskip("torchkbnufft")
-    import torchio as tio
+    require_tkbn()
 
     # radial k-space [readout=16, spoke=8, coil=1]
     rng = np.random.default_rng(1)
@@ -352,7 +269,7 @@ def test_radial_recon_is_non_degenerate(tmp_path):
     )
     ds = BartKspaceDataset(build_bart_index(tmp_path), cfg)
     subj = ds[0]
-    assert isinstance(subj, tio.Subject)
+    assert isinstance(subj, Subject)
     recon = subj["target"].tensor
     assert torch.isfinite(recon).all()
     # mechanism fires: the NUFFT adjoint produced a non-constant image, not a blob

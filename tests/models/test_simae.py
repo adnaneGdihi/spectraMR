@@ -5,9 +5,9 @@ from spectramr.models.mae.simae_generator import SiMAEGenerator
 
 def test_simae_initialization():
     model = SiMAEGenerator(
-        img_size=(32, 32, 32),
+        image_size=(32, 32, 32),
         patch_size=(8, 8, 8),
-        embed_dim=128,
+        embedding_dim=128,
         encoder_depth=2,
         decoder_depth=2,
         num_heads=8,
@@ -17,9 +17,9 @@ def test_simae_initialization():
 
 def test_simae_forward():
     model = SiMAEGenerator(
-        img_size=(32, 32, 32),
+        image_size=(32, 32, 32),
         patch_size=(8, 8, 8),
-        embed_dim=128,
+        embedding_dim=128,
         encoder_depth=2,
         decoder_depth=2,
         num_heads=8,

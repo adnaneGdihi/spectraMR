@@ -86,7 +86,7 @@ class TestTrainingSettings:
                 "dataset_type": "fastmri_brain",
             },
             "optimization": {
-                "generator_learning_rate": 1e-4,
+                "optimizer": {"generator_learning_rate": 1e-4},
             },
             "losses": {
                 "reconstruction": {
@@ -94,7 +94,7 @@ class TestTrainingSettings:
                 },
             },
             "logging": {
-                "log_dir": "/tmp/logs",
+                "sinks": {"dir": "/tmp/logs"},
             },
         }
 
@@ -282,7 +282,7 @@ class TestNestedConfigs:
                 "dataset_type": "fastmri_brain",
             },
             "optimization": {
-                "generator_learning_rate": 1e-4,
+                "optimizer": {"generator_learning_rate": 1e-4},
             },
             "losses": {
                 "reconstruction": {
@@ -291,7 +291,7 @@ class TestNestedConfigs:
                 },
             },
             "logging": {
-                "log_dir": "/tmp/logs",
+                "sinks": {"dir": "/tmp/logs"},
             },
         }
 
@@ -331,7 +331,7 @@ class TestYAMLLoading:
                 "dataset_type": "fastmri_brain",
             },
             "optimization": {
-                "generator_learning_rate": 1e-4,
+                "optimizer": {"generator_learning_rate": 1e-4},
             },
             "losses": {
                 "reconstruction": {
@@ -339,7 +339,7 @@ class TestYAMLLoading:
                 },
             },
             "logging": {
-                "log_dir": str(tmp_path / "logs"),
+                "sinks": {"dir": str(tmp_path / "logs")},
             },
         }
 

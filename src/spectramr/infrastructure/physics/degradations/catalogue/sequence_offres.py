@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import math
 from functools import lru_cache
+from typing import Any
 
 import torch
 from torch import Tensor
@@ -28,9 +29,13 @@ from spectramr.infrastructure.physics.degradations._common import (
 from spectramr.infrastructure.physics.degradations.blocks.volume_fields import smooth_random_field
 from spectramr.infrastructure.physics.degradations.catalogue.motion_timing import (
     check_input,
-    run_as_volume,
 )
 from spectramr.infrastructure.physics.degradations.geometry import AcquisitionGeometry
+from spectramr.infrastructure.physics.degradations.native_call import (
+    NativeDomain,
+    call_native,
+    native_axis,
+)
 from spectramr.infrastructure.physics.gridding import RadialDCF
 from spectramr.infrastructure.physics.nufft.time_segmented_nufft import TimeSegmentedNUFFT
 from spectramr.infrastructure.physics.nufft_ops import GoldenAngleTrajectory
@@ -145,7 +150,7 @@ def _unit_field(
 def _gain(traj: Tensor, times: Tensor, h: int, w: int, n_sp: int, sps: int) -> float:
     """On-resonance point response at the image centre of ``A0^H W A0`` (CPU, a plain number).
 
-    Costs one single-image NUFFT pair on every call; it is not cached.
+    Costs one single-image NUFFT pair; independent of the readout times, since the field is zero.
     """
     plain = TimeSegmentedNUFFT((h, w), 1)
     delta = torch.zeros(1, 1, h, w, dtype=torch.complex64)
@@ -153,6 +158,12 @@ def _gain(traj: Tensor, times: Tensor, h: int, w: int, n_sp: int, sps: int) -> f
     zero = torch.zeros(1, 1, h, w)
     k = plain(delta, zero, traj, readout_times=times) * RadialDCF(n_sp, sps)(traj.T)
     return float(plain.adjoint(k, zero, traj, readout_times=times)[0, 0, h // 2, w // 2].real)
+
+
+@lru_cache(maxsize=8)
+def _default_gain(h: int, w: int, n_sp: int, sps: int) -> float:
+    traj, t_unit = _golden(n_sp, sps, (h, w))
+    return _gain(traj, t_unit, h, w, n_sp, sps)
 
 
 def offres_blur_volume(
@@ -195,15 +206,22 @@ def offres_blur_volume(
         zero = torch.zeros(k.shape[0], 1, h, w, device=dev)
         return plain.adjoint(k * dcf, zero, traj, readout_times=times)
 
-    gain = _gain(traj.cpu(), times.cpu(), h, w, n_sp, sps)
+    if trajectory is None:
+        gain = _default_gain(h, w, n_sp, sps)
+    else:
+        gain = _gain(traj.cpu(), times.cpu(), h, w, n_sp, sps)
     dk = forward(seg, img, omega) - forward(plain, img, torch.zeros_like(omega))
     return (img + recon(dk) / gain).reshape(b, c, d, h, w)
 
 
+@native_axis("offres_blur_noncartesian", domain=NativeDomain.COMPLEX)
 def degrade_offres_blur_noncartesian(
-    x: Tensor, theta: float, seed: int = 0, *, b0_map_hz: Tensor | None = None, **kwargs
+    x: Tensor,
+    theta: float,
+    seed: int = 0,
+    *,
+    b0_map_hz: Tensor | None = None,
+    **kwargs: Any,
 ) -> Tensor:
     """2-D slice ``(B, C, H, W)``: one radial acquisition; ``b0_map_hz`` is ``(B|1, 1|C, H, W)``."""
-    if b0_map_hz is not None:
-        kwargs["b0_map_hz"] = b0_map_hz.unsqueeze(2)
-    return run_as_volume(offres_blur_volume, x, theta, seed, **kwargs)
+    return call_native("offres_blur_noncartesian", x, theta, seed, b0_map_hz=b0_map_hz, **kwargs)

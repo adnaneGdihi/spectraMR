@@ -41,7 +41,6 @@ class ImplicitRepresentationGenerator(nn.Module, IGenerator):
         out_channels: int = 2,
         hidden_dim: int = 256,
         depth: int = 5,
-        **kwargs,
     ):
         super().__init__()
         self.out_channels = out_channels
@@ -74,7 +73,7 @@ class InFusionGenerator(nn.Module, IGenerator):
     """Feature-conditioned INR: SIREN layers modulated by CNN feature maps."""
 
     def __init__(
-        self, in_channels: int = 2, out_channels: int = 2, hidden_dim: int = 128, **kwargs
+        self, in_channels: int = 2, out_channels: int = 2, hidden_dim: int = 128
     ):
         super().__init__()
         self.out_channels = out_channels
@@ -111,7 +110,6 @@ class InFusionGenerator(nn.Module, IGenerator):
 # ---------------------------------------------------------------------------
 
 
-@register_model(name="motion_inr", training_mode="reconstruction")
 class MotionINRGenerator(nn.Module, IGenerator):
     """INR conditioned on spatial + temporal coordinates for motion-resolved MRI."""
 
@@ -155,7 +153,6 @@ class NeuralProcessGenerator(nn.Module, IGenerator):
         out_channels: int = 2,
         hidden_dim: int = 128,
         latent_dim: int = 64,
-        **kwargs,
     ):
         super().__init__()
         self.out_channels = out_channels
@@ -194,7 +191,6 @@ class NeuralProcessGenerator(nn.Module, IGenerator):
 # ---------------------------------------------------------------------------
 
 
-@register_model(name="pin_nerf", training_mode="reconstruction")
 class PINNeRFGenerator(nn.Module, IGenerator):
     """Physics-Informed NeRF: combines positional encoding with physics constraints."""
 

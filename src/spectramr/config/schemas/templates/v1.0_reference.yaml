@@ -93,22 +93,44 @@ data:
     batch_size: 16
     num_workers: 4
     persistent_workers: true
-    prefetch_factor: 2
+    prefetch_factor: 'auto'      # options: 'auto' (an explicit int >= 1 is also accepted; batches per worker on the plain route, subjects per worker on the queue route)
     pin_memory: true
+#     multiprocessing_context: 'forkserver'    # options: 'fork', 'forkserver', 'spawn'
+#     reserved_cores: 2                        # cores per rank withheld from the worker clamp for the main process and its threads; never raises num_workers
+
+  # Floating precision loaded data is held in, kept through the transform chain.
+  precision:
+    mode: 'single'                               # options: 'single', 'double', 'half', 'header'
 
   # How multi-coil data is reduced before the model sees it.
   coils:
     processing_mode: 'none'                      # options: 'none', 'flatten', 'svd', 'magnitude', 'rss', 'rss_image', 'rss_per_channel'
     num_virtual_coils: 4
+#     svd_calibration_lines: null              # central k-space rows for the SVD basis; null = full FoV (processing_mode: svd)
+    # ZCA coil whitening before the k-space normalisation; pairs with
+    # physics.data_consistency.noise_sigma_source: whitened.
+    whitening:
+      enabled: false
+      source: 'committed'                        # options: 'committed', 'scan'
+    # Zero dropped physical coils in every coil key before whitening; needs a
+    # coil_agnostic backbone (sense_combined_unet) and whitening.
+    dropout:
+      probability: 0.0                           # train chain only; kept count in [min_coils, C-1]
+#       min_coils: 2                             # read only with probability > 0
+    eval_keep: null                              # e.g. [0, 1, 2]: coils kept at validation and predict
+#     eval_keep_reference: 'full'                # options: 'full', 'subset'
+#     keep_measurement: 'off'                  # options: 'off', 'validation', 'acquired'
 
   # What representation the loader hands the model (phase 9b). Leaves drop the
   # redundant suffix -- the block name supplies the noun, as with `expose:`.
   domain:
     # must agree with what the model consumes
-    output: 'image'                              # options: 'image', 'kspace'
+    output: 'image'                              # options: 'image', 'kspace', 'kspace_complex', 'kspace_2ch', 'graph'
     target_channels: 1     # 1 for RSS, >1 for multi-contrast
     input_artifact: null   # override the task's default artifact variant
     target_artifact: null
+    file_mix: 'refuse'                           # options: 'refuse', 'per_file'
+    # options: null, 'grid_8', 'grid_4', 'patch_graph'
     graph_type: null       # non-Cartesian graph delivery
     enable_graph_encoding: false
     graph_config: {}
@@ -118,10 +140,14 @@ data:
   # holdout_site, 'loso_subject' needs EXACTLY ONE of holdout_subject /
   # loso_fold, 'random' needs validation_fraction.
   split:
-    type: 'auto'                                 # options: 'auto', 'directory', 'manifest', 'random', 'loso', 'loso_subject'
+    type: 'auto'                                 # options: 'auto', 'directory', 'manifest', 'random', 'loso', 'loso_subject', 'subjects'
     validation_fraction: 0.1
     holdout_site: null    # site id(s) held out entirely, for type='loso'
     train_sites: null     # null = every site except holdout_site
+    site_file_name_pattern: null  # regex with (?P<site>...) for records with no metadata.site
+    test_sites: null      # sites dropped from train and val; recorded in split_sites.json
+    few_shot: null        # {num_subjects, seed}: nested seeded subject subset of train
+#       num_subjects: 8                   # required: subjects kept in the train split
     holdout_subject: null # subject id held out, for type='loso_subject'
     loso_fold: null       #   ...or an index into the SORTED subject ids
     max_train_subjects: null   # smoke/debug caps; null = full split
@@ -135,6 +161,7 @@ data:
     glm_design_matrix: false
     scanner_id: false
     field_strength: false
+#     field_strength_target: true            # emit batch['field_strength_target'] (target field, Tesla) from the mrixfields paired dataset
     site_id: false
 
   # `dataset_type` stays FLAT on purpose: it is a DISPATCH key, not a location.
@@ -163,7 +190,7 @@ data:
   # brain. `phase_aligned_mean` aligns each repetition's global phase to rep 0
   # first, which is what actually buys the sqrt(N) SNR.
   #
-  # target_mode: 'phase_aligned_mean'     # options: 'complex_mean', 'phase_aligned_mean', 'rep_pair', 'r2r', 'nullspace_r2r'
+  # target_mode: 'phase_aligned_mean'     # options: 'complex_mean', 'phase_aligned_mean', 'rep_pair', 'r2r', 'nullspace_r2r', 'same_repetition'
   #                                       # 'complex_mean' is legacy and destructive on M4Raw
   #
   # Leave-one-out NEX target: drop the INPUT repetition (rep 0) from the average
@@ -184,7 +211,7 @@ data:
   #                                       # register repetitions onto the input before averaging (#2849)
   # nex_shift_root: null                 # directory with nex_shifts.json from precompute_m4raw_nex_shifts.py (#2977)
   # nex_shifts_missing: 'raise'           # options: 'raise', 'estimate'
-  # val_target_mode: null                 # options: null, 'complex_mean', 'phase_aligned_mean', 'rep_pair'
+  # val_target_mode: null                 # options: null, 'complex_mean', 'phase_aligned_mean', 'rep_pair', 'all_other_reps'
   #                                       # NEX target for the validation split only; null serves target_mode
   # input_repetition: 'first'             # options: 'first', 'random'
   #                                       # M4Raw train split: which repetition is the model input
@@ -206,10 +233,10 @@ data:
   #
   # Noise2Noise: serve a repetition stack (`kspace_reps`) on the train split and
   # no averaged target; NoiseToNoiseStrategy forms the target from the stack.
-  # n2n_pairing: null                     # options: null, 'random_pair', 'one_vs_rest_mean', 'ordered'
+  # n2n_pairing: null                     # options: null, 'random_pair', 'one_vs_rest_mean', 'ordered', 'kernel_source', 'direction_pair'
   #                                       # 'ordered' pairs the two halves of a split target_mode
   #
-  # SSOT: data/datasets/m4raw_dataset.py::_average_reps · rules: .claude/rules/data.md
+  # SSOT: data/plane/datasets/m4raw.py · rules: .claude/rules/data.md
   # Audit: `m4raw_nex_target_mode_declared` refuses an m4raw arm that does not
   # declare target_mode (the complex_mean default cancels signal on M4Raw).
 
@@ -224,17 +251,19 @@ data:
     validation_index_path: null    # explicit VAL manifest; null = carve from index_path
     paired_manifest_path: null     # v4 paired JSON (ULF/HF records)
     preprocessing_dir: null        # a *_image/ preprocessing output tree
+#     test_pass: 'train_end'                   # options: 'train_end', 'infer'
 
-  # v6.0 REQUIRED: explicit [H, W, D] — no img_size/target_size auto-migration.
+  # v6.0 REQUIRED: explicit [H, W, D]; img_size/target_size/image_size are refused.
   # How samples are DRAWN from a volume, before anything is done to them
   # (phase 9e). The queue's three knobs finally sit together: patch_size is what
   # a sample IS, samples_per_volume how many per subject per epoch, queue_length
   # the RAM buffer holding them.
   sampling:
-    patch_size: [128, 128, 32]   # (W, H, D); D=1 for 2D. A 2-tuple is normalised to D=1.
+    # An explicit (H, W, D) or (H, W) tuple, or the one closed value below.
+    # options: 'auto'
+    patch_size: [128, 128, 32]   # (H, W, D); D=1 for 2D. A 2-tuple is normalised to D=1.
     samples_per_volume: 8
     queue_length: 64
-    subject_prefetch: 'auto'                     # options: 'auto' (an explicit int >= 1 is also accepted; subjects each queue worker loads ahead)
     enable_slab_mode: false      # 2.5D: flatten depth to channels, keep middle target slice
     enable_slice_2d: false       # one sample per axial slice of a 3D paired volume
     num_synthetic_samples: 10    # fallback when the dataset resolves empty
@@ -251,7 +280,7 @@ data:
     # k-space scaling
     enable_kspace_normalization: false
     kspace_percentile: 0.99
-    kspace_scale_domain: 'kspace'                # options: 'kspace', 'image', 'acs'
+    kspace_scale_domain: 'kspace'                # options: 'kspace', 'image', 'acs', 'acs_window'
     kspace_scale_reference: 'target'             # options: 'target', 'input'
     enable_log_scaling: false
     log_scaling_center_fraction: 0.25
@@ -260,6 +289,7 @@ data:
     normalization_kwargs: {}
     enable_image_normalization: false
     enable_image_rescale: false
+#     rescale_range: [-1.0, 1.0]          # target (min, max) of intensity rescaling; see the note on normalization_kwargs.out_range
     # output range of minmax/percentile: normalization_kwargs.out_range (rescale_range is refused, #2739)
     rescale_percentiles: [0.0, 100.0]
     # downstream
@@ -271,6 +301,7 @@ data:
   # return_image_domain (it is carried in KNOWN_UNCONSUMED), and a tidy home for
   # an inert knob implies it works. Same call as data.test_split above.
   return_image_domain: false
+#   trajectory: null                    # non-Cartesian trajectory type (e.g. spiral, radial) for simulated acquisition
 
   # What counts as the INPUT and what counts as the TARGET.
   # Named `pairing:`, not `contrast:` -- three of these fields are ULF/HF
@@ -317,8 +348,6 @@ data:
     enable_ghosting: false
     enable_spike: false
     enable_b0_distortion: false
-    enable_mixup: false
-    enable_cutmix: false
 
   # Caching policy.
   caching:
@@ -328,12 +357,12 @@ data:
 
   # Collation policy (Phase-4 universal collator).
   collation:
-    # options: null, 'image', 'slab', 'graph', 'sequence', 'mixed',
-    #          'robust', 'physics'
+    # options: null, 'image', 'slab', 'graph', 'sequence', 'robust', 'physics', 'flow'
     strategy: null
     padding_mode: 'zeros'          # options: 'zeros', 'reflect', 'replicate'
     padding_value: 0.0
     allow_variable_shapes: false
+    train_unequal_extents: 'raise'  # options: 'raise', 'pad'
     validate_nans: true
 
   # --- remaining fields of this block that have a constrained value set. -----
@@ -352,13 +381,13 @@ data:
 
   crop_or_pad:
     enabled: false
-    padding_mode: 'reflect'        # options: 'zero', 'reflect', 'edge', 'mean'
+    padding_mode: 'reflect'        # options: 'zero', 'reflect', 'edge'
     crop_strategy: 'center'        # options: 'center', 'foreground', 'corner'
 
   # Acquisition metadata expose block.
   acquisition_metadata:
     enabled: false
-    source: 'bids_json'            # options: 'bids_json', 'dicom', 'h5_attrs', 'yaml_inline'
+    source: 'bids_json'            # options: 'bids_json', 'dicom', 'h5_attrs', 'ismrmrd_header', 'yaml_inline'
     fields: []
     strict: false
 
@@ -449,12 +478,16 @@ data:
 #     trajectory_source: 'none'                  # options: 'none', 'golden_angle', 'sibling_cfl', 'ismrmrd'
 #   datasets:
 #     - split: 'train'                           # options: 'train', 'val', 'both'
+#       path: null
 #   input_contrast:
 #     normalization: 'percentile'                # options: 'percentile', 'zscore', 'minmax', 'none'
 #   ismrmrd:
+#     trajectory_scale: 6.283185307179586      # options: 'reconspace'
+#     im_size: null                            # options: null, 'reconspace'
 #     density_compensation: 'iterative'          # options: 'none', 'iterative', 'radial'
 #   modes:
 #     eval:
+#       input_sampling: null                   # options: null, 'retrospective', 'acquired'
 #       output:
 #         multi_channel:
 #           channels:
@@ -467,6 +500,7 @@ data:
 #         type: 'uniform'                        # options: 'uniform', 'full', 'grid', 'label', 'weighted', 'temporal_uniform', 'temporal_grid'
 #       role: null                               # options: null, 'clean_reference', 'metric_ref', 'uncertainty', 'manifest'
 #     infer:
+#       input_sampling: null                   # options: null, 'retrospective', 'acquired'
 #       output:
 #         multi_channel:
 #           channels:
@@ -479,6 +513,7 @@ data:
 #         type: 'uniform'                        # options: 'uniform', 'full', 'grid', 'label', 'weighted', 'temporal_uniform', 'temporal_grid'
 #       role: null                               # options: null, 'clean_reference', 'metric_ref', 'uncertainty', 'manifest'
 #     train:
+#       input_sampling: null                   # options: null, 'retrospective', 'acquired'
 #       output:
 #         multi_channel:
 #           channels:
@@ -491,6 +526,7 @@ data:
 #         type: 'uniform'                        # options: 'uniform', 'full', 'grid', 'label', 'weighted', 'temporal_uniform', 'temporal_grid'
 #       role: null                               # options: null, 'clean_reference', 'metric_ref', 'uncertainty', 'manifest'
 #     val:
+#       input_sampling: null                   # options: null, 'retrospective', 'acquired'
 #       output:
 #         multi_channel:
 #           channels:
@@ -505,6 +541,10 @@ data:
 #   mrixfields:
 #     pairing_policy: 'all_pairs'                # options: 'fixed_target', 'all_pairs', 'ulf_source', 'multi_source', 'multi_contrast', 'multi_field', 'prior'
 #     slice_mode: 'all_slices'                   # options: 'central', 'all_slices', 'volume'
+#     max_resident_volumes: 6               # decoded volumes a worker holds under slice_mode 'all_slices' (~226 MB each); floor is the widest container
+#     output_contrast: null                 # multi_contrast policy: which contrast is the target (null = first source contrast, T1w)
+#     rescale_per_image: false              # per-image [0,1] min-max of every served image; erases the global scale field translation needs
+#     target_field: null                    # target field (Tesla) for fixed_target / multi_source / multi_contrast
 #   multi_contrast:
 #     acquisition_params:
 #       - contrast_type: 'spin_echo'             # options: 'spin_echo', 'inversion_recovery', 'gradient_echo', 'diffusion_weighted', 'ssfp', 'mprage'
@@ -520,7 +560,14 @@ data:
 #     signal_model: 'mrs_lorentzian'             # options: 'mrs_lorentzian'
 #   target_contrast:
 #     normalization: 'percentile'                # options: 'percentile', 'zscore', 'minmax', 'none'
-#   target_mode: 'complex_mean'                  # options: 'complex_mean', 'phase_aligned_mean', 'rep_pair', 'r2r', 'nullspace_r2r'
+#   target_mode: 'complex_mean'                  # options: 'complex_mean', 'phase_aligned_mean', 'rep_pair', 'r2r', 'nullspace_r2r', 'same_repetition'
+#   flow_synthetic:
+#     sampling_pattern: 'kt_vd_gaussian'       # options: 'kt_vd_gaussian'
+#   staging:
+#     when_full_after_evict: 'read_in_place'   # options: 'raise', 'read_in_place'
+#     when_full: 'evict'                       # options: 'evict', 'raise', 'read_in_place'
+#     mode: 'off'                              # options: 'off', 'node_local'
+#   nufft_backend: 'native'                    # options: 'native', 'cuda'
 
 # ============================================================================
 # MODEL CONFIGURATION  (ModelConfigSchema)
@@ -528,7 +575,7 @@ data:
 model:
   # options: see MODEL_REGISTRY (>500 entries) — populated via
   # spectramr.models.init_registry.populate_model_registry().
-  # Common: 'unet', 'standard_unet', 'enhanced_unet', 'attention_unet',
+  # Common: 'unet', 'standard_unet', 'enhanced_unet',
   # 'mamba_unet', 'vit', 'swin', 'fno', 'score_based', 'mamba_reconstruction',
   # 'unet_3d', 'vnet', 'unetr', etc.
   model_type: 'standard_unet'
@@ -543,16 +590,10 @@ model:
   model_kwargs: {}
 
   # Latent / generative scalars.
-  z_dim: 256
+  latent_dim: null
   kan_type: 'BSpline'              # options: 'BSpline', 'RBF', 'Wavelet' (see KANType)
   wavelet_type: null
   wav_version: null
-
-  # Weight init.
-  weight_init_type: 'he_normal'    # options: 'he_normal', 'xavier_uniform', 'orthogonal', ...
-  weight_init_gain: 1.0
-  weight_init_activation: 'relu'   # options: 'relu', 'leaky_relu', 'gelu', 'silu', 'tanh', 'sigmoid'
-  apply_weight_init: true
 
   # Conditioning chain (FiLM / concat / sum into encoder).
   conditioning:
@@ -562,6 +603,17 @@ model:
     fusion: 'concat'               # options: 'concat', 'sum'
     injection: 'film'              # options: 'film'
     encoder_kwargs: {}
+
+  # Weight initialisation applied after construction, before any checkpoint load.
+  # 'default' leaves every module's own initialisation untouched.
+  initialization:
+    scheme: 'default'              # options: see INIT_SCHEME_REGISTRY
+    # nonlinearity: null           # options: null, 'linear', 'relu', 'leaky_relu', 'tanh', 'sigmoid', 'selu'
+    # negative_slope: 0.0
+    # mode: 'fan_in'               # options: 'fan_in', 'fan_out'
+    # std: 0.02
+    # bias: 'zeros'                # options: 'zeros', 'keep'
+    # targets: ['conv', 'linear']
 
 # ============================================================================
 # TRAINING CONFIGURATION  (TrainingStrategyConfigSchema)
@@ -573,7 +625,7 @@ training:
   # full dotted path. Short names include 'gan', 'diffusion', 'vae',
   # 'reconstruction', 'ssl', 'mae', 'pinn', 'physics_driven',
   # 'domain_adaptation', 'cycle_bloch', 'virtual_fiducial',
-  # 'flow_matching', 'rectified_flow', 'tto', 'multi', 'x_diffusion',
+  # 'flow_matching', 'rectified_flow', 'test_time_optimization', 'multi', 'x_diffusion',
   # 'sle_compressed_sensing', and many more (>100 entries in v6.1).
   strategy_class: 'spectramr.infrastructure.training.strategies.diffusion.DiffusionTrainingStrategy'
 
@@ -598,8 +650,7 @@ training:
     cond_drop_prob: 0.1
     guidance_scale: 7.5
     prediction_type: 'epsilon'     # options: 'epsilon', 'sample', 'v_prediction'
-    enable_diffusion_amp: false
-    enforce_output_range: true
+    enforce_output_range: false
     lambda_mse: 1.0
 
 # --- remaining fields of this block that have a constrained value set. -----
@@ -617,22 +668,19 @@ training:
 #     signal_model: 'spgr'                       # options: 'spgr'
 #   certified_robustness:
 #     attack_norm: 'linf'                        # options: 'linf', 'l2'
-#   cs_mno:
-#     architecture:
-#       activation: 'gelu'                       # options: 'gelu', 'relu', 'silu'
-#     scan:
-#       mode: 'hilbert_2d'                       # options: 'hilbert_2d', 'hilbert_3d', 'morton_2d', 'morton_3d', 'snake_2d', 'zigzag_2d', 'raster_2d', 'raster_3d'
+#     num_smooth_samples: 32             # Monte-Carlo draws per input for certified_radius
 #   cycle_bloch:
 #     b1_plus: 'off'                             # options: 'off', 'estimated'
 #     backward_model: 'bloch_fixed'              # options: 'bloch_fixed', 'ulf_forward', 'epg_tse'
-#     cycle_criterion: 'l1'                      # options: 'l1', 'mse'
+#     cycle_criterion: 'l1'                      # options: 'l1', 'l2'
 #     segmenter_backend: 'none'                  # options: 'none', 'label_dice'
 #   diffusion:
-#     # Which generative paradigm trains this arm. `null` is the transitional
-#     # "unspecified" tag -- equivalent to omitting the key, and it is what the
-#     # 75 arms predating the paradigm union resolve to. Prefer a real tag.
+#     cross_modal:
+#       condition_encoder: 'conv'              # options: 'conv'
 #     type: 'cold'                               # options: null, 'cold', 'ddpm', 'ddim', 'score_based', 'rectified_flow', 'latent_diffusion', 'chi_square'
+#     degradation: null                  # str; GraphColdDiffusionStrategy accepts 'kspace_mask' (null) and 'rician'
 #   equivariance_conformal:
+#     exchangeability_split: 'within_sample'   # options: 'within_sample', 'held_out'
 #     exchangeability_test: 'ks_test'            # options: 'ks_test', 'none'
 #     group: 'SO2'                               # options: 'SO2', 'SE2'
 #   phys_residual_conformal:
@@ -647,10 +695,8 @@ training:
 #     measurement_target: 'measured'             # options: 'measured', 'alternate_repetition'
 #   federated_config:
 #     aggregation_strategy: 'fed_avg'             # options: 'fed_avg', 'fed_bn'
-#   flow:
-#     sampling_method: 'euler'                    # options: 'euler', 'midpoint', 'rk45', 'heun'
 #   motion:
-#     motion_type: 'smooth'                       # options: 'smooth', 'abrupt', 'respiratory', 'cardiac', 'rigid', 'elastic'
+#     motion_type: 'smooth'                       # options: 'smooth', 'sudden'
 #   field_bridge:
 #     velocity_norm: 'l2'                        # options: 'l1', 'l2'
 #   field_cocycle:
@@ -668,8 +714,6 @@ training:
 #     potential_arch: 'siren'                    # options: 'mlp', 'siren', 'fourier_features_mlp'
 #   ib_active_acquisition:
 #     mode: 'linear_gaussian'                    # options: 'linear_gaussian', 'nonlinear'
-#   ib_vf:
-#     navigator_source: 'dc_kspace'              # options: 'dc_kspace', 'central_line'
 #   mae:
 #     mask_domain: 'image'                       # options: 'image', 'kspace'
 #   mrs_quantification:
@@ -681,11 +725,29 @@ training:
 #       - action: 'call'                         # options: 'call', 'loop', 'assign', 'detach'
 #     stages:
 #       - stage_config:
+#           loss:
+#             reconstruction:
+#               pre_dc_l1_form: 'componentwise'  # options: 'componentwise', 'modulus'
+#             latent_losses:
+#               - role: 'target'               # options: 'target', 'source'
+#             kspace_losses:
+#               - role: 'target'               # options: 'target', 'source'
+#             image_losses:
+#               - role: 'target'               # options: 'target', 'source'
+#             composed:
+#               components:
+#                 - role: 'target'             # options: 'target', 'source'
+#             complex_losses:
+#               - role: 'target'               # options: 'target', 'source'
 #           early_stopping:
 #             mode: 'min'                        # options: 'min', 'max'
 #           metrics:
 #             best_metric_mode: 'min'            # options: 'min', 'max'
 #           optimization:
+#             trainable:
+#               mode: 'all'                    # options: 'all', 'select'
+#             precision:
+#               float32_matmul_precision: 'highest'  # options: 'highest', 'high', 'medium'
 #             gradient:
 #               activation_offload: 'none'     # options: 'none', 'cpu'
 #             compile:
@@ -698,16 +760,18 @@ training:
 #       pairing: 'unpaired'                      # options: 'paired', 'unpaired'
 #       source: 'cohort'                         # options: 'cohort', 'literal'
 #     method: 'differential_evolution'           # options: 'differential_evolution', 'nelder_mead'
+#     enable_acquisition_prior: null     # derive the noise axis warm start from ISMRMRD acquisition parameters; needs target.source 'cohort'
 #   recoverability_vib:
 #     rate_reduction: 'sum'                      # options: 'sum', 'mean_per_dim'
 #   se3_equivariant_navigator:
 #     group: 'SE3'                               # options: 'SO3', 'SE3'
 #   ssdu:
+#     split_density: 'uniform'                 # options: 'uniform', 'gaussian'
 #     noise_model: 'gaussian_kspace'             # options: 'gaussian_kspace', 'ncchi_magnitude'
 #     noise_std_source: 'declared'               # options: 'declared', 'self_calibrated'
 #     noise_covariance: 'white'                  # options: 'white', 'committed_m4raw'
 #   trajectory_recon:
-#     trajectory_units: 'cycles_per_fov'         # options: 'cycles_per_fov', 'rad_per_pixel'
+#     trajectory_units: 'cycles_per_fov'         # options: 'cycles_per_fov'
 #   twin_dps:
 #     phase_stego_basis: 'fourier'               # options: 'fourier', 'wavelet'
 #   ulf_dps:
@@ -738,7 +802,15 @@ training:
   #   spectral_norm_iters: 1
   #   denoiser_lipschitz_constant: 1.0
   #
+  # meta_learning:                    # inner-loop knobs of the meta-learning strategy
+  #   inner_lr: 0.01
+  #   num_inner_steps: 1
+  #   first_order: false
+  #
   # multi:                              # Pipeline / multi-stage curriculum
+  #   evaluation:
+  #     sliding_window:
+  #       mode: 'gaussian'                   # options: 'gaussian', 'constant'
   #   stages: []
   #   routines: {}
   #   flow: []
@@ -757,6 +829,106 @@ training:
   #   besov_s: 1.0                    # Besov exponent; 2^(j*s) up-weights finer scales
   #   scatter_weight: 1.0             # internal weight of the scattering (modulus) component
   #   besov_weight: 1.0               # internal weight of the Besov (regularity) component
+#   disentangled_vae:
+#     inference_family: null                   # options: null, 'vae', 'disentangled'
+#     physics_source: 'fixed_t1w_64mt_3t'      # options: 'fixed_t1w_64mt_3t', 'paired_field_stamps', 'single_field'
+#   distillation:
+#     validation_input: 'digital_twin'         # options: 'digital_twin', 'loaded'
+#   field_cold_diffusion:
+#     degradation: 'field_lowpass'             # options: 'field_lowpass', 'gaussian'
+#   geomamba_ulf:
+#     unwarp:
+#       shift_mode: 'epi'                      # options: 'epi', 'readout'
+#   levy_denoising:
+#     sampler: 'dlim'                          # options: 'dlim', 'resetting_sde'
+#   privileged:
+#     stage: 'student'                         # options: 'teacher', 'student'
+#     initial_keep_fraction: 1.0           # marker keep-fraction at epoch 0, decayed by exp(-epoch / curriculum_tau0)
+#     min_keep_fraction: 0.0               # floor the curriculum decays towards
+#   sparse_frame:
+#     coherence_penalty: 'smooth_max'          # options: 'smooth_max', 'frobenius'
+#   ulf_lowpass:
+#     cutoff_mode: 'constant'                  # options: 'constant', 'voxel_ratio'
+#   ulf_map:
+#     solve_mode: 'map'                        # options: 'map', 'prior_only'
+#     data_weight_mode: 'hoult'                # options: 'hoult', 'normalised'
+#     relative_data_weight: null          # normalised mode only: w / rho at the calibration field
+#   calibrated_qmap:
+#     gain_mode: 'calibrated'                  # options: 'calibrated', 'projected'
+#   corruption_calibration:
+#     ulf_corruption:
+#       snr_scaling_law: 'hoult'               # options: 'hoult', 'learned'
+#       coil_geometry: 'hyperfine_swoop'       # options: 'hyperfine_swoop', 'siemens_head_8ch', 'generic_birdcage'
+#     hf_corruption:
+#       rician_noise_sigma: 0.02
+#       bias_field_severity: 0.05
+#       motion_severity: 0.01
+#     mmd:
+#       feature_extractor: 'pixel'             # options: 'pixel', 'vgg16_imagenet', 'vgg16_medical', 'dino'
+#     calibration_iters: 5000
+#   data_efficiency_harness:
+#     primary_metric: 'lpips'                  # options: 'lpips', 'ssim', 'psnr'
+#     multiple_comparison_correction: 'holm_sidak'  # options: 'holm_sidak', 'bonferroni', 'fdr_bh'
+#     bootstrap_n_resamples: 1000
+#     downstream_translator_kwargs: {}
+#     downstream_translator_model: 'enhanced_unet'   # registry name of the translator trained per cell
+#     loso_n_folds: 10
+#     n_seeds_per_setting: 5
+#     real_paired_manifest: 'paired.json'    # required
+#     secondary_metrics: ['ssim', 'psnr', 'haarpsi']
+#     settings: []                         # entries: {name (required), n_real: 10, n_synthetic: 0, max_iterations: 100}
+#     synthetic_paired_manifest: null        # required only when a cell has n_synthetic > 0
+#   guided_sr:
+#     reference_mode: 'random_slice'           # options: 'random_slice', 'random_slab', 'center_slice', 'center_slab'
+#   hardware_warp_calibration:
+#     readout_term: 'off'                      # options: 'off'
+#     artifact_path: 'warp.pt'              # required: where {coeffs, covariance, ...} is written
+#     ball_radius_mm: 100.0                 # radius of the orthonormalization ball
+#     basis_points_per_axis: 9              # cubic-grid resolution per axis of the ball point cloud
+#     identifiability_floor: 0.0001         # smallest per-degree identifiability constant the pose set must reach
+#     max_degree: 4                         # highest solid-harmonic degree
+#     min_degree: 2                         # lowest degree; 1 is the constant-field gauge of the scanner frame
+#     pose_set_path: 'poses.json'           # required: JSON pose set of the repeat-session pairs
+#     software_version: '<vendor version>'  # required
+#     unit_id: '<scanner unit>'             # required: unit the artifact is labelled with
+#   operator_id:
+#     operator_posterior: 'none'               # options: 'none', 'laplace'
+#   paired_synthesis:
+#     defensibility_threshold: 1.5
+#     n_synthetic_pairs: 10000
+#     output_root: 'synthetic_pairs'        # required
+#     parallel_shards: 8
+#     write_rejected: true
+#     tissue_prior:
+#       prediction_type: 'sample'              # options: 'sample', 'epsilon'
+#       part: 'generator'                      # options: 'generator', 'ema'
+#       noise_schedule: 'linear'               # options: 'linear', 'cosine'
+#     protocol_sampling:
+#       mode: 'site_balanced'                  # options: 'fixed', 'uniform_over_corpus', 'site_balanced'
+#       fixed_protocols:
+#         - contrast_type: 'spin_echo'         # options: 'spin_echo', 'inversion_recovery', 'gradient_echo', 'diffusion_weighted', 'ssfp', 'mprage'
+#     output_format: 'nifti'                   # options: 'nifti', 'h5', 'npz'
+#     corruption:
+#       part: 'generator'                      # options: 'generator', 'ema'
+#   scoring_ladder:
+#     undersampling:
+#       schedule_type: null                    # options: null, 'linear', 'polynomial', 'exponential', 'step', 'power_law', 'log'
+#       adaptive:
+#         budget: 'soft'                       # options: 'soft', 'hard_topk'
+#     support: 'band'                          # options: 'band', 'full'
+#   timestep_sampling_strategy: null           # options: null, 'uniform', 'importance', 'balanced_high_t'
+#   deterministic: 'warn'                      # options: 'off', 'warn', 'strict'
+#   fine_tune:
+#     anchor:
+#       importance: 'fisher'                   # options: 'fisher', 'uniform'
+#   spectra_tta:
+#     objective: 'kspace_consistency'          # options: 'kspace_consistency', 'ssdu_holdout', 'norm_stats_adapt'
+#   bloch_equivariant_translation:
+#     enable_bloch_checkpoint: false        # gradient-checkpoint the Bloch simulation
+#   disentangled:
+#     enable_fno_epg: false                 # render echo-train contrasts through the FNO-EPG surrogate
+#   riemannian_bloch_diffusion:
+#     enable_bloch_checkpoint: false        # gradient-checkpoint the Bloch manifold ops
 
 # ============================================================================
 # OPTIMIZATION CONFIGURATION  (OptimizationConfigSchema)
@@ -788,6 +960,8 @@ optimization:
     # betas: [0.9, 0.999]          # takes precedence over beta1/beta2
     nesterov: null                 # SGD / LARS
     amsgrad: null                  # Adam / AdamW
+    # eps: 1.0e-8                  # numerical-stability epsilon, forwarded to optimizers that accept `eps`
+    # momentum: 0.9                # forwarded to optimizers that accept `momentum` (sgd, rmsprop, lars)
     kwargs: {}                     # validated against the optimizer's signature
 
     # Per-parameter-group overrides, keyed by a named_parameters() prefix. A key
@@ -828,6 +1002,7 @@ optimization:
   precision:
     enabled: true
     dtype: null                    # null/'float16' → fp16, 'bfloat16', 'float32'
+#     float32_matmul_precision: 'highest'      # options: 'highest', 'high', 'medium'
 
   # torch.compile. Compilation failure RAISES — asking for a compiled model and
   # silently training an eager one is a lie about what ran. enabled: false is
@@ -843,10 +1018,6 @@ optimization:
   # Diagnostics only — none of these change what the run computes.
   memory:
     enable_monitoring: false
-    monitoring_interval: 50
-    enable_fragmentation_mitigation: false
-    cleanup_interval: 100
-    enable_batch_size_optimization: false
     safety_margin: 0.8
 
   # LR scheduling — still FLAT, but #662 is FIXED (2026-08-08). The strategy
@@ -870,6 +1041,8 @@ optimization:
   #   T_max: 50000
   #   eta_min: 1.0e-6
   #   warmup_steps: 500
+#   trainable:
+#     mode: 'all'                              # options: 'all', 'select'
 
 # ============================================================================
 # LOSSES CONFIGURATION  (LossConfigSchema — Single Source of Truth)
@@ -895,26 +1068,36 @@ losses:
       weight: 0.1
       enabled: true
       kwargs: {}
+#     - role: 'target'                         # options: 'target', 'source'
 
   kspace_losses: []
+#     - role: 'target'                         # options: 'target', 'source'
   complex_losses: []
+#     - role: 'target'                         # options: 'target', 'source'
 
   # INERT: zero readers and zero corpus declarations (issue #676). Left flat --
   # a tidy home would imply they work.
 
-  # Per-paradigm legacy weights (ReconstructionLossesConfig).
+  # Per-paradigm legacy weights (ReconstructionLossesConfig). l1 and ssim are
+  # weighted once, on image_losses above; a second weight here is refused.
   reconstruction:
-    enable_l1: true
-    lambda_l1: 10.0
+#     enable_l1: true
+#     lambda_l1: 10.0
     enable_perceptual: false
     lambda_perceptual: 10.0
-    enable_ssim: false
-    lambda_ssim: 0.0
+#     enable_ssim: false
+#     lambda_ssim: 0.0
     enable_lpips: false
     lambda_lpips: 0.0
     enable_hfen: false
     lambda_hfen: 0.0
     loss_type: 'l1'                # options: 'l1', 'l2', 'huber', 'mse'
+#     pre_dc_l1_form: 'componentwise'          # options: 'componentwise', 'modulus'
+#     enable_spectral_kspace: false
+#     lambda_spectral_kspace: 0.0
+#     enable_frequency_domain_consistency: false
+#     lambda_frequency_domain_consistency: 0.0
+#     enable_content_consistency: false
 
   # GAN losses.
   gan:
@@ -967,6 +1150,11 @@ losses:
 # METRICS CONFIGURATION  (MetricsConfigSchema)
 # ============================================================================
   lambda_deep_supervision: 0.0
+#   composed:
+#     components:
+#       - role: 'target'                       # options: 'target', 'source'
+#   latent_losses:
+#     - role: 'target'                         # options: 'target', 'source'
 metrics:
   enable_tracking: true
   compute_psnr: true
@@ -981,6 +1169,9 @@ metrics:
   compute_snr: false
   compute_hfen: false
   compute_ms_ssim: false
+#   compute_ndc_diffusion: false          # NDC for diffusion MRI
+#   compute_spectral_linewidth: false     # spectral linewidth (MRS)
+#   compute_volume_consistency: false     # volume similarity
   compute_advanced_metrics: true
   metric_interval: 1000
   eval_on_epoch: true
@@ -1005,6 +1196,7 @@ validation:
     num_batches: null
     num_samples: null
     shuffle: false
+    shard_across_ranks: true  # false: every data-parallel rank validates the full set
 
   # Named `scoring`, not `metrics`: `validation.metrics` is itself a retired key,
   # and the fold matches on the key name alone -- a block called `metrics` would
@@ -1019,6 +1211,8 @@ validation:
     output_transform: null
     enable_image_metrics: true
     measurement_maps: 'off'   # options: 'off', 'metrics'
+#     test_time_optimization:
+#       objective: 'bloch_signal'              # options: 'bloch_signal'
 
   visualization:
     enabled: false
@@ -1027,25 +1221,60 @@ validation:
   sampling:                   # diffusion paradigms only
     steps: null               # null falls back to training.diffusion.sampling_steps
     enable_multistep_cold: false
+    residual:                 # Stage A null-space residual (validation only; refused at predict)
+      mode: 'none'            # options: 'calibrated_gaussian', 'none'
+    # One extra held-out test pass per grid value, same weights; feeds psnr_vs_nfe /
+    # psnr_vs_cfg. Values >= 1, strictly increasing; cfg only for field_guided_diffusion.
+    # sweep:
+    #   axis: 'nfe'           # options: 'nfe', 'cfg'
+    #   values: [4, 8, 16, 32]
 
   # Gates that can FAIL a run rather than merely measure it.
   gates:
     input_dependence_tol: null    # L4 measurement-independence (DC-blob) gate
+    # options: 'enforce', 'record'
+    input_fingerprint: enforce    # 'record': log a changed validation input instead of raising
     held_out_severity_eval: false # digital-twin / robustness studies
     hallucination_test:
       enabled: false
       # options: 'feature_insertion', 'lesion_swap', 'edge_jitter'
       method: 'feature_insertion'
+    # Digital-twin gate: re-scores the loaded validation input at each severity level
+    # (reported as val_<m>_valtwin_x<s>). Absent = no gate. `levels` is strictly increasing
+    # and contains 1.0; the twin is degradation-only (enabled, marker_type 'none', no
+    # undersampling, no degradation ranges, schedules or severity axes). It takes the
+    # training.digital_twin keys; only the closed vocabularies are repeated here.
+    # held_out_twin:
+    #   levels: [1.0, 2.0, 4.0]
+    #   twin:
+#         theta_prior:
+#           axes:
+#             family: 'uniform'                # options: 'uniform', 'log_uniform', 'choice', 'fixed'
+#         noise_covariance: 'white'            # options: 'white', 'committed_m4raw'
+    #     enabled: true
+    #     marker_type: 'none'                      # options: 'gaussian', 'cross', 'none'
+    #     motion_type: 'rigid'                     # options: 'rigid', 'periodic', 'random_shot', 'elastic'
+    #     mask_axis: null                          # options: null, 'phase', 'readout'
+    #     voxel_spacing_source: 'header'           # options: 'header', 'declared'
+    #     degradation_schedule: 'linear'           # options: 'linear', 'polynomial', 'exponential', 'step', 'power_law', 'log'
+    #     severity_axes: {}
+    #       schedule: 'linear'                     # options: 'linear', 'polynomial', 'exponential', 'step', 'power_law', 'log'
+    #     acquisition:
+    #       mode: null                             # options: null, 'slice_2d', 'multislice_2d', 'volume_3d'
+    #       slice_order: null                      # options: null, 'sequential', 'interleaved'
+    #       line_order: null                       # options: null, 'linear', 'centric', 'kz_inner', 'ky_inner'
+    #       sequence: null                         # options: null, 'spin_echo', 'tse', 'gre', 'spoiled_gre', 'ir_tse', 'mprage', 'bssfp', 'epi', 'radial', 'spiral'
 
   # --- ungrouped on purpose: nothing reads these, and a tidy home would imply
   # they work. `enabled` and `split` are issue #673; the rest are carried by
   # KNOWN_UNCONSUMED in tests/unit/config/test_schema_key_consumption.py.
   enabled: true               # INERT: validation runs regardless
   split: 0.2                  # INERT: data.split.validation_fraction is the live one
-  validation_metric: 'loss'   # INERT: near-duplicate of scoring.primary, different default
 
   # The one LIVE ungrouped scalar: a memory-policy knob belonging to no group.
   empty_cache_before_validation: true
+#   selection:
+#     rule: 'none'                             # options: 'none', 'guarded_ring_fidelity', 'guarded_hfen_vs_zf'
 
 # ============================================================================
 # CHECKPOINT CONFIGURATION  (CheckpointConfigSchema)
@@ -1099,6 +1328,24 @@ logging:
     # Deliberately far coarser than `log`: add_histogram copies EVERY parameter
     # to host memory, which is a GPU sync per tensor (non-negotiable #9).
 
+  diagnostics:                       # opt-in; each costs extra work on the histogram cadence
+    gradient_conflict:               # cosine / norm ratio between loss-term gradients
+      enabled: false                 # single-process, ddp, or fsdp full/grad-op/no shard (rank-local, rank 0 writes); refused under deepspeed; see gradient_conflict_admissibility
+      scope: 'all'                   # options: 'all', 'module'
+      module: null                   # dotted submodule; required iff scope is 'module'
+      max_terms: 8                   # 2..16
+    embeddings:                      # pooled bottleneck features per validated sample
+      enabled: false                 # main rank; the model must declare ExposesBottleneck
+      every_n_passes: 1              # >= 1; the test pass is always captured
+      max_samples: 2048              # >= 1 rows per pass, loader order
+      cascade_rung: null             # cascade level giving the row; null: nearest base_acceleration
+    kspace_line_saliency:            # drop-one / add-one nrmse change per phase-encode line, test pass
+      enabled: false                 # single-forward strategy or cold k-space sampler, PE line mask; see kspace_line_saliency_admission
+      max_slices: null               # >= 1 test slices, loader order; null: 4 single forward, 2 sampler
+      line_stride: null              # >= 1; probe every s-th phase-encode line; null: 1 single forward, 4 sampler
+      chunk: 16                      # >= 1 perturbed copies per reconstruction call
+      cascade_rung: null             # sampler: cascade level perturbed; null: nearest base_acceleration
+
   images:
     log_input: false
     log_validation: true
@@ -1134,14 +1381,9 @@ logging:
   # they work. All seven below are carried by KNOWN_UNCONSUMED in
   # tests/unit/config/test_schema_key_consumption.py.
   #
-  # `wandb_project` / `wandb_entity` are NOT here: declaring either now RAISES
-  # (#675, 2026-08-12) rather than being accepted-and-ignored, so this
-  # template -- what new arms copy from -- must not write them. See
-  # logging.py's `_refuse_deferred_wandb` validator.
-  log_weights: false                 # INERT
-  log_activations: false             # INERT
+  # `wandb_project` / `wandb_entity` are NOT here: they are REMOVALS records
+  # (#675, 2026-08-12) and declaring either raises.
   log_validation_graphs: true        # INERT
-  save_images_per_epoch: 4           # INERT
   progress_bar_enabled: true         # read by infrastructure/logging/progress.py
   progress_bar_on_warning: true      # read by infrastructure/logging/progress.py
   progress_bar_no_progress: false    # read by infrastructure/logging/progress.py
@@ -1193,12 +1435,9 @@ loss_logging:
 undersampling:
   base_acceleration: 4.0
   max_acceleration: 8.0
-  # options: 'linear', 'polynomial', 'exponential', 'step', 'power_law', 'log'
-  # ('log' is accepted by the enum but refused here: only severity_axes.<name>.schedule takes it.)
-  acceleration_schedule: 'linear'
   schedule_steps: 10000
   schedule_power: 2.0
-  # options: the keys of infrastructure/physics/sampling._ACCELERATOR_REGISTRY --
+  # options: the keys of infrastructure/physics/sampling/registry._ACCELERATOR_REGISTRY --
   #   'equispaced', 'uniform_cartesian', 'variable_density', 'variable_density_1d',
   #   'variable_density_2d_gaussian', 'variable_density_cava',
   #   'fractional_variable_density', 'random_cartesian', 'poisson_disk', 'radial',
@@ -1232,6 +1471,7 @@ undersampling:
   # Adaptive (post-hoc PILOT-style adaptive acquisition).
   adaptive:
     enabled: false
+#     budget: 'soft'                           # options: 'soft', 'hard_topk'
 
 # --- remaining fields of this block that have a constrained value set. -----
 # Commented because each would otherwise change what the template resolves
@@ -1247,18 +1487,18 @@ physics:
   # Forward model — DC projection / soft DC weighted insertion.
   data_consistency:
     enabled: true
-    method: 'projection_2d_consistency'
+    method: 'hard'
     weight: 1.0
     noise_type: 'gaussian'
     train_noise_level: 0.01
     eval_noise_level: 0.005
     enable_acs_decoupling: false
+#     noise_sigma_source: 'estimate'           # options: 'estimate', 'committed', 'whitened'
 
   # ESPIRiT / PINN coil sensitivity estimation.
   coil_sensitivity:
     enable_estimation: false
     estimation_type: 'dynamic'     # options: 'dynamic', 'static'
-    calibration_region_size: 24
     num_threads: 4
     precomputed_path: null
     precomputed_type: 'pt'
@@ -1280,27 +1520,11 @@ physics:
     wavelet_weight: 0.01
     wavelet_family: 'db4'          # options: pywt families ('db1'..'db20', 'sym2'..., 'coif1'...)
     wavelet_levels: 3
-    enable_sparsity: false
-    sparsity_weight: 0.001
-    sparsity_type: 'l1'            # options: 'l1', 'l2', 'log'
     physics_penalty_weight: 0.0
     l2_penalty: 0.0
 
-  iterative_refinement:
-    enabled: false
-    num_steps: 1
-    dc_weight: 1.0
-    residual_learning: false
 
-  phase_correction:
-    enable_phase_estimation: false
-    estimation_method: 'voxel_wise'  # options: 'voxel_wise', 'patch', 'mrf_dictionary'
-    phase_smoothing: true
 
-  b0_correction:
-    enable_b0_correction: false
-    num_shim_orders: 2
-    estimate_from_data: true
 
   b0_simulation:
     enabled: false
@@ -1322,7 +1546,6 @@ physics:
     sampling_pattern: 'cartesian'    # options: 'cartesian', 'radial', 'spiral', 'poisson_disc'
     acceleration_factor: 4.0
     sparsity_transform: 'wavelet'    # options: 'wavelet', 'tv', 'identity'
-    reconstruction_algorithm: 'iterative_soft_thresh'  # options: 'iterative_soft_thresh', 'admm', 'pgd'
     num_iterations: 10
     threshold_scaling: 1.0
     convergence_tolerance: 1.0e-5
@@ -1332,7 +1555,7 @@ physics:
 
   pinn:
     enabled: false
-    pde_type: 'wave_equation'        # options: 'wave_equation', 'heat_equation', 'maxwell'
+    pde_type: 'wave_equation'        # options: 'laplace', 'helmholtz', 'wave_equation', 'bloch_equation', 'maxwell_regularizer'
     boundary_condition: 'dirichlet'  # options: 'dirichlet', 'neumann', 'periodic'
     collocation_points: 2048
     lambda_pde: 0.1
@@ -1342,12 +1565,10 @@ physics:
 
   bloch_simulation:
     enabled: false
-    target_tr: 3000.0
-    target_te: 100.0
 
   digital_twin:
     enabled: false
-    marker_type: 'gaussian'          # options: 'gaussian', 'cross'
+    marker_type: 'gaussian'          # options: 'gaussian', 'cross', 'none'
     corner_offset: 0.8
     marker_sigma: 0.03
     learnable_markers: false
@@ -1362,8 +1583,9 @@ physics:
     enable_b0: false
     enable_b1: false
     enable_undersampling: false
-    # Lines the undersampling mask drops; needs data.acquisition.phase_encode_axis. Unset keeps the rows mask.
+    # Lines the undersampling mask drops; needs data.acquisition.phase_encode_axis. Required when the twin undersamples.
     mask_axis: null                              # options: null, 'phase', 'readout'
+    voxel_spacing_source: 'header'               # options: 'header', 'declared'
     ood_acceleration_range: null     # or ascending rates above 1.0, e.g. [16.0, 32.0]: the VF-family validation re-scores each as val_ood_{R}x_<metric> (needs enable_undersampling)
     enable_gibbs: false
     enable_chemical_shift: false
@@ -1378,8 +1600,9 @@ physics:
     # The complex-AWGN stage has NO enable flag — it always runs. Its severity is
     # degradation_ranges['noise'] (see below), so pinning that to [0.0, 0.0] is the
     # only way to silence it.
-    snr_min: 10.0                    # amplitude SNR in dB; each forward pass draws
-    snr_max: 25.0                    # a target uniformly from [snr_min, snr_max]
+    snr_min: 6.9897                  # power SNR in dB (signal power over total complex noise power); each forward pass draws
+    snr_max: 21.9897                 # a target uniformly from [snr_min, snr_max]; these are the schema defaults
+    noise_covariance: white          # options: 'white', 'committed_m4raw' (4-coil M4Raw coupling, same mean per-coil power)
 
     # Which degradations couple to the diffusion corruption factor, and the
     # [vmin, vmax] window each severity is remapped onto. Two banks are accepted:
@@ -1393,7 +1616,7 @@ physics:
     #     at effective cf 1.0, i.e. full strength, not skipped;
     #   * a DEGENERATE range [t, t] pins that axis at t regardless of the corruption
     #     factor. That is how a fitted DegradationChain replays as ordinary config
-    #     (see infrastructure/physics/degradation_chain.py).
+    #     (see spectramr_io.degradation_chain).
     progressive_degradations: ['motion', 'noise', 'b0', 'b1']
     degradation_ranges:
       motion: [0.0, 1.0]
@@ -1404,7 +1627,7 @@ physics:
       gradient_nonlinearity: [0.0, 1.0]
 
     # SHAPE of the severity ramp over diffusion timesteps — the same vocabulary as
-    # undersampling.acceleration_schedule above, because it is the same ramp applied
+    # undersampling.schedule_type, because it is the same ramp applied
     # to severity instead of acceleration. Until these existed the remap from the
     # corruption factor onto (vmin, vmax) was linear and there was no way to say
     # otherwise. 'linear' is the identity and reproduces every config written
@@ -1441,6 +1664,15 @@ physics:
     # internally; both routes at once double-corrupts.
     apply_as_transform: false
     transform_degradation_only: true  # skip VF marker embedding on the transform route
+    # Randomisation prior over the twin's severity axes, drawn once per training step by a
+    # strategy-held twin; null draws nothing. Its hash is stamped into every checkpoint.
+    theta_prior: null
+    #   min_regime_mass: 0.05              # floor on each declared regime's mass, per epoch
+    #   axes:                               # a TwinSeverityAxis name, or 'acceleration'
+#         family: 'uniform'                    # options: 'uniform', 'log_uniform', 'choice', 'fixed'
+    #     noise: {family: uniform, low: 1.0, high: 1.5, regimes: {mild: [1.0, 1.25], strong: [1.25, 1.5]}}
+    #     b0: {family: log_uniform, low: 0.5, high: 2.0, ramp: {start_high: 1.0, epochs: 10}}
+    #     motion: {family: choice, values: [1.0, 2.0], weights: [3, 1]}   # also: {family: fixed, low: 1.0}
 
     # Scanner profile for the registry operators (new in v1.0; additive, no key moved,
     # so no RENAMES record). Absent (null) = no profile and the twin is unchanged. Present,
@@ -1453,7 +1685,7 @@ physics:
     # The profile also owns the native stages: B0 scales b0 / b0_distortion / b1, the
     # readout dwell and the sequence's shift model (epi, or spin-warp for every other
     # Cartesian sequence; radial/spiral raise) drive b0_distortion, and the fat shift and
-    # fat fraction come from B0 and bandwidth. A b0_dwell_time or chemical_shift_pixels
+    # fat fraction come from B0 and bandwidth. A b0_dwell_time or chemical_shift_hz
     # that differs from both its default and the profile's value raises. VF arms need
     # sequence: epi (the field score grades the EPI phase-encode shift).
     # A volume mode makes the twin read 5-D input as (B, C, D, PE, RO). multislice_2d runs
@@ -1506,14 +1738,24 @@ physics:
 #     compression:
 #       method: 'none'                           # options: 'none', 'svd', 'gcc'
 #     estimation:
+#       calibration_region: 'full_input_acs'   # options: 'full_input_acs', 'guaranteed_core'
 #       method: 'power_iter'                     # options: 'none', 'power_iter', 'espirit', 'pinn', 'rss', 'file'
 #     output:
 #       channels: 'complex'                      # options: 'complex', 'real_interleaved', 'magnitude'
 #       domain: 'kspace'                         # options: 'kspace', 'image', 'source'
 #   multi_acquisition:
+#     relaxometric_calibration:
+#       factor_form: 'scalar'                  # options: 'scalar', 'tissue_map'
+#     input_stream: 'twin'                     # options: 'twin', 'acquired'
+#     fov_mask: 'none'                         # options: 'none', 'acquired_support'
+#     band_probe:
+#       target_realisation: 'matched'          # options: 'matched', 'mismatched'
+#     anchor_conformal:
+#       calibration_source: 'marker'           # options: 'marker', 'held_out_subjects'
 #     forward_psf:
 #       source: 'assumed'                        # options: 'assumed', 'measured'
 #     subvoxel_registration:
+#       marker_realisation: 'fixed'            # options: 'fixed', 'per_sample'
 #       shift_source: 'blind'                    # options: 'blind', 'recovered', 'oracle'
 #     method: null                               # options: null, 'double_angle', 'afi', 'dual_echo', 'bloch_siegert', 'mrf', 'lowrank_temporal', 'subvoxel_sr', 'bssfp_banding'
 
@@ -1541,6 +1783,11 @@ certification:
     enabled: false
   pac_bayes:
     enabled: false
+#     independence_unit: 'subject'             # options: 'subject', 'sample'
+#     kl_estimator: 'isotropic_gaussian'       # options: 'isotropic_gaussian'
+#     loss_out_of_range: 'raise'               # options: 'raise', 'truncate'
+#     num_mc_samples: 8                  # weight draws w ~ Q for the Monte-Carlo Gibbs empirical risk
+#     risk_loss: 'nmse'                        # options: 'nmse'
   badge:
     enabled: false
 
@@ -1552,6 +1799,8 @@ certification:
 #   dice_risk:
 #     segmenter_backend: 'label_dice'            # options: 'label_dice', 'synthseg'
 #     independence_unit: 'subject'              # options: 'subject', 'sample'
+#   ood_gate:
+#     on_reject: 'flag_only'                   # options: 'flag_only', 'abstain'
 
 # ============================================================================
 # (v6.1 new) AUDIT  (AuditConfigSchema) — Tier-3 defensibility checks
@@ -1592,7 +1841,7 @@ parallel:
   num_nodes: 1
   # THIS is the backend SSOT. `train-distributed --backend` overrides it only
   # when explicitly passed.
-  backend: 'nccl'                   # options: 'nccl', 'gloo', 'mpi'
+  backend: 'nccl'                   # options: null, 'nccl', 'gloo', 'mpi'
   find_unused_parameters: false
   gradient_as_bucket_view: false
   static_graph: false
@@ -1680,6 +1929,7 @@ parallel:
 #   case_selection: 'best_median_worst'        # options: 'best_median_worst', 'random', 'first'
 #   style: 'nature'                            # options: 'nature', 'ieee', 'poster', 'slides'
 #   out_subdir: 'report'
+#   per_call_metrics: true                     # per_call_metrics.csv: one batch-aggregate row per validation call, not per sample
 #
 # adapters:                         # AdaptersConfigSchema — declarative adapter chains
 #   pre_model: []
@@ -1756,6 +2006,8 @@ workflow:
   #          'field_translation', 'contrast_translation', 'parameter_mapping',
   #          'motion_correction', 'acquisition_design'
   task: reconstruction
+  # options: null, 'kspace_filling'
+  cohort: null
   # What this arm CONSUMES, not what it emits (== ModelCapabilities.input_domain).
   # `image`, not `kspace`, even though data.dataset_type is `kspace`: standard_unet
   # declares input_domain=("image",), so the arm bridges. The distinction is the
@@ -1767,7 +2019,14 @@ workflow:
   spatial_rank: 2
 run:
   seed: 42
+  # seeds:                                    # per-stream roots; unset keeps each stream's built-in seed
+  #   flow_synthetic: null
+  #   quality_matching_fit: null
+  #   sampler: null
+  #   validation: null
   # ----------------------------------------------------------------------------
   # Top-level scalars (TrainingSettings)
   # ----------------------------------------------------------------------------
   device: 'cuda'           # options: 'cuda', 'cpu', 'mps', 'auto'
+
+# --- compression: constrained fields, generated from the schema. ---

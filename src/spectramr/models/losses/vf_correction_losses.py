@@ -14,6 +14,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from spectramr.models.losses.missing_input import refuse_missing_in_training
 from spectramr.models.losses.registry import register_loss
 
 logger = logging.getLogger(__name__)
@@ -24,7 +25,7 @@ logger = logging.getLogger(__name__)
 # ======================================================================
 
 
-@register_loss("gnl_consistency", aliases=["GNLConsistencyLoss"])
+@register_loss("gnl_consistency")
 class GNLConsistencyLoss(nn.Module):
     r"""Penalise marker position error after gradient non-linearity unwarping.
 
@@ -63,22 +64,13 @@ class GNLConsistencyLoss(nn.Module):
             marker_prior: Known marker intensities ``[1, 1, H, W]``.
 
         Returns:
-            Scalar loss.
-
-        forward method for GNLConsistencyLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            prediction (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Scalar loss."""
         if marker_mask is None or marker_prior is None:
+            refuse_missing_in_training(
+                self,
+                missing="marker_mask or marker_prior was not passed",
+                opt_out="allow_missing_marker",
+            )
             return F.l1_loss(prediction, target)
 
         pred_marker = prediction * marker_mask
@@ -91,7 +83,7 @@ class GNLConsistencyLoss(nn.Module):
 # ======================================================================
 
 
-@register_loss("ghost_suppression", aliases=["GhostSuppressionLoss"])
+@register_loss("ghost_suppression")
 class GhostSuppressionLoss(nn.Module):
     r"""Penalise N/2 ghost residual at the marker location.
 
@@ -127,22 +119,11 @@ class GhostSuppressionLoss(nn.Module):
             marker_mask: Binary mask of marker ``[1, 1, H, W]``.
 
         Returns:
-            Scalar loss.
-
-        forward method for GhostSuppressionLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            prediction (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Scalar loss."""
         if marker_mask is None:
+            refuse_missing_in_training(
+                self, missing="marker_mask was not passed", opt_out="allow_missing_marker"
+            )
             return F.l1_loss(prediction, target)
 
         H = prediction.shape[-2]
@@ -156,10 +137,7 @@ class GhostSuppressionLoss(nn.Module):
 # ======================================================================
 
 
-@register_loss(
-    "super_resolution_consistency",
-    aliases=["SuperResolutionConsistencyLoss"],
-)
+@register_loss("super_resolution_consistency")
 class SuperResolutionConsistencyLoss(nn.Module):
     r"""Forward model consistency for multi-frame super-resolution.
 
@@ -204,22 +182,13 @@ class SuperResolutionConsistencyLoss(nn.Module):
             shifts: ``[N, 2]`` sub-pixel shifts (dy, dx) in HR pixels.
 
         Returns:
-            Scalar loss.
-
-        forward method for SuperResolutionConsistencyLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            prediction (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Scalar loss."""
         if lr_frames is None or shifts is None:
+            refuse_missing_in_training(
+                self,
+                missing="lr_frames or shifts was not passed",
+                opt_out="allow_missing_lr_frames",
+            )
             return F.l1_loss(prediction, target)
 
         num_frames = lr_frames.shape[0]

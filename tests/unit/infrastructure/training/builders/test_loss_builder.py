@@ -25,7 +25,11 @@ These tests pin the rejection and the two accepted placements.
 
 from __future__ import annotations
 
+import types
+from types import SimpleNamespace
+
 import pytest
+import torch
 
 from spectramr.config.schemas.loss import LossComponentConfig, LossConfigSchema
 from spectramr.domain.exceptions import ConfigurationError
@@ -47,13 +51,13 @@ class _ConfigShim:
     def __init__(self, losses: LossConfigSchema) -> None:
         self.losses = losses
         self.objectives = None
-        self.training = None
+        self.training = SimpleNamespace(strategy_class=None, training_mode="reconstruction")
         self.training_mode = "reconstruction"
         self.deep_supervision_weight = 0.0
 
 
 def _build(**lists: list[LossComponentConfig]) -> LossBuilder:
-    losses = LossConfigSchema(output_domain="kspace", **lists)
+    losses = LossConfigSchema(policy={"output_domain": "kspace"}, **lists)
     builder = LossBuilder(_ConfigShim(losses), device="cpu")  # type: ignore[arg-type]
     builder._build_list_based_losses()
     return builder
@@ -154,7 +158,7 @@ def test_bridge_matrix_docstring_matches_the_code() -> None:
 
 
 def _build_with_recon(recon: dict, **lists: list[LossComponentConfig]) -> LossBuilder:
-    losses = LossConfigSchema(output_domain="kspace", reconstruction=recon, **lists)
+    losses = LossConfigSchema(policy={"output_domain": "kspace"}, reconstruction=recon, **lists)
     builder = LossBuilder(_ConfigShim(losses), device="cpu")  # type: ignore[arg-type]
     builder._build_list_based_losses()
     return builder
@@ -253,16 +257,16 @@ class TestPerEntryKwargsReachTheConstructor:
         )
         assert builder._losses["sobolev_kspace"].reduction == "sum"
 
-    def test_var_kwargs_loss_is_exempt(self):
-        """`focal_frequency` owns a **kwargs __init__, so it accepts everything;
-        raising would reject keys it may legitimately read via kwargs.get()."""
-        _build(
-            image_losses=[
-                LossComponentConfig(
-                    name="focal_frequency", weight=1.0, kwargs={"anything_at_all": 1}
-                )
-            ]
-        )
+    def test_focal_frequency_rejects_an_unknown_kwarg(self):
+        """`focal_frequency` has an explicit signature, so a misspelled kwarg is refused."""
+        with pytest.raises(ConfigurationError, match="anything_at_all"):
+            _build(
+                image_losses=[
+                    LossComponentConfig(
+                        name="focal_frequency", weight=1.0, kwargs={"anything_at_all": 1}
+                    )
+                ]
+            )
 
     def test_entry_without_kwargs_is_unaffected(self):
         builder = _build(
@@ -294,7 +298,7 @@ class _DataShim:
 
 
 def _build_with_data(data, **lists: list[LossComponentConfig]) -> dict:
-    losses = LossConfigSchema(output_domain="kspace", **lists)
+    losses = LossConfigSchema(policy={"output_domain": "kspace"}, **lists)
     shim = _ConfigShim(losses)
     shim.data = data
     builder = LossBuilder(shim, device="cpu")  # type: ignore[arg-type]
@@ -362,7 +366,9 @@ def test_a_self_bridging_loss_without_the_flag_is_refused() -> None:
         def forward(self, pred, target):
             return (pred - target).abs().mean()
 
-    losses = LossConfigSchema(output_domain="kspace", kspace_losses=[_entry("complex_l1")])
+    losses = LossConfigSchema(
+        policy={"output_domain": "kspace"}, kspace_losses=[_entry("complex_l1")]
+    )
     shim = _ConfigShim(losses)
     shim.data = _DataShim(log_scaling=True)
     builder = LossBuilder(shim, device="cpu")  # type: ignore[arg-type]
@@ -408,3 +414,292 @@ def test_a_disabled_duplicate_is_not_a_collision() -> None:
         image_losses=[_entry("l1")],
     )
     assert set(builder._losses) == {"l1"}
+
+
+# ---------------------------------------------------------------------------
+# Loss v4 (P1.3): `ring_rung_normalized_l1` scores linear k-space, so the
+# builder refuses it on a log1p-compressed data path.
+# ---------------------------------------------------------------------------
+
+_RING_RUNG = LossComponentConfig(
+    name="ring_rung_normalized_l1", weight=1.0, kwargs={"num_rungs": 35, "ema_decay": 0.99}
+)
+
+
+def test_a_linear_kspace_loss_on_a_log_scaled_arm_is_refused() -> None:
+    """Planted: the normaliser would equalise log1p residuals, not k-space ones."""
+    with pytest.raises(ConfigurationError, match="enable_log_scaling: false"):
+        _build_with_data(_DataShim(log_scaling=True), kspace_losses=[_RING_RUNG])
+
+
+@pytest.mark.parametrize(
+    "data", [_DataShim(log_scaling=False), _DataShim(log_scaling=True, enabled=False)]
+)
+def test_a_linear_kspace_loss_on_a_linear_arm_builds(data) -> None:
+    assert set(_build_with_data(data, kspace_losses=[_RING_RUNG])) == {"ring_rung_normalized_l1"}
+
+
+def _loss_v4_settings(tmp_path):
+    """The attention_none arm with SPEC 1 section 7's loss block and a linear data path."""
+    from pathlib import Path
+
+    import yaml
+
+    from spectramr.config.settings import TrainingSettings
+
+    cohort = Path(__file__).resolve().parents[5] / "experiments/inprogress/kspace_filling"
+    arm = cohort / "attention_shootout/experiment_11_attention_none.yaml"
+    raw = yaml.safe_load(arm.read_text())
+    raw["data"]["processing"]["enable_log_scaling"] = False
+    raw["model"]["model_kwargs"]["network_log_compress"] = True
+    raw["losses"] = {
+        "reconstruction": {
+            "warmup_losses": [],
+            "lambda_l1": 0.0,
+            "lambda_complex_l1": 0.0,
+            "lambda_pre_dc_kspace": 0.0,
+            "lambda_pre_dc_acquired": 0.0,
+            "lambda_perceptual": 0.0,
+        },
+        "physics": {
+            "lambda_bloch_residual": 0.0,
+            "lambda_physics_constraint": 0.0,
+            "lambda_snr_preserving": 0.0,
+        },
+        "image_losses": [],
+        "complex_losses": [],
+        "kspace_losses": [
+            {
+                "name": "ring_rung_normalized_l1",
+                "weight": 1.0,
+                "enabled": True,
+                "kwargs": {"num_rungs": 35, "ema_decay": 0.99},
+            },
+            {
+                "name": "sense_adjoint_l1",
+                "weight": 0.3,
+                "enabled": True,
+                "kwargs": {"normalize": True},
+            },
+        ],
+        "policy": {"output_domain": "kspace"},
+    }
+    (tmp_path / "arm.yaml").write_text(yaml.safe_dump(raw))
+    return TrainingSettings.from_yaml(str(tmp_path / "arm.yaml"))
+
+
+def test_the_loss_v4_block_trains_exactly_its_two_terms(tmp_path) -> None:
+    """No fallback `reconstruction` slot: the schema default lambda_l1=10 must not arm it."""
+    import torch
+
+    from spectramr.models.losses.computers.unified_diffusion_reconstruction import (
+        UnifiedDiffusionLossComputer,
+    )
+
+    settings = _loss_v4_settings(tmp_path)
+    losses = (
+        LossBuilder(settings, "cpu")
+        .build_reconstruction_losses()
+        .build_adversarial_losses()
+        .build_physics_losses()
+        .build_regularization_losses()
+        .validate()
+        .build()
+    )
+    assert set(losses) == {"ring_rung_normalized_l1", "sense_adjoint_l1"}
+    computer = UnifiedDiffusionLossComputer(config=settings, device=torch.device("cpu"))
+    assert computer.reconstruction_loss_fn is None
+    g = torch.Generator().manual_seed(0)
+    shape = (2, 4, 16, 16)
+    target = torch.view_as_real(torch.randn(shape, dtype=torch.complex64, generator=g))
+    target = target.movedim(-1, 2).flatten(1, 2)
+    out = computer.compute(
+        pred=target + 0.1 * torch.randn(target.shape, generator=g),
+        target=target,
+        iteration=5000,
+        timesteps=torch.tensor([3, 20]),
+        losses_dict=dict(losses),
+        smaps=torch.randn(shape, dtype=torch.complex64, generator=g),
+        mask=torch.ones(2, 1, 16, 16),
+        acquired=torch.ones(2, 1, 16, 16),
+    )
+    # The non-finite counter is a diagnostic the stack reports beside every term.
+    terms = set(out.components) - {"loss_nonfinite_substitutions"}
+    assert terms == {"ring_rung_normalized_l1", "sense_adjoint_l1"}
+
+
+def test_an_unknown_kwarg_on_the_linear_kspace_loss_is_refused() -> None:
+    """Planted: a misspelt knob must not be absorbed by the keyword-only constructor."""
+    typo = LossComponentConfig(
+        name="ring_rung_normalized_l1",
+        weight=1.0,
+        kwargs={"num_rungs": 35, "ema_decay": 0.99, "ema_decy": 0.9},
+    )
+    with pytest.raises(ConfigurationError, match="cannot consume"):
+        _build_with_data(_DataShim(log_scaling=False), kspace_losses=[typo])
+
+
+def test_the_witness_reads_num_rungs_off_the_audit_dump(tmp_path) -> None:
+    """``spectramr audit`` hands the witness ``settings.model_dump``, not the raw YAML."""
+    from spectramr.infrastructure.validation.witness.checks.loss_horizon_checks import (
+        ring_rung_loss_matches_horizon,
+    )
+    from spectramr.infrastructure.validation.witness.subject import WitnessSubject
+
+    settings = _loss_v4_settings(tmp_path)
+    assert ring_rung_loss_matches_horizon(WitnessSubject.for_audit(None, settings)).passed
+    short = settings.model_dump(mode="json")
+    short["losses"]["kspace_losses"][0]["kwargs"]["num_rungs"] = 34
+    verdict = ring_rung_loss_matches_horizon(WitnessSubject.for_ci(None, short))
+    assert verdict.passed is False and "num_rungs=34" in verdict.message
+
+
+@pytest.mark.parametrize(
+    ("chain", "bridges_target"),
+    [
+        (["fft_image_to_kspace"], True),
+        (["fft_image_to_kspace", "ifft_kspace_to_image", "magnitude_from_complex"], False),
+    ],
+    ids=["chain_lands_beside_the_prediction", "chain_lands_in_the_loss_domain"],
+)
+def test_the_bridge_images_a_target_the_chain_left_in_kspace(chain, bridges_target) -> None:
+    """An image loss on a k-space model: a target the declared chain left in k-space is
+    bridged with the prediction; one it already made an image is not bridged again."""
+    from pathlib import Path
+
+    from spectramr.config.schemas.adapters import AdaptersConfigSchema
+    from spectramr.config.settings import TrainingSettings
+
+    arm = (
+        Path(__file__).resolve().parents[5]
+        / "experiments/inprogress/ulf_physics/exp_ulf_03_physics_guided_diffusion.yaml"
+    )
+    config = TrainingSettings.from_yaml(str(arm))
+    adapters = AdaptersConfigSchema(
+        pre_model=[{"name": "fft_image_to_kspace"}],
+        pre_loss_target=[{"name": name} for name in chain],
+    )
+    config = config.model_copy(update={"adapters": adapters})
+    losses = LossBuilder(config, "cpu").build_reconstruction_losses().build()
+    assert losses["l2"].bridge.bridge_target is bridges_target
+
+
+@pytest.mark.parametrize(
+    ("dataset_type", "model_type", "cohort", "refuses"),
+    [
+        ("m4raw", "kspace_cold_diffusion", "kspace_filling", True),
+        ("fastmri", "kspace_cold_diffusion", None, False),
+        ("m4raw", "unet", None, False),
+    ],
+)
+def test_the_complex_l1_channel_refusal_is_armed_for_the_m4raw_kspace_cohort_only(
+    dataset_type, model_type, cohort, refuses
+) -> None:
+    from types import SimpleNamespace
+
+    from spectramr.models.losses.complex_losses import ComplexL1Loss
+
+    losses = LossConfigSchema(
+        policy={"output_domain": "kspace"},
+        kspace_losses=[LossComponentConfig(name="complex_l1", weight=1.0)],
+    )
+    shim = _ConfigShim(losses)
+    shim.data = SimpleNamespace(dataset_type=dataset_type)
+    shim.model = SimpleNamespace(model_type=model_type)
+    # Membership is the declared ``workflow.cohort``, not the dataset or the model type.
+    shim.workflow = SimpleNamespace(cohort=cohort)
+    builder = LossBuilder(shim, device="cpu")  # type: ignore[arg-type]
+    builder._build_list_based_losses()
+    builder._apply_cohort_refusals()
+    built = [m for m in builder._losses["complex_l1"].modules() if isinstance(m, ComplexL1Loss)]
+    assert built and all(m.refuse_channel_mismatch is refuses for m in built)
+
+
+def _kwargs_map(**blocks: dict) -> dict:
+    losses = LossConfigSchema(policy={"output_domain": "kspace"}, **blocks)
+    return LossBuilder(_ConfigShim(losses), device="cpu")._schema_loss_kwargs()  # type: ignore[arg-type]
+
+
+def test_schema_kwargs_take_the_weights_the_raw_fields_carried() -> None:
+    """The weight-table read returns what the raw ``lambda_*`` read did, written or defaulted."""
+    written = _kwargs_map(
+        physics={"lambda_physics_constraint": 0.4}, evidential={"lambda_evidential": 0.2}
+    )
+    assert written["data_consistency"]["lambda_dc"] == 0.4
+    assert written["evidential"]["coeff"] == 0.2
+    unwritten = _kwargs_map(physics={}, evidential={})
+    losses = LossConfigSchema(physics={}, evidential={})
+    assert unwritten["data_consistency"]["lambda_dc"] == losses.physics.lambda_physics_constraint
+    assert unwritten["evidential"]["coeff"] == losses.evidential.lambda_evidential
+
+
+def test_a_list_entry_weight_does_not_become_a_module_scalar() -> None:
+    """The stack applies a list weight once; ``coeff`` and ``lambda_dc`` keep the section's own value."""
+    kwargs = _kwargs_map(
+        physics={},
+        evidential={},
+        image_losses=[
+            LossComponentConfig(name="evidential", weight=0.3),
+            LossComponentConfig(name="physics_constraint", weight=0.3),
+        ],
+    )
+    defaults = LossConfigSchema(physics={}, evidential={})
+    assert kwargs["evidential"]["coeff"] == defaults.evidential.lambda_evidential
+    assert kwargs["data_consistency"]["lambda_dc"] == defaults.physics.lambda_physics_constraint
+
+
+def _gan_losses(entries: list[dict]) -> dict:
+    from spectramr.config.schemas.loss import LossConfigSchema
+
+    class _Shim:
+        def __init__(self, losses) -> None:
+            self.losses = losses
+            self.training = types.SimpleNamespace(strategy_class=None, training_mode="gan")
+
+    losses = LossConfigSchema(
+        gan={"enable_adversarial": True, "lambda_adv": 1.0, "gan_loss_type": "hinge"},
+        image_losses=entries,
+        policy={"output_domain": "image"},
+    )
+    return LossBuilder(_Shim(losses), device="cpu").build_adversarial_losses().build()
+
+
+def test_composite_shares_the_ssim_module_built_from_the_entry() -> None:
+    built = _gan_losses([{"name": "ssim", "weight": 0.5, "kwargs": {"window_size": 7}}])
+    composite = built["adversarial"]
+    assert composite.ssim_loss.window_size == 7
+    assert composite.ssim_loss is built["ssim"]
+
+
+def test_composite_ssim_without_an_entry_kwarg_is_the_default_construction() -> None:
+    from spectramr.models.losses.ssim_loss import SSIMLoss
+
+    composite = _gan_losses([{"name": "ssim", "weight": 0.5}])["adversarial"]
+    assert composite.ssim_loss.window_size == SSIMLoss().window_size
+    x, t = torch.rand(1, 1, 32, 32), torch.rand(1, 1, 32, 32)
+    assert torch.equal(composite.ssim_loss(x, t), SSIMLoss()(x, t))
+
+
+def test_composite_lpips_shares_the_entry_only_when_it_sets_a_net(monkeypatch) -> None:
+    import spectramr.models.losses.lpips_loss as lpips_mod
+    from spectramr.infrastructure.training.builders import loss_builder
+    from spectramr.models.losses import entry_kwargs
+
+    class _StubLPIPS(torch.nn.Module):
+        def __init__(self, net: str = "alex", **_: object) -> None:
+            super().__init__()
+            self.net = net
+
+    monkeypatch.setattr(lpips_mod, "LPIPSLoss", _StubLPIPS)
+    real_create = loss_builder.create_loss
+    monkeypatch.setattr(
+        loss_builder,
+        "create_loss",
+        lambda name, **kw: _StubLPIPS(**kw) if name == "lpips" else real_create(name, **kw),
+    )
+    monkeypatch.setattr(entry_kwargs, "reject_unroutable_kwargs", lambda *a, **k: None)
+    with_net = _gan_losses([{"name": "lpips", "weight": 0.1, "kwargs": {"net": "squeeze"}}])
+    assert with_net["adversarial"].lpips_loss is with_net["lpips"]
+    assert with_net["adversarial"].lpips_loss.net == "squeeze"
+    no_net = _gan_losses([{"name": "lpips", "weight": 0.1}])
+    assert no_net["lpips"].net == "alex" and no_net["adversarial"].lpips_loss.net == "vgg"

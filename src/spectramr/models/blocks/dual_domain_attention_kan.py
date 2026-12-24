@@ -36,7 +36,9 @@ domain with the residual anchored on the untransformed native input. See
 
 from __future__ import annotations
 
+import logging
 import math
+from typing import cast
 
 import torch
 from torch import nn
@@ -49,12 +51,19 @@ from spectramr.models.blocks.attention_domains import (
     interleaved_to_complex as _interleaved_to_complex,
 )
 from spectramr.models.blocks.attention_domains import validate_feature_domain
+from spectramr.models.blocks.chunked_attention import (
+    chunked_softmax_attention,
+    prefers_chunked_attention,
+)
 from spectramr.models.blocks.kan_layer import KANLayer
 from spectramr.models.blocks.kspace_attention_kernels import (
-    align_mask_to_grid,
     masked_linear_attention,
     stratified_conjugate_subsample,
 )
+from spectramr.models.blocks.kspace_grid_geometry import align_mask_to_grid
+from spectramr.models.initialization import mark_init_protected
+
+logger = logging.getLogger(__name__)
 
 # Query-block size for :class:`ComplexMHA`: above it the dense score matrix is
 # built per query chunk, which is exact (softmax/top-k act per query) and caps
@@ -108,6 +117,27 @@ def _complex_weighted_sum(attn: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     before the matmul.
     """
     return torch.complex(torch.matmul(attn, v.real), torch.matmul(attn, v.imag))
+
+
+def _topk_weights(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Softmax over exactly ``k`` largest scores per query (ties keep ``k``), with their indices."""
+    vals, idx = scores.topk(k, dim=-1)
+    return torch.softmax(vals, dim=-1), idx
+
+
+def _topk_attend(scores: torch.Tensor, v_ri: torch.Tensor, k: int) -> torch.Tensor:
+    """:func:`_topk_weights` applied to the gathered value rows.
+
+    Neither the ``N``-wide softmax nor a dense ``[N_q, N_k] @ [N_k, d]`` product is built.
+    """
+    weights, idx = _topk_weights(scores, k)  # [B, h, Nq, k]
+    b, h, nq, _ = idx.shape
+    width = v_ri.shape[-1]
+    rows = torch.gather(v_ri, 2, idx.reshape(b, h, nq * k, 1).expand(-1, -1, -1, width))
+    # Batched GEMV: no [B, h, Nq, k, 2d] product temporary in the forward pass.
+    out = torch.matmul(weights.unsqueeze(-2), rows.view(b, h, nq, k, width)).squeeze(-2)
+    d = width // 2
+    return torch.complex(out[..., :d], out[..., d:])
 
 
 def _qk_normalise(t: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
@@ -194,9 +224,30 @@ class ComplexMHA(nn.Module):
         self.out_proj = nn.Linear(2 * channels, 2 * channels, bias=False)
         self.logit_scale = nn.Parameter(torch.full((num_heads,), _LOGIT_SCALE_INIT))
 
+    def _interleaved_weight(self, *projs: nn.Linear) -> torch.Tensor:
+        """The stacked-layout weights, rows and columns reordered to (Re, Im) pairs.
+
+        Reads ``[2, C, 2, C]`` blocks through a permuted view, so the reordering is one copy
+        and its backward another; an index gather would scatter-add on the way back.
+        """
+        c = self.channels
+        rows = torch.cat([p.weight.view(2, c, 2, c).permute(1, 0, 3, 2) for p in projs], dim=0)
+        return rows.reshape(-1, 2 * c)
+
+    def self_attention_weights(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """The ``(q|k|v, out)`` projection weights, to share between ``forward`` calls."""
+        return (
+            self._interleaved_weight(self.q_proj, self.k_proj, self.v_proj),
+            self._interleaved_weight(self.out_proj),
+        )
+
+    def _linear(self, seq_complex: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        """``[..., C]`` complex through a stacked-layout projection, read and written as views."""
+        out = nn.functional.linear(torch.view_as_real(seq_complex).flatten(-2), weight)
+        return torch.view_as_complex(out.unflatten(-1, (-1, 2)))
+
     def _project(self, proj: nn.Linear, seq_complex: torch.Tensor) -> torch.Tensor:
-        out = proj(torch.cat([seq_complex.real, seq_complex.imag], dim=-1))
-        return torch.complex(out[..., : self.channels], out[..., self.channels :])
+        return self._linear(seq_complex, self._interleaved_weight(proj))
 
     def _heads(self, t: torch.Tensor) -> torch.Tensor:
         b, n, _ = t.shape
@@ -206,19 +257,33 @@ class ComplexMHA(nn.Module):
         return self.logit_scale.clamp(max=_LOGIT_SCALE_MAX).exp().view(1, -1, 1, 1)
 
     def _qkv(
-        self, seq: torch.Tensor, context: torch.Tensor | None
+        self,
+        seq: torch.Tensor,
+        context: torch.Tensor | None,
+        weights: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Normalised ``q_hat, k_hat`` and values, each ``[B, h, N, d]`` complex."""
-        ctx = seq if context is None else context
-        q = _qk_normalise(self._heads(self._project(self.q_proj, seq)))
-        k = _qk_normalise(self._heads(self._project(self.k_proj, ctx)))
-        return q, k, self._heads(self._project(self.v_proj, ctx))
+        if context is None:
+            # One GEMM for all three projections of the same sequence.
+            w = (
+                self._interleaved_weight(self.q_proj, self.k_proj, self.v_proj)
+                if weights is None
+                else weights[0]
+            )
+            q, k, v = self._linear(seq, w).chunk(3, dim=-1)
+        else:
+            q = self._project(self.q_proj, seq)
+            k = self._project(self.k_proj, context)
+            v = self._project(self.v_proj, context)
+        return _qk_normalise(self._heads(q)), _qk_normalise(self._heads(k)), self._heads(v)
 
-    def _output(self, out: torch.Tensor) -> torch.Tensor:
+    def _output(
+        self, out: torch.Tensor, weights: tuple[torch.Tensor, torch.Tensor] | None = None
+    ) -> torch.Tensor:
         b, _, n, _ = out.shape
         out = out.transpose(1, 2).reshape(b, n, self.channels)
-        ri = self.out_proj(torch.cat([out.real, out.imag], dim=-1))
-        return torch.complex(ri[..., : self.channels], ri[..., self.channels :])
+        w = self._interleaved_weight(self.out_proj) if weights is None else weights[1]
+        return self._linear(out, w)
 
     def attention_weights(
         self, seq: torch.Tensor, context: torch.Tensor | None = None
@@ -228,44 +293,85 @@ class ComplexMHA(nn.Module):
         return self._apply_score_fn(_phase_aware_real_scores(q * self._temperature(), k, 1.0))
 
     def forward(
-        self, seq_complex: torch.Tensor, context: torch.Tensor | None = None
+        self,
+        seq_complex: torch.Tensor,
+        context: torch.Tensor | None = None,
+        weights: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """Dense attention of ``[B, N, C]`` queries over ``context`` (default: self)."""
-        q, k, v = self._qkv(seq_complex, context)
+        """Dense attention of ``[B, N, C]`` queries over ``context`` (default: self).
+
+        ``weights`` is :meth:`self_attention_weights`, for a caller that attends several
+        sequences of one step with this module.
+        """
+        q, k, v = self._qkv(seq_complex, context, weights)
         q = q * self._temperature()
 
+        # Stack keys and values once: the chunk loop below would otherwise copy them per chunk.
+        dense = self.score_fn == "softmax"
+        k_ri = torch.cat([k.real, k.imag], dim=-1) if dense else k
+        n_keep = self._topk_count(k.shape[2])
+        # With every key kept, topk is a plain softmax over complex v and never reads v_ri.
+        v_ri = torch.cat([v.real, v.imag], dim=-1) if dense or n_keep < k.shape[2] else v
+
         def attend(q_block: torch.Tensor) -> torch.Tensor:
+            if dense:
+                return self._sdpa_attend(q_block, k_ri, v_ri)
             scores = _phase_aware_real_scores(q_block, k, 1.0)
-            return _complex_weighted_sum(self._apply_score_fn(scores), v)
+            if n_keep == scores.shape[-1]:
+                return _complex_weighted_sum(torch.softmax(scores, dim=-1), v)
+            return _topk_attend(scores, v_ri, n_keep)
 
         n = q.shape[2]
         chunk = int(getattr(self, "_query_chunk", _COMPLEX_MHA_QUERY_CHUNK))
         if chunk <= 0 or chunk >= n:
-            return self._output(attend(q))
+            return self._output(attend(q), weights)
         parts = [attend(q[:, :, i : i + chunk]) for i in range(0, n, chunk)]
-        return self._output(torch.cat(parts, dim=2))
+        return self._output(torch.cat(parts, dim=2), weights)
 
-    def forward_linear(self, seq_complex: torch.Tensor) -> torch.Tensor:
+    @staticmethod
+    def _sdpa_attend(q: torch.Tensor, k_ri: torch.Tensor, v_ri: torch.Tensor) -> torch.Tensor:
+        """Dense softmax over ``Re(q kH)`` as one fused SDPA on stacked real/imag features.
+
+        ``Re(q kH) = [qr, qi] . [kr, ki]`` and ``softmax(S) @ v = [softmax(S) @ vr, softmax(S) @ vi]``,
+        so the real SDPA call equals the explicit complex path up to rounding. ``k_ri`` and ``v_ri``
+        arrive already stacked as ``[Re, Im]``.
+        """
+        d = q.shape[-1]
+        q_ri = torch.cat([q.real, q.imag], dim=-1)
+        if prefers_chunked_attention(q_ri):
+            out = chunked_softmax_attention(q_ri, k_ri, v_ri, scale=1.0)
+        else:
+            out = nn.functional.scaled_dot_product_attention(q_ri, k_ri, v_ri, scale=1.0)
+        return torch.complex(out[..., :d], out[..., d:])
+
+    def forward_linear(
+        self,
+        seq_complex: torch.Tensor,
+        weights: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         """O(N) linear self-attention of a ``[B, N, C]`` sequence; no ``N x N`` tensor."""
-        q, k, v = self._qkv(seq_complex, None)
+        q, k, v = self._qkv(seq_complex, None, weights)
         tau = self._temperature()
         phi_q = _elu_features(q * tau).transpose(-2, -1)
         phi_k = _elu_features(k * tau).transpose(-2, -1)
-        everywhere = phi_q.new_ones(phi_q.shape[0], phi_q.shape[-1])
-        out = masked_linear_attention(phi_q, phi_k, v.transpose(-2, -1), everywhere)
-        return self._output(out.transpose(-2, -1))
+        out = masked_linear_attention(phi_q, phi_k, v.transpose(-2, -1), None)
+        return self._output(out.transpose(-2, -1), weights)
+
+    def _topk_count(self, n_k: int) -> int:
+        """Keys kept per query under ``topk``: ``topk_k``, or ``ceil(sqrt(N))`` when 0."""
+        k = self.topk_k if self.topk_k > 0 else max(1, math.ceil(math.sqrt(n_k)))
+        return min(k, n_k)
 
     def _apply_score_fn(self, scores: torch.Tensor) -> torch.Tensor:
-        """Softmax, or softmax over the top-k scores per query (others -> -inf)."""
+        """Softmax, or softmax over exactly ``k`` keys per query (others 0), as ``forward`` keeps."""
         if self.score_fn == "softmax":
             return torch.softmax(scores, dim=-1)
         n_k = scores.shape[-1]
-        k = self.topk_k if self.topk_k > 0 else max(1, math.ceil(math.sqrt(n_k)))
-        k = min(k, n_k)
+        k = self._topk_count(n_k)
         if k == n_k:
             return torch.softmax(scores, dim=-1)
-        threshold = scores.topk(k, dim=-1).values[..., -1:].detach()
-        return torch.softmax(scores.masked_fill(scores < threshold, float("-inf")), dim=-1)
+        weights, idx = _topk_weights(scores, k)
+        return torch.zeros_like(scores).scatter(-1, idx, weights)
 
 
 # ---------------------------------------------------------------------------
@@ -384,8 +490,9 @@ class RadialBandAttention(nn.Module):
         flat = _to_seq(kspace_complex)
         out_flat = torch.zeros_like(flat)
         band_means: list[torch.Tensor] = []
+        weights = self.attn.self_attention_weights()
         for sel_idx in self._band_sel:
-            band_out = self.attn(flat.index_select(1, sel_idx))  # [B, n_sel, C]
+            band_out = self.attn(flat.index_select(1, sel_idx), weights=weights)  # [B, n_sel, C]
             out_flat.index_copy_(1, sel_idx, band_out)
             band_means.append(band_out.mean(dim=1))
         if self._has_unattended:
@@ -430,7 +537,8 @@ class CrossDomainAttention(nn.Module):
         """
         B, C, H, W = kspace_complex.shape
         th, tw = _token_grid(H, W, self.max_tokens)
-        sh, sw = (H - th) // 2, (W - tw) // 2
+        # DC (H // 2, W // 2) lands on the crop's own centre (th // 2, tw // 2).
+        sh, sw = H // 2 - th // 2, W // 2 - tw // 2
         crop = kspace_complex[..., sh : sh + th, sw : sw + tw]
         if (th, tw) != (H, W):
             image_complex = torch.complex(
@@ -479,20 +587,10 @@ def _haar_decompose_2d(
 def _haar_reconstruct_2d(LL, LH, HL, HH) -> torch.Tensor:
     """Inverse 2D Haar wavelet transform — left-inverse of ``_haar_decompose_2d``."""
     inv_sqrt2 = 1.0 / math.sqrt(2.0)
-    # Reverse the column step
-    a = torch.zeros_like(LL).repeat_interleave(2, dim=-1)
-    d = torch.zeros_like(LL).repeat_interleave(2, dim=-1)
-    a[..., :, 0::2] = (LL + LH) * inv_sqrt2
-    a[..., :, 1::2] = (LL - LH) * inv_sqrt2
-    d[..., :, 0::2] = (HL + HH) * inv_sqrt2
-    d[..., :, 1::2] = (HL - HH) * inv_sqrt2
-    # Reverse the row step
-    out = torch.zeros(
-        *LL.shape[:-2], LL.shape[-2] * 2, LL.shape[-1] * 2, dtype=LL.dtype, device=LL.device
-    )
-    out[..., 0::2, :] = (a + d) * inv_sqrt2
-    out[..., 1::2, :] = (a - d) * inv_sqrt2
-    return out
+    # Interleave by stack + flatten: no zero-filled buffers, no strided writes.
+    a = torch.stack(((LL + LH) * inv_sqrt2, (LL - LH) * inv_sqrt2), dim=-1).flatten(-2)
+    d = torch.stack(((HL + HH) * inv_sqrt2, (HL - HH) * inv_sqrt2), dim=-1).flatten(-2)
+    return torch.stack(((a + d) * inv_sqrt2, (a - d) * inv_sqrt2), dim=-2).flatten(-3, -2)
 
 
 class WaveletFreqAttentionBlock(nn.Module):
@@ -538,12 +636,14 @@ class WaveletFreqAttentionBlock(nn.Module):
         # conjugates the gated update back so output domain == input domain.
         self.feature_domain = validate_feature_domain(feature_domain)
         self.complex_channels = in_channels // 2
-        nh = num_heads
-        while nh > 1 and self.complex_channels % nh != 0:
-            nh //= 2
+        if self.complex_channels % num_heads != 0:
+            raise ValueError(
+                f"WaveletFreqAttentionBlock: num_heads ({num_heads}) must divide "
+                f"complex_channels ({self.complex_channels})"
+            )
         self.attn = MultiScaleFreqBandAttention(
             channels=self.complex_channels,
-            num_heads=max(1, nh),
+            num_heads=num_heads,
             num_levels=num_levels,
             score_fn=score_fn,
             topk_k=topk_k,
@@ -636,6 +736,8 @@ class MultiScaleFreqBandAttention(nn.Module):
             level 2 = 7 bands by recursing into LL only).
         score_fn / topk_k: Forwarded to each band's ComplexMHA — sparsity
             in high-frequency bands aligns with natural-image priors.
+        max_tokens: Dense-attention budget per band. A larger band uses the
+            O(N) linear kernel; ``score_fn='topk'`` raises there.
     """
 
     def __init__(
@@ -659,6 +761,7 @@ class MultiScaleFreqBandAttention(nn.Module):
         # same ComplexMHA instead -- never a 2x2 average pool, which cancels
         # the alternating-sign detail coefficients the band exists to carry.
         self.max_tokens = int(max_tokens)
+        self._warned_linear = False
         # One ComplexMHA per level, shared by that level's bands, so each scale
         # keeps its own inductive bias at a low parameter count.
         self.attn_bands: nn.ModuleList = nn.ModuleList()
@@ -666,7 +769,12 @@ class MultiScaleFreqBandAttention(nn.Module):
             band_attn = ComplexMHA(channels, num_heads, score_fn=score_fn, topk_k=topk_k)
             self.attn_bands.append(band_attn)
 
-    def _attend_band(self, band: torch.Tensor, attn: ComplexMHA) -> torch.Tensor:
+    def _attend_band(
+        self,
+        band: torch.Tensor,
+        attn: ComplexMHA,
+        weights: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         """Apply one ComplexMHA over every coefficient of a single band.
 
         Dense up to ``self.max_tokens`` coefficients, linear above it; the band
@@ -674,17 +782,35 @@ class MultiScaleFreqBandAttention(nn.Module):
         """
         _, _, H, W = band.shape
         seq = _to_seq(band)
-        out = attn.forward_linear(seq) if self.max_tokens < H * W else attn(seq)
-        return _from_seq(out, H, W)
+        if self.max_tokens >= H * W:
+            return _from_seq(attn(seq, weights=weights), H, W)
+        # The linear kernel has no score matrix, so it cannot select a top-k.
+        if attn.score_fn != "softmax":
+            raise ValueError(
+                f"MultiScaleFreqBandAttention: a {H}x{W} band exceeds max_tokens="
+                f"{self.max_tokens} and takes the linear kernel, which cannot apply "
+                f"score_fn={attn.score_fn!r}. Raise max_tokens or use score_fn='softmax'."
+            )
+        if not self._warned_linear:
+            self._warned_linear = True
+            logger.info(
+                "MultiScaleFreqBandAttention: %dx%d bands exceed max_tokens=%d and use the "
+                "linear attention kernel (the dense-token budget).",
+                H, W, self.max_tokens,
+            )
+        return _from_seq(attn.forward_linear(seq, weights), H, W)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Args:
-            x: ``[B, C, H, W]`` complex tensor. ``H`` and ``W`` must be
-            divisible by ``2**num_levels`` (else falls back to 1 level
-            of decomposition; raises if even one level isn't possible).
+            x: ``[B, C, H, W]`` complex tensor.
 
         Returns:
             ``[B, C, H, W]`` complex tensor of the same shape.
+
+        The decomposition depth is ``min(num_levels, k)``, where ``k`` counts the
+        halvings both ``H`` and ``W`` allow while even. Odd dimensions therefore
+        drop levels silently rather than raising; with no even pair at all the
+        input is attended at full scale without decomposition.
         """
         # Adapt num_levels to what spatial dims allow at runtime.
         H, W = x.shape[-2:]
@@ -706,18 +832,17 @@ class MultiScaleFreqBandAttention(nn.Module):
         current = x
         for level in range(max_levels):
             LL, LH, HL, HH = _haar_decompose_2d(current)
-            attn = self.attn_bands[level]
+            attn = cast(ComplexMHA, self.attn_bands[level])
+            weights = attn.self_attention_weights()
             # Apply attention to the three detail bands; the LL is
             # carried into the next level (or attended at the base if
             # this is the final level).
-            LH_out = self._attend_band(LH, attn)
-            HL_out = self._attend_band(HL, attn)
-            HH_out = self._attend_band(HH, attn)
-            details.append((LH_out, HL_out, HH_out))
+            lh, hl, hh = (self._attend_band(band, attn, weights) for band in (LH, HL, HH))
+            details.append((lh, hl, hh))
             current = LL  # recurse into LL
 
         # Final LL gets attended at the deepest level.
-        current = self._attend_band(current, self.attn_bands[max_levels - 1])
+        current = self._attend_band(current, attn, weights)
 
         # Reconstruct from the deepest level outward.
         for LH_out, HL_out, HH_out in reversed(details):
@@ -784,13 +909,12 @@ class KANGatedDualDomainAttention(nn.Module):
         self.in_channels = in_channels
         self.time_embedding_dim = time_embedding_dim or 0
 
-        # Make num_heads divide complex_channels; fall back to a smaller value
-        # if the per-block channel count is too small (e.g. 4 channels with
-        # num_heads=4 -> head_dim=1, OK; 2 channels with num_heads=4 -> bad).
-        nh = num_heads
-        while nh > 1 and self.complex_channels % nh != 0:
-            nh //= 2
-        self.num_heads = max(1, nh)
+        if self.complex_channels % num_heads != 0:
+            raise ValueError(
+                f"KANGatedDualDomainAttention: num_heads ({num_heads}) must divide "
+                f"complex_channels ({self.complex_channels})"
+            )
+        self.num_heads = num_heads
 
         # Token budget of the cross branch's dense attention (k-space crop and
         # image pooling). The image branch is linear and the radial branch
@@ -862,12 +986,18 @@ class KANGatedDualDomainAttention(nn.Module):
             # FiLM MLP: takes [|F(S)|, cos(arg F(S)), sin(arg F(S))] pooled
             # per coil-channel -> produces (gamma, beta) per complex channel.
             # Implemented as two real linears outputting 2*C reals each
-            # which we re-pair as complex gamma/beta.
+            # which we re-pair as complex gamma/beta. In k-space features beta is
+            # not applied (see forward), so its 2*C output rows get no gradient;
+            # the head keeps its width so checkpoints written before #3569 still load.
             self.smap_film_proj = nn.Sequential(
                 nn.Linear(3, smap_film_hidden),
                 nn.SiLU(),
                 nn.Linear(smap_film_hidden, 4 * self.complex_channels),
             )
+            # Zero last layer: gamma = 1, beta = 0 at init, so conditioning starts as identity.
+            nn.init.zeros_(self.smap_film_proj[-1].weight)
+            nn.init.zeros_(self.smap_film_proj[-1].bias)
+            mark_init_protected(self.smap_film_proj[-1], "zero FiLM: conditioning starts as identity")
         else:
             self.smap_film_proj = None
 
@@ -985,7 +1115,7 @@ class KANGatedDualDomainAttention(nn.Module):
         film_out = self.smap_film_proj(feats)  # [B, 4*C_complex]
         # Split into (gamma_real, gamma_imag, beta_real, beta_imag) and pair
         gr, gi, br, bi = film_out.chunk(4, dim=-1)
-        # Initialize to identity-ish: gamma ~= 1 + small, beta ~= 0
+        # Identity at init (zero-initialised last layer): gamma = 1, beta = 0.
         gamma = torch.complex(1.0 + gr, gi).view(-1, complex_channels, 1, 1)
         beta = torch.complex(br, bi).view(-1, complex_channels, 1, 1)
         return gamma, beta
@@ -1094,12 +1224,11 @@ class KANGatedDualDomainAttention(nn.Module):
             smap_feats = self._pull_smap_feats_from_context(B, h_complex.device)
             if smap_feats is not None:
                 gamma, beta = self._smap_film(smap_feats, self.complex_channels)
-                # FiLM: y = gamma * x + beta (broadcast over spatial dims)
-                # gamma/beta shape: [B, C, 1, 1] complex. Applied to attn_k in
-                # whatever domain it is composed (image resp. freq): gamma
-                # commutes with the FFT, beta does not — a benign learned-
-                # parameterisation difference between modes, not an inversion.
-                attn_k = attn_k * gamma + beta
+                # gamma/beta are [B, C, 1, 1]. In k-space features a per-channel constant
+                # beta is a delta at the image centre (a bright blob), so only gamma applies.
+                attn_k = attn_k * gamma
+                if self.feature_domain != "kspace":
+                    attn_k = attn_k + beta
 
         # Additive identity residual: the block refines its input rather than
         # replacing it, so gates shrinking toward 0 (KAN splines saturate more

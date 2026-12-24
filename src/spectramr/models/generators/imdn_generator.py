@@ -27,13 +27,6 @@ class IMDNBlock(nn.Module):
         kernel_size: int = 3,
         act: nn.Module = nn.ReLU(inplace=True),
     ):
-        """__init__.
-
-        Args:
-            n_feat (int): Description.
-            kernel_size (int): Description.
-            act (nn.Module): Description.
-        """
         super().__init__()
 
         self.conv1 = nn.Conv2d(n_feat, n_feat, kernel_size, padding=kernel_size // 2)
@@ -46,20 +39,7 @@ class IMDNBlock(nn.Module):
         self.act = act
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass through IMDN block.
-
-        forward method for IMDNBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass through IMDN block."""
         # First branch
         branch1 = self.act(self.conv1(x))
 
@@ -99,7 +79,7 @@ class IMDNGenerator(nn.Module, IGenerator):
         in_channels: int = 1,
         out_channels: int = 1,
         n_feat: int = 64,
-        n_blocks: int = 6,
+        num_blocks: int = 6,
         scale: int = 4,
     ):
         """Initialize IMDN generator.
@@ -108,7 +88,7 @@ class IMDNGenerator(nn.Module, IGenerator):
             in_channels: Number of input channels
             out_channels: Number of output channels
             n_feat: Number of feature channels
-            n_blocks: Number of IMDN blocks
+            num_blocks: Number of IMDN blocks
             scale: Upscaling factor
 
         """
@@ -122,7 +102,7 @@ class IMDNGenerator(nn.Module, IGenerator):
         self.conv_first = nn.Conv2d(in_channels, n_feat, 3, padding=1)
 
         # IMDN blocks
-        self.imdn_blocks = nn.ModuleList([IMDNBlock(n_feat) for _ in range(n_blocks)])
+        self.imdn_blocks = nn.ModuleList([IMDNBlock(n_feat) for _ in range(num_blocks)])
 
         # Feature fusion
         self.conv_after_body = nn.Conv2d(n_feat, n_feat, 3, padding=1)
@@ -158,20 +138,7 @@ class IMDNGenerator(nn.Module, IGenerator):
             x: Input tensor of shape [N, C, H, W]
 
         Returns:
-            Output tensor of shape [N, out_channels, H*scale, W*scale]
-
-        forward method for IMDNGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Output tensor of shape [N, out_channels, H*scale, W*scale]"""
         # Skip connection
         skip = self.skip_conv(x)
 
@@ -262,6 +229,6 @@ def create_imdn_generator(
         in_channels=in_channels,
         out_channels=out_channels,
         n_feat=n_feat,
-        n_blocks=n_blocks,
+        num_blocks=n_blocks,
         scale=scale,
     )

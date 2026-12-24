@@ -24,30 +24,56 @@ import os
 import torch
 import torch.distributed as dist
 
-from spectramr.core.topology import resolve_rank
+from spectramr.core.compute_device import resolve_torch_device
+from spectramr.core.device_backend import backend_for
+from spectramr.core.seeding import SeedPlan
+from spectramr.core.topology import (
+    resolve_local_rank,
+    resolve_local_world_size,
+    resolve_num_nodes,
+    resolve_rank,
+    resolve_world_size,
+)
+from spectramr.infrastructure.distributed.backend import runs_on_device
 from spectramr.infrastructure.logging.log_policy import (
     apply_logging_config,
     quiet_secondary_ranks,
 )
+from spectramr.pipelines.result_status import failure_reason
 
 logger = logging.getLogger(__name__)
 
 
-def _local_rank(rank: int) -> int:
-    """The rank within this node: LOCAL_RANK (torchrun), else SLURM_LOCALID (hand-rolled srun).
+def _refuse_device_index(run_device: str | torch.device) -> None:
+    """A distributed run assigns each rank its own device from its local rank, so a run that names
+    an index (``cuda:1``) could never mean what it says: refuse it, before any group exists."""
+    device = torch.device(run_device)
+    if device.index is not None:
+        raise ValueError(
+            f"run.device={str(run_device)!r} names a device index, but a distributed run assigns "
+            f"each rank its own device from its local rank. Write {device.type!r} without an index."
+        )
 
-    The global ``rank`` is the last resort and is only right on a single node; the topology
-    module reads the same two variables in the same order.
+
+def _rank_device(run_device: str | torch.device, local_rank: int) -> torch.device:
+    """The device this rank trains on: the run's device, indexed by local rank on an accelerator.
+
+    Host ranks share the one CPU, so an index is meaningless there.
     """
-    return int(os.environ.get("LOCAL_RANK", os.environ.get("SLURM_LOCALID", rank)))
+    _refuse_device_index(run_device)
+    backend = backend_for(run_device)
+    return backend.device(local_rank) if backend.is_accelerator else torch.device("cpu")
 
 
 def setup_distributed(
-    backend: str = "nccl", timeout_seconds: int | None = None
+    backend: str = "nccl",
+    timeout_seconds: int | None = None,
+    device: str | torch.device | None = None,
 ) -> tuple[int, int]:
     """Initialize the distributed process group.
 
-    Reads rank/world_size from environment variables set by torchrun.
+    Reads rank/world_size from environment variables set by torchrun. ``device`` is the run's
+    resolved device (not yet indexed); a device-tied backend binds this rank's own index of it.
 
     Returns:
         (rank, world_size) tuple.
@@ -55,23 +81,26 @@ def setup_distributed(
     Raises:
         RuntimeError: If environment variables are not set (i.e. not launched via torchrun).
     """
-    world_size = int(os.environ.get("WORLD_SIZE", "-1"))
+    world_size, world_source = resolve_world_size(os.environ)
     # The one rank rule (``core.topology.resolve_rank``): RANK, else SLURM_PROCID beside an
     # explicit WORLD_SIZE. LOCAL_RANK is not a global rank, so it is no longer a fallback.
     resolved_rank, _source = resolve_rank(os.environ)
     rank = -1 if resolved_rank is None else resolved_rank
 
-    if rank == -1 or world_size == -1:
+    if rank == -1 or world_source == "default":
         raise RuntimeError(
             "Distributed environment variables (RANK, WORLD_SIZE) not set. "
             "Launch with: torchrun --nproc_per_node=N ..."
         )
 
-    local_rank = _local_rank(rank)
-    # Only a CUDA-backed group has a device to select; ``gloo`` on a CPU host would
+    local_world_size, _ = resolve_local_world_size(os.environ, world_size)
+    local_rank, _ = resolve_local_rank(os.environ, rank, local_world_size)
+    # Only a group tied to an accelerator has a device to select; ``gloo`` on a CPU host would
     # raise here.
-    if backend.lower() == "nccl" and torch.cuda.is_available():
-        torch.cuda.set_device(local_rank)
+    rank_device = None
+    if device is not None and backend_for(device).is_accelerator and runs_on_device(backend):
+        rank_device = _rank_device(device, local_rank)
+        backend_for(rank_device).set_device(local_rank)
 
     # `device_id` BINDS the group to this rank's GPU at init. Without it every
     # device-taking collective infers a device from "the current context",
@@ -88,15 +117,13 @@ def setup_distributed(
     # `device_id`, so this must follow the backend rather than `set_device`
     # above (which the caller already scoped to the CUDA path).
     pg_kwargs: dict[str, object] = {}
-    if backend.lower() == "nccl" and torch.cuda.is_available():
-        pg_kwargs["device_id"] = torch.device("cuda", local_rank)
+    if rank_device is not None:
+        pg_kwargs["device_id"] = rank_device
 
     if timeout_seconds is not None:
         pg_kwargs["timeout"] = datetime.timedelta(seconds=timeout_seconds)
 
-    dist.init_process_group(
-        backend=backend, rank=rank, world_size=world_size, **pg_kwargs
-    )
+    dist.init_process_group(backend=backend, rank=rank, world_size=world_size, **pg_kwargs)
 
     if rank == 0:
         logger.info(
@@ -184,8 +211,55 @@ def idle_device_refusal(
     )
 
 
-def cleanup_distributed() -> None:
-    """Destroy the distributed process group."""
+class DeclaredWorldSizeError(RuntimeError):
+    """The arm declared a device or node count the launcher did not start.
+
+    ``data.loader.batch_size`` is per rank, so the global batch -- and with it the
+    arm's sample budget -- scales with the rank count. A declared count that the
+    launch contradicts would silently train a different experiment.
+    """
+
+
+def declared_world_size_refusal(
+    *,
+    declared_num_devices: int | None,
+    declared_num_nodes: int | None,
+    local_world_size: int,
+    num_nodes: int,
+) -> str | None:
+    """Return the refusal message, or ``None`` when the launch matches the YAML.
+
+    ``None`` for a declared value means the YAML did not author it; such an arm
+    keeps the observed-count behaviour. Pure so every branch is testable without a
+    process group.
+    """
+    problems = []
+    if declared_num_devices is not None and declared_num_devices != local_world_size:
+        problems.append(
+            f"parallel.num_devices={declared_num_devices} but torchrun started "
+            f"{local_world_size} rank(s) on this node"
+        )
+    if declared_num_nodes is not None and declared_num_nodes != num_nodes:
+        problems.append(
+            f"parallel.num_nodes={declared_num_nodes} but the launch spans {num_nodes} node(s)"
+        )
+    if not problems:
+        return None
+    return (
+        "; ".join(problems) + ".\n"
+        "data.loader.batch_size is per rank, so this launch would train a different "
+        "global batch and sample budget than the arm declares.\n"
+        "Fix the allocation (campaign slurm_defaults.gpus / --gpus) or the arm's "
+        "parallel.num_devices / num_nodes."
+    )
+
+
+def cleanup_distributed(*, failed: bool = False) -> None:
+    """Destroy the process group, unless this rank ``failed``: the teardown waits for collectives
+    its peers are still in, so the run would hang instead of exiting for torchrun to reap."""
+    if failed:
+        logger.error("[DDP] Rank failed; leaving the process group to torchrun.")
+        return
     if dist.is_initialized():
         dist.destroy_process_group()
         logger.info("[DDP] Process group destroyed.")
@@ -197,6 +271,7 @@ def run_distributed_training(
     resume_path: str | None = None,
     overrides: list[str] | None = None,
     validate_only: bool = False,
+    frozen_config: bool = False,
 ) -> dict:
     """Main distributed training function invoked by each torchrun worker.
 
@@ -214,6 +289,8 @@ def run_distributed_training(
         overrides: Optional list of ``KEY=VALUE`` config override strings.
         validate_only: One validation pass on the resumed weights and no
             optimizer step (``spectramr train-distributed --validate-only``).
+        frozen_config: Build the settings from the resolved config of the run
+            ``resume_path`` belongs to instead of ``config_path`` (a re-grade).
     """
     # Backend is resolved from the config AFTER it loads, so parallel.backend
     # can win. The process group therefore starts below, not here.
@@ -227,9 +304,14 @@ def run_distributed_training(
     quiet_secondary_ranks()
 
     try:
+        from spectramr.accelerator import (
+            initialize_accelerator,
+            resolved_enable_cudnn,
+            resolved_fp32_precision,
+        )
         from spectramr.config.settings import TrainingSettings
         from spectramr.core.execution_ledger import ExecutionLedger
-        from spectramr.pipelines.train import run_training_pipeline
+        from spectramr.pipelines.training import run_training_pipeline
 
         # Arm the ledger BEFORE the config loads, exactly as the single-process
         # entry points in ``main.py`` do. It records the substitutions made
@@ -243,10 +325,18 @@ def run_distributed_training(
         # ContextVar, each rank is its own interpreter, and the rank is not
         # known here anyway (``setup_distributed`` runs below, because the
         # backend it needs comes from the config this line is about to load).
-        ExecutionLedger.begin_run(source=str(config_path))
+        ledger = ExecutionLedger.begin_run(source=str(config_path))
 
         # Load config (all ranks load the same config)
-        settings = TrainingSettings.from_yaml(config_path)
+        if frozen_config:
+            from spectramr.infrastructure.validation.resolved_config_rebuild import (
+                regrade_settings,
+            )
+
+            settings, artifact = regrade_settings(resume_path)
+            ledger.source = str(artifact)
+        else:
+            settings = TrainingSettings.from_yaml(config_path)
         apply_logging_config(settings.logging)
 
         # Apply overrides. Import from the config layer (rightward), NOT from
@@ -256,6 +346,7 @@ def run_distributed_training(
             from spectramr.config.overrides import apply_overrides
 
             settings = apply_overrides(settings, overrides)
+            apply_logging_config(settings.logging)
 
         # parallel.backend is the SSOT; --backend wins only when explicitly
         # typed (its argparse default is None, which is what makes "the user
@@ -264,11 +355,22 @@ def run_distributed_training(
             resolve_distributed_backend,
         )
 
-        resolved_backend, backend_source = resolve_distributed_backend(settings, backend)
+        # The run's device is resolved once, here: the backend check, the rank's binding and
+        # the accelerator setup below all follow it (``run.device: cpu`` on a GPU node stays CPU).
+        run_device = resolve_torch_device(
+            getattr(getattr(settings, "run", None), "device", None),
+            pipeline="train",
+            source="train-distributed",
+        ).device
+        _refuse_device_index(run_device)
+        resolved_backend, backend_source = resolve_distributed_backend(
+            settings, backend, device=run_device
+        )
         declared_parallel = getattr(settings, "parallel", None)
         rank, world_size = setup_distributed(
             backend=resolved_backend,
             timeout_seconds=getattr(declared_parallel, "timeout_seconds", None),
+            device=run_device,
         )
         logger.info("[DDP] backend=%s (source=%s)", resolved_backend, backend_source)
 
@@ -280,9 +382,8 @@ def run_distributed_training(
         # `strategy: 'deepspeed'` unreachable from `train-distributed`: the
         # declaration was overwritten before dispatch ever saw it.
         #
-        # `num_devices`/`num_nodes` ARE overwritten, because those are observed
-        # facts about the launcher, not user declarations. `strategy` is a
-        # declaration.
+        # `num_devices`/`num_nodes` are checked against the launch when the YAML
+        # authors them, then overwritten with the observed counts below.
         parallel = getattr(settings, "parallel", None)
         declared = parallel.strategy if parallel is not None else "none"
         if declared == "none":
@@ -301,7 +402,7 @@ def run_distributed_training(
 
         # WORLD_SIZE is global; LOCAL_WORLD_SIZE is per node. The old code set
         # num_devices=world_size, which is wrong on any multi-node run.
-        local_world_size = int(os.environ.get("LOCAL_WORLD_SIZE", world_size))
+        local_world_size, _ = resolve_local_world_size(os.environ, world_size)
 
         # Refuse a launch that leaves allocated GPUs idle -- BEFORE the
         # model_copy below, which overwrites `num_devices` with the observed
@@ -318,15 +419,15 @@ def run_distributed_training(
         # The two GPU facts come from `core.resources`, the same implementation
         # `RunTopology` stamps into provenance -- so the number a reader sees in
         # the artifact and the number this refusal was decided on are one number.
-        # `resolve_run_topology()` is deliberately NOT called: the rank counts are
-        # already in hand here, and re-validating the whole environment would make
-        # an unrelated inconsistency fail in a new place.
+        # The rank counts come from `core.topology`'s own rules (world size, ranks per node,
+        # node count), not a private re-read of the environment, so this refusal and the
+        # topology stamped into provenance cannot disagree about a hand-rolled `srun`.
         from spectramr.core.resources import (
             allocated_gpus_per_node,
             visible_gpu_count,
         )
 
-        _num_nodes = max(1, world_size // max(1, local_world_size))
+        _num_nodes, _ = resolve_num_nodes(os.environ, world_size, local_world_size)
         _allocated, _alloc_source = allocated_gpus_per_node(_num_nodes)
         _visible = visible_gpu_count()
         # A DIRECT read, not `getattr(..., False)`: `parallel` is provably a
@@ -360,32 +461,54 @@ def run_distributed_training(
                 _alloc_source,
             )
 
+        # `model_fields_set` tells an authored count from the schema default.
+        _authored = parallel.model_fields_set
+        _mismatch = declared_world_size_refusal(
+            declared_num_devices=parallel.num_devices if "num_devices" in _authored else None,
+            declared_num_nodes=parallel.num_nodes if "num_nodes" in _authored else None,
+            local_world_size=local_world_size,
+            num_nodes=_num_nodes,
+        )
+        if _mismatch is not None:
+            raise DeclaredWorldSizeError(_mismatch)
+
         settings = settings.model_copy(
             update={
                 "parallel": parallel.model_copy(
                     update={
                         "num_devices": local_world_size,
-                        "num_nodes": max(1, world_size // max(1, local_world_size)),
+                        "num_nodes": _num_nodes,
+                        # The applied backend, so the artifact never says 'nccl' for a gloo run.
+                        "backend": resolved_backend,
                     }
                 )
             }
         )
 
         # Determine device for this rank
-        local_rank = _local_rank(rank)
-        device = f"cuda:{local_rank}"
+        local_rank, _ = resolve_local_rank(os.environ, rank, local_world_size)
+        # The post-override cuDNN/determinism flags and the rank's device check, once per rank.
+        device = initialize_accelerator(
+            str(_rank_device(run_device, local_rank)),
+            SeedPlan.from_settings(settings, rank),
+            enable_cudnn=resolved_enable_cudnn(settings),
+            **resolved_fp32_precision(settings),
+            pipeline="train",
+        )
 
         result = run_training_pipeline(
             settings,
-            device=device,
+            device=str(device),
             resume_path=resume_path,
             validate_only=validate_only,
         )
 
-        return result
-
-    finally:
-        cleanup_distributed()
+    except BaseException:
+        cleanup_distributed(failed=True)
+        raise
+    # The pipeline returns most failures instead of raising them.
+    cleanup_distributed(failed=failure_reason(result) is not None)
+    return result
 
 
 def main() -> None:

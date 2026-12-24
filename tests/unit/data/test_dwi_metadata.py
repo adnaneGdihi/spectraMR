@@ -7,14 +7,12 @@ from pathlib import Path
 
 import pytest
 import torch
-import torchio as tio
 
-from spectramr.data.transforms import dwi_metadata
-from spectramr.data.transforms.dwi_metadata import (
-    LoadDWIMetadata,
-    parse_bval_file,
-    parse_bvec_file,
-)
+from spectramr.data import scan_sidecars
+import spectramr.data.plane as tio
+from spectramr.data.scan_sidecars import parse_bval_file, parse_bvec_file
+from spectramr.data.plane.project import dwi_metadata
+from spectramr.data.plane.project.dwi_metadata import LoadDWIMetadata
 
 
 def test_docstring_names_the_real_b_value_consumer() -> None:
@@ -67,15 +65,13 @@ def test_parse_bvec_rejects_ragged_columns(tmp_path: Path) -> None:
 
 def _make_dwi_subject_with_sidecars(tmp_path: Path) -> tio.Subject:
     """Write a NIfTI + .bval/.bvec sidecars and return the Subject."""
-    try:
-        import nibabel as nib
-        import numpy as np
-    except ImportError:
-        pytest.skip("nibabel not installed")
+    import numpy as np
+
+    from tests.utils import nifti_fixture as nii
 
     img_path = tmp_path / "sub-001_dwi.nii.gz"
-    nib.save(  # type: ignore[no-untyped-call]
-        nib.Nifti1Image(np.zeros((4, 4, 2, 5), dtype=np.float32), affine=np.eye(4)),
+    nii.save(  # type: ignore[no-untyped-call]
+        nii.Nifti1Image(np.zeros((4, 4, 2, 5), dtype=np.float32), affine=np.eye(4)),
         str(img_path),
     )
     (tmp_path / "sub-001_dwi.bval").write_text("0 1000 1000 2000 2000\n")
@@ -97,14 +93,12 @@ def test_dwi_loader_attaches_b_values_and_vectors_as_tensors(tmp_path: Path) -> 
 
 
 def test_dwi_loader_strict_raises_on_missing_sidecars(tmp_path: Path) -> None:
-    try:
-        import nibabel as nib
-        import numpy as np
-    except ImportError:
-        pytest.skip("nibabel not installed")
+    import numpy as np
+
+    from tests.utils import nifti_fixture as nii
     img_path = tmp_path / "sub-002_dwi.nii.gz"
-    nib.save(  # type: ignore[no-untyped-call]
-        nib.Nifti1Image(np.zeros((4, 4, 2, 1), dtype=np.float32), affine=np.eye(4)),
+    nii.save(  # type: ignore[no-untyped-call]
+        nii.Nifti1Image(np.zeros((4, 4, 2, 1), dtype=np.float32), affine=np.eye(4)),
         str(img_path),
     )
     # No .bval or .bvec written.
@@ -114,14 +108,12 @@ def test_dwi_loader_strict_raises_on_missing_sidecars(tmp_path: Path) -> None:
 
 
 def test_dwi_loader_lenient_skips_when_sidecars_missing(tmp_path: Path) -> None:
-    try:
-        import nibabel as nib
-        import numpy as np
-    except ImportError:
-        pytest.skip("nibabel not installed")
+    import numpy as np
+
+    from tests.utils import nifti_fixture as nii
     img_path = tmp_path / "sub-003_dwi.nii.gz"
-    nib.save(  # type: ignore[no-untyped-call]
-        nib.Nifti1Image(np.zeros((4, 4, 2, 1), dtype=np.float32), affine=np.eye(4)),
+    nii.save(  # type: ignore[no-untyped-call]
+        nii.Nifti1Image(np.zeros((4, 4, 2, 1), dtype=np.float32), affine=np.eye(4)),
         str(img_path),
     )
     subj = tio.Subject(input=tio.ScalarImage(str(img_path)))
@@ -141,14 +133,12 @@ def test_dwi_loader_no_path_returns_unchanged() -> None:
 
 
 def test_dwi_loader_strict_raises_on_inconsistent_lengths(tmp_path: Path) -> None:
-    try:
-        import nibabel as nib
-        import numpy as np
-    except ImportError:
-        pytest.skip("nibabel not installed")
+    import numpy as np
+
+    from tests.utils import nifti_fixture as nii
     img_path = tmp_path / "sub-004_dwi.nii.gz"
-    nib.save(  # type: ignore[no-untyped-call]
-        nib.Nifti1Image(np.zeros((4, 4, 2, 5), dtype=np.float32), affine=np.eye(4)),
+    nii.save(  # type: ignore[no-untyped-call]
+        nii.Nifti1Image(np.zeros((4, 4, 2, 5), dtype=np.float32), affine=np.eye(4)),
         str(img_path),
     )
     (tmp_path / "sub-004_dwi.bval").write_text("0 1000 1000\n")  # 3 b-values
@@ -165,15 +155,13 @@ def test_dwi_loader_strict_raises_on_inconsistent_lengths(tmp_path: Path) -> Non
 
 def _write_dwi_files(tmp_path: Path, stem: str = "sub-001_dwi") -> Path:
     """Write a 4-D NIfTI plus its .bval/.bvec siblings; return the image path."""
-    try:
-        import nibabel as nib
-        import numpy as np
-    except ImportError:
-        pytest.skip("nibabel not installed")
+    import numpy as np
+
+    from tests.utils import nifti_fixture as nii
 
     img_path = tmp_path / f"{stem}.nii.gz"
-    nib.save(  # type: ignore[no-untyped-call]
-        nib.Nifti1Image(np.zeros((4, 4, 2, 5), dtype=np.float32), affine=np.eye(4)),
+    nii.save(  # type: ignore[no-untyped-call]
+        nii.Nifti1Image(np.zeros((4, 4, 2, 5), dtype=np.float32), affine=np.eye(4)),
         str(img_path),
     )
     (tmp_path / f"{stem}.bval").write_text("0 1000 1000 2000 2000\n")
@@ -181,7 +169,7 @@ def _write_dwi_files(tmp_path: Path, stem: str = "sub-001_dwi") -> Path:
     return img_path
 
 
-@pytest.mark.parametrize("path_key", dwi_metadata._SUBJECT_PATH_KEYS)
+@pytest.mark.parametrize("path_key", scan_sidecars._SUBJECT_PATH_KEYS)
 def test_every_recorded_source_path_key_resolves(tmp_path: Path, path_key: str) -> None:
     """Parametrised over the whole lookup, not one example of it.
 
@@ -194,7 +182,7 @@ def test_every_recorded_source_path_key_resolves(tmp_path: Path, path_key: str) 
         input=tio.ScalarImage(tensor=torch.zeros(1, 2, 2, 1)),
         **{path_key: str(img_path)},
     )
-    assert dwi_metadata._find_image_path(subj) == img_path
+    assert scan_sidecars.dwi_image_path(subj) == img_path
 
     out = LoadDWIMetadata(strict=True)(subj)
     assert out["n_directions"] == 5
@@ -208,7 +196,7 @@ def test_image_path_still_wins_over_a_recorded_key(tmp_path: Path) -> None:
         input=tio.ScalarImage(str(real)),
         source_path=str(tmp_path / "does_not_exist.nii.gz"),
     )
-    assert dwi_metadata._find_image_path(subj) == real
+    assert scan_sidecars.dwi_image_path(subj) == real
 
 
 def test_strict_raises_when_no_source_can_be_resolved() -> None:
@@ -241,7 +229,7 @@ def test_lenient_mode_warns_rather_than_returning_in_silence(
 ) -> None:
     """Both lenient branches used to `return subject` with no log line at all."""
     (tmp_path / "unpaired.nii.gz").write_bytes(b"placeholder")
-    with caplog.at_level(logging.WARNING, logger=dwi_metadata.__name__):
+    with caplog.at_level(logging.WARNING, logger=scan_sidecars.__name__):
         out = LoadDWIMetadata(strict=False)(make_subject(tmp_path))
     assert "b_values" not in out
     assert any(expected in r.message for r in caplog.records), (
@@ -252,15 +240,13 @@ def test_lenient_mode_warns_rather_than_returning_in_silence(
 
 def test_missing_sidecar_message_names_which_one(tmp_path: Path) -> None:
     """'.bval and .bvec are missing' and 'the .bvec is missing' are different bugs."""
-    try:
-        import nibabel as nib
-        import numpy as np
-    except ImportError:
-        pytest.skip("nibabel not installed")
+    import numpy as np
+
+    from tests.utils import nifti_fixture as nii
 
     img_path = tmp_path / "half_dwi.nii.gz"
-    nib.save(  # type: ignore[no-untyped-call]
-        nib.Nifti1Image(np.zeros((4, 4, 2, 5), dtype=np.float32), affine=np.eye(4)),
+    nii.save(  # type: ignore[no-untyped-call]
+        nii.Nifti1Image(np.zeros((4, 4, 2, 5), dtype=np.float32), affine=np.eye(4)),
         str(img_path),
     )
     (tmp_path / "half_dwi.bval").write_text("0 1000\n")  # .bvec deliberately absent

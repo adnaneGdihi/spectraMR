@@ -103,11 +103,22 @@ def test_a_signal_tail_in_the_outer_band_shows_in_the_correlation() -> None:
     assert noise_signal_correlation(cov, noise) > 0.9
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_masks_are_built_on_the_support_device_without_a_host_copy() -> None:
+    # spectramr_io's argsort runs CPU and CUDA only, so the device check needs a real GPU.
     total, centre = line_budget(W, 4.0, 0.125)
-    support = torch.ones(2, W, dtype=torch.bool, device="meta")
-    masks = random_line_masks(2, W, total, centre, torch.Generator().manual_seed(0), support)
-    assert masks.device.type == "meta" and masks.shape == (2, W)
+    support = torch.ones(2, W, dtype=torch.bool, device="cuda")
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        masks = random_line_masks(2, W, total, centre, torch.Generator().manual_seed(0), support)
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    assert masks.device.type == "cuda" and masks.shape == (2, W)
+    cpu = random_line_masks(
+        2, W, total, centre, torch.Generator().manual_seed(0), support.cpu()
+    )
+    assert torch.equal(masks.cpu(), cpu)  # the pinned copy carries the same draws
 
 
 def _prior(noise: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -146,3 +157,31 @@ def test_variance_rollout_picks_the_largest_posterior_variance() -> None:
     mask = variance_rollout(cov, noise, seed, 3)
     var = torch.linalg.inv(torch.linalg.inv(cov) + torch.diag(seed.double() / noise)).diagonal()
     assert mask[int(var.masked_fill(seed, -torch.inf).argmax())]
+
+
+def test_random_line_masks_pick_through_spectramr_io_like_torch() -> None:
+    from spectramr.infrastructure.training.strategies.ib_acquisition_policy import (
+        centre_mask,
+        random_line_masks,
+    )
+    from tests.utils.select_spy import observe_select
+
+    with observe_select() as calls:
+        got = random_line_masks(3, 16, 6, 2, torch.Generator().manual_seed(4))
+    assert calls == ["select:argsort"]
+    seed = centre_mask(16, 2)
+    draws = torch.rand(3, 16, generator=torch.Generator().manual_seed(4))
+    draws = draws.masked_fill(seed, 3.0)
+    want = seed.unsqueeze(0).repeat(3, 1).scatter_(1, draws.argsort(dim=1)[:, :4], True)
+    assert torch.equal(got, want)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_centre_mask_is_built_on_the_requested_device() -> None:
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        got = centre_mask(W, 4, torch.device("cuda"))
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    assert got.device.type == "cuda" and torch.equal(got.cpu(), centre_mask(W, 4))

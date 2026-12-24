@@ -2,6 +2,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from spectramr.core.compute_device import resolve_torch_device
+
 # --- Refactored Imports ---
 # Use centralized, robust components from diffusion_parts and unet_parts
 try:
@@ -19,7 +21,6 @@ class SwinScoreDiffusion(ScoreBasedDiffusion):
     """
 
     def __init__(self, *args, **kwargs):
-        """__init__."""
         super().__init__(*args, **kwargs)
         # Remove degrees_of_freedom parameter as we're using Gaussian noise
 
@@ -132,10 +133,8 @@ def create_swin_diffusion_model(
         k: v for k, v in kwargs.items() if k not in ["use_layer_norm_unet"]
     }  # Keep layer norm params
 
-    device = filtered_kwargs.pop(
-        "device",
-        "cuda" if torch.cuda.is_available() else "cpu",
-    )
+    requested = filtered_kwargs.pop("device", None)
+    device = resolve_torch_device(None if requested is None else str(requested), pipeline="train", source="create_swin_diffusion(device=)").device
 
     # Filter out model-specific parameters that the diffusion process doesn't
     # need
@@ -160,7 +159,7 @@ def create_swin_diffusion_model(
     model = SwinHybridUNet(
         in_channels=in_channels,
         out_channels=out_channels,
-        time_dim=time_dim,
+        time_embedding_dim=time_dim,
         **filtered_kwargs,
     ).to(device)
 

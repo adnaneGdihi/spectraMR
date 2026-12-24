@@ -46,6 +46,7 @@ def test_validation_step_unpacks_training_batch() -> None:
     s.snapshot_source = lambda phase: nullcontext()
     s._capture_model_output = lambda **kw: nullcontext()
     s.env = SimpleNamespace(generator=None)
+    s.device = torch.device("cpu")
 
     def _losses(input_batch, target_batch, epoch):
         seen.update(input=input_batch, target=target_batch)

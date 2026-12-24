@@ -57,15 +57,5 @@ def test_adapter_silent_on_legacy_by_default() -> None:
         _Builder("CFG")  # type: ignore[arg-type]  # must not raise
 
 
-def test_adapter_warn_opt_in() -> None:
-    class _WBuilder:
-        @accepts_builder_context(warn=True)
-        def __init__(self, ctx: BuilderContext) -> None:
-            self.ctx = ctx
-
-    with pytest.warns(DeprecationWarning):
-        _WBuilder("CFG")  # type: ignore[arg-type]
-
-
 def test_adapter_marker_present() -> None:
     assert getattr(_Builder.__init__, "__accepts_builder_context__", False) is True

@@ -21,7 +21,6 @@ Companion to ``test_provenance_2026_06.py`` (the original git/env/config suite).
 from __future__ import annotations
 
 import json
-import logging
 from datetime import datetime
 from types import SimpleNamespace
 
@@ -46,7 +45,8 @@ _ALLOC_ENV = (
 
 @pytest.fixture
 def no_scheduler(monkeypatch):
-    """Clear every scheduler var so a real SLURM shell can't skew assertions."""
+    """Clear the scheduler vars and the cgroup limit, so a real job can't skew assertions."""
+    monkeypatch.setattr(prov, "_cgroup_memory_limit_gb", lambda: None)
     for key in _ALLOC_ENV:
         monkeypatch.delenv(key, raising=False)
     return monkeypatch
@@ -160,26 +160,12 @@ def test_memory_resources_derives_from_mem_per_cpu(no_scheduler):
     assert prov.memory_resources()["allocated_gb"] == 32.0
 
 
-# The cgroup/CPU probes moved to ``spectramr.core.resources`` so that the numbers
+# The CPU probes live in ``spectramr.core.resources`` so that the numbers
 # stamped into provenance and the numbers the dataloader-worker clamp decides on
 # come from one implementation. These tests therefore patch the CORE module: the
 # function bodies resolve ``read_first_line`` in their own module globals, so
 # patching ``prov`` here would leave the real filesystem probe running and the
 # assertions would silently describe the host rather than the fixture.
-def test_cgroup_memory_limit_ignores_unlimited_sentinels(monkeypatch):
-    """cgroup v2 writes ``max``; v1 writes a near-2^63 int. Neither is a limit."""
-    monkeypatch.setattr(res, "read_first_line", lambda path: "max")
-    assert res.cgroup_memory_limit_gb() is None
-
-    monkeypatch.setattr(res, "read_first_line", lambda path: str(2**63 - 1))
-    assert res.cgroup_memory_limit_gb() is None
-
-
-def test_cgroup_memory_limit_reads_real_limit(monkeypatch):
-    monkeypatch.setattr(res, "read_first_line", lambda path: str(8 * 1024**3))
-    assert res.cgroup_memory_limit_gb() == 8.0
-
-
 def test_cgroup_cpu_quota_v2_and_unlimited(monkeypatch):
     """``cpu.max`` is ``"<quota> <period>"`` — 800000/100000 == 8 cores."""
     monkeypatch.setattr(
@@ -337,12 +323,21 @@ def test_runtime_environment_probes_torch_once(monkeypatch):
     assert len(calls) == 1
 
 
+def test_torch_runtime_stamps_cudnn_enabled(monkeypatch):
+    import torch
+
+    monkeypatch.setattr(torch.backends.cudnn, "enabled", False)
+    assert prov.torch_runtime()["cudnn_enabled"] is False
+    monkeypatch.setattr(torch.backends.cudnn, "enabled", True)
+    assert prov.torch_runtime()["cudnn_enabled"] is True
+
+
 def test_collect_run_provenance_stamps_node_hardware():
     config = SimpleNamespace(
         data=SimpleNamespace(batch_size=2),
         optimization=SimpleNamespace(gradient_accumulation_steps=1),
         model=SimpleNamespace(model_type="unet"),
-        training=SimpleNamespace(training_mode="reconstruction"),
+        training=SimpleNamespace(strategy_class=None, training_mode="reconstruction"),
         model_dump=lambda mode="json": {"a": 1},
     )
     rec = prov.collect_run_provenance(config, seed=7, device="cpu", run_name="r")
@@ -357,7 +352,7 @@ def _min_config() -> SimpleNamespace:
         data=SimpleNamespace(batch_size=1),
         optimization=SimpleNamespace(gradient_accumulation_steps=1),
         model=SimpleNamespace(model_type="unet"),
-        training=SimpleNamespace(training_mode="reconstruction"),
+        training=SimpleNamespace(strategy_class=None, training_mode="reconstruction"),
         model_dump=lambda mode="json": {"a": 1},
     )
 
@@ -378,6 +373,14 @@ def test_collect_run_provenance_omits_the_snapshot_outside_an_array(monkeypatch)
     assert "dispatch_snapshot" not in rec
 
 
+def test_collect_run_provenance_stamps_the_declared_cohort():
+    declared = _min_config()
+    declared.workflow = SimpleNamespace(cohort=SimpleNamespace(value="kspace_filling"))
+    rec = prov.collect_run_provenance(declared, seed=1, device="cpu", run_name="r")
+    assert rec["cohort"] == "kspace_filling"
+    assert prov.collect_run_provenance(_min_config(), seed=1, device="cpu", run_name="r")["cohort"] is None
+
+
 def test_provenance_record_is_json_serialisable():
     """``provenance.json`` is written with ``json.dumps`` — a torch ``uuid``
     object or a numpy scalar leaking into the record would break the stamp."""
@@ -385,7 +388,7 @@ def test_provenance_record_is_json_serialisable():
         data=SimpleNamespace(batch_size=1),
         optimization=SimpleNamespace(gradient_accumulation_steps=1),
         model=SimpleNamespace(model_type="unet"),
-        training=SimpleNamespace(training_mode="reconstruction"),
+        training=SimpleNamespace(strategy_class=None, training_mode="reconstruction"),
         model_dump=lambda mode="json": {"a": 1},
     )
     rec = prov.collect_run_provenance(
@@ -407,7 +410,7 @@ def test_slurm_block_captures_allocation_fields(no_scheduler):
         data=SimpleNamespace(batch_size=1),
         optimization=SimpleNamespace(gradient_accumulation_steps=1),
         model=SimpleNamespace(model_type="unet"),
-        training=SimpleNamespace(training_mode="reconstruction"),
+        training=SimpleNamespace(strategy_class=None, training_mode="reconstruction"),
         model_dump=lambda mode="json": {"a": 1},
     )
     slurm = prov.collect_run_provenance(config, seed=1, device="cpu", run_name="r")["slurm"]
@@ -752,7 +755,7 @@ def test_collect_run_provenance_stamps_resolved_lr_schedule():
             warmup_steps=0,
         ),
         model=SimpleNamespace(model_type="kspace_cold_diffusion"),
-        training=SimpleNamespace(training_mode="diffusion", max_iterations=30000),
+        training=SimpleNamespace(strategy_class=None, training_mode="diffusion", max_iterations=30000),
         model_dump=lambda mode="json": {"a": 1},
     )
     rec = prov.collect_run_provenance(config, seed=7, device="cpu", run_name="r")
@@ -766,7 +769,7 @@ def test_collect_run_provenance_records_absent_scheduler():
         data=SimpleNamespace(batch_size=2),
         optimization=SimpleNamespace(gradient_accumulation_steps=1, scheduler=None),
         model=SimpleNamespace(model_type="unet"),
-        training=SimpleNamespace(training_mode="reconstruction", max_iterations=100),
+        training=SimpleNamespace(strategy_class=None, training_mode="reconstruction", max_iterations=100),
         model_dump=lambda mode="json": {"a": 1},
     )
     rec = prov.collect_run_provenance(config, seed=1, device="cpu", run_name="r")
@@ -781,9 +784,15 @@ def test_collect_run_provenance_stamps_cold_diffusion_supervision_regime():
         optimization=SimpleNamespace(gradient_accumulation_steps=1, scheduler=None),
         model=SimpleNamespace(
             model_type="kspace_cold_diffusion",
-            model_kwargs={"output_kspace_clip_reference": "band_local"},
+            model_kwargs={
+                "output_kspace_clip_reference": "band_local",
+                "output_residual": "input",
+                "legacy_checkpoint_timesteps": 29,
+                "legacy_checkpoint_markers": {"output_residual": "input"},
+            },
         ),
         training=SimpleNamespace(
+            strategy_class=None,
             training_mode="diffusion",
             max_iterations=30000,
             diffusion=SimpleNamespace(degradation_source="input"),
@@ -794,7 +803,68 @@ def test_collect_run_provenance_stamps_cold_diffusion_supervision_regime():
     assert rec["cold_diffusion"] == {
         "degradation_source": "input",
         "clip_reference": "band_local",
+        "output_residual": "input",
+        "legacy_checkpoint_timesteps": 29,
+        "cross_horizon_weights": "refuse",
+        "legacy_checkpoint_markers": {"output_residual": "input"},
+        "kspace_pe_gap_rule": "family",
+        "conditioning_maps_source": "measured_input",
+        "conditioning_maps_calibration": {
+            "region": "full_input_acs",
+            "method": "power_iter",
+            "acs_size": 24,
+            "kernel_size": 6,
+        },
     }
+
+
+def test_the_conditioning_map_source_is_stamped_only_where_maps_are_calibrated():
+    """Runs calibrated from the target (before #3781) are not comparable on any
+    SENSE-combined metric; the stamp is what tells them apart."""
+    from spectramr.models.diffusion.reverse_path import CONDITIONING_MAPS_SOURCE
+
+    regime = SimpleNamespace(degradation_source="input")
+    rec = prov.collect_run_provenance(_kspace_config({}, regime), seed=1, device="cpu", run_name="r")
+    assert rec["cold_diffusion"]["conditioning_maps_source"] == CONDITIONING_MAPS_SOURCE
+    assert rec["cold_diffusion"]["conditioning_maps_calibration"]["region"] == "full_input_acs"
+    # A k-space generator under another strategy calibrates nothing.
+    no_regime = prov.collect_run_provenance(_kspace_config({}), seed=1, device="cpu", run_name="r")
+    assert "conditioning_maps_source" not in no_regime["cold_diffusion"]
+    image = _kspace_config({}, regime)
+    image.model.model_type = "unet"
+    rec = prov.collect_run_provenance(image, seed=1, device="cpu", run_name="r")
+    assert "conditioning_maps_source" not in rec["cold_diffusion"]
+
+
+def _kspace_config(model_kwargs: dict, diffusion: object = None) -> SimpleNamespace:
+    return SimpleNamespace(
+        data=SimpleNamespace(batch_size=2),
+        optimization=SimpleNamespace(gradient_accumulation_steps=1, scheduler=None),
+        model=SimpleNamespace(model_type="kspace_cold_diffusion", model_kwargs=model_kwargs),
+        training=SimpleNamespace(strategy_class=None, training_mode="calibration", max_iterations=10, diffusion=diffusion),
+        model_dump=lambda mode="json": {"a": 1},
+    )
+
+
+@pytest.mark.parametrize(
+    ("model_kwargs", "rule"), [({"kspace_pe_gap_rule": "column"}, "column"), ({}, "family")]
+)
+def test_collect_run_provenance_stamps_the_pe_gap_rule(model_kwargs, rule):
+    config = _kspace_config(model_kwargs, SimpleNamespace(degradation_source="input"))
+    rec = prov.collect_run_provenance(config, seed=1, device="cpu", run_name="r")
+    assert rec["cold_diffusion"]["kspace_pe_gap_rule"] == rule
+
+
+def test_the_pe_gap_rule_reaches_a_kspace_run_without_a_diffusion_block():
+    """The conformal arms build the k-space generator but declare no ``training.diffusion``."""
+    config = _kspace_config({"kspace_pe_gap_rule": "column"})
+    rec = prov.collect_run_provenance(config, seed=1, device="cpu", run_name="r")
+    assert rec["cold_diffusion"] == {"kspace_pe_gap_rule": "column"}
+    other = _kspace_config({})
+    other.model.model_type = "unet"
+    assert "cold_diffusion" not in prov.collect_run_provenance(
+        other, seed=1, device="cpu", run_name="r"
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -889,6 +959,7 @@ def test_parallel_line_quiet_when_declaration_matches_launch(no_launcher):
 def test_parallel_provenance_is_stamped_into_the_record(no_launcher):
     config = _cfg("deepspeed")
     config.model = SimpleNamespace(model_type="unet", model_kwargs={})
+    config.training.strategy_class = None
     config.training.training_mode = "gan"
     config.training.diffusion = None
     config.optimization.scheduler = None
@@ -982,102 +1053,87 @@ def test_startup_summary_never_raises_on_a_broken_config():
 
 
 class TestWorkerDecisionsReachDisk:
-    """The clamp lowers ``num_workers``; provenance has to say so.
+    """``worker_provenance`` reads the director's record; it never re-derives it.
 
-    From this release the count a YAML declares and the count that runs can
-    differ. The record is re-derived from the same pure ``clamp_worker_count``
-    the director calls rather than threaded up through four transient builders,
-    so these tests pin that the re-derivation asks the *same question* — same
-    declared values, same topology — and stays quiet while doing it.
+    ``DataPipelineDirector.worker_decisions`` is the one owner of the worker count
+    and persistence each loader was built with. Provenance copies it, so a config
+    that says one thing cannot make the record say another.
     """
 
     @staticmethod
-    def _topology(*, world_size: int, local_world_size: int, cpus: float | None):
+    def _record(*, train_workers: int, train_persistent: bool, reason=None):
+        return {
+            "train": {
+                "declared": 8,
+                "workers": train_workers,
+                "reserved_cores": 2,
+                "clamped": train_workers < 8,
+                "persistent": train_persistent,
+                "persistent_reason": reason,
+                "multiprocessing_context": "forkserver",
+                "worker_timeout_s": 1800.0,
+            },
+            "val": {"declared": 0, "workers": 0, "persistent": False},
+        }
+
+    def test_planted_director_record_wins_over_the_config(self):
+        # Planted: the director recorded a non-persistent queue loader; a config that
+        # says persistent_workers=True must not leak into the provenance.
+        config = SimpleNamespace(
+            data=SimpleNamespace(loader=SimpleNamespace(persistent_workers=True, num_workers=8))
+        )
+        record = prov.worker_provenance(
+            self._record(
+                train_workers=2, train_persistent=False, reason="queue_rebuilds_subject_loader"
+            )
+        )
+        assert config.data.loader.persistent_workers is True
+        assert record["train"]["persistent"] is False
+        assert record["train"]["persistent_reason"] == "queue_rebuilds_subject_loader"
+        assert record["train"]["workers"] == 2
+
+    def test_copies_the_record_without_aliasing_it(self):
+        decisions = self._record(train_workers=4, train_persistent=True)
+        record = prov.worker_provenance(decisions)
+        assert record == decisions
+        record["train"]["workers"] = 99
+        assert decisions["train"]["workers"] == 4
+
+    def test_no_record_yields_an_empty_block(self):
+        assert prov.worker_provenance(None) == {}
+        assert prov.worker_provenance({}) == {}
+
+    def test_the_run_record_carries_no_second_worker_derivation(self, monkeypatch):
+        # collect_run_provenance runs before the environment exists; the worker block
+        # is stamped by train.py after the build, from the environment's record.
+        monkeypatch.setattr(
+            "spectramr.core.topology.resolve_run_topology",
+            lambda: TestWorkerDecisionsReachDisk._topology(),
+        )
+        loader = SimpleNamespace(
+            num_workers=8,
+            persistent_workers=True,
+            reserved_cores=2,
+            multiprocessing_context="forkserver",
+            worker_timeout_s=1800.0,
+        )
+        config = SimpleNamespace(data=SimpleNamespace(loader=loader))
+        record = prov.collect_run_provenance(config, seed=0, device=None, run_name="t")
+        assert "workers" not in record
+
+    @staticmethod
+    def _topology():
         from spectramr.core.topology import RunTopology
 
         return RunTopology(
             execution_mode="local",
-            world_size=world_size,
-            local_world_size=local_world_size,
+            world_size=1,
+            local_world_size=1,
             num_nodes=1,
             rank=0,
             local_rank=0,
-            cpus_on_node=cpus,
+            cpus_on_node=16,
         )
-
-    @staticmethod
-    def _config(*, train_workers: int, val_workers: int):
-        return SimpleNamespace(
-            data=SimpleNamespace(
-                loader=SimpleNamespace(num_workers=train_workers, reserved_cores=2)
-            ),
-            validation=SimpleNamespace(loader=SimpleNamespace(num_workers=val_workers)),
-        )
-
-    def test_records_declared_and_actual_when_the_clamp_bites(self):
-        record = prov.worker_provenance(
-            self._config(train_workers=8, val_workers=0),
-            self._topology(world_size=4, local_world_size=4, cpus=16),
-        )
-        assert record["train"]["declared"] == 8
-        # share 4 per rank minus the default reserve of 2
-        assert record["train"]["workers"] == 2
-        assert record["train"]["reserved_cores"] == 2
-        assert record["train"]["clamped"] is True
-        assert record["train"]["reason"] == "clamped-to-cpu-share"
-
-    def test_records_whether_each_loader_actually_persists(self):
-        topology = self._topology(world_size=1, local_world_size=1, cpus=16)
-        config = self._config(train_workers=4, val_workers=0)
-        config.data.loader.persistent_workers = True
-        record = prov.worker_provenance(config, topology)
-        assert record["train"]["persistent"] is True
-        # a serial loader cannot persist whatever the knob says
-        assert record["val"]["persistent"] is False
-
-    def test_a_missing_reserved_cores_read_does_not_raise(self):
-        config = SimpleNamespace(data=SimpleNamespace(loader=SimpleNamespace(num_workers=2)))
-        topology = self._topology(world_size=1, local_world_size=1, cpus=16)
-        assert prov.worker_provenance(config, topology)["train"]["reserved_cores"] == 0
-
-    def test_a_single_gpu_run_records_the_declared_value_untouched(self):
-        record = prov.worker_provenance(
-            self._config(train_workers=8, val_workers=0),
-            self._topology(world_size=1, local_world_size=1, cpus=16),
-        )
-        assert record["train"]["workers"] == 8
-        assert record["train"]["clamped"] is False
-
-    def test_a_declared_zero_is_recorded_as_a_deliberate_choice(self):
-        record = prov.worker_provenance(
-            self._config(train_workers=8, val_workers=0),
-            self._topology(world_size=4, local_world_size=4, cpus=16),
-        )
-        assert record["val"]["workers"] == 0
-        assert record["val"]["reason"] == "declared-serial"
-
-    def test_the_record_matches_what_the_director_actually_decided(self):
-        """The whole premise: re-derivation, not bookkeeping that can drift."""
-        from spectramr.core.worker_policy import clamp_worker_count
-
-        topology = self._topology(world_size=4, local_world_size=4, cpus=16)
-        direct = clamp_worker_count(
-            8, topology, role="train", reserved_cores=2
-        ).to_dict()
-        config = self._config(train_workers=8, val_workers=0)
-        assert prov.worker_provenance(config, topology)["train"] == direct
-
-    def test_recording_the_decision_does_not_narrate_it_a_second_time(self, caplog):
-        """The director already warned; provenance must not repeat the line."""
-        topology = self._topology(world_size=4, local_world_size=4, cpus=16)
-        config = self._config(train_workers=8, val_workers=0)
-        with caplog.at_level(logging.WARNING):
-            prov.worker_provenance(config, topology)
-        assert not [r for r in caplog.records if "[TOPOLOGY]" in r.getMessage()]
-
-    def test_a_config_without_the_blocks_yields_an_empty_record(self):
-        topology = self._topology(world_size=1, local_world_size=1, cpus=16)
-        assert prov.worker_provenance(SimpleNamespace(), topology) == {}
 
 
 # ---------------------------------------------------------------------------
@@ -1174,7 +1230,7 @@ class TestTheTopologyBlockSitsOutsideTheParallelRecord:
             data=SimpleNamespace(batch_size=2),
             optimization=SimpleNamespace(gradient_accumulation_steps=1),
             model=SimpleNamespace(model_type="unet"),
-            training=SimpleNamespace(training_mode="reconstruction"),
+            training=SimpleNamespace(strategy_class=None, training_mode="reconstruction"),
             parallel=SimpleNamespace(strategy="ddp", num_devices=2),
             model_dump=lambda mode="json": {"a": 1},
         )
@@ -1704,7 +1760,7 @@ def _minimal_config():
         data=SimpleNamespace(batch_size=1),
         optimization=SimpleNamespace(gradient_accumulation_steps=1),
         model=SimpleNamespace(model_type="unet"),
-        training=SimpleNamespace(training_mode="reconstruction"),
+        training=SimpleNamespace(strategy_class=None, training_mode="reconstruction"),
         model_dump=lambda mode="json": {"a": 1},
     )
 
@@ -1713,6 +1769,7 @@ def test_collect_run_provenance_stamps_the_metric_aggregation_convention():
     rec = prov.collect_run_provenance(_minimal_config(), seed=1, device="cpu", run_name="r")
     assert rec["metric_aggregation"] == {
         "psnr_reduction": "per_sample_mean",
+        "ratio_metric_reduction": "per_sample_mean",
         "validation_epoch_weighting": "sample",
     }
 
@@ -1912,8 +1969,11 @@ def test_a_compile_block_without_a_schema_still_records_the_core_knobs():
 @pytest.mark.parametrize(
     ("optimization", "expected"),
     [
-        ({"learning_rate": 1e-4}, None),
-        ({"learning_rate": 1e-4, "lr_scheduler_strategy": "cosine"}, "cosine_annealing"),
+        ({"optimizer": {"learning_rate": 1e-4}}, None),
+        (
+            {"optimizer": {"learning_rate": 1e-4}, "lr_scheduler_strategy": "cosine"},
+            "cosine_annealing",
+        ),
     ],
 )
 def test_lr_schedule_stamps_the_built_scheduler_not_the_default(optimization, expected):
@@ -1923,13 +1983,14 @@ def test_lr_schedule_stamps_the_built_scheduler_not_the_default(optimization, ex
     settings = TrainingSettings.settings_from_dict(
         {
             "model": {"model_type": "unet"},
-            "data": {"batch_size": 2},
+            "data": {"loader": {"batch_size": 2}},
             "training": {"max_iterations": 10},
             "optimization": optimization,
             "logging": {},
         }
     )
-    assert settings.optimization.lr_scheduler_strategy == "cosine", "precondition"
+    declared = optimization.get("lr_scheduler_strategy", "cosine_annealing")
+    assert settings.optimization.lr_scheduler_strategy == declared, "precondition"
     record = prov.collect_run_provenance(settings, seed=1, device="cpu", run_name="t")
     assert record["lr_schedule"]["scheduler"] == expected
 
@@ -1977,29 +2038,44 @@ def test_count_parameters_stamps_a_cfg_guidance_record() -> None:
     assert "cfg_guidance" not in prov.count_parameters(nn.Linear(2, 2))
 
 
+def test_count_parameters_stamps_the_weight_decay_exclusion_record() -> None:
+    """The record build_optimizer_from_spec leaves on the model reaches provenance."""
+    import torch.nn as nn
+
+    model = nn.Linear(2, 2)
+    assert "weight_decay_exclusion" not in prov.count_parameters(model)
+    model.weight_decay_exclusion_record = {"categories": ["bias"]}
+    assert prov.count_parameters(model)["weight_decay_exclusion"] == {"categories": ["bias"]}
+
+
 def test_data_split_provenance_writes_the_applied_partition():
     """The director's partition stamp reaches provenance.json intact (subjects, counts, sha256)."""
-    from spectramr.data.metadata.paired_partition import build_partition_stamp
+    from spectramr.data.index.paired_partition import build_partition_stamp
+    from spectramr.data.splits.split_provenance import SplitProvenance
 
     records = [{"subject_id": s} for s in ("01", "01", "02", "03")]
     stamp = build_partition_stamp(
         route="config_owned",
         strategy="subjects",
-        manifest_sha="ab" * 32,
+        index=[{"manifest_digest": "ab" * 32, "crate_version": "0.1.0"}],
         train=records[:2],
         val=records[2:3],
         test=records[3:],
     )
-    record = {"data_split": prov.data_split_provenance(SimpleNamespace(data_split=stamp))}
+    pipeline = SimpleNamespace(data_split=SplitProvenance(partition=stamp))
+    record = {"data_split": prov.data_split_provenance(pipeline)}
     written = json.loads(json.dumps(record, indent=2, default=str))["data_split"]
-    assert written["manifest_sha256"] == "ab" * 32
+    assert written["index"] == [{"manifest_digest": "ab" * 32, "crate_version": "0.1.0"}]
     assert written["records"] == {"train": 2, "val": 1, "test": 1}
     assert written["subjects"] == {"train": ["01"], "val": ["02"], "test": ["03"]}
 
 
-@pytest.mark.parametrize("pipeline", [SimpleNamespace(), SimpleNamespace(data_split={})])
-def test_data_split_provenance_is_none_when_no_partition_was_recorded(pipeline):
-    assert prov.data_split_provenance(pipeline) is None
+@pytest.mark.parametrize("data_split", ["absent", None, "empty"])
+def test_data_split_provenance_is_none_when_no_partition_was_recorded(data_split):
+    from spectramr.data.splits.split_provenance import SplitProvenance
+
+    values = {"absent": {}, None: {"data_split": None}, "empty": {"data_split": SplitProvenance()}}
+    assert prov.data_split_provenance(SimpleNamespace(**values[data_split])) is None
 
 
 def test_parallel_provenance_records_the_active_mesh(no_launcher):
@@ -2024,3 +2100,396 @@ def test_parallel_provenance_records_the_active_mesh(no_launcher):
         pg.reset_dp_layout()
     assert mesh["shape"] == {"pp": 1, "dp_replicate": 2, "dp_shard": 1, "cp": 1, "sp": 1, "tp": 2}
     assert mesh["dp_world_size"] == 2
+
+
+def test_describe_dataloader_stamps_the_applied_unequal_extent_policy():
+    from torch.utils.data import DataLoader
+
+    from spectramr.data.collation.strategies import ImageCollateStrategy
+
+    def counts(mode):
+        collate = ImageCollateStrategy(on_unequal_extent=mode).collate
+        return prov.describe_dataloader(DataLoader([0, 1], batch_size=2, collate_fn=collate))
+
+    assert counts("raise")["collate_on_unequal_extent"] == "raise"
+    assert counts("pad")["collate_on_unequal_extent"] == "pad"
+    assert "collate_on_unequal_extent" not in prov.describe_dataloader(DataLoader([0, 1]))
+
+
+def test_describe_dataloader_stamps_the_epoch_order_bound_at_the_loaders_worker_count():
+    """The volume-blocked sampler's decode bound is recorded for the workers that run."""
+    from torch.utils.data import DataLoader
+
+    from spectramr.data.volume_blocked_sampler import VolumeBlockedSliceSampler
+
+    index_map = [(c, s) for c in range(4) for s in range(3)]
+    volumes = [frozenset({f"v{c}", f"v{c + 1}"}) for c in range(4)]
+    sampler = VolumeBlockedSliceSampler(index_map, volumes, max_resident_volumes=3, seed=7)
+    loader = DataLoader(list(range(12)), batch_size=2, sampler=sampler, num_workers=3)
+    record = prov.describe_dataloader(loader)["epoch_order"]
+    assert record == sampler.io_bound(3)
+    assert record["resident_volumes_worst"] == 9 and record["seed"] == 7
+
+
+def test_the_r1_interval_is_stamped_only_when_r1_is_requested():
+    from spectramr.config.settings import TrainingSettings
+
+    def record(gan: dict) -> dict:
+        cfg = TrainingSettings.settings_from_dict(
+            {
+                "model": {"model_type": "unet"},
+                "data": {"dataset_type": "synthetic"},
+                "optimization": {},
+                "logging": {},
+                "losses": {
+                    "policy": {"output_domain": "image"},
+                    "image_losses": [{"name": "mse", "weight": 0.5}],
+                    "gan": gan,
+                },
+            }
+        )
+        return prov.collect_run_provenance(config=cfg, seed=0, device="cpu", run_name="t")["losses"]
+
+    requested = record({"enable_r1": True, "lambda_r1": 1.0, "r1_interval": 16})
+    assert requested["r1_interval"] == 16 and requested["r1_lazy_scaling"] is False
+    assert requested["resolved"]["r1"]["weight"] == 1.0
+    assert "r1_interval" not in record({"enable_r1": False})
+    assert "scale_critic_loss_by_lambda_adv" not in requested
+    critic = record({"enable_adversarial": True, "scale_critic_loss_by_lambda_adv": False})
+    assert critic["scale_critic_loss_by_lambda_adv"] is False
+
+
+def test_initialization_provenance_declared_and_applied() -> None:
+    """``model.initialization``: the declared block off the schema, the applied report."""
+    import torch
+
+    from spectramr.config.schemas.initialization import InitializationConfigSchema
+    from spectramr.infrastructure.logging.provenance import initialization_provenance
+    from spectramr.models.initialization.initializer import initialize_weights
+
+    block = InitializationConfigSchema(scheme="kaiming_normal", nonlinearity="relu")
+    config = SimpleNamespace(model=SimpleNamespace(initialization=block))
+    report = initialize_weights(torch.nn.Sequential(torch.nn.Linear(4, 4)), block, seed=1)
+
+    record = initialization_provenance(config, report)
+    assert record["declared"] == block.model_dump(mode="json")
+    assert set(record["declared"]) == set(InitializationConfigSchema.model_fields)
+    applied = record["applied"]
+    assert applied["scheme"] == "kaiming_normal" and applied["reinitialised"] == {"Linear": 2}
+    assert {"resolved", "stream_seed", "skipped", "protected", "initial_weights_sha256"} <= set(
+        applied
+    )
+    json.dumps(record)
+
+    unbuilt = initialization_provenance(config, None)
+    assert unbuilt["incomplete"] == ["applied"] and "applied" not in unbuilt
+
+
+def test_digital_twin_provenance_only_for_a_strategy_with_a_twin() -> None:
+    from spectramr.infrastructure.logging.provenance import digital_twin_provenance
+    from spectramr.infrastructure.physics.digital_twin.simulator import DigitalTwinSimulator
+
+    gates = SimpleNamespace(held_out_severity_eval=True, held_out_severity_grid=[2.0])
+    config = SimpleNamespace(
+        physics=SimpleNamespace(digital_twin=SimpleNamespace(ood_acceleration_range=[6.0])),
+        validation=SimpleNamespace(gates=gates),
+    )
+    twin = DigitalTwinSimulator(
+        im_size=(32, 32), enable_undersampling=True, acceleration=4.0, mask_axis="y"
+    )
+
+    record = digital_twin_provenance(config, SimpleNamespace(simulator=twin))
+    assert record is not None
+    assert record["undersampling"]["nominal_acceleration"] == 4.0
+    assert [r["nominal"] for r in record["ood_accelerations"]] == [6.0]
+    # The held-out grid is recorded once, under provenance["held_out_eval"].
+    assert "held_out_severities" not in record
+    json.dumps(record, allow_nan=False)
+
+    assert digital_twin_provenance(config, SimpleNamespace()) is None
+    assert digital_twin_provenance(config, SimpleNamespace(simulator=object())) is None
+
+
+def test_digital_twin_provenance_reads_a_provider_and_records_the_theta_prior() -> None:
+    from spectramr.config.schemas.physics import DigitalTwinConfig
+    from spectramr.config.schemas.theta_prior import theta_prior_sha256
+    from spectramr.infrastructure.logging.provenance import digital_twin_provenance
+    from spectramr.infrastructure.physics.digital_twin.provider import KwargsTwinBuild, TwinProvider
+
+    prior = {"axes": {"noise": {"family": "uniform", "low": 1.0, "high": 1.5}}}
+    dt = DigitalTwinConfig.model_validate({"enabled": True, "theta_prior": prior})
+    config = SimpleNamespace(physics=SimpleNamespace(digital_twin=dt))
+    strategy = SimpleNamespace(simulator=TwinProvider(KwargsTwinBuild({}), size=(16, 16)))
+
+    record = digital_twin_provenance(config, strategy)
+    assert record["im_size"] == [16, 16]
+    assert record["theta_prior"]["sha256"] == theta_prior_sha256(dt)
+    assert record["theta_prior"]["prior"]["axes"]["noise"]["family"] == "uniform"
+    json.dumps(record, allow_nan=False)
+
+
+def test_digital_twin_provenance_stamps_the_multi_acquisition_training_values() -> None:
+    from spectramr.infrastructure.logging.provenance import digital_twin_provenance
+    from spectramr.infrastructure.physics.multi_acquisition import MultiAcquisitionSimulator
+
+    sim = MultiAcquisitionSimulator("lowrank_temporal", temporal_noise_std=0.2)
+    record = digital_twin_provenance(SimpleNamespace(), SimpleNamespace(macq=sim))
+    assert record == {
+        "simulator": "MultiAcquisitionSimulator",
+        "method": "lowrank_temporal",
+        "training_values": {"noise": {"temporal_noise_std": 0.2}},
+    }
+    json.dumps(record, allow_nan=False)
+
+
+def test_torch_runtime_reads_back_the_fp32_policy():
+    import torch
+
+    from spectramr.core.fp32_precision import apply_fp32_precision
+
+    try:
+        apply_fp32_precision(True, "high")
+        assert prov.torch_runtime()["fp32_precision"] == {
+            "matmul_allow_tf32": True,
+            "cudnn_allow_tf32": True,
+            "float32_matmul_precision": "high",
+        }
+    finally:
+        torch.set_float32_matmul_precision("highest")
+        torch.backends.cudnn.allow_tf32 = False
+
+
+def test_fp32_precision_provenance_stamps_declared_applied_and_devices():
+    config = SimpleNamespace(
+        optimization=SimpleNamespace(
+            precision=SimpleNamespace(allow_tf32=False, float32_matmul_precision="highest")
+        )
+    )
+    applied = {
+        "matmul_allow_tf32": False,
+        "cudnn_allow_tf32": False,
+        "float32_matmul_precision": "highest",
+    }
+    torch_info = {
+        "fp32_precision": applied,
+        "devices": [{"index": 0, "name": "Tesla V100-SXM2-32GB", "capability": "7.0"}],
+    }
+    record = prov.fp32_precision_provenance(config, torch_info)
+    assert record == {
+        "declared": {"allow_tf32": False, "float32_matmul_precision": "highest"},
+        "applied": applied,
+        "devices": [{"name": "Tesla V100-SXM2-32GB", "capability": "7.0"}],
+    }
+
+
+def test_fp32_precision_provenance_marks_a_missing_readback():
+    record = prov.fp32_precision_provenance(SimpleNamespace(), {})
+    assert record["incomplete"] == ["applied"]
+
+
+def test_collect_run_provenance_stamps_fp32_precision():
+    rec = prov.collect_run_provenance(_min_config(), seed=1, device="cpu", run_name="r")
+    assert set(rec["fp32_precision"]) >= {"declared", "applied", "devices"}
+
+
+def test_diagnostics_provenance_stamps_every_declared_knob() -> None:
+    from types import SimpleNamespace
+
+    from spectramr.config.schemas.logging import LoggingConfigSchema
+    from spectramr.infrastructure.logging.provenance import diagnostics_provenance
+
+    logging_cfg = LoggingConfigSchema.model_validate(
+        {"diagnostics": {"gradient_conflict": {"enabled": True, "max_terms": 4}}}
+    )
+    record = diagnostics_provenance(SimpleNamespace(logging=logging_cfg))
+    assert record == {
+        "declared": {
+            "gradient_conflict": {"enabled": True, "scope": "all", "module": None, "max_terms": 4},
+            "embeddings": {
+                "enabled": False,
+                "every_n_passes": 1,
+                "max_samples": 2048,
+                "cascade_rung": None,
+            },
+            "kspace_line_saliency": {
+                "enabled": False,
+                "max_slices": None,
+                "line_stride": None,
+                "chunk": 16,
+                "cascade_rung": None,
+            },
+        }
+    }
+
+
+def test_diagnostics_provenance_names_the_hooked_bottleneck() -> None:
+    from types import SimpleNamespace
+
+    import torch.nn as nn
+
+    from spectramr.config.schemas.logging import LoggingConfigSchema
+    from spectramr.infrastructure.logging.provenance import diagnostics_provenance
+
+    class _Toy(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.mid = nn.Identity()
+
+        def bottleneck_module(self) -> nn.Module:
+            return self.mid
+
+        def bottleneck_layout(self) -> str:
+            return "real"
+
+    logging_cfg = LoggingConfigSchema.model_validate({"diagnostics": {"embeddings": {"enabled": True}}})
+    record = diagnostics_provenance(SimpleNamespace(logging=logging_cfg), _Toy())
+    assert record["embeddings_applied"]["module_path"] == "mid"
+    assert record["embeddings_applied"]["layout"] == "real"
+
+
+def test_the_pre_dc_l1_form_is_stamped_only_when_a_pre_dc_term_is_built():
+    from spectramr.config.settings import TrainingSettings
+
+    def record(reconstruction: dict) -> dict:
+        cfg = TrainingSettings.settings_from_dict(
+            {
+                "model": {"model_type": "unet"},
+                "data": {"dataset_type": "synthetic"},
+                "optimization": {},
+                "logging": {},
+                "losses": {
+                    "policy": {"output_domain": "image"},
+                    "image_losses": [{"name": "mse", "weight": 0.5}],
+                    "reconstruction": reconstruction,
+                },
+            }
+        )
+        return prov.collect_run_provenance(config=cfg, seed=0, device="cpu", run_name="t")["losses"]
+
+    built = record({"lambda_pre_dc_kspace": 0.3, "pre_dc_l1_form": "modulus"})
+    assert built["pre_dc_l1_form"] == "modulus"
+    assert "pre_dc_l1_form" not in record({"pre_dc_l1_form": "modulus"})
+
+
+def test_collect_run_provenance_stamps_the_declared_inference_family():
+    from pathlib import Path
+
+    from spectramr.config.settings import TrainingSettings
+
+    arm = Path(__file__).resolve().parents[4] / (
+        "experiments/inprogress/vae_latent/experiment_32a_vae_ulf_to_hf_paired_CORRECTED.yaml"
+    )
+    rec = prov.collect_run_provenance(
+        TrainingSettings.from_yaml(arm), seed=1, device="cpu", run_name="r"
+    )
+    assert rec["inference_family"] == "vae"
+
+
+class _Declares:
+    family: str | None = "vae"
+
+    @classmethod
+    def resolve_inference_family(cls, config):
+        return cls.family
+
+
+@pytest.mark.parametrize(
+    ("outcome", "expected"),
+    [
+        ("vae", "vae"),
+        (None, None),
+        ("refuse", "unresolved: no strategy for this arm"),
+        ("crash", "capture_failed: AttributeError"),
+    ],
+    ids=["declared", "declares-none", "refused", "capture-failed"],
+)
+def test_the_inference_family_stamp_names_each_outcome(monkeypatch, outcome, expected):
+    from spectramr.domain.exceptions import ConfigurationError
+    from spectramr.infrastructure.training.strategy_factory import TrainingStrategyFactory
+
+    class _Cls(_Declares):
+        family = outcome
+
+    def _get(self, config):
+        if outcome == "refuse":
+            raise ConfigurationError("no strategy for this arm")
+        if outcome == "crash":
+            raise AttributeError("diffusion")
+        return _Cls
+
+    monkeypatch.setattr(TrainingStrategyFactory, "get_strategy_class", _get)
+    assert prov._resolved_inference_family(object()) == expected
+
+
+def test_collect_run_provenance_stamps_the_seed_record() -> None:
+    from types import SimpleNamespace
+
+    from spectramr.core import seeding
+    from spectramr.infrastructure.logging.provenance import _seeds_record
+
+    seeding.install_plan(seeding.SeedPlan(master=5, split=6))
+    try:
+        assert _seeds_record(SimpleNamespace())["master"] == 5
+    finally:
+        seeding._ACTIVE = None
+    assert _seeds_record(SimpleNamespace()) is None
+
+
+def test_torch_runtime_stamps_the_determinism_policy():
+    import torch
+
+    saved = (
+        torch.are_deterministic_algorithms_enabled(),
+        torch.is_deterministic_algorithms_warn_only_enabled(),
+    )
+    try:
+        torch.use_deterministic_algorithms(True, warn_only=False)
+        info = prov.torch_runtime()
+        assert info["determinism_policy"] == "strict"
+        torch.use_deterministic_algorithms(True, warn_only=True)
+        assert prov.torch_runtime()["determinism_policy"] == "warn"
+    finally:
+        torch.use_deterministic_algorithms(saved[0], warn_only=saved[1])
+
+
+def test_collect_run_provenance_stamps_the_declared_compute_budget():
+    from types import SimpleNamespace
+
+    cfg = SimpleNamespace(training=SimpleNamespace(strategy_class="ssdu", training_mode=None))
+    assert prov._declared_compute_budget(cfg) == {
+        "peak_memory_gb": 16.0,
+        "activation_graphs_path": "training.ssdu.num_masks",
+        "activation_expansion": 1.0,
+    }
+
+
+def test_collect_run_provenance_names_the_extension_as_the_data_backend():
+    rec = prov.collect_run_provenance(_min_config(), seed=1, device="cpu", run_name="r")
+    assert "extension_version" in rec["io_backend"]
+    assert "data_backend" not in rec  # said "torchio" for a run the plane fed
+
+
+def test_collect_run_provenance_stamps_the_writer_backend():
+    rec = prov.collect_run_provenance(_min_config(), seed=1, device="cpu", run_name="r")
+    assert rec["writer_backend"]["writer_backend"] in {"python", "native"}
+
+
+def test_collect_run_provenance_stamps_the_poisson_mask_backend():
+    rec = prov.collect_run_provenance(_min_config(), seed=1, device="cpu", run_name="r")
+    stamp = rec["poisson_mask_backend"]
+    assert stamp["rng"] == "philox4x32-10" and stamp["radius_and_trim"] == "native"
+    assert stamp["extension_version"]
+
+
+def test_collect_run_provenance_stamps_the_reader_backend():
+    rec = prov.collect_run_provenance(_min_config(), seed=1, device="cpu", run_name="r")
+    stamp = rec["reader_backend"]
+    assert stamp["reader_backend"] == "native" and stamp["native_formats"] != []
+
+
+def test_describe_dataloader_records_the_applied_loader_values():
+    class _Applied(_Loader):
+        batch_size, pin_memory, prefetch_factor = 3, False, None
+
+    got = prov.describe_dataloader(_Applied(_Hooked(6, extra={})))
+    assert (got["batch_size"], got["pin_memory"], got["prefetch_factor"]) == (3, False, None)

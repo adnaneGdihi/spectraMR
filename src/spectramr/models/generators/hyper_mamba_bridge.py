@@ -75,7 +75,6 @@ class HyperMambaBridge(nn.Module):
         mamba_d_state: int = 16,
         mamba_d_model: int = 256,
         num_mamba_layers: int = 4,
-        **kwargs: object,
     ) -> None:
         """Initialize HyperMambaBridge.
 
@@ -86,7 +85,6 @@ class HyperMambaBridge(nn.Module):
             mamba_d_state: SSM state dimension.
             mamba_d_model: SSM model dimension.
             num_mamba_layers: Number of Mamba layers to parameterize.
-            **kwargs: Additional kwargs (ignored, for registry compatibility).
         """
         super().__init__()
         self.mamba_d_state = mamba_d_state
@@ -143,20 +141,7 @@ class HyperMambaBridge(nn.Module):
             corrupted_fiducial: Distorted fiducial [B, 2, H, W] (real/imag).
 
         Returns:
-            List of SSMParameters, one per Mamba layer.
-
-        forward method for HyperMambaBridge.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            corrupted_fiducial (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            list[SSMParameters]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            List of SSMParameters, one per Mamba layer."""
         # Convert complex tensor to real form [B, C*2, H, W]
         if torch.is_complex(corrupted_fiducial):
             B_size, C_size, H, W = corrupted_fiducial.shape

@@ -19,11 +19,15 @@ from torch import Tensor
 
 from spectramr.infrastructure.physics.degradations.catalogue.motion_timing import (
     check_input,
-    run_as_volume,
 )
 from spectramr.infrastructure.physics.degradations.geometry import (
     AcquisitionGeometry,
     AcquisitionMode,
+)
+from spectramr.infrastructure.physics.degradations.native_call import (
+    NativeDomain,
+    call_native,
+    native_axis,
 )
 from spectramr.infrastructure.physics.fft_ops import centred_freqs, fftnc, ifftnc
 
@@ -116,10 +120,9 @@ def fov_foldover_volume(
     return x
 
 
+@native_axis("fov_foldover", domain=NativeDomain.KEEP_REAL)
 def degrade_fov_foldover(
     x: Tensor, theta: float, seed: int = 0, *, axes: str = "pe", max_reduction: float = MAX_REDUCTION
 ) -> Tensor:
     """2-D slice ``(B, C, H, W)``: fold along phase encode (dim -2)."""
-    return run_as_volume(
-        fov_foldover_volume, x, theta, seed, axes=axes, max_reduction=max_reduction
-    )
+    return call_native("fov_foldover", x, theta, seed, axes=axes, max_reduction=max_reduction)

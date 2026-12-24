@@ -12,15 +12,6 @@ class FourierNeuralOperator2D(nn.Module):
     """
 
     def __init__(self, in_channels, out_channels, modes1=16, modes2=16, width=64):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            out_channels (Any): Description.
-            modes1 (Any): Description.
-            modes2 (Any): Description.
-            width (Any): Description.
-        """
         super().__init__()
         self.modes1 = modes1
         self.modes2 = modes2
@@ -37,25 +28,6 @@ class FourierNeuralOperator2D(nn.Module):
 
     def forward(self, x):
         # x: [Batch, C, H, W]
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for FourierNeuralOperator2D.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         B, C, H, W = x.shape
         x = x.permute(0, 2, 3, 1)  # [B, H, W, C]
         x = self.fc0(x)
@@ -80,14 +52,6 @@ class SpectralConv2d(nn.Module):
     """SpectralConv2d class."""
 
     def __init__(self, in_channels, out_channels, modes1, modes2):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            out_channels (Any): Description.
-            modes1 (Any): Description.
-            modes2 (Any): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -103,36 +67,9 @@ class SpectralConv2d(nn.Module):
         )
 
     def compl_mul2d(self, input, weights):
-        """compl_mul2d.
-
-        Args:
-            input (Any): Description.
-            weights (Any): Description.
-        Returns:
-            Any: Description.
-        """
         return torch.einsum("bixy,ioxy->boxy", input, weights)
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for SpectralConv2d.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         batchsize = x.shape[0]
         # Compute Fourier coeff
         x_ft = torch.fft.rfft2(x)
@@ -166,12 +103,7 @@ class GenerativeWorldModel(nn.Module):
     Simulates the anatomical reality from sparse observations.
     """
 
-    def __init__(self, img_size=256):
-        """__init__.
-
-        Args:
-            img_size (Any): Description.
-        """
+    def __init__(self, image_size=256):
         super().__init__()
         # Mock Swin Transformer Encoder (Replace with actual timm implementation in prod)
         self.encoder = nn.Sequential(
@@ -187,25 +119,6 @@ class GenerativeWorldModel(nn.Module):
 
     def forward(self, x):
         # x: [Batch, 1, H, W] ULF Image
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for GenerativeWorldModel.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         latent = self.encoder(x)
         # Latent: [Batch, 256, H/4, W/4]
 

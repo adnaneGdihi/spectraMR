@@ -12,6 +12,7 @@ import logging
 import torch
 import torch.nn as nn
 
+from spectramr.models.initialization import mark_init_protected
 from spectramr.models.registry import register_model
 
 from .kidot_cost import create_kidot_cost
@@ -33,19 +34,7 @@ class KIDOTTransport(nn.Module):
         lambda_physics: float = 1.0,
         degradation_type: str = "combined",
         feature_extractor: nn.Module | None = None,
-        **kwargs,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            hidden_channels (int): Description.
-            num_layers (int): Description.
-            num_steps (int): Description.
-            lambda_physics (float): Description.
-            degradation_type (str): Description.
-            feature_extractor (Optional[nn.Module]): Description.
-        """
         super().__init__()
 
         self.in_channels = in_channels
@@ -72,7 +61,9 @@ class KIDOTTransport(nn.Module):
                 vgg = models.vgg16(weights=models.VGG16_Weights.DEFAULT).features
                 # Use first few layers for low-level features or deeper for semantic
                 # Slicing up to relu3_3 (approx index 16)
-                feature_extractor = nn.Sequential(*list(vgg.children())[:16])
+                feature_extractor = mark_init_protected(
+                    nn.Sequential(*list(vgg.children())[:16]), "pretrained weights"
+                )
                 # Freeze
                 for p in feature_extractor.parameters():
                     p.requires_grad = False
@@ -87,27 +78,6 @@ class KIDOTTransport(nn.Module):
         x: torch.Tensor,
         return_trajectory: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, list]:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            return_trajectory (bool): Description.
-        Returns:
-            Union[torch.Tensor, tuple[torch.Tensor, list]]: Description.
-
-        forward method for KIDOTTransport.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            return_trajectory (bool): Expected input tensor.
-
-        Returns:
-            torch.Tensor | tuple[torch.Tensor, list]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         trajectory = [x.clone()] if return_trajectory else None
         dt = 1.0 / self.num_steps
 
@@ -127,14 +97,6 @@ class KIDOTTransport(nn.Module):
         vlf: torch.Tensor,
         hf_target: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict]:
-        """transport.
-
-        Args:
-            vlf (torch.Tensor): Description.
-            hf_target (Optional[torch.Tensor]): Description.
-        Returns:
-            tuple[torch.Tensor, dict]: Description.
-        """
         transported = self.forward(vlf)
         losses = {}
 
@@ -163,14 +125,6 @@ class KIDOTTransport(nn.Module):
         vlf: torch.Tensor,
         hf: torch.Tensor,
     ) -> tuple[torch.Tensor, dict]:
-        """compute_training_loss.
-
-        Args:
-            vlf (torch.Tensor): Description.
-            hf (torch.Tensor): Description.
-        Returns:
-            tuple[torch.Tensor, dict]: Description.
-        """
         transported = self.forward(vlf)
 
         # 1. Distribution matching: KID (MMD)
@@ -191,13 +145,6 @@ class KIDOTTransport(nn.Module):
         return total_loss, breakdown
 
     def inverse(self, x: torch.Tensor) -> torch.Tensor:
-        """inverse.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         dt = 1.0 / self.num_steps
         for step in range(self.num_steps - 1, -1, -1):
             t = torch.tensor(step / self.num_steps, device=x.device)
@@ -213,13 +160,6 @@ class KIDFeatureMatchingLoss(nn.Module):
     """
 
     def __init__(self, feature_extractor, degree=3, coef0=1.0):
-        """__init__.
-
-        Args:
-            feature_extractor (Any): Description.
-            degree (Any): Description.
-            coef0 (Any): Description.
-        """
         super().__init__()
         self.encoder = feature_extractor
         self.degree = degree
@@ -230,14 +170,6 @@ class KIDFeatureMatchingLoss(nn.Module):
 
     def polynomial_kernel(self, X, Y):
         # K(x,y) = (gamma * x^T y + coef0)^degree
-        """polynomial_kernel.
-
-        Args:
-            X (Any): Description.
-            Y (Any): Description.
-        Returns:
-            Any: Description.
-        """
         gamma = 1.0 / X.shape[1]
         return (gamma * torch.mm(X, Y.t()) + self.coef0).pow(self.degree)
 
@@ -259,27 +191,6 @@ class KIDFeatureMatchingLoss(nn.Module):
 
     def forward(self, real_img, fake_img):
         # Handle channel mismatch if encoder expects RGB (3 channels) but MRI is 1
-        """forward.
-
-        Args:
-            real_img (Any): Description.
-            fake_img (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for KIDFeatureMatchingLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            real_img (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            fake_img (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         if real_img.shape[1] == 1:
             real_in = real_img.repeat(1, 3, 1, 1)
             fake_in = fake_img.repeat(1, 3, 1, 1)
@@ -302,13 +213,6 @@ class ODEIntegrator(nn.Module):
     """ODEIntegrator class."""
 
     def __init__(self, velocity_fn, method="euler", num_steps=10):
-        """__init__.
-
-        Args:
-            velocity_fn (Any): Description.
-            method (Any): Description.
-            num_steps (Any): Description.
-        """
         super().__init__()
         self.velocity_fn = velocity_fn
         self.method = method
@@ -325,18 +229,6 @@ def create_kidot_transport(
     lambda_physics: float = 1.0,
     degradation_type: str = "combined",
 ) -> KIDOTTransport:
-    """create_kidot_transport.
-
-    Args:
-        in_channels (int): Description.
-        hidden_channels (int): Description.
-        num_layers (int): Description.
-        num_steps (int): Description.
-        lambda_physics (float): Description.
-        degradation_type (str): Description.
-    Returns:
-        KIDOTTransport: Description.
-    """
     return KIDOTTransport(
         in_channels=in_channels,
         hidden_channels=hidden_channels,

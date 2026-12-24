@@ -13,6 +13,7 @@ emitted and training burned its FULL iteration budget
 from __future__ import annotations
 
 import logging
+import math
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -20,7 +21,10 @@ import pytest
 import torch
 
 from spectramr.config.schemas.data import DataProcessingConfigSchema
+from spectramr.core.metrics.data_range_contract import QuantileScaleContract
 from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import MetricsMixin
+from spectramr.infrastructure.training.utils.metric_views import MetricViews
+from tests.unit.core.metrics._host_scalar_grid import NOT_APPLICABLE, VALUE_GRID
 
 
 class _Mixin(MetricsMixin):
@@ -321,8 +325,8 @@ def test_image_label_tracks_the_training_iteration():
 
     strategy = types.SimpleNamespace(loop_state=LoopState(iteration=1500, epoch=3))
     assert resolve_loop_iteration(strategy) == 1500
-    # A mixin built standalone in a unit test must still be safe.
-    assert resolve_loop_iteration(types.SimpleNamespace()) == 0
+    with pytest.raises(AttributeError, match="no loop_state"):
+        resolve_loop_iteration(types.SimpleNamespace())
 
 
 # ---------------------------------------------------------------------------
@@ -502,11 +506,14 @@ class TestFlagCoverageDerivesFromTheSchema:
     # exactly one dangling flag, and that one cannot be enabled.
 
     def test_selection_and_csv_columns_cover_the_same_flags(self):
-        """The two maps are one map now. A column can no longer outlive a selector."""
-        from spectramr.core.metrics.flag_map import schema_flag_to_metric
-        from spectramr.pipelines.training_loop import _CSV_METRIC_NAME_MAP
+        """One resolver: the CSV header asks the selector, so a column cannot outlive it."""
+        import inspect
 
-        assert dict(_CSV_METRIC_NAME_MAP) == schema_flag_to_metric()
+        from spectramr.pipelines.training.loop import runner as training_loop
+        from spectramr.pipelines.training.loop import csv_columns as loop_csv_columns
+
+        assert "_extract_metrics_from_config" in inspect.getsource(loop_csv_columns._csv_metric_names)
+        assert not hasattr(training_loop, "_CSV_METRIC_NAME_MAP")
 
 
 class TestFusedTransferIsSharedWithCore:
@@ -983,6 +990,19 @@ def test_training_metrics_hand_the_training_batch_maps_to_sense_magnitude(monkey
     torch.testing.assert_close(seen[0], anatomy.abs(), atol=1e-5, rtol=0)
 
 
+def test_training_metrics_shape_mismatch_raises_naming_the_arm_level_fix():
+    import pytest
+
+    host = _KspaceMixin()
+    host.config = SimpleNamespace(
+        data=host.config.data, metrics=None, training=SimpleNamespace(max_iterations=10)
+    )
+    with pytest.raises(ValueError, match=r"adapters\.post_model.*metrics\.enable_tracking"):
+        host._compute_training_metrics(
+            torch.zeros(1, 2, 8, 8), torch.zeros(1, 2, 4, 4, 4), host.config, 1
+        )
+
+
 def test_convert_metrics_to_floats_reduces_through_the_shared_reducer(monkeypatch):
     """The reduction has one owner (``mixins.utils.reduce_on_device``), which the
     per-step ``_handle_anomalies`` also uses; this seam only adds the transfer."""
@@ -1021,15 +1041,17 @@ def test_score_training_views_scores_untransformed_views_with_the_train_prefix()
     assert torch.equal(seen["pred"], c.abs()) and seen["complex_pair"][0] is c
 
 
-def test_default_validation_step_scores_the_generator_forward_hook():
+def test_default_validation_step_scores_the_generator_forward_hook(monkeypatch):
     """The default ``validation_step`` routes its forward through the overridable hook."""
+    from spectramr.infrastructure.training.strategies.mixins import metrics_mixin as mm
+
     class _Host(_Mixin):
         validation_metrics_computer = SimpleNamespace(get_metric_names=lambda: ["psnr"])
 
     host = _Host.__new__(_Host)
     calls: list[torch.Tensor] = []
 
-    def hook(x: torch.Tensor) -> torch.Tensor:
+    def hook(x: torch.Tensor, batch_idx: int | None = None) -> torch.Tensor:
         calls.append(x)
         return x
 
@@ -1037,5 +1059,307 @@ def test_default_validation_step_scores_the_generator_forward_hook():
     host.env = SimpleNamespace(generator=torch.nn.Identity())
     host.device = torch.device("cpu")
     host._score_validation_output = lambda out, tgt: {"seen": float(out.shape[0])}
-    assert host.validation_step(torch.zeros(2, 1, 4, 4), torch.zeros(2, 1, 4, 4)) == {"seen": 2.0}
+    host.adapter_chains = {}
+    host.config = SimpleNamespace(model=SimpleNamespace(model_domain="image", input_type="image"), adapters=None)
+    monkeypatch.setattr(mm, "validation_objective", lambda *a, **k: torch.tensor(0.5))
+    out = host.validation_step(torch.zeros(2, 1, 4, 4), torch.zeros(2, 1, 4, 4))
+    assert out["seen"] == 2.0 and float(out["val_loss"]) == 0.5
     assert len(calls) == 1
+
+
+def test_default_validation_applies_declared_chains_like_train_step(monkeypatch) -> None:
+    from spectramr.infrastructure.training.strategies.mixins import metrics_mixin as mm
+
+    """The default validation feeds and grades what base.train_step fits, in the same order."""
+
+    class _Gen(torch.nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            self.seen = x
+            return x
+
+    class _Probe(MetricsMixin):
+        validation_metrics_computer = SimpleNamespace(get_metric_names=lambda: ["psnr"])
+
+        def _validation_generator_forward(self, input_batch: torch.Tensor, batch_idx=None) -> torch.Tensor:
+            return self.env.generator(input_batch)
+
+        def _score_validation_output(self, output, target_batch):
+            self.scored = (output.clone(), target_batch.clone())
+            return {"psnr": 1.0}
+
+    monkeypatch.setattr(mm, "validation_objective", lambda *a, **k: torch.tensor(0.5))
+    gen = _Gen()
+    st = _Probe.__new__(_Probe)
+    st.env = SimpleNamespace(generator=gen)
+    st.device = torch.device("cpu")
+    st.config = SimpleNamespace(model=SimpleNamespace(model_domain="image", input_type="image"), adapters=None)
+    # The complex-producing target chain is real-stacked by the guard, as in train_step.
+    st.adapter_chains = {
+        "pre_model": [lambda x: x * 2],
+        "pre_loss_target": [lambda x: torch.complex(x, 2 * x)],
+    }
+    x = torch.ones(1, 1, 2, 2)
+    y = torch.ones(1, 1, 2, 2)
+    out = st.validation_step(x, y)
+    assert out["psnr"] == 1.0 and float(out["val_loss"]) == 0.5
+    assert torch.equal(gen.seen, x * 2)
+    assert st.scored[1].shape == (1, 2, 2, 2)
+    assert torch.equal(st.scored[1][:, 0], torch.ones(1, 2, 2))
+    assert torch.equal(st.scored[1][:, 1], 2 * torch.ones(1, 2, 2))
+
+
+def test_the_chained_validation_target_is_what_train_step_hands_the_loss():
+    """A step that grades the target itself gets the declared chain and the complex guard."""
+    st = object.__new__(MetricsMixin)
+    target = torch.ones(1, 2, 4, 4, dtype=torch.complex64)
+    assert st._validation_chained_target(target) is target  # no chain declared: untouched
+    st.adapter_chains = {"pre_loss_target": [lambda x: 2 * x]}
+    chained = st._validation_chained_target(target)
+    assert chained.shape == (1, 4, 4, 4) and not chained.is_complex()
+    assert float(chained.max()) == 2.0
+
+
+# ── Physical-unit training pairs take validation's per-batch peak range ────────
+
+
+class _PhysicalUnitHost(MetricsMixin):
+    """A strategy whose ``_training_metric_inputs`` reports a de-normalised pair."""
+
+    def __init__(self, computer, physical_units: bool) -> None:
+        self.config = None
+        self._training_computer = computer
+        self._physical_units = physical_units
+
+    def _training_metric_inputs(self, pred, target):
+        return pred, target, self._physical_units
+
+    def _metric_transform_views(self, pred, target, metrics_config, *, batch_data=None):
+        return MetricViews(pred, target)
+
+
+_DUE = SimpleNamespace(
+    metrics=SimpleNamespace(enable_tracking=True, train_metric_interval=100),
+    training=SimpleNamespace(max_iterations=0),
+)
+
+
+def _physical_pair(peak: float) -> tuple[torch.Tensor, torch.Tensor]:
+    torch.manual_seed(0)
+    target = torch.rand(2, 1, 32, 32) * peak
+    return target + 0.02 * peak * torch.randn_like(target), target
+
+
+@pytest.mark.parametrize(
+    ("contract", "peak"),
+    [(None, 150.0), (QuantileScaleContract(quantile=0.99, source="linear"), 143.0)],
+    ids=["log-scaled-no-contract", "linear-kspace-contract"],
+)
+def test_a_physical_unit_training_pair_scores_finite_with_the_validation_range(
+    contract, peak
+) -> None:
+    """Log-scaled arms logged NaN train_clinical_ssim; linear ones raised at step 1."""
+    from spectramr.core.metrics.computer import create_validation_metrics_computer
+    from spectramr.infrastructure.training.utils.metric_data_range import (
+        physical_unit_data_range,
+        physical_unit_slice_range_kwargs,
+    )
+
+    names = ["psnr", "ssim", "clinical_ssim"]
+    computer = create_validation_metrics_computer(names, scale_contract=contract)
+    pred, target = _physical_pair(peak)
+    out = _PhysicalUnitHost(computer, True)._compute_training_metrics(
+        pred, target, config=_DUE, current_step=1
+    )
+    val = computer.compute(
+        pred,
+        target,
+        data_range=physical_unit_data_range(target).item(),
+        **physical_unit_slice_range_kwargs(target),
+    )
+    for name in names:
+        assert torch.isfinite(torch.tensor(out[f"train_{name}"])), out
+        # Training passes the range as a tensor, validation as a float.
+        assert out[f"train_{name}"] == pytest.approx(val[name], rel=1e-6)
+
+
+def test_a_pair_not_in_physical_units_keeps_the_computers_own_range() -> None:
+    """Every other strategy's train_* call is unchanged: no data_range reaches the computer."""
+    seen: list[dict] = []
+
+    class _Spy:
+        def compute(self, pred, target, **kwargs):
+            seen.append(kwargs)
+            return {"psnr": 1.0}
+
+    pred, target = _physical_pair(1.0)
+    host = _PhysicalUnitHost(_Spy(), False)
+    assert host._compute_training_metrics(pred, target, config=_DUE, current_step=1) == {
+        "train_psnr": 1.0
+    }
+    host._score_training_views(MetricViews(pred, target))
+    assert seen == [{}, {}]
+    assert MetricsMixin._training_metric_inputs(host, pred, target)[2] is False
+
+
+def test_an_eight_channel_kspace_arm_scores_kspace_error_on_its_training_pair() -> None:
+    """experiment_11_fourier_bridge trains on [B, 8, H, W] interleaved k-space with metrics.domain: kspace.
+
+    kspace_error is requires_complex; the raw stack is phase-bearing, so it must fold, not raise.
+    """
+    from spectramr.config.settings import TrainingSettings
+    from spectramr.infrastructure.training.strategies.diffusion import DiffusionTrainingStrategy
+
+    arm = Path(__file__).resolve().parents[6] / (
+        "experiments/inprogress/diffusion/experiment_11_fourier_bridge.yaml"
+    )
+    if not arm.exists():
+        pytest.skip("arm moved out of inprogress")
+    cfg = TrainingSettings.from_yaml(str(arm))
+    host = DiffusionTrainingStrategy.__new__(DiffusionTrainingStrategy)
+    host.config, host.device, host._training_computer = cfg, torch.device("cpu"), None
+    host.logging_service = SimpleNamespace(
+        log_info=lambda *a, **k: None, log_warning=lambda *a, **k: None, log_debug=lambda *a, **k: None
+    )
+    g = torch.Generator().manual_seed(0)
+    target = torch.randn(2, cfg.model.out_channels, 16, 16, generator=g)
+    pred = target + 0.1 * torch.randn(target.shape, generator=g)
+    out = host._compute_training_metrics(pred, target, config=cfg, current_step=1)
+    assert math.isfinite(out["train_kspace_error"]) and out["train_kspace_error"] > 0
+
+
+class TestNonImageOutputIsNeverGraded:
+    """A generator output that cannot be the target image raises instead of being scored."""
+
+    def test_a_flagged_class_with_registry_metrics_raises_naming_them(self) -> None:
+        class _Score(_Mixin):
+            validation_output_is_image = False
+
+        host = _Score()
+        host.config = SimpleNamespace(
+            validation=SimpleNamespace(scoring=SimpleNamespace(compute=["psnr"])),
+            metrics=None,
+        )
+        with pytest.raises(ValueError, match=r"not an image.*psnr"):
+            host._get_validation_metrics_computer(host.config)
+
+    def test_a_flagged_class_with_an_empty_registry_list_builds(self) -> None:
+        class _Score(_Mixin):
+            validation_output_is_image = False
+
+        host = _Score()
+        host.config = SimpleNamespace(
+            validation=SimpleNamespace(scoring=SimpleNamespace(compute=[], primary=None)), metrics=None
+        )
+        host.device = torch.device("cpu")
+        host._get_validation_metrics_computer(host.config)
+
+    @pytest.mark.parametrize(
+        ("out_shape", "tgt_shape"),
+        [
+            ((2, 3, 8, 8), (2, 4, 8, 8)),
+            ((2, 1, 4, 8), (2, 1, 8, 8)),
+            ((2, 1, 8, 8, 2), (2, 1, 8, 8)),
+            ((3, 1, 8, 8), (2, 1, 8, 8)),
+        ],
+    )
+    def test_a_shape_that_cannot_be_the_target_raises(self, out_shape, tgt_shape) -> None:
+        from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
+            _require_image_like,
+        )
+
+        with pytest.raises(ValueError, match="cannot be the target image"):
+            _require_image_like(torch.zeros(out_shape), torch.zeros(tgt_shape), "Host")
+
+    @pytest.mark.parametrize("out_c, tgt_c", [(2, 2), (2, 1), (1, 2), (4, 2)])
+    def test_image_shapes_pass(self, out_c, tgt_c) -> None:
+        from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
+            _require_image_like,
+        )
+
+        _require_image_like(torch.zeros(2, out_c, 8, 8), torch.zeros(2, tgt_c, 8, 8), "Host")
+
+    def test_the_non_image_classes_are_flagged(self) -> None:
+        from spectramr.infrastructure.training.strategies.mrf_kspace_strategies import (
+            RiemannianMRFDiffusionStrategy,
+        )
+        from spectramr.infrastructure.training.strategies.physics_equivariant_ssl_strategy import (
+            PhysicsEquivariantSSLStrategy,
+        )
+
+        assert not RiemannianMRFDiffusionStrategy.validation_output_is_image
+        assert not PhysicsEquivariantSSLStrategy.validation_output_is_image
+
+
+class TestFeedReportCaseRecorderScalars:
+    """Both consumers of ``feed_report_case_recorder`` get the ``host_scalars`` row."""
+
+    @staticmethod
+    def _feed(metrics, recorder, sink):
+        from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
+            feed_report_case_recorder,
+        )
+
+        feed_report_case_recorder(
+            recorder,
+            predictions=torch.rand(1, 1, 4, 4),
+            targets=torch.rand(1, 1, 4, 4),
+            inputs=torch.rand(1, 1, 4, 4),
+            metrics=metrics,
+            step=7,
+            sink=sink,
+        )
+
+    @staticmethod
+    def _recorder(seen):
+        class _Rec:
+            enabled = True
+            record_volumes = False
+
+            def observe(self, *, case_id, arrays, metrics, domain):
+                seen.append(metrics)
+
+        return _Rec()
+
+    @pytest.mark.parametrize(("factory", "expected"), VALUE_GRID)
+    def test_each_input_type(self, factory, expected):
+        from spectramr.infrastructure.reporting.cases.metric_sink import PerCallMetricSink
+
+        seen: list[dict] = []
+        sink = PerCallMetricSink(enabled=True)
+        metrics = {"psnr": 30.0, "probe": factory()}
+        if expected is TypeError:
+            with pytest.raises(TypeError, match="'probe'"):
+                self._feed(metrics, self._recorder(seen), sink)
+            assert seen == [] and sink.n_observed == 0
+            return
+        self._feed(metrics, self._recorder(seen), sink)
+        for value in (seen[0]["probe"], sink._rows[0]["probe"]):
+            assert type(value) is float
+            if expected == NOT_APPLICABLE:
+                assert math.isnan(value)
+            else:
+                assert value == pytest.approx(expected)
+
+    def test_a_0d_tensor_real_score_gets_a_column(self, tmp_path):
+        import pandas as pd
+
+        from spectramr.infrastructure.reporting.cases.metric_sink import PerCallMetricSink
+
+        seen: list[dict] = []
+        sink = PerCallMetricSink(enabled=True)
+        scores = {"real_score": torch.tensor(0.6), "fake_score": torch.tensor(0.4)}
+        self._feed(scores, self._recorder(seen), sink)
+        df = pd.read_csv(sink.write(tmp_path))
+        assert df.loc[0, "real_score"] == pytest.approx(0.6)
+        assert seen[0]["fake_score"] == pytest.approx(0.4)
+
+    def test_one_fused_transfer_for_both_consumers(self):
+        from unittest import mock
+
+        from spectramr.core.metrics import scalar_transfer
+        from spectramr.infrastructure.reporting.cases.metric_sink import PerCallMetricSink
+
+        metrics = {"val_loss": torch.tensor(0.1), "real_score": torch.tensor(0.6)}
+        with mock.patch.object(scalar_transfer.torch, "stack", wraps=torch.stack) as spy:
+            self._feed(metrics, self._recorder([]), PerCallMetricSink(enabled=True))
+        assert spy.call_count == 1

@@ -86,7 +86,7 @@ class VAEDecoder(nn.Module, IModel):
 
     def _init_weights(self, module: nn.Module):
         """Initialize network weights."""
-        # Weight initialization handled by centralized weight_initialization module
+        # No-op: the layers keep PyTorch's default initialisation.
         pass
 
     def forward(self, z: torch.Tensor) -> torch.Tensor:
@@ -96,20 +96,7 @@ class VAEDecoder(nn.Module, IModel):
             z: Latent vector [B, latent_dim]
 
         Returns:
-            Reconstructed image [B, out_channels, H, W]
-
-        forward method for VAEDecoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            z (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Reconstructed image [B, out_channels, H, W]"""
         # Expand latent to feature map
         x = self.fc_expand(z)
         # Assuming 2x2 spatial from encoder bottleneck

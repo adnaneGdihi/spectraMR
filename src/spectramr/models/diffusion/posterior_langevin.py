@@ -232,23 +232,7 @@ class PosteriorLangevinEnsemble(nn.Module):
             num_samples: Override default K for this call.
 
         Returns:
-            EnsembleResult with mean, variance, and individual samples.
-
-        forward method for PosteriorLangevinEnsemble.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            y (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            measured_kspace (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            num_samples (int | None): Expected input tensor.
-
-        Returns:
-            EnsembleResult: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            EnsembleResult with mean, variance, and individual samples."""
         K = num_samples or self.K
 
         if self.batched:

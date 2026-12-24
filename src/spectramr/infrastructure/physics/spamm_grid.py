@@ -92,20 +92,7 @@ class SPAMMGridInjector(nn.Module):
         return image * pattern
 
     def forward(self, image: Tensor) -> Tensor:
-        """Alias for :meth:`inject`.
-
-        forward method for SPAMMGridInjector.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            image (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Alias for :meth:`inject`."""
         return self.inject(image)
 
 
@@ -187,20 +174,7 @@ class DiracNotchFilter(nn.Module):
         return self.mask
 
     def forward(self, kspace: Tensor) -> Tensor:
-        """Alias for :meth:`apply_mask`.
-
-        forward method for DiracNotchFilter.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            kspace (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Alias for :meth:`apply_mask`."""
         return self.apply_mask(kspace)
 
 

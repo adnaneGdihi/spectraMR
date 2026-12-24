@@ -11,12 +11,11 @@ from __future__ import annotations
 import pytest
 import torch
 
+from spectramr.infrastructure.physics.native_noise_fit import NonBandSupportError
 from spectramr.infrastructure.physics.pe_support import (
-    NonBandSupportError,
     acs_band,
     batch_fit_columns,
     fit_support,
-    map_leak_bound,
     pe_band_fraction,
     pe_support_of,
 )
@@ -112,31 +111,10 @@ class TestTheBatchForm:
             batch_fit_columns(self._batch(masks), "acs")
 
 
-class TestTheLeakBound:
-    def test_constant_maps_have_no_leak(self) -> None:
-        maps = torch.ones(1, 4, 8, 8, dtype=torch.complex64) / 2
-        assert map_leak_bound(maps, 0.5) == pytest.approx(0.0, abs=1e-6)
-
-    def test_a_global_phase_ramp_is_not_a_turn(self) -> None:
-        """A unit coil vector is defined up to a phase; only its direction counts."""
-        ramp = torch.exp(1j * torch.linspace(0, 3, 8))[None, None, None, :]
-        maps = (torch.ones(1, 4, 8, 8) / 2).to(torch.complex64) * ramp
-        assert map_leak_bound(maps, 0.5) == pytest.approx(0.0, abs=1e-5)
-
-    def test_it_scales_with_the_kernel_width(self) -> None:
-        angle = torch.linspace(0, 1, 16)
-        maps = torch.zeros(1, 2, 4, 16, dtype=torch.complex64)
-        maps[:, 0] = torch.cos(angle)
-        maps[:, 1] = torch.sin(angle)
-        step = map_leak_bound(maps, 1.0)
-        assert step == pytest.approx(1 / 15, rel=1e-3)
-        assert map_leak_bound(maps, 0.1) == pytest.approx(10 * step)
-
-
 def test_a_mask_along_the_rows_is_refused_by_name() -> None:
     """A row mask leaves every column with energy, so the column fit would skip the
     sampled-fraction correction; the fit refuses it and names the knob."""
-    from spectramr.infrastructure.physics.pe_support import NonBandSupportError, batch_fit_columns
+    from spectramr.infrastructure.physics.pe_support import batch_fit_columns
 
     kspace = torch.randn(1, 2, 16, 16, dtype=torch.complex64)
     kspace[:, :, ::2, :] = 0  # every other ROW missing, every column present
@@ -151,7 +129,7 @@ def test_a_two_dimensional_mask_is_refused_by_name() -> None:
     """A Poisson-disc or pseudo-radial mask leaves every column with some energy, so
     the column fit read a fully sampled band and skipped the 1/f correction; it
     returned a sigma instead of raising before the guard existed."""
-    from spectramr.infrastructure.physics.pe_support import NonBandSupportError, batch_fit_columns
+    from spectramr.infrastructure.physics.pe_support import batch_fit_columns
 
     gen = torch.Generator().manual_seed(0)
     kspace = torch.randn(1, 2, 16, 16, dtype=torch.complex64, generator=gen)
@@ -192,7 +170,7 @@ def test_an_exact_zero_inside_an_acquired_line_is_a_hole_to_a_data_read_but_not_
 ):
     """The robust_ssdu_selfcal crash at iteration 905: a whole-line measurement with one
     sample that is zero in every coil. Read off the data it looks like a 2-D mask."""
-    from spectramr.infrastructure.physics.pe_support import NonBandSupportError, batch_fit_columns
+    from spectramr.infrastructure.physics.pe_support import batch_fit_columns
 
     mask = _line_mask(16, [0, 1, 2, 3, 6, 7, 8, 9, 12, 13])
     kspace = _measure(mask)
@@ -216,7 +194,7 @@ def test_the_acquired_mask_may_be_any_dtype(dtype) -> None:
 
 
 def test_a_two_dimensional_acquired_mask_is_still_refused() -> None:
-    from spectramr.infrastructure.physics.pe_support import NonBandSupportError, batch_fit_columns
+    from spectramr.infrastructure.physics.pe_support import batch_fit_columns
 
     gen = torch.Generator().manual_seed(0)
     mask = torch.rand(1, 1, 16, 16, generator=gen) < 0.5
@@ -228,7 +206,7 @@ def test_a_two_dimensional_acquired_mask_is_still_refused() -> None:
 
 
 def test_an_acquired_mask_running_along_the_rows_is_still_refused_by_name() -> None:
-    from spectramr.infrastructure.physics.pe_support import NonBandSupportError, batch_fit_columns
+    from spectramr.infrastructure.physics.pe_support import batch_fit_columns
 
     mask = torch.zeros(1, 1, 16, 16, dtype=torch.bool)
     mask[..., ::2, :] = True  # every other ROW acquired, every column present

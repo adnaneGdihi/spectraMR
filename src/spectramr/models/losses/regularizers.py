@@ -38,6 +38,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from spectramr.models.losses.missing_input import zero_or_raise
 from spectramr.models.losses.registry import register_loss
 
 # ---------------------------------------------------------------------------
@@ -45,7 +46,7 @@ from spectramr.models.losses.registry import register_loss
 # ---------------------------------------------------------------------------
 
 
-@register_loss(name="wavelet_sparsity_l1", aliases=["wavelet_l1"], domain="image")
+@register_loss(name="wavelet_sparsity_l1", domain="image")
 class WaveletSparsityLoss(nn.Module):
     """L1 sparsity in a Daubechies-style wavelet domain.
 
@@ -138,7 +139,7 @@ class WaveletSparsityLoss(nn.Module):
         return self.weight * loss
 
 
-@register_loss(name="hessian_schatten", aliases=["hessian"], domain="image")
+@register_loss(name="hessian_schatten", domain="image")
 class HessianSchattenLoss(nn.Module):
     """Hessian Schatten-1 (nuclear) norm regularizer.
 
@@ -193,7 +194,7 @@ class HessianSchattenLoss(nn.Module):
         return self.weight * nuclear
 
 
-@register_loss(name="patch_low_rank", aliases=["nlr"], domain="image")
+@register_loss(name="patch_low_rank", domain="image")
 class PatchLowRankLoss(nn.Module):
     """Patch-based low-rank prior on stacked image patches.
 
@@ -251,7 +252,7 @@ class PatchLowRankLoss(nn.Module):
 # ---------------------------------------------------------------------------
 
 
-@register_loss(name="hermitian_symmetry", aliases=["herm_symmetry"], domain="kspace")
+@register_loss(name="hermitian_symmetry", domain="kspace")
 class HermitianSymmetryLoss(nn.Module):
     """Penalty on departure from Hermitian symmetry: k[r] vs conj(k[-r]).
 
@@ -309,7 +310,7 @@ class HermitianSymmetryLoss(nn.Module):
         return self.weight * num
 
 
-@register_loss(name="kspace_l1_sparsity", aliases=["kspace_l1"], domain="kspace")
+@register_loss(name="kspace_l1_sparsity", domain="kspace")
 class KspaceL1SparsityLoss(nn.Module):
     """L1 sparsity directly on k-space magnitude.
 
@@ -353,7 +354,7 @@ class KspaceL1SparsityLoss(nn.Module):
         return self.weight * mag.mean()
 
 
-@register_loss(name="hankel_low_rank", aliases=["loraks"], domain="kspace")
+@register_loss(name="hankel_low_rank", domain="kspace")
 class HankelLowRankLoss(nn.Module):
     """Approximate LORAKS-style low-rank prior on Hankel-structured k-space neighbourhoods.
 
@@ -396,8 +397,11 @@ class HankelLowRankLoss(nn.Module):
         h, w = k.shape[-2:]
         ks = self.kernel_size
         if h < ks or w < ks:
-            return prediction.new_zeros(()).to(
-                prediction.dtype if not torch.is_complex(prediction) else torch.float32
+            return zero_or_raise(
+                self,
+                prediction,
+                missing=f"the {h}x{w} k-space is smaller than the {ks}x{ks} Hankel kernel",
+                opt_out="allow_undersized_input",
             )
         # Build Hankel rows by extracting all sliding ks*ks patches.
         # Real and imag parts handled jointly via complex SVD (autograd-safe).
@@ -415,7 +419,7 @@ class HankelLowRankLoss(nn.Module):
 # ---------------------------------------------------------------------------
 
 
-@register_loss(name="phase_smoothness_complex", aliases=["phase_smoothness"], domain="complex")
+@register_loss(name="phase_smoothness_complex", domain="complex")
 class PhaseSmoothnessComplexLoss(nn.Module):
     """Total-variation penalty on the unwrapped image phase.
 
@@ -450,7 +454,12 @@ class PhaseSmoothnessComplexLoss(nn.Module):
                 prediction = torch.complex(real, imag)
             else:
                 # Real-only input has zero phase; nothing to regularise.
-                return prediction.new_zeros(()).to(prediction.dtype)
+                return zero_or_raise(
+                    self,
+                    prediction,
+                    missing="the prediction is real with an odd channel count (no phase)",
+                    opt_out="allow_real_input",
+                )
         # Wrap-aware finite differences via angle of conj(adjacent) * current.
         dx = prediction[..., 1:, :] * torch.conj(prediction[..., :-1, :])
         dy = prediction[..., :, 1:] * torch.conj(prediction[..., :, :-1])

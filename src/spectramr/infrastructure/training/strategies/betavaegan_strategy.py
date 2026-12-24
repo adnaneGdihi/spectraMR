@@ -25,10 +25,12 @@ from spectramr.infrastructure.training.strategies.gan import GANTrainingStrategy
 class BetaVAEGANStrategy(GANTrainingStrategy):
     """GAN strategy that adds the β-TC-VAE disentanglement term to G's loss.
 
-    The term enters through ``_auxiliary_generator_loss``, the hook both the
-    generator step and the loss report call; the GAN ``train_step`` never calls
-    ``_compute_losses_impl``, so a term added only there never trained.
+    The term enters through ``_auxiliary_generator_loss``, called by the generator step.
     """
+
+    # parallel_compat: Calls generator.beta_tc_term outside the wrapped forward, so DDP/ZeRO
+    # reduce no gradient for it and FSDP reads a shard.
+    parallel_compat = frozenset()
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -61,16 +63,6 @@ class BetaVAEGANStrategy(GANTrainingStrategy):
     ) -> Any:
         self._beta_tc_input = input_batch
         return super()._train_generator_step(input_batch, target_batch, *args, **kwargs)
-
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        self._beta_tc_input = input_batch
-        return super()._compute_losses_impl(input_batch, target_batch, epoch, **kwargs)
 
     def _auxiliary_generator_loss(
         self, image: torch.Tensor, auxiliary: Any, target: torch.Tensor

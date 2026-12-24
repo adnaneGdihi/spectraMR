@@ -41,7 +41,6 @@ PROMPT_KWARG = "acquisition_prompt"
     spatial_dims=(2,),
     input_domain=("image", "complex_image"),
     output_domain=("image", "complex_image"),
-    strict_kwargs=True,
 )
 class PromptLoRAHermitianFNO(nn.Module):
     """Hermitian FNO whose pointwise convs take an acquisition-prompt LoRA update.

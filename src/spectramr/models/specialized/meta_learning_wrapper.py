@@ -20,13 +20,6 @@ class MAMLWrapper(nn.Module):
     """
 
     def __init__(self, model: nn.Module, inner_lr: float = 0.01, first_order: bool = False):
-        """__init__.
-
-        Args:
-            model (nn.Module): Description.
-            inner_lr (float): Description.
-            first_order (bool): Description.
-        """
         super().__init__()
         self.model = model
         self.inner_lr = inner_lr
@@ -55,24 +48,7 @@ class MAMLWrapper(nn.Module):
                                 If None, tries to use model's standard forward logic via monkey-patching or stateless API.
 
         Returns:
-            Predictions on query_x using adapted weights.
-
-        forward method for MAMLWrapper.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            support_x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            support_y (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            query_x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            num_inner_steps (int): Expected input tensor.
-            functional_forward (Callable): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Predictions on query_x using adapted weights."""
         # 1. Capture initial weights (fast weights)
         # We need a way to run the model with functional parameters.
         # PyTorch >= 2.0 has torch.func (functional) which is best.

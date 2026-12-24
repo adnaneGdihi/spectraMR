@@ -15,11 +15,6 @@ class RectifiedFlow(nn.Module):
     """Rectified Flow Solver."""
 
     def __init__(self, model: nn.Module = None):
-        """__init__.
-
-        Args:
-            model (nn.Module): Description.
-        """
         super().__init__()
         self.model = model
 

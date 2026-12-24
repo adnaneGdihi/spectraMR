@@ -97,3 +97,143 @@ def test_cg_rejects_nonpositive_iterations() -> None:
         cg_data_consistency(
             torch.zeros(1, 1, 4, 4), ident, ident, torch.zeros(1, 1, 4, 4), n_iter=0
         )
+
+
+def _complex_system(seed: int, batch: int = 3, n: int = 6):
+    torch.manual_seed(seed)
+    a = torch.complex(torch.randn(batch, n, n), torch.randn(batch, n, n))
+    x0 = torch.complex(torch.randn(batch, n, 1), torch.randn(batch, n, 1))
+    y = torch.complex(torch.randn(batch, n, 1), torch.randn(batch, n, 1))
+    return a, x0, y
+
+
+def test_per_sample_gives_each_sample_its_own_solve() -> None:
+    """A batch-wide step size made one sample's answer depend on the rest of its batch."""
+    a, x0, y = _complex_system(4)
+    fwd = lambda t: a[: t.shape[0]] @ t  # noqa: E731
+    adj = lambda t: a[: t.shape[0]].mH @ t  # noqa: E731
+    batched = cg_data_consistency(x0, fwd, adj, y, n_iter=3, lam=0.1, tol=None, per_sample=True)
+    for i in range(3):
+        alone = cg_data_consistency(
+            x0[i : i + 1],
+            lambda t, i=i: a[i] @ t,
+            lambda t, i=i: a[i].mH @ t,
+            y[i : i + 1],
+            n_iter=3,
+            lam=0.1,
+            tol=None,
+            per_sample=True,
+        )
+        torch.testing.assert_close(batched[i : i + 1], alone, rtol=1e-5, atol=1e-6)
+    shared = cg_data_consistency(x0, fwd, adj, y, n_iter=3, lam=0.1, tol=None)
+    assert not torch.allclose(shared, batched)
+
+
+def test_tol_none_runs_on_meta_with_no_host_sync() -> None:
+    """``rs_old <= tol2`` is a Python bool of a tensor: a host sync, and an error on meta."""
+    x0 = torch.zeros(2, 1, 4, 4, device="meta")
+    ident = lambda t: t  # noqa: E731
+    out = cg_data_consistency(x0, ident, ident, x0, n_iter=3, tol=None, per_sample=True)
+    assert out.device.type == "meta" and out.shape == x0.shape
+
+
+def test_a_tensor_lambda_receives_a_gradient() -> None:
+    a, x0, y = _complex_system(5)
+    lam = torch.tensor(0.2, requires_grad=True)
+    out = cg_data_consistency(
+        x0, lambda t: a @ t, lambda t: a.mH @ t, y, n_iter=4, lam=lam, tol=None, per_sample=True
+    )
+    out.abs().sum().backward()
+    assert lam.grad is not None and torch.isfinite(lam.grad) and lam.grad != 0
+
+
+def test_per_sample_with_a_tolerance_raises() -> None:
+    ident = lambda t: t  # noqa: E731
+    with pytest.raises(ValueError, match="pass tol=None"):
+        cg_data_consistency(
+            torch.zeros(2, 1, 4, 4), ident, ident, torch.zeros(2, 1, 4, 4), per_sample=True
+        )
+
+
+def _pre_change_cg(x0, forward_op, adjoint_op, y, *, n_iter, lam, tol):
+    """The loop as it stood before ``per_sample``/``tol=None``, kept as the bit-for-bit oracle."""
+
+    def inner(u, v):
+        s = (u.conj() * v if torch.is_complex(u) else u * v).sum()
+        return s.real if torch.is_complex(s) else s
+
+    def normal(v):
+        return adjoint_op(forward_op(v)) + lam * v
+
+    rhs = adjoint_op(y) + lam * x0
+    x = x0.clone()
+    r = rhs - normal(x)
+    p = r.clone()
+    rs_old = inner(r, r)
+    for _ in range(n_iter):
+        if rs_old <= tol * tol:
+            break
+        ap = normal(p)
+        alpha = rs_old / inner(p, ap).clamp_min(1e-12)
+        x = x + alpha * p
+        r = r - alpha * ap
+        rs_new = inner(r, r)
+        p = r + (rs_new / rs_old.clamp_min(1e-12)) * p
+        rs_old = rs_new
+    return x
+
+
+@pytest.mark.parametrize("tol", [1e-6, 1e-1])
+def test_the_defaults_reproduce_the_previous_solver_bit_for_bit(tol: float) -> None:
+    """DDS, SSDU, EI and Ambient call with the defaults; their outputs must not move."""
+    a, x0, y = _complex_system(6)
+    fwd = lambda t: a @ t  # noqa: E731
+    adj = lambda t: a.mH @ t  # noqa: E731
+    new = cg_data_consistency(x0, fwd, adj, y, n_iter=7, lam=0.05, tol=tol)
+    old = _pre_change_cg(x0, fwd, adj, y, n_iter=7, lam=0.05, tol=tol)
+    assert torch.equal(new, old)
+
+
+def _modl_shaped_system(full: bool = False):
+    """The MoDL call: ``z`` ``[B, 1, H, W]`` complex, ``A = M F S`` with unit-RSS maps."""
+    from spectramr.infrastructure.physics.multicoil_ei_operator import MulticoilEIOperator
+
+    torch.manual_seed(7)
+    b, c, h = 2, 4, 16
+    maps = torch.randn(b, c, h, h, dtype=torch.complex64)
+    maps = maps / maps.abs().pow(2).sum(1, keepdim=True).sqrt()
+    plane = torch.ones(b, 1, h, h)
+    if not full:
+        plane = torch.zeros(b, 1, h, h)
+        plane[..., ::3] = 1
+        plane[..., 6:10] = 1
+    op = MulticoilEIOperator(maps, plane, where="test")
+    z = torch.randn(b, 1, h, h, dtype=torch.complex64)
+    y = op.forward(torch.randn(b, 1, h, h, dtype=torch.complex64))
+    return op, z, y
+
+
+@pytest.mark.parametrize("scale", [1e-8, 1e-4, 1.0, 1e4])
+def test_per_sample_cg_is_scale_equivariant(scale: float) -> None:
+    """CG is linear: an absolute floor on the step denominators broke this at small scale."""
+    op, z, y = _modl_shaped_system()
+    kw = {"n_iter": 10, "lam": 0.05, "tol": None, "per_sample": True}
+    ref = cg_data_consistency(z, op.forward, op.adjoint, y, **kw)
+    out = cg_data_consistency(z * scale, op.forward, op.adjoint, y * scale, **kw) / scale
+    assert float((out - ref).norm() / ref.norm()) < 1e-5
+
+
+@pytest.mark.parametrize("case", ["all_zero", "converged"])
+def test_per_sample_cg_stays_finite_on_a_zero_residual(case: str) -> None:
+    """An exactly zero step denominator means a finished sample: step 0, finite gradients."""
+    op, z, y = _modl_shaped_system(full=case == "converged")
+    if case == "all_zero":
+        z, y = torch.zeros_like(z), torch.zeros_like(y)
+    z = z.clone().requires_grad_(True)
+    lam = torch.tensor(0.05, requires_grad=True)
+    out = cg_data_consistency(
+        z, op.forward, op.adjoint, y, n_iter=6, lam=lam, tol=None, per_sample=True
+    )
+    out.abs().pow(2).sum().backward()
+    assert torch.isfinite(out).all() and torch.isfinite(z.grad).all()
+    assert torch.isfinite(lam.grad)

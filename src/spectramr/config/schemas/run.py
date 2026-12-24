@@ -47,6 +47,7 @@ from __future__ import annotations
 from pydantic import BaseModel, Field, model_validator
 
 from spectramr.config.schemas.renames import reject_renamed_keys
+from spectramr.config.schemas.seeds import RunSeedsSchema
 
 #: Raised by the loader when a document authors ``run.config_version`` itself.
 #: Kept here so the message lives next to the field it is about, while the check
@@ -73,13 +74,20 @@ class RunConfigSchema(BaseModel):
         "frozen": True,
     }
 
-    _reject_renamed = model_validator(mode="before")(classmethod(reject_renamed_keys("run")))
+    _reject_renamed = model_validator(mode="before")(classmethod(reject_renamed_keys("run")))  # type: ignore[arg-type]
 
     seed: int = Field(
         default=42,
         description=(
             "Random seed for reproducibility. The ONE seed — both the old root "
             "`seed:` and `training.seed` rename into this."
+        ),
+    )
+    seeds: RunSeedsSchema = Field(
+        default_factory=RunSeedsSchema,
+        description=(
+            "Named seed streams derived from `seed`; a key pins one stream's root. "
+            "`split` defaults to 42 and is independent of `seed`."
         ),
     )
     device: str = Field(

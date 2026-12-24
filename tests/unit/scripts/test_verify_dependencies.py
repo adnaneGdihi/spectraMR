@@ -113,10 +113,12 @@ def test_load_dependency_groups_has_core_and_extras():
 # `bnb` and `deepspeed` were previously assumed to need a CUDA toolchain and were
 # absent from `all`; both build clean under isolation, so they are now IN and
 # this guard is green rather than standing red on them.
+#   tracking  - a laptop-side MLflow stack (pyproject) no cluster lane needs.
+#   oracle    - torchkbnufft, a test-only NUFFT reference that `dev` carries (1748ea71a7).
 # Groups deliberately outside `all`. NOT a synonym for "unbuildable": three of
 # these cannot resolve one-shot, while `registration` resolves perfectly well and
 # is held out because it would drag numpy/scipy backwards under everything else.
-_EXCLUDED_FROM_ALL = {"mamba", "attention", "radiomics", "registration"}
+_EXCLUDED_FROM_ALL = {"mamba", "attention", "oracle", "radiomics", "registration", "tracking"}
 # Meta-groups are themselves self-references, not concrete feature extras.
 _META_GROUPS = {"all", "dev"}
 

@@ -20,8 +20,8 @@ that catch the bug at submission time (the smoke wrapper's
 
 2. **Discriminator declared → ``losses.gan`` required** — new check
    ``check_discriminator_requires_gan_losses``. Fires when
-   ``model.discriminator_component`` (v6.0) or ``model.discriminator``
-   (legacy) is set but ``losses.gan.enable_adversarial`` is falsy.
+   ``model.discriminator_component`` is set but
+   ``losses.gan.enable_adversarial`` is falsy.
 
 3. **Diffusion paradigm requires ``training.diffusion``** — already
    in ``_PARADIGM_REQUIREMENTS`` from a prior round; pinned here for
@@ -33,9 +33,7 @@ each rule fires (or doesn't fire) appropriately.
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
-import pytest
 
 
 def _mock_settings(**overrides) -> SimpleNamespace:
@@ -48,7 +46,6 @@ def _mock_settings(**overrides) -> SimpleNamespace:
     )
     model = SimpleNamespace(
         discriminator_component=overrides.pop("discriminator_component", None),
-        discriminator=overrides.pop("discriminator", None),
         model_kwargs=overrides.pop("model_kwargs", {}),
     )
     losses = SimpleNamespace(
@@ -66,27 +63,19 @@ def _mock_settings(**overrides) -> SimpleNamespace:
 # ── PINN paradigm requirement ───────────────────────────────────────────────
 
 
-def test_paradigm_required_fires_for_pinn_without_losses_block() -> None:
-    """When the strategy looks like PINN but ``losses.pinn`` is None,
-    ``check_paradigm_required_fields`` must emit a failing result."""
+def test_paradigm_required_does_not_demand_losses_pinn() -> None:
+    """A list-only PINN arm has no ``losses.pinn``; the audit must not demand it."""
     from spectramr.infrastructure.validation.config_health_checker import (
         ConfigHealthChecker,
     )
 
-    checker = ConfigHealthChecker()
     cfg = _mock_settings(
         strategy_class="spectramr.infrastructure.training.strategies.pinn_strategy.PINNStrategy",
         training_mode="pinn",
         losses_pinn=None,
     )
-    results = checker.check_paradigm_required_fields(cfg)
-    failing = [r for r in results if not r.passed]
-    assert any("pinn" in r.message.lower() and "losses.pinn" in str(r.yaml_keys).lower()
-               for r in failing), (
-        "F15: PINN paradigm without losses.pinn must fire a "
-        "check_paradigm_required_fields failure. "
-        "See TODO/audit/smoke_audit_20260521.md §F15."
-    )
+    results = ConfigHealthChecker().check_paradigm_required_fields(cfg)
+    assert not [r for r in results if not r.passed and "losses.pinn" in str(r.yaml_keys).lower()]
 
 
 def test_paradigm_required_passes_when_pinn_block_present() -> None:
@@ -110,6 +99,22 @@ def test_paradigm_required_passes_when_pinn_block_present() -> None:
     assert not failing_pinn, (
         "When losses.pinn is set, the paradigm-required check must pass."
     )
+
+
+def test_pinn_arm_without_an_enabled_term_fails_the_audit() -> None:
+    from spectramr.infrastructure.validation.config_health_checker import ConfigHealthChecker
+
+    cfg = _mock_settings(
+        strategy_class="spectramr.infrastructure.training.strategies.pinn_strategy.PINNStrategy",
+        losses_pinn=None,
+    )
+    from spectramr.config.schemas.loss import LossConfigSchema
+
+    cfg.losses = LossConfigSchema()
+    failing = [r for r in ConfigHealthChecker().check_pinn_has_enabled_term(cfg) if not r.passed]
+    assert failing and "no loss term is enabled" in failing[0].message
+    cfg.losses = LossConfigSchema(pinn={"enable_pde": True})
+    assert ConfigHealthChecker().check_pinn_has_enabled_term(cfg) == []
 
 
 # ── Discriminator → losses.gan requirement ──────────────────────────────────
@@ -162,30 +167,11 @@ def test_no_discriminator_returns_pass() -> None:
     assert result.passed
 
 
-def test_legacy_model_discriminator_layout_also_triggers() -> None:
-    """The legacy ``model.discriminator`` (without _component suffix)
-    must also be detected. Pinned so future schema migrations don't
-    silently break the legacy path."""
-    from spectramr.infrastructure.validation.config_health_checker import (
-        ConfigHealthChecker,
-    )
-
-    checker = ConfigHealthChecker()
-    cfg = _mock_settings(
-        discriminator=SimpleNamespace(some_field=True),  # legacy block
-        losses_gan=None,
-    )
-    result = checker.check_discriminator_requires_gan_losses(cfg)
-    assert not result.passed, (
-        "Legacy model.discriminator block must also trigger the audit gate."
-    )
-
-
 def test_adversarial_loss_without_a_discriminator_fires() -> None:
     """The converse: ``enable_adversarial`` with nothing to build a critic from.
 
     Under ``training_mode: gan`` the optimizer builder raises at build time; under the
-    disentangled strategy the adversarial step was silently skipped (sabine job 17885803).
+    disentangled strategy the adversarial step was silently skipped (cluster job 17885803).
     """
     from spectramr.infrastructure.validation.config_health_checker import (
         ConfigHealthChecker,

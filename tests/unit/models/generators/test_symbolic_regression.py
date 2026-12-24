@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from spectramr.models.factories.model_factory import ModelCreationError, ModelFactory
+from spectramr.models.factories.model_factory import ModelFactory
 
 ARM_KWARGS = {
     "num_symbolic_terms": 5,
@@ -56,7 +56,8 @@ def test_solver_record_stamps_the_declaration():
 
 
 def test_unread_model_kwarg_raises():
-    with pytest.raises(ModelCreationError, match="features"):
+    # The constructor's own TypeError: the factory does not wrap constructor errors.
+    with pytest.raises(TypeError, match="features"):
         _build(features=[32, 64])
 
 

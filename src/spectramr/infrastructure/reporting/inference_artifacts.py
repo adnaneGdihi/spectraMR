@@ -47,7 +47,9 @@ from typing import Any
 
 import torch
 
+from spectramr.core.metrics.instance_reuse import InstanceReuse
 from spectramr.core.metrics.registry import MetricsRegistry
+from spectramr.core.seeding import seed_stamp
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +63,7 @@ STATUS_FAILED = "failed"
 REASON_UNREGISTERED = "unregistered"
 REASON_NO_REFERENCE = "no_reference_available_on_this_path"
 REASON_NEEDS_CONTEXT = "measurement_context_not_assembled"
+REASON_DATA_RANGE_UNSUPPORTED = "declared_data_range_not_accepted"
 
 FINAL_EVAL_JSON = "final_eval.json"
 FINAL_EVAL_MANIFEST_JSON = "final_eval_manifest.json"
@@ -109,14 +112,19 @@ class InferenceEvaluator:
     have to remember which one is which.
     """
 
-    def __init__(self, declared: list[str], *, device: str = "cpu") -> None:
+    def __init__(
+        self, declared: list[str], *, device: str = "cpu", data_range: float | None = None
+    ) -> None:
         self._declared = list(dict.fromkeys(declared))  # de-dupe, keep order
         self._device = device
+        self._data_range = data_range
         self._values: dict[str, dict[str, float]] = {}
         self._failures: dict[str, str] = {}
         self._skips: dict[str, str] = {}
         self._saw_reference = False
         self._cases = 0
+        # A perceptual backbone is loaded for the run, not for every case.
+        self._reuse = InstanceReuse()
 
     @property
     def declared(self) -> list[str]:
@@ -152,8 +160,16 @@ class InferenceEvaluator:
                 self._skips.setdefault(name, reason)
                 continue
             try:
-                metric = MetricsRegistry.get(name, device=self._device)
-                raw = metric(prediction) if target is None else metric(prediction, target)
+                metric = self._reuse.build(name, self._device)
+                kwargs = self._range_kwargs(metric)
+                if kwargs is None:
+                    self._skips.setdefault(name, REASON_DATA_RANGE_UNSUPPORTED)
+                    continue
+                raw = (
+                    metric(prediction, **kwargs)
+                    if target is None
+                    else metric(prediction, target, **kwargs)
+                )
                 # Terminal artifact write, not the training loop -- the
                 # device sync non-negotiable 9 forbids is scoped to the hot
                 # loop, and there is nothing left to overlap with here.
@@ -162,6 +178,18 @@ class InferenceEvaluator:
                 self._failures.setdefault(name, f"{type(exc).__name__}: {exc}")
                 continue
             self._values.setdefault(name, {})[case_id] = value
+        self._reuse.clear_state()
+
+    def _range_kwargs(self, metric: object) -> dict[str, float] | None:
+        """``data_range`` for a metric that takes one; ``None`` when a declared range cannot be passed."""
+        if self._data_range is None:
+            return {}
+        from spectramr.core.metrics.computer import resolve_metric_call_shape
+
+        accepted = resolve_metric_call_shape(getattr(metric, "forward", metric)).accepted_kwargs
+        if accepted is not None and "data_range" not in accepted:
+            return None
+        return {"data_range": self._data_range}
 
     def outcomes(self) -> list[MetricOutcome]:
         """Every declared metric, in declaration order, with what became of it."""
@@ -210,13 +238,14 @@ class InferenceEvaluator:
         csv_path = run_dir / METRICS_CSV
         with csv_path.open("w", newline="") as fh:
             writer = csv.writer(fh)
-            writer.writerow(["metric", "subject_id", "value", "status", "reason"])
+            stamp = seed_stamp()
+            writer.writerow(["metric", "subject_id", "value", "status", "reason", *stamp])
             for o in outcomes:
                 if o.status == STATUS_COMPUTED:
                     for subject_id, value in sorted((o.values or {}).items()):
-                        writer.writerow([o.name, subject_id, value, o.status, ""])
+                        writer.writerow([o.name, subject_id, value, o.status, "", *stamp.values()])
                 else:
-                    writer.writerow([o.name, "", "", o.status, o.reason or ""])
+                    writer.writerow([o.name, "", "", o.status, o.reason or "", *stamp.values()])
 
         n_ok = sum(1 for o in outcomes if o.status == STATUS_COMPUTED)
         logger.info(
@@ -244,7 +273,7 @@ def write_inference_run_summary(
 ) -> Path:
     """Write the ``run_summary.json`` facts a prediction run can honestly claim.
 
-    ``aggregator._RUN_SUMMARY_FACTS`` folds exactly four keys into the tidy frame
+    ``aggregator_flatten._RUN_SUMMARY_FACTS`` folds exactly four keys into the tidy frame
     (``model_params``, ``iterations_per_sec``, ``duration_sec``,
     ``effective_batch``), which is what feeds ``fig_1_16_run_summary_card`` and
     ``fig_1_15_computational_profile``.

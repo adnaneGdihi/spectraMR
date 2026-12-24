@@ -13,6 +13,7 @@ import pytest
 import torch
 import torch.nn as nn
 
+from spectramr.config.schemas.trainable_selection import TrainableSelectionSchema
 from spectramr.domain.exceptions import ConfigurationError
 from spectramr.infrastructure.training.builders.optimization_builder import (
     OptimizationBuilder,
@@ -24,13 +25,12 @@ from spectramr.infrastructure.training.optimizer_resolution import (
 
 
 def _registry_names() -> set[str]:
-    """Canonical registered optimizer names, aliases excluded.
+    """Canonical registered optimizer names.
 
     Read from the registry at collection time rather than hand-listed: the
     factory's bug survived because the coverage suite next door enumerated six
-    names, all of which happened to be handled. Aliases are dropped because
-    ``OPTIMIZER_ALIASES`` normalises them onto a canonical entry, so testing
-    both spellings tests the same class twice.
+    names, all of which happened to be handled. The registry holds only the
+    canonical names, intersected with the enum so the two cannot drift.
     """
     from spectramr.config.schemas.enums import OPTIMIZER_NAMES
     from spectramr.infrastructure.training.optimizer_registry import OptimizerRegistry
@@ -91,6 +91,7 @@ class _Opt:
         self.precision = SimpleNamespace(enabled=False, dtype=None)
         # The scheduler's default period counts optimizer steps, so it reads this.
         self.gradient = SimpleNamespace(accumulation_steps=1)
+        self.trainable = TrainableSelectionSchema()
         self.lr_scheduler_strategy = "cosine"
         self.lr_scheduler_kwargs: dict[str, Any] = {}
         self.scheduler: dict[str, Any] | None = None
@@ -113,6 +114,8 @@ class _Opt:
 class _Training:
     def __init__(self, max_iterations: int | None = 30000) -> None:
         self.max_iterations = max_iterations
+        self.strategy_class = "reconstruction"
+        self.training_mode = None
 
 
 class _Cfg:
@@ -470,3 +473,83 @@ class TestParameterFreeGenerator:
         b._optimizers = {}
         with pytest.raises(ValueError, match="No optimizers created"):
             b.validate()
+
+
+class TestCategoryRatiosReachTheGeneratorGroups:
+    """The run's builder threads model_kwargs to the resolver: a legacy KAN ratio fires."""
+
+    @staticmethod
+    def _tiny() -> nn.Module:
+        from spectramr.models.blocks.kan_layer import KANLayer
+        from spectramr.models.generators.kspace_cold_diffusion_generator import (
+            KSpaceColdDiffusionGenerator,
+        )
+
+        class Tiny(nn.Module):
+            get_differential_lr_param_groups = (
+                KSpaceColdDiffusionGenerator.get_differential_lr_param_groups
+            )
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.kan = KANLayer(3, 2)
+                self.body = nn.Linear(2, 2)
+
+        return Tiny()
+
+    def _kan_lr(self, **optimizer: Any) -> float:
+        from spectramr.config.schemas.optimization import OptimizationConfigSchema
+
+        cfg = _Cfg(OptimizationConfigSchema(optimizer={"learning_rate": 1e-3, **optimizer}))
+        cfg.model = SimpleNamespace(model_kwargs=None)
+        b = OptimizationBuilder(cfg, models={"generator": self._tiny()}).build_optimizers()
+        return next(g["lr"] for g in b._optimizers["opt_g"].param_groups if g.get("name") == "kan")
+
+    def test_category_groups_set_the_kan_lr(self) -> None:
+        assert self._kan_lr(category_groups={"kan_spline": {"lr_multiplier": 0.1}}) == (
+            pytest.approx(1e-4)
+        )
+
+    def test_a_legacy_model_kwargs_ratio_is_not_read(self) -> None:
+        from spectramr.config.schemas.optimization import OptimizationConfigSchema
+
+        legacy = _Cfg(OptimizationConfigSchema(optimizer={"learning_rate": 1e-3}))
+        legacy.model = SimpleNamespace(model_kwargs={"kan_lr_ratio": 0.1})
+        built = OptimizationBuilder(legacy, models={"generator": self._tiny()}).build_optimizers()
+        assert built._optimizer_specs["generator"].category_ratios == {}
+
+
+class TestClassicalBackboneArmBuildsNoOptimizer:
+    """baseline_cs_l1_wavelet_single_pass: a k-space cold-diffusion wrapper around a
+    classical SENSE solver, built through the production resolver."""
+
+    _ARM = (
+        "experiments/inprogress/kspace_filling/baselines_regular/"
+        "baseline_cs_l1_wavelet_single_pass.yaml"
+    )
+
+    def test_the_wrapper_declares_parameter_free_and_gets_no_optimizer(self):
+        from spectramr.config.settings import TrainingSettings
+        from spectramr.core.parameter_free import declares_parameter_free
+        from spectramr.infrastructure.builders.generator_kwargs import (
+            resolve_full_generator_kwargs,
+        )
+        from spectramr.models.factories.model_factory import get_model_factory
+        from spectramr.models.registry import get_model_class
+
+        settings = TrainingSettings.from_yaml(self._ARM)
+        model_type = settings.model.model_type
+        resolved = resolve_full_generator_kwargs(
+            settings, model_cls=get_model_class(model_type), device="cpu"
+        )
+        gen = get_model_factory().create_generator(
+            model_type,
+            in_channels=settings.model.in_channels,
+            out_channels=settings.model.out_channels,
+            _declared_keys=resolved.declared_keys,
+            **resolved.kwargs,
+        )
+        assert declares_parameter_free(gen)
+        b = OptimizationBuilder(_Cfg(_Opt()), models={"generator": gen})
+        optimizers, schedulers, _ = b.build_optimizers().build_schedulers().validate().build()
+        assert optimizers == {} and schedulers == {}

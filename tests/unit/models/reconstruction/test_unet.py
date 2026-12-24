@@ -439,8 +439,8 @@ class TestUNetIntegration:
 
 # --- Regression tests for spectramr.models.reconstruction.unet -----------------
 # These cover the configurable residual block's fail-loud contract:
-#   * unimplemented AttentionType members must raise (pitfall #9/#10), never
-#     silently degrade to nn.Identity.
+#   * AttentionType holds only what the block builds, and an attention it cannot
+#     build must raise (pitfall #9/#10), never silently degrade to nn.Identity.
 #   * BlockType.DENSE is advertised by the enum but unimplemented; construction
 #     must raise NotImplementedError instead of crashing mid-forward with an
 #     UnboundLocalError on `out`.
@@ -457,23 +457,16 @@ from spectramr.models.reconstruction.unet import (
 class TestConfigurableResidualBlockAttentionContract:
     """Fail-loud contract for the attention dispatch."""
 
-    @pytest.mark.parametrize(
-        "at",
-        [
-            AttentionType.SELF,
-            AttentionType.CROSS_CONTRAST_OLMPA,
-            AttentionType.DUAL_DOMAIN,
-            AttentionType.KAN_DUAL_DOMAIN,
-            AttentionType.WAVELET_FREQ,
-            AttentionType.KERNELIZED,
-            AttentionType.SPARSE,
-        ],
-    )
-    def test_residual_block_raises_on_unimplemented_attention(self, at):
-        # pitfall #9/#10: unimplemented attention must fail loud, never no-op to
-        # Identity.
+    def test_the_enum_is_exactly_what_the_block_builds(self):
+        # The k-space names live in their registry; an outside name must not parse.
+        assert {e.value for e in AttentionType} == {"none", "channel", "spatial"}
+        with pytest.raises(ValueError):
+            AttentionType("self")
+
+    def test_residual_block_raises_on_attention_none_with_attention_on(self):
+        # pitfall #9/#10: an attention it cannot build must fail loud, never no-op to Identity.
         with pytest.raises(ValueError, match="does not implement attention_type"):
-            ConfigurableResidualBlock(16, use_attention=True, attention_type=at)
+            ConfigurableResidualBlock(16, use_attention=True, attention_type=AttentionType.NONE)
 
     def test_residual_block_supported_attention_builds(self):
         # The two implemented members must build a real (non-Identity) module.
@@ -487,10 +480,9 @@ class TestConfigurableResidualBlockAttentionContract:
         assert not isinstance(sp_block.attention, nn.Identity)
 
     def test_residual_block_no_attention_keeps_identity(self):
-        # use_attention=False must keep nn.Identity regardless of attention_type,
-        # and must NOT raise even for an otherwise-unimplemented member.
+        # use_attention=False must keep nn.Identity regardless of attention_type.
         block = ConfigurableResidualBlock(
-            16, use_attention=False, attention_type=AttentionType.SELF
+            16, use_attention=False, attention_type=AttentionType.CHANNEL
         )
         assert isinstance(block.attention, nn.Identity)
 
@@ -567,31 +559,27 @@ class TestUNetDiscardsEveryDataConsistencyKwarg:
 
         return dict(ssot_pairs(DataConsistencyConfig()))
 
-    def test_default_physics_block_does_not_break_construction(self):
-        # REGRESSION: DC_SSOT_KEYS grew the three noise keys, and UNet's
-        # hand-written pop-list did not grow with it, so every ``standard_unet``
-        # arm raised "Unexpected keyword argument 'train_noise_level' for
-        # UNetConfig" at build time — including the 121 arms that declare no
-        # physics block at all and the 24 that declare enabled: false.
-        from spectramr.models.reconstruction.unet import UNet
+    def test_no_ssot_row_is_a_unet_parameter(self):
+        """UNet names no DC key, so the factory injects none of the set.
 
-        model = UNet(in_channels=1, out_channels=1, **self._dc_kwargs_from_schema_defaults())
-        assert model.config.in_channels == 1
-
-    def test_every_ssot_row_is_discarded(self):
-        """Each row on its own, so a seventh row cannot land unhandled.
-
-        This pin cannot go red by *addition* any more, and that is the point:
-        UNet derives its discard set from ``DC_SSOT_KEYS`` rather than
-        restating it, so growing the table grows the discard set. It goes red
-        if someone reintroduces a hand-written list.
+        The set is ``DC_SSOT_KEYS`` itself (non-negotiable 17: one owner); a row that
+        became a UNet parameter would reach the constructor again.
         """
+        import inspect
+
         from spectramr.infrastructure.physics.dc_settings import DC_SSOT_KEYS
+        from spectramr.models.constructor_schema import (
+            Declaration,
+            class_constructor_schema,
+            read_schema,
+        )
         from spectramr.models.reconstruction.unet import UNet
 
         forwarded = self._dc_kwargs_from_schema_defaults()
-        for kwarg, _field in DC_SSOT_KEYS:
-            UNet(in_channels=1, out_channels=1, **{kwarg: forwarded[kwarg]})
+        assert set(forwarded) == {kwarg for kwarg, _ in DC_SSOT_KEYS}
+        assert not set(forwarded) & set(inspect.signature(UNet.__init__).parameters)
+        schema = class_constructor_schema(UNet)
+        assert {read_schema(schema, k) for k in forwarded} == {Declaration.UNDECLARED}
 
     def test_an_unknown_kwarg_still_raises(self):
         """The discard set widened; the strict check did not go away."""
@@ -684,12 +672,88 @@ class TestFeaturesAreNotSilentlyDiscarded:
 
         UNet(in_channels=1, out_channels=1, features=declared)
 
-    @pytest.mark.parametrize("declared", [32, (32, 64, 128, 256, 512), [8, 16]])
-    def test_a_different_value_raises(self, declared):
+    def test_a_different_int_raises(self):
         from spectramr.models.reconstruction.unet import UNet
 
         with pytest.raises(ValueError, match="not honoured"):
-            UNet(in_channels=1, out_channels=1, features=declared)
+            UNet(in_channels=1, out_channels=1, features=32)
+
+    def test_a_doubling_sequence_sets_width_and_depth(self):
+        from spectramr.models.reconstruction.unet import UNet
+
+        model = UNet(in_channels=1, out_channels=1, features=[32, 64, 128, 256, 512])
+        assert model.features == (32, 64, 128, 256, 512)
+        assert model.depth == 4
+
+    def test_a_non_doubling_sequence_raises(self):
+        from spectramr.models.reconstruction.unet import UNet
+
+        with pytest.raises(ValueError, match="double"):
+            UNet(in_channels=1, out_channels=1, features=[8, 16, 40])
+
+
+class TestBaseChannelsAndUnbuiltKwargs:
+    """``base_channels`` used to be popped unread, so a 32-wide arm trained a 64-wide network."""
+
+    def test_base_channels_sets_the_first_width(self):
+        from spectramr.models.reconstruction.unet import UNet
+
+        model = UNet(in_channels=1, out_channels=1, base_channels=8, depth=2)
+        assert model.features[:3] == (8, 16, 32)
+        assert model.outc.in_channels == 8
+
+    def test_the_schema_default_builds_the_default_network(self):
+        from spectramr.models.reconstruction.unet import UNet, UNetConfig
+
+        assert UNet(in_channels=1, out_channels=1, base_channels=64).features == UNetConfig.features
+
+    def test_a_features_sequence_outranks_the_forwarded_base_channels(self):
+        from spectramr.models.reconstruction.unet import UNet
+
+        model = UNet(in_channels=1, out_channels=1, base_channels=64, features=[8, 16, 32])
+        assert model.features == (8, 16, 32)
+
+    def test_channel_mult_outranks_the_forwarded_base_channels(self):
+        from spectramr.models.reconstruction.unet import UNet
+
+        model = UNet(
+            in_channels=1, out_channels=1, base_channels=64, model_channels=8, channel_mult=(1, 2)
+        )
+        assert model.features == (8, 16)
+
+    @pytest.mark.parametrize(
+        "key",
+        [
+            "num_res_blocks",
+            "num_residual_blocks",
+            "attention_resolutions",
+            "feature_dim",
+            "max_features",
+        ],
+    )
+    def test_an_unbuilt_architecture_kwarg_is_not_a_parameter(self, key):
+        """The refusal is the relocation table's; the constructor no longer names the key."""
+        from spectramr.models.reconstruction.unet import UNet
+
+        with pytest.raises(TypeError):
+            UNet(in_channels=1, out_channels=1, base_channels=8, depth=1, **{key: 2})
+
+    def test_multipliers_that_match_the_built_widths_are_accepted(self):
+        from spectramr.models.reconstruction.unet import UNet
+
+        UNet(in_channels=1, out_channels=1, base_channels=8, depth=2, channel_multipliers=[1, 2, 4])
+
+    def test_multipliers_that_differ_from_the_built_widths_raise(self):
+        from spectramr.models.reconstruction.unet import UNet
+
+        with pytest.raises(ValueError, match="channel_multipliers"):
+            UNet(
+                in_channels=1,
+                out_channels=1,
+                base_channels=8,
+                depth=3,
+                channel_multipliers=[1, 2, 2, 4],
+            )
 
 
 class TestDecoderReceivesTheTimeEmbedding:
@@ -723,3 +787,18 @@ class TestUNetDeclaresWhatItConsumes:
         blind = UNet(in_channels=1, out_channels=1, depth=1)
         assert timed.consumes_time is True
         assert blind.consumes_time is False
+
+
+def test_sequence_features_set_width_and_depth() -> None:
+    from spectramr.models.reconstruction.unet import UNet
+
+    m = UNet(in_channels=1, out_channels=4, features=[32, 64, 128, 256])
+    assert m.features == (32, 64, 128, 256)
+    assert m.depth == 3
+
+
+def test_non_doubling_sequence_features_raise() -> None:
+    from spectramr.models.reconstruction.unet import UNet
+
+    with pytest.raises(ValueError, match="double"):
+        UNet(in_channels=1, out_channels=1, features=[32, 48, 128])

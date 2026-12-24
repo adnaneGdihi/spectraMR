@@ -61,20 +61,7 @@ class _MarkerEncoder(nn.Module):
             marker: ``[B]`` or ``[B, D]`` marker signal.
 
         Returns:
-            Conditioning vector ``[B, cond_dim]``.
-
-        forward method for _MarkerEncoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            marker (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Conditioning vector ``[B, cond_dim]``."""
         if marker.dim() == 1:
             marker = marker.unsqueeze(-1)
         return self.net(marker)
@@ -142,21 +129,7 @@ class _VelocityFieldUNet(nn.Module):
             cond: Conditioning vector ``[B, cond_dim]``.
 
         Returns:
-            Velocity field ``[B, 2, H, W]``.
-
-        forward method for _VelocityFieldUNet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            cond (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Velocity field ``[B, 2, H, W]``."""
         # Encoder
         e1 = self.enc1(x)  # [B, 32, H, W]
         e2 = self.enc2(e1)  # [B, 64, H/2, W/2]
@@ -197,7 +170,6 @@ class NeuralAdvectionGenerator(nn.Module, IGenerator):
         marker_dim: int = 1,
         cond_dim: int = 64,
         base_channels: int = 32,
-        **kwargs: Any,
     ) -> None:
         super().__init__()
         self.in_channels = in_channels
@@ -280,21 +252,7 @@ class NeuralAdvectionGenerator(nn.Module, IGenerator):
                 defaults to zeros (identity transform).
 
         Returns:
-            Motion-corrected image ``[B, C, H, W]``.
-
-        forward method for NeuralAdvectionGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            marker_signal (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Motion-corrected image ``[B, C, H, W]``."""
         if marker_signal is None:
             marker_signal = torch.zeros(x.shape[0], device=x.device)
 

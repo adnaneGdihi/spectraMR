@@ -17,14 +17,18 @@ Two independent properties, and both have failed in this repo before:
 
 from __future__ import annotations
 
+import math
 import re
 from unittest import mock
 
+import numpy as np
 import pytest
 import torch
 
 from spectramr.core.metrics import scalar_transfer
-from spectramr.core.metrics.scalar_transfer import fuse_to_host
+from spectramr.core.metrics.outcome import NotApplicableSample
+from spectramr.core.metrics.scalar_transfer import fuse_to_host, host_scalars
+from tests.unit.core.metrics._host_scalar_grid import NOT_APPLICABLE, VALUE_GRID
 
 
 class TestTransfersCorrectValues:
@@ -117,3 +121,63 @@ class TestDetachment:
         """Metrics are computed under no_grad in most paths, but not all."""
         t = (torch.tensor([2.0], requires_grad=True) * 3).sum()
         assert fuse_to_host([t]) == [6.0]
+
+
+# host_scalars: the grid is shared with the sink and recorder tests, so every
+# consumer is checked against the same outcome per input type.
+class TestHostScalars:
+    @pytest.mark.parametrize(("factory", "expected"), VALUE_GRID)
+    def test_each_input_type(self, factory, expected):
+        metrics = {"psnr": 30.0, "probe": factory()}
+        if expected is TypeError:
+            with pytest.raises(TypeError, match="'probe'"):
+                host_scalars(metrics)
+            return
+        out = host_scalars(metrics)
+        if expected == NOT_APPLICABLE:
+            assert "probe" not in out.values
+            assert out.not_applicable["probe"].reason == "no_mask"
+            assert math.isnan(out.as_row()["probe"])
+        else:
+            assert out.values == {"psnr": 30.0, "probe": expected}
+            assert type(out.values["probe"]) is float
+
+    @pytest.mark.parametrize(
+        "value",
+        [np.bool_(True), torch.tensor(True), None, np.str_("x"), torch.tensor(1 + 2j), 1 + 2j],
+        ids=["numpy_bool", "bool_tensor", "none", "numpy_str", "complex_tensor", "complex"],
+    )
+    def test_lookalikes_raise(self, value):
+        with pytest.raises(TypeError, match="'k'"):
+            host_scalars({"k": value})
+
+    def test_all_tensors_cross_in_one_stack(self):
+        metrics = {f"m{i}": torch.tensor(float(i)) for i in range(5)}
+        with mock.patch.object(scalar_transfer.torch, "stack", wraps=torch.stack) as spy:
+            out = host_scalars(metrics)
+        assert spy.call_count == 1
+        assert list(out.values) == list(metrics)
+
+    def test_no_tensor_means_no_transfer(self):
+        with mock.patch.object(scalar_transfer.torch, "stack", side_effect=AssertionError):
+            assert host_scalars({"a": 1.0, "b": np.int64(2)}).values == {"a": 1.0, "b": 2.0}
+
+    def test_row_keeps_input_order(self):
+        metrics = {"z": torch.tensor(1.0), "a": NotApplicableSample("r"), "m": 2.0}
+        assert list(host_scalars(metrics).as_row()) == ["z", "a", "m"]
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+    def test_one_sync_for_many_cuda_scalars(self):
+        import warnings
+
+        metrics = {f"m{i}": torch.tensor(float(i), device="cuda") for i in range(6)}
+        torch.cuda.synchronize()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            torch.cuda.set_sync_debug_mode("warn")
+            try:
+                host_scalars(metrics)
+            finally:
+                torch.cuda.set_sync_debug_mode("default")
+        syncs = [w for w in caught if "called a synchronizing" in str(w.message)]
+        assert len(syncs) == 1

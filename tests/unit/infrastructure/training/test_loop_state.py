@@ -10,6 +10,8 @@ from __future__ import annotations
 from dataclasses import fields
 from types import SimpleNamespace
 
+import pytest
+
 from spectramr.infrastructure.training.loop_state import (
     LoopState,
     resolve_loop_iteration,
@@ -38,12 +40,14 @@ def test_is_mutable_so_the_loop_can_advance_it():
 def test_only_consumed_counters_are_exposed():
     """Guard against re-introducing unwired state (facade, pitfall #16): the
     dataclass exposes exactly the fields a strategy/loop reads today —
-    iteration/epoch plus the loss-schedule override map (consumed by the loss
+    iteration/epoch, ``final_iteration`` (the multi-acquisition band probe), plus the
+    loss-schedule override map (consumed by the loss
     computer via ``reconstruction.py`` and written by LossScheduleController)."""
     assert {f.name for f in fields(LoopState)} == {
         "iteration",
         "epoch",
         "loss_weight_overrides",
+        "final_iteration",
     }
 
 
@@ -71,10 +75,9 @@ def test_resolve_reads_the_live_iteration():
     assert resolve_loop_iteration(strat) == 4201
 
 
-def test_resolve_falls_back_to_zero_without_loop_state():
-    """A strategy/mixin constructed standalone (no loop, e.g. a bare unit-test
-    stub) has no ``loop_state`` — the accessor must degrade to 0, mirroring the
-    historical ``self.env.step if self.env else 0`` defensiveness rather than
-    raising AttributeError."""
-    assert resolve_loop_iteration(SimpleNamespace()) == 0
-    assert resolve_loop_iteration(SimpleNamespace(loop_state=None)) == 0
+def test_resolve_refuses_a_strategy_without_loop_state():
+    """No loop_state means the live iteration is unknown; an assumed 0 pins every warm-up."""
+    with pytest.raises(AttributeError, match="no loop_state"):
+        resolve_loop_iteration(SimpleNamespace())
+    with pytest.raises(AttributeError, match="no loop_state"):
+        resolve_loop_iteration(SimpleNamespace(loop_state=None))

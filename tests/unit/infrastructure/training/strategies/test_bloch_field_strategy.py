@@ -6,11 +6,13 @@ import types
 
 import torch
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.bloch_field_strategy import (
     BlochFieldStrategy,
     compute_bloch_field_loss,
 )
 from spectramr.models.generators.bloch_field_bottleneck import BlochFieldBottleneck
+from tests.utils.weight_table_stub import weight_table
 
 
 def _net() -> BlochFieldBottleneck:
@@ -39,6 +41,7 @@ def test_builder_image_losses_folded_via_seam() -> None:
     from spectramr.models.losses.hfen_loss import HFENLoss
 
     strat = object.__new__(BlochFieldStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(
         generator=_net(), losses={"l1": CharbonnierLoss(), "hfen": HFENLoss()})
     strat.config = types.SimpleNamespace(losses=types.SimpleNamespace(
@@ -73,6 +76,7 @@ def test_loss_reduces() -> None:
 def test_validation_forward_renders_at_field() -> None:
     m = _net().eval()
     strat = object.__new__(BlochFieldStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=m)
     pred = strat._validation_forward(
         torch.rand(2, 1, 16, 16),
@@ -86,6 +90,7 @@ def test_validation_forward_raises_without_field() -> None:
     import pytest
 
     strat = object.__new__(BlochFieldStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=_net())
     with pytest.raises(ValueError, match="field_strength_target"):
         strat._validation_forward(torch.rand(1, 1, 16, 16), {"use_dc": False})
@@ -102,8 +107,10 @@ def test_compute_losses_accepts_canonical_trainingbatch() -> None:
 
     tb = BatchAdapter.from_dict(_batch())
     strat = object.__new__(BlochFieldStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=_net())
     strat._bf_lambda_l1 = 1.0
+    strat._loss_weight_table = weight_table({"l1": strat._bf_lambda_l1})
     out = strat._compute_losses_impl(input_batch=tb.input, target_batch=tb.target, epoch=0, batch=tb)
     assert {"loss_total", "loss_l1"} <= set(out)
     assert torch.isfinite(out["loss_total"])
@@ -113,8 +120,10 @@ def test_compute_losses_rejects_tensor_batch() -> None:
     import pytest
 
     strat = object.__new__(BlochFieldStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=_net())
     strat._bf_lambda_l1 = 1.0
+    strat._loss_weight_table = weight_table({"l1": strat._bf_lambda_l1})
     with pytest.raises(ValueError, match="mapping batch"):
         strat._compute_losses_impl(
             input_batch=torch.rand(2, 1, 16, 16),

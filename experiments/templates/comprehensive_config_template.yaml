@@ -25,22 +25,12 @@ model:
   in_channels: 2
   out_channels: 2
   spatial_dims: 2
-  z_dim: 256
+  latent_dim: null
   kan_type: BSpline
   input_type: image
   target_domain: null
   output_activation: null
-  weight_init_type: he_normal
-  weight_init_gain: 1.0
-  weight_init_activation: relu
-  apply_weight_init: true
-  model_kwargs:
-    features:
-    - 32
-    - 64
-    - 128
-    - 256
-    - 512
+  model_kwargs: {}
   generator_component: null
   discriminator_component: null
   encoder_component: null
@@ -49,20 +39,8 @@ model:
   trellis_vae: null
   model_domain: image
 data:
-  # rss + kspace keeps real+imag -> model.in_channels/out_channels = 2 above.
-  coil_processing_mode: rss
   dataset_type: kspace
-  data_root: ./data
-  index_path: null
-  patch_size:
-  - 320
-  - 320
-  - 1
-  samples_per_volume: 8
-  queue_length: 200
   trajectory: null
-  batch_size: 4
-  num_workers: 4
   # The split fraction has exactly one live owner: data.split.validation_fraction.
   # `data.validation_split` was declared here and is not a DataConfigSchema field,
   # so extra="ignore" DROPPED it -- and the default it was shadowing is also 0.1,
@@ -72,14 +50,7 @@ data:
     type: auto
     validation_fraction: 0.1
   test_split: 0.1
-  target_channels: 1
-  normalize_kspace: false
-  normalize_images: false
   return_image_domain: false
-  use_async_dataloader: false
-  max_prefetch: 2
-  pin_memory: true
-  transforms: []
   caching:
     strategy: none
     cache_dir: null
@@ -111,7 +82,6 @@ data:
     flip_axes: []
     enable_elastic_deformation: false
     elastic_alpha: 34.0
-    elastic_sigma: 4.0
     enable_noise: false
     noise_std: 0.01
     enable_brightness: false
@@ -138,14 +108,31 @@ data:
     - 2.0
     enable_kspace_undersampling_augmentation: false
     undersampling_factor_augmentation: 2
-    enable_mixup: false
-    mixup_alpha: 0.2
-    enable_cutmix: false
-    cutmix_alpha: 0.2
-    intensity_range:
-    - 0.0
-    - 1.0
     transforms: {}
+  loader:
+    batch_size: 4
+    num_workers: 4
+    pin_memory: true
+    prefetch_factor: 2
+  coils:
+    # rss + kspace keeps real+imag -> model.in_channels/out_channels = 2 above.
+    processing_mode: rss
+  domain:
+    target_channels: 1
+  processing:
+    enable_kspace_normalization: false
+    enable_image_normalization: false
+    transforms: []
+  sampling:
+    patch_size:
+    - 320
+    - 320
+    - 1
+    samples_per_volume: 8
+    queue_length: 200
+  source:
+    root: ./data
+    index_path: null
 training:
   strategy_class: null
   training_mode: reconstruction
@@ -168,8 +155,6 @@ training:
     type: null
     prediction_type: epsilon
     degradation: null
-    enable_diffusion_amp: false
-    enforce_output_range: true
     lambda_mse: 1.0
   latent:
     latent_dim: 256
@@ -187,38 +172,39 @@ training:
     latent_loss_type: kl_divergence
     temperature: 0.1
 optimization:
-  learning_rate: 1.0e-05
-  generator_learning_rate: null
-  discriminator_learning_rate: null
-  optimizer_type: adamw
-  weight_decay: 0.0001
-  beta1: 0.5
-  beta2: 0.999
-  optimizer_kwargs: {}
-  use_amp: false
-  use_gradient_checkpointing: false
-  gradient_accumulation_steps: 1
-  enable_memory_monitoring: false
-  memory_monitoring_interval: 50
-  enable_memory_fragmentation_mitigation: false
-  memory_cleanup_interval: 100
-  optimize_batch_size_for_memory: false
-  memory_safety_margin: 0.8
-  enable_gradient_clipping: false
-  gradient_clip_method: norm
-  gradient_clip_value: 1.0
   lr_scheduler_strategy: cosine
   warmup_steps: 0
   lr_scheduler_kwargs: {}
   scheduler: null
-  compile_model: false
-  compile_mode: default
-  compile_backend: inductor
-  compile_fullgraph: false
-  compile_dynamic: true
   num_steps: null
+  optimizer:
+    type: adamw
+    learning_rate: 1.0e-05
+    generator_learning_rate: null
+    discriminator_learning_rate: null
+    weight_decay: 0.0001
+    beta1: 0.5
+    beta2: 0.999
+    kwargs: {}
+  gradient:
+    accumulation_steps: 1
+    enable_checkpointing: false
+    clip:
+      enabled: false
+      method: norm
+      value: 1.0
+  precision:
+    enabled: false
+  compile:
+    enabled: false
+    mode: default
+    backend: inductor
+    fullgraph: false
+    dynamic: true
+  memory:
+    enable_monitoring: false
+    safety_margin: 0.1  # share of the GPU budget held back when patch_size is auto
 losses:
-  output_domain: image
   # The GAN knobs, on the surface that reads them. Disabled: this template is a
   # reconstruction arm (training_mode: reconstruction, model_type: unet,
   # discriminator_component: null), so there is no discriminator to train against.
@@ -231,7 +217,7 @@ losses:
     enable_gradient_penalty: false
     lambda_gp: 10.0
   image_losses:
-  - name: mse
+  - name: l2
     weight: 1.0
     enabled: true
   - name: kl
@@ -255,6 +241,8 @@ losses:
     enabled: true
   kspace_losses: []
   complex_losses: []
+  policy:
+    output_domain: image
 physics:
   field_strength: 3.0
   data_consistency:
@@ -265,7 +253,6 @@ physics:
   coil_sensitivity:
     enable_estimation: false
     estimation_type: dynamic
-    calibration_region_size: 24
     num_threads: 4
     precomputed_path: null
     precomputed_type: pt
@@ -281,24 +268,8 @@ physics:
     wavelet_weight: 0.01
     wavelet_family: db4
     wavelet_levels: 3
-    enable_sparsity: false
-    sparsity_weight: 0.001
-    sparsity_type: l1
     physics_penalty_weight: 0.0
     l2_penalty: 0.0
-  iterative_refinement:
-    enabled: false
-    num_steps: 1
-    dc_weight: 1.0
-    residual_learning: false
-  phase_correction:
-    enable_phase_estimation: false
-    estimation_method: voxel_wise
-    phase_smoothing: true
-  b0_correction:
-    enable_b0_correction: false
-    num_shim_orders: 2
-    estimate_from_data: true
   b0_simulation:
     enabled: false
     max_hz: null
@@ -314,7 +285,6 @@ physics:
     sampling_pattern: cartesian
     acceleration_factor: 4.0
     sparsity_transform: wavelet
-    reconstruction_algorithm: iterative_soft_thresh
     num_iterations: 10
     threshold_scaling: 1.0
     convergence_tolerance: 1.0e-05
@@ -329,27 +299,26 @@ physics:
     lambda_pde: 0.1
   bloch_simulation:
     enabled: false
-    target_tr: 3000.0
-    target_te: 100.0
 validation:
   enabled: true
   # `validation.split` is deliberately absent: it is a real schema field with no
   # reader in src/spectramr (issue #673), so declaring it here would advertise a
   # knob that does nothing. The live fraction is data.split.validation_fraction
   # above.
-  validation_dir: null
-  eval_interval: 1000
-  eval_on_epoch: false
-  frequency_steps: 1000
-  frequency_epochs: 1
-  validation_batch_size: null
-  num_samples: null
-  num_validation_batches: null
-  validation_metric: loss
-  output_transform: null
-  compute_image_metrics: true
-  enable_visualization: false
-  visualization_interval: 1000
+  schedule:
+    interval_steps: 1000
+    on_epoch: false
+    interval_epochs: 1
+  loader:
+    num_batches: null
+    num_samples: null
+    batch_size: null
+  scoring:
+    output_transform: null
+    enable_image_metrics: true
+  visualization:
+    enabled: false
+    interval: 1000
 checkpoint:
   enabled: true
   save_interval: 1000            # in steps
@@ -357,32 +326,33 @@ checkpoint:
   load_optimizer_state: true
   load_scheduler_state: true
 logging:
-  level: warning
-  silent: false
-  log_dir: ./logs
-  log_to_file: true
-  log_to_console: true
-  enable_experiment_tracking: true
-  experiment_name: default_experiment
-  run_name: null
-  tags: {}
-  notes: null
-  tracking_service: tensorboard
-  wandb_project: null
-  wandb_entity: null
-  log_interval: 100
-  save_interval: 100
   log_gradients: false
-  log_weights: false
-  log_activations: false
   progress_bar_enabled: true
   progress_bar_on_warning: true
   progress_bar_no_progress: false
-  enable_tensorboard: true
-  log_validation_images: true
-  save_validation_images: true
   log_validation_graphs: true
-  log_difference_images: true
+  identity:
+    experiment: default_experiment
+    run: null
+    notes: null
+    tags: {}
+  sinks:
+    level: warning
+    silent: false
+    to_console: true
+    to_file: true
+    dir: ./logs
+  intervals:
+    log: 100
+    save: 100
+  images:
+    log_validation: true
+    log_difference: true
+    save_validation: true
+  tracking:
+    enabled: true
+    service: tensorboard
+    enable_tensorboard: true
 metrics:
   # data.dataset_type is 'kspace', so declare the domain the metrics are taken in.
   # SSIM/PSNR computed on k-space are not meaningful; leaving this unset makes the

@@ -1,6 +1,7 @@
 import torch
 import torch.nn as nn
 
+from spectramr.models.blocks.timestep_embedding import private_sinusoid_frequencies
 from spectramr.models.registry import register_model
 
 
@@ -21,17 +22,6 @@ class StableDiffusionAdapterGenerator(nn.Module):
         image_size: int = 256,
         hidden_dim: int = 320,  # SD v1.5 base dim
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            _base_model_path (str): Description.
-            adapter_type (str): Description.
-            ckpt_gradients (bool): Description.
-            image_size (int): Description.
-            hidden_dim (int): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -62,19 +52,6 @@ class StableDiffusionAdapterGenerator(nn.Module):
                 self.shortcut = nn.Conv2d(in_c, out_c, 1) if in_c != out_c else nn.Identity()
 
             def forward(self, x, t):
-                """forward method for ResBlock.
-
-                Executes PyTorch tensor operations.
-
-                Args:
-                    x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-                    t (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-                Returns:
-                    torch.Tensor: Output tensor with shape matching the operation.
-
-                Hardware/Device Context:
-                    Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
                 h = self.conv1(x)
                 t_emb = self.time_mlp(t)[..., None, None]
                 h = h + t_emb
@@ -93,19 +70,6 @@ class StableDiffusionAdapterGenerator(nn.Module):
                 self.to_out = nn.Conv2d(dim, dim, 1)
 
             def forward(self, x, context=None):
-                """forward method for SpatialCrossAttention.
-
-                Executes PyTorch tensor operations.
-
-                Args:
-                    x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-                    context (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-                Returns:
-                    torch.Tensor: Output tensor with shape matching the operation.
-
-                Hardware/Device Context:
-                    Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
                 if context is None:
                     return x
                 b, c, h, w = x.shape
@@ -180,13 +144,6 @@ class StableDiffusionAdapterGenerator(nn.Module):
             self.set_grad_checkpointing(True)
 
     def set_grad_checkpointing(self, enable: bool):
-        """set_grad_checkpointing.
-
-        Args:
-            enable (bool): Description.
-        Returns:
-            Any: Description.
-        """
         self.gradient_checkpointing = enable
 
     def forward(self, x, timesteps, context=None):
@@ -194,22 +151,7 @@ class StableDiffusionAdapterGenerator(nn.Module):
         Args:
             x: Latents [B, C, H, W]
             timesteps: [B]
-            context: Conditioning [B, L, D] (optional)
-
-        forward method for StableDiffusionAdapterGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            timesteps (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            context (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            context: Conditioning [B, L, D] (optional)"""
         # Sinusoidal time embedding
         t_emb = self.time_embed(self._get_time_embedding(timesteps, self.hidden_dim))
 
@@ -243,19 +185,8 @@ class StableDiffusionAdapterGenerator(nn.Module):
 
     def _get_time_embedding(self, timesteps, dim):
         # Simple sinusoidal embedding
-        """_get_time_embedding.
-
-        Args:
-            timesteps (Any): Description.
-            dim (Any): Description.
-        Returns:
-            Any: Description.
-        """
         half_dim = dim // 2
-        emb = torch.exp(
-            torch.arange(half_dim, dtype=torch.float32, device=timesteps.device)
-            * -(torch.log(torch.tensor(10000.0)) / (half_dim - 1))
-        )
+        emb = private_sinusoid_frequencies(half_dim, timesteps.device)
         emb = timesteps[:, None].float() * emb[None, :]
         emb = torch.cat([torch.sin(emb), torch.cos(emb)], dim=1)
         if dim % 2 == 1:

@@ -10,6 +10,8 @@ import numpy as np
 import pytest
 import torch
 
+from tests.utils.repo_scripts import importorskip
+
 # ──────────────────────────────────────────────────────────────────────
 # ADR Tests
 # ──────────────────────────────────────────────────────────────────────
@@ -279,156 +281,24 @@ class TestMetricsList:
         for key in METRIC_KEYS:
             assert key in HIGHER_IS_BETTER
 
-    def test_covers_registry(self):
-        """Sim2Rank should include all registered metrics (except the
-        documented exclusions).
-
-        Excluded by design:
-          - zipper_detection (raises NotImplementedError)
-          - Novel-arm research metrics that need bespoke input contracts
-            (geodesic q-map error, fabrication rate, etc.). These are
-            evaluated through their own arm-specific harnesses, NOT the
-            generic Sim2Rank sweep.
-        """
-        pytest.importorskip("scripts.sim2rank.metrics_list")  # not in the public export
-        from scripts.sim2rank.metrics_list import METRIC_KEYS
-        from spectramr.core.metrics.registry import MetricsRegistry
-
-        all_registered = set(MetricsRegistry.list_available())
-        included = set(METRIC_KEYS)
-        # NotImplementedError + bespoke-contract research metrics.
-        excluded_ok = {
-            "zipper_detection",
-            # Novel-arm metrics with non-standard inputs (q-maps, FC
-            # matrices, MRF parameter maps, scanner-pair concordance).
-            # Each one is evaluated in its own arm harness.
-            "geodesic_qmap_error",
-            "geodesic_fc_error",
-            "geodesic_mrf_parameter_error",
-            "feature_fidelity_index",
-            "cosine_preservation_score",
-            "fabrication_rate",
-            "cross_scanner_t1t2_concordance",
-            "kernelised_stein_discrepancy",
-            # Novel VF/P-arm metrics (registered with b90e17bf7) evaluated in
-            # their own arm harnesses, NOT the generic 2-D sweep:
-            #   banding_region_mse      — bSSFP banding-region MSE (needs a band mask)
-            #   bloch_manifold_residual — P2 DPS, residual on the Bloch manifold
-            #   equivariance_defect     — P1 equivariance-conformal defect (transform pairs)
-            "banding_region_mse",
-            "bloch_manifold_residual",
-            "equivariance_defect",
-            # Categorically incompatible with 2-D image-pair scoring — each
-            # is 100% NaN on the sim2rank sweep and was removed from
-            # METRIC_SPECS (2026-05-25). They remain registered for their
-            # native input contracts:
-            #   through_plane_fwhm           — needs a 3-D volume (LSF along z)
-            #   persistence_diameter         — consumes an MRF trajectory (T, d)
-            #   topological_mask_certificate — consumes a sparse k-space mask
-            "through_plane_fwhm",
-            "persistence_diameter",
-            "topological_mask_certificate",
-            # Bespoke-contract eval/QA metrics (pre-existing gap, reconciled
-            # 2026-06-03 alongside the NR-battery load). Each needs inputs the
-            # generic 2-D (pred, target) sweep cannot provide — a calibration
-            # set (conformal), subgroup membership labels (disparity), an
-            # adversarial/OOD perturbation harness (robustness), or
-            # probabilistic predictions + labels (calibration). They are scored
-            # in their own arm harnesses, not the Sim2Rank image sweep.
-            "conformal_risk_control",
-            "qmap_conformal_coverage",
-            "subgroup_psnr_disparity",
-            "subgroup_ssim_gap",
-            "adversarial_psnr_drop",
-            "ood_acceleration_shift",
-            "input_dependence_spread",
-            "brier_score",
-            "classwise_ece",
-            "adaptive_ece",
-            # The §8.7 learned NR-quality-index aggregator. It is a fitted,
-            # research-mode meta-metric registered only on explicit opt-in
-            # (register_nr_quality_index / --register-aggregator) and reads its
-            # inputs from kwargs["nr_features"], not a (pred, target) pair. It is
-            # never part of the generic Sim2Rank 2-D sweep.
-            "nr_quality_index",
-            # ── Registry reconciliation, 2026-07-13 (#265) ──
-            # Each was MEASURED on a degraded (pred, target) magnitude pair
-            # before being excluded; none can be scored by the generic 2-D
-            # sweep. The 7 that CAN be (nrmse_l2, focal_frequency, lpips_alex,
-            # brain_mask_dice, tissue_dice, tissue_hd95,
-            # tissue_volume_similarity) were ADDED to PER_IMAGE_SPECS instead.
-            #
-            # Model properties, not image properties — a function of the
-            # network's weights, so NaN on any (pred, target) pair and
-            # constant under degradation by construction:
-            "composed_spectral_norm_bound",
-            "max_layer_spectral_norm",
-            # Bespoke input contracts — a magnitude image is not the quantity:
-            #   gaussian_nll             — needs a 2-channel [mean, logvar] prediction
-            #   nse_hall                 — needs the null-space / forward operator
-            #   volume_consistency       — needs the 14 DGM label maps
-            #   task_based_detectability — CHO d'; undefined (NaN) at zero
-            #                              degradation, needs a lesion+noise harness
-            #   srf_bound                — DISTRIBUTIONAL (per-band feature-space W1
-            #                              over a SET, like med_fid); a SUMMARY_SPECS
-            #                              candidate, not a per-image one
-            "gaussian_nll",
-            "nse_hall",
-            "volume_consistency",
-            "task_based_detectability",
-            "srf_bound",
-            # qMRI / field / trajectory metrics. These DO return a finite number
-            # for a magnitude-image pair — which is exactly the problem. Each
-            # computes an MAE/RMSE on whatever tensor it is handed and labels the
-            # result "mm^2/s" / "Hz" / "cycles/FOV". B0FieldRMSE's comparability
-            # guard cannot stop it: it infers the physical KIND from
-            # `is_complex()`, and a real Hz field and a real magnitude image are
-            # the same dtype (#273). Admitting them would put a mislabelled
-            # physical quantity on the leaderboard (pitfall #18).
-            "adc_mae",
-            "b0_field_rmse",
-            "k_space_trajectory_rmse",
-            "phys_residual_consistency",
-            # SynthSeg metrics silently fall back to LabelDiceBackend (an
-            # intensity-binning proxy) when no segmenter is injected — which is
-            # what the sweep supplies. They would contribute Otsu-proxy numbers
-            # to the leaderboard under a SynthSeg label (#272).
-            "synthseg_dice",
-            "synthseg_dice_risk",
-            # FLOW (4D-flow) and PERFUSION (ASL) reference metrics, registered on
-            # Regime.FLOW / Regime.PERFUSION. Like the qMRI cluster above, each computes
-            # an MAE/RMSE on whatever tensor it is handed and labels it "cm/s" /
-            # "mL/100g/min" / "mL/s" — but the sweep degrades a static magnitude image,
-            # which carries no velocity field or CBF map. Untestable on this cohort
-            # (pitfall #19); admitting them would put a mislabelled physical quantity on
-            # the leaderboard (pitfall #18).
-            "velocity_rmse",
-            "peak_velocity_error",
-            "net_flow_error",
-            "cbf_rmse",
-            "att_mae",
-        }
-
-        missing = all_registered - included - excluded_ok
-        assert missing == set(), f"Missing from Sim2Rank: {missing}"
-
     def test_image_incompatible_metrics_excluded(self):
-        """Metrics whose input contract is not a 2-D image pair must NOT be
-        in the sim2rank sweep — they returned 100% NaN and silently
-        polluted the leaderboard (3-D volume / MRF trajectory / k-space
-        mask contracts). Regression guard for the 2026-05-25 removal.
+        """Metrics whose input contract is not a 2-D image pair stay declared but
+        out of the swept pool: they returned 100% NaN on the leaderboard (3-D
+        volume / MRF trajectory / k-space mask contracts). Registry coverage
+        itself is owned by ``test_sim2rank_registry_parity.py``.
         """
         pytest.importorskip("scripts.sim2rank.metrics_list")  # not in the public export
-        from scripts.sim2rank.metrics_list import METRIC_KEYS
+        from scripts.sim2rank.metrics_list import DOMAIN_KEYS, PER_IMAGE_KEYS
 
         for key in (
             "through_plane_fwhm",
             "persistence_diameter",
             "topological_mask_certificate",
         ):
-            assert key not in METRIC_KEYS, (
+            assert key in DOMAIN_KEYS
+            assert key not in PER_IMAGE_KEYS, (
                 f"{key} is incompatible with 2-D image scoring and must "
-                "stay out of METRIC_SPECS (see test_covers_registry)."
+                "stay out of PER_IMAGE_SPECS."
             )
 
 
@@ -545,11 +415,13 @@ class TestContextEnrichment:
             )
 
     def test_ndcr_baseline_unchanged(self) -> None:
-        """NDCR keeps the fully-sampled normalised-image-error baseline (0 at
-        severity 0, rising) — the enrichment must not regress it."""
+        """NDCR keeps the fully-sampled baseline: at severity 0 it sits on the
+        synthetic acquisition's receiver-noise floor, then rises."""
         eng = self._engine()
         vals = self._trajectory(eng, "ndcr", "cartesian_undersamp")
-        assert vals[0] == vals[0] and abs(vals[0]) < 1e-6, f"NDCR(0) != 0: {vals}"
+        # ||n|| / ||y|| <= 10^(-SNR/20), because sigma is set from mean|y| <= rms|y|.
+        floor = 10.0 ** (-eng._MEASUREMENT_SNR_DB / 20.0)
+        assert 0.0 < vals[0] <= floor, f"NDCR(0) off the noise floor {floor}: {vals}"
         assert vals[-1] > vals[0], f"NDCR not rising: {vals}"
 
 
@@ -672,6 +544,7 @@ class TestSCVRByContrast:
         assert np.isfinite(out[0]) and np.isnan(out[1])
 
     def test_gen1_scvr_uses_the_per_contrast_rule(self) -> None:
+        importorskip("scripts.sim2rank.run_all_generations")
         from scripts.sim2rank.run_all_generations import compute_gen1_sub_scores
         from scripts.sim2rank.scoring import scvr_by_contrast
 
@@ -712,6 +585,7 @@ class TestJacobianCoverage:
         assert 0.48 < spearman_critical(12) < 0.53  # table value 0.503 at n = 12
 
     def test_gen1_coverage_uses_the_directed_test(self) -> None:
+        importorskip("scripts.sim2rank.run_all_generations")
         from scripts.sim2rank.run_all_generations import compute_gen1_sub_scores
         from scripts.sim2rank.scoring import directed_response
 

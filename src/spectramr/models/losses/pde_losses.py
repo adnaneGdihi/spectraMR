@@ -7,7 +7,7 @@ import torch.nn.functional as F
 from spectramr.models.losses.registry import register_loss
 
 
-@register_loss(name="helmholtz_pde", aliases=["HelmholtzLoss", "pde"])
+@register_loss(name="helmholtz_pde")
 class HelmholtzPDELoss(nn.Module):
     r"""Computes the Helmholtz Wave Equation residual loss via analytical 2nd-order derivatives.
 
@@ -18,8 +18,7 @@ class HelmholtzPDELoss(nn.Module):
     laplacian_kernel: torch.Tensor
 
     def __init__(self, k_sq: float = 0.0) -> None:
-        """__init__.
-
+        """
         Args:
             k_sq: Squared wavenumber of ``∇²S + k²S = 0``.
         """
@@ -45,22 +44,7 @@ class HelmholtzPDELoss(nn.Module):
             coords: Spatial coordinates for explicit autograd (N, 2).
 
         Returns:
-            Scalar tensor containing the Mean Squared PDE residual.
-
-        forward method for HelmholtzPDELoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            arg1 (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            arg2 (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            coords (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Scalar tensor containing the Mean Squared PDE residual."""
         # If arg1 is 4D grid tensor, we compute finite difference Laplacian
         if arg1.dim() == 4:
             return self._grid_residual(arg1)

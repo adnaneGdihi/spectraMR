@@ -163,7 +163,10 @@ def test_the_nested_owner_actually_holds_declarers() -> None:
     Counts drift as models are added; this asserts only that each flag has
     real declarers, and records the reading for the next person.
     """
-    from spectramr.models.registry import _boolean_capability_fields, model_supports
+    from spectramr.models.registry_capability_queries import (
+        _boolean_capability_fields,
+        model_supports,
+    )
 
     declared = {
         f: sum(model_supports(n, f) for n in MODEL_REGISTRY) for f in _boolean_capability_fields()

@@ -25,7 +25,16 @@ a ``DeprecationWarning`` on use and is re-exported here only for back-compat.
         D --> D1 & D2 & D3
 """
 
-from spectramr.data.io_strategies import IOStrategyFactory
+from spectramr.core.env import (
+    SPECTRAMR_DATA_BACKEND,
+    SPECTRAMR_KERNELS,
+    reject_retired_selector,
+)
+
+reject_retired_selector(SPECTRAMR_DATA_BACKEND)
+reject_retired_selector(SPECTRAMR_KERNELS)
+
+from spectramr.data.io_strategies import IOStrategyFactory  # noqa: E402  (after the check)
 
 # ``ConsolidatedDatasetFactory`` was re-exported here for the historical
 # import path. It is deleted (6a-iii): a 435-LOC parallel implementation of

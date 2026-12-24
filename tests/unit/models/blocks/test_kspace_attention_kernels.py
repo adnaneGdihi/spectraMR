@@ -11,14 +11,13 @@ from torch import nn
 
 from spectramr.models.blocks.kspace_attention_kernels import (
     MaskedInstanceNorm2d,
-    align_mask_to_grid,
-    conjugate_partner,
     masked_complex_rms,
     masked_linear_attention,
     pe_biased_linear_attention,
     pe_distance_kernel,
     stratified_conjugate_subsample,
 )
+from spectramr.models.blocks.kspace_grid_geometry import align_mask_to_grid, conjugate_partner
 
 # ── phase-encode distance bias ───────────────────────────────────────────────
 
@@ -159,7 +158,7 @@ def test_align_mask_to_grid_centre_crops() -> None:
 @pytest.mark.parametrize("full", [372, 396, 250, 218, 256, 320])
 def test_align_mask_to_grid_follows_the_kspace_crop_chain(full: int) -> None:
     """Each level must see the columns the encoder's repeated ``KSpaceCrop`` kept."""
-    from spectramr.models.generators.kspace_cold_diffusion_generator import KSpaceCrop
+    from spectramr.models.generators.kspace_cold_diffusion.unet_blocks.crop_pad import KSpaceCrop
 
     columns = (
         torch.arange(full, dtype=torch.float32).reshape(1, 1, 1, full).expand(1, 1, full, full)
@@ -234,3 +233,46 @@ def test_a_raster_prefix_misses_rows() -> None:
 def test_under_cap_returns_the_band_unchanged() -> None:
     idx = _annulus(16, 2.0, 5.0)
     assert torch.equal(stratified_conjugate_subsample(idx, 16, 16, 4096, seed=0), idx)
+
+
+@pytest.mark.parametrize(("full", "size"), [(10, 5), (372, 93), (372, 46), (250, 31), (320, 20)])
+def test_aligned_mask_keeps_dc_on_the_level_centre(full: int, size: int) -> None:
+    """The DC column of the full grid is the centre column of every level, odd or even."""
+    mask = torch.zeros(1, 1, full, full)
+    mask[..., full // 2] = 1.0
+    aligned = align_mask_to_grid(mask, size, size)
+    assert aligned[0, 0, 0].nonzero().flatten().tolist() == [size // 2]
+
+
+def _complex_upcast_reference(q, k, v, observed, eps=1e-6):
+    """The previous formulation: q and k upcast to complex before both einsums."""
+    k = k * observed.reshape(observed.shape[0], 1, 1, -1)
+    den = torch.einsum("bhdn,bhd->bhn", q, k.sum(dim=-1)).unsqueeze(2)
+    kv = torch.einsum("bhdn,bhen->bhde", k.to(v.dtype), v)
+    return torch.einsum("bhdn,bhde->bhen", q.to(v.dtype), kv) / den.clamp_min(eps)
+
+
+def test_masked_linear_attention_complex_values_match_the_complex_upcast() -> None:
+    torch.manual_seed(0)
+    q, k = torch.rand(2, 3, 4, 10, dtype=torch.double), torch.rand(2, 3, 4, 10, dtype=torch.double)
+    v = torch.randn(2, 3, 5, 10, dtype=torch.cdouble)
+    observed = (torch.rand(2, 10) > 0.4).double()
+    got = masked_linear_attention(q, k, v, observed)
+    torch.testing.assert_close(got, _complex_upcast_reference(q, k, v, observed), rtol=0, atol=1e-12)
+    assert got.dtype == torch.cdouble
+
+
+def test_masked_linear_attention_none_observed_is_every_bin() -> None:
+    torch.manual_seed(0)
+    q, k, v = torch.rand(1, 2, 3, 6), torch.rand(1, 2, 3, 6), torch.randn(1, 2, 4, 6)
+    torch.testing.assert_close(
+        masked_linear_attention(q, k, v, None), masked_linear_attention(q, k, v, torch.ones(1, 6))
+    )
+
+
+def test_float32_kernel_keeps_double_and_promotes_observed() -> None:
+    """fp64 stays fp64 end to end; a half-precision mask is lifted, not left to mismatch."""
+    q, k = torch.rand(1, 1, 2, 4, dtype=torch.double), torch.rand(1, 1, 2, 4, dtype=torch.double)
+    v = torch.randn(1, 1, 3, 4, dtype=torch.double)
+    out = masked_linear_attention(q, k, v, torch.ones(1, 4, dtype=torch.half))
+    assert out.dtype == torch.double

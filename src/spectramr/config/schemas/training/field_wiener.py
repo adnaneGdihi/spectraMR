@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
+from spectramr.config.schemas.renames import reject_renamed_keys
 from spectramr.config.schemas.strictness import StrictSchema
 
 
@@ -13,6 +14,10 @@ class FieldWienerConfig(StrictSchema):
     The field-dependent noise PSD is structural on the model (``model_kwargs.use_field_noise`` —
     the one-knob ablation); this block carries the loss weight only.
     """
+
+    _reject_renamed = model_validator(mode="before")(
+        classmethod(reject_renamed_keys("training.field_wiener"))  # type: ignore[arg-type]
+    )
 
     source_field: float | None = Field(
         default=None,

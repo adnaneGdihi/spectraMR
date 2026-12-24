@@ -32,6 +32,8 @@ import pathlib
 import pytest
 import torch
 
+from ._diffusion_source import VALIDATION_STAGES, merged_function_tree
+
 DIFFUSION_SOURCE = (
     pathlib.Path(__file__).resolve().parents[5]
     / "src"
@@ -39,7 +41,8 @@ DIFFUSION_SOURCE = (
     / "infrastructure"
     / "training"
     / "strategies"
-    / "diffusion.py"
+    / "diffusion"
+    / "strategy.py"
 )
 
 # The exact two lines this change deleted, at the indentation they had inside
@@ -97,25 +100,31 @@ REVERSE_PATH_SOURCE = (
 )
 CHUNK_LOOP = "sample_reverse_path"
 TRAIN_PIPELINE_SOURCE = (
-    pathlib.Path(__file__).resolve().parents[5] / "src" / "spectramr" / "pipelines" / "train.py"
+    pathlib.Path(__file__).resolve().parents[5]
+    / "src"
+    / "spectramr"
+    / "pipelines"
+    / "training"
+    / "validation"
+    / "setup.py"
 )
 
 
 GATED_CALL = """
-def _run_validation(strategy):
+def prepare_validation(strategy):
     gate = getattr(cfg, "empty_cache_before_validation", True)
     if gate and torch.cuda.is_available():
         torch.cuda.empty_cache()
 """
 CALL_OUTSIDE_IF = """
-def _run_validation(strategy):
+def prepare_validation(strategy):
     gate = getattr(cfg, "empty_cache_before_validation", True)
     if gate and torch.cuda.is_available():
         pass
     torch.cuda.empty_cache()
 """
 GATE_REMOVED = """
-def _run_validation(strategy):
+def prepare_validation(strategy):
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 """
@@ -197,9 +206,8 @@ class TestChunkedSampler:
 class TestDeliberateSitesSurvive:
     """Over-deletion is a defect too. The per-rung call is kept on purpose."""
 
-    def test_validation_step_keeps_only_the_per_rung_call(self, diffusion_tree: ast.Module) -> None:
-        (validation_step,) = _functions_named(diffusion_tree, "validation_step")
-        found = _empty_cache_calls(validation_step)
+    def test_validation_step_keeps_only_the_per_rung_call(self) -> None:
+        found = _empty_cache_calls(merged_function_tree(*VALIDATION_STAGES))
         assert len(found) == 1, (
             "validation_step should keep exactly one empty_cache call -- the "
             "per-rung boundary (documented OOM history). The per-batch call is "
@@ -209,18 +217,29 @@ class TestDeliberateSitesSurvive:
 
     def test_pipeline_empty_cache_sits_under_the_validation_gate(self) -> None:
         tree = ast.parse(TRAIN_PIPELINE_SOURCE.read_text(encoding="utf-8"))
-        assert _gated_empty_cache_in(tree, "_run_validation"), (
-            "_run_validation must call empty_cache inside an `if` on the "
+        assert _gated_empty_cache_in(tree, "prepare_validation"), (
+            "prepare_validation must call empty_cache inside an `if` on the "
             "variable read from empty_cache_before_validation; nothing else "
             "owns the training->validation clear"
         )
 
+    def test_per_rung_empty_cache_sits_under_the_validation_gate(self) -> None:
+        """`validation.empty_cache_before_validation: false` used to stop only the first clear."""
+        rung = TRAIN_PIPELINE_SOURCE.parents[3] / (
+            "infrastructure/training/strategies/diffusion/validation_rung_timestep.py"
+        )
+        tree = ast.parse(rung.read_text(encoding="utf-8"))
+        assert _gated_empty_cache_in(tree, "rung_timestep"), (
+            "rung_timestep must call empty_cache only under "
+            "validation.empty_cache_before_validation"
+        )
+
     def test_gate_detector_rejects_an_ungated_call(self) -> None:
-        assert _gated_empty_cache_in(ast.parse(GATED_CALL), "_run_validation")
-        assert not _gated_empty_cache_in(ast.parse(CALL_OUTSIDE_IF), "_run_validation")
+        assert _gated_empty_cache_in(ast.parse(GATED_CALL), "prepare_validation")
+        assert not _gated_empty_cache_in(ast.parse(CALL_OUTSIDE_IF), "prepare_validation")
 
     def test_gate_detector_rejects_a_missing_gate(self) -> None:
-        assert not _gated_empty_cache_in(ast.parse(GATE_REMOVED), "_run_validation")
+        assert not _gated_empty_cache_in(ast.parse(GATE_REMOVED), "prepare_validation")
 
 
 @pytest.mark.gpu

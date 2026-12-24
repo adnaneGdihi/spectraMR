@@ -29,6 +29,8 @@ import pytest
 import torch
 import torch.nn as nn
 
+from tests.unit.infrastructure.training.strategies._diffusion_source import class_source
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -136,8 +138,13 @@ def _make_config() -> MagicMock:
     cfg.model.out_channels = C_IMG
     cfg.model.model_type = "standard_unet"
     cfg.model.model_kwargs = {}
+    # Absent strategy blocks read the schema defaults; a MagicMock block would be read as values.
+    cfg.training.disentangled = cfg.training.guided_sr = cfg.training.disentangled_diffusion = None
     cfg.model.domain = "image"
     cfg.model.target_domain = "image"
+    # OFF, explicitly: a MagicMock block reads as enabled and fails the injection validator.
+    cfg.model.conditioning.enabled = False
+    cfg.model.conditioning.sources = []
     cfg.optimization.precision.enabled = False
     # `dtype` is read by `resolve_amp_precision`, which raises on anything
     # outside the schema-validated set (non-negotiable #3). Left unset on a
@@ -149,9 +156,11 @@ def _make_config() -> MagicMock:
     cfg.optimization.gradient.clip.enabled = False
     cfg.optimization.gradient.accumulation_steps = 1
     cfg.optimization.gradient.clip.method = "norm"
+    cfg.optimization.gradient.activation_offload = "none"
     cfg.training.training_mode = "reconstruction"
     cfg.training.enforce_output_range = False
     cfg.training.loss_weights = {}
+    cfg.training.tall_sr = None  # no TALL locality term: TinyGenerator has no traversal
     cfg.data.normalize_kspace = False
     cfg.data.normalization_kwargs = {}
     cfg.data.prior_loading = MagicMock()
@@ -178,6 +187,7 @@ def _make_config() -> MagicMock:
     cfg.logging.log_interval = 100
     cfg.metrics = MagicMock()
     cfg.metrics.compute_psnr = False
+    cfg.metrics.enable_tracking = False  # training metrics are not under test
     cfg.metrics.domain = "image"
     cfg.metrics.transform = None
     return cfg
@@ -210,13 +220,22 @@ class TestGradientIsolation:
 
     @staticmethod
     def _run_gradient_check(strategy_cls, env_factory, batch):
-        """Generic helper: instantiate strategy, run one step, check target grads."""
+        """Run one step and check the generator's output does not depend on the target.
+
+        The loss itself is a function of the target, so ``tgt.grad`` after a backward
+        is non-zero for every honest strategy. The leak this test is about is the
+        target reaching the generator, which the output's own gradient shows.
+        """
         env = env_factory()
         with patch("spectramr.infrastructure.di.di_container.resolve_service", return_value=MagicMock()):
             strategy = strategy_cls(env=env, device="cpu")
 
         inp = batch["input"].clone().requires_grad_(True)
         tgt = batch["target"].clone().requires_grad_(True)
+        outputs: list[torch.Tensor] = []
+        hook = env.generator.register_forward_hook(
+            lambda _m, _i, out: outputs.append(out[0] if isinstance(out, tuple) else out)
+        )
 
         try:
             result = strategy.train_step(
@@ -226,21 +245,19 @@ class TestGradientIsolation:
             if isinstance(result, list):
                 for step_cfg in result:
                     if "closure" in step_cfg and callable(step_cfg["closure"]):
-                        loss = step_cfg["closure"]()
-                        if loss is not None and isinstance(loss, torch.Tensor) and loss.requires_grad:
-                            loss.backward(retain_graph=True)
-            elif isinstance(result, dict) and "g_total_loss" in result:
-                loss = result["g_total_loss"]
-                if isinstance(loss, torch.Tensor) and loss.requires_grad:
-                    loss.backward()
+                        step_cfg["closure"]()
         except Exception as exc:
             pytest.skip(f"Strategy setup incomplete for unit test: {exc}")
+        finally:
+            hook.remove()
 
-        assert tgt.grad is None or torch.all(tgt.grad == 0), (
-            f"DATA LEAK: target_batch received gradients in {strategy_cls.__name__}. "
-            "The target (ground truth) must never participate in the computational graph "
-            "as an input to the generator."
-        )
+        assert outputs, f"{strategy_cls.__name__} never called the generator"
+        for out in outputs:
+            (grad,) = torch.autograd.grad(out.sum(), tgt, allow_unused=True, retain_graph=True)
+            assert grad is None or torch.all(grad == 0), (
+                f"DATA LEAK: the generator output of {strategy_cls.__name__} depends on "
+                "target_batch. The target (ground truth) must never reach the generator."
+            )
 
     def test_reconstruction_gradient_isolation(self):
         """Reconstruction strategy must not leak target into generator."""
@@ -279,9 +296,11 @@ class TestTargetNotInForwardPass:
         original_forward = gen.forward
         forward_calls: list[torch.Tensor] = []
 
-        def spy_forward(x, *args, **kwargs):
+        # Same signature as the generator: the strategy offers `timesteps` to any
+        # forward that accepts it, and a **kwargs spy would accept what the model cannot.
+        def spy_forward(x):
             forward_calls.append(x.detach().clone())
-            return original_forward(x, *args, **kwargs)
+            return original_forward(x)
 
         gen.forward = spy_forward
 
@@ -323,9 +342,9 @@ class TestTargetNotInForwardPass:
         calls: list[torch.Tensor] = []
         orig = gen.forward
 
-        def spy(x, *a, **k):
+        def spy(x):  # the generator's own signature (see the reconstruction spy)
             calls.append(x.detach().clone())
-            return orig(x, *a, **k)
+            return orig(x)
 
         gen.forward = spy
         batch = _n2n_batch()
@@ -593,9 +612,6 @@ class TestGuidedSRReferenceNotFullTarget:
             GuidedSuperResolutionStrategy,
         )
 
-        # For 2D, reference = full target (by design for 2D).
-        # For 3D, reference must be a subset.
-        # Test the 3D case conceptually.
         gen = TinyGenerator(in_ch=2)  # ULF + ref concatenated
         env = _make_env(gen)
 
@@ -605,11 +621,10 @@ class TestGuidedSRReferenceNotFullTarget:
             except Exception as exc:
                 pytest.skip(f"GuidedSR setup incomplete: {exc}")
 
-        # 3D volume: reference must be partial
-        hf_vol = torch.randn(1, 1, 10, H, W)
-        ref = strategy._extract_reference(hf_vol, mode="random_slice")
+        hf_vol = torch.randn(1, 1, H, W, 10)
+        ref, _ = strategy._extract_reference(hf_vol, mode="random_slice")
 
-        assert ref.shape[2] < hf_vol.shape[2], (
+        assert ref.shape[-1] < hf_vol.shape[-1], (
             "DATA LEAK: GuidedSR reference is the full volume, not a partial slice. "
             "The generator would see the complete target."
         )
@@ -624,13 +639,9 @@ class TestDiffusionNoisePrediction:
         # This is a structural/design test — we verify the strategy code path
         # rather than running it, since full diffusion setup is heavy.
 
-        import inspect
 
-        from spectramr.infrastructure.training.strategies.diffusion import (
-            DiffusionTrainingStrategy,
-        )
 
-        source = inspect.getsource(DiffusionTrainingStrategy)
+        source = class_source()
 
         # The generator call should include timesteps / noisy input
         assert "generator" in source.lower(), "No generator reference found"
@@ -720,7 +731,7 @@ class TestNoHardcodedLosses:
         matches = re.findall(r"nn\.MSELoss\(\)", code)
         assert len(matches) == 0, (
             f"SSOT VIOLATION: {filepath} contains {len(matches)} instance(s) of "
-            "nn.MSELoss(). Use create_loss('mse') or UnifiedReconstructionLossComputer."
+            "nn.MSELoss(). Use create_loss('l2') or UnifiedReconstructionLossComputer."
         )
 
     @pytest.mark.parametrize("filepath", TIER1_STRATEGIES)
@@ -782,7 +793,7 @@ class TestNoFunctionalLossesInRemediatedStrategies:
             if re.search(r"F\.mse_loss\(", stripped):
                 pytest.fail(
                     f"SSOT VIOLATION in {filepath}:{i} — "
-                    f"F.mse_loss() found. Use create_loss('mse')."
+                    f"F.mse_loss() found. Use create_loss('l2')."
                 )
 
     @pytest.mark.parametrize("filepath", ALL_REMEDIATED)
@@ -813,7 +824,7 @@ class TestNoFunctionalLossesInRemediatedStrategies:
 class TestLossRegistryIntegrity:
     """Registry-created losses must produce valid gradients and non-zero values."""
 
-    @pytest.mark.parametrize("name", ["l1", "mse"])
+    @pytest.mark.parametrize("name", ["l1", "l2"])
     def test_registry_loss_has_grad(self, name):
         """Registry loss must propagate gradients through pred."""
         from spectramr.models.losses.registry import create_loss
@@ -832,7 +843,7 @@ class TestLossRegistryIntegrity:
             f"create_loss('{name}') produced zero gradients."
         )
 
-    @pytest.mark.parametrize("name", ["l1", "mse"])
+    @pytest.mark.parametrize("name", ["l1", "l2"])
     def test_registry_loss_zero_for_identical(self, name):
         """Registry loss must be zero when pred == target (no phantom loss)."""
         from spectramr.models.losses.registry import create_loss

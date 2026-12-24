@@ -11,7 +11,9 @@ from typing import Any
 
 import torch
 
+from spectramr.config.schemas.enums import SplitRole
 from spectramr.config.settings import TrainingSettings
+from spectramr.core.compute_device import resolve_torch_device
 
 logger = logging.getLogger(__name__)
 
@@ -41,12 +43,14 @@ def get_sample_batch(
     )
 
     if device is None:
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        device = torch.device(resolve_torch_device(None, pipeline="train", source="sample_batch").device)
 
     try:
         director = DataPipelineDirector(config)
         # build_dataloaders returns tuple[DataLoader, DataLoader]
-        train_loader, _val_loader = director.build_dataloaders(persistent_workers=False)
+        train_loader, _ = director.build_dataloaders(
+            persistent_workers=False, split_role=SplitRole.TRAINING, train_only=True
+        )
 
         # Fetch first batch
         batch = next(iter(train_loader))

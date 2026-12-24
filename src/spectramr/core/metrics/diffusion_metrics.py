@@ -10,41 +10,15 @@ from __future__ import annotations
 
 import torch
 import torch.nn as nn
+from jaxtyping import Float, Int
 from torch import Tensor
 
 from spectramr.core.metrics.registry import register_metric
-
-try:
-    from beartype import beartype
-    from jaxtyping import Float, Int, jaxtyped
-
-    JAXTYPING_AVAILABLE = True
-except ImportError:
-    JAXTYPING_AVAILABLE = False
-
-    def jaxtyped(fn):
-        """jaxtyped.
-
-        Args:
-            fn (Any): Description.
-        Returns:
-            Any: Description.
-        """
-        return fn
-
-    def beartype(fn):
-        """beartype.
-
-        Args:
-            fn (Any): Description.
-        Returns:
-            Any: Description.
-        """
-        return fn
+from spectramr.core.shape_contracts import shape_checked
 
 
-@register_metric("cc_snr", aliases=["CCSNR"])
-class CCSNR(nn.Module):
+@register_metric("cc_snr")
+class CCSNR(nn.Module):  # type: ignore[misc]
     """Corpus Callosum Signal-to-Noise Ratio (CC SNR).
 
     Measures SNR specifically in the corpus callosum region,
@@ -109,8 +83,7 @@ class CCSNR(nn.Module):
         noise_std = diff.std() / 1.414
         return noise_std.clamp(min=1e-8)
 
-    @jaxtyped
-    @beartype
+    @shape_checked
     def forward(
         self,
         dwi: Float[Tensor, "batch channels height width"],
@@ -128,22 +101,7 @@ class CCSNR(nn.Module):
 
         Returns:
             CC SNR value (higher is better)
-
-        forward method for CCSNR.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            dwi (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            cc_mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            background_mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            dwi_repeat (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Float[Tensor, '']: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """
         # Signal in CC region
         cc_mask_bool = cc_mask.bool()
         signal_mean = dwi[cc_mask_bool.expand_as(dwi)].mean()
@@ -178,16 +136,15 @@ class CCSNR(nn.Module):
 # default is True, so leaving it undeclared made every caller that honours the
 # registry pass a reference and get a TypeError, which a sweep turns into a
 # swallowed NaN (#607).
-@register_metric("ndc_diffusion", aliases=["NDC"], requires_reference=False)
-class NDC(nn.Module):
+@register_metric("ndc_diffusion", requires_reference=False)
+class NDC(nn.Module):  # type: ignore[misc]
     """Neighboring DWI Correlation (NDC).
 
     Measures correlation between adjacent diffusion directions,
     which should be high for quality data (smooth angular sampling).
     """
 
-    @jaxtyped
-    @beartype
+    @shape_checked
     def forward(
         self,
         dwi_stack: Float[Tensor, "batch directions height width"],
@@ -199,19 +156,7 @@ class NDC(nn.Module):
 
         Returns:
             Mean neighboring correlation (higher is better, max 1.0)
-
-        forward method for NDC.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            dwi_stack (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Float[Tensor, '']: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """
         B = dwi_stack.shape[0]
         D = dwi_stack.shape[1]
         H, W = dwi_stack.shape[-2], dwi_stack.shape[-1]
@@ -235,8 +180,8 @@ class NDC(nn.Module):
 
 
 # requires_reference=False -- ``forward(dwi_stack)``; see the NDC note above (#607).
-@register_metric("spike_percentage", aliases=["SpikePercentage"], requires_reference=False)
-class SpikePercentage(nn.Module):
+@register_metric("spike_percentage", requires_reference=False)
+class SpikePercentage(nn.Module):  # type: ignore[misc]
     """Spike Percentage for dMRI.
 
     Detects outlier volumes in diffusion data that may indicate
@@ -244,16 +189,10 @@ class SpikePercentage(nn.Module):
     """
 
     def __init__(self, z_threshold: float = 3.0) -> None:
-        """__init__.
-
-        Args:
-            z_threshold (float): Description.
-        """
         super().__init__()
         self.z_threshold = z_threshold
 
-    @jaxtyped
-    @beartype
+    @shape_checked
     def forward(
         self,
         dwi_stack: Float[Tensor, "batch directions height width"],
@@ -262,19 +201,7 @@ class SpikePercentage(nn.Module):
 
         Returns:
             Percentage of volumes flagged as spikes (lower is better)
-
-        forward method for SpikePercentage.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            dwi_stack (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Float[Tensor, '']: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """
         B = dwi_stack.shape[0]
         D = dwi_stack.shape[1]
         H, W = dwi_stack.shape[-2], dwi_stack.shape[-1]

@@ -100,7 +100,7 @@ class TestSoftDataConsistency:
 
     def test_log_scaled_blend_is_computed_on_linear_kspace(self):
         """The proximal blend of decompressed values, recompressed -- not a blend of logs."""
-        from spectramr.data.transforms.normalization import (
+        from spectramr.data.normalization.kspace_log import (
             compress_kspace_log,
             decompress_kspace_log,
         )

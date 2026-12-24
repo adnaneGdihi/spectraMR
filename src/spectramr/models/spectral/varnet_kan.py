@@ -17,6 +17,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
+from spectramr.models.initialization import kan_layer
 from spectramr.models.registry import register_model
 
 
@@ -24,12 +25,6 @@ class SplineBasis(nn.Module):
     """Computes B-Spline basis functions."""
 
     def __init__(self, grid_size=5, spline_order=3):
-        """__init__.
-
-        Args:
-            grid_size (Any): Description.
-            spline_order (Any): Description.
-        """
         super().__init__()
         self.grid_size = grid_size
         self.spline_order = spline_order
@@ -55,25 +50,6 @@ class SplineBasis(nn.Module):
         # Torch implementation of B-Splines (Order 0 to k)
 
         # Rescale x to [0, grid_size]
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for SplineBasis.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x_clamped = torch.clamp(x, -1, 1)
         grid_min, grid_max = -1, 1
         x_scaled = (x_clamped - grid_min) / (grid_max - grid_min) * self.grid_size
@@ -95,19 +71,11 @@ class SplineBasis(nn.Module):
         return basis
 
 
+@kan_layer
 class Conv2DKAN(nn.Module):
     """Convolutional Layer with KAN formulation."""
 
     def __init__(self, in_channels, out_channels, kernel_size=3, padding=1, grid_size=5):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            out_channels (Any): Description.
-            kernel_size (Any): Description.
-            padding (Any): Description.
-            grid_size (Any): Description.
-        """
         super().__init__()
         self.kernel_size = kernel_size
         self.in_channels = in_channels
@@ -151,25 +119,6 @@ class Conv2DKAN(nn.Module):
     def forward(self, x):
         # x: [B, C, H, W]
         # Base
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for Conv2DKAN.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         base = self.base_conv(F.silu(x))
 
         # Spline
@@ -188,13 +137,6 @@ class VarNetKANBlock(nn.Module):
     """Regularizer using Conv2DKAN."""
 
     def __init__(self, in_channels, hidden_channels=32, num_layers=3):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            hidden_channels (Any): Description.
-            num_layers (Any): Description.
-        """
         super().__init__()
         layers = []
         # Input
@@ -213,25 +155,6 @@ class VarNetKANBlock(nn.Module):
         self.net = nn.Sequential(*layers)
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for VarNetKANBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.net(x)
 
 
@@ -240,13 +163,6 @@ class VarNetKAN(nn.Module):
     """Variational Network with KAN Regularizers."""
 
     def __init__(self, in_channels=2, num_cascades=6, hidden_channels=32):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            num_cascades (Any): Description.
-            hidden_channels (Any): Description.
-        """
         super().__init__()
         self.num_cascades = num_cascades
 
@@ -298,22 +214,7 @@ class VarNetKAN(nn.Module):
         Args:
             x: Initial image estimate [B, 2, H, W]
             k0: Acquired k-space (optional)
-            mask: sub-sampling mask (optional)
-
-        forward method for VarNetKAN.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            k0 (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            mask: sub-sampling mask (optional)"""
 
         for i in range(self.num_cascades):
             # Regularization step
@@ -332,13 +233,4 @@ class VarNetKAN(nn.Module):
 def create_varnet_kan(
     in_channels: int = 2, hidden_channels: int = 32, num_cascades: int = 6
 ) -> VarNetKAN:
-    """create_varnet_kan.
-
-    Args:
-        in_channels (int): Description.
-        hidden_channels (int): Description.
-        num_cascades (int): Description.
-    Returns:
-        VarNetKAN: Description.
-    """
     return VarNetKAN(in_channels, num_cascades, hidden_channels)

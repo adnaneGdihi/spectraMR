@@ -63,7 +63,7 @@ def test_program_path_is_package_root_not_cli_dir():
     root = program_path()
     assert root.name == "spectramr"
     assert entry_script().parent == root / "cli"
-    assert (root / "pipelines" / "training_loop.py").is_file()
+    assert (root / "pipelines" / "training" / "loop" / "execute.py").is_file()
     assert entry_script().parent != root, "the naive default would scope to cli/"
 
 
@@ -135,14 +135,14 @@ def test_each_loop_preset_names_the_file_that_defines_its_driver(focus, driver):
 
     ``test_focus_presets_name_paths_that_exist`` only proves each fragment is
     still on disk, so ``val-loop`` naming ``pipelines/training_loop.py`` passed
-    it while excluding ``_run_validation`` (which lives in ``pipelines/train.py``)
+    it while excluding ``_run_validation`` (which lives in ``pipelines/training/validation/``)
     from the very report the preset is named after. Existence is not membership.
     """
     root = program_path()
     named = [
-        (root / frag).read_text(encoding="utf-8")
+        path.read_text(encoding="utf-8")
         for frag in FOCUS_PRESETS[focus]
-        if (root / frag).is_file()
+        for path in ([root / frag] if (root / frag).is_file() else sorted((root / frag).rglob("*.py")))
     ]
     assert any(f"def {driver}(" in text for text in named), (
         f"--focus {focus} names {FOCUS_PRESETS[focus]}, none of which defines "
@@ -161,7 +161,7 @@ def test_focus_train_loop_passes_comma_joined_filters():
         _ns(focus="train-loop"), child_run_dir=Path("rd"), outfile=Path("o.json")
     )
     assert argv[argv.index("--profile-only") + 1] == (
-        "pipelines/training_loop.py,infrastructure/training/"
+        "pipelines/training/loop/,infrastructure/training/"
     )
 
 
@@ -312,7 +312,7 @@ def test_iterations_caps_both_the_budget_and_the_validation_interval(tmp_path):
     )
     over = _overrides(child)
     assert "training.max_iterations=100" in over
-    assert "validation.eval_interval=100" in over, "a short run must still reach validation"
+    assert "validation.schedule.interval_steps=100" in over, "a short run must still reach validation"
 
 
 def test_iterations_never_inflates_a_shorter_arm(tmp_path):
@@ -371,3 +371,19 @@ def test_every_output_injection_template_uses_the_isolated_key():
     for target, (_flag, template) in OUTPUT_INJECTION.items():
         assert "{child_run_dir}" in template, target
         assert "{run_dir}" not in template.replace("{child_run_dir}", ""), target
+
+
+def test_a_marker_focus_prefix_wins_over_its_file_suffix():
+    from spectramr.cli.profile_command import _phase_focus
+    from spectramr.cli.profile_phases import PhaseMarker
+
+    markers = (
+        PhaseMarker("validation", "pipelines/training/validation/run.py", "_run_validation",
+                    focus_prefix="pipelines/training/validation/"),
+        PhaseMarker("train", "pipelines/training/loop/execute.py", "_execute_training_loop",
+                    focus_prefix="pipelines/training/loop/"),
+    )
+    assert _phase_focus(markers) == {
+        "validation": "pipelines/training/validation/",
+        "train": "pipelines/training/loop/",
+    }

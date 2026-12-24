@@ -2,7 +2,8 @@
 
 import pytest
 import torch
-import torchio as tio
+
+import spectramr.data.plane as tio
 
 
 class TestHomomorphicBiasFieldDecomposition:
@@ -10,7 +11,7 @@ class TestHomomorphicBiasFieldDecomposition:
 
     @pytest.fixture
     def make_transform(self):
-        from spectramr.data.transforms.homomorphic_bias_field import (
+        from spectramr.data.plane.project.homomorphic_bias_field import (
             HomomorphicBiasFieldDecomposition,
         )
 
@@ -58,25 +59,6 @@ class TestHomomorphicBiasFieldDecomposition:
         assert result["log_bias"].data.shape == orig_shape
         assert result["log_anatomy"].data.shape == orig_shape
 
-    def test_reconstruction_invertibility(self, make_transform, magnitude_subject):
-        """log_anatomy + log_bias should reconstruct original (in log domain)."""
-        from spectramr.data.transforms.homomorphic_bias_field import (
-            reconstruct_from_log_components,
-        )
-
-        transform = make_transform()
-        result = transform(magnitude_subject)
-
-        log_anatomy = result["log_anatomy"].data
-        log_bias = result["log_bias"].data
-        original = magnitude_subject["image"].data
-
-        reconstructed = reconstruct_from_log_components(log_anatomy, log_bias)
-        # Should reconstruct the original (up to epsilon floor)
-        assert torch.allclose(reconstructed, original.abs() + transform.epsilon, atol=1e-3), (
-            "Reconstruction from log components does not match original"
-        )
-
     def test_bias_is_smooth(self, make_transform, magnitude_subject):
         """Log bias field should be smoother than log anatomy."""
         transform = make_transform(smoothness=10.0)
@@ -106,14 +88,14 @@ class TestHomomorphicBiasFieldDecomposition:
         assert "log_bias" not in result
         assert "log_anatomy" not in result
 
-    def test_missing_key_noop(self, make_transform):
-        """Missing image key should not crash."""
+    def test_missing_key_raises(self, make_transform):
+        """A missing image key is a wiring error: the enabled transform raises."""
         transform = make_transform(image_key="image")
         subject = tio.Subject(
             kspace=tio.ScalarImage(tensor=torch.randn(1, 32, 32, 1)),
         )
-        result = transform(subject)
-        assert "log_bias" not in result
+        with pytest.raises(KeyError, match="image"):
+            transform(subject)
 
     def test_invalid_smoothness_raises(self, make_transform):
         """Zero or negative smoothness should raise."""

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 
 import pytest
 
@@ -111,3 +110,16 @@ class TestForward:
             "panel SPGR signature, not directly on B0; the B0-sensitivity "
             "lives in the Phase-2 ULF corruption operator."
         )
+
+
+def test_panel_is_simulated_in_one_bloch_call(acq_batch, monkeypatch) -> None:
+    """The panel is one batched Bloch call, equal to one call per acquisition."""
+    block = create_block("bloch_signal_encoder", embed_dim=32).eval()
+    calls = []
+    real = block._bloch.forward
+    monkeypatch.setattr(block._bloch, "forward", lambda **kw: calls.append(1) or real(**kw))
+    with torch.no_grad():
+        batched = block(acq_batch)
+        assert len(calls) == 1
+        single = torch.cat([block(acq_batch[b : b + 1]) for b in range(acq_batch.shape[0])])
+    assert torch.allclose(batched, single, atol=1e-6)

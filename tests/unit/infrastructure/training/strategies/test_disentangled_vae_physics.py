@@ -15,6 +15,7 @@ import pytest
 import torch
 
 from spectramr.infrastructure.physics.acquisition_registry import AcquisitionRegistry
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.disentangled_vae_physics import (
     FieldSwapReadings,
     PhysicsAxis,
@@ -34,10 +35,12 @@ class _SpyVAE(torch.nn.Module):
         self.out = torch.nn.Conv2d(2, 1, 1)
         self.styles: list[torch.Tensor | None] = []
 
-    def forward(self, x, style=None):
+    def forward(self, x, style=None, return_content=False):
         self.styles.append(style)
+        z = self.conv(x)
         mu = x.mean(dim=(1, 2, 3)).unsqueeze(-1).expand(-1, 4)
-        return self.out(self.conv(x)), mu, torch.zeros_like(mu)
+        out = (self.out(z), mu, torch.zeros_like(mu))
+        return (*out, z) if return_content else out
 
     def encode_content(self, x):
         return self.conv(x)
@@ -59,6 +62,7 @@ def _strategy(arm: str):
     settings = _settings(arm)
     cls = TrainingStrategyFactory().get_strategy_class(settings)
     s = cls.__new__(cls)
+    s.loop_state = LoopState()
     s.config = settings
     s.device = torch.device("cpu")
     s.logging_service = SimpleNamespace(log_info=lambda *a, **k: None)
@@ -70,7 +74,7 @@ def _strategy(arm: str):
             total=torch.nn.functional.l1_loss(pred, target)
         )
     )
-    s._get_loss_weight = lambda name, epoch: 1.0
+    s._live_loss_weight = lambda name: 1.0
     s._compute_training_metrics = lambda **kw: {}
     s._get_validation_metrics_computer = lambda cfg: SimpleNamespace(
         compute=lambda pred, target: {"mse": ((pred - target) ** 2).mean()}

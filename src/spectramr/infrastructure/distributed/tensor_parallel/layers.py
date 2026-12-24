@@ -146,19 +146,21 @@ class TensorParallelAttention(TokenAttention):
         attn._register_state_dict_hook(sharding.save)
         attn._register_load_state_dict_pre_hook(sharding.load, with_module=True)
         attn.__class__ = cls
-        attn.tp_group, attn.local_heads = group, hl
+        attn.tp_group, attn.local_heads, attn.tp_head_slice = group, hl, sl
         attn.tp_sharding, attn.tp_sharded_keys = sharding, tuple(sharding.slices)
         return attn
 
     def forward(self, x: torch.Tensor, attn_mask: torch.Tensor | None = None) -> torch.Tensor:
-        b, n, _ = x.shape
+        *lead, n, _ = x.shape
         x = copy_to_tensor_parallel(x, self.tp_group)
         hd = self.qkv.out_features // (3 * self.local_heads)
-        qkv = self.qkv(x).reshape(b, n, 3, self.local_heads, hd)
-        q, k, v = qkv.permute(2, 0, 3, 1, 4)
+        qkv = self.qkv(x).reshape(*lead, n, 3, self.local_heads, hd)
+        q, k, v = qkv.movedim(-3, 0).transpose(-3, -2)
+        if attn_mask is not None and attn_mask.dim() >= 3 and attn_mask.shape[-3] == self.heads:
+            attn_mask = attn_mask[..., self.tp_head_slice, :, :]  # a per-head bias, e.g. HAT's
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
         partial = F.linear(
-            out.transpose(1, 2).reshape(b, n, self.local_heads * hd), self.proj.weight
+            out.transpose(-3, -2).reshape(*lead, n, self.local_heads * hd), self.proj.weight
         )
         return reduce_from_tensor_parallel(partial, self.tp_group) + self.proj.bias
 

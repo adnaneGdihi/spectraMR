@@ -66,6 +66,9 @@ ALLOW_ALLOWLIST: frozenset[str] = frozenset(
         # The canonical 'allow' base itself (defines the policy, never loaded directly).
         "spectramr.config.schemas.strictness.StrategySchema",
         "spectramr.config.schemas.adapters.AdapterStepSchema",
+        # One `data.processing.transforms` entry: kwargs written flat beside `name`
+        # reach the transform constructor, where an unknown one is a TypeError.
+        "spectramr.config.schemas.data.processing.TransformSpecSchema",
         "spectramr.config.schemas.audit.ksd.KSDAuditConfigSchema",
         "spectramr.config.schemas.training.base.DiffusionTrainingConfigSchema",
         # The two paradigm variants that could NOT be tightened when
@@ -98,16 +101,6 @@ ALLOW_ALLOWLIST: frozenset[str] = frozenset(
         "spectramr.config.schemas.base.ExperimentMetadataSchema",
         "spectramr.config.schemas.training.base.LatentTrainingConfigSchema",
         "spectramr.config.schemas.training.base.TrainingStrategyConfigSchema",
-        "spectramr.config.schemas.training.bloch_manifold_dps.TrainingConfigBlochManifoldDPS",
-        "spectramr.config.schemas.training.equivariance_conformal.TrainingConfigEquivarianceConformal",
-        "spectramr.config.schemas.training.pmps.TrainingConfigCorruptionCalibration",
-        "spectramr.config.schemas.training.pmps.TrainingConfigDataEfficiencyHarness",
-        "spectramr.config.schemas.training.pmps.TrainingConfigPairedSynthesis",
-        "spectramr.config.schemas.training.pmps.TrainingConfigTissueDiffusionPretrain",
-        "spectramr.config.schemas.training.phys_residual_conformal.TrainingConfigPhysResidualConformal",
-        "spectramr.config.schemas.training.se3_navigator.TrainingConfigSE3Navigator",
-        "spectramr.config.schemas.training.vf_advanced.TrainingConfigIBVF",
-        "spectramr.config.schemas.training.vf_advanced.TrainingConfigTwinDPS",
     }
 )
 

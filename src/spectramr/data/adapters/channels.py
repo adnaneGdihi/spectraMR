@@ -129,7 +129,7 @@ class RealImagInterleaveToComplex(nn.Module):
     # ``complex_to_real_imag_interleave`` chain can bridge a k-space
     # dataset to an image-domain model that wants 2-channel real input
     # (e.g. ``graph_unet`` consuming spiral k-space samples).
-    insertion_points=("pre_model", "post_model"),
+    insertion_points=("pre_model", "pre_loss_target", "post_model"),
     invertible=True,
     side_effects=(),
 )

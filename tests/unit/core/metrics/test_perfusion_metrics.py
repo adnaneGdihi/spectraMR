@@ -206,3 +206,46 @@ def test_negative_voxel_count_all_positive_and_all_negative_bounds():
     metric = NegativeVoxelCount()
     assert metric(torch.ones(1, 1, 2, 2)).item() == pytest.approx(0.0)
     assert metric(-torch.ones(1, 1, 3, 3)).item() == pytest.approx(100.0)
+
+
+def _wash_slopes_per_voxel(curve: torch.Tensor, baseline_frames: int, dt: float):
+    """The per-voxel loop the vectorised forward replaced, kept as its definition."""
+    enhancement = curve - curve[:, :, :baseline_frames].mean(dim=-1, keepdim=True)
+    peak_vals, peak_times = enhancement.max(dim=-1)
+    frames = curve.shape[-1]
+    wash_in, wash_out = [], []
+    for b in range(curve.shape[0]):
+        for v in range(curve.shape[1]):
+            t, peak = int(peak_times[b, v]), peak_vals[b, v]
+            zero = torch.tensor(0.0)
+            wash_in.append(peak / ((t - baseline_frames) * dt) if t > baseline_frames else zero)
+            wash_out.append(
+                (enhancement[b, v, -1] - peak) / ((frames - 1 - t) * dt) if t < frames - 1 else zero
+            )
+    return torch.stack(wash_in).mean(), torch.stack(wash_out).mean()
+
+
+@pytest.mark.parametrize("dt", [1.0, 0.7, 2.5])
+def test_wash_slope_equals_the_per_voxel_definition(dt):
+    curve = torch.rand(3, 37, 24, generator=torch.Generator().manual_seed(5))
+    curve[0, 0, 2] = 9.0  # peak inside the baseline window: wash-in 0
+    curve[1, 3, -1] = 9.0  # peak on the last frame: wash-out 0
+    curve[2, 5, 5] = 9.0  # peak exactly at baseline_frames: wash-in 0
+    out = WashSlope(temporal_resolution=dt)(curve, baseline_frames=5)
+    want_in, want_out = _wash_slopes_per_voxel(curve, 5, dt)
+    assert torch.equal(out["wash_in_slope"], want_in)
+    assert torch.equal(out["wash_out_slope"], want_out)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_wash_slope_of_a_half_precision_curve_divides_at_float32(dtype) -> None:
+    # 37 frames at 0.7 s with the peak at frame 30: 25.9 s, which bfloat16 rounds to 26.
+    curve = torch.zeros(1, 1, 37)
+    curve[0, 0, 5:31] = torch.linspace(0.25, 8.0, 26)
+    curve[0, 0, 31:] = torch.linspace(7.0, 2.0, 6)
+    curve = curve.to(dtype)
+    got = WashSlope(temporal_resolution=0.7)(curve, baseline_frames=5)
+    want = WashSlope(temporal_resolution=0.7)(curve.float(), baseline_frames=5)
+    for key in ("wash_in_slope", "wash_out_slope"):
+        assert torch.isfinite(want[key]).all() and (want[key] != 0).all(), key
+        assert torch.equal(got[key], want[key].to(dtype)), key

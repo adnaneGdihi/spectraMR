@@ -311,3 +311,15 @@ def test_foreground_masking_refuses_a_per_sample_score() -> None:
     cal = ConformalCalibrator(score_fn=per_sample, alpha=0.1, foreground_threshold=0.05)
     with pytest.raises(ValueError, match="needs a per-pixel score"):
         cal.fit([(target, target)])
+
+
+def test_fit_quantile_is_spectramr_io_kthvalue_and_matches_sorted_order_statistic() -> None:
+    from tests.utils.select_spy import observe_kth_value
+
+    pred = torch.tensor([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    ref = torch.tensor([1.0, 2.0, 2.0, 2.0, 3.0, 1.0, 0.5, 4.0, 2.0, 1.0, 3.0, 0.0])
+    cal = ConformalCalibrator(alpha=0.2)
+    with observe_kth_value() as ranks:
+        cal.fit([(pred, ref)])
+    assert ranks == [11]
+    assert cal.quantile == float(torch.sort(ref.double()).values[10])

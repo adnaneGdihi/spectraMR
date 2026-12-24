@@ -78,7 +78,6 @@ def _zero_linear(d: int) -> nn.Linear:
     output_domain="image",
     accepts_complex=False,
     requires_paired_data=True,
-    strict_kwargs=True,
 )
 class HWMamba(NestedGradCheckpointingMixin, nn.Module):
     """Hilbert-wavelet Mamba with a fixed Haar analysis and Mamba-predicted detail corrections.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 import torch
 
 from spectramr.models.mae.mae_generator import MAEGenerator
@@ -10,10 +11,10 @@ from spectramr.models.mae.mae_generator import MAEGenerator
 def _tiny(mask_ratio: float = 0.75) -> MAEGenerator:
     torch.manual_seed(0)
     return MAEGenerator(
-        img_size=(32, 32),
+        image_size=(32, 32),
         patch_size=(16, 16),
         in_channels=1,
-        embed_dim=32,
+        embedding_dim=32,
         encoder_depth=1,
         decoder_depth=1,
         num_heads=2,
@@ -63,10 +64,10 @@ def test_declares_it_owns_spatial_masking() -> None:
 
 def test_positions_follow_spatial_location_not_keep_order() -> None:
     g = MAEGenerator(
-        img_size=(16, 16),
+        image_size=(16, 16),
         patch_size=(4, 4),
         in_channels=1,
-        embed_dim=16,
+        embedding_dim=16,
         encoder_depth=1,
         decoder_depth=1,
         num_heads=2,
@@ -83,3 +84,27 @@ def test_positions_follow_spatial_location_not_keep_order() -> None:
     # A patch row gets gradient exactly when that spatial patch was visible in some sample.
     assert torch.equal(touched[1:], kept)
     assert kept.sum() > mask.shape[1] * 0.25
+
+
+def test_mask_seed_pins_the_patch_draw() -> None:
+    g = _tiny()
+    x = torch.randn(2, 1, 32, 32)
+    with torch.no_grad():
+        torch.manual_seed(1)
+        a = g(x, mask_seed=7)
+        torch.manual_seed(2)
+        b = g(x, mask_seed=7)
+        c = g(x, mask_seed=8)
+    assert torch.equal(a, b)
+    assert not torch.equal(a, c)
+
+
+def test_a_seed_per_sample_masks_each_row_independently_of_the_batch() -> None:
+    g = _tiny()
+    tokens = torch.randn(3, 16, 4)
+    _, mask, _ = g.random_masking(tokens, 0.75, [5, 6, 7])
+    for i, seed in enumerate((5, 6, 7)):
+        _, alone, _ = g.random_masking(tokens[i : i + 1], 0.75, [seed])
+        assert torch.equal(mask[i], alone[0])
+    with pytest.raises(ValueError, match="one seed per sample"):
+        g.random_masking(tokens, 0.75, [5, 6])

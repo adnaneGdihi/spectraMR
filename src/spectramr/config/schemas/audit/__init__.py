@@ -17,6 +17,15 @@ class AuditConfigSchema(StrictSchema):
     ``audit.ksd`` are accepted under ``extra="forbid"``.
     """
 
+    enforce_at_train: bool = Field(
+        default=False,
+        description=(
+            "Refuse `spectramr train` when the strict Tier-0/1 audit rejects this config "
+            "(any error, or any warning not waived by name), exactly as "
+            "`spectramr audit --strict` does. Off by default while cohorts opt in one "
+            "at a time; once every cohort passes, the default flips."
+        ),
+    )
     ksd: KSDAuditConfigSchema | None = Field(
         default=None,
         description=(

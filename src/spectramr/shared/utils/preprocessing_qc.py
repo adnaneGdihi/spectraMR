@@ -86,11 +86,6 @@ class PreprocessingQC:
     """
 
     def __init__(self, thresholds: QCThresholds | None = None):
-        """__init__.
-
-        Args:
-            thresholds (Optional[QCThresholds]): Description.
-        """
         self.thresholds = thresholds or QCThresholds()
         self.logger = logging.getLogger(__name__)
 

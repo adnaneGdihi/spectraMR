@@ -86,10 +86,23 @@ def test_torch_command_carries_the_window_and_the_verb_after_the_separator(tmp_p
 def test_torch_runner_summary_divides_device_time_by_wall_time() -> None:
     from types import SimpleNamespace
 
+    from torch.autograd import DeviceType
+
     from spectramr.cli.profile_torch_runner import summarise
 
-    total = SimpleNamespace(self_device_time_total=2_000_000.0)  # microseconds
-    prof = SimpleNamespace(key_averages=lambda: SimpleNamespace(total_average=lambda: total))
+    def row(us: float, device: DeviceType, annotation: bool = False) -> SimpleNamespace:
+        return SimpleNamespace(
+            self_device_time_total=us, device_type=device, is_user_annotation=annotation
+        )
+
+    rows = [
+        row(1_500_000.0, DeviceType.CUDA),  # microseconds
+        row(500_000.0, DeviceType.CUDA),
+        # Planted: the ProfilerStep* span and a CPU op carrying device time are not kernels.
+        row(15_000_000.0, DeviceType.CUDA, annotation=True),
+        row(3_000_000.0, DeviceType.CPU),
+    ]
+    prof = SimpleNamespace(key_averages=lambda: rows)
     out = summarise(prof, wall_s=4.0, steps=20)
     assert out == {
         "active_steps": 20.0,

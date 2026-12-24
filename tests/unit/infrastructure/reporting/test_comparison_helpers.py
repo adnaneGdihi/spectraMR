@@ -119,7 +119,9 @@ class TestPanelBuilders:
 class TestPlottersImportable:
     def test_sr_synthesis_kspace_failure_importable(self) -> None:
         from spectramr.infrastructure.reporting.plotters.failure_gallery import make as fg
-        from spectramr.infrastructure.reporting.plotters.mri_specific.kspace_recon import make as ksp
+        from spectramr.infrastructure.reporting.plotters.mri_specific.kspace_error_spectrum import (
+            make as ksp,
+        )
         from spectramr.infrastructure.reporting.plotters.mri_specific.sr_triptych import make as sr
         from spectramr.infrastructure.reporting.plotters.mri_specific.synthesis_c2c import make as c2c
         for fn in (sr, c2c, ksp, fg):

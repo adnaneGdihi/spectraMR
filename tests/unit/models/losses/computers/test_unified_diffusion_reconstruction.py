@@ -18,17 +18,19 @@ These lock in the Experiment-11 DC-blob L1 fix:
    test reproduces that bug on a unit-weight loss.
 """
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
+import yaml
 
-from spectramr.config.schemas.loss_schedule import LossScheduleConfigSchema
 from spectramr.config.schemas.loss import (
     LossConfigSchema,
     PhysicsLossesConfig,
     ReconstructionLossesConfig,
 )
+from spectramr.config.schemas.loss_schedule import LossScheduleConfigSchema
 from spectramr.models.losses.computers.unified_diffusion_reconstruction import (
     UnifiedDiffusionLossComputer,
     UnifiedReconstructionLossComputer,
@@ -39,7 +41,7 @@ from spectramr.models.losses.computers.unified_diffusion_reconstruction import (
 def _exp11_config() -> SimpleNamespace:
     """The corrected exp11 loss layout: recon terms + the physics term."""
     losses = LossConfigSchema(
-        output_domain="kspace",
+        policy={"output_domain": "kspace"},
         reconstruction=ReconstructionLossesConfig(
             lambda_complex_l1=1.0,
             lambda_log_spectral=0.1,
@@ -61,7 +63,7 @@ def _wrong_section_config() -> SimpleNamespace:
     falls back to the PhysicsLossesConfig default of 1.0.
     """
     losses = LossConfigSchema(
-        output_domain="kspace",
+        policy={"output_domain": "kspace"},
         reconstruction=ReconstructionLossesConfig(
             # this key does not exist on ReconstructionLossesConfig -> dropped
             lambda_complex_l1=1.0,
@@ -106,7 +108,7 @@ class TestSingleApplication:
     def test_dynamic_loss_weight_applied_exactly_once(self):
         config = SimpleNamespace(
             losses=LossConfigSchema(
-                output_domain="kspace",
+                policy={"output_domain": "kspace"},
                 reconstruction=ReconstructionLossesConfig(
                     lambda_log_spectral=0.1,
                 ),
@@ -244,7 +246,7 @@ class TestWeightResolutionIsSingleSourced:
             )
         )
         comp = UnifiedReconstructionLossComputer(config=cfg, device=torch.device("cpu"))
-        assert comp._get_loss_weight("mse", iteration=5000) == pytest.approx(3.0)
+        assert comp._get_loss_weight("l2", iteration=5000) == pytest.approx(3.0)
 
 
 class TestReconstructionFallbackDedup:
@@ -286,13 +288,14 @@ class TestReconstructionFallbackDedup:
         pred = torch.zeros(1, 2, 4, 4, requires_grad=True)
         target = torch.zeros(1, 2, 4, 4)
         out = comp.compute(pred, target, timesteps=torch.zeros(1, dtype=torch.long))
-        # no builder losses -> the fallback path is still the safety net
-        assert "reconstruction" in out.components
+        # no builder losses -> the fallback path is still the safety net, under its term's name
+        assert "complex_l1" in out.components
+        assert "reconstruction" not in out.components
 
     def test_injected_reconstruction_fn_is_not_deduped(self):
         cfg = SimpleNamespace(
             losses=LossConfigSchema(
-                output_domain="kspace",
+                policy={"output_domain": "kspace"},
                 reconstruction=ReconstructionLossesConfig(
                     lambda_complex_l1=0.0, lambda_l1=0.0
                 ),
@@ -322,13 +325,13 @@ class TestDiffusionWeightWiring:
     def test_training_lambda_mse_zero_disables_diffusion_term(self):
         cfg = SimpleNamespace(
             losses=LossConfigSchema(
-                output_domain="kspace",
+                policy={"output_domain": "kspace"},
                 reconstruction=ReconstructionLossesConfig(lambda_complex_l1=1.0),
             ),
             training=SimpleNamespace(diffusion=SimpleNamespace(lambda_mse=0.0)),
         )
         comp = UnifiedDiffusionLossComputer(config=cfg, device=torch.device("cpu"))
-        assert comp._get_loss_weight("diffusion") == 0.0
+        assert comp._get_loss_weight("diffusion", iteration=0) == 0.0
         out = comp.compute(
             torch.ones(1, 2, 4, 4, requires_grad=True),
             torch.zeros(1, 2, 4, 4),
@@ -341,37 +344,37 @@ class TestDiffusionWeightWiring:
             config=_exp11_config(), device=torch.device("cpu")
         )
         # no training block, no lambda_diffusion anywhere -> historical 1.0
-        assert comp._get_loss_weight("diffusion") == 1.0
+        assert comp._get_loss_weight("diffusion", iteration=0) == 1.0
 
     def test_losses_diffusion_lambda_mse_beats_training_knob(self):
         from spectramr.config.schemas.loss import DiffusionLossesConfig
 
         cfg = SimpleNamespace(
             losses=LossConfigSchema(
-                output_domain="kspace",
+                policy={"output_domain": "kspace"},
                 diffusion=DiffusionLossesConfig(lambda_mse=0.5),
             ),
             training=SimpleNamespace(diffusion=SimpleNamespace(lambda_mse=0.0)),
         )
         comp = UnifiedDiffusionLossComputer(config=cfg, device=torch.device("cpu"))
-        assert comp._get_loss_weight("diffusion") == pytest.approx(0.5)
+        assert comp._get_loss_weight("diffusion", iteration=0) == pytest.approx(0.5)
 
     def test_explicit_lambda_diffusion_wins_over_lambda_mse(self):
         cfg = SimpleNamespace(
             losses=SimpleNamespace(
-                reconstruction=SimpleNamespace(lambda_diffusion=0.25)
+                reconstruction=SimpleNamespace(lambda_diffusion=0.25), gan=None
             ),
             training=SimpleNamespace(diffusion=SimpleNamespace(lambda_mse=0.0)),
         )
         comp = UnifiedDiffusionLossComputer(config=cfg, device=torch.device("cpu"))
-        assert comp._get_loss_weight("diffusion") == pytest.approx(0.25)
+        assert comp._get_loss_weight("diffusion", iteration=0) == pytest.approx(0.25)
 
     def test_scheduled_override_wins(self):
         comp = UnifiedDiffusionLossComputer(
             config=_exp11_config(), device=torch.device("cpu")
         )
         comp.scheduled_weights = {"diffusion": 0.7}
-        assert comp._get_loss_weight("diffusion") == pytest.approx(0.7)
+        assert comp._get_loss_weight("diffusion", iteration=0) == pytest.approx(0.7)
 
 
 def test_empty_components_error_names_the_schedule_when_a_term_was_zeroed():
@@ -457,7 +460,7 @@ class TestTheBuiltBarrierReceivesTheStrategysMaps:
     @staticmethod
     def _kspace(images: torch.Tensor) -> torch.Tensor:
         """k-space as the arm's data path serves it: ``log1p``-compressed (#2338)."""
-        from spectramr.data.transforms.normalization import compress_kspace_log
+        from spectramr.data.normalization.kspace_log import compress_kspace_log
         from spectramr.infrastructure.physics.fft_ops import fft2c
 
         k = compress_kspace_log(fft2c(images))
@@ -466,8 +469,7 @@ class TestTheBuiltBarrierReceivesTheStrategysMaps:
     def test_the_arm_serves_compressed_kspace(self) -> None:
         """The premise of ``_kspace``: if the arm stops log-scaling, re-aim it."""
         from spectramr.config.settings import TrainingSettings
-
-        from spectramr.data.transforms.normalization import KSpaceNormalizationSpec
+        from spectramr.data.normalization.kspace_spec import KSpaceNormalizationSpec
 
         cfg = TrainingSettings.from_yaml(_KSPACE_FILLING_ARM)
         assert KSpaceNormalizationSpec.from_data_config(cfg.data).log_compressed is True
@@ -596,6 +598,7 @@ from spectramr.models.losses.computers.unified_diffusion_reconstruction import (
     NONFINITE_SUBSTITUTIONS_KEY,
     NonFiniteSubstitutionCounter,
 )
+from tests.fixtures.run_losses import director_losses  # noqa: E402
 
 
 def _nan_pred() -> torch.Tensor:
@@ -728,3 +731,241 @@ def test_an_undeclared_l1_is_not_trained_at_the_schema_default():
     out = comp.compute(pred=pred, target=target, iteration=5000)
     assert "l2" in out.components
     assert "l1" not in out.components
+
+
+def test_the_substitution_counter_has_one_definition():
+    """The counter moved to the base computer; this module re-exports the same objects."""
+    from spectramr.models.losses.computers import base
+    from spectramr.models.losses.computers import unified_diffusion_reconstruction as unified
+
+    assert unified.NonFiniteSubstitutionCounter is base.NonFiniteSubstitutionCounter
+    assert unified.NONFINITE_SUBSTITUTIONS_KEY == base.NONFINITE_SUBSTITUTIONS_KEY
+    computer = UnifiedReconstructionLossComputer(
+        config=SimpleNamespace(losses=None), device=torch.device("cpu")
+    )
+    assert isinstance(computer._nonfinite, base.NonFiniteSubstitutionCounter)
+
+
+# --------------------------------------------------------------------------- #
+# A list-declared l1/l2 is computed once, by the module the LossBuilder built.
+# --------------------------------------------------------------------------- #
+
+
+def _list_l1_computer(output_domain: str = "kspace") -> UnifiedReconstructionLossComputer:
+    from spectramr.config.schemas.loss import LossComponentConfig
+
+    cfg = LossConfigSchema(
+        policy={"output_domain": output_domain},
+        reconstruction=ReconstructionLossesConfig(warmup_iterations=10),
+        image_losses=[LossComponentConfig(name="l1", weight=2.0)],
+    )
+    return UnifiedReconstructionLossComputer(
+        config=SimpleNamespace(losses=cfg), device=torch.device("cpu")
+    )
+
+
+def _bridged_l1():
+    """What LossBuilder registers for image_losses[l1] under output_domain: kspace."""
+    from spectramr.models.losses.physics_losses import DifferentiableFourierBridge
+    from spectramr.models.losses.registry import create_loss
+
+    return DifferentiableFourierBridge(
+        spatial_loss_fn=create_loss("l1"), return_complex=False, bridge_target=True
+    )
+
+
+class TestTheBuiltReconstructionModuleOwnsTheTerm:
+    def test_kspace_arm_trains_the_bridged_image_l1_after_warm_up(self) -> None:
+        torch.manual_seed(0)
+        pred = torch.randn(2, 2, 8, 8, requires_grad=True)
+        target = torch.randn(2, 2, 8, 8)
+        bridge = _bridged_l1()
+        out = _list_l1_computer().compute(pred, target, iteration=50, losses_dict={"l1": bridge})
+        expected = bridge(pred, target)
+        raw = torch.nn.functional.l1_loss(pred, target)
+        assert not torch.allclose(expected, raw)  # the bug trained on raw k-space
+        assert torch.allclose(out.components["l1"], expected)
+        assert torch.allclose(out.total, 2.0 * expected)
+
+    def test_the_same_module_runs_during_warm_up(self) -> None:
+        pred, target = torch.randn(1, 2, 8, 8, requires_grad=True), torch.randn(1, 2, 8, 8)
+        bridge = _bridged_l1()
+        out = _list_l1_computer().compute(pred, target, iteration=0, losses_dict={"l1": bridge})
+        assert torch.allclose(out.components["l1"], bridge(pred, target))
+
+    def test_a_list_l2_is_computed_once_by_its_module(self) -> None:
+        from spectramr.config.schemas.loss import LossComponentConfig
+
+        class _Const(torch.nn.Module):
+            def forward(self, pred, target):
+                return pred.sum() * 0.0 + 3.0
+
+        cfg = LossConfigSchema(
+            policy={"output_domain": "kspace"},
+            reconstruction=ReconstructionLossesConfig(warmup_iterations=0),
+            image_losses=[LossComponentConfig(name="l2", weight=0.5)],
+        )
+        comp = UnifiedReconstructionLossComputer(
+            config=SimpleNamespace(losses=cfg), device=torch.device("cpu")
+        )
+        out = comp.compute(
+            torch.zeros(1, 2, 4, 4, requires_grad=True),
+            torch.ones(1, 2, 4, 4),
+            iteration=5,
+            losses_dict={"l2": _Const()},
+        )
+        assert out.components["l2"].item() == pytest.approx(3.0)
+        assert out.total.item() == pytest.approx(1.5)
+
+    def test_image_output_l1_value_is_unchanged(self) -> None:
+        """On a real image the registry l1 module and the raw path agree."""
+        from spectramr.models.losses.registry import create_loss
+
+        torch.manual_seed(1)
+        pred = torch.randn(2, 1, 8, 8, requires_grad=True)
+        target = torch.randn(2, 1, 8, 8)
+        comp = _list_l1_computer("image")
+        with_module = comp.compute(pred, target, iteration=50, losses_dict={"l1": create_loss("l1")})
+        raw = comp.compute(pred, target, iteration=50)
+        assert torch.allclose(with_module.total, raw.total)
+
+
+class TestIllegalConfigRaises:
+    def test_a_declared_adversarial_is_the_directors_module(self) -> None:
+        from spectramr.config.schemas.loss import GANLossesConfig
+        from spectramr.domain.exceptions import ConfigurationError
+
+        gan = GANLossesConfig(lambda_adv=0.5, enable_adversarial=True, gan_loss_type="hinge")
+        cfg = SimpleNamespace(losses=LossConfigSchema(gan=gan))
+        env = director_losses(cfg)
+        ok = UnifiedDiffusionLossComputer(config=cfg, device=torch.device("cpu"), losses=env)
+        assert ok.adversarial_loss_fn is env["adversarial"]
+        with pytest.raises(ConfigurationError, match=r"env\.losses"):
+            UnifiedDiffusionLossComputer(config=cfg, device=torch.device("cpu"))
+
+    def test_an_undeclared_adversarial_builds_nothing(self) -> None:
+        comp = UnifiedDiffusionLossComputer(
+            config=SimpleNamespace(losses=None), device=torch.device("cpu")
+        )
+        assert comp.adversarial_loss_fn is None
+
+    def test_a_config_read_error_is_not_swallowed(self) -> None:
+        from spectramr.models.losses.computers.unified_diffusion_reconstruction import (
+            _get_config_value,
+        )
+
+        class _Broken:
+            @property
+            def losses(self):
+                raise KeyError("planted")
+
+        assert _get_config_value(SimpleNamespace(), "losses.x", 7) == 7
+        with pytest.raises(KeyError, match="planted"):
+            _get_config_value(_Broken(), "losses.x", 7)
+
+
+class TestALegacyLambdaL1TrainsAtItsDeclaredWeight:
+    """A lambda-only ``lambda_l1`` reached the fallback slot, which trained it at the
+    ``reconstruction`` weight (1.0) and logged it under a name no CSV column carried."""
+
+    _C0 = (
+        Path(__file__).resolve().parents[5]
+        / "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0.yaml"
+    )
+
+    def _c0(self, tmp_path: Path, lam: float):
+        from spectramr.config.settings import TrainingSettings
+
+        doc = yaml.safe_load(self._C0.read_text())
+        doc["losses"]["reconstruction"]["lambda_l1"] = lam
+        path = tmp_path / f"c0_lambda_l1_{lam}.yaml"
+        path.write_text(yaml.safe_dump(doc))
+        return TrainingSettings.from_yaml(str(path))
+
+    def test_the_total_moves_by_the_declared_lambda_and_the_column_exists(self, tmp_path):
+        from spectramr.infrastructure.training.strategies.diffusion import (
+            DiffusionTrainingStrategy,
+        )
+        from spectramr.pipelines.training.loop.csv_columns import resolve_producer_declared_columns
+
+        gen = torch.Generator().manual_seed(0)
+        pred = torch.randn(2, 8, 8, 8, generator=gen)
+        target = torch.randn(2, 8, 8, 8, generator=gen)
+        l1 = torch.nn.functional.l1_loss(pred, target)
+        totals = {}
+        for lam in (0.1, 0.3):
+            cfg = self._c0(tmp_path, lam)
+            comp = UnifiedDiffusionLossComputer(config=cfg, device=torch.device("cpu"))
+            assert comp._recon_fallback_name == "l1"
+            out = comp.compute(
+                pred, target, iteration=10**9, timesteps=torch.zeros(2, dtype=torch.long)
+            )
+            assert "reconstruction" not in out.components
+            assert float(out.components["l1"]) == pytest.approx(float(l1))
+            totals[lam] = float(out.total)
+
+            strategy = DiffusionTrainingStrategy.__new__(DiffusionTrainingStrategy)
+            strategy.__dict__.update(config=cfg, loss_computer=comp)
+            assert "l1" in resolve_producer_declared_columns(strategy)
+        assert totals[0.3] - totals[0.1] == pytest.approx(0.2 * float(l1), rel=1e-5)
+
+    def test_an_undeclared_lambda_l1_wires_nothing(self):
+        """The schema default (10.0) is not a declaration (#2280)."""
+        cfg = SimpleNamespace(losses=LossConfigSchema(policy={"output_domain": "kspace"}))
+        comp = UnifiedDiffusionLossComputer(config=cfg, device=torch.device("cpu"))
+        assert comp._recon_fallback_name is None
+
+    def test_a_disagreeing_lambda_reconstruction_raises(self):
+        from spectramr.domain.exceptions import ConfigurationError
+
+        cfg = SimpleNamespace(
+            losses=LossConfigSchema(
+                reconstruction=ReconstructionLossesConfig(
+                    lambda_l1=0.1, lambda_reconstruction=0.5
+                )
+            )
+        )
+        with pytest.raises(ConfigurationError, match="lambda_reconstruction"):
+            UnifiedDiffusionLossComputer(config=cfg, device=torch.device("cpu"))
+
+
+def _pre_dc_computer(**recon) -> UnifiedDiffusionLossComputer:
+    from spectramr.config.schemas.loss import DiffusionLossesConfig
+
+    # lambda_mse 0 leaves no diffusion term, so the stack holds only what the strategy hands it.
+    losses = LossConfigSchema(
+        reconstruction=ReconstructionLossesConfig(**recon),
+        diffusion=DiffusionLossesConfig(lambda_mse=0.0),
+    )
+    return UnifiedDiffusionLossComputer(SimpleNamespace(losses=losses), torch.device("cpu"))
+
+
+def test_an_inline_pre_dc_term_is_weighted_exactly_once_by_the_table() -> None:
+    computer = _pre_dc_computer(lambda_pre_dc_kspace=0.3, warmup_losses=[])
+    term = torch.tensor(2.0, requires_grad=True)
+    pred = torch.zeros(1, 2, 4, 4)
+    out = computer.compute(pred, pred, extra_components={"pre_dc_kspace": term})
+    assert float(out.total.detach()) == pytest.approx(0.6)  # 0.3 * 2.0, not 0.09 * 2.0 or 2.0
+    assert out.components["pre_dc_kspace"] is term
+
+
+def test_the_warm_up_gate_reaches_an_inline_pre_dc_term() -> None:
+    computer = _pre_dc_computer(
+        lambda_pre_dc_kspace=0.3, warmup_losses=["pre_dc_kspace"], warmup_iterations=10
+    )
+    pred = torch.zeros(1, 2, 4, 4)
+    term = torch.tensor(2.0, requires_grad=True)
+    held = computer.compute(pred, pred, iteration=3, extra_components={"pre_dc_kspace": term})
+    lifted = computer.compute(pred, pred, iteration=10, extra_components={"pre_dc_kspace": term})
+    assert float(held.total.detach()) == 0.0
+    assert float(lifted.total.detach()) == pytest.approx(0.6)
+
+
+def test_an_inline_term_that_collides_with_a_computed_component_raises() -> None:
+    from spectramr.config.schemas.loss import DiffusionLossesConfig
+
+    losses = LossConfigSchema(diffusion=DiffusionLossesConfig(lambda_mse=1.0))
+    computer = UnifiedDiffusionLossComputer(SimpleNamespace(losses=losses), torch.device("cpu"))
+    pred = torch.zeros(1, 2, 4, 4)
+    with pytest.raises(ValueError, match="collides"):
+        computer.compute(pred, pred, extra_components={"diffusion": torch.tensor(1.0)})

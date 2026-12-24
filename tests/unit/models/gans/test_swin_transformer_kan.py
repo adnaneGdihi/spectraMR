@@ -77,13 +77,41 @@ class TestKanSwinBlockAttentionMechanismFires:
         assert torch.isfinite(out).all()
 
 
+class TestKanSwinBlockRaisesOnOOM:
+    """An OOM in attention or the FFN used to be swallowed and the block returned its
+    input, or ran without attention; it must propagate (non-negotiable 3)."""
+
+    @staticmethod
+    def _block() -> KanSwinBlock:
+        return KanSwinBlock(dim=16, heads=2, head_dim=8, mlp_dim=32, shifted=False, window_size=4)
+
+    @pytest.mark.parametrize("part", ["attention", "ffn"])
+    def test_oom_propagates(self, monkeypatch, part: str) -> None:
+        block = self._block()
+
+        def _oom(*args, **kwargs):
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory (planted)")
+
+        monkeypatch.setattr(getattr(block, part), "forward", _oom)
+        with pytest.raises(torch.cuda.OutOfMemoryError, match="planted"):
+            block(torch.randn(1, 16, 16))
+
+    def test_long_sequences_keep_attention(self) -> None:
+        """The CUDA-only skip above 512 tokens is gone: attention runs at any length."""
+        block = self._block().eval()
+        calls: list[int] = []
+        block.attention.register_forward_hook(lambda m, i, o: calls.append(i[0].shape[1]))
+        block(torch.randn(1, 600, 16))
+        assert calls == [600]
+
+
 class TestSwinKANGANMechanismFires:
     def test_generator_tree_contains_real_components(self) -> None:
         model = SwinKANGAN(
-            z_dim=8,
+            latent_dim=8,
             dim=8,
             depths=[1],
-            heads=[2],
+            num_heads=[2],
             window_size=2,
             mlp_dim=16,
             final_res=8,
@@ -98,10 +126,10 @@ class TestSwinKANGANMechanismFires:
     def test_forward_finite(self) -> None:
         torch.manual_seed(0)
         model = SwinKANGAN(
-            z_dim=8,
+            latent_dim=8,
             dim=8,
             depths=[1],
-            heads=[2],
+            num_heads=[2],
             window_size=2,
             mlp_dim=16,
             final_res=8,

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import pytest
 import torch
 
 from spectramr.models.blocks.sparse_autoencoder import SparseAutoencoder

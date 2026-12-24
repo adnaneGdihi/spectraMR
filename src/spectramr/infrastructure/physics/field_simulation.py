@@ -48,6 +48,8 @@ from enum import Enum
 import torch
 import torch.nn.functional as F
 
+from spectramr.core.seeding import seed_global
+
 
 class FieldStrength(Enum):
     """Standard clinical and research field strengths."""
@@ -150,7 +152,7 @@ class B0MapSimulator:
             B0 map [1, 1, H, W] in Hz, range [-max_hz, +max_hz]
         """
         if seed is not None:
-            torch.manual_seed(seed)
+            seed_global(seed)
 
         H, W = shape
 
@@ -199,7 +201,7 @@ class B0MapSimulator:
             B0 map [1, 1, H, W] in Hz
         """
         if seed is not None:
-            torch.manual_seed(seed)
+            seed_global(seed)
 
         H, W = shape
 

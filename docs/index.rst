@@ -47,6 +47,7 @@ what it produced.
    accelerated_run_contract
    distributed_training
    training_throughput
+   classical_recon
 
 .. toctree::
    :maxdepth: 2

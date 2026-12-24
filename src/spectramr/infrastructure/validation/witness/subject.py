@@ -25,9 +25,12 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from spectramr.infrastructure.validation.witness.registry import Subject
+
+if TYPE_CHECKING:
+    from spectramr.infrastructure.validation.config_health_checker import HealthCheckReport
 
 logger = logging.getLogger(__name__)
 
@@ -45,19 +48,27 @@ class WitnessSubject:
     config_path: str | None
     raw_config: dict[str, Any]
     _factories: dict[Subject, Callable[[], Any]] = field(default_factory=dict)
+    #: The run's health report when its owner already computed it; the legacy adapter
+    #: republishes it instead of running the 150-check sequence a second time.
+    health_report: HealthCheckReport | None = None
     _cache: dict[Subject, Any] = field(default_factory=dict, init=False, repr=False)
 
     # ---- construction per surface -------------------------------------
 
     @classmethod
-    def for_ci(cls, config_path: str | None, raw_config: dict[str, Any]) -> WitnessSubject:
-        """Corpus walk: only the raw dict exists.
+    def for_ci(
+        cls, config_path: str | None, raw_config: dict[str, Any], *, settings: Any = None
+    ) -> WitnessSubject:
+        """Corpus walk: only the raw dict exists, plus the frozen settings when the caller holds them.
 
-        No ``TrainingSettings``, no torch, no model. A witness declaring
-        ``MODULE_TREE`` run against this subject raises rather than silently
-        passing.
+        No torch, no model. A witness declaring ``MODULE_TREE`` run against this subject
+        raises rather than silently passing; one declaring ``SETTINGS`` is scheduled only
+        when ``settings`` is given.
         """
-        return cls(config_path=config_path, raw_config=raw_config)
+        subject = cls(config_path=config_path, raw_config=raw_config)
+        if settings is not None:
+            subject._factories[Subject.SETTINGS] = lambda: settings
+        return subject
 
     @classmethod
     def for_audit(
@@ -66,6 +77,7 @@ class WitnessSubject:
         settings: Any,
         *,
         module_tree_factory: Callable[[], Any] | None = None,
+        health_report: HealthCheckReport | None = None,
     ) -> WitnessSubject:
         """``spectramr audit`` / bootstrap: the resolved settings are available."""
         subject = cls(
@@ -73,6 +85,7 @@ class WitnessSubject:
             raw_config=(
                 settings.model_dump(mode="json") if hasattr(settings, "model_dump") else {}
             ),
+            health_report=health_report,
         )
         subject._factories[Subject.SETTINGS] = lambda: settings
         subject._factories[Subject.LEDGER] = _ledger_factory

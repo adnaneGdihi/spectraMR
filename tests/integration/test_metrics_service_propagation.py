@@ -146,6 +146,8 @@ class TestMetricsServicePropagation:
         strategy._log_validation_images_to_tensorboard(
             predictions, targets, inputs, metrics
         )
+        # PNG writes are queued on the tracker's worker thread; wait for them.
+        metrics_service.drain()
 
         # ✅ Images should exist on disk
         img_dir = temp_output_dir / "metrics"
@@ -255,6 +257,7 @@ class TestEndToEndMetricsServiceFlow:
             strategy._log_validation_images_to_tensorboard(
                 predictions, targets, inputs, metrics
             )
+            metrics_service.drain()  # PNG writes are queued on the worker thread
 
             # Step 5: Verify images were saved
             real_images = list((output_path / "metrics" / "real_images").glob("*.png"))

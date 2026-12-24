@@ -1,7 +1,7 @@
 """Tissue-segmentation agreement metrics for image synthesis / translation.
 
 The ULF->HF cohort ships **no segmentation labels and no brain masks** (verified
-against ``scripts/preprocessing/preprocess_ulf_paired.py``'s record schema, the
+against the record schema of the since-removed ``preprocess_ulf_paired.py``, the
 manifest key set, and ``UniversalMRIDataset``). So these metrics do not grade a
 prediction against a reference *segmentation*; they segment the **prediction and
 the target with the same deterministic segmenter** and measure whether the two
@@ -51,6 +51,7 @@ from torch import Tensor
 from spectramr.core.metrics.evaluation_metrics import BaseMetric
 from spectramr.core.metrics.monai_compat import call_surface_metric
 from spectramr.core.metrics.registry import register_metric
+from spectramr.core.quantile import robust_quantile
 
 logger = logging.getLogger(__name__)
 
@@ -100,7 +101,7 @@ def _robust_max(vals: Tensor) -> float:
     n = vals.numel()
     if n > _QUANTILE_MAX_ELEMS:
         vals = vals[:: (n // _QUANTILE_MAX_ELEMS) + 1]
-    return float(torch.quantile(vals, _HIST_CLIP_QUANTILE))
+    return float(robust_quantile(vals, _HIST_CLIP_QUANTILE))
 
 
 def _otsu_thresholds(values: Tensor, n_classes: int) -> Tensor | None:
@@ -283,7 +284,7 @@ def _dice_per_image(seg_a: Tensor, seg_b: Tensor, class_ids: range) -> Tensor:
     return out / present.clamp_min(1.0)
 
 
-@register_metric("tissue_dice", aliases=["TissueDice"])
+@register_metric("tissue_dice")
 class TissueDiceMetric(_SegmentationAgreementMetric):
     """Mean Dice over the 3 Otsu tissue classes, seg(pred) vs seg(target).
 
@@ -301,7 +302,7 @@ class TissueDiceMetric(_SegmentationAgreementMetric):
         )
 
 
-@register_metric("brain_mask_dice", aliases=["BrainMaskDice"])
+@register_metric("brain_mask_dice")
 class BrainMaskDiceMetric(_SegmentationAgreementMetric):
     """Dice of the Otsu brain masks — does the predicted head occupy the same FOV?
 
@@ -317,7 +318,7 @@ class BrainMaskDiceMetric(_SegmentationAgreementMetric):
         return _dice_per_image(mask_p, mask_t, range(1, 2))
 
 
-@register_metric("tissue_volume_similarity", aliases=["TissueVolumeSimilarity"])
+@register_metric("tissue_volume_similarity")
 class TissueVolumeSimilarityMetric(_SegmentationAgreementMetric):
     """Mean per-class volume agreement ``1 - |V_pred - V_target| / V_target``.
 
@@ -349,7 +350,7 @@ class TissueVolumeSimilarityMetric(_SegmentationAgreementMetric):
         return out / present.clamp_min(1.0)
 
 
-@register_metric("tissue_hd95", aliases=["TissueHD95"])
+@register_metric("tissue_hd95")
 class TissueHD95Metric(_SegmentationAgreementMetric):
     """95th-percentile Hausdorff distance between the tissue boundaries, in pixels.
 

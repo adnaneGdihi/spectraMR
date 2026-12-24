@@ -57,8 +57,8 @@ def test_the_version_stamp_is_real_on_a_real_settings_object() -> None:
     settings = TrainingSettings.settings_from_dict(
         {
             "config_version": CANONICAL_CONFIG_VERSION,
-            "data": {"train_path": "/tmp/t", "val_path": "/tmp/v", "batch_size": 2},
-            "optimization": {"learning_rate": 1e-4},
+            "data": {"train_path": "/tmp/t", "val_path": "/tmp/v", "loader": {"batch_size": 2}},
+            "optimization": {"optimizer": {"learning_rate": 1e-4}},
             "logging": {},
             "model": {"model_type": "unet"},
         }
@@ -178,10 +178,10 @@ def test_the_spatial_rank_is_real_on_a_real_settings_object() -> None:
             "data": {
                 "train_path": "/tmp/t",
                 "val_path": "/tmp/v",
-                "batch_size": 2,
-                "patch_size": (256, 256, 1),
+                "loader": {"batch_size": 2},
+                "sampling": {"patch_size": (256, 256, 1)},
             },
-            "optimization": {"learning_rate": 1e-4},
+            "optimization": {"optimizer": {"learning_rate": 1e-4}},
             "logging": {},
             "model": {"model_type": "unet"},
         }

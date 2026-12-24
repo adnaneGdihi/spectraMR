@@ -3,11 +3,9 @@ __all__ = [
     "Any",
     "Callable",
     "IConfigurationService",
-    "IDeviceService",
     "IErrorHandlingService",
     "ILoggingService",
     "IMetricsService",
-    "IModelCompilationService",
     "IModelFactory",
     "IModelManagementService",
     "IPerformanceMonitor",
@@ -41,22 +39,6 @@ from spectramr.domain.interfaces.service_interfaces import ILoggingService, IMet
 from .logging_service import LoggingService
 
 # Add others as needed or rely on direct imports.
-
-
-class IDeviceService(ABC):
-    """Interface for device management."""
-
-    @abstractmethod
-    def get_device(self) -> torch.device:
-        """Gets the current device."""
-
-    @abstractmethod
-    def move_to_device(self, tensor: torch.Tensor) -> torch.Tensor:
-        """Moves tensor to device."""
-
-    @abstractmethod
-    def is_cuda_available(self) -> bool:
-        """Checks if CUDA is available."""
 
 
 class IPerformanceMonitor(ABC):
@@ -345,45 +327,3 @@ class IProfilingService(ABC):
         Returns:
             Dictionary with profiling metrics
         """
-
-
-class IModelCompilationService(ABC):
-    """Interface for model compilation optimization service.
-
-    Provides PyTorch 2.0+ torch.compile support for training optimization.
-    Handles compilation configuration, error recovery, and fallback to eager mode.
-    """
-
-    @abstractmethod
-    def compile_model(
-        self,
-        model: torch.nn.Module,
-        mode: str = "default",
-        backend: str = "inductor",
-        fullgraph: bool = False,
-        dynamic: bool = True,
-    ) -> torch.nn.Module:
-        """Compile a model using torch.compile with configuration.
-
-        Args:
-            model: The model to compile
-            mode: Compilation mode ('default', 'reduce-overhead', 'max-autotune')
-            backend: Compilation backend ('inductor', 'cudagraph', etc.)
-            fullgraph: Whether to compile the full graph (requires no dynamic shapes)
-            dynamic: Allow dynamic shapes in the compiled graph
-
-        Returns:
-            Compiled model or original model if compilation fails/disabled
-        """
-
-    @abstractmethod
-    def is_available(self) -> bool:
-        """Check if torch.compile is available in current environment."""
-
-    @abstractmethod
-    def get_compilation_stats(self) -> dict[str, Any]:
-        """Get statistics about compiled models."""
-
-    @abstractmethod
-    def reset_stats(self) -> None:
-        """Reset compilation statistics."""

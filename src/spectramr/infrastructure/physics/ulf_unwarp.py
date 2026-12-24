@@ -72,10 +72,10 @@ class UlfUnwarp:
 
     def apply(self, volume: torch.Tensor, batch: Any) -> torch.Tensor:
         """Return the unwarped volume, reading any B0 map from ``batch``."""
-        if volume.ndim != 5:
-            raise ValueError(f"UlfUnwarp expects (B, C, D, H, W), got {tuple(volume.shape)}")
         if not self.active:
             return volume
+        if volume.ndim != 5:
+            raise ValueError(f"UlfUnwarp expects (B, C, D, H, W), got {tuple(volume.shape)}")
         b0_hz = None
         if self.cfg.enable_b0:
             key = str(self.cfg.b0_map_key)

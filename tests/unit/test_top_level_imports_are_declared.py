@@ -39,6 +39,8 @@ import subprocess
 import sys
 import tomllib
 
+from tests.unit.infrastructure.training.strategies._diffusion_source import package_files
+
 # Import root -> distribution name, for the ones that differ.
 _DISTRIBUTION = {
     "sklearn": "scikit-learn",
@@ -56,9 +58,6 @@ _DISTRIBUTION = {
 _KNOWN = {
     "matplotlib",  # 54 sites, `viz`
     "nibabel",  # 2 sites,  `mri`
-    "optuna",  # 7 sites,  `hpo`
-    "seaborn",  # 3 sites,  `viz`
-    "torchio",  # 48 sites, `mri` -- includes data/builders/dataset_instantiator.py
 }
 
 _REPO = pathlib.Path(__file__).resolve().parents[2]
@@ -234,7 +233,7 @@ def test_registry_populate_path_still_needs_a_working_torchvision():
     original_three = {
         "src/spectramr/models/losses/perceptual_loss.py",
         "src/spectramr/models/losses/gan_loss_library.py",
-        "src/spectramr/infrastructure/training/strategies/diffusion.py",
+        *package_files(),
     }
     files = {s.rsplit(":", 1)[0] for s in sites}
     assert not (original_three & files), (
@@ -248,22 +247,16 @@ def test_registry_populate_path_still_needs_a_working_torchvision():
     # makes it load-bearing. If this ever widens to catch RuntimeError too,
     # the dynamic half below will also start passing "clean" -- both must
     # keep agreeing.
-    src = (
-        _REPO / "src/spectramr/core/metrics/evaluation_metrics.py"
-    ).read_text(encoding="utf-8")
-    tree = ast.parse(src)
-    torchvision_try = next(
-        (
-            node
-            for node in tree.body
-            if isinstance(node, ast.Try)
-            and any(
-                isinstance(n, ast.Import) and n.names[0].name == "torchvision"
-                for n in node.body
-            )
-        ),
-        None,
-    )
+    from tests.fixtures.package_scan import torchvision_try_owners
+
+    # The module owning the try may be a package: scan every file, exactly one may hold it.
+    em_path = _REPO / "src/spectramr/core/metrics/evaluation_metrics"
+    owners = torchvision_try_owners(em_path if em_path.is_dir() else em_path.with_suffix(".py"))
+    assert len(owners) <= 1, f"more than one module imports torchvision in a try: {owners}"
+    owner_file, torchvision_try = owners[0] if owners else (None, None)
+    owner_module = ".".join(
+        (owner_file or em_path).relative_to(_REPO / "src").with_suffix("").parts
+    ).removesuffix(".__init__")
     assert torchvision_try is not None, (
         "core/metrics/evaluation_metrics.py no longer imports torchvision at "
         "module scope at all -- the mechanism this test documents is gone; "
@@ -293,7 +286,8 @@ def test_registry_populate_path_still_needs_a_working_torchvision():
             sys.executable,
             "-c",
             "import sys; sys.modules['torchvision'] = None\n"
-            "import spectramr.core.metrics.evaluation_metrics as m\n"
+            "import spectramr.core.metrics.evaluation_metrics\n"
+            f"import {owner_module} as m\n"
             "assert m.torchvision is None\n",
         ],
         capture_output=True,

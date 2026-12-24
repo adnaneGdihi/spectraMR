@@ -3,9 +3,11 @@ from types import SimpleNamespace
 import pytest
 
 from spectramr.config.schemas.validation import ValidationLoaderConfigSchema
+from spectramr.data.builders.loader_plan import (
+    val_inherits_train_workers as _slice_records_val_inherits_workers,
+)
 from spectramr.infrastructure.builders.directors.data_pipeline_director import (
     _slice_records_fill_patch,
-    _slice_records_val_inherits_workers,
 )
 
 

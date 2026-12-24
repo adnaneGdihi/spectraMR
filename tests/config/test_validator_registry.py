@@ -17,7 +17,6 @@ from spectramr.config.schemas.validator_registry import (
     _validate_checkpoint_config,
     _validate_dataset_config,
     _validate_device_config,
-    _validate_epochs,
     _validate_learning_rate,
     _validate_logging_config,
     _validate_loss_weights_positive,
@@ -66,7 +65,7 @@ class TestValidationRule:
             description="Applies everywhere",
             validator_fn=lambda x: [],
         )
-        assert rule.applies(config) is True
+        assert rule.applies(config, frozenset()) is True
 
         # Rule that applies only to specific training modes
         rule_mode = ValidationRule(
@@ -76,11 +75,11 @@ class TestValidationRule:
             validator_fn=lambda x: [],
             applies_to=["gan"],
         )
-        assert rule_mode.applies(config) is True
+        assert rule_mode.applies(config, frozenset({"gan"})) is True
 
         # Rule that doesn't apply to this config
         config_diffusion = {"training": {"training_mode": "diffusion"}}
-        assert rule_mode.applies(config_diffusion) is False
+        assert rule_mode.applies(config_diffusion, frozenset({"diffusion"})) is False
 
     def test_validation_rule_execute(self) -> None:
         """Test ValidationRule.execute() method."""
@@ -94,7 +93,7 @@ class TestValidationRule:
             description="Test",
             validator_fn=validator_fn,
         )
-        messages = rule.execute({})
+        messages = rule.execute({}, frozenset())
         assert len(messages) == 2
         assert "Error 1" in messages
         assert "Error 2" in messages
@@ -200,12 +199,12 @@ class TestValidatorRegistry:
 
         # Valid config
         config_valid = {"data": {"batch_size": 32}}
-        results = registry.validate(config_valid)
+        results = registry.validate(config_valid, strategy_keys=frozenset())
         assert len(results) == 0
 
         # Invalid config
         config_invalid = {"data": {"batch_size": -1}}
-        results = registry.validate(config_invalid)
+        results = registry.validate(config_invalid, strategy_keys=frozenset())
         assert len(results) == 1
         assert results[0][0] == "batch_size"
 
@@ -228,10 +227,10 @@ class TestValidatorRegistry:
         registry.register(rule)
 
         # Pass
-        assert registry.check_rule({"value": 5}, "positive") is True
+        assert registry.check_rule({"value": 5}, "positive", strategy_keys=frozenset()) is True
 
         # Fail
-        assert registry.check_rule({"value": -5}, "positive") is False
+        assert registry.check_rule({"value": -5}, "positive", strategy_keys=frozenset()) is False
 
     def test_registry_get_stats(self) -> None:
         """Test registry statistics."""
@@ -310,27 +309,10 @@ class TestValidationFunctions:
         errors = _validate_learning_rate({"optimization": {"learning_rate": -0.1}})
         assert len(errors) > 0
 
-    def test_validate_epochs(self) -> None:
-        """Test epochs validation."""
-        # Valid
-        assert _validate_epochs({"optimization": {"epochs": 100}}) == []
-        assert _validate_epochs({"optimization": {"epochs": 1}}) == []
-
-        # Invalid: zero
-        errors = _validate_epochs({"optimization": {"epochs": 0}})
-        assert len(errors) > 0
-
-        # Invalid: negative
-        errors = _validate_epochs({"optimization": {"epochs": -10}})
-        assert len(errors) > 0
-
     def test_validate_training_mode_specified(self) -> None:
         """Test training mode validation."""
         # Valid
-        assert (
-            _validate_training_mode_specified({"training": {"training_mode": "gan"}})
-            == []
-        )
+        assert _validate_training_mode_specified({"training": {"training_mode": "gan"}}) == []
 
         # Invalid: missing
         errors = _validate_training_mode_specified({"training": {}})
@@ -437,7 +419,7 @@ class TestValidatorRegistryIntegration:
             "model": {"in_channels": 2, "out_channels": 2},
         }
 
-        errors = registry.validate(valid_config)
+        errors = registry.validate(valid_config, strategy_keys=frozenset({"gan"}))
         # Filter to errors only (not warnings)
         error_list = [e for e in errors if registry.get(e[0]).severity == "error"]
         assert len(error_list) == 0, f"Unexpected errors: {error_list}"
@@ -454,7 +436,7 @@ class TestValidatorRegistryIntegration:
             "model": {"in_channels": 300, "out_channels": 2},
         }
 
-        errors = registry.validate(invalid_config)
+        errors = registry.validate(invalid_config, strategy_keys=frozenset())
         # Filter to errors only
         error_list = [e for e in errors if registry.get(e[0]).severity == "error"]
         assert len(error_list) > 0, "Should have detected errors"
@@ -462,3 +444,18 @@ class TestValidatorRegistryIntegration:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_default_validators_register_in_declared_order() -> None:
+    from spectramr.config.schemas.validator_registry import (
+        ValidatorRegistry,
+        _initialize_default_validators,
+    )
+
+    first, second = ValidatorRegistry(), ValidatorRegistry()
+    _initialize_default_validators(first)
+    _initialize_default_validators(second)
+    names = list(first._validators)
+    assert len(names) == 15 and names[0] == "batch_size_positive" and names[-1] == "device_config"
+    # each registry owns its own rule objects
+    assert all(first._validators[n] is not second._validators[n] for n in names)

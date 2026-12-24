@@ -3,6 +3,9 @@
 from unittest.mock import MagicMock, patch
 
 import pytest
+import torch
+
+from tests.unit.test_accelerator import restore_cudnn_flags  # noqa: F401  (fixture)
 
 pytestmark = pytest.mark.unit
 
@@ -53,15 +56,44 @@ class TestSetupDistributed:
         ):
             setup_distributed(backend="gloo")
 
-    def test_local_rank_prefers_local_rank_then_slurm_localid_then_rank(self):
-        from spectramr.pipelines.distributed import _local_rank
+    def test_the_private_local_rank_rule_is_gone(self):
+        """One rule for the rank within a node lives in ``core.topology``; this module read the
+        same variables with a different last resort (the global rank, wrong on a second node)."""
+        import spectramr.pipelines.distributed as distributed
 
-        with patch.dict("os.environ", {"LOCAL_RANK": "2", "SLURM_LOCALID": "1"}, clear=True):
-            assert _local_rank(9) == 2
-        with patch.dict("os.environ", {"SLURM_LOCALID": "1"}, clear=True):
-            assert _local_rank(9) == 1
-        with patch.dict("os.environ", {}, clear=True):
-            assert _local_rank(9) == 9
+        assert not hasattr(distributed, "_local_rank")
+
+    @patch("torch.distributed.init_process_group")
+    def test_setup_uses_the_topology_rule_for_the_local_rank(self, _mock_init):
+        """No LOCAL_RANK or SLURM_LOCALID on a 2-node, 2-rank-per-node job: rank 3 is local rank 1,
+        not 3. The old fallback (the global rank) named a GPU that does not exist."""
+        from spectramr.core.topology import resolve_local_rank as real
+        from spectramr.pipelines.distributed import setup_distributed
+
+        seen: list[int] = []
+
+        def spy(environ, rank, local_world_size):
+            result = real(environ, rank, local_world_size)
+            seen.append(result[0])
+            return result
+
+        env = {"RANK": "3", "WORLD_SIZE": "4", "LOCAL_WORLD_SIZE": "2"}
+        with (
+            patch.dict("os.environ", env, clear=True),
+            patch("spectramr.pipelines.distributed.resolve_local_rank", spy),
+        ):
+            setup_distributed(backend="gloo")
+        assert seen == [1]
+
+    @patch("torch.distributed.init_process_group")
+    def test_a_blank_world_size_is_not_a_crash_and_not_a_launch(self, _mock_init):
+        from spectramr.pipelines.distributed import setup_distributed
+
+        with (
+            patch.dict("os.environ", {"RANK": "0", "WORLD_SIZE": ""}, clear=True),
+            pytest.raises(RuntimeError, match="WORLD_SIZE"),
+        ):
+            setup_distributed(backend="gloo")
 
     @patch("torch.distributed.init_process_group")
     def test_slurm_procid_without_a_world_size_is_not_a_rank(self, _mock_init):
@@ -109,12 +141,8 @@ class TestSetupDistributed:
 
         assert "timeout" not in mock_init.call_args.kwargs
 
-    @patch("torch.cuda.is_available", return_value=True)
     @patch("torch.distributed.init_process_group")
-    @patch("torch.cuda.set_device")
-    def test_nccl_binds_the_group_to_this_ranks_device(
-        self, _mock_set, mock_init, _mock_avail
-    ):
+    def test_nccl_binds_the_group_to_this_ranks_device(self, mock_init):
         """The planted shape (CLAUDE.md #15).
 
         Without ``device_id`` every device-taking collective infers a device
@@ -123,31 +151,68 @@ class TestSetupDistributed:
         peers did not pick.
         """
         from spectramr.pipelines.distributed import setup_distributed
+        from tests.utils.fake_cuda_backend import FakeCudaBackend, replace_backend
 
-        env = {"RANK": "3", "WORLD_SIZE": "4", "LOCAL_RANK": "2"}
-        with patch.dict("os.environ", env, clear=True):
-            setup_distributed(backend="nccl")
+        fake = FakeCudaBackend()
+        original = replace_backend(fake)
+        try:
+            env = {"RANK": "3", "WORLD_SIZE": "4", "LOCAL_RANK": "2"}
+            with patch.dict("os.environ", env, clear=True):
+                setup_distributed(backend="nccl", device="cuda")
+        finally:
+            replace_backend(original)
 
         device = mock_init.call_args.kwargs["device_id"]
         assert device.type == "cuda"
         # The NODE-LOCAL index, not the global rank: on a multi-node run
         # ``device_id=rank`` names a GPU that does not exist on this node.
         assert device.index == 2
+        assert fake.current == 2  # the rank selected its device through the backend
 
-    @patch("torch.cuda.is_available", return_value=True)
     @patch("torch.distributed.init_process_group")
-    @patch("torch.cuda.set_device")
-    def test_gloo_is_not_handed_a_cuda_device(self, _mock_set, mock_init, _mock_avail):
+    def test_gloo_is_not_handed_a_cuda_device(self, mock_init):
         """The other shape: ``gloo`` runs on CPU and rejects a CUDA
-        ``device_id``, so the bind must follow the backend, not CUDA
-        availability."""
+        ``device_id``, so the bind must follow the backend, not the device."""
+        from spectramr.pipelines.distributed import setup_distributed
+        from tests.utils.fake_cuda_backend import FakeCudaBackend, replace_backend
+
+        fake = FakeCudaBackend()
+        original = replace_backend(fake)
+        try:
+            env = {"RANK": "0", "WORLD_SIZE": "2", "LOCAL_RANK": "0"}
+            with patch.dict("os.environ", env, clear=True):
+                setup_distributed(backend="gloo", device="cuda")
+        finally:
+            replace_backend(original)
+
+        assert "device_id" not in mock_init.call_args.kwargs
+
+    @patch("torch.distributed.init_process_group")
+    def test_no_device_means_no_binding(self, mock_init):
+        """A caller that names no device gets no ``device_id`` and no device selection."""
         from spectramr.pipelines.distributed import setup_distributed
 
         env = {"RANK": "0", "WORLD_SIZE": "2", "LOCAL_RANK": "0"}
         with patch.dict("os.environ", env, clear=True):
-            setup_distributed(backend="gloo")
+            setup_distributed(backend="nccl")
 
         assert "device_id" not in mock_init.call_args.kwargs
+
+    def test_an_explicit_device_index_is_refused_on_a_distributed_run(self):
+        from spectramr.pipelines.distributed import _rank_device, _refuse_device_index
+
+        with pytest.raises(ValueError, match="names a device index"):
+            _refuse_device_index("cuda:1")
+        with pytest.raises(ValueError, match="Write 'cuda' without an index"):
+            _rank_device(torch.device("cuda", 1), 0)
+        _refuse_device_index("cuda")  # the device type alone is what a distributed run takes
+        _refuse_device_index("cpu")
+
+    def test_host_ranks_share_the_one_cpu_and_accelerator_ranks_are_indexed(self):
+        from spectramr.pipelines.distributed import _rank_device
+
+        assert _rank_device("cpu", 3) == torch.device("cpu")
+        assert _rank_device("cuda", 1) == torch.device("cuda", 1)
 
 
 class TestCleanupDistributed:
@@ -170,6 +235,31 @@ class TestCleanupDistributed:
         mock_destroy.assert_not_called()
 
 
+    @patch("torch.distributed.is_initialized", return_value=True)
+    @patch("torch.distributed.destroy_process_group")
+    def test_a_failed_rank_does_not_wait_for_its_peers(self, mock_destroy, _mock_init):
+        """The teardown blocks on collectives the peers still wait in, so the run would hang."""
+        from spectramr.pipelines.distributed import cleanup_distributed
+
+        cleanup_distributed(failed=True)
+        mock_destroy.assert_not_called()
+
+
+def _gpu_host():
+    """Stub the launcher's own run-device lookup as an accelerator host.
+
+    ``run_distributed_training`` resolves ``run.device`` itself before any rank work (90b66a131c);
+    on a CPU-only node the real lookup raises ``AcceleratorRequiredError`` (non-negotiable 9b), so
+    these launcher tests, which already stub the accelerator call, stub this lookup too.
+    """
+    from spectramr.core.compute_device import DeviceDecision
+
+    return patch(
+        "spectramr.pipelines.distributed.resolve_torch_device",
+        return_value=DeviceDecision("cuda", True, "test-stub", False),
+    )
+
+
 def _ddp_settings(**overrides):
     """A REAL frozen ``TrainingSettings`` declaring ``parallel.strategy='ddp'``.
 
@@ -188,10 +278,11 @@ def _ddp_settings(**overrides):
     return TrainingSettings(
         model={"model_type": "standard_unet", "in_channels": 1, "out_channels": 1},
         training={"training_mode": "reconstruction"},
-        data={"batch_size": 2},
+        data={"loader": {"batch_size": 2}},
         optimization={},
         logging={},
-        parallel={"strategy": "ddp", "num_devices": 1},
+        # `num_devices` left unauthored: a declared count is checked against the launch.
+        parallel={"strategy": "ddp"},
         **overrides,
     )
 
@@ -223,7 +314,7 @@ class TestRunDistributedTrainingOverrides:
                 return_value=settings_obj,
             ),
             patch(
-                "spectramr.pipelines.train.run_training_pipeline",
+                "spectramr.pipelines.training.run_training_pipeline",
                 run_pipeline_mock,
             ),
             # ``run_distributed_training`` imports apply_overrides RIGHTWARD from
@@ -232,6 +323,12 @@ class TestRunDistributedTrainingOverrides:
             patch("spectramr.config.overrides.apply_overrides", apply_overrides_mock),
             # Force LOCAL_RANK so device string construction is deterministic.
             patch.dict("os.environ", {"LOCAL_RANK": "0"}, clear=False),
+            # No CUDA here; the real accelerator call is covered by TestRankAccelerator.
+            patch(
+                "spectramr.accelerator.initialize_accelerator",
+                return_value=torch.device("cuda", 0),
+            ),
+            _gpu_host(),
         ]
 
     def test_overrides_do_not_raise_import_error(self):
@@ -313,10 +410,39 @@ class TestRunDistributedTrainingOverrides:
         # The strategy DECLARATION survives; only the observed topology is stamped.
         assert forwarded_settings.parallel.strategy == "ddp"
 
+    def test_frozen_config_grades_under_the_run_settings_not_the_yaml(self):
+        """A sharded re-grade rebuilds its settings from the run's resolved config."""
+        from contextlib import ExitStack
+        from pathlib import Path
+
+        from spectramr.pipelines.distributed import run_distributed_training
+
+        frozen = _ddp_settings(run={"seed": 777})
+        run_pipeline = MagicMock(return_value={"status": "ok"})
+        regrade = MagicMock(return_value=(frozen, Path("run/resolved_config.json")))
+        with ExitStack() as stack:
+            for cm in self._patches(_ddp_settings(), run_pipeline, MagicMock()):
+                stack.enter_context(cm)
+            stack.enter_context(
+                patch(
+                    "spectramr.infrastructure.validation.resolved_config_rebuild.regrade_settings",
+                    regrade,
+                )
+            )
+            run_distributed_training(
+                config_path="edited.yaml",
+                backend="gloo",
+                resume_path="run/checkpoints/best.safetensors",
+                validate_only=True,
+                frozen_config=True,
+            )
+        regrade.assert_called_once_with("run/checkpoints/best.safetensors")
+        assert run_pipeline.call_args.args[0].run.seed == 777
+
     def test_launcher_stamps_observed_topology_without_mutating_the_original(self):
-        """``num_devices``/``num_nodes`` are observed facts, so the launcher
-        overwrites them — but through ``model_copy`` on the frozen block, leaving
-        the caller's settings untouched (non-negotiable #1)."""
+        """Unauthored ``num_devices``/``num_nodes`` are stamped with the observed
+        counts — through ``model_copy`` on the frozen block, leaving the caller's
+        settings untouched (non-negotiable #1)."""
         from contextlib import ExitStack
 
         from spectramr.pipelines.distributed import run_distributed_training
@@ -328,6 +454,10 @@ class TestRunDistributedTrainingOverrides:
         with ExitStack() as stack:
             for cm in self._patches(settings, run_pipeline, apply_overrides):
                 stack.enter_context(cm)
+            # A coherent launch: rank 0 of a 2-rank world, both ranks on this one node.
+            stack.enter_context(
+                patch("spectramr.pipelines.distributed.setup_distributed", return_value=(0, 2))
+            )
             stack.enter_context(
                 patch.dict(
                     "os.environ",
@@ -338,11 +468,38 @@ class TestRunDistributedTrainingOverrides:
             run_distributed_training(config_path="dummy.yaml", backend="gloo")
 
         forwarded = run_pipeline.call_args.args[0]
-        # setup_distributed is patched to (rank=0, world_size=1); LOCAL_WORLD_SIZE=2.
+        # setup_distributed is patched to (rank=0, world_size=2); LOCAL_WORLD_SIZE=2.
         assert forwarded.parallel.num_devices == 2
         assert forwarded.parallel.num_nodes == 1
         # The frozen original is unchanged — the copy did not write through.
         assert settings.parallel.num_devices == 1
+
+    def test_launcher_refuses_a_declared_count_the_launch_contradicts(self):
+        """PLANTED: an arm declaring 2 devices started on 1 rank trains half its samples."""
+        from contextlib import ExitStack
+
+        from spectramr.pipelines.distributed import (
+            DeclaredWorldSizeError,
+            run_distributed_training,
+        )
+
+        settings = _ddp_settings().model_copy(
+            update={"parallel": _ddp_settings().parallel.model_copy(update={"num_devices": 2})}
+        )
+        # model_copy(update=...) records the key as set, the same as an authored YAML value.
+        assert "num_devices" in settings.parallel.model_fields_set
+        run_pipeline = MagicMock(return_value={"status": "ok"})
+        with ExitStack() as stack:
+            for cm in self._patches(settings, run_pipeline, MagicMock(return_value=settings)):
+                stack.enter_context(cm)
+            stack.enter_context(
+                patch.dict("os.environ", {"LOCAL_WORLD_SIZE": "1", "LOCAL_RANK": "0"})
+            )
+            with pytest.raises(
+                DeclaredWorldSizeError, match=r"num_devices=2 but torchrun started 1"
+            ):
+                run_distributed_training(config_path="dummy.yaml", backend="gloo")
+        run_pipeline.assert_not_called()
 
     @pytest.mark.parametrize(
         ("declared", "match"),
@@ -358,9 +515,7 @@ class TestRunDistributedTrainingOverrides:
 
         settings = _ddp_settings()
         settings = settings.model_copy(
-            update={
-                "parallel": settings.parallel.model_copy(update={"strategy": declared})
-            }
+            update={"parallel": settings.parallel.model_copy(update={"strategy": declared})}
         )
         run_pipeline = MagicMock(return_value={"status": "ok"})
 
@@ -447,8 +602,7 @@ class TestExecutionLedgerIsArmed:
         # non-None ledger, just an empty one that announces its own gap. The
         # note is what distinguishes "armed" from "armed too late".
         assert not [n for n in seen["notes"] if "armed late" in n], (
-            f"ledger was self-armed by a consumer, not by the launcher: "
-            f"{seen['notes']}"
+            f"ledger was self-armed by a consumer, not by the launcher: {seen['notes']}"
         )
 
     def test_ledger_source_names_the_config(self):
@@ -512,9 +666,7 @@ class TestIdleDeviceRefusal:
         ``None``. Firing here would break every local single-rank debug run on a
         multi-GPU box -- and there is no grant being wasted.
         """
-        assert (
-            self._refuse(allocated_on_node=None, visible=4, local_world_size=1) is None
-        )
+        assert self._refuse(allocated_on_node=None, visible=4, local_world_size=1) is None
 
     def test_gpu_bind_masking_is_not_a_finding(self):
         """``srun --gpu-bind=single:1``: 4 allocated on the node, 1 visible here.
@@ -532,10 +684,7 @@ class TestIdleDeviceRefusal:
         check falls back to it rather than going quiet -- going quiet is the
         behaviour this issue is about.
         """
-        assert (
-            self._refuse(allocated_on_node=4, visible=None, local_world_size=1)
-            is not None
-        )
+        assert self._refuse(allocated_on_node=4, visible=None, local_world_size=1) is not None
 
     def test_more_ranks_than_devices_is_left_to_the_collision_detector(self):
         """The reverse imbalance is NOT decided here.
@@ -556,6 +705,41 @@ class TestIdleDeviceRefusal:
             )
             is None
         )
+
+
+class TestDeclaredWorldSizeRefusal:
+    """A declared rank count is a promise about the global batch; the launch must keep it."""
+
+    @staticmethod
+    def _refuse(**kw):
+        from spectramr.pipelines.distributed import declared_world_size_refusal
+
+        base = {
+            "declared_num_devices": None,
+            "declared_num_nodes": None,
+            "local_world_size": 1,
+            "num_nodes": 1,
+        }
+        return declared_world_size_refusal(**{**base, **kw})
+
+    def test_unauthored_counts_never_refuse(self):
+        assert self._refuse(local_world_size=4, num_nodes=2) is None
+
+    def test_a_matching_declaration_passes(self):
+        assert (
+            self._refuse(declared_num_devices=2, declared_num_nodes=1, local_world_size=2) is None
+        )
+
+    def test_fewer_ranks_than_declared_is_refused(self):
+        msg = self._refuse(declared_num_devices=2, local_world_size=1)
+        assert msg is not None and "num_devices=2" in msg and "1 rank(s)" in msg
+
+    def test_more_ranks_than_declared_is_refused(self):
+        assert self._refuse(declared_num_devices=1, local_world_size=2) is not None
+
+    def test_a_node_count_mismatch_is_refused(self):
+        msg = self._refuse(declared_num_nodes=2, num_nodes=1)
+        assert msg is not None and "num_nodes=2" in msg
 
 
 class TestIdleDeviceGuardWiring:
@@ -581,7 +765,7 @@ class TestIdleDeviceGuardWiring:
         return TrainingSettings(
             model={"model_type": "standard_unet", "in_channels": 1, "out_channels": 1},
             training={"training_mode": "reconstruction"},
-            data={"batch_size": 2},
+            data={"loader": {"batch_size": 2}},
             optimization={},
             logging={},
             parallel={
@@ -602,7 +786,7 @@ class TestIdleDeviceGuardWiring:
                 "spectramr.config.settings.TrainingSettings.from_yaml",
                 return_value=settings,
             ),
-            patch("spectramr.pipelines.train.run_training_pipeline", run_pipeline),
+            patch("spectramr.pipelines.training.run_training_pipeline", run_pipeline),
             # Patched at their home module: the launcher imports them lazily, so
             # the names do not exist in `pipelines.distributed`'s namespace. That
             # these are the CORE probes is the point -- see the class docstring.
@@ -615,7 +799,31 @@ class TestIdleDeviceGuardWiring:
                 return_value=visible,
             ),
             patch.dict("os.environ", {"LOCAL_RANK": "0"}, clear=False),
+            patch(
+                "spectramr.accelerator.initialize_accelerator",
+                return_value=torch.device("cuda", 0),
+            ),
+            _gpu_host(),
         ]
+
+    @pytest.mark.parametrize("success", [True, False])
+    def test_a_returned_failure_also_skips_the_teardown(self, success):
+        """PLANTED: only a raised error skipped it, so a rank that returned one hung its peers."""
+        from contextlib import ExitStack
+
+        from spectramr.pipelines.distributed import run_distributed_training
+
+        run_pipeline = MagicMock(return_value={"success": success})
+        with ExitStack() as stack:
+            for cm in self._stack(
+                self._settings(allow_idle=False), run_pipeline, allocated=1, visible=1
+            ):
+                stack.enter_context(cm)
+            cleanup = stack.enter_context(
+                patch("spectramr.pipelines.distributed.cleanup_distributed")
+            )
+            run_distributed_training(config_path="dummy.yaml", backend="gloo")
+        cleanup.assert_called_once_with(failed=not success)
 
     def test_launcher_refuses_the_incident_shape(self):
         """One rank against a 4-GPU grant must not reach the training pipeline."""
@@ -684,3 +892,82 @@ class TestIdleDeviceGuardWiring:
             result = run_distributed_training(config_path="dummy.yaml", backend="gloo")
 
         assert result == {"status": "ok"}
+
+
+@pytest.mark.usefixtures("restore_cudnn_flags")
+class TestRankAccelerator:
+    """Each torchrun rank applies the POST-override cuDNN/determinism flags itself.
+
+    The real ``initialize_accelerator`` runs; only the device lookup is stubbed, because
+    the rank's ``cuda:<local_rank>`` must not need a GPU on this box.
+    """
+
+    def _run(self, settings, overrides, local_rank="0"):
+        from contextlib import ExitStack
+
+        from spectramr.core.compute_device import DeviceDecision
+        from spectramr.infrastructure.logging.provenance import torch_runtime
+        from spectramr.pipelines.distributed import run_distributed_training
+
+        seen: dict = {}
+
+        def _resolve(requested, *, pipeline, source="unspecified"):
+            seen["requested"] = (requested, pipeline)
+            return DeviceDecision(requested, True, source, False)
+
+        def _pipeline(settings_arg, device=None, **_kwargs):
+            seen["device"] = device
+            seen["enabled"] = torch.backends.cudnn.enabled
+            seen["benchmark"] = torch.backends.cudnn.benchmark
+            seen["algos"] = torch.are_deterministic_algorithms_enabled()
+            seen["provenance"] = torch_runtime()["cudnn_enabled"]
+            return {"success": True}
+
+        torch.backends.cudnn.enabled = True
+        torch.use_deterministic_algorithms(False)
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch(
+                    "spectramr.pipelines.distributed.setup_distributed",
+                    return_value=(int(local_rank), int(local_rank) + 1),
+                )
+            )
+            stack.enter_context(patch("spectramr.pipelines.distributed.cleanup_distributed"))
+            stack.enter_context(
+                patch("spectramr.config.settings.TrainingSettings.from_yaml", return_value=settings)
+            )
+            stack.enter_context(
+                patch("spectramr.pipelines.training.run_training_pipeline", _pipeline)
+            )
+            stack.enter_context(patch("spectramr.accelerator.resolve_torch_device", _resolve))
+            stack.enter_context(_gpu_host())
+            stack.enter_context(patch.dict("os.environ", {"LOCAL_RANK": local_rank}))
+            run_distributed_training(config_path="dummy.yaml", backend="gloo", overrides=overrides)
+        return seen
+
+    def test_cudnn_override_reaches_the_rank(self):
+        # off is not spellable as an override (a bare off parses as a boolean), so only cuDNN is overridden.
+        seen = self._run(_ddp_settings(), ["training.enable_cudnn=false"])
+        assert (seen["enabled"], seen["benchmark"], seen["provenance"]) == (False, False, False)
+
+    def test_deterministic_override_reaches_the_rank(self):
+        seen = self._run(_ddp_settings(), ["training.deterministic=strict"])
+        assert seen["algos"] is True
+        assert (seen["enabled"], seen["benchmark"]) == (True, False)
+
+    def test_yaml_key_without_override_disables_cudnn(self):
+        base = _ddp_settings()
+        settings = base.model_copy(
+            update={"training": base.training.model_copy(update={"enable_cudnn": False})}
+        )
+        seen = self._run(settings, None)
+        assert (seen["enabled"], seen["provenance"]) == (False, False)
+
+    def test_default_keeps_cudnn_on(self):
+        seen = self._run(_ddp_settings(), None)
+        assert (seen["enabled"], seen["provenance"]) == (True, True)
+
+    def test_the_rank_keeps_its_own_device(self):
+        seen = self._run(_ddp_settings(), None, local_rank="1")
+        assert seen["requested"] == ("cuda:1", "train")
+        assert seen["device"] == "cuda:1"

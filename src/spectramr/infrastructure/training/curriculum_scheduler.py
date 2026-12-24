@@ -136,14 +136,6 @@ class CurriculumScheduler:
             motion_params = ["deform", "motion", "translation", "rotation"]
 
         def matches_patterns(name: str, patterns: list[str]) -> bool:
-            """matches_patterns.
-
-            Args:
-                name (str): Description.
-                patterns (list[str]): Description.
-            Returns:
-                bool: Description.
-            """
             return any(p in name.lower() for p in patterns)
 
         # Configure requires_grad based on phase
@@ -188,11 +180,6 @@ class MotionFreezeCallback:
     """Callback to freeze/unfreeze motion parameters during training."""
 
     def __init__(self, motion_patterns: list[str] = None):
-        """__init__.
-
-        Args:
-            motion_patterns (list[str]): Description.
-        """
         self.motion_patterns = motion_patterns or ["deform", "motion", "translation"]
 
     def freeze_motion(self, model: nn.Module) -> None:

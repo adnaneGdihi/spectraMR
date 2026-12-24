@@ -208,3 +208,15 @@ def test_unknown_yardstick_raises():
 def test_annotators_must_cover_every_family():
     with pytest.raises(ValueError, match="gaussian_noise"):
         _lib_config(severity_annotators={})
+
+
+def test_rician_family_keeps_its_std_scaled_sigma():
+    """The library's ``rician_noise`` is not the registry axis (p99-relative sigma)."""
+    from spectramr.core.metrics.meta_evaluation import simulator as sim
+
+    assert sim.DEGRADATION_LIBRARY["rician_noise"] is sim.degrade_rician_noise_std_scaled
+    assert not hasattr(sim, "degrade_rician_noise")
+    clean = torch.full((1, 64, 64), 2.0)
+    out = sim.degrade_rician_noise_std_scaled(clean, 1.0, torch.Generator().manual_seed(0))
+    # std(clean) == 0, so sigma is the 0.05 * theta floor, far below the p99 axis's 0.6.
+    assert (out - clean).std().item() == pytest.approx(0.05, rel=0.1)

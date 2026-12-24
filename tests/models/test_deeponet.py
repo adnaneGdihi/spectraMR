@@ -12,7 +12,7 @@ def test_deeponet_initialization():
 
 def test_deeponet_forward():
     model = DeepONetGenerator(
-        in_channels=2, basis_dim=16, out_channels=2, hidden_dim=32, img_size=(32, 32)
+        in_channels=2, basis_dim=16, out_channels=2, hidden_dim=32, image_size=(32, 32)
     )
     x = torch.randn(2, 2, 32, 32)
     out = model(x)

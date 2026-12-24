@@ -81,7 +81,8 @@ def _reference_radial_k_error(pred: torch.Tensor, target: torch.Tensor) -> float
     """
     p = pred.detach().cpu().numpy().astype(np.float64).squeeze()
     t = target.detach().cpu().numpy().astype(np.float64).squeeze()
-    err = np.abs(np.fft.fftshift(np.fft.fft2(p)) - np.fft.fftshift(np.fft.fft2(t)))
+    # Orthonormal: 1/sqrt(HW). Centring changes only the phase, which the modulus drops.
+    err = np.abs(np.fft.fftshift(np.fft.fft2(p)) - np.fft.fftshift(np.fft.fft2(t))) / np.sqrt(p.size)
     h, w = err.shape
     cy, cx = h // 2, w // 2
     y, x = np.indices(err.shape)
@@ -169,7 +170,6 @@ def test_focal_frequency_registered_and_lower_is_better() -> None:
     # Resolvable by canonical name and by alias.
     inst = MetricsRegistry.get("focal_frequency")
     assert isinstance(inst, FocalFrequencyMetric)
-    assert isinstance(MetricsRegistry.get("ffl"), FocalFrequencyMetric)
 
     # Direction is a single source of truth in two consumer maps; both must
     # agree that lower is better (a spectral distance).
@@ -300,3 +300,28 @@ class TestUnsignedAgreementMetrics:
 
         assert METRIC_HIGHER_IS_BETTER[key] is False
         assert MetricsRegistry.get(key).higher_is_better is False
+
+
+def test_radial_k_error_does_not_grow_with_the_grid() -> None:
+    # White noise of unit variance has an orthonormal spectrum of unit variance at every size;
+    # the unnormalised transform reported sqrt(HW) times more (8x from 32 to 256 pixels a side).
+    g = torch.Generator().manual_seed(0)
+    values = [
+        float(RadialKSpaceError()(torch.randn(1, 1, n, n, generator=g), torch.zeros(1, 1, n, n)))
+        for n in (32, 256)
+    ]
+    assert values[1] == pytest.approx(values[0], rel=0.1)
+
+
+def test_the_step_spectrum_is_the_centred_transform_fft2c_computes():
+    """Odd, even and two-column grids: the NumPy transform in ``core`` equals ``fft2c``."""
+    from spectramr.core.metrics.report_step_metrics import _fft2c_numpy
+    from spectramr.infrastructure.physics.fft_ops import fft2c
+
+    rng = np.random.default_rng(0)
+    for shape in [(8, 8), (7, 9), (6, 5), (4, 2)]:
+        image = rng.normal(size=shape)
+        want = fft2c(torch.from_numpy(image).to(torch.complex64)).numpy()
+        got = _fft2c_numpy(image)
+        assert got.shape == shape and got.dtype == np.complex128
+        np.testing.assert_allclose(got, want, atol=1e-5)

@@ -21,7 +21,7 @@ import torch
 
 from spectramr.config.schemas.enums import PredictionType
 from spectramr.data.batch_types import TrainingBatch
-from spectramr.data.transforms.normalization import (
+from spectramr.data.normalization.kspace_log import (
     DECOMPRESS_MAGNITUDE_CEILING,
     compress_kspace_log,
     decompress_kspace_log,
@@ -38,6 +38,21 @@ from spectramr.infrastructure.training.strategies.diffusion import (
 from spectramr.infrastructure.training.utils.kspace_view import decompress_for_view
 from spectramr.infrastructure.training.utils.metric_views import MetricViews
 from spectramr.models.losses.build_set import declared_build_set
+from tests.utils.corpus import tracked_yamls
+
+from ._diffusion_source import (
+    METRICS_STAGES,
+    PREDICTION_STAGES,
+    class_source,
+    merged_function_tree,
+    method_source,
+    metrics_source,
+    package_trees,
+    patch_everywhere,
+    prediction_source,
+    validation_source,
+)
+from ._pre_dc_stub import pre_dc_strategy, run_pre_dc
 
 
 def _gen(conditional: bool):
@@ -225,7 +240,12 @@ def _validation_strategy(chunk_size: int = 8):
     mock._is_cold_diffusion.return_value = False
     mock._is_latent_diffusion.return_value = False
     mock._contrast_idx_from_batch = DiffusionTrainingStrategy._contrast_idx_from_batch
+    # The cold branch's mask owner, real: an auto-mock would not unpack into (input, mask).
+    mock._cold_rung_input_and_mask = lambda *a, **k: (
+        DiffusionTrainingStrategy._cold_rung_input_and_mask(mock, *a, **k)
+    )
     mock.config = SimpleNamespace(
+        undersampling=None,
         model=SimpleNamespace(model_type="diffusion_unet"),  # skips the smaps block
         validation=SimpleNamespace(loader=SimpleNamespace(chunk_size=chunk_size)),
         training=None,  # the legacy-forward branch reads config.training.diffusion
@@ -402,11 +422,10 @@ def test_diffusion_reads_config_directly_not_via_getattr_fallback() -> None:
     CI-advisory and let it drift once already.
     """
     import ast
-    import inspect
 
-    import spectramr.infrastructure.training.strategies.diffusion as diff
+    from ._diffusion_source import package_source
 
-    tree = ast.parse(inspect.getsource(diff))
+    tree = ast.parse(package_source())
     offenders: list[tuple[int, str]] = []
     for call in ast.walk(tree):
         if not (
@@ -439,7 +458,7 @@ class TestSamplerStepParamNames:
     """
 
     def test_probe_order_puts_the_diffusers_name_first(self):
-        from spectramr.infrastructure.training.strategies.diffusion import (
+        from spectramr.infrastructure.training.strategies.diffusion.validation_keys import (
             _SAMPLER_STEP_PARAM_NAMES,
         )
 
@@ -451,7 +470,7 @@ class TestSamplerStepParamNames:
         # regression guard for the silent-drop bug.
         import inspect
 
-        from spectramr.infrastructure.training.strategies.diffusion import (
+        from spectramr.infrastructure.training.strategies.diffusion.validation_keys import (
             _SAMPLER_STEP_PARAM_NAMES,
         )
         from spectramr.models.generators.latent_diffusion_generator import (
@@ -511,7 +530,7 @@ def test_the_declared_steps_reach_the_consistency_sampler() -> None:
     from spectramr.models.generators.consistency_model_generator import ConsistencyModelGenerator
 
     torch.manual_seed(0)
-    gen = ConsistencyModelGenerator(in_channels=1, out_channels=1, features=[8, 16], time_dim=16).eval()
+    gen = ConsistencyModelGenerator(in_channels=1, out_channels=1, features=[8, 16], time_embedding_dim=16).eval()
     calls: list[int] = []
     real = gen.multistep_inference
 
@@ -575,6 +594,9 @@ def _timestep_strategy(
     strategy._resolve_curriculum_once = MethodType(
         DiffusionTrainingStrategy._resolve_curriculum_once, strategy
     )
+    strategy._curriculum_timestep_cap = MethodType(
+        DiffusionTrainingStrategy._curriculum_timestep_cap, strategy
+    )
     strategy._min_meaningful_timestep = lambda: floor
     return strategy
 
@@ -611,8 +633,6 @@ def test_the_short_run_bypass_uses_the_full_range_despite_a_declared_ramp() -> N
 ALL_SAMPLERS = [
     "uniform",
     "importance",
-    "linear_decay",
-    "high_t_emphasis",
     "balanced_high_t",
 ]
 
@@ -623,7 +643,7 @@ def test_sampler_can_draw_the_operator_floor(sampler: str) -> None:
 
     The reverse loop's final step runs at the floor and its full reveal writes
     54-99% of the reconstruction. Before the fix every strategy drew from
-    ``[1, high)`` and ``high_t_emphasis`` weighted t by t, so the floor had
+    ``[1, high)`` and the P(t) ∝ t emphasis weighted t by t, so the floor had
     literally zero probability while validation ended there every time.
     """
     strategy = _timestep_strategy(sampler, floor=0)
@@ -659,6 +679,15 @@ def test_balanced_high_t_still_tilts_toward_high_t() -> None:
     assert high_share > low_share
 
 
+@pytest.mark.parametrize("removed", ["linear_decay", "high_t_emphasis"])
+def test_removed_sampler_raises(removed: str) -> None:
+    from spectramr.domain.exceptions import ConfigurationError
+
+    strategy = _timestep_strategy(removed, floor=0)
+    with pytest.raises(ConfigurationError, match=removed):
+        DiffusionTrainingStrategy.sample_timesteps(strategy, batch_size=8, iteration=1)
+
+
 def test_unknown_sampler_raises() -> None:
     from spectramr.domain.exceptions import ConfigurationError
 
@@ -687,32 +716,11 @@ def _strategy_declaring(prediction_type: str, model_type: str):
     # Bind the real collaborators — a bare MagicMock would make every
     # _is_latent_diffusion() call truthy and the assertions vacuous.
     mock._is_latent_diffusion = lambda: DiffusionTrainingStrategy._is_latent_diffusion(mock)
-    mock._effective_prediction_type = lambda: DiffusionTrainingStrategy._effective_prediction_type(
-        mock
-    )
     mock._declared_prediction_type = lambda: DiffusionTrainingStrategy._declared_prediction_type(
         mock
     )
     mock._is_cold_diffusion = lambda: DiffusionTrainingStrategy._is_cold_diffusion(mock)
     return mock
-
-
-@pytest.mark.parametrize(
-    ("model_type", "expected"),
-    [
-        ("latent_diffusion", "epsilon"),
-        ("latent_gaussian_diffusion", "epsilon"),
-        ("ldm", "epsilon"),
-        ("latent_cold_diffusion", "epsilon"),
-        ("kspace_cold_diffusion", "sample"),
-        ("enhanced_deep_unet", "sample"),
-    ],
-)
-def test_effective_prediction_type_mirrors_the_loss_target(model_type, expected) -> None:
-    """compute_losses targets the latent noise for LDM and target_batch otherwise."""
-    mock = _strategy_declaring(expected, model_type)
-    got = DiffusionTrainingStrategy._effective_prediction_type(mock)
-    assert got == expected
 
 
 @pytest.mark.parametrize(
@@ -730,12 +738,6 @@ def test_pixel_space_declaration_is_accepted(declared) -> None:
     mock = _strategy_declaring(declared, "enhanced_deep_unet")
     DiffusionTrainingStrategy._validate_prediction_type(mock)  # must not raise
     assert mock._pixel_epsilon is (declared == "epsilon")
-
-
-def test_pixel_epsilon_is_reported_as_the_effective_objective() -> None:
-    mock = _strategy_declaring("epsilon", "enhanced_deep_unet")
-    DiffusionTrainingStrategy._validate_prediction_type(mock)
-    assert DiffusionTrainingStrategy._effective_prediction_type(mock) == "epsilon"
 
 
 def test_undeclared_pixel_arm_keeps_the_x0_objective() -> None:
@@ -811,6 +813,7 @@ def _sampling_strategy(start_t, rate, max_iterations=200000, num_timesteps=1000)
             curriculum_start_timestep=start_t,
             curriculum_ramp_rate=rate,
             max_iterations=max_iterations,
+            timestep_sampling_strategy=None,
         )
     )
     mock.generator_model = SimpleNamespace(training=True)
@@ -824,6 +827,9 @@ def _sampling_strategy(start_t, rate, max_iterations=200000, num_timesteps=1000)
     mock._curriculum_state = None
     mock._resolve_curriculum_once = MethodType(
         DiffusionTrainingStrategy._resolve_curriculum_once, mock
+    )
+    mock._curriculum_timestep_cap = MethodType(
+        DiffusionTrainingStrategy._curriculum_timestep_cap, mock
     )
     mock.device = torch.device("cpu")
     return mock
@@ -946,18 +952,37 @@ def test_kspace_flagged_as_image_is_refused_by_the_guard() -> None:
     mock = _image_logger_mock()
     kspace = torch.zeros(2, 8, 32, 32)
 
-    DiffusionTrainingStrategy._log_validation_images_to_tensorboard(
-        mock,
-        kspace,
-        kspace.clone(),
-        kspace.clone(),
-        {},
-        batch_idx=0,
-        is_image_domain=True,
-    )
+    with pytest.raises(ValueError, match="already_image=True"):
+        DiffusionTrainingStrategy._log_validation_images_to_tensorboard(
+            mock,
+            kspace,
+            kspace.clone(),
+            kspace.clone(),
+            {},
+            batch_idx=0,
+            is_image_domain=True,
+        )
 
-    assert _warned_about_already_image(mock)
     mock.metrics_service.save_images_batch.assert_not_called()
+
+
+@pytest.mark.unit
+def test_an_image_logging_failure_is_raised_not_swallowed() -> None:
+    """Rule 3: a wiring error in the image path fails the batch (a stale fixture's AttributeError hid here)."""
+    mock = _image_logger_mock()
+    mock.metrics_service.save_images_batch.side_effect = AttributeError("stale attribute")
+    kspace = torch.zeros(2, 8, 32, 32)
+
+    with pytest.raises(AttributeError, match="stale attribute"):
+        DiffusionTrainingStrategy._log_validation_images_to_tensorboard(
+            mock,
+            kspace,
+            kspace.clone(),
+            kspace.clone(),
+            {},
+            batch_idx=0,
+            is_image_domain=False,
+        )
 
 
 @pytest.mark.unit
@@ -980,7 +1005,6 @@ def test_unconverted_kspace_still_renders_when_the_flag_is_derived() -> None:
         is_image_domain=False,
     )
 
-    assert not _warned_about_already_image(mock)
     mock.metrics_service.save_images_batch.assert_called_once()
 
 
@@ -1100,15 +1124,12 @@ def test_the_cold_snapshot_gate_is_not_derived_from_the_logging_interval() -> No
     violation manufactured by the gate itself. Cadence belongs to
     `save_debug_snapshot`, which is the only thing that can see the budget too.
     """
-    import inspect
 
     # Comment-blind: the fix leaves a comment naming the retired expression, and
     # a raw substring search would match the very prose explaining the defect.
     src = "\n".join(
         line
-        for line in inspect.getsource(
-            DiffusionTrainingStrategy._prepare_diffusion_inputs
-        ).splitlines()
+        for line in method_source(DiffusionTrainingStrategy._prepare_diffusion_inputs).splitlines()
         if not line.lstrip().startswith("#")
     )
 
@@ -1170,9 +1191,8 @@ def test_validation_does_not_bound_the_prediction_by_the_target() -> None:
     metrics service. What must never come back is *any* rewrite of the
     prediction whose bound is derived from the target.
     """
-    import inspect
 
-    src = inspect.getsource(DiffusionTrainingStrategy._compute_validation_metrics)
+    src = metrics_source()
     # Comment lines are excluded on purpose: the retraction documents the
     # removed expression verbatim so the next reader knows what NOT to add back.
     code = [line for line in src.splitlines() if not line.strip().startswith("#")]
@@ -1303,9 +1323,8 @@ def test_the_validation_path_no_longer_writes_to_a_hardcoded_tmp_path() -> None:
     Left over from the March 2026 N/2-ghosting investigation (e6f967c51),
     alongside the clamp.
     """
-    import inspect
 
-    src = inspect.getsource(DiffusionTrainingStrategy._compute_validation_metrics)
+    src = metrics_source()
 
     assert "/tmp/val_diag" not in src
     assert "torch.save(" not in src
@@ -1373,10 +1392,6 @@ def _magnitudes(stacked: torch.Tensor) -> torch.Tensor:
     return torch.complex(stacked[:, 0::2].contiguous(), stacked[:, 1::2].contiguous()).abs()
 
 
-def _distinct_magnitudes(stacked: torch.Tensor) -> int:
-    return int(torch.unique(_magnitudes(stacked)).numel())
-
-
 def test_unguarded_expm1_would_collapse_the_magnitude_band() -> None:
     """The defect, pinned as the exact mechanism rather than an aggregate ratio.
 
@@ -1414,15 +1429,12 @@ def test_unguarded_expm1_would_collapse_the_magnitude_band() -> None:
     )
 
 
-def test_validation_decompress_skips_expm1_on_never_compressed_kspace() -> None:
-    """Declared log-scaled, but the tensor says otherwise → leave it alone."""
+def test_validation_decompress_raises_on_never_compressed_kspace() -> None:
+    """Declared log-scaled, but the tensor says otherwise: the declaration wins and it raises."""
     ksp = _multicoil_kspace(peak=2478.8)
-    before = _distinct_magnitudes(ksp)
 
-    out = decompress_for_view(ksp, log_scaled=True, channel_dim=1)
-
-    assert torch.equal(out, ksp)  # returned as-is, not expm1'd
-    assert _distinct_magnitudes(out) == before
+    with pytest.raises(ValueError, match="compressed-domain ceiling"):
+        decompress_for_view(ksp, log_scaled=True, channel_dim=1)
 
 
 def test_validation_decompress_still_applies_expm1_when_genuinely_compressed() -> None:
@@ -1456,7 +1468,7 @@ def test_validation_metrics_routes_decompression_through_the_verifying_helper() 
     (cf. census-by-AST: a call-site regex under-counts precisely where the code
     is tidiest).
     """
-    src = textwrap.dedent(inspect.getsource(DiffusionTrainingStrategy._compute_validation_metrics))
+    src = textwrap.dedent(metrics_source())
     called = {
         node.func.id
         for node in ast.walk(ast.parse(src))
@@ -1539,8 +1551,9 @@ def _call_with_flattened_batch(mock, published_scale, batch=36):
     inp = torch.randn(batch, 1, 8, 8)
     batch_data = {"kspace_scale": published_scale}
     try:
+        # The caller hands over the scale ``_prepare_validation_data`` resolved, unaligned.
         DiffusionTrainingStrategy._compute_validation_metrics(
-            mock, hr, tgt, inp, torch.zeros(batch), batch_data, None
+            mock, hr, tgt, inp, torch.zeros(batch), batch_data, published_scale
         )
     except Exception as exc:  # the error identity IS the assertion, see docstring
         return exc
@@ -1550,7 +1563,6 @@ def _call_with_flattened_batch(mock, published_scale, batch=36):
 def _spy_on_alignment(monkeypatch):
     """Record every ``align_scale_to_batch`` call the strategy makes."""
     from spectramr.data.batch_types import align_scale_to_batch as real
-    from spectramr.infrastructure.training.strategies import diffusion as diffusion_mod
 
     calls: list[dict] = []
 
@@ -1565,7 +1577,7 @@ def _spy_on_alignment(monkeypatch):
         )
         return aligned
 
-    monkeypatch.setattr(diffusion_mod, "align_scale_to_batch", spy)
+    patch_everywhere(monkeypatch, "align_scale_to_batch", spy)
     return calls
 
 
@@ -1658,14 +1670,13 @@ def test_both_cold_emitters_answer_through_the_same_rule() -> None:
     Written out by hand, a later fix misses one copy -- which is #697, and #1298 is
     what a snapshot disagreeing with its own label costs.
     """
-    import inspect
 
     from spectramr.infrastructure.training.strategies.diffusion import (
         DiffusionTrainingStrategy,
     )
 
     for method in (DiffusionTrainingStrategy._prepare_diffusion_inputs,):
-        src = inspect.getsource(method)
+        src = method_source(method)
         assert "cold_model_input_key(" in src, (
             f"{method.__name__} answers 'which key is the model input' without "
             "going through the shared rule"
@@ -1695,7 +1706,7 @@ def _concat_arg_names(func) -> list[list[str]]:
     A call-site regex under-counts exactly where the code is tidiest, so this
     walks the tree instead.
     """
-    tree = ast.parse(textwrap.dedent(inspect.getsource(func)))
+    tree = ast.parse(textwrap.dedent(method_source(func)))
     out: list[list[str]] = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
@@ -1710,7 +1721,7 @@ def _concat_arg_names(func) -> list[list[str]]:
 
 
 def _calls_named(func, name: str) -> int:
-    tree = ast.parse(textwrap.dedent(inspect.getsource(func)))
+    tree = ast.parse(textwrap.dedent(method_source(func)))
     return sum(
         1
         for n in ast.walk(tree)
@@ -1751,7 +1762,7 @@ def test_current_smaps_is_never_rebound_to_the_kspace_form() -> None:
         "_prepare_diffusion_inputs",
         "_generate_validation_prediction",
     ):
-        src = textwrap.dedent(inspect.getsource(getattr(DiffusionTrainingStrategy, method_name)))
+        src = textwrap.dedent(method_source(getattr(DiffusionTrainingStrategy, method_name)))
         tree = ast.parse(src)
         for node in ast.walk(tree):
             if not isinstance(node, ast.Assign):
@@ -1783,7 +1794,7 @@ def test_snapshot_declares_the_concatenated_smaps_as_kspace() -> None:
     the previewer has to IFFT it -- and the comment that justified excluding it
     has to go with it, or the next reader trusts a stale claim.
     """
-    src = textwrap.dedent(inspect.getsource(DiffusionTrainingStrategy._prepare_diffusion_inputs))
+    src = textwrap.dedent(method_source(DiffusionTrainingStrategy._prepare_diffusion_inputs))
     assert '"noisy_kspace", "target", "smaps"' in src
     assert "smaps are image-domain despite their real-stacked" not in src
     assert "smaps_conditioning" in src
@@ -1924,7 +1935,7 @@ def test_the_training_concat_obeys_the_generators_sizing_predicate() -> None:
     )
     # ...and it must not re-derive the rule from the arm's *declaration*, which
     # stays True on the internal-DC arms whose backbone is built at 1x.
-    tree = ast.parse(textwrap.dedent(inspect.getsource(method)))
+    tree = ast.parse(textwrap.dedent(method_source(method)))
     losers = [
         n
         for n in ast.walk(tree)
@@ -2023,7 +2034,7 @@ class TestMultistepStartTimestepPassthrough:
         source = textwrap.dedent(
             inspect.getsource(DiffusionTrainingStrategy._run_cascading_validation)
             if hasattr(DiffusionTrainingStrategy, "_run_cascading_validation")
-            else inspect.getsource(DiffusionTrainingStrategy)
+            else class_source()
         )
         tree = ast.parse(source)
 
@@ -2037,7 +2048,10 @@ class TestMultistepStartTimestepPassthrough:
             if keyword.arg == "start_timestep" and isinstance(keyword.value, ast.Name)
         }
 
-        assert forwarded == {"t_used"}
+        # The cascade forwards its rung's t_used; the visualization and hallucination
+        # sites forward their own Python ints (t_val, start_timestep), never a tensor.
+        assert "t_used" in forwarded
+        assert forwarded <= {"t_used", "t_val", "start_timestep"}
 
 
 class TestFiveDimensionalCapabilityProbe:
@@ -2052,11 +2066,10 @@ class TestFiveDimensionalCapabilityProbe:
 
     def test_the_conflated_hasattr_predicate_is_gone(self) -> None:
         import ast
-        import inspect
 
-        from spectramr.infrastructure.training.strategies import diffusion as mod
+        from ._diffusion_source import package_source
 
-        tree = ast.parse(inspect.getsource(mod))
+        tree = ast.parse(package_source())
         offenders = [
             ast.unparse(n)
             for n in ast.walk(tree)
@@ -2074,11 +2087,10 @@ class TestFiveDimensionalCapabilityProbe:
         """PLANT: deleting the predicate without replacing it would satisfy the
         test above. Pin that the honest probe is actually the one in use, at
         both sites."""
-        import inspect
 
-        from spectramr.infrastructure.training.strategies import diffusion as mod
+        from ._diffusion_source import package_source
 
-        src = inspect.getsource(mod)
+        src = package_source()
         assert src.count('getattr(gen, "supports_5d_input", False)') == 2
 
     def test_the_default_is_false_for_a_generator_without_the_property(self) -> None:
@@ -2103,38 +2115,10 @@ class TestFiveDimensionalCapabilityProbe:
 #     grad_norm, total, lambda_pre_dc = 0.0   = 0.000000e+00
 #
 # The rung learns, and it learns ONLY through the pre-DC term -- which reaches
-# it via `_unsampled_weight` returning None and the caller falling back to a
-# uniform L1. These pin that chain. Both would still pass if the rung had
+# it via the null-band weight falling back to the whole acquired support
+# (`pre_dc_partition.pre_dc_weights`). These pin that chain. Both would still pass if the rung had
 # silently stopped learning were they written as "does not crash", so each
 # asserts the VALUE, not the absence of an exception.
-
-
-def test_unsampled_weight_returns_none_when_fully_sampled() -> None:
-    """CONTRACT: None routes the caller to the uniform L1 fallback.
-
-    A "tidied" implementation returning a zeroed weight tensor instead would
-    make the t=0 rung's loss identically zero -- the loss still computes,
-    training still runs, and nothing goes red.
-    """
-    ref = torch.randn(2, 8, 16, 16)
-    mask = torch.ones(2, 1, 16, 16)
-    assert DiffusionTrainingStrategy._unsampled_weight(mask, ref) is None, (
-        "an all-ones mask must yield None, not a zeroed weight"
-    )
-
-
-def test_unsampled_weight_is_not_none_when_bins_are_missing() -> None:
-    """The discriminating half: the None above is about FULL sampling.
-
-    Without this, an implementation that returned None unconditionally would
-    satisfy the test above while destroying the term on every other rung.
-    """
-    ref = torch.randn(2, 8, 16, 16)
-    mask = torch.ones(2, 1, 16, 16)
-    mask[:, :, 8:, :] = 0.0
-    weight = DiffusionTrainingStrategy._unsampled_weight(mask, ref)
-    assert weight is not None
-    assert float(weight.sum()) > 0.0
 
 
 def test_pre_dc_fidelity_falls_back_to_uniform_l1_at_full_sampling() -> None:
@@ -2144,12 +2128,7 @@ def test_pre_dc_fidelity_falls_back_to_uniform_l1_at_full_sampling() -> None:
     exact arithmetic is what separates "the fallback fired" from "the term was
     silently dropped and total_loss came back unchanged".
     """
-    strategy = MagicMock(spec=DiffusionTrainingStrategy)
-    strategy._loss_dict_reuse = {}
-    strategy.config = SimpleNamespace(
-        losses=SimpleNamespace(reconstruction=SimpleNamespace(lambda_pre_dc_kspace=0.3))
-    )
-    strategy._unsampled_weight = DiffusionTrainingStrategy._unsampled_weight
+    strategy = pre_dc_strategy(lam_null=0.3)
 
     torch.manual_seed(0)
     post_dc = torch.randn(1, 8, 16, 16)
@@ -2158,9 +2137,7 @@ def test_pre_dc_fidelity_falls_back_to_uniform_l1_at_full_sampling() -> None:
     mask = torch.ones(1, 1, 16, 16)
     total_in = torch.tensor(1.25)
 
-    out = DiffusionTrainingStrategy._add_pre_dc_fidelity(
-        strategy, total_in, (post_dc, pre_dc), target, mask
-    )
+    out = run_pre_dc(strategy, (post_dc, pre_dc), target, mask, base=total_in)
     expected = total_in + 0.3 * torch.abs(pre_dc - target).mean()
     assert torch.allclose(out, expected), (float(out), float(expected))
     assert not torch.allclose(out, total_in), "the pre-DC term was dropped, not applied"
@@ -2183,17 +2160,10 @@ def test_fully_sampled_rung_receives_gradient_only_via_the_pre_dc_term() -> None
 
     grads: dict[float, float] = {}
     for lam in (0.3, 0.0):
-        strategy = MagicMock(spec=DiffusionTrainingStrategy)
-        strategy._loss_dict_reuse = {}
-        strategy.config = SimpleNamespace(
-            losses=SimpleNamespace(reconstruction=SimpleNamespace(lambda_pre_dc_kspace=lam))
-        )
-        strategy._unsampled_weight = DiffusionTrainingStrategy._unsampled_weight
+        strategy = pre_dc_strategy(lam_null=lam)
 
         pre_dc = torch.randn(1, 8, 16, 16, requires_grad=True)
-        out = DiffusionTrainingStrategy._add_pre_dc_fidelity(
-            strategy, torch.zeros(()), (torch.randn(1, 8, 16, 16), pre_dc), target, mask
-        )
+        out = run_pre_dc(strategy, (torch.randn(1, 8, 16, 16), pre_dc), target, mask)
         if out.requires_grad:
             out.backward()
         grads[lam] = 0.0 if pre_dc.grad is None else float(pre_dc.grad.abs().sum())
@@ -2375,6 +2345,28 @@ class TestInputPanelCrossesTheRenderSeam:
         mock.metrics_service.save_images_batch.assert_called_once()
 
     @pytest.mark.unit
+    def test_no_input_skips_its_panel_and_keeps_the_others(self) -> None:
+        """A cold rung with no stashed measurement passes ``inputs=None``: no input
+        panel, and the method-wide ``except`` must not swallow the other panels."""
+        mock = _seam_mock()
+        blank = torch.zeros(1, 2, 16, 16)
+
+        DiffusionTrainingStrategy._log_validation_images_to_tensorboard(
+            mock,
+            blank,
+            blank.clone(),
+            None,
+            {},
+            batch_idx=0,
+            is_image_domain=False,
+            inputs_are_image=False,
+        )
+
+        panels = _panels(mock)
+        assert "val/inputs" not in panels
+        assert "val/predictions" in panels and "val/targets" in panels
+
+    @pytest.mark.unit
     def test_panel_and_recorder_read_one_rendering(self) -> None:
         """One owner (non-negotiable 17): both consumers get the same values.
 
@@ -2450,10 +2442,9 @@ class TestValidationCallSitePassesTheScaledInputs:
 
     @staticmethod
     def _tree():
-        from spectramr.infrastructure.training.strategies import diffusion as mod
+        from ._diffusion_source import package_source
 
-        with open(inspect.getfile(mod), encoding="utf-8") as fh:
-            return ast.parse(fh.read())
+        return ast.parse(package_source())
 
     @classmethod
     def _call_node(cls):
@@ -2498,7 +2489,7 @@ class TestValidationCallSitePassesTheScaledInputs:
         The three tensors are rendered side by side, so they must share one
         scale. A ``log_inputs = input_batch`` regression is the original #1684.
         """
-        tree = self._tree()
+        tree = merged_function_tree(*METRICS_STAGES)
         assigns = [
             n
             for n in ast.walk(tree)
@@ -2509,9 +2500,41 @@ class TestValidationCallSitePassesTheScaledInputs:
         ]
         assert len(assigns) == 1, f"expected one ``log_inputs`` assignment, found {len(assigns)}"
         value = assigns[0].value
+        # ``None if _rendered_input is None else _rendered_input * denom_scale``.
+        if isinstance(value, ast.IfExp):
+            value = value.orelse
         assert isinstance(value, ast.BinOp) and isinstance(value.op, ast.Mult), ast.dump(value)
         operands = {n.id for n in (value.left, value.right) if isinstance(n, ast.Name)}
-        assert operands == {"input_batch", "denom_scale"}, operands
+        assert operands == {"_rendered_input", "denom_scale"}, operands
+
+    @pytest.mark.unit
+    def test_the_rendered_input_is_the_rungs_measurement(self) -> None:
+        """PLANTED: the report-case ``input`` was the loader's fully sampled input,
+        identical at R=2, 8 and 32 (PSNR 23.24 dB at every rung, Exp 11 audit)."""
+        tree = self._tree()
+        (choice,) = [
+            n.value
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Assign)
+            and len(n.targets) == 1
+            and isinstance(n.targets[0], ast.Name)
+            and n.targets[0].id == "_rendered_input"
+        ]
+        assert isinstance(choice, ast.Call), ast.dump(choice)
+        assert isinstance(choice.func, ast.Name) and choice.func.id == "rendered_validation_input"
+        assert [a.id for a in choice.args if isinstance(a, ast.Name)] == ["_zf_measurement", "input_batch"]
+
+    @pytest.mark.unit
+    def test_the_rendered_input_rule(self) -> None:
+        """PLANTED: a cold arm with no stashed measurement used to render the fully sampled input."""
+        from spectramr.infrastructure.training.strategies.diffusion import rendered_validation_input
+
+        pick = rendered_validation_input
+        zf, full = torch.zeros(1, 2, 4, 4), torch.ones(1, 2, 4, 4)
+        assert pick(zf, full, is_cold_diffusion=True) is zf
+        assert pick(zf, full, is_cold_diffusion=False) is zf
+        assert pick(None, full, is_cold_diffusion=True) is None
+        assert pick(None, full, is_cold_diffusion=False) is full
 
     @pytest.mark.unit
     def test_input_batch_is_decompressed_for_view(self) -> None:
@@ -2534,10 +2557,9 @@ class TestNonNegotiableThreeAndSeventeenInValidation:
 
     @staticmethod
     def _tree():
-        from spectramr.infrastructure.training.strategies import diffusion as mod
+        from ._diffusion_source import package_source
 
-        with open(inspect.getfile(mod), encoding="utf-8") as fh:
-            return ast.parse(fh.read())
+        return ast.parse(package_source())
 
     def test_declared_multistep_sampling_raises_rather_than_degrading(self) -> None:
         """Non-negotiable 3.
@@ -2634,6 +2656,7 @@ def _zf_mock(
     # log-scaled arm has both on; the unit scale passed by the caller keeps the
     # denormalisation leg an exact identity.
     mock = MagicMock()
+    mock._scoring_unwhitener = None  # an unwhitened arm: no coil-basis mapping
     mock.config = SimpleNamespace(
         data=SimpleNamespace(
             processing=DataProcessingConfigSchema(
@@ -2646,6 +2669,7 @@ def _zf_mock(
                 enable_image_metrics=True, domain="image", output_transform="none"
             )
         ),
+        metrics=None,
     )
     mock._is_cold_diffusion = MagicMock(return_value=True)
     mock._apply_metric_transforms = lambda pred, target, cfg: (pred, target)
@@ -2668,6 +2692,7 @@ def _zf_mock(
         ),
         device="cpu",
     )
+    mock._process_degrades_off_grid = lambda: False  # a Cartesian arm: the mask is the measured support
     mock._zf_measurement = measurement
     return mock
 
@@ -2717,33 +2742,129 @@ class TestMeasurementAwareMetricsReachTheProductionPath:
         # The real seam, bound to the mock host: a MagicMock would stub it out
         # and the test would observe nothing while claiming to observe firing.
         mock._measurement_aware_metrics = (
-            lambda p, t_, m_, c, mk=None: DiffusionTrainingStrategy._measurement_aware_metrics(
-                mock, p, t_, m_, c, mk
+            lambda p, t_, m_, c, mk=None, **kw: DiffusionTrainingStrategy._measurement_aware_metrics(
+                mock, p, t_, m_, c, mk, **kw
             )
         )
         mock._MEASUREMENT_AWARE_METRICS = DiffusionTrainingStrategy._MEASUREMENT_AWARE_METRICS
+        # A MagicMock attribute contains nothing, which sent the k-space names down the image pass.
+        mock._K_SPACE_METRICS = DiffusionTrainingStrategy._K_SPACE_METRICS
         mock._select_batch_compatible_smaps = lambda batch: None  # single-coil surrogate
         mock._rung_mask = mask
         return mock
 
     def test_the_columns_are_finite_when_the_arm_asks_for_them(self) -> None:
+        from spectramr.core.metrics.heldout_sampler_judge import SAMPLER_JUDGE_METRICS
+        from spectramr.core.metrics.input_noise_gain import INPUT_NOISE_GAIN_METRICS
+
         torch.manual_seed(0)
-        wanted = list(DiffusionTrainingStrategy._MEASUREMENT_AWARE_METRICS)
+        # The input-noise gain needs the generator's pre-DC forwards, which this host does not
+        # run; test_input_noise_gain_seam.py drives this seam with them. The sampler judge needs
+        # a residual sampler's members (test_a_declared_sampler_judge_raises_without_members).
+        # The unobservable fractions need coil maps and a noise level this single-coil host
+        # does not declare (test_cold_diffusion_scores_the_unobservable_fraction_beside_psnr).
+        from spectramr.core.metrics.unobservable_error_metrics import UNOBSERVABLE_METRICS
+
+        wanted = [
+            n
+            for n in DiffusionTrainingStrategy._MEASUREMENT_AWARE_METRICS
+            if n not in INPUT_NOISE_GAIN_METRICS
+            and n not in SAMPLER_JUDGE_METRICS
+            and n not in UNOBSERVABLE_METRICS
+        ]
         # 16x16, not 8x8: the innermost ring (|k| in [N/16, N/8)) holds no bin on an 8x8 grid.
         mask = torch.zeros(2, 1, 16, 16)
         mask[..., 4:12, :] = 1.0
         mock = self._mock(["psnr", *wanted], mask, size=16)
+        target = torch.rand(2, 2, 16, 16)
+        # The judge's held-out repetitions, as the loader serves them under
+        # data.emit_heldout_repetitions: two noisy copies of the target and the presence flag.
+        batch = {
+            "heldout_a": target + 0.01 * torch.randn_like(target),
+            "heldout_b": target + 0.01 * torch.randn_like(target),
+            "heldout_b_present": torch.ones(2, dtype=torch.bool),
+        }
 
-        out = _run_validation_metrics(
-            mock, torch.rand(2, 2, 16, 16), torch.rand(2, 2, 16, 16), torch.rand(2, 2, 16, 16)
+        out = DiffusionTrainingStrategy._compute_validation_metrics(
+            mock,
+            torch.rand(2, 2, 16, 16),
+            target,
+            torch.rand(2, 2, 16, 16),
+            torch.zeros(2, dtype=torch.long),
+            batch,
+            torch.ones(2),
         )
 
+        # The 8-row centre band measures every bin at rho < 1/2: no unmeasured bin in mid1 or
+        # mid2, so those columns and the selector that averages them are NaN by declaration.
+        empty = {
+            name
+            for name in wanted
+            if name.endswith(("_mid1_unmeasured", "_mid2_unmeasured"))
+        } | {"heldout_slope_dev_unmeasured"}
         for name in wanted:
             assert f"val_{name}" in out, f"val_{name} never reached the metrics dict"
+            if name in empty:
+                assert math.isnan(out[f"val_{name}"]), name
+                continue
             assert math.isfinite(out[f"val_{name}"]), (
                 f"val_{name} is NaN -- the context-free pass won the write-back, "
                 f"which is the defect merge_metric_passes exists to stop"
             )
+
+    def test_a_declared_sampler_judge_raises_without_members(self) -> None:
+        """Routed to the k-space pass, and loud there until a residual sampler supplies members."""
+        torch.manual_seed(0)
+        mask = torch.zeros(2, 1, 16, 16)
+        mask[..., 4:12, :] = 1.0
+        mock = self._mock(["psnr", "ring_spread_ratio_high"], mask, size=16)
+        target = torch.rand(2, 2, 16, 16)
+        batch = {
+            "heldout_a": target + 0.01 * torch.randn_like(target),
+            "heldout_b": target + 0.01 * torch.randn_like(target),
+            "heldout_b_present": torch.ones(2, dtype=torch.bool),
+        }
+        with pytest.raises(ValueError, match="members"):
+            DiffusionTrainingStrategy._compute_validation_metrics(
+                mock,
+                torch.rand(2, 2, 16, 16),
+                target,
+                torch.rand(2, 2, 16, 16),
+                torch.zeros(2, dtype=torch.long),
+                batch,
+                torch.ones(2),
+            )
+
+    def test_the_ring_split_separates_lost_measured_power_from_an_unfilled_gap(self) -> None:
+        """Measured bins halved, unmeasured exact: the Wiener-DC signature through the seam."""
+        torch.manual_seed(0)
+        k = torch.randn(2, 1, 16, 16, dtype=torch.complex64)
+        mask = (torch.arange(16) % 2 == 0).to(torch.float32).view(1, 1, 1, 16).expand(2, 1, 16, 16)
+        pred = k * (0.5 * mask + (1 - mask))
+        names = [
+            f"ring_power_ratio_{r}_{s}"
+            for r in ("mid1", "mid2", "high")
+            for s in ("measured", "unmeasured")
+        ]
+        mock = self._mock(["psnr", *names], mask.clone(), size=16)
+        mock._zf_measurement = torch.cat([(k * mask).real, (k * mask).imag], dim=1)
+
+        out = _run_validation_metrics(
+            mock,
+            torch.cat([pred.real, pred.imag], dim=1),
+            torch.cat([k.real, k.imag], dim=1),
+            torch.rand(2, 2, 16, 16),
+        )
+
+        for ring in ("mid1", "mid2", "high"):
+            measured = f"ring_power_ratio_{ring}_measured"
+            unmeasured = f"ring_power_ratio_{ring}_unmeasured"
+            assert out[f"val_{measured}"] == pytest.approx(0.25, rel=1e-5)
+            assert out[f"val_{unmeasured}"] == pytest.approx(1.0, rel=1e-5)
+            assert out[f"val_zf_{measured}"] == pytest.approx(1.0, rel=1e-5)
+            assert out[f"val_zf_{unmeasured}"] == 0.0
+            assert out[f"val_zf_delta_{measured}"] == pytest.approx(-0.75, rel=1e-5)
+            assert out[f"val_zf_delta_{unmeasured}"] == pytest.approx(1.0, rel=1e-5)
 
     def test_the_baseline_crosses_the_same_seam_and_mints_a_delta(self) -> None:
         """``val_zf_delta_fabrication_excess`` is the number the cohort reports.
@@ -2852,9 +2973,13 @@ class TestPredictionAndTargetShareOneLevel:
         torch.testing.assert_close(seen["p"], expected_pred)
 
     def test_per_tensor_decisions_would_have_split_the_pair(self) -> None:
-        """Planted: the old rule leaves this prediction compressed, its target not."""
+        """Planted: per tensor, the old veto left this prediction compressed and its target not;
+        the declaration now refuses the diverged prediction instead of splitting the pair."""
+        from spectramr.infrastructure.training.utils.kspace_view import KSpaceLogStateError
+
         pred, target = self._pair()
-        assert decompress_for_view(pred, log_scaled=True, channel_dim=1) is pred
+        with pytest.raises(KSpaceLogStateError):
+            decompress_for_view(pred, log_scaled=True, channel_dim=1)
         assert decompress_for_view(target, log_scaled=True, channel_dim=1) is not target
 
     def test_log_scaling_without_normalization_is_scored_uncompressed(self) -> None:
@@ -3049,7 +3174,7 @@ class TestZeroFilledBaselineWiring:
     """
 
     def test_the_stash_is_the_masked_input_not_the_target(self) -> None:
-        tree = _method_tree(DiffusionTrainingStrategy._generate_validation_prediction)
+        tree = merged_function_tree(*PREDICTION_STAGES)
         sources = [
             node.value.id
             for node in ast.walk(tree)
@@ -3069,7 +3194,7 @@ class TestZeroFilledBaselineWiring:
         branch -- a clear that a failing generation can skip is how rung N-1's
         measurement reaches rung N.
         """
-        tree = _method_tree(DiffusionTrainingStrategy._generate_validation_prediction)
+        tree = merged_function_tree(*PREDICTION_STAGES)
         top_level_clears = [
             node
             for node in tree.body
@@ -3083,7 +3208,7 @@ class TestZeroFilledBaselineWiring:
         assert len(top_level_clears) == 1
 
     def test_the_consumer_pops_rather_than_reads(self) -> None:
-        tree = _method_tree(DiffusionTrainingStrategy._compute_validation_metrics)
+        tree = merged_function_tree(*METRICS_STAGES)
         clears = [
             node
             for node in ast.walk(tree)
@@ -3097,7 +3222,7 @@ class TestZeroFilledBaselineWiring:
         assert len(clears) == 1, "the consumer must clear what it read"
 
     def test_the_baseline_is_decompressed_before_it_is_graded(self) -> None:
-        tree = _method_tree(DiffusionTrainingStrategy._compute_validation_metrics)
+        tree = merged_function_tree(*METRICS_STAGES)
         decompressed = _scored_against_the_target(tree)
         assert "_zf_measurement" in decompressed, (
             "the baseline skipped the log-decompression seam; an inverse FFT of "
@@ -3105,7 +3230,7 @@ class TestZeroFilledBaselineWiring:
         )
 
     def test_the_baseline_is_denormalised_by_the_shared_scale(self) -> None:
-        tree = _method_tree(DiffusionTrainingStrategy._compute_validation_metrics)
+        tree = merged_function_tree(*METRICS_STAGES)
         for node in ast.walk(tree):
             if (
                 isinstance(node, ast.Assign)
@@ -3125,14 +3250,14 @@ class TestZeroFilledBaselineWiring:
         ``training_loop.py`` reads it afterwards, so a subset call placed second
         would narrow the N/A report to psnr/hfen.
         """
-        calls = _compute_calls(_method_tree(DiffusionTrainingStrategy._compute_validation_metrics))
+        calls = _compute_calls(merged_function_tree(*METRICS_STAGES))
         subset = [c for c in calls if _kw(c, "only") is not None]
         full = [c for c in calls if _kw(c, "only") is None]
         assert len(subset) == 1 and len(full) == 1
         assert subset[0].lineno < full[0].lineno
 
     def test_the_subset_is_the_declared_constant(self) -> None:
-        calls = _compute_calls(_method_tree(DiffusionTrainingStrategy._compute_validation_metrics))
+        calls = _compute_calls(merged_function_tree(*METRICS_STAGES))
         only = _kw(next(c for c in calls if _kw(c, "only") is not None), "only")
         assert isinstance(only, ast.Attribute) and only.attr == "_ZF_BASELINE_METRICS"
 
@@ -3140,7 +3265,7 @@ class TestZeroFilledBaselineWiring:
         """A baseline re-measured against its own peak, or transformed into its
         own target, is a PSNR on a different axis wearing the same name.
         """
-        calls = _compute_calls(_method_tree(DiffusionTrainingStrategy._compute_validation_metrics))
+        calls = _compute_calls(merged_function_tree(*METRICS_STAGES))
         zf = next(c for c in calls if _kw(c, "only") is not None)
         primary = next(c for c in calls if _kw(c, "only") is None)
 
@@ -3182,30 +3307,41 @@ def _calls_self(node: ast.AST, name: str) -> bool:
     )
 
 
+def _references_self(node: ast.AST, name: str) -> bool:
+    """Whether ``self.<name>`` appears in ``node`` as a call or handed on as a callable."""
+    return any(
+        isinstance(c, ast.Attribute)
+        and c.attr == name
+        and isinstance(c.value, ast.Name)
+        and c.value.id == "self"
+        for c in ast.walk(node)
+    )
+
+
 class TestEveryProducerCallSiteHasAConsumerOrADiscard:
     """The stash is a *retention* hazard, not a correctness one.
 
     ``_generate_validation_prediction`` clears unconditionally on entry, so a
     stale measurement can never be read as another rung's baseline. What it can
     do is stay referenced on the strategy instance for hours of training --
-    ``get_validation_images`` and ``_maybe_hallucination_metrics`` both drive
-    the producer and neither calls the consumer, so the last masked k-space
+    ``_maybe_hallucination_metrics`` drives the producer without calling the
+    consumer, so the last masked k-space
     batch of a validation pass survives until the *next* validation's first
     generate. That is a full batch of complex k-space on a 16 GB V100 with a
     documented val-time-OOM history.
 
-    Pinning the two known sites by name would go blind the moment a third
+    Pinning the known site by name would go blind the moment a third
     caller appears, so this walks the class instead: every method that reaches
     the producer must either reach the consumer (which pops) or discard.
     """
 
     @staticmethod
     def _producer_callers() -> dict[str, ast.FunctionDef]:
-        tree = ast.parse(textwrap.dedent(inspect.getsource(DiffusionTrainingStrategy))).body[0]
-        assert isinstance(tree, ast.ClassDef)
+        # Module functions and class members only: a nested closure belongs to its enclosing method.
         return {
             node.name: node
-            for node in tree.body
+            for tree in package_trees()
+            for node in (*tree.body, *(m for c in tree.body if isinstance(c, ast.ClassDef) for m in c.body))
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
             and node.name != "_generate_validation_prediction"
             and _calls_self(node, "_generate_validation_prediction")
@@ -3214,45 +3350,17 @@ class TestEveryProducerCallSiteHasAConsumerOrADiscard:
     def test_the_walk_actually_reaches_the_known_callers(self) -> None:
         """Non-vacuity: an empty set would make every assertion below pass."""
         callers = self._producer_callers()
-        assert {"get_validation_images", "_maybe_hallucination_metrics"} <= set(callers)
+        assert "_maybe_hallucination_metrics" in callers
 
     def test_every_producer_caller_pops_or_discards(self) -> None:
         offenders = [
             name
             for name, node in self._producer_callers().items()
-            if not (_calls_self(node, "_compute_validation_metrics") or _clears_the_stash(node))
+            if not (_references_self(node, "_compute_validation_metrics") or _clears_the_stash(node))
         ]
         assert offenders == [], (
             f"{offenders} drive _generate_validation_prediction without popping the "
             "zero-filled stash; add `self._zf_measurement = None` before returning."
-        )
-
-    def test_the_image_path_discards_before_its_early_return(self) -> None:
-        """``get_validation_images`` returns ``None`` when generation failed; a
-        discard placed only before the final ``return`` misses that path.
-        """
-        node = self._producer_callers()["get_validation_images"]
-        last_generate = max(
-            c.lineno
-            for c in ast.walk(node)
-            if isinstance(c, ast.Call)
-            and isinstance(c.func, ast.Attribute)
-            and c.func.attr == "_generate_validation_prediction"
-        )
-        returns = [
-            r.lineno
-            for r in ast.walk(node)
-            if isinstance(r, ast.Return) and r.lineno > last_generate
-        ]
-        clears = [
-            a.lineno
-            for a in ast.walk(node)
-            if isinstance(a, ast.Assign) and _clears_the_stash(a) and a.lineno > last_generate
-        ]
-        assert returns, "no return follows the generate block -- the pin is vacuous"
-        assert clears, "no discard follows the generate block in get_validation_images"
-        assert min(clears) < min(returns), (
-            "the discard sits below an earlier return; that path leaks the stash"
         )
 
     def test_the_diagnostic_discards_on_every_exit_path(self) -> None:
@@ -3266,10 +3374,14 @@ class TestEveryProducerCallSiteHasAConsumerOrADiscard:
         )
 
 
+def _no_pre_dc() -> dict[str, bool]:
+    return {"pre_dc_kspace": False, "pre_dc_acquired": False}
+
+
 class TestDiffusionDeclaredMetricKeys:
     """#1682 -- ``pre_dc_kspace_l1`` gets a column exactly when it is stamped.
 
-    ``_add_pre_dc_fidelity`` stamps the key on BOTH of its ``lam > 0`` paths
+    ``_pre_dc_fidelity_terms`` stamps the key on BOTH of its built-term paths
     (the active term, and the INACTIVE sentinel that fires when the generator
     exposed no pre-DC tuple) and on neither when ``lam <= 0``. The declaration
     must track that gate exactly: declaring more promises an always-empty
@@ -3279,14 +3391,7 @@ class TestDiffusionDeclaredMetricKeys:
 
     @staticmethod
     def _stub(lam):
-        from types import SimpleNamespace
-
-        return SimpleNamespace(
-            config=SimpleNamespace(
-                losses=SimpleNamespace(reconstruction=SimpleNamespace(lambda_pre_dc_kspace=lam)),
-                model=SimpleNamespace(model_kwargs={}),
-            )
-        )
+        return pre_dc_strategy(lam_null=lam or 0.0)
 
     def test_declared_when_weight_is_positive(self):
         from spectramr.infrastructure.training.strategies.diffusion import DiffusionTrainingStrategy
@@ -3329,7 +3434,8 @@ class TestDiffusionDeclaredMetricKeys:
                 config=SimpleNamespace(
                     losses=SimpleNamespace(reconstruction=None),
                     model=SimpleNamespace(model_kwargs=model_kwargs),
-                )
+                ),
+                _pre_dc_built=_no_pre_dc,
             )
 
         on = DiffusionTrainingStrategy.declared_metric_keys(stub({"output_kspace_clip_ratio": 1.3}))
@@ -3354,15 +3460,40 @@ class TestDiffusionDeclaredMetricKeys:
                 losses=SimpleNamespace(reconstruction=None),
                 model=SimpleNamespace(model_kwargs={}),
             ),
+            _pre_dc_built=_no_pre_dc,
             generator_model=gen,
         )
         assert DiffusionTrainingStrategy.declared_metric_keys(stub) == set(emitted)
 
+    def test_the_whitened_guard_bind_fraction_gets_a_column(self):
+        """The guard's telemetry is read off the real layer, not a stub dict."""
+        from types import SimpleNamespace
+
+        from spectramr.infrastructure.physics.whitened_guard_dc import WhitenedGuardDataConsistency
+        from spectramr.infrastructure.training.strategies.diffusion import DiffusionTrainingStrategy
+        from spectramr.models.generators.kspace_cold_diffusion_generator import (
+            KSpaceColdDiffusionGenerator,
+        )
+
+        host = SimpleNamespace(dc_layer=WhitenedGuardDataConsistency(guard_radius=3.0, log_scaled=False))
+        gen = SimpleNamespace(
+            get_kan_trust_map_telemetry=lambda: KSpaceColdDiffusionGenerator.get_kan_trust_map_telemetry(host)
+        )
+        stub = SimpleNamespace(
+            config=SimpleNamespace(
+                losses=SimpleNamespace(reconstruction=None),
+                model=SimpleNamespace(model_kwargs={}),
+            ),
+            _pre_dc_built=_no_pre_dc,
+            generator_model=gen,
+        )
+        assert DiffusionTrainingStrategy.declared_metric_keys(stub) == {"whitened_guard/bind_fraction"}
+
     def test_declaration_gate_matches_the_producer_gate(self):
         """Pin the two ends of one condition together.
 
-        The producer's gate is ``if lam <= 0.0: return total_loss`` inside
-        ``_add_pre_dc_fidelity``. If that threshold moves without this
+        The producer's gate is ``_pre_dc_built`` (the weight table's
+        ``is_loss_configured``) inside ``_pre_dc_fidelity_terms``. If that threshold moves without this
         declaration moving, the column and the value disagree again -- silently,
         and in whichever direction the drift happened to go.
         """
@@ -3429,6 +3560,20 @@ def _bind_ensemble_helpers(mock: MagicMock) -> None:
     """A MagicMock host auto-mocks the helpers; bind the real ones."""
     for name in ("_ensemble_std_in_metric_domain", "_ensemble_metrics"):
         setattr(mock, name, MethodType(getattr(DiffusionTrainingStrategy, name), mock))
+
+
+def _diffusion_written_keys(compute, levels=(2, 8, 32)):
+    """The keys a rung-emitting diffusion arm's validation writes, from the production owner."""
+    from spectramr.infrastructure.training.strategies.mixins.validation_metric_set import (
+        emitted_validation_keys,
+    )
+
+    cfg = SimpleNamespace(
+        metrics=SimpleNamespace(compute=list(compute)),
+        validation=SimpleNamespace(scoring=None, cascade=SimpleNamespace(levels=list(levels))),
+        undersampling=SimpleNamespace(),
+    )
+    return emitted_validation_keys(cfg, DiffusionTrainingStrategy)
 
 
 class TestValidationEnsemble:
@@ -3572,6 +3717,30 @@ class TestValidationEnsemble:
         assert not torch.allclose(decompressed, members), "fixture must exercise the seam"
         torch.testing.assert_close(std, decompressed.std(dim=0))
 
+    def test_the_test_pass_writer_is_fed_the_metric_domain_members(self) -> None:
+        """U7: the std path hands an attached variance writer the stack it reduces."""
+        mock = _zf_mock()
+        _bind_ensemble_helpers(mock)
+        members = torch.rand(3, 2, 2, 8, 8)
+        target = torch.rand(2, 2, 8, 8)
+        seen = {}
+        mock._test_variance_writer = SimpleNamespace(
+            observe=lambda stack, **kw: seen.update(stack=stack, **kw)
+        )
+        feed = {"batch_data": None, "batch_index": 5, "rung": "R4"}
+
+        std = mock._ensemble_std_in_metric_domain(
+            members, torch.ones(2, 1, 1, 1), False, target, mock.config.validation, variance_feed=feed
+        )
+
+        assert seen["rung"] == "R4" and seen["stack"].shape[0] == 3
+        torch.testing.assert_close(std, seen["stack"].std(dim=0))
+        seen.clear()
+        mock._ensemble_std_in_metric_domain(
+            members, torch.ones(2, 1, 1, 1), False, target, mock.config.validation
+        )
+        assert not seen  # no feed (held-out or unscored rung): nothing is written
+
     def test_the_cascade_mean_covers_the_ensemble_keys(self) -> None:
         all_metrics = {
             "val_empirical_coverage_2x": 1.0,
@@ -3585,7 +3754,7 @@ class TestValidationEnsemble:
         assert all_metrics["val_empirical_coverage_mean"] == pytest.approx(0.75)
         assert all_metrics["val_ensemble_std_mean_mean"] == pytest.approx(0.2)
         # ...and the production call site hands them over.
-        src = inspect.getsource(DiffusionTrainingStrategy.validation_step)
+        src = validation_source()
         assert "*self._ENSEMBLE_METRICS" in src
 
     def test_the_zero_filled_normalised_mean_puts_the_rungs_on_one_axis(self) -> None:
@@ -3653,50 +3822,29 @@ class TestValidationEnsemble:
     ) -> None:
         import spectramr.core.metrics  # noqa: F401  -- populate the registry
         from spectramr.core.metrics.metric_directions import metric_higher_is_better
-        from spectramr.core.metrics.registry import MetricsRegistry
-        from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
-            universal_validation_keys,
-        )
         from spectramr.infrastructure.validation.witness.checks.validation_metric_checks import (
             unresolved_metric_names,
         )
 
-        emitted = DiffusionTrainingStrategy.capabilities.emitted_metrics
-        universal = universal_validation_keys(DiffusionTrainingStrategy)
-        assert (
-            unresolved_metric_names(
-                ["val_hfen_vs_zf_mean"], MetricsRegistry.is_registered, emitted, universal=universal
-            )
-            == []
-        )
+        assert unresolved_metric_names(["val_hfen_vs_zf_mean"], _diffusion_written_keys(["psnr"])) == []
         assert metric_higher_is_better("val_hfen_vs_zf_mean") is False
-        src = inspect.getsource(DiffusionTrainingStrategy.validation_step)
+        src = validation_source()
         assert "self._stamp_zf_normalised_mean(" in src
 
     def test_the_acquired_bin_keys_resolve_per_rung_and_as_the_cascade_mean(self) -> None:
         import spectramr.core.metrics  # noqa: F401  -- populate the registry
         from spectramr.core.metrics.metric_directions import metric_higher_is_better
-        from spectramr.core.metrics.registry import MetricsRegistry
-        from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
-            universal_validation_keys,
-        )
         from spectramr.infrastructure.validation.witness.checks.validation_metric_checks import (
             unresolved_metric_names,
         )
 
-        emitted = DiffusionTrainingStrategy.capabilities.emitted_metrics
-        universal = universal_validation_keys(DiffusionTrainingStrategy)
         names = [
             f"val_{base}{suffix}"
             for base in ("acquired_bin_nrmse", "unacquired_bin_nrmse")
-            for suffix in ("", "_2x", "_8x", "_32x", "_mean")
+            for suffix in ("_2x", "_8x", "_32x", "_mean")
         ]
-        assert (
-            unresolved_metric_names(
-                names, MetricsRegistry.is_registered, emitted, universal=universal
-            )
-            == []
-        )
+        keys = _diffusion_written_keys(["acquired_bin_nrmse", "unacquired_bin_nrmse"])
+        assert unresolved_metric_names(names, keys) == []
         assert metric_higher_is_better("val_acquired_bin_nrmse_8x") is False
         assert DiffusionTrainingStrategy.routes_context_metric("acquired_bin_nrmse")
         assert DiffusionTrainingStrategy.routes_context_metric("unacquired_bin_nrmse")
@@ -3704,27 +3852,21 @@ class TestValidationEnsemble:
     def test_the_multistep_branch_is_wired_to_the_ensemble(self) -> None:
         """Wiring pin (the behaviour is above): the cold branch resolves N, samples the
         stack, and the producer clears the stash before every prediction."""
-        src = inspect.getsource(DiffusionTrainingStrategy._generate_validation_prediction)
+        src = prediction_source()
         assert "self._resolve_validation_ensemble(gen)" in src
         assert "self._sample_ensemble_chunked(" in src
         assert "self._ensemble_members = None" in src
-        consumer = inspect.getsource(DiffusionTrainingStrategy._compute_validation_metrics)
+        consumer = metrics_source()
         assert consumer.index("self._ensemble_members = None") < consumer.index(
             "self._ensemble_metrics("
         )
 
     def test_the_emitted_keys_resolve_through_the_witness_and_the_mixin(self) -> None:
         import spectramr.core.metrics  # noqa: F401  -- populate the registry
-        from spectramr.core.metrics.registry import MetricsRegistry
-        from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
-            universal_validation_keys,
-        )
         from spectramr.infrastructure.validation.witness.checks.validation_metric_checks import (
             unresolved_metric_names,
         )
 
-        emitted = DiffusionTrainingStrategy.capabilities.emitted_metrics
-        universal = universal_validation_keys(DiffusionTrainingStrategy)
         names = [
             "empirical_coverage",
             "ensemble_std_mean",
@@ -3733,19 +3875,23 @@ class TestValidationEnsemble:
             "val_ensemble_std_mean_32x",
             "val_ensemble_std_mean_mean",
         ]
-        assert (
-            unresolved_metric_names(
-                names, MetricsRegistry.is_registered, emitted, universal=universal
-            )
-            == []
+        assert unresolved_metric_names(names, _diffusion_written_keys(["psnr"])) == []
+        # The runtime's exact-match rule, which the declaration flipped to strict.
+        from types import SimpleNamespace
+
+        from spectramr.infrastructure.training.strategies.mixins.validation_metric_set import (
+            validation_metric_set,
         )
-        # The mixin's exact-match rule, which the declaration flipped to strict.
-        host = DiffusionTrainingStrategy.__new__(DiffusionTrainingStrategy)
-        assert host._registry_backed_validation_metrics(
-            ["psnr", "ensemble_std_mean", "val_empirical_coverage_mean"]
-        ) == ["psnr"]
-        with pytest.raises(ValueError, match="neither registered nor emitted"):
-            host._registry_backed_validation_metrics(["val_nmse"])
+
+        def scored(compute: list[str]) -> tuple[str, ...]:
+            cfg = SimpleNamespace(
+                validation=SimpleNamespace(scoring=SimpleNamespace(compute=compute))
+            )
+            return validation_metric_set(cfg, DiffusionTrainingStrategy).registry
+
+        assert scored(["psnr", "ensemble_std_mean", "val_empirical_coverage_mean"]) == ("psnr",)
+        with pytest.raises(ValueError, match="no registered metric and no emitted key"):
+            scored(["val_nmse"])
 
 
 # ===========================================================================
@@ -3778,7 +3924,7 @@ def _loss_site_tree(name: str, cls_name: str = "DiffusionTrainingStrategy"):
     # An inherited method would hand back `base.py`'s source under the subclass's
     # name -- auditing the same bytes twice and counting it as coverage.
     assert name in vars(cls), f"{cls_name} does not define {name}; the site moved"
-    return ast.parse(textwrap.dedent(inspect.getsource(getattr(cls, name))))
+    return ast.parse(textwrap.dedent(method_source(getattr(cls, name))))
 
 
 def _named_losses(tree) -> set[str]:
@@ -3917,7 +4063,7 @@ class TestTheProductionPathCallsTheSSOT:
 _KSPACE_ARM_DIR = (
     Path(__file__).resolve().parents[5] / "experiments" / "inprogress" / "kspace_filling"
 )
-_KSPACE_ARMS = sorted(p.relative_to(_KSPACE_ARM_DIR) for p in _KSPACE_ARM_DIR.rglob("*.yaml"))
+_KSPACE_ARMS = sorted(p.relative_to(_KSPACE_ARM_DIR) for p in tracked_yamls(_KSPACE_ARM_DIR))
 
 
 @pytest.mark.unit
@@ -4002,7 +4148,7 @@ def test_the_loss_computer_call_forwards_the_measurement() -> None:
     The helper above can be correct while the measurement never reaches a loss.
     Read the real call site rather than trusting that it was edited.
     """
-    source = inspect.getsource(DiffusionTrainingStrategy._compute_losses_impl)
+    source = method_source(DiffusionTrainingStrategy._compute_losses_impl)
     call = next(
         node
         for node in ast.walk(ast.parse(textwrap.dedent(source)))
@@ -4049,13 +4195,15 @@ def test_cold_validation_hands_each_chunk_its_own_slice_of_this_batchs_smaps(
     training forward. And ``_forward_chunked`` sliced only the input and the
     timesteps, so chunk 2 of a split batch met full-batch masks and measurements.
     """
-    from spectramr.infrastructure.training.strategies import diffusion as diffusion_mod
 
     batch, chunk = 4, 2
     maps = torch.randn(batch, 1, 8, 8, dtype=torch.complex64)
-    monkeypatch.setattr(diffusion_mod, "estimate_smaps_calibrated", lambda *a, **k: maps)
+    patch_everywhere(monkeypatch, "estimate_conditioning_smaps", lambda *a, **k: maps)
 
     mock = _validation_strategy(chunk_size=chunk)
+    mock._smaps_from_measured_input = MethodType(
+        DiffusionTrainingStrategy._smaps_from_measured_input, mock
+    )
     mock._is_cold_diffusion.return_value = True
     mock.config.model = SimpleNamespace(model_type="kspace_cold_diffusion")
     mock.config.validation = SimpleNamespace(
@@ -4115,11 +4263,10 @@ def test_x_diffusion_without_a_horizon_raises_rather_than_sampling_1000_steps():
 
 def test_the_clamp_statistics_reach_the_training_metrics_as_device_tensors():
     """Wiring: the generator's last clip stats land in the loss dict without a host sync."""
-    import inspect
 
     from spectramr.infrastructure.training.strategies.diffusion import DiffusionTrainingStrategy
 
-    src = inspect.getsource(DiffusionTrainingStrategy._compute_losses_impl)
+    src = method_source(DiffusionTrainingStrategy._compute_losses_impl)
     assert '"clip_bind_frac"] = clip_stats[0]' in src
     assert '"clip_overshoot_mean"] = clip_stats[1]' in src
     assert "float(clip_stats" not in src and ".item()" not in src.split("clip_stats = ")[1][:400]
@@ -4144,6 +4291,31 @@ def test_the_t0_probe_drops_the_metrics_a_fully_sampled_mask_leaves_undefined():
     }
     kept = drop_unmeasured_band_metrics(metrics, names)
     assert kept == {"val_psnr": 30.0, "val_hfen": 0.4, "val_zf_psnr": 25.0}
+
+
+def test_the_t0_probe_drops_the_per_target_copies_all_other_reps_pools():
+    """Under val_target_mode all_other_reps each pooled key gains _tgt1/_tgt2 copies; at t=0
+    those were the 16 nan columns the smoke run left behind the non-finite warning."""
+    from spectramr.infrastructure.training.strategies.diffusion import (
+        DiffusionTrainingStrategy,
+        drop_unmeasured_band_metrics,
+    )
+
+    nan = float("nan")
+    metrics = {
+        "val_acquired_bin_nrmse_tgt1": 0.12,
+        "val_acquired_bin_nrmse_tgt2": 0.13,
+        "val_unacquired_bin_nrmse": nan,
+        "val_unacquired_bin_nrmse_tgt1": nan,
+        "val_unacquired_bin_nrmse_tgt2": nan,
+        "val_zf_unacquired_bin_nrmse": nan,
+        "val_null_band_nrmse_outer_tgt2": nan,
+        "val_ring_power_ratio_high_unmeasured_tgt1": nan,
+    }
+    kept = drop_unmeasured_band_metrics(
+        metrics, DiffusionTrainingStrategy._t0_probe_dropped_metrics()
+    )
+    assert kept == {"val_acquired_bin_nrmse_tgt1": 0.12, "val_acquired_bin_nrmse_tgt2": 0.13}
 
 
 def test_the_t0_probe_keeps_the_acquired_bin_error_and_drops_the_rest():
@@ -4278,9 +4450,9 @@ def test_a_generation_error_propagates_instead_of_returning_none() -> None:
 def test_a_missing_prediction_is_not_scored_as_the_failure_sentinel() -> None:
     """#181(a): ``hr_fakes is None`` returned ``{"validation_error": 1.0}``, a
     finite value that let a run with no prediction report success."""
-    src = inspect.getsource(DiffusionTrainingStrategy.validation_step)
+    src = validation_source()
     branch = src[src.index("if self.config.undersampling is None:") :]
-    branch = branch[: branch.index("single_metrics = self._compute_validation_metrics")]
+    branch = branch[: branch.index("single_metrics = score_validation_targets(")]
     assert "raise RuntimeError(" in branch
     assert '"validation_error"' not in branch
 
@@ -4384,15 +4556,7 @@ def _padded_pre_dc_case(n_pad: int):
 
 
 def _pre_dc_term(pre, tgt, mask, acquired) -> torch.Tensor:
-    strategy = MagicMock(spec=DiffusionTrainingStrategy)
-    strategy._loss_dict_reuse = {}
-    strategy.config = SimpleNamespace(
-        losses=SimpleNamespace(reconstruction=SimpleNamespace(lambda_pre_dc_kspace=1.0))
-    )
-    strategy._unsampled_weight = DiffusionTrainingStrategy._unsampled_weight
-    return DiffusionTrainingStrategy._add_pre_dc_fidelity(
-        strategy, torch.zeros(()), (pre, pre), tgt, mask, acquired
-    )
+    return run_pre_dc(pre_dc_strategy(lam_null=1.0), (pre, pre), tgt, mask, acquired)
 
 
 def test_pre_dc_term_ignores_padded_lines_when_acquired_is_given() -> None:
@@ -4400,50 +4564,25 @@ def test_pre_dc_term_ignores_padded_lines_when_acquired_is_given() -> None:
     for n_pad in (4, 12):
         pre, tgt, mask, acq = _padded_pre_dc_case(n_pad)
         assert torch.allclose(_pre_dc_term(pre, tgt, mask, acq), base)
-        # Planted violation: the legacy weight DOES move with the padding.
-        assert not torch.allclose(_pre_dc_term(pre, tgt, mask, None), base)
+        # Without a declared plane the zero lines are read off the target: same value.
+        assert torch.allclose(_pre_dc_term(pre, tgt, mask, None), base)
+        # Planted violation: the plain (1 - mask) weight DOES move with the padding.
+        w = (1.0 - mask).expand_as(pre)
+        assert not torch.allclose((w * (pre - tgt).abs()).sum() / w.sum(), base)
 
 
-def test_pre_dc_term_without_acquired_is_the_legacy_value() -> None:
-    pre, tgt, mask, _ = _padded_pre_dc_case(6)
+def test_pre_dc_term_without_acquired_on_a_fully_written_target_is_the_plain_weight() -> None:
+    pre, tgt, mask, _ = _padded_pre_dc_case(0)
     w = (1.0 - mask).expand_as(pre)
     expected = (w * (pre - tgt).abs()).sum() / w.sum()
     assert torch.allclose(_pre_dc_term(pre, tgt, mask, None), expected)
 
 
-def test_unsampled_weight_counts_only_acquired_and_unkept_bins() -> None:
-    pre, _, mask, acq = _padded_pre_dc_case(5)
-    w =DiffusionTrainingStrategy._unsampled_weight(mask, pre, acq)
-    assert w is not None
-    # 8 unkept acquired lines x 8 rows; the 5 padded columns carry no weight.
-    assert float(w.sum()) == 8 * 8
-    assert float(w[..., 16:].sum()) == 0.0
-
-
-def test_unsampled_weight_returns_none_when_acquired_lines_are_all_kept() -> None:
-    """Identity rung on padded data: the helper reports no unmeasured bins (the caller decides)."""
-    pre, _, _, acq = _padded_pre_dc_case(5)
-    full = acq.clone()
-    assert DiffusionTrainingStrategy._unsampled_weight(full, pre, acq) is None
-
-
 def _pre_dc_terms_at_identity(lam_acquired: float) -> dict:
     """Both pre-DC terms on a padded plane whose every acquirable line is kept (t=0)."""
     pre, tgt, _, acq = _padded_pre_dc_case(5)
-    strategy = MagicMock(spec=DiffusionTrainingStrategy)
-    strategy._loss_dict_reuse = {}
-    strategy.config = SimpleNamespace(
-        losses=SimpleNamespace(
-            reconstruction=SimpleNamespace(
-                lambda_pre_dc_kspace=1.0, lambda_pre_dc_acquired=lam_acquired
-            )
-        )
-    )
-    strategy._unsampled_weight = DiffusionTrainingStrategy._unsampled_weight
-    strategy._acquired_weight = DiffusionTrainingStrategy._acquired_weight
-    DiffusionTrainingStrategy._add_pre_dc_fidelity(
-        strategy, torch.zeros(()), (pre + 1.0, pre + 1.0), tgt, acq.clone(), acq
-    )
+    strategy = pre_dc_strategy(lam_null=1.0, lam_acquired=lam_acquired)
+    run_pre_dc(strategy, (pre + 1.0, pre + 1.0), tgt, acq.clone(), acq)
     return strategy._loss_dict_reuse
 
 
@@ -4477,16 +4616,14 @@ def test_acquired_plane_of_lifts_the_process_lines_and_is_none_without_a_line_ax
 
 
 @pytest.mark.parametrize("container", ["training_batch", "dict"])
-def test_cold_validation_calibrates_coil_maps_from_the_target(monkeypatch, container) -> None:
-    """Validation's maps come from ``target_batch`` whatever ``batch_data`` carries.
+def test_cold_validation_calibrates_coil_maps_from_the_input(monkeypatch, container) -> None:
+    """Validation's maps come from ``input_batch`` whatever ``batch_data`` carries.
 
-    Production hands a ``TrainingBatch``, which the old ``isinstance(batch_data,
-    dict)`` read of a ``kspace`` alias never matched; the target was what every run
-    calibrated from. PLANTED: the deleted branch would calibrate the ``dict`` case
-    from the alias instead.
+    The source training conditions on, so a checkpoint is graded with the maps it
+    trained with. PLANTED: the target and the ``kspace`` alias are distinct tensors,
+    so a calibration from either fails the identity check.
     """
     from spectramr.data.batch_types import TrainingBatch
-    from spectramr.infrastructure.training.strategies import diffusion as diffusion_mod
 
     batch = 2
     seen: list[torch.Tensor] = []
@@ -4495,8 +4632,11 @@ def test_cold_validation_calibrates_coil_maps_from_the_target(monkeypatch, conta
         seen.append(acs)
         return torch.ones(batch, 1, 8, 8, dtype=torch.complex64)
 
-    monkeypatch.setattr(diffusion_mod, "estimate_smaps_calibrated", _estimate)
+    patch_everywhere(monkeypatch, "estimate_conditioning_smaps", _estimate)
     mock = _validation_strategy(chunk_size=batch)
+    mock._smaps_from_measured_input = MethodType(
+        DiffusionTrainingStrategy._smaps_from_measured_input, mock
+    )
     mock._is_cold_diffusion.return_value = True
     mock.config.model = SimpleNamespace(model_type="kspace_cold_diffusion")
     mock.config.validation = SimpleNamespace(
@@ -4514,16 +4654,17 @@ def test_cold_validation_calibrates_coil_maps_from_the_target(monkeypatch, conta
         batch_data = {"kspace": alias}
     else:
         batch_data = TrainingBatch(input=target, target=target, metadata={"kspace": alias})
+    measured = torch.randn(batch, 2, 8, 8)
     DiffusionTrainingStrategy._generate_validation_prediction(
         mock,
-        input_batch=target.clone(),
+        input_batch=measured,
         target_batch=target,
         timestep=torch.ones(batch, dtype=torch.long),
         batch_data=batch_data,
         kwargs={},
     )
     (acs,) = seen
-    assert torch.equal(acs, torch.complex(target[:, :1], target[:, 1:]))
+    assert acs is measured
 
 
 class TestValidationLossesScoreTrainingUnits:
@@ -4538,10 +4679,7 @@ class TestValidationLossesScoreTrainingUnits:
 
     @staticmethod
     def _method_tree() -> ast.FunctionDef:
-        src = textwrap.dedent(
-            inspect.getsource(DiffusionTrainingStrategy._compute_validation_metrics)
-        )
-        return ast.parse(src).body[0]
+        return merged_function_tree(*METRICS_STAGES)
 
     def test_loss_operands_are_bound_before_decompression(self) -> None:
         fn = self._method_tree()
@@ -4640,7 +4778,7 @@ def test_training_metrics_score_decompressed_denormalised_kspace(monkeypatch) ->
     import torch
 
     import spectramr.infrastructure.training.utils.kspace_view as kv
-    from spectramr.data.transforms.normalization import compress_kspace_log
+    from spectramr.data.normalization.kspace_log import compress_kspace_log
     from spectramr.infrastructure.training.strategies.diffusion import DiffusionTrainingStrategy
 
     monkeypatch.setattr(kv, "log_scaling_enabled", lambda _cfg: True)
@@ -4655,9 +4793,14 @@ def test_training_metrics_score_decompressed_denormalised_kspace(monkeypatch) ->
             data=SimpleNamespace(processing=SimpleNamespace(enable_kspace_normalization=True))
         ),
     )
-    got_pred, got_target = DiffusionTrainingStrategy._training_metric_inputs(
+    got_pred, got_target, physical_units = DiffusionTrainingStrategy._training_metric_inputs(
         stub, compress_kspace_log(pred, channel_dim=1), compress_kspace_log(target, channel_dim=1)
     )
+    assert physical_units is True
+    # The flag is read by the mixin's scorer, which the strategy does not override.
+    from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import MetricsMixin
+
+    assert DiffusionTrainingStrategy._compute_training_metrics is MetricsMixin._compute_training_metrics
     s = scale.view(-1, 1, 1, 1)
     torch.testing.assert_close(got_target, target * s, rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(got_pred, pred * s, rtol=1e-4, atol=1e-4)
@@ -4687,7 +4830,10 @@ def test_latent_training_metrics_score_the_decoded_image_not_latent_noise() -> N
     stub._decode_latent_metric_pair = MethodType(
         DiffusionTrainingStrategy._decode_latent_metric_pair, stub
     )
-    got_pred, got_target = DiffusionTrainingStrategy._training_metric_inputs(stub, eps, eps)
+    got_pred, got_target, physical_units = DiffusionTrainingStrategy._training_metric_inputs(
+        stub, eps, eps
+    )
+    assert physical_units is False
     assert got_pred.shape == (2, 1, 64, 64)
     torch.testing.assert_close(got_target, image_target)
     torch.testing.assert_close(got_pred, image_target, rtol=1e-4, atol=1e-4)
@@ -4749,7 +4895,7 @@ def test_the_output_snapshot_extras_are_deferred_and_name_their_rung():
     """Wiring: the model_output_dc emitter passes callables, so no sync runs unless written."""
     from spectramr.infrastructure.training.strategies.diffusion import DiffusionTrainingStrategy
 
-    src = inspect.getsource(DiffusionTrainingStrategy._compute_losses_impl)
+    src = method_source(DiffusionTrainingStrategy._compute_losses_impl)
     assert '"timesteps": lambda: timesteps.detach().flatten().tolist()' in src
     assert "lambda: self._snapshot_realised_acceleration(" in src
 
@@ -4794,13 +4940,12 @@ def test_cascade_val_8x_is_emitted_for_the_8x_rung_on_the_first_batch_under_val_
 
 def test_cascade_val_8x_is_gated_to_the_8x_first_batch_before_the_metrics_pop_the_rung():
     """Gate and ordering are wiring: the rung state is read before _compute_validation_metrics pops it."""
-    from spectramr.infrastructure.training.strategies.diffusion import DiffusionTrainingStrategy
 
-    src = inspect.getsource(DiffusionTrainingStrategy.validation_step)
+    src = validation_source()
     assert "if accel == 8 and not _is_heldout and batch_idx == 0:" in src
     assert 'with self.snapshot_source("val"):' in src
     emit = src.index("self._emit_cascade_val_snapshot(")
-    assert emit < src.index("level_metrics = self._compute_validation_metrics(")
+    assert emit < src.index("level_metrics = score_validation_targets(")
 
 
 def test_cascade_val_8x_records_only_inside_a_snapshot_step(tmp_path):
@@ -4818,3 +4963,896 @@ def test_cascade_val_8x_records_only_inside_a_snapshot_step(tmp_path):
     with st.active(trace):
         s._emit_cascade_val_snapshot(hr, torch.rand(1, 1, 4, 8), accel=8, timestep=3)
     assert [(x.group, x.name) for x in trace.stages] == [("strategy", "cascade_val_8x")]
+
+
+class TestCommittedMeasurementNoiseSigma:
+    """``_measurement_noise_sigma``: the committed noise level, per sample, in the model's units."""
+
+    @staticmethod
+    def _strategy(source: str, dataset_type: str = "m4raw", out_channels: int = 8):
+        return SimpleNamespace(
+            config=SimpleNamespace(
+                physics=SimpleNamespace(data_consistency=SimpleNamespace(noise_sigma_source=source)),
+                data=SimpleNamespace(dataset_type=dataset_type),
+            ),
+            generator_model=SimpleNamespace(out_channels=out_channels),
+        )
+
+    def test_the_estimate_source_derives_nothing(self) -> None:
+        got = DiffusionTrainingStrategy._measurement_noise_sigma(
+            self._strategy("estimate"), {"kspace_scale": torch.ones(2)}, torch.zeros(2, 8, 4, 4)
+        )
+        assert got is None
+
+    def test_a_volume_scale_follows_its_slices(self) -> None:
+        """Two volumes of three slices: subject-major repeat, as every flatten in the repo orders it."""
+        from spectramr.infrastructure.physics.m4raw_noise import committed_noise_sigma
+
+        got = DiffusionTrainingStrategy._measurement_noise_sigma(
+            self._strategy("committed"), {"kspace_scale": torch.tensor([2.0, 4.0])}, torch.zeros(6, 8, 4, 4)
+        )
+        expected = committed_noise_sigma(torch.tensor([2.0, 2.0, 2.0, 4.0, 4.0, 4.0]), 4, "m4raw")
+        torch.testing.assert_close(got, expected)
+
+    def test_a_non_m4raw_dataset_is_refused(self) -> None:
+        """PLANTED: a 4-coil fastMRI arm would otherwise get the M4Raw covariance."""
+        with pytest.raises(ValueError, match="measured on M4Raw"):
+            DiffusionTrainingStrategy._measurement_noise_sigma(
+                self._strategy("committed", "fastmri_brain"),
+                {"kspace_scale": torch.ones(2)},
+                torch.zeros(2, 8, 4, 4),
+            )
+
+    def test_a_batch_without_kspace_scale_raises(self) -> None:
+        with pytest.raises(ValueError, match="no kspace_scale"):
+            DiffusionTrainingStrategy._measurement_noise_sigma(
+                self._strategy("committed"), {}, torch.zeros(2, 8, 4, 4)
+            )
+
+    def test_an_arm_without_a_physics_block_derives_nothing(self) -> None:
+        """PLANTED: ``fit(paradigm='diffusion')`` builds no physics block; #3576 read
+        ``config.physics.data_consistency`` unguarded and every training step raised."""
+        host = SimpleNamespace(config=SimpleNamespace(physics=None, model=None))
+        got = DiffusionTrainingStrategy._measurement_noise_sigma(
+            host, {"kspace_scale": torch.ones(2)}, torch.zeros(2, 8, 4, 4)
+        )
+        assert got is None
+
+    def test_a_model_kwargs_source_is_read_as_the_generator_reads_it(self) -> None:
+        """With no physics block the generator takes the source from model_kwargs; so does this."""
+        host = SimpleNamespace(
+            config=SimpleNamespace(
+                physics=None,
+                model=SimpleNamespace(model_kwargs={"dc_noise_sigma_source": "committed"}),
+                data=SimpleNamespace(dataset_type="m4raw"),
+            )
+        )
+        with pytest.raises(ValueError, match="no kspace_scale"):
+            DiffusionTrainingStrategy._measurement_noise_sigma(host, {}, torch.zeros(2, 8, 4, 4))
+
+    def test_the_level_comes_from_the_one_owner(self, monkeypatch) -> None:
+        """PLANTED: training called committed_noise_sigma itself, a second sigma owner."""
+        from spectramr.infrastructure.physics import coil_basis
+
+        sentinel = torch.tensor([7.0, 7.0])
+        calls = []
+        monkeypatch.setattr(
+            coil_basis, "measurement_noise_sigma", lambda *args: calls.append(args) or sentinel
+        )
+        got = DiffusionTrainingStrategy._measurement_noise_sigma(
+            self._strategy("committed"), {"kspace_scale": torch.ones(2)}, torch.zeros(2, 8, 4, 4)
+        )
+        assert torch.equal(got, sentinel)
+        assert calls[0][0] == "committed" and calls[0][2] == 4
+
+    def test_whitened_is_unit_noise_over_the_batch_scale(self) -> None:
+        got = DiffusionTrainingStrategy._measurement_noise_sigma(
+            self._strategy("whitened", "fastmri_brain", out_channels=26),
+            {"kspace_scale": torch.tensor([2.0, 4.0])},
+            torch.zeros(2, 26, 4, 4),
+        )
+        assert torch.equal(got, torch.tensor([0.5, 0.25]))
+
+    def test_training_kwargs_carry_it_to_the_generator(self) -> None:
+        mock = MagicMock()
+        mock._current_smaps = None
+        del mock.prior_model
+        mock.config = SimpleNamespace(
+            undersampling=None,
+            physics=SimpleNamespace(data_consistency=SimpleNamespace(noise_sigma_source="committed")),
+            data=SimpleNamespace(dataset_type="m4raw"),
+        )
+        mock.generator_model = SimpleNamespace(out_channels=8)
+        mock._measurement_noise_sigma = lambda b, m: DiffusionTrainingStrategy._measurement_noise_sigma(
+            mock, b, m
+        )
+        inp = torch.randn(2, 8, 8, 8)
+        kw = DiffusionTrainingStrategy._build_generator_kwargs(
+            mock,
+            is_cold_diffusion=True,
+            is_latent_diffusion=False,
+            input_batch=inp,
+            target_batch=inp,
+            batch_data={"kspace_scale": torch.tensor([1.0, 2.0])},
+            mask=None,
+        )
+        assert kw["measurement_noise_sigma"].shape == (2,)
+
+
+@pytest.mark.parametrize("rung", ["2x", "4x", "8x", "16x", "32x"])
+def test_selection_guard_excess_resolves_at_any_guarded_rung(rung):
+    """The per-rung guard column is declared once, bare; validation writes it at every rung."""
+    from spectramr.infrastructure.training.strategies.diffusion import DiffusionTrainingStrategy
+    from spectramr.infrastructure.validation.witness.checks.validation_metric_checks import (
+        unresolved_metric_names,
+    )
+
+    emitted = DiffusionTrainingStrategy.capabilities.emitted_metrics
+    assert "val_selection_guard_excess" in emitted
+    assert not any(k.startswith("val_selection_guard_excess_") for k in emitted)
+    keys = _diffusion_written_keys(["psnr"], levels=(2, 4, 8, 16, 32))
+    assert unresolved_metric_names([f"val_selection_guard_excess_{rung}"], keys) == []
+
+
+class TestHallucinationProbeRung:
+    """The hallucination probe samples from the rung the input sits at."""
+
+    def test_the_hallucination_probe_samples_from_the_degraded_rung(self, monkeypatch):
+        """PLANTED: the probe's reverse loop started at T-1 while its input sat at the rung."""
+        import spectramr.core.metrics.hallucination_test as ht
+
+        st = object.__new__(DiffusionTrainingStrategy)
+        st.config = SimpleNamespace(
+            validation=SimpleNamespace(
+                gates=SimpleNamespace(hallucination_test=SimpleNamespace(enabled=True, interval_validations=1))
+            )
+        )
+        st._validation_events = 1
+        heads: list = []
+        st._generate_validation_prediction = lambda *a, **kw: heads.append(kw.get("start_timestep"))
+        monkeypatch.setattr(
+            ht,
+            "run_hallucination_test",
+            lambda predict, target, **kw: (predict(target), {"hallucination_preservation_index": 1.0})[1],
+        )
+        x = torch.zeros(1, 2, 4, 4)
+        st._maybe_hallucination_metrics(x, x, torch.full((1,), 6), None, {}, start_timestep=6)
+        assert heads == [6]
+
+
+def test_a_cold_rung_stamps_the_checksum_of_the_input_it_masked() -> None:
+    """The validation-input fingerprint is taken where the rung's input is built (rule 16)."""
+    import contextlib
+
+    from spectramr.core.validation_fingerprint import input_checksum
+
+    mock = _validation_strategy()
+    mock._is_cold_diffusion.return_value = True
+    mask = torch.zeros(1, 1, 8, 8)
+    mask[..., ::2] = 1.0
+    mock.generate_and_process_mask.return_value = mask
+    mock._apply_masking_and_verify.side_effect = lambda x, m, verify=False: x * m
+    mock._measurement_noise_sigma.return_value = None
+    mock._acquired_plane_of.return_value = None
+    inp = torch.randn(1, 1, 8, 8)
+    # The mock config stops the method after masking (no sampling block); the stamp is set before.
+    with contextlib.suppress(AttributeError):
+        DiffusionTrainingStrategy._generate_validation_prediction(
+            mock,
+            input_batch=inp,
+            target_batch=torch.zeros(1, 1, 8, 8),
+            timestep=torch.tensor([1]),
+            batch_data=None,
+            kwargs={},
+        )
+    stamped = mock._rung_input_fingerprint
+    assert isinstance(stamped, torch.Tensor)
+    assert int(stamped) == int(input_checksum(inp * mask, mask))
+    assert int(stamped) != int(input_checksum(inp * (1 - mask), 1 - mask))
+def test_diffusion_declares_that_its_train_step_applies_the_target_chain() -> None:
+    from spectramr.infrastructure.training.strategies.diffusion import DiffusionTrainingStrategy
+
+    assert DiffusionTrainingStrategy.__dict__.get("applies_pre_loss_target") is True
+
+
+def test_diffusion_validation_applies_declared_chains_before_the_scale() -> None:
+    """Validation feeds the generator the tensors base.train_step fits: chain applied, not raw."""
+    st = object.__new__(DiffusionTrainingStrategy)
+    st.adapter_chains = {"pre_model": [lambda x: x * 2], "pre_loss_target": [lambda x: x + 1]}
+    st.config = SimpleNamespace(
+        model=SimpleNamespace(in_channels=2),
+        data=SimpleNamespace(processing=SimpleNamespace(enable_kspace_normalization=False)),
+    )
+    st.env = SimpleNamespace(generator=torch.nn.Identity())
+    st.device = torch.device("cpu")
+    x = torch.ones(1, 2, 4, 4)
+    y = torch.zeros(1, 2, 4, 4)
+    input_out, target_out, _ = st._prepare_validation_data(None, x, y, None)
+    assert torch.equal(input_out, x * 2)
+    assert torch.equal(target_out, y + 1)
+
+
+def test_diffusion_refuses_declared_chain_on_repetition_fused_generator_at_construction() -> None:
+    from spectramr.config.schemas.adapters import AdaptersConfigSchema
+
+    st = object.__new__(DiffusionTrainingStrategy)
+    st.env = SimpleNamespace(generator=SimpleNamespace(rep_fusion=torch.nn.Identity()))
+    st.config = SimpleNamespace(
+        adapters=AdaptersConfigSchema.model_validate({"pre_model": [{"name": "fft_image_to_kspace"}]})
+    )
+    with pytest.raises(ValueError, match="repetition fusion"):
+        st._build_adapter_chains()
+
+
+def test_diffusion_without_repetition_fusion_builds_the_declared_chain() -> None:
+    from spectramr.config.schemas.adapters import AdaptersConfigSchema
+
+    st = object.__new__(DiffusionTrainingStrategy)
+    st.env = SimpleNamespace(generator=SimpleNamespace())
+    st.config = SimpleNamespace(
+        adapters=AdaptersConfigSchema.model_validate({"pre_model": [{"name": "fft_image_to_kspace"}]})
+    )
+    st._build_adapter_chains()
+    assert len(st.adapter_chains["pre_model"]) == 1
+
+
+def test_diffusion_refuses_declared_chain_with_an_adversarial_discriminator_at_construction() -> None:
+    from spectramr.config.schemas.adapters import AdaptersConfigSchema
+
+    st = object.__new__(DiffusionTrainingStrategy)
+    st.env = SimpleNamespace(generator=SimpleNamespace(), discriminator=torch.nn.Identity())
+    st.config = SimpleNamespace(
+        adapters=AdaptersConfigSchema.model_validate({"pre_model": [{"name": "fft_image_to_kspace"}]})
+    )
+    with pytest.raises(ValueError, match="adversarial"):
+        st._build_adapter_chains()
+
+
+def _r1_diffusion_stub(
+    gan: dict, *, discriminator: object, extra: dict | None = None, zero_stage: int | None = None
+) -> object:
+    from spectramr.config.schemas.loss import LossConfigSchema
+
+    st = object.__new__(DiffusionTrainingStrategy)
+    losses = LossConfigSchema.model_validate({"gan": gan, **(extra or {})})
+    parallel = None
+    if zero_stage is not None:
+        parallel = SimpleNamespace(
+            strategy="deepspeed", deepspeed=SimpleNamespace(zero_stage=zero_stage)
+        )
+    st.config = SimpleNamespace(losses=losses, parallel=parallel)
+    st.env = SimpleNamespace(config=st.config, discriminator=discriminator)
+    return st
+
+
+def test_diffusion_accepts_an_r1_request_its_discriminator_step_applies() -> None:
+    assert DiffusionTrainingStrategy.__dict__["applies_r1"] is True
+    gan = {"enable_r1": True, "lambda_r1": 1.0, "r1_interval": 16}
+    _r1_diffusion_stub(gan, discriminator=torch.nn.Identity())._refuse_unapplied_r1()
+    _r1_diffusion_stub({"enable_r1": False}, discriminator=None)._refuse_unapplied_r1()
+    _r1_diffusion_stub(gan, discriminator=torch.nn.Identity(), zero_stage=0)._refuse_unapplied_r1()
+
+
+def test_diffusion_refuses_r1_under_deepspeed_zero_sharding() -> None:
+    from spectramr.domain.exceptions import ConfigurationError
+
+    gan = {"enable_r1": True, "lambda_r1": 1.0, "r1_interval": 16}
+    with pytest.raises(ConfigurationError, match="ZeRO stage 2"):
+        _r1_diffusion_stub(gan, discriminator=torch.nn.Identity(), zero_stage=2)._refuse_unapplied_r1()
+
+
+@pytest.mark.parametrize(
+    ("gan", "discriminator", "extra", "reason"),
+    [
+        ({"enable_r1": True, "r1_interval": 16}, None, None, "builds no discriminator"),
+        ({"enable_r1": True, "r1_interval": 0}, torch.nn.Identity(), None, "r1_interval is 0"),
+        (
+            {},
+            torch.nn.Identity(),
+            {
+                "policy": {"output_domain": "image"},
+                "image_losses": [{"name": "r1_regularization", "weight": 1.0}],
+            },
+            "only losses.gan.enable_r1",
+        ),
+    ],
+)
+def test_diffusion_refuses_an_r1_request_its_discriminator_step_cannot_apply(
+    gan: dict, discriminator: object, extra: dict | None, reason: str
+) -> None:
+    from spectramr.domain.exceptions import ConfigurationError
+
+    with pytest.raises(ConfigurationError, match=reason):
+        _r1_diffusion_stub(gan, discriminator=discriminator, extra=extra)._refuse_unapplied_r1()
+
+
+def test_a_declared_output_clamp_is_refused_by_the_diffusion_strategies() -> None:
+    """The knob has no clamp site here, so a declared ``true`` must not train silently."""
+    import inspect
+    from types import SimpleNamespace
+
+    from spectramr.domain.exceptions import ConfigurationError
+    from spectramr.infrastructure.training.strategies import diffusion
+    from spectramr.infrastructure.training.strategies.diffusion import initialise
+
+    def _config(value: object) -> SimpleNamespace:
+        block = SimpleNamespace(enforce_output_range=value)
+        return SimpleNamespace(training=SimpleNamespace(diffusion=block))
+
+    with pytest.raises(ConfigurationError, match="enforce_output_range"):
+        diffusion.refuse_output_range_clamp(_config(True))
+    diffusion.refuse_output_range_clamp(_config(False))
+    init = inspect.getsource(initialise.initialise)
+    assert "refuse_output_range_clamp(self.config)" in init
+
+
+def test_non_cold_validation_draws_are_pinned_per_batch_and_leave_the_rng_alone() -> None:
+    """The legacy sampler's noise comes from the global RNG; two passes must see the same draw."""
+    seen = []
+    mock = _validation_strategy()
+    mock.q_sample.side_effect = lambda x, t, noise: seen.append(noise.clone()) or x
+
+    def drive(batch_idx):
+        DiffusionTrainingStrategy._generate_validation_prediction(
+            mock,
+            input_batch=torch.zeros(1, 1, 8, 8),
+            target_batch=torch.zeros(1, 1, 8, 8),
+            timestep=torch.tensor([1]),
+            batch_data=None,
+            kwargs={"batch_idx": batch_idx},
+        )
+
+    torch.manual_seed(11)
+    before = torch.get_rng_state()
+    drive(3)
+    drive(3)
+    drive(4)
+    assert torch.equal(seen[0], seen[1])
+    assert not torch.equal(seen[0], seen[2])
+    assert torch.equal(torch.get_rng_state(), before)
+
+
+def test_the_diffusion_train_step_states_that_it_applies_a_declared_input_chain() -> None:
+    """It delegates to ``base.train_step``; without the flag the base refuses ``pre_model``."""
+    assert DiffusionTrainingStrategy.__dict__["applies_pre_model"] is True
+    assert object.__new__(DiffusionTrainingStrategy).applies_declared_input_chain()
+
+
+def test_only_a_ve_sde_generator_has_its_dc_applied_by_the_strategy() -> None:
+    """The score-SDE engine runs the declared DC; any other generator must own it."""
+    from spectramr.infrastructure.training.strategies.diffusion import DiffusionTrainingStrategy
+
+    applies = DiffusionTrainingStrategy.applies_data_consistency_itself
+    assert applies(None, SimpleNamespace(sde_type="vesde")) is True
+    assert applies(None, SimpleNamespace(sde_type=None)) is False
+    assert applies(None, torch.nn.Conv2d(1, 1, 1)) is False
+
+
+# ---------------------------------------------------------------------------
+# Structural terms are declared: what the computer stacks is what the class owns.
+# ---------------------------------------------------------------------------
+
+_EXPERIMENTS = Path(__file__).resolve().parents[5] / "experiments"
+_LOSS_LISTS = ("image_losses", "kspace_losses", "complex_losses", "latent_losses")
+
+
+class _StubLoss(torch.nn.Module):
+    def forward(self, pred: torch.Tensor, target: torch.Tensor, **_: object) -> torch.Tensor:
+        return (pred - target).abs().mean()
+
+
+def test_every_structural_term_the_diffusion_computer_stacks_is_declared_inline() -> None:
+    """The step-0 sink sees only listed names and the declared ones, so verify-run adds none."""
+    from spectramr.config.settings import TrainingSettings
+    from spectramr.core.step0_probe import LossTermSink, armed
+    from spectramr.infrastructure.training.strategies.loss_folding import declared_inline_losses
+    from spectramr.infrastructure.validation.witness.checks.loss_ownership_checks import (
+        declared_list_entries,
+    )
+    from spectramr.models.losses.computers import UnifiedDiffusionLossComputer
+    from spectramr.models.losses.weights import canonical_loss_name
+
+    settings = TrainingSettings.from_yaml(
+        str(_EXPERIMENTS / "inprogress" / "dummy" / "dummy_latent_diffusion.yaml")
+    )
+    entries = [n for lst in _LOSS_LISTS for n in declared_list_entries(settings, lst)]
+    computer = UnifiedDiffusionLossComputer(settings, torch.device("cpu"))
+    sink = LossTermSink()
+    with armed(sink):
+        for t in (10, 500):  # the reconstruction slot fires only below t = 50
+            x = torch.rand(1, 1, 8, 8, requires_grad=True)
+            computer.compute(
+                x,
+                torch.rand(1, 1, 8, 8),
+                iteration=10**6,
+                losses_dict={n: _StubLoss() for n in entries},
+                timesteps=torch.tensor([t]),
+            )
+    stacked = {canonical_loss_name(o.name) for o in sink.observations}
+    structural = declared_inline_losses(DiffusionTrainingStrategy)
+    # The arm declares no l1, so the fidelity slot is unwired and stacks nothing (#2280).
+    assert structural == {"diffusion", "reconstruction"}
+    assert "diffusion" in stacked
+    assert stacked - {canonical_loss_name(n) for n in entries} <= structural
+
+
+def test_no_corpus_arm_lists_a_diffusion_structural_name() -> None:
+    """Listed nowhere, so declaring the names changes no arm's fold plan or witness verdict."""
+    import yaml
+
+    from spectramr.infrastructure.training.strategies.loss_folding import declared_inline_losses
+    from spectramr.models.losses.weights import canonical_loss_name
+
+    structural = declared_inline_losses(DiffusionTrainingStrategy)
+    loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+    hits = []
+    arms = [*tracked_yamls(_EXPERIMENTS / "inprogress"), *tracked_yamls(_EXPERIMENTS / "active")]
+    for path in sorted(arms):
+        doc = yaml.load(path.read_text(), Loader=loader)
+        losses = doc.get("losses") if isinstance(doc, dict) else None
+        for lst in _LOSS_LISTS if isinstance(losses, dict) else ():
+            for entry in losses.get(lst) or ():
+                name = entry.get("name") if isinstance(entry, dict) else entry
+                if isinstance(name, str) and canonical_loss_name(name) in structural:
+                    hits.append((path.name, lst, name))
+    assert not hits
+
+
+# The k-space validation twin on the cold cascade (held-out operator (d))
+# ---------------------------------------------------------------------------
+
+
+def _twin_cfg(
+    *, diffusion_type="cold", dataset_type="kspace", compute=(), model_type="kspace_cold_diffusion"
+):
+    from spectramr.config.schemas.enums import HeldOutLevelKind  # noqa: F401
+
+    return SimpleNamespace(
+        training=SimpleNamespace(diffusion=SimpleNamespace(type=diffusion_type, sampler="")),
+        model=SimpleNamespace(model_type=model_type),
+        data=SimpleNamespace(dataset_type=dataset_type),
+        validation=SimpleNamespace(scoring=SimpleNamespace(compute=list(compute))),
+    )
+
+
+def test_the_cold_kspace_cascade_serves_the_validation_twin() -> None:
+    from spectramr.config.schemas.enums import HeldOutLevelKind
+
+    twin = HeldOutLevelKind.VALIDATION_TWIN
+    assert DiffusionTrainingStrategy.held_out_level_blocker(_twin_cfg(), twin) is None
+    assert DiffusionTrainingStrategy.dc_measures_loaded_input is True
+
+
+@pytest.mark.parametrize(
+    ("cfg", "match"),
+    [
+        (_twin_cfg(dataset_type="nifti_paired"), "cold_diffusion on a loader serving image"),
+        (
+            _twin_cfg(diffusion_type="ddpm", model_type="unet"),
+            "this arm is diffusion on a loader serving k-space",
+        ),
+        (_twin_cfg(compute=["ring_input_noise_gain_mid1_measured"]), "heldout_a"),
+    ],
+)
+def test_the_validation_twin_is_refused_off_the_cold_kspace_cascade(cfg, match) -> None:
+    from spectramr.config.schemas.enums import HeldOutLevelKind
+
+    why = DiffusionTrainingStrategy.held_out_level_blocker(cfg, HeldOutLevelKind.VALIDATION_TWIN)
+    assert why is not None and match in why
+
+
+def test_a_subclass_with_its_own_validation_step_does_not_inherit_the_twin_seam() -> None:
+    from spectramr.config.schemas.enums import HeldOutLevelKind
+
+    class _OwnStep(DiffusionTrainingStrategy):
+        def validation_step(self, *args, **kwargs):
+            return {}
+
+    class _Inherits(DiffusionTrainingStrategy):
+        pass
+
+    assert _OwnStep.dc_measures_loaded_input is False and _OwnStep.held_out_restores == ()
+    why = _OwnStep.held_out_level_blocker(_twin_cfg(), HeldOutLevelKind.VALIDATION_TWIN)
+    assert "does not score the loaded input" in why
+    assert _Inherits.held_out_restores == DiffusionTrainingStrategy.held_out_restores
+
+
+def test_every_restored_attribute_is_one_the_strategy_writes() -> None:
+    from ._diffusion_source import package_source
+
+    source = package_source()
+    for name in DiffusionTrainingStrategy.held_out_restores:
+        assert f"self.{name} = " in source or f"self.{name}: " in source, name
+
+
+def test_twin_levels_leave_the_cascade_rows_and_rung_state_in_distribution() -> None:
+    from spectramr.config.schemas.enums import HeldOutLevelKind
+    from spectramr.infrastructure.training.held_out_pass import HeldOutPass
+    from spectramr.infrastructure.training.held_out_twin import TwinFeed
+
+    restored = DiffusionTrainingStrategy.held_out_restores
+
+    class _Cascade:
+        held_out_restores = restored
+        validation_metrics_computer = None
+
+        def __init__(self) -> None:
+            self._last_cascade_rows: list = []
+
+        def step(self, x):
+            self._last_cascade_rows.extend([{"level": float(x.sum())}])
+            for name in restored[1:]:
+                setattr(self, name, x)
+            return {"val_psnr": float(x.sum())}
+
+    stub = _Cascade()
+    x = torch.zeros(1, 1, 4, 4)
+    id_metrics = stub.step(x)
+    rows = stub._last_cascade_rows
+    runner = HeldOutPass(stub, torch.device("cpu"), (1.0, 1.5), HeldOutLevelKind.VALIDATION_TWIN)
+    runner.twin = SimpleNamespace(corrupt=lambda raw, level, *, batch_idx: raw + level)
+    feed = TwinFeed(raw_input=x, batch_idx=0, step_with_input=stub.step)
+    out = runner.run(lambda: {}, id_metrics, runner.rng_state(), feed)
+    assert out["val_psnr_valtwin_x1.5"] == 24.0
+    assert stub._last_cascade_rows is rows and rows == [{"level": 0.0}]
+    assert all(getattr(stub, name) is x for name in restored[1:])
+
+
+def _pin_kspace(line_dim=-1):
+    torch.manual_seed(0)
+    k = fft2c(torch.randn(2, 4, 32, 32, dtype=torch.complex64))
+    if line_dim == -1:
+        k[..., 1::3] = 0
+    else:
+        k[..., 1::3, :] = 0
+    return k
+
+
+@pytest.mark.parametrize("line_dim", [-1, -2])
+def test_a_twin_level_keeps_batch_zero_on_its_rung(line_dim) -> None:
+    from spectramr.core.acquired_lines import acquired_lines
+    from spectramr.infrastructure.physics.measurement_corruption import corrupt_kspace
+    from spectramr.infrastructure.training import held_out_pass
+    from spectramr.infrastructure.training.strategies.diffusion.twin import _pin_twin_rung
+
+    k = _pin_kspace(line_dim)
+    mask = (k.abs().sum(1, keepdim=True) != 0).float()
+    pins: dict = {}
+    _pin_twin_rung(pins, 8.0, mask, acquired_lines(k, line_dim))
+    corrupted = corrupt_kspace(k, lambda image: image + 0.1 * torch.randn_like(image))
+    token = held_out_pass._ACTIVE.set(True)
+    try:
+        moved = (corrupted.abs().sum(1, keepdim=True) != 0).float()
+        _pin_twin_rung(pins, 8.0, moved, acquired_lines(corrupted, line_dim))
+        # Planted: a corruption that writes an unacquired line moves the rung.
+        leaked = fft2c(torch.randn_like(k))
+        with pytest.raises(RuntimeError, match=r"rung R=8 moved"):
+            _pin_twin_rung(pins, 8.0, mask, acquired_lines(leaked, line_dim))
+    finally:
+        held_out_pass._ACTIVE.reset(token)
+
+
+def test_held_out_acceleration_rungs_are_skipped_inside_a_twin_level() -> None:
+    source = class_source()
+    guard = source.index("if not held_out_active():")
+    assert source.index("self._held_out_acceleration_points()") - guard < 200
+
+
+def _timestep_host(model: torch.nn.Module, horizon: int = 8):
+    from spectramr.infrastructure.training.utils.metric_windows import TimestepBinnedError
+
+    host = DiffusionTrainingStrategy.__new__(DiffusionTrainingStrategy)
+    host.env = SimpleNamespace(generator=model)
+    host._timestep_window = TimestepBinnedError(horizon, "cpu")
+    return host
+
+
+@pytest.mark.unit
+def test_per_timestep_error_lands_in_the_rung_bin() -> None:
+    host = _timestep_host(torch.nn.Conv2d(1, 1, 1))
+    pred, target = torch.zeros(3, 1, 2, 2), torch.ones(3, 1, 2, 2)
+    target[1] *= 2.0
+    host._record_timestep_error((pred, target), torch.tensor([5, 5, 0]))
+    got = [v.item() for v in host._timestep_window.drain().values()]
+    assert got[0] == 1.0 and got[5] == pytest.approx(2.5)
+    assert all(math.isnan(v) for i, v in enumerate(got) if i not in (0, 5))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("pair_shapes", "timesteps"),
+    [
+        (((3, 1, 2, 2), (3, 1, 2, 2)), None),
+        (((3, 1, 2, 2), (3, 1, 2, 2)), torch.tensor([0.1, 0.2, 0.3])),
+        (((3, 1, 2, 2), (3, 1, 2, 2)), torch.tensor([1, 2])),
+        (((3, 1, 2, 2), (3, 1, 2, 2, 1)), torch.tensor([1, 2, 3])),
+    ],
+    ids=["none", "float", "count", "shape"],
+)
+def test_unbinnable_inputs_skip_with_one_warning_and_never_raise(pair_shapes, timesteps) -> None:
+    host = _timestep_host(torch.nn.Conv2d(1, 1, 1))
+    pair = tuple(torch.zeros(s) for s in pair_shapes)
+    host._record_timestep_error(pair, timesteps)
+    assert host._timestep_window_skip_warned
+    assert all(math.isnan(v.item()) for v in host._timestep_window.drain().values())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("mode", ["eval", "no_grad"])
+def test_the_timestep_window_ignores_eval_and_no_grad_steps(mode: str) -> None:
+    model = torch.nn.Conv2d(1, 1, 1)
+    host = _timestep_host(model)
+    pair, ts = (torch.zeros(2, 1, 2, 2), torch.ones(2, 1, 2, 2)), torch.tensor([1, 1])
+    if mode == "eval":
+        model.eval()
+        host._record_timestep_error(pair, ts)
+    else:
+        with torch.no_grad():
+            host._record_timestep_error(pair, ts)
+    assert math.isnan(host._timestep_window.drain()[host._timestep_window.columns[1]].item())
+    model.train()
+    host._record_timestep_error(pair, ts)
+    assert host._timestep_window.drain()[host._timestep_window.columns[1]].item() == 1.0
+
+
+@pytest.mark.unit
+def test_recording_the_timestep_error_leaves_losses_and_weights_bit_identical() -> None:
+    def run(record: bool) -> list[torch.Tensor]:
+        torch.manual_seed(0)
+        model = torch.nn.Conv2d(2, 2, 3, padding=1)
+        host = _timestep_host(model, horizon=100)
+        opt = torch.optim.SGD(model.parameters(), lr=0.1)
+        x, target = torch.randn(4, 2, 8, 8), torch.randn(4, 2, 8, 8)
+        out = []
+        for _ in range(2):
+            opt.zero_grad(set_to_none=True)
+            pred = model(x)
+            if record:
+                host._record_timestep_error((pred, target), torch.randint(0, 100, (4,)))
+            else:
+                torch.randint(0, 100, (4,))  # same RNG draw as the recording run
+            loss = torch.nn.functional.mse_loss(pred, target)
+            loss.backward()
+            opt.step()
+            out.append(loss.detach())
+        return out + [p.detach().clone() for p in model.parameters()]
+
+    for a, b in zip(run(True), run(False), strict=True):
+        assert torch.equal(a, b)
+
+
+# --- noise_cov in the cold-diffusion scoring frame ----------------------------------
+def _noise_cov_host(names: list[str], source: str = "whitened", coils: int = 1) -> MagicMock:
+    """The real ``_compute_validation_metrics`` on a scaled, linear arm."""
+    from spectramr.config.schemas.data import DataProcessingConfigSchema
+    from spectramr.core.metrics.computer import ValidationMetricsComputer
+    from spectramr.core.metrics.types import MetricSpec, ValidationMetricsConfig
+    from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import MetricsMixin
+
+    mock = MagicMock()
+    mock.config = SimpleNamespace(
+        validation=SimpleNamespace(
+            scoring=SimpleNamespace(
+                enable_image_metrics=True,
+                domain="image",
+                output_transform="ifft_sense_adjoint",
+                measurement_maps="off",
+            )
+        ),
+        model=SimpleNamespace(
+            model_type="kspace_cold_diffusion", input_type="kspace", model_kwargs={}
+        ),
+        physics=SimpleNamespace(data_consistency={"noise_sigma_source": source}),
+        data=SimpleNamespace(
+            dataset_type="m4raw",
+            processing=DataProcessingConfigSchema(
+                enable_kspace_normalization=True, enable_log_scaling=False
+            ),
+        ),        metrics=None,
+    )
+    for name in (
+        "_measurement_aware_metrics",
+        "_scoring_noise_covariance",
+        "_scoring_noise_factor",
+        "_measurement_noise_sigma",
+    ):
+        setattr(mock, name, MethodType(getattr(DiffusionTrainingStrategy, name), mock))
+    mock._metric_transform_views = MethodType(MetricsMixin._metric_transform_views, mock)
+    mock._apply_metric_transforms = MethodType(MetricsMixin._apply_metric_transforms, mock)
+    mock._is_cold_diffusion = MagicMock(return_value=True)
+    mock._process_degrades_off_grid = lambda: False
+    for attr in (
+        "_MEASUREMENT_AWARE_METRICS",
+        "_K_SPACE_METRICS",
+        "_PRED_SCALE_WARN_FRACTION",
+        "_ZF_BASELINE_METRICS",
+    ):
+        setattr(mock, attr, getattr(DiffusionTrainingStrategy, attr))
+    mock.generator_model = SimpleNamespace(out_channels=2 * coils)
+    mock._select_batch_compatible_smaps = lambda batch: torch.ones(
+        batch, coils, 16, 16, dtype=torch.complex64
+    ) / coils**0.5
+    mock._measure_prediction_scale = lambda pred, target: {
+        "pred_above_target_fraction": 0.0,
+        "target_abs_max": 1.0,
+        "pred_target_scale_ratio": 1.0,
+    }
+    mock._convert_metrics_to_floats = lambda d: d
+    mock.validation_metrics_computer = ValidationMetricsComputer(
+        config=ValidationMetricsConfig(metrics=[MetricSpec.from_name(n) for n in names]),
+        data_range=8.0,
+    )
+    mask = torch.zeros(2, 1, 16, 16)
+    mask[..., ::2, :] = 1.0
+    mock._rung_mask = mask
+    mock._rung_acquired = None
+    mock._ensemble_members = None
+    mock._rung_measured_maps = None
+    mock._rung_gain_proposals = None
+    return mock
+
+
+def _run_noise_cov_host(
+    names: list[str], source: str = "whitened", coils: int = 1, scale_value: float = 3.0
+) -> tuple[dict, MagicMock]:
+    g = torch.Generator().manual_seed(0)
+    shape = (2, coils, 16, 16)
+    k = 0.5 * torch.complex(torch.randn(shape, generator=g), torch.randn(shape, generator=g))
+    target = torch.view_as_real(k).permute(0, 1, 4, 2, 3).reshape(2, 2 * coils, 16, 16)
+    pred = target + 0.1 * torch.randn(target.shape, generator=g)
+    host = _noise_cov_host(names, source, coils)
+    host._zf_measurement = target * host._rung_mask
+    scale = torch.full((2,), scale_value)
+    out = DiffusionTrainingStrategy._compute_validation_metrics(
+        host, pred, target, target, torch.zeros(2, dtype=torch.long), {"kspace_scale": scale}, scale
+    )
+    return out, host
+
+
+def test_cold_diffusion_scores_the_unobservable_fraction_beside_psnr(caplog) -> None:
+    """whitened: sigma 1/scale in model units, so the raw-frame covariance is I."""
+    import logging
+
+    with caplog.at_level(logging.WARNING):
+        alone, _ = _run_noise_cov_host(["psnr"])
+        both, host = _run_noise_cov_host(["psnr", "unobservable_error_fraction"])
+    assert not any("Failed to compute" in r.message for r in caplog.records)
+    assert both["val_psnr"] == pytest.approx(alone["val_psnr"], rel=1e-6)
+    value = float(both["val_unobservable_error_fraction"])
+    assert math.isfinite(value) and 0.0 < value < 1.0
+    torch.testing.assert_close(
+        host._scoring_noise_cov, torch.eye(1, dtype=torch.complex64).expand(2, 1, 1)
+    )
+
+
+def test_cold_diffusion_scores_the_output_fraction_only_when_declared() -> None:
+    alone, _ = _run_noise_cov_host(["psnr"])
+    both, _ = _run_noise_cov_host(["psnr", "unobservable_output_fraction"])
+    assert "val_unobservable_output_fraction" not in alone
+    assert both["val_psnr"] == pytest.approx(alone["val_psnr"], rel=1e-6)
+    assert math.isfinite(float(both["val_unobservable_output_fraction"]))
+
+
+def test_cold_diffusion_committed_four_coil_covariance_is_raw_sigma_in_the_scoring_frame() -> None:
+    """kspace_scale 7: sigma is raw/7 in model units and denom_scale brings it back to Sigma."""
+    from spectramr.infrastructure.physics.m4raw_noise import single_repetition_covariance
+
+    names = ["psnr", "unobservable_error_fraction"]
+    out, host = _run_noise_cov_host(names, source="committed", coils=4, scale_value=7.0)
+    expected = single_repetition_covariance().expand(2, 4, 4)
+    torch.testing.assert_close(host._scoring_noise_cov, expected, rtol=1e-4, atol=1e-3)
+    assert math.isfinite(float(out["val_unobservable_error_fraction"]))
+
+
+def test_validation_loss_weights_are_read_at_the_live_iteration() -> None:
+    """Planted: a fixed 1_000_000 iteration bypassed every warm-up, so val_loss was not the training objective."""
+    source = metrics_source()
+    assert "iteration=1000000" not in source
+    assert "iteration=resolve_loop_iteration(self)" in source
+
+
+def test_undeclared_val_loss_has_no_second_mse_and_follows_the_training_computer() -> None:
+    """Planted: the no-env-losses branch built its own ``create_loss("mse")`` instead of the owner."""
+    assert 'create_loss("mse")' not in method_source(DiffusionTrainingStrategy._compute_validation_metrics)
+    seen = {}
+
+    def _forward(pred, target, timesteps, *, iteration):
+        seen.update(pred=pred, timesteps=timesteps, iteration=iteration)
+        return SimpleNamespace(total=(pred - target).pow(2).mean() * 0.25)
+
+    host = SimpleNamespace(
+        loss_computer=SimpleNamespace(compute_forward_loss=_forward),
+        loop_state=SimpleNamespace(iteration=7),
+    )
+    pred, target, t = torch.ones(1, 1, 2, 2), torch.zeros(1, 1, 2, 2), torch.tensor([3])
+    out = DiffusionTrainingStrategy._validation_loss(host, pred, target, pred, {"timesteps": t}, None)
+    assert float(out) == pytest.approx(0.25)
+    assert seen["timesteps"] is t and seen["iteration"] == 7
+    no_t = DiffusionTrainingStrategy._validation_loss(host, pred, target, pred, {}, None)
+    assert no_t is NotImplemented
+
+
+def _filler_batch(seed: int = 0):
+    """Complex k-space target, a rung mask M_t (every 4th PE line) and its x_t."""
+    g = torch.Generator().manual_seed(seed)
+    target = torch.randn(2, 2, 8, 8, dtype=torch.complex64, generator=g)
+    mask = torch.zeros(2, 1, 8, 8)
+    mask[..., ::4] = 1.0
+    return target, mask, target * mask
+
+
+def test_unmeasured_change_ratio_is_zero_on_collapse_and_one_for_an_independent_prediction():
+    from spectramr.infrastructure.training.strategies.diffusion import unmeasured_change_ratio
+
+    target, mask, x_t = _filler_batch()
+    assert float(unmeasured_change_ratio(x_t, x_t, target, mask)) == pytest.approx(0.0)
+    assert float(unmeasured_change_ratio(target, x_t, target, mask)) == pytest.approx(1.0)
+    g = torch.Generator().manual_seed(1)
+    t_big = torch.randn(512, 2, 8, 8, dtype=torch.complex64, generator=g)
+    m_big = mask[:1].expand(512, -1, -1, -1)
+    independent = torch.randn(512, 2, 8, 8, dtype=torch.complex64, generator=g)
+    r = float(unmeasured_change_ratio(independent, t_big * m_big, t_big, m_big))
+    assert r == pytest.approx(1.0, abs=0.05)
+
+
+def test_unmeasured_change_ratio_ignores_measured_and_unacquired_bins():
+    from spectramr.infrastructure.training.strategies.diffusion import unmeasured_change_ratio
+
+    target, mask, x_t = _filler_batch()
+    acquired = torch.ones(2, 1, 8, 8)
+    acquired[..., -1] = 0.0
+    base = unmeasured_change_ratio(target, x_t, target, mask, acquired)
+    pred = target + 100.0 * mask + 100.0 * (1.0 - acquired)
+    torch.testing.assert_close(unmeasured_change_ratio(pred, x_t, target, mask, acquired), base)
+
+
+def _collapse_host(skip):
+    """A strategy whose generator declares ``skip`` and whose loss domain is k-space."""
+    warnings: list[str] = []
+    s = object.__new__(_with_generator(SimpleNamespace(synthetic_forward_probe_skip=skip)))
+    s.logging_service = SimpleNamespace(
+        logger=SimpleNamespace(isEnabledFor=lambda _lvl: True),
+        log_info=lambda *_a, **_k: None,
+        log_debug=lambda *_a, **_k: None,
+        log_warning=lambda msg, *_a, **_k: warnings.append(msg),
+    )
+    s.loop_state = SimpleNamespace(iteration=10_000)
+    s.config = SimpleNamespace(
+        undersampling=None,
+        losses=SimpleNamespace(policy=SimpleNamespace(output_domain="kspace")),
+        logging=SimpleNamespace(
+            snapshots=SimpleNamespace(log_steps=[]),
+            intervals=SimpleNamespace(anomaly_check=1),
+        ),
+        training=SimpleNamespace(identity_collapse_threshold=5e-5, early_training_steps=0),
+    )
+    return s, warnings
+
+
+@pytest.mark.parametrize("collapsed", [True, False])
+def test_kspace_filler_collapse_fires_despite_the_probe_skip(collapsed):
+    """The generator's probe skip no longer mutes the training-time check of a k-space filler."""
+    target, mask, x_t = _filler_batch()
+    s, warnings = _collapse_host({"identity_collapse"})
+    pred = x_t.clone() if collapsed else target.clone()
+    s._compute_and_log_debug_info(pred, target, x_t, x_t, mask=mask)
+    assert any("IDENTITY COLLAPSE" in w for w in warnings) is collapsed, warnings
+
+
+@pytest.mark.parametrize(("iteration", "fires"), [(100, False), (500, True)])
+def test_kspace_filler_collapse_is_read_only_past_the_early_training_window(iteration, fires):
+    """A filler starts at r≈0, so below early_training_steps a collapsed output stays silent."""
+    target, mask, x_t = _filler_batch()
+    s, warnings = _collapse_host({"identity_collapse"})
+    s.loop_state = SimpleNamespace(iteration=iteration)
+    s.config.training.early_training_steps = 500
+    s._compute_and_log_debug_info(x_t.clone(), target, x_t, x_t, mask=mask)
+    assert any("IDENTITY COLLAPSE" in w for w in warnings) is fires, warnings
+
+
+@pytest.mark.parametrize(
+    "name", ["get_validation_images", "_effective_prediction_type", "_visualization_timestep"]
+)
+def test_unreached_validation_helpers_stay_deleted(name: str) -> None:
+    # No production path called these; tests were their only consumer.
+    assert not hasattr(DiffusionTrainingStrategy, name)

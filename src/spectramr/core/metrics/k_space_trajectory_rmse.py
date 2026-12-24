@@ -27,7 +27,7 @@ from spectramr.core.metrics.registry import register_metric
 logger = logging.getLogger(__name__)
 
 
-@register_metric("k_space_trajectory_rmse", aliases=["traj_rmse"], direction="lower")
+@register_metric("k_space_trajectory_rmse", direction="lower")
 class KSpaceTrajectoryRMSE:
     """RMS error (cycles/FOV) between an estimated and measured ``Δk``.
 
@@ -40,9 +40,7 @@ class KSpaceTrajectoryRMSE:
     def name(self) -> str:
         return "k_space_trajectory_rmse"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(
         self,

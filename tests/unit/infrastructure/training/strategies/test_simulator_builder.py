@@ -15,10 +15,12 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from spectramr.config.schemas.data import DataConfigSchema  # noqa: E402
+from spectramr.config.schemas.logging import LoggingConfigSchema  # noqa: E402
 from spectramr.config.schemas.physics import DigitalTwinConfig  # noqa: E402
 from spectramr.infrastructure.training.strategies.simulator_builder import (  # noqa: E402
-    require_epi_profile,
+    build_simulator,
     build_simulator_from_config,
+    require_epi_profile,
     undersampling_mask_kwargs,
 )
 
@@ -35,6 +37,7 @@ def _config(dt: DigitalTwinConfig, field_strength: float = 3.0) -> SimpleNamespa
     return SimpleNamespace(
         physics=SimpleNamespace(digital_twin=dt, field_strength=field_strength),
         data=DataConfigSchema(),
+        logging=LoggingConfigSchema(),
     )
 
 
@@ -178,3 +181,92 @@ def test_mask_kwarg_activates_data_consistency() -> None:
 
     assert torch.allclose(out_plain, x_cnn), "no-mask path must be a DC no-op"
     assert not torch.allclose(out_plain, out_masked), "DC did not fire with the mask"
+
+
+def test_a_twin_other_than_the_strategys_builds_through_the_same_route_at_a_given_size() -> None:
+    """The validation twin passes its own config and the slice size it corrupts."""
+    strategy_twin = DigitalTwinConfig(enabled=True, motion_severity=2.0)
+    other = DigitalTwinConfig(enabled=True, marker_type="none", motion_severity=1.0)
+    config = _config(strategy_twin)
+    sim = build_simulator(other, config, torch.device("cpu"), im_size=(40, 24))
+    assert tuple(sim.im_size) == (40, 24) and sim._motion_severity == pytest.approx(1.0)
+    default = build_simulator_from_config(config, torch.device("cpu"))
+    assert default._motion_severity == pytest.approx(2.0)
+    with pytest.raises(ValueError, match="enabled is False"):
+        build_simulator(DigitalTwinConfig(), config, torch.device("cpu"), im_size=(8, 8))
+
+
+def test_the_strategy_twin_starts_at_the_patch_size_and_follows_other_sizes() -> None:
+    config = _config(DigitalTwinConfig(enabled=True))
+    provider = build_simulator_from_config(config, torch.device("cpu"))
+    declared = tuple(config.data.sampling.patch_size[:2])
+    assert tuple(provider.im_size) == declared
+    x = torch.complex(torch.rand(1, 1, 12, 20), torch.zeros(1, 1, 12, 20))
+    assert provider(x)[0].shape[-2:] == (12, 20)
+    assert tuple(provider.im_size) == (12, 20)
+
+
+def test_a_config_without_a_patch_size_is_refused_rather_than_sized_by_default() -> None:
+    config = SimpleNamespace(
+        physics=SimpleNamespace(digital_twin=DigitalTwinConfig(enabled=True), field_strength=3.0),
+        logging=LoggingConfigSchema(),
+        data=SimpleNamespace(sampling=SimpleNamespace(patch_size=None)),
+    )
+    with pytest.raises(ValueError, match="declares none"):
+        build_simulator_from_config(config, torch.device("cpu"))
+
+
+def test_acquired_kwargs_carry_the_regions_only_for_a_loader_batch() -> None:
+    from spectramr.core.acquired_extent import ACQUIRED_EXTENT_KEY, extent_stamp
+    from spectramr.infrastructure.training.strategies.simulator_builder import acquired_kwargs
+
+    x = torch.zeros(1, 1, 8, 6)
+    assert acquired_kwargs(None, x) == {}
+    batch = {ACQUIRED_EXTENT_KEY: extent_stamp((0, 0, 0), (8, 6, 1)).unsqueeze(0)}
+    (region,) = acquired_kwargs(batch, x)["acquired"]
+    assert region.is_whole_input
+    with pytest.raises(ValueError, match="stamp"):
+        acquired_kwargs({"target": x}, x)
+
+
+def test_the_post_twin_crop_reaches_training_steps_only() -> None:
+    from spectramr.infrastructure.training.strategies.simulator_builder import (
+        post_twin_crop_kwargs,
+    )
+
+    model = torch.nn.Linear(1, 1)
+    plan = SimpleNamespace(post_twin_crop=(96, 80))
+    strategy = SimpleNamespace(env=SimpleNamespace(patch_plan=plan), generator_model=model)
+    assert post_twin_crop_kwargs(strategy) == {"crop": (96, 80)}
+    model.eval()
+    assert post_twin_crop_kwargs(strategy) == {}
+    model.train()
+    plan.post_twin_crop = None
+    assert post_twin_crop_kwargs(strategy) == {}
+    assert post_twin_crop_kwargs(SimpleNamespace(generator_model=model)) == {}
+
+
+def test_an_auto_patch_builds_a_reference_twin_and_follows_the_data() -> None:
+    config = SimpleNamespace(
+        physics=SimpleNamespace(digital_twin=DigitalTwinConfig(enabled=True), field_strength=3.0),
+        logging=LoggingConfigSchema(),
+        data=SimpleNamespace(
+            sampling=SimpleNamespace(patch_size="auto"),
+            acquisition=SimpleNamespace(phase_encode_axis=None),
+        ),
+    )
+    provider = build_simulator_from_config(config, torch.device("cpu"))
+    x = torch.complex(torch.rand(1, 1, 24, 20), torch.zeros(1, 1, 24, 20))
+    assert provider(x)[0].shape[-2:] == (24, 20)
+
+
+def test_twin_image_target_takes_the_middle_slice_and_inverts_kspace(monkeypatch) -> None:
+    from spectramr.infrastructure.physics.fft_ops import fft2c
+    from spectramr.infrastructure.training.strategies import simulator_builder as sb
+
+    image = torch.rand(2, 1, 8, 8, 3, dtype=torch.complex64)
+    monkeypatch.setattr(sb, "loss_inverts_kspace_target", lambda _c: False)
+    assert torch.equal(sb.twin_image_target(None, image), image[..., 1])
+    monkeypatch.setattr(sb, "loss_inverts_kspace_target", lambda _c: True)
+    got = sb.twin_image_target(None, fft2c(image[..., 1]))
+    assert torch.allclose(got, image[..., 1], atol=1e-5)

@@ -55,7 +55,6 @@ def pixel_centre_coords(h: int, w: int, device: torch.device) -> torch.Tensor:
     output_domain="image",
     accepts_complex=False,
     requires_paired_data=True,
-    strict_kwargs=True,
 )
 class INRMamba(nn.Module):
     """Implicit-neural-representation Mamba with a Hilbert-parameter or spatial readout.

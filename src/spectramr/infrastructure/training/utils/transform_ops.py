@@ -11,12 +11,9 @@ import torch
 
 # Import unified FFT operations to avoid duplication
 from spectramr.infrastructure.physics.fft_ops import (
-    FFTTransformer,
     _to_complex,
     _to_ri,
     coil_combine_rss,
-    fft2c,
-    ifft2c,
 )
 
 
@@ -145,104 +142,6 @@ class ComplexTensorHandler:
         return tensor
 
 
-class ReconstructionUtilities:
-    """Utility class for image reconstruction operations.
-
-    This class provides common reconstruction utilities used across
-    different training strategies.
-    """
-
-    def __init__(self, device: torch.device | None = None):
-        """Initialize reconstruction utilities.
-
-        Args:
-            device: Device for tensor operations
-
-        """
-        self.device = device or torch.device("cpu")
-        self.fft_transformer = FFTTransformer(device)
-        self.complex_handler = ComplexTensorHandler()
-
-    def kspace_to_image(
-        self,
-        kspace: torch.Tensor,
-        normalize: bool = True,
-    ) -> torch.Tensor:
-        """Convert k-space data to image domain.
-
-        Args:
-            kspace: K-space data
-            normalize: Whether to normalize the result
-
-        Returns:
-            Image domain data
-
-        """
-        # Handle complex format conversion
-        if kspace.shape[-1] == 2 and kspace.dim() == 5:
-            # [B, coils, H, W, 2] -> [B, coils, H, W]
-            kspace = _to_complex(kspace)
-
-        # Apply inverse FFT using unified operation
-        image = ifft2c(kspace)
-
-        # Combine coils if multi-coil
-        if image.shape[1] > 1:
-            image = coil_combine_rss(image)
-
-        # Normalize if requested
-        if normalize:
-            image = self._normalize_image(image)
-
-        return image
-
-    def image_to_kspace(self, image: torch.Tensor) -> torch.Tensor:
-        """Convert image domain data to k-space.
-
-        Args:
-            image: Image domain data
-
-        Returns:
-            K-space data
-
-        """
-        # Use unified FFT operation
-        return fft2c(image)
-
-    def _normalize_image(self, image: torch.Tensor) -> torch.Tensor:
-        """Normalize image to [0, 1] range.
-
-        Delegates to SSOT ``normalize_minmax`` from
-        ``spectramr.data.transforms.normalization``.
-
-        Args:
-            image: Input image
-
-        Returns:
-            Normalized image
-        """
-        from spectramr.data.transforms.normalization import normalize_minmax
-
-        normalized, _ = normalize_minmax(image, out_range=(0.0, 1.0))
-        return normalized
-
-
-def create_fft_transformer(device: torch.device | None = None) -> FFTTransformer:
-    """Factory function for creating FFT transformer.
-
-    NOTE: This now serves as a compatibility layer that uses
-    the unified FFT operations from spectramr.infrastructure.physics.fft_ops.
-
-    Args:
-        device: Device for tensor operations
-
-    Returns:
-        Configured FFTTransformer instance
-
-    """
-    return FFTTransformer(device)
-
-
 def create_complex_handler() -> ComplexTensorHandler:
     """Factory function for creating complex tensor handler.
 
@@ -254,21 +153,3 @@ def create_complex_handler() -> ComplexTensorHandler:
 
     """
     return ComplexTensorHandler()
-
-
-def create_reconstruction_utilities(
-    device: torch.device | None = None,
-) -> ReconstructionUtilities:
-    """Factory function for creating reconstruction utilities.
-
-    NOTE: This now serves as a compatibility layer that uses
-    the unified operations from spectramr.infrastructure.physics.fft_ops.
-
-    Args:
-        device: Device for tensor operations
-
-    Returns:
-        Configured ReconstructionUtilities instance
-
-    """
-    return ReconstructionUtilities(device)

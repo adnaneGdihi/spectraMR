@@ -5,23 +5,40 @@ This module contains the logic for metrics tracking and aggregation.
 
 import logging
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 
-from spectramr.core.metrics.data_range_contract import QuantileScaleContract
+from spectramr.core.metrics import batch_memo
+from spectramr.core.metrics.data_range_contract import (
+    QuantileScaleContract,
+    declared_data_range,
+)
 from spectramr.core.metrics.flag_map import schema_flag_to_metric
 from spectramr.core.metrics.registry import MetricsRegistry
-from spectramr.core.metrics.scalar_transfer import fuse_to_host
-from spectramr.core.metrics.sense_image_metrics import sense_scoring_pair
+from spectramr.core.metrics.scalar_transfer import fuse_to_host, host_scalars
+from spectramr.core.metrics.sense_image_metrics import (
+    SENSE_TRANSFORMS,
+    sense_magnitudes,
+    sense_scoring_pair,
+)
+from spectramr.infrastructure.builders.leaf.adapter_builders import (
+    apply_pre_loss_target,
+    apply_pre_model,
+)
 from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
 from spectramr.infrastructure.training.strategies.mixins.utils import (
     _get_config_value,
     _scoring_leaf,
+    interleave_complex_channels,
     pick_present,
     reduce_on_device,
 )
 from spectramr.infrastructure.training.utils.data_adapters import TorchIOAdapter
+from spectramr.infrastructure.training.utils.metric_data_range import (
+    physical_unit_data_range,
+    physical_unit_slice_range_kwargs,
+)
 from spectramr.infrastructure.training.utils.metric_transform import (
     IMPLEMENTED_METRIC_TRANSFORMS,
     MetricTransformResolution,
@@ -34,7 +51,9 @@ from spectramr.infrastructure.training.utils.metric_views import (
     real_stacked_to_complex,
 )
 
-from .validation_context import coil_maps
+from ..validation_windowing import chunk_size_of, chunked_forward
+from .validation_measurement import coil_maps
+from .validation_objective import validation_objective
 
 logger = logging.getLogger(__name__)
 
@@ -151,11 +170,8 @@ def feed_report_case_recorder(
     if not rec_on and not sink_on:
         return
     case_id = report_case_id(step, cascade_level)
-    clean_metrics = {
-        k: float(v)
-        for k, v in (metrics or {}).items()
-        if isinstance(v, (int, float)) and not isinstance(v, bool)
-    }
+    # One conversion, one transfer, shared by both consumers.
+    clean_metrics = host_scalars(metrics).as_row()
     if sink_on:
         sink.observe(
             case_id=case_id,
@@ -184,9 +200,10 @@ def feed_report_case_recorder(
         return _np.asarray(t, dtype=_np.float32)
 
     def _to_mag_np(t):
-        arr = _magnitude_np(t)
-        if arr is None:
+        # Sample 0 is all that is kept, so only it crosses to the host.
+        if t is None:
             return None
+        arr = _magnitude_np(t[:1] if t.ndim > 2 else t)
         while arr.ndim > 2:  # (B,C,H,W) -> first sample, channel-RSS
             if arr.ndim == 4:
                 arr = _np.sqrt((arr[0] ** 2).sum(axis=0) + 1e-8)
@@ -202,14 +219,12 @@ def feed_report_case_recorder(
         A 4-D ``[B, C, H, W]`` is a 2-D slice with coils — NOT a volume — so it
         returns None rather than fabricating depth from the coil axis.
         """
-        arr = _magnitude_np(t)
-        if arr is None or arr.ndim < 3:
+        if t is None or t.ndim not in (3, 5):
             return None
+        arr = _magnitude_np(t[:1] if t.ndim == 5 else t)
         if arr.ndim == 5:  # [B,C,Z,H,W] -> sample 0 -> RSS coils -> [Z,H,W]
             arr = _np.sqrt((arr[0] ** 2).sum(axis=0) + 1e-8)
-        elif arr.ndim == 4:  # [B,C,H,W] -> 2-D + coils, no genuine slice axis
-            return None
-        if arr.ndim != 3 or arr.shape[0] < 2:
+        if arr.shape[0] < 2:
             return None
         return arr
 
@@ -231,13 +246,55 @@ def feed_report_case_recorder(
     recorder.observe(
         case_id=case_id,
         arrays=arrays,
-        metrics={k: float(v) for k, v in (metrics or {}).items() if isinstance(v, (int, float))},
+        metrics=clean_metrics,
         domain={},
     )
 
 
+def validation_prepared_input(strategy: Any, input_batch: torch.Tensor) -> torch.Tensor:
+    """The model-domain conversion ``base.train_step`` applies before the declared chains.
+
+    Run on ``KspaceMixin`` itself so a strategy whose own ``_prepare_model_input`` masks or
+    learns from the batch (IB acquisition) does not do so at validation. A strategy whose
+    training never prepares the input (``prepares_model_input = False``) is validated on it as loaded.
+    """
+    if not getattr(strategy, "prepares_model_input", True):
+        return input_batch
+    from spectramr.infrastructure.training.strategies.mixins.kspace import KspaceMixin
+
+    return KspaceMixin._prepare_model_input(strategy, input_batch)
+
+
+def _require_image_like(output: torch.Tensor, target: torch.Tensor, owner: str) -> None:
+    """Raise when ``output`` cannot be the target image: rank, batch or spatial extent differ.
+
+    Channels may differ by the complex interleave (a factor of 2) or be a single magnitude plane.
+    """
+    channels_ok = (
+        output.shape[1] == target.shape[1]
+        or output.shape[1] * 2 == target.shape[1]
+        or target.shape[1] * 2 == output.shape[1]
+        or 1 in (output.shape[1], target.shape[1])
+    )
+    if (
+        output.ndim != target.ndim
+        or output.shape[0] != target.shape[0]
+        or output.shape[2:] != target.shape[2:]
+        or not channels_ok
+    ):
+        raise ValueError(
+            f"{owner}: the generator output {tuple(output.shape)} cannot be the target image "
+            f"{tuple(target.shape)}, so the image metrics would grade a non-image. Map it through "
+            "the strategy's own validation step or declare `validation.scoring.compute: []`."
+        )
+
+
 class MetricsMixin:
     """Mixin for metrics tracking and aggregation."""
+
+    #: False on a class whose generator output is not the image the validation metrics grade
+    #: (a score, a latent): it then declares ``validation.scoring.compute`` of names it emits itself.
+    validation_output_is_image: ClassVar[bool] = True
 
     @property
     def training_metrics_computer(self) -> Any:
@@ -254,16 +311,15 @@ class MetricsMixin:
         if hasattr(self, "_training_computer") and self._training_computer is not None:
             return self._training_computer
 
-        # Build metric list from config flags
-        enabled_metrics = []
-        metrics_s = config.metrics if hasattr(config, "metrics") else None
+        from spectramr.infrastructure.training.strategies.mixins.validation_metric_set import (
+            cohort_metric_refusal,
+        )
 
-        if metrics_s:
-            # ✅ SSOT: Delegate to the comprehensive extractor (same as validation computer)
-            # This ensures training and validation computers share the same metric→flag mapping
-            enabled_metrics = self._extract_metrics_from_config(metrics_s)
-        else:
-            enabled_metrics = ["mse", "mae", "psnr", "ssim"]
+        if (refusal := cohort_metric_refusal(config)) is not None:
+            raise ValueError(refusal)
+        # The one selector (and its one default) that validation, infer and the CSV header use.
+        metrics_s = config.metrics
+        enabled_metrics = self._extract_metrics_from_config(metrics_s)
 
         if hasattr(self, "logging_service"):
             self.logging_service.log_info(
@@ -282,13 +338,7 @@ class MetricsMixin:
                     if physics.kspace.enable_kspace_recon:
                         domain = "kspace"
 
-        data_range = None
-        # ✅ SSOT: Direct access to data.data_range (trust schema default None)
-        if hasattr(self.config, "data"):
-            data_range = self.config.data.processing.data_range
-
-        if data_range is None and metrics_s and hasattr(metrics_s, "data_range"):
-            data_range = metrics_s.data_range
+        data_range = declared_data_range(self.config, metrics_s or None)
 
         from spectramr.core.metrics.computer import create_validation_metrics_computer
 
@@ -327,81 +377,29 @@ class MetricsMixin:
                 )
         return contract
 
-    def _registry_backed_validation_metrics(self, declared: list[str]) -> list[str]:
-        """Validate ``validation.scoring.compute`` against registry-or-emitted; return the registry part.
-
-        ``metrics.compute`` has been gated against ``MetricsRegistry`` since #173;
-        this list was not, and 13 arms used it to name keys their strategy's own
-        ``validation_step`` writes (``field_mse`` on the qMRI arms, ``val_loss``
-        on a path that writes it, see :func:`universal_validation_keys`)
-        -- honest keys that the registry computer would have raised on at the
-        first batch had it ever been built for those strategies. A strategy now
-        DECLARES those keys in ``capabilities.emitted_metrics``; a name in
-        neither set is an error when the strategy has declared its set, and an
-        INFO census line when it has not (the ratchet, cohort review
-        2026-09-02, T0.5). Emitted names are removed from the computer's list:
-        the strategy produces them itself.
-        """
-        from spectramr.core.metrics.registry import MetricsRegistry
-        from spectramr.core.metrics.validation_names import partition_validation_compute
-
-        emitted = frozenset(getattr(type(self).capabilities, "emitted_metrics", frozenset()))
-        registry_names, unknown = partition_validation_compute(
-            declared,
-            emitted,
-            MetricsRegistry.is_registered,
-            universal=universal_validation_keys(type(self)),
-        )
-        if unknown and emitted:
-            raise ValueError(
-                f"validation.scoring.compute names {len(unknown)} metric(s) that are neither "
-                f"registered nor emitted by {type(self).__name__}: {sorted(unknown)}. "
-                f"Emitted by this strategy: {sorted(emitted)}. Fix the name, register the "
-                "metric, or declare it in the strategy's capabilities.emitted_metrics."
-            )
-        if unknown:
-            logger.info(
-                "[metrics] validation.scoring.compute names %s, which are not registered; "
-                "%s declares no emitted_metrics, so they are left to its own validation_step "
-                "(declare capabilities.emitted_metrics to make this an error).",
-                sorted(unknown),
-                type(self).__name__,
-            )
-        return registry_names
-
     def _get_validation_metrics_computer(self, config: Any) -> Any:
         """Get or create the validation metrics computer (lazy loaded)."""
         if hasattr(self, "_validation_computer") and self._validation_computer is not None:
             return self._validation_computer
 
-        val_config = config.validation if hasattr(config, "validation") else None
-        val_metrics = val_config.scoring.compute if val_config else None
-        if val_metrics:
-            val_metrics = self._registry_backed_validation_metrics(list(val_metrics))
+        from spectramr.infrastructure.training.strategies.mixins.validation_metric_set import (
+            validation_metric_set,
+        )
 
-        if val_metrics is None:
-            # ✅ SSOT: Direct access to metrics config
-            train_metrics_config = config.metrics if hasattr(config, "metrics") else None
-            if train_metrics_config:
-                val_metrics = self._extract_metrics_from_config(train_metrics_config)
+        val_config = config.validation if hasattr(config, "validation") else None
+        val_metrics = list(validation_metric_set(config, type(self)).registry)
+        if val_metrics and not self.validation_output_is_image:
+            raise ValueError(
+                f"{type(self).__name__}'s generator output is not an image, so it cannot be graded "
+                f"by the registry metrics {val_metrics}. Declare `validation.scoring.compute` of "
+                "names the strategy emits itself, or `[]`."
+            )
 
         metrics_config = None
-        if val_metrics is not None:
-            metrics_config = {"metrics": val_metrics}
-            if val_config:
-                # ✅ SSOT: Direct access with default (schema has default="psnr")
-                # Schema default is "psnr"; the field cannot be absent.
-                primary = val_config.scoring.primary
-                if primary:
-                    metrics_config["primary_metric"] = primary
-        elif val_config:
-            metrics_config = val_config
-        else:
-            # ✅ SSOT: Direct access to metrics config
-            train_metrics_config = config.metrics if hasattr(config, "metrics") else None
-            if train_metrics_config:
-                enabled_train_metrics = self._extract_metrics_from_config(train_metrics_config)
-                metrics_config = {"metrics": enabled_train_metrics}
+        metrics_config: dict[str, Any] = {"metrics": val_metrics}
+        primary = val_config.scoring.primary if val_config else None
+        if primary:
+            metrics_config["primary_metric"] = primary
 
         domain = None
         if val_config:
@@ -434,13 +432,7 @@ class MetricsMixin:
         if domain is None:
             domain = "image"
 
-        data_range = None
-        # ✅ SSOT: Direct access to data.data_range
-        if hasattr(self.config, "data"):
-            data_range = self.config.data.processing.data_range
-
-        if data_range is None and val_config:
-            data_range = _get_config_value(val_config, "data_range", None)
+        data_range = declared_data_range(self.config, val_config or None)
 
         from spectramr.core.metrics.computer import create_validation_metrics_computer
 
@@ -457,7 +449,17 @@ class MetricsMixin:
         return self._validation_computer
 
     def _extract_metrics_from_config(self, metrics_s: Any) -> list[str]:
-        """Extract list of enabled metrics from metrics configuration object or dict."""
+        """The metric names a run measures, from its ``metrics`` configuration object.
+
+        Only the schema object (or a namespace with its fields) is accepted. A plain
+        dict used to take an unvalidated path that returned flag names as metric
+        names; no caller passes one, so it now raises instead.
+        """
+        if isinstance(metrics_s, dict) or not hasattr(metrics_s, "__dict__"):
+            raise TypeError(
+                "metrics configuration must be a MetricsConfigSchema (or a namespace "
+                f"with its fields), got {type(metrics_s).__name__}"
+            )
         enabled_metrics = []
 
         # `metrics.compute` wins outright when present. It is not merged with the
@@ -479,6 +481,8 @@ class MetricsMixin:
             # `core.metrics.registry` (core already imports `config.schemas.enums`,
             # so the reverse edge would be a cycle). Strategy construction is
             # still before the first batch, which is what matters.
+            from spectramr.core.metrics.validation_names import refuse_repeated_metrics
+
             unknown = [m for m in declared if not MetricsRegistry.is_registered(m)]
             if unknown:
                 raise ValueError(
@@ -489,76 +493,73 @@ class MetricsMixin:
                     "rather than a failure. Fix the name, or register the metric "
                     "with @register_metric."
                 )
+            refuse_repeated_metrics(list(declared), MetricsRegistry._canonical, "metrics.compute")
             return list(declared)
 
-        if isinstance(metrics_s, dict):
-            for metric_name, enabled_flag in metrics_s.items():
-                if enabled_flag is True:
-                    enabled_metrics.append(metric_name)
-        elif hasattr(metrics_s, "__dict__"):
-            # Flag -> metric name, DERIVED from MetricsConfigSchema rather than
-            # hand-listed (#340). The hand-written version had 43 entries against a
-            # schema of 86, and the 43 were not a deliberate policy -- 22 of the
-            # missing flags resolve to a metric that IS registered, so an arm could
-            # set `compute_wm2max: true`, receive a `losses.csv` column for it from
-            # `training_loop._CSV_METRIC_NAME_MAP` (78 entries, also hand-written),
-            # and never have the metric selected. A header over a permanently empty
-            # column is worse than no column: it reads as a measurement that came
-            # back blank. Deriving both from the schema makes a flag reachable by
-            # construction, so the two maps cannot drift apart again.
-            compute_flags = schema_flag_to_metric()
-            # Flag-selected names are filtered against the registry HERE, not left
-            # to fail one-by-one inside the computer (#173/#660). 17 of the schema's
-            # 86 flags name a metric that is not registered -- measured through
-            # `MetricsRegistry.is_registered`, which resolves the 296-entry ALIAS
-            # table as well; counting against `_metrics` alone (as CLAUDE.md's
-            # snippet does) calls 4 more dangling than really are, because `fwhm`,
-            # `gsr`, `ndc` and `volume_similarity` are aliases of canonical names.
-            # Each used to reach `MetricsRegistry.get`, raise KeyError, and be
-            # logged-and-skipped per metric -- yielding a silently missing CSV
-            # column -- while compute_precision_recall failed differently again, as
-            # an `UnknownMetricDirectionError` whose message is about DIRECTIONS and
-            # says nothing about the real cause.
-            #
-            # These are legacy booleans, not user typos, so a dangling FLAG warns
-            # rather than raising; an explicit name in `metrics.compute` is a
-            # deliberate statement and is validated strictly above. The one flag
-            # that would have broken the corpus, `compute_advanced_metrics`, never
-            # reaches here: it names no metric at all and is excluded at the SSOT
-            # (`flag_map.NON_METRIC_FLAGS`). It defaults **True**, so treating it as
-            # a dangling metric name would fire this warning on EVERY arm -- and
-            # warnings exit 2 under `audit --strict` (non-negotiable #4).
-            unresolvable: list[str] = []
-            for flag_attr, metric_name in compute_flags.items():
-                # ✅ SSOT: hasattr guards, getattr for dynamic access
-                if hasattr(metrics_s, flag_attr) and getattr(metrics_s, flag_attr):
-                    if not MetricsRegistry.is_registered(metric_name):
-                        unresolvable.append(f"{flag_attr} -> '{metric_name}'")
-                        continue
-                    enabled_metrics.append(metric_name)
+        # Flag -> metric name, DERIVED from MetricsConfigSchema rather than
+        # hand-listed (#340). The hand-written version had 43 entries against a
+        # schema of 86, and the 43 were not a deliberate policy -- 22 of the
+        # missing flags resolve to a metric that IS registered, so an arm could
+        # set `compute_wm2max: true`, receive a `losses.csv` column for it from
+        # `training_loop._CSV_METRIC_NAME_MAP` (78 entries, also hand-written),
+        # and never have the metric selected. A header over a permanently empty
+        # column is worse than no column: it reads as a measurement that came
+        # back blank. Deriving both from the schema makes a flag reachable by
+        # construction, so the two maps cannot drift apart again.
+        compute_flags = schema_flag_to_metric()
+        # Flag-selected names are filtered against the registry HERE, not left
+        # to fail one-by-one inside the computer (#173/#660). 17 of the schema's
+        # 86 flags name a metric that is not registered -- measured through
+        # `MetricsRegistry.is_registered`, which resolves the 296-entry ALIAS
+        # table as well; counting against `_metrics` alone (as CLAUDE.md's
+        # snippet does) calls 4 more dangling than really are, because `fwhm`,
+        # `gsr`, `ndc` and `volume_similarity` are aliases of canonical names.
+        # Each used to reach `MetricsRegistry.get`, raise KeyError, and be
+        # logged-and-skipped per metric -- yielding a silently missing CSV
+        # column -- while compute_precision_recall failed differently again, as
+        # an `UnknownMetricDirectionError` whose message is about DIRECTIONS and
+        # says nothing about the real cause.
+        #
+        # These are legacy booleans, not user typos, so a dangling FLAG warns
+        # rather than raising; an explicit name in `metrics.compute` is a
+        # deliberate statement and is validated strictly above. The one flag
+        # that would have broken the corpus, `compute_advanced_metrics`, never
+        # reaches here: it names no metric at all and is excluded at the SSOT
+        # (`flag_map.NON_METRIC_FLAGS`). It defaults **True**, so treating it as
+        # a dangling metric name would fire this warning on EVERY arm -- and
+        # warnings exit 2 under `audit --strict` (non-negotiable #4).
+        unresolvable: list[str] = []
+        for flag_attr, metric_name in compute_flags.items():
+            # ✅ SSOT: hasattr guards, getattr for dynamic access
+            if hasattr(metrics_s, flag_attr) and getattr(metrics_s, flag_attr):
+                if not MetricsRegistry.is_registered(metric_name):
+                    unresolvable.append(f"{flag_attr} -> '{metric_name}'")
+                    continue
+                enabled_metrics.append(metric_name)
 
-            if unresolvable and not getattr(self, "_dangling_flags_warned", False):
-                # Once per run, naming every one: a per-metric warning inside the
-                # computer scrolled past and read as an incident rather than a
-                # standing config-surface defect.
-                logger.warning(
-                    "[Metrics] %d enabled compute_* flag(s) name no registered "
-                    "metric and were skipped: %s. These flags cannot produce a "
-                    "column; remove them from the arm or register the metric.",
-                    len(unresolvable),
-                    ", ".join(sorted(unresolvable)),
-                )
-                self._dangling_flags_warned = True
+        if unresolvable and not getattr(self, "_dangling_flags_warned", False):
+            # Once per run, naming every one: a per-metric warning inside the
+            # computer scrolled past and read as an incident rather than a
+            # standing config-surface defect.
+            logger.warning(
+                "[Metrics] %d enabled compute_* flag(s) name no registered "
+                "metric and were skipped: %s. These flags cannot produce a "
+                "column; remove them from the arm or register the metric.",
+                len(unresolvable),
+                ", ".join(sorted(unresolvable)),
+            )
+            self._dangling_flags_warned = True
 
-            # NOTE: the no-reference (NR) metric battery (``metrics.nr``) is
-            # DELIBERATELY NOT selected here. NR metrics are research-mode /
-            # validation-pending and run ONLY through the offline meta-evaluation
-            # harness (``spectramr meta-evaluate --nr-battery``), which synthesises
-            # its own MetricContext per degraded sample. They must never execute
-            # during training. The ``nr_metrics_research_mode`` audit check warns
-            # if a training config lists them. See docs/no_reference_metrics.rst.
+        # NOTE: the no-reference (NR) metric battery (``metrics.nr``) is
+        # DELIBERATELY NOT selected here. NR metrics are research-mode /
+        # validation-pending and run ONLY through the offline meta-evaluation
+        # harness (``spectramr meta-evaluate --nr-battery``), which synthesises
+        # its own MetricContext per degraded sample. They must never execute
+        # during training. The ``nr_metrics_research_mode`` audit check warns
+        # if a training config lists them. See docs/no_reference_metrics.rst.
 
-        return enabled_metrics if enabled_metrics else ["psnr", "ssim"]
+        # No invented default: an arm that switches every flag off measures nothing here.
+        return enabled_metrics
 
     def _validate_metrics_domain_consistency(self, config: Any) -> None:
         """Validate that training and validation metrics use consistent domains."""
@@ -595,7 +596,7 @@ class MetricsMixin:
                 val_domain_actual = train_domain_actual
 
             val_transform = _get_config_value(val_config, "output_transform", None)
-            if val_transform in ("ifft_magnitude", "ifft_target_magnitude", "sense_magnitude"):
+            if val_transform in {"ifft_magnitude", "ifft_target_magnitude", *SENSE_TRANSFORMS}:
                 val_domain_actual = "image"
         else:
             val_domain_actual = train_domain_actual
@@ -665,6 +666,7 @@ class MetricsMixin:
         metrics_config: Any,
         *,
         batch_data: Any = None,
+        smaps: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Apply configured domain transforms before metric computation.
 
@@ -672,7 +674,11 @@ class MetricsMixin:
         should use :meth:`_metric_transform_views` instead, so phase-sensitive
         metrics receive the complex image rather than its magnitude (#867).
         """
-        views = self._metric_transform_views(pred, target, metrics_config, batch_data=batch_data)
+        # ``smaps`` only when given, so an override without the keyword keeps working.
+        extra = {} if smaps is None else {"smaps": smaps}
+        views = self._metric_transform_views(
+            pred, target, metrics_config, batch_data=batch_data, **extra
+        )
         return views.pred, views.target
 
     def _metric_transform_views(
@@ -686,7 +692,7 @@ class MetricsMixin:
     ) -> MetricViews:
         """Apply the configured transform, keeping the complex image it passes through.
 
-        ``batch_data`` is the validation batch, read only by ``sense_magnitude``
+        ``batch_data`` is the validation batch, read only by the SENSE transforms
         for its coil maps; the other transforms need nothing beyond the tensors.
         ``smaps`` hands ``ifft_sense_adjoint`` an explicit map set in place of the
         strategy's own, which is how cold-diffusion validation re-scores a
@@ -772,7 +778,9 @@ class MetricsMixin:
             # was sliced to first 2 coils, leaving a non-uniform spatial
             # sensitivity that reads as brain + faint echo).
             data_cfg = _get_config_value(self.config, "data", None)
-            coil_mode = str(_get_config_value(data_cfg, "coil_processing_mode", "") or "").lower()
+            from spectramr.data.plane_spec.coil_plan import coil_mode_of
+
+            coil_mode = str(coil_mode_of(data_cfg, "") or "").lower()
             num_vc = _get_config_value(data_cfg, "num_virtual_coils", None)
             virtual_coils_active = coil_mode in {"svd", "compress"}
             if virtual_coils_active and num_vc is not None and num_vc > 0:
@@ -842,15 +850,16 @@ class MetricsMixin:
             pred = image_magnitude(pred)
             target = kspace_rss_magnitude(target)
 
-        elif transform_name == "sense_magnitude":
+        elif transform_name in SENSE_TRANSFORMS:
             # The validation batch's own maps; not ``_current_smaps``, which only
             # the diffusion strategies set. Missing maps raise inside the pair.
             maps, _ = coil_maps(batch_data, pred) if batch_data is not None else (None, None)
-            sense_pred, sense_target = sense_scoring_pair(pred, target, maps)
+            sense_pred, sense_target = sense_scoring_pair(
+                pred, target, maps, metric=transform_name
+            )
             complex_pred = sense_pred if torch.is_complex(sense_pred) else None
             complex_target = sense_target
-            pred = sense_pred.abs()
-            target = sense_target.abs()
+            pred, target = sense_magnitudes(sense_pred, sense_target)
 
         elif transform_name == "ifft_sense_adjoint":
             from spectramr.infrastructure.physics.fft_ops import sense_adjoint
@@ -965,7 +974,7 @@ class MetricsMixin:
     ) -> dict[str, float]:
         """Compute reconstruction quality metrics during training.
 
-        ``batch_data`` is the training batch, read only by ``sense_magnitude`` for
+        ``batch_data`` is the training batch, read only by the SENSE transforms for
         its coil maps.
         """
         metrics: dict[str, float] = {}
@@ -1016,27 +1025,53 @@ class MetricsMixin:
             )
 
         if pred.shape != target.shape:
-            try:
-                pred, target = TorchIOAdapter.ensure_channel_match(pred, target)
-            except Exception as _exc:
-                logger.debug("Suppressed exception: %s", _exc)
+            pred, target = TorchIOAdapter.ensure_channel_match(pred, target)
 
         if pred.shape != target.shape:
-            return metrics
+            raise ValueError(
+                f"Training metrics need pred and target of one shape; got {tuple(pred.shape)} "
+                f"and {tuple(target.shape)}. In the arm YAML either declare an adapters.post_model "
+                "chain that maps the output to the target's layout, or set "
+                "metrics.enable_tracking: false to drop the training metrics."
+            )
 
-        pred, target = self._training_metric_inputs(pred, target)
+        pred, target, physical_units = self._training_metric_inputs(pred, target)
         metrics_config = _get_config_value(config, "metrics", None)
-        views = self._metric_transform_views(pred, target, metrics_config, batch_data=batch_data)
-        return self._score_training_views(views)
+        maps = self._training_metric_smaps(pred.shape[0])
+        views = self._metric_transform_views(
+            pred,
+            target,
+            metrics_config,
+            batch_data=batch_data,
+            **({} if maps is None else {"smaps": maps}),
+        )
+        # Kept a tensor: this runs inside the training loop, so no host sync here.
+        if not physical_units:
+            return self._score_training_views(views)
+        return self._score_training_views(
+            views,
+            data_range=physical_unit_data_range(views.target),
+            **physical_unit_slice_range_kwargs(views.target),
+        )
 
-    def _score_training_views(self, views: MetricViews) -> dict[str, float]:
+    def _score_training_views(
+        self,
+        views: MetricViews,
+        data_range: torch.Tensor | float | None = None,
+        **range_kwargs: torch.Tensor,
+    ) -> dict[str, float]:
         """``train_*`` metrics on views already in validation's units, with no transform.
 
         A strategy whose validation scores a pair it prepares itself calls this
         (after ``_training_metrics_due``), so train and val share units.
+        ``data_range`` is passed only when given; ``None`` leaves the computer's
+        own resolution (declared range, scale contract, sign test) untouched.
         """
+        kwargs = dict(range_kwargs)
+        if data_range is not None:
+            kwargs["data_range"] = data_range
         with torch.no_grad():
-            raw_metrics = views.compute(self.training_metrics_computer)
+            raw_metrics = views.compute(self.training_metrics_computer, **kwargs)
         return {f"train_{k}": v for k, v in raw_metrics.items()}
 
     @staticmethod
@@ -1058,44 +1093,88 @@ class MetricsMixin:
 
     def _training_metric_inputs(
         self, pred: torch.Tensor, target: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Put the training pair in the units validation scores in; identity unless overridden."""
-        return pred, target
+    ) -> tuple[torch.Tensor, torch.Tensor, bool]:
+        """Put the training pair in validation's units; the flag marks a physical-unit pair.
+
+        Identity and False unless overridden.
+        """
+        return pred, target, False
+
+    def _training_metric_smaps(self, batch: int) -> torch.Tensor | None:
+        """Coil maps for the training pair's transform; None leaves the transform's own choice."""
+        return None
 
     @torch.no_grad()
     def validation_step(
         self,
         input_batch: torch.Tensor,
         target_batch: torch.Tensor,
+        *,
+        batch_data: Any = None,
         **kwargs: Any,
     ) -> dict[str, float]:
         """Default validation step using ValidationMetricsComputer.
 
-        Returns ``{}`` without a forward pass when the computer has no metrics,
-        i.e. every name in ``validation.scoring.compute`` is one the strategy
-        emits itself; its output need not be an image (#2839).
+        Scores the registry metrics (no forward when every declared name is one the
+        strategy emits itself, #2839) and writes ``val_loss``, the training objective on
+        this batch, through ``validation_objective``.
         """
         computer = self.validation_metrics_computer
-        if not computer.get_metric_names():
-            return {}
         with torch.no_grad():
             # Ensure model is in eval mode
             self.env.generator.eval()
 
             input_batch = input_batch.to(self.device, non_blocking=True)
             target_batch = target_batch.to(self.device, non_blocking=True)
+            input_batch = validation_prepared_input(self, input_batch)
+            input_batch, target_batch = self._validation_chained_pair(input_batch, target_batch)
 
-            output = self._validation_generator_forward(input_batch)
-            metrics = self._score_validation_output(output, target_batch)
+            metrics: dict[str, Any] = {}
+            prediction = None
+            if computer.get_metric_names():
+                output = self._validation_generator_forward(input_batch, kwargs.get("batch_idx"))
+                metrics = self._score_validation_output(output, target_batch)
+                prediction = output if isinstance(output, torch.Tensor) else None
+            metrics["val_loss"] = validation_objective(
+                self,
+                input_batch,
+                target_batch,
+                prediction,
+                {},
+                batch_data,
+                batch_idx=kwargs.get("batch_idx"),
+            )
 
             self.env.generator.train()
 
             return metrics
 
-    def _validation_generator_forward(self, input_batch: torch.Tensor) -> Any:
+    def _validation_chained_pair(
+        self, input_batch: torch.Tensor, target_batch: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The declared chains and complex guard, as ``base.train_step`` applies them.
+
+        A strategy whose own ``train_step`` pairs the tensors differently overrides it.
+        """
+        chains = getattr(self, "adapter_chains", None) or {}
+        return (
+            interleave_complex_channels(apply_pre_model(chains, input_batch)),
+            interleave_complex_channels(apply_pre_loss_target(chains, target_batch)),
+        )
+
+    def _validation_chained_target(self, target_batch: torch.Tensor) -> torch.Tensor:
+        """The target as ``base.train_step`` hands it to the loss, for a step that grades it itself."""
+        chains = getattr(self, "adapter_chains", None) or {}
+        if not chains.get("pre_loss_target"):
+            return target_batch
+        return interleave_complex_channels(apply_pre_loss_target(chains, target_batch))
+
+    def _validation_generator_forward(
+        self, input_batch: torch.Tensor, batch_idx: int | None = None
+    ) -> Any:
         """The generator call the default validation step scores; a strategy that feeds
         the generator extra inputs at train time overrides it so validation sees them too."""
-        return self.env.generator(input_batch)
+        return chunked_forward(self.env.generator, input_batch, {}, chunk_size_of(self.config))
 
     def _score_validation_output(self, output: Any, target_batch: torch.Tensor) -> dict[str, float]:
         """Unpack a generator output and compute the validation metrics on it."""
@@ -1106,6 +1185,7 @@ class MetricsMixin:
 
         if output.device != target_batch.device:
             output = output.to(target_batch.device)
+        _require_image_like(output, target_batch, type(self).__name__)
 
         val_config = _get_config_value(self.config, "validation", None)
         views = self._metric_transform_views(output, target_batch, val_config)
@@ -1118,6 +1198,7 @@ class MetricsMixin:
 
     def finalize_validation(self) -> dict[str, float]:
         """Finalize stateful validation metrics."""
+        batch_memo.clear()  # the last batch's shared terms outlive the pass otherwise
         if hasattr(self, "_validation_computer") and self._validation_computer:
             return self._validation_computer.finalize()
         return {}
@@ -1590,18 +1671,11 @@ class MetricsMixin:
 
 
 def universal_validation_keys(strategy_cls: type) -> frozenset[str]:
-    """The undeclared keys ``strategy_cls``'s validation path writes (#2838).
+    """The undeclared keys every default validation path writes: ``val_loss`` and ``loss``.
 
-    ``MetricsMixin.validation_step`` returns only the registry computer's keys,
-    so a strategy that resolves to it earns no ``val_loss`` exemption. Writing
-    ``val_loss`` there instead would need a forward pass and an image-shaped
-    output, which that path deliberately does not assume (#2839). An override
-    is trusted to write ``val_loss``, as ``ModelValidationMixin`` and the
-    diffusion/standard strategies do; one that only extends this default
-    without writing it is not detected here.
+    Both ``ModelValidationMixin`` and ``MetricsMixin`` write ``val_loss`` through
+    ``validation_objective``; a strategy with its own ``validation_step`` is trusted to.
     """
     from spectramr.core.metrics.validation_names import UNIVERSAL_VALIDATION_KEYS
 
-    if getattr(strategy_cls, "validation_step", None) is MetricsMixin.validation_step:
-        return frozenset()
     return UNIVERSAL_VALIDATION_KEYS

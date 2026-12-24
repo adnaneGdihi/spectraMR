@@ -1,0 +1,1 @@
+# Surviving code importing the doomed data-layer set; shrink only (non-negotiable 20). Read by tests/architecture/test_doomed_import_closure.py.

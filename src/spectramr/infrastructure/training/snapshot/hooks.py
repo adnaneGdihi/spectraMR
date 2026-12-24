@@ -19,6 +19,7 @@ import torch
 from torch import nn
 
 from spectramr.core.snapshot_trace import View, current
+from spectramr.infrastructure.training.snapshot.policy import image_domain_key
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +61,17 @@ def _fit(view: View, t: torch.Tensor) -> View:
     return View(kspace=view.kspace, authoritative=view.authoritative, log_scaled=view.log_scaled)
 
 
+def _declared_network(module: Any) -> nn.Module | None:
+    """The submodule ``module`` names in ``SNAPSHOT_NETWORK``, when its method calls it directly.
+
+    A baseline adapter's upstream diffusion object calls ``adapter.upstream``, never
+    ``adapter.forward``, so hooks on the adapter alone record no model call (audit S5).
+    """
+    attr = getattr(type(module), "SNAPSHOT_NETWORK", None)
+    network = getattr(module, attr, None) if attr else None
+    return network if isinstance(network, nn.Module) else None
+
+
 class ModelHooks:
     """Record ``model/input[<name>]`` and ``model/output[<name>]`` on a snapshot step.
 
@@ -92,7 +104,14 @@ class ModelHooks:
             if key not in self._hooked:
                 self._hooked.add(key)
                 self._attach(name, target)
-        self.attach_stages(getattr(module, "_orig_mod", None) or _unwrapped(module))
+        inner = getattr(module, "_orig_mod", None) or _unwrapped(module)
+        network = _declared_network(inner)
+        if network is not None and id(network) not in self._hooked:
+            # Called directly by the upstream method, so its input domain is the
+            # upstream's own: rendered by spectrum, never by the loader's k-space claim.
+            self._hooked.add(id(network))
+            self._attach(name, network, view=View(kspace=True))
+        self.attach_stages(inner)
 
     def attach_stages(self, root: Any) -> None:
         """Hook every module under ``root`` whose class declares a ``snapshot_stage``.
@@ -107,9 +126,18 @@ class ModelHooks:
             group = getattr(type(sub), "snapshot_stage", None)
             if group and id(sub) not in self._hooked:
                 self._hooked.add(id(sub))
-                self._attach(type(sub).__name__, sub, group=group)
+                # The module states whether the k-space it receives is log1p-compressed.
+                log_scaled = getattr(sub, "log_scaled", None)
+                view = (
+                    View(kspace=True, log_scaled=log_scaled)
+                    if isinstance(log_scaled, bool)
+                    else None
+                )
+                self._attach(type(sub).__name__, sub, group=group, view=view)
 
-    def _attach(self, name: str, module: nn.Module, group: str = "model") -> None:
+    def _attach(
+        self, name: str, module: nn.Module, group: str = "model", view: View | None = None
+    ) -> None:
         key = f"{group}:{name}"
 
         def pre(_m: nn.Module, args: tuple, kwargs: dict) -> None:
@@ -122,7 +150,7 @@ class ModelHooks:
                 return
             tensors = flatten_tensors(args, "arg")
             tensors.update(flatten_tensors(kwargs, "kw"))
-            self._add(trace, group, "input", name, tensors)
+            self._add(trace, group, "input", name, tensors, view)
 
         def post(_m: nn.Module, _args: tuple, _kwargs: dict, output: Any) -> None:
             if torch.compiler.is_compiling():
@@ -132,7 +160,7 @@ class ModelHooks:
             trace = current()
             if trace is None or depth:
                 return
-            self._add(trace, group, "output", name, flatten_tensors(output))
+            self._add(trace, group, "output", name, flatten_tensors(output), view)
 
         try:
             self.handles.append(module.register_forward_pre_hook(pre, with_kwargs=True))
@@ -143,20 +171,28 @@ class ModelHooks:
             logger.warning("[snapshot] could not hook model %r: %s", name, exc)
 
     def _add(
-        self, trace: Any, group: str, kind: str, name: str, tensors: dict[str, torch.Tensor]
+        self,
+        trace: Any,
+        group: str,
+        kind: str,
+        name: str,
+        tensors: dict[str, torch.Tensor],
+        declared: View | None = None,
     ) -> None:
         if not tensors:
             return
         if group == "model":
-            view = trace.model_views.get(kind) or self._view_for(f"model_{kind}")
+            view = declared or trace.model_views.get(kind) or self._view_for(f"model_{kind}")
             source = f"forward hook on env.models[{name!r}]"
         else:  # a DC / projection module may take or return either domain
-            view, source = View(kspace=True), f"forward hook on {name} (snapshot_stage)"
+            view = declared or View(kspace=True)
+            source = f"forward hook on {name} (snapshot_stage)"
+        # One stage view covers every tensor of the call, but masks and coil maps are never a spectrum.
         trace.add(
             group,
             f"{kind}[{name}]",
             tensors,
-            views={k: _fit(view, t) for k, t in tensors.items()},
+            views={k: View() if image_domain_key(k) else _fit(view, t) for k, t in tensors.items()},
             params=None,
             source=source,
         )

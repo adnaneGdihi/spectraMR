@@ -15,23 +15,10 @@ from typing import Any
 
 import numpy as np
 
+from spectramr.data.plane.writers.service import WRITER, VolumeLayout
+from spectramr.shared.utils.safe_io import atomic_publish
+
 logger = logging.getLogger(__name__)
-
-try:
-    import nibabel as nib
-
-    HAVE_NIBABEL = True
-except ImportError:
-    nib = None
-    HAVE_NIBABEL = False
-
-try:
-    import h5py
-
-    HAVE_H5PY = True
-except ImportError:
-    h5py = None
-    HAVE_H5PY = False
 
 __all__ = ["MANIFEST_NAME", "OUTPUT_FORMATS", "PAIR_KEYS", "write_manifest", "write_pair"]
 
@@ -40,13 +27,8 @@ PAIR_KEYS: tuple[str, ...] = ("ulf", "hf", "theta")
 MANIFEST_NAME = "manifest.json"
 
 
-def _require_backend(fmt: str) -> None:
-    if fmt not in OUTPUT_FORMATS:
-        raise ValueError(f"output_format {fmt!r} is not one of {OUTPUT_FORMATS}")
-    if fmt == "nifti" and not HAVE_NIBABEL:
-        raise ImportError("output_format 'nifti' needs nibabel, which is not installed")
-    if fmt == "h5" and not HAVE_H5PY:
-        raise ImportError("output_format 'h5' needs h5py, which is not installed")
+# Container suffix per format; a NIfTI pair is one file per key.
+_CONTAINERS: dict[str, str] = {"h5": ".h5", "npz": ".npz"}
 
 
 def write_pair(
@@ -59,29 +41,22 @@ def write_pair(
     fmt: str,
 ) -> list[str]:
     """Write one pair and return its file paths relative to ``root``."""
-    _require_backend(fmt)
+    if fmt not in OUTPUT_FORMATS:
+        raise ValueError(f"output_format {fmt!r} is not one of {OUTPUT_FORMATS}")
     missing = set(PAIR_KEYS) - set(arrays)
     if missing:
         raise ValueError(f"pair {index} lacks {sorted(missing)}")
     folder = root / ("accepted" if accepted else "rejected") / f"shard_{shard:03d}"
     folder.mkdir(parents=True, exist_ok=True)
     stem = f"pair_{index:06d}"
-    data = {k: np.asarray(arrays[k], dtype=np.float32) for k in PAIR_KEYS}
-    if fmt == "npz":
-        paths = [folder / f"{stem}.npz"]
-        np.savez_compressed(paths[0], **data)
-    elif fmt == "h5":
-        paths = [folder / f"{stem}.h5"]
-        with h5py.File(paths[0], "w") as handle:
-            for key, value in data.items():
-                handle.create_dataset(key, data=value)
+    data = {k: WRITER.cast(arrays[k], "float32") for k in PAIR_KEYS}
+    if fmt in _CONTAINERS:
+        paths = [folder / f"{stem}{_CONTAINERS[fmt]}"]
+        WRITER.write_arrays(paths[0], data)
     else:
-        paths = []
-        for key, value in data.items():
-            # NIfTI is (X, Y, C): spatial axes first, channels last.
-            path = folder / f"{stem}_{key}.nii.gz"
-            nib.save(nib.Nifti1Image(np.moveaxis(value, 0, -1), np.eye(4)), path)
-            paths.append(path)
+        paths = [folder / f"{stem}_{key}.nii.gz" for key in data]
+        for path, value in zip(paths, data.values(), strict=True):
+            WRITER.write_volume(path, value, np.eye(4), layout=VolumeLayout.CHANNEL_LAST)
     return [str(p.relative_to(root)) for p in paths]
 
 
@@ -96,6 +71,7 @@ def write_manifest(root: Path, records: list[dict[str, Any]], provenance: dict[s
         "pairs": records,
     }
     path = root / MANIFEST_NAME
-    path.write_text(json.dumps(payload, indent=2, default=str))
+    text = json.dumps(payload, indent=2, default=str)
+    atomic_publish(path, lambda temp: Path(temp).write_text(text))
     logger.info("PMPS manifest: %d pairs (%d accepted) at %s", len(records), accepted, path)
     return path

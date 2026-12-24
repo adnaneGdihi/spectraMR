@@ -104,3 +104,8 @@ def test_active_epi_block_without_echo_spacing_raises_at_load(term: str) -> None
         kw["b0_map_key"] = "b0"
     with pytest.raises(ValueError, match="echo_spacing_s is required"):
         UnwarpConfig(**kw)
+
+
+def test_inactive_block_passes_non_5d_input_through() -> None:
+    img = torch.zeros(1, 1, 8, 8)
+    assert UlfUnwarp(_cfg(enable_maxwell=False)).apply(img, {}) is img

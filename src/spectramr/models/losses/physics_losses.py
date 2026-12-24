@@ -6,7 +6,9 @@ constraints, including k-space consistency, Bloch equation residuals, and
 spectral domain losses.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 import torch
@@ -14,12 +16,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from spectramr.core.coil_map_names import kwargs_accepted_by
-from spectramr.data.transforms.normalization import decompress_kspace_log
+from spectramr.data.normalization.kspace_log import decompress_kspace_log
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c, sense_forward
 from spectramr.models.losses.registry import register_loss
 
 
-@register_loss(name="non_cartesian_graph", aliases=["NonCartesianGraphLoss"])
+@register_loss(name="non_cartesian_graph")
 class NonCartesianGraphLoss(nn.Module):
     r"""Cross-Domain Spectral Loss for Non-Cartesian MRI.
 
@@ -51,23 +53,7 @@ class NonCartesianGraphLoss(nn.Module):
             pred_graph_nodes: [B, N, 2] Predicted k-space samples (Real, Imag)
             target_image: [B, 1, H, W] Ground Truth Image (Real/Magnitude)
             trajectory: [B, N, 2] Trajectory coordinates (Kx, Ky)
-            dcf: [B, N] Optional density compensation weights for forward operator optimization
-
-        forward method for NonCartesianGraphLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            pred_graph_nodes (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target_image (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            trajectory (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            dcf (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            dcf: [B, N] Optional density compensation weights for forward operator optimization"""
         # Ensure graph nodes are complex for NUFFT
         if pred_graph_nodes.shape[-1] == 2 and not pred_graph_nodes.is_complex():
             pred_kspace = torch.complex(pred_graph_nodes[..., 0], pred_graph_nodes[..., 1])
@@ -87,7 +73,7 @@ class NonCartesianGraphLoss(nn.Module):
         return image_loss
 
 
-@register_loss(name="graph_consistency", aliases=["GraphConsistencyLoss"])
+@register_loss(name="graph_consistency")
 class GraphConsistencyLoss(nn.Module):
     r"""Physics-consistent Graph-to-Graph Loss.
 
@@ -106,11 +92,6 @@ class GraphConsistencyLoss(nn.Module):
         \mathcal{L}_{GraphConsistency} = \mathbb{E}[ dcf \odot \| \hat{k}_{graph} - k_{graph} \|_2^2 ]"""
 
     def __init__(self, density_weighting: bool = True) -> None:
-        """__init__.
-
-        Args:
-            density_weighting (bool): Description.
-        """
         super().__init__()
         self.density_weighting = density_weighting
         self.mse = nn.MSELoss(reduction="none")
@@ -125,22 +106,7 @@ class GraphConsistencyLoss(nn.Module):
         Args:
             pred_nodes: [B, N, 2] (Real, Imag) or [B, C, H, W] grid.
             target_nodes: [B, N, 2] (Real, Imag) or [B, C, H, W] grid.
-            dcf: [B, N] Density weights
-
-        forward method for GraphConsistencyLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            pred_nodes (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target_nodes (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            dcf (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            dcf: [B, N] Density weights"""
         # Convert grid inputs [B, C, H, W] to flat graph [B, H*W, C] -> [B, N, 2]
         if pred_nodes.dim() == 4:
             b, c = pred_nodes.shape[:2]
@@ -156,8 +122,11 @@ class GraphConsistencyLoss(nn.Module):
 
         if self.density_weighting:
             if dcf is None:
-                # Warn once or raise? raising ensures correctness.
-                pass  # Assume dcf might be missing if implicit uniform, but for spiral it's critical.
+                raise ValueError(
+                    "graph_consistency: density_weighting=True needs the density compensation "
+                    "`dcf` input, which was not passed. Supply dcf, or set "
+                    "kwargs: {density_weighting: false} for an unweighted term."
+                )
             else:
                 # Apply DCF Weighting
                 # If dcf is 2D grid, flatten
@@ -177,7 +146,7 @@ class GraphConsistencyLoss(nn.Module):
         return error_mag.mean()
 
 
-@register_loss(name="bloch_residual", aliases=["BlochResidualLoss"])
+@register_loss(name="bloch_residual")
 class BlochResidualLoss(nn.Module):
     """
     Physics-Informed Bloch Residual Loss.
@@ -214,24 +183,7 @@ class BlochResidualLoss(nn.Module):
             B0_map: [Batch, 1, H, W] Off-resonance map (Tesla) - Optional
 
         Returns:
-            Scalar Loss (Residual of Bloch Equation)
-
-        forward method for BlochResidualLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            M_pred (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            T1_map (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            T2_map (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            PD_map (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            B0_map (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Scalar Loss (Residual of Bloch Equation)"""
         # 0. Shapes and Time
         if M_pred.dim() != 5:
             raise ValueError(f"M_pred must be [B, T, 3, H, W]; got {tuple(M_pred.shape)}.")
@@ -316,7 +268,7 @@ class BlochResidualLoss(nn.Module):
         return residual
 
 
-@register_loss(name="physics_constraint", aliases=["PhysicsConstraintLoss"])
+@register_loss(name="physics_constraint")
 class PhysicsConstraintLoss(nn.Module):
     r"""Physics-informed constraint loss for MRI reconstruction.
 
@@ -333,13 +285,6 @@ class PhysicsConstraintLoss(nn.Module):
         energy_weight: float = 0.1,
         kspace_weight: float = 0.1,
     ) -> None:
-        """__init__.
-
-        Args:
-            smoothness_weight (float): Description.
-            energy_weight (float): Description.
-            kspace_weight (float): Description.
-        """
         super().__init__()
         self.smoothness_weight = smoothness_weight
         self.energy_weight = energy_weight
@@ -412,28 +357,12 @@ class PhysicsConstraintLoss(nn.Module):
         target: torch.Tensor,
         kspace_target: torch.Tensor | None = None,
         mask: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, dict[str, float]]:
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Compute combined physics loss.
 
         Returns:
-            Tuple of (total_loss, metrics_dict)
-
-        forward method for PhysicsConstraintLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            pred (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            kspace_target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, dict]: Dictionary containing tensor outputs.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
-        metrics: dict[str, float] = {}
+            Tuple of (total_loss, metrics_dict)"""
+        metrics: dict[str, torch.Tensor] = {}
         # Accumulate as a graph-connected tensor — never via ``.item()`` (which
         # would return a gradient-free Python float and silently zero the loss).
         total_loss = torch.zeros((), device=pred.device)
@@ -442,24 +371,24 @@ class PhysicsConstraintLoss(nn.Module):
         if self.smoothness_weight > 0:
             smooth_loss = self.compute_smoothness_loss(pred)
             total_loss = total_loss + self.smoothness_weight * smooth_loss
-            metrics["loss/physics_smoothness"] = smooth_loss.item()
+            metrics["loss/physics_smoothness"] = smooth_loss.detach()
 
         # Energy
         if self.energy_weight > 0:
             energy_loss = self.compute_energy_conservation_loss(pred, target)
             total_loss = total_loss + self.energy_weight * energy_loss
-            metrics["loss/physics_energy"] = energy_loss.item()
+            metrics["loss/physics_energy"] = energy_loss.detach()
 
         # K-space
         if self.kspace_weight > 0 and kspace_target is not None:
             kspace_loss = self.compute_kspace_consistency_loss(pred, kspace_target, mask)
             total_loss = total_loss + self.kspace_weight * kspace_loss
-            metrics["loss/physics_kspace"] = kspace_loss.item()
+            metrics["loss/physics_kspace"] = kspace_loss.detach()
 
         return total_loss, metrics
 
 
-@register_loss(name="snr_preserving", aliases=["SNRPreservingLoss"])
+@register_loss(name="snr_preserving")
 class SNRPreservingLoss(nn.Module):
     """Loss function that penalizes SNR Degradation.
     Mathematical Formulation:
@@ -468,39 +397,12 @@ class SNRPreservingLoss(nn.Module):
         \\mathcal{L}_{SNR} = \\lambda \\max(0, \\text{SNR}_{target} - \\text{SNR}_{current})"""
 
     def __init__(self, target_snr: float = 20.0, weight: float = 1.0) -> None:
-        """__init__.
-
-        Args:
-            target_snr (float): Description.
-            weight (float): Description.
-        """
         super().__init__()
         self.target_snr = target_snr
         self.weight = weight
 
     def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         # Signal power
-        """forward.
-
-        Args:
-            pred (torch.Tensor): Description.
-            target (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for SNRPreservingLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            pred (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         signal = torch.mean(target**2)
 
         # Noise power (mse)
@@ -516,7 +418,7 @@ class SNRPreservingLoss(nn.Module):
         return self.weight * penalty
 
 
-@register_loss(name="physics_informed", aliases=["PhysicsInformedLoss"])
+@register_loss(name="physics_informed")
 class PhysicsInformedLoss(nn.Module):
     r"""Physics-informed loss functions for MRI reconstruction.
     Mathematical Formulation:
@@ -530,13 +432,6 @@ class PhysicsInformedLoss(nn.Module):
         lambda_dc: float = 1.0,
         lambda_reg: float = 0.01,
     ) -> None:
-        """__init__.
-
-        Args:
-            lambda_l2 (float): Description.
-            lambda_dc (float): Description.
-            lambda_reg (float): Description.
-        """
         super().__init__()
         self.lambda_l2 = lambda_l2
         self.lambda_dc = lambda_dc
@@ -560,24 +455,7 @@ class PhysicsInformedLoss(nn.Module):
             mask: Sampling mask (optional)
 
         Returns:
-            Dictionary of loss components
-
-        forward method for PhysicsInformedLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            pred (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            pred_kspace (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target_kspace (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            dict[str, torch.Tensor]: Dictionary containing tensor outputs.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Dictionary of loss components"""
         losses: dict[str, torch.Tensor] = {}
 
         # L2 loss in image space
@@ -647,7 +525,7 @@ class PhysicsInformedLoss(nn.Module):
         return losses
 
 
-@register_loss(name="parallel_imaging_kspace", aliases=["ParallelImagingKSpaceLoss"])
+@register_loss(name="parallel_imaging_kspace")
 class ParallelImagingKSpaceLoss(nn.Module):
     """
     K-Space Consistency Loss with Parallel Imaging Support.
@@ -656,14 +534,9 @@ class ParallelImagingKSpaceLoss(nn.Module):
     multi-coil sensitivities and forward transforms.
     """
 
-    def __init__(self, fft_transformer: Any | None = None) -> None:
-        """
-        Args:
-            fft_transformer: Object dealing with FFT operations (must implement fft2c).
-                           If None, the physics SSOT ``fft2c`` is used.
-        """
+    def __init__(self) -> None:
+        """Single-coil k-space is ``fft2c``; with coil maps it is ``sense_forward``."""
         super().__init__()
-        self.fft_transformer = fft_transformer
         self.l1 = nn.L1Loss()
 
     def forward(
@@ -678,23 +551,7 @@ class ParallelImagingKSpaceLoss(nn.Module):
             hr_fakes: [B, C, H, W] Predicted image (Magnitude or Complex)
             measured_kspace: [B, Coils, H, W] or [B, H, W] Measured K-space
             coil_sensitivities: [B, Coils, H, W] Optional sensitivity maps
-            mask: Optional sampling mask
-
-        forward method for ParallelImagingKSpaceLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            hr_fakes (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            measured_kspace (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            coil_sensitivities (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            mask: Optional sampling mask"""
         # 1. Forward Operator: Image -> K-Space
         # 1. Forward Operator: Image -> K-Space
         if coil_sensitivities is not None:
@@ -703,18 +560,8 @@ class ParallelImagingKSpaceLoss(nn.Module):
             # but we assume hr_fakes matches input convention
             pred_kspace = sense_forward(hr_fakes, smaps=coil_sensitivities)
 
-        elif self.fft_transformer is not None:
-            # Use provided transformer
-            pred_kspace = self.fft_transformer.fft2c(hr_fakes)
         else:
-            # Standard FFT (single coil assumption if no sens provided)
-            # Ensure complex input for FFT
-            hr_complex = self._ensure_complex(hr_fakes)
-            # Use centered FFT to match standard MRI convention
-            # (Matches fft2c behavior)
-            from spectramr.infrastructure.physics.fft_ops import fft2c
-
-            pred_kspace = fft2c(hr_complex)
+            pred_kspace = fft2c(hr_fakes)
 
         # 2. Alignment & Loss
         target_kspace = measured_kspace
@@ -736,24 +583,6 @@ class ParallelImagingKSpaceLoss(nn.Module):
             target_kspace = target_kspace * mask
         loss: torch.Tensor = self.l1(pred_kspace, target_kspace)
         return loss
-
-    def _ensure_complex(self, x: torch.Tensor) -> torch.Tensor:
-        """Ensure tensor is in complex format (not B,C,H,W with last dim 2)."""
-        if torch.is_complex(x):
-            return x
-
-        # If (B, C, H, W) with even C, view as complex
-        if x.dim() == 4 and x.shape[1] % 2 == 0:
-            B, C, H, W = x.shape
-            x_reshaped = x.permute(0, 2, 3, 1).contiguous().view(B, H, W, C // 2, 2)
-            return torch.view_as_complex(x_reshaped).permute(0, 3, 1, 2)
-
-        # If (B, H, W, 2), view as complex
-        if x.shape[-1] == 2:
-            return torch.view_as_complex(x)
-
-        # If real (B, 1, H, W) or (B, H, W), treat as real part
-        return x
 
     def _align_complex_shapes(
         self, pred: torch.Tensor, target: torch.Tensor
@@ -779,7 +608,7 @@ class ParallelImagingKSpaceLoss(nn.Module):
         return pred, target
 
 
-@register_loss(name="spectral_kspace", aliases=["SpectralKSpaceLoss", "kspace"])
+@register_loss(name="spectral_kspace")
 class SpectralKSpaceLoss(nn.Module):
     r"""Log-L1 K-Space Loss ("Spectral Loss") for frequency-aware optimization.
 
@@ -793,11 +622,6 @@ class SpectralKSpaceLoss(nn.Module):
         \mathcal{L}_{SpectralKSpace} = \| \log(|\mathcal{F}(\hat{y})| + \epsilon) - \log(|\mathcal{F}(y)| + \epsilon) \|_1"""
 
     def __init__(self, epsilon: float = 1e-8) -> None:
-        """__init__.
-
-        Args:
-            epsilon (float): Description.
-        """
         super().__init__()
         self.epsilon = epsilon
 
@@ -805,21 +629,7 @@ class SpectralKSpaceLoss(nn.Module):
         """
         Args:
            pred_img: [B, C, H, W]
-           target_img: [B, C, H, W]
-
-        forward method for SpectralKSpaceLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            pred_img (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target_img (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+           target_img: [B, C, H, W]"""
         # Ensure complex input for standard physics convention if needed,
         # or just take FFT of image representation
         if pred_img.shape[-1] == 2 and not pred_img.is_complex():
@@ -882,12 +692,6 @@ class HFENLoss(nn.Module):
     kernel: torch.Tensor
 
     def __init__(self, kernel_size: int = 5, sigma: float = 1.0) -> None:
-        """__init__.
-
-        Args:
-            kernel_size (int): Description.
-            sigma (float): Description.
-        """
         super().__init__()
         self.kernel_size = kernel_size
         self.sigma = sigma
@@ -917,21 +721,7 @@ class HFENLoss(nn.Module):
         """
         Args:
             pred: [B, C, H, W] Input image
-            target: [B, C, H, W] Target image
-
-        forward method for HFENLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            pred (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            target: [B, C, H, W] Target image"""
         # Handle Complex or 2-channel
         # Typically computed on Magnitude
         if pred.is_complex():
@@ -981,7 +771,7 @@ class HFENLoss(nn.Module):
 # =============================================================================
 
 
-@register_loss(name="focal_frequency", aliases=["FocalFrequencyLoss", "InvertedFocalFrequencyLoss"])
+@register_loss(name="focal_frequency")
 class InvertedFocalFrequencyLoss(nn.Module):
     """Inverted Focal Frequency Loss for Image Reconstruction.
 
@@ -998,11 +788,10 @@ class InvertedFocalFrequencyLoss(nn.Module):
 
         \\mathcal{L}_{InvertedFocal} = \\mathbb{E} \\left[ (1 + \\alpha |k|^2) | \\hat{k} - k |^2 \\right]"""
 
-    def __init__(self, alpha: float = 2.0, **kwargs: Any) -> None:
+    def __init__(self, alpha: float = 2.0) -> None:
         """
         Args:
             alpha: Controls the steepness of the high-frequency penalty.
-            **kwargs: Accepted and never read.
         """
         super().__init__()
         self.alpha = alpha
@@ -1031,29 +820,6 @@ class InvertedFocalFrequencyLoss(nn.Module):
         # If real, convert to complex automatically by fft2c (it handles it)
         # 1. Compute 2D FFT with orthonormal normalization & shift (using physics module)
         # fft2c returns centered k-space with orthonormal normalization
-        """forward.
-
-        Args:
-            pred (torch.Tensor): Description.
-            target (torch.Tensor): Description.
-            weight_matrix (Optional[torch.Tensor]): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for InvertedFocalFrequencyLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            pred (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            weight_matrix (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         pred_shifted = fft2c(pred)
         target_shifted = fft2c(target)
 
@@ -1110,22 +876,7 @@ class ManifoldConstrainedGradient(nn.Module):
             mask: Undersampling mask [B, 1, H, W]
 
         Returns:
-            Physics-corrected prediction [B, C, H, W]
-
-        forward method for ManifoldConstrainedGradient.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x_pred (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            y_measured (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Physics-corrected prediction [B, C, H, W]"""
         # Ensure complex for FFT
         if not x_pred.is_complex():
             if x_pred.shape[1] % 2 == 0:
@@ -1150,7 +901,7 @@ class ManifoldConstrainedGradient(nn.Module):
         return x_corrected
 
 
-@register_loss(name="divergence_free", aliases=["DivergenceFreeLoss"])
+@register_loss(name="divergence_free")
 class DivergenceFreeLoss(nn.Module):
     """Divergence-Free Penalty for Motion/Deformation Fields.
 
@@ -1163,24 +914,10 @@ class DivergenceFreeLoss(nn.Module):
         \\mathcal{L}_{DivergenceFree} = \\mathbb{E}[ (\nabla \\cdot \\vec{v})^2 ]"""
 
     def __init__(self) -> None:
-        """__init__."""
         super().__init__()
 
     def forward(self, flow: torch.Tensor) -> torch.Tensor:
-        """Compute divergence penalty for 2D flow field [B, 2, H, W].
-
-        forward method for DivergenceFreeLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            flow (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Compute divergence penalty for 2D flow field [B, 2, H, W]."""
         vx, vy = flow[:, 0:1], flow[:, 1:2]
 
         # Central differences on the shared interior: dvx_dx is centred at column
@@ -1194,7 +931,7 @@ class DivergenceFreeLoss(nn.Module):
         return torch.mean(divergence**2)
 
 
-@register_loss(name="jacobian_determinant", aliases=["JacobianDeterminantLoss"])
+@register_loss(name="jacobian_determinant")
 class JacobianDeterminantLoss(nn.Module):
     r"""Jacobian Determinant Loss for Deformation Fields.
 
@@ -1207,20 +944,7 @@ class JacobianDeterminantLoss(nn.Module):
         \mathcal{L}_{JacobianDet} = \mathbb{E}[ \max(0, -|J_v|) ]"""
 
     def forward(self, flow: torch.Tensor) -> torch.Tensor:
-        """Compute Jacobian penalty for 2D flow [B, 2, H, W].
-
-        forward method for JacobianDeterminantLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            flow (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Compute Jacobian penalty for 2D flow [B, 2, H, W]."""
         dx, dy = flow[:, 0:1], flow[:, 1:2]
 
         # Forward differences
@@ -1253,7 +977,7 @@ def _interleaved_to_complex(x: torch.Tensor) -> torch.Tensor:
     return torch.complex(x, torch.zeros_like(x))
 
 
-@register_loss(name="data_consistency", aliases=["DataConsistencyLoss"])
+@register_loss(name="data_consistency")
 class DataConsistencyLoss(nn.Module):
     """Data Consistency Loss for Unrolled Optimization.
 
@@ -1268,11 +992,6 @@ class DataConsistencyLoss(nn.Module):
     """
 
     def __init__(self, lambda_dc: float = 1.0) -> None:
-        """__init__.
-
-        Args:
-            lambda_dc (float): Description.
-        """
         super().__init__()
         self.lambda_dc = lambda_dc
 
@@ -1282,22 +1001,7 @@ class DataConsistencyLoss(nn.Module):
         measured_kspace: torch.Tensor,
         mask: torch.Tensor,
     ) -> torch.Tensor:
-        """Compute DC loss.
-
-        forward method for DataConsistencyLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            pred_image (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            measured_kspace (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Compute DC loss."""
         # Both sides follow the project's interleaved [B, 2C, H, W] real/imag
         # convention; a plain complex cast would FFT the real and imaginary
         # channels as two separate real images.
@@ -1308,7 +1012,7 @@ class DataConsistencyLoss(nn.Module):
         return self.lambda_dc * torch.mean(torch.abs(residual) ** 2)
 
 
-@register_loss(name="qmap_physics", aliases=["SelfSupervisedPhysicsLoss", "PhysicsForwardLoss"])
+@register_loss(name="qmap_physics")
 class SelfSupervisedPhysicsLoss(nn.Module):
     """Self-Supervised Physics-Driven Loss for Quantitative Mapping.
 
@@ -1426,24 +1130,7 @@ class SelfSupervisedPhysicsLoss(nn.Module):
         Physics Forward Pass:
             1. SPGR Bloch simulation: (T1, T2, PD) -> Image magnitude
             2. SENSE forward model: Image * Sensitivity -> Coil images -> K-space
-            3. Data consistency: Compare masked k-space regions
-
-        forward method for SelfSupervisedPhysicsLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            pred_params (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target_kspace (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            sensitivity_maps (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            acq_params (dict | None): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            3. Data consistency: Compare masked k-space regions"""
         if acq_params is None:
             raise ValueError("acq_params dict required: must contain TR, TE, flip_angle")
 
@@ -1480,7 +1167,7 @@ class SelfSupervisedPhysicsLoss(nn.Module):
         return total_loss
 
 
-@register_loss(name="qmap_physics_advanced", aliases=["AdvancedPhysicsLoss"])
+@register_loss(name="qmap_physics_advanced")
 class AdvancedSelfSupervisedPhysicsLoss(SelfSupervisedPhysicsLoss):
     r"""Extended Physics Loss with B0/B1 Field Corrections.
 
@@ -1593,10 +1280,7 @@ class AdvancedSelfSupervisedPhysicsLoss(SelfSupervisedPhysicsLoss):
         return total_loss
 
 
-@register_loss(
-    name="energy_conservation",
-    aliases=["parseval_energy", "kspace_energy_conservation"],
-)
+@register_loss(name="energy_conservation")
 class EnergyConservationLoss(nn.Module):
     """Parseval's Theorem Energy Conservation Loss.
 
@@ -1630,13 +1314,6 @@ class EnergyConservationLoss(nn.Module):
         reduction: str = "mse",
         margin: float = 0.05,
     ) -> None:
-        """__init__.
-
-        Args:
-            energy_method (str): Description.
-            reduction (str): Description.
-            margin (float): Description.
-        """
         super().__init__()
         if energy_method not in ("magnitude_squared", "complex_norm"):
             msg = f"Unknown energy_method: {energy_method}"
@@ -1661,31 +1338,10 @@ class EnergyConservationLoss(nn.Module):
             target_kspace: Target k-space [B, C, H, W] or [B, C, 2, H, W]
 
         Returns:
-            Scalar loss value penalizing energy deviation
-
-        forward method for EnergyConservationLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            pred_kspace (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target_kspace (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Scalar loss value penalizing energy deviation"""
 
         # Helper to compute energy from k-space representation
         def compute_energy(kspace: torch.Tensor) -> torch.Tensor:
-            """compute_energy.
-
-            Args:
-                kspace (torch.Tensor): Description.
-            Returns:
-                torch.Tensor: Description.
-            """
             if kspace.is_complex():
                 # Complex tensor: E = sum(|K|^2)
                 return torch.sum(torch.abs(kspace) ** 2, dim=(-2, -1))
@@ -1732,6 +1388,25 @@ class EnergyConservationLoss(nn.Module):
         return loss
 
 
+#: Per-loss-computation memo of complex images, keyed by operand identity; None outside.
+_SHARED_IMAGES: ContextVar[dict | None] = ContextVar("shared_kspace_images", default=None)
+
+
+@contextmanager
+def shared_kspace_images() -> Iterator[None]:
+    """Within the block, each k-space operand is inverse-transformed once.
+
+    Several loss terms bridge the same prediction and target to the image domain;
+    inside this scope they share one complex image (and one autograd node) per
+    operand. An operand or image changed in place since it was cached misses.
+    """
+    token = _SHARED_IMAGES.set({})
+    try:
+        yield
+    finally:
+        _SHARED_IMAGES.reset(token)
+
+
 def kspace_to_image(
     kspace: torch.Tensor, *, return_complex: bool = False, log_scaled: bool = False
 ) -> torch.Tensor:
@@ -1753,19 +1428,42 @@ def kspace_to_image(
     Returns:
         The complex image, or its magnitude.
     """
+    shared = _SHARED_IMAGES.get()
+    if shared is None or torch.is_inference_mode_enabled():
+        img_complex = _complex_image(kspace, log_scaled)
+    else:
+        # Whether the image carries a graph is part of the key: a no_grad image of the
+        # prediction handed to a grad consumer drops its gradient; a target has none to drop.
+        tracked = torch.is_grad_enabled() and kspace.requires_grad
+        key = (id(kspace), kspace._version, log_scaled, tracked)
+        hit = shared.get(key)
+        if hit is not None and hit[0] is kspace and hit[1]._version == hit[2]:
+            img_complex = hit[1]
+        else:
+            img_complex = _complex_image(kspace, log_scaled)
+            shared[key] = (kspace, img_complex, img_complex._version)
+    return img_complex if return_complex else torch.abs(img_complex)
+
+
+def _complex_image(kspace: torch.Tensor, log_scaled: bool) -> torch.Tensor:
     if not torch.is_complex(kspace):
         if kspace.shape[-1] == 2:
             kspace = torch.view_as_complex(kspace)
         else:
-            B, _, H, W = kspace.shape
-            C = kspace.shape[1] // 2
+            B, channels, H, W = kspace.shape
+            if channels % 2:
+                raise ValueError(
+                    f"kspace_to_image: a real k-space tensor must interleave real/imag channels "
+                    f"[B, 2C, H, W]; got {channels} channels in {tuple(kspace.shape)}. Pass complex "
+                    "k-space, or declare the loss where its input is already an image."
+                )
+            C = channels // 2
             kspace = torch.view_as_complex(
                 kspace.view(B, C, 2, H, W).permute(0, 1, 3, 4, 2).contiguous()
             )
     if log_scaled:
         kspace = decompress_kspace_log(kspace)
-    img_complex = ifft2c(kspace)
-    return img_complex if return_complex else torch.abs(img_complex)
+    return ifft2c(kspace)
 
 
 class DifferentiableFourierBridge(nn.Module):
@@ -1779,19 +1477,20 @@ class DifferentiableFourierBridge(nn.Module):
         spatial_loss_fn: Callable[..., torch.Tensor] | None = None,
         return_complex: bool = False,
         log_scaled: bool = False,
+        bridge_target: bool = True,
     ) -> None:
-        """__init__.
-
+        """
         Args:
-            spatial_loss_fn (Any): Description.
-            return_complex (bool): Description.
             log_scaled (bool): The operands are ``log1p``-compressed k-space; see
                 :func:`kspace_to_image`.
+            bridge_target (bool): False when the target arrives already in the loss
+                domain from a declared ``adapters.pre_loss_target`` chain.
         """
         super().__init__()
         self.spatial_loss_fn = spatial_loss_fn
         self.return_complex = return_complex
         self.log_scaled = log_scaled
+        self.bridge_target = bridge_target
 
     def _kspace_to_image(self, kspace: torch.Tensor) -> torch.Tensor:
         """Delegate to :func:`kspace_to_image` with this bridge's settings."""
@@ -1806,35 +1505,12 @@ class DifferentiableFourierBridge(nn.Module):
         spatial_mask: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> torch.Tensor:
-        """forward.
-
-        Args:
-            k_pred (torch.Tensor): Description.
-            k_target (torch.Tensor): Description.
-            spatial_mask (torch.Tensor): Description.
-        Returns:
-            Any: Description.
-
-        forward method for DifferentiableFourierBridge.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            k_pred (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            k_target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            spatial_mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         if self.spatial_loss_fn is None:
             raise ValueError("spatial_loss_fn must be provided to compute loss natively")
 
-        # Project both prediction and target to image space
+        # Prediction always bridges; the target only when no pre_loss_target chain owns it.
         img_pred = self._kspace_to_image(k_pred)
-        img_target = self._kspace_to_image(k_target)
+        img_target = self._kspace_to_image(k_target) if self.bridge_target else k_target
 
         # Apply the spatial operation (e.g., Background Suppression)
         if spatial_mask is not None:
@@ -1848,7 +1524,19 @@ class DifferentiableFourierBridge(nn.Module):
         return loss
 
 
-@register_loss(name="background_suppression", aliases=["BackgroundSuppressionLoss"])
+def _row_quantile(flat: torch.Tensor, q: float) -> torch.Tensor:
+    """``torch.quantile(flat, q, dim=1, keepdim=True)`` (linear) by two selections, not a sort."""
+    # Same rank arithmetic as ATen's quantile (in the input dtype), so the weight matches exactly.
+    rank = torch.tensor(q, dtype=flat.dtype) * (flat.shape[1] - 1)
+    below, above = int(rank.floor()), int(rank.ceil())
+    lo = flat.kthvalue(below + 1, dim=1, keepdim=True).values
+    if above == below:
+        return lo
+    hi = flat.kthvalue(above + 1, dim=1, keepdim=True).values
+    return torch.lerp(lo, hi, float(rank - below))
+
+
+@register_loss(name="background_suppression")
 class BackgroundSuppressionLoss(nn.Module):
     r"""Background (Noise) Suppression Loss.
 
@@ -1886,12 +1574,6 @@ class BackgroundSuppressionLoss(nn.Module):
         \mathcal{L}_{Background} = \mathbb{E}[ | \hat{y} | \odot M_{bg} ]"""
 
     def __init__(self, threshold_ratio: float = 1.5, use_fourier_bridge: bool = True) -> None:
-        """__init__.
-
-        Args:
-            threshold_ratio (float): Description.
-            use_fourier_bridge (bool): Description.
-        """
         super().__init__()
         self.ratio = threshold_ratio
         self.use_fourier_bridge = use_fourier_bridge
@@ -1903,8 +1585,9 @@ class BackgroundSuppressionLoss(nn.Module):
                 return pred.abs().mean()
 
             # Wrap the spatial logic in the differentiable bridge to preserve Parseval's theorem
+            # l1_mae never reads the target, so the bridge is told not to transform it.
             self.bridge: DifferentiableFourierBridge | None = DifferentiableFourierBridge(
-                spatial_loss_fn=l1_mae
+                spatial_loss_fn=l1_mae, bridge_target=False
             )
         else:
             self.bridge = None
@@ -1919,21 +1602,7 @@ class BackgroundSuppressionLoss(nn.Module):
             k_gt: Ground truth tensor (same domain as k_pred).
 
         Returns:
-            Scalar loss (penalizes nonzero pred in background regions)
-
-        forward method for BackgroundSuppressionLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            k_pred (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            k_gt (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Scalar loss (penalizes nonzero pred in background regions)"""
         if self.bridge is not None:
             # ── K-SPACE PATH ──────────────────────────────────────────────────
             # Derive background mask from GT without gradients (mask is non-differentiable)
@@ -1941,12 +1610,12 @@ class BackgroundSuppressionLoss(nn.Module):
                 img_gt = self.bridge._kspace_to_image(k_gt)
                 B = img_gt.shape[0]
                 flat_gt = img_gt.reshape(B, -1)
-                noise_level = torch.quantile(flat_gt, 0.1, dim=1, keepdim=True)
-                noise_level = noise_level.view(B, 1, 1, 1)
+                noise_level = _row_quantile(flat_gt, 0.1)
+                noise_level = noise_level.view(B, *([1] * (img_gt.dim() - 1)))
                 bg_mask = (img_gt < (self.ratio * noise_level)).float()
 
             # Bridge projects k_pred into image space (differentiable) then masks + MAE
-            bridged: torch.Tensor = self.bridge(k_pred=k_pred, k_target=k_gt, spatial_mask=bg_mask)
+            bridged: torch.Tensor = self.bridge(k_pred=k_pred, k_target=img_gt, spatial_mask=bg_mask)
             return bridged
 
         else:
@@ -1957,8 +1626,8 @@ class BackgroundSuppressionLoss(nn.Module):
 
             B = img_gt.shape[0]
             flat_gt = img_gt.reshape(B, -1)
-            noise_level = torch.quantile(flat_gt, 0.1, dim=1, keepdim=True)
-            noise_level = noise_level.view(B, 1, 1, 1)
+            noise_level = _row_quantile(flat_gt, 0.1)
+            noise_level = noise_level.view(B, *([1] * (img_gt.dim() - 1)))
             bg_mask = (img_gt < (self.ratio * noise_level)).float()
 
             return (img_pred.abs() * bg_mask).mean()
@@ -1966,7 +1635,6 @@ class BackgroundSuppressionLoss(nn.Module):
 
 @register_loss(
     name="complex_spatial_gradient",
-    aliases=["ComplexGradientLoss", "complex_gradient"],
     domain="kspace",
     compatible_with=["kspace", "complex"],
 )
@@ -1995,11 +1663,6 @@ class ComplexGradientLoss(nn.Module):
         \\mathcal{L}_{ComplexGradient} = \\| \nabla \\hat{k} - \nabla k \\|_p"""
 
     def __init__(self, use_fourier_bridge: bool = True) -> None:
-        """__init__.
-
-        Args:
-            use_fourier_bridge (bool): Description.
-        """
         super().__init__()
         self.use_fourier_bridge = use_fourier_bridge
         self.bridge: DifferentiableFourierBridge | None = None
@@ -2049,21 +1712,7 @@ class ComplexGradientLoss(nn.Module):
             k_target: Ground truth tensor (same domain as k_pred).
 
         Returns:
-            Scalar loss value.
-
-        forward method for ComplexGradientLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            k_pred (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            k_target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Scalar loss value."""
         if self.bridge is not None:
             bridged: torch.Tensor = self.bridge(k_pred, k_target)
             return bridged
@@ -2071,7 +1720,7 @@ class ComplexGradientLoss(nn.Module):
         return self._spatial_loss_fn(k_pred, k_target)
 
 
-@register_loss(name="sense_adjoint_phase", aliases=["SENSEAdjointPhaseLoss"])
+@register_loss(name="sense_adjoint_phase")
 class SENSEAdjointPhaseLoss(nn.Module):
     r"""SENSE-Adjoint Phase Loss.
 
@@ -2089,7 +1738,6 @@ class SENSEAdjointPhaseLoss(nn.Module):
     use_fourier_bridge = True
 
     def __init__(self) -> None:
-        """__init__."""
         super().__init__()
         self.l1 = nn.L1Loss()
         self.log_scaled = False
@@ -2101,29 +1749,6 @@ class SENSEAdjointPhaseLoss(nn.Module):
         sensitivity_maps: torch.Tensor,
     ) -> torch.Tensor:
         # Convert to complex if needed
-        """forward.
-
-        Args:
-            pred_kspace (torch.Tensor): Description.
-            target_kspace (torch.Tensor): Description.
-            sensitivity_maps (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for SENSEAdjointPhaseLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            pred_kspace (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target_kspace (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            sensitivity_maps (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         if pred_kspace.shape[-1] == 2 and not pred_kspace.is_complex():
             pred_kspace = torch.view_as_complex(pred_kspace)
         if target_kspace.shape[-1] == 2 and not target_kspace.is_complex():
@@ -2152,7 +1777,7 @@ class SENSEAdjointPhaseLoss(nn.Module):
         return loss
 
 
-@register_loss(name="sobolev_frequency", aliases=["SobolevFrequencyLoss"])
+@register_loss(name="sobolev_frequency")
 class SobolevFrequencyLoss(nn.Module):
     """Sobolev Frequency Loss.
 
@@ -2164,32 +1789,10 @@ class SobolevFrequencyLoss(nn.Module):
         \\mathcal{L}_{SobolevFrequency} = \\mathbb{E}_{k} \\left[ (1 + |k|) | \\hat{k} - k | \\right]"""
 
     def __init__(self) -> None:
-        """__init__."""
         super().__init__()
         self.l1 = nn.L1Loss()
 
     def forward(self, pred_kspace: torch.Tensor, target_kspace: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            pred_kspace (torch.Tensor): Description.
-            target_kspace (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for SobolevFrequencyLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            pred_kspace (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target_kspace (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         if pred_kspace.shape[-1] == 2 and not pred_kspace.is_complex():
             pred_kspace = torch.view_as_complex(pred_kspace)
         if target_kspace.shape[-1] == 2 and not target_kspace.is_complex():
@@ -2219,7 +1822,7 @@ class SobolevFrequencyLoss(nn.Module):
         return loss
 
 
-@register_loss(name="unit_norm_coil", aliases=["UnitNormCoilLoss"])
+@register_loss(name="unit_norm_coil")
 class UnitNormCoilLoss(nn.Module):
     """Enforces the Uecker NLINV unit-norm coil constraint:
     \\sum_{c} |S_c|^2 = 1.0 everywhere in the spatial domain.
@@ -2250,7 +1853,7 @@ class UnitNormCoilLoss(nn.Module):
         return torch.mean((1.0 - sum_mag_sq) ** 2)
 
 
-@register_loss(name="magnitude_tv", aliases=["MagnitudeTVLoss"])
+@register_loss(name="magnitude_tv")
 class MagnitudeTVLoss(nn.Module):
     r"""
     Total Variation on the Magnitude of the Complex Fields.

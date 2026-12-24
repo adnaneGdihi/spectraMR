@@ -16,7 +16,7 @@ from spectramr.infrastructure.physics.non_cartesian_infill import (
     sample_density_gate,
 )
 from spectramr.infrastructure.physics.nufft_ops import NUFFTForwardModel
-from spectramr.infrastructure.physics.trajectories import get_trajectory
+from spectramr.infrastructure.physics.trajectory_dispatch import get_trajectory
 
 IM = (32, 32)
 

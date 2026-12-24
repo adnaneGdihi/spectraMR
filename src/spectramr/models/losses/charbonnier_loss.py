@@ -23,7 +23,7 @@ import torch.nn as nn
 from spectramr.models.losses.registry import register_loss
 
 
-@register_loss(name="charbonnier", aliases=["CharbonnierLoss"], domain="agnostic")
+@register_loss(name="charbonnier", domain="agnostic")
 class CharbonnierLoss(nn.Module):
     r"""Charbonnier penalty: :math:`\sqrt{r^2 + \varepsilon^2}`.
 

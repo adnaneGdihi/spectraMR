@@ -27,21 +27,30 @@ the arm is no longer byte-identical to pure reconstruction.
 
 from __future__ import annotations
 
+import inspect
 import logging
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
 
-from spectramr.infrastructure.distributed.owned_modules import OWNED_BUFFERS, sync_owned_buffers
+from spectramr.infrastructure.distributed.owned_modules import OWNED_BUFFERS
 
+from .pnp_denoiser import build_spectral_denoiser
 from .reconstruction import ReconstructionTrainingStrategy
 
 logger = logging.getLogger(__name__)
 
-# Default RED prior weight when no ``losses.reconstruction.lambda_red`` knob
-# is supplied (genuinely-optional; small so it regularizes without dominating
-# the supervised fidelity term).
-_DEFAULT_LAMBDA_RED = 0.05
+
+def step_zero_kwargs(denoiser: Any, x: torch.Tensor) -> dict[str, Any]:
+    """``timesteps`` at 0 for a diffusion generator, which refuses a call without one.
+
+    A PnP prior denoises the image it is handed, which is the fully sampled rung.
+    """
+    inner = getattr(denoiser, "inner", denoiser)
+    if "timesteps" not in inspect.signature(inner.forward).parameters:
+        return {}
+    return {"timesteps": torch.zeros(x.shape[0], dtype=torch.long, device=x.device)}
 
 
 class PnPStrategy(ReconstructionTrainingStrategy):
@@ -55,6 +64,10 @@ class PnPStrategy(ReconstructionTrainingStrategy):
     not yet dispatched from the predict CLI / training loop.
     """
 
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities, paradigm="pnp", workflows=None
+    )
+
     #: Loss ownership (mrixfields review 2026-09-03): folds the builder's other declared entries (calls the fold or the parent path).
     inline_losses: ClassVar[frozenset[str] | None] = frozenset()
     folds_image_losses: ClassVar[bool | None] = True
@@ -63,15 +76,19 @@ class PnPStrategy(ReconstructionTrainingStrategy):
     # spectral-norm vectors are added after the wrap and broadcast once under ddp.
     parallel_compat = frozenset({"replicated"})
 
+    #: ADMM rho/iterations are consumed only by a subclass that runs the solve (ulf_map).
+    consumes_admm_knobs: ClassVar[bool] = False
+
     @classmethod
     def owned_module_declarations(cls, config: Any) -> tuple[tuple[str, str], ...]:
-        pnp = getattr(getattr(config, "training", None), "pnp", None)
+        pnp = getattr(config.training, "pnp", None)
         own = (("_denoiser", OWNED_BUFFERS),) if getattr(pnp, "enabled", False) else ()
         return (*super().owned_module_declarations(config), *own)
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._pnp_cfg = getattr(self.config.training, "pnp", None)
+        self._refuse_unconsumed_admm_knobs()
         # Spectral-norm-wrapped denoiser view of the generator (Lipschitz<=1).
         # Built lazily on first use so a stub-constructed strategy (tests) that
         # never has a generator stays inert; populated by _build_denoiser().
@@ -79,6 +96,18 @@ class PnPStrategy(ReconstructionTrainingStrategy):
         # Resolved spectral-norm knobs, stamped into provenance (pitfall #15).
         self.pnp_provenance: dict[str, Any] = {}
         self._build_denoiser()
+
+    def _refuse_unconsumed_admm_knobs(self) -> None:
+        cfg = self._pnp_cfg
+        if cfg is None or self.consumes_admm_knobs:
+            return
+        fields = type(cfg).model_fields
+        for knob in ("rho", "iterations"):
+            if knob in cfg.model_fields_set and getattr(cfg, knob) != fields[knob].default:
+                raise ValueError(
+                    f"training.pnp.{knob} is read only by run_pnp, which no train/infer path "
+                    f"calls for {type(self).__name__}; remove it (default {fields[knob].default})."
+                )
 
     def _build_denoiser(self) -> Any:
         """Build (once) a spectral-norm-constrained denoiser over the generator.
@@ -95,76 +124,7 @@ class PnPStrategy(ReconstructionTrainingStrategy):
         reparameterisation (``weight_orig`` replaces ``weight`` in-place), so it
         adds no NEW trainable parameters and needs no ``add_param_group``.
         """
-        existing = getattr(self, "_denoiser", None)
-        if existing is not None:
-            return existing
-        cfg = getattr(self, "_pnp_cfg", None)
-        if cfg is None or not getattr(cfg, "enabled", False):
-            return None
-        env = getattr(self, "env", None)
-        gen = getattr(env, "generator", None) if env is not None else None
-        if gen is None:
-            return None
-
-        from spectramr.models.wrappers import SpectralNormalizedDenoiser
-
-        # Validate the Lipschitz target (raise on illegal value, pitfall #9).
-        lipschitz = float(getattr(cfg, "denoiser_lipschitz_constant", 1.0))
-        if lipschitz <= 0.0:
-            raise ValueError(
-                f"training.pnp.denoiser_lipschitz_constant must be > 0; got {lipschitz}"
-            )
-        n_iters = int(getattr(cfg, "spectral_norm_iters", 1))
-        if n_iters < 1:
-            raise ValueError(f"training.pnp.spectral_norm_iters must be >= 1; got {n_iters}")
-
-        denoiser = SpectralNormalizedDenoiser(gen, n_power_iterations=n_iters)
-        device = getattr(self, "device", None)
-        if device is not None:
-            denoiser = denoiser.to(device)
-        if not denoiser.is_lipschitz_constrained:
-            raise RuntimeError(
-                "PnP requires a Lipschitz-constrained denoiser, but the "
-                "generator exposed no Conv/Linear layers to spectral-normalise."
-            )
-        # Each rank draws its own power-iteration start vectors, and DDP broadcasts only
-        # the buffers it saw at the wrap. Once equal, they stay equal: they iterate on
-        # the synchronised weights.
-        sync_owned_buffers(
-            [b for n, b in denoiser.named_buffers() if n.endswith(("weight_u", "weight_v"))],
-            owner=type(self).__name__,
-            name="_denoiser",
-            parallel=getattr(self.config, "parallel", None),
-        )
-        self._denoiser = denoiser
-        # Stamp the resolved knobs into provenance (pitfall #15).
-        self.pnp_provenance = {
-            "spectral_norm_iters": n_iters,
-            "denoiser_lipschitz_constant": lipschitz,
-            "spectral_normed_layers": denoiser.normalised_layers,
-        }
-        log = getattr(self, "logging_service", None)
-        if log is not None:
-            # LoggingService exposes ``log_info`` (the ILoggingService API), not a
-            # bare ``info`` — calling ``info`` crashed every PnP arm at setup
-            # (b21_ulf_map, 2026-06-28: "'LoggingService' object has no attribute
-            # 'info'" -> zero validation batches, CLAUDE.md #10).
-            log.log_info(
-                f"[PnP] spectral-normed denoiser built: {self.pnp_provenance}",
-                model_type=getattr(getattr(self, "env", None), "model_type", ""),
-            )
-        return self._denoiser
-
-    def _red_weight(self) -> float:
-        """Resolve the RED prior weight from nested config (SSOT).
-
-        Reads ``config.losses.reconstruction.lambda_red`` when present,
-        falling back to :data:`_DEFAULT_LAMBDA_RED` for this
-        genuinely-optional knob (the schema does not yet declare it).
-        """
-        losses = getattr(self.config, "losses", None)
-        recon = getattr(losses, "reconstruction", None) if losses is not None else None
-        return float(getattr(recon, "lambda_red", _DEFAULT_LAMBDA_RED))
+        return build_spectral_denoiser(self)
 
     def _denoise(self, x: torch.Tensor) -> torch.Tensor | None:
         """Apply the spectral-normed denoiser ``D`` to ``x`` (Lipschitz<=1).
@@ -180,7 +140,7 @@ class PnPStrategy(ReconstructionTrainingStrategy):
             denoiser = getattr(env, "generator", None) if env is not None else None
         if denoiser is None:
             return None
-        out = denoiser(x)
+        out = denoiser(x, **step_zero_kwargs(denoiser, x))
         if isinstance(out, tuple):  # models returning (output, aux...)
             out = out[0]
         if isinstance(out, dict):
@@ -221,26 +181,12 @@ class PnPStrategy(ReconstructionTrainingStrategy):
             **kwargs,
         )
 
-        # RED must regularize the MODEL's RECONSTRUCTION (so the prior gradient
-        # reaches the denoiser), NOT the ground-truth target. The parent does
-        # not surface its hr_fakes, so recompute the reconstruction from the
-        # generator here. Falling back to target_batch (the old behaviour) made
-        # the RED term regularize the ground truth — a no-op for the model.
-        x = base.get("prediction")
-        if not isinstance(x, torch.Tensor):
-            gen = getattr(self.env, "generator", None)
-            if gen is not None and isinstance(input_batch, torch.Tensor):
-                recon = gen(input_batch)
-                if isinstance(recon, dict):
-                    recon = recon.get("reconstruction", next(iter(recon.values())))
-                if isinstance(recon, (tuple, list)):
-                    recon = recon[0]
-                x = recon
-        if not isinstance(x, torch.Tensor):
+        # RED acts on the grad-carrying prediction the parent already computed (no second forward).
+        x = getattr(self, "_last_prediction", None)
+        if not getattr(self._pnp_cfg, "enabled", False) or not isinstance(x, torch.Tensor):
             return base
 
-        lambda_red = self._red_weight()
-        red = lambda_red * self._red_prior(x)
+        red = float(self._pnp_cfg.lambda_red) * self._red_prior(x)
         base["loss_red"] = red
 
         for total_key in ("loss_total", "g_total_loss"):
@@ -304,7 +250,7 @@ class PnPStrategy(ReconstructionTrainingStrategy):
             x = ifft2c(kx)
             # z-update: spectral-normed denoiser prox (complex<->interleaved).
             z_in, was_complex = self._to_denoiser_layout(x + u)
-            z_out = denoiser(z_in)
+            z_out = denoiser(z_in, **step_zero_kwargs(denoiser, z_in))
             if isinstance(z_out, tuple):
                 z_out = z_out[0]
             if isinstance(z_out, dict):

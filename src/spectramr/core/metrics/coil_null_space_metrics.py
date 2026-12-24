@@ -61,6 +61,7 @@ class NullSpaceResidual:
     """Support-weighted mean coil null-space energy of the prediction (lower is better)."""
 
     name = "null_space_residual"
+    undefined_without_coil_support = True
 
     def __call__(
         self,
@@ -85,6 +86,7 @@ class NullSpaceResidualFraction:
     """Share of the prediction's supported energy that lies off the coil manifold."""
 
     name = "null_space_residual_fraction"
+    undefined_without_coil_support = True
 
     def __call__(
         self,

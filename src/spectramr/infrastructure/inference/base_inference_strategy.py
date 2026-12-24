@@ -11,6 +11,8 @@ from torch import nn
 
 from spectramr.config.schemas.enums import TrainingModeTypes
 from spectramr.core.module_utils import unwrap_model
+from spectramr.domain.exceptions import ConfigurationError
+from spectramr.infrastructure.checkpointing.quantized_load import apply_checkpoint_quantization
 from spectramr.infrastructure.checkpointing.restore import (
     CheckpointPartMissingError,
     read_part,
@@ -29,6 +31,12 @@ def _has_ema(checkpoint_path: str) -> bool:
     return True
 
 
+def remap_signed_per_sample(output: torch.Tensor) -> torch.Tensor:
+    """Map [-1, 1] to [0, 1] for each sample that reaches below zero, leaving the others as they are."""
+    negative = output.amin(dim=tuple(range(1, output.ndim)), keepdim=True) < 0
+    return torch.where(negative, (output + 1.0) / 2.0, output)
+
+
 class BaseInferenceStrategy(ABC):
     """Abstract base class for inference strategies.
 
@@ -39,11 +47,8 @@ class BaseInferenceStrategy(ABC):
 
     # ── Phase 2 of TODO/audit/data_layer_unification_plan.md ───────────
     #
-    # Per-paradigm opt-in for sliding-window inference tiling. When True,
-    # ``DataPipelineDirector.build(mode="infer", ...)`` may wrap the
-    # dataloader with ``tio.GridSampler`` + ``tio.GridAggregator`` (see
-    # ``src/data/builders/inference_tiling.py``) so 3D volumes that
-    # don't fit in memory can be processed tile-by-tile.
+    # Per-paradigm opt-in for sliding-window inference tiling. No route consumes it
+    # today: ``spectramr infer`` feeds whole volumes and refuses ``sampler.type: grid``.
     #
     # Subclasses opt in by overriding this attribute to ``True``. The
     # **default is False** because the naive "tile → forward once →
@@ -59,16 +64,19 @@ class BaseInferenceStrategy(ABC):
     #   SSL pretrain                                             → False (no inference)
     supports_grid_tiling: bool = False
 
-    #: Whether ``infer`` applies the arm's k-space normalisation itself. When
-    #: False the predict pipeline normalises (#2581); a strategy that also did
-    #: would divide twice, so exactly one of the two owns it per strategy.
+    #: Whether the strategy inverts the loader's k-space normalisation on its own output,
+    #: with the batch's ``kspace_scale``; when False the infer route inverts it (#2581).
     owns_kspace_normalization: bool = False
+    #: Whether :meth:`run_inference` maps a coil-whitened arm's output back to raw coils.
+    unwhitens_coils: bool = False
 
     def __init__(
         self,
         model: nn.Module,
         device: torch.device,
         config: dict[str, Any] | None = None,
+        *,
+        output_domain: str | None = None,
     ):
         """Initialize the inference strategy.
 
@@ -76,10 +84,17 @@ class BaseInferenceStrategy(ABC):
             model: The trained model to use for inference
             device: Device to run inference on
             config: Configuration dictionary for the strategy
+            output_domain: The generator's output domain from ``resolve_output_domain``;
+                ``None`` only where no postprocess step depends on it.
         """
+        if output_domain is not None and output_domain not in ("image", "kspace"):
+            raise ConfigurationError(
+                f"output_domain={output_domain!r}: expected 'image' or 'kspace'."
+            )
         self.model = model
         self.device = device
         self.config = config or {}
+        self.output_domain = output_domain
 
         # Phase 6 of TODO/audit/data_layer_unification_plan.md —
         # build the adapter chain at inference-strategy init so the
@@ -138,6 +153,9 @@ class BaseInferenceStrategy(ABC):
         chain = self.adapter_chains.get(hook, [])
         if not chain:
             return x
+        if hook == "post_model":
+            # A post_model step may need batch shapes, which only apply_post_model supplies.
+            raise ValueError("apply the post_model chain through apply_post_model, not apply_adapters.")
         return apply_chain(chain, x)
 
     @property
@@ -189,11 +207,61 @@ class BaseInferenceStrategy(ABC):
         """
         pass
 
+    def settings_kwargs(self, settings: Any) -> dict[str, Any]:
+        """Per-run kwargs only the settings object can resolve; the infer route passes them."""
+        return {}
+
+    def sample_kwargs(self, batch: Any) -> dict[str, Any]:
+        """Per-batch kwargs keyed by the served sample's identity; the infer route passes them."""
+        return {}
+
+    def draw_provenance(self) -> dict[str, Any] | None:
+        """The seed stream this strategy's random draws came from, or ``None`` when it drew none."""
+        return None
+
+    def loader_input_channels(self, model_in_channels: int | None) -> int | None:
+        """The channels the loader's input must have for a model taking ``model_in_channels``."""
+        return model_in_channels
+
+    def forward_tensor(self, input_tensor: torch.Tensor, **kwargs) -> torch.Tensor:
+        """Scoring forward: preprocess, run, project onto the measurement; stops before postprocess.
+
+        SPEC-LIFECYCLE-001 F5. Carries no ``no_grad`` of its own, so a caller that needs
+        gradients (Fisher, calibration, TTA) can differentiate; ``infer`` wraps it in
+        ``no_grad``. Cost class: per slice, on device, no host sync.
+        """
+        # ``measured_kspace`` is consumed HERE and never forwarded. Cold
+        # diffusion hands its remaining kwargs to the model's forward, so a
+        # kwarg only the projection reads must not reach ``run_inference``.
+        # ``mask`` stays: it is already in the strategies' kwarg vocabulary.
+        measured_kspace = kwargs.pop("measured_kspace", None)
+        # The loader's scale, for a strategy that inverts the normalisation itself; only its
+        # preprocessing reads it.
+        kspace_scale = kwargs.pop("kspace_scale", None)
+        if self.predict_dc is not None:
+            self.predict_dc.begin()
+
+        if kspace_scale is None:
+            processed_input = self.preprocess_input(input_tensor, **kwargs)
+        else:
+            processed_input = self.preprocess_input(input_tensor, kspace_scale=kspace_scale, **kwargs)
+
+        raw_output = self.run_inference(processed_input, **kwargs)
+        output = raw_output if isinstance(raw_output, torch.Tensor) else raw_output[0]
+
+        # Hard data consistency at predict, BEFORE postprocessing: postprocess
+        # moves to CPU, rescales and clamps (GAN maps [-1, 1] to [0, 1]), and
+        # the projection must see the model's output on the measurement's
+        # scale. Off-knob: ``predict_dc`` is None and nothing here runs.
+        return self._project_onto_measurement(
+            output, mask=kwargs.get("mask"), measured_kspace=measured_kspace
+        )
+
     @torch.no_grad()
     def infer(
         self, input_tensor: torch.Tensor, **kwargs
     ) -> torch.Tensor | tuple[torch.Tensor, dict[str, Any]]:
-        """Complete inference pipeline.
+        """Complete inference pipeline: ``forward_tensor`` under ``no_grad``, then postprocess.
 
         Args:
             input_tensor: Raw input tensor
@@ -202,36 +270,9 @@ class BaseInferenceStrategy(ABC):
         Returns:
             Final inference result
         """
-        # ``measured_kspace`` is consumed HERE and never forwarded. Cold
-        # diffusion hands its remaining kwargs to the model's forward, so a
-        # kwarg only the projection reads must not reach ``run_inference``.
-        # ``mask`` stays: it is already in the strategies' kwarg vocabulary.
-        measured_kspace = kwargs.pop("measured_kspace", None)
-        # A scale measured over the whole volume by a strategy that owns the
-        # normalisation (``volume_kspace_scale``); only its preprocessing reads it.
-        kspace_scale = kwargs.pop("kspace_scale", None)
-        if self.predict_dc is not None:
-            self.predict_dc.begin()
-
-        # Preprocess
-        if kspace_scale is None:
-            processed_input = self.preprocess_input(input_tensor, **kwargs)
-        else:
-            processed_input = self.preprocess_input(input_tensor, kspace_scale=kspace_scale, **kwargs)
-
-        # Run inference
-        raw_output = self.run_inference(processed_input, **kwargs)
-        output = raw_output if isinstance(raw_output, torch.Tensor) else raw_output[0]
-
-        # Hard data consistency at predict, BEFORE postprocessing: postprocess
-        # moves to CPU, rescales and clamps (GAN maps [-1, 1] to [0, 1]), and
-        # the projection must see the model's output on the measurement's
-        # scale. Off-knob: ``predict_dc`` is None and nothing here runs.
-        output = self._project_onto_measurement(
-            output, mask=kwargs.get("mask"), measured_kspace=measured_kspace
-        )
-
-        # Postprocess
+        output = self.forward_tensor(input_tensor, **kwargs)
+        kwargs.pop("measured_kspace", None)
+        kwargs.pop("kspace_scale", None)
         return self.postprocess_output(output, **kwargs)
 
     def _project_onto_measurement(
@@ -275,6 +316,7 @@ class BaseInferenceStrategy(ABC):
             "ema" if self.config.get("use_ema", True) and _has_ema(checkpoint_path) else "generator"
         )
         weights(checkpoint_path, part, unwrap_model(self.model), policy="exact")
+        apply_checkpoint_quantization(unwrap_model(self.model), checkpoint_path)
         self.model.eval()
 
     def get_strategy_info(self) -> dict[str, Any]:

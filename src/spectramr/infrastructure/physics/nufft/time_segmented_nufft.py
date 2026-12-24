@@ -1,12 +1,9 @@
+from typing import ClassVar
+
 import torch
 import torch.nn as nn
 
-try:
-    import torchkbnufft as tkbn
-
-    TORCH_KBNUFFT_AVAILABLE = True
-except ImportError:
-    TORCH_KBNUFFT_AVAILABLE = False
+from spectramr.infrastructure.physics.nufft import dispatch as nufft_dispatch
 
 
 class TimeSegmentedNUFFT(nn.Module):
@@ -15,7 +12,8 @@ class TimeSegmentedNUFFT(nn.Module):
 
     Approximates the continuous, time-varying phase evolution of B0 inhomogeneities
     using L discrete time bins (tau_l) and temporal interpolation weights (a_l(t)),
-    evaluated via TorchKBNufft. The forward/adjoint form a true adjoint pair.
+    each bin evaluated by the shared NUFFT dispatch (``nufft_backend``). The forward/adjoint
+    form a true adjoint pair.
 
     .. note::
 
@@ -27,27 +25,26 @@ class TimeSegmentedNUFFT(nn.Module):
         ``NotImplementedError`` (CLAUDE.md #9/#16) rather than being silently
         ignored, which is what the previous ``pass`` did.
     """
+    IS_PHYSICS_MODULE: ClassVar[bool] = True
 
-    def __init__(self, image_shape: tuple = (256, 256), num_time_segments: int = 6):
-        """__init__.
 
-        Args:
-            image_shape (tuple): Description.
-            num_time_segments (int): Description.
-        """
+    def __init__(
+        self,
+        image_shape: tuple = (256, 256),
+        num_time_segments: int = 6,
+        nufft_backend: str = nufft_dispatch.DEFAULT,
+    ):
         super().__init__()
-        if not TORCH_KBNUFFT_AVAILABLE:
-            raise ImportError("TorchKBNufft is required but not installed.")
-
+        nufft_dispatch.check(nufft_backend)
         if num_time_segments < 1:
             raise ValueError(f"num_time_segments must be >= 1, got {num_time_segments}")
 
         self.image_shape = image_shape
         self.L = num_time_segments
-
-        # NUFFT Operator
-        self.nufft_ob = tkbn.KbNufft(im_size=image_shape)
-        self.adjnufft_ob = tkbn.KbNufftAdjoint(im_size=image_shape)
+        self.nufft_backend = nufft_backend
+        self._register_load_state_dict_pre_hook(
+            nufft_dispatch.drop_retired_tables("nufft_ob", "adjnufft_ob")
+        )
 
     def _compute_interpolation_weights(self, readout_times: torch.Tensor, tau_bins: torch.Tensor):
         """
@@ -73,6 +70,15 @@ class TimeSegmentedNUFFT(nn.Module):
         weights = weights / (torch.sum(weights, dim=1, keepdim=True) + 1e-8)
         return weights.T  # [L, N]
 
+    @staticmethod
+    def _support(a_lt: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        """Per segment, the sample indices with a non-zero weight (at most two segments per sample).
+
+        One host sync per call, in exchange for interpolating about 2 / L of the samples per segment.
+        """
+        seg, idx = (a_lt != 0).nonzero(as_tuple=True)
+        return idx.split(torch.bincount(seg, minlength=a_lt.shape[0]).tolist())
+
     def forward(
         self,
         image: torch.Tensor,
@@ -92,24 +98,7 @@ class TimeSegmentedNUFFT(nn.Module):
             readout_times: [K] readout timings for B0
 
         Returns:
-            Simulated k-space measurements s(t) [B, 1, K] complex
-
-        forward method for TimeSegmentedNUFFT.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            image (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            b0_map (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            trajectory (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            gnl_displacement (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            readout_times (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Simulated k-space measurements s(t) [B, 1, K] complex"""
         if gnl_displacement is not None:
             raise NotImplementedError(
                 "gnl_displacement is not implemented for TimeSegmentedNUFFT: GNL "
@@ -130,22 +119,13 @@ class TimeSegmentedNUFFT(nn.Module):
 
         simulated_kspace = torch.zeros(B, 1, K, dtype=torch.complex64, device=device)
 
-        # O(L * N log N) unrolled evaluation
-        for seg in range(self.L):
-            tau = tau_bins[seg]
-            temporal_weights = a_lt[seg].view(1, 1, K).to(device)
-
-            # 1. Apply B0 phase accumulation for this specific time bin
-            # m(r) * e^{-i \Delta \omega(r) \tau_l}
-            phase_shift = torch.exp(-1j * b0_map * tau)
-            m_shifted = image * phase_shift
-
-            # 2. Non-Uniform FFT
-            # 3. Multiply by temporal interpolation weight 'a_l(t)'
-            # NOTE: For rigorous GNL, the trajectory must incorporate the spatial warp
-            # which is non-trivial for standard TKBN.
-            k_bin = self.nufft_ob(m_shifted, trajectory)
-            simulated_kspace += temporal_weights * k_bin
+        for seg, idx in enumerate(self._support(a_lt)):
+            if not idx.numel():
+                continue
+            # m(r) e^{-i dw(r) tau_l}, sampled only where a_l(t) is non-zero.
+            m_shifted = image * torch.exp(-1j * b0_map * tau_bins[seg])
+            k_bin = nufft_dispatch.forward(self.nufft_backend, m_shifted, trajectory[..., idx])
+            simulated_kspace = simulated_kspace.index_add(-1, idx, a_lt[seg, idx] * k_bin)
 
         return simulated_kspace
 
@@ -178,19 +158,14 @@ class TimeSegmentedNUFFT(nn.Module):
             B, 1, *self.image_shape, dtype=torch.complex64, device=device
         )
 
-        for seg in range(self.L):
-            tau = tau_bins[seg]
-            # Conjugate of interpolator a_l*(t)
-            temporal_weights_conj = a_lt[seg].view(1, 1, K).conj().to(device)
-
-            # S(t) * a_l*(t)
-            weighted_kspace = kspace * temporal_weights_conj
-
-            # Adjoint NUFFT
-            img_bin = self.adjnufft_ob(weighted_kspace, trajectory)
-
-            # Positive conjugate phase accumulation: e^{+i \Delta \omega(r) \tau_l}
-            phase_shift_conj = torch.exp(1j * b0_map * tau)
-            reconstructed_image += img_bin * phase_shift_conj
+        for seg, idx in enumerate(self._support(a_lt)):
+            if not idx.numel():
+                continue
+            # s(t) a_l*(t) on the support of a_l, then e^{+i dw(r) tau_l}.
+            weighted_kspace = kspace[..., idx] * a_lt[seg, idx].conj()
+            img_bin = nufft_dispatch.adjoint(
+                self.nufft_backend, weighted_kspace, trajectory[..., idx], self.image_shape
+            )
+            reconstructed_image += img_bin * torch.exp(1j * b0_map * tau_bins[seg])
 
         return reconstructed_image

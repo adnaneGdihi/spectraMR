@@ -59,7 +59,7 @@ class VQQuantizer(nn.Module):
         """Forward pass through quantizer.
 
         Args:
-            z: Input tensor of shape (B, C, H, W) or (B, N, C)
+            z: Channel-first map (B, C, H, W) / (B, C, D, H, W), or tokens (B, N, C)
 
         Returns:
             Tuple of (quantized, loss, indices)
@@ -68,8 +68,15 @@ class VQQuantizer(nn.Module):
             - indices: Encoding indices
 
         """
-        # Flatten input for quantization
-        z_flattened = z.view(-1, self.embedding_dim)
+        # One code per position: the channel axis goes last before flattening. A plain
+        # ``view`` of a channel-first map groups runs of one channel's pixels instead.
+        channel_first = z.dim() >= 4
+        z_last = z.movedim(1, -1) if channel_first else z
+        if z_last.shape[-1] != self.embedding_dim:
+            raise ValueError(
+                f"VQQuantizer: expected {self.embedding_dim} channels, got shape {tuple(z.shape)}"
+            )
+        z_flattened = z_last.reshape(-1, self.embedding_dim)
 
         # ||z - e||^2 = ||z||^2 + ||e||^2 - 2 z.e: an (N, K) matmul. The broadcast
         # difference ``(z - e)**2`` materialises (N, K, D) -- 32 GiB for the 64x64
@@ -88,8 +95,9 @@ class VQQuantizer(nn.Module):
         # Quantize
         quantized = F.embedding(encoding_indices, self.embeddings)
 
-        # Reshape back to original shape
-        quantized = quantized.view(z.shape)
+        quantized = quantized.view(z_last.shape)
+        if channel_first:
+            quantized = quantized.movedim(-1, 1)
 
         # Commitment loss: ``||z_e - sg(e)||^2`` -- the encoder's pull toward
         # the codebook entry it selected.

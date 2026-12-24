@@ -122,3 +122,11 @@ def test_unknown_client_and_unimplemented_rules_raise() -> None:
         FederatedRoundController(
             lin, torch.optim.SGD(lin.parameters(), lr=0.1), {"a": 1, "b": 1}, "fed_bn"
         )
+
+
+def test_federated_rounds_mixin_declares_its_train_step_applies_the_target_chain() -> None:
+    from spectramr.infrastructure.training.strategies.mixins.federated_rounds_mixin import (
+        FederatedRoundsMixin,
+    )
+
+    assert FederatedRoundsMixin.__dict__.get("applies_pre_loss_target") is True

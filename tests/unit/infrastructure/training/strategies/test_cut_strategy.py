@@ -22,9 +22,11 @@ import pytest
 import torch
 
 from spectramr.config.settings import TrainingSettings
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.cut_strategy import (
     CUTTrainingStrategy,
 )
+from tests.unit.infrastructure.training.strategies._unpaired_gan_steps import run_two_steps
 
 
 def _batch() -> dict:
@@ -38,18 +40,23 @@ def _batch() -> dict:
 
 @pytest.fixture
 def minimal_cut_config() -> TrainingSettings:
-    """Tiny frozen ``TrainingSettings`` carrying ``losses.gan.lambda_nce`` (the CUT
-    PatchNCE weight the strategy reads from the config SSOT)."""
+    """Tiny frozen ``TrainingSettings`` carrying a ``cut_patch_nce`` list entry (the CUT
+    PatchNCE weight and kwargs the strategy reads from the config SSOT)."""
     return TrainingSettings(
-        data={"train_path": "/tmp/t", "val_path": "/tmp/v", "batch_size": 2},
+        data={"train_path": "/tmp/t", "val_path": "/tmp/v", "loader": {"batch_size": 2}},
         model={
             "model_type": "cyclegan_generator",
             "in_channels": 1,
             "out_channels": 1,
         },
-        optimization={"learning_rate": 2e-4},
+        optimization={"optimizer": {"learning_rate": 2e-4}},
         logging={},
-        losses={"gan": {"lambda_nce": 1.0}},
+        losses={
+            "gan": {"gan_loss_type": "lsgan", "enable_adversarial": True},
+            "reconstruction": {"warmup_iterations": 0},
+            "image_losses": [{"name": "cut_patch_nce", "weight": 1.0}],
+            "policy": {"output_domain": "image"},
+        },
     )
 
 
@@ -64,6 +71,7 @@ def _make_strategy(
     ONLY param group it adds to ``opt_g`` is the NCE sampler-MLP.
     """
     strat = CUTTrainingStrategy.__new__(CUTTrainingStrategy)
+    strat.loop_state = LoopState()
     strat._owned_modules, strat._owned_wrappers = {}, {}
     strat.config = config
     gen = disc = opt_g = opt_d = None
@@ -113,7 +121,7 @@ def test_cut_no_pixel_l1_to_target(minimal_cut_config: TrainingSettings) -> None
 def test_cut_total_uses_config_nce_weight(
     minimal_cut_config: TrainingSettings,
 ) -> None:
-    """g_total = adv_g + lambda_nce * nce, weight read from ``losses.gan`` (SSOT)."""
+    """g_total = adv_g + w_nce * nce, weight read from the cut_patch_nce entry."""
     strat = _make_strategy(minimal_cut_config)
     torch.manual_seed(0)
     losses = strat._compute_losses_impl(_batch())
@@ -199,6 +207,7 @@ def test_setup_models_amp_configures_nce_sampler(
     """I2 pattern: the strategy-owned NCE sampler-MLP (built after base
     ``__init__``'s AMP pass) must itself be AMP-configured in ``setup_models``."""
     strat = CUTTrainingStrategy.__new__(CUTTrainingStrategy)
+    strat.loop_state = LoopState()
     strat._owned_modules, strat._owned_wrappers = {}, {}
     strat.config = minimal_cut_config
     strat.env = types.SimpleNamespace(
@@ -248,6 +257,7 @@ def test_register_owned_params_raises_when_sampler_not_materialized(
     from spectramr.models.generators.cycle_gan import ResNetGenerator
 
     strat = CUTTrainingStrategy.__new__(CUTTrainingStrategy)
+    strat.loop_state = LoopState()
 
     strat._owned_modules, strat._owned_wrappers = {}, {}
     strat.config = minimal_cut_config
@@ -287,13 +297,14 @@ if __name__ == "__main__":
 
 def _cut_cfg_with_image_losses(image_losses: list[dict]) -> TrainingSettings:
     return TrainingSettings(
-        data={"train_path": "/tmp/t", "val_path": "/tmp/v", "batch_size": 2},
+        data={"train_path": "/tmp/t", "val_path": "/tmp/v", "loader": {"batch_size": 2}},
         model={"model_type": "cyclegan_generator", "in_channels": 1, "out_channels": 1},
-        optimization={"learning_rate": 2e-4},
+        optimization={"optimizer": {"learning_rate": 2e-4}},
         logging={},
         losses={
-            "gan": {"lambda_nce": 1.0},
-            "image_losses": image_losses,
+            "gan": {"gan_loss_type": "lsgan", "enable_adversarial": True},
+            "reconstruction": {"warmup_iterations": 0},
+            "image_losses": [{"name": "cut_patch_nce", "weight": 1.0}, *image_losses],
             "policy": {"output_domain": "image"},
         },
     )
@@ -315,7 +326,7 @@ def test_cut_mind_source_term_fires_through_compute() -> None:
     out = strat._compute_losses_impl(_batch())
     mind = out["loss_mind_ssc"]
     assert torch.isfinite(mind) and mind > 0
-    # Same call: the total is adv_g + lambda_nce * nce + the source-role term.
+    # Same call: the total is adv_g + w_nce * nce + the source-role term.
     assert torch.allclose(out["g_total_loss"], out["adv_g"] + out["nce"] + mind, atol=1e-5)
 
 
@@ -327,3 +338,166 @@ def test_cut_refuses_target_role_image_loss() -> None:
     strat.env.losses = {"mind_ssc": MINDSSCLoss()}
     with pytest.raises(ValueError, match="role 'target'"):
         strat._compute_losses_impl(_batch())
+
+
+def test_a_non_default_initialization_is_refused_only_for_the_fallback_generator(
+    minimal_cut_config: TrainingSettings,
+) -> None:
+    from spectramr.config.schemas.initialization import InitializationConfigSchema
+
+    block = InitializationConfigSchema(scheme="kaiming_normal", nonlinearity="relu")
+    config = minimal_cut_config.model_copy(
+        update={"model": minimal_cut_config.model.model_copy(update={"initialization": block})}
+    )
+    with pytest.raises(ValueError, match="not supported by CUTTrainingStrategy"):
+        _make_strategy(config)
+    _make_strategy(config, wire_optimizers=True)  # the env generator came through the builder
+
+
+def test_cut_nce_weight_is_the_table_weight(minimal_cut_config: TrainingSettings) -> None:
+    """The ``cut_patch_nce`` entry weight is what the strategy reads, and its kwargs reach the loss."""
+    assert _make_strategy(minimal_cut_config)._nce_weight() == 1.0
+    cfg = _cut_cfg_with_image_losses([])
+    entry = cfg.losses.image_losses[0]
+    heavy = cfg.model_copy(
+        update={
+            "losses": cfg.losses.model_copy(
+                update={
+                    "image_losses": [
+                        entry.model_copy(update={"weight": 2.5, "kwargs": {"temperature": 0.2}})
+                    ]
+                }
+            )
+        }
+    )
+    strat = _make_strategy(heavy)
+    assert strat._nce_weight() == 2.5
+    assert strat.nce_loss.temperature == 0.2
+
+
+def test_cut_without_the_nce_entry_raises(minimal_cut_config: TrainingSettings) -> None:
+    cfg = _cut_cfg_with_image_losses([])
+    bare = cfg.model_copy(
+        update={"losses": cfg.losses.model_copy(update={"image_losses": []})}
+    )
+    with pytest.raises(Exception, match="cut_patch_nce"):
+        _make_strategy(bare)._nce_weight()
+
+
+class _Wrapper(torch.nn.Module):
+    """Stand-in for DDP: owns the module and must see its own forward."""
+
+    def __init__(self, module: torch.nn.Module) -> None:
+        super().__init__()
+        self.module = module
+        self.calls = 0
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        self.calls += 1
+        return self.module(x)
+
+
+def _layers(strat: CUTTrainingStrategy) -> torch.nn.Sequential:
+    model = strat.generator.model
+    assert isinstance(model, torch.nn.Sequential)
+    return model
+
+
+def _count_layers(strat: CUTTrainingStrategy, x: torch.Tensor) -> int:
+    """How many generator layers one ``_encode_features`` call executes."""
+    ran: list[int] = []
+    handles = [
+        layer.register_forward_hook(lambda _m, _i, _o, i=i: ran.append(i))
+        for i, layer in enumerate(_layers(strat))
+    ]
+    try:
+        strat._encode_features(x)
+    finally:
+        for handle in handles:
+            handle.remove()
+    return len(ran)
+
+
+def test_encode_features_stops_at_the_last_feature_layer(
+    minimal_cut_config: TrainingSettings,
+) -> None:
+    strat = _make_strategy(minimal_cut_config, wire_optimizers=True)
+    layers = list(_layers(strat))
+    last = next(i for i, m in enumerate(layers) if m is strat._encoder_submodules()[-1])
+    assert _count_layers(strat, torch.rand(1, 1, 32, 32)) == last + 1 < len(layers)
+
+
+@pytest.mark.parametrize("layer", [torch.nn.BatchNorm2d(1), torch.nn.Dropout(0.5)])
+def test_encode_features_runs_every_layer_when_the_decoder_has_state(
+    minimal_cut_config: TrainingSettings, layer: torch.nn.Module
+) -> None:
+    strat = _make_strategy(minimal_cut_config, wire_optimizers=True)
+    _layers(strat).append(layer)
+    assert _count_layers(strat, torch.rand(2, 1, 32, 32)) == len(_layers(strat))
+
+
+def test_encode_features_goes_through_a_wrapper(minimal_cut_config: TrainingSettings) -> None:
+    strat = _make_strategy(minimal_cut_config, wire_optimizers=True)
+    x = torch.rand(1, 1, 32, 32)
+    bare = strat._encode_features(x)
+    wrapper = strat._owned_wrappers["generator"] = _Wrapper(strat.generator)
+    wrapped = strat._encode_features(x)
+    assert wrapper.calls == 1
+    assert len(bare) == len(wrapped)
+    assert all(torch.equal(a, b) for a, b in zip(bare, wrapped, strict=True))
+
+
+def test_encoder_only_pass_matches_the_full_forward_bit_for_bit(
+    minimal_cut_config: TrainingSettings,
+) -> None:
+    """Same losses and the same gradient on every parameter as hooking a full ``G(y)``."""
+    strat = _make_strategy(minimal_cut_config, wire_optimizers=True)
+    batch = _batch()
+    modules = {"g": strat.generator, "d": strat.discriminator, "nce": strat.nce_loss}
+    # Spectral norm advances its power iteration on every discriminator forward.
+    disc_state = {k: v.clone() for k, v in strat.discriminator.state_dict().items()}
+
+    def run() -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor | None]]:
+        strat.discriminator.load_state_dict(disc_state)
+        for module in modules.values():
+            module.zero_grad(set_to_none=True)
+        torch.manual_seed(0)
+        losses = strat._compute_losses_impl(batch)
+        losses["g_total_loss"].backward()
+        grads = {
+            f"{key}.{name}": None if p.grad is None else p.grad.clone()
+            for key, module in modules.items()
+            for name, p in module.named_parameters()
+        }
+        return {k: v.detach() for k, v in losses.items()}, grads
+
+    losses, grads = run()
+    strat._encode_features = lambda x: strat._forward_with_feats(x)[1]
+    full_losses, full_grads = run()
+
+    assert losses.keys() == full_losses.keys()
+    assert all(torch.equal(losses[k], full_losses[k]) for k in losses)
+    for name, full in full_grads.items():
+        got = grads[name]
+        assert full is not None and got is not None, name
+        assert torch.equal(got, full), name
+
+
+def _two_steps(config: TrainingSettings) -> tuple[list[torch.Tensor], list[torch.Tensor], int]:
+    torch.manual_seed(0)
+    strat = _make_strategy(config, wire_optimizers=True)
+    nets = (strat.generator, strat.discriminator, strat.nce_loss)
+    return run_two_steps(strat, _batch, nets[:1], nets)
+
+
+def test_the_generator_step_reuses_the_discriminator_steps_fake_bit_for_bit(
+    minimal_cut_config: TrainingSettings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from spectramr.infrastructure.training.strategies import cut_strategy
+
+    losses, weights, passes = _two_steps(minimal_cut_config)
+    monkeypatch.setattr(cut_strategy, "shares_fake_across_steps", lambda *_gens: False)
+    old_losses, old_weights, old_passes = _two_steps(minimal_cut_config)
+    assert (passes, old_passes) == (2, 4)
+    assert all(map(torch.equal, losses, old_losses))
+    assert all(map(torch.equal, weights, old_weights))

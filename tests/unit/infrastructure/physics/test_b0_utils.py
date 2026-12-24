@@ -7,7 +7,6 @@ k-space signal.
 
 from __future__ import annotations
 
-import math
 
 import pytest
 import torch
@@ -15,12 +14,12 @@ import torch
 from spectramr.infrastructure.physics.b0_utils import apply_b0_phase_shift
 
 
-def test_no_time_vector_returns_signal_unchanged() -> None:
-    """If ``time_vec`` is None, the input is returned untouched."""
+def test_no_time_vector_is_refused() -> None:
+    """A missing ``time_vec`` raises instead of returning the signal unchanged."""
     signal = torch.randn(2, 2, 16)
     b0 = torch.zeros(2, 1, 8, 8)
-    out = apply_b0_phase_shift(signal, b0, time_vec=None)
-    assert torch.equal(out, signal)
+    with pytest.raises(ValueError, match="time vector"):
+        apply_b0_phase_shift(signal, b0, time_vec=None)
 
 
 def test_zero_b0_map_yields_no_phase_shift() -> None:

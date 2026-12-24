@@ -26,6 +26,7 @@ one-knob ablation against the ULF-consistent arm.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
@@ -89,14 +90,14 @@ def ulf_dps_sample(
     """
     timesteps = alphas_cumprod.shape[0]
     n = max(1, min(int(n_steps), timesteps))
-    idx = torch.linspace(timesteps - 1, 0, n, device=y_ulf.device).round().long()
+    idx = torch.linspace(timesteps - 1, 0, n, device=y_ulf.device).round().long().tolist()
     b_t_vec = b_t.reshape(-1).to(y_ulf.device)
     zeta = float(likelihood_weight)
     op = forward_op if forward_op is not None else UlfLowpassOperator.constant_cutoff(blur_cutoff)
     x = torch.randn_like(y_ulf)
     with torch.enable_grad():
         for i in range(n):
-            t = int(idx[i])
+            t = idx[i]
             x = x.detach().requires_grad_(True)
             t_b = torch.full((x.shape[0],), t, device=x.device, dtype=torch.long)
             eps = model(x, timesteps=t_b, field_strength=b_t_vec, contrast_id=contrast_id)
@@ -106,7 +107,7 @@ def ulf_dps_sample(
             residual = op.apply(x0_hat, contrast_id) - y_ulf  # A(x0)-y
             # Deterministic DDIM prior step.
             if i < n - 1:
-                a_next = alphas_cumprod[int(idx[i + 1])]
+                a_next = alphas_cumprod[idx[i + 1]]
                 x_prior = a_next.sqrt() * x0_hat + (1.0 - a_next).sqrt() * eps
             else:
                 x_prior = x0_hat
@@ -136,12 +137,18 @@ def ulf_dps_sample(
 class UlfDpsStrategy(ReconstructionTrainingStrategy):
     """Train a high-field diffusion prior; sample with ULF-consistent DPS (B-2.2)."""
 
+    reads_raw_batch_target = True
+
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities, paradigm="ulf_dps", workflows=None
+    )
+
     #: Loss ownership (mrixfields review 2026-09-03): computes its objective inline and folds NOTHING else: any other declared image loss is a decoy.
     inline_losses: ClassVar[frozenset[str] | None] = frozenset()
     folds_image_losses: ClassVar[bool | None] = False
 
     def _setup_strategy_specific_components(self) -> None:
-        self._verify_strategy_config(expected_modes=("ulf_dps", "reconstruction"))
+        self._verify_strategy_config()
         if getattr(self, "logging_service", None):
             self._log_config_features(self.logging_service)
         cfg = getattr(self.config.training, "ulf_dps", None)

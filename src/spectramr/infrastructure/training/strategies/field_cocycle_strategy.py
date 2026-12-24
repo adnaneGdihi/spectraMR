@@ -20,25 +20,33 @@ guards keep the trivial ``G=Id`` solution and per-field routing out.
 from __future__ import annotations
 
 import math
+from contextlib import nullcontext
 from typing import Any, ClassVar, cast
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from spectramr.config.schemas.enums import LifecycleStage
+from spectramr.core.module_utils import has_buffers_or_dropout
 from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
 from spectramr.infrastructure.training.strategies.gan import GANTrainingStrategy
-from spectramr.infrastructure.training.strategies.loss_folding import (
-    declared_loss_weights,
+from spectramr.infrastructure.training.strategies.loss_folding import scheduled_overrides
+from spectramr.infrastructure.training.strategies.loss_folding_apply import (
     fold_builder_image_losses,
-    scheduled_overrides,
 )
-from spectramr.infrastructure.training.utils.training_utils import clamp_to_range
+from spectramr.infrastructure.training.utils.training_utils import (
+    clamp_to_range,
+    output_range_enforced,
+)
+from spectramr.models.capabilities import StrategyCapabilities
+from spectramr.models.generators.field_cocycle_generator import FieldCocycleGenerator
 from spectramr.models.losses.cross_field_losses import (
     CocycleConsistencyLoss,
     FieldIdentityLoss,
     LatentCycleLoss,
 )
+from spectramr.models.losses.weights import canonical_loss_name
 
 _N_CONTRAST = 3  # T1w, T2w, T2-FLAIR (mirrors AnatomyFieldRenderer / _CONTRAST_INDEX)
 # Discriminator conditioning planes = 1 normalised log-field + one-hot contrast, i.e.
@@ -81,6 +89,17 @@ def _gen_adv_loss(loss_type: str, fake: torch.Tensor) -> torch.Tensor:
 class FieldCocycleTranslationStrategy(GANTrainingStrategy):
     """Adversarial cocycle-consistent unified cross-field translator (idea 4.2)."""
 
+    capabilities = StrategyCapabilities(
+        paradigm="field_cocycle",
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
+    )
+
+    inference_family: ClassVar[str | None] = None
+    inference_requires: ClassVar[str | None] = (
+        "Its generator requires the source and target field strengths of each sample, "
+        "which infer does not pass."
+    )
+
     # parallel_compat: Calls generator.encode and generator.render outside the wrapped
     # forward, so DDP/ZeRO reduce no gradient for them and FSDP reads a shard.
     parallel_compat = frozenset()
@@ -90,6 +109,9 @@ class FieldCocycleTranslationStrategy(GANTrainingStrategy):
         {"cocycle_consistency", "field_identity", "l1", "latent_cycle"}
     )
     folds_image_losses: ClassVar[bool | None] = True
+
+    #: Its generator step builds its own components and never calls the loss computer.
+    forwards_loss_components: ClassVar[bool] = False
 
     # AnatomyFieldRenderer conditions the FiLM on these axes; declared so the
     # conditioning audit passes (mirrors ReconstructionTrainingStrategy).
@@ -103,7 +125,7 @@ class FieldCocycleTranslationStrategy(GANTrainingStrategy):
     def _setup_strategy_specific_components(self) -> None:
         # Reuse the GAN adversarial setup (UnifiedGANLossComputer, metric reporters,
         # _step_counter) but accept the field_cocycle mode.
-        self.setup_adversarial(expected_modes=("field_cocycle",))
+        self.setup_adversarial()
         self._step_counter = 0
 
         cfg = getattr(self.config.training, "field_cocycle", None)
@@ -132,6 +154,8 @@ class FieldCocycleTranslationStrategy(GANTrainingStrategy):
                 f"field_cocycle: unsupported losses.gan.gan_loss_type="
                 f"{self._gan_loss_type!r}; supported: {_SUPPORTED_GAN_LOSSES}."
             )
+        # A declared GAN block with the term switched off owns the weight: no fallback to the training block.
+        self._adversarial_disabled = gan_cfg is not None and not getattr(gan_cfg, "enable_adversarial", False)
         # R1 is NOT wired into the field-conditioned hinge closures (the base
         # UnifiedGANLossComputer R1 path is bypassed). Reading r1_interval and doing
         # nothing would be a silent no-op (#15) that lets a copied arm expect
@@ -173,6 +197,14 @@ class FieldCocycleTranslationStrategy(GANTrainingStrategy):
             )
 
     # ------------------------------------------------------------------ helpers
+
+    def _term_weight(self, name: str, training_block_weight: float) -> float:
+        """``losses.*`` owns a declared term (schedule applied); the training block owns the rest."""
+        if name == "adversarial" and getattr(self, "_adversarial_disabled", False):
+            return 0.0
+        if canonical_loss_name(name) in self._weight_table:
+            return self._live_or_static_weight(name, training_block_weight)
+        return self._scheduled().get(name, training_block_weight)
 
     def _scheduled(self) -> dict[str, float]:
         """Curriculum overrides published to loop_state each step (empty if none)."""
@@ -224,6 +256,30 @@ class FieldCocycleTranslationStrategy(GANTrainingStrategy):
         cid = cid.to(device) if (cid is not None and self._contrast_conditioning) else None
         return b_s, b_t, cid
 
+    #: ``(q, x_hat)`` of this batch, made with gradients by the critic step.
+    _direct_pass: tuple[torch.Tensor, torch.Tensor] | None = None
+
+    @staticmethod
+    def _direct(
+        gen: Any,
+        x: torch.Tensor,
+        b_s: torch.Tensor,
+        b_t: torch.Tensor,
+        cid: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        q = gen.encode(x, b_s)
+        return q, gen.render(q, b_t, cid)
+
+    @staticmethod
+    def _shares_direct_pass(gen: nn.Module) -> bool:
+        """Whether both steps may use one direct pass: only where the result is identical."""
+        return (
+            torch.is_grad_enabled()
+            and type(gen) is FieldCocycleGenerator
+            and not torch.is_autocast_enabled(next(gen.parameters()).device.type)
+            and not has_buffers_or_dropout(gen)
+        )
+
     # ------------------------------------------------------------------ train_step
 
     def train_step(
@@ -241,6 +297,7 @@ class FieldCocycleTranslationStrategy(GANTrainingStrategy):
         # guard on ``.get`` rather than ``isinstance(dict)`` — the dict-only guard left
         # _current_batch=None and crashed every field_cocycle step at iteration 0.
         self._current_batch = batch if hasattr(batch, "get") else None
+        self._direct_pass = None
         return super().train_step(
             batch,
             epoch,
@@ -265,8 +322,13 @@ class FieldCocycleTranslationStrategy(GANTrainingStrategy):
         def d_closure() -> torch.Tensor:
             if isinstance(discriminator, nn.Module):
                 discriminator.requires_grad_(True)
-            with torch.no_grad():
-                x_hat = gen.render(gen.encode(input_batch, b_s), b_t, cid)
+            if self._shares_direct_pass(gen):
+                if self._direct_pass is None:
+                    self._direct_pass = self._direct(gen, input_batch, b_s, b_t, cid)
+                x_hat = self._direct_pass[1].detach()
+            else:
+                with torch.no_grad():
+                    _, x_hat = self._direct(gen, input_batch, b_s, b_t, cid)
             cond_t = self._field_contrast_cond(target_batch, b_t, cid)
             real_logits = discriminator(torch.cat([target_batch, cond_t], dim=1))
             fake_logits = discriminator(torch.cat([x_hat, cond_t], dim=1))
@@ -294,13 +356,14 @@ class FieldCocycleTranslationStrategy(GANTrainingStrategy):
                 discriminator.requires_grad_(False)
             components: dict[str, torch.Tensor] = {}
 
-            q = gen.encode(input_batch, b_s)  # Phi(x; b_s)
-            x_hat = gen.render(q, b_t, cid)  # G(x; s, t) direct
-            if getattr(self.config.training, "enforce_output_range", False):
+            # q = Phi(x; b_s), x_hat = G(x; s, t)
+            q, x_hat = self._direct_pass or self._direct(gen, input_batch, b_s, b_t, cid)
+            self._direct_pass = None
+            if output_range_enforced(self.config):
                 x_hat = clamp_to_range(x_hat, enable=True, telemetry=False)
 
             # Paired fidelity (always on — pins away from G=Id collapse).
-            loss_fid = F.l1_loss(x_hat, target_batch)
+            loss_fid = self._term_weight("l1", 1.0) * F.l1_loss(x_hat, target_batch)
             # Latent-cycle (coboundary consistency of the encode-once architecture).
             loss_latent = self._latent_cycle_loss(gen.encode(x_hat, b_t), q)
             # Field-identity: render back at the source field reproduces the source.
@@ -310,10 +373,13 @@ class FieldCocycleTranslationStrategy(GANTrainingStrategy):
             # the direct render (detached target -> composite is pulled to the
             # fidelity-supervised branch, which is the stable direction).
             b_m = self._sample_intermediate_field(b_t)
-            x_m = gen.render(q, b_m, cid)
-            inner = x_m.detach() if self._detach_inner else x_m
-            x_mt = gen.render(gen.encode(inner, b_m), b_t, cid)
-            loss_cocycle = self._cocycle_loss(x_mt, x_hat.detach())
+            # At weight 0 the residual is only logged, so its renders need no backward.
+            w_coc = self._term_weight("cocycle_consistency", self._cocycle_weight)
+            with nullcontext() if w_coc else torch.no_grad():
+                x_m = gen.render(q, b_m, cid)
+                inner = x_m.detach() if self._detach_inner else x_m
+                x_mt = gen.render(gen.encode(inner, b_m), b_t, cid)
+                loss_cocycle = self._cocycle_loss(x_mt, x_hat.detach())
             # Adversarial (hinge/lsgan/vanilla against the field-conditioned D).
             cond_t = self._field_contrast_cond(x_hat, b_t, cid)
             fake_logits = discriminator(torch.cat([x_hat, cond_t], dim=1))
@@ -321,10 +387,9 @@ class FieldCocycleTranslationStrategy(GANTrainingStrategy):
 
             # Curriculum: scheduled weight supersedes the static config weight.
             sched = self._scheduled()
-            w_lat = sched.get("latent_cycle", self._latent_cycle_weight)
-            w_coc = sched.get("cocycle_consistency", self._cocycle_weight)
-            w_id = sched.get("field_identity", self._identity_weight)
-            w_adv = sched.get("adversarial", self._adversarial_weight)
+            w_lat = self._term_weight("latent_cycle", self._latent_cycle_weight)
+            w_id = self._term_weight("field_identity", self._identity_weight)
+            w_adv = self._term_weight("adversarial", self._adversarial_weight)
 
             g_total = (
                 loss_fid
@@ -339,12 +404,13 @@ class FieldCocycleTranslationStrategy(GANTrainingStrategy):
             # computed above are skipped (no double count).
             aux = fold_builder_image_losses(
                 self.env.losses,
-                declared_loss_weights(self.config),
+                self._weight_table,
                 sched,
                 x_hat,
                 target_batch,
                 components,
                 inline_managed=self.inline_losses,
+                iteration=resolve_loop_iteration(self),
             )
             if aux is not None:
                 g_total = g_total + aux
@@ -433,7 +499,7 @@ class FieldCocycleTranslationStrategy(GANTrainingStrategy):
         gen = self.env.generator
         b_s = torch.as_tensor(b_s, device=x0.device).reshape(-1).float()
         out = gen.render(gen.encode(x0, b_s), b_t, cid)
-        if getattr(self.config.training, "enforce_output_range", False):
+        if output_range_enforced(self.config):
             out = clamp_to_range(out, enable=True, telemetry=False)
         return out
 
@@ -462,8 +528,6 @@ class FieldCocycleTranslationStrategy(GANTrainingStrategy):
         """
         if input_batch is None or target_batch is None:
             return {}
-        input_batch = self._to_device(input_batch)
-        target_batch = self._to_device(target_batch)
         if field_strength_target is None or field_strength is None:
             raise ValueError(
                 "FieldCocycleTranslationStrategy validation requires per-sample "
@@ -482,7 +546,7 @@ class FieldCocycleTranslationStrategy(GANTrainingStrategy):
         gen = self.env.generator
         q = gen.encode(input_batch, b_s)
         hr_fakes = gen.render(q, b_t, cid)
-        if getattr(self.config.training, "enforce_output_range", False):
+        if output_range_enforced(self.config):
             hr_fakes = clamp_to_range(hr_fakes, enable=True, telemetry=False)
 
         val_config = getattr(self.config, "validation", None)
@@ -493,12 +557,8 @@ class FieldCocycleTranslationStrategy(GANTrainingStrategy):
         )
         metrics: dict[str, float] = {}
         if compute_img_metrics:
-            try:
-                views = self._metric_transform_views(hr_fakes, target_batch, val_config)
-                metrics.update(views.compute(self.validation_metrics_computer))
-            except Exception as e:  # pragma: no cover - logged, non-fatal
-                if getattr(self, "logging_service", None):
-                    self.logging_service.log_warning(f"Validation metrics failed: {e}")
+            views = self._metric_transform_views(hr_fakes, target_batch, val_config)
+            metrics.update(views.compute(self.validation_metrics_computer))
 
         # Anti-facade certificate at validation (MRIxFields/Cocycle.lean). A field-blind
         # G = Id scores a PERFECT cocycle_residual, so that residual cannot certify the
@@ -523,6 +583,7 @@ class FieldCocycleTranslationStrategy(GANTrainingStrategy):
             cond_t = self._field_contrast_cond(target_batch, b_t, cid)
             real = disc(torch.cat([target_batch, cond_t], dim=1))
             fake = disc(torch.cat([hr_fakes, cond_t], dim=1))
+            # Python floats: HeldOutPass._tally compares only float scores, so a tensor would go untallied.
             disc_scores = {
                 "real_score": real.mean().detach().item(),
                 "fake_score": fake.mean().detach().item(),

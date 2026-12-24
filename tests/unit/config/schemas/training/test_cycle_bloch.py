@@ -111,3 +111,9 @@ def test_cycle_criterion_and_segmenter_backend_are_closed_sets():
         CycleBlochConfig(cycle_criterion="huber")
     with pytest.raises(ValidationError):
         CycleBlochConfig(segmenter_backend="synthseg")
+
+
+def test_cycle_reduction_defaults_to_mean_and_refuses_unreduced() -> None:
+    assert CycleBlochConfig().cycle_reduction == "mean"
+    with pytest.raises(ValidationError):
+        CycleBlochConfig(cycle_reduction="none")

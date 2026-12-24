@@ -23,60 +23,19 @@ the registration line stays the same.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any, ClassVar
 
 import torch
 import torch.nn as nn
 
-from spectramr.config.schemas.model import ModelConfigSchema
-from spectramr.core.component_signature import signature_contract
-from spectramr.models.registry import MODEL_REGISTRY, register_model
+from spectramr.config.schemas.child_node import ChildNode, child_node
+from spectramr.models.child_slots import ChildSlot
+from spectramr.models.factories.child_builder import build_child
+from spectramr.models.forwarded_signature import reports_backbone_signature
+from spectramr.models.registry import register_model
 
-#: Top-level ``config.model`` fields GeneratorBuilder sweeps into every build on the chance the
-#: constructor wants them; anything else reaching a wrapper came from the arm's ``model_kwargs``.
-_SWEPT_MODEL_FIELDS = frozenset(ModelConfigSchema.model_fields) - {"model_kwargs"}
-
-
-def _build_backbone(
-    name: str,
-    *,
-    in_channels: int,
-    out_channels: int,
-    spatial_dims: int,
-    kwargs: dict[str, Any],
-    declared: frozenset[str] | None,
-    owner: str,
-) -> nn.Module:
-    """Build ``name`` through the factory seam a top-level build uses; raise on an unread knob.
-
-    ``declared`` is the arm's pre-sweep key set from the factory; without one (a direct
-    construction) every key not named like a top-level model field counts as declared.
-    """
-    from spectramr.models.factories.model_factory import ModelFactory
-
-    info = MODEL_REGISTRY.get(name)
-    if info is None:
-        raise KeyError(
-            f"{owner}: backbone {name!r} is not registered. "
-            f"Did you forget to call populate_model_registry()?"
-        )
-    if declared is None:
-        declared = frozenset(kwargs) - _SWEPT_MODEL_FIELDS
-    declared = declared & frozenset(kwargs)
-    contract = signature_contract(info["class"])
-    unread = sorted(k for k in declared if k not in contract.accepted)
-    if unread and not contract.accepts_var_kwargs:
-        raise TypeError(
-            f"{owner}: backbone {name!r} does not accept model_kwargs {unread}; "
-            f"accepted: {sorted(contract.accepted)}."
-        )
-    return ModelFactory().create_generator(
-        model_type=name,
-        in_channels=in_channels,
-        out_channels=out_channels,
-        _declared_keys=declared,
-        **{"spatial_dims": spatial_dims, **kwargs},
-    )
+_DEFAULT_BACKBONE = ChildNode(type="configurable_unet")
 
 
 # ============================================================
@@ -87,39 +46,36 @@ def _build_backbone(
 class _BackboneAlias(nn.Module):
     """Generic forwarding wrapper. Strategy classes do the real work.
 
-    Per CLAUDE.md #9 (silent fallbacks forbidden), unknown backbones and
-    incompatible-kwarg errors raise instead of silently degrading to a
-    3x3 conv (which is what the previous ``except (TypeError, KeyError)``
-    branch did, contaminating ~17 v6.1 strategies). The forward path
-    similarly raises on signature errors so feature flags such as
-    ``hypernet_modulation`` aren't silently dropped. See
-    TODO/audit/09_models_registry_generators.md §3.5.
+    The backbone is a ``{type, params}`` node built by ``build_child``: an unknown type or an
+    undeclared param raises (CLAUDE.md #3) instead of degrading to a default. The forward
+    path raises on signature errors so feature flags such as ``hypernet_modulation`` aren't
+    silently dropped. See TODO/audit/09_models_registry_generators.md §3.5.
     """
 
-    #: ``model_kwargs`` keys the wrapper's strategy reads from the config itself; never forwarded.
-    STRATEGY_KEYS: ClassVar[frozenset[str]] = frozenset()
+    child_slots: ClassVar[Mapping[str, ChildSlot]] = {
+        "backbone": ChildSlot(forced=frozenset({"in_channels", "out_channels", "spatial_dims"})),
+    }
 
     def __init__(
         self,
         in_channels: int = 1,
         out_channels: int = 1,
         spatial_dims: int = 2,
-        backbone: str = "configurable_unet",
-        _declared_keys: frozenset[str] | None = None,
-        **kwargs: Any,
+        backbone: ChildNode | Mapping[str, Any] = _DEFAULT_BACKBONE,
     ) -> None:
         super().__init__()
-        kwargs = {k: v for k, v in kwargs.items() if k not in self.STRATEGY_KEYS}
-        self.backbone = _build_backbone(
+        self.backbone = build_child(
+            type(self),
+            "backbone",
             backbone,
-            in_channels=in_channels,
-            out_channels=out_channels,
-            spatial_dims=spatial_dims,
-            kwargs=kwargs,
-            declared=_declared_keys,
-            owner=type(self).__name__,
+            forced={
+                "in_channels": in_channels,
+                "out_channels": out_channels,
+                "spatial_dims": spatial_dims,
+            },
         )
 
+    @reports_backbone_signature
     def forward(self, x: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
         # Fail loud on signature mismatch instead of silently dropping
         # *args/**kwargs (which masks contrast-conditioning, time-step
@@ -145,7 +101,16 @@ class _BackboneAlias(nn.Module):
 class LOUPEModel(_BackboneAlias):
     """LOUPE wrapper — strategy injects the learnable mask layer."""
 
-    STRATEGY_KEYS = frozenset({"share_across_coils"})
+    def __init__(
+        self,
+        in_channels: int = 1,
+        out_channels: int = 1,
+        spatial_dims: int = 2,
+        backbone: ChildNode | Mapping[str, Any] = _DEFAULT_BACKBONE,
+        share_across_coils: bool | None = None,
+    ) -> None:
+        del share_across_coils  # the strategy reads and validates it from model_kwargs
+        super().__init__(in_channels, out_channels, spatial_dims, backbone)
 
 
 @register_model(
@@ -161,7 +126,17 @@ class LOUPEModel(_BackboneAlias):
 class PILOTModel(_BackboneAlias):
     """PILOT wrapper — strategy injects the learnable trajectory."""
 
-    STRATEGY_KEYS = frozenset({"n_shots", "samples_per_shot"})
+    def __init__(
+        self,
+        in_channels: int = 1,
+        out_channels: int = 1,
+        spatial_dims: int = 2,
+        backbone: ChildNode | Mapping[str, Any] = _DEFAULT_BACKBONE,
+        num_shots: int | None = None,
+        samples_per_shot: int | None = None,
+    ) -> None:
+        del num_shots, samples_per_shot  # the strategy reads and validates them from model_kwargs
+        super().__init__(in_channels, out_channels, spatial_dims, backbone)
 
 
 @register_model(
@@ -182,21 +157,17 @@ class BALDActiveReconModel(_BackboneAlias):
     compares are identical and every line scores zero.
     """
 
-    STRATEGY_KEYS = frozenset({"n_posterior_samples"})
-
     def __init__(
         self,
         in_channels: int = 1,
         out_channels: int = 1,
         spatial_dims: int = 2,
-        backbone: str = "configurable_unet",
-        _declared_keys: frozenset[str] | None = None,
+        backbone: ChildNode | Mapping[str, Any] = _DEFAULT_BACKBONE,
         mc_dropout_p: float = 0.0,
-        **kwargs: Any,
+        num_posterior_samples: int | None = None,
     ) -> None:
-        super().__init__(
-            in_channels, out_channels, spatial_dims, backbone, _declared_keys, **kwargs
-        )
+        del num_posterior_samples  # the strategy reads and validates it from model_kwargs
+        super().__init__(in_channels, out_channels, spatial_dims, backbone)
         if not 0.0 <= float(mc_dropout_p) < 1.0:
             raise ValueError(f"mc_dropout_p must lie in [0, 1), got {mc_dropout_p}")
         self.mc_dropout_p = float(mc_dropout_p)
@@ -213,7 +184,8 @@ class BALDActiveReconModel(_BackboneAlias):
             module.register_forward_hook(self._feature_dropout)
             self.mc_dropout_stages.append(name)
         if not self.mc_dropout_stages:
-            raise ValueError(f"backbone {backbone!r} has no stage before its head to drop out")
+            kind = child_node(backbone, path="backbone").type
+            raise ValueError(f"backbone {kind!r} has no stage before its head to drop out")
 
     def _feature_dropout(self, _module: nn.Module, _inputs: Any, output: Any) -> Any:
         if not isinstance(output, torch.Tensor) or output.dim() < 3:

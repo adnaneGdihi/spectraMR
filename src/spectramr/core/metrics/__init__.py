@@ -146,13 +146,6 @@ from spectramr.plugins import discover_plugins as _discover_plugins  # noqa: E40
 _discover_plugins("spectramr.metrics")
 
 
-def get_evaluation_metrics(*args, **kwargs):
-    """Lazy import EvaluationMetrics to avoid circular import."""
-    from spectramr.core.metrics.evaluation import EvaluationMetrics
-
-    return EvaluationMetrics(*args, **kwargs)
-
-
 __all__ = [
     # Walk-discovery introspection
     "MISSING_OPTIONAL_DEPS",
@@ -163,6 +156,4 @@ __all__ = [
     "get_metric",
     "compute_metric",
     "list_available",
-    # Lazy accessors (avoid circular imports)
-    "get_evaluation_metrics",
 ]

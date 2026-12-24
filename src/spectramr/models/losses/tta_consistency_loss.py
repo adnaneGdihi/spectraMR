@@ -38,7 +38,6 @@ from spectramr.models.losses.registry import register_loss
 
 @register_loss(
     name="tta_consistency",
-    aliases=["TestTimeConsistencyLoss", "tta", "tent_mri"],
     domain="kspace",
 )
 class TestTimeConsistencyLoss(nn.Module):

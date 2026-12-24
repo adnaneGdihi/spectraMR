@@ -12,11 +12,14 @@ torchkbnufft is an optional dependency; skip cleanly when it is absent.
 """
 
 import pytest
+from tests.utils.tkbn_oracle import tkbn_backend  # noqa: F401
 import torch
 
-pytest.importorskip("torchkbnufft")
-
 from spectramr.infrastructure.physics.nufft_utils import apply_nufft_adjoint
+from tests.utils.tkbn_oracle import needs_tkbn, require_tkbn
+
+
+pytestmark = pytest.mark.usefixtures("tkbn_backend")
 
 
 def _radial_trajectory(num_spokes: int, samples: int) -> torch.Tensor:
@@ -40,6 +43,7 @@ def radial_data():
     return im_size, n, traj
 
 
+@needs_tkbn
 def test_adjoint_returns_image_shape_bchw(radial_data):
     im_size, n, traj = radial_data
     b, c = 2, 1
@@ -50,6 +54,7 @@ def test_adjoint_returns_image_shape_bchw(radial_data):
     assert torch.isfinite(img).all()
 
 
+@needs_tkbn
 def test_collation_batch_dim_is_squeezed(radial_data):
     """kspace (B, 1, ...) extra-dim path and trajectory (B, 1, N, 2) path."""
     im_size, n, traj = radial_data
@@ -62,6 +67,7 @@ def test_collation_batch_dim_is_squeezed(radial_data):
     assert img.shape[-2:] == im_size
 
 
+@needs_tkbn
 def test_density_compensation_changes_result(radial_data):
     """Passing a non-uniform DCF must re-weight k-space (output differs)."""
     im_size, n, traj = radial_data
@@ -77,6 +83,7 @@ def test_density_compensation_changes_result(radial_data):
     assert not torch.allclose(img_dcf, img_no_dcf)
 
 
+@needs_tkbn
 def test_trajectory_transpose_branch(radial_data):
     """Trajectory already in (B, 2, N) layout must be accepted as-is.
 
@@ -93,3 +100,30 @@ def test_trajectory_transpose_branch(radial_data):
     img_a = apply_nufft_adjoint(kspace, traj_n2, im_size=im_size)
     img_b = apply_nufft_adjoint(kspace, traj_2n, im_size=im_size)
     assert torch.allclose(img_a, img_b, atol=1e-4)
+
+
+@needs_tkbn
+def test_the_transition_backend_is_torchkbnufft_itself(radial_data):
+    tkbn = require_tkbn()
+
+    im_size, n, traj = radial_data
+    kspace = torch.randn(2, 1, n, dtype=torch.complex64)
+    ktraj = traj.t().unsqueeze(0).repeat(2, 1, 1)
+    ref = tkbn.KbNufftAdjoint(im_size=im_size)(kspace, ktraj)
+    assert torch.equal(apply_nufft_adjoint(kspace, ktraj, im_size=im_size, backend="torchkbnufft"), ref)
+
+
+@needs_tkbn
+def test_the_native_backend_agrees_with_torchkbnufft(radial_data):
+    pytest.importorskip("spectramr_io")
+    im_size, n, traj = radial_data
+    kspace = torch.randn(1, 1, n, dtype=torch.complex64)
+    ref = apply_nufft_adjoint(kspace, traj.unsqueeze(0), im_size=im_size)
+    got = apply_nufft_adjoint(kspace, traj.unsqueeze(0), im_size=im_size, backend="native")
+    assert float((got - ref).abs().max() / ref.abs().max()) < 2e-3
+
+
+def test_an_unknown_backend_raises(radial_data):
+    _, n, traj = radial_data
+    with pytest.raises(ValueError, match="nufft_backend must be one of"):
+        apply_nufft_adjoint(torch.zeros(1, 1, n), traj.unsqueeze(0), backend="auto")

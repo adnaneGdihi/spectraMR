@@ -306,3 +306,64 @@ class TestEmaPartIsPreferred:
         strategy.load_checkpoint(str(path))
         assert torch.equal(strategy.discriminator.weight, torch.ones(1, 2))
         assert not strategy.discriminator.training
+
+
+def _signed_rows():
+    # Rows 0 and 2 are wholly non-negative, rows 1 and 3 reach below zero.
+    gen = torch.Generator().manual_seed(0)
+    x = torch.rand(4, 1, 5, 5, generator=gen)
+    return x + torch.tensor([0.0, -0.5, 0.2, -1.0]).view(-1, 1, 1, 1)
+
+
+def test_remap_batch_equals_rows_one_at_a_time():
+    from spectramr.infrastructure.inference.base_inference_strategy import remap_signed_per_sample
+
+    x = _signed_rows()
+    single = torch.cat([remap_signed_per_sample(x[i : i + 1]) for i in range(len(x))])
+    assert torch.equal(remap_signed_per_sample(x), single)
+
+
+def test_remap_row_equals_whole_tensor_formula_on_that_row():
+    from spectramr.infrastructure.inference.base_inference_strategy import remap_signed_per_sample
+
+    x = _signed_rows()
+    out = remap_signed_per_sample(x)
+    for i in range(len(x)):
+        row = x[i : i + 1]
+        expected = (row + 1.0) / 2.0 if row.min() < 0 else row
+        assert torch.equal(out[i : i + 1], expected)
+
+
+def test_remap_mixed_batch_remaps_only_the_negative_rows():
+    from spectramr.infrastructure.inference.base_inference_strategy import remap_signed_per_sample
+
+    x = _signed_rows()
+    out = remap_signed_per_sample(x)
+    assert torch.equal(out[0], x[0]) and torch.equal(out[2], x[2])
+    assert torch.equal(out[1], (x[1] + 1.0) / 2.0)
+
+
+_FIVE = [
+    ("domain_adaptation", "DomainAdaptationInferenceStrategy", "da_config"),
+    ("latent_diffusion", "LatentDiffusionInferenceStrategy", None),
+    ("latent_gan", "LatentGANInferenceStrategy", None),
+    ("mae", "MAEInferenceStrategy", None),
+    ("vqvae", "VQVAEInferenceStrategy", "vqvae_config"),
+]
+
+
+@pytest.mark.parametrize(("module", "cls_name", "cfg"), _FIVE)
+def test_postprocess_output_is_per_sample(module, cls_name, cfg):
+    import importlib
+
+    cls = getattr(importlib.import_module(f"spectramr.infrastructure.inference.{module}_inference_strategy"), cls_name)
+    strategy = object.__new__(cls)
+    if cfg:
+        setattr(strategy, cfg, {})
+    x = _signed_rows()
+    batched, _ = strategy.postprocess_output(x)
+    for i in range(len(x)):
+        row = x[i : i + 1]
+        expected = torch.clamp((row + 1.0) / 2.0 if row.min() < 0 else row, 0.0, 1.0)
+        assert torch.equal(batched[i : i + 1], expected)
+        assert torch.equal(batched[i : i + 1], strategy.postprocess_output(row)[0])

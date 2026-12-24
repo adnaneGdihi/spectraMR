@@ -29,6 +29,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.physics_driven_strategy import (
     PhysicsDrivenTrainingStrategy,
 )
@@ -69,6 +70,7 @@ def _make_bloch_strategy(
     physics-driven override and the seam contract (``self._last_prediction``).
     """
     strat = PhysicsDrivenTrainingStrategy.__new__(PhysicsDrivenTrainingStrategy)
+    strat.loop_state = LoopState()
     gen = _CountingGen()
     strat.env = SimpleNamespace(generator=gen)
     strat.device = torch.device("cpu")
@@ -211,6 +213,7 @@ class TestBlochMisconfigRaises:
 class TestB0ImportFailureRaises:
     def _make_setup_strategy(self, *, b0_enabled: bool):
         strat = PhysicsDrivenTrainingStrategy.__new__(PhysicsDrivenTrainingStrategy)
+        strat.loop_state = LoopState()
         strat.device = torch.device("cpu")
         b0 = SimpleNamespace(
             enabled=b0_enabled, style="random", probability=1.0, max_hz=None
@@ -221,12 +224,15 @@ class TestB0ImportFailureRaises:
         # `hasattr(config, "optimization")` -- which is True for a None value --
         # and then walks `opt.precision`, so the double, not the guard, was wrong.
         strat.config = SimpleNamespace(
-            physics=physics, optimization=block_stub("optimization")
+            physics=physics, optimization=block_stub("optimization"),
+            model=SimpleNamespace(model_type="unet", model_kwargs={}),
         )
         # Make the parent helpers no-op so we isolate the B0-import branch.
         strat._verify_strategy_config = lambda **kw: None
         strat._log_config_features = lambda *a, **k: None
         strat.logging_service = None
+        # Setup now probes the generator for trajectory nodes; a plain module has none.
+        strat.env = SimpleNamespace(generator=torch.nn.Identity())
         return strat
 
     def test_enabled_import_failure_reraises(self, monkeypatch):
@@ -311,6 +317,7 @@ class TestKwargStripDoesNotSwallow:
 
     def _make_strategy(self, gen):
         strat = PhysicsDrivenTrainingStrategy.__new__(PhysicsDrivenTrainingStrategy)
+        strat.loop_state = LoopState()
         strat.env = SimpleNamespace(generator=gen)
         strat.device = torch.device("cpu")
         # `__new__` skips `__init__`, so every attribute `_generate_predictions`

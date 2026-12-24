@@ -20,143 +20,40 @@ only looser.
 from __future__ import annotations
 
 import logging
-from typing import Any
+from dataclasses import replace
+from typing import Any, ClassVar
 
 import torch
-import torch.nn.functional as F
 
-from spectramr.config.schemas.training.acq_hypernetwork import ACQUISITION_VECTOR_FIELDS
+from spectramr.infrastructure.training.strategies.hypernetwork_loss import (
+    _batched,
+    acquisition_vector,
+    compute_lcah_loss,
+    require_block_matches_model,
+    require_finite_acquisition,
+)
+from spectramr.models.blocks.spectral_lipschitz import extrapolation_radius
 
 from .mixins.reconstruction import _as_aux_mapping
 from .reconstruction import ReconstructionTrainingStrategy
 
 logger = logging.getLogger(__name__)
 
-#: Batch key of the per-sample header dict that ``data.acquisition_metadata`` emits.
-ACQUISITION_METADATA_KEY = "acquisition_metadata"
-
-
-def acquisition_vector(batch: Any, acquisition_key: str = "acquisition") -> torch.Tensor:
-    r"""The ``[B, 5]`` acquisition vector :math:`(\mathrm{TE},\mathrm{TR},\mathrm{TI},\alpha,B_0)`.
-
-    Read from ``batch[acquisition_key]`` when the pipeline supplies the vector
-    directly, else stacked from the ``acquisition_metadata`` dict that
-    ``data.acquisition_metadata.enabled`` attaches to every sample (collated as
-    one dict of columns, or one dict per sample), in the
-    :data:`ACQUISITION_VECTOR_FIELDS` order.
-
-    Raises:
-        KeyError: when the batch carries neither, or the dict lacks a field. The
-            hypernetwork has no meaningful behaviour without the vector, so this
-            raises rather than substituting zeros (pitfall #9).
-    """
-    if acquisition_key in batch:
-        return batch[acquisition_key]
-    meta = batch.get(ACQUISITION_METADATA_KEY) if hasattr(batch, "get") else None
-    # The image collate passes non-tensor values through as one dict per sample.
-    if isinstance(meta, list | tuple) and meta and all(isinstance(m, dict) for m in meta):
-        meta = {k: [m[k] for m in meta] for k in meta[0] if all(k in m for m in meta)}
-    if not isinstance(meta, dict):
-        keys = sorted(batch) if hasattr(batch, "keys") else type(batch).__name__
-        raise KeyError(
-            f"LCAH requires the acquisition vector under batch key '{acquisition_key}' "
-            f"or a '{ACQUISITION_METADATA_KEY}' dict; got keys {keys!r}. Enable "
-            "`data.acquisition_metadata` so the pipeline emits it."
-        )
-    columns = []
-    for field in ACQUISITION_VECTOR_FIELDS:
-        name = field.upper()
-        if name not in meta:
-            raise KeyError(
-                f"'{ACQUISITION_METADATA_KEY}' lacks '{name}' (has {sorted(meta)!r}); "
-                "list it under data.acquisition_metadata.fields."
-            )
-        columns.append(torch.as_tensor(meta[name], dtype=torch.float32).reshape(-1))
-    return torch.stack(columns, dim=-1)
-
-
-def require_finite_acquisition(phi: torch.Tensor) -> None:
-    """Raise when the vector carries NaN, the lenient metadata reader's stand-in for a missing field."""
-    if not bool(torch.isfinite(phi).all()):
-        raise ValueError(
-            "LCAH acquisition vector is not finite: the metadata source supplied no value "
-            "for at least one of TE/TR/TI/FA/B0 (strict=false falls back to NaN). Point "
-            "data.acquisition_metadata.source at a reader that has the scan header, or "
-            "give the field under data.acquisition_metadata.defaults."
-        )
-
-
-def compute_lcah_loss(
-    model: Any,
-    batch: dict[str, Any],
-    *,
-    acquisition_key: str = "acquisition",
-    lambda_l1: float = 1.0,
-    lipschitz_weight: float = 0.0,
-    lipschitz_target: float | None = None,
-) -> dict[str, torch.Tensor]:
-    r"""L1 reconstruction under acquisition conditioning, plus a Lipschitz budget.
-
-    Args:
-        model: An :class:`LCAHEncoder`-like module accepting ``(x, acquisition)``
-            and exposing ``lipschitz_hyper()`` / ``lipschitz_target()``.
-        batch: Mapping with ``input``, ``target`` and the acquisition vector.
-        acquisition_key: Batch key carrying the ``[B, acq_dim]`` vector.
-        lambda_l1: Weight on the L1 reconstruction term.
-        lipschitz_weight: Weight on the Lipschitz-budget hinge (0 disables).
-        lipschitz_target: Budget for the product ``L_w * L_h``.
-
-    Returns:
-        Loss dict with ``loss_total`` plus the grad-carrying
-        ``prediction``/``target_image`` pair consumed by the loss-SSOT seam.
-
-    Raises:
-        KeyError: when the acquisition vector is absent from the batch. The
-            hypernetwork has no meaningful behaviour without it, so this raises
-            rather than substituting zeros (pitfall #9).
-    """
-    x = batch["input"]
-    y = batch["target"]
-    phi = _batched(acquisition_vector(batch, acquisition_key), x)
-    pred = model(x, phi)
-
-    loss_l1 = F.l1_loss(pred, y)
-    out: dict[str, torch.Tensor] = {
-        "loss_total": lambda_l1 * loss_l1,
-        "loss_l1": loss_l1,
-        "prediction": pred,
-        "target_image": y,
-    }
-
-    if lipschitz_weight > 0.0 and lipschitz_target is not None:
-        # Differentiable surrogate for the spectral-norm product: the power
-        # iteration inside `spectral_norm_product` is detached, so penalise the
-        # Frobenius-norm product instead, which upper-bounds it and carries grad.
-        product = torch.ones((), device=pred.device, dtype=pred.dtype)
-        for param in model.parameters():
-            if param.ndim >= 2:
-                product = product * param.flatten(1).norm()
-        penalty = F.relu(product - lipschitz_target)
-        out["loss_total"] = out["loss_total"] + lipschitz_weight * penalty
-        out["loss_lipschitz_budget"] = penalty
-
-    return out
-
-
-def _batched(phi: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
-    """Broadcast a shared ``[acq_dim]`` vector over the batch, on ``x``'s device and dtype."""
-    phi = phi.to(device=x.device, dtype=x.dtype)
-    if phi.ndim == 1:
-        phi = phi.unsqueeze(0).expand(x.shape[0], -1)
-    return phi
-
 
 class AcquisitionHypernetworkStrategy(ReconstructionTrainingStrategy):
     """Train a Lipschitz-certified acquisition hypernetwork (LCAH, M3)."""
 
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities, paradigm="acq_hypernetwork", workflows=None
+    )
+    #: ``compute_lcah_loss`` computes the L1; the fold folds every other entry.
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset({"l1"})
+    #: The certified radius is measured against the training support only.
+    validation_restored_state: ClassVar[tuple[str, ...]] = ("_lcah_train_phi",)
+
     def _setup_strategy_specific_components(self) -> None:
         """Bind the ``training.acq_hypernetwork`` block onto the strategy."""
-        self._verify_strategy_config(expected_modes=("acq_hypernetwork", "reconstruction"))
+        self._verify_strategy_config()
         if getattr(self, "logging_service", None):
             self._log_config_features(self.logging_service)
         cfg = getattr(self.config.training, "acq_hypernetwork", None)
@@ -164,12 +61,25 @@ class AcquisitionHypernetworkStrategy(ReconstructionTrainingStrategy):
             raise ValueError(
                 "AcquisitionHypernetworkStrategy requires a "
                 "`training.acq_hypernetwork` config block (schema "
-                "TrainingConfigAcqHypernetwork). Declare it in the arm YAML."
+                "AcqHypernetworkConfig). Declare it in the arm YAML."
             )
+        model_cfg = getattr(self.config, "model", None)
+        generator = getattr(getattr(self, "env", None), "generator", None)
+        built_layers = getattr(generator, "hyper_layers", None)
+        if built_layers is None:
+            # Before the generator exists, the declared kwargs are what it will be built from.
+            built_layers = (getattr(model_cfg, "model_kwargs", None) or {}).get("hyper_layers", 2)
+        require_block_matches_model(cfg, built_layers, getattr(model_cfg, "model_type", None))
         self._lcah_acquisition_key = str(getattr(cfg, "acquisition_key", "acquisition"))
-        self._lcah_lambda_l1 = float(getattr(cfg, "lambda_l1", 1.0))
+        # losses.l1 and the block's lambda_l1 must agree when both declare it; read live per step.
+        self._lcah_block_lambda_l1 = float(getattr(cfg, "lambda_l1", 1.0))
         self._lcah_lipschitz_weight = float(getattr(cfg, "lipschitz_weight", 0.0))
         self._lcah_lipschitz_target = getattr(cfg, "lipschitz_target", None)
+        if self._lcah_lipschitz_weight > 0.0 and self._lcah_lipschitz_target is None:
+            raise ValueError(
+                "training.acq_hypernetwork.lipschitz_weight > 0 needs lipschitz_target; "
+                "without it the budget penalty would silently not run."
+            )
         self._lcah_report_radius = bool(getattr(cfg, "report_certified_radius", True))
         self._lcah_train_phi: list[torch.Tensor] = []
 
@@ -201,7 +111,7 @@ class AcquisitionHypernetworkStrategy(ReconstructionTrainingStrategy):
             self.env.generator,
             batch,
             acquisition_key=self._lcah_acquisition_key,
-            lambda_l1=self._lcah_lambda_l1,
+            lambda_l1=self._live_or_static_weight("l1", self._lcah_block_lambda_l1),
             lipschitz_weight=self._lcah_lipschitz_weight,
             lipschitz_target=self._lcah_lipschitz_target,
         )
@@ -246,11 +156,14 @@ class AcquisitionHypernetworkStrategy(ReconstructionTrainingStrategy):
                 "the LCAH certificate needs a spectral-normalised hypernetwork "
                 "(model: lcah_encoder)."
             )
-        # Collapse the accumulated rows to the distinct protocols, which also bounds
-        # the buffer: a protocol seen every step is stored once.
+        support = self._collapse_support()
+        return model.certified_radius(phi.to(support.device), support)
+
+    def _collapse_support(self) -> torch.Tensor:
+        """The distinct training protocols; storing them back keeps the buffer bounded."""
         support = torch.unique(torch.cat(self._lcah_train_phi, dim=0), dim=0)
         self._lcah_train_phi = [support]
-        return model.certified_radius(phi.to(support.device), support)
+        return support
 
     def validation_step(
         self,
@@ -306,8 +219,12 @@ class AcquisitionHypernetworkStrategy(ReconstructionTrainingStrategy):
             return {}
         model = self.env.generator
         rows = phi.reshape(-1, phi.shape[-1]) if phi.ndim > 1 else phi.unsqueeze(0)
-        radii = torch.stack([self.certified_radius_for(row) for row in rows])
+        support = self._collapse_support()
+        # One Lipschitz bound for every row: it takes an SVD and a host read per layer.
         lipschitz = float(model.lipschitz_hyper() * model.lipschitz_target())
+        radii = torch.stack(
+            [extrapolation_radius(lipschitz, row, support) for row in rows.to(support.device)]
+        )
         return {
             "val_lcah_certified_radius": float(radii.mean()),
             "val_lcah_certified_radius_max": float(radii.max()),

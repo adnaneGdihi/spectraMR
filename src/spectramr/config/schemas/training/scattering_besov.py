@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
+from spectramr.config.schemas.renames import reject_renamed_keys
 from spectramr.config.schemas.strictness import StrictSchema
 
 
@@ -14,6 +15,10 @@ class ScatteringBesovConfig(StrictSchema):
     these are its weights and filterbank shape. ``lambda_scatter=0`` is the EXACT param-matched
     L1-only ablation control.
     """
+
+    _reject_renamed = model_validator(mode="before")(
+        classmethod(reject_renamed_keys("training.scattering_besov"))  # type: ignore[arg-type]
+    )
 
     lambda_scatter: float = Field(
         default=0.5,

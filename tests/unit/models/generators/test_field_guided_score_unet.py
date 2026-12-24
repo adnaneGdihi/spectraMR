@@ -9,7 +9,7 @@ from spectramr.models.generators.field_guided_score_unet import FieldGuidedScore
 
 
 def _net() -> FieldGuidedScoreUNet:
-    return FieldGuidedScoreUNet(width=16, time_dim=16)
+    return FieldGuidedScoreUNet(width=16, time_embedding_dim=16)
 
 
 def test_forward_shape_eps_prediction() -> None:
@@ -98,7 +98,7 @@ def test_registered_in_model_registry() -> None:
 
 def test_contrast_widens_film_sequence_dim() -> None:
     net = FieldGuidedScoreUNet(
-        width=16, time_dim=16, use_contrast_conditioning=True, num_contrasts=3
+        width=16, time_embedding_dim=16, use_contrast_conditioning=True, num_contrasts=3
     )
     assert net.film.sequence_dim == 16 + 3  # time_dim + num_contrasts
 
@@ -106,7 +106,7 @@ def test_contrast_widens_film_sequence_dim() -> None:
 def test_contrast_requires_id_when_enabled() -> None:
     # #15: enabled knob with no contrast_id must raise, not silently mode-average.
     net = FieldGuidedScoreUNet(
-        width=16, time_dim=16, use_contrast_conditioning=True, num_contrasts=3
+        width=16, time_embedding_dim=16, use_contrast_conditioning=True, num_contrasts=3
     )
     with pytest.raises(ValueError, match="contrast_id"):
         net(
@@ -121,7 +121,7 @@ def test_contrast_changes_output_after_perturbation() -> None:
     # #16 mechanism-fires: a different contrast id changes the score once FiLM moves
     # off its identity init.
     net = FieldGuidedScoreUNet(
-        width=16, time_dim=16, use_contrast_conditioning=True, num_contrasts=3
+        width=16, time_embedding_dim=16, use_contrast_conditioning=True, num_contrasts=3
     )
     with torch.no_grad():
         net.film.mlp[-1].weight.normal_(std=0.5)

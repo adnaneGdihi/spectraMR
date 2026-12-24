@@ -59,13 +59,6 @@ class HamiltonianMLP(nn.Module):
         hidden_dims: tuple[int, ...] = (64, 64, 64),
         use_softplus: bool = False,
     ) -> None:
-        """__init__.
-
-        Args:
-            input_dim (int): Description.
-            hidden_dims (tuple[int, ...]): Description.
-            use_softplus (bool): Description.
-        """
         super().__init__()
         self.use_softplus = use_softplus
 
@@ -92,21 +85,7 @@ class HamiltonianMLP(nn.Module):
             p: Momentum (batch, spatial_dim)
 
         Returns:
-            Hamiltonian value (batch, 1)
-
-        forward method for HamiltonianMLP.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            q (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            p (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Hamiltonian value (batch, 1)"""
         x = torch.cat([q, p], dim=-1)
         H = self.net(x)
 
@@ -136,13 +115,6 @@ class LeapfrogIntegrator(nn.Module):
         dt: float = 0.1,
         num_steps: int = 10,
     ) -> None:
-        """__init__.
-
-        Args:
-            hamiltonian (HamiltonianMLP): Description.
-            dt (float): Description.
-            num_steps (int): Description.
-        """
         super().__init__()
         self.H = hamiltonian
         self.dt = dt
@@ -162,22 +134,7 @@ class LeapfrogIntegrator(nn.Module):
             return_trajectory: If True, return all intermediate states
 
         Returns:
-            (q_final, p_final) or trajectory list
-
-        forward method for LeapfrogIntegrator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            q0 (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            p0 (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            return_trajectory (bool): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            (q_final, p_final) or trajectory list"""
         q, p = q0.clone(), p0.clone()
         q.requires_grad_(True)
         p.requires_grad_(True)
@@ -240,14 +197,6 @@ class HamiltonianNeuralField(nn.Module):
         dt: float = 0.1,
         num_steps: int = 10,
     ) -> None:
-        """__init__.
-
-        Args:
-            spatial_dim (int): Description.
-            hidden_dims (tuple[int, ...]): Description.
-            dt (float): Description.
-            num_steps (int): Description.
-        """
         super().__init__()
         self.spatial_dim = spatial_dim
 

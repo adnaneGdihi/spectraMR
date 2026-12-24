@@ -222,7 +222,7 @@ class TestWhyTheSnapshotProvesItWasNeverCompressed:
 
     def test_log1p_compression_cannot_reach_the_snapshot_magnitude(self) -> None:
         """No float32 input compresses to 2406.9, so the batch was raw."""
-        from spectramr.data.transforms.normalization import compress_kspace_log
+        from spectramr.data.normalization.kspace_log import compress_kspace_log
 
         # ``ln(FLT_MAX)`` is the ceiling in exact arithmetic, but the magnitude
         # goes through ``sqrt(R^2 + I^2)``, so the largest input that survives
@@ -260,12 +260,18 @@ class TestWhyTheSnapshotProvesItWasNeverCompressed:
         """
         import inspect
 
-        from spectramr.data.transforms import normalization
+        import spectramr.data.plane as tio
+        from spectramr.data.normalization import loader_state
+        from spectramr.data.plane.project.normalization import KSpaceNormalizationTransform
 
-        writer = inspect.getsource(normalization.KSpaceNormalizationTransform)
-        reader = inspect.getsource(normalization.loader_normalization)
+        subject = tio.Subject(
+            input=tio.ScalarImage(tensor=torch.randn(8, 16, 16, 1)),
+            kspace=tio.ScalarImage(tensor=torch.randn(8, 16, 16, 1)),
+        )
+        written = KSpaceNormalizationTransform()(subject)
+        reader = inspect.getsource(loader_state.loader_normalization)
         gate = inspect.getsource(DiffusionTrainingStrategy._batch_is_already_normalized)
-        assert "kspace_normalized" in writer
+        assert written["kspace_normalized"] is True
         assert "kspace_normalized" in reader
         assert "loader_normalization(" in gate
 

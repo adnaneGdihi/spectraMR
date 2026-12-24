@@ -6,7 +6,6 @@ import math
 
 import pytest
 import torch
-import torchkbnufft as tkbn
 
 from spectramr.infrastructure.physics.degradations import (
     DEGRADATION_REGISTRY,
@@ -21,6 +20,7 @@ from spectramr.infrastructure.physics.degradations.catalogue.sequence_offres imp
 )
 from spectramr.infrastructure.physics.gridding import RadialDCF
 from spectramr.infrastructure.physics.nufft.time_segmented_nufft import TimeSegmentedNUFFT
+from tests.utils.tkbn_oracle import tkbn
 
 from .invariants import GEOMETRIES, assert_axis_invariants
 
@@ -53,6 +53,7 @@ def test_declaration_and_trajectory_fallback():
     assert spec.realisation[M.VOLUME_3D] is Realisation.NATIVE
 
 
+@pytest.mark.differential
 def test_uniform_off_resonance_is_the_analytic_per_sample_phase():
     theta, t_ro = 0.8, DEFAULT_T_RO_MS * 1e-3
     traj, t_unit = default_trajectory(H, W)
@@ -139,7 +140,7 @@ def test_b0_map_sets_the_pattern_and_theta_the_peak():
     assert float((_apply(x, 0.5, b0_map_hz=yy) - _apply(x, 0.5)).abs().max()) > 1e-3
     with pytest.raises(ValueError, match="b0_map_hz"):
         _apply(x, 0.5, b0_map_hz=torch.ones(1, 1, H + 1, W))
-    with pytest.raises(RuntimeError):  # an all-zero map: branch-free device assert
+    with pytest.raises(ValueError, match="no positive peak"):
         _apply(x, 0.5, b0_map_hz=torch.zeros(1, 1, H, W))
 
 

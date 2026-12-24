@@ -3,23 +3,40 @@
 from __future__ import annotations
 
 import importlib
+from pathlib import Path
 
 import pytest
 import torch
 import yaml
 
-from spectramr.infrastructure.physics.chain_fitter import FitResult
-from spectramr.infrastructure.physics.degradation_chain import ChainLink, DegradationChain
+from spectramr.core import seeding
+from spectramr.core.seed_lookup import fixed_seed
+from spectramr.data.index.manifest_v1 import read_v1
+from spectramr.infrastructure.physics.chain_fitter import FitResult, apply_chain
 from spectramr.infrastructure.training.strategies.quality_matching_strategy import (
     QualityMatchingStrategy,
     require_quality_matching_config,
     write_calibration_artifact,
 )
+from spectramr_io.degradation_chain import ChainLink, DegradationChain
+from tests.utils.manifest_v1 import (
+    build_fastmri_brain_manifest,
+    build_npy_manifest,
+    build_profile_manifest,
+    build_ulf_manifest,
+    ulf_paired_tree,
+)
+
+
+@pytest.fixture(autouse=True)
+def _fit_seed(monkeypatch):
+    plan = seeding.SeedPlan(master=0, overrides=(("quality_matching_fit", 3),))
+    monkeypatch.setattr(seeding, "_ACTIVE", plan)
 
 
 def _result(method: str = "differential_evolution") -> FitResult:
     return FitResult(
-        chain=DegradationChain(links=(ChainLink(axis="complex_gaussian", theta=0.42),)),
+        chain=DegradationChain([ChainLink("complex_gaussian", 0.42)]),
         achieved={"tenengrad_variance": 0.0100},
         target={"tenengrad_variance": 0.0110},
         weights={"tenengrad_variance": 1.0},
@@ -138,9 +155,7 @@ def test_emitted_twin_config_is_accepted_by_the_real_simulator(tmp_path):
     A YAML block that looks right but is rejected at simulator construction would
     make every downstream arm fail at startup.
     """
-    from spectramr.infrastructure.physics.digital_twin_simulator import (
-        DigitalTwinSimulator,
-    )
+    from spectramr.infrastructure.physics.digital_twin.simulator import DigitalTwinSimulator
 
     doc = yaml.safe_load(write_calibration_artifact(_result(), tmp_path).read_text())
     twin = doc["digital_twin"]
@@ -251,28 +266,39 @@ def test_cohort_target_without_paths_raises():
 def test_cohort_volume_paths_raises_on_an_unreadable_manifest(tmp_path):
     """Manifests are gitignored and regenerated on-cluster; a missing one must be LOUD.
 
-    read_manifest_records is deliberately tolerant (returns None) for the audit's
-    sake. Silently treating that as an empty cohort would fit a chain against
-    nothing.
+    A silently-empty cohort would fit a chain against nothing.
     """
+    from spectramr.data.index.manifest_v1 import ManifestRefusedError
     from spectramr.infrastructure.training.strategies.quality_matching_strategy import (
         cohort_volume_paths,
     )
 
-    with pytest.raises(FileNotFoundError, match="manifest"):
+    with pytest.raises(ManifestRefusedError, match="does not exist"):
         cohort_volume_paths(tmp_path / "absent.json")
 
 
-def test_cohort_volume_paths_reads_a_real_manifest(tmp_path):
-    import json
-
-    manifest = tmp_path / "lq.json"
-    manifest.write_text(json.dumps([{"path": "/data/a.h5"}, {"path": "/data/b.h5"}]))
+def test_cohort_volume_paths_refuses_a_manifest_that_is_not_v1(tmp_path):
+    from spectramr.data.index.manifest_v1 import ManifestRefusedError
     from spectramr.infrastructure.training.strategies.quality_matching_strategy import (
         cohort_volume_paths,
     )
 
-    assert cohort_volume_paths(manifest) == ["/data/a.h5", "/data/b.h5"]
+    old = tmp_path / "old.json"
+    old.write_text('[{"path": "/data/a.h5"}]')
+    with pytest.raises(ManifestRefusedError, match="manifest v1"):
+        cohort_volume_paths(old)
+
+
+def test_cohort_volume_paths_reads_a_real_manifest(tmp_path):
+    from spectramr.infrastructure.training.strategies.quality_matching_strategy import (
+        cohort_volume_paths,
+    )
+
+    manifest = build_npy_manifest(tmp_path, subjects=2, per_subject=1)
+    assert cohort_volume_paths(manifest) == [
+        str(tmp_path / "data" / "sub-01" / "sub-01_T1w_0.npy"),
+        str(tmp_path / "data" / "sub-02" / "sub-02_T1w_0.npy"),
+    ]
 
 
 def test_the_registered_strategy_actually_calls_fit_chain():
@@ -312,10 +338,6 @@ def test_run_quality_matching_fits_and_writes_for_a_literal_target(tmp_path):
     import torch
 
     from spectramr.config.schemas.training.quality_matching import QualityMatchingConfig
-    from spectramr.infrastructure.physics.degradation_chain import (
-        ChainLink,
-        DegradationChain,
-    )
     from spectramr.infrastructure.physics.quality_descriptors import measure_attributes
     from spectramr.infrastructure.training.strategies.quality_matching_strategy import (
         run_quality_matching,
@@ -323,9 +345,9 @@ def test_run_quality_matching_fits_and_writes_for_a_literal_target(tmp_path):
 
     torch.manual_seed(0)
     hq = torch.rand(2, 32, 32)
-    truth = DegradationChain(links=(ChainLink(axis="t2star_blur", theta=0.55),))
+    truth = DegradationChain([ChainLink("t2star_blur", 0.55)])
     target = measure_attributes(
-        truth.apply(hq.unsqueeze(1), seed=3).squeeze(1).abs(),
+        apply_chain(truth, hq.unsqueeze(1), seed=3).squeeze(1),
         attributes=["tenengrad_variance"],
     )
 
@@ -337,7 +359,6 @@ def test_run_quality_matching_fits_and_writes_for_a_literal_target(tmp_path):
             "override": target,
         },
         max_evals=80,
-        fit_seed=3,
         output_dir=str(tmp_path),
         # Quality-only: this test has no header, and match_spacing would rightly
         # refuse to guess a voxel size. Geometry is covered separately below.
@@ -370,19 +391,6 @@ def test_extract_hq_volume_raises_rather_than_guessing():
         extract_hq_volume({"mask": t})
     with pytest.raises(ValueError, match="tensor or mapping"):
         extract_hq_volume(object())
-
-
-def test_cohort_volume_paths_raises_when_no_record_carries_a_path(tmp_path):
-    import json
-
-    manifest = tmp_path / "lq.json"
-    manifest.write_text(json.dumps([{"subject": "s1"}, {"subject": "s2"}]))
-    from spectramr.infrastructure.training.strategies.quality_matching_strategy import (
-        cohort_volume_paths,
-    )
-
-    with pytest.raises(ValueError, match="usable volume path"):
-        cohort_volume_paths(manifest)
 
 
 # ── the GEOMETRIC half: header -> imposed grid ────────────────────────
@@ -429,10 +437,6 @@ def test_match_spacing_imposes_the_grid_and_records_both_spacings(tmp_path):
     import torch
 
     from spectramr.config.schemas.training.quality_matching import QualityMatchingConfig
-    from spectramr.infrastructure.physics.degradation_chain import (
-        ChainLink,
-        DegradationChain,
-    )
     from spectramr.infrastructure.physics.quality_descriptors import (
         measure_attributes,
         normalise_intensity,
@@ -452,9 +456,9 @@ def test_match_spacing_imposes_the_grid_and_records_both_spacings(tmp_path):
     on_grid = resample_to_spacing(hq, (5.0, 1.0, 1.0), (5.0, 2.0, 2.0))
     # A literal target lives in the normalised unit: the fit volume is put at p99 = 1.
     on_grid = normalise_intensity(on_grid, 99.0)
-    truth = DegradationChain(links=(ChainLink(axis="t2star_blur", theta=0.5),))
+    truth = DegradationChain([ChainLink("t2star_blur", 0.5)])
     reachable = measure_attributes(
-        truth.apply(on_grid.unsqueeze(1), seed=1).squeeze(1).abs(),
+        apply_chain(truth, on_grid.unsqueeze(1), seed=1).squeeze(1),
         attributes=["tenengrad_variance"],
     )
 
@@ -467,7 +471,6 @@ def test_match_spacing_imposes_the_grid_and_records_both_spacings(tmp_path):
             "spacing_mm": (5.0, 2.0, 2.0),
         },
         max_evals=60,
-        fit_seed=1,
         match_spacing=True,
         synthesise=False,
         output_dir=str(tmp_path),
@@ -497,10 +500,11 @@ def test_extract_hq_header_returns_none_rather_than_raising():
 
 def _fake_h5(path, n_slices=2, size=32):
     """A minimal fastMRI-shaped h5 with a real ISMRMRD header."""
-    import h5py
     import numpy as np
 
-    with h5py.File(path, "w") as f:
+    from tests.utils import h5_fixture as h5fx
+
+    with h5fx.File(path, "w") as f:
         rng = np.random.default_rng(0)
         f.create_dataset(
             "reconstruction_rss",
@@ -510,7 +514,12 @@ def _fake_h5(path, n_slices=2, size=32):
     return str(path)
 
 
-def test_synthesise_pairs_writes_readable_pairs_and_a_v4_manifest(tmp_path):
+def _synth_records(manifest):
+    """The synthesised manifest read back through the loader's v1 reader."""
+    return read_v1(manifest, knob="data.source.paired_manifest_path").records
+
+
+def test_synthesise_pairs_writes_readable_pairs_and_a_v1_manifest(tmp_path):
     """MECHANISM-FIRES for synthesis: the arm's dataset must actually exist.
 
     Without this the fit is a number in a YAML: exp_qm_02a's data_root would point at
@@ -518,28 +527,27 @@ def test_synthesise_pairs_writes_readable_pairs_and_a_v4_manifest(tmp_path):
     """
     import json
 
-    from spectramr.infrastructure.physics.degradation_chain import (
-        ChainLink,
-        DegradationChain,
-    )
     from spectramr.infrastructure.training.strategies.quality_matching_strategy import (
         synthesise_pairs,
     )
 
     src = [_fake_h5(tmp_path / f"vol{i}.h5") for i in range(3)]
-    chain = DegradationChain(links=(ChainLink(axis="t2star_blur", theta=0.6),))
+    chain = DegradationChain([ChainLink("t2star_blur", 0.6)])
 
     manifest = synthesise_pairs(chain, src, tmp_path / "out", seed=1)
     doc = json.loads(manifest.read_text())
 
-    assert doc["manifest_version"] == "4.0"
-    assert len(doc["records"]) == 3
-    assert doc["chain"] == [{"axis": "t2star_blur", "theta": 0.6}]
+    assert doc["manifest_version"] == "1"
+    assert doc["dataset"]["kind"] == "flat_nifti"
+    # Plain: the chain, seed and grid live in the calibration artifact, not the manifest.
+    assert not {"chain", "seed", "spacing_mm"} & set(doc)
 
-    rec = doc["records"][0]
-    # The v4 fields IndexBuilder.load_paired_bids_manifest actually reads.
+    records = _synth_records(manifest)
+    assert len(records) == 3
+    rec = records[0]
     assert {"primary_path", "target_path", "pairing_status", "split_hint"} <= set(rec)
     assert rec["pairing_status"] == "paired"
+    assert (rec["contrast"], rec["target_contrast"]) == ("synth_lq", "synth_hq")
     from pathlib import Path
 
     assert Path(rec["primary_path"]).exists()
@@ -551,46 +559,43 @@ def test_synthesise_pairs_writes_readable_pairs_and_a_v4_manifest(tmp_path):
         assert tuple(NiftiStrategy().load(rec[key])["data"].shape) == (1, 32, 32, 2)
 
 
-def test_synthesised_manifest_loads_through_the_paired_loader(tmp_path):
-    """exp_qm_02a reads this file through IndexBuilder, which accepts only '4.0'/'5.0'."""
-    from types import SimpleNamespace
-
-    from spectramr.config.schemas.data import DataPairingConfigSchema
-    from spectramr.data.metadata.index_builder import IndexBuilder
+def test_synthesised_manifest_round_trips_through_the_loaders_hint_split(tmp_path):
+    """The downstream arm's read: the crate splits the written manifest by its split_hint."""
+    from spectramr.data.index.manifest_v1 import load_v1
     from spectramr.infrastructure.training.strategies.quality_matching_strategy import (
         synthesise_pairs,
     )
 
     src = [_fake_h5(tmp_path / f"vol{i}.h5") for i in range(3)]
-    chain = DegradationChain(links=(ChainLink(axis="t2star_blur", theta=0.6),))
+    chain = DegradationChain([ChainLink("t2star_blur", 0.6)])
     manifest = synthesise_pairs(chain, src, tmp_path / "out", seed=1)
 
-    config = SimpleNamespace(
-        pairing=DataPairingConfigSchema(), split=SimpleNamespace(type="manifest")
+    v1 = load_v1(
+        manifest,
+        knob="data.source.paired_manifest_path",
+        strategy={"kind": "pre_split", "by": "hints"},
+        seed=0,
+        naming="release",
     )
-    train = IndexBuilder.load_paired_bids_manifest(manifest, "train", config)
-    val = IndexBuilder.load_paired_bids_manifest(manifest, "val", config)
-    assert len(train) + len(val) == 3
+    train, val, test = v1.sides()
+    assert [r["subject_id"] for r in train] == ["vol0", "vol1"]
+    assert [r["subject_id"] for r in val] == ["vol2"]
+    assert test == []
+    assert all(Path(r["target_path"]).is_file() for r in train + val)
 
 
 def test_synthesised_input_is_actually_degraded_relative_to_its_target(tmp_path):
     """The pair must differ. Writing the clean volume twice would train an identity."""
-    import json
 
     from spectramr.core.metrics.registry import get_metric
     from spectramr.data.io_strategies import NiftiStrategy
-    from spectramr.infrastructure.physics.degradation_chain import (
-        ChainLink,
-        DegradationChain,
-    )
     from spectramr.infrastructure.training.strategies.quality_matching_strategy import (
         synthesise_pairs,
     )
 
     src = [_fake_h5(tmp_path / "v.h5")]
-    chain = DegradationChain(links=(ChainLink(axis="t2star_blur", theta=0.9),))
-    doc = json.loads(synthesise_pairs(chain, src, tmp_path / "out", seed=1).read_text())
-    rec = doc["records"][0]
+    chain = DegradationChain([ChainLink("t2star_blur", 0.9)])
+    rec = _synth_records(synthesise_pairs(chain, src, tmp_path / "out", seed=1))[0]
 
     lq = NiftiStrategy().load(rec["primary_path"])["data"].squeeze().unsqueeze(1)
     hq = NiftiStrategy().load(rec["target_path"])["data"].squeeze().unsqueeze(1)
@@ -601,38 +606,29 @@ def test_synthesised_input_is_actually_degraded_relative_to_its_target(tmp_path)
 
 def test_synthesis_uses_a_distinct_realisation_per_volume(tmp_path):
     """One artefact realisation reused across subjects teaches THAT artefact."""
-    import json
 
     from spectramr.data.io_strategies import NiftiStrategy
-    from spectramr.infrastructure.physics.degradation_chain import (
-        ChainLink,
-        DegradationChain,
-    )
     from spectramr.infrastructure.training.strategies.quality_matching_strategy import (
         synthesise_pairs,
     )
 
     # Same source content in both volumes, so any difference is the realisation.
     src = [_fake_h5(tmp_path / "a.h5"), _fake_h5(tmp_path / "b.h5")]
-    chain = DegradationChain(links=(ChainLink(axis="complex_gaussian", theta=0.8),))
-    doc = json.loads(
-        synthesise_pairs(chain, src, tmp_path / "out", seed=1, val_fraction=0.0).read_text()
+    chain = DegradationChain([ChainLink("complex_gaussian", 0.8)])
+    records = _synth_records(
+        synthesise_pairs(chain, src, tmp_path / "out", seed=1, val_fraction=0.0)
     )
-    a = NiftiStrategy().load(doc["records"][0]["primary_path"])["data"].squeeze()
-    b = NiftiStrategy().load(doc["records"][1]["primary_path"])["data"].squeeze()
+    a = NiftiStrategy().load(records[0]["primary_path"])["data"].squeeze()
+    b = NiftiStrategy().load(records[1]["primary_path"])["data"].squeeze()
     assert not torch.equal(a, b)
 
 
 def test_synthesise_pairs_rejects_an_empty_source_list(tmp_path):
-    from spectramr.infrastructure.physics.degradation_chain import (
-        ChainLink,
-        DegradationChain,
-    )
     from spectramr.infrastructure.training.strategies.quality_matching_strategy import (
         synthesise_pairs,
     )
 
-    chain = DegradationChain(links=(ChainLink(axis="t2star_blur", theta=0.5),))
+    chain = DegradationChain([ChainLink("t2star_blur", 0.5)])
     with pytest.raises(ValueError, match="zero high-quality volumes"):
         synthesise_pairs(chain, [], tmp_path / "out", seed=1)
 
@@ -658,10 +654,11 @@ _HEADER_HQ_3T = """<?xml version="1.0"?>
 
 
 def _fake_h5_with(path, header, n_slices=2, size=32):
-    import h5py
     import numpy as np
 
-    with h5py.File(path, "w") as f:
+    from tests.utils import h5_fixture as h5fx
+
+    with h5fx.File(path, "w") as f:
         rng = np.random.default_rng(1)
         f.create_dataset(
             "reconstruction_rss",
@@ -671,6 +668,14 @@ def _fake_h5_with(path, header, n_slices=2, size=32):
     return str(path)
 
 
+def _lq_cohort_manifest(tmp_path, n):
+    """A crate-built brain_fastmri manifest of ``n`` h5 volumes carrying the low-field header."""
+    files = [("train", "AXT1", f"{100 + i}") for i in range(n)]
+    return build_fastmri_brain_manifest(
+        tmp_path, files, writer=lambda p: _fake_h5_with(p, _HEADER_LQ)
+    )
+
+
 def test_acquisition_prior_reaches_the_fit_and_is_recorded(tmp_path):
     """MECHANISM-FIRES for the prior: it must reach theta0 AND be auditable.
 
@@ -678,15 +683,10 @@ def test_acquisition_prior_reaches_the_fit_and_is_recorded(tmp_path):
     this. Asserting the artifact records the prediction is what stops them going
     dead again silently.
     """
-    import json
 
     import torch
 
     from spectramr.config.schemas.training.quality_matching import QualityMatchingConfig
-    from spectramr.infrastructure.physics.degradation_chain import (
-        ChainLink,
-        DegradationChain,
-    )
     from spectramr.infrastructure.physics.quality_descriptors import (
         measure_attributes,
         normalise_intensity,
@@ -695,17 +695,17 @@ def test_acquisition_prior_reaches_the_fit_and_is_recorded(tmp_path):
         run_quality_matching,
     )
 
-    lq = [_fake_h5_with(tmp_path / f"lq{i}.h5", _HEADER_LQ) for i in range(2)]
-    lq_manifest = tmp_path / "lq.json"
-    lq_manifest.write_text(json.dumps([{"path": p} for p in lq]))
+    lq_manifest = _lq_cohort_manifest(tmp_path, n=2)
 
     # A reachable target (a mid-noise chain on the normalised HQ), pinned by override:
     # the cohort still supplies the acquisition the prior reads. Random data alone would
-    # saturate the single noise axis.
-    hq = torch.rand(2, 32, 32)
-    truth = DegradationChain(links=(ChainLink(axis="complex_gaussian", theta=0.5),))
+    # saturate the single noise axis. Seeded: an unseeded draw sometimes saturates the fit.
+    hq = torch.rand(2, 32, 32, generator=torch.Generator().manual_seed(0))
+    truth = DegradationChain([ChainLink("complex_gaussian", 0.5)])
     reachable = measure_attributes(
-        truth.apply(normalise_intensity(hq, 99.0).unsqueeze(1), seed=2).squeeze(1).abs(),
+        apply_chain(
+            truth, normalise_intensity(hq, 99.0).unsqueeze(1), seed=fixed_seed("quality_matching_fit")
+        ).squeeze(1),
         attributes=["tenengrad_variance"],
     )
 
@@ -718,7 +718,6 @@ def test_acquisition_prior_reaches_the_fit_and_is_recorded(tmp_path):
             "override": reachable,
         },
         max_evals=60,
-        fit_seed=2,
         min_gap_closed=0.0,
         match_spacing=False,
         synthesise=False,
@@ -731,6 +730,7 @@ def test_acquisition_prior_reaches_the_fit_and_is_recorded(tmp_path):
     doc = yaml.safe_load((tmp_path / "out" / "calibration.yaml").read_text())
     prior = doc["acquisition_prior"]
     assert prior["enabled"] is True
+    assert prior["declared"] is None  # the auto default resolved it, not the arm
     # 3T -> 0.3T with neither cohort recording averages or bandwidth => -20 dB.
     assert prior["predicted_snr_delta_db"] == pytest.approx(-20.0)
     # complex_gaussian: 40 dB clean, -20 dB predicted => 20 dB => theta = 20/38.
@@ -738,7 +738,6 @@ def test_acquisition_prior_reaches_the_fit_and_is_recorded(tmp_path):
 
 
 def test_prior_raises_rather_than_guessing_a_field_strength(tmp_path):
-    import json
 
     import torch
 
@@ -747,9 +746,7 @@ def test_prior_raises_rather_than_guessing_a_field_strength(tmp_path):
         run_quality_matching,
     )
 
-    lq = [_fake_h5_with(tmp_path / "lq.h5", _HEADER_LQ)]
-    lq_manifest = tmp_path / "lq.json"
-    lq_manifest.write_text(json.dumps([{"path": p} for p in lq]))
+    lq_manifest = _lq_cohort_manifest(tmp_path, n=1)
 
     cfg = QualityMatchingConfig(
         axes=["complex_gaussian"],
@@ -773,38 +770,17 @@ def test_prior_raises_rather_than_guessing_a_field_strength(tmp_path):
 
 
 def _mrix_manifest(tmp_path, *, paired: bool):
-    """A MRIxFields-shaped manifest. paired=True gives travelling volunteers."""
-    import json
-
-    recs = []
+    """A ULF-shaped v1 manifest. paired=True gives travelling volunteers (3 T and 0.064 T each)."""
     if paired:
-        # Same subject at BOTH fields — Training_prospective.
-        for sid in ("s1", "s2", "s3"):
-            for field in (3.0, 0.1):
-                recs.append(
-                    {
-                        "primary_path": f"/d/{sid}_{field}.nii.gz",
-                        "field_strength": field,
-                        "contrast": "t1w",
-                        "subject_id": sid,
-                        "pairing_group": f"{sid}|t1w",
-                    }
-                )
-    else:
-        # One field per volunteer — Training_retrospective.
-        for i, field in enumerate((3.0, 3.0, 0.1, 0.1)):
-            recs.append(
-                {
-                    "primary_path": f"/d/r{i}.nii.gz",
-                    "field_strength": field,
-                    "contrast": "t1w",
-                    "subject_id": f"r{i}",
-                    "pairing_group": f"r{i}|t1w",
-                }
-            )
-    p = tmp_path / ("paired.json" if paired else "unpaired.json")
-    p.write_text(json.dumps(recs))
-    return p
+        return build_ulf_manifest(tmp_path, ["s1", "s2", "s3"])
+    # One field per volunteer: 64 mT scans of r0/r1, 3 T scans of r2/r3 -- no subject at both.
+    data = tmp_path / "data"
+    ulf_paired_tree(data, [], unpaired=["r0", "r1"])
+    for sub in ("r2", "r3"):
+        d = data / "Data" / "3T_data" / f"sub-{sub}" / "anat"
+        d.mkdir(parents=True)
+        (d / f"sub-{sub}_acq-highres_T1w.nii.gz").touch()
+    return build_profile_manifest(data, "ulf_paired_64mt_3t", tmp_path / "retro.json")
 
 
 def test_select_field_returns_only_that_field(tmp_path):
@@ -813,8 +789,8 @@ def test_select_field_returns_only_that_field(tmp_path):
     )
 
     m = _mrix_manifest(tmp_path, paired=True)
-    assert len(select_field(m, 0.1)) == 3
-    assert all("0.1" in p for p in select_field(m, 0.1))
+    assert len(select_field(m, 0.064)) == 3
+    assert all("64mT_data" in p for p in select_field(m, 0.064))
 
 
 def test_select_field_raises_and_lists_what_is_available(tmp_path):
@@ -836,12 +812,12 @@ def test_select_field_pairs_matches_subjects_across_fields(tmp_path):
         select_field_pairs,
     )
 
-    pairs = select_field_pairs(_mrix_manifest(tmp_path, paired=True), 3.0, 0.1)
+    pairs = select_field_pairs(_mrix_manifest(tmp_path, paired=True), 3.0, 0.064)
     assert len(pairs) == 3
     for hq, lq in pairs:
-        # Same subject on both sides — that is the whole point of a paired cohort.
+        # Same subject on both sides -- that is the whole point of a paired cohort.
         assert hq.split("/")[-1].split("_")[0] == lq.split("/")[-1].split("_")[0]
-        assert "3.0" in hq and "0.1" in lq
+        assert "3T_data" in hq and "64mT_data" in lq
 
 
 def test_retrospective_cohort_yields_no_pairs_and_says_why(tmp_path):
@@ -855,34 +831,51 @@ def test_retrospective_cohort_yields_no_pairs_and_says_why(tmp_path):
     )
 
     with pytest.raises(ValueError, match="pairing: unpaired"):
-        select_field_pairs(_mrix_manifest(tmp_path, paired=False), 3.0, 0.1)
+        select_field_pairs(_mrix_manifest(tmp_path, paired=False), 3.0, 0.064)
 
 
 def test_select_field_pairs_honours_the_contrast_filter(tmp_path):
-    import json
-
     from spectramr.infrastructure.training.strategies.quality_matching_strategy import (
         select_field_pairs,
     )
 
-    recs = []
-    for contrast in ("t1w", "t2w"):
-        for field in (3.0, 0.1):
-            recs.append(
-                {
-                    "primary_path": f"/d/s1_{contrast}_{field}.nii.gz",
-                    "field_strength": field,
-                    "contrast": contrast,
-                    "subject_id": "s1",
-                    "pairing_group": f"s1|{contrast}",
-                }
-            )
-    m = tmp_path / "mc.json"
-    m.write_text(json.dumps(recs))
-
-    pairs = select_field_pairs(m, 3.0, 0.1, contrast="t2w")
+    m = build_ulf_manifest(tmp_path, ["s1"], contrasts=("T1w", "T2w"))
+    pairs = select_field_pairs(m, 3.0, 0.064, contrast="T2w")
     assert len(pairs) == 1
-    assert all("t2w" in p for p in pairs[0])
+    assert all("T2w" in p for p in pairs[0])
+    assert "acq-highres" in pairs[0][0] and "64mT_data" in pairs[0][1]
+
+
+def _ulf_with_other_acquisitions(tmp_path):
+    """s1: T1w at both fields plus a 64 mT localizer and a 3 T low-res T1w; s2: localizer only
+    at 64 mT against a 3 T high-res T1w; s3: 64 mT T2w against a 3 T high-res T1w."""
+    data = tmp_path / "data"
+    ulf_paired_tree(data, ["s1"], contrasts=("T1w",))
+    lo = data / "Data" / "64mT_data"
+    hi = data / "Data" / "3T_data"
+    (lo / "sub-s1" / "ses-01" / "anat" / "sub-s1_ses-01_run-1_T1w_acq-localizer.nii.gz").touch()
+    (hi / "sub-s1" / "anat" / "sub-s1_acq-lowres_T1w.nii.gz").touch()
+    for sub, low_name in (("s2", "T1w_acq-localizer"), ("s3", "T2w")):
+        (lo / f"sub-{sub}" / "ses-01" / "anat").mkdir(parents=True)
+        (lo / f"sub-{sub}" / "ses-01" / "anat" / f"sub-{sub}_ses-01_run-1_{low_name}.nii.gz").touch()
+        (hi / f"sub-{sub}" / "anat").mkdir(parents=True)
+        (hi / f"sub-{sub}" / "anat" / f"sub-{sub}_acq-highres_T1w.nii.gz").touch()
+    return build_profile_manifest(data, "ulf_paired_64mt_3t", tmp_path / "acq.json")
+
+
+def test_only_the_plain_64mt_scan_and_the_3t_highres_of_its_weighting_pair(tmp_path):
+    """Owner ruling 2026-12-17: a localizer, a low-res scan or another weighting never pairs."""
+    from spectramr.infrastructure.training.strategies.quality_matching_strategy import (
+        select_field_pairs,
+    )
+
+    manifest = _ulf_with_other_acquisitions(tmp_path)
+    contrasts = {r["contrast"] for r in read_v1(manifest, knob="m").records}
+    assert {"T1w_acq-localizer_64mT", "acq-lowres_T1w_3T"} <= contrasts, contrasts
+    pairs = select_field_pairs(manifest, 3.0, 0.064)
+    assert [(Path(h).name, Path(lo).name) for h, lo in pairs] == [
+        ("sub-s1_acq-highres_T1w.nii.gz", "sub-s1_ses-01_run-1_T1w.nii.gz")
+    ]
 
 
 def test_paired_agreement_is_perfect_for_an_identical_volume():
@@ -914,37 +907,16 @@ def test_paired_agreement_falls_for_a_wrong_volume():
 
 
 def _ulf_manifest(tmp_path, *, with_unpaired=False):
-    """v4 shape: input_path = ULF (model input), target_path = HF (what it produces)."""
-    import json
-
-    recs = [
-        {
-            "subject_id": f"sub-{i:02d}",
-            "contrast": "t1w",
-            "input_path": f"/d/sub-{i:02d}_acq-ulf.nii.gz",
-            "target_path": f"/d/sub-{i:02d}_acq-hf.nii.gz",
-        }
-        for i in range(3)
-    ]
-    if with_unpaired:
-        # allow_unpaired manifests carry ULF volumes with no HF partner.
-        recs.append(
-            {
-                "subject_id": "sub-99",
-                "contrast": "t1w",
-                "input_path": "/d/sub-99_acq-ulf.nii.gz",
-                "target_path": None,
-            }
-        )
-    p = tmp_path / "ulf_paired_v4.json"
-    p.write_text(json.dumps(recs))
-    return p
+    """v1 ULF restoration shape: ``primary_path`` = 0.064 T input, ``target_path`` = 3 T target."""
+    return build_ulf_manifest(
+        tmp_path, ["01", "02", "03"], unpaired=["99"] if with_unpaired else ()
+    )
 
 
 def test_explicit_pairs_invert_the_restoration_naming(tmp_path):
     """THE TRAP: the HQ source is the manifest's TARGET, not its input.
 
-    A ULF->HF manifest is written for restoration, so input_path is the ULF scan.
+    A ULF->HF manifest is written for restoration, so primary_path is the ULF scan.
     Reading it as the source would degrade the ULF volume toward itself and still
     produce a confident calibration, because the attributes would already nearly
     match.
@@ -956,8 +928,8 @@ def test_explicit_pairs_invert_the_restoration_naming(tmp_path):
     pairs = select_explicit_pairs(_ulf_manifest(tmp_path))
     assert len(pairs) == 3
     for hq, lq in pairs:
-        assert "acq-hf" in hq, "the HIGH-quality source must be the manifest's target"
-        assert "acq-ulf" in lq, "the LOW-quality target must be the manifest's input"
+        assert "3T_data" in hq, "the HIGH-quality source must be the manifest's target"
+        assert "64mT_data" in lq, "the LOW-quality target must be the manifest's input"
 
 
 def test_explicit_pairs_drop_one_sided_records(tmp_path):
@@ -970,114 +942,69 @@ def test_explicit_pairs_drop_one_sided_records(tmp_path):
 
 
 def test_explicit_pairs_raise_when_nothing_is_complete(tmp_path):
-    import json
-
     from spectramr.infrastructure.training.strategies.quality_matching_strategy import (
         select_explicit_pairs,
     )
 
-    m = tmp_path / "all_unpaired.json"
-    m.write_text(
-        json.dumps([{"input_path": "/d/a.nii.gz", "target_path": None, "contrast": "t1w"}])
-    )
+    m = build_ulf_manifest(tmp_path, [], unpaired=["99"])
     with pytest.raises(ValueError, match="pairing: unpaired"):
         select_explicit_pairs(m)
 
 
 def test_explicit_pairs_honour_contrast(tmp_path):
-    import json
-
     from spectramr.infrastructure.training.strategies.quality_matching_strategy import (
         select_explicit_pairs,
     )
 
-    m = tmp_path / "mc.json"
-    m.write_text(
-        json.dumps(
-            [
-                {
-                    "input_path": "/d/a_ulf.nii.gz",
-                    "target_path": "/d/a_hf.nii.gz",
-                    "contrast": "t1w",
-                },
-                {
-                    "input_path": "/d/b_ulf.nii.gz",
-                    "target_path": "/d/b_hf.nii.gz",
-                    "contrast": "t2w",
-                },
-            ]
-        )
+    m = build_ulf_manifest(tmp_path, ["a", "b"], contrasts=("T1w", "T2w"))
+    pairs = select_explicit_pairs(m, contrast="T2w_64mT")
+    assert len(pairs) == 2
+    assert all(hq.endswith("T2w.nii.gz") and lq.endswith("T2w.nii.gz") for hq, lq in pairs)
+
+
+def test_explicit_pairs_match_a_contrast_on_its_base_name(tmp_path):
+    """exp_qm_04 declares ``contrast: t1w``; the v1 ULF records are named ``T1w_64mT``.
+
+    The paired route strips the field tag (``paired_partition.base_contrast``); an arm that
+    declares the bare name must select the same records here.
+    """
+    from spectramr.infrastructure.training.strategies.quality_matching_strategy import (
+        select_explicit_pairs,
     )
-    pairs = select_explicit_pairs(m, contrast="t2w")
-    assert len(pairs) == 1 and "b_" in pairs[0][0]
+
+    m = build_ulf_manifest(tmp_path, ["a", "b"], contrasts=("T1w", "T2w"))
+    assert len(select_explicit_pairs(m, contrast="t1w")) == 2
 
 
 def test_contrast_filters_ignore_case(tmp_path):
-    """Generators write T1w/T1W while the arms declare t1w; an exact compare selects nothing."""
-    import json
-
+    """The arms declare t1w while generators write T1w/T1W; an exact compare selects nothing."""
     from spectramr.infrastructure.training.strategies.qm_selection import select_paths
     from spectramr.infrastructure.training.strategies.quality_matching_strategy import (
         select_explicit_pairs,
         select_field,
-        select_field_pairs,
     )
 
-    m = tmp_path / "mixed_case.json"
-    m.write_text(
-        json.dumps(
-            [
-                {
-                    "subject_id": "s1",
-                    "field_strength": 3.0,
-                    "contrast": "T1w",
-                    "primary_path": "/d/s1_3t.nii.gz",
-                    "input_path": "/d/s1_ulf.nii.gz",
-                    "target_path": "/d/s1_3t.nii.gz",
-                },
-                {
-                    "subject_id": "s1",
-                    "field_strength": 0.1,
-                    "contrast": "T1W",
-                    "primary_path": "/d/s1_01t.nii.gz",
-                },
-            ]
-        )
-    )
-    assert select_field(m, 3.0, contrast="t1w") == ["/d/s1_3t.nii.gz"]
-    assert select_paths(m, field_t=0.1, contrast="t1w") == ["/d/s1_01t.nii.gz"]
-    assert select_field_pairs(m, 3.0, 0.1, contrast="t1w") == [
-        ("/d/s1_3t.nii.gz", "/d/s1_01t.nii.gz")
-    ]
-    assert len(select_explicit_pairs(m, contrast="t1w")) == 1
+    m = build_ulf_manifest(tmp_path, ["s1"])
+    got3 = select_field(m, 3.0, contrast="ACQ-HIGHRES_T1W_3T")
+    assert [p.rsplit("/", 1)[-1] for p in got3] == ["sub-s1_acq-highres_T1w.nii.gz"]
+    got64 = select_paths(m, field_t=0.064, contrast="t1w_64mt")
+    assert [p.rsplit("/", 1)[-1] for p in got64] == ["sub-s1_ses-01_run-1_T1w.nii.gz"]
+    assert len(select_explicit_pairs(m, contrast="T1W_64MT")) == 1
 
 
 def test_explicit_pairs_resolve_against_the_manifest_data_root(tmp_path):
-    """v4 records are relative to data_root; a bare relative path resolves against the cwd."""
-    import json
-
+    """v1 record paths are joined onto the manifest's data_root, never the cwd."""
     from spectramr.infrastructure.training.strategies.quality_matching_strategy import (
         select_explicit_pairs,
     )
 
-    m = tmp_path / "v4.json"
-    m.write_text(
-        json.dumps(
-            {
-                "data_root": "/data/iso",
-                "records": [
-                    {
-                        "input_path": "sub-01/anat/ulf.nii.gz",
-                        "target_path": "sub-01/anat/hf.nii.gz",
-                    },
-                    {"input_path": "/abs/ulf.nii.gz", "target_path": "/abs/hf.nii.gz"},
-                ],
-            }
-        )
-    )
+    m = build_ulf_manifest(tmp_path, ["01"])
+    root = tmp_path / "data" / "Data"
     assert select_explicit_pairs(m) == [
-        ("/data/iso/sub-01/anat/hf.nii.gz", "/data/iso/sub-01/anat/ulf.nii.gz"),
-        ("/abs/hf.nii.gz", "/abs/ulf.nii.gz"),
+        (
+            str(root / "3T_data/sub-01/anat/sub-01_acq-highres_T1w.nii.gz"),
+            str(root / "64mT_data/sub-01/ses-01/anat/sub-01_ses-01_run-1_T1w.nii.gz"),
+        )
     ]
 
 
@@ -1100,106 +1027,53 @@ def test_explicit_layout_needs_no_field_strengths():
 
 
 def test_cluster_manifest_paths_resolve_against_data_root(tmp_path):
-    """The cluster generators emit relative_path + a top-level data_root.
+    """Record paths are fragments joined onto the manifest root.
 
-    A naive key sweep matches `filename` — which LOOKS like a path — and yields a
-    bare basename that either fails to open or, far worse, opens a same-named file in
-    the working directory. This is the shape regenerate_cluster_manifests.py and
-    build_mrixfields2026_manifest.py actually write.
+    A naive key sweep would yield a bare basename that either fails to open or, far
+    worse, opens a same-named file in the working directory.
     """
-    import json
-
     from spectramr.infrastructure.training.strategies.quality_matching_strategy import (
         cohort_volume_paths,
     )
 
-    m = tmp_path / "cluster_v3.json"
-    m.write_text(
-        json.dumps(
-            {
-                "manifest_version": "3.0",
-                "data_root": "databases/brain/fastmri/singlecoil_train",
-                "records": [
-                    {
-                        "relative_path": "sub01/file_brain_AXT1_01.h5",
-                        "filename": "file_brain_AXT1_01.h5",
-                        "file_id": "file_brain_AXT1_01",
-                    },
-                    {
-                        "relative_path": "sub02/file_brain_AXT1_02.h5",
-                        "filename": "file_brain_AXT1_02.h5",
-                        "file_id": "file_brain_AXT1_02",
-                    },
-                ],
-            }
-        )
-    )
+    m = build_fastmri_brain_manifest(tmp_path, [("train", "AXT1", "111"), ("train", "AXT1", "222")])
     got = cohort_volume_paths(m)
+    folder = tmp_path / "data" / "multicoil_train"
     assert got == [
-        "databases/brain/fastmri/singlecoil_train/sub01/file_brain_AXT1_01.h5",
-        "databases/brain/fastmri/singlecoil_train/sub02/file_brain_AXT1_02.h5",
+        str(folder / "file_brain_AXT1_200_111.h5"),
+        str(folder / "file_brain_AXT1_201_222.h5"),
     ]
-    # The bare basename must NOT be what comes back.
-    assert not any(p == "file_brain_AXT1_01.h5" for p in got)
+    assert not any(p == "file_brain_AXT1_200_111.h5" for p in got)
 
 
-def test_relative_record_without_data_root_raises(tmp_path):
-    """Silently returning a basename is the dangerous outcome, so it must raise."""
-    import json
-
-    from spectramr.infrastructure.training.strategies.quality_matching_strategy import (
-        cohort_volume_paths,
-    )
-
-    m = tmp_path / "rootless.json"
-    m.write_text(json.dumps({"records": [{"relative_path": "a/b.h5"}]}))
-    with pytest.raises(ValueError, match="no data_root"):
-        cohort_volume_paths(m)
-
-
-def test_absolute_keys_win_over_relative_ones(tmp_path):
-    import json
+def test_a_relocatable_manifest_resolves_against_its_own_directory(tmp_path, monkeypatch):
+    """A relocatable manifest (``data_root: ""``) is rooted where the file sits, not at the cwd."""
+    import spectramr_io as io
 
     from spectramr.infrastructure.training.strategies.quality_matching_strategy import (
         cohort_volume_paths,
     )
 
-    m = tmp_path / "mixed.json"
-    m.write_text(
-        json.dumps(
-            {
-                "data_root": "/should/not/be/used",
-                "records": [{"primary_path": "/abs/a.nii.gz", "filename": "a.nii.gz"}],
-            }
-        )
-    )
-    assert cohort_volume_paths(m) == ["/abs/a.nii.gz"]
+    build_fastmri_brain_manifest(tmp_path, [("train", "AXT1", "111")])
+    data = tmp_path / "data"
+    out = data / "relocatable.json"
+    io.manifest_build(str(data), "brain_fastmri", out=str(out), relocatable=True)
+    monkeypatch.chdir(tmp_path)
+    assert cohort_volume_paths(out) == [
+        str(data / "multicoil_train" / "file_brain_AXT1_200_111.h5")
+    ]
 
 
 def test_field_selection_also_resolves_relative_paths(tmp_path):
-    import json
-
     from spectramr.infrastructure.training.strategies.quality_matching_strategy import (
         select_field,
     )
 
-    m = tmp_path / "mrix_v3.json"
-    m.write_text(
-        json.dumps(
-            {
-                "data_root": "databases/external/mrixfields2026",
-                "records": [
-                    {
-                        "relative_path": "T1w/0.1T/v1.nii.gz",
-                        "field_strength": 0.1,
-                        "contrast": "t1w",
-                        "subject_id": "v1",
-                    },
-                ],
-            }
-        )
-    )
-    assert select_field(m, 0.1) == ["databases/external/mrixfields2026/T1w/0.1T/v1.nii.gz"]
+    m = build_ulf_manifest(tmp_path, ["v1"])
+    got = select_field(m, 0.064)
+    assert got == [
+        str(tmp_path / "data/Data/64mT_data/sub-v1/ses-01/anat/sub-v1_ses-01_run-1_T1w.nii.gz")
+    ]
 
 
 # ── the HQ manifest the fit falls back to for voxel geometry ──────────
@@ -1226,7 +1100,7 @@ class TestHqManifestReachesTheFit:
     def test_the_legacy_flat_spelling_still_reaches_the_canonical_path(self) -> None:
         from spectramr.config.schemas.data import DataConfigSchema
 
-        cfg = DataConfigSchema(index_path="data/manifests/m4raw_train.json")
+        cfg = DataConfigSchema(source={"index_path": "data/manifests/m4raw_train.json"})
         assert cfg.source.index_path == "data/manifests/m4raw_train.json"
 
     def test_the_canonical_spelling_reaches_it_too(self) -> None:
@@ -1243,7 +1117,7 @@ class TestHqManifestReachesTheFit:
         """
         from spectramr.config.schemas.data import DataConfigSchema
 
-        cfg = DataConfigSchema(index_path="data/manifests/m4raw_train.json")
+        cfg = DataConfigSchema(source={"index_path": "data/manifests/m4raw_train.json"})
         assert getattr(cfg, "index_path", None) is None
 
     def test_an_undeclared_manifest_is_none_not_a_default(self) -> None:
@@ -1272,12 +1146,13 @@ def test_it_declares_its_own_loss_ownership() -> None:
 
 
 def _nifti_vol(path, shape_hwd=(4, 4, 2), zooms=(1.0, 1.0, 1.0)):
-    import nibabel as nib
     import numpy as np
+
+    from tests.utils import nifti_fixture as nii
 
     rng = np.random.default_rng(3)
     arr = rng.random(shape_hwd, dtype=np.float32) + 0.1
-    nib.save(nib.Nifti1Image(arr, np.diag([*zooms, 1.0])), str(path))
+    nii.save(nii.Nifti1Image(arr, np.diag([*zooms, 1.0])), str(path))
     return str(path)
 
 
@@ -1330,16 +1205,14 @@ def test_fit_volumes_raises_when_in_plane_shapes_disagree(tmp_path):
 
 
 def test_synthesis_of_nifti_sources_names_outputs_without_a_double_suffix(tmp_path):
-    import json
 
     from spectramr.infrastructure.training.strategies.quality_matching_strategy import (
         synthesise_pairs,
     )
 
     src = [_nifti_vol(tmp_path / "subj_01.nii.gz")]
-    chain = DegradationChain(links=(ChainLink(axis="t2star_blur", theta=0.6),))
-    manifest = synthesise_pairs(chain, src, tmp_path / "out", seed=1)
-    records = json.loads(manifest.read_text())["records"]
+    chain = DegradationChain([ChainLink("t2star_blur", 0.6)])
+    records = _synth_records(synthesise_pairs(chain, src, tmp_path / "out", seed=1))
     assert records[0]["subject_id"] == "subj_01"
     assert records[0]["primary_path"].endswith("subj_01.nii.gz")
     assert ".nii.gz.nii.gz" not in records[0]["primary_path"]
@@ -1349,10 +1222,15 @@ def test_calibration_artifact_stamps_a_prior_the_arm_opted_out_of(tmp_path):
     import yaml
 
     out = write_calibration_artifact(
-        _result(), tmp_path, acquisition_prior_enabled=False, theta0=None
+        _result(),
+        tmp_path,
+        acquisition_prior_enabled=False,
+        acquisition_prior_declared=False,
+        theta0=None,
     )
     doc = yaml.safe_load(out.read_text())
     assert doc["acquisition_prior"]["enabled"] is False
+    assert doc["acquisition_prior"]["declared"] is False
     assert doc["acquisition_prior"]["predicted_snr_delta_db"] is None
 
 
@@ -1361,37 +1239,13 @@ def test_explicit_nifti_pairs_run_end_to_end_and_write_a_manifest(tmp_path):
 
     The HQ side is the pairs' TARGET (restoration naming inverted); no index_path is set.
     """
-    import json
 
     from spectramr.config.schemas.training.quality_matching import QualityMatchingConfig
     from spectramr.infrastructure.training.strategies.quality_matching_strategy import (
         run_quality_matching,
     )
 
-    hq = [_nifti_vol(tmp_path / f"hq{i}.nii.gz", (8, 8, 3), (1.0, 1.0, 2.0)) for i in range(2)]
-    # LQ is the HQ plus noise, so its measured sharpness lies above a clean chain's
-    # output and the fit has an interior optimum to find.
-    import nibabel as nib
-    import numpy as np
-
-    lq = []
-    for i in range(2):
-        arr = nib.load(hq[i]).get_fdata(dtype=np.float32)
-        noisy = arr + 0.3 * np.random.default_rng(i).standard_normal(arr.shape).astype(np.float32)
-        out = tmp_path / f"lq{i}.nii.gz"
-        nib.save(nib.Nifti1Image(noisy, np.diag([1.0, 1.0, 2.0, 1.0])), str(out))
-        lq.append(str(out))
-    manifest = tmp_path / "ulf.json"
-    manifest.write_text(
-        json.dumps(
-            {
-                "manifest_version": "4",
-                "records": [
-                    {"input_path": lq[i], "target_path": hq[i], "contrast": "t1w"} for i in range(2)
-                ],
-            }
-        )
-    )
+    manifest = _explicit_manifest(tmp_path, n=2)
     cfg = QualityMatchingConfig(
         axes=["complex_gaussian"],
         target={
@@ -1400,7 +1254,7 @@ def test_explicit_nifti_pairs_run_end_to_end_and_write_a_manifest(tmp_path):
             "attributes": ["tenengrad_variance"],
             "pairing": "paired",
             "pair_layout": "explicit",
-            "contrast": "t1w",
+            "contrast": "T1w_64mT",
         },
         max_evals=10,
         min_gap_closed=0.0,
@@ -1415,10 +1269,17 @@ def test_explicit_nifti_pairs_run_end_to_end_and_write_a_manifest(tmp_path):
     doc = yaml.safe_load((tmp_path / "out" / "calibration.yaml").read_text())
     assert doc["pairing"] == "paired"
     assert "paired_agreement_vs_real" in doc
-    synth = json.loads(
-        (tmp_path / "out" / "synthetic" / "quality_matching_synth_pairs.json").read_text()
-    )
-    assert {r["subject_id"] for r in synth["records"]} == {"hq0", "hq1"}
+    synth = tmp_path / "out" / "synthetic" / "quality_matching_synth_pairs.json"
+    assert doc["synthesis"] == {
+        "manifest": str(synth),
+        "seed": fixed_seed("quality_matching_fit"),
+        "per_volume_seed": "seed + index",
+        "spacing_mm": None,
+    }
+    assert {r["subject_id"] for r in _synth_records(synth)} == {
+        "sub-01_acq-highres_T1w",
+        "sub-02_acq-highres_T1w",
+    }
 
 
 def test_nifti_cohort_spacing_reads_the_header_not_the_voxels(tmp_path, monkeypatch):
@@ -1440,23 +1301,21 @@ def test_nifti_cohort_spacing_reads_the_header_not_the_voxels(tmp_path, monkeypa
 
 
 def _explicit_manifest(tmp_path, n=3):
-    """A restoration-named manifest of ``n`` NIfTI pairs; LQ is noisy HQ."""
-    import json
-
-    import nibabel as nib
+    """A crate-built ULF manifest of ``n`` NIfTI pairs; the 64 mT input is noisy 3 T target."""
     import numpy as np
 
-    manifest_records = []
-    for i in range(n):
-        hq = _nifti_vol(tmp_path / f"hq{i}.nii.gz", (8, 8, 3), (1.0, 1.0, 2.0))
-        arr = nib.load(hq).get_fdata(dtype=np.float32)
-        noisy = arr + 0.3 * np.random.default_rng(i).standard_normal(arr.shape).astype(np.float32)
-        lq = tmp_path / f"lq{i}.nii.gz"
-        nib.save(nib.Nifti1Image(noisy, np.diag([1.0, 1.0, 2.0, 1.0])), str(lq))
-        manifest_records.append({"input_path": str(lq), "target_path": hq, "contrast": "t1w"})
-    manifest = tmp_path / "ulf.json"
-    manifest.write_text(json.dumps({"manifest_version": "4", "records": manifest_records}))
-    return manifest
+    from tests.utils import nifti_fixture as nii
+
+    def write(path):
+        sub = int(path.name.split("-")[1][:2])
+        arr = np.random.default_rng(3).random((8, 8, 3), dtype=np.float32) + 0.1
+        if "64mT_data" in str(path):
+            noise = np.random.default_rng(sub - 1).standard_normal(arr.shape)
+            arr = arr + 0.3 * noise.astype(np.float32)
+        nii.save(nii.Nifti1Image(arr, np.diag([1.0, 1.0, 2.0, 1.0])), str(path))
+
+    subjects = [f"{i + 1:02d}" for i in range(n)]
+    return build_ulf_manifest(tmp_path, subjects, writer=write)
 
 
 def _explicit_cfg(tmp_path, manifest, **kw):
@@ -1470,7 +1329,7 @@ def _explicit_cfg(tmp_path, manifest, **kw):
             "attributes": ["tenengrad_variance"],
             "pairing": "paired",
             "pair_layout": "explicit",
-            "contrast": "t1w",
+            "contrast": "T1w_64mT",
         },
         "max_evals": 10,
         "min_gap_closed": 0.0,
@@ -1515,7 +1374,7 @@ def test_seed_spread_is_mean_and_sample_sd_of_theta_over_seeds():
 
     fits = [
         FitResult(
-            chain=DegradationChain(links=(ChainLink(axis="complex_gaussian", theta=t),)),
+            chain=DegradationChain([ChainLink("complex_gaussian", t)]),
             achieved={"tenengrad_variance": 1.0},
             target={"tenengrad_variance": 1.0},
             weights={"tenengrad_variance": 1.0},
@@ -1563,3 +1422,142 @@ def test_default_residual_ceiling_reaches_the_fit_and_raises_on_a_missed_target(
     with pytest.raises(DegenerateFitError, match="absolute ceiling"):
         run_quality_matching(cfg, torch.zeros(1), hq_manifest=None)
     assert not (tmp_path / "out" / "calibration.yaml").exists()
+
+
+def _qm_literal_setup(tmp_path, fit_seeds):
+    import torch
+
+    from spectramr.config.schemas.training.quality_matching import QualityMatchingConfig
+    from spectramr.infrastructure.physics.quality_descriptors import measure_attributes
+
+    torch.manual_seed(0)
+    hq = torch.rand(2, 32, 32)
+    truth = DegradationChain([ChainLink("t2star_blur", 0.55)])
+    target = measure_attributes(
+        apply_chain(truth, hq.unsqueeze(1), seed=3).squeeze(1), attributes=["tenengrad_variance"]
+    )
+    cfg = QualityMatchingConfig(
+        axes=["t2star_blur"],
+        target={"source": "literal", "attributes": ["tenengrad_variance"], "override": target},
+        max_evals=80,
+        fit_seeds=fit_seeds,
+        max_residual=0.1,
+        output_dir=str(tmp_path),
+        match_spacing=False,
+        synthesise=False,
+    )
+    return cfg, hq
+
+
+def test_one_failing_seed_does_not_abort_a_multi_seed_fit(tmp_path, monkeypatch):
+    # Planted: the first seed's fit misses the ceiling; the kept (best) seed passes.
+    import dataclasses
+
+    from spectramr.infrastructure.training.strategies import quality_matching_strategy as qms
+
+    real = qms.fit_chain
+    cfg, hq = _qm_literal_setup(tmp_path, fit_seeds=2)
+
+    def first_seed_fails(*args, **kwargs):
+        result = real(*args, **kwargs)
+        assert kwargs.get("gate") is False, "per-seed fits must not gate themselves"
+        if kwargs["seed"] == 3:
+            return dataclasses.replace(result, residual=10.0)
+        return result
+
+    monkeypatch.setattr(qms, "fit_chain", first_seed_fails)
+    result = qms.run_quality_matching(cfg, hq)
+    assert result.seed == 4
+
+
+def test_the_kept_seed_is_still_gated(tmp_path, monkeypatch):
+    import dataclasses
+
+    import pytest
+
+    from spectramr.infrastructure.physics.chain_fitter import DegenerateFitError
+    from spectramr.infrastructure.training.strategies import quality_matching_strategy as qms
+
+    real = qms.fit_chain
+    cfg, hq = _qm_literal_setup(tmp_path, fit_seeds=2)
+    monkeypatch.setattr(
+        qms,
+        "fit_chain",
+        lambda *a, **k: dataclasses.replace(real(*a, **k), residual=10.0),
+    )
+    with pytest.raises(DegenerateFitError, match="absolute ceiling"):
+        qms.run_quality_matching(cfg, hq)
+
+
+def test_a_degenerate_lowest_residual_seed_falls_back_to_an_accepted_one(tmp_path, monkeypatch):
+    # Planted: the first seed has the LOWEST residual but closes no gap; the second passes.
+    import dataclasses
+
+    from spectramr.infrastructure.training.strategies import quality_matching_strategy as qms
+
+    real = qms.fit_chain
+    cfg, hq = _qm_literal_setup(tmp_path, fit_seeds=2)
+
+    def first_seed_degenerate(*args, **kwargs):
+        result = real(*args, **kwargs)
+        if kwargs["seed"] == 3:
+            return dataclasses.replace(result, residual=0.0, gap_closed=0.0)
+        return result
+
+    monkeypatch.setattr(qms, "fit_chain", first_seed_degenerate)
+    result = qms.run_quality_matching(cfg, hq)
+    assert result.seed == 4
+
+
+def test_the_scoring_pass_reads_each_held_out_volume_once(monkeypatch):
+    from typing import Any
+
+    from spectramr.data import reference_volume
+    from spectramr.infrastructure.training.strategies.quality_matching_strategy import (
+        _paired_agreement_over,
+    )
+
+    vols = {"hq": torch.rand(2, 16, 16), "lq": torch.rand(2, 16, 16)}
+    reads: list[str] = []
+
+    def load(path):
+        reads.append(path)
+        return {"data": vols[path]}
+
+    monkeypatch.setattr(reference_volume, "load_reference_volume", load)
+    chain = DegradationChain([ChainLink("complex_gaussian", 0.42)])
+    kw: dict[str, Any] = {"seed": 1, "dst_spacing_mm": None, "intensity_percentile": 99.0}
+    undegraded, degraded = _paired_agreement_over((None, chain), [("hq", "lq")], **kw)
+    assert sorted(reads) == ["hq", "lq"]
+    assert undegraded != degraded
+    # Scored together or alone, a chain gets the same numbers.
+    assert _paired_agreement_over((chain,), [("hq", "lq")], **kw) == [degraded]
+
+    reads.clear()
+    _paired_agreement_over((None, chain), [("hq", "lq"), ("hq", "lq")], max_subjects=1, **kw)
+    assert sorted(reads) == ["hq", "lq"]
+
+
+def test_the_fit_takes_the_prepared_target_and_the_batch_header(monkeypatch):
+    from types import SimpleNamespace
+
+    from spectramr.infrastructure.training.strategies import quality_matching_strategy as qm
+
+    seen: dict = {}
+
+    def fit(config, volume, *, hq_header, hq_manifest):
+        seen.update(volume=volume, header=hq_header)
+        return SimpleNamespace(chain=SimpleNamespace(links=[]), gap_closed=0.0)
+
+    monkeypatch.setattr(qm, "run_quality_matching", fit)
+    st = object.__new__(qm.QualityMatchingStrategy)
+    vars(st).update(
+        _fit_result=None,
+        _qm_config=None,
+        config=SimpleNamespace(data=SimpleNamespace(source=SimpleNamespace(index_path="m.json"))),
+        env=SimpleNamespace(generator=torch.nn.Conv2d(1, 1, 1)),
+    )
+    x, y = torch.rand(2, 8, 8), torch.rand(2, 8, 8)
+    st._compute_losses_impl(x, y, batch={"input": x, "target": x, "header": "hdr"})
+    assert torch.equal(seen["volume"], y)
+    assert seen["header"] == "hdr"

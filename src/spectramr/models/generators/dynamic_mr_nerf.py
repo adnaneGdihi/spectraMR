@@ -68,20 +68,7 @@ class _PositionalEncoding(nn.Module):
             coords: ``[..., input_dim]``.
 
         Returns:
-            Encoded features ``[..., output_dim]``.
-
-        forward method for _PositionalEncoding.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            coords (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Encoded features ``[..., output_dim]``."""
         # coords: [..., D], freqs: [L]
         # Outer product: [..., D, L]
         scaled = coords.unsqueeze(-1) * self.freqs  # [..., D, L]
@@ -103,18 +90,6 @@ class _TemporalEncoder(nn.Module):
         )
 
     def forward(self, marker: Tensor) -> Tensor:
-        """forward method for _TemporalEncoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            marker (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         if marker.dim() == 1:
             marker = marker.unsqueeze(-1)
         return self.net(marker)
@@ -134,7 +109,7 @@ class DynamicMRNeRF(nn.Module, IGenerator):
         num_frequencies: Positional encoding octaves.
         hidden_dim: MLP hidden dimension.
         num_layers: Number of MLP hidden layers.
-        im_size: Image size for grid-based rendering.
+        image_size: Image size for grid-based rendering.
     """
 
     def __init__(
@@ -145,13 +120,12 @@ class DynamicMRNeRF(nn.Module, IGenerator):
         num_frequencies: int = 10,
         hidden_dim: int = 256,
         num_layers: int = 6,
-        im_size: tuple[int, int] = (256, 256),
-        **kwargs: Any,
+        image_size: tuple[int, int] = (256, 256),
     ) -> None:
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
-        self.im_size = im_size
+        self.im_size = image_size
 
         # Positional encoding for spatial coords (always 2 for 2D images)
         self.pos_enc = _PositionalEncoding(input_dim=2, num_frequencies=num_frequencies)
@@ -179,7 +153,7 @@ class DynamicMRNeRF(nn.Module, IGenerator):
         self._skip_idx = 2 + (num_layers // 2) * 2  # after input + skip_layer pairs
 
         # Build normalised coordinate grid
-        H, W = im_size
+        H, W = image_size
         y = torch.linspace(-1, 1, H)
         x = torch.linspace(-1, 1, W)
         Y, X = torch.meshgrid(y, x, indexing="ij")
@@ -188,7 +162,7 @@ class DynamicMRNeRF(nn.Module, IGenerator):
 
         logger.info(
             "[DynamicMRNeRF] im=%s, freq=%d, hidden=%d, layers=%d",
-            im_size,
+            image_size,
             num_frequencies,
             hidden_dim,
             num_layers,
@@ -269,21 +243,7 @@ class DynamicMRNeRF(nn.Module, IGenerator):
             marker_signal: ``[B]`` marker signal.
 
         Returns:
-            Reconstructed image ``[B, out_channels, H, W]``.
-
-        forward method for DynamicMRNeRF.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            marker_signal (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Reconstructed image ``[B, out_channels, H, W]``."""
         B = x.shape[0]
         if marker_signal is None:
             marker_dim = self.temp_enc.net[0].in_features

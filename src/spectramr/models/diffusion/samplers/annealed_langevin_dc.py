@@ -56,7 +56,7 @@ def project_measured(x: torch.Tensor, measured: torch.Tensor, mask: torch.Tensor
     return complex_to_interleaved(ifft2c(k))
 
 
-@register_sampler("annealed_langevin_dc", aliases=["annealed_langevin"])
+@register_sampler("annealed_langevin_dc")
 class AnnealedLangevinDCSampler:
     """Annealed Langevin reconstruction from undersampled Cartesian k-space.
 

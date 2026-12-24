@@ -11,12 +11,15 @@ metadata:
 
 data:
   dataset_type: synthetic
-  patch_size: [32, 32, 1]
-  batch_size: 2
-  num_workers: 0
   field_strength: 0.3
-  coil_processing_mode: rss_image
 
+  loader:
+    batch_size: 2
+    num_workers: 0
+  coils:
+    processing_mode: rss_image
+  sampling:
+    patch_size: [32, 32, 1]
 model:
   model_type: bch_operator_conditioner
   in_channels: 1
@@ -46,16 +49,16 @@ training:
     krylov_dim: 16
     covariance_rank: 4
     mmd_weight: 1.0
-    soft_truncation_tau: 50.0
     contrast_field_conditioning: true
     num_contrasts: 3
     rho_bins: 8
 
 optimization:
-  optimizer_type: adamw
-  learning_rate: 1.0e-4
-  weight_decay: 1.0e-5
 
+  optimizer:
+    type: adamw
+    learning_rate: 1.0e-4
+    weight_decay: 1.0e-5
 losses:
   complex:
     - structured_gaussian_nll
@@ -67,8 +70,9 @@ metrics:
   compute_ssim: false
 
 logging:
-  log_interval: 1
 
+  intervals:
+    log: 1
 early_stopping:
   enabled: false
 

@@ -1,0 +1,143 @@
+{
+ "mask_at": {
+  "0": {
+   "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+   "ones": 1024,
+   "shape": [
+    32,
+    32
+   ]
+  },
+  "1": {
+   "hex": "ffffffffffffffff00000000ffffffff000000000000000000000000ffffffffffffffff00000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff00000000ffffffff000000000000000000000000ffffffff000000000000000000000000000000000000000000000000ffffffff00000000",
+   "ones": 512,
+   "shape": [
+    32,
+    32
+   ]
+  },
+  "2": {
+   "hex": "ffffffff00000000000000000000000000000000ffffffff00000000ffffffff00000000ffffffff00000000ffffffffffffffffffffffffffffffff00000000ffffffff000000000000000000000000ffffffff000000000000000000000000000000000000000000000000ffffffff00000000",
+   "ones": 352,
+   "shape": [
+    32,
+    32
+   ]
+  },
+  "3": {
+   "hex": "ffffffff00000000000000000000000000000000ffffffff00000000ffffffff00000000ffffffff00000000ffffffffffffffffffffffffffffffff0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+   "ones": 256,
+   "shape": [
+    32,
+    32
+   ]
+  },
+  "4": {
+   "hex": "ffffffff00000000ffffffff00000000ffffffff0000000000000000ffffffffffffffffffffffff0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+   "ones": 192,
+   "shape": [
+    32,
+    32
+   ]
+  },
+  "5": {
+   "hex": "ffffffff00000000ffffffff00000000000000000000000000000000ffffffffffffffffffffffff0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+   "ones": 160,
+   "shape": [
+    32,
+    32
+   ]
+  },
+  "6": {
+   "hex": "ffffffff00000000ffffffff00000000000000000000000000000000ffffffffffffffffffffffff0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+   "ones": 160,
+   "shape": [
+    32,
+    32
+   ]
+  },
+  "7": {
+   "hex": "ffffffff00000000000000000000000000000000ffffffffffffffffffffffff0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+   "ones": 128,
+   "shape": [
+    32,
+    32
+   ]
+  }
+ },
+ "q_sample_t0": {
+  "masks": {
+   "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+   "ones": 2048,
+   "shape": [
+    2,
+    1,
+    32,
+    32
+   ]
+  },
+  "x_t": {
+   "abs_sum": 6530.696963889262,
+   "dtype": "torch.float32",
+   "ramp_sum": -17.97574632215298,
+   "shape": [
+    2,
+    4,
+    32,
+    32
+   ],
+   "sq_sum": 8222.778457279781,
+   "sum": -67.34599372345838
+  }
+ },
+ "q_sample_t4": {
+  "masks": {
+   "hex": "ffffffff00000000ffffffff00000000ffffffff0000000000000000ffffffffffffffffffffffff00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ffffffff00000000ffffffff00000000ffffffff0000000000000000ffffffffffffffffffffffff0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+   "ones": 384,
+   "shape": [
+    2,
+    1,
+    32,
+    32
+   ]
+  },
+  "x_t": {
+   "abs_sum": 1222.7999724159017,
+   "dtype": "torch.float32",
+   "ramp_sum": 9.669170773226334,
+   "shape": [
+    2,
+    4,
+    32,
+    32
+   ],
+   "sq_sum": 1544.0164903425516,
+   "sum": 42.49929930549115
+  }
+ },
+ "q_sample_t7": {
+  "masks": {
+   "hex": "ffffffff00000000000000000000000000000000ffffffffffffffffffffffff000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ffffffff00000000000000000000000000000000ffffffffffffffffffffffff0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+   "ones": 256,
+   "shape": [
+    2,
+    1,
+    32,
+    32
+   ]
+  },
+  "x_t": {
+   "abs_sum": 805.6693494613282,
+   "dtype": "torch.float32",
+   "ramp_sum": 17.50254464109094,
+   "shape": [
+    2,
+    4,
+    32,
+    32
+   ],
+   "sq_sum": 1017.6758866625064,
+   "sum": 24.98764632223174
+  }
+ }
+}

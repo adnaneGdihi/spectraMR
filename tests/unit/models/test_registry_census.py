@@ -183,7 +183,7 @@ def test_no_dark_decorators(registry: dict) -> None:
     silently dead — the name is advertised in schemas but resolves to a
     ``KeyError`` at build time. This catches that class directly.
     """
-    from spectramr.models.registry import REJECTED_NAMES
+    from spectramr.models.registry_rejected import REJECTED_NAMES
 
     declared = _static_register_model_names()
     rejected = set(REJECTED_NAMES)
@@ -195,7 +195,7 @@ def test_no_dark_decorators(registry: dict) -> None:
 
 
 def test_rejected_names_absent_from_registry(registry: dict) -> None:
-    from spectramr.models.registry import REJECTED_NAMES
+    from spectramr.models.registry_rejected import REJECTED_NAMES
 
     leaked = sorted(n for n in REJECTED_NAMES if n in registry)
     assert not leaked, (

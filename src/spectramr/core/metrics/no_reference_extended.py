@@ -26,12 +26,14 @@ ignored.
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import torch
 import torch.nn.functional as F
 
 from spectramr.core.metrics.evaluation_metrics import BaseMetric
 from spectramr.core.metrics.registry import register_metric
+from spectramr.core.quantile import robust_quantile
 from spectramr.core.types import Image, Tensor
 
 
@@ -49,11 +51,11 @@ def _to_gray(x: torch.Tensor) -> torch.Tensor:
     return x
 
 
-@register_metric("brenner_focus", aliases=["brenner", "BrennerFocus"], requires_reference=False)
+@register_metric("brenner_focus", requires_reference=False)
 class BrennerFocus(BaseMetric):
     """Brenner gradient focus measure (no-reference; higher = sharper)."""
 
-    def compute_metric(self, preds: Image, target: Image, **kwargs) -> Tensor:
+    def compute_metric(self, preds: Image, target: Image, **kwargs: Any) -> Tensor:
         x = _to_gray(preds.to(self.device))
         dx = x[..., :, 2:] - x[..., :, :-2]
         dy = x[..., 2:, :] - x[..., :-2, :]
@@ -63,7 +65,6 @@ class BrennerFocus(BaseMetric):
 
 @register_metric(
     "immerkaer_noise",
-    aliases=["noise_sigma", "ImmerkaerNoise"],
     requires_reference=False,
 )
 class ImmerkaerNoise(BaseMetric):
@@ -74,7 +75,7 @@ class ImmerkaerNoise(BaseMetric):
     \\frac{1}{6(W-2)(H-2)}\\sum |I * N|`. Higher = noisier.
     """
 
-    def compute_metric(self, preds: Image, target: Image, **kwargs) -> Tensor:
+    def compute_metric(self, preds: Image, target: Image, **kwargs: Any) -> Tensor:
         x = _to_gray(preds.to(self.device))
         mask = torch.tensor(
             [[1.0, -2.0, 1.0], [-2.0, 4.0, -2.0], [1.0, -2.0, 1.0]],
@@ -86,7 +87,7 @@ class ImmerkaerNoise(BaseMetric):
         return math.sqrt(math.pi / 2.0) * conv.abs().sum() / denom
 
 
-@register_metric("mlv", aliases=["maximum_local_variation", "MLV"], requires_reference=False)
+@register_metric("mlv", requires_reference=False)
 class MaximumLocalVariation(BaseMetric):
     """Maximum Local Variation (Bahrami & Kot, 2014; higher = sharper).
 
@@ -94,7 +95,7 @@ class MaximumLocalVariation(BaseMetric):
     is the spread (std) of that map — sharp images have a heavier MLV tail.
     """
 
-    def compute_metric(self, preds: Image, target: Image, **kwargs) -> Tensor:
+    def compute_metric(self, preds: Image, target: Image, **kwargs: Any) -> Tensor:
         x = _to_gray(preds.to(self.device))
         xp = F.pad(x, (1, 1, 1, 1), mode="replicate")
         h, w = x.shape[-2], x.shape[-1]
@@ -111,13 +112,12 @@ class MaximumLocalVariation(BaseMetric):
 
 @register_metric(
     "intensity_entropy",
-    aliases=["IntensityEntropy", "shannon_entropy"],
     requires_reference=False,
 )
 class IntensityEntropy(BaseMetric):
     """Shannon entropy of the (min-max normalized) intensity histogram."""
 
-    def compute_metric(self, preds: Image, target: Image, bins: int = 256, **kwargs) -> Tensor:
+    def compute_metric(self, preds: Image, target: Image, bins: int = 256, **kwargs: Any) -> Tensor:
         x = _to_gray(preds.to(self.device))
         mn, mx = x.amin(), x.amax()
         xn = (x - mn) / (mx - mn + 1e-8)
@@ -129,7 +129,6 @@ class IntensityEntropy(BaseMetric):
 
 @register_metric(
     "blockiness",
-    aliases=["Blockiness", "blocking_artifact"],
     requires_reference=False,
 )
 class Blockiness(BaseMetric):
@@ -140,7 +139,7 @@ class Blockiness(BaseMetric):
     block/aliasing edges dominate.
     """
 
-    def compute_metric(self, preds: Image, target: Image, block: int = 8, **kwargs) -> Tensor:
+    def compute_metric(self, preds: Image, target: Image, block: int = 8, **kwargs: Any) -> Tensor:
         x = _to_gray(preds.to(self.device))
         dh = (x[..., :, 1:] - x[..., :, :-1]).abs()
         dv = (x[..., 1:, :] - x[..., :-1, :]).abs()
@@ -157,7 +156,6 @@ class Blockiness(BaseMetric):
 
 @register_metric(
     "high_freq_energy_ratio",
-    aliases=["HighFreqEnergyRatio", "hf_energy_ratio"],
     requires_reference=False,
 )
 class HighFreqEnergyRatio(BaseMetric):
@@ -169,7 +167,7 @@ class HighFreqEnergyRatio(BaseMetric):
     ``fft2c`` rule targets k-space correctness, not feature spectra.
     """
 
-    def compute_metric(self, preds: Image, target: Image, cutoff: float = 0.25, **kwargs) -> Tensor:
+    def compute_metric(self, preds: Image, target: Image, cutoff: float = 0.25, **kwargs: Any) -> Tensor:
         x = _to_gray(preds.to(self.device))
         spec = torch.fft.fftshift(torch.fft.fft2(x), dim=(-2, -1))
         power = spec.real**2 + spec.imag**2
@@ -184,7 +182,7 @@ class HighFreqEnergyRatio(BaseMetric):
         return power[..., hf].sum() / total
 
 
-@register_metric("gibbs_ringing", aliases=["GibbsRinging", "ringing"], requires_reference=False)
+@register_metric("gibbs_ringing", requires_reference=False)
 class GibbsRinging(BaseMetric):
     """Gibbs / truncation ringing measure (no-reference; higher = more ringing).
 
@@ -193,7 +191,7 @@ class GibbsRinging(BaseMetric):
     lobes beside edges that raise this ratio.
     """
 
-    def compute_metric(self, preds: Image, target: Image, **kwargs) -> Tensor:
+    def compute_metric(self, preds: Image, target: Image, **kwargs: Any) -> Tensor:
         x = _to_gray(preds.to(self.device))
         sx = torch.tensor([[-1.0, 0, 1], [-2, 0, 2], [-1, 0, 1]], device=x.device).view(1, 1, 3, 3)
         sy = torch.tensor([[-1.0, -2, -1], [0, 0, 0], [1, 2, 1]], device=x.device).view(1, 1, 3, 3)
@@ -203,7 +201,7 @@ class GibbsRinging(BaseMetric):
         lap_k = torch.tensor([[0.0, 1, 0], [1, -4, 1], [0, 1, 0]], device=x.device).view(1, 1, 3, 3)
         lap = F.conv2d(x, lap_k, padding=1).abs()
 
-        thr = torch.quantile(grad.reshape(-1), 0.9)
+        thr = robust_quantile(grad.reshape(-1), 0.9)
         edges = (grad >= thr).float()
         dilated = F.max_pool2d(edges, kernel_size=5, stride=1, padding=2)
         band = (dilated > 0) & (edges == 0)

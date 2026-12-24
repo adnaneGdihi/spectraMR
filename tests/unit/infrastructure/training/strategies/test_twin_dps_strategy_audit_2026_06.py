@@ -74,7 +74,7 @@ def _stub_without_lambda_y(
     strat.phase_stego_basis = "fourier"
     strat.guidance_callback_interval = 1
     strat._marker_template_path = str(marker_template)
-    strat._marker_template = None
+    strat._marker_template = {}
     strat._marker_score_loss = PhaseStegoScoreLoss(
         sigma_M=strat.sigma_M, basis=strat.phase_stego_basis
     )
@@ -153,3 +153,18 @@ class TestLambdaYNotConsumed:
         strat.lambda_y = 99.0  # type: ignore[attr-defined]  # ignored by the helper
         g_with = strat.compute_guidance_gradient(x_t, _identity_tweedie)
         assert torch.allclose(g_with, g1, atol=1e-6)
+
+
+def test_positive_lambda_m_is_refused_until_a_sampler_hook_calls_the_guidance(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    def _base_init(self, *args, **kwargs):
+        td = SimpleNamespace(
+            lambda_M=1.0, sigma_M=0.05, phase_stego_basis="fourier",
+            guidance_callback_interval=1, marker_template_path="m.pt",
+        )
+        self.config = SimpleNamespace(training=SimpleNamespace(twin_dps=td))
+
+    monkeypatch.setattr(tds_mod.DiffusionTrainingStrategy, "__init__", _base_init)
+    with pytest.raises(ValueError, match="sampler hook"):
+        TwinLikelihoodDPSStrategy()

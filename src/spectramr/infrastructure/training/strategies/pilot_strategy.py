@@ -15,16 +15,15 @@ from typing import Any, ClassVar
 import torch
 from torch import nn
 
-from spectramr.config.schemas.enums import Regime, Task
+from spectramr.config.schemas.enums import LifecycleStage, Regime, Task
 from spectramr.infrastructure.distributed.owned_modules import OWNED_MODULE, OwnedParameter
-from spectramr.infrastructure.physics.implementations.nufft_operator import (
-    TORCHKBNUFFT_AVAILABLE,
-    NUFFTOperator,
-)
+from spectramr.infrastructure.physics.implementations.nufft_operator import NUFFTOperator
+from spectramr.infrastructure.physics.nufft import dispatch as nufft_dispatch
 from spectramr.infrastructure.physics.nufft_omega_grad import (
     nufft_adjoint_omega,
     nufft_forward_omega,
 )
+from spectramr.infrastructure.training.optimizers import supports_schedule_free_modes
 from spectramr.models.capabilities import StrategyCapabilities
 
 from .reconstruction import ReconstructionTrainingStrategy
@@ -48,12 +47,24 @@ class PILOTStrategy(ReconstructionTrainingStrategy):
     #: BOTH: PILOT learns the (k_x, k_y) trajectory *and* reconstructs from it,
     #: and dropping RECONSTRUCTION here would un-tag the half that already works.
     capabilities: ClassVar[StrategyCapabilities] = StrategyCapabilities(
+        paradigm="learnable_acquisition",
         workflows=frozenset({Regime.STRUCTURAL}),
         tasks=frozenset({Task.RECONSTRUCTION, Task.ACQUISITION_DESIGN}),
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
     )
 
     @classmethod
+    def standalone_infer_blocker(cls, config: Any) -> str | None:
+        return (
+            "the model is trained on inputs sampled on the k-space trajectory, and infer would "
+            "feed it the fully sampled input; score it through validation or infer --test-split"
+        )
+
+    @classmethod
     def owned_module_declarations(cls, config: Any) -> tuple[tuple[str, str], ...]:
+        # A frozen trajectory has no gradient to reduce, and DDP raises on a parameterless wrap.
+        if not config.acquisition.codesign.enabled:
+            return super().owned_module_declarations(config)
         return (*super().owned_module_declarations(config), ("_trajectory", OWNED_MODULE))
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -71,11 +82,11 @@ class PILOTStrategy(ReconstructionTrainingStrategy):
         # any YAML override and always used the defaults (pitfall #15: an
         # exposed knob that is never read). Use dict access, validate, and stamp.
         model_kwargs = self.config.model.model_kwargs or {}
-        n_shots = int(model_kwargs.get("n_shots", 16))
+        n_shots = int(model_kwargs.get("num_shots", 16))
         samples_per_shot = int(model_kwargs.get("samples_per_shot", 256))
         if n_shots <= 0:
             raise ValueError(
-                f"PILOTStrategy: model.model_kwargs.n_shots must be > 0, got {n_shots}."
+                f"PILOTStrategy: model.model_kwargs.num_shots must be > 0, got {n_shots}."
             )
         if samples_per_shot <= 0:
             raise ValueError(
@@ -86,7 +97,7 @@ class PILOTStrategy(ReconstructionTrainingStrategy):
         self._n_shots = n_shots
         self._samples_per_shot = samples_per_shot
         logger.info(
-            "PILOTStrategy trajectory init: n_shots=%d, samples_per_shot=%d (total points=%d)",
+            "PILOTStrategy trajectory init: num_shots=%d, samples_per_shot=%d (total points=%d)",
             n_shots,
             samples_per_shot,
             n_shots * samples_per_shot,
@@ -100,21 +111,31 @@ class PILOTStrategy(ReconstructionTrainingStrategy):
             kx = r * torch.cos(2 * torch.pi * t * 8 + phi)
             ky = r * torch.sin(2 * torch.pi * t * 8 + phi)
             init_traj.append(torch.stack([kx, ky], dim=-1))
-        self._trajectory = nn.Parameter(torch.cat(init_traj, dim=0).to(self.device))
-        self.register_owned_module("_trajectory", OwnedParameter(self._trajectory))
+        self._trajectory = nn.Parameter(
+            torch.cat(init_traj, dim=0).to(self.device), requires_grad=bool(self._codesign.enabled)
+        )
+        if self._codesign.enabled:
+            self.register_owned_module("_trajectory", OwnedParameter(self._trajectory))
 
         opt = getattr(self.env, "opt_g", None)
-        if opt is not None:
+        if opt is not None and self._codesign.enabled:
+            if supports_schedule_free_modes(opt):
+                # Its z iterate keeps leaving the range while the clamp holds only y.
+                name = type(getattr(opt, "optimizer", opt)).__name__
+                raise ValueError(
+                    f"PILOTStrategy: the schedule-free optimizer {name} cannot train a learnable "
+                    "trajectory: its averaged weights leave the NUFFT's [-pi, pi] range. Choose "
+                    "another optimization.optimizer.type or disable acquisition.codesign."
+                )
             lr = self.config.undersampling.adaptive.mask_learning_rate
             opt.add_param_group({"params": [self._trajectory], "lr": lr})
+            # Projected after the step, not clamped in the forward, so an edge point keeps a gradient.
+            opt.register_step_post_hook(lambda *_: self._project_trajectory())
 
-        # The sampling is a NUFFT on the learned trajectory; without torchkbnufft
-        # there is no non-Cartesian sampling, so the arm refuses rather than falling back.
-        if not TORCHKBNUFFT_AVAILABLE:
-            raise ImportError(
-                "PILOTStrategy samples on the learned trajectory and needs torchkbnufft; "
-                "it does not fall back to Cartesian sampling."
-            )
+        # The sampling is a NUFFT on the learned trajectory: a backend that cannot run
+        # raises here rather than falling back to Cartesian sampling.
+        backend = self.config.data.nufft_backend
+        nufft_dispatch.check(backend)
         if self._codesign.enabled and self._codesign.field_of_view_m is None:
             raise ValueError(
                 "PILOTStrategy needs acquisition.codesign.field_of_view_m to express the "
@@ -122,9 +143,18 @@ class PILOTStrategy(ReconstructionTrainingStrategy):
             )
         self._fov_m = self._codesign.field_of_view_m
         self._im_size = tuple(int(v) for v in self.config.data.sampling.patch_size[:2])
-        self._nufft = NUFFTOperator(traj=self._omega(), im_size=self._im_size)
-        self._nufft.nufft_obj.to(self.device)
-        self._nufft.adj_nufft_obj.to(self.device)
+        self._nufft = NUFFTOperator(traj=self._omega(), im_size=self._im_size, backend=backend)
+
+    def _project_trajectory(self) -> None:
+        """Clamp the trajectory in place to ``[-0.5, 0.5]``, the range the NUFFT accepts."""
+        with torch.no_grad():
+            self._trajectory.clamp_(-0.5, 0.5)
+
+    def load_strategy_state_dict(
+        self, state: dict[str, Any] | None, *, load_optimizer: bool = True
+    ) -> None:
+        super().load_strategy_state_dict(state, load_optimizer=load_optimizer)
+        self._project_trajectory()
 
     def _omega(self, traj: torch.Tensor | None = None) -> torch.Tensor:
         """The trajectory in torchkbnufft's convention: radians per sample, row coordinate first.
@@ -220,7 +250,7 @@ class PILOTStrategy(ReconstructionTrainingStrategy):
         # The UNet input is the image sampled on the learned trajectory, so the data
         # term reaches the trajectory through the NUFFT (nufft_omega_grad) as well as
         # the feasibility penalty. Both read one call_owned output, one DDP forward.
-        traj = self.call_owned("_trajectory")
+        traj = self.call_owned("_trajectory") if self._codesign.enabled else self._trajectory
         base_losses = super()._compute_losses_impl(
             input_batch=self._sampled_input(input_batch, traj),
             target_batch=target_batch,
@@ -238,13 +268,8 @@ class PILOTStrategy(ReconstructionTrainingStrategy):
                 break
         return base_losses
 
-    def _validation_forward(
-        self,
-        input_batch: torch.Tensor,
-        batch_context: dict[str, Any],
-        **kwargs: Any,
+    def undersampled_input(
+        self, input_batch: torch.Tensor, batch_context: dict[str, Any]
     ) -> torch.Tensor:
-        """Grade the same sampled input the training loss sees, not the fully sampled one."""
-        return super()._validation_forward(
-            self._sampled_input(input_batch), batch_context, **kwargs
-        )
+        """Validation measures the same sampled input the training loss sees."""
+        return self._sampled_input(input_batch)

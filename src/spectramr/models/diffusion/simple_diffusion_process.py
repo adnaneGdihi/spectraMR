@@ -7,6 +7,8 @@ A lightweight diffusion process for testing and integration.
 import torch
 from torch import nn
 
+from spectramr.models.blocks.timestep_embedding import private_sinusoid_frequencies
+
 
 class SimpleDiffusionProcess(nn.Module):
     """Simple diffusion process that handles timestep generation,
@@ -19,12 +21,6 @@ class SimpleDiffusionProcess(nn.Module):
     """
 
     def __init__(self, timesteps: int = 1000, device: str = "cpu"):
-        """__init__.
-
-        Args:
-            timesteps (int): Description.
-            device (str): Description.
-        """
         super().__init__()
         self.timesteps = timesteps
         self.device = device
@@ -136,8 +132,7 @@ class SimpleDiffusionProcess(nn.Module):
 
         """
         half_dim = embed_dim // 2
-        emb = torch.log(torch.tensor(10000.0)) / (half_dim - 1)
-        emb = torch.exp(torch.arange(half_dim, device=timesteps.device) * -emb)
+        emb = private_sinusoid_frequencies(half_dim, timesteps.device)
         emb = timesteps.float().unsqueeze(1) * emb.unsqueeze(0)
         emb = torch.cat([torch.sin(emb), torch.cos(emb)], dim=1)
         return emb

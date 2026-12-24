@@ -6,8 +6,8 @@ Integration of Fourier-KAN into Swin Backbone for MRI Reconstruction.
 from __future__ import annotations
 
 import torch
-import torch.nn.functional as F
 import torch.nn as nn
+import torch.nn.functional as F
 
 from spectramr.models.registry import register_model
 
@@ -48,13 +48,6 @@ class WindowAttention(nn.Module):
     """Window based multi-head self attention (W-MSA)."""
 
     def __init__(self, dim, window_size, num_heads):
-        """__init__.
-
-        Args:
-            dim (Any): Description.
-            window_size (Any): Description.
-            num_heads (Any): Description.
-        """
         super().__init__()
         self.dim = dim
         self.window_size = window_size
@@ -72,25 +65,6 @@ class WindowAttention(nn.Module):
         self.softmax = nn.Softmax(dim=-1)
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for WindowAttention.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         B_, N, C = x.shape
         qkv = (
             self.qkv(x)
@@ -111,15 +85,6 @@ class SwinKANBlock(nn.Module):
     """Swin Transformer Block replacing MLP with KAN."""
 
     def __init__(self, dim, num_heads, window_size=8, shift_size=0, mlp_ratio=4.0):
-        """__init__.
-
-        Args:
-            dim (Any): Description.
-            num_heads (Any): Description.
-            window_size (Any): Description.
-            shift_size (Any): Description.
-            mlp_ratio (Any): Description.
-        """
         super().__init__()
         self.dim = dim
         self.num_heads = num_heads
@@ -134,29 +99,6 @@ class SwinKANBlock(nn.Module):
         self.kan_ffn = KANBlock(dim, int(dim * mlp_ratio))
 
     def forward(self, x: torch.Tensor, H: int, W: int):
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            H (int): Description.
-            W (int): Description.
-        Returns:
-            Any: Description.
-
-        forward method for SwinKANBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            H (int): Expected input tensor.
-            W (int): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         B, L, C = x.shape
         assert L == H * W, "Input feature has wrong size"
 
@@ -205,59 +147,32 @@ class FourierKANSwin(nn.Module):
     def __init__(
         self,
         in_channels: int = 2,
-        embed_dim: int = 64,
+        embedding_dim: int = 64,
         num_heads: int = 4,
         num_layers: int = 4,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            embed_dim (int): Description.
-            num_heads (int): Description.
-            num_layers (int): Description.
-        """
         super().__init__()
-        self.embed_dim = embed_dim
+        self.embed_dim = embedding_dim
         self.num_layers = num_layers
 
-        self.patch_embed = nn.Conv2d(in_channels, embed_dim, kernel_size=3, padding=1)
+        self.patch_embed = nn.Conv2d(in_channels, embedding_dim, kernel_size=3, padding=1)
 
         self.layers = nn.ModuleList()
         for i in range(num_layers):
             self.layers.append(
                 SwinKANBlock(
-                    dim=embed_dim,
+                    dim=embedding_dim,
                     num_heads=num_heads,
                     window_size=8,
                     shift_size=0 if (i % 2 == 0) else 4,
                 )
             )
 
-        self.norm = nn.LayerNorm(embed_dim)
-        self.upsample = nn.ConvTranspose2d(embed_dim, in_channels, kernel_size=1)  # Or PixelShuffle
+        self.norm = nn.LayerNorm(embedding_dim)
+        self.upsample = nn.ConvTranspose2d(embedding_dim, in_channels, kernel_size=1)  # Or PixelShuffle
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # x: [B, C, H, W]
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for FourierKANSwin.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         B, C, H, W = x.shape
 
         # Pad to multiple of window size (8) if needed
@@ -280,13 +195,4 @@ class FourierKANSwin(nn.Module):
 def create_fourier_kan_swin(
     in_channels: int = 2, embed_dim: int = 64, num_layers: int = 4
 ) -> FourierKANSwin:
-    """create_fourier_kan_swin.
-
-    Args:
-        in_channels (int): Description.
-        embed_dim (int): Description.
-        num_layers (int): Description.
-    Returns:
-        FourierKANSwin: Description.
-    """
     return FourierKANSwin(in_channels, embed_dim, num_layers=num_layers)

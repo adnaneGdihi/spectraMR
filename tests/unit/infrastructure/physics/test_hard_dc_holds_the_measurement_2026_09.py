@@ -132,7 +132,7 @@ def test_noise_on_log_compressed_kspace_is_band_dependent():
     larger fraction of the outer band than of DC, so one knob cannot mean one
     thing. A relative level is the shape a real augmentation would need.
     """
-    from spectramr.data.transforms.normalization import compress_kspace_log
+    from spectramr.data.normalization.kspace_log import compress_kspace_log
     from spectramr.infrastructure.physics.fft_ops import fft2c
     from spectramr.infrastructure.physics.radial_bands import (
         band_counts,
@@ -232,7 +232,7 @@ def test_the_three_defaults_agree():
 # ── DC must not manufacture a degenerate reconstruction ──────────────────────
 def _phantom_kspace(size=64):
     """Interleaved, log-compressed k-space of a two-ellipse phantom."""
-    from spectramr.data.transforms.normalization import compress_kspace_log
+    from spectramr.data.normalization.kspace_log import compress_kspace_log
     from spectramr.infrastructure.physics.fft_ops import fft2c
 
     yy, xx = torch.meshgrid(torch.linspace(-1, 1, size), torch.linspace(-1, 1, size), indexing="ij")

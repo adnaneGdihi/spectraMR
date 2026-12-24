@@ -56,3 +56,20 @@ def test_patch_size_above_one_raises() -> None:
 def test_mismatched_num_heads_raises() -> None:
     with pytest.raises(ValueError, match="num_heads"):
         SwinIRGenerator(img_size=32, embed_dim=8, depths=(1, 1), num_heads=(2,))
+
+
+def test_global_residual_adds_the_input() -> None:
+    torch.manual_seed(0)
+    kw = {"img_size": 16, "embed_dim": 8, "depths": (1,), "num_heads": (2,), "window_size": 4, "upscale": 1}
+    plain = SwinIRGenerator(**kw).eval()
+    skip = SwinIRGenerator(global_residual=True, **kw).eval()
+    skip.load_state_dict(plain.state_dict())
+    x = torch.randn(1, 1, 16, 16)
+    with torch.no_grad():
+        assert torch.allclose(skip(x), plain(x) + x, atol=1e-6)
+
+
+def test_global_residual_refuses_upscale() -> None:
+    with pytest.raises(ValueError, match="global_residual"):
+        SwinIRGenerator(img_size=16, embed_dim=8, depths=(1,), num_heads=(2,), upscale=2,
+                        global_residual=True)

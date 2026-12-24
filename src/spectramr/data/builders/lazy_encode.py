@@ -6,7 +6,9 @@ to the returned dict under the configured ``latent_key`` while the raw
 image remains under ``input`` for downstream losses.
 
 Optional disk caching: when ``cache_dir`` is set, latents are persisted
-on first encounter and reloaded on subsequent epochs.
+on first encounter and reloaded on subsequent epochs, under
+``cache_dir/<encoder_sha12>/`` so a retrained stage-1 checkpoint never
+serves another encoder's latents.
 """
 
 from __future__ import annotations
@@ -18,10 +20,14 @@ from pathlib import Path
 from typing import Any
 
 import torch
-import torchio as tio
 from torch.utils.data import Dataset
 
 from spectramr.config.schemas.data import LatentDiffusionConfigSchema
+from spectramr.data.io_strategies import read_tensor_native
+from spectramr.data.plane.image import ScalarImage
+from spectramr.data.plane.subject import Subject
+from spectramr.data.volume_map import ForwardsVolumeMap
+from spectramr.shared.utils.safe_io import atomic_publish
 
 logger = logging.getLogger(__name__)
 
@@ -29,24 +35,28 @@ logger = logging.getLogger(__name__)
 __all__ = ["LazyEncodeWrapper"]
 
 
-class LazyEncodeWrapper(Dataset):
+class LazyEncodeWrapper(ForwardsVolumeMap, Dataset):
     """Wrap an inner Dataset, encoding each sample on access.
 
     Args:
-        inner: The underlying Dataset (yields tio.Subject or dict).
+        inner: The underlying Dataset (yields plane Subject or dict).
         config: Populated :class:`LatentDiffusionConfigSchema`.
         encoder: Frozen encoder callable. Receives ``input`` tensor and
             returns the latent tensor. Loaded from
             ``config.stage1_checkpoint`` if not provided explicitly.
-        device: Where to run the encoder.
+        device: Where to run the encoder. ``None`` means CPU, chosen
+            explicitly and logged: the encoder runs inside DataLoader workers.
+        num_workers: Worker processes of the loader that consumes this
+            wrapper. A non-CPU ``device`` with ``num_workers > 0`` raises,
+            since forked workers cannot re-initialise CUDA.
 
     The encoder is invoked under ``torch.no_grad()`` — gradient flows
     only through the stage-2 path that consumes the latent.
 
-    Cache key: ``sha256(file_id + sample-index)``. Keyed off ``file_id``
-    when the inner Subject exposes it (universal dataset, quantitative
-    dataset, cine dataset all do); falls back to a hash of the input
-    tensor's data pointer for in-memory datasets.
+    Cache key: ``sha256(encoder identity, latent_key, file_id, index)``,
+    where the encoder identity is the resolved ``stage1_checkpoint`` path,
+    size and mtime. A sample without ``file_id``/``path`` cannot be keyed
+    stably, so caching it raises instead of hashing the tensor shape.
     """
 
     def __init__(
@@ -54,43 +64,52 @@ class LazyEncodeWrapper(Dataset):
         inner: Dataset,
         config: LatentDiffusionConfigSchema,
         encoder: Callable[[torch.Tensor], torch.Tensor] | None = None,
-        device: torch.device | None = None,
+        device: torch.device | str | None = None,
+        num_workers: int = 0,
     ):
         if not config.enabled:
             raise ValueError("LazyEncodeWrapper requires latent_diffusion.enabled=True.")
         self.inner = inner
         self.config = config
-        self.device = device or torch.device("cpu")
+        self.device = _resolve_encoder_device(device, num_workers)
         self.encoder = encoder if encoder is not None else self._load_encoder()
-        self.cache_dir = Path(config.cache_dir) if config.cache_dir is not None else None
-        if self.cache_dir is not None:
+        self.encoder_identity: str | None = None
+        self.cache_dir: Path | None = None
+        if config.cache_dir is not None:
+            self.encoder_identity = _encoder_identity(config.stage1_checkpoint)
+            self.cache_dir = Path(config.cache_dir) / self.encoder_identity[:12]
             self.cache_dir.mkdir(parents=True, exist_ok=True)
 
     def __len__(self) -> int:
         return len(self.inner)
 
-    def __getitem__(self, idx: int) -> tio.Subject | dict[str, Any]:
+    def dry_iter(self) -> Any:
+        """The inner dataset's stub shells: the queue sizes its epoch from them, never encoding."""
+        return self.inner.dry_iter()
+
+    def __getitem__(self, idx: int) -> Subject | dict[str, Any]:
         sample = self.inner[idx]
 
-        # Locate the input tensor on the sample. Both tio.Subject and
+        # Locate the input tensor on the sample. Both plane Subject and
         # plain dict-style samples expose it under ``input``.
         input_tensor = self._extract_input(sample)
-        cache_key = self._cache_key(sample, idx, input_tensor)
+        cache_key = self._cache_key(sample, idx) if self.cache_dir is not None else None
 
-        latent = self._load_cached(cache_key)
+        latent = self._load_cached(cache_key) if cache_key is not None else None
         if latent is None:
             with torch.no_grad():
                 latent = self.encoder(input_tensor.to(self.device))
-            self._store_cached(cache_key, latent)
+            if cache_key is not None:
+                self._store_cached(cache_key, latent)
 
         # Attach the latent under the configured key.
-        if isinstance(sample, tio.Subject):
-            sample[self.config.latent_key] = tio.ScalarImage(tensor=latent.cpu())
+        if isinstance(sample, Subject):
+            sample[self.config.latent_key] = ScalarImage(tensor=latent.cpu())
         elif isinstance(sample, dict):
             sample[self.config.latent_key] = latent.cpu()
         else:
             raise TypeError(
-                f"LazyEncodeWrapper expects inner samples to be tio.Subject "
+                f"LazyEncodeWrapper expects inner samples to be plane Subject "
                 f"or dict; got {type(sample).__name__}."
             )
         return sample
@@ -99,7 +118,7 @@ class LazyEncodeWrapper(Dataset):
 
     @staticmethod
     def _extract_input(sample: Any) -> torch.Tensor:
-        if isinstance(sample, tio.Subject):
+        if isinstance(sample, Subject):
             img = sample.get("input")
             if img is None:
                 raise KeyError("LazyEncodeWrapper expects 'input' on the inner Subject.")
@@ -111,20 +130,22 @@ class LazyEncodeWrapper(Dataset):
             raise KeyError("LazyEncodeWrapper expects an 'input' key on the dict sample.")
         raise TypeError(f"Unsupported sample type for LazyEncodeWrapper: {type(sample).__name__}")
 
-    def _cache_key(
-        self,
-        sample: Any,
-        idx: int,
-        input_tensor: torch.Tensor,
-    ) -> str:
-        # Prefer file_id when the Subject exposes it (stable across runs).
+    def _cache_key(self, sample: Any, idx: int) -> str:
         file_id = None
-        if isinstance(sample, tio.Subject) or isinstance(sample, dict):
+        if isinstance(sample, (Subject, dict)):
             file_id = sample.get("file_id") or sample.get("path")
-        if file_id is not None:
-            return hashlib.sha256(f"{file_id}-{idx}".encode()).hexdigest()
-        # Fallback for in-memory datasets — input tensor stats.
-        sig = f"{tuple(input_tensor.shape)}-{idx}"
+        if file_id is None:
+            raise ValueError(
+                "latent_diffusion.cache_dir is set but the inner sample exposes no "
+                "'file_id' or 'path', so its latent cannot be keyed stably across "
+                "runs or datasets. Unset latent_diffusion.cache_dir or use a dataset "
+                "that stamps file_id."
+            )
+        slice_idx = sample.get("slice_idx", sample.get("slice_index"))
+        sig = "|".join(
+            str(part)
+            for part in (self.encoder_identity, self.config.latent_key, file_id, slice_idx, idx)
+        )
         return hashlib.sha256(sig.encode()).hexdigest()
 
     def _load_cached(self, key: str) -> torch.Tensor | None:
@@ -133,17 +154,20 @@ class LazyEncodeWrapper(Dataset):
         path = self.cache_dir / f"{key}.pt"
         if not path.exists():
             return None
+        # A present but unreadable latent raises; re-encoding over it would hide a corrupt cache.
         try:
-            return torch.load(str(path), map_location="cpu", weights_only=False)
+            return read_tensor_native(path)
         except Exception as e:
-            logger.warning("Failed to load cached latent at %s: %s", path, e)
-            return None
+            raise RuntimeError(
+                f"Cached latent {path} exists but cannot be read: {e}. "
+                "Delete it to re-encode the sample."
+            ) from e
 
     def _store_cached(self, key: str, latent: torch.Tensor) -> None:
         if self.cache_dir is None:
             return
         path = self.cache_dir / f"{key}.pt"
-        torch.save(latent.cpu(), str(path))
+        atomic_publish(path, lambda tmp: torch.save(latent.cpu(), tmp))
 
     def _load_encoder(self) -> Callable[[torch.Tensor], torch.Tensor]:
         """Lazily load the stage-1 checkpoint and freeze it.
@@ -157,6 +181,7 @@ class LazyEncodeWrapper(Dataset):
         checkpoint_path = Path(self.config.stage1_checkpoint)
         if not checkpoint_path.exists():
             raise FileNotFoundError(f"stage1_checkpoint not found at {checkpoint_path}")
+        # Full nn.Module checkpoints need unpickling; weights_only would refuse them.
         state = torch.load(str(checkpoint_path), map_location=self.device, weights_only=False)
         # Two common checkpoint shapes:
         # 1) A full nn.Module saved via `torch.save(model, ...)`.
@@ -172,3 +197,32 @@ class LazyEncodeWrapper(Dataset):
             "checkpoints. For state_dict checkpoints, pass an explicit ``encoder`` "
             "callable to LazyEncodeWrapper(...)."
         )
+
+
+def _resolve_encoder_device(device: torch.device | str | None, num_workers: int) -> torch.device:
+    if device is None:
+        logger.info("[LazyEncodeWrapper] encoder device not given; encoding on CPU.")
+        return torch.device("cpu")
+    resolved = torch.device(device)
+    if resolved.type != "cpu" and num_workers > 0:
+        raise ValueError(
+            f"LazyEncodeWrapper cannot run the encoder on {resolved} inside "
+            f"{num_workers} DataLoader worker processes: forked workers cannot "
+            "re-initialise CUDA. Encode on CPU (device=None/'cpu') or set "
+            "num_workers=0."
+        )
+    return resolved
+
+
+def _encoder_identity(stage1_checkpoint: str | None) -> str:
+    """sha256 of the checkpoint's resolved path, size and mtime (one stat)."""
+    if stage1_checkpoint is None:
+        raise ValueError("latent_diffusion.cache_dir requires stage1_checkpoint to key the cache.")
+    path = Path(stage1_checkpoint).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"latent_diffusion.cache_dir is set but stage1_checkpoint {path} does not "
+            "exist, so the latent cache cannot be keyed to an encoder identity."
+        )
+    st = path.stat()
+    return hashlib.sha256(f"{path}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()

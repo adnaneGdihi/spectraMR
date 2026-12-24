@@ -28,14 +28,6 @@ PROTOCOL_FIELDS = (
 )
 
 
-def validate_contrast_dropout(p: Any) -> float:
-    """``model_kwargs.contrast_dropout`` as a float in [0, 1); 1 would hide everything."""
-    value = float(p)
-    if not 0.0 <= value < 1.0:
-        raise ValueError(f"model_kwargs.contrast_dropout={p!r}; expected 0 <= p < 1")
-    return value
-
-
 def draw_availability(batch_size: int, p: float, device: torch.device) -> torch.Tensor | None:
     """A ``(B, 3)`` 0/1 mask, or ``None`` (everything available) when ``p`` is 0."""
     if p == 0.0:

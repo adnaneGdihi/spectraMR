@@ -19,18 +19,22 @@ Diffusion Models" CVPR 2022
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import ClassVar
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
+from spectramr.models.closed_kwargs import closed_kwargs_params
 from spectramr.models.diffusion.base_diffusion import Diffusion
+from spectramr.models.initialization import mark_init_protected
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
 
 from ..blocks.acquisition_film import AcquisitionTableFiLM
 from ..latent_diffusion.latent_unet import LatentUNet
 from .latent_cfg import axis_keep_masks, guided_noise, resolve_latent_cfg, reverse_progress
+from .latent_diffusion_options import LDG_OPTIONS, parse_attention_levels, parse_num_res_blocks
 from .latent_scale_calibration import (
     AUTO_LATENT_SCALE,
     global_latent_std,
@@ -73,14 +77,6 @@ class ResnetBlock(nn.Module):
         dropout: float = 0.0,
         num_groups: int = 32,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            dropout (float): Description.
-            num_groups (int): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         out_channels = in_channels if out_channels is None else out_channels
@@ -105,26 +101,6 @@ class ResnetBlock(nn.Module):
             self.shortcut = nn.Identity()
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for ResnetBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
-        """
         h = x
         h = self.norm1(h)
         h = self.act(h)
@@ -142,12 +118,6 @@ class AttnBlock(nn.Module):
     """Self-Attention Block for LDM."""
 
     def __init__(self, in_channels: int, num_groups: int = 32):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            num_groups (int): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         groups = num_groups if in_channels % num_groups == 0 else max(1, in_channels // 2)
@@ -158,26 +128,6 @@ class AttnBlock(nn.Module):
         self.proj_out = nn.Conv2d(in_channels, in_channels, kernel_size=1)
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for AttnBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
-        """
         h_ = x
         h_ = self.norm(h_)
         q = self.q(h_)
@@ -200,12 +150,6 @@ class Downsample(nn.Module):
     """Downsampling with convolution."""
 
     def __init__(self, in_channels, with_conv=True):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            with_conv (Any): Description.
-        """
         super().__init__()
         self.with_conv = with_conv
         if with_conv:
@@ -213,26 +157,6 @@ class Downsample(nn.Module):
             self.conv = nn.Conv2d(in_channels, in_channels, kernel_size=3, stride=2, padding=0)
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for Downsample.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
-        """
         if self.with_conv:
             pad = (0, 1, 0, 1)
             x = F.pad(x, pad, mode="constant", value=0)
@@ -246,38 +170,12 @@ class Upsample(nn.Module):
     """Upsampling with convolution."""
 
     def __init__(self, in_channels, with_conv=True):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            with_conv (Any): Description.
-        """
         super().__init__()
         self.with_conv = with_conv
         if self.with_conv:
             self.conv = nn.Conv2d(in_channels, in_channels, kernel_size=3, stride=1, padding=1)
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for Upsample.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
-        """
         x = F.interpolate(x, scale_factor=2.0, mode="nearest")
         if self.with_conv:
             x = self.conv(x)
@@ -301,17 +199,6 @@ class AutoencoderKL(nn.Module):
         downsample_factor: int = 8,
         spatial_dims: int = 2,  # 2 for 2D, 3 for 3D
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            latent_channels (int): Description.
-            base_channels (int): Description.
-            num_layers (int): Description.
-            downsample_factor (int): Description.
-            spatial_dims (int): Description.
-        """
         super().__init__()
 
         self.in_channels = in_channels
@@ -493,19 +380,6 @@ class AutoencoderKL(nn.Module):
 
         Returns:
             Tuple of (reconstruction, mean, logvar)
-
-        forward method for AutoencoderKL.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor, torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
         """
         mean, logvar = self.encode(x)
         z = self.reparameterize(mean, logvar)
@@ -553,6 +427,8 @@ class LatentDiffusionGenerator(nn.Module, IGenerator):
 
     """
 
+    kwargs_params: ClassVar[type] = closed_kwargs_params("LatentDiffusionKwargs", LDG_OPTIONS)
+
     def __init__(
         self,
         config: LatentDiffusionGeneratorConfig | None = None,
@@ -564,6 +440,8 @@ class LatentDiffusionGenerator(nn.Module, IGenerator):
         beta_schedule: str | None = None,
         device: str | None = None,
         spatial_dims: int | None = None,
+        vae_checkpoint_path: str | None = None,
+        freeze_vae: bool = True,
         **kwargs,
     ):
         """Initialize Latent Diffusion Generator.
@@ -579,6 +457,9 @@ class LatentDiffusionGenerator(nn.Module, IGenerator):
             beta_schedule: Schedule for beta values (ignored if config provided)
             device: Device to run on (ignored if config provided)
             spatial_dims: Spatial dimensions (ignored if config provided)
+            vae_checkpoint_path: The stage-1 VAE ``ModelBuilder`` loads (``model.warm_start``);
+                only checked here against a backbone that loads none.
+            freeze_vae: Freeze the pretrained SD-VAE adapter (``model.warm_start``).
 
         """
         super().__init__()
@@ -688,7 +569,7 @@ class LatentDiffusionGenerator(nn.Module, IGenerator):
                 in_channels=self.in_channels,
                 out_channels=self.out_channels,
                 latent_channels=self.latent_channels,
-                freeze=bool(kwargs.get("freeze_vae", True)),
+                freeze=bool(freeze_vae),
             )
         else:
             raise ValueError(
@@ -739,7 +620,9 @@ class LatentDiffusionGenerator(nn.Module, IGenerator):
                 ) from exc
 
             self.tokenizer = CLIPTokenizer.from_pretrained(self.config.text_model_id)
-            self.text_encoder = CLIPTextModel.from_pretrained(self.config.text_model_id)
+            self.text_encoder = mark_init_protected(
+                CLIPTextModel.from_pretrained(self.config.text_model_id), "pretrained weights"
+            )
             self.text_encoder.requires_grad_(False)  # Freeze CLIP
             self.context_dim = self.text_encoder.config.hidden_size
 
@@ -752,6 +635,10 @@ class LatentDiffusionGenerator(nn.Module, IGenerator):
         )
 
         self._channel_mult = _parse_channel_multipliers(kwargs.get("channel_multipliers"))
+        self._attention_levels = parse_attention_levels(
+            kwargs.get("attention_levels"), len(self._channel_mult)
+        )
+        self._num_res_blocks = parse_num_res_blocks(kwargs.get("num_res_blocks"))
         self.denoise_net = LatentUNet(
             in_channels=unet_in_channels,
             out_channels=self.latent_channels,  # Output is just noise prediction
@@ -759,8 +646,8 @@ class LatentDiffusionGenerator(nn.Module, IGenerator):
             cond_channels=0,  # Spatial conditioning via concatenation, not cross-attention
             base_channels=self.config.base_channels,
             channel_mult=self._channel_mult,
-            num_res_blocks=2,
-            attention_levels=(),
+            num_res_blocks=self._num_res_blocks,
+            attention_levels=self._attention_levels,
             dropout=0.1,
             # [DIFFBOOST]
             context_dim=self.context_dim,
@@ -780,7 +667,11 @@ class LatentDiffusionGenerator(nn.Module, IGenerator):
         import logging
 
         logging.getLogger(__name__).info(
-            "[LDM] CFG: %s; channel_multipliers=%s", self._cfg.to_dict(), self._channel_mult
+            "[LDM] CFG: %s; channel_multipliers=%s attention_levels=%s num_res_blocks=%d",
+            self._cfg.to_dict(),
+            self._channel_mult,
+            self._attention_levels,
+            self._num_res_blocks,
         )
 
         # Pattern-C acquisition FiLM on the contrast embedding (LM-20); the table is
@@ -863,7 +754,7 @@ class LatentDiffusionGenerator(nn.Module, IGenerator):
         # never here: models/ does no checkpoint IO, and inference already holds the
         # autoencoder inside the stage-2 checkpoint. A path beside the hub backbone is
         # still a config error, because the 'sd' VAE comes from its hub id.
-        if kwargs.get("vae_checkpoint_path") and self._vae_backbone not in (
+        if vae_checkpoint_path and self._vae_backbone not in (
             "custom",
             "kl",
             "autoencoder_kl",
@@ -1429,17 +1320,6 @@ class LatentDiffusionGenerator(nn.Module, IGenerator):
     def get_parameter_count(self) -> int:
         """Returns the total number of parameters in the model."""
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
-
-    def get_latent_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """Get latent space shape for given input shape."""
-        ds = self.autoencoder.downsample_factor
-        return (
-            input_shape[0],
-            self.latent_channels,
-            input_shape[2] // ds,
-            input_shape[3] // ds,
-            input_shape[4] // ds,
-        )
 
     def to(self, *args, **kwargs):
         """Move model to device, including diffusion process."""

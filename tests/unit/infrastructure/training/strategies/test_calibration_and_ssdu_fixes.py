@@ -15,9 +15,6 @@ import torch
 from spectramr.infrastructure.training.strategies.conformal_calibration_strategy import (
     ConformalCalibrationStrategy,
 )
-from spectramr.infrastructure.training.strategies.equivariance_conformal_strategy import (
-    EquivarianceConformalCalibrationStrategy,
-)
 from spectramr.infrastructure.training.strategies.ssdu_strategy import split_acquired_mask
 
 
@@ -27,12 +24,6 @@ class TestCalibrationNoopTrainStep:
         s.device = torch.device("cpu")
         out = s.train_step(batch=None, epoch=0, step=0)
         assert out == []  # list, not a dict -> no KeyError in execute_step
-
-    def test_equivariance_conformal_returns_empty_list(self):
-        s = object.__new__(EquivarianceConformalCalibrationStrategy)
-        s.device = torch.device("cpu")
-        out = s.train_step(batch=None, epoch=0, step=0)
-        assert out == []
 
 
 class TestSSDUSplitDeviceAgnostic:

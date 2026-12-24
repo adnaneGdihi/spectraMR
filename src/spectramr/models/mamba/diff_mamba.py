@@ -34,11 +34,6 @@ class LinearInterpolation(nn.Module):
     """Linearly interpolates a discrete sequence x[k] to continuous time x(t)."""
 
     def __init__(self, seq_len: int):
-        """__init__.
-
-        Args:
-            seq_len (int): Description.
-        """
         super().__init__()
         self.seq_len = seq_len
 
@@ -46,21 +41,7 @@ class LinearInterpolation(nn.Module):
         """
         Args:
             x: [B, L, D]
-            t: Continuous time in [0, L-1]
-
-        forward method for LinearInterpolation.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t (float): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            t: Continuous time in [0, L-1]"""
         # Clamp t
         t = max(0.0, min(float(self.seq_len - 1), t))
 
@@ -78,13 +59,6 @@ class DiffSSMDeriv(nn.Module):
     """Derivative function for the ODE solver: dh/dt = A h + B x(t)."""
 
     def __init__(self, A: torch.Tensor, B_matrix: torch.Tensor, x_seq: torch.Tensor):
-        """__init__.
-
-        Args:
-            A (torch.Tensor): Description.
-            B_matrix (torch.Tensor): Description.
-            x_seq (torch.Tensor): Description.
-        """
         super().__init__()
         self.A = A  # [D_state, D_state] or diagonal [D_state]
         self.B = B_matrix  # [D_state, D_input]
@@ -129,13 +103,6 @@ class DiffSSM(nn.Module):
     """Differential SSM Layer using Euler Solver (for simplicity/speed)."""
 
     def __init__(self, d_model: int, d_state: int = 16, dt_step: float = 0.5):
-        """__init__.
-
-        Args:
-            d_model (int): Description.
-            d_state (int): Description.
-            dt_step (float): Description.
-        """
         super().__init__()
         self.d_model = d_model
         self.d_state = d_state
@@ -153,25 +120,6 @@ class DiffSSM(nn.Module):
         self.in_proj = nn.Linear(d_model, d_model)
 
     def forward(self, x: Float[torch.Tensor, "B L D"]) -> Float[torch.Tensor, "B L D"]:
-        """forward.
-
-        Args:
-            x (Float[torch.Tensor, 'B L D']): Description.
-        Returns:
-            Float[torch.Tensor, 'B L D']: Description.
-
-        forward method for DiffSSM.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Float[torch.Tensor, 'B L D']: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         B, L, D = x.shape
 
         # Initial state
@@ -234,13 +182,6 @@ class DiffMamba(nn.Module):
     """Differential Mamba Model w/ Continuous Depth/State."""
 
     def __init__(self, in_channels: int, base_dim: int, num_layers: int = 4):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            base_dim (int): Description.
-            num_layers (int): Description.
-        """
         super().__init__()
         self.encoder = nn.Linear(in_channels, base_dim)
 
@@ -253,25 +194,6 @@ class DiffMamba(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # x: [B, C, H, W] -> [B, L, C]
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for DiffMamba.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         if x.dim() == 4:
             B, C, H, W = x.shape
             x = x.permute(0, 2, 3, 1).reshape(B, H * W, C)
@@ -297,13 +219,4 @@ class DiffMamba(nn.Module):
 
 
 def create_diff_mamba(in_channels: int = 2, base_dim: int = 64, num_layers: int = 4) -> DiffMamba:
-    """create_diff_mamba.
-
-    Args:
-        in_channels (int): Description.
-        base_dim (int): Description.
-        num_layers (int): Description.
-    Returns:
-        DiffMamba: Description.
-    """
     return DiffMamba(in_channels, base_dim, num_layers)

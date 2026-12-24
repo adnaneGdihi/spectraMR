@@ -13,6 +13,7 @@ import pytest
 
 from spectramr.config.schemas.loss import LossConfigSchema
 from tests.utils.config_block_stub import block_stub
+from tests.utils.data_config_stub import DataConfigStub
 import torch
 import torch.nn as nn
 
@@ -28,6 +29,7 @@ from spectramr.infrastructure.training.builders.optimization_builder import (
     OptimizationBuilder,
 )
 from tests.utils.mock_environment import create_mock_training_env
+from tests.fixtures.run_losses import director_losses
 
 
 class MockGenerator(nn.Module):
@@ -84,8 +86,10 @@ def mock_env():
     config.training_mode = "domain_adaptation"
     config.deep_supervision_weight = 0.0
     config.model.model_type = "test"
+    config.parallel.strategy = "none"  # single process: owned parameter groups are allowed
 
     config.training = MagicMock()
+    config.training.disentangled = None  # absent block: the schema defaults
     config.training.training_mode = "domain_adaptation"
     config.training.latent_dim = 128
 
@@ -100,10 +104,11 @@ def mock_env():
     config.optimization.max_grad_norm = 1.0
     config.optimization.gradient.accumulation_steps = 1
     config.optimization.gradient.clip.enabled = False
-    # StandardOptimizerStepper validates this against {"norm", "value"} and raises
+    # StandardOptimizerStepper validates this against GradientClipMethod and raises
     # on an unknown value (pitfall #9). A bare MagicMock attribute is "unknown", so
     # the stepper rejected the env at construction — mirror the schema default.
     config.optimization.gradient.clip.method = "norm"
+    config.optimization.gradient.activation_offload = "none"
     config.optimization.loss_scaling = 1024.0
 
     # Configure acceleration
@@ -115,6 +120,8 @@ def mock_env():
     config.physics.pinn = MagicMock()
     config.physics.pinn = MagicMock()
     config.physics.pinn.enabled = False
+    # The stub generator owns no data-consistency layer, so declaring one is refused.
+    config.physics.data_consistency.enabled = False
 
     # Configure losses. The whole block is the REAL schema, not a MagicMock:
     # `losses` auto-vivifies every sub-block a reader asks for, so a retired one
@@ -125,6 +132,8 @@ def mock_env():
     # against {kspace, image, complex_image, latent}.
     config.losses = LossConfigSchema(
         policy={"output_domain": "image"},
+        # The disentangled computer trains its declared reconstruction loss (#2016).
+        image_losses=[{"name": "l1", "weight": 1.0}],
         reconstruction=ReconstructionLossesConfig(
             enable_l1=True,
             lambda_l1=1.0,
@@ -166,7 +175,8 @@ def mock_env():
     config.training.diffusion.beta_end = 0.02
 
     # Data config
-    config.data = MagicMock()
+    # The real `data:` sub-blocks: readers validate `data.processing.*` values.
+    config.data = DataConfigStub()
     config.data.prior_loading = MagicMock()
     config.data.prior_loading.enabled = False
 
@@ -178,6 +188,7 @@ def mock_env():
         opt_g=optimizer_g,
         opt_d=optimizer_d,
         model_type="test",
+        losses=director_losses(config),
     )
 
 
@@ -205,7 +216,19 @@ class TestDomainAdaptationTrainingStrategy:
         """Test strategy initializes correctly."""
         assert strategy is not None
         assert strategy.domain_discriminator is None  # Not initialized yet
-        assert strategy.lambda_domain == 1.0
+        assert strategy.lambda_domain == 0.0
+
+    def test_positive_lambda_domain_raises(self, mock_env):
+        """No discriminator builder exists, so a declared weight > 0 must raise."""
+        from spectramr.infrastructure.training.strategies import (
+            DomainAdaptationTrainingStrategy,
+        )
+
+        mock_env.config.losses = mock_env.config.losses.model_copy(
+            update={"gan": mock_env.config.losses.gan.model_copy(update={"lambda_domain": 0.3})}
+        )
+        with pytest.raises(ValueError, match="lambda_domain"):
+            DomainAdaptationTrainingStrategy(env=mock_env)
 
     def test_initialize_domain_adaptation(self, strategy):
         """Test domain adaptation initialization."""
@@ -362,7 +385,7 @@ class TestTRELLISTrainingStrategy:
     @pytest.fixture
     def volumetric_env(self, mock_env):
         """Create mock state for volumetric strategies."""
-        mock_env.config.training_mode = "3d_generation"
+        mock_env.config.training_mode = "volumetric"
         return mock_env
 
     @pytest.fixture
@@ -418,9 +441,13 @@ class TestTttAdaptationStrategy:
         input_batch = torch.randn(2, 1, 32, 32)
         target_batch = torch.randn(2, 1, 32, 32)
 
-        # No mask/kspace in kwargs -> TV-loss branch, fully CPU-differentiable.
+        # The DC adaptation loss needs the batch's mask and measured k-space.
+        batch = {
+            "mask": torch.ones(2, 1, 32, 32),
+            "measured_kspace": torch.randn(2, 1, 32, 32, dtype=torch.complex64),
+        }
         steps = strategy.train_step(
-            batch=None,
+            batch=batch,
             epoch=0,
             input_batch=input_batch,
             target_batch=target_batch,

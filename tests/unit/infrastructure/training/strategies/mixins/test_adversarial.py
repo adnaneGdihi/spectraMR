@@ -34,3 +34,25 @@ def test_set_critic_trainable_toggles_every_parameter_and_ignores_non_modules():
     set_critic_trainable(critic, True)
     assert all(p.requires_grad for p in critic.parameters())
     set_critic_trainable(None, False)  # no critic configured: nothing to freeze
+
+
+def test_the_generator_closure_keeps_the_critic_rows():
+    """A generator closure that assigns fresh step metrics must not empty the ``d_*`` columns."""
+    from types import SimpleNamespace
+
+    import torch
+
+    from spectramr.infrastructure.training.strategies.mixins.adversarial import (
+        run_keeping_critic_metrics,
+    )
+
+    strategy = SimpleNamespace(
+        _last_step_metrics={"d_total_loss": torch.tensor(2.0), "d_real_loss": torch.tensor(1.0)}
+    )
+
+    def generator_closure():
+        strategy._last_step_metrics = {"g_total_loss": torch.tensor(3.0)}
+        return torch.tensor(3.0)
+
+    assert run_keeping_critic_metrics(strategy, generator_closure).item() == 3.0
+    assert set(strategy._last_step_metrics) == {"d_total_loss", "d_real_loss", "g_total_loss"}

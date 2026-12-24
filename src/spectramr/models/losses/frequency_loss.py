@@ -6,7 +6,7 @@ from spectramr.infrastructure.physics.fft_ops import fft2c
 from spectramr.models.losses.registry import register_loss
 
 
-@register_loss(name="frequency", aliases=["FrequencyLoss", "freq"], domain="agnostic")
+@register_loss(name="frequency", domain="agnostic")
 class FrequencyLoss(nn.Module):
     r"""Frequency-domain reconstruction loss via FFT.
 
@@ -22,21 +22,7 @@ class FrequencyLoss(nn.Module):
         \mathcal{L}_{Frequency} = \| |\mathcal{F}(\hat{y})| - |\mathcal{F}(y)| \|_1"""
 
     def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        """Compute L1 loss in Fourier domain (Magnitude Spectrum of Magnitude Image).
-
-        forward method for FrequencyLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            pred (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Compute L1 loss in Fourier domain (Magnitude Spectrum of Magnitude Image)."""
         # 1. Convert to Magnitude Image
         pred_mag = self._to_magnitude(pred)
         target_mag = self._to_magnitude(target)

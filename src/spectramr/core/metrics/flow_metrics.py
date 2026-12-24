@@ -86,7 +86,6 @@ def _divergence(
 
 @register_metric(
     "divergence",
-    aliases=["Divergence"],
     requires_reference=False,
     needs=("voxel_size_mm", "foreground_mask"),
     workflows=_FLOW,
@@ -146,7 +145,6 @@ class NormalisedDivergence(nn.Module):  # type: ignore[misc]
 
 @register_metric(
     "mass_conservation",
-    aliases=["MassConservation"],
     requires_reference=False,
     needs=("inlet_mask", "outlet_mask"),
     workflows=_FLOW,
@@ -182,7 +180,6 @@ class ConsistencyOfMass(nn.Module):  # type: ignore[misc]
 
 @register_metric(
     "net_flow_error",
-    aliases=["NetFlowError"],
     requires_reference=True,
     needs=("inlet_mask",),
     workflows=_FLOW,
@@ -207,7 +204,6 @@ class NetFlowError(nn.Module):  # type: ignore[misc]
 
 @register_metric(
     "vnr",
-    aliases=["VelocityNoiseRatio"],
     requires_reference=False,
     needs=("foreground_mask", "static_mask"),
     workflows=_FLOW,
@@ -232,7 +228,6 @@ class VelocityNoiseRatio(nn.Module):  # type: ignore[misc]
 
 @register_metric(
     "velocity_rmse",
-    aliases=["VelocityRMSE"],
     requires_reference=True,
     workflows=_FLOW,
 )
@@ -268,7 +263,6 @@ class VelocityRMSEROI(nn.Module):  # type: ignore[misc]
 
 @register_metric(
     "peak_velocity_error",
-    aliases=["PeakVelocityError"],
     requires_reference=True,
     workflows=_FLOW,
 )

@@ -14,7 +14,6 @@ Pin the physically-meaningful properties:
 from __future__ import annotations
 
 import pytest
-import torch
 
 torch = pytest.importorskip("torch")
 

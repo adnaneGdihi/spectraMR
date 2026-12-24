@@ -29,6 +29,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.core.metrics.representation_probe import (
     PROBE_METRIC_KEYS,
     RepresentationProbeAccumulator,
@@ -37,6 +38,9 @@ from spectramr.core.module_utils import unwrap_model
 from spectramr.data.batch_types import read_batch_field
 from spectramr.infrastructure.builders.leaf.adapter_builders import apply_pre_model
 from spectramr.infrastructure.distributed.owned_modules import OWNED_MODULE
+from spectramr.infrastructure.training.strategies.jepa_masks import (
+    multi_block_mask,
+)
 from spectramr.models.capabilities import StrategyCapabilities
 
 from .base import BaseTrainingStrategy
@@ -48,65 +52,30 @@ from .jepa_targets import (
     flatten_volume_rows,
     pool_over_mask,
 )
-from .mixins.utils import pick_present
+from .ssl_views import ema_update
 
 #: Validation draws its blocks from this seed so ``val_loss`` is comparable across passes.
 _VALIDATION_MASK_SEED = 0
 
 
-def multi_block_mask(
-    H: int,
-    W: int,
-    n_targets: int = 4,
-    ctx_scale: float = 0.85,
-    tgt_scale: float = 0.2,
-    device: torch.device = torch.device("cpu"),
-    seed: int | None = None,
-) -> tuple[torch.Tensor, list[torch.Tensor]]:
-    """Sample one context mask + ``n_targets`` target masks (all binary).
-
-    Following the I-JEPA recipe: one large context block (~85% area)
-    minus the target blocks (~20% area each), with disjoint targets.
-    """
-    # Geometry is scalar bookkeeping: sample it on CPU, where ``.item()`` is a free host
-    # read, and move the masks to ``device`` once (sampling on CUDA synced every draw).
-    cpu = torch.device("cpu")
-    if seed is None:
-        seed = int(torch.randint(0, 1 << 30, (1,)).item())
-    rng = torch.Generator(device=cpu).manual_seed(seed)
-    targets: list[torch.Tensor] = []
-    occupied = torch.zeros(H, W, dtype=torch.bool, device=cpu)
-    for _ in range(n_targets):
-        h = max(
-            2, int(round(H * (tgt_scale**0.5) * (0.7 + 0.6 * torch.rand(1, generator=rng).item())))
-        )
-        w = max(
-            2, int(round(W * (tgt_scale**0.5) * (0.7 + 0.6 * torch.rand(1, generator=rng).item())))
-        )
-        y0 = int(torch.randint(0, max(1, H - h + 1), (1,), generator=rng).item())
-        x0 = int(torch.randint(0, max(1, W - w + 1), (1,), generator=rng).item())
-        m = torch.zeros(H, W, dtype=torch.bool, device=cpu)
-        m[y0 : y0 + h, x0 : x0 + w] = True
-        targets.append(m)
-        occupied = occupied | m
-    ctx = ~occupied
-    # If context too small, expand by one dilation pass.
-    if ctx.float().mean().item() < 0.4:
-        ctx = ctx | (~occupied)
-    if device != cpu:
-        ctx = ctx.to(device)
-        targets = [m.to(device) for m in targets]
-    return ctx, targets
 
 
 class JEPAStrategy(BaseTrainingStrategy):
     """I-JEPA SSL strategy with multi-block masking + predictor head + EMA."""
 
+    inference_requires: ClassVar[str | None] = (
+        "It trains a predictive embedding; there is no reconstruction to write."
+    )
+
     # Computes its own objective and reads no `losses:` block, so an empty builder stack
     # is the design (LossBuilder.validate) and any declared image loss is a decoy.
     inline_losses: ClassVar[frozenset[str] | None] = frozenset()
     folds_image_losses: ClassVar[bool | None] = False
-    capabilities = StrategyCapabilities(emitted_metrics=PROBE_METRIC_KEYS)
+    capabilities = StrategyCapabilities(
+        paradigm="jepa",
+        emitted_metrics=PROBE_METRIC_KEYS,
+        lifecycle_stage=LifecycleStage.PRETRAIN,
+    )
 
     # parallel_compat: The predictor is an owned module, built on every rank's first step (DDP
     # broadcasts rank 0's initialisation) and run via call_owned. The target encoder is a
@@ -145,7 +114,9 @@ class JEPAStrategy(BaseTrainingStrategy):
             self.register_owned_module("_predictor", self._predictor)
             opt = getattr(self.env, "opt_g", None)
             if opt is not None:
-                opt.add_param_group({"params": list(self._predictor.parameters()), "lr": 1e-4})
+                lr = float(self.config.optimization.optimizer.learning_rate)
+                opt.add_param_group({"params": list(self._predictor.parameters()), "lr": lr})
+                self._sync_schedulers_after_param_group_addition(lr)
 
     def _materialize_owned_state(self, state: dict[str, Any]) -> None:
         """Rebuild the target encoder and predictor, sizing the predictor from its saved weight."""
@@ -159,9 +130,7 @@ class JEPAStrategy(BaseTrainingStrategy):
         gen = getattr(self.env, "generator", None)
         if gen is None or self._target_encoder is None:
             return
-        src = unwrap_model(gen).parameters()
-        for tgt_p, src_p in zip(self._target_encoder.parameters(), src, strict=False):
-            tgt_p.mul_(self.momentum).add_(src_p.detach(), alpha=1 - self.momentum)
+        ema_update([self._target_encoder], [unwrap_model(gen)], self.momentum, copy_buffers=False)
 
     def _embedding_loss(
         self, gen: nn.Module, image: torch.Tensor, seed: int | None = None
@@ -205,12 +174,10 @@ class JEPAStrategy(BaseTrainingStrategy):
         self, batch: Any, *args: Any, **kwargs: Any
     ) -> dict[str, torch.Tensor]:
         # Resolve ``input_batch=`` too; every failure raises (a detached zero fails in backward).
-        if not isinstance(batch, dict):
-            batch_kw = kwargs.get("batch") or kwargs.get("input_batch")
-            if isinstance(batch_kw, dict):
-                batch = batch_kw
-            elif isinstance(batch_kw, torch.Tensor):
-                batch = {"input": batch_kw}
+        if batch is None:
+            batch = kwargs.get("input_batch")
+        if isinstance(batch, torch.Tensor):
+            batch = {"input": batch}
 
         gen = getattr(self.env, "generator", None)
         if gen is None:
@@ -218,27 +185,24 @@ class JEPAStrategy(BaseTrainingStrategy):
                 "JEPAStrategy._compute_losses_impl: ``self.env.generator`` is None — the "
                 "ModelBuilder did not produce a generator; check the YAML's ``model:`` block."
             )
-        if not isinstance(batch, dict):
+        if not callable(getattr(batch, "get", None)):
             raise TypeError(
-                f"JEPAStrategy expects a dict batch with an ``input`` / "
-                f"``image`` key (got {type(batch).__name__}). The "
-                "dataloader / strategy collate function must produce a "
-                "TrainingBatch-style dict for JEPA pretraining."
+                f"JEPAStrategy expects a TrainingBatch or dict batch with an ``input`` / "
+                f"``image`` key (got {type(batch).__name__})."
             )
 
-        image = pick_present(batch.get("input"), batch.get("image"))
-        if image is None:
-            raise KeyError(
-                "JEPAStrategy: batch is missing both 'input' and 'image' "
-                f"keys (available: {sorted(batch.keys())}). The JEPA "
-                "context-target pretext task needs the full source image; "
-                "set ``data.return_keys`` to include 'input' or 'image'."
-            )
-
-        # train_step hands the pre_model-adapted tensor; a direct dict call gets the same chain.
+        # train_step hands the pre_model-adapted tensor; a direct batch call gets the same chain.
         prepared = kwargs.get("input_batch")
         if not isinstance(prepared, torch.Tensor):
-            prepared = apply_pre_model(self.adapter_chains, image, None)[0]
+            image = read_batch_field(batch, "input")
+            if image is None:
+                raise KeyError(
+                    "JEPAStrategy: batch is missing the 'input' "
+                    f"key (batch type {type(batch).__name__}). The JEPA "
+                    "context-target pretext task needs the full source image; "
+                    "set ``data.return_keys`` to include 'input'."
+                )
+            prepared = apply_pre_model(self.adapter_chains, image)
         loss = self._embedding_loss(gen, prepared)
         self._ema_update()
         return {"loss_total": loss, "loss_jepa": loss.detach()}
@@ -255,6 +219,26 @@ class JEPAStrategy(BaseTrainingStrategy):
         if probe is not None and probe.n_rows:
             summary.update(probe.summary())
         return summary
+
+    def _validation_loss(
+        self,
+        input_batch: torch.Tensor,
+        target_batch: torch.Tensor,
+        prediction: torch.Tensor,
+        batch_context: dict[str, Any],
+        batch_data: Any,
+    ) -> torch.Tensor:
+        """The training embedding loss on a fixed mask; the generator is the context encoder."""
+        gen, encoder = self.env.generator, self._target_encoder
+        image = flatten_volume_rows(input_batch.to(self.device, non_blocking=True))  # chained by the owner
+        modes = [(m, m.training) for m in (gen, encoder)]
+        for m, _ in modes:
+            m.eval()
+        try:
+            return self._embedding_loss(gen, image, seed=_VALIDATION_MASK_SEED)
+        finally:
+            for m, was_training in modes:
+                m.train(was_training)
 
     @torch.no_grad()
     def validation_step(
@@ -273,20 +257,16 @@ class JEPAStrategy(BaseTrainingStrategy):
         encoder = self._target_encoder
         if self._predictor is None or encoder is None:
             raise RuntimeError("JEPAStrategy validation before the first training step.")
-        metrics = dict(super().validation_step(input_batch, target_batch, **kwargs))
-        gen = self.env.generator
-        image, _ = apply_pre_model(self.adapter_chains, input_batch, None)  # as train_step
-        image = flatten_volume_rows(image.to(self.device, non_blocking=True))
-        modes = [(m, m.training) for m in (gen, encoder)]
-        for m, _ in modes:
-            m.eval()
+        metrics = dict(super().validation_step(input_batch, target_batch, batch_data=batch_data, **kwargs))
+        image = flatten_volume_rows(
+            apply_pre_model(self.adapter_chains, input_batch).to(self.device, non_blocking=True)
+        )  # as train_step
+        was_training = encoder.training
+        encoder.eval()
         try:
-            loss = self._embedding_loss(gen, image, seed=_VALIDATION_MASK_SEED)
             emb = encoder_features(encoder, encoder(image)).mean(dim=(-2, -1))
         finally:
-            for m, was_training in modes:
-                m.train(was_training)
-        metrics["val_loss"] = float(loss)
+            encoder.train(was_training)
         labels = read_batch_field(batch_data, "contrast_idx") if batch_data is not None else None
         if labels is None:
             raise KeyError(

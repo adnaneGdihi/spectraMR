@@ -15,6 +15,7 @@ import torch.nn as nn
 from spectramr.infrastructure.training.strategies import (
     meta_learning_strategy as _mls,
 )
+from spectramr.config.schemas.training.meta_learning import MetaLearningConfig
 from spectramr.infrastructure.training.strategies.meta_learning_strategy import (
     MetaLearningTrainingStrategy,
 )
@@ -131,7 +132,11 @@ def mock_env() -> MagicMock:
     # Config using MockConfig
     config = MockConfig()
 
-    config.training = MockConfig(training_mode="meta_learning", log_interval=100)
+    config.training = MockConfig(
+        training_mode="meta_learning",
+        log_interval=100,
+        meta_learning=MetaLearningConfig(num_inner_steps=5, inner_lr=1e-2),
+    )
 
     # The SHARED stub. Production reads `optimization.gradient.clip.method`
     # (standard_optimizer_stepper.py:30, `method not in _valid_clip`), and a
@@ -145,11 +150,6 @@ def mock_env() -> MagicMock:
         learning_rate=1e-3,
         gradient_clip_method="norm",
         gradient_clip_value=1.0,
-    )
-
-    # Meta-learning specific config
-    config.meta_learning = MockConfig(
-        num_inner_steps=5, inner_lr=1e-2, adaptation_strategy="maml"
     )
 
     config.objectives = MockConfig()
@@ -187,9 +187,9 @@ class TestMetaLearningStrategyInitialization:
         strategy = MetaLearningTrainingStrategy(env=mock_env)
 
         # Verify meta-learning config
-        assert hasattr(strategy.env.config, "meta_learning")
-        assert hasattr(strategy.env.config.meta_learning, "num_inner_steps")
-        assert strategy.env.config.meta_learning.num_inner_steps > 0
+        assert hasattr(strategy.env.config.training, "meta_learning")
+        assert hasattr(strategy.env.config.training.meta_learning, "num_inner_steps")
+        assert strategy.env.config.training.meta_learning.num_inner_steps > 0
 
 
 class TestMetaLearningLossComputation:
@@ -222,29 +222,63 @@ class TestMetaLearningAdaptation:
         """Test that inner adaptation steps are configured."""
         strategy = MetaLearningTrainingStrategy(env=mock_env)
 
-        num_inner_steps = strategy.env.config.meta_learning.num_inner_steps
+        num_inner_steps = strategy.env.config.training.meta_learning.num_inner_steps
         assert num_inner_steps > 0
         assert isinstance(num_inner_steps, int)
 
-    def test_meta_hyperparams_read_from_production_homes(self, mock_env):
-        """``_meta_hyperparams`` must read the knobs from the REAL config homes
-        used by ``exp_meta_varnet.yaml`` — ``model.model_kwargs`` (meta_lr_inner /
-        inner_steps) and ``training.meta`` (first_order) — not only a root
-        ``meta_learning`` block. A root-only reader would silently fall back to
-        defaults against the production config (CLAUDE.md pitfall #15)."""
+    def test_meta_hyperparams_read_training_meta_learning(self, mock_env):
+        """The typed ``training.meta_learning`` block is the only home read."""
         strategy = MetaLearningTrainingStrategy(env=mock_env)
         strategy.env.config = MockConfig(
-            meta_learning=None,
-            model=MockConfig(
-                model_kwargs={"meta_lr_inner": 0.05, "inner_steps": 3}
+            model=MockConfig(model_kwargs={}, adaptation_config=None),
+            training=MockConfig(
+                meta_learning=MetaLearningConfig(inner_lr=0.05, num_inner_steps=3, first_order=True)
             ),
-            training=MockConfig(meta=MockConfig(first_order=True)),
         )
 
-        inner_lr, inner_steps, first_order = strategy._meta_hyperparams()
-        assert inner_lr == 0.05
-        assert inner_steps == 3
-        assert first_order is True
+        assert strategy._meta_hyperparams() == (0.05, 3, True)
+
+    def test_meta_hyperparams_default_when_block_absent(self, mock_env):
+        strategy = MetaLearningTrainingStrategy(env=mock_env)
+        strategy.env.config = MockConfig(
+            model=MockConfig(model_kwargs={}, adaptation_config=None),
+            training=MockConfig(meta_learning=None),
+        )
+
+        assert strategy._meta_hyperparams() == (0.01, 1, False)
+
+    @pytest.mark.parametrize("key", ["meta_lr_inner", "inner_steps", "adaptation_lr", "first_order"])
+    def test_model_level_alias_spelling_is_refused(self, mock_env, key):
+        strategy = MetaLearningTrainingStrategy(env=mock_env)
+        strategy.env.config = MockConfig(
+            model=MockConfig(model_kwargs={key: 3}),
+            training=MockConfig(meta_learning=None),
+        )
+
+        with pytest.raises(ValueError, match=key):
+            strategy._meta_hyperparams()
+
+    def test_model_adaptation_config_is_refused(self, mock_env):
+        strategy = MetaLearningTrainingStrategy(env=mock_env)
+        strategy.env.config = MockConfig(
+            model=MockConfig(model_kwargs={}, adaptation_config={"adaptation_lr": 0.1}),
+            training=MockConfig(meta_learning=None),
+        )
+
+        with pytest.raises(ValueError, match="adaptation_config"):
+            strategy._meta_hyperparams()
+
+    def test_training_meta_spelling_fails_at_load(self):
+        from spectramr.config.schemas.training.base import TrainingStrategyConfigSchema
+
+        with pytest.raises(ValueError, match=r"training\.meta_learning"):
+            TrainingStrategyConfigSchema(meta={"first_order": True})
+
+    def test_typo_under_meta_learning_fails_at_load(self):
+        from spectramr.config.schemas.training.base import TrainingStrategyConfigSchema
+
+        with pytest.raises(ValueError, match="inner_learning_rate"):
+            TrainingStrategyConfigSchema(meta_learning={"inner_learning_rate": 0.1})
 
 
 class TestMetaLearningFailLoud:
@@ -267,6 +301,51 @@ class TestMetaLearningFailLoud:
         )
         assert isinstance(out, dict)
         assert out["g_total_loss"].requires_grad
+
+    def test_a_mask_taking_model_without_a_mask_raises(self, mock_env):
+        """No fabricated all-ones mask: a forward that takes ``mask`` needs the real one."""
+
+        class _MaskModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.w = torch.nn.Parameter(torch.ones(1))
+
+            def forward(self, x, mask):
+                return x * self.w * mask
+
+        class _Wrapper(torch.nn.Module):  # DDP-like: forward(*args, **kwargs) hides ``mask``
+            def __init__(self, module):
+                super().__init__()
+                self.module = module
+
+            def forward(self, *args, **kwargs):
+                return self.module(*args, **kwargs)
+
+        from spectramr.data.batch_types import BatchAdapter
+
+        mock_env.generator = _Wrapper(_MaskModel())
+        mock_env.models = {"generator": mock_env.generator}
+        strategy = MetaLearningTrainingStrategy(env=mock_env)
+        x = torch.randn(4, 1, 8, 8)
+        bare = BatchAdapter.from_dict({"input": x, "target": x})
+        with pytest.raises(ValueError, match="sampling mask"):
+            strategy._compute_losses_impl(input_batch=x, target_batch=x, epoch=0, batch=bare)
+        batch = BatchAdapter.from_dict({"input": x, "target": x, "mask": torch.ones_like(x)})
+        out = strategy._compute_losses_impl(input_batch=x, target_batch=x, epoch=0, batch=batch)
+        assert out["g_total_loss"].requires_grad
+
+    def test_a_frozen_parameter_is_left_alone_and_the_rest_adapt(self, mock_env):
+        model = torch.nn.Sequential(torch.nn.Conv2d(1, 2, 3, padding=1), torch.nn.Conv2d(2, 1, 1))
+        model[0].requires_grad_(False)
+        mock_env.generator = model
+        mock_env.models = {"generator": model}
+        strategy = MetaLearningTrainingStrategy(env=mock_env)
+        out = strategy._compute_losses_impl(
+            input_batch=torch.randn(4, 1, 8, 8), target_batch=torch.randn(4, 1, 8, 8), epoch=0
+        )
+        out["g_total_loss"].backward()
+        assert model[0].weight.grad is None and model[1].weight.grad is not None
+        assert out["g_total_loss"].isfinite()
 
     def test_raises_on_batch_size_one(self, mock_env):
         """batch_size < 2 cannot be split into support/query — must raise."""
@@ -315,3 +394,49 @@ class TestNoStandardStepFallback:
         assert hasattr(cls, "_compute_losses_impl")
         assert hasattr(cls, "_inner_loss")
         assert hasattr(cls, "_meta_hyperparams")
+
+
+class TestMetaLearningUnwrapsWrapper:
+    def test_functional_call_targets_the_unwrapped_module(self, mock_env):
+        class _Inner(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.w = torch.nn.Parameter(torch.ones(1))
+
+            def forward(self, x):
+                return x * self.w
+
+        class _DDPLike(torch.nn.Module):
+            def __init__(self, module):
+                super().__init__()
+                self.module = module
+
+            def forward(self, *args, **kwargs):
+                raise AssertionError("the wrapper forward must not run under functional_call")
+
+        mock_env.generator = _DDPLike(_Inner())
+        mock_env.models = {"generator": mock_env.generator}
+        strategy = MetaLearningTrainingStrategy(env=mock_env)
+        x = torch.randn(4, 1, 8, 8)
+        out = strategy._compute_losses_impl(input_batch=x, target_batch=x, epoch=0)
+        assert out["g_total_loss"].requires_grad
+
+
+@pytest.mark.parametrize(
+    ("backend", "zero_stage"), [("ddp", None), ("dp", None), ("fsdp", None), ("deepspeed", 2)]
+)
+def test_meta_learning_is_refused_under_every_parallel_backend(backend, zero_stage) -> None:
+    from types import SimpleNamespace
+
+    from spectramr.infrastructure.distributed.strategy_compat import check_strategy_for_parallel
+
+    parallel = SimpleNamespace(
+        strategy=backend, deepspeed=SimpleNamespace(zero_stage=zero_stage), mesh=None
+    )
+    verdict = check_strategy_for_parallel(
+        SimpleNamespace(parallel=parallel), MetaLearningTrainingStrategy
+    )
+    assert verdict.refused, verdict.message
+    assert not check_strategy_for_parallel(
+        SimpleNamespace(parallel=None), MetaLearningTrainingStrategy
+    ).refused

@@ -16,7 +16,7 @@ from spectramr.infrastructure.validation.config_health_checker import (  # noqa:
 def _cfg(model_type: str, kwargs: dict, patch=None) -> SimpleNamespace:
     return SimpleNamespace(
         model=SimpleNamespace(model_type=model_type, model_kwargs=kwargs),
-        data=SimpleNamespace(patch_size=patch),
+        data=SimpleNamespace(sampling=SimpleNamespace(patch_size=patch)),
     )
 
 

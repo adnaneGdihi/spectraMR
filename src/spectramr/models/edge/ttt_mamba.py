@@ -37,14 +37,6 @@ class TTTMambaBlock(nn.Module):
     """
 
     def __init__(self, dim: int, d_state: int = 16, ttt_lr: float = 0.01, ttt_steps: int = 1):
-        """__init__.
-
-        Args:
-            dim (int): Description.
-            d_state (int): Description.
-            ttt_lr (float): Description.
-            ttt_steps (int): Description.
-        """
         super().__init__()
         self.dim = dim
         self.ttt_lr = ttt_lr
@@ -64,20 +56,7 @@ class TTTMambaBlock(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
         Args:
-            x: Input [B, L, D]
-
-        forward method for TTTMambaBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            x: Input [B, L, D]"""
         if self.training:
             # Standard training forward
             return self._forward_impl(x, self.adapter.weight)
@@ -142,9 +121,4 @@ class TTTMambaBlock(nn.Module):
 
 
 def create_ttt_mamba(**kwargs):
-    """create_ttt_mamba.
-
-    Returns:
-        Any: Description.
-    """
     return TTTMambaBlock(**kwargs)

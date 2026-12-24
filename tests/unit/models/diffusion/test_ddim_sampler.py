@@ -29,6 +29,7 @@ class _StubDiffusion:
 
     def __init__(self, steps: int = 8) -> None:
         self.device = torch.device("cpu")
+        self.timesteps = steps
         betas = torch.linspace(1e-4, 0.02, steps)
         alphas_cumprod = torch.cumprod(1.0 - betas, dim=0)
         self.alphas_cumprod = alphas_cumprod
@@ -80,3 +81,33 @@ class TestNoPerStepHostSync:
         source = inspect.getsource(DDIMSampler.sample)
         assert ".item()" not in source
         assert ".tolist()" in source
+
+
+class TestStridedStep:
+    def test_an_exact_noise_oracle_lands_on_the_strided_level(self) -> None:
+        torch.manual_seed(0)
+        sampler = DDIMSampler(_StubDiffusion(steps=100), eta=0.0)
+        total = sampler.diffusion.timesteps
+        steps = total // 5
+        ratio = total // steps
+        abar = sampler.alphas_cumprod
+        x0 = torch.rand(2, 1, 4, 4) * 0.5
+        eps = torch.randn_like(x0)
+
+        def at(level: int) -> torch.Tensor:
+            return abar[level].sqrt() * x0 + (1 - abar[level]).sqrt() * eps
+
+        t = (steps - 1) * ratio
+        out = sampler._ddim_step(at(t), eps, torch.full((2,), t), steps)
+        assert torch.allclose(out, at(t - ratio), atol=1e-5)
+
+    def test_the_last_strided_step_returns_the_clean_sample(self) -> None:
+        torch.manual_seed(0)
+        sampler = DDIMSampler(_StubDiffusion(steps=100), eta=0.0)
+        steps = sampler.diffusion.timesteps // 5
+        abar = sampler.alphas_cumprod
+        x0 = torch.rand(2, 1, 4, 4) * 0.5
+        eps = torch.randn_like(x0)
+        x_t = abar[0].sqrt() * x0 + (1 - abar[0]).sqrt() * eps
+        out = sampler._ddim_step(x_t, eps, torch.zeros(2, dtype=torch.long), steps)
+        assert torch.allclose(out, x0, atol=1e-5)

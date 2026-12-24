@@ -6,15 +6,17 @@ import types
 
 import torch
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.mccann_field_path_strategy import (
     McCannFieldPathStrategy,
     compute_mccann_loss,
 )
 from spectramr.models.generators.mccann_geodesic_icnn import McCannGeodesicICNN
+from tests.utils.weight_table_stub import weight_table
 
 
 def _net() -> McCannGeodesicICNN:
-    return McCannGeodesicICNN(hidden_channels=16, n_layers=3)
+    return McCannGeodesicICNN(hidden_channels=16, num_layers=3)
 
 
 def _batch() -> dict:
@@ -55,8 +57,10 @@ def test_compute_losses_accepts_canonical_trainingbatch() -> None:
 
     tb = BatchAdapter.from_dict(_batch())
     strat = object.__new__(McCannFieldPathStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=_net())
     strat._mc_lambda_l1 = 1.0
+    strat._loss_weight_table = weight_table({"l1": strat._mc_lambda_l1})
     out = strat._compute_losses_impl(input_batch=tb.input, target_batch=tb.target, epoch=0, batch=tb)
     assert torch.isfinite(out["loss_total"])
 
@@ -65,8 +69,10 @@ def test_compute_losses_rejects_tensor_batch() -> None:
     import pytest
 
     strat = object.__new__(McCannFieldPathStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=_net())
     strat._mc_lambda_l1 = 1.0
+    strat._loss_weight_table = weight_table({"l1": strat._mc_lambda_l1})
     with pytest.raises(ValueError, match="mapping batch"):
         strat._compute_losses_impl(
             input_batch=torch.rand(2, 1, 16, 16), target_batch=torch.rand(2, 1, 16, 16),
@@ -81,6 +87,7 @@ def test_validation_forward_clamps_and_uses_both_fields() -> None:
         for p in m.icnn.z_raw:
             p.normal_(0.0, 2.0)
     strat = object.__new__(McCannFieldPathStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=m)
     pred = strat._validation_forward(
         torch.rand(2, 1, 16, 16),
@@ -93,6 +100,7 @@ def test_validation_forward_raises_without_both_fields() -> None:
     import pytest
 
     strat = object.__new__(McCannFieldPathStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=_net())
     with pytest.raises(ValueError, match="field_strength"):
         strat._validation_forward(

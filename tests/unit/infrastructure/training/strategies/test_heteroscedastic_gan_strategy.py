@@ -54,12 +54,16 @@ def _strategy(generator: nn.Module) -> HeteroscedasticGANStrategy:
     s.loss_computer = _Computer()
     s.config = types.SimpleNamespace(
         training=types.SimpleNamespace(enforce_output_range=False),
-        validation=types.SimpleNamespace(scoring=types.SimpleNamespace(enable_image_metrics=False)),
+        validation=types.SimpleNamespace(
+            scoring=types.SimpleNamespace(enable_image_metrics=False),
+            loader=types.SimpleNamespace(chunk_size=64),
+        ),
     )
     s._het_cfg = HeteroscedasticULFConfig(source_field=0.064, lambda_var_prior=0.1)
     s._het_sigma = torch.tensor([0.2])
     s._last_step_metrics = {}
     s.loop_state = LoopState(iteration=0)
+    s.adapter_chains = {}  # no declared chain: validation grades the target as served
     s._compute_training_metrics = lambda pred, **_: s.loss_computer.seen.append(pred.shape[1]) or {}
     s._log_validation_images_to_tensorboard = lambda **_: None
     s.__dict__["generator_model"] = generator

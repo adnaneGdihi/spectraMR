@@ -29,7 +29,7 @@ from spectramr.models.blocks.residual import ResidualBlock
 from spectramr.models.generators.swin_diff_rec import SwinDiffRec
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[4]
-_GENERATOR = _REPO_ROOT / "src/spectramr/models/generators/kspace_cold_diffusion_generator.py"
+_GENERATOR_DIR = _REPO_ROOT / "src/spectramr/models/generators/kspace_cold_diffusion"
 
 
 def _tiny(**overrides):
@@ -137,10 +137,10 @@ def test_production_site_can_only_pass_true():
     This pins the invariant the default-flip relies on: no production path
     hands this constructor a ``False``.
     """
-    tree = ast.parse(_GENERATOR.read_text())
-
     writes = []
-    for node in ast.walk(tree):
+    for node in (
+        n for f in sorted(_GENERATOR_DIR.rglob("*.py")) for n in ast.walk(ast.parse(f.read_text()))
+    ):
         if not isinstance(node, ast.Assign):
             continue
         for target in node.targets:

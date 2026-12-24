@@ -154,3 +154,11 @@ def test_g_factor_is_nan_when_r_exceeds_the_coil_count():
     """R > coils leaves SENSE underdetermined: unmeasurable, never the best score 1.0."""
     smaps = create_synthetic_csm((1, 1, 48, 48), num_coils=4)[0]
     assert math.isnan(GFactor()(torch.zeros(1, 1, 48, 48), sensitivity_maps=smaps, acceleration=6))
+
+
+def test_g_factor_declares_maps_and_rate_as_context_needs():
+    """Maps without a rate return NaN, so the registry declares both."""
+    from spectramr.core.metrics.registry import MetricsRegistry
+
+    assert set(MetricsRegistry.needs("g_factor")) == {"coil_maps", "acceleration"}
+    assert MetricsRegistry.needs_context("g_factor")

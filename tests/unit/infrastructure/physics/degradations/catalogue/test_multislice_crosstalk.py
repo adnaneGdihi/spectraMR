@@ -14,9 +14,6 @@ from spectramr.infrastructure.physics.degradations import (
     SliceOrder,
     apply_degradation,
 )
-from spectramr.infrastructure.physics.degradations.catalogue.multislice_crosstalk import (
-    neighbour_saturation,
-)
 from spectramr.infrastructure.physics.scanner_presets import FASTMRI_3T
 
 from .invariants import GEOMETRIES, assert_axis_invariants
@@ -55,7 +52,6 @@ def test_saturation_is_the_analytic_gaussian_overlap_with_anisotropic_voxels():
     # voxel (6, 1, 1) mm with 4 mm slices: a 2 mm gap; theta 1 gives sigma = thk/2 = 2 mm.
     s = _saturation(pitch=6.0, thickness=4.0, sigma=2.0)
     assert 0.02 < s < 0.6
-    assert neighbour_saturation(4.0 / 6.0, 2.0 / 6.0) == pytest.approx(s, abs=1e-6)
     # Two interleaved slices are TR/2 apart, so each keeps exp(-TR/(2 T1)) of the saturation.
     out = apply_degradation(NAME, _ones(), 1.0, geometry=_geom(), tr_ms=500.0, t1_ms=1000.0)
     expected = 1.0 - s * math.exp(-0.5 * 0.5 / 1.0)

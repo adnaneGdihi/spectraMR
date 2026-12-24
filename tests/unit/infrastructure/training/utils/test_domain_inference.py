@@ -34,6 +34,7 @@ Only ``model_fields_set`` separates a declaration from a default.
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -41,12 +42,16 @@ import pytest
 import torch
 
 from spectramr.config.settings import TrainingSettings
+from spectramr.data.dataset_type_domains import DATASET_TYPE_SIGNAL_DOMAINS
 from spectramr.infrastructure.training.utils.domain_inference import (
+    IMAGE_DATASET_TYPES,
     IMAGE_DOMAIN_COIL_MODES,
     infer_output_domain,
     loader_serves_kspace,
+    loss_inverts_kspace_target,
     metric_transform_produced_image,
     needs_ifft_for_visualization,
+    registered_output_domain,
     resolve_output_domain,
 )
 from tests.utils.corpus import tracked_yamls
@@ -108,9 +113,9 @@ def test_kspace_normalization_marks_targets_as_kspace() -> None:
     """``processing.enable_kspace_normalization`` drives the k-space decision.
 
     Read flat as ``data.normalize_kspace`` it defaulted to ``False`` forever, so
-    an image-``dataset_type`` arm that normalises k-space was misclassified.
+    an unannotated-``dataset_type`` arm that normalises k-space was misclassified.
     """
-    config = _config(dataset_type="nifti_paired", normalize_kspace=True)
+    config = _config(dataset_type="npy_slice", normalize_kspace=True)
 
     assert config.data.processing.enable_kspace_normalization is True
     assert infer_output_domain(config) == "kspace"
@@ -118,17 +123,34 @@ def test_kspace_normalization_marks_targets_as_kspace() -> None:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("declared", ["image", "kspace"])
-def test_data_domain_output_declaration_wins_over_the_heuristic(declared: str) -> None:
-    """P4 reads ``data.domain.output``; flat ``data.output_domain`` is retired.
+@pytest.mark.parametrize("dataset_type", sorted(IMAGE_DATASET_TYPES))
+def test_an_image_dataset_never_serves_kspace(dataset_type: str) -> None:
+    """Its k-space normalisation touches only k-space keys it never creates.
 
-    Declared ``image`` against ``dataset_type: kspace`` is the discriminating
-    case -- the P6 heuristic would answer ``kspace``, so a passing assertion
-    here proves P4 ran at all.
+    15 inprogress arms (nifti_paired, image, oracle_bssfp, synthetic) normalised
+    k-space and were reported as serving it, so their image targets were IFFT'd.
     """
-    config = _config(dataset_type="kspace", output_domain=declared)
+    config = _config(dataset_type=dataset_type, normalize_kspace=True, output_domain="kspace")
 
-    assert infer_output_domain(config) == declared
+    assert loader_serves_kspace(config) is False
+    assert needs_ifft_for_visualization(config)[1] is False
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("dataset_type", ["kspace", "m4raw", "bart_kspace", "ismrmrd_kspace"])
+def test_a_kspace_dataset_with_normalisation_still_serves_kspace(dataset_type: str) -> None:
+    """The mirror case: the image-type guard must not swallow a real k-space loader."""
+    assert loader_serves_kspace(_config(dataset_type=dataset_type, normalize_kspace=True))
+
+
+@pytest.mark.unit
+def test_image_dataset_types_are_derived_from_the_data_layer_table() -> None:
+    """Every image-only row of the signal-domain table is covered; no k-space row is."""
+    image_rows = {t for t, d in DATASET_TYPE_SIGNAL_DOMAINS.items() if "kspace" not in d}
+    kspace_rows = set(DATASET_TYPE_SIGNAL_DOMAINS) - image_rows
+
+    assert image_rows <= IMAGE_DATASET_TYPES
+    assert not kspace_rows & IMAGE_DATASET_TYPES
 
 
 @pytest.mark.unit
@@ -247,9 +269,15 @@ def test_declared_kspace_output_still_yields_to_an_image_coil_mode() -> None:
 @pytest.mark.unit
 def test_defaulted_domain_output_does_not_count_as_kspace() -> None:
     """``domain.output`` defaults to ``'image'``; only a declaration may flip the answer."""
-    config = _config(dataset_type="m4raw", normalize_kspace=False)
+    config = _config(dataset_type="npy_slice", normalize_kspace=False)
 
     assert loader_serves_kspace(config) is False
+
+
+@pytest.mark.unit
+def test_m4raw_serves_kspace_with_normalisation_off() -> None:
+    """The k-space dataset types come from the data layer, not a two-name literal."""
+    assert loader_serves_kspace(_config(dataset_type="m4raw", normalize_kspace=False)) is True
 
 
 @pytest.mark.unit
@@ -336,17 +364,12 @@ def test_a_non_tensor_result_does_not_raise() -> None:
     assert metric_transform_produced_image(object(), object()) is True
 
 
-class TestDeclarationsOutrankLegacyTables:
-    """``data.domain.output`` beats the hardcoded model-name sets (#986).
+class TestLoaderDomainIsNotAGeneratorTier:
+    """``data.domain.output`` states the loader's output, not the generator's.
 
-    The two were the other way round: a table of model names decided the output
-    domain even when the arm declared it. That is the shape #977 found one tier
-    up and #937 found downstream -- a mechanism speaking for a model other than
-    the one configured.
-
-    Measured over all 725 loadable arms in ``experiments/``, the swap changes 0
-    verdicts, so these tests are the only thing that exercises it. Without them
-    the reorder is unobservable and free to be undone.
+    It was tier 3 of the generator cascade and decided 0 of 1228 inprogress arms;
+    it now feeds ``loader_serves_kspace`` only, so a registry-silent model in a
+    legacy table keeps the table's answer whatever the loader declares.
     """
 
     @staticmethod
@@ -359,23 +382,27 @@ class TestDeclarationsOutrankLegacyTables:
             physics=None,
         )
 
-    def test_declared_image_beats_the_kspace_legacy_set(self):
-        from spectramr.infrastructure.training.utils.domain_inference import (
-            KNOWN_KSPACE_OUTPUT_MODELS,
-            infer_output_domain,
-        )
-
-        legacy_kspace = sorted(KNOWN_KSPACE_OUTPUT_MODELS)[0]
-        assert infer_output_domain(self._cfg(legacy_kspace, "image")) == "image"
-
-    def test_declared_kspace_beats_the_image_legacy_set(self):
+    def test_declared_kspace_loader_leaves_the_image_legacy_set_deciding(self):
         from spectramr.infrastructure.training.utils.domain_inference import (
             KNOWN_IMAGE_OUTPUT_MODELS,
-            infer_output_domain,
+            registered_output_domain,
+            resolve_output_domain,
         )
 
         legacy_image = sorted(KNOWN_IMAGE_OUTPUT_MODELS)[0]
-        assert infer_output_domain(self._cfg(legacy_image, "kspace")) == "kspace"
+        assert registered_output_domain(legacy_image) is None
+        decision = resolve_output_domain(self._cfg(legacy_image, "kspace"))
+        assert (decision.domain, decision.tier) == ("image", 4)
+        assert not decision.declared
+
+    def test_declared_image_loader_leaves_the_kspace_legacy_set_deciding(self):
+        from spectramr.infrastructure.training.utils.domain_inference import (
+            KNOWN_KSPACE_OUTPUT_MODELS,
+            resolve_output_domain,
+        )
+
+        decision = resolve_output_domain(self._cfg(sorted(KNOWN_KSPACE_OUTPUT_MODELS)[0], "image"))
+        assert (decision.domain, decision.tier) == ("kspace", 4)
 
     def test_the_legacy_set_still_answers_when_nothing_is_declared(self):
         """The reorder must not disable tier 4, only rank it."""
@@ -395,7 +422,7 @@ class TestDeclarationsOutrankLegacyTables:
         assert infer_output_domain(cfg) == "kspace"
 
     def test_model_target_domain_still_outranks_both(self):
-        """Tier 1 is unmoved; the swap is strictly between 3 and 4."""
+        """Tier 1 still outranks the legacy tables."""
         from types import SimpleNamespace
 
         from spectramr.infrastructure.training.utils.domain_inference import (
@@ -493,7 +520,7 @@ class TestTheKspaceToImageBridgeHasAnOwner:
 
 @pytest.mark.unit
 def test_a_loader_heuristic_is_not_reported_as_a_declaration() -> None:
-    """P6 (the loader serves k-space) guesses; ``_save_output`` must not raise on a guess."""
+    """P6 (the loader serves k-space) guesses; the infer output step must not raise on a guess."""
     decision = resolve_output_domain(_config(dataset_type="kspace", coil_processing_mode="svd"))
 
     assert (decision.domain, decision.tier, decision.declared) == ("kspace", 6, False)
@@ -510,3 +537,98 @@ def test_a_target_domain_declaration_is_reported_as_one() -> None:
 
     assert (decision.domain, decision.tier, decision.declared) == ("kspace", 1, True)
     assert infer_output_domain(config) == decision.domain
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("declared", ["complex", "k-space", ""])
+def test_a_target_domain_naming_no_domain_refuses(declared: str) -> None:
+    """Non-negotiable 3: the declaration refuses instead of falling to the registry or a guess."""
+    from spectramr.domain.exceptions import ConfigurationError
+
+    config = SimpleNamespace(
+        data=DataConfigStub(dataset_type="kspace"),
+        model=SimpleNamespace(model_type="kspace_cold_diffusion", target_domain=declared),
+        physics=None,
+    )
+    with pytest.raises(ConfigurationError, match="is not an output domain"):
+        resolve_output_domain(config)
+
+
+@pytest.mark.unit
+def test_a_loss_inverts_only_a_raw_kspace_target_the_loader_really_serves() -> None:
+    """``rss_image`` already delivers an image, and other k-space types declare a chain."""
+    assert loss_inverts_kspace_target(_config(dataset_type="kspace")) is True
+    assert (
+        loss_inverts_kspace_target(_config(dataset_type="kspace", coil_processing_mode="rss_image"))
+        is False
+    )
+    assert loss_inverts_kspace_target(_config(dataset_type="m4raw", output_domain="kspace")) is False
+
+
+@pytest.mark.parametrize(
+    ("dataset_type", "coil_mode", "expected"),
+    [
+        ("nifti_paired", "none", True),
+        ("oracle_bssfp", "none", True),  # complex images: still no k-space to invert
+        ("kspace", "rss_image", True),
+        ("m4raw", "none", False),
+        ("synthetic", "none", False),  # unannotated: the data layer vouches for nothing
+    ],
+)
+def test_an_image_only_loader_is_one_that_never_materialises_kspace(
+    dataset_type: str, coil_mode: str, expected: bool
+) -> None:
+    from spectramr.infrastructure.training.utils.domain_inference import loader_serves_only_images
+
+    config = SimpleNamespace(
+        data=SimpleNamespace(
+            dataset_type=dataset_type, coils=SimpleNamespace(processing_mode=coil_mode)
+        )
+    )
+    assert loader_serves_only_images(config) is expected
+
+
+#: Names sharing a MODEL_REGISTRY entry with a P4 set member but missing from that set:
+#: the same class, a different legacy verdict. Shrink-only; a renamed arm must not move.
+_KNOWN_P4_GAPS = frozenset(
+    {
+        ("image", "enhanced_deep_unet"),
+        ("image", "enhanced_unet"),
+        ("image", "d2_mamba"),
+        ("kspace", "causal_transformer"),
+    }
+)
+
+
+def _p4_gaps() -> set[tuple[str, str]]:
+    from spectramr.infrastructure.training.utils import domain_inference as di
+    from spectramr.models.init_registry import populate_model_registry
+    from spectramr.models.registry import MODEL_REGISTRY
+
+    populate_model_registry()
+    gaps = set()
+    for domain, names in (
+        ("image", di.KNOWN_IMAGE_OUTPUT_MODELS),
+        ("kspace", di.KNOWN_KSPACE_OUTPUT_MODELS),
+    ):
+        for name in names & set(MODEL_REGISTRY):
+            entry = MODEL_REGISTRY[name]
+            gaps |= {(domain, k) for k, v in MODEL_REGISTRY.items() if v is entry} - {
+                (domain, n) for n in names
+            }
+    return gaps
+
+
+def test_every_spelling_of_a_p4_model_gets_the_same_legacy_verdict() -> None:
+    """standard_unet and configurable_unet are one class; renaming an arm keeps its domain."""
+    gaps = _p4_gaps()
+    assert ("image", "configurable_unet") not in gaps
+    assert gaps <= _KNOWN_P4_GAPS, f"new P4 gap(s): {sorted(gaps - _KNOWN_P4_GAPS)}"
+    assert not _KNOWN_P4_GAPS - gaps, f"closed gap(s), drop them: {sorted(_KNOWN_P4_GAPS - gaps)}"
+
+
+def test_a_registry_that_cannot_be_imported_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unimportable registry is refused, never read as "unregistered" (non-negotiable 3)."""
+    monkeypatch.setitem(sys.modules, "spectramr.models.registry", None)
+    with pytest.raises(ImportError, match=r"spectramr\.models\.registry"):
+        registered_output_domain("unet")

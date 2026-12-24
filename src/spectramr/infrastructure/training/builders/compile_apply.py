@@ -10,12 +10,6 @@ Compilation failure raises. It used to be wrapped in a blanket
 ``compile_model: true`` arm ran to completion, reported success, and had never
 been compiled — the arm was simply slower than its own provenance claimed
 (#619 F2). ``compile.enabled: false`` is how you ask for eager.
-
-Two dormant modules still carry the opposite policy —
-``infrastructure/services/model_compilation_service.py`` and
-``infrastructure/performance_optimizer.py`` both set
-``torch._dynamo.config.suppress_errors`` and return the uncompiled model. Harvest
-their shape if useful; never their failure handling.
 """
 
 from __future__ import annotations

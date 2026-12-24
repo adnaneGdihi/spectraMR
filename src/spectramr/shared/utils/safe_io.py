@@ -7,8 +7,14 @@ weights_only when available (PyTorch >= 2.1).
 
 from __future__ import annotations
 
+import fcntl
+import json
 import os
-from collections.abc import Callable
+import socket
+import uuid
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -59,75 +65,80 @@ def safe_torch_load(
     return torch.load(normalized, **kwargs)
 
 
+def _split_suffix(name: str) -> tuple[str, str]:
+    """Split a file name into (stem, suffix); a ``.gz`` keeps its inner extension (``.nii.gz``)."""
+    stem, ext = os.path.splitext(name)
+    if ext == ".gz":
+        inner, inner_ext = os.path.splitext(stem)
+        if inner_ext:
+            return inner, inner_ext + ext
+    return stem, ext
+
+
+def _temp_sibling(path: Path) -> Path:
+    """A unique hidden sibling of ``path`` that keeps its suffix, so suffix dispatch still works."""
+    stem, suffix = _split_suffix(path.name)
+    host = socket.gethostname().split(".")[0]
+    return path.with_name(f".{stem}.{host}.{os.getpid()}.{uuid.uuid4().hex}{suffix}")
+
+
+def _fsync_file(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def atomic_publish(filepath: str | os.PathLike[str], write: Callable[[str], None]) -> None:
-    """Publish a file atomically: ``write`` fills a temp file, then it is renamed over.
+    """Publish a file atomically: ``write`` fills a temp file, which is fsynced and renamed over.
 
     A writer killed mid-write (SIGKILL, wall-clock limit, OOM) would otherwise leave a
     truncated file that passes every existence check and fails only when read, often
     days later. The rename is atomic on POSIX within one filesystem, so a reader sees
-    the previous file or the new one, never half of one.
+    the previous file or the new one, never half of one. The temp name is unique per
+    call (host, pid, uuid), so concurrent writers never share one.
 
     Args:
         filepath: Target path. Its parent is created if missing.
-        write: Called with the temp path; must write the complete file there.
+        write: Called with the temp path; must write the complete file there. The temp
+            path has the target's suffix, so writers that dispatch on it (``nib.save``,
+            ``np.savez``) behave as they would on the target.
 
     Raises:
-        Exception: Whatever ``write`` raised, after the temp file is removed.
+        BaseException: Whatever ``write`` raised, after the temp file is removed.
     """
-    import tempfile
-    from pathlib import Path
-
     path = Path(filepath)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp_name = None
+    temp = _temp_sibling(path)
     try:
-        with tempfile.NamedTemporaryFile(dir=str(path.parent), delete=False, suffix=".tmp") as tf:
-            temp_name = tf.name
-        write(temp_name)
-        os.replace(temp_name, path)
-    except Exception:
-        if temp_name and os.path.exists(temp_name):
-            os.remove(temp_name)
+        write(str(temp))
+        _fsync_file(temp)
+        os.replace(temp, path)
+    except BaseException:
+        temp.unlink(missing_ok=True)
         raise
 
 
-def atomic_save_torch(obj: Any, filepath: str | os.PathLike[str]) -> None:
-    """``torch.save`` through :func:`atomic_publish`."""
-    atomic_publish(filepath, lambda temp: torch.save(obj, temp))
+@contextmanager
+def exclusive_lock(path: str | os.PathLike[str]) -> Iterator[None]:
+    """Hold an exclusive ``flock`` on ``path`` (created if absent) for the block."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
 
 
 def atomic_save_json(data: Any, filepath: str | os.PathLike[str]) -> None:
-    """Save JSON data atomically to prevent corruption on crash.
+    """Save JSON data atomically through :func:`atomic_publish`.
 
-    [FORENSIC FIX] Uses write-to-temp + atomic-rename pattern.
-    If process crashes during json.dump, the temp file is left behind
-    but the original file remains intact.
-
-    Args:
-        data: JSON-serializable data to save
-        filepath: Target file path
+    If the process dies during ``json.dump`` the previous file is left intact.
     """
-    import json
-    import tempfile
-    from pathlib import Path
 
-    path = Path(filepath)
-    parent = path.parent
-    parent.mkdir(parents=True, exist_ok=True)
-
-    temp_name = None
-    try:
-        # Write to temp file in same directory (ensures same filesystem for atomic rename)
-        with tempfile.NamedTemporaryFile(
-            mode="w", dir=str(parent), delete=False, suffix=".tmp"
-        ) as tf:
+    def write(temp: str) -> None:
+        with open(temp, "w") as tf:
             json.dump(data, tf, indent=2)
-            temp_name = tf.name
 
-        # Atomic rename (POSIX guarantees atomicity on same filesystem)
-        os.replace(temp_name, path)
-    except Exception as e:
-        # Clean up temp file on error
-        if temp_name and os.path.exists(temp_name):
-            os.remove(temp_name)
-        raise e
+    atomic_publish(filepath, write)

@@ -58,8 +58,7 @@ class DCMode(str, Enum):
 
 
 @register_sampler(
-    name="physics_guided",
-    aliases=["physics_guided_reverse", "PhysicsGuidedReverseSampler"],
+    name="physics_guided"
 )
 class PhysicsGuidedReverseSampler(nn.Module):
     """Composable DC-projected reverse step for diffusion MRI reconstruction.
@@ -116,7 +115,7 @@ class PhysicsGuidedReverseSampler(nn.Module):
         measured_kspace: torch.Tensor,
         mask: torch.Tensor,
         sensitivity_maps: torch.Tensor | None = None,
-        is_kspace_domain: bool = False,
+        is_kspace_domain: bool | None = None,
     ) -> torch.Tensor:
         """Apply DC projection to a diffusion reverse-step prediction.
 
@@ -131,24 +130,7 @@ class PhysicsGuidedReverseSampler(nn.Module):
             is_kspace_domain: If True, x_pred is already in k-space domain.
 
         Returns:
-            DC-projected prediction, same shape and format as x_pred.
-
-        forward method for PhysicsGuidedReverseSampler.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x_pred (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            measured_kspace (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            sensitivity_maps (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            is_kspace_domain (bool): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            DC-projected prediction, same shape and format as x_pred."""
         if self.dc_mode == DCMode.GRADIENT:
             return self._gradient_dc(
                 x_pred, measured_kspace, mask, sensitivity_maps, is_kspace_domain

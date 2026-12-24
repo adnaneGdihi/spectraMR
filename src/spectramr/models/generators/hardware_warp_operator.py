@@ -62,7 +62,6 @@ class HardwareWarpOperator(nn.Module, IGenerator):
         in_channels: int = 1,
         out_channels: int = 1,
         artifact_path: str | None = None,
-        **kwargs: Any,
     ) -> None:
         super().__init__()
         self._in_channels, self._out_channels = int(in_channels), int(out_channels)

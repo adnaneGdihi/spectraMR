@@ -19,41 +19,96 @@ from spectramr.config.schemas.base import (
 )
 from spectramr.config.schemas.certification import CertificationConfigSchema
 from spectramr.config.schemas.checkpoint import CheckpointConfigSchema
-from spectramr.config.schemas.compression import CompressionExportConfigSchema
+from spectramr.config.schemas.child_node import child_params
+from spectramr.config.schemas.coil_basis_rules import (
+    FULL_REFERENCE_UNPAIRED,
+    SUBSET_BACKBONE_NOT_COIL_AGNOSTIC,
+    SUBSET_UNWHITENED,
+    WHITENED_SOURCE_UNWHITENED,
+    WHITENING_OUTSIDE_KSPACE_COLD_DIFFUSION,
+    WHITENING_WITH_RAW_SOURCE,
+    coil_basis_facts,
+    coil_basis_refusals,
+    run_declarations,
+)
 from spectramr.config.schemas.data import DataConfigSchema
 from spectramr.config.schemas.early_stopping import EarlyStoppingConfigSchema
 from spectramr.config.schemas.ema import EMAConfigSchema
+from spectramr.config.schemas.loader_mask_rules import loader_builds_line_mask
 from spectramr.config.schemas.logging import LoggingConfigSchema
 from spectramr.config.schemas.loss import LossConfigSchema
-from spectramr.config.schemas.loss_logging import LossLoggingConfigSchema
+from spectramr.config.schemas.loss_logging import (
+    LossLoggingConfigSchema,
+    resolve_loss_row_every,
+)
 from spectramr.config.schemas.loss_schedule import LossScheduleConfigSchema
 from spectramr.config.schemas.metrics import MetricsConfigSchema
-from spectramr.config.schemas.model import ModelConfigSchema
+from spectramr.config.schemas.model import (
+    COIL_AGNOSTIC_BACKBONES,
+    ModelConfigSchema,
+    is_kspace_cold_diffusion,
+)
 from spectramr.config.schemas.mrf import MRFConfigSchema
 
 # objectives import removed in v6.0 - deprecated section no longer supported
 from spectramr.config.schemas.optimization import OptimizationConfigSchema
-from spectramr.config.schemas.physics import PhysicsConfigSchema
+from spectramr.config.schemas.physics import DEFAULT_DC_NOISE_SIGMA_SOURCE, PhysicsConfigSchema
 from spectramr.config.schemas.plugins import PluginsConfigSchema
 from spectramr.config.schemas.renames import (
     ROOT,
-    fold_renamed_keys,
     folded_input_keys,
     folded_input_paths,
     reject_renamed_keys,
 )
 from spectramr.config.schemas.reporting import ReportingSettings
+from spectramr.config.schemas.residual_sampling import (
+    residual_calibrating,
+    residual_mode,
+    reverse_is_stochastic,
+)
 from spectramr.config.schemas.run import (
     CONFIG_VERSION_NOT_AUTHORED_HERE,
     RunConfigSchema,
 )
 from spectramr.config.schemas.training.base import TrainingStrategyConfigSchema
-from spectramr.config.schemas.training.privacy import PrivacyConfig
-from spectramr.config.schemas.validation import ValidationConfigSchema
-from spectramr.config.schemas.workflow import WorkflowConfigSchema
 from spectramr.config.schemas.training.levy_denoising import reads_levy_denoising
+from spectramr.config.schemas.training.privacy import PrivacyConfig
+from spectramr.config.schemas.validation import ValidationConfigSchema, refuse_sharded_validation
+from spectramr.config.schemas.workflow import WorkflowConfigSchema
 
 logger = logging.getLogger(__name__)
+
+
+def _configured_validation_metrics(settings: Any) -> set[str]:
+    """Metric names the arm declares under ``validation.scoring.compute`` and ``metrics.compute``."""
+    names: set[str] = set()
+    scoring = getattr(getattr(settings, "validation", None), "scoring", None)
+    for listed in (
+        getattr(scoring, "compute", None),
+        getattr(getattr(settings, "metrics", None), "compute", None),
+    ):
+        if isinstance(listed, dict):
+            names.update(k for k, on in listed.items() if on)
+        elif listed:
+            names.update(str(getattr(m, "name", m)) for m in listed)
+    return names
+
+
+def _heldout_judge_names() -> set[str]:
+    """Names that read the held-out repetitions: the judge, its composites, the input-noise gain."""
+    from spectramr.core.metrics.heldout_ring_judge import HELDOUT_RING_METRICS
+    from spectramr.core.metrics.heldout_selector import COMPOSITES
+    from spectramr.core.metrics.input_noise_gain import INPUT_NOISE_GAIN_METRICS
+
+    judged = set(HELDOUT_RING_METRICS) | set(COMPOSITES) | _sampler_judge_names()
+    return judged | set(INPUT_NOISE_GAIN_METRICS)
+
+
+def _sampler_judge_names() -> set[str]:
+    """The held-out sampler judge's names (members of a residual sampler, not one mean)."""
+    from spectramr.core.metrics.heldout_sampler_judge import SAMPLER_JUDGE_METRICS
+
+    return set(SAMPLER_JUDGE_METRICS)
 
 
 def _bind_config_version(data: dict[str, Any], version: str | None) -> dict[str, Any]:
@@ -178,7 +233,7 @@ class TrainingSettings(BaseSettings):  # type: ignore[misc]
         description="Loss configuration (SSOT for all lambda weights and enable flags)",
     )
     logging: LoggingConfigSchema
-    metrics: MetricsConfigSchema | None = Field(default_factory=MetricsConfigSchema)
+    metrics: MetricsConfigSchema = Field(default_factory=MetricsConfigSchema)
     # Optional block: a config that omits ``checkpoint:`` still gets a usable
     # default (every sub-field is defaulted) so the DI container build does not
     # abort. Mirrors the ``metrics`` field above. The whole mrixfields2026
@@ -271,13 +326,6 @@ class TrainingSettings(BaseSettings):  # type: ignore[misc]
             "V.3 validation badge). See spectramr.config.schemas.certification."
         ),
     )
-    compression: CompressionExportConfigSchema | None = Field(
-        default=None,
-        description=(
-            "Post-training network compression export (pruning / weight quantization), "
-            "re-scored on the validation pass. See spectramr.config.schemas.compression."
-        ),
-    )
     parallel: ParallelismConfigSchema | None = Field(
         default=None,
         description=(
@@ -356,10 +404,6 @@ class TrainingSettings(BaseSettings):  # type: ignore[misc]
     __folded_input_keys__ = folded_input_keys(ROOT)
     __folded_input_paths__ = folded_input_paths(ROOT)
 
-    _fold_renamed_root = model_validator(mode="before")(
-        classmethod(fold_renamed_keys(ROOT))  # type: ignore[arg-type]
-    )
-
     @model_validator(mode="after")
     def _warn_on_deprecated_top_level_blocks(self) -> "TrainingSettings":
         """Emit a runtime ``DeprecationWarning`` for deprecated top-level blocks.
@@ -382,6 +426,138 @@ class TrainingSettings(BaseSettings):  # type: ignore[misc]
                 "YAMLs under extra='forbid'.",
                 DeprecationWarning,
                 stacklevel=2,
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _loss_rows_ride_the_log_cadence(self) -> "TrainingSettings":
+        """Refuse a ``loss_logging.frequency`` the logged steps cannot honour."""
+        resolve_loss_row_every(self.loss_logging, self.logging.intervals.log)
+        return self
+
+    @model_validator(mode="after")
+    def _sharded_validation_needs_a_local_forward(self) -> "TrainingSettings":
+        """Refuse validation sharding under FSDP or ZeRO-3, whose forward is a collective."""
+        par = self.parallel
+        strategy = par.strategy if par is not None else "none"
+        stage = par.deepspeed.zero_stage if par is not None else None
+        shard = True if self.validation is None else self.validation.loader.shard_across_ranks
+        refuse_sharded_validation(strategy, stage, shard)
+        return self
+
+    @model_validator(mode="after")
+    def _whitened_noise_source_iff_whitened_coils(self) -> "TrainingSettings":
+        """``noise_sigma_source: whitened`` and ``data.coils.whitening.enabled`` come together.
+
+        ``whitened`` sets the DC noise level to ``1 / kspace_scale``, true only of whitened
+        k-space; any other source on whitened k-space reads a level in the wrong basis.
+        ``coil_basis_facts`` resolves the source as ``dc_settings.resolve_effective_dc`` does.
+        """
+        source = run_declarations(self).noise_sigma_source
+        refused = coil_basis_refusals(coil_basis_facts(self))
+        if WHITENED_SOURCE_UNWHITENED in refused:
+            raise ValueError(
+                "physics.data_consistency.noise_sigma_source: whitened is unit noise per coil, "
+                "which only whitened k-space has; set data.coils.whitening.enabled: true."
+            )
+        if WHITENING_WITH_RAW_SOURCE in refused:
+            raise ValueError(
+                "data.coils.whitening.enabled serves whitened k-space, whose noise level is "
+                f"1 / kspace_scale; physics.data_consistency.noise_sigma_source={source!r} "
+                "would describe the raw basis. Set noise_sigma_source: whitened."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _coil_whitening_needs_kspace_cold_diffusion(self) -> "TrainingSettings":
+        """Only k-space cold-diffusion validation maps whitened k-space back to raw coils.
+
+        Any other strategy would train, select and report in the whitened basis while its
+        debug snapshot shows raw coils.
+        """
+        if WHITENING_OUTSIDE_KSPACE_COLD_DIFFUSION in coil_basis_refusals(coil_basis_facts(self)):
+            raise ValueError(
+                "data.coils.whitening.enabled is scored in raw coils only by k-space cold "
+                f"diffusion; model.model_type={self.model.model_type!r} would be scored in the "
+                "whitened basis."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _declared_cohort_needs_its_model(self) -> "TrainingSettings":
+        """``workflow.cohort: kspace_filling`` names an arm whose model is ``kspace_cold_diffusion``."""
+        cohort = self.workflow.cohort if self.workflow is not None else None
+        if cohort is not None and self.model.model_type != "kspace_cold_diffusion":
+            raise ValueError(
+                f"workflow.cohort: {cohort.value} is the k-space filling cohort, whose arms are "
+                f"model.model_type: kspace_cold_diffusion; this arm has "
+                f"model.model_type={self.model.model_type!r}. Remove workflow.cohort or change the model."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _coil_subset_needs_a_coil_agnostic_backbone(self) -> "TrainingSettings":
+        """Coil dropout and ``eval_keep`` zero coils; only a ``coil_agnostic`` backbone is exact.
+
+        A zeroed coil is a removed coil only where the backbone keeps a padded coil at zero
+        and the DC noise level is per coil. The committed level is a four-coil mean and
+        ``estimate`` averages measured power over every coil, zeroed ones included, so
+        whitening (``noise_sigma_source: whitened``) is required.
+        """
+        refused = coil_basis_refusals(coil_basis_facts(self))
+        if SUBSET_UNWHITENED in refused:
+            raise ValueError(
+                "data.coils.dropout / eval_keep need data.coils.whitening.enabled (with "
+                "noise_sigma_source: whitened): a committed or estimated noise level averages "
+                "over the zeroed coils."
+            )
+        # An absent backbone_type is the generator's default, which is not coil-agnostic.
+        backbone_type = run_declarations(self).backbone_type
+        if SUBSET_BACKBONE_NOT_COIL_AGNOSTIC in refused:
+            raise ValueError(
+                "data.coils.dropout / eval_keep zero dropped coils at a fixed coil count, which "
+                f"only a coil_agnostic backbone keeps exact; backbone_type={backbone_type!r} "
+                f"is not one of {sorted(COIL_AGNOSTIC_BACKBONES)}."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _full_coil_reference_needs_the_sense_adjoint(self) -> "TrainingSettings":
+        """``eval_keep_reference: full`` pairs a coverage-normalised SENSE adjoint of one sample."""
+        run = run_declarations(self)
+        if not run.eval_keep_full:
+            return self
+        transform = run.output_transform
+        if FULL_REFERENCE_UNPAIRED in coil_basis_refusals(coil_basis_facts(self)):
+            raise ValueError(
+                "data.coils.eval_keep_reference: full scores the image metrics against the "
+                "full-coil target through the SENSE adjoint; validation.scoring."
+                f"output_transform={transform!r} has no such pairing. Set it to "
+                "ifft_sense_adjoint, or eval_keep_reference: subset."
+            )
+        samples = 1 if self.validation is None else self.validation.sampling.ensemble_samples
+        if samples > 1:
+            raise ValueError(
+                "data.coils.eval_keep_reference: full pairs the full-coil target with a single "
+                f"prediction; validation.sampling.ensemble_samples={samples} scores an ensemble "
+                "spread it has no pairing for. Set ensemble_samples: 1, or eval_keep_reference: "
+                "subset."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _kept_measurement_needs_the_loader_mask(self) -> "TrainingSettings":
+        """``data.coils.keep_measurement`` keeps the loader's masked k-space, so the loader must mask."""
+        if self.data.coils.keep_measurement == "off":
+            return self
+        acceleration = 1.0 if self.undersampling is None else self.undersampling.base_acceleration
+        twin = self.physics is not None and bool(self.physics.digital_twin.apply_as_transform)
+        if not loader_builds_line_mask(acceleration, self.data.trajectory, twin):
+            raise ValueError(
+                "data.coils.keep_measurement keeps the loader's masked multi-coil k-space, and "
+                f"this arm builds no loader mask (data.trajectory={self.data.trajectory!r}, "
+                f"undersampling.base_acceleration={acceleration}, digital twin transform={twin}). "
+                "It needs data.trajectory: cartesian and base_acceleration > 1 without the twin."
             )
         return self
 
@@ -442,7 +618,7 @@ class TrainingSettings(BaseSettings):  # type: ignore[misc]
                 f"model.model_kwargs.sampler_sigma={raw_sigma!r} is not a number, so "
                 f"validation.sampling.ensemble_samples={n} cannot be honoured."
             ) from exc
-        if not sigma > 0:
+        if not reverse_is_stochastic(sigma, sampling):
             raise ValueError(
                 f"validation.sampling.ensemble_samples={n} needs a stochastic reverse "
                 f"sampler, but model.model_kwargs.sampler_sigma resolves to {sigma!r}: "
@@ -450,6 +626,91 @@ class TrainingSettings(BaseSettings):  # type: ignore[misc]
                 "model.model_kwargs.sampler_sigma > 0 (and refit any trust calibration "
                 "at that sigma), or leave ensemble_samples at 1."
             )
+        return self
+
+    @model_validator(mode="after")
+    def _residual_sampler_preconditions(self) -> "TrainingSettings":
+        """Refuse a Stage A residual where its draw or its judge would not mean what it says.
+
+        The residual is drawn around ONE deterministic single-call mean, with the measured
+        noise level of a committed or whitened source, on linear k-space, and is judged
+        against the held-out repetitions; each condition below is one of those facts. Its
+        calibration pass fits around the same mean, so it is held to the same conditions.
+        """
+        sampling = getattr(self.validation, "sampling", None)
+        mode = residual_mode(sampling)
+        calibrating = residual_calibrating(sampling)
+        if mode == "none" and not calibrating:
+            return self
+        what = (
+            "validation.sampling.residual.calibrate"
+            if calibrating
+            else f"validation.sampling.residual.mode={mode!r}"
+        )
+        model_kwargs = getattr(self.model, "model_kwargs", None) or {}
+        source = (
+            self.physics.data_consistency.noise_sigma_source
+            if self.physics is not None
+            else model_kwargs.get("dc_noise_sigma_source", DEFAULT_DC_NOISE_SIGMA_SOURCE)
+        )
+        refusals = [
+            (
+                is_kspace_cold_diffusion(getattr(self.model, "model_type", None)),
+                "is read only by kspace_cold_diffusion validation",
+            ),
+            (
+                model_kwargs.get("reverse_sampling_mode") == "single_call_dc",
+                "draws around the single-call mean: set model.model_kwargs."
+                "reverse_sampling_mode: single_call_dc",
+            ),
+            (
+                not float(model_kwargs.get("sampler_sigma", 0.0) or 0.0) > 0,
+                "draws around a deterministic mean: set model.model_kwargs.sampler_sigma to 0",
+            ),
+            (
+                calibrating or model_kwargs.get("sampler_seed") is not None,
+                "seeds member i at model.model_kwargs.sampler_seed + i: declare sampler_seed",
+            ),
+            (
+                not calibrating or bool(self.data.source.calibration_index_path),
+                "fits on the calibration split: declare data.source.calibration_index_path",
+            ),
+            (
+                bool(self.data.pairing.contrasts),
+                "is keyed by contrast name: declare data.pairing.contrasts (e.g. [T1, T2]; "
+                "FLAIR has two repetitions and cannot be calibrated)",
+            ),
+            (
+                self.undersampling is not None,
+                "draws per cascade rung, and without an undersampling block validation runs "
+                "the one rung-free pass: declare undersampling",
+            ),
+            (
+                self.validation is None or bool(self.validation.scoring.enable_image_metrics),
+                "is scored (and calibrated) in the metrics pass, which "
+                "validation.scoring.enable_image_metrics: false skips: set it to true",
+            ),
+            (
+                not bool(self.data.processing.enable_log_scaling),
+                "draws on linear k-space: set data.processing.enable_log_scaling: false",
+            ),
+            (
+                bool(getattr(sampling, "enable_multistep_cold", False)),
+                "runs on the cold sampler: set validation.sampling.enable_multistep_cold: true",
+            ),
+            (
+                bool(getattr(self.data, "emit_heldout_repetitions", False)),
+                "is judged against the held-out repetitions: set data.emit_heldout_repetitions: true",
+            ),
+            (
+                source in ("committed", "whitened"),
+                "gates and scales on the measured noise level: set physics.data_consistency."
+                f"noise_sigma_source to committed or whitened (got {source!r})",
+            ),
+        ]
+        for holds, why in refusals:
+            if not holds:
+                raise ValueError(f"{what} {why}.")
         return self
 
     @model_validator(mode="after")
@@ -461,11 +722,11 @@ class TrainingSettings(BaseSettings):  # type: ignore[misc]
         check in ``KSpaceColdDiffusionGenerator``.
         """
         model_kwargs = getattr(self.model, "model_kwargs", None) or {}
-        forward = float(model_kwargs.get("forward_noise_sigma", 0.0) or 0.0)
+        forward = float(child_params(model_kwargs, "process").get("forward_noise_sigma", 0.0) or 0.0)
         sampler = float(model_kwargs.get("sampler_sigma", 0.0) or 0.0)
         if forward > 0 and sampler > 0:
             raise ValueError(
-                "model.model_kwargs.forward_noise_sigma > 0 and model.model_kwargs.sampler_sigma > 0 "
+                "model.model_kwargs.process.params.forward_noise_sigma > 0 and model.model_kwargs.sampler_sigma > 0 "
                 "both inject reverse-trajectory noise; declare one."
             )
         return self
@@ -485,6 +746,45 @@ class TrainingSettings(BaseSettings):  # type: ignore[misc]
             raise ValueError(
                 f"training.tall_sr.lambda_locality={weight} requires model.model_type "
                 f"'tall_sr'; this arm declares {model_type!r}, which has no TALL traversal."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _heldout_judge_needs_the_kspace_seam(self) -> "TrainingSettings":
+        """Refuse the held-out judge where no strategy hands it its references.
+
+        Only cold k-space diffusion validation reads ``heldout_*`` off the batch and scores
+        the judge on per-coil k-space; anywhere else the knob is unread and a declared judge
+        metric raises at the first validation pass instead of at load.
+        """
+        names = _configured_validation_metrics(self)
+        # The prefix test keeps the metrics-package import off every other arm's load.
+        wants_judge = any(n.startswith(("ring_", "heldout_")) for n in names) and bool(
+            _heldout_judge_names() & names
+        )
+        sampler = sorted(_sampler_judge_names() & names) if wants_judge else []
+        if sampler and residual_mode(getattr(self.validation, "sampling", None)) == "none":
+            raise ValueError(
+                f"{sampler}: the sampler judge reads the members of a residual sampler; declare "
+                "validation.sampling.residual.mode (e.g. calibrated_gaussian), which draws them."
+            )
+        knob = bool(getattr(self.data, "emit_heldout_repetitions", False))
+        if not (knob or wants_judge):
+            return self
+        if not is_kspace_cold_diffusion(getattr(self.model, "model_type", None)):
+            what = "data.emit_heldout_repetitions" if knob else "a held-out judge metric"
+            raise ValueError(
+                f"{what} is read only by kspace_cold_diffusion validation, which hands the "
+                f"judge its held-out repetitions; model.model_type="
+                f"{getattr(self.model, 'model_type', None)!r} never does."
+            )
+        if wants_judge and not knob:
+            raise ValueError(
+                "a held-out judge metric (ring_heldout_slope_*, ring_unsupported_power_*, "
+                "ring_power_over_signal_*, heldout_slope_dev_unmeasured, ring_input_noise_gain_*, "
+                "the sampler judge ring_spread_ratio_* and its kin) is "
+                "declared without data.emit_heldout_repetitions: true, so validation would have "
+                "no held-out repetition to judge against or to run the model on."
             )
         return self
 
@@ -610,8 +910,7 @@ class TrainingSettings(BaseSettings):  # type: ignore[misc]
         #    shadowing it (spec §6.1; pitfall #9 — no silent fallback). The
         #    plugin import still runs BEFORE the model_type check below, so a
         #    config may legitimately name a model_type a plugin provides.
-        #    populate_model_registry is idempotent (modules are cached in
-        #    sys.modules), so the later call in step 1 is a cheap no-op.
+        #    Step 1 then finds a plugin-provided model_type in the populated registry.
         plugins_block = data.get("plugins")
         if not isinstance(plugins_block, dict):
             plugins_block = {}
@@ -632,59 +931,20 @@ class TrainingSettings(BaseSettings):  # type: ignore[misc]
                 len(plugin_paths),
             )
 
-        # 1. Validate model_type against registry
+        # 1. Validate model_type (manifest fast path; full population only on a miss or
+        #    with a plugin source -- see validate_model_type).
         model_type = data.get("model", {}).get("model_type")
         if model_type:
-            from spectramr.models.init_registry import populate_model_registry
-            from spectramr.models.registry import list_models
+            from spectramr.config.schemas.model_type_validation import validate_model_type
 
-            # Ensure the registry is fully populated. ``from_yaml`` runs on
-            # every config load (and the same config is loaded multiple times
-            # across audit/probe/train); ``populate_model_registry`` is now
-            # internally idempotent (see step 0), so the expensive
-            # ``pkgutil.walk_packages`` discovery walk runs once and is a cheap
-            # no-op on later calls.
-            # NB: do NOT gate this on ``MODEL_REGISTRY`` being empty — the
-            # registry is partially populated by eager ``@register_model``
-            # import side-effects before the walk runs, so an emptiness check
-            # would skip the walk and drop ~200 walk-only models plus all the
-            # compatibility aliases.
-            populate_model_registry()
-
-            registry = list_models()
-            if model_type not in registry:
-                # A model can be absent for two very different reasons: the name is
-                # genuinely wrong, or its module failed to import during discovery
-                # (a missing optional dep drops every @register_model inside it). The
-                # second case used to masquerade as the first — the CI audit rejected
-                # `neural_complex_sum`, which is registered and correct, purely because
-                # torchvision was absent and vf_reconstruction_generators never loaded.
-                # Say which one it is.
-                from spectramr.models.init_registry import get_registry_import_failures
-
-                failures = get_registry_import_failures()
-                detail = ""
-                if failures:
-                    lines = "\n".join(f"  - {mod}: {err}" for mod, err in sorted(failures.items()))
-                    detail = (
-                        f"\n\nNOTE: the model catalog is INCOMPLETE — {len(failures)} module(s) "
-                        f"failed to import during discovery, so any model they register is "
-                        f"missing from the list below. Fix the import first; '{model_type}' may "
-                        f"well be one of them:\n{lines}"
-                    )
-                raise ValueError(
-                    f"Invalid model_type: '{model_type}' in {source}. "
-                    f"Must be one of the registered models. "
-                    f"Available models: {list(registry.keys())}{detail}"
-                )
+            validate_model_type(model_type, source=source)
 
         # 2. Coil-processing config bridge (before schema construction).
         #   - derive: a legacy data.coil_processing_mode synthesizes the full
         #     4-axis block (merged — user-set sub-blocks win). No-op + silent
         #     when there is no legacy mode (~200 legacy YAMLs load unchanged).
-        #   - sync: a user-authored svd compression block back-fills the legacy
-        #     data.coil_processing_mode / num_virtual_coils for any code still
-        #     reading those during Phase 1.
+        #   - sync: the block derives data.coils.processing_mode (the block is the
+        #     single source); a declared mode that disagrees raises.
         from spectramr.config.schemas.loader import (
             _derive_coil_processing_from_legacy,
             _sync_coil_processing_to_legacy,

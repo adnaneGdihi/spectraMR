@@ -64,15 +64,6 @@ class SineLayer(nn.Module):
         is_first=False,
         omega_0=30,
     ):
-        """__init__.
-
-        Args:
-            in_features (Any): Description.
-            out_features (Any): Description.
-            bias (Any): Description.
-            is_first (Any): Description.
-            omega_0 (Any): Description.
-        """
         super().__init__()
         self.omega_0 = omega_0
         self.is_first = is_first
@@ -83,11 +74,6 @@ class SineLayer(nn.Module):
         self.init_weights()
 
     def init_weights(self):
-        """init_weights.
-
-        Returns:
-            Any: Description.
-        """
         with torch.no_grad():
             if self.is_first:
                 self.linear.weight.uniform_(-1 / self.in_features, 1 / self.in_features)
@@ -98,36 +84,10 @@ class SineLayer(nn.Module):
                 )
 
     def forward(self, input):
-        """forward.
-
-        Args:
-            input (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for SineLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            input (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return torch.sin(self.omega_0 * self.linear(input))
 
     def forward_with_intermediate(self, input):
         # For visualization of activation distributions
-        """forward_with_intermediate.
-
-        Args:
-            input (Any): Description.
-        Returns:
-            Any: Description.
-        """
         intermediate = self.omega_0 * self.linear(input)
         return torch.sin(intermediate), intermediate
 
@@ -145,17 +105,6 @@ class Siren(nn.Module):
         first_omega_0=30,
         hidden_omega_0=30.0,
     ):
-        """__init__.
-
-        Args:
-            in_features (Any): Description.
-            hidden_features (Any): Description.
-            hidden_layers (Any): Description.
-            out_features (Any): Description.
-            outermost_linear (Any): Description.
-            first_omega_0 (Any): Description.
-            hidden_omega_0 (Any): Description.
-        """
         super().__init__()
 
         self.net = []
@@ -201,25 +150,6 @@ class Siren(nn.Module):
         self.net = nn.Sequential(*self.net)
 
     def forward(self, coords):
-        """forward.
-
-        Args:
-            coords (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for Siren.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            coords (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         coords = (
             coords.clone().detach().requires_grad_(True)
         )  # allows to take derivative w.r.t. input
@@ -258,27 +188,11 @@ class Siren(nn.Module):
 
 
 def laplace(y, x):
-    """laplace.
-
-    Args:
-        y (Any): Description.
-        x (Any): Description.
-    Returns:
-        Any: Description.
-    """
     grad = gradient(y, x)
     return divergence(grad, x)
 
 
 def divergence(y, x):
-    """divergence.
-
-    Args:
-        y (Any): Description.
-        x (Any): Description.
-    Returns:
-        Any: Description.
-    """
     div = 0.0
     for i in range(y.shape[-1]):
         div += torch.autograd.grad(
@@ -291,15 +205,6 @@ def divergence(y, x):
 
 
 def gradient(y, x, grad_outputs=None):
-    """gradient.
-
-    Args:
-        y (Any): Description.
-        x (Any): Description.
-        grad_outputs (Any): Description.
-    Returns:
-        Any: Description.
-    """
     if grad_outputs is None:
         grad_outputs = torch.ones_like(y)
     grad = torch.autograd.grad(y, [x], grad_outputs=grad_outputs, create_graph=True)[0]
@@ -310,32 +215,15 @@ class ImageFitting(Dataset):
     """ImageFitting class."""
 
     def __init__(self, sidelength):
-        """__init__.
-
-        Args:
-            sidelength (Any): Description.
-        """
         super().__init__()
         img = get_cameraman_tensor(sidelength)
         self.pixels = img.permute(1, 2, 0).contiguous().view(-1, 1)
         self.coords = get_mgrid(sidelength, 2)
 
     def __len__(self):
-        """__len__.
-
-        Returns:
-            Any: Description.
-        """
         return 1
 
     def __getitem__(self, idx):
-        """__getitem__.
-
-        Args:
-            idx (Any): Description.
-        Returns:
-            Any: Description.
-        """
         if idx > 0:
             raise IndexError
 

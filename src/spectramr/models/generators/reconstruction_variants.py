@@ -10,20 +10,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from spectramr.models.blocks.conv_bn import ConvInstanceNormGELU
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
-
-
-class _ConvBN(nn.Module):
-    def __init__(self, in_ch: int, out_ch: int, k: int = 3):
-        super().__init__()
-        self.block = nn.Sequential(
-            nn.Conv2d(in_ch, out_ch, k, padding=k // 2), nn.InstanceNorm2d(out_ch), nn.GELU()
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.block(x)
-
 
 # ---------------------------------------------------------------------------
 # 1. Ensemble VarNet Diffusion — VarNet + diffusion ensemble
@@ -39,23 +28,24 @@ class EnsembleVarNetDiffusion(nn.Module, IGenerator):
         in_channels: int = 2,
         out_channels: int = 2,
         base_features: int = 32,
-        n_cascades: int = 4,
-        **kwargs,
+        num_cascades: int = 4,
     ):
         super().__init__()
         bf = base_features
         self.cascades = nn.ModuleList(
             [
                 nn.Sequential(
-                    _ConvBN(in_channels if i == 0 else out_channels, bf),
-                    _ConvBN(bf, bf),
+                    ConvInstanceNormGELU(in_channels if i == 0 else out_channels, bf),
+                    ConvInstanceNormGELU(bf, bf),
                     nn.Conv2d(bf, out_channels, 1),
                 )
-                for i in range(n_cascades)
+                for i in range(num_cascades)
             ]
         )
         self.refiner = nn.Sequential(
-            _ConvBN(out_channels, bf), _ConvBN(bf, bf), nn.Conv2d(bf, out_channels, 1)
+            ConvInstanceNormGELU(out_channels, bf),
+            ConvInstanceNormGELU(bf, bf),
+            nn.Conv2d(bf, out_channels, 1),
         )
 
     def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
@@ -88,20 +78,24 @@ class MetaVarNetGenerator(nn.Module, IGenerator):
         in_channels: int = 2,
         out_channels: int = 2,
         base_features: int = 32,
-        n_cascades: int = 6,
-        **kwargs,
+        num_cascades: int = 6,
     ):
         super().__init__()
         bf = base_features
         self.sens_net = nn.Sequential(
-            _ConvBN(in_channels, bf), _ConvBN(bf, bf), nn.Conv2d(bf, in_channels, 1), nn.Sigmoid()
+            ConvInstanceNormGELU(in_channels, bf),
+            ConvInstanceNormGELU(bf, bf),
+            nn.Conv2d(bf, in_channels, 1),
+            nn.Sigmoid(),
         )
         self.cascades = nn.ModuleList(
             [
                 nn.Sequential(
-                    _ConvBN(in_channels, bf), _ConvBN(bf, bf), nn.Conv2d(bf, in_channels, 1)
+                    ConvInstanceNormGELU(in_channels, bf),
+                    ConvInstanceNormGELU(bf, bf),
+                    nn.Conv2d(bf, in_channels, 1),
                 )
-                for _ in range(n_cascades)
+                for _ in range(num_cascades)
             ]
         )
         self.head = nn.Conv2d(in_channels, out_channels, 1)
@@ -142,9 +136,7 @@ class _SimpleMambaBlock(nn.Module):
 class VisionMambaLocalGlobal(nn.Module, IGenerator):
     """Vision Mamba with alternating local (row) and global (column) SSM scans."""
 
-    def __init__(
-        self, in_channels: int = 2, out_channels: int = 2, dim: int = 64, depth: int = 6, **kwargs
-    ):
+    def __init__(self, in_channels: int = 2, out_channels: int = 2, dim: int = 64, depth: int = 6):
         super().__init__()
         self.patch_embed = nn.Conv2d(in_channels, dim, 4, stride=4)
         self.local_blocks = nn.ModuleList([_SimpleMambaBlock(dim) for _ in range(depth)])
@@ -181,13 +173,13 @@ class VisionMambaLocalGlobal(nn.Module, IGenerator):
 class FourierAugmentedGenerator(nn.Module, IGenerator):
     """Dual-path: spatial convolution + Fourier-domain spectral convolution."""
 
-    def __init__(
-        self, in_channels: int = 2, out_channels: int = 2, base_features: int = 32, **kwargs
-    ):
+    def __init__(self, in_channels: int = 2, out_channels: int = 2, base_features: int = 32):
         super().__init__()
         bf = base_features
         self.spatial = nn.Sequential(
-            _ConvBN(in_channels, bf), _ConvBN(bf, bf * 2), _ConvBN(bf * 2, bf)
+            ConvInstanceNormGELU(in_channels, bf),
+            ConvInstanceNormGELU(bf, bf * 2),
+            ConvInstanceNormGELU(bf * 2, bf),
         )
         # Spectral path: learnable frequency-domain filter
         self.spectral_weight = nn.Parameter(torch.randn(1, bf, 1, 1) * 0.01)
@@ -212,18 +204,16 @@ class FourierAugmentedGenerator(nn.Module, IGenerator):
 class GeometricMRIGenerator(nn.Module, IGenerator):
     """MRI reconstruction on Riemannian manifold via learned metric tensor."""
 
-    def __init__(
-        self, in_channels: int = 2, out_channels: int = 2, base_features: int = 32, **kwargs
-    ):
+    def __init__(self, in_channels: int = 2, out_channels: int = 2, base_features: int = 32):
         super().__init__()
         bf = base_features
         self.metric_net = nn.Sequential(
             nn.Conv2d(in_channels, bf, 3, padding=1), nn.GELU(), nn.Conv2d(bf, 4, 1)
         )
         self.backbone = nn.Sequential(
-            _ConvBN(in_channels + 4, bf),
-            _ConvBN(bf, bf * 2),
-            _ConvBN(bf * 2, bf),
+            ConvInstanceNormGELU(in_channels + 4, bf),
+            ConvInstanceNormGELU(bf, bf * 2),
+            ConvInstanceNormGELU(bf * 2, bf),
             nn.Conv2d(bf, out_channels, 1),
         )
 
@@ -241,18 +231,16 @@ class GeometricMRIGenerator(nn.Module, IGenerator):
 class RiemannianGeometricGenerator(nn.Module, IGenerator):
     """Convolutions weighted by estimated Riemannian distance."""
 
-    def __init__(
-        self, in_channels: int = 2, out_channels: int = 2, base_features: int = 32, **kwargs
-    ):
+    def __init__(self, in_channels: int = 2, out_channels: int = 2, base_features: int = 32):
         super().__init__()
         bf = base_features
         self.dist_estimator = nn.Sequential(
             nn.Conv2d(in_channels, bf, 3, padding=1), nn.GELU(), nn.Conv2d(bf, 1, 1), nn.Sigmoid()
         )
         self.net = nn.Sequential(
-            _ConvBN(in_channels, bf),
-            _ConvBN(bf, bf * 2),
-            _ConvBN(bf * 2, bf),
+            ConvInstanceNormGELU(in_channels, bf),
+            ConvInstanceNormGELU(bf, bf * 2),
+            ConvInstanceNormGELU(bf * 2, bf),
             nn.Conv2d(bf, out_channels, 1),
         )
 
@@ -270,21 +258,19 @@ class RiemannianGeometricGenerator(nn.Module, IGenerator):
 class SSADMRIGenerator(nn.Module, IGenerator):
     """Self-Supervised Anomaly Detection for MRI reconstruction."""
 
-    def __init__(
-        self, in_channels: int = 2, out_channels: int = 2, base_features: int = 32, **kwargs
-    ):
+    def __init__(self, in_channels: int = 2, out_channels: int = 2, base_features: int = 32):
         super().__init__()
         bf = base_features
         self.encoder = nn.Sequential(
-            _ConvBN(in_channels, bf),
+            ConvInstanceNormGELU(in_channels, bf),
             nn.MaxPool2d(2),
-            _ConvBN(bf, bf * 2),
+            ConvInstanceNormGELU(bf, bf * 2),
             nn.MaxPool2d(2),
-            _ConvBN(bf * 2, bf * 4),
+            ConvInstanceNormGELU(bf * 2, bf * 4),
         )
         self.recon_decoder = nn.Sequential(
             nn.ConvTranspose2d(bf * 4, bf * 2, 2, stride=2),
-            _ConvBN(bf * 2, bf),
+            ConvInstanceNormGELU(bf * 2, bf),
             nn.ConvTranspose2d(bf, bf, 2, stride=2),
             nn.Conv2d(bf, out_channels, 1),
         )
@@ -308,18 +294,16 @@ class SSADMRIGenerator(nn.Module, IGenerator):
 class TDAInformedGenerator(nn.Module, IGenerator):
     """Reconstruction guided by persistent homology features (topological regularization)."""
 
-    def __init__(
-        self, in_channels: int = 2, out_channels: int = 2, base_features: int = 32, **kwargs
-    ):
+    def __init__(self, in_channels: int = 2, out_channels: int = 2, base_features: int = 32):
         super().__init__()
         bf = base_features
         self.topo_extractor = nn.Sequential(
             nn.Conv2d(in_channels, bf, 5, padding=2), nn.GELU(), nn.Conv2d(bf, 1, 1), nn.Sigmoid()
         )
         self.backbone = nn.Sequential(
-            _ConvBN(in_channels + 1, bf),
-            _ConvBN(bf, bf * 2),
-            _ConvBN(bf * 2, bf),
+            ConvInstanceNormGELU(in_channels + 1, bf),
+            ConvInstanceNormGELU(bf, bf * 2),
+            ConvInstanceNormGELU(bf * 2, bf),
             nn.Conv2d(bf, out_channels, 1),
         )
 
@@ -343,14 +327,15 @@ class TensorDecompositionNetGenerator(nn.Module, IGenerator):
         out_channels: int = 2,
         rank: int = 8,
         base_features: int = 32,
-        **kwargs,
     ):
         super().__init__()
         bf = base_features
         self.proj_in = nn.Conv2d(in_channels, bf, 1)
         self.factor_h = nn.Conv2d(bf, rank, (3, 1), padding=(1, 0))
         self.factor_w = nn.Conv2d(rank, bf, (1, 3), padding=(0, 1))
-        self.body = nn.Sequential(_ConvBN(bf, bf * 2), _ConvBN(bf * 2, bf))
+        self.body = nn.Sequential(
+            ConvInstanceNormGELU(bf, bf * 2), ConvInstanceNormGELU(bf * 2, bf)
+        )
         self.head = nn.Conv2d(bf, out_channels, 1)
 
     def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
@@ -368,18 +353,16 @@ class TensorDecompositionNetGenerator(nn.Module, IGenerator):
 class DVSGenerator(nn.Module, IGenerator):
     """Differentiable volume sampler: learns optimal slice selection weights."""
 
-    def __init__(
-        self, in_channels: int = 2, out_channels: int = 2, base_features: int = 32, **kwargs
-    ):
+    def __init__(self, in_channels: int = 2, out_channels: int = 2, base_features: int = 32):
         super().__init__()
         bf = base_features
         self.attention = nn.Sequential(
             nn.Conv2d(in_channels, bf, 3, padding=1), nn.GELU(), nn.Conv2d(bf, 1, 1), nn.Sigmoid()
         )
         self.backbone = nn.Sequential(
-            _ConvBN(in_channels, bf),
-            _ConvBN(bf, bf * 2),
-            _ConvBN(bf * 2, bf),
+            ConvInstanceNormGELU(in_channels, bf),
+            ConvInstanceNormGELU(bf, bf * 2),
+            ConvInstanceNormGELU(bf * 2, bf),
             nn.Conv2d(bf, out_channels, 1),
         )
 
@@ -397,9 +380,7 @@ class DVSGenerator(nn.Module, IGenerator):
 class InvarianceEquivarianceGenerator(nn.Module, IGenerator):
     """Dual-branch: invariant features (global pool) + equivariant features (local)."""
 
-    def __init__(
-        self, in_channels: int = 2, out_channels: int = 2, base_features: int = 32, **kwargs
-    ):
+    def __init__(self, in_channels: int = 2, out_channels: int = 2, base_features: int = 32):
         super().__init__()
         bf = base_features
         self.invariant = nn.Sequential(
@@ -409,8 +390,12 @@ class InvarianceEquivarianceGenerator(nn.Module, IGenerator):
             nn.GELU(),
             nn.Linear(bf, bf),
         )
-        self.equivariant = nn.Sequential(_ConvBN(in_channels, bf), _ConvBN(bf, bf))
-        self.fusion = nn.Sequential(_ConvBN(bf * 2, bf), nn.Conv2d(bf, out_channels, 1))
+        self.equivariant = nn.Sequential(
+            ConvInstanceNormGELU(in_channels, bf), ConvInstanceNormGELU(bf, bf)
+        )
+        self.fusion = nn.Sequential(
+            ConvInstanceNormGELU(bf * 2, bf), nn.Conv2d(bf, out_channels, 1)
+        )
 
     def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
         inv = self.invariant(x).unsqueeze(-1).unsqueeze(-1).expand(-1, -1, x.shape[2], x.shape[3])
@@ -427,16 +412,14 @@ class InvarianceEquivarianceGenerator(nn.Module, IGenerator):
 class NIHSGenerator(nn.Module, IGenerator):
     """Non-Iterative Half-Fourier Synthesis for partial-Fourier reconstruction."""
 
-    def __init__(
-        self, in_channels: int = 2, out_channels: int = 2, base_features: int = 32, **kwargs
-    ):
+    def __init__(self, in_channels: int = 2, out_channels: int = 2, base_features: int = 32):
         super().__init__()
         bf = base_features
         self.net = nn.Sequential(
-            _ConvBN(in_channels, bf),
-            _ConvBN(bf, bf * 2),
-            _ConvBN(bf * 2, bf * 2),
-            _ConvBN(bf * 2, bf),
+            ConvInstanceNormGELU(in_channels, bf),
+            ConvInstanceNormGELU(bf, bf * 2),
+            ConvInstanceNormGELU(bf * 2, bf * 2),
+            ConvInstanceNormGELU(bf * 2, bf),
             nn.Conv2d(bf, out_channels, 1),
         )
 
@@ -453,9 +436,7 @@ class NIHSGenerator(nn.Module, IGenerator):
 class MonaiSwinUNETR(nn.Module, IGenerator):
     """UNETR: Transformer encoder + CNN decoder with skip connections."""
 
-    def __init__(
-        self, in_channels: int = 2, out_channels: int = 2, dim: int = 64, depth: int = 4, **kwargs
-    ):
+    def __init__(self, in_channels: int = 2, out_channels: int = 2, dim: int = 64, depth: int = 4):
         super().__init__()
         self.patch_embed = nn.Conv2d(in_channels, dim, 4, stride=4)
         self.encoder = nn.TransformerEncoder(
@@ -464,7 +445,7 @@ class MonaiSwinUNETR(nn.Module, IGenerator):
         )
         self.decoder = nn.Sequential(
             nn.ConvTranspose2d(dim, dim // 2, 4, stride=4),
-            _ConvBN(dim // 2, dim // 2),
+            ConvInstanceNormGELU(dim // 2, dim // 2),
             nn.Conv2d(dim // 2, out_channels, 1),
         )
         self.skip_proj = nn.Conv2d(in_channels, dim // 2, 1)
@@ -520,7 +501,6 @@ class KIDOTGenerator(nn.Module, IGenerator):
         out_channels: int = 2,
         base_features: int = 64,
         n_steps: int = 5,
-        **kwargs,
     ):
         super().__init__()
         bf = base_features

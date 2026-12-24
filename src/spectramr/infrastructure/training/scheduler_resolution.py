@@ -162,7 +162,7 @@ def _canonical_name(declared: str) -> str:
 def _strategy_explicitly_declared(optimization: Any) -> bool:
     """True when the YAML itself named a scheduler family.
 
-    ``lr_scheduler_strategy`` carries ``default="cosine"``, so *every* resolved
+    ``lr_scheduler_strategy`` carries ``default="cosine_annealing"``, so *every* resolved
     config presents a family name whether or not the arm asked for one. 305 arms
     declare neither it nor ``scheduler:``; honouring the default would start
     annealing all of them, which is a training-behaviour change nobody requested.

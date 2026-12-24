@@ -96,15 +96,16 @@ class TestNoPathologyRegions:
 
 def _write_m4raw_h5(path, *, n_slices: int = 3, n_coils: int = 4, hw: int = 32) -> None:
     """A minimal M4Raw-shaped file: kspace (S, C, H, W) complex."""
-    import h5py
     import numpy as np
+
+    from tests.utils import h5_fixture as h5fx
 
     rng = np.random.default_rng(0)
     k = (
         rng.standard_normal((n_slices, n_coils, hw, hw))
         + 1j * rng.standard_normal((n_slices, n_coils, hw, hw))
     ).astype(np.complex64)
-    with h5py.File(path, "w") as f:
+    with h5fx.File(path, "w") as f:
         f.create_dataset("kspace", data=k)
 
 
@@ -130,6 +131,7 @@ def test_iter_yields_a_well_formed_slice(tmp_path) -> None:
         "the same field name."
     )
     assert sl.provenance["normalisation"]["mode"] == "p99"
+    assert sl.provenance["nex_reduction"] == "phase_aligned_mean"
 
 
 class TestContrastsUseTheOneParser:
@@ -146,3 +148,45 @@ class TestContrastsUseTheOneParser:
         groups[:] = [[Path("mystery01.h5"), Path("mystery02.h5")]]
         with pytest.raises(ValueError, match="not an M4Raw"):
             _ = M4RawSource(tmp_path).contrasts
+
+
+class TestVolumeDepthEqualsTheH5pyProbe:
+    """The native shape probe returns the slice count the h5py probe returned."""
+
+    @staticmethod
+    def _old(path):
+        from tests.utils.h5py_oracle import h5py
+
+        with h5py.File(path, "r") as f:
+            key = "kspace" if "kspace" in f else next(iter(f))
+            node = f[key]
+            if not isinstance(node, h5py.Dataset):
+                raise TypeError(key)
+            return int(node.shape[0])
+
+    @pytest.mark.differential
+    @pytest.mark.parametrize("layout", ["kspace", "first_key", "kspace_not_first"])
+    def test_depth(self, tmp_path, layout) -> None:
+        import numpy as np
+
+        from tests.utils.h5py_oracle import h5py
+
+        p = tmp_path / "a.h5"
+        with h5py.File(p, "w") as f:
+            if layout in ("kspace", "kspace_not_first"):
+                f["kspace"] = np.zeros((7, 2, 3, 4), np.complex64)
+            if layout != "kspace":
+                f["a_first"] = np.zeros((5, 3), np.float32)
+        assert M4RawSource._volume_depth(p) == self._old(p)
+
+    @pytest.mark.differential
+    def test_a_group_is_refused_as_before(self, tmp_path) -> None:
+        from tests.utils.h5py_oracle import h5py
+
+        p = tmp_path / "g.h5"
+        with h5py.File(p, "w") as f:
+            f.create_group("kspace")
+        with pytest.raises(TypeError):
+            self._old(p)
+        with pytest.raises(TypeError, match="not a Dataset"):
+            M4RawSource._volume_depth(p)

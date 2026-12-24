@@ -49,7 +49,6 @@ class _FNOLayer(nn.Module):
     output_domain=("pde_grid", "image"),
     accepts_complex=False,
     requires_paired_data=True,
-    strict_kwargs=True,
 )
 class ImageFNOOperator(nn.Module):
     """Plain FNO on real ``[B, C, L]`` or ``[B, C, H, W]`` tensors.
@@ -58,7 +57,7 @@ class ImageFNOOperator(nn.Module):
         in_channels: Input channel count.
         out_channels: Output channel count.
         spatial_rank: 1 for sequences (Burgers), 2 for images (Darcy).
-        n_layers: Number of FNO layers.
+        num_layers: Number of FNO layers.
         modes: Retained Fourier modes per axis.
         dim: Channel width of the lifted representation.
         activation: One of ``gelu``, ``relu``, ``silu``. Unknown names raise.
@@ -69,7 +68,7 @@ class ImageFNOOperator(nn.Module):
         in_channels: int = 1,
         out_channels: int = 1,
         spatial_rank: Literal[1, 2] = 2,
-        n_layers: int = 4,
+        num_layers: int = 4,
         modes: int = 16,
         dim: int = 32,
         activation: str = "gelu",
@@ -85,16 +84,16 @@ class ImageFNOOperator(nn.Module):
                 f"ImageFNOOperator: unknown activation {activation!r}. "
                 f"Available: {sorted(_ACTIVATIONS)}"
             )
-        if n_layers < 1 or modes < 1 or dim < 1:
+        if num_layers < 1 or modes < 1 or dim < 1:
             raise ValueError(
-                f"ImageFNOOperator: n_layers, modes and dim must be >= 1, "
-                f"got n_layers={n_layers}, modes={modes}, dim={dim}"
+                f"ImageFNOOperator: num_layers, modes and dim must be >= 1, "
+                f"got num_layers={num_layers}, modes={modes}, dim={dim}"
             )
         self.spatial_rank = int(spatial_rank)
         conv = _POINTWISE[self.spatial_rank]
         self.lift = conv(in_channels, dim, kernel_size=1)
         self.layers = nn.ModuleList(
-            _FNOLayer(dim, modes, self.spatial_rank, activation) for _ in range(n_layers)
+            _FNOLayer(dim, modes, self.spatial_rank, activation) for _ in range(num_layers)
         )
         self.project = conv(dim, out_channels, kernel_size=1)
 

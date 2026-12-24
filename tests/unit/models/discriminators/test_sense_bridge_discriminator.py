@@ -33,7 +33,7 @@ def _critic(**kw):
     populate_model_registry()
     from spectramr.models.discriminators import SenseBridgeDiscriminator
 
-    kw.setdefault("critic_kwargs", {"ndf": 8, "n_layers": 2})
+    kw.setdefault("critic", {"type": "patch_gan", "params": {"ndf": 8, "num_layers": 2}})
     return SenseBridgeDiscriminator(**kw)
 
 
@@ -76,7 +76,7 @@ def test_bridge_is_the_sense_adjoint_not_rss_and_not_roemer():
 
     d = _critic(in_channels=1)
     smaps, k = _smaps(), _kspace()
-    d.set_smaps_provider(lambda b: smaps[:b])
+    d.set_smaps_provider(lambda b: smaps[:b], kspace_log_scaled=False)
 
     bridged = d.bridge(k)
     expected = sense_adjoint(k, smaps=smaps).abs()
@@ -104,7 +104,7 @@ def test_complex_and_interleaved_inputs_give_the_same_image():
     d = _critic(in_channels=1)
     d.eval()
     smaps, k = _smaps(), _kspace()
-    d.set_smaps_provider(lambda b: smaps[:b])
+    d.set_smaps_provider(lambda b: smaps[:b], kspace_log_scaled=False)
     interleaved = torch.view_as_real(k).permute(0, 1, 4, 2, 3).flatten(1, 2)
     assert interleaved.shape[1] == 2 * COILS and not torch.is_complex(interleaved)
     assert torch.equal(d(k), d(interleaved))
@@ -115,7 +115,7 @@ def test_complex_repr_keeps_phase_visible_to_the_critic():
     mag, cpx = _critic(in_channels=1), _critic(in_channels=2, image_repr="complex")
     smaps, k = _smaps(), _kspace()
     for d in (mag, cpx):
-        d.set_smaps_provider(lambda b: smaps[:b])
+        d.set_smaps_provider(lambda b: smaps[:b], kspace_log_scaled=False)
     assert mag.bridge(k).shape[1] == 1
     assert cpx.bridge(k).shape[1] == 2
 
@@ -130,7 +130,7 @@ def test_missing_smaps_provider_raises_rather_than_falling_back():
 def test_a_provider_that_yields_no_maps_raises():
     """The batch-compatibility selector returns None on a stale map; that is not a licence to guess."""
     d = _critic(in_channels=1)
-    d.set_smaps_provider(lambda b: None)
+    d.set_smaps_provider(lambda b: None, kspace_log_scaled=False)
     with pytest.raises(RuntimeError, match="returned None"):
         d(_kspace())
 
@@ -140,7 +140,13 @@ def test_a_provider_that_yields_no_maps_raises():
     [
         ({"in_channels": 1, "image_repr": "rss"}, "not a known representation"),
         ({"in_channels": 4, "image_repr": "magnitude"}, "contradicts image_repr"),
-        ({"in_channels": 1, "inner_critic": "not_a_registered_model"}, "not registered"),
+        ({"in_channels": 1, "critic": {"type": "not_a_registered_model"}}, "is not a registered"),
+        ({"in_channels": 1, "critic": {"type": "patch_gan", "params": {"nope": 1}}}, "declares no"),
+        (
+            {"in_channels": 1, "critic": {"type": "patch_gan", "params": {"in_channels": 3}}},
+            "set by the parent",
+        ),
+        ({"in_channels": 1, "critic": "patch_gan"}, "must be"),
     ],
 )
 def test_construction_raises_on_an_unusable_declaration(kwargs, match):
@@ -153,8 +159,21 @@ def test_feature_maps_are_taken_on_the_bridged_image():
     """Feature matching compares activations; reading them off raw k-space compares domains."""
     d = _critic(in_channels=1)
     smaps, k = _smaps(), _kspace()
-    d.set_smaps_provider(lambda b: smaps[:b])
+    d.set_smaps_provider(lambda b: smaps[:b], kspace_log_scaled=False)
     maps = d.get_feature_maps(k)
     assert maps, "no feature maps returned"
     for name, t in maps.items():
         assert not torch.is_complex(t), f"{name} is complex — the bridge was skipped"
+
+
+def test_compressed_kspace_is_expanded_before_the_adjoint():
+    """The SENSE adjoint is linear: a log1p-compressed input must score the same image as its linear form."""
+    from spectramr.data.normalization.kspace_log import compress_kspace_log
+
+    linear, compressed = _critic(in_channels=1), _critic(in_channels=1)
+    smaps, k = _smaps(), _kspace() * 20.0
+    linear.set_smaps_provider(lambda b: smaps[:b], kspace_log_scaled=False)
+    compressed.set_smaps_provider(lambda b: smaps[:b], kspace_log_scaled=True)
+    expected = linear.bridge(k)
+    assert torch.allclose(compressed.bridge(compress_kspace_log(k)), expected, rtol=1e-4, atol=1e-4)
+    assert not torch.allclose(linear.bridge(compress_kspace_log(k)), expected, rtol=1e-2, atol=1e-2)

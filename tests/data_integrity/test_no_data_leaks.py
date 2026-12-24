@@ -7,7 +7,6 @@ to prevent data leaks that would invalidate research results.
 Run on CI, NOT local dev machine.
 """
 
-from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -190,7 +189,7 @@ class TestNormalizationIsolation:
     @pytest.mark.data_integrity
     def test_transform_uses_consistent_stats(self):
         """Verify transform applies same stats to all samples."""
-        from spectramr.data.transforms.transforms import NormalizeTransform
+        from spectramr.data.plane.project.transforms import NormalizeTransform
 
         # Create transform with fixed stats
         transform = NormalizeTransform(mean=0.5, std=0.25)

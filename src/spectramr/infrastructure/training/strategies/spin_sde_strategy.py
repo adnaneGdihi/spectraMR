@@ -23,10 +23,12 @@ generate synthetic ULF acquisitions with fitted parameter maps.
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from typing import Any
 
 import torch
 
+from spectramr.domain.exceptions import ConfigurationError
 from spectramr.infrastructure.distributed.owned_modules import OWNED_MODULE, OwnedParameter
 
 from .multi_param_mapping_strategy import OneShotMultiParameterStrategy
@@ -36,6 +38,10 @@ logger = logging.getLogger(__name__)
 
 class SpinSDEStrategy(OneShotMultiParameterStrategy):
     """Stochastic Bloch SDE strategy."""
+
+    capabilities = replace(
+        OneShotMultiParameterStrategy.capabilities, paradigm="spin_sde", workflows=None
+    )
 
     # parallel_compat: The diffusion parameter is an owned module, DDP-wrapped, read via call_owned.
     parallel_compat = frozenset({"replicated"})
@@ -86,6 +92,18 @@ class SpinSDEStrategy(OneShotMultiParameterStrategy):
             existing = {p for group in opt.param_groups for p in group["params"]}
             if self.diffusion not in existing:
                 opt.add_param_group({"params": [self.diffusion]})
+        self._refuse_untrainable_sde()
+
+    def _refuse_untrainable_sde(self) -> None:
+        """Refuse at construction: nothing trains the SDE, so the audit rejects the config at load."""
+        raise ConfigurationError(
+            "spin_sde cannot train the Bloch SDE: its consistency term would start from "
+            "(0, 0, M0), where Mxy is relaxation of noise only, and the declared sequence has no "
+            "excitation (flip angle / RF pulse) to rotate M0 into the transverse plane "
+            "(training.spin_sde has no such field). At lambda_consistency=0 the diffusion prior "
+            "alone drives `diffusion` to 0 and integrate()/_euler_step() have no caller. "
+            "Add the excitation knob before using this strategy."
+        )
 
     def integrate(
         self,
@@ -250,40 +268,11 @@ class SpinSDEStrategy(OneShotMultiParameterStrategy):
         base = super()._compute_losses_impl(
             input_batch=input_batch, target_batch=target_batch, epoch=epoch, **kwargs
         )
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
-        if not isinstance(batch, dict):
-            return base
-
         # Diffusion-coefficient prior, which favours low stochasticity. The prior and
         # every Euler step share one call_owned output, so DDP sees one forward per step.
         diffusion = self.call_owned("diffusion")
         prior = diffusion.pow(2) * self.lambda_diffusion_prior
         base["loss_sde_diffusion_prior"] = prior
-
-        T1 = batch.get("T1_map")
-        T2 = batch.get("T2_map")
-        M0 = batch.get("M0_map")
-        signals_obs = batch.get("multi_contrast_signal")
-        if T1 is not None and T2 is not None and M0 is not None and signals_obs is not None:
-            m0 = torch.cat([torch.zeros_like(T1), torch.zeros_like(T1), M0], dim=1)
-            # Per-contrast Bloch consistency (design item D2): read out the
-            # transverse magnetisation at ONE integration step per observed
-            # contrast and match each to its own channel of signals_obs. The
-            # previous code took a single final-state readout (B, 1, H, W) and
-            # broadcast it against every contrast (B, C, H, W), so all C
-            # contrasts were fit to the same prediction.
-            n_contrasts = signals_obs.shape[1] if signals_obs.dim() >= 2 else 1
-            readout_steps = self._resolve_readout_steps(n_contrasts)
-            sig_pred = self.integrate_multicontrast(
-                m0, T1, T2, readout_steps, B0=batch.get("B0_map"), m_eq=M0, diffusion=diffusion
-            )
-            consistency = self.lambda_consistency * (sig_pred - signals_obs).abs().mean()
-            base["loss_bloch_consistency"] = consistency
-            for total_key in ("loss_total", "g_total_loss"):
-                if total_key in base:
-                    base[total_key] = base[total_key] + consistency + prior
-                    break
-            return base
 
         for total_key in ("loss_total", "g_total_loss"):
             if total_key in base:

@@ -141,14 +141,14 @@ class _PriorAdapter:
         # Tweedie: s = (D(x, sigma) - x) / sigma^2 with sigma <-> t.
         sigma = float(t) if t > 0 else 1e-3
         try:
-            d = self._denoise(x, sigma)
+            d = self._denoise(x, sigma)  # type: ignore[misc]
         except TypeError:
-            d = self._denoise(x)
+            d = self._denoise(x)  # type: ignore[misc]
         return (d - x) / (sigma * sigma)
 
     def log_prob(self, x: Tensor) -> Tensor:
         """Per-sample :math:`\\ln p_0(x)` (shape ``[B]``)."""
-        out = self._log_prob(x)
+        out = self._log_prob(x)  # type: ignore[misc]
         if out.dim() == 0:
             out = out.expand(x.shape[0])
         return out.reshape(x.shape[0], -1).sum(dim=1) if out.dim() > 1 else out
@@ -181,9 +181,7 @@ class PristineManifoldMahalanobisDistance:
     def name(self) -> str:
         return "pmmd"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def _fitted(self, ctx: MetricContext, enc: Any) -> tuple[Tensor, Tensor] | None:
         params = ctx.nr_params or {}
@@ -214,7 +212,7 @@ class PristineManifoldMahalanobisDistance:
         mu, cov = fitted
         x = _as_real_bchw(prediction)
         with torch.no_grad():
-            phi = ctx.encoder(x)
+            phi = ctx.encoder(x)  # type: ignore[misc]
         phi = phi.reshape(phi.shape[0], -1).float()
         d = phi.shape[1]
         mu = mu.reshape(-1).to(phi)
@@ -254,9 +252,7 @@ class DiffusionPriorScoreTypicality:
     def name(self) -> str:
         return "dpst"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(
         self,
@@ -315,9 +311,7 @@ class FisherInformationTraceCurvature:
     def name(self) -> str:
         return "fitc"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return True
+    higher_is_better = True
 
     def __call__(
         self,
@@ -392,9 +386,7 @@ class KernelSteinDiscrepancyToPrior:
     def name(self) -> str:
         return "ksdp"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def _patches(self, x: Tensor, gen: torch.Generator | None) -> Tensor:
         """Return ``[N, D]`` flattened random patches from ``x`` (first sample)."""
@@ -497,9 +489,7 @@ class ProbabilityFlowLikelihoodDeficit:
     def name(self) -> str:
         return "pfld"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(
         self,
@@ -557,7 +547,6 @@ class ProbabilityFlowLikelihoodDeficit:
 # --------------------------------------------------------------------------- #
 @register_metric(
     "hallucination_index",
-    aliases=["HI", "null_space_hallucination_index"],
     requires_reference=False,
     needs=("prior_model", "y_kspace", "mask", "coil_maps"),
 )
@@ -589,9 +578,7 @@ class HallucinationIndex:
     def name(self) -> str:
         return "hallucination_index"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(
         self,

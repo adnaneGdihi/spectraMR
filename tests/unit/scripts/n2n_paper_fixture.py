@@ -26,7 +26,8 @@ import math
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
+
+from tests.utils.png_fixture import write_png
 
 RICH = (
     "val_nex_equivalent",
@@ -87,7 +88,7 @@ def prediction_tile(index: int, iteration: int) -> np.ndarray:
 
 def _png(path: Path, tile: np.ndarray) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    Image.fromarray(tile, mode="L").save(path)
+    write_png(path, tile)
 
 
 PROTOCOL_SELECTOR = {

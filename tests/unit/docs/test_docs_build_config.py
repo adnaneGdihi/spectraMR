@@ -203,8 +203,10 @@ def test_two_public_pages_use_no_index_so_anchor_counting_undercounts() -> None:
     repo_root = Path(__file__).resolve().parents[3]
 
     # Measured 2026-09-05 against the public tree at b83ecb18a. A change in either
-    # number moves the signature counts quoted in .readthedocs.yaml.
-    for page, options in (("losses_reference", 7), ("strategies_reference", 1)):
+    # number moves the signature counts quoted in .readthedocs.yaml. The loss page fell
+    # from 7 to 5 on 2026-10-23, when two loss classes and their directives were deleted;
+    # the counts quoted in .readthedocs.yaml are still the 2026-09-05 measurement.
+    for page, options in (("losses_reference", 5), ("strategies_reference", 1)):
         text = (repo_root / "docs" / f"{page}.rst").read_text(encoding="utf-8")
         assert text.count(":no-index:") == options, (
             f"docs/{page}.rst carries {text.count(':no-index:')} `:no-index:` options, "

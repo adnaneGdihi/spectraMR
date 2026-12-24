@@ -25,15 +25,6 @@ class AdaptiveController(nn.Module):
         percent_dense: float = 0.01,
         split_factor: float = 2.0,
     ):
-        """__init__.
-
-        Args:
-            densify_grad_threshold (float): Description.
-            min_opacity (float): Description.
-            extent (float): Description.
-            percent_dense (float): Description.
-            split_factor (float): Description.
-        """
         super().__init__()
         self.densify_grad_threshold = densify_grad_threshold
         self.min_opacity = min_opacity
@@ -87,13 +78,6 @@ class AdaptiveController(nn.Module):
 
     def _prune(self, cloud: GaussianCloud):
         # Remove points with low opacity
-        """_prune.
-
-        Args:
-            cloud (GaussianCloud): Description.
-        Returns:
-            Any: Description.
-        """
         min_op = self.min_opacity
         start_count = cloud.num_gaussians
 
@@ -109,13 +93,6 @@ class AdaptiveController(nn.Module):
 
     def _densify(self, cloud: GaussianCloud):
         # Identify high gradient regions (under-reconstructed)
-        """_densify.
-
-        Args:
-            cloud (GaussianCloud): Description.
-        Returns:
-            Any: Description.
-        """
         if not hasattr(self, "curr_grads"):
             return
 
@@ -146,14 +123,6 @@ class AdaptiveController(nn.Module):
 
     def _clone_gaussians(self, cloud: GaussianCloud, mask: Bool[Tensor, N]):
         # Simply duplicate
-        """_clone_gaussians.
-
-        Args:
-            cloud (GaussianCloud): Description.
-            mask (Bool[Tensor, N]): Description.
-        Returns:
-            Any: Description.
-        """
         new_xyz = cloud._xyz[mask]
         new_scale = cloud._scale[mask]
         new_rot = cloud._rotation[mask]
@@ -164,14 +133,6 @@ class AdaptiveController(nn.Module):
     def _split_gaussians(self, cloud: GaussianCloud, mask: Bool[Tensor, N]):
         # Split into N=2 smaller gaussians
         # Sample positions from the original gaussian covariance
-        """_split_gaussians.
-
-        Args:
-            cloud (GaussianCloud): Description.
-            mask (Bool[Tensor, N]): Description.
-        Returns:
-            Any: Description.
-        """
         n_splits = 2
 
         # Original params of parents
@@ -201,17 +162,6 @@ class AdaptiveController(nn.Module):
         self._append_to_cloud(cloud, new_xyz, new_scale, new_rot, new_op)
 
     def _append_to_cloud(self, cloud, xyz, scale, rot, op):
-        """_append_to_cloud.
-
-        Args:
-            cloud (Any): Description.
-            xyz (Any): Description.
-            scale (Any): Description.
-            rot (Any): Description.
-            op (Any): Description.
-        Returns:
-            Any: Description.
-        """
         cloud._xyz = nn.Parameter(torch.cat([cloud._xyz, xyz], dim=0))
         cloud._scale = nn.Parameter(torch.cat([cloud._scale, scale], dim=0))
         cloud._rotation = nn.Parameter(torch.cat([cloud._rotation, rot], dim=0))
@@ -219,14 +169,6 @@ class AdaptiveController(nn.Module):
         cloud.num_gaussians = cloud._xyz.shape[0]
 
     def _filter_cloud(self, cloud, mask):
-        """_filter_cloud.
-
-        Args:
-            cloud (Any): Description.
-            mask (Any): Description.
-        Returns:
-            Any: Description.
-        """
         cloud._xyz = nn.Parameter(cloud._xyz[mask])
         cloud._scale = nn.Parameter(cloud._scale[mask])
         cloud._rotation = nn.Parameter(cloud._rotation[mask])
@@ -242,13 +184,6 @@ class AdaptiveController(nn.Module):
         # Or inverse? Standard 3DGS resets opacities to max 0.01 to prune floaters.
 
         # Inverse sigmoid(0.01) -> logit
-        """_reset_opacity.
-
-        Args:
-            cloud (Any): Description.
-        Returns:
-            Any: Description.
-        """
         inv_sigmoid = lambda x: torch.log(torch.tensor(x) / (1 - torch.tensor(x)))
         reset_val = inv_sigmoid(0.01).to(cloud._opacity.device)
 

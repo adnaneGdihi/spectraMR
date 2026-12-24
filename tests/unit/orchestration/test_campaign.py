@@ -22,10 +22,8 @@ from spectramr.infrastructure.orchestration.ablation_config_generator import (
 from spectramr.infrastructure.orchestration.campaign_evaluator import (
     CampaignEvaluator,
 )
-from spectramr.infrastructure.orchestration.campaign_state import (
-    CampaignState,
-    ExperimentStatus,
-)
+from spectramr.infrastructure.orchestration.campaign_state import CampaignState
+from spectramr.infrastructure.orchestration.campaign_status import ExperimentStatus
 
 # ── Schema Tests ─────────────────────────────────────────────────────
 

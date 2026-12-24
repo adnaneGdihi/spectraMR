@@ -59,6 +59,7 @@ class PipelineStage:
                 "training_mode": self.strategy,
             },
             "slurm_overrides": self.slurm_overrides,
+            "config_overrides": dict(self.config_overrides),
         }
 
 

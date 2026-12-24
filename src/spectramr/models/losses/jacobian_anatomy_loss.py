@@ -132,7 +132,6 @@ def jacobian_determinant(displacement: torch.Tensor) -> torch.Tensor:
 
 @register_loss(
     name="jacobian_anatomy",
-    aliases=["JacobianAnatomyLoss", "anatomy_jacobian"],
     domain="image",
 )
 class JacobianAnatomyLoss(nn.Module):

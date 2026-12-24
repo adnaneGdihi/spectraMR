@@ -25,6 +25,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
 from spectramr.infrastructure.training.strategies.graph_cold_diffusion_strategy import (
     GraphColdDiffusionStrategy as S,
 )
@@ -387,11 +388,9 @@ class TestTheSupportReachesAGeometryModel:
 
     def test_the_degradation_returns_the_mask_it_applied(self) -> None:
         from spectramr.infrastructure.training.utils.kspace_masks import KSpaceMaskGenerator
-        from spectramr.infrastructure.training.utils.transform_ops import FFTTransformer
 
         st = object.__new__(S)
         st.timesteps = 10
-        st.fft_transformer = FFTTransformer()
         st.mask_generator = KSpaceMaskGenerator(num_timesteps=10)
         st.degradation_pattern = "random_cartesian"
         st.degradation = "kspace_mask"
@@ -401,7 +400,7 @@ class TestTheSupportReachesAGeometryModel:
             x, torch.full((2,), 5), t_val=5
         )
         assert mask.dtype == torch.float32 and mask.shape[-2:] == (16, 16)
-        torch.testing.assert_close(x_t, st.fft_transformer.fft2c(x) * mask)
+        torch.testing.assert_close(x_t, fft2c(x) * mask)
 
     def test_validation_passes_the_measurement_support(self) -> None:
         import types
@@ -490,11 +489,9 @@ class TestRicianForwardProcess:
     @staticmethod
     def _strategy(degradation: str, *, timesteps: int = 10, sigma_max: float = 0.5):
         from spectramr.infrastructure.training.utils.kspace_masks import KSpaceMaskGenerator
-        from spectramr.infrastructure.training.utils.transform_ops import FFTTransformer
 
         st = object.__new__(S)
         st.timesteps = timesteps
-        st.fft_transformer = FFTTransformer()
         st.mask_generator = KSpaceMaskGenerator(num_timesteps=timesteps)
         st.degradation_pattern = "random_cartesian"
         st.degradation = degradation
@@ -510,7 +507,7 @@ class TestRicianForwardProcess:
     def test_the_clean_end_is_the_clean_kspace(self) -> None:
         st, x = self._strategy("rician"), self._image()
         x_t, _, _, mask = st._apply_degradation(x, torch.zeros(2), t_val=0)
-        torch.testing.assert_close(x_t, st.fft_transformer.fft2c(x))
+        torch.testing.assert_close(x_t, fft2c(x))
         assert torch.all(mask == 1)
 
     def test_noise_grows_along_the_schedule_and_keeps_full_support(self) -> None:
@@ -519,7 +516,7 @@ class TestRicianForwardProcess:
         for t in (3, 9):
             x_t, _, _, mask = st._apply_degradation(x, torch.full((2,), t), t_val=t)
             assert torch.all(mask == 1) and mask.dtype == torch.float32
-            image = st.fft_transformer.ifft2c(x_t)
+            image = ifft2c(x_t)
             assert image.imag.abs().max() < 1e-4  # the magnitude is real
             errs.append((image.real - x).abs().mean())
         assert errs[0] > 0 and errs[1] > errs[0]
@@ -561,6 +558,7 @@ class TestRicianForwardProcess:
                 seen.append(timesteps)
                 return x
 
+
         st = object.__new__(S)
         st.env = types.SimpleNamespace(generator=_Gen())
         st.device = torch.device("cpu")
@@ -571,3 +569,90 @@ class TestRicianForwardProcess:
         st._log_validation_images_to_tensorboard = lambda **_: None
         st.validation_step(torch.rand(2, 2, 8, 8), torch.rand(2, 2, 8, 8))
         assert torch.all(seen[0] == 7)
+
+
+def test_validation_runs_the_declared_chains_as_training_does() -> None:
+    """base.train_step chains input and target; validation handed the model the raw pair."""
+    import types
+
+    seen = []
+
+    class _Spy(torch.nn.Module):
+        def forward(self, x, *args, **kwargs):
+            seen.append(x)
+            return x
+
+    st = TestTheSupportReachesAGeometryModel._strategy(_Spy())
+    st.config = types.SimpleNamespace(
+        validation=types.SimpleNamespace(scoring=types.SimpleNamespace(enable_image_metrics=False))
+    )
+    st._log_validation_images_to_tensorboard = lambda **kw: seen.append(kw["targets"])
+    st.adapter_chains = {
+        "pre_model": [lambda x: x + 1.0],
+        "pre_loss_target": [lambda x: x + 2.0],
+    }
+    y = torch.zeros(2, 2, 8, 8)
+    st.validation_step(y, y.clone())
+    torch.testing.assert_close(seen[0], y + 1.0)
+    torch.testing.assert_close(seen[1], y + 2.0)
+
+
+_PILLAR_ARMS = [
+    "experiments/inprogress/pillars/exp_pillar_02_control_kspace_mask.yaml",
+    "experiments/inprogress/pillars/exp_pillar_02_rician_cold_diffusion.yaml",
+]
+
+
+@pytest.mark.parametrize("arm", _PILLAR_ARMS, ids=["kspace_mask", "rician"])
+def test_a_pillar_arm_trains_and_validates_an_oracle_at_zero_error(arm, tmp_path) -> None:
+    """The model emits 2-ch k-space and the target is the magnitude image: the loss bridge is
+    the one iFFT of the prediction in training, and validation scores it as an image, so the
+    clean answer fft2c(target) is exact in both."""
+    from spectramr.infrastructure.physics.fft_ops import fft2c
+    from spectramr.infrastructure.training.strategies.mixins.utils import (
+        interleave_complex_channels,
+    )
+    from tests.utils.arm_stub_run import (
+        build_arm_strategy,
+        phantom,
+        strategy_services,
+        train_step_loss,
+    )
+
+    img = phantom()
+    img = img / img.amax()
+    with strategy_services(tmp_path) as logging_service:
+        strategy, gen = build_arm_strategy(arm, logging_service)
+        assert strategy.builds_own_model_input()
+        gen.answer = interleave_complex_channels(fft2c(img))
+        assert train_step_loss(strategy, img) < 1e-10
+        assert not gen.seen[-1].is_complex() and gen.seen[-1].shape[1] == 2  # as in validation
+        metrics = strategy.validation_step(img.clone(), img.clone())
+        assert float(metrics["val_ssim"]) == pytest.approx(1.0, abs=1e-4)
+        gen.answer = interleave_complex_channels(fft2c(img * 1.1))
+        assert train_step_loss(strategy, img) > 1e-4
+
+
+class TestNoSilentB0AndMetricLoss:
+    def test_declared_b0_simulation_is_refused(self) -> None:
+        st = object.__new__(S)
+        st.config = SimpleNamespace(
+            physics=SimpleNamespace(field_strength=3.0, b0_simulation=SimpleNamespace(enabled=True))
+        )
+        with pytest.raises(ValueError, match="b0_simulation"):
+            st._setup_b0_simulator()
+
+    def test_a_failing_validation_metric_propagates(self) -> None:
+        st = TestTheSupportReachesAGeometryModel._strategy(_GeometryGen())
+        st.config = SimpleNamespace(
+            validation=SimpleNamespace(scoring=SimpleNamespace(enable_image_metrics=True))
+        )
+
+        def _boom(_config):
+            raise RuntimeError("metric broke")
+
+        st._get_validation_metrics_computer = _boom
+        st._log_validation_images_to_tensorboard = lambda **_: None
+        y = torch.zeros(2, 2, 8, 8)
+        with pytest.raises(RuntimeError, match="metric broke"):
+            st.validation_step(y, y.clone())

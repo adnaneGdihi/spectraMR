@@ -101,6 +101,7 @@ class TestAggregationProvenance:
         record = aggregation_provenance()
         assert record == {
             "psnr_reduction": PSNR_REDUCTION,
+            "ratio_metric_reduction": "per_sample_mean",
             "validation_epoch_weighting": VALIDATION_EPOCH_WEIGHTING,
         }
         assert record["psnr_reduction"] == "per_sample_mean"

@@ -9,33 +9,24 @@ Refactored to use DiffusionMixin for shared diffusion logic.
 
 from __future__ import annotations
 
-import inspect
 import logging
-from dataclasses import dataclass
-from typing import Any
+from collections.abc import Mapping
+from typing import Any, ClassVar
 
 import torch
 from torch import Tensor, nn
 
+from spectramr.config.schemas.child_node import ChildNode
 from spectramr.config.schemas.enums import SchedulerTypes
+from spectramr.models.child_slots import ChildSlot
+from spectramr.models.factories.child_builder import build_child
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
 
+from .cold_diffusion_support import ColdDiffusionGeneratorConfig, _denoiser_capabilities
 from .mixins import DiffusionMixin
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass
-class ColdDiffusionGeneratorConfig:
-    """Configuration for Cold Diffusion Generator parameters."""
-
-    timesteps: int = 1000
-    beta_schedule: str = "linear"
-    device: str | None = None
-    degradation_type: str = "noise"
-    cold_schedule: str = "linear"
-    restoration_steps: int = 1
 
 
 @register_model(name="cold_diffusion", training_mode="diffusion")
@@ -53,9 +44,15 @@ class ColdDiffusionGenerator(DiffusionMixin, IGenerator, nn.Module):
     - Schedule initialization
     """
 
+    child_slots: ClassVar[Mapping[str, ChildSlot]] = {
+        "denoising_model": ChildSlot(
+            defaulted=frozenset({"in_channels", "out_channels"}), swept=False
+        ),
+    }
+
     def __init__(
         self,
-        denoising_model: nn.Module | None = None,
+        denoising_model: ChildNode | Mapping[str, Any] | None = None,
         config: ColdDiffusionGeneratorConfig | None = None,
         timesteps: int | None = None,
         beta_schedule: str | None = None,
@@ -63,11 +60,14 @@ class ColdDiffusionGenerator(DiffusionMixin, IGenerator, nn.Module):
         degradation_type: str | None = None,
         cold_schedule: str | None = None,
         restoration_steps: int | None = None,
+        in_channels: int = 1,
+        out_channels: int = 1,
     ) -> None:
         """Initialize Cold Diffusion Generator.
 
         Args:
-            denoising_model: Neural network that predicts x_0 from x_t.
+            denoising_model: ``{type, params}`` of the network that predicts x_0 from x_t, its
+                channels defaulting to ``in_channels`` / ``out_channels``; ``None`` builds a UNet.
             config: Configuration object. If provided, overrides other params.
             timesteps: Number of diffusion timesteps.
             beta_schedule: Schedule type ('linear', 'cosine').
@@ -75,6 +75,8 @@ class ColdDiffusionGenerator(DiffusionMixin, IGenerator, nn.Module):
             degradation_type: Degradation type ('noise').
             cold_schedule: Cold schedule type ('linear', 'cosine').
             restoration_steps: Number of restoration steps.
+            in_channels: Channels of the data; the denoiser's default input width.
+            out_channels: Channels of the target; the denoiser's default output width.
         """
         super().__init__()
 
@@ -99,20 +101,21 @@ class ColdDiffusionGenerator(DiffusionMixin, IGenerator, nn.Module):
         if denoising_model is None:
             from .unet_generator import UNetGenerator
 
-            denoising_model = UNetGenerator(
-                in_channels=1,
-                out_channels=1,
-                output_activation=None,
+            denoiser = UNetGenerator(in_channels=1, out_channels=1, output_activation=None)
+        else:
+            denoiser = build_child(
+                ColdDiffusionGenerator,
+                "denoising_model",
+                denoising_model,
+                defaults={"in_channels": in_channels, "out_channels": out_channels},
             )
-        self.denoising_model = denoising_model
-        self._denoiser_takes_time, self._denoiser_takes_cond = _denoiser_capabilities(
-            denoising_model
-        )
+        self.denoising_model = denoiser
+        self._denoiser_takes_time, self._denoiser_takes_cond = _denoiser_capabilities(denoiser)
         if not self._denoiser_takes_time:
             logger.warning(
                 "ColdDiffusionGenerator: denoiser %s ignores the timestep, so every noise "
                 "level is denoised by one time-blind function.",
-                type(denoising_model).__name__,
+                type(denoiser).__name__,
             )
 
         # Set device
@@ -281,20 +284,3 @@ class ColdDiffusionGenerator(DiffusionMixin, IGenerator, nn.Module):
     def get_parameter_count(self) -> int:
         """Count total parameters in the denoising model."""
         return sum(p.numel() for p in self.denoising_model.parameters() if p.requires_grad)
-
-
-def _denoiser_capabilities(model: nn.Module) -> tuple[bool, bool]:
-    """Whether ``model`` uses a timestep and a ``cond``.
-
-    A declared ``consumes_time`` / ``consumes_cond`` wins over the signature, because a
-    forward can accept an argument it discards (UNet takes ``cond`` and drops it).
-    """
-    params = list(inspect.signature(model.forward).parameters.values())
-    positional = [
-        p
-        for p in params
-        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-    ]
-    takes_time = bool(getattr(model, "consumes_time", len(positional) >= 2))
-    takes_cond = bool(getattr(model, "consumes_cond", len(positional) >= 3))
-    return takes_time, takes_cond

@@ -1,9 +1,14 @@
 import logging
+from collections.abc import Iterable
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from spectramr.config.settings import TrainingSettings
 from spectramr.core.compute_device import resolve_torch_device
-from spectramr.data.metadata.path_resolver import PathResolver
+from spectramr.core.execution_ledger import ExecutionLedger
+from spectramr.core.memory_budget import apply_gpu_memory_cap
+from spectramr.data.index.path_resolver import PathResolver
+from spectramr.domain.exceptions import ConfigurationError
 
 # Interfaces
 from spectramr.domain.interfaces.checkpoint_service_interface import ICheckpointService
@@ -12,9 +17,11 @@ from spectramr.domain.interfaces.checkpoint_service_interface import ICheckpoint
 from spectramr.domain.interfaces.service_interfaces import (
     IDeviceService,
     ILoggingService,
-    IMemoryOptimizationService,
     IMetricsService,
 )
+
+# Factories
+from spectramr.infrastructure.checkpointing.facade import CheckpointStore
 from spectramr.infrastructure.di.di_container import (
     DIContainer,
     init_container,
@@ -24,19 +31,14 @@ from spectramr.infrastructure.logging import (
     LoggingServiceFactory,
     MetricsTracker,
 )
-
-# Factories
-from spectramr.infrastructure.checkpointing.facade import CheckpointStore
 from spectramr.infrastructure.logging.sinks import resolve_run_dir
 from spectramr.infrastructure.services.device_manager import DeviceManager
-
-# Phase 4: Additional Services (Memory)
-from spectramr.infrastructure.services.memory_optimization_service import (
-    MemoryOptimizationService,
-)
 from spectramr.infrastructure.validation.config_validation import (
     validate_config_at_startup,
 )
+
+if TYPE_CHECKING:
+    from spectramr.infrastructure.validation.config_health_checker import HealthCheckReport
 
 logger = logging.getLogger(__name__)
 
@@ -106,7 +108,8 @@ def _validate_data_availability_at_startup(config: TrainingSettings) -> None:
         # it raised "Data root not found" for a config whose data the loader would have
         # located via PathResolver's PROJECT_ROOT / SPECTRAMR_DATA_ROOT / legacy-prefix
         # handling (and its ``./databases`` default double-joined ``databases/...`` roots).
-        resolved = PathResolver.resolve(data_root)
+        # must_exist=False: the not-found ValueError below carries the actionable message.
+        resolved = PathResolver.resolve(data_root, must_exist=False)
         logger.info(f"[STARTUP] Validating data at: {data_root} -> {resolved}")
 
         if not Path(resolved).exists():
@@ -126,12 +129,26 @@ def _validate_data_availability_at_startup(config: TrainingSettings) -> None:
         raise
 
 
+def log_witness_findings(verdicts: Iterable[Any]) -> None:
+    """Log each non-passing witness verdict at startup; an INFO notice stays at ``info``.
+
+    An INFO verdict is non-passing only so the audit report prints it (the audit never
+    counts it); logging it as a warning would cry wolf on every arm that carries one.
+    """
+    for verdict in verdicts:
+        if verdict.passed:
+            continue
+        log = logger.info if verdict.severity == "info" else logger.warning
+        log("[witness] %s: %s", verdict.witness_name, verdict.message)
+
+
 def build_container(
     config: TrainingSettings,
     device: str | None = None,
     *,
     pipeline: str = "train",
     run_dir: str | Path | None = None,
+    health_report: "HealthCheckReport | None" = None,
 ) -> DIContainer:
     """
     Bootstrap the Dependency Injection container with strict validation.
@@ -143,6 +160,9 @@ def build_container(
     **Device**: resolved via ``spectramr.core.compute_device.resolve_torch_device``.
     A heavy ``pipeline`` with no accelerator raises ``AcceleratorRequiredError``
     rather than degrading to CPU.
+
+    **Health report**: pass the run's ``ConfigHealthChecker`` report when the caller
+    already computed it; the witness gate republishes it instead of re-running it.
     """
     # Validate configuration FIRST before any service creation.
     #
@@ -158,6 +178,20 @@ def build_container(
         WitnessSubject,
         run_witnesses,
     )
+    from spectramr.infrastructure.validation.witness.checks.schedule_certification_common import (
+        release_process_memo,
+    )
+
+    # The container is process-global: one build per ledger run. A second build in
+    # the same run would displace services the run already holds; a driver that
+    # runs several variants begins a ledger run per variant instead.
+    run = ExecutionLedger.current_or_begin(source=f"build_container:{pipeline}")
+    container = init_container()
+    if container.run is run:
+        raise ConfigurationError(
+            f"build_container was called twice within one run ({run.source!r}). "
+            "Call ExecutionLedger.begin_run() once per run or variant before building."
+        )
 
     validate_config_at_startup(config)
 
@@ -166,10 +200,12 @@ def build_container(
     # findings to a hard raise here would take arms offline as a side effect of
     # adding observability. This is the ratchet's first rung — see
     # docs/explanation/execution_ledger.md.
-    _subject = WitnessSubject.for_audit(config_path=None, settings=config)
-    for _v in run_witnesses(_subject, tiers=frozenset({Tier.T0, Tier.T1})):
-        if not _v.passed:
-            logger.warning("[witness] %s: %s", _v.witness_name, _v.message)
+    _subject = WitnessSubject.for_audit(
+        config_path=None, settings=config, health_report=health_report
+    )
+    log_witness_findings(run_witnesses(_subject, tiers=frozenset({Tier.T0, Tier.T1})))
+    # The audit twins the health check and the witnesses built have no reader past here.
+    release_process_memo()
 
     # Populate Model Registry (Discovery)
     from spectramr.models.init_registry import populate_model_registry
@@ -179,8 +215,8 @@ def build_container(
     # Phase 3c: Validate data availability at startup (fail-fast)
     _validate_data_availability_at_startup(config)
 
-    container = init_container()
-    container.clear()
+    container.shutdown()
+    container.run = run
 
     # 1. Device Manager
     # Device priority: CLI arg > config.run.device > config.training.device > "auto".
@@ -208,9 +244,10 @@ def build_container(
         pipeline,
     )
 
-    device_manager = DeviceManager(preferred_device=decision.device)
+    device_manager = DeviceManager(preferred_device=decision.device, pipeline=pipeline)
     register_service(IDeviceService, device_manager)
     register_service(DeviceManager, device_manager)
+    apply_gpu_memory_cap(decision.device, pipeline=pipeline)
 
     # 2. Logging
     # Logging config is REQUIRED by schema
@@ -283,12 +320,6 @@ def build_container(
     logging_service.attach_artifact_sink("loss_csv", lambda: metrics_service.training_csv)
 
     # ========== PHASE 4: Additional Services Registration ==========
-
-    # Memory Optimization Service
-    memory_service = MemoryOptimizationService()
-    memory_service.setup_memory_optimization()  # Setup Triton cache and memory settings
-    register_service(IMemoryOptimizationService, memory_service)
-    register_service(MemoryOptimizationService, memory_service)
 
     # NB: ``IManifestService``, ``IErrorHandlingService``,
     # ``IModelManagementService``, ``IModelCompilationService`` and

@@ -22,8 +22,8 @@ import logging
 import pytest
 
 from spectramr.infrastructure.training.strategies.lifecycle import (
-    LIFECYCLE_HOOKS,
-    StrategyLifecycleDriver,
+    EPOCH_HOOKS,
+    StrategyEpochHookDriver,
 )
 
 
@@ -46,7 +46,7 @@ class _SpyStrategy:
         self.calls.append(("on_validation_end", metrics))
 
 
-def _drive(driver: StrategyLifecycleDriver, *, steps: int, loader_len: int, start: int = 0):
+def _drive(driver: StrategyEpochHookDriver, *, steps: int, loader_len: int, start: int = 0):
     """Replay the loop's own boundary arithmetic against the driver.
 
     Mirrors ``_execute_training_loop``: ``begin_epoch`` every step before the
@@ -73,7 +73,7 @@ def _drive(driver: StrategyLifecycleDriver, *, steps: int, loader_len: int, star
 
 def test_the_first_begin_epoch_opens_the_epoch():
     spy = _SpyStrategy()
-    driver = StrategyLifecycleDriver(spy)
+    driver = StrategyEpochHookDriver(spy)
 
     assert driver.begin_epoch(0) is True
     assert spy.calls == [("on_epoch_start", 0)]
@@ -82,7 +82,7 @@ def test_the_first_begin_epoch_opens_the_epoch():
 def test_begin_epoch_is_idempotent_within_an_epoch():
     """The loop calls it every single step; only an index change may fire."""
     spy = _SpyStrategy()
-    driver = StrategyLifecycleDriver(spy)
+    driver = StrategyEpochHookDriver(spy)
 
     for _ in range(25):
         driver.begin_epoch(0)
@@ -98,7 +98,7 @@ def test_no_epoch_has_ended_at_the_very_first_boundary():
     run exactly one step, spending a patience tick on it.
     """
     spy = _SpyStrategy()
-    driver = StrategyLifecycleDriver(spy)
+    driver = StrategyEpochHookDriver(spy)
 
     driver.begin_epoch(0)
     assert driver.end_epoch({"val_psnr": 1.0}) is None
@@ -112,7 +112,7 @@ def test_end_epoch_reports_the_epoch_that_completed_not_the_current_one():
     ``N + 1``; passing that through would mislabel every epoch by one.
     """
     spy = _SpyStrategy()
-    driver = StrategyLifecycleDriver(spy)
+    driver = StrategyEpochHookDriver(spy)
 
     driver.begin_epoch(0)
     driver.begin_epoch(1)
@@ -131,7 +131,7 @@ def test_epoch_start_of_the_new_epoch_precedes_epoch_end_of_the_old_one():
     surprised by it should find this test rather than a silent surprise.
     """
     spy = _SpyStrategy()
-    _drive(StrategyLifecycleDriver(spy), steps=9, loader_len=4)
+    _drive(StrategyEpochHookDriver(spy), steps=9, loader_len=4)
 
     names = [(c[0], c[1] if len(c) > 1 and isinstance(c[1], int) else None) for c in spy.calls]
     start_1 = names.index(("on_epoch_start", 1))
@@ -141,7 +141,7 @@ def test_epoch_start_of_the_new_epoch_precedes_epoch_end_of_the_old_one():
 
 def test_a_replayed_loop_opens_and_closes_every_epoch_exactly_once():
     spy = _SpyStrategy()
-    _drive(StrategyLifecycleDriver(spy), steps=9, loader_len=4)
+    _drive(StrategyEpochHookDriver(spy), steps=9, loader_len=4)
 
     starts = [c[1] for c in spy.calls if c[0] == "on_epoch_start"]
     ends = [c[1] for c in spy.calls if c[0] == "on_epoch_end"]
@@ -153,7 +153,7 @@ def test_a_replayed_loop_opens_and_closes_every_epoch_exactly_once():
 def test_the_closed_epoch_carries_its_own_boundary_validation_metrics():
     """Epoch 0 closes on the validation taken at iteration 4, not at 0."""
     spy = _SpyStrategy()
-    _drive(StrategyLifecycleDriver(spy), steps=9, loader_len=4)
+    _drive(StrategyEpochHookDriver(spy), steps=9, loader_len=4)
 
     ends = {c[1]: c[2] for c in spy.calls if c[0] == "on_epoch_end"}
     assert ends[0] == {"val_psnr": 4.0}
@@ -168,7 +168,7 @@ def test_a_resumed_run_opens_its_epoch_without_inventing_an_ended_one():
     process may close is the first one it opened.
     """
     spy = _SpyStrategy()
-    driver = StrategyLifecycleDriver(spy)
+    driver = StrategyEpochHookDriver(spy)
     _drive(driver, steps=6, loader_len=10, start=25)  # 25..30, boundary at 30
 
     starts = [c[1] for c in spy.calls if c[0] == "on_epoch_start"]
@@ -179,7 +179,7 @@ def test_a_resumed_run_opens_its_epoch_without_inventing_an_ended_one():
 
 def test_end_epoch_called_twice_in_one_epoch_does_not_double_count():
     spy = _SpyStrategy()
-    driver = StrategyLifecycleDriver(spy)
+    driver = StrategyEpochHookDriver(spy)
     driver.begin_epoch(0)
     driver.begin_epoch(1)
 
@@ -195,7 +195,7 @@ def test_end_epoch_called_twice_in_one_epoch_does_not_double_count():
 
 def test_the_validation_pair_brackets_the_pass_with_its_metrics():
     spy = _SpyStrategy()
-    driver = StrategyLifecycleDriver(spy)
+    driver = StrategyEpochHookDriver(spy)
 
     driver.begin_validation()
     driver.end_validation({"val_psnr": 31.5})
@@ -207,7 +207,7 @@ def test_absent_metrics_reach_the_hook_as_an_empty_dict_not_none():
     """The hook is typed ``dict[str, float]``; ``None`` would ``AttributeError``
     inside any implementation that does the obvious ``metrics.get(...)``."""
     spy = _SpyStrategy()
-    driver = StrategyLifecycleDriver(spy)
+    driver = StrategyEpochHookDriver(spy)
 
     driver.end_validation(None)
     driver.begin_epoch(0)
@@ -229,7 +229,7 @@ def test_a_hook_cannot_mutate_the_loops_own_metrics_dict():
             metrics.clear()
 
     live = {"val_psnr": 30.0}
-    driver = StrategyLifecycleDriver(_Vandal())
+    driver = StrategyEpochHookDriver(_Vandal())
     driver.begin_epoch(0)
     driver.begin_epoch(1)
     driver.end_epoch(live)
@@ -245,7 +245,7 @@ def test_a_hook_cannot_mutate_the_loops_own_metrics_dict():
 def test_driven_reports_exactly_which_hooks_actually_fired():
     """NN16's observation: "declared" is not delivery, "fired" is."""
     spy = _SpyStrategy()
-    driver = StrategyLifecycleDriver(spy)
+    driver = StrategyEpochHookDriver(spy)
     assert driver.driven == frozenset()
 
     driver.begin_epoch(0)
@@ -258,7 +258,7 @@ def test_driven_reports_exactly_which_hooks_actually_fired():
 def test_the_first_fire_of_each_hook_is_logged_at_info(caplog):
     """A run's own log is the operator-visible proof the contract is driven."""
     spy = _SpyStrategy()
-    driver = StrategyLifecycleDriver(spy)
+    driver = StrategyEpochHookDriver(spy)
 
     logger_name = "spectramr.infrastructure.training.strategies.lifecycle"
     with caplog.at_level(logging.INFO, logger=logger_name):
@@ -279,7 +279,7 @@ def test_a_strategy_missing_a_hook_is_reported_once_and_skipped(caplog):
         def on_epoch_start(self, epoch):
             pass
 
-    driver = StrategyLifecycleDriver(_Partial())
+    driver = StrategyEpochHookDriver(_Partial())
     with caplog.at_level(logging.WARNING):
         driver.begin_validation()
         driver.begin_validation()
@@ -298,7 +298,7 @@ def test_a_raising_hook_propagates_rather_than_being_swallowed():
             raise RuntimeError("stage unfreeze failed")
 
     with pytest.raises(RuntimeError, match="stage unfreeze failed"):
-        StrategyLifecycleDriver(_Boom()).begin_epoch(0)
+        StrategyEpochHookDriver(_Boom()).begin_epoch(0)
 
 
 def test_the_hook_census_matches_what_the_base_strategy_declares():
@@ -312,7 +312,22 @@ def test_the_hook_census_matches_what_the_base_strategy_declares():
         for name in vars(BaseTrainingStrategy)
         if name.startswith("on_") and callable(vars(BaseTrainingStrategy)[name])
     }
-    assert declared == set(LIFECYCLE_HOOKS), (
+    assert declared == set(EPOCH_HOOKS), (
         "BaseTrainingStrategy declares lifecycle hooks the driver does not "
-        f"dispatch: {sorted(declared - set(LIFECYCLE_HOOKS))}"
+        f"dispatch: {sorted(declared - set(EPOCH_HOOKS))}"
     )
+
+
+def test_the_first_completed_epoch_enforces_the_declared_budget_once(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from spectramr.infrastructure.training.strategies import lifecycle
+
+    seen: list[tuple] = []
+    monkeypatch.setattr(lifecycle, "enforce_after_epoch0", lambda gb, dev: seen.append((gb, dev)))
+    spy = _SpyStrategy()
+    spy.device = "cpu"
+    spy.capabilities = SimpleNamespace(compute_budget=SimpleNamespace(peak_memory_gb=8.0))
+    driver = StrategyEpochHookDriver(spy)
+    _drive(driver, steps=12, loader_len=4)
+    assert seen == [(8.0, "cpu")]

@@ -31,6 +31,8 @@ from typing import Any
 
 import numpy as np
 
+from spectramr.data.ismrmrd_header import header_text, read_ismrmrd_header
+
 # The 10 needs (DATASETS_compilation.md): 1 multi-echo B0/QSM · 2 B1+ · 3 phase-cycled
 # bSSFP · 4 non-Cartesian+trajectory · 5 MRF · 6 fMRI/4D/cine · 7 qMRI T1/T2/PD ·
 # 8 ULF->HF · 9 multi-vendor · 10 multi-coil+calibration.
@@ -310,11 +312,11 @@ def profile_bart(path: str | _Path) -> dict:
 
 def profile_nifti(path: str | _Path) -> dict:
     """Profile a NIfTI record from its header (voxel spacing, matrix, 4D temporality)."""
-    import nibabel as nib
+    from spectramr.data.readers import read_headers
 
-    img: Any = nib.load(str(path))  # nibabel's union return type hides shape/header
-    shape = [int(s) for s in img.shape]
-    zooms = [float(z) for z in img.header.get_zooms()]
+    header = read_headers(_Path(path))[0]
+    shape = [int(s) for s in header.shape]
+    zooms = [float(z) for z in header.zooms]
     is_4d = len(shape) >= 4 and shape[3] > 1
 
     geometry = {
@@ -327,7 +329,7 @@ def profile_nifti(path: str | _Path) -> dict:
     features: dict[str, dict] = {
         "temporal_4d": present(f"4D volume, {shape[3]} frames") if is_4d else absent()
     }
-    is_complex = bool(np.iscomplexobj(np.empty(0, dtype=img.get_data_dtype())))
+    is_complex = bool(np.iscomplexobj(np.empty(0, dtype=header.dtype)))
     if is_complex:
         features["phase"] = present("complex NIfTI dtype")
     features.update(_features_from_name(path))
@@ -340,23 +342,8 @@ def profile_nifti(path: str | _Path) -> dict:
     }
 
 
-_ISMRMRD_NS = "{http://www.ismrm.org/ISMRMRD}"
-
-
-def _xml_text(value) -> str:
-    """Decode an h5py-stored XML header (bytes / np.bytes_ / str / 1-elem array)."""
-    if isinstance(value, np.ndarray):
-        value = value[0] if value.size else b""
-    if isinstance(value, bytes | bytearray):
-        return value.decode("utf-8", "replace")
-    return str(value)
-
-
 def _parse_ismrmrd_xml(text: str) -> dict:
     """Extract field strength, coils, vendor, matrix, FOV, trajectory, TE from the XML."""
-    import xml.etree.ElementTree as ET
-
-    ns = _ISMRMRD_NS
     out: dict = {
         "trajectory": None,
         "field_strength_t": None,
@@ -367,32 +354,19 @@ def _parse_ismrmrd_xml(text: str) -> dict:
         "te_ms": None,
     }
     try:
-        root = ET.fromstring(text)
-    except ET.ParseError:
+        h = read_ismrmrd_header(text)
+    except ValueError:
         return out
-
-    asi = root.find(f"{ns}acquisitionSystemInformation")
-    if asi is not None:
-        out["vendor"] = asi.findtext(f"{ns}systemVendor") or None
-        fs = asi.findtext(f"{ns}systemFieldStrength_T")
-        out["field_strength_t"] = float(fs) if fs else None
-        rc = asi.findtext(f"{ns}receiverChannels")
-        out["n_coils"] = int(rc) if rc else None
-
-    enc = root.find(f"{ns}encoding")
-    if enc is not None:
-        out["trajectory"] = enc.findtext(f"{ns}trajectory") or None
-        mx = enc.find(f"{ns}encodedSpace/{ns}matrixSize")
-        if mx is not None:
-            out["matrix"] = [int(mx.findtext(f"{ns}{a}", "0")) for a in ("x", "y")]
-        fov = enc.find(f"{ns}encodedSpace/{ns}fieldOfView_mm")
-        if fov is not None:
-            out["fov_mm"] = [float(fov.findtext(f"{ns}{a}", "0")) for a in ("x", "y", "z")]
-
-    seq = root.find(f"{ns}sequenceParameters")
-    if seq is not None:
-        tes = [float(e.text) for e in seq.findall(f"{ns}TE") if e.text]
-        out["te_ms"] = tes or None
+    matrix, fov = h["encoded_matrix"], h["encoded_fov_mm"]
+    out.update(
+        vendor=h["system_vendor"],
+        field_strength_t=h["system_field_strength_T"],
+        n_coils=h["receiver_channels"],
+        trajectory=h["trajectory"],
+        matrix=None if matrix is None else list(matrix[:2]),
+        fov_mm=None if fov is None else list(fov),
+        te_ms=h["TE"] or None,
+    )
     return out
 
 
@@ -405,24 +379,20 @@ def profile_ismrmrd(path: str | _Path) -> dict:
     coil count. Trajectory and multi-echo B0 are positively rule-out-able from the
     header; raw k-space is complex (phase present).
     """
-    import h5py
-
-    def _value(node: Any) -> Any:  # read an h5py Dataset's value (weak h5py stubs)
-        return node[()]
+    from spectramr.data.readers import containers
 
     xml_text = ""
     kspace_shape = None
-    with h5py.File(path, "r") as f:
-        for key in f:
-            item = f[key]
-            if isinstance(item, h5py.Group) and "xml" in item:
-                xml_text = _xml_text(_value(item["xml"]))
-                break
-        if not xml_text and "ismrmrd_header" in f:
-            xml_text = _xml_text(_value(f["ismrmrd_header"]))
-        if "kspace" in f:
-            ks: Any = f["kspace"]
-            kspace_shape = tuple(int(s) for s in ks.shape)
+    members = containers.list_members(path)
+    for m in members:
+        if m.kind == "group" and containers.has_member(path, f"{m.name}/xml"):
+            xml_text = header_text(containers.read_string(path, f"{m.name}/xml"))
+            break
+    if not xml_text and any(m.name == "ismrmrd_header" for m in members):
+        xml_text = header_text(containers.read_string(path, "ismrmrd_header"))
+    for m in members:
+        if m.name == "kspace" and m.kind == "dataset":
+            kspace_shape = tuple(int(s) for s in m.shape)
 
     h = _parse_ismrmrd_xml(xml_text) if xml_text else {}
     n_coils = h.get("n_coils")
@@ -466,30 +436,32 @@ def profile_ismrmrd(path: str | _Path) -> dict:
     }
 
 
+_DICOM_PROFILE_TAGS = (
+    "MagneticFieldStrength", "PixelSpacing", "Rows", "Columns", "RepetitionTime", "EchoTime",
+    "FlipAngle", "Manufacturer",
+)  # fmt: skip
+
+
 def profile_dicom(path: str | _Path) -> dict:
     """Profile a DICOM record from its tags (TR/TE/flip/field/vendor/matrix)."""
-    import pydicom
+    from spectramr.data.readers.headers import read_dicom_elements
 
-    ds = pydicom.dcmread(str(path), stop_before_pixels=True, force=True)
-
-    def _f(tag):
-        v = ds.get(tag)
-        return float(v) if v is not None else None
-
-    field_t = _f("MagneticFieldStrength")
-    spacing = ds.get("PixelSpacing")
+    ds = read_dicom_elements(path, _DICOM_PROFILE_TAGS, force=True)
+    spacing, rows, cols = ds["PixelSpacing"], ds["Rows"], ds["Columns"]
+    if spacing is not None and not isinstance(spacing, list):
+        spacing = [spacing]
     geometry = {
-        "matrix": [int(ds.Rows), int(ds.Columns)] if "Rows" in ds and "Columns" in ds else None,
+        "matrix": [int(rows), int(cols)] if rows is not None and cols is not None else None,
         "n_slices": None,
         "n_coils": None,
-        "voxel_spacing_mm": [float(s) for s in spacing] if spacing else None,
+        "voxel_spacing_mm": [float(s) for s in spacing] if spacing is not None else None,
         "domain": "image",
     }
     contrast = {
-        "field_strength_t": field_t,
-        "tr_ms": [_f("RepetitionTime")] if "RepetitionTime" in ds else None,
-        "te_ms": [_f("EchoTime")] if "EchoTime" in ds else None,
-        "flip_deg": [_f("FlipAngle")] if "FlipAngle" in ds else None,
+        "field_strength_t": ds["MagneticFieldStrength"],
+        "tr_ms": [ds["RepetitionTime"]] if ds["RepetitionTime"] is not None else None,
+        "te_ms": [ds["EchoTime"]] if ds["EchoTime"] is not None else None,
+        "flip_deg": [ds["FlipAngle"]] if ds["FlipAngle"] is not None else None,
         "complex": False,
     }
     features = _features_from_name(path)
@@ -498,44 +470,44 @@ def profile_dicom(path: str | _Path) -> dict:
         "geometry": geometry,
         "contrast": contrast,
         "features": features,
-        "vendor": ds.get("Manufacturer"),
+        "vendor": ds["Manufacturer"],
     }
 
 
 def profile_twix(path: str | _Path) -> dict:
     """Profile a Siemens TWIX ``.dat`` record from its protocol header (header-only).
 
-    Delegates to the dependency-free :func:`spectramr.data.twix.parse_twix_header` (no
+    Reads the header through ``spectramr_io`` (:func:`spectramr.data.readers.headers.twix_header`, no
     k-space read). The vendor is always Siemens. Multi-contrast (``lContrasts >= 2``)
     proves multi-echo B0 capability (need 1), matching the ISMRMRD logic; raw k-space is
     complex (phase). bSSFP/TrueFISP is recorded as ``contrast.sequence`` but
     ``phase_cycled_bssfp`` (need 3) is left *unknown* unless the filename names it — a
     single header cannot prove the RF phase-cycling, so it must not be guessed absent.
     """
-    from spectramr.data.twix import parse_twix_header
+    from spectramr.data.readers.headers import twix_header
 
-    hdr = parse_twix_header(path)
+    hdr = twix_header(path)
     geometry = {
-        "matrix": hdr.matrix,
+        "matrix": hdr["matrix"],
         "n_slices": None,
-        "n_coils": hdr.n_coils,
+        "n_coils": hdr["n_coils"],
         "voxel_spacing_mm": None,
         "domain": "kspace",
     }
     contrast = {
-        "field_strength_t": hdr.field_strength_t,
-        "sequence": hdr.sequence,
-        "n_echoes": hdr.n_contrasts,
-        "te_ms": hdr.te_ms,
-        "tr_ms": hdr.tr_ms,
-        "flip_deg": hdr.flip_deg,
+        "field_strength_t": hdr["field_strength_t"],
+        "sequence": hdr["sequence"],
+        "n_echoes": hdr["n_contrasts"],
+        "te_ms": hdr["te_ms"],
+        "tr_ms": hdr["tr_ms"],
+        "flip_deg": hdr["flip_deg"],
         "complex": True,
     }
     features: dict[str, dict] = {"phase": present("TWIX raw complex k-space")}
-    if hdr.n_contrasts is not None:
+    if hdr["n_contrasts"] is not None:
         features["b0_field"] = (
-            present(f"multi-contrast TWIX ({hdr.n_contrasts} echoes)")
-            if hdr.n_contrasts >= 2
+            present(f"multi-contrast TWIX ({hdr['n_contrasts']} echoes)")
+            if hdr["n_contrasts"] >= 2
             else absent()
         )
     features.update(_features_from_name(path))
@@ -544,7 +516,7 @@ def profile_twix(path: str | _Path) -> dict:
         "geometry": geometry,
         "contrast": contrast,
         "features": features,
-        "vendor": hdr.vendor,
+        "vendor": hdr["vendor"],
     }
 
 

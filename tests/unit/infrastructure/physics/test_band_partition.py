@@ -16,11 +16,11 @@ torch = pytest.importorskip("torch")
 
 from torch.nn.functional import avg_pool2d, interpolate  # noqa: E402
 
+from spectramr.infrastructure.physics.band_components import band_partition  # noqa: E402
 from spectramr.infrastructure.physics.band_partition import (  # noqa: E402
     acquisition_rho,
     band_edges,
     band_masks,
-    band_partition,
     band_transfer,
     super_nyquist_band_indices,
 )

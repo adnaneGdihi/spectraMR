@@ -3,7 +3,7 @@
 The release lane cannot be executed here -- no runner, no PyPI, and the act it
 performs is one-shot: PyPI never re-issues a filename, so a lane that publishes
 the wrong thing costs a version number rather than a re-run. That makes it the
-third blindness shape from ``.agent/rules/detectors.md``: a detector whose
+third blindness shape from the ``planting-gate-violations`` skill: a detector whose
 subject cannot be driven. The response is to make the properties *decidable from
 the document* and plant each one against a mutated copy -- pinning the parsed
 structure, never the prose, so a reworded comment does not turn a lane red and a

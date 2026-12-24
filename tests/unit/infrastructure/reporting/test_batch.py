@@ -56,8 +56,9 @@ def test_generate_reports_produces_index_and_per_run(tmp_path):
     assert out["n_runs"] == 2
     assert out["n_ok"] == 2
     assert out["index"] is not None and out["index"].exists()
-    doc = out["index"].read_text()
-    assert "runA" in doc and "runB" in doc
+    # The hub page renders runs from its index data, written once beside it.
+    index = (out["index"].parent / "_hub_data" / "index.js").read_text()
+    assert "runA" in index and "runB" in index
     # each run got its own report dir
     assert (tmp_path / "runA" / "report").exists()
     assert (tmp_path / "runB" / "report").exists()
@@ -98,7 +99,7 @@ def test_profiling_runs_are_not_discovered_as_experiments(tmp_path):
     """A profiling run carries the same markers as a real one.
 
     Without `profiles` in the skip set it would be reported as an experiment —
-    but only for an arm not yet trained, because `_is_run_dir` stops the descent
+    but only for an arm not yet trained, because `is_run_dir` stops the descent
     at a real run. That makes the phantom appear and disappear with unrelated
     history, so it is pinned rather than left to the discovery order.
     """

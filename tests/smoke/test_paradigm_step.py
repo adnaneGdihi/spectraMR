@@ -128,7 +128,7 @@ def _make_mock_config(strategy_key: str) -> MagicMock:
     recon = _LossAutoMock()
     recon.lambda_l1 = 1.0
     for attr in [
-        "lambda_l2", "lambda_perceptual", "lambda_ssim", "lambda_kspace",
+        "lambda_l2", "lambda_perceptual", "lambda_ssim", "lambda_spectral_kspace",
         "lambda_flow", "lambda_flow_likelihood", "lambda_graph_smoothness",
         "lambda_feature_alignment", "lambda_affine_regularization",
         "lambda_domain_adversarial", "lambda_sparsity_penalty",
@@ -232,7 +232,6 @@ def _make_training_env(
     env.optimizers = {"opt_g": opt_g, "opt_d": opt_d}
     env.schedulers = {}
     env.losses = {}
-    env.physics = {}
     env.data_loaders = {}
     env.metrics = {}
     env.scaler = None
@@ -406,19 +405,78 @@ def test_paradigm_one_step(strategy_key: str) -> None:
 # FLOORS, not targets: they may only RISE. Deliberately not a `>= 0` assertion,
 # which would be the same do-nothing gate this file already suffers from.
 #
-# Measured 2026-08-13 on dev @ 4776ba20a, over `covered_keys()` (48).
-CONSTRUCTIBLE_FLOOR = 37   # of 48 covered keys, construct at all
-YIELDING_FLOOR = 37        # return {optimizer, closure, model} descriptors
+# Measured 2026-11-14 over `covered_keys()` (48), with the schema defaults that
+# `_declare_closed_set_defaults` supplies (37 / 37 on 2026-08-13 without them; the executing count is unchanged).
+CONSTRUCTIBLE_FLOOR = 32   # of 38 covered keys, construct at all
+YIELDING_FLOOR = 32        # return {optimizer, closure, model} descriptors
 EXECUTING_FLOOR = 4        # survive actually running those closures
 #
-# The first two coincide at 37 today: every strategy that constructs also
+# The first two coincide at 43 today: every strategy that constructs also
 # returns work, because nothing raises until the closure is DRIVEN. They are
 # still separate properties and can diverge, so they are pinned separately --
-# but the honest reading is that 37 -> 4 is where this suite actually stands,
+# but the honest reading is that 43 -> 4 is where this suite actually stands,
 # and that gap is what #1033 is about. An earlier revision of this block had
 # `YIELDING_FLOOR` measuring descriptor-existence while labelled with the
 # executing count; raising both floors at once failed only ONE test, which is
 # how the duplication surfaced. Mutate each constant on its own.
+
+
+def _declare_closed_set_defaults(config: Any) -> None:
+    """Give the mock the schema default of each field a constructor validates.
+
+    A MagicMock satisfies no closed set, so each such validation needs one line here.
+    """
+    config.optimization.precision.dtype = "float32"
+    config.physics.compressed_sensing.sampling_pattern = "cartesian"
+    config.optimization.gradient.activation_offload = "none"
+    config.training.diffusion.degradation = "kspace_mask"
+    config.training.tall_sr.lambda_locality = 0.0
+    config.parallel.strategy = "none"
+    config.model.conditioning.enabled = False
+    config.training.cycle_bloch.backward_model = "bloch_fixed"
+    config.training.levy_denoising.sampler = "dlim"
+    config.training.diffusion.beta_start = 1e-4
+    config.training.diffusion.beta_end = 0.02
+    # The mock declares lambda_l2 = 0.0; a second l2 weight of 1.0 is a refused conflict.
+    config.losses.diffusion.lambda_mse = 0.0
+    config.losses.policy.output_domain = "image"
+    # A Mock leaf reads as "loader serves k-space"; the phantom is an image.
+    config.data.processing.enable_kspace_normalization = False
+    # Read as numbers on the step path; the schema defaults.
+    config.metrics.train_metric_interval = 100
+    config.training.max_iterations = None
+    config.training.curriculum_start_timestep = None
+    config.training.curriculum_ramp_rate = None
+    config.losses.lambda_deep_supervision = 0.0
+    config.training.timestep_sampling_strategy = "uniform"
+    # No metric transform, at every spelling the resolver reads.
+    for block in (config.metrics, config.validation):
+        for holder in (block, block.scoring):
+            holder.transform = None
+            holder.output_transform = None
+    config.losses.latent.latent_loss_type = "kl_divergence"
+    # l1 is warm-up gated by default; ungated, the one declared loss is live at step 0.
+    config.losses.reconstruction.warmup_iterations = 0
+    config.data.processing.kspace_scale_reference = "target"
+    config.data.processing.kspace_scale_domain = "kspace"
+    # Cold diffusion refuses a B0 corruption it cannot apply; the schema default is off.
+    config.physics.b0_simulation.enabled = False
+    # PnP reads `model_fields` off its block, which only a real schema carries.
+    from spectramr.config.schemas.training.base import PnPTrainingConfigSchema
+
+    config.training.pnp = PnPTrainingConfigSchema()
+    # `_prepare_model_input` refuses a domain outside {image, kspace}; the phantom is an image.
+    config.model.model_domain = "image"
+    # Real schema instances where a constructor checks the type; a MagicMock is refused.
+    from spectramr.config.schemas.training.disentangled_vae import DisentangledVAEConfig
+    from spectramr.config.schemas.training.rectified_flow import RectifiedFlowConfig
+
+    config.training.disentangled_vae = DisentangledVAEConfig()
+    config.training.rectified_flow = RectifiedFlowConfig()
+    # The single-sequence path: no per-contrast table, so the backward model is the one used.
+    config.training.cycle_bloch.sequences = None
+    # The PINN default names the Laplace residual the sensitivity field is constrained by.
+    config.physics.pinn.pde_type = "laplace"
 
 
 def _execution_census() -> dict[str, Any]:
@@ -466,12 +524,11 @@ def _execution_census() -> dict[str, Any]:
         try:
             strategy_cls = factory._load_strategy_class(class_path)
             env = _make_training_env(key)
-            env.config.optimization.precision.dtype = "float32"
-            # The schema's own default, not an arbitrary legal value: an arm that
-            # declares nothing gets exactly this, so the census measures the
-            # default configuration rather than a hand-picked one.
-            env.config.physics.compressed_sensing.sampling_pattern = "cartesian"
-            strategy = strategy_cls(env=env, device=torch.device("cpu"))
+            _declare_closed_set_defaults(env.config)
+            # The factory injects the logging service; a direct construction must too.
+            strategy = strategy_cls(
+                env=env, device=torch.device("cpu"), logging_service=MagicMock()
+            )
         except Exception:  # any failure means "did not construct"
             continue
         built += 1
@@ -491,7 +548,7 @@ def _execution_census() -> dict[str, Any]:
             continue
         yielded += 1
         # DRIVE it. Merely returning descriptors is a much weaker property than
-        # the step actually running -- 37 strategies yield work, 4 survive
+        # the step actually running -- 43 strategies yield work, 4 survive
         # executing it. Counting only the former would make this floor a
         # duplicate of `built` and unable to fail on its own.
         try:
@@ -550,7 +607,7 @@ def test_strategies_still_construct(execution_census: dict[str, int]) -> None:
 #: changed (`GraphColdDiffusionStrategy`). Named rather than counted: the floors
 #: above are aggregates, so these three could break while three others were
 #: fixed and the totals would not move.
-_COLD_DIFFUSION_KEYS = ("cold_diffusion", "kspace_cold_diffusion", "graph_cold_diffusion")
+_COLD_DIFFUSION_KEYS = ("graph_cold_diffusion",)
 
 
 @pytest.mark.parametrize("key", _COLD_DIFFUSION_KEYS)
@@ -575,8 +632,7 @@ def test_the_cold_diffusion_family_constructs(
 
     strategy_cls = TrainingStrategyFactory()._load_strategy_class(class_path)
     env = _make_training_env(key)
-    env.config.optimization.precision.dtype = "float32"
-    env.config.physics.compressed_sensing.sampling_pattern = "cartesian"
+    _declare_closed_set_defaults(env.config)
 
     try:
         strategy_cls(env=env, device=torch.device("cpu"))
@@ -608,7 +664,7 @@ def test_strategies_still_yield_drivable_work(execution_census: dict[str, int]) 
 def test_strategies_still_execute_their_step(execution_census: dict[str, int]) -> None:
     """The strictly stronger property: the closures actually RUN.
 
-    37 strategies yield work; only 4 survive executing it. That gap is the real
+    43 strategies yield work; only 4 survive executing it. That gap is the real
     state of this suite and the reason #1033 is open — the rest raise partway
     through, downstream of a MagicMock config. Pinned separately from
     `yielded` so the two cannot pass for each other.

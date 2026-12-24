@@ -24,7 +24,6 @@ inside each function so that this module is importable even when
 
 from __future__ import annotations
 
-import sys
 
 # Guard: try to import hypothesis at module level only to detect presence.
 _HYPOTHESIS_AVAILABLE: bool = False

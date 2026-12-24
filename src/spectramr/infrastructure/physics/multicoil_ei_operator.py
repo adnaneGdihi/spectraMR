@@ -37,7 +37,12 @@ from __future__ import annotations
 import torch
 
 from spectramr.infrastructure.physics.coil_sensitivity import coil_support
-from spectramr.infrastructure.physics.fft_ops import sense_adjoint, sense_forward
+from spectramr.infrastructure.physics.fft_ops import (
+    normal_weight,
+    sense_adjoint,
+    sense_forward,
+    sense_normal,
+)
 
 __all__ = ["MulticoilEIOperator", "interleaved_to_complex", "require_complex_maps"]
 
@@ -119,6 +124,7 @@ class MulticoilEIOperator:
     def __init__(self, maps: torch.Tensor | None, mask: torch.Tensor | None, *, where: str) -> None:
         self.maps = require_complex_maps(maps, where=where)
         self.mask = _as_complex(mask)
+        self._normal_weight: torch.Tensor | None = None  # built on the first normal() call
 
     @classmethod
     def resolve(
@@ -143,15 +149,23 @@ class MulticoilEIOperator:
         r""":math:`A^Hk=S^HF^HMk` as a complex ``[B, 1, H, W]`` image (the solver form)."""
         return sense_adjoint(kspace, self.maps, self.mask)
 
-    def lipschitz_bound(self) -> float:
+    def normal(self, x: torch.Tensor) -> torch.Tensor:
+        r""":math:`A^H A x`, equal to ``adjoint(forward(x))`` without the centring shifts."""
+        if self._normal_weight is None and self.mask is not None:
+            self._normal_weight = normal_weight(self.mask)
+        return sense_normal(interleaved_to_complex(x), self.maps, self._normal_weight)
+
+    def lipschitz_bound(self) -> torch.Tensor:
         r"""Upper bound on :math:`\lVert A\rVert^2`: :math:`\max_r\sum_c|S_c(r)|^2`.
 
         :math:`F` is unitary and :math:`0\le M\le 1`, so
         :math:`\lVert MFSx\rVert^2\le\max_r\sum_c|S_c(r)|^2\,\lVert x\rVert^2`. A few
         power iterations approach :math:`L` from below; this never gives a step
         above :math:`1/L`. Assumes a mask with entries in :math:`[0, 1]`.
+
+        A detached 0-d tensor on the maps' device: the CS models call it in every forward.
         """
-        return float(self.maps.abs().pow(2).sum(dim=1).amax())
+        return self.maps.detach().abs().pow(2).sum(dim=1).amax()
 
     def restrict(self, image: torch.Tensor) -> torch.Tensor:
         r"""``image`` zeroed where no coil measures it, in the layout it came in.

@@ -20,6 +20,7 @@ import types
 import torch
 from torch import nn
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.gan import GANTrainingStrategy
 from spectramr.models.losses.computers.base import LossOutput
 
@@ -39,6 +40,7 @@ class _FakeLossComputer:
 
 def _make_strategy(gen, disc):
     s = object.__new__(GANTrainingStrategy)
+    s.loop_state = LoopState()
     s.env = types.SimpleNamespace(generator=gen, step=0)
     s.loss_computer = _FakeLossComputer()
     s.config = types.SimpleNamespace(

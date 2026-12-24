@@ -20,156 +20,98 @@ Two separate concerns live here.
 uniform subsampling, and a random draw here would perturb
 ``initialize_accelerator`` seeding and break run-to-run reproducibility.
 
-**Below the cap** — an exact selection fast path. ``torch.quantile`` sorts the
-whole tensor (``O(n log n)``) to read at most two order statistics; two
-``torch.kthvalue`` selections (``O(n)``) read the same two, and interpolating
-between them reproduces torch's answer **bit for bit** — but only when the rank
-``q * (n - 1)`` is evaluated in the *tensor's own* dtype, which is what torch
-does internally. Evaluating that rank in Python ``float`` (float64) is what
-makes the two disagree.
-
-That distinction matters for reading issue #1537, which reported the symptom
-(divergence appearing above ~2**18 elements) and attributed it to ``kthvalue``
-being inexact at scale. Measured, that attribution is wrong: with the rank in
-the tensor dtype the route is bit-exact at 262,144 and 1,048,576 — the sizes the
-issue flagged as unsafe — and a control using a full ``sort`` under the *same*
-float64 rank arithmetic diverges identically. The selection method was never the
-cause; the rank dtype was. Size was a proxy for "the two roundings happen to
-differ here".
-
-The fast path is **guarded, not approximate**. Every precondition it cannot
-honour bit-exactly delegates to ``torch.quantile`` instead of returning a near
-answer (non-negotiable 3) — see :func:`_fast_select_quantile` for the four that
-bite and why.
+**Below the cap** — a tensor with no autograd graph goes to ``spectramr_io``'s percentile on
+its own device (CPU or CUDA); a graph, a traced transform or a dtype the library does not take
+stays on ``torch.quantile``. The library is handed ``q`` as torch rounds it (to the input
+dtype), so both read the same two order statistics; only the last bit of the interpolation
+between them can differ.
 """
 
 from __future__ import annotations
 
+import functools
+from collections.abc import Sequence
+
 import torch
+
+from spectramr.core.library_route import library_serves
 
 #: torch.quantile's hard cap on the reduced dimension.
 QUANTILE_MAX_ELEMS = 1 << 24
 
-#: Element count below which the selection fast path is not worth its guards.
-#:
-#: The guards are two ``O(n)`` reductions against an ``O(n log n)`` sort, so the
-#: crossover is a constant-factor question, not a complexity one, and only
-#: measurement settles it. Measured (CPU, 1 thread, gradient-magnitude-shaped
-#: data, ``q=0.9``, min-of-9 trials over 3 seeds): the selection route *loses*
-#: below this size — 0.78x at n=1024, 0.82x at n=2048 — and wins from 4096 up
-#: (1.44x at 4096, 1.58x at 16,384, 2.40x at 102,400). 4096 is the first size
-#: where it wins on both the sparse gradient-magnitude and uniform
-#: distributions, so it is the crossover rather than a round number near it.
-#:
-#: Below the threshold the declined call costs nothing measurable: 0.96-1.02x
-#: against this function's previous body, i.e. inside noise.
-_FAST_SELECT_MIN_ELEMS = 1 << 12
-
-#: Dtypes the fast path is verified bit-exact on. Anything else delegates, so a
-#: dtype ``kthvalue`` accepts but ``torch.quantile`` rejects (e.g. float16)
-#: keeps raising through the one owner rather than being silently widened.
-_FAST_SELECT_DTYPES = frozenset({torch.float32, torch.float64})
-
 __all__ = ["QUANTILE_MAX_ELEMS", "robust_quantile"]
 
 
-def _fast_select_quantile(flat: torch.Tensor, q: float) -> torch.Tensor | None:
-    """Exact ``q``-quantile of 1-D *flat* via two ``kthvalue`` selections.
+@functools.cache
+def _torch_ranks_in_float64() -> bool | None:
+    """Whether this torch evaluates the quantile rank in float64 rather than the input dtype.
 
-    Returns ``None`` when any precondition for bit-identity does not hold; the
-    caller then delegates to ``torch.quantile``. ``None`` never means "an
-    approximation was returned" — this helper is exact or absent, because a
-    close-enough number here is exactly the silent-fallback shape
-    non-negotiable 3 forbids.
-
-    The five preconditions that actually bite, all measured rather than assumed:
-
-    * **NaN.** ``kthvalue`` does not propagate it. On ``rand(1000)`` with one
-      element set to NaN, ``torch.quantile(x, 0.9)`` is NaN while the selection
-      route returns ``0.9038815498352051`` — a plausible, wrong number.
-    * **±inf.** Interpolating between two infinities is NaN, where sorting is
-      not. Folded into the same ``isfinite`` scan as NaN.
-    * **Negative zero.** ``sort`` and ``kthvalue`` order tied ``-0.0``/``+0.0``
-      differently, so one can return ``-0.0`` where the other returns ``0.0``.
-      Numerically equal; not bit-identical, and bit-identity is the contract.
-    * **Non-CPU / other dtypes.** Verified on CPU float32/float64 only. On CUDA
-      the ``int(pos.floor())`` below is also a host sync.
-    * **Above ``QUANTILE_MAX_ELEMS``.** ``kthvalue`` carries no such cap, so it
-      answers where ``torch.quantile`` raises ``quantile() input tensor is too
-      large``. Measured at ``n = 2**24 + 1``: torch raises, the selection route
-      returns ``0.9000321626663208``. Unreachable with the default ``max_elems``
-      (decimation guarantees ``n <= max_elems`` before the call) but reachable
-      through the public signature as ``robust_quantile(x, q, max_elems=2**30)``.
-      Above the cap there is no reference value to be identical *to*, so the
-      fast path declines and the canonical raise stands.
+    Both round ``q`` to the input dtype first. torch <= 2.13 ranks in the input dtype; 2.14
+    ranks in float64 (``Sorting.cpp``: ``q.to(rank_dtype)``). A step at index 9900 of 10,000
+    reads the interpolation weight directly: 0.009765625 under a float32 rank. ``None`` when
+    neither rule reproduces this torch, so the fast path declines.
     """
-    n = flat.numel()
-    if (
-        n < _FAST_SELECT_MIN_ELEMS
-        or n > QUANTILE_MAX_ELEMS
-        or flat.device.type != "cpu"
-        or flat.dtype not in _FAST_SELECT_DTYPES
-        or not 0.0 <= q <= 1.0
-    ):
-        return None
-    if not bool(torch.isfinite(flat).all()):
-        return None
-    if bool(((flat == 0) & torch.signbit(flat)).any()):
-        return None
+    x = (torch.arange(10_000) >= 9_900).to(torch.float32)
+    got = torch.quantile(x, 0.99)
+    q = torch.tensor(0.99, dtype=torch.float32)
+    for rank_dtype in (torch.float32, torch.float64):
+        pos = q.to(rank_dtype) * (x.numel() - 1)
+        if bool(got == (pos - pos.floor()).to(torch.float32)):
+            return rank_dtype == torch.float64
+    return None
 
-    # The rank MUST be computed in the tensor's dtype -- this single line is
-    # what the whole bit-identity claim rests on (see the module docstring).
-    pos = torch.tensor(q, dtype=flat.dtype) * (n - 1)
-    lo_i = int(pos.floor())
-    hi_i = int(pos.ceil())
-    w = pos - lo_i
-    lo = torch.kthvalue(flat, lo_i + 1).values
-    if hi_i == lo_i:
-        return torch.lerp(lo, lo, w)
-    hi = torch.kthvalue(flat, hi_i + 1).values
-    return torch.lerp(lo, hi, w)
+
+def _torch_ranks_in_input_dtype() -> bool:
+    """The rule ``spectramr_io`` is told (``True``: input dtype); an unknown torch reads as float64."""
+    return _torch_ranks_in_float64() is False
 
 
 def robust_quantile(
     x: torch.Tensor,
-    q: float,
+    q: float | Sequence[float],
     dim: int | None = None,
     *,
     max_elems: int = QUANTILE_MAX_ELEMS,
 ) -> torch.Tensor:
-    """``torch.quantile``, decimated above *max_elems* and selected below it.
+    """``torch.quantile`` without its element cap, served by ``spectramr_io`` where possible.
 
-    Cannot change an existing number. Above the cap that is because decimation
-    is the only alternative to torch raising; below it, because the selection
-    fast path is bit-identical where it engages and delegates everywhere else.
-
-    ``dim`` is deliberately excluded from the fast path: only one production
-    call site passes it, and per-slice NaN semantics would make this module a
-    second owner of logic ``torch.quantile`` already owns (non-negotiable 17).
+    Above the cap decimation is the only alternative to torch raising. ``dim`` stays on torch:
+    the library flattens its input, and a loop over the other axes would be slower.
 
     Args:
         x: Input tensor.
-        q: Quantile in ``[0, 1]``.
+        q: Quantile in ``[0, 1]``, or a host sequence of them (one sort answers all).
         dim: Reduction dimension; ``None`` flattens.
         max_elems: Decimation threshold. Defaults to torch's own cap.
 
     Returns:
-        The quantile, same shape semantics as ``torch.quantile``.
+        The quantile(s) in ``x``'s dtype and device, same shape semantics as ``torch.quantile``.
     """
+    many = isinstance(q, Sequence)
+    qs = tuple(q) if isinstance(q, Sequence) else (q,)
+
+    def torch_q(t: torch.Tensor) -> torch.Tensor | float:
+        return torch.tensor(qs, dtype=t.dtype, device=t.device) if many else qs[0]
+
     if dim is None:
         flat = x.reshape(-1)
         n = flat.numel()
         if n > max_elems:
             step = (n + max_elems - 1) // max_elems
             flat = flat[::step]
-        fast = _fast_select_quantile(flat, q)
-        if fast is not None:
-            return fast
-        return torch.quantile(flat, q)
+        in_range = bool(qs) and all(0.0 <= v <= 1.0 for v in qs)
+        if not (in_range and library_serves(flat, "select:percentile")):
+            return torch.quantile(flat, torch_q(flat))
+        # Imported here: native_extension imports this module before it can report a missing wheel.
+        from spectramr_io import percentile
+
+        rounded = torch.tensor(qs, dtype=flat.dtype).tolist()
+        out = percentile(flat.detach(), tuple(100.0 * v for v in rounded)).to(flat.dtype)
+        return out if many else out[0]
 
     n = x.shape[dim]
     if n > max_elems:
         step = (n + max_elems - 1) // max_elems
         idx = torch.arange(0, n, step, device=x.device)
         x = x.index_select(dim, idx)
-    return torch.quantile(x, q, dim=dim)
+    return torch.quantile(x, torch_q(x), dim=dim)

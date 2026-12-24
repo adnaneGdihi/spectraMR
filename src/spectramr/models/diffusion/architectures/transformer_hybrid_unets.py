@@ -30,16 +30,16 @@ class SwinHybridUNet(nn.Module):
         self,
         in_channels: int = 1,
         out_channels: int = 1,
-        time_dim: int = 256,
+        time_embedding_dim: int = 256,
         cond_channels: int = 0,
         image_size: int = 256,
         patch_size: int = 4,
-        embed_dim: int = 96,
+        embedding_dim: int = 96,
         depths: list[int] = None,
         num_heads: list[int] = None,
         window_size: int = 7,
         mlp_ratio: float = 4.0,
-        drop_rate: float = 0.0,
+        dropout: float = 0.0,
         attn_drop_rate: float = 0.0,
         drop_path_rate: float = 0.1,
         layer_norm_strategy: str = "pre",
@@ -48,28 +48,6 @@ class SwinHybridUNet(nn.Module):
         bilinear: bool = False,
         **kwargs,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            time_dim (int): Description.
-            cond_channels (int): Description.
-            image_size (int): Description.
-            patch_size (int): Description.
-            embed_dim (int): Description.
-            depths (list[int]): Description.
-            num_heads (list[int]): Description.
-            window_size (int): Description.
-            mlp_ratio (float): Description.
-            drop_rate (float): Description.
-            attn_drop_rate (float): Description.
-            drop_path_rate (float): Description.
-            layer_norm_strategy (str): Description.
-            layer_norm_eps (float): Description.
-            use_enhanced_layer_norm (bool): Description.
-            bilinear (bool): Description.
-        """
         super().__init__()
 
         if depths is None:
@@ -80,11 +58,11 @@ class SwinHybridUNet(nn.Module):
         # --- Standard Parameters ---
         self.in_channels = in_channels
         self.out_channels = out_channels
-        self.time_dim = time_dim
+        self.time_dim = time_embedding_dim
 
         self.image_size = image_size
         self.patch_size = patch_size
-        self.embed_dim = embed_dim
+        self.embed_dim = embedding_dim
         self.num_layers = len(depths)
         self.mlp_ratio = mlp_ratio
 
@@ -92,28 +70,28 @@ class SwinHybridUNet(nn.Module):
         self.cond_net = None
         if cond_channels > 0:
             self.cond_net = nn.Sequential(
-                nn.Conv2d(cond_channels, embed_dim // 4, kernel_size=3, padding=1),
+                nn.Conv2d(cond_channels, embedding_dim // 4, kernel_size=3, padding=1),
                 nn.GELU(),
-                nn.Conv2d(embed_dim // 4, embed_dim // 2, kernel_size=3, padding=1),
+                nn.Conv2d(embedding_dim // 4, embedding_dim // 2, kernel_size=3, padding=1),
                 nn.AdaptiveAvgPool2d((1, 1)),
                 nn.Flatten(),
-                nn.Linear(embed_dim // 2, embed_dim),
+                nn.Linear(embedding_dim // 2, embedding_dim),
                 nn.GELU(),
-                nn.Linear(embed_dim, embed_dim),
+                nn.Linear(embedding_dim, embedding_dim),
             )
 
         # Time embedding
         self.time_embed = nn.Sequential(
-            SinusoidalPositionEmbeddings(time_dim),
-            nn.Linear(time_dim, time_dim * 4),
+            SinusoidalPositionEmbeddings(time_embedding_dim),
+            nn.Linear(time_embedding_dim, time_embedding_dim * 4),
             nn.GELU(),
-            nn.Linear(time_dim * 4, embed_dim),
+            nn.Linear(time_embedding_dim * 4, embedding_dim),
         )
 
         # Patch embedding
         self.patch_embed = nn.Conv2d(
             in_channels,
-            embed_dim,
+            embedding_dim,
             kernel_size=patch_size,
             stride=patch_size,
         )
@@ -123,9 +101,9 @@ class SwinHybridUNet(nn.Module):
 
         # Position embedding
         self.absolute_pos_embed = nn.Parameter(
-            torch.zeros(1, self.num_patches, embed_dim),
+            torch.zeros(1, self.num_patches, embedding_dim),
         )
-        self.pos_drop = nn.Dropout(p=drop_rate)
+        self.pos_drop = nn.Dropout(p=dropout)
 
         # Stochastic depth
         dpr = [x.item() for x in torch.linspace(0, drop_path_rate, sum(depths))]
@@ -136,7 +114,7 @@ class SwinHybridUNet(nn.Module):
             layer = nn.ModuleList(
                 [
                     SwinTransformerBlock(
-                        dim=int(embed_dim * 2**i_layer),
+                        dim=int(embedding_dim * 2**i_layer),
                         input_resolution=(
                             patches_resolution[0] // (2**i_layer),
                             patches_resolution[1] // (2**i_layer),
@@ -146,7 +124,7 @@ class SwinHybridUNet(nn.Module):
                         shift_size=0 if (j % 2 == 0) else window_size // 2,
                         mlp_ratio=mlp_ratio,
                         qkv_bias=True,
-                        drop=drop_rate,
+                        drop=dropout,
                         attn_drop=attn_drop_rate,
                         drop_path=dpr[sum(depths[:i_layer]) : sum(depths[: i_layer + 1])][j],
                         norm_layer=nn.LayerNorm,
@@ -164,7 +142,7 @@ class SwinHybridUNet(nn.Module):
                         patches_resolution[0] // (2**i_layer),
                         patches_resolution[1] // (2**i_layer),
                     ),
-                    dim=int(embed_dim * 2**i_layer),
+                    dim=int(embedding_dim * 2**i_layer),
                     norm_layer=nn.LayerNorm,
                 )
             else:
@@ -175,12 +153,12 @@ class SwinHybridUNet(nn.Module):
             )
 
         # Score prediction network
-        final_dim = int(embed_dim * 2 ** (self.num_layers - 1))
+        final_dim = int(embedding_dim * 2 ** (self.num_layers - 1))
         self.norm = nn.LayerNorm(final_dim)
         self.score_net = nn.Sequential(
             nn.Linear(final_dim, final_dim * 2),
             nn.GELU(),
-            nn.Dropout(drop_rate),
+            nn.Dropout(dropout),
             nn.Linear(final_dim * 2, in_channels * patch_size**2),
         )
 
@@ -230,22 +208,7 @@ class SwinHybridUNet(nn.Module):
             cond: Conditional input tensor [B, C_cond, H, W] (optional)
 
         Returns:
-            Score estimate for denoising
-
-        forward method for SwinHybridUNet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            time (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            cond (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Score estimate for denoising"""
         b, c, h, w = x.shape
 
         # Time embedding
@@ -370,65 +333,49 @@ class ViTHybridUNet(nn.Module):
         self,
         in_channels: int = 1,
         out_channels: int = 1,
-        time_dim: int = 256,
+        time_embedding_dim: int = 256,
         cond_channels: int = 0,
         image_size: int = 256,
         patch_size: int = 16,
-        embed_dim: int = 768,
+        embedding_dim: int = 768,
         depth: int = 12,
         num_heads: int = 12,
         mlp_ratio: float = 4.0,
-        drop_rate: float = 0.1,
+        dropout: float = 0.1,
         bilinear: bool = False,
         **kwargs,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            time_dim (int): Description.
-            cond_channels (int): Description.
-            image_size (int): Description.
-            patch_size (int): Description.
-            embed_dim (int): Description.
-            depth (int): Description.
-            num_heads (int): Description.
-            mlp_ratio (float): Description.
-            drop_rate (float): Description.
-            bilinear (bool): Description.
-        """
         super().__init__()
 
         # --- Standard Parameters ---
         self.in_channels = in_channels
         self.out_channels = out_channels
-        self.time_dim = time_dim
+        self.time_dim = time_embedding_dim
 
         self.image_size = image_size
         self.patch_size = patch_size
-        self.embed_dim = embed_dim
+        self.embed_dim = embedding_dim
 
         # Conditioning network (similar to ScoreBasedUNet)
         self.cond_net = None
         if cond_channels > 0:
             self.cond_net = nn.Sequential(
-                nn.Conv2d(cond_channels, embed_dim // 4, kernel_size=3, padding=1),
+                nn.Conv2d(cond_channels, embedding_dim // 4, kernel_size=3, padding=1),
                 nn.GELU(),
-                nn.Conv2d(embed_dim // 4, embed_dim // 2, kernel_size=3, padding=1),
+                nn.Conv2d(embedding_dim // 4, embedding_dim // 2, kernel_size=3, padding=1),
                 nn.AdaptiveAvgPool2d((1, 1)),
                 nn.Flatten(),
-                nn.Linear(embed_dim // 2, embed_dim),
+                nn.Linear(embedding_dim // 2, embedding_dim),
                 nn.GELU(),
-                nn.Linear(embed_dim, embed_dim),
+                nn.Linear(embedding_dim, embedding_dim),
             )
 
         # Time embedding
         self.time_embed = nn.Sequential(
-            SinusoidalPositionEmbeddings(time_dim),
-            nn.Linear(time_dim, time_dim * 4),
+            SinusoidalPositionEmbeddings(time_embedding_dim),
+            nn.Linear(time_embedding_dim, time_embedding_dim * 4),
             nn.GELU(),
-            nn.Linear(time_dim * 4, embed_dim),
+            nn.Linear(time_embedding_dim * 4, embedding_dim),
         )
 
         # Patch and position embedding
@@ -436,38 +383,38 @@ class ViTHybridUNet(nn.Module):
             image_size,
             patch_size,
             in_channels,
-            embed_dim,
+            embedding_dim,
         )
         self.num_patches = self.patch_embed.num_patches
 
-        self.cls_token = nn.Parameter(torch.zeros(1, 1, embed_dim))
-        self.pos_embed = nn.Parameter(torch.zeros(1, self.num_patches + 1, embed_dim))
-        self.pos_drop = nn.Dropout(p=drop_rate)
+        self.cls_token = nn.Parameter(torch.zeros(1, 1, embedding_dim))
+        self.pos_embed = nn.Parameter(torch.zeros(1, self.num_patches + 1, embedding_dim))
+        self.pos_drop = nn.Dropout(p=dropout)
 
         # ViT Blocks
         self.blocks = nn.ModuleList(
             [
                 ViTBlock(
-                    dim=embed_dim,
+                    dim=embedding_dim,
                     num_heads=num_heads,
                     mlp_ratio=mlp_ratio,
                     qkv_bias=True,
-                    drop=drop_rate,
+                    drop=dropout,
                 )
                 for _ in range(depth)
             ],
         )
-        self.norm = nn.LayerNorm(embed_dim)
+        self.norm = nn.LayerNorm(embedding_dim)
 
         # Score prediction head
         # Predicts a value for each patch that can be reshaped into an image
         self.score_net = nn.Sequential(
-            nn.Linear(embed_dim, embed_dim),
+            nn.Linear(embedding_dim, embedding_dim),
             nn.GELU(),
-            nn.Linear(embed_dim, in_channels * patch_size**2),
+            nn.Linear(embedding_dim, in_channels * patch_size**2),
         )
 
-        # U-Net components for spatial refinement (reusing BlockLayer
+        # U-Net components for spatial refinement (reusing blocks
         # from registry)
         self.down_conv = create_block("unet_double_conv", in_channels=in_channels, out_channels=64)
         self.down1 = nn.Sequential(
@@ -509,22 +456,7 @@ class ViTHybridUNet(nn.Module):
             cond: Conditional input tensor [B, C_cond, H, W] (optional)
 
         Returns:
-            Score estimate for denoising
-
-        forward method for ViTHybridUNet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            time (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            cond (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Score estimate for denoising"""
         # Ensure input tensors are on the correct device
         x = x.to(next(self.parameters()).device)
         time = time.to(next(self.parameters()).device)

@@ -14,11 +14,15 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from spectramr.domain.exceptions import ConfigurationError
 from spectramr.infrastructure.training.utils.metric_transform import (
     IMPLEMENTED_METRIC_TRANSFORMS,
+    MetricTransformDisagreementError,
     canonical_metric_transform,
     declared_metric_transforms,
+    metric_transform_disagreement,
     resolve_metric_transform,
+    scoring_default,
 )
 
 
@@ -120,6 +124,7 @@ class TestResolutionPrecedence:
         """Passed in the first slot, exactly as _compute_training_metrics does."""
         resolution = resolve_metric_transform(_metrics(transform="ifft_sense_adjoint"))
         assert resolution.name == "ifft_sense_adjoint"
+        assert resolution.source == "metrics.transform"
 
     def test_the_two_stage_fallback_is_preserved(self):
         """The dispatcher always fell back to ``self.config.validation``.
@@ -173,6 +178,50 @@ class TestResolutionPrecedence:
         assert resolution.name is None
         assert resolution.source is None
         assert not resolution.suppressed
+
+
+class TestOneDeclarationOneMeasurement:
+    """The owner ruling of 2026-11-20: metrics.transform only restates the scored transform."""
+
+    @pytest.mark.parametrize(
+        ("train", "score"),
+        [("ifft_sense_adjoint", "ifft_magnitude"), ("ifft_magnitude", None), ("none", "magnitude")],
+    )
+    def test_strict_refuses_a_disagreement_naming_both_keys(self, train, score):
+        with pytest.raises(MetricTransformDisagreementError, match=r"metrics\.transform=") as info:
+            resolve_metric_transform(
+                _validation(output_transform=score), _metrics(train), strict=True
+            )
+        assert "validation.scoring.output_transform" in str(info.value)
+        assert isinstance(info.value, ConfigurationError)
+
+    @pytest.mark.parametrize(
+        ("train", "score", "name"),
+        [("IFFT_Magnitude", "ifft_magnitude", "ifft_magnitude"), ("none", None, None)],
+    )
+    def test_strict_applies_a_restatement(self, train, score, name):
+        resolution = resolve_metric_transform(
+            _validation(output_transform=score), _metrics(train), strict=True
+        )
+        assert resolution.name == name
+
+    def test_the_runtime_warns_once_and_keeps_each_paths_winner(self, caplog):
+        validation, metrics = _validation(output_transform="ifft_magnitude"), _metrics("magnitude")
+        with caplog.at_level("WARNING"):
+            train = resolve_metric_transform(
+                metrics, metrics, fallback_validation_config=validation
+            )
+            val = resolve_metric_transform(
+                validation, metrics, fallback_validation_config=validation
+            )
+        assert (train.name, train.source) == ("magnitude", "metrics.transform")
+        assert (val.name, val.source) == ("ifft_magnitude", "validation.scoring.output_transform")
+        assert sum("audit refuses" in r.message for r in caplog.records) <= 1
+
+    def test_the_schema_default_is_read_from_the_schema(self):
+        assert scoring_default() is None
+        assert metric_transform_disagreement("none", None) is None
+        assert metric_transform_disagreement(None, "ifft_magnitude") is None
 
 
 class TestSuppression:

@@ -139,11 +139,6 @@ class GradientMonitor:
     """Monitors gradient statistics during training."""
 
     def __init__(self, log_frequency: int = 100):
-        """__init__.
-
-        Args:
-            log_frequency (int): Description.
-        """
         self.log_frequency = log_frequency
         self.step_count = 0
 
@@ -193,14 +188,6 @@ class SpectralNormalizationManager:
     """Applies and removes spectral normalization from specified layers."""
 
     def apply_spectral_norm(self, model: nn.Module, apply_to: list[str] = None):
-        """apply_spectral_norm.
-
-        Args:
-            model (nn.Module): Description.
-            apply_to (list[str]): Description.
-        Returns:
-            Any: Description.
-        """
         if apply_to is None:
             apply_to = ["Conv2d", "Linear"]
 
@@ -223,14 +210,6 @@ class SpectralNormalizationManager:
         )
 
     def remove_spectral_norm(self, model: nn.Module, apply_to: list[str] = None):
-        """remove_spectral_norm.
-
-        Args:
-            model (nn.Module): Description.
-            apply_to (list[str]): Description.
-        Returns:
-            Any: Description.
-        """
         if apply_to is None:
             apply_to = ["Conv2d", "Linear"]
         for _name, module in model.named_modules():
@@ -244,21 +223,9 @@ class WeightInitializer:
     """Provides various weight initialization schemes."""
 
     def __init__(self, init_method: str = "he_normal"):
-        """__init__.
-
-        Args:
-            init_method (str): Description.
-        """
         self.init_method = init_method
 
     def initialize(self, model: nn.Module):
-        """initialize.
-
-        Args:
-            model (nn.Module): Description.
-        Returns:
-            Any: Description.
-        """
         for m in model.modules():
             if isinstance(m, (nn.Conv2d, nn.ConvTranspose2d)):
                 if self.init_method == "he_normal":
@@ -288,25 +255,11 @@ class EnhancedLRScheduler:
         total_epochs: int = 100,
         **kwargs,
     ):
-        """__init__.
-
-        Args:
-            strategy (str): Description.
-            total_epochs (int): Description.
-        """
         self.strategy = strategy
         self.total_epochs = total_epochs
         self.kwargs = kwargs
 
     def create(self, optimizer: Optimizer, steps_per_epoch: int):
-        """create.
-
-        Args:
-            optimizer (Optimizer): Description.
-            steps_per_epoch (int): Description.
-        Returns:
-            Any: Description.
-        """
         if self.strategy == "one_cycle":
             return OneCycleLR(
                 optimizer,
@@ -352,22 +305,6 @@ class GradientStabilityManager:
         total_epochs: int = 100,
         add_gradient_noise: float = 0.0,
     ):
-        """__init__.
-
-        Args:
-            clip_gradients (bool): Description.
-            clip_method (str): Description.
-            clip_value (float): Description.
-            agc_clip_factor (float): Description.
-            use_spectral_norm (bool): Description.
-            spectral_norm_layers (Optional[list[str]]): Description.
-            monitor_gradients (bool): Description.
-            monitor_log_frequency (int): Description.
-            init_method (str): Description.
-            lr_strategy (str): Description.
-            total_epochs (int): Description.
-            add_gradient_noise (float): Description.
-        """
         self.clip_gradients = clip_gradients
         self.clip_method = clip_method
         self.clip_value = clip_value
@@ -425,13 +362,11 @@ class GradientStabilityManager:
 
         if self.clip_method == "norm":
             nn.utils.clip_grad_norm_(params, max_norm=self.clip_value)
-        elif self.clip_method == "value":
-            nn.utils.clip_grad_value_(params, clip_value=self.clip_value)
         elif self.clip_method == "agc":
             adaptive_gradient_clip_(params, clip_factor=self.agc_clip_factor)
         else:
             raise ValueError(
-                f"Unknown clip_method {self.clip_method!r}. Supported: 'norm', 'value', 'agc'."
+                f"Unknown clip_method {self.clip_method!r}. Supported: 'norm', 'agc'."
             )
 
     def _inject_gradient_noise(self, model: nn.Module):

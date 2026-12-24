@@ -11,20 +11,23 @@ likelihood in priority order
   1. ``model.log_prob(x)``        — exact-likelihood flows (Glow, equivariant)
   2. ``model.training_loss(x)``   — models that expose their own objective
   3. ``model(x) -> (z, log_det)`` — generic flow contract; standard-normal NLL
-and only falls back to a reconstruction MSE if none of those are available.
-There is no silent default to an unrelated objective (CLAUDE.md pitfall #9).
+and raises if none of those are available: there is no default to an unrelated
+objective (CLAUDE.md pitfall #9).
 """
 
 from __future__ import annotations
 
 import logging
 import math
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
-import torch.nn.functional as F
 
-from spectramr.core.metrics.registry import MetricsRegistry
+from spectramr.config.schemas.enums import LifecycleStage
+from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
+    validation_prepared_input,
+)
+from spectramr.models.capabilities import StrategyCapabilities
 
 from .base import BaseTrainingStrategy
 
@@ -36,9 +39,23 @@ _NLL_METRIC = "nll_bits_per_dim"
 class GenerativeTrainingStrategy(BaseTrainingStrategy):
     """Maximum-likelihood training for generative density models."""
 
+    capabilities = StrategyCapabilities(
+        paradigm="generative",
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
+    )
+
+    inference_requires: ClassVar[str | None] = (
+        "It fits a density and scores a likelihood; it has no reconstruction to write."
+    )
+
+    #: The objective is the model's own likelihood (or ``training_loss``); no declared loss
+    #: is inline and none is folded.
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset()
+    folds_image_losses: ClassVar[bool | None] = False
+
     def __init__(self, env: Any = None, device: Any = None, **kwargs: Any) -> None:
         super().__init__(env=env, device=device, **kwargs)
-        self._verify_strategy_config(expected_modes=("generative",))
+        self._verify_strategy_config()
 
     @staticmethod
     def _standard_normal_log_prob(z: torch.Tensor, log_det: torch.Tensor) -> torch.Tensor:
@@ -56,13 +73,22 @@ class GenerativeTrainingStrategy(BaseTrainingStrategy):
     @staticmethod
     def _density_input(input_batch: Any, target_batch: Any) -> torch.Tensor:
         """The tensor whose density is modelled; training and validation share it."""
-        return target_batch if target_batch is not None else input_batch
+        if target_batch is None:
+            raise ValueError("GenerativeTrainingStrategy models the density of the batch target; it carries none.")
+        return target_batch
 
     @staticmethod
-    def _per_sample_log_prob(model: Any, x: torch.Tensor) -> torch.Tensor:
+    def _per_sample_log_prob(
+        model: Any, x: torch.Tensor, condition: torch.Tensor | None = None
+    ) -> torch.Tensor:
         """Per-sample ``log p(x)`` in nats ``[B]`` from ``log_prob`` or ``(z, log_det)``."""
         log_prob = getattr(model, "log_prob", None)
         if callable(log_prob):
+            if getattr(model, "conditions_on_input", False):
+                # Same conditional density training scores: p(target | input).
+                if condition is None:
+                    raise ValueError(f"{type(model).__name__} conditions on the input batch.")
+                return log_prob(x, condition=condition).reshape(x.shape[0])
             return log_prob(x).reshape(x.shape[0])
         out = model(x)
         if isinstance(out, tuple) and len(out) == 2:
@@ -85,8 +111,7 @@ class GenerativeTrainingStrategy(BaseTrainingStrategy):
         del kwargs  # batch_idx from the loop; the likelihood needs no context
         computer = self.validation_metrics_computer
         requested = computer.get_metric_names()
-        likelihood_names = {_NLL_METRIC, *MetricsRegistry.get_aliases(_NLL_METRIC)}
-        unsupported = sorted(set(requested) - likelihood_names)
+        unsupported = sorted(set(requested) - {_NLL_METRIC})
         if unsupported:
             raise ValueError(
                 f"GenerativeTrainingStrategy scores a density, not an image: "
@@ -98,7 +123,12 @@ class GenerativeTrainingStrategy(BaseTrainingStrategy):
         was_training = model.training
         model.eval()
         try:
-            log_px = self._per_sample_log_prob(model, x).float()
+            condition = (
+                None
+                if input_batch is None
+                else validation_prepared_input(self, input_batch.to(self.device))
+            )
+            log_px = self._per_sample_log_prob(model, x, condition).float()
         finally:
             model.train(was_training)
         nll = -log_px
@@ -145,15 +175,7 @@ class GenerativeTrainingStrategy(BaseTrainingStrategy):
             nll = self._standard_normal_nll(z, log_det)
             return {"g_total_loss": nll, "loss": nll, "loss_nll": nll}
 
-        # Last resort: an autoencoder-style reconstruction objective. This is
-        # explicit (not a silent fallback) and only reached when the model
-        # exposes none of the likelihood contracts above.
-        pred = out[0] if isinstance(out, tuple) else out
-        mse = F.mse_loss(pred, x)
-        logger.warning(
-            "GenerativeTrainingStrategy: model %s exposes no log_prob / "
-            "training_loss / (z, log_det) contract; falling back to "
-            "reconstruction MSE.",
-            type(model).__name__,
+        raise TypeError(
+            f"GenerativeTrainingStrategy trains a likelihood, but {type(model).__name__} "
+            "exposes neither log_prob(x), training_loss(x) nor a (z, log_det) forward."
         )
-        return {"g_total_loss": mse, "loss": mse, "loss_recon": mse}

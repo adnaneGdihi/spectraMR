@@ -133,20 +133,7 @@ class SwinTransformerGenerator(nn.Module, IGenerator):
             x: Input tensor [B, C, H, W]
 
         Returns:
-            Reconstructed tensor [B, C_out, H, W]
-
-        forward method for SwinTransformerGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Reconstructed tensor [B, C_out, H, W]"""
         B, C, H, W = x.shape
 
         # Patch embedding

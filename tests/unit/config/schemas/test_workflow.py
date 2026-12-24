@@ -33,7 +33,7 @@ def test_typo_regime_raises() -> None:
 
 def test_typo_task_raises() -> None:
     with pytest.raises(ValidationError):
-        WorkflowConfigSchema(regime="mri_structural", task="reconstuction")
+        WorkflowConfigSchema(regime="mri_structural", task="reconstruktion")
 
 
 def test_extra_key_forbidden() -> None:
@@ -114,3 +114,48 @@ def test_every_task_is_supported_by_some_regime() -> None:
         "add it to the profile of a regime that genuinely supports it, or drop "
         "the member."
     )
+
+
+class TestCohortDeclaration:
+    """``workflow.cohort``: closed vocabulary, optional, and only on the model the cohort runs."""
+
+    _ARM = "experiments/inprogress/kspace_filling/experiment_11_kspace_cold_diffusion.yaml"
+
+    @staticmethod
+    def _load(tmp_path, *, cohort=None, model_type=None):
+        import yaml
+
+        from spectramr.config.settings import TrainingSettings
+
+        repo = __import__("pathlib").Path(__file__).resolve().parents[4]
+        doc = yaml.safe_load((repo / TestCohortDeclaration._ARM).read_text())
+        doc["workflow"].pop("cohort", None)
+        if cohort is not None:
+            doc["workflow"]["cohort"] = cohort
+        if model_type is not None:
+            doc["model"]["model_type"] = model_type
+        path = tmp_path / "arm.yaml"
+        path.write_text(yaml.safe_dump(doc))
+        return TrainingSettings.from_yaml(path)
+
+    def test_absent_means_no_cohort(self) -> None:
+        assert WorkflowConfigSchema(regime="mri_structural").cohort is None
+
+    def test_the_declared_value_is_read(self) -> None:
+        assert WorkflowConfigSchema(regime="mri_structural", cohort="kspace_filling").cohort.value == (
+            "kspace_filling"
+        )
+
+    def test_an_unknown_cohort_raises_and_names_the_legal_values(self) -> None:
+        with pytest.raises(ValidationError, match="kspace_filling"):
+            WorkflowConfigSchema(regime="mri_structural", cohort="kspace_fill")
+
+    def test_the_declaration_loads_on_its_model(self, tmp_path) -> None:
+        assert self._load(tmp_path, cohort="kspace_filling").workflow.cohort.value == "kspace_filling"
+
+    def test_a_cold_diffusion_arm_need_not_declare_it(self, tmp_path) -> None:
+        assert self._load(tmp_path).workflow.cohort is None
+
+    def test_the_declaration_on_another_model_is_refused_at_load(self, tmp_path) -> None:
+        with pytest.raises(ValidationError, match=r"workflow\.cohort: kspace_filling"):
+            self._load(tmp_path, cohort="kspace_filling", model_type="unet")

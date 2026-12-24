@@ -3,9 +3,12 @@ import inspect
 import torch
 from torch import nn
 
+from spectramr.models.initialization import kan_layer
+
 from .kans import RadialBasisFunction
 
 
+@kan_layer
 class FastKANConvNDLayer(nn.Module):
     """FastKANConvNDLayer class."""
 
@@ -27,24 +30,6 @@ class FastKANConvNDLayer(nn.Module):
         dropout=0.0,
         **norm_kwargs,
     ):
-        """__init__.
-
-        Args:
-            conv_class (Any): Description.
-            norm_class (Any): Description.
-            input_dim (Any): Description.
-            output_dim (Any): Description.
-            kernel_size (Any): Description.
-            groups (Any): Description.
-            padding (Any): Description.
-            stride (Any): Description.
-            dilation (Any): Description.
-            ndim (int): Description.
-            grid_size (Any): Description.
-            base_activation (Any): Description.
-            grid_range (Any): Description.
-            dropout (Any): Description.
-        """
         if grid_range is None:
             grid_range = [-2, 2]
         super().__init__()
@@ -139,25 +124,6 @@ class FastKANConvNDLayer(nn.Module):
         # No splits, no loops, no clones, no cats.
 
         # 1. Base Path
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for FastKANConvNDLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x_base = self.base_activation(x)
         base_output = self.base_conv(x_base)
 
@@ -202,22 +168,6 @@ class FastKANConv3DLayer(FastKANConvNDLayer):
         norm_layer=nn.InstanceNorm3d,
         **norm_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_dim (Any): Description.
-            output_dim (Any): Description.
-            kernel_size (Any): Description.
-            groups (Any): Description.
-            padding (Any): Description.
-            stride (Any): Description.
-            dilation (Any): Description.
-            grid_size (Any): Description.
-            base_activation (Any): Description.
-            grid_range (Any): Description.
-            dropout (Any): Description.
-            norm_layer (Any): Description.
-        """
         if grid_range is None:
             grid_range = [-2, 2]
         super().__init__(
@@ -258,22 +208,6 @@ class FastKANConv2DLayer(FastKANConvNDLayer):
         norm_layer=nn.InstanceNorm2d,
         **norm_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_dim (Any): Description.
-            output_dim (Any): Description.
-            kernel_size (Any): Description.
-            groups (Any): Description.
-            padding (Any): Description.
-            stride (Any): Description.
-            dilation (Any): Description.
-            grid_size (Any): Description.
-            base_activation (Any): Description.
-            grid_range (Any): Description.
-            dropout (Any): Description.
-            norm_layer (Any): Description.
-        """
         if grid_range is None:
             grid_range = [-2, 2]
         super().__init__(
@@ -314,22 +248,6 @@ class FastKANConv1DLayer(FastKANConvNDLayer):
         norm_layer=nn.InstanceNorm1d,
         **norm_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_dim (Any): Description.
-            output_dim (Any): Description.
-            kernel_size (Any): Description.
-            groups (Any): Description.
-            padding (Any): Description.
-            stride (Any): Description.
-            dilation (Any): Description.
-            grid_size (Any): Description.
-            base_activation (Any): Description.
-            grid_range (Any): Description.
-            dropout (Any): Description.
-            norm_layer (Any): Description.
-        """
         if grid_range is None:
             grid_range = [-2, 2]
         super().__init__(
@@ -351,6 +269,7 @@ class FastKANConv1DLayer(FastKANConvNDLayer):
         )
 
 
+@kan_layer
 class FourierKANConvNDLayer(nn.Module):
     """
     Fourier KAN Convolution Layer.
@@ -375,24 +294,6 @@ class FourierKANConvNDLayer(nn.Module):
         dropout=0.0,
         **norm_kwargs,
     ):
-        """__init__.
-
-        Args:
-            conv_class (Any): Description.
-            norm_class (Any): Description.
-            input_dim (Any): Description.
-            output_dim (Any): Description.
-            kernel_size (Any): Description.
-            groups (Any): Description.
-            padding (Any): Description.
-            stride (Any): Description.
-            dilation (Any): Description.
-            ndim (int): Description.
-            grid_size (Any): Description.
-            base_activation (Any): Description.
-            grid_range (Any): Description.
-            dropout (Any): Description.
-        """
         super().__init__()
         self.inputdim = input_dim
         self.outdim = output_dim
@@ -443,13 +344,6 @@ class FourierKANConv2DLayer(FourierKANConvNDLayer):
     """FourierKANConv2DLayer class."""
 
     def __init__(self, input_dim, output_dim, kernel_size, **kwargs):
-        """__init__.
-
-        Args:
-            input_dim (Any): Description.
-            output_dim (Any): Description.
-            kernel_size (Any): Description.
-        """
         super().__init__(
             nn.Conv2d,
             nn.InstanceNorm2d,
@@ -468,13 +362,6 @@ class FourierKANConv2DLayer(FourierKANConvNDLayer):
 
     def forward(self, x):
         # 1. Base
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-        """
         base_out = self.base_conv(self.base_activation(x))
 
         # 2. Spectral (FNO)

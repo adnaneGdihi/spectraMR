@@ -7,22 +7,28 @@ import pytest
 from spectramr.config.schemas.training.cross_field import CrossFieldConfig
 
 
+def test_lambda_latent_cycle_is_required_when_the_block_is_declared() -> None:
+    with pytest.raises(ValueError, match="lambda_latent_cycle"):
+        CrossFieldConfig()
+    assert CrossFieldConfig(lambda_latent_cycle=0.0).lambda_latent_cycle == 0.0
+
+
 def test_defaults() -> None:
-    c = CrossFieldConfig()
+    c = CrossFieldConfig(lambda_latent_cycle=0.1)
     assert c.lambda_latent_cycle >= 0.0
     assert c.n_render_fields >= 1
     assert c.contrast_conditioning in (True, False)
 
 
 def test_frozen() -> None:
-    c = CrossFieldConfig()
+    c = CrossFieldConfig(lambda_latent_cycle=0.1)
     with pytest.raises(Exception):
         c.lambda_latent_cycle = 5.0
 
 
 def test_forbids_unknown_field() -> None:
     with pytest.raises(Exception):
-        CrossFieldConfig(not_a_field=1)
+        CrossFieldConfig(lambda_latent_cycle=0.1, not_a_field=1)
 
 
 def test_mounted_on_training_schema() -> None:

@@ -68,7 +68,8 @@ model:
     use_complex_conv: true
     activation: complex
     force_pure_kspace: true
-    backbone_type: complex_unet
+    backbone:
+      type: complex_unet
     attention_type: dual_domain
     process_type: cold_diffusion
     num_contrasts: 3
@@ -121,13 +122,6 @@ data:
   # See TODO/audit/smoke_audit_experiment_11_kspace_cold_diffusion_20260615.md.
   dataset_type: m4raw
   use_repetitions: true
-  modes:
-    val:
-      sampler:
-        type: uniform
-        samples_per_volume: 4
-        queue_length: 100
-        shuffle: false
   target_mode: phase_aligned_mean
   # NEX target = mean over ALL reps, so the input rep's own noise sits in
   # the target at 1/N and input/target noise are correlated. Set true for a
@@ -180,7 +174,6 @@ logging:
   log_gradients: false
   progress_bar_enabled: true
   log_validation_graphs: true
-  save_images_per_epoch: 30
   identity:
     experiment: experiment_11_kspace_cold_diffusion_perceptual
   sinks:
@@ -210,7 +203,7 @@ training:
   max_iterations: 70000
   task: diffusion
   device: cuda
-  deterministic: false
+  deterministic: "off"
   output_dir: experiments/results/experiment_11_kspace_cold_diffusion_perceptual
   training_mode: diffusion
   # Curriculum bounds the timestep sampler at iter i to
@@ -235,7 +228,6 @@ training:
     guidance_scale: 1.0
     type: cold
     prediction_type: sample
-    enable_diffusion_amp: false
     enforce_output_range: false
     lambda_mse: 0.0
   input_domain: kspace
@@ -245,7 +237,6 @@ metrics:
   transform: ifft_sense_adjoint
   compute: [hfen, kspace_error, mae, phase_mse, robust_mri_psnr]  # was 16 compute_* flags
   enable_tracking: true
-  enable_paradigm_specific: true
   eval_on_epoch: false
   metric_interval: 2500
   best_metric_name: val_hfen_mean

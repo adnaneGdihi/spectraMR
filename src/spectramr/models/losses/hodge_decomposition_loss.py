@@ -45,7 +45,6 @@ from spectramr.models.losses.registry import register_loss
 
 @register_loss(
     name="hodge_decomposition",
-    aliases=["hodge_motion", "helmholtz_hodge"],
     domain="image",
 )
 class HodgeDecompositionLoss(nn.Module):

@@ -6,7 +6,6 @@ two-pass sampler (pitfall #9 + #15). It must now raise ValueError.
 """
 
 import pytest
-import torch
 from torch import nn
 
 from spectramr.models.diffusion.pula_sampler import DPSMRISampler

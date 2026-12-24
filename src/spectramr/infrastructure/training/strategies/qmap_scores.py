@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import torch
 
+from spectramr.core.quantile import robust_quantile
+
 
 def reference_masks(
     z_t1: torch.Tensor, z_t2: torch.Tensor, z_flair: torch.Tensor, brain: torch.Tensor
@@ -16,7 +18,7 @@ def reference_masks(
     """CSF: bright T2 and dark FLAIR. WM: bright T1 and dark T2 (terciles within brain)."""
 
     def q(x: torch.Tensor, p: float) -> torch.Tensor:
-        return torch.quantile(x[brain].float(), p)
+        return robust_quantile(x[brain].float(), p)
 
     csf = brain & (z_t2 >= q(z_t2, 0.9)) & (z_flair <= q(z_flair, 0.33))
     wm = brain & (z_t1 >= q(z_t1, 0.67)) & (z_t2 <= q(z_t2, 0.33)) & ~csf
@@ -32,7 +34,7 @@ def white_matter_medians(maps: dict[str, torch.Tensor], z: torch.Tensor) -> dict
     t1s, t2s = [], []
     for b in range(z.shape[0]):
         z_t1, z_t2, z_fl = z[b, 0], z[b, 1], z[b, 2]
-        brain = z_t1 > torch.quantile(z_t1.flatten().float(), 0.5)
+        brain = z_t1 > robust_quantile(z_t1.flatten().float(), 0.5)
         if not brain.any():  # a constant slice has no voxel above its own median
             t1s.append(maps["t1"].new_tensor(float("nan")))
             t2s.append(maps["t2"].new_tensor(float("nan")))

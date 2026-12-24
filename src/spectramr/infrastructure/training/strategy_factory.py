@@ -11,8 +11,13 @@ Design:
 
 import importlib
 import logging
+from collections.abc import Mapping
+from types import SimpleNamespace
 from typing import Any, ClassVar
 
+from typing_extensions import deprecated
+
+from spectramr.config.strategy_former_names import retirement_message
 from spectramr.domain.exceptions import ConfigurationError
 from spectramr.models.capabilities import StrategyCapabilities
 
@@ -40,18 +45,127 @@ def _load_plugin_strategy_paths() -> dict[str, str]:
     """
     global _plugin_strategy_paths
     if _plugin_strategy_paths is None:
-        import importlib.metadata
-
-        from spectramr.plugins import STRATEGY_ENTRY_POINT_GROUP
+        from spectramr.plugins import STRATEGY_ENTRY_POINT_GROUP, entry_points_of
 
         paths: dict[str, str] = {}
         try:
-            for ep in importlib.metadata.entry_points(group=STRATEGY_ENTRY_POINT_GROUP):
+            for ep in entry_points_of(STRATEGY_ENTRY_POINT_GROUP):
                 paths[ep.name] = ep.value
         except Exception as exc:  # pragma: no cover - importlib edge cases
             logger.debug("strategy entry-point enumeration failed: %s", exc)
         _plugin_strategy_paths = paths
     return _plugin_strategy_paths
+
+
+def paradigm_of(config: Any) -> str:
+    """The paradigm ``config`` trains, declared by the strategy class it resolves to.
+
+    One owner: ``StrategyCapabilities.paradigm`` on that class (through
+    ``resolve_paradigm``). A class that declares none is refused; there is no default.
+    """
+    strategy_cls = TrainingStrategyFactory().get_strategy_class(config)
+    paradigm = strategy_cls.resolve_paradigm(config)
+    if paradigm is None:
+        raise ConfigurationError(
+            f"{strategy_cls.__name__} declares no paradigm. Set "
+            "`capabilities = StrategyCapabilities(paradigm=...)` on the class."
+        )
+    return paradigm
+
+
+def _field(block: Any, name: str) -> Any:
+    return block.get(name) if isinstance(block, Mapping) else getattr(block, name, None)
+
+
+def _declared_name(training: Any, key: str) -> str | None:
+    # A non-string (a schema-reference dict, a test Mock) names nothing; its own validator reports it.
+    value = _field(training, key)
+    return value if isinstance(value, str) else None
+
+
+def declared_strategy_class(config: Any) -> type | None:
+    """The strategy class ``config.training`` names, or ``None`` when it names none.
+
+    ``config`` is a settings object or a raw YAML mapping. Only string ``strategy_class``
+    and ``training_mode`` values are read, so a builder stand-in or a raw config resolves
+    the class a loaded one does. A name that resolves to no class raises ``ConfigurationError``.
+    """
+    training = _field(config, "training")
+    strategy_class = _declared_name(training, "strategy_class")
+    training_mode = _declared_name(training, "training_mode")
+    if not strategy_class and not training_mode:
+        return None
+    view = SimpleNamespace(
+        training=SimpleNamespace(strategy_class=strategy_class, training_mode=training_mode)
+    )
+    return TrainingStrategyFactory().get_strategy_class(view)
+
+
+def trains_nothing(config: Any) -> bool:
+    """Whether the strategy ``config`` resolves to declares ``trains_nothing`` (literal ``True``)."""
+    strategy_cls = declared_strategy_class(config)
+    return strategy_cls is not None and getattr(strategy_cls, "trains_nothing", False) is True
+
+
+def declared_strategy_key(config: Any) -> str:
+    """The strategy-table key the arm names, or ``""`` when it names none.
+
+    Some keys select a variant of a shared class (``tissue_diffusion_pretrain`` and
+    ``diffusion`` both build ``DiffusionTrainingStrategy``); a check that is specific to
+    the variant reads this rather than :func:`paradigm_of`, which reports the family.
+    ``strategy_class`` counts when it is a short key; the retired ``training_mode`` is
+    read only until it is refused at load. A key is the exact spelling the loader
+    resolves, and an arm whose strategy does not resolve declares none.
+    """
+    training = getattr(config, "training", None)
+    table = TrainingStrategyFactory.STRATEGY_CLASS_PATHS
+    names = (getattr(training, "strategy_class", None), getattr(training, "training_mode", None))
+    key = next((n for n in names if isinstance(n, str) and n in table), "")
+    if not key:
+        return ""
+    try:
+        declared_strategy_class(config)
+    except ConfigurationError:
+        return ""
+    return key
+
+
+def strategy_keys(config: Any) -> frozenset[str]:
+    """The arm's paradigm and declared strategy key: what a rule's ``applies_to`` matches.
+
+    The paradigm is omitted when no strategy resolves; the strategy-resolution checks
+    report that, so a strategy-specific rule is simply not applicable.
+    """
+    try:
+        paradigm = paradigm_of(config)
+    except ConfigurationError:
+        paradigm = ""
+    return frozenset(k for k in (paradigm, declared_strategy_key(config)) if k)
+
+
+class StrategyLoadError(ConfigurationError, ValueError):
+    """A ``strategy_class`` that names no importable class.
+
+    ``get_strategy_class`` documents ``ConfigurationError``; ``ValueError`` is kept
+    as a base because callers and tests already catch the loader's old type.
+    """
+
+
+def _refuse_unread_strategy_blocks(config: Any, strategy_cls: type) -> type:
+    """``strategy_cls``, unless the arm declares a strategy's block that this class never reads."""
+    from spectramr.infrastructure.training.strategies.qmap_settings import (
+        refuse_calibrated_qmap_without_its_strategy,
+    )
+    from spectramr.infrastructure.training.strategies.strategy_settings import (
+        refuse_strategy_blocks_without_their_strategy,
+    )
+
+    try:
+        refuse_calibrated_qmap_without_its_strategy(config, strategy_cls)
+        refuse_strategy_blocks_without_their_strategy(config, strategy_cls)
+    except ValueError as exc:
+        raise ConfigurationError(str(exc)) from exc
+    return strategy_cls
 
 
 class TrainingStrategyFactory:
@@ -72,7 +186,8 @@ class TrainingStrategyFactory:
         "vae": "spectramr.infrastructure.training.strategies.vae.VAETrainingStrategy",
         "vqvae": "spectramr.infrastructure.training.strategies.vae.VQVAETrainingStrategy",
         "mae": "spectramr.infrastructure.training.strategies.pretraining.MAEPretrainingStrategy",
-        "ssl": "spectramr.infrastructure.training.strategies.pretraining.MAEPretrainingStrategy",
+        "contrastive": "spectramr.infrastructure.training.strategies.contrastive_pretraining_strategy.ContrastivePretrainingStrategy",
+        "dino": "spectramr.infrastructure.training.strategies.dino_strategy.DINOPretrainingStrategy",
         "physics_driven": "spectramr.infrastructure.training.strategies.physics_driven_strategy.PhysicsDrivenTrainingStrategy",
         "pinn": "spectramr.infrastructure.training.strategies.pinn_strategy.ConcretePINNSensitivityStrategy",
         # Specialized strategies
@@ -88,6 +203,7 @@ class TrainingStrategyFactory:
         "field_bridge": "spectramr.infrastructure.training.strategies.field_bridge_strategy.FieldBridgeStrategy",
         "ulf_map": "spectramr.infrastructure.training.strategies.ulf_map_strategy.UlfMapStrategy",
         "heteroscedastic_ulf": "spectramr.infrastructure.training.strategies.heteroscedastic_ulf_strategy.HeteroscedasticULFStrategy",
+        "heteroscedastic_gan": "spectramr.infrastructure.training.strategies.heteroscedastic_gan_strategy.HeteroscedasticGANStrategy",
         "field_cold_diffusion": "spectramr.infrastructure.training.strategies.field_cold_diffusion_strategy.FieldColdDiffusionStrategy",
         "field_guided_diffusion": "spectramr.infrastructure.training.strategies.field_guided_diffusion_strategy.FieldGuidedDiffusionStrategy",
         "ulf_dps": "spectramr.infrastructure.training.strategies.ulf_dps_strategy.UlfDpsStrategy",
@@ -114,22 +230,19 @@ class TrainingStrategyFactory:
         "disentangled_vae": "spectramr.infrastructure.training.strategies.disentangled_vae_strategy.DisentangledVAETrainingStrategy",
         "masked": "spectramr.infrastructure.training.strategies.masked_strategy.MaskedPretrainingStrategy",
         "padnet": "spectramr.infrastructure.training.strategies.padnet_strategy.PaDNetTrainingStrategy",
-        "swarm": "spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy",
         "graph_cold_diffusion": "spectramr.infrastructure.training.strategies.graph_cold_diffusion_strategy.GraphColdDiffusionStrategy",
         "b0_mapping": "spectramr.infrastructure.training.strategies.b0_mapping_strategy.B0MappingStrategy",
         # [Proposal 1] Lie-algebraic BCH effective-generator identification of
         # the composite degradation operator. See docs/strategies_reference.rst.
         "operator_id_bch": "spectramr.infrastructure.training.strategies.operator_id_bch_strategy.OperatorIdBCHTrainingStrategy",
-        "operator_id": "spectramr.infrastructure.training.strategies.operator_id_bch_strategy.OperatorIdBCHTrainingStrategy",
         # Contrast/field-agnostic bundle (2026-06-29 design): M3 LCAH — the
         # `lcah_encoder` model declares training_mode="acq_hypernetwork", so
         # this key is what makes that registration resolvable.
         "acq_hypernetwork": "spectramr.infrastructure.training.strategies.hypernetwork_strategy.AcquisitionHypernetworkStrategy",
         # M4 DL-BAE — dispersion-latent Bloch autoencoder.
         "dispersion_bloch_ae": "spectramr.infrastructure.training.strategies.dispersion_bloch_ae_strategy.DispersionBlochAEStrategy",
-        "rectified_flow": "spectramr.infrastructure.training.strategies.diffusion.DiffusionTrainingStrategy",
-        "dual_task": "spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy",
-        "flow_matching": "spectramr.infrastructure.training.strategies.diffusion.DiffusionTrainingStrategy",
+        "rectified_flow": "spectramr.infrastructure.training.strategies.rectified_flow_strategy.RectifiedFlowStrategy",
+        "flow_matching": "spectramr.infrastructure.training.strategies.flow_matching_strategy.FlowMatchingStrategy",
         # Phase-3 (2026-05-22) re-implemented deleted models:
         # `generative` drives maximum-likelihood training for the
         # normalising-flow models (glow, equivariant_flow);
@@ -141,7 +254,6 @@ class TrainingStrategyFactory:
         # ``target`` is a real B-domain sample for disc_b, NEVER a pixel-L1 target
         # (see cyclegan_strategy.py; CLAUDE.md pitfall #16).
         "cyclegan": "spectramr.infrastructure.training.strategies.cyclegan_strategy.CycleGANTrainingStrategy",
-        "cycle_gan": "spectramr.infrastructure.training.strategies.cyclegan_strategy.CycleGANTrainingStrategy",
         # MRIxFields2026 baseline: single-generator Contrastive Unpaired
         # Translation (CUT). One generator + one PatchGAN + PatchNCE — no cycle,
         # no pixel-L1 to ``target`` (which is only a real B-domain sample for D;
@@ -155,9 +267,7 @@ class TrainingStrategyFactory:
         "stargan_v2": "spectramr.infrastructure.training.strategies.stargan_v2_strategy.StarGANv2TrainingStrategy",
         # Legacy/specialized strategies (now with BaseTrainingStrategy)
         "cycle_bloch": "spectramr.infrastructure.training.strategies.cycle_bloch_strategy.CycleBlochStrategy",
-        "noise_to_noise": "spectramr.infrastructure.training.strategies.n2n_strategy.NoiseToNoiseStrategy",
         "n2n": "spectramr.infrastructure.training.strategies.n2n_strategy.NoiseToNoiseStrategy",
-        "self_supervised_reconstruction": "spectramr.infrastructure.training.strategies.ssdu_strategy.SSDUReconstructionStrategy",
         "ssdu": "spectramr.infrastructure.training.strategies.ssdu_strategy.SSDUReconstructionStrategy",
         # Robust SSDU (Noisier2Noise, Millard & Chiew 2024): same class; the
         # noisier2noise_correction knob (required true for this key) toggles the
@@ -175,7 +285,6 @@ class TrainingStrategyFactory:
         "virtual_fiducial": "spectramr.infrastructure.training.strategies.virtual_fiducial_strategy.ConcreteVirtualFiducialStrategy",
         "distillation": "spectramr.infrastructure.training.strategies.distillation_strategy.ConcreteDistillationStrategy",
         "motion_meta": "spectramr.infrastructure.training.strategies.motion_meta_strategy.ConcreteMotionMetaTrainingStrategy",
-        "tto": "spectramr.infrastructure.training.strategies.tto_strategy.ConcreteTTOStrategy",
         "test_time_optimization": "spectramr.infrastructure.training.strategies.tto_strategy.ConcreteTTOStrategy",
         # SPECTRA test-time adaptation (plan §D): freeze backbone, adapt norm/adapter
         # params per subject via self-supervised k-space consistency. The single
@@ -187,30 +296,17 @@ class TrainingStrategyFactory:
         "pma_varnet": "spectramr.infrastructure.training.strategies.pma_varnet_strategy.ConcretePMAVarNetStrategy",
         "multi": "spectramr.infrastructure.training.strategies.pipeline_strategy.MultiTrainingStrategy",
         # Aliases for training_mode values used in experiment YAMLs
-        "cold_diffusion": "spectramr.infrastructure.training.strategies.graph_cold_diffusion_strategy.GraphColdDiffusionStrategy",
-        "kspace_cold_diffusion": "spectramr.infrastructure.training.strategies.graph_cold_diffusion_strategy.GraphColdDiffusionStrategy",
-        "hybrid": "spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy",
-        "mesh": "spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy",
-        "multi_task": "spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy",
-        "swarm_learning": "spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy",
-        "test_time_adaptation": "spectramr.infrastructure.training.strategies.tto_strategy.ConcreteTTOStrategy",
-        "3d_generation": "spectramr.infrastructure.training.strategies.volumetric.TRELLISTrainingStrategy",
-        "federated": "spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy",
-        "adaptation": "spectramr.infrastructure.training.strategies.domain_adaptation.DomainAdaptationTrainingStrategy",
+        "federated": "spectramr.infrastructure.training.strategies.federated_reconstruction_strategy.FederatedReconstructionStrategy",
         "disentangled_diffusion": "spectramr.infrastructure.training.strategies.disentangled_diffusion_strategy.DisentangledDiffusionStrategy",
-        # X-Diffusion (cross-modal / multi-contrast). The XDiffusionTrainingStrategy
-        # advertises ``expected_modes=("diffusion", "3d_generation",
-        # "cross_modal_diffusion")``; before these entries the dispatcher had no
-        # short-name route to it and YAMLs with ``model_type: x_diffusion`` silently
-        # fell back to plain DiffusionTrainingStrategy (CLAUDE.md pitfall #9 / #10).
+        # X-Diffusion (cross-modal / multi-contrast). Without these entries YAMLs with
+        # ``model_type: x_diffusion`` silently fell back to DiffusionTrainingStrategy.
         "x_diffusion": "spectramr.infrastructure.training.strategies.diffusion.XDiffusionTrainingStrategy",
-        "cross_modal_diffusion": "spectramr.infrastructure.training.strategies.diffusion.XDiffusionTrainingStrategy",
         "guided_sr": "spectramr.infrastructure.training.strategies.guided_sr_strategy.GuidedSuperResolutionStrategy",
         # [Breakthrough 2026] SLE-driven compressed-sensing acquisition.
         # The strategy is a thin alias of ReconstructionTrainingStrategy; the
         # SLE-specific behaviour comes from the YAML's `data.acceleration.mask_type:
         # sle_kappa` field (dispatched through `MaskType.SLE_KAPPA`). See
-        # src/data/transforms/sle_trajectory.py and
+        # infrastructure/physics/sampling/mask_generator/sle_trajectory.py and
         # docs/breakthrough_methods.rst (SLE Acquisition Trajectories).
         "sle_compressed_sensing": "spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy",
         # [Breakthrough 2026] Connes spectral-triple ULF→HF translation. The
@@ -227,7 +323,6 @@ class TrainingStrategyFactory:
         "tropical_mrf": "spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy",
         "fisher_rao_flow": "spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy",
         "sheaf_kspace": "spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy",
-        "resetting_diffusion": "spectramr.infrastructure.training.strategies.levy_denoising_strategy.LevyDenoisingStrategy",
         "hyperbolic_cardiac": "spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy",
         "heisenberg_phase": "spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy",
         "hjb_trajectory": "spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy",
@@ -258,28 +353,22 @@ class TrainingStrategyFactory:
         # teacher-student training with marker-density curriculum +
         # gradient-reversal domain discriminator.
         "privileged_learning": "spectramr.infrastructure.training.strategies.privileged_learning_strategy.PrivilegedLearningStrategy",
-        "privileged": "spectramr.infrastructure.training.strategies.privileged_learning_strategy.PrivilegedLearningStrategy",
         # IMPLEMENTATION_SPEC.md §2.7 — slice-to-volume isotropic
         # synthesis with through-plane + orthogonal-reformat consistency.
         "slice_to_volume": "spectramr.infrastructure.training.strategies.slice_to_volume_strategy.SliceToVolumeStrategy",
-        "2d_to_3d": "spectramr.infrastructure.training.strategies.slice_to_volume_strategy.SliceToVolumeStrategy",
         # ============================================================
         # v6.1 — paradigm-expansion strategies (PR-3..PR-25 cross-cuts)
         # ============================================================
         "calibration": "spectramr.infrastructure.training.strategies.conformal_calibration_strategy.ConformalCalibrationStrategy",
         "validation_badge": "spectramr.infrastructure.training.strategies.validation_badge_strategy.ValidationBadgeStrategy",
-        "learnable_acquisition": "spectramr.infrastructure.training.strategies.loupe_strategy.LOUPEStrategy",
         "loupe": "spectramr.infrastructure.training.strategies.loupe_strategy.LOUPEStrategy",
         "pilot": "spectramr.infrastructure.training.strategies.pilot_strategy.PILOTStrategy",
-        "active_acquisition": "spectramr.infrastructure.training.strategies.bald_acquisition_strategy.BALDAcquisitionStrategy",
         "bald": "spectramr.infrastructure.training.strategies.bald_acquisition_strategy.BALDAcquisitionStrategy",
         "multi_param_mapping": "spectramr.infrastructure.training.strategies.multi_param_mapping_strategy.OneShotMultiParameterStrategy",
         "multi_contrast_contrastive": "spectramr.infrastructure.training.strategies.multi_contrast_contrastive_strategy.MultiContrastContrastiveStrategy",
         "edm": "spectramr.infrastructure.training.strategies.edm_training_strategy.EDMTrainingStrategy",
         "pnp": "spectramr.infrastructure.training.strategies.pnp_strategy.PnPStrategy",
-        "pnp_red": "spectramr.infrastructure.training.strategies.pnp_strategy.PnPStrategy",
         "concomitant_aware_recon": "spectramr.infrastructure.training.strategies.concomitant_aware_recon_strategy.ConcomitantAwareReconStrategy",
-        "caur": "spectramr.infrastructure.training.strategies.concomitant_aware_recon_strategy.ConcomitantAwareReconStrategy",
         "xfield_fm": "spectramr.infrastructure.training.strategies.xfield_fm_strategy.XFieldFMStrategy",
         "scas": "spectramr.infrastructure.training.strategies.scas_strategy.SCASStrategy",
         "federated_dp_conformal": "spectramr.infrastructure.training.strategies.federated_dp_conformal_strategy.FederatedDPConformalULFStrategy",
@@ -303,6 +392,7 @@ class TrainingStrategyFactory:
         # well it is tagged.
         "phase_contrast_flow": "spectramr.infrastructure.training.strategies.phase_contrast_flow_strategy.PhaseContrastFlowStrategy",
         "phase_contrast_recon": "spectramr.infrastructure.training.strategies.phase_contrast_recon_strategy.PhaseContrastReconStrategy",
+        "noncartesian_recon": "spectramr.infrastructure.training.strategies.noncartesian_recon_strategy.NonCartesianReconStrategy",
         "perfusion_kinetic": "spectramr.infrastructure.training.strategies.perfusion_kinetic_strategy.PerfusionKineticMappingStrategy",
         "mrs_quantification": "spectramr.infrastructure.training.strategies.mrs_quantification_strategy.MRSQuantificationStrategy",
         "qsm_pipeline": "spectramr.infrastructure.training.strategies.qsm_pipeline_strategy.QSMPipelineStrategy",
@@ -331,6 +421,7 @@ class TrainingStrategyFactory:
         "cycle_bloch_digital_twin": "spectramr.infrastructure.training.strategies.cycle_bloch_digital_twin_strategy.CycleBlochDigitalTwinStrategy",
         "cross_contrast_kspace_diffusion": "spectramr.infrastructure.training.strategies.cross_contrast_kspace_diffusion_strategy.CrossContrastKspaceDiffusionStrategy",
         "complex_kspace_diffusion": "spectramr.infrastructure.training.strategies.complex_kspace_diffusion_strategy.ComplexKspaceDiffusionStrategy",
+        "classical_kspace_recon": "spectramr.infrastructure.training.strategies.classical_kspace_recon_strategy.ClassicalKSpaceReconStrategy",
         "synthetic_pathology_aug": "spectramr.infrastructure.training.strategies.synthetic_pathology_aug_strategy.SyntheticPathologyAugStrategy",
         # ============================================================
         # TODO/audit/audit_plan_novel.md — seven novel research ideas.
@@ -339,9 +430,7 @@ class TrainingStrategyFactory:
         # entry of their own.
         # ============================================================
         "physics_equivariant_ssl": "spectramr.infrastructure.training.strategies.physics_equivariant_ssl_strategy.PhysicsEquivariantSSLStrategy",
-        "phys_eq_ssl": "spectramr.infrastructure.training.strategies.physics_equivariant_ssl_strategy.PhysicsEquivariantSSLStrategy",
         "ib_active_acquisition": "spectramr.infrastructure.training.strategies.ib_active_acquisition_strategy.IBActiveAcquisitionStrategy",
-        "ib_bald": "spectramr.infrastructure.training.strategies.ib_active_acquisition_strategy.IBActiveAcquisitionStrategy",
         "score_field_tomography": "spectramr.infrastructure.training.strategies.score_field_tomography_strategy.ScoreFieldTomographyStrategy",
         "bloch_equivariant_translation": "spectramr.infrastructure.training.strategies.bloch_equivariant_translation_strategy.BlochEquivariantTranslationStrategy",
         "riemannian_bloch_diffusion": "spectramr.infrastructure.training.strategies.riemannian_bloch_diffusion_strategy.RiemannianBlochDiffusionStrategy",
@@ -389,8 +478,6 @@ class TrainingStrategyFactory:
         # checkpoint.
         "hardware_warp_calibration": "spectramr.infrastructure.training.strategies.hardware_warp_calibration_strategy.HardwareWarpCalibrationStrategy",
         # VF campaign Phase 2 breakthrough methods (B-1..B-4).
-        "equivariance_conformal": "spectramr.infrastructure.training.strategies.equivariance_conformal_strategy.EquivarianceConformalCalibrationStrategy",
-        "phys_residual_conformal": "spectramr.infrastructure.training.strategies.phys_residual_conformal_strategy.PhysResidualConformalStrategy",
         "bloch_manifold_dps": "spectramr.infrastructure.training.strategies.bloch_manifold_dps_strategy.BlochManifoldDPSStrategy",
         "se3_equivariant_navigator": "spectramr.infrastructure.training.strategies.se3_equivariant_navigator_strategy.SE3EquivariantNavigatorStrategy",
         "hamiltonian_acquisition": "spectramr.infrastructure.training.strategies.hamiltonian_acquisition_strategy.HamiltonianAcquisitionStrategy",
@@ -400,10 +487,9 @@ class TrainingStrategyFactory:
         # _compute_losses_impl. See TODO/backlog_frontier_gap_audit_2026_05.md.
         # ============================================================
         "bloch_schrodinger_bridge": "spectramr.infrastructure.training.strategies.schrodinger_bridge_strategy.BlochSchrodingerBridgeStrategy",
-        "i2sb": "spectramr.infrastructure.training.strategies.schrodinger_bridge_strategy.BlochSchrodingerBridgeStrategy",
+        "i2sb": "spectramr.infrastructure.training.strategies.i2sb_strategy.I2SBStrategy",
         "vf_consistency_distillation": "spectramr.infrastructure.training.strategies.vf_consistency_distillation_strategy.VFConsistencyDistillationStrategy",
         "universal_reconstruction": "spectramr.infrastructure.training.strategies.universal_reconstruction_strategy.UniversalReconstructionStrategy",
-        "flow_matching_pfode": "spectramr.infrastructure.training.strategies.flow_matching_strategy.FlowMatchingStrategy",
     }
 
     def get_strategy_class(self, config: Any) -> type:
@@ -418,8 +504,8 @@ class TrainingStrategyFactory:
         ``DiffusionTrainingStrategy`` from a truthy ``training.timesteps`` /
         ``training.diffusion_type``. It outranked the user's explicit
         ``training_mode``, which is pitfall #9 (a silent fallback overriding a
-        declaration). It was also unreachable in practice -- ``reject_flat_keys``
-        on ``TrainingStrategyConfigSchema`` rejects both flat keys outright -- so
+        declaration). It was also unreachable in practice -- the ``RENAMES`` records
+        for both flat keys refuse them on ``training:`` -- so
         it only ever fired for duck-typed mocks, and three test files had to null
         those attributes out to test this method at all. Removed 2026-07-19.
 
@@ -440,32 +526,65 @@ class TrainingStrategyFactory:
 
         # Priority 1: explicit strategy_class always wins.
         strategy_class_path = training.strategy_class
+        training_mode = getattr(training, "training_mode", None)
         if strategy_class_path:
-            return self._load_strategy_class(strategy_class_path)
+            strategy_cls = self._load_strategy_class(strategy_class_path)
+            if isinstance(training_mode, str) and training_mode:
+                self._refuse_a_second_class(strategy_cls, strategy_class_path, training_mode)
+            return _refuse_unread_strategy_blocks(config, strategy_cls)
 
         # Priority 2: training_mode dispatch (O(1) registry lookup).
-        training_mode = getattr(training, "training_mode", None)
         if training_mode:
-            if training_mode in self.STRATEGY_CLASS_PATHS:
-                logger.info(
-                    f"Resolved strategy from training_mode='{training_mode}'. "
-                    "Consider adding 'training.strategy_class' for explicit dispatch."
-                )
-                return self._load_strategy_class(training_mode)
-
-            # Declared but unresolvable -- name it. The old message claimed "No
-            # strategy specified" even when one plainly was.
-            raise ConfigurationError(
-                f"training.training_mode={training_mode!r} names no registered "
-                "strategy. Add it to TrainingStrategyFactory.STRATEGY_CLASS_PATHS, "
-                "or set 'training.strategy_class' to a dotted class path.\n"
-                f"Valid strategies: {', '.join(sorted(self.STRATEGY_CLASS_PATHS))}"
+            return _refuse_unread_strategy_blocks(
+                config, self._load_from_training_mode(training_mode)
             )
 
         raise ConfigurationError(
             "No strategy specified in v6.0 configuration. "
             "Add 'training.strategy_class' to your config. "
             "Example: training.strategy_class: 'spectramr.infrastructure.training.strategies.gan.GANTrainingStrategy'\n"
+            f"Valid strategies: {', '.join(sorted(self.STRATEGY_CLASS_PATHS))}"
+        )
+
+    def _refuse_a_second_class(
+        self, strategy_cls: type, strategy_class: str, training_mode: str
+    ) -> None:
+        """Refuse a ``training_mode`` that names another class than ``strategy_class`` does."""
+        mode_only = SimpleNamespace(strategy_class=None, training_mode=training_mode)
+        try:
+            mode_cls: type | None = self.get_strategy_class(SimpleNamespace(training=mode_only))
+        except ConfigurationError:
+            mode_cls = None
+        if mode_cls is not strategy_cls:
+            named = mode_cls.__name__ if mode_cls is not None else "no registered strategy"
+            raise ConfigurationError(
+                f"training.strategy_class={strategy_class!r} resolves to "
+                f"{strategy_cls.__name__}, but training.training_mode={training_mode!r} names "
+                f"{named}: the arm declares two strategies and only one could run. "
+                "training_mode is retired; delete it."
+            )
+
+    @deprecated(
+        "training.training_mode is retired in favour of training.strategy_class; the "
+        "paradigm it carried is declared by the strategy class (StrategyCapabilities.paradigm).",
+        category=None,
+    )
+    def _load_from_training_mode(self, training_mode: str) -> type:
+        """Resolve a strategy from the legacy ``training.training_mode`` key."""
+        if training_mode in self.STRATEGY_CLASS_PATHS:
+            logger.info(
+                f"Resolved strategy from training_mode='{training_mode}'. "
+                "Consider adding 'training.strategy_class' for explicit dispatch."
+            )
+            return self._load_strategy_class(training_mode)
+        # Declared but unresolvable -- name it.
+        retired = retirement_message(training_mode)
+        if retired is not None:
+            raise ConfigurationError(f"training.training_mode={training_mode!r}: {retired}")
+        raise ConfigurationError(
+            f"training.training_mode={training_mode!r} names no registered "
+            "strategy. Add it to TrainingStrategyFactory.STRATEGY_CLASS_PATHS, "
+            "or set 'training.strategy_class' to a dotted class path.\n"
             f"Valid strategies: {', '.join(sorted(self.STRATEGY_CLASS_PATHS))}"
         )
 
@@ -479,6 +598,9 @@ class TrainingStrategyFactory:
         Returns:
             Strategy class
         """
+        retired = retirement_message(class_path)
+        if retired is not None and class_path not in self.STRATEGY_CLASS_PATHS:
+            raise StrategyLoadError(f"Failed to load strategy class '{class_path}': {retired}")
         # Check if it's a short name (static SSOT first, then out-of-tree plugins)
         if class_path in self.STRATEGY_CLASS_PATHS:
             class_path = self.STRATEGY_CLASS_PATHS[class_path]
@@ -491,6 +613,13 @@ class TrainingStrategyFactory:
             module_path, class_name = class_path.rsplit(".", 1)
             module = importlib.import_module(module_path)
             strategy_class = getattr(module, class_name)
+            from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+
+            if not (isinstance(strategy_class, type) and issubclass(strategy_class, BaseTrainingStrategy)):
+                raise StrategyLoadError(
+                    f"'{class_path}' imports, but {strategy_class!r} is not a training strategy "
+                    "(a BaseTrainingStrategy subclass)."
+                )
             # Report the LOAD, not the lookup. The import is cached by
             # ``sys.modules`` but this line is not, and several independent
             # callers resolve the strategy per process (the health checker's
@@ -504,7 +633,7 @@ class TrainingStrategyFactory:
                 logger.debug(f"Resolved strategy (already loaded): {class_name}")
             return strategy_class
         except (ImportError, AttributeError, ValueError) as e:
-            raise ValueError(
+            raise StrategyLoadError(
                 f"Failed to load strategy class '{class_path}': {e}. "
                 f"Ensure the class exists and is importable."
             ) from e

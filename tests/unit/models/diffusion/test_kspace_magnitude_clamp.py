@@ -149,7 +149,7 @@ class TestTheClampHasAFiniteGradientAtAnExactZero:
 
     Flooring the modulus AFTER ``sqrt`` guarded the forward divide and not the
     backward: ``clamp_min`` returns 0 into sqrt's infinite gradient, 0 * inf is
-    NaN, and on experiment_11_attention_dual_domain every one of the generator's
+    NaN, and on experiment_11_kspace_cold_diffusion (dual_domain) every one of the generator's
     204 gradient tensors came back NaN while the loss stayed finite. The first
     optimizer step then made every weight NaN and every validation sample
     non-finite.

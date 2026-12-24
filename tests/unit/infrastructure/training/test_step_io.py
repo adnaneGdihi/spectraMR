@@ -69,16 +69,6 @@ def test_silent_on_legacy_by_default() -> None:
         _Strategy().train_step("B", 1)  # must not raise
 
 
-def test_warn_opt_in() -> None:
-    class _W:
-        @accepts_step_io(warn=True)
-        def step(self, batch, epoch):
-            return batch
-
-    with pytest.warns(DeprecationWarning):
-        _W().step("B", 0)
-
-
 def test_output_constructors_and_frozen() -> None:
     out = TrainingStepOutput.from_records([{"loss": 1.0}])
     assert out.to_records() == [{"loss": 1.0}]

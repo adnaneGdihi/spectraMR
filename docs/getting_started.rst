@@ -43,6 +43,9 @@ Software
   deliberately — cu126 is the last lane that still ships ``sm_70`` kernels, which
   V100-class cards need. A cu129 or newer wheel fails every kernel launch on a
   V100 with ``cudaErrorNoKernelImageForDevice``.
+- **Bend 2**: ``spectramr audit`` proves each arm's plan with the ``bend`` binary
+  (on ``PATH`` or at ``~/.bend/bin/bend``); without it the audit rejects every arm.
+  See :doc:`audit_ladder_user_guide`.
 
 Installation
 ============
@@ -56,7 +59,7 @@ From PyPI
 .. code-block:: bash
 
    pip install spectraMR              # core
-   pip install "spectraMR[mri]"       # + TorchIO / MONAI / NiBabel / torchkbnufft
+   pip install "spectraMR[mri]"       # + TorchIO / MONAI / NiBabel / pydicom
    pip install "spectraMR[all]"       # everything that resolves in one shot
 
 From source
@@ -372,7 +375,6 @@ A clean run ends like this:
 
 .. code-block:: text
 
-   ✅ [strategy_class_matches_training_mode] strategy_class and training_mode agree
    ✅ [validation_metric_names_resolve] all 1 selector name(s) resolve (strategy ReconstructionTrainingStrategy)
    ✅ [tier2_probe_accelerated] Tier-2 probe runs accelerated on cuda (source=run.device).
    ✅ [tier2_probe] complex_unet: forward (1, 2, 256, 256) -> (1, 2, 256, 256) + backward OK on cuda.
@@ -558,7 +560,7 @@ Report on the results
 This reads the run's metric CSVs and writes into
 ``experiments/results/my_first_run/report/``: ``figures/`` (each figure as both
 PNG and PDF, with a ``.meta.json`` beside it), ``report_summary.md``,
-``qc_report.html`` and ``report_manifest.json``. It reports how many figures and
+``hub/`` (the run's page, ``hub/run/<run_id>.html``) and ``report_manifest.json``. It reports how many figures and
 tables it produced, and says which figures it declined to draw and why — a
 metric with no spread across cases is not plotted as a distribution.
 

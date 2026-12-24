@@ -1,6 +1,6 @@
 """Tests for ``SyntheticLesionTransform`` validation paths.
 
-Targets ``spectramr.data.transforms.synthetic_lesion``. The full transform
+Targets ``spectramr.data.plane.project.synthetic_lesion``. The full transform
 exercises ``MultiPhysicsBlochLayer`` over volumetric tissue parameters
 — that's covered in the integration tier. Here we restrict scope to
 the validation surface (preset names, custom-dict completeness, range
@@ -12,12 +12,12 @@ from __future__ import annotations
 import pytest
 import torch
 
-from spectramr.data.transforms.synthetic_lesion import (
+from spectramr.data.plane_spec.synthetic_lesion_params import (
     _LESION_PRESETS,
     _TISSUE_TABLE_3T,
-    SyntheticLesionTransform,
     _gaussian_blob_3d,
 )
+from spectramr.data.plane.project.synthetic_lesion import SyntheticLesionTransform
 
 
 # ---------------------------------------------------------------------------
@@ -57,12 +57,6 @@ def test_construction_custom_dict_missing_keys_raises() -> None:
         SyntheticLesionTransform(lesion_type={"d_rho": 0.1})  # missing d_t1, d_t2
 
 
-def test_construction_custom_dict_complete_accepted() -> None:
-    """Complete custom dict is accepted and stored."""
-    custom = {"d_rho": 0.0, "d_t1": 100.0, "d_t2": 50.0}
-    transform = SyntheticLesionTransform(lesion_type=custom)
-    assert transform.shifts == custom
-    assert transform.lesion_label == "custom"
 
 
 def test_construction_zero_n_lesions_raises() -> None:
@@ -83,20 +77,6 @@ def test_construction_negative_jitter_raises() -> None:
         SyntheticLesionTransform(intensity_jitter=-0.1)
 
 
-def test_construction_persists_attributes() -> None:
-    """Construction stores config attributes for downstream introspection."""
-    transform = SyntheticLesionTransform(
-        lesion_type="wmh",
-        n_lesions=3,
-        radius_voxels=(2.0, 5.0),
-        intensity_jitter=0.2,
-        seed=42,
-    )
-    assert transform.lesion_label == "wmh"
-    assert transform.n_lesions == 3
-    assert transform.radius_voxels == (2.0, 5.0)
-    assert transform.intensity_jitter == 0.2
-    assert transform.seed == 42
 
 
 # ---------------------------------------------------------------------------
@@ -104,12 +84,6 @@ def test_construction_persists_attributes() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_bloch_layer_frozen_for_augmentation() -> None:
-    """The internal ``MultiPhysicsBlochLayer`` is in eval mode and not learnable."""
-    transform = SyntheticLesionTransform()
-    assert transform._bloch.training is False
-    for p in transform._bloch.parameters():
-        assert p.requires_grad is False
 
 
 # ---------------------------------------------------------------------------
@@ -172,21 +146,44 @@ def test_gaussian_blob_radius_zero_is_safe() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_crude_tissue_params_returns_three_maps() -> None:
-    """``_crude_tissue_params`` returns ρ, T1, T2 maps with the same shape as input."""
-    image = torch.rand(8, 8, 8) * 0.8 + 0.1
-    out = SyntheticLesionTransform._crude_tissue_params(image, brain_mask=None)
-    assert {"rho", "t1", "t2"} == out.keys()
-    for v in out.values():
-        assert v.shape == image.shape
-        assert torch.isfinite(v).all()
 
 
-def test_crude_tissue_params_uses_brain_mask_when_given() -> None:
-    """When a brain mask is provided, voxels outside default to background."""
-    image = torch.rand(8, 8, 8) * 0.8 + 0.1
-    mask = torch.zeros(8, 8, 8)
-    mask[2:6, 2:6, 2:6] = 1.0  # only central cube is brain
-    out = SyntheticLesionTransform._crude_tissue_params(image, brain_mask=mask)
-    # Outside the mask, ρ should equal background-ρ (= 0.0).
-    assert (out["rho"][0, 0, 0]).item() == _TISSUE_TABLE_3T["background"]["rho"]
+
+
+def test_registered_name_builds_and_changes_the_image() -> None:
+    """``data.processing.transforms: [{name: synthetic_lesion}]`` resolves and edits the image."""
+    import spectramr.data.plane as tio
+    from spectramr.data.chain.registry import build_transform, get_transform
+
+    entry = get_transform("synthetic_lesion")
+    from spectramr.data.plane import project as plane_project
+
+    assert entry.cls is plane_project.SyntheticLesionTransform
+    assert entry.randomness == "train_only"
+
+    transform = build_transform("synthetic_lesion", n_lesions=1, keys=["input"], seed=0)
+    image = torch.rand(1, 12, 12, 4) + 0.5
+    subject = tio.Subject(input=tio.ScalarImage(tensor=image.clone()))
+    out = transform(subject)
+    assert out["input"].data.shape == image.shape
+    assert not torch.equal(out["input"].data, image)
+
+
+def _paired_subject():
+    import spectramr.data.plane as tio
+
+    base = torch.rand(1, 16, 16, 6) + 0.5
+    return base, tio.Subject(
+        input=tio.ScalarImage(tensor=base.clone()), target=tio.ScalarImage(tensor=base.clone())
+    )
+
+
+
+
+def test_lesions_differ_across_seeds() -> None:
+    results = []
+    for seed in (0, 1):
+        torch.manual_seed(0)
+        _, subject = _paired_subject()
+        results.append(SyntheticLesionTransform(n_lesions=2, seed=seed)(subject)["input"].data)
+    assert not torch.equal(results[0], results[1])

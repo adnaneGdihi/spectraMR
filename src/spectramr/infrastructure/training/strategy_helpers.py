@@ -10,6 +10,7 @@ from typing import Any
 import torch
 
 from spectramr.core.module_utils import unwrap_model
+from spectramr.domain.exceptions import ConfigurationError
 
 
 class StrategyInitializationHelper:
@@ -22,7 +23,6 @@ class StrategyInitializationHelper:
         SSOT Principle: Ensure context provides loss_function dict before initializing.
         The losses dict may be provided via:
         - TrainingEnvironment.loss_function property (aliases losses)
-        - TrainingState.loss_function attribute
         - Direct hasattr check for backward compatibility
 
         Args:
@@ -134,15 +134,57 @@ class StrategyInitializationHelper:
                 )
             return
 
-        # 2. Skip strategy-side instantiation if not found in model (Architectural SSOT)
+        # 2. DC is model-integrated: the strategy never builds a layer of its own.
         strategy.dc_layer = None
         strategy.use_dc = False
+        StrategyInitializationHelper.refuse_unconsumed_data_consistency(strategy, gen)
 
-        if hasattr(strategy, "logging_service"):
-            strategy.logging_service.log_warning(
-                "🧲 Strategy DC: Enabled in config but NOT found in generator model. "
-                "Skipping strategy-side instantiation to maintain SSOT."
+    @staticmethod
+    def data_consistency_consumer(strategy: Any, gen: Any) -> str | None:
+        """What applies the declared data consistency for this run, or ``None``.
+
+        A generator consumes it through a ``dc_layer``, a ``*DataConsistency*`` submodule, or by
+        recording the forwarded ``use_dc`` / ``dc_method`` kwargs; a strategy consumes it by
+        declaring ``applies_data_consistency_itself``.
+        """
+        if getattr(gen, "dc_layer", None) is not None:
+            return f"{type(gen).__name__}.dc_layer"
+        if isinstance(gen, torch.nn.Module):
+            integrated = sorted(
+                {type(m).__name__ for m in gen.modules() if "DataConsistency" in type(m).__name__}
             )
+            if integrated:
+                # Applied inside the generator's own forward under another attribute name.
+                return f"{type(gen).__name__} applies {integrated} internally"
+        if any(hasattr(gen, name) for name in ("use_dc", "dc_method")):
+            return f"{type(gen).__name__} reads the forwarded DC kwargs"
+        applies_itself = getattr(type(strategy), "applies_data_consistency_itself", None)
+        if applies_itself is not None and applies_itself(strategy, gen):
+            # The strategy runs DC outside the generator (off-grid samples, a posterior sampler).
+            return f"{type(strategy).__name__} applies it"
+        return None
+
+    @staticmethod
+    def refuse_unconsumed_data_consistency(strategy: Any, gen: Any) -> None:
+        """Raise when the declared data consistency has no consumer in ``gen`` or ``strategy``.
+
+        One owner for every strategy family: the base constructor calls it for each arm that
+        declares ``physics.data_consistency.enabled: true``. A generator that is not a module
+        (a test double, a strategy that builds its network later) is not judged.
+        """
+        if not isinstance(gen, torch.nn.Module):
+            return
+        consumer = StrategyInitializationHelper.data_consistency_consumer(strategy, gen)
+        if consumer is not None:
+            if hasattr(strategy, "logging_service"):
+                strategy.logging_service.log_info(f"🧲 Strategy DC: {consumer}")
+            return
+        raise ConfigurationError(
+            f"physics.data_consistency.enabled is true, but {type(gen).__name__} builds no "
+            f"data-consistency operator and {type(strategy).__name__} applies none, so the run "
+            "would train with none. Set physics.data_consistency.enabled: false, or use a "
+            "generator that owns a DC layer."
+        )
 
     @staticmethod
     def initialize_metrics_adapter(strategy: Any, adapter_cls: type) -> None:

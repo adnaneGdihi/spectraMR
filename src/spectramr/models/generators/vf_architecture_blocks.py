@@ -183,23 +183,7 @@ class MoDLSuperResBlock(nn.Module):
             noise_cov_inv: Inverse noise covariance (optional).
 
         Returns:
-            Updated image estimate ``[B, C, H, W]``.
-
-        forward method for MoDLSuperResBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            y_kspace (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            noise_cov_inv (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Updated image estimate ``[B, C, H, W]``."""
         is_complex = x.is_complex()
 
         if is_complex:
@@ -234,26 +218,12 @@ class _ResidualBlock(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
+        """
         Args:
             x (torch.Tensor): Input tensor.
 
         Returns:
-            torch.Tensor: Refined tensor.
-
-        forward method for _ResidualBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            torch.Tensor: Refined tensor."""
         return x + self.conv(x)
 
 
@@ -301,20 +271,7 @@ class WienerUNetBlock(nn.Module):
             x: Input ``[B, C, H, W]`` (2-channel real or complex).
 
         Returns:
-            Refined ``[B, C, H, W]``.
-
-        forward method for WienerUNetBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Refined ``[B, C, H, W]``."""
         # Stage 1: Wiener filter in k-space
         if x.is_complex():
             X_k = fft2c(x)
@@ -409,20 +366,7 @@ class EKFPhaseTracker(nn.Module):
             phase_measurements: ``[B, T]`` navigator phase angles in radians.
 
         Returns:
-            Filtered phase estimates ``[B, T]``.
-
-        forward method for EKFPhaseTracker.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            phase_measurements (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Filtered phase estimates ``[B, T]``."""
         B, T = phase_measurements.shape
         device = phase_measurements.device
 
@@ -473,20 +417,19 @@ class DirichletESPIRiTBlock(nn.Module):
 
     Args:
         kernel_size: Calibration kernel size.
-        num_maps: Number of ESPIRiT maps to extract.
-        threshold: Singular value threshold (fraction of max).
+        num_maps: Number of ESPIRiT maps; only the dominant map is computed, so 1.
     """
 
     def __init__(
         self,
         kernel_size: int = 6,
         num_maps: int = 1,
-        threshold: float = 0.02,
     ) -> None:
         super().__init__()
+        if num_maps != 1:
+            raise ValueError(f"num_maps={num_maps} is not supported: one map is computed.")
         self.kernel_size = kernel_size
         self.num_maps = num_maps
-        self.threshold = threshold
 
     def _build_hankel(
         self,
@@ -519,21 +462,7 @@ class DirichletESPIRiTBlock(nn.Module):
             center_fraction: Fraction of k-space center to use for calibration.
 
         Returns:
-            Sensitivity maps ``[B, Nc, H, W]`` complex.
-
-        forward method for DirichletESPIRiTBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            kspace (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            center_fraction (float): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Sensitivity maps ``[B, Nc, H, W]`` complex."""
         B, Nc, H, W = kspace.shape
         device = kspace.device
         dtype = kspace.dtype
@@ -543,41 +472,21 @@ class DirichletESPIRiTBlock(nn.Module):
         h_start = (H - cal_h) // 2
         w_start = (W - cal_w) // 2
 
-        maps_list = []
-        for b in range(B):
-            calib = kspace[b, :, h_start : h_start + cal_h, w_start : w_start + cal_w]
-            hankel = self._build_hankel(calib)
+        # Batched over B: only the dominant right singular vector is used, so the
+        # thresholded rank never changes the map and one kernel per sample is transformed.
+        k = self.kernel_size
+        calib = kspace[:, :, h_start : h_start + cal_h, w_start : w_start + cal_w]
+        patches = calib.unfold(2, k, 1).unfold(3, k, 1)  # [B, Nc, nh, nw, k, k]
+        hankel = patches.permute(0, 2, 3, 1, 4, 5).reshape(B, -1, Nc * k * k)
+        right_vectors = torch.linalg.svd(hankel, full_matrices=False).Vh
+        padded = torch.zeros(B, Nc, H, W, device=device, dtype=dtype)
+        ph, pw = (H - k) // 2, (W - k) // 2
+        padded[:, :, ph : ph + k, pw : pw + k] = right_vectors[:, 0].reshape(B, Nc, k, k)
+        sens_map = ifft2c(padded)
 
-            # SVD
-            U, S, Vh = torch.linalg.svd(hankel, full_matrices=False)
-            # Threshold
-            cutoff = S[0] * self.threshold
-            rank = (cutoff < S).sum().item()
-            rank = max(rank, Nc)
-
-            # Extract sensitivity kernels from dominant right singular vectors
-            V_trunc = Vh[:rank]  # [rank, Nc * k * k]
-            kernels = V_trunc.reshape(rank, Nc, self.kernel_size, self.kernel_size)
-
-            # Eigenvalue decomposition at each voxel
-            # Pad kernels to image size and IFFT
-            padded = torch.zeros(rank, Nc, H, W, device=device, dtype=dtype)
-            kh, kw = self.kernel_size, self.kernel_size
-            ph, pw = (H - kh) // 2, (W - kw) // 2
-            padded[:, :, ph : ph + kh, pw : pw + kw] = kernels
-            sens_images = ifft2c(padded)
-
-            # Take top eigenmap via power iteration approximation
-            # Simplified: use first SVD component as sensitivity map
-            sens_map = sens_images[0]  # [Nc, H, W]
-
-            # Normalize per-pixel
-            rss = (sens_map.abs().pow(2).sum(dim=0, keepdim=True) + 1e-8).sqrt()
-            sens_map = sens_map / rss
-
-            maps_list.append(sens_map)
-
-        return torch.stack(maps_list, dim=0)  # [B, Nc, H, W]
+        # Normalize per-pixel
+        rss = (sens_map.abs().pow(2).sum(dim=1, keepdim=True) + 1e-8).sqrt()
+        return sens_map / rss  # [B, Nc, H, W]
 
 
 # ======================================================================
@@ -632,21 +541,7 @@ class VCCVarNetBlock(nn.Module):
 
         Returns:
             Enhanced k-space ``[B, 2*Nc, H, W]`` or ``[B, Nc, H, W]``
-            depending on concat mode.
-
-        forward method for VCCVarNetBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            kspace (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            depending on concat mode."""
         vcc = self._conjugate_reflect(kspace)
         alpha = self.alpha.sigmoid()
 
@@ -712,20 +607,7 @@ class NeuralComplexSumBlock(nn.Module):
             coil_images: ``[B, Nc, H, W]`` complex coil images.
 
         Returns:
-            Combined image ``[B, output_channels, H, W]`` complex.
-
-        forward method for NeuralComplexSumBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            coil_images (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Combined image ``[B, output_channels, H, W]`` complex."""
         if coil_images.is_complex():
             # Stack real and imaginary as channels
             x = torch.cat([coil_images.real, coil_images.imag], dim=1)

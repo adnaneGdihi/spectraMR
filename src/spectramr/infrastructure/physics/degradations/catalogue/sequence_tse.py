@@ -10,13 +10,14 @@ blur). Weights are normalised to the k-space centre line, which keeps the contra
 
 from __future__ import annotations
 
+from typing import Any
+
 import torch
 from torch import Tensor
 
 from spectramr.infrastructure.physics.degradations.blocks.acquisition_timing import shot_index
 from spectramr.infrastructure.physics.degradations.catalogue.motion_timing import (
     check_input,
-    run_as_volume,
 )
 from spectramr.infrastructure.physics.degradations.catalogue.sequence_common import (
     apply_line_weights,
@@ -24,6 +25,11 @@ from spectramr.infrastructure.physics.degradations.catalogue.sequence_common imp
     ordered_line_times,
 )
 from spectramr.infrastructure.physics.degradations.geometry import AcquisitionGeometry
+from spectramr.infrastructure.physics.degradations.native_call import (
+    NativeDomain,
+    call_native,
+    native_axis,
+)
 
 __all__ = [
     "DEFAULT_ESP_MS",
@@ -77,6 +83,7 @@ def tse_t2_blur_volume(
     return apply_line_weights(x, tse_weights(echo, etl, esp_ms, theta, max_train_over_t2), geometry.mode)
 
 
-def degrade_tse_t2_blur(x: Tensor, theta: float, seed: int = 0, **kwargs) -> Tensor:
+@native_axis("tse_t2_blur", domain=NativeDomain.COMPLEX)
+def degrade_tse_t2_blur(x: Tensor, theta: float, seed: int = 0, **kwargs: Any) -> Tensor:
     """2-D slice ``(B, C, H, W)``: one TSE echo train over the phase-encode lines."""
-    return run_as_volume(tse_t2_blur_volume, x, theta, seed, **kwargs)
+    return call_native("tse_t2_blur", x, theta, seed, **kwargs)

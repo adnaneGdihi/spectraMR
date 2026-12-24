@@ -34,15 +34,28 @@ _TRAINED = {
 }
 
 
+_CUT_LOSSES = {
+    "image_losses": [{"name": "cut_patch_nce", "weight": 1.0}],
+    "policy": {"output_domain": "image"},
+}
+
+
+def _losses(model_type: str, gan: dict | None) -> dict:
+    if gan is None:
+        return {}
+    cut = model_type == "cyclegan_generator" and "lambda_cycle" not in gan
+    return {"gan": gan, **_CUT_LOSSES} if cut else {"gan": gan}
+
+
 def _settings(model_type: str, gan: dict | None):
     from spectramr.config.settings import TrainingSettings
 
     return TrainingSettings(
-        data={"train_path": "/tmp/t", "val_path": "/tmp/v", "batch_size": 2},
+        data={"train_path": "/tmp/t", "val_path": "/tmp/v", "loader": {"batch_size": 2}},
         model={"model_type": model_type, "in_channels": 1, "out_channels": 1},
-        optimization={"learning_rate": 1e-2},
+        optimization={"optimizer": {"learning_rate": 1e-2}},
         logging={},
-        losses={"gan": gan} if gan is not None else {},
+        losses=_losses(model_type, gan),
         parallel={"strategy": "ddp"},
         # privileged_learning: no distillation, so no stage-1 teacher checkpoint is needed.
         training={"privileged": {"beta": 0.0}} if gan is None else {},
@@ -73,8 +86,8 @@ def _tiny_nets(which: str):
     import spectramr.infrastructure.training.strategies.cyclegan_strategy as mod
 
     small = {
-        "cyclegan_generator": functools.partial(ResNetGenerator, ngf=8, n_blocks=1),
-        "patch_gan": functools.partial(PatchGANDiscriminator, ndf=8, n_layers=2),
+        "cyclegan_generator": functools.partial(ResNetGenerator, ngf=8, num_blocks=1),
+        "patch_gan": functools.partial(PatchGANDiscriminator, ndf=8, num_layers=2),
     }
     mod.get_model_class = small.__getitem__
     return small["cyclegan_generator"](1, 1), small["patch_gan"](in_channels=1)
@@ -87,9 +100,10 @@ def _build(which: str):
     from spectramr.infrastructure.distributed.strategies import wrap_with_ddp
     from tests.utils.mock_environment import create_mock_training_env
 
+    lsgan = {"gan_loss_type": "lsgan", "enable_adversarial": True}  # the only step these run
     gan = {
-        "cyclegan": {"lambda_cycle": 10.0, "lambda_identity": 0.5},
-        "cut": {"lambda_nce": 1.0},
+        "cyclegan": {"lambda_cycle": 10.0, "lambda_identity": 0.5, **lsgan},
+        "cut": dict(lsgan),
         "stargan_v2": {"lambda_style": 1.0, "lambda_diversity": 1.0, "lambda_cycle": 1.0},
         "privileged_learning": None,
     }[which]

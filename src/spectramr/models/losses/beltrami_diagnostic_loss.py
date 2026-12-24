@@ -47,10 +47,7 @@ import torch.nn.functional as F
 from spectramr.models.losses.registry import register_loss
 
 
-@register_loss(
-    name="beltrami_diagnostic",
-    aliases=["BeltramiDiagnostic", "beltrami"],
-)
+@register_loss(name="beltrami_diagnostic")
 class BeltramiDiagnosticLoss(nn.Module):
     """Differentiable Beltrami coefficient ``|mu|`` of the map ``z + d`` for a displacement ``d``.
 
@@ -102,6 +99,7 @@ class BeltramiDiagnosticLoss(nn.Module):
                     f"3D Beltrami needs (B,2|3,D,H,W) displacement, got {tuple(field.shape)}"
                 )
             # Per-slice Beltrami on the in-plane (u, v): vectorize batch and depth.
+            # The displacement is the 3-D model's own NCDHW output, so depth is dim 2.
             B, _, D, H, W = field.shape
             inplane = field[:, :2].permute(0, 2, 1, 3, 4).reshape(B * D, 2, H, W)
             mu_abs = self._beltrami_2d(inplane)

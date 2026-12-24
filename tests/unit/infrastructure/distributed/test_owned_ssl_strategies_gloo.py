@@ -54,7 +54,7 @@ class _MaskedGenerator(torch.nn.Module):
 
     def __init__(self) -> None:
         super().__init__()
-        self.conv = torch.nn.Conv2d(1, 1, kernel_size=3, padding=1)
+        self.conv = torch.nn.Conv3d(1, 1, kernel_size=3, padding=1)
 
     def forward(self, x, mask=None, contrast_id=None):
         return self.conv(x)
@@ -80,7 +80,6 @@ def _config(which: str) -> MagicMock:
     if which == "geomamba":
         training.geomamba_ulf = SimpleNamespace(
             film=SimpleNamespace(n_contrasts=2),
-            uncertainty=SimpleNamespace(enabled=True, init_log_sigma=0.0, eps=1e-6),
             topology=None,
             metric_sfc=None,
         )
@@ -89,7 +88,12 @@ def _config(which: str) -> MagicMock:
         config.training = MagicMock()
         config.training.vf_consistency_distillation = None
         config.training.diffusion = SimpleNamespace(
-            num_timesteps=10, timesteps=10, noise_schedule="linear", beta_start=1e-4, beta_end=0.02
+            num_timesteps=10,
+            timesteps=10,
+            noise_schedule="linear",
+            beta_start=1e-4,
+            beta_end=0.02,
+            prediction_type="epsilon",
         )
         config.acceleration = None
         config.data.prior_loading.enabled = False
@@ -105,8 +109,16 @@ def _build(which: str):
 
     module_name, cls_name, _, _ = _CASES[which]
     mod = importlib.import_module(f"{_PKG}.{module_name}")
-    if which == "geomamba":  # the l1 weight comes from losses.image_losses in production
-        mod.declared_loss_weights = lambda _config: {"l1": 1.0}
+    config = _config(which)
+    if which == "geomamba":  # the uncertainty entry owns the module and its weight in production
+        from spectramr.config.schemas.loss import LossConfigSchema
+
+        config.losses = LossConfigSchema.model_validate(
+            {
+                "policy": {"output_domain": "image"},
+                "image_losses": [{"name": "masked_uncertainty_multi_contrast", "weight": 1.0}],
+            }
+        )
         inner = _MaskedGenerator()
     elif which == "multi_contrast":
         inner = torch.nn.Sequential(torch.nn.Flatten(), torch.nn.Linear(64, 4))
@@ -114,7 +126,7 @@ def _build(which: str):
         inner = torch.nn.Conv2d(1, 4 if which == "jepa" else 1, kernel_size=3, padding=1)
     gen = wrap_with_ddp(inner, _PARALLEL, torch.device("cpu"))
     opt = torch.optim.SGD(gen.parameters(), lr=1e-2)
-    env = create_mock_training_env(config=_config(which), device="cpu", generator=gen, opt_g=opt)
+    env = create_mock_training_env(config=config, device="cpu", generator=gen, opt_g=opt)
     return getattr(mod, cls_name)(env)
 
 
@@ -126,9 +138,10 @@ def _loss(strategy, which: str, rank: int) -> torch.Tensor:
         batch = {"view_a": x, "view_b": x.flip(-1)}
         return strategy._compute_losses_impl(x, None, 0, batch=batch)["loss_total"]
     if which == "vf_consistency":
-        return strategy._compute_losses_impl(batch={"target": x})["loss_total"]
+        return strategy._compute_losses_impl(None, x, 0, batch={"target": x})["loss_total"]
     batch = {"contrast_id": torch.tensor([0, 1])}
-    return strategy._compute_losses_impl(x, x.flip(-1), 0, batch=batch)["g_total_loss"]
+    vol = torch.rand(2, 1, 8, 8, 2) + rank  # the loader layout [B, C, H, W, D]
+    return strategy._compute_losses_impl(vol, vol.flip(-1), 0, batch=batch)["g_total_loss"]
 
 
 def _bootstrap_container(log_dir: str) -> None:

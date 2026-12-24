@@ -32,6 +32,8 @@ __all__ = [
     "MetricOutcomeReport",
     "MetricStatus",
     "NotApplicableReason",
+    "NotApplicableSample",
+    "first_not_applicable",
 ]
 
 
@@ -62,6 +64,36 @@ class NotApplicableReason(StrEnum):
     DECLARED_KWARG_UNSUPPORTED = "declared_kwarg_unsupported_by_metric"
     VELOCITY_DIRECTIONS_BELOW_SPATIAL_RANK = "velocity_directions_below_spatial_rank"
     DEGENERATE_VELOCITY_FIELD = "velocity_field_has_no_gradient"
+    NO_ANATOMY_UNDER_COIL_MAPS = "no_anatomy_under_the_coil_maps"
+
+
+class NotApplicableSample(float):
+    """A NaN that carries the declared reason it is not a measurement.
+
+    It travels in the validation step's returned dict as the metric's value, so the key set
+    stays what the config declared and every consumer that reads a float reads a NaN. Only the
+    pass aggregation looks at the type: a marked sample leaves the column's coverage count, an
+    unmarked NaN keeps disqualifying the pass. Arithmetic on it returns a plain float.
+    """
+
+    reason: str
+
+    def __new__(cls, reason: NotApplicableReason | str) -> NotApplicableSample:
+        sample = super().__new__(cls, math.nan)
+        sample.reason = str(reason)
+        return sample
+
+    def __reduce__(self) -> tuple[type[NotApplicableSample], tuple[str]]:
+        return (type(self), (self.reason,))
+
+
+def first_not_applicable(*values: object) -> NotApplicableSample | None:
+    """The first ``NotApplicableSample`` among ``values``, else ``None``.
+
+    The seam that combines per-column values uses it so arithmetic on a marked sample (which
+    returns a plain NaN) cannot strip the marker.
+    """
+    return next((v for v in values if isinstance(v, NotApplicableSample)), None)
 
 
 class MetricNotApplicableError(Exception):

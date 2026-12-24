@@ -31,10 +31,6 @@ training:
 
 data:
   dataset_type: synthetic
-  coil_processing_mode: rss
-  patch_size: [32, 32, 1]
-  batch_size: 2
-  num_workers: 0
   multi_contrast:
     enabled: true          # <<< Pattern C on: contrast_idx is emitted every batch
     n_contrasts: 3
@@ -42,6 +38,13 @@ data:
     - name: dummy
       path: databases/m4raw/data/multicoil_train
 
+  loader:
+    batch_size: 2
+    num_workers: 0
+  coils:
+    processing_mode: rss
+  sampling:
+    patch_size: [32, 32, 1]
 model:
   model_type: kspace_cold_diffusion   # declares supports_contrast_conditioning=True
   in_channels: 1
@@ -50,18 +53,20 @@ model:
     name: sense_bridge_patchgan       # <<< declares the flag FALSE — the violation
 
 optimization:
-  learning_rate: 0.0001
-  optimizer_type: adam
 
+  optimizer:
+    type: adam
+    learning_rate: 0.0001
 logging:
-  log_interval: 5
-  level: warning
-  log_dir: experiments/results/corpus_failing_mc_critic/logs
 
+  sinks:
+    level: warning
+    dir: experiments/results/corpus_failing_mc_critic/logs
+  intervals:
+    log: 5
 losses:
-  output_domain: image
   image_losses:
-    - name: mse
+    - name: l2
       weight: 1.0
       enabled: true
   kspace_losses: []
@@ -70,3 +75,5 @@ losses:
     enable_adversarial: true
     lambda_adv: 0.01
     gan_loss_type: lsgan
+  policy:
+    output_domain: image

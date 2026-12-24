@@ -120,7 +120,8 @@ class TestOneFinitenessDecisionPerCall:
         probe._weights = {"a": 0.5, "b": 3.0, "c": 2.0}
         expected_total, expected_skipped, all_skipped = _reference_stack(probe._weights, components)
 
-        with caplog.at_level(logging.WARNING):
+        # The skip is the grad-free (validation) behaviour; training raises instead.
+        with torch.no_grad(), caplog.at_level(logging.WARNING):
             total = probe._stack_components(components)
 
         assert float(total.detach()) == pytest.approx(expected_total)
@@ -134,8 +135,25 @@ class TestOneFinitenessDecisionPerCall:
     def test_a_non_scalar_component_with_one_nan_is_skipped(self, probe) -> None:
         bad = torch.tensor([1.0, float("nan"), 2.0])
         good = torch.tensor(4.0)
-        total = probe._stack_components({"bad": bad, "good": good})
+        with torch.no_grad():
+            total = probe._stack_components({"bad": bad, "good": good})
         assert float(total) == pytest.approx(4.0)
+
+    def test_a_weighted_non_finite_component_is_kept_while_training(self, probe) -> None:
+        """PLANTED: dropping a declared term in training silently changed the objective.
+
+        It stays in the total, so the collective non-finite check sees it on every rank.
+        """
+        probe._weights = {"a": 1.0, "b": 1.0}
+        components = {"a": torch.tensor(float("nan")), "b": torch.tensor(2.0, requires_grad=True)}
+        total = probe._stack_components(components, iteration=7)
+        assert torch.isnan(total)
+
+    def test_a_zero_weight_non_finite_component_is_skipped_while_training(self, probe) -> None:
+        probe._weights = {"a": 0.0, "b": 1.0}
+        components = {"a": torch.tensor(float("nan")), "b": torch.tensor(2.0, requires_grad=True)}
+        total = probe._stack_components(components, iteration=7)
+        assert float(total.detach()) == pytest.approx(2.0)
 
     def test_the_check_transfers_to_the_host_once(self, probe, monkeypatch) -> None:
         """``.tolist()`` once, never a per-component ``Tensor.__bool__``."""
@@ -166,3 +184,39 @@ def test_every_computer_defaults_to_the_one_cpu_device() -> None:
         default = inspect.signature(cls.__init__).parameters["device"].default
         assert default is DEFAULT_LOSS_DEVICE, cls.__name__
     assert torch.device("cpu") == DEFAULT_LOSS_DEVICE
+
+
+class TestStep0ProbeInStack:
+    """``_stack_components`` writes to the step-0 sink only when one is armed."""
+
+    def test_an_unarmed_call_leaves_the_probe_untouched(self, probe, monkeypatch) -> None:
+        from spectramr.core import step0_probe
+
+        calls: list[str] = []
+        monkeypatch.setattr(
+            step0_probe.LossTermSink,
+            "observe_term",
+            lambda self, name, *a, **kw: calls.append(name),
+        )
+        w = torch.ones(2, requires_grad=True)
+        probe._stack_components({"l1": (w * 2).sum()})
+        assert step0_probe.active_loss_sinks() == ()
+        assert calls == []
+
+    def test_armed_records_connection_weight_and_zero_cause_per_term(self, probe) -> None:
+        from spectramr.core.step0_probe import LossTermSink, armed
+
+        probe._weights = {"zero": 0.0}
+        w = torch.ones(2, requires_grad=True)
+        sink = LossTermSink()
+        with armed(sink):
+            probe._stack_components(
+                {"live": (w * 2).sum(), "zero": (w * 3).sum(), "detached": (w * 4).sum().detach()},
+                weights={"zero": 0.0},
+            )
+        seen = {o.name: (o.connected, o.weight_nonzero, o.zero_cause) for o in sink.observations}
+        assert seen == {
+            "live": (True, True, None),
+            "zero": (True, False, "caller_supplied"),
+            "detached": (False, True, None),
+        }

@@ -6,12 +6,16 @@ import pytest
 import torch
 from torch import nn
 
+from spectramr.data.batch_types import BatchAdapter
+from spectramr.infrastructure.training.loop_state import LoopState
+from tests.utils.amp_helper_stub import amp_off_helper
 from spectramr.infrastructure.training.strategies.field_flow_strategy import (
     compute_field_flow_losses,
     integrate_field_flow,
 )
 from spectramr.models.generators.field_velocity_unet import FieldVelocityUNet
 from tests.utils.config_block_stub import block_stub
+from tests.utils.weight_table_stub import weight_table
 
 
 class _OracleVelocity(nn.Module):
@@ -113,6 +117,7 @@ def _bare_strategy(generator) -> object:
     )
 
     strat = object.__new__(FieldFlowStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=generator)
     strat._ff_n_steps = 8
     strat._ff_solver = "euler"
@@ -187,6 +192,8 @@ def test_validation_step_end_to_end_no_batch_context_collision() -> None:
 
     oracle = _CountingOracle(torch.full((2, 1, 4, 4), 0.3))
     strat = object.__new__(FieldFlowStrategy)
+    strat.loop_state = LoopState()
+    strat.amp_helper = amp_off_helper()
     # generator_model is a property -> env.generator; the mixin calls .eval() on it.
     strat.env = types.SimpleNamespace(generator=oracle)
     strat._ff_n_steps = 8
@@ -199,13 +206,28 @@ def test_validation_step_end_to_end_no_batch_context_collision() -> None:
             validation=block_stub("validation", compute_image_metrics=False),
         )
     )
+    # BaseTrainingStrategy.__init__ binds config; validation prepares input from it (B0-5).
+    strat.config = strat.state.config
+    # The velocity term is the objective: every field_flow arm declares it, and an undeclared
+    # one is refused by the live reader.
+    strat._loss_weight_table = weight_table({"field_flow_velocity": 1.0})
+    strat.logging_service = types.SimpleNamespace(log_warning=lambda *a, **k: None)
     out = strat.validation_step(
         torch.zeros(2, 1, 4, 4),
         torch.zeros(2, 1, 4, 4),
         field_strength=torch.tensor([1.0, 1.0]),
         field_strength_target=torch.tensor([10.0, 10.0]),
+        batch_data=BatchAdapter.from_dict(
+            {
+                "input": torch.zeros(2, 1, 4, 4),
+                "target": torch.zeros(2, 1, 4, 4),
+                "field_strength": torch.tensor([1.0, 1.0]),
+                "field_strength_target": torch.tensor([10.0, 10.0]),
+            }
+        ),
     )
     assert isinstance(out, dict)  # returned without TypeError
+    assert "val_loss" in out
     assert oracle.calls > 0  # integrate_field_flow actually ran through the chain
 
 
@@ -234,6 +256,8 @@ def test_compute_losses_accepts_canonical_trainingbatch() -> None:
     )
     tb = BatchAdapter.from_dict(_batch())
     strat = object.__new__(FieldFlowStrategy)
+    strat.loop_state = LoopState()
+    strat._loss_weight_table = weight_table({"field_flow_velocity": 1.0})
     strat.env = types.SimpleNamespace(generator=FieldVelocityUNet(width=8))
 
     out = strat._compute_losses_impl(
@@ -272,3 +296,11 @@ def test_contrast_id_threaded_train_and_validation() -> None:
         spy, torch.rand(2, 1, 8, 8), 0.1, 7.0, n_steps=1, solver="euler", contrast_id=cid
     )
     assert seen["cid"] is cid  # validation integrator threads it
+
+
+def test_velocity_term_is_scaled_by_its_declared_weight() -> None:
+    m = FieldVelocityUNet(width=8)
+    batch = _batch()
+    torch.manual_seed(0)
+    out = compute_field_flow_losses(m, batch, velocity_weight=3.0)
+    assert torch.allclose(out["loss_total"], 3.0 * out["loss_velocity"])

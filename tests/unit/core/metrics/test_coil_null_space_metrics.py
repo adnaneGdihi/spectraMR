@@ -161,3 +161,8 @@ def test_the_sync_detector_fires_on_a_planted_sync() -> None:
             float(value)
     finally:
         torch.cuda.set_sync_debug_mode("default")
+
+
+@pytest.mark.parametrize("name", _NAMES)
+def test_both_certificates_are_declared_undefined_without_coil_support(name: str) -> None:
+    assert _metric(name).undefined_without_coil_support is True

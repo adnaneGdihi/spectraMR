@@ -10,6 +10,7 @@ import torch
 from spectramr.infrastructure.checkpointing import codecs, store
 from spectramr.infrastructure.checkpointing.layout import CheckpointLayout
 from spectramr.infrastructure.checkpointing.restore import best_weights
+from tests.fixtures.manifest_stub import stub_manifest
 from tests.unit.infrastructure.checkpointing.conftest import make_pipeline
 from tests.unit.infrastructure.training.strategies.pipeline_stage_fakes import (
     _config,
@@ -34,6 +35,7 @@ def _best(tmp_path: Path, pipeline, s) -> Path:
         step=12,
         metric_name="val_psnr",
         metric_value=30.0,
+        manifest=stub_manifest(),
     )
 
 

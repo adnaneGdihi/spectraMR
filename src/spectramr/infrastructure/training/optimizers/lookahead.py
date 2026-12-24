@@ -40,13 +40,6 @@ class Lookahead(Optimizer):
     """
 
     def __init__(self, optimizer: Optimizer, la_steps: int = 5, la_alpha: float = 0.5) -> None:
-        """__init__.
-
-        Args:
-            optimizer (Any): Description.
-            la_steps (Any): Description.
-            la_alpha (Any): Description.
-        """
         if not 0.0 <= la_alpha <= 1.0:
             raise ValueError(f"Invalid slow update rate: {la_alpha}")
         if not la_steps >= 1:
@@ -85,13 +78,6 @@ class Lookahead(Optimizer):
         return {k: v for k, v in group.items() if k not in ("params", "counter")}
 
     def _update_slow(self, group: dict[str, Any]) -> None:
-        """_update_slow.
-
-        Args:
-            group (Any): Description.
-        Returns:
-            Any: Description.
-        """
         for p in group["params"]:
             if p.grad is None:
                 continue
@@ -109,13 +95,6 @@ class Lookahead(Optimizer):
     def step(self, closure: Callable[[], float]) -> float: ...
 
     def step(self, closure: Callable[[], float] | None = None) -> float | None:
-        """step.
-
-        Args:
-            closure (Any): Description.
-        Returns:
-            Any: Description.
-        """
         self._sync_hyperparams_to_inner()
         loss: float | None = self.optimizer.step(closure)
         for group in self.param_groups:
@@ -156,11 +135,6 @@ class Lookahead(Optimizer):
                     pushed[key] = value
 
     def state_dict(self) -> dict[str, Any]:
-        """state_dict.
-
-        Returns:
-            Any: Description.
-        """
         # The saved groups are the inner optimizer's, which see a scheduler
         # write only at the next step(); unsynced, a resume restored the LR from
         # one scheduler step earlier and a recursive schedule kept that offset.
@@ -189,13 +163,6 @@ class Lookahead(Optimizer):
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         # Load fast state into inner optimizer
-        """load_state_dict.
-
-        Args:
-            state_dict (Any): Description.
-        Returns:
-            Any: Description.
-        """
         fast_state_dict = {
             "state": state_dict["fast_state"],
             "param_groups": state_dict["param_groups"],

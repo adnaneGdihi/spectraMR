@@ -35,7 +35,7 @@ class ScatteringFieldTranslator(nn.Module):
         in_channels: int = 1,
         out_channels: int = 1,
         width: int = 48,
-        n_blocks: int = 3,
+        num_blocks: int = 3,
         kernel_size: int = 3,
         use_contrast_conditioning: bool = False,
         num_contrasts: int = 3,
@@ -46,22 +46,22 @@ class ScatteringFieldTranslator(nn.Module):
                 f"ScatteringFieldTranslator is magnitude-only (1->1); got in={in_channels}, "
                 f"out={out_channels}."
             )
-        if n_blocks < 1:
-            raise ValueError(f"n_blocks must be >= 1; got {n_blocks}.")
+        if num_blocks < 1:
+            raise ValueError(f"num_blocks must be >= 1; got {num_blocks}.")
         self.width = int(width)
-        self.n_blocks = int(n_blocks)
+        self.n_blocks = int(num_blocks)
         self.use_contrast_conditioning = bool(use_contrast_conditioning)
         self.num_contrasts = int(num_contrasts)
         pad = kernel_size // 2
         self.lift = nn.Conv2d(1, width, kernel_size, padding=pad)
         self.block_convs = nn.ModuleList(
-            nn.Conv2d(width, width, kernel_size, padding=pad) for _ in range(n_blocks)
+            nn.Conv2d(width, width, kernel_size, padding=pad) for _ in range(num_blocks)
         )
-        self.norms = nn.ModuleList(nn.GroupNorm(min(8, width), width) for _ in range(n_blocks))
+        self.norms = nn.ModuleList(nn.GroupNorm(min(8, width), width) for _ in range(num_blocks))
         # FiLM sequence = log-field (dim 1) + contrast one-hot when conditioning is on.
         seq_dim = contrast_sequence_dim(1, self.num_contrasts, self.use_contrast_conditioning)
         self.films = nn.ModuleList(
-            FieldFiLMBlock(num_channels=width, sequence_dim=seq_dim) for _ in range(n_blocks)
+            FieldFiLMBlock(num_channels=width, sequence_dim=seq_dim) for _ in range(num_blocks)
         )
         self.act = nn.SiLU()
         self.head = nn.Conv2d(width, 1, 1)

@@ -10,12 +10,6 @@ class MappingNetwork(nn.Module):
     """MappingNetwork class."""
 
     def __init__(self, z_dim, w_dim):
-        """__init__.
-
-        Args:
-            z_dim (Any): Description.
-            w_dim (Any): Description.
-        """
         super().__init__()
         # Make the mapping network more flexible with dimension adaptation
         self.z_dim = z_dim
@@ -27,25 +21,6 @@ class MappingNetwork(nn.Module):
 
     def forward(self, x):
         # Ensure input tensor has the expected dimensions
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for MappingNetwork.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         if x.dim() > 2:
             x = x.view(x.size(0), -1)
 
@@ -66,12 +41,6 @@ class AdaIN(nn.Module):
     """AdaIN class."""
 
     def __init__(self, channels, w_dim):
-        """__init__.
-
-        Args:
-            channels (Any): Description.
-            w_dim (Any): Description.
-        """
         super().__init__()
         self.instance_norm = nn.InstanceNorm2d(channels)
         self.channels = channels
@@ -82,27 +51,6 @@ class AdaIN(nn.Module):
         self.style_shift_transform = KAN([w_dim, channels])
 
     def forward(self, image, w):
-        """forward.
-
-        Args:
-            image (Any): Description.
-            w (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for AdaIN.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            image (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            w (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         normalized_image = self.instance_norm(image)
 
         # Ensure w has correct dimensions
@@ -133,16 +81,6 @@ class SynthesisBlock(nn.Module):
         padding=1,
         upsample=True,
     ):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            out_channels (Any): Description.
-            w_dim (Any): Description.
-            kernel_size (Any): Description.
-            padding (Any): Description.
-            upsample (Any): Description.
-        """
         super().__init__()
         self.upsample = (
             nn.Upsample(scale_factor=2, mode="bilinear", align_corners=False) if upsample else None
@@ -157,27 +95,6 @@ class SynthesisBlock(nn.Module):
         self.lrelu = nn.LeakyReLU(0.2)
 
     def forward(self, x, w):
-        """forward.
-
-        Args:
-            x (Any): Description.
-            w (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for SynthesisBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            w (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         if self.upsample:
             x = self.upsample(x)
         x = self.conv(x)
@@ -190,18 +107,10 @@ class SynthesisBlock(nn.Module):
 class StyleKANGAN(nn.Module):
     """StyleKANGAN class."""
 
-    def __init__(self, out_channels=1, z_dim=512, w_dim=512, img_size=256):
-        """__init__.
-
-        Args:
-            out_channels (Any): Description.
-            z_dim (Any): Description.
-            w_dim (Any): Description.
-            img_size (Any): Description.
-        """
+    def __init__(self, out_channels=1, latent_dim=512, w_dim=512, image_size=256):
         super().__init__()
-        self.z_dim = z_dim
-        self.mapping_network = MappingNetwork(z_dim, w_dim)
+        self.z_dim = latent_dim
+        self.mapping_network = MappingNetwork(latent_dim, w_dim)
         self.starting_constant = nn.Parameter(torch.randn(1, 512, 4, 4))
 
         self.blocks = nn.ModuleList()
@@ -215,7 +124,7 @@ class StyleKANGAN(nn.Module):
         ch_map = {4: 512, 8: 512, 16: 512, 32: 512, 64: 256, 128: 128, 256: 64}
 
         for i in range(len(resolutions) - 1):
-            if resolutions[i + 1] > img_size:
+            if resolutions[i + 1] > image_size:
                 break
             in_ch = ch_map[resolutions[i]]
             out_ch = ch_map[resolutions[i + 1]]
@@ -223,7 +132,7 @@ class StyleKANGAN(nn.Module):
             self.blocks.append(SynthesisBlock(out_ch, out_ch, w_dim, upsample=False))
 
         self.to_rgb = FastKANConv2DLayer(
-            ch_map[img_size],
+            ch_map[image_size],
             out_channels,
             kernel_size=1,
             padding=0,
@@ -231,25 +140,6 @@ class StyleKANGAN(nn.Module):
 
     def forward(self, z):
         # z can be a single noise vector or a list for style mixing
-        """forward.
-
-        Args:
-            z (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for StyleKANGAN.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            z (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         if not isinstance(z, list):
             z = [z]
 
@@ -274,28 +164,10 @@ def get_generator(
     img_size=256,
     **kwargs,
 ):
-    """get_generator.
-
-    Args:
-        in_channels (Any): Description.
-        out_channels (Any): Description.
-        z_dim (Any): Description.
-        w_dim (Any): Description.
-        img_size (Any): Description.
-    Returns:
-        Any: Description.
-    """
     return StyleKANGAN(out_channels, z_dim, w_dim, img_size)
 
 
 def get_discriminator(in_channels=1, **kwargs):
-    """get_discriminator.
-
-    Args:
-        in_channels (Any): Description.
-    Returns:
-        Any: Description.
-    """
     from ..patch_gan_discriminator import PatchGANDiscriminator
 
     return PatchGANDiscriminator(in_channels)
@@ -327,35 +199,12 @@ class StyleGANKANGenerator:
         img_size=256,
         **kwargs,
     ):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            out_channels (Any): Description.
-            z_dim (Any): Description.
-            w_dim (Any): Description.
-            img_size (Any): Description.
-        """
         self.model = get_generator(in_channels, out_channels, z_dim, w_dim, img_size)
 
     def __call__(self, z):
-        """__call__.
-
-        Args:
-            z (Any): Description.
-        Returns:
-            Any: Description.
-        """
         return self.model(z)
 
     def forward(self, z):
-        """forward.
-
-        Args:
-            z (Any): Description.
-        Returns:
-            Any: Description.
-        """
         return self.model(z)
 
 
@@ -363,29 +212,10 @@ class StyleGANKANDiscriminator:
     """StyleGAN-KAN discriminator wrapper class."""
 
     def __init__(self, in_channels=1, **kwargs):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-        """
         self.model = get_discriminator(in_channels, **kwargs)
 
     def __call__(self, x):
-        """__call__.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-        """
         return self.model(x)
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-        """
         return self.model(x)

@@ -16,7 +16,6 @@ from spectramr.config.schemas.logging import (
     LoggingSnapshotsConfigSchema,
 )
 
-
 # ---------------------------------------------------------------------------
 # Defaults
 # ---------------------------------------------------------------------------
@@ -39,9 +38,8 @@ def test_default_construction() -> None:
 def test_explicit_construction() -> None:
     """Custom values override defaults."""
     cfg = LoggingConfigSchema(
-        level=LogLevel.DEBUG,
-        silent=True,
-        experiment_name="my_run",
+        sinks={"level": LogLevel.DEBUG, "silent": True},
+        identity={"experiment": "my_run"},
     )
     assert cfg.sinks.level == LogLevel.DEBUG
     assert cfg.sinks.silent is True
@@ -56,7 +54,7 @@ def test_explicit_construction() -> None:
 def test_log_interval_ge_one() -> None:
     """``log_interval >= 1``."""
     with pytest.raises(ValidationError):
-        LoggingConfigSchema(log_interval=0)
+        LoggingConfigSchema(intervals={"log": 0})
 
 
 def test_anomaly_check_interval_ge_one() -> None:
@@ -68,15 +66,14 @@ def test_anomaly_check_interval_ge_one() -> None:
 def test_max_images_per_batch_ge_one() -> None:
     """``max_images_per_batch >= 1``."""
     with pytest.raises(ValidationError):
-        LoggingConfigSchema(max_images_per_batch=0)
+        LoggingConfigSchema(images={"max_per_batch": 0})
 
 
-def test_save_images_per_epoch_ge_zero() -> None:
-    """``save_images_per_epoch >= 0`` (0 disables)."""
-    cfg = LoggingConfigSchema(save_images_per_epoch=0)
-    assert cfg.save_images_per_epoch == 0
-    with pytest.raises(ValidationError):
-        LoggingConfigSchema(save_images_per_epoch=-1)
+def test_save_images_per_epoch_is_removed_and_refused() -> None:
+    """Nothing read the count; an authored key is refused, not dropped by ``extra="ignore"``."""
+    assert "save_images_per_epoch" not in LoggingConfigSchema.model_fields
+    with pytest.raises(ValidationError, match="save_images_per_epoch"):
+        LoggingConfigSchema(save_images_per_epoch=8)
 
 
 def test_debug_snapshot_max_calls_ge_one() -> None:
@@ -105,14 +102,14 @@ def test_debug_snapshot_max_calls_ge_one() -> None:
 
 def test_level_coerced_from_string() -> None:
     """``level='debug'`` (string) is coerced to ``LogLevel.DEBUG``."""
-    cfg = LoggingConfigSchema(level="debug")
+    cfg = LoggingConfigSchema(sinks={"level": "debug"})
     assert cfg.sinks.level == LogLevel.DEBUG
 
 
 def test_level_invalid_string_raises() -> None:
     """Invalid level string raises."""
     with pytest.raises(ValidationError):
-        LoggingConfigSchema(level="cosmic")
+        LoggingConfigSchema(sinks={"level": "cosmic"})
 
 
 # ---------------------------------------------------------------------------
@@ -122,46 +119,22 @@ def test_level_invalid_string_raises() -> None:
 
 def test_optional_run_name_can_be_none() -> None:
     """``run_name`` is optional."""
-    cfg = LoggingConfigSchema(run_name=None)
+    cfg = LoggingConfigSchema(identity={"run": None})
     assert cfg.identity.run is None
 
 
-def test_optional_wandb_fields_can_be_none() -> None:
-    """WandB project / entity are optional."""
-    cfg = LoggingConfigSchema(wandb_project=None, wandb_entity=None)
-    assert cfg.wandb_project is None
-    assert cfg.wandb_entity is None
-
-
 # ---------------------------------------------------------------------------
-# W&B is deferred (#675) -- declaring it must raise, not be silently ignored
+# W&B is deferred (#675): its keys are REMOVALS records, refused at load
 # ---------------------------------------------------------------------------
 
 
-def test_wandb_project_is_refused_not_ignored() -> None:
-    """W&B is deferred (2026-08-12). Declaring it must fail, not be accepted and dropped.
-
-    `logging:` is extra="ignore", so a DELETED field would be silently discarded --
-    the facade this refusal exists to remove. The field must stay and say no.
-    """
-    with pytest.raises(ValidationError, match="Weights & Biases is not implemented"):
-        LoggingConfigSchema(wandb_project="spectramr_research")
-
-
-def test_wandb_entity_is_refused_too() -> None:
-    with pytest.raises(ValidationError, match="Weights & Biases is not implemented"):
-        LoggingConfigSchema(wandb_entity="some-team")
-
-
-def test_an_unset_wandb_field_still_constructs() -> None:
-    """Absence is not a declaration. The 510 arms that never mention W&B are unaffected."""
-    cfg = LoggingConfigSchema()
-    assert cfg.wandb_project is None and cfg.wandb_entity is None
-
-
-def test_explicit_null_is_accepted() -> None:
-    """`wandb_project: null` declares nothing. Refusing it would break the reference template."""
-    assert LoggingConfigSchema(wandb_project=None).wandb_project is None
+@pytest.mark.parametrize("key", ["wandb_project", "wandb_entity"])
+@pytest.mark.parametrize("value", ["spectramr_research", None])
+def test_wandb_keys_are_refused_not_ignored(key: str, value: object) -> None:
+    """`logging:` is extra="ignore"; without the record the key would be dropped silently."""
+    with pytest.raises(ValidationError, match=rf"logging\.{key}` was removed"):
+        LoggingConfigSchema.model_validate({key: value})
+    assert key not in LoggingConfigSchema.model_fields
 
 
 # ---------------------------------------------------------------------------

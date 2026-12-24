@@ -36,3 +36,20 @@ class TestContrastEmbeddingBatch:
         with torch.no_grad():
             out = net(x, torch.tensor([1, 2]), contrast_emb=torch.randn(rows, 256))
         assert out.shape == x.shape
+
+
+def test_global_residual_adds_the_input() -> None:
+    torch.manual_seed(0)
+    plain = NAFNetGenerator(in_channels=1, out_channels=1, width=8, enc_blk_nums=[1, 1],
+                            middle_blk_num=1, dec_blk_nums=[1, 1]).eval()
+    skip = NAFNetGenerator(in_channels=1, out_channels=1, width=8, enc_blk_nums=[1, 1],
+                           middle_blk_num=1, dec_blk_nums=[1, 1], global_residual=True).eval()
+    skip.load_state_dict(plain.state_dict())
+    x = torch.randn(1, 1, 16, 16)
+    with torch.no_grad():
+        assert torch.allclose(skip(x), plain(x) + x, atol=1e-6)
+
+
+def test_global_residual_refuses_channel_mismatch() -> None:
+    with pytest.raises(ValueError, match="global_residual"):
+        NAFNetGenerator(in_channels=1, out_channels=2, global_residual=True)

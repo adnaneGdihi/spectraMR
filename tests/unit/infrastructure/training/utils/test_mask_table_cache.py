@@ -12,7 +12,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from spectramr.infrastructure.training.utils.mask_table_cache import MaskTableCache
+from spectramr.infrastructure.training.utils.mask_table_cache import (
+    MaskTableCache,
+    freeze_accelerator_kwargs,
+)
 
 
 def _accelerator(seed: int | None = 42, enforce_nested: bool = False) -> SimpleNamespace:
@@ -28,9 +31,10 @@ def _key(**kw):
     base = {
         "acceleration_type": "variable_density",
         "image_shape": (8, 8),
-        "acceleration_factor": 4,
         "device": torch.device("cpu"),
         "accelerator": _accelerator(),
+        "resolved_kwargs": freeze_accelerator_kwargs({"density_power": 1.0}),
+        "num_timesteps": 5,
     }
     base.update(kw)
     return MaskTableCache.build_key(**base)
@@ -55,8 +59,9 @@ class TestBuildKey:
         [
             ("acceleration_type", "radial"),
             ("image_shape", (16, 8)),
-            ("acceleration_factor", 8),
             ("device", torch.device("meta")),
+            ("num_timesteps", 6),
+            ("resolved_kwargs", freeze_accelerator_kwargs({"density_power": 2.0})),
         ],
     )
     def test_key_discriminates_each_field(self, field: str, changed: object) -> None:
@@ -72,10 +77,20 @@ class TestBuildKey:
     def test_identical_inputs_collide_deliberately(self) -> None:
         assert _key() == _key()
 
+    def test_frozen_kwargs_ignore_insertion_order(self) -> None:
+        a = freeze_accelerator_kwargs({"seed": 1, "acceleration_range": [2.0, 4.0]})
+        b = freeze_accelerator_kwargs({"acceleration_range": [2.0, 4.0], "seed": 1})
+        assert a == b
+
     def test_accelerator_without_inner_falls_back_to_its_own_seed(self) -> None:
         bare = SimpleNamespace(seed=7, enforce_nested=False)
         assert 7 in MaskTableCache.build_key(
-            "variable_density", (8, 8), 4, torch.device("cpu"), bare
+            "variable_density",
+            (8, 8),
+            torch.device("cpu"),
+            bare,
+            resolved_kwargs="{}",
+            num_timesteps=5,
         )
 
 
@@ -101,7 +116,7 @@ class TestTableFor:
         cache = MaskTableCache()
         build = lambda t: torch.full((1, 4, 4), float(t))  # noqa: E731
         cache.table_for(_key(), 3, build)
-        cache.table_for(_key(acceleration_factor=8), 3, build)
+        cache.table_for(_key(num_timesteps=8), 3, build)
         assert len(cache) == 2
 
     def test_stacks_timesteps_along_dim0_preserving_dtype(self) -> None:

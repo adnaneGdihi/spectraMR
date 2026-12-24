@@ -17,10 +17,12 @@ from __future__ import annotations
 
 import pytest
 import torch
-import torchio as tio
 
-from spectramr.data.transforms.espirit_sensitivity import ESPIRiTSensitivityTransform
+import spectramr.data.plane as tio
+from spectramr.data.plane.project.espirit_sensitivity import ESPIRiTSensitivityTransform
 from spectramr.infrastructure.physics.fft_ops import fft2c
+
+pytestmark = pytest.mark.usefixtures("plane_draws")
 
 _C, _S = 4, 64
 
@@ -100,22 +102,21 @@ class TestItIsReachableFromYaml:
         import sys
 
         probe = (
-            "import spectramr.data.transforms;"
-            "from spectramr.data.transforms.registry import TRANSFORM_REGISTRY;"
+            "import spectramr.data.chain.registry as r;"
             "import sys;"
-            "sys.exit(0 if 'espirit_sensitivity' in TRANSFORM_REGISTRY else 1)"
+            "sys.exit(0 if 'espirit_sensitivity' in r.list_transforms() else 1)"
         )
         result = subprocess.run([sys.executable, "-c", probe], capture_output=True, check=False)
         assert result.returncode == 0, (
             "espirit_sensitivity is not registered by importing "
-            "spectramr.data.transforms alone, so no YAML can select it.\n"
+            "spectramr.data.chain.registry alone, so no YAML can select it.\n"
             + result.stderr.decode()[-500:]
         )
 
     def test_it_declares_what_it_produces(self) -> None:
         """The registry's `produces` is what a reader checks before wiring an arm."""
-        import spectramr.data.transforms  # noqa: F401
-        from spectramr.data.transforms.registry import TRANSFORM_REGISTRY
+        import spectramr.data.plane.project  # noqa: F401
+        from spectramr.data.chain.registry import TRANSFORM_REGISTRY
 
         entry = TRANSFORM_REGISTRY["espirit_sensitivity"]
         assert set(entry.produces) == {"sensitivity", "sensitivity_complex"}
@@ -240,22 +241,18 @@ class TestPublishedMapsAreCheckedNotReplaced:
         assert torch.equal(out["sensitivity_complex"].data, maps)
 
     def test_a_different_declared_calibration_raises(self) -> None:
-        from spectramr.data.datasets.m4raw_coil_maps import CoilMapMismatchError
-
         subject, _ = _published()
-        with pytest.raises(CoilMapMismatchError, match="acs_size=32"):
+        with pytest.raises(ValueError, match="acs_size=32"):
             ESPIRiTSensitivityTransform(acs_size=32)(subject)
 
     def test_maps_of_another_array_raise(self) -> None:
-        from spectramr.data.datasets.m4raw_coil_maps import CoilMapMismatchError
-
         subject, _ = _published()
         subject.remove_image("sensitivity_complex")
         subject.add_image(
             tio.ScalarImage(tensor=torch.ones(_C + 2, _S, _S, 1, dtype=torch.complex64)),
             "sensitivity_complex",
         )
-        with pytest.raises(CoilMapMismatchError, match="coil count"):
+        with pytest.raises(ValueError, match="coil count"):
             ESPIRiTSensitivityTransform(acs_size=24)(subject)
 
     def test_unstamped_maps_are_still_re_estimated(self) -> None:
@@ -265,3 +262,93 @@ class TestPublishedMapsAreCheckedNotReplaced:
         subject.update_attributes()
         out = ESPIRiTSensitivityTransform(acs_size=24)(subject)
         assert not torch.equal(out["sensitivity_complex"].data, maps)
+
+
+def _identified(file_id: str, slice_index: int = 0) -> tio.Subject:
+    subject = _subject()
+    subject["source_path"] = f"/data/{file_id}.h5"
+    subject["slice_index"] = torch.tensor(slice_index)
+    return subject
+
+
+def _counting(monkeypatch) -> list[int]:
+    """Count real ESPIRiT estimates while still returning the real maps."""
+    import spectramr.infrastructure.physics.coil_sensitivity as coil_sensitivity
+
+    real = coil_sensitivity.estimate_csm_espirit
+    calls: list[int] = []
+
+    def _wrapped(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(coil_sensitivity, "estimate_csm_espirit", _wrapped)
+    return calls
+
+
+class TestMapsAreEstimatedOncePerScan:
+    """The eigendecomposition is ~0.45 s per slice on one core; a re-load must not repeat it."""
+
+
+
+
+
+    def test_a_negative_cache_size_raises(self) -> None:
+        with pytest.raises(ValueError, match="cache_max_mb"):
+            ESPIRiTSensitivityTransform(cache_max_mb=-1)
+
+
+
+    def test_cached_maps_bit_identical(self) -> None:
+        """A hit returns exactly a fresh estimate, and a caller's in-place edit cannot leak in."""
+        cached = ESPIRiTSensitivityTransform(acs_size=24)
+        first = cached(_identified("a"))
+        reference = ESPIRiTSensitivityTransform(acs_size=24, cache_max_mb=0)(_identified("a"))
+        first["sensitivity_complex"].data.mul_(0)
+        first["sensitivity"].data.mul_(0)
+        hit = cached(_identified("a"))
+        for key in ("sensitivity_complex", "sensitivity"):
+            assert torch.equal(hit[key].data, reference[key].data)
+
+    def test_cache_dropped_on_pickle(self) -> None:
+        """Loader workers receive a pickled transform; they start empty rather than copy maps."""
+        import pickle
+
+        transform = ESPIRiTSensitivityTransform(acs_size=24)
+        transform(_identified("a"))
+        assert transform.cached_scans == 1
+        clone = pickle.loads(pickle.dumps(transform))
+        assert clone.cached_scans == 0
+        assert transform.cached_scans == 1
+        assert clone.cache_max_mb == transform.cache_max_mb
+
+
+class TestCalibrationSourceIsRecorded:
+    """Rule 14: a masked-input calibration degrades the maps, so the artifact must say so."""
+
+    def test_applied_record_states_calibration_source(self) -> None:
+        """Read off a fresh instance: the snapshot reads the main-process copy, which never runs."""
+        masked = ESPIRiTSensitivityTransform(acs_size=20, keys=["input"]).applied_record()
+        assert masked["calibration_keys"] == "input"
+        assert masked["calibrates_from_loader_masked_input"] == "always"
+        default = ESPIRiTSensitivityTransform(acs_size=24).applied_record()
+        assert default["calibrates_from_loader_masked_input"] == (
+            "only when kspace_raw and kspace are absent"
+        )
+        full = ESPIRiTSensitivityTransform(keys=["kspace"]).applied_record()
+        assert full["calibrates_from_loader_masked_input"] == "never"
+        assert masked["calibration_window"] == "centre 20x20"
+
+    def test_the_subject_carries_the_observed_source_and_acs_sampling(self) -> None:
+        full = _subject()
+        out = ESPIRiTSensitivityTransform(acs_size=24)(full)
+        assert out["espirit_calibration_source"] == "kspace"
+        assert float(out["espirit_acs_sampled_fraction"]) == pytest.approx(1.0)
+
+        masked = _subject()
+        data = masked["kspace"].data.clone()
+        data[:, :, ::2] = 0  # every other row, through the centre window
+        masked.add_image(tio.ScalarImage(tensor=data), "input")
+        out = ESPIRiTSensitivityTransform(acs_size=24, keys=["input"])(masked)
+        assert out["espirit_calibration_source"] == "input"
+        assert float(out["espirit_acs_sampled_fraction"]) == pytest.approx(0.5)

@@ -17,13 +17,6 @@ class SplitClientEncoder(nn.Module, IGenerator):
     """
 
     def __init__(self, in_channels: int = 1, out_channels: int = 1, base_channels: int = 64):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            base_channels (int): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -34,25 +27,6 @@ class SplitClientEncoder(nn.Module, IGenerator):
         # The cut is here. We send the output of down2 to the server.
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, list[torch.Tensor]]:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            tuple[torch.Tensor, list[torch.Tensor]]: Description.
-
-        forward method for SplitClientEncoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, list[torch.Tensor]]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x1 = self.inc(x)
         x2 = self.down1(x1)
         x3 = self.down2(x2)
@@ -60,30 +34,13 @@ class SplitClientEncoder(nn.Module, IGenerator):
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "split_client_encoder"
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return sum(p.numel() for p in self.parameters())
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
         # Output is downsampled by factor of 4 (two Down layers)
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         return (
             input_shape[0],
             self.base_channels * 4,
@@ -102,12 +59,6 @@ class SplitServerDecoder(nn.Module, IGenerator):
     """
 
     def __init__(self, out_channels=1, base_channels=64):
-        """__init__.
-
-        Args:
-            out_channels (Any): Description.
-            base_channels (Any): Description.
-        """
         super().__init__()
         self.down3 = Down(base_channels * 4, base_channels * 8)
         self.down4 = Down(base_channels * 8, base_channels * 16 // 2)
@@ -120,27 +71,6 @@ class SplitServerDecoder(nn.Module, IGenerator):
     def forward(self, x_client, skips_client=None):
         # x_client is output of down2 (channels * 4)
 
-        """forward.
-
-        Args:
-            x_client (Any): Description.
-            skips_client (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for SplitServerDecoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x_client (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            skips_client (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x4 = self.down3(x_client)
         x5 = self.down4(x4)
 
@@ -179,41 +109,16 @@ class SplitServerDecoder(nn.Module, IGenerator):
         return logits
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return sum(p.numel() for p in self.parameters())
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         return input_shape
 
     def generate(self, x_client, skips_client=None) -> torch.Tensor:
-        """generate.
-
-        Args:
-            x_client (Any): Description.
-            skips_client (Any): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         return self.forward(x_client, skips_client)
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "split_server_decoder"
 
 
@@ -224,13 +129,6 @@ class DoubleConv(nn.Module):
     """DoubleConv class."""
 
     def __init__(self, in_channels, out_channels, mid_channels=None):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            out_channels (Any): Description.
-            mid_channels (Any): Description.
-        """
         super().__init__()
         if not mid_channels:
             mid_channels = out_channels
@@ -244,25 +142,6 @@ class DoubleConv(nn.Module):
         )
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for DoubleConv.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.double_conv(x)
 
 
@@ -270,35 +149,10 @@ class Down(nn.Module):
     """Down class."""
 
     def __init__(self, in_channels, out_channels):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            out_channels (Any): Description.
-        """
         super().__init__()
         self.maxpool_conv = nn.Sequential(nn.MaxPool2d(2), DoubleConv(in_channels, out_channels))
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for Down.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.maxpool_conv(x)
 
 
@@ -306,13 +160,6 @@ class Up(nn.Module):
     """Up class."""
 
     def __init__(self, in_channels, out_channels, bilinear=True):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            out_channels (Any): Description.
-            bilinear (Any): Description.
-        """
         super().__init__()
         if bilinear:
             self.up = nn.Upsample(scale_factor=2, mode="bilinear", align_corners=True)
@@ -322,27 +169,6 @@ class Up(nn.Module):
             self.conv = DoubleConv(in_channels, out_channels)
 
     def forward(self, x1, x2):
-        """forward.
-
-        Args:
-            x1 (Any): Description.
-            x2 (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for Up.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x1 (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            x2 (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x1 = self.up(x1)
         # Input is CHW
         diffY = x2.size()[2] - x1.size()[2]

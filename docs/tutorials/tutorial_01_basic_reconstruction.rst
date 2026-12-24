@@ -299,7 +299,7 @@ For the comparison panels, run the report verb against the run directory:
 
    spectramr report --exp-dir experiments/results/tutorial_01_basic_unet
 
-It writes ``report/qc_report.html`` and ``report/report_summary.md`` beside
+It writes the run's hub page (``report/hub/``) and ``report/report_summary.md`` beside
 ``report/figures/`` (learning curves, loss decomposition, a computational
 profile, a run-summary card and a contact sheet — each rendered as both
 ``.png`` and ``.pdf``, the ``.pdf`` carrying a sidecar ``.meta.json``) and

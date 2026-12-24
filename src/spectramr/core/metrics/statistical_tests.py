@@ -36,6 +36,7 @@ import math
 from dataclasses import dataclass, field
 
 import numpy as np
+import spectramr_io
 import torch
 
 
@@ -302,8 +303,9 @@ class StatisticalTests:
             boot_stats[i] = stat_fn(diff[idx])
 
         alpha = 1.0 - confidence
-        ci_lower = float(np.percentile(boot_stats, 100 * alpha / 2))
-        ci_upper = float(np.percentile(boot_stats, 100 * (1 - alpha / 2)))
+        ci_lower, ci_upper = spectramr_io.percentile_numpy(
+            boot_stats, (100 * alpha / 2, 100 * (1 - alpha / 2))
+        )
 
         return {
             "observed": observed,
@@ -559,10 +561,13 @@ class StatisticalTests:
             idx = rng.integers(0, n_subjects, size=n_subjects)
             boot_stats[i] = np.mean(np.concatenate([groups[j] for j in idx]))
 
+        ci_lower, ci_upper = spectramr_io.percentile_numpy(
+            boot_stats, (100 * alpha / 2, 100 * (1 - alpha / 2))
+        )
         return {
             "mean": float(np.mean(v)),
-            "ci_lower": float(np.percentile(boot_stats, 100 * alpha / 2)),
-            "ci_upper": float(np.percentile(boot_stats, 100 * (1 - alpha / 2))),
+            "ci_lower": ci_lower,
+            "ci_upper": ci_upper,
             "alpha": alpha,
             "n_subjects": n_subjects,
         }

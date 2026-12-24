@@ -43,6 +43,7 @@ a hard raise at load time.
 from __future__ import annotations
 
 import json
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -58,6 +59,7 @@ from spectramr.data.regions.synthseg_labels import (
     structure_mask,
     tissue_mask,
 )
+from spectramr.shared.utils.safe_io import atomic_publish
 
 __all__ = [
     "CACHE_FORMAT_VERSION",
@@ -310,17 +312,20 @@ def write_volume_cache(
     label_map_to_tissue(labels)
 
     out = Path(cache_dir) / f"{Path(file_id).stem}.npz"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(
-        out,
-        **{LABELS_KEY: labels.cpu().numpy().astype(np.uint16)},
-        format_version=np.int32(CACHE_FORMAT_VERSION),
-        slice_axis=np.int32(0),
-        affine=np.asarray(affine, dtype=np.float64),
-        qc_keys=np.array(list(qc_scores), dtype=object),
-        qc_values=np.array(list(qc_scores.values()), dtype=np.float32),
-    )
+    arrays = {
+        LABELS_KEY: labels.cpu().numpy().astype(np.uint16),
+        "format_version": np.int32(CACHE_FORMAT_VERSION),
+        "slice_axis": np.int32(0),
+        "affine": np.asarray(affine, dtype=np.float64),
+        "qc_keys": np.array(list(qc_scores), dtype=object),
+        "qc_values": np.array(list(qc_scores.values()), dtype=np.float32),
+    }
+    atomic_publish(out, lambda tmp: np.savez_compressed(tmp, **arrays))
     return out
+
+
+#: Label volumes one cache keeps decoded; a sweep touches the slices of one volume at a time.
+_VOLUMES_KEPT = 8
 
 
 class RegionMaskCache:
@@ -330,6 +335,7 @@ class RegionMaskCache:
         self.cache_dir = Path(cache_dir)
         self.report = report
         self._dropped = {v.file_id for v in report.volumes if v.dropped}
+        self._volumes: OrderedDict[str, tuple[tuple[int, int], np.ndarray]] = OrderedDict()
 
     def has(self, file_id: str) -> bool:
         return (
@@ -356,16 +362,7 @@ class RegionMaskCache:
                 "scripts/data/build_synthseg_region_cache.py -- the cache is a "
                 "derived artifact and is never shipped."
             )
-        with np.load(path, allow_pickle=True) as z:
-            if LABELS_KEY not in z:
-                raise RegionCacheFormatError.stale_v1(path)
-            version = int(z["format_version"]) if "format_version" in z else 0
-            if version != CACHE_FORMAT_VERSION:
-                raise RegionCacheFormatError(
-                    f"{path} is cache format v{version}; this reader is "
-                    f"v{CACHE_FORMAT_VERSION}. Rebuild the cache."
-                )
-            vol = z[LABELS_KEY]
+        vol = self._volume(file_id, path)
 
         if not 0 <= slice_index < vol.shape[0]:
             raise IndexError(
@@ -374,6 +371,34 @@ class RegionMaskCache:
         # uint16 -> int32: torch's uint16 support is partial (isin/unique are unhappy),
         # and the widening is free at slice scale.
         return torch.from_numpy(np.ascontiguousarray(vol[slice_index]).astype(np.int32))
+
+    def _volume(self, file_id: str, path: Path) -> np.ndarray:
+        """The ``[S, H, W]`` uint16 label volume of ``path``: checked and read once per file version."""
+        stat = path.stat()
+        stamp = (stat.st_mtime_ns, stat.st_size)
+        hit = self._volumes.get(file_id)
+        if hit is not None and hit[0] == stamp:
+            self._volumes.move_to_end(file_id)
+            return hit[1]
+        from spectramr.data.readers import Selector, read
+        from spectramr.data.readers.containers import list_members
+
+        members = {m.name for m in list_members(path)}
+        if LABELS_KEY not in members:
+            raise RegionCacheFormatError.stale_v1(path)
+        version = (
+            int(read(path, Selector(key="format_version")).array) if "format_version" in members else 0
+        )
+        if version != CACHE_FORMAT_VERSION:
+            raise RegionCacheFormatError(
+                f"{path} is cache format v{version}; this reader is "
+                f"v{CACHE_FORMAT_VERSION}. Rebuild the cache."
+            )
+        vol = read(path, Selector(key=LABELS_KEY)).array.numpy()
+        self._volumes[file_id] = (stamp, vol)
+        while len(self._volumes) > _VOLUMES_KEPT:
+            self._volumes.popitem(last=False)
+        return vol
 
     def tissue_ordinals(self, file_id: str, slice_index: int) -> torch.Tensor:
         """The ``[H, W]`` tissue-class ordinals, derived from the raw labels on read."""

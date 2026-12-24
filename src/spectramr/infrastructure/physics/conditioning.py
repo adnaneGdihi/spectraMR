@@ -39,21 +39,7 @@ class PhysicsInformedConditioning(nn.Module):
             emb: Physics embedding [B, embedding_dim]
 
         Returns:
-            Modulated feature map [B, C, H, W]
-
-        forward method for PhysicsInformedConditioning.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            emb (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Modulated feature map [B, C, H, W]"""
         # Predict scale and shift
         params = self.fc(emb)
         scale, shift = params.chunk(2, dim=1)

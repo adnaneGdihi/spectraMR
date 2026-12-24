@@ -58,20 +58,7 @@ class FieldDomainClassifier(nn.Module):
             z: Latent features [B, D] or [B, D, H, W].
 
         Returns:
-            Logits [B, 1].
-
-        forward method for FieldDomainClassifier.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            z (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Logits [B, 1]."""
         if z.ndim == 4:
             # Global average pool spatial dims
             z = z.mean(dim=(-2, -1))
@@ -79,7 +66,7 @@ class FieldDomainClassifier(nn.Module):
         return logits
 
 
-@register_loss(name="domain_adversarial_grl", aliases=["domain_adv_grl"], domain="latent")
+@register_loss(name="domain_adversarial_grl", domain="latent")
 class DomainAdversarialLoss(nn.Module):
     r"""Domain-adversarial loss combining GRL + field classifier.
 
@@ -122,21 +109,7 @@ class DomainAdversarialLoss(nn.Module):
             field_labels: Binary field labels [B, 1] (0=ULF, 1=HF).
 
         Returns:
-            Dict with 'domain_loss' (weighted) and 'domain_acc' (accuracy).
-
-        forward method for DomainAdversarialLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            z_anat (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            field_labels (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            dict[str, torch.Tensor]: Dictionary containing tensor outputs.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Dict with 'domain_loss' (weighted) and 'domain_acc' (accuracy)."""
         # Apply gradient reversal
         z_reversed = self.grl(z_anat)
 

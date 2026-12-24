@@ -19,6 +19,7 @@ import torch.nn as nn
 from spectramr.infrastructure.training.strategies.multi_echo_b0_fit_strategy import (
     MultiEchoB0FitStrategy,
 )
+from tests.utils.repo_scripts import importorskip
 
 
 def _synth_two_echo(b0_true: torch.Tensor, t_shift: float) -> torch.Tensor:
@@ -43,6 +44,9 @@ def _make_strategy(gen, *, t_shift=1e-3, lambda_field=1.0, lambda_echo=0.0):
     s._lambda_echo = lambda_echo
     s._b0_metric = B0FieldRMSE()
     s.env = types.SimpleNamespace(generator=gen)
+    s.config = types.SimpleNamespace(
+        model=types.SimpleNamespace(model_domain="image", input_type="image"), adapters=None
+    )
     return s
 
 
@@ -113,6 +117,7 @@ def test_registered_in_strategy_factory() -> None:
 
 def test_fit_matches_reference_extractor_convention() -> None:
     """Sign and global offset agree with ``b0_hz_from_dual_echo`` (the b0_map writer)."""
+    importorskip("scripts.data.extract_oracle_bssfp")
     from scripts.data.extract_oracle_bssfp import b0_hz_from_dual_echo
 
     dte = 4.56e-3
@@ -127,3 +132,28 @@ def test_fit_matches_reference_extractor_convention() -> None:
     )
     assert torch.allclose(b0_hat, torch.from_numpy(ref), atol=0.05)
     assert torch.allclose(b0_hat, b0_true[0, 0], atol=0.05)
+
+
+def test_b0_map_is_read_from_a_training_batch() -> None:
+    """The loop hands a TrainingBatch, whose b0_map lives in metadata."""
+    from spectramr.data.batch_types import BatchAdapter
+
+    b0_true = _ramp_b0()
+    inp = _synth_two_echo(b0_true, t_shift=1e-3)
+    batch = BatchAdapter.from_dict({"input": inp, "target": inp.clone(), "b0_map": b0_true})
+    s = _make_strategy(nn.Identity())
+    out = s._compute_losses_impl(inp, None, 0, batch=batch)
+    assert float(out["loss_b0_field_mse"]) < 1.0
+
+
+def test_val_loss_is_the_weighted_training_objective_not_the_rmse() -> None:
+    import pytest
+
+    b0_true = _ramp_b0()
+    inp = _synth_two_echo(b0_true, t_shift=1e-3)
+    s = _make_strategy(nn.Identity(), lambda_field=0.5)
+    batch = {"b0_map": b0_true}
+    metrics = s.validation_step(inp, batch=batch)
+    trained = s._compute_losses_impl(inp, None, 0, batch=batch)["g_total_loss"]
+    assert metrics["val_loss"] == pytest.approx(float(trained), rel=1e-5)
+    assert metrics["val_loss"] != pytest.approx(metrics["val_b0_field_rmse"])

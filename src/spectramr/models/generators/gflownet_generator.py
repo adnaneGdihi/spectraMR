@@ -21,22 +21,13 @@ class GFlowNetGenerator(nn.Module, IGenerator):
         in_channels: int = 1,
         out_channels: int = 1,
         hidden_dim: int = 64,
-        img_size: int = 128,
+        image_size: int = 128,
         num_steps: int = 10,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            hidden_dim (int): Description.
-            img_size (int): Description.
-            num_steps (int): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
-        self.img_size = img_size
+        self.img_size = image_size
         self.num_steps = num_steps
 
         # Policy network: State -> Action logits
@@ -69,20 +60,7 @@ class GFlowNetGenerator(nn.Module, IGenerator):
         Args:
             x: Input image context [B, C, H, W]
         Returns:
-            Generated mask [B, 1, H, W] (soft or hard)
-
-        forward method for GFlowNetGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Generated mask [B, 1, H, W] (soft or hard)"""
         B, C, H, W = x.shape
 
         # Initialize empty mask
@@ -122,28 +100,11 @@ class GFlowNetGenerator(nn.Module, IGenerator):
         return self.forward(x)
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return sum(p.numel() for p in self.parameters())
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         return input_shape
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "gflownet_generator"

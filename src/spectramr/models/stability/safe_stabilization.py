@@ -135,7 +135,6 @@ class SafeStabilizationManager:
     """Safe stabilization manager that avoids slice errors"""
 
     def __init__(self):
-        """__init__."""
         self.gradient_history = {}
         self.parameter_history = {}
 

@@ -148,3 +148,40 @@ class _Index:
     funcs_by_name: dict[str, list[int]]
     live_scopes: set[int]
     live_classes: dict[str, str]
+
+
+def _unpack(packed: int) -> tuple[int, int]:
+    return divmod(packed, _LINE_STRIDE)
+
+
+def _describe(index: _Index, packed: int) -> str:
+    scope_id, lineno = _unpack(packed)
+    return f"{index.scopes[scope_id].file}:{lineno}"
+
+
+def _dead_reason(index: _Index, reads: list[int]) -> str:
+    """Why every read is dead, leading with the class-construction case."""
+    dead_classes: dict[str, str] = {}
+    dead_functions: set[str] = set()
+    for packed in reads:
+        scope = index.scopes[_unpack(packed)[0]]
+        if scope.class_name is not None and scope.class_name not in index.live_classes:
+            dead_classes.setdefault(scope.class_name, _describe(index, packed))
+        else:
+            dead_functions.add(scope.qualname)
+
+    parts: list[str] = []
+    if dead_classes:
+        named = ", ".join(
+            f"`{name}` (read at {site})" for name, site in sorted(dead_classes.items())
+        )
+        parts.append(
+            f"every read sits in a class that is not constructed on any path "
+            f"this analysis can reach: {named}"
+        )
+    if dead_functions:
+        parts.append(
+            "reads sit in functions whose names are referenced from no live "
+            f"scope: {', '.join(sorted(dead_functions)[:5])}"
+        )
+    return "; ".join(parts)

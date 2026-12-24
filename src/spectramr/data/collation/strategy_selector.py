@@ -10,13 +10,26 @@ Date: 2026-02-15
 import logging
 
 from spectramr.config.schemas.collation import CollationConfigSchema
+from spectramr.config.schemas.data.collation_compatibility import (
+    COLLATION_COMPATIBILITY,
+    refuse_incompatible_collation,
+)
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["CollationStrategySelector"]
+__all__ = ["CollationStrategySelector", "loader_collation"]
 
 
-def _image_kwargs(config, enable_slab_mode, patch_size) -> dict:
+#: Loader roles. Only "train" reads ``train_unequal_extents``; validation un-pads
+#: its batches (``split_padded_batches``), so it always pads.
+_ROLES = ("train", "val")
+
+
+def _unequal_extent_mode(config, role: str) -> str:
+    return config.train_unequal_extents if role == "train" else "pad"
+
+
+def _image_kwargs(config, enable_slab_mode, patch_size, role) -> dict:
     kwargs = {
         "padding_mode": config.padding_mode,
         "padding_value": config.padding_value,
@@ -34,10 +47,11 @@ def _image_kwargs(config, enable_slab_mode, patch_size) -> dict:
     # (collation.validate_nans) so validate_nans=False passes NaNs through unchanged
     # instead of replacing them with zeros.
     kwargs["validate_nans"] = config.validate_nans
+    kwargs["on_unequal_extent"] = _unequal_extent_mode(config, role)
     return kwargs
 
 
-def _slab_kwargs(config, enable_slab_mode, patch_size) -> dict:
+def _slab_kwargs(config, enable_slab_mode, patch_size, role) -> dict:
     # SlabCollateStrategy fixes both itself (pads to the batch's shape and keeps depth for
     # its own flatten), so passing them raised "multiple values" at loader build. A config
     # that asks for the opposite is refused rather than ignored.
@@ -58,6 +72,7 @@ def _slab_kwargs(config, enable_slab_mode, patch_size) -> dict:
         kwargs["target_mode"] = config.slab_target_mode
         kwargs["flat_input"] = True  # Flatten depth to channels
     kwargs["validate_nans"] = config.validate_nans
+    kwargs["on_unequal_extent"] = _unequal_extent_mode(config, role)
     return kwargs
 
 
@@ -109,13 +124,11 @@ class CollationStrategySelector:
     # Used ONLY when user doesn't explicitly specify strategy
     AUTO_SELECT_MAP = {
         "kspace": "image",  # K-space data uses image collation
-        "kspace_cold_diffusion": "image",  # Cold diffusion k-space
         "image": "image",  # 2D images
         "nifti": "image",  # 3D NIfTI volumes
         "nifti_paired": "image",  # Paired NIfTI for translation
         "contrast_aware_paired": "image",  # Paired with per-contrast normalization
         "npy_slice": "image",  # Pre-paired numpy slices
-        "fastmri": "image",  # FastMRI HDF5
         "m4raw": "image",  # M4Raw k-space
         "dicom": "image",  # DICOM series
         "synthetic": "image",  # Synthetic data
@@ -132,55 +145,18 @@ class CollationStrategySelector:
         "quantitative": "image",  # qMRI parameter-map regression (Phase 4b)
         "cine": "image",  # Cine 4D (Phase 4c)
         "pde_synthetic": "image",  # PDE operator benchmarks (Burgers/Darcy)
+        "preprocessed": "image",  # *_image/ preprocessing trees
         "flow_synthetic": "flow",  # complex k-space slice dicts, stacked as-is
-        "graph": "graph",  # Graph data
-        "graph_mri": "graph",  # Graph-based MRI
-        "sequence": "sequence",  # Sequential data
-    }
-
-    # Compatibility mapping: strategy → compatible dataset_types
-    # Used for validation warnings (not blocking)
-    COMPATIBILITY_MAP = {
-        "image": {
-            "kspace",
-            "kspace_cold_diffusion",
-            "image",
-            "nifti",
-            "nifti_paired",
-            "contrast_aware_paired",
-            "npy_slice",
-            "fastmri",
-            "m4raw",
-            "dicom",
-            "synthetic",
-            "bart_kspace",
-            "ismrmrd_kspace",
-            "bids_paired",
-            "png_paired",
-            "field_ref",
-            "oracle_bssfp",
-            "mrixfields",
-            "quantitative",
-            "cine",
-            "pde_synthetic",
-        },
-        "slab": {"nifti", "kspace", "image", "nifti_paired"},  # 3D data only
-        "flow": {"flow_synthetic"},
-        "graph": {"graph", "graph_mri"},
-        "sequence": {"sequence"},
-        "physics": {"kspace", "fastmri", "m4raw"},  # Non-Cartesian physics
-        "robust": {"*"},  # Works with anything (fallback)
-        # "universal" lived here and CollateStrategyFactory has no such class
-        # (audit A8). It passed the Literal, passed this map, then died in the
-        # factory with "Unknown data type: universal" — advertised, validated,
-        # unbuildable. Zero arms declared it, so it was latent rather than
-        # broken. `_assert_vocabularies_agree` below stops the next one.
-        "mixed": {"*"},  # Multi-modal (handles any combination)
+        "noncartesian_samples": "flow",  # the same strict stacking of dicts
+        # Canonical types that collate through the robust path today; named
+        # here so an unknown type raises instead of reaching the fallback.
+        "fmri": "robust",
+        "m4raw_triplet": "robust",
     }
 
     @staticmethod
     def _assert_vocabularies_agree() -> None:
-        """COMPATIBILITY_MAP and the factory must name the same strategies.
+        """COLLATION_COMPATIBILITY and the factory must name the same strategies.
 
         They are two tables for one concept and the permissive one is consulted
         first, so a name present here and absent there passes validation and
@@ -191,7 +167,7 @@ class CollationStrategySelector:
         from spectramr.data.collation.strategies import CollateStrategyFactory
 
         buildable = set(CollateStrategyFactory.STRATEGIES)
-        advertised = set(CollationStrategySelector.COMPATIBILITY_MAP)
+        advertised = set(COLLATION_COMPATIBILITY)
 
         # THREE vocabularies, not two. The schema `Literal` is what a YAML is
         # validated against, and it kept advertising "universal" after this map
@@ -219,7 +195,7 @@ class CollationStrategySelector:
             )
         if advertised - buildable:
             raise ValueError(
-                f"Collation strategies advertised in COMPATIBILITY_MAP but not "
+                f"Collation strategies advertised in COLLATION_COMPATIBILITY but not "
                 f"constructible by CollateStrategyFactory: "
                 f"{sorted(advertised - buildable)}. Register the class, or drop "
                 "the entry — an advertised name that cannot be built passes "
@@ -232,6 +208,7 @@ class CollationStrategySelector:
         dataset_type: str,
         enable_slab_mode: bool = False,
         patch_size: tuple[int, int, int] | None = None,
+        role: str = "val",
     ) -> tuple[str, dict]:
         """Select collation strategy based on user config and auto-selection rules.
 
@@ -239,13 +216,14 @@ class CollationStrategySelector:
             1. User-specified config.strategy (highest priority)
             2. Auto-select "slab" if enable_slab_mode=True
             3. Auto-select from dataset_type using AUTO_SELECT_MAP
-            4. Fallback to "robust" if dataset_type not recognized
 
         Args:
             config: CollationConfigSchema with user choices
             dataset_type: Type of dataset (e.g., "kspace", "image", "nifti")
             enable_slab_mode: Whether 2.5D slab mode is enabled (overrides auto-select)
             patch_size: 3D patch size tuple (W, H, D) for auto-squeeze derivation
+            role: "train" or "val" — the loader the collate serves. A train
+                collate takes ``config.train_unequal_extents``; val always pads.
 
         Returns:
             Tuple of (strategy_name, strategy_kwargs):
@@ -253,7 +231,8 @@ class CollationStrategySelector:
                 - strategy_kwargs: Dict of __init__ parameters for strategy instantiation
 
         Raises:
-            ValueError: If user-specified strategy is invalid
+            ValueError: If the user-specified strategy is invalid, or the
+                dataset_type has no auto-selection entry.
 
         Example:
             >>> config = CollationConfigSchema(strategy=None)  # Auto-select
@@ -268,6 +247,8 @@ class CollationStrategySelector:
             >>> print(kwargs)
             {'padding_mode': 'zeros', 'squeeze_depth_dim': True, ...}
         """
+        if role not in _ROLES:
+            raise ValueError(f"Unknown collate role {role!r}; valid: {list(_ROLES)}.")
         # The two strategy vocabularies must agree before either is trusted.
         CollationStrategySelector._assert_vocabularies_agree()
 
@@ -281,7 +262,7 @@ class CollationStrategySelector:
                 )
 
             # Validate compatibility — raises on an incompatible pair (A13).
-            CollationStrategySelector._validate_compatibility(strategy, dataset_type)
+            refuse_incompatible_collation(strategy, dataset_type)
         else:
             # STEP 2: Auto-select based on slab_mode first (overrides dataset_type)
             if enable_slab_mode:
@@ -293,10 +274,13 @@ class CollationStrategySelector:
                     )
             else:
                 # STEP 3: Auto-select from dataset_type
-                strategy = CollationStrategySelector.AUTO_SELECT_MAP.get(
-                    dataset_type,
-                    "robust",  # Fallback to robust if unknown
-                )
+                strategy = CollationStrategySelector.AUTO_SELECT_MAP.get(dataset_type)
+                if strategy is None:
+                    raise ValueError(
+                        f"No collation strategy is registered for dataset_type "
+                        f"{dataset_type!r}; the auto-selection table has no entry for "
+                        "it. Add it to AUTO_SELECT_MAP or set data.collation.strategy."
+                    )
                 if config.log_strategy_selection:
                     logger.info(
                         f"[CollationStrategySelector] Auto-selected '{strategy}' "
@@ -309,6 +293,7 @@ class CollationStrategySelector:
             config=config,
             enable_slab_mode=enable_slab_mode,
             patch_size=patch_size,
+            role=role,
         )
 
         if config.log_strategy_selection:
@@ -320,58 +305,12 @@ class CollationStrategySelector:
         return strategy, kwargs
 
     @staticmethod
-    def _validate_compatibility(strategy: str, dataset_type: str) -> None:
-        """Validate that strategy is compatible with dataset_type.
-
-        This is the one place the subsystem knows the pair is wrong, so it
-        raises rather than logging (audit A13, pitfall #10). It previously
-        warned "Proceeding anyway (user-specified choice)" — but the collation
-        strategy decides how samples are stacked, and stacking them the wrong
-        way does not fail loudly downstream; it produces a batch of the wrong
-        shape or the wrong contents, which surfaces as a model error far from
-        the cause, if at all.
-
-        Measured before flipping: **105 arms declare data.collation.strategy,
-        every one of them 'image', and ZERO form an incompatible pair.** So
-        this raises for nobody today; it is a guard against the next arm.
-
-        A pairing that is deliberate rather than mistaken has an escape that
-        does not require lying about the dataset: 'robust' accepts every type
-        by construction.
-
-        Args:
-            strategy: Collation strategy name
-            dataset_type: Dataset type identifier
-
-        Raises:
-            ValueError: strategy is unknown, or is incompatible with
-                dataset_type.
-        """
-        if strategy not in CollationStrategySelector.COMPATIBILITY_MAP:
-            raise ValueError(
-                f"Unknown collation strategy: '{strategy}'. "
-                f"Valid strategies: {sorted(CollationStrategySelector.COMPATIBILITY_MAP.keys())}"
-            )
-
-        valid_types = CollationStrategySelector.COMPATIBILITY_MAP[strategy]
-
-        if dataset_type not in valid_types and "*" not in valid_types:
-            raise ValueError(
-                f"Collation strategy '{strategy}' is not compatible with "
-                f"dataset_type '{dataset_type}'. Compatible types for "
-                f"'{strategy}': {sorted(valid_types)}. A wrong pairing does not "
-                "fail loudly downstream — it stacks samples the wrong way and "
-                "surfaces as a model error far from the cause. Pick a "
-                "compatible strategy, or use 'robust', which accepts every "
-                "dataset_type by construction."
-            )
-
-    @staticmethod
     def _build_strategy_kwargs(
         strategy: str,
         config: CollationConfigSchema,
         enable_slab_mode: bool,
         patch_size: tuple[int, int, int] | None,
+        role: str = "val",
     ) -> dict:
         """Build __init__ kwargs for strategy instantiation.
 
@@ -403,9 +342,31 @@ class CollationStrategySelector:
                 'allow_variable_shapes': False,
                 'squeeze_depth_dim': True,  # Auto-derived from patch_size
                 'validate_nans': True,
+                'on_unequal_extent': 'pad',  # 'val' role; 'train' reads train_unequal_extents
             }
         """
         build = _STRATEGY_KWARGS.get(strategy)
         if build is None:
             return {}
-        return build(config, enable_slab_mode, patch_size)
+        return build(config, enable_slab_mode, patch_size, role)
+
+
+def loader_collation(data_config, role: str, resolved_patch=None) -> tuple[str, dict]:
+    """The strategy name and kwargs of a ``role`` loader; the leaf builder and the plane call it.
+
+    ``resolved_patch`` is the run's planned loader patch, read only where the patch is ``auto``.
+    """
+    from spectramr.data.plane_spec.patch_plan import declared_patch_size
+
+    sampling = data_config.sampling
+    if sampling.patch_size == "auto" and resolved_patch is not None:
+        patch_size = tuple(int(v) for v in resolved_patch)
+    else:
+        patch_size = declared_patch_size(sampling, "collation")
+    return CollationStrategySelector.select_strategy(
+        config=data_config.collation,
+        dataset_type=data_config.dataset_type,
+        enable_slab_mode=sampling.enable_slab_mode,
+        patch_size=patch_size,
+        role=role,
+    )

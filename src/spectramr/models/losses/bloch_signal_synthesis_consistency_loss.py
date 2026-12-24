@@ -87,7 +87,6 @@ def split_t1_t2_pd(
 
 @register_loss(
     name="bloch_signal_synthesis_consistency",
-    aliases=["BlochSignalSynthesisConsistencyLoss", "bloch_synthesis_consistency"],
     domain="bloch_synthesis",
     workflows=frozenset({Regime.QUANTITATIVE}),
     tasks=frozenset({Task.PARAMETER_MAPPING}),

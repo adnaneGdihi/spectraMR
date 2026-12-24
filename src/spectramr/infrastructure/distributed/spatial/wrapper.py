@@ -19,6 +19,7 @@ import torch.distributed as dist
 from torch import nn
 from torch.utils._pytree import tree_flatten, tree_unflatten
 
+from spectramr.infrastructure.distributed.peer_inputs import check_first_input
 from spectramr.infrastructure.distributed.spatial.convert import (
     SpatialReport,
     check_spatial_equivalence,
@@ -136,7 +137,9 @@ def wrap_spatial(
     reference = copy.deepcopy(model)
     convert_to_spatial(model, group)
     report = check_spatial_equivalence(reference, model, sample_shape, group, **tol)
-    return SpatialModel(model, group, report, tuple(sample_shape))
+    wrapped = SpatialModel(model, group, report, tuple(sample_shape))
+    check_first_input(wrapped, group, "spatial")
+    return wrapped
 
 
 __all__ = ["SpatialModel", "wrap_spatial"]

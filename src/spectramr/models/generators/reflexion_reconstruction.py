@@ -1,15 +1,18 @@
-from typing import Any
+from collections.abc import Mapping
+from typing import Any, ClassVar
 
 import torch
 import torch.nn as nn
 
+from spectramr.config.schemas.child_node import ChildNode
+from spectramr.models.child_slots import ChildSlot
+from spectramr.models.factories.child_builder import build_child
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
 
 __all__ = ["ReflexionReconstruction"]
 
-# NOTE: Avoid importing ModelFactory at module import time to prevent circular imports.
-# Import inside __init__ when needed.
+_DEFAULT_BASE = ChildNode(type="standard_unet")
 
 
 @register_model(name="reflexion_reconstruction", training_mode="reconstruction")
@@ -26,26 +29,22 @@ class ReflexionReconstruction(nn.Module, IGenerator):
     3. Refinement: x_new = x_old - alpha * grad(DataConsistency)
     """
 
+    child_slots: ClassVar[Mapping[str, ChildSlot]] = {
+        "base": ChildSlot(forced=frozenset({"in_channels", "out_channels"}), swept=False),
+    }
+
     def __init__(
         self,
-        base_model_type: str = "standard_unet",
-        base_model_kwargs: dict[str, Any] = None,
+        base: ChildNode | Mapping[str, Any] = _DEFAULT_BASE,
         critique_threshold: float = 0.05,
         max_refinement_steps: int = 5,
         step_size: float = 0.1,
         in_channels: int = 1,
         out_channels: int = 1,
     ):
-        """__init__.
-
+        """
         Args:
-            base_model_type (str): Description.
-            base_model_kwargs (dict[str, Any]): Description.
-            critique_threshold (float): Description.
-            max_refinement_steps (int): Description.
-            step_size (float): Description.
-            in_channels (int): Description.
-            out_channels (int): Description.
+            base: ``{type, params}`` of the drafting generator; the wrapper sets its channels.
         """
         super().__init__()
         self.critique_threshold = critique_threshold
@@ -54,38 +53,18 @@ class ReflexionReconstruction(nn.Module, IGenerator):
         self.in_channels = in_channels
         self.out_channels = out_channels
 
-        if base_model_kwargs is None:
-            base_model_kwargs = {}
-
-        # Ensure base model has correct channels
-        base_model_kwargs["in_channels"] = in_channels
-        base_model_kwargs["out_channels"] = out_channels
-
-        # Instantiate base generator (deferred import to avoid circular dependency)
-        from spectramr.models.factories.model_factory import get_model_factory
-
-        factory = get_model_factory()
-        self.generator = factory.create_generator(base_model_type, **base_model_kwargs)
+        self.generator = build_child(
+            ReflexionReconstruction,
+            "base",
+            base,
+            forced={"in_channels": in_channels, "out_channels": out_channels},
+        )
 
     def forward(self, x: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
         """
         Args:
             x: Input zero-filled image or initial guess [B, C, H, W]
-            mask: Sampling mask [B, 1, H, W] (optional, required for data consistency)
-
-        forward method for ReflexionReconstruction.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            mask: Sampling mask [B, 1, H, W] (optional, required for data consistency)"""
         # 1. Initial Draft
         x_curr = self.generator(x)
 
@@ -132,27 +111,10 @@ class ReflexionReconstruction(nn.Module, IGenerator):
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "reflexion_reconstruction"
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return self.generator.get_parameter_count()
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         return self.generator.get_output_shape(input_shape)

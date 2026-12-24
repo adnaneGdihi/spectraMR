@@ -1,13 +1,12 @@
-from unittest.mock import MagicMock
 
 import pytest
 
 from spectramr.config.schemas.acceleration import AccelerationConfigSchema
-from spectramr.data.builders.torchio_transform_builder import (
-    TorchIOTransformBuilder,
-    TorchIOTransformConfig,
-)
+from spectramr.data.chain.chain_config import TransformChainConfig
+from spectramr.data.chain.chain_config_reader import chain_config_from_training_config
+from spectramr.data.chain.chain_plan import build_transform_chain
 from tests.utils.data_config_stub import DataConfigStub
+
 
 
 def test_transform_builder_reads_root_acceleration():
@@ -23,7 +22,7 @@ def test_transform_builder_reads_root_acceleration():
         base_acceleration=4.0, max_acceleration=8.0, center_fraction=0.08
     )
     # Phase 11 folded the top-level `acceleration:` block to `undersampling:`;
-    # torchio_transform_builder.py:718 reads `config.undersampling`.
+    # chain_config_reader reads `config.undersampling`.
     # 2. Setup Data Config. These knobs are read off `data.<sub-block>.*`, not
     # off the root -- they were set flat on the mock, so the reader never saw
     # them and a bare MagicMock answered every one with a Mock. The old
@@ -44,7 +43,7 @@ def test_transform_builder_reads_root_acceleration():
     mock_config.undersampling = accel_config
 
     # Execute
-    transform_config = TorchIOTransformConfig.from_training_config(mock_config)
+    transform_config = chain_config_from_training_config(mock_config)
 
     # Assert
     assert (
@@ -56,15 +55,15 @@ def test_transform_builder_reads_root_acceleration():
 def test_transform_builder_creates_masking_transform():
     """Verify validation pipeline includes masking when acceleration > 1."""
 
-    config = TorchIOTransformConfig(
-        acceleration=4.0, center_fraction=0.08, trajectory_type="cartesian"
+    config = TransformChainConfig(
+        acceleration=4.0, center_fraction=0.08, trajectory_type="cartesian", mask_direction="y"
     )
 
-    transforms = TorchIOTransformBuilder.build_val_transforms(config)
+    transforms = build_transform_chain(config, "val")
 
     # Inspect transforms
     # We expect PhysicsInformedMasking
-    from spectramr.data.transforms.tio_physics import PhysicsInformedMasking
+    from spectramr.data.plane.project.tio_physics import PhysicsInformedMasking
 
     has_masking = any(
         isinstance(t, PhysicsInformedMasking) for t in transforms.transforms
@@ -104,7 +103,7 @@ def test_transform_builder_no_acceleration_fallback():
     mock_config.crop_or_pad_enabled = False
     mock_config.crop_or_pad = None
 
-    transform_config = TorchIOTransformConfig.from_training_config(mock_config)
+    transform_config = chain_config_from_training_config(mock_config)
 
     assert transform_config.acceleration == 1.0
 
@@ -112,8 +111,8 @@ def test_transform_builder_no_acceleration_fallback():
     transform_config.trajectory_type = "cartesian"
 
     # Verify pipeline uses KSpaceToInput (rename only)
-    transforms = TorchIOTransformBuilder.build_val_transforms(transform_config)
-    from spectramr.data.builders.torchio_transform_builder import _KSpaceToInputTransform
+    transforms = build_transform_chain(transform_config, "val")
+    from spectramr.data.plane.project.chain_bookkeeping import _KSpaceToInputTransform
 
     has_rename = any(
         isinstance(t, _KSpaceToInputTransform) for t in transforms.transforms
@@ -124,16 +123,17 @@ def test_transform_builder_no_acceleration_fallback():
 def test_transform_builder_injects_digital_twin_when_opted_in():
     """physics.digital_twin.apply_as_transform → DigitalTwinDegradation in pipeline."""
     from spectramr.config.schemas.physics import DigitalTwinConfig
-    from spectramr.data.transforms.tio_physics import DigitalTwinDegradation
+    from spectramr.data.plane.project.digital_twin_degradation import DigitalTwinDegradation
 
-    config = TorchIOTransformConfig(
+    config = TransformChainConfig(
         patch_size=(32, 32, 1),
         dataset_type="kspace",
         digital_twin_apply=True,
         digital_twin_config=DigitalTwinConfig(motion_severity=2.0),
         digital_twin_degradation_only=True,
+        phase_encode_axis=-1,
     )
-    transforms = TorchIOTransformBuilder.build_val_transforms(config)
+    transforms = build_transform_chain(config, "val")
     assert any(
         isinstance(t, DigitalTwinDegradation) for t in transforms.transforms
     ), "Pipeline MUST include DigitalTwinDegradation when apply_as_transform is set"
@@ -141,18 +141,19 @@ def test_transform_builder_injects_digital_twin_when_opted_in():
 
 def test_transform_route_builds_the_acquisition_profile_at_the_config_field():
     from spectramr.config.schemas.physics import DigitalTwinConfig
-    from spectramr.data.transforms.tio_physics import DigitalTwinDegradation
+    from spectramr.data.plane.project.digital_twin_degradation import DigitalTwinDegradation
 
-    config = TorchIOTransformConfig(
+    config = TransformChainConfig(
         patch_size=(32, 32, 1),
         dataset_type="kspace",
         digital_twin_apply=True,
         digital_twin_config=DigitalTwinConfig(acquisition={"scanner_profile": "m4raw_0.3T"}),
         digital_twin_field_strength_t=0.3,
+        phase_encode_axis=-1,
     )
     twin = next(
         t
-        for t in TorchIOTransformBuilder.build_val_transforms(config).transforms
+        for t in build_transform_chain(config, "val").transforms
         if isinstance(t, DigitalTwinDegradation)
     )
     profile = twin.simulator.scanner_profile
@@ -164,13 +165,13 @@ def test_transform_route_builds_the_acquisition_profile_at_the_config_field():
 
 @pytest.mark.parametrize(
     ("declared", "pe_axis", "source"),
-    [(-1, "H", "data.acquisition.phase_encode_axis"), (None, "W", "undeclared")],
+    [(-1, "H", "data.acquisition.phase_encode_axis"), (-2, "W", "data.acquisition.phase_encode_axis")],
 )
 def test_the_twin_reads_the_dataset_phase_encode_axis(declared, pe_axis, source):
     from spectramr.config.schemas.physics import DigitalTwinConfig
-    from spectramr.data.transforms.tio_physics import DigitalTwinDegradation
+    from spectramr.data.plane.project.digital_twin_degradation import DigitalTwinDegradation
 
-    config = TorchIOTransformConfig(
+    config = TransformChainConfig(
         patch_size=(32, 32, 1),
         dataset_type="kspace",
         digital_twin_apply=True,
@@ -179,7 +180,7 @@ def test_the_twin_reads_the_dataset_phase_encode_axis(declared, pe_axis, source)
     )
     (twin,) = (
         t
-        for t in TorchIOTransformBuilder.build_val_transforms(config).transforms
+        for t in build_transform_chain(config, "val").transforms
         if isinstance(t, DigitalTwinDegradation)
     )
     record = twin.applied_record()
@@ -195,15 +196,33 @@ def test_from_training_config_carries_physics_field_strength_to_the_twin():
         field_strength=0.3,
         digital_twin={"apply_as_transform": True, "acquisition": {"scanner_profile": "m4raw_0.3T"}},
     )
-    config = TorchIOTransformConfig.from_training_config(data)
+    config = chain_config_from_training_config(data)
     assert config.digital_twin_field_strength_t == 0.3
 
 
 def test_transform_builder_no_digital_twin_by_default():
-    from spectramr.data.transforms.tio_physics import DigitalTwinDegradation
+    from spectramr.data.plane.project.digital_twin_degradation import DigitalTwinDegradation
 
-    config = TorchIOTransformConfig(patch_size=(32, 32, 1), dataset_type="kspace")
-    transforms = TorchIOTransformBuilder.build_val_transforms(config)
+    config = TransformChainConfig(patch_size=(32, 32, 1), dataset_type="kspace")
+    transforms = build_transform_chain(config, "val")
     assert not any(
         isinstance(t, DigitalTwinDegradation) for t in transforms.transforms
     ), "Digital twin must be off by default (no double-corruption for VF arms)"
+
+
+def test_an_undeclared_phase_encode_axis_refuses_the_digital_twin():
+    """PLANTED: the twin with no data.acquisition.phase_encode_axis took dim -1 (W) silently.
+
+    On M4Raw W is the readout, so the twin degraded the wrong axis.
+    """
+    from spectramr.config.schemas.physics import DigitalTwinConfig
+
+    config = TransformChainConfig(
+        patch_size=(32, 32, 1),
+        dataset_type="kspace",
+        digital_twin_apply=True,
+        digital_twin_config=DigitalTwinConfig(),
+        phase_encode_axis=None,
+    )
+    with pytest.raises(ValueError, match="phase_encode_axis"):
+        build_transform_chain(config, "val")

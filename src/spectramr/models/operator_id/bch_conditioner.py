@@ -40,7 +40,7 @@ __all__ = ["BCHOperatorConditioner"]
 
 @register_model(
     name="bch_operator_conditioner",
-    training_mode="operator_id",
+    training_mode="operator_id_bch",
     spatial_dims=(2,),
     input_domain="image",
     output_domain="image",
@@ -59,7 +59,7 @@ class BCHOperatorConditioner(nn.Module):
         rho_bins: Number of k-space radial PSD bins.
         channels, height, width: Image dims (``N = C*H*W``); used to size
             the shared low-rank basis images.
-        embed_dim: Contrast-embedding width.
+        embedding_dim: Contrast-embedding width.
         hidden_dim: MLP trunk width.
     """
 
@@ -76,9 +76,8 @@ class BCHOperatorConditioner(nn.Module):
         channels: int = 1,
         height: int = 64,
         width: int = 64,
-        embed_dim: int = 16,
+        embedding_dim: int = 16,
         hidden_dim: int = 64,
-        **kwargs: object,
     ) -> None:
         super().__init__()
         self.num_modes = int(num_modes)
@@ -89,9 +88,9 @@ class BCHOperatorConditioner(nn.Module):
         self.height = int(height)
         self.width = int(width)
 
-        self.contrast_embedding = nn.Embedding(self.num_contrasts, embed_dim)
+        self.contrast_embedding = nn.Embedding(self.num_contrasts, embedding_dim)
         self.trunk = nn.Sequential(
-            nn.Linear(embed_dim + 1, hidden_dim),
+            nn.Linear(embedding_dim + 1, hidden_dim),
             nn.SiLU(),
             nn.Linear(hidden_dim, hidden_dim),
             nn.SiLU(),

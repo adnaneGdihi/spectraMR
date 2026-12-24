@@ -29,10 +29,15 @@ References
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 
 import torch
 
+from spectramr.core import native_extension
+from spectramr.data.stage_common.volume_ops import complex_working
 from spectramr.infrastructure.physics.fft_ops import centred_freqs, fftnc, ifftnc, spatial_dims
+
+_op = native_extension.op("the gradient-free 2-D Fourier shift runs through the extension")
 
 __all__ = [
     "centred_fft",
@@ -75,7 +80,7 @@ def _as_pixels(shifts: torch.Tensor, voxel_mm: tuple[float, ...] | None, ndim: i
 
 def fourier_shift(
     x: torch.Tensor,
-    shifts: torch.Tensor,
+    shifts: torch.Tensor | Sequence[Sequence[Sequence[float]]],
     *,
     voxel_mm: tuple[float, ...] | None = None,
 ) -> torch.Tensor:
@@ -86,21 +91,40 @@ def fourier_shift(
         shifts: ``[B, C, ndim]`` ordered like the spatial axes, so ``(dy, dx)``
             in 2-D and ``(dz, dy, dx)`` in 3-D. Positive moves content toward
             increasing index. Per-sample and per-channel, so a frame stack takes
-            a different shift on every frame with no loop.
+            a different shift on every frame with no loop. Nested host rows are
+            accepted too, so a caller that already holds them skips the
+            device-to-host copy a CUDA tensor costs on the native route.
         voxel_mm: When given, ``shifts`` is read in MILLIMETRES and converted
             per axis. Required for anisotropic data, where one pixel means a
             different physical displacement on every axis.
 
     Returns:
         Same shape and dtype-family as ``x``. Real input returns the real part.
+
+    Gradient-free 2-D input runs the native op; anything differentiable, and 3-D, runs
+    the torch body below.
     """
+    if not isinstance(shifts, torch.Tensor):
+        shifts = torch.as_tensor(shifts, dtype=torch.float32)
     dims = spatial_dims(x)
     ndim = len(dims)
     if shifts.shape != (x.shape[0], x.shape[1], ndim):
         raise ValueError(
             f"shifts must be [B, C, {ndim}] matching x={tuple(x.shape)}, got {tuple(shifts.shape)}"
         )
+    if ndim == 2 and not (x.requires_grad or shifts.requires_grad):
+        return _native_shift(x, shifts, voxel_mm)
+    return _torch_shift(x, shifts.to(x.device), voxel_mm, dims)
 
+
+def _torch_shift(
+    x: torch.Tensor,
+    shifts: torch.Tensor,
+    voxel_mm: tuple[float, ...] | None,
+    dims: tuple[int, ...],
+) -> torch.Tensor:
+    """The differentiable, N-D phase-ramp shift."""
+    ndim = len(dims)
     was_real = not torch.is_complex(x)
     shifts_px = _as_pixels(shifts.to(torch.float32), voxel_mm, ndim)
 
@@ -125,6 +149,18 @@ def fourier_shift(
     # content, and exactly zero for integer shifts). Still far below the
     # fraction-dependent blur a `grid_sample` resample would introduce.
     return out.real if was_real else out
+
+
+def _native_shift(
+    x: torch.Tensor, shifts: torch.Tensor, voxel_mm: tuple[float, ...] | None
+) -> torch.Tensor:
+    """``[B, C, H, W]`` shift by the native op; one ``tolist`` carries the shifts to the host."""
+    b, c, h, w = x.shape
+    z = complex_working(x, "fourier_shift")
+    px = _as_pixels(shifts.to(torch.float32), voxel_mm, 2).reshape(b * c, 2)
+    out = _op("transform:fourier_shift", z.reshape(b * c, h, w), shifts=px.tolist())
+    out = out.reshape(b, c, h, w)
+    return out if x.is_complex() else out.real
 
 
 def estimate_subpixel_shifts(

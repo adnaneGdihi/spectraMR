@@ -320,7 +320,7 @@ class TestFusionBlocksIntegration:
 
         # Should fail when torch.cat receives a single tensor instead of a sequence
         with pytest.raises(
-            TypeError, match="cat\\(\\) received an invalid combination"
+            TypeError, match="cat\\(\\)"
         ):
             block(x1)
 

@@ -7,7 +7,6 @@ import importlib.util
 import json
 import os
 import shutil
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,8 +17,6 @@ SCRIPT = REPO / "scripts" / "migrations" / "convert_checkpoints_v1.py"
 
 
 def converter():
-    if str(SCRIPT.parent) not in sys.path:
-        sys.path.insert(0, str(SCRIPT.parent))
     spec = importlib.util.spec_from_file_location("convert_checkpoints_v1", SCRIPT)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

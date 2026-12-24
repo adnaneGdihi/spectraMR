@@ -154,23 +154,7 @@ ALLOWED_URLS = ("github.com/adnaneGdihi/" + _OLD,)
 #: construction once nothing needs it. The relation is directional and checked
 #: below -- the predicate's set is always a subset of this one, so it can only
 #: ever be stricter than the codemod, never more permissive.
-#: A historical *data* prefix: a path already written into EXISTING manifests.
-#: ``universal_dataset`` repairs records carrying it, so it names an on-disk
-#: location rather than this package -- rewriting it would not raise, it would
-#: silently stop repairing them.
-#:
-#: This literal used to be waived by excluding its whole FILE, and that shape
-#: could not survive a second rename. The two retired names are not symmetric
-#: here: the first name's occurrence in that file must be preserved, while the
-#: second name's three occurrences in the same file are live ``import``
-#: statements that must be rewritten. A file-scoped skip cannot express the
-#: difference -- it told the codemod to leave the file alone entirely, which
-#: would have shipped three imports of a package that no longer exists. Scoped
-#: to the literal, the waiver protects exactly the one token it is for, and
-#: ``_active_roots()`` closes it by construction once nothing carries it.
-ALLOWED_MANIFEST_PREFIXES = ("/" + _G + "_" + _M + "/databases/m4raw/databases/",)
-
-ALLOWED_LITERALS = ALLOWED_ROOTS + ALLOWED_URLS + ALLOWED_MANIFEST_PREFIXES
+ALLOWED_LITERALS = ALLOWED_ROOTS + ALLOWED_URLS
 
 #: An allowed token is the prefix plus the characters a path or URL may continue
 #: with. It deliberately stops at whitespace, a quote and a colon, so stripping
@@ -236,10 +220,9 @@ def _strip_allowed_paths(text: str, pattern: re.Pattern[str] | None = None) -> s
 #: "gan MRI", and rewriting it would corrupt correct prose.
 _FALSE_POSITIVE = "multi-or" + _G + " MRI"
 
-#: The file that carries the manifest prefix below. This is NOT a waiver -- the
-#: file is scanned like every other one. The constant exists only to anchor the
-#: non-vacuity test on a path known to contain a needle.
-LITERAL_BEARING_FILE = "src/spectramr/data/datasets/universal_dataset.py"
+#: A tracked file that legitimately carries a checkout root. It is NOT a waiver -- the
+#: file is scanned like every other one; the constant anchors the non-vacuity test.
+LITERAL_BEARING_FILE = ".claude/rules/publishing.md"
 
 
 def _git_grep_files(needles: list[str]) -> list[str]:
@@ -366,6 +349,8 @@ def test_the_prefilter_is_not_vacuous() -> None:
     make the corpus test pass with the predicate never consulted. Pin it on the
     one file known to carry the name.
     """
+    if not (REPO_ROOT / LITERAL_BEARING_FILE).is_file():
+        pytest.skip(f"{LITERAL_BEARING_FILE} is not shipped in this tree")
     assert LITERAL_BEARING_FILE in _git_grep_files(NEEDLES), (
         "the prefilter no longer finds the one file that legitimately carries "
         "a retired name, so it may be matching nothing at all and the corpus "
@@ -590,53 +575,4 @@ def test_a_stale_package_directory_outside_a_root_is_an_offence() -> None:
     ):
         assert _is_offending_text(planted), (
             f"{planted!r} passed, but the package directory did rename."
-        )
-
-
-def test_the_manifest_prefix_is_waived_by_literal_not_by_file() -> None:
-    """The allowance is one token, not one file -- and a second rename proved why.
-
-    Excluding the whole file leaves a hole in precisely the place a stale
-    reference is most likely to reappear, and the previous shape of this test
-    only *counted* occurrences to compensate: the path stayed skipped, so the
-    codemod skipped it too. That was survivable while one name was retired and
-    became a defect the moment a second was: the same file held one occurrence
-    that had to be preserved and three that had to be rewritten, and a file-level
-    skip cannot tell them apart. It would have shipped three imports of a package
-    that no longer exists -- an ``ImportError`` at load, not a stale string.
-
-    So the waiver is scoped to the literal, the file is scanned like any other,
-    and the plants below are what makes that checkable in both directions.
-    """
-    text = (REPO_ROOT / LITERAL_BEARING_FILE).read_text(encoding="utf-8")
-    prefix = ALLOWED_MANIFEST_PREFIXES[0]
-
-    assert prefix in text, (
-        f"{LITERAL_BEARING_FILE} no longer contains the historical manifest "
-        f"prefix {prefix!r}. It is not a leftover: it matches paths already "
-        "written into existing manifests, so removing it does not raise -- it "
-        "silently stops repairing them. If it went deliberately, drop it from "
-        "ALLOWED_MANIFEST_PREFIXES too so the waiver cannot outlive its reason."
-    )
-
-    lowered = text.lower()
-    count = sum(lowered.count(n.lower()) for n in NEEDLES)
-    assert count == 1, (
-        f"{LITERAL_BEARING_FILE} mentions a retired package name {count} times "
-        "across all spellings; exactly one is allowed (the manifest prefix). "
-        "The corpus guard now scans this file, so an extra mention fails there "
-        "too -- this test names which file and how many."
-    )
-
-    # The plants. A file-scoped skip passes all three of these silently; that is
-    # the blindness being closed, so it is watched rather than argued.
-    for planted in (
-        f"from {_SECOND}.data import Thing",
-        f"import {_OLD}.core",
-        f"src/{_SECOND}/data/datasets/universal_dataset.py",
-    ):
-        assert _is_offending_text(text + "\n" + planted), (
-            f"{planted!r} added to {LITERAL_BEARING_FILE} was not caught. The "
-            "waiver has widened from the manifest prefix back to the whole "
-            "file, which is the shape a second rename broke."
         )

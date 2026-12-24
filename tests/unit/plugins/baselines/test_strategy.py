@@ -17,8 +17,6 @@ from spectramr_baselines.strategy import (
     UpstreamProcessStrategy,
 )
 
-from spectramr.infrastructure.training.utils.metric_views import MetricViews
-
 _SIZE = 32
 
 
@@ -26,6 +24,10 @@ class _SpyAdapter(torch.nn.Module):
     """Stands in for a BaselineAdapter, counting the calls that matter."""
 
     UPSTREAM_LOSS_FAMILY = "l1"
+    VALIDATION_MASK_SOURCE = "cohort_ladder"
+
+    def training_accelerations(self):
+        return ()
 
     def __init__(self) -> None:
         super().__init__()
@@ -43,8 +45,12 @@ class _SpyAdapter(torch.nn.Module):
         self.forward_calls += 1
         return x
 
-    def validation_sample(self, input_batch, target_batch, batch=None):
-        self.validation_sample_calls.append((input_batch.shape, target_batch.shape, batch))
+    def validation_sample(
+        self, input_batch, target_batch, batch=None, *, mask, acceleration, slice_keys=None
+    ):
+        self.validation_sample_calls.append(
+            (input_batch.shape, target_batch.shape, batch, acceleration)
+        )
         if self.raise_on_validation_sample:
             raise NotImplementedError("no reverse process wired for this spy")
         return target_batch
@@ -200,7 +206,9 @@ def test_run_reverse_process_calls_validation_sample_not_forward() -> None:
     target = torch.randn(2, 2, _SIZE, _SIZE)
     input_batch = torch.zeros_like(target)
 
-    out = strategy._run_reverse_process(adapter, input_batch, target, batch_data=None)
+    out = strategy._run_reverse_process(
+        adapter, input_batch, target, batch_data=None, mask=torch.ones(1), acceleration=2
+    )
 
     assert adapter.validation_sample_calls, "the adapter's own reverse process never ran"
     assert adapter.forward_calls == 0, "validation must not fall back to a bare forward()"
@@ -221,68 +229,7 @@ def test_run_reverse_process_translates_refusal_to_a_named_failure() -> None:
     input_batch = torch.zeros_like(target)
 
     with pytest.raises(RuntimeError, match="no reverse-sampling process"):
-        strategy._run_reverse_process(adapter, input_batch, target, batch_data=None)
+        strategy._run_reverse_process(
+            adapter, input_batch, target, batch_data=None, mask=torch.ones(1), acceleration=2
+        )
     assert adapter.forward_calls == 0, "the refusal must not fall through to forward()"
-
-
-class _StubMetricsComputer:
-    """Records what it was asked to score, without a real metrics pipeline."""
-
-    def __init__(self) -> None:
-        self.compute_calls: list[tuple] = []
-
-    def compute(self, pred: torch.Tensor, target: torch.Tensor) -> dict[str, float]:
-        self.compute_calls.append((pred, target))
-        return {"val_psnr": 42.0}
-
-
-def test_validation_step_drives_the_reverse_process_and_scores_it(monkeypatch) -> None:
-    """End-to-end: `validation_step` runs the reverse process, then scores its output.
-
-    Only the metrics-computer PROPERTY (a data descriptor `MetricsMixin` owns, so it
-    cannot be shadowed by a plain instance attribute) and the metric-transform hook are
-    stubbed; the reverse-process call and the eval/train toggling are real strategy code.
-    """
-    adapter = _SpyAdapter()
-    config = _config(["l1"])
-    config.validation = SimpleNamespace()
-    strategy = _strategy(adapter, config)
-    strategy._metric_transform_views = lambda pred, target, cfg: MetricViews(pred, target)
-    stub_computer = _StubMetricsComputer()
-    monkeypatch.setattr(
-        type(strategy), "validation_metrics_computer", property(lambda self: stub_computer)
-    )
-
-    target = torch.randn(2, 2, _SIZE, _SIZE)
-    input_batch = torch.zeros_like(target)
-    metrics = strategy.validation_step(input_batch, target, batch_data={"mask": None})
-
-    assert metrics == {"val_psnr": 42.0}
-    assert adapter.validation_sample_calls, "the reverse process never ran"
-    assert adapter.forward_calls == 0, "validation must not fall back to a bare forward()"
-    assert stub_computer.compute_calls and torch.equal(stub_computer.compute_calls[0][0], target)
-    assert adapter.training, "the generator must be left in train() mode afterward"
-
-
-def test_validation_step_leaves_train_mode_even_when_the_reverse_process_raises(
-    monkeypatch,
-) -> None:
-    """The eval()/train() toggle is a `finally` -- a raised refusal must not strand it."""
-    adapter = _SpyAdapter()
-    adapter.raise_on_validation_sample = True
-    config = _config(["l1"])
-    config.validation = SimpleNamespace()
-    strategy = _strategy(adapter, config)
-    strategy._metric_transform_views = lambda pred, target, cfg: MetricViews(pred, target)
-    monkeypatch.setattr(
-        type(strategy),
-        "validation_metrics_computer",
-        property(lambda self: _StubMetricsComputer()),
-    )
-
-    target = torch.randn(2, 2, _SIZE, _SIZE)
-    input_batch = torch.zeros_like(target)
-    with pytest.raises(RuntimeError, match="no reverse-sampling process"):
-        strategy.validation_step(input_batch, target)
-
-    assert adapter.training, "a raised refusal must not strand the generator in eval()"

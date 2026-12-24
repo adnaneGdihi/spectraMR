@@ -12,6 +12,7 @@ from __future__ import annotations
 import pytest
 import torch
 
+from spectramr.core.metrics import batch_memo
 from spectramr.core.metrics.coil_manifold import as_interleaved
 from spectramr.core.metrics.context import MetricContext
 from spectramr.core.metrics.metric_directions import metric_higher_is_better
@@ -232,3 +233,13 @@ class TestRaises:
                 scene.k(scene.reference),
                 signal_domain="image",
             )
+
+
+def test_the_aligned_reference_does_not_keep_the_prediction_alive() -> None:
+    batch_memo.clear()
+    target = _randn(2, _C, 16, 16, seed=0)
+    held = [_randn(2, _C, 16, 16, seed=1)]  # complex: the pair's first half is this very tensor
+    MetricsRegistry.get("band_cross_power_low")(held[0], target, context=MetricContext())
+    assert batch_memo._SLOTS["band_aligned_target"]
+    held.clear()
+    assert not batch_memo._SLOTS["band_aligned_target"]

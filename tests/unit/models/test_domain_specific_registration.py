@@ -61,10 +61,8 @@ def test_all_domain_specific_models_register(factory_registry) -> None:
     missing = [n for n in DOMAIN_SPECIFIC_GENERATORS if not factory_registry.has_generator(n)]
     assert not missing, (
         f"Domain-specific models failed to register: {missing}. "
-        "Audit-02-F2 cause: the giant try/except in "
-        "ModelFactory._register_extended_models swallowed every "
-        "registration when one import failed. Each mapping must have "
-        "its own try block."
+        "Each must be registered in MODEL_REGISTRY, which the factory copies "
+        "(audit-02-F2: one swallowed import once dropped all 16)."
     )
 
 
@@ -84,6 +82,13 @@ def test_agents_resolve_to_their_canonical_home(factory_registry) -> None:
         f"surgery_loop_agent should resolve to the canonical agent in "
         f"src/spectramr/models/generators/; got {surgery_cls.__module__}.{surgery_cls.__name__}."
     )
+
+
+def test_the_learned_twin_generator_is_not_named_after_the_physics_twin(factory_registry) -> None:
+    """One class name per class: the physics ``DigitalTwinSimulator`` owns that name."""
+    cls = factory_registry.get_generator_class("digital_twin_simulator")
+    assert cls.__name__ == "PatientDigitalTwinGenerator"
+    assert cls.__module__ == "spectramr.models.generators.digital_twin_simulator"
 
 
 def test_stubs_no_longer_aliases_agents_to_rl_mri() -> None:

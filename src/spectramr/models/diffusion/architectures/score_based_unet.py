@@ -28,15 +28,6 @@ class ScoreBasedUNet(nn.Module):
         cond_channels=0,
         **kwargs,
     ):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            out_channels (Any): Description.
-            time_dim (Any): Description.
-            base_dim (Any): Description.
-            cond_channels (Any): Description.
-        """
         super().__init__()
         self.time_mlp = nn.Sequential(
             SinusoidalPositionEmbeddings(time_dim),
@@ -67,29 +58,6 @@ class ScoreBasedUNet(nn.Module):
 
     def forward(self, x, t, cond=None):
         # Ensure input tensors are on the correct device
-        """forward.
-
-        Args:
-            x (Any): Description.
-            t (Any): Description.
-            cond (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for ScoreBasedUNet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            t (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            cond (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = x.to(next(self.parameters()).device)
         t = t.to(next(self.parameters()).device)
         if cond is not None:

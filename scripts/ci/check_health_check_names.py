@@ -44,10 +44,12 @@ from __future__ import annotations
 import argparse
 import ast
 import sys
+from collections.abc import Iterable
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-SOURCE = REPO_ROOT / "src/spectramr/infrastructure/validation/config_health_checker.py"
+SHIM = REPO_ROOT / "src/spectramr/infrastructure/validation/config_health_checker.py"
+PACKAGE = REPO_ROOT / "src/spectramr/infrastructure/validation/config_health"
 LEDGER = Path(__file__).resolve().parent / "health_check_names.txt"
 
 CHECKER_CLASS = "ConfigHealthChecker"
@@ -67,25 +69,33 @@ LEDGER_HEADER = """\
 """
 
 Mapping = dict[str, list[str]]
+Sources = dict[str, str]
 
 
 class SourceError(RuntimeError):
     """The source file could not be read the way this gate requires."""
 
 
-def _result_check_name_index(tree: ast.Module) -> int:
+def _result_check_name_index(trees: dict[str, ast.Module]) -> int:
     """Positional index of ``check_name`` in ``HealthCheckResult``'s field order."""
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ClassDef) and node.name == RESULT_CLASS:
-            fields = [
-                stmt.target.id
-                for stmt in node.body
-                if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)
-            ]
-            if "check_name" not in fields:
-                raise SourceError(f"{RESULT_CLASS} declares no 'check_name' field: {fields}")
-            return fields.index("check_name")
-    raise SourceError(f"no {RESULT_CLASS} dataclass found")
+    found = [
+        node
+        for tree in trees.values()
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ClassDef) and node.name == RESULT_CLASS
+    ]
+    if not found:
+        raise SourceError(f"no {RESULT_CLASS} dataclass found")
+    if len(found) > 1:
+        raise SourceError(f"{len(found)} {RESULT_CLASS} classes found; exactly one is required")
+    fields = [
+        stmt.target.id
+        for stmt in found[0].body
+        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)
+    ]
+    if "check_name" not in fields:
+        raise SourceError(f"{RESULT_CLASS} declares no 'check_name' field: {fields}")
+    return fields.index("check_name")
 
 
 def _string_constants(scope: ast.AST) -> dict[str, str]:
@@ -111,68 +121,118 @@ def _is_result_call(node: ast.AST) -> bool:
     return isinstance(node, ast.Call) and getattr(node.func, "id", None) == RESULT_CLASS
 
 
-def collect(source: str, *, filename: str = "<source>") -> tuple[Mapping, list[str]]:
-    """Return ``(method -> sorted emitted check_name strings, unresolvable sites)``."""
-    tree = ast.parse(source, filename=filename)
-    index = _result_check_name_index(tree)
-
-    checker = next(
-        (n for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and n.name == CHECKER_CLASS),
-        None,
-    )
-    if checker is None:
+def _check_classes(trees: dict[str, ast.Module]) -> list[ast.ClassDef]:
+    """``ConfigHealthChecker`` followed by each of its bases, which must be plain names
+    that exactly one class across the sources defines."""
+    classes: dict[str, list[ast.ClassDef]] = {}
+    for tree in trees.values():
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef):
+                classes.setdefault(node.name, []).append(node)
+    checkers = classes.get(CHECKER_CLASS, [])
+    if not checkers:
         raise SourceError(f"no {CHECKER_CLASS} class found")
+    if len(checkers) > 1:
+        raise SourceError(f"{len(checkers)} {CHECKER_CLASS} classes found; exactly one is required")
+    out = [checkers[0]]
+    for base in checkers[0].bases:
+        if not isinstance(base, ast.Name):
+            raise SourceError(
+                f"{CHECKER_CLASS} base {ast.unparse(base)!r} is not a plain class name; "
+                "a starred or dotted base would hide the mixins from this gate"
+            )
+        defined = classes.get(base.id, [])
+        if len(defined) != 1:
+            raise SourceError(f"{CHECKER_CLASS} base {base.id!r} is defined {len(defined)} times")
+        out.append(defined[0])
+    return out
 
-    methods = [
-        n
-        for n in checker.body
-        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
-        and n.name.startswith(CHECK_PREFIX)
-    ]
+
+def collect_files(sources: Sources) -> tuple[Mapping, list[str]]:
+    """Return ``(method -> sorted emitted check_name strings, unresolvable sites)``.
+
+    ``sources`` maps a file name to its text. The check methods live on
+    ``ConfigHealthChecker`` and on each of its bases.
+    """
+    trees = {name: ast.parse(text, filename=name) for name, text in sources.items()}
+    index = _result_check_name_index(trees)
+
+    methods: dict[str, tuple[str, ast.AST]] = {}
+    for cls in _check_classes(trees):
+        file = next(n for n, t in trees.items() if any(c is cls for c in ast.walk(t)))
+        for n in cls.body:
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith(
+                CHECK_PREFIX
+            ):
+                if n.name in methods:
+                    raise SourceError(
+                        f"{n.name} is defined on two composed classes; "
+                        "its emissions cannot be attributed"
+                    )
+                methods[n.name] = (file, n)
     if not methods:
         raise SourceError(f"{CHECKER_CLASS} declares no {CHECK_PREFIX}* methods")
 
     owner: dict[int, str] = {}
-    consts_by_owner: dict[str, dict[str, str]] = {OUTSIDE_KEY: _string_constants(tree)}
-    for method in methods:
-        consts_by_owner[method.name] = _string_constants(method)
+    consts_by_owner: dict[str, dict[str, str]] = {}
+    for name, (_, method) in methods.items():
+        consts_by_owner[name] = _string_constants(method)
         for node in ast.walk(method):
-            owner[id(node)] = method.name
+            owner[id(node)] = name
 
-    emitted: Mapping = {name: [] for name in sorted(m.name for m in methods)}
+    emitted: Mapping = {name: [] for name in sorted(methods)}
     unresolved: list[str] = []
-    for node in ast.walk(tree):
-        if not _is_result_call(node):
-            continue
-        key = owner.get(id(node), OUTSIDE_KEY)
-        value = next((kw.value for kw in node.keywords if kw.arg == "check_name"), None)
-        if value is None and len(node.args) > index:
-            value = node.args[index]
-        name = _resolve(value, consts_by_owner.get(key, {}))
-        # A whitespace name would split in two on the ledger round-trip.
-        if name is None or name.split() != [name]:
-            unresolved.append(f"{filename}:{node.lineno}: in {key}: {name!r}")
-            continue
-        if name not in emitted.setdefault(key, []):
-            emitted[key].append(name)
+    for filename, tree in trees.items():
+        outside = _string_constants(tree)
+        for node in ast.walk(tree):
+            if not _is_result_call(node):
+                continue
+            key = owner.get(id(node), OUTSIDE_KEY)
+            value = next((kw.value for kw in node.keywords if kw.arg == "check_name"), None)
+            if value is None and len(node.args) > index:
+                value = node.args[index]
+            name = _resolve(value, outside if key == OUTSIDE_KEY else consts_by_owner[key])
+            # A whitespace name would split in two on the ledger round-trip.
+            if name is None or name.split() != [name]:
+                unresolved.append(f"{filename}:{node.lineno}: in {key}: {name!r}")
+                continue
+            if name not in emitted.setdefault(key, []):
+                emitted[key].append(name)
     return {k: sorted(v) for k, v in sorted(emitted.items())}, unresolved
 
 
-def fatal_names(source: str, *, filename: str = "<source>") -> list[str]:
-    """The string literals assigned to the module-level ``FATAL_HEALTH_CHECKS``."""
-    tree = ast.parse(source, filename=filename)
-    for stmt in tree.body:
-        targets = [stmt.target] if isinstance(stmt, ast.AnnAssign) else getattr(stmt, "targets", [])
-        if not any(isinstance(t, ast.Name) and t.id == FATAL_SET_NAME for t in targets):
-            continue
-        node = stmt.value
-        if isinstance(node, ast.Call) and node.args:
-            node = node.args[0]
-        if isinstance(node, (ast.Set, ast.List, ast.Tuple)):
+def collect(source: str, *, filename: str = "<source>") -> tuple[Mapping, list[str]]:
+    """:func:`collect_files` over one source text."""
+    return collect_files({filename: source})
+
+
+def fatal_names_files(sources: Sources) -> list[str]:
+    """The string literals assigned to the one module-level ``FATAL_HEALTH_CHECKS``."""
+    found: list[list[str]] = []
+    for filename, text in sources.items():
+        for stmt in ast.parse(text, filename=filename).body:
+            targets = (
+                [stmt.target] if isinstance(stmt, ast.AnnAssign) else getattr(stmt, "targets", [])
+            )
+            if not any(isinstance(t, ast.Name) and t.id == FATAL_SET_NAME for t in targets):
+                continue
+            node = stmt.value
+            if isinstance(node, ast.Call) and node.args:
+                node = node.args[0]
+            if not isinstance(node, (ast.Set, ast.List, ast.Tuple)):
+                raise SourceError(f"{FATAL_SET_NAME} is not a literal set of strings")
             elts = [e for e in node.elts if isinstance(e, ast.Constant)]
-            return sorted(e.value for e in elts if isinstance(e.value, str))
-        raise SourceError(f"{FATAL_SET_NAME} is not a literal set of strings")
-    raise SourceError(f"no module-level {FATAL_SET_NAME} found")
+            found.append(sorted(e.value for e in elts if isinstance(e.value, str)))
+    if not found:
+        raise SourceError(f"no module-level {FATAL_SET_NAME} found")
+    if len(found) > 1:
+        raise SourceError(f"{FATAL_SET_NAME} is assigned in {len(found)} places; exactly one")
+    return found[0]
+
+
+def fatal_names(source: str, *, filename: str = "<source>") -> list[str]:
+    """:func:`fatal_names_files` over one source text."""
+    return fatal_names_files({filename: source})
 
 
 def divergences(mapping: Mapping) -> list[str]:
@@ -233,6 +293,27 @@ def _parse_ledger(text: str) -> Mapping:
     return ledger
 
 
+def default_sources() -> tuple[Path, ...]:
+    """The shim, then every module of the ``config_health`` package when it exists."""
+    return (SHIM, *sorted(PACKAGE.glob("*.py")))
+
+
+def _expand(paths: Iterable[Path]) -> list[Path]:
+    return [q for p in paths for q in (sorted(p.glob("*.py")) if p.is_dir() else [p])]
+
+
+def read_sources(paths: Iterable[Path] | None = None) -> Sources:
+    """``{repo-relative path: text}``; a directory stands for its ``*.py`` modules."""
+    out: Sources = {}
+    for path in _expand(default_sources() if paths is None else paths):
+        try:
+            key = str(path.resolve().relative_to(REPO_ROOT))
+        except ValueError:
+            key = str(path)
+        out[key] = _read(path)
+    return out
+
+
 def _read(path: Path) -> str:
     try:
         return path.read_text(encoding="utf-8")
@@ -242,16 +323,21 @@ def _read(path: Path) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--source", type=Path, default=SOURCE)
+    parser.add_argument(
+        "--source",
+        type=Path,
+        action="append",
+        help="a source file or a directory of modules; repeatable (default: the shim and package)",
+    )
     parser.add_argument("--ledger", type=Path, default=LEDGER)
     parser.add_argument("--refresh", action="store_true", help="rewrite the ledger from the source")
     parser.add_argument("--json", action="store_true", help="print the mapping and exit 0")
     args = parser.parse_args(argv)
 
     try:
-        source = _read(args.source)
-        mapping, unresolved = collect(source, filename=str(args.source))
-        fatal = fatal_names(source, filename=str(args.source))
+        sources = read_sources(args.source)
+        mapping, unresolved = collect_files(sources)
+        fatal = fatal_names_files(sources)
     except (SourceError, SyntaxError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
@@ -275,7 +361,8 @@ def main(argv: list[str] | None = None) -> int:
     problems = violations(mapping, unresolved, fatal, ledger)
     if problems:
         print(
-            f"FAIL: {len(problems)} health-check-name problem(s) in {args.source}", file=sys.stderr
+            f"FAIL: {len(problems)} health-check-name problem(s) in {', '.join(sources)}",
+            file=sys.stderr,
         )
         for line in problems:
             print(f"  - {line}", file=sys.stderr)

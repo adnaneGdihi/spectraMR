@@ -1,0 +1,29 @@
+{
+ "files": {},
+ "metrics": {
+  "message": "Validation lost 1 of 3 batch(es) to an exception. A run cannot be considered passing when validation did not cover its set: track the failure down and fix the validation forward path (shape or channel mismatch, a refused sampler argument, OOM) rather than letting the run select a checkpoint on the batches that survived (CLAUDE.md #10).",
+  "raised": "RuntimeError"
+ },
+ "metrics_service": [],
+ "stub_saw": [
+  [
+   1,
+   1,
+   8,
+   8
+  ],
+  [
+   1,
+   1,
+   8,
+   8
+  ],
+  [
+   1,
+   1,
+   8,
+   8
+  ]
+ ],
+ "tb_writer": []
+}

@@ -14,12 +14,9 @@ pairing path for ``src/spectramr/config/schemas/loss_logging.py``.
                  ``pipelines/hpo.py:439``
 ``csv_path``     written by ``pipelines/hpo.py:438``, checked by
                  ``validation/paired_arms_audit.py:111``
-``frequency``    **no reader anywhere in src/.** Its named consumer,
-                 ``execution_engine.py``, was deleted in the 2026-06
-                 dead-orchestration sweep, so this is an orphaned field
-                 rather than an unwired knob (pitfall #15). Filed as an issue
-                 rather than removed here: dropping it would change what an
-                 existing YAML validates against.
+``frequency``    read — the loss CSV row cadence in ``pipelines/training_loop.py``
+                 via ``resolve_loss_row_every``; stamped as
+                 ``provenance.logging.loss_csv_row_every``
 ===============  ==========================================================
 """
 
@@ -28,7 +25,7 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from spectramr.config.schemas.loss_logging import LossLoggingConfigSchema
+from spectramr.config.schemas.loss_logging import LossLoggingConfigSchema, resolve_loss_row_every
 
 # ---------------------------------------------------------------------------
 # Defaults
@@ -120,3 +117,23 @@ def test_output_dir_accepts_none_and_string() -> None:
     cfg_str = LossLoggingConfigSchema(output_dir="/x")
     assert cfg_none.output_dir is None
     assert cfg_str.output_dir == "/x"
+
+
+# ---------------------------------------------------------------------------
+# The CSV row cadence rides the log cadence
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("frequency", "log_interval", "every"),
+    [(None, 100, 1), (1, 2500, 1), (500, 100, 500), (1000, 200, 1000)],
+)
+def test_a_frequency_on_the_log_cadence_is_the_row_cadence(frequency, log_interval, every) -> None:
+    cfg = None if frequency is None else LossLoggingConfigSchema(frequency=frequency)
+    assert resolve_loss_row_every(cfg, log_interval) == every
+
+
+@pytest.mark.parametrize(("frequency", "log_interval"), [(50, 100), (150, 100)])
+def test_a_frequency_off_the_log_cadence_is_refused(frequency, log_interval) -> None:
+    with pytest.raises(ValueError, match=r"multiple of logging\.intervals\.log"):
+        resolve_loss_row_every(LossLoggingConfigSchema(frequency=frequency), log_interval)

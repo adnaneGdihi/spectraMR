@@ -17,7 +17,7 @@ _FRONTIER_MODES = [
     "i2sb",
     "vf_consistency_distillation",
     "universal_reconstruction",
-    "flow_matching_pfode",
+    "flow_matching",
 ]
 
 

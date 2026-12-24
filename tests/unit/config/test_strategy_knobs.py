@@ -90,5 +90,7 @@ def test_integrates_with_validator_registry():
     reg = ValidatorRegistry()
     reg.register(rule)
     # validate() returns (rule_name, message) tuples.
-    results = reg.validate({"training": {"strategy_class": _FAKE + ".registry", "bogus": 1}})
+    results = reg.validate(
+        {"training": {"strategy_class": _FAKE + ".registry", "bogus": 1}}, strategy_keys=frozenset()
+    )
     assert any(name == "strategy_knobs_are_declared" and "bogus" in msg for name, msg in results)

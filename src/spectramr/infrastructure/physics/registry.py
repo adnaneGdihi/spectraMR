@@ -34,7 +34,6 @@ class OperatorRegistry:
         \mathcal{O}_{OperatorRegistry} = \emptyset"""
 
     def __init__(self):
-        """__init__."""
         self._operators: dict[str, type[BaseForwardOperator]] = {}
         self._operator_configs: dict[str, dict[str, Any]] = {}
 

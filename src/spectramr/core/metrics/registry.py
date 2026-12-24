@@ -2,7 +2,7 @@
 
 This module provides a registry pattern for metrics, enabling:
 - Dynamic metric registration via decorators
-- O(1) metric lookup by name or alias
+- O(1) metric lookup by canonical name
 - Consistent interface (IMetric protocol)
 - Full type safety
 
@@ -29,6 +29,7 @@ from typing import Any, ClassVar, Protocol, cast, runtime_checkable
 import torch
 
 from spectramr.config.schemas.enums import Regime, Task
+from spectramr.core.metrics.former_names import RETIRED_METRIC_NAMES
 
 logger = logging.getLogger(__name__)
 
@@ -73,7 +74,7 @@ class MetricsRegistry:
     """Singleton registry for all metric implementations.
 
     Usage:
-        @MetricsRegistry.register("psnr", aliases=["PSNR", "peak_snr"])
+        @MetricsRegistry.register("psnr")
         class PSNRMetric:
             ...
 
@@ -84,7 +85,6 @@ class MetricsRegistry:
 
     _instance: ClassVar[MetricsRegistry | None] = None
     _metrics: ClassVar[dict[str, type]] = {}
-    _aliases: ClassVar[dict[str, str]] = {}
     _initialized: ClassVar[bool] = False
     # Capability metadata for the no-reference metric battery (spec §1.2). A
     # metric declares — via the decorator OR matching class attributes — which
@@ -119,7 +119,6 @@ class MetricsRegistry:
     # ``test_registry.py`` fails if a table is declared and not listed.
     _TABLES: ClassVar[tuple[str, ...]] = (
         "_metrics",
-        "_aliases",
         "_needs",
         "_requires_context",
         "_requires_reference",
@@ -128,11 +127,6 @@ class MetricsRegistry:
     )
 
     def __new__(cls) -> MetricsRegistry:
-        """__new__.
-
-        Returns:
-            MetricsRegistry: Description.
-        """
         if cls._instance is None:
             cls._instance = super().__new__(cls)
         return cls._instance
@@ -141,7 +135,6 @@ class MetricsRegistry:
     def register(
         cls,
         name: str,
-        aliases: list[str] | None = None,
         *,
         requires_reference: bool | None = None,
         requires_measurement_context: bool | None = None,
@@ -155,7 +148,6 @@ class MetricsRegistry:
 
         Args:
             name: Canonical name for the metric (lowercase)
-            aliases: Optional list of alternative names
             requires_reference: ``True`` (default) for full-reference metrics
                 that need ``target``; ``False`` for no-reference metrics.
                 If ``None``, falls back to a ``requires_reference`` class
@@ -172,7 +164,7 @@ class MetricsRegistry:
                 the class neither self-declares ``higher_is_better`` nor is in
                 the central ``METRIC_HIGHER_IS_BETTER`` map, sets the class
                 ``higher_is_better`` attribute. Prefer a self-declared
-                ``higher_is_better`` property; ``direction`` is for spec-fidelity.
+                ``higher_is_better`` attribute; ``direction`` is for spec-fidelity.
             workflows: Imaging regimes this metric is specific to. ``None`` =
                 agnostic (skip). Backs EVAL_ONLY regimes in the maturity ledger.
             tasks: Tasks this metric is specific to. ``None`` = agnostic.
@@ -185,7 +177,7 @@ class MetricsRegistry:
             Decorator function
 
         Example:
-            @register_metric("psnr", aliases=["PSNR"])
+            @register_metric("psnr")
             class PSNRMetric:
                 ...
 
@@ -198,13 +190,6 @@ class MetricsRegistry:
         """
 
         def decorator(metric_cls: type) -> type:
-            """decorator.
-
-            Args:
-                metric_cls (type): Description.
-            Returns:
-                type: Description.
-            """
             # Per CLAUDE.md #9 and TODO/audit/13_metrics.md F1+F16, a duplicate
             # registration with a *different* class raises so the audit
             # ladder catches collisions at boot rather than silently
@@ -307,18 +292,6 @@ class MetricsRegistry:
                 else bool(getattr(metric_cls, "requires_complex", False))
             )
 
-            if aliases:
-                for alias in aliases:
-                    alias_key = alias.lower()
-                    existing_alias = cls._aliases.get(alias_key)
-                    if existing_alias is not None and existing_alias != name:
-                        raise ValueError(
-                            f"Metric alias '{alias}' already maps to canonical "
-                            f"'{existing_alias}'; refusing to remap to '{name}'. "
-                            "Pick a different alias."
-                        )
-                    cls._aliases[alias_key] = name
-
             logger.debug(f"Registered metric: {name}")
             return metric_cls
 
@@ -326,10 +299,10 @@ class MetricsRegistry:
 
     @classmethod
     def get(cls, name: str, **kwargs: Any) -> IMetric:
-        """Get a metric instance by name or alias.
+        """Get a metric instance by canonical name (case-insensitive).
 
         Args:
-            name: Metric name or alias
+            name: Canonical metric name
             **kwargs: Arguments passed to metric constructor
 
         Returns:
@@ -338,14 +311,13 @@ class MetricsRegistry:
         Raises:
             KeyError: If metric not found
         """
-        lookup_name = name.lower()
-
-        # Check aliases first
-        canonical = cls._aliases.get(lookup_name, lookup_name)
+        canonical = name.lower()
 
         if canonical not in cls._metrics:
             available = ", ".join(sorted(cls._metrics.keys()))
-            raise KeyError(f"Unknown metric: '{name}'. Available: [{available}]")
+            replacement = RETIRED_METRIC_NAMES.get(canonical)
+            hint = f" '{name}' is a retired spelling; use '{replacement}'." if replacement else ""
+            raise KeyError(f"Unknown metric: '{name}'.{hint} Available: [{available}]")
 
         metric_cls = cls._metrics[canonical]
         # Filter kwargs to the constructor's signature so a generic call like
@@ -408,22 +380,14 @@ class MetricsRegistry:
         return sorted(cls._metrics.keys())
 
     @classmethod
-    def get_aliases(cls, name: str) -> list[str]:
-        """Get all aliases for a metric."""
-        canonical = cls._aliases.get(name.lower(), name.lower())
-        return [alias for alias, target in cls._aliases.items() if target == canonical]
-
-    @classmethod
     def is_registered(cls, name: str) -> bool:
         """Check if a metric is registered."""
-        lookup = name.lower()
-        return lookup in cls._metrics or lookup in cls._aliases
+        return name.lower() in cls._metrics
 
     @classmethod
     def _canonical(cls, name: str) -> str:
-        """Resolve an alias to its canonical key (lower-cased)."""
-        lookup = name.lower()
-        return cls._aliases.get(lookup, lookup)
+        """The registry key for ``name``: lower-cased, nothing else."""
+        return name.lower()
 
     @classmethod
     def needs(cls, name: str) -> tuple[str, ...]:
@@ -557,7 +521,6 @@ class MetricsRegistry:
 # Convenience functions for cleaner API
 def register_metric(
     name: str,
-    aliases: list[str] | None = None,
     *,
     requires_reference: bool | None = None,
     requires_measurement_context: bool | None = None,
@@ -570,7 +533,7 @@ def register_metric(
     """Decorator to register a metric.
 
     Example:
-        @register_metric("ssim", aliases=["SSIM"])
+        @register_metric("ssim")
         class SSIMMetric:
             ...
 
@@ -582,7 +545,6 @@ def register_metric(
     """
     return MetricsRegistry.register(
         name,
-        aliases,
         requires_reference=requires_reference,
         requires_measurement_context=requires_measurement_context,
         needs=needs,
@@ -597,7 +559,7 @@ def get_metric(name: str, **kwargs: Any) -> IMetric:
     """Get a metric instance by name.
 
     Args:
-        name: Metric name or alias
+        name: Canonical metric name
         **kwargs: Arguments for metric constructor
 
     Returns:
@@ -619,7 +581,7 @@ def compute_metric(
     """Compute a metric by name.
 
     Args:
-        name: Metric name or alias
+        name: Canonical metric name
         prediction: Model output
         target: Ground truth
         **kwargs: Arguments for metric

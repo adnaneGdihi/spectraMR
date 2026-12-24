@@ -247,3 +247,18 @@ def test_antialias_response_tends_continuously_to_the_identity() -> None:
     assert effect(1e-4) < 1e-3 * effect(1.0)
     curve = [effect(t) for t in (0.25, 0.5, 0.75, 1.0)]
     assert all(a < b for a, b in itertools.pairwise(curve))
+
+
+def test_emi_burst_orders_lines_through_spectramr_io_argsort() -> None:
+    from tests.utils.select_spy import observe_select
+
+    geom = GEOMS["ms_interleaved"]
+    x = torch.ones(_shape(geom, c=2, d=4, h=8, w=8), dtype=torch.complex64)
+    with observe_select() as calls:
+        apply_degradation("emi_burst", x, 0.5, seed=1, geometry=geom)
+    assert "select:argsort" in calls
+    # The ranks are a permutation, so the order is the one torch.argsort returns.
+    rank, _ = acquisition_ranks(geom, 4, 8, torch.device("cpu"))
+    from spectramr.core.rank_select import argsort
+
+    assert torch.equal(argsort(rank.flatten()), torch.argsort(rank.flatten()))

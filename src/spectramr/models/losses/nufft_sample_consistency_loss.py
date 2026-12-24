@@ -15,11 +15,9 @@ with :math:`A` the NUFFT onto the trajectory and :math:`m_t` the rung's spoke
 mask. It asks the only question the measurement can answer: does the
 reconstruction reproduce the samples that were actually collected?
 
-The gridded state :math:`A^H(\\mathrm{dcf} \\odot m_t \\odot A(x_0))` does NOT
-satisfy this, which is why the term exists. Gridding is one adjoint step, not a
-projection -- ``F_NU F_NU^H != I`` when the samples are off-grid and fewer than
-the image has pixels -- so the reconstruction the network starts from is already
-inconsistent with its own measurements.
+The off-grid state ``x_t`` is the least-squares estimate of the rung's samples, so it
+nearly satisfies this; the network's output need not. Filling the unmeasured k-space can
+move the samples it was given, and this term is what holds them.
 """
 
 from __future__ import annotations
@@ -29,7 +27,7 @@ from typing import Any
 import torch
 from torch import Tensor, nn
 
-from spectramr.data.transforms.normalization import decompress_kspace_log
+from spectramr.data.normalization.kspace_log import decompress_kspace_log
 from spectramr.infrastructure.physics.fft_ops import ifft2c
 from spectramr.models.losses.null_space_loss import _to_complex_image
 from spectramr.models.losses.registry import register_loss

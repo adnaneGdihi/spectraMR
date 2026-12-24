@@ -21,6 +21,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from spectramr.models.generators.latent_diffusion_generator import LatentDiffusionGenerator
+from spectramr.models.generators.latent_diffusion_options import LDG_OPTIONS
 from spectramr.models.registry import register_model
 
 __all__ = ["LatentDiffusionMultiAxisCFG", "translate_axis_lists"]
@@ -84,11 +85,35 @@ class LatentDiffusionMultiAxisCFG(LatentDiffusionGenerator):
 
     def __init__(
         self,
-        *args: Any,
+        config: Any = None,
+        in_channels: int | None = None,
+        out_channels: int | None = None,
         cfg_axes: object = None,
         cfg_weights: object = None,
         cfg_drop_probs: object = None,
-        **kwargs: Any,
+        vae_checkpoint_path: str | None = None,
+        freeze_vae: bool = True,
+        latent_channels: Any = None,
+        base_channels: Any = None,
+        timesteps: Any = None,
+        beta_schedule: Any = None,
+        device: Any = None,
+        spatial_dims: Any = None,
+        use_contrast_guidance: Any = None,
+        num_contrasts: Any = None,
+        contrast_embed_dim: Any = None,
+        conditional_translation: Any = None,
+        text_conditioning_enabled: Any = None,
+        text_model_id: Any = None,
+        conditioning_key: Any = None,
+        vae_backbone: Any = None,
+        vae_pretrained_id: Any = None,
+        channel_multipliers: Any = None,
+        attention_levels: Any = None,
+        num_res_blocks: Any = None,
+        cfg_schedule: Any = None,
+        acquisition_film: Any = None,
+        latent_scaling_factor: Any = None,
     ) -> None:
         if cfg_axes is None or cfg_weights is None:
             raise ValueError(
@@ -96,6 +121,18 @@ class LatentDiffusionMultiAxisCFG(LatentDiffusionGenerator):
                 "lists); without them it is plain latent_diffusion."
             )
         drops, weights = translate_axis_lists(cfg_axes, cfg_weights, cfg_drop_probs)
+        local = locals()
+        options = {k: local[k] for k in LDG_OPTIONS if local[k] is not None}
+        options["cfg_weights"] = weights
         if drops is not None:
-            kwargs["cfg_drop_probs"] = drops
-        super().__init__(*args, cfg_weights=weights, **kwargs)
+            options["cfg_drop_probs"] = drops
+        else:
+            options.pop("cfg_drop_probs", None)
+        super().__init__(
+            config=config,
+            in_channels=in_channels,
+            out_channels=out_channels,
+            vae_checkpoint_path=vae_checkpoint_path,
+            freeze_vae=freeze_vae,
+            **options,
+        )

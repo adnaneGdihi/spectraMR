@@ -11,11 +11,12 @@ import torch
 
 from spectramr.core.metrics.quantitative.segmentation import LabelDiceBackend
 from spectramr.core.metrics.registry import register_metric
+from spectramr.core.volume_layout import fold_depth_into_batch
 
 _EPS = 1e-10
 
 
-@register_metric("nrmse_l2", aliases=["NRMSE_L2", "nrmse_official"])
+@register_metric("nrmse_l2")
 class NRMSEL2Metric:
     """Official nRMSE: ``||pred - target||_2 / ||target||_2`` (0 if target ~0).
 
@@ -56,7 +57,7 @@ def _label_volume(seg: np.ndarray | torch.Tensor, label: int) -> float:
     return float((np.asarray(seg) == label).sum())
 
 
-@register_metric("volume_consistency", aliases=["volume_similarity", "VolumeConsistency"])
+@register_metric("volume_consistency")
 class VolumeConsistencyMetric:
     """Official per-label volume consistency, mean over the 14 DGM nuclei.
 
@@ -161,14 +162,14 @@ class VolumeConsistencyMetric:
 # ---------------------------------------------------------------------------
 
 
-@register_metric("lpips_alex", aliases=["LPIPS_alex"])
+@register_metric("lpips_alex")
 class LPIPSAlexMetric:
     """MRIxFields2026 parity LPIPS using the AlexNet backbone.
 
     The official challenge scorer uses ``lpips.LPIPS(net="alex")`` with
     inputs mapped from ``[0, 1]`` to ``[-1, 1]`` and single-channel
     images repeated to 3 RGB channels.  For 3-D volumes (5-D tensors) the
-    score is the mean over spatial slices along the depth axis.
+    score is the mean over the slices of the trailing depth axis.
 
     Direction (lower-is-better) is declared centrally in
     ``core/metrics/metric_directions.py::METRIC_HIGHER_IS_BETTER`` and
@@ -208,13 +209,12 @@ class LPIPSAlexMetric:
         self._net = self._net.to(device)
 
         if pred.dim() == 5:
-            # (B, C, D, H, W) — iterate over depth slices
-            b, c, d, h, w = pred.shape
-            scores: list[float] = []
-            for s in range(d):
-                p_sl = _prep(pred[:, :, s, :, :])
-                t_sl = _prep(target[:, :, s, :, :])
-                scores.append(float(self._net(p_sl, t_sl).mean()))
-            return float(sum(scores) / len(scores)) if scores else 0.0
+            # Depth-last volume, scored slice by slice in chunks; one host read at the end.
+            pred, target = fold_depth_into_batch(pred, target)[0]
+            total = pred.new_zeros(())
+            for start in range(0, pred.shape[0], 16):
+                stop = start + 16
+                total = total + self._net(_prep(pred[start:stop]), _prep(target[start:stop])).sum()
+            return float(total / max(pred.shape[0], 1))
 
         return float(self._net(_prep(pred), _prep(target)).mean())

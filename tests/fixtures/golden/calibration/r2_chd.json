@@ -1,0 +1,20 @@
+{
+ "beta": 0.2,
+ "bound_is_tight": true,
+ "checkpoint_path": "<tmp>/best.pt",
+ "delta": 0.05,
+ "dkw_slack": 0.08488134473378872,
+ "empirical_fpr": 0.23046875,
+ "foreground_threshold": null,
+ "fpr_upper_bound": 0.28488134473378873,
+ "n_calibration_images": 4,
+ "n_calibration_pixels": 256,
+ "n_calibration_requested": 4,
+ "n_test_images": 4,
+ "score_fn": "absolute_residual",
+ "split_seed": 0,
+ "split_unit": "subject",
+ "subjects_calibration_pool": 2,
+ "subjects_test": 2,
+ "threshold": 0.039797961711883545
+}

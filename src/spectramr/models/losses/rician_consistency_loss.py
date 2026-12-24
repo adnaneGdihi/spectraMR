@@ -79,10 +79,7 @@ def _rician_unbiased(magnitude: torch.Tensor, sigma: torch.Tensor | float) -> to
     return torch.sqrt(unbiased_sq + 1e-12)  # sqrt-safe eps
 
 
-@register_loss(
-    name="rician_consistency",
-    aliases=["RicianConsistencyLoss", "rician_denoising"],
-)
+@register_loss(name="rician_consistency")
 class RicianConsistencyLoss(nn.Module):
     """Rician-noise-aware consistency loss for MRI magnitude reconstruction.
 
@@ -116,14 +113,6 @@ class RicianConsistencyLoss(nn.Module):
         background_quantile: float = 0.10,
         bias_correction: bool = True,
     ) -> None:
-        """__init__.
-
-        Args:
-            use_fourier_bridge (bool): Description.
-            sigma (float | None): Description.
-            background_quantile (float): Description.
-            bias_correction (bool): Description.
-        """
         super().__init__()
         self.use_fourier_bridge = use_fourier_bridge
         self.fixed_sigma = sigma
@@ -174,21 +163,7 @@ class RicianConsistencyLoss(nn.Module):
             target: Ground truth tensor (same domain as pred).
 
         Returns:
-            Scalar loss value.
-
-        forward method for RicianConsistencyLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            pred (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Scalar loss value."""
         if self.use_fourier_bridge:
             # Project both to image-domain magnitude (gradients flow through iFFT)
             pred_mag = self._kspace_to_image_magnitude(pred)

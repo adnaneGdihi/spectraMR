@@ -1,5 +1,4 @@
 import math
-from typing import Any
 
 import torch
 import torch.nn as nn
@@ -22,14 +21,6 @@ class SirenLayer(nn.Module):
         is_first: bool = False,
         omega_0: float = 30.0,
     ):
-        """__init__.
-
-        Args:
-            in_features (int): Description.
-            out_features (int): Description.
-            is_first (bool): Description.
-            omega_0 (float): Description.
-        """
         super().__init__()
         self.omega_0 = omega_0
         self.is_first = is_first
@@ -38,11 +29,6 @@ class SirenLayer(nn.Module):
         self.init_weights()
 
     def init_weights(self):
-        """init_weights.
-
-        Returns:
-            Any: Description.
-        """
         with torch.no_grad():
             if self.is_first:
                 # First layer initialization: uniform(-1 / in_features, 1 / in_features)
@@ -55,26 +41,6 @@ class SirenLayer(nn.Module):
             self.linear.weight.uniform_(-bound, bound)
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for SirenLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
-        """
         return torch.sin(self.omega_0 * self.linear(x))
 
 
@@ -94,23 +60,18 @@ class SirenSensNet(nn.Module, IGenerator):
         hidden_layers: int = 4,
         first_omega_0: float = 30.0,
         hidden_omega_0: float = 30.0,
-        **kwargs: Any,
+        in_features: int | None = None,
+        out_features: int | None = None,
     ):
-        """__init__.
-
+        """
         Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            hidden_features (int): Description.
-            hidden_layers (int): Description.
-            first_omega_0 (float): Description.
-            hidden_omega_0 (float): Description.
-            **kwargs: Extra IGenerator interface requirements.
+            in_features: First-layer input width; defaults to ``in_channels``.
+            out_features: Output width; defaults to ``out_channels``.
         """
         super().__init__()
         self._name = "siren_sens_net"
-        self.in_features = kwargs.get("in_features", in_channels)
-        self.out_features = kwargs.get("out_features", out_channels)
+        self.in_features = in_channels if in_features is None else in_features
+        self.out_features = out_channels if out_features is None else out_features
 
         self.net = nn.Sequential()
 
@@ -146,31 +107,14 @@ class SirenSensNet(nn.Module, IGenerator):
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return self._name
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
         # input is (N, 2), output is two tensors of (N, num_coils)
         # We return the shape of the concatenated (Real, Imaginary) output for standard interface
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         return input_shape[:-1] + (self.out_features,)
 
     def generate(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
@@ -184,19 +128,6 @@ class SirenSensNet(nn.Module, IGenerator):
             coords: Tensor of shape (..., 2) representing (x, y) coordinates with requires_grad=True.
         Returns:
             Real and Imaginary parts, each of shape (..., num_coils).
-
-        forward method for SirenSensNet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            coords (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
         """
         # coords usually (N, 2)
         out = self.net(coords)

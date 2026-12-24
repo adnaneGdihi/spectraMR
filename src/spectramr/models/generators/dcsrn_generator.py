@@ -25,13 +25,6 @@ class DenseBlock3D(nn.Module):
     """Dense block for 3D feature extraction."""
 
     def __init__(self, in_channels: int, growth_rate: int, num_layers: int = 4):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            growth_rate (int): Description.
-            num_layers (int): Description.
-        """
         super().__init__()
         self.num_layers = num_layers
         self.layers = nn.ModuleList()
@@ -40,25 +33,6 @@ class DenseBlock3D(nn.Module):
             self.layers.append(DenseLayer3D(in_channels + i * growth_rate, growth_rate))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for DenseBlock3D.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         features = [x]
         for layer in self.layers:
             new_features = layer(torch.cat(features, 1))
@@ -70,12 +44,6 @@ class DenseLayer3D(nn.Module):
     """Single dense layer with bottleneck and compression."""
 
     def __init__(self, in_channels: int, growth_rate: int):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            growth_rate (int): Description.
-        """
         super().__init__()
 
         self.bn1 = nn.BatchNorm3d(in_channels)
@@ -84,25 +52,6 @@ class DenseLayer3D(nn.Module):
         self.conv2 = nn.Conv3d(4 * growth_rate, growth_rate, 3, padding=1, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for DenseLayer3D.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         out = self.conv1(F.relu(self.bn1(x)))
         out = self.conv2(F.relu(self.bn2(out)))
         return out
@@ -112,12 +61,6 @@ class SEBlock3D(nn.Module):
     """Squeeze-and-Excitation block for 3D."""
 
     def __init__(self, channels: int, reduction: int = 16):
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            reduction (int): Description.
-        """
         super().__init__()
         self.avg_pool = nn.AdaptiveAvgPool3d(1)
         self.fc = nn.Sequential(
@@ -128,25 +71,6 @@ class SEBlock3D(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for SEBlock3D.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         b, c, _, _, _ = x.size()
         y = self.avg_pool(x).view(b, c)
         y = self.fc(y).view(b, c, 1, 1, 1)
@@ -157,13 +81,6 @@ class ResidualBlock3D(nn.Module):
     """Residual block with dense connections and SE attention."""
 
     def __init__(self, channels: int, growth_rate: int = 32, num_dense_layers: int = 4):
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            growth_rate (int): Description.
-            num_dense_layers (int): Description.
-        """
         super().__init__()
 
         self.dense_block = DenseBlock3D(channels, growth_rate, num_dense_layers)
@@ -178,25 +95,6 @@ class ResidualBlock3D(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for ResidualBlock3D.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         residual = x
         out = self.dense_block(x)
         out = self.se_block(out)
@@ -222,17 +120,6 @@ class DCSRNGenerator(BaseGenerator):
         scale_factor: int = 2,
         output_activation: nn.Module | None = None,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            num_blocks (int): Description.
-            growth_rate (int): Description.
-            num_dense_layers (int): Description.
-            scale_factor (int): Description.
-            output_activation (Optional[nn.Module]): Description.
-        """
         super().__init__(in_channels, out_channels)
 
         self.in_channels = in_channels
@@ -282,11 +169,6 @@ class DCSRNGenerator(BaseGenerator):
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "DCSRNGenerator"
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:

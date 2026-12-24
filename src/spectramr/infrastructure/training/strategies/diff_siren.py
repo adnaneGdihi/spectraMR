@@ -2,10 +2,18 @@ from typing import ClassVar
 
 import torch
 
+from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.models.capabilities import StrategyCapabilities
 from spectramr.models.losses.computers import UnifiedReconstructionLossComputer
 from spectramr.models.losses.cross_contrast_losses import LNCCLoss
+
+# Fixed constants, not knobs: no config schema field carries them, so a YAML key could
+# not reach them. The reconstruction term needs no factor; the computer weights it.
+CURRICULUM_SWITCH_EPOCH = 10
+LAMBDA_PDE = 1e-3
+LAMBDA_LNCC = 0.1
 
 
 class DIFFSirenStrategy(BaseTrainingStrategy):
@@ -20,7 +28,16 @@ class DIFFSirenStrategy(BaseTrainingStrategy):
         blocks down into the SIREN coordinates.
     """
 
+    capabilities = StrategyCapabilities(
+        paradigm="diff_siren",
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
+    )
+
+    #: Validation is one ``generator(x)`` forward graded as an image, which this family runs.
+    inference_family: ClassVar[str | None] = "reconstruction"
+
     forwards_loss_components: ClassVar[bool] = True
+    objective_needs_input_grad: ClassVar[bool] = True  # Laplacian of S w.r.t. coordinates
 
     def __init__(self, env=None, device=None, **kwargs):
         """Initialize DIFFSirenStrategy.
@@ -32,17 +49,8 @@ class DIFFSirenStrategy(BaseTrainingStrategy):
         """
         super().__init__(env=env, device=device, **kwargs)
 
-        # Strategy specific flags
-        self.curriculum_switch_epoch = getattr(self.config.training, "curriculum_switch_epoch", 10)
-
-        # Safely access loss config attributes with fallbacks
-        pinn_config = getattr(self.config, "losses", None)
-        pinn_sub = getattr(pinn_config, "pinn", None) if pinn_config else None
-        recon_sub = getattr(pinn_config, "reconstruction", None) if pinn_config else None
-
-        self.lambda_bound = getattr(pinn_sub, "lambda_bound", 1.0) if pinn_sub else 1.0
-        self.lambda_pde = getattr(pinn_sub, "lambda_laplacian", 1e-3) if pinn_sub else 1e-3
-        self.lambda_img = getattr(recon_sub, "lambda_l1", 1.0) if recon_sub else 1.0
+        self.curriculum_switch_epoch = CURRICULUM_SWITCH_EPOCH
+        self.lambda_pde = LAMBDA_PDE
 
         # Models
         self.model = self.env.generator
@@ -55,25 +63,18 @@ class DIFFSirenStrategy(BaseTrainingStrategy):
         # Paradigm-specific losses (LNCC is cross-contrast, not standard reconstruction)
         self.lncc = LNCCLoss(window_size=9)
 
-        # Determine current stage (handled in _on_epoch_start or manually)
+        # Determine current stage (set in on_epoch_start)
         self.is_stage_2 = False
 
-    def _on_epoch_start(self, epoch: int):
-        """Handle Curriculum Switch at the epoch boundary."""
-        if epoch >= self.curriculum_switch_epoch and not self.is_stage_2:
-            self.logger.info(f"--- STAGE 2 INITIATED at Epoch {epoch} ---")
-            self.logger.info("Unfreezing VarNet cascades. Enabling End-to-End Image Gradients.")
-            self.is_stage_2 = True
-
-            # Ensure VarNet is unfrozen
-            for param in self.model.cascades.parameters():
-                param.requires_grad = True
-
-        elif epoch < self.curriculum_switch_epoch and self.is_stage_2:
-            # Revert if needed
-            self.is_stage_2 = False
-            for param in self.model.cascades.parameters():
-                param.requires_grad = False
+    def on_epoch_start(self, epoch: int) -> None:
+        """Stage 1 trains with the VarNet cascades frozen; stage 2 unfreezes them."""
+        super().on_epoch_start(epoch)
+        stage_2 = epoch >= self.curriculum_switch_epoch
+        if stage_2 and not self.is_stage_2:
+            self.logging_service.log_info(f"DIFF-SIREN stage 2 at epoch {epoch}: cascades unfrozen")
+        self.is_stage_2 = stage_2
+        for param in self.model.cascades.parameters():
+            param.requires_grad = stage_2
 
     def _compute_laplacian_loss(self, siren_model):
         """PINN Laplacian Loss: enforces \\nabla^2 S = 0 on random internal coords."""
@@ -152,7 +153,7 @@ class DIFFSirenStrategy(BaseTrainingStrategy):
         # to a plain reconstruction on any error while smoke still PASSed
         # (pitfalls #9/#16). Let a genuine failure surface.
         loss_lncc = self.lncc(pred, target_batch)
-        losses["loss_lncc"] = loss_lncc * 0.1
+        losses["loss_lncc"] = loss_lncc * LAMBDA_LNCC
 
         # PDE regularization if SIREN module exists (paradigm-specific physics).
         # Same rule: a failing SIREN Laplacian must raise, not vanish silently.
@@ -161,9 +162,7 @@ class DIFFSirenStrategy(BaseTrainingStrategy):
             losses["loss_pde"] = loss_pde * self.lambda_pde
 
         # Total loss
-        g_total = self.lambda_img * loss_recon + losses.get(
-            "loss_lncc", torch.tensor(0.0, device=self.device)
-        )
+        g_total = loss_recon + losses["loss_lncc"]
         if "loss_pde" in losses:
             g_total = g_total + losses["loss_pde"]
 

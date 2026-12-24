@@ -21,14 +21,12 @@ from .wav_kan import WavKANConv1DLayer, WavKANConv2DLayer, WavKANConv3DLayer
 class MoEKANConvBase(nn.Module):
     """Call a Sparsely gated mixture of experts layer with 1-layer Feed-Forward networks as experts.
 
-    Args:
     input_size: integer - size of the input
     output_size: integer - size of the input
     num_experts: an integer - number of experts
     hidden_size: an integer - hidden size of the experts
     noisy_gating: a boolean
     k: an integer - how many experts to use for each batch element
-
     """
 
     def __init__(
@@ -44,19 +42,6 @@ class MoEKANConvBase(nn.Module):
         padding=1,
         **kan_kwargs,
     ):
-        """__init__.
-
-        Args:
-            conv_class (Any): Description.
-            input_size (Any): Description.
-            output_size (Any): Description.
-            num_experts (Any): Description.
-            noisy_gating (Any): Description.
-            k (Any): Description.
-            kernel_size (Any): Description.
-            stride (Any): Description.
-            padding (Any): Description.
-        """
         super().__init__()
         self.noisy_gating = noisy_gating
         self.num_experts = num_experts
@@ -136,12 +121,9 @@ class MoEKANConvBase(nn.Module):
         Epsilons added for numerical stability.
         Returns 0 for an empty Tensor.
 
-        Args:
         x: a `Tensor`.
 
-        Returns:
         a `Scalar`.
-
         """
         eps = 1e-10
         # if only num_experts = 1
@@ -154,12 +136,9 @@ class MoEKANConvBase(nn.Module):
         """Compute the true load per expert, given the gates.
         The load is the number of examples for which the corresponding gate is >0.
 
-        Args:
         gates: a `Tensor` of shape [batch_size, n]
 
-        Returns:
         a float32 `Tensor` of shape [n]
-
         """
         return (gates > 0).sum(0)
 
@@ -177,16 +156,13 @@ class MoEKANConvBase(nn.Module):
         In the case of no noise, pass in None for noise_stddev, and the result will
         not be differentiable.
 
-        Args:
         clean_values: a `Tensor` of shape [batch, n].
         noisy_values: a `Tensor` of shape [batch, n].  Equal to clean values plus
           normally distributed noise with standard deviation noise_stddev.
         noise_stddev: a `Tensor` of shape [batch, n], or None
         noisy_top_values: a `Tensor` of shape [batch, m].
            "values" Output of tf.top_k(noisy_top_values, m).  m >= k+1
-        Returns:
         a `Tensor` of shape [batch, n].
-
         """
         batch = clean_values.size(0)
         m = noisy_top_values.size(1)
@@ -256,30 +232,14 @@ class MoEKANConvBase(nn.Module):
         return gates, load
 
     def forward(self, x, train=True, loss_coef=1e-02):
-        """Args:
+        """
         x: tensor shape [batch_size, input_size]
         train: a boolean scalar.
         loss_coef: a scalar - multiplier on load-balancing losses
-        Returns:
         y: a tensor with shape [batch_size, output_size].
         extra_training_loss: a scalar.  This should be added into the overall
         training loss of the model.  The backpropagation of this loss
-        encourages all experts to be approximately equally used across a batch.
-
-        forward method for MoEKANConvBase.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            train (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            loss_coef (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        encourages all experts to be approximately equally used across a batch."""
         gate_x = torch.flatten(self.avgpool(x), 1)
         gates, load = self.noisy_top_k_gating(gate_x, self.training)
         # calculate importance loss
@@ -310,18 +270,6 @@ class MoEKALNConv2DLayer(MoEKANConvBase):
         padding=1,
         **kan_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_size (Any): Description.
-            output_size (Any): Description.
-            num_experts (Any): Description.
-            noisy_gating (Any): Description.
-            k (Any): Description.
-            kernel_size (Any): Description.
-            stride (Any): Description.
-            padding (Any): Description.
-        """
         super().__init__(
             KALNConv2DLayer,
             input_size,
@@ -351,18 +299,6 @@ class MoEKALNConv1DLayer(MoEKANConvBase):
         padding=1,
         **kan_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_size (Any): Description.
-            output_size (Any): Description.
-            num_experts (Any): Description.
-            noisy_gating (Any): Description.
-            k (Any): Description.
-            kernel_size (Any): Description.
-            stride (Any): Description.
-            padding (Any): Description.
-        """
         super().__init__(
             KALNConv1DLayer,
             input_size,
@@ -392,18 +328,6 @@ class MoEKALNConv3DLayer(MoEKANConvBase):
         padding=1,
         **kan_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_size (Any): Description.
-            output_size (Any): Description.
-            num_experts (Any): Description.
-            noisy_gating (Any): Description.
-            k (Any): Description.
-            kernel_size (Any): Description.
-            stride (Any): Description.
-            padding (Any): Description.
-        """
         super().__init__(
             KALNConv3DLayer,
             input_size,
@@ -433,18 +357,6 @@ class MoEKANConv2DLayer(MoEKANConvBase):
         padding=1,
         **kan_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_size (Any): Description.
-            output_size (Any): Description.
-            num_experts (Any): Description.
-            noisy_gating (Any): Description.
-            k (Any): Description.
-            kernel_size (Any): Description.
-            stride (Any): Description.
-            padding (Any): Description.
-        """
         super().__init__(
             KANConv2DLayer,
             input_size,
@@ -474,18 +386,6 @@ class MoEKAGNConv1DLayer(MoEKANConvBase):
         padding=1,
         **kan_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_size (Any): Description.
-            output_size (Any): Description.
-            num_experts (Any): Description.
-            noisy_gating (Any): Description.
-            k (Any): Description.
-            kernel_size (Any): Description.
-            stride (Any): Description.
-            padding (Any): Description.
-        """
         super().__init__(
             KAGNConv1DLayerV2,
             input_size,
@@ -515,18 +415,6 @@ class MoEKAGNConv3DLayer(MoEKANConvBase):
         padding=1,
         **kan_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_size (Any): Description.
-            output_size (Any): Description.
-            num_experts (Any): Description.
-            noisy_gating (Any): Description.
-            k (Any): Description.
-            kernel_size (Any): Description.
-            stride (Any): Description.
-            padding (Any): Description.
-        """
         super().__init__(
             KAGNConv3DLayerV2,
             input_size,
@@ -556,18 +444,6 @@ class MoEKAGNConv2DLayer(MoEKANConvBase):
         padding=1,
         **kan_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_size (Any): Description.
-            output_size (Any): Description.
-            num_experts (Any): Description.
-            noisy_gating (Any): Description.
-            k (Any): Description.
-            kernel_size (Any): Description.
-            stride (Any): Description.
-            padding (Any): Description.
-        """
         super().__init__(
             KAGNConv2DLayerV2,
             input_size,
@@ -597,18 +473,6 @@ class MoEKANConv1DLayer(MoEKANConvBase):
         padding=1,
         **kan_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_size (Any): Description.
-            output_size (Any): Description.
-            num_experts (Any): Description.
-            noisy_gating (Any): Description.
-            k (Any): Description.
-            kernel_size (Any): Description.
-            stride (Any): Description.
-            padding (Any): Description.
-        """
         super().__init__(
             KANConv1DLayer,
             input_size,
@@ -638,18 +502,6 @@ class MoEKANConv3DLayer(MoEKANConvBase):
         padding=1,
         **kan_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_size (Any): Description.
-            output_size (Any): Description.
-            num_experts (Any): Description.
-            noisy_gating (Any): Description.
-            k (Any): Description.
-            kernel_size (Any): Description.
-            stride (Any): Description.
-            padding (Any): Description.
-        """
         super().__init__(
             KANConv3DLayer,
             input_size,
@@ -679,18 +531,6 @@ class MoEFastKANConv2DLayer(MoEKANConvBase):
         padding=1,
         **kan_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_size (Any): Description.
-            output_size (Any): Description.
-            num_experts (Any): Description.
-            noisy_gating (Any): Description.
-            k (Any): Description.
-            kernel_size (Any): Description.
-            stride (Any): Description.
-            padding (Any): Description.
-        """
         super().__init__(
             FastKANConv2DLayer,
             input_size,
@@ -720,18 +560,6 @@ class MoEFastKANConv1DLayer(MoEKANConvBase):
         padding=1,
         **kan_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_size (Any): Description.
-            output_size (Any): Description.
-            num_experts (Any): Description.
-            noisy_gating (Any): Description.
-            k (Any): Description.
-            kernel_size (Any): Description.
-            stride (Any): Description.
-            padding (Any): Description.
-        """
         super().__init__(
             FastKANConv1DLayer,
             input_size,
@@ -761,18 +589,6 @@ class MoEFastKANConv3DLayer(MoEKANConvBase):
         padding=1,
         **kan_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_size (Any): Description.
-            output_size (Any): Description.
-            num_experts (Any): Description.
-            noisy_gating (Any): Description.
-            k (Any): Description.
-            kernel_size (Any): Description.
-            stride (Any): Description.
-            padding (Any): Description.
-        """
         super().__init__(
             FastKANConv3DLayer,
             input_size,
@@ -802,18 +618,6 @@ class MoEKACNConv2DLayer(MoEKANConvBase):
         padding=1,
         **kan_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_size (Any): Description.
-            output_size (Any): Description.
-            num_experts (Any): Description.
-            noisy_gating (Any): Description.
-            k (Any): Description.
-            kernel_size (Any): Description.
-            stride (Any): Description.
-            padding (Any): Description.
-        """
         super().__init__(
             KACNConv2DLayer,
             input_size,
@@ -843,18 +647,6 @@ class MoEKACNConv1DLayer(MoEKANConvBase):
         padding=1,
         **kan_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_size (Any): Description.
-            output_size (Any): Description.
-            num_experts (Any): Description.
-            noisy_gating (Any): Description.
-            k (Any): Description.
-            kernel_size (Any): Description.
-            stride (Any): Description.
-            padding (Any): Description.
-        """
         super().__init__(
             KACNConv1DLayer,
             input_size,
@@ -884,18 +676,6 @@ class MoEKACNConv3DLayer(MoEKANConvBase):
         padding=1,
         **kan_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_size (Any): Description.
-            output_size (Any): Description.
-            num_experts (Any): Description.
-            noisy_gating (Any): Description.
-            k (Any): Description.
-            kernel_size (Any): Description.
-            stride (Any): Description.
-            padding (Any): Description.
-        """
         super().__init__(
             KACNConv3DLayer,
             input_size,
@@ -925,18 +705,6 @@ class MoEWavKANConv2DLayer(MoEKANConvBase):
         padding=1,
         **kan_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_size (Any): Description.
-            output_size (Any): Description.
-            num_experts (Any): Description.
-            noisy_gating (Any): Description.
-            k (Any): Description.
-            kernel_size (Any): Description.
-            stride (Any): Description.
-            padding (Any): Description.
-        """
         super().__init__(
             WavKANConv2DLayer,
             input_size,
@@ -966,18 +734,6 @@ class MoEWavKANConv1DLayer(MoEKANConvBase):
         padding=1,
         **kan_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_size (Any): Description.
-            output_size (Any): Description.
-            num_experts (Any): Description.
-            noisy_gating (Any): Description.
-            k (Any): Description.
-            kernel_size (Any): Description.
-            stride (Any): Description.
-            padding (Any): Description.
-        """
         super().__init__(
             WavKANConv1DLayer,
             input_size,
@@ -1007,18 +763,6 @@ class MoEWavKANConv3DLayer(MoEKANConvBase):
         padding=1,
         **kan_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_size (Any): Description.
-            output_size (Any): Description.
-            num_experts (Any): Description.
-            noisy_gating (Any): Description.
-            k (Any): Description.
-            kernel_size (Any): Description.
-            stride (Any): Description.
-            padding (Any): Description.
-        """
         super().__init__(
             WavKANConv3DLayer,
             input_size,
@@ -1048,18 +792,6 @@ class MoEFullBottleneckKAGNConv1DLayer(MoEKANConvBase):
         padding=1,
         **kan_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_size (Any): Description.
-            output_size (Any): Description.
-            num_experts (Any): Description.
-            noisy_gating (Any): Description.
-            k (Any): Description.
-            kernel_size (Any): Description.
-            stride (Any): Description.
-            padding (Any): Description.
-        """
         super().__init__(
             BottleNeckKAGNConv1DLayer,
             input_size,
@@ -1089,18 +821,6 @@ class MoEFullBottleneckKAGNConv3DLayer(MoEKANConvBase):
         padding=1,
         **kan_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_size (Any): Description.
-            output_size (Any): Description.
-            num_experts (Any): Description.
-            noisy_gating (Any): Description.
-            k (Any): Description.
-            kernel_size (Any): Description.
-            stride (Any): Description.
-            padding (Any): Description.
-        """
         super().__init__(
             BottleNeckKAGNConv3DLayer,
             input_size,
@@ -1130,18 +850,6 @@ class MoEFullBottleneckKAGNConv2DLayer(MoEKANConvBase):
         padding=1,
         **kan_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_size (Any): Description.
-            output_size (Any): Description.
-            num_experts (Any): Description.
-            noisy_gating (Any): Description.
-            k (Any): Description.
-            kernel_size (Any): Description.
-            stride (Any): Description.
-            padding (Any): Description.
-        """
         super().__init__(
             BottleNeckKAGNConv2DLayer,
             input_size,

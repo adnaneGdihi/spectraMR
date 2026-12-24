@@ -2,13 +2,6 @@
 # Regenerate ONLY to lower it: python scripts/ci/check_f821_ratchet.py --write
 # Format: count<TAB>path<TAB>name. Counted, not just identified, because
 # identity alone lets a second undefined name land beside a recorded one.
-8	src/spectramr/cli/app.py	torch
-1	src/spectramr/core/metrics/perfusion_metrics.py	batch
-1	src/spectramr/core/metrics/perfusion_metrics.py	time
-1	src/spectramr/core/metrics/spectroscopy_metrics.py	batch
-2	src/spectramr/core/metrics/spectroscopy_metrics.py	freq
-2	src/spectramr/infrastructure/inference/streaming_inference.py	nib
-1	src/spectramr/models/adaptation/meta_tta.py	Callable
 1	src/spectramr/models/diffusion/score_sde/predictor_corrector.py	B
 2	src/spectramr/models/diffusion/score_sde/score_network.py	B
 9	src/spectramr/models/diffusion/score_sde/sde.py	B
@@ -18,11 +11,7 @@
 3	src/spectramr/models/gaussian_splatting/medgs.py	K
 1	src/spectramr/models/geometric/differentiable_slicer.py	Q
 1	src/spectramr/models/inr/local_inr.py	B
-3	src/spectramr/models/losses/contrastive_losses.py	B
-1	src/spectramr/models/model_cards.py	logger
-4	src/spectramr/models/model_compression.py	logger
 1	tests/datasets/test_mocked_dataset_processing.py	mock_brats_sr_png
-1	tests/integration/training/training_resume_test.py	create_mock_training_env
 1	tests/unit/config/test_loss_flag_execution.py	TrainingSettings
 1	tests/unit/hardware/test_amp_scaler.py	generator_resumed
 1	tests/utils/mock_torch.py	np

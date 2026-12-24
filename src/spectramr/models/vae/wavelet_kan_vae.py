@@ -20,13 +20,7 @@ _WAVELET_TYPE = "daubechies"
 class WaveletKANVAE(nn.Module):
     """VAE with Wavelet KAN Encoder/Decoder."""
 
-    def __init__(self, in_channels=1, latent_dim=128, **kwargs):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            latent_dim (Any): Description.
-        """
+    def __init__(self, in_channels=1, latent_dim=128):
         super().__init__()
         # Blueprint: Use Wavelet KAN layers
         self.encoder = nn.Sequential(
@@ -58,38 +52,11 @@ class WaveletKANVAE(nn.Module):
         self._in_channels = in_channels
 
     def reparameterize(self, mu, logvar):
-        """reparameterize.
-
-        Args:
-            mu (Any): Description.
-            logvar (Any): Description.
-        Returns:
-            Any: Description.
-        """
         std = torch.exp(0.5 * logvar)
         eps = torch.randn_like(std)
         return mu + eps * std
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for WaveletKANVAE.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         _orig_size = x.shape[2:]  # Store original spatial size
         flat = self.encoder(x)
         mu_logvar = self.fc_mu_logvar(flat)

@@ -14,7 +14,6 @@ from torch import Tensor
 
 from spectramr.infrastructure.physics.degradations._common import (
     _ensure_complex,
-    readout_offset_px,
 )
 from spectramr.infrastructure.physics.degradations.catalogue.hardware_common import (
     line_taus,
@@ -23,13 +22,18 @@ from spectramr.infrastructure.physics.degradations.catalogue.hardware_common imp
 )
 from spectramr.infrastructure.physics.degradations.catalogue.motion_timing import (
     check_input,
-    run_as_volume,
 )
 from spectramr.infrastructure.physics.degradations.geometry import AcquisitionGeometry
+from spectramr.infrastructure.physics.degradations.native_call import (
+    NativeDomain,
+    call_native,
+    native_axis,
+)
 from spectramr.infrastructure.physics.degradations.volume.motion_schedules import (
     ENCODING_DIMS,
     readout_line_shift,
 )
+from spectramr.infrastructure.physics.digital_twin.image_geometry import readout_offset_px
 from spectramr.infrastructure.physics.fft_ops import fftnc, ifftnc
 
 __all__ = [
@@ -151,13 +155,15 @@ def gradient_delay_volume(
     return ifftnc(fftnc(x, dims=dims) * phase, dims=dims)
 
 
+@native_axis("b0_drift", domain=NativeDomain.COMPLEX, reads_voxel=True)
 def b0_drift_2d(x: Tensor, theta: float, seed: int = 0, *, voxel_mm=None, **kw: Any) -> Tensor:
-    """2-D ``b0_drift`` on ``(B, C, H, W)``: a one-slice ``SLICE_2D`` volume."""
-    return run_as_volume(b0_drift_volume, x, theta, seed, voxel_mm, **kw)
+    """2-D ``b0_drift`` on ``(B, C, H, W)``, run by spectramr_io."""
+    return call_native("b0_drift", x, theta, seed, voxel_mm=voxel_mm, **kw)
 
 
+@native_axis("gradient_delay", domain=NativeDomain.COMPLEX, reads_voxel=True)
 def gradient_delay_2d(
     x: Tensor, theta: float, seed: int = 0, *, voxel_mm=None, **kw: Any
 ) -> Tensor:
-    """2-D ``gradient_delay`` on ``(B, C, H, W)``: a one-slice ``SLICE_2D`` volume."""
-    return run_as_volume(gradient_delay_volume, x, theta, seed, voxel_mm, **kw)
+    """2-D ``gradient_delay`` on ``(B, C, H, W)``, run by spectramr_io."""
+    return call_native("gradient_delay", x, theta, seed, voxel_mm=voxel_mm, **kw)

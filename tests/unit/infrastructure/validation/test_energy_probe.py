@@ -18,6 +18,7 @@ torch = pytest.importorskip("torch")
 nn = torch.nn
 
 from spectramr.infrastructure.validation import energy_probe as ep  # noqa: E402
+from spectramr.models.blocks.attention_plan import AttentionPlan  # noqa: E402
 
 
 # ── toy modules ───────────────────────────────────────────────────────────────
@@ -48,8 +49,17 @@ class _Block(nn.Module):
         return self.attention(x)
 
 
+def _plan(attention: str, block: str, bridge: bool) -> AttentionPlan:
+    return AttentionPlan(attention, "declared", block, "none", bridge, "stub")
+
+
+_NONE_PLAN = _plan("none", "none", False)
+
+
 class _ToyGen(nn.Module):
     """Minimal generator: one hooked ``downs.0.attention`` + a toy ``sample``."""
+
+    attention_plan = _NONE_PLAN
 
     def __init__(self, attention: nn.Module, *, out_scale: float = 1.0, n_steps: int = 4) -> None:
         super().__init__()
@@ -702,6 +712,8 @@ def _process():
 class _NullSpaceGen(nn.Module):
     """Refuses without a mask, as the two null-space attention blocks do."""
 
+    attention_plan = _NONE_PLAN
+
     def __init__(self, process=None) -> None:
         super().__init__()
         self.kspace_process = process
@@ -777,7 +789,7 @@ def test_stashed_mask_opens_the_generators_mask_scope():
         kspace_log_scaled=False,
         condition_with_smaps=False,
         timesteps=4,
-        backbone_type="complex_unet",
+        backbone={"type": "complex_unet"},
         force_pure_kspace=True,
     ).eval()
     mask = torch.zeros(1, 1, 32, 32)
@@ -818,3 +830,104 @@ def test_probe_arm_supplies_the_mask_to_a_null_space_arm(monkeypatch):
 
     assert gen.seen and all(m.shape == (2, 1, 64, 64) for m in gen.seen)
     assert gen._current_mask is None, "the stash is restored after the probe"
+
+
+def test_trajectory_hands_a_noise_unit_arm_its_sigma():
+    """PLANTED: without it a network_kspace_units arm's sample() raises for want of sigma."""
+    model = _LadderGen(_Gain(1.0), _process())
+    _run_traj(model)
+    assert "measurement_noise_sigma" not in model.calls[0]
+
+    model = _LadderGen(_Gain(1.0), _process())
+    model.seat_plan = ("noise_log1p",)
+    model.dc_noise_sigma_source = "whitened"
+    _run_traj(model)
+    assert torch.equal(model.calls[0]["measurement_noise_sigma"], torch.ones(1))
+
+
+# ── bridge_only: identity blocks, a built bridge (2026-11-20) ────────────────
+class _BridgeGen(_LadderGen):
+    """Identity block sites, as ``none`` and ``bridge_only`` build, plus the bridge attention."""
+
+    def __init__(self, process) -> None:
+        from spectramr.models.blocks.attention import PhaseSafeDualAttention
+
+        super().__init__(nn.Identity(), process)
+        self.phase_safe_attention = PhaseSafeDualAttention(in_channels=1, num_heads=1)
+
+
+def _attn_config(attention_type: str):
+    config = _traj_config()
+    config.model.model_kwargs = {**config.model.model_kwargs, "attention_type": attention_type}
+    return config
+
+
+def test_a_bridge_only_arm_is_probed_and_its_bridge_gate_is_read(monkeypatch):
+    model = _BridgeGen(_process())
+    model.attention_plan = _plan("bridge_only", "none", True)
+    monkeypatch.setattr(ep, "build_probe_model", lambda config, device: model)
+    report = ep.probe_arm(
+        _attn_config("bridge_only"), "cpu", scales=[1.0], phase_perturb=False, trajectory=False
+    )
+    assert report.worst_rho is None and report.rho_growth is None, "no block gain to rank"
+    assert report.bridge_gamma == float(model.phase_safe_attention.gamma.detach()) == 0.0
+
+
+def test_an_attention_type_that_builds_blocks_still_refuses_zero_hooks(monkeypatch):
+    """Planted violation: a block-building attention_type over identity sites is a facade."""
+    model = _BridgeGen(_process())
+    model.attention_plan = _plan("channel", "channel", True)
+    monkeypatch.setattr(ep, "build_probe_model", lambda config, device: model)
+    with pytest.raises(ValueError, match="facade"):
+        ep.probe_arm(_attn_config("channel"), "cpu", scales=[1.0], phase_perturb=False, trajectory=False)
+
+
+def test_the_bridge_only_arm_built_on_meta_hooks_no_block_and_holds_one_bridge():
+    """The real arm's module tree, no weights allocated: identity sites, one gated bridge."""
+    import pathlib
+
+    from spectramr.config.settings import TrainingSettings
+    from spectramr.models.blocks.attention import PhaseSafeDualAttention
+
+    arm = pathlib.Path(__file__).resolve().parents[4] / (
+        "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0_attn_bridge_only.yaml"
+    )
+    config = TrainingSettings.from_yaml(arm)
+    assert config.model.model_kwargs["attention_type"] == "bridge_only"
+    with torch.device("meta"):
+        model = ep.build_probe_model(config, "meta")
+    handles, _ = ep.register_energy_hooks(model)
+    for handle in handles:
+        handle.remove()
+    sites = [m for n, m in model.named_modules() if n.split(".")[-1] == "attention"]
+    assert sites and all(isinstance(m, nn.Identity) for m in sites) and not handles
+    assert model.attention_plan.block == "none" and model.attention_plan.bridge
+    assert ep.facade_defect(model.attention_plan, len(handles)) is None
+    planted = _plan("channel", "channel", True)  # a block type over identity sites
+    assert ep.facade_defect(planted, len(handles)) is not None
+    bridges = [m for m in model.modules() if isinstance(m, PhaseSafeDualAttention)]
+    assert len(bridges) == 1 and bridges[0].gamma.shape == (1,)
+
+
+class _DeclaresGeneratorDc(nn.Module):
+    def forward(self, x, timesteps=None, generator_dc=True):
+        return x
+
+
+class _Wrapper(nn.Module):
+    """Hides the inner signature behind ``forward(*args, **kwargs)`` as DDP and compile do."""
+
+    def __init__(self, module):
+        super().__init__()
+        self.module = module
+
+    def forward(self, *args, **kwargs):
+        return self.module(*args, **kwargs)
+
+
+def test_bare_forward_kwargs_reads_the_signature_beneath_a_wrapper():
+    inner = _DeclaresGeneratorDc()
+    assert ep.bare_forward_kwargs(inner) == {"generator_dc": False}
+    assert ep.bare_forward_kwargs(_Wrapper(inner)) == {"generator_dc": False}
+    assert ep.bare_forward_kwargs(_Wrapper(_Wrapper(inner))) == {"generator_dc": False}
+    assert ep.bare_forward_kwargs(_Wrapper(nn.Identity())) == {}

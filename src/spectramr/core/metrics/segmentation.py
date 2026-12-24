@@ -4,46 +4,42 @@ Provides evaluation metrics for segmentation tasks, including Dice score
 Jaccard index (IoU), and pixel-level accuracy/precision/recall.
 """
 
+import importlib.util
+from types import ModuleType
+from typing import Any
+
 import torch
 
-try:  # optional in degraded cluster envs (a REQUIRED dep in pyproject)
-    from sklearn.metrics import (
-        accuracy_score,
-        f1_score,
-        jaccard_score,
-        precision_score,
-        recall_score,
-    )
-
-    SKLEARN_AVAILABLE = True
-except ImportError:  # pragma: no cover - exercised only without sklearn
-    accuracy_score = f1_score = jaccard_score = None  # type: ignore[assignment]
-    precision_score = recall_score = None  # type: ignore[assignment]
-    SKLEARN_AVAILABLE = False
+# Presence only: importing sklearn.metrics (+ pandas, ~1 s) is deferred to first use,
+# because the metric-registry walk imports this module on every launch.
+SKLEARN_AVAILABLE = importlib.util.find_spec("sklearn") is not None
 
 
-def _require_sklearn() -> None:
-    """Raise a clear error when a metric is USED without scikit-learn.
+def _require_sklearn() -> ModuleType:
+    """Return ``sklearn.metrics``, raising a clear error when scikit-learn is unusable.
 
     scikit-learn is a REQUIRED dependency in pyproject; this guard only
     fires in a degraded cluster env. Raising at use-time (not import-time)
     keeps the module importable so walk-discovery still fires the rest of
     the metric registrations.
     """
+    message = "This segmentation metric requires scikit-learn (pip install scikit-learn)."
     if not SKLEARN_AVAILABLE:
-        raise ImportError(
-            "This segmentation metric requires scikit-learn (pip install scikit-learn)."
-        )
+        raise ImportError(message)
+    try:
+        return importlib.import_module("sklearn.metrics")
+    except ImportError as exc:
+        raise ImportError(f"{message} Import failed: {exc!r}") from exc
 
 
-def dice_score(y_true, y_pred, average="binary"):
+def dice_score(y_true: Any, y_pred: Any, average: str = "binary") -> Any:
     """Compute Dice score (F1 score for segmentation)."""
-    _require_sklearn()
+    skm = _require_sklearn()
     if average == "binary":
-        return f1_score(y_true, y_pred, average="binary")
+        return skm.f1_score(y_true, y_pred, average="binary")
     if average == "macro":
-        return f1_score(y_true, y_pred, average="macro")
-    return f1_score(y_true, y_pred, average=average)
+        return skm.f1_score(y_true, y_pred, average="macro")
+    return skm.f1_score(y_true, y_pred, average=average)
 
 
 class SegmentationEvaluator:
@@ -59,8 +55,7 @@ class SegmentationEvaluator:
     """
 
     def __init__(self, num_classes: int = 2, ignore_index: int | None = -1):
-        """__init__.
-
+        """
         Args:
             num_classes (int): Number of segmentation classes
                 (binary → 2; otherwise > 2 enables ``*_macro`` outputs).
@@ -85,7 +80,7 @@ class SegmentationEvaluator:
             Dictionary of evaluation metrics
 
         """
-        _require_sklearn()
+        skm = _require_sklearn()
 
         # Convert logits to predictions if needed
         if pred.dim() == 4:
@@ -110,40 +105,40 @@ class SegmentationEvaluator:
         results = {}
 
         # Overall accuracy
-        results["accuracy"] = accuracy_score(target_np, pred_np)
+        results["accuracy"] = skm.accuracy_score(target_np, pred_np)
 
         # Per-class metrics
         if self.num_classes > 2:
-            results["precision_macro"] = precision_score(
+            results["precision_macro"] = skm.precision_score(
                 target_np,
                 pred_np,
                 average="macro",
                 zero_division=0,
             )
-            results["recall_macro"] = recall_score(
+            results["recall_macro"] = skm.recall_score(
                 target_np,
                 pred_np,
                 average="macro",
                 zero_division=0,
             )
-            results["f1_macro"] = f1_score(
+            results["f1_macro"] = skm.f1_score(
                 target_np,
                 pred_np,
                 average="macro",
                 zero_division=0,
             )
         else:
-            results["precision"] = precision_score(target_np, pred_np, zero_division=0)
-            results["recall"] = recall_score(target_np, pred_np, zero_division=0)
-            results["f1"] = f1_score(target_np, pred_np, zero_division=0)
+            results["precision"] = skm.precision_score(target_np, pred_np, zero_division=0)
+            results["recall"] = skm.recall_score(target_np, pred_np, zero_division=0)
+            results["f1"] = skm.f1_score(target_np, pred_np, zero_division=0)
 
         # Dice score (F1 score for segmentation)
         if self.num_classes == 2:
             results["dice"] = dice_score(target_np, pred_np)
-            results["jaccard"] = jaccard_score(target_np, pred_np)
+            results["jaccard"] = skm.jaccard_score(target_np, pred_np)
         else:
             results["dice_macro"] = dice_score(target_np, pred_np, average="macro")
-            results["jaccard_macro"] = jaccard_score(
+            results["jaccard_macro"] = skm.jaccard_score(
                 target_np,
                 pred_np,
                 average="macro",

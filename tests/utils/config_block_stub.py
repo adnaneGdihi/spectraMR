@@ -104,9 +104,7 @@ def flat_to_canonical(block: str) -> dict[str, tuple[str, ...]]:
         canonical = record.canonical
         if not canonical.startswith(prefix):
             continue
-        rest = tuple(canonical[len(prefix) :].split("."))
-        if len(rest) >= 2:
-            out[leaf] = rest
+        out[leaf] = tuple(canonical[len(prefix) :].split("."))
     return out
 
 
@@ -144,7 +142,11 @@ def block_stub(block: str, **kwargs: Any) -> Any:
     direct: dict[str, Any] = {}
     for key, value in kwargs.items():
         if key in routes:
-            obj = _nested_update(obj, routes[key], value, block=block)
+            path = routes[key]
+            if len(path) == 1:
+                obj = obj.model_copy(update={path[0]: value})
+            else:
+                obj = _nested_update(obj, path, value, block=block)
         else:
             direct[key] = value
 

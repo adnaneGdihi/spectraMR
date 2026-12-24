@@ -2,9 +2,9 @@
 
 Validates:
 - Shape correctness (output matches input shape)
-- O(N) linear attention (no O(N²) memory allocation)
+- Softmax attention over the 32x32 bottleneck token count
 - Orthogonal weight parameterization (energy conservation)
-- Phase safety (magnitude-only Q/K routing)
+- Gradients reach both inputs
 """
 
 import torch
@@ -61,8 +61,8 @@ class TestCrossContrastOLMPA:
             q_product, identity, atol=1e-5
         ), "W_q is not orthogonally parametrized"
 
-    def test_no_gradient_through_magnitude(self) -> None:
-        """Q/K magnitudes should not backprop phase gradients."""
+    def test_gradient_reaches_both_inputs(self) -> None:
+        """Target and reference both receive a gradient through the block."""
         B, N, C = 1, 64, 4
         olmpa = CrossContrastOLMPA(in_channels=C, num_contrasts=1, phase_safe_dim=16)
 
@@ -77,20 +77,12 @@ class TestCrossContrastOLMPA:
         assert target.grad is not None
         assert ref.grad is not None
 
-    def test_linear_complexity_no_n_squared_matrix(self) -> None:
-        """Verify no N×N attention matrix is created (O(N) not O(N²)).
-
-        We do this by running with a large N and checking it doesn't OOM
-        on CPU (which would happen with a 65536×65536 float32 matrix).
-        """
-        B, N, C = 1, 65536, 8  # Full 256×256 unpatched
+    def test_runs_at_the_bottleneck_token_count(self) -> None:
+        """32 x 32 = 1,024 bins, the bottleneck of a 256 x 256 input."""
+        B, N, C = 1, 1024, 8
         olmpa = CrossContrastOLMPA(in_channels=C, num_contrasts=1, phase_safe_dim=128)
 
-        target = torch.randn(B, N, C)
-        ref = torch.randn(B, N, C)
-
-        # This should NOT OOM — O(N²) would need ~17GB for N=65536
-        out = olmpa(target, ref)
+        out = olmpa(torch.randn(B, N, C), torch.randn(B, N, C))
         assert out.shape == (B, N, C)
 
     def test_value_projection_preserves_channels(self) -> None:

@@ -235,4 +235,3 @@ def test_gsure_registered_under_canonical_and_alias() -> None:
     from spectramr.models.losses.registry import LossRegistry, list_available
 
     assert "gsure_kspace" in list_available()
-    assert LossRegistry.create("ncchi_gsure", sigma=0.1).__class__.__name__ == "GSUREKspaceLoss"

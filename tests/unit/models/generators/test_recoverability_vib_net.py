@@ -9,7 +9,7 @@ from spectramr.models.generators.recoverability_vib_net import RecoverabilityVIB
 
 
 def _net(**kw) -> RecoverabilityVIBNet:
-    return RecoverabilityVIBNet(width=24, latent_channels=8, n_downsample=2, **kw)
+    return RecoverabilityVIBNet(width=24, latent_channels=8, num_downsample=2, **kw)
 
 
 def test_encode_decode_shapes() -> None:
@@ -49,8 +49,8 @@ def test_rejects_complex_and_multichannel() -> None:
 
 
 def test_rejects_invalid_construction() -> None:
-    with pytest.raises(ValueError, match="n_downsample"):
-        RecoverabilityVIBNet(n_downsample=0)
+    with pytest.raises(ValueError, match="num_downsample"):
+        RecoverabilityVIBNet(num_downsample=0)
     with pytest.raises(ValueError, match="latent_channels"):
         RecoverabilityVIBNet(latent_channels=0)
 

@@ -10,7 +10,6 @@ from spectramr.models.generators.crm_mamba_generator import (
     _broadcast_parents,
     _pool_children,
 )
-from spectramr.models.registry import is_strict_kwargs
 
 BATCH, H, W = 2, 8, 8
 D_MODEL, LAYERS, D_STATE = 16, 2, 4
@@ -87,10 +86,3 @@ def test_odd_grid_raises(input_2d):
 def test_unknown_conditioning_site_raises():
     with pytest.raises(ValueError, match="conditioning_site"):
         _model(conditioning_site="cross_attention")
-
-
-def test_crm_mamba_is_registered_strict():
-    from spectramr.models.init_registry import populate_model_registry
-
-    populate_model_registry()
-    assert is_strict_kwargs("crm_mamba")

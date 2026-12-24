@@ -49,18 +49,6 @@ class LatentDiscriminator(nn.Module):
         dropout: float = 0.1,
         input_type: str = "vector",  # 'vector' or 'image'
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            latent_dim (int | None): Description.
-            base_channels (int): Description.
-            channel_mult (tuple[int, ...]): Description.
-            num_layers (int): Description.
-            use_spectral_norm (bool): Description.
-            dropout (float): Description.
-            input_type (str): Description.
-        """
         super().__init__()
 
         # Allow callers to specify latent_dim alias for in_channels
@@ -173,20 +161,7 @@ class LatentDiscriminator(nn.Module):
                 or [B, C, H, W] for images
 
         Returns:
-            Discrimination score [B, 1]
-
-        forward method for LatentDiscriminator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Discrimination score [B, 1]"""
         if self.input_type == "vector":
             # For vector inputs with MLP discriminator, no reshaping needed
             pass  # x is already [B, latent_dim]
@@ -233,14 +208,6 @@ class PatchLatentDiscriminator(nn.Module):
         use_spectral_norm: bool = True,
         dropout: float = 0.1,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            base_channels (int): Description.
-            use_spectral_norm (bool): Description.
-            dropout (float): Description.
-        """
         super().__init__()
 
         self.in_channels = in_channels
@@ -315,20 +282,7 @@ class PatchLatentDiscriminator(nn.Module):
             x: Input latent tensor [B, C, H, W]
 
         Returns:
-            Patch discrimination scores [B, 1, H', W']
-
-        forward method for PatchLatentDiscriminator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Patch discrimination scores [B, 1, H', W']"""
         return self.discriminator(x)
 
     def get_parameter_count(self) -> int:
@@ -374,14 +328,6 @@ class MultiScaleLatentDiscriminator(nn.Module):
         num_scales: int = 3,
         use_spectral_norm: bool = True,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            base_channels (int): Description.
-            num_scales (int): Description.
-            use_spectral_norm (bool): Description.
-        """
         super().__init__()
 
         self.num_scales = num_scales
@@ -406,20 +352,7 @@ class MultiScaleLatentDiscriminator(nn.Module):
             x: Input latent tensor [B, C, H, W]
 
         Returns:
-            Tuple of discrimination scores from each scale
-
-        forward method for MultiScaleLatentDiscriminator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, ...]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Tuple of discrimination scores from each scale"""
         outputs = []
         current_x = x
 

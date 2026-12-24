@@ -25,6 +25,7 @@ With ``training.federated_config`` it runs FedAvg / FedBN rounds with per-site D
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
@@ -37,18 +38,27 @@ from spectramr.infrastructure.services.privacy.per_sample_clipping import (
     gradient_surrogate,
     slice_sample,
 )
+from spectramr.infrastructure.services.privacy.rdp_accountant import RDPAccountant
+from spectramr.infrastructure.training.strategies.federated_dp_conformal_config import (
+    configure_from_settings,
+)
 
+from .federated_reconstruction_strategy import FederatedReconstructionStrategy
 from .mixins.dp_mixin import DPMixin
-from .mixins.federated_rounds_mixin import FederatedRoundsMixin
-from .reconstruction import ReconstructionTrainingStrategy
 
 logger = logging.getLogger(__name__)
 
 
-class FederatedDPConformalULFStrategy(
-    FederatedRoundsMixin, DPMixin, ReconstructionTrainingStrategy
-):
+class FederatedDPConformalULFStrategy(FederatedReconstructionStrategy, DPMixin):
     """Federated reconstruction with DP-SGD + post-hoc conformal."""
+
+    capabilities = replace(
+        FederatedReconstructionStrategy.capabilities, paradigm="federated_dp_conformal"
+    )
+    requires_federated_config: ClassVar[bool] = False
+    _fed_accountants: dict[str, RDPAccountant] | None = None
+    _fed_sample_rates: dict[str, float] | None = None
+    validation_feeds_loaded_input: ClassVar[bool] = True  # super().validation_step scores it
 
     # Resolved in _configure_from_settings; plain attrs since a strategy is not an nn.Module.
     _dp_batch_size: int = 4
@@ -70,6 +80,21 @@ class FederatedDPConformalULFStrategy(
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._configure_from_settings()
+
+    def _on_federated_built(self, client_sizes: dict[str, int]) -> None:
+        self._fed_sample_rates = {c: min(self._dp_batch_size / n, 1.0) for c, n in client_sizes.items()}
+        self._fed_accountants = {c: RDPAccountant() for c in client_sizes}
+
+    def _on_federated_client(self, client: str) -> None:
+        if self._dp_enabled:
+            self._accountant = self._fed_accountants[client]
+            self._sample_rate = self._dp_sample_rate = self._fed_sample_rates[client]
+
+    def get_epsilon(self) -> float:
+        """Federated: the largest site budget, since each site's data is protected separately."""
+        if not self._fed_accountants:
+            return super().get_epsilon()
+        return max(a.get_epsilon(delta=self._target_delta) for a in self._fed_accountants.values())
 
     def _resolve_dataset_size(self, priv: PrivacyConfig, data: Any) -> int:
         """DP dataset size: live loader length, else privacy/data ``dataset_size``; else raise."""
@@ -98,70 +123,7 @@ class FederatedDPConformalULFStrategy(
 
     def _configure_from_settings(self) -> None:
         """Read and validate the DP knobs from ``config``; raise rather than default."""
-        config = getattr(self, "config", None)
-        priv = getattr(config, "privacy", None) if config is not None else None
-        data = getattr(config, "data", None) if config is not None else None
-
-        if priv is None:
-            raise ConfigurationError(
-                "FederatedDPConformalULFStrategy requires a `privacy` config "
-                "block (noise_multiplier, max_grad_norm, target_delta). It is "
-                "absent, so DP-SGD cannot be configured; refusing to train a "
-                "DP strategy without a privacy guarantee."
-            )
-        # Coerce a raw mapping (e.g. a caller still passing an untyped dict)
-        # into the typed, range-validated schema. A PrivacyConfig passes
-        # through unchanged.
-        if not isinstance(priv, PrivacyConfig):
-            priv = PrivacyConfig.model_validate(priv)
-
-        nm = priv.noise_multiplier
-        mgn = priv.max_grad_norm
-        delta = priv.target_delta
-        # The sample rate (hence epsilon) depends on the real batch size: never guess it.
-        if data is None:
-            bs = 4
-        else:
-            loader = getattr(data, "loader", None)
-            if loader is None:
-                raise ConfigurationError(
-                    "FederatedDPConformalULFStrategy could not read "
-                    "`data.loader.batch_size` (got "
-                    f"data={type(data).__name__}). The DP sample rate is "
-                    "computed from it, so a substituted default would silently "
-                    "invalidate the reported privacy guarantee."
-                )
-            bs = loader.batch_size
-        self._dp_batch_size = int(bs) if bs and bs >= 1 else 1
-
-        ds = self._resolve_dataset_size(priv, data)
-        sample_rate = max(min(self._dp_batch_size / ds, 1.0), 1e-4)
-        self._dp_dataset_size = ds
-        self._dp_sample_rate = sample_rate
-
-        # Range checks live in configure_dp; let its ValueError propagate so an
-        # invalid budget fails at construction rather than degrading to a
-        # non-private run (no try/except swallow).
-        self.configure_dp(
-            noise_multiplier=nm,
-            max_grad_norm=mgn,
-            sample_rate=sample_rate,
-            target_delta=delta,
-        )
-        self._require_per_sample_compatible_optimisation(config)
-
-        # Stamp the resolved budget into provenance (one-time, structured).
-        logger.info(
-            "[FederatedDPConformalULF] DP configured from config.privacy: "
-            "noise_multiplier=%.4f, max_grad_norm=%.4f, target_delta=%.2e, "
-            "batch_size=%d, dataset_size=%d, sample_rate=%.6f, clipping=per_sample",
-            nm,
-            mgn,
-            delta,
-            self._dp_batch_size,
-            ds,
-            sample_rate,
-        )
+        return configure_from_settings(self)
 
     def _require_per_sample_compatible_optimisation(self, config: Any) -> None:
         """Raise on settings under which per-sample clipping would be silently wrong."""

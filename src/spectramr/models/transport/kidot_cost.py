@@ -42,14 +42,6 @@ class PhysicsOperator(nn.Module):
         downsample_factor: int = 2,
         noise_level: float = 0.05,
     ):
-        """__init__.
-
-        Args:
-            degradation_type (str): Description.
-            blur_sigma (float): Description.
-            downsample_factor (int): Description.
-            noise_level (float): Description.
-        """
         super().__init__()
 
         self.degradation_type = degradation_type
@@ -84,20 +76,7 @@ class PhysicsOperator(nn.Module):
             x: High-quality image [B, C, H, W]
 
         Returns:
-            Degraded image [B, C, H, W]
-
-        forward method for PhysicsOperator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Degraded image [B, C, H, W]"""
         y = x
 
         if self.degradation_type in ("blur", "combined"):
@@ -164,13 +143,6 @@ class KIDOTCost(nn.Module):
         lambda_physics: float = 1.0,
         distance_type: str = "l2",
     ):
-        """__init__.
-
-        Args:
-            physics_operator (Optional[PhysicsOperator]): Description.
-            lambda_physics (float): Description.
-            distance_type (str): Description.
-        """
         super().__init__()
 
         self.physics_op = physics_operator or PhysicsOperator()
@@ -190,21 +162,7 @@ class KIDOTCost(nn.Module):
 
         Returns:
             cost: Total cost scalar
-            breakdown: Dict with individual cost components
-
-        forward method for KIDOTCost.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            source (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, dict]: Dictionary containing tensor outputs.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            breakdown: Dict with individual cost components"""
         # Term 1: Transport distance
         if self.distance_type == "l2":
             transport_cost = F.mse_loss(source, target)

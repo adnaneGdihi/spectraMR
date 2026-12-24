@@ -20,7 +20,7 @@ import torch.nn as nn
 from spectramr.models.diffusion.samplers import register_sampler
 
 
-@register_sampler(name="pula", aliases=["PULA", "PULASampler"])
+@register_sampler(name="pula")
 class PULASampler(nn.Module):
     """Preconditioned Unadjusted Langevin Algorithm (pULA) Sampler.
 
@@ -49,16 +49,6 @@ class PULASampler(nn.Module):
         step_size: float = 1e-5,
         noise_schedule: str = "cosine",
     ):
-        """__init__.
-
-        Args:
-            score_model (nn.Module): Description.
-            forward_op (Optional[Callable]): Description.
-            adjoint_op (Optional[Callable]): Description.
-            num_steps (int): Description.
-            step_size (float): Description.
-            noise_schedule (str): Description.
-        """
         super().__init__()
 
         self.score_model = score_model
@@ -112,13 +102,6 @@ class PULASampler(nn.Module):
 
             # A^H A v + reg * v
             def matvec(u):
-                """matvec.
-
-                Args:
-                    u (Any): Description.
-                Returns:
-                    Any: Description.
-                """
                 if self.forward_op is not None and self.adjoint_op is not None:
                     return self.adjoint_op(self.forward_op(u)) + reg * u
                 return reg * u  # Identity if no operator
@@ -228,7 +211,7 @@ class PULASampler(nn.Module):
         return x
 
 
-@register_sampler(name="mcg", aliases=["MCG", "MCGSampler"])
+@register_sampler(name="mcg")
 class MCGSampler(nn.Module):
     """Manifold Constrained Gradient (MCG) Sampler.
 
@@ -255,15 +238,6 @@ class MCGSampler(nn.Module):
         num_steps: int = 1000,
         mcg_weight: float = 1.0,
     ):
-        """__init__.
-
-        Args:
-            score_model (nn.Module): Description.
-            forward_op (Optional[Callable]): Description.
-            adjoint_op (Optional[Callable]): Description.
-            num_steps (int): Description.
-            mcg_weight (float): Description.
-        """
         super().__init__()
 
         self.score_model = score_model
@@ -416,7 +390,7 @@ class MCGSampler(nn.Module):
         return x
 
 
-@register_sampler(name="dps_mri", aliases=["DPS", "DPSMRI", "DPSMRISampler"])
+@register_sampler(name="dps_mri")
 class DPSMRISampler(nn.Module):
     """Diffusion Posterior Sampling (DPS) specialized for MRI.
 
@@ -438,15 +412,6 @@ class DPSMRISampler(nn.Module):
         num_steps: int = 1000,
         sampler_type: str = "hybrid",
     ):
-        """__init__.
-
-        Args:
-            score_model (nn.Module): Description.
-            forward_op (Optional[Callable]): Description.
-            adjoint_op (Optional[Callable]): Description.
-            num_steps (int): Description.
-            sampler_type (str): Description.
-        """
         super().__init__()
 
         self.sampler_type = sampler_type

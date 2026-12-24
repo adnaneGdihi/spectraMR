@@ -37,18 +37,6 @@ class _MessagePassingLayer(nn.Module):
         self.gate = nn.Sequential(nn.Conv2d(ch * 2, ch, 1), nn.Sigmoid())
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward method for _MessagePassingLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         msg = self.pairwise(x)
         unary = self.unary(x)
         gate = self.gate(torch.cat([msg, unary], dim=1))
@@ -85,15 +73,14 @@ class ProbabilisticGraphicalGenerator(IGenerator, nn.Module):
         self,
         in_channels: int = 2,
         out_channels: int = 2,
-        **kwargs: Any,
+        feature_dim: int = 64,
+        num_factors: int = 8,
+        inference_steps: int = 5,
     ) -> None:
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
 
-        feature_dim: int = kwargs.get("feature_dim", 64)
-        num_factors: int = kwargs.get("num_factors", 8)
-        inference_steps: int = kwargs.get("inference_steps", 5)
 
         self.intro = nn.Conv2d(in_channels, feature_dim, 3, padding=1)
         self.bp_layers = nn.ModuleList(
@@ -110,18 +97,6 @@ class ProbabilisticGraphicalGenerator(IGenerator, nn.Module):
         return "probabilistic_graphical"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for ProbabilisticGraphicalGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         h = self.intro(x)
         for bp in self.bp_layers:
             h = bp(h)

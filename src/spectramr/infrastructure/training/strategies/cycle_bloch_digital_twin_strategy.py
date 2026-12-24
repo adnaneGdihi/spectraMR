@@ -25,14 +25,21 @@ from typing import Any
 
 import torch
 
+from spectramr.config.schemas.enums import LifecycleStage
+from spectramr.data.batch_types import read_batch_field
 from spectramr.models.blocks.spgr_signal import spgr_signal, spin_echo_signal
+from spectramr.models.capabilities import StrategyCapabilities
 
 from .cycle_bloch_strategy import CycleBlochStrategy
-from .mixins.utils import pick_present
 
 
 class CycleBlochDigitalTwinStrategy(CycleBlochStrategy):
     """Cycle-Bloch with explicit closed-form digital twin."""
+
+    capabilities = StrategyCapabilities(
+        paradigm="cycle_bloch_digital_twin",
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
+    )
 
     lambda_image_cycle: float = 1.0
     lambda_param_cycle: float = 0.5
@@ -82,16 +89,17 @@ class CycleBlochDigitalTwinStrategy(CycleBlochStrategy):
             **kwargs,
         )
         batch = kwargs.get("batch")
-        if not isinstance(batch, dict):
-            return base
-
-        params = batch.get("predicted_params")
-        seq = batch.get("target_sequence")
-        observed = pick_present(batch.get("observed_signal"), batch.get("digital_twin_signal"))
-        x = pick_present(batch.get("source_contrast"), batch.get("input"))
+        params = read_batch_field(batch, "predicted_params")
+        seq = read_batch_field(batch, "target_sequence")
+        observed = read_batch_field(batch, "observed_signal", "digital_twin_signal")
+        x = read_batch_field(batch, "source_contrast", "input")
 
         if params is None or seq is None:
-            return base
+            raise ValueError(
+                "cycle_bloch_digital_twin requires batch['predicted_params'] and "
+                "batch['target_sequence']; no data producer emits them, so the twin losses "
+                "would be silently skipped."
+            )
 
         synth = self._simulate(params, seq)
         # Single zero-tensor allocation (the previous version assigned
@@ -106,7 +114,7 @@ class CycleBlochDigitalTwinStrategy(CycleBlochStrategy):
         if x is not None:
             params_again = self._re_encode(synth)
             if params_again is not None:
-                src_seq = batch.get("source_sequence", seq)
+                src_seq = read_batch_field(batch, "source_sequence", default=seq)
                 back = self._simulate(params_again, src_seq)
                 image_cycle = self.lambda_image_cycle * (back - x).abs().mean()
                 base["loss_image_cycle"] = image_cycle

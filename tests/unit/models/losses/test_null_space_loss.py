@@ -146,7 +146,6 @@ class TestMaskDtypeTolerance:
 class TestRegistration:
     def test_registered_under_canonical_name_and_alias(self):
         assert is_registered("null_space_content")
-        assert is_registered("unobserved_line_loss")
         loss_fn = create_loss("null_space_content")
         assert isinstance(loss_fn, NullSpaceContentLoss)
 
@@ -209,3 +208,21 @@ class TestNullSpaceAcquiredPlane:
         pred[..., 16:] = 7.0
         again = NullSpaceContentLoss()(pred, target, mask=mask, acquired=acq)
         assert again.item() == pytest.approx(1.0, rel=1e-6)
+
+
+class TestBatchFirstMaskRank:
+
+    def test_batch_first_mask_matches_channel_mask_when_batch_equals_channels(self):
+        # A (B, H, W) mask used to broadcast against the coil axis when B == C.
+        torch.manual_seed(0)
+        pred = torch.randn(2, 4, 8, 8)
+        target = torch.randn(2, 4, 8, 8)
+        mask_bhw = (torch.rand(2, 8, 8) > 0.5).float()
+        loss_fn = NullSpaceContentLoss()
+        out_bhw = loss_fn(pred, target, mask=mask_bhw)
+        out_b1hw = loss_fn(pred, target, mask=mask_bhw[:, None])
+        assert torch.allclose(out_bhw, out_b1hw)
+        acq_bhw = (torch.rand(2, 8, 8) > 0.2).float()
+        out_acq = loss_fn(pred, target, mask=mask_bhw[:, None], acquired=acq_bhw)
+        out_acq4 = loss_fn(pred, target, mask=mask_bhw[:, None], acquired=acq_bhw[:, None])
+        assert torch.allclose(out_acq, out_acq4)

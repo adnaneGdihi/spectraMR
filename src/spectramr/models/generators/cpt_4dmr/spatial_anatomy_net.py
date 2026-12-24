@@ -20,34 +20,10 @@ class SineActivation(nn.Module):
     """Sine activation function with learnable frequency."""
 
     def __init__(self, omega_0: float = 30.0):
-        """__init__.
-
-        Args:
-            omega_0 (float): Description.
-        """
         super().__init__()
         self.omega_0 = omega_0
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for SineActivation.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return torch.sin(self.omega_0 * x)
 
 
@@ -71,14 +47,6 @@ class SIRENLayer(nn.Module):
         omega_0: float = 30.0,
         is_first: bool = False,
     ):
-        """__init__.
-
-        Args:
-            in_features (int): Description.
-            out_features (int): Description.
-            omega_0 (float): Description.
-            is_first (bool): Description.
-        """
         super().__init__()
 
         self.in_features = in_features
@@ -106,25 +74,6 @@ class SIRENLayer(nn.Module):
                 self.linear.bias.uniform_(-bound, bound)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for SIRENLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.activation(self.linear(x))
 
 
@@ -152,16 +101,6 @@ class SIREN(nn.Module):
         omega_0: float = 30.0,
         omega_hidden: float = 30.0,
     ):
-        """__init__.
-
-        Args:
-            in_features (int): Description.
-            hidden_features (int): Description.
-            hidden_layers (int): Description.
-            out_features (int): Description.
-            omega_0 (float): Description.
-            omega_hidden (float): Description.
-        """
         super().__init__()
 
         self.in_features = in_features
@@ -206,20 +145,7 @@ class SIREN(nn.Module):
             coords: Coordinates [..., in_features]
 
         Returns:
-            Signal values [..., out_features]
-
-        forward method for SIREN.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            coords (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Signal values [..., out_features]"""
         x = self.layers(coords)
         return self.output_layer(x)
 
@@ -255,17 +181,6 @@ class SpatialAnatomyNet(nn.Module):
         num_frequencies: int = 6,
         omega_0: float = 30.0,
     ):
-        """__init__.
-
-        Args:
-            spatial_dim (int): Description.
-            hidden_dim (int): Description.
-            num_layers (int): Description.
-            out_channels (int): Description.
-            use_positional_encoding (bool): Description.
-            num_frequencies (int): Description.
-            omega_0 (float): Description.
-        """
         super().__init__()
 
         self.spatial_dim = spatial_dim
@@ -297,20 +212,7 @@ class SpatialAnatomyNet(nn.Module):
                     Values should be normalized to [-1, 1]
 
         Returns:
-            Intensity values [B, N, C] or [B, H, W, C]
-
-        forward method for SpatialAnatomyNet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            coords (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Intensity values [B, N, C] or [B, H, W, C]"""
         input_shape = coords.shape[:-1]
         D = coords.shape[-1]
 

@@ -107,12 +107,6 @@ class TestFocalFrequencyLoss:
         loss_fn = create_loss("focal_frequency_radial")
         assert isinstance(loss_fn, FocalFrequencyLoss)
 
-    def test_registry_alias_resolution(self):
-        """FFL aliases should resolve correctly."""
-        for alias in ["ffl_radial", "RadialFocalFrequencyLoss"]:
-            loss_fn = create_loss(alias)
-            assert isinstance(loss_fn, FocalFrequencyLoss)
-
     def test_weight_caching(self):
         """Weight matrix should be cached for same spatial size."""
         ffl = FocalFrequencyLoss(alpha=2.0)

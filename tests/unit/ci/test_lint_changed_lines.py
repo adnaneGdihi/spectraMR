@@ -405,3 +405,201 @@ def test_the_shipped_list_does_not_clear_a_suffixed_name(repo_shipped_naming: Pa
     res = _run(repo, base, head)
     assert res.returncode == 1, f"`C_source` must still be gated:\n{res.stdout}"
     assert "N806" in res.stdout
+
+
+# --------------------------------------------------------------------------------
+# Renames and copies.
+#
+# The selector once filtered `--diff-filter=ACM`, so a file moved with `git mv` (status
+# R) was never linted at all. A rename or copy git pairs with its source is now a
+# modified file diffed against that source; an unpaired one is an added file. Each plant
+# runs in both modes, because the selector is the part the modes do not share.
+# --------------------------------------------------------------------------------
+
+_MODES = ["range", "staged"]
+
+
+def _finish(repo: Path, mode: str, base: str) -> subprocess.CompletedProcess[str]:
+    if mode == "staged":
+        _stage(repo)
+        return _run_staged(repo)
+    return _run(repo, base, _commit(repo, "change"))
+
+
+def _added_line_rows(stdout: str) -> list[str]:
+    return [ln.strip() for ln in stdout.splitlines() if "[line added by this change]" in ln]
+
+
+@pytest.mark.parametrize("mode", _MODES)
+def test_a_pure_rename_of_a_dirty_file_passes(repo: Path, mode: str) -> None:
+    (repo / "src" / "legacy.py").write_text(_DIRTY)
+    base = _commit(repo, "pre-existing debt")
+
+    _git(repo, "mv", "src/legacy.py", "src/moved.py")
+
+    res = _finish(repo, mode, base)
+    assert res.returncode == 0, f"a move inherits its debt:\n{res.stdout}"
+    assert "1 modified file(s)" in res.stdout, res.stdout
+
+
+@pytest.mark.parametrize("mode", _MODES)
+def test_a_pure_rename_of_an_unformatted_file_is_not_conscripted(repo: Path, mode: str) -> None:
+    (repo / "src" / "legacy.py").write_text("def h():\n    return   [1,2,   3]\n")
+    base = _commit(repo, "badly formatted legacy file")
+
+    _git(repo, "mv", "src/legacy.py", "src/moved.py")
+
+    res = _finish(repo, mode, base)
+    assert res.returncode == 0, res.stdout
+    assert "1 modified file(s)" in res.stdout, f"the move must be seen, not skipped:\n{res.stdout}"
+
+
+@pytest.mark.parametrize("mode", _MODES)
+def test_a_rename_plus_one_violating_line_is_red_on_that_line_only(repo: Path, mode: str) -> None:
+    (repo / "src" / "legacy.py").write_text(_DIRTY + "\n\n" + _CLEAN)
+    base = _commit(repo, "pre-existing debt")
+
+    _git(repo, "mv", "src/legacy.py", "src/moved.py")
+    (repo / "src" / "moved.py").write_text(
+        _DIRTY + "\n\n" + _CLEAN + "\n\ndef k():\n    T1 = 1\n    return T1\n"
+    )
+
+    res = _finish(repo, mode, base)
+    assert res.returncode == 1, res.stdout
+    rows = _added_line_rows(res.stdout)
+    assert len(rows) == 1, res.stdout
+    assert rows[0].startswith("src/moved.py:11:"), rows
+    assert "N806" in rows[0]
+
+
+@pytest.mark.parametrize("mode", _MODES)
+def test_a_copy_plus_one_violating_line_is_red_on_that_line_only(repo: Path, mode: str) -> None:
+    """``-C`` pairs a copy only with a source the same change modifies -- the split shape.
+    An untouched source would make the copy an added file, red for the wrong reason."""
+    body = _DIRTY + "\n\n" + "".join(f"\n\ndef g{i}():\n    return {i}\n" for i in range(8))
+    (repo / "src" / "big.py").write_text(body)
+    base = _commit(repo, "pre-existing debt")
+
+    (repo / "src" / "big.py").write_text(body + "\n\ndef tail():\n    return 0\n")
+    (repo / "src" / "part.py").write_text(body + "\n\ndef k():\n    T1 = 1\n    return T1\n")
+
+    res = _finish(repo, mode, base)
+    assert res.returncode == 1, res.stdout
+    assert "0 added file(s)" in res.stdout, f"the copy must be paired:\n{res.stdout}"
+    rows = _added_line_rows(res.stdout)
+    assert len(rows) == 1, res.stdout
+    assert rows[0].startswith("src/part.py:") and "N806" in rows[0], rows
+    assert "src/part.py:2:" not in res.stdout, "the inherited B0 row is not this change's"
+
+
+@pytest.mark.parametrize("mode", _MODES)
+def test_a_rename_that_rewrites_the_file_is_an_added_file(repo: Path, mode: str) -> None:
+    """Below the similarity threshold git reports delete + add, and new code has no
+    inherited debt to forgive."""
+    (repo / "src" / "legacy.py").write_text(_CLEAN)
+    base = _commit(repo, "seed")
+
+    (repo / "src" / "legacy.py").unlink()
+    (repo / "src" / "pkg").mkdir()
+    rewritten = "".join(f"def r{i}():\n    X{i} = {i}\n    return X{i}\n\n\n" for i in range(6))
+    (repo / "src" / "pkg" / "rewritten.py").write_text(rewritten.rstrip() + "\n")
+
+    res = _finish(repo, mode, base)
+    assert res.returncode == 1, res.stdout
+    assert "1 added file(s), 0 modified file(s)" in res.stdout, res.stdout
+    assert "src/pkg/rewritten.py" in res.stdout and "[new file]" in res.stdout
+
+
+@pytest.mark.parametrize("mode", _MODES)
+def test_a_deletion_is_ignored(repo: Path, mode: str) -> None:
+    (repo / "src" / "legacy.py").write_text(_DIRTY)
+    base = _commit(repo, "pre-existing debt")
+
+    _git(repo, "rm", "-q", "src/legacy.py")
+
+    res = _finish(repo, mode, base)
+    assert res.returncode == 0, res.stdout
+    assert "No changed Python files" in res.stdout
+
+
+@pytest.mark.parametrize("mode", _MODES)
+def test_rename_pairing_does_not_depend_on_the_users_diff_config(repo: Path, mode: str) -> None:
+    """``diff.renames=false`` and ``diff.mnemonicPrefix=true`` change what ``git diff``
+    prints; the gate passes its own flags and prefixes, so neither moves the verdict."""
+    _git(repo, "config", "diff.renames", "false")
+    _git(repo, "config", "diff.mnemonicPrefix", "true")
+    _git(repo, "config", "diff.noprefix", "true")
+    (repo / "src" / "legacy.py").write_text(_DIRTY + "\n\n" + _CLEAN)
+    base = _commit(repo, "pre-existing debt")
+
+    _git(repo, "mv", "src/legacy.py", "src/moved.py")
+    (repo / "src" / "moved.py").write_text(
+        _DIRTY + "\n\n" + _CLEAN + "\n\ndef k():\n    T1 = 1\n    return T1\n"
+    )
+
+    res = _finish(repo, mode, base)
+    rows = _added_line_rows(res.stdout)
+    assert res.returncode == 1 and len(rows) == 1, res.stdout
+    assert rows[0].startswith("src/moved.py:11:"), rows
+
+
+@pytest.mark.parametrize("mode", _MODES)
+def test_an_added_line_reading_plus_plus_is_not_a_file_header(repo: Path, mode: str) -> None:
+    """In a ``-U0`` hunk the source line ``++ 1`` prints as ``+++ 1``; read as a header
+    it would retarget every later hunk at a file named ``1``."""
+    (repo / "src" / "legacy.py").write_text(_CLEAN)
+    base = _commit(repo, "seed")
+
+    # Two hunks around an unchanged function: the header must not swallow the second.
+    (repo / "src" / "legacy.py").write_text("++ 1\n\n\n" + _CLEAN + "\n\n" + _DIRTY)
+
+    res = _finish(repo, mode, base)
+    assert res.returncode == 1, res.stdout
+    assert "src/legacy.py:9:" in res.stdout and "N806" in res.stdout, res.stdout
+
+
+@pytest.mark.parametrize("mode", _MODES)
+def test_a_path_with_a_space_keeps_its_added_lines(repo: Path, mode: str) -> None:
+    """git ends a ``+++`` header with a TAB when the path holds a space; kept in the key,
+    the file's added lines would match nothing and every finding in it would pass."""
+    (repo / "src" / "my file.py").write_text(_CLEAN)
+    base = _commit(repo, "seed")
+
+    (repo / "src" / "my file.py").write_text(_CLEAN + "\n\n" + _DIRTY)
+
+    res = _finish(repo, mode, base)
+    rows = _added_line_rows(res.stdout)
+    assert res.returncode == 1 and len(rows) == 1, res.stdout
+    assert rows[0].startswith("src/my file.py:6:"), rows
+
+
+def test_staged_merge_does_not_gate_files_that_arrived_from_merge_head(repo: Path) -> None:
+    (repo / "src" / "base.py").write_text(_CLEAN)
+    _commit(repo, "base")
+    _git(repo, "checkout", "-q", "-b", "incoming")
+    (repo / "src" / "theirs.py").write_text(_DIRTY)  # incoming debt: not this branch's
+    _commit(repo, "incoming side adds a dirty file")
+    _git(repo, "checkout", "-q", "main")
+    (repo / "src" / "mine.py").write_text(_CLEAN)
+    _commit(repo, "main side")
+    _git(repo, "merge", "--no-commit", "--no-ff", "incoming")
+
+    res = _run_staged(repo)
+    assert res.returncode == 0, f"incoming debt must not fail a merge commit:\n{res.stdout}"
+
+
+def test_staged_merge_still_gates_a_dirty_file_this_branch_adds(repo: Path) -> None:
+    (repo / "src" / "base.py").write_text(_CLEAN)
+    _commit(repo, "base")
+    _git(repo, "checkout", "-q", "-b", "incoming")
+    (repo / "src" / "theirs.py").write_text(_CLEAN)
+    _commit(repo, "incoming side")
+    _git(repo, "checkout", "-q", "main")
+    (repo / "src" / "mine.py").write_text(_CLEAN)
+    _commit(repo, "main side")
+    _git(repo, "merge", "--no-commit", "--no-ff", "incoming")
+    (repo / "src" / "added_in_merge.py").write_text(_DIRTY)  # this branch adds debt in the merge
+    _stage(repo)
+
+    res = _run_staged(repo)
+    assert res.returncode == 1 and "N806" in res.stdout

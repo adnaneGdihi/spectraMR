@@ -2,12 +2,13 @@
 
 Review finding (2026-07-01): when ``torchmetrics`` cannot be imported
 (undeclared dependency, or a ``huggingface-hub>=1.0`` version conflict that
-breaks its import), LPIPS / FID / KID / MS-SSIM / UQI silently returned
+breaks its import), LPIPS / KID / MS-SSIM / UQI silently returned
 ``torch.tensor(0.0)`` — a value indistinguishable from a real perfect score.
 Several arms set ``primary_metric: lpips``; a constant 0.0 makes the plateau
 monitor register one spurious "improvement" then never again, so early stopping
 fires at ``patience`` and checkpoint selection is arbitrary (pitfalls #9/#10/#18).
 
+FID raises the same way (compute and compute_metric; update is a no-op).
 These metrics now raise ``RuntimeError`` (recorded as NaN + a warning by the
 ``ValidationMetricsComputer`` loop; a hard failure on a direct call) instead of
 returning a fabricated 0.0.
@@ -18,16 +19,14 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from spectramr.core.metrics import evaluation_metrics as em  # noqa: E402
+from spectramr.core.metrics.evaluation_metrics import torchmetrics_gate as gate  # noqa: E402
 
 
 def _force_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
     """Simulate an environment where torchmetrics failed to import."""
-    monkeypatch.setattr(em, "TORCHMETRICS_AVAILABLE", False)
+    monkeypatch.setattr(gate, "TORCHMETRICS_AVAILABLE", False)
     monkeypatch.setattr(
-        em,
-        "_TORCHMETRICS_IMPORT_ERROR",
-        ImportError("forced unavailable for test"),
-        raising=False,
+        gate, "_TORCHMETRICS_IMPORT_ERROR", ImportError("forced unavailable for test")
     )
 
 
@@ -112,3 +111,26 @@ def test_error_message_is_actionable(monkeypatch: pytest.MonkeyPatch) -> None:
     msg = str(excinfo.value)
     assert "fabricated 0.0" in msg
     assert "huggingface-hub" in msg
+
+
+def test_fid_compute_raises_when_torchmetrics_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _force_unavailable(monkeypatch)
+    metric = em.FID(device="cpu")
+    assert metric.fid is None
+    assert not hasattr(metric, "inception")  # no unused network built
+    with pytest.raises(RuntimeError, match="fid"):
+        metric.compute()
+
+
+def test_fid_compute_metric_raises_when_torchmetrics_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _force_unavailable(monkeypatch)
+    metric = em.FID(device="cpu")
+    preds = torch.rand(2, 1, 16, 16)
+    target = torch.rand(2, 1, 16, 16)
+    assert metric.update(preds, target) is None
+    with pytest.raises(RuntimeError, match=r"fabricated 0\.0"):
+        metric.compute_metric(preds, target)

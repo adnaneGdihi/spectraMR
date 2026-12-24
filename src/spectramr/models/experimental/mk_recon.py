@@ -4,6 +4,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from spectramr.models.initialization import kan_layer
 from spectramr.models.registry import register_model
 
 # --- 1. Global Context Engine: K-Space Mamba ---
@@ -16,14 +17,6 @@ except ImportError:
         """Mock Mamba for architectural validation without CUDA kernels."""
 
         def __init__(self, d_model, d_state=16, d_conv=4, expand=2):
-            """__init__.
-
-            Args:
-                d_model (Any): Description.
-                d_state (Any): Description.
-                d_conv (Any): Description.
-                expand (Any): Description.
-            """
             super().__init__()
             self.in_proj = nn.Linear(d_model, d_model * expand * 2)
             self.out_proj = nn.Linear(d_model * expand, d_model)
@@ -32,25 +25,6 @@ except ImportError:
         def forward(self, x):
             # Simple residual MLP behavior to simulate 'processing'
             # x: [Batch, Seq, Dim]
-            """forward.
-
-                Args:
-                    x (Any): Description.
-                Returns:
-                    Any: Description.
-
-            forward method for Mamba.
-
-            Executes PyTorch tensor operations.
-
-            Args:
-                x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-            Returns:
-                torch.Tensor: Output tensor with shape matching the operation.
-
-            Hardware/Device Context:
-                Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
             x_in = x
             x = self.in_proj(x)
             x = self.act(x)
@@ -66,14 +40,6 @@ class KSpaceMambaBlock(nn.Module):
     """
 
     def __init__(self, dim, d_state=16, d_conv=4, expand=2):
-        """__init__.
-
-        Args:
-            dim (Any): Description.
-            d_state (Any): Description.
-            d_conv (Any): Description.
-            expand (Any): Description.
-        """
         super().__init__()
         self.norm = nn.LayerNorm(dim)
         self.mamba = Mamba(d_model=dim, d_state=d_state, d_conv=d_conv, expand=expand)
@@ -81,20 +47,7 @@ class KSpaceMambaBlock(nn.Module):
     def forward(self, kspace_seq):
         """
         Input: (Batch, Readout_Length, Channels)
-        Output: (Batch, Readout_Length, Channels)
-
-        forward method for KSpaceMambaBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            kspace_seq (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        Output: (Batch, Readout_Length, Channels)"""
         residual = kspace_seq
         x = self.norm(kspace_seq)
         x = self.mamba(x)
@@ -104,6 +57,7 @@ class KSpaceMambaBlock(nn.Module):
 # --- 2. Physics Engine: Kolmogorov-Arnold Networks (KAN) ---
 
 
+@kan_layer
 class KANLinear(nn.Module):
     """
     Paradigm 7: KAN Layer.
@@ -123,19 +77,6 @@ class KANLinear(nn.Module):
         _grid_eps=0.02,
         grid_range=[-1, 1],
     ):
-        """__init__.
-
-        Args:
-            in_features (Any): Description.
-            out_features (Any): Description.
-            grid_size (Any): Description.
-            spline_order (Any): Description.
-            scale_noise (Any): Description.
-            scale_base (Any): Description.
-            scale_spline (Any): Description.
-            _grid_eps (Any): Description.
-            grid_range (Any): Description.
-        """
         super().__init__()
         self.in_features = in_features
         self.out_features = out_features
@@ -166,11 +107,6 @@ class KANLinear(nn.Module):
         self.reset_parameters()
 
     def reset_parameters(self):
-        """reset_parameters.
-
-        Returns:
-            Any: Description.
-        """
         nn.init.kaiming_uniform_(self.base_weight, a=math.sqrt(5) * self.scale_base)
         with torch.no_grad():
             noise = (
@@ -208,25 +144,6 @@ class KANLinear(nn.Module):
 
     def forward(self, x):
         # Flatten spatial dims if input is (B, C, H, W) -> (B, H*W, C) handled outside or reshape here
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for KANLinear.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         original_shape = x.shape
         if x.dim() > 2:
             x = x.reshape(-1, self.in_features)
@@ -260,11 +177,6 @@ class KANResidualBlock(nn.Module):
     """
 
     def __init__(self, channels):
-        """__init__.
-
-        Args:
-            channels (Any): Description.
-        """
         super().__init__()
         self.kan1 = KANLinear(channels, channels)
         self.kan2 = KANLinear(channels, channels)
@@ -273,25 +185,6 @@ class KANResidualBlock(nn.Module):
 
     def forward(self, x):
         # Expect input (Batch, ...., Channels)
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for KANResidualBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         residual = x
         x = self.norm(x)
         x = self.kan1(x)
@@ -318,61 +211,37 @@ class MKRecon(nn.Module):
         in_channels=2,  # Real/Imag
         out_channels=1,  # Magnitude
         seq_len=256 * 256,  # Total k-space points (flattened)
-        embed_dim=64,
+        embedding_dim=64,
         mamba_depth=4,
         kan_depth=4,
-        img_size=256,
+        image_size=256,
     ):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            out_channels (Any): Description.
-            seq_len (Any): Description.
-            embed_dim (Any): Description.
-            mamba_depth (Any): Description.
-            kan_depth (Any): Description.
-            img_size (Any): Description.
-        """
         super().__init__()
-        self.img_size = img_size
+        self.img_size = image_size
         self.seq_len = seq_len
 
         # --- Encoder (K-Space Domain) ---
         # Project raw complex k-space points to embedding
-        self.kspace_embed = nn.Linear(in_channels, embed_dim)
+        self.kspace_embed = nn.Linear(in_channels, embedding_dim)
 
         # Stack of Mamba blocks for global sequence modeling
-        self.encoder = nn.ModuleList([KSpaceMambaBlock(embed_dim) for _ in range(mamba_depth)])
+        self.encoder = nn.ModuleList([KSpaceMambaBlock(embedding_dim) for _ in range(mamba_depth)])
 
         # --- Domain Transform ---
         # In a real MRI net, this might include an IFFT layer.
         # Here we simulate the domain shift via projection for end-to-end learning.
-        self.domain_norm = nn.LayerNorm(embed_dim)
+        self.domain_norm = nn.LayerNorm(embedding_dim)
 
         # --- Decoder (Image Domain) ---
         # Uses KAN (Kolmogorov-Arnold Network) for physics-informed function approximation
-        self.decoder = nn.ModuleList([KANResidualBlock(embed_dim) for _ in range(kan_depth)])
+        self.decoder = nn.ModuleList([KANResidualBlock(embedding_dim) for _ in range(kan_depth)])
 
         # Final projection to image space
-        self.final_proj = KANLinear(embed_dim, out_channels)
+        self.final_proj = KANLinear(embedding_dim, out_channels)
 
     def forward(self, kspace):
         """
-        kspace: (Batch, Readout_Len, 2) -> Raw (Real, Imag) sequence
-
-        forward method for MKRecon.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            kspace (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        kspace: (Batch, Readout_Len, 2) -> Raw (Real, Imag) sequence"""
         B, L, C = kspace.shape
 
         # 1. Encode Global K-Space

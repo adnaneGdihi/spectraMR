@@ -14,6 +14,7 @@ test drives the FULL ``validation_step`` chain so it can never regress silently 
 from __future__ import annotations
 
 import types
+from typing import ClassVar
 
 from tests.utils.block_config_stub import ValidationConfigStub
 
@@ -25,7 +26,24 @@ from spectramr.infrastructure.training.strategies.mixins.model_validation import
 from spectramr.infrastructure.training.utils.metric_views import MetricViews
 
 
-class _Stub(ModelValidationMixin):
+class _ImageDomain:
+    """The model-domain config ``validation_prepared_input`` reads on every real strategy."""
+
+    config = types.SimpleNamespace(
+        model=types.SimpleNamespace(model_domain="image", input_type="image"), adapters=None
+    )
+
+
+class _Objective:
+    """The objective seam every real strategy has: a loop and a prediction-based hook."""
+
+    loop_state = types.SimpleNamespace(iteration=1, epoch=0)
+
+    def _validation_loss(self, input_batch, target_batch, prediction, batch_context, batch_data):
+        return (prediction.float().mean() - target_batch.float().mean()).abs()
+
+
+class _Stub(_Objective, _ImageDomain, ModelValidationMixin):
     """Minimal carrier: image metrics are turned off so we exercise only the
     unpack -> batch_context -> _validation_forward path that holds the bug."""
 
@@ -52,8 +70,8 @@ def test_validation_step_pops_batch_context_no_double_pass() -> None:
         batch_context={"k": 1},
         field_strength=torch.tensor([1.0]),
     )
-    # compute_image_metrics is False -> no metric machinery -> {} (and no crash).
-    assert out == {}
+    # image metrics are off -> no metric machinery, only the objective (and no crash).
+    assert set(out) == {"val_loss"}
     # batch_context reached _validation_forward exactly once (positionally)...
     assert s.received is not None
     assert s.received["bc"] == {"k": 1}
@@ -72,7 +90,7 @@ def test_validation_step_without_batch_context_uses_default() -> None:
     assert s.received["bc"] == {"use_dc": False, "measured_kspace": None}
 
 
-class _MetricStub(ModelValidationMixin):
+class _MetricStub(_Objective, _ImageDomain, ModelValidationMixin):
     """Image metrics ON but no computer wired, so validation_step skips the metric
     machinery and falls through to the val_loss emission we exercise here."""
 
@@ -98,10 +116,21 @@ def test_validation_step_emits_val_loss() -> None:
     assert abs(out["val_loss"] - 0.5) < 1e-6  # L1(0.5, 1.0) over a constant field
 
 
-def test_val_loss_absent_when_image_metrics_disabled() -> None:
-    # When validation metric computation is turned off, no val_loss is emitted
-    # (keeps the compute_image_metrics=False contract -> empty metrics).
-    assert _Stub().validation_step(torch.zeros(1, 1, 4, 4), torch.zeros(1, 1, 4, 4)) == {}
+def test_val_loss_is_written_when_image_metrics_are_disabled() -> None:
+    # val_loss is the training objective, independent of the image-metric switch.
+    out = _Stub().validation_step(torch.zeros(1, 1, 4, 4), torch.zeros(1, 1, 4, 4))
+    assert set(out) == {"val_loss"}
+
+
+def test_a_failing_objective_raises_instead_of_dropping_val_loss() -> None:
+    class _Broken(_MetricStub):
+        def _validation_loss(self, *args):
+            raise RuntimeError("objective failed")
+
+    import pytest
+
+    with pytest.raises(RuntimeError, match="objective failed"):
+        _Broken().validation_step(torch.zeros(1, 1, 4, 4), torch.ones(1, 1, 4, 4))
 
 
 def test_empty_computer_scores_nothing_and_keeps_val_loss() -> None:
@@ -126,97 +155,6 @@ def test_empty_computer_scores_nothing_and_keeps_val_loss() -> None:
     assert set(out) == {"val_loss"}
 
 
-class _ImageVsCoilKspaceStub(_MetricStub):
-    """An image network (2 channels) graded against 4-coil k-space (8 channels)."""
-
-    def _validation_forward(self, input_batch, batch_context, **kwargs):
-        return torch.full((input_batch.shape[0], 2, 4, 4), 0.5)
-
-
-def test_val_loss_grades_an_image_against_the_targets_image_not_channel_0() -> None:
-    """Planted: the old collapse compared |x_hat| with Re(k_coil0), a number that rose
-    with any change in the image's background and described no objective."""
-    from spectramr.infrastructure.training.utils.metric_transform import (
-        image_magnitude,
-        kspace_rss_magnitude,
-    )
-
-    s = _ImageVsCoilKspaceStub()
-    s._metric_transform_views = lambda pred, target, cfg, **_: MetricViews(
-        image_magnitude(pred), kspace_rss_magnitude(target)
-    )
-    target = torch.randn(1, 8, 4, 4, generator=torch.Generator().manual_seed(0))
-    out = s.validation_step(torch.zeros(1, 8, 4, 4), target)
-    pred = torch.full((1, 2, 4, 4), 0.5)
-    expected = torch.nn.functional.l1_loss(image_magnitude(pred), kspace_rss_magnitude(target))
-    channel_0 = torch.nn.functional.l1_loss(image_magnitude(pred), target[:, :1])
-    assert abs(float(out["val_loss"]) - float(expected)) < 1e-6
-    assert abs(float(out["val_loss"]) - float(channel_0)) > 1e-3
-
-
-def test_val_loss_is_skipped_when_no_transform_places_both() -> None:
-    s = _ImageVsCoilKspaceStub()
-    s._metric_transform_views = lambda pred, target, cfg, **_: MetricViews(pred, target)
-    out = s.validation_step(torch.zeros(1, 8, 4, 4), torch.ones(1, 8, 4, 4))
-    assert "val_loss" not in out
-
-
-class _DistHeadStub(ModelValidationMixin):
-    """A heteroscedastic strategy: the model emits ``[mean, logvar]``, not real/imag.
-
-    ``predicts_distribution_params`` is the existing declaration (``base.py``;
-    ``heteroscedastic_ulf_strategy.py`` sets it True) that the two channel-collapse
-    fallbacks never consulted.
-    """
-
-    def __init__(self, dist_head: bool) -> None:
-        self.predicts_distribution_params = dist_head
-        self.generator_model = types.SimpleNamespace(eval=lambda: None)
-        self.state = types.SimpleNamespace(
-            config=types.SimpleNamespace(
-                training=None,
-                validation=ValidationConfigStub(scoring={"enable_image_metrics": True}),
-            )
-        )
-        self.validation_metrics_computer = None
-
-    def _validation_forward(self, input_batch, batch_context, **kwargs):
-        b, _, h, w = input_batch.shape
-        mean = torch.full((b, 1, h, w), 0.5)
-        logvar = torch.full((b, 1, h, w), -4.0)  # near-constant, as logvar is
-        return torch.cat([mean, logvar], dim=1)
-
-
-def _val_loss(dist_head: bool) -> float:
-    s = _DistHeadStub(dist_head)
-    target = torch.full((1, 1, 4, 4), 0.5)
-    out = s.validation_step(torch.zeros(1, 1, 4, 4), target)
-    return float(out["val_loss"])
-
-
-def test_distribution_head_is_not_rss_combined() -> None:
-    """[mean, logvar] must collapse to the MEAN, never sqrt(mean^2 + logvar^2).
-
-    RSS-ing a distribution head mixes an intensity with a log-variance. Because
-    logvar is near-constant across the image, the result is dragged toward an
-    input-independent field — the b29 wrong-channel metric, which reported a
-    large val_loss for a prediction that exactly matched its target.
-    """
-    # mean == target exactly, so a correct collapse gives ~0 loss.
-    assert _val_loss(dist_head=True) < 1e-6, (
-        "distribution head was RSS-combined: sqrt(0.5^2 + (-4)^2) ~= 4.03 is graded "
-        "against a target of 0.5, so a perfect prediction scores as a large error"
-    )
-
-
-def test_complex_two_channel_output_still_rss_combines() -> None:
-    """The guard must not disturb genuine real/imag outputs."""
-    got = _val_loss(dist_head=False)
-    expected = abs((0.5**2 + 4.0**2) ** 0.5 - 0.5)
-    assert got > 1.0, f"real/imag path must still RSS; got {got}"
-    assert abs(got - expected) < 0.5, f"expected ~{expected}, got {got}"
-
-
 # ---------------------------------------------------------------------------
 # One `val_psnr`, not two (issue #179 / #180 follow-through).
 #
@@ -226,27 +164,6 @@ def test_complex_two_channel_output_still_rss_combines() -> None:
 # selected by an exception nobody observes, and early stopping plus
 # `final_metrics.best` consumed it as if it were one quantity.
 # ---------------------------------------------------------------------------
-
-
-def test_fallback_no_longer_derives_its_own_data_range():
-    """Source guard: the per-image `max - min` derivation must not come back.
-
-    Pinned at the source because the defect is a *definition* divergence — two
-    numeric paths that agree on the fixtures you happen to pick and diverge on a
-    dark slice. A value assertion alone would not have caught the original bug.
-    """
-    import inspect
-
-    from spectramr.infrastructure.training.strategies.mixins import model_validation
-
-    src = inspect.getsource(model_validation)
-    assert "resolve_image_data_range" in src, (
-        "the fallback must share the registered psnr's data_range resolver"
-    )
-    assert ".max().item() - " not in src, (
-        "a per-image `max - min` data_range reappeared in the fallback; it makes "
-        "val_psnr mean something different depending on which branch produced it"
-    )
 
 
 def test_fallback_and_canonical_psnr_agree_on_a_dark_slice():
@@ -276,9 +193,7 @@ def test_fallback_and_canonical_psnr_agree_on_a_dark_slice():
     )
 
     # And the old derivation is what it must NOT reproduce.
-    old = 10.0 * math.log10(
-        (target.max().item() - target.min().item()) ** 2 / mse
-    )
+    old = 10.0 * math.log10((target.max().item() - target.min().item()) ** 2 / mse)
     assert abs(old - canonical) > 5.0, (
         "fixture no longer separates the two definitions — pick a darker slice"
     )
@@ -340,7 +255,7 @@ class _SpyModel:
         return 0.5 * x
 
 
-class _CoilStub(ModelValidationMixin):
+class _CoilStub(_Objective, _ImageDomain, ModelValidationMixin):
     """Real validation_step, real computer; the metric transform is a recorder."""
 
     def __init__(
@@ -389,13 +304,16 @@ class _CoilStub(ModelValidationMixin):
         self.graded.append(pred)
         return MetricViews(pred, target)
 
+    def _apply_metric_transforms(self, pred, target, cfg, *, batch_data=None, smaps=None):
+        return pred, target
+
 
 class TestTheLoopForwardsTheBatch:
     def test_the_real_selector_hands_the_mixin_its_batch(self) -> None:
         """``select_validation_extra_fields`` keys on the declared parameter names."""
         import inspect
 
-        from spectramr.pipelines.train import select_validation_extra_fields
+        from spectramr.pipelines.training.validation.staging import select_validation_extra_fields
 
         stub = _CoilStub(["mse"])
         params = list(inspect.signature(stub.validation_step).parameters)
@@ -448,7 +366,7 @@ class TestTheContextPass:
         assert "val_mse" in out  # the plain pass still ran, without the context metric
 
     def test_a_missing_map_fails_the_batch_instead_of_degrading(self) -> None:
-        """Planted: outside the fallback `try`, so no psnr-only row stands in for it."""
+        """Planted: no psnr-only row stands in for it."""
         import pytest
 
         batch, _ = _coil_batch(with_maps=False)
@@ -580,8 +498,8 @@ class TestTheSenseTransformOnTheProductionStep:
         assert out["val_psnr"] != pytest_approx(rss.item())
         assert "val_zf_psnr" in out  # the baseline is handed the batch's maps too
 
-    def test_without_maps_it_raises_past_the_fallback(self) -> None:
-        """Planted: the fallback would otherwise leave a NaN val_psnr row."""
+    def test_without_maps_it_raises(self) -> None:
+        """Planted: a NaN val_psnr row would otherwise stand in."""
         import pytest
 
         from spectramr.core.metrics.sense_image_metrics import SenseMapsMissingError
@@ -604,6 +522,8 @@ def _r2r_batch(*, with_alt: bool = False, with_maps: bool = False):
     batch, maps = _coil_batch(with_alt=with_alt, with_maps=with_maps)
     fields = {"input": batch.input, "target": batch.target, **batch.metadata}
     fields["kspace_scale"] = torch.full((batch.input.shape[0],), 25.0)
+    n = batch.input.shape[0]
+    fields.update(file_id=[f"f{i}" for i in range(n)], slice_index=torch.arange(n))
     return BatchAdapter.from_dict(fields), maps
 
 
@@ -671,6 +591,73 @@ class TestRecorruptedInferenceIsTheScoredEstimator:
         assert sum("recorrupted_inference: ON" in r.message for r in caplog.records) == 1
 
 
+def test_a_refinement_does_not_drive_val_loss(monkeypatch) -> None:
+    """Planted: ``val_loss`` selects checkpoints, so it grades the network's output, not the refined image."""
+    from spectramr.infrastructure.training.strategies.mixins.test_time_refinement import (
+        TestTimeRefinement,
+    )
+
+    class _Refinement(TestTimeRefinement):
+        def __init__(self) -> None:
+            self.unrefined = None
+
+        def predict(self, forward, x, batch_data, batch_key=None):
+            self.unrefined = forward(x)
+            return torch.ones_like(self.unrefined)
+
+        def metrics(self):
+            return {"val_tto_objective_ratio": torch.tensor(0.5)}
+
+    stub = _Stub()
+    monkeypatch.setattr(stub, "_scoring_estimator", lambda config: _Refinement())
+    out = stub.validation_step(torch.zeros(1, 1, 4, 4), torch.zeros(1, 1, 4, 4))
+    assert float(out["val_loss"]) == 0.0  # the unrefined (zero) output; the refined one scores 1
+    assert float(out["val_tto_objective_ratio"]) == 0.5
+
+
+class TestTheScoringEstimatorTable:
+    """``_scoring_estimator`` resolves whichever of the two declared estimators, once."""
+
+    def _stub(self, scoring: dict):
+        from types import SimpleNamespace
+
+        from spectramr.config.schemas.validation import ValidationConfigSchema
+        from spectramr.infrastructure.physics.multi_physics_bloch import MultiPhysicsBlochLayer
+
+        stub = _Stub()
+        stub.generator_model = SimpleNamespace(
+            bloch=MultiPhysicsBlochLayer(learnable_flip_angle=False)
+        )
+        config = SimpleNamespace(
+            validation=ValidationConfigSchema(scoring=scoring),
+            data=SimpleNamespace(multi_contrast=SimpleNamespace(contrast_map={"T1": 0, "T2": 1})),
+        )
+        return stub, config
+
+    def test_test_time_optimization_resolves_to_the_refinement_and_is_cached(self) -> None:
+        from spectramr.infrastructure.training.strategies.mixins.test_time_refinement import (
+            TestTimeRefinement,
+        )
+
+        block = {"objective": "bloch_signal", "weight": 1.0, "steps": 3}
+        stub, config = self._stub({"test_time_optimization": block})
+        first = stub._scoring_estimator(config)
+        assert isinstance(first, TestTimeRefinement) and stub._scoring_estimator(config) is first
+
+    def test_neither_declared_is_no_estimator(self) -> None:
+        stub, config = self._stub({})
+        assert stub._scoring_estimator(config) is None
+
+    def test_a_model_without_a_bloch_layer_raises(self) -> None:
+        import pytest
+
+        block = {"objective": "bloch_signal", "weight": 1.0, "steps": 3}
+        stub, config = self._stub({"test_time_optimization": block})
+        stub.generator_model = object()
+        with pytest.raises(ValueError, match="Bloch layer"):
+            stub._scoring_estimator(config)
+
+
 def test_a_config_without_a_validation_block_scores_the_bare_model() -> None:
     """Planted: resolving the knob off ``config.validation is None`` raised
     AttributeError in every smoke arm without a validation block."""
@@ -710,7 +697,9 @@ def test_the_zero_filled_baseline_reports_ssim_beside_psnr() -> None:
     from spectramr.core.metrics.computer import ValidationMetricsComputer
     from spectramr.core.metrics.types import ValidationMetricsConfig
 
-    computer = ValidationMetricsComputer(ValidationMetricsConfig.from_dict({"metrics": ["psnr", "ssim"]}))
+    computer = ValidationMetricsComputer(
+        ValidationMetricsConfig.from_dict({"metrics": ["psnr", "ssim"]})
+    )
     stub = _CoilStub(["psnr", "ssim"])
     torch.manual_seed(0)
     target = torch.rand(1, 1, 32, 32)
@@ -721,14 +710,13 @@ def test_the_zero_filled_baseline_reports_ssim_beside_psnr() -> None:
 
 
 # ---------------------------------------------------------------------------
-# The fallback PSNR reads the declared range and scale contract the computer was
-# built with (#2241). It used to pass ``None``, so on a declared-range arm the
-# fallback re-ran the sign test the declaration exists to replace.
+# A metrics computer that raises fails validation: no psnr-only fallback row, no
+# undeclared val_mse (rule 3).
 # ---------------------------------------------------------------------------
 
 
 class _FallbackStub(_CoilStub):
-    """The computer fails after the (identity) transform, so ``val_psnr`` comes from the fallback."""
+    """The computer fails after the (identity) transform."""
 
     def __init__(self, prediction: torch.Tensor, **computer_kwargs) -> None:
         from spectramr.core.metrics.computer import create_validation_metrics_computer
@@ -737,7 +725,7 @@ class _FallbackStub(_CoilStub):
         computer = create_validation_metrics_computer(["psnr"], **computer_kwargs)
 
         def _fail(*args, **kwargs):
-            raise RuntimeError("computer failed; the fallback scores the batch")
+            raise RuntimeError("computer failed")
 
         computer.compute = _fail
         self.validation_metrics_computer = computer
@@ -755,44 +743,15 @@ def _p99_slice(scale: float = 1.0) -> torch.Tensor:
     return image * scale
 
 
-class TestTheFallbackReadsTheComputersRange:
-    def _fallback(self, target: torch.Tensor, **computer_kwargs) -> dict:
-        prediction = target * 0.98
-        return _FallbackStub(prediction, **computer_kwargs).validation_step(prediction, target)
+def test_a_failing_computer_raises_instead_of_writing_fallback_keys() -> None:
+    import pytest
 
-    def _expected(self, target: torch.Tensor, data_range: float) -> float:
-        import math
+    target = _p99_slice()
+    prediction = target * 0.98
+    stub = _FallbackStub(prediction, data_range=1.0)
+    with pytest.raises(RuntimeError, match="computer failed"):
+        stub.validation_step(prediction, target)
 
-        mse = torch.nn.functional.mse_loss(target * 0.98, target).item()
-        return 10.0 * math.log10(data_range**2 / mse)
-
-    def test_without_a_declaration_it_declines_as_before(self) -> None:
-        assert "val_psnr" not in self._fallback(_p99_slice())
-
-    def test_the_declared_range_reaches_it(self) -> None:
-        target = _p99_slice()
-        got = self._fallback(target, data_range=1.0)["val_psnr"]
-        assert abs(got - self._expected(target, 1.0)) < 1e-4
-
-    def test_the_scale_contract_reaches_it(self) -> None:
-        from spectramr.core.metrics.data_range_contract import QuantileScaleContract
-
-        target = _p99_slice()
-        contract = QuantileScaleContract(quantile=0.99, source="test")
-        got = self._fallback(target, scale_contract=contract)["val_psnr"]
-        assert abs(got - self._expected(target, 1.0)) < 1e-4
-
-    def test_a_contradicted_contract_is_raised_not_logged(self) -> None:
-        import pytest
-
-        from spectramr.core.metrics.data_range_contract import (
-            DataRangeContractError,
-            QuantileScaleContract,
-        )
-
-        contract = QuantileScaleContract(quantile=0.99, source="test")
-        with pytest.raises(DataRangeContractError):
-            self._fallback(_p99_slice(scale=2400.0), scale_contract=contract)
 
 # ---------------------------------------------------------------------------
 # The context-metric adapter and the pred_alt guard (#2509).
@@ -995,13 +954,12 @@ class TestTheEstimatorRefusesAContextReadingForward:
 
 
 def test_val_loss_stays_on_the_device() -> None:
-    """Planted: ``.item()`` on the per-batch val_loss is a host sync on every validation batch."""
+    """Planted: a host sync on the per-batch val_loss costs one stall per validation batch."""
     import inspect
 
-    from spectramr.infrastructure.training.strategies.mixins import model_validation
+    from spectramr.infrastructure.training.strategies.mixins import validation_objective
 
-    assert "l1_loss(pred_l, tgt_l).item()" not in inspect.getsource(model_validation)
-
+    assert ".item()" not in inspect.getsource(validation_objective)
 
 
 class _PreModelStub(_Stub):
@@ -1048,3 +1006,239 @@ def test_no_writer_outside_the_test_pass() -> None:
     s = _Stub()
     s._metric_transform_views = lambda *a, **k: (_ for _ in ()).throw(AssertionError("called"))
     s.validation_step(torch.zeros(1, 1, 4, 4), torch.ones(1, 1, 4, 4))
+
+
+def test_validation_grades_the_post_model_output_against_the_target(monkeypatch) -> None:
+    """Slice on pre_model, gather on post_model: the graded prediction is the volume.
+
+    With an identity generator the gathered prediction equals the target exactly; without
+    the post_model step it stays a stack of slices and cannot be aligned with the target.
+    """
+    from spectramr.config.schemas.adapters import AdaptersConfigSchema
+    from spectramr.infrastructure.builders.leaf.adapter_builders import AdapterChainBuilder
+    from spectramr.infrastructure.training.strategies.mixins import model_validation as mv
+    from spectramr.infrastructure.training.strategies.reconstruction import (
+        ReconstructionTrainingStrategy,
+    )
+
+    seen: dict = {}
+
+    def _feed(strategy, writer, *, input_batch, prediction, target, **_):
+        seen["input"], seen["pred"], seen["target"] = input_batch, prediction, target
+
+    monkeypatch.setattr(mv, "feed_test_slice_writer", _feed)
+    monkeypatch.setattr(mv, "validation_objective", lambda *a, **k: torch.zeros(()))
+    st = object.__new__(ReconstructionTrainingStrategy)
+    cfg = types.SimpleNamespace(
+        model=types.SimpleNamespace(model_type="unet_recon", output_type="image"),
+        training=types.SimpleNamespace(enforce_output_range=False),
+        validation=types.SimpleNamespace(
+            scoring=types.SimpleNamespace(
+                enable_image_metrics=False, coil_manifold_projection=False
+            )
+        ),
+    )
+    st.config = cfg
+    st.state = types.SimpleNamespace(config=cfg)
+    st.adapter_chains = AdapterChainBuilder(
+        AdaptersConfigSchema(
+            pre_model=[{"name": "slice_3d_to_2d"}], post_model=[{"name": "gather_2d_to_3d"}]
+        )
+    ).build()
+    st.env = types.SimpleNamespace(generator=torch.nn.Identity())
+    st._validation_forward = lambda x, ctx, **k: x
+    st._test_slice_writer = object()
+    st._recorrupted_inference = None
+    x = torch.rand(2, 1, 3, 4, 5)
+    ModelValidationMixin.validation_step(st, x, x.clone())
+    assert seen["pred"].shape == seen["target"].shape == seen["input"].shape
+    assert torch.equal(seen["pred"], seen["target"])
+    assert torch.equal(seen["input"], seen["target"])
+
+
+class _NoisyStub(_Stub):
+    """A validation forward that draws from the global RNG, as the bridge and DPS samplers do."""
+
+    def _validation_forward(self, input_batch, batch_context, **kwargs):
+        self.drawn = torch.randn_like(input_batch)
+        return self.drawn
+
+
+class TestTheValidationForwardDrawsAreFixedPerBatch:
+    def _draw(self, batch_idx: int) -> torch.Tensor:
+        stub = _NoisyStub()
+        stub.validation_step(torch.zeros(1, 1, 4, 4), torch.zeros(1, 1, 4, 4), batch_idx=batch_idx)
+        return stub.drawn
+
+    def test_two_passes_over_one_batch_draw_the_same_noise(self) -> None:
+        torch.manual_seed(1)
+        first = self._draw(3)
+        torch.manual_seed(2)
+        assert torch.equal(first, self._draw(3))
+        assert not torch.equal(first, self._draw(4))
+
+    def test_the_training_stream_is_left_where_it_was(self) -> None:
+        torch.manual_seed(7)
+        expected = torch.rand(3)
+        torch.manual_seed(7)
+        self._draw(0)
+        assert torch.equal(torch.rand(3), expected)
+
+
+class TestTheNoiseCovarianceReachesTheContext:
+    """unobservable_error_fraction beside psnr: both scored, the plain pass untouched."""
+
+    @staticmethod
+    def _run(compute: list[str]) -> dict:
+        from spectramr.data.batch_types import BatchAdapter
+
+        batch, _ = _coil_batch()
+        mask = torch.zeros(2, 1, _N, _N, 1)
+        mask[..., ::2, :] = 1.0
+        batch = BatchAdapter.from_dict(
+            {
+                "input": batch.input,
+                "target": batch.target,
+                "sensitivity_complex": batch.metadata["sensitivity_complex"],
+                "mask": mask,
+                "kspace_scale": torch.tensor([20.0, 20.0]),
+            }
+        )
+        from spectramr.core.metrics.computer import ValidationMetricsComputer
+        from spectramr.core.metrics.types import ValidationMetricsConfig
+
+        stub = _CoilStub(compute)
+        stub.validation_metrics_computer = ValidationMetricsComputer(
+            ValidationMetricsConfig.from_dict({"metrics": compute}), data_range=8.0
+        )
+        stub._owns_zero_filled_baseline = True  # the stub has no metric transform to baseline
+        config = stub.state.config
+        config.model.model_kwargs = {}
+        config.physics = types.SimpleNamespace(data_consistency={"noise_sigma_source": "committed"})
+        config.data.dataset_type = "m4raw"
+        return stub.validation_step(batch.input, batch.target, batch_data=batch)
+
+    def test_both_metrics_are_scored_and_psnr_is_unchanged(self, caplog) -> None:
+        import logging
+        import math
+
+        with caplog.at_level(logging.WARNING):
+            alone = self._run(["psnr"])
+            both = self._run(["psnr", "unobservable_error_fraction"])
+        assert not any("Validation metrics failed" in r.message for r in caplog.records)
+        assert both["val_psnr"] == pytest_approx(alone["val_psnr"])
+        value = float(both["val_unobservable_error_fraction"])
+        assert math.isfinite(value) and 0.0 < value < 1.0
+
+
+class _PrepStub(_Stub):
+    """The real ``ModelValidationMixin.validation_step`` on a k-space batch and an image model."""
+
+    config = types.SimpleNamespace(
+        model=types.SimpleNamespace(model_domain="image", input_type="kspace"), adapters=None
+    )
+    adapter_chains: ClassVar[dict] = {}
+
+    def __init__(self, prepares: bool) -> None:
+        super().__init__()
+        self.prepares_model_input = prepares
+        self.state = types.SimpleNamespace(
+            config=types.SimpleNamespace(
+                training=None,
+                validation=ValidationConfigStub(scoring={"enable_image_metrics": False}),
+            )
+        )
+
+    def _validation_forward(self, input_batch, batch_context, **kwargs):
+        self.fed = input_batch
+        return torch.zeros_like(input_batch.real)
+
+
+def _kspace_pair():
+    from spectramr.infrastructure.physics.fft_ops import fft2c
+
+    image = torch.rand(1, 1, 8, 8)
+    return fft2c(torch.complex(image, torch.zeros_like(image))), image
+
+
+def test_model_validation_prepares_input_when_training_does() -> None:
+    kspace, image = _kspace_pair()
+    s = _PrepStub(prepares=True)
+    s.validation_step(kspace, image)
+    assert not s.fed.is_complex() and torch.allclose(s.fed[:, 0], image[:, 0], atol=1e-5)
+
+
+def test_model_validation_leaves_input_alone_when_training_does_not_prepare() -> None:
+    kspace, image = _kspace_pair()
+    s = _PrepStub(prepares=False)
+    s.validation_step(kspace, image)
+    assert s.fed.is_complex()
+
+
+class _Measuring(_Objective, _ImageDomain, ModelValidationMixin):
+    """Keeps every other column and records who is handed what."""
+
+    def __init__(self) -> None:
+        self.generator_model = types.SimpleNamespace(eval=lambda: None)
+        self.state = types.SimpleNamespace(
+            config=types.SimpleNamespace(
+                training=None, validation=None, model=types.SimpleNamespace(output_type="image")
+            )
+        )
+        self.measured_from: list[torch.Tensor] = []
+        self.forwarded: list[torch.Tensor] = []
+        self.graded: dict[bool, torch.Tensor] = {}
+        self.shown: list[torch.Tensor] = []
+        self.validation_metrics_computer = types.SimpleNamespace(
+            get_metric_names=lambda: ["psnr"], compute=self._compute
+        )
+        self._test_slice_writer = types.SimpleNamespace(
+            observe=lambda **kw: self.shown.append(kw["input_view"])
+        )
+
+    validation_metrics_computer = None
+
+    def _compute(self, pred, target, only=None):
+        self.graded[only is not None] = pred
+        return {"psnr": 1.0}
+
+    def _metric_transform_views(self, pred, target, cfg, batch_data=None):
+        return MetricViews(pred, target, None, None)
+
+    def _apply_metric_transforms(self, pred, target, cfg, batch_data=None):
+        return pred, target
+
+    def undersampled_input(self, input_batch, batch_context):
+        self.measured_from.append(input_batch)
+        return input_batch * (torch.arange(input_batch.shape[-1]) % 2)
+
+    def _validation_forward(self, input_batch, batch_context, **kwargs):
+        self.forwarded.append(input_batch)
+        return input_batch
+
+
+def test_one_measurement_reaches_the_forward_the_baseline_and_the_slices(monkeypatch) -> None:
+    monkeypatch.setattr(MetricViews, "compute", lambda v, c, only=None: c.compute(v.pred, v.target))
+    s, x = _Measuring(), torch.rand(2, 1, 8, 8) + 0.1
+
+    s.validation_step(x, torch.rand(2, 1, 8, 8))
+
+    (seen,), (fed,) = s.measured_from, s.forwarded
+    assert seen is x
+    expected = x * (torch.arange(8) % 2)
+    for got in (fed, s.graded[True], s.shown[0]):
+        assert torch.equal(got, expected)
+
+
+def test_a_recorrupted_forward_is_measured_on_its_own(monkeypatch) -> None:
+    monkeypatch.setattr(MetricViews, "compute", lambda v, c, only=None: c.compute(v.pred, v.target))
+    s, x = _Measuring(), torch.rand(2, 1, 8, 8) + 0.1
+    s._recorrupted_inference = types.SimpleNamespace(
+        predict=lambda fn, z, batch_data, batch_key=None: fn(z + 1.0)
+    )
+
+    s.validation_step(x, torch.rand(2, 1, 8, 8))
+
+    columns = torch.arange(8) % 2
+    assert torch.equal(s.forwarded[0], (x + 1.0) * columns)
+    assert torch.equal(s.graded[True], x * columns)

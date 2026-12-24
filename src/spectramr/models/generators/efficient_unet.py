@@ -65,18 +65,6 @@ class _InvertedResidual(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward method for _InvertedResidual.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         h = self.pw_expand(x)
         h = self.dw(h)
         h = h * self.se(h)
@@ -94,13 +82,13 @@ class EfficientUNetGenerator(IGenerator, nn.Module):
         self,
         in_channels: int = 1,
         out_channels: int = 1,
-        **kwargs: Any,
+        features: list[int] | None = None,
     ) -> None:
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
 
-        features: list[int] = kwargs.get("features", [32, 64, 128, 256])
+        features: list[int] = [32, 64, 128, 256] if features is None else features
 
         # Encoder
         self.intro = nn.Conv2d(in_channels, features[0], 3, padding=1)
@@ -127,18 +115,6 @@ class EfficientUNetGenerator(IGenerator, nn.Module):
         return "efficient_unet"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for EfficientUNetGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         h = self.intro(x)
         skips: list[torch.Tensor] = []
         for enc, down in zip(self.encoders, self.downs, strict=False):

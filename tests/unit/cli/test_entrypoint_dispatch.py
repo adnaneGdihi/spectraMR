@@ -28,7 +28,7 @@ def test_train_dispatches_directly_without_sys_argv_rewrite(monkeypatch):
     ``sys.argv`` (the historical fake-argv round-trip)."""
     import sys
 
-    import spectramr.cli.app as app
+    from spectramr.cli.commands import train as train_cmd
 
     called = {}
 
@@ -49,7 +49,7 @@ def test_train_dispatches_directly_without_sys_argv_rewrite(monkeypatch):
         config=Path("x.yaml"), debug=False, dry_run=False,
         device="cpu", seed=11, override=None, resume=None,
     )
-    rc = app.train(args)
+    rc = train_cmd.train(args)
 
     assert rc == 0
     assert called["args"] is args, "train must pass the parsed args through directly"
@@ -61,15 +61,15 @@ def test_train_dispatches_directly_without_sys_argv_rewrite(monkeypatch):
 
 
 def test_sanity_check_dispatches_to_sanity_command(monkeypatch):
-    import spectramr.cli.app as app
     import spectramr.main as main_mod
+    from spectramr.cli.commands import train as train_cmd
 
     called = {}
     monkeypatch.setattr(main_mod, "sanity_check_command", lambda a: called.setdefault("hit", a))
     monkeypatch.setattr(main_mod, "train_command", lambda a: pytest.fail("wrong dispatch"))
 
     args = argparse.Namespace(config=Path("x.yaml"), debug=False)
-    rc = app.sanity_check(args)
+    rc = train_cmd.sanity_check(args)
     assert rc == 0
     assert "hit" in called
 
@@ -80,7 +80,7 @@ def test_sanity_check_dispatches_to_sanity_command(monkeypatch):
 
 
 def test_parse_vary_specs_type_coercion_and_naming():
-    from spectramr.cli.app import _parse_vary_specs
+    from spectramr.cli.commands.ablation import _parse_vary_specs
 
     specs = _parse_vary_specs([
         "model.model_kwargs.force_pure_kspace=false",
@@ -99,7 +99,7 @@ def test_parse_vary_specs_type_coercion_and_naming():
 
 
 def test_parse_vary_specs_rejects_malformed():
-    from spectramr.cli.app import _parse_vary_specs
+    from spectramr.cli.commands.ablation import _parse_vary_specs
 
     with pytest.raises(ValueError, match="no '='"):
         _parse_vary_specs(["missing_equals"])
@@ -135,12 +135,12 @@ def test_train_and_score_reads_best_metrics_from_csv(monkeypatch, tmp_path):
     # from a real run shadows the test (it is tried first).
     config = argparse.Namespace(
         training=argparse.Namespace(output_dir=str(tmp_path)),
-        logging=argparse.Namespace(log_dir=str(log_dir)),
+        logging=argparse.Namespace(sinks=argparse.Namespace(dir=str(log_dir))),
     )
 
     # Patch the training pipeline + summariser at their import site inside
     # train_and_score (it imports them locally from spectramr.pipelines.train).
-    import spectramr.pipelines.train as train_mod
+    import spectramr.pipelines.training as train_mod
 
     monkeypatch.setattr(
         train_mod, "run_training_pipeline",
@@ -156,10 +156,10 @@ def test_train_and_score_reads_best_metrics_from_csv(monkeypatch, tmp_path):
 
 def test_train_and_score_propagates_training_failure(monkeypatch, tmp_path):
     import spectramr.pipelines.ablation as abl
-    import spectramr.pipelines.train as train_mod
+    import spectramr.pipelines.training as train_mod
 
     config = argparse.Namespace(
-        logging=argparse.Namespace(log_dir=str(tmp_path))
+        logging=argparse.Namespace(sinks=argparse.Namespace(dir=str(tmp_path)))
     )
     monkeypatch.setattr(
         train_mod, "run_training_pipeline",
@@ -176,8 +176,8 @@ def test_train_and_score_propagates_training_failure(monkeypatch, tmp_path):
 
 
 def test_infer_dispatches_to_infer_command(monkeypatch):
-    import spectramr.cli.app as app
     import spectramr.main as main_mod
+    from spectramr.cli.commands import infer as infer_cmd
 
     hit = {}
     monkeypatch.setattr(main_mod, "infer_command", lambda a: hit.setdefault("a", a))
@@ -185,13 +185,13 @@ def test_infer_dispatches_to_infer_command(monkeypatch):
         config=Path("c.yaml"), checkpoint=Path("b.pt"), input=Path("in/"),
         output=None, device="cpu",
     )
-    assert app.infer(args) == 0
+    assert infer_cmd.infer(args) == 0
     assert hit["a"] is args
 
 
 def test_experiment_dispatches_to_experiment_command(monkeypatch):
-    import spectramr.cli.app as app
     import spectramr.main as main_mod
+    from spectramr.cli.commands import experiment as experiment_cmd
 
     hit = {}
     monkeypatch.setattr(main_mod, "experiment_command", lambda a: hit.setdefault("a", a))
@@ -199,7 +199,7 @@ def test_experiment_dispatches_to_experiment_command(monkeypatch):
         config=Path("c.yaml"), experiment="exp1", max_epochs=10,
         checkpoint_interval=5, device="cpu",
     )
-    assert app.experiment(args) == 0
+    assert experiment_cmd.experiment(args) == 0
     assert hit["a"].experiment == "exp1"
 
 

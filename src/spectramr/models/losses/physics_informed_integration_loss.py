@@ -67,7 +67,7 @@ class PhysicsInformedLoss(nn.Module):
         """Return dict with ``total``/``l2_image``/``dc_loss``/``regularization``."""
         l2_image = self.mse(pred_image, target_image)
 
-        dc_loss = torch.tensor(0.0, device=pred_image.device)
+        dc_loss = torch.zeros((), device=pred_image.device)
         if self.lambda_dc > 0 and pred_kspace is not None and ref_kspace is not None:
             if mask is not None:
                 if pred_kspace.ndim == 4 and mask.ndim == 3:
@@ -87,7 +87,7 @@ class PhysicsInformedLoss(nn.Module):
                 )
 
         # Placeholder for smoothness / TV / etc.
-        reg_loss = torch.tensor(0.0, device=pred_image.device)
+        reg_loss = torch.zeros((), device=pred_image.device)
 
         total_loss = (
             self.lambda_l2 * l2_image + self.lambda_dc * dc_loss + self.lambda_reg * reg_loss

@@ -16,10 +16,17 @@ from __future__ import annotations
 import textwrap
 import types
 import warnings
+from unittest.mock import patch
 
 import pytest
+import torch
+from torch.utils.data import DataLoader
 
 from spectramr.config.settings import TrainingSettings
+from spectramr.core.seeding import SeedPlan
+from spectramr.core.worker_policy import WorkerDecision
+from spectramr.data.builders.loader_plan import pin_memory_decision, resolve_loader_plan
+from spectramr.data.plane import director_build
 from spectramr.infrastructure.builders.context import BuilderContext
 from spectramr.infrastructure.builders.directors.data_pipeline_director import (
     DataPipelineDirector,
@@ -27,6 +34,65 @@ from spectramr.infrastructure.builders.directors.data_pipeline_director import (
     strided_validation_subset,
 )
 from tests.utils.data_config_stub import DataConfigStub
+
+
+@pytest.fixture(autouse=True)
+def _record_less_stand_ins_skip_the_split_guard(monkeypatch):
+    """These tests stub ``create_datasets`` with record-less stand-ins, often ``(dummy, dummy)``.
+
+    The split guard is pinned in ``test_data_pipeline_director_split_guard.py``; here it would
+    only refuse the stand-ins, not the behaviour under test.
+    """
+    from spectramr.data.splits import split_guard
+
+    monkeypatch.setattr(split_guard, "served_split_records", lambda *_a, **_k: {"train": [], "val": []})
+
+
+def _stub_train(captured: dict):
+    """Replace the plane train loader build, recording the route and the resolved request."""
+
+    def _train(route, request, *, plan):
+        captured.update(route=route, request=request)
+        return DataLoader(request.dataset, batch_size=1)
+
+    return patch.object(director_build, "build_plane_train_loader", _train)
+
+
+def _v1_manifest(tmp_path, rows, name="m.json", builder="manifest_from_files"):
+    """The crate's manifest v1 of ``rows`` (empty files under ``tmp_path``), as a path string."""
+    from spectramr.data.index.manifest_v1 import write_v1
+
+    for row in rows:
+        (tmp_path / row["path"]).touch()
+        if "target_path" in row:
+            (tmp_path / row["target_path"]).touch()
+    return str(write_v1(builder, tmp_path, "flat_nifti", rows, tmp_path / name))
+
+
+def _field_manifest(tmp_path, fields=(0.1, 3.0, 7.0), name="m.json", subjects=None):
+    """One ``.nii`` row per field strength (``subjects``: one subject per row, default one each)."""
+    rows = [
+        {
+            "path": f"s1_{f}.nii" if subjects is None else f"s{i}.nii",
+            "subject_id": f"s1_{f}" if subjects is None else f"s{i}",
+            "contrast": "T1w",
+            "field_strength": f,
+        }
+        for i, f in enumerate(fields)
+    ]
+    return _v1_manifest(tmp_path, rows, name)
+
+
+def _paired_manifest(tmp_path, name="paired.json"):
+    """A train pair and a validation pair, as a manifest v1 whose ``split_hint`` declares the sides."""
+    rows = [
+        {
+            "path": f"{a}.nii", "target_path": f"{b}.nii", "subject_id": subject, "contrast": "synth_lq",
+            "target_contrast": "synth_hq", "pairing_status": "paired", "split_hint": hint,
+        }
+        for a, b, subject, hint in (("a", "b", "s1", "train"), ("c", "d", "s2", "val"))
+    ]
+    return _v1_manifest(tmp_path, rows, name, "manifest_from_pairs")
 
 
 class TestResolveSfcExposeFlags:
@@ -89,12 +155,14 @@ class TestResolveSfcExposeFlags:
                 config_version: '1.0'
                 model: {model_type: standard_unet, in_channels: 1, out_channels: 1}
                 training: {training_mode: reconstruction, epochs: 1}
-                optimization: {optimizer_type: adam, learning_rate: 0.001}
-                logging: {log_dir: /tmp/logs}
+                optimization: {optimizer: {type: adam, learning_rate: 0.001}}
+                logging: {sinks: {dir: /tmp/logs}}
                 data:
                   dataset_type: nifti
-                  patch_size: [32, 32, 1]
-                  batch_size: 2
+                  sampling:
+                    patch_size: [32, 32, 1]
+                  loader:
+                    batch_size: 2
                   expose:
                     site_id: true
                     glm_design_matrix: true
@@ -130,18 +198,53 @@ class TestResolveSfcExposeFlags:
                 config_version: '1.0'
                 model: {model_type: standard_unet, in_channels: 1, out_channels: 1}
                 training: {training_mode: reconstruction, epochs: 1}
-                optimization: {optimizer_type: adam, learning_rate: 0.001}
-                logging: {log_dir: /tmp/logs}
+                optimization: {optimizer: {type: adam, learning_rate: 0.001}}
+                logging: {sinks: {dir: /tmp/logs}}
                 data:
                   dataset_type: nifti
-                  patch_size: [32, 32, 1]
-                  batch_size: 2
+                  sampling:
+                    patch_size: [32, 32, 1]
+                  loader:
+                    batch_size: 2
                   expose_glm_design_matrix: true
                 """))
         # pydantic's ValidationError subclasses ValueError; matching on the
         # base avoids an import this module does not otherwise need.
         with pytest.raises(ValueError, match="expose_glm_design_matrix"):
             TrainingSettings.from_yaml(config_file)
+
+
+# Manifests in this module name these files relative to the project root; the
+# resolver refuses a path that does not exist, so they exist under a pinned root.
+_MANIFEST_FILES = ("s1_0.1.nii", "s1_3.0.nii", "s1_7.0.nii", "a.nii", "b.nii")
+
+
+def _volume_mapped(tensor):
+    """A TensorDataset standing in for an mrixfields all_slices set, which must expose its map.
+
+    One volume per sample: the sampler needs a valid map, not a realistic sharing structure.
+    """
+    from torch.utils.data import TensorDataset
+
+    class _Stub(TensorDataset):
+        def __init__(self, t):
+            super().__init__(t)
+            self._index_map = [(i, 0) for i in range(len(self))]
+            self._max_resident_volumes = 2
+
+        def container_volume_paths(self):
+            return [frozenset({f"v{i}"}) for i in range(len(self))]
+
+    return _Stub(tensor)
+
+
+@pytest.fixture(autouse=True)
+def _manifest_files_exist(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("PROJECT_ROOT", str(tmp_path))
+    (tmp_path / "data").mkdir(exist_ok=True)  # the configs' default data_root
+    monkeypatch.chdir(tmp_path)  # an empty manifest data_root still falls back to the CWD
+    for name in _MANIFEST_FILES:
+        (tmp_path / name).touch()
 
 
 @pytest.fixture
@@ -159,17 +262,21 @@ def settings(tmp_path) -> TrainingSettings:
           epochs: 1
 
         optimization:
-          optimizer_type: adam
-          learning_rate: 0.001
+          optimizer:
+            type: adam
+            learning_rate: 0.001
 
         logging:
-          log_dir: /tmp/logs
+          sinks:
+            dir: /tmp/logs
           tensorboard_enabled: false
 
         data:
           dataset_type: synthetic
-          patch_size: [32, 32, 1]
-          batch_size: 2
+          sampling:
+            patch_size: [32, 32, 1]
+          loader:
+            batch_size: 2
         """)
     config_file = tmp_path / "config.yaml"
     config_file.write_text(config_yaml)
@@ -218,47 +325,24 @@ def test_init_marked_as_accepting_builder_context() -> None:
 def test_build_dataloaders_forwards_num_workers_to_train_queue(
     settings: TrainingSettings,
 ) -> None:
-    """``num_workers`` must reach the *training* queue, not just the val loader.
-
-    Regression: the train path read ``data.num_workers`` from the config and
-    ignored the ``num_workers`` argument, so an explicit override silently
-    affected only the validation loader. The queue config the train loader is
-    built from must carry the forwarded value.
-    """
-    from unittest.mock import patch
-
-    import torch
-    from torch.utils.data import DataLoader, TensorDataset
+    """``num_workers`` must reach the *training* route, not just the val loader."""
+    from torch.utils.data import TensorDataset
 
     from spectramr.data.builders.dataset_instantiator import DatasetInstantiator
-    from spectramr.data.builders.torchio_queue_builder import TorchIOQueueBuilder
 
     dummy = TensorDataset(torch.zeros(4, 1, 8, 8))
     captured: dict = {}
-
-    def _fake_create_datasets(*_args, **_kwargs):
-        return dummy, dummy
-
-    def _fake_build_train_queue(_train_ds, queue_config):
-        captured["queue_config"] = queue_config
-        return None, DataLoader(dummy, batch_size=1)
-
     with (
         patch.object(
-            DatasetInstantiator, "create_datasets", staticmethod(_fake_create_datasets)
+            DatasetInstantiator, "create_datasets", staticmethod(lambda *_a, **_k: (dummy, dummy))
         ),
-        patch.object(
-            TorchIOQueueBuilder,
-            "build_train_queue",
-            staticmethod(_fake_build_train_queue),
-        ),
+        _stub_train(captured),
     ):
-        director = DataPipelineDirector(settings)
-        director.build_dataloaders(num_workers=2, pin_memory=False)
+        DataPipelineDirector(settings).build_dataloaders(num_workers=2, pin_memory=False)
 
     # 2 is below the default (4) and below any share the reserve leaves, so it
     # distinguishes the forwarded value from a re-read of the config.
-    assert captured["queue_config"].num_workers == 2
+    assert captured["request"].num_workers == 2
 
 
 
@@ -268,20 +352,24 @@ def test_the_digital_twin_flag_reaches_both_chains(tmp_path) -> None:
     from unittest.mock import patch
 
     from spectramr.data.builders.dataset_instantiator import DatasetInstantiator
-    from spectramr.data.transforms.tio_physics import DigitalTwinDegradation
-
     config_file = tmp_path / "config.yaml"
     config_file.write_text(
         textwrap.dedent("""
         config_version: '1.0'
         model: {model_type: standard_unet, in_channels: 1, out_channels: 1}
         training: {training_mode: reconstruction, epochs: 1}
-        optimization: {optimizer_type: adam, learning_rate: 0.001}
-        logging: {log_dir: /tmp/logs, tensorboard_enabled: false}
+        optimization: {optimizer: {type: adam, learning_rate: 0.001}}
+        logging: {sinks: {dir: /tmp/logs}, tensorboard_enabled: false}
         physics:
           field_strength: 0.3
           digital_twin: {apply_as_transform: true}
-        data: {dataset_type: synthetic, patch_size: [32, 32, 1], batch_size: 2}
+        data:
+          dataset_type: synthetic
+          sampling:
+            patch_size: [32, 32, 1]
+          loader:
+            batch_size: 2
+          acquisition: {phase_encode_axis: -1, acquired_pe_lines: {T1: 32}}
         """)
     )
     st = TrainingSettings.from_yaml(str(config_file))
@@ -298,10 +386,10 @@ def test_the_digital_twin_flag_reaches_both_chains(tmp_path) -> None:
         DataPipelineDirector(st).build_dataloaders(num_workers=0, pin_memory=False)
 
     for name, chain in chains.items():
-        assert any(isinstance(t, DigitalTwinDegradation) for t in chain.transforms), name
+        assert "DigitalTwinDegradation" in [type(t).__name__ for t in chain.transforms], name
 
 
-# ── F4 (smoke 2026-06-16): oracle_bssfp must self-index, not load_fastmri_splits ─
+# ── F4 (smoke 2026-06-16): oracle_bssfp must self-index, not load_index ─
 
 
 def test_self_indexed_types_include_oracle_bssfp() -> None:
@@ -328,7 +416,7 @@ def test_skip_set_is_derived_not_restated() -> None:
     that is exactly the shape the stale list satisfied for two months.
     """
     from spectramr.data.builders.dataset_instantiator import DatasetInstantiator
-    from spectramr.data.datasets.registry import DATASET_REGISTRY
+    from spectramr.data.builders.dataset_routes import DATASET_REGISTRY
     from spectramr.infrastructure.builders.directors.data_pipeline_director import (
         _self_indexed_dataset_types,
     )
@@ -382,15 +470,20 @@ def _oracle_settings(tmp_path) -> TrainingSettings:
           training_mode: reconstruction
           epochs: 1
         optimization:
-          optimizer_type: adam
-          learning_rate: 0.001
+          optimizer:
+            type: adam
+            learning_rate: 0.001
         logging:
-          log_dir: /tmp/logs
+          sinks:
+            dir: /tmp/logs
           tensorboard_enabled: false
         data:
           dataset_type: oracle_bssfp
-          patch_size: [32, 32, 1]
-          batch_size: 2
+          oracle_bssfp: {enabled: true, b0_map: /tmp/b0.nii}
+          sampling:
+            patch_size: [32, 32, 1]
+          loader:
+            batch_size: 2
         """)
     config_file = tmp_path / "oracle_config.yaml"
     config_file.write_text(config_yaml)
@@ -402,43 +495,23 @@ def test_oracle_bssfp_skips_fastmri_manifest_loading(tmp_path) -> None:
     fastMRI splitter (which raised at ``_build_on_the_fly_index``). It builds
     its own index in DatasetInstantiator, so the manifest-loading branch is
     skipped entirely."""
-    from unittest.mock import patch
-
-    import torch
-    from torch.utils.data import DataLoader, TensorDataset
+    from torch.utils.data import TensorDataset
 
     from spectramr.data.builders.dataset_instantiator import DatasetInstantiator
-    from spectramr.data.builders.manifest_loader import ManifestLoader
-    from spectramr.data.builders.torchio_queue_builder import TorchIOQueueBuilder
+    from spectramr.data.index.manifest_loader import ManifestLoader
 
     settings = _oracle_settings(tmp_path)
     dummy = TensorDataset(torch.zeros(4, 1, 8, 8))
 
-    def _fake_create_datasets(*_a, **_k):
-        return dummy, dummy
-
-    def _fake_build_train_queue(_train_ds, queue_config):
-        return None, DataLoader(dummy, batch_size=1)
-
     def _must_not_call(*_a, **_k):
-        raise AssertionError(
-            "load_fastmri_splits called for oracle_bssfp — F4 skip-set regression"
-        )
+        raise AssertionError("load_index called for oracle_bssfp — F4 skip-set regression")
 
     with (
         patch.object(
-            DatasetInstantiator, "create_datasets", staticmethod(_fake_create_datasets)
+            DatasetInstantiator, "create_datasets", staticmethod(lambda *_a, **_k: (dummy, dummy))
         ),
-        patch.object(
-            TorchIOQueueBuilder,
-            "build_train_queue",
-            staticmethod(_fake_build_train_queue),
-        ),
-        patch.object(
-            ManifestLoader,
-            "load_fastmri_splits",
-            staticmethod(_must_not_call),
-        ),
+        _stub_train({}),
+        patch.object(ManifestLoader, "load_index", staticmethod(_must_not_call)),
     ):
         director = DataPipelineDirector(settings)
         train_loader, _ = director.build_dataloaders(num_workers=0, pin_memory=False)
@@ -446,82 +519,8 @@ def test_oracle_bssfp_skips_fastmri_manifest_loading(tmp_path) -> None:
     assert train_loader is not None
 
 
-def test_mrixfields_bypasses_tio_queue(tmp_path) -> None:
-    # REGRESSION (cohort-wide): mrixfields emits plain-dict samples; routing them through
-    # tio.Queue crashes (subj.get_images_names() on a dict). The director must bypass the
-    # queue and use the leaf DataLoaderBuilder, exactly like npy_slice.
-    import json
-    import textwrap
-    from unittest.mock import patch
-
-    import torch
-    from torch.utils.data import DataLoader, TensorDataset
-
-    from spectramr.data.builders.dataset_instantiator import DatasetInstantiator
-    from spectramr.data.builders.torchio_queue_builder import TorchIOQueueBuilder
-
-    manifest = {
-        "data_root": "",
-        "records": [
-            {
-                "path": f"s1_{f}.nii",
-                "file_id": f"s1_{f}",
-                "field_strength": f,
-                "contrast": "T1w",
-                "subject_id": f"s1_{f}",
-                "pairing_group": f"s1_{f}|T1w",
-            }
-            for f in (0.1, 3.0, 7.0)
-        ],
-    }
-    mpath = tmp_path / "m.json"
-    mpath.write_text(json.dumps(manifest))
-    cfg_file = tmp_path / "cfg.yaml"
-    cfg_file.write_text(textwrap.dedent(f"""
-        config_version: '1.0'
-        model: {{model_type: standard_unet, in_channels: 1, out_channels: 1}}
-        training: {{training_mode: reconstruction, epochs: 1}}
-        optimization: {{optimizer_type: adam, learning_rate: 0.001}}
-        logging: {{log_dir: /tmp/logs, tensorboard_enabled: false}}
-        data:
-          dataset_type: mrixfields
-          index_path: {mpath}
-          patch_size: [32, 32, 1]
-          batch_size: 2
-          mrixfields:
-            pairing_policy: multi_source
-            target_field: 7.0
-        """))
-    st = TrainingSettings.from_yaml(str(cfg_file))
-    dummy = TensorDataset(torch.zeros(4, 1, 8, 8))
-    called = {"queue": False}
-
-    def _fake_create(*_a, **_k):
-        return dummy, dummy
-
-    def _fake_queue(*_a, **_k):
-        called["queue"] = True
-        return None, DataLoader(dummy, batch_size=1)
-
-    with (
-        patch.object(
-            DatasetInstantiator, "create_datasets", staticmethod(_fake_create)
-        ),
-        patch.object(
-            TorchIOQueueBuilder, "build_train_queue", staticmethod(_fake_queue)
-        ),
-    ):
-        director = DataPipelineDirector(st)
-        train_loader, val_loader = director.build_dataloaders()
-
-    assert (
-        called["queue"] is False
-    )  # queue bypassed -> no get_images_names() crash on dicts
-    assert train_loader is not None and val_loader is not None
-
-
 def test_validation_loader_uses_no_worker_fanout(tmp_path) -> None:
-    # REGRESSION (cohort-wide validation OOM, 2026-07): ``all_slices`` validation
+    # REGRESSION (cohort-wide validation OOM, 2026-07): whole-volume validation
     # walks every slice of every val volume, each a fresh ~226 MB decode. Building
     # the val loader with the *training* ``num_workers`` made each val worker decode
     # a SEPARATE volume in parallel at the first validation, on top of the resident
@@ -529,49 +528,30 @@ def test_validation_loader_uses_no_worker_fanout(tmp_path) -> None:
     # written (``num_validation_batches`` caps the loop, not the spawn-time
     # prefetch fan-out). The val loader must load in the main process
     # (``num_workers == 0``); training keeps its full fan-out.
-    import json
-    import textwrap
-    from unittest.mock import patch
-
-    import torch
     from torch.utils.data import TensorDataset
 
     from spectramr.data.builders.dataset_instantiator import DatasetInstantiator
 
-    manifest = {
-        "data_root": "",
-        "records": [
-            {
-                "path": f"s1_{f}.nii",
-                "file_id": f"s1_{f}",
-                "field_strength": f,
-                "contrast": "T1w",
-                "subject_id": f"s1_{f}",
-                "pairing_group": f"s1_{f}|T1w",
-            }
-            for f in (0.1, 3.0, 7.0)
-        ],
-    }
-    mpath = tmp_path / "m.json"
-    mpath.write_text(json.dumps(manifest))
+    mpath = _paired_manifest(tmp_path)
     cfg_file = tmp_path / "cfg.yaml"
     cfg_file.write_text(textwrap.dedent(f"""
         config_version: '1.0'
         model: {{model_type: standard_unet, in_channels: 1, out_channels: 1}}
         training: {{training_mode: reconstruction, epochs: 1}}
-        optimization: {{optimizer_type: adam, learning_rate: 0.001}}
-        logging: {{log_dir: /tmp/logs, tensorboard_enabled: false}}
+        optimization: {{optimizer: {{type: adam, learning_rate: 0.001}}}}
+        logging: {{sinks: {{dir: /tmp/logs}}, tensorboard_enabled: false}}
         data:
-          dataset_type: mrixfields
-          index_path: {mpath}
-          patch_size: [32, 32, 1]
-          batch_size: 2
-          num_workers: 4
-          persistent_workers: true
-          prefetch_factor: 2
-          mrixfields:
-            pairing_policy: multi_source
-            target_field: 7.0
+          dataset_type: nifti_paired
+          source:
+            paired_manifest_path: {mpath}
+          sampling:
+            patch_size: [32, 32, 1]
+          loader:
+            batch_size: 2
+            num_workers: 4
+            persistent_workers: true
+            prefetch_factor: 2
+          modes: {{train: {{sampler: {{type: full}}}}}}
         """))
     st = TrainingSettings.from_yaml(str(cfg_file))
     dummy = TensorDataset(torch.zeros(4, 1, 8, 8))
@@ -579,14 +559,24 @@ def test_validation_loader_uses_no_worker_fanout(tmp_path) -> None:
     def _fake_create(*_a, **_k):
         return dummy, dummy
 
-    with patch.object(
-        DatasetInstantiator, "create_datasets", staticmethod(_fake_create)
+    captured: dict = {}
+    with (
+        patch.object(DatasetInstantiator, "create_datasets", staticmethod(_fake_create)),
+        _stub_train(captured),
     ):
         director = DataPipelineDirector(st)
-        train_loader, val_loader = director.build_dataloaders(num_workers=4)
+        # The train fan-out is clamped to this host's core share; pin the share so the
+        # assertion below is about the validation guard, not the CI node's core count.
+        with patch(
+            "spectramr.data.builders.loader_plan.clamp_worker_count",
+            side_effect=lambda declared, *_a, reserved_cores, **_k: WorkerDecision(
+                declared, declared, None, False, "pinned by the test", reserved_cores
+            ),
+        ):
+            _, val_loader = director.build_dataloaders(num_workers=4)
 
     # Training keeps its full worker fan-out ...
-    assert train_loader.num_workers == 4
+    assert captured["request"].num_workers == 4
     # ... but validation loads in the main process: no second worker pool, so no
     # parallel per-worker volume decode that OOM-kills the host at first validation.
     assert val_loader.num_workers == 0
@@ -596,83 +586,54 @@ def test_validation_loader_uses_no_worker_fanout(tmp_path) -> None:
 
 def test_full_sampler_bypasses_tio_queue_for_training(tmp_path) -> None:
     # Full-slice training: ``modes.train.sampler.type='full'`` (whole-volume, no patching)
-    # must route TRAINING through the no-Queue DataLoaderBuilder — exactly like validation —
+    # must route TRAINING through the queue-free loader, like validation,
     # not the patch tio.Queue. Fixes the ULF 'patches of a slice' symptom + the queue
     # patch-filter silently dropping small (ADC) subjects below patch_size. Mirrors the
     # npy_slice/mrixfields bypass.
-    import json
     import textwrap
-    from unittest.mock import patch
 
     import torch
-    from torch.utils.data import DataLoader, TensorDataset
+    from torch.utils.data import TensorDataset
 
     from spectramr.data.builders.dataset_instantiator import DatasetInstantiator
-    from spectramr.data.builders.manifest_loader import ManifestLoader
-    from spectramr.data.builders.torchio_queue_builder import TorchIOQueueBuilder
 
-    manifest = {
-        "data_root": "",
-        "records": [
-            {
-                "primary_path": "a.nii",
-                "target_path": "b.nii",
-                "file_id": "s1",
-                "subject_id": "s1",
-                "contrast": "T1w",
-                "split_hint": "train",
-                "pairing_status": "paired",
-            }
-        ],
-    }
-    mpath = tmp_path / "paired.json"
-    mpath.write_text(json.dumps(manifest))
+    mpath = _paired_manifest(tmp_path)
     cfg_file = tmp_path / "cfg.yaml"
     cfg_file.write_text(textwrap.dedent(f"""
         config_version: '1.0'
         model: {{model_type: standard_unet, in_channels: 1, out_channels: 1}}
         training: {{training_mode: reconstruction, epochs: 1}}
-        optimization: {{optimizer_type: adam, learning_rate: 0.001}}
-        logging: {{log_dir: /tmp/logs, tensorboard_enabled: false}}
+        optimization: {{optimizer: {{type: adam, learning_rate: 0.001}}}}
+        logging: {{sinks: {{dir: /tmp/logs}}, tensorboard_enabled: false}}
         data:
           dataset_type: nifti_paired
-          paired_manifest_path: {mpath}
-          patch_size: [32, 32, 1]
-          batch_size: 2
+          source:
+            paired_manifest_path: {mpath}
+          sampling:
+            patch_size: [32, 32, 1]
+          loader:
+            batch_size: 2
           modes:
             train:
               sampler: {{type: full}}
         """))
     st = TrainingSettings.from_yaml(str(cfg_file))
     dummy = TensorDataset(torch.zeros(4, 1, 8, 8))
-    called = {"queue": False}
+    captured: dict = {}
 
     def _fake_create(*_a, **_k):
         return dummy, dummy
 
-    def _fake_queue(*_a, **_k):
-        called["queue"] = True
-        return None, DataLoader(dummy, batch_size=1)
-
     with (
-        patch.object(
-            ManifestLoader,
-            "load_paired_nifti_splits",
-            staticmethod(lambda *_a, **_k: ([], [])),
-        ),
         patch.object(
             DatasetInstantiator, "create_datasets", staticmethod(_fake_create)
         ),
-        patch.object(
-            TorchIOQueueBuilder, "build_train_queue", staticmethod(_fake_queue)
-        ),
+        _stub_train(captured),
     ):
         director = DataPipelineDirector(st)
         train_loader, val_loader = director.build_dataloaders()
 
-    assert (
-        called["queue"] is False
-    )  # 'full' sampler -> patch queue bypassed for training
+    assert captured["route"] == "full_slice"  # no patch queue under 'full'
     assert train_loader is not None and val_loader is not None
 
 
@@ -689,38 +650,26 @@ class TestBuildDataloadersKnobs:
         assert sig.parameters["num_workers"].default is None
 
     def test_build_dataloaders_wires_persistent_and_prefetch(self) -> None:
-        """Source pin: every leaf DataLoaderBuilder chain forwards
-        ``persistent_workers`` and ``prefetch_factor`` (previously unwired on
-        the val + npy_slice/mrixfields/full-sampler paths)."""
+        """Source pin: the train request carries the plan's persistence and prefetch, and the
+        plan reads each knob off the canonical ``data.loader`` sub-block."""
         import inspect
 
-        src = inspect.getsource(DataPipelineDirector.build_dataloaders)
-        assert src.count(".with_persistent_workers(_persistent_train)") == 2
-        assert src.count(".with_persistent_workers(_persistent_val)") == 2
-        assert src.count(".with_prefetch_factor(_prefetch)") == 4
-        # Resolution reads each knob off the CANONICAL sub-block and coerces
-        # the worker count to a concrete int (never None) before it reaches the
-        # leaf builders / queue config.
-        #
-        # Pinned on the receiver (`data_config.loader.<knob>`), not on an exact
-        # `getattr(...)` spelling: the old form pinned the legacy flat names and
-        # went red the moment phase 9a folded them under `loader`, which says
-        # nothing about whether the knob is still wired. The string-keyed half
-        # of this hazard -- a `getattr`/`hasattr` left on the old name while the
-        # value read moved -- is covered by
-        # tests/unit/config/schemas/test_renames.py::
-        # TestNoStringKeyedReadsOfFoldedNames.
+        request = inspect.getsource(DataPipelineDirector._train_route_and_request)
+        assert "persistent=plan.persistent_train," in request
+        assert "prefetch=plan.prefetch_factor," in request
+        # Pinned on the receiver (`data_config.loader.<knob>`), not on one `getattr` spelling.
+        plan_src = inspect.getsource(resolve_loader_plan)
         for knob in (
             "num_workers",
-            "pin_memory",
             "persistent_workers",
             "prefetch_factor",
         ):
             assert (
-                f'data_config.loader, "{knob}"' in src
-                or f"data_config.loader.{knob}" in src
+                f'data_config.loader, "{knob}"' in plan_src
+                or f"data_config.loader.{knob}" in plan_src
             ), f"{knob} is no longer read off data_config.loader"
-        assert "num_workers = int(num_workers or 0)" in src
+        assert "resolve_plain_prefetch(data_config.loader.prefetch_factor)" in plan_src
+        assert "data_config.loader.pin_memory" in inspect.getsource(pin_memory_decision)
 
 
 # ── WS4: build_dataloaders honors data.pin_memory (default None → read config) ─
@@ -862,7 +811,7 @@ class TestSliceSamplerSelection:
     """
 
     def test_builds_a_sampler_for_a_slice_expanded_dataset(self) -> None:
-        from spectramr.data.samplers import VolumeBlockedSliceSampler
+        from spectramr.data.volume_blocked_sampler import VolumeBlockedSliceSampler
         from spectramr.infrastructure.builders.directors.data_pipeline_director import (
             _build_slice_sampler,
         )
@@ -874,7 +823,7 @@ class TestSliceSamplerSelection:
             def container_volume_paths(self):
                 return [frozenset({"a", "b"}), frozenset({"b", "c"})]
 
-        sampler = _build_slice_sampler(_DS())
+        sampler = _build_slice_sampler(_DS(), seed=0)
         assert isinstance(sampler, VolumeBlockedSliceSampler)
         assert sorted(sampler) == [0, 1, 2, 3]
 
@@ -895,7 +844,7 @@ class TestSliceSamplerSelection:
             def container_volume_paths(self):
                 return [frozenset({"a", "b"}), frozenset({"b", "c"})]
 
-        assert _build_slice_sampler(_DS())._max_resident == 11
+        assert _build_slice_sampler(_DS(), seed=0)._max_resident == 11
 
     def test_returns_none_when_there_is_nothing_to_amortise(self) -> None:
         from spectramr.infrastructure.builders.directors.data_pipeline_director import (
@@ -912,8 +861,57 @@ class TestSliceSamplerSelection:
         class _Plain:
             pass
 
-        assert _build_slice_sampler(_Central()) is None
-        assert _build_slice_sampler(_Plain()) is None
+        assert _build_slice_sampler(_Central(), seed=0) is None
+        assert _build_slice_sampler(_Plain(), seed=0) is None
+
+    def test_a_wrapped_dataset_still_builds_the_volume_blocked_sampler(self) -> None:
+        """Each index-preserving wrapper forwards the mapping of the dataset under it."""
+        from spectramr.config.schemas.data import LatentDiffusionConfigSchema
+        from spectramr.data.builders.lazy_encode import LazyEncodeWrapper
+        from spectramr.data.builders.sfc_conformal_fmri_keys_wrapper import (
+            SFCConformalFMRIKeysWrapper,
+        )
+        from spectramr.data.volume_blocked_sampler import VolumeBlockedSliceSampler
+        from spectramr.infrastructure.builders.directors.data_pipeline_director import (
+            _build_slice_sampler,
+        )
+
+        class _DS:
+            _index_map: ClassVar = [(0, 0), (0, 1), (1, 0), (1, 1)]
+            _max_resident_volumes = 6
+
+            def __len__(self) -> int:
+                return 4
+
+            def container_volume_paths(self):
+                return [frozenset({"a", "b"}), frozenset({"b", "c"})]
+
+        lazy = LazyEncodeWrapper(
+            inner=_DS(),
+            config=LatentDiffusionConfigSchema(enabled=True, stage1_checkpoint="x.pt"),
+            encoder=lambda x: x,
+        )
+        for wrapped in (
+            SFCConformalFMRIKeysWrapper(_DS(), expose_site_id=True),
+            lazy,
+            SFCConformalFMRIKeysWrapper(lazy, expose_site_id=True),
+        ):
+            sampler = _build_slice_sampler(wrapped, seed=0, expects_volume_order=True)
+            assert isinstance(sampler, VolumeBlockedSliceSampler), type(wrapped).__name__
+
+    def test_an_all_slices_dataset_without_the_mapping_raises_not_shuffles(self) -> None:
+        from spectramr.infrastructure.builders.directors.data_pipeline_director import (
+            _build_slice_sampler,
+        )
+
+        class _Opaque:
+            """A wrapper that hides the mapping of the dataset under it."""
+
+            def __init__(self, inner) -> None:
+                self.inner = inner
+
+        with pytest.raises(ValueError, match="hides the container/volume mapping"):
+            _build_slice_sampler(_Opaque(object()), seed=0, expects_volume_order=True)
 
 
 def test_self_indexed_types_are_all_canonical() -> None:
@@ -936,23 +934,23 @@ def test_presplit_raises_for_a_self_indexed_type_that_is_not_skipped(tmp_path) -
     """The consequence the skip prevents: an unusable dataset type.
 
     This is the half a membership assertion cannot show. A self-indexed type
-    absent from the skip-set falls through to ``load_fastmri_splits``, which
-    globs ``*.h5``; on an arm carrying no ``index_path`` it raises before the
+    absent from the skip-set falls through to ``ManifestLoader.load_index``,
+    which reads a v1 manifest; on an arm carrying no ``index_path`` it raises before the
     arm's own creator is ever called. ``cine`` sat in exactly that state -- its
     creator globs ``*4d.nii.gz`` from ``source.root`` and works, but no config
     shape could reach it.
     """
-    import nibabel as nib
     import numpy as np
 
-    from spectramr.data.builders.manifest_loader import ManifestLoader
-    from spectramr.data.datasets.cine_dataset import build_cine_index
+    from spectramr.data.index.cine_index import build_cine_index
+    from spectramr.data.index.manifest_loader import ManifestLoader
     from spectramr.infrastructure.builders.directors.data_pipeline_director import (
         _self_indexed_dataset_types,
     )
+    from tests.utils import nifti_fixture as nii
 
-    nib.save(
-        nib.Nifti1Image(np.zeros((8, 8, 3, 5), dtype="float32"), np.eye(4)),
+    nii.save(
+        nii.Nifti1Image(np.zeros((8, 8, 3, 5), dtype="float32"), np.eye(4)),
         str(tmp_path / "patient001_4d.nii.gz"),
     )
     # The creator handles this root fine -- the pre-split is the only blocker.
@@ -961,133 +959,45 @@ def test_presplit_raises_for_a_self_indexed_type_that_is_not_skipped(tmp_path) -
     cfg = DataConfigStub(dataset_type="cine", data_root=str(tmp_path))
     cfg.datasets = []
     with pytest.raises((ValueError, RuntimeError)):
-        ManifestLoader.load_fastmri_splits(cfg)
+        ManifestLoader.load_index(cfg, 0)
 
     # ...which is precisely why the director must not route cine here.
     assert "cine" in _self_indexed_dataset_types()
-# ── D22/D7: validation.loader.num_workers, and why its guard runs EARLY ────────
 
 
-class TestSharesExpensiveVolumeDecode:
-    """``_shares_expensive_volume_decode`` is the one predicate behind two
-    opposite decisions: the train side blocks its epoch order by volume when it
-    is true, and the validation side refuses worker fan-out when it is true.
-    Extracted from ``_build_slice_sampler`` rather than re-derived, so the two
-    can never disagree about what "shares a decode" means.
-    """
+class TestSliceSamplerApplies:
+    def test_only_a_dataset_naming_its_volumes_gets_the_blocked_order(self) -> None:
+        from spectramr.infrastructure.builders.directors.data_pipeline_director import (
+            _build_slice_sampler,
+        )
 
-    @staticmethod
-    def _volume_backed():
-        class _DS:
+        class _VolumeBacked:
             _index_map: ClassVar = [(0, 0), (1, 0), (2, 1)]
             _max_resident_volumes = 6
 
             def container_volume_paths(self):
-                return [frozenset({"a"}), frozenset({"b"})]
+                return [frozenset({"a"}), frozenset({"b"}), frozenset({"b"})]
 
-        return _DS()
-
-    def test_true_for_slice_expanded_volume_containers(self) -> None:
-        from spectramr.infrastructure.builders.directors.data_pipeline_director import (
-            _shares_expensive_volume_decode,
-        )
-
-        assert _shares_expensive_volume_decode(self._volume_backed()) is True
-
-    def test_false_without_the_container_mapping(self) -> None:
-        """``npy_slice`` — samples are already independent 2-D files, so worker
-        fan-out costs nothing and the OOM mechanism does not apply."""
-        from spectramr.infrastructure.builders.directors.data_pipeline_director import (
-            _shares_expensive_volume_decode,
-        )
-
-        class _NpySlice:
-            pass
-
-        assert _shares_expensive_volume_decode(_NpySlice()) is False
-
-    def test_false_when_there_are_no_containers(self) -> None:
-        from spectramr.infrastructure.builders.directors.data_pipeline_director import (
-            _shares_expensive_volume_decode,
-        )
-
-        class _Central:
-            _index_map: ClassVar[list] = []
-
-            def container_volume_paths(self):
-                return []
-
-        assert _shares_expensive_volume_decode(_Central()) is False
-
-    def test_a_torch_subset_hides_the_answer(self) -> None:
-        """The reason the guard cannot run at the loader-construction site.
-
-        ``strided_validation_subset`` returns a plain ``torch.utils.data.Subset``
-        whenever validation is capped, and ``Subset`` forwards neither
-        ``container_volume_paths`` nor ``_index_map``. Asking after that rebind
-        answers "no shared decode" for a dataset that plainly has one — so the
-        guard would go quiet on capped arms, which are a large share of the very
-        cohort the oom_kill hit.
-        """
-        from torch.utils.data import Subset
-
-        from spectramr.infrastructure.builders.directors.data_pipeline_director import (
-            _shares_expensive_volume_decode,
-        )
-
-        raw = self._volume_backed()
-        assert _shares_expensive_volume_decode(raw) is True
-        assert _shares_expensive_volume_decode(Subset(raw, [0, 1])) is False
-
-    def test_a_wrapper_without_getattr_hides_the_answer(self) -> None:
-        """Same hazard via the optional wrappers. Neither ``LazyEncodeWrapper``
-        nor ``SFCConformalFMRIKeysWrapper`` defines ``__getattr__``."""
-        from spectramr.infrastructure.builders.directors.data_pipeline_director import (
-            _shares_expensive_volume_decode,
-        )
-
-        class _Wrapper:
-            def __init__(self, inner):
-                self.inner = inner
-
-        assert _shares_expensive_volume_decode(_Wrapper(self._volume_backed())) is False
-
-    def test_build_slice_sampler_agrees_with_the_predicate(self) -> None:
-        """SSOT: the sampler returns None exactly when the predicate is False."""
-        from spectramr.infrastructure.builders.directors.data_pipeline_director import (
-            _build_slice_sampler,
-            _shares_expensive_volume_decode,
-        )
-
-        class _Plain:
-            pass
-
-        for ds in (self._volume_backed(), _Plain()):
-            assert (_build_slice_sampler(ds) is not None) == (
-                _shares_expensive_volume_decode(ds)
-            )
+        assert _build_slice_sampler(_VolumeBacked(), seed=0) is not None
+        assert _build_slice_sampler(object(), seed=0) is None
 
 
 class TestValidationWorkerKnob:
-    """``validation.loader.num_workers`` (D7). The default 0 is the 2026-07 fix
-    for a cohort-wide cgroup oom_kill at the first validation; it is a knob
-    rather than a constant because the mechanism needs samples that share an
-    expensive decode, which ``npy_slice`` validation does not have."""
+    """``validation.loader.num_workers`` (D7)."""
 
-    def test_field_exists_and_defaults_to_zero(self) -> None:
+    def test_field_exists_and_defaults_to_one_background_thread(self) -> None:
         from spectramr.config.schemas.validation import ValidationLoaderConfigSchema
 
         field = ValidationLoaderConfigSchema.model_fields["num_workers"]
-        assert field.default == 0
+        assert field.default == 1
 
-    def test_description_carries_the_oom_history(self) -> None:
-        """A knob whose only safe value is the default must say WHY in the place
-        a user reads before setting it, or the next person re-opens the bug."""
+    def test_description_carries_the_memory_cost(self) -> None:
+        """Raising it costs host memory, so the place a user reads must say so."""
         from spectramr.config.schemas.validation import ValidationLoaderConfigSchema
 
         desc = ValidationLoaderConfigSchema.model_fields["num_workers"].description
         assert desc is not None
-        for token in ("oom", "volume", "npy_slice"):
+        for token in ("volume", "memory"):
             assert token in desc.lower(), f"{token!r} missing from the description"
 
     def test_negative_is_rejected_by_the_schema(self) -> None:
@@ -1098,137 +1008,14 @@ class TestValidationWorkerKnob:
         with pytest.raises(pydantic.ValidationError):
             ValidationLoaderConfigSchema(num_workers=-1)
 
-    def test_guard_runs_before_val_ds_is_rebound(self) -> None:
-        """Ordering pin, not a wiring pin.
-
-        ``val_ds`` is rebound twice after the datasets are created -- by
-        ``_apply_optional_wrappers`` and by ``strided_validation_subset`` -- and
-        both rebinds destroy the attributes the predicate reads (pinned
-        behaviourally above). The guard is only correct in the window between
-        ``create_datasets`` and the first rebind, so the position IS the
-        contract here.
-        """
-        import inspect
-
-        src = inspect.getsource(DataPipelineDirector.build_dataloaders)
-        # Anchor on STATEMENTS, not bare symbol names: the guard's own comment
-        # names `strided_validation_subset` twenty lines before the call site,
-        # so a bare-name `index()` resolves to the prose and mis-orders the
-        # chain. (It did, on the first run of this test.)
-        guard = src.index("if _val_num_workers > 0 and _shares_expensive")
-        created = src.index("train_ds, val_ds = DatasetInstantiator.create_datasets")
-        wrapped = src.index("train_ds, val_ds = self._apply_optional_wrappers")
-        strided = src.index("val_ds = strided_validation_subset(")
-
-        assert created < guard < wrapped < strided, (
-            "the validation-worker guard must sit between create_datasets and "
-            "the first rebind of val_ds; after either rebind it reads a Subset "
-            "or a wrapper and silently never fires"
-        )
-
     def test_knob_is_read_from_the_validation_block(self) -> None:
         import inspect
 
         src = inspect.getsource(DataPipelineDirector.build_dataloaders)
-        assert '_val_cfg.loader, "num_workers"' in src
+        assert "val_cfg.loader.num_workers" in inspect.getsource(resolve_loader_plan)
         assert "_val_num_workers = 0" not in src, "the hardcoded constant is back"
 
 
-class TestValidationWorkerGuardActuallyFires:
-    """The guard's ``raise`` must be EXECUTED by a test, not merely located by one.
-
-    The ordering pin and the predicate tests above both stay green against a
-    guard whose condition is inverted or written ``>= 0``: the pin only checks
-    where the statement sits, and the predicate tests never enter the branch.
-    Same standard applied to the CI gate in
-    ``tests/unit/ci/test_check_dataloader_construction_ssot.py`` — a check that
-    cannot fail is not a check.
-    """
-
-    @staticmethod
-    def _volume_backed():
-        class _DS:
-            _index_map: ClassVar = [(0, 0), (1, 0)]
-            _max_resident_volumes = 6
-
-            def container_volume_paths(self):
-                return [frozenset({"a"}), frozenset({"b"})]
-
-        return _DS()
-
-    def _director(self, tmp_path, monkeypatch, num_workers):
-        """A director whose dataset creation yields a volume-backed val set.
-
-        The worker count arrives through YAML rather than by poking the frozen
-        settings object, so the test exercises the real
-        config -> schema -> director path the knob has to survive.
-        """
-        from spectramr.data.builders import dataset_instantiator
-
-        config_file = tmp_path / "guard.yaml"
-        config_file.write_text(textwrap.dedent(f"""
-                config_version: '1.0'
-                model: {{model_type: standard_unet, in_channels: 1, out_channels: 1}}
-                training: {{training_mode: reconstruction, epochs: 1}}
-                optimization: {{optimizer_type: adam, learning_rate: 0.001}}
-                logging: {{log_dir: /tmp/logs}}
-                data:
-                  dataset_type: synthetic
-                  patch_size: [32, 32, 1]
-                  batch_size: 2
-                validation:
-                  enabled: true
-                  loader:
-                    num_workers: {num_workers}
-                """))
-        settings = TrainingSettings.from_yaml(str(config_file))
-        assert settings.validation.loader.num_workers == num_workers
-
-        ds = self._volume_backed()
-        monkeypatch.setattr(
-            dataset_instantiator.DatasetInstantiator,
-            "create_datasets",
-            staticmethod(lambda *a, **k: (ds, ds)),
-        )
-        return DataPipelineDirector(settings)
-
-    def test_nonzero_workers_on_a_volume_backed_val_set_raises(
-        self, tmp_path, monkeypatch
-    ) -> None:
-        director = self._director(tmp_path, monkeypatch, num_workers=4)
-        with pytest.raises(ValueError, match="whole-volume decode"):
-            director.build_dataloaders()
-
-    def test_the_message_names_the_knob_and_the_remedy(
-        self, tmp_path, monkeypatch
-    ) -> None:
-        """An oom_kill surfaces hours later with no attribution; this error is the
-        only place the run can say which knob caused it."""
-        director = self._director(tmp_path, monkeypatch, num_workers=4)
-        with pytest.raises(ValueError) as exc:
-            director.build_dataloaders()
-        message = str(exc.value)
-        assert "validation.loader.num_workers=4" in message
-        assert "oom_kill" in message
-        assert "npy_slice" in message  # the case where nonzero IS safe
-
-    def test_zero_workers_does_not_raise(self, tmp_path, monkeypatch) -> None:
-        """The negative half: the default must sail past the SAME dataset.
-
-        Without this, a guard hardcoded to raise unconditionally would pass the
-        two tests above.
-        """
-        director = self._director(tmp_path, monkeypatch, num_workers=0)
-        try:
-            director.build_dataloaders()
-        except Exception as exc:  # see the comment below
-            # Any failure here is downstream of the guard (there is no real data
-            # behind the stub), which is what "the guard did not fire" means for
-            # this test. Only the guard's own message would be a regression.
-            assert "whole-volume decode" not in str(exc), (
-                "the guard fired at the DEFAULT worker count; every arm in the "
-                "corpus would fail to build"
-            )
 class TestStridedSubsetReachesTheTail:
     """#171 residual (B9): the stride form left the tail unreachable.
 
@@ -1447,10 +1234,7 @@ class TestWorkerClampAtTheDirectorChokePoint:
     processes. That thrash is one of the reasons a multi-GPU run could come out
     SLOWER than the single-GPU baseline it was meant to beat.
 
-    The clamp lives in the director rather than in ``torchio_queue_builder``
-    because ``build_dataloaders`` unconditionally overwrites
-    ``queue_config.num_workers`` further down -- a clamp applied downstream is
-    dead code on the production path.
+    The clamp lives in the director's loader plan, so every route receives the clamped count.
     """
 
     @staticmethod
@@ -1469,46 +1253,27 @@ class TestWorkerClampAtTheDirectorChokePoint:
 
     @staticmethod
     def _run(settings, topology, monkeypatch, *, num_workers):
-        """Build the loaders with the leaf builders stubbed, return the director
-        and the queue config the train loader would have been built from."""
-        from unittest.mock import patch
-
-        import torch
-        from torch.utils.data import DataLoader, TensorDataset
+        """Build the loaders with the train loader stubbed, return the director
+        and the request the train loader would have been built from."""
+        from torch.utils.data import TensorDataset
 
         from spectramr.data.builders.dataset_instantiator import DatasetInstantiator
-        from spectramr.data.builders.torchio_queue_builder import TorchIOQueueBuilder
-        from spectramr.infrastructure.builders.directors import (
-            data_pipeline_director as dpd,
-        )
 
-        monkeypatch.setattr(dpd, "resolve_run_topology", lambda: topology)
+        monkeypatch.setattr("spectramr.core.topology.resolve_run_topology", lambda: topology)
 
         dummy = TensorDataset(torch.zeros(4, 1, 8, 8))
         captured: dict = {}
-
-        def _fake_create_datasets(*_args, **_kwargs):
-            return dummy, dummy
-
-        def _fake_build_train_queue(_train_ds, queue_config):
-            captured["queue_config"] = queue_config
-            return None, DataLoader(dummy, batch_size=1)
-
         with (
             patch.object(
                 DatasetInstantiator,
                 "create_datasets",
-                staticmethod(_fake_create_datasets),
+                staticmethod(lambda *_a, **_k: (dummy, dummy)),
             ),
-            patch.object(
-                TorchIOQueueBuilder,
-                "build_train_queue",
-                staticmethod(_fake_build_train_queue),
-            ),
+            _stub_train(captured),
         ):
             director = DataPipelineDirector(settings)
             director.build_dataloaders(num_workers=num_workers, pin_memory=False)
-        return director, captured["queue_config"]
+        return director, captured["request"]
 
     def test_four_ranks_on_sixteen_cores_clamp_eight_down_to_four(
         self, settings: TrainingSettings, monkeypatch
@@ -1518,10 +1283,10 @@ class TestWorkerClampAtTheDirectorChokePoint:
         # decoders per rank -- 16 total, which is what the node actually has.
         # The default reserve of 2 cores per rank for the main process leaves 2.
         topology = self._topology(world_size=4, local_world_size=4, cpus=16.0)
-        _director, queue_config = self._run(
+        _director, request = self._run(
             settings, topology, monkeypatch, num_workers=8
         )
-        assert queue_config.num_workers == 2
+        assert request.num_workers == 2
 
     def test_single_gpu_is_byte_identical(
         self, settings: TrainingSettings, monkeypatch
@@ -1529,10 +1294,10 @@ class TestWorkerClampAtTheDirectorChokePoint:
         # The whole point of a ceiling: an arm that already fits must not move,
         # or every single-GPU baseline in the shootout is invalidated by this PR.
         topology = self._topology(world_size=1, local_world_size=1, cpus=16.0)
-        _director, queue_config = self._run(
+        _director, request = self._run(
             settings, topology, monkeypatch, num_workers=7
         )
-        assert queue_config.num_workers == 7
+        assert request.num_workers == 7
 
     def test_the_clamp_never_raises_above_the_declared_value(
         self, settings: TrainingSettings, monkeypatch
@@ -1541,10 +1306,10 @@ class TestWorkerClampAtTheDirectorChokePoint:
         # carry a deliberately low count as an OOM fix; raising it would silently
         # re-open a bug that was closed by hand.
         topology = self._topology(world_size=1, local_world_size=1, cpus=64.0)
-        _director, queue_config = self._run(
+        _director, request = self._run(
             settings, topology, monkeypatch, num_workers=2
         )
-        assert queue_config.num_workers == 2
+        assert request.num_workers == 2
 
     def test_a_declared_zero_stays_zero(
         self, settings: TrainingSettings, monkeypatch
@@ -1554,10 +1319,10 @@ class TestWorkerClampAtTheDirectorChokePoint:
         # direction, the floor of 1 for positive values is what makes the
         # ``num_workers=0 + persistent_workers=True`` torch error unreachable.
         topology = self._topology(world_size=4, local_world_size=4, cpus=16.0)
-        _director, queue_config = self._run(
+        _director, request = self._run(
             settings, topology, monkeypatch, num_workers=0
         )
-        assert queue_config.num_workers == 0
+        assert request.num_workers == 0
 
     def test_unknown_cpu_budget_declines_to_reduce(
         self, settings: TrainingSettings, monkeypatch
@@ -1566,10 +1331,10 @@ class TestWorkerClampAtTheDirectorChokePoint:
         # be None. Guessing a share from a number we do not have would be a
         # silent default (non-negotiable 3); the clamp declines and warns.
         topology = self._topology(world_size=4, local_world_size=4, cpus=None)
-        _director, queue_config = self._run(
+        _director, request = self._run(
             settings, topology, monkeypatch, num_workers=8
         )
-        assert queue_config.num_workers == 8
+        assert request.num_workers == 8
 
     def test_the_decision_is_recorded_for_provenance(
         self, settings: TrainingSettings, monkeypatch
@@ -1578,7 +1343,7 @@ class TestWorkerClampAtTheDirectorChokePoint:
         # a re-timed arm is uncomparable to its own history for a reason nobody
         # can reconstruct.
         topology = self._topology(world_size=4, local_world_size=4, cpus=16.0)
-        director, _queue_config = self._run(
+        director, _request = self._run(
             settings, topology, monkeypatch, num_workers=8
         )
         train = director.worker_decisions["train"]
@@ -1589,23 +1354,29 @@ class TestWorkerClampAtTheDirectorChokePoint:
         # Validation defaults to 0 and must not be clamped into existence.
         assert director.worker_decisions["val"]["workers"] == 0
 
+    def test_queue_path_records_persistent_when_it_has_workers(
+        self, settings: TrainingSettings, monkeypatch
+    ) -> None:
+        # The train route receives the plan's persistence.
+        assert settings.data.loader.persistent_workers is True
+        topology = self._topology(world_size=1, local_world_size=1, cpus=16.0)
+        director, request = self._run(
+            settings, topology, monkeypatch, num_workers=2
+        )
+        train = director.worker_decisions["train"]
+        assert train["persistent"] is True
+        assert train["persistent_reason"] is None
+        assert request.persistent is True
+
 
 def _build_default_loaders(
     tmp_path, monkeypatch, *, persistent_yaml="", cpus=16.0, **build_kwargs
 ):
     """Build loaders; ``persistent_yaml`` is an optional extra ``data:`` line."""
-    import json
-    import textwrap
-    from unittest.mock import patch
-
-    import torch
     from torch.utils.data import TensorDataset
 
     from spectramr.core.topology import RunTopology
     from spectramr.data.builders.dataset_instantiator import DatasetInstantiator
-    from spectramr.infrastructure.builders.directors import (
-        data_pipeline_director as dpd,
-    )
 
     topology = RunTopology(
         execution_mode="slurm",
@@ -1616,47 +1387,42 @@ def _build_default_loaders(
         local_rank=0,
         cpus_on_node=cpus,
     )
-    monkeypatch.setattr(dpd, "resolve_run_topology", lambda: topology)
-    manifest = {
-        "data_root": "",
-        "records": [
-            {
-                "path": f"s1_{f}.nii",
-                "file_id": f"s1_{f}",
-                "field_strength": f,
-                "contrast": "T1w",
-                "subject_id": f"s1_{f}",
-                "pairing_group": f"s1_{f}|T1w",
-            }
-            for f in (0.1, 3.0, 7.0)
-        ],
-    }
-    mpath = tmp_path / "m.json"
-    mpath.write_text(json.dumps(manifest))
+    monkeypatch.setattr("spectramr.core.topology.resolve_run_topology", lambda: topology)
+    mpath = _paired_manifest(tmp_path)
     cfg_file = tmp_path / "cfg.yaml"
     cfg_file.write_text(textwrap.dedent(f"""
         config_version: '1.0'
         model: {{model_type: standard_unet, in_channels: 1, out_channels: 1}}
         training: {{training_mode: reconstruction, epochs: 1}}
-        optimization: {{optimizer_type: adam, learning_rate: 0.001}}
-        logging: {{log_dir: /tmp/logs, tensorboard_enabled: false}}
+        optimization: {{optimizer: {{type: adam, learning_rate: 0.001}}}}
+        logging: {{sinks: {{dir: /tmp/logs}}, tensorboard_enabled: false}}
         data:
-          dataset_type: mrixfields
-          index_path: {mpath}
-          patch_size: [32, 32, 1]
-          batch_size: 2
-          num_workers: 2
-          {persistent_yaml}
-          mrixfields:
-            pairing_policy: multi_source
-            target_field: 7.0
+          dataset_type: nifti_paired
+          source:
+            paired_manifest_path: {mpath}
+          sampling:
+            patch_size: [32, 32, 1]
+          loader:
+            batch_size: 2
+            num_workers: 2
+            {persistent_yaml}
+          modes: {{train: {{sampler: {{type: full}}}}}}
         """))
     st = TrainingSettings.from_yaml(str(cfg_file))
     dummy = TensorDataset(torch.zeros(4, 1, 8, 8))
-    with patch.object(
-        DatasetInstantiator, "create_datasets", staticmethod(lambda *a, **k: (dummy, dummy))
+    captured: dict = {}
+    with (
+        patch.object(
+            DatasetInstantiator, "create_datasets", staticmethod(lambda *a, **k: (dummy, dummy))
+        ),
+        _stub_train(captured),
     ):
-        return DataPipelineDirector(st).build_dataloaders(**build_kwargs)
+        _, val_loader = DataPipelineDirector(st).build_dataloaders(**build_kwargs)
+    request = captured["request"]
+    train = types.SimpleNamespace(
+        num_workers=request.num_workers, persistent_workers=request.persistent
+    )
+    return train, val_loader
 
 
 def test_persistent_workers_default_on_for_train_off_for_serial_val(
@@ -1769,3 +1535,240 @@ class TestPerSiteValidationLoader:
         cfg = self._config(a="/val/a.json", b=None)
         with pytest.raises(ValueError, match=r"\['b'\]"):
             dpd.DataPipelineDirector(cfg).build_multi_domain_val_loader()
+
+
+_ROLE_DATA_BLOCKS = {
+    # the plain-dict branch (npy_slice / mrixfields / flow_synthetic)
+    "dict_branch": """
+          dataset_type: mrixfields
+          source:
+            index_path: {manifest}
+          sampling:
+            patch_size: [32, 32, 1]
+          loader:
+            batch_size: 2
+          mrixfields: {{pairing_policy: multi_source, target_field: 7.0}}
+    """,
+    # the full-slice branch (modes.train.sampler.type: full)
+    "full_sampler": """
+          dataset_type: nifti_paired
+          source:
+            paired_manifest_path: {manifest}
+          sampling:
+            patch_size: [32, 32, 1]
+          loader:
+            batch_size: 2
+          modes: {{train: {{sampler: {{type: full}}}}}}
+    """,
+}
+
+
+@pytest.mark.parametrize("branch", sorted(_ROLE_DATA_BLOCKS))
+@pytest.mark.parametrize("declared", [None, "pad"])
+def test_train_loaders_collate_with_the_train_role(tmp_path, branch, declared) -> None:
+    """Both no-queue train branches build a train-role collate; validation keeps padding."""
+    manifest = _field_manifest(tmp_path) if branch == "dict_branch" else _paired_manifest(tmp_path)
+    data = _ROLE_DATA_BLOCKS[branch].format(manifest=manifest)
+    if declared is not None:
+        data += f"      collation: {{train_unequal_extents: {declared}}}\n"
+    cfg_file = tmp_path / "cfg.yaml"
+    cfg_file.write_text(
+        textwrap.dedent("""
+        config_version: '1.0'
+        model: {model_type: standard_unet, in_channels: 1, out_channels: 1}
+        training: {training_mode: reconstruction, epochs: 1}
+        optimization: {optimizer: {type: adam, learning_rate: 0.001}}
+        logging: {sinks: {dir: /tmp/logs}, tensorboard_enabled: false}
+        data:
+        """)
+        + textwrap.indent(textwrap.dedent(data), "  ")
+    )
+    st = TrainingSettings.from_yaml(str(cfg_file))
+    train = director_build.plane_collate(st.data, "train", (32, 32, 1))
+    val = director_build.plane_collate(st.data, "val", (32, 32, 1))
+
+    assert train.collate.__self__.options["on_unequal_extent"] == (declared or "raise")
+    assert val.collate.__self__.options["on_unequal_extent"] == "pad"
+
+
+class TestLazyEncodeReceivesLoaderWorkers:
+    """The lazy-encode device guard needs each loader's own worker count."""
+
+    def _cfg(self, tmp_path):
+        from spectramr.config.schemas.data import DataConfigSchema
+
+        return DataConfigSchema(
+            latent_diffusion={"enabled": True, "stage1_checkpoint": str(tmp_path / "e.pt")}
+        )
+
+    @staticmethod
+    def _ds():
+        from spectramr.data import plane as tio
+
+        return [tio.Subject(input=tio.ScalarImage(tensor=torch.zeros(1, 2, 2, 2)))]
+
+    def test_cuda_with_train_workers_raises(self, tmp_path) -> None:
+        from spectramr.data.builders.lazy_encode import LazyEncodeWrapper
+
+        torch.save(torch.nn.Identity(), str(tmp_path / "e.pt"))
+        with pytest.raises(ValueError, match="worker processes"):
+            LazyEncodeWrapper(
+                inner=self._ds(),
+                config=self._cfg(tmp_path).latent_diffusion,
+                device="cuda:0",
+                num_workers=2,
+            )
+
+
+def test_coil_processing_has_one_owner_in_the_pipeline() -> None:
+    """The director no longer carries a second coil pipeline (no production caller)."""
+    from spectramr.infrastructure.builders.directors import data_pipeline_director as mod
+
+    assert not hasattr(mod, "apply_coil_processing")
+    assert not hasattr(DataPipelineDirector, "coil_process")
+
+
+def test_create_datasets_receives_the_seed_plan(tmp_path) -> None:
+    """P16: the M4Raw pair draw is rooted on the plan's ``data_sample`` root, read from this plan."""
+    from torch.utils.data import TensorDataset
+
+    from spectramr.data.builders.dataset_instantiator import DatasetInstantiator
+
+    settings = _oracle_settings(tmp_path)
+    dummy = TensorDataset(torch.zeros(4, 1, 8, 8))
+    seen: dict = {}
+
+    def _fake_create(*_a, **kw):
+        seen.update(kw)
+        return dummy, dummy
+
+    with (
+        patch.object(DatasetInstantiator, "create_datasets", staticmethod(_fake_create)),
+        _stub_train({}),
+    ):
+        DataPipelineDirector(settings).build_dataloaders(num_workers=0, pin_memory=False)
+
+    assert seen["seed_plan"] == SeedPlan.for_data(settings)
+
+
+# ── one owner for the pin decision (C8) ────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("requested", "config_value", "cuda", "expected"),
+    [
+        (None, True, True, True),
+        (None, True, False, False),
+        (None, False, True, False),
+        (False, True, True, False),
+        (True, False, True, True),
+        (True, True, False, False),
+    ],
+)
+def test_pin_memory_decision_is_cuda_gated_for_every_caller(requested, config_value, cuda, expected):
+    """Every loader path takes pin from the plan, so a CPU host gets no pin."""
+    data_config = types.SimpleNamespace(loader=types.SimpleNamespace(pin_memory=config_value))
+    assert pin_memory_decision(requested, data_config, cuda_available=cuda) is expected
+
+
+def test_multi_domain_entry_points_default_workers_and_pin_to_the_config() -> None:
+    """A bare call reads ``data.loader``; a literal 0 default would override the config."""
+    import inspect
+
+    for fn in (
+        DataPipelineDirector.build_multi_domain_dataloaders,
+        DataPipelineDirector.build_multi_domain_val_loader,
+    ):
+        params = inspect.signature(fn).parameters
+        assert params["num_workers"].default is None
+        assert params["pin_memory"].default is None
+
+
+# ── one-sided builds: the split is unchanged, only the requested side is built ─
+
+
+@pytest.mark.parametrize("flag", ["train_only", "val_only"])
+def test_a_one_sided_build_splits_identically_and_builds_one_side(tmp_path, flag) -> None:
+    """The records each side receives match a two-sided build; the other side is dropped."""
+    from unittest.mock import patch
+
+    import torch
+    from torch.utils.data import TensorDataset
+
+    from spectramr.data.builders.dataset_instantiator import DatasetInstantiator
+    from spectramr.data.builders.dataset_routes import BuildSides
+
+    mpath = _paired_manifest(tmp_path)
+    cfg_file = tmp_path / "cfg.yaml"
+    cfg_file.write_text(textwrap.dedent(f"""
+        config_version: '1.0'
+        model: {{model_type: standard_unet, in_channels: 1, out_channels: 1}}
+        training: {{training_mode: reconstruction, epochs: 1}}
+        optimization: {{optimizer: {{type: adam, learning_rate: 0.001}}}}
+        logging: {{sinks: {{dir: /tmp/logs}}, tensorboard_enabled: false}}
+        data:
+          dataset_type: nifti_paired
+          source:
+            paired_manifest_path: {mpath}
+          sampling:
+            patch_size: [32, 32, 1]
+          loader:
+            batch_size: 2
+          modes: {{train: {{sampler: {{type: full}}}}}}
+        """))
+    st = TrainingSettings.from_yaml(str(cfg_file))
+    dummy = TensorDataset(torch.zeros(4, 1, 8, 8))
+    calls: list[tuple] = []
+
+    def _fake_create(_cfg, train_index, val_index, *_a, sides, **_k):
+        calls.append((list(train_index), list(val_index), sides))
+        return dummy, dummy  # a route that is not one_sided builds both
+
+    from spectramr.infrastructure.builders.directors import data_pipeline_director as dpd
+
+    wrapped: list[tuple] = []
+    real_wrap = dpd.wrap_lazy_encode
+
+    def _record_wrap(train_ds, val_ds, *a, **k):
+        wrapped.append((train_ds, val_ds))
+        return real_wrap(train_ds, val_ds, *a, **k)
+
+    with (
+        patch.object(DatasetInstantiator, "create_datasets", staticmethod(_fake_create)),
+        patch.object(dpd, "wrap_lazy_encode", _record_wrap),
+        _stub_train({}),
+    ):
+        DataPipelineDirector(st).build_dataloaders(num_workers=0, pin_memory=False)
+        director = DataPipelineDirector(st)
+        if flag == "val_only":
+            pair = director.build_dataloaders(num_workers=0, pin_memory=False, val_only=True)
+        else:
+            pair = director.build_dataloaders(num_workers=0, pin_memory=False, train_only=True)
+        train_loader, val_loader = pair
+
+    (both_train, both_val, both_sides), (train, val, sides) = calls
+    assert both_train and both_val
+    assert (train, val) == (both_train, both_val)
+    assert both_sides is BuildSides.BOTH
+    assert sides is (BuildSides.TRAIN if flag == "train_only" else BuildSides.VAL)
+    assert (train_loader is None, val_loader is None) == (flag == "val_only", flag == "train_only")
+    # Past the split guard, the side the build did not ask for is gone.
+    assert wrapped[0] == (dummy, dummy)
+    assert wrapped[1] == ((None, dummy) if flag == "val_only" else (dummy, None))
+
+
+def test_wrap_lazy_encode_takes_the_worker_counts_from_the_loader_plan(tmp_path, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from spectramr.data.builders import lazy_encode
+    from spectramr.infrastructure.builders.directors.optional_wrappers import wrap_lazy_encode
+
+    seen = []
+    monkeypatch.setattr(
+        lazy_encode, "_resolve_encoder_device", lambda d, n: seen.append(n) or torch.device("cpu")
+    )
+    torch.save(torch.nn.Identity(), str(tmp_path / "e.pt"))
+    cfg = TestLazyEncodeReceivesLoaderWorkers()._cfg(tmp_path)
+    plan = SimpleNamespace(train=SimpleNamespace(workers=4), val=SimpleNamespace(workers=2))
+    wrap_lazy_encode([0], [0], cfg, plan=plan)
+    assert seen == [4, 2]

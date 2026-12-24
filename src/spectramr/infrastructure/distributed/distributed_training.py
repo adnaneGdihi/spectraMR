@@ -11,6 +11,13 @@ import torch
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 
+from spectramr.core.compute_device import resolve_torch_device
+from spectramr.core.topology import (
+    resolve_local_rank,
+    resolve_local_world_size,
+    resolve_world_size,
+)
+
 
 @dataclass
 class DistributedAuditResult:
@@ -61,17 +68,24 @@ class RankUtility:
         DDP's ``device_ids`` must be a node-local device index, NOT the global
         rank: on a multi-node run the global rank exceeds the per-node device
         count, so ``device_ids=[global_rank]`` selects a non-existent or wrong
-        GPU (or raises). Prefer ``LOCAL_RANK`` (set by torchrun / our
-        ``launcher``); fall back to ``global_rank % device_count()`` for
-        contiguous per-node rank assignment.
+        GPU (or raises). The launcher's declaration wins, by the one rule in
+        ``core.topology`` (``LOCAL_RANK``, else ``SLURM_LOCALID``); with neither,
+        fall back to ``global_rank % device_count()`` for contiguous per-node rank
+        assignment.
         """
-        local = os.environ.get("LOCAL_RANK")
-        if local is not None:
-            return int(local)
+        rank = RankUtility.get_rank()
+        if dist.is_available() and dist.is_initialized():
+            world_size = dist.get_world_size()
+        else:
+            world_size, _ = resolve_world_size(os.environ)
+        local_world_size, _ = resolve_local_world_size(os.environ, world_size)
+        local_rank, source = resolve_local_rank(os.environ, rank, local_world_size)
+        if source.startswith("env:"):
+            return local_rank
         if torch.cuda.is_available():
             n = torch.cuda.device_count()
             if n > 0:
-                return RankUtility.get_rank() % n
+                return rank % n
         return 0
 
     @staticmethod
@@ -352,7 +366,9 @@ class DistributedMetricsCollector:
         snapshot = DistributedMetricsSnapshot(
             rank=self.rank,
             world_size=self.world_size,
-            device=("cuda" if torch.cuda.is_available() else "cpu"),
+            device=resolve_torch_device(
+                None, pipeline="distributed_label", source="DistributedMetricsSnapshot"
+            ).device,
         )
 
         if not dist.is_available() or not dist.is_initialized():
@@ -437,8 +453,7 @@ class DistributedTrainingContext:
             self.rank = RankUtility.get_rank()
             self.world_size = RankUtility.get_world_size()
             logging.info(
-                f"Initialized distributed training: "
-                f"rank={self.rank}, world_size={self.world_size}"
+                f"Initialized distributed training: rank={self.rank}, world_size={self.world_size}"
             )
 
         return self

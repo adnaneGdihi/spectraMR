@@ -41,6 +41,7 @@ def test_manager_canary():
         ("vit_encoder", 1.0),
         ("unet_base", 1.0),
         ("diffusion_unet", 0.1),
+        ("latent_diffusion_unet", 0.1),
     ],
 )
 def test_configure_for_model_type(model_type, expected_clip):

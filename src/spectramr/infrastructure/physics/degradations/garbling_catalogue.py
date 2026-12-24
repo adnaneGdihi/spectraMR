@@ -26,6 +26,8 @@ from spectramr.core.metrics.meta_evaluation.blackwell.catalogue import (
 )
 from spectramr.core.metrics.meta_evaluation.blackwell.order import RelationGraph, certify
 from spectramr.core.metrics.meta_evaluation.blackwell.relations import RelationCatalogue
+from spectramr.core.seed_lookup import fixed_seed
+from spectramr.core.seeding import generator_from_seed
 from spectramr.infrastructure.physics.degradations.registry import apply_degradation
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
 
@@ -49,10 +51,10 @@ class GarbledExperiment:
 
 def probe_garbling(code: str, theta: float, seed: int, shape: tuple[int, int]) -> float:
     """Relative change the code makes, after checking it is deterministic; raise otherwise."""
-    gen = torch.Generator().manual_seed(2468)
+    gen = generator_from_seed(fixed_seed("catalogue_garbling"))
     y = torch.randn((1, 1, *shape), dtype=torch.complex64, generator=gen) + 1.0
-    out1 = apply_degradation(code, y, theta, seed=seed)
-    out2 = apply_degradation(code, y, theta, seed=seed)
+    out1 = apply_degradation(code, y, theta, seed)
+    out2 = apply_degradation(code, y, theta, seed)
     if not torch.equal(out1, out2):
         raise ValueError(f"{code} at theta={theta}: not deterministic under a fixed seed")
     change = float((out1 - y).abs().norm() / y.abs().norm())
@@ -76,7 +78,7 @@ class GarblingRealiser:
         y = (h * xk)[None] + (exp.base.noise_std * rms * g) * noise
         if exp.code is not None:
             img = ifft2c(y)[:, None]
-            out = apply_degradation(exp.code, img, exp.severity, seed=exp.seed)[:, 0]
+            out = apply_degradation(exp.code, img, exp.severity, exp.seed)[:, 0]
             y = fft2c(out.to(torch.complex64))
         filtered = envelope[:, None].to(y.dtype) * y[None]
         return ifft2c(filtered).abs()

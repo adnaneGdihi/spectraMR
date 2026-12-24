@@ -649,3 +649,318 @@ def test_factory_refuses_a_metrics_attribute_that_names_nothing() -> None:
 
     with pytest.raises(TypeError, match="not a list or dict"):
         create_validation_metrics_computer(SimpleNamespace(metrics=SimpleNamespace(compute=[])))
+
+
+def test_suspend_summary_skips_summary_updates_and_keys_then_restores(monkeypatch) -> None:
+    """A held-out level scores a batch again; a summary metric must not count it twice."""
+    import torch
+
+    from spectramr.core.metrics.computer import ValidationMetricsComputer
+    from spectramr.core.metrics.registry import MetricsRegistry
+    from spectramr.core.metrics.types import ValidationMetricsConfig
+
+    class _Summary:
+        summarize = True
+
+        def __init__(self) -> None:
+            self.updates = 0
+
+        def update(self, preds, targets):
+            self.updates += 1
+
+    summary = _Summary()
+    real_get = MetricsRegistry.get
+    monkeypatch.setattr(
+        MetricsRegistry, "get", lambda name, **kw: summary if name == "kid" else real_get(name, **kw)
+    )
+    computer = ValidationMetricsComputer(
+        ValidationMetricsConfig.from_dict({"metrics": ["psnr", "kid"]}), device="cpu"
+    )
+    x, y = torch.rand(1, 1, 16, 16), torch.rand(1, 1, 16, 16)
+    with computer.suspend_summary():
+        with computer.suspend_summary():
+            pass
+        inside = computer.compute(x, y)
+    after = computer.compute(x, y)
+    assert "kid" not in inside and "psnr" in inside
+    assert "kid" in after and summary.updates == 1
+
+
+class TestSliceDataRangeRouting:
+    """The per-slice range reaches only the metrics that declare it, and a declared range wins."""
+
+    @staticmethod
+    def _spy(consumes: bool):
+        seen: list[dict] = []
+
+        class _Spy:
+            consumes_slice_data_range = consumes
+
+            def __call__(self, preds, target, **kwargs):
+                seen.append(kwargs)
+                return torch.tensor(0.5)
+
+        return _Spy(), seen
+
+    @pytest.mark.parametrize("consumes", [True, False])
+    def test_only_a_consumer_receives_it(self, consumes: bool) -> None:
+        from spectramr.core.metrics.data_range_contract import SLICE_DATA_RANGE_KWARG
+
+        spy, seen = self._spy(consumes)
+        computer = _computer_with("mae", spy)
+        x = torch.rand(2, 1, 8, 8)
+        computer.compute(x, x, data_range=2.0, **{SLICE_DATA_RANGE_KWARG: torch.ones(2)})
+        assert (SLICE_DATA_RANGE_KWARG in seen[0]) is consumes
+        assert seen[0]["data_range"] == 2.0
+
+    def test_a_declared_range_drops_it(self) -> None:
+        from spectramr.core.metrics.data_range_contract import SLICE_DATA_RANGE_KWARG
+
+        spy, seen = self._spy(True)
+        computer = _computer_with("mae", spy)
+        computer.data_range = 1.0
+        x = torch.rand(2, 1, 8, 8)
+        computer.compute(x, x, **{SLICE_DATA_RANGE_KWARG: torch.ones(2)})
+        assert SLICE_DATA_RANGE_KWARG not in seen[0]
+        assert seen[0]["data_range"] == 1.0
+
+
+# ---------------------------------------------------------------------------
+# Map-weighted metrics on a slice with no anatomy: declared not applicable
+# ---------------------------------------------------------------------------
+
+_MAP_METRICS = (
+    "null_space_residual",
+    "null_space_residual_fraction",
+    "reference_noise_corrected_mse",
+    "nex_equivalent",
+    "bias_squared",
+)
+
+
+def _slice_inputs(anatomy: bool):
+    """``(prediction, target, context)`` on a 4-coil 16 x 16 slice, k-space interleaved."""
+    from spectramr.core.metrics.coil_manifold import as_interleaved
+    from spectramr.core.metrics.context import MetricContext
+    from spectramr.infrastructure.physics.fft_ops import fft2c
+
+    gen = torch.Generator().manual_seed(0)
+
+    def noise() -> torch.Tensor:
+        return torch.complex(torch.randn(1, 4, 16, 16, generator=gen), torch.randn(1, 4, 16, 16, generator=gen))
+
+    maps = noise() if anatomy else torch.zeros(1, 4, 16, 16, dtype=torch.complex64)
+    k = as_interleaved(fft2c(noise()))
+    context = MetricContext(
+        coil_maps=maps, y_kspace=as_interleaved(fft2c(noise())), pred_alt=noise()
+    )
+    return k, as_interleaved(fft2c(noise())), context
+
+
+def _map_computer() -> ValidationMetricsComputer:
+    cfg = ValidationMetricsConfig(
+        metrics=[MetricSpec(name=n) for n in _MAP_METRICS], primary_metric=_MAP_METRICS[0]
+    )
+    return ValidationMetricsComputer(cfg, device="cpu")
+
+
+def test_a_slice_with_no_anatomy_is_declared_not_applicable_with_its_reason() -> None:
+    from spectramr.core.metrics.outcome import NotApplicableReason, NotApplicableSample
+
+    pred, target, context = _slice_inputs(anatomy=False)
+    computer = _map_computer()
+    out = computer.compute(pred, target, context=context)
+
+    for name in _MAP_METRICS:
+        assert isinstance(out[name], NotApplicableSample), name
+        assert math.isnan(out[name])
+        assert out[name].reason == "no_anatomy_under_the_coil_maps"
+        assert computer.last_not_applicable[name] is NotApplicableReason.NO_ANATOMY_UNDER_COIL_MAPS
+
+
+def test_a_slice_with_anatomy_scores_a_plain_finite_value() -> None:
+    from spectramr.core.metrics.outcome import NotApplicableSample
+
+    pred, target, context = _slice_inputs(anatomy=True)
+    computer = _map_computer()
+    out = computer.compute(pred, target, context=context)
+
+    for name in ("null_space_residual", "null_space_residual_fraction", "reference_noise_corrected_mse"):
+        assert math.isfinite(out[name]) and not isinstance(out[name], NotApplicableSample), name
+    assert not computer.last_not_applicable
+
+
+@pytest.mark.parametrize("poisoned", ["prediction", "maps"])
+def test_a_non_finite_input_stays_a_nan_that_is_not_declared(poisoned: str) -> None:
+    from spectramr.core.metrics.outcome import NotApplicableSample
+
+    pred, target, context = _slice_inputs(anatomy=True)
+    if poisoned == "prediction":
+        pred = pred.clone()
+        pred[0, 0, 0, 0] = float("nan")
+    else:
+        context.coil_maps[0, 0, 0, 0] = complex("nan")
+    computer = _map_computer()
+    out = computer.compute(pred, target, context=context)
+
+    assert math.isnan(out["null_space_residual"])
+    for name in _MAP_METRICS:
+        assert not isinstance(out[name], NotApplicableSample), name
+    assert not computer.last_not_applicable
+
+
+def test_a_non_map_metric_on_the_same_slice_is_never_declared_here() -> None:
+    from spectramr.core.metrics.outcome import NotApplicableSample
+
+    pred, target, context = _slice_inputs(anatomy=False)
+    cfg = ValidationMetricsConfig(metrics=[MetricSpec(name="mse")], primary_metric="mse")
+    out = ValidationMetricsComputer(cfg, device="cpu").compute(pred, target, context=context)
+    assert math.isfinite(out["mse"]) and not isinstance(out["mse"], NotApplicableSample)
+
+
+def test_the_declaration_adds_no_host_transfer() -> None:
+    from unittest import mock
+
+    from spectramr.core.metrics import scalar_transfer
+
+    pred, target, context = _slice_inputs(anatomy=False)
+    with mock.patch.object(scalar_transfer.torch, "stack", wraps=torch.stack) as stack_spy:
+        _map_computer().compute(pred, target, context=context)
+    assert stack_spy.call_count == 1
+
+
+class _OutOfCodomainSSIM:
+    """Stands in for an SSIM whose inputs broke its assumptions: the guard sees 1.5."""
+
+    def __call__(self, pred, target, **kwargs):
+        from spectramr.core.metrics.evaluation_metrics.ssim_core import _guard_ssim_codomain
+
+        return _guard_ssim_codomain(torch.tensor(1.5), metric_name="ssim")
+
+
+def test_deferred_ssim_guard_still_fails_the_batch() -> None:
+    comp = _computer_with("ssim", _OutOfCodomainSSIM())
+    with pytest.raises(ValueError, match=r"Metric 'ssim' raised ValueError.*outside its codomain"):
+        comp.compute(_P, _T)
+
+
+def test_ssim_values_unchanged_by_the_deferred_guard() -> None:
+    from spectramr.core.metrics.evaluation_metrics import SSIMMetric
+
+    gen = torch.Generator().manual_seed(0)
+    target = torch.rand(2, 1, 32, 32, generator=gen)
+    pred = (target + 0.05 * torch.randn(2, 1, 32, 32, generator=gen)).clamp(0, 1)
+    direct = SSIMMetric()(pred, target, data_range=1.0).item()
+    cfg = ValidationMetricsConfig(metrics=[MetricSpec(name="ssim")], primary_metric="ssim")
+    comp = ValidationMetricsComputer(cfg, device="cpu", data_range=1.0)
+    assert comp.compute(pred, target)["ssim"] == direct
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="sync detection needs CUDA")
+def test_image_metrics_cost_one_sync_per_compute() -> None:
+    names = ("psnr", "ssim", "mae", "mse", "hfen", "robust_mri_psnr", "clinical_ssim")
+    cfg = ValidationMetricsConfig(metrics=[MetricSpec(name=n) for n in names], primary_metric="psnr")
+    comp = ValidationMetricsComputer(cfg, device="cuda", data_range=1.0)
+    target = torch.rand(4, 1, 32, 32, device="cuda")
+    comp.compute(target * 0.9, target)
+    torch.cuda.synchronize()
+    syncs = []
+    import warnings
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        torch.cuda.set_sync_debug_mode("warn")
+        try:
+            comp.compute(target * 0.9, target)
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
+        syncs = [w for w in caught if "called a synchronizing" in str(w.message)]
+    assert len(syncs) == 1, [str(w.message) for w in syncs]
+
+
+# ---------------------------------------------------------------------------
+# Per-slice values (sample_scores): what a slice scores alone, not a share of a batch.
+# ---------------------------------------------------------------------------
+
+_IMAGE = ("robust_mri_psnr", "clinical_ssim", "hfen", "mae", "mse", "psnr", "ssim")
+_REP = ("reference_noise_corrected_mse", "rep_variance", "bias_squared", "nex_equivalent")
+
+
+def _image_computer() -> ValidationMetricsComputer:
+    cfg = ValidationMetricsConfig(metrics=[MetricSpec(name=n) for n in _IMAGE], primary_metric="psnr")
+    return ValidationMetricsComputer(cfg, device="cpu", data_range=1.0)
+
+
+def test_per_slice_values_equal_each_slice_scored_as_a_batch_of_one() -> None:
+    from spectramr.core.metrics.sample_scores import PerSampleValue, per_sample_scores
+
+    gen = torch.Generator().manual_seed(0)
+    target = torch.rand(4, 1, 32, 32, generator=gen) * torch.tensor([0.4, 0.7, 1.0, 0.2]).view(4, 1, 1, 1)
+    pred = (target + 0.05 * torch.randn(4, 1, 32, 32, generator=gen)).clamp(0, 1)
+    comp = _image_computer()
+    with torch.no_grad():
+        plain = comp.compute(pred, target)
+        with per_sample_scores():
+            batch = comp.compute(pred, target)
+            singles = [comp.compute(pred[b : b + 1], target[b : b + 1]) for b in range(4)]
+    for name in _IMAGE:
+        assert isinstance(batch[name], PerSampleValue)
+        assert float(batch[name]) == plain[name], "the batch value is unchanged"
+        assert batch[name].samples.tolist() == [s[name] for s in singles], name  # bitwise
+        assert all(type(s[name]) is float for s in singles), "a batch of one is its own slice"
+    assert all(type(v) is float for v in plain.values()), "off outside the scope"
+
+
+def test_context_metrics_are_cut_per_slice_with_their_coil_maps() -> None:
+    from spectramr.core.metrics.coil_manifold import as_interleaved
+    from spectramr.core.metrics.context import MetricContext
+    from spectramr.core.metrics.sample_scores import per_sample_scores
+    from spectramr.infrastructure.physics.fft_ops import fft2c
+
+    gen = torch.Generator().manual_seed(1)
+
+    def c(*shape):
+        return torch.complex(torch.randn(*shape, generator=gen), torch.randn(*shape, generator=gen))
+
+    maps = c(4, 4, 16, 16)
+    maps = maps / maps.abs().pow(2).sum(1, keepdim=True).sqrt()
+    x = maps * c(4, 1, 16, 16)
+
+    def k(noise):
+        return as_interleaved(fft2c(x + noise * c(4, 4, 16, 16)))
+
+    pred, ref, alt, y = k(0.05), k(0.1), k(0.05), k(0.1)
+    cfg = ValidationMetricsConfig(metrics=[MetricSpec(name=n) for n in _REP], primary_metric="rep_variance")
+    comp = ValidationMetricsComputer(cfg, device="cpu")
+
+    def ctx(i):
+        return MetricContext(coil_maps=maps[i], pred_alt=alt[i], y_kspace=y[i], signal_domain="kspace")
+
+    with torch.no_grad(), per_sample_scores():
+        batch = comp.compute(pred, ref, context=ctx(slice(None)))
+        singles = [comp.compute(pred[b : b + 1], ref[b : b + 1], context=ctx(slice(b, b + 1))) for b in range(4)]
+    for name in _REP:
+        assert batch[name].samples.tolist() == [s[name] for s in singles], name
+
+
+def test_a_context_without_a_per_slice_definition_fails_the_batch_loudly() -> None:
+    from spectramr.core.metrics.context import MetricContext
+    from spectramr.core.metrics.sample_scores import per_sample_scores
+
+    comp = _image_computer()
+    target = torch.rand(4, 1, 16, 16)
+    with per_sample_scores(), pytest.raises(ValueError, match="noise_cov"):
+        comp.compute(target, target, context=MetricContext(noise_cov=torch.eye(4)))
+
+
+def test_skip_in_subsets_narrows_only_calls_and_leaves_the_full_call_whole() -> None:
+    computer = _image_computer()
+    target = torch.rand(2, 1, 32, 32)
+    full = computer.compute(target * 0.9, target)
+    with computer.skip_in_subsets(("hfen", "mae")):
+        subset = computer.compute(target * 0.9, target, only=("psnr", "hfen"))
+        inside = computer.compute(target * 0.9, target)
+    after = computer.compute(target * 0.9, target, only=("psnr", "hfen"))
+    assert subset == {"psnr": full["psnr"]}
+    assert inside == full
+    assert after == {"psnr": full["psnr"], "hfen": full["hfen"]}

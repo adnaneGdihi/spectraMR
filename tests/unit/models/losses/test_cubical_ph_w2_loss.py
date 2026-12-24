@@ -37,30 +37,65 @@ def test_matching_uses_linfinity_ground_metric() -> None:
     """Per-pair cost is ``max(|Δbirth|, |Δdeath|)^p`` (L∞), not the L₁ sum.
 
     The L∞ ground metric is the one under which the Cohen-Steiner stability
-    theorem for persistence-diagram W_p holds. We pin a deterministic transport
-    plan via a stub ``ot`` module so the assertion does not depend on the EMD
-    solver, and check the returned matching cost equals the L∞ value.
+    theorem for persistence-diagram W_p holds.
     """
     import numpy as np
 
     from spectramr.models.losses.cubical_ph_w2_loss import _wasserstein_matching
 
-    class _DiagonalOT:
-        """Stub whose ``emd`` returns the diagonal (identity) transport plan."""
-
-        @staticmethod
-        def emd(wa, wb, cost):  # noqa: ANN001
-            return np.diag(wa)
-
     a = np.array([[0.0, 1.0]])  # birth 0, death 1
     b = np.array([[0.2, 1.3]])  # Δbirth 0.2, Δdeath 0.3
+    assert _wasserstein_matching(a, b, p=2).tolist() == [0]
+    cost = _matching_cost(a, b, [0], p=2)
+    # max(0.2, 0.3)^2 as a sum of p-th powers, with no 1/n normalisation.
+    assert cost == pytest.approx(0.09, abs=1e-12)
 
-    cost, _pairs = _wasserstein_matching(a, b, p=2, ot_module=_DiagonalOT())
 
-    # Plan = diag: the genuine pair costs max(0.2, 0.3)^2 = 0.09; the
-    # diagonal-to-diagonal pair costs 0 (Hera reduction). The cost is the sum of
-    # p-th powers over the chosen permutation, with no 1/n normalisation.
-    assert cost == pytest.approx(0.09, abs=1e-6)
+def _matching_cost(a, b, matched, p):
+    """Cost of a matching given as each ``a`` point's partner in ``b`` (>= len(b): erased)."""
+    import numpy as np
+
+    matched = np.asarray(matched)
+    genuine = matched < len(b)
+    pairs = np.abs(a[genuine] - b[matched[genuine]]).max(axis=1, initial=0.0)
+    left = np.setdiff1d(np.arange(len(b)), matched[genuine])
+    erased = np.concatenate([np.ptp(a[~genuine], axis=1), np.ptp(b[left], axis=1)]) / 2
+    return (pairs**p).sum() + (erased**p).sum()
+
+
+def _dense_optimum(a, b, p):
+    """The (n_a + n_b)-square Edelsbrunner-Harer assignment, as an independent oracle."""
+    import numpy as np
+    from scipy.optimize import linear_sum_assignment
+
+    n_a, n_b = len(a), len(b)
+    cost = np.zeros((n_a + n_b, n_a + n_b))
+    cost[:n_a, :n_b] = np.abs(a[:, None] - b[None]).max(axis=2) ** p
+    cost[:n_a, n_b:] = ((np.abs(a[:, 1] - a[:, 0]) / 2) ** p)[:, None]
+    cost[n_a:, :n_b] = ((np.abs(b[:, 1] - b[:, 0]) / 2) ** p)[None]
+    return cost[linear_sum_assignment(cost)].sum()
+
+
+@pytest.mark.parametrize("scale", [1.0, 1e-8, 1e4])
+@pytest.mark.parametrize("p", [1, 2, 3])
+@pytest.mark.parametrize(("n_a", "n_b"), [(0, 5), (5, 0), (1, 1), (40, 25), (25, 40), (120, 130)])
+def test_matching_reaches_the_dense_optimum(p, n_a, n_b, scale, monkeypatch) -> None:
+    import numpy as np
+
+    import spectramr.models.losses.cubical_ph_w2_loss as mod
+
+    monkeypatch.setattr(mod, "_MATCH_CHUNK", 16)  # crosses chunk borders
+    rng = np.random.default_rng(p * 1000 + n_a + n_b)
+    births = rng.random((n_a + n_b, 1))
+    dgm = scale * np.hstack([births, births + 0.2 * rng.random((n_a + n_b, 1))])
+    a, b = dgm[:n_a], dgm[n_a:]
+    matched = mod._wasserstein_matching(a, b, p=p)
+    # Solved at unit scale: the oracle must not share the rounding it checks.
+    optimum = _dense_optimum(a / scale, b / scale, p) * scale**p
+    assert _matching_cost(a, b, matched, p) == pytest.approx(optimum, rel=1e-9, abs=0.0)
+    assert len(matched) == n_a
+    genuine = matched[matched < n_b]
+    assert len(set(genuine)) == len(genuine)
 
 
 def test_diagonal_block_zeroed_routes_genuine_match() -> None:
@@ -75,9 +110,8 @@ def test_diagonal_block_zeroed_routes_genuine_match() -> None:
 
     a = np.array([[0.423, 0.461]])  # pred point
     b = np.array([[0.124, 0.798]])  # a genuine (if imperfect) target match
-    _cost, pairs = _wasserstein_matching(a, b, p=2, ot_module=ot)
-    # n_b == 1, so j == 0 is the genuine target and j >= 1 is the diagonal.
-    assert pairs == [(0, 0)]  # genuine; was (0, 1) [diagonal] pre-fix
+    # n_b == 1, so 0 is the genuine target and >= 1 is the diagonal.
+    assert _wasserstein_matching(a, b, p=2).tolist() == [0]
 
 
 def test_identity_backward_is_finite() -> None:
@@ -271,3 +305,52 @@ def test_wasserstein_p_reaches_the_loss() -> None:
 def test_stratify_subvolumes_above_one_is_refused() -> None:
     with pytest.raises(ValueError, match="not implemented"):
         CubicalPHWassersteinLoss(homology_dims=(0,), stratify_subvolumes=2)
+
+
+def test_gudhi_is_resolved_at_construction_not_import(monkeypatch) -> None:
+    """The loss-registry walk imports this module on every launch; gudhi waits for use."""
+    import spectramr.models.losses.cubical_ph_w2_loss as mod
+
+    monkeypatch.setattr(mod, "_gudhi", mod._UNRESOLVED)
+    CubicalPHWassersteinLoss(homology_dims=(0,))
+    assert mod._gudhi is gudhi
+
+
+def test_the_loss_scales_with_the_intensity_down_to_tiny_values() -> None:
+    """W_p is homogeneous, so a badly scaled volume must not change the matching."""
+    torch.manual_seed(0)
+    pred, target = torch.rand(2, 1, 1, 16, 16, dtype=torch.float64)
+    loss = CubicalPHWassersteinLoss(homology_dims=(0, 1))
+    reference = loss(pred, target)
+    assert reference > 0
+    assert loss(pred * 1e-8, target * 1e-8) / 1e-8 == pytest.approx(reference.item(), rel=1e-6)
+
+
+def test_a_mask_keeps_the_foreground_loss_and_its_gradient() -> None:
+    """The background is +inf: one ``inf * 0`` turned the whole masked loss into a silent 0."""
+    torch.manual_seed(0)
+    pred, target = torch.rand(2, 1, 1, 12, 12)
+    mask = torch.zeros(1, 1, 12, 12)
+    mask[..., 3:9, 3:9] = 1.0
+    loss_fn = CubicalPHWassersteinLoss(homology_dims=(0, 1))
+
+    masked = pred.clone().requires_grad_(True)
+    loss = loss_fn(masked, target, mask=mask)
+    loss.backward()
+    assert loss > 0
+    assert torch.isfinite(masked.grad).all()
+    assert masked.grad[mask > 0].abs().sum() > 0
+    assert not masked.grad[mask == 0].any()
+
+    # The foreground alone decides the value.
+    other = torch.where(mask > 0, pred, torch.rand_like(pred))
+    assert loss_fn(other, target, mask=mask) == loss.detach()
+    cropped = loss_fn(pred[..., 3:9, 3:9], target[..., 3:9, 3:9])
+    assert loss.detach() == pytest.approx(cropped.item(), rel=1e-6)
+
+
+def test_the_unmasked_loss_is_unchanged_by_an_all_ones_mask() -> None:
+    torch.manual_seed(1)
+    pred, target = torch.rand(2, 1, 1, 10, 10)
+    loss_fn = CubicalPHWassersteinLoss(homology_dims=(0, 1))
+    assert loss_fn(pred, target, mask=torch.ones_like(pred)) == loss_fn(pred, target)

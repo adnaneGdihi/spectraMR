@@ -12,6 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import torch
 import torch.nn as nn
 
@@ -76,7 +77,7 @@ def test_teichmuller_cold_diffusion_strategy_registered() -> None:
     assert "teichmuller_cold_diffusion" in TrainingStrategyFactory.STRATEGY_CLASS_PATHS
 
 
-def test_teichmuller_cold_diffusion_strategy_smoke() -> None:
+def test_teichmuller_cold_diffusion_strategy_smoke(monkeypatch: pytest.MonkeyPatch) -> None:
     """Smoke: the strategy computes a finite total loss.
 
     This fixture builds the instance with ``__new__`` (bypassing ``__init__``) and
@@ -90,6 +91,7 @@ def test_teichmuller_cold_diffusion_strategy_smoke() -> None:
     Every ``self.<lambda_*>`` the loss reads MUST be patched here. If you add one to
     ``__init__``, add it below or this test breaks in exactly the same way.
     """
+    from spectramr.infrastructure.training.loop_state import LoopState
     from spectramr.infrastructure.training.strategies.teichmuller_cold_diffusion_strategy import (
         TeichmullerColdDiffusionStrategy,
     )
@@ -99,6 +101,7 @@ def test_teichmuller_cold_diffusion_strategy_smoke() -> None:
             return x
 
     inst = TeichmullerColdDiffusionStrategy.__new__(TeichmullerColdDiffusionStrategy)
+    inst.loop_state = LoopState()
     inst.config = SimpleNamespace(training=SimpleNamespace(seed=0))
     inst.device = torch.device("cpu")
     inst.env = SimpleNamespace(
@@ -106,8 +109,9 @@ def test_teichmuller_cold_diffusion_strategy_smoke() -> None:
         device=torch.device("cpu"),
         config=inst.config,
     )
-    type(inst).generator_model = property(  # type: ignore[assignment]
-        lambda s: s.env.models["generator"]
+    # monkeypatch restores the class property, so later tests keep the real one.
+    monkeypatch.setattr(
+        type(inst), "generator_model", property(lambda s: s.env.models["generator"])
     )
     # Patch in the schedule head and buffers (would normally be done by __init__).
     from spectramr.models.diffusion.teichmuller_schedule import TeichmullerScheduleHead
@@ -189,79 +193,18 @@ def test_spd_geodesic_plotter_renders(tmp_path: Path) -> None:
     assert out is not None and out.is_file()
 
 
-# --- Data transforms -------------------------------------------------------
-
-
-def test_attach_conformal_jacobian_refuses_to_fabricate() -> None:
-    """Renamed from `..._identity_default`, which CERTIFIED the facade.
-
-    It asserted that the attach produced an all-ones Jacobian — and an
-    all-ones Jacobian weights the conformal data-consistency projection by 1,
-    i.e. it is numerically the plain path. Worse, it satisfied the isinstance
-    check that `ConformalDiffusionReconStrategy` raises on precisely to stop
-    that ("Fail loud, do NOT warn-and-run-plain-MSE ... the 'conformal'
-    paradigm is inert"). A punch-list test was pinning the thing that defeated
-    the guard (C13).
-    """
-    import pytest
-
-    from spectramr.data.transforms.sfc_conformal_fmri_keys import (
-        attach_conformal_jacobian,
-    )
-
-    batch = {"image": torch.randn(2, 1, 16, 16)}
-    with pytest.raises(ValueError, match="no real Jacobian"):
-        attach_conformal_jacobian(batch)
-    assert "conformal_jacobian" not in batch
-
-
-def test_attach_cortex_flatten_grid_shape() -> None:
-    from spectramr.data.transforms.sfc_conformal_fmri_keys import (
-        attach_cortex_flatten_grid,
-    )
-
-    batch = {"image": torch.randn(3, 1, 16, 16)}
-    attach_cortex_flatten_grid(batch, grid_height=8, grid_width=8)
-    assert batch["cortex_flatten_grid"].shape == (3, 8, 8, 2)
-
-
-def test_attach_glm_design_matrix_shape() -> None:
-    from spectramr.data.transforms.sfc_conformal_fmri_keys import attach_glm_design_matrix
-
-    batch = {"image": torch.randn(2, 1, 16, 16)}
-    attach_glm_design_matrix(batch, n_timepoints=16)
-    assert batch["design_matrix"].shape == (2, 16)
-
-
-def test_attach_scanner_id_default() -> None:
-    from spectramr.data.transforms.sfc_conformal_fmri_keys import attach_scanner_id
-
-    batch = {"image": torch.randn(4, 1, 8, 8)}
-    attach_scanner_id(batch, default_id=2)
-    assert batch["scanner_id"].tolist() == [2, 2, 2, 2]
-
-
-def test_attach_scanner_id_from_vendor_list() -> None:
-    from spectramr.data.transforms.sfc_conformal_fmri_keys import attach_scanner_id
-
-    batch = {"image": torch.randn(2, 1, 8, 8), "scanner": ["siemens", "ge"]}
-    attach_scanner_id(batch)
-    assert batch["scanner_id"].shape == (2,)
-    assert batch["scanner_id"][0] != batch["scanner_id"][1]
-
-
 # --- fMRI datasets ---------------------------------------------------------
 
 
 def test_fmri_volume_dataset_empty_dir(tmp_path: Path) -> None:
-    from spectramr.data.datasets.fmri_dataset import FMRIVolumeDataset
+    from spectramr.data.plane.datasets.fmri_volume import FMRIVolumeDataset
 
     ds = FMRIVolumeDataset(tmp_path)
     assert len(ds) == 0
 
 
 def test_fmri_volume_dataset_reads_npy(tmp_path: Path) -> None:
-    from spectramr.data.datasets.fmri_dataset import FMRIVolumeDataset
+    from spectramr.data.plane.datasets.fmri_volume import FMRIVolumeDataset
 
     arr = np.random.randn(4, 8, 8, 1).astype("float32")
     np.save(tmp_path / "vol.npy", arr)
@@ -273,7 +216,7 @@ def test_fmri_volume_dataset_reads_npy(tmp_path: Path) -> None:
 
 
 def test_cortical_surface_dataset_loads_paired_grid(tmp_path: Path) -> None:
-    from spectramr.data.datasets.fmri_dataset import CorticalSurfaceDataset
+    from spectramr.data.plane.datasets.cortical_surface import CorticalSurfaceDataset
 
     arr = np.random.randn(4, 8, 8, 1).astype("float32")
     np.save(tmp_path / "vol.npy", arr)
@@ -358,7 +301,9 @@ def test_surface_mamba_block_forward() -> None:
 
 def test_design_mrf_sequence_writes_yaml(tmp_path: Path) -> None:
     import argparse
+
     import yaml
+
     from spectramr.cli.design_mrf_sequence_cli import design_mrf_sequence_cmd
 
     target_path = tmp_path / "prior.yaml"
@@ -383,3 +328,15 @@ def test_design_mrf_sequence_writes_yaml(tmp_path: Path) -> None:
     parsed = yaml.safe_load(out_path.read_text())
     assert "pulse_sequence" in parsed
     assert len(parsed["pulse_sequence"]) == 16
+
+
+def test_cortical_recon_flatten_grid_rule_is_an_error_with_the_raise_text() -> None:
+    from spectramr.config.schemas.audit_plan_novel_2026_validators import (
+        _validate_cortical_recon_requires_flatten_grid,
+    )
+    from spectramr.config.schemas.validator_registry import get_validator_registry
+
+    rule = get_validator_registry()._validators["cortical_recon_requires_flatten_grid"]
+    assert rule.severity == "error"
+    (msg,) = _validate_cortical_recon_requires_flatten_grid({})
+    assert "degrades" not in msg and "raise" in msg

@@ -171,31 +171,29 @@ def test_aliased_vibration_puts_the_sideband_at_the_folded_position() -> None:
     assert float(out[(y0 + 6) % 80].abs().mean()) < 1e-3
 
 
-def test_integer_f_v_tr_is_a_static_displacement_without_ghosts() -> None:
+@pytest.mark.parametrize("mode", [M.SLICE_2D, M.MULTISLICE_2D])
+def test_integer_f_v_tr_is_a_static_displacement_without_ghosts(mode: M) -> None:
     n = 16
     g = torch.Generator().manual_seed(0)
     x = torch.randn(1, 1, n, n, generator=g).to(torch.complex64)
+    x = x if mode is M.SLICE_2D else x[:, :, None]
     kw = {"axis": "ro", "max_amplitude_mm": 4.0, "frequency_hz": 20.0, "tr_s": 0.5}
     out = apply_degradation(
         "mechanical_vibration",
         x,
         1.0,
         11,
-        geometry=replace(MS, mode=M.SLICE_2D, voxel_mm=VOXEL),
+        geometry=replace(MS, mode=mode, voxel_mm=VOXEL),
         **kw,
     )
-    # The same draw as the kernel: phi = 2 pi u[:, 1] from the seeded generator.
-    from spectramr.infrastructure.physics.degradations._common import _generator
-    from spectramr.infrastructure.physics.per_sample_rng import per_sample_rand
-
-    u = per_sample_rand(1, 2, generator=_generator(x.device, 11), device=x.device)
-    d_px = 4.0 / VOXEL[2] * math.sin(2 * math.pi * float(u[0, 1]))
-    # Deliberate raw-FFT oracle (independent of fft_ops): a rigid readout shift by d_px.
-    ref = torch.fft.fft(x, dim=-1, norm="ortho")
+    # Deliberate raw-FFT oracle (independent of fft_ops): one rigid readout shift for all lines.
+    spectrum = torch.fft.fft(x, dim=-1, norm="ortho")
+    ratio = (torch.fft.fft(out, dim=-1, norm="ortho") / spectrum)[..., 0, 1]
+    d_px = -float(ratio.angle().flatten()[0]) * n / (2 * math.pi)
+    assert 0.1 < abs(d_px) <= 4.0 / VOXEL[2]
     ref = torch.fft.ifft(
-        ref * torch.exp(-2j * math.pi * torch.fft.fftfreq(n) * d_px), dim=-1, norm="ortho"
+        spectrum * torch.exp(-2j * math.pi * torch.fft.fftfreq(n) * d_px), dim=-1, norm="ortho"
     )
-    assert abs(d_px) > 0.1
     torch.testing.assert_close(out, ref, rtol=0, atol=2e-5)
 
 

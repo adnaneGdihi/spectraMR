@@ -56,7 +56,7 @@ def test_resolution_agnostic_modes_round_trip_non_pow2(mode: str) -> None:
 def test_strict_hilbert_rejects_non_pow2() -> None:
     # The strict square-pow2 curve must FAIL LOUD on an incompatible size rather
     # than silently degrade — this is why the SR arm uses raster/hilbert_2d_rect.
-    with pytest.raises(AssertionError):
+    with pytest.raises(ValueError, match="square power-of-2"):
         _build("hilbert_2d")(torch.randn(1, 1, 130, 114))
 
 
@@ -93,3 +93,70 @@ def test_run_block_checkpointing_matches_plain_grads() -> None:
 
     assert torch.allclose(y, y_ref, atol=1e-6)
     assert torch.allclose(x.grad, g_ref, atol=1e-6)
+
+
+def _tiny_conditioned(monkeypatch: pytest.MonkeyPatch, contrast_emb_dim: int | None) -> MambaUNet:
+    # The Gated-Conv fallback stands in for the CUDA SSM kernel; only the conditioning is under test.
+    monkeypatch.setenv("SPECTRAMR_ALLOW_MAMBA_FALLBACK", "1")
+    torch.manual_seed(0)
+    return MambaUNet(
+        in_channels=2,
+        out_channels=2,
+        features=[8, 16],
+        mamba_config={"d_state": 4, "d_conv": 2, "expand": 2, "linearization_mode": "raster"},
+        time_embedding_dim=16,
+        contrast_emb_dim=contrast_emb_dim,
+    ).eval()
+
+
+@requires_cuda_for_mamba
+def test_the_contrast_embedding_reaches_the_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    """PLANTED: MambaUNet dropped ``contrast_emb`` in **kwargs, so |d out / d contrast| was 0."""
+    model = _tiny_conditioned(monkeypatch, contrast_emb_dim=12)
+    x, t = torch.randn(2, 2, 16, 16), torch.tensor([3, 3])
+    contrast = torch.randn(2, 12)
+    with torch.no_grad():
+        plain = model(x, timesteps=t)
+        one = model(x, timesteps=t, contrast_emb=contrast)
+        other = model(x, timesteps=t, contrast_emb=2 * contrast)
+    assert (plain - one).abs().max() > 1e-4
+    assert (one - other).abs().max() > 1e-4
+
+
+def test_a_contrast_embedding_of_the_wrong_width_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    model = _tiny_conditioned(monkeypatch, contrast_emb_dim=12)
+    with pytest.raises(ValueError, match="contrast_emb width 5"):
+        model(torch.randn(2, 2, 16, 16), timesteps=torch.tensor([3, 3]), contrast_emb=torch.randn(2, 5))
+
+
+def test_mamba_wrappers_name_every_key_they_forward_to_mamba_unet() -> None:
+    """The wrappers declare MambaUNet's own keys instead of forwarding a ``**kwargs`` bag."""
+    import inspect
+
+    from spectramr.models.generators.hyper_mamba_unet import HyperMambaUNet
+    from spectramr.models.generators.mamba_unet import MambaReconstruction, MambaUNet_v2
+
+    inner = inspect.signature(MambaUNet.__init__).parameters
+    keys = ("spatial_dims", "use_complex_conv", "time_embedding_dim", "contrast_emb_dim")
+    for cls in (HyperMambaUNet, MambaReconstruction, MambaUNet_v2):
+        params = inspect.signature(cls.__init__).parameters
+        assert all(p.kind is not p.VAR_KEYWORD for p in params.values()), cls.__name__
+        assert set(keys) <= set(params), cls.__name__
+        for key in keys:
+            if cls is HyperMambaUNet and key == "time_embedding_dim":
+                continue  # the wrapper's own default (256), set before the bag change
+            assert params[key].default == inner[key].default, (cls.__name__, key)
+
+
+@pytest.mark.parametrize("dim", [8, 16, 33, 64, 128])
+def test_timestep_embedding_bit_identical_to_pre_shared_ladder(dim):
+    import torch
+
+    from spectramr.models.generators.mamba_unet import MambaUNet
+    half = dim // 2
+    t = torch.linspace(0.0, 999.0, 5)
+    freqs = torch.exp(torch.arange(half) * -(torch.log(torch.tensor(10000.0)) / (half - 1)))
+    args = t[:, None] * freqs[None, :]
+    want = torch.cat([torch.sin(args), torch.cos(args)], dim=-1)
+    got = MambaUNet._get_sinusoidal_embedding(None, t, dim)
+    assert torch.equal(got[:, : 2 * half], want)

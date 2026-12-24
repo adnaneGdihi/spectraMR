@@ -25,6 +25,7 @@ sampler agree by construction. The metric ignores its ``target`` argument
 from __future__ import annotations
 
 import logging
+from typing import Any
 
 import torch
 
@@ -33,10 +34,7 @@ from spectramr.core.metrics.registry import register_metric
 logger = logging.getLogger(__name__)
 
 
-@register_metric(
-    name="bloch_manifold_residual",
-    aliases=["bloch_residual", "manifold_residual_l2"],
-)
+@register_metric(name="bloch_manifold_residual")
 class BlochManifoldResidual:
     r"""Reference-free metric: mean per-voxel distance to the Bloch manifold.
 
@@ -64,9 +62,9 @@ class BlochManifoldResidual:
         self.n_inner_iterations = int(n_inner_iterations)
         self.param_bounds = param_bounds
         self.normalize = bool(normalize)
-        self._projector = None  # lazy
+        self._projector: Any = None  # lazy
 
-    def _get_projector(self):
+    def _get_projector(self) -> Any:
         if self._projector is None:
             # Imported here to keep the metric module import light and to
             # avoid a hard models<-core edge at import time.
@@ -77,11 +75,11 @@ class BlochManifoldResidual:
             self._projector = BlochManifoldProjector(
                 pulse_sequence=self.pulse_sequence,
                 param_bounds=self.param_bounds,
-                n_inner_iterations=self.n_inner_iterations,
+                num_inner_iterations=self.n_inner_iterations,
             )
         return self._projector
 
-    @torch.no_grad()
+    @torch.no_grad()  # type: ignore[misc,unused-ignore]
     def __call__(
         self,
         prediction: torch.Tensor,
@@ -111,9 +109,7 @@ class BlochManifoldResidual:
     def name(self) -> str:
         return "bloch_manifold_residual"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
 
 __all__ = ["BlochManifoldResidual"]

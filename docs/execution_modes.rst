@@ -50,7 +50,20 @@ executing it — useful for inspecting the resolved resources:
 Resource flags — ``--account`` · ``--partition`` · ``--mem`` · ``--gpus`` ·
 ``--time`` · ``--nodes`` — populate a single ``ResourceSpec``. ``account`` and
 ``partition`` fall back to ``$SPECTRAMR_SLURM_ACCOUNT`` / ``$SPECTRAMR_SLURM_PARTITION``,
-so a non-default user need not edit anything to submit.
+so a non-default user need not edit anything to submit. ``--nodes`` above 1 is refused:
+``launch`` starts one node, and ``scripts/training/train_distributed.sbatch`` starts several.
+
+Process-group arms
+~~~~~~~~~~~~~~~~~~
+
+A training arm whose ``parallel.strategy`` is ``ddp``, ``fsdp`` or ``deepspeed`` needs a process
+group, even on one GPU. ``launch`` reads the strategy from the YAML (or from a
+``-- -O parallel.strategy=…`` override) and starts such an arm with ``torch.distributed.run`` and
+``train-distributed``, one rank per ``--gpus``. ``--where docker`` and ``apptainer`` refuse it, because the image's
+entrypoint cannot start more than one process.
+
+Each data-parallel rank serves its own share of every epoch. ``data.loader.batch_size`` is per
+rank, so two GPUs double the global batch. A multi-domain arm runs on one data-parallel rank only.
 
 Job arrays
 ~~~~~~~~~~
@@ -131,8 +144,8 @@ launched) leaves the block ``null``.
 Choosing a WHERE
 ----------------
 
-- **local** — runs in *this* process (no subprocess), the fastest path for
-  development and the default.
+- **local** — runs in *this* process, the fastest path for development and the default.
+  A process-group arm runs in subprocesses, one per GPU.
 - **docker** — ``docker run --gpus <N> -v $PWD:/workspace <image> <verb> …``;
   image overridable via ``$SPECTRAMR_DOCKER_IMAGE``.
 - **apptainer** — ``apptainer run --nv --env CUDA_VISIBLE_DEVICES=0,…,N-1

@@ -36,10 +36,8 @@ from spectramr.infrastructure.orchestration.campaign_evaluator import (
     PairwiseResult,
     UncertaintyReport,
 )
-from spectramr.infrastructure.orchestration.campaign_state import (
-    CampaignState,
-    ExperimentStatus,
-)
+from spectramr.infrastructure.orchestration.campaign_state import CampaignState
+from spectramr.infrastructure.orchestration.campaign_status import ExperimentStatus
 from spectramr.models.registry import register_model as _register_model
 from tests.fixtures.run_state_files import write_run_state
 
@@ -447,7 +445,7 @@ class _CampaignEvalWitness(_torch.nn.Module):
         return self.conv(x)
 
 
-def _witness_arm_yaml(tmp_path: Path) -> str:
+def _witness_arm_yaml(tmp_path: Path, optimization: dict | None = None) -> str:
     """A minimal arm declaring the three SSOT blocks the evaluator dropped."""
     cfg = {
         "config_version": "1.0",
@@ -459,11 +457,12 @@ def _witness_arm_yaml(tmp_path: Path) -> str:
         "data": {
             "sampling": {"patch_size": [16, 16]},
             "loader": {"batch_size": 1},
-            "processing": {"enable_log_scaling": True},
+            # log1p compression applies only inside k-space normalization (#2353).
+            "processing": {"enable_kspace_normalization": True, "enable_log_scaling": True},
         },
         "undersampling": {"enabled": True},
         "physics": {"data_consistency": {"enabled": True, "method": "soft"}},
-        "optimization": {},
+        "optimization": optimization or {},
         "logging": {},
     }
     path = tmp_path / "arm.yaml"
@@ -514,6 +513,37 @@ class TestCampaignEvaluatorRebuildsTheTrainedModel:
         assert _CampaignEvalWitness.seen.get("in_channels") == 3
         assert _CampaignEvalWitness.seen.get("out_channels") == 3
 
+    @pytest.mark.parametrize(
+        ("precision", "expected"),
+        [
+            ({}, (False, "highest")),
+            ({"allow_tf32": True, "float32_matmul_precision": "high"}, (True, "high")),
+        ],
+    )
+    def test_the_arms_fp32_policy_is_applied(self, tmp_path: Path, precision, expected) -> None:
+        """Torch's default leaves cuDNN TF32 on; the evaluator must run the arm's policy."""
+        from spectramr.core.fp32_precision import (
+            expected_fp32_precision_state,
+            fp32_precision_state,
+        )
+        from spectramr.infrastructure.orchestration.campaign_evaluator import (
+            CampaignEvaluator,
+        )
+
+        before = fp32_precision_state()
+        _torch.set_float32_matmul_precision("medium")
+        _torch.backends.cudnn.allow_tf32 = True
+        try:
+            ref = _CampaignEvalWitness(in_channels=3, out_channels=3)
+            (tmp_path / "ckpt").mkdir()
+            path = write_run_state(tmp_path / "ckpt" / "best.pt", {"generator": ref.state_dict()})
+            arm = _witness_arm_yaml(tmp_path, {"precision": precision} if precision else None)
+            CampaignEvaluator._reconstruct_model_from_config(arm, str(path), _torch.device("cpu"))
+            assert fp32_precision_state() == expected_fp32_precision_state(*expected)
+        finally:
+            _torch.set_float32_matmul_precision(before["float32_matmul_precision"])
+            _torch.backends.cudnn.allow_tf32 = before["cudnn_allow_tf32"]
+
     def test_a_checkpoint_that_shares_nothing_raises(self, tmp_path: Path) -> None:
         """The facade this closes: ``load_state_dict(strict=False)`` against a
         foreign checkpoint loads *nothing* and reports success, so the arm is
@@ -540,7 +570,7 @@ class TestCampaignEvaluatorRebuildsTheTrainedModel:
         """An edited YAML is reported, and the run's own artifact rebuilds the model."""
         import spectramr.infrastructure.orchestration.campaign_evaluator as ce
         from spectramr.config.settings import TrainingSettings
-        from spectramr.infrastructure.validation.resolved_config_artifact import (
+        from spectramr.infrastructure.validation.resolved_config_writer import (
             write_resolved_config,
         )
 
@@ -570,3 +600,31 @@ class TestCampaignEvaluatorRebuildsTheTrainedModel:
         assert seen["checkpoint"] == str(path)
         assert seen["source"]["kind"] == "resolved_config"
         assert "optimization" in seen["source"]["diverging_blocks"]
+
+
+@pytest.mark.differential
+def test_per_sample_metrics_npz_bytes_equal_np_savez(tmp_path: Path, monkeypatch) -> None:
+    import numpy as np
+
+    import spectramr.core.compute_device as cd
+    from spectramr.infrastructure.orchestration import campaign_evaluator as mod
+
+    class _Dev:
+        device = "cpu"
+
+    monkeypatch.setattr(cd, "resolve_torch_device", lambda *a, **k: _Dev())
+    ev = CampaignEvaluator()
+    monkeypatch.setattr(ev, "_reconstruct_model_from_config", lambda *a, **k: _torch.nn.Identity())
+    gen = _torch.Generator().manual_seed(0)
+    pairs = [(_torch.rand(1, 16, 16, generator=gen), _torch.rand(1, 16, 16, generator=gen))] * 2
+    monkeypatch.setattr(ev, "_load_test_samples", lambda _p: pairs)
+    seen: list[dict] = []
+    real = mod.WRITER.write_arrays
+    monkeypatch.setattr(
+        mod.WRITER, "write_arrays", lambda p, a, **kw: (seen.append(dict(a)), real(p, a, **kw))
+    )
+    out = ev._run_single_inference("c.pt", "c.yaml", "m.json", str(tmp_path / "new"))
+    assert out is not None and len(seen) == 1
+    (tmp_path / "old").mkdir()
+    np.savez(tmp_path / "old" / "per_sample_metrics.npz", **seen[0])
+    assert Path(out).read_bytes() == (tmp_path / "old" / "per_sample_metrics.npz").read_bytes()

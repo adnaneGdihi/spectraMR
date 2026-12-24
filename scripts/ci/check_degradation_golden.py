@@ -2,8 +2,9 @@
 
 Splitting the degradation registry into a package and adding 3-D support both
 claim to leave every 2-D output bit-identical. This hashes each registry key
-(plus ``DigitalTwinSimulator`` and ``tio_physics.DigitalTwinDegradation``) on
-CPU float32 and compares against a committed fixture.
+(plus ``DigitalTwinSimulator`` and the plane's ``DigitalTwinDegradation`` stage, drawing from its
+Philox streams keyed by run seed and file id) on CPU float32 and compares against a committed
+fixture.
 
 Regenerate ONLY on review, alongside an intentional behaviour change, and name
 the operators that moved in the commit. A new registry axis uses ``--add``: it
@@ -56,6 +57,7 @@ SIM_CONFIGS = {
         "enable_b0": False,
         "enable_b1": False,
         "enable_undersampling": True,
+        "mask_axis": "x",  # phase-encode lines (dim -1) on M4Raw
         "acceleration": 4.0,
     },
     "b1_gibbs_spike": {
@@ -129,7 +131,7 @@ def _simulate(sim, x: torch.Tensor) -> torch.Tensor:
 
 
 def _simulator_cases() -> dict[str, dict[str, object]]:
-    from spectramr.infrastructure.physics.digital_twin_simulator import DigitalTwinSimulator
+    from spectramr.infrastructure.physics.digital_twin.simulator import DigitalTwinSimulator
 
     x = _phantom((1, 1, 32, 32), True)
     cases = {}
@@ -140,31 +142,30 @@ def _simulator_cases() -> dict[str, dict[str, object]]:
     return cases
 
 
-def _tio_cases() -> dict[str, dict[str, object]]:
-    import torchio as tio
-
-    from spectramr.data.transforms.tio_physics import DigitalTwinDegradation
-    from spectramr.infrastructure.physics.digital_twin_simulator import DigitalTwinSimulator
-
-    def run() -> torch.Tensor:
-        torch.manual_seed(0)
-        sim = DigitalTwinSimulator(
-            im_size=(32, 32), enable_motion=False, enable_b0=False, enable_b1=True
-        )
-        raw = _phantom((2, 32, 32, 2), False)
-        subject = tio.Subject(kspace_raw=tio.ScalarImage(tensor=raw))
-        return DigitalTwinDegradation(sim, pe_axis="W")(subject)["input"].data
-
-    return {"tio_digital_twin_degradation": _record(run)}
+#: The plane twin case: the twin it degrades with, and the keys its draws are rooted at.
+PLANE_TWIN = {"enable_motion": False, "enable_b0": False, "enable_b1": True}
+PLANE_RUN_SEED = 0
+PLANE_FILE_ID = "golden"
 
 
-def _torchkbnufft_version() -> str | None:
-    """The NUFFT library behind the offres_blur_noncartesian hashes; ``None`` when absent."""
-    try:
-        import torchkbnufft
-    except ImportError:
-        return None
-    return str(torchkbnufft.__version__)
+def plane_twin_output(
+    sim_kwargs: dict[str, object] | None = None, run_seed: int = PLANE_RUN_SEED
+) -> torch.Tensor:
+    """``input`` of the plane ``DigitalTwinDegradation`` stage on the golden raw k-space."""
+    import spectramr.data.plane as plane
+    from spectramr.data.plane.project import DigitalTwinDegradation
+    from spectramr.infrastructure.physics.digital_twin.simulator import DigitalTwinSimulator
+
+    sim = DigitalTwinSimulator(im_size=(32, 32), **{**PLANE_TWIN, **(sim_kwargs or {})})
+    stage = DigitalTwinDegradation(sim, pe_axis="W", run_seed=run_seed)
+    raw = _phantom((2, 32, 32, 2), False)
+    subject = plane.Subject(kspace_raw=plane.ScalarImage(tensor=raw), file_id=PLANE_FILE_ID)
+    with plane.draw_scope(PLANE_FILE_ID, pass_index=0, seed=run_seed):
+        return stage(subject)["input"].data
+
+
+def _plane_cases() -> dict[str, dict[str, object]]:
+    return {"plane_digital_twin_degradation": _record(plane_twin_output)}
 
 
 def fingerprint() -> dict[str, object]:
@@ -174,7 +175,6 @@ def fingerprint() -> dict[str, object]:
         "cpu_capability": torch.backends.cpu.get_cpu_capability(),
         "mkl": torch.backends.mkl.is_available(),
         "mkldnn": torch.backends.mkldnn.is_available(),
-        "torchkbnufft_version": _torchkbnufft_version(),
     }
 
 
@@ -184,7 +184,7 @@ def compute_cases() -> dict[str, dict[str, object]]:
     torch.use_deterministic_algorithms(True)
     torch.set_num_threads(1)
     try:
-        return {**_registry_cases(), **_simulator_cases(), **_tio_cases()}
+        return {**_registry_cases(), **_simulator_cases(), **_plane_cases()}
     finally:
         torch.set_num_threads(threads)
         torch.use_deterministic_algorithms(previous)

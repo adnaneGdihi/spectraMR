@@ -22,11 +22,13 @@ reuse the same demodulator on held-out data.
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from typing import Any
 
 import torch
 import torch.nn as nn
 
+from spectramr.data.batch_types import read_batch_field, with_batch_fields
 from spectramr.infrastructure.distributed.owned_modules import OWNED_PARAM_GROUP
 
 from .owned_param_groups import add_owned_param_group
@@ -71,12 +73,14 @@ class PhaseDemodulator(nn.Module):
 class FieldProbeCoupledStrategy(ReconstructionTrainingStrategy):
     """Recon with learnable per-line phase demodulation."""
 
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities, paradigm="field_probe_coupled", workflows=None
+    )
+
     # parallel_compat: The phase demodulator is a bare group on opt_g, refused under ddp. It is
     # built only when a batch carries b0_trace and kspace, and rebuilt whenever the readout-line
     # count changes, so its creation is not a rank-symmetric point at which to wrap it.
     parallel_compat = frozenset({"replicated"})
-
-    lambda_self: float = 1e-2
 
     @classmethod
     def owned_module_declarations(cls, config: Any) -> tuple[tuple[str, str], ...]:
@@ -126,34 +130,24 @@ class FieldProbeCoupledStrategy(ReconstructionTrainingStrategy):
         # F6 (round 6 2026-05-17): orchestrator-kwargs canonical signature.
         # See TODO/audit/smoke_audit_20260516.md §F6.
         batch = self._resolve_legacy_batch(input_batch, kwargs)
-        if not isinstance(batch, dict) or "b0_trace" not in batch or "kspace" not in batch:
-            return super()._compute_losses_impl(
-                input_batch=input_batch, target_batch=target_batch, epoch=epoch, **kwargs
+        kspace = read_batch_field(batch, "kspace")
+        b0_trace = read_batch_field(batch, "b0_trace")
+        if b0_trace is None or kspace is None:
+            raise ValueError(
+                "field_probe_coupled requires batch['b0_trace'] and batch['kspace']; no data "
+                "producer emits b0_trace, so the demodulator would be silently skipped."
             )
-
-        kspace = batch["kspace"]
-        b0_trace = batch["b0_trace"]
         H = kspace.shape[-2]
         demod = self._ensure_demod(H, kspace.device)
         phase = demod(b0_trace, n_lines=H)
 
         kspace_corr = self.apply_demod(kspace, phase)
 
-        # Self-consistency: applying demod with -phase should round-trip.
-        kspace_round = self.apply_demod(kspace_corr, -phase)
-        self_loss = self.lambda_self * (kspace_round - kspace).abs().pow(2).mean()
-
-        patched = dict(batch)
-        patched["kspace"] = kspace_corr
+        patched = with_batch_fields(batch, kspace=kspace_corr)
         base = super()._compute_losses_impl(
             input_batch=input_batch,
             target_batch=target_batch,
             epoch=epoch,
             **{**kwargs, "batch": patched},
         )
-        base["loss_demod_self_consistency"] = self_loss
-        for total_key in ("loss_total", "g_total_loss"):
-            if total_key in base:
-                base[total_key] = base[total_key] + self_loss
-                break
         return base

@@ -76,6 +76,23 @@ def test_malformed_xml_raises_rather_than_returning_blanks():
         read_acquisition_params("<ismrmrdHeader><unclosed>")
 
 
+def test_a_non_numeric_value_raises_rather_than_reading_as_absent():
+    bad = "<ismrmrdHeader><sequenceParameters><TR>fast</TR></sequenceParameters></ismrmrdHeader>"
+    with pytest.raises(ValueError, match="not valid XML"):
+        read_acquisition_params(bad)
+
+
+def test_a_namespace_less_header_reads_every_parameter():
+    p = read_acquisition_params(HEADER_3T.replace(' xmlns="http://www.ismrm.org/ISMRMRD"', ""))
+    assert (p.field_strength_t, p.tr_ms, p.te_ms, p.averages, p.bandwidth_hz_px) == (
+        3.0,
+        2000.0,
+        8.5,
+        1.0,
+        250.0,
+    )
+
+
 def test_require_raises_on_an_absent_parameter():
     with pytest.raises(MissingAcquisitionParameter, match="bandwidth_hz_px"):
         AcquisitionParams(field_strength_t=3.0).require("bandwidth_hz_px")
@@ -178,3 +195,20 @@ def test_sidecar_that_is_not_an_object_raises():
 
     with pytest.raises(ValueError, match="JSON object"):
         acquisition_from_sidecar([0.064])
+
+
+def test_the_header_tag_reader_is_named_for_what_it_returns() -> None:
+    """Two ``read_acquisition_params`` owners; the path-based one returns a tag dict."""
+    from spectramr.data.readers.acquisition_metadata import read_header_tags
+
+    assert callable(read_header_tags)
+
+
+def test_the_two_header_readers_agree_on_the_shared_fields() -> None:
+    from spectramr.infrastructure.physics.m4raw_pseudo_gt import parse_acquisition_header
+
+    params = read_acquisition_params(HEADER_3T)
+    tags = parse_acquisition_header(HEADER_3T)
+    assert tags["TR"] == params.tr_ms
+    assert tags["TE"] == params.te_ms
+    assert tags["field_strength_T"] == params.field_strength_t

@@ -7,7 +7,10 @@ are correctly resampled to a common grid before spatial augmentations.
 import numpy as np
 import pytest
 import torch
-import torchio as tio
+
+import spectramr.data.plane as tio
+
+pytestmark = pytest.mark.usefixtures("plane_draws")
 
 
 class TestResampleToReferenceTransform:
@@ -15,9 +18,7 @@ class TestResampleToReferenceTransform:
 
     @pytest.fixture
     def transform(self):
-        from spectramr.data.builders.torchio_transform_builder import (
-            _ResampleToReferenceTransform,
-        )
+        from spectramr.data.plane.project.resample_to_reference import _ResampleToReferenceTransform
         return _ResampleToReferenceTransform()
 
     @pytest.fixture
@@ -122,9 +123,7 @@ class TestEnsureMinimumSpatialSize:
 
     @pytest.fixture
     def transform_256(self):
-        from spectramr.data.builders.torchio_transform_builder import (
-            _EnsureMinimumSpatialSize,
-        )
+        from spectramr.data.plane.project.minimum_spatial_size import _EnsureMinimumSpatialSize
         return _EnsureMinimumSpatialSize((256, 256, 1))
 
     def test_pads_undersized_volume(self, transform_256):
@@ -186,9 +185,7 @@ class TestEnsureMinimumSpatialSize:
 
     def test_2d_patch_size(self):
         """Test with 2-element patch_size (auto-expand to 3D)."""
-        from spectramr.data.builders.torchio_transform_builder import (
-            _EnsureMinimumSpatialSize,
-        )
+        from spectramr.data.plane.project.minimum_spatial_size import _EnsureMinimumSpatialSize
         transform = _EnsureMinimumSpatialSize((128, 128))
         affine = np.eye(4)
         subject = tio.Subject(

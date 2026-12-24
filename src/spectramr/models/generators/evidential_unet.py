@@ -18,6 +18,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
+from spectramr.models.constructor_filter import declared_constructor_kwargs
 from spectramr.models.reconstruction.unet import StandardUNetGenerator as StandardUNet
 from spectramr.models.registry import register_model
 
@@ -40,20 +41,7 @@ class EvidentialMapping(nn.Module):
         Args:
             x: Raw logits [B, 4, ...]
         Returns:
-            Concatenated [gamma, nu, alpha, beta] with applied constraints
-
-        forward method for EvidentialMapping.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Concatenated [gamma, nu, alpha, beta] with applied constraints"""
         gamma = x[:, 0:1]  # Mean: Linear, no constraint
 
         # nu > 0 (virtual observations for the mean)
@@ -99,7 +87,7 @@ class EvidentialUNet(nn.Module):
             in_channels=in_channels,
             out_channels=max(features),  # Output heavy feature map
             features=features,
-            **kwargs,
+            **declared_constructor_kwargs(StandardUNet, kwargs, site="evidential_unet.unet"),
         )
 
         # Final prediction heads mapping latent features to the 4 parameters
@@ -126,20 +114,7 @@ class EvidentialUNet(nn.Module):
         Args:
             x: Input volume [B, in_channels, D, H, W]
         Returns:
-            Evidential parameters [B, 4, D, H, W]
-
-        forward method for EvidentialUNet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Evidential parameters [B, 4, D, H, W]"""
         features = self.unet(x)
         logits = self.head(features)
         nig_params = self.evidential_mapping(logits)

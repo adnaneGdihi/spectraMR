@@ -27,17 +27,6 @@ class SIRENVarNetGenerator(nn.Module):
         unet_features: int = 32,
         init_alpha: float = 0.5,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            num_cascades (int): Description.
-            siren_features (int): Description.
-            siren_layers (int): Description.
-            unet_features (int): Description.
-            init_alpha (float): Description.
-        """
         super().__init__()
         self.num_cascades = num_cascades
         self.in_channels = in_channels
@@ -96,22 +85,7 @@ class SIRENVarNetGenerator(nn.Module):
                        If None, computes zero-filled IFFT.
         Returns:
             Reconstructed image [B, 2, H, W]
-            (For Curriculum Training, SIREN map is evaluated internally)
-
-        forward method for SIRENVarNetGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            y_measured (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            x_initial (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            (For Curriculum Training, SIREN map is evaluated internally)"""
         B, C, H, W = y_measured.shape
         device = y_measured.device
 

@@ -9,10 +9,9 @@ test: if anyone removes the `spectral_triple_loss` line from
 
 The eight registry surfaces checked are:
 
-* 4 metrics aliases — ``galois_h1_certificate``, ``asymptotic_gfactor``,
+* 4 metrics — ``galois_h1_certificate``, ``asymptotic_gfactor``,
   ``persistence_diameter``, ``mrf_persistence_stability``.
-* 3 loss aliases — ``spectral_triple_intertwining``,
-  ``connes_intertwining``, ``morita_morphism``.
+* 1 loss — ``spectral_triple_intertwining``; six retired former spellings must refuse.
 * 5 generator names — ``toeplitz_attention_unet``,
   ``bloch_lrs_attention_unet``, ``lanczos_attention_unet``,
   ``tjl_mrf_estimator``, ``mps_attention_unet``.
@@ -40,47 +39,70 @@ def _run_cold(check: str) -> tuple[int, str]:
     return proc.returncode, proc.stdout + proc.stderr
 
 
-_METRIC_ALIASES = [
+_METRIC_NAMES = [
     "galois_h1_certificate",
-    "h1_cert",
-    "cohomology_certificate",
     "asymptotic_gfactor",
-    "free_prob_gfactor",
     "persistence_diameter",
     "mrf_persistence_stability",
-    "mrf_bottleneck",
 ]
 
 
-@pytest.mark.parametrize("alias", _METRIC_ALIASES)
-def test_metric_alias_resolves_from_cold_import(alias: str) -> None:
+@pytest.mark.parametrize("name", _METRIC_NAMES)
+def test_metric_resolves_from_cold_import(name: str) -> None:
     check = (
         "from spectramr.core.metrics import get_metric; "
-        f"m = get_metric({alias!r}); "
+        f"m = get_metric({name!r}); "
         "assert m is not None, 'get_metric returned None'"
     )
     rc, out = _run_cold(check)
-    assert rc == 0, f"cold import failed for metric {alias!r}:\n{out}"
+    assert rc == 0, f"cold import failed for metric {name!r}:\n{out}"
 
 
-_LOSS_ALIASES = [
-    "spectral_triple_intertwining",
-    "connes_intertwining",
-    "morita_morphism",
-]
+_LOSS_NAMES = ["spectral_triple_intertwining"]
 
 
-@pytest.mark.parametrize("alias", _LOSS_ALIASES)
-def test_loss_alias_resolves_from_cold_import(alias: str) -> None:
+@pytest.mark.parametrize("name", _LOSS_NAMES)
+def test_loss_resolves_from_cold_import(name: str) -> None:
     """If `spectral_triple_loss` is dropped from src/models/losses/__init__.py,
     this test fails — the @register_loss decorator no longer fires."""
     check = (
         "from spectramr.models.losses.registry import LossRegistry; "
-        f"loss = LossRegistry.create({alias!r}); "
+        f"loss = LossRegistry.create({name!r}); "
         "assert loss is not None"
     )
     rc, out = _run_cold(check)
-    assert rc == 0, f"cold import failed for loss {alias!r}:\n{out}"
+    assert rc == 0, f"cold import failed for loss {name!r}:\n{out}"
+
+
+# Former spellings retired when the registries became canonical-only (#4452):
+# from a cold import each must refuse and name its replacement.
+_RETIRED = [
+    ("metric", "h1_cert", "galois_h1_certificate"),
+    ("metric", "cohomology_certificate", "galois_h1_certificate"),
+    ("metric", "free_prob_gfactor", "asymptotic_gfactor"),
+    ("metric", "mrf_bottleneck", "mrf_persistence_stability"),
+    ("loss", "connes_intertwining", "spectral_triple_intertwining"),
+    ("loss", "morita_morphism", "spectral_triple_intertwining"),
+]
+
+
+@pytest.mark.parametrize(("kind", "former", "canonical"), _RETIRED)
+def test_a_retired_name_refuses_from_cold_import(kind: str, former: str, canonical: str) -> None:
+    call = (
+        f"from spectramr.core.metrics import get_metric; get_metric({former!r})"
+        if kind == "metric"
+        else f"from spectramr.models.losses.registry import LossRegistry; LossRegistry.create({former!r})"
+    )
+    check = (
+        "try:\n"
+        f"    {call}\n"
+        "except Exception as e:\n"
+        f"    assert {canonical!r} in str(e), str(e)\n"
+        "else:\n"
+        f"    raise SystemExit('{former} still resolves')\n"
+    )
+    rc, out = _run_cold(check)
+    assert rc == 0, f"retired {kind} name {former!r} did not refuse naming {canonical!r}:\n{out}"
 
 
 _GENERATOR_NAMES = [
@@ -117,7 +139,6 @@ _STRATEGY_ALIASES = [
     "tropical_mrf",
     "fisher_rao_flow",
     "sheaf_kspace",
-    "resetting_diffusion",
     "hyperbolic_cardiac",
     "heisenberg_phase",
     "hjb_trajectory",
@@ -154,17 +175,17 @@ def test_sle_kappa_mask_type_present() -> None:
     assert rc == 0, f"cold import failed for MaskType.SLE_KAPPA:\n{out}"
 
 
-def test_sle_trajectory_exposed_from_transforms_package() -> None:
+def test_sle_trajectory_importable_from_mask_generator() -> None:
     check = (
-        "from spectramr.data.transforms import build_sle_kspace_mask, kappa_to_dimension, sample_sle_trace; "
+        "from spectramr.infrastructure.physics.sampling.mask_generator.sle_trajectory import "
+        "build_sle_kspace_mask, kappa_to_dimension, sample_sle_trace; "
         "assert callable(build_sle_kspace_mask)"
     )
     rc, out = _run_cold(check)
-    assert rc == 0, f"cold import failed for transforms re-export:\n{out}"
+    assert rc == 0, f"cold import failed for the sle_trajectory module:\n{out}"
 
 
 _VF_PARM_MODES = [
-    "equivariance_conformal",
     "bloch_manifold_dps",
     "se3_equivariant_navigator",
     "hamiltonian_acquisition",
@@ -189,7 +210,7 @@ def test_training_modes_include_breakthrough_aliases() -> None:
     # Inline a list literal so the subprocess -c flag receives a single expression.
     aliases = (
         "['sle_compressed_sensing','spectral_triple','tropical_mrf',"
-        "'fisher_rao_flow','sheaf_kspace','resetting_diffusion',"
+        "'fisher_rao_flow','sheaf_kspace',"
         "'hyperbolic_cardiac','heisenberg_phase','hjb_trajectory',"
         "'primary_ideal','symplectic_bloch','frontdoor_federated',"
         "'hodge_motion','levy_diffusion','koopman_fmri',"

@@ -2,7 +2,7 @@
 
 These tests pin the channel-mapping table that lives in
 ``ConfigHealthChecker.check_domain_alignment``. The checker mirrors the
-runtime behavior of ``torchio_subject_builder._apply_coil_processing``
+runtime behavior of the data layer's coil processing
 — if those two ever drift, this validator silently emits the wrong
 expected count and the pre-flight DomainMismatch protection becomes a
 false sense of security.
@@ -16,12 +16,12 @@ making the tests fragile to v6.0 schema evolution.
 from __future__ import annotations
 
 from dataclasses import replace
-
 from types import SimpleNamespace
 from typing import Any, ClassVar
 
 import pytest
 
+from spectramr.config.schemas.seeds import RunSeedsSchema
 from spectramr.infrastructure.validation.config_health_checker import (
     ConfigHealthChecker,
     HealthCheckReport,
@@ -30,6 +30,7 @@ from spectramr.infrastructure.validation.config_health_checker import (
 )
 from tests.utils.config_block_stub import block_stub
 from tests.utils.data_config_stub import DataConfigStub
+from tests.utils.manifest_v1 import build_npy_manifest
 from tests.utils.repo_scripts import require_repo_file
 
 
@@ -63,7 +64,11 @@ def _make_config(
     if target_channels is not None:
         data_kwargs["target_channels"] = target_channels
 
-    losses = SimpleNamespace(output_domain=output_domain) if output_domain is not None else None
+    losses = (
+        SimpleNamespace(policy=SimpleNamespace(output_domain=output_domain))
+        if output_domain is not None
+        else None
+    )
 
     return SimpleNamespace(
         data=DataConfigStub(**data_kwargs),
@@ -71,6 +76,8 @@ def _make_config(
             in_channels=in_channels,
             out_channels=out_channels,
             model_type=model_type,
+            spatial_dims=2,
+            model_fields_set=set(),
         ),
         losses=losses,
         training=SimpleNamespace(strategy_class=strategy_class),
@@ -149,6 +156,32 @@ class TestPassedResultSeverityLabelling:
         # An info-labelled skip is also not a warning — but honestly so.
         assert report.warnings == []
         assert report.results[0].severity == "info"
+
+
+class TestRankComesFromTheRegistry:
+    """The 1-D exemption reads the rank the run builds, not the raw YAML default."""
+
+    @staticmethod
+    def _native(monkeypatch: pytest.MonkeyPatch, ranks: tuple[int, ...]) -> None:
+        from spectramr.models import registry_capability_queries
+
+        caps = SimpleNamespace(spatial_dims=ranks)
+        monkeypatch.setattr(
+            registry_capability_queries, "get_model_capabilities", lambda _name: caps
+        )
+
+    def test_a_1d_native_model_without_the_yaml_key_is_exempt(self, monkeypatch) -> None:
+        self._native(monkeypatch, (1,))
+        config = _make_config(coil_processing_mode="rss", in_channels=8, out_channels=8)
+        results = ConfigHealthChecker().check_domain_alignment(config)
+        assert _errors(results) == [] and "1-D" in results[0].message
+
+    def test_an_explicit_rank_the_model_cannot_run_is_an_error(self, monkeypatch) -> None:
+        self._native(monkeypatch, (3,))
+        config = _make_config()
+        config.model.model_fields_set = {"spatial_dims"}
+        errs = _errors(ConfigHealthChecker().check_domain_alignment(config))
+        assert len(errs) == 1 and "contradicts" in errs[0].message
 
 
 class TestRSSMode:
@@ -495,9 +528,8 @@ class TestValidateConfigHealthReturnsReport:
         raw = _minimal_config()
         raw.setdefault("data", {}).update(
             {
-                "coil_processing_mode": "rss",  # folds to data.coils.processing_mode
+                "coils": {"processing_mode": "rss", "num_virtual_coils": 4},
                 "dataset_type": "fastmri_kspace",
-                "num_virtual_coils": 4,
             }
         )
         raw.setdefault("model", {}).update(
@@ -515,98 +547,6 @@ class TestValidateConfigHealthReturnsReport:
         assert len(domain_errors) >= 1, (
             f"Expected at least one domain_alignment error, got: {report.errors}"
         )
-
-
-class TestSVDCompressionPhaseSafety:
-    """Pin the phase-loss-prevention audit (added 2026-05-05).
-
-    The bug: ``coil_processing_mode: svd`` with a dataset that already
-    real-stacks complex k-space causes the SVDCoilCompressionTransform
-    to silently skip — a CLAUDE.md #9 silent fallback that loses phase
-    information for downstream SENSE-adjoint losses.
-    """
-
-    def _config(self, **kwargs) -> Any:
-        defaults = dict(
-            coil_processing_mode="svd",
-            num_virtual_coils=4,
-            in_channels=8,  # = 2 * num_virtual_coils → suspicious
-            out_channels=2,
-            target_channels=1,
-            output_domain="image",
-        )
-        defaults.update(kwargs)
-        cfg = _make_config(**{k: v for k, v in defaults.items() if k != "transforms_pre_model"})
-        if kwargs.get("transforms_pre_model"):
-            cfg.data.transforms = SimpleNamespace(pre_model=kwargs["transforms_pre_model"])
-        return cfg
-
-    def test_svd_with_2nv_in_channels_fails(self) -> None:
-        cfg = self._config()  # 4*2 == 8
-        result = ConfigHealthChecker().check_svd_compression_phase_safety(cfg)
-        assert not result.passed and result.severity == "error"
-        assert "phase" in result.message.lower() or "silent" in result.message.lower()
-
-    def test_explicit_complex_to_real_adapter_passes(self) -> None:
-        cfg = self._config(
-            transforms_pre_model=[
-                SimpleNamespace(name="complex_to_real_imag_interleave"),
-            ]
-        )
-        result = ConfigHealthChecker().check_svd_compression_phase_safety(cfg)
-        assert result.passed
-
-    def test_non_svd_mode_skipped(self) -> None:
-        cfg = self._config(coil_processing_mode="rss", in_channels=2, num_virtual_coils=4)
-        result = ConfigHealthChecker().check_svd_compression_phase_safety(cfg)
-        assert result.passed and result.severity == "info"
-
-
-class TestValidationImageDomainSafe:
-    """Pin the experiment_11_kspace_cold_diffusion doubled-brain audit."""
-
-    def _config(
-        self,
-        *,
-        input_type: str = "kspace",
-        save_validation_images: bool = True,
-        compute_image_metrics: bool = False,
-    ) -> Any:
-        cfg = _make_config()
-        cfg.model.input_type = input_type
-        # Both keys moved: `logging.save_validation_images` ->
-        # `logging.images.save_validation` (phase 10b) and the metrics flag was
-        # never on `logging:` at all -- it is `validation.scoring.enable_image_metrics`
-        # (#679). A stand-in carrying the flat pair models a config the schema
-        # cannot produce, so it exercised neither branch of the real check.
-        cfg.logging = SimpleNamespace(
-            images=SimpleNamespace(save_validation=save_validation_images)
-        )
-        cfg.validation = SimpleNamespace(
-            scoring=SimpleNamespace(enable_image_metrics=compute_image_metrics, compute=[])
-        )
-        return cfg
-
-    def test_kspace_save_without_image_metrics_fails(self) -> None:
-        cfg = self._config()
-        result = ConfigHealthChecker().check_validation_image_domain_safe(cfg)
-        assert not result.passed and result.severity == "error"
-        assert "doubled-brain" in result.message or "compute_image_metrics" in result.message
-
-    def test_compute_image_metrics_true_passes(self) -> None:
-        cfg = self._config(compute_image_metrics=True)
-        result = ConfigHealthChecker().check_validation_image_domain_safe(cfg)
-        assert result.passed
-
-    def test_image_input_type_skipped(self) -> None:
-        cfg = self._config(input_type="image")
-        result = ConfigHealthChecker().check_validation_image_domain_safe(cfg)
-        assert result.passed and result.severity == "info"
-
-    def test_save_disabled_passes(self) -> None:
-        cfg = self._config(save_validation_images=False)
-        result = ConfigHealthChecker().check_validation_image_domain_safe(cfg)
-        assert result.passed
 
 
 @pytest.mark.parametrize(
@@ -931,62 +871,6 @@ class TestCoilProcessingConsistency:
         assert self._run(cfg).passed
 
 
-class TestStrategyRegistry:
-    """V-1: ``check_strategy_registry`` must reject an unregistered
-    ``training_mode`` instead of silently passing (NN#3 — no silent
-    fallbacks). A typo like ``'difusion'`` must surface at audit time
-    rather than deferring a ``ConfigurationError`` to runtime.
-    """
-
-    @staticmethod
-    def _cfg(*, training_mode: str | None, strategy_class: str | None = None) -> Any:
-        return SimpleNamespace(
-            training=SimpleNamespace(
-                training_mode=training_mode,
-                strategy_class=strategy_class,
-            ),
-        )
-
-    def test_training_mode_valid_passes(self) -> None:
-        checker = ConfigHealthChecker()
-        # Resolve a genuinely-registered short name from the live registry so
-        # the test does not pin a specific paradigm name.
-        checker._lazy_load_registries()
-        assert checker._strategy_registry, "strategy registry should populate"
-        valid_mode = sorted(checker._strategy_registry)[0]
-        result = checker.check_strategy_registry(
-            self._cfg(training_mode=valid_mode, strategy_class=None)
-        )
-        assert result.passed is True
-        assert result.severity == "info"
-
-    def test_training_mode_typo_fails(self) -> None:
-        checker = ConfigHealthChecker()
-        checker._lazy_load_registries()
-        # A mode guaranteed not to be registered.
-        assert "difusion_typo_xyz" not in (checker._strategy_registry or set())
-        result = checker.check_strategy_registry(
-            self._cfg(training_mode="difusion_typo_xyz", strategy_class=None)
-        )
-        assert result.passed is False
-        assert result.severity == "error"
-        assert result.category == "strategy_registry"
-        assert "training.training_mode" in result.yaml_keys
-
-    def test_training_mode_with_empty_registry_passes(self) -> None:
-        checker = ConfigHealthChecker()
-        # Force the empty-registry branch. ``_lazy_load_registries`` short-
-        # circuits when ``_model_registry is not None``, so pre-seeding both
-        # caches keeps the strategy registry empty for this call.
-        checker._model_registry = set()
-        checker._strategy_registry = set()
-        result = checker.check_strategy_registry(
-            self._cfg(training_mode="anything", strategy_class=None)
-        )
-        assert result.passed is True
-        assert result.severity == "info"
-
-
 class TestScientificMetadata:
     """Pins ConfigHealthChecker.check_scientific_metadata (2026-06 validation campaign).
 
@@ -1154,7 +1038,7 @@ class TestMetricBackendAvailable:
         assert all(r.passed for r in res)
 
     def test_torchmetrics_available_passes(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        import spectramr.core.metrics.evaluation_metrics as em
+        from spectramr.core.metrics.evaluation_metrics import torchmetrics_gate as em
 
         monkeypatch.setattr(em, "TORCHMETRICS_AVAILABLE", True)
         res = ConfigHealthChecker().check_metric_backend_available(
@@ -1165,7 +1049,7 @@ class TestMetricBackendAvailable:
     def test_unbacked_metric_errors_when_torchmetrics_missing(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        import spectramr.core.metrics.evaluation_metrics as em
+        from spectramr.core.metrics.evaluation_metrics import torchmetrics_gate as em
 
         monkeypatch.setattr(em, "TORCHMETRICS_AVAILABLE", False)
         res = ConfigHealthChecker().check_metric_backend_available(_cfg_with_metrics(["ms_ssim"]))
@@ -1177,7 +1061,7 @@ class TestMetricBackendAvailable:
     def test_lpips_fallback_avoids_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # torchmetrics missing but the lpips package present -> LPIPS is backed, no error.
         pytest.importorskip("lpips")
-        import spectramr.core.metrics.evaluation_metrics as em
+        from spectramr.core.metrics.evaluation_metrics import torchmetrics_gate as em
 
         monkeypatch.setattr(em, "TORCHMETRICS_AVAILABLE", False)
         res = ConfigHealthChecker().check_metric_backend_available(
@@ -1185,30 +1069,68 @@ class TestMetricBackendAvailable:
         )
         assert _errors(res) == []
 
+    @staticmethod
+    def _cfg(scoring: list[str] | None, metrics: list[str]) -> Any:
+        return SimpleNamespace(
+            validation=SimpleNamespace(scoring=SimpleNamespace(compute=scoring)),
+            metrics=SimpleNamespace(compute=metrics),
+        )
+
+    def _check(self, cfg: Any, available: bool, mp: pytest.MonkeyPatch) -> list[Any]:
+        from spectramr.core.metrics.evaluation_metrics import torchmetrics_gate as em
+
+        mp.setattr(em, "TORCHMETRICS_AVAILABLE", available)
+        return ConfigHealthChecker().check_metric_backend_available(cfg)
+
+    def test_fid_only_in_metrics_compute_fails(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        errs = _errors(self._check(self._cfg(None, ["fid", "psnr"]), False, monkeypatch))
+        assert len(errs) == 1 and "fid" in errs[0].message
+
+    def test_fid_in_scoring_compute_fails(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        errs = _errors(self._check(self._cfg(["fid"], ["psnr"]), False, monkeypatch))
+        assert len(errs) == 1 and "fid" in errs[0].message
+
+    def test_scoring_compute_wins_over_metrics_compute(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        res = self._check(self._cfg(["psnr"], ["fid"]), False, monkeypatch)
+        assert _errors(res) == []
+
+    def test_torchmetrics_available_passes_for_metrics_compute_fid(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        assert _errors(self._check(self._cfg(None, ["fid"]), True, monkeypatch)) == []
+
+    @pytest.mark.parametrize(
+        ("metrics", "probed"),
+        [(["psnr", "ssim"], False), (["psnr", "lpips"], True), (["MS_SSIM"], True)],
+    )
+    def test_probes_torchmetrics_only_when_a_metric_needs_it(
+        self, monkeypatch: pytest.MonkeyPatch, metrics: list[str], probed: bool
+    ) -> None:
+        # The probe imports torchmetrics.image (+ transformers): seconds per launch.
+        from spectramr.core.metrics import evaluation_metrics as em
+
+        calls: list[int] = []
+        monkeypatch.setattr(em, "torchmetrics_available", lambda: calls.append(1) or True)
+        res = ConfigHealthChecker().check_metric_backend_available(_cfg_with_metrics(metrics))
+        assert all(r.passed for r in res)
+        assert bool(calls) is probed
+
 
 # ===========================================================================
 # Cluster-failure pre-flight guards (2026-07-07): the two failure families the
 # mrixfields run surfaced, moved to Tier-0/1 audit time + a general data-leak
 # guard that compares the train/val splits for every split strategy.
 # ===========================================================================
-import json as _json  # noqa: E402
 from pathlib import Path as _Path  # noqa: E402
 
 
-def _write_mrixfields_manifest(path: _Path, records: list) -> None:
-    path.write_text(_json.dumps({"data_root": ".", "records": records}))
-
-
-def _field_rec(subject: str, field: float, *, group: str, contrast: str = "T1w") -> dict:
-    rel = f"{subject}/{contrast}/{field}/vol.nii.gz"
-    return {
-        "subject_id": subject,
-        "contrast": contrast,
-        "pairing_group": group,
-        "field_strength": field,
-        "relative_path": rel,
-        "file_id": rel,
-    }
+def _subject_manifest(root: _Path, subjects: list[str]) -> str:
+    """A crate-built v1 manifest (``npy_slices``) with one record per ``sub-NN`` subject."""
+    for subject in subjects:
+        out = build_npy_manifest(root, subjects=1, per_subject=1, start=int(subject[-2:]))
+    return str(out)
 
 
 # --- Check B: contrast conditioning must ride a threaded strategy -----------
@@ -1249,133 +1171,96 @@ class TestContrastStrategyThreaded:
         assert ConfigHealthChecker().check_contrast_conditioning_strategy_threaded(cfg).passed
 
 
-# --- Check A: mrixfields pairing viability ----------------------------------
-def _mrixfields_cfg(
-    *,
-    policy: str,
-    target_field: float | None = None,
-    validation_index_path: str | None = None,
-    index_path: str | None = None,
-) -> Any:
-    # Nested shape: phase 9a moved the mrixfields knobs to `data.mrixfields.*`.
-    return SimpleNamespace(
-        data=SimpleNamespace(
-            dataset_type="mrixfields",
-            mrixfields=SimpleNamespace(
-                pairing_policy=policy,
-                target_field=target_field,
-            ),
-            validation_index_path=validation_index_path,
-            index_path=index_path,
-        )
-    )
-
-
-class TestMrixfieldsPairingViable:
-    def test_non_mrixfields_dataset_skipped(self) -> None:
-        cfg = SimpleNamespace(data=SimpleNamespace(dataset_type="fastmri_kspace"))
-        res = ConfigHealthChecker().check_mrixfields_pairing_viable(cfg)
-        assert _errors(res) == []
-
-    def test_field_pinned_policy_requires_target_field(self) -> None:
-        res = ConfigHealthChecker().check_mrixfields_pairing_viable(
-            _mrixfields_cfg(policy="fixed_target", target_field=None)
-        )
-        assert len(_errors(res)) >= 1
-        assert any("target_field" in r.message for r in _errors(res))
-
-    def test_stale_singleton_manifest_errors_and_names_regeneration(self, tmp_path: _Path) -> None:
-        val = tmp_path / "val.json"
-        # fields present but every group is a singleton — the stale signature.
-        recs = [
-            _field_rec(f"vol{i}", f, group=f"vol{i}|T1w")
-            for i, f in enumerate([0.1, 1.5, 3.0, 5.0, 7.0])
-        ]
-        _write_mrixfields_manifest(val, recs)
-        res = ConfigHealthChecker().check_mrixfields_pairing_viable(
-            _mrixfields_cfg(
-                policy="fixed_target",
-                target_field=7.0,
-                validation_index_path=str(val),
-            )
-        )
-        errs = _errors(res)
-        assert len(errs) >= 1
-        assert any("build_mrixfields2026_manifest" in r.message for r in errs)
-
-    def test_paired_manifest_passes(self, tmp_path: _Path) -> None:
-        val = tmp_path / "val.json"
-        # one group carrying all fields — pairs are formable.
-        recs = [_field_rec("vol0", f, group="vol0|T1w") for f in [0.1, 1.5, 3.0, 5.0, 7.0]]
-        _write_mrixfields_manifest(val, recs)
-        res = ConfigHealthChecker().check_mrixfields_pairing_viable(
-            _mrixfields_cfg(
-                policy="fixed_target",
-                target_field=7.0,
-                validation_index_path=str(val),
-            )
-        )
-        assert _errors(res) == []
-
-    def test_absent_manifest_skipped(self, tmp_path: _Path) -> None:
-        res = ConfigHealthChecker().check_mrixfields_pairing_viable(
-            _mrixfields_cfg(
-                policy="fixed_target",
-                target_field=7.0,
-                validation_index_path=str(tmp_path / "gone.json"),
-            )
-        )
-        assert _errors(res) == []  # gitignored locally → skip, not fail
-
-
 # --- Check C: train/val split leakage ---------------------------------------
 class TestTrainValSplitLeakage:
-    def test_overlapping_manifests_error(self, tmp_path: _Path) -> None:
-        train = tmp_path / "train.json"
-        val = tmp_path / "val.json"
-        _write_mrixfields_manifest(
-            train,
-            [_field_rec("A", 3.0, group="A|T1w"), _field_rec("B", 3.0, group="B|T1w")],
-        )
-        _write_mrixfields_manifest(
-            val,
-            [_field_rec("B", 7.0, group="B|T1w")],  # subject B leaks
-        )
-        cfg = SimpleNamespace(
+    @staticmethod
+    def _cfg(train: str, val: str) -> Any:
+        return SimpleNamespace(
+            run=SimpleNamespace(seed=0, seeds=RunSeedsSchema()),
             data=DataConfigStub(
-                index_path=str(train),
-                validation_index_path=str(val),
+                dataset_type="mrixfields",
+                index_path=train,
+                validation_index_path=val,
                 validation_split=0.1,
                 holdout_site=None,
                 split_strategy="manifest",
-            )
+            ),
         )
-        res = ConfigHealthChecker().check_train_val_split_leakage(cfg)
+
+    def test_overlapping_manifests_error(self, tmp_path: _Path) -> None:
+        train = _subject_manifest(tmp_path / "train", ["sub-01", "sub-02"])
+        val = _subject_manifest(tmp_path / "val", ["sub-02"])  # subject sub-02 leaks
+        res = ConfigHealthChecker().check_train_val_split_leakage(self._cfg(train, val))
         assert not res.passed
         assert res.severity == "error"
-        assert "B" in res.message or "B" in "".join(res.fix_hint or "")
+        assert "sub-02" in res.message
 
-    def test_disjoint_manifests_pass(self, tmp_path: _Path) -> None:
-        train = tmp_path / "train.json"
-        val = tmp_path / "val.json"
-        _write_mrixfields_manifest(train, [_field_rec("A", 3.0, group="A|T1w")])
-        _write_mrixfields_manifest(val, [_field_rec("Z", 7.0, group="Z|T1w")])
-        cfg = SimpleNamespace(
-            data=DataConfigStub(
-                index_path=str(train),
-                validation_index_path=str(val),
-                validation_split=0.1,
-                holdout_site=None,
-                split_strategy="manifest",
-            )
+    def test_a_crate_overlap_refusal_is_an_error_naming_the_subject(self, tmp_path: _Path) -> None:
+        """Planted: the crate refuses the test-site holdout of a capped two-manifest route because
+        x9 sits at the test site and in training; that is a leak, never a skipped check."""
+        from tests.unit.data._site_records import write_manifest
+
+        def sited(root, rows):
+            rows = [{"path": f"{s}_{site}.h5", "subject_id": s, "site": site} for s, site in rows]
+            return str(write_manifest(root, rows))
+
+        cfg = self._cfg(
+            sited(tmp_path / "t", [("a0", "hosp_a"), ("x9", "hosp_a")]),
+            sited(tmp_path / "v", [("x9", "hosp_c"), ("b0", "hosp_b")]),
+        )
+        cfg.data.dataset_type = "kspace"
+        cfg.data.split = cfg.data.split.model_copy(
+            update={"test_sites": ["hosp_c"], "max_train_subjects": 1}
         )
         res = ConfigHealthChecker().check_train_val_split_leakage(cfg)
+        assert not res.passed and res.severity == "error"
+        assert "x9" in res.message and "DATA LEAK (loader, subject-level)" in res.message
+
+    def test_a_subject_the_crate_refuses_is_an_error_with_its_reason(self, tmp_path: _Path) -> None:
+        from spectramr.data.index.manifest_v1 import write_v1
+
+        def manifest(name: str, file_id: str, subject: str) -> _Path:
+            (tmp_path / f"{file_id}.h5").touch()
+            row = {"path": f"{file_id}.h5", "subject_id": subject, "contrast": "T1"}
+            return write_v1("manifest_from_files", tmp_path, "brain_fastmri", [row], tmp_path / name)
+
+        train = manifest("train.json", "2022061001_T101", "p7")  # the file name says another subject
+        val = manifest("val.json", "2022061002_T101", "2022061002")
+        cfg = self._cfg(str(train), str(val))
+        cfg.data.dataset_type = "kspace"
+        res = ConfigHealthChecker().check_train_val_split_leakage(cfg)
+        # The crate refuses the record at manifest read, and so does the run: a failure, not a skip.
+        assert not res.passed and res.severity == "error"
+        assert "DATA LOADER REFUSES (loader)" in res.message
+        assert f"data.source.index_path='{train}'" in res.message
+        assert "declares subject_id='p7'" in res.message
+
+    def test_a_seedless_few_shot_draw_is_replayed_not_skipped(self, tmp_path: _Path) -> None:
+        """The checker hands the replay the SeedPlan's few-shot seed, as the director does."""
+        from spectramr.config.schemas.data.split_domain import FewShotConfigSchema
+
+        train = _subject_manifest(tmp_path / "train", ["sub-01", "sub-02", "sub-03"])
+        val = _subject_manifest(tmp_path / "val", ["sub-09"])
+        cfg = self._cfg(train, val)
+        cfg.data.dataset_type = "kspace"
+        few = FewShotConfigSchema(num_subjects=2)
+        cfg.data.split = cfg.data.split.model_copy(update={"few_shot": few})
+        res = ConfigHealthChecker().check_train_val_split_leakage(cfg)
+        assert res.passed and res.message.startswith("no train/val leakage"), res.message
+
+    def test_disjoint_manifests_pass(self, tmp_path: _Path) -> None:
+        train = _subject_manifest(tmp_path / "train", ["sub-01"])
+        val = _subject_manifest(tmp_path / "val", ["sub-09"])
+        res = ConfigHealthChecker().check_train_val_split_leakage(self._cfg(train, val))
         assert res.passed
         assert res.severity != "error"
+        assert res.message.startswith("no train/val leakage")  # read, not skipped
 
     def test_absent_manifests_skipped(self, tmp_path: _Path) -> None:
         cfg = SimpleNamespace(
+            run=SimpleNamespace(seed=0, seeds=RunSeedsSchema()),
             data=DataConfigStub(
+                dataset_type="mrixfields",
                 index_path=str(tmp_path / "t.json"),
                 validation_index_path=str(tmp_path / "v.json"),
                 validation_split=0.1,
@@ -1387,11 +1272,25 @@ class TestTrainValSplitLeakage:
         assert res.passed  # skipped is non-fatal
         assert res.severity != "error"
 
+    def test_a_manifest_the_loader_refuses_is_an_error_not_a_skip(self, tmp_path: _Path) -> None:
+        """Planted: the validation manifest is present but v3; the run refuses it at build."""
+        train = _subject_manifest(tmp_path / "train", ["sub-01"])
+        old = tmp_path / "v3.json"
+        old.write_text('{"manifest_version": "3.0", "data_root": "", "records": []}')
+        res = ConfigHealthChecker().check_train_val_split_leakage(self._cfg(train, str(old)))
+        assert not res.passed and res.severity == "error"
+        assert "DATA LOADER REFUSES (loader)" in res.message and '"3.0"' in res.message
 
-def test_all_three_guards_wired_into_run_all_checks() -> None:
+    def test_a_route_with_no_manifest_pool_is_an_info_skip_saying_why(self) -> None:
+        cfg = self._cfg("", "")
+        cfg.data.dataset_type = "synthetic"
+        res = ConfigHealthChecker().check_train_val_split_leakage(cfg)
+        assert res.passed and res.severity == "info"
+        assert "builds and splits its own records" in res.message
+
+def test_both_guards_wired_into_run_all_checks() -> None:
     names = {
         "contrast_conditioning_strategy_threaded",
-        "mrixfields_pairing_viable",
         "train_val_split_leakage",
     }
     import inspect
@@ -1478,7 +1377,7 @@ class TestVaePretrainAutoencodesSingleField:
     @staticmethod
     def _cfg(*, mode="vae", ds="nifti_paired", bmode="hf_to_hf", tag_type="vae_pretrain"):
         return SimpleNamespace(
-            training=SimpleNamespace(training_mode=mode),
+            training=SimpleNamespace(strategy_class=None, training_mode=mode),
             # `data.bidirectional_mode` -> `data.pairing.bidirectional_mode` (phase 9f).
             data=SimpleNamespace(
                 dataset_type=ds,
@@ -1544,13 +1443,11 @@ class TestPersistentWorkersOnShortEpoch:
 
     @staticmethod
     def _manifest(tmp_path: Any, n_records: int) -> str:
-        import json
-
-        p = tmp_path / "train.json"
-        p.write_text(
-            json.dumps({"records": [{"relative_path": f"v{i}.nii.gz"} for i in range(n_records)]})
+        """A crate-built v1 manifest of exactly ``n_records`` records."""
+        per_subject = 1 if n_records <= 64 else 40
+        return str(
+            build_npy_manifest(tmp_path, subjects=n_records // per_subject, per_subject=per_subject)
         )
-        return str(p)
 
     @staticmethod
     def _cfg(
@@ -1598,10 +1495,10 @@ class TestPersistentWorkersOnShortEpoch:
         assert r.passed
 
     def test_long_epoch_amortizes_respawn(self, tmp_path: Any) -> None:
-        # 1939 records / batch 4 = ~485 iters/epoch — the real b22 shape, which
-        # ran ~2 s/it while its 45-volume siblings crawled at ~3.5 s/it.
+        # 400 records / batch 4 = 100 iters/epoch, a scaled stand-in for the real b22 shape
+        # (1939 records, ~485 iters/epoch), which ran ~2 s/it while its 45-volume siblings crawled.
         r = ConfigHealthChecker().check_persistent_workers_on_short_epoch(
-            self._cfg(index_path=self._manifest(tmp_path, 1939))
+            self._cfg(index_path=self._manifest(tmp_path, 400))
         )
         assert r.passed
 
@@ -1847,25 +1744,6 @@ def test_kappa_check_is_inert_when_calibration_is_off() -> None:
     assert ConfigHealthChecker().check_marker_kappa_in_tissue_range(cfg).passed
 
 
-def test_marker_kappa_check_is_invoked_by_run_all_checks():
-    """Assert the SEAM, not the unit.
-
-    `check_marker_kappa_in_tissue_range` had three tests that called it directly,
-    so they proved the check works while `run_all_checks` never invoked it. It had
-    therefore never rejected anything. Calling the method is not evidence the
-    pipeline calls it, so this test inspects the driver instead.
-
-    Found by `meta.health_checker_no_orphan_checks`.
-    """
-    from spectramr.infrastructure.validation.witness.checks.meta_orphan_checks import (
-        invoked_check_methods,
-    )
-
-    assert "check_marker_kappa_in_tissue_range" in invoked_check_methods(), (
-        "the check is defined but run_all_checks does not call it, so it protects nothing"
-    )
-
-
 class TestLossDomainBlockMatch:
     """``check_loss_domain_block_match``, rerouted through the capability layer.
 
@@ -1904,7 +1782,7 @@ class TestLossDomainBlockMatch:
         ``domain='latent'``."""
         verdicts = self._verdicts(
             {
-                "output_domain": "image",
+                "policy": {"output_domain": "image"},
                 "image_losses": [{"name": "gw_cross_field", "weight": 1.0}],
             }
         )
@@ -1916,7 +1794,7 @@ class TestLossDomainBlockMatch:
         that never does."""
         verdicts = self._verdicts(
             {
-                "output_domain": "latent",
+                "policy": {"output_domain": "latent"},
                 "latent_losses": [{"name": "gw_cross_field", "weight": 1.0}],
             }
         )
@@ -1937,7 +1815,7 @@ class TestLossDomainBlockMatch:
             ("complex_losses", "complex_image"),
         ):
             verdicts = self._verdicts(
-                {"output_domain": domain, block: [{"name": "l1", "weight": 1.0}]}
+                {"policy": {"output_domain": domain}, block: [{"name": "l1", "weight": 1.0}]}
             )
             assert all(passed for passed, _ in verdicts), (block, verdicts)
 
@@ -1953,7 +1831,7 @@ class TestLossDomainBlockMatch:
         # test pass while proving nothing.
         verdicts = self._verdicts(
             {
-                "output_domain": "latent",
+                "policy": {"output_domain": "latent"},
                 "latent_losses": [{"name": "hermitian_symmetry", "weight": 1.0}],
             }
         )
@@ -2042,6 +1920,23 @@ class TestMetricNamesAreRegistered:
         # list the name is not in.
         assert r.yaml_keys == ["validation.scoring.compute"], r.yaml_keys
 
+    def test_a_former_alias_is_refused_on_each_surface(self) -> None:
+        """PLANTED (owner decision 2026-11-26): configs name the canonical metric.
+
+        ``hallucination_rate`` was an alias of ``fabrication_rate``; it is unregistered
+        on both list surfaces, and the error names the canonical.
+        """
+        for metrics, scoring, key in (
+            ({"compute": ["psnr", "hallucination_rate"]}, None, "metrics.compute"),
+            ({"compute": ["psnr"]}, ["psnr", "hallucination_rate"], "validation.scoring.compute"),
+        ):
+            r = ConfigHealthChecker().check_metric_names_are_registered(
+                self._settings(metrics, scoring_compute=scoring)
+            )
+            assert not r.passed and r.severity == "error"
+            assert "retired spelling; use 'fabrication_rate'" in r.message, r.message
+            assert r.yaml_keys == [key], r.yaml_keys
+
     def test_the_registered_null_band_names_pass_on_both_surfaces(self) -> None:
         """The cohort's instrumentation must be accepted, not merely unrejected."""
         names = [
@@ -2105,8 +2000,15 @@ class TestMetricNamesAreRegistered:
 
     @staticmethod
     def _runtime_accepts(scoring: list[str], host_cls: type) -> bool:
+        from spectramr.infrastructure.training.strategies.mixins.validation_metric_set import (
+            validation_metric_set,
+        )
+
+        config = SimpleNamespace(
+            validation=SimpleNamespace(scoring=SimpleNamespace(compute=scoring))
+        )
         try:
-            host_cls()._registry_backed_validation_metrics(scoring)
+            validation_metric_set(config, host_cls)
         except ValueError:
             return False
         return True
@@ -2115,7 +2017,7 @@ class TestMetricNamesAreRegistered:
         ("scoring", "overrides", "accepted"),
         [
             (["val_loss", "psnr"], True, True),  # red before #2819: val_loss was "unregistered"
-            (["val_loss", "psnr"], False, False),  # red before #2838: that path never writes it
+            (["val_loss", "psnr"], False, True),  # #2838 refused this; d1d4ec250a: both default paths write it
             (["field_mse"], False, True),  # red before #2819: a declared emitted key
             (["val_not_a_metric"], True, False),
             (["psnr_4x"], True, False),  # the computer gets the name verbatim; no suffix strip
@@ -2142,16 +2044,11 @@ class TestMetricNamesAreRegistered:
         r = self._audit(["val_loss"], host_cls, monkeypatch)
         assert r.passed, r.message
 
-    def test_val_loss_errors_on_the_metrics_mixin_path(self, monkeypatch: Any) -> None:
-        """PLANTED (#2838): ``MetricsMixin.validation_step`` returns only registry keys.
-
-        The MRF strategies take this path; ``val_loss`` there names a column that
-        never arrives, whether or not the strategy declares an emitted set.
-        """
+    def test_val_loss_passes_on_the_metrics_mixin_path(self, monkeypatch: Any) -> None:
+        """``MetricsMixin.validation_step`` writes ``val_loss`` (d1d4ec250a), so the MRF path accepts it."""
         host_cls = self._host_cls(frozenset(), overrides_validation_step=False)
         r = self._audit(["val_loss"], host_cls, monkeypatch)
-        assert not r.passed and r.severity == "error"
-        assert "val_loss" in r.message
+        assert r.passed, r.message
 
     def test_an_unowned_name_still_errors_when_the_strategy_declares_nothing(
         self, monkeypatch: Any
@@ -2297,9 +2194,9 @@ class TestPinMemoryCheckActuallyRuns:
                 "data": {
                     "train_path": "/tmp/t",
                     "val_path": "/tmp/v",
-                    "pin_memory": pin_memory,
+                    "loader": {"pin_memory": pin_memory},
                 },
-                "optimization": {"learning_rate": 1e-4},
+                "optimization": {"optimizer": {"learning_rate": 1e-4}},
                 "logging": {},
                 "model": {"model_type": "unet"},
                 "run": {"device": device},
@@ -2354,7 +2251,7 @@ class TestLegacyConfigVersionIsRefusedByTheLoader:
         doc = {
             "config_version": declared,
             "data": {"train_path": "/tmp/t", "val_path": "/tmp/v"},
-            "optimization": {"learning_rate": 1e-4},
+            "optimization": {"optimizer": {"learning_rate": 1e-4}},
             "logging": {},
             "model": {"model_type": "unet"},
         }
@@ -2417,7 +2314,7 @@ class TestM4RawNexTargetModeDeclared:
                 {
                     "config_version": "1.0",
                     "data": data,
-                    "optimization": {"learning_rate": 1e-4},
+                    "optimization": {"optimizer": {"learning_rate": 1e-4}},
                     "logging": {},
                     "model": {"model_type": "unet"},
                 }
@@ -2557,102 +2454,6 @@ class TestM4RawNexTargetModeDeclared:
 
         src = inspect.getsource(ConfigHealthChecker.run_all_checks)
         assert "check_m4raw_nex_target_mode_declared" in src
-
-
-class TestComponentKwargsReachConstructor:
-    """Model kwargs that never reach a constructor must be visible, not fatal.
-
-    Scope note: after the loss builder was made to RAISE, this check does NOT
-    cover loss kwargs. It surfaces the two families that legitimately cannot
-    raise -- model kwargs dropped by the signature filter, and keys accepted
-    into a `**kwargs` constructor with nothing proving they are read (#878).
-
-    Advisory because the model-kwargs corpus is UNMEASURED. Contrast the loss
-    builder, which raises precisely because its violation count is a measured 0.
-    A `warning` here would exit 2 under the strict smoke wrapper (pitfall #10)
-    on a population nobody has counted.
-    """
-
-    @staticmethod
-    def _run(config):
-        from spectramr.infrastructure.validation.config_health_checker import (
-            ConfigHealthChecker,
-        )
-
-        return ConfigHealthChecker().check_component_kwargs_reach_constructor(config)
-
-    def test_no_ledger_reports_not_measured_not_clean(self) -> None:
-        from spectramr.core.execution_ledger import ExecutionLedger
-
-        ExecutionLedger.reset()
-        assert ExecutionLedger.current() is None
-        result = self._run(object())
-        assert result.passed is True
-        assert "NOT measured" in result.message
-
-    def test_a_clean_build_says_so_distinctly(self) -> None:
-        from spectramr.core.execution_ledger import ExecutionLedger
-
-        ExecutionLedger.begin_run(source="test")
-        result = self._run(object())
-        assert result.passed is True
-        assert "NOT measured" not in result.message
-
-    def test_a_dropped_kwarg_is_advisory_and_names_the_consumer(self) -> None:
-        from spectramr.core.execution_ledger import ExecutionLedger, unconsumed_keys
-
-        ExecutionLedger.begin_run(source="test")
-        unconsumed_keys(
-            {"nowhere": 1},
-            {"alpha"},
-            site="test",
-            stage="model_build",
-            consumer="SomeGenerator.__init__",
-        )
-        result = self._run(object())
-        assert result.passed is True, "advisory until the corpus is measured"
-        assert result.severity == "info"
-        assert "nowhere" in result.message
-        assert "SomeGenerator" in result.message
-
-    def test_var_kwargs_acceptance_is_reported_too(self) -> None:
-        """Accepted-into-**kwargs is not consumption; it must not read clean."""
-        from spectramr.core.execution_ledger import (
-            ExecutionLedger,
-            SubstitutionClass,
-            unconsumed_keys,
-        )
-
-        ExecutionLedger.begin_run(source="test")
-        unconsumed_keys(
-            {"unverified": 1},
-            {"alpha"},
-            site="test",
-            stage="model_build",
-            consumer="Swallower.__init__(**kwargs)",
-            class_id=SubstitutionClass.EXTRA_ALLOW_UNTYPED,
-        )
-        result = self._run(object())
-        assert result.passed is True
-        assert "unverified" in result.message
-
-    def test_unrelated_substitution_classes_are_ignored(self) -> None:
-        """`EXTRA_IGNORE_DROPPED` belongs to the sibling check; counting it here
-        would double-report every one of the corpus's ~1,279 hits."""
-        from spectramr.core.execution_ledger import ExecutionLedger, SubstitutionClass
-
-        ledger = ExecutionLedger.begin_run(source="test")
-        ledger.record(
-            class_id=SubstitutionClass.EXTRA_IGNORE_DROPPED,
-            site="test",
-            stage="parse",
-            path="data.someone_elses_key",
-            requested=1,
-            resolved=None,
-            reason="belongs to check_declared_keys_are_not_discarded",
-        )
-        result = self._run(object())
-        assert "someone_elses_key" not in result.message
 
 
 class TestAccelerationPresentAdvisesTheCanonicalBlock:
@@ -3013,10 +2814,18 @@ class TestFatalHealthChecks:
     are terminal, so the pipeline no longer hardcodes a check name.
 
     The set is load-bearing in one direction only: adding a name makes a run
-    that used to warn-and-continue abort instead. Both current members are
-    checks the builder raises on regardless, so membership changes WHERE the
-    run dies, never WHETHER -- which is what makes them safe to promote.
+    that used to warn-and-continue abort instead. Most members are checks the
+    builder raises on regardless, so membership changes WHERE the run dies;
+    ``context_metrics_routed`` is admitted by owner decision, because the run
+    would train without the measurement it was configured to report.
     """
+
+    def test_the_context_routing_check_is_fatal(self):
+        from spectramr.infrastructure.validation.config_health_checker import (
+            FATAL_HEALTH_CHECKS,
+        )
+
+        assert "context_metrics_routed" in FATAL_HEALTH_CHECKS
 
     def test_the_deepspeed_extra_check_is_fatal(self):
         """It was not, and its own message described the resulting waste."""
@@ -3037,7 +2846,9 @@ class TestFatalHealthChecks:
             FATAL_HEALTH_CHECKS,
         )
 
-        assert len(FATAL_HEALTH_CHECKS) <= 5, (
+        # Eight since 2026-11-23: pre_loss_target_channel_resolution and cohort_metric_refusal
+        # mirror raises at the first train step. Raise this only for another owner decision.
+        assert len(FATAL_HEALTH_CHECKS) <= 8, (
             "FATAL_HEALTH_CHECKS is for checks whose failure makes the run "
             "IMPOSSIBLE, not for every error-severity finding"
         )
@@ -3354,70 +3165,18 @@ class TestAPassingAdvisoryReachesTheLog:
         assert self._result().to_dict()["always_report"] is False
 
 
-class TestDeclaredModelKwargsAreRead:
-    """``check_declared_model_kwargs_are_read`` -- declared knobs the model never reads.
+class TestUnreadModelKwargsHaveOneReporter:
+    """No health check reports a named-but-unread constructor parameter.
 
-    Pairs with the detector's own suite in ``test_inert_knobs.py``; this covers
-    only the check wrapper: config plumbing, severity, and wiring.
+    ``check_declared_model_kwargs_are_read`` was deleted (rule 17), and the judge behind
+    ``model_kwargs_reach_the_constructor`` accepts a named parameter without reading its body.
+    The kan arm's ``bottleneck_only`` was the corpus's one double report.
     """
 
-    @staticmethod
-    def _cfg(model_type="kspace_cold_diffusion", **kwargs):
-        return SimpleNamespace(
-            model=SimpleNamespace(model_type=model_type, model_kwargs=dict(kwargs))
-        )
+    ARM = "experiments/inprogress/diffusion/experiment_05_kan_diffusion_models_kdm.yaml"
+    KEY = "model.model_kwargs.bottleneck_only"
 
-    @staticmethod
-    def _run(cfg):
-        from spectramr.infrastructure.validation.config_health_checker import (
-            ConfigHealthChecker,
-        )
-
-        return ConfigHealthChecker().check_declared_model_kwargs_are_read(cfg)
-
-    def test_flags_a_declared_knob_the_model_never_reads(self):
-        result = self._run(self._cfg(activation="complex", base_channels=64))
-        assert "activation" in result.message
-        assert result.yaml_keys == ["model.model_kwargs.activation"]
-
-    def test_does_not_flag_a_knob_the_model_reads(self):
-        result = self._run(self._cfg(base_channels=64))
-        assert "activation" not in result.message
-        assert result.yaml_keys == []
-
-    def test_no_model_kwargs_is_a_clean_pass(self):
-        result = self._run(self._cfg())
-        assert result.passed is True
-        assert result.yaml_keys == []
-
-    def test_unresolvable_model_type_says_not_measured(self):
-        """Absence of evidence must not read as evidence of absence."""
-        result = self._run(self._cfg(model_type="no_such_model", activation="x"))
-        assert result.passed is True
-        assert "NOT measured" in result.message
-
-    def test_the_advisory_never_gates(self):
-        """90/647 inprogress arms are affected, so this must not exit 2 (pitfall #10)."""
-        from spectramr.infrastructure.validation.config_health_checker import (
-            HealthCheckReport,
-        )
-
-        result = self._run(self._cfg(activation="complex"))
-        assert result.passed is True
-        assert result.severity == "info"
-
-        report = HealthCheckReport(results=[result])
-        assert report.passed is True
-        assert report.warnings == []
-        assert report.errors == []
-
-    def test_the_advisory_still_says_what_to_do(self):
-        result = self._run(self._cfg(activation="complex"))
-        assert result.fix_hint is not None
-        assert "DELIBERATELY_UNREAD" in result.fix_hint
-
-    def test_the_check_is_wired_into_run_all_checks(self):
-        """A check nobody invokes is itself an unwired knob (non-negotiable #8)."""
+    def test_the_legacy_check_is_gone_from_the_checker_and_its_sequence(self):
         import ast
         import inspect
         import textwrap
@@ -3426,13 +3185,28 @@ class TestDeclaredModelKwargsAreRead:
             ConfigHealthChecker,
         )
 
+        assert not hasattr(ConfigHealthChecker, "check_declared_model_kwargs_are_read")
         source = textwrap.dedent(inspect.getsource(ConfigHealthChecker.run_all_checks))
         invoked = {
-            node.attr
-            for node in ast.walk(ast.parse(source))
-            if isinstance(node, ast.Attribute) and node.attr.startswith("check_")
+            node.attr for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Attribute)
         }
-        assert "check_declared_model_kwargs_are_read" in invoked
+        assert "check_declared_model_kwargs_are_read" not in invoked
+
+    def test_the_kan_arm_reports_its_unread_key_in_no_health_check(self):
+        """Planted corpus case: the witness accepts the named key and no health check reports it."""
+        from spectramr.config.settings import TrainingSettings
+        from spectramr.infrastructure.validation.config_health_checker import (
+            ConfigHealthChecker,
+        )
+        from spectramr.infrastructure.validation.witness.checks.model_kwargs_fate_checks import (
+            model_kwargs_reach_the_constructor,
+        )
+
+        cfg = TrainingSettings.from_yaml(self.ARM)
+        verdicts = model_kwargs_reach_the_constructor(SimpleNamespace(settings=cfg))
+        assert not [v for v in verdicts if not v.passed and self.KEY in v.yaml_keys]
+        report = ConfigHealthChecker().run_all_checks(cfg)
+        assert not [r for r in report.results if self.KEY in (r.yaml_keys or [])]
 
 
 class TestDCKnobsInertByMethod:
@@ -3490,6 +3264,14 @@ class TestDCKnobsInertByMethod:
     def test_silent_when_soft_declares_a_weight(self) -> None:
         """soft READS dc_weight as lambda_init."""
         assert not self._run(self._config(method="soft", weight=0.5)).yaml_keys
+
+    def test_stands_down_for_a_class_whose_fate_reports_it(self) -> None:
+        """kspace_cold_diffusion states its readership: its INERT DC fate is the reporter."""
+        config = self._config(method="hard", weight=0.5)
+        config.model.model_type = "kspace_cold_diffusion"
+        result = self._run(config)
+        assert result.passed is True and not result.yaml_keys
+        assert "model_kwargs_reach_the_constructor" in result.message
 
     def test_silent_when_dc_is_disabled(self) -> None:
         result = self._run(self._config(enabled=False, method="hard", weight=0.5))
@@ -3627,6 +3409,8 @@ class TestConditionOnInputDoublesTheInput:
                 in_channels=in_channels,
                 out_channels=out_channels,
                 model_kwargs={},
+                spatial_dims=2,
+                model_fields_set=set(),
             ),
             data=SimpleNamespace(
                 dataset_type="nifti_paired",
@@ -3689,14 +3473,11 @@ class TestNexTargetModeAcceptsThePair:
             dataset_type="m4raw",
             target_mode=mode,
             nex_target_exclude_input=(mode == "rep_pair"),
-            # r2r is refused without a fixed validation reference (its own
-            # target is redrawn every __getitem__), so give it one.
+            n2n_pairing="ordered" if mode in ("r2r", "nullspace_r2r") else None,
+            pairing={"single_contrast": True},
+            # A split mode needs a fixed val reference and uncombined coils (a magnitude
+            # combine breaks its decorrelation); the m4raw preset injects `svd`.
             val_target_mode="phase_aligned_mean" if mode in ("r2r", "nullspace_r2r") else None,
-            # r2r is ALSO refused unless the coils arrive uncombined: rss/svd
-            # take a magnitude, which turns the Gaussian residual Rician and
-            # breaks the second-moment decorrelation the mode rests on. The
-            # m4raw preset injects `svd`, so this has to be said out loud --
-            # exactly as the n2n cohort's arms say it.
             coils={"processing_mode": "none"},
         )
         return SimpleNamespace(data=data)
@@ -3950,17 +3731,27 @@ class TestMultiContrastModelSupport:
         ]
 
     def test_critic_absent_from_the_registry_is_reported_not_inferred(self) -> None:
-        """PLANT (shape 5): ``patch_gan_discriminator`` is a real corpus critic
-        name (3 arms) that ``ModelFactory`` builds but ``MODEL_REGISTRY`` does
-        not carry, so no capability flag exists for it. Passing would infer
-        support from absence (non-negotiable 18); deferring would defer to
-        nobody, since ``check_model_registry`` reads ``model.model_type`` only.
-        The message must NOT claim the critic "does not declare" the flag."""
-        r = self._check(self._settings(critic="patch_gan_discriminator"))
+        """PLANT (shape 5): a critic name ``MODEL_REGISTRY`` does not carry has
+        no capability flag. Passing would infer support from absence
+        (non-negotiable 18); deferring would defer to nobody, since
+        ``check_model_registry`` reads ``model.model_type`` only. The message
+        must NOT claim the critic "does not declare" the flag."""
+        from spectramr.models.registry import MODEL_REGISTRY
+
+        assert "unregistered_critic" not in MODEL_REGISTRY
+        r = self._check(self._settings(critic="unregistered_critic"))
         assert not r.passed and r.severity == "error"
         assert "cannot be established" in r.message
         assert "does not declare" not in r.message
         assert "model.discriminator_component.name" in r.yaml_keys
+
+    def test_a_registered_critic_without_the_flag_does_not_declare_it(self) -> None:
+        """``patch_gan_discriminator`` (6 corpus arms) is registered under its factory
+        name but declares no contrast-conditioning flag."""
+        r = self._check(self._settings(critic="patch_gan_discriminator"))
+        assert not r.passed and r.severity == "error"
+        assert "does not declare" in r.message
+        assert "cannot be established" not in r.message
 
     def test_a_declared_component_with_an_empty_name_is_treated_as_absent(self) -> None:
         """PLANT (shape 6): ``ModelComponentSchema.name`` defaults to ``""``,
@@ -4066,7 +3857,7 @@ class TestMultiContrastModelSupport:
         """
         import re
 
-        from spectramr.infrastructure.validation.config_health_checker import (
+        from spectramr.infrastructure.validation.config_health.multi_contrast import (
             _contrast_aware_critics,
         )
         from spectramr.models.init_registry import populate_model_registry
@@ -4230,8 +4021,8 @@ class TestNoAllZeroReconstructionWeightWarning:
             "lambda_sobolev_kspace",
             "lambda_log_spectral",
             "lambda_sense_adjoint_l1",
-            "lambda_kspace",
-            "lambda_frequency_domain",
+            "lambda_spectral_kspace",
+            "lambda_frequency_domain_consistency",
         ):
             recon[field] = 0.0
         tmp = pathlib.Path(tempfile.mkdtemp()) / "arm.yaml"
@@ -4439,6 +4230,18 @@ def test_reverse_sampling_declaration_accepts_legal_pairs(model_kwargs):
     assert ConfigHealthChecker().check_reverse_sampling_declaration(_cold_arm(**model_kwargs)).passed
 
 
+@pytest.mark.parametrize(("method", "passed"), [("noise_adaptive", True), ("hard", False)])
+def test_reverse_sampling_declaration_judges_the_physics_dc_method(method, passed):
+    """The generator's dc_method is physics.data_consistency.method, with no model copy."""
+    config = _cold_arm(
+        reverse_sampling_mode="additive_normalized",
+        reverse_decay_envelope="batch_pooled",
+        reverse_dc_trust="fitted_decay",
+    )
+    config.physics = SimpleNamespace(data_consistency=SimpleNamespace(enabled=True, method=method))
+    assert ConfigHealthChecker().check_reverse_sampling_declaration(config).passed is passed
+
+
 def test_reverse_sampling_declaration_ignores_other_models():
     config = SimpleNamespace(
         model=SimpleNamespace(model_type="unet", model_kwargs={"reverse_sampling_mode": "bogus"})
@@ -4460,11 +4263,12 @@ class TestALossThatAppliesTheForwardOperatorIsBridged:
                 kspace_losses=[{"name": name, "weight": 1.0}],
                 policy={"output_domain": "image"},
             ),
+            training=SimpleNamespace(),
             adapters=None,
         )
 
     def test_the_ssdu_losses_declare_it(self) -> None:
-        from spectramr.infrastructure.validation.config_health_checker import (
+        from spectramr.infrastructure.validation.config_health.loss_domain import (
             _applies_forward_operator,
         )
 
@@ -4505,6 +4309,7 @@ class TestAStrategyThatFftsTheImagePredictionIsBridged:
                 policy={"output_domain": "image"},
             ),
             model=SimpleNamespace(target_domain=target_domain),
+            training=SimpleNamespace(),
             adapters=None,
         )
         checker = ConfigHealthChecker.__new__(ConfigHealthChecker)
@@ -4538,11 +4343,13 @@ class TestMaskDirectionAxisDeclared:
     """``mask_direction: phase`` needs ``data.acquisition`` at audit, not hours in (#2160)."""
 
     @staticmethod
-    def _check(direction, axis):
+    def _check(direction, axis, base=4.0, trajectory="cartesian", twin=False):
         acquisition = None if axis is None else SimpleNamespace(phase_encode_axis=axis)
+        digital_twin = SimpleNamespace(apply_as_transform=twin)
         config = SimpleNamespace(
-            undersampling=SimpleNamespace(mask_direction=direction),
-            data=SimpleNamespace(acquisition=acquisition),
+            undersampling=SimpleNamespace(mask_direction=direction, base_acceleration=base),
+            data=SimpleNamespace(acquisition=acquisition, trajectory=trajectory),
+            physics=SimpleNamespace(digital_twin=digital_twin),
         )
         return ConfigHealthChecker.__new__(ConfigHealthChecker).check_mask_direction_axis_declared(
             config
@@ -4562,14 +4369,26 @@ class TestMaskDirectionAxisDeclared:
         result = self._check(direction, axis)
         assert result.passed and f"line_axis={line}" in result.message
 
-    def test_no_direction_is_nothing_to_check(self) -> None:
-        assert self._check(None, None).passed
+    def test_an_unset_direction_on_a_cartesian_line_mask_is_an_error(self) -> None:
+        """PLANTED: a Cartesian line mask at R>1 with no mask_direction (the M4Raw readout bug)."""
+        result = self._check(None, -1)
+        assert not result.passed and result.severity == "error"
+        assert result.yaml_keys == ["undersampling.mask_direction"]
+
+    def test_an_unset_direction_at_r1_passes(self) -> None:
+        assert self._check(None, None, base=1.0).passed
+
+    def test_an_unset_direction_on_a_radial_arm_passes(self) -> None:
+        assert self._check(None, None, trajectory="radial").passed
+
+    def test_an_unset_direction_on_a_digital_twin_arm_passes(self) -> None:
+        assert self._check(None, None, twin=True).passed
 
     def test_it_runs_in_the_full_report(self) -> None:
         import inspect
 
         assert "check_mask_direction_axis_declared(config)" in inspect.getsource(
-            ConfigHealthChecker
+            ConfigHealthChecker.run_all_checks
         )
 
 
@@ -4591,13 +4410,41 @@ class TestMaskDirectionIsRead:
             "undersampling": accel,
             "training": {"diffusion": {"timesteps": 4}},
         }
-        config = SimpleNamespace(
-            undersampling=SimpleNamespace(mask_direction=direction, base_acceleration=base),
-            model_dump=lambda mode=None: doc,
-        )
         return ConfigHealthChecker.__new__(ConfigHealthChecker).check_mask_direction_is_read(
-            config
+            TestMaskDirectionIsRead._Settings(doc, accel)
         )
+
+    class _Settings(SimpleNamespace):
+        """The settings surface the check reads: a real acceleration block, so the twin
+        sees what was declared, and ``model_copy`` as on the frozen settings."""
+
+        def __init__(self, doc: dict, accel: Any) -> None:
+            from spectramr.config.schemas.acceleration import AccelerationConfigSchema
+
+            super().__init__(
+                undersampling=accel if not isinstance(accel, dict) else AccelerationConfigSchema(**accel),
+                model=SimpleNamespace(model_kwargs={}),
+                data=DataConfigStub(acquisition=None),
+                model_dump=lambda mode=None: doc,
+            )
+
+        def model_copy(self, update: dict) -> Any:
+            return type(self)(self.model_dump(), update.get("undersampling", self.undersampling))
+
+    def test_the_twin_reads_the_run_settings_without_the_direction(self, monkeypatch) -> None:
+        """The twin is built from the run's settings (declared record), direction removed."""
+        from spectramr.infrastructure.validation.witness.checks import (
+            schedule_certification_common as common,
+        )
+
+        seen: list[Any] = []
+        monkeypatch.setattr(
+            common, "build_process_from_config", lambda doc, settings=None: seen.append(settings)
+        )
+        assert self._check("random", 1.0).passed
+        (settings,) = seen
+        assert settings is not None and settings.undersampling.mask_direction is None
+        assert "mask_direction" in settings.undersampling.model_fields_set
 
     @pytest.mark.parametrize("family", ["random", "radial", "variable_density"])
     def test_a_binwise_family_at_base_one_is_an_error(self, family) -> None:
@@ -4626,7 +4473,9 @@ class TestMaskDirectionIsRead:
     def test_it_runs_in_the_full_report(self) -> None:
         import inspect
 
-        assert "check_mask_direction_is_read(config)" in inspect.getsource(ConfigHealthChecker)
+        assert "check_mask_direction_is_read(config)" in inspect.getsource(
+            ConfigHealthChecker.run_all_checks
+        )
 
 
 class TestDistributionHeadIsNotAChannelMismatch:
@@ -4673,7 +4522,8 @@ class TestLevyDenoiserWidensTheInput:
 
         return SimpleNamespace(
             model=SimpleNamespace(
-                model_type="hermitian_fno", in_channels=in_channels, out_channels=1, model_kwargs={}
+                model_type="hermitian_fno", in_channels=in_channels, out_channels=1, model_kwargs={},
+                spatial_dims=2, model_fields_set=set(),
             ),
             data=SimpleNamespace(
                 dataset_type="nifti_paired",
@@ -4803,6 +4653,7 @@ def test_rss_image_expects_one_channel_per_contrast_under_per_contrast_combine()
 
 def test_data_efficiency_real_only_cell_passes_without_synthetic_manifest() -> None:
     training = SimpleNamespace(
+        strategy_class=None,
         training_mode="data_efficiency_harness",
         settings=[SimpleNamespace(name="R10", n_synthetic=0)],
         real_paired_manifest="real.json",
@@ -4837,24 +4688,385 @@ class TestVendorPromptWidthMatchesTheMap:
         assert result.passed is True, result.message
 
 
-class TestBuilderReadModelKwargsAreConsumed:
-    """Keys ModelBuilder reads itself (backbone_checkpoint, vae_checkpoint_path) are not facades."""
+class TestMaskAcquirable:
+    """On 2D Cartesian data only phase-encode line masks are acquirable, unless acknowledged."""
 
-    class _Stage2:
-        def __init__(self, base_channels: int = 4) -> None:
+    _K = "experiments/inprogress/kspace_filling/"
+
+    @staticmethod
+    def _arm(path: str, **undersampling):
+        from spectramr.config.settings import TrainingSettings
+
+        s = TrainingSettings.from_yaml(path)
+        if undersampling:
+            s = s.model_copy(update={"undersampling": s.undersampling.model_copy(update=undersampling)})
+        return s
+
+    def test_a_disc_mask_on_2d_cartesian_data_is_refused_unless_acknowledged(self):
+        """PLANTED: the variable_density arm without its acknowledgement (12.5% of the grid at R8)."""
+        vd = self._K + "experiment_11_kspace_cold_diffusion_variable_density.yaml"
+        refused = ConfigHealthChecker().check_mask_acquirable(self._arm(vd, allow_non_acquirable_mask=False))
+        assert not refused.passed and "point pattern" in refused.message
+        assert ConfigHealthChecker().check_mask_acquirable(self._arm(vd)).passed
+
+    def test_the_phase_line_headline_passes(self):
+        assert ConfigHealthChecker().check_mask_acquirable(
+            self._arm(self._K + "experiment_11_kspace_cold_diffusion.yaml")
+        ).passed
+
+    def test_a_readout_line_mask_is_refused(self):
+        """PLANTED: a line family whose lines run along the readout."""
+        result = ConfigHealthChecker().check_mask_acquirable(
+            self._arm(self._K + "experiment_11_kspace_cold_diffusion.yaml", mask_direction="readout")
+        )
+        assert not result.passed and "readout" in result.message
+
+    def test_the_acknowledgement_on_an_acquirable_mask_is_an_unread_knob(self):
+        """PLANTED: rule 8 -- the flag set where it acknowledges nothing."""
+        result = ConfigHealthChecker().check_mask_acquirable(
+            self._arm(self._K + "experiment_11_kspace_cold_diffusion.yaml", allow_non_acquirable_mask=True)
+        )
+        assert not result.passed and "acknowledges nothing" in result.message
+
+
+class TestLoaderLinePattern:
+    """The loader draws ``sampling_pattern``; ``acceleration_type`` is not read there."""
+
+    @staticmethod
+    def _check(base: float = 2.0, trajectory: str = "cartesian", **block):
+        from spectramr.config.schemas.acceleration import AccelerationConfigSchema
+
+        settings = SimpleNamespace(
+            data=SimpleNamespace(trajectory=trajectory),
+            physics=None,
+            undersampling=AccelerationConfigSchema(
+                base_acceleration=base, max_acceleration=8.0, mask_direction="phase", **block
+            ),
+        )
+        return ConfigHealthChecker().check_loader_line_pattern(settings)
+
+    @pytest.mark.parametrize("pattern", [None, "variable_density_1d", "sle_kappa"])
+    @pytest.mark.parametrize("asked", ["equispaced", "cartesian_equispaced"])
+    def test_planted_equispaced_on_the_unread_key(self, pattern, asked):
+        """PLANTED: the arm that asked for a lattice here trained on random lines."""
+        result = self._check(acceleration_type=asked, sampling_pattern=pattern)
+        assert (result.passed, result.severity) == (False, "warning")
+        assert "acceleration_type" in result.message and "sampling_pattern" in result.message
+
+    @pytest.mark.parametrize(
+        ("base", "pattern", "said"),
+        [
+            (2.5, "equispaced", "integer acceleration"),
+            (2.0, "poisson_disk", "cannot draw"),
+            (2.0, "no_such_pattern", "Unknown sampling pattern"),
+        ],
+    )
+    def test_planted_a_pattern_the_loader_cannot_draw(self, base, pattern, said):
+        result = self._check(base, sampling_pattern=pattern)
+        assert (result.passed, result.severity) == (False, "error") and said in result.message
+
+    def test_a_consistent_or_unmasked_arm_passes(self):
+        assert self._check(sampling_pattern="equispaced").passed
+        assert self._check(acceleration_type="equispaced", sampling_pattern="equispaced").passed
+        assert self._check().passed
+        assert self._check(2.5, sampling_pattern="variable_density_1d").passed
+        # At base 1 the strategy masks and does read acceleration_type.
+        assert self._check(1.0, acceleration_type="equispaced").passed
+        assert self._check(trajectory="radial", acceleration_type="equispaced").passed
+
+
+@pytest.mark.parametrize("spelling", [None, "", "off", "disabled", "none"])
+def test_reverse_sampling_declaration_reads_every_no_dc_spelling(spelling):
+    """PLANTED: YAML ``dc_method: null`` used to reach the check as the string "None",
+    so null under a per-step DC loop passed the audit and failed at build."""
+    per_step = _cold_arm(reverse_sampling_mode="replace_freeze_dc", dc_method=spelling)
+    assert not ConfigHealthChecker().check_reverse_sampling_declaration(per_step).passed
+    unconstrained = _cold_arm(reverse_sampling_mode="replace_freeze_dc", dc_method=spelling, reverse_dc="unconstrained")
+    assert ConfigHealthChecker().check_reverse_sampling_declaration(unconstrained).passed
+
+
+class TestBackboneOwnsDC:
+    """A backbone with built-in hard DC takes dc_method hard only (one DC owner)."""
+
+    _ARM = "experiments/inprogress/kspace_filling/experiment_11a_swin_diff_rec.yaml"
+
+    @staticmethod
+    def _with_method(method: str):
+        from spectramr.config.settings import TrainingSettings
+
+        s = TrainingSettings.from_yaml(TestBackboneOwnsDC._ARM)
+        dc = s.physics.data_consistency.model_copy(update={"method": method})
+        return s.model_copy(update={"physics": s.physics.model_copy(update={"data_consistency": dc})})
+
+    def test_the_hard_dc_arm_passes(self):
+        assert ConfigHealthChecker().check_backbone_owns_dc(self._with_method("hard")).passed
+
+    def test_a_wiener_layer_on_top_of_the_pin_is_refused(self):
+        """PLANTED: the loss_v2 swin/varnet arms ran wiener_gain on top of their internal pin."""
+        result = ConfigHealthChecker().check_backbone_owns_dc(self._with_method("wiener_gain"))
+        assert not result.passed and "swin_diff_rec" in result.message
+
+    def test_the_headline_backbone_is_not_concerned(self):
+        from spectramr.config.settings import TrainingSettings
+
+        headline = TrainingSettings.from_yaml("experiments/inprogress/kspace_filling/experiment_11_kspace_cold_diffusion.yaml")
+        assert ConfigHealthChecker().check_backbone_owns_dc(headline).passed
+
+
+class TestColdDiffusionAcquisitionConditioningInert:
+    """The cold-diffusion generator reads contrast_idx only; acquisition conditioning is inert there."""
+
+    @staticmethod
+    def _cfg(model_type="kspace_cold_diffusion", acquisition_params=None, bloch_grounded=False):
+        from types import SimpleNamespace
+
+        mc = SimpleNamespace(acquisition_params=acquisition_params, bloch_grounded=bloch_grounded)
+        return SimpleNamespace(model=SimpleNamespace(model_type=model_type), data=SimpleNamespace(multi_contrast=mc))
+
+    def test_acquisition_params_on_a_cold_arm_are_refused(self):
+        """PLANTED: TR/TE/TI/FA declared on a cold arm reach no encoder."""
+        result = ConfigHealthChecker().check_cold_diffusion_acquisition_conditioning_inert(
+            self._cfg(acquisition_params=[{"tr": 500.0}])
+        )
+        assert not result.passed and "data.multi_contrast.acquisition_params" in result.yaml_keys
+
+    def test_bloch_grounded_on_a_cold_arm_is_refused(self):
+        """PLANTED: no BlochSignalEncoder is ever built on the cold path."""
+        result = ConfigHealthChecker().check_cold_diffusion_acquisition_conditioning_inert(self._cfg(bloch_grounded=True))
+        assert not result.passed and "data.multi_contrast.bloch_grounded" in result.yaml_keys
+
+    def test_a_plain_contrast_conditioned_cold_arm_passes(self):
+        assert ConfigHealthChecker().check_cold_diffusion_acquisition_conditioning_inert(self._cfg()).passed
+
+    def test_other_model_types_are_not_concerned(self):
+        cfg = self._cfg(model_type="unet", acquisition_params=[{"tr": 500.0}], bloch_grounded=True)
+        assert ConfigHealthChecker().check_cold_diffusion_acquisition_conditioning_inert(cfg).passed
+
+    def test_the_headline_arm_passes(self):
+        from spectramr.config.settings import TrainingSettings
+
+        headline = TrainingSettings.from_yaml("experiments/inprogress/kspace_filling/experiment_11_kspace_cold_diffusion.yaml")
+        assert ConfigHealthChecker().check_cold_diffusion_acquisition_conditioning_inert(headline).passed
+
+
+class TestGFactorNeedsItsMapsAndRateRouted:
+    """``g_factor`` declares coil maps and a rate; the full audit refuses it where neither arrives."""
+
+    @staticmethod
+    def _routing_verdict(tmp_path, arm: str):
+        from pathlib import Path
+
+        import yaml
+
+        from spectramr.config.settings import TrainingSettings
+
+        raw = yaml.safe_load(Path(arm).read_text(encoding="utf-8"))
+        raw["validation"]["scoring"]["compute"].append("g_factor")
+        planted = tmp_path / "arm.yaml"
+        planted.write_text(yaml.safe_dump(raw), encoding="utf-8")
+        report = ConfigHealthChecker().run_all_checks(TrainingSettings.from_yaml(planted))
+        return next(r for r in report.results if r.check_name == "context_metrics_routed")
+
+    def test_the_audit_run_refuses_it_on_a_strategy_that_supplies_neither(self, tmp_path):
+        verdict = self._routing_verdict(
+            tmp_path, "experiments/inprogress/kspace_filling/experiment_11_kspace_cold_diffusion.yaml"
+        )
+        assert not verdict.passed and verdict.severity == "error"
+        assert "g_factor (needs acceleration, coil_maps; missing acceleration, coil_maps)" in (
+            verdict.message
+        )
+
+    def test_the_audit_run_passes_it_on_the_strategy_that_estimates_the_maps(self, tmp_path):
+        verdict = self._routing_verdict(
+            tmp_path, "experiments/inprogress/vf/exp_vf_05_csm_boundary_extrap_v2.yaml"
+        )
+        assert verdict.passed
+
+
+@pytest.mark.parametrize(("inline", "fails"), [(True, False), (False, True)])
+def test_an_unregistered_entry_passes_only_when_the_strategy_computes_it_inline(
+    monkeypatch: pytest.MonkeyPatch, inline: bool, fails: bool
+) -> None:
+    """``pinn`` has no registry entry; ReconstructionTrainingStrategy computes it inline."""
+    from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+    from spectramr.infrastructure.training.strategies.reconstruction import (
+        ReconstructionTrainingStrategy,
+    )
+
+    cfg = SimpleNamespace(
+        losses=SimpleNamespace(
+            image_losses=[SimpleNamespace(name="pinn", weight=0.1, enabled=True)],
+            kspace_losses=[],
+            complex_losses=[],
+        )
+    )
+    chk = ConfigHealthChecker()
+    chk._loss_registry = {"l1", "l2"}
+    monkeypatch.setattr(chk, "_lazy_load_registries", lambda: None)
+    owner = ReconstructionTrainingStrategy if inline else BaseTrainingStrategy
+    monkeypatch.setattr(chk, "_resolve_strategy_class", lambda _c: owner)
+
+    failures = [r for r in chk.check_declared_losses_registered(cfg) if not r.passed]
+    assert bool(failures) is fails
+
+
+def test_the_scale_domain_check_fires_where_the_transform_guard_cannot():
+    """The transform's refusal is unreachable; this is the owner that can answer.
+
+    ``KSpaceNormalizationSpec`` refuses a ``processing`` block that omits
+    ``kspace_scale_domain``, but training hands it ``config.data`` and inference
+    hands it ``config.model_dump()`` — pydantic filled the default in both, so
+    the only input that trips it is a raw mapping nothing passes.
+    ``model_fields_set`` still records what the author typed, which is why the
+    question is answerable here and nowhere downstream.
+    """
+    from spectramr.config.settings import TrainingSettings
+    from spectramr.infrastructure.validation.config_health_checker import (
+        ConfigHealthChecker,
+    )
+
+    arm = "experiments/inprogress/kspace_filling/experiment_11_kfn_none.yaml"
+    cfg = TrainingSettings.from_yaml(arm)
+    declared = ConfigHealthChecker().check_kspace_scale_domain_is_declared(cfg)
+    assert "declared as 'image'" in declared.message
+
+    processing = cfg.data.processing.model_copy()
+    processing.model_fields_set.discard("kspace_scale_domain")
+    data = cfg.data.model_copy(update={"processing": processing})
+    undeclared = ConfigHealthChecker().check_kspace_scale_domain_is_declared(
+        cfg.model_copy(update={"data": data})
+    )
+    assert "declares no kspace_scale_domain" in undeclared.message
+
+
+class TestCohortMetricRefusal:
+    """The cohort refusal surfaces in the pre-flight report instead of being absorbed."""
+
+    @staticmethod
+    def _check(arm: str):
+        from spectramr.config.settings import TrainingSettings
+
+        return ConfigHealthChecker().check_cohort_metric_refusal(TrainingSettings.from_yaml(arm))
+
+    def test_a_cohort_arm_declaring_kspace_error_fails(self):
+        """PLANTED: the C0 arm declares kspace_error_combined since 93c32af48c; re-add the retired name."""
+        from spectramr.config.settings import TrainingSettings
+
+        arm = TrainingSettings.from_yaml(
+            "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0.yaml"
+        )
+        metrics = arm.metrics.model_copy(update={"compute": [*arm.metrics.compute, "kspace_error"]})
+        planted = arm.model_copy(update={"metrics": metrics})
+        res = ConfigHealthChecker().check_cohort_metric_refusal(planted)
+        assert not res.passed and res.severity == "error"
+        assert "may not declare kspace_error" in res.message
+
+    def test_an_arm_outside_the_cohort_passes(self):
+        res = self._check("experiments/inprogress/transformers/experiment_73_causal_transformer.yaml")
+        assert res.passed
+
+    def test_it_refuses_the_run_before_training(self):
+        from spectramr.infrastructure.validation.config_health_checker import (
+            FATAL_HEALTH_CHECKS,
+        )
+
+        assert "cohort_metric_refusal" in FATAL_HEALTH_CHECKS
+
+
+# ---------------------------------------------------------------------------
+# The two shared resolvers the checks call (config_health/support.py)
+# ---------------------------------------------------------------------------
+
+
+class _BoomError(Exception):
+    pass
+
+
+def _factory_raising(exc: Exception):
+    class _Factory:
+        def get_strategy_class(self, config):
+            raise exc
+
+    return _Factory
+
+
+class TestStrategyClassTolerating:
+    def _patch(self, monkeypatch, factory) -> None:
+        import spectramr.infrastructure.training.strategy_factory as sf
+
+        monkeypatch.setattr(sf, "TrainingStrategyFactory", factory)
+
+    def test_a_tolerated_exception_is_returned_not_raised(self, monkeypatch) -> None:
+        from spectramr.infrastructure.validation.config_health.support import (
+            strategy_class_tolerating,
+        )
+
+        boom = _BoomError("x")
+        self._patch(monkeypatch, _factory_raising(boom))
+        assert strategy_class_tolerating(object(), tolerate=(_BoomError,)) == (None, boom)
+
+    def test_an_exception_outside_the_tolerated_set_propagates(self, monkeypatch) -> None:
+        from spectramr.infrastructure.validation.config_health.support import (
+            strategy_class_tolerating,
+        )
+
+        self._patch(monkeypatch, _factory_raising(_BoomError("x")))
+        with pytest.raises(_BoomError):
+            strategy_class_tolerating(object(), tolerate=(KeyError,))
+
+    def test_a_resolved_class_comes_back_without_an_error(self, monkeypatch) -> None:
+        from spectramr.infrastructure.validation.config_health.support import (
+            strategy_class_tolerating,
+        )
+
+        class _Strategy:
             pass
 
-    def _check(self, monkeypatch, model_kwargs: dict) -> list:
-        from spectramr.models import registry as registry_mod
+        class _Factory:
+            def get_strategy_class(self, config):
+                return _Strategy
 
-        monkeypatch.setattr(registry_mod, "get_model_class", lambda name: self._Stage2)
-        cfg = SimpleNamespace(model=SimpleNamespace(model_type="stage2", model_kwargs=model_kwargs))
-        return [r for r in ConfigHealthChecker().check_advertised_options(cfg) if not r.passed]
+        self._patch(monkeypatch, _Factory)
+        assert strategy_class_tolerating(object(), tolerate=(Exception,)) == (_Strategy, None)
 
-    def test_a_builder_read_key_is_not_flagged(self, monkeypatch) -> None:
-        assert self._check(monkeypatch, {"backbone_checkpoint": "/x.safetensors"}) == []
 
-    def test_any_other_unread_key_still_is(self, monkeypatch) -> None:
-        """Planted: an unread knob beside it is still reported."""
-        failed = self._check(monkeypatch, {"backbone_checkpoint": "/x", "head_width": 3})
-        assert [r.yaml_keys for r in failed] == [["model.model_kwargs.head_width"]]
+class TestModelRegistryPolicy:
+    def _patch(self, monkeypatch, contents: dict) -> list[int]:
+        import spectramr.models.init_registry as init_registry
+        import spectramr.models.registry as registry
+
+        calls: list[int] = []
+        monkeypatch.setattr(registry, "MODEL_REGISTRY", contents)
+        monkeypatch.setattr(init_registry, "populate_model_registry", lambda: calls.append(1))
+        return calls
+
+    def test_if_empty_does_not_repopulate_a_filled_registry(self, monkeypatch) -> None:
+        from spectramr.infrastructure.validation.config_health.support import model_registry
+
+        calls = self._patch(monkeypatch, {"m": {}})
+        assert model_registry(populate="if_empty") == {"m": {}}
+        assert calls == []
+
+    def test_if_empty_populates_an_empty_registry(self, monkeypatch) -> None:
+        from spectramr.infrastructure.validation.config_health.support import model_registry
+
+        calls = self._patch(monkeypatch, {})
+        model_registry(populate="if_empty")
+        assert calls == [1]
+
+    def test_always_populates_even_a_filled_registry(self, monkeypatch) -> None:
+        from spectramr.infrastructure.validation.config_health.support import model_registry
+
+        calls = self._patch(monkeypatch, {"m": {}})
+        model_registry(populate="always")
+        assert calls == [1]
+
+
+def test_the_noop_ibvf_navigator_check_stays_removed() -> None:
+    """Its key (`training.ib_vf.navigator_source`) is retired; the check could only pass."""
+    import inspect
+
+    from spectramr.infrastructure.validation.config_health_checker import ConfigHealthChecker
+
+    assert not hasattr(ConfigHealthChecker, "check_nav_encoder_input_is_dc_kspace")
+    assert "nav_encoder_input_is_dc_kspace" not in inspect.getsource(ConfigHealthChecker.run_all_checks)

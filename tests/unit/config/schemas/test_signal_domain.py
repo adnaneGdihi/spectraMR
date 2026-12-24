@@ -4,7 +4,7 @@ The vocabulary lived as bare strings in four places that had drifted apart:
 
 * ``domain/workflows/profiles.py`` — knew ``spectrum``, not ``latent``
 * ``config/schemas/loss.py`` — hardcoded the opposite pair
-* ``data/datasets/axis_exposure.py`` — knew only three
+* ``data/axis_exposure.py`` — knew only three
 * ``models/capabilities.Domain`` — knew all seven
 
 The practical cost: ``mri_spectroscopy`` is a **LIVE** regime whose only signal
@@ -35,7 +35,7 @@ class TestEveryConsumerDrawsFromTheEnum:
         )
 
     def test_dataset_signal_domains(self) -> None:
-        from spectramr.data.datasets.axis_exposure import DATASET_TYPE_SIGNAL_DOMAINS
+        from spectramr.data.dataset_type_domains import DATASET_TYPE_SIGNAL_DOMAINS
 
         used = {d for s in DATASET_TYPE_SIGNAL_DOMAINS.values() for d in s}
         unknown = sorted(used - _values())
@@ -57,16 +57,23 @@ class TestEveryConsumerDrawsFromTheEnum:
             f"  only in SignalDomain: {sorted(_values() - literal)}"
         )
 
-    def test_loss_output_domain_accepts_exactly_the_enum(self) -> None:
-        """The validator used a hardcoded 4-tuple; it now derives its legal set,
-        so a spectroscopy arm can finally declare its own output domain."""
-        from spectramr.config.schemas.loss import LossConfigSchema
+    def test_loss_output_domain_accepts_exactly_the_bridgeable_domains(self) -> None:
+        """The legal set is the domains a loss list can grade in, drawn from the enum.
 
-        for value in sorted(_values()):
-            LossConfigSchema(output_domain=value)  # must not raise
+        e8072a8191 narrowed it from the whole enum: ``loss_builder`` bridges four
+        domains and raises for the rest, so accepting all seven validated arms that
+        could not build.
+        """
+        from spectramr.config.schemas.loss import LOSS_LIST_DOMAINS, LossConfigSchema
 
-        with pytest.raises(ValueError, match="invalid"):
-            LossConfigSchema(output_domain="not_a_domain")
+        legal = {domain.value for domain in LOSS_LIST_DOMAINS.values()}
+        assert legal <= _values()
+        for value in sorted(legal):
+            LossConfigSchema(policy={"output_domain": value})  # must not raise
+
+        for value in [*sorted(_values() - legal), "not_a_domain"]:
+            with pytest.raises(ValueError, match="invalid"):
+                LossConfigSchema(policy={"output_domain": value})
 
 
 class TestRepresentationsAreNotAcquiredSignals:
@@ -91,12 +98,13 @@ class TestRepresentationsAreNotAcquiredSignals:
                 "scanner produces."
             )
 
-    def test_spectroscopy_can_now_express_its_own_domain(self) -> None:
-        """The regression that motivated the whole change."""
+    def test_spectroscopy_names_a_domain_the_loss_layer_cannot_bridge_yet(self) -> None:
+        """The enum can name ``spectrum``; a loss list for it needs its own bridge first."""
         from spectramr.config.schemas.enums import Regime
         from spectramr.config.schemas.loss import LossConfigSchema
         from spectramr.domain.workflows.profiles import WORKFLOW_PROFILES
 
         profile = WORKFLOW_PROFILES[Regime.SPECTROSCOPIC]
         assert profile.signal_domains == {SignalDomain.SPECTRUM.value}
-        LossConfigSchema(output_domain=SignalDomain.SPECTRUM.value)
+        with pytest.raises(ValueError, match="invalid"):
+            LossConfigSchema(policy={"output_domain": SignalDomain.SPECTRUM.value})

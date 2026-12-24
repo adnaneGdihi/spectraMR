@@ -179,7 +179,7 @@ def test_the_generator_stashes_the_record_from_its_per_call_sampler() -> None:
         out_channels=2,
         base_channels=8,
         num_res_blocks=1,
-        backbone_type="complex_unet",
+        backbone={"type": "complex_unet"},
         attention_type="none",
         timesteps=8,
         sampling_steps=8,
@@ -349,22 +349,50 @@ def test_t0_keying_refuses_a_ladder_that_never_reaches_zero():
         )
 
 
+def _package_sources() -> dict[str, str]:
+    """Every module of the ``kspace_process`` package, by file name."""
+    import pathlib
+
+    from spectramr.models.diffusion import kspace_process as kp
+
+    root = pathlib.Path(kp.__file__).parent
+    return {f.name: f.read_text() for f in sorted(root.glob("*.py"))}
+
+
+def _reveal_owner_violations(sources: dict[str, str], dc_loop: str) -> list[str]:
+    joined = "".join(sources.values())
+    found = []
+    if joined.count("def _reveal_support") != 1:
+        found.append("_reveal_support is not defined exactly once")
+    # Neither loop may re-derive the mask itself.
+    if "mask_next.float() * (1.0 - committed)" in joined:
+        found.append("a loop re-derives the reveal mask")
+    # Both the gate and the write read the plan, which walks the one owner.
+    if "_reveal_support(" in dc_loop:
+        found.append("the dc loop calls _reveal_support itself")
+    return found
+
+
 @pytest.mark.unit
 def test_the_skip_gate_and_the_write_read_one_owner():
     """They were two copies of the reveal expression. A step is skipped exactly
     when the support it would write is empty -- for every mode."""
     import inspect
 
-    from spectramr.models.diffusion import kspace_process as kp
-
     from spectramr.models.diffusion import reveal_plan
+    from spectramr.models.diffusion.kspace_process import reverse_replace_freeze_dc
 
-    source = inspect.getsource(kp.PhysicsInformedColdDiffusion)
-    assert source.count("def _reveal_support") == 1
-    # Neither loop may re-derive the mask itself.
-    assert "mask_next.float() * (1.0 - committed)" not in source
-    # Both the gate and the write read the plan, which walks the one owner.
-    assert "_reveal_support(" not in inspect.getsource(
-        kp.PhysicsInformedColdDiffusion._sample_replace_freeze_dc
-    )
+    dc_loop = inspect.getsource(reverse_replace_freeze_dc.sample_replace_freeze_dc)
+    assert _reveal_owner_violations(_package_sources(), dc_loop) == []
     assert inspect.getsource(reveal_plan.plan_reveals).count("_reveal_support(") == 1
+
+
+@pytest.mark.unit
+def test_the_one_owner_check_goes_red_on_each_planted_violation():
+    sources = _package_sources()
+    dc_loop = "def sample_replace_freeze_dc(): pass"
+    assert _reveal_owner_violations({**sources, "x.py": "def _reveal_support(): pass"}, dc_loop)
+    assert _reveal_owner_violations(
+        {**sources, "x.py": "m = mask_next.float() * (1.0 - committed)"}, dc_loop
+    )
+    assert _reveal_owner_violations(sources, "self._reveal_support(x)")

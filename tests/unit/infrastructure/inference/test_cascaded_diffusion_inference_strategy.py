@@ -19,8 +19,10 @@ from spectramr.config.settings import TrainingSettings
 from spectramr.infrastructure.inference.cascaded_diffusion_inference_strategy import (
     CascadedDiffusionInferenceStrategy,
 )
-from spectramr.infrastructure.inference.inference_factory import InferenceStrategyFactory
-from spectramr.infrastructure.inference.strategy_detector import create_default_detector
+from spectramr.infrastructure.inference.inference_factory import (
+    InferenceStrategyFactory,
+    resolve_inference_family,
+)
 from spectramr.infrastructure.training.strategies.cascaded_diffusion_strategy import (
     CascadedDiffusionStrategy,
 )
@@ -36,7 +38,7 @@ def _generator(config: TrainingSettings) -> torch.nn.Module:
     from spectramr.models.registry import get_model_class
 
     populate_model_registry()
-    kwargs = {**config.model.model_kwargs, "features": (4, 8), "time_dim": 8}
+    kwargs = {**config.model.model_kwargs, "features": (4, 8), "time_embedding_dim": 8}
     torch.manual_seed(0)
     return get_model_class(config.model.model_type)(
         in_channels=config.model.in_channels, out_channels=config.model.out_channels, **kwargs
@@ -45,14 +47,16 @@ def _generator(config: TrainingSettings) -> torch.nn.Module:
 
 @pytest.mark.parametrize("path", [_ARM, _CONTROL])
 def test_detector_routes_both_arms_to_the_cascade(path: Path) -> None:
-    config = TrainingSettings.from_yaml(str(path)).model_dump()
-    assert create_default_detector().detect(config) == "cascaded_diffusion"
+    config = TrainingSettings.from_yaml(str(path))
+    assert resolve_inference_family(config) == "cascaded_diffusion"
 
 
 def test_infer_runs_stage_two_on_the_stage_one_sample_and_matches_validation() -> None:
     config = TrainingSettings.from_yaml(str(_ARM))
     model = _generator(config)
-    strategy = InferenceStrategyFactory.create(model, torch.device("cpu"), config.model_dump())
+    strategy = InferenceStrategyFactory.create(
+        model, torch.device("cpu"), config.model_dump(), resolve_inference_family(config)
+    )
     assert isinstance(strategy, CascadedDiffusionInferenceStrategy)
     strategy.sampler.schedule = replace(strategy.sampler.schedule, sampling_steps=3)
     seen_2: list[torch.Tensor] = []
@@ -81,7 +85,7 @@ def test_infer_runs_stage_two_on_the_stage_one_sample_and_matches_validation() -
 def test_control_infers_stage_one_only() -> None:
     config = TrainingSettings.from_yaml(str(_CONTROL))
     strategy = InferenceStrategyFactory.create(
-        _generator(config), torch.device("cpu"), config.model_dump()
+        _generator(config), torch.device("cpu"), config.model_dump(), resolve_inference_family(config)
     )
     strategy.sampler.schedule = replace(strategy.sampler.schedule, sampling_steps=2)
     assert strategy.infer(torch.rand(1, 1, _SIZE, _SIZE)).shape == (1, 1, _SIZE, _SIZE)

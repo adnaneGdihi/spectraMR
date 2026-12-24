@@ -55,6 +55,20 @@ def test_sixteen_channel_real_kspace_is_passthrough():
     assert torch.equal(out, x)
 
 
+def test_a_five_d_real_kspace_volume_is_passthrough():
+    """``(B, C, H, W, D)`` real-stacked k-space; classifying only 4-D fft2c'd it over (W, D)."""
+    h = _Harness(model_domain="kspace", input_type="kspace")
+    x = torch.randn(2, 8, 16, 12, 1)
+    assert torch.equal(h._prepare_model_input(x), x)
+
+
+def test_a_five_d_kspace_volume_into_an_image_model_is_refused():
+    """ifft2c would transform (W, D), so the volume is refused rather than mis-transformed."""
+    h = _Harness(model_domain="image", input_type="kspace")
+    with pytest.raises(ValueError, match="k-space volume"):
+        h._prepare_model_input(torch.randn(2, 8, 16, 12, 1))
+
+
 def test_two_channel_real_kspace_still_passthrough():
     """Regression guard: the original 2-ch behaviour is preserved."""
     h = _Harness(model_domain="kspace", input_type="kspace")
@@ -362,6 +376,7 @@ class _ValidationHarness(KspaceMixin):
             ),
         )
         self.device = torch.device("cpu")
+        self.adapter_chains: dict = {}  # set by BaseTrainingStrategy construction
 
 
 def test_per_subject_scale_expands_to_a_pre_flattened_batch():
@@ -431,7 +446,7 @@ def test_a_scalar_published_scale_still_covers_the_batch():
     assert scale_factor.flatten().tolist() == [9.0] * 4
 
 
-def _gated_harness(phase_encode_axis: int):
+def _gated_harness(phase_encode_axis: int, center_fraction: float = 0.08):
     """A validation harness whose generator carries a real row- or column-mask process."""
     from types import SimpleNamespace
 
@@ -443,7 +458,7 @@ def _gated_harness(phase_encode_axis: int):
         num_timesteps=4,
         max_acceleration=8.0,
         base_acceleration=2.0,
-        center_fraction=0.08,
+        center_fraction=center_fraction,
         mask_type="equispaced",
         schedule_type="linear",
         mask_direction="phase",
@@ -494,7 +509,8 @@ def test_an_unalignable_scale_raises_instead_of_reaching_the_multiply():
 
     h = _ValidationHarness()
     input_batch = torch.ones(36, 1, 8, 8)
-    batch_data = {"kspace_scale": torch.ones(5)}
+    # Non-identity, so loader_normalization reads it as applied and the alignment is reached.
+    batch_data = {"kspace_scale": torch.full((5,), 2.0)}
 
     with pytest.raises(ValueError, match="kspace_scale"):
         h._prepare_validation_data(None, input_batch, input_batch.clone(), batch_data)
@@ -600,7 +616,8 @@ def test_a_declared_count_that_disagrees_with_the_validation_batch_raises():
 
 
 def test_a_matching_declared_count_is_recorded_once():
-    h, process = _gated_harness(phase_encode_axis=-1)
+    # A 6-line core cannot fit under the 6-line top budget of a 52-of-64 scan at R=8.
+    h, process = _gated_harness(phase_encode_axis=-1, center_fraction=0.04)
     _declared(h, {"T1": 52})
     batch = _partial_fov_val_batch()
     h._prepare_validation_data(None, batch, batch.clone(), {"contrast": ["T1"]})
@@ -609,7 +626,7 @@ def test_a_matching_declared_count_is_recorded_once():
 
 def test_the_validation_measurement_mask_counts_r_over_acquired_lines():
     """The rung that builds ``masked_input`` uses the same support as training."""
-    h, process = _gated_harness(phase_encode_axis=-1)
+    h, process = _gated_harness(phase_encode_axis=-1, center_fraction=0.04)
     h.mask_generator = process.mask_generator
     batch = _partial_fov_val_batch().movedim(-1, 1).flatten(0, 1)
     acquired = process.acquired_lines(batch)
@@ -630,7 +647,7 @@ class _LogHarness(KspaceMixin):
     def __init__(self) -> None:
         import logging
         from types import SimpleNamespace
-        from unittest.mock import MagicMock
+        from unittest.mock import MagicMock, create_autospec
 
         self.device = torch.device("cpu")
         self.config = SimpleNamespace(
@@ -645,7 +662,11 @@ class _LogHarness(KspaceMixin):
             expand_mask_to_channels=lambda m, c: m,
         )
         self._cached_log_interval = 10
-        self.logging_service = MagicMock()
+        from spectramr.infrastructure.services.logging_service import LoggingService
+
+        # Autospec enforces log_info's real signature; a MagicMock accepted printf args.
+        self.logging_service = create_autospec(LoggingService, instance=True)
+        self.logging_service.logger = MagicMock()
         self.logging_service.logger.isEnabledFor = lambda lvl: lvl >= logging.INFO
 
 
@@ -683,3 +704,231 @@ def test_a_real_step_on_the_interval_still_logs_the_mask_line():
     h = _LogHarness()
     assert _gen_mask(h, 10) > 0
     h.logging_service.log_info.assert_called_once()
+
+
+def test_a_conversion_is_recorded_for_the_snapshot():
+    """The snapshot renders ``input_prepared`` by what was converted, not by the declared domain."""
+    h = _Harness(model_domain="image", input_type="kspace")
+    h._prepare_model_input(torch.randn(1, 2, 16, 16))
+    assert h._input_converted_to_image is True
+    k = _Harness(model_domain="kspace", input_type="kspace")
+    k._prepare_model_input(torch.randn(1, 8, 16, 16))
+    assert k._input_converted_to_image is False
+    assert not hasattr(k, "_prepared_input_domain")
+
+
+def test_a_dict_passthrough_claims_no_conversion():
+    h = _Harness(model_domain="image", input_type="kspace")
+    h._prepare_model_input(torch.randn(1, 2, 16, 16))
+    h._prepare_model_input({"input": torch.randn(1, 2, 16, 16)})
+    assert h._input_converted_to_image is False
+
+
+def test_the_first_batch_gate_refuses_the_sparsest_declared_scan():
+    """A dense first batch passes the count check; the declared 144-line contrast cannot hold
+    the 5-line core at R=32, so the run stops before its first step (#2160 review)."""
+    from types import SimpleNamespace
+
+    from spectramr.config.schemas.data_acquisition import DataAcquisitionSchema
+    from spectramr.models.diffusion.kspace_process import (
+        KSpaceUndersamplingProcess,
+        resolve_undersampling_kwargs,
+    )
+
+    arm = {
+        "acceleration_type": "density_nested",
+        "base_acceleration": 1.0,
+        "max_acceleration": 32.0,
+        "center_fraction": 0.08,
+        "min_center_fraction": 0.02,
+        "acceleration_range": [1.0, 2.0, 4.0, 8.0, 16.0, 32.0],
+        "mask_direction": "phase",
+        "schedule_type": "step",
+        "mask_seed": 42,
+        "enforce_nested": True,
+    }
+    process = KSpaceUndersamplingProcess(
+        num_timesteps=6, **resolve_undersampling_kwargs(arm, phase_encode_axis=-1)
+    )
+    h = SimpleNamespace(
+        generator_model=SimpleNamespace(kspace_process=process),
+        config=SimpleNamespace(data=SimpleNamespace(acquisition=None)),
+    )
+    kspace = torch.zeros(1, 2, 8, 256)
+    kspace[..., 30:225] = 1.0  # 195 acquired lines
+    for lines, refused in (({"T1": 195, "T2": 195}, False), ({"T1": 195, "T2": 144}, True)):
+        process.line_axis_gate.clear()
+        h.config.data.acquisition = DataAcquisitionSchema(
+            phase_encode_axis=-1, acquired_pe_lines=lines
+        )
+        if refused:
+            with pytest.raises(ValueError, match="144 of 256 lines"):
+                KspaceMixin._check_acquired_lines(h, kspace, {"contrast": ["T1"]}, "train")
+        else:
+            KspaceMixin._check_acquired_lines(h, kspace, {"contrast": ["T1"]}, "train")
+
+
+def test_every_batch_is_checked_against_the_declared_count_without_a_host_read():
+    """The first batch records the verdict and the realised R; a later batch with a different
+    count is refused by a device-side assert, not skipped."""
+    from types import SimpleNamespace
+
+    from spectramr.config.schemas.data_acquisition import DataAcquisitionSchema
+    from spectramr.models.diffusion.kspace_process import (
+        KSpaceUndersamplingProcess,
+        resolve_undersampling_kwargs,
+    )
+
+    arm = {
+        "acceleration_type": "density_nested",
+        "base_acceleration": 1.0,
+        "max_acceleration": 32.0,
+        "center_fraction": 0.08,
+        "min_center_fraction": 0.02,
+        "acceleration_range": [1.0, 2.0, 4.0, 8.0, 16.0, 32.0],
+        "mask_direction": "phase",
+        "schedule_type": "step",
+        "mask_seed": 42,
+        "enforce_nested": True,
+    }
+    process = KSpaceUndersamplingProcess(
+        num_timesteps=6, **resolve_undersampling_kwargs(arm, phase_encode_axis=-1)
+    )
+    h = SimpleNamespace(
+        generator_model=SimpleNamespace(kspace_process=process),
+        config=SimpleNamespace(
+            data=SimpleNamespace(
+                acquisition=DataAcquisitionSchema(
+                    phase_encode_axis=-1, acquired_pe_lines={"T1": 195, "FLAIR": 198}
+                )
+            )
+        ),
+    )
+
+    def batch(lines: int) -> torch.Tensor:
+        kspace = torch.zeros(1, 2, 8, 256)
+        kspace[..., 30 : 30 + lines] = 1.0
+        return kspace
+
+    KspaceMixin._check_acquired_lines(h, batch(195), {"contrast": ["T1"]}, "train")
+    record = process.line_axis_gate["train_acquired_lines"]["rung_realised_r"]
+    assert sorted(record) == [195, 198]
+    KspaceMixin._check_acquired_lines(h, batch(198), {"contrast": ["FLAIR"]}, "train")
+    with pytest.raises(ValueError, match="disagrees with a batch"):
+        KspaceMixin._check_acquired_lines(h, batch(190), {"contrast": ["T1"]}, "train")
+
+
+# ---------------------------------------------------------------------------
+# One owner of the image -> k-space bridge for the model input
+#
+# The cold-diffusion arms on an image loader declare ``pre_model: fft_image_to_kspace``.
+# ``_prepare_model_input`` used to apply its own fft2c first, so the model saw
+# fft2c(fft2c(img)) = img(-x): a flipped image, masked as if it were k-space.
+# ---------------------------------------------------------------------------
+
+
+def _declared_fft_harness(input_type: str) -> _Harness:
+    from spectramr.config.schemas.adapters import AdaptersConfigSchema
+
+    h = _Harness(model_domain="kspace", input_type=input_type)
+    h.config.adapters = AdaptersConfigSchema(pre_model=[{"name": "fft_image_to_kspace"}])
+    return h
+
+
+def _flipped(img: torch.Tensor) -> torch.Tensor:
+    """``img(-x)`` on the centred grid, which is what a second centred FFT returns."""
+    return torch.roll(torch.flip(img, dims=(-2, -1)), shifts=(1, 1), dims=(-2, -1))
+
+
+def test_a_declared_bridge_is_the_only_fft_the_input_receives():
+    from spectramr.data.adapters.fourier import FFTImageToKspace
+    from spectramr.infrastructure.builders.leaf.adapter_builders import apply_pre_model
+    from spectramr.infrastructure.physics.fft_ops import fft2c
+    from spectramr.infrastructure.training.strategies.mixins.utils import (
+        interleave_complex_channels,
+    )
+    from tests.utils.arm_stub_run import phantom
+
+    img = phantom()
+    h = _declared_fft_harness("kspace")
+    assert h._prepare_model_input(img) is img
+    prepared = interleave_complex_channels(
+        apply_pre_model({"pre_model": [FFTImageToKspace()]}, h._prepare_model_input(img))
+    )
+    torch.testing.assert_close(prepared, interleave_complex_channels(fft2c(img)))
+    # The shape this guards against: both bridges applied give the flipped image.
+    doubled = FFTImageToKspace()(KspaceMixin._prepare_model_input(_Harness("kspace", "kspace"), img))
+    torch.testing.assert_close(doubled.real, _flipped(img), atol=1e-4, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "x",
+    [torch.randn(1, 2, 16, 16), torch.randn(1, 1, 16, 16, dtype=torch.complex64)],
+    ids=["real_stacked_kspace", "complex_kspace"],
+)
+def test_a_declared_bridge_on_input_that_is_already_kspace_is_refused(x):
+    with pytest.raises(ValueError, match="already reads as k-space"):
+        _declared_fft_harness("kspace")._prepare_model_input(x)
+
+
+def test_without_a_declaration_the_mixin_still_bridges():
+    out = _Harness(model_domain="kspace", input_type="image")._prepare_model_input(
+        torch.randn(1, 1, 16, 16)
+    )
+    assert out.shape == (1, 2, 16, 16)
+
+
+_DIFFUSION_ARM = "experiments/inprogress/ulf_physics/exp_ulf_03_physics_guided_diffusion.yaml"
+
+
+def test_a_cold_diffusion_arm_masks_fft2c_of_its_image_and_fits_an_oracle(tmp_path):
+    """DiffusionTrainingStrategy on a real arm: the cold process degrades fft2c(img) once,
+    with the rung's own mask, and the clean k-space answer scores zero loss."""
+    from spectramr.infrastructure.physics.fft_ops import fft2c
+    from spectramr.infrastructure.training.strategies.mixins.utils import (
+        interleave_complex_channels,
+    )
+    from tests.utils.arm_stub_run import (
+        build_arm_strategy,
+        phantom,
+        strategy_services,
+        train_step_loss,
+    )
+
+    img = phantom()
+    clean = interleave_complex_channels(fft2c(img))
+    with strategy_services(tmp_path) as logging_service:
+        strategy, gen = build_arm_strategy(_DIFFUSION_ARM, logging_service)
+        seen = {}
+        q_sample = gen.kspace_process.q_sample
+
+        def _spy(x, t, *args, **kwargs):
+            out, mask = q_sample(x, t, *args, **kwargs)
+            seen.update(x=x.detach(), t=t, mask=mask)
+            return out, mask
+
+        gen.kspace_process.q_sample = _spy
+        gen.answer = clean
+        assert train_step_loss(strategy, img) > 1e-3  # the unnormalised answer is wrong
+        x0 = seen["x"]
+        scale = x0.flatten(1).norm(dim=1) / clean.flatten(1).norm(dim=1)
+        torch.testing.assert_close(x0, clean * scale.view(-1, 1, 1, 1))
+        for i, t in enumerate(seen["t"].tolist()):
+            rung = gen.kspace_process.mask_at(int(t), tuple(img.shape[-2:]))
+            assert torch.equal(seen["mask"][i].reshape(rung.shape).bool(), rung.bool())
+        gen.answer = clean * scale.view(-1, 1, 1, 1)
+        assert train_step_loss(strategy, img) < 1e-8
+
+
+def test_a_mapping_without_input_raises_instead_of_taking_another_value():
+    h = _Harness("image", "image")
+    x = torch.zeros(1, 2, 4, 4)
+    assert h._prepare_model_input({"input": x}) is x
+    with pytest.raises(KeyError, match="input"):
+        h._prepare_model_input({"kspace": x})
+
+
+def test_an_unknown_model_domain_raises():
+    h = _Harness("complex", "image")
+    with pytest.raises(ValueError, match="complex"):
+        h._prepare_model_input(torch.zeros(1, 2, 4, 4))

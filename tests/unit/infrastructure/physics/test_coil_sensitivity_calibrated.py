@@ -18,11 +18,8 @@ from __future__ import annotations
 import pytest
 import torch
 
-from spectramr.infrastructure.physics.coil_sensitivity import (
-    confine_to_acs,
-    estimate_smaps_calibrated,
-)
-from spectramr.data.transforms.normalization import compress_kspace_log
+from spectramr.data.normalization.kspace_log import compress_kspace_log
+from spectramr.infrastructure.physics.coil_sensitivity import estimate_smaps_calibrated
 from spectramr.infrastructure.physics.fft_ops import fft2c
 
 ACS = 24
@@ -67,31 +64,6 @@ def _normalise_then_upsample(maps: torch.Tensor, size: int) -> torch.Tensor:
             maps.imag, size=(size, size), mode="bilinear", align_corners=False
         ),
     )
-
-
-# ---------------------------------------------------------------------------
-# confine_to_acs
-# ---------------------------------------------------------------------------
-
-
-def test_confine_to_acs_keeps_the_grid_and_zeroes_the_periphery() -> None:
-    kspace, _, _ = _phantom()
-    confined = confine_to_acs(kspace, ACS)
-
-    assert confined.shape == kspace.shape, "confinement must not resize the grid"
-    lo, hi = SIZE // 2 - ACS // 2, SIZE // 2 - ACS // 2 + ACS
-    torch.testing.assert_close(confined[:, :, lo:hi, lo:hi], kspace[:, :, lo:hi, lo:hi])
-    # Masked max, not a difference of two sums: the periphery holds ~9x more
-    # bins than the ACS and float32 cancellation over them is larger than any
-    # tolerance worth asserting.
-    outside = confined.clone()
-    outside[:, :, lo:hi, lo:hi] = 0
-    assert float(outside.abs().max()) == 0.0
-
-
-def test_confine_to_acs_rejects_a_non_4d_tensor() -> None:
-    with pytest.raises(ValueError, match="4D kspace"):
-        confine_to_acs(torch.zeros(4, SIZE, SIZE, dtype=torch.complex64), ACS)
 
 
 # ---------------------------------------------------------------------------

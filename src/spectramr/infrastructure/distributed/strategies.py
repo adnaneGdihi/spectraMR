@@ -23,7 +23,11 @@ from typing import Any
 import torch
 import torch.nn as nn
 
+from spectramr.config.schemas.validation import refuse_sharded_validation
 from spectramr.core.parallel_groups import dp_group, dp_rank, dp_world_size
+from spectramr.core.seed_streams import SAMPLER_KIND_RESUMABLE, SeedStream
+from spectramr.core.seeding import require_plan
+from spectramr.data.plane_spec.patch_plan import declared_patch_size
 from spectramr.infrastructure.distributed.strategy_registry import (
     ParallelContext,
     ParallelizationResult,
@@ -252,24 +256,50 @@ def _pipeline_provenance(models: dict[str, Any]) -> dict[str, Any]:
     return pipeline_provenance(models)
 
 
-def _wrap_with_distributed_samplers(loaders: dict[str, Any]) -> dict[str, Any]:
+def _shards_validation(ctx: ParallelContext) -> bool:
+    """``validation.loader.shard_across_ranks``; a context with no config takes the schema default."""
+    if ctx.config is None:
+        return True
+    return bool(ctx.config.validation.loader.shard_across_ranks)
+
+
+def _wrap_with_distributed_samplers(
+    loaders: dict[str, Any], *, shard_val: bool = True
+) -> dict[str, Any]:
     """Give every loader a sampler over the data-parallel group.
 
     Ranks inside one model-parallel group get the same ``dp_rank`` and so the same
     batches. Delegates the DataLoader reconstruction to the data layer so this module
-    never constructs one directly (pitfall #11).
+    never constructs one directly (pitfall #11). The test loader, and
+    with ``shard_val=False`` the validation loader, is left whole, so every rank scores the same batches a
+    single-GPU run would. One data-parallel rank has nothing to split and keeps its
+    loaders, so it reads the data in the order ``strategy: none`` does.
     """
+    if dp_world_size() == 1:
+        return dict(loaders)
     from spectramr.data.builders.data_loader_builder import wrap_with_distributed_sampler
 
     out = dict(loaders)
     replicas, rank = dp_world_size(), dp_rank()
+    plan = require_plan()  # the shuffle must agree across data ranks, so the stream is rank-shared
+    # Test is never split: ``final_eval.json`` is written from rank 0's cases.
+    unsharded = {"test"} if shard_val else {"test", "val"}
     for split, loader in loaders.items():
         if loader is None:
             continue
+        if split in unsharded:
+            logger.info("[Parallel] %r DataLoader left unsharded: every rank scores the full set", split)
+            continue
+        training = split == "train"
         out[split] = wrap_with_distributed_sampler(
-            loader, shuffle=(split == "train"), num_replicas=replicas, rank=rank
+            loader,
+            shuffle=training,
+            num_replicas=replicas,
+            rank=rank,
+            seed=plan.stream(SeedStream.SAMPLER_ORDER, SAMPLER_KIND_RESUMABLE),
+            evaluation=not training,
         )
-        logger.info("[Parallel] Wrapped %r DataLoader with DistributedSampler", split)
+        logger.info("[Parallel] %r DataLoader serves rank %d of %d", split, rank, replicas)
     return out
 
 
@@ -404,7 +434,7 @@ def _spatial_probe_shape(ctx: ParallelContext) -> tuple[int, ...]:
     if declared is not None:
         extents = tuple(declared)
     else:
-        extents = tuple(ctx.config.data.sampling.patch_size)
+        extents = tuple(declared_patch_size(ctx.config.data.sampling, "parallel.mesh.spatial"))
         if len(extents) != 3:
             raise ValueError(
                 "parallel.mesh.spatial needs a 3D volume: data.sampling.patch_size has "
@@ -497,7 +527,9 @@ class DDPStrategy(_BaseStrategy):
         )
 
     def prepare_data_loaders(self, loaders, ctx):
-        return _wrap_with_distributed_samplers(loaders)
+        return _wrap_with_distributed_samplers(
+            loaders, shard_val=_shards_validation(ctx)
+        )
 
     def checkpoint_adapter(self, ctx):
         return _pipeline_adapter(super().checkpoint_adapter(ctx), ctx)
@@ -599,7 +631,10 @@ class FSDPStrategy(_BaseStrategy):
         )
 
     def prepare_data_loaders(self, loaders, ctx):
-        return _wrap_with_distributed_samplers(loaders)
+        refuse_sharded_validation("fsdp", None, _shards_validation(ctx))
+        return _wrap_with_distributed_samplers(
+            loaders, shard_val=_shards_validation(ctx)
+        )
 
     def checkpoint_adapter(self, ctx):
         # state_dict() returns THIS RANK'S SHARD by default -- a file with
@@ -748,10 +783,14 @@ class DeepSpeedStrategy(_BaseStrategy):
         )
 
     def prepare_data_loaders(self, loaders, ctx):
-        return _wrap_with_distributed_samplers(loaders)
+        stage = None if ctx.parallel is None else ctx.parallel.deepspeed.zero_stage
+        refuse_sharded_validation("deepspeed", stage, _shards_validation(ctx))
+        return _wrap_with_distributed_samplers(
+            loaders, shard_val=_shards_validation(ctx)
+        )
 
     def checkpoint_adapter(self, ctx):
-        from spectramr.infrastructure.distributed.checkpoint_adapters import (
+        from spectramr.infrastructure.distributed.checkpoint_adapters_deepspeed import (
             DeepSpeedCheckpointAdapter,
         )
 

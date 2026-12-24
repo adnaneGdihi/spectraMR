@@ -9,10 +9,12 @@ import pytest
 import torch
 
 import spectramr.infrastructure.physics.degradations as ext
+from spectramr.infrastructure.physics.degradations.geometry import AcquisitionMode
 from spectramr.infrastructure.physics.degradations.registry_queries import (
     requirement_free_degradations,
     slice_capable_degradations,
 )
+from spectramr.infrastructure.physics.degrade_seam import UnsupportedDegradationError
 from spectramr.infrastructure.physics.fft_ops import centred_freqs, fft2c, ifft2c
 from tests.utils.degradation_inputs import apply_degradation
 
@@ -32,13 +34,26 @@ def test_a_sample_does_not_depend_on_its_batch_neighbours(name: str) -> None:
     assert torch.allclose(batched[:1], alone, atol=1e-5, rtol=1e-5)
 
 
+def _native_only(name: str) -> bool:
+    impl = ext.DEGRADATION_REGISTRY[name].implementations.get(AcquisitionMode.SLICE_2D)
+    return getattr(getattr(impl, "kernel", None), "__native_axis__", None) is not None
+
+
+_DOUBLE_CASES = sorted(set(slice_capable_degradations()) & set(requirement_free_degradations()))
+
+
 # Multi-coil axes get their double-precision case in catalogue/test_receive_axes.py.
-@pytest.mark.parametrize(
-    "name", sorted(set(slice_capable_degradations()) & set(requirement_free_degradations()))
-)
+@pytest.mark.parametrize("name", [n for n in _DOUBLE_CASES if not _native_only(n)])
 def test_double_precision_input_is_accepted(name: str) -> None:
     ext.apply_degradation(name, _img(dtype=torch.complex128), 0.6, seed=2)
     ext.apply_degradation(name, torch.randn(1, 1, 64, 64, dtype=torch.float64), 0.6, seed=2)
+
+
+@pytest.mark.parametrize("name", [n for n in _DOUBLE_CASES if _native_only(n)])
+def test_a_native_only_axis_refuses_double_precision_by_name(name: str) -> None:
+    for x in (_img(dtype=torch.complex128), torch.randn(1, 1, 64, 64, dtype=torch.float64)):
+        with pytest.raises(UnsupportedDegradationError, match=name):
+            ext.apply_degradation(name, x, 0.6, seed=2)
 
 
 def test_complex_gaussian_snr_is_per_sample_and_shared_by_coils() -> None:
@@ -87,15 +102,17 @@ def test_pulsatile_peak_displacement_is_the_declared_one() -> None:
     n = 128
     _, xx = torch.meshgrid(torch.linspace(-1, 1, n), torch.linspace(-1, 1, n), indexing="ij")
     ramp = xx.view(1, 1, n, n).to(torch.complex64)
-    # base_freq 0: every line sees one cardiac phase, so the output is one static pose.
-    phase0 = (torch.rand(1, generator=torch.Generator().manual_seed(5)) * 2 * math.pi).item()
-    centre = (int(phase0 / (2 * math.pi) * 16) + 0.5) * 2 * math.pi / 16
-    out = ext.degrade_pulsatile_motion(ramp, 1.0, seed=5, base_freq_hz=0.0)
-    dx = ((out.real - ramp.real) * (n - 1) / 2).abs().max().item()
+    # base_freq 0: every line sees one cardiac phase, so each seed is one static pose of 16.
     yy, xg = torch.meshgrid(torch.linspace(-1, 1, n), torch.linspace(-1, 1, n), indexing="ij")
     env = torch.exp(-((xg**2 + yy**2) / 0.5)) / (0.5 * math.exp(-0.5))
-    pred = (9.0 * abs(math.sin(centre)) * env * xg.abs()).max().item()  # px
-    assert dx == pytest.approx(pred, rel=1e-3)
+    unit = (9.0 * env * xg.abs()).max().item()  # px at |sin| = 1
+    best = math.sin((3 + 0.5) * 2 * math.pi / 16)  # the pose centre nearest the cardiac peak
+    dxs = []
+    for seed in range(32):
+        out = ext.degrade_pulsatile_motion(ramp, 1.0, seed=seed, base_freq_hz=0.0)
+        dxs.append(((out.real - ramp.real) * (n - 1) / 2).abs().max().item())
+    assert max(dxs) <= unit * best * 1.01
+    assert max(dxs) == pytest.approx(unit * best, rel=0.02)
 
 
 @pytest.mark.parametrize("n", [64, 128])

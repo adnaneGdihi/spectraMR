@@ -15,14 +15,6 @@ class KANGridScheduler:
         config: dict[str, Any],
         logger: logging.Logger = None,
     ):
-        """__init__.
-
-        Args:
-            model (nn.Module): Description.
-            optimizer (torch.optim.Optimizer): Description.
-            config (dict[str, Any]): Description.
-            logger (logging.Logger): Description.
-        """
         self.model = model
         self.optimizer = optimizer
         self.config = config
@@ -47,11 +39,6 @@ class KANGridScheduler:
             self.milestone_map = {}
 
     def on_epoch_end(self, epoch: int) -> None:
-        """on_epoch_end.
-
-        Args:
-            epoch (int): Description.
-        """
         if epoch not in self.milestone_map:
             return
 
@@ -80,7 +67,6 @@ class KANGridScheduler:
 
     def _reinit_optimizer(self) -> None:
         # Extract params from config
-        """_reinit_optimizer."""
         opt_config = self.config.get("optimization", {})
         optimizer_type = opt_config.get("optimizer_type", "adam")
         lr = opt_config.get("learning_rate", 1e-4)

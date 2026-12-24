@@ -19,7 +19,6 @@ class StructuralCausalModel(nn.Module):
     """
 
     def __init__(self):
-        """__init__."""
         super().__init__()
         # P(Age) ~ Uniform(0, 1) or Normal
         # P(Pathology | Age) = Sigmoid(a * Age + b)
@@ -47,12 +46,6 @@ class CausalGenerator(nn.Module):
     """
 
     def __init__(self, latent_dim: int = 64, image_channels: int = 1):
-        """__init__.
-
-        Args:
-            latent_dim (int): Description.
-            image_channels (int): Description.
-        """
         super().__init__()
         self.latent_dim = latent_dim
 
@@ -79,22 +72,7 @@ class CausalGenerator(nn.Module):
 
     def forward(self, z: torch.Tensor, age: torch.Tensor, pathology: torch.Tensor) -> torch.Tensor:
         """
-        Generate image from latents and causal parents.
-
-        forward method for CausalGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            z (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            age (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            pathology (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        Generate image from latents and causal parents."""
         batch_size = z.shape[0]
 
         # Embed conditions
@@ -136,34 +114,15 @@ class CausalGAN(nn.Module):
     """Wrapper for the Causal System."""
 
     def __init__(self):
-        """__init__."""
         super().__init__()
         self.generator = CausalGenerator()
 
     def forward(self, batch_size: int = 1):
-        """Standard sampling from observational distribution.
-
-        forward method for CausalGAN.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            batch_size (int): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Standard sampling from observational distribution."""
         parents = self.generator.scm.sample(batch_size)
         z = torch.randn(batch_size, self.generator.latent_dim, device=parents["age"].device)
         return self.generator(z, parents["age"], parents["pathology"])
 
 
 def create_causal_gan(**kwargs):
-    """create_causal_gan.
-
-    Returns:
-        Any: Description.
-    """
     return CausalGAN(**kwargs)

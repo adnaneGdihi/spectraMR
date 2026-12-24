@@ -64,7 +64,7 @@ class SteerableFieldUNet(nn.Module):
         out_channels: int = 1,
         base_width: int = 16,
         kernel_size: int = 3,
-        n_blocks: int = 4,
+        num_blocks: int = 4,
         field_hidden: int = 32,
         use_equivariance: bool = True,
         use_field_conditioning: bool = True,
@@ -77,11 +77,11 @@ class SteerableFieldUNet(nn.Module):
                 "SteerableFieldUNet is magnitude-only (1->1); "
                 f"got in={in_channels}, out={out_channels}."
             )
-        if n_blocks < 1:
-            raise ValueError(f"n_blocks must be >= 1; got {n_blocks}.")
+        if num_blocks < 1:
+            raise ValueError(f"num_blocks must be >= 1; got {num_blocks}.")
         self.base_width = int(base_width)
         self.kernel_size = int(kernel_size)
-        self.n_blocks = int(n_blocks)
+        self.n_blocks = int(num_blocks)
         self.use_equivariance = bool(use_equivariance)
         self.use_field_conditioning = bool(use_field_conditioning)
         self.use_contrast_conditioning = bool(use_contrast_conditioning)

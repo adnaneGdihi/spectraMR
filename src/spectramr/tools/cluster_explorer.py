@@ -11,6 +11,8 @@ from rich.console import Console
 from rich.progress import track
 from rich.table import Table
 
+from spectramr.config.schemas.data.constants import is_paired_nifti_dataset_type
+
 logger = logging.getLogger(__name__)
 
 console = Console()
@@ -210,7 +212,7 @@ def check_experiment(config_path: Path) -> dict[str, Any]:
                 report["errors"].append(f"Index read error: {e}")
 
     # 3. Check NIfTI directories (for Translation)
-    if dataset_type in ("nifti_paired", "paired_nifti", "contrast_aware_paired"):
+    if is_paired_nifti_dataset_type(dataset_type):
         lr_dir = data_cfg.get("input_lr_dir")
         hr_dir = data_cfg.get("input_hr_dir")
 
@@ -359,14 +361,6 @@ def preprocess_status_cmd(
         output_dirs = []
 
         def search_dirs(path: Path, depth: int = 0):
-            """search_dirs.
-
-            Args:
-                path (Path): Description.
-                depth (int): Description.
-            Returns:
-                Any: Description.
-            """
             if depth > max_depth:
                 return
             try:
@@ -450,9 +444,9 @@ def preprocess_status_cmd(
                 sample_files = [f for f in files if f.is_file() and f.suffix in [".gz", ".nii"]]
                 if sample_files:
                     try:
-                        import nibabel as nib
+                        from spectramr.data.readers.headers import nifti_header
 
-                        sample = nib.load(str(sample_files[0]))
+                        (sample,) = nifti_header(sample_files[0])
                         dims_info = f" | Shape: {sample.shape}"
                     except Exception:
                         dims_info = " | [dim]Could not read dims[/dim]"

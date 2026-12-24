@@ -40,7 +40,6 @@ References
 from __future__ import annotations
 
 import logging
-from typing import Any
 
 import torch
 import torch.nn as nn
@@ -75,7 +74,7 @@ class TALLSuperResolution(nn.Module):
             ``S × S`` inputs with ``S = 2**order`` (e.g. ``order=7`` →
             128×128).
         dim:           Hidden width carried through lift → TALL → Mamba.
-        n_layers:      Number of stacked :class:`MambaBlock` mixers.
+        num_layers:      Number of stacked :class:`MambaBlock` mixers.
         d_state:       Mamba state dimension.
         policy_hidden: Hidden width of TALL's orientation-policy MLP.
         tau_init / tau_min / anneal_steps: Gumbel-softmax temperature
@@ -95,20 +94,19 @@ class TALLSuperResolution(nn.Module):
         out_channels: int = 1,
         order: int = 7,
         dim: int = 32,
-        n_layers: int = 2,
+        num_layers: int = 2,
         d_state: int = 16,
         policy_hidden: int = 64,
         tau_init: float = 1.0,
         tau_min: float = 0.1,
         anneal_steps: int = 10000,
         canonical_init: bool = True,
-        **_unused: Any,
     ) -> None:
         super().__init__()
         if order < 1:
             raise ValueError(f"TALLSuperResolution: order must be >= 1, got {order}")
-        if n_layers < 1:
-            raise ValueError(f"TALLSuperResolution: n_layers must be >= 1, got {n_layers}")
+        if num_layers < 1:
+            raise ValueError(f"TALLSuperResolution: num_layers must be >= 1, got {num_layers}")
 
         self.in_channels = int(in_channels)
         self.out_channels = int(out_channels)
@@ -118,8 +116,7 @@ class TALLSuperResolution(nn.Module):
         self._residual = self.in_channels == self.out_channels
 
         self.lift = nn.Conv2d(self.in_channels, self.dim, kernel_size=1)
-        # feature_dim = dim so TALL's policy sees the full lifted channel
-        # vector with no pad/truncate inside ``TALL._cell_features``.
+        # feature_dim = dim: TALL's policy reads the full lifted channel vector.
         self.tall = TALL(
             order=self.order,
             feature_dim=self.dim,
@@ -130,9 +127,9 @@ class TALLSuperResolution(nn.Module):
             canonical_init=canonical_init,
             n_dims=2,
         )
-        self.norms = nn.ModuleList(nn.LayerNorm(self.dim) for _ in range(n_layers))
+        self.norms = nn.ModuleList(nn.LayerNorm(self.dim) for _ in range(num_layers))
         self.mixers = nn.ModuleList(
-            MambaBlock(d_model=self.dim, d_state=d_state) for _ in range(n_layers)
+            MambaBlock(d_model=self.dim, d_state=d_state) for _ in range(num_layers)
         )
         self.project = nn.Conv2d(self.dim, self.out_channels, kernel_size=1)
 

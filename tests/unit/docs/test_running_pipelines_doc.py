@@ -108,7 +108,7 @@ def test_guide_is_in_toctree():
 _VERB_RE_MUST_MATCH = [
     ("spectramr train --config a.yaml", "train"),
     ("python -m spectramr.cli audit arm.yaml", "audit"),
-    ("$ spectramr infer-dataset x", "infer-dataset"),
+    ("$ spectramr verify-run x", "verify-run"),
     # An unregistered verb must still be captured, or the guard cannot fail.
     ("spectramr frobnicate --x", "frobnicate"),
 ]

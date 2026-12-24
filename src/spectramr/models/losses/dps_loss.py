@@ -84,7 +84,6 @@ def _project_manifold(grad: torch.Tensor, x_hat0: torch.Tensor) -> torch.Tensor:
 
 @register_loss(
     name="dps_data_fit",
-    aliases=["DPSLoss", "diffusion_posterior_sampling", "dps", "mcg_dps"],
     domain="kspace",
 )
 class DPSDataFitLoss(nn.Module):

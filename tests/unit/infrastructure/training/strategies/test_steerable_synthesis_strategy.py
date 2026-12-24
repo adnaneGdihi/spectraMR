@@ -6,15 +6,17 @@ import types
 
 import torch
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.steerable_synthesis_strategy import (
     SteerableSynthesisStrategy,
     compute_steerable_synthesis_loss,
 )
 from spectramr.models.generators.steerable_field_unet import SteerableFieldUNet
+from tests.utils.weight_table_stub import weight_table
 
 
 def _net() -> SteerableFieldUNet:
-    return SteerableFieldUNet(base_width=8, n_blocks=2)
+    return SteerableFieldUNet(base_width=8, num_blocks=2)
 
 
 def _batch() -> dict:
@@ -57,6 +59,8 @@ def test_compute_losses_accepts_canonical_trainingbatch() -> None:
 
     tb = BatchAdapter.from_dict(_batch())
     strat = object.__new__(SteerableSynthesisStrategy)
+    strat.loop_state = LoopState()
+    strat._loss_weight_table = weight_table({"l1": 1.0})
     strat.env = types.SimpleNamespace(generator=_net())
     strat._ss_lambda_l1 = 1.0
     out = strat._compute_losses_impl(input_batch=tb.input, target_batch=tb.target, epoch=0, batch=tb)
@@ -67,6 +71,9 @@ def test_compute_losses_rejects_tensor_batch() -> None:
     import pytest
 
     strat = object.__new__(SteerableSynthesisStrategy)
+    strat.loop_state = LoopState()
+
+    strat._loss_weight_table = weight_table({"l1": 1.0})
     strat.env = types.SimpleNamespace(generator=_net())
     strat._ss_lambda_l1 = 1.0
     with pytest.raises(ValueError, match="mapping batch"):
@@ -81,6 +88,7 @@ def test_compute_losses_rejects_tensor_batch() -> None:
 def test_validation_forward_synthesises_at_source_field() -> None:
     m = _net().eval()
     strat = object.__new__(SteerableSynthesisStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=m)
     pred = strat._validation_forward(
         torch.rand(2, 1, 16, 16),
@@ -102,6 +110,7 @@ def test_validation_forward_clamps_to_unit_range() -> None:
         for p in m.proj.parameters():
             p.mul_(8.0)
     strat = object.__new__(SteerableSynthesisStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=m)
     pred = strat._validation_forward(
         torch.rand(2, 1, 16, 16), {"use_dc": False}, field_strength=torch.tensor([0.1, 3.0])
@@ -113,6 +122,7 @@ def test_validation_forward_raises_without_field() -> None:
     import pytest
 
     strat = object.__new__(SteerableSynthesisStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=_net())
     with pytest.raises(ValueError, match="field_strength"):
         strat._validation_forward(torch.rand(1, 1, 16, 16), {"use_dc": False})

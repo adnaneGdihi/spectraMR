@@ -31,10 +31,14 @@ class _Host(torch.nn.Module):
         LatentDiffusionGenerator.load_autoencoder_state(self, state, freeze=freeze, source=source)
 
 
-def _builder(**model_kwargs) -> ModelBuilder:
+def _builder(**warm_start) -> ModelBuilder:
+    from spectramr.config.schemas.warm_start import WarmStartConfigSchema
+
     builder = ModelBuilder.__new__(ModelBuilder)
     builder._config = SimpleNamespace(
-        model=SimpleNamespace(checkpoint_path=None, model_kwargs=model_kwargs)
+        model=SimpleNamespace(
+            checkpoint_path=None, model_kwargs={}, warm_start=WarmStartConfigSchema(**warm_start)
+        )
     )
     builder._models = {}
     builder._device = torch.device("cpu")

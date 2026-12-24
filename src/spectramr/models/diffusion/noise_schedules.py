@@ -68,11 +68,6 @@ class BaseNoiseSchedule(ABC):
     """Abstract base class for noise schedules"""
 
     def __init__(self, config: NoiseScheduleConfig):
-        """__init__.
-
-        Args:
-            config (NoiseScheduleConfig): Description.
-        """
         self.config = config
         self.num_timesteps = config.num_timesteps
 
@@ -316,13 +311,6 @@ class CosineNoiseSchedule(BaseNoiseSchedule):
         """Compute cosine beta schedule"""
 
         def alpha_bar(t):
-            """alpha_bar.
-
-            Args:
-                t (Any): Description.
-            Returns:
-                Any: Description.
-            """
             return (
                 math.cos(
                     (t + self.config.cosine_s) / (1 + self.config.cosine_s) * math.pi / 2,
@@ -346,13 +334,6 @@ class SigmoidNoiseSchedule(BaseNoiseSchedule):
         """Compute sigmoid beta schedule"""
 
         def sigmoid(x):
-            """sigmoid.
-
-            Args:
-                x (Any): Description.
-            Returns:
-                Any: Description.
-            """
             return 1 / (1 + np.exp(-x))
 
         # Create sigmoid curve
@@ -601,11 +582,6 @@ class NoiseScheduleManager:
     """Manager for handling multiple noise schedules and transitions"""
 
     def __init__(self, schedules: dict[str, BaseNoiseSchedule]):
-        """__init__.
-
-        Args:
-            schedules (dict[str, BaseNoiseSchedule]): Description.
-        """
         self.schedules = schedules
         self.current_schedule_name = list(schedules.keys())[0] if schedules else None
         self.current_schedule = (

@@ -38,22 +38,28 @@ import math
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
+from spectramr.core.module_utils import unwrap_model
 from spectramr.infrastructure.training.snapshot.stats import tensor_report as _tensor_report
+
+if TYPE_CHECKING:
+    from spectramr.models.blocks.attention_plan import AttentionPlan
 
 __all__ = [
     "ArmEnergyReport",
     "BlockEnergy",
     "ScaleEnergy",
     "StepEnergy",
+    "bare_forward_kwargs",
     "build_ood_batch",
     "build_probe_batch",
     "build_probe_mask",
     "build_probe_model",
     "build_trajectory_input",
+    "facade_defect",
     "measure_forward_energy",
     "measure_trajectory_energy",
     "probe_arm",
@@ -116,6 +122,9 @@ class ArmEnergyReport:
     # written before #2527 lack both: their trajectory ran fully sampled.
     trajectory_start_timestep: int | None = None
     trajectory_sampled_fraction: float | None = None
+    # The learned gate of the bridge PhaseSafeDualAttention, which every attention_type
+    # but none builds; None when the arm has no bridge.
+    bridge_gamma: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -302,19 +311,19 @@ def build_probe_model(config: Any, device: str) -> torch.nn.Module:
     That SSOT withholds ``input_type`` / ``output_type`` (``SKIP_MODEL_FIELDS``),
     which strict sub-configs raise on.
 
-    Diffusion wrapper models (a top-level ``denoising_model`` dict) raise here
-    rather than mis-building.
+    Diffusion wrapper models (a ``denoising_model`` child) raise here rather than mis-building.
     """
     from spectramr.infrastructure.builders.generator_kwargs import (
         resolve_full_generator_kwargs,
     )
+    from spectramr.models.constructor_filter import declared_constructor_kwargs
     from spectramr.models.init_registry import populate_model_registry
     from spectramr.models.registry import get_model_class
 
     populate_model_registry()
     m = config.model
     model_kwargs = dict(getattr(m, "model_kwargs", None) or {})
-    if getattr(m, "denoising_model", None) is not None or "denoising_model" in model_kwargs:
+    if "denoising_model" in model_kwargs:
         raise ValueError(
             "energy_probe: diffusion-wrapper models (denoising_model) are not "
             "supported; the exp_11 attention arms are direct kspace_cold_diffusion."
@@ -328,26 +337,12 @@ def build_probe_model(config: Any, device: str) -> torch.nn.Module:
         resolve_full_generator_kwargs(config, model_cls=cls, device=device).kwargs
     )
 
-    sig = inspect.signature(cls.__init__)
-    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-    in_ok = out_ok = True
-    if not has_var_kw:
-        valid = {
-            n
-            for n, p in sig.parameters.items()
-            if n != "self"
-            and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-        }
-        ctor = {k: v for k, v in ctor.items() if k in valid}
-        in_ok = "in_channels" in valid
-        out_ok = "out_channels" in valid
-
-    head: dict[str, Any] = {}
-    if in_ok:
-        head["in_channels"] = _in_channels(config)
-    if out_ok:
-        head["out_channels"] = _out_channels(config)
-    model = cls(**head, **ctor)
+    head = {"in_channels": _in_channels(config), "out_channels": _out_channels(config)}
+    site = "energy_probe"
+    model = cls(
+        **declared_constructor_kwargs(cls, head, site=site),
+        **declared_constructor_kwargs(cls, ctor, site=site),
+    )
     return model.to(device).eval()
 
 
@@ -503,6 +498,17 @@ def stashed_mask(model: torch.nn.Module, mask: torch.Tensor | None) -> Iterator[
         setter(previous)
 
 
+def bare_forward_kwargs(model: torch.nn.Module) -> dict[str, bool]:
+    """``generator_dc=False`` for a model whose forward declares it, else nothing.
+
+    A probe that feeds no measurement has no data for the generator's own DC to act on;
+    saying so keeps that layer's missing-input refusal for callers that forgot.
+    """
+    # A wrapper's forward is ``(*args, **kwargs)``; the signature to read is the inner module's.
+    declared = "generator_dc" in inspect.signature(unwrap_model(model).forward).parameters
+    return {"generator_dc": False} if declared else {}
+
+
 def _num_timesteps(config: Any) -> int:
     mk = dict(getattr(config.model, "model_kwargs", None) or {})
     t = mk.get("timesteps")
@@ -546,7 +552,7 @@ def measure_forward_energy(
             x = build_ood_batch(x_base, scale=scale, phase_perturb=perturb, seed=int(scale))
             t = torch.full((x.shape[0],), int(timestep), device=device, dtype=torch.long)
             with torch.no_grad(), stashed_mask(model, mask):
-                out = model(x, timesteps=t)
+                out = model(x, timesteps=t, **bare_forward_kwargs(model))
             blocks = tuple(records[k][-1] for k in records if records[k])
             max_rho = max((b.rho for b in blocks), default=math.nan)
             out_norm = (
@@ -639,6 +645,18 @@ def measure_trajectory_energy(
             / max(1, in_ch // 2) ** 0.5
         )
 
+    from spectramr.models.generators.bridge_seats import needs_noise_sigma
+
+    if needs_noise_sigma(tuple(getattr(model, "seat_plan", ()))):
+        # The noise-unit seat raises without sigma; the source's level at unit scale.
+        from spectramr.infrastructure.physics.coil_basis import raw_unit_noise_sigma
+
+        probe_kwargs["measurement_noise_sigma"] = torch.full(
+            (int(measurement.shape[0]),),
+            raw_unit_noise_sigma(model.dc_noise_sigma_source),
+            device=measurement.device,
+        )
+
     handles, records = register_energy_hooks(model)
     top = model.register_forward_hook(_out_hook)
     try:
@@ -702,6 +720,22 @@ def rank_arms(reports: list[ArmEnergyReport]) -> list[ArmEnergyReport]:
 
 
 # ── per-arm orchestration ─────────────────────────────────────────────────────
+def facade_defect(plan: AttentionPlan, hooked: int) -> str | None:
+    """Why ``hooked`` attention sites cannot be the built ``plan``'s, or None.
+
+    A plan whose down/up blocks build attention must hook at least one site. ``none``,
+    ``bridge_only`` and the bottleneck's ``cross_contrast_olmpa`` leave ``nn.Identity``
+    there, so zero hooks is their expected tree; the bridge attention sits elsewhere and
+    is read as ``bridge_gamma``.
+    """
+    if hooked or plan.block == "none":
+        return None
+    return (
+        f"energy_probe: the arm builds attention_type={plan.attention!r} at its blocks but "
+        f"no attention blocks were found in the module tree (facade / wrong backbone)."
+    )
+
+
 def probe_arm(
     config: Any,
     device: str,
@@ -713,9 +747,12 @@ def probe_arm(
 ) -> ArmEnergyReport:
     """Build the arm, run Measurement A (+ B if requested), return the report."""
     model = build_probe_model(config, device)
-    attn = str(
-        dict(getattr(config.model, "model_kwargs", None) or {}).get("attention_type", "none")
-    )
+    plan = getattr(model, "attention_plan", None)
+    if plan is None:
+        raise ValueError(
+            f"energy_probe: {type(model).__name__} carries no attention_plan; only "
+            "kspace_cold_diffusion generators are probed."
+        )
     x_base = build_probe_batch(model, config, device)
     timestep = _num_timesteps(config) // 2
     per_scale = measure_forward_energy(
@@ -727,13 +764,10 @@ def probe_arm(
         mask=build_probe_mask(model, x_base, timestep),
     )
 
-    # Facade guard: a non-none arm that hooks zero blocks is misconfigured.
-    hooked = sum(len(s.blocks) for s in per_scale[:1])
-    if attn != "none" and hooked == 0:
-        raise ValueError(
-            f"energy_probe: arm declares attention_type={attn!r} but no attention "
-            f"blocks were found in the module tree (facade / wrong backbone)."
-        )
+    builds_block = plan.block != "none"
+    defect = facade_defect(plan, sum(len(s.blocks) for s in per_scale[:1]))
+    if defect is not None:
+        raise ValueError(defect)
 
     traj: tuple[StepEnergy, ...] | None = None
     head: int | None = None
@@ -747,13 +781,22 @@ def probe_arm(
     worst, growth = _worst_and_growth(per_scale)
     return ArmEnergyReport(
         arm_name=arm_name or getattr(getattr(config, "metadata", None), "name", "arm"),
-        attention_type=attn,
+        attention_type=plan.attention,
         model_type=str(config.model.model_type),
         device=device,
         per_scale=per_scale,
         trajectory=traj,
-        worst_rho=(None if attn == "none" else worst),
-        rho_growth=(None if attn == "none" else growth),
+        worst_rho=(worst if builds_block else None),
+        rho_growth=(growth if builds_block else None),
         trajectory_start_timestep=head,
         trajectory_sampled_fraction=sampled,
+        bridge_gamma=_bridge_gamma(model),
     )
+
+
+def _bridge_gamma(model: torch.nn.Module) -> float | None:
+    """The learned gate of the bridge attention, wherever the backbone holds it."""
+    from spectramr.models.blocks.attention import PhaseSafeDualAttention
+
+    bridge = next((m for m in model.modules() if isinstance(m, PhaseSafeDualAttention)), None)
+    return None if bridge is None else float(bridge.gamma.detach().float().flatten()[0].item())

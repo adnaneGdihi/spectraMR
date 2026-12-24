@@ -51,7 +51,7 @@ IN_CH, OUT_CH, H, W, TDIM = 8, 16, 32, 32, 256
 
 @pytest.fixture
 def downsample_cls():
-    from spectramr.models.generators.kspace_cold_diffusion_generator import (
+    from spectramr.models.generators.kspace_cold_diffusion.unet_blocks.down_block import (
         KSpaceDownsampleBlock,
     )
     return KSpaceDownsampleBlock
@@ -59,7 +59,7 @@ def downsample_cls():
 
 @pytest.fixture
 def upsample_cls():
-    from spectramr.models.generators.kspace_cold_diffusion_generator import (
+    from spectramr.models.generators.kspace_cold_diffusion.unet_blocks.up_block import (
         KSpaceUpsampleBlock,
     )
     return KSpaceUpsampleBlock

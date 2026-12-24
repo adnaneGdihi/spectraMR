@@ -28,7 +28,10 @@ from __future__ import annotations
 import argparse
 import ast
 import importlib
+import json
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 # The gate owns the vocabulary contract (filename + reader); this script owns
@@ -67,21 +70,67 @@ def repo_third_party_modules(root: Path) -> set[str]:
     return {m for m in modules if not m.startswith("spectramr") and m.split(".")[0] not in stdlib}
 
 
+#: Wall limit for one discovery child; an import that hangs past it is treated like one that
+#: terminated the interpreter.
+CHILD_TIMEOUT_S = 1800
+
+
 def discover(root: Path) -> tuple[set[str], list[str]]:
     """Return ``(binding names, unimportable modules)``.
 
     The unimportable list is returned rather than swallowed: non-negotiable #18 --
     absent is a state to report, never a state to infer. A vocabulary built while
     torchio failed to import is not a clean vocabulary, it is a blind one.
+
+    Discovery runs in a child interpreter because an import can end the process from C,
+    where no ``except`` reaches it: ``pysr`` loads libjulia, which calls ``exit(1)`` when
+    torch has already bound an older ``libstdc++``. Such a module is reported as
+    unimportable and discovery is rerun without it, so the caller (a pytest worker) survives.
     """
+    terminated: list[str] = []
+    while True:
+        outcome = _discover_in_child(root, terminated)
+        if isinstance(outcome, tuple):
+            names, unimportable = outcome
+            return names, sorted(set(unimportable) | set(terminated))
+        if outcome in terminated:
+            raise RuntimeError(f"discovery child died importing {outcome!r} after skipping it")
+        terminated.append(outcome)
+
+
+def _discover_in_child(root: Path, skip: list[str]) -> tuple[set[str], list[str]] | str:
+    """Run :func:`_discover_here` in a child; return its result, or the module it died on."""
+    with tempfile.TemporaryDirectory() as tmp:
+        progress, result = Path(tmp) / "progress.txt", Path(tmp) / "result.json"
+        spec = json.dumps({"progress": str(progress), "result": str(result), "skip": skip})
+        cmd = [sys.executable, str(Path(__file__).resolve()), "--root", str(root), "--child", spec]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=CHILD_TIMEOUT_S)
+            detail = f"exit {proc.returncode}: {(proc.stderr or '').strip()[-400:]}"
+        except subprocess.TimeoutExpired:
+            detail = f"no result after {CHILD_TIMEOUT_S}s"
+        if result.is_file():
+            data = json.loads(result.read_text(encoding="utf-8"))
+            return set(data["names"]), list(data["unimportable"])
+        announced = progress.read_text(encoding="utf-8").split() if progress.is_file() else []
+        if not announced:
+            raise RuntimeError(f"discovery child died before importing any module ({detail})")
+        return announced[-1]
+
+
+def _discover_here(root: Path, skip: set[str], progress: Path) -> tuple[set[str], list[str]]:
+    """The discovery itself, in this process; ``progress`` names each module before its import."""
     import torch.utils.data
 
     unimportable: list[str] = []
-    for name in sorted(repo_third_party_modules(root)):
-        try:
-            importlib.import_module(name)
-        except BaseException:
-            unimportable.append(name)
+    with progress.open("a", encoding="utf-8") as announce:
+        for name in sorted(repo_third_party_modules(root) - skip):
+            announce.write(name + "\n")
+            announce.flush()
+            try:
+                importlib.import_module(name)
+            except BaseException:
+                unimportable.append(name)
 
     # Transitive closure: a subclass of a subclass is still a DataLoader.
     closure: set[type] = {torch.utils.data.DataLoader}
@@ -127,7 +176,15 @@ def main() -> int:
         action="store_true",
         help="Exit 1 if the committed vocabulary differs from a live rediscovery.",
     )
+    parser.add_argument("--child", help=argparse.SUPPRESS)  # JSON spec; set by discover() only
     args = parser.parse_args()
+
+    if args.child:
+        spec = json.loads(args.child)
+        names, unimportable = _discover_here(args.root, set(spec["skip"]), Path(spec["progress"]))
+        payload = {"names": sorted(names), "unimportable": unimportable}
+        Path(spec["result"]).write_text(json.dumps(payload), encoding="utf-8")
+        return 0
 
     target = args.root / "scripts" / "ci" / VOCABULARY_FILENAME
     names, unimportable = discover(args.root)

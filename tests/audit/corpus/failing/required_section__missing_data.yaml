@@ -29,19 +29,23 @@ model:
   out_channels: 1
 
 optimization:
-  learning_rate: 0.0001
-  optimizer_type: adam
 
+  optimizer:
+    type: adam
+    learning_rate: 0.0001
 logging:
-  log_interval: 5
-  level: warning
-  log_dir: experiments/results/corpus_failing_required_section/logs
 
+  sinks:
+    level: warning
+    dir: experiments/results/corpus_failing_required_section/logs
+  intervals:
+    log: 5
 losses:
-  output_domain: image
   image_losses:
-    - name: mse
+    - name: l2
       weight: 1.0
       enabled: true
   kspace_losses: []
   complex_losses: []
+  policy:
+    output_domain: image

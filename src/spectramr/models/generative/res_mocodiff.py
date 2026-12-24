@@ -52,13 +52,6 @@ class ResMoCoDiffDenoiser(nn.Module):
         base_dim: int = 64,
         num_blocks: int = 2,
     ) -> None:
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            base_dim (int): Description.
-            num_blocks (int): Description.
-        """
         super().__init__()
 
         # Time embedding
@@ -103,22 +96,7 @@ class ResMoCoDiffDenoiser(nn.Module):
         y_motion: torch.Tensor,
         t: torch.Tensor,
     ) -> torch.Tensor:
-        """Predict residual artifact.
-
-        forward method for ResMoCoDiffDenoiser.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x_t (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            y_motion (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Predict residual artifact."""
         # Time embedding
         t_emb = self.time_embed(t.unsqueeze(-1) if t.dim() == 1 else t)
 
@@ -155,11 +133,6 @@ class ResBlock(nn.Module):
     """Simple residual block."""
 
     def __init__(self, dim: int) -> None:
-        """__init__.
-
-        Args:
-            dim (int): Description.
-        """
         super().__init__()
         self.net = nn.Sequential(
             nn.GroupNorm(8, dim),
@@ -171,25 +144,6 @@ class ResBlock(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for ResBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return x + self.net(x)
 
 
@@ -217,16 +171,6 @@ class ResMoCoDiff(nn.Module):
         in_channels: int = 2,
         base_channels: int = 64,
     ) -> None:
-        """__init__.
-
-        Args:
-            denoiser (ResMoCoDiffDenoiser | None): Description.
-            num_timesteps (int): Description.
-            beta_start (float): Description.
-            beta_end (float): Description.
-            in_channels (int): Description.
-            base_channels (int): Description.
-        """
         super().__init__()
 
         if denoiser is None:

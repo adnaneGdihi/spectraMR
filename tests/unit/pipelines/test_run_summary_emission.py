@@ -37,7 +37,7 @@ from tests.utils.config_block_stub import block_stub
 
 def test_run_summary_stamp_round_trip(tmp_path: Path) -> None:
     """``_emit_run_summary`` writes a JSON with the expected keys."""
-    from spectramr.pipelines.train import _emit_run_summary
+    from spectramr.pipelines.training.pipeline.run_summary import _emit_run_summary
 
     logger_stub = SimpleNamespace(
         info=lambda *a, **k: None,
@@ -73,7 +73,7 @@ def test_run_summary_folds_in_provenance_and_timing(tmp_path: Path) -> None:
     traceability record: run_id, git, host, config hash, and wall-clock."""
     from datetime import datetime
 
-    from spectramr.pipelines.train import _emit_run_summary
+    from spectramr.pipelines.training.pipeline.run_summary import _emit_run_summary
 
     logger_stub = SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None)
     config = SimpleNamespace(
@@ -139,7 +139,7 @@ def test_run_summary_stamps_node_hardware(tmp_path: Path) -> None:
     """``iterations_per_sec`` is not comparable across arms without the GPU
     count/type and the cores/RAM the run actually had, so the footer carries a
     compact census of ``env.node`` (2026-07-25)."""
-    from spectramr.pipelines.train import _emit_run_summary
+    from spectramr.pipelines.training.pipeline.run_summary import _emit_run_summary
 
     logger_stub = SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None)
     config = SimpleNamespace(
@@ -192,7 +192,7 @@ def test_run_summary_stamps_node_hardware(tmp_path: Path) -> None:
 def test_run_summary_records_failure(tmp_path: Path) -> None:
     """A failed-run result must surface the error string in the summary."""
     from spectramr.config.schemas.base import ExperimentMetadataSchema
-    from spectramr.pipelines.train import _emit_run_summary
+    from spectramr.pipelines.training.pipeline.run_summary import _emit_run_summary
 
     logger_stub = SimpleNamespace(
         info=lambda *a, **k: None,
@@ -226,7 +226,7 @@ def test_run_summary_soft_fails_on_bad_dir(tmp_path: Path) -> None:
     Point the helper at a file rather than a directory; ``mkdir`` will
     fail but the helper must swallow the exception with a warning.
     """
-    from spectramr.pipelines.train import _emit_run_summary
+    from spectramr.pipelines.training.pipeline.run_summary import _emit_run_summary
 
     warnings: list[str] = []
 
@@ -256,7 +256,7 @@ def test_run_summary_soft_fails_on_bad_dir(tmp_path: Path) -> None:
 def test_a_failed_best_weights_restore_is_stamped(tmp_path: Path) -> None:
     """restore_best_weights that failed leaves the LAST weights in the final checkpoint;
     the summary says so instead of the warning being the only record."""
-    from spectramr.pipelines.train import _emit_run_summary
+    from spectramr.pipelines.training.pipeline.run_summary import _emit_run_summary
 
     logger_stub = SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None)
     config = SimpleNamespace(
@@ -277,7 +277,7 @@ def test_empty_checkpoint_dir_warns_only_for_a_run_that_trains(
     tmp_path: Path, validate_only: bool, warned: bool
 ) -> None:
     """#503 flags a training run that saved nothing; a validate-only run never saves."""
-    from spectramr.pipelines.train import _emit_run_summary
+    from spectramr.pipelines.training.pipeline.run_summary import _emit_run_summary
 
     warnings: list[str] = []
     logger_stub = SimpleNamespace(
@@ -294,3 +294,72 @@ def test_empty_checkpoint_dir_warns_only_for_a_run_that_trains(
     result = {"success": True, "validate_only": validate_only}
     _emit_run_summary(config, run_dir=tmp_path, result=result, seed=1, logger_=logger_stub)
     assert any("#503" in w for w in warnings) is warned
+
+
+def test_a_new_run_retires_the_previous_success_flag(tmp_path):
+    """A hard-killed re-run must not inherit the earlier run's ``success: true``."""
+    import json
+    from datetime import datetime
+
+    from spectramr.infrastructure.reporting.run_status import read_run_status
+    from spectramr.pipelines.training.pipeline.run_summary import _retire_previous_summary
+
+    path = tmp_path / "run_summary.json"
+    path.write_text(json.dumps({"success": True, "run_id": "old"}))
+    assert read_run_status(tmp_path).state == "ok"
+
+    _retire_previous_summary(tmp_path, started_at=datetime(2026, 11, 13).astimezone())
+
+    summary = json.loads(path.read_text())
+    assert summary["success"] is None
+    assert summary["run_id"] == "old"
+    assert summary["superseded_by_run_started_at"].startswith("2026-11-13")
+    assert read_run_status(tmp_path).state == "unknown"
+
+
+def test_retiring_leaves_a_failed_or_absent_summary_alone(tmp_path):
+    import json
+
+    from spectramr.pipelines.training.pipeline.run_summary import _retire_previous_summary
+
+    _retire_previous_summary(tmp_path, started_at=None)
+    assert not (tmp_path / "run_summary.json").exists()
+    (tmp_path / "run_summary.json").write_text(json.dumps({"success": False, "error": "x"}))
+    _retire_previous_summary(tmp_path, started_at=None)
+    assert json.loads((tmp_path / "run_summary.json").read_text()) == {
+        "success": False,
+        "error": "x",
+    }
+
+
+def test_snapshot_write_failures_land_in_run_summary(tmp_path: Path) -> None:
+    from spectramr.pipelines.training.pipeline.run_summary import _emit_run_summary
+
+    logger_stub = SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None)
+    config = SimpleNamespace(
+        logging=block_stub("logging", run_name="exp_smoke"),
+        training=SimpleNamespace(strategy_class="x.Y"),
+        model=SimpleNamespace(model_type="m"),
+        metadata=None,
+    )
+    result = {"success": True, "snapshot_write_failures": 3}
+    _emit_run_summary(config, run_dir=tmp_path, result=result, seed=1, logger_=logger_stub)
+    assert json.loads((tmp_path / "run_summary.json").read_text())["snapshot_write_failures"] == 3
+
+
+def test_the_applied_feed_depths_land_in_run_summary(tmp_path: Path) -> None:
+    from spectramr.pipelines.training.pipeline.run_summary import _emit_run_summary
+
+    logger_stub = SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None)
+    config = SimpleNamespace(
+        logging=block_stub("logging", run_name="exp_smoke"),
+        training=SimpleNamespace(strategy_class="x.Y"),
+        model=SimpleNamespace(model_type="m"),
+        metadata=None,
+    )
+    chain = {"train": {"chain_device": "cuda", "host_batches": 1}}
+    result = {"success": True, "device_feed": {"train": 2, "val": 0}, "transform_chain": chain}
+    _emit_run_summary(config, run_dir=tmp_path, result=result, seed=1, logger_=logger_stub)
+    summary = json.loads((tmp_path / "run_summary.json").read_text())
+    assert summary["device_feed"] == {"train": 2, "val": 0}
+    assert summary["transform_chain"] == chain

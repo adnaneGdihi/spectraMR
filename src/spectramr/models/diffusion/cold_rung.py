@@ -177,6 +177,32 @@ def rung_mask(
     return mask
 
 
+def rung_measurement(process: Any, timesteps: Tensor, kspace: Tensor) -> tuple[Tensor, Tensor] | None:
+    """The rung's measurement from the process's own degradation, where masking is not it.
+
+    A process that degrades off the grid (``degrades_off_grid``) trains its model on
+    ``q_sample`` output, which no grid mask applied to ``kspace`` reproduces. Validation
+    must hand the model that same degradation.
+
+    Args:
+        process: The generator's forward process.
+        timesteps: ``[B]`` long timesteps, one per row of ``kspace``.
+        kspace: ``[B, C, H, W]`` k-space to degrade.
+
+    Returns:
+        ``(measurement, mask)`` with ``mask`` float ``[B, C, H, W]``, or ``None`` when the
+        process degrades by a grid mask and :func:`rung_mask` applies.
+    """
+    if not getattr(process, "degrades_off_grid", False):
+        return None
+    with torch.no_grad():
+        measurement, coverage = process.q_sample(kspace, timesteps)
+    mask = coverage.to(measurement.device).float()
+    if mask.shape[1] == 1 and measurement.shape[1] > 1:
+        mask = mask.expand(-1, measurement.shape[1], -1, -1)
+    return measurement, mask
+
+
 def process_rung_mask(
     process: Any,
     measurement: Tensor,
@@ -239,5 +265,6 @@ __all__ = [
     "process_rung_mask",
     "rung_for_acceleration",
     "rung_mask",
+    "rung_measurement",
     "schedule_accelerator",
 ]

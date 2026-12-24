@@ -189,7 +189,10 @@ def test_advertised_options_pass_names_what_it_actually_checked(
 
 
 def _losses_cfg(output_domain: str, **lists: list[Any]) -> Any:
+    from spectramr.config.schemas.training.base import TrainingStrategyConfigSchema
+
     return types.SimpleNamespace(
+        training=TrainingStrategyConfigSchema(),
         losses=types.SimpleNamespace(
             # `output_domain` moved into `losses.policy` in phase 10d. This
             # stand-in mirrors the real schema; `test_stand_ins_match_the_real
@@ -527,7 +530,7 @@ def test_schedule_steps_check_passes_when_both_match_via_num_timesteps() -> None
 def _gan_cfg(training_mode: str, gan_loss_block: Any) -> Any:
     """Minimal config shape for the AdversarialMixin check."""
     return types.SimpleNamespace(
-        training=types.SimpleNamespace(training_mode=training_mode),
+        training=types.SimpleNamespace(strategy_class=None, training_mode=training_mode),
         losses=types.SimpleNamespace(gan=gan_loss_block),
     )
 
@@ -550,7 +553,7 @@ def test_adversarial_check_fires_on_gan_mode_missing_loss_block() -> None:
     assert "AdversarialMixin" in res.message
     assert "losses.gan" in res.message
     assert res.fix_hint is not None
-    assert "training.training_mode" in res.yaml_keys
+    assert "training.strategy_class" in res.yaml_keys
     assert "losses.gan" in res.yaml_keys
 
 
@@ -581,7 +584,7 @@ def test_adversarial_check_passes_when_gan_loss_block_populated() -> None:
 def test_adversarial_check_handles_losses_missing_entirely() -> None:
     """``config.losses`` itself can be None — check must not crash."""
     cfg = types.SimpleNamespace(
-        training=types.SimpleNamespace(training_mode="gan"),
+        training=types.SimpleNamespace(strategy_class=None, training_mode="gan"),
         losses=None,
     )
     res = ConfigHealthChecker().check_adversarial_strategy_requires_gan_loss(cfg)
@@ -602,7 +605,7 @@ def test_adversarial_check_handles_losses_missing_entirely() -> None:
 def _cycle_bloch_cfg(training_mode: str, disc_block: Any) -> Any:
     """Minimal config for the cycle_bloch_requires_discriminator check."""
     return types.SimpleNamespace(
-        training=types.SimpleNamespace(training_mode=training_mode),
+        training=types.SimpleNamespace(strategy_class=None, training_mode=training_mode),
         model=types.SimpleNamespace(discriminator_component=disc_block),
     )
 
@@ -637,7 +640,7 @@ def test_cycle_bloch_check_passes_when_discriminator_populated() -> None:
 def test_cycle_bloch_check_handles_model_missing() -> None:
     """``config.model`` itself None — check must not crash."""
     cfg = types.SimpleNamespace(
-        training=types.SimpleNamespace(training_mode="cycle_bloch"),
+        training=types.SimpleNamespace(strategy_class=None, training_mode="cycle_bloch"),
         model=None,
     )
     res = ConfigHealthChecker().check_cycle_bloch_requires_discriminator(cfg)
@@ -1048,16 +1051,16 @@ def test_adapter_chain_defers_on_unknown_adapter_name() -> None:
 def test_adapter_chain_complex_to_real_doubles_channels() -> None:
     """``complex_to_real_imag_interleave`` doubles channel count."""
     effects = ConfigHealthChecker._ADAPTER_CHANNEL_EFFECTS
-    assert effects["complex_to_real_imag_interleave"](1) == 2
-    assert effects["complex_to_real_imag_interleave"](4) == 8
+    assert effects["complex_to_real_imag_interleave"](1, True) == (2, False)
+    assert effects["complex_to_real_imag_interleave"](4, True) == (8, False)
 
 
 def test_adapter_chain_real_to_complex_halves_even_channels() -> None:
     """``real_imag_interleave_to_complex`` halves even channels; odd → identity."""
     effects = ConfigHealthChecker._ADAPTER_CHANNEL_EFFECTS
-    assert effects["real_imag_interleave_to_complex"](2) == 1
-    assert effects["real_imag_interleave_to_complex"](8) == 4
-    assert effects["real_imag_interleave_to_complex"](3) == 3  # odd → identity
+    assert effects["real_imag_interleave_to_complex"](2, False) == (1, True)
+    assert effects["real_imag_interleave_to_complex"](8, False) == (4, True)
+    assert effects["real_imag_interleave_to_complex"](3, False) == (3, True)  # odd → identity
 
 
 def test_adapter_chain_defers_when_expected_input_underivable() -> None:
@@ -1585,7 +1588,7 @@ def _cfg(training_mode, loss_names=(), model_type="hermitian_fno"):
         complex_losses=[],
     )
     return types.SimpleNamespace(
-        training=types.SimpleNamespace(training_mode=training_mode),
+        training=types.SimpleNamespace(strategy_class=None, training_mode=training_mode),
         losses=losses,
         model=types.SimpleNamespace(model_type=model_type),
     )
@@ -1848,7 +1851,7 @@ def test_the_check_is_registered_in_run_all_checks(tmp_path: Any) -> None:
     doc = {
         "config_version": CANONICAL_CONFIG_VERSION,
         "data": {"train_path": "/tmp/t", "val_path": "/tmp/v"},
-        "optimization": {"learning_rate": 1e-4},
+        "optimization": {"optimizer": {"learning_rate": 1e-4}},
         "logging": {},
         "model": {"model_type": "unet"},
         "training": {"output_dir": "experiments/results/arm_alpha"},
@@ -1861,3 +1864,118 @@ def test_the_check_is_registered_in_run_all_checks(tmp_path: Any) -> None:
     hits = [r for r in report.results if r.check_name == "identity_paths_agree"]
     assert len(hits) == 1, "run_all_checks does not invoke check_identity_paths_agree"
     assert not hits[0].passed
+
+
+# ─────────────────────────────────────────────────────────────────────── #
+# X14 — the FFT pair hands a complex tensor to the strategy's complex guard,
+# which real-interleaves it to 2C. Pinned against the three arms it moved.
+# ─────────────────────────────────────────────────────────────────────── #
+
+
+def _fft_chain_cfg(in_channels: int, names: list[str], dataset_type: str = "kspace") -> Any:
+    cfg = _adapter_chain_cfg(
+        in_channels=in_channels,
+        coil_mode="none",
+        dataset_type=dataset_type,
+        adapter_names=names,
+    )
+    # _adapter_chain_cfg passes coil "none" -> expected input underivable; give the
+    # image-domain 1-ch input explicitly, as xfield / ulf_03 / FNO do.
+    cfg.data.coils.processing_mode = "rss"
+    cfg.data.num_virtual_coils = None
+    return cfg
+
+
+def test_fft_chain_on_1ch_image_needs_2_channels() -> None:
+    """A 1-ch image -> fft_image_to_kspace feeds 2 channels."""
+    checker = ConfigHealthChecker()
+    bad = checker.check_adapter_chain_channel_resolution(
+        _fft_chain_cfg(1, ["fft_image_to_kspace"], dataset_type="image")
+    )
+    assert not bad.passed and bad.severity == "error"
+    assert "→ 2" in bad.message or "2ch" in bad.message
+    good = checker.check_adapter_chain_channel_resolution(
+        _fft_chain_cfg(2, ["fft_image_to_kspace"], dataset_type="image")
+    )
+    assert good.passed
+
+
+def test_fft_then_complex_to_real_is_counted_once() -> None:
+    """FNO shape: the explicit real-interleave step already makes 2C; no second doubling."""
+    checker = ConfigHealthChecker()
+    names = ["fft_image_to_kspace", "complex_to_real_imag_interleave"]
+    assert checker.check_adapter_chain_channel_resolution(
+        _fft_chain_cfg(2, names, dataset_type="image")
+    ).passed
+    assert not checker.check_adapter_chain_channel_resolution(
+        _fft_chain_cfg(4, names, dataset_type="image")
+    ).passed
+
+
+def test_fold_owner_applies_the_complex_guard_once() -> None:
+    """One owner of the fold: the complex doubling is applied at the chain end, nowhere else."""
+    folded = ConfigHealthChecker()._fold_pre_model_channels(["fft_image_to_kspace"], 1)
+    assert folded is not None and folded[0] == 2
+    assert ConfigHealthChecker()._fold_pre_model_channels(["custom_adapter"], 1) is None
+
+
+def test_domain_alignment_folds_through_the_same_owner() -> None:
+    """Rule 17: the two channel walks must not carry separate copies of the table."""
+    import inspect
+
+    src = "".join(inspect.getsource(c) for c in ConfigHealthChecker.__mro__ if c is not object)
+    # The table is indexed in exactly one place: the fold helper.
+    assert src.count("self._ADAPTER_CHANNEL_EFFECTS[n]") == 1
+    assert src.count("self._fold_pre_model_channels(") == 3  # pre_model twice, pre_loss_target once
+
+
+# ─────────────────────────────────────────────────────────────────────── #
+# X14 — slice_3d_to_2d on a depth-last NIfTI patch must fold the depth axis.
+# ─────────────────────────────────────────────────────────────────────── #
+
+
+def _slice_cfg(axis: int | None, dataset_type: str = "nifti_paired", patch=(128, 128, 16)):
+    step = types.SimpleNamespace(name="slice_3d_to_2d")
+    if axis is not None:
+        step.axis = axis
+    return types.SimpleNamespace(
+        data=types.SimpleNamespace(
+            dataset_type=dataset_type,
+            sampling=types.SimpleNamespace(patch_size=patch),
+        ),
+        adapters=types.SimpleNamespace(
+            pre_model=[step],
+            pre_loss_target=[types.SimpleNamespace(name="slice_3d_to_2d", axis=axis)]
+            if axis is not None
+            else [types.SimpleNamespace(name="slice_3d_to_2d")],
+            post_model=[],
+        ),
+    )
+
+
+@pytest.mark.parametrize("axis", [None, 2, 3])
+def test_slice_axis_not_depth_is_red(axis) -> None:
+    """Default axis (2) and the in-plane axes 2/3 fold H or W, not the 16-slice depth."""
+    res = ConfigHealthChecker().check_slice_axis_matches_depth_layout(_slice_cfg(axis))
+    assert not res.passed and res.severity == "error"
+    assert "depth" in res.message
+
+
+@pytest.mark.parametrize("axis", [-1, 4])
+def test_slice_axis_on_depth_is_green(axis) -> None:
+    res = ConfigHealthChecker().check_slice_axis_matches_depth_layout(_slice_cfg(axis))
+    assert res.passed
+
+
+def test_slice_axis_check_skips_non_nifti_and_2d_patches() -> None:
+    cfg = _slice_cfg(2, dataset_type="kspace")
+    assert ConfigHealthChecker().check_slice_axis_matches_depth_layout(cfg).passed
+    cfg = _slice_cfg(2, patch=(128, 128))
+    assert ConfigHealthChecker().check_slice_axis_matches_depth_layout(cfg).passed
+
+
+def test_slice_axis_check_is_registered_in_run_all() -> None:
+    import inspect
+
+    src = inspect.getsource(ConfigHealthChecker.run_all_checks)
+    assert "check_slice_axis_matches_depth_layout(config)" in src

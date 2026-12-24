@@ -12,21 +12,12 @@ import torch
 from spectramr.infrastructure.training.strategies.disentangled_strategy import (
     DisentangledTrainingStrategy,
 )
+from tests.fixtures.run_losses import director_losses
 
 # Shared patch targets for BaseTrainingStrategy.__init__ dependencies
-_LOSS_BUILDER_PATCH = "spectramr.infrastructure.training.builders.loss_builder.LossBuilder"
 _BLOCH_PATCH = (
     "spectramr.infrastructure.training.strategies.disentangled_strategy.MultiPhysicsBlochLayer"
 )
-
-
-def _mock_loss_builder():
-    """Create a MagicMock LossBuilder whose chained .build() returns {}."""
-    mock_lb = MagicMock()
-    builder_instance = MagicMock()
-    builder_instance.build.return_value = {}
-    mock_lb.return_value = builder_instance
-    return mock_lb
 
 
 @pytest.fixture(autouse=True)
@@ -82,6 +73,8 @@ def mock_env():
     # Mock config (SSOT)
     env.config = MagicMock()
     env.config.parallel = None  # single-process; a MagicMock reads as an unknown backend
+    # The declared reconstruction term; env.losses holds it (#2016).
+    env.config.losses.reconstruction.loss_type = "l1"
     env.config.losses.reconstruction.lambda_recon = 1.0
     env.config.losses.latent.lambda_kl = 0.01
     env.config.losses.latent.kl_capacity_target = 20.0
@@ -92,6 +85,7 @@ def mock_env():
     env.config.optimization.optimizer.learning_rate = 1e-4
     # schema defaults; bare MagicMock fails StandardOptimizerStepper's raise-on-unknown
     env.config.optimization.gradient.clip.enabled = False
+    env.config.optimization.gradient.activation_offload = "none"
     env.config.optimization.gradient.clip.method = "norm"
     env.config.optimization.gradient.clip.value = 1.0
     # resolve_amp_precision (base.py __init__) raises on a non-dtype string;
@@ -99,8 +93,7 @@ def mock_env():
     env.config.optimization.precision.enabled = False
     env.config.optimization.precision.dtype = "float16"
     env.config.model.model_type = "disentangled_model"
-    # A real mapping: the strategy validates bloch_sequence_by_contrast (#2611).
-    env.config.model.model_kwargs = {}
+    env.config.training.disentangled = None  # absent block: the schema defaults, not a MagicMock
     env.config.model.in_channels = 1
     env.config.model.out_channels = 1
     env.model_type = "disentangled_model"
@@ -149,10 +142,7 @@ def mock_env():
 @pytest.fixture
 def strategy(mock_env):
     """Instantiate DisentangledTrainingStrategy (NEW API - env only)."""
-    with (
-        patch(_BLOCH_PATCH),
-        patch(_LOSS_BUILDER_PATCH, new_callable=_mock_loss_builder),
-    ):
+    with patch(_BLOCH_PATCH):
         strategy = DisentangledTrainingStrategy(env=mock_env)
         return strategy
 
@@ -196,7 +186,17 @@ def test_train_step_execution(strategy, mock_env):
     # Ensure compute returns a real tensor to pass isfinite() check
     from spectramr.models.losses.computers.base import LossOutput
 
-    with patch.object(strategy.loss_computer, "compute") as mock_compute:
+    # The GAN computer runs on a MagicMock discriminator here; its real arithmetic
+    # (and the non-finite counter, which reads the total's device) needs tensors.
+    adv_output = LossOutput(
+        total=torch.tensor(0.1, requires_grad=True),
+        components={"adversarial": torch.tensor(0.1)},
+        metrics={},
+    )
+    with (
+        patch.object(strategy.loss_computer, "compute") as mock_compute,
+        patch.object(strategy.adv_loss_computer, "compute_generator_loss", return_value=adv_output),
+    ):
         mock_compute.return_value = LossOutput(
             total=torch.tensor(0.5, requires_grad=True),
             components={"recon": torch.tensor(0.5)},
@@ -389,7 +389,7 @@ def test_validation_visual_target_is_ground_truth_4d(strategy, mock_env):
 def test_validation_names_the_slab_flag_when_slices_arrive_as_channels(strategy, mock_env):
     """Whole-volume validation under `enable_slab_mode` folds 18 slices into 18 channels.
 
-    Sabine, 2026-10-08: experiment 32a failed all 45 validation batches inside a reflect-padded
+    Cluster run, 2026-10-08: experiment 32a failed all 45 validation batches inside a reflect-padded
     Conv2d ("expected input[1, 18, 262, 262] to have 1 channels"), which does not say where
     the 18 came from.
     """
@@ -409,10 +409,7 @@ def test_fail_fast_missing_losses(mock_env):
     mock_env.losses.pop("perceptual")  # Remove from available losses
 
     with pytest.raises(RuntimeError, match="SSOT VIOLATION"):
-        with (
-            patch(_BLOCH_PATCH),
-            patch(_LOSS_BUILDER_PATCH, new_callable=_mock_loss_builder),
-        ):
+        with patch(_BLOCH_PATCH):
             DisentangledTrainingStrategy(env=mock_env)
 
 
@@ -981,6 +978,7 @@ def _header_strategy(*, adversarial: bool, gan_recon_weight: float = 0.0):
     )
     adv = MagicMock()
     adv._get_loss_weight.return_value = gan_recon_weight
+    adv._pixel_l1_slot = "reconstruction"
     strategy.adv_loss_computer = adv if adversarial else None
     strategy.env = SimpleNamespace(
         discriminator=MagicMock() if adversarial else None,
@@ -990,8 +988,8 @@ def _header_strategy(*, adversarial: bool, gan_recon_weight: float = 0.0):
 
 
 def test_the_csv_header_names_what_the_smoke_discarded():
-    # sabine job 17885505 discarded these four on all three disentangled arms.
-    from spectramr.pipelines.training_loop import resolve_producer_declared_columns
+    # cluster job 17885505 discarded these four on all three disentangled arms.
+    from spectramr.pipelines.training.loop.csv_columns import resolve_producer_declared_columns
 
     columns = resolve_producer_declared_columns(_header_strategy(adversarial=False))
     assert {"total_loss", "recon", "patch_nce", "style_consistency", "mse"} <= columns
@@ -999,7 +997,7 @@ def test_the_csv_header_names_what_the_smoke_discarded():
 
 
 def test_the_csv_header_names_the_gan_terms_only_when_the_discriminator_steps():
-    from spectramr.pipelines.training_loop import resolve_producer_declared_columns
+    from spectramr.pipelines.training.loop.csv_columns import resolve_producer_declared_columns
 
     columns = resolve_producer_declared_columns(_header_strategy(adversarial=True))
     assert {"g_adv_loss", "d_total_loss", "d_real_loss", "d_fake_loss"} <= columns
@@ -1084,8 +1082,177 @@ def test_a_scheduled_adversarial_weight_reaches_the_gan_computer():
     assert strategy.adv_loss_computer.scheduled_weights == {"adversarial": 0.3}
 
 
+class _ConstantCritic(torch.nn.Module):
+    """A real conv critic whose bias dominates, so every patch scores ``+big``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.conv = torch.nn.Conv2d(1, 1, 3)
+        with torch.no_grad():
+            self.conv.weight.mul_(1e-3)
+            self.conv.bias.fill_(50.0)
+
+    def forward(self, x: torch.Tensor, **_: object) -> torch.Tensor:
+        return self.conv(x)
+
+
+def test_the_critic_step_reaches_the_csv_at_half_accuracy(mock_env, tmp_path):
+    """Setup attaches the window, ``disc_closure`` records into it, the loop's sink writes it."""
+    import csv
+
+    from spectramr.models.losses.computers.base import LossOutput
+    from spectramr.models.losses.gan_loss_library import CompositeGANLoss, StandardGANLoss
+    from spectramr.pipelines.training.loop import csv_rows as loop_csv_rows
+
+    critic = _ConstantCritic()
+    mock_env.discriminator = critic
+    mock_env.opt_d = torch.optim.SGD(critic.parameters(), lr=0.01)
+    mock_env.losses["adversarial"] = CompositeGANLoss(
+        StandardGANLoss(), None, 0.0, 0.0, 1.0, 0.0, 0.0
+    )
+    gan = mock_env.config.losses.gan
+    gan.enable_adversarial, gan.disc_updates, gan.disc_update_interval = True, 1, 1
+    gan.enable_r1 = False
+    mock_env.config.losses.reconstruction.use_curriculum_scheduling = False
+    with patch(_BLOCH_PATCH):
+        strategy = DisentangledTrainingStrategy(env=mock_env)
+    assert strategy._critic_window is not None and strategy._critic_window.columns == ("d_acc",)
+    assert "d_acc" in strategy.declared_metric_keys()
+
+    adv = strategy.adv_loss_computer
+    zero = LossOutput(total=torch.tensor(0.0, requires_grad=True), components={}, metrics={})
+    with (
+        patch.object(strategy.loss_computer, "compute", return_value=zero),
+        patch.object(adv, "compute_generator_loss", return_value=zero),
+        patch.object(adv, "_get_loss_weight", return_value=1.0),
+    ):
+        x = torch.randn(2, 1, 64, 64)  # matches the decoder double
+        steps = strategy.train_step({"input": x, "target": x.clone()}, epoch=0)
+        assert [s["name"] for s in steps] == ["generator", "discriminator"]
+        for step in steps:
+            step["closure"]()
+
+    history = {"d_total_loss": torch.tensor(1.0)}
+    scalars, _ = loop_csv_rows.host_logged_scalars(history, strategy, drain_windows=True)
+    fieldnames = ["iteration", "epoch", "d_total_loss", "d_acc"]
+    sink = loop_csv_rows._CsvRowSink(tmp_path / "training_metrics.csv", fieldnames)
+    sink.write({"iteration": 1, "epoch": 0, **scalars})
+    sink.close()
+    with open(tmp_path / "training_metrics.csv", newline="") as fh:
+        (row,) = list(csv.DictReader(fh, fieldnames=fieldnames))
+    # Every real patch and every fake patch is called real: (1 + 0) / 2.
+    assert float(row["d_acc"]) == 0.5
+
+
 def test_visual_capture_without_a_validated_render_says_why():
     strategy = DisentangledTrainingStrategy.__new__(DisentangledTrainingStrategy)
     strategy._last_visual_pred = None
     with pytest.raises(RuntimeError, match="validation_step"):
         strategy._validation_forward(torch.rand(1, 1, 8, 8), {})
+
+
+# ---------------------------------------------------------------------------
+# Structural terms are declared: what the computer stacks is what the class owns.
+# ---------------------------------------------------------------------------
+
+_DISENTANGLED_ARMS = (
+    "physics_driven/experiment_50_strict_physical_disentangled.yaml",
+    "physics_driven/experiment_51_fno_epg_multicontrast.yaml",
+    "vae_latent/experiment_32a_vae_hf_multicontrast.yaml",
+    "vae_latent/experiment_50_disentangled_anatomy_contrast.yaml",
+)
+
+
+def _inprogress_arm(arm: str):
+    from pathlib import Path
+
+    from spectramr.config.settings import TrainingSettings
+
+    root = Path(__file__).resolve().parents[5] / "experiments" / "inprogress"
+    return TrainingSettings.from_yaml(str(root / arm))
+
+
+@pytest.mark.parametrize("arm", _DISENTANGLED_ARMS)
+def test_every_term_the_disentangled_computer_stacks_is_listed_or_declared_inline(arm) -> None:
+    """Every computer input present: the sink sees no name verify-run would call added."""
+    from spectramr.core.step0_probe import LossTermSink, armed
+    from spectramr.infrastructure.training.strategies.loss_folding import declared_inline_losses
+    from spectramr.infrastructure.validation.witness.checks.loss_ownership_checks import (
+        declared_list_entries,
+    )
+    from spectramr.models.losses.computers import UnifiedDisentangledLossComputer
+    from spectramr.models.losses.weights import canonical_loss_name
+
+    settings = _inprogress_arm(arm)
+    lists = ("image_losses", "kspace_losses", "complex_losses", "latent_losses")
+    listed = {canonical_loss_name(n) for lst in lists for n in declared_list_entries(settings, lst)}
+
+    def r(*shape):
+        return torch.rand(*shape, requires_grad=True)
+
+    style, content, image = (1, 4, 1, 1), (1, 8, 4, 4), (1, 1, 32, 32)
+    kwargs = {
+        "s_a": r(*style), "s_b": r(*style), "s_a_recon": r(*style), "s_b_recon": r(*style),
+        "c_a": r(*content), "c_b": r(*content), "c_a_recon": r(*content), "c_b_recon": r(*content),
+        "p_a": r(1, 3, 8, 8), "p_a_pred": r(1, 3, 8, 8),
+        "mu_a": r(1, 4), "logvar_a": r(1, 4), "mu_b": r(1, 4), "logvar_b": r(1, 4),
+        "is_paired": True, "x_a": r(*image), "x_b": r(*image), "x_ab": r(*image), "x_ba": r(*image),
+    }  # fmt: skip
+    sink = LossTermSink()
+    with armed(sink):
+        UnifiedDisentangledLossComputer(settings, torch.device("cpu"), losses=director_losses(settings)).compute(
+            r(*image), torch.rand(*image), epoch=10**3, iteration=10**6, **kwargs
+        )
+    # The sink carries the component key `patch_nce`; the registry name is `cut_patch_nce`.
+    stacked = {canonical_loss_name("cut_patch_nce" if o.name == "patch_nce" else o.name) for o in sink.observations}
+    inline = declared_inline_losses(DisentangledTrainingStrategy)
+    assert {"kl", "cut_patch_nce"} <= stacked  # the two that weigh nonzero on every arm
+    assert stacked - listed <= inline
+    assert not listed & inline  # no arm lists a structural name: fold plan and witness unchanged
+
+
+def test_a_model_output_of_the_wrong_shape_raises_instead_of_resizing_the_target(
+    strategy, mock_env
+):
+    """B4-10: a mismatch between the model output and its target is an error, not a resize."""
+    mock_env.config.losses.reconstruction.use_curriculum_scheduling = False
+    mock_env.config.losses.latent.use_capacity_scheduling = False
+    x = torch.randn(2, 1, 64, 64)
+    wrong = {"x_a_recon": torch.randn(2, 1, 32, 32)}
+    with patch.object(strategy, "_generator_forward_logic", return_value=wrong):
+        steps = strategy.train_step({"input": x, "target": x}, epoch=0)
+        with pytest.raises(ValueError, match="must match the declared data shape"):
+            for step in steps:
+                step["closure"]()
+
+
+@pytest.mark.parametrize(("output_mode", "decodes"), [("tissue_params", 1), (None, 2)])
+def test_a_training_step_decodes_the_tissue_maps_once(strategy, mock_env, output_mode, decodes):
+    """Tissue maps depend on the content alone; an image decoder injects style and runs twice."""
+    from spectramr.models.generators.disentangled_mri import DisentangledMRI
+
+    torch.manual_seed(0)
+    model = DisentangledMRI(
+        dim=4, style_dim=4, num_downsample=1, num_res=1, output_mode=output_mode, use_vae=True
+    )
+    mock_env.generator = model
+    calls: list[int] = []
+    model.gen.register_forward_hook(lambda *_: calls.append(1))
+    rendered: dict[str, dict] = {}
+
+    def render(raw, batch, key):
+        rendered[key] = raw
+        return raw["rho"] * raw["predicted_tr"]
+
+    strategy._synthesize_via_bloch = render
+    x_a, x_b = torch.rand(2, 2, 1, 16, 16)
+    out = strategy._generator_forward_logic(x_a, x_b, {})
+    assert len(calls) == decodes
+
+    again = model.decode_tissue(out["c_a"], out["s_b"])
+    if output_mode is None:
+        assert torch.equal(out["x_ab"], again)
+        return
+    assert set(rendered["ab"]) == set(again)
+    assert all(torch.equal(rendered["ab"][k], again[k]) for k in again)
+    assert not torch.equal(rendered["a"]["predicted_tr"], rendered["ab"]["predicted_tr"])

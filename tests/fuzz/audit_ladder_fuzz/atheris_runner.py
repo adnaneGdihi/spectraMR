@@ -54,7 +54,6 @@ a warning and exits 0 (so ``make fuzz-audit-ladder`` doesn't break CI).
 from __future__ import annotations
 
 import sys
-import os
 import logging
 from pathlib import Path
 

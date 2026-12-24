@@ -24,11 +24,15 @@ from typing import Any
 import torch
 import torch.nn as nn
 
-from spectramr.models.diffusion.kspace_process import PhysicsInformedColdDiffusion
+from spectramr.models.diffusion.kspace_process import (
+    DEFAULT_CLIP_REFERENCE,
+    DEFAULT_REVERSE_CLIP_RATIO,
+    PhysicsInformedColdDiffusion,
+)
 from spectramr.models.diffusion.samplers import register_sampler
 
 
-@register_sampler(name="cold_mri", aliases=["ColdMRI"])
+@register_sampler(name="cold_mri")
 class ColdMRISampler(nn.Module):
     """Registry-routed cold-diffusion sampler for MRI k-space inpainting.
 
@@ -43,9 +47,10 @@ class ColdMRISampler(nn.Module):
         model: The denoiser / score network. Typically the
             ``KSpaceColdDiffusionGenerator`` itself.
         num_timesteps: Total diffusion timesteps used at training.
-        max_acceleration: Final acceleration factor at ``t = T``.
-        center_fraction: Fraction of low-frequency lines always kept
-            (matches the dataset's ACS region).
+        max_acceleration: Final acceleration factor at ``t = T``; checked against
+            ``model.kspace_process``, whose schedule the sampler runs.
+        center_fraction: Fraction of low-frequency lines always kept; checked
+            likewise.
         dc_method: ``"hard"`` replaces predicted lines with measurement
             lines under the mask; ``"soft"`` applies a residual
             correction scaled by ``dc_weight``.
@@ -67,6 +72,8 @@ class ColdMRISampler(nn.Module):
             exists. Validated by the wrapped class at construction.
         refine_alpha: blend weight of ``reverse_mode='reveal_refine_dc'``;
             required by that mode and rejected by the others.
+        freeze_from_acceleration: acceleration at and above which a mode that
+            revisits its estimates runs ``replace_freeze_dc`` (``reverse_freeze``).
         kspace_log_scaled: whether the k-space tensor arrives in ``log1p`` units
             (``data.processing.enable_log_scaling``). **Required and
             keyword-only** -- ``reverse_clip_ratio`` is a *physical* multiplier,
@@ -76,6 +83,8 @@ class ColdMRISampler(nn.Module):
             ceiling, so an unwired caller must fail loud (pitfall #9).
         integrity_check: ``off`` or ``raise``; checks every reverse write
             against ``reverse_integrity``'s invariants. Forwarded likewise.
+        measurement_noise_sigma: per-sample noise std for a Wiener ``dc_layer`` under
+            ``physics.data_consistency.noise_sigma_source: committed``. Forwarded likewise.
 
     .. note::
 
@@ -92,26 +101,30 @@ class ColdMRISampler(nn.Module):
         self,
         model: nn.Module,
         num_timesteps: int,
-        max_acceleration: float = 8.0,
-        center_fraction: float = 0.0325,
+        max_acceleration: float | None = None,
+        center_fraction: float | None = None,
         dc_method: str = "hard",
         dc_weight: float = 1.0,
         sampling_steps: int | None = None,
         reverse_mode: str = "additive",
-        reverse_clip_ratio: float = 4.0,
-        clip_reference: str = "global_max",
+        reverse_clip_ratio: float = DEFAULT_REVERSE_CLIP_RATIO,
+        clip_reference: str = DEFAULT_CLIP_REFERENCE,
         sampler_sigma: float = 0.0,
         sampler_seed: int | None = None,
         selection_rule: str = "fixed",
         refine_alpha: float | None = None,
         *,
         kspace_log_scaled: bool,
+        freeze_from_acceleration: float | None = None,
         integrity_check: str = "off",
         decay_envelope: str | None = None,
         projection: str | None = None,
         dc_trust: str | None = None,
         support_radius: int | None = None,
         reverse_dc: str | None = None,
+        observed_input: str | None = None,
+        noise_order: str | None = None,
+        measurement_noise_sigma: torch.Tensor | None = None,
     ) -> None:
         """Thin registry wrapper over :class:`PhysicsInformedColdDiffusion`.
 
@@ -144,12 +157,16 @@ class ColdMRISampler(nn.Module):
             selection_rule=selection_rule,
             refine_alpha=refine_alpha,
             kspace_log_scaled=kspace_log_scaled,
+            freeze_from_acceleration=freeze_from_acceleration,
             integrity_check=integrity_check,
             decay_envelope=decay_envelope,
             projection=projection,
             dc_trust=dc_trust,
             support_radius=support_radius,
             reverse_dc=reverse_dc,
+            observed_input=observed_input,
+            noise_order=noise_order,
+            measurement_noise_sigma=measurement_noise_sigma,
         )
 
     @torch.no_grad()
@@ -216,6 +233,11 @@ class ColdMRISampler(nn.Module):
         answer (non-negotiable 17).
         """
         return self._diffusion.reverse_stats
+
+    @property
+    def diffusion(self) -> PhysicsInformedColdDiffusion:
+        """The wrapped core sampler, whose per-call hooks the training forward runs."""
+        return self._diffusion
 
 
 __all__ = ["ColdMRISampler"]

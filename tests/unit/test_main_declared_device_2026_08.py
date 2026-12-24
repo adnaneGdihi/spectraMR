@@ -91,9 +91,14 @@ def _stub_config_load(monkeypatch, settings):
 def _capture_accelerator(monkeypatch):
     seen: dict = {}
 
-    def _fake(device, seed, *, deterministic, pipeline):
+    def _fake(device, plan, *, pipeline, enable_cudnn=True, **policy):
         seen.update(
-            device=device, seed=seed, deterministic=deterministic, pipeline=pipeline
+            device=device,
+            seed=plan.master,
+            deterministic=plan.determinism,
+            pipeline=pipeline,
+            enable_cudnn=enable_cudnn,
+            **policy,
         )
         return "torch.device(cpu)"
 
@@ -211,3 +216,36 @@ def test_live_train_run_forwards_the_resolved_device_to_the_pipeline(monkeypatch
     _common_train_setup(_train_args())
 
     assert seen["device"] == "cpu", "the live pipeline got the raw --device instead"
+
+
+def test_train_forwards_enable_cudnn_false(monkeypatch):
+    settings = _settings(training={"enable_cudnn": False})
+    _stub_config_load(monkeypatch, settings)
+    seen = _capture_accelerator(monkeypatch)
+    monkeypatch.setattr(
+        "spectramr.bootstrap.build_container", lambda *_a, **_k: types.SimpleNamespace()
+    )
+
+    _common_train_setup(_train_args(dry_run=True))
+
+    assert seen["enable_cudnn"] is False, "training.enable_cudnn never reached the accelerator"
+
+
+def test_train_forwards_the_fp32_policy(monkeypatch):
+    settings = TrainingSettings(
+        model={},
+        data={},
+        logging={},
+        optimization={"precision": {"allow_tf32": True, "float32_matmul_precision": "high"}},
+    )
+    _stub_config_load(monkeypatch, settings)
+    seen = _capture_accelerator(monkeypatch)
+    monkeypatch.setattr(
+        "spectramr.bootstrap.build_container", lambda *_a, **_k: types.SimpleNamespace()
+    )
+
+    _common_train_setup(_train_args(dry_run=True))
+
+    assert seen["allow_tf32"] is True
+    assert seen["float32_matmul_precision"] == "high"
+    assert seen["precision_source"] == "optimization.precision"

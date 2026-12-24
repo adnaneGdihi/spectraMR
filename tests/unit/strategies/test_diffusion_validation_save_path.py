@@ -29,15 +29,17 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from tests.unit.infrastructure.training.strategies._diffusion_source import package_source
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 # Path corrected 2026-05-24: src→spectramr refactor moved the package under
 # src/spectramr/; the stale src/infrastructure/ path FileNotFoundError'd and
 # silently disabled the F13 dispatch checks. See smoke_audit_20260524.md.
-DIFFUSION_PY = REPO_ROOT / "src" / "spectramr" / "infrastructure" / "training" / "strategies" / "diffusion.py"
+DIFFUSION_PY = REPO_ROOT / "src" / "spectramr" / "infrastructure" / "training" / "strategies" / "diffusion" / "strategy.py"
 
 
 def _source() -> str:
-    return DIFFUSION_PY.read_text()
+    return package_source()
 
 
 def test_f13_dispatches_to_multistep_inference_for_consistency_models() -> None:

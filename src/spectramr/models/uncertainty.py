@@ -12,12 +12,6 @@ class UncertaintyEstimator(nn.Module):
     """
 
     def __init__(self, model: nn.Module, num_samples: int = 16):
-        """__init__.
-
-        Args:
-            model (nn.Module): Description.
-            num_samples (int): Description.
-        """
         super().__init__()
         self.model = model
         self.num_samples = num_samples
@@ -47,22 +41,7 @@ class UncertaintyEstimator(nn.Module):
             Dictionary containing:
                 - "reconstruction": Mean prediction [B, C, H, W]
                 - "uncertainty": Variance map [B, C, H, W]
-                - "cv_map": Coefficient of Variation map [B, C, H, W]
-
-        forward method for UncertaintyEstimator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            kspace (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            dict[str, torch.Tensor]: Dictionary containing tensor outputs.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+                - "cv_map": Coefficient of Variation map [B, C, H, W]"""
         predictions = []
 
         # Ensure dropout is active

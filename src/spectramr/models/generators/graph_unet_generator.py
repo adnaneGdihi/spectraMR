@@ -3,18 +3,17 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
+from spectramr.infrastructure.physics.nufft import dispatch as nufft_dispatch
 from spectramr.models.blocks.grad_checkpointing import (
     GradCheckpointingMixin,
     NestedGradCheckpointingMixin,
 )
 from spectramr.models.blocks.graph.node_pooling import pool_nodes, readout_groups
+from spectramr.models.blocks.timestep_embedding import private_sinusoid_frequencies
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
 
-try:
-    import torchkbnufft as tkbn
-except ImportError:
-    tkbn = None
+_drop_retired_adjoint = nufft_dispatch.drop_retired_tables("adjoint_op")
 
 
 _COMPLEX_NODES_MESSAGE = (
@@ -33,6 +32,7 @@ __all__ = [
     "DensityAwareGraphConv",
     "DynamicEdgeConv",
     "GraphUNetGenerator",
+    "symmetric_degree_normalize",
 ]
 
 
@@ -106,13 +106,6 @@ class DynamicEdgeConv(nn.Module):
     """
 
     def __init__(self, in_channels: int, out_channels: int, k: int = 20):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            k (int): Description.
-        """
         super().__init__()
         self.k = k
         self.conv = nn.Sequential(
@@ -129,21 +122,7 @@ class DynamicEdgeConv(nn.Module):
             coords: [B, 2, N] k-space coordinates (for graph construction)
 
         Returns:
-            [B, Cout, N] Updated features
-
-        forward method for DynamicEdgeConv.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            coords (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            [B, Cout, N] Updated features"""
         # [FIX] Handle complex features
         if torch.is_complex(x):
             x = x.real
@@ -190,6 +169,27 @@ def knn_adjacency(points: torch.Tensor, k: int, chunk_size: int = 1024) -> torch
     return torch.sparse_coo_tensor(index, values, (n, n), check_invariants=False).coalesce()
 
 
+def symmetric_degree_normalize(adj: torch.Tensor) -> torch.Tensor:
+    """``D^-1/2 A D^-1/2`` with row-sum degrees clamped at 1 (Kipf & Welling, 2017).
+
+    One owner for dense ``[..., N, N]`` and fully sparse ``[N, N]`` / ``[B, N, N]``
+    adjacencies, so both aggregation paths of ``DensityAwareGraphConv`` see the same operator.
+    """
+    if not adj.is_sparse:
+        inv_sqrt = adj.sum(dim=-1, keepdim=True).clamp(min=1.0).pow(-0.5)
+        return adj * inv_sqrt * inv_sqrt.transpose(-1, -2)
+    adj = adj.coalesce()
+    index = adj.indices()
+    if index.shape[0] != adj.dim():
+        raise ValueError(f"sparse adjacency must be fully sparse, got sparse_dim={index.shape[0]}")
+    inv_sqrt = torch.sparse.sum(adj, dim=-1).to_dense().clamp(min=1.0).pow(-0.5)
+    batch = tuple(index[:-2])
+    scale = inv_sqrt[(*batch, index[-2])] * inv_sqrt[(*batch, index[-1])]
+    return torch.sparse_coo_tensor(
+        index, adj.values() * scale, adj.shape, check_invariants=False, is_coalesced=True
+    )
+
+
 # =============================================================================
 # Graph Attention Components (GAT-style)
 # =============================================================================
@@ -201,14 +201,6 @@ class GraphAttentionLayer(nn.Module):
     """
 
     def __init__(self, in_features: int, out_features: int, heads: int = 1, concat: bool = True):
-        """__init__.
-
-        Args:
-            in_features (int): Description.
-            out_features (int): Description.
-            heads (int): Description.
-            concat (bool): Description.
-        """
         super().__init__()
         self.in_features = in_features
         self.out_features = out_features
@@ -226,21 +218,7 @@ class GraphAttentionLayer(nn.Module):
     def forward(self, x: torch.Tensor, adj: torch.Tensor) -> torch.Tensor:
         """
         x: [B, N, C]
-        adj: [B, N, N] or sparse
-
-        forward method for GraphAttentionLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            adj (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        adj: [B, N, N] or sparse"""
         B, N, C = x.shape
 
         # [B, N, C] -> [B, N, heads, out_features]
@@ -361,15 +339,6 @@ class GraphAttentionUNet(GradCheckpointingMixin, nn.Module):
     """
 
     def __init__(self, in_channels, out_channels, hidden_dim=64, depth=3, heads=4):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            out_channels (Any): Description.
-            hidden_dim (Any): Description.
-            depth (Any): Description.
-            heads (Any): Description.
-        """
         super().__init__()
 
         self.feature_embedder = nn.Linear(2, hidden_dim)
@@ -434,29 +403,6 @@ class GraphAttentionUNet(GradCheckpointingMixin, nn.Module):
     def forward(self, x, adj, dcf=None):
         # x: [B, N, 5]
         # [FIX] Handle complex input from k-space dataloaders
-        """forward.
-
-        Args:
-            x (Any): Description.
-            adj (Any): Description.
-            dcf (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for GraphAttentionUNet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            adj (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            dcf (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         if torch.is_complex(x):
             raise ValueError(_COMPLEX_NODES_MESSAGE)
 
@@ -567,10 +513,7 @@ def _sinusoidal_timestep_embedding(timesteps: torch.Tensor, dim: int) -> torch.T
         emb: [B, dim] float embedding.
     """
     half = dim // 2
-    freqs = torch.exp(
-        -torch.arange(half, dtype=torch.float32, device=timesteps.device)
-        * (torch.log(torch.tensor(10000.0)) / (half - 1))
-    )
+    freqs = private_sinusoid_frequencies(half, timesteps.device)
     args = timesteps.float().unsqueeze(1) * freqs.unsqueeze(0)  # [B, half]
     return torch.cat([torch.cos(args), torch.sin(args)], dim=-1)  # [B, dim]
 
@@ -595,20 +538,7 @@ class DynamicGraphUNet(nn.Module):
         im_size: tuple[int, int] = (256, 256),
         time_embedding_dim: int = 128,
         num_classes: int = 0,
-        **kwargs,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            hidden_dim (int): Description.
-            depth (int): Description.
-            k_neighbors (int): Description.
-            im_size (tuple[int, int]): Description.
-            time_embedding_dim (int): Description.
-            num_classes (int): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -678,7 +608,7 @@ class DynamicGraphUNet(nn.Module):
             self.decoder_norms.append(nn.LayerNorm(out_dim))
             curr_dim_dec = out_dim
 
-        self.final_layer = DensityAwareGraphConv(curr_dim_dec, out_channels)
+        self.final_layer = DensityAwareGraphConv(curr_dim_dec, out_channels, activation=False)
 
         # Per-layer time-embedding projections (additive conditioning)
         if time_embedding_dim > 0:
@@ -704,6 +634,22 @@ class DynamicGraphUNet(nn.Module):
             self.class_embedding = None
             self.class_proj_dec = nn.ModuleList()
 
+    #: (adjacency, its normalised form) of the last sparse graph; the lattice and trajectory
+    #: graphs are reused across forwards, so the degrees are computed once per graph.
+    _adjacency_cache: tuple[torch.Tensor, torch.Tensor] | None = None
+
+    def _normalized_adjacency(self, adj: torch.Tensor | None) -> tuple[torch.Tensor | None, bool]:
+        """Normalise ``adj`` once for every layer; a malformed one is left to the layer's fallback."""
+        if adj is None or adj.dim() < 2:
+            return adj, False
+        if not adj.is_sparse:
+            return symmetric_degree_normalize(adj), True
+        cached = self._adjacency_cache
+        if cached is None or cached[0] is not adj:
+            cached = (adj, symmetric_degree_normalize(adj))
+            self._adjacency_cache = cached
+        return cached[1], True
+
     def forward(
         self,
         x: torch.Tensor,
@@ -719,30 +665,17 @@ class DynamicGraphUNet(nn.Module):
             adj: Adjacency Matrix
             dcf: Optional explicit density compensation factor [B, N]
             timesteps: Optional diffusion timestep indices [B] (long)
-            class_labels: Optional contrast class indices [B] (long)
-
-        forward method for DynamicGraphUNet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            adj (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            dcf (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            timesteps (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            class_labels (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            class_labels: Optional contrast class indices [B] (long)"""
         if torch.is_complex(x):
             raise ValueError(_COMPLEX_NODES_MESSAGE)
 
         signal = x[..., 0:2]  # Real, Imag
         coords = x[..., 2:4]  # Kx, Ky
-        dcf = x[..., 4]  # Density (B, N)
+        # An explicit density wins; channel 4 of the nodes is the default.
+        if dcf is None:
+            dcf = x[..., 4]
+        elif dcf.dim() == 1:
+            dcf = dcf.unsqueeze(0).expand(x.shape[0], -1)
 
         # [STABILITY FIX] DCF Pre-weighting with clamping + mean-normalization
         # Non-Cartesian DCF values span 4+ orders of magnitude (1e-4 to 1e+3),
@@ -780,18 +713,19 @@ class DynamicGraphUNet(nn.Module):
             c_emb = self.class_embedding(class_labels)  # [B, time_embedding_dim]
 
         skips = []
+        adj, normed = self._normalized_adjacency(adj)
 
         # Encoder — inject time embedding at each layer
         # [STABILITY FIX] LayerNorm after each conv to prevent magnitude growth
         for i, layer in enumerate(self.encoder_layers):
-            x = layer(x, adj, dcf)
+            x = layer(x, adj, dcf, normed)
             x = self.encoder_norms[i](x)
             if t_emb is not None:
                 x = x + self.time_proj_enc[i](t_emb).unsqueeze(1)  # [B, 1, C]
             skips.append(x)
 
         # Bottleneck — inject time embedding
-        x = self.middle_layer(x, adj, dcf)
+        x = self.middle_layer(x, adj, dcf, normed)
         x = self.middle_norm(x)
         if t_emb is not None and self.time_proj_mid is not None:
             x = x + self.time_proj_mid(t_emb).unsqueeze(1)  # [B, 1, C]
@@ -800,14 +734,14 @@ class DynamicGraphUNet(nn.Module):
         for i, layer in enumerate(self.decoder_layers):
             skip = skips.pop()
             x = torch.cat([x, skip], dim=-1)
-            x = layer(x, adj, dcf)
+            x = layer(x, adj, dcf, normed)
             x = self.decoder_norms[i](x)
             if t_emb is not None:
                 x = x + self.time_proj_dec[i](t_emb).unsqueeze(1)  # [B, 1, C]
             if c_emb is not None:
                 x = x + self.class_proj_dec[i](c_emb).unsqueeze(1)  # [B, 1, C]
 
-        x = self.final_layer(x, adj, dcf)
+        x = self.final_layer(x, adj, dcf, normed)
 
         # [STABILITY FIX] Residual connection from input signal to output.
         # This provides a direct gradient path and anchors the output
@@ -862,32 +796,22 @@ class GraphUNetGenerator(NestedGradCheckpointingMixin, nn.Module, IGenerator):
         depth: int = 3,
         trajectory_points: torch.Tensor | None = None,
         k_neighbors: int = 8,
-        im_size: tuple[int, int] = (256, 256),
+        image_size: tuple[int, int] = (256, 256),
         backbone_type: str = "dynamic_graph_unet",
         time_embedding_dim: int = 128,
         num_classes: int = 0,
         gat_max_nodes: int | None = None,
         node_source: str = "lattice",
-        **kwargs,
+        num_heads: int = 4,
     ):
-        """__init__.
-
+        """
         Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            hidden_dim (int): Description.
-            depth (int): Description.
-            trajectory_points (torch.Tensor | None): Description.
-            k_neighbors (int): Description.
-            im_size (tuple[int, int]): Description.
-            backbone_type (str): Description.
-            time_embedding_dim (int): Description.
-            num_classes (int): Description.
+            num_heads (int): Attention heads of the ``gat_unet`` backbone.
         """
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
-        self.im_size = im_size
+        self.im_size = image_size
         self.backbone_type = backbone_type
         # Optional declared cap for the GAT path: above it the grid is pooled and the output
         # upsampled. None (default) runs edge-wise attention at full resolution (#2391).
@@ -913,11 +837,7 @@ class GraphUNetGenerator(NestedGradCheckpointingMixin, nn.Module, IGenerator):
             # to probe; the strategy's off-grid path is tested on simulated spiral samples.
             self.synthetic_forward_probe_skip = {"forward"}
 
-        # [ECO-42] Optional Adjoint for Visualization/Validation
-        if tkbn:
-            self.adjoint_op = tkbn.KbNufftAdjoint(im_size=im_size)
-        else:
-            self.adjoint_op = None
+        self._register_load_state_dict_pre_hook(_drop_retired_adjoint)
 
         # Select Backbone
         if backbone_type == "dynamic_graph_unet" or backbone_type == "default":
@@ -927,20 +847,18 @@ class GraphUNetGenerator(NestedGradCheckpointingMixin, nn.Module, IGenerator):
                 hidden_dim=hidden_dim,
                 depth=depth,
                 k_neighbors=k_neighbors,
-                im_size=im_size,
+                im_size=image_size,
                 time_embedding_dim=time_embedding_dim,
                 num_classes=num_classes,
-                **kwargs,
             )
         elif backbone_type == "gat_unet":
             # GAT specific params
-            heads = kwargs.get("heads", 4)
             self.backbone = GraphAttentionUNet(
                 in_channels=in_channels,
                 out_channels=out_channels,
                 hidden_dim=hidden_dim,
                 depth=depth,
-                heads=heads,
+                heads=num_heads,
             )
         else:
             raise ValueError(f"Unknown backbone_type: {backbone_type}")
@@ -1017,23 +935,7 @@ class GraphUNetGenerator(NestedGradCheckpointingMixin, nn.Module, IGenerator):
             x: Input tensor — either graph nodes [B, N, 5] or grid [B, C, H, W].
             adj: Pre-built adjacency matrix (optional; built dynamically if None).
             timesteps: Diffusion timestep indices [B] (long); passed to backbone.
-            class_labels: Contrast class indices [B] (long); passed to backbone.
-
-        forward method for GraphUNetGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            adj (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            timesteps (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            class_labels (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            class_labels: Contrast class indices [B] (long); passed to backbone."""
         # A complex grid is split into Re/Im channels by _grid_to_graph; complex nodes have
         # no such split and their imaginary part would be lost (#2111).
         if torch.is_complex(x) and x.dim() != 4:
@@ -1138,78 +1040,45 @@ class GraphUNetGenerator(NestedGradCheckpointingMixin, nn.Module, IGenerator):
         return out if groups is None else out[:, groups]
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return sum(p.numel() for p in self.parameters())
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         return input_shape
 
     def generate(self, x: torch.Tensor, adj: torch.Tensor = None, **kwargs) -> torch.Tensor:
-        """generate.
-
-        Args:
-            x (torch.Tensor): Description.
-            adj (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         return self.forward(x, adj, **kwargs)
 
     @torch.no_grad()
     def predict_image(self, x_nodes: torch.Tensor) -> torch.Tensor:
         # Shared implementation for visualization
-        """predict_image.
-
-        Args:
-            x_nodes (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         if self.node_source == "trajectory":
             raise NotImplementedError(
                 "node_source='trajectory' images come from the strategy's OffGridGraphPath, "
                 "which holds the trajectory and DCF; predict_image has neither."
             )
-        if self.adjoint_op is None:
-            return torch.zeros(x_nodes.shape[0], 1, *self.im_size, device=x_nodes.device)
-
-        if not hasattr(self, "cached_coords") or self.cached_coords is None:
-            return torch.zeros(x_nodes.shape[0], 1, *self.im_size, device=x_nodes.device)
-
-        # [FIX] Handle Image Input
+        # A grid is already an image: its magnitude needs neither the NUFFT nor a trajectory.
         if x_nodes.ndim == 4:
             if x_nodes.shape[1] == 2:
                 return torch.complex(x_nodes[:, 0:1], x_nodes[:, 1:2]).abs()
             return x_nodes.abs()
 
-        if x_nodes.dim() == 3 and x_nodes.shape[-1] == 2:
-            kspace = torch.complex(x_nodes[..., 0], x_nodes[..., 1])
-            kspace = kspace.unsqueeze(1)
-        else:
-            return torch.zeros(x_nodes.shape[0], 1, *self.im_size, device=x_nodes.device)
+        if x_nodes.dim() != 3 or x_nodes.shape[-1] != 2:
+            raise ValueError(
+                "predict_image takes a [B, C, H, W] grid or [B, N, 2] k-space nodes; "
+                f"got shape {tuple(x_nodes.shape)}."
+            )
+        if getattr(self, "cached_coords", None) is None:
+            raise RuntimeError(
+                "predict_image grids nodes on the trajectory of the last forward; run one first."
+            )
+        kspace = torch.complex(x_nodes[..., 0], x_nodes[..., 1]).unsqueeze(1)
 
         traj = self.cached_coords.transpose(0, 1) * torch.pi
-        image = self.adjoint_op(kspace, traj)
+        image = nufft_dispatch.adjoint(nufft_dispatch.DEFAULT, kspace, traj, self.im_size)
         return image.abs()
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "graph_unet"
 
 
@@ -1221,36 +1090,25 @@ class DensityAwareGraphConv(nn.Module):
     by weighting message passing with the inverse sampling density (DCF).
     """
 
-    def __init__(self, in_features, out_features):
-        """__init__.
+    def __init__(self, in_features, out_features, activation: bool = True):
+        """Build the layer.
 
         Args:
-            in_features (Any): Description.
-            out_features (Any): Description.
+            in_features: Node feature width in.
+            out_features: Node feature width out.
+            activation: Apply ReLU to the update. An output layer passes ``False``: a
+                rectified output can only add signal to the residual, never remove it.
         """
         super().__init__()
         self.linear = nn.Linear(in_features, out_features)
+        self.activation = activation
 
-    def forward(self, x, adj, dcf=None):
+    def forward(self, x, adj, dcf=None, adj_normalized: bool = False):
         """
         x: [B, N, C] Node features
         adj: [B, N, N] or [N, N] Adjacency Matrix
         dcf: [B, N] or [N] Density Compensation Weights
-
-        forward method for DensityAwareGraphConv.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            adj (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            dcf (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        adj_normalized: ``adj`` already went through ``symmetric_degree_normalize``"""
         # 1. Apply Density Compensation to Inputs
         # Nodes in dense regions are downweighted to normalize energy density
         if dcf is not None:
@@ -1287,6 +1145,10 @@ class DensityAwareGraphConv(nn.Module):
             # Identity matrix means each node only receives its own features
             adj = torch.eye(N, device=device).unsqueeze(0).expand(B, -1, -1)
 
+        # Without it high-degree nodes accumulate unbounded energy; both layouts share the owner.
+        if not adj_normalized:
+            adj = symmetric_degree_normalize(adj)
+
         # Handle batching for sparse mm (optimized block-diagonal approach)
         if adj.is_sparse or (hasattr(adj, "layout") and adj.layout == torch.sparse_coo):
             if adj.dim() == 2:
@@ -1305,23 +1167,17 @@ class DensityAwareGraphConv(nn.Module):
                 else:
                     # Construct block-diagonal sparse matrix for large batches
                     # This allows single sparse mm call
-                    indices_list = []
-                    values_list = []
-
-                    for i in range(B):
-                        sparse_adj = adj[i].coalesce() if adj[i].is_sparse else adj[i].to_sparse()
-                        idx = sparse_adj.indices()
-                        # Offset indices for block-diagonal structure
-                        idx = idx + i * N
-                        indices_list.append(idx)
-                        values_list.append(sparse_adj.values())
-
-                    # Combine into single block-diagonal sparse matrix
-                    all_indices = torch.cat(indices_list, dim=1)
-                    all_values = torch.cat(values_list, dim=0)
+                    # Vectorised: the batch index of each stored entry is already in the
+                    # 3-D sparse indices, so the block offsets need no per-sample loop.
+                    if adj.sparse_dim() != 3:
+                        raise ValueError(
+                            f"batched sparse adjacency must be fully sparse [B, N, N], got sparse_dim={adj.sparse_dim()}"
+                        )
+                    adj_c = adj.coalesce()
+                    b_idx, r_idx, c_idx = adj_c.indices()
                     block_diag = torch.sparse_coo_tensor(
-                        all_indices,
-                        all_values,
+                        torch.stack([b_idx * N + r_idx, b_idx * N + c_idx]),
+                        adj_c.values(),
                         (B * N, B * N),
                         device=x_weighted.device,
                     )
@@ -1378,23 +1234,13 @@ class DensityAwareGraphConv(nn.Module):
                     f"adj.shape[2]={adj.shape[2]} must equal x_weighted.shape[1]={x_weighted.shape[1]}"
                 )
 
-            # [STABILITY FIX] Symmetric degree normalization (D^{-1/2} A D^{-1/2})
-            # Without this, high-degree nodes accumulate unbounded energy from
-            # neighbors during message passing. This is standard GCN practice
-            # (Kipf & Welling, 2017).
-            deg = adj.sum(dim=-1, keepdim=True).clamp(min=1.0)  # [B, N, 1]
-            deg_inv_sqrt = deg.pow(-0.5)  # [B, N, 1]
-            # D^{-1/2} A D^{-1/2}: scale rows and columns by degree
-            adj_norm = adj * deg_inv_sqrt * deg_inv_sqrt.transpose(-1, -2)
-
-            agg = torch.bmm(adj_norm, x_weighted)
+            agg = torch.bmm(adj, x_weighted)
 
         # 3. Update
         out = self.linear(agg)
 
-        # [ECO-42] No residual connection in Conv block itself?
-        # Standard GCN usually is just transformation.
-        out = F.relu(out)
+        if self.activation:
+            out = F.relu(out)
 
         # [STABILITY FIX] NaN/Inf safety net on output
         # This is a last-resort guard — the DCF clamping and degree
@@ -1402,19 +1248,14 @@ class DensityAwareGraphConv(nn.Module):
         out = torch.nan_to_num(out, nan=0.0, posinf=1e4, neginf=-1e4)
         return out
 
-    @torch.jit.export
     def _fast_sparse_aggregate(self, x_weighted: torch.Tensor, adj: torch.Tensor) -> torch.Tensor:
+        """``adj @ x`` for a shared sparse [N, N] adjacency and dense [B, N, C] features.
+
+        The batch is folded into the feature axis, so one sparse product serves every sample.
         """
-        JIT-compiled sparse aggregation loop to reduce Python overhead.
-        adj: [N, N] sparse tensor
-        x_weighted: [B, N, C] dense tensor
-        """
-        # Note: torch.sparse.mm expects 2D tensors.
-        outs = torch.jit.annotate(list[torch.Tensor], [])
-        for i in range(x_weighted.size(0)):
-            # adj [N, N] @ x [N, C] -> [N, C]
-            outs.append(torch.sparse.mm(adj, x_weighted[i]))
-        return torch.stack(outs)
+        b, n, c = x_weighted.shape
+        folded = x_weighted.permute(1, 0, 2).reshape(n, b * c)
+        return torch.sparse.mm(adj, folded).view(n, b, c).permute(1, 0, 2)
 
 
 # =============================================================================
@@ -1512,11 +1353,7 @@ class B0AwareGraphUNet(nn.Module, IGenerator):
         # Final projection: hidden_dim -> out_channels
         self.output_proj = nn.Conv1d(hidden_dim, out_channels, 1)
 
-        # Optional NUFFT adjoint for image-domain output
-        if tkbn:
-            self.adjoint_op = tkbn.KbNufftAdjoint(im_size=im_size)
-        else:
-            self.adjoint_op = None
+        self._register_load_state_dict_pre_hook(_drop_retired_adjoint)
 
     def forward(
         self,
@@ -1533,22 +1370,7 @@ class B0AwareGraphUNet(nn.Module, IGenerator):
                        If None, computed from sample index
 
         Returns:
-            Corrected k-space signal [B, 2, N]
-
-        forward method for B0AwareGraphUNet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            trajectory (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t_readout (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Corrected k-space signal [B, 2, N]"""
         B, C, N = x.shape
         device = x.device
 
@@ -1617,9 +1439,6 @@ class B0AwareGraphUNet(nn.Module, IGenerator):
         # Correct k-space
         corrected = self.forward(x, trajectory, t_readout)
 
-        if self.adjoint_op is None:
-            raise RuntimeError("torchkbnufft required for image prediction")
-
         # Convert to complex
         kspace_complex = torch.complex(corrected[:, 0], corrected[:, 1])
         kspace_complex = kspace_complex.unsqueeze(1)  # [B, 1, N]
@@ -1630,10 +1449,8 @@ class B0AwareGraphUNet(nn.Module, IGenerator):
                 dcf = dcf.unsqueeze(0)
             kspace_complex = kspace_complex * dcf.unsqueeze(1)
 
-        # Grid to image via NUFFT adjoint
-        # trajectory for torchkbnufft: [2, N]
         traj = trajectory[0] if trajectory.dim() == 3 else trajectory
-        img = self.adjoint_op(kspace_complex, traj)
+        img = nufft_dispatch.adjoint(nufft_dispatch.DEFAULT, kspace_complex, traj, self.im_size)
 
         return img.abs()
 
@@ -1646,28 +1463,11 @@ class B0AwareGraphUNet(nn.Module, IGenerator):
         return self.forward(signal, trajectory)
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return sum(p.numel() for p in self.parameters())
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         return input_shape  # Same shape as input
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "b0_aware_graph_unet"

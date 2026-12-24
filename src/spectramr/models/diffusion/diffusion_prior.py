@@ -8,36 +8,10 @@ class DiffusionPrior(nn.Module):
     """
 
     def __init__(self, model):
-        """__init__.
-
-        Args:
-            model (Any): Description.
-        """
         super().__init__()
         self.model = model
 
     def forward(self, x, t):
-        """forward.
-
-        Args:
-            x (Any): Description.
-            t (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for DiffusionPrior.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            t (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.model(x, t)
 
 
@@ -68,13 +42,6 @@ class PnPReconstruction:
     """Plug-and-Play (PnP) reconstruction using a diffusion prior."""
 
     def __init__(self, diffusion_prior, data_consistency_fn, num_steps=10):
-        """__init__.
-
-        Args:
-            diffusion_prior (Any): Description.
-            data_consistency_fn (Any): Description.
-            num_steps (Any): Description.
-        """
         self.diffusion_prior = diffusion_prior
         self.data_consistency_fn = data_consistency_fn
         self.num_steps = num_steps

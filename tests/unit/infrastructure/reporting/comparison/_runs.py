@@ -7,7 +7,8 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from PIL import Image
+
+from tests.utils.png_fixture import write_png
 
 STEPS = (100, 200, 300)
 ACCELS = (2, 8)
@@ -77,12 +78,8 @@ def make_run(
                 for i in range(N_SLICES):
                     ref = _slice(i + reference_seed)
                     pred = np.clip(ref + rng.normal(0, noise * r / 2, ref.shape), 0, 1)
-                    Image.fromarray((ref * 255).astype(np.uint8)).save(
-                        real / f"{stem}_real_{i:03d}.png"
-                    )
-                    Image.fromarray((pred * 255).astype(np.uint8)).save(
-                        fake / f"{stem}_fake_{i:03d}.png"
-                    )
+                    write_png(real / f"{stem}_real_{i:03d}.png", (ref * 255).astype(np.uint8))
+                    write_png(fake / f"{stem}_fake_{i:03d}.png", (pred * 255).astype(np.uint8))
     return run
 
 

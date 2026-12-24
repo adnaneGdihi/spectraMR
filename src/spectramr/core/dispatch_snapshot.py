@@ -17,16 +17,15 @@ anyway, and the verdict, with the commit each task actually ran, reaches the
 run's provenance through ``SPECTRAMR_DISPATCH_SNAPSHOT_RECORD`` either way.
 
 Stdlib only: the submit wrapper runs this with whatever ``python3`` it finds,
-before any venv is guaranteed to exist.
+before any venv is guaranteed to exist. The console report and the submit CLI live in
+:mod:`spectramr.tools.dispatch_snapshot_cli`.
 """
 
 from __future__ import annotations
 
-import argparse
 import hashlib
 import json
 import os
-import sys
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -58,7 +57,12 @@ def snapshot_path(manifest: str | Path) -> Path:
 
 def manifest_entries(manifest: str | Path) -> list[str]:
     """The manifest's config lines, blank lines dropped, as the dispatcher reads them."""
-    return [ln.strip() for ln in Path(manifest).read_text().splitlines() if ln.strip()]
+    return parse_manifest_entries(Path(manifest).read_text())
+
+
+def parse_manifest_entries(text: str) -> list[str]:
+    """:func:`manifest_entries` on a manifest already read."""
+    return [ln.strip() for ln in text.splitlines() if ln.strip()]
 
 
 def _src_tree_or_none(repo_root: Path) -> str | None:
@@ -222,55 +226,9 @@ def verify_snapshot(
     return verdict
 
 
-def report_snapshot(verdict: Mapping[str, Any]) -> None:
-    """One line for a verified task; a loud stderr block for anything else."""
-    link = f" (requeued link {verdict['restart_count']})" if verdict["restart_count"] else ""
-    if verdict["status"] == "verified":
-        print(f"[SNAPSHOT] verified{link}: HEAD {verdict['current_head']}, config sha256 unchanged")
-        return
-    if verdict["status"] == "absent":
-        print(
-            f"[SNAPSHOT] WARNING{link}: no submit-time snapshot at {verdict['snapshot']} "
-            "(manifest predates #2662); HEAD and config drift are NOT checked for this task.",
-            file=sys.stderr,
-        )
-        return
-    lines = "\n".join(f"[SNAPSHOT]   - {d}" for d in verdict["drift"])
-    print(
-        f"[SNAPSHOT] DRIFT ALLOWED by {SPECTRAMR_DISPATCH_ALLOW_DRIFT}=1{link}; this task "
-        f"does NOT run what the array was submitted with:\n{lines}",
-        file=sys.stderr,
-    )
-
-
 def resolve_dispatch_snapshot_provenance(env: Mapping[str, str] | None = None) -> dict[str, Any]:
     """The verdict the dispatcher handed this run, or ``{}`` outside an array."""
     raw = (os.environ if env is None else env).get(SPECTRAMR_DISPATCH_SNAPSHOT_RECORD)
     if not raw:
         return {}
     return dict(json.loads(Path(raw).read_text()))
-
-
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        prog="dispatch_snapshot",
-        description="Record HEAD and per-config sha256 beside an array manifest.",
-    )
-    parser.add_argument("--manifest", required=True)
-    parser.add_argument("--repo-root", required=True)
-    args = parser.parse_args(argv)
-    try:
-        out = write_snapshot(args.manifest, args.repo_root)
-    except DispatchSnapshotError as exc:
-        print(f"FATAL: {exc}", file=sys.stderr)
-        return 1
-    record = json.loads(out.read_text())
-    dirty = " (tracked files modified: uncommitted code is NOT covered)" if record["dirty"] else ""
-    print(
-        f"Code snapshot: HEAD {record['head']}{dirty}, {len(record['configs'])} config(s) -> {out}"
-    )
-    return 0
-
-
-if __name__ == "__main__":  # pragma: no cover - module CLI entry
-    raise SystemExit(main())

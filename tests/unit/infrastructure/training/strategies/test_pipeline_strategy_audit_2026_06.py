@@ -26,12 +26,13 @@ from __future__ import annotations
 import inspect
 import types
 
-from tests.utils.config_block_stub import block_stub
 
 import pytest
 import torch
 import torch.nn as nn
 
+from spectramr.config.schemas.training.pipeline import StageEnvironmentSchema
+from spectramr.config.settings import TrainingSettings
 from spectramr.infrastructure.training.strategies.pipeline_strategy import (
     MultiTrainingStrategy,
 )
@@ -53,7 +54,7 @@ class TestStageLossFailurePropagates:
     def _strategy_with_loss(self, loss: nn.Module) -> MultiTrainingStrategy:
         s = object.__new__(MultiTrainingStrategy)
         s._stage_losses = {"stage_a": {"l1": loss}}
-        s._stage_loss_weights = {"stage_a": {"l1": 1.0}}
+        s._stage_live_weight = lambda stage, name: 1.0
         return s
 
     def test_broken_loss_raises(self) -> None:
@@ -97,7 +98,7 @@ class TestConfigMergeFailureRaises:
 
         s.stage_configs = {"stage_a": _BoomStageCfg()}
         s._stage_losses = {}
-        s._stage_loss_weights = {}
+        s._stage_weight_tables = {}
         s._stage_early_stopping = {}
         s.device = torch.device("cpu")
         # A sentinel that must NEVER be used as the fallback merged_config.
@@ -151,6 +152,7 @@ class TestNoItemSyncInStageStep:
         stage = nn.Linear(4, 4)
         opt = torch.optim.SGD(stage.parameters(), lr=0.01)
         s._stage_optimizers = {"stage_a": opt}
+        s._state_stage = {}
 
         target = torch.zeros(2, 4)
         pred = stage(torch.randn(2, 4))
@@ -194,16 +196,12 @@ def _stage_cfg_with_optimizer(opt_type: str) -> object:
     ``stage_cfg.stage_config.optimization.{learning_rate,optimizer_type,
     weight_decay}``.
     """
-    # `learning_rate`/`optimizer_type`/`weight_decay` all live under
-    # `optimization.optimizer.*` now; the flat namespace left the reader on
-    # schema defaults.
-    optimization = block_stub(
-        "optimization",
-        learning_rate=1e-3,
-        optimizer_type=opt_type,
-        weight_decay=0.0,
+    # A real schema block: the reader overlays its authored keys on the global config.
+    stage_config = StageEnvironmentSchema(
+        optimization={
+            "optimizer": {"type": opt_type, "learning_rate": 1e-3, "weight_decay": 0.0}
+        }
     )
-    stage_config = types.SimpleNamespace(optimization=optimization)
     return types.SimpleNamespace(stage_config=stage_config)
 
 
@@ -213,12 +211,21 @@ class TestStageOptimizerRaisesOnUnknownType:
         s.stage_configs = {"stage_a": _stage_cfg_with_optimizer(opt_type)}
         s.multi_stages = {"stage_a": nn.Linear(4, 4)}
         s._stage_optimizers = {}
+        # The stage optimizer is resolved from the stage block laid over the global config.
+        s.config = TrainingSettings.settings_from_dict(
+            {
+                "model": {"model_type": "unet"},
+                "data": {"dataset_type": "synthetic"},
+                "optimization": {},
+                "logging": {},
+            }
+        )
         return s
 
     def test_unknown_optimizer_type_raises(self) -> None:
-        s = self._strategy_for_opt_type("__bogus__")
+        # The stage schema refuses the name before the optimizer registry sees it.
         with pytest.raises(ValueError, match="Unknown optimizer"):
-            s._build_stage_optimizers()
+            self._strategy_for_opt_type("__bogus__")._build_stage_optimizers()
 
     def test_known_optimizer_type_builds(self) -> None:
         # The happy path must remain intact after routing through the registry.
@@ -247,6 +254,7 @@ class TestStageOptimizerZeroGradSetToNone:
         stage = nn.Linear(4, 4)
         opt = torch.optim.SGD(stage.parameters(), lr=0.01)
         s._stage_optimizers = {"stage_a": opt}
+        s._state_stage = {}
 
         captured: dict[str, object] = {}
         orig_zero_grad = opt.zero_grad
@@ -277,3 +285,58 @@ class TestStageOptimizerZeroGradSetToNone:
         assert "optimizer.zero_grad(set_to_none=True)" in src
         # No bare zero_grad() with empty args survives.
         assert "optimizer.zero_grad()" not in src
+
+
+# ---------------------------------------------------------------------------
+# Stage losses are not checkpointed, so a stateful one (a running normaliser)
+# would restart cold on resume: refused at build time.
+# ---------------------------------------------------------------------------
+
+
+class TestStatefulStageLossIsRefused:
+    def _strategy(self, monkeypatch, built: dict) -> MultiTrainingStrategy:
+        import spectramr.infrastructure.training.strategies.pipeline_strategy as mod
+
+        class _Builder:
+            def __init__(self, config, device) -> None:
+                pass
+
+            def _build_all_dynamic(self) -> None:
+                pass
+
+            def build(self) -> dict:
+                return built
+
+            def get_loss_weights(self) -> dict:
+                return dict.fromkeys(built, 1.0)
+
+        monkeypatch.setattr(mod, "LossBuilder", _Builder)
+        s = object.__new__(MultiTrainingStrategy)
+        stage = types.SimpleNamespace(
+            training_state=types.SimpleNamespace(
+                freeze_all=False, inject_lora=False, unfreeze_modules=[]
+            ),
+            stage_config=None,
+        )
+        s.stage_configs = {"stage_a": stage}
+        s._stage_losses = {}
+        s._stage_weight_tables = {}
+        s._stage_early_stopping = {}
+        s.device = torch.device("cpu")
+        s._merge_stage_config = lambda _cfg: types.SimpleNamespace(losses=None)  # type: ignore[method-assign]
+        return s
+
+    def test_a_stateful_stage_loss_raises(self, monkeypatch) -> None:
+        """Planted: the ring normaliser built inside a stage."""
+        from spectramr.domain.exceptions import ConfigurationError
+        from spectramr.models.losses.ring_rung_normalized_loss import RingRungNormalizedL1Loss
+
+        loss = RingRungNormalizedL1Loss(num_rungs=4, ema_decay=0.9)
+        s = self._strategy(monkeypatch, {"ring_rung_normalized_l1": loss})
+        with pytest.raises(ConfigurationError, match="not checkpointed"):
+            s._build_stage_losses()
+
+    def test_stateless_stage_losses_still_build(self, monkeypatch) -> None:
+        s = self._strategy(monkeypatch, {"l1": nn.L1Loss()})
+        s._build_stage_losses()
+        assert set(s._stage_losses["stage_a"]) == {"l1"}

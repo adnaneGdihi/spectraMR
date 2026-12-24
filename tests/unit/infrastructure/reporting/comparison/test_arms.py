@@ -3,13 +3,14 @@
 import pytest
 
 from spectramr.infrastructure.reporting.comparison.arms import (
-    align_cases,
     load_arms,
     resolve_runs,
     short_labels,
+    with_reverse_passes,
 )
+from spectramr.infrastructure.reporting.comparison.arms_alignment import align_cases
 
-from ._runs import ACCELS, N_CALLS, make_run
+from ._runs import ACCELS, N_CALLS, add_inference_results, make_run
 
 
 def test_short_labels_strip_the_shared_prefix_and_suffix():
@@ -112,7 +113,7 @@ def test_duplicate_explicit_labels_raise(tmp_path):
 def test_target_key_digest_is_a_non_security_sha1(monkeypatch):
     import hashlib
 
-    from spectramr.infrastructure.reporting.comparison.arms import _target_key
+    from spectramr.infrastructure.reporting.comparison.arms_alignment import _target_key
 
     real = hashlib.sha1
     seen = []
@@ -140,3 +141,78 @@ def test_arms_pair_by_subject_and_slice_when_both_row_kinds_exist(tmp_path):
     assert arms.case_unit == "slices"
     # the accelerated metrics only per-call rows carry are still there for the sweep
     assert arms.per_case["acceleration"].notna().any()
+
+
+KEYS = ("additive", "replace_freeze_dc_t0_measurement")
+
+
+def _with_reverse_passes(run, keys=KEYS):
+    for i, key in enumerate(keys):
+        keyed = run / "inference" / f"reverse_{key}"
+        keyed.mkdir(parents=True)
+        add_inference_results(keyed, offset=1.0 + i, skipped=False)
+    return run
+
+
+def test_each_reverse_pass_of_a_run_is_one_more_arm_labelled_by_its_key(tmp_path):
+    """Planted: one run, its default test pass and two reverse-keyed ones -> three arms."""
+    run = make_run(tmp_path, "exp_a_run")
+    add_inference_results(run, offset=0.0, skipped=False)
+    _with_reverse_passes(run)
+    (run / "inference" / "reverse_single_call_dc").mkdir()  # crashed pass: no final_eval.json
+    runs, labels, tests = with_reverse_passes(resolve_runs([tmp_path]))
+    assert labels == ["exp_a_run", *(f"exp_a_run@{k}" for k in KEYS)]
+    assert runs == [run] * 3
+    assert tests == [None, *(run / "inference" / f"reverse_{k}" for k in KEYS)]
+    arms = load_arms(runs, labels=labels, test_dirs=tests, with_images=False)
+    test = arms.df[(arms.df["split"] == "test") & (arms.df["metric"] == "psnr")]
+    assert test.groupby("method")["value"].min().to_dict() == {
+        "exp_a_run": 30.0,
+        f"exp_a_run@{KEYS[0]}": 31.0,
+        f"exp_a_run@{KEYS[1]}": 32.0,
+    }
+    val = arms.df[arms.df["split"] == "val"]
+    assert val.groupby("method").size().nunique() == 1  # same weights, same validation rows
+    assert set(arms.test_dirs) == {f"exp_a_run@{k}" for k in KEYS}
+
+
+def test_user_labels_name_the_runs_and_the_keys_are_appended(tmp_path):
+    a = _with_reverse_passes(make_run(tmp_path, "exp_a_run"), keys=("additive",))
+    b = make_run(tmp_path, "exp_b_run")
+    _, labels, _ = with_reverse_passes([a, b], ["base", "other"])
+    assert labels == ["base", "base@additive", "other"]
+    with pytest.raises(ValueError, match="1 labels for 2 runs"):
+        with_reverse_passes([a, b], ["base"])
+
+
+def test_runs_without_reverse_passes_load_exactly_as_before(tmp_path):
+    make_run(tmp_path, "exp_a_run")
+    b = make_run(tmp_path, "exp_b_run")
+    (b / "inference" / "logs").mkdir(parents=True)  # a default pass only: no reverse_ child
+    add_inference_results(b / "inference", offset=0.0, skipped=False)
+    plain = load_arms(resolve_runs([tmp_path]), with_images=False)
+    runs, labels, tests = with_reverse_passes(resolve_runs([tmp_path]))
+    assert tests == [None, None] and labels == plain.labels
+    expanded = load_arms(runs, labels=labels, test_dirs=tests, with_images=False)
+    assert expanded.labels == plain.labels and expanded.test_dirs == {}
+    assert expanded.df.equals(plain.df)
+
+
+def test_default_override_and_reverse_passes_are_three_arms(tmp_path):
+    """Planted: a default pass, one `campaign infer -O` pass and one reverse pass."""
+    run = make_run(tmp_path, "exp_a_run")
+    add_inference_results(run, offset=0.0, skipped=False)
+    _with_reverse_passes(run, keys=("additive",))
+    override = run / "inference" / "override_0123456789"
+    override.mkdir()
+    add_inference_results(override, offset=5.0, skipped=False)
+    runs, labels, tests = with_reverse_passes(resolve_runs([tmp_path]))
+    assert labels == ["exp_a_run", "exp_a_run@additive", "exp_a_run@override_0123456789"]
+    assert tests == [None, run / "inference" / "reverse_additive", override]
+    arms = load_arms(runs, labels=labels, test_dirs=tests, with_images=False)
+    test = arms.df[(arms.df["split"] == "test") & (arms.df["metric"] == "psnr")]
+    assert test.groupby("method")["value"].min().to_dict() == {
+        "exp_a_run": 30.0,
+        "exp_a_run@additive": 31.0,
+        "exp_a_run@override_0123456789": 35.0,
+    }

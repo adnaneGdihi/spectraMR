@@ -116,7 +116,8 @@ class TestStackComponentsExitStates:
         """
         nan = torch.tensor(float("nan")) * param.sum()
         probe._weights = {"a": 1.0, "b": 1.0}
-        with caplog.at_level(logging.ERROR):
+        # Grad-free, as validation calls it; under grad a non-finite term raises.
+        with torch.no_grad(), caplog.at_level(logging.ERROR):
             total = probe._stack_components({"a": nan, "b": nan})
         assert total.grad_fn is None
         assert torch.isfinite(total).all()  # the NaN was laundered into 0.0
@@ -138,9 +139,34 @@ class TestStackComponentsExitStates:
         assert float(total) == 0.0
         assert any("DEAD LOSS" in r.getMessage() for r in caplog.records)
 
-    def test_one_surviving_component_stays_grad_connected(self, probe, param):
+    def test_a_weighted_non_finite_component_poisons_the_training_total(self, probe, param, caplog):
+        """PLANTED: dropping ``a`` would back-propagate a different objective with a finite total.
+
+        It is kept instead, so the step's collective non-finite check stops every rank.
+        """
         connected = (param * 2).sum()
         nan = torch.tensor(float("nan")) * param.sum()
         probe._weights = {"a": 1.0, "b": 1.0}
-        total = probe._stack_components({"a": nan, "b": connected})
-        assert total.grad_fn is not None
+        with caplog.at_level(logging.ERROR):
+            total = probe._stack_components({"a": nan, "b": connected}, iteration=3)
+        assert not torch.isfinite(total).all()
+        assert any("['a']" in r.getMessage() for r in caplog.records)
+
+    def test_a_zero_weight_non_finite_component_is_skipped_in_training(self, probe, param):
+        """A term weighted to 0 contributes nothing, so its NaN must not stop training."""
+        connected = (param * 2).sum()
+        nan = torch.tensor(float("nan")) * param.sum()
+        probe._weights = {"a": 0.0, "b": 1.0}
+        total = probe._stack_components({"a": nan, "b": connected}, iteration=3)
+        assert torch.isfinite(total).all()
+        assert float(total.detach()) == pytest.approx(float(connected.detach()))
+
+
+def test_every_computer_owns_a_skip_counter():
+    """The base constructor builds the counter, so no computer's skips go uncounted."""
+
+    built = _Probe(config=None, device=torch.device("cpu"))
+    built._weights = {"a": 1.0, "b": 1.0}
+    with torch.no_grad():
+        built._stack_components({"a": torch.tensor(float("nan")), "b": torch.tensor(1.0)})
+    assert float(built._nonfinite.total) == 1.0

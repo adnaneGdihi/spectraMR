@@ -6,6 +6,8 @@ and the dispatch hooks call, so the test drives the production seams without bui
 
 from __future__ import annotations
 
+import inspect
+
 import types
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -16,16 +18,18 @@ from torch import nn
 
 from spectramr.config.settings import TrainingSettings
 from spectramr.domain.exceptions import ConfigurationError
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.diffusion import DiffusionTrainingStrategy
 from spectramr.infrastructure.training.strategies.score_sde_engine import (
     ScoreSDEEngine,
     build_score_sde_engine,
 )
-from spectramr.models.diffusion.samplers.pc_sampler_consistency import PCSamplerConsistency
+from spectramr.models.diffusion.samplers.pc_consistency import GridRealConsistency
 from spectramr.models.factories.model_factory import ModelFactory
 from spectramr.models.generators.score_based_diffusion_generator import (
     ScoreBasedDiffusionGenerator,
 )
+from tests.utils.tiny_children import build_with_module
 
 pytestmark = pytest.mark.unit
 
@@ -51,6 +55,7 @@ class _Strategy(types.SimpleNamespace):
     inline_losses = DiffusionTrainingStrategy.inline_losses
     folds_image_losses = DiffusionTrainingStrategy.folds_image_losses
     _compute_losses_impl = DiffusionTrainingStrategy._compute_losses_impl
+    _weight_table = DiffusionTrainingStrategy._weight_table
     validation_step = DiffusionTrainingStrategy.validation_step
     _generate_validation_prediction = DiffusionTrainingStrategy._generate_validation_prediction
 
@@ -62,18 +67,20 @@ def config() -> TrainingSettings:
 
 def _strategy(config: TrainingSettings) -> types.SimpleNamespace:
     kw = config.model.model_kwargs
-    gen = ScoreBasedDiffusionGenerator(
-        denoising_model=_Denoiser(),
+    gen = build_with_module(
+        ScoreBasedDiffusionGenerator,
+        _Denoiser(),
         device="cpu",
         sde_type=kw["sde_type"],
         sigma_min=kw["sigma_min"],
         sigma_max=kw["sigma_max"],
     )
     s = _Strategy(
+        loop_state=LoopState(),
         config=config,
         generator_model=gen,
         num_timesteps=config.training.diffusion.timesteps,
-        env=types.SimpleNamespace(losses={"mse": nn.MSELoss()}),
+        env=types.SimpleNamespace(losses={"l2": nn.MSELoss()}),
         declared=[],
         metrics_calls=[],
     )
@@ -107,7 +114,7 @@ def test_engine_is_built_from_the_arm(config: TrainingSettings) -> None:
 
 def test_no_sde_means_no_engine(config: TrainingSettings) -> None:
     s = _strategy(config)
-    s.generator_model = ScoreBasedDiffusionGenerator(denoising_model=_Denoiser(), device="cpu")
+    s.generator_model = build_with_module(ScoreBasedDiffusionGenerator, _Denoiser(), device="cpu")
     assert build_score_sde_engine(s) is None
 
 
@@ -130,11 +137,11 @@ def test_validation_runs_the_pc_sampler_with_data_consistency(
     s._score_sde = build_score_sde_engine(s)
     s._score_sde.sampling_steps = 3
     calls = []
-    real = PCSamplerConsistency._consistency
+    real = GridRealConsistency.__call__
     monkeypatch.setattr(
-        PCSamplerConsistency,
-        "_consistency",
-        lambda self, x, y, m: calls.append(m) or real(self, x, y, m),
+        GridRealConsistency,
+        "__call__",
+        lambda self, x: calls.append(self.weighted_mask) or real(self, x),
     )
     x = torch.rand(2, 1, 16, 16)
     metrics = DiffusionTrainingStrategy.validation_step(s, x, x, None, batch_idx=0)
@@ -145,6 +152,23 @@ def test_validation_runs_the_pc_sampler_with_data_consistency(
     assert len(calls) == 3 * 3
     mask = calls[0]
     assert 0.0 < float(mask.mean()) < 1.0
+
+
+def test_the_loss_is_bitwise_the_pre_change_objective(config: TrainingSettings) -> None:
+    """experiment_72's DSM loss through the shared owner equals the inline form it replaced."""
+    s = _strategy(config)
+    s._score_sde = build_score_sde_engine(s)
+    engine, gen = s._score_sde, s.generator_model
+    target = torch.rand(2, 1, 16, 16)
+    torch.manual_seed(11)
+    got = DiffusionTrainingStrategy._compute_losses_impl(s, target, target, 0)["loss_total"]
+    torch.manual_seed(11)
+    t = torch.rand(2) * (1.0 - 1e-5) + 1e-5
+    sigma = engine.sde.sigma(t).view(-1, 1, 1, 1)
+    x_t = target + sigma * torch.randn_like(target)
+    out = gen(x_t / torch.sqrt(1.0 + sigma**2), t * (engine.num_timesteps - 1))
+    expected = nn.MSELoss()(out[0] if isinstance(out, tuple) else out, target)
+    assert torch.equal(got.detach(), expected.detach())
 
 
 def test_prediction_hook_routes_to_the_engine(config: TrainingSettings) -> None:
@@ -171,12 +195,9 @@ def test_production_setup_hook_builds_the_engine_for_a_factory_built_generator(
     kw = config.model.model_kwargs
     gen = ModelFactory().create_generator(
         "score_based_diffusion",
-        denoising_model={
-            "type": "score_sde",
-            "base_features": 8,
-            "in_channels": 1,
-            "out_channels": 1,
-        },
+        in_channels=1,
+        out_channels=1,
+        denoising_model={"type": "score_sde", "params": {"base_features": 8}},
         sde_type=kw["sde_type"],
         sigma_min=kw["sigma_min"],
         sigma_max=kw["sigma_max"],
@@ -184,6 +205,7 @@ def test_production_setup_hook_builds_the_engine_for_a_factory_built_generator(
     )
     assert (gen.sde_type, gen.sigma_min, gen.sigma_max) == ("vesde", 0.01, 50.0)
     strategy = object.__new__(DiffusionTrainingStrategy)
+    strategy.loop_state = LoopState()
     strategy.config = config
     strategy.env = types.SimpleNamespace(
         generator=gen, config=config, model_type="score_based_diffusion"
@@ -194,7 +216,7 @@ def test_production_setup_hook_builds_the_engine_for_a_factory_built_generator(
     strategy._setup_strategy_specific_components()
     assert isinstance(strategy._score_sde, ScoreSDEEngine)
     target = torch.rand(2, 1, 8, 8)
-    strategy.env.losses = {"mse": nn.MSELoss()}
+    strategy.env.losses = {"l2": nn.MSELoss()}
     strategy._declare_model_input = lambda tensors, **k: None
     out = strategy._compute_losses_impl(target, target, 0)
     assert torch.isfinite(out["loss_total"]) and out["loss_total"].requires_grad
@@ -229,3 +251,9 @@ def test_measurement_lines_follow_the_declared_axis(
     mask = engine._mask(16, 16, torch.device("cpu"))[0, 0]
     lines = mask if axis == -2 else mask.T
     assert bool((lines == lines[:, :1]).all())  # each sampled line is fully acquired
+
+
+def test_engine_reads_no_run_seed() -> None:
+    from spectramr.infrastructure.training.strategies import score_sde_engine
+
+    assert "run.seed" not in inspect.getsource(score_sde_engine)

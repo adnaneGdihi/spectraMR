@@ -1,4 +1,4 @@
-"""Phase 4f Amendment J — MetaLearningConfigSchema + dataset refactor."""
+"""Phase 4f Amendment J — MetaLearningConfigSchema and the dataset that reads it."""
 from __future__ import annotations
 
 import pytest
@@ -8,7 +8,6 @@ from spectramr.config.schemas.data import (
     DataConfigSchema,
     MetaLearningConfigSchema,
 )
-
 
 # ── Schema ──────────────────────────────────────────────────────────────────
 
@@ -56,17 +55,14 @@ def test_data_config_threads_meta_learning_block() -> None:
     assert cfg.meta_learning.task_params["acceleration_factors"] == [2, 4]
 
 
-# ── Dataset refactor (config takes precedence over legacy kwargs) ───────────
+# ── The plane dataset reads the schema ──────────────────────────────────────
 
 
-def test_meta_learning_dataset_reads_from_config_schema() -> None:
-    """Passing ``config=...`` overrides the legacy kwargs."""
-    from torch.utils.data import TensorDataset
-    import torch
+def test_meta_task_dataset_reads_from_config_schema() -> None:
+    """``from_config`` carries every schema field into the options."""
+    pytest.importorskip("spectramr_io")
+    from spectramr.data.plane.meta_task import MetaTaskDataset
 
-    from spectramr.data.datasets.meta_learning_dataset import MetaLearningDataset
-
-    base = TensorDataset(torch.randn(16, 1, 8, 8))
     cfg = MetaLearningConfigSchema(
         enabled=True,
         support_size=2,
@@ -74,27 +70,8 @@ def test_meta_learning_dataset_reads_from_config_schema() -> None:
         tasks_per_epoch=7,
         task_params={"acceleration_factors": [4, 8]},
     )
-    ds = MetaLearningDataset(base_dataset=base, config=cfg)
-    assert ds.support_size == 2
-    assert ds.query_size == 3
-    assert ds.tasks_per_epoch == 7
-    assert ds.task_config["acceleration_factors"] == [4, 8]
-
-
-def test_meta_learning_dataset_backward_compat_with_kwargs() -> None:
-    """Legacy callers passing kwargs still work."""
-    from torch.utils.data import TensorDataset
-    import torch
-
-    from spectramr.data.datasets.meta_learning_dataset import MetaLearningDataset
-
-    base = TensorDataset(torch.randn(8, 1, 8, 8))
-    ds = MetaLearningDataset(
-        base_dataset=base,
-        task_config={"acceleration_factors": [2, 4]},
-        support_size=4,
-        query_size=4,
-        tasks_per_epoch=50,
-    )
-    assert ds.support_size == 4
-    assert ds.tasks_per_epoch == 50
+    ds = MetaTaskDataset.from_config([None] * 16, cfg)
+    assert ds.options["support_size"] == 2
+    assert ds.options["query_size"] == 3
+    assert len(ds) == 7
+    assert ds.options["acceleration_factors"] == [4, 8]

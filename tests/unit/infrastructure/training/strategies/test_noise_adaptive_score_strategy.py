@@ -8,6 +8,8 @@ production path for ``training_mode: noise_adaptive_score``) and driven on a rea
 
 from __future__ import annotations
 
+import inspect
+
 import importlib
 import math
 from types import SimpleNamespace
@@ -18,6 +20,7 @@ from torch import nn
 
 from spectramr.infrastructure.training.strategy_factory import TrainingStrategyFactory
 from spectramr.models.generators.cold_diffusion_generator import ColdDiffusionGenerator
+from tests.utils.tiny_children import build_with_module
 
 C, H, W = 2, 8, 8
 
@@ -52,7 +55,7 @@ def _strategy_class() -> type:
 
 
 def _make(denoiser: nn.Module) -> tuple[object, ColdDiffusionGenerator]:
-    gen = ColdDiffusionGenerator(denoising_model=denoiser, timesteps=10)
+    gen = build_with_module(ColdDiffusionGenerator, denoiser, timesteps=10)
     cls = _strategy_class()
     s = cls.__new__(cls)
     s.env = SimpleNamespace(generator=gen)
@@ -77,7 +80,9 @@ def test_dsm_fires_and_trains_the_denoiser_through_sigma() -> None:
     denoiser = _TinyDenoiser()
     s, _ = _make(denoiser)
     y, x0 = _batch()
-    out = s._compute_losses_impl(input_batch=y, target_batch=x0, epoch=0)
+    out = s._compute_losses_impl(
+        input_batch=y, target_batch=x0, epoch=0, batch={"snr_map": torch.ones(2, C, H, W)}
+    )
 
     assert "loss_score_dsm" in out and torch.isfinite(out["g_total_loss"])
     # One call, fed the float c_noise = ln(sigma)/4, not an integer cold-diffusion timestep.
@@ -98,7 +103,9 @@ def test_snr_map_reweights_the_dsm_term() -> None:
     s, _ = _make(_TinyDenoiser())
     y, x0 = _batch()
     torch.manual_seed(1)
-    plain = s._compute_losses_impl(input_batch=y, target_batch=x0)["loss_score_dsm"]
+    plain = s._compute_losses_impl(
+        input_batch=y, target_batch=x0, batch={"snr_map": torch.ones(2, C, H, W)}
+    )["loss_score_dsm"]
     torch.manual_seed(1)
     weighted = s._compute_losses_impl(
         input_batch=y, target_batch=x0, batch={"snr_map": torch.full((2, C, H, W), 2.0)}
@@ -142,3 +149,16 @@ def test_reverse_sde_contracts_onto_a_point_mass() -> None:
 
 def test_standalone_infer_is_refused() -> None:
     assert _strategy_class().standalone_infer_blocker(None)
+
+
+def test_missing_snr_map_raises_naming_the_field() -> None:
+    s, _ = _make(_TinyDenoiser())
+    y, x0 = _batch()
+    with pytest.raises(ValueError, match="snr_map"):
+        s._compute_losses_impl(input_batch=y, target_batch=x0)
+
+
+def test_noise_adaptive_reads_no_run_seed() -> None:
+    from spectramr.infrastructure.training.strategies import noise_adaptive_score_strategy
+
+    assert "run.seed" not in inspect.getsource(noise_adaptive_score_strategy)

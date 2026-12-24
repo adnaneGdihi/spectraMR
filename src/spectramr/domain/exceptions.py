@@ -20,7 +20,18 @@ class ConfigurationError(SpectraMRError):
 
 
 class ModelDivergenceError(SpectraMRError):
-    """Raised when model training diverges (loss is NaN or Inf)."""
+    """Raised when model training diverges (loss is NaN or Inf).
+
+    The training loop stops on it as a divergence, so raise it only where every
+    rank raises together (a verdict agreed in-collective); a rank-local raise
+    leaves the peers blocked in the next collective.
+    """
+
+    pass
+
+
+class NonFiniteGradientError(ModelDivergenceError, RuntimeError):
+    """A non-finite gradient, agreed across ranks, found before the optimizer step."""
 
     pass
 

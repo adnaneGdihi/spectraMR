@@ -31,20 +31,7 @@ class SSADSplitter(nn.Module):
         """
         Returns:
             mask_input (Theta): Subset used for reconstruction input.
-            mask_loss (Lambda): Subset used for self-supervision loss.
-
-        forward method for SSADSplitter.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[Int[Tensor, 'B 1 H W'], Int[Tensor, 'B 1 H W']]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            mask_loss (Lambda): Subset used for self-supervision loss."""
         # Identify indices where mask is 1
         B, C, H, W = mask.shape
         flat_mask = mask.view(B, -1)  # [B, H*W]
@@ -82,12 +69,6 @@ class SSADInterface(nn.Module):
     """Wraps a diffusion/reconstruction model for SSAD training."""
 
     def __init__(self, reconstruction_model: nn.Module, split_ratio: float = 0.4):
-        """__init__.
-
-        Args:
-            reconstruction_model (nn.Module): Description.
-            split_ratio (float): Description.
-        """
         super().__init__()
         self.model = reconstruction_model
         self.splitter = SSADSplitter(split_ratio)
@@ -100,21 +81,7 @@ class SSADInterface(nn.Module):
         """
         Args:
             kspace: The acquired undersampled k-space (zeros where not sampled).
-            mask_omega: The acquisition mask (binary).
-
-        forward method for SSADInterface.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            kspace (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            mask_omega (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            dict[str, Tensor]: Dictionary containing tensor outputs.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            mask_omega: The acquisition mask (binary)."""
         # 1. Split Mask
         mask_theta, mask_lambda = self.splitter(mask_omega)
 
@@ -153,13 +120,6 @@ class SSADInterface(nn.Module):
         # Reconstruction usually outputs complex image for MRI.
         # Impl: complex -> FFT -> complex
 
-        """_fft2.
-
-        Args:
-            x (Tensor): Description.
-        Returns:
-            Tensor: Description.
-        """
         if x.shape[1] == 2:
             x_complex = torch.complex(x[:, 0], x[:, 1])
         else:

@@ -82,7 +82,6 @@ def heteroscedastic_ulf_loss(
 
 @register_loss(
     name="heteroscedastic_ulf",
-    aliases=["het_ulf_nll"],
     domain="image",
     compatible_with=["heteroscedastic_ulf", "reconstruction"],
 )

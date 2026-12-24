@@ -22,6 +22,7 @@ from spectramr.infrastructure.training.builders.optimization_builder import (
     OptimizationBuilder,
 )
 from tests.utils.config_block_stub import block_stub
+from tests.utils.data_config_stub import DataConfigStub
 
 
 # === Mock Classes ===
@@ -65,6 +66,10 @@ def create_mock_config():
     config.model.input_type = "image"  # Default
     config.model.prior_model = None  # Ensure no prior model is created by default
     config.model.target_domain = "image"  # Added for BaseTrainingStrategy
+    # `_prepare_model_input` refuses any domain outside {image, kspace}.
+    config.model.model_domain = "image"
+    # Schema default: no test-time refinement. A Mock objective is not a registered one.
+    config.validation.scoring.test_time_optimization = None
     # OFF, explicitly. `AdaptiveConditioner.from_config` gates on
     # `enabled and sources`, both of which a MagicMock satisfies truthily, so an
     # unset block switched conditioning ON and then died on the `injection`
@@ -90,6 +95,7 @@ def create_mock_config():
     config.optimization.loss_scaling = 1024.0
     config.optimization.gradient.clip.value = 1.0
     config.optimization.gradient.clip.method = "norm"
+    config.optimization.gradient.activation_offload = "none"
     config.optimization.gradient.clip.enabled = False
     config.optimization.optimize_memory_amp = True
     config.optimization.dynamic_loss_scaling = True
@@ -129,7 +135,7 @@ def create_mock_config():
     config.objectives.reconstruction.lambda_l1 = 1.0
     config.objectives.reconstruction.lambda_perceptual = 0.0
     config.objectives.reconstruction.lambda_ssim = 0.0
-    config.objectives.reconstruction.lambda_kspace = 0.0
+    config.objectives.reconstruction.lambda_spectral_kspace = 0.0
     config.objectives.reconstruction.lambda_flow = 0.0
     config.objectives.reconstruction.lambda_flow_likelihood = 0.0
     config.objectives.reconstruction.lambda_graph_smoothness = 0.0
@@ -206,6 +212,8 @@ def create_mock_config():
     config.data = MagicMock()
     config.data.prior_loading = MagicMock()
     config.data.prior_loading.enabled = False
+    # The real `data.processing` block: its normalisation knobs are validated where read.
+    config.data.processing = DataConfigStub().processing
 
     # Configure reconstruction mock to handle arbitrary lookups safely
     for attr in [
@@ -228,7 +236,7 @@ def create_mock_config():
         "enable_ffl",
         "enable_latent_consistency",
         "enable_tissue_bounds",
-        "enable_kspace",
+        "enable_spectral_kspace",
         "enable_weighted_kspace_l1",
     ]:
         setattr(config.losses.reconstruction, attr, False)
@@ -251,7 +259,6 @@ def create_mock_config():
         "lambda_ffl",
         "lambda_latent_consistency",
         "lambda_tissue_bounds",
-        "lambda_kspace",
         "lambda_weighted_kspace_l1",
         "lambda_lpips",
     ]:
@@ -262,6 +269,8 @@ def create_mock_config():
     config.losses.reconstruction.histogram_bins = 100
     config.losses.reconstruction.ffl_alpha = 1.0
     config.losses.reconstruction.log_spectral_skip_fft = False
+    # l1 is warm-up gated by default; ungated, the one declared loss is live at step 0.
+    config.losses.reconstruction.warmup_iterations = 0
 
     # Phase 11 renamed the block `acceleration:` -> `undersampling:` (the old
     # name meant two unrelated things: the MRI k-space acceleration FACTOR and
@@ -278,6 +287,15 @@ def create_mock_config():
         max_acceleration=8.0,
         gradient_accumulation_steps=1,
     )
+    # Real values where production validates: recorrupted inference off, a real loss
+    # output domain, and no timestep curriculum.
+    config.validation.scoring.recorrupted_inference = None
+    config.validation.loader.chunk_size = 64
+    config.validation.scoring.coil_manifold_projection = False
+    config.validation.selection.rule = "none"
+    config.losses.policy.output_domain = "image"
+    config.training.curriculum_start_timestep = None
+    config.training.curriculum_ramp_rate = None
     config.deep_supervision_weight = 0.0
     # Avoid .get() - use hasattr pattern
     config.enforce_output_range = False
@@ -446,10 +464,12 @@ class TestDiffusionStrategy:
         config.model.in_channels = 2
         config.model.out_channels = 2
         # MUST be set explicitly, for the same reason `precision.dtype` is:
-        # `validation.scoring` is a MagicMock, so an unset `transform`
-        # auto-mocks into a Mock rather than being absent, and the metrics
-        # mixin rejects it as an unknown transform name.
-        config.validation.scoring.transform = "magnitude"
+        # `validation` is a MagicMock, so an unset transform leaf auto-mocks
+        # into a Mock rather than being absent, and the metrics mixin rejects it.
+        config.validation.transform = None
+        config.validation.scoring.output_transform = "magnitude"
+        # The columns the validation test asserts; a Mock list iterates empty.
+        config.validation.scoring.compute = ["psnr", "ssim"]
         # OFF, explicitly. `validation.gates` is a MagicMock, so an unset
         # `input_dependence_tol` is truthy and not None -- which reads as
         # "gate enabled" and then fails comparing a float to a Mock. This
@@ -464,6 +484,17 @@ class TestDiffusionStrategy:
         # being a plausible config. Declare the ladder this test means to
         # exercise rather than letting auto-mocking invent one.
         config.validation.cascade.levels = [2.0, 8.0, 32.0]
+        # Fifth member: an auto-mocked `data.image_undersampling` is truthy and sends every rung
+        # through `realias_from_target` (prediction_cold_inputs), whose 1-channel re-alias the
+        # 2-channel generator refuses. The schema default is False.
+        config.data.image_undersampling = False
+        # Sixth: the hallucination gate, at its schema default (disabled), not an auto-mocked one.
+        from spectramr.config.schemas.validation import HallucinationTestConfig
+
+        config.validation.gates.hallucination_test = HallucinationTestConfig()
+        # Seventh, reached only when an earlier test left a metrics service in the container:
+        # the image saver compares an int with `logging.images.max_per_batch` (schema default 4).
+        config.logging.images.max_per_batch = 4
         # Use existing config.objectives.diffusion setup from create_mock_config or ensure values are floats
         if (
             not hasattr(config.objectives, "diffusion")
@@ -523,6 +554,8 @@ class TestDiffusionStrategy:
             opt_g=optimizer,
             device=torch.device("cpu"),
         )
+        # The run's loss modules (env.losses): the diffusion loss computer refuses a MagicMock.
+        env.losses = {"l2": nn.MSELoss()}
 
         strategy = DiffusionTrainingStrategy(env=env, device=torch.device("cpu"))
         return strategy

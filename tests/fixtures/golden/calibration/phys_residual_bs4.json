@@ -1,0 +1,19 @@
+{
+ "acquisition": {
+  "TE": 90.0,
+  "TI": 0.0,
+  "TR": 3000.0
+ },
+ "alpha": 0.1,
+ "contrast_type": "spin_echo",
+ "coverage_at_alpha": 0.875,
+ "empirical_coverage": 0.875,
+ "flagged_fraction": 0.125,
+ "n_calibration": 2,
+ "n_dropped_mixed_subject": 0,
+ "n_test": 2,
+ "per_field_quantile": {},
+ "quantile": 0.08022461831569672,
+ "score_fn": "physics_residual",
+ "stratify_by": "none"
+}

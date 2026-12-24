@@ -168,7 +168,7 @@ class TestAblationSubcommand:
 
 
 # ---------------------------------------------------------------------------
-# infer / infer-dataset / experiment / train-distributed
+# infer / experiment / train-distributed
 # (ported from main.py into the single cli/app.py parser — 2026-05-29)
 # ---------------------------------------------------------------------------
 
@@ -184,10 +184,9 @@ class TestPortedMainCommands:
     def test_infer_missing_required(self) -> None:
         _parse_fail(["infer", "-c", "cfg.yaml"])  # no checkpoint/input
 
-    def test_infer_dataset_requires_output(self) -> None:
-        _parse_fail([
-            "infer-dataset", "-c", "c.yaml", "-ckpt", "b.pt", "-i", "in/",
-        ])  # --output is required for infer-dataset
+    def test_infer_dataset_alias_is_gone(self) -> None:
+        # The deprecated alias was deleted; `infer` is the one inference verb.
+        _parse_fail(["infer-dataset", "-c", "c.yaml", "-ckpt", "b.pt", "-i", "in/", "-o", "o/"])
 
     def test_experiment_requires_name(self) -> None:
         _parse_fail(["experiment", "-c", "c.yaml"])  # --experiment required
@@ -198,7 +197,8 @@ class TestPortedMainCommands:
     def test_train_distributed_backend_choice(self) -> None:
         ns = _parse_ok(["train-distributed", "-c", "c.yaml", "--backend", "gloo"])
         assert ns.backend == "gloo"
-        _parse_fail(["train-distributed", "-c", "c.yaml", "--backend", "mpi"])
+        assert _parse_ok(["train-distributed", "-c", "c.yaml", "--backend", "mpi"]).backend == "mpi"
+        _parse_fail(["train-distributed", "-c", "c.yaml", "--backend", "tcp"])
 
 
 # ---------------------------------------------------------------------------
@@ -391,8 +391,13 @@ class TestAuditSubcommand:
             ns = _parse_ok(["audit", "e.yaml", "--device", dev])
             assert ns.device == dev
 
-    def test_invalid_device_exits_nonzero(self) -> None:
-        _parse_fail(["audit", "e.yaml", "--device", "mps"])
+    def test_device_is_free_form_and_refused_at_resolution(self) -> None:
+        """``--device`` takes ``cuda:<idx>``, so the parser cannot enumerate it; the resolver refuses."""
+        from spectramr.core.compute_device import resolve_torch_device
+
+        assert _parse_ok(["audit", "e.yaml", "--device", "cuda:1"]).device == "cuda:1"
+        with pytest.raises(ValueError):
+            resolve_torch_device("tpu", pipeline="probe", source="cli")
 
 
 # ---------------------------------------------------------------------------
@@ -406,51 +411,33 @@ class TestHpoSubcommand:
             _build_parser().parse_args(["hpo", "--help"])
         assert ei.value.code == 0
 
-    def test_minimal_required_args(self) -> None:
+    def test_the_study_file_is_the_one_positional(self) -> None:
+        ns = _parse_ok(["hpo", "s.hpo.yaml"])
+        assert ns.study == Path("s.hpo.yaml")
+        assert (ns.check, ns.num_trials, ns.timeout_hours, ns.output_dir, ns.seed) == (
+            False, None, None, None, None,
+        )
+
+    def test_missing_study_exits_nonzero(self) -> None:
+        _parse_fail(["hpo"])
+
+    def test_only_the_four_run_overrides_exist(self) -> None:
         ns = _parse_ok([
-            "hpo", "--config", "e.yaml", "--model-type", "unet",
+            "hpo", "s.hpo.yaml", "--check", "--num-trials", "10", "--timeout-hours", "1.5",
+            "--output-dir", "o", "--seed", "3",
         ])
-        assert ns.config == Path("e.yaml")
-        assert ns.model_type == ["unet"]
-        assert ns.n_trials == 50  # default
+        assert (ns.check, ns.num_trials, ns.timeout_hours, ns.output_dir, ns.seed) == (
+            True, 10, 1.5, "o", 3,
+        )
 
-    def test_missing_config_exits_nonzero(self) -> None:
-        _parse_fail(["hpo", "--model-type", "unet"])
+    def test_export_flags(self) -> None:
+        ns = _parse_ok(["hpo", "s.hpo.yaml", "--export-best", "d.yaml", "--trial", "4"])
+        assert ns.export_best == Path("d.yaml") and ns.trial == 4
 
-    def test_missing_model_type_exits_nonzero(self) -> None:
-        _parse_fail(["hpo", "--config", "e.yaml"])
-
-    def test_repeatable_model_type(self) -> None:
-        ns = _parse_ok([
-            "hpo", "--config", "e.yaml",
-            "--model-type", "unet", "--model-type", "vit_kan",
-        ])
-        assert ns.model_type == ["unet", "vit_kan"]
-
-    def test_sampler_choices(self) -> None:
-        for s in ("tpe", "cmaes", "nsga2"):
-            ns = _parse_ok(["hpo", "--config", "e.yaml", "--model-type", "u", "--sampler", s])
-            assert ns.sampler == s
-
-    def test_pruner_choices(self) -> None:
-        for p in ("hyperband", "median", "successive_halving", "threshold", "none"):
-            ns = _parse_ok(["hpo", "--config", "e.yaml", "--model-type", "u", "--pruner", p])
-            assert ns.pruner == p
-
-    def test_invalid_sampler_exits_nonzero(self) -> None:
-        _parse_fail(["hpo", "--config", "e.yaml", "--model-type", "u", "--sampler", "random"])
-
-    def test_list_presets_flag(self) -> None:
-        ns = _parse_ok([
-            "hpo", "--config", "e.yaml", "--model-type", "u", "--list-presets",
-        ])
-        assert ns.list_presets is True
-
-    def test_n_trials_override(self) -> None:
-        ns = _parse_ok([
-            "hpo", "--config", "e.yaml", "--model-type", "u", "--n-trials", "10",
-        ])
-        assert ns.n_trials == 10
+    def test_the_old_flags_are_gone(self) -> None:
+        for flag in ("--config", "--model-type", "--sampler", "--pruner", "--search-preset",
+                     "--search-space", "--multi-objective", "--list-presets", "--device"):
+            _parse_fail(["hpo", "s.hpo.yaml", flag, "x"])
 
 
 # ---------------------------------------------------------------------------
@@ -474,8 +461,11 @@ class TestReportSubcommand:
         assert ns.qc is None
         assert ns.config is None
 
-    def test_missing_exp_dir_exits_nonzero(self) -> None:
-        _parse_fail(["report"])
+    def test_missing_exp_dir_exits_nonzero(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """``--exp-dir`` is optional for ``--contrasts``, so the handler refuses, not the parser."""
+        ns = _parse_ok(["report"])
+        assert ns.func(ns) == 2
+        assert "--exp-dir is required" in capsys.readouterr().out
 
     def test_task_choices(self) -> None:
         for t in ("default", "reconstruction", "synthesis", "super_resolution",
@@ -535,6 +525,8 @@ class TestMetaEvaluateSubcommand:
         assert ns.max_subjects == 8
         assert ns.seed == 42
         assert ns.device == "auto"
+        # The default is a string the parser converts at parse time, not at build time.
+        assert ns.damage_yardsticks == ("rel_l2", "grad_l2")
         # Run-shape knobs default to the "real" 2-D implementation.
         assert ns.eval_mode == "2d"
         assert ns.betting is False

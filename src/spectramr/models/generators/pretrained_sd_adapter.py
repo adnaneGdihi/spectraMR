@@ -30,6 +30,7 @@ import torch
 import torch.nn as nn
 
 from spectramr.models.generators.option_parsing import parse_enum_option
+from spectramr.models.initialization import mark_init_protected
 from spectramr.models.registry import register_model
 
 logger = logging.getLogger(__name__)
@@ -103,7 +104,6 @@ def _resized_conv_out(conv: nn.Conv2d, out_channels: int) -> nn.Conv2d:
     output_domain="image",
     accepts_complex=False,
     supports_contrast_conditioning=False,
-    strict_kwargs=True,
 )
 class PretrainedSDAdapterGenerator(nn.Module):
     """Frozen pretrained SD UNet denoiser conditioned on the measurement through an adapter.
@@ -169,7 +169,9 @@ class PretrainedSDAdapterGenerator(nn.Module):
             unet.conv_out.requires_grad_(True)
         if self.controlnet is not None:
             self.controlnet.conv_in = copy.deepcopy(unet.conv_in).requires_grad_(True)
-        self.unet = unet
+        self.unet = mark_init_protected(unet, "pretrained weights")
+        if self.controlnet is not None:
+            mark_init_protected(self.controlnet, "pretrained weights")
         self.null_context = nn.Parameter(torch.zeros(1, 1, int(cfg.cross_attention_dim)))
 
         trainable = sum(p.numel() for p in self.parameters() if p.requires_grad)

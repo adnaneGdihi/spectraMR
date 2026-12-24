@@ -17,7 +17,7 @@ from spectramr.core.metrics.registry import register_metric
 from spectramr.infrastructure.physics.manifolds.spd_manifold import SPDManifold
 
 
-@register_metric("geodesic_fc_error", aliases=["GeodesicFCErrorMAE"])
+@register_metric("geodesic_fc_error")
 class GeodesicFCErrorMetric:
     """Mean affine-invariant geodesic distance between SPD matrices."""
 
@@ -29,9 +29,7 @@ class GeodesicFCErrorMetric:
     def name(self) -> str:
         return self._name
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(
         self,

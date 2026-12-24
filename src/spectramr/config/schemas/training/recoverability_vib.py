@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
+from spectramr.config.schemas.renames import reject_renamed_keys
 from spectramr.config.schemas.strictness import StrictSchema
 
 
@@ -16,6 +17,10 @@ class RecoverabilityVIBConfig(StrictSchema):
     budget ``I(X;Z)`` and lowers recoverable quality; the low-``beta`` limit is the recoverability
     ceiling. ``latent_channels`` (the bottleneck width) lives on ``model_kwargs``.
     """
+
+    _reject_renamed = model_validator(mode="before")(
+        classmethod(reject_renamed_keys("training.recoverability_vib"))  # type: ignore[arg-type]
+    )
 
     beta: float = Field(
         default=1.0e-3,

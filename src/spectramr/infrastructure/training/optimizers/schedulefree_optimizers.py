@@ -72,7 +72,7 @@ _ADAMW_PARAMS = frozenset(
 _SGD_PARAMS = frozenset({"lr", "momentum", "weight_decay", "warmup_steps", "r", "weight_lr_power"})
 
 
-@register_optimizer("schedulefree_adamw", aliases=["schedule_free_adamw"], params=_ADAMW_PARAMS)
+@register_optimizer("schedulefree_adamw", params=_ADAMW_PARAMS)
 class ScheduleFreeAdamW(
     _sf.AdamWScheduleFree if _sf is not None else torch.optim.AdamW  # type: ignore[misc]
 ):
@@ -84,7 +84,7 @@ class ScheduleFreeAdamW(
         super().__init__(params, **kwargs)
 
 
-@register_optimizer("schedulefree_sgd", aliases=["schedule_free_sgd"], params=_SGD_PARAMS)
+@register_optimizer("schedulefree_sgd", params=_SGD_PARAMS)
 class ScheduleFreeSGD(
     _sf.SGDScheduleFree if _sf is not None else torch.optim.SGD  # type: ignore[misc]
 ):

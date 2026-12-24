@@ -8,6 +8,7 @@ so the ``enforce_nested`` flag exists to make the guarantee structural.
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
 import torch
 
@@ -15,6 +16,7 @@ from spectramr.infrastructure.physics.sampling import (
     SUPPORTED_ACCELERATION_TYPES,
     VDCartesian1DAccelerator,
     create_kspace_accelerator,
+    family_max_acceleration,
 )
 
 MATRIX = 128
@@ -43,6 +45,26 @@ NESTING_FAMILIES = [
     "golden_angle",
     "spiral",
 ]
+
+
+@pytest.fixture(scope="module")
+def family_kwargs(tmp_path_factory):
+    """BASE_KWARGS plus the checkerboard ``learned_pattern`` needs, centre kept sampled."""
+    pattern = (np.indices((MATRIX, MATRIX)).sum(0) % 2).astype(np.uint8)
+    pattern[MATRIX // 2, MATRIX // 2] = 1
+    path = tmp_path_factory.mktemp("pattern") / "pattern.npy"
+    np.save(path, pattern)
+
+    def build(family: str) -> dict:
+        kwargs = dict(BASE_KWARGS)
+        if family == "learned_pattern":
+            kwargs["pattern_path"] = str(path)
+        limit = family_max_acceleration(family)
+        if limit is not None:
+            kwargs["max_acceleration"] = limit  # the family's own bound
+        return kwargs
+
+    return build
 
 
 def _cascade(accelerator, matrix: int = MATRIX) -> list[torch.Tensor]:
@@ -166,7 +188,7 @@ class TestNestingEnforcement:
         acc = create_kspace_accelerator(
             acceleration_type=family, enforce_nested=True, **BASE_KWARGS
         )
-        with pytest.raises(ValueError, match=f"collapsed the '{family}' cascade"):
+        with pytest.raises(ValueError, match="collapsed the cascade"):
             _cascade(acc)
 
     def test_tolerance_is_validated(self) -> None:
@@ -222,14 +244,14 @@ class TestPhysicsInvariantsAcrossFamilies:
     """Invariants that hold for every registered family, enforced or not."""
 
     @pytest.mark.parametrize("family", sorted(SUPPORTED_ACCELERATION_TYPES))
-    def test_dc_is_always_sampled(self, family: str) -> None:
+    def test_dc_is_always_sampled(self, family: str, family_kwargs) -> None:
         """The k-space centre carries the phase reference and the ACS.
 
         Without it there is no calibration region for coil-sensitivity estimation
         and no DC term, so a mask that drops it is not a physically meaningful
         acquisition at any acceleration.
         """
-        acc = create_kspace_accelerator(acceleration_type=family, **BASE_KWARGS)
+        acc = create_kspace_accelerator(acceleration_type=family, **family_kwargs(family))
         for t in range(TIMESTEPS):
             mask = acc.get_acceleration_mask((1, MATRIX, MATRIX), t)[0]
             assert bool(mask[MATRIX // 2, MATRIX // 2]), (
@@ -237,16 +259,16 @@ class TestPhysicsInvariantsAcrossFamilies:
             )
 
     @pytest.mark.parametrize("family", sorted(SUPPORTED_ACCELERATION_TYPES))
-    def test_masks_are_deterministic(self, family: str) -> None:
+    def test_masks_are_deterministic(self, family: str, family_kwargs) -> None:
         """Same seed, same timestep, same mask — twice."""
-        acc = create_kspace_accelerator(acceleration_type=family, **BASE_KWARGS)
+        acc = create_kspace_accelerator(acceleration_type=family, **family_kwargs(family))
         first = acc.get_acceleration_mask((1, MATRIX, MATRIX), 3)
         second = acc.get_acceleration_mask((1, MATRIX, MATRIX), 3)
         assert torch.equal(first, second)
 
     @pytest.mark.parametrize("family", sorted(SUPPORTED_ACCELERATION_TYPES))
-    def test_mask_is_never_empty(self, family: str) -> None:
-        acc = create_kspace_accelerator(acceleration_type=family, **BASE_KWARGS)
+    def test_mask_is_never_empty(self, family: str, family_kwargs) -> None:
+        acc = create_kspace_accelerator(acceleration_type=family, **family_kwargs(family))
         for t in range(TIMESTEPS):
             assert bool(acc.get_acceleration_mask((1, MATRIX, MATRIX), t)[0].any()), (
                 f"{family} produced an empty mask at t={t}"
@@ -271,15 +293,15 @@ class TestMaskRankContract:
     """
 
     @pytest.mark.parametrize("family", sorted(SUPPORTED_ACCELERATION_TYPES))
-    def test_two_tuple_shape_still_returns_rank_three(self, family: str) -> None:
-        acc = create_kspace_accelerator(acceleration_type=family, **BASE_KWARGS)
+    def test_two_tuple_shape_still_returns_rank_three(self, family: str, family_kwargs) -> None:
+        acc = create_kspace_accelerator(acceleration_type=family, **family_kwargs(family))
         mask = acc.get_acceleration_mask((MATRIX, MATRIX), 3)
         assert mask.dim() == 3, f"{family} returned rank {mask.dim()} for a 2-tuple"
         assert mask.shape == (1, MATRIX, MATRIX)
 
     @pytest.mark.parametrize("family", sorted(SUPPORTED_ACCELERATION_TYPES))
-    def test_two_tuple_and_three_tuple_agree(self, family: str) -> None:
-        acc = create_kspace_accelerator(acceleration_type=family, **BASE_KWARGS)
+    def test_two_tuple_and_three_tuple_agree(self, family: str, family_kwargs) -> None:
+        acc = create_kspace_accelerator(acceleration_type=family, **family_kwargs(family))
         assert torch.equal(
             acc.get_acceleration_mask((MATRIX, MATRIX), 3),
             acc.get_acceleration_mask((1, MATRIX, MATRIX), 3),
@@ -306,22 +328,6 @@ class TestMaskRankContract:
         )
         assert torch.equal(mask, acc.get_acceleration_mask((1, MATRIX, MATRIX), 3)[0])
 
-    def test_first_drop_map_rejects_a_rank_violating_family(self) -> None:
-        """A family that forgets to normalise is caught, not silently broadcast."""
-        acc = create_kspace_accelerator(
-            acceleration_type="golden_angle", enforce_nested=True, **BASE_KWARGS
-        )
-        inner = acc.accelerator
-        original = inner.get_acceleration_mask
-
-        def _rank_two(shape, t, device=_CPU):
-            return original(shape, t, device=device)[0]
-
-        inner.get_acceleration_mask = _rank_two
-        acc._nested_cache.clear()
-        with pytest.raises(ValueError, match=r"must return \(channels, height, width\)"):
-            acc.get_acceleration_mask((MATRIX, MATRIX), 3)
-
 
 class TestTrajectoryFamiliesHonourACS:
     """``center_fraction``/``min_center_fraction`` are read, not just stored.
@@ -330,7 +336,7 @@ class TestTrajectoryFamiliesHonourACS:
     then never read it, so an arm declaring an 8% calibration region trained on
     whatever band the spokes happened to cross. Cold diffusion needs the ACS to
     survive to the HIGHEST acceleration, which is what ``min_center_fraction``
-    declares — hence ``_guaranteed_core_fraction``, not ``_current_center_fraction``.
+    declares — hence ``_guaranteed_core_fraction``.
     """
 
     @pytest.mark.parametrize("family", TRAJECTORY_FAMILIES)

@@ -212,3 +212,25 @@ def test_context_is_optional_for_strategies_that_do_not_supply_it():
         "step": 1,
         "val_psnr": 30.0,
     }
+
+
+def test_only_the_first_sample_crosses_to_the_host(monkeypatch):
+    """The recorder keeps sample 0, so the other samples stay on the device."""
+    import torch
+
+    copied = []
+    real = torch.Tensor.numpy
+    monkeypatch.setattr(torch.Tensor, "numpy", lambda t: copied.append(tuple(t.shape)) or real(t))
+    generator = torch.Generator().manual_seed(0)
+    flat = torch.randn(4, 2, 8, 8, generator=generator, dtype=torch.complex64)
+    volume = torch.rand(4, 2, 5, 8, 8, generator=generator)
+    rec = ReportCaseRecorder(n_cases=2, selection="first", primary_metric="psnr",
+                             higher_is_better=True, record_volumes=True)
+    feed_report_case_recorder(rec, predictions=volume, targets=flat, inputs=None,
+                              metrics={"psnr": 1.0}, step=0)
+    assert copied and all(shape[0] == 1 for shape in copied)
+    arrays = rec._cases[0]["arrays"]
+    rss = np.sqrt((flat.abs().numpy()[0] ** 2).sum(axis=0) + 1e-8)
+    np.testing.assert_array_equal(arrays["target"], rss)
+    stack = np.sqrt((volume.numpy()[0] ** 2).sum(axis=0) + 1e-8)
+    np.testing.assert_array_equal(arrays["prediction_volume"], stack)

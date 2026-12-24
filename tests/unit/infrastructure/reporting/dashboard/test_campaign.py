@@ -99,3 +99,13 @@ def test_a_stale_state_still_reports_every_run_on_disk(tmp_path, monkeypatch):
     campaign.build_campaign_report(tmp_path)
     assert reported == ["bound_m4raw_r4", "ei_m4raw_r4", "extra_m4raw_r4"]
     assert seen["baseline"] == "bound" and len(seen["runs"]) == 3
+
+
+def test_output_dir_wins_and_a_name_never_claims_a_longer_sibling(tmp_path):
+    for name in ("g_theta10_m4raw", "g_theta1_m4raw", "bound_m4raw_r4"):
+        (tmp_path / name).mkdir()
+    assert campaign._run_dir(tmp_path, {"name": "g_theta1"}).name == "g_theta1_m4raw"
+    assert (
+        campaign._run_dir(tmp_path, {"name": "bound_r4", "output_dir": "/c/bound_m4raw_r4"}).name
+        == "bound_m4raw_r4"
+    )

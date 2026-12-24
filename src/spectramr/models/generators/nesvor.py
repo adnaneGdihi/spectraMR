@@ -19,15 +19,7 @@ class NeSVoR(nn.Module):
         in_channels: int = 1,
         out_channels: int = 1,
         hidden_dim: int = 256,
-        **kwargs,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            hidden_dim (int): Description.
-        """
         super().__init__()
         # Blueprint: Hash Encoding (InstantNGP style) or Siren layers recommended for speed
         # But for basics, we use linear layers for encoding as per snippet.

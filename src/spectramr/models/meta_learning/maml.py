@@ -20,14 +20,6 @@ class MAML:
         inner_steps: int = 3,
         first_order: bool = False,
     ):
-        """__init__.
-
-        Args:
-            model (nn.Module): Description.
-            inner_lr (float): Description.
-            inner_steps (int): Description.
-            first_order (bool): Description.
-        """
         self.model = model
         self.inner_lr = inner_lr
         self.inner_steps = inner_steps
@@ -49,17 +41,6 @@ class MAML:
         # Define loss function wrapper for func.grad
         def compute_loss(p, b, k, m, t):
             # Functional call to model using p and b
-            """compute_loss.
-
-            Args:
-                p (Any): Description.
-                b (Any): Description.
-                k (Any): Description.
-                m (Any): Description.
-                t (Any): Description.
-            Returns:
-                Any: Description.
-            """
             pred = functional_call(self.model, (p, b), (k, m))
             # Magnitude loss (or complex)
             pred_abs = (
@@ -174,14 +155,6 @@ class MAML:
 
             # Re-implement adaptation loop here to be safe about graph
             def loss_fn(p, b):
-                """loss_fn.
-
-                Args:
-                    p (Any): Description.
-                    b (Any): Description.
-                Returns:
-                    Any: Description.
-                """
                 kw, mw, tw = support  # kspace, mask, target
                 pred_w = functional_call(self.model, (p, b), (kw, mw))
                 pred_w_abs = (

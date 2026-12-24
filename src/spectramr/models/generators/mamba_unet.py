@@ -9,8 +9,11 @@ from torch.utils.checkpoint import checkpoint
 
 from spectramr.infrastructure.physics.data_consistency import NoiseSimulatingDataConsistency
 from spectramr.infrastructure.physics.fft_ops import _to_complex, ifft2c
-from spectramr.models.blocks.mamba_block import MambaBlock
+from spectramr.models.blocks.contrast_conditioning import fuse_contrast_embedding
 from spectramr.models.blocks.grad_checkpointing import GradCheckpointingMixin
+from spectramr.models.blocks.mamba_block import MambaBlock
+from spectramr.models.blocks.timestep_embedding import private_sinusoid_frequencies
+from spectramr.models.initialization import builds_layers_lazily
 from spectramr.models.registry import register_model
 
 if TYPE_CHECKING:
@@ -65,20 +68,21 @@ class MambaReconstruction(nn.Module):
         out_channels=2,
         features=[32, 64, 128, 256],
         mamba_config=None,
-        num_iterations=5,
-        **kwargs,
+        num_cascades=5,
+        time_embedding_dim=None,
+        spatial_dims=2,
+        use_complex_conv=False,
+        contrast_emb_dim=None,
     ):
-        """__init__.
-
+        """
         Args:
-            in_channels (Any): Description.
-            out_channels (Any): Description.
-            features (Any): Description.
-            mamba_config (Any): Description.
-            num_iterations (Any): Description.
+            time_embedding_dim (Any): Forwarded to MambaUNet.
+            spatial_dims (Any): Forwarded to MambaUNet.
+            use_complex_conv (Any): Forwarded to MambaUNet.
+            contrast_emb_dim (Any): Forwarded to MambaUNet.
         """
         super().__init__()
-        self.num_iterations = num_iterations
+        self.num_iterations = num_cascades
 
         # Backbone: Operates in Image Space
         # Mamba is excellent at global context (anatomy), not spectral features.
@@ -87,7 +91,10 @@ class MambaReconstruction(nn.Module):
             out_channels=out_channels,
             features=features,
             mamba_config=mamba_config,
-            **kwargs,
+            spatial_dims=spatial_dims,
+            use_complex_conv=use_complex_conv,
+            time_embedding_dim=time_embedding_dim,
+            contrast_emb_dim=contrast_emb_dim,
         )
 
         # Physics: Operates in K-Space
@@ -128,6 +135,7 @@ class MambaReconstruction(nn.Module):
         return x
 
 
+@builds_layers_lazily("_ssm_mod_proj is built on the first forward")
 class MambaLayer2D(nn.Module):
     """Wraps MambaBlock for 2D inputs [B, C, H, W].
 
@@ -262,22 +270,7 @@ class MambaLayer2D(nn.Module):
                 from the bridge's B_proj, C_proj, and Δ_proj outputs.
 
         Returns:
-            Output tensor [B, C, H, W].
-
-        forward method for MambaLayer2D.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            emb (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            ssm_override (SSMParameters | None): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Output tensor [B, C, H, W]."""
         B, C, H, W = x.shape
 
         # Time embedding injection (add to input features)
@@ -348,18 +341,13 @@ class MambaUNet(GradCheckpointingMixin, nn.Module):
         spatial_dims: int = 2,  # Unused, compat arg
         use_complex_conv: bool = False,
         time_embedding_dim: int | None = None,
+        contrast_emb_dim: int | None = None,
         **kwargs,
     ):
-        """__init__.
-
+        """
         Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            features (list[int]): Description.
-            mamba_config (dict): Description.
-            spatial_dims (int): Description.
-            use_complex_conv (bool): Description.
-            time_embedding_dim (int | None): Description.
+            contrast_emb_dim (int | None): Width of the ``contrast_emb`` the cold-diffusion
+                generator passes; projected onto the time embedding when it differs.
         """
         super().__init__()
         self.in_channels = in_channels
@@ -391,6 +379,12 @@ class MambaUNet(GradCheckpointingMixin, nn.Module):
                 nn.SiLU(),
                 nn.Linear(time_embedding_dim * 4, time_embedding_dim),
             )
+        self.contrast_proj: nn.Module | None = None
+        if contrast_emb_dim is not None:
+            if time_embedding_dim is None:
+                raise ValueError("MambaUNet: contrast_emb_dim needs time_embedding_dim to fuse into.")
+            if contrast_emb_dim != time_embedding_dim:
+                self.contrast_proj = nn.Linear(contrast_emb_dim, time_embedding_dim)
 
         if use_complex_conv:
             from spectramr.models.layers.complex_conv import ComplexConv2d
@@ -496,14 +490,6 @@ class MambaUNet(GradCheckpointingMixin, nn.Module):
             self.final_conv = nn.Conv2d(features[0], out_channels, kernel_size=1)
 
     def _make_layer(self, in_c, out_c):
-        """_make_layer.
-
-        Args:
-            in_c (Any): Description.
-            out_c (Any): Description.
-        Returns:
-            Any: Description.
-        """
         if self.use_complex_conv:
             # Complex Block
             return TimeAwareSequential(
@@ -535,6 +521,21 @@ class MambaUNet(GradCheckpointingMixin, nn.Module):
                 nn.LeakyReLU(0.2),
             )
 
+    def _fuse_contrast(self, emb: torch.Tensor | None, contrast_emb: object) -> torch.Tensor | None:
+        """Add the generator's contrast embedding onto the time embedding every block reads."""
+        if contrast_emb is None:
+            return emb
+        if not isinstance(contrast_emb, torch.Tensor) or self.time_embedding_dim is None:
+            raise ValueError("MambaUNet received contrast_emb but was built without a time embedding.")
+        if self.contrast_proj is not None and contrast_emb.shape[-1] == self.contrast_proj.in_features:
+            contrast_emb = self.contrast_proj(contrast_emb)
+        if contrast_emb.shape[-1] != self.time_embedding_dim:
+            raise ValueError(
+                f"contrast_emb width {contrast_emb.shape[-1]} != MambaUNet's time embedding "
+                f"{self.time_embedding_dim}; pass contrast_emb_dim at construction."
+            )
+        return fuse_contrast_embedding(emb, contrast_emb, owner="MambaUNet")
+
     def forward(
         self,
         x: torch.Tensor,
@@ -553,32 +554,17 @@ class MambaUNet(GradCheckpointingMixin, nn.Module):
                 Each element conditions one Mamba layer (encoder layers first,
                 then decoder layers). If the list is shorter than the number
                 of Mamba layers, remaining layers run with default weights.
-            **kwargs: Additional kwargs (ignored).
+            **kwargs: ``contrast_emb`` [B, D] is fused into the time embedding; others ignored.
 
         Returns:
-            Reconstructed output [B, C_out, H, W].
-
-        forward method for MambaUNet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            time (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            timesteps (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            ssm_params (list[SSMParameters] | None): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Reconstructed output [B, C_out, H, W]."""
         emb = None
         if self.time_mlp is not None:
             t = timesteps if timesteps is not None else time
             if t is not None:
                 t_emb = self._get_sinusoidal_embedding(t, self.time_embedding_dim)
                 emb = self.time_mlp(t_emb)
+        emb = self._fuse_contrast(emb, kwargs.get("contrast_emb"))
 
         # Track which SSM param index to use
         ssm_idx = 0
@@ -651,8 +637,7 @@ class MambaUNet(GradCheckpointingMixin, nn.Module):
 
         device = timesteps.device
         half_dim = dim // 2
-        emb = torch.log(torch.tensor(10000.0)) / (half_dim - 1)
-        emb = torch.exp(torch.arange(half_dim, device=device) * -emb)
+        emb = private_sinusoid_frequencies(half_dim, device)
         emb = timesteps[:, None] * emb[None, :]
         emb = torch.cat([torch.sin(emb), torch.cos(emb)], dim=-1)
         return emb
@@ -666,12 +651,6 @@ class CSMMambaLayer(nn.Module):
     """
 
     def __init__(self, channels: int, time_embedding_dim: int | None = None, **mamba_kwargs):
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            time_embedding_dim (int | None): Description.
-        """
         super().__init__()
         self.norm = nn.LayerNorm(channels)
         # We can share weights across directions or use separate ones.
@@ -694,27 +673,6 @@ class CSMMambaLayer(nn.Module):
             self.time_proj = nn.Sequential(nn.SiLU(), nn.Linear(time_embedding_dim, channels))
 
     def forward(self, x: torch.Tensor, emb: torch.Tensor | None = None) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            emb (torch.Tensor | None): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for CSMMambaLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            emb (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         B, C, H, W = x.shape
 
         # Time embedding injection
@@ -788,14 +746,6 @@ class MambaUNet_v2(MambaUNet):
     """
 
     def _make_layer(self, in_c, out_c):
-        """_make_layer.
-
-        Args:
-            in_c (Any): Description.
-            out_c (Any): Description.
-        Returns:
-            Any: Description.
-        """
         return TimeAwareSequential(
             nn.Conv2d(in_c, out_c, kernel_size=3, padding=1),
             nn.InstanceNorm2d(out_c),
@@ -806,7 +756,19 @@ class MambaUNet_v2(MambaUNet):
             nn.LeakyReLU(0.2),
         )
 
-    def __init__(self, *args, **kwargs):
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        features: list[int] | None = None,
+        mamba_config: dict | None = None,
+        spatial_dims: int = 2,
+        use_complex_conv: bool = False,
+        time_embedding_dim: int | None = None,
+        contrast_emb_dim: int | None = None,
+    ):
+        if features is None:
+            features = [32, 64, 128, 256]
         # We need to override init to use our _make_layer inside the super().__init__
         # But MambaUNet sets bottleneck in __init__.
         # So we must override __init__ mostly to set the bottleneck to use CSM.
@@ -817,7 +779,16 @@ class MambaUNet_v2(MambaUNet):
         # So we must replace self.bottleneck AFTER super().__init__.
 
         """__init__."""
-        super().__init__(*args, **kwargs)
+        super().__init__(
+            in_channels,
+            out_channels,
+            features=features,
+            mamba_config=mamba_config,
+            spatial_dims=spatial_dims,
+            use_complex_conv=use_complex_conv,
+            time_embedding_dim=time_embedding_dim,
+            contrast_emb_dim=contrast_emb_dim,
+        )
 
         # Replace bottleneck
         self.bottleneck = CSMMambaLayer(

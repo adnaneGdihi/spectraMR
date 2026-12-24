@@ -7,13 +7,13 @@ strategy and the selectors share one reader.
 
 from __future__ import annotations
 
-import json
 import logging
 import random
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from spectramr.data.index.paired_partition import base_contrast
 from spectramr.data.reference_volume import (
     is_nifti_path,
     load_reference_volume,
@@ -29,11 +29,13 @@ from spectramr.infrastructure.physics.quality_descriptors import read_spacing_mm
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "acquisition_and_weighting",
     "acquisition_of_path",
     "contrast_matches",
     "hq_source_paths",
     "load_reference_volume",
     "manifest_records",
+    "pair_weighting",
     "record_path",
     "ref_spacing_mm",
     "select_paths",
@@ -42,72 +44,55 @@ __all__ = [
 
 
 def manifest_records(manifest_path: Path | str) -> list[dict[str, Any]]:
-    """Manifest records, or RAISE. See :func:`cohort_volume_paths` on tolerance."""
-    from spectramr.data.split_leakage import read_manifest_records
+    """The records of a manifest v1 (one crate read), or RAISE (missing, a pickle, not v1).
 
-    records = read_manifest_records(manifest_path)
-    if records is None:
-        raise FileNotFoundError(
-            f"manifest {manifest_path!r} is missing or unreadable. Manifests are "
-            "gitignored and never rsynced -- regenerate it on the cluster with the "
-            "committed generator (scripts/data/build_mrixfields2026_manifest.py)."
-        )
-    return records
+    Their ``primary_path`` and ``target_path`` are absolute: the crate joins them onto the
+    manifest's root. See :func:`cohort_volume_paths` on tolerance.
+    """
+    from spectramr.data.index.manifest_v1 import read_v1
+
+    return read_v1(manifest_path, knob="quality_matching manifest").records
 
 
-#: Keys holding a path usable AS IS (the paired manifests).
+#: Record keys holding a loadable path, in the order they are tried.
 ABSOLUTE_PATH_KEYS = ("primary_path", "path", "file", "image")
-#: Keys holding a FRAGMENT that must be joined to the manifest's data_root
-#: (the cluster inventory manifests).
-RELATIVE_PATH_KEYS = ("relative_path", "filename")
 
 
 def contrast_matches(record: dict[str, Any], contrast: str | None) -> bool:
-    """Case-insensitive contrast filter; generators spell ``T1w``/``T1W`` and YAMLs ``t1w``."""
-    return contrast is None or str(record.get("contrast", "")).casefold() == contrast.casefold()
+    """Contrast filter on the base name: any case, field tag ignored (``t1w`` keeps ``T1w_64mT``)."""
+    return contrast is None or base_contrast(record.get("contrast", "")) == base_contrast(contrast)
 
 
-def manifest_root(manifest_path: Path | str) -> str | None:
-    """The manifest's own declared ``data_root``, if it has one.
-
-    ``regenerate_cluster_manifests.py`` and ``build_mrixfields2026_manifest.py`` store
-    paths RELATIVE to a root recorded at the top of the document. Ignoring that root
-    leaves you holding a bare filename.
-    """
-    try:
-        payload = json.loads(Path(manifest_path).read_text())
-    except (OSError, ValueError):
-        return None
-    if isinstance(payload, dict) and payload.get("data_root"):
-        return str(payload["data_root"])
-    return None
+#: The BIDS ``acq-`` entity of the high-field side of a field pair (owner ruling 2026-12-17);
+#: the low-field side is the plain acquisition (no entity). A localizer, a low-res or any other
+#: acquisition never pairs.
+HIGH_FIELD_ACQ = "highres"
 
 
-def record_path(record: dict[str, Any], root: str | None = None) -> str | None:
-    """A loadable path for one record.
+def acquisition_and_weighting(contrast: str) -> tuple[str | None, str]:
+    """``(acq entity, weighting)`` of a contrast name: ``acq-highres_T2w_3T`` -> ``("highres", "T2W")``."""
+    parts = base_contrast(contrast).split("_")
+    acq = [p.removeprefix("ACQ-").lower() for p in parts if p.startswith("ACQ-")]
+    weighting = "_".join(p for p in parts if not p.startswith("ACQ-"))
+    return "_".join(acq) or None, weighting
 
-    The cluster inventory manifests emit ``relative_path`` / ``filename`` plus a
-    top-level ``data_root``; the paired manifests emit a ready ``primary_path``.
 
-    Treating ``filename`` as a path -- which a naive key sweep does, because it looks
-    like one -- yields a bare BASENAME that either fails to open or, far worse, opens
-    a same-named file in the working directory. Hence the two-tier lookup.
+def pair_weighting(record: dict[str, Any], *, high_field: bool) -> str | None:
+    """The weighting ``record`` pairs on as the high- or low-field side, or ``None`` if it never pairs."""
+    acq, weighting = acquisition_and_weighting(record.get("contrast", ""))
+    return weighting if acq == (HIGH_FIELD_ACQ if high_field else None) else None
+
+
+def record_path(record: dict[str, Any]) -> str | None:
+    """A loadable path for one record: its first :data:`ABSOLUTE_PATH_KEYS` value.
+
+    ``relative_path`` is never read: it is the manifest's root-free fragment, and opening it
+    would resolve against the working directory.
     """
     for key in ABSOLUTE_PATH_KEYS:
         value = record.get(key)
         if value:
             return str(value)
-    for key in RELATIVE_PATH_KEYS:
-        value = record.get(key)
-        if value:
-            if root is None:
-                raise ValueError(
-                    f"record carries only the relative key {key!r} ({value!r}) but the "
-                    "manifest declares no data_root, so it cannot be resolved to a "
-                    "loadable path. Regenerate with the committed generator, which "
-                    "writes data_root."
-                )
-            return str(Path(root) / str(value))
     return None
 
 
@@ -124,14 +109,13 @@ def select_paths(
     that matches nothing raises: an empty selection would fit against zero volumes.
     """
     records = manifest_records(manifest_path)
-    root = manifest_root(manifest_path)
     hits = [
         p
         for r in records
         if field_t is None
         or abs(float(r.get("field_strength", float("nan"))) - float(field_t)) <= tol
         if contrast_matches(r, contrast)
-        if (p := record_path(r, root)) is not None
+        if (p := record_path(r)) is not None
     ]
     if not hits:
         raise ValueError(

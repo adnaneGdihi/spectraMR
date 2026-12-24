@@ -68,6 +68,7 @@ import torch.nn.functional as F
 from spectramr.core.metrics.context import MetricContext, resolve_context
 from spectramr.core.metrics.nr_texture import _as_magnitude_2d, _param
 from spectramr.core.metrics.registry import register_metric
+from spectramr.core.quantile import robust_quantile
 from spectramr.infrastructure.physics.model_observer import (
     ChannelizedHotellingObserver,
     gabor_channel_bank,
@@ -95,7 +96,6 @@ def _signal_template(patch: int, radius_frac: float) -> torch.Tensor:
 
 @register_metric(
     "task_based_detectability",
-    aliases=["cho_detectability", "task_detectability"],
     requires_reference=True,
     direction="higher",
 )
@@ -131,9 +131,7 @@ class TaskBasedDetectability:
     def name(self) -> str:
         return "task_based_detectability"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return True
+    higher_is_better = True
 
     def _noise_patches(self, residual: torch.Tensor) -> torch.Tensor | None:
         """Tile ``[B,1,H,W]`` into ``[patch*patch, N]`` noise columns (one per tile)."""
@@ -167,7 +165,7 @@ class TaskBasedDetectability:
 
         # Robust intensity scale -> normalise so signal & noise share one scale
         # (exact rescale-invariance + a well-conditioned absolute ridge).
-        scale = float(torch.quantile(tgt.flatten().abs(), 0.95).item())
+        scale = float(robust_quantile(tgt.flatten().abs(), 0.95).item())
         if not math.isfinite(scale) or scale <= 0:
             scale = float(tgt.abs().mean().item())
         if scale <= 0:

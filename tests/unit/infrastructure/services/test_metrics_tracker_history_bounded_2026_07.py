@@ -4,7 +4,7 @@ metric must survive eviction.
 The per-stream ``training_history`` / ``validation_history`` / ``inference_history``
 lists grew without bound — a run logging every step accumulated one dict per
 call for the whole run (unbounded RSS), and ``get_best_metrics`` rescanned the
-entire list on every call. They are now bounded deques, and best-metric tracking
+entire list on every call. They are now bounded ``collections.deque`` objects, and best-metric tracking
 is INCREMENTAL so a best value is not lost when its record is evicted from the
 bounded window.
 """
@@ -33,7 +33,7 @@ def _log_training(tracker: MetricsTracker, *, step: int, **quality) -> None:
 
 
 def test_history_is_bounded_deque(tmp_path):
-    tracker = MetricsTracker(output_dir=str(tmp_path), history_maxlen=5)
+    tracker = MetricsTracker(output_dir=str(tmp_path), history_maxlen=5, device="cpu")
     assert isinstance(tracker.training_history, deque)
     assert tracker.training_history.maxlen == 5
 
@@ -49,7 +49,7 @@ def test_history_is_bounded_deque(tmp_path):
 def test_best_metric_survives_eviction(tmp_path):
     """The best PSNR occurred early and was evicted from the bounded window, but
     the incremental tracker must still report it."""
-    tracker = MetricsTracker(output_dir=str(tmp_path), history_maxlen=3)
+    tracker = MetricsTracker(output_dir=str(tmp_path), history_maxlen=3, device="cpu")
 
     _log_training(tracker, step=0, psnr=42.0)  # best, will be evicted
     for i in range(1, 10):
@@ -63,7 +63,7 @@ def test_best_metric_survives_eviction(tmp_path):
 
 
 def test_lower_is_better_running_best(tmp_path):
-    tracker = MetricsTracker(output_dir=str(tmp_path), history_maxlen=3)
+    tracker = MetricsTracker(output_dir=str(tmp_path), history_maxlen=3, device="cpu")
     for i, nmse in enumerate([0.5, 0.05, 0.4, 0.3, 0.2, 0.25]):
         _log_training(tracker, step=i, nmse=nmse)
     # nmse is lower-is-better; the 0.05 (evicted) must remain the best.

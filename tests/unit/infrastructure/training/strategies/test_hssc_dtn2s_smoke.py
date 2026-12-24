@@ -18,6 +18,7 @@ import torch
 
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
 from spectramr.infrastructure.physics.hermitian import is_hermitian
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.dtn2s_strategy import DTN2SStrategy
 from spectramr.infrastructure.training.strategies.hssc_strategy import HSSCStrategy
 from spectramr.infrastructure.training.strategy_factory import TrainingStrategyFactory
@@ -46,9 +47,9 @@ class TestHSSCHelpers:
     def test_hermitian_projection_idempotent(self) -> None:
         # Symmetric tensor stays symmetric; one-shot projection of an
         # arbitrary tensor produces a Hermitian-symmetric output.
-        from types import SimpleNamespace
         # Construct without __init__ to skip BaseTrainingStrategy DI plumbing
         s = HSSCStrategy.__new__(HSSCStrategy)
+        s.loop_state = LoopState()
         torch.manual_seed(0)
         x = torch.complex(torch.randn(1, 1, 16, 16), torch.randn(1, 1, 16, 16))
         x_h = s._hermitian_project(x)
@@ -60,6 +61,7 @@ class TestHSSCHelpers:
         # #2408: with the (N - j) mod N partner the projection is x -> Re x, so a
         # real image passes unchanged (the flip pairing zeroed r1 + r2 = N/2).
         s = HSSCStrategy.__new__(HSSCStrategy)
+        s.loop_state = LoopState()
         torch.manual_seed(2)
         x = torch.complex(torch.randn(1, 1, *size), torch.randn(1, 1, *size))
         x_proj = ifft2c(s._hermitian_project(fft2c(x)))
@@ -67,6 +69,7 @@ class TestHSSCHelpers:
 
     def test_data_consistency_inside_mask_exact(self) -> None:
         s = HSSCStrategy.__new__(HSSCStrategy)
+        s.loop_state = LoopState()
         torch.manual_seed(1)
         k_obs = torch.complex(torch.randn(1, 1, 8, 8), torch.randn(1, 1, 8, 8))
         k_hat = torch.complex(torch.randn(1, 1, 8, 8), torch.randn(1, 1, 8, 8))
@@ -111,8 +114,11 @@ class TestHSSCMaskContract:
 
     def _strategy(self):
         s = HSSCStrategy.__new__(HSSCStrategy)
+        s.loop_state = LoopState()
         s.env = SimpleNamespace(generator=_IdentityGen(), losses={})
+        s.config = SimpleNamespace(model=SimpleNamespace(model_kwargs={}), physics=None)
         s.loss_computer = _StubLossComputer()
+        s._target_needs_image_ifft = False  # these targets are already images
         return s
 
     def _kspace(self) -> torch.Tensor:
@@ -159,6 +165,7 @@ class TestDTN2SHelpers:
     def test_resolve_traversals_shape(self) -> None:
         # Skip __init__ (full DI needed); seed cache attrs manually
         s = DTN2SStrategy.__new__(DTN2SStrategy)
+        s.loop_state = LoopState()
         s._phi_a = None
         s._phi_b = None
         s._mask = None

@@ -41,17 +41,6 @@ class GANBalanceManager:
         min_d_loss: float = 0.1,
         max_g_d_ratio: float = 10.0,
     ):
-        """__init__.
-
-        Args:
-            model_type (str): Description.
-            device (torch.device): Description.
-            window_size (int): Description.
-            balance_threshold (float): Description.
-            emergency_threshold (float): Description.
-            min_d_loss (float): Description.
-            max_g_d_ratio (float): Description.
-        """
         self.model_type = model_type.lower()
         self.device = device
         self.window_size = window_size
@@ -99,6 +88,12 @@ class GANBalanceManager:
             self.balance_threshold = 0.1
             self.emergency_threshold = 0.05
 
+        elif "diffusion" in self.model_type:
+            # Before the U-Net branch: a diffusion denoiser is usually named ``diffusion_unet``.
+            self.gradient_clip_norm = 0.1
+            self.d_handicap_factor = 0.8
+            self.noise_injection_strength = 0.01
+
         elif "unet" in self.model_type:
             # U-Net models with standard settings
             self.gradient_clip_norm = 1.0  # Standard clipping
@@ -106,12 +101,6 @@ class GANBalanceManager:
             self.noise_injection_strength = 0.01
             self.balance_threshold = 0.1
             self.emergency_threshold = 0.05
-
-        elif "diffusion" in self.model_type:
-            # Diffusion models have different dynamics
-            self.gradient_clip_norm = 0.1
-            self.d_handicap_factor = 0.8
-            self.noise_injection_strength = 0.01
 
         else:
             # Standard models - still more aggressive than before

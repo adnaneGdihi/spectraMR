@@ -117,8 +117,7 @@ class BiMamba4DBlock(nn.Module):
         return mamba(seq_btl)
 
     def forward(self, x: torch.Tensor, *, sfc_indices: torch.Tensor | None = None) -> torch.Tensor:
-        """Forward.
-
+        """
         Args:
             x: ``[B, C, T, H, W]`` feature tensor.
             sfc_indices: ``[B, T·H·W]`` permutation. Falls back to

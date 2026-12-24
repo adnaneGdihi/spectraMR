@@ -59,14 +59,6 @@ class ConsistencyUNet(nn.Module):
         channel_mults: tuple[int, ...] = (1, 2, 4, 8),
         time_embed_dim: int = 128,
     ) -> None:
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            base_channels (int): Description.
-            channel_mults (tuple[int, ...]): Description.
-            time_embed_dim (int): Description.
-        """
         super().__init__()
 
         # Time embedding
@@ -159,13 +151,6 @@ class ResBlockWithTime(nn.Module):
         out_channels: int,
         time_embed_dim: int,
     ) -> None:
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            time_embed_dim (int): Description.
-        """
         super().__init__()
 
         self.norm1 = nn.GroupNorm(8, in_channels)
@@ -182,27 +167,6 @@ class ResBlockWithTime(nn.Module):
             self.skip = nn.Identity()
 
     def forward(self, x: torch.Tensor, t_emb: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            t_emb (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for ResBlockWithTime.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t_emb (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         h = F.silu(self.norm1(x))
         h = self.conv1(h)
         h = h + self.time_proj(t_emb)[:, :, None, None]
@@ -237,16 +201,6 @@ class ManifoldConstrainedCM(nn.Module):
         in_channels: int = 2,
         hidden_channels: int = 64,
     ) -> None:
-        """__init__.
-
-        Args:
-            student_net (ConsistencyUNet | None): Description.
-            forward_operator (MultiCoilForwardOperator | None): Description.
-            sigma_min (float): Description.
-            sigma_max (float): Description.
-            in_channels (int): Description.
-            hidden_channels (int): Description.
-        """
         super().__init__()
 
         if student_net is None:

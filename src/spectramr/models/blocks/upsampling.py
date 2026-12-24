@@ -26,18 +26,6 @@ class UnifiedUpsampleBlock(nn.Module):
         use_conv: bool = True,
         activation: str = "relu",
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            scale_factor (int): Description.
-            method (str): Description.
-            kernel_size (int): Description.
-            bias (bool): Description.
-            use_conv (bool): Description.
-            activation (str): Description.
-        """
         super().__init__()
         self.scale_factor = scale_factor
         self.method = method
@@ -51,7 +39,9 @@ class UnifiedUpsampleBlock(nn.Module):
         elif activation == "none":
             self.act = nn.Identity()
         else:
-            self.act = nn.ReLU(inplace=True)
+            raise ValueError(
+                f"Unknown activation {activation!r}; expected 'relu', 'leaky' or 'none'."
+            )
 
         # Upsampling method
         if method == "bilinear":
@@ -95,20 +85,7 @@ class UnifiedUpsampleBlock(nn.Module):
             self.conv = nn.Identity()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass through unified upsampling block.
-
-        forward method for UnifiedUpsampleBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass through unified upsampling block."""
         x = self.upsample(x)
         x = self.conv(x)
         x = self.act(x)
@@ -132,17 +109,6 @@ class ResidualUpsampleBlock(nn.Module):
         bias: bool = False,
         use_residual: bool = True,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            scale_factor (int): Description.
-            method (str): Description.
-            kernel_size (int): Description.
-            bias (bool): Description.
-            use_residual (bool): Description.
-        """
         super().__init__()
         self.use_residual = use_residual
 
@@ -173,20 +139,7 @@ class ResidualUpsampleBlock(nn.Module):
             self.residual_upsample = nn.Identity()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass with optional residual connection.
-
-        forward method for ResidualUpsampleBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass with optional residual connection."""
         residual = self.residual_upsample(self.residual_conv(x))
 
         out = self.upsample(x)

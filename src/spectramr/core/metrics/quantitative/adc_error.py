@@ -26,7 +26,6 @@ logger = logging.getLogger(__name__)
 
 @register_metric(
     "adc_mae",
-    aliases=["ADCMeanAbsoluteError", "adc_error"],
     direction="lower",
     workflows=frozenset({Regime.DIFFUSION_WEIGHTED}),
     tasks=frozenset({Task.PARAMETER_MAPPING}),
@@ -47,9 +46,7 @@ class ADCMeanAbsoluteError:
     def name(self) -> str:
         return "adc_mae"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(
         self,

@@ -56,3 +56,17 @@ def test_planted_a_model_without_the_hook_is_an_error() -> None:
 def test_single_process_is_not_judged() -> None:
     _, gan = _strategies()
     assert parallel_layout_defect(_settings(strategy="none", pipeline=1), gan) is None
+
+
+def test_the_pipeline_check_fills_the_model_registry_before_it_reads_it(monkeypatch) -> None:
+    """Config load leaves the registry empty; reading it unfilled would pass any model."""
+    from spectramr.models import init_registry
+
+    calls: list[str] = []
+    monkeypatch.setattr(init_registry, "populate_model_registry", lambda: calls.append("filled"))
+    recon, _ = _strategies()
+    parallel_layout_defect(_settings(pipeline=2), recon)
+    assert calls == ["filled"]
+    calls.clear()
+    parallel_layout_defect(_settings(pipeline=1), recon)
+    assert calls == []

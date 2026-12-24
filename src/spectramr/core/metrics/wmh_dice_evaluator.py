@@ -28,6 +28,8 @@ from typing import Protocol
 
 import torch
 
+from spectramr.core.quantile import robust_quantile
+
 logger = logging.getLogger(__name__)
 
 
@@ -76,7 +78,7 @@ class LazySegmenterAdapter:
             sample = flat
         if sample.numel() == 0:
             return torch.zeros_like(volume)
-        threshold = torch.quantile(sample, self.percentile)
+        threshold = robust_quantile(sample, self.percentile)
         # Use a strict ``>`` only when the threshold sits strictly below
         # the image maximum; otherwise fall back to ``>=`` so a "saturated"
         # bright block (where the top-percentile voxel equals the image

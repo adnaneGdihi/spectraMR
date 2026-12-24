@@ -7,16 +7,18 @@ import types
 import pytest
 import torch
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.recoverability_vib_strategy import (
     RecoverabilityVIBStrategy,
     _kl_rate,
     compute_recoverability_vib_loss,
 )
 from spectramr.models.generators.recoverability_vib_net import RecoverabilityVIBNet
+from tests.utils.weight_table_stub import weight_table
 
 
 def _net() -> RecoverabilityVIBNet:
-    return RecoverabilityVIBNet(width=24, latent_channels=8, n_downsample=2)
+    return RecoverabilityVIBNet(width=24, latent_channels=8, num_downsample=2)
 
 
 def _batch() -> dict:
@@ -134,10 +136,12 @@ def test_warmup_zeroes_rate_pressure_at_iteration_zero() -> None:
     # term contributes nothing), so recon leads before the budget tightens ('recon floor').
     torch.manual_seed(0)
     strat = object.__new__(RecoverabilityVIBStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=_net())
     strat._vib_beta = 0.1
     strat._vib_beta_warmup = 1000
     strat._vib_lambda_recon = 1.0
+    strat._loss_weight_table = weight_table({"l1": strat._vib_lambda_recon})
     out = strat._compute_losses_impl(
         input_batch=_batch(), target_batch=None, epoch=0, iteration=0)
     assert float(out["loss_total"].detach()) == pytest.approx(float(out["loss_recon"]), abs=1e-6)
@@ -166,9 +170,11 @@ def test_compute_losses_accepts_canonical_trainingbatch() -> None:
 
     tb = BatchAdapter.from_dict(_batch())
     strat = object.__new__(RecoverabilityVIBStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=_net())
     strat._vib_beta = 1e-3
     strat._vib_lambda_recon = 1.0
+    strat._loss_weight_table = weight_table({"l1": strat._vib_lambda_recon})
     out = strat._compute_losses_impl(input_batch=tb.input, target_batch=tb.target, epoch=0, batch=tb)
     assert torch.isfinite(out["loss_total"])
 
@@ -178,6 +184,7 @@ def test_compute_losses_rejects_tensor_batch() -> None:
     strat.env = types.SimpleNamespace(generator=_net())
     strat._vib_beta = 1e-3
     strat._vib_lambda_recon = 1.0
+    strat._loss_weight_table = weight_table({"l1": strat._vib_lambda_recon})
     with pytest.raises(ValueError, match="mapping batch"):
         strat._compute_losses_impl(
             input_batch=torch.rand(2, 1, 16, 16), target_batch=torch.rand(2, 1, 16, 16),
@@ -378,3 +385,22 @@ def test_compute_loss_threads_rate_reduction_through() -> None:
     )["rate_nats"]
     # 4*8*8 = 256 latent dims -> the summed rate is 256x the per-dim rate.
     assert float(r_sum) == pytest.approx(float(r_dim) * 256, rel=1e-4)
+
+
+def test_scoring_encodes_the_input_once_and_its_flip_once() -> None:
+    from typing import Any
+
+    torch.manual_seed(0)
+    m = _net().eval()
+    calls: list[int] = []
+    m.encoder.register_forward_hook(lambda *a: calls.append(1))
+    strat: Any = object.__new__(RecoverabilityVIBStrategy)
+    strat.env = types.SimpleNamespace(generator=m)
+    strat.logging_service = None
+    x = torch.rand(2, 1, 32, 32)
+    out = strat._score_recoverability(x)
+    assert len(calls) == 2
+    with torch.no_grad():
+        o1, o2 = m(x), m(torch.flip(x, dims=[-2, -1]))
+    assert out["val_input_sensitivity"] == float((o1 - o2).abs().mean() / o1.abs().mean())
+    assert out["val_recoverability_rate"] == float(_kl_rate(*m.encode(x), "sum"))

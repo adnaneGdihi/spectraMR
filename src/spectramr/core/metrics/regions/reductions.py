@@ -177,7 +177,7 @@ def _ssim_maps(pred: torch.Tensor, target: torch.Tensor) -> dict[str, torch.Tens
     channels = p.size(1)
     if window.shape[0] != channels:
         window = window.expand(channels, 1, ws, ws)
-    return {"ssim": compute_ssim_map(p, t, window, ws, dr)}
+    return {"ssim": compute_ssim_map(p, t, window, dr)}
 
 
 MAP_REDUCERS: Mapping[str, MapReducer] = {

@@ -71,20 +71,11 @@ class UnrolledPhysicsNetwork(nn.Module, IGenerator):
         in_channels: int = 2,
         out_channels: int = 1,  # Not strictly used in unrolled loop output
         operator_type: str = "fft2d",
-        num_iterations: int = 5,
+        num_cascades: int = 5,
         hidden_channels: int = 64,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            operator_type (str): Description.
-            num_iterations (int): Description.
-            hidden_channels (int): Description.
-        """
         super().__init__()
-        self.num_iterations = num_iterations
+        self.num_iterations = num_cascades
         self.in_channels = in_channels
 
         # 1. Regularization Network (The Denoiser)
@@ -109,29 +100,12 @@ class UnrolledPhysicsNetwork(nn.Module, IGenerator):
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "UnrolledPhysicsNetwork"
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return sum(p.numel() for p in self.denoiser.parameters())
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         return input_shape
 
     def forward(
@@ -145,22 +119,7 @@ class UnrolledPhysicsNetwork(nn.Module, IGenerator):
         Args:
             x: Initial estimate (Zero-filled) [B, 2, H, W]
             ref_kspace: Measured k-space [B, C, H, W, 2] (or [B, H, W, 2] single coil)
-            mask: Sampling mask [B, H, W]
-
-        forward method for UnrolledPhysicsNetwork.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            ref_kspace (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            mask: Sampling mask [B, H, W]"""
         # Ensure input is in correct format for denoiser
         current_x = x
 
@@ -245,13 +204,6 @@ class UnrolledPhysicsNetwork(nn.Module, IGenerator):
         return current_x
 
     def generate(self, z: torch.Tensor, **kwargs) -> torch.Tensor:
-        """generate.
-
-        Args:
-            z (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         return self.forward(z, **kwargs)
 
 

@@ -58,22 +58,14 @@ class PatchGANDiscriminator(IDiscriminator, nn.Module):
         self,
         in_channels: int = 1,
         ndf: int = 64,
-        n_layers: int = 3,
-        spectral_norm: bool = True,
+        num_layers: int = 3,
+        use_spectral_norm: bool = True,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            ndf (int): Description.
-            n_layers (int): Description.
-            spectral_norm (bool): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.ndf = ndf
-        self.n_layers = n_layers
-        self.spectral_norm = spectral_norm
+        self.num_layers = num_layers
+        self.spectral_norm = use_spectral_norm
 
         # Build layers
         layers = [
@@ -90,7 +82,7 @@ class PatchGANDiscriminator(IDiscriminator, nn.Module):
         nf_mult = 1
         nf_mult_prev = 1
         n = 1
-        for n in range(1, n_layers):
+        for n in range(1, num_layers):
             nf_mult_prev = nf_mult
             nf_mult = min(2**n, 8)
             layers += [
@@ -107,7 +99,7 @@ class PatchGANDiscriminator(IDiscriminator, nn.Module):
             ]
 
         nf_mult_prev = nf_mult
-        nf_mult = min(2**n_layers, 8)
+        nf_mult = min(2**num_layers, 8)
         layers += [
             self._create_conv_layer(
                 ndf * nf_mult_prev,
@@ -146,28 +138,10 @@ class PatchGANDiscriminator(IDiscriminator, nn.Module):
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "PatchGANDiscriminator"
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass through discriminator.
-
-        forward method for PatchGANDiscriminator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass through discriminator."""
         return self.model(x)
 
     def discriminate(self, x: torch.Tensor, **kwargs) -> torch.Tensor:

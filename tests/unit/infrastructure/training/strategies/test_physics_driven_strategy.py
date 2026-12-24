@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.physics_driven_strategy import (
     PhysicsDrivenTrainingStrategy,
 )
@@ -113,9 +114,8 @@ def test_compute_losses_impl_structure(strategy, mock_env):
         "PD": torch.randn(2, 1, 64, 64),
     }
 
-    with patch("spectramr.models.losses.physics_losses.BlochResidualLoss") as MockLoss:
-        # Account for BlochResidualLoss().to(device) pattern
-        MockLoss.return_value.to.return_value.return_value = torch.tensor(0.5)
+    strategy.dc_layer = None  # a loss-composition test: no mask / measured_kspace in the batch
+    with patch.object(type(strategy), "_build_bloch_loss", return_value=lambda *a: torch.tensor(0.5)):
 
         losses = strategy._compute_losses_impl(
             input_batch, target_batch_5d, epoch=0, batch=full_batch
@@ -201,9 +201,10 @@ def _bloch_ran(strategy, mock_env) -> tuple[bool, float]:
             "ReconstructionTrainingStrategy._compute_losses_impl",
             return_value={"g_total_loss": torch.zeros((), requires_grad=True)},
         ),
-        patch("spectramr.models.losses.physics_losses.BlochResidualLoss") as mock_loss,
+        patch.object(
+            type(strategy), "_build_bloch_loss", return_value=lambda *a: torch.tensor(0.5)
+        ),
     ):
-        mock_loss.return_value.to.return_value.return_value = torch.tensor(0.5)
         losses = strategy._compute_losses_impl(
             torch.randn(2, 3, 64, 64), torch.randn(2, 5, 3, 64, 64), epoch=0, batch=batch
         )
@@ -264,3 +265,132 @@ def test_a_lattice_generator_keeps_the_grid_path(strategy):
     """Only a generator declaring node_source='trajectory' gets the off-grid path."""
     assert strategy._offgrid_path is None
     assert strategy.validation_batch_context(torch.zeros(1), torch.zeros(1), None) is None
+
+
+class _UnitResidual(torch.nn.Module):
+    """A PDE whose residual is 1 everywhere: the unweighted PINN term is exactly 1.0."""
+
+    def compute_residual(self, u, coords):
+        return torch.ones_like(u)
+
+
+def test_a_pinn_step_runs_and_stacks_the_declared_weight_once(mock_env):
+    """All ten PINN arms raised 'declared nowhere' here at step 0."""
+    mock_env.config.physics.pinn.enabled = True
+    mock_env.config.physics.pinn.pde_type = "wave_equation"
+    mock_env.config.losses.image_losses = [{"name": "pinn", "weight": 0.1}]
+    mock_env.config.losses.physics.lambda_bloch_residual = 0.0
+    with (
+        patch("spectramr.infrastructure.physics.field_simulation.B0MapSimulator") as sim,
+        patch("spectramr.infrastructure.physics.pinn.get_pde", return_value=_UnitResidual()),
+    ):
+        sim.return_value.generate_batch.return_value = torch.randn(2, 1, 64, 64)
+        sim.return_value.max_hz = 100.0
+        strategy = PhysicsDrivenTrainingStrategy(env=mock_env, logging_service=MagicMock())
+    strategy.dc_layer = None  # a loss-composition test: no mask / measured_kspace in the batch
+    assert strategy.pinn_module.weight == 1.0
+    applied = strategy.loss_computer._get_loss_weight("pinn", 0, iteration=0)
+
+    losses = strategy._compute_losses_impl(
+        torch.randn(2, 1, 64, 64), torch.randn(2, 1, 64, 64), epoch=0
+    )
+
+    assert float(losses["pinn"]) == pytest.approx(1.0)
+    assert applied == pytest.approx(0.1)
+
+
+def test_validation_offers_the_paired_target_like_training(strategy, mock_env):
+    """B2-5: validation gives a target-consuming generator the same ``target=`` kwarg."""
+    hr = torch.randn(2, 1, 8, 8)
+    kwargs: dict = {}
+    strategy._offer_forward_kwargs(torch.randn(2, 1, 8, 8), kwargs, {"hr": hr})
+    assert kwargs["target"] is hr
+
+
+def test_a_generator_rejecting_b0_map_raises_instead_of_dropping_it(strategy, mock_env):
+    """B2-6: the kwarg-strip retry may not silently drop a declared B0 simulation."""
+
+    class _Gen(torch.nn.Module):
+        def forward(self, x, target=None):
+            return x
+
+    mock_env.generator = _Gen()
+    with pytest.raises(TypeError, match="b0_simulation"):
+        strategy._generate_predictions(torch.randn(2, 1, 8, 8), {}, {"use_dc": False})
+
+
+def test_validation_step_delivers_the_prepared_target_to_a_target_consuming_generator(strategy, mock_env):
+    """Item 22: b0_estimator raises without ``target=``; validation_step itself must offer it."""
+    seen = {}
+
+    class _NeedsTarget(torch.nn.Module):
+        def forward(self, moving, target=None, **kwargs):
+            if target is None:
+                raise ValueError("requires paired (moving_64mT, fixed_3T)")
+            seen["target"] = target
+            return moving + 0 * target
+
+    mock_env.generator = _NeedsTarget()
+    mock_env.config.validation.scoring.recorrupted_inference = None
+    mock_env.config.model.conditioning = None
+    mock_env.config.model.model_domain = "image"
+    mock_env.config.validation.transform = None
+    mock_env.config.validation.scoring.output_transform = None
+    mock_env.config.validation.output_transform = None
+    mock_env.config.validation.loader.chunk_size = None
+    mock_env.config.validation.scoring.coil_manifold_projection = None
+    mock_env.config.validation.scoring.test_time_optimization = None  # else a MagicMock objective
+    strategy._validation_computer = MagicMock(compute=lambda *a, **k: {"psnr": torch.tensor(1.0)})
+    mock_env.config.training.tall_sr = None
+    # The Bloch objective needs a T1/T2 batch; this test is about target delivery to the forward.
+    strategy._compute_losses = lambda *a, **k: ({"g_total_loss": torch.tensor(0.0)}, {})
+    strategy.dc_layer = None  # checks target delivery, not DC: the batch carries no mask / measured_kspace
+    x, y = torch.randn(2, 1, 8, 8), torch.randn(2, 1, 8, 8)
+    strategy.validation_step(x, y, batch_data=None)
+    assert torch.equal(seen["target"], y)
+
+
+def test_offer_forward_kwargs_accepts_a_plain_callable_generator():
+    from types import SimpleNamespace
+
+    class _Gen:
+        def __call__(self, x):
+            return x
+
+    strategy = PhysicsDrivenTrainingStrategy.__new__(PhysicsDrivenTrainingStrategy)
+    strategy.loop_state = LoopState()
+    strategy.env = SimpleNamespace(generator=_Gen())
+    strategy.device = torch.device("cpu")
+    kwargs = {"target": torch.zeros(1)}
+    strategy._offer_forward_kwargs(torch.zeros(1, 1, 4, 4), kwargs, None)
+    assert "target" not in kwargs
+
+
+def _bloch_built_with(**kwargs):
+    from types import SimpleNamespace
+
+    from spectramr.config.schemas.loss import LossComponentConfig, LossConfigSchema
+    from spectramr.infrastructure.training.strategies.physics_driven_strategy import (
+        PhysicsDrivenTrainingStrategy,
+    )
+
+    s = object.__new__(PhysicsDrivenTrainingStrategy)
+    s.device = torch.device("cpu")
+    entry = LossComponentConfig(name="bloch_residual", weight=0.7, kwargs=kwargs)
+    s.config = SimpleNamespace(
+        losses=LossConfigSchema(policy={"output_domain": "kspace"}, kspace_losses=[entry])
+    )
+    return s._build_bloch_loss()
+
+
+def test_bloch_entry_kwargs_reach_the_built_loss() -> None:
+    from spectramr.infrastructure.training.strategies.physics_driven_strategy import (
+        PhysicsDrivenTrainingStrategy,
+    )
+
+    assert "bloch_residual" in PhysicsDrivenTrainingStrategy.routed_loss_kwargs
+    built = _bloch_built_with(dt=2e-3, gamma=1.0)
+    assert (built.dt, built.gamma) == (2e-3, 1.0)
+    assert _bloch_built_with().dt == 1e-3
+    with pytest.raises(Exception, match="bogus"):
+        _bloch_built_with(bogus=1)

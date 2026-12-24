@@ -1,15 +1,20 @@
-"""Dataset wrapper that fires the SFC/fMRI/MRF batch-key transforms.
+"""Dataset wrapper that attaches the SFC/conformal/fMRI/MRF batch keys through
+``spectramr_io.SfcKeysCore``.
 
-Slots into :meth:`spectramr.infrastructure.builders.directors.data_pipeline_director
-.DataPipelineDirector._apply_optional_wrappers` whenever any of the
-``data.expose_*`` flags is set. The wrapper itself is a thin
-:class:`torch.utils.data.Dataset` delegate that calls
-:func:`attach_conformal_jacobian` / :func:`attach_cortex_flatten_grid` /
-:func:`attach_glm_design_matrix` / :func:`attach_scanner_id` after
-the inner ``__getitem__``.
+Wraps a dataset whenever any of the ``data.expose_*`` flags is set. After the inner ``__getitem__`` the core attaches, in place:
 
-Each transform no-ops when the upstream dataset already supplies the
-key, so the wrapper is safe to stack on top of any base dataset.
+- ``conformal_jacobian``: an existing tensor is kept, else ``_conformal_jacobian_override`` is
+  assigned; with neither it raises, because an identity Jacobian would silently turn the
+  conformal data-consistency projection into the plain one.
+- ``cortex_flatten_grid``: ``_cortex_flatten_grid_override``, else an identity ``(B, 64, 64, 2)``
+  grid in ``[-1, 1]`` in the reference tensor's dtype and device.
+- ``design_matrix``: ``_design_matrix_override``, else a ``(B, glm_design_n_timepoints)``
+  regressor with every eighth TR active.
+- ``scanner_id`` / ``site_id``: int64 stable (blake2b) hashes of per-sample ``scanner``/``vendor``
+  or ``site``/``site_id`` labels, else 0; an existing tensor is kept.
+- ``field_strength``: per-sample values, else ``field_strength_default``, else left absent.
+
+The reference tensor is the first of ``image``/``input``/``target``. An unknown option raises.
 """
 
 from __future__ import annotations
@@ -18,18 +23,12 @@ from typing import Any
 
 from torch.utils.data import Dataset
 
-from spectramr.data.transforms.sfc_conformal_fmri_keys import (
-    attach_conformal_jacobian,
-    attach_cortex_flatten_grid,
-    attach_field_strength,
-    attach_glm_design_matrix,
-    attach_scanner_id,
-    attach_site_id,
-)
+from spectramr.core import native_extension
+from spectramr.data.volume_map import ForwardsVolumeMap
 
 
-class SFCConformalFMRIKeysWrapper(Dataset):
-    """Wrap a base dataset to fire the SFC/conformal/fMRI/MRF transforms."""
+class SFCConformalFMRIKeysWrapper(ForwardsVolumeMap, Dataset):
+    """Wrap a base dataset so every dict sample gets the declared SFC/fMRI/MRF keys."""
 
     def __init__(
         self,
@@ -46,20 +45,17 @@ class SFCConformalFMRIKeysWrapper(Dataset):
     ) -> None:
         super().__init__()
         self.inner = inner
-        self._expose_jac = expose_conformal_jacobian
-        self._expose_grid = expose_cortex_flatten_grid
-        self._expose_design = expose_glm_design_matrix
-        self._expose_scanner = expose_scanner_id
-        self._expose_site = expose_site_id
-        self._expose_field_strength = expose_field_strength
-        self._field_strength_default = field_strength_default
-        self._glm_n = glm_design_n_timepoints
-        # Per-instance cache for the sample-INVARIANT populated tensors (identity
-        # Jacobian / flatten grid / GLM regressor). These depend only on
-        # shape/config and are read-only downstream, so caching them by shape and
-        # sharing across samples avoids rebuilding them every __getitem__.
-        # backlog_wasted_compute_audit_2026_05_29 SFC-1/2/3.
-        self._key_cache: dict = {}
+        native = native_extension.extension_for("data.expose_* keys", ("SfcKeysCore",))
+        self._keys = native.SfcKeysCore(
+            conformal_jacobian=expose_conformal_jacobian,
+            cortex_flatten_grid=expose_cortex_flatten_grid,
+            glm_design_matrix=expose_glm_design_matrix,
+            scanner_id=expose_scanner_id,
+            site_id=expose_site_id,
+            field_strength=expose_field_strength,
+            field_strength_default=field_strength_default,
+            glm_design_n_timepoints=glm_design_n_timepoints,
+        )
 
     def __len__(self) -> int:
         return len(self.inner)  # type: ignore[arg-type]
@@ -67,24 +63,9 @@ class SFCConformalFMRIKeysWrapper(Dataset):
     def __getitem__(self, idx: int) -> dict[str, Any]:
         sample = self.inner[idx]
         if not isinstance(sample, dict):
-            # Fall back: skip wrapping non-dict samples (some legacy
-            # datasets return tuples). The audit warns when the strategy
-            # needs the key — there's nothing for the wrapper to do
-            # here without a dict payload.
+            # Tuple-returning datasets carry no keys to attach; a strategy that needs one raises.
             return sample
-        if self._expose_jac:
-            attach_conformal_jacobian(sample, cache=self._key_cache)
-        if self._expose_grid:
-            attach_cortex_flatten_grid(sample, cache=self._key_cache)
-        if self._expose_design:
-            attach_glm_design_matrix(sample, n_timepoints=self._glm_n, cache=self._key_cache)
-        if self._expose_scanner:
-            attach_scanner_id(sample)
-        if self._expose_site:
-            attach_site_id(sample)
-        if self._expose_field_strength:
-            attach_field_strength(sample, default=self._field_strength_default)
-        return sample
+        return self._keys(sample)
 
 
 __all__ = ["SFCConformalFMRIKeysWrapper"]

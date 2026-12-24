@@ -9,6 +9,7 @@ filter narrows at low field.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
@@ -78,12 +79,18 @@ def compute_field_wiener_loss(
 class FieldWienerStrategy(ReconstructionTrainingStrategy):
     """Train the field-dependent spectral Wiener restorer (B-2.7)."""
 
+    reads_raw_batch_target = True
+
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities, paradigm="field_wiener", workflows=None
+    )
+
     #: Loss ownership (mrixfields review 2026-09-03): folds the builder's other declared entries (calls the fold or the parent path).
     inline_losses: ClassVar[frozenset[str] | None] = frozenset({"l1"})
     folds_image_losses: ClassVar[bool | None] = True
 
     def _setup_strategy_specific_components(self) -> None:
-        self._verify_strategy_config(expected_modes=("field_wiener", "reconstruction"))
+        self._verify_strategy_config()
         cfg = getattr(self.config.training, "field_wiener", None)
         self._fw_lambda_l1 = self._declared_inline_l1_weight()
         self._fw_source_field = (
@@ -114,7 +121,7 @@ class FieldWienerStrategy(ReconstructionTrainingStrategy):
         out = compute_field_wiener_loss(
             self.env.generator,
             batch,
-            lambda_l1=getattr(self, "_fw_lambda_l1", 1.0),
+            lambda_l1=self._live_loss_weight("l1"),
             source_field=getattr(self, "_fw_source_field", None),
         )
         # Loss-SSOT seam: fold declarative image losses (hfen/ms_ssim/sobel_edge) onto

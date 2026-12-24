@@ -12,36 +12,40 @@ the loss scores ``F S x_hat`` against the multi-coil measurement.
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
 
+from spectramr.core.memory_budget_declared import ComputeBudget
 from spectramr.infrastructure.physics.coil_noise_fit import sigma_from_kspace_batch
-from spectramr.infrastructure.physics.coil_sensitivity import coil_support
-from spectramr.infrastructure.training.strategies.loss_folding import declared_loss_weights
-from spectramr.infrastructure.physics.multicoil_ei_operator import (
-    MulticoilEIOperator,
-    interleaved_to_complex,
-)
+from spectramr.infrastructure.physics.coil_noise_model import injection_coil_factor
+from spectramr.infrastructure.physics.multicoil_ei_operator import interleaved_to_complex
 from spectramr.infrastructure.training.builders.environment import TrainingEnvironment
-from spectramr.infrastructure.training.strategies.equivariant_imaging_band import batch_support
-from spectramr.infrastructure.training.strategies.equivariant_imaging_ops import (
-    scoring_transform,
-    zero_filled_context_metrics,
-    zero_filled_metrics,
-)
+from spectramr.infrastructure.training.strategies.loss_folding import declared_loss_weights
 from spectramr.infrastructure.training.strategies.reconstruction import (
     ReconstructionTrainingStrategy,
 )
-from spectramr.infrastructure.training.strategies.rng_streams import rank_seeded_generator
+from spectramr.infrastructure.training.strategies.rng_streams import (
+    strategy_generator,
+)
 from spectramr.infrastructure.training.strategies.robust_ssdu import (
     context_metric_kspace,
     image_of,
     inject_noisier_kspace,
-    kspace_of,
-    noisier2noise_correct,
-    robust_loss_weights,
     split_acquired_mask,
+)
+from spectramr.infrastructure.training.strategies.ssdu_objective import (
+    DEFAULT_SPLIT_OPTIONS,
+    check_loss_pairing,
+    split_options,
+    split_record,
+    ssdu_objective,
+)
+from spectramr.infrastructure.training.strategies.ssdu_validation import (
+    ssdu_validation_forward,
+    ssdu_validation_loss,
+    ssdu_zero_filled_metrics,
 )
 
 logger = logging.getLogger(__name__)
@@ -49,28 +53,21 @@ logger = logging.getLogger(__name__)
 __all__ = ["SSDUReconstructionStrategy", "inject_noisier_kspace", "split_acquired_mask"]
 
 
-def _committed_coil_factor() -> torch.Tensor:
-    """Cholesky factor of the committed M4Raw coil covariance, scaled to trace C.
-
-    Only the shape is used: the level comes from sigma (declared or fitted), and
-    the trace normalisation keeps the mean per-coil injected power at sigma^2.
-    """
-    from spectramr.infrastructure.physics.m4raw_noise import single_repetition_covariance
-
-    cov = single_repetition_covariance(dtype=torch.complex128)
-    coils = cov.shape[0]
-    shape = cov * (coils / cov.diagonal().real.sum())
-    return torch.linalg.cholesky(shape).to(torch.complex64)
-
 class SSDUReconstructionStrategy(ReconstructionTrainingStrategy):
     """Reference-free reconstruction via SSDU k-space self-supervision."""
 
-    #: Loss ownership (issue #1918). Iterates env.losses but the loop body is `if "ssdu" in name`:
-    #: every declared image loss whose name lacks that substring is SKIPPED. The
-    #: textual route marker cannot see the filter, so the flag -- not the pin --
-    #: is what records that this strategy folds only its own ssdu terms.
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities,
+        paradigm="ssdu",
+        workflows=None,
+        compute_budget=ComputeBudget(activation_graphs_path="training.ssdu.num_masks"),
+    )
+
+    #: Only losses whose name contains "ssdu" are folded; the textual route marker cannot
+    #: see that filter, so this flag is what records it (issue #1918).
     inline_losses: ClassVar[frozenset[str]] = frozenset()
     folds_image_losses: ClassVar[bool] = False
+    folded_loss_lists: ClassVar[frozenset[str] | None] = frozenset({"kspace_losses"})
     #: The network predicts an image against a k-space target; the mixin's baseline
     #: would grade the k-space input with the arm's asymmetric transform.
     _owns_zero_filled_baseline: ClassVar[bool] = True
@@ -83,6 +80,7 @@ class SSDUReconstructionStrategy(ReconstructionTrainingStrategy):
     checkpointed_streams: ClassVar[tuple[str, ...]] = ("_rng",)
     #: Schema default, on the class so an instance built without ``__init__`` reads it.
     score_structural_zeros: bool = False
+    split_options: dict[str, Any] = DEFAULT_SPLIT_OPTIONS
     _split_seed: int = 0
     # The validation forward reads y from the context (``_measurement``).
     validation_reads_context_measurement = True
@@ -94,9 +92,7 @@ class SSDUReconstructionStrategy(ReconstructionTrainingStrategy):
         **kwargs: Any,
     ) -> None:
         super().__init__(env=env, device=device, **kwargs)
-        # Typed SSDUTrainingConfigSchema (frozen, extra="forbid"); read the
-        # validated fields directly so a renamed/missing field raises instead
-        # of silently reverting to the default (pitfall #15).
+        # Read the typed schema's fields directly so a missing one raises (pitfall #15).
         cfg = getattr(self.config.training, "ssdu", None) if self.config.training else None
         if cfg is None:
             raise ValueError(
@@ -105,57 +101,50 @@ class SSDUReconstructionStrategy(ReconstructionTrainingStrategy):
             )
         self.theta_fraction = float(cfg.theta_fraction)
         self.num_masks = int(cfg.num_masks)
-        if self.num_masks != 1:
-            raise ValueError(
-                f"ssdu.num_masks={self.num_masks}: multi-mask SSDU needs one network forward "
-                "per (Lambda, Theta) split; this step runs one, so every later Theta overlaps "
-                "the input Lambda and the loss rewards copying input lines. Use num_masks: 1."
-            )
+        check_loss_pairing(self.num_masks, getattr(getattr(self, "env", None), "losses", None) or {})
+        self.split_options = split_options(cfg, self.config)
         seed = self._split_seed = int(cfg.split_seed)
         self.noisier2noise = bool(cfg.noisier2noise_correction)
         self.noise_std = cfg.noise_std_estimate
         self.noise_model = str(cfg.noise_model)
         self.noise_covariance = str(cfg.noise_covariance)
-        self._coil_factor = _committed_coil_factor() if self.noise_covariance == "committed_m4raw" else None
+        self._coil_factor = injection_coil_factor(self.noise_covariance)
         self.noise_std_source = str(cfg.noise_std_source)
         self.n_coils = int(cfg.n_coils)
         self.alpha = float(cfg.alpha)
         self.score_structural_zeros = bool(cfg.score_structural_zeros)
 
-        # The 'robust_ssdu' key advertises the Noisier2Noise correction; refuse
-        # the contradiction of selecting it with the correction off (pitfall #16).
-        training_mode = str(getattr(self.config.training, "training_mode", "") or "").lower()
+        # 'robust_ssdu' advertises the Noisier2Noise correction: refuse it with the correction off.
+        from spectramr.infrastructure.training.strategy_factory import declared_strategy_key
+
+        training_mode = declared_strategy_key(self.config)
         if training_mode == "robust_ssdu" and not self.noisier2noise:
             raise ValueError(
-                "training_mode 'robust_ssdu' requires "
+                "strategy 'robust_ssdu' requires "
                 "ssdu.noisier2noise_correction=true; use 'ssdu' for vanilla SSDU."
             )
 
         # One stream per rank, carried through the checkpoint (rng_streams).
-        self._rng = rank_seeded_generator(seed)
+        self._rng = strategy_generator("strategy_split", "ssdu", seed)
         logger.info(
             "SSDUReconstructionStrategy: theta_fraction=%.3g, num_masks=%d, split_seed=%d, "
             "robust=%s, alpha=%.3g, sigma_source=%s, n_coils=%d, score_structural_zeros=%s",
             *(self.theta_fraction, self.num_masks, seed, self.noisier2noise, self.alpha),
             *(self.noise_std_source, self.n_coils, self.score_structural_zeros),
         )
+        logger.info("SSDU split as applied: %s", split_record(self))
+
+    def _snapshot_context(self) -> dict[str, Any]:
+        return {**super()._snapshot_context(), "ssdu_split": split_record(self)}
 
     def _setup_strategy_specific_components(self) -> None:
         # Accept the SSDU mode in addition to the recon-family modes.
-        self._verify_strategy_config(
-            expected_modes=(
-                "reconstruction",
-                "mae_pretraining",
-                "volumetric",
-                "self_supervised_reconstruction",
-                "ssdu",
-                "robust_ssdu",
-            )
-        )
+        self._verify_strategy_config()
         if self.logging_service:
             self._log_config_features(self.logging_service)
 
-    def builds_own_model_input(self) -> bool:
+    @classmethod
+    def builds_own_model_input_for(cls, config: Any) -> bool:
         """The network is handed ``A^H y``, never the loader's coil channels (#2240)."""
         return True
 
@@ -209,7 +198,7 @@ class SSDUReconstructionStrategy(ReconstructionTrainingStrategy):
         return lr_image, forward_kwargs, bc
 
     def _ssdu_weights(self) -> dict[str, float]:
-        """Declared loss weights, resolved once (the loss-weight SSOT)."""
+        """Declared loss weights as set up (the names; the step reads the live weight)."""
         weights = getattr(self, "_ssdu_weights_cache", None)
         if weights is None:
             weights = self._ssdu_weights_cache = declared_loss_weights(self.config)
@@ -224,10 +213,8 @@ class SSDUReconstructionStrategy(ReconstructionTrainingStrategy):
     ) -> torch.Tensor:
         """``sigma_n``: declared, or fitted per slice from the coil null space."""
         if self.noise_std_source == "self_calibrated":
-            # The measurement is undersampled, so the fit is cut to the ACS band
-            # and corrected by its sampled fraction (PAPER.md 6.3 of the n2n
-            # cohort); the legacy whole-support read is low by sqrt(f) and high
-            # from aliasing. One value per slice, broadcast over coils and pixels.
+            # Undersampled measurement: fit on the ACS band, corrected by its sampled
+            # fraction (PAPER.md 6.3); one value per slice, broadcast over coils and pixels.
             sigma = sigma_from_kspace_batch(y, maps, support_policy="acs", acquired=acquired)
             return sigma.view(-1, *([1] * (y.dim() - 1)))
         return torch.as_tensor(float(self.noise_std), dtype=y.real.dtype, device=y.device)
@@ -246,108 +233,37 @@ class SSDUReconstructionStrategy(ReconstructionTrainingStrategy):
 
     def _validation_loss(
         self,
-        raw_prediction: torch.Tensor,
+        input_batch: torch.Tensor,
         target_batch: torch.Tensor,
+        prediction: torch.Tensor,
         batch_context: dict[str, Any],
         batch_data: Any,
-    ) -> torch.Tensor | None:
-        """The training objective on the validation measurement: a held-out split of Omega.
-
-        A fresh generator per batch draws the same split on every pass, so the curve
-        moves only with the weights. The scored forward is the split one, not the
-        full-Omega prediction the metrics grade.
-        """
-        if batch_context.get("measured_kspace") is None or batch_context.get("mask") is None:
-            return None
-        generator = torch.Generator(device=self._rng.device).manual_seed(self._split_seed)
-        return self._ssdu_objective(batch_context, target_batch, generator, batch_data)["loss"]
+    ) -> torch.Tensor:
+        """The training objective on the validation measurement, a held-out split of Omega."""
+        return ssdu_validation_loss(self, target_batch, batch_context, batch_data)
 
     def _ssdu_objective(
         self,
         batch_context: dict[str, Any],
         target_batch: torch.Tensor,
-        generator: torch.Generator,
+        generator: torch.Generator | None,
         batch: Any,
         *,
         declare_input: bool = False,
+        split_generators: Any = None,
+        noise_generators: Any = None,
     ) -> dict[str, torch.Tensor]:
         """Split, (corrupt,) reconstruct and score: the one owner of the SSDU loss."""
-        y, acquired, maps = self._measurement(batch_context)
-
-        # ``num_masks`` independent splits; the network reconstructs from the first
-        # Lambda and ``multi_mask_ssdu`` scores every Theta.
-        splits = [
-            split_acquired_mask(acquired, theta_fraction=self.theta_fraction, generator=generator)
-            for _ in range(max(1, self.num_masks))
-        ]
-        lam, theta = splits[0]
-        mask_dtype = y.real.dtype
-        if self.noisier2noise:
-            # Eq. 25: corrupt, then split. The loss covers all of Omega (Eq. 26),
-            # weighted (1+a^2)/a^2 on Lambda (Eq. 35).
-            noisy = inject_noisier_kspace(
-                y,
-                acquired,
-                self.alpha * self._sigma(y, maps, acquired),
-                generator=generator,
-                coil_factor=self._coil_factor,
-            )
-            network_kspace = noisy * lam.to(mask_dtype)
-            loss_mask = acquired
-            loss_weights: torch.Tensor | None = robust_loss_weights(lam, acquired, self.alpha)
-        else:
-            network_kspace = y * lam.to(mask_dtype)
-            loss_mask, loss_weights = theta, None
-            if self.score_structural_zeros:
-                # y is zero off the acquired band by construction, so these are scored without a reference.
-                zeros = ~batch_support(batch, acquired)
-                splits = [(lm, t.bool() | zeros) for lm, t in splits]
-                loss_mask = splits[0][1]
-
-        lr_image, forward_kwargs, bc = self._network(batch_context, network_kspace, lam, maps)
-        if declare_input:
-            self._declare_model_input(
-                {"model_input_image": lr_image},
-                extra={"model_input_key": "model_input_image"},
-                in_kspace_keys=set(),
-            )
-        hr_fakes, _ = self._generate_predictions(lr_image, forward_kwargs, bc)
-
-        env_losses: dict[str, Any] = (getattr(self.env, "losses", None) or {}) if self.env else {}
-        theta_masks = [loss_mask] if self.noisier2noise else [t for (_, t) in splits]
-        context = {
-            "target_kspace": y,
-            "theta_mask": loss_mask,
-            "theta_masks": theta_masks,
-            "loss_weights": loss_weights,
-            "coil_sensitivities": maps,
-        }
-        prediction = interleaved_to_complex(hr_fakes)
-        total = hr_fakes.new_zeros(())
-        components: dict[str, torch.Tensor] = {}
-        ran_ssdu = False
-        weights = self._ssdu_weights()
-        for name, loss_fn in env_losses.items():
-            if "ssdu" in name:
-                if name not in weights:
-                    raise ValueError(
-                        f"the SSDU loss {name!r} was built but the loss-weight table has "
-                        f"no entry for it ({sorted(weights)})."
-                    )
-                # At its declared weight (non-negotiable 8); it used to be ignored.
-                val = weights[name] * loss_fn(prediction, target_batch, context=context)
-                total = total + val
-                components[f"loss_{name}"] = val
-                ran_ssdu = True
-        if not ran_ssdu:
-            raise ValueError(
-                "SSDU strategy requires an 'ssdu' or 'multi_mask_ssdu' loss in "
-                "config.objectives -- none was built. (pitfall #9: no silent fallback.)"
-            )
-
-        result: dict[str, torch.Tensor] = {"g_total_loss": total, "loss": total}
-        result.update(components)
-        return result
+        return ssdu_objective(
+            self,
+            batch_context,
+            target_batch,
+            generator,
+            batch,
+            declare_input=declare_input,
+            split_generators=split_generators,
+            noise_generators=noise_generators,
+        )
 
     def validation_step(
         self,
@@ -369,49 +285,15 @@ class SSDUReconstructionStrategy(ReconstructionTrainingStrategy):
             input_batch, target_batch, batch_data=batch_data, batch_context=context, **kwargs
         )
         if metrics and context is not None:
-            _, acquired, maps = self._measurement(context)
-            operator = (
-                MulticoilEIOperator(maps, acquired, where="in the SSDU validation batch")
-                if maps is not None
-                else None
-            )
-            metrics.update(
-                zero_filled_metrics(
-                    self.validation_metrics_computer,
-                    context,
-                    target_batch,
-                    operator,
-                    self._ZF_BASELINE_METRICS,
-                    transform=scoring_transform(self.config),
-                    batch_data=batch_data,
-                )
-            )
-            metrics.update(
-                zero_filled_context_metrics(
-                    self.validation_metrics_computer, context, target_batch, operator, batch_data
-                )
-            )
+            metrics.update(ssdu_zero_filled_metrics(self, context, target_batch, batch_data))
         return metrics
 
     def _context_metric_prediction(self, raw: torch.Tensor, batch_context: dict[str, Any]):
         return context_metric_kspace(raw, self._measurement(batch_context)[2]), "kspace"
 
     def _validation_forward(
-        self,
-        input_batch: torch.Tensor,
-        batch_context: dict[str, Any],
-        **kwargs: Any,
+        self, input_batch: torch.Tensor, batch_context: dict[str, Any], **kwargs: Any
     ) -> torch.Tensor:
         r"""``f(A^H y)`` with DC on the acquired lines, Noisier2Noise-corrected on
         :math:`\Omega` under Robust SSDU (Eq. 36) and brought back to an image."""
-        y, acquired, maps = self._measurement(batch_context)
-        lr_image, forward_kwargs, bc = self._network(
-            batch_context, y, acquired, maps, validation=True
-        )
-        lr_image = self._apply_input_conditioning(lr_image, bc)
-        image = self.env.generator(lr_image, **forward_kwargs)
-        if self.noisier2noise:
-            corrected = noisier2noise_correct(kspace_of(image, maps), y, acquired, self.alpha)
-            image = image_of(corrected, maps, None)
-        # F S x_hat is blind where S = 0, so the network's image there is unidentified.
-        return image if maps is None else image * coil_support(maps).to(image.real.dtype)
+        return ssdu_validation_forward(self, input_batch, batch_context, **kwargs)

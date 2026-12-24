@@ -25,14 +25,6 @@ class DiffusionPrior(nn.Module):
         num_inference_steps: int = 50,
         guidance_scale: float = 1.0,
     ):
-        """__init__.
-
-        Args:
-            diffusion_model (nn.Module): Description.
-            noise_scheduler (Callable): Description.
-            num_inference_steps (int): Description.
-            guidance_scale (float): Description.
-        """
         super().__init__()
         self.diffusion_model = diffusion_model
         self.noise_scheduler = noise_scheduler
@@ -112,17 +104,13 @@ class DiffusionPrior(nn.Module):
 
 class DataConsistency(nn.Module):
     """Data consistency module for reconstruction."""
+    IS_PHYSICS_MODULE: ClassVar[bool] = True
+
 
     #: Recorded as a ``post`` stage of the debug snapshot (``snapshot.hooks``).
     snapshot_stage: ClassVar[str] = "post"
 
     def __init__(self, forward_operator: Callable, lambda_dc: float = 1.0):
-        """__init__.
-
-        Args:
-            forward_operator (Callable): Description.
-            lambda_dc (float): Description.
-        """
         super().__init__()
         self.forward_operator = forward_operator
         self.lambda_dc = lambda_dc
@@ -141,22 +129,7 @@ class DataConsistency(nn.Module):
             mask: Optional sampling mask [B, 1, H, W]
 
         Returns:
-            Data-consistent reconstruction [B, C, H, W]
-
-        forward method for DataConsistency.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            y (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Data-consistent reconstruction [B, C, H, W]"""
         # Forward model: x -> k-space
         x_k = self.forward_operator(x)  # FFT or NUFFT
 
@@ -185,14 +158,6 @@ class PnPReconstruction(nn.Module):
         num_iterations: int = 10,
         lambda_reg: float = 0.1,
     ):
-        """__init__.
-
-        Args:
-            diffusion_prior (DiffusionPrior): Description.
-            data_consistency (DataConsistency): Description.
-            num_iterations (int): Description.
-            lambda_reg (float): Description.
-        """
         super().__init__()
         self.diffusion_prior = diffusion_prior
         self.data_consistency = data_consistency
@@ -284,15 +249,6 @@ class REDReconstruction(nn.Module):
         lambda_reg: float = 0.1,
         noise_level: float = 0.1,
     ):
-        """__init__.
-
-        Args:
-            denoiser (Callable): Description.
-            data_consistency (DataConsistency): Description.
-            num_iterations (int): Description.
-            lambda_reg (float): Description.
-            noise_level (float): Description.
-        """
         super().__init__()
         self.denoiser = denoiser
         self.data_consistency = data_consistency
@@ -348,15 +304,6 @@ class DiffusionPosteriorSampling(nn.Module):
         num_posterior_steps: int = 100,
         eta: float = 0.5,
     ):
-        """__init__.
-
-        Args:
-            diffusion_model (nn.Module): Description.
-            noise_scheduler (Callable): Description.
-            measurement_operator (Callable): Description.
-            num_posterior_steps (int): Description.
-            eta (float): Description.
-        """
         super().__init__()
         self.diffusion_model = diffusion_model
         self.noise_scheduler = noise_scheduler
@@ -501,50 +448,74 @@ class ReconstructionWithDiffusionPrior(nn.Module):
         diffusion_model: nn.Module | None = None,
         noise_scheduler: Callable | None = None,
         forward_operator: Callable | None = None,
-        **kwargs,
+        num_inference_steps: int | None = None,
+        guidance_scale: float | None = None,
+        num_iterations: int | None = None,
+        lambda_reg: float | None = None,
+        noise_level: float | None = None,
+        num_posterior_steps: int | None = None,
+        eta: float | None = None,
     ):
-        """__init__.
-
+        """
         Args:
-            method (str): Description.
-            diffusion_model (Optional[nn.Module]): Description.
-            noise_scheduler (Optional[Callable]): Description.
-            forward_operator (Optional[Callable]): Description.
+            method (str): "pnp", "red" or "posterior".
+            num_inference_steps, guidance_scale: ``pnp`` prior options.
+            num_iterations, lambda_reg: ``pnp`` and ``red`` solver options.
+            noise_level: ``red`` denoiser noise.
+            num_posterior_steps, eta: ``posterior`` sampler options.
+                ``None`` leaves the child's own default; setting one the method does
+                not read raises.
         """
         super().__init__()
         self.method = method
 
+        given = {
+            "num_inference_steps": num_inference_steps,
+            "guidance_scale": guidance_scale,
+            "num_iterations": num_iterations,
+            "lambda_reg": lambda_reg,
+            "noise_level": noise_level,
+            "num_posterior_steps": num_posterior_steps,
+            "eta": eta,
+        }
+        prior_keys = ("num_inference_steps", "guidance_scale")
+        reads = {
+            "pnp": (*prior_keys, "num_iterations", "lambda_reg"),
+            "red": ("num_iterations", "lambda_reg", "noise_level"),
+            "posterior": ("num_posterior_steps", "eta"),
+        }
+        if method not in reads:
+            raise ValueError(f"Unknown reconstruction method: {method}")
+        unread = sorted(k for k, v in given.items() if v is not None and k not in reads[method])
+        if unread:
+            raise ValueError(
+                f"diffusion_reconstruction method={method!r} does not read {unread}; "
+                f"it reads {list(reads[method])}."
+            )
+        options = {k: v for k, v in given.items() if v is not None}
+
         if method == "pnp":
-            # Filter kwargs for DiffusionPrior
-            prior_kwargs = {
-                k: v for k, v in kwargs.items() if k in ["num_inference_steps", "guidance_scale"]
-            }
-            diffusion_prior = DiffusionPrior(diffusion_model, noise_scheduler, **prior_kwargs)
+            diffusion_prior = DiffusionPrior(
+                diffusion_model,
+                noise_scheduler,
+                **{k: v for k, v in options.items() if k in prior_keys},
+            )
             data_consistency = DataConsistency(forward_operator)
             self.reconstructor = PnPReconstruction(
                 diffusion_prior,
                 data_consistency,
-                **kwargs,
+                **{k: v for k, v in options.items() if k not in prior_keys},
             )
-
         elif method == "red":
             data_consistency = DataConsistency(forward_operator)
-            self.reconstructor = REDReconstruction(
-                diffusion_model,
-                data_consistency,
-                **kwargs,
-            )
-
-        elif method == "posterior":
+            self.reconstructor = REDReconstruction(diffusion_model, data_consistency, **options)
+        else:
             self.reconstructor = DiffusionPosteriorSampling(
                 diffusion_model,
                 noise_scheduler,
                 forward_operator,
-                **kwargs,
+                **options,
             )
-
-        else:
-            raise ValueError(f"Unknown reconstruction method: {method}")
 
     def forward(
         self,

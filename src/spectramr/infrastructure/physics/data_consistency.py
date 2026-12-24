@@ -13,11 +13,19 @@ from typing import ClassVar
 import torch
 from torch import nn
 
-from spectramr.data.transforms.normalization import compress_kspace_log, decompress_kspace_log
-from spectramr.infrastructure.physics.dc_mask import align_dc_mask
-from spectramr.infrastructure.physics.dc_settings import SUPPORTED_NOISE_TYPES
+from spectramr.core.rank_select import argsort
+from spectramr.data.normalization.kspace_log import compress_kspace_log, decompress_kspace_log
+from spectramr.infrastructure.physics.dc_mask import align_dc_mask, target_channels
+from spectramr.infrastructure.physics.dc_settings import (  # noqa: F401 -- re-exported "no DC" owner
+    DISABLED_DC_METHOD,
+    DISABLED_DC_SPELLINGS,
+    SUPPORTED_NOISE_TYPES,
+    canonical_dc_method,
+    is_disabled_dc_method,
+)
 
 from .fft_ops import _to_complex, fft2c, ifft2c
+from .residual_disc import project_residual
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +40,8 @@ logger = logging.getLogger(__name__)
 #: ``noise_adaptive`` is a closed-form Wiener/SNR trust layer (``NoiseAdaptiveDataConsistency``)
 #: that sets the measurement trust per k-space bin from its measured SNR; ``noise_adjusted``
 #: (``NoiseAdjustedDataConsistency``) sets one trust per sample from its noise level.
+#: ``whitened_guard`` (``WhitenedGuardDataConsistency``) blends nothing: it clamps each
+#: whitened channel of the measured residual to ``guard_radius`` committed-noise sigmas.
 VALID_DC_METHODS: frozenset[str] = frozenset(
     {
         "hard",
@@ -42,8 +52,14 @@ VALID_DC_METHODS: frozenset[str] = frozenset(
         "target_aware_fsdc",
         "noise_adaptive",
         "wiener_gain",
+        "whitened_guard",
     }
 )
+
+#: Methods that enforce off-grid trajectory samples (``nufft_data_consistency``); valid
+#: only on a process that ``degrades_off_grid``, where every grid method is refused.
+OFF_GRID_DC_METHODS: frozenset[str] = frozenset({"nufft_sample"})
+
 
 #: A measured coefficient below this fraction of its sample's peak power is
 #: zero-padding, not a measurement: exact zeros return from the log1p round trip
@@ -67,6 +83,15 @@ def _linear(x: torch.Tensor, log_scaled: bool) -> torch.Tensor:
 def _compressed(x: torch.Tensor, log_scaled: bool) -> torch.Tensor:
     """Inverse of :func:`_linear`."""
     return compress_kspace_log(x, channel_dim=1) if log_scaled else x
+
+
+def _median_to_mean(num_coils: int) -> float:
+    """Median over mean of a ``C``-coil average of exponential noise power (Gamma(C, 1/C)).
+
+    ln 2 = 0.693 at C=1; the series is within 1e-3 of the exact median there.
+    """
+    c = float(max(int(num_coils), 1))
+    return 1.0 - 1.0 / (3.0 * c) + 8.0 / (405.0 * c**2) + 184.0 / (25515.0 * c**3)
 
 
 def _validate_noise_type(noise_type: str, owner: str) -> str:
@@ -100,6 +125,8 @@ class NoiseSimulatingDataConsistency(nn.Module):
     r"""
     Physics-Informed Data Consistency Layer with Realistic Noise Simulation.
     """
+    IS_PHYSICS_MODULE: ClassVar[bool] = True
+
 
     #: Recorded as a ``post`` stage of the debug snapshot (``snapshot.hooks``).
     snapshot_stage: ClassVar[str] = "post"
@@ -111,14 +138,6 @@ class NoiseSimulatingDataConsistency(nn.Module):
         noise_type: str = "gaussian",
         noise_lvl: float | None = None,
     ):
-        """__init__.
-
-        Args:
-            train_noise_level (float): Description.
-            eval_noise_level (float): Description.
-            noise_type (str): Description.
-            noise_lvl (float | None): Description.
-        """
         super().__init__()
         if noise_lvl is not None:
             train_noise_level = noise_lvl
@@ -131,30 +150,6 @@ class NoiseSimulatingDataConsistency(nn.Module):
 
     def forward(self, predicted_img, measured_kspace, mask):
         # 1. Transform estimate to k-space
-        """forward.
-
-        Args:
-            predicted_img (Any): Description.
-            measured_kspace (Any): Description.
-            mask (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for NoiseSimulatingDataConsistency.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            predicted_img (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            measured_kspace (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
-        """
         if not torch.is_complex(predicted_img) and predicted_img.shape[1] % 2 == 0:
             # Interleaved parsing
             real = predicted_img[:, 0::2, ...]
@@ -203,13 +198,6 @@ class NoiseSimulatingDataConsistency(nn.Module):
         return image_out
 
     def _add_realistic_noise(self, kspace: torch.Tensor) -> torch.Tensor:
-        """_add_realistic_noise.
-
-        Args:
-            kspace (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         noise_std = self.train_noise_level if self.training else self.eval_noise_level
         if noise_std == 0.0:
             return kspace
@@ -221,14 +209,22 @@ from .implementations.fft_operator import MultiCoilFFTOperator
 
 
 class AdaptiveDataConsistency(nn.Module):
-    """Adaptive Data Consistency with learnable noise weighting."""
+    """Adaptive Data Consistency with learnable noise weighting.
+
+    Args:
+        log_scaled: Whether the k-space received is ``log1p``-compressed; the blend
+            is then computed on linear k-space and the result recompressed, like
+            the other blend-based layers.
+    """
+    IS_PHYSICS_MODULE: ClassVar[bool] = True
+
 
     #: Recorded as a ``post`` stage of the debug snapshot (``snapshot.hooks``).
     snapshot_stage: ClassVar[str] = "post"
 
-    def __init__(self):
-        """__init__."""
+    def __init__(self, log_scaled: bool = False):
         super().__init__()
+        self.log_scaled = _require_bool(log_scaled, type(self).__name__)
         self.noise_estimator = nn.Sequential(
             nn.Conv2d(1, 16, kernel_size=3, padding=1),
             nn.ReLU(inplace=True),
@@ -237,7 +233,7 @@ class AdaptiveDataConsistency(nn.Module):
             nn.Conv2d(16, 1, kernel_size=1),
             nn.Sigmoid(),
         )
-        self.mc_operator = MultiCoilFFTOperator(normalized=True, center=True)
+        self.mc_operator = MultiCoilFFTOperator()
 
     def forward(
         self,
@@ -245,7 +241,7 @@ class AdaptiveDataConsistency(nn.Module):
         measured_kspace: torch.Tensor | None = None,
         mask: torch.Tensor | None = None,
         sensitivity_maps: torch.Tensor | None = None,
-        is_kspace_domain: bool = False,
+        is_kspace_domain: bool | None = None,
         acs_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Apply adaptive data consistency.
@@ -267,30 +263,12 @@ class AdaptiveDataConsistency(nn.Module):
 
         Returns:
             Data-consistent tensor in the same domain as *img_pred*.
-
-        forward method for AdaptiveDataConsistency.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            img_pred (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            measured_kspace (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            sensitivity_maps (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            is_kspace_domain (bool): Expected input tensor.
-            acs_mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
         """
         if measured_kspace is None or mask is None:
             return img_pred
 
         # Auto-detect k-space domain when not explicitly set
-        if not is_kspace_domain:
+        if is_kspace_domain is None:
             is_kspace_domain = (
                 not torch.is_complex(img_pred)
                 and img_pred.ndim == 4
@@ -301,6 +279,11 @@ class AdaptiveDataConsistency(nn.Module):
                 and measured_kspace.shape[1] == img_pred.shape[1]
             )
 
+        if self.log_scaled and not is_kspace_domain:
+            raise ValueError(f"{type(self).__name__} with log_scaled=True acts on k-space only.")
+        compressed_input = img_pred
+        img_pred = _linear(img_pred, self.log_scaled)
+        measured_kspace = _linear(measured_kspace, self.log_scaled)
         is_complex_input = torch.is_complex(img_pred)
 
         # Convert prediction to complex
@@ -343,11 +326,11 @@ class AdaptiveDataConsistency(nn.Module):
         # Convert back to output domain
         if is_kspace_domain:
             # Stay in k-space — no IFFT needed
-            if is_complex_input:
-                return k_out
-            elif img_pred.shape[1] % 2 == 0:
-                return torch.stack([k_out.real, k_out.imag], dim=2).flatten(1, 2)
-            return k_out.real
+            if not is_complex_input:
+                if img_pred.shape[1] % 2 != 0:
+                    return k_out.real
+                k_out = torch.stack([k_out.real, k_out.imag], dim=2).flatten(1, 2)
+            return _compressed(k_out, self.log_scaled).to(compressed_input.dtype)
 
         # Image-domain output path
         if sensitivity_maps is not None:
@@ -364,6 +347,8 @@ class AdaptiveDataConsistency(nn.Module):
 
 class SimpleDataConsistency(AdaptiveDataConsistency):
     """Backward compatibility wrapper."""
+    IS_PHYSICS_MODULE: ClassVar[bool] = True
+
 
     def __init__(
         self,
@@ -374,15 +359,6 @@ class SimpleDataConsistency(AdaptiveDataConsistency):
         noise_type: str = "gaussian",
         **kwargs,
     ):
-        """__init__.
-
-        Args:
-            weight (float): Description.
-            method (str): Description.
-            train_noise_level (float): Description.
-            eval_noise_level (float): Description.
-            noise_type (str): Description.
-        """
         super(AdaptiveDataConsistency, self).__init__()
         self.weight = nn.Parameter(torch.tensor(float(weight)))
         self.method = method
@@ -399,27 +375,15 @@ class SimpleDataConsistency(AdaptiveDataConsistency):
         measured_kspace=None,
         mask=None,
         kspace_obs=None,
-        is_kspace_domain=False,
+        is_kspace_domain=None,
         acs_mask=None,
     ):
-        """forward.
-
-        Args:
-            img_pred (Any): Description.
-            measured_kspace (Any): Description.
-            mask (Any): Description.
-            kspace_obs (Any): Description.
-            is_kspace_domain (Any): Description.
-            acs_mask (Any): Description.
-        Returns:
-            Any: Description.
-        """
         if kspace_obs is not None and measured_kspace is None:
             measured_kspace = kspace_obs
         if measured_kspace is None or mask is None:
             return img_pred
 
-        if not is_kspace_domain:
+        if is_kspace_domain is None:
             is_kspace_domain = (
                 not torch.is_complex(img_pred)
                 and img_pred.ndim == 4
@@ -498,13 +462,6 @@ class SimpleDataConsistency(AdaptiveDataConsistency):
         return x_out.real
 
     def _add_realistic_noise(self, kspace: torch.Tensor) -> torch.Tensor:
-        """_add_realistic_noise.
-
-        Args:
-            kspace (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         noise_std = self.train_noise_level if self.training else self.eval_noise_level
         if noise_std == 0.0:
             return kspace
@@ -514,6 +471,8 @@ class SimpleDataConsistency(AdaptiveDataConsistency):
 
 class HardDataConsistency(nn.Module):
     """Hard Data Consistency Layer."""
+    IS_PHYSICS_MODULE: ClassVar[bool] = True
+
 
     #: Recorded as a ``post`` stage of the debug snapshot (``snapshot.hooks``).
     snapshot_stage: ClassVar[str] = "post"
@@ -526,11 +485,8 @@ class HardDataConsistency(nn.Module):
         eval_noise_level=0.0,
         noise_type="gaussian",
     ):
-        """__init__.
-
+        """
         Args:
-            mask (Any): Description.
-            kspace_obs (Any): Description.
             train_noise_level: Acquisition-noise std added to the measurement
                 before it is pinned. **0.0** -- hard DC holds the measurement and
                 nothing else, which is the contract its name states and the one
@@ -541,7 +497,6 @@ class HardDataConsistency(nn.Module):
             eval_noise_level: As above. Non-zero at eval also contradicts the
                 ``sampler_sigma: 0.0`` determinism every cohort arm declares
                 (#1689).
-            noise_type (Any): Description.
         """
         super().__init__()
         self.register_buffer("mask", mask)
@@ -561,38 +516,13 @@ class HardDataConsistency(nn.Module):
         kspace_obs=None,
         mask=None,
         measured_kspace=None,
-        is_kspace_domain=False,
+        is_kspace_domain=None,
         acs_mask=None,
     ):
-        """forward.
-
+        """
         Args:
-            reconstruction (Any): Description.
-            kspace_obs (Any): Description.
-            mask (Any): Description.
-            measured_kspace (Any): Description.
-            is_kspace_domain (Any): Description.
-            acs_mask (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for HardDataConsistency.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            reconstruction (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            kspace_obs (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            measured_kspace (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            is_kspace_domain (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            acs_mask (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
+            is_kspace_domain: ``True`` k-space, ``False`` image; ``None`` infers
+                k-space from an even real channel count.
         """
         if measured_kspace is not None and kspace_obs is None:
             kspace_obs = measured_kspace
@@ -603,7 +533,7 @@ class HardDataConsistency(nn.Module):
 
         kspace_obs = self._add_realistic_noise(kspace_obs)
 
-        if not is_kspace_domain:
+        if is_kspace_domain is None:
             is_kspace_domain = (
                 not torch.is_complex(reconstruction)
                 and reconstruction.ndim == 4
@@ -613,11 +543,8 @@ class HardDataConsistency(nn.Module):
         if is_kspace_domain:
             while mask.dim() < reconstruction.dim():
                 mask = mask.unsqueeze(1)
-            mask_num = mask.float()
-            if mask_num.shape[1] > reconstruction.shape[1]:
-                mask_num = mask_num[:, : reconstruction.shape[1], ...]
-            if kspace_obs.shape[1] > reconstruction.shape[1]:
-                kspace_obs = kspace_obs[:, : reconstruction.shape[1], ...]
+            mask_num = self._coefficient_mask(mask, reconstruction)
+            kspace_obs = target_channels(kspace_obs, reconstruction.shape[1])
 
             result = (1.0 - mask_num) * reconstruction + mask_num * kspace_obs
             return result
@@ -641,9 +568,7 @@ class HardDataConsistency(nn.Module):
 
         while mask.dim() < k_pred.dim():
             mask = mask.unsqueeze(1)
-        mask_num = mask.float()
-        if mask_num.shape[1] > k_pred.shape[1]:
-            mask_num = mask_num[:, : k_pred.shape[1], ...]
+        mask_num = align_dc_mask(mask, k_pred.shape[1]).float()
         if kspace_obs.shape[1] > k_pred.shape[1]:
             kspace_obs = kspace_obs[:, : k_pred.shape[1], ...]
 
@@ -657,14 +582,24 @@ class HardDataConsistency(nn.Module):
                 img_fused = img_fused.abs()
         return img_fused
 
-    def _add_realistic_noise(self, kspace):
-        """_add_realistic_noise.
+    @staticmethod
+    def _coefficient_mask(mask: torch.Tensor, reconstruction: torch.Tensor) -> torch.Tensor:
+        """The mask per complex coefficient, laid out like ``reconstruction``.
 
-        Args:
-            kspace (Any): Description.
-        Returns:
-            Any: Description.
+        A coefficient is observed as a whole, so an interleaved ``[R0, I0, ...]``
+        input gets the same mask on both halves of each coil (``align_dc_mask``).
         """
+        if torch.is_complex(reconstruction):
+            return align_dc_mask(mask, reconstruction.shape[1]).float()
+        channels = reconstruction.shape[1]
+        if channels % 2:
+            return mask.float()[:, :channels] if mask.shape[1] > channels else mask.float()
+        coil_mask = align_dc_mask(mask, channels // 2).float()
+        if coil_mask.shape[1] == 1:
+            return coil_mask
+        return coil_mask.repeat_interleave(2, dim=1)
+
+    def _add_realistic_noise(self, kspace):
         noise_std = self.train_noise_level if self.training else self.eval_noise_level
         if noise_std == 0.0:
             return kspace
@@ -674,6 +609,8 @@ class HardDataConsistency(nn.Module):
 
 class SoftDataConsistency(nn.Module):
     """Soft Data Consistency Layer."""
+    IS_PHYSICS_MODULE: ClassVar[bool] = True
+
 
     #: Recorded as a ``post`` stage of the debug snapshot (``snapshot.hooks``).
     snapshot_stage: ClassVar[str] = "post"
@@ -710,37 +647,9 @@ class SoftDataConsistency(nn.Module):
         measured_kspace,
         mask,
         acs_mask=None,
-        is_kspace_domain=False,
+        is_kspace_domain=None,
     ):
-        """forward.
-
-        Args:
-            predicted_img (Any): Description.
-            measured_kspace (Any): Description.
-            mask (Any): Description.
-            acs_mask (Any): Description.
-            is_kspace_domain (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for SoftDataConsistency.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            predicted_img (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            measured_kspace (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            acs_mask (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            is_kspace_domain (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
-        """
-        if not is_kspace_domain:
+        if is_kspace_domain is None:
             is_kspace_domain = (
                 not torch.is_complex(predicted_img)
                 and predicted_img.ndim == 4
@@ -780,8 +689,14 @@ class SoftDataConsistency(nn.Module):
         while mask.dim() < k_pred.dim():
             mask = mask.unsqueeze(1)
         mask_real = mask.real if torch.is_complex(mask) else mask
-        if mask_real.ndim == 4 and mask_real.shape[1] > k_pred.shape[1]:
-            mask_real = mask_real[:, : k_pred.shape[1], ...]
+        if mask_real.ndim == 4 and mask_real.shape[1] == 2 * k_pred.shape[1]:
+            # Real-stacked (R0, I0, R1, I1, ...) like the k-space: coil c is channel 2c.
+            mask_real = mask_real[:, 0::2, ...]
+        elif mask_real.ndim == 4 and mask_real.shape[1] not in (1, k_pred.shape[1]):
+            raise ValueError(
+                f"SoftDataConsistency mask has {mask_real.shape[1]} channels for "
+                f"{k_pred.shape[1]} complex coils; expected 1, {k_pred.shape[1]} or {2 * k_pred.shape[1]}."
+            )
 
         lam = self.lam
         num = k_pred + lam * measured_kspace * mask_real
@@ -824,7 +739,8 @@ class NoiseAdaptiveDataConsistency(nn.Module):
 
     ``sigma^2`` defaults to a self-contained robust estimate: the median power of
     the outermost ``noise_support_frac`` of each sample's *measured* bins, ranked
-    by radius (see ``estimate_noise_variance``); an explicit ``noise_sigma`` (a
+    by radius, rescaled to the mean noise power (see ``estimate_noise_variance``);
+    an explicit ``noise_sigma`` (a
     noise standard deviation, e.g. from M4Raw rep-variance) overrides it.
 
     Boundedness: ``lam in [0, 1)`` makes ``k_new`` a convex combination of ``y`` and
@@ -834,6 +750,8 @@ class NoiseAdaptiveDataConsistency(nn.Module):
     DC layers but is unused: this closed-form layer is coil-wise (each coil's
     k-space is made consistent independently), which needs no SENSE operator.
     """
+    IS_PHYSICS_MODULE: ClassVar[bool] = True
+
 
     #: Recorded as a ``post`` stage of the debug snapshot (``snapshot.hooks``).
     snapshot_stage: ClassVar[str] = "post"
@@ -863,6 +781,8 @@ class NoiseAdaptiveDataConsistency(nn.Module):
         # Telemetry: [center_mean, periphery_mean, overall_mean, overall_std],
         # populated every forward (parity with KANAdaptiveDataConsistency).
         self.register_buffer("_last_trust_stats", torch.zeros(4), persistent=False)
+        # Telemetry: the batch-mean sigma^2 the last trust map was computed against.
+        self.register_buffer("_last_sigma2", torch.zeros(()), persistent=False)
 
     @torch.no_grad()
     def _build_coords(self, H: int, W: int, device) -> None:
@@ -874,8 +794,8 @@ class NoiseAdaptiveDataConsistency(nn.Module):
         if r_max <= 0:
             r_max = 1.0
         self._coord_radius = r / r_max  # [0, 1]; 0 at the k-space centre
-        self._coord_order = torch.argsort(r.flatten(), descending=True, stable=True)
-        self._coord_rank = torch.argsort(self._coord_order)
+        self._coord_order = argsort(r.flatten(), descending=True)
+        self._coord_rank = argsort(self._coord_order)
         self._coord_cache_shape = (H, W)
 
     @torch.no_grad()
@@ -912,14 +832,21 @@ class NoiseAdaptiveDataConsistency(nn.Module):
         return keep[:, self._coord_rank].view(B, 1, H, W)
 
     @torch.no_grad()
-    def estimate_noise_variance(self, power: torch.Tensor, obs: torch.Tensor) -> torch.Tensor:
-        """Robust per-sample noise power from the outermost measured bins.
+    def estimate_noise_variance(
+        self,
+        power: torch.Tensor,
+        obs: torch.Tensor,
+        num_coils: int,
+        floor: torch.Tensor | float | None = None,
+    ) -> torch.Tensor:
+        """Robust per-sample noise power ``sigma^2`` from the outermost measured bins.
 
-        ``power`` is ``[B, 1, H, W]`` (mean-over-coils ``|y|^2``); ``obs`` is the
-        observed support ``[B, 1, H, W]`` (or ``[1, 1, H, W]``, shared). Returns the
-        median of ``power`` over ``noise_region`` of the measured support as
-        ``[B, 1, 1, 1]``. For single-coil circular complex Gaussian noise of
-        variance ``sigma^2`` this median is ``sigma^2 ln 2``, not ``sigma^2``.
+        ``power`` is ``[B, 1, H, W]``, the mean over ``num_coils`` coils of ``|y|^2``;
+        ``obs`` is the observed support ``[B, 1, H, W]`` (or ``[1, 1, H, W]``, shared).
+        Returns ``[B, 1, 1, 1]``: the median of ``power`` over ``noise_region`` of the
+        measured support, divided by the median-to-mean ratio of a ``num_coils``-coil
+        average of exponential noise power (ln 2 at one coil), so the result is the
+        mean noise power ``E|n|^2`` that every consumer subtracts or weighs against.
 
         Zero-padded coefficients (M4Raw stores 195 of 256 phase-encode lines;
         see ``STRUCTURAL_ZERO_FRACTION``) are left out of the support, or the
@@ -930,9 +857,15 @@ class NoiseAdaptiveDataConsistency(nn.Module):
         floor = STRUCTURAL_ZERO_FRACTION * power.amax(dim=(-2, -1), keepdim=True)
         support = (obs.expand(B, -1, H, W) > 0).any(dim=1, keepdim=True) & (power > floor)
         region = self.noise_region(support).reshape(B, H * W)
-        vals = torch.where(region, power.reshape(B, H * W), power.new_tensor(float("nan")))
-        sigma2 = torch.nanmedian(vals, dim=1).values.view(B, 1, 1, 1)
-        return sigma2.clamp_min(self.eps)
+        # masked_fill takes the NaN as a scalar: a new_tensor here copied host-to-device
+        # on every DC call.
+        vals = power.reshape(B, H * W).masked_fill(~region, float("nan"))
+        median = torch.nanmedian(vals, dim=1).values.view(B, 1, 1, 1)
+        return (median / _median_to_mean(num_coils)).clamp_min(self._floor(floor))
+
+    def _floor(self, floor: torch.Tensor | float | None) -> torch.Tensor | float:
+        """The power floor of one call: ``eps``, or a caller's per-sample floor."""
+        return self.eps if floor is None else floor
 
     @staticmethod
     def _measured_power(measured_kspace: torch.Tensor) -> torch.Tensor:
@@ -946,45 +879,56 @@ class NoiseAdaptiveDataConsistency(nn.Module):
         power: torch.Tensor,
         mask: torch.Tensor,
         noise_sigma: torch.Tensor | float | None,
+        num_coils: int,
+        floor: torch.Tensor | float | None = None,
     ) -> torch.Tensor:
-        """``sigma^2`` as ``[B, 1, 1, 1]``: from ``noise_sigma`` when given, else estimated."""
+        """``sigma^2`` as ``[B, 1, 1, 1]``: from ``noise_sigma`` when given, else estimated.
+
+        ``floor`` replaces ``eps`` as the lower bound (a per-sample ``[B, 1, 1, 1]`` power).
+        """
         if noise_sigma is None:
-            return self.estimate_noise_variance(power, align_dc_mask(mask, 1))
+            return self.estimate_noise_variance(power, align_dc_mask(mask, 1), num_coils, floor)
+        return self._declared_sigma2(noise_sigma, power, floor)
+
+    def _declared_sigma2(
+        self,
+        noise_sigma: torch.Tensor | float,
+        like: torch.Tensor,
+        floor: torch.Tensor | float | None = None,
+    ) -> torch.Tensor:
+        """A declared ``noise_sigma`` squared, on the device and in the dtype of ``like``."""
         if torch.is_tensor(noise_sigma):
-            sigma2 = noise_sigma.to(power) ** 2
+            sigma2 = noise_sigma.to(like) ** 2
             while sigma2.dim() < 4:
                 sigma2 = sigma2.unsqueeze(-1)
         else:
-            sigma2 = power.new_tensor(float(noise_sigma) ** 2).view(1, 1, 1, 1)
-        return sigma2.clamp_min(self.eps)
+            sigma2 = like.new_full((1, 1, 1, 1), float(noise_sigma) ** 2)
+        return sigma2.clamp_min(self._floor(floor))
+
+    def _signal_power(self, power: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        """The Wiener signal estimate from the measured ``power``: here, each bin's own."""
+        del mask
+        return power
 
     def _compute_lambda(
         self,
-        measured_kspace: torch.Tensor,
-        mask: torch.Tensor,
-        noise_sigma: torch.Tensor | float | None,
-        signal_power: torch.Tensor | None = None,
-        sigma2: torch.Tensor | None = None,
+        power: torch.Tensor,
+        sigma2: torch.Tensor,
+        plane: tuple[int, ...],
+        floor: torch.Tensor | float | None = None,
     ) -> torch.Tensor:
-        """Return the Wiener trust map ``[B, 1, H, W]`` in ``[0, 1)``.
+        """The Wiener trust map in ``[0, 1)`` of signal ``power`` against noise ``sigma2``.
 
-        ``signal_power`` replaces ``|y|^2`` as the numerator's signal estimate;
-        ``sigma^2`` is still estimated from the measured power unless the caller
-        passes it as ``sigma2`` ``[B, 1, 1, 1]``.
+        ``power`` may be one value per sample, so the ``(H, W)`` ``plane`` is passed.
         """
-        power = self._measured_power(measured_kspace)
-        _, _, H, W = power.shape
+        H, W = plane
         if self._coord_cache_shape != (H, W):
             self._build_coords(H, W, power.device)
-        if sigma2 is None:
-            sigma2 = self._noise_power(power, mask, noise_sigma)
-        if signal_power is not None:
-            power = signal_power.to(power)
-
         beta = torch.nn.functional.softplus(self.beta)
-        lam = power / (power + beta * sigma2 + self.eps)
+        lam = power / (power + beta * sigma2 + self._floor(floor))
 
         with torch.no_grad():
+            self._last_sigma2.copy_(sigma2.mean().detach())
             r = self._coord_radius
             if r.numel() > 0:
                 center = (r < 0.08).float().view(1, 1, H, W)
@@ -1003,7 +947,7 @@ class NoiseAdaptiveDataConsistency(nn.Module):
         measured_kspace: torch.Tensor | None = None,
         mask: torch.Tensor | None = None,
         sensitivity_maps: torch.Tensor | None = None,
-        is_kspace_domain: bool = False,
+        is_kspace_domain: bool | None = None,
         acs_mask: torch.Tensor | None = None,
         noise_sigma: torch.Tensor | float | None = None,
         signal_power: torch.Tensor | None = None,
@@ -1019,9 +963,12 @@ class NoiseAdaptiveDataConsistency(nn.Module):
         """
         del acs_mask, sensitivity_maps  # coil-wise: no SENSE operator needed
         if measured_kspace is None or mask is None:
-            return img_pred
+            raise ValueError(
+                f"{type(self).__name__} needs the measured k-space and its mask; returning the "
+                "prediction unblended would skip the declared data consistency."
+            )
 
-        if not is_kspace_domain:
+        if is_kspace_domain is None:
             is_kspace_domain = (
                 not torch.is_complex(img_pred)
                 and img_pred.ndim == 4
@@ -1049,14 +996,18 @@ class NoiseAdaptiveDataConsistency(nn.Module):
                 measured_kspace[:, 0::2, ...], measured_kspace[:, 1::2, ...]
             )
 
-        lambda_map = self._compute_lambda(measured_kspace, mask, noise_sigma, signal_power)
+        like = measured_kspace.real
+        if noise_sigma is None or signal_power is None:
+            power = self._measured_power(measured_kspace)
+            sigma2 = self._noise_power(power, mask, noise_sigma, measured_kspace.shape[1])
+        else:  # both are given, so the measured power is not needed
+            sigma2 = self._declared_sigma2(noise_sigma, like)
+        signal = self._signal_power(power, mask) if signal_power is None else signal_power.to(like)
+        lambda_map = self._compute_lambda(signal, sigma2, measured_kspace.shape[-2:])
         k_trusted = k_pred
         if trust_radius is not None:
-            power = self._measured_power(measured_kspace)
-            radius = float(trust_radius) * self._noise_power(power, mask, noise_sigma).sqrt()
-            offset = k_pred - measured_kspace
-            shrink = (radius / offset.abs().clamp_min(self.eps)).clamp(max=1.0)
-            k_trusted = measured_kspace + offset * shrink
+            radius = float(trust_radius) * sigma2.sqrt()
+            k_trusted, _ = project_residual(k_pred, measured_kspace, radius, eps=self.eps)
         k_new = (1.0 - lambda_map) * k_trusted + lambda_map * measured_kspace
 
         k_out = torch.where(align_dc_mask(mask, k_pred.shape[-3]).bool(), k_new, k_pred)
@@ -1093,6 +1044,8 @@ class NoiseAdjustedDataConsistency(NoiseAdaptiveDataConsistency):
     weight, no noise model) whether the noise level does. Structural zeros are left out
     of the support, as in the noise estimate.
     """
+    IS_PHYSICS_MODULE: ClassVar[bool] = True
+
 
     def forward(
         self,
@@ -1100,24 +1053,19 @@ class NoiseAdjustedDataConsistency(NoiseAdaptiveDataConsistency):
         measured_kspace: torch.Tensor | None = None,
         mask: torch.Tensor | None = None,
         sensitivity_maps: torch.Tensor | None = None,
-        is_kspace_domain: bool = False,
+        is_kspace_domain: bool | None = None,
         acs_mask: torch.Tensor | None = None,
         noise_sigma: torch.Tensor | float | None = None,
         signal_power: torch.Tensor | None = None,
         trust_radius: float | None = None,
     ) -> torch.Tensor:
-        """The parent's blend with ``signal_power`` fixed to the sample's mean measured power."""
+        """The parent's blend; a caller's ``signal_power`` is refused."""
         if signal_power is not None:
             raise ValueError(
                 "NoiseAdjustedDataConsistency sets its own signal power (the sample mean "
                 "over the measured support); a caller-supplied signal_power would replace "
                 "the method. Use dc_method 'noise_adaptive' for a per-bin signal estimate."
             )
-        if measured_kspace is None or mask is None:
-            return img_pred
-        y = _linear(measured_kspace, self.log_scaled)
-        if not torch.is_complex(y):
-            y = torch.complex(y[:, 0::2, ...], y[:, 1::2, ...])
         return super().forward(
             img_pred,
             measured_kspace,
@@ -1126,13 +1074,11 @@ class NoiseAdjustedDataConsistency(NoiseAdaptiveDataConsistency):
             is_kspace_domain=is_kspace_domain,
             acs_mask=acs_mask,
             noise_sigma=noise_sigma,
-            signal_power=self.mean_measured_power(y, mask),
             trust_radius=trust_radius,
         )
 
-    def mean_measured_power(self, measured_kspace: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-        """``[B, 1, 1, 1]`` mean of ``|y|^2`` over each sample's measured, non-padded bins."""
-        power = self._measured_power(measured_kspace)
+    def _signal_power(self, power: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        """``[B, 1, 1, 1]`` mean of ``power`` over each sample's measured, non-padded bins."""
         b, _, h, w = power.shape
         obs = align_dc_mask(mask, 1).to(power.device).expand(b, -1, h, w) > 0
         floor = STRUCTURAL_ZERO_FRACTION * power.amax(dim=(-2, -1), keepdim=True)
@@ -1197,6 +1143,8 @@ class TargetAwareFSDC(nn.Module):
     * Chung et al., "Score-based diffusion models for accelerated MRI",
       Med. Image Anal. (2022).
     """
+    IS_PHYSICS_MODULE: ClassVar[bool] = True
+
 
     #: Recorded as a ``post`` stage of the debug snapshot (``snapshot.hooks``).
     snapshot_stage: ClassVar[str] = "post"
@@ -1345,23 +1293,6 @@ class TargetAwareFSDC(nn.Module):
 
         Returns:
             Data-consistent k-space ``[B, C_total, H, W]``.
-
-        forward method for TargetAwareFSDC.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            kspace_pred (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            kspace_measured (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            is_kspace_domain (bool): Expected input tensor.
-            acs_mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
         """
         compressed_dtype = kspace_pred.dtype
         kspace_pred = _linear(kspace_pred, self.log_scaled)
@@ -1588,6 +1519,8 @@ class ConformalDataConsistency(nn.Module):
         [3] L. V. Ahlfors, *Complex Analysis*, 3rd ed., McGraw-Hill, 1979.
         [4] Driscoll & Trefethen, *Schwarz-Christoffel Mapping*, CUP, 2002.
     """
+    IS_PHYSICS_MODULE: ClassVar[bool] = True
+
 
     #: Recorded as a ``post`` stage of the debug snapshot (``snapshot.hooks``).
     snapshot_stage: ClassVar[str] = "post"

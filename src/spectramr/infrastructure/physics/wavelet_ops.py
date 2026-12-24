@@ -20,7 +20,8 @@ feature-map decomposition for attention, not this operator.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 
 import torch
 
@@ -40,6 +41,20 @@ WAVELET_FILTERS: Mapping[str, tuple[float, ...]] = {
         0.2303778133088965,
     ),
 }
+
+
+@contextmanager
+def _exact_matmul(device: torch.device) -> Iterator[None]:
+    # Psi is orthonormal only to the matmul's precision: TF32 (on by default on Ada, see
+    # accelerator.py) and fp16 autocast would each break perfect reconstruction.
+    matmul = torch.backends.cuda.matmul
+    saved = matmul.allow_tf32
+    matmul.allow_tf32 = False
+    try:
+        with torch.autocast(device_type=device.type, enabled=False):
+            yield
+    finally:
+        matmul.allow_tf32 = saved
 
 
 def complex_soft_threshold(z: torch.Tensor, threshold: float | torch.Tensor) -> torch.Tensor:
@@ -85,6 +100,11 @@ class OrthogonalWavelet2D:
         self._low = low
         self._high = ((-1.0) ** n) * low.flip(0)
         self._offset = 1 - low.numel() // 2
+        # Per-device constants, built once: FISTA calls the transform every iteration.
+        self._device_filters: dict[tuple[torch.device, torch.dtype], tuple[torch.Tensor, torch.Tensor]] = {}
+        self._tap_index: dict[tuple[int, int, torch.device], torch.Tensor] = {}
+        self._detail_masks: dict[tuple[int, int, torch.device], torch.Tensor] = {}
+        self._matrices: dict[tuple[int, torch.device, torch.dtype], torch.Tensor] = {}
 
     def _check_shape(self, h: int, w: int) -> None:
         step = 2**self.levels
@@ -97,16 +117,30 @@ class OrthogonalWavelet2D:
 
     def _filters(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         real = x.real.dtype if x.is_complex() else x.dtype
-        return self._low.to(x.device, real), self._high.to(x.device, real)
+        key = (x.device, real)
+        filters = self._device_filters.get(key)
+        if filters is None:
+            filters = self._device_filters[key] = (self._low.to(*key), self._high.to(*key))
+        return filters
 
     def _taps(self, n: int, taps: int, device: torch.device) -> torch.Tensor:
         # Circular index (2k + t + offset) mod n of output k under filter tap t.
-        k = torch.arange(n // 2, device=device)[:, None]
-        return (2 * k + torch.arange(taps, device=device)[None, :] + self._offset) % n
+        key = (n, taps, device)
+        index = self._tap_index.get(key)
+        if index is None:
+            k = torch.arange(n // 2, device=device)[:, None]
+            index = (2 * k + torch.arange(taps, device=device)[None, :] + self._offset) % n
+            self._tap_index[key] = index
+        return index
 
     def _analysis(self, x: torch.Tensor, dim: int) -> torch.Tensor:
         low, high = self._filters(x)
         x = x.movedim(dim, -1)
+        if low.numel() == 2:
+            # Two taps never overlap or wrap: strided slices replace the gather, same arithmetic.
+            even, odd = x[..., 0::2], x[..., 1::2]
+            out = torch.cat([even * low[0] + odd * low[1], even * high[0] + odd * high[1]], dim=-1)
+            return out.movedim(-1, dim)
         patches = x[..., self._taps(x.shape[-1], low.numel(), x.device)]
         out = torch.cat([(patches * low).sum(-1), (patches * high).sum(-1)], dim=-1)
         return out.movedim(-1, dim)
@@ -115,6 +149,10 @@ class OrthogonalWavelet2D:
         low, high = self._filters(c)
         c = c.movedim(dim, -1)
         n = c.shape[-1]
+        if low.numel() == 2:
+            lo, hi = c[..., : n // 2], c[..., n // 2 :]
+            out = torch.stack([lo * low[0] + hi * high[0], lo * low[1] + hi * high[1]], dim=-1)
+            return out.flatten(-2).movedim(-1, dim)
         idx = self._taps(n, low.numel(), c.device)
         contrib = c[..., : n // 2, None] * low + c[..., n // 2 :, None] * high
         out = torch.zeros_like(c).index_add_(-1, idx.reshape(-1), contrib.flatten(-2))
@@ -132,32 +170,54 @@ class OrthogonalWavelet2D:
             raise ValueError(f"axis {dim} has odd length {c.shape[dim]}")
         return self._synthesis(c, dim)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        r""":math:`\Psi x`, in the image-shaped coefficient layout."""
+    def matrix(self, n: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        r"""The one-level analysis along an axis of length ``n`` as an orthogonal matrix.
+
+        Built from :meth:`analyse_axis` on the identity, so it is that operator, not a copy.
+        """
+        key = (n, device, dtype)
+        w = self._matrices.get(key)
+        if w is None:
+            eye = torch.eye(n, dtype=torch.float64)
+            w = self._matrices[key] = self._analysis(eye, 0).to(device, dtype)
+        return w
+
+    def _levels(self, x: torch.Tensor, inverse: bool) -> torch.Tensor:
+        # Each level is W_h X W_w^T, one GEMM pair on cuBLAS/MKL; a complex input is
+        # folded to a real [..., 2, H, W] stack so both parts take the real GEMM.
         h, w = x.shape[-2:]
         self._check_shape(h, w)
-        coeffs = x
-        for level in range(self.levels):
-            hh, ww = h >> level, w >> level
-            band = self._analysis(self._analysis(coeffs[..., :hh, :ww], -1), -2)
-            coeffs = coeffs.clone()
-            coeffs[..., :hh, :ww] = band
-        return coeffs
+        if x.dtype in (torch.float16, torch.bfloat16, torch.complex32):
+            x = x.to(torch.complex64 if x.is_complex() else torch.float32)
+        is_complex = x.is_complex()
+        out = torch.view_as_real(x).movedim(-1, -3).clone() if is_complex else x.clone()
+        real = out.dtype
+        order = reversed(range(self.levels)) if inverse else range(self.levels)
+        with _exact_matmul(x.device):
+            for level in order:
+                hh, ww = h >> level, w >> level
+                wh, ww_ = self.matrix(hh, x.device, real), self.matrix(ww, x.device, real)
+                band = out[..., :hh, :ww]
+                out[..., :hh, :ww] = wh.T @ band @ ww_ if inverse else wh @ band @ ww_.T
+        return torch.view_as_complex(out.movedim(-3, -1).contiguous()) if is_complex else out
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        r""":math:`\Psi x`, in the image-shaped coefficient layout."""
+        return self._levels(x, inverse=False)
 
     def inverse(self, coeffs: torch.Tensor) -> torch.Tensor:
         r""":math:`\Psi^H c`, the exact inverse of :meth:`forward`."""
-        h, w = coeffs.shape[-2:]
-        self._check_shape(h, w)
-        x = coeffs
-        for level in reversed(range(self.levels)):
-            hh, ww = h >> level, w >> level
-            band = self._synthesis(self._synthesis(x[..., :hh, :ww], -2), -1)
-            x = x.clone()
-            x[..., :hh, :ww] = band
-        return x
+        return self._levels(coeffs, inverse=True)
 
     def detail_mask(self, h: int, w: int, device: torch.device | None = None) -> torch.Tensor:
-        """``True`` on detail coefficients, ``False`` on the coarsest approximation."""
-        mask = torch.ones(h, w, dtype=torch.bool, device=device)
-        mask[: h >> self.levels, : w >> self.levels] = False
+        """``True`` on detail coefficients, ``False`` on the coarsest approximation.
+
+        Cached per shape and device (FISTA asks every iteration): treat it as read-only.
+        """
+        key = (h, w, torch.device(device) if device is not None else torch.device("cpu"))
+        mask = self._detail_masks.get(key)
+        if mask is None:
+            mask = torch.ones(h, w, dtype=torch.bool, device=key[2])
+            mask[: h >> self.levels, : w >> self.levels] = False
+            self._detail_masks[key] = mask
         return mask

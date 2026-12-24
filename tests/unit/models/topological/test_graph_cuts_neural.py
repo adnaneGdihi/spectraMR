@@ -131,3 +131,14 @@ class TestCapabilityContract:
             if not line.lstrip().startswith("#")
         )
         assert "fft" not in code.lower()
+
+
+class TestGraphCutsNeuralOutputLayout:
+    def test_out_channels_may_differ_from_in_channels(self):
+        model = GraphCutsNeural(in_channels=2, out_channels=1, features=[8], patch_size=8, k=2)
+        assert model(torch.randn(2, 2, 16, 16)).shape == (2, 1, 16, 16)
+
+    def test_an_extent_the_patches_do_not_tile_is_refused(self):
+        model = GraphCutsNeural(in_channels=2, out_channels=2, features=[8], patch_size=8, k=2)
+        with pytest.raises(ValueError, match="divisible by patch_size"):
+            model(torch.randn(1, 2, 20, 16))

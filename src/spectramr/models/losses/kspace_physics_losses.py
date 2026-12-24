@@ -12,6 +12,7 @@ from itertools import pairwise
 import torch
 import torch.nn as nn
 
+from spectramr.core.volume_layout import fold_depth_into_batch
 from spectramr.models.losses.registry import register_loss
 
 VALID_REDUCTIONS: frozenset[str] = frozenset({"mean", "sum", "none"})
@@ -27,14 +28,30 @@ def check_reduction(reduction: str, owner: str) -> None:
         )
 
 
-def _fold_depth_into_batch(x: torch.Tensor) -> torch.Tensor:
-    """``[B, C, D, H, W]`` -> ``[B*D, C, H, W]``, keeping each slice's channels together.
+#: How a k-space L1 reads one complex residual: ``|Re| + |Im|`` (the historical default)
+#: or the modulus ``|z|``, which a global phase rotation leaves unchanged.
+L1_FORMS: frozenset[str] = frozenset({"componentwise", "modulus"})
 
-    A bare ``reshape`` would interleave C with D, so the real/imag channel pairs
-    of a stacked tensor would pair two depth slices instead.
+
+def check_l1_form(l1_form: str, owner: str) -> None:
+    """Raise at construction on an unknown ``l1_form``."""
+    if l1_form not in L1_FORMS:
+        raise ValueError(f"Unknown l1_form {l1_form!r} for {owner}. Valid: {sorted(L1_FORMS)}.")
+
+
+def interleaved_modulus(residual: torch.Tensor) -> torch.Tensor:
+    """``|z|`` per complex sample: ``[B, 2C, ...]`` (Re, Im interleaved) -> ``[B, C, ...]``.
+
+    A complex tensor is returned as ``abs``. The norm's gradient at an exact zero is 0, not NaN.
     """
-    b, c, d, h, w = x.shape
-    return x.permute(0, 2, 1, 3, 4).reshape(b * d, c, h, w)
+    if residual.is_complex():
+        return residual.abs()
+    if residual.shape[1] % 2:
+        raise ValueError(
+            f"interleaved_modulus needs an even channel count (Re, Im pairs), got "
+            f"{tuple(residual.shape)}."
+        )
+    return torch.linalg.vector_norm(residual.unflatten(1, (-1, 2)), dim=2)
 
 
 @register_loss("frequency_weighted_l1_kspace")
@@ -89,6 +106,7 @@ class FrequencyWeightedL1Loss(nn.Module):
         ring_edges: Sequence[float] | None = None,
         ring_gain: Sequence[float] | None = None,
         ring_gain_outside: float | None = None,
+        l1_form: str = "componentwise",
     ) -> None:
         """Initialize FrequencyWeightedL1Loss.
 
@@ -102,9 +120,14 @@ class FrequencyWeightedL1Loss(nn.Module):
         renormalised to unit mean. A per-bin weight for the outside group would make
         the low band ~N_ring times heavier than a ring bin's weight (or starve it),
         so it is a group total instead.
+
+        ``l1_form='modulus'`` scores ``|z|`` of each complex residual of a real-interleaved
+        input instead of ``|Re| + |Im|``; a complex input is already scored by modulus.
         """
         super().__init__()
         check_reduction(reduction, "frequency_weighted_l1_kspace")
+        check_l1_form(l1_form, "frequency_weighted_l1_kspace")
+        self.l1_form = l1_form
         if profile not in _PROFILE_BUILDERS:
             raise ValueError(
                 f"Unknown profile {profile!r} for frequency_weighted_l1_kspace. "
@@ -282,12 +305,10 @@ class FrequencyWeightedL1Loss(nn.Module):
         if pred.shape != target.shape:
             raise RuntimeError(f"Pred and target shape mismatch: {pred.shape} vs {target.shape}")
 
-        # Handle both 4D (B,C,H,W) and 5D (B,C,D,H,W) tensors.
+        # Handle both 4D (B,C,H,W) and 5D (B,C,H,W,D) tensors.
         # For 5D inputs (volumetric/multi-slice), collapse depth into batch.
         if pred.dim() == 5:
-            depth = pred.shape[2]
-            pred = _fold_depth_into_batch(pred)
-            target = _fold_depth_into_batch(target)
+            (pred, target), depth = fold_depth_into_batch(pred, target)
             if acquired is not None:
                 acquired = acquired.repeat_interleave(depth, dim=0)
         elif pred.dim() == 4:
@@ -300,7 +321,9 @@ class FrequencyWeightedL1Loss(nn.Module):
         weight_map = self._get_weight_map(height, width, pred.device, pred.dtype)
 
         # Handle both stacked real/imag [B, 2*C, H, W] and complex tensors
-        if pred.is_complex():
+        if self.l1_form == "modulus":
+            unweighted_loss = interleaved_modulus(pred - target)
+        elif pred.is_complex():
             # Modulus of the complex DIFFERENCE, as in the formula: ||pred| - |target||
             # would score a k-space phase ramp (an image shift) as a perfect match.
             unweighted_loss = torch.abs(pred - target)
@@ -327,6 +350,7 @@ class FrequencyWeightedL1Loss(nn.Module):
         return (
             f"default_height={self.default_height}, default_width={self.default_width}, "
             f"alpha={self.alpha}, reduction='{self.reduction}', profile='{self.profile}', "
+            f"l1_form='{self.l1_form}', "
             f"(dynamically adapts to input shape)"
         )
 
@@ -389,16 +413,6 @@ class SobolevKSpaceLoss(nn.Module):
     def _get_weight_map(
         self, height: int, width: int, device: torch.device, dtype: torch.dtype
     ) -> torch.Tensor:
-        """_get_weight_map.
-
-        Args:
-            height (int): Description.
-            width (int): Description.
-            device (torch.device): Description.
-            dtype (torch.dtype): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         cache_key = (height, width)
         real_dtype = torch.float64 if dtype == torch.complex128 else torch.float32
         if cache_key in self._weight_map_cache:
@@ -432,36 +446,12 @@ class SobolevKSpaceLoss(nn.Module):
         target: torch.Tensor,
         acquired: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """forward.
-
-        Args:
-            pred (torch.Tensor): Description.
-            target (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for SobolevKSpaceLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            pred (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
-        """
         if pred.shape != target.shape:
             raise RuntimeError(f"Shape mismatch: {pred.shape} vs {target.shape}")
 
-        # Handle both 4D (B,C,H,W) and 5D (B,C,D,H,W) tensors.
+        # Handle both 4D (B,C,H,W) and 5D (B,C,H,W,D) tensors.
         if pred.dim() == 5:
-            depth = pred.shape[2]
-            pred = _fold_depth_into_batch(pred)
-            target = _fold_depth_into_batch(target)
+            (pred, target), depth = fold_depth_into_batch(pred, target)
             if acquired is not None:
                 acquired = acquired.repeat_interleave(depth, dim=0)
         elif pred.dim() != 4:

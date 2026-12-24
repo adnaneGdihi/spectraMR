@@ -12,14 +12,16 @@ its real constructor over a small model of the arm's registered type.
 
 from __future__ import annotations
 
+import dataclasses
 import inspect
 import tempfile
 from pathlib import Path
 from typing import Any
 
-import h5py
 import numpy as np
 import torch
+
+from tests.utils import h5_fixture as h5fx
 
 ROOT = Path(__file__).resolve().parents[2]
 COHORT = ROOT / "experiments" / "inprogress" / "self_supervised"
@@ -92,7 +94,7 @@ def _write_map_store(config: Any, root: Path, files: list[Path]) -> Any:
     """
     import importlib.util
 
-    from spectramr.data.datasets.m4raw_coil_maps import group_map_path, group_repetition_files
+    from spectramr.data.m4raw.coil_maps import group_map_path, group_repetition_files
     from spectramr.infrastructure.physics.scan_coil_calibration import DEFAULT_CALIBRATION
 
     spec = importlib.util.spec_from_file_location(
@@ -141,12 +143,11 @@ def real_batches_with_reps(
     pe_zero_fill: int = 0,
 ) -> tuple[Any, Any, list[torch.Tensor]]:
     """:func:`real_batches` plus the raw ``(1, C, H, W)`` complex repetitions written."""
+    from spectramr.core.seeding import SeedPlan
     from spectramr.data.batch_types import BatchAdapter
     from spectramr.data.builders.dataset_instantiator import DatasetInstantiator
-    from spectramr.data.builders.torchio_transform_builder import (
-        TorchIOTransformBuilder,
-        TorchIOTransformConfig,
-    )
+    from spectramr.data.chain.chain_config_reader import chain_config_from_training_config
+    from spectramr.data.chain.chain_plan import build_transform_chain
     from spectramr.data.collation.strategies import CollateStrategyFactory
     from spectramr.data.collation.strategy_selector import CollationStrategySelector
 
@@ -159,7 +160,7 @@ def real_batches_with_reps(
     with tempfile.TemporaryDirectory() as tmp:
         if route == "kspace":
             path = Path(tmp) / "s0.h5"
-            with h5py.File(path, "w") as f:
+            with h5fx.File(path, "w") as f:
                 f.create_dataset("kspace", data=phantom_kspace(h, w, coils)[None])
             index = [{"primary_path": str(path), "slice_index": 0}]
         else:
@@ -171,25 +172,26 @@ def real_batches_with_reps(
                 if pe_zero_fill:
                     slices[..., w - pe_zero_fill :] = 0
                 reps.append(torch.from_numpy(slices))
-                with h5py.File(path, "w") as f:
+                with h5fx.File(path, "w") as f:
                     f.create_dataset("kspace", data=slices)
                 index.append({"primary_path": str(path)})
             config = without_shift_store(config)
             if config.data.coil_maps_root is not None:
                 files = [Path(r["primary_path"]) for r in index]
                 config = _write_map_store(config, Path(tmp) / "maps", files)
-        tcfg = TorchIOTransformConfig.from_training_config(
+        tcfg = chain_config_from_training_config(
             _UndersamplingProxy(config.data, config.undersampling)
         )
-        train_tf = TorchIOTransformBuilder.build_train_transforms(tcfg)
-        val_tf = TorchIOTransformBuilder.build_val_transforms(tcfg)
+        train_tf = build_transform_chain(tcfg, "train")
+        val_tf = build_transform_chain(tcfg, "val")
         train_ds, val_ds = DatasetInstantiator.create_datasets(
             config.data,
             index,
             index,
             train_tf,
             val_tf,
-            coil_processing=config.physics.coil_processing,
+            coil_plan=dataclasses.replace(tcfg, coil_block=config.physics.coil_processing).coil_plan,
+            seed_plan=SeedPlan(master=0),
         )
         name, kwargs = CollationStrategySelector.select_strategy(
             config=config.data.collation,

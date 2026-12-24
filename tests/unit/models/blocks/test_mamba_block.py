@@ -43,8 +43,7 @@ class TestMambaBlockRequiresKernel:
             blk = MambaBlock(d_model=16, d_state=8)
         assert blk.use_official is False
         assert any(
-            "fallback" in r.message.lower() or "gru" in r.message.lower()
-            for r in caplog.records
+            "fallback" in r.message.lower() or "gru" in r.message.lower() for r in caplog.records
         ), "opt-in fallback must emit a loud non-equivalence warning"
 
 
@@ -68,6 +67,16 @@ class TestMambaBlockFallback:
         x = torch.randn(2, 64, 32)  # [B, L, D]
         out = block(x)
         assert out.shape == x.shape, f"Expected {x.shape}, got {out.shape}"
+
+    def test_the_gru_runs_with_cpu_autocast_switched_off(self, block: MambaBlock) -> None:
+        """A cuda-only guard left CPU bfloat16 autocast running inside the GRU."""
+        seen: list[bool] = []
+        block.gru.register_forward_pre_hook(
+            lambda _m, _args: seen.append(torch.is_autocast_enabled("cpu"))
+        )
+        with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+            block(torch.randn(2, 16, 32))
+        assert seen == [False]
 
     def test_fallback_forward_contiguity(self, block: MambaBlock) -> None:
         """Output tensor is contiguous after fallback forward pass."""

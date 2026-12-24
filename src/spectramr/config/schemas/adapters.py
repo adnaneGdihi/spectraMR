@@ -27,6 +27,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from .renames import reject_renamed_keys
+
 
 class AdapterStepSchema(BaseModel):
     """One adapter invocation at a hook point.
@@ -70,21 +72,23 @@ class AdaptersConfigSchema(BaseModel):
     )
     pre_metric: list[AdapterStepSchema] = Field(
         default_factory=list,
-        description="Applied to (pred, target) before metric computation.",
+        description="Not applied by any metric path yet; a non-empty list is refused.",
     )
 
-    @model_validator(mode="before")
-    @classmethod
-    def _refuse_retired_hooks(cls, data: Any) -> Any:
-        """Refuse the retired ``pre_loss_pred`` hook (#1777): declared, never applied."""
-        if isinstance(data, dict) and "pre_loss_pred" in data:
+    _reject_renamed = model_validator(mode="before")(
+        classmethod(reject_renamed_keys("adapters"))  # type: ignore[arg-type]
+    )
+
+    @model_validator(mode="after")
+    def _refuse_unapplied_pre_metric(self) -> AdaptersConfigSchema:
+        """Refuse ``pre_metric`` steps: no metric path applies the hook yet."""
+        if self.pre_metric:
             raise ValueError(
-                "adapters.pre_loss_pred is retired (#1777): the hook was declared in YAML but "
-                "never applied to the loss path. Remove the pre_loss_pred block. A model/loss "
-                "domain mismatch must be fixed by changing losses.output_domain or the model, "
-                "not bridged by an adapter."
+                f"adapters.pre_metric declares {[s.name for s in self.pre_metric]}, but no "
+                "validation or metric path applies the pre_metric hook, so the steps would "
+                "never run. Remove the adapters.pre_metric block."
             )
-        return data
+        return self
 
     def all_steps(self) -> list[tuple[str, AdapterStepSchema]]:
         """Flat ``(hook, step)`` list across all hooks. Order: declaration."""

@@ -32,18 +32,12 @@ class LatentAccessMixin:
     """Mixin that simplifies exposing latent embeddings and feature maps."""
 
     def __init__(self) -> None:
-        """__init__."""
         super().__init__()
         self._latent_embedding: torch.Tensor | None = None
         self._latent_feature_maps: tuple[torch.Tensor, ...] = ()
         self._latent_extras: dict[str, torch.Tensor] = {}
 
     def get_embedding(self) -> torch.Tensor:
-        """get_embedding.
-
-        Returns:
-            torch.Tensor: Description.
-        """
         if self._latent_embedding is None:
             raise RuntimeError(
                 "No latent embedding cached – run a forward pass first.",
@@ -51,19 +45,9 @@ class LatentAccessMixin:
         return self._latent_embedding
 
     def iter_feature_maps(self) -> Iterable[torch.Tensor]:
-        """iter_feature_maps.
-
-        Returns:
-            Iterable[torch.Tensor]: Description.
-        """
         return tuple(self._latent_feature_maps)
 
     def export_latent_state(self) -> dict[str, torch.Tensor]:
-        """export_latent_state.
-
-        Returns:
-            dict[str, torch.Tensor]: Description.
-        """
         state: dict[str, torch.Tensor] = {
             "embedding": self.get_embedding(),
             "skips": tuple(self._latent_feature_maps),

@@ -7,13 +7,6 @@ class GaussianFourierFeatureMapping(nn.Module):
     """Gaussian Fourier Feature Mapping (Tancik et al. 2020)."""
 
     def __init__(self, input_dim: int = 2, mapping_size: int = 256, scale: float = 10.0):
-        """__init__.
-
-        Args:
-            input_dim (int): Description.
-            mapping_size (int): Description.
-            scale (float): Description.
-        """
         super().__init__()
         self.mapping_size = mapping_size
         self.scale = scale
@@ -25,25 +18,6 @@ class GaussianFourierFeatureMapping(nn.Module):
         # x: [..., input_dim]
         # x @ B: [..., mapping_size]
         # [cos(2pi xB), sin(2pi xB)]
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for GaussianFourierFeatureMapping.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         xp = (x @ self.B) * 2 * np.pi
         return torch.cat([torch.cos(xp), torch.sin(xp)], dim=-1)
 
@@ -52,34 +26,10 @@ class Sine(nn.Module):
     """Sine activation for SIREN networks (Periodic Activation)."""
 
     def __init__(self, w0: float = 30.0):
-        """__init__.
-
-        Args:
-            w0 (float): Description.
-        """
         super().__init__()
         self.w0 = w0
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for Sine.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return torch.sin(self.w0 * x)
 
 
@@ -108,16 +58,6 @@ class PINNNeRFBlock(nn.Module):
         out_channels: int = 2,  # Real + Imaginary
         use_positional_encoding: bool = False,  # Explicitly disable for SIREN
     ):
-        """__init__.
-
-        Args:
-            in_features (int): Description.
-            hidden_dim (int): Description.
-            num_layers (int): Description.
-            num_freqs (int): Description.
-            out_channels (int): Description.
-            use_positional_encoding (bool): Description.
-        """
         super().__init__()
 
         # [PHYSICS FIX]

@@ -11,7 +11,8 @@ from types import SimpleNamespace
 import pytest
 
 from spectramr.config.schemas.base import EXPERIMENT_STATUSES, LAUNCH_REFUSED_STATUSES
-from spectramr.pipelines.train import ExperimentStatusRefusedError, _refuse_unlaunchable_status
+from spectramr.pipelines.training.pipeline.admission import ExperimentStatusRefusedError
+from spectramr.pipelines.training.pipeline.admission import _refuse_unlaunchable_status
 
 
 def _cfg(status: str | None, reason: str | None = None) -> SimpleNamespace:
@@ -49,6 +50,6 @@ def test_allow_status_must_name_the_exact_status() -> None:
 def test_run_training_pipeline_exposes_the_knob() -> None:
     import inspect
 
-    from spectramr.pipelines.train import run_training_pipeline
+    from spectramr.pipelines.training import run_training_pipeline
 
     assert "allow_status" in inspect.signature(run_training_pipeline).parameters

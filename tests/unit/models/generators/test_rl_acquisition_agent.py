@@ -9,7 +9,7 @@ class TestRLAcquisitionAgent:
     def agent_dueling(self):
         return RLAcquisitionAgent(
             in_channels=1,
-            img_size=32,  # Small size for speed
+            image_size=32,  # Small size for speed
             hidden_dim=64,
             action_space=32,
             dueling_dqn=True,
@@ -19,7 +19,7 @@ class TestRLAcquisitionAgent:
     def agent_standard(self):
         return RLAcquisitionAgent(
             in_channels=1,
-            img_size=32,
+            image_size=32,
             hidden_dim=64,
             action_space=32,
             dueling_dqn=False,

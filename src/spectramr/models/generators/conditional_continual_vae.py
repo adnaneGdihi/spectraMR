@@ -80,16 +80,16 @@ class ConditionalContinualVAEGenerator(IGenerator, nn.Module):
         self,
         in_channels: int = 2,
         out_channels: int = 2,
-        **kwargs: Any,
+        features: list[int] | None = None,
+        encoder_blocks: int = 3,
+        decoder_blocks: int = 3,
+        num_tasks: int = 5,
     ) -> None:
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
 
-        features: list[int] = list(kwargs.get("features", [32, 64, 128, 256]))
-        encoder_blocks: int = kwargs.get("encoder_blocks", 3)
-        decoder_blocks: int = kwargs.get("decoder_blocks", 3)
-        num_tasks: int = kwargs.get("num_tasks", 5)
+        features: list[int] = list([32, 64, 128, 256] if features is None else features)
         _check_depth(features, encoder_blocks, decoder_blocks)
         self.features = features
         self.encoder_blocks = encoder_blocks
@@ -124,18 +124,6 @@ class ConditionalContinualVAEGenerator(IGenerator, nn.Module):
         return mu
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for ConditionalContinualVAEGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         H, W = x.shape[-2:]
         task_id: int = kwargs.get("task_id", 0)
 

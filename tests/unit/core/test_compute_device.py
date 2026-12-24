@@ -116,9 +116,10 @@ class TestExplicitCuda:
         assert d.device == "cuda:3"
         assert d.accelerated is True
 
-    def test_malformed_cuda_index_raises(self) -> None:
+    @pytest.mark.parametrize("spec", ["cuda:x", "cuda:", "cudafoo", "cuda0", "cuda:²", "cuda:٣"])
+    def test_malformed_cuda_spec_raises(self, spec: str) -> None:
         with pytest.raises(ValueError, match="Malformed"):
-            resolve_compute_device("cuda:x", pipeline="train", cuda_available=True, environ={})
+            resolve_compute_device(spec, pipeline="train", cuda_available=True, environ={})
 
 
 # ── explicit cpu: the user-dictated escape hatch ──────────────────────
@@ -206,3 +207,27 @@ class TestProvenance:
         payload = json.loads(json.dumps(d.to_dict()))
         assert payload["device"] == "cuda"
         assert payload["accelerated"] is True
+
+
+class TestCudaIndexRange:
+    """``resolve_torch_device`` knows the device count the pure policy cannot."""
+
+    def test_an_index_beyond_the_visible_devices_raises_for_every_caller(self, monkeypatch) -> None:
+        import torch
+
+        from spectramr.core.compute_device import AcceleratorRequiredError, resolve_torch_device
+
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+        assert resolve_torch_device("cuda:1", pipeline="train").device == "cuda:1"
+        with pytest.raises(AcceleratorRequiredError, match=r"valid: cuda:0\.\.cuda:1"):
+            resolve_torch_device("cuda:2", pipeline="train")
+
+    def test_a_bare_cuda_request_is_not_range_checked(self, monkeypatch) -> None:
+        import torch
+
+        from spectramr.core.compute_device import resolve_torch_device
+
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "device_count", lambda: 0)
+        assert resolve_torch_device("cuda", pipeline="train").device == "cuda"

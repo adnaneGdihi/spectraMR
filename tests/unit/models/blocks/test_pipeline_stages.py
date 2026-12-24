@@ -30,8 +30,8 @@ def _unrolled():
     model = UnrolledReconstructionGenerator(
         in_channels=2,
         out_channels=2,
-        img_size=(8, 8),
-        num_unrolls=4,
+        image_size=(8, 8),
+        num_cascades=4,
         features=4,
         num_coils=2,
         output_activation="tanh",
@@ -63,7 +63,7 @@ def _diff_varnet(volume: bool = False):
 
 def _nc_pdnet():
     from spectramr.infrastructure.physics.nufft_ops import NUFFTForwardModel
-    from spectramr.infrastructure.physics.trajectories import get_trajectory
+    from spectramr.infrastructure.physics.trajectory_dispatch import get_trajectory
 
     traj, dcf = get_trajectory("spiral", im_size=(16, 16))
     torch.manual_seed(0)

@@ -12,14 +12,23 @@ from typing import Any, ClassVar
 
 import torch
 
+from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.infrastructure.physics.fft_ops import fft2c
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.loss_folding import declared_loss_weights
 from spectramr.infrastructure.training.strategies.simulator_builder import (
+    acquired_kwargs,
     build_simulator_from_config,
+    post_twin_crop_kwargs,
 )
+from spectramr.infrastructure.training.strategies.validation_rng import fixed_validation_draws
+from spectramr.models.capabilities import StrategyCapabilities
 from spectramr.models.losses.m4_losses import PMAGlobalLoss
 
 logger = logging.getLogger(__name__)
+
+#: ``PMAGlobalLoss`` attribute -> the declared loss it weighs, refreshed each step.
+_PMA_TERMS = (("lambda_l1", "l1"), ("lambda_ssim", "ssim"), ("lambda_marker", "marker_corruption"))
 
 
 def cartesian_maps(mask: torch.Tensor | None, im_size: tuple[int, int]) -> dict[str, Any]:
@@ -44,9 +53,24 @@ class ConcretePMAVarNetStrategy(BaseTrainingStrategy):
     then tasks the VarNet with inverting the physics using Operator_A_m4.
     """
 
-    # PMAGlobalLoss is computed here, weighted by losses.reconstruction.lambda_*; no list entry
-    # is read, so an empty builder stack is the design and a declared image loss is a decoy.
-    inline_losses: ClassVar[frozenset[str] | None] = frozenset()
+    validation_skips_input_preparation = (
+        "validation corrupts the loaded target through the twin, as training does; the loaded input never reaches the model"
+    )
+
+    capabilities = StrategyCapabilities(
+        paradigm="pma_varnet",
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
+    )
+
+    inference_requires: ClassVar[str | None] = (
+        "It simulates its model input from the target with its digital twin (markers, "
+        "B0, motion, sampling), so a file handed to infer is not an input it was "
+        "trained or validated on."
+    )
+
+    #: PMAGlobalLoss computes the three terms on the complex multi-contrast reconstruction, each
+    #: at its loss-table weight; no other image loss is folded onto that pair.
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset({"l1", "ssim", "marker_corruption"})
     folds_image_losses: ClassVar[bool | None] = False
 
     def __init__(
@@ -70,11 +94,15 @@ class ConcretePMAVarNetStrategy(BaseTrainingStrategy):
         self.simulator = build_simulator_from_config(self.config, self.device)
         logger.info(f"Initialized Simulator: {self.simulator.marker_type} markers.")
 
-        # 2. Extract loss weights from SSOT (config.losses.reconstruction)
-        recon = self.config.losses.reconstruction
-        l_l1 = recon.lambda_l1
-        l_ssim = recon.lambda_ssim
-        l_marker = recon.lambda_marker
+        # 2. Loss weights from the loss-weight table, which reads both the image_losses list and
+        # losses.reconstruction.lambda_*; an undeclared term is off, not its schema default.
+        declared = declared_loss_weights(self.config)
+        l_l1, l_ssim, l_marker = (declared.get(term, 0.0) for _, term in _PMA_TERMS)
+        if not (l_l1 or l_ssim):
+            raise ValueError(
+                "ConcretePMAVarNetStrategy needs a declared l1 or ssim weight "
+                "(losses.image_losses or losses.reconstruction.lambda_l1 / lambda_ssim)."
+            )
 
         # Create the comprehensive PMA-VarNet explicit loss
         self.pma_loss = PMAGlobalLoss(
@@ -111,9 +139,16 @@ class ConcretePMAVarNetStrategy(BaseTrainingStrategy):
         else:
             target_complex = target_batch
 
+        if post_twin_crop_kwargs(self):
+            raise ValueError(
+                "PMA-VarNet's data consistency acts on the whole slice's k-space, so it cannot "
+                "train on a post-twin crop; set data.sampling.patch_size to the slice"
+            )
         # 1. Run Digital Twin Simulator
         with torch.no_grad():
-            corrupted_complex, _marker_prior, _joint_clean = self.simulator(target_complex)
+            corrupted_complex, _marker_prior, _joint_clean = self.simulator(
+                target_complex, **acquired_kwargs(kwargs.get("batch"), target_complex)
+            )
             # The simulator returns (corrupted_image, marker_prior, joint_clean);
             # the binary marker ROI mask is a separate attribute (as in
             # vf_admm / virtual_fiducial). The old 3-tuple unpack mislabeled
@@ -152,6 +187,8 @@ class ConcretePMAVarNetStrategy(BaseTrainingStrategy):
 
         # 5. Evaluate the global M4 Objective. The marker term pins the marker region to the
         # target the L1 term uses, so the two terms never disagree on it (#2381).
+        for lam, term in _PMA_TERMS:
+            setattr(self.pma_loss, lam, self._live_loss_weight(term))
         total_loss = self.pma_loss(
             prediction=reconstructed,
             target=joint_clean,
@@ -187,12 +224,11 @@ class ConcretePMAVarNetStrategy(BaseTrainingStrategy):
         attribute 'shape'`` across 4 experiments (PMA + JFE-VarNet
         cohort). See TODO/audit/smoke_audit_20260521.md §F3.
 
-        The twin draws its SNR, motion and undersampling mask from the global RNG,
-        which ``initialize_accelerator`` seeds from ``run.seed``. Validation does
-        not reseed it, since that would clobber the accelerator's seeding contract;
-        controlled randomness here should use a local ``torch.Generator``.
+        The twin draws its SNR, motion and undersampling mask from the global RNG; the
+        draws are pinned to the batch index so every pass scores the same corruption.
         """
         input_batch, target_batch = self._unpack_batch(val_batch)
+        target_batch = self._validation_chained_target(target_batch)
         # #1190: calling ``_compute_losses_impl`` directly bypasses the
         # ``_compute_losses`` wrapper that emits the ``model_output`` snapshot,
         # so arm it here. ``snapshot_source("val")`` is the OUTER manager so the
@@ -207,6 +243,7 @@ class ConcretePMAVarNetStrategy(BaseTrainingStrategy):
                 step=batch_idx,
                 batch=val_batch,
             ),
+            fixed_validation_draws(self.device, batch_idx),
         ):
             out = self._compute_losses_impl(input_batch, target_batch, epoch=0)
         # The arms select on ``val_psnr``; grade the reconstruction against the

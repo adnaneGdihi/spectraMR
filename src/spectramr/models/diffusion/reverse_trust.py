@@ -110,7 +110,7 @@ def apply_fitted_trust(
     ``x0`` and ``measurement`` stay in the sampler's domain; the layer's ``log_scaled``
     moves them to linear k-space for the blend, so it must match ``kspace_log_scaled``.
     """
-    layer = getattr(sampler.model, "dc_layer", None)
+    layer = sampler._model_dc_layer()
     if not isinstance(layer, NoiseAdaptiveDataConsistency):
         raise ValueError(
             "reverse_dc_trust='fitted_decay' drives the model's NoiseAdaptiveDataConsistency "

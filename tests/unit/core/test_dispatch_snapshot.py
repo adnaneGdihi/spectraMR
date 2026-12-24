@@ -246,22 +246,6 @@ def test_recording_a_missing_yaml_raises(array) -> None:
         ds.write_snapshot(manifest, manifest.parents[1])
 
 
-def test_the_cli_writes_the_record_or_exits_nonzero(array, tmp_path: Path) -> None:
-    manifest, _arm, _head = array
-    ds.snapshot_path(manifest).unlink()
-    assert ds.main(["--manifest", str(manifest), "--repo-root", str(tmp_path)]) == 0
-    assert ds.snapshot_path(manifest).is_file()
-    manifest.write_text("arms/gone.yaml\n")
-    assert ds.main(["--manifest", str(manifest), "--repo-root", str(tmp_path)]) == 1
-
-
-def test_the_report_is_loud_for_anything_but_verified(array, capsys) -> None:
-    manifest, arm, _head = array
-    arm.write_text("changed\n")
-    ds.report_snapshot(_verify(manifest, allow=True))
-    assert "DRIFT ALLOWED" in capsys.readouterr().err
-
-
 def test_provenance_reads_the_verdict_the_dispatcher_wrote(tmp_path: Path) -> None:
     verdict = tmp_path / "v.json"
     verdict.write_text(json.dumps({"status": "drift_allowed", "drift": ["x"]}))

@@ -109,7 +109,6 @@ __all__ = [
     "ReconstructionObjectiveConfig",
     "SSLConfigSchema",
     "SSLObjectiveConfig",
-    "ServicesConfigSchema",
     "TrainingTaskConfigSchema",
     "ZeROOffload",
 ]
@@ -199,7 +198,7 @@ class ExperimentMetadataSchema(BaseModel):
     # This held the string "6.0" -- a *retired, unloadable* config tier (6.0 left
     # ACCEPTED_CONFIG_VERSIONS in PR #891, so declaring it at the root now raises)
     # standing as the default for an author's experiment revision. It is the same
-    # defect already fixed in `defaults_provider.py`, in its second location:
+    # defect the deleted defaults provider carried:
     # `metadata.version` versions the ARM, `config_version` versions the SCHEMA,
     # and the v5/v6 -> 1.0 restart smeared the second into the first.
     #
@@ -325,7 +324,9 @@ class R1RegularizationConfig(BaseModel):
     model_config = {"protected_namespaces": (), "extra": "forbid", "frozen": True}
 
     enabled: bool = Field(default=True)
-    weight: float = Field(default=10.0, ge=0)
+    weight: float = Field(
+        default=1.0, ge=0, description="Default 1.0; an unwritten weight counts as declared."
+    )
     probability: float = Field(default=1.0, ge=0, le=1)
     interval: int = Field(default=16, gt=0)
 
@@ -400,7 +401,6 @@ class DiffusionObjectiveConfig(BaseModel):
 
     # DEPRECATED: Use training.diffusion instead
     cond_drop_prob: float = Field(default=0.1, ge=0, le=1)
-    enable_diffusion_amp: bool = Field(default=False)
     enforce_output_range: bool = Field(default=True)
     sampler: str = Field(
         default="ddpm", description="Sampling method: ddpm, ddim, predictor_corrector"
@@ -555,23 +555,6 @@ class SSLConfigSchema(BaseModel):
     ema_decay: float = Field(default=0.996, ge=0, le=1)
     lambda_ssl: float = Field(default=1.0, ge=0)
     multi_contrast_contrastive: MultiContrastContrastiveConfigSchema | None = Field(default=None)
-
-
-class ServicesConfigSchema(BaseModel):
-    """Configuration for optional services."""
-
-    model_config = {"protected_namespaces": (), "extra": "forbid", "frozen": True}
-
-    enable_logging: bool = Field(default=True)
-    enable_checkpointing: bool = Field(default=True)
-    enable_profiling: bool = Field(default=False)
-    enable_metrics_tracking: bool = Field(default=True)
-    enable_visualization: bool = Field(default=True)
-    enable_early_stopping: bool = Field(default=False)
-    enable_validation: bool = Field(default=True)
-    enable_brain_extraction: bool = Field(default=True)
-    enable_co_registration: bool = Field(default=True)
-    enable_memory_optimization: bool = Field(default=True)
 
 
 class TrainingTaskConfigSchema(BaseModel):
@@ -919,8 +902,7 @@ class DeepSpeedConfigSchema(BaseModel):
     round_robin_gradients: bool = Field(default=False)
     stage3_gather_16bit_weights_on_model_save: bool = Field(
         default=True,
-        description="Lets save_16bit_model() emit a consolidated checkpoint under "
-        "ZeRO-3.",
+        description="Lets save_16bit_model() emit a consolidated checkpoint under ZeRO-3.",
     )
     allow_multi_engine: bool = Field(
         default=False,
@@ -982,6 +964,20 @@ class DeepSpeedConfigSchema(BaseModel):
                 f"parallel.deepspeed.round_robin_gradients is a ZeRO stage-2 option; "
                 f"zero_stage={self.zero_stage} never reads it, so it would be "
                 "advertised and inert. Set zero_stage: 2, or remove it."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _deepcompile_needs_the_optimizer_on_gpu(self) -> "DeepSpeedConfigSchema":
+        """DeepCompile leaves its gradients where an offloaded optimizer never reads them.
+
+        Measured on DeepSpeed 0.19.6 at stages 1, 2 and 3: no error, and no weight moves.
+        """
+        if self.compile.enabled and self.offload_optimizer != "none":
+            raise ValueError(
+                f"parallel.deepspeed.compile.enabled with offload_optimizer: "
+                f"'{self.offload_optimizer}' trains nothing: the offloaded optimizer never "
+                "receives the gradients. Set offload_optimizer: 'none', or compile.enabled: false."
             )
         return self
 
@@ -1158,11 +1154,12 @@ class ParallelismConfigSchema(BaseModel):
     )
     num_devices: int = Field(default=1, gt=0)
     num_nodes: int = Field(default=1, gt=0)
-    backend: DistBackend = Field(
-        default="nccl",
+    backend: DistBackend | None = Field(
+        default=None,
         description="Process-group backend. THIS is the SSOT; the "
         "`train-distributed --backend` flag overrides it only when explicitly "
-        "passed. Previously read by nothing — setup_distributed took the CLI flag, "
+        "passed. null (the default) follows the run's device: its own native backend "
+        "(nccl on CUDA, gloo on the host). Previously read by nothing — setup_distributed took the CLI flag, "
         "whose own default made 'user asked for nccl' indistinguishable from "
         "'argparse filled it in' (#621 F3).",
     )

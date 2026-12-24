@@ -28,8 +28,6 @@ campaign can produce the comparative table from spec §5.
 
 from __future__ import annotations
 
-from typing import Any
-
 import torch
 import torch.nn as nn
 
@@ -78,11 +76,35 @@ class HSMNOOperator(CSMNOOperator):
     mechanisms (physical Δt, spectral) is added.
     """
 
-    def __init__(self, **kwargs: Any) -> None:
-        kwargs.setdefault("scan_mode", "hilbert_2d")
-        kwargs["use_physical_arc"] = False
-        kwargs["disable_spectral"] = True
-        super().__init__(**kwargs)
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        spatial_shape: tuple[int, ...],
+        num_layers: int = 4,
+        modes: int = 16,
+        dim: int = 32,
+        d_state: int = 16,
+        scan_mode: str = "hilbert_2d",
+        activation: str = "gelu",
+        arc_step: str = "physical",
+        kernel_backend: str = "python",
+    ) -> None:
+        super().__init__(
+            in_channels=in_channels,
+            out_channels=out_channels,
+            spatial_shape=spatial_shape,
+            num_layers=num_layers,
+            modes=modes,
+            dim=dim,
+            d_state=d_state,
+            scan_mode=scan_mode,
+            use_physical_arc=False,
+            disable_spectral=True,
+            activation=activation,
+            arc_step=arc_step,
+            kernel_backend=kernel_backend,
+        )
 
 
 @register_model(
@@ -118,11 +140,35 @@ class CMNOOperator(CSMNOOperator):
     physical-Δt mechanism.
     """
 
-    def __init__(self, **kwargs: Any) -> None:
-        kwargs.setdefault("scan_mode", "hilbert_2d")
-        kwargs["use_physical_arc"] = True
-        kwargs["disable_spectral"] = True
-        super().__init__(**kwargs)
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        spatial_shape: tuple[int, ...],
+        num_layers: int = 4,
+        modes: int = 16,
+        dim: int = 32,
+        d_state: int = 16,
+        scan_mode: str = "hilbert_2d",
+        activation: str = "gelu",
+        arc_step: str = "physical",
+        kernel_backend: str = "python",
+    ) -> None:
+        super().__init__(
+            in_channels=in_channels,
+            out_channels=out_channels,
+            spatial_shape=spatial_shape,
+            num_layers=num_layers,
+            modes=modes,
+            dim=dim,
+            d_state=d_state,
+            scan_mode=scan_mode,
+            use_physical_arc=True,
+            disable_spectral=True,
+            activation=activation,
+            arc_step=arc_step,
+            kernel_backend=kernel_backend,
+        )
 
 
 @register_model(
@@ -158,11 +204,35 @@ class SMNOOperator(CSMNOOperator):
     CS-MNO. Useful as the spec's pre-2025 "strong baseline" point.
     """
 
-    def __init__(self, **kwargs: Any) -> None:
-        kwargs.setdefault("scan_mode", "hilbert_2d")
-        kwargs["use_physical_arc"] = False
-        kwargs["disable_spectral"] = False
-        super().__init__(**kwargs)
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        spatial_shape: tuple[int, ...],
+        num_layers: int = 4,
+        modes: int = 16,
+        dim: int = 32,
+        d_state: int = 16,
+        scan_mode: str = "hilbert_2d",
+        activation: str = "gelu",
+        arc_step: str = "physical",
+        kernel_backend: str = "python",
+    ) -> None:
+        super().__init__(
+            in_channels=in_channels,
+            out_channels=out_channels,
+            spatial_shape=spatial_shape,
+            num_layers=num_layers,
+            modes=modes,
+            dim=dim,
+            d_state=d_state,
+            scan_mode=scan_mode,
+            use_physical_arc=False,
+            disable_spectral=False,
+            activation=activation,
+            arc_step=arc_step,
+            kernel_backend=kernel_backend,
+        )
 
 
 # ── ME-MNO: cubic-group averaging wrapper ─────────────────────────────
@@ -318,13 +388,25 @@ class MEMNOOperator(nn.Module):
             Use with 3-D inputs ``[B, C, D, H, W]``. The architecture
             backbone must also be 3-D (``scan_mode="hilbert_3d"``,
             ``spatial_shape=(D, H, W)``).
-        backbone_kwargs: passed verbatim to ``CSMNOOperator``.
+        The remaining arguments are ``CSMNOOperator``'s own.
     """
 
     def __init__(
         self,
+        in_channels: int,
+        out_channels: int,
+        spatial_shape: tuple[int, ...],
         symmetry_group: str = "d4",
-        **backbone_kwargs: Any,
+        num_layers: int = 4,
+        modes: int = 16,
+        dim: int = 32,
+        d_state: int = 16,
+        scan_mode: str = "hilbert_2d",
+        use_physical_arc: bool = True,
+        disable_spectral: bool = False,
+        activation: str = "gelu",
+        arc_step: str = "physical",
+        kernel_backend: str = "python",
     ) -> None:
         super().__init__()
         if symmetry_group not in ("d4", "identity", "oh"):
@@ -333,7 +415,21 @@ class MEMNOOperator(nn.Module):
                 f"{{'identity', 'd4', 'oh'}}, got {symmetry_group!r}"
             )
         self.symmetry_group = symmetry_group
-        self.backbone = CSMNOOperator(**backbone_kwargs)
+        self.backbone = CSMNOOperator(
+            in_channels=in_channels,
+            out_channels=out_channels,
+            spatial_shape=spatial_shape,
+            num_layers=num_layers,
+            modes=modes,
+            dim=dim,
+            d_state=d_state,
+            scan_mode=scan_mode,
+            use_physical_arc=use_physical_arc,
+            disable_spectral=disable_spectral,
+            activation=activation,
+            arc_step=arc_step,
+            kernel_backend=kernel_backend,
+        )
 
         # Cross-check: 'oh' requires a 3-D backbone, 'd4' a 2-D backbone.
         backbone_rank = len(self.backbone.spatial_shape)
@@ -401,7 +497,7 @@ class GMNOOperator(nn.Module):
         in_channels: int,
         out_channels: int,
         spatial_shape: tuple[int, int, int],
-        n_layers: int = 4,
+        num_layers: int = 4,
         modes: int = 8,
         dim: int = 32,
         d_state: int = 16,
@@ -409,7 +505,6 @@ class GMNOOperator(nn.Module):
         use_physical_arc: bool = True,
         disable_spectral: bool = False,
         activation: str = "gelu",
-        **_unused: Any,
     ) -> None:
         super().__init__()
 
@@ -453,7 +548,7 @@ class GMNOOperator(nn.Module):
                     disable_spectral=disable_spectral,
                     activation=activation,
                 )
-                for _ in range(n_layers)
+                for _ in range(num_layers)
             ]
         )
 

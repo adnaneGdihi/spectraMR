@@ -11,12 +11,11 @@ from __future__ import annotations
 import pytest
 import torch
 
-from spectramr.infrastructure.physics.coil_noise_fit import estimate_covariance_from_nullspace
 from spectramr.infrastructure.physics.coil_sensitivity import estimate_csm_espirit
-from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
+from spectramr.infrastructure.physics.fft_ops import fft2c
 from spectramr.infrastructure.physics.m4raw_noise import single_repetition_covariance
+from spectramr.infrastructure.physics.native_noise_fit import NonBandSupportError
 from spectramr.infrastructure.physics.scan_coil_calibration import (
-    NonBandSupportError,
     as_slice_batch,
     calibrate_scan,
     fit_scan_covariance,
@@ -75,10 +74,9 @@ class TestTheSlicesAreTheBatchAxis:
 
     def test_one_map_per_slice_and_one_covariance_per_scan(self) -> None:
         volume = _volume()
-        calibration = calibrate_scan(volume, _support(volume), fit_covariance=True)
+        calibration = calibrate_scan(volume, _support(volume))
         assert calibration.maps.shape == volume.shape
-        assert calibration.covariance is not None
-        assert calibration.covariance.shape == (4, 4)
+        assert fit_scan_covariance(volume, _support(volume)).shape == (4, 4)
 
     def test_a_single_slice_is_accepted(self) -> None:
         assert as_slice_batch(_volume(slices=1)[0]).shape == (1, 4, _SIZE, _SIZE)
@@ -99,22 +97,10 @@ class TestTheSampledFractionCorrection:
         fitted = fit_scan_covariance(volume, _support(volume))
         assert _relative_error(fitted) < 0.03
 
-    def test_without_it_the_fit_is_low_by_the_sampled_fraction(self) -> None:
-        """The planted defect: the raw image-domain fit reads f * Sigma."""
-        volume = _volume()
-        subspace = estimate_csm_espirit(volume, num_coils=4, return_subspace=True)
-        raw = estimate_covariance_from_nullspace(ifft2c(volume), subspace.null_projector)
-        truth = single_repetition_covariance().to(torch.complex128)
-        ratio = float(raw.diagonal().real.sum() / truth.diagonal().real.sum())
-        fraction = (_SIZE - _ZERO_COLS) / _SIZE
-        assert ratio == pytest.approx(fraction, abs=0.03), (ratio, fraction)
-
     def test_a_fully_sampled_scan_is_left_as_fitted(self) -> None:
         volume = _volume(zero_cols=0)
-        calibration = calibrate_scan(volume, _support(volume), fit_covariance=True)
-        assert calibration.sampled_fraction == 1.0
-        assert calibration.covariance is not None
-        assert _relative_error(calibration.covariance) < 0.03
+        assert calibrate_scan(volume, _support(volume)).sampled_fraction == 1.0
+        assert _relative_error(fit_scan_covariance(volume, _support(volume))) < 0.03
 
 
 class TestTheSupportMustBeABand:
@@ -139,12 +125,12 @@ class TestTheSupportMustBeABand:
         volume = _volume(zero_cols=0)
         volume[..., 3::4] = 0
         with pytest.raises(NonBandSupportError, match="contiguous band"):
-            calibrate_scan(volume, _support(volume), fit_covariance=True)
+            fit_scan_covariance(volume, _support(volume))
 
     def test_a_support_of_the_wrong_width_is_refused(self) -> None:
         volume = _volume()
         with pytest.raises(ValueError, match="phase-encode columns"):
-            calibrate_scan(volume, torch.ones(7, dtype=torch.bool), fit_covariance=False)
+            calibrate_scan(volume, torch.ones(7, dtype=torch.bool))
 
 
 def _undersampled(gain: float = 1.0, seed: int = 0, size: int = 256) -> torch.Tensor:
@@ -193,41 +179,41 @@ class TestTheAcsPolicy:
     def test_the_acs_fit_recovers_the_trace_at_the_committed_level(self, seed) -> None:
         """Within 3 %: measured 0.991-1.009 over four noise draws (mean 1.003)."""
         volume = _undersampled(seed=seed)
-        calibration = calibrate_scan(
-            volume, _support(volume), fit_covariance=True, support_policy="acs"
-        )
-        assert calibration.covariance is not None
-        assert _trace_ratio(calibration.covariance) == pytest.approx(1.0, abs=0.03)
-        assert calibration.fit_fraction == pytest.approx(24 / 256)
-        assert calibration.support_policy == "acs"
-        assert 0.05 < calibration.leak_bound < 0.2
+        covariance = fit_scan_covariance(volume, _support(volume), support_policy="acs")
+        assert _trace_ratio(covariance) == pytest.approx(1.0, abs=0.03)
 
     def test_the_whole_support_fit_still_raises_by_default(self) -> None:
         volume = _undersampled()
         with pytest.raises(NonBandSupportError, match="contiguous band"):
-            calibrate_scan(volume, _support(volume), fit_covariance=True)
-
-    def test_the_leak_bound_is_logged(self, caplog) -> None:
-        import logging
-
-        volume = _undersampled()
-        with caplog.at_level(logging.INFO):
-            calibrate_scan(volume, _support(volume), fit_covariance=True, support_policy="acs")
-        assert any("leak bound" in r.message for r in caplog.records)
+            fit_scan_covariance(volume, _support(volume))
 
     def test_a_band_is_fitted_whole_under_acs_too(self) -> None:
         volume = _volume()
-        band = calibrate_scan(volume, _support(volume), fit_covariance=True)
-        acs = calibrate_scan(volume, _support(volume), fit_covariance=True, support_policy="acs")
-        assert acs.leak_bound is None and band.leak_bound is None
-        torch.testing.assert_close(acs.covariance, band.covariance)
+        band = fit_scan_covariance(volume, _support(volume))
+        acs = fit_scan_covariance(volume, _support(volume), support_policy="acs")
+        torch.testing.assert_close(acs, band)
 
     def test_the_bound_is_on_amplitude_so_high_snr_still_leaks(self) -> None:
         """Not an accuracy claim: the documented limit, pinned so no reader takes the
         ACS policy as SNR-independent. At ten times the signal the ACS fit reads
         ~2.6x the true trace (the whole random support ~4.4x)."""
         volume = _undersampled(gain=10.0)
-        calibration = calibrate_scan(
-            volume, _support(volume), fit_covariance=True, support_policy="acs"
-        )
-        assert _trace_ratio(calibration.covariance) > 1.5
+        covariance = fit_scan_covariance(volume, _support(volume), support_policy="acs")
+        assert _trace_ratio(covariance) > 1.5
+
+
+class TestKeepEigenvalue:
+    """The leading eigenvalue is opt-in and never perturbs the maps it rides along with."""
+
+    def test_the_default_carries_none(self) -> None:
+        volume = _volume()
+        bare = calibrate_scan(volume, _support(volume))
+        assert bare.leading_eigenvalue is None
+
+    def test_asking_leaves_the_maps_bit_identical(self) -> None:
+        volume = _volume()
+        bare = calibrate_scan(volume, _support(volume))
+        rich = calibrate_scan(volume, _support(volume), keep_eigenvalue=True)
+        assert torch.equal(bare.maps, rich.maps)
+        assert rich.leading_eigenvalue is not None
+        assert rich.leading_eigenvalue.shape == (2, _SIZE, _SIZE)

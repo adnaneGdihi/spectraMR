@@ -7,7 +7,7 @@ matplotlib.use("Agg")
 import numpy as np
 import pandas as pd
 
-from spectramr.infrastructure.reporting.catalog.examples_payloads import make_paired_rows
+from spectramr.infrastructure.reporting.catalog.examples_payloads_runs import make_paired_rows
 from spectramr.infrastructure.reporting.comparison.effect_forest import adjusted_p, make
 
 ARMS = ["a", "b", "c"]

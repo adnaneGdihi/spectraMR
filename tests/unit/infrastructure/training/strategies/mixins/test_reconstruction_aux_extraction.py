@@ -66,6 +66,7 @@ def _collated() -> dict[str, torch.Tensor]:
         "target": torch.randn(_B, _C, _S, _S),
         "mask": torch.ones(_B, 1, _S, _S),
         "kspace": torch.randn(_B, _C, _S, _S),
+        "measured_kspace": torch.randn(_B, _C, _S, _S),
     }
 
 
@@ -99,6 +100,14 @@ class TestTheRegression:
         )
         assert context.get("measured_kspace") is not None
         assert context.get("mask") is not None
+
+
+def test_kspace_alone_is_not_taken_for_measured_kspace() -> None:
+    """The loader's ``kspace`` key no longer stands in for ``measured_kspace``."""
+    raw = _collated()
+    del raw["measured_kspace"]
+    context = _Probe()._prepare_batch_context_reconstruction(raw["input"], raw["target"], batch=raw)
+    assert context.get("measured_kspace") is None
 
 
 class TestTheFlattener:
@@ -137,11 +146,14 @@ def test_the_strategy_that_this_unblocks_still_demands_both() -> None:
     """
     import inspect
 
+    from spectramr.infrastructure.training.strategies import equivariant_imaging_step
     from spectramr.infrastructure.training.strategies.equivariant_imaging_strategy import (
         EquivariantImagingStrategy,
     )
 
-    source = inspect.getsource(EquivariantImagingStrategy._compute_losses_impl)
+    hook = inspect.getsource(EquivariantImagingStrategy._compute_losses_impl)
+    assert "compute_losses(self," in hook  # the hook delegates to the step module's body
+    source = inspect.getsource(equivariant_imaging_step.compute_losses)
     assert "measured_kspace" in source
     assert "raise ValueError" in source
 
@@ -154,21 +166,23 @@ class TestTheMissingManifestMessage:
     round trip to work out the command; naming the command does not.
     """
 
-    def test_it_names_the_generator(self) -> None:
-        from spectramr.data.builders.manifest_loader import _missing_manifest_message
+    def test_it_names_the_path_and_the_generator(self, tmp_path) -> None:
+        from spectramr.data.index.manifest_v1 import (
+            REGENERATE,
+            ManifestRefusedError,
+            require_manifest,
+        )
 
-        message = _missing_manifest_message("data/manifests/m4raw_multicoil_val.json")
-        assert "data/manifests/m4raw_multicoil_val.json" in message
-        assert "regenerate_cluster_manifests.py" in message
+        missing = tmp_path / "m4raw_multicoil_val.json"
+        with pytest.raises(ManifestRefusedError) as refused:
+            require_manifest(missing, knob="data.source.index_path")
+        assert str(missing) in str(refused.value)
+        assert REGENERATE in str(refused.value)
 
-    def test_a_nex_manifest_also_names_the_filter_that_builds_it(self) -> None:
-        from spectramr.data.builders.manifest_loader import _missing_manifest_message
 
-        message = _missing_manifest_message("data/manifests/m4raw_train_nex3.json")
-        assert "--min-reps 3" in message
+def test_every_measured_input_map_has_an_aux_key() -> None:
+    from spectramr.infrastructure.training.strategies.mixins import reconstruction as mod
 
-    def test_a_plain_manifest_does_not_mention_the_filter(self) -> None:
-        """Otherwise the hint is noise on the common path."""
-        from spectramr.data.builders.manifest_loader import _missing_manifest_message
-
-        assert "--min-reps" not in _missing_manifest_message("data/manifests/m4raw_train.json")
+    assert {k: mod.AUX_KEY_MAPPING[k] for k in mod.INPUT_MAP_KEYS.values()} == {
+        k: (k,) for k in mod.INPUT_MAP_KEYS.values()
+    }

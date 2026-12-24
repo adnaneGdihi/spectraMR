@@ -21,7 +21,7 @@ step counts). When absent, a uniform schedule is derived from the model's
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 import torch.nn.functional as F
@@ -36,6 +36,9 @@ logger = logging.getLogger(__name__)
 
 class ProgressiveGANStrategy(GANTrainingStrategy):
     """GAN strategy with progressive resolution growth and fade-in annealing."""
+
+    #: ``train_step`` delegates the critic step to ``GANTrainingStrategy``.
+    reads_critic_loss_knobs: ClassVar[bool] = True
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -111,8 +114,10 @@ class ProgressiveGANStrategy(GANTrainingStrategy):
 
         max_iters = int(getattr(self.config.training, "max_iterations", 0) or 0)
         if max_iters <= 0:
-            # No budget known: keep the model at its final phase from the start.
-            return [1] * num_phases
+            raise ValueError(
+                "progressive_gan needs training.gan.phase_schedule or training.max_iterations > 0 "
+                "to size its phases; with neither it would sit at the final resolution from step 0."
+            )
         per_phase = max(max_iters // num_phases, 1)
         return [per_phase] * num_phases
 
@@ -208,7 +213,7 @@ class ProgressiveGANStrategy(GANTrainingStrategy):
         phase, alpha = self._apply_phase(resolve_loop_iteration(self))
         if input_batch is None or target_batch is None:
             input_batch, target_batch = self._unpack_batch(batch)
-        target_batch = self._to_phase_resolution(self._to_device(target_batch))
+        target_batch = self._to_phase_resolution(target_batch)
         steps = super().train_step(
             batch,
             epoch,

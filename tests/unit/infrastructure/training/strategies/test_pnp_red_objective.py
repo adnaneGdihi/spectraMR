@@ -15,8 +15,7 @@ tests assert the KEY properties of the fix:
   recon loss, and folds it into ``g_total_loss``;
 * the RED term flows gradient into the generator/denoiser parameters
   (so it actually shapes training, not a detached constant);
-* the weight is read from ``config.losses.reconstruction.lambda_red`` (SSOT),
-  falling back to the module default when the knob is absent.
+* the weight is the declared ``training.pnp.lambda_red`` (schema default 0.05).
 
 The strategy is constructed via ``object.__new__`` with only the attributes
 the tested method touches; the parent ``_compute_losses_impl`` is stubbed so
@@ -32,7 +31,6 @@ import torch.nn as nn
 
 from spectramr.infrastructure.training.strategies import reconstruction as recon_mod
 from spectramr.infrastructure.training.strategies.pnp_strategy import (
-    _DEFAULT_LAMBDA_RED,
     PnPStrategy,
 )
 
@@ -48,15 +46,13 @@ class _Denoiser(nn.Module):
         return self.conv(x)
 
 
-def _make_strategy(generator: nn.Module, lambda_red: float | None) -> PnPStrategy:
+def _make_strategy(generator: nn.Module, lambda_red: float) -> PnPStrategy:
     """Build a PnPStrategy with only the attrs the RED path touches."""
     s = object.__new__(PnPStrategy)
-    recon_cfg = types.SimpleNamespace()
-    if lambda_red is not None:
-        recon_cfg.lambda_red = lambda_red
-    losses = types.SimpleNamespace(reconstruction=recon_cfg)
-    s.config = types.SimpleNamespace(losses=losses)
+    s.config = types.SimpleNamespace()
     s.env = types.SimpleNamespace(generator=generator)
+    s._pnp_cfg = types.SimpleNamespace(enabled=True, lambda_red=lambda_red)
+    s._denoiser = generator
     return s
 
 
@@ -64,7 +60,8 @@ def _stub_parent(monkeypatch, base_dict):
     """Stub ReconstructionTrainingStrategy._compute_losses_impl -> base_dict."""
 
     def _fake(self, *, input_batch=None, target_batch=None, epoch=0, **kwargs):
-        # Return a fresh copy so each call is independent.
+        # The parent exposes its grad-carrying prediction on the strategy.
+        self._last_prediction = self.env.generator(input_batch)
         return dict(base_dict)
 
     monkeypatch.setattr(
@@ -114,15 +111,25 @@ class TestPnPRedObjective:
             "RED term produced zero gradient on the denoiser params"
         )
 
-    def test_weight_read_from_config_lambda_red(self, monkeypatch):
+    def test_weight_is_the_declared_pnp_lambda_red(self, monkeypatch):
         gen = _Denoiser()
-        s = _make_strategy(gen, lambda_red=2.5)
-        assert s._red_weight() == 2.5
+        _stub_parent(monkeypatch, {"g_total_loss": torch.zeros(())})
+        x = torch.randn(1, 2, 8, 8)
+        out = _make_strategy(gen, lambda_red=2.5)._compute_losses_impl(
+            input_batch=x, target_batch=x, epoch=0
+        )["loss_red"]
+        with torch.no_grad():
+            expected = 2.5 * _make_strategy(gen, 2.5)._red_prior(gen(x))
+        torch.testing.assert_close(out.detach(), expected)
 
-    def test_weight_falls_back_to_default(self, monkeypatch):
-        gen = _Denoiser()
-        s = _make_strategy(gen, lambda_red=None)  # no knob declared
-        assert s._red_weight() == _DEFAULT_LAMBDA_RED
+    def test_schema_default_and_validation(self):
+        from pydantic import ValidationError
+
+        from spectramr.config.schemas.training.base import PnPTrainingConfigSchema
+
+        assert PnPTrainingConfigSchema().lambda_red == 0.05
+        with pytest.raises(ValidationError):
+            PnPTrainingConfigSchema(lambda_red=-1.0)
 
     def test_weight_scales_red_term(self, monkeypatch):
         # Same denoiser + input, two weights -> RED term scales linearly.
@@ -164,6 +171,7 @@ def _pnp_strategy(generator, *, iters=2, rho=1.0, sn_iters=3, lip=1.0, in_ch=2):
         rho=rho,
         spectral_norm_iters=sn_iters,
         denoiser_lipschitz_constant=lip,
+        lambda_red=0.05,
     )
     training = types.SimpleNamespace(pnp=pnp)
     model = types.SimpleNamespace(in_channels=in_ch)
@@ -357,3 +365,39 @@ class TestPnPComplexLayout:
         out = s.run_pnp(y, mask)
         assert out.shape == (1, 1, h, w)
         assert out.is_complex()
+
+
+def test_red_is_skipped_when_pnp_is_disabled(monkeypatch):
+    gen = _Denoiser()
+    s = _make_strategy(gen, None)
+    s._pnp_cfg = types.SimpleNamespace(enabled=False)
+    _stub_parent(monkeypatch, {"g_total_loss": torch.zeros(())})
+    x = torch.randn(1, 2, 8, 8)
+    assert "loss_red" not in s._compute_losses_impl(input_batch=x, target_batch=x, epoch=0)
+
+
+def test_unconsumed_admm_knob_raises():
+    import pytest
+
+    from spectramr.config.schemas.training.base import PnPTrainingConfigSchema
+
+    s = object.__new__(PnPStrategy)
+    s._pnp_cfg = PnPTrainingConfigSchema(enabled=True, rho=2.0)
+    with pytest.raises(ValueError, match="rho"):
+        s._refuse_unconsumed_admm_knobs()
+    s._pnp_cfg = PnPTrainingConfigSchema(enabled=True, rho=1.0)
+    s._refuse_unconsumed_admm_knobs()
+
+
+def test_a_diffusion_denoiser_is_called_at_step_zero():
+    """A generator that refuses a call without timesteps is handed t=0, the clean rung."""
+    from spectramr.infrastructure.training.strategies.pnp_strategy import step_zero_kwargs
+
+    class _Timed(nn.Module):
+        def forward(self, x, timesteps=None):
+            return x
+
+    x = torch.zeros(3, 2, 4, 4)
+    kw = step_zero_kwargs(_Timed(), x)
+    assert torch.equal(kw["timesteps"], torch.zeros(3, dtype=torch.long))
+    assert step_zero_kwargs(_Denoiser(), x) == {}

@@ -64,7 +64,6 @@ class _Regulariser(nn.Module):
     requires_paired_data=False,
     workflows=frozenset({Regime.FLOW}),
     tasks=frozenset({Task.RECONSTRUCTION}),
-    strict_kwargs=True,
 )
 class FlowKTUnrolled(nn.Module):
     """Gradient-step unrolling with a shared or per-cascade (2+1)D regulariser.

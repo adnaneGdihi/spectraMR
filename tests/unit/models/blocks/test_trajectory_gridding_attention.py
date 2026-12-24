@@ -7,9 +7,9 @@ import math
 import pytest
 import torch
 
+from spectramr.models.blocks.trajectory_fourier_features import TrajectoryFourierFeatures
 from spectramr.models.blocks.trajectory_gridding_attention import (
     KERNEL_SIGMA_CELLS,
-    TrajectoryFourierFeatures,
     TrajectoryGriddingAttention,
 )
 

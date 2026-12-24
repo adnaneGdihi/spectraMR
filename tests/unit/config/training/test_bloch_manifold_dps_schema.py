@@ -5,10 +5,7 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from spectramr.config.schemas.training.bloch_manifold_dps import (
-    BlochManifoldDPSConfig,
-    TrainingConfigBlochManifoldDPS,
-)
+from spectramr.config.schemas.training.bloch_manifold_dps import BlochManifoldDPSConfig
 
 
 def _valid_block(**overrides) -> dict:
@@ -80,20 +77,6 @@ def test_empty_manifold_rejected():
 def test_bad_pulse_sequence_rejected():
     with pytest.raises(ValidationError):
         BlochManifoldDPSConfig.model_validate(_valid_block(pulse_sequence="epi"))
-
-
-def test_top_level_schema_extends_diffusion_and_mounts_block():
-    from spectramr.config.schemas.training.diffusion import TrainingConfigDiffusion
-
-    # The top-level config extends the diffusion schema (so it inherits
-    # timesteps / noise_schedule / sampler / ...) and adds the required
-    # bloch_manifold_dps block as a typed field.
-    assert issubclass(TrainingConfigBlochManifoldDPS, TrainingConfigDiffusion)
-    fields = TrainingConfigBlochManifoldDPS.model_fields
-    assert "bloch_manifold_dps" in fields
-    assert fields["bloch_manifold_dps"].annotation is BlochManifoldDPSConfig
-    # extra='allow' mirrors the sibling twin-DPS schema (carries VF blocks).
-    assert TrainingConfigBlochManifoldDPS.model_config["extra"] == "allow"
 
 
 def test_full_yaml_loads_through_settings():

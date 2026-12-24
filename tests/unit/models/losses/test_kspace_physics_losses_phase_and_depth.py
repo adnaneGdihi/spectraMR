@@ -29,23 +29,23 @@ def test_frequency_weighted_l1_complex_is_the_weighted_modulus_of_the_difference
 
 
 def test_sobolev_kspace_5d_pairs_real_and_imag_within_each_slice() -> None:
-    """[B, C, D, H, W] must fold D into B, not interleave D with the re/im channels."""
+    """[B, C, H, W, D] must fold D into B, not interleave D with the re/im channels."""
     torch.manual_seed(2)
-    pred = torch.randn(2, 2, 3, 8, 8)
-    target = torch.randn(2, 2, 3, 8, 8)
+    pred = torch.randn(2, 2, 6, 4, 3)
+    target = torch.randn(2, 2, 6, 4, 3)
     loss = SobolevKSpaceLoss(reduction="none")
-    per_slice = torch.cat([loss(pred[:, :, d], target[:, :, d]) for d in range(3)])
+    per_slice = torch.cat([loss(pred[..., d], target[..., d]) for d in range(3)])
     folded = loss(pred, target)
     torch.testing.assert_close(folded.sum(), per_slice.sum())
     torch.testing.assert_close(SobolevKSpaceLoss()(pred, target), per_slice.mean())
 
 
 def test_frequency_weighted_l1_5d_matches_the_per_slice_loss() -> None:
-    pred = torch.randn(1, 2, 2, 8, 8)
-    target = torch.randn(1, 2, 2, 8, 8)
+    pred = torch.randn(1, 2, 6, 4, 3)
+    target = torch.randn(1, 2, 6, 4, 3)
     loss = FrequencyWeightedL1Loss(reduction="none")
     folded = loss(pred, target)
-    torch.testing.assert_close(folded[1], loss(pred[:, :, 1], target[:, :, 1])[0])
+    torch.testing.assert_close(folded[1], loss(pred[..., 1], target[..., 1])[0])
 
 
 @pytest.mark.parametrize("cls", [FrequencyWeightedL1Loss, SobolevKSpaceLoss])

@@ -34,40 +34,53 @@ class CyclePhysioDiffGenerator(nn.Module, IGenerator):
         self,
         in_channels: int = 1,
         out_channels: int = 1,
-        img_size: int = 256,
+        image_size: int = 256,
         patch_size: int = 4,
-        embed_dim: int = 96,
+        embedding_dim: int = 96,
         sequence_type: str = "SE",
         diffusion_timesteps: int = 1000,
         latent_channels: int = 4,
-        **kwargs,
+        depths: tuple[int, ...] | None = None,
+        num_heads: tuple[int, ...] | None = None,
+        window_size: int | None = None,
+        mlp_ratio: float | None = None,
+        qkv_bias: bool | None = None,
+        dropout: float | None = None,
+        attn_drop_rate: float | None = None,
     ):
-        """__init__.
-
+        """
         Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            img_size (int): Description.
-            patch_size (int): Description.
-            embed_dim (int): Description.
-            sequence_type (str): Description.
-            diffusion_timesteps (int): Description.
-            latent_channels (int): Description.
+            depths, num_heads, window_size, mlp_ratio, qkv_bias, dropout, attn_drop_rate:
+                SwinTransformerGenerator options; ``None`` leaves its own default.
         """
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
-        self.img_size = img_size
+        self.img_size = image_size
+
+        swin_options = {
+            k: v
+            for k, v in {
+                "depths": depths,
+                "num_heads": num_heads,
+                "window_size": window_size,
+                "mlp_ratio": mlp_ratio,
+                "qkv_bias": qkv_bias,
+                "drop_rate": dropout,
+                "attn_drop_rate": attn_drop_rate,
+            }.items()
+            if v is not None
+        }
 
         # 1. Physics Branch (SwinUNETR -> Q-Maps)
         # Output 3 channels: PD, T1, T2
         self.physics_encoder = SwinTransformerGenerator(
             in_channels=in_channels,
             out_channels=3,
-            img_size=img_size,
+            img_size=image_size,
             patch_size=patch_size,
-            embed_dim=embed_dim,
-            **kwargs,
+            embed_dim=embedding_dim,
+            **swin_options,
         )
 
         # 2. Bloch Simulator
@@ -89,11 +102,6 @@ class CyclePhysioDiffGenerator(nn.Module, IGenerator):
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "CyclePhysioDiff"
 
     def forward(
@@ -109,21 +117,7 @@ class CyclePhysioDiffGenerator(nn.Module, IGenerator):
         Returns:
             refined_img: Final output (if inference) or Diffusion Recon (if training)
             coarse_img: Physics-based output
-            q_maps: Quantitative maps [B, 3, H, W]
-
-        forward method for CyclePhysioDiffGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor, torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            q_maps: Quantitative maps [B, 3, H, W]"""
         # 1. Physics Branch
         q_maps = torch.abs(self.physics_encoder(x))  # [B, 3, H, W]
 
@@ -171,30 +165,11 @@ class CyclePhysioDiffGenerator(nn.Module, IGenerator):
         return refined_img, coarse_img, q_maps
 
     def generate(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
-        """generate.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         refined, _, _ = self.forward(x, **kwargs)
         return refined
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         return (input_shape[0], self.out_channels, input_shape[2], input_shape[3])
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return self.physics_encoder.get_parameter_count() + self.diffusion.get_parameter_count()

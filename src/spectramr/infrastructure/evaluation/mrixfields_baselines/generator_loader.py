@@ -25,7 +25,7 @@ StarGAN style determinism:
     the global RNG state is never touched.
 
 Dimension defaults (real checkpoints):
-    - ResNet: ``input_nc=1, output_nc=1, ngf=64, n_blocks=9``
+    - ResNet: ``input_nc=1, output_nc=1, ngf=64, num_blocks=9``
     - StarGAN: ``img_size=512, style_dim=64, max_conv_dim=512, input_nc=1``
       + ``latent_dim=16, num_domains=15`` (fixed).
 
@@ -42,6 +42,7 @@ from pathlib import Path
 import torch
 
 import spectramr.models.generators.cycle_gan  # noqa: F401 — side-effect: registers cyclegan_generator
+from spectramr.models.constructor_filter import declared_constructor_kwargs
 from spectramr.models.registry import get_model_class
 
 from .original_arch import (
@@ -55,7 +56,7 @@ from .original_arch import (
 # cluster-run command in docs/mrixfields2026_baseline_evaluation.rst).
 # ---------------------------------------------------------------------------
 
-_RESNET: dict[str, object] = {"input_nc": 1, "output_nc": 1, "ngf": 64, "n_blocks": 9}
+_RESNET: dict[str, object] = {"input_nc": 1, "output_nc": 1, "ngf": 64, "num_blocks": 9}
 _STARGAN: dict[str, object] = {"img_size": 512, "style_dim": 64, "max_conv_dim": 512, "input_nc": 1}
 _LATENT_DIM: int = 16
 _NUM_DOMAINS: int = 15
@@ -132,7 +133,11 @@ def load_baseline_generator(
     if method in ("cut", "cyclegan"):
         kw = {**_RESNET, **(resnet_kwargs or {})}
         gen_cls = get_model_class("cyclegan_generator")
-        model = gen_cls(**kw).to(device).eval()
+        model = (
+            gen_cls(**declared_constructor_kwargs(gen_cls, kw, site="mrixfields:cyclegan_generator"))
+            .to(device)
+            .eval()
+        )
         model.load_state_dict(extract_generator_state(state), strict=True)
 
         def fwd(x: torch.Tensor, _m: torch.nn.Module = model) -> torch.Tensor:

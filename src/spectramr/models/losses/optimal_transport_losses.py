@@ -29,7 +29,7 @@ from spectramr.models.ot.optimal_transport import (
 )
 
 
-@register_loss("sinkhorn", aliases=["wasserstein", "emd"])
+@register_loss("sinkhorn")
 class SinkhornDistance(nn.Module):
     """Sinkhorn (Entropic OT) Distance Loss.
 
@@ -100,7 +100,7 @@ class SinkhornDistance(nn.Module):
         return stacked
 
 
-@register_loss("dynamic_ot", aliases=["benamou_brenier", "ot_flow"])
+@register_loss("dynamic_ot")
 class DynamicOTFlow(nn.Module):
     r"""Dynamic Optimal Transport (Benamou-Brenier).
 
@@ -180,7 +180,7 @@ class DynamicOTFlow(nn.Module):
         return self.transport_loss(source, target, lambda_terminal)[0]
 
 
-@register_loss("kidot", aliases=["knowledge_informed_ot"])
+@register_loss("kidot")
 class KIDOTLoss(nn.Module):
     r"""Knowledge-Informed Dynamic Optimal Transport.
 

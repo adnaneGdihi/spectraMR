@@ -12,6 +12,7 @@ from typing import Any
 import torch
 
 # Import unified physics operator interface
+from spectramr.core.device_backend import memory_backend
 from spectramr.infrastructure.physics.interfaces import IPhysicsOperator
 
 # Use direct alias to protocol to avoid stub implementation
@@ -54,14 +55,12 @@ class StrategyContext:
 
     # Utility services
     mask_generator: Any | None = None  # KSpaceMaskGenerator
-    reconstruction_utils: Any | None = None  # ReconstructionUtilities
 
     # Performance settings
     use_amp: bool = False
     gradient_clip_norm: float | None = None
 
     # Additional utility services
-    fft_transformer: Any | None = None  # FFTTransformer
     complex_handler: Any | None = None  # ComplexTensorHandler
     loss_fn: Any | None = None  # Loss function
 
@@ -115,10 +114,6 @@ class StrategyContext:
         """Check if mask generator is available."""
         return self.mask_generator is not None
 
-    def has_reconstruction_utils(self) -> bool:
-        """Check if reconstruction utilities are available."""
-        return self.reconstruction_utils is not None
-
     def get_device_memory_info(self) -> dict[str, Any]:
         """Get memory information for the current device.
 
@@ -126,13 +121,12 @@ class StrategyContext:
             Dictionary with memory statistics
 
         """
-        if self.device.type == "cuda":
+        backend = memory_backend(self.device)
+        if backend is not None:
             return {
-                "allocated": torch.cuda.memory_allocated(self.device),
-                "reserved": torch.cuda.memory_reserved(self.device),
-                "total": torch.cuda.get_device_properties(
-                    self.device,
-                ).total_memory,
+                "allocated": backend.memory_allocated(self.device),
+                "reserved": backend.memory_reserved(self.device),
+                "total": backend.total_memory(self.device),
             }
         return {"allocated": 0, "reserved": 0, "total": 0}
 
@@ -150,11 +144,10 @@ class StrategyContext:
         logger.debug(f"  Gradient clipping: {self.gradient_clip_norm}")
         logger.debug(f"  FFT ops available: {self.has_fft_ops()}")
         logger.debug(f"  Mask generator available: {self.has_mask_generator()}")
-        logger.debug(f"  Reconstruction utils available: {self.has_reconstruction_utils()}")
         physics_ops = list(self.physics_ops.keys()) if self.physics_ops else "None"
         logger.debug(f"  Physics operators: {physics_ops}")
 
-        if self.device.type == "cuda":
+        if memory_backend(self.device) is not None:
             allocated_gb = memory_info["allocated"] / 1024**3
             logger.debug(f"  GPU Memory - Allocated: {allocated_gb:.2f} GB")
             reserved_gb = memory_info["reserved"] / 1024**3
@@ -169,8 +162,6 @@ def create_strategy_context(
     fft_ops: Any | None = None,
     physics_ops: dict[str, PhysicsOperator] | None = None,
     mask_generator: Any | None = None,
-    reconstruction_utils: Any | None = None,
-    fft_transformer: Any | None = None,
     complex_handler: Any | None = None,
     loss_fn: Any | None = None,
     **kwargs,
@@ -183,7 +174,6 @@ def create_strategy_context(
         fft_ops: FFT operations utility
         physics_ops: Dictionary of physics operators
         mask_generator: K-space mask generator
-        reconstruction_utils: Reconstruction utilities
         **kwargs: Additional context parameters
 
     Returns:
@@ -198,8 +188,6 @@ def create_strategy_context(
         fft_ops=fft_ops,
         physics_ops=physics_ops,
         mask_generator=mask_generator,
-        reconstruction_utils=reconstruction_utils,
-        fft_transformer=fft_transformer,
         complex_handler=complex_handler,
         loss_fn=loss_fn,
         **kwargs,

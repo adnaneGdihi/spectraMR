@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import torch
 
 from spectramr.data.collation.strategies import ImageCollateStrategy
-from spectramr.pipelines.train import _run_validation
+from spectramr.pipelines.training.validation.run import _run_validation
 from tests.unit.pipelines.test_validation_fail_loud import _logging_cfg, _make_pipeline
 
 

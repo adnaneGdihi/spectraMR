@@ -21,7 +21,7 @@ from typing import Any, ClassVar
 
 import torch
 
-from spectramr.config.schemas.enums import Regime, Task
+from spectramr.config.schemas.enums import LifecycleStage, Regime, Task
 from spectramr.infrastructure.physics.signal_models.flow_encoding import (
     encoding_directions,
     referenced_decode_phases,
@@ -29,6 +29,8 @@ from spectramr.infrastructure.physics.signal_models.flow_encoding import (
 )
 from spectramr.models.capabilities import StrategyCapabilities
 
+from .base import PAST_WARMUP
+from .listed_loss_build import build_listed_losses
 from .reconstruction import ReconstructionTrainingStrategy
 
 #: Which channel of a [B, 3, H, W] velocity field is which component.
@@ -89,15 +91,33 @@ class PhaseContrastFlowStrategy(ReconstructionTrainingStrategy):
         - ``inlet_mask`` / ``outlet_mask``: ``[B, 1, H, W]``, if flux_conservation
     """
 
+    reads_raw_batch_target = True
+
+    routed_loss_kwargs: ClassVar[frozenset[str]] = frozenset(
+        {"phase_contrast_velocity", "velocity_unwrap_consistency"}
+    )
+
+    #: Terms weighed inline by train_step; the image_losses fold must skip them.
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset(
+        {
+            "pinn",
+            "phase_contrast_velocity",
+            "velocity_unwrap_consistency",
+            "through_plane_flux_conservation",
+        }
+    )
+
     #: Velocity IS the estimated physical parameter, hence PARAMETER_MAPPING.
     #: Reconstruction from undersampled k-space is PhaseContrastReconStrategy's.
     capabilities: ClassVar[StrategyCapabilities] = StrategyCapabilities(
+        paradigm="phase_contrast_flow",
         workflows=frozenset({Regime.FLOW}),
         tasks=frozenset({Task.PARAMETER_MAPPING}),
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
     )
 
     def _setup_strategy_specific_components(self) -> None:
-        self._verify_strategy_config(expected_modes=("phase_contrast_flow", "reconstruction"))
+        self._verify_strategy_config()
         if getattr(self, "logging_service", None):
             self._log_config_features(self.logging_service)
 
@@ -152,10 +172,15 @@ class PhaseContrastFlowStrategy(ReconstructionTrainingStrategy):
 
         # Resolve every weight once, here, so an all-zero objective fails at
         # construction rather than after an epoch of meaningless training.
-        self._lambda_velocity = self._get_loss_weight("phase_contrast_velocity")
-        self._lambda_flux = self._get_loss_weight("through_plane_flux_conservation")
-        self._lambda_unwrap = self._get_loss_weight("velocity_unwrap_consistency")
-        if max(self._lambda_velocity, self._lambda_flux, self._lambda_unwrap) <= 0.0:
+        declared = {
+            name: self._get_loss_weight(name, iteration=PAST_WARMUP)
+            for name in (
+                "phase_contrast_velocity",
+                "through_plane_flux_conservation",
+                "velocity_unwrap_consistency",
+            )
+        }
+        if max(declared.values()) <= 0.0:
             raise ValueError(
                 "No FLOW loss carries a non-zero weight, so this arm would train "
                 "as a plain regressor while advertising phase-contrast physics "
@@ -163,7 +188,7 @@ class PhaseContrastFlowStrategy(ReconstructionTrainingStrategy):
                 "losses.physics.lambda_{phase_contrast_velocity,"
                 "through_plane_flux_conservation,velocity_unwrap_consistency} > 0."
             )
-        if self._lambda_flux > 0.0 and not self._flux_conservation:
+        if declared["through_plane_flux_conservation"] > 0.0 and not self._flux_conservation:
             raise ValueError(
                 "lambda_through_plane_flux_conservation > 0 requires "
                 "data.phase_contrast.flux_conservation: true, which is what "
@@ -222,6 +247,21 @@ class PhaseContrastFlowStrategy(ReconstructionTrainingStrategy):
                 "field. Fix data.phase_contrast.venc to match the acquisition."
             )
 
+    def _flow_losses(self) -> dict[str, torch.nn.Module]:
+        built = getattr(self, "_flow_loss_modules", None)
+        if built is None:
+            built = build_listed_losses(
+                self.config.losses,
+                ("phase_contrast_velocity", "velocity_unwrap_consistency"),
+                self.device,
+                fixed={
+                    "phase_contrast_velocity": {"venc": self._venc},
+                    "velocity_unwrap_consistency": {"venc": self._venc},
+                },
+            )
+            self._flow_loss_modules = built
+        return built
+
     def _compute_losses_impl(
         self,
         input_batch: Any = None,
@@ -252,11 +292,7 @@ class PhaseContrastFlowStrategy(ReconstructionTrainingStrategy):
 
         # Lazy import: avoids a models <- infrastructure cycle at module load
         # (the field_flow_strategy precedent).
-        from spectramr.models.losses.flow_losses import (
-            PhaseContrastVelocityLoss,
-            ThroughPlaneFluxConservationLoss,
-            VelocityUnwrapConsistencyLoss,
-        )
+        from spectramr.models.losses.flow_losses import ThroughPlaneFluxConservationLoss
 
         components: dict[str, torch.Tensor] = {}
         total = velocity_pred.new_zeros(())
@@ -264,21 +300,24 @@ class PhaseContrastFlowStrategy(ReconstructionTrainingStrategy):
         # EVERY call below is BY KEYWORD. These losses take positional tensors
         # that are NOT (pred, target)-shaped, so routing them through the generic
         # ComposedLoss.forward(pred, target) would bind the wrong arguments.
-        if self._lambda_velocity > 0.0:
-            loss_velocity = PhaseContrastVelocityLoss(venc=self._venc)(
+        lambda_velocity = self._live_loss_weight("phase_contrast_velocity")
+        lambda_unwrap = self._live_loss_weight("velocity_unwrap_consistency")
+        lambda_flux = self._live_loss_weight("through_plane_flux_conservation")
+        if lambda_velocity > 0.0:
+            loss_velocity = self._flow_losses()["phase_contrast_velocity"](
                 v_pred=velocity_pred, v_target=velocity_target, venc=self._venc
             )
             components["loss_phase_contrast_velocity"] = loss_velocity.detach()
-            total = total + self._lambda_velocity * loss_velocity
+            total = total + lambda_velocity * loss_velocity
 
-        if self._lambda_unwrap > 0.0:
-            loss_unwrap = VelocityUnwrapConsistencyLoss(venc=self._venc)(
+        if lambda_unwrap > 0.0:
+            loss_unwrap = self._flow_losses()["velocity_unwrap_consistency"](
                 v_pred=velocity_pred, venc=self._venc
             )
             components["loss_velocity_unwrap_consistency"] = loss_unwrap.detach()
-            total = total + self._lambda_unwrap * loss_unwrap
+            total = total + lambda_unwrap * loss_unwrap
 
-        if self._lambda_flux > 0.0:
+        if lambda_flux > 0.0:
             inlet_mask = batch.get("inlet_mask")
             outlet_mask = batch.get("outlet_mask")
             if inlet_mask is None or outlet_mask is None:
@@ -304,7 +343,7 @@ class PhaseContrastFlowStrategy(ReconstructionTrainingStrategy):
                 voxel_area=self._voxel_area,
             )
             components["loss_through_plane_flux_conservation"] = loss_flux.detach()
-            total = total + self._lambda_flux * loss_flux
+            total = total + lambda_flux * loss_flux
 
         # Fold the declarative losses.image_losses block, or it is an inert decoy
         # (pitfall #16). Graded velocity-vs-velocity — the only physically

@@ -24,6 +24,7 @@ __all__ = [
     "ShiftedWindowMaskCache",
     "build_shifted_window_mask",
     "padded_resolution",
+    "relative_position_index",
     "window_partition",
     "window_reverse",
 ]
@@ -61,6 +62,15 @@ def window_reverse(windows: torch.Tensor, window_size: int, H: int, W: int) -> t
     x = windows.view(B, H // window_size, W // window_size, window_size, window_size, -1)
     x = x.permute(0, 1, 3, 2, 4, 5).contiguous().view(B, H, W, -1)
     return x
+
+
+def relative_position_index(window_size: int) -> torch.Tensor:
+    """``[N, N]`` index into a ``(2w-1)**2`` relative-position bias table, ``N = w*w``."""
+    coords = torch.stack(
+        torch.meshgrid(torch.arange(window_size), torch.arange(window_size), indexing="ij")
+    ).flatten(1)
+    rel = (coords[:, :, None] - coords[:, None, :]).permute(1, 2, 0) + (window_size - 1)
+    return rel[:, :, 0] * (2 * window_size - 1) + rel[:, :, 1]
 
 
 def padded_resolution(height: int, width: int, window_size: int) -> tuple[int, int]:

@@ -19,7 +19,7 @@ class TestTheZeroFilledBaselineOnTheCoilMapFooting:
     """The RSS val_zf_* columns could not be read against sense_psnr or the corrected MSE."""
 
     @staticmethod
-    def _scene(accel: int):
+    def _scene(accel: int, edge: float = 1.0):
         import torch
 
         from spectramr.core.metrics.coil_manifold import as_interleaved
@@ -30,6 +30,7 @@ class TestTheZeroFilledBaselineOnTheCoilMapFooting:
         gen = torch.Generator().manual_seed(0)
         maps = torch.complex(torch.randn(1, 4, 32, 32, generator=gen), torch.randn(1, 4, 32, 32, generator=gen))
         maps = maps / maps.abs().pow(2).sum(1, keepdim=True).sqrt()
+        maps = maps * torch.linspace(edge, 1.0, 32)  # edge < 1: maps that fade, as ESPIRiT's do
         image = torch.zeros(1, 1, 32, 32, dtype=torch.complex64)
         image[..., 8:24, 8:24] = 0.8
         full = sense_forward(image, maps, None)
@@ -54,7 +55,7 @@ class TestTheZeroFilledBaselineOnTheCoilMapFooting:
         return computer
 
     def test_the_columns_are_graded_and_fall_with_acceleration(self) -> None:
-        from spectramr.infrastructure.training.strategies.equivariant_imaging_ops import (
+        from spectramr.infrastructure.training.strategies.equivariant_imaging_metrics import (
             zero_filled_context_metrics,
         )
 
@@ -72,7 +73,7 @@ class TestTheZeroFilledBaselineOnTheCoilMapFooting:
         assert scores[4]["val_zf_reference_noise_corrected_mse"] > 1e-4
 
     def test_only_the_configured_columns_are_emitted(self) -> None:
-        from spectramr.infrastructure.training.strategies.equivariant_imaging_ops import (
+        from spectramr.infrastructure.training.strategies.equivariant_imaging_metrics import (
             zero_filled_context_metrics,
         )
 
@@ -86,10 +87,10 @@ class TestTheZeroFilledBaselineOnTheCoilMapFooting:
             SenseMapsMissingError,
             sense_scoring_pair,
         )
-        from spectramr.infrastructure.training.strategies.equivariant_imaging_ops import (
+        from spectramr.infrastructure.training.strategies.equivariant_imaging_metrics import (
             zero_filled_metrics,
         )
-        from spectramr.infrastructure.training.strategies.mixins.validation_context import (
+        from spectramr.infrastructure.training.strategies.mixins.validation_measurement import (
             coil_maps,
         )
 
@@ -109,6 +110,24 @@ class TestTheZeroFilledBaselineOnTheCoilMapFooting:
             zero_filled_metrics(computer, context, target, None, names, transform="sense_magnitude", batch_data=batch)
         with pytest.raises(SenseMapsMissingError):
             zero_filled_metrics(computer, context, target, op, names, transform="sense_magnitude")
+
+    def test_under_the_weighted_transform_the_coil_weight_enters_once(self) -> None:
+        """A^H y already carries it; fully sampled and noise-free it is the reference."""
+        from spectramr.infrastructure.training.strategies.equivariant_imaging_metrics import (
+            zero_filled_metrics,
+        )
+
+        op, context, target, batch = self._scene(1, edge=0.2)
+        out = zero_filled_metrics(
+            self._computer(["psnr"]),
+            context,
+            target,
+            op,
+            ("psnr",),
+            transform="sense_weighted_magnitude",
+            batch_data=batch,
+        )
+        assert out["val_zf_psnr"] > 60
 
 
 def _config(target: str | None) -> types.SimpleNamespace:
@@ -151,3 +170,20 @@ def test_an_image_network_is_read_on_the_maps_support_only() -> None:
     image = network_image(output, op, emits_kspace=False)
     assert torch.all(image[..., :2] == 0) and torch.all(image[..., 2:] == 3.0)
     assert network_image(output, None, emits_kspace=False) is output
+
+
+@pytest.mark.parametrize(
+    ("model_type", "expected"),
+    [("unrolled_reconstruction", (False, False)), ("standard_unet", (False, False))],
+)
+def test_the_unrolled_network_is_handed_the_coil_combined_image(
+    model_type: str, expected: tuple[bool, bool]
+) -> None:
+    """The unrolled net takes A^H y as input and the measurement only through its DC kwargs."""
+    import spectramr.models.generators  # noqa: F401  (populates the registry)
+    from spectramr.infrastructure.training.strategies.equivariant_imaging_ops import (
+        model_domains,
+    )
+
+    config = types.SimpleNamespace(model=types.SimpleNamespace(model_type=model_type))
+    assert model_domains(config) == expected

@@ -10,7 +10,8 @@ from __future__ import annotations
 import torch
 
 from spectramr.infrastructure.reporting.metadata import baseline_provenance
-from spectramr.models.baselines import BaselineAdapter, CoilHandling, FFTNorm
+from spectramr.models.baselines import BaselineAdapter
+from spectramr.models.baselines._base_enums import CoilHandling, FFTNorm
 
 
 class _ExampleBaselineAdapter(BaselineAdapter):

@@ -8,11 +8,14 @@ import enum
 import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 import torch.nn.functional as F
 from torch import autograd, nn
+
+from spectramr.core.compute_device import resolve_torch_device
+from spectramr.core.metrics.diagnostic_columns import GP_NORM_COLUMN
 
 # Import SSOT Perceptual Loss
 from spectramr.models.losses.perceptual_loss import PerceptualLoss, rss_magnitude
@@ -26,14 +29,10 @@ logger = logging.getLogger(__name__)
 class AdversarialLossStrategy(nn.Module):
     """AdversarialLossStrategy class."""
 
-    def compute_generator_loss(self, fake_outputs_d: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """compute_generator_loss.
+    #: Whether ``compute_generator_loss`` needs the critic's scores on REAL samples.
+    requires_real_outputs: ClassVar[bool] = False
 
-        Args:
-            fake_outputs_d (Any): Description.
-        Returns:
-            Any: Description.
-        """
+    def compute_generator_loss(self, fake_outputs_d: torch.Tensor, **kwargs: Any) -> torch.Tensor:
         raise NotImplementedError(
             "Subclasses of AdversarialLossStrategy must implement "
             "`compute_generator_loss` to define how generator loss is calculated.",
@@ -42,14 +41,6 @@ class AdversarialLossStrategy(nn.Module):
     def compute_discriminator_loss(
         self, real_outputs_d: torch.Tensor, fake_outputs_d: torch.Tensor, **kwargs: Any
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """compute_discriminator_loss.
-
-        Args:
-            real_outputs_d (Any): Description.
-            fake_outputs_d (Any): Description.
-        Returns:
-            Any: Description.
-        """
         raise NotImplementedError(
             "Subclasses of AdversarialLossStrategy must implement "
             "`compute_discriminator_loss` to define how discriminator loss is calculated.",
@@ -64,30 +55,16 @@ class AdversarialLossStrategy(nn.Module):
         return torch.tensor(0.0, device=device)
 
 
-@register_loss(
-    name="gan_standard", aliases=["gan_vanilla", "gan_bce", "StandardGANLoss"], domain="agnostic"
-)
+@register_loss(name="gan_standard", domain="agnostic")
 class StandardGANLoss(AdversarialLossStrategy):
     """Vanilla GAN with BCEWithLogitsLoss and optional label smoothing."""
 
     def __init__(self, label_smoothing: float = 0.0):
-        """__init__.
-
-        Args:
-            label_smoothing (float): Description.
-        """
         super().__init__()
         self.loss = nn.BCEWithLogitsLoss()
         self.label_smoothing = label_smoothing
 
     def compute_generator_loss(self, fake_outputs_d: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """compute_generator_loss.
-
-        Args:
-            fake_outputs_d (Any): Description.
-        Returns:
-            Any: Description.
-        """
         real_target = 1.0 - self.label_smoothing
         out: torch.Tensor = self.loss(fake_outputs_d, torch.full_like(fake_outputs_d, real_target))
         return out
@@ -95,17 +72,9 @@ class StandardGANLoss(AdversarialLossStrategy):
     def compute_discriminator_loss(
         self, real_outputs_d: torch.Tensor, fake_outputs_d: torch.Tensor, **kwargs: Any
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """compute_discriminator_loss.
-
-        A non-finite term is returned as it is: the step executor's loss guard
+        """A non-finite term is returned as it is: the step executor's loss guard
         (or the AMP scaler) owns the response, and a substituted zero would stop
         the critic training without any signal (non-negotiable 3).
-
-        Args:
-            real_outputs_d (Any): Description.
-            fake_outputs_d (Any): Description.
-        Returns:
-            Any: Description.
         """
         real_target = 1.0 - self.label_smoothing
         fake_target = 0.0 + self.label_smoothing
@@ -120,7 +89,19 @@ class StandardGANLoss(AdversarialLossStrategy):
         return real_loss, fake_loss
 
 
-@register_loss(name="r1_regularization", aliases=["R1RegularizationLoss"], domain="agnostic")
+def _sum_critic_logits(logits: Any) -> torch.Tensor:
+    """Sum of a critic's logits; a multi-scale critic returns one tensor per scale."""
+    if torch.is_tensor(logits):
+        return logits.sum()
+    if isinstance(logits, (list, tuple)) and logits and all(torch.is_tensor(t) for t in logits):
+        return torch.stack([t.sum() for t in logits]).sum()
+    raise TypeError(
+        "R1 regularisation needs the critic to return a tensor or a flat sequence of "
+        f"tensors (one per scale); got {type(logits).__name__}."
+    )
+
+
+@register_loss(name="r1_regularization", domain="agnostic")
 class R1RegularizationLoss(nn.Module):
     r"""R1 Regularization for GANs.
 
@@ -140,11 +121,6 @@ class R1RegularizationLoss(nn.Module):
     """
 
     def __init__(self, weight: float = 10.0):
-        """__init__.
-
-        Args:
-            weight (float): Description.
-        """
         super().__init__()
         self.weight = weight
 
@@ -182,33 +158,44 @@ class R1RegularizationLoss(nn.Module):
             dev = discriminator.device if hasattr(discriminator, "device") else torch.device("cpu")
             return torch.tensor(0.0, device=dev)
 
-        # A detached leaf, so the caller's batch tensor is not switched to
-        # requires_grad and the penalty cannot reach whatever produced it.
-        real = real_images.detach().requires_grad_(True)
-        real_logits = discriminator(real, **(critic_cond or {}))
+        return self.scored(discriminator, real_images, critic_cond)[1]
 
-        # Compute gradients of logits w.r.t input images
-        grads = torch.autograd.grad(
-            outputs=real_logits.sum(),
-            inputs=real,
-            create_graph=True,
-            retain_graph=True,
-            only_inputs=True,
-            allow_unused=True,  # Allow unused inputs
-        )[0]
+    def scored(
+        self,
+        critic: "Callable[..., Any]",
+        real_images: torch.Tensor,
+        critic_cond: "Mapping[str, Any] | None" = None,
+    ) -> tuple[Any, torch.Tensor]:
+        """The critic's output on ``real_images`` and the weighted penalty, from one forward."""
+        # Full precision, outside autocast: a half-precision double backward under-/overflows
+        # and its penalty would bypass the GradScaler's scaling.
+        with torch.autocast(device_type=real_images.device.type, enabled=False):
+            real = real_images.detach()
+            if real.dtype in (torch.float16, torch.bfloat16):
+                real = real.float()
+            # A detached leaf: the caller's batch is not switched to requires_grad and the
+            # penalty cannot reach whatever produced it.
+            real = real.requires_grad_(True)
+            logits = critic(real, **(critic_cond or {}))
+            logits_sum = _sum_critic_logits(logits)
+            # ``create_graph``: the penalty is differentiated again, w.r.t. the critic's weights.
+            (grads,) = torch.autograd.grad(
+                outputs=logits_sum, inputs=real, create_graph=True, allow_unused=True
+            )
+            if grads is None:
+                raise RuntimeError(
+                    "R1 regularisation: the critic's output does not depend on its real input, "
+                    "so there is no gradient to penalise."
+                )
+            # ``(g.conj() * g).real`` is the squared Euclidean norm over the real view, so a
+            # complex critic input (#1931) yields a real penalty; a non-finite value is left
+            # for the step guard.
+            grads = grads.flatten(1)
+            r1_penalty = 0.5 * (grads.conj() * grads).real.sum(dim=1).mean()
+        return logits, self.weight * r1_penalty
 
-        if grads is None:
-            return torch.tensor(0.0, device=real_images.device)
 
-        # ``(g.conj() * g).real`` is the squared Euclidean norm over the real view,
-        # so a complex critic input (#1931) yields a real penalty (``g**2`` would be
-        # the complex square); a non-finite value is left for the step guard.
-        grads = grads.view(grads.size(0), -1)
-        r1_penalty = 0.5 * (grads.conj() * grads).real.sum(dim=1).mean()
-        return self.weight * r1_penalty
-
-
-@register_loss(name="gan_lsgan", aliases=["lsgan", "LSGANLoss"], domain="agnostic")
+@register_loss(name="gan_lsgan", domain="agnostic")
 class LSGANLoss(AdversarialLossStrategy):
     """Least Squares GAN (LSGAN) loss implementation.
 
@@ -231,27 +218,12 @@ class LSGANLoss(AdversarialLossStrategy):
         self.label_smoothing = label_smoothing
 
     def compute_generator_loss(self, fake_outputs_d: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """compute_generator_loss.
-
-        Args:
-            fake_outputs_d (Any): Description.
-        Returns:
-            Any: Description.
-        """
         real_target = 1.0 - self.label_smoothing
         return torch.mean((fake_outputs_d - real_target) ** 2)
 
     def compute_discriminator_loss(
         self, real_outputs_d: torch.Tensor, fake_outputs_d: torch.Tensor, **kwargs: Any
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """compute_discriminator_loss.
-
-        Args:
-            real_outputs_d (Any): Description.
-            fake_outputs_d (Any): Description.
-        Returns:
-            Any: Description.
-        """
         real_target = 1.0 - self.label_smoothing
         fake_target = 0.0 + self.label_smoothing
         real_loss = torch.mean((real_outputs_d - real_target) ** 2)
@@ -259,7 +231,7 @@ class LSGANLoss(AdversarialLossStrategy):
         return real_loss, fake_loss
 
 
-@register_loss(name="gan_ralsgan", aliases=["ralsgan", "RALSGANLoss"], domain="agnostic")
+@register_loss(name="gan_ralsgan", domain="agnostic")
 class RALSGANLoss(AdversarialLossStrategy):
     r"""RALSGANLoss class.
     Mathematical Formulation:
@@ -268,12 +240,9 @@ class RALSGANLoss(AdversarialLossStrategy):
         \mathcal{L}_{RALSGAN} = \mathbb{E}[(D(x) - \mathbb{E}[D(\hat{x})] - 1)^2] + \mathbb{E}[(D(\hat{x}) - \mathbb{E}[D(x)] + 1)^2]
     """
 
-    def __init__(self, label_smoothing: float = 0.0):
-        """__init__.
+    requires_real_outputs: ClassVar[bool] = True
 
-        Args:
-            label_smoothing (float): Description.
-        """
+    def __init__(self, label_smoothing: float = 0.0):
         super().__init__()
         self.label_smoothing = label_smoothing
 
@@ -283,14 +252,6 @@ class RALSGANLoss(AdversarialLossStrategy):
         real_outputs_d: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> torch.Tensor:
-        """compute_generator_loss.
-
-        Args:
-            fake_outputs_d (Any): Description.
-            real_outputs_d (Any): Description.
-        Returns:
-            Any: Description.
-        """
         if real_outputs_d is None:
             raise ValueError("RALSGAN requires real_outputs_d for generator loss")
         # Relativistic average margins are a fixed ±1 (Jolicoeur-Martineau);
@@ -306,14 +267,6 @@ class RALSGANLoss(AdversarialLossStrategy):
     def compute_discriminator_loss(
         self, real_outputs_d: torch.Tensor, fake_outputs_d: torch.Tensor, **kwargs: Any
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """compute_discriminator_loss.
-
-        Args:
-            real_outputs_d (Any): Description.
-            fake_outputs_d (Any): Description.
-        Returns:
-            Any: Description.
-        """
         # Relativistic average margins are a fixed ±1 (see generator loss). Both
         # batch means stay in the graph, as in the objective the docstring states.
         mean_fake = torch.mean(fake_outputs_d)
@@ -323,44 +276,24 @@ class RALSGANLoss(AdversarialLossStrategy):
         return loss_real, loss_fake
 
 
-@register_loss(name="gan_wgan", aliases=["wgan", "WGANLoss"], domain="agnostic")
+@register_loss(name="gan_wgan", domain="agnostic")
 class WGANLoss(AdversarialLossStrategy):
     """WGANLoss class."""
 
     def __init__(self, label_smoothing: float = 0.0):
-        """__init__.
-
-        Args:
-            label_smoothing (float): Description.
-        """
         super().__init__()
         self.label_smoothing = label_smoothing
 
     def compute_generator_loss(self, fake_outputs_d: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """compute_generator_loss.
-
-        Args:
-            fake_outputs_d (Any): Description.
-        Returns:
-            Any: Description.
-        """
         return -torch.mean(fake_outputs_d)
 
     def compute_discriminator_loss(
         self, real_outputs_d: torch.Tensor, fake_outputs_d: torch.Tensor, **kwargs: Any
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """compute_discriminator_loss.
-
-        Args:
-            real_outputs_d (Any): Description.
-            fake_outputs_d (Any): Description.
-        Returns:
-            Any: Description.
-        """
         return -torch.mean(real_outputs_d), torch.mean(fake_outputs_d)
 
 
-@register_loss(name="gan_hinge", aliases=["hinge", "HingeLoss"], domain="agnostic")
+@register_loss(name="gan_hinge", domain="agnostic")
 class HingeLoss(AdversarialLossStrategy):
     """Hinge loss implementation for GANs.
 
@@ -383,26 +316,11 @@ class HingeLoss(AdversarialLossStrategy):
         self.label_smoothing = label_smoothing
 
     def compute_generator_loss(self, fake_outputs_d: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """compute_generator_loss.
-
-        Args:
-            fake_outputs_d (Any): Description.
-        Returns:
-            Any: Description.
-        """
         return -torch.mean(fake_outputs_d)
 
     def compute_discriminator_loss(
         self, real_outputs_d: torch.Tensor, fake_outputs_d: torch.Tensor, **kwargs: Any
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """compute_discriminator_loss.
-
-        Args:
-            real_outputs_d (Any): Description.
-            fake_outputs_d (Any): Description.
-        Returns:
-            Any: Description.
-        """
         # Canonical hinge margins are ±1 (Lim & Ye / SAGAN / BigGAN):
         #   L_D = E[relu(1 - D(real))] + E[relu(1 + D(fake))].
         # label_smoothing applies one-sided to the REAL margin only (Salimans
@@ -421,6 +339,19 @@ def gradient_penalty_loss(
     eps: float = 1e-8,
     critic_cond: "Mapping[str, Any] | None" = None,
 ) -> torch.Tensor:
+    """The WGAN-GP penalty alone; see :func:`gradient_penalty_with_norm`."""
+    return gradient_penalty_with_norm(
+        discriminator, real_data, fake_data, eps=eps, critic_cond=critic_cond
+    )[0]
+
+
+def gradient_penalty_with_norm(
+    discriminator: Callable[..., torch.Tensor],
+    real_data: torch.Tensor,
+    fake_data: torch.Tensor,
+    eps: float = 1e-8,
+    critic_cond: "Mapping[str, Any] | None" = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """WGAN-GP: penalise the critic gradient norm away from 1 on interpolates.
 
     This is the **fourth** critic call on a discriminator step -- ``real``,
@@ -456,29 +387,49 @@ def gradient_penalty_loss(
         eps (Any): Added under the square root so its gradient stays finite.
         critic_cond (Any): Keyword payload forwarded to the critic, or ``None``.
     Returns:
-        Any: The scalar penalty. Always real, whatever the input dtype.
+        ``(penalty, mean gradient norm)``: the scalar penalty, always real whatever the
+        input dtype, and the detached batch mean of the per-sample norm it penalises.
     """
     batch = real_data.size(0)
-    # One coefficient per sample at any rank: a fixed (B, 1, 1, 1) aligned against
-    # a 5-D volume indexes alpha by channel. Detached inputs keep the penalty a
-    # critic-only regularizer.
-    alpha = torch.rand((batch,) + (1,) * (real_data.dim() - 1), device=real_data.device)
-    interp = (alpha * real_data.detach() + (1 - alpha) * fake_data.detach()).requires_grad_(True)
-    disc_interp = discriminator(interp, **(critic_cond or {}))
-    # The per-sample critic value is the mean over its output map, the quantity WGANLoss
-    # scores. Differentiating the map's SUM constrained a function P times larger for a
-    # P-patch critic, shrinking the enforced bound to about 1/P.
-    per_sample = disc_interp.reshape(batch, -1).mean(dim=1)
-    grads = autograd.grad(
-        outputs=per_sample,
-        inputs=interp,
-        grad_outputs=torch.ones_like(per_sample),
-        create_graph=True,
-        retain_graph=True,
-    )[0]
-    grads = grads.view(batch, -1)
-    grad_norm = torch.sqrt(torch.sum((grads.conj() * grads).real, dim=1) + eps)
-    return ((grad_norm - 1) ** 2).mean()
+    # Full precision, outside autocast, as R1: a half-precision double backward
+    # under-/overflows and would bypass the GradScaler's scaling.
+    with torch.autocast(device_type=real_data.device.type, enabled=False):
+        real, fake = real_data.detach(), fake_data.detach()
+        if real.dtype in (torch.float16, torch.bfloat16):
+            real, fake = real.float(), fake.float()
+        # One coefficient per sample at any rank: a fixed (B, 1, 1, 1) aligned against
+        # a 5-D volume indexes alpha by channel. Detached inputs keep the penalty a
+        # critic-only regularizer.
+        alpha = torch.rand((batch,) + (1,) * (real.dim() - 1), device=real.device)
+        interp = (alpha * real + (1 - alpha) * fake).requires_grad_(True)
+        per_sample = _per_sample_critic_value(discriminator(interp, **(critic_cond or {})), batch)
+        grads = autograd.grad(
+            outputs=per_sample,
+            inputs=interp,
+            grad_outputs=torch.ones_like(per_sample),
+            create_graph=True,
+            retain_graph=True,
+        )[0]
+        grads = grads.reshape(batch, -1)
+        grad_norm = torch.sqrt(torch.sum((grads.conj() * grads).real, dim=1) + eps)
+        return ((grad_norm - 1) ** 2).mean(), grad_norm.detach().mean()
+
+
+def _per_sample_critic_value(logits: Any, batch: int) -> torch.Tensor:
+    """Per-sample critic value: the mean over each output map, summed over scales.
+
+    The mean is the quantity WGANLoss scores; differentiating the map's SUM constrained a
+    function P times larger for a P-patch critic. A multi-scale critic returns one map
+    per scale, as for R1 (``_sum_critic_logits``).
+    """
+    if torch.is_tensor(logits):
+        return logits.reshape(batch, -1).mean(dim=1)
+    if isinstance(logits, (list, tuple)) and logits and all(torch.is_tensor(t) for t in logits):
+        return torch.stack([t.reshape(batch, -1).mean(dim=1) for t in logits]).sum(dim=0)
+    raise TypeError(
+        "The gradient penalty needs the critic to return a tensor or a flat sequence of "
+        f"tensors (one per scale); got {type(logits).__name__}."
+    )
 
 
 _SSIM_IMPORT_HINT = (
@@ -495,7 +446,12 @@ _LPIPS_INSTALL_HINT = (
 )
 
 
-@register_loss(name="gan_composite", aliases=["CompositeGANLoss"], domain="agnostic")
+# The composite's own LPIPS network when no ``lpips`` list entry configures one; the standalone
+# ``lpips`` loss defaults to ``alex``, and existing GAN arms were trained against ``vgg`` here.
+COMPOSITE_LPIPS_NET = "vgg"
+
+
+@register_loss(name="gan_composite", domain="agnostic")
 class CompositeGANLoss(nn.Module):
     r"""CompositeGANLoss class.
     Mathematical Formulation:
@@ -514,20 +470,18 @@ class CompositeGANLoss(nn.Module):
         lambda_gp: float,
         lambda_ssim: float = 0.0,
         lambda_lpips: float = 0.0,
+        critic_loss_weight: float | None = None,
+        ssim_loss: nn.Module | None = None,
+        ms_ssim_loss: nn.Module | None = None,
+        lpips_loss: nn.Module | None = None,
         **kwargs: Any,
     ):
-        """__init__.
-
+        """
         Args:
-            adv_strategy (AdversarialLossStrategy): Description.
-            perceptual_loss (Optional[nn.Module]): Description.
-            lambda_l1 (float): Description.
-            lambda_perceptual (float): Description.
-            lambda_adv (float): Description.
-            lambda_feat_match (float): Description.
-            lambda_gp (float): Description.
-            lambda_ssim (float): Description.
-            lambda_lpips (float): Description.
+            ssim_loss, ms_ssim_loss, lpips_loss: Modules the loss builder built from the list
+                entries (with their ``kwargs:``). ``None`` builds the default module.
+            critic_loss_weight: Weight of the discriminator's own real/fake loss. ``None``
+                scales it by ``lambda_adv``, as the generator's adversarial term is.
         """
         super().__init__()
         self.adv_strategy = adv_strategy
@@ -540,6 +494,7 @@ class CompositeGANLoss(nn.Module):
         self.lambda_l1 = lambda_l1
         self.lambda_perceptual = lambda_perceptual
         self.lambda_adv = lambda_adv
+        self.critic_loss_weight = lambda_adv if critic_loss_weight is None else critic_loss_weight
         self.lambda_feat_match = lambda_feat_match
         self.lambda_gp = lambda_gp
         self.lambda_ssim = lambda_ssim
@@ -557,14 +512,14 @@ class CompositeGANLoss(nn.Module):
                 from .ssim_loss import SSIMLoss
             except ImportError as exc:
                 raise ImportError(_SSIM_IMPORT_HINT) from exc
-            self.ssim_loss = SSIMLoss()
+            self.ssim_loss = ssim_loss if ssim_loss is not None else SSIMLoss()
 
         if self.lambda_ms_ssim > 0:
             try:
                 from .ssim_loss import MSSSIMLoss
             except ImportError as exc:
                 raise ImportError(_SSIM_IMPORT_HINT) from exc
-            self.ms_ssim_loss = MSSSIMLoss()
+            self.ms_ssim_loss = ms_ssim_loss if ms_ssim_loss is not None else MSSSIMLoss()
 
         if lambda_lpips > 0:
             try:
@@ -572,44 +527,33 @@ class CompositeGANLoss(nn.Module):
                 # package raises here instead of degrading to L1.
                 from .lpips_loss import LPIPSLoss
 
-                self.lpips_loss = LPIPSLoss(net="vgg")
+                self.lpips_loss = (
+                    lpips_loss if lpips_loss is not None else LPIPSLoss(net=COMPOSITE_LPIPS_NET)
+                )
             except ImportError as exc:
                 raise ImportError(_LPIPS_INSTALL_HINT) from exc
 
     def forward(self, *args: Any, **kwargs: Any) -> torch.Tensor:
         """Dummy forward for audit compliance.
 
-        forward method for CompositeGANLoss.
-
-        Executes PyTorch tensor operations.
-
         Args:
             None
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
         """
         # Return 0.0 scalar tensor on correct device
         if args and isinstance(args[0], torch.Tensor):
             return torch.tensor(0.0, device=args[0].device)
         return torch.tensor(0.0)
 
+    @property
+    def requires_real_outputs(self) -> bool:
+        """Whether the generator loss needs the critic's scores on real samples."""
+        return self.adv_strategy.requires_real_outputs
+
     def _feature_matching_loss(
         self,
         real_feats: Sequence[torch.Tensor] | None,
         fake_feats: Sequence[torch.Tensor] | None,
     ) -> torch.Tensor:
-        """_feature_matching_loss.
-
-        Args:
-            real_feats (Sequence[torch.Tensor] | None): Description.
-            fake_feats (Sequence[torch.Tensor] | None): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         if not real_feats or not fake_feats:
             present = real_feats or fake_feats
             dev = present[0].device if present else torch.device("cpu")
@@ -627,20 +571,16 @@ class CompositeGANLoss(nn.Module):
         real_outputs_d: torch.Tensor | None = None,
         fake_features_d: Sequence[torch.Tensor] | None = None,
         real_features_d: Sequence[torch.Tensor] | None = None,
+        adversarial_only: bool = False,
     ) -> dict[str, torch.Tensor]:
-        """compute_generator_loss.
-
+        """
         Args:
-            fake_outputs_d (torch.Tensor): Description.
-            real_images (torch.Tensor): Description.
-            fake_images (torch.Tensor): Description.
-            real_outputs_d (Optional[torch.Tensor]): Description.
-            fake_features_d (Optional[Sequence[torch.Tensor]]): Description.
-            real_features_d (Optional[Sequence[torch.Tensor]]): Description.
-        Returns:
-            dict[str, torch.Tensor]: Description.
+            adversarial_only: Return only the terms that need the critic (``g_adv_loss``,
+                ``feat_match_loss``). ``UnifiedGANLossComputer`` owns the
+                reconstruction-side terms and passes ``True``, so none is computed twice.
         """
         losses: dict[str, torch.Tensor] = {}
+        reconstruction_side = not adversarial_only
         if isinstance(self.adv_strategy, RALSGANLoss):
             g_adv = self.adv_strategy.compute_generator_loss(
                 fake_outputs_d=fake_outputs_d,
@@ -652,19 +592,23 @@ class CompositeGANLoss(nn.Module):
             )
         losses["g_adv_loss"] = g_adv * self.lambda_adv
 
-        # Use ComplexL1Loss if inputs are complex (Fix 9: Phase Blindness)
-        if fake_images.is_complex() or (fake_images.dim() == 4 and fake_images.shape[1] % 2 == 0):
-            losses["l1_loss"] = self.complex_l1_loss(fake_images, real_images) * self.lambda_l1
-        else:
-            losses["l1_loss"] = self.l1_loss(fake_images, real_images) * self.lambda_l1
+        if reconstruction_side:
+            # Use ComplexL1Loss if inputs are complex (Fix 9: Phase Blindness)
+            if fake_images.is_complex() or (
+                fake_images.dim() == 4 and fake_images.shape[1] % 2 == 0
+            ):
+                l1 = self.complex_l1_loss(fake_images, real_images)
+            else:
+                l1 = self.l1_loss(fake_images, real_images)
+            losses["l1_loss"] = l1 * self.lambda_l1
 
-        if self.lambda_perceptual > 0 and self.perceptual_loss:
-            p_loss = self.perceptual_loss(fake_images, real_images)
-            if isinstance(p_loss, tuple):
-                p_loss = p_loss[0]
-            losses["perceptual_loss"] = p_loss * self.lambda_perceptual
-        else:
-            losses["perceptual_loss"] = torch.tensor(0.0, device=real_images.device)
+            if self.lambda_perceptual > 0 and self.perceptual_loss:
+                p_loss = self.perceptual_loss(fake_images, real_images)
+                if isinstance(p_loss, tuple):
+                    p_loss = p_loss[0]
+                losses["perceptual_loss"] = p_loss * self.lambda_perceptual
+            else:
+                losses["perceptual_loss"] = torch.tensor(0.0, device=real_images.device)
 
         if self.lambda_feat_match > 0 and fake_features_d and real_features_d:
             losses["feat_match_loss"] = (
@@ -674,22 +618,23 @@ class CompositeGANLoss(nn.Module):
         else:
             losses["feat_match_loss"] = torch.tensor(0.0, device=real_images.device)
 
-        if self.lambda_ssim > 0 and self.ssim_loss:
-            losses["ssim_loss"] = self.ssim_loss(fake_images, real_images) * self.lambda_ssim
-        else:
-            losses["ssim_loss"] = torch.tensor(0.0, device=real_images.device)
+        if reconstruction_side:
+            if self.lambda_ssim > 0 and self.ssim_loss:
+                losses["ssim_loss"] = self.ssim_loss(fake_images, real_images) * self.lambda_ssim
+            else:
+                losses["ssim_loss"] = torch.tensor(0.0, device=real_images.device)
 
-        if self.lambda_ms_ssim > 0 and self.ms_ssim_loss:
-            losses["ms_ssim_loss"] = (
-                self.ms_ssim_loss(fake_images, real_images) * self.lambda_ms_ssim
-            )
-        else:
-            losses["ms_ssim_loss"] = torch.tensor(0.0, device=real_images.device)
+            if self.lambda_ms_ssim > 0 and self.ms_ssim_loss:
+                losses["ms_ssim_loss"] = (
+                    self.ms_ssim_loss(fake_images, real_images) * self.lambda_ms_ssim
+                )
+            else:
+                losses["ms_ssim_loss"] = torch.tensor(0.0, device=real_images.device)
 
-        if self.lambda_lpips > 0 and self.lpips_loss:
-            losses["lpips_loss"] = self.lpips_loss(fake_images, real_images) * self.lambda_lpips
-        else:
-            losses["lpips_loss"] = torch.tensor(0.0, device=real_images.device)
+            if self.lambda_lpips > 0 and self.lpips_loss:
+                losses["lpips_loss"] = self.lpips_loss(fake_images, real_images) * self.lambda_lpips
+            else:
+                losses["lpips_loss"] = torch.tensor(0.0, device=real_images.device)
         terms = list(losses.values())
         total = terms[0]
         for term in terms[1:]:
@@ -706,9 +651,7 @@ class CompositeGANLoss(nn.Module):
         fake_images: torch.Tensor,
         critic_cond: "Mapping[str, Any] | None" = None,
     ) -> dict[str, torch.Tensor]:
-        """compute_discriminator_loss.
-
-        ``real_outputs_d``/``fake_outputs_d`` were already scored by the
+        """``real_outputs_d``/``fake_outputs_d`` were already scored by the
         caller, so ``discriminator`` is used for one thing here: the gradient
         penalty's own call on the interpolates. ``critic_cond`` exists for that
         single call (#1931) -- declared explicitly rather than absorbed into
@@ -716,32 +659,27 @@ class CompositeGANLoss(nn.Module):
         call rather than dropping the payload silently.
 
         Args:
-            real_outputs_d (torch.Tensor): Description.
-            fake_outputs_d (torch.Tensor): Description.
-            discriminator (nn.Module): Description.
-            real_images (torch.Tensor): Description.
-            fake_images (torch.Tensor): Description.
             critic_cond (Optional[Mapping[str, Any]]): Conditioning forwarded to
                 the gradient penalty's critic call; ``None`` leaves it
                 unconditioned, as every non-conditioned arm expects.
-        Returns:
-            dict[str, torch.Tensor]: Description.
         """
         real_loss, fake_loss = self.adv_strategy.compute_discriminator_loss(
             real_outputs_d=real_outputs_d,
             fake_outputs_d=fake_outputs_d,
         )
         losses: dict[str, torch.Tensor] = {
-            "d_loss_real": real_loss * self.lambda_adv,
-            "d_loss_fake": fake_loss * self.lambda_adv,
+            "d_loss_real": real_loss * self.critic_loss_weight,
+            "d_loss_fake": fake_loss * self.critic_loss_weight,
         }
         total = losses["d_loss_real"] + losses["d_loss_fake"]
         if self.lambda_gp > 0:
-            gp = gradient_penalty_loss(
+            gp, grad_norm = gradient_penalty_with_norm(
                 discriminator, real_images, fake_images, critic_cond=critic_cond
             )
             losses["gp_loss"] = gp * self.lambda_gp
             total = total + losses["gp_loss"]
+            # A diagnostic, not a loss: UnifiedGANLossComputer moves it to its metrics.
+            losses[GP_NORM_COLUMN] = grad_norm
         losses["d_total_loss"] = total
         return losses
 
@@ -860,19 +798,6 @@ class VGG19FeatureExtractor(nn.Module):
 
         Returns:
             List of feature tensors at specified layers.
-
-        forward method for VGG19FeatureExtractor.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            list[torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
         """
         # Handle multi-channel complex data: compute magnitude
         if x.shape[1] % 2 == 0 and not x.is_complex():
@@ -909,13 +834,6 @@ class VGGPerceptualLoss(PerceptualLoss):
     def __init__(
         self, _feature_extractor: Any = None, _loss_func: Any = None, _weights: Any = None
     ) -> None:
-        """__init__.
-
-        Args:
-            _feature_extractor (Any): Description.
-            _loss_func (Any): Description.
-            _weights (Any): Description.
-        """
         super().__init__()
 
 
@@ -973,19 +891,6 @@ class CompositeLoss(nn.Module):
         real_features: list[torch.Tensor] | None = None,
         **_unused: object,
     ) -> dict[str, torch.Tensor]:
-        """compute_generator_loss.
-
-        Args:
-            fake_outputs (Optional[torch.Tensor]): Description.
-            real_images (Optional[torch.Tensor]): Description.
-            fake_images (Optional[torch.Tensor]): Description.
-            fake_outputs_d (Optional[torch.Tensor]): Description.
-            real_outputs (Optional[torch.Tensor]): Description.
-            fake_features (Optional[list[torch.Tensor]]): Description.
-            real_features (Optional[list[torch.Tensor]]): Description.
-        Returns:
-            dict[str, torch.Tensor]: Description.
-        """
         resolved_fake = fake_outputs_d if fake_outputs_d is not None else fake_outputs
         if resolved_fake is None:
             raise ValueError(
@@ -1045,22 +950,12 @@ class CompositeLoss(nn.Module):
         critic_cond: "Mapping[str, Any] | None" = None,
         **_unused: object,
     ) -> dict[str, torch.Tensor]:
-        """compute_discriminator_loss.
-
+        """
         Args:
-            real_outputs (Optional[torch.Tensor]): Description.
-            fake_outputs (Optional[torch.Tensor]): Description.
-            discriminator (Optional[nn.Module]): Description.
-            real_images (Optional[torch.Tensor]): Description.
-            fake_images (Optional[torch.Tensor]): Description.
-            real_outputs_d (Optional[torch.Tensor]): Description.
-            fake_outputs_d (Optional[torch.Tensor]): Description.
             critic_cond (Optional[Mapping[str, Any]]): Forwarded to the core
                 loss, and from there to the gradient penalty's critic call
                 (#1931). Named explicitly: ``**_unused`` would have swallowed
                 it and left the penalty unconditioned with no error at all.
-        Returns:
-            dict[str, torch.Tensor]: Description.
         """
         resolved_real = real_outputs_d if real_outputs_d is not None else real_outputs
         resolved_fake = fake_outputs_d if fake_outputs_d is not None else fake_outputs
@@ -1104,14 +999,6 @@ def _select_adv_strategy(
     name: str,
     label_smoothing: float = 0.0,
 ) -> AdversarialLossStrategy:
-    """_select_adv_strategy.
-
-    Args:
-        name (str): Description.
-        label_smoothing (float): Description.
-    Returns:
-        AdversarialLossStrategy: Description.
-    """
     name = (name or "").lower()
     if "wgan" in name or "wasserstein" in name:
         return WGANLoss(label_smoothing=label_smoothing)
@@ -1139,25 +1026,10 @@ def create_gan_loss_system(
     lambda_feat_match: float,
     lambda_gp: float,
     lambda_ssim: float = 0.0,
-    device: str = "cuda",
+    *,
+    device: str,
     label_smoothing: float = 0.0,
 ) -> dict[str, Any]:
-    """create_gan_loss_system.
-
-    Args:
-        gan_loss_type (str): Description.
-        model_type (str): Description.
-        lambda_l1 (float): Description.
-        lambda_perceptual (float): Description.
-        lambda_adv (float): Description.
-        lambda_feat_match (float): Description.
-        lambda_gp (float): Description.
-        lambda_ssim (float): Description.
-        device (str): Description.
-        label_smoothing (float): Description.
-    Returns:
-        dict[str, Any]: Description.
-    """
     gan_loss_type = gan_loss_type.lower()
     adv_strategy: AdversarialLossStrategy
     if "wgan" in gan_loss_type or "wasserstein" in gan_loss_type:
@@ -1176,17 +1048,14 @@ def create_gan_loss_system(
 
     perceptual_loss = None
     if lambda_perceptual > 0:
+        # Resolved outside the try: the handler below would turn a raise into a silently
+        # disabled perceptual loss.
+        effective_device = (
+            resolve_torch_device(device, pipeline="train", source="gan_loss(device=)").device
+            if torch.device(device).type != "cpu"
+            else device
+        )
         try:
-            if device == "cuda" and not torch.cuda.is_available():
-                logger.warning("CUDA unavailable; perceptual loss on CPU.")
-                effective_device = "cpu"
-            else:
-                effective_device = device
-            if device == "cuda" and not torch.cuda.is_available():
-                logger.warning("CUDA unavailable; perceptual loss on CPU.")
-                effective_device = "cpu"
-            else:
-                effective_device = device
             # Instantiating PerceptualLoss directly
             perceptual_loss = PerceptualLoss().to(effective_device)
         except Exception as e:

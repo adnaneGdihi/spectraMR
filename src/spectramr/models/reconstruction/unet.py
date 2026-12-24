@@ -9,6 +9,7 @@ skip connections, and different normalization types.
 
 from __future__ import annotations
 
+import itertools
 import math
 from collections.abc import Iterable
 from dataclasses import dataclass, fields, replace
@@ -19,7 +20,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from spectramr.infrastructure.physics.dc_settings import DC_SSOT_KEYS
 from spectramr.models.blocks.attention import CBAMSpatialAttention as SpatialAttention
 from spectramr.models.blocks.attention import ChannelAttention
 from spectramr.models.blocks.base import BaseGANBlock
@@ -33,20 +33,11 @@ from spectramr.models.registry import register_model
 
 
 class AttentionType(Enum):
-    """Types of attention mechanisms available."""
+    """The attention ``ConfigurableResidualBlock`` builds; the k-space names live in their registry."""
 
     NONE = "none"
     CHANNEL = "channel"
     SPATIAL = "spatial"
-    SELF = "self"
-    CROSS_CONTRAST_OLMPA = "cross_contrast_olmpa"
-    DUAL_DOMAIN = "dual_domain"
-    KAN_DUAL_DOMAIN = "kan_dual_domain"
-    WAVELET_FREQ = "wavelet_freq"
-    KERNELIZED = "kernelized"
-    SPARSE = "sparse"
-    NULL_SPACE_DUAL_DOMAIN = "null_space_dual_domain"
-    HERMITIAN_NULL_SPACE = "hermitian_null_space"
 
 
 class NormalizationType(Enum):
@@ -70,34 +61,10 @@ class SinusoidalPositionEmbeddings(nn.Module):
     """Sinusoidal position embeddings for time conditioning."""
 
     def __init__(self, dim: int):
-        """__init__.
-
-        Args:
-            dim (int): Description.
-        """
         super().__init__()
         self.dim = dim
 
     def forward(self, time: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            time (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for SinusoidalPositionEmbeddings.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            time (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         device = time.device
         half_dim = self.dim // 2
         embeddings = math.log(10000) / (half_dim - 1)
@@ -111,12 +78,6 @@ class TimeInjectionBlock(nn.Module):
     """Injects time embedding into feature map."""
 
     def __init__(self, channels: int, time_emb_dim: int):
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            time_emb_dim (int): Description.
-        """
         super().__init__()
         self.proj = nn.Sequential(
             nn.SiLU(),
@@ -124,27 +85,6 @@ class TimeInjectionBlock(nn.Module):
         )
 
     def forward(self, x: torch.Tensor, emb: torch.Tensor | None) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            emb (torch.Tensor | None): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for TimeInjectionBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            emb (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         if emb is None:
             return x
         t_emb = self.proj(emb)
@@ -173,7 +113,6 @@ class UNetConfig:
     deep_supervision: bool = False
     output_activation: nn.Module | None = None
     time_dim: int | None = None
-    z_dim: int | None = None  # Added for compatibility with ModelFactory injection
     # Diffusion-denoiser options (the former EnhancedDeepDiffusionUNet); all default to off.
     model_channels: int | None = None
     channel_mult: tuple[int, ...] | None = None  # widths = model_channels * mult; sets depth
@@ -206,6 +145,53 @@ def _refuse_unhonoured_features(declared: Any, config: UNetConfig) -> None:
         )
 
 
+def _features_from_base_channels(base: Any, declared: Any, config: UNetConfig) -> UNetConfig:
+    """Map ``base_channels`` onto the first-level width, doubling per level.
+
+    A ``features`` sequence or ``channel_mult`` states the widths itself and takes precedence,
+    because the builder forwards ``model.base_channels`` whether or not the arm declared it.
+    """
+    if base is None or config.channel_mult is not None:
+        return config
+    if declared is not None and not isinstance(declared, int):
+        return config
+    levels = max(config.depth + 1, len(UNetConfig.features))
+    return replace(config, features=tuple(int(base) * 2**i for i in range(levels)))
+
+
+def _refuse_unhonoured_multipliers(declared: Any, config: UNetConfig) -> None:
+    """Raise when ``channel_multipliers`` does not describe the widths about to be built."""
+    if declared is None:
+        return
+    built = tuple(config.features[: config.depth + 1])
+    declared_widths = tuple(built[0] * int(m) for m in declared)
+    if declared_widths != built:
+        raise ValueError(
+            f"channel_multipliers={list(declared)!r} is not honoured: this UNet builds widths "
+            f"{built} (use model_channels with channel_mult, or remove the key)."
+        )
+
+
+def _features_from_sequence(declared: Any, config: UNetConfig, depth_given: bool) -> UNetConfig:
+    """Map a sequence ``features`` onto the network: its widths and ``depth = len - 1``.
+
+    Each level must double the previous one, otherwise the declared widths cannot be built.
+    """
+    if declared is None or isinstance(declared, int) or config.channel_mult is not None:
+        return config
+    widths = tuple(int(w) for w in declared)
+    if len(widths) < 2 or any(b != 2 * a for a, b in itertools.pairwise(widths)):
+        raise ValueError(
+            f"features={declared!r} must have >= 2 entries and double at each level."
+        )
+    if depth_given and config.depth != len(widths) - 1:
+        raise ValueError(
+            f"depth={config.depth} conflicts with features={declared!r} "
+            f"({len(widths)} widths imply depth={len(widths) - 1})."
+        )
+    return replace(config, features=widths, depth=len(widths) - 1)
+
+
 def _resolve_channel_mult(config: UNetConfig) -> UNetConfig:
     """Turn ``model_channels`` x ``channel_mult`` into ``features``/``depth`` and a 4x time width."""
     if config.channel_mult is None:
@@ -236,19 +222,6 @@ class ConfigurableResidualBlock(BaseGANBlock):
         dilation: int = 1,
         time_emb_dim: int | None = None,
     ):
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            block_type (BlockType): Description.
-            norm_type (NormalizationType): Description.
-            use_attention (bool): Description.
-            attention_type (AttentionType): Description.
-            dropout (float): Description.
-            groups (int): Description.
-            dilation (int): Description.
-            time_emb_dim (int | None): Description.
-        """
         super().__init__()
 
         self.channels = channels
@@ -265,13 +238,6 @@ class ConfigurableResidualBlock(BaseGANBlock):
 
         # Normalization factory
         def create_norm_layer(channels: int) -> nn.Module:
-            """create_norm_layer.
-
-            Args:
-                channels (int): Description.
-            Returns:
-                nn.Module: Description.
-            """
             if norm_type == NormalizationType.BATCH:
                 return nn.BatchNorm2d(channels)
             if norm_type == NormalizationType.GROUP:
@@ -352,14 +318,6 @@ class ConfigurableResidualBlock(BaseGANBlock):
         self.skip_scale = nn.Parameter(torch.tensor(0.1))
 
     def forward(self, x: torch.Tensor, emb: torch.Tensor | None = None) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            emb (torch.Tensor | None): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         identity = x
 
         if self.block_type == BlockType.STANDARD:
@@ -416,14 +374,6 @@ class TimeAwareSequential(nn.Sequential):
     """
 
     def forward(self, x: torch.Tensor, emb: torch.Tensor | None = None) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            emb (torch.Tensor | None): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         for module in self:
             if isinstance(
                 module,
@@ -457,6 +407,9 @@ class UNet(LatentAccessMixin, nn.Module, IGenerator):
     - Bilinear vs transposed convolution upsampling
     """
 
+    #: ``generate`` is ``forward``: a diffusion strategy must sample it through its own reverse chain.
+    generate_is_forward = True
+
     __expected_kwargs__ = {f.name for f in fields(UNetConfig)}
     # forward() accepts `cond` for the diffusion call signature but discards it.
     consumes_cond: bool = False
@@ -464,74 +417,83 @@ class UNet(LatentAccessMixin, nn.Module, IGenerator):
     def __init__(
         self,
         config: UNetConfig | None = None,
-        **kwargs,
+        *,
+        in_channels: int | None = None,
+        out_channels: int | None = None,
+        features: Any = None,
+        depth: int | None = None,
+        bilinear: bool | None = None,
+        attention_type: AttentionType | None = None,
+        norm_type: NormalizationType | None = None,
+        block_type: BlockType | None = None,
+        use_attention: bool | None = None,
+        use_residual: bool | None = None,
+        dropout: float | None = None,
+        deep_supervision: bool | None = None,
+        output_activation: nn.Module | None = None,
+        time_dim: int | None = None,
+        latent_dim: int | None = None,
+        model_channels: int | None = None,
+        channel_mult: tuple[int, ...] | None = None,
+        time_embedding_type: str | None = None,
+        num_timesteps: int | None = None,
+        learned_input_scale: bool | None = None,
+        use_dense_skip: bool | None = None,
+        base_channels: Any = None,
+        channel_multipliers: Any = None,
+        residual: bool | None = None,
     ):
-        """__init__.
+        """Without ``config`` the named parameters build a ``UNetConfig``; a parameter left at
+        ``None`` takes the ``UNetConfig`` default. ``features``, ``base_channels`` and
+        ``channel_multipliers`` are declarations checked against what is built. Keys that name
+        layers this UNet does not have are refused from ``MODEL_KWARG_RELOCATIONS``.
+        ``residual`` is the alias of ``use_residual``. Every parameter but ``config`` is
+        ignored when ``config`` is given.
 
         Args:
-            config (UNetConfig | None): Description.
+            config (UNetConfig | None): The configuration, or None to build one from the rest.
         """
         super().__init__()
 
         declared_features = None
+        depth_given = False
+        declared_base_channels = None
+        declared_multipliers = None
         if config is None:
-            # Pop keys not in UNetConfig but passed by builder or diffusion wrappers
-            kwargs.pop("acceleration_config", None)
-            declared_features = kwargs.pop("features", None)
-            kwargs.pop("base_channels", None)
-            kwargs.pop("channel_multipliers", None)
-            kwargs.pop("num_res_blocks", None)
-            kwargs.pop("attention_resolutions", None)
-            kwargs.pop("model_type", None)
-            kwargs.pop("feature_dim", None)
-            kwargs.pop("max_features", None)
-            kwargs.pop("num_residual_blocks", None)
-            # ``physics.data_consistency`` is forwarded into every **kwargs
-            # generator by ``generator_kwargs`` step 3c, unconditionally — the
-            # block is always present (schema default) and step 3c does not
-            # consult ``enabled``. UNet builds no DC layer, so it discards the
-            # whole set. Derive it from DC_SSOT_KEYS rather than restating it:
-            # a hand-copied subset is what broke here when the table grew the
-            # three noise keys and this list did not (non-negotiable 17).
-            for _dc_kwarg, _dc_field in DC_SSOT_KEYS:
-                kwargs.pop(_dc_kwarg, None)
-            # Top-level model.* fields auto-forwarded by GeneratorBuilder.build()
-            # since the May 2026 spec-card refactor — UNetConfig doesn't know
-            # about them and the strict TypeError below otherwise breaks every
-            # ``standard_unet`` arm. Their owner is ``SKIP_MODEL_FIELDS`` in
-            # src/spectramr/infrastructure/builders/generator_contract.py.
-            kwargs.pop("spatial_dims", None)
-            kwargs.pop("input_type", None)
-            kwargs.pop("output_type", None)
-            kwargs.pop("input_domain", None)
-            kwargs.pop("output_domain", None)
-            kwargs.pop("model_domain", None)
-            # ``kan_type`` is an evidential/KAN-UNet wrapper kwarg; the
-            # vanilla UNetConfig path doesn't consume it (it's handled by
-            # the wrapper class on the way down).
-            kwargs.pop("kan_type", None)
-            # Weight-init fields live on the top-level model schema and are
-            # auto-forwarded by GeneratorBuilder; they're applied later by
-            # initialization_integration.py rather than the model constructor.
-            kwargs.pop("weight_init_type", None)
-            kwargs.pop("weight_init_gain", None)
-            kwargs.pop("weight_init_activation", None)
-            kwargs.pop("apply_weight_init", None)
-            # Map 'residual' → 'use_residual' (common config alias)
-            residual_val = kwargs.pop("residual", None)
-            if residual_val is not None and "use_residual" not in kwargs:
-                kwargs["use_residual"] = residual_val
-
-            # Validate kwargs against UNetConfig fields
-            valid_keys = {f.name for f in fields(UNetConfig)}
-            for key in kwargs:
-                if key not in valid_keys:
-                    raise TypeError(
-                        f"Unexpected keyword argument '{key}' for UNetConfig",
-                    )
-            config = UNetConfig(**kwargs)
+            declared_features = features
+            depth_given = depth is not None
+            declared_base_channels = base_channels
+            declared_multipliers = channel_multipliers
+            # Map 'residual' -> 'use_residual' (common config alias)
+            if residual is not None and use_residual is None:
+                use_residual = residual
+            given = {
+                "in_channels": in_channels,
+                "out_channels": out_channels,
+                "depth": depth,
+                "bilinear": bilinear,
+                "attention_type": attention_type,
+                "norm_type": norm_type,
+                "block_type": block_type,
+                "use_attention": use_attention,
+                "use_residual": use_residual,
+                "dropout": dropout,
+                "deep_supervision": deep_supervision,
+                "output_activation": output_activation,
+                "time_dim": time_dim,
+                "model_channels": model_channels,
+                "channel_mult": channel_mult,
+                "time_embedding_type": time_embedding_type,
+                "num_timesteps": num_timesteps,
+                "learned_input_scale": learned_input_scale,
+                "use_dense_skip": use_dense_skip,
+            }
+            config = UNetConfig(**{k: v for k, v in given.items() if v is not None})
         config = _resolve_channel_mult(config)
+        config = _features_from_sequence(declared_features, config, depth_given)
+        config = _features_from_base_channels(declared_base_channels, declared_features, config)
         _refuse_unhonoured_features(declared_features, config)
+        _refuse_unhonoured_multipliers(declared_multipliers, config)
         if config.time_embedding_type not in _TIME_EMBEDDING_TYPES:
             raise ValueError(
                 f"Unknown time_embedding_type {config.time_embedding_type!r}; "
@@ -903,20 +865,7 @@ class UNet(LatentAccessMixin, nn.Module, IGenerator):
             spatial dimensions H, W
 
         When encoder artefacts are provided, the decoder reuses those cached
-        features instead of recomputing the encoder stack.
-
-        forward method for UNet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        features instead of recomputing the encoder stack."""
 
         del cond  # accepted for the diffusion call signature (x, timesteps, cond)
         if time is None:

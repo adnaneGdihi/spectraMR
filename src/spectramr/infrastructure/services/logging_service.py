@@ -41,15 +41,10 @@ import json
 import torch
 
 from spectramr.domain.interfaces.service_interfaces import ILoggingService
-from spectramr.infrastructure.logging.sinks import (
-    ArtifactSink,
-    FileSink,
-    SinkRegistry,
-    TensorBoardSink,
-    resolve_sinks_dir,
-)
 from spectramr.infrastructure.logging.console import (
     ColoredConsoleFormatter,  # noqa: F401  (re-exported)
+)
+from spectramr.infrastructure.logging.console import (
     install_or_upgrade_colored_console as _install_or_upgrade_colored_console,
 )
 from spectramr.infrastructure.logging.log_policy import (  # noqa: F401  (re-exported)
@@ -58,6 +53,13 @@ from spectramr.infrastructure.logging.log_policy import (  # noqa: F401  (re-exp
     console_stream,
     effective_level,
     rank_log_path,
+)
+from spectramr.infrastructure.logging.sinks import (
+    ArtifactSink,
+    FileSink,
+    SinkRegistry,
+    TensorBoardSink,
+    resolve_sinks_dir,
 )
 
 
@@ -151,13 +153,6 @@ class LoggingService(ILoggingService):
         self._throttle_limit = 3
 
     def _initialize_logger(self, logger_name: str) -> std_logging.Logger:
-        """_initialize_logger.
-
-        Args:
-            logger_name (str): Description.
-        Returns:
-            std_logging.Logger: Description.
-        """
         logger = std_logging.getLogger(logger_name)
         if not logger.handlers:
             logger.addHandler(std_logging.NullHandler())
@@ -477,13 +472,6 @@ class LoggingService(ILoggingService):
         return list(self._fallback_records)
 
     def _resolve_logger_method(self, level: str):
-        """_resolve_logger_method.
-
-        Args:
-            level (str): Description.
-        Returns:
-            Any: Description.
-        """
         normalized_level = level.lower()
         if normalized_level not in self._SUPPORTED_LEVELS:
             raise ValueError(f"Unsupported log level '{level}'.")

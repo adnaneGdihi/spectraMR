@@ -11,13 +11,19 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from spectramr.config.schemas.renames import reject_renamed_keys
 
 
 class FlowSyntheticConfigSchema(BaseModel):
     """Grid, physics and sampling of the synthetic phase-contrast cine."""
 
     model_config = ConfigDict(protected_namespaces=(), extra="forbid", frozen=True)
+
+    _reject_renamed = model_validator(mode="before")(
+        classmethod(reject_renamed_keys("data.flow_synthetic"))  # type: ignore[arg-type]
+    )
 
     enabled: bool = Field(default=False, description="Master toggle for the synthetic phantom.")
     train_subjects: int = Field(
@@ -70,7 +76,6 @@ class FlowSyntheticConfigSchema(BaseModel):
         ge=0,
         description="Std (rad) of the background-phase coefficients; 0 disables it.",
     )
-    seed: int = Field(default=0, description="Phantoms, masks and noise are deterministic in it.")
 
     @field_validator("grid")
     @classmethod

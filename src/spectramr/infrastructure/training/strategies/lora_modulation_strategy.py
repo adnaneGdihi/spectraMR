@@ -9,6 +9,7 @@ conditions on BOTH source and target field.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
@@ -33,12 +34,18 @@ def compute_lora_modulation_loss(
 class LoRAModulationStrategy(ReconstructionTrainingStrategy):
     """Train the continuous low-rank modulation cross-field translator (B-3.6)."""
 
+    reads_raw_batch_target = True
+
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities, paradigm="lora_modulation", workflows=None
+    )
+
     #: Loss ownership (mrixfields review 2026-09-03): computes its objective inline and folds NOTHING else: any other declared image loss is a decoy.
     inline_losses: ClassVar[frozenset[str] | None] = frozenset({"l1"})
     folds_image_losses: ClassVar[bool | None] = False
 
     def _setup_strategy_specific_components(self) -> None:
-        self._verify_strategy_config(expected_modes=("lora_modulation", "reconstruction"))
+        self._verify_strategy_config()
         if getattr(self, "logging_service", None):
             self._log_config_features(self.logging_service)
             # Stamp the compliance bound r/max-rank(W) into the run log so the
@@ -68,7 +75,7 @@ class LoRAModulationStrategy(ReconstructionTrainingStrategy):
                 f"mrixfields dataset; got {type(batch)!r}."
             )
         return compute_lora_modulation_loss(
-            self.env.generator, batch, lambda_l1=getattr(self, "_lm_lambda_l1", 1.0)
+            self.env.generator, batch, lambda_l1=self._live_loss_weight("l1")
         )
 
     def validation_step(

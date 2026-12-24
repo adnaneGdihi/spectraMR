@@ -100,20 +100,7 @@ class T2StarDecayOperator(nn.Module):
             x: Image ``[B, C, H, W]``.
 
         Returns:
-            Decayed image ``[B, C, H, W]``.
-
-        forward method for T2StarDecayOperator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Decayed image ``[B, C, H, W]``."""
         if self.t2star_map is None:
             return x
         decay = self._compute_decay(self.readout_duration)
@@ -248,22 +235,7 @@ class TGVConstraintOperator(nn.Module):
             marker_mask: Binary mask ``[B, 1, H, W]`` for marker region.
 
         Returns:
-            TGV-regularised image ``[B, C, H, W]``.
-
-        forward method for TGVConstraintOperator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            marker_grad (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            marker_mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            TGV-regularised image ``[B, C, H, W]``."""
         B, C, H, W = x.shape
 
         # Process each channel independently if multi-channel
@@ -528,21 +500,7 @@ class LplusSOperator(nn.Module):
                            ``[T, K]`` for constrained subspace.
 
         Returns:
-            Tuple of (L, S) each ``[B, T, H, W]``.
-
-        forward method for LplusSOperator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x_dynamic (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            temporal_basis (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Tuple of (L, S) each ``[B, T, H, W]``."""
         B, T, H, W = x_dynamic.shape
 
         # Reshape to Casorati matrix: [B, HW, T]

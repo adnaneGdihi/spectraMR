@@ -114,7 +114,6 @@ def soft_dictionary_match(
 
 @register_loss(
     name="mrf_dictionary_match",
-    aliases=["MRFDictionaryMatchLoss", "dictionary_match_consistency"],
     domain="image",
     workflows=frozenset({Regime.FINGERPRINTING}),
     tasks=frozenset({Task.PARAMETER_MAPPING}),

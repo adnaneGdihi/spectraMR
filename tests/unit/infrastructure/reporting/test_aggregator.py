@@ -124,7 +124,7 @@ def test_melt_drops_all_nan_metric_columns(tmp_path):
     never surfaces as a phantom all-NaN series in fig_1_2_learning_curves."""
     import pandas as pd
 
-    from spectramr.infrastructure.reporting.aggregator import _melt_metrics_csv
+    from spectramr.infrastructure.reporting.aggregator_flatten import _melt_metrics_csv
 
     csv = tmp_path / "training_metrics.csv"
     pd.DataFrame({
@@ -155,3 +155,20 @@ def test_the_rerun_test_pass_is_read_in_preference_and_named(tmp_path):
     assert arts.eval_source == "inference" and arts.final_eval_json == tmp_path / "inference" / "final_eval.json"
     frame = aggregate(tmp_path)
     assert frame.loc[frame["split"] == "test", "value"].tolist() == [30.0]
+
+
+def test_a_reverse_keyed_pass_replaces_only_the_test_phase(tmp_path):
+    from spectramr.infrastructure.reporting.aggregator import aggregate, eval_source
+
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs" / "validation_metrics.csv").write_text("iteration,val_psnr\n100,25.0\n")
+    (tmp_path / "inference").mkdir()
+    (tmp_path / "inference" / "final_eval.json").write_text(json.dumps({"psnr": {"c0": 30.0}}))
+    keyed = tmp_path / "inference" / "reverse_single_call_dc"
+    keyed.mkdir()
+    assert eval_source(tmp_path, keyed) == "none"
+    (keyed / "final_eval.json").write_text(json.dumps({"psnr": {"c0": 31.5}}))
+    frame = aggregate(tmp_path, test_dir=keyed)
+    assert frame.loc[frame["split"] == "test", "value"].tolist() == [31.5]
+    assert frame.loc[frame["split"] == "val", "value"].tolist() == [25.0]
+    assert aggregate(tmp_path).loc[lambda f: f["split"] == "test", "value"].tolist() == [30.0]

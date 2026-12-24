@@ -7,6 +7,90 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-24
+
+**`spectramr-io` is now the only data source.** Every training, validation and inference run reads,
+splits, transforms, degrades, loads and writes its data through the
+[`spectramr-io`](https://pypi.org/project/spectramr-io/) package (Rust and CUDA). There is no Python
+or torchio data path left and no fallback: if `spectramr-io` is missing, `spectramr` raises.
+
+**Upgrading**
+- `spectramr-io==0.1.0` is a required dependency. Its PyPI wheel is Linux x86_64 only (glibc 2.28 or
+  newer, CPython 3.12 or newer), with CUDA built in. Other platforms build its source distribution,
+  which needs a Rust toolchain.
+- Unset `SPECTRAMR_DATA_BACKEND`, `SPECTRAMR_READER_BACKEND`, `SPECTRAMR_KERNELS` and
+  `SPECTRAMR_POISSON_MASK_BACKEND`. Any value, empty included, now raises at import.
+- Random draws come from the run's `SeedPlan`, so seeded augmentations, masks and degradations differ
+  from 1.4.0. Do not resume a 1.4.0 run or compare its scores with a new run without re-scoring.
+
+### Added
+- **Classical reconstruction.** `model.model_type: classical_recon` runs `spectramr_io` solvers from
+  a config: parallel imaging, compressed sensing, k-t and low-rank methods, voxelwise T1, T2, B1 and
+  ADC fits, and susceptibility mapping (`docs/classical_recon.rst`).
+- **Off-grid k-space.** `data.dataset_type: noncartesian_samples` with `NonCartesianReconStrategy`
+  reconstructs non-Cartesian samples.
+- **Device transforms.** The transform chain, the patch queue's chains, SVD coil compression and a
+  dataset's coil head run on the accelerator the config declares.
+- **`data.staging.when: during`.** Training starts on the shared filesystem at once while its files
+  are copied to node-local storage in the loader's order, and each file is read from its copy once
+  that is complete. The default, `before`, is unchanged.
+- Each epoch is split across data-parallel ranks.
+- CPU use is measured per task and phase, and a run can request the cores it needs.
+- Asynchronous pinned staging for checkpoints: the training step enqueues the copy and records an
+  event instead of waiting for the device-to-host transfer.
+
+### Changed
+- Provenance: the `io_backend` block of the training record and of `run_summary.json` states the
+  `spectramr_io` version, its compiled features and the data-plane digest.
+- DICOM slices are ordered along the slice normal, not by `InstanceNumber`, with the header's LPS
+  affine. The former series affine had the wrong slice-direction sign. A multi-frame file reads as
+  float64 with an affine, and acquisition metadata carries no patient fields. A 4-D NRRD (DWI) is
+  `(gradient, z, y, x)`, and the selector `(k,)` picks gradient `k`. JPEG reads are within 3 grey
+  levels of Pillow.
+- NIfTI, PNG, HDF5, `.npy` and `.npz` are written by `spectramr_io` through one `WriterService` in
+  `spectramr.data.plane.writers`. The gzip streams differ from nibabel's; the decoded files are equal.
+- **`spectramr infer` reads its inputs through the validation director.** The standalone reader
+  (`_load_input`, `_reshape_to_batch`, `_normalize_like_training`, `_adapt_channels`, the
+  min-max step of the output writer and the input-measured scale) is deleted. The loader owns the
+  mask, the k-space normalization, the channel layout and the `pre_model` chain, and the strategy
+  keeps its own sampling loop. **Outputs of standalone infer are not comparable with those of
+  earlier releases:** they are de-normalized with the loader's scale, the `pre_model` chain is
+  applied, and `results["pipeline_version"]` is 2 (also in `run_summary.json`).
+- `data.modes.infer.input_sampling` is required (`retrospective` or `acquired`). An arm without
+  it raises at infer with instructions.
+- `input_sampling: acquired` serves the file's own lines. The val chain runs without its loader
+  mask and without `complementary_rep_masking`, and the copy is never the model's config.
+- `--acceleration` and `physics.data_consistency.apply_at_predict` raise at infer; they are not
+  served through the director yet.
+- `data.loader.prefetch_factor` is one knob for both loader routes: `"auto"` or an int >= 1,
+  default `auto` (2 on the plain route, one queue refill on the patch-queue route). The queue
+  route used to ignore it, so a queue arm that sets an explicit int now gets that int instead of
+  the refill-sized prefetch, which changes its throughput but not its data.
+  `data.modes.train.sampler.shuffle` is now read, and the applied loader values
+  are stamped in the run record.
+- The patch queue keeps its subject workers alive across passes when
+  `data.loader.persistent_workers` is true and `num_workers > 0`. The served subjects and patches
+  are unchanged; idle workers keep their memory and file handles between passes.
+
+### Fixed
+- Cold-diffusion reverse loops no longer treat never-acquired k-space lines as measured.
+- The motion operator samples on `fft2c`'s axes, grid and scale.
+- The M4Raw SSDU arms undersample along the phase-encode direction.
+- `cycle_bloch` keeps the generator's gradient out of the critic's update, and `guided_sr` never puts
+  the target in the reference channel.
+- Arms with a distributed strategy run on one GPU and through the launcher, and `fsdp` runs survive
+  the gradient log.
+
+### Removed
+- **torchio**, from the package and its extras. `spectramr[mri]` no longer installs it; SimpleITK
+  moves to the new `eda` extra (in `all` and `dev`) and h5py from the core dependencies to `mri`.
+- **The python reader and writer backends** and their selectors: the h5py, nibabel, pydicom, SimpleITK
+  and Pillow read branches, `spectramr.data.writers`, `load_image_standard` and
+  `SPECTRAMR_WRITER_BACKEND`. `spectramr inspect` and some offline tools still use h5py, pydicom or
+  nibabel directly.
+- **`data.sampling.subject_prefetch`.** A YAML that sets it now fails validation; use
+  `data.loader.prefetch_factor`.
+
 ## [1.4.0] - 2026-11-02
 
 ### Changed
@@ -672,7 +756,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
      return 404, so the 200s here mean something. The `[0.1.0]` heading date above
      and `date-released` in CITATION.cff are two further declarations of the same
      day, and nothing reconciles the three; change them together. -->
-[Unreleased]: https://github.com/adnaneGdihi/spectramr/compare/v1.4.0...HEAD
+[Unreleased]: https://github.com/adnaneGdihi/spectramr/compare/v1.4.1...HEAD
+[1.4.1]: https://github.com/adnaneGdihi/spectramr/releases/tag/v1.4.1
 [1.4.0]: https://github.com/adnaneGdihi/spectramr/releases/tag/v1.4.0
 [1.3.3]: https://github.com/adnaneGdihi/spectramr/releases/tag/v1.3.3
 [1.3.2]: https://github.com/adnaneGdihi/spectramr/releases/tag/v1.3.2

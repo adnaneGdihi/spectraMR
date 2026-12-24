@@ -143,7 +143,7 @@ def swap_distances(
                     if target.batch is None:
                         raise ValueError(
                             "the decoder emits tissue maps but no sequence code was kept for "
-                            "the style source; declare model_kwargs.bloch_sequence_by_contrast"
+                            "the style source; declare training.disentangled.bloch_sequence_by_contrast"
                         )
                     image = render(raw, target.batch)
                 else:

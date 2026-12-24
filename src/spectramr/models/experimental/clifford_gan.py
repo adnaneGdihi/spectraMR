@@ -16,15 +16,6 @@ class CliffordConv2d(nn.Module):
     """
 
     def __init__(self, in_channels, out_channels, kernel_size, stride=1, padding=0):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            out_channels (Any): Description.
-            kernel_size (Any): Description.
-            stride (Any): Description.
-            padding (Any): Description.
-        """
         super().__init__()
         # Cl(2,0) has 4 components: [u, v, w, h] corresponding to {1, e1, e2, e12}
         # We process input/output channels in groups of 4 (multivectors).
@@ -53,11 +44,6 @@ class CliffordConv2d(nn.Module):
         self.reset_parameters()
 
     def reset_parameters(self):
-        """reset_parameters.
-
-        Returns:
-            Any: Description.
-        """
         scale = math.sqrt(1.0 / (self.in_channels * self.kernel_size**2))
         for w in [self.weight_0, self.weight_1, self.weight_2, self.weight_3]:
             nn.init.uniform_(w, -scale, scale)
@@ -66,25 +52,6 @@ class CliffordConv2d(nn.Module):
         # Input x: [Batch, In_Channels, H, W]
         # Split into geometric components {1, e1, e2, e12}
         # In MRI: 1=DC/Mag, e1=Real, e2=Imag, e12=PhaseCurl
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for CliffordConv2d.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         u, v, w, h = torch.chunk(x, 4, dim=1)
 
         # Geometric Product Rule Table for Cl(2,0):
@@ -94,14 +61,6 @@ class CliffordConv2d(nn.Module):
         # Out_3 (e12)    = W0*h - W1*w + W2*v + W3*u
 
         def conv(input_tensor, weight_tensor):
-            """conv.
-
-            Args:
-                input_tensor (Any): Description.
-                weight_tensor (Any): Description.
-            Returns:
-                Any: Description.
-            """
             return F.conv2d(input_tensor, weight_tensor, stride=self.stride, padding=self.padding)
 
         # Component 0 (Scalar Part)
@@ -151,12 +110,19 @@ class CliffordGANGenerator(nn.Module):
     - QSM dipole kernel conditioning via kwargs
     """
 
-    def __init__(self, in_channels=2, out_channels=2, base_dim=64, **kwargs):
+    def __init__(
+        self,
+        in_channels=2,
+        out_channels=2,
+        base_dim=64,
+        num_layers: int = 6,
+        hidden_dim: int | None = None,
+    ):
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
-        num_layers = kwargs.get("num_layers", 6)
-        hidden_dim = kwargs.get("hidden_dim", base_dim)
+        if hidden_dim is None:
+            hidden_dim = base_dim
 
         # Pre-process: Project Real/Imag (2ch) to Multivector (4ch)
         self.entry = nn.Conv2d(in_channels, hidden_dim * 4, 3, padding=1)
@@ -175,20 +141,7 @@ class CliffordGANGenerator(nn.Module):
     def forward(self, x, **kwargs):
         """Forward pass: (B, C, H, W) → (B, out_channels, H, W).
 
-        Supports optional kwargs passed by ReconstructionTrainingStrategy.
-
-        forward method for CliffordGANGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        Supports optional kwargs passed by ReconstructionTrainingStrategy."""
         identity = x
         h = self.entry(x)
 

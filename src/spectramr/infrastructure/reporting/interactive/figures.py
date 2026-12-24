@@ -19,10 +19,13 @@ from __future__ import annotations
 
 import pandas as pd
 
+from spectramr.core.seeding import SEED_STAMP_COLUMNS
+
 from ..legend import arm_palette
 from .plotly_util import apply_theme, caption, flag_colour, has_plotly, role, seat_menus, to_div
 
 _NON_METRIC = {
+    *SEED_STAMP_COLUMNS,
     "case_id",
     "split",
     "step",

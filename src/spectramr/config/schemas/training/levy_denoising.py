@@ -15,7 +15,7 @@ from pydantic import Field, model_validator
 from spectramr.config.schemas.strictness import StrictSchema
 
 #: training_mode keys routed to LevyDenoisingStrategy, the only reader of this block.
-LEVY_DENOISING_MODES: tuple[str, ...] = ("levy_diffusion", "resetting_diffusion")
+LEVY_DENOISING_MODES: tuple[str, ...] = ("levy_diffusion",)
 
 
 def reads_levy_denoising(strategy_class: str | None, training_mode: str | None) -> bool:

@@ -17,9 +17,9 @@ from typing import Any
 
 import numpy as np
 import pytest
-from PIL import Image
 
 from tests.unit.scripts.n2n_paper_fixture import SIZE, build_runs, reference_tile
+from tests.utils.png_fixture import write_png
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = REPO_ROOT / "scripts" / "n2n_paper_mosaics.py"
@@ -82,7 +82,7 @@ def test_a_differing_reference_refuses_to_render(mosaics: Any, tmp_path: Path) -
     iterations = {a.key: 2000 for a in arms}
     assert len(mosaics.reference_tiles(arms, iterations)) == 2
     victim = mosaics.drop_paths(arms[-1], 2000, "real")[1]
-    Image.fromarray(np.zeros((SIZE, SIZE), dtype=np.uint8), mode="L").save(victim)
+    write_png(victim, np.zeros((SIZE, SIZE), dtype=np.uint8))
     with pytest.raises(ValueError, match="reference slice 1 differs"):
         mosaics.reference_tiles(arms, iterations)
 

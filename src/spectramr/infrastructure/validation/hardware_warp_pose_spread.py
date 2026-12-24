@@ -8,7 +8,7 @@ about one axis leave the axisymmetric harmonics in the kernel, so the least-squa
 still return an answer -- a minimum-norm one, with an unconstrained direction -- and nothing
 downstream would notice. This check certifies the measured pose set before the fit runs:
 :func:`~spectramr.infrastructure.physics.hardware_warp_commutator.identifiability_constant`
-on the declared ball and degree band, compared against ``training.identifiability_floor``.
+on the declared ball and degree band, compared against the block's ``identifiability_floor``.
 
 The verdict is a plain record; :class:`~.config_health_checker.ConfigHealthChecker` owns the
 emitted ``check_name`` so the check-names ledger (``scripts/ci/check_health_check_names.py``)
@@ -24,11 +24,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from pydantic import ValidationError
-
-from spectramr.config.schemas.training.hardware_warp import (
-    TrainingConfigHardwareWarpCalibration,
-)
 from spectramr.data.hardware_warp_artifacts import load_pose_set
 from spectramr.infrastructure.physics.hardware_warp_calibration import pose_set_generators
 from spectramr.infrastructure.physics.hardware_warp_commutator import (
@@ -41,8 +36,9 @@ if TYPE_CHECKING:
     from spectramr.config.settings import TrainingSettings
 
 TRAINING_MODE = "hardware_warp_calibration"
-YAML_KEYS = ["training.pose_set_path", "training.identifiability_floor", "training.max_degree"]
-FIX_HINT = "add repeat sessions with a different head pose, or lower training.max_degree"
+BLOCK = "training.hardware_warp_calibration"
+YAML_KEYS = [f"{BLOCK}.pose_set_path", f"{BLOCK}.identifiability_floor", f"{BLOCK}.max_degree"]
+FIX_HINT = f"add repeat sessions with a different head pose, or lower {BLOCK}.max_degree"
 
 
 @dataclass(frozen=True)
@@ -58,18 +54,24 @@ class PoseSpreadVerdict:
 
 def pose_spread_verdict(config: TrainingSettings) -> PoseSpreadVerdict:
     """Certify the pose set of a hardware-warp calibration arm; not applicable to any other."""
+    from spectramr.domain.exceptions import ConfigurationError
+    from spectramr.infrastructure.training.strategy_factory import paradigm_of
+
     training = getattr(config, "training", None)
-    if str(getattr(training, "training_mode", "")).lower() != TRAINING_MODE:
-        return PoseSpreadVerdict(True, f"not applicable: training_mode is not {TRAINING_MODE!r}.")
     try:
-        knobs = TrainingConfigHardwareWarpCalibration.from_training_block(training)
-    except ValidationError as exc:
+        paradigm = paradigm_of(config)
+    except ConfigurationError:
+        paradigm = ""
+    if paradigm != TRAINING_MODE:
+        return PoseSpreadVerdict(True, f"not applicable: the paradigm is not {TRAINING_MODE!r}.")
+    knobs = getattr(training, "hardware_warp_calibration", None)
+    if knobs is None:
         return PoseSpreadVerdict(
             False,
-            f"training block does not validate as {TRAINING_MODE}: {exc}",
+            f"{BLOCK} is absent; the {TRAINING_MODE} paradigm reads its knobs from that block.",
             "error",
             yaml_keys=YAML_KEYS,
-            fix_hint="declare every required knob of TrainingConfigHardwareWarpCalibration",
+            fix_hint=f"declare the {BLOCK} block",
         )
     # The file owner raises FileNotFoundError for an absent file and ValueError (which
     # json.JSONDecodeError subclasses) for anything that departs from the contract.
@@ -78,10 +80,10 @@ def pose_spread_verdict(config: TrainingSettings) -> PoseSpreadVerdict:
     except (OSError, ValueError) as exc:
         return PoseSpreadVerdict(
             False,
-            f"training.pose_set_path cannot be certified: {exc}",
+            f"{BLOCK}.pose_set_path cannot be certified: {exc}",
             "error",
-            yaml_keys=["training.pose_set_path"],
-            fix_hint="point training.pose_set_path at a pose set that follows the JSON contract",
+            yaml_keys=[YAML_KEYS[0]],
+            fix_hint=f"point {BLOCK}.pose_set_path at a pose set that follows the JSON contract",
         )
     basis = HarmonicGradientBasis(
         ball_points(knobs.basis_points_per_axis, knobs.ball_radius_mm),

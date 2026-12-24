@@ -30,16 +30,24 @@ from typing import Any, ClassVar
 import torch
 import torch.nn.functional as F
 
-from spectramr.config.schemas.enums import Regime, Task
+from spectramr.config.schemas.enums import LifecycleStage, Regime, Task
 from spectramr.core.metrics.b0_field_rmse import B0FieldRMSE
 from spectramr.data.batch_types import read_batch_field
 from spectramr.infrastructure.physics.b0_mapping import estimate_b0_tikhonov
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
+    validation_prepared_input,
+)
 from spectramr.models.capabilities import StrategyCapabilities
 
 
 class MultiEchoB0FitStrategy(BaseTrainingStrategy):
     """Physics-in-the-loop multi-echo B0 field fit (the real B0 estimator)."""
+
+    inference_requires: ClassVar[str | None] = (
+        "Its generator refines a B0 field map from multi-echo data; the output is not "
+        "an image."
+    )
 
     # Computes its own objective and reads no `losses:` block, so an empty builder stack
     # is the design (LossBuilder.validate) and any declared image loss is a decoy.
@@ -53,8 +61,11 @@ class MultiEchoB0FitStrategy(BaseTrainingStrategy):
     #: otherwise. Contrast B0MappingStrategy, which is deliberately UNTAGGED: its
     #: own docstring records that it never produces a Hz field.
     capabilities: ClassVar[StrategyCapabilities] = StrategyCapabilities(
+        paradigm="multi_echo_b0_fit",
         workflows=frozenset({Regime.QUANTITATIVE}),
         tasks=frozenset({Task.PARAMETER_MAPPING}),
+        emitted_metrics=frozenset({"val_b0_field_rmse"}),
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
     )
 
     def _setup_strategy_specific_components(self) -> None:
@@ -117,7 +128,7 @@ class MultiEchoB0FitStrategy(BaseTrainingStrategy):
         return torch.cat(maps, dim=0)  # [B, 1, H, W] real Hz
 
     @staticmethod
-    def _resolve_reference(batch: dict, target_batch: Any) -> torch.Tensor | None:
+    def _resolve_reference(batch: Any, target_batch: Any) -> torch.Tensor | None:
         ref = read_batch_field(batch, "b0_map")
         if isinstance(ref, torch.Tensor):
             return ref
@@ -134,7 +145,7 @@ class MultiEchoB0FitStrategy(BaseTrainingStrategy):
         **kwargs: Any,
     ) -> dict[str, torch.Tensor]:
         del epoch
-        batch = kwargs.get("batch") if isinstance(kwargs.get("batch"), dict) else {}
+        batch = kwargs.get("batch")
         refined = self.generator_model(input_batch)
         echoes = self._as_complex_echoes(refined)
         b0_pred = self._fit_b0(echoes)  # [B, 1, H, W] Hz, grad-carrying
@@ -146,6 +157,13 @@ class MultiEchoB0FitStrategy(BaseTrainingStrategy):
                 "batch['b0_map'] (or a real target_batch); none was provided, so "
                 "the field fit has nothing to be graded against."
             )
+        out = self._objective(echoes, b0_pred, b0_ref, batch)
+        return out
+
+    def _objective(
+        self, echoes: torch.Tensor, b0_pred: torch.Tensor, b0_ref: torch.Tensor, batch: Any
+    ) -> dict[str, torch.Tensor]:
+        """The weighted field + echo objective: one owner for the training step and ``val_loss``."""
         field_loss = F.mse_loss(b0_pred, b0_ref.float())
         total = self._lambda_field * field_loss
         out: dict[str, torch.Tensor] = {"loss_b0_field_mse": field_loss.detach()}
@@ -169,8 +187,8 @@ class MultiEchoB0FitStrategy(BaseTrainingStrategy):
     def validation_step(
         self, input_batch: torch.Tensor, target_batch: Any = None, **kwargs: Any
     ) -> dict[str, float]:
-        batch = kwargs.get("batch") if isinstance(kwargs.get("batch"), dict) else {}
-        refined = self.generator_model(input_batch)
+        batch = kwargs.get("batch")
+        refined = self.generator_model(validation_prepared_input(self, input_batch))
         echoes = self._as_complex_echoes(refined)
         b0_pred = self._fit_b0(echoes)
         b0_ref = self._resolve_reference(batch, target_batch)
@@ -181,5 +199,5 @@ class MultiEchoB0FitStrategy(BaseTrainingStrategy):
             # metric measures exactly the claimed physical quantity.
             rmse = float(self._b0_metric(b0_pred, b0_ref.float()))
             metrics["val_b0_field_rmse"] = rmse
-            metrics["val_loss"] = rmse
+            metrics["val_loss"] = float(self._objective(echoes, b0_pred, b0_ref, batch)["g_total_loss"])
         return metrics

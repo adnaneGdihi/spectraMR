@@ -41,10 +41,29 @@ def test_registry_builds_the_real_encoder_through_the_factory() -> None:
     assert out["features"].shape == (3, 16, 4, 4)
 
 
-def test_an_unread_knob_raises() -> None:
-    from spectramr.models.factories.model_factory import ModelCreationError
+def _judge_refuses(model_type: str, key: str, value: object) -> str:
+    """The message the settings-level judge raises for an undeclared ``model_kwargs`` key."""
+    import yaml
 
-    with pytest.raises(ModelCreationError, match="use_momentum_encoder"):
+    from spectramr.config.settings import TrainingSettings
+    from spectramr.infrastructure.builders.model_kwarg_relocations import (
+        refuse_misplaced_model_kwargs,
+    )
+    from tests.utils.minimal_settings import _FIXTURE_DIR
+
+    raw = yaml.safe_load((_FIXTURE_DIR / "reconstruction.yaml").read_text())
+    raw["model"] = {"model_type": model_type, "model_kwargs": {key: value}}
+    with pytest.raises(ValueError, match="never reaches") as info:
+        refuse_misplaced_model_kwargs(TrainingSettings.settings_from_dict(raw))
+    return str(info.value)
+
+
+def test_an_unread_knob_raises() -> None:
+    """The judge refuses it from the arm's settings; the constructor refuses it again."""
+    assert "use_momentum_encoder" in _judge_refuses(
+        "contrast_agnostic_encoder", "use_momentum_encoder", True
+    )
+    with pytest.raises(TypeError, match="use_momentum_encoder"):
         _factory().create_generator(
             model_type="contrast_agnostic_encoder",
             in_channels=1,

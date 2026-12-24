@@ -16,10 +16,8 @@ from pathlib import Path
 
 import pytest
 
-from spectramr.infrastructure.orchestration.campaign_state import (
-    CampaignState,
-    ExperimentStatus,
-)
+from spectramr.infrastructure.orchestration.campaign_state import CampaignState
+from spectramr.infrastructure.orchestration.campaign_status import ExperimentStatus
 
 
 # ── Helpers ─────────────────────────────────────────────────────────
@@ -382,3 +380,14 @@ class TestResumeMode:
         """Planted: a misspelt mode must not be recorded as provenance."""
         with pytest.raises(ValueError):
             CampaignState(campaign_name="c", campaign_dir=str(tmp_path), resume_mode="fersh")
+
+
+def test_campaign_config_overrides_round_trip(tmp_path: Path) -> None:
+    state = CampaignState(
+        campaign_name="c",
+        campaign_dir=str(tmp_path),
+        config_overrides={"training.enable_cudnn": False},
+    )
+    loaded = CampaignState.load(state.save())
+    assert loaded.config_overrides == {"training.enable_cudnn": False}
+    assert CampaignState(campaign_name="c", campaign_dir=str(tmp_path)).config_overrides == {}

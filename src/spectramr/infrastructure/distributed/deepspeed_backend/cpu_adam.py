@@ -86,12 +86,6 @@ def _build_cpu_adam(torch_optimizer: Any, *, zenflow: bool) -> tuple[Any, dict[s
     return optimizer, record
 
 
-def _describe_hint() -> str:
-    from spectramr.infrastructure.distributed.deepspeed_backend.runtime import _CPU_ADAM_HINT
-
-    return _CPU_ADAM_HINT
-
-
 def prepare_client_optimizer(
     torch_optimizer: Any,
     scheduler: Any,

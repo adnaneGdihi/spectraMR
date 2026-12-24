@@ -6,18 +6,13 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from spectramr.models.registry import register_model
+
 
 class EnhancedLayerNorm(nn.Module):
     """Enhanced LayerNorm with better initialization and stability."""
 
     def __init__(self, normalized_shape, eps=1e-6, elementwise_affine=True):
-        """__init__.
-
-        Args:
-            normalized_shape (Any): Description.
-            eps (Any): Description.
-            elementwise_affine (Any): Description.
-        """
         super().__init__()
 
         # Ensure normalized_shape is a tuple/list
@@ -37,25 +32,6 @@ class EnhancedLayerNorm(nn.Module):
             self.register_parameter("bias", None)
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for EnhancedLayerNorm.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return F.layer_norm(x, self.normalized_shape, self.weight, self.bias, self.eps)
 
 
@@ -70,15 +46,6 @@ class StableConvPatchEmbedding(nn.Module):
         use_batch_norm: bool = True,
         use_layer_norm: bool = True,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            embed_dim (int): Description.
-            patch_size (int): Description.
-            use_batch_norm (bool): Description.
-            use_layer_norm (bool): Description.
-        """
         super().__init__()
 
         self.patch_size = patch_size
@@ -107,25 +74,6 @@ class StableConvPatchEmbedding(nn.Module):
 
     def forward(self, x):
         # B, C, H, W -> B, embed_dim, H//patch_size, W//patch_size
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for StableConvPatchEmbedding.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = self.conv(x)
 
         # Apply BatchNorm for training stability
@@ -148,13 +96,6 @@ class MultiHeadAttentionWithSkip(nn.Module):
     """Multi-head attention with skip connections and normalization."""
 
     def __init__(self, embed_dim: int, num_heads: int, dropout: float = 0.1):
-        """__init__.
-
-        Args:
-            embed_dim (int): Description.
-            num_heads (int): Description.
-            dropout (float): Description.
-        """
         super().__init__()
 
         self.embed_dim = embed_dim
@@ -174,25 +115,6 @@ class MultiHeadAttentionWithSkip(nn.Module):
         self.proj_drop = nn.Dropout(dropout)
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for MultiHeadAttentionWithSkip.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         B, N, C = x.shape
 
         # Generate Q, K, V
@@ -232,15 +154,6 @@ class StableTransformerBlock(nn.Module):
         dropout: float = 0.1,
         drop_path: float = 0.0,
     ):
-        """__init__.
-
-        Args:
-            embed_dim (int): Description.
-            num_heads (int): Description.
-            mlp_ratio (float): Description.
-            dropout (float): Description.
-            drop_path (float): Description.
-        """
         super().__init__()
 
         # Pre-norm architecture
@@ -272,25 +185,6 @@ class StableTransformerBlock(nn.Module):
 
     def forward(self, x):
         # Attention with skip connection and scaling
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for StableTransformerBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         attn_out = self.attn(self.norm1(x))
         x = x + self.drop_path(attn_out * self.skip_scale1)
 
@@ -308,34 +202,10 @@ class DropPath(nn.Module):
     """Drop path (Stochastic Depth) regularization."""
 
     def __init__(self, drop_prob: float = 0.0):
-        """__init__.
-
-        Args:
-            drop_prob (float): Description.
-        """
         super().__init__()
         self.drop_prob = drop_prob
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for DropPath.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         if self.drop_prob == 0.0 or not self.training:
             return x
 
@@ -350,6 +220,7 @@ class DropPath(nn.Module):
         return output
 
 
+@register_model(name="stable_vit", training_mode="reconstruction")
 class StableViTWithSkipConnections(nn.Module):
     """Enhanced Vision Transformer with architectural stability improvements:
     - BatchNorm after Conv2d patch embedding
@@ -364,47 +235,33 @@ class StableViTWithSkipConnections(nn.Module):
         out_channels: int = 1,
         image_size: int = 256,
         patch_size: int = 16,
-        embed_dim: int = 768,
+        embedding_dim: int = 768,
         depth: int = 12,
         num_heads: int = 12,
         mlp_ratio: float = 4.0,
         dropout: float = 0.1,
         drop_path_rate: float = 0.1,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            image_size (int): Description.
-            patch_size (int): Description.
-            embed_dim (int): Description.
-            depth (int): Description.
-            num_heads (int): Description.
-            mlp_ratio (float): Description.
-            dropout (float): Description.
-            drop_path_rate (float): Description.
-        """
         super().__init__()
 
         self.image_size = image_size
         self.patch_size = patch_size
         self.n_patches = (image_size // patch_size) ** 2
-        self.embed_dim = embed_dim
+        self.embed_dim = embedding_dim
         self.depth = depth
 
         # Enhanced patch embedding with BatchNorm (fixes stability issue #1)
         self.patch_embed = StableConvPatchEmbedding(
             in_channels,
-            embed_dim,
+            embedding_dim,
             patch_size,
             use_batch_norm=True,
             use_layer_norm=True,
         )
 
         # Class token and positional embedding
-        self.cls_token = nn.Parameter(torch.zeros(1, 1, embed_dim))
-        self.pos_embed = nn.Parameter(torch.zeros(1, self.n_patches + 1, embed_dim))
+        self.cls_token = nn.Parameter(torch.zeros(1, 1, embedding_dim))
+        self.pos_embed = nn.Parameter(torch.zeros(1, self.n_patches + 1, embedding_dim))
 
         # Dropout
         self.pos_drop = nn.Dropout(dropout)
@@ -416,7 +273,7 @@ class StableViTWithSkipConnections(nn.Module):
         # issue #2)
         self.blocks = nn.ModuleList(
             [
-                StableTransformerBlock(embed_dim, num_heads, mlp_ratio, dropout, dpr[i])
+                StableTransformerBlock(embedding_dim, num_heads, mlp_ratio, dropout, dpr[i])
                 for i in range(depth)
             ],
         )
@@ -425,8 +282,8 @@ class StableViTWithSkipConnections(nn.Module):
         self.mid_skip_layers = nn.ModuleList(
             [
                 nn.Sequential(
-                    EnhancedLayerNorm(embed_dim),
-                    nn.Linear(embed_dim, embed_dim),
+                    EnhancedLayerNorm(embedding_dim),
+                    nn.Linear(embedding_dim, embedding_dim),
                     nn.GELU(),
                     nn.Dropout(dropout),
                 )
@@ -435,11 +292,11 @@ class StableViTWithSkipConnections(nn.Module):
         )
 
         # Final normalization
-        self.norm = EnhancedLayerNorm(embed_dim)
+        self.norm = EnhancedLayerNorm(embedding_dim)
 
         # Enhanced decoder with skip connections
         self.decoder = self._build_decoder(
-            embed_dim,
+            embedding_dim,
             image_size,
             patch_size,
             out_channels,
@@ -502,25 +359,6 @@ class StableViTWithSkipConnections(nn.Module):
                 nn.init.constant_(layer.bias, 0)
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for StableViTWithSkipConnections.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         B = x.shape[0]
 
         # Patch embedding
@@ -657,21 +495,6 @@ class StableSwinTransformerWithSkipConnections(nn.Module):
         dropout: float = 0.1,
         drop_path_rate: float = 0.1,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            image_size (int): Description.
-            patch_size (int): Description.
-            embed_dim (int): Description.
-            depth (int): Description.
-            num_heads (int): Description.
-            window_size (int): Description.
-            mlp_ratio (float): Description.
-            dropout (float): Description.
-            drop_path_rate (float): Description.
-        """
         super().__init__()
 
         self.embed_dim = embed_dim
@@ -788,25 +611,6 @@ class StableSwinTransformerWithSkipConnections(nn.Module):
                 nn.init.constant_(layer.bias, 0)
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for StableSwinTransformerWithSkipConnections.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         B = x.shape[0]
 
         # Patch embedding
@@ -868,17 +672,6 @@ class StableSwinTransformerBlock(nn.Module):
         dropout=0.1,
         drop_path=0.0,
     ):
-        """__init__.
-
-        Args:
-            dim (Any): Description.
-            num_heads (Any): Description.
-            window_size (Any): Description.
-            shift_size (Any): Description.
-            mlp_ratio (Any): Description.
-            dropout (Any): Description.
-            drop_path (Any): Description.
-        """
         super().__init__()
 
         self.dim = dim
@@ -930,27 +723,6 @@ class StableSwinTransformerBlock(nn.Module):
                 nn.init.constant_(layer.bias, 0)
 
     def forward(self, x, patch_resolution):
-        """forward.
-
-        Args:
-            x (Any): Description.
-            patch_resolution (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for StableSwinTransformerBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            patch_resolution (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         H, W = patch_resolution
         B, L, C = x.shape
         assert L == H * W, "input feature has wrong size"
@@ -1021,14 +793,6 @@ class WindowAttention(nn.Module):
     """Window-based multi-head self-attention."""
 
     def __init__(self, dim, window_size, num_heads, dropout=0.1):
-        """__init__.
-
-        Args:
-            dim (Any): Description.
-            window_size (Any): Description.
-            num_heads (Any): Description.
-            dropout (Any): Description.
-        """
         super().__init__()
         self.dim = dim
         self.window_size = window_size  # (Wh, Ww)
@@ -1046,25 +810,6 @@ class WindowAttention(nn.Module):
         self.qkv_norm = EnhancedLayerNorm(dim * 3)
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for WindowAttention.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         B_, N, C = x.shape
         qkv = self.qkv(x)
         qkv = self.qkv_norm(qkv)  # Normalize for stability

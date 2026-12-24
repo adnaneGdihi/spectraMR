@@ -12,7 +12,6 @@ import pandas as pd
 from matplotlib.colors import LinearSegmentedColormap
 
 from spectramr.core.design_tokens import SEQUENTIAL_BLUE
-
 from spectramr.core.metrics.metric_directions import resolve_direction
 from spectramr.infrastructure.reporting.metadata import RunMetadata
 from spectramr.infrastructure.reporting.plotters.distributions import _frame

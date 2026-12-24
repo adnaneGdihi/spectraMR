@@ -4,34 +4,31 @@ Implements standard classification evaluation metrics such as
 accuracy, precision, recall, and F1-score across various averaging strategies.
 """
 
+import importlib.util
+from types import ModuleType
+
 import torch
 
-try:  # optional in degraded cluster envs (a REQUIRED dep in pyproject)
-    from sklearn.metrics import (
-        accuracy_score,
-        f1_score,
-        precision_score,
-        recall_score,
-    )
-
-    SKLEARN_AVAILABLE = True
-except ImportError:  # pragma: no cover - exercised only without sklearn
-    accuracy_score = f1_score = precision_score = recall_score = None  # type: ignore[assignment]
-    SKLEARN_AVAILABLE = False
+# Presence only: importing sklearn.metrics (+ pandas, ~1 s) is deferred to first use,
+# because the metric-registry walk imports this module on every launch.
+SKLEARN_AVAILABLE = importlib.util.find_spec("sklearn") is not None
 
 
-def _require_sklearn() -> None:
-    """Raise a clear error when a metric is USED without scikit-learn.
+def _require_sklearn() -> ModuleType:
+    """Return ``sklearn.metrics``, raising a clear error when scikit-learn is unusable.
 
     scikit-learn is a REQUIRED dependency in pyproject; this guard only
     fires in a degraded cluster env. Raising at use-time (not import-time)
     keeps the module importable so walk-discovery still fires the rest of
     the metric registrations.
     """
+    message = "This classification metric requires scikit-learn (pip install scikit-learn)."
     if not SKLEARN_AVAILABLE:
-        raise ImportError(
-            "This classification metric requires scikit-learn (pip install scikit-learn)."
-        )
+        raise ImportError(message)
+    try:
+        return importlib.import_module("sklearn.metrics")
+    except ImportError as exc:
+        raise ImportError(f"{message} Import failed: {exc!r}") from exc
 
 
 class ClassificationEvaluator:
@@ -51,12 +48,6 @@ class ClassificationEvaluator:
     """
 
     def __init__(self, num_classes: int = 2, average: str = "macro"):
-        """__init__.
-
-        Args:
-            num_classes (int): Description.
-            average (str): Description.
-        """
         self.num_classes = num_classes
         valid_averages = ["micro", "macro", "weighted", "binary"]
         # No-silent-fallback (CLAUDE.md #9): an unknown averaging strategy must
@@ -77,7 +68,7 @@ class ClassificationEvaluator:
             Dictionary of evaluation metrics
 
         """
-        _require_sklearn()
+        skm = _require_sklearn()
 
         # Convert logits to predictions if needed
         if pred.dim() == 2:
@@ -90,30 +81,30 @@ class ClassificationEvaluator:
         results = {}
 
         # Basic metrics
-        results["accuracy"] = accuracy_score(target_np, pred_np)
+        results["accuracy"] = skm.accuracy_score(target_np, pred_np)
 
         if self.num_classes > 2:
-            results["precision"] = precision_score(
+            results["precision"] = skm.precision_score(
                 target_np,
                 pred_np,
                 average=self.average,
                 zero_division=0,
             )
-            results["recall"] = recall_score(
+            results["recall"] = skm.recall_score(
                 target_np,
                 pred_np,
                 average=self.average,
                 zero_division=0,
             )
-            results["f1"] = f1_score(
+            results["f1"] = skm.f1_score(
                 target_np,
                 pred_np,
                 average=self.average,
                 zero_division=0,
             )
         else:
-            results["precision"] = precision_score(target_np, pred_np, zero_division=0)
-            results["recall"] = recall_score(target_np, pred_np, zero_division=0)
-            results["f1"] = f1_score(target_np, pred_np, zero_division=0)
+            results["precision"] = skm.precision_score(target_np, pred_np, zero_division=0)
+            results["recall"] = skm.recall_score(target_np, pred_np, zero_division=0)
+            results["f1"] = skm.f1_score(target_np, pred_np, zero_division=0)
 
         return results

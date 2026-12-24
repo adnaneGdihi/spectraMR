@@ -17,16 +17,18 @@ skipped.
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from typing import Any
 
 import torch
 import torch.nn as nn
 
 from spectramr.core.module_utils import unwrap_model
+from spectramr.data.batch_types import read_batch_field
 from spectramr.infrastructure.distributed.owned_modules import OWNED_PARAM_GROUP
 
 from .owned_param_groups import add_owned_param_group
-from .reconstruction import ReconstructionTrainingStrategy
+from .reconstruction import ReconstructionTrainingStrategy, _batch_contrast_id
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +67,10 @@ class _FieldHypernet(nn.Module):
 class XFieldFMStrategy(ReconstructionTrainingStrategy):
     """Cross-field reconstruction with hypernet-driven B0 conditioning."""
 
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities, paradigm="xfield_fm", workflows=None
+    )
+
     # parallel_compat: The hypernet is a bare group on opt_g, refused under ddp. It is built,
     # and run, only for a batch that carries field_strength, so whether a rank enters the DDP
     # construction or forward depends on its batch.
@@ -91,6 +97,35 @@ class XFieldFMStrategy(ReconstructionTrainingStrategy):
                 )
             logger.info("[xfield_fm] hypernet attached (channels=%d)", n_channels)
         return self._hypernet
+
+    def validation_batch_context(
+        self, input_batch: torch.Tensor, target_batch: torch.Tensor, batch_data: Any
+    ) -> dict[str, Any] | None:
+        """The parent's context plus the batch's field strength, so validation is conditioned as training is."""
+        context = super().validation_batch_context(input_batch, target_batch, batch_data)
+        field = read_batch_field(batch_data, "field_strength", "b0")
+        if field is None:
+            return context
+        if context is None:
+            context = {"use_dc": False, "measured_kspace": None}
+            contrast = _batch_contrast_id(batch_data, input_batch)
+            if contrast is not None:
+                context["contrast_id"] = contrast
+        return {**context, "field_strength": field.to(input_batch.device)}
+
+    def validation_step(
+        self,
+        input_batch: torch.Tensor,
+        target_batch: torch.Tensor,
+        *,
+        batch_data: Any = None,
+        **kwargs: Any,
+    ) -> dict[str, float]:
+        if kwargs.get("batch_context") is None:
+            kwargs["batch_context"] = self.validation_batch_context(
+                input_batch, target_batch, batch_data
+            )
+        return super().validation_step(input_batch, target_batch, batch_data=batch_data, **kwargs)
 
     def _prepare_generator_inputs(
         self, batch: Any, *args: Any, **kwargs: Any

@@ -50,18 +50,21 @@ class TestDistributionHeadDetection:
     def test_an_ordinary_model_is_not(self):
         assert is_distribution_head(_cfg(), types.SimpleNamespace()) is False
 
-    def test_it_matches_the_width_guard_predicate(self):
-        """Pins the shared declaration. If the guard's test changes and this one
-        does not, the two owners are back."""
-        import inspect
-
+    @pytest.mark.parametrize(
+        ("model_type", "flag"),
+        [("unet", False), ("evidential_unet", False), ("unet", True), ("evidential_unet", True)],
+    )
+    def test_it_matches_the_width_guard_predicate(self, model_type, flag):
+        """The width guard and this reducer give the same answer on every route, so
+        the two consumers cannot drift into two owners again."""
         from spectramr.infrastructure.training.strategies.base import (
             BaseTrainingStrategy,
         )
 
-        src = inspect.getsource(BaseTrainingStrategy.train_step)
-        assert 'model_type == "evidential_unet"' in src
-        assert "predicts_distribution_params" in src
+        cls = type("_Strategy", (BaseTrainingStrategy,), {"predicts_distribution_params": flag})
+        cfg = _cfg(model_type=model_type)
+        guard_defers = cls.target_width_guard_deferral(cfg) is not None
+        assert guard_defers is is_distribution_head(cfg, cls)
 
 
 class TestPointEstimate:

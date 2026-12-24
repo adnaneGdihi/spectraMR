@@ -8,6 +8,7 @@ already reference adapter capabilities even before any are registered.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
 from spectramr.models.capabilities import (
@@ -26,6 +27,28 @@ class Adapter(Protocol):
     """
 
     def __call__(self, x: Any, /, *args: Any, **kwargs: Any) -> Any: ...
+
+
+@dataclass(frozen=True)
+class PostModelContext:
+    """Batch shapes a ``post_model`` adapter may need to undo a ``pre_model`` reshape.
+
+    ``input_shape`` is the model input before the ``pre_model`` chain; ``target_shape``
+    is the ground truth after ``pre_loss_target``. An adapter reads them through
+    :meth:`require`, so a missing shape raises instead of being guessed.
+    """
+
+    input_shape: tuple[int, ...] | None = None
+    target_shape: tuple[int, ...] | None = None
+
+    def require(self, field: str, adapter: object) -> tuple[int, ...]:
+        value = getattr(self, field)
+        if value is None:
+            raise ValueError(
+                f"post_model adapter {type(adapter).__name__} needs {field!r} from the batch "
+                "context, but the caller did not supply it."
+            )
+        return value
 
 
 ADAPTER_REGISTRY: dict[str, dict[str, Any]] = {}
@@ -104,6 +127,7 @@ def list_adapters() -> dict[str, dict[str, Any]]:
 __all__ = [
     "ADAPTER_REGISTRY",
     "Adapter",
+    "PostModelContext",
     "get_adapter",
     "get_adapter_capabilities",
     "list_adapters",

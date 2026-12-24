@@ -78,7 +78,9 @@ class TestLpipsChunking:
         preds = torch.rand(10, 1, 16, 16)
         target = torch.rand(10, 1, 16, 16)
 
-        monkeypatch.setattr("spectramr.core.metrics.evaluation_metrics.METRIC_CHUNK_IMAGES", 4)
+        monkeypatch.setattr(
+            "spectramr.core.metrics.evaluation_metrics.base.METRIC_CHUNK_IMAGES", 4
+        )
         got = metric.compute_metric(preds, target)
 
         assert max(metric.lpips.batches) == 4 and sum(metric.lpips.batches) == 10
@@ -92,19 +94,20 @@ class TestLpipsChunking:
 class TestImageChunks:
     @pytest.mark.unit
     def test_chunks_are_aligned_bounded_and_cover_every_image(self, monkeypatch):
-        from spectramr.core.metrics import evaluation_metrics as em
+        from spectramr.core.metrics.evaluation_metrics import base
 
-        monkeypatch.setattr(em, "METRIC_CHUNK_IMAGES", 3)
+        monkeypatch.setattr(base, "METRIC_CHUNK_IMAGES", 3)
         a, b = torch.arange(7.0), torch.arange(7.0) * 2
-        pieces = list(em._image_chunks(a, b))
+        pieces = list(base._image_chunks(a, b))
         assert [len(x) for x, _ in pieces] == [3, 3, 1]
         torch.testing.assert_close(torch.cat([y for _, y in pieces]), b)
 
     @pytest.mark.unit
     def test_medfid_features_equal_unchunked_and_keep_row_order(self, monkeypatch):
         from spectramr.core.metrics import evaluation_metrics as em
+        from spectramr.core.metrics.evaluation_metrics import base
 
-        monkeypatch.setattr(em, "METRIC_CHUNK_IMAGES", 4)
+        monkeypatch.setattr(base, "METRIC_CHUNK_IMAGES", 4)
         metric = em.MedFID.__new__(em.MedFID)
         torch.nn.Module.__init__(metric)
         metric._model_available = True
@@ -119,6 +122,7 @@ class TestFidCountsEachBatchOnce:
     @pytest.mark.unit
     def test_compute_metric_feeds_each_image_to_the_state_once(self, monkeypatch):
         from spectramr.core.metrics import evaluation_metrics as em
+        from spectramr.core.metrics.evaluation_metrics import base
 
         class _Recorder:
             device = torch.device("cpu")
@@ -132,7 +136,7 @@ class TestFidCountsEachBatchOnce:
                 else:
                     self.fake += x.shape[0]
 
-        monkeypatch.setattr(em, "METRIC_CHUNK_IMAGES", 2)
+        monkeypatch.setattr(base, "METRIC_CHUNK_IMAGES", 2)
         metric = em.FID.__new__(em.FID)
         torch.nn.Module.__init__(metric)
         metric.device = torch.device("cpu")

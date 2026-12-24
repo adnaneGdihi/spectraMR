@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import zlib
-
 import torch
 
 from spectramr.core.quantile import robust_quantile
+from spectramr.core.seeding import derive_seed, generator_from_seed
 
 
 def _generator(device: torch.device, seed: int | None) -> torch.Generator:
@@ -16,12 +15,9 @@ def _generator(device: torch.device, seed: int | None) -> torch.Generator:
     a given ``(theta, seed)``. This helper isolates the seeded RNG
     from any global state.
     """
-    g = torch.Generator(device=device)
-    if seed is not None:
-        g.manual_seed(int(seed))
-    else:
-        g.manual_seed(0)
-    return g
+    if seed is None:
+        raise ValueError("a degradation draw needs an explicit seed")
+    return generator_from_seed(seed, device)
 
 
 def derive_axis_seed(master_seed: int, axis: str) -> int:
@@ -31,21 +27,10 @@ def derive_axis_seed(master_seed: int, axis: str) -> int:
     realisation; but each axis's seed does not depend on theta, so theta stays
     the only free variable (the #244 property).
 
-    The axis hash is ``zlib.crc32``, **not** the builtin ``hash``: the latter is
-    salted by ``PYTHONHASHSEED`` and differs between interpreter runs, which
-    would reintroduce cross-process non-determinism through the side door.
+    One formula for every axis: ``derive_seed(master, "degradation_axis", (axis,))``.
     The sim2rank sweeps import it from here.
     """
-    return (int(master_seed) * 1_000_003 + zlib.crc32(axis.encode("utf-8"))) % (2**31 - 1)
-
-
-def readout_offset_px(hz: torch.Tensor, bw_hz_per_px: float) -> torch.Tensor:
-    """Readout off-resonance offset ``df / BW_px`` in px (Haacke et al. 1999, ch. 20).
-
-    b0_geometric_distortion pulls back ``out(r) = x(r + df / BW_px)``, so content moves by minus
-    this offset; metal_artifact forward-maps each source by the same minus.
-    """
-    return hz / bw_hz_per_px
+    return derive_seed(int(master_seed), "degradation_axis", (axis,))
 
 
 def _ensure_complex(x: torch.Tensor) -> torch.Tensor:
@@ -98,26 +83,6 @@ def _calibrate_bernoulli_scale(
         lo = torch.where(too_low, mid, lo)
         hi = torch.where(too_low, hi, mid)
     return 0.5 * (lo + hi)
-
-
-def _isolated_rng(device: torch.device, seed: int):
-    """Context manager that seeds the global RNG without leaking state.
-
-    The simulator primitives (``simulate_b0_inhomogeneity``,
-    ``simulate_eddy_current``, ``simulate_spike_noise``,
-    ``simulate_rigid_motion_kspace``) use the *global* PyTorch RNG via
-    ``torch.randn``/``torch.rand``/``randn_like``. To keep the
-    ``(theta, seed) -> identical output`` contract from polluting any
-    other RNG consumer in the same process (C3 in the digital-twin
-    review), we fork the RNG around each delegated call.
-
-    Forking on CUDA additionally requires listing the device.
-    """
-    devices: list[torch.device] = []
-    if device.type == "cuda":
-        devices = [device]
-    ctx = torch.random.fork_rng(devices=devices)
-    return ctx
 
 
 def reject_override_with_endpoint(

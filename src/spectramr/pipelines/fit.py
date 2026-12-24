@@ -43,10 +43,13 @@ from typing import Any
 import torch
 
 from spectramr.config.settings import TrainingSettings
+from spectramr.core.execution_ledger import ExecutionLedger
 from spectramr.infrastructure.builders.leaf.optimizer_builders import OptimizerBuilder
 from spectramr.infrastructure.training.builders.environment import TrainingEnvironment
 from spectramr.infrastructure.training.builders.loss_builder import LossBuilder
-from spectramr.pipelines.train import run_training_pipeline
+from spectramr.models.losses.weights import LEGACY_WARMUP_LOSSES
+from spectramr.pipelines.training import run_training_pipeline
+from spectramr.pipelines.training.validation.twin import peek_validation_twin
 
 logger = logging.getLogger(__name__)
 
@@ -63,9 +66,12 @@ class TrainingFailedError(RuntimeError):
 
 
 #: The default supervised image-L1 loss block (v6.x list-based, domain-aware).
+#: ``l1`` leaves the warm-up gate so step 0 has a non-zero objective; every other
+#: legacy-gated term (adversarial, perceptual, ...) stays held for the default window.
 _RECON_LOSSES: dict[str, Any] = {
-    "output_domain": "image",
+    "policy": {"output_domain": "image"},
     "image_losses": [{"name": "l1", "weight": 1.0}],
+    "reconstruction": {"warmup_losses": sorted(LEGACY_WARMUP_LOSSES - {"l1"})},
 }
 
 #: Per-paradigm default ``losses`` + ``training`` sub-blocks. The key is the
@@ -111,11 +117,17 @@ _PARADIGM_DEFAULTS: dict[str, dict[str, Any]] = {
         },
         "training": {"gan": {}},
     },
-    "ssl": {"losses": {**_RECON_LOSSES, "ssl": {}}, "training": {}},
     "mae": {"losses": {**_RECON_LOSSES, "ssl": {}}, "training": {}},
+    # The strategy trains only its equivariance residual, which it requires declared.
     "physics_equivariant_ssl": {
-        "losses": {**_RECON_LOSSES, "ssl": {}},
+        "losses": {
+            "policy": {"output_domain": "image"},
+            "image_losses": [{"name": "physics_equivariance", "weight": 1.0}],
+            "ssl": {},
+        },
         "training": {},
+        # The generator output is not the target image, so registry metrics cannot grade it.
+        "validation": {"scoring": {"compute": []}},
     },
     # EDM (Karras) diffusion — subclasses DiffusionTrainingStrategy, reads
     # training.diffusion and WARNS unless parameterization=edm (pitfall #10), so
@@ -174,10 +186,17 @@ _PARADIGM_DEFAULTS: dict[str, dict[str, Any]] = {
         # ``_RECON_LOSSES`` carries the reconstruction weight at 1.0.
         "training": {"recoverability_vib": {"beta": 0.001}},
     },
-    # Generic generative strategy — reads nothing beyond the base; the model's
-    # log_prob/training_loss is consulted with a documented fallback order.
-    "generative": {"losses": _RECON_LOSSES, "training": {}},
+    # Generic generative strategy: it scores a likelihood, so validation names the
+    # one metric it can compute; the pixel defaults would be refused on every batch.
+    "generative": {
+        "losses": _RECON_LOSSES,
+        "training": {},
+        "validation": {"scoring": {"compute": ["nll_bits_per_dim"]}},
+    },
 }
+
+#: Families whose strategy is ``DiffusionTrainingStrategy`` or a subclass of it.
+_DIFFUSION_FAMILIES = frozenset({"diffusion", "edm"})
 
 #: Paradigm aliases — variants that share another paradigm's default block because
 #: their config CONTRACT is identical to the family's default (they read exactly
@@ -190,17 +209,11 @@ _PARADIGM_ALIASES: dict[str, str] = {
     # Exact ``DiffusionTrainingStrategy`` class.
     "flow_matching": "diffusion",
     "rectified_flow": "diffusion",
-    "resetting_diffusion": "diffusion",
     "tissue_diffusion_pretrain": "diffusion",
     # Distinct subclasses with a byte-identical ``training.diffusion`` contract
     # (synthesize source when absent / cross-modal block optional).
-    "flow_matching_pfode": "diffusion",
     "stochastic_interpolants": "diffusion",
     "x_diffusion": "diffusion",
-    "cross_modal_diffusion": "diffusion",
-    # Reconstruction subclass with the identical recon contract (physics-prompt
-    # conditioning is optional — graceful skip when the batch lacks it).
-    "universal_reconstruction": "reconstruction",
 }
 
 
@@ -300,6 +313,25 @@ def _resolve_fit_config(
     if training.get("epochs") is None and training.get("max_iterations") is None:
         training["epochs"] = 1
     base["training"] = training
+    # DiffusionTrainingStrategy reads ``validation.*`` on every validation batch and
+    # fit() always validates (val_loader defaults to train_loader), so a bare fit()
+    # gets the schema-default block, with its cadence inside an iteration budget.
+    if family in _DIFFUSION_FAMILIES and base.get("validation") is None:
+        logger.warning(
+            "fit(paradigm=%r): no validation block was given, so the schema default is used "
+            "and validation runs on the training loader unless val_loader= is passed.",
+            paradigm,
+        )
+        validation: dict[str, Any] = {}
+        if training.get("max_iterations"):
+            validation["schedule"] = {"interval_steps": int(training["max_iterations"])}
+        base["validation"] = validation
+    elif "validation" in defaults and base.get("validation") is None:
+        # Same cadence rule as above: the default interval exceeds a short budget.
+        validation = dict(defaults["validation"])
+        if training.get("max_iterations"):
+            validation["schedule"] = {"interval_steps": int(training["max_iterations"])}
+        base["validation"] = validation
 
     return TrainingSettings.settings_from_dict(base)
 
@@ -387,6 +419,7 @@ def fit(
     Raises:
         TrainingFailedError: The run failed and ``raise_on_failure`` is set.
     """
+    ExecutionLedger.begin_run(source=f"fit:{paradigm}")
     settings = _resolve_fit_config(
         config, paradigm=paradigm, epochs=epochs, max_iterations=max_iterations
     )
@@ -491,7 +524,7 @@ def _build_evaluation_loop(
         IMetricsService,
     )
     from spectramr.infrastructure.training.strategy_factory import TrainingStrategyFactory
-    from spectramr.pipelines.training_loop import TrainingLoop
+    from spectramr.pipelines.training import TrainingLoop
 
     container = bootstrap.build_container(settings, device=str(device))
     logging_service = container.resolve(ILoggingService)
@@ -506,6 +539,7 @@ def _build_evaluation_loop(
             checkpoint_service=checkpoint_service,
         )
 
+    peek_validation_twin(env, strategy, settings)
     return TrainingLoop(
         strategy,
         env,
@@ -599,6 +633,7 @@ class Trainer:
         generator-centric); pass a pre-built ``strategy`` to the ``Trainer`` for
         paradigms whose ``validation_step`` needs more than the generator.
         """
+        ExecutionLedger.begin_run(source=f"evaluate:{self.paradigm}")
         settings = _resolve_fit_config(
             self.config,
             paradigm=self.paradigm,

@@ -537,8 +537,13 @@ def _zero2_violations(doc: dict) -> list[str]:
         violations.append(f"strategy={parallel.get('strategy')!r}, cohort arms shard with DeepSpeed")
     if ds.get("enabled") is not True:
         violations.append("deepspeed.enabled must equal (strategy == 'deepspeed')")
-    if ds.get("zero_stage") != 2:
-        violations.append(f"zero_stage={ds.get('zero_stage')!r}, the cohort is ZeRO-2")
+    # An arm that requests R1 cannot shard: the penalty's double backward is refused under ZeRO.
+    requests_r1 = (((doc.get("losses") or {}).get("gan")) or {}).get("enable_r1") is True
+    stage = 0 if requests_r1 else 2
+    if ds.get("zero_stage") != stage:
+        violations.append(
+            f"zero_stage={ds.get('zero_stage')!r}, the cohort is ZeRO-2 (stage 0 where R1 is on)"
+        )
     bucket = ds.get("reduce_bucket_size")
     if not isinstance(bucket, int) or bucket > _MAX_REDUCE_BUCKET:
         violations.append(
@@ -571,6 +576,13 @@ _ZERO2 = {
         "deepspeed": {"enabled": True, "zero_stage": 2, "reduce_bucket_size": 50_000_000},
     }
 }
+_ZERO0 = {
+    "parallel": {
+        "strategy": "deepspeed",
+        "deepspeed": {"enabled": True, "zero_stage": 0, "reduce_bucket_size": 50_000_000},
+    }
+}
+_R1 = {"losses": {"gan": {"enable_r1": True}}}
 _DIFFUSION = {"training": {"training_mode": "diffusion"}}
 _UPSTREAM = {"training": {"strategy_class": "spectramr_baselines.strategy.UpstreamProcessStrategy"}}
 
@@ -601,12 +613,15 @@ _UPSTREAM = {"training": {"strategy_class": "spectramr_baselines.strategy.Upstre
             1,
             id="planted-oversized-bucket",
         ),
+        pytest.param({**_DIFFUSION, **_ZERO0}, 1, id="planted-stage-0-without-r1"),
+        pytest.param({**_DIFFUSION, **_ZERO0, **_R1}, 0, id="r1-arm-on-stage-0"),
+        pytest.param({**_DIFFUSION, **_ZERO2, **_R1}, 1, id="planted-r1-arm-on-zero2"),
         pytest.param(_UPSTREAM, 0, id="baseline-without-parallel-is-exempt"),
         pytest.param({**_UPSTREAM, **_ZERO2}, 0, id="baseline-with-zero2-is-accepted"),
     ],
 )
 def test_zero2_rule_planted(doc: dict, expected: int) -> None:
-    """Only the upstream-process strategy is exempt; every other arm still has to shard."""
+    """Only the upstream-process strategy is exempt; an R1 arm runs stage 0, every other arm 2."""
     assert len(_zero2_violations(doc)) == expected
 
 
@@ -652,33 +667,80 @@ def test_deepcompile_and_torch_compile_are_not_both_on(arm: Path) -> None:
     )
 
 
+_NULL_BAND_CONTROL = _COHORT / "attention_shootout" / "experiment_11_attention_none.yaml"
+
+
+def _null_space_entry(cfg: dict) -> dict | None:
+    entries = ((cfg.get("losses") or {}).get("kspace_losses")) or []
+    found = [e for e in entries if isinstance(e, dict) and e.get("name") == "null_space_content"]
+    return found[0] if found else None
+
+
+def null_band_defect(cfg: dict, control_enabled: bool) -> str | None:
+    """Why this arm's supervision of the unobserved bins departs from the cohort's, or None.
+
+    ``null_space_content`` is a loss-recipe axis, so its switch must match the control's on
+    every arm that declares it. When it is off, the unobserved bins must still be scored
+    before data consistency (``lambda_pre_dc_kspace``), unless the arm runs no DC at all.
+    """
+    entry = _null_space_entry(cfg)
+    if entry is None:
+        return None
+    enabled = entry.get("enabled") is True
+    if enabled != control_enabled:
+        return f"null_space_content enabled={enabled}, the cohort control has {control_enabled}"
+    if enabled:
+        return None
+    dc = ((cfg.get("physics") or {}).get("data_consistency")) or {}
+    if dc.get("enabled") is False:
+        return None
+    recon = ((cfg.get("losses") or {}).get("reconstruction")) or {}
+    if float(recon.get("lambda_pre_dc_kspace", 0.0) or 0.0) <= 0.0:
+        return "null_space_content is off and lambda_pre_dc_kspace is 0: nothing scores the unobserved bins"
+    return None
+
+
+def test_null_band_defect_catches_each_planted_violation() -> None:
+    on = {"losses": {"kspace_losses": [{"name": "null_space_content", "enabled": True}]}}
+    off = {
+        "losses": {
+            "kspace_losses": [{"name": "null_space_content", "enabled": False}],
+            "reconstruction": {"lambda_pre_dc_kspace": 0.3},
+        }
+    }
+    unscored = {"losses": {"kspace_losses": [{"name": "null_space_content", "enabled": False}]}}
+    no_dc = {**unscored, "physics": {"data_consistency": {"enabled": False}}}
+    assert "the cohort control has False" in null_band_defect(on, control_enabled=False)
+    assert "the cohort control has True" in null_band_defect(off, control_enabled=True)
+    assert "nothing scores" in null_band_defect(unscored, control_enabled=False)
+    assert null_band_defect(off, control_enabled=False) is None
+    assert null_band_defect(no_dc, control_enabled=False) is None
+    assert null_band_defect({"losses": {}}, control_enabled=False) is None
+
+
 @pytest.mark.skipif(not _ARMS, reason="kspace_filling cohort not present")
 @pytest.mark.parametrize("arm", _ARMS, ids=[_arm_id(a) for a in _ARMS])
-def test_null_space_content_is_enabled_cohort_wide(arm: Path) -> None:
-    """The null-band term is a loss-recipe axis, so it moves on every arm at once.
+def test_the_null_band_recipe_is_one_cohort_wide(arm: Path) -> None:
+    """The unobserved bins are supervised the same way on every arm.
 
-    Under ``dc_method: hard`` the measurement replaces the prediction at every
-    acquired bin, so every post-DC term is a constant there and
-    ``lambda_pre_dc_kspace`` is masked to ``(1 - M)`` as well. This term is the
-    cohort's only weighted supervision of the unobserved bins. An arm that
-    silently keeps it off is not a control -- it is a second axis inside a
-    shootout whose contract is one axis, and the resulting numbers are
-    unattributable rather than merely different.
+    Loss v2 (2026-10-25) switched ``null_space_content`` off across the cohort: an L2 on
+    the unmeasured bins pulls them to the conditional mean, and ``lambda_pre_dc_kspace``
+    already scores the same bins in L1. An arm that keeps its own setting is a second
+    axis inside a shootout whose contract is one axis.
 
-    It is asserted through the resolved weight table, not the YAML key: a
-    declared ``enabled: true`` that resolves to weight 0.0 reads as on and
-    trains as off (pitfall 15).
+    When the term is on, it is asserted through the resolved weight table: a declared
+    ``enabled: true`` that resolves to weight 0.0 reads as on and trains as off (pitfall 15).
     """
     cfg = yaml.safe_load(arm.read_text()) or {}
-    entries = ((cfg.get("losses") or {}).get("kspace_losses")) or []
-    declared = [e for e in entries if isinstance(e, dict) and e.get("name") == "null_space_content"]
-    if not declared:
+    if _null_space_entry(cfg) is None:
         pytest.skip(f"{_arm_id(arm)} does not declare null_space_content")
+    control = _null_space_entry(yaml.safe_load(_NULL_BAND_CONTROL.read_text()) or {})
+    assert control is not None, "the cohort control no longer declares null_space_content"
 
-    assert declared[0].get("enabled") is True, (
-        f"{_arm_id(arm)}: null_space_content is declared but switched off while "
-        "its cohort siblings carry it."
-    )
+    defect = null_band_defect(cfg, control_enabled=control.get("enabled") is True)
+    assert defect is None, f"{_arm_id(arm)}: {defect}"
+    if _null_space_entry(cfg).get("enabled") is not True:
+        return
     table = build_loss_weight_table(LossConfigSchema(**cfg["losses"]))
     entry = table.get("null_space_content")
     assert entry is not None, f"{_arm_id(arm)}: enabled but absent from the weight table"
@@ -726,6 +788,23 @@ def test_the_coil_manifold_barrier_is_enabled_cohort_wide(arm: Path) -> None:
     )
 
 
+#: Arms whose loss recipe is their declared variable, by folder or by file name. They run
+#: without the acquired-band anchor on purpose, so the cohort rule does not bind them.
+_PRE_DC_RECIPE_IS_THE_VARIABLE: dict[str, str] = {
+    "loss_simple": "L1 control: the loss recipe is the arm's variable",
+    "baselines_regular": "regular supervised baseline or classical solver, not the cohort recipe",
+    **dict.fromkeys(
+        (
+            "experiment_11_screen_unet_all.yaml",
+            "experiment_11_screen_dit_all.yaml",
+            "experiment_11_screen_dit_loss.yaml",
+            "experiment_11_screen_swin_loss.yaml",
+        ),
+        "plateau screen: carries the loss_simple two-term recipe",
+    ),
+}
+
+
 @pytest.mark.skipif(not _ARMS, reason="kspace_filling cohort not present")
 @pytest.mark.parametrize("arm", _ARMS, ids=[_arm_id(a) for a in _ARMS])
 def test_the_acquired_band_anchor_is_enabled_cohort_wide(arm: Path) -> None:
@@ -736,16 +815,50 @@ def test_the_acquired_band_anchor_is_enabled_cohort_wide(arm: Path) -> None:
     where the target is knowable from the input. An arm carrying one and not the
     other is training on half the plane with no scale reference.
     """
+    reason = _PRE_DC_RECIPE_IS_THE_VARIABLE.get(arm.parent.name) or _PRE_DC_RECIPE_IS_THE_VARIABLE.get(
+        arm.name
+    )
+    if reason:
+        pytest.skip(f"{_arm_id(arm)}: {reason}")
     cfg = yaml.safe_load(arm.read_text()) or {}
     recon = ((cfg.get("losses") or {}).get("reconstruction")) or {}
-    if "lambda_pre_dc_kspace" not in recon:
-        pytest.skip(f"{_arm_id(arm)} carries a different pre-DC recipe")
+    defect = acquired_anchor_defect(recon)
+    assert defect is None, f"{_arm_id(arm)}: {defect}"
 
-    assert float(recon.get("lambda_pre_dc_acquired", 0.0)) > 0.0, (
-        f"{_arm_id(arm)}: declares lambda_pre_dc_kspace={recon['lambda_pre_dc_kspace']} "
-        "on the unobserved bins but nothing on the acquired ones, where hard DC "
-        "leaves d(output)/d(prediction) == 0 for every other term."
+
+def acquired_anchor_defect(recon: dict) -> str | None:
+    """The finding for one ``losses.reconstruction`` block, or None when it is anchored.
+
+    The rule binds only an arm that trains the null band before DC: at weight 0 (or absent)
+    there is no half-plane supervision to anchor, as in loss v4.
+    """
+    pre_dc = float(recon.get("lambda_pre_dc_kspace") or 0.0)
+    if pre_dc <= 0.0 or float(recon.get("lambda_pre_dc_acquired") or 0.0) > 0.0:
+        return None
+    return (
+        f"declares lambda_pre_dc_kspace={pre_dc} on the unobserved bins but nothing on the "
+        "acquired ones, where hard DC leaves d(output)/d(prediction) == 0 for every other term."
     )
+
+
+@pytest.mark.parametrize("pre_dc", [None, 0.0, -0.1])
+def test_an_arm_without_pre_dc_supervision_need_not_anchor(pre_dc: float | None) -> None:
+    recon = {"lambda_pre_dc_acquired": 0.0}
+    if pre_dc is not None:
+        recon["lambda_pre_dc_kspace"] = pre_dc
+    assert acquired_anchor_defect(recon) is None
+
+
+def test_planted_unanchored_pre_dc_arm_is_named() -> None:
+    """Planted violation: the null band is supervised before DC, the acquired band is not."""
+    defect = acquired_anchor_defect({"lambda_pre_dc_kspace": 0.3, "lambda_pre_dc_acquired": 0.0})
+    assert defect is not None and defect.startswith("declares lambda_pre_dc_kspace=0.3")
+    assert acquired_anchor_defect({"lambda_pre_dc_kspace": 0.3}) is not None
+
+
+def test_an_anchored_pre_dc_arm_passes() -> None:
+    recon = {"lambda_pre_dc_kspace": 0.3, "lambda_pre_dc_acquired": 0.5}
+    assert acquired_anchor_defect(recon) is None
 
 
 # ---------------------------------------------------------------------------
@@ -759,23 +872,25 @@ def test_the_acquired_band_anchor_is_enabled_cohort_wide(arm: Path) -> None:
 
 _CROSS_CONTRAST = _COHORT / "experiment_cross_contrast_kspace_diffusion.yaml"
 
-#: What the arm must share with the cohort reference, weight for weight. `l2` is
+_COHORT_REFERENCE = _COHORT / "experiment_11_kspace_cold_diffusion.yaml"
+
+#: The terms the arm must share with the cohort reference, weight for weight. `l2` is
 #: the arm's own diffusion objective and has no counterpart in the reference.
-_CROSS_CONTRAST_SHARED_WEIGHTS = {
-    "bloch_residual": 0.0,
-    "coil_subspace_residual": 0.25,
-    "complex_l1": 0.25,
-    "complex_spatial_gradient": 1.0,
-    "hfen": 0.3,
-    "null_space_content": 0.25,
-    "perceptual": 0.0,
-    "physics_constraint": 0.0,
-    "pre_dc_acquired": 0.5,
-    "pre_dc_kspace": 0.3,
-    "sense_adjoint_l1": 0.3,
-    "snr_preserving": 0.0,
-    "sobolev_kspace": 0.05,
-}
+_CROSS_CONTRAST_SHARED_TERMS = (
+    "bloch_residual",
+    "coil_subspace_residual",
+    "complex_l1",
+    "complex_spatial_gradient",
+    "hfen",
+    "null_space_content",
+    "perceptual",
+    "physics_constraint",
+    "pre_dc_acquired",
+    "pre_dc_kspace",
+    "sense_adjoint_l1",
+    "snr_preserving",
+    "sobolev_kspace",
+)
 
 
 @pytest.mark.skipif(not _CROSS_CONTRAST.exists(), reason="cross-contrast arm not present")
@@ -788,7 +903,14 @@ def test_cross_contrast_resolves_the_cohort_objective() -> None:
     """
     losses = (yaml.safe_load(_CROSS_CONTRAST.read_text()) or {}).get("losses") or {}
     table = build_loss_weight_table(LossConfigSchema(**losses))
-    for name, expected in sorted(_CROSS_CONTRAST_SHARED_WEIGHTS.items()):
+    # Read off the reference arm, so a cohort-wide recipe change does not strand this fence.
+    reference = build_loss_weight_table(
+        LossConfigSchema(**(yaml.safe_load(_COHORT_REFERENCE.read_text()) or {})["losses"])
+    )
+    for name in _CROSS_CONTRAST_SHARED_TERMS:
+        cohort_entry = reference.get(name)
+        assert cohort_entry is not None, f"cohort reference no longer resolves '{name}'"
+        expected = float(cohort_entry.weight)
         entry = table.get(name)
         assert entry is not None, (
             f"cross_contrast: '{name}' is not in the resolved weight table -- the arm "
@@ -812,9 +934,8 @@ def test_the_coil_domain_terms_score_the_cross_contrast_state() -> None:
 
     cfg = yaml.safe_load(_CROSS_CONTRAST.read_text()) or {}
     model = cfg.get("model") or {}
-    model_kwargs = model.get("model_kwargs") or {}
     n_ch = int(model.get("out_channels"))
-    n_coils = int(model_kwargs.get("num_physical_coils"))
+    n_coils = int(cfg["data"]["coils"]["num_virtual_coils"])
     assert n_ch == 2 * n_coils, "the diffusion state must be the target's coils alone"
     assert (cfg.get("data") or {}).get("pairing", {}).get("source_layout") == "separate"
 
@@ -846,16 +967,19 @@ def _input_repetition_violation(doc: dict) -> str | None:
     """Why an arm breaks the training-input protocol, or ``None`` when it complies.
 
     The cohort trains on one repetition drawn per sample wherever the M4Raw loader
-    can honour the draw; the arms it would refuse (cross-contrast pairing, the
-    leave-one-out and rep_pair targets, coil maps) keep repetition 0.
+    can honour the draw: the same-repetition and averaged targets. The arms it would
+    refuse (cross-contrast pairing, the leave-one-out mean, coil maps) and the rep_pair
+    arms kept for an owner decision keep repetition 0.
     """
+    if ((doc.get("metadata") or {}).get("tags") or {}).get("target_exception"):
+        return None
     data = doc.get("data") or {}
     honoured = (
         data.get("dataset_type") == "m4raw"
-        and data.get("target_mode") == "phase_aligned_mean"
+        and data.get("target_mode") in ("phase_aligned_mean", "same_repetition")
         and data.get("use_repetitions") is not False
         and (data.get("pairing") or {}).get("single_contrast", True) is not False
-        and not data.get("nex_target_exclude_input")
+        and (data.get("target_mode") == "same_repetition" or not data.get("nex_target_exclude_input"))
         and data.get("coil_maps_root") is None
     )
     if honoured and data.get("input_repetition") != "random":
@@ -899,7 +1023,74 @@ def test_arm_draws_its_training_input_repetition(arm: Path) -> None:
             },
             False,
         ),
+        (
+            {
+                "dataset_type": "m4raw",
+                "target_mode": "same_repetition",
+                "nex_target_exclude_input": True,
+                "input_repetition": "first",
+            },
+            True,
+        ),
+        (
+            {
+                "dataset_type": "m4raw",
+                "target_mode": "same_repetition",
+                "nex_target_exclude_input": True,
+                "input_repetition": "random",
+            },
+            False,
+        ),
     ],
 )
 def test_input_repetition_rule_planted(data: dict, violates: bool) -> None:
     assert (_input_repetition_violation({"data": data}) is not None) is violates
+
+
+def test_a_target_exception_arm_is_outside_the_input_repetition_rule() -> None:
+    data = {"dataset_type": "m4raw", "target_mode": "same_repetition", "input_repetition": "first"}
+    doc = {"data": data, "metadata": {"tags": {"target_exception": "owner decision"}}}
+    assert _input_repetition_violation(doc) is None
+    assert _input_repetition_violation({"data": data}) is not None
+
+
+_COHORT_TREES = tuple(
+    _COHORT.parent / name
+    for name in ("kspace_filling", "kspace_filling_fastmri_brain", "kspace_filling_fastmri_knee")
+)
+
+
+def _cohort_declaration_problem(doc: dict) -> str | None:
+    """A k-space cold-diffusion arm declares ``workflow.cohort: kspace_filling``; no other arm does."""
+    declared = (doc.get("workflow") or {}).get("cohort") == "kspace_filling"
+    cold = (doc.get("model") or {}).get("model_type") == "kspace_cold_diffusion"
+    if cold and not declared:
+        return "a kspace_cold_diffusion arm does not declare workflow.cohort: kspace_filling"
+    if declared and not cold:
+        return "an arm that is not kspace_cold_diffusion declares workflow.cohort: kspace_filling"
+    return None
+
+
+def test_every_cold_diffusion_arm_of_the_three_trees_declares_the_cohort_and_no_other_does() -> None:
+    arms = [p for tree in _COHORT_TREES for p in tracked_yamls(tree)]
+    assert len(arms) > 400, "the three kspace_filling trees are not present"
+    problems = [
+        f"{p.relative_to(_COHORT.parent)}: {why}"
+        for p in arms
+        if (why := _cohort_declaration_problem(yaml.safe_load(p.read_text()) or {}))
+    ]
+    assert not problems, "\n".join(problems)
+
+
+@pytest.mark.parametrize(
+    ("doc", "violates"),
+    [
+        ({"model": {"model_type": "kspace_cold_diffusion"}}, True),
+        ({"model": {"model_type": "kspace_cold_diffusion"}, "workflow": {"regime": "mri_structural"}}, True),
+        ({"model": {"model_type": "cdiffmr_baseline"}, "workflow": {"cohort": "kspace_filling"}}, True),
+        ({"model": {"model_type": "cdiffmr_baseline"}}, False),
+        ({"model": {"model_type": "kspace_cold_diffusion"}, "workflow": {"cohort": "kspace_filling"}}, False),
+    ],
+)
+def test_cohort_declaration_rule_planted(doc: dict, violates: bool) -> None:
+    assert (_cohort_declaration_problem(doc) is not None) is violates

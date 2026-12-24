@@ -7,20 +7,18 @@ warm start rather than being ignored while a derivative-free search rediscovers 
 from a sharpness statistic.
 
 .. note::
-   ``spectramr.data.profiler._parse_ismrmrd_xml`` also reads this header. It is
-   deliberately not reused: it is *tolerant* (an unparseable header yields ``None``
-   fields so a survey can continue), and it extracts a different set (vendor, coils,
-   matrix) without TR or bandwidth. A silently ``None`` field strength here would
-   degrade the prior invisibly, so this parser raises on malformed XML and reports a
-   genuinely absent field as ``None`` -- a fact, not a failure.
+   The header is read by ``spectramr.data.ismrmrd_header``, the one owner. This reader is
+   strict: malformed XML or a non-numeric value raises, and a genuinely absent field is
+   ``None`` -- a fact, not a failure -- so a prior is never computed from fabricated numbers.
 """
 
 from __future__ import annotations
 
 import math
-import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from typing import Any
+
+from spectramr.data.ismrmrd_header import first, read_ismrmrd_header
 
 __all__ = [
     "AcquisitionParams",
@@ -67,29 +65,6 @@ class AcquisitionParams:
         return float(value)
 
 
-def _strip_ns(root: ET.Element) -> ET.Element:
-    for el in root.iter():
-        if "}" in el.tag:
-            el.tag = el.tag.split("}", 1)[1]
-    return root
-
-
-def _as_text(header: Any) -> str:
-    if isinstance(header, bytes):
-        return header.decode("utf-8", errors="replace")
-    return str(header)
-
-
-def _first_float(root: ET.Element, path: str) -> float | None:
-    text = root.findtext(path)
-    if text is None or not text.strip():
-        return None
-    try:
-        return float(text)
-    except ValueError:
-        return None
-
-
 def read_acquisition_params(header: Any) -> AcquisitionParams:
     """Parse acquisition parameters from an ISMRMRD header.
 
@@ -104,35 +79,18 @@ def read_acquisition_params(header: Any) -> AcquisitionParams:
             "would be a fabrication."
         )
     try:
-        root = _strip_ns(ET.fromstring(_as_text(header)))
-    except ET.ParseError as exc:
+        h = read_ismrmrd_header(header)
+    except ValueError as exc:
         raise ValueError(f"ismrmrd_header is not valid XML: {exc}") from exc
 
     # TE/TR may repeat (multi-echo); the first is the representative value.
-    te = _first_float(root, "sequenceParameters/TE")
-    tr = _first_float(root, "sequenceParameters/TR")
-    field = _first_float(root, "acquisitionSystemInformation/systemFieldStrength_T")
-
-    # Receiver bandwidth is not a first-class ISMRMRD field; when a vendor records
-    # it, it lands in userParameters. Absent is normal, not an error.
-    bandwidth = None
-    for tag in ("userParameterDouble", "userParameterLong"):
-        for node in root.findall(f"userParameters/{tag}"):
-            name = (node.findtext("name") or "").strip().lower()
-            if name in {"bandwidth_hz_px", "pixelbandwidth", "bandwidthperpixel"}:
-                try:
-                    bandwidth = float(node.findtext("value") or "")
-                except ValueError:
-                    bandwidth = None
-
-    averages = _first_float(root, "sequenceParameters/averages")
-
+    averages = h["averages"]
     return AcquisitionParams(
-        field_strength_t=field,
-        te_ms=te,
-        tr_ms=tr,
-        bandwidth_hz_px=bandwidth,
-        averages=averages,
+        field_strength_t=h["system_field_strength_T"],
+        te_ms=first(h["TE"]),
+        tr_ms=first(h["TR"]),
+        bandwidth_hz_px=h["bandwidth_hz_px"],
+        averages=None if averages is None else float(averages),
     )
 
 

@@ -26,8 +26,10 @@ import torch
 import torch.nn as nn
 
 from spectramr.models.blocks.hypernet_api import Hypernet, register_hypernet
+from spectramr.models.param_roles import register_param_role
 
 
+@register_param_role("film")
 class FieldFiLMBlock(nn.Module):
     r"""Generate per-channel FiLM ``(γ, β)`` from a field-strength + sequence vector.
 

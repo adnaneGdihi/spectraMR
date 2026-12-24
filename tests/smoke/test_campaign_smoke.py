@@ -48,10 +48,8 @@ def synthetic_state(campaign_dir: Path):
 
     Simulates 3 completed experiments with NPZ metric files.
     """
-    from spectramr.infrastructure.orchestration.campaign_state import (
-        CampaignState,
-        ExperimentStatus,
-    )
+    from spectramr.infrastructure.orchestration.campaign_state import CampaignState
+    from spectramr.infrastructure.orchestration.campaign_status import ExperimentStatus
 
     rng = np.random.default_rng(42)
 
@@ -516,12 +514,13 @@ class TestReportGeneration:
     """Test HTML dashboard and LaTeX table generation."""
 
     def test_html_dashboard(self, synthetic_state, campaign_dir: Path):
-        """The campaign dashboard renders from the saved campaign state."""
+        """The campaign hub renders from the saved campaign state."""
         from spectramr.infrastructure.reporting.dashboard.campaign import build_campaign_report
 
         pages = build_campaign_report(campaign_dir)
         html = pages["index"].read_text()
-        assert "smoke_test" in html
+        index = (pages["index"].parent / "_hub_data" / "index.js").read_text()
+        assert campaign_dir.name in index  # campaigns are keyed by folder
         assert "Runs" in html
 
     def test_latex_table(self, synthetic_state):

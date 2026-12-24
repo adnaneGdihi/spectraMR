@@ -20,17 +20,28 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.core.module_utils import unwrap_model
 from spectramr.data.batch_types import read_batch_field
 from spectramr.models.capabilities import StrategyCapabilities
 
 from .base import BaseTrainingStrategy
+from .multi_contrast_knobs import resolve_mc_knobs
+from .ssl_views import ema_update
 
 logger = logging.getLogger(__name__)
 
 
 class MultiContrastContrastiveStrategy(BaseTrainingStrategy):
     """Contrastive SSL on co-registered multi-contrast cohorts."""
+
+    validation_skips_input_preparation = (
+        "validation encodes the two views read from batch_data, as training does"
+    )
+
+    inference_requires: ClassVar[str | None] = (
+        "It trains a contrastive encoder; there is no reconstruction to write."
+    )
 
     # parallel_compat: The momentum encoder is a frozen copy of the inner generator, updated on
     # every rank from the synchronised weights, so it needs no reduction.
@@ -39,8 +50,14 @@ class MultiContrastContrastiveStrategy(BaseTrainingStrategy):
     checkpointed_counters: ClassVar[tuple[str, ...]] = ("_step",)
     capabilities: ClassVar[StrategyCapabilities] = dataclasses.replace(
         BaseTrainingStrategy.capabilities,
+        paradigm="multi_contrast_contrastive",
         emitted_metrics=frozenset({"infonce", "view_retrieval_top1"}),
+        lifecycle_stage=LifecycleStage.PRETRAIN,
     )
+
+    #: InfoNCE is computed here on the two views; no builder loss module enters it.
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset()
+    folds_image_losses: ClassVar[bool | None] = False
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -60,50 +77,7 @@ class MultiContrastContrastiveStrategy(BaseTrainingStrategy):
                 ``symmetrize`` and ``use_momentum`` are both on (the second InfoNCE
                 direction through a gradient-frozen momentum target is a no-op).
         """
-        from spectramr.config.schemas.base import (
-            MultiContrastContrastiveConfigSchema,
-        )
-
-        # ``ssl`` exists only on the SSL training schema variant.
-        ssl_cfg = getattr(config.training, "ssl", None)
-        if isinstance(ssl_cfg, dict):
-            raw = ssl_cfg.get("multi_contrast_contrastive")
-        else:
-            raw = getattr(ssl_cfg, "multi_contrast_contrastive", None) if ssl_cfg else None
-        if raw is None:
-            raise ValueError(
-                "MultiContrastContrastiveStrategy requires the nested block "
-                "config.training.ssl.multi_contrast_contrastive "
-                "(temperature/symmetrize/use_momentum/momentum/warmup_steps). "
-                "It is absent — refusing to fall back to defaults that would "
-                "silently ignore the YAML."
-            )
-        if isinstance(raw, MultiContrastContrastiveConfigSchema):
-            mc_cfg = raw
-        else:
-            mc_cfg = MultiContrastContrastiveConfigSchema.model_validate(raw)
-        temperature = float(mc_cfg.temperature)
-        if temperature <= 0:
-            raise ValueError(
-                f"multi_contrast_contrastive.temperature must be > 0, got {temperature}"
-            )
-        symmetrize = bool(mc_cfg.symmetrize)
-        use_momentum = bool(mc_cfg.use_momentum)
-        if symmetrize and use_momentum:
-            raise ValueError(
-                "multi_contrast_contrastive: symmetrize=True is incompatible "
-                "with use_momentum=True — the momentum target encoder is "
-                "gradient-frozen, so the second InfoNCE direction has no "
-                "gradient path and symmetrize would silently no-op. Set "
-                "either symmetrize=False or use_momentum=False."
-            )
-        return {
-            "temperature": temperature,
-            "symmetrize": symmetrize,
-            "use_momentum": use_momentum,
-            "momentum": float(mc_cfg.momentum),
-            "warmup_steps": int(mc_cfg.warmup_steps),
-        }
+        return resolve_mc_knobs(config)
 
     def _apply_mc_knobs(self, config: Any) -> None:
         """Resolve the knobs and stamp them onto ``self`` + the run log."""
@@ -114,7 +88,7 @@ class MultiContrastContrastiveStrategy(BaseTrainingStrategy):
         self._momentum = knobs["momentum"]
         # Warm-up steps before momentum encoder fully tracks.
         self._warmup_steps = knobs["warmup_steps"]
-        mc = getattr(getattr(config, "data", None), "multi_contrast", None)
+        mc = getattr(config.data, "multi_contrast", None)
         if mc is None:  # a config without the block carries the schema's default
             from spectramr.config.schemas.data import MultiContrastConfigSchema
 
@@ -160,9 +134,7 @@ class MultiContrastContrastiveStrategy(BaseTrainingStrategy):
         if gen is None or self._target_encoder is None:
             return
         m = self._momentum * min(1.0, self._step / max(1, self._warmup_steps))
-        src_params = unwrap_model(gen).parameters()
-        for tgt, src in zip(self._target_encoder.parameters(), src_params, strict=False):
-            tgt.mul_(m).add_(src, alpha=1 - m)
+        ema_update([self._target_encoder], [unwrap_model(gen)], m, copy_buffers=False)
 
     @staticmethod
     def _ddp_gather(z: torch.Tensor) -> torch.Tensor:
@@ -217,12 +189,14 @@ class MultiContrastContrastiveStrategy(BaseTrainingStrategy):
     def _projection(z: Any) -> torch.Tensor:
         return z["projection"] if isinstance(z, dict) else z
 
-    def _same_subject(self, subject: torch.Tensor | None, offset: int) -> torch.Tensor | None:
-        """``[B, N]`` mask of same-subject, non-positive pairs against the gathered batch."""
+    def _same_subject(
+        self, subject: torch.Tensor | None, offset: int, *, gather: bool = True
+    ) -> torch.Tensor | None:
+        """``[B, N]`` mask of same-subject, non-positive pairs; ``gather=False`` scores the local block (``N = B``)."""
         if subject is None:
             return None
         local = subject.reshape(-1)
-        gathered = self._ddp_gather(local)
+        gathered = self._ddp_gather(local) if gather else local
         rows = torch.arange(local.numel(), device=local.device)
         cols = torch.arange(gathered.numel(), device=local.device)
         positive = cols[None, :] == (rows + offset)[:, None]  # elementwise: no index_put sync
@@ -275,7 +249,7 @@ class MultiContrastContrastiveStrategy(BaseTrainingStrategy):
         view_a, view_b, subject = self._views(batch_data)
         gen = self.env.generator
         z_a, z_b = self._projection(gen(view_a)), self._projection(gen(view_b))
-        same = self._same_subject(subject, 0)
+        same = self._same_subject(subject, 0, gather=False)  # logits below are local [B, B]
         logits = F.normalize(z_a, dim=-1) @ F.normalize(z_b, dim=-1).t()
         if same is not None:
             logits = logits.masked_fill(same, float("-inf"))

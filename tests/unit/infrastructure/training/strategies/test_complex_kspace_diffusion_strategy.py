@@ -15,6 +15,8 @@ from spectramr.domain.exceptions import ConfigurationError
 from spectramr.infrastructure.training.schedulers.diffusion_scheduler import DiffusionScheduler
 from spectramr.infrastructure.training.strategies.complex_kspace_diffusion_strategy import (
     ComplexKspaceDiffusionStrategy,
+)
+from spectramr.infrastructure.training.strategies.complex_kspace_diffusion_steps import (
     flat_rows,
     measurement_scale,
 )
@@ -174,3 +176,47 @@ def test_it_declares_its_own_loss_ownership() -> None:
     assert d["folds_image_losses"] is False
     assert d["empty_loss_stack_is_design"] is True
     assert d["inline_losses"] == frozenset()
+
+
+def test_complex_kspace_validation_applies_declared_chains() -> None:
+    """The complex k-space validation reaches the same chain application as the diffusion path."""
+    st = object.__new__(ComplexKspaceDiffusionStrategy)
+    st.adapter_chains = {"pre_loss_target": [lambda x: x + 1]}
+    st.config = SimpleNamespace(
+        model=SimpleNamespace(in_channels=2),
+        data=SimpleNamespace(processing=SimpleNamespace(enable_kspace_normalization=False)),
+    )
+    st.env = SimpleNamespace(generator=torch.nn.Identity())
+    st.device = torch.device("cpu")
+    x = torch.ones(1, 2, 4, 4)
+    y = torch.zeros(1, 2, 4, 4)
+    _, target_out, _ = st._prepare_validation_data(None, x, y, None)
+    assert torch.equal(target_out, y + 1)
+
+
+def test_the_strategy_declares_that_it_applies_data_consistency_itself() -> None:
+    """Its DC runs in ``sample_with_dc``, so the base refusal must not judge the generator."""
+    assert ComplexKspaceDiffusionStrategy.applies_data_consistency_itself(None, object()) is True
+
+
+def test_validation_prediction_override_accepts_every_parent_keyword() -> None:
+    # The parent calls this with keyword-only arguments; a narrower override raises TypeError per batch.
+    import inspect as _inspect
+
+    from spectramr.infrastructure.training.strategies.diffusion import DiffusionTrainingStrategy
+
+    def keywords(fn) -> set[str]:
+        return {
+            p.name
+            for p in _inspect.signature(fn).parameters.values()
+            if p.kind is _inspect.Parameter.KEYWORD_ONLY
+        }
+
+    parent = keywords(DiffusionTrainingStrategy._generate_validation_prediction)
+    assert parent <= keywords(ComplexKspaceDiffusionStrategy._generate_validation_prediction)
+
+
+def test_complex_kspace_emits_bare_validation_keys_even_with_undersampling() -> None:
+    assert not ComplexKspaceDiffusionStrategy.validation_emits_rung_keys_only(
+        SimpleNamespace(undersampling=object())
+    )

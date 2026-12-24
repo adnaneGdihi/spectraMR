@@ -2,6 +2,7 @@ import torch
 import torch.nn as nn
 
 from spectramr.infrastructure.physics.fft_ops import ifft2c
+from spectramr.models.registry import register_model
 
 
 class MRIEnvironmentWrapper:
@@ -13,11 +14,6 @@ class MRIEnvironmentWrapper:
     """
 
     def __init__(self, ground_truth_kspace):
-        """__init__.
-
-        Args:
-            ground_truth_kspace (Any): Description.
-        """
         self.gt_kspace = ground_truth_kspace  # (B, C, H, W)
         self.mask = torch.zeros_like(ground_truth_kspace[:, 0:1, :, :])  # Binary mask (B, 1, H, W)
         self.current_kspace = torch.zeros_like(ground_truth_kspace)
@@ -50,6 +46,7 @@ class MRIEnvironmentWrapper:
         return recon, self.mask
 
 
+@register_model(name="rl_scanner", training_mode="acquisition")
 class DeepQScannerAgent(nn.Module):
     """
     RL Agent (DQN/Policy Gradient) that decides WHERE to scan next.
@@ -57,14 +54,7 @@ class DeepQScannerAgent(nn.Module):
     Output: Probability map for next k-space lines.
     """
 
-    def __init__(self, img_size=256, in_channels=2, action_space=None):
-        """__init__.
-
-        Args:
-            img_size (Any): Description.
-            in_channels (Any): Description.
-            action_space (Any): Description.
-        """
+    def __init__(self, image_size=256, in_channels=2, action_space=None):
         super().__init__()
         # Lightweight CNN to estimate uncertainty/saliency
         self.encoder = nn.Sequential(
@@ -79,7 +69,7 @@ class DeepQScannerAgent(nn.Module):
 
         # Policy Head: Maps global context back to a 1D line-selection vector
         # (Assuming Cartesian Phase Encoding lines along H)
-        output_dim = action_space if action_space is not None else img_size
+        output_dim = action_space if action_space is not None else image_size
 
         self.policy_head = nn.Sequential(
             nn.Linear(128, 256),
@@ -90,21 +80,7 @@ class DeepQScannerAgent(nn.Module):
 
     def forward(self, current_recon, current_mask) -> torch.Tensor:
         """
-        Decides which lines to scan next based on current image quality.
-
-        forward method for DeepQScannerAgent.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            current_recon (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            current_mask (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        Decides which lines to scan next based on current image quality."""
         # Input: [Batch, 2, H, W] (Recon) + [Batch, 1, H, W] (Mask)
         # Ensure recon has correct channels. If recon is (B, 1, H, W) and in_channels=2, we might simulate Re/Im or just dup.
         # But usually recon is magnitude (1 ch).

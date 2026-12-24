@@ -40,7 +40,7 @@ from typing import Any
 
 import torch.nn as nn
 
-from spectramr.infrastructure.optimization.ema import (
+from spectramr.infrastructure.optimization.ema_errors import (
     EMAKeyMismatchError,
     EMAWeightRestoreError,
 )

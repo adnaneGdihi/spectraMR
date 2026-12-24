@@ -433,6 +433,12 @@ class TestStrategyFactoryUnknownParadigm:
         training.diffusion_type = None
         training.timesteps = None
         training.training_mode = "__no_such_paradigm_9f3a__"
+        # A MagicMock would answer a truthy block for every typed sub-block the factory probes.
+        training.calibrated_qmap = None
+        from spectramr.infrastructure.training.strategies.strategy_settings import STRATEGY_BLOCKS
+
+        for name in STRATEGY_BLOCKS:
+            setattr(training, name, None)
         # Overlay caller-supplied overrides.
         for attr, val in training_attrs.items():
             setattr(training, attr, val)
@@ -484,7 +490,8 @@ class TestStrategyFactoryUnknownParadigm:
             "spectramr.infrastructure.training.strategies.reconstruction"
             ".ReconstructionTrainingStrategy"
         )
-        config = self._make_config(strategy_class=full_path)
+        # An agreeing training_mode: a disagreeing second declaration is refused since d013bfd815.
+        config = self._make_config(strategy_class=full_path, training_mode="reconstruction")
         cls = factory.get_strategy_class(config)
         assert cls is not None
         assert cls.__name__ == "ReconstructionTrainingStrategy"

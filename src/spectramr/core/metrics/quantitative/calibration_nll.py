@@ -14,7 +14,7 @@ import torch
 from spectramr.core.metrics.registry import register_metric
 
 
-@register_metric("gaussian_nll", aliases=["het_nll"])
+@register_metric("gaussian_nll")
 class GaussianNLLMetric:
     """Gaussian NLL over a 2-channel ``[mean, logvar]`` prediction (lower better)."""
 
@@ -33,9 +33,7 @@ class GaussianNLLMetric:
     def name(self) -> str:
         return "gaussian_nll"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(self, prediction: torch.Tensor, target: torch.Tensor, **_: object) -> float:
         if prediction.shape[1] < 2:

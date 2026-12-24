@@ -14,7 +14,10 @@ import math
 import torch
 from torch import nn
 
+from spectramr.models.initialization import kan_layer
 
+
+@kan_layer
 class WaveletConvND(nn.Module):
     """WaveletConvND class."""
 
@@ -30,19 +33,6 @@ class WaveletConvND(nn.Module):
         ndim: int = 2,
         wavelet_type="mexican_hat",
     ):
-        """__init__.
-
-        Args:
-            conv_class (Any): Description.
-            input_dim (Any): Description.
-            output_dim (Any): Description.
-            kernel_size (Any): Description.
-            padding (Any): Description.
-            stride (Any): Description.
-            dilation (Any): Description.
-            ndim (int): Description.
-            wavelet_type (Any): Description.
-        """
         super().__init__()
 
         _shapes = (1, output_dim, input_dim) + tuple(1 for _ in range(ndim))
@@ -89,13 +79,6 @@ class WaveletConvND(nn.Module):
 
     @staticmethod
     def _forward_mexican_hat(x):
-        """_forward_mexican_hat.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-        """
         term1 = (x**2) - 1
         term2 = torch.exp(-0.5 * x**2)
         wavelet = (2 / (math.sqrt(3) * math.pi**0.25)) * term1 * term2
@@ -103,13 +86,6 @@ class WaveletConvND(nn.Module):
 
     @staticmethod
     def _forward_morlet(x):
-        """_forward_morlet.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-        """
         omega0 = 5.0  # Central frequency
         real = torch.cos(omega0 * x)
         envelope = torch.exp(-0.5 * x**2)
@@ -118,35 +94,14 @@ class WaveletConvND(nn.Module):
 
     @staticmethod
     def _forward_dog(x):
-        """_forward_dog.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-        """
         return -x * torch.exp(-0.5 * x**2)
 
     @staticmethod
     def _forward_meyer(x):
-        """_forward_meyer.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-        """
         v = torch.abs(x)
         pi = math.pi
 
         def meyer_aux(v):
-            """meyer_aux.
-
-            Args:
-                v (Any): Description.
-            Returns:
-                Any: Description.
-            """
             return torch.where(
                 v <= 1 / 2,
                 torch.ones_like(v),
@@ -158,13 +113,6 @@ class WaveletConvND(nn.Module):
             )
 
         def nu(t):
-            """nu.
-
-            Args:
-                t (Any): Description.
-            Returns:
-                Any: Description.
-            """
             return t**4 * (35 - 84 * t + 70 * t**2 - 20 * t**3)
 
         # Meyer wavelet calculation using the auxiliary function
@@ -172,13 +120,6 @@ class WaveletConvND(nn.Module):
         return wavelet
 
     def _forward_shannon(self, x):
-        """_forward_shannon.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-        """
         pi = math.pi
         sinc = torch.sinc(x / pi)  # sinc(x) = sin(pi*x) / (pi*x)
 
@@ -237,25 +178,6 @@ class WaveletConvND(nn.Module):
         return out
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for WaveletConvND.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x_expanded = x.unsqueeze(1)
 
         x_scaled = (x_expanded - self.translation) / self.scale
@@ -304,23 +226,9 @@ class WaveletConvNDFastPlusOne(WaveletConvND):
         ndim: int = 2,
         wavelet_type="mexican_hat",
     ):
-        """__init__.
-
-        Args:
-            conv_class (Any): Description.
-            conv_class_d_plus_one (Any): Description.
-            input_dim (Any): Description.
-            output_dim (Any): Description.
-            kernel_size (Any): Description.
-            padding (Any): Description.
-            stride (Any): Description.
-            dilation (Any): Description.
-            ndim (int): Description.
-            wavelet_type (Any): Description.
-        """
         super(WaveletConvND, self).__init__()
 
-        assert ndim < 3, "fast_plus_one version suppoerts only 1D and 2D convs"
+        assert ndim < 3, "fast_plus_one version supports only 1D and 2D convs"
 
         _shapes = (1, output_dim, input_dim) + tuple(1 for _ in range(ndim))
 
@@ -370,13 +278,6 @@ class WaveletConvNDFastPlusOne(WaveletConvND):
         nn.init.kaiming_uniform_(self.wavelet_out.weight, nonlinearity="linear")
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-        """
         x_expanded = x.unsqueeze(1)
 
         x_scaled = (x_expanded - self.translation) / self.scale
@@ -418,19 +319,6 @@ class WaveletConvNDFast(WaveletConvND):
         ndim: int = 2,
         wavelet_type="mexican_hat",
     ):
-        """__init__.
-
-        Args:
-            conv_class (Any): Description.
-            input_dim (Any): Description.
-            output_dim (Any): Description.
-            kernel_size (Any): Description.
-            padding (Any): Description.
-            stride (Any): Description.
-            dilation (Any): Description.
-            ndim (int): Description.
-            wavelet_type (Any): Description.
-        """
         super(WaveletConvND, self).__init__()
 
         _shapes = (1, output_dim, input_dim) + tuple(1 for _ in range(ndim))
@@ -470,13 +358,6 @@ class WaveletConvNDFast(WaveletConvND):
         nn.init.kaiming_uniform_(self.wavelet_out.weight, nonlinearity="linear")
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-        """
         x_expanded = x.unsqueeze(1)
 
         x_scaled = (x_expanded - self.translation) / self.scale
@@ -503,6 +384,7 @@ class WaveletConvNDFast(WaveletConvND):
         return y
 
 
+@kan_layer
 class WavKANConvNDLayer(nn.Module):
     """WavKANConvNDLayer class."""
 
@@ -524,24 +406,6 @@ class WavKANConvNDLayer(nn.Module):
         wavelet_type="mexican_hat",
         **norm_kwargs,
     ):
-        """__init__.
-
-        Args:
-            conv_class (Any): Description.
-            conv_class_plus1 (Any): Description.
-            norm_class (Any): Description.
-            input_dim (Any): Description.
-            output_dim (Any): Description.
-            kernel_size (Any): Description.
-            groups (Any): Description.
-            padding (Any): Description.
-            stride (Any): Description.
-            dilation (Any): Description.
-            wav_version (str): Description.
-            ndim (int): Description.
-            dropout (Any): Description.
-            wavelet_type (Any): Description.
-        """
         super().__init__()
         self.inputdim = input_dim
         self.outdim = output_dim
@@ -671,14 +535,6 @@ class WavKANConvNDLayer(nn.Module):
 
     def forward_wavkan(self, x, group_ind):
         # You may like test the cases like Spl-KAN
-        """forward_wavkan.
-
-        Args:
-            x (Any): Description.
-            group_ind (Any): Description.
-        Returns:
-            Any: Description.
-        """
         base_output = self.base_conv[group_ind](self.base_activation(x))
 
         if self.dropout is not None:
@@ -692,25 +548,6 @@ class WavKANConvNDLayer(nn.Module):
         return self.layer_norm[group_ind](combined_output)
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for WavKANConvNDLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         split_x = torch.split(x, self.inputdim // self.groups, dim=1)
         output = []
         for group_ind, _x in enumerate(split_x):
@@ -738,21 +575,6 @@ class WavKANConv3DLayer(WavKANConvNDLayer):
         wav_version: str = "fast",
         **norm_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_dim (Any): Description.
-            output_dim (Any): Description.
-            kernel_size (Any): Description.
-            groups (Any): Description.
-            padding (Any): Description.
-            stride (Any): Description.
-            dilation (Any): Description.
-            dropout (Any): Description.
-            wavelet_type (Any): Description.
-            norm_layer (Any): Description.
-            wav_version (str): Description.
-        """
         super().__init__(
             nn.Conv3d,
             None,
@@ -790,21 +612,6 @@ class WavKANConv2DLayer(WavKANConvNDLayer):
         wav_version: str = "fast",
         **norm_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_dim (Any): Description.
-            output_dim (Any): Description.
-            kernel_size (Any): Description.
-            groups (Any): Description.
-            padding (Any): Description.
-            stride (Any): Description.
-            dilation (Any): Description.
-            dropout (Any): Description.
-            wavelet_type (Any): Description.
-            norm_layer (Any): Description.
-            wav_version (str): Description.
-        """
         super().__init__(
             nn.Conv2d,
             nn.Conv3d,
@@ -842,21 +649,6 @@ class WavKANConv1DLayer(WavKANConvNDLayer):
         wav_version: str = "fast",
         **norm_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_dim (Any): Description.
-            output_dim (Any): Description.
-            kernel_size (Any): Description.
-            groups (Any): Description.
-            padding (Any): Description.
-            stride (Any): Description.
-            dilation (Any): Description.
-            dropout (Any): Description.
-            wavelet_type (Any): Description.
-            norm_layer (Any): Description.
-            wav_version (str): Description.
-        """
         super().__init__(
             nn.Conv1d,
             nn.Conv2d,

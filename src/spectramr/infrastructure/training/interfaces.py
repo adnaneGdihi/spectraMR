@@ -66,21 +66,11 @@ class ITrainingState(ABC):
     @property
     @abstractmethod
     def epoch(self) -> int:
-        """epoch.
-
-        Returns:
-            int: Description.
-        """
         pass
 
     @property
     @abstractmethod
     def global_step(self) -> int:
-        """global_step.
-
-        Returns:
-            int: Description.
-        """
         pass
 
 

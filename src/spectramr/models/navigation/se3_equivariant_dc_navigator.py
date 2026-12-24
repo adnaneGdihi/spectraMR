@@ -74,7 +74,7 @@ class SE3EquivariantDCNavigator(nn.Module):
         in_channels: Real-interleaved input channels (``2 * n_coils``).
         out_channels: Real-interleaved output channels. Defaults to
             ``in_channels``.
-        n_mamba_layers: Number of stacked :class:`SE3LieAlgebraMambaBlock`.
+        num_mamba_layers: Number of stacked :class:`SE3LieAlgebraMambaBlock`.
         d_state: SSM hidden-state dimension per block.
         d_conv: Depthwise conv kernel length inside each scalar Mamba.
         dc_navigator_sample_rate_hz: Navigator temporal sampling rate (Hz);
@@ -99,7 +99,7 @@ class SE3EquivariantDCNavigator(nn.Module):
         self,
         in_channels: int = 2,
         out_channels: int | None = None,
-        n_mamba_layers: int = 4,
+        num_mamba_layers: int = 4,
         d_state: int = 16,
         d_conv: int = 4,
         dc_navigator_sample_rate_hz: float = 100.0,
@@ -109,8 +109,8 @@ class SE3EquivariantDCNavigator(nn.Module):
     ) -> None:
         super().__init__()
 
-        if n_mamba_layers < 1:
-            raise ValueError("n_mamba_layers must be >= 1.")
+        if num_mamba_layers < 1:
+            raise ValueError("num_mamba_layers must be >= 1.")
         if in_channels < 1:
             raise ValueError("in_channels must be >= 1.")
 
@@ -145,7 +145,7 @@ class SE3EquivariantDCNavigator(nn.Module):
                     sample_rate_hz=dc_navigator_sample_rate_hz,
                     group=group,
                 )
-                for _ in range(n_mamba_layers)
+                for _ in range(num_mamba_layers)
             ]
         )
 
@@ -166,7 +166,7 @@ class SE3EquivariantDCNavigator(nn.Module):
             "fs=%.1fHz harmonics=%s",
             self.in_channels,
             self.out_channels,
-            n_mamba_layers,
+            num_mamba_layers,
             group,
             dc_navigator_sample_rate_hz,
             tuple(bio_harmonic_freqs_hz),
@@ -191,6 +191,20 @@ class SE3EquivariantDCNavigator(nn.Module):
         # to per-row token sequence [B, H, 2C]
         return column.transpose(1, 2).contiguous()
 
+    def encode_motion_latent(self, kspace_ri: torch.Tensor) -> torch.Tensor:
+        """Navigator encoder: ``[B, 2C, H, W]`` k-space to the pre-stack latent ``[B, H, 6]``."""
+        return self.nav_encoder(self.extract_dc_navigator(kspace_ri))
+
+    def refine_motion_latent(self, xi: torch.Tensor) -> torch.Tensor:
+        r"""The equivariant Mamba stack, a latent-to-latent map ``[B, L, 6] -> [B, L, 6]``.
+
+        Residual connections keep the stack stable and the equivariance exact
+        (a sum of equivariant maps is equivariant).
+        """
+        for layer in self.mamba_layers:
+            xi = xi + layer(xi)
+        return xi
+
     def estimate_motion_latent(self, kspace_ri: torch.Tensor) -> torch.Tensor:
         r"""Run the navigator + equivariant Mamba stack to a se(3) trajectory.
 
@@ -200,13 +214,7 @@ class SE3EquivariantDCNavigator(nn.Module):
         Returns:
             ``[B, H, 6]`` motion latent :math:`\xi(t)`.
         """
-        nav = self.extract_dc_navigator(kspace_ri)  # [B, H, 2C]
-        xi = self.nav_encoder(nav)  # [B, H, 6]
-        for layer in self.mamba_layers:
-            # Residual connection keeps the stack stable and the
-            # equivariance exact (sum of equivariant maps is equivariant).
-            xi = xi + layer(xi)
-        return xi
+        return self.refine_motion_latent(self.encode_motion_latent(kspace_ri))
 
     @staticmethod
     def _warp_image(

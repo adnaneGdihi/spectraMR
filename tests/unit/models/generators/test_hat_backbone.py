@@ -79,8 +79,65 @@ def test_the_cab_weight_reaches_the_arithmetic() -> None:
     block = HybridAttentionBlock(32, 4, 8, cab_weight=0.0)
     torch.manual_seed(0)
     heavy = HybridAttentionBlock(32, 4, 8, cab_weight=1.0)
-    x = torch.randn(1, 32, SIZE, SIZE)
-    assert not torch.allclose(block(x), heavy(x), atol=1e-6)
+    x, cond = torch.randn(1, 32, SIZE, SIZE), torch.randn(1, 32)
+    assert not torch.allclose(block(x, cond), heavy(x, cond), atol=1e-6)
+
+
+def _reach(shift: int, pixel: tuple[int, int] = (7, 7)) -> torch.Tensor:
+    """Where a change at one pixel moves the output, with only attention mixing pixels."""
+    torch.manual_seed(0)
+    block = HybridAttentionBlock(32, 4, 8, cab_weight=0.0, shift_size=shift)
+    x, cond = torch.randn(1, 32, SIZE, SIZE), torch.zeros(1, 32)
+    y = x.clone()
+    # A per-channel pattern: norm1 normalises over channels, so a uniform +c would vanish.
+    y[:, :, pixel[0], pixel[1]] += 5.0 * torch.randn(32, generator=torch.Generator().manual_seed(1))
+    with torch.no_grad():
+        return (block(x, cond) - block(y, cond)).abs().sum(dim=1)[0] > 1e-6
+
+
+def test_unshifted_windows_never_exchange_information() -> None:
+    reach = _reach(shift=0)
+    assert reach[:8, :8].any() and not reach[8:, :].any() and not reach[:, 8:].any()
+
+
+def test_shifted_windows_cross_the_window_border_but_not_the_wrap() -> None:
+    """PLANTED: an unmasked roll would let (1, 1) reach the far edge of the field.
+
+    (7, 7) sits at the corner of the first window, so the shifted window reaches
+    past it; (1, 1) lands in the window the roll wraps, which the mask must split.
+    """
+    assert _reach(shift=4)[8:12, 8:12].any()
+    corner = _reach(shift=4, pixel=(1, 1))
+    assert corner[:4, :4].any()
+    assert not corner[-4:, :].any() and not corner[:, -4:].any()
+
+
+def test_alternate_blocks_shift_by_half_a_window() -> None:
+    net = _net(depth=4)
+    assert [b.shift_size for b in net.blocks] == [0, 4, 0, 4]
+
+
+def test_window_attention_carries_a_relative_position_bias() -> None:
+    """Without it attention inside a window ignores where each token sits."""
+    torch.manual_seed(0)
+    block = HybridAttentionBlock(32, 4, 8, cab_weight=0.0)
+    x, cond = torch.randn(1, 32, SIZE, SIZE), torch.zeros(1, 32)
+    with torch.no_grad():
+        before = block(x, cond)
+        block.relative_position_bias_table.normal_(std=1.0)
+        assert not torch.allclose(before, block(x, cond), atol=1e-5)
+
+
+def test_every_block_is_time_conditioned() -> None:
+    """The timestep used to enter once, at the stem; every block now reads it."""
+    net = _net(depth=3)
+    seen = []
+    hooks = [b.film.register_forward_pre_hook(lambda _m, a: seen.append(a[0])) for b in net.blocks]
+    with torch.no_grad():
+        net(torch.randn(1, CHANNELS, SIZE, SIZE), timesteps=torch.tensor([3.0]))
+    for h in hooks:
+        h.remove()
+    assert len(seen) == 3
 
 
 def test_window_partition_round_trips_at_this_geometry() -> None:
@@ -123,7 +180,7 @@ def test_checkpointing_changes_nothing_but_memory() -> None:
 class TestContrastConditioning:
     """Same reconciliation contract dit_backbone pins (finding 27), read from
     the shared owner in ``diffusion_transformer_stem`` -- HAT conditions
-    through FiLM rather than adaLN, so the site to hook is ``self.film``.
+    through a per-block FiLM rather than adaLN, so the site to hook is a block's ``film``.
     """
 
     def _cond_at_film(self, net, x, timesteps, contrast_emb):
@@ -132,7 +189,7 @@ class TestContrastConditioning:
         def hook(_module, args):
             captured["cond"] = args[0].detach().clone()
 
-        handle = net.film.register_forward_pre_hook(hook)
+        handle = net.blocks[0].film.register_forward_pre_hook(hook)
         try:
             with torch.no_grad():
                 net(x, timesteps=timesteps, contrast_emb=contrast_emb)

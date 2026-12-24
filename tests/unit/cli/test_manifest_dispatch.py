@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -82,7 +83,20 @@ def test_cap_shrinks_both_iterations_and_eval_interval(tmp_path: Path) -> None:
     overrides, _ = compute_iter_cap_overrides(cfg, 100)
     assert "--override" in overrides
     assert "training.max_iterations=100" in overrides
-    assert "validation.eval_interval=100" in overrides
+    assert "validation.schedule.interval_steps=100" in overrides
+
+
+def test_cap_overrides_never_name_a_retired_key(tmp_path: Path) -> None:
+    """A retired spelling raises at config load, so every profiled/dispatched run died at step 0."""
+    from spectramr.config.schemas.renames import RENAMES
+
+    cfg = _cfg(
+        tmp_path,
+        "training:\n  max_iterations: 500000\nvalidation:\n  schedule:\n    interval_steps: 500\n",
+    )
+    overrides, _ = compute_iter_cap_overrides(cfg, 100)
+    keys = [ov.split("=", 1)[0] for ov in overrides if ov != "--override"]
+    assert keys and not [k for k in keys if k in RENAMES]
 
 
 def test_cap_does_not_inflate_short_calibration_arm(tmp_path: Path) -> None:
@@ -93,7 +107,7 @@ def test_cap_does_not_inflate_short_calibration_arm(tmp_path: Path) -> None:
     )
     overrides, messages = compute_iter_cap_overrides(cfg, 100)
     assert "training.max_iterations=100" not in overrides
-    assert "validation.eval_interval=100" not in overrides
+    assert "validation.schedule.interval_steps=100" not in overrides
     assert any("keeping config max_iterations=1" in m for m in messages)
 
 
@@ -108,7 +122,7 @@ def test_cap_strips_inline_comment_without_sed(tmp_path: Path) -> None:
     overrides, messages = compute_iter_cap_overrides(cfg, 100)
     assert "training.max_iterations=100" not in overrides  # NOT inflated
     assert any("keeping config max_iterations=1" in m for m in messages)
-    assert "validation.eval_interval=1" in overrides  # eval capped to eff iters
+    assert "validation.schedule.interval_steps=1" in overrides  # eval capped to eff iters
 
 
 def test_cap_survives_config_without_eval_interval(tmp_path: Path) -> None:
@@ -118,7 +132,7 @@ def test_cap_survives_config_without_eval_interval(tmp_path: Path) -> None:
     cfg = _cfg(tmp_path, "config_version: '1.0'\ntraining:\n  max_iterations: 500000\n")
     overrides, _ = compute_iter_cap_overrides(cfg, 100)
     assert "training.max_iterations=100" in overrides
-    assert "validation.eval_interval=100" in overrides  # injected for the missing key
+    assert "validation.schedule.interval_steps=100" in overrides  # injected for the missing key
 
 
 def test_cap_reads_the_canonical_schedule_block(tmp_path: Path) -> None:
@@ -144,8 +158,8 @@ def test_cap_reads_the_canonical_schedule_block(tmp_path: Path) -> None:
         "    interval_steps: 50\n"
     )
     overrides, messages = compute_iter_cap_overrides(cfg, 100)
-    assert "validation.eval_interval=100" not in overrides
-    assert any("keeping config eval_interval=50" in m for m in messages)
+    assert "validation.schedule.interval_steps=100" not in overrides
+    assert any("keeping config interval_steps=50" in m for m in messages)
 
 
 def test_cap_prefers_the_canonical_spelling_over_the_legacy_one(
@@ -167,7 +181,7 @@ def test_cap_prefers_the_canonical_spelling_over_the_legacy_one(
         "    interval_steps: 50\n"
     )
     _, messages = compute_iter_cap_overrides(cfg, 100)
-    assert any("keeping config eval_interval=50" in m for m in messages)
+    assert any("keeping config interval_steps=50" in m for m in messages)
 
 
 def test_cap_leaves_eval_interval_that_already_fires(tmp_path: Path) -> None:
@@ -178,8 +192,8 @@ def test_cap_leaves_eval_interval_that_already_fires(tmp_path: Path) -> None:
         "training:\n  max_iterations: 500000\nvalidation:\n  eval_interval: 50\n",
     )
     overrides, messages = compute_iter_cap_overrides(cfg, 100)
-    assert "validation.eval_interval=100" not in overrides
-    assert any("keeping config eval_interval=50" in m for m in messages)
+    assert "validation.schedule.interval_steps=100" not in overrides
+    assert any("keeping config interval_steps=50" in m for m in messages)
 
 
 # --- audit gate (moved out of bash — must stay fail-loud) ---------------------
@@ -247,6 +261,65 @@ def test_runs_audit_then_train_in_order(tmp_path, monkeypatch) -> None:
         for c in fake.calls
     ]
     assert verbs == ["audit", "train"]  # audit pre-flight precedes train
+
+
+def test_the_preflight_audit_reads_the_campaign_overrides(tmp_path, monkeypatch) -> None:
+    """The audit grades the config the run trains, campaign config_overrides included."""
+    man, _ = _real_cfg(tmp_path)
+    ov = tmp_path / "ov.txt"
+    ov.write_text("physics.coil_processing.estimation.calibration_region=guaranteed_core\n")
+    fake = _FakeRun(audit_rc=0, train_rc=0)
+    monkeypatch.setattr(md.subprocess, "run", fake)
+    md._dispatch(
+        manifest=str(man),
+        index=0,
+        train_iters=None,
+        resume=False,
+        no_audit=False,
+        dispatch_dir=str(tmp_path / "d"),
+        dry_run=False,
+        overrides_file=str(ov),
+    )
+    audit = next(c for c in fake.calls if "audit" in c)
+    i = audit.index("physics.coil_processing.estimation.calibration_region=guaranteed_core")
+    assert audit[i - 1] == "--override"
+
+
+def test_an_inference_pass_audits_the_arm_without_its_overrides(tmp_path, monkeypatch) -> None:
+    """The pass runs the frozen config plus -O; the audit grades the arm YAML alone.
+
+    Planted: ``legacy_checkpoint_timesteps`` set on the YAML's T fails the audit's
+    backbone check, so forwarding it refused every ``campaign infer
+    --legacy-checkpoint-timesteps`` task before it ran.
+    """
+    man, _ = _real_cfg(tmp_path)
+    ov = tmp_path / "ov.txt"
+    ov.write_text("model.model_kwargs.legacy_checkpoint_timesteps=20\n")
+    ckpts = tmp_path / "ckpts.txt"
+    ckpts.write_text(str(tmp_path / "best.pt") + "\n")
+    monkeypatch.setattr(md, "regrade_declared", lambda _c: ({}, tmp_path / "resolved_config.json"))
+    calls: list[list[str]] = []
+
+    def fake(cmd, **_kw):
+        calls.append(cmd)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(md.subprocess, "run", fake)
+    md._dispatch(
+        manifest=str(man),
+        index=0,
+        train_iters=None,
+        resume=None,
+        no_audit=False,
+        dispatch_dir=str(tmp_path / "d"),
+        dry_run=False,
+        output_base=str(tmp_path / "camp"),
+        overrides_file=str(ov),
+        inference_checkpoints=str(ckpts),
+    )
+    audit = next(c for c in calls if "audit" in c)
+    assert not any("legacy_checkpoint_timesteps" in a for a in audit)
+    assert "--override" not in audit
 
 
 def test_no_audit_skips_preflight(tmp_path, monkeypatch) -> None:
@@ -577,11 +650,16 @@ def test_output_base_composes_with_smoke_cap(tmp_path, monkeypatch) -> None:
     assert f"training.output_dir={base / 'arm'}" in joined  # routing
 
 
-def _smoke_dispatch(tmp_path, monkeypatch, cfg_text: str, **kw):
+def _smoke_dispatch(tmp_path, monkeypatch, cfg_text: str, peers: tuple[str, ...] = (), **kw):
     cfg = tmp_path / "arm.yaml"
     cfg.write_text(cfg_text)
+    peer_paths = []
+    for i, text in enumerate(peers):
+        peer = tmp_path / f"peer{i}.yaml"
+        peer.write_text(text)
+        peer_paths.append(str(peer))
     man = tmp_path / "m.txt"
-    man.write_text(f"{cfg}\n")
+    man.write_text("".join(f"{p}\n" for p in [str(cfg), *peer_paths]))
     fake = _FakeRun()
     monkeypatch.setattr(md.subprocess, "run", fake)
     rc = md._dispatch(
@@ -624,22 +702,27 @@ def test_smoke_keeps_a_quality_matching_artifact_out_of_production(tmp_path, mon
 
 def test_a_stage2_smoke_reads_the_stage1_smoke_checkpoint(tmp_path, monkeypatch) -> None:
     """A stage-2 smoke must not need the production stage-1 checkpoint to exist."""
+    monkeypatch.chdir(tmp_path)
+    upstream = tmp_path / "res/s1__smoke/checkpoints"
+    upstream.mkdir(parents=True)
+    (upstream / "best.safetensors").write_bytes(b"")
     rc, fake = _smoke_dispatch(
         tmp_path,
         monkeypatch,
-        "training:\n  output_dir: out/s2\nmodel:\n  model_kwargs:\n"
+        "training:\n  output_dir: out/s2\nmodel:\n  warm_start:\n"
         "    vae_checkpoint_path: res/s1/checkpoints/best.safetensors\n",
+        peers=("training:\n  output_dir: res/s1\n",),
     )
     joined = " ".join(next(c for c in fake.calls if "train" in c))
     assert rc == 0
-    assert "model.model_kwargs.vae_checkpoint_path=res/s1__smoke/checkpoints/best.safetensors" in joined
+    assert "model.warm_start.vae_checkpoint_path=res/s1__smoke/checkpoints/best.safetensors" in joined
 
 
 def test_a_path_outside_the_checkpoint_layout_is_left_alone(tmp_path, monkeypatch) -> None:
     rc, fake = _smoke_dispatch(
         tmp_path,
         monkeypatch,
-        "training:\n  output_dir: out/s2\nmodel:\n  model_kwargs:\n"
+        "training:\n  output_dir: out/s2\nmodel:\n  warm_start:\n"
         "    vae_checkpoint_path: weights/vae.pt\n",
     )
     assert rc == 0
@@ -696,7 +779,7 @@ def _one_tree_error(args: list[str], expected_out: Path) -> str | None:
 
 
 def test_routing_keeps_the_whole_run_in_one_tree(tmp_path) -> None:
-    """Saving and ``--resume if-present`` read the same directory (sabine 17877924).
+    """Saving and ``--resume if-present`` read the same directory (cluster job 17877924).
 
     Both derive it from ``training.output_dir``, so routing that one key moves the
     checkpoints; no checkpoint key is overridden.
@@ -747,7 +830,7 @@ def test_the_routed_run_is_where_campaign_discovery_selects(tmp_path) -> None:
     from spectramr.infrastructure.orchestration.campaign_orchestrator import (
         CampaignOrchestrator,
     )
-    from spectramr.infrastructure.orchestration.campaign_state import ExperimentStatus
+    from spectramr.infrastructure.orchestration.campaign_status import ExperimentStatus
     from tests.fixtures.run_state_files import write_run_state
 
     args = md.output_dir_override(tmp_path / "camp", "x/arm.yaml")
@@ -1092,6 +1175,26 @@ class TestOverridesFileCapCollision:
         )
         assert rc == 2
         assert "already set" in capsys.readouterr().err
+
+    @pytest.mark.parametrize(
+        "line", ['training={"max_iterations":2}', 'training={"output_dir":"/elsewhere"}']
+    )
+    def test_a_parent_of_a_set_key_collides_too(self, tmp_path, capsys, line):
+        """A dict-valued parent would reach the cap or the routed output_dir; refused."""
+        ov = tmp_path / "ov.txt"
+        ov.write_text(line + "\n")
+        rc = md._dispatch(
+            manifest=str(self._cfg(tmp_path)),
+            index=0,
+            train_iters=50,
+            resume=False,
+            no_audit=True,
+            dispatch_dir=str(tmp_path),
+            dry_run=True,
+            overrides_file=str(ov),
+        )
+        assert rc == 2
+        assert "--overrides-file sets training, which overlaps" in capsys.readouterr().err
 
     def test_non_colliding_key_is_appended(self, tmp_path, capsys):
         ov = tmp_path / "ov.txt"
@@ -1590,3 +1693,155 @@ def test_a_submitters_own_validate_only_is_not_doubled(tmp_path, monkeypatch) ->
     )
     train_cmd = next(c for c in fake.calls if "train" in c)
     assert train_cmd.count("--validate-only") == 1
+
+
+# --- RESUME=0 over an occupied run directory ---------------------------------
+
+
+def _occupied_cfg(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """A manifest, its config, and a run directory that already holds a checkpoint."""
+    from spectramr.infrastructure.checkpointing.layout import FORMATS, CheckpointLayout
+
+    run_dir = tmp_path / "out" / "arm"
+    cfg = tmp_path / "arm.yaml"
+    cfg.write_text(f"training:\n  max_iterations: 5\n  output_dir: {run_dir}\n")
+    man = tmp_path / "m.txt"
+    man.write_text(str(cfg) + "\n")
+    layout = CheckpointLayout.for_run(run_dir)
+    layout.ensure()
+    layout.step_path(100, sorted(FORMATS)[0]).write_bytes(b"")
+    return man, cfg, run_dir
+
+
+def _fresh_dispatch(man: Path, tmp_path: Path, **kwargs) -> int:
+    return md._dispatch(
+        manifest=str(man),
+        index=0,
+        train_iters=None,
+        resume=False,
+        no_audit=True,
+        dispatch_dir=str(tmp_path / "d"),
+        dry_run=False,
+        **kwargs,
+    )
+
+
+def test_fresh_start_into_a_run_dir_with_checkpoints_is_refused(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    man, _, run_dir = _occupied_cfg(tmp_path)
+    monkeypatch.delenv("SLURM_RESTART_COUNT", raising=False)
+    fake = _FakeRun()
+    monkeypatch.setattr(md.subprocess, "run", fake)
+    assert _fresh_dispatch(man, tmp_path) == 2
+    assert not fake.calls
+    assert str(run_dir) in capsys.readouterr().err
+    assert len(list((run_dir / "checkpoints").iterdir())) == 1
+
+
+def test_campaign_first_link_into_an_occupied_run_dir_is_refused(tmp_path, monkeypatch) -> None:
+    man, _, _ = _occupied_cfg(tmp_path)
+    monkeypatch.delenv("SLURM_RESTART_COUNT", raising=False)
+    monkeypatch.setattr(md.subprocess, "run", _FakeRun())
+    assert _fresh_dispatch(man, tmp_path, requeue_resumes=True) == 2
+
+
+def test_a_link_slurm_restarted_is_not_refused(tmp_path, monkeypatch) -> None:
+    """The same job re-running its command finds its own first attempt on disk."""
+    man, _, _ = _occupied_cfg(tmp_path)
+    monkeypatch.setenv("SLURM_RESTART_COUNT", "1")
+    fake = _FakeRun()
+    monkeypatch.setattr(md.subprocess, "run", fake)
+    assert _fresh_dispatch(man, tmp_path) == 0
+    assert fake.calls
+
+
+def test_fresh_start_into_an_empty_run_dir_proceeds(tmp_path, monkeypatch) -> None:
+    man, _ = _real_cfg(tmp_path)
+    monkeypatch.delenv("SLURM_RESTART_COUNT", raising=False)
+    fake = _FakeRun()
+    monkeypatch.setattr(md.subprocess, "run", fake)
+    assert _fresh_dispatch(man, tmp_path) == 0
+    assert fake.calls
+
+
+def test_fresh_start_refusal_follows_the_routed_run_dir(tmp_path) -> None:
+    """An --output-base override names the directory the run writes, not the YAML's."""
+    _, cfg, run_dir = _occupied_cfg(tmp_path)
+    elsewhere = ["--override", f"training.output_dir={tmp_path / 'empty'}"]
+    assert md.fresh_start_refusal(cfg, elsewhere, restart_count=0) is None
+    assert str(run_dir) in md.fresh_start_refusal(cfg, [], restart_count=0)
+    assert md.fresh_start_refusal(cfg, [], restart_count=2) is None
+
+
+def test_reading_a_reverse_override_list_keeps_the_dry_run_torch_free(tmp_path) -> None:
+    """Every ``_dispatch`` reads the frozen overrides for a reverse key; that read needs no torch.
+
+    The routed (``--output-base``) paths already import torch through
+    ``_declared_identity_overrides``, so the standalone dry run is the contract held here.
+    """
+    import os
+    import subprocess
+    import sys
+    import textwrap
+
+    (tmp_path / "o.txt").write_text("model.model_kwargs.reverse_sampling_mode=single_call_dc\n")
+    cfg = tmp_path / "arm.yaml"
+    cfg.write_text("training:\n  max_iterations: 10\nparallel:\n  strategy: none\n")
+    (tmp_path / "m.txt").write_text(f"{cfg}\n")
+    code = textwrap.dedent(
+        f"""
+        import sys
+        sys.modules["torch"] = None  # any `import torch` now raises ImportError
+        import spectramr.cli.manifest_dispatch as md
+        rc = md.main([
+            "--manifest", {str(tmp_path / "m.txt")!r}, "--index", "0",
+            "--overrides-file", {str(tmp_path / "o.txt")!r}, "--dry-run", "--no-audit",
+        ])
+        sys.exit(rc)
+        """
+    )
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
+    env.setdefault("SPECTRAMR_SUPPRESS_CLINICAL_WARNING", "1")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env)
+    assert out.returncode == 0, out.stderr[-2000:]
+    assert "--override model.model_kwargs.reverse_sampling_mode=single_call_dc" in out.stdout
+
+
+# --- strict YAML: a repeated key raises instead of keeping the last value ------------
+
+
+_DUPLICATED = "training:\n  output_dir: a\nparallel:\n  strategy: ddp\nparallel:\n  strategy: none\n"
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        md.read_parallel_strategy,
+        md.declares_parameter_free_arm,
+        lambda p: md.manifest_levels([str(p)]),
+        lambda p: md.output_dir_override(p.parent / "out", p),
+        lambda p: md.missing_smoke_upstream(p, {}),
+    ],
+)
+def test_every_arm_read_refuses_a_repeated_key(tmp_path: Path, read) -> None:
+    from spectramr.config.io import DuplicateKeyError
+
+    arm = tmp_path / "arm.yaml"
+    arm.write_text(_DUPLICATED)
+    with pytest.raises(DuplicateKeyError, match="parallel"):
+        read(arm)
+
+
+def test_status_screen_and_operation_probe_read_strictly(tmp_path: Path) -> None:
+    from spectramr.cli.commands.audit_operation import is_operation_yaml
+    from spectramr.cli.manifest_status_screen import read_declared_status
+    from spectramr.config.io import DuplicateKeyError
+
+    arm = tmp_path / "arm.yaml"
+    arm.write_text("metadata:\n  status: draft\nmetadata:\n  status: ready\n")
+    with pytest.raises(DuplicateKeyError, match="metadata"):
+        read_declared_status(arm)
+    # Not an operation YAML: it fails to parse, and the training-arm load reports why.
+    arm.write_text("operation: soup\noperation: merge\n")
+    assert is_operation_yaml(str(arm)) is False

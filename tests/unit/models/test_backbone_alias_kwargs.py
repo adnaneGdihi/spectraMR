@@ -1,4 +1,4 @@
-"""`_BackboneAlias` wrappers receive model_kwargs flattened, as GeneratorBuilder.build passes them."""
+"""`_BackboneAlias` wrappers take their backbone as a ``{type, params}`` node."""
 
 from __future__ import annotations
 
@@ -6,6 +6,12 @@ import warnings
 
 import pytest
 import torch
+
+from spectramr.infrastructure.training.strategies.mixins.utils import (
+    _callable_accepts_kwarg,
+    timestep_kwarg_for,
+)
+from spectramr.models.child_slots import child_node_defects
 
 
 def _factory():
@@ -19,25 +25,27 @@ def _factory():
         return ModelFactory()
 
 
-def test_flattened_backbone_key_reaches_the_wrapper() -> None:
+def _create(model_type: str, **kwargs):
+    return _factory().create_generator(
+        model_type=model_type, in_channels=2, out_channels=1, **kwargs
+    )
+
+
+def test_backbone_node_reaches_the_wrapper() -> None:
     from spectramr.models.generators.unet_generator import UNetGenerator
 
-    model = _factory().create_generator(
-        model_type="loupe",
-        in_channels=2,
-        out_channels=1,
-        _declared_keys=frozenset({"backbone"}),
-        backbone="unet",
-    )
-    assert isinstance(model.backbone, UNetGenerator)
+    assert isinstance(_create("loupe", backbone={"type": "unet"}).backbone, UNetGenerator)
 
 
 class _TinyBackbone(torch.nn.Module):
     """Explicit signature: an undeclared knob must raise, not vanish."""
 
-    def __init__(self, in_channels: int = 1, out_channels: int = 1, width: int = 4) -> None:
+    def __init__(
+        self, in_channels: int = 1, out_channels: int = 1, spatial_dims: int = 2, width: int = 4
+    ) -> None:
         super().__init__()
         self.width = width
+        self.spatial_dims = spatial_dims
         self.conv = torch.nn.Conv2d(in_channels, out_channels, 1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -45,75 +53,93 @@ class _TinyBackbone(torch.nn.Module):
 
 
 @pytest.fixture
-def tiny_backbone(monkeypatch: pytest.MonkeyPatch) -> str:
+def tiny() -> str:
     from spectramr.models.registry import MODEL_REGISTRY
 
     _factory()
     entry = {**MODEL_REGISTRY["configurable_unet"], "class": _TinyBackbone}
-    monkeypatch.setitem(MODEL_REGISTRY, "_tiny_backbone", entry)
-    return "_tiny_backbone"
+    mp = pytest.MonkeyPatch()
+    mp.setitem(MODEL_REGISTRY, "_tiny_backbone", entry)
+    yield "_tiny_backbone"
+    mp.undo()
 
 
-def _build(model_type: str, **kwargs):
-    return _factory().create_generator(
-        model_type=model_type,
-        in_channels=2,
-        out_channels=1,
-        _declared_keys=frozenset(kwargs),
-        **kwargs,
-    )
-
-
-def test_declared_knob_reaches_the_backbone(tiny_backbone: str) -> None:
-    model = _build("loupe", backbone=tiny_backbone, width=7)
+def test_declared_param_reaches_the_backbone(tiny: str) -> None:
+    model = _create("loupe", backbone={"type": tiny, "params": {"width": 7}})
     assert isinstance(model.backbone, _TinyBackbone)
     assert model.backbone.width == 7
 
 
-def test_unread_knob_raises(tiny_backbone: str) -> None:
-    with pytest.raises(Exception, match="field_conditioning_dim"):
-        _build("scas", backbone=tiny_backbone, field_conditioning_dim=32)
+def test_the_parent_sets_the_channels_and_spatial_dims(tiny: str) -> None:
+    model = _create("scas", spatial_dims=2, backbone={"type": tiny})
+    assert (model.backbone.conv.in_channels, model.backbone.conv.out_channels) == (2, 1)
+    for key in ("in_channels", "out_channels", "spatial_dims"):
+        defects = child_node_defects(type(model), "backbone", {"type": tiny, "params": {key: 3}})
+        assert any(f"backbone.params.{key} is set by the parent" in d for d in defects)
 
 
-def test_strategy_owned_keys_are_not_forwarded(tiny_backbone: str) -> None:
-    model = _build("pilot", backbone=tiny_backbone, n_shots=50, samples_per_shot=256)
-    assert isinstance(model.backbone, _TinyBackbone)
-    model = _build("loupe", backbone=tiny_backbone, share_across_coils=True)
-    assert isinstance(model.backbone, _TinyBackbone)
+def test_undeclared_param_raises(tiny: str) -> None:
+    with pytest.raises(ValueError, match="field_conditioning_dim"):
+        _create("scas", backbone={"type": tiny, "params": {"field_conditioning_dim": 32}})
 
 
-def test_swept_model_fields_do_not_raise(tiny_backbone: str) -> None:
-    # GeneratorBuilder sweeps top-level config.model fields into every build.
-    model = _factory().create_generator(
-        model_type="scas",
-        in_channels=2,
-        out_channels=1,
-        _declared_keys=frozenset({"backbone"}),
-        backbone=tiny_backbone,
-        input_type="image",
+def test_strategy_owned_keys_are_accepted_and_not_forwarded(tiny: str) -> None:
+    pilot = _create("pilot", backbone={"type": tiny}, n_shots=50, samples_per_shot=256)
+    assert isinstance(pilot.backbone, _TinyBackbone)
+    loupe = _create("loupe", backbone={"type": tiny}, share_across_coils=True)
+    assert isinstance(loupe.backbone, _TinyBackbone)
+    assert isinstance(
+        _create("bald_active_recon", backbone={"type": tiny}, num_posterior_samples=4).backbone,
+        _TinyBackbone,
     )
-    assert isinstance(model.backbone, _TinyBackbone)
 
 
-def test_nested_model_kwargs_raises(tiny_backbone: str) -> None:
-    with pytest.raises(Exception, match="model_kwargs"):
-        _build("scas", backbone=tiny_backbone, model_kwargs={"width": 3})
+def test_an_unregistered_backbone_type_raises_listing_the_registry() -> None:
+    with pytest.raises(ValueError, match="'nope' is not a registered"):
+        _create("scas", backbone={"type": "nope"})
 
 
-def test_declared_key_named_like_a_model_field_still_raises(tiny_backbone: str) -> None:
-    # `base_channels` is also a top-level ModelConfigSchema field; declared in model_kwargs it
-    # is the arm's knob, and the tiny backbone does not read it.
-    with pytest.raises(Exception, match="base_channels"):
-        _build("scas", backbone=tiny_backbone, base_channels=64)
+def test_the_old_flat_spelling_is_refused() -> None:
+    with pytest.raises(ValueError, match=r"must be \{type, params\}"):
+        _create("scas", backbone="configurable_unet")
 
 
-def test_swept_field_named_like_a_knob_does_not_raise(tiny_backbone: str) -> None:
-    model = _factory().create_generator(
-        model_type="scas",
-        in_channels=2,
-        out_channels=1,
-        _declared_keys=frozenset({"backbone"}),
-        backbone=tiny_backbone,
-        base_channels=64,  # swept from config.model, not declared by the arm
-    )
-    assert isinstance(model.backbone, _TinyBackbone)
+def test_the_default_backbone_is_configurable_unet() -> None:
+    from spectramr.models._v6_1_registrations import BALDActiveReconModel, LOUPEModel
+    from spectramr.models.child_slots import child_default
+
+    assert child_default(LOUPEModel, "backbone").type == "configurable_unet"
+    assert child_default(BALDActiveReconModel, "backbone").type == "configurable_unet"
+
+
+class _TimedBackbone(_TinyBackbone):
+    def forward(self, x: torch.Tensor, timesteps: torch.Tensor | None = None) -> torch.Tensor:
+        return self.conv(x) if timesteps is None else self.conv(x) + timesteps.view(-1, 1, 1, 1)
+
+
+@pytest.fixture
+def timed(monkeypatch: pytest.MonkeyPatch) -> str:
+    from spectramr.models.registry import MODEL_REGISTRY
+
+    _factory()
+    entry = {**MODEL_REGISTRY["configurable_unet"], "class": _TimedBackbone}
+    monkeypatch.setitem(MODEL_REGISTRY, "_timed_backbone", entry)
+    return "_timed_backbone"
+
+
+ALIASES = ("loupe", "pilot", "bald_active_recon", "scas", "diffusion")
+
+
+@pytest.mark.parametrize("model_type", ALIASES)
+def test_the_wrapper_reports_its_own_backbones_signature(model_type, tiny, timed) -> None:
+    """Both answers from one class, so neither the class nor the cache can hold them."""
+    plain = _create(model_type, backbone={"type": tiny})
+    aware = _create(model_type, backbone={"type": timed})
+    assert not _callable_accepts_kwarg(plain.forward, "timesteps")
+    assert timestep_kwarg_for(plain.forward) is None
+    assert _callable_accepts_kwarg(aware.forward, "timesteps")
+    assert not _callable_accepts_kwarg(aware.forward, "mask")
+    x, t = torch.randn(2, 2, 8, 8), torch.ones(2)
+    torch.testing.assert_close(aware(x, timesteps=t), aware(x) + 1)
+    with pytest.raises(TypeError, match="timesteps"):
+        plain(x, timesteps=t)

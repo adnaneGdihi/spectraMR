@@ -47,12 +47,13 @@ built after ``base.__init__``'s AMP pass; (I3) route detached losses through
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.core.module_utils import unwrap_model
 from spectramr.infrastructure.distributed.owned_modules import OWNED_MODULE
 from spectramr.infrastructure.training.step_io import accepts_step_io
@@ -60,6 +61,7 @@ from spectramr.infrastructure.training.strategies.base import BaseTrainingStrate
 from spectramr.infrastructure.training.strategies.mixins.adversarial import (
     AdversarialMixin,
 )
+from spectramr.models.capabilities import StrategyCapabilities
 
 # Import the concrete model / loss classes so their ``@register_*`` decorators run
 # (registry lookups elsewhere then resolve independent of two-phase populate
@@ -74,31 +76,11 @@ from spectramr.models.generators.stargan_v2 import (
     StarGANv2Generator,
     StyleEncoder,
 )
+from spectramr.models.initialization.initializer import refuse_non_default_scheme
 from spectramr.models.losses.gan_loss_library import LSGANLoss, R1RegularizationLoss
+from spectramr.models.losses.static_weight import static_loss_weight
 
 logger = logging.getLogger(__name__)
-
-
-class _DomainBoundDiscriminator(nn.Module):
-    """Bind a fixed domain label ``y`` to a multi-domain discriminator so it can be
-    called single-argument by the library ``r1`` loss.
-
-    :class:`R1RegularizationLoss` calls ``discriminator(real_images)`` and requires
-    an :class:`~torch.nn.Module` (an ``isinstance`` gate that a bare lambda would
-    fail, silently zeroing R1 — a facade). This wrapper adds **no NEW parameters of
-    its own** and is **never added to any optimizer**: the wrapped discriminator's
-    parameters already live in ``opt_d``. The wrapper is ephemeral — rebuilt per
-    D-step purely to bind ``y_trg`` so the single-argument R1 library call
-    ``D(x)`` retains the full gradient path through ``disc``'s weights.
-    """
-
-    def __init__(self, disc: nn.Module, y: torch.Tensor) -> None:
-        super().__init__()
-        self.disc = disc
-        self.y = y
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.disc(x, self.y)
 
 
 class StarGANv2TrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
@@ -110,9 +92,28 @@ class StarGANv2TrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
     folds their parameters into ``opt_g`` so ``{G, F, E}`` all train.
     """
 
+    #: Loss ownership (style/diversity/cycle/adversarial terms come from losses.gan; the LSGAN
+    #: label smoothing and R1 weight are ``losses.gan`` fields, so entries of those names are refused).
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset({"gan_lsgan", "r1_regularization"})
+    folds_image_losses: ClassVar[bool | None] = False
+
+    capabilities = StrategyCapabilities(
+        paradigm="stargan_v2",
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
+    )
+
+    inference_requires: ClassVar[str | None] = (
+        "Its generator needs a style code from a reference image of the target domain."
+    )
+
     # parallel_compat: The mapping network and style encoder are owned modules, built and
     # wrapped in __init__ on every rank, and called through forward_of in training.
     parallel_compat = frozenset({"replicated"})
+
+    #: The discriminator closure adds the penalty, gated by ``losses.gan.enable_r1``.
+    applies_r1: ClassVar[bool] = True
+    #: Neither train_step nor validation_step runs _prepare_model_input: both feed the input as loaded.
+    prepares_model_input: ClassVar[bool] = False
 
     #: The five discrete MRIxFields FIELD levels (Tesla). A continuous
     #: ``field_strength`` is snapped to the nearest of these → domain index 0..4.
@@ -144,6 +145,11 @@ class StarGANv2TrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
         are not registered models). Reused-generator ``style_dim`` / ``img_channels``
         are honoured so ``F`` / ``E`` emit a compatible style vector.
         """
+        refuse_non_default_scheme(
+            self.config.model.initialization,
+            type(self).__name__,
+            "it builds the mapping network and style encoder outside the model builder",
+        )
         model_cfg = getattr(self.config, "model", None)
         img_channels = int(getattr(model_cfg, "in_channels", 1) or 1)
         num_domains = len(self._FIELD_LEVELS)
@@ -190,7 +196,9 @@ class StarGANv2TrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
         self._enable_r1: bool = bool(
             getattr(_gan_cfg_setup, "enable_r1", True) if _gan_cfg_setup is not None else True
         )
-        self._adv = LSGANLoss()
+        self._adv = LSGANLoss(
+            label_smoothing=float(_gan_cfg_setup.label_smoothing) if _gan_cfg_setup is not None else 0.0
+        )
         self._r1 = R1RegularizationLoss(weight=self._lambda_r1())
 
         device = getattr(self, "device", torch.device("cpu"))
@@ -288,8 +296,7 @@ class StarGANv2TrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
             field_strength if torch.is_tensor(field_strength) else torch.as_tensor(field_strength)
         )
         field = field.float().reshape(-1)
-        levels = torch.tensor(self._FIELD_LEVELS, device=field.device, dtype=torch.float32)
-        return (field[:, None] - levels[None, :]).abs().argmin(dim=1)
+        return torch.stack([(field - v).abs() for v in self._FIELD_LEVELS], dim=1).argmin(dim=1)
 
     def _resolve_batch(self, *candidates: Any) -> dict[str, Any]:
         """Return the first mapping-like batch among ``candidates`` (dict /
@@ -316,10 +323,11 @@ class StarGANv2TrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
                 "StarGANv2TrainingStrategy requires a `losses.gan:` block (the home "
                 "of lambda_style / lambda_diversity / lambda_cycle / lambda_r1)."
             )
+        # style stays raw: gan and reconstruction default lambda_style differently.
         return (
             float(gan_cfg.lambda_style),
-            float(gan_cfg.lambda_diversity),
-            float(gan_cfg.lambda_cycle),
+            static_loss_weight(self._weight_table, "lambda_diversity"),
+            static_loss_weight(self._weight_table, "lambda_cycle"),
         )
 
     def _lambda_r1(self) -> float:
@@ -329,7 +337,7 @@ class StarGANv2TrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
             raise ValueError(
                 "StarGANv2TrainingStrategy requires a `losses.gan:` block (the home of lambda_r1)."
             )
-        return float(gan_cfg.lambda_r1)
+        return static_loss_weight(self._weight_table, "lambda_r1")
 
     def _sample_latents(self, batch_size: int, device: torch.device) -> torch.Tensor:
         """Sample a ``[B, latent_dim]`` standard-normal latent for the mapping net."""
@@ -366,8 +374,9 @@ class StarGANv2TrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
         z2 = self._sample_latents(batch_size, device)
         s1 = self.forward_of("mapping")(z1, y_trg)
         s2 = self.forward_of("mapping")(z2, y_trg)
-        x_fake = self.forward_of("generator")(x, s1)
-        x_fake2 = self.forward_of("generator")(x, s2)
+        # One call: both styles decode the same encoding of x.
+        fakes = self.forward_of("generator")(x, torch.stack((s1, s2), dim=1))
+        x_fake, x_fake2 = fakes.unbind(dim=1)
 
         # Adversarial: push D's score on the fake (at the TARGET domain head) → real.
         adv_g = self._adv.compute_generator_loss(self.forward_of("discriminator")(x_fake, y_trg))
@@ -439,17 +448,15 @@ class StarGANv2TrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
                 z = self._sample_latents(x.shape[0], device)
                 s = self.forward_of("mapping")(z, y_trg)
                 x_fake = self.forward_of("generator")(x, s)
-            real_logits = self.forward_of("discriminator")(real_trg, y_trg)
-            fake_logits = self.forward_of("discriminator")(x_fake, y_trg)
+            critic = self.forward_of("discriminator")
+            # With R1 on, the penalty and the adversarial term share one full-precision forward.
+            if self._enable_r1 and self._r1.weight > 0:
+                real_logits, r1 = self._r1.scored(critic, real_trg, {"y": y_trg})
+            else:
+                real_logits, r1 = critic(real_trg, y_trg), torch.zeros((), device=device)
+            fake_logits = critic(x_fake, y_trg)
             real_loss, fake_loss = self._adv.compute_discriminator_loss(real_logits, fake_logits)
             d_adv = real_loss + fake_loss
-            # R1 gradient penalty on the REAL target image at its target-domain head
-            # (grad flows through D via the domain-bound wrapper). Gated on
-            # ``config.losses.gan.enable_r1`` (pitfall #15 — unwired knob guard).
-            if self._enable_r1:
-                r1 = self._r1(_DomainBoundDiscriminator(self.forward_of("discriminator"), y_trg), real_trg)
-            else:
-                r1 = torch.zeros((), device=device)
             d_total = d_adv + r1
             with torch.no_grad():
                 self._last_step_metrics["d_total_loss"] = d_total.detach()
@@ -514,11 +521,6 @@ class StarGANv2TrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
         )
         return step_configs
 
-    def _backward_and_step(
-        self, losses: dict[str, torch.Tensor], epoch: int, step: int = 0
-    ) -> None:
-        """No-op: the custom ``train_step`` owns backward/step (mirrors GAN)."""
-
     # ------------------------------------------------------------------ #
     # Validation — render at the sample's target field
     # ------------------------------------------------------------------ #
@@ -529,6 +531,7 @@ class StarGANv2TrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
         *args: Any,
         reference: torch.Tensor | None = None,
         batch: Any = None,
+        field_strength_target: Any = None,
         **kwargs: Any,
     ) -> torch.Tensor:
         """Translate ``input`` at its target FIELD.
@@ -536,8 +539,8 @@ class StarGANv2TrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
         Reference-guided when a ``reference`` image (the real target-field sample) is
         available: ``G(x, E(reference, y_trg))``. Otherwise latent-guided with a
         deterministic zero latent: ``G(x, F(0, y_trg))``. The target domain is read
-        from the batch's ``field_strength_target`` when present, else defaults to the
-        highest field (7 T HF target). ``*args`` absorbs a positional ``batch_context``
+        from ``field_strength_target`` (the loop forwards it), as training does;
+        absent, it raises. ``*args`` absorbs a positional ``batch_context``
         from the base ``validation_step`` contract.
         """
         self.generator.eval()
@@ -552,16 +555,18 @@ class StarGANv2TrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
             if first is not None and not torch.is_tensor(first) and hasattr(first, "get"):
                 batch = first
 
-        fst = None
+        fst = field_strength_target
         if batch is not None and hasattr(batch, "get"):
-            fst = batch.get("field_strength_target")
+            if fst is None:
+                fst = batch.get("field_strength_target")
             if reference is None:
                 reference = batch.get("target")
 
-        if fst is not None:
-            y_trg = self._field_to_domain(fst).to(device)
-        else:
-            y_trg = torch.full((batch_size,), self.num_domains - 1, dtype=torch.long, device=device)
+        if fst is None:
+            raise ValueError(
+                "StarGANv2TrainingStrategy validation needs field_strength_target, as training does."
+            )
+        y_trg = self._field_to_domain(fst).to(device)
 
         if reference is not None:
             style = self.style_encoder(reference.to(device), y_trg)
@@ -575,17 +580,19 @@ class StarGANv2TrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
         self,
         input_batch: torch.Tensor,
         target_batch: torch.Tensor | None = None,
+        field_strength_target: Any = None,
         **kwargs: Any,
     ) -> dict[str, float]:
         """Translate ``input`` at its target field (reference-guided by ``target``
         when available) and score against ``target`` when a metrics computer is
         present (evaluation only — NOT a training pixel loss)."""
-        pred = self._validation_forward(input_batch, reference=target_batch, **kwargs)
+        pred = self._validation_forward(
+            input_batch,
+            reference=target_batch,
+            field_strength_target=field_strength_target,
+            **kwargs,
+        )
         computer = getattr(self, "validation_metrics_computer", None)
         if computer is not None and target_batch is not None:
-            try:
-                return dict(computer.compute(pred, target_batch))
-            except Exception as exc:  # pragma: no cover - defensive; never break val
-                logger.warning("validation metric computation failed: %s", exc)
-                return {}
+            return dict(computer.compute(pred, target_batch))
         return {}

@@ -54,13 +54,6 @@ class ScoreNetwork(nn.Module):
         hidden_channels: int = 64,
         num_motion_levels: int = 10,
     ) -> None:
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            hidden_channels (int): Description.
-            num_motion_levels (int): Description.
-        """
         super().__init__()
 
         # Motion embedding
@@ -169,14 +162,6 @@ class ScoreDisentangle(nn.Module):
         num_motion_levels: int = 10,
         guidance_scale: float = 2.0,
     ) -> None:
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            hidden_channels (int): Description.
-            num_motion_levels (int): Description.
-            guidance_scale (float): Description.
-        """
         super().__init__()
 
         self.score_net = ScoreNetwork(in_channels, hidden_channels, num_motion_levels)
@@ -189,22 +174,7 @@ class ScoreDisentangle(nn.Module):
         sigma: torch.Tensor,
         motion_level: torch.Tensor,
     ) -> torch.Tensor:
-        """Forward with conditional score.
-
-        forward method for ScoreDisentangle.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            sigma (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            motion_level (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward with conditional score."""
         return self.score_net(x, sigma, motion_level)
 
     def guided_score(

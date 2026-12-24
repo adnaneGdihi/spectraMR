@@ -27,28 +27,17 @@ class KSpaceGPT(nn.Module, IGenerator):
         nhead: int = 8,
         num_layers: int = 6,
         dim_feedforward: int = 1024,
-        img_size: int = 256,
+        image_size: int = 256,
         patch_size: int = 16,
         features: list[int] = None,  # Compatibility with UNet-style configs
         causal_mask: bool = False,
         max_seq_length: int | None = None,
-        **kwargs,  # legacy corpora (experiments/training, validated) declare unread keys
     ):
-        """__init__.
-
+        """
         Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            d_model (int): Description.
-            nhead (int): Description.
-            num_layers (int): Description.
-            dim_feedforward (int): Description.
-            img_size (int): Description.
-            patch_size (int): Description.
-            features (list[int]): Description.
             causal_mask (bool): Causal line tokens instead of bidirectional patches.
             max_seq_length (int | None): Longest line sequence the causal path accepts
-                (its positional table); defaults to ``img_size``. Causal path only.
+                (its positional table); defaults to ``image_size``. Causal path only.
         """
         super().__init__()
 
@@ -58,10 +47,6 @@ class KSpaceGPT(nn.Module, IGenerator):
             # (Heuristic: usually the bottleneck dimension)
             if d_model == 256 and features[-1] != 256:
                 d_model = features[-1]
-
-        # [COMPATIBILITY FIX] Handle 'embed_dim' alias for 'd_model'
-        if "embed_dim" in kwargs:
-            d_model = kwargs["embed_dim"]
 
         if not isinstance(causal_mask, bool):
             raise ValueError(f"causal_mask must be a bool, got {causal_mask!r}.")
@@ -76,7 +61,7 @@ class KSpaceGPT(nn.Module, IGenerator):
         self.patch_size = patch_size
         self.d_model = d_model
         self.causal_mask = causal_mask
-        self.img_size = img_size
+        self.img_size = image_size
 
         encoder_layer = nn.TransformerEncoderLayer(
             d_model, nhead, dim_feedforward, batch_first=True
@@ -84,15 +69,15 @@ class KSpaceGPT(nn.Module, IGenerator):
         self.transformer = nn.TransformerEncoder(encoder_layer, num_layers)
 
         if causal_mask:
-            seq_len = img_size if max_seq_length is None else max_seq_length
+            seq_len = image_size if max_seq_length is None else max_seq_length
             if not isinstance(seq_len, int) or isinstance(seq_len, bool) or seq_len < 1:
                 raise ValueError(f"max_seq_length must be a positive int, got {seq_len!r}.")
             self.max_seq_length = seq_len
             # One token per row: a per-row Linear in and out, so nothing mixes rows
             # except the masked attention.
-            self.line_embed = nn.Linear(in_channels * img_size, d_model)
+            self.line_embed = nn.Linear(in_channels * image_size, d_model)
             self.line_pos = nn.Parameter(torch.randn(1, seq_len, d_model) * 0.02)
-            self.line_out = nn.Linear(d_model, out_channels * img_size)
+            self.line_out = nn.Linear(d_model, out_channels * image_size)
             # True = may not attend; built once and sliced per forward.
             self.register_buffer(
                 "attn_mask",
@@ -108,7 +93,7 @@ class KSpaceGPT(nn.Module, IGenerator):
         )
 
         # Positional encoding
-        num_patches = (img_size // patch_size) ** 2
+        num_patches = (image_size // patch_size) ** 2
         self.pos_embedding = nn.Parameter(torch.randn(1, num_patches, d_model))
 
         # Output projection
@@ -148,25 +133,6 @@ class KSpaceGPT(nn.Module, IGenerator):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # x: [B, C, H, W]
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for KSpaceGPT.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         if self.causal_mask:
             return self._forward_causal_lines(x)
         B, C, H, W = x.shape
@@ -211,38 +177,14 @@ class KSpaceGPT(nn.Module, IGenerator):
         return out.permute(0, 2, 1, 3).contiguous()
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return sum(p.numel() for p in self.parameters())
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         return (input_shape[0], self.out_channels, input_shape[2], input_shape[3])
 
     def generate(self, x: torch.Tensor) -> torch.Tensor:
-        """generate.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         return self.forward(x)
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "kspace_gpt"

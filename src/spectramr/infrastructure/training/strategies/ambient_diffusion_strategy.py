@@ -12,21 +12,21 @@ The per-step objective is
 .. math::
     \mathcal{L} = \underbrace{\lVert \boldsymbol{\epsilon}_\theta(x_t, t) -
     \boldsymbol{\epsilon} \rVert^2}_{\text{diffusion denoising}}
-    + \lambda \underbrace{\lVert M_\Theta (F\,\hat{x}_0 - \mathbf{y}) \rVert^2}_{\text{ambient consistency}} ,
+    + \lambda \underbrace{\lVert M_\Theta (F S\,\hat{x}_0 - \mathbf{y}) \rVert^2}_{\text{ambient consistency}} ,
 
 with :math:`x_t = q_{\text{sample}}(A^{*}_\Lambda \mathbf{y}, t,
 \boldsymbol{\epsilon})` and :math:`\hat{x}_0` recovered from the eps prediction.
 At Θ-fraction 0 / noise → 0 the objective reduces to the SSDU held-out
 residual, so Ambient provably generalizes SSDU onto a diffusion prior.
 
-Inference is **A-DPS**: this strategy subclasses ``DiffusionTrainingStrategy``,
-so validation runs the diffusion sampling path; with ``inference_sampler: dds``
-on the score generator the conditioned posterior reverse loop
-(``DDSReconSampler``, reusing the T1 ``cg_data_consistency`` primitive) is
-invoked — i.e. A-DPS reuses the DDS machinery rather than a redundant sampler.
+Inference is **A-DPS**: validation runs the score generator's posterior sampler
+(``inference_sampler: dds``, ``DDSReconSampler``) once per batch, on the measurement and mask
+the loader served, and scores it as SSDU is scored. The diffusion cascade is not used: it would
+undersample the already undersampled batch again.
 
-Scope: assumes a single (coil-combined) complex forward operator and a score /
-eps-prediction generator (exposing ``_model_forward`` + ``_predict_start_from_noise``).
+The network holds one complex image as ``[re, im]``, and the
+coil maps relate it to every coil of the measurement. It needs a score / eps-prediction
+generator (exposing ``_model_forward`` + ``_predict_start_from_noise``).
 **The R=8 superiority reported on fastMRI is untested at 0.3T — do not advertise it.**
 """
 
@@ -38,13 +38,33 @@ from typing import Any, ClassVar
 
 import torch
 
-from spectramr.infrastructure.physics.fft_ops import ifft2c
+from spectramr.core.module_utils import unwrap_model
+from spectramr.infrastructure.physics.multicoil_ei_operator import interleaved_to_complex
 from spectramr.infrastructure.training.builders.environment import TrainingEnvironment
+from spectramr.infrastructure.training.strategies.ambient_measurement import (
+    AmbientMeasurement,
+    ambient_image_metrics,
+    declare_ambient_input,
+    read_measurement,
+    sample_image,
+)
 from spectramr.infrastructure.training.strategies.diffusion import (
     DiffusionTrainingStrategy,
 )
-from spectramr.infrastructure.training.strategies.rng_streams import rank_seeded_generator
-from spectramr.infrastructure.training.strategies.ssdu_strategy import split_acquired_mask
+from spectramr.infrastructure.training.strategies.mixins.validation_context import fold_depth
+from spectramr.infrastructure.training.strategies.mixins.validation_objective import (
+    validation_objective,
+)
+from spectramr.infrastructure.training.strategies.rng_streams import (
+    strategy_generator,
+    validation_sample_generators,
+)
+from spectramr.infrastructure.training.strategies.robust_ssdu import image_of
+from spectramr.infrastructure.training.strategies.ssdu_strategy import (
+    SSDUReconstructionStrategy,
+    split_acquired_mask,
+)
+from spectramr.infrastructure.training.strategies.validation_rng import fixed_validation_draws
 from spectramr.models.losses.ambient_consistency_loss import ambient_consistency_residual
 
 logger = logging.getLogger(__name__)
@@ -91,6 +111,29 @@ class AmbientDiffusionStrategy(DiffusionTrainingStrategy):
     inline_losses: ClassVar[frozenset[str]] = frozenset()
     folds_image_losses: ClassVar[bool] = False
     checkpointed_streams: ClassVar[tuple[str, ...]] = ("_ambient_rng",)
+    #: The loader masks; validation scores one sample of that measurement, not a cascade.
+    validation_reads_context_measurement = True
+    feeds_measurement_adjoint: ClassVar[bool] = True
+    passes_batch_to_metric_transform: ClassVar[bool] = True
+    #: The zero-filled columns of the SSDU control this arm is compared with.
+    _ZF_BASELINE_METRICS = SSDUReconstructionStrategy._ZF_BASELINE_METRICS
+    kspace_line_saliency_forward: ClassVar[str] = "undeclared"
+
+    @classmethod
+    def validation_emits_rung_keys_only(cls, config: object) -> bool:
+        return False
+
+    @classmethod
+    def builds_own_model_input_for(cls, config: Any) -> bool:
+        """The network is handed the noised ``A^H y``, never the loader's coil channels."""
+        return True
+
+    @classmethod
+    def standalone_infer_blocker(cls, config: object) -> str | None:
+        return (
+            "ambient diffusion samples from the batch's mask, measurement and coil maps inside "
+            "its validation step; infer has no such builder"
+        )
 
     def __init__(
         self,
@@ -99,18 +142,20 @@ class AmbientDiffusionStrategy(DiffusionTrainingStrategy):
         **kwargs: Any,
     ) -> None:
         super().__init__(env=env, device=device, **kwargs)
+        self._require_complex_measurement()
         cfg = getattr(self.config.training, "ambient", None) if self.config.training else None
         if cfg is not None:
             self.theta_fraction = float(cfg.theta_fraction)
             self.ambient_weight = float(cfg.ambient_weight)
             self.denoise_weight = float(cfg.denoise_weight)
-            seed = int(cfg.split_seed)
+            split_root: int | None = int(cfg.split_seed)
         else:
             self.theta_fraction = 0.4
             self.ambient_weight = 1.0
             self.denoise_weight = 1.0
-            seed = 0
-        self._ambient_rng = rank_seeded_generator(seed)
+            split_root = None
+        self._split_root = split_root
+        self._ambient_rng = strategy_generator("strategy_split", "ambient", split_root)
         logger.info(
             "AmbientDiffusionStrategy: theta_fraction=%.3g, ambient_weight=%.3g, "
             "denoise_weight=%.3g (source=%s)",
@@ -120,32 +165,19 @@ class AmbientDiffusionStrategy(DiffusionTrainingStrategy):
             "config" if cfg is not None else "defaults",
         )
 
-    def _resolve_measurement_and_mask(
-        self, input_batch: torch.Tensor, **kwargs: Any
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Extract the complex measured k-space ``y`` and acquired mask.
+    def _require_complex_measurement(self) -> None:
+        """Refuse a loader that combines coils to a magnitude image: it never delivers the complex ``y``."""
+        from spectramr.infrastructure.validation.spec_card import derive_loader_output_domain
 
-        Ambient is self-supervised — it needs the measurement and acquisition
-        mask, never a fully-sampled target (mirrors SSDU's contract). Raises if
-        the dataloader does not expose them (no silent fallback, pitfall #9).
-        """
-        batch = kwargs.get("batch")
-        y = None
-        mask = None
-        if isinstance(batch, dict):
-            y = batch.get("measured_kspace", batch.get("kspace_measured"))
-            mask = batch.get("mask")
-        if y is None:
+        if getattr(self.config, "data", None) is None:
+            return
+        if derive_loader_output_domain(self.config) != "kspace":
             raise ValueError(
-                "AmbientDiffusionStrategy requires the measured k-space "
-                "(batch['measured_kspace']); Ambient is self-supervised with no "
-                "fully-sampled target. Ensure dataset_type=kspace exposes it."
+                "AmbientDiffusionStrategy needs the complex measured k-space y, but this loader "
+                "combines coils to a magnitude image (data.coils.processing_mode: rss_image), so "
+                "batch['measured_kspace'] is absent. Declare data.coils.processing_mode: flatten "
+                "and the `espirit_sensitivity` transform."
             )
-        if mask is None:
-            # Derive the acquired mask from the measurement support (non-zero).
-            mag = y.abs().sum(dim=1, keepdim=True)
-            mask = (mag > 1e-8).to(y.real.dtype)
-        return y, mask
 
     def _compute_losses_impl(
         self,
@@ -155,11 +187,18 @@ class AmbientDiffusionStrategy(DiffusionTrainingStrategy):
         **kwargs: Any,
     ) -> dict[str, torch.Tensor]:
         del target_batch, epoch  # Ambient is reference-free.
-        gen = (
-            self.generator_model.module
-            if hasattr(self.generator_model, "module")
-            else self.generator_model
-        )
+        measurement = read_measurement(kwargs.get("batch"), input_batch)
+        return self._ambient_objective(measurement, declare_input=True)
+
+    def _ambient_objective(
+        self,
+        measurement: AmbientMeasurement,
+        *,
+        declare_input: bool = False,
+        split_generators: list[torch.Generator] | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Split, noise, denoise and score: the one owner of the training and validation loss."""
+        gen = unwrap_model(self.generator_model)
         for attr in ("_model_forward", "_predict_start_from_noise", "q_sample"):
             if not hasattr(gen, attr):
                 raise ValueError(
@@ -167,15 +206,16 @@ class AmbientDiffusionStrategy(DiffusionTrainingStrategy):
                     f"{attr!r} (e.g. score_based_diffusion); got {type(gen).__name__}."
                 )
 
-        y, acquired = self._resolve_measurement_and_mask(input_batch, **kwargs)
-
+        y, acquired, maps = measurement
         # SSDU Λ/Θ split lifted onto the diffusion objective.
         lam, theta = split_acquired_mask(
-            acquired, theta_fraction=self.theta_fraction, generator=self._ambient_rng
+            acquired,
+            theta_fraction=self.theta_fraction,
+            generator=None if split_generators else self._ambient_rng,
+            sample_generators=split_generators,
         )
-        mask_dtype = y.real.dtype if y.is_complex() else y.dtype
-        # Λ zero-filled image surrogate (the diffusion "clean" stand-in).
-        x_start = ifft2c(y * lam.to(mask_dtype)).real
+        # Λ zero-filled COMPLEX image surrogate, carried as [re, im] so F S x0 can match y.
+        x_start = image_of(y, maps, lam)
 
         timesteps = torch.randint(0, int(gen.timesteps), (x_start.shape[0],), device=x_start.device)
         noise = torch.randn_like(x_start)
@@ -188,38 +228,12 @@ class AmbientDiffusionStrategy(DiffusionTrainingStrategy):
             noise,
         )
 
-        # Everything the model sees is built in this method, so
-        # ``first_steps/input_prepared`` -- captured before the forward pass --
-        # is the raw measurement, not the input. Declare the real one; the
-        # wrapper emits it under ``diffusion_step`` (non-negotiable 14).
-        #
-        # Deliberately NOT keyed ``model_input``. That name is in the canonical
-        # set ``save_debug_snapshot`` IFFTs unconditionally for a k-space arm --
-        # and ambient's input is IMAGE-domain regardless, because ``x_start``
-        # comes back through ``ifft2c`` above. Borrowing the canonical name here
-        # would IFFT an image and reproduce findings-booklet VIS-1.
-        self._declare_model_input(
-            {
-                "ambient_x_t": x_t,
-                "lambda_zero_filled": x_start,
-                "acquired_mask": acquired,
-            },
-            in_kspace_keys=set(),
-            extra={
-                "model_input_key": "ambient_x_t",
-                "note": (
-                    "Ambient feeds q_sample(x_start, t, noise), where x_start is "
-                    "the LAMBDA-masked zero-filled image surrogate -- both formed "
-                    "inside this step. Reference-free: there is no clean target, "
-                    "so none is captured. 'acquired_mask' is the sampling "
-                    "pattern before the Lambda/Theta split, shown as a mask "
-                    "rather than transformed."
-                ),
-            },
-        )
+        if declare_input:
+            declare_ambient_input(self, x_t, x_start, acquired)
 
         denoise = torch.nn.functional.mse_loss(eps_pred, noise)
-        consistency = ambient_consistency_residual(x0_pred, y, theta, weight=self.ambient_weight)
+        coil_x0 = maps * interleaved_to_complex(x0_pred)
+        consistency = ambient_consistency_residual(coil_x0, y, theta, weight=self.ambient_weight)
         total = self.denoise_weight * denoise + consistency
         return {
             "g_total_loss": total,
@@ -227,6 +241,59 @@ class AmbientDiffusionStrategy(DiffusionTrainingStrategy):
             "loss_diffusion_denoise": denoise.detach(),
             "loss_ambient_consistency": consistency.detach(),
         }
+
+    def validation_batch_context(
+        self, input_batch: torch.Tensor, target_batch: torch.Tensor, batch_data: Any
+    ) -> dict[str, Any]:
+        """The measurement ``_validation_forward`` samples from; the image capture reads it too."""
+        del target_batch
+        measurement = read_measurement(batch_data, input_batch)
+        return {"measurement": measurement, "measured_kspace": measurement.y}
+
+    def _measurement(self, context: dict[str, Any]) -> AmbientMeasurement:
+        return context["measurement"]
+
+    def _validation_forward(
+        self, input_batch: torch.Tensor, batch_context: dict[str, Any], **kwargs: Any
+    ) -> torch.Tensor:
+        del input_batch, kwargs  # the sampler starts from noise and the measurement
+        return sample_image(unwrap_model(self.generator_model), self._measurement(batch_context))
+
+    def _validation_loss(
+        self,
+        input_batch: torch.Tensor,
+        target_batch: torch.Tensor,
+        prediction: torch.Tensor | None,
+        batch_context: dict[str, Any],
+        batch_data: Any,
+    ) -> torch.Tensor:
+        """The training objective, each sample's split keyed by its own file and slice."""
+        del input_batch, target_batch, prediction
+        measurement = self._measurement(batch_context)
+        rows = measurement.y.shape[0]
+        splits = validation_sample_generators("ambient", batch_data, rows, self._split_root)
+        return self._ambient_objective(measurement, split_generators=splits)["loss"]
+
+    @torch.no_grad()
+    def validation_step(
+        self,
+        input_batch: torch.Tensor,
+        target_batch: torch.Tensor,
+        batch_data: Any = None,
+        **kwargs: Any,
+    ) -> dict[str, float]:
+        """One posterior sample per batch at the loader's own mask, scored as SSDU's image is."""
+        self.generator_model.eval()
+        batch_idx = kwargs.get("batch_idx")
+        input_batch, target_batch = fold_depth(input_batch)[0], fold_depth(target_batch)[0]
+        context = self.validation_batch_context(input_batch, target_batch, batch_data)
+        with fixed_validation_draws(input_batch.device, batch_idx):
+            prediction = self._validation_forward(input_batch, context)
+        metrics = ambient_image_metrics(self, prediction, target_batch, context, batch_data)
+        metrics["val_loss"] = validation_objective(
+            self, input_batch, target_batch, prediction, context, batch_data, batch_idx=batch_idx
+        )
+        return metrics
 
 
 __all__ = ["AmbientDiffusionStrategy", "ambient_diffusion_step"]

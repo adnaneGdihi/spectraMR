@@ -57,10 +57,10 @@ from spectramr.models.blocks.attention_domains import (
     validate_feature_domain,
 )
 from spectramr.models.blocks.kspace_attention_kernels import (
-    align_mask_to_grid,
     masked_complex_rms,
     pe_biased_linear_attention,
 )
+from spectramr.models.blocks.kspace_grid_geometry import align_mask_to_grid
 from spectramr.models.blocks.null_space_attention import PE_SLOPE_INIT
 from spectramr.models.layers.complex_conv import ComplexConv2d
 from spectramr.models.layers.complex_norm import ComplexRMSNorm
@@ -99,8 +99,7 @@ class PhaseInvariantScoreAttention(nn.Module):
         *,
         pe_distance_bias: bool = False,
     ):
-        """__init__.
-
+        """
         Args:
             complex_channels (int): Complex channel count (half the interleaved).
             num_features (int): Kernel feature dimension of the score map.
@@ -177,8 +176,7 @@ class HermitianNullSpaceAttention(nn.Module):
         *,
         feature_domain: str,
     ):
-        """__init__.
-
+        """
         Args:
             in_channels (int): Interleaved-real channel count; must be even.
             num_features (int): Kernel feature dimension of both streams.
@@ -255,7 +253,8 @@ class HermitianNullSpaceAttention(nn.Module):
 
         observed = align_mask_to_grid(mask.to(x.dtype), h_k.shape[-2], h_k.shape[-1])
 
-        x_k = complex_to_interleaved(h_k)
+        # In the k-space feature domain h_k is x itself; skip the complex round trip.
+        x_k = x if self.feature_domain == "kspace" else complex_to_interleaved(h_k)
         kspace_branch = self.kspace_attn(x_k, observed)
         # The image stream attends over EVERY pixel. ``observed`` indexes k-space
         # bins, so on the ifft2c view it would restrict pixel keys to "pixels whose

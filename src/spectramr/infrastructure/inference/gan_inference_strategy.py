@@ -33,6 +33,8 @@ class GANInferenceStrategy(BaseInferenceStrategy):
         model: nn.Module,
         device: torch.device,
         config: dict[str, Any] | None = None,
+        *,
+        output_domain: str | None = None,
     ):
         """Initialize GAN inference strategy.
 
@@ -41,7 +43,7 @@ class GANInferenceStrategy(BaseInferenceStrategy):
             device: Device to run inference on
             config: Configuration dictionary
         """
-        super().__init__(model, device, config)
+        super().__init__(model, device, config, output_domain=output_domain)
         self.discriminator = None
         self.gan_config = self.config.get("gan", {})
 
@@ -111,21 +113,19 @@ class GANInferenceStrategy(BaseInferenceStrategy):
         Returns:
             Generator output tensor
         """
-        with torch.no_grad():
-            # Generator forward pass
-            output = self.model(input_tensor)
+        output = self.model(input_tensor)
 
-            # Handle different model output formats
-            if isinstance(output, dict):
-                if "fake_image" in output:
-                    output = output["fake_image"]
-                elif "reconstruction" in output:
-                    output = output["reconstruction"]
-                elif "output" in output:
-                    output = output["output"]
-                else:
-                    # Take first tensor value
-                    output = next(iter(output.values()))
+        # Handle different model output formats
+        if isinstance(output, dict):
+            if "fake_image" in output:
+                output = output["fake_image"]
+            elif "reconstruction" in output:
+                output = output["reconstruction"]
+            elif "output" in output:
+                output = output["output"]
+            else:
+                # Take first tensor value
+                output = next(iter(output.values()))
 
         return output
 

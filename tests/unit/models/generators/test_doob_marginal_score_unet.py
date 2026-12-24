@@ -9,7 +9,7 @@ from spectramr.models.generators.doob_marginal_score_unet import DoobMarginalSco
 
 
 def _net() -> DoobMarginalScoreUNet:
-    return DoobMarginalScoreUNet(width=16, n_blocks=2)
+    return DoobMarginalScoreUNet(width=16, num_blocks=2)
 
 
 def test_forward_shape() -> None:

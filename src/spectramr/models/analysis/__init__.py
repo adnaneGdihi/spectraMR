@@ -13,27 +13,14 @@ Phase 2) and had zero callers. Callers should now invoke
 """
 
 try:
-    from .analyze_gradient_logs import analyze_gradient_logs
-    from .extensive_gradient_logger import ExtensiveGradientLogger
     from .profile_training import TrainingProfiler
 except ImportError as e:
     import logging
 
     logging.getLogger(__name__).warning("Some analysis modules unavailable: %s", e)
 
-    def analyze_gradient_logs(*args, **kwargs):  # type: ignore[no-redef]
-        """Placeholder when optional analysis deps are missing."""
-        raise ImportError("analyze_gradient_logs requires the analysis extras")
-
-    class ExtensiveGradientLogger:  # type: ignore[no-redef]
-        """Placeholder when optional analysis deps are missing."""
-
     class TrainingProfiler:  # type: ignore[no-redef]
         """Placeholder when optional analysis deps are missing."""
 
 
-__all__ = [
-    "ExtensiveGradientLogger",
-    "TrainingProfiler",
-    "analyze_gradient_logs",
-]
+__all__ = ["TrainingProfiler"]

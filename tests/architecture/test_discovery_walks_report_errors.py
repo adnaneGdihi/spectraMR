@@ -36,6 +36,8 @@ from pathlib import Path
 
 import pytest
 
+from ._fitness_lib import parse_file, src_files
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_ROOT = REPO_ROOT / "src" / "spectramr"
 
@@ -58,9 +60,9 @@ def find_walks_without_onerror(root: Path) -> list[str]:
     from the callee.
     """
     offenders: list[str] = []
-    for path in sorted(root.rglob("*.py")):
+    for path in src_files(root):
         try:
-            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            tree = parse_file(path)
         except SyntaxError:  # pragma: no cover - a broken file is a louder failure
             continue
         for node in ast.walk(tree):

@@ -165,6 +165,9 @@ def build_deepspeed_config(settings: Any) -> dict[str, Any]:
         "gradient_accumulation_steps": int(optimization.gradient.accumulation_steps or 1),
         "steps_per_print": ds.steps_per_print,
         "zero_optimization": _zero_block(ds),
+        # DeepSpeed's default throughput timer synchronizes the device at the start and
+        # end of every step; the CPU clock is enough for its steps_per_print report.
+        "timers": {"throughput": {"enabled": True, "synchronized": False}},
         # No "optimizer"/"scheduler": the engine adopts the objects
         # OptimizationBuilder built, so TTUR and the LR-schedule SSOT keep
         # describing what actually ran.

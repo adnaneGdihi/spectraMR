@@ -15,6 +15,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from tests.utils.corpus import tracked_yamls
+
 INPROGRESS = Path(__file__).resolve().parents[3] / "experiments" / "inprogress"
 
 
@@ -33,7 +35,7 @@ def validates_single_step(doc: dict) -> bool:
 
 def _corpus() -> list[tuple[str, dict]]:
     docs = []
-    for path in sorted(INPROGRESS.rglob("*.yaml")):
+    for path in tracked_yamls(INPROGRESS):
         doc = yaml.safe_load(path.read_text(encoding="utf-8"))
         if isinstance(doc, dict):
             docs.append((str(path.relative_to(INPROGRESS)), doc))

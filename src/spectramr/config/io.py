@@ -23,19 +23,42 @@ guard still passes (config/ is the allowed subtree for raw YAML I/O).
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 
 import yaml
 from yaml.constructor import ConstructorError
 
+logger = logging.getLogger(__name__)
+
+
+def _select_safe_loader_base() -> tuple[type, bool]:
+    """Return the libyaml ``CSafeLoader`` when PyYAML was built with it, else ``SafeLoader``.
+
+    Both share PyYAML's Python constructor and resolver, so the loaded objects are the same;
+    libyaml only replaces the scanner, parser and composer (about 6x faster on the corpus).
+    """
+    try:
+        from yaml import CSafeLoader
+    except ImportError:
+        logger.warning(
+            "PyYAML has no libyaml binding; config YAML loads through the pure-Python parser "
+            "(same results, several times slower)"
+        )
+        return yaml.SafeLoader, False
+    return CSafeLoader, True
+
+
+_SafeLoaderBase, HAVE_LIBYAML = _select_safe_loader_base()
+
 
 class DuplicateKeyError(ConstructorError):
     """A mapping in a config YAML repeats a key; PyYAML would keep the last one silently."""
 
 
-class StrictSafeLoader(yaml.SafeLoader):
-    """``SafeLoader`` that raises on a repeated mapping key at any depth.
+class RejectDuplicateKeys:
+    """Constructor mixin that raises on a repeated mapping key at any depth.
 
     Each mapping is checked once, as written, before merging rewrites it in place: an
     override of a merged key (``<<: *anchor`` then the key) stays legal at any depth.
@@ -43,21 +66,21 @@ class StrictSafeLoader(yaml.SafeLoader):
     """
 
     def __init__(self, stream: Any) -> None:
-        super().__init__(stream)
+        super().__init__(stream)  # type: ignore[call-arg]
         self._checked: set[int] = set()
 
     def flatten_mapping(self, node: yaml.MappingNode) -> None:
         if id(node) not in self._checked:
             self._checked.add(id(node))
             self._reject_duplicates(node)
-        super().flatten_mapping(node)
+        super().flatten_mapping(node)  # type: ignore[misc]
 
     def _reject_duplicates(self, node: yaml.MappingNode) -> None:
         seen: dict[Any, int] = {}
         for key_node, _ in node.value:
             if key_node.tag == "tag:yaml.org,2002:merge":
                 continue
-            key = self.construct_object(key_node)
+            key = self.construct_object(key_node)  # type: ignore[attr-defined]
             line = key_node.start_mark.line + 1
             try:
                 repeated = key in seen
@@ -71,6 +94,10 @@ class StrictSafeLoader(yaml.SafeLoader):
                     key_node.start_mark,
                 )
             seen[key] = line
+
+
+class StrictSafeLoader(RejectDuplicateKeys, _SafeLoaderBase):  # type: ignore[misc,valid-type]
+    """Safe loader (libyaml-backed when available) that raises on a repeated mapping key."""
 
 
 def load_yaml_strict(stream: Any) -> Any:
@@ -120,7 +147,9 @@ def write_yaml_dict(data: dict[str, Any], path: str | Path) -> Path:
 
 
 __all__ = [
+    "HAVE_LIBYAML",
     "DuplicateKeyError",
+    "RejectDuplicateKeys",
     "StrictSafeLoader",
     "load_yaml_strict",
     "read_yaml_dict",

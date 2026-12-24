@@ -17,6 +17,7 @@ forward.
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from typing import Any
 
 import torch
@@ -71,6 +72,10 @@ class ScoutHypernet(nn.Module):
 
 class SCASStrategy(LOUPEStrategy):
     """Scout-conditioned, per-sample learnable mask via relaxed-Bernoulli sampling."""
+
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities, paradigm="scas", workflows=None
+    )
 
     # parallel_compat: The scout hypernet is a bare group on opt_g, so DDP never reduces it.
     parallel_compat = frozenset()
@@ -173,11 +178,12 @@ class SCASStrategy(LOUPEStrategy):
         """The bare validation context plus the batch's scout, for the metric pass and the preview."""
         if batch_data is None:
             return None
-        return {
-            "use_dc": False,
-            "measured_kspace": None,
-            "scout": self._scout_from(batch_data, input_batch),
-        }
+        # A generator that owns a DC layer gets the batch's measurement and mask, as in training.
+        context = super().validation_batch_context(input_batch, target_batch, batch_data)
+        if context is None:
+            context = {"use_dc": False, "measured_kspace": None}
+        context["scout"] = self._scout_from(batch_data, input_batch)
+        return context
 
     def validation_step(
         self,
@@ -193,24 +199,17 @@ class SCASStrategy(LOUPEStrategy):
             )
         return super().validation_step(input_batch, target_batch, batch_data=batch_data, **kwargs)
 
-    def _validation_forward(
-        self,
-        input_batch: torch.Tensor,
-        batch_context: dict[str, Any],
-        **kwargs: Any,
+    def undersampled_input(
+        self, input_batch: torch.Tensor, batch_context: dict[str, Any]
     ) -> torch.Tensor:
-        """Grade the deterministic per-sample mask the hypernet selects for each scout."""
+        """The input under the deterministic per-sample mask of each of the batch's scouts."""
         scout = (batch_context or {}).get("scout")
         if not isinstance(scout, torch.Tensor):
             raise ValueError(_MISSING_SCOUT.format(supplied=sorted(batch_context or {})))
         if scout.shape[0] != input_batch.shape[0]:
-            # A chunked forward slices the input; the scout rows follow it.
             raise ValueError(
                 f"scas: validation scout has {scout.shape[0]} rows for "
                 f"{input_batch.shape[0]} input rows."
             )
         mask, _ = self._per_sample_mask(scout.to(input_batch.device), training=False)
-        masked = self._apply_learned_mask(input_batch, mask)
-        return ReconstructionTrainingStrategy._validation_forward(
-            self, masked, batch_context, **kwargs
-        )
+        return self._apply_learned_mask(input_batch, mask)

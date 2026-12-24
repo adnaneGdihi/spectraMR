@@ -19,9 +19,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from spectramr.data.transforms.normalization import (  # noqa: E402
-    compress_kspace_log,
-)
+from spectramr.data.normalization.kspace_log import compress_kspace_log  # noqa: E402
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c  # noqa: E402
 from spectramr.infrastructure.training.utils.kspace_view import (  # noqa: E402
     decompress_for_view,
@@ -164,7 +162,7 @@ class TestANoOpDecompressionIsReported:
         from spectramr.infrastructure.training.utils import kspace_view
 
         monkeypatch.setattr(
-            "spectramr.data.transforms.normalization.decompress_kspace_log",
+            "spectramr.data.normalization.kspace_log.decompress_kspace_log",
             lambda x, channel_dim=1: x,
         )
         x = torch.rand(1, 2, 8, 8) + 0.5
@@ -214,30 +212,22 @@ class TestASpuriousDecompressionIsRefused:
     tensor disagreed for the whole run with nothing in the log.
     """
 
-    def test_a_tensor_above_the_ceiling_is_returned_untouched(self, caplog):
-        import logging
-
-        from spectramr.data.transforms.normalization import (
-            DECOMPRESS_MAGNITUDE_CEILING,
-        )
+    def test_a_tensor_above_the_ceiling_raises(self):
+        """PLANTED: the declaration wins; a tensor that contradicts it no longer passes as-is."""
+        from spectramr.data.normalization.kspace_log import DECOMPRESS_MAGNITUDE_CEILING
 
         physical = _kspace()
         assert float(physical.abs().max()) > DECOMPRESS_MAGNITUDE_CEILING
+        before = physical.clone()
 
-        with caplog.at_level(logging.WARNING):
-            out = decompress_for_view(physical, log_scaled=True)
+        with pytest.raises(ValueError, match="compressed-domain ceiling"):
+            decompress_for_view(physical, log_scaled=True)
+        assert torch.equal(physical, before), "the tensor was modified before the raise"
 
-        assert out is physical, "the tensor was modified despite the refusal"
-        assert any("refusing to decompress" in r.getMessage() for r in caplog.records)
+    # The render half is pinned end to end through `render_image_preview` in
+    # tests/unit/infrastructure/training/snapshot/test_render_log_scaled.py.
 
-    # The render-fidelity half of this guard is pinned end-to-end, through the
-    # real `_render_image_preview` path, in
-    # tests/unit/infrastructure/training/test_debug_snapshot_log_scaled_keys.py
-    # (`test_render_refuses_to_decompress_what_cannot_be_compressed`). Repeating
-    # it here against a hand-rolled IFFT would only add a second baseline to keep
-    # in sync.
-
-    def test_the_warning_names_both_diagnoses(self, caplog):
+    def test_the_error_names_both_diagnoses(self):
         """|k|max > ceiling has two causes, and they need different fixes.
 
         For a pipeline tensor it proves the tensor was never compressed. For a
@@ -246,14 +236,10 @@ class TestASpuriousDecompressionIsRefused:
         arm's kernelized-attention sibling reaching ~1750 at iter 1000. Claiming
         only the first would send a diverged run after a config bug.
         """
-        import logging
-
-        with caplog.at_level(logging.WARNING):
+        with pytest.raises(ValueError) as raised:
             decompress_for_view(_kspace(), log_scaled=True)
-
-        message = "\n".join(r.getMessage() for r in caplog.records)
-        assert "never compressed" in message
-        assert "DIVERGED" in message
+        assert "never reached the compression" in str(raised.value)
+        assert "diverged" in str(raised.value)
 
     def test_a_genuinely_compressed_tensor_is_still_decompressed(self, caplog):
         """Anti-vacuity: the guard must not become a blanket skip."""
@@ -298,20 +284,28 @@ class TestDecompressScoredAgainst:
         out_ref, out = decompress_scored_against(
             ref, {"pred": pred, "none": None}, log_scaled=True
         )
-        from spectramr.data.transforms.normalization import decompress_kspace_log
+        from spectramr.data.normalization.kspace_log import decompress_kspace_log
 
         torch.testing.assert_close(out_ref, decompress_kspace_log(ref, channel_dim=1))
         torch.testing.assert_close(out["pred"], decompress_kspace_log(pred, channel_dim=1))
         assert out["none"] is None
 
-    @pytest.mark.parametrize("log_scaled", [False, True])
-    def test_a_reference_left_as_is_leaves_every_other_tensor_as_is(self, log_scaled) -> None:
-        """Not log-scaled, or a reference that was never compressed: nothing moves."""
+    def test_a_reference_left_as_is_leaves_every_other_tensor_as_is(self) -> None:
+        """Not log-scaled: nothing moves."""
         from spectramr.infrastructure.training.utils.kspace_view import (
             decompress_scored_against,
         )
 
-        ref = self._compressed(2) if not log_scaled else torch.rand(1, 4, 8, 8) * 100.0
-        pred = self._compressed(3)
-        out_ref, out = decompress_scored_against(ref, {"pred": pred}, log_scaled=log_scaled)
+        ref, pred = self._compressed(2), self._compressed(3)
+        out_ref, out = decompress_scored_against(ref, {"pred": pred}, log_scaled=False)
         assert out_ref is ref and out["pred"] is pred
+
+    def test_a_reference_that_was_never_compressed_raises(self) -> None:
+        """PLANTED: a target declared compressed past the ceiling stops the scoring."""
+        from spectramr.infrastructure.training.utils.kspace_view import (
+            decompress_scored_against,
+        )
+
+        ref = torch.rand(1, 4, 8, 8) * 100.0
+        with pytest.raises(ValueError, match="compressed-domain ceiling"):
+            decompress_scored_against(ref, {"pred": self._compressed(3)}, log_scaled=True)

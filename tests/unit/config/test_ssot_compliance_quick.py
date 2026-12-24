@@ -15,6 +15,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.unit.infrastructure.training.strategies._diffusion_source import package_files
+
 
 class TestSSOTComplianceQuick:
     """Quick SSOT compliance tests for fast feedback."""
@@ -23,7 +25,7 @@ class TestSSOTComplianceQuick:
     FIXED_FILES = [
         "src/spectramr/infrastructure/training/strategies/disentangled_strategy.py",
         "src/spectramr/infrastructure/training/strategies/mixins/metrics_mixin.py",
-        "src/spectramr/infrastructure/training/strategies/diffusion.py",
+        *package_files(),
     ]
 
     # Pattern: getattr(*.config.FIELD, ...) but NOT getattr(model, ...) or getattr(self, ...)

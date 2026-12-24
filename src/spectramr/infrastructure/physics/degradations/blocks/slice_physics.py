@@ -98,7 +98,9 @@ def convolve_along_slices(x: torch.Tensor, kernel: torch.Tensor) -> torch.Tensor
     """Convolve ``x`` ``[B, C, D, H, W]`` with ``kernel`` ``[K]`` along D, replicate-padded.
 
     The output keeps the input shape and dtype; a complex input is convolved part by part.
-    Even-length kernels put the extra tap of padding after the volume.
+    Even-length kernels put the extra tap of padding after the volume. Replicate padding makes
+    the boundary non-adjoint to the flipped kernel (dot-test error ~1e-2 to 8e-2); do not use it
+    as an adjoint in a loss or data-consistency step. Its only consumer is a forward degradation.
     """
     if x.ndim != 5:
         raise ValueError(f"x must be (B, C, D, H, W); got {tuple(x.shape)}")

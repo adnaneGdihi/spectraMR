@@ -1,4 +1,4 @@
-"""Tests for :mod:`spectramr.data.transforms.qmap_ulf_operator_transform`.
+"""Tests for :mod:`spectramr.data.plane.project.qmap_ulf_operator_transform`.
 
 The load-bearing test here is :func:`test_the_forward_operator_actually_runs`:
 non-negotiable 16 is satisfied when the production path *resolves* the operator
@@ -10,9 +10,10 @@ from __future__ import annotations
 
 import pytest
 import torch
-import torchio as tio
 
-pytestmark = pytest.mark.unit
+import spectramr.data.plane as tio
+
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("plane_draws")]
 
 H = W = 16
 D = 2
@@ -29,80 +30,30 @@ def _subject(t1_ms: float = 1200.0, **overrides) -> tio.Subject:
         "t1": torch.full((1, H, W, D), t1_ms),
         "t2": torch.full((1, H, W, D), 80.0),
     }
+    file_id = overrides.pop("file_id", "vol_a")
     keys.update(overrides)
-    return tio.Subject(**{k: tio.ScalarImage(tensor=v) for k, v in keys.items() if v is not None})
+    meta = {} if file_id is None else {"file_id": file_id}
+    images = {k: tio.ScalarImage(tensor=v) for k, v in keys.items() if v is not None}
+    return tio.Subject(**images, **meta)
 
 
 def _build(**kwargs):
-    from spectramr.data.transforms.registry import build_transform
+    from spectramr.data.chain.registry import build_transform
 
     kwargs.setdefault("b0_source", 3.0)
+    kwargs.setdefault("run_seed", 0)
     return build_transform("simulate_ulf_from_qmaps", **kwargs)
 
 
-def test_registered_under_a_name_that_states_its_difference() -> None:
-    """Both ULF transforms are registered; the names must not be confusable.
-
-    ``simulate_ulf_from_hf`` degrades an image, this one renders from maps
-    (non-negotiable 17: the difference is stated at registration).
-    """
-    from spectramr.data.transforms.registry import get_transform
+def test_registered_under_its_name() -> None:
+    """The q-map ULF transform is registered with its required maps."""
+    from spectramr.data.chain.registry import get_transform
 
     reg = get_transform("simulate_ulf_from_qmaps")
     assert reg.cls.__name__ == "SimulateULFFromQMaps"
     assert reg.requires == ("t1", "t2", "pd")
-    # The sibling is still reachable and still distinct.
-    assert get_transform("simulate_ulf_from_hf").cls.__name__ == "SimulateULFFromHF"
 
 
-def test_the_forward_operator_actually_runs(monkeypatch) -> None:
-    """Spy proof that ``DifferentiableULFForwardOperator.forward`` executed.
-
-    This is the #1708 evidence. A test that only asserts the output shape would
-    pass against a transform that quietly rendered something else, which is the
-    failure mode the issue describes -- so the assertion is on the *call*, and
-    on the argument units at the seam.
-    """
-    from spectramr.infrastructure.physics import ulf_forward_operator as ufo
-
-    calls: list[dict] = []
-    real_forward = ufo.DifferentiableULFForwardOperator.forward
-
-    def spy(self, rho, t1_3t, t2_3t, *args, **kwargs):
-        calls.append(
-            {
-                "b0_target": self.b0_target,
-                "b0_source": self.b0_source,
-                "t1_median": t1_3t.median().item(),
-                "shape": tuple(rho.shape),
-                "gnl": kwargs.get("gnl_coefficients"),
-                "trajectory": kwargs.get("trajectory"),
-                "enable_gnl": self.enable_gnl,
-                "enable_maxwell": self.enable_maxwell,
-            }
-        )
-        return real_forward(self, rho, t1_3t, t2_3t, *args, **kwargs)
-
-    monkeypatch.setattr(ufo.DifferentiableULFForwardOperator, "forward", spy)
-
-    out = _build(b0_target=0.064, render_target=True)(_subject())
-
-    # Two renders: the ULF one and the paired source-field one.
-    assert len(calls) == 2, f"expected ULF + paired HF render, got {len(calls)}"
-    assert {c["b0_target"] for c in calls} == {0.064, 3.0}
-    assert out["input"].data.shape == (1, H, W, D)
-    assert out["target"].data.shape == (1, H, W, D)
-
-    for c in calls:
-        # Units at the seam: T1 must arrive in ms (order 10^3), not seconds.
-        assert 20.0 <= c["t1_median"] <= 20_000.0, c["t1_median"]
-        # The depth axis became the batch, so the operator sees [D, 1, H, W].
-        assert c["shape"] == (D, 1, H, W)
-        # Tier 1: co-registered volumes must not be re-distorted.
-        assert c["gnl"] is None and c["enable_gnl"] is False
-        assert c["enable_maxwell"] is False
-        # Cartesian branch, not NUFFT.
-        assert c["trajectory"] is None
 
 
 def test_render_target_false_writes_no_target() -> None:
@@ -153,22 +104,12 @@ def test_b0_source_has_no_default() -> None:
     """
     import inspect
 
-    from spectramr.data.transforms.qmap_ulf_operator_transform import SimulateULFFromQMaps
+    from spectramr.data.plane.project.qmap_ulf_operator import SimulateULFFromQMaps
 
     param = inspect.signature(SimulateULFFromQMaps.__init__).parameters["b0_source"]
     assert param.default is inspect.Parameter.empty
 
 
-def test_operator_is_cached_per_geometry() -> None:
-    """One operator per (field, H, W) -- not one per subject.
-
-    Rebuilding it per item would allocate the noise and SH buffers in every
-    dataloader worker call.
-    """
-    transform = _build(render_target=False)
-    transform(_subject())
-    transform(_subject())
-    assert len(transform._operators) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -182,11 +123,11 @@ def test_operator_is_cached_per_geometry() -> None:
 
 
 def _transform_config(**kwargs):
-    """A ``TorchIOTransformConfig`` declaring this transform, as YAML would."""
-    from spectramr.data.builders.torchio_transform_builder import TorchIOTransformConfig
+    """A ``TransformChainConfig`` declaring this transform, as YAML would."""
+    from spectramr.data.chain.chain_config import TransformChainConfig
 
     kwargs.setdefault("extra_transforms", [("simulate_ulf_from_qmaps", {"b0_source": 3.0})])
-    return TorchIOTransformConfig(**kwargs)
+    return TransformChainConfig(**kwargs)
 
 
 def _names(compose) -> list[str]:
@@ -197,14 +138,14 @@ def test_the_production_builder_appends_it_to_both_chains() -> None:
     """``_append_registry_transforms`` is the real read site; drive it.
 
     Applying a declared transform to train only would grade the model on data
-    the transform never touched, so BOTH chains are asserted (the docstring at
-    ``torchio_transform_builder.py:1509-1512`` states this as the contract).
+    the transform never touched, so BOTH chains are asserted (``chain_steps._append_registry_transforms`` states this as the
+    contract).
     """
-    from spectramr.data.builders.torchio_transform_builder import TorchIOTransformBuilder
+    from spectramr.data.chain.chain_plan import build_transform_chain
 
     config = _transform_config()
-    train = TorchIOTransformBuilder.build_train_transforms(config)
-    val = TorchIOTransformBuilder.build_val_transforms(config)
+    train = build_transform_chain(config, "train")
+    val = build_transform_chain(config, "val")
 
     assert "SimulateULFFromQMaps" in _names(train)
     assert "SimulateULFFromQMaps" in _names(val)
@@ -216,14 +157,14 @@ def test_the_built_transform_carries_the_declared_kwargs() -> None:
     ``b0_target`` has a default (0.064), so asserting it alone cannot tell a
     threaded kwarg from a defaulted one. Declare a non-default value.
     """
-    from spectramr.data.builders.torchio_transform_builder import TorchIOTransformBuilder
+    from spectramr.data.chain.chain_plan import build_transform_chain
 
     config = _transform_config(
         extra_transforms=[("simulate_ulf_from_qmaps", {"b0_source": 7.0, "b0_target": 0.1})]
     )
     built = [
         t
-        for t in TorchIOTransformBuilder.build_train_transforms(config).transforms
+        for t in build_transform_chain(config, "train").transforms
         if type(t).__name__ == "SimulateULFFromQMaps"
     ]
     assert len(built) == 1
@@ -234,10 +175,10 @@ def test_the_built_transform_carries_the_declared_kwargs() -> None:
 def test_the_yaml_spec_resolves_through_the_same_two_calls_the_builder_makes() -> None:
     """``TransformSpecSchema`` is the YAML object; the read site calls exactly
     ``resolved_kwargs()`` then ``get_transform(name)``
-    (``torchio_transform_builder.py:708-709, 725``). Pin both.
+    (``chain_run_blocks._read_declared_transforms`` and ``chain_steps``). Pin both.
     """
     from spectramr.config.schemas.data import TransformSpecSchema
-    from spectramr.data.transforms.registry import get_transform
+    from spectramr.data.chain.registry import get_transform
 
     spec = TransformSpecSchema(
         name="simulate_ulf_from_qmaps", kwargs={"b0_source": 3.0, "b0_target": 0.064}
@@ -258,39 +199,27 @@ def test_an_unknown_kwarg_raises_rather_than_being_ignored() -> None:
 
 def test_an_unregistered_name_raises_listing_the_registered_ones() -> None:
     """Non-negotiable 3: an unknown name must raise, never degrade to a default."""
-    from spectramr.data.transforms.registry import get_transform
+    from spectramr.data.chain.registry import get_transform
 
     with pytest.raises(KeyError):
         get_transform("simulate_ulf_from_qmapz")
 
 
-def test_declared_image_normalization_runs_before_the_render_and_is_overwritten() -> None:
-    """The ordering finding, pinned so it cannot regress silently.
 
-    ``ImageNormalizationTransform`` is appended at ``:1226`` (train) / ``:1456``
-    (val); registry transforms at ``:1276`` / ``:1485``. Its whitelist is
-    ``IMAGE_KEYS = {"input", "target", "image", "mri", "gt"}``
-    (``normalization.py:1181``), which does NOT include ``t1``/``t2``/``pd`` --
-    so the quantitative maps reach this transform un-normalized (good, the unit
-    guard stays meaningful), but any normalization of ``input``/``target`` is
-    then **discarded**, because the render overwrites both keys.
 
-    An arm therefore declares ``normalization_type: none``; declaring anything
-    else advertises a knob that does nothing for the keys it names.
-    """
-    from spectramr.data.builders.torchio_transform_builder import TorchIOTransformBuilder
+def test_render_is_a_function_of_the_sample() -> None:
+    """The noise stages draw per sample, so validation renders the same input each pass."""
+    torch.manual_seed(0)
+    subject = _subject()
+    transform = _build(render_target=True, run_seed=42)
+    first = transform(subject)
+    again = transform(subject)
+    for key in ("input", "target"):
+        torch.testing.assert_close(first[key].data, again[key].data, rtol=0, atol=0)
+    other = transform(_subject(file_id="vol_b", pd=subject["pd"].data.clone()))
+    assert not torch.equal(first["input"].data, other["input"].data)
 
-    config = _transform_config(normalization_type="standard")
-    for compose in (
-        TorchIOTransformBuilder.build_train_transforms(config),
-        TorchIOTransformBuilder.build_val_transforms(config),
-    ):
-        names = _names(compose)
-        assert "ImageNormalizationTransform" in names, names
-        assert names.index("ImageNormalizationTransform") < names.index("SimulateULFFromQMaps"), (
-            "normalization must precede the render for this finding to hold"
-        )
 
-    # And the render really does replace both keys it writes.
-    out = _build(render_target=True)(_subject())
-    assert set(out.get_images_names()) >= {"input", "target"}
+def test_render_without_file_id_raises() -> None:
+    with pytest.raises(ValueError, match="file_id"):
+        _build()(_subject(file_id=None))

@@ -72,7 +72,7 @@ BASELINE_GOLDEN = Path(__file__).parent / "_pre_migration_weights.txt"
 #:
 #: Pinned so the set cannot GROW silently: derived from the frozen baseline, so a newly-dead
 #: arm moves the count and trips this test instead of quietly joining the list.
-EXPECTED_REVIVED = 45
+EXPECTED_REVIVED = 42
 
 
 def _arms() -> list[Path]:
@@ -113,6 +113,26 @@ REVIVED = {arm for arm, w in BASELINE.items() if all(v == 0.0 for v in w.values(
 #: Every entry cites the commit that made the change and where the decision is
 #: recorded, so the set cannot be used to wave a genuine regression through.
 SUPERSEDED: dict[str, str] = {
+    "experiments/inprogress/diffusion/experiment_47_complex_valued_latent_diffusion.yaml": (
+        "a64d88f36a -- the frozen l2 1.0 belonged to DiffusionTrainingStrategy. The arm now "
+        "trains ComplexKspaceDiffusionStrategy, which computes its epsilon objective inline "
+        "and declares an empty loss list."
+    ),
+    "experiments/inprogress/diffusion/experiment_53_rectified_flow.yaml": (
+        "0a0b7ad74f -- the frozen rectified_flow 1.0 was a declared term the old strategy "
+        "never supervised. The arm now trains FlowMatchingStrategy, which regresses the "
+        "velocity inline and declares an empty loss list."
+    ),
+    "experiments/inprogress/diffusion/experiment_87_latent_flow_matching.yaml": (
+        "180c819a0a -- the frozen l2 1.0 belonged to DiffusionTrainingStrategy. The arm now "
+        "trains GenerativeTrainingStrategy on the latent likelihood, computed inline, and "
+        "declares an empty loss list."
+    ),
+    "experiments/inprogress/multi_contrast/exp_ssl_pretrain_multi_contrast.yaml": (
+        "bb7e998c89 -- the frozen l1 10.0 never entered the contrastive objective. "
+        "MultiContrastContrastiveStrategy owns the InfoNCE term and the arm disables the "
+        "declared l1."
+    ),
     "experiments/inprogress/promoted/exp_promoted_kspace_inr.yaml": (
         "c81123411 -- the frozen l1 10.0 never reached the objective: the strategy computed "
         "a mask-weighted L1 inline (status needs_implementation). The arm now fits a SIREN "
@@ -247,7 +267,7 @@ SUPERSEDED: dict[str, str] = {
     ),
     "experiments/inprogress/kspace_filling/experiment_11_kspace_cold_diffusion_sampled.yaml": (
         "f7f5491cc -- the same conformity rewrite as experiment_11_kspace_cold_diffusion "
-        "above; this arm's axis is the full 28-step reverse trajectory."
+        "above; this arm's axis is the full 34-step reverse trajectory."
     ),
     "experiments/inprogress/kspace_filling/experiment_11_kspace_cold_diffusion_varnet.yaml": (
         "f7f5491cc -- the same conformity rewrite as experiment_11_kspace_cold_diffusion "
@@ -334,10 +354,8 @@ SUPERSEDED: dict[str, str] = {
         (
             "experiments/inprogress/geomamba_ulf/ablation/abl_no_film.yaml",
             "experiments/inprogress/geomamba_ulf/ablation/abl_no_metric_sfc.yaml",
-            "experiments/inprogress/geomamba_ulf/ablation/abl_with_unwarp.yaml",
             "experiments/inprogress/geomamba_ulf/geomamba_ulf_v0.yaml",
             "experiments/inprogress/geomamba_ulf/geomamba_ulf_v0_multicontrast.yaml",
-            "experiments/inprogress/geomamba_ulf/geomamba_ulf_v0_synthetic.yaml",
             "experiments/inprogress/geomamba_ulf/geomamba_ulf_v1_p2.yaml",
             "experiments/inprogress/geomamba_ulf/geomamba_ulf_v1_p3.yaml",
             "experiments/inprogress/geomamba_ulf/specialists/specialist_flair.yaml",
@@ -415,7 +433,6 @@ SUPERSEDED: dict[str, str] = {
             "experiments/inprogress/kspace_filling/ablations_kan_dual_domain/experiment_11_kan_ablation_mlp_gates.yaml",
             "experiments/inprogress/kspace_filling/ablations_kan_dual_domain/experiment_11_kan_ablation_no_cross.yaml",
             "experiments/inprogress/kspace_filling/ablations_kan_dual_domain/experiment_11_kan_ablation_no_csg.yaml",
-            "experiments/inprogress/kspace_filling/ablations_kan_dual_domain/experiment_11_kan_ablation_no_log_spectral.yaml",
             "experiments/inprogress/kspace_filling/ablations_kan_dual_domain/experiment_11_kan_ablation_no_sense.yaml",
             "experiments/inprogress/kspace_filling/attention_enhancements/experiment_11_attn_kan_baseline.yaml",
             "experiments/inprogress/kspace_filling/attention_enhancements/experiment_11_attn_kan_combined.yaml",
@@ -428,7 +445,6 @@ SUPERSEDED: dict[str, str] = {
             "experiments/inprogress/kspace_filling/attention_enhancements/experiment_11_attn_mlp_sparse.yaml",
             "experiments/inprogress/kspace_filling/attention_enhancements/experiment_11_attn_mlp_wavelet.yaml",
             "experiments/inprogress/kspace_filling/attention_shootout/experiment_11_attention_channel.yaml",
-            "experiments/inprogress/kspace_filling/attention_shootout/experiment_11_attention_dual_domain.yaml",
             "experiments/inprogress/kspace_filling/attention_shootout/experiment_11_attention_kan_dual_domain.yaml",
             "experiments/inprogress/kspace_filling/attention_shootout/experiment_11_attention_kan_dual_domain_smap.yaml",
             "experiments/inprogress/kspace_filling/attention_shootout/experiment_11_attention_kan_dual_domain_sparse.yaml",
@@ -453,6 +469,165 @@ SUPERSEDED: dict[str, str] = {
             "(PR #2754), and log_spectral was removed cohort-wide in b22c2ad6c (PR #3024; "
             "kspace_filling/PAPER.md, 'The loss recipe changed')."
         ),
+    ),
+    **dict.fromkeys(
+        (
+            "experiments/inprogress/sfc_conformal_2026/idea_1_adaptive_sfc_hssc.yaml",
+            "experiments/inprogress/sfc_conformal_2026/idea_5_cortical_conformal_recon.yaml",
+            "experiments/inprogress/novel_2026/idea_3_bloch_eq_03T_to_15T.yaml",
+            "experiments/inprogress/fmri_2026/idea_3_cortical_conformal_fmri.yaml",
+            "experiments/inprogress/fmri_2026/ablations/idea_3_no_curvature_regularisation.yaml",
+            "experiments/inprogress/mrf_2026/idea_1_spatiotemporal_mrf_recon.yaml",
+            "experiments/inprogress/mrf_2026/ablations/idea_1_linear_rotation_schedule.yaml",
+        ),
+        "c9c0194dee -- the frozen l1 10.0 never reached the objective: the strategy computes "
+        "its L1 inline at unit weight and did not read the list weight. The declaration "
+        "now reads 1.0, and a listed term the strategy never computed from the list "
+        "(conformal_modulus, bloch_equivariance_residual) is dropped.",
+    ),
+    **dict.fromkeys(
+        (
+            "experiments/inprogress/sfc_conformal_2026/idea_6_teichmuller_cold_diffusion.yaml",
+            "experiments/inprogress/novel_2026/idea_2_score_field_tomography.yaml",
+            "experiments/inprogress/normalizing_flows/glow_brain.yaml",
+            "experiments/inprogress/normalizing_flows/equivariant_flow_so2.yaml",
+            "experiments/inprogress/physics_driven/experiment_pinn_csm_estimation.yaml",
+        ),
+        "c9c0194dee -- the strategy owns its whole objective inline (Teichmuller weights "
+        "under training.teichmuller, joint score matching, the flow's own log-likelihood, "
+        "losses.pinn) and never read the listed entries, so the list is now empty.",
+    ),
+    "experiments/inprogress/fmri_2026/ablations/idea_2_long_echo_spacing.yaml": (
+        "6c242d474e -- the arm no longer declares the frozen l1 10.0; declared losses: "
+        "beltrami_epi_residual."
+    ),
+    "experiments/inprogress/fmri_2026/ablations/idea_4_no_cayley_chart.yaml": (
+        "28da704ea5 -- the arm no longer declares the frozen l1 10.0; declared losses: an empty "
+        "list."
+    ),
+    "experiments/inprogress/fmri_2026/idea_2_beltrami_epi_distortion.yaml": (
+        "6c242d474e -- the arm no longer declares the frozen l1 10.0; declared losses: "
+        "beltrami_epi_residual."
+    ),
+    "experiments/inprogress/mrf_2026/ablations/idea_2_extra_wide_diffusion.yaml": (
+        "c9c0194dee -- "
+        "the arm no longer declares the frozen l1 10.0; declared losses: l2."
+    ),
+    "experiments/inprogress/mrf_2026/ablations/idea_2_high_sigma_diffusion.yaml": (
+        "c9c0194dee -- "
+        "the arm no longer declares the frozen l1 10.0; declared losses: l2."
+    ),
+    "experiments/inprogress/mrf_2026/ablations/idea_4_strict_sar_bound.yaml": (
+        "5e6178b80f -- the arm no longer declares the frozen l1 10.0; declared losses: an "
+        "empty list."
+    ),
+    "experiments/inprogress/mrf_2026/idea_2_riemannian_mrf_diffusion.yaml": (
+        "c9c0194dee -- "
+        "the arm no longer declares the frozen l1 10.0; declared losses: l2."
+    ),
+    "experiments/inprogress/mrf_2026/idea_4_crlb_pulse_design.yaml": (
+        "5e6178b80f -- the arm no longer declares the frozen l1 10.0; declared losses: an "
+        "empty list."
+    ),
+    "experiments/inprogress/mrixfields2026/task1/b110_ablate_no_anchor.yaml": (
+        "72e7925c08 -- the arm no longer declares the frozen l1 10.0; declared "
+        "losses: an empty list."
+    ),
+    "experiments/inprogress/mrixfields2026/task1/b110_ablate_pin.yaml": (
+        "72e7925c08 -- the arm no longer declares the frozen l1 10.0; declared "
+        "losses: an empty list."
+    ),
+    "experiments/inprogress/mrixfields2026/task1/b110_doob_bridge.yaml": (
+        "72e7925c08 -- the arm no longer declares the frozen l1 10.0; declared "
+        "losses: an empty list."
+    ),
+    "experiments/inprogress/mrixfields2026/task1/b110_ilvr_anchor.yaml": (
+        "72e7925c08 -- the arm no longer declares the frozen l1 10.0; declared "
+        "losses: an empty list."
+    ),
+    "experiments/inprogress/mrixfields2026/task1/b17_dice_risk_calibration.yaml": (
+        "72e7925c08 -- the arm no longer declares the frozen l1 10.0; declared "
+        "losses: l2."
+    ),
+    "experiments/inprogress/mrixfields2026/task2/b22_ablate_likelihood.yaml": (
+        "72e7925c08 -- the arm no longer declares the frozen l1 10.0; declared "
+        "losses: an empty list."
+    ),
+    "experiments/inprogress/mrixfields2026/task2/b22_ulf_dps.yaml": (
+        "72e7925c08 -- the arm no longer declares the frozen l1 10.0; declared "
+        "losses: an empty list."
+    ),
+    "experiments/inprogress/mrixfields2026/task2/b24_ablate_singlestep.yaml": (
+        "72e7925c08 -- the arm no longer declares the frozen l1 10.0; declared "
+        "losses: an empty list."
+    ),
+    "experiments/inprogress/mrixfields2026/task2/b24_field_cold_diffusion.yaml": (
+        "72e7925c08 -- the arm no longer declares the frozen l1 10.0; declared "
+        "losses: an empty list."
+    ),
+    "experiments/inprogress/mrixfields2026/task2/b24_field_cold_diffusion_contrast.yaml": (
+        "72e7925c08 -- the arm no longer declares the frozen l1 10.0; declared "
+        "losses: an empty list."
+    ),
+    "experiments/inprogress/mrixfields2026/task2/b27_wiener_refiner.yaml": (
+        "72e7925c08 -- the arm no longer declares the frozen l1 10.0; declared "
+        "losses: an empty list."
+    ),
+    "experiments/inprogress/mrixfields2026/task2/b27_wiener_refiner_ablate.yaml": (
+        "72e7925c08 -- the arm no longer declares the frozen l1 10.0; declared "
+        "losses: an empty list."
+    ),
+    "experiments/inprogress/mrixfields2026/task3/b35_ablate_guidance.yaml": (
+        "72e7925c08 -- the arm no longer declares the frozen l1 10.0; declared "
+        "losses: an empty list."
+    ),
+    "experiments/inprogress/mrixfields2026/task3/b35_field_cfg.yaml": (
+        "72e7925c08 -- the arm no longer declares the frozen l1 10.0; declared "
+        "losses: an empty list."
+    ),
+    "experiments/inprogress/privileged/exp_privileged_learning.yaml": (
+        "c9c0194dee -- "
+        "the arm no longer declares the frozen l1 10.0; declared losses: an empty list."
+    ),
+    "experiments/inprogress/sfc_conformal_2026/idea_2_conformal_diffusion_recon.yaml": (
+        "c9c0194dee -- "
+        "the arm no longer declares the frozen l1 10.0; declared losses: l2."
+    ),
+    "experiments/inprogress/spec_tasks/task_method_iii_privileged.yaml": (
+        "c9c0194dee -- "
+        "the arm no longer declares the frozen l1 10.0; declared losses: an empty list."
+    ),
+    "experiments/inprogress/ulf_paired_restoration/ulf_paired_b22_ablate_likelihood.yaml": (
+        "72e7925c08 -- copy of the mrixfields2026 arm b22_ablate_likelihood.yaml, which that commit "
+        "stripped of its frozen l1 10.0; declared losses: an empty list."
+    ),
+    "experiments/inprogress/ulf_paired_restoration/ulf_paired_b22_ulf_dps.yaml": (
+        "72e7925c08 -- copy of the mrixfields2026 arm b22_ulf_dps.yaml, which that commit "
+        "stripped of its frozen l1 10.0; declared losses: an empty list."
+    ),
+    "experiments/inprogress/ulf_paired_restoration/ulf_paired_b24_ablate_singlestep.yaml": (
+        "72e7925c08 -- copy of the mrixfields2026 arm b24_ablate_singlestep.yaml, which that commit "
+        "stripped of its frozen l1 10.0; declared losses: an empty list."
+    ),
+    "experiments/inprogress/ulf_paired_restoration/ulf_paired_b24_field_cold_diffusion.yaml": (
+        "72e7925c08 -- copy of the mrixfields2026 arm b24_field_cold_diffusion.yaml, which that commit "
+        "stripped of its frozen l1 10.0; declared losses: an empty list."
+    ),
+    "experiments/inprogress/ulf_paired_restoration/ulf_paired_b24_field_cold_diffusion_contrast.yaml": (
+        "72e7925c08 -- copy of the mrixfields2026 arm b24_field_cold_diffusion_contrast.yaml, which that commit "
+        "stripped of its frozen l1 10.0; declared losses: an empty list."
+    ),
+    "experiments/inprogress/ulf_paired_restoration/ulf_paired_b27_wiener_refiner.yaml": (
+        "72e7925c08 -- copy of the mrixfields2026 arm b27_wiener_refiner.yaml, which that commit "
+        "stripped of its frozen l1 10.0; declared losses: an empty list."
+    ),
+    "experiments/inprogress/ulf_paired_restoration/ulf_paired_b27_wiener_refiner_ablate.yaml": (
+        "72e7925c08 -- copy of the mrixfields2026 arm b27_wiener_refiner_ablate.yaml, which that commit "
+        "stripped of its frozen l1 10.0; declared losses: an empty list."
+    ),
+    "experiments/inprogress/vf/exp_vf_07_lowrank_temporal_subspace_v2.yaml": (
+        "28da704ea5 -- the arm no longer declares the frozen l1 10.0; declared losses: "
+        "complex_mse, ssim, hfen."
     ),
 }
 
@@ -584,10 +759,10 @@ def test_folding_strategy_set_matches_the_source() -> None:
 
     fold_names = {"_apply_builder_image_losses", "fold_builder_image_losses"}
 
-    def calls_fold(cls: type) -> bool:
+    def _source_calls_fold(source: str, called: set[str] | None = None) -> bool:
         try:
-            tree = ast.parse(textwrap.dedent(inspect.getsource(cls)))
-        except (OSError, TypeError, SyntaxError):
+            tree = ast.parse(textwrap.dedent(source))
+        except SyntaxError:
             return False
         for node in ast.walk(tree):
             if not isinstance(node, ast.FunctionDef):
@@ -603,6 +778,34 @@ def test_folding_strategy_set_matches_the_source() -> None:
                 name = fn.attr if isinstance(fn, ast.Attribute) else getattr(fn, "id", None)
                 if name in fold_names:
                     return True
+                if called is not None and name:
+                    called.add(name)
+        return False
+
+    def calls_fold(cls: type) -> bool:
+        try:
+            source = inspect.getsource(cls)
+        except (OSError, TypeError):
+            return False
+        called: set[str] = set()
+        if _source_calls_fold(source, called):
+            return True
+        # A split strategy keeps its step bodies in a sibling ``*_steps`` module and calls
+        # them from the class, so follow one hop to a same-package function.
+        module = inspect.getmodule(cls)
+        package = module.__name__.rpartition(".")[0]
+        for name in called:
+            fn = getattr(module, name, None)
+            if (
+                inspect.isfunction(fn)
+                and fn.__module__ != module.__name__
+                and fn.__module__.rpartition(".")[0] == package
+            ):
+                try:
+                    if _source_calls_fold(inspect.getsource(fn)):
+                        return True
+                except (OSError, TypeError):
+                    continue
         return False
 
     derived = set()

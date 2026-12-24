@@ -22,11 +22,10 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 try:
-    from safetensors import safe_open
+    import safetensors  # noqa: F401
 
     HAVE_SAFETENSORS = True
 except ImportError:
-    safe_open = None
     HAVE_SAFETENSORS = False
     logger.info("safetensors is not installed; the weight-space figures are unavailable")
 
@@ -93,12 +92,16 @@ def sample_weights(
 
 @functools.lru_cache(maxsize=256)
 def _sample(path: str, n_elements: int, group_depth: int) -> WeightSample:
+    from spectramr.infrastructure.checkpointing.codecs.safetensors_codec import (
+        open_checkpoint_tensors,
+    )
+
     values: list[np.ndarray] = []
     groups: list[np.ndarray] = []
     names: dict[str, int] = {}
-    with safe_open(str(path), framework="pt", device="cpu") as handle:
+    with open_checkpoint_tensors(path) as handle:
         entries = []
-        for key in handle.keys():  # noqa: SIM118 - safe_open handles are not iterable
+        for key in handle.keys():  # noqa: SIM118 - the handle is not iterable
             _, _, param = key.partition(":")
             sl = handle.get_slice(key)
             if param.startswith(_MODEL_PREFIX) and sl.get_dtype() in _FLOAT_DTYPES:

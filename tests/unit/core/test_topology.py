@@ -111,8 +111,12 @@ def test_local_world_size_prefers_torchrun_then_slurm_then_world_size():
 
 
 def test_local_rank_falls_back_to_slurm_localid_then_arithmetic():
-    assert _resolve({"WORLD_SIZE": "4", "RANK": "3", "SLURM_LOCALID": "1",
-                     "LOCAL_WORLD_SIZE": "2"}).local_rank == 1
+    assert (
+        _resolve(
+            {"WORLD_SIZE": "4", "RANK": "3", "SLURM_LOCALID": "1", "LOCAL_WORLD_SIZE": "2"}
+        ).local_rank
+        == 1
+    )
     t = _resolve({"WORLD_SIZE": "4", "RANK": "3", "LOCAL_WORLD_SIZE": "2"})
     assert t.local_rank == 1 and t.sources["local_rank"] == "derived:rank%local"
 
@@ -132,13 +136,25 @@ def test_slurm_nnodes_outranks_the_derived_division():
 @pytest.mark.parametrize(
     ("env", "exists", "expected", "source"),
     [
-        ({"SPECTRAMR_LAUNCH_BACKEND": "slurm"}, lambda p: False, "slurm",
-         "env:SPECTRAMR_LAUNCH_BACKEND"),
+        (
+            {"SPECTRAMR_LAUNCH_BACKEND": "slurm"},
+            lambda p: False,
+            "slurm",
+            "env:SPECTRAMR_LAUNCH_BACKEND",
+        ),
         ({"SLURM_JOB_ID": "1"}, lambda p: False, "slurm", "env:SLURM_JOB_ID"),
-        ({"APPTAINER_CONTAINER": "/x.sif"}, lambda p: False, "apptainer",
-         "env:APPTAINER_CONTAINER"),
-        ({"SINGULARITY_CONTAINER": "/x.sif"}, lambda p: False, "apptainer",
-         "env:SINGULARITY_CONTAINER"),
+        (
+            {"APPTAINER_CONTAINER": "/x.sif"},
+            lambda p: False,
+            "apptainer",
+            "env:APPTAINER_CONTAINER",
+        ),
+        (
+            {"SINGULARITY_CONTAINER": "/x.sif"},
+            lambda p: False,
+            "apptainer",
+            "env:SINGULARITY_CONTAINER",
+        ),
         ({}, lambda p: p == "/.dockerenv", "docker", "probe:/.dockerenv"),
         ({}, lambda p: False, "local", "default"),
     ],
@@ -220,10 +236,10 @@ def test_unprobeable_cpus_raise_on_the_decision_path_but_not_on_the_report():
 
 
 def test_to_dict_carries_the_derived_predicates_and_sources():
-    rec = _resolve({"WORLD_SIZE": "4", "LOCAL_WORLD_SIZE": "4", "RANK": "1",
-                    "LOCAL_RANK": "1"}).to_dict()
-    for key in ("is_distributed", "is_rank_zero", "is_local_rank_zero",
-                "cpus_per_rank", "sources"):
+    rec = _resolve(
+        {"WORLD_SIZE": "4", "LOCAL_WORLD_SIZE": "4", "RANK": "1", "LOCAL_RANK": "1"}
+    ).to_dict()
+    for key in ("is_distributed", "is_rank_zero", "is_local_rank_zero", "cpus_per_rank", "sources"):
         assert key in rec
     assert rec["sources"]["cpus_on_node"] == "probe:cpu_resources.usable_cores"
 
@@ -408,3 +424,114 @@ def test_the_topology_and_the_console_gate_agree_on_every_launch(monkeypatch):
         for name, value in environ.items():
             monkeypatch.setenv(name, value)
         assert env.distributed_rank() == resolve_rank(environ)[0]
+
+
+class TestWorldSizeRule:
+    """One rule for how many ranks the job has, shared by the topology and its readers."""
+
+    @pytest.mark.parametrize("env", [{}, {"WORLD_SIZE": ""}, {"WORLD_SIZE": "  "}])
+    def test_undeclared_or_blank_is_a_single_process(self, env) -> None:
+        from spectramr.core.topology import resolve_world_size
+
+        assert resolve_world_size(env) == (1, "default")
+
+    def test_a_declared_world_size_is_read_with_its_source(self) -> None:
+        from spectramr.core.topology import resolve_world_size
+
+        assert resolve_world_size({"WORLD_SIZE": " 4 "}) == (4, "env:WORLD_SIZE")
+
+    @pytest.mark.parametrize("raw", ["abc", "1.5", "-2", "0"])
+    def test_a_malformed_or_non_positive_world_size_raises(self, raw) -> None:
+        from spectramr.core.topology import TopologyResolutionError, resolve_world_size
+
+        with pytest.raises(TopologyResolutionError, match="WORLD_SIZE"):
+            resolve_world_size({"WORLD_SIZE": raw})
+
+    def test_the_topology_uses_the_same_rule_and_stamps_its_source(self) -> None:
+        topo = _resolve({"WORLD_SIZE": "4", "RANK": "1", "LOCAL_WORLD_SIZE": "4"})
+        assert (topo.world_size, topo.sources["world_size"]) == (4, "env:WORLD_SIZE")
+        assert _resolve({}).sources["world_size"] == "default"
+
+
+class TestDeclaredNodeCount:
+    def test_a_declared_node_count_of_zero_raises_instead_of_being_ignored(self) -> None:
+        from spectramr.core.topology import TopologyResolutionError
+
+        with pytest.raises(TopologyResolutionError, match="SLURM_NNODES=0"):
+            _resolve({"WORLD_SIZE": "2", "LOCAL_WORLD_SIZE": "1", "SLURM_NNODES": "0"})
+
+    def test_a_valid_declared_node_count_still_outranks_the_derived_one(self) -> None:
+        topo = _resolve({"WORLD_SIZE": "4", "LOCAL_WORLD_SIZE": "2", "SLURM_NNODES": "2"})
+        assert (topo.num_nodes, topo.sources["num_nodes"]) == (2, "env:SLURM_NNODES")
+
+
+class TestRanksPerNodeRules:
+    """The three rules ``setup_distributed``, the launch refusal and the topology share."""
+
+    def test_local_world_size_prefers_torchrun_then_srun_then_the_whole_world(self) -> None:
+        from spectramr.core.topology import resolve_local_world_size
+
+        both = {"LOCAL_WORLD_SIZE": "4", "SLURM_NTASKS_PER_NODE": "2"}
+        assert resolve_local_world_size(both, 8) == (4, "env:LOCAL_WORLD_SIZE")
+        assert resolve_local_world_size({"SLURM_NTASKS_PER_NODE": "2"}, 8) == (
+            2,
+            "env:SLURM_NTASKS_PER_NODE",
+        )
+        assert resolve_local_world_size({}, 8) == (8, "derived:world_size")
+
+    @pytest.mark.parametrize(("raw", "world"), [("0", 4), ("5", 4), ("x", 4)])
+    def test_local_world_size_refuses_an_impossible_value(self, raw, world) -> None:
+        from spectramr.core.topology import TopologyResolutionError, resolve_local_world_size
+
+        with pytest.raises(TopologyResolutionError):
+            resolve_local_world_size({"LOCAL_WORLD_SIZE": raw}, world)
+
+    def test_local_rank_prefers_local_rank_then_slurm_localid_then_modulo(self) -> None:
+        from spectramr.core.topology import resolve_local_rank
+
+        assert resolve_local_rank({"LOCAL_RANK": "1", "SLURM_LOCALID": "0"}, 3, 2) == (
+            1,
+            "env:LOCAL_RANK",
+        )
+        assert resolve_local_rank({"SLURM_LOCALID": "0"}, 3, 2) == (0, "env:SLURM_LOCALID")
+        assert resolve_local_rank({}, 3, 2) == (1, "derived:rank%local")
+
+    def test_the_global_rank_is_not_the_local_rank_on_a_second_node(self) -> None:
+        """Rank 3 of a 2 x 2 job is local rank 1; a private rule that fell back to the global
+        rank returned 3 and named a GPU that does not exist."""
+        from spectramr.core.topology import resolve_local_rank
+
+        assert resolve_local_rank({}, 3, 2)[0] == 1
+
+    def test_local_rank_outside_its_node_raises(self) -> None:
+        from spectramr.core.topology import TopologyResolutionError, resolve_local_rank
+
+        with pytest.raises(TopologyResolutionError, match="outside local_world_size=2"):
+            resolve_local_rank({"LOCAL_RANK": "2"}, 2, 2)
+
+    def test_a_hand_rolled_two_by_two_srun_agrees_with_the_topology(self) -> None:
+        """The launch refusal and provenance must read one node shape from the same environment."""
+        from spectramr.core.topology import (
+            resolve_local_world_size,
+            resolve_num_nodes,
+        )
+
+        env = {"WORLD_SIZE": "4", "RANK": "3", "SLURM_NTASKS_PER_NODE": "2", "SLURM_NNODES": "2"}
+        lws, _ = resolve_local_world_size(env, 4)
+        assert (lws, resolve_num_nodes(env, 4, lws)[0]) == (2, 2)
+        topo = _resolve(env)
+        assert (topo.local_world_size, topo.num_nodes) == (2, 2)
+
+    def test_num_nodes_is_derived_unless_declared(self) -> None:
+        from spectramr.core.topology import resolve_num_nodes
+
+        assert resolve_num_nodes({}, 8, 4) == (2, "derived:world/local")
+        assert resolve_num_nodes({"SLURM_NNODES": "2"}, 8, 4) == (2, "env:SLURM_NNODES")
+
+
+def test_srun_ranks_do_not_divide_a_per_task_grant_again():
+    """``srun -n4 -c8``: each rank already holds 8 cores; torchrun ranks share one task's 32."""
+    srun = {"WORLD_SIZE": "4", "SLURM_NTASKS_PER_NODE": "4", "SLURM_CPUS_PER_TASK": "8"}
+    assert _resolve(srun, cores=8).cpus_per_rank == 8
+    torchrun = {"WORLD_SIZE": "4", "LOCAL_WORLD_SIZE": "4", "SLURM_CPUS_PER_TASK": "32"}
+    assert _resolve(torchrun, cores=32).cpus_per_rank == 8

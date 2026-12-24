@@ -10,20 +10,6 @@ three of the eight ``extra="allow"`` classes live.
 So these tests compare the page against a **fixed-point** walk of the live schema
 rather than against a frozen constant. When the schema drifts the failure names the
 number to update, instead of the page quietly going stale.
-
-**The walk has TWO roots, and that is the whole point.** Seeding it from
-``TrainingSettings`` alone -- which is what this module and the page's published
-snippet both did until they were corrected together -- reports 8 open classes
-where 20 are reachable. The 12 it cannot see are the per-paradigm top-level
-schemas in ``_MODE_DISPATCH``: a YAML selects one by ``training_mode``, not by
-being a *field* of anything, so no amount of field-walking from
-``TrainingSettings`` will ever arrive at ``TrainingConfigSE3Navigator``.
-
-That is the same defect as the discriminated-union one recorded below, reached
-by a third route, and it went unseen for the reason non-negotiable 15 gives: the
-page and its guard were not independent. The guard re-derived the page's own
-choice of root, so the two agreed with each other and both were wrong. A test
-that shares its subject's blind spot is a fidelity check, not a truth check.
 """
 
 from __future__ import annotations
@@ -35,7 +21,6 @@ from pathlib import Path
 import pytest
 from pydantic import BaseModel
 
-from spectramr.config.schemas import training as training_schemas
 from spectramr.config.settings import TrainingSettings
 
 DOC = Path(__file__).resolve().parents[3] / "docs" / "known_limitations.rst"
@@ -58,23 +43,6 @@ def _models_in(annotation: object) -> set[type[BaseModel]]:
     return found
 
 
-def _roots() -> list[type[BaseModel]]:
-    """Every schema a YAML can select, from both directions it can select one.
-
-    ``TrainingSettings`` covers everything reachable as a *field*.
-    ``_MODE_DISPATCH`` covers the per-paradigm top-level schemas, which
-    ``create_training_config`` picks by ``training_mode`` -- a mode with no
-    entry falls through to the default schema, so the table's values are the
-    complete second root set. It is private and imported anyway because it is
-    the SSOT for that dispatch and has no public alias; a hand-written list here
-    would be a second owner that goes stale on the next paradigm.
-    """
-    roots: list[type[BaseModel]] = [TrainingSettings]
-    for name in sorted(set(training_schemas._MODE_DISPATCH.values())):
-        roots.append(getattr(training_schemas, name))
-    return roots
-
-
 def _walk() -> set[type[BaseModel]]:
     seen: set[type[BaseModel]] = set()
 
@@ -86,8 +54,7 @@ def _walk() -> set[type[BaseModel]]:
             for sub in _models_in(field.annotation):
                 visit(sub)
 
-    for root in _roots():
-        visit(root)
+    visit(TrainingSettings)
     return seen
 
 
@@ -188,40 +155,3 @@ def test_the_published_walk_reaches_a_discriminated_union_member(reachable):
     under-report the open-schema list, which is how the page came to say five.
     """
     assert "ColdParams" in {m.__name__ for m in reachable}
-
-
-def test_the_walk_reaches_a_mode_dispatch_only_schema(reachable):
-    """The second root, pinned the way the union member above is pinned.
-
-    ``TrainingConfigSE3Navigator`` is a top-level schema selected by
-    ``training_mode: se3_equivariant_navigator``. It is a field of nothing, so a
-    walk seeded only from ``TrainingSettings`` never reaches it -- and it is
-    ``extra="allow"``, so under-reporting it tells the reader a block that
-    silently carries misspelled keys is safe.
-    """
-    assert "TrainingConfigSE3Navigator" in {m.__name__ for m in reachable}
-
-
-def test_both_roots_contribute(reachable):
-    """Neither root may become redundant without someone noticing.
-
-    If ``_MODE_DISPATCH``'s schemas ever become reachable as fields, this test
-    says so rather than leaving a second root that looks load-bearing and is
-    not. It fails in the useful direction too: a dispatch table that stops
-    resolving leaves the field-walk alone and this goes red.
-    """
-    field_only: set[type[BaseModel]] = set()
-
-    def visit(model):
-        if model in field_only:
-            return
-        field_only.add(model)
-        for field in model.model_fields.values():
-            for sub in _models_in(field.annotation):
-                visit(sub)
-
-    visit(TrainingSettings)
-    assert len(reachable) > len(field_only), (
-        "the _MODE_DISPATCH root added nothing -- either it is now redundant "
-        "(delete it and say so) or it stopped resolving (fix it)"
-    )

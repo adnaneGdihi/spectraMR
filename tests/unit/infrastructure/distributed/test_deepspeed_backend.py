@@ -225,7 +225,9 @@ class _FakeStepEngine:
         bf16=False,
         module_grads=(),
         averaged=None,
+        offload=False,
     ):
+        self._offload = offload
         self.calls = calls if calls is not None else []
         self._boundary = boundary
         self._stage = stage
@@ -235,9 +237,9 @@ class _FakeStepEngine:
         self.module = SimpleNamespace(
             parameters=lambda: [SimpleNamespace(grad=g) for g in module_grads]
         )
-        self.optimizer = (
-            SimpleNamespace(averaged_gradients=averaged) if averaged is not None else object()
-        )
+        self.optimizer = SimpleNamespace()
+        if averaged is not None:
+            self.optimizer.averaged_gradients = averaged
 
     def backward(self, loss):
         self.calls.append("backward")
@@ -250,6 +252,9 @@ class _FakeStepEngine:
 
     def zero_optimization_stage(self):
         return self._stage
+
+    def zero_use_cpu_optimizer(self):
+        return self._offload
 
     def fp16_enabled(self):
         return self._fp16
@@ -274,9 +279,13 @@ class TestFp32NonFiniteGradientCheck:
     @pytest.mark.parametrize("bad", [float("nan"), float("inf")])
     def test_planted_nonfinite_gradient_at_the_boundary_raises_before_step(self, bad) -> None:
         engine = _FakeStepEngine(module_grads=[torch.tensor([1.0, bad])])
-        with pytest.raises(RuntimeError, match="Non-finite gradient at optimizer step 7"):
+        with pytest.raises(RuntimeError, match="Non-finite gradient at optimizer step 7") as info:
             self._run(engine)
         assert engine.calls == ["backward"], "the step must never run on a NaN gradient"
+        # Rank-agreed, so the training loop stops on it as a divergence on every rank.
+        from spectramr.domain.exceptions import ModelDivergenceError
+
+        assert isinstance(info.value, ModelDivergenceError)
 
     def test_planted_nonfinite_zero_stage_partition_raises(self) -> None:
         engine = _FakeStepEngine(stage=2, averaged={0: [torch.tensor([0.5, float("nan")])]})
@@ -288,6 +297,15 @@ class TestFp32NonFiniteGradientCheck:
         engine = _FakeStepEngine(module_grads=[torch.tensor([1.0, -2.0, 3.0])])
         self._run(engine)
         assert engine.calls == ["backward", "step"]
+
+    def test_the_step_records_the_pre_clip_gradient_norm(self) -> None:
+        engine = _FakeStepEngine(module_grads=[torch.tensor([1.0, -2.0]), torch.tensor([3.0])])
+        policy = DeepSpeedStepPolicy()
+        optimizer = object()
+        policy.register(optimizer, engine)
+        assert policy.last_pre_clip_grad_norm is None
+        policy.backward_and_step(torch.tensor(1.0), optimizer)
+        assert policy.last_pre_clip_grad_norm.item() == pytest.approx(14.0**0.5)
 
     def test_a_non_boundary_micro_batch_is_not_checked(self) -> None:
         """One host read per optimizer step, not per micro-batch."""
@@ -312,6 +330,34 @@ class TestFp32NonFiniteGradientCheck:
     def test_no_gradients_at_the_boundary_raises_rather_than_passing(self) -> None:
         engine = _FakeStepEngine(module_grads=[None])
         with pytest.raises(RuntimeError, match="found no gradients"):
+            self._run(engine)
+        assert engine.calls == ["backward"]
+
+    @pytest.mark.parametrize(
+        ("stage", "name"),
+        [(3, "fp32_partitioned_groups_flat"), (2, "single_partition_of_fp32_groups")],
+        ids=["zero3", "zero2"],
+    )
+    @pytest.mark.parametrize("bad", [False, True])
+    def test_an_offloaded_optimizer_is_checked_on_its_cpu_partitions(self, stage, name, bad) -> None:
+        """The CPU step reads its own partitions; clean ``averaged_gradients`` prove nothing."""
+        from spectramr.domain.exceptions import NonFiniteGradientError
+
+        engine = _FakeStepEngine(stage=stage, averaged={0: [torch.ones(2)]}, offload=True)
+        grad = torch.tensor([1.0, float("nan") if bad else 2.0])
+        setattr(engine.optimizer, name, [SimpleNamespace(grad=grad)])
+        if bad:
+            with pytest.raises(NonFiniteGradientError):
+                self._run(engine)
+        else:
+            self._run(engine)
+        assert engine.calls == (["backward"] if bad else ["backward", "step"])
+
+    def test_a_partition_swapped_to_nvme_raises_rather_than_passing(self) -> None:
+        engine = _FakeStepEngine(stage=3, averaged={}, offload=True)
+        parts = [SimpleNamespace(grad=torch.ones(2)), SimpleNamespace(grad=None)]
+        engine.optimizer.fp32_partitioned_groups_flat = parts
+        with pytest.raises(RuntimeError, match="NVMe"):
             self._run(engine)
         assert engine.calls == ["backward"]
 
@@ -533,7 +579,19 @@ class TestRealDeepSpeedParserAcceptsIt:
     a key DeepSpeed renamed or a nesting level we guessed wrong.
     """
 
-    def test_zero3_deepcompile_zenflow_parses(self) -> None:
+    def test_zero3_deepcompile_parses(self) -> None:
+        pytest.importorskip("deepspeed")
+        from deepspeed.runtime.config import DeepSpeedConfig
+
+        cfg = build_deepspeed_config(
+            _settings(zero_stage=3, compile={"enabled": True, "passes": ["z3"]})
+        )
+        parsed = DeepSpeedConfig(cfg)
+        assert parsed.zero_config.stage == 3
+        assert parsed.compile_config.deepcompile is True
+        assert parsed.compile_config.passes == ["z3"]
+
+    def test_zero3_zenflow_parses(self) -> None:
         pytest.importorskip("deepspeed")
         from deepspeed.runtime.config import DeepSpeedConfig
 
@@ -542,7 +600,6 @@ class TestRealDeepSpeedParserAcceptsIt:
                 zero_stage=3,
                 accum=4,
                 offload_optimizer="cpu",
-                compile={"enabled": True, "passes": ["z3"]},
                 zenflow={
                     "enabled": True,
                     "select_strategy": "step",
@@ -552,9 +609,6 @@ class TestRealDeepSpeedParserAcceptsIt:
             )
         )
         parsed = DeepSpeedConfig(cfg)
-        assert parsed.zero_config.stage == 3
-        assert parsed.compile_config.deepcompile is True
-        assert parsed.compile_config.passes == ["z3"]
         assert parsed.zero_config.zenflow is not None
         assert parsed.zero_config.zenflow.update_interval == 4
 
@@ -568,6 +622,14 @@ class TestRealDeepSpeedParserAcceptsIt:
         assert parsed.compile_config.deepcompile is False
 
 
+@pytest.fixture
+def dc_op_builds(monkeypatch):
+    import spectramr.infrastructure.distributed.deepspeed_backend.runtime_deepcompile as dc_mod
+
+    monkeypatch.setattr(dc_mod, "deepcompile_op_build_error", lambda: None)
+
+
+@pytest.mark.usefixtures("dc_op_builds")
 class TestEngineCompileIsActuallyCalled:
     """Rendering ``deepcompile: true`` is HALF the wiring.
 
@@ -624,6 +686,7 @@ class TestEngineCompileIsActuallyCalled:
             )
 
 
+@pytest.mark.usefixtures("dc_op_builds")
 class TestDeepCompileGpuFamilyGate:
     """Planted violations (LM-16): DeepCompile lowers through Inductor, so a P100
     rank must be refused before ``deepspeed.initialize`` rather than at step 1."""
@@ -633,6 +696,7 @@ class TestDeepCompileGpuFamilyGate:
 
         import spectramr.core.device_capabilities as dc
         import spectramr.infrastructure.distributed.deepspeed_backend.runtime as rt
+        import spectramr.infrastructure.distributed.deepspeed_backend.runtime_deepcompile as dc_mod
 
         calls = []
         fake_ds = SimpleNamespace(
@@ -640,7 +704,9 @@ class TestDeepCompileGpuFamilyGate:
             or (TestEngineCompileIsActuallyCalled._FakeEngine(), "opt", None, "sched")
         )
         monkeypatch.setattr(rt, "require_deepspeed", lambda: fake_ds)
-        monkeypatch.setattr(rt, "_deepcompile_device", lambda model: torch.device("cuda", 0))
+        monkeypatch.setattr(
+            dc_mod, "_deepcompile_device", lambda model: torch.device("cuda", 0)
+        )
         monkeypatch.setattr(dc, "capability_of_device", lambda device: capability)
         import spectramr.core.compile_capability as cc
 
@@ -728,11 +794,10 @@ class TestEveryRenderedConfigSurvivesTheRealParser:
                 },
             ),
             (
-                "the full stack",
+                "zenflow every knob",
                 {
                     "zero_stage": 3,
                     "offload_optimizer": "cpu",
-                    "compile": {"enabled": True, "passes": ["z3"]},
                     "zenflow": {
                         "enabled": True,
                         "select_strategy": "step",

@@ -54,7 +54,7 @@ def _one_group():
 
 
 def _two_groups():
-    from spectramr.data.datasets.contrast_grid import discover_m4raw_grid
+    from spectramr.data.index.contrast_grid import discover_m4raw_grid
 
     # The stem grouper capped at 2 x 1 returned one subject's two contrasts (C3).
     grid = discover_m4raw_grid(_DATA_DIR, max_subjects=2, max_contrasts=1, allow_incomplete=True)
@@ -72,8 +72,8 @@ def test_each_subject_is_graded_against_its_own_reference():
     # invariant the fix relies on: a subject matches its OWN clean reference and
     # NOT another subject's, so the reference choice is load-bearing and must be
     # per-subject.
-    from spectramr.cli.app import _resolve_device
     from scripts.sim2rank.ground_truth import synthesize_pseudo_gt
+    from spectramr.cli.commands._shared import _resolve_device
 
     # ``"cpu"``, not ``"auto"``. sim2rank's canonical execution backend IS
     # CPU -- a documented, explicit exception to the accelerated-run contract
@@ -103,12 +103,12 @@ def test_each_subject_is_graded_against_its_own_reference():
 
 
 def test_native_path_uses_real_phase_and_coils():
-    from spectramr.cli.app import _resolve_device
-    from spectramr.infrastructure.physics.coil_sensitivity import coil_combine_sense
     from scripts.sim2rank.degradation import DegradationSweep
     from scripts.sim2rank.engine import Sim2RankEngine
     from scripts.sim2rank.ground_truth import synthesize_pseudo_gt
     from scripts.sim2rank.metrics_list import METRIC_SPECS
+    from spectramr.cli.commands._shared import _resolve_device
+    from spectramr.infrastructure.physics.coil_sensitivity import coil_combine_sense
 
     # ``"cpu"``, not ``"auto"``. sim2rank's canonical execution backend IS
     # CPU -- a documented, explicit exception to the accelerated-run contract

@@ -29,7 +29,7 @@ from spectramr.core.metrics.meta_evaluation import (
 from spectramr.core.metrics.meta_evaluation.simulator import (
     degrade_gamma,
     degrade_gaussian_noise,
-    degrade_rician_noise,
+    degrade_rician_noise_std_scaled,
 )
 from spectramr.core.metrics.meta_evaluation.tables import (
     write_all_tables,
@@ -58,7 +58,7 @@ def test_gaussian_noise_floor_keeps_noise_on_constant_input() -> None:
 def test_rician_noise_floor_keeps_noise_on_constant_input() -> None:
     flat = torch.full((1, 16, 16), 0.5)
     gen = torch.Generator().manual_seed(0)
-    out = degrade_rician_noise(flat, theta=1.0, generator=gen)
+    out = degrade_rician_noise_std_scaled(flat, theta=1.0, generator=gen)
     # Rician is biased upward; abs-residual is non-zero regardless of sign.
     assert (out - flat).abs().max().item() > 0.0
 

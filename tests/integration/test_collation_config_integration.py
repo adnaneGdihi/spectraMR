@@ -93,8 +93,9 @@ class TestConfigWithCollation:
         """enable_slab_mode should work with collation config"""
         config_content = BASE_CONFIG.format(
             dataset_type="nifti",
-            extra_data="""enable_slab_mode: true
-  patch_size: [256, 256, 1]
+            extra_data="""sampling:
+    enable_slab_mode: true
+    patch_size: [256, 256, 1]
   collation:
     strategy: null""",
         )
@@ -176,10 +177,8 @@ class TestMultipleConfigs:
 
     @pytest.mark.parametrize(
         "strategy",
-        # "universal" removed 2026-08-09: the schema Literal advertised a
-        # strategy CollateStrategyFactory cannot build. "physics" is a real
-        # one, so this still parametrises over six.
-        ["image", "robust", "physics", "slab", "graph", "sequence"],
+        # The strategies that can stack kspace; load refuses the rest, as the loader build does.
+        ["image", "robust", "physics", "slab"],
     )
     def test_strategy_parses_independently(self, tmp_path, strategy):
         """Each strategy should parse independently"""

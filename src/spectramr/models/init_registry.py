@@ -94,9 +94,9 @@ def _discover_model_plugins() -> None:
     the early-return path -- because whether a plugin is discoverable must not
     depend on whether something else already triggered the walk.
     """
-    from spectramr.plugins import discover_plugins
+    from spectramr.plugins import MODEL_ENTRY_POINT_GROUP, discover_plugins
 
-    discover_plugins("spectramr.models")
+    discover_plugins(MODEL_ENTRY_POINT_GROUP)
 
 
 def populate_model_registry(*, force: bool = False) -> None:
@@ -239,6 +239,8 @@ def populate_model_registry(*, force: bool = False) -> None:
         # without this entry its decorator would never fire post-retirement.
         "spectramr.models.unrolled",
         "spectramr.models.volumetric",
+        # SPEC-LIFECYCLE-001 lane E: registers the built-in quant rules (no @register_model).
+        "spectramr.models.quantization",
     ]
 
     if force:
@@ -279,6 +281,8 @@ def populate_model_registry(*, force: bool = False) -> None:
         "spectramr.models.model_compression",
         "spectramr.models.latent_input_wrapper",
         "spectramr.models.domain_adaptation",
+        "spectramr.models.active_learning.rl_scanner",
+        "spectramr.models.hardware_simulation.photonic_fft",
     ):
         try:
             importlib.import_module(top_level_module)
@@ -339,9 +343,6 @@ def populate_model_registry(*, force: bool = False) -> None:
 
     if "patchgan_discriminator" in MODEL_REGISTRY and "patch_gan" not in MODEL_REGISTRY:
         MODEL_REGISTRY["patch_gan"] = MODEL_REGISTRY["patchgan_discriminator"]
-
-    if "physics_vae" in MODEL_REGISTRY and "disentangled_vae" not in MODEL_REGISTRY:
-        MODEL_REGISTRY["disentangled_vae"] = MODEL_REGISTRY["physics_vae"]
 
     # SOTA aliases (2026-07-02, sota_registry retirement) — one-class-many-names
     # cases from the retired sota_registry:

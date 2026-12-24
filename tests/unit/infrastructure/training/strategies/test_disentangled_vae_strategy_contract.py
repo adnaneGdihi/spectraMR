@@ -78,3 +78,26 @@ def test_strategy_rejects_generator_without_decode() -> None:
             return_value=torch.zeros(1, 4),
         ):
             strategy._compute_losses_impl(img, img, epoch=0)
+
+
+def test_anatomy_reduction_reaches_the_built_criterion(monkeypatch):
+    from spectramr.config.schemas.training.disentangled_vae import DisentangledVAEConfig
+    from spectramr.infrastructure.training.strategies import disentangled_vae_strategy as mod
+
+    monkeypatch.setattr(mod.DisentangledVAETrainingStrategy, "_verify_strategy_config", lambda s: None)
+    monkeypatch.setattr(mod.DisentangledVAETrainingStrategy, "_log_config_features", lambda s, svc: None)
+    monkeypatch.setattr(mod.DisentangledVAETrainingStrategy, "logging_service", None, raising=False)
+    monkeypatch.setattr(mod, "resolve_physics_axis", lambda c: SimpleNamespace(source="x", contrasts=()))
+    monkeypatch.setattr(mod, "UnifiedReconstructionLossComputer", lambda **kw: None)
+
+    def build(block):
+        s = mod.DisentangledVAETrainingStrategy.__new__(mod.DisentangledVAETrainingStrategy)
+        s.device = torch.device("cpu")
+        s.config = SimpleNamespace(training=SimpleNamespace(disentangled_vae=block))
+        s._setup_strategy_specific_components()
+        return s._anatomy_criterion
+
+    a, b = torch.zeros(2, 3), torch.ones(2, 3)
+    assert build(None).reduction == "mean" and build(None)(a, b).item() == 1.0
+    summed = build(DisentangledVAEConfig(anatomy_reduction="sum"))
+    assert summed.reduction == "sum" and summed(a, b).item() == 6.0

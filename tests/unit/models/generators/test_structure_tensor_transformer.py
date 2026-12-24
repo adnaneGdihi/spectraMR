@@ -16,7 +16,7 @@ def _model(**kw) -> StructureTensorTransformer:
     return StructureTensorTransformer(
         in_channels=1,
         out_channels=1,
-        embed_dim=8,
+        embedding_dim=8,
         depths=(1, 1),
         num_heads=(1, 2),
         window_size=(1, 2, 2),

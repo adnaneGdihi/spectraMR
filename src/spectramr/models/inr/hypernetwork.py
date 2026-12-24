@@ -18,34 +18,10 @@ class Sine(nn.Module):
     """Sine activation function with scaling factor."""
 
     def __init__(self, omega_0: float = 30.0):
-        """__init__.
-
-        Args:
-            omega_0 (float): Description.
-        """
         super().__init__()
         self.omega_0 = omega_0
 
     def forward(self, x: Tensor) -> Tensor:
-        """forward.
-
-        Args:
-            x (Tensor): Description.
-        Returns:
-            Tensor: Description.
-
-        forward method for Sine.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return torch.sin(self.omega_0 * x)
 
 
@@ -53,12 +29,6 @@ class HyperLinear(nn.Module):
     """Linear layer where weights and biases are provided as input."""
 
     def __init__(self, in_features: int, out_features: int):
-        """__init__.
-
-        Args:
-            in_features (int): Description.
-            out_features (int): Description.
-        """
         super().__init__()
         self.in_features = in_features
         self.out_features = out_features
@@ -74,22 +44,7 @@ class HyperLinear(nn.Module):
         Args:
             input: Input features [Batch, N_points, In_features]
             weight: Weights [Batch, Out_features, In_features]
-            bias: Biases [Batch, Out_features] (Optional)
-
-        forward method for HyperLinear.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            input (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            weight (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            bias (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Float[Tensor, 'B N Out']: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            bias: Biases [Batch, Out_features] (Optional)"""
         # x: [B, N, I]
         # w^T: [B, I, O]
         # x @ w^T + b
@@ -115,17 +70,6 @@ class HyperSIREN(nn.Module):
         hidden_omega_0: float = 30.0,
         outermost_linear: bool = True,
     ):
-        """__init__.
-
-        Args:
-            in_features (int): Description.
-            hidden_features (int): Description.
-            hidden_layers (int): Description.
-            out_features (int): Description.
-            first_omega_0 (float): Description.
-            hidden_omega_0 (float): Description.
-            outermost_linear (bool): Description.
-        """
         super().__init__()
         self.in_features = in_features
         self.hidden_features = hidden_features
@@ -172,21 +116,7 @@ class HyperSIREN(nn.Module):
 
         Args:
             coords: Spatial coordinates.
-            params: Dictionary containing 'w0', 'b0', 'w1', 'b1', etc.
-
-        forward method for HyperSIREN.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            coords (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            params (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Float[Tensor, 'B N 1']: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            params: Dictionary containing 'w0', 'b0', 'w1', 'b1', etc."""
         x = coords
 
         layer_idx = 0
@@ -206,13 +136,6 @@ class ShiftModulation(nn.Module):
     """Predicts shift parameters for CoNeS modulation."""
 
     def __init__(self, latent_dim: int, hidden_dim: int, num_layers: int):
-        """__init__.
-
-        Args:
-            latent_dim (int): Description.
-            hidden_dim (int): Description.
-            num_layers (int): Description.
-        """
         super().__init__()
         # Predicts s_i for each layer
         # Output dim = num_layers * hidden_dim
@@ -225,25 +148,6 @@ class ShiftModulation(nn.Module):
         self.hidden_dim = hidden_dim
 
     def forward(self, z: Tensor) -> Float[Tensor, "B Layers Hidden"]:
-        """forward.
-
-        Args:
-            z (Tensor): Description.
-        Returns:
-            Float[Tensor, 'B Layers Hidden']: Description.
-
-        forward method for ShiftModulation.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            z (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Float[Tensor, 'B Layers Hidden']: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         shifts = self.net(z)
         return shifts.reshape(-1, self.num_layers, self.hidden_dim)
 
@@ -258,13 +162,6 @@ class Hypernetwork(nn.Module):
         z_phy_dim: int,
         hyper_siren: HyperSIREN,
     ):
-        """__init__.
-
-        Args:
-            z_geo_dim (int): Description.
-            z_phy_dim (int): Description.
-            hyper_siren (HyperSIREN): Description.
-        """
         super().__init__()
         self.z_dim = z_geo_dim + z_phy_dim
         self.param_shapes = hyper_siren.get_param_shapes()
@@ -301,11 +198,6 @@ class Hypernetwork(nn.Module):
     def _init_weights(self):
         # SIREN weights require specific init range
         # Here we init the last layer small to start with "standard" init
-        """_init_weights.
-
-        Returns:
-            Any: Description.
-        """
         with torch.no_grad():
             self.generator[-1].weight.normal_(0.0, 0.001)
             self.generator[-1].bias.zero_()
@@ -320,21 +212,7 @@ class Hypernetwork(nn.Module):
             z_phy: Physics latent code.
 
         Returns:
-            Dictionary of weights and biases.
-
-        forward method for Hypernetwork.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            z_geo (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            z_phy (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            dict[str, Tensor]: Dictionary containing tensor outputs.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Dictionary of weights and biases."""
         z = torch.cat([z_geo, z_phy], dim=1)
         flat_params = self.generator(z)
 

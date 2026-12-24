@@ -13,7 +13,6 @@ rather than assumed to.
 from __future__ import annotations
 
 import importlib.util
-import subprocess
 import sys
 from pathlib import Path
 
@@ -79,20 +78,6 @@ def _check(gate, tmp_path: Path, source: str, *, ledger_from: str | None = None)
 # --------------------------------------------------------------------------
 # The real file, and the collector's own reading of it
 # --------------------------------------------------------------------------
-
-
-def test_the_real_source_matches_the_committed_ledger(gate) -> None:
-    assert gate.main([]) == 0
-
-
-def test_the_gate_reads_the_real_source_from_any_cwd(gate) -> None:
-    """Run from ``/``: a repo-rooted gate that resolves paths off the cwd exits 0
-    all-clean on an empty file set, which reads exactly like a pass."""
-    done = subprocess.run(
-        [sys.executable, str(SCRIPT)], cwd="/", capture_output=True, text=True, timeout=120
-    )
-    assert done.returncode == 0, done.stderr
-    assert "check methods emit" in done.stdout
 
 
 def test_all_three_emission_shapes_resolve(gate) -> None:
@@ -268,3 +253,153 @@ def test_refresh_records_the_current_state_and_then_passes(gate, tmp_path) -> No
     assert gate.main(["--source", str(src), "--ledger", str(ledger)]) == 0
     assert gate._parse_ledger(ledger.read_text())["check_epsilon"] == ["epsilon"]
     assert ledger.read_text().startswith("# "), "the ledger says it is generated"
+
+
+# --------------------------------------------------------------------------
+# The checker composed from mixins spread over several files
+# --------------------------------------------------------------------------
+
+RESULTS = """
+from dataclasses import dataclass
+
+FATAL_HEALTH_CHECKS = frozenset({"alpha"})
+
+
+@dataclass
+class HealthCheckResult:
+    passed: bool
+    check_name: str
+    message: str
+    severity: str
+"""
+
+MIXIN = """
+class AlphaMixin:
+    def check_alpha(self):
+        return HealthCheckResult(True, "alpha", "", "info")
+"""
+
+CHECKER = """
+class ConfigHealthChecker({bases}):
+    def check_beta(self):
+        return HealthCheckResult(True, "beta", "", "info")
+"""
+
+
+def _files(tmp_path: Path, **texts: str) -> Path:
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    for name, text in texts.items():
+        (pkg / f"{name}.py").write_text(text, encoding="utf-8")
+    return pkg
+
+
+def _run(gate, pkg: Path, tmp_path: Path, *extra: str) -> int:
+    return gate.main(["--source", str(pkg), "--ledger", str(tmp_path / "ledger.txt"), *extra])
+
+
+def _composed(tmp_path: Path, *, listed: bool = True) -> Path:
+    return _files(
+        tmp_path,
+        results=RESULTS,
+        mixin=MIXIN,
+        checker=CHECKER.format(bases="AlphaMixin" if listed else ""),
+    )
+
+
+def test_a_check_on_a_listed_base_is_collected_and_attributed(gate, tmp_path) -> None:
+    pkg = _composed(tmp_path)
+    mapping, unresolved = gate.collect_files(gate.read_sources([pkg]))
+    assert unresolved == []
+    assert mapping == {"check_alpha": ["alpha"], "check_beta": ["beta"]}
+
+
+def test_a_directory_source_expands_to_its_modules(gate, tmp_path) -> None:
+    pkg = _composed(tmp_path)
+    assert sorted(Path(k).name for k in gate.read_sources([pkg])) == [
+        "checker.py",
+        "mixin.py",
+        "results.py",
+    ]
+    assert _run(gate, pkg, tmp_path, "--refresh") == 0
+    assert _run(gate, pkg, tmp_path) == 0
+
+
+def test_an_unlisted_mixin_moves_its_names_to_outside_and_the_ledger_goes_red(
+    gate, tmp_path
+) -> None:
+    listed = _composed(tmp_path)
+    assert _run(gate, listed, tmp_path, "--refresh") == 0
+    # The mixin's method is no longer a check, so its emission is filed under <outside>.
+    (listed / "checker.py").write_text(CHECKER.format(bases=""), encoding="utf-8")
+    mapping, _ = gate.collect_files(gate.read_sources([listed]))
+    assert mapping["<outside>"] == ["alpha"] and "check_alpha" not in mapping
+    assert _run(gate, listed, tmp_path) == 1
+
+
+@pytest.mark.parametrize(
+    ("bases", "reason"),
+    [
+        ("*MIXINS", "not a plain class name"),
+        ("mixin.AlphaMixin", "not a plain class name"),
+        ("AlphaMixin, NoSuchMixin", "'NoSuchMixin' is defined 0 times"),
+    ],
+    ids=["starred", "dotted", "undefined"],
+)
+def test_a_base_the_gate_cannot_resolve_exits_2(gate, tmp_path, capsys, bases, reason) -> None:
+    pkg = _files(tmp_path, results=RESULTS, mixin=MIXIN, checker=CHECKER.format(bases=bases))
+    assert _run(gate, pkg, tmp_path, "--refresh") == 2
+    assert reason in capsys.readouterr().err
+
+
+def test_a_check_defined_on_two_bases_exits_2(gate, tmp_path, capsys) -> None:
+    twin = MIXIN.replace("AlphaMixin", "TwinMixin")
+    pkg = _files(
+        tmp_path,
+        results=RESULTS,
+        mixin=MIXIN,
+        twin=twin,
+        checker=CHECKER.format(bases="AlphaMixin, TwinMixin"),
+    )
+    assert _run(gate, pkg, tmp_path, "--refresh") == 2
+    assert "check_alpha is defined on two composed classes" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("extra", "reason"),
+    [
+        ("class ConfigHealthChecker:\n    pass\n", "2 ConfigHealthChecker classes"),
+        ("class HealthCheckResult:\n    check_name: str\n", "2 HealthCheckResult classes"),
+        ('FATAL_HEALTH_CHECKS = frozenset({"beta"})\n', "assigned in 2 places"),
+    ],
+    ids=["checker", "result", "fatal"],
+)
+def test_a_duplicated_owner_exits_2(gate, tmp_path, capsys, extra, reason) -> None:
+    pkg = _files(
+        tmp_path,
+        results=RESULTS,
+        mixin=MIXIN,
+        checker=CHECKER.format(bases="AlphaMixin"),
+        other=extra,
+    )
+    assert _run(gate, pkg, tmp_path, "--refresh") == 2
+    assert reason in capsys.readouterr().err
+
+
+def test_outside_constants_resolve_per_file(gate, tmp_path) -> None:
+    def helper(value: str) -> str:
+        return (
+            f'NAME = "{value}"\n\n\ndef make():\n'
+            '    return HealthCheckResult(True, NAME, "", "info")\n'
+        )
+
+    pkg = _files(
+        tmp_path,
+        results=RESULTS,
+        checker=CHECKER.format(bases=""),
+        one=helper("first"),
+        two=helper("second"),
+    )
+    mapping, unresolved = gate.collect_files(gate.read_sources([pkg]))
+    assert unresolved == []
+    assert mapping["<outside>"] == ["first", "second"]

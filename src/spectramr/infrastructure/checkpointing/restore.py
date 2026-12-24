@@ -17,6 +17,7 @@ from torch import nn
 
 from spectramr.core.module_utils import strip_wrapper_prefixes
 from spectramr.infrastructure.checkpointing import codecs
+from spectramr.infrastructure.checkpointing.manifest import require_manifest
 from spectramr.infrastructure.checkpointing.payload import RunState
 from spectramr.infrastructure.checkpointing.ref import CheckpointRef, resolve
 
@@ -47,6 +48,7 @@ class WeightsReport:
     total: int
     missing: tuple[str, ...]
     unexpected: tuple[str, ...]
+    meta: Mapping[str, Any]
 
 
 def part_state(state: RunState, part: str, *, source: Path) -> Mapping[str, Any]:
@@ -68,6 +70,75 @@ def read_part(ref: CheckpointRef, part: str) -> dict[str, Any]:
     return strip_wrapper_prefixes(part_state(codecs.read(source), part, source=source))
 
 
+def read_op_state(ref: CheckpointRef, op_name: str, *, loaded_part: str | None = None) -> dict[str, Any]:
+    """``ops[op_name]`` of a checkpoint; names the file and the operations it holds when absent.
+
+    ``loaded_part`` is the part a caller loads weights from: a recorded ``released_part`` that
+    differs means the operation ran on other weights than the caller would pair it with.
+    """
+    source = resolve(ref)
+    state = codecs.read(source)
+    ops = state.get("ops") or {}
+    if op_name not in ops:
+        raise CheckpointPartMissingError(
+            f"checkpoint {source} has no operation {op_name!r}; it holds {sorted(ops)}"
+        )
+    lifecycle = (state["meta"].get("manifest") or {}).get("lifecycle") or {}
+    recorded = lifecycle.get("released_part")
+    if loaded_part is not None and recorded not in (None, loaded_part):
+        raise ValueError(
+            f"checkpoint {source}: {op_name!r} was computed on part {recorded!r} but the "
+            f"caller pairs it with part {loaded_part!r}"
+        )
+    return ops[op_name]
+
+
+def read_transform_signature(ref: CheckpointRef) -> str | None:
+    """The val-chain signature the run recorded at training time; ``None`` before X6 stamped it."""
+    source = resolve(ref)
+    return codecs.read(source)["meta"].get("transform_signature")
+
+
+def read_calibration_section(ref: CheckpointRef) -> dict[str, Any] | None:
+    """``meta['manifest']['calibration']`` (the OOD gate's stamps), or ``None`` when the file has none."""
+    source = resolve(ref)
+    return (codecs.read(source)["meta"].get("manifest") or {}).get("calibration")
+
+
+def read_certificates_section(ref: CheckpointRef) -> dict[str, Any]:
+    """``meta['manifest']['certificates']`` (one entry per calibration operation), ``{}`` when the file has none."""
+    source = resolve(ref)
+    return dict((codecs.read(source)["meta"].get("manifest") or {}).get("certificates") or {})
+
+
+def read_gate_state(
+    ref: CheckpointRef, producer: str
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """``(calibration section, ops[producer])`` from one read; the tables are ``None`` when there is no section."""
+    source = resolve(ref)
+    state = codecs.read(source)
+    section = (state["meta"].get("manifest") or {}).get("calibration")
+    if section is None:
+        return None, None
+    ops = state.get("ops") or {}
+    if producer not in ops:
+        raise CheckpointPartMissingError(
+            f"checkpoint {source} has no ops[{producer!r}]; it holds {sorted(ops)}"
+        )
+    return section, dict(ops[producer])
+
+
+def read_ops_tensors(ref: CheckpointRef, producer: str) -> dict[str, Any]:
+    """``ops[producer]``: the tensors one operation wrote; raises when the file holds none."""
+    source = resolve(ref)
+    ops = codecs.read(source).get("ops") or {}
+    if producer not in ops:
+        raise CheckpointPartMissingError(
+            f"checkpoint {source} has no ops[{producer!r}]; it holds {sorted(ops)}"
+        )
+    return dict(ops[producer])
+
+
 def weights(ref: CheckpointRef, part: str, into: nn.Module, *, policy: str) -> WeightsReport:
     """Load ``part`` of the checkpoint ``ref`` names into ``into``.
 
@@ -79,8 +150,12 @@ def weights(ref: CheckpointRef, part: str, into: nn.Module, *, policy: str) -> W
     """
     if policy not in POLICIES:
         raise ValueError(f"weights policy {policy!r} is not one of {list(POLICIES)}")
+    from spectramr.infrastructure.checkpointing.horizon_evidence import checkpoint_horizon_scope
+
     source = resolve(ref)
-    loaded = read_part(source, part)
+    state = codecs.read(source)
+    require_manifest(state["meta"], context="infer")
+    loaded = strip_wrapper_prefixes(part_state(state, part, source=source))
     model_keys = set(into.state_dict())
     matched = model_keys & set(loaded)
     if not matched:
@@ -91,7 +166,8 @@ def weights(ref: CheckpointRef, part: str, into: nn.Module, *, policy: str) -> W
             expected=len(model_keys),
             unexpected=len(loaded),
         )
-    result = into.load_state_dict(loaded, strict=policy == "exact")
+    with checkpoint_horizon_scope(source, state["meta"], resume=False):
+        result = into.load_state_dict(loaded, strict=policy == "exact")
     report = WeightsReport(
         source=source,
         part=part,
@@ -99,6 +175,7 @@ def weights(ref: CheckpointRef, part: str, into: nn.Module, *, policy: str) -> W
         total=len(model_keys),
         missing=tuple(sorted(result.missing_keys)),
         unexpected=tuple(sorted(result.unexpected_keys)),
+        meta=state["meta"],
     )
     logger.info(
         "[checkpoint] loaded %s of %s into %s (%s): %d/%d tensors, %d missing, %d unexpected",
@@ -111,6 +188,17 @@ def weights(ref: CheckpointRef, part: str, into: nn.Module, *, policy: str) -> W
         len(report.missing),
         len(report.unexpected),
     )
+    if report.missing:
+        # Under "overlap" these tensors keep their constructor values; say which.
+        logger.warning(
+            "[checkpoint] %d tensor(s) of %s are absent from %s and stay at their initial "
+            "values: %s%s",
+            len(report.missing),
+            type(into).__name__,
+            source,
+            ", ".join(report.missing[:8]),
+            " ..." if len(report.missing) > 8 else "",
+        )
     return report
 
 
@@ -120,7 +208,8 @@ def best_weights(path: str | Path, pipeline: Any, *, parallel: Any, strategy: An
     The final checkpoint is written before this runs, so it keeps the last state; the
     returned model is the best one. Engine-wrapped models are restored from the native
     ``best`` tag, module only: at ZeRO-3 their parameters are partitioned and a full
-    state dict cannot be loaded into them.
+    state dict cannot be loaded into them. Stateful-loss state (the ``ring_rung_normalized_l1``
+    normaliser) stays at the last step: it rescales only reported loss values, never metrics.
     """
     # Lazy: capture -> checkpoint_adapters -> state_io must not load at weights() import
     # time for cli/ callers.
@@ -130,6 +219,7 @@ def best_weights(path: str | Path, pipeline: Any, *, parallel: Any, strategy: An
         join_ema,
         strategy_models,
     )
+    from spectramr.infrastructure.checkpointing.horizon_evidence import checkpoint_horizon_scope
     from spectramr.infrastructure.distributed.checkpoint_adapters import (
         resolve_checkpoint_adapter,
     )
@@ -156,21 +246,23 @@ def best_weights(path: str | Path, pipeline: Any, *, parallel: Any, strategy: An
     owned = strategy_models(strategy)
     check_strategy_models(state["models"], owned, source=path)
     handled: frozenset[str] = frozenset()
-    if native:
-        _client, handled = adapter.load_native(
-            models=live,
-            checkpoint_dir=path.parent,
-            tag=state["meta"]["native_tag"],
-            module_only=True,
-        )
-    for key, module in live.items():
-        if key not in handled and (key == "generator" or key in state["models"]):
+    # The run's own best, native load included: restored like a resume, so it never crosses ladders.
+    with checkpoint_horizon_scope(path, state["meta"], resume=True):
+        if native:
+            _client, handled = adapter.load_native(
+                models=live,
+                checkpoint_dir=path.parent,
+                tag=state["meta"]["native_tag"],
+                module_only=True,
+            )
+        for key, module in live.items():
+            if key not in handled and (key == "generator" or key in state["models"]):
+                adapter.state_io.load_model_state(module, state["models"][key])
+        for key, module in owned.items():
             adapter.state_io.load_model_state(module, state["models"][key])
-    for key, module in owned.items():
-        adapter.state_io.load_model_state(module, state["models"][key])
-    if shadow is None:
-        return
-    ema.load_shadow_state_dict(shadow)
+        if shadow is None:
+            return
+        ema.load_shadow_state_dict(shadow)
     logger.info("Restored the best step's weights and EMA shadow from %s", path)
 
 

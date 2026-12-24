@@ -12,6 +12,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from spectramr.core.compute_device import resolve_torch_device
+
 
 class BlochDictionary(nn.Module):
     """Pre-computed dictionary of Bloch responses for fast matching.
@@ -46,18 +48,6 @@ class BlochDictionary(nn.Module):
         sequence_type: str = "SE",
         device: torch.device | None = None,
     ):
-        """__init__.
-
-        Args:
-            T1_range (tuple[float, float]): Description.
-            T2_range (tuple[float, float]): Description.
-            PD_range (tuple[float, float]): Description.
-            T1_steps (int): Description.
-            T2_steps (int): Description.
-            PD_steps (int): Description.
-            sequence_type (str): Description.
-            device (Optional[torch.device]): Description.
-        """
         super().__init__()
 
         self.T1_range = T1_range
@@ -67,7 +57,9 @@ class BlochDictionary(nn.Module):
         self.T2_steps = T2_steps
         self.PD_steps = PD_steps
         self.sequence_type = sequence_type
-        self.device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.device = device or torch.device(
+            resolve_torch_device(None, pipeline="train", source="BlochDictionary(device=)").device
+        )
 
         # Total dictionary size
         self.num_atoms = T1_steps * T2_steps * PD_steps

@@ -27,16 +27,6 @@ class DownBlock(nn.Module):
         padding: int = 1,
         num_groups: int = 32,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            kernel_size (int): Description.
-            stride (int): Description.
-            padding (int): Description.
-            num_groups (int): Description.
-        """
         super().__init__()
         # Use simple strided convolution for downsampling
         self.conv = nn.Conv2d(
@@ -54,25 +44,6 @@ class DownBlock(nn.Module):
         self.act = nn.SiLU(inplace=True)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for DownBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.act(self.norm(self.conv(x)))
 
 
@@ -97,14 +68,6 @@ class ConditioningEncoder(nn.Module):
         base_channels: int = 64,
         num_levels: int = 3,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            base_channels (int): Description.
-            num_levels (int): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -148,11 +111,6 @@ class ConditioningEncoder(nn.Module):
         self._init_weights()
 
     def _init_weights(self):
-        """_init_weights.
-
-        Returns:
-            Any: Description.
-        """
         for m in self.modules():
             if isinstance(m, nn.Conv2d):
                 nn.init.kaiming_normal_(m.weight, mode="fan_out", nonlinearity="relu")

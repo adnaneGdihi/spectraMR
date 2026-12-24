@@ -95,7 +95,7 @@ warnings.filterwarnings(
     category=SyntaxWarning,
 )
 
-__version__ = "1.4.0"
+__version__ = "1.4.1"
 
 # ---------------------------------------------------------------------------
 # Public scripting surface — lazy re-exports (PEP 562 ``__getattr__``).

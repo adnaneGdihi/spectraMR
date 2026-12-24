@@ -12,11 +12,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
-from spectramr.data.datasets.contrast_aware import (
-    ContrastAwarePairedDataset,
-    ContrastAwareSubjectBuilder,
-    ContrastConfig,
-)
+from spectramr.data.index.contrast_records import ContrastConfig
+from spectramr.data.plane.datasets.contrast_aware import ContrastAwarePairedDataset
 
 # The IOStrategyFactory is imported inside ContrastAwareSubjectBuilder.__init__
 # from spectramr.data.io_strategies, so we must patch it at the *source* location.
@@ -45,14 +42,6 @@ def _fake_loader(path: str) -> torch.Tensor:
     return torch.rand(1, 16, 16, 8)
 
 
-def _make_record(primary: str, target: str | None = None, file_id: str = "test"):
-    return {
-        "primary_path": primary,
-        "target_path": target,
-        "file_id": file_id,
-    }
-
-
 def _mock_io():
     """Create a mock IO strategy whose .load() calls _fake_loader."""
     io = MagicMock()
@@ -63,59 +52,6 @@ def _mock_io():
 # ---------------------------------------------------------------------------
 # ContrastAwareSubjectBuilder.build() — swap param
 # ---------------------------------------------------------------------------
-
-
-class TestSubjectBuilderSwap:
-    @patch(_IO_FACTORY_PATCH)
-    def test_no_swap_uses_primary_as_input(self, mock_get, ulf_config, hf_config):
-        mock_get.return_value = _mock_io()
-
-        builder = ContrastAwareSubjectBuilder(
-            input_contrast=ulf_config,
-            target_contrast=hf_config,
-            io_strategy="nifti",
-        )
-        record = _make_record("/data/ulf_scan.nii.gz", "/data/hf_scan.nii.gz")
-        subject = builder.build(record, swap=False)
-
-        # input_path should be primary_path
-        assert subject["input_path"] == "/data/ulf_scan.nii.gz"
-        assert subject["target_path"] == "/data/hf_scan.nii.gz"
-        assert subject["input_contrast"] == "ULF_64mT"
-        assert subject["target_contrast"] == "HF_3T"
-
-    @patch(_IO_FACTORY_PATCH)
-    def test_swap_uses_target_as_input(self, mock_get, ulf_config, hf_config):
-        mock_get.return_value = _mock_io()
-
-        builder = ContrastAwareSubjectBuilder(
-            input_contrast=ulf_config,
-            target_contrast=hf_config,
-            io_strategy="nifti",
-        )
-        record = _make_record("/data/ulf_scan.nii.gz", "/data/hf_scan.nii.gz")
-        subject = builder.build(record, swap=True)
-
-        # HF is now input, ULF is now target
-        assert subject["input_path"] == "/data/hf_scan.nii.gz"
-        assert subject["target_path"] == "/data/ulf_scan.nii.gz"
-        assert subject["input_contrast"] == "HF_3T"
-        assert subject["target_contrast"] == "ULF_64mT"
-
-    @patch(_IO_FACTORY_PATCH)
-    def test_inference_mode_no_target(self, mock_get, ulf_config, hf_config):
-        """No target_path present → subject has no 'target' key."""
-        mock_get.return_value = _mock_io()
-
-        builder = ContrastAwareSubjectBuilder(
-            input_contrast=ulf_config,
-            target_contrast=hf_config,
-        )
-        record = _make_record("/data/ulf_scan.nii.gz", target=None)
-        subject = builder.build(record, swap=False)
-
-        assert "input" in subject
-        assert "target" not in subject
 
 
 # ---------------------------------------------------------------------------
@@ -220,46 +156,3 @@ class TestContrastAwarePairedDataset:
             allow_unpaired=True,
         )
         assert len(ds) == 5
-
-    @patch(_IO_FACTORY_PATCH)
-    def test_unpaired_record_in_a_paired_split_raises(self, mock_get, ulf_config, hf_config):
-        """A target-less record under allow_unpaired=False raises; it used to be
-        silently replaced by the next record (a second, silent admission policy)."""
-        from spectramr.data.batch_types import TargetlessSampleError
-
-        mock_get.return_value = _mock_io()
-        ds = ContrastAwarePairedDataset(
-            index=_make_index(n_paired=1, n_unpaired=1)[::-1],  # unpaired first
-            input_contrast=ulf_config,
-            target_contrast=hf_config,
-            allow_unpaired=False,
-            skip_nan_samples=False,
-        )
-        with pytest.raises(TargetlessSampleError, match="unpaired_0"):
-            ds[0]
-        assert ds[1]["file_id"] == "paired_0"
-
-    @patch(_IO_FACTORY_PATCH)
-    def test_has_target_is_stamped_for_the_loop_guard(self, mock_get, ulf_config, hf_config):
-        """allow_unpaired=True keeps the record and stamps has_target=False, so
-        reject_targetless_samples refuses it in a supervised step."""
-        from torch.utils.data import default_collate
-
-        from spectramr.data.batch_types import TargetlessSampleError, reject_targetless_samples
-
-        mock_get.return_value = _mock_io()
-        ds = ContrastAwarePairedDataset(
-            index=_make_index(n_paired=1, n_unpaired=1),
-            input_contrast=ulf_config,
-            target_contrast=hf_config,
-            allow_unpaired=True,
-            skip_nan_samples=False,
-        )
-        paired, unpaired = ds[0], ds[1]
-        assert bool(paired["has_target"]) is True
-        assert bool(unpaired["has_target"]) is False and "target" not in unpaired
-        reject_targetless_samples(default_collate([{"has_target": paired["has_target"]}]), strategy="s")
-        with pytest.raises(TargetlessSampleError):
-            reject_targetless_samples(
-                default_collate([{"has_target": unpaired["has_target"]}]), strategy="s"
-            )

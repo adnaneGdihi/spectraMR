@@ -25,18 +25,6 @@ class FourierKANDecoder(nn.Module):
         use_complex_conv: bool = False,
         use_gabor: bool = False,
     ):
-        """__init__.
-
-        Args:
-            out_channels (int): Description.
-            latent_dim (int): Description.
-            num_bases (int): Description.
-            max_frequency (float): Description.
-            basis_trainable (bool): Description.
-            output_size (int): Description.
-            use_complex_conv (bool): Description.
-            use_gabor (bool): Description.
-        """
         super().__init__()
         self.out_channels = out_channels
         self.latent_dim = latent_dim
@@ -97,25 +85,6 @@ class FourierKANDecoder(nn.Module):
 
     def forward(self, z: torch.Tensor) -> torch.Tensor:
         # Expand latent to feature space
-        """forward.
-
-        Args:
-            z (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for FourierKANDecoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            z (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = self.fc_expand(z)
         x = x.view(-1, 512, self.start_size, self.start_size)
 

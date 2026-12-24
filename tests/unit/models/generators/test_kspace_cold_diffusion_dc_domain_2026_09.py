@@ -99,13 +99,16 @@ def test_dropping_the_flag_changes_the_physics(name):
 
 
 def test_target_aware_fsdc_defaults_to_kspace_and_the_others_do_not():
-    """The defaults disagree, so omitting the flag has no single meaning."""
+    """The defaults disagree: one assumes k-space, six infer it (``None``), one says image."""
     defaults = {
         name: inspect.signature(layer.forward).parameters["is_kspace_domain"].default
         for name, layer in _layers().items()
     }
     assert defaults["target_aware_fsdc"] is True
-    assert all(v is False for k, v in defaults.items() if k != "target_aware_fsdc")
+    declared_image = {"wiener_gain"}
+    assert all(defaults[name] is False for name in declared_image)
+    inferring = set(defaults) - declared_image - {"target_aware_fsdc"}
+    assert inferring and all(defaults[name] is None for name in inferring)
 
 
 def _dc_layer_calls(tree: ast.AST) -> list[ast.Call]:
@@ -144,7 +147,7 @@ def _statements_beside_the_dc_call(tree: ast.AST, call: ast.Call) -> list[ast.st
 
 
 def _generator_tree() -> ast.AST:
-    import spectramr.models.generators.kspace_cold_diffusion_generator as mod
+    import spectramr.models.generators.kspace_cold_diffusion.forward_dc as mod
 
     return ast.parse(pathlib.Path(inspect.getfile(mod)).read_text())
 

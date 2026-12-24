@@ -9,12 +9,15 @@ adapters. The inherited metric pass is stubbed to record what it is handed.
 
 from __future__ import annotations
 
+import inspect
+
 import pathlib
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.config.settings import TrainingSettings
 from spectramr.infrastructure.builders.leaf.adapter_builders import AdapterChainBuilder
 from spectramr.infrastructure.physics.fft_ops import fft2c
@@ -40,6 +43,7 @@ def _strategy(settings: TrainingSettings) -> IBActiveAcquisitionStrategy:
     cls = TrainingStrategyFactory().get_strategy_class(settings)
     assert cls is IBActiveAcquisitionStrategy
     s = object.__new__(cls)
+    s.loop_state = LoopState()
     s.config = settings
     s.device = torch.device("cpu")
     s._configure_ib(settings)
@@ -97,7 +101,8 @@ def test_validation_grades_random_masks_and_every_rollout(settings, monkeypatch)
     seen: list[torch.Tensor] = []
 
     def _grade(self, input_batch, target_batch, **kwargs):
-        seen.append((input_batch, target_batch))
+        # The inherited step is the one place the chains run; the IB step must not pre-apply them.
+        seen.append(self._validation_chained_pair(input_batch, target_batch))
         return {"psnr": float(len(seen)), "ssim": 0.5}
 
     monkeypatch.setattr(MetricsMixin, "validation_step", _grade)
@@ -164,8 +169,15 @@ def test_nonlinear_mode_and_a_missing_axis_raise(settings) -> None:
     training = settings.training.model_copy(update={"ib_active_acquisition": ib})
     bad = settings.model_copy(update={"training": training})
     s = object.__new__(IBActiveAcquisitionStrategy)
+    s.loop_state = LoopState()
     with pytest.raises(ValueError, match="nonlinear"):
         s._configure_ib(bad)
     data = settings.data.model_copy(update={"acquisition": None})
     with pytest.raises(ValueError, match="phase_encode_axis"):
         s._configure_ib(settings.model_copy(update={"data": data}))
+
+
+def test_ib_active_reads_no_run_seed() -> None:
+    from spectramr.infrastructure.training.strategies import ib_active_acquisition_strategy
+
+    assert "run.seed" not in inspect.getsource(ib_active_acquisition_strategy)

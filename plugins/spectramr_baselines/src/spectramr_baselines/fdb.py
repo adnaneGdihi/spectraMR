@@ -22,8 +22,12 @@ The one step this adapter adds is the intensity scale of the authors' ``read_dat
 it is applied per slice.
 
 Validation runs the authors' reverse bridge (``p_sample_loop_condition``) the way their
-``sample.py`` does: at the test acceleration, over the paper's longer test schedule, from
-the k-space of the input through a 2-D normal-density mask (:mod:`._fdb_mask`, #2255).
+``sample.py`` does, on the cohort's rung mask for each validation level: the bridge is
+rebuilt over ``bridge_test_steps(T_f, R', R)`` steps for that mask's realised R. The
+cohort masks are phase-encode lines, the paper's 1-D cross-domain setting, while
+training removes 2-D points. Only validation changed when the cohort masks replaced the
+regenerated normal-density mask; the forward process and the parameters did not, so
+checkpoints trained before the change load and validate unchanged.
 """
 
 from __future__ import annotations
@@ -34,7 +38,7 @@ import importlib
 import logging
 import os
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -48,14 +52,17 @@ from spectramr.models.baselines._base import (
     UpstreamLossFamily,
 )
 from spectramr.models.registry import register_model
+from spectramr_baselines._batch_rows import require_slice_keys, slice_seed
 from spectramr_baselines._fdb_mask import (
     bridge_test_steps,
     check_bridge_feasible,
-    last_round_radius,
-    normal_density_mask,
     seeded_numpy,
 )
-from spectramr_baselines._normalization import peak_magnitude, require_image_size
+from spectramr_baselines._normalization import (
+    peak_magnitude,
+    plane_acceleration,
+    require_image_size,
+)
 from spectramr_baselines._upstream_import import vendored_dir
 
 logger = logging.getLogger(__name__)
@@ -172,7 +179,8 @@ class FDBBaseline(BaselineAdapter):
     #: anything would lose that. The gap is #2087.
     PREFERRED_MASK_TYPE = "cartesian_peripheral"
     PREFERRED_FFT_NORM = FFTNorm.ORTHO
-    COIL_HANDLING = CoilHandling.MULTI_COIL_KSPACE
+    # Validation runs `data_type='singlecoil'` only: one coil-combined complex channel.
+    COIL_HANDLING = CoilHandling.RSS
     # `terms["loss"] = mean_flat((x_0 - model_output) ** 2)` (`utils/fdb.py:318`) --
     # MSE on x_0, not the L1 the other two use and not an epsilon target.
     UPSTREAM_LOSS_FAMILY = UpstreamLossFamily.L2
@@ -194,8 +202,6 @@ class FDBBaseline(BaselineAdapter):
         bridge_steps: int = 1000,
         undersampling_rate: int = 4,
         model_kwarg_overrides: dict[str, Any] | None = None,
-        test_acceleration: int = 4,
-        test_mask_sigma: float = 0.3,
         test_mask_seed: int = 0,
         **kwargs: object,
     ) -> None:
@@ -203,11 +209,7 @@ class FDBBaseline(BaselineAdapter):
 
         Args:
             undersampling_rate: The training R' of the bridge's forward process.
-            test_acceleration: The R validation reconstructs at; ``sample.py --R 4``.
-            test_mask_sigma: Width of the test mask's normal density, as a fraction of
-                the half field of view. The authors' masks are not published, so this
-                value is an assumption, recorded in :meth:`provenance`.
-            test_mask_seed: Seeds the test mask and the reverse loop's ``create_mask``.
+            test_mask_seed: Seeds the reverse loop's ``create_mask``, per level and slice.
         """
         super().__init__()
         self.in_channels = in_channels
@@ -238,13 +240,9 @@ class FDBBaseline(BaselineAdapter):
         )
         self.undersampling_rate = undersampling_rate
         self._calibration_dir: Path | None = None
-        self.test_acceleration = test_acceleration
-        self.test_mask_sigma = test_mask_sigma
         self.test_mask_seed = test_mask_seed
-        self.test_bridge_steps = bridge_test_steps(
-            model_kwargs["diffusion_steps"], model_kwargs["undersampling_rate"], test_acceleration
-        )
-        self._test_mask: torch.Tensor | None = None
+        #: Reverse steps run per validation level, stamped into :meth:`provenance`.
+        self.validation_bridge_steps: dict[float, list[int]] = {}
 
     def forward(
         self,
@@ -491,19 +489,27 @@ class FDBBaseline(BaselineAdapter):
         input_batch: torch.Tensor,
         target_batch: torch.Tensor,
         batch: dict[str, torch.Tensor] | None = None,
+        *,
+        mask: torch.Tensor,
+        acceleration: float,
+        slice_keys: Sequence[str] | None = None,
     ) -> torch.Tensor:
-        """Reconstruct the input with the authors' reverse bridge, in the input's units.
+        """Reconstruct ``fft2c(input) * mask`` with the authors' bridge, in the input's units.
 
         ``sample.py`` feeds ``p_sample_loop_condition`` the unnormalised centred FFT of
         the undersampled image and the ``[B, 2, H, W]`` mask, over a bridge rebuilt at
         the test schedule. The same runs here on ``input_batch`` / its peak magnitude,
-        undersampled by :meth:`acquisition_mask_tensor`, through the bridge's own
-        ``fft2c`` -- an orthonormal transform would rescale the zero-filled start by
-        ``1/sqrt(HW)`` against the loop's inverse. ``target_batch`` is only scored.
+        through the bridge's own ``fft2c`` -- an orthonormal transform would rescale the
+        zero-filled start by ``1/sqrt(HW)`` against the loop's inverse. Each slice's
+        bridge has ``bridge_test_steps(T_f, R', R)`` steps for that slice's realised
+        ``R = H W / acquired``. ``target_batch`` is only scored.
 
         ``create_mask`` draws from the global ``np.random`` unseeded upstream; seeding it
-        here makes the metric repeatable, and the training RNG is restored afterwards.
-        Each call costs ``test_bridge_steps`` UNet passes.
+        per level and slice identity (``slice_keys``) makes every pass repeatable whatever
+        the batch size, and the training RNG is restored afterwards.
+
+        Raises:
+            ValueError: ``create_mask`` cannot finish on a slice's mask; the level is named.
         """
         del target_batch, batch
         data_type = self._model_kwargs["data_type"]
@@ -515,56 +521,57 @@ class FDBBaseline(BaselineAdapter):
             )
         x = _complex_to_real(input_batch)
         require_image_size(x, self.image_size, type(self).__name__, _IMAGE_SIZE_KEY)
+        keys = require_slice_keys(slice_keys, x.shape[0], type(self).__name__)
         scale = peak_magnitude(x)
         x = x / scale
-        bridge = self._test_bridge()
-        mask = self.acquisition_mask_tensor(x.device)
-        kspace = bridge.fft2c(torch.complex(x[:, 0:1], x[:, 1:2])) * mask
-        kspace = torch.cat([kspace.real, kspace.imag], dim=1)
-        mask = mask.expand(x.shape[0], 2, -1, -1)
-        with seeded_numpy(self.test_mask_seed):
-            recon = self._run_bridge(bridge, kspace, mask, None, x.shape[0]) * scale
+        masks = mask.to(x.device).expand(x.shape[0], 1, -1, -1)
+        steps_seen: set[int] = set()
+        slices = []
+        # Upstream `p_sample` broadcasts `M[t]` ([B, H, W]) against [B, 2, H, W], so the
+        # bridge is batch-1 only, as in the authors' `sample.py`; a volume runs per slice.
+        for i in range(x.shape[0]):
+            m = masks[i : i + 1].float()
+            steps = bridge_test_steps(
+                self._model_kwargs["diffusion_steps"],
+                self._model_kwargs["undersampling_rate"],
+                plane_acceleration(m),
+            )
+            try:
+                check_bridge_feasible(m[0, 0], steps, data_type)
+            except ValueError as exc:
+                raise ValueError(
+                    f"FDB cannot reconstruct cohort level R={acceleration}: {exc}"
+                ) from exc
+            bridge = self._test_bridge(steps)
+            kspace = bridge.fft2c(torch.complex(x[i : i + 1, 0:1], x[i : i + 1, 1:2])) * m
+            kspace = torch.cat([kspace.real, kspace.imag], dim=1)
+            with seeded_numpy(slice_seed(self.test_mask_seed, acceleration, keys[i])):
+                slices.append(self._run_bridge(bridge, kspace, m.expand(1, 2, -1, -1), None, 1))
+            steps_seen.add(steps)
+        self.validation_bridge_steps[float(acceleration)] = sorted(steps_seen)
+        recon = torch.cat(slices, dim=0) * scale
         return _real_to_complex(recon) if torch.is_complex(input_batch) else recon
 
-    def _test_bridge(self) -> Any:
-        """The bridge at the test schedule, carrying the training bridge's calibration.
+    def _test_bridge(self, steps: int) -> Any:
+        """The bridge at a test schedule, carrying the training bridge's calibration.
 
         ``sample.py`` gets ``w`` by interpolating ``w.npy`` onto the new length in
         ``DiffusionBridge.__init__``; the live array is what that file holds, so it is
         interpolated directly.
         """
-        bridge = self._new_bridge(self.test_bridge_steps)
+        bridge = self._new_bridge(steps)
         w = self.calibration()
-        bridge.w = np.interp(
-            np.linspace(0, 1, self.test_bridge_steps), np.linspace(0, 1, w.shape[0]), w
-        )
-        bridge.n = np.ones(self.test_bridge_steps)
+        bridge.w = np.interp(np.linspace(0, 1, steps), np.linspace(0, 1, w.shape[0]), w)
+        bridge.n = np.ones(steps)
         return bridge
-
-    def acquisition_mask_tensor(self, device: torch.device) -> torch.Tensor:
-        """The test mask, float 0/1 ``[H, W]``, checked against the reverse schedule."""
-        if self._test_mask is None:
-            size, steps = self.image_size, self.test_bridge_steps
-            data_type = self._model_kwargs["data_type"]
-            mask = normal_density_mask(
-                size,
-                size,
-                self.test_acceleration,
-                sigma=self.test_mask_sigma,
-                centre_radius=last_round_radius(size, size, steps, data_type),
-                seed=self.test_mask_seed,
-            )
-            check_bridge_feasible(mask, steps, data_type)
-            self._test_mask = mask
-        return self._test_mask.to(device)
 
     def provenance(self) -> dict[str, str]:
         """The base record plus the test-time knobs validation reads."""
         record = super().provenance()
-        record["test_acceleration"] = str(self.test_acceleration)
-        record["test_bridge_steps"] = str(self.test_bridge_steps)
-        record["test_mask"] = (
-            f"normal_density sigma={self.test_mask_sigma} seed={self.test_mask_seed}"
+        record["test_mask"] = "cohort rung mask per validation level"
+        record["test_mask_seed"] = str(self.test_mask_seed)
+        record["validation_bridge_steps"] = ", ".join(
+            f"R={level:g}: {steps}" for level, steps in sorted(self.validation_bridge_steps.items())
         )
         return record
 

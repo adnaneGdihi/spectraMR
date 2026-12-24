@@ -10,7 +10,20 @@ from pydantic import BaseModel, Field, field_validator
 
 from ..data import DataConfigSchema
 from ..loss import ReconstructionLossesConfig
-from .base import BaseTrainingConfigSchema
+
+
+class MetaLearningConfig(BaseModel):
+    """``training.meta_learning``: the inner-loop knobs ``MetaLearningTrainingStrategy`` reads."""
+
+    model_config = {
+        "protected_namespaces": (),
+        "extra": "forbid",
+        "frozen": True,
+    }
+
+    inner_lr: float = Field(default=0.01, gt=0.0, description="Inner-loop (task adaptation) learning rate")
+    num_inner_steps: int = Field(default=1, ge=1, description="Inner-loop gradient steps per task")
+    first_order: bool = Field(default=False, description="First-order MAML (no second-order gradients)")
 
 
 class MetaLearningObjectivesConfig(BaseModel):
@@ -64,13 +77,6 @@ class MetaLearningDataConfig(DataConfigSchema):
     @classmethod
     def validate_dataset_type(cls, value: str) -> str:
         # Allow meta_learning and other types
-        """validate_dataset_type.
-
-        Args:
-            value (str): Description.
-        Returns:
-            str: Description.
-        """
         return value
 
 
@@ -144,30 +150,3 @@ class MetaLearningModelConfig(BaseModel):
     def spatial_dims(self) -> int:
         """Required for shape validation. Meta-learning typically 2D."""
         return 2
-
-
-class TrainingConfigMetaLearning(BaseTrainingConfigSchema):
-    """Configuration for meta-learning training paradigm."""
-
-    model_config = {
-        "protected_namespaces": (),
-        "extra": "forbid",
-        "frozen": True,
-    }
-
-    training_mode: Literal["meta_learning"] = "meta_learning"
-
-    model: MetaLearningModelConfig = Field(
-        ...,
-        description="Meta-learning model configuration",
-    )
-
-    objectives: MetaLearningObjectivesConfig = Field(
-        default_factory=MetaLearningObjectivesConfig,
-        description="Training objectives configuration",
-    )
-
-    data: MetaLearningDataConfig = Field(
-        ...,
-        description="Meta-learning data configuration",
-    )

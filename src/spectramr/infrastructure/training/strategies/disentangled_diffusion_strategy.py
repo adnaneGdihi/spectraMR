@@ -1,38 +1,36 @@
 """Disentangled Diffusion Training Strategy.
 
-Training strategy for physics-guided diffusion models operating in tissue
-parameter space. Uses DDPM training with Bloch Data Consistency (DC) correction
-during validation sampling.
+Image-space DDPM training (epsilon prediction, linear beta schedule). The registered
+generator emits as many channels as it takes, so it has no tissue maps: a declared
+``lambda_bloch_dc > 0`` raises instead of running a Bloch term on an image.
 
-The tissue parameter space (ρ, T1, T2, T2*, ADC, χ) IS the latent space —
-no pre-trained VAE is required. The Bloch equations serve as the physics-based
-"decoder" mapping tissue maps to MRI images.
-
-Training loop:
-    1. Encode input → tissue maps (via content encoder)
-    2. Normalize tissue maps to [0, 1]
-    3. Sample timestep, add noise
-    4. Predict noise → compute MSE loss
-    5. Optional: Bloch consistency loss on denoised prediction
-
-Validation loop:
-    Full DDPM reverse sampling with Bloch DC at each step.
+Validation noises the prepared input to the middle of the schedule, denoises it with a DDIM
+chain of ``validation.sampling.steps`` steps and scores the result against that input, the
+tensor training fits.
 """
 
 from __future__ import annotations
 
 import logging
-from typing import Any
+from itertools import pairwise
+from typing import Any, ClassVar
 
 import torch
-import torch.nn.functional as F
 
+from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.core.module_utils import unwrap_model
+from spectramr.data.batch_types import batch_side_fields
 from spectramr.infrastructure.distributed.owned_modules import OWNED_CALL
-from spectramr.infrastructure.physics.multi_physics_bloch import MultiPhysicsBlochLayer
 from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
 from spectramr.infrastructure.training.step_io import accepts_step_io
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy, LossResult
+from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
+    validation_prepared_input,
+)
+from spectramr.infrastructure.training.strategies.strategy_settings import strategy_block
+from spectramr.infrastructure.training.strategies.validation_rng import fixed_validation_draws
+from spectramr.models.capabilities import StrategyCapabilities
+from spectramr.models.diffusion.reverse_path import resolve_reverse_steps
 from spectramr.models.losses.computers import UnifiedReconstructionLossComputer
 from spectramr.models.losses.registry import create_loss
 
@@ -51,40 +49,58 @@ class DisentangledDiffusionStrategy(BaseTrainingStrategy):
     ``diffusion_step`` (cohort review 2026-09-02, T0.8).
     """
 
+    capabilities = StrategyCapabilities(
+        paradigm="diffusion",
+        # Both are read off the total configured loss, not the registered mse/psnr.
+        emitted_metrics=frozenset({"val_mse", "val_psnr"}),
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
+    )
+
+    inference_requires: ClassVar[str | None] = (
+        "It samples tissue maps with the generator's own DDPM loop and renders a "
+        "contrast from the batch's protocol; no inference strategy runs that."
+    )
+
     # parallel_compat: With lambda_bloch_dc > 0 the training loss calls generator.bloch outside
     # the wrapped forward, which the call declaration refuses under ddp. ddpm_sample runs only
     # in validation, where nothing is reduced; FSDP would read a shard there, so no "sharded".
     parallel_compat = frozenset({"replicated"})
 
+    #: The ``training.<block>`` this strategy reads its loss weights from.
+    settings_block: ClassVar[str] = "disentangled_diffusion"
+
     @classmethod
     def owned_module_declarations(cls, config: Any) -> tuple[tuple[str, str], ...]:
-        model_kwargs = getattr(getattr(config, "model", None), "model_kwargs", None) or {}
-        bloch = float(model_kwargs.get("lambda_bloch_dc", 0.1)) > 0
+        bloch = strategy_block(config, "disentangled_diffusion").lambda_bloch_dc > 0
         own = (("generator.bloch", OWNED_CALL),) if bloch else ()
         return (*super().owned_module_declarations(config), *own)
 
     def _setup_strategy_specific_components(self) -> None:
         """Initialize Bloch layer and loss tracking."""
         super()._setup_strategy_specific_components()
-        self._bloch_layer = MultiPhysicsBlochLayer().to(self.device)
 
         # SSOT: Loss computer for noise prediction and reconstruction
         self.loss_computer = UnifiedReconstructionLossComputer(
             config=self.config, device=self.device
         )
-        self._noise_criterion = create_loss("mse")
+        block = strategy_block(self.config, "disentangled_diffusion")
+        self._noise_criterion = create_loss("l2", reduction=block.noise_reduction)
 
         # Loss weights from config
-        model_kwargs = self.config.model.model_kwargs or {}
-        self._lambda_noise = float(model_kwargs.get("lambda_noise", 1.0))
-        self._lambda_bloch_dc = float(model_kwargs.get("lambda_bloch_dc", 0.1))
-        self._bloch_dc_interval = int(model_kwargs.get("bloch_dc_interval", 5))
+        self._lambda_noise = block.lambda_noise
+        self._lambda_bloch_dc = block.lambda_bloch_dc
+        if self._lambda_bloch_dc > 0:
+            msg = (
+                f"lambda_bloch_dc={self._lambda_bloch_dc} needs tissue maps (PD, T1, T2) but "
+                "the generator is an image-space denoiser with out_channels == in_channels; "
+                "set training.disentangled_diffusion.lambda_bloch_dc: 0 or provide a tissue-map generator."
+            )
+            raise ValueError(msg)
 
         logger.info(
-            "DisentangledDiffusion setup: noise=%.2f, bloch_dc=%.2f (every %d steps)",
+            "DisentangledDiffusion setup: noise=%.2f noise_reduction=%s",
             self._lambda_noise,
-            self._lambda_bloch_dc,
-            self._bloch_dc_interval,
+            block.noise_reduction,
         )
 
     def _compute_losses_impl(
@@ -98,22 +114,12 @@ class DisentangledDiffusionStrategy(BaseTrainingStrategy):
 
         Delegates to the existing compute_generator_loss logic.
         """
-        batch = kwargs.pop("batch", {})
-        # Ensure batch has expected keys for compute_generator_loss
-        if not isinstance(batch, dict):
-            batch = {}
+        batch = batch_side_fields(kwargs.pop("batch", None))
         if "input" not in batch:
             batch["input"] = input_batch
         if "target" not in batch:
             batch["target"] = target_batch
 
-        # Live global iteration from the loop_state seam. The old
-        # ``kwargs.get("step", 0)`` read a key the training loop never populates,
-        # forcing iteration=0 every step, which made the Bloch-DC throttle
-        # (``iteration % self._bloch_dc_interval == 0`` in compute_generator_loss)
-        # fire on EVERY step instead of every N — defeating the intended
-        # compute-saving interval (review 2026-07-01).
-        kwargs["iteration"] = resolve_loop_iteration(self)
         # Remove 'batch_data' to avoid forwarding duplicate keys
         kwargs.pop("batch_data", None)
 
@@ -122,6 +128,16 @@ class DisentangledDiffusionStrategy(BaseTrainingStrategy):
         if loss_result.g_total_loss is not None:
             losses["g_total_loss"] = loss_result.g_total_loss
         return losses
+
+    def _schedule(self, n_steps: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Linear-beta DDPM schedule (betas, alphas, alphas_cumprod), shared by train and val."""
+        cached = getattr(self, "_ddpm_schedule", None)
+        if cached is None or cached[0].shape[0] != n_steps:
+            betas = torch.linspace(1e-4, 0.02, n_steps, device=self.device)
+            alphas = 1.0 - betas
+            cached = (betas, alphas, torch.cumprod(alphas, dim=0))
+            self._ddpm_schedule = cached
+        return cached
 
     def compute_generator_loss(self, batch: dict[str, Any], **kwargs: Any) -> LossResult:
         """Compute diffusion training loss.
@@ -134,14 +150,13 @@ class DisentangledDiffusionStrategy(BaseTrainingStrategy):
 
         Args:
             batch: Training batch with input images and metadata.
-            **kwargs: Additional arguments (iteration count, etc.).
+            **kwargs: Additional arguments.
 
         Returns:
-            LossResult with noise prediction loss and optional Bloch DC loss.
+            LossResult with the noise prediction loss.
         """
         device = self.device
         generator = self.env.generator
-        iteration = kwargs.get("iteration", 0)
 
         # Extract input image (this is x_0)
         x = batch.get("input", batch.get("source"))
@@ -155,13 +170,7 @@ class DisentangledDiffusionStrategy(BaseTrainingStrategy):
         n_steps = unwrap_model(generator).n_steps
         t = torch.randint(0, n_steps, (B,), device=device)
 
-        # Compute DDPM schedule (linear beta schedule)
-        if not hasattr(self, "_alphas_cumprod"):
-            betas = torch.linspace(1e-4, 0.02, n_steps, device=device)
-            alphas = 1.0 - betas
-            self._alphas_cumprod = torch.cumprod(alphas, dim=0)
-
-        alpha_cumprod_t = self._alphas_cumprod.to(device)[t][:, None, None, None]
+        alpha_cumprod_t = self._schedule(n_steps)[2][t][:, None, None, None]
 
         # Step 1: Sample noise
         noise = torch.randn_like(x)
@@ -181,44 +190,6 @@ class DisentangledDiffusionStrategy(BaseTrainingStrategy):
         loss_noise = self._noise_criterion(noise_pred, noise)
         losses = {"noise_mse": loss_noise * self._lambda_noise}
         total = loss_noise * self._lambda_noise
-
-        # Optional: Bloch DC consistency (every N steps for efficiency)
-        if self._lambda_bloch_dc > 0 and iteration % self._bloch_dc_interval == 0:
-            with torch.no_grad():
-                # Reconstruct clean tissue from noise prediction
-                x_0_pred = (
-                    x_noisy - (1.0 - alpha_cumprod_t).sqrt() * noise_pred.detach()
-                ) / alpha_cumprod_t.sqrt()
-                x_0_pred = x_0_pred.clamp(0, 1)
-
-            # Synthesize via Bloch (requires tissue map → image)
-            inner = self.inner_for_call(generator, "generator.bloch")
-            # Fallback (unchanged): without a bloch() the prediction is treated as the image.
-            synth = inner.bloch(x_0_pred) if hasattr(inner, "bloch") else x_0_pred
-
-            # Target image (assumed to be the same as input for self-recon)
-            target = batch.get("target", x)
-            if target is not None:
-                target = target.to(device, non_blocking=True)
-                # Resize if needed
-                if synth.shape != target.shape:
-                    synth = F.interpolate(
-                        synth,
-                        size=target.shape[2:],
-                        mode="bilinear",
-                        align_corners=False,
-                    )
-                # SSOT: Use loss_computer for Bloch DC loss
-                env_losses = self.env.losses if self.env and hasattr(self.env, "losses") else {}
-                dc_output = self.loss_computer.compute(
-                    pred=synth,
-                    target=target,
-                    epoch=0,
-                    losses_dict=env_losses,
-                )
-                loss_dc = dc_output.total
-                losses["bloch_dc"] = loss_dc * self._lambda_bloch_dc
-                total = total + loss_dc * self._lambda_bloch_dc
 
         return LossResult(
             losses=losses,
@@ -246,7 +217,7 @@ class DisentangledDiffusionStrategy(BaseTrainingStrategy):
         batch: dict[str, Any],
         **kwargs: Any,
     ) -> dict[str, float]:
-        """Validation step with full DDPM sampling.
+        """Validation step: denoise the mid-schedule-noised input and score it against that input.
 
         Args:
             batch: Validation batch.
@@ -261,39 +232,32 @@ class DisentangledDiffusionStrategy(BaseTrainingStrategy):
         x = batch.get("input", batch.get("source"))
         if x is None:
             return {}
-        x = x.to(self.device, non_blocking=True)
-        target = batch.get("target", x).to(self.device, non_blocking=True)
+        x = validation_prepared_input(self, x.to(self.device, non_blocking=True))
 
-        B, C, H, W = x.shape
-
-        # Get sequence metadata for Bloch DC
-        seq_metadata = {
-            "TR": batch.get("TR", 8.0),
-            "TE": batch.get("TE", 4.0),
-            "TI": batch.get("TI", 0.0),
-            "contrast_type": batch.get("contrast_type", "GRE"),
-        }
-
-        # Full DDPM sampling with Bloch DC
-        # Sampling reads the inner module: a DDP wrapper hides both, and no step follows.
+        # Reads the inner module: a DDP wrapper hides n_steps/out_channels, and no step follows.
         inner = unwrap_model(generator)
-        tissue_shape = (B, inner.tissue_channels, H, W)
-        tissue_dict = inner.ddpm_sample(
-            shape=tissue_shape,
-            device=self.device,
-            bloch_layer=self._bloch_layer,
-            target_image=target,
-            seq_metadata=seq_metadata,
-        )
-
-        # Synthesize final image via Bloch
-        synth = self._bloch_layer(tissue_dict, seq_metadata)
-
-        # Resize if needed
-        if synth.shape != target.shape:
-            synth = F.interpolate(
-                synth, size=target.shape[2:], mode="bilinear", align_corners=False
-            )
+        n_steps = inner.n_steps
+        _, _, alphas_cumprod = self._schedule(n_steps)
+        val = getattr(self.config, "validation", None)
+        t0 = n_steps // 2
+        steps = resolve_reverse_steps(val.sampling.steps if val is not None else None, None, t0)
+        grid = torch.linspace(t0, 0, (t0 if steps is None else max(1, steps)) + 1)
+        grid = grid.round().long().tolist()
+        # The start noise is pinned per batch, so repeated passes agree.
+        with fixed_validation_draws(x.device, kwargs.get("batch_idx", 0)), torch.no_grad():
+            if inner.out_channels != x.shape[1]:
+                msg = f"Sampled channels {inner.out_channels} != input channels {x.shape[1]}."
+                raise ValueError(msg)
+            ab0 = alphas_cumprod[t0]
+            synth = ab0.sqrt() * x + (1.0 - ab0).sqrt() * torch.randn_like(x)
+            for step, prev in pairwise(grid):
+                t = torch.full((x.shape[0],), step, device=self.device, dtype=torch.long)
+                eps = inner(synth, timesteps=t)
+                ab = alphas_cumprod[step]
+                ab_prev = alphas_cumprod[prev] if prev > 0 else torch.ones_like(ab)
+                x0_hat = (synth - (1.0 - ab).sqrt() * eps) / ab.sqrt()
+                synth = ab_prev.sqrt() * x0_hat + (1.0 - ab_prev).sqrt() * eps
+        target = x
 
         # Compute metrics via SSOT loss computer
         env_losses = self.env.losses if self.env and hasattr(self.env, "losses") else {}
@@ -301,6 +265,7 @@ class DisentangledDiffusionStrategy(BaseTrainingStrategy):
             pred=synth,
             target=target,
             epoch=0,
+            iteration=resolve_loop_iteration(self),
             losses_dict=env_losses,
         )
         mse = loss_output.total.item()

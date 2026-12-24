@@ -4,6 +4,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from spectramr.models.closed_kwargs import closed_kwargs_params
 from spectramr.models.generators.protocols import IGeneratorProtocol
 from spectramr.models.registry import register_model
 
@@ -22,9 +23,7 @@ class HybridQMapGenerator(nn.Module, IGeneratorProtocol):
     3. Decoder MLP: Maps sampled features + coordinates to physical parameters (T1, T2, PD, B0, B1).
     """
 
-    #: No test-time optimisation runs here (#2307): the audit rejects ``enable_tto: true`` at
-    #: load; the build-time raise below also catches ``tto_*`` keys without ``enable_tto``.
-    OPTION_SCHEMA: ClassVar[dict[str, list[Any]]] = {"enable_tto": [False]}
+    kwargs_params: ClassVar[type] = closed_kwargs_params("HybridQMapKwargs", ("in_channels",))
 
     def __init__(self, input_dim: int = 1, feature_dim: int = 64, **kwargs: Any):
         """
@@ -39,7 +38,8 @@ class HybridQMapGenerator(nn.Module, IGeneratorProtocol):
             # Nothing in this model or its strategy runs test-time optimisation (#2307).
             raise ValueError(
                 f"hybrid_qmap_generator does not run test-time optimisation, so {tto} "
-                "would be dropped; remove them or use a model that wires TTO."
+                "would be dropped; declare validation.scoring.test_time_optimization on a "
+                "bloch_parameter_bottleneck arm instead."
             )
         super().__init__()
         # Accept the canonical v6.0 `in_channels` kwarg as alias for input_dim
@@ -149,30 +149,11 @@ class HybridQMapGenerator(nn.Module, IGeneratorProtocol):
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "hybrid_qmap_generator"
 
     def generate(self, z: torch.Tensor, **kwargs: Any) -> tuple[torch.Tensor, ...]:
-        """generate.
-
-        Args:
-            z (torch.Tensor): Description.
-        Returns:
-            tuple[torch.Tensor, ...]: Description.
-        """
         query_coords = kwargs.get("query_coords")
         return self.forward(z, query_coords=query_coords)
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         return (input_shape[0], 1, input_shape[2], input_shape[3])

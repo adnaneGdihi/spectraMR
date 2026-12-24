@@ -46,11 +46,6 @@ from .base import BaseRanker
 from .registry import register_ranker
 from .sim2rank import _build_trajectory_table, _per_family_average
 
-
-def _empty(method: str) -> RankingResult:
-    return RankingResult(method=method, scores={}, ranks=[], diagnostics={})
-
-
 # ---------------------------------------------------------------------------
 # TEST FIXTURE ONLY — never a production default (issue #253).
 # ---------------------------------------------------------------------------
@@ -154,7 +149,7 @@ class TaskScoreRanker(BaseRanker):
 
     def rank(self, metric_set: MetricSet, dataset: MetricEvaluationDataset) -> RankingResult:
         if dataset.n_samples == 0:
-            return _empty(self.method_name)
+            return RankingResult.empty(self.method_name)
 
         if self.config.task_perf_drop is None:
             raise ValueError(

@@ -213,6 +213,7 @@ def _trained_strategy():
     logits = s._ensure_mask(h=8, w=6, n_coils=2)
     (logits * torch.arange(logits.numel()).reshape(logits.shape)).sum().backward()
     s.env.opt_g.step()
+    s._steps_seen = 7
     return s
 
 
@@ -230,6 +231,7 @@ def test_a_resume_restores_the_learned_mask_and_its_optimizer_state():
     resumed.env.opt_g.load_state_dict(saved.env.opt_g.state_dict())
 
     assert torch.equal(resumed._mask_logits, saved._mask_logits)
+    assert resumed._steps_seen == saved._steps_seen > 0
     assert resumed.owned_modules()["_mask_logits"].value is resumed._mask_logits
     assert resumed.env.opt_g.param_groups[-1]["params"] == [resumed._mask_logits]
     assert torch.equal(
@@ -258,26 +260,17 @@ def test_mask_in_image_domain_keeps_only_the_chosen_phase_encode_column() -> Non
     assert k[..., 5].abs().max().item() > 1e-3
 
 
-def test_validation_grades_the_deterministic_topk_mask(monkeypatch) -> None:
+def test_validation_grades_the_deterministic_topk_mask() -> None:
     # cohort5 §2.0/§2.3: validation applies the eval mask, not the fully sampled input,
     # and it draws no Gumbel noise, so two passes see the same input.
-    captured: list[torch.Tensor] = []
-
-    def _capture(self, input_batch, batch_context, **kw):
-        captured.append(input_batch.clone())
-        return input_batch
-
     s = _make_strategy()
     s._adaptive_cfg = _adaptive_cfg(enabled=True, budget="hard_topk")
-    monkeypatch.setattr(recon_mod.ReconstructionTrainingStrategy, "_validation_forward", _capture)
     x = torch.randn(1, 2, 16, 16)
-    s._validation_forward(x, {})
-    s._validation_forward(x, {})
+    first, second = s.undersampled_input(x, {}), s.undersampled_input(x, {})
 
-    assert not torch.allclose(captured[0], x)
-    assert torch.equal(captured[0], captured[1])
-    k = fft2c(captured[0])
-    kept = (k.abs().sum(dim=(0, 1, 2)) > 1e-4).sum().item()
+    assert not torch.allclose(first, x)
+    assert torch.equal(first, second)
+    kept = (fft2c(first).abs().sum(dim=(0, 1, 2)) > 1e-4).sum().item()
     assert kept == round(0.125 * 16)
 
 
@@ -335,3 +328,10 @@ def test_single_real_channel_returns_the_zero_filled_magnitude() -> None:
     assert out.dtype == x.dtype and out.shape == x.shape
     assert torch.allclose(out, expected, atol=1e-6)
     assert not torch.allclose(out, ifft2c(fft2c(x) * mask.view(1, 1, 1, -1)).real, atol=1e-3)
+
+
+def test_a_disabled_mask_measures_the_input_itself() -> None:
+    s = _make_strategy()
+    s._adaptive_cfg = _adaptive_cfg(enabled=False)
+    x = torch.randn(1, 2, 16, 16)
+    assert s.undersampled_input(x, {}) is x

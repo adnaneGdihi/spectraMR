@@ -15,10 +15,8 @@ from spectramr.config.schemas.campaign import (
     EvaluationConfigSchema,
 )
 from spectramr.infrastructure.orchestration.campaign_evaluator import CampaignEvaluator
-from spectramr.infrastructure.orchestration.campaign_state import (
-    CampaignState,
-    ExperimentStatus,
-)
+from spectramr.infrastructure.orchestration.campaign_state import CampaignState
+from spectramr.infrastructure.orchestration.campaign_status import ExperimentStatus
 
 
 def _exp(name: str, role: str = "variant", **kw) -> CampaignExperimentSchema:

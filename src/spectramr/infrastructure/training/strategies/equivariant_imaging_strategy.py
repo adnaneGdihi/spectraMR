@@ -44,42 +44,36 @@ SENSE-combined before the group acts (``equivariant_imaging_ops``).
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
 
-from spectramr.core.metrics.coil_manifold import as_interleaved
-from spectramr.infrastructure.physics.fft_ops import fft2c
-from spectramr.infrastructure.physics.group_actions import get_group_action
 from spectramr.infrastructure.physics.multicoil_ei_operator import (
     MulticoilEIOperator,
-    interleaved_to_complex,
 )
 from spectramr.infrastructure.training.builders.environment import TrainingEnvironment
-from spectramr.infrastructure.training.strategies.equivariant_imaging_band import (
-    band_project,
-    batch_support,
-    scored_anchor,
-)
-from spectramr.infrastructure.training.strategies.equivariant_imaging_ops import (
-    alternate_repetition_anchor,
+from spectramr.infrastructure.training.strategies.equivariant_imaging_init import configure
+from spectramr.infrastructure.training.strategies.equivariant_imaging_metrics import (
     context_metric_kspace,
-    equivariant_imaging_branches,
-    measured_anchor,
-    model_domains,
-    network_image,
     scoring_transform,
     zero_filled_context_metrics,
     zero_filled_metrics,
 )
-from spectramr.infrastructure.training.strategies.loss_folding import declared_loss_weights
+from spectramr.infrastructure.training.strategies.equivariant_imaging_ops import (
+    equivariant_imaging_branches,
+    model_domains,
+)
+from spectramr.infrastructure.training.strategies.equivariant_imaging_step import (
+    compute_losses,
+    consistency_term,
+    validation_loss,
+)
 from spectramr.infrastructure.training.strategies.reconstruction import (
     ReconstructionTrainingStrategy,
 )
-from spectramr.infrastructure.training.strategies.rng_streams import rank_seeded_generator
 from spectramr.infrastructure.training.strategies.validation_chunking import reconstruction_output
 from spectramr.models.losses.equivariant_recon_loss import EquivariantSSLReconLoss
-from spectramr.models.losses.sure_n2self_losses import GSUREKspaceLoss
 
 logger = logging.getLogger(__name__)
 
@@ -96,6 +90,10 @@ class EquivariantImagingStrategy(ReconstructionTrainingStrategy):
     ``equivariant_imaging.robust_correction = true`` (the key is a promise, the
     knob must honour it — a contradiction raises rather than silently degrading).
     """
+
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities, paradigm="equivariant_imaging", workflows=None
+    )
 
     #: Loss ownership (issue #1918). Self-supervised equivariance/measurement-consistency objective -- no ground
     #: truth is used, so no declared image loss can be or is computed.
@@ -132,54 +130,7 @@ class EquivariantImagingStrategy(ReconstructionTrainingStrategy):
                 "training.equivariant_imaging config block (group, "
                 "alpha_equivariance, ...). None was provided."
             )
-        self.group_name = str(cfg.group)
-        self.alpha = float(cfg.alpha_equivariance)
-        self.n_group_samples = int(cfg.n_group_samples)
-        self.robust = bool(cfg.robust_correction)
-        self.noise_model = str(cfg.noise_model)
-        self.n_coils = int(cfg.n_coils)
-        self.multicoil_operator = bool(cfg.multicoil_operator)
-        self.noise_std = cfg.noise_std_estimate
-        self.measurement_target = str(cfg.measurement_target)
-        self.anchor_mask = str(cfg.anchor_mask)
-        self.anchor_per_selected = str(cfg.anchor_normalization) == "selected"
-        self.band_limited_target = str(cfg.equivariance_target) == "band_limited"
-        self._consumes_kspace, self._emits_kspace = model_domains(self.config)
-
-        group_kwargs: dict[str, Any] = {}
-        if self.group_name == "small_rotation":
-            group_kwargs = {"max_angle_deg": float(cfg.max_angle_deg)}
-            group_kwargs["num_angles"] = int(cfg.num_angles)
-        self._group = get_group_action(self.group_name, **group_kwargs)
-
-        # ``robust_ei`` promises the Jensen/SURE correction (pitfall #9); both keys
-        # share one strategy_class, so training_mode tells them apart.
-        training_mode = str(getattr(self.config.training, "training_mode", "") or "").lower()
-        if training_mode == "robust_ei" and not self.robust:
-            raise ValueError(
-                "training_mode 'robust_ei' requires "
-                "training.equivariant_imaging.robust_correction=true; "
-                "use 'equivariant_imaging' for the non-robust arm."
-            )
-
-        # Robust EI consumes the T1 keystone GSURE risk as its data-consistency
-        # term; build it now so a missing noise estimate fails at construction.
-        self._gsure: GSUREKspaceLoss | None = None
-        if self.robust:
-            if self.noise_std is None:
-                raise ValueError(
-                    "equivariant_imaging.robust_correction=true requires "
-                    "noise_std_estimate (the k-space noise σ); none was set "
-                    "(pitfall #15: the knob must be wired)."
-                )
-            self._gsure = GSUREKspaceLoss(
-                sigma=float(self.noise_std),
-                noise_model=self.noise_model,
-                n_coils=self.n_coils,
-            )
-
-        self._owned_ei_loss: EquivariantSSLReconLoss | None = None
-        self._rng = rank_seeded_generator(int(cfg.split_seed))
+        configure(self, cfg)
         logger.info(
             "EquivariantImagingStrategy: group=%s, alpha=%.3g, n_samples=%d, robust=%s, "
             "noise_model=%s, multicoil_operator=%s, measurement_target=%s, emits_kspace=%s, "
@@ -191,14 +142,7 @@ class EquivariantImagingStrategy(ReconstructionTrainingStrategy):
         )
 
     def _setup_strategy_specific_components(self) -> None:
-        self._verify_strategy_config(
-            expected_modes=(
-                "reconstruction",
-                "self_supervised_reconstruction",
-                "equivariant_imaging",
-                "robust_ei",
-            )
-        )
+        self._verify_strategy_config()
         if self.logging_service:
             self._log_config_features(self.logging_service)
 
@@ -212,9 +156,14 @@ class EquivariantImagingStrategy(ReconstructionTrainingStrategy):
             self._owned_ei_loss = EquivariantSSLReconLoss(norm="l2")
         return self._owned_ei_loss
 
-    def builds_own_model_input(self) -> bool:
+    @classmethod
+    def builds_own_model_input_for(cls, config: Any) -> bool:
         """The multi-coil operator SENSE-combines the coils before an image network (#2240)."""
-        return self.multicoil_operator and not getattr(self, "_consumes_kspace", False)
+        cfg = config.training.equivariant_imaging if config.training is not None else None
+        if cfg is None or not bool(cfg.multicoil_operator):
+            return False  # without the block the constructor refuses the arm
+        consumes_kspace, _ = model_domains(config)
+        return not consumes_kspace
 
     @classmethod
     def standalone_infer_blocker(cls, config: object) -> str | None:
@@ -253,17 +202,13 @@ class EquivariantImagingStrategy(ReconstructionTrainingStrategy):
         return super()._prepare_generator_inputs(batch_context, input_batch, validation=validation)
 
     def _anchor_weight(self) -> float:
-        """The declared weight of ``masked_kspace_l2``, resolved once."""
-        weight = getattr(self, "_anchor_weight_cache", None)
-        if weight is None:
-            declared = declared_loss_weights(self.config)
-            if "masked_kspace_l2" not in declared:
-                raise ValueError(
-                    "measurement_target: alternate_repetition scores the declared "
-                    "masked_kspace_l2, and the loss-weight table has no entry for it."
-                )
-            weight = self._anchor_weight_cache = float(declared["masked_kspace_l2"])
-        return weight
+        """The declared weight of ``masked_kspace_l2`` at the live iteration."""
+        if "masked_kspace_l2" not in self._weight_table:
+            raise ValueError(
+                "measurement_target: alternate_repetition scores the declared "
+                "masked_kspace_l2, and the loss-weight table has no entry for it."
+            )
+        return self._live_loss_weight("masked_kspace_l2")
 
     def _validation_forward(
         self, input_batch: torch.Tensor, batch_context: dict[str, Any], **kwargs: Any
@@ -318,62 +263,18 @@ class EquivariantImagingStrategy(ReconstructionTrainingStrategy):
         support: torch.Tensor | None,
     ) -> torch.Tensor:
         """The measurement anchor, one owner for the training step and validation's ``val_loss``."""
-        y = batch_context["measured_kspace"]
-        mask = batch_context["mask"]
-        mask_c = mask if mask.is_complex() else mask.to(torch.complex64)
-        mc = MulticoilEIOperator.resolve(self.multicoil_operator, batch_context, mask_c)
-        forward_op = mc.forward if mc else (lambda x: mask_c * fft2c(interleaved_to_complex(x)))
-        if self.measurement_target == "alternate_repetition":
-            # The anchor is the declared masked_kspace_l2, at its declared weight
-            # (non-negotiable 8): a YAML weight other than 1 used to be ignored.
-            consistency = self._anchor_weight() * alternate_repetition_anchor(
-                raw_output, target_batch, batch_context, mc, self._emits_kspace, self.env
-            )
-        elif self._gsure is None and (
-            self.anchor_mask == "with_structural_zeros" or self.anchor_per_selected
-        ):
-            # The structural zeros carry y = 0 by construction, so scoring them needs no reference.
-            select = mask.real if mask.is_complex() else mask
-            if self.anchor_mask == "with_structural_zeros":
-                assert support is not None
-                select = ((select > 0) | ~support).to(select.dtype)
-            select_c = select.to(torch.complex64)
-            if self._emits_kspace:
-                a_xhat = select_c * interleaved_to_complex(raw_output)
-            else:
-                sel_mc = MulticoilEIOperator.resolve(self.multicoil_operator, batch_context, select_c)
-                a_xhat = (
-                    sel_mc.forward(x_hat)
-                    if sel_mc
-                    else select_c * fft2c(interleaved_to_complex(x_hat))
-                )
-            consistency = scored_anchor(
-                a_xhat, interleaved_to_complex(y), select, self.anchor_per_selected
-            )
-        else:
-            a_xhat = (
-                mask_c * interleaved_to_complex(raw_output)
-                if self._emits_kspace
-                else forward_op(x_hat)
-            )
-            consistency = measured_anchor(a_xhat, interleaved_to_complex(y), self._gsure)
-        return consistency
+        return consistency_term(self, raw_output, x_hat, batch_context, target_batch, support)
 
     def _validation_loss(
         self,
-        raw_prediction: torch.Tensor,
+        input_batch: torch.Tensor,
         target_batch: torch.Tensor,
+        prediction: torch.Tensor,
         batch_context: dict[str, Any],
         batch_data: Any,
-    ) -> torch.Tensor | None:
+    ) -> torch.Tensor:
         """The training anchor on the validation measurement, not an image-vs-k-space L1."""
-        if batch_context.get("measured_kspace") is None or batch_context.get("mask") is None:
-            return None
-        mask = batch_context["mask"]
-        needs_support = self.band_limited_target or self.anchor_mask == "with_structural_zeros"
-        support = batch_support(batch_data, mask) if needs_support else None
-        x_hat = network_image(raw_prediction, self._validation_operator(batch_context), self._emits_kspace)
-        return self._consistency_term(raw_prediction, x_hat, batch_context, target_batch, support)
+        return validation_loss(self, target_batch, prediction, batch_context, batch_data)
 
     def _validation_operator(self, batch_context: dict[str, Any]) -> MulticoilEIOperator | None:
         mask = batch_context["mask"]
@@ -387,90 +288,7 @@ class EquivariantImagingStrategy(ReconstructionTrainingStrategy):
         epoch: int,
         **kwargs: Any,
     ) -> dict[str, torch.Tensor]:
-        del epoch  # EI is self-supervised; no epoch-gated schedule here.
-        batch_context = self._prepare_batch_context(input_batch, target_batch, **kwargs)
-        y = batch_context.get("measured_kspace")
-        mask = batch_context.get("mask")
-        if y is None or mask is None:
-            raise ValueError(
-                "EquivariantImagingStrategy requires batch_context['measured_kspace'] (the "
-                "undersampled y) and batch_context['mask']; EI has no fully-sampled target."
-            )
-
-        mask_c = mask if mask.is_complex() else mask.to(torch.complex64)
-
-        mc = MulticoilEIOperator.resolve(self.multicoil_operator, batch_context, mask_c)
-        forward_op = mc.forward if mc else (lambda x: mask_c * fft2c(interleaved_to_complex(x)))
-        raw_outputs: list[torch.Tensor] = []
-
-        def reconstruct(kspace: torch.Tensor) -> torch.Tensor:
-            if self._consumes_kspace and torch.is_complex(kspace):
-                kspace = as_interleaved(kspace)
-            bc = {**batch_context, "measured_kspace": kspace, "mask": mask}
-            lr_image, forward_kwargs = self._prepare_generator_inputs(bc, kspace)
-            if not raw_outputs:  # x_hat's input, once per step
-                keys = {"model_input"} if self._consumes_kspace else set()
-                self._declare_model_input(
-                    {"model_input": lr_image},
-                    extra={"model_input_key": "model_input"},
-                    in_kspace_keys=keys,
-                    domain_exact=not self._consumes_kspace,
-                )
-            recon, _ = self._generate_predictions(lr_image, forward_kwargs, bc)
-            raw_outputs.append(recon)
-            return network_image(recon, mc, self._emits_kspace)
-
-        ei_loss_fn = self._resolve_equivariant_loss()
-        support = (
-            batch_support(kwargs.get("batch"), mask)
-            if self.band_limited_target or self.anchor_mask == "with_structural_zeros"
-            else None
-        )
-
-        x_hat_ref: torch.Tensor | None = None
-        ei_terms: list[torch.Tensor] = []
-        last_g = 0
-        for _ in range(max(1, self.n_group_samples)):
-            # Drawn even when unused, so an alpha = 0 control consumes the stream
-            # exactly as its alpha = 1 partner does.
-            g = self._group.sample(self._rng)
-            last_g = g
-            if self.alpha == 0.0:
-                continue
-            x_hat, prediction, transformed = equivariant_imaging_branches(
-                reconstruct, forward_op, self._group, y, g
-            )
-            if x_hat_ref is None:
-                x_hat_ref = x_hat
-            if support is not None and self.band_limited_target:
-                transformed = band_project(transformed, support)
-            if mc is not None:
-                # T_g carries anatomy off the maps' support, where f's output is zero
-                # by construction; scoring it there is a target no network can reach.
-                transformed = mc.restrict(transformed)
-            context = {"transformed_recon": transformed}
-            ei_terms.append(ei_loss_fn(prediction=prediction, target=target_batch, context=context))
-        if ei_terms:
-            equivariance = torch.stack(ei_terms).mean()
-        else:
-            # A zero weight must not cost a second forward, nor let 0 * NaN reach the total.
-            x_hat_ref = reconstruct(y)
-            equivariance = x_hat_ref.new_zeros(())
-
-        assert x_hat_ref is not None  # loop runs at least once
-        consistency = self._consistency_term(
-            raw_outputs[0], x_hat_ref, batch_context, target_batch, support
-        )
-
-        total = consistency + self.alpha * equivariance if ei_terms else consistency
-        return {
-            "g_total_loss": total,
-            "loss": total,
-            "loss_consistency": consistency.detach(),
-            "loss_equivariance": equivariance.detach(),
-            # A host int already; copying it to the device blocked on every step.
-            "ei_group_element": float(last_g),
-        }
+        return compute_losses(self, input_batch, target_batch, epoch, **kwargs)
 
 
 __all__ = ["EquivariantImagingStrategy", "equivariant_imaging_branches"]

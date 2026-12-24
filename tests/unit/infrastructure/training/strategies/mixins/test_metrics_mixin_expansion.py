@@ -57,6 +57,7 @@ from typing import Any
 import pytest
 import torch
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import MetricsMixin
 
 # ---------------------------------------------------------------------------
@@ -144,6 +145,9 @@ def _make_mixin(
     s = MetricsMixin.__new__(MetricsMixin)
     s.config = config if config is not None else SimpleNamespace()
     s.device = device or torch.device("cpu")
+    s.adapter_chains = {}
+    s.loop_state = LoopState()
+    s._compute_losses = lambda *a, **k: ({"g_total_loss": torch.tensor(0.5)}, {})
     if training_computer is not None:
         s._training_computer = training_computer
     if validation_computer is not None:
@@ -161,10 +165,12 @@ def _make_mixin(
 
 
 class TestExtractMetricsFromConfig:
-    def test_dict_with_true_flags_keeps_only_enabled(self) -> None:
+    @pytest.mark.parametrize("cfg", [{"psnr": True}, {}, None])
+    def test_a_non_schema_config_is_refused(self, cfg) -> None:
+        """A dict returned flag names as metric names, unvalidated; it now raises."""
         s = _make_mixin()
-        out = s._extract_metrics_from_config({"psnr": True, "ssim": True, "mae": False})
-        assert sorted(out) == ["psnr", "ssim"]
+        with pytest.raises(TypeError, match="MetricsConfigSchema"):
+            s._extract_metrics_from_config(cfg)
 
     def test_namespace_picks_up_compute_flags(self) -> None:
         s = _make_mixin()
@@ -177,19 +183,18 @@ class TestExtractMetricsFromConfig:
         out = s._extract_metrics_from_config(cfg)
         assert sorted(out) == ["lpips", "mae", "psnr"]
 
-    def test_namespace_with_no_flags_falls_back_to_default(self) -> None:
-        """If nothing is set, the extractor returns the documented
-        ``['psnr', 'ssim']`` default — i.e. the mixin always gives
-        the metrics computer *something* to compute."""
+    def test_namespace_with_no_flags_selects_nothing(self) -> None:
+        """Nothing switched on measures nothing: no metric is invented."""
         s = _make_mixin()
         cfg = SimpleNamespace(unrelated="value")
         out = s._extract_metrics_from_config(cfg)
-        assert out == ["psnr", "ssim"]
+        assert out == []
 
-    def test_empty_dict_falls_back_to_default(self) -> None:
+    def test_a_metric_listed_twice_raises(self) -> None:
+        """``psnr`` and ``PSNR`` are one metric; two columns of it are refused."""
         s = _make_mixin()
-        out = s._extract_metrics_from_config({})
-        assert out == ["psnr", "ssim"]
+        with pytest.raises(ValueError, match="twice"):
+            s._extract_metrics_from_config(SimpleNamespace(compute=["psnr", "PSNR"]))
 
 
 # ---------------------------------------------------------------------------
@@ -203,9 +208,7 @@ class TestConvertMetricsToFloats:
         assert out == {"psnr": 12.5}
 
     def test_multi_element_tensor_uses_mean(self) -> None:
-        out = MetricsMixin._convert_metrics_to_floats(
-            {"ssim": torch.tensor([0.8, 1.0, 0.6])}
-        )
+        out = MetricsMixin._convert_metrics_to_floats({"ssim": torch.tensor([0.8, 1.0, 0.6])})
         assert out["ssim"] == pytest.approx((0.8 + 1.0 + 0.6) / 3.0, rel=1e-6)
 
     def test_complex_tensor_takes_real_part(self) -> None:
@@ -344,12 +347,8 @@ class TestApplyMetricTransforms:
 
     def test_explicit_magnitude_transform_on_complex(self) -> None:
         s = _make_mixin(config=_config_with())
-        pred = torch.complex(
-            torch.full((1, 1, 4, 4), 3.0), torch.full((1, 1, 4, 4), 4.0)
-        )
-        target = torch.complex(
-            torch.full((1, 1, 4, 4), 6.0), torch.full((1, 1, 4, 4), 8.0)
-        )
+        pred = torch.complex(torch.full((1, 1, 4, 4), 3.0), torch.full((1, 1, 4, 4), 4.0))
+        target = torch.complex(torch.full((1, 1, 4, 4), 6.0), torch.full((1, 1, 4, 4), 8.0))
         cfg = SimpleNamespace(domain=None, transform="magnitude")
         out_pred, out_target = s._apply_metric_transforms(pred, target, cfg)
         assert torch.allclose(out_pred, torch.full((1, 1, 4, 4), 5.0), atol=1e-5)
@@ -719,10 +718,11 @@ class TestComputeTrainingMetrics:
         assert out == {"train_psnr": 25.0, "train_ssim": 0.8}
         assert len(computer.compute_calls) == 1
 
-    def test_shape_mismatch_returns_empty(self) -> None:
-        """If pred/target shapes disagree and the adapter cannot
-        reconcile them, the computation is skipped (returns ``{}``)
-        rather than crashing the training step."""
+    def test_shape_mismatch_raises(self) -> None:
+        """Pred/target shapes that the adapter cannot reconcile refuse the computation.
+
+        No silent skip: the arm must declare the adapter or disable tracking.
+        """
         computer = _FakeComputer()
         s = _make_mixin(
             config=SimpleNamespace(
@@ -737,8 +737,8 @@ class TestComputeTrainingMetrics:
         # Different batch sizes — TorchIOAdapter cannot reconcile.
         pred = torch.randn(1, 1, 4, 4)
         target = torch.randn(2, 1, 8, 8)
-        out = s._compute_training_metrics(pred, target, config=cfg, current_step=1)
-        assert out == {}
+        with pytest.raises(ValueError, match="one shape"):
+            s._compute_training_metrics(pred, target, config=cfg, current_step=1)
         assert computer.compute_calls == []
 
     def test_dict_pred_unpacks_reconstruction_key(self) -> None:
@@ -814,13 +814,19 @@ class TestValidationStep:
         s = _make_mixin(
             config=SimpleNamespace(
                 data=SimpleNamespace(target_channels=None),
-                validation=SimpleNamespace(transform=None, output_transform=None),
+                validation=SimpleNamespace(
+                    transform=None,
+                    output_transform=None,
+                    loader=SimpleNamespace(chunk_size=None),
+                ),
             ),
             env=env,
             validation_computer=computer,
         )
         out = s.validation_step(torch.ones(1, 1, 4, 4), torch.full((1, 1, 4, 4), 2.0))
-        assert out == {"psnr": 31.0}
+        assert out == {"psnr": 31.0, "val_loss": out["val_loss"]}
+        # val_loss is the strategy's own objective, written by the shared owner.
+        assert float(out["val_loss"]) == 0.5
         # eval() called once before fwd; train() called once after.
         assert gen.eval_calls == 1
         assert gen.train_calls == 1
@@ -844,7 +850,11 @@ class TestValidationStep:
         s = _make_mixin(
             config=SimpleNamespace(
                 data=SimpleNamespace(target_channels=None),
-                validation=SimpleNamespace(transform=None, output_transform=None),
+                validation=SimpleNamespace(
+                    transform=None,
+                    output_transform=None,
+                    loader=SimpleNamespace(chunk_size=None),
+                ),
             ),
             env=env,
             validation_computer=computer,
@@ -866,7 +876,11 @@ class TestValidationStep:
         s = _make_mixin(
             config=SimpleNamespace(
                 data=SimpleNamespace(target_channels=None),
-                validation=SimpleNamespace(transform=None, output_transform=None),
+                validation=SimpleNamespace(
+                    transform=None,
+                    output_transform=None,
+                    loader=SimpleNamespace(chunk_size=None),
+                ),
             ),
             env=env,
             validation_computer=computer,
@@ -947,9 +961,7 @@ class TestIfftSenseAdjointSmapsSelection:
     @staticmethod
     def _coil_kspace(coils: int = 4, size: int = 8) -> torch.Tensor:
         torch.manual_seed(0)
-        return torch.complex(
-            torch.randn(1, coils, size, size), torch.randn(1, coils, size, size)
-        )
+        return torch.complex(torch.randn(1, coils, size, size), torch.randn(1, coils, size, size))
 
     def test_multielement_cached_smaps_does_not_raise(self) -> None:
         s = _make_mixin(config=_config_with())

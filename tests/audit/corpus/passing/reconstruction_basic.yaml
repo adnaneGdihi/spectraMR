@@ -22,25 +22,31 @@ training:
   output_dir: experiments/results/corpus_reconstruction_basic
 
 data:
-  coil_processing_mode: rss
   dataset_type: synthetic
-  patch_size:
-    - 32
-    - 32
-    - 1
-  batch_size: 4
-  num_workers: 0
-  normalize_kspace: false
-  normalize_images: true
-  validation_split: 0.1
-  target_channels: 1
-  samples_per_volume: 2
   datasets:
     - name: dummy
       path: databases/m4raw/data/multicoil_train
   caching:
     strategy: none
 
+  loader:
+    batch_size: 4
+    num_workers: 0
+  coils:
+    processing_mode: rss
+  split:
+    validation_fraction: 0.1
+  domain:
+    target_channels: 1
+  processing:
+    enable_kspace_normalization: false
+    enable_image_normalization: true
+  sampling:
+    patch_size:
+      - 32
+      - 32
+      - 1
+    samples_per_volume: 2
 model:
   model_type: standard_unet
   in_channels: 1
@@ -54,39 +60,47 @@ model:
     dropout: 0.0
 
 optimization:
-  learning_rate: 0.0001
-  optimizer_type: adam
-  weight_decay: 0.0
-  beta1: 0.9
-  beta2: 0.999
-  use_amp: false
-  enable_gradient_clipping: true
-  gradient_clip_method: norm
-  gradient_clip_value: 1.0
   scheduler:
     type: cosine_annealing
     T_max: 10
     eta_min: 0.000001
     warm_up_epochs: 0
 
+  optimizer:
+    type: adam
+    learning_rate: 0.0001
+    weight_decay: 0.0
+    beta1: 0.9
+    beta2: 0.999
+  gradient:
+    clip:
+      enabled: true
+      method: norm
+      value: 1.0
+  precision:
+    enabled: false
 logging:
-  log_interval: 5
-  log_to_file: false
-  log_to_console: true
-  enable_experiment_tracking: false
-  level: warning
-  log_dir: experiments/results/corpus_reconstruction_basic/logs
-  enable_tensorboard: false
 
+  sinks:
+    level: warning
+    to_console: true
+    to_file: false
+    dir: experiments/results/corpus_reconstruction_basic/logs
+  intervals:
+    log: 5
+  tracking:
+    enabled: false
+    enable_tensorboard: false
 losses:
-  output_domain: image
   image_losses:
-    - name: mse
+    - name: l2
       weight: 1.0
       enabled: true
   kspace_losses: []
   complex_losses: []
 
+  policy:
+    output_domain: image
 metrics:
   compute_psnr: true
   compute_ssim: true
@@ -95,8 +109,9 @@ metrics:
 
 validation:
   enabled: true
-  eval_interval: 5
 
+  schedule:
+    interval_steps: 5
 physics:
   kspace:
     enforce_hermitian_symmetry: false

@@ -14,13 +14,18 @@ an unknown / unimplemented ``method`` raises at startup (no silent fallback).
 
 from __future__ import annotations
 
+import contextlib
 import logging
+from collections.abc import Iterator
 from typing import Any, ClassVar
 
+import numpy as np
 import torch
 from torch.nn.functional import interpolate, mse_loss
 
+from spectramr.config.schemas.enums import HeldOutLevelKind, LifecycleStage, TwinSeverityAxis
 from spectramr.config.schemas.physics import subvoxel_input_channels
+from spectramr.core.device_backend import backend_for
 from spectramr.core.metrics.anchor_conformal import (
     AnchorConformalCalibrator,
     local_detail_score,
@@ -29,6 +34,10 @@ from spectramr.core.metrics.b0_field_rmse import B0FieldRMSE
 from spectramr.core.metrics.quantitative.qmri_agreement import qmri_agreement_metrics
 from spectramr.core.metrics.subject_conformal import SubjectResidualBank
 from spectramr.core.metrics.super_nyquist_fidelity import SuperNyquistFidelity
+from spectramr.core.module_utils import has_buffers_or_dropout
+from spectramr.core.seed_lookup import fixed_seed_with_alias
+from spectramr.infrastructure.builders.leaf.adapter_builders import apply_pre_loss_target
+from spectramr.infrastructure.physics.fft_ops import _to_complex
 from spectramr.infrastructure.physics.marker_realisation import realisation_seeds, wrong_seed
 from spectramr.infrastructure.physics.multi_acquisition import (
     AcquisitionResult,
@@ -58,7 +67,23 @@ from spectramr.infrastructure.physics.tissue_factor import (
     tissue_kappa_map,
 )
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.mixins.twin_held_out import (
+    measured_field_blocker,
+    severity_axes,
+    severity_axes_blocker,
+)
 from spectramr.infrastructure.training.strategies.mixins.utils import pick_present
+from spectramr.infrastructure.training.strategies.rng_streams import validation_generator
+from spectramr.infrastructure.training.strategies.validation_windowing import (
+    crop_to,
+    pad_to,
+    padded_extent,
+    tile_batch,
+    tile_grid,
+    untile_batch,
+    validation_tile_for,
+)
+from spectramr.infrastructure.training.utils.domain_inference import loss_inverts_kspace_target
 from spectramr.models.capabilities import StrategyCapabilities
 
 logger = logging.getLogger(__name__)
@@ -68,7 +93,28 @@ logger = logging.getLogger(__name__)
 _B0_METHODS = ("dual_echo", "bssfp_banding")
 # Fixed seed for the validation dither: one checkpoint must score the same
 # every time it is evaluated, or the selection metric is noise.
-_VALIDATION_SEED = 0
+
+
+def _real_stack_twin_blocker(config: Any) -> str | None:
+    """Why the validation twin cannot corrupt the measured stack (path A), else None.
+
+    The stack's channels are separate acquisitions, so only receiver noise, drawn
+    independently per channel, corrupts each one as the scanner would.
+    """
+    from spectramr.infrastructure.training.twin_domain import twin_stages
+    from spectramr.infrastructure.training.utils.held_out_severity import (
+        declared_validation_twin,
+    )
+
+    held = declared_validation_twin(config)
+    extra = [] if held is None else [s for s in twin_stages(held.twin) if s != "noise"]
+    if not extra:
+        return None
+    return (
+        "physics.multi_acquisition.use_real_stack loads the measured acquisition stack (path "
+        f"A), whose channels are separate acquisitions, not coils of one image; {extra} would "
+        "couple or reshape them, so the validation twin on path A takes the noise axis only"
+    )
 
 
 class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
@@ -78,6 +124,62 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
     field with the arm model, and minimise ``MSE(pred_field, field)`` plus a
     light spatial-smoothness term (fields are smooth).
     """
+
+    #: False inside a held-out level, so the subject bank stays in distribution.
+    _record_subjects: bool = True
+
+    @classmethod
+    def held_out_level_blocker(cls, config: Any, kind: HeldOutLevelKind) -> str | None:
+        cfg = config.physics.multi_acquisition
+        if kind is HeldOutLevelKind.VALIDATION_TWIN and cfg.use_real_stack:
+            return _real_stack_twin_blocker(config)
+        if kind is not HeldOutLevelKind.SEVERITY:
+            return super().held_out_level_blocker(config, kind)
+        if cfg.use_real_stack:
+            return (
+                "physics.multi_acquisition.use_real_stack feeds the measured stack (path A), so "
+                "there is no simulator to hold at a severity"
+            )
+        axes = severity_axes(MultiAcquisitionSimulator, cfg, config)
+        measured = measured_field_blocker(config, axes)
+        return measured or severity_axes_blocker(MultiAcquisitionSimulator, cfg, config)
+
+    def held_out_axes(self) -> tuple[TwinSeverityAxis, ...]:
+        cfg = self.config.physics.multi_acquisition
+        return severity_axes(MultiAcquisitionSimulator, cfg, self.config)
+
+    @contextlib.contextmanager
+    def held_out_level(self, kind: HeldOutLevelKind, level: float) -> Iterator[None]:
+        """Hold the synthesis at ``level``; the subject bank records in-distribution residuals only.
+
+        A validation-twin level corrupts the loaded stack in the seam, so only the bank is held.
+        """
+        if kind not in (HeldOutLevelKind.SEVERITY, HeldOutLevelKind.VALIDATION_TWIN):
+            raise NotImplementedError(f"{type(self).__name__} has no held-out {kind} operator")
+        self._record_subjects = False
+        try:
+            if kind is HeldOutLevelKind.SEVERITY:
+                with self.macq.at_severity(dict.fromkeys(self.held_out_axes(), float(level))):
+                    yield
+            else:
+                yield
+        finally:
+            self._record_subjects = True
+
+    inference_requires: ClassVar[str | None] = (
+        "It synthesises a multi-acquisition stack from the target (or reads a real "
+        "stack with its field map) and grades a B0/B1 field map, not an image."
+    )
+
+    @classmethod
+    def converts_loader_target(cls, config: object) -> bool:
+        """The loss inverse-transforms a raw k-space target itself."""
+        return loss_inverts_kspace_target(config)
+
+    #: The train path applies the declared pre_loss_target chain to the target.
+    applies_pre_loss_target: ClassVar[bool] = True
+    #: Neither train_step nor validation_step runs _prepare_model_input: both feed the input as loaded.
+    prepares_model_input: ClassVar[bool] = False
 
     # #183: the training step never scores train_* metrics; declare none.
     reports_train_metrics = False
@@ -90,6 +192,7 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
     #: Validation keys this strategy's own ``validation_step`` writes (cohort
     #: review 2026-09-02, T0.5); ``validation.scoring.compute`` may name them.
     capabilities = StrategyCapabilities(
+        paradigm="multi_acquisition",
         emitted_metrics=frozenset(
             {
                 "val_b0_field_rmse",
@@ -104,8 +207,33 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
                 "val_kappa_predicted",
                 "val_psnr",
                 "val_shift_mae_px",
+                # _measure_kappa's spectrum; the per-band snf_band_<i>_lo<edge> keys
+                # depend on the declared band edges and are not listed.
+                "val_snf_sub_nyquist",
+                "val_snf_super_nyquist",
+                "val_snf_floor_super_nyquist",
+                "val_snf_gain_over_floor",
+                # _measure_psf
+                "val_psf_fwhm_measured",
+                "val_psf_fwhm_assumed",
+                "val_psf_identifiability",
+                "val_psf_fwhm_error",
+                # _calibrate_conformal; per-stratum coverage_s<i> / n_calib_s<i> are not listed.
+                "val_conformal_nominal",
+                "val_conformal_guaranteed",
+                "val_conformal_worst_coverage",
+                "val_conformal_n_unmeasured",
+                "val_conformal_mean_half_width",
+                # qmri_agreement_metrics on (pred_field, field)
+                "val_bland_altman_bias",
+                "val_limits_of_agreement_upper",
+                "val_limits_of_agreement_lower",
+                "val_icc_3_1",
+                "val_coefficient_of_variation",
+                "val_mae",
             }
-        )
+        ),
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
     )
 
     def __init__(self, env: Any, device: torch.device | None = None, **kwargs: Any) -> None:
@@ -128,7 +256,7 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
         reg = cfg.subvoxel_registration
         self._shift_source = reg.shift_source
         self._max_shift_px = float(reg.max_shift_px)
-        self._marker_seed = int(reg.marker_seed)
+        self._marker_seed = fixed_seed_with_alias("marker", reg.marker_seed, "marker_seed")
         self._per_sample_marker = reg.marker_realisation == "per_sample"
         self._marker_epoch, self._marker_ordinal = -1, 0
         self._probe_target = cfg.band_probe.target_realisation
@@ -146,12 +274,14 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
             n_frames=cfg.n_frames,
             sr_scale=cfg.sr_scale,
             n_phase_cycles=getattr(cfg, "n_phase_cycles", 4),
+            b1_range=cfg.b1_range,
+            temporal_noise_std=cfg.temporal_noise_std,
             subvoxel_max_shift_px=reg.max_shift_px,
             marker_enabled=marker_enabled,
             marker_grid_spacing=reg.marker_grid_spacing,
             marker_sigma=reg.marker_sigma,
             marker_jitter=reg.marker_jitter,
-            marker_seed=reg.marker_seed,
+            marker_seed=self._marker_seed,
             # Physical-units fiducial. Unset on the synthetic M4Raw arm, where
             # the grid IS the resolution; required on real ULF->HF data, where
             # the volume sits on a 3T grid 3-7x finer than the 64mT scanner
@@ -176,6 +306,7 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
         # information; flat PSNR at 0.5 px error means the front end failed.
         self._last_shift_mae: torch.Tensor | None = None
         self._last_shifts: torch.Tensor | None = None
+        self._last_shift_rows: list[list[list[float]]] | None = None
         self._last_band_loss: torch.Tensor | None = None
         self._last_hf_loss: torch.Tensor | None = None
         self._last_task_loss: torch.Tensor | None = None
@@ -204,6 +335,8 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
             else None
         )
         self._last_band_spectrum: dict[str, float] = {}
+        # Whether skipping a probe pass would change training; None until one has run.
+        self._probe_has_side_effects: bool | None = None
         if self._band_probe_enabled:
             logger.info(
                 "[MultiAcq] band_probe on: edges=%s super_bands=%s lambda_band=%.4g",
@@ -355,15 +488,6 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
 
     # ── helpers ───────────────────────────────────────────────────────────
     @staticmethod
-    def _to_complex(batch: torch.Tensor) -> torch.Tensor:
-        if torch.is_complex(batch):
-            return batch
-        c = batch.shape[1]
-        if c >= 2 and c % 2 == 0:
-            return torch.complex(batch[:, 0::2], batch[:, 1::2])
-        return batch.to(torch.complex64)
-
-    @staticmethod
     def _unit_scale(mag: torch.Tensor) -> torch.Tensor:
         """Divide a magnitude batch by its per-sample 99.5th percentile.
 
@@ -396,8 +520,8 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
         """
         if target_batch.ndim == 5:  # [B, C, H, W, D] -> mid slice
             target_batch = target_batch[..., target_batch.shape[-1] // 2]
-        x = self._to_complex(self._to_device(target_batch))
-        if self.config.data.dataset_type == "kspace":
+        x = _to_complex(target_batch)
+        if loss_inverts_kspace_target(self.config):
             from spectramr.infrastructure.physics.fft_ops import ifft2c
 
             x = ifft2c(x)
@@ -478,7 +602,7 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
             return None
         key = "b0_map" if self.macq.method in _B0_METHODS else "b1_map"
         field = batch.get(key)
-        return self._to_device(field) if field is not None else None
+        return field
 
     def _condition_on_shifts(self, res: Any) -> torch.Tensor:
         """Append per-frame shift-conditioning maps to the acquisition stack.
@@ -506,6 +630,7 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
 
         if self._shift_source == "oracle":
             shifts = true_shifts
+            rows = res.shift_rows
         elif self._shift_source == "recovered":
             if res.marker_stack is None:
                 raise ValueError(
@@ -522,8 +647,10 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
                 estimate_subpixel_shifts(ref.expand(b, 1, h, w), res.marker_stack)
                 * self.macq.sr_scale
             ).detach()
+            rows = None
         else:  # "blind" — Literal-validated upstream, so no other value reaches here
             shifts = torch.zeros_like(true_shifts)
+            rows = np.zeros(tuple(true_shifts.shape), dtype=np.float32).tolist()
 
         if true_shifts is not None and self._shift_source != "blind":
             self._last_shift_mae = (shifts - true_shifts).abs().mean().detach()
@@ -531,8 +658,10 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
             self._last_shift_mae = true_shifts.abs().mean().detach()
 
         self._last_shifts = shifts
+        # The one device-to-host copy of the step, unless the simulator already made it.
+        self._last_shift_rows = shifts.tolist() if rows is None else rows
         if self._psf_enabled:
-            self._last_psf_channel = self._psf_channel(res, shifts)
+            self._last_psf_channel = self._psf_channel(res)
         if self._marker_channels:
             if res.marker_stack is None:
                 raise ValueError(
@@ -567,7 +696,9 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
             )
         return torch.cat((stack, maps, self._last_psf_channel), dim=1)
 
-    def _calibrate_conformal(self, res: Any, pred_field: torch.Tensor) -> dict[str, float]:
+    def _calibrate_conformal(
+        self, res: Any, pred_field: torch.Tensor, field: torch.Tensor
+    ) -> dict[str, float]:
         """Calibrate on the fiducial, then TEST the guarantee on the anatomy.
 
         Two residual sets. The marker's is computable with no ground truth,
@@ -576,6 +707,7 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
         used ONLY to check the assumption, never to calibrate. Calibrating on it
         would be assuming what the arm is meant to test. Strata are scored on the
         PREDICTION on both sides, the only score an inference-time interval has.
+        ``field`` is the graded (untiled, cropped) reference matching ``pred_field``.
         """
         if (
             self._conformal is None
@@ -599,10 +731,11 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
             support = (marker_hr > 0.05 * marker_hr.amax()).to(marker_hr.dtype)
             try:
                 self._conformal.fit(marker_pred - marker_hr, local_detail_score(marker_pred), support)
-            except ValueError as exc:  # too few points for the declared strata
-                logger.warning("[MultiAcq] conformal calibration skipped: %s", exc)
-                return {}
-            report = self._conformal.coverage(pred_field - res.field, local_detail_score(pred_field))
+            except ValueError as exc:
+                raise ValueError(
+                    f"conformal calibration failed (too few fiducial points for the declared strata?): {exc}"
+                ) from exc
+            report = self._conformal.coverage(pred_field - field, local_detail_score(pred_field))
         out = report.as_dict()
         # Interval width matters as much as coverage: an infinitely wide band
         # covers everything and says nothing.
@@ -611,7 +744,12 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
         )
         return out
 
-    def _estimate_lr_kernel(self, res: Any, shifts: torch.Tensor) -> torch.Tensor:
+    def _pooled_shift_rows(self) -> list[list[list[float]]]:
+        """First-frame shifts in pooled (LR) pixels, divided on the host in float32 like the device op."""
+        rows = np.asarray(self._last_shift_rows, dtype=np.float32)[:, :1]
+        return (rows / np.float32(self.macq.sr_scale)).tolist()
+
+    def _estimate_lr_kernel(self, res: Any) -> torch.Tensor:
         """Solve for the blur the acquisition applied, ``[B, 1, 1, k, k]``.
 
         BOTH sides at the POOLED resolution. Upsampling the observed frame back
@@ -619,13 +757,12 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
         estimate (it read 18% low that way); here the pooling is common to both
         sides and divides out, so what is left is the blur alone.
         """
-        s_scale = self.macq.sr_scale
         with torch.no_grad():
             observed = res.marker_stack[:, :1]
             known = self.macq.pooled(res.marker_hr).to(observed.dtype)
             # The frame was dithered before pooling, so align first or the
             # displacement is absorbed into the kernel as a shifted centroid.
-            known = fourier_shift(known, shifts[:, :1] / s_scale)
+            known = fourier_shift(known, self._pooled_shift_rows())
             cfg = self._psf_cfg
             return estimate_psf(
                 observed,
@@ -635,7 +772,7 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
                 control_grid=(cfg.control_rows, cfg.control_cols),
             )
 
-    def _psf_channel(self, res: Any, shifts: torch.Tensor) -> torch.Tensor:
+    def _psf_channel(self, res: Any) -> torch.Tensor:
         """The kernel ``forward_psf.source`` names, rendered as ``|OTF|`` ``[B,1,h,w]``."""
         b, _n, h, w = res.stack.shape
         if self._psf_cfg.source == "measured":
@@ -644,7 +781,7 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
                     "forward_psf.source='measured' but the simulator produced no "
                     "marker stack to measure the kernel from."
                 )
-            return otf_channel(self._estimate_lr_kernel(res, shifts), (h, w)).detach()
+            return otf_channel(self._estimate_lr_kernel(res), (h, w)).detach()
         # "assumed" (Literal-validated upstream): a constant, so rendered once per grid.
         key = (h, w, res.stack.device, res.stack.dtype)
         if self._assumed_otf_key != key:
@@ -669,7 +806,7 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
         if shifts is None:
             self._last_psf = {}
             return {}
-        measured = self._estimate_lr_kernel(res, shifts)
+        measured = self._estimate_lr_kernel(res)
         with torch.no_grad():
             known = self.macq.pooled(res.marker_hr).to(measured.dtype)
             assumed = self._assumed_lr_kernel.to(measured.device, measured.dtype)
@@ -706,7 +843,7 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
             # displacement itself: 6.3% at a 1.5 px dither, which would read as a
             # 6% error in the declared relaxometry. The shift is applied in LR
             # pixels, matching the pooled grid the comparison happens on.
-            ref = fourier_shift(ref, shifts[:, :1] / self.macq.sr_scale)
+            ref = fourier_shift(ref, self._pooled_shift_rows())
             support = (ref > 0.05 * ref.amax()).to(lr.dtype)
             self._last_kappa_measured = measured_gain(ref, lr, support).mean()
 
@@ -722,7 +859,35 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
         rho = self._snf.transfer(pred, target)
         return (1.0 - rho[:, list(self._snf.super_nyquist_bands)]).mean()
 
-    def _band_probe(self, res: Any) -> torch.Tensor | None:
+    def _band_probe_due(self) -> bool:
+        """Whether a training step runs the unweighted probe: it is logged or has side effects."""
+        if self._probe_has_side_effects is not False:
+            return True
+        iteration = self.loop_state.iteration
+        return (
+            iteration % self.config.logging.intervals.log == 0
+            or iteration == self.loop_state.final_iteration
+        )
+
+    def _unweighted_probe(self, res: Any) -> torch.Tensor | None:
+        """The probe as a training diagnostic; the first pass learns whether it is skippable."""
+        first = self._probe_has_side_effects is None
+        if first:
+            self._probe_has_side_effects = has_buffers_or_dropout(self.generator_model)
+            before = self._rng_states()
+        # DDP skips its next buffer broadcast after a no-grad forward, so a generator with
+        # buffers keeps the graph; otherwise ranks would validate different statistics.
+        with torch.set_grad_enabled(self._probe_has_side_effects and torch.is_grad_enabled()):
+            probe = self._band_probe(res, report=False)
+        if first and not all(map(torch.equal, before, self._rng_states())):
+            self._probe_has_side_effects = True
+        return probe
+
+    def _rng_states(self) -> list[torch.Tensor]:
+        device = next(self.generator_model.parameters()).device
+        return [torch.get_rng_state(), *backend_for(device).get_rng_state_all()]
+
+    def _band_probe(self, res: Any, *, report: bool = True) -> torch.Tensor | None:
         """Push the KNOWN fiducial through the network; measure per-band transfer.
 
         The marker frames are ``sr_scale``-pooled, sub-pixel-shifted views of a
@@ -733,9 +898,9 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
         Nyquist the content was measured and a high gain proves nothing.
 
         Returns the loss over the super-Nyquist bands, or ``None`` when the
-        probe is off. The spectrum is cached for reporting either way, so the
+        probe is off. With ``report`` the spectrum is cached as well, so the
         control arm (``lambda_band=0``) reports the same numbers it does not
-        optimise.
+        optimise; each entry is a host read, so training passes leave it out.
         """
         if self._snf is None or res.marker_stack is None:
             # Clear rather than leave the previous step's numbers in place: a
@@ -777,6 +942,10 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
         # the ringing would discard real information. A support weight becomes
         # meaningful only once the marker is embedded alongside anatomy.
         rho = self._snf.transfer(pred, self._probe_loss_target(res, target))
+        loss = (1.0 - rho[:, list(self._snf.super_nyquist_bands)]).mean()
+        self._last_band_spectrum = {}
+        if not report:
+            return loss
         spectrum = self._snf.spectrum(pred, target)
         # The FLOOR: what a plain interpolator scores on the same instrument.
         # It is not zero, and it is arm-dependent. Boxcar pooling is not an
@@ -793,8 +962,7 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
             spectrum["snf_super_nyquist"] - spectrum["snf_floor_super_nyquist"]
         )
         self._last_band_spectrum = spectrum
-        sup = list(self._snf.super_nyquist_bands)
-        return (1.0 - rho[:, sup]).mean()
+        return loss
 
     def _probe_loss_target(self, res: Any, matched: torch.Tensor) -> torch.Tensor:
         """The marker the instrument term is optimised against.
@@ -833,7 +1001,9 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
 
     @property
     def _needs_loaded_input(self) -> bool:
-        return self._input_stream == "acquired" or self._fov_mask != "none"
+        return (
+            self._input_stream == "acquired" or self._fov_mask != "none" or self._use_real_stack
+        )
 
     def _acquired_result(self, ulf: torch.Tensor, m0: torch.Tensor) -> AcquisitionResult:
         """The REAL 64 mT slice as a one-frame, undithered acquisition (VFU-07)."""
@@ -853,6 +1023,7 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
         generator: torch.Generator | None = None,
         marker_seeds: tuple[int, ...] | None = None,
         acquired_input: torch.Tensor | None = None,
+        training: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         m0 = self._clean_magnitude(target_batch)
         self._last_anat = m0.detach()  # object support for display masking
@@ -903,7 +1074,11 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
         # Unlike a shift-supervision term, this one reaches the weights: it
         # constrains the network's OUTPUT on the instrument, not the
         # parameterless phase correlation that reads the offsets.
-        probe = self._band_probe(res)
+        probe = None
+        if not training or self._lambda_band > 0.0:
+            probe = self._band_probe(res, report=not training)
+        elif self._band_probe_due():
+            probe = self._unweighted_probe(res)
         self._last_band_loss = None if probe is None else probe.detach()
         if probe is not None and self._lambda_band > 0.0:
             loss = loss + self._lambda_band * probe
@@ -927,8 +1102,7 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
                 "multi_acquisition.use_real_stack=true requires a real b0_map in the "
                 "batch (oracle_bssfp emits it) — nothing to grade against."
             )
-        field = self._to_device(external_field)
-        stack = self._to_device(stack)
+        field = external_field
         # Anatomy support for display masking: RSS magnitude of the real stack.
         self._last_anat = (stack.abs() if torch.is_complex(stack) else stack).detach()
         pred = self.generator_model(stack)
@@ -966,9 +1140,9 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
             _lr, hr = self._unpack_batch(batch)
             target_batch = pick_present(target_batch, hr)
             input_batch = pick_present(input_batch, _lr)
-        target_batch = self._to_device(target_batch)
+        target_batch = apply_pre_loss_target(self.adapter_chains, target_batch)
         if self._needs_loaded_input:
-            kwargs["acquired_input"] = self._to_device(input_batch)
+            kwargs["acquired_input"] = input_batch
         if not self.generator_model.training:
             self.generator_model.train()
 
@@ -1007,7 +1181,15 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
                 self._batch_subjects(kwargs.get("batch"), int(target_batch.shape[0]))
             )
         if self._use_real_stack:  # Path A: the model input IS the real stack
-            loss, pred_field, field = self._real_stack_loss(input_batch, external_field)
+            stack = kwargs.get("acquired_input")
+            if stack is None:
+                stack = input_batch
+            if stack is None:
+                raise ValueError(
+                    "multi_acquisition.use_real_stack=true needs the loaded input stack, "
+                    "and this step received none."
+                )
+            loss, pred_field, field = self._real_stack_loss(stack, external_field)
         else:
             seeds = self._marker_seeds("train", epoch, int(target_batch.shape[0]))
             loss, pred_field, field = self._field_loss(
@@ -1015,6 +1197,7 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
                 external_field,
                 marker_seeds=seeds,
                 acquired_input=kwargs.get("acquired_input"),
+                training=True,
             )
         self._store_field_visuals(pred_field, field)
         out: dict[str, torch.Tensor] = {"g_total_loss": loss}
@@ -1065,6 +1248,49 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
         return out
 
     # ── validation ────────────────────────────────────────────────────────
+    def _tile_validation_inputs(
+        self,
+        target: torch.Tensor,
+        external_field: torch.Tensor | None,
+        input_batch: torch.Tensor | None,
+        tile: tuple[int, int],
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, tuple[int, int]]:
+        """Pad a validation batch to whole tiles and cut it, the LR input with the HR.
+
+        The slice is zero-padded at the bottom and right to a multiple of the tile, so a
+        slice that does not divide evenly is covered. The simulator runs on the padded HR
+        tiles, so the LR input stays consistent with it. The caller crops the output back
+        to the slice before grading. The input is either the HR slice or its ``sr_scale``
+        down-sampled stack, and is padded and tiled to match.
+        """
+        s = self.macq.sr_scale if self.macq.method == "subvoxel_sr" else 1
+        if tile[0] % s or tile[1] % s:
+            raise ValueError(f"validation tile {tile} must be a multiple of sr_scale={s}")
+        h, w = target.shape[-2:]
+        padded = (padded_extent(h, tile[0]), padded_extent(w, tile[1]))
+        target = pad_to(target, padded)
+        if external_field is not None:
+            external_field = pad_to(external_field, padded)
+        grid = tile_grid(padded, tile)
+        in_tile = tile
+        if input_batch is not None:
+            ih, iw = input_batch.shape[-2:]
+            if (ih, iw) == (h, w):
+                in_pad = padded
+            elif h % s == 0 and w % s == 0 and (ih, iw) == (h // s, w // s):
+                in_pad = (padded[0] // s, padded[1] // s)
+                in_tile = (tile[0] // s, tile[1] // s)
+            else:
+                raise ValueError(
+                    f"validation input {(ih, iw)} is not the target {(h, w)} at sr_scale={s}, "
+                    "so its tiles cannot align with the target's."
+                )
+            input_batch = tile_batch(pad_to(input_batch, in_pad), in_tile)
+        target = tile_batch(target, tile)
+        if external_field is not None:
+            external_field = tile_batch(external_field, tile)
+        return target, external_field, input_batch, grid
+
     def validation_step(
         self,
         input_batch: torch.Tensor,
@@ -1077,13 +1303,21 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
         # A real reference field (gated trainer pass) grades the model against a
         # real B0/B1 instead of the synthesised field (real-reference seam).
         external_field = b0_map if self.macq.method in _B0_METHODS else b1_map
-        if external_field is not None:
-            external_field = self._to_device(external_field)
+        target_batch = self._validation_chained_target(target_batch)
+        # Whole slices would run the synthesis and the network at full size: tile them at the
+        # training crop, and stitch the predicted and reference fields back before grading.
+        batch_size, grid, slice_hw = int(target_batch.shape[0]), None, None
+        tile = validation_tile_for(target_batch, self.config)
+        if tile is not None:
+            slice_hw = (int(target_batch.shape[-2]), int(target_batch.shape[-1]))
+            target_batch, external_field, input_batch, grid = self._tile_validation_inputs(
+                target_batch, external_field, input_batch, tile
+            )
         with torch.no_grad():
             if self._use_real_stack:  # Path A: grade model(real stack) vs real b0
                 _loss, pred_field, field = self._real_stack_loss(input_batch, external_field)
             else:
-                gen = torch.Generator(device=target_batch.device).manual_seed(_VALIDATION_SEED)
+                gen = validation_generator("multi_acquisition", 0, target_batch.device)
                 seeds = self._marker_seeds(
                     "val", 0, int(target_batch.shape[0]), kwargs.get("batch_idx")
                 )
@@ -1093,9 +1327,13 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
                     generator=gen,
                     marker_seeds=seeds,
                     acquired_input=(
-                        self._to_device(input_batch) if self._needs_loaded_input else None
+                        input_batch if self._needs_loaded_input else None
                     ),
                 )
+            if grid is not None:
+                # Crop the padding off before anything is graded.
+                pred_field = crop_to(untile_batch(pred_field, batch_size, grid), slice_hw)
+                field = crop_to(untile_batch(field, batch_size, grid), slice_hw)
             self._store_field_visuals(pred_field, field)
             bias = (pred_field - field).mean()
             mae = (pred_field - field).abs().mean()
@@ -1139,7 +1377,7 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
             if self._last_result is not None
             else {}
         )
-        if self._subject_bank is not None:
+        if self._subject_bank is not None and self._record_subjects:
             self._subject_bank.add(
                 self._batch_subjects(batch_data, int(pred_field.shape[0])),
                 pred_field - field,
@@ -1151,7 +1389,7 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
         result.update(
             {
                 f"val_{k}": v
-                for k, v in self._calibrate_conformal(self._last_result, pred_field).items()
+                for k, v in self._calibrate_conformal(self._last_result, pred_field, field).items()
             }
         )
         # Predicted vs measured contrast transfer on the fiducial. Reported on

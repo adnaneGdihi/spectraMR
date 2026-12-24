@@ -6,7 +6,7 @@ live in test_physics_modules.py — we EXTEND coverage here WITHOUT touching tha
 New coverage:
   - MaskType enum (illegal string → must raise, per CLAUDE.md pitfall #9)
   - MaskGenerator.generate_mask() for all supported mask types
-  - MaskGenerator.get_gaussian_pdf / get_variable_density_pdf
+  - MaskGenerator.get_variable_density_pdf
   - Edge: tiny shapes, B=1 shapes
   - Raises: unknown mask type string
 """
@@ -144,16 +144,6 @@ def test_generate_cartesian_peripheral_shape():
 # ---------------------------------------------------------------------------
 # PDFs
 # ---------------------------------------------------------------------------
-
-@pytest.mark.physics
-@pytest.mark.parametrize("num_lines", [32, 64, 128])
-def test_gaussian_pdf_sums_to_one(num_lines):
-    import numpy as np
-    from spectramr.infrastructure.physics.sampling import MaskGenerator
-    pdf = MaskGenerator.get_gaussian_pdf(num_lines)
-    assert abs(pdf.sum() - 1.0) < 1e-6
-    assert (pdf >= 0).all()
-
 
 @pytest.mark.physics
 @pytest.mark.parametrize("num_lines", [32, 64, 128])

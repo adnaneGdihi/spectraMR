@@ -52,21 +52,7 @@ class CPT4DMRGenerator(nn.Module, IGenerator):
         use_respiratory: bool = True,
         max_displacement: float = 0.3,
         jacobian_weight: float = 0.1,
-        **kwargs,
     ):
-        """__init__.
-
-        Args:
-            spatial_dim (int): Description.
-            san_hidden_dim (int): Description.
-            san_num_layers (int): Description.
-            tmn_hidden_dim (int): Description.
-            tmn_num_layers (int): Description.
-            out_channels (int): Description.
-            use_respiratory (bool): Description.
-            max_displacement (float): Description.
-            jacobian_weight (float): Description.
-        """
         super().__init__()
 
         self.spatial_dim = spatial_dim
@@ -93,11 +79,6 @@ class CPT4DMRGenerator(nn.Module, IGenerator):
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "cpt_4dmr"
 
     def forward(
@@ -117,23 +98,7 @@ class CPT4DMRGenerator(nn.Module, IGenerator):
 
         Returns:
             Intensity [B, N, 1] or [B, C, H, W]
-            DVF [B, N, D] (if return_dvf=True)
-
-        forward method for CPT4DMRGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            coords (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            time (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            resp_signal (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            return_dvf (bool): Expected input tensor.
-
-        Returns:
-            torch.Tensor | tuple[torch.Tensor, torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            DVF [B, N, D] (if return_dvf=True)"""
         # Handle image input (convert to coordinates)
         is_image_input = coords.dim() == 4
         if is_image_input:

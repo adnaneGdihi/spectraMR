@@ -22,10 +22,9 @@ class TestRegistration:
     def test_registered_under_canonical_name(self) -> None:
         assert "fisher_rao_geodesic" in LossRegistry.list_available()
 
-    def test_aliases_resolve(self) -> None:
-        for alias in ("fisher_rao_flow", "fr_geodesic", "information_geometry_geodesic"):
-            loss = create_loss(alias, noise_sigma=0.02)
-            assert isinstance(loss, FisherRaoGeodesicLoss)
+    def test_registry_lookup(self) -> None:
+        loss = create_loss("fisher_rao_geodesic", noise_sigma=0.02)
+        assert isinstance(loss, FisherRaoGeodesicLoss)
 
     def test_domain_is_image(self) -> None:
         assert LossRegistry._loss_domains["fisher_rao_geodesic"]["domain"] == "image"

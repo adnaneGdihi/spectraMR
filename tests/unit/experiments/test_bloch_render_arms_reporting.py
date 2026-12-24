@@ -1,7 +1,7 @@
 """The Bloch-render arms report their disentanglement readings.
 
 The four `val_*` readings of the disentangled strategy reach the validation CSV, but no
-requested table or figure lists them: a report built on a copy of a sabine run with the columns
+requested table or figure lists them: a report built on a copy of a cluster run with the columns
 added contained only `tab_2_1_main_results`. `tab_run_summary` lists every recorded metric per
 split, so the arms request it.
 """
@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from spectramr.infrastructure.reporting.catalog.registry import TABLE_EXAMPLES
+from spectramr.infrastructure.reporting.catalog.table_examples import TABLE_EXAMPLES
 
 ROOT = Path(__file__).resolve().parents[3] / "experiments/inprogress"
 ARMS = [

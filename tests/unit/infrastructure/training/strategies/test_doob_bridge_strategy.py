@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import types
 
+import pytest
 import torch
 
 from spectramr.infrastructure.training.strategies.doob_bridge_strategy import (
@@ -19,14 +20,15 @@ from spectramr.infrastructure.training.strategies.field_guided_diffusion_strateg
 from spectramr.models.generators.doob_marginal_score_unet import DoobMarginalScoreUNet
 from spectramr.models.generators.doob_residual_score_unet import DoobResidualScoreUNet
 from tests.utils.config_block_stub import block_stub
+from tests.utils.host_reads import host_reads
 
 
 def _net() -> DoobMarginalScoreUNet:
-    return DoobMarginalScoreUNet(width=16, n_blocks=2)
+    return DoobMarginalScoreUNet(width=16, num_blocks=2)
 
 
 def _rnet() -> DoobResidualScoreUNet:
-    return DoobResidualScoreUNet(width=16, n_blocks=2)
+    return DoobResidualScoreUNet(width=16, num_blocks=2)
 
 
 def _acp() -> torch.Tensor:
@@ -90,7 +92,7 @@ def test_score_translates_toward_target_and_nopin_is_noise_floor() -> None:
     # (higher variance than the coherent pinned sample), NOT an un-translated source. The weak
     # "pin != source" check it replaces passed even for an UNTRAINED net (review finding).
     torch.manual_seed(0)
-    m = DoobMarginalScoreUNet(width=16, n_blocks=2)
+    m = DoobMarginalScoreUNet(width=16, num_blocks=2)
     acp = _acp()
     src = torch.rand(4, 1, 16, 16)
     tgt = (0.82 + 0.04 * torch.randn(4, 1, 16, 16)).clamp(
@@ -420,3 +422,16 @@ def test_residual_flag_routes_loss_and_validation(monkeypatch) -> None:
     strat._compute_losses_impl(batch=_batch())
     strat._validation_forward(src, {"input": src})
     assert calls == {"loss": "uncond", "sample": "uncond"}
+
+
+@pytest.mark.parametrize(
+    ("sampler", "build"), [(doob_h_transform_sample, _net), (doob_residual_sample, _rnet)]
+)
+def test_the_sampler_reads_the_schedule_once_not_per_step(sampler, build) -> None:
+    m, src = build().eval(), torch.rand(1, 1, 16, 16)
+
+    def run(n: int) -> int:
+        with torch.no_grad():
+            return host_reads(lambda: sampler(m, src, alphas_cumprod=_acp(), n_steps=n, seed=0))
+
+    assert run(12) == run(3)

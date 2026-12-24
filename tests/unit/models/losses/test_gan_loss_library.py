@@ -192,7 +192,6 @@ def test_gradient_penalty_name_no_longer_aliases_r1() -> None:
     )
 
     assert not is_registered("gradient_penalty")
-    assert "gradient_penalty" not in LossRegistry._aliases
     with pytest.raises(ValueError):
         create_loss("gradient_penalty")
     # The canonical R1 name still resolves.
@@ -510,6 +509,18 @@ def test_a_complex_penalty_backpropagates() -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_r1_scored_returns_the_logits_and_the_penalty_of_one_forward() -> None:
+    from spectramr.models.losses.gan_loss_library import R1RegularizationLoss
+
+    torch.manual_seed(0)
+    disc = torch.nn.Sequential(torch.nn.Conv2d(1, 4, 3), torch.nn.Softplus(), torch.nn.Conv2d(4, 1, 3))
+    r1 = R1RegularizationLoss(weight=0.7)
+    x = torch.randn(2, 1, 8, 8)
+    logits, penalty = r1.scored(disc, x)
+    assert torch.equal(logits, disc(x)) and torch.equal(penalty, r1(disc, x))
+    assert not x.requires_grad
+
+
 def test_r1_on_complex_input_equals_r1_on_its_real_view() -> None:
     """The mirror of the gradient-penalty complex test, for R1.
 
@@ -776,3 +787,237 @@ def test_the_penalty_constrains_the_patch_mean_the_wasserstein_loss_scores() -> 
     assert torch.allclose(one, many, rtol=1e-4)
     # ||grad mean|| = ||w|| = 0.3 * 8 = 2.4, so the penalty is (2.4 - 1)^2.
     assert many.item() == pytest.approx((2.4 - 1.0) ** 2, rel=1e-3)
+
+
+# ---------------------------------------------------------------------------
+# R1: closed form, precision, and the critic outputs it accepts
+# ---------------------------------------------------------------------------
+
+
+class _LinearCritic(torch.nn.Module):
+    """``D(x) = <w, x>`` per sample, so ``grad_x D = w`` and R1 is ``0.5 * ||w||^2``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.w = torch.nn.Parameter(torch.randn(1, 2, 4, 4))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return (x * self.w).flatten(1).sum(1)
+
+
+def test_r1_on_a_linear_critic_is_half_the_squared_weight_norm() -> None:
+    from spectramr.models.losses.gan_loss_library import R1RegularizationLoss
+
+    critic = _LinearCritic()
+    penalty = R1RegularizationLoss(weight=1.0)(critic, torch.randn(5, 2, 4, 4))
+    penalty.backward()
+
+    assert torch.allclose(penalty, 0.5 * critic.w.detach().pow(2).sum())
+    # The double backward: d/dw of 0.5 * ||w||^2 is w.
+    assert torch.allclose(critic.w.grad, critic.w.detach(), atol=1e-6)
+
+
+def test_r1_is_computed_in_float32_under_autocast() -> None:
+    from spectramr.models.losses.gan_loss_library import R1RegularizationLoss
+
+    critic = torch.nn.Conv2d(1, 1, 3, padding=1)
+    seen: list[torch.dtype] = []
+    critic.register_forward_hook(lambda _m, _i, out: seen.append(out.dtype))
+    real = torch.randn(2, 1, 8, 8)
+
+    with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+        penalty = R1RegularizationLoss(weight=1.0)(critic, real.to(torch.bfloat16))
+    penalty.backward()
+
+    assert seen == [torch.float32] and penalty.dtype == torch.float32
+    assert torch.isfinite(penalty) and torch.isfinite(critic.weight.grad).all()
+    assert torch.allclose(penalty, R1RegularizationLoss(weight=1.0)(critic, real), rtol=2e-2)
+
+
+def test_r1_sums_the_scales_of_a_multi_scale_critic() -> None:
+    from spectramr.models.losses.gan_loss_library import R1RegularizationLoss
+
+    class _TwoScales(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.a, self.b = torch.nn.Conv2d(1, 1, 3), torch.nn.Conv2d(1, 1, 5)
+
+        def forward(self, x: torch.Tensor) -> list[torch.Tensor]:
+            return [self.a(x), self.b(x)]
+
+    class _Summed(torch.nn.Module):
+        def __init__(self, inner: _TwoScales) -> None:
+            super().__init__()
+            self.inner = inner
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            a, b = self.inner(x)
+            return a.sum() + b.sum()
+
+    critic, real, r1 = _TwoScales(), torch.randn(2, 1, 8, 8), R1RegularizationLoss(weight=1.0)
+    assert torch.allclose(r1(critic, real), r1(_Summed(critic), real))
+
+
+@pytest.mark.parametrize("output", ["ignores_input", "nested"])
+def test_r1_raises_where_it_cannot_penalise_a_gradient(output: str) -> None:
+    from spectramr.models.losses.gan_loss_library import R1RegularizationLoss
+
+    class _Bad(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.bias = torch.nn.Parameter(torch.ones(1))
+
+        def forward(self, x: torch.Tensor) -> object:
+            if output == "ignores_input":
+                return self.bias.expand(x.shape[0])
+            return [[x.sum()]]
+
+    with pytest.raises((RuntimeError, TypeError), match="R1 regularisation"):
+        R1RegularizationLoss(weight=1.0)(_Bad(), torch.randn(2, 1, 4, 4))
+
+
+# ---------------------------------------------------------------------------
+# Gradient penalty: multi-scale critics, full precision
+# ---------------------------------------------------------------------------
+
+
+def _reference_gp(disc, real, fake, alpha):
+    """The single-map penalty as written before the multi-scale change."""
+    interp = (alpha * real + (1 - alpha) * fake).requires_grad_(True)
+    per_sample = disc(interp).reshape(real.size(0), -1).mean(dim=1)
+    (g,) = torch.autograd.grad(per_sample, interp, torch.ones_like(per_sample), create_graph=True)
+    return ((torch.sqrt(g.reshape(real.size(0), -1).pow(2).sum(1) + 1e-8) - 1) ** 2).mean()
+
+
+def test_gradient_penalty_value_unchanged_for_a_single_map_critic() -> None:
+    from spectramr.models.losses.gan_loss_library import gradient_penalty_loss
+
+    disc = torch.nn.Conv2d(1, 1, 3, padding=1)
+    real, fake = torch.randn(2, 1, 8, 8), torch.randn(2, 1, 8, 8)
+    torch.manual_seed(0)
+    got = gradient_penalty_loss(disc, real, fake)
+    torch.manual_seed(0)
+    alpha = torch.rand(2, 1, 1, 1)
+    torch.testing.assert_close(got, _reference_gp(disc, real, fake, alpha))
+
+
+def test_gradient_penalty_accepts_a_multi_scale_critic() -> None:
+    """A multi-scale critic returns a list; ``.reshape`` on it raised."""
+    from spectramr.models.losses.gan_loss_library import gradient_penalty_loss
+
+    conv = torch.nn.Conv2d(1, 1, 3, padding=1)
+
+    class _MultiScale(torch.nn.Module):
+        def forward(self, x):
+            return [conv(x), conv(torch.nn.functional.avg_pool2d(x, 2))]
+
+    val = gradient_penalty_loss(_MultiScale(), torch.randn(2, 1, 8, 8), torch.randn(2, 1, 8, 8))
+    assert val.ndim == 0 and torch.isfinite(val)
+
+
+def test_gradient_penalty_runs_in_full_precision_under_autocast() -> None:
+    from spectramr.models.losses.gan_loss_library import gradient_penalty_loss
+
+    conv = torch.nn.Conv2d(1, 1, 3, padding=1)
+    scored: list[torch.dtype] = []
+
+    class _Recording(torch.nn.Module):
+        def forward(self, x):
+            out = conv(x)
+            scored.append(out.dtype)
+            return out
+
+    with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+        val = gradient_penalty_loss(_Recording(), torch.randn(2, 1, 8, 8), torch.randn(2, 1, 8, 8))
+    assert scored == [torch.float32], "the critic was differentiated twice in half precision"
+    assert val.dtype == torch.float32
+
+
+def test_adversarial_only_computes_no_reconstruction_term() -> None:
+    """The GAN computer owns l1/perceptual/SSIM; the library must not run them again."""
+    from spectramr.models.losses.gan_loss_library import CompositeGANLoss, WGANLoss
+
+    calls: list[int] = []
+
+    class _Perceptual(torch.nn.Module):
+        def forward(self, pred, target):
+            calls.append(1)
+            return pred.sum() * 0.0
+
+    loss = CompositeGANLoss(
+        adv_strategy=WGANLoss(),
+        perceptual_loss=_Perceptual(),
+        lambda_l1=1.0,
+        lambda_perceptual=1.0,
+        lambda_adv=0.5,
+        lambda_feat_match=0.0,
+        lambda_gp=0.0,
+    )
+    x, y = torch.rand(2, 1, 8, 8), torch.rand(2, 1, 8, 8)
+    out = loss.compute_generator_loss(
+        fake_outputs_d=torch.ones(2, 1), real_images=y, fake_images=x, adversarial_only=True
+    )
+
+    assert set(out) == {"g_adv_loss", "feat_match_loss", "g_total_loss"}
+    assert not calls
+    torch.testing.assert_close(out["g_total_loss"], torch.tensor(-0.5))
+
+
+def test_only_the_relativistic_loss_asks_for_real_scores() -> None:
+    from spectramr.models.losses.gan_loss_library import (
+        CompositeGANLoss,
+        LSGANLoss,
+        RALSGANLoss,
+    )
+
+    def composite(strategy):
+        return CompositeGANLoss(strategy, None, 0.0, 0.0, 1.0, 0.0, 0.0)
+
+    assert composite(RALSGANLoss()).requires_real_outputs is True
+    assert composite(LSGANLoss()).requires_real_outputs is False
+
+
+def test_the_penalty_norm_is_the_one_the_penalty_computed() -> None:
+    """One critic call on the interpolates gives both the penalty and its norm."""
+    from spectramr.models.losses.gan_loss_library import (
+        gradient_penalty_loss,
+        gradient_penalty_with_norm,
+    )
+
+    calls: list[int] = []
+    critic = _BroadcastCritic(3)
+    critic.register_forward_hook(lambda *_: calls.append(1))
+    real, fake = torch.randn(4, 1, 8, 8), torch.randn(4, 1, 8, 8)
+    torch.manual_seed(0)
+    penalty, norm = gradient_penalty_with_norm(critic, real, fake)
+    assert len(calls) == 1
+    # A linear critic has the same input gradient everywhere: ||w|| = 0.3 * 8.
+    assert norm.item() == pytest.approx(2.4, rel=1e-4) and not norm.requires_grad
+    assert penalty.item() == pytest.approx((norm.item() - 1.0) ** 2, rel=1e-4)
+    torch.manual_seed(0)
+    torch.testing.assert_close(gradient_penalty_loss(critic, real, fake), penalty)
+
+
+def test_composite_uses_the_ssim_modules_it_is_handed() -> None:
+    from spectramr.models.losses.ssim_loss import MSSSIMLoss, SSIMLoss
+
+    ssim, ms = SSIMLoss(window_size=7), MSSSIMLoss()
+    loss = _composite(lambda_ssim=0.5, lambda_ms_ssim=0.3, ssim_loss=ssim, ms_ssim_loss=ms)
+    assert loss.ssim_loss is ssim
+    assert loss.ms_ssim_loss is ms
+
+
+def test_composite_default_lpips_net_is_the_named_default(monkeypatch) -> None:
+    import spectramr.models.losses.lpips_loss as lpips_mod
+    from spectramr.models.losses.gan_loss_library import COMPOSITE_LPIPS_NET
+
+    nets: list[str] = []
+
+    class _StubLPIPS(torch.nn.Module):
+        def __init__(self, net: str = "alex") -> None:
+            super().__init__()
+            nets.append(net)
+
+    monkeypatch.setattr(lpips_mod, "LPIPSLoss", _StubLPIPS)
+    _composite(lambda_lpips=0.8)
+    assert nets == [COMPOSITE_LPIPS_NET] == ["vgg"]

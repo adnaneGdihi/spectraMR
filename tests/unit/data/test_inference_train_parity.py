@@ -1,10 +1,10 @@
 """Transform parity contract: inference transforms must match training transforms.
 
 The motivating bug: today, training data flows through
-:func:`TorchIOTransformBuilder.build_train_transforms`
+:func:`build_transform_chain` (role ``"train"``)
 (e.g. ``rss_image`` coil combine, k-space normalization, etc.), but
-inference uses :class:`InferenceDataset` which applies its own
-"minimal" preprocessing path. Two consequences:
+inference used a separate dataset class with its own "minimal"
+preprocessing path (since deleted). Two consequences:
 
 1. A model trained on ``rss_image`` 1-channel image data can silently
    receive raw 2-channel complex k-space at inference, producing
@@ -25,7 +25,6 @@ exists, this test flips to ``xpass`` and we promote it to a regular
 
 from __future__ import annotations
 
-import pytest
 
 # Avoid hard-importing project modules at collect time (some have
 # heavy dependencies). Imports happen inside the test bodies.
@@ -43,7 +42,7 @@ def test_phase2_signature_module_exists_and_computes() -> None:
     load. Until the checkpoint store and DataPipelineDirector are wired in,
     those remain xfail. But the building block they depend on lives now.
     """
-    from spectramr.data.transforms.signature import compute_transform_signature
+    from spectramr.data.chain.signature import compute_transform_signature
 
     sig = compute_transform_signature(None)
     assert isinstance(sig, str)
@@ -55,22 +54,19 @@ def test_phase2_signature_module_exists_and_computes() -> None:
 def test_phase2_diff_signatures_helper_exists() -> None:
     """``diff_signatures`` is what ``modes.infer.strict_train_parity``
     will consult at inference load. Pin the API surface."""
-    from spectramr.data.transforms.signature import diff_signatures
+    from spectramr.data.chain.signature import diff_signatures
 
     assert diff_signatures(None, None) is None
     assert diff_signatures("a" * 64, "a" * 64) is None
     assert diff_signatures("a" * 64, "b" * 64) is not None
 
 
-def test_phase2_inference_tiling_module_exists() -> None:
-    """Grid tiling wrappers exist — paradigm strategies can opt in
-    via ``supports_grid_tiling: bool``."""
-    from spectramr.data.builders.inference_tiling import build_grid_inference_handle
+def test_phase2_grid_tiling_audit_exists() -> None:
+    """Paradigm strategies opt in via ``supports_grid_tiling: bool``."""
     from spectramr.data.builders.inference_tiling_audit import (
         check_grid_tiling_supported,
     )
 
-    assert callable(build_grid_inference_handle)
     assert callable(check_grid_tiling_supported)
 
 
@@ -89,7 +85,7 @@ def test_compute_infer_signature_hashes_the_val_chain() -> None:
     import tempfile
 
     from spectramr.config.schemas.data import DataConfigSchema, DataSourceConfigSchema
-    from spectramr.data.transforms.signature import compute_infer_signature
+    from spectramr.data.chain.signature import compute_infer_signature
 
     with tempfile.TemporaryDirectory() as td:
         data = DataConfigSchema(
@@ -114,33 +110,15 @@ def test_compute_infer_signature_hashes_the_val_chain() -> None:
     assert sig == sig
 
 
-def test_inference_dataset_class_still_exists() -> None:
-    """Sanity: as of Phase 0, InferenceDataset still exists as the
-    legacy inference data path. Phase 2 will deprecate it.
-
-    This test exists to ensure the Phase-2 migration trips a clear
-    failure (the class disappears or is removed) so we notice when
-    the parity story changes.
-    """
-    from spectramr.data.datasets.inference_dataset import InferenceDataset
-
-    assert InferenceDataset is not None, (
-        "InferenceDataset removed? Phase 2 migration may be in progress — "
-        "update this test along with the migration."
-    )
-
-
 def test_train_and_val_transform_builders_exist() -> None:
-    """Sanity: today the transform builders ARE split by mode (train vs val)
-    via two methods on TorchIOTransformBuilder. The Phase-3 schema
-    (data.modes.*) will subsume this by adding ``build_transforms(mode=...)``.
+    """Sanity: today the transform chains ARE split by role (train vs val)
+    in ``build_transform_chain``. The Phase-3 schema (data.modes.*) will
+    subsume this by adding an infer role.
     """
-    from spectramr.data.builders.torchio_transform_builder import TorchIOTransformBuilder
+    from spectramr.data.chain.stages import ROLES
 
-    assert hasattr(TorchIOTransformBuilder, "build_train_transforms")
-    assert hasattr(TorchIOTransformBuilder, "build_val_transforms")
-    # Note absence of build_infer_transforms — Phase 2/3 target.
-    assert not hasattr(TorchIOTransformBuilder, "build_infer_transforms"), (
-        "build_infer_transforms appeared — Phase 2 in progress. Update this "
+    # Note absence of an infer role — Phase 2/3 target.
+    assert set(ROLES) == {"train", "val"}, (
+        "an infer chain appeared — Phase 2 in progress. Update this "
         "test to reflect the new mode-aware API."
     )

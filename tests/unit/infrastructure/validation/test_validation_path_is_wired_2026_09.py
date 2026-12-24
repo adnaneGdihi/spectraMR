@@ -12,7 +12,6 @@ and is the obvious way this detector would go wrong.
 
 from __future__ import annotations
 
-import inspect
 from types import SimpleNamespace
 
 import pytest
@@ -124,37 +123,23 @@ class TestAgainstTheRealAdapters:
         assert not is_stub(Shen2024Baseline)
 
 
-class TestTheCheckIsActuallyRun:
-    """Non-negotiable 16: a check that is defined and never invoked is a facade.
-    `meta.health_checker_no_orphan_checks` enforces this repo-wide; pinned here so
-    the reason the call site exists is stated where the check is."""
-
-    def test_the_run_method_invokes_it(self):
-        from spectramr.infrastructure.validation import config_health_checker as mod
-
-        run = next(
-            fn
-            for name, fn in vars(ConfigHealthChecker).items()
-            if callable(fn)
-            and "check_registered_model_resolves(config)" in (inspect.getsource(fn) or "")
-        )
-        src = inspect.getsource(run)
-        assert "self.check_validation_path_is_wired(config)" in src
-        del mod
-
-
 class TestBaselineFdbIsDeclared:
-    """The arm half of #2255: the YAML now says what the code says."""
+    """The arm half of #2255: the YAML says what the code says.
 
-    def test_the_arm_declares_needs_implementation(self):
+    The FDB adapter ships a real validation sampler (pinned above), so the arm
+    must not carry a status that makes ``train`` refuse it.
+    """
+
+    def test_the_arm_carries_no_launch_refused_status(self):
         import pathlib
 
         import yaml
+
+        from spectramr.config.schemas.base import LAUNCH_REFUSED_STATUSES
 
         path = (
             pathlib.Path(__file__).resolve().parents[4]
             / "experiments/inprogress/kspace_filling/baseline_fdb.yaml"
         )
         meta = yaml.safe_load(path.read_text())["metadata"]
-        assert meta["status"] == "needs_implementation"
-        assert meta["status_reason"]
+        assert meta.get("status") not in LAUNCH_REFUSED_STATUSES

@@ -37,6 +37,7 @@ import torch
 from torch import nn
 
 from spectramr.models.blocks.block_registry import register_block
+from spectramr.models.initialization import mark_init_protected
 
 AttentionKeys = Literal["content", "marker", "none"]
 
@@ -65,6 +66,7 @@ class _FrameAttention(nn.Module):
         # to EARN its contribution. Measured across eight exp-11 arms, a block
         # whose output norm starts 7-190x its input norm never recovers.
         nn.init.zeros_(self.out_proj.weight)
+        mark_init_protected(self.out_proj, "zero output: frame mean at init")
 
     def split_heads(self, x: torch.Tensor, n: int) -> torch.Tensor:
         return x.view(-1, n, self.heads, self.head_dim).transpose(1, 2)

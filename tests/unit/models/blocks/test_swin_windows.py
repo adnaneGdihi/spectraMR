@@ -98,3 +98,19 @@ def test_the_cache_honours_dtype():
     assert cache.get(16, 16, 8, 4, dtype=torch.float64).dtype is torch.float64
     assert cache.get(16, 16, 8, 4, dtype=torch.float32).dtype is torch.float32
     assert len(cache) == 2, "dtype is not part of the cache key"
+
+
+@pytest.mark.parametrize("window", [1, 2, 7, 8])
+def test_relative_position_index_matches_the_inline_formula_it_replaced(window: int) -> None:
+    """WindowAttention computed this inline; the extracted owner must be bit-identical."""
+    from spectramr.models.blocks.swin_windows import relative_position_index
+
+    coords = torch.stack(
+        torch.meshgrid([torch.arange(window), torch.arange(window)], indexing="ij")
+    )
+    flat = torch.flatten(coords, 1)
+    rel = (flat[:, :, None] - flat[:, None, :]).permute(1, 2, 0).contiguous()
+    rel[:, :, 0] += window - 1
+    rel[:, :, 1] += window - 1
+    rel[:, :, 0] *= 2 * window - 1
+    assert torch.equal(relative_position_index(window), rel.sum(-1))

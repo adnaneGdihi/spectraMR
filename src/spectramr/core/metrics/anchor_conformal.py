@@ -42,6 +42,9 @@ from dataclasses import dataclass
 import torch
 from torch import Tensor
 
+from spectramr.core.quantile import robust_quantile
+from spectramr.core.rank_select import kthvalue
+
 __all__ = [
     "AnchorConformalCalibrator",
     "CoverageReport",
@@ -76,7 +79,7 @@ def conformal_quantile(scores: Tensor, alpha: float) -> Tensor:
     k = math.ceil((n + 1) * (1.0 - alpha))
     if k > n:
         return torch.tensor(float("inf"), device=scores.device, dtype=scores.dtype)
-    return torch.sort(scores.reshape(-1)).values[k - 1]
+    return kthvalue(scores.detach().reshape(-1), k)
 
 
 def local_detail_score(x: Tensor, *, eps: float = 1e-8) -> Tensor:
@@ -242,9 +245,9 @@ class AnchorConformalCalibrator:
             )
         # Equal-mass strata: quantile edges of the observed difficulty, so no
         # stratum is empty by construction on the calibration set itself.
-        qs = torch.linspace(0.0, 1.0, self.n_strata + 1, device=d.device)[1:-1]
+        qs = torch.linspace(0.0, 1.0, self.n_strata + 1)[1:-1].tolist()
         self._edges = (
-            torch.quantile(d.float(), qs) if qs.numel() else torch.empty(0, device=d.device)
+            robust_quantile(d.float(), qs) if qs else torch.empty(0, device=d.device)
         )
         idx = self._assign(d)
         quantiles, counts = [], []

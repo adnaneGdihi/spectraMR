@@ -19,6 +19,7 @@ import types
 import pytest
 import torch
 
+from spectramr.config.schemas.seeds import RunSeedsSchema
 from spectramr.infrastructure.physics.manifolds import BlochRelaxationManifold
 from spectramr.infrastructure.training.strategies.riemannian_bloch_diffusion_strategy import (
     _UNCACHED_POINT_LIMIT,
@@ -90,8 +91,7 @@ class TestManifoldPointReduction:
 
 
 class TestUncachedMetricGuard:
-    """``metric_tensor`` without a cache loops in Python over every point, so a
-    per-voxel reduction on a real patch is a hang rather than a slow step."""
+    """The exact metric is refused above ``_UNCACHED_POINT_LIMIT`` points per step."""
 
     def test_large_point_count_without_a_cache_raises(self):
         stack = torch.rand(4, 3, 64, 64)
@@ -163,7 +163,9 @@ class TestHeldoutQMapValidation:
             None if eval_t is None else HeldoutProtocol(t_eval=eval_t, t_min=1e-3, step_size=0.05)
         )
         strat.device = torch.device("cpu")
-        strat.config = types.SimpleNamespace(run=types.SimpleNamespace(seed=42))
+        strat.config = types.SimpleNamespace(
+            run=types.SimpleNamespace(seed=42, seeds=RunSeedsSchema())
+        )
         strat.env = types.SimpleNamespace(generator=model)
         return strat
 
@@ -173,7 +175,7 @@ class TestHeldoutQMapValidation:
         from spectramr.models.registry import get_model_class
 
         torch.manual_seed(0)
-        return get_model_class("riemannian_diffusion_qmap")(time_dim=8, hidden=8, n_layers=1)
+        return get_model_class("riemannian_diffusion_qmap")(time_embedding_dim=8, hidden=8, num_layers=1)
 
     def test_emits_the_held_out_geodesic_error_and_its_noised_baseline(self):
         strat = self._resolved_strategy(self._model())

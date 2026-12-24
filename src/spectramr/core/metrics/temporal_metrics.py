@@ -66,11 +66,11 @@ def _otsu_threshold(values: torch.Tensor, bins: int = 256) -> float | None:
     mu_total = mu[-1]
     # Between-class variance; undefined where a class is empty.
     denom = omega * (1.0 - omega)
-    numer = (mu_total * omega - mu) ** 2
+    numerator = (mu_total * omega - mu) ** 2
     sigma_b2 = torch.where(
         denom > 0,
-        numer / denom.clamp_min(torch.finfo(values.dtype).tiny),
-        torch.zeros_like(numer),
+        numerator / denom.clamp_min(torch.finfo(values.dtype).tiny),
+        torch.zeros_like(numerator),
     )
     if float(sigma_b2.max()) <= 0:
         return None  # unimodal — no honest foreground/background split
@@ -95,7 +95,6 @@ def _reject_non_series(series: torch.Tensor | None, label: str) -> str | None:
 
 @register_metric(
     "tsnr",
-    aliases=["temporal_snr", "TemporalSNR"],
     direction="higher",
     workflows=frozenset({Regime.FUNCTIONAL}),
 )
@@ -148,9 +147,7 @@ class TemporalSNR:
     def name(self) -> str:
         return "tsnr"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return True
+    higher_is_better = True
 
     def __call__(
         self,
@@ -213,7 +210,6 @@ class TemporalSNR:
 
 @register_metric(
     "temporal_fidelity",
-    aliases=["temporal_correlation", "TemporalFidelity"],
     direction="higher",
     workflows=frozenset({Regime.FUNCTIONAL, Regime.DYNAMIC}),
     tasks=frozenset({Task.RECONSTRUCTION, Task.DENOISING, Task.SUPER_RESOLUTION}),
@@ -253,9 +249,7 @@ class TemporalFidelity:
     def name(self) -> str:
         return "temporal_fidelity"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return True
+    higher_is_better = True
 
     def __call__(
         self,

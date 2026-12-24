@@ -230,7 +230,6 @@ class SparseVAESlabToVolumeGenerator(nn.Module, IGenerator):
         sparsity_lambda: float = 0.001,
         sparsity_target: float = 0.05,
         beta_kl: float = 1.0e-4,
-        **_: Any,
     ) -> None:
         super().__init__()
         self.in_channels = in_channels

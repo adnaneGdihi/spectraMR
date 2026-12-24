@@ -126,6 +126,6 @@ def test_module_without_weight_layers_returns_zero_tensor() -> None:
 
 def test_registered_and_constructible() -> None:
     assert "lipschitz_spectral_penalty" in list_available()
-    loss = create_loss("lip_penalty", target_sigma=2.0)  # via alias
+    loss = create_loss("lipschitz_spectral_penalty", target_sigma=2.0)
     assert isinstance(loss, LipschitzSpectralPenalty)
     assert loss.target_sigma == 2.0

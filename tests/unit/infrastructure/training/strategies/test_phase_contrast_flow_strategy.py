@@ -13,6 +13,7 @@ import types
 import pytest
 import torch
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.phase_contrast_flow_strategy import (
     PhaseContrastFlowStrategy,
     decode_velocity_four_point,
@@ -46,6 +47,8 @@ class _VelocityNet(torch.nn.Module):
 def _strategy(**overrides: object) -> PhaseContrastFlowStrategy:
     """Hand-built strategy — no DI container, no real TrainingEnvironment."""
     strat = object.__new__(PhaseContrastFlowStrategy)
+    strat.loop_state = LoopState()
+    strat.device = torch.device("cpu")
     strat.env = types.SimpleNamespace(generator=_VelocityNet(), losses={})
     strat.config = types.SimpleNamespace(
         losses=types.SimpleNamespace(
@@ -58,11 +61,18 @@ def _strategy(**overrides: object) -> PhaseContrastFlowStrategy:
     strat._flux_conservation = False
     strat._validate_encode_roundtrip = False
     strat._roundtrip_checked = True
-    strat._lambda_velocity = 1.0
-    strat._lambda_flux = 0.0
-    strat._lambda_unwrap = 0.0
+    weights = {"_lambda_velocity": 1.0, "_lambda_flux": 0.0, "_lambda_unwrap": 0.0}
+    names = {
+        "phase_contrast_velocity": "_lambda_velocity",
+        "through_plane_flux_conservation": "_lambda_flux",
+        "velocity_unwrap_consistency": "_lambda_unwrap",
+    }
+    strat._live_loss_weight = lambda name: weights[names[name]]
     for key, value in overrides.items():
-        setattr(strat, key, value)
+        if key in weights:
+            weights[key] = value
+        else:
+            setattr(strat, key, value)
     return strat
 
 
@@ -437,7 +447,7 @@ def _setup_strategy(generator: torch.nn.Module, **model: object) -> PhaseContras
     strat.env = types.SimpleNamespace(generator=generator, losses={})
     strat.logging_service = None
     strat._verify_strategy_config = lambda **_: None
-    strat._get_loss_weight = lambda name: 1.0 if name == "phase_contrast_velocity" else 0.0
+    strat._get_loss_weight = lambda name, **_: 1.0 if name == "phase_contrast_velocity" else 0.0
     model_cfg = {"model_type": "not_a_registered_model", "in_channels": 4, "out_channels": 3}
     model_cfg.update(model)
     strat.config = types.SimpleNamespace(
@@ -462,3 +472,29 @@ def test_setup_rejects_a_wrong_input_channel_count() -> None:
 def test_setup_rejects_a_terminal_tanh() -> None:
     with pytest.raises(ValueError, match="needs velocity in m/s"):
         _setup_strategy(torch.nn.Sequential(_VelocityNet(), torch.nn.Tanh()))
+
+
+def _flow_for(**entry_kwargs: object) -> dict:
+    from spectramr.config.schemas.loss import LossComponentConfig, LossConfigSchema
+
+    entry = LossComponentConfig(name="phase_contrast_velocity", weight=1.0, kwargs=entry_kwargs)
+    strat = _strategy()
+    strat.config = types.SimpleNamespace(
+        losses=LossConfigSchema(policy={"output_domain": "image"}, image_losses=[entry])
+    )
+    return strat._flow_losses()
+
+
+def test_velocity_entry_kwargs_reach_the_built_loss_once() -> None:
+    assert "phase_contrast_velocity" in PhaseContrastFlowStrategy.routed_loss_kwargs
+    built = _flow_for(p=2)
+    assert built["phase_contrast_velocity"].p == 2
+    assert built["phase_contrast_velocity"].venc == _VENC
+    assert built["velocity_unwrap_consistency"].venc == _VENC
+
+
+def test_velocity_entry_cannot_override_venc_and_unknown_kwarg_raises() -> None:
+    with pytest.raises(Exception, match="venc"):
+        _flow_for(venc=2.0)
+    with pytest.raises(Exception, match="bogus"):
+        _flow_for(bogus=1)

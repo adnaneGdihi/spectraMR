@@ -122,3 +122,10 @@ class TestHyperMambaUNet:
         loss.backward()
         assert fiducial.grad is not None, "No gradient on fiducial input"
         assert fiducial.grad.abs().sum() > 0, "Fiducial gradient is all zeros"
+
+
+def test_hyper_mamba_unet_has_no_kwargs_bag() -> None:
+    import inspect
+
+    params = inspect.signature(HyperMambaUNet.__init__).parameters
+    assert all(p.kind is not p.VAR_KEYWORD for p in params.values())

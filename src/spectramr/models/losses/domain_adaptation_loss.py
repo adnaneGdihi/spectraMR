@@ -55,32 +55,13 @@ class GradientReversalLayerModule(nn.Module):
         \mathcal{O}_{GradientReversal}(x) = \begin{cases} x & \text{forward} \\ -\alpha \frac{\partial L}{\partial x} & \text{backward} \end{cases}"""
 
     def __init__(self, max_iters: int = 1000, gamma: float = 10.0):
-        """__init__.
-
-        Args:
-            max_iters (int): Description.
-            gamma (float): Description.
-        """
         super().__init__()
         self.max_iters = max_iters
         self.gamma = gamma
         self.iter_num = 0
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Apply gradient reversal.
-
-        forward method for GradientReversalLayerModule.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Apply gradient reversal."""
         self.iter_num += 1
         coeff = self._get_coefficient()
         return grad_reverse(x, coeff)
@@ -91,7 +72,7 @@ class GradientReversalLayerModule(nn.Module):
         return float(2.0 / (1.0 + np.exp(-self.gamma * progress)) - 1.0)
 
 
-@register_loss(name="domain_adversarial", aliases=["DomainAdversarialLoss"])
+@register_loss(name="domain_adversarial")
 class DomainAdversarialLoss(IDomainAdversarialLoss):
     r"""Domain adversarial loss with Gradient Reversal Layer (GRL) and stability heuristics.
 
@@ -103,12 +84,6 @@ class DomainAdversarialLoss(IDomainAdversarialLoss):
         \mathcal{L}_{DomainAdversarial} = \text{BCE}(D_{domain}(GRL(z)), y_{domain})"""
 
     def __init__(self, config: DomainAdversarialConfig, feature_dim: int):
-        """__init__.
-
-        Args:
-            config (DomainAdversarialConfig): Description.
-            feature_dim (int): Description.
-        """
         self.config = config
 
         # Domain classifier

@@ -44,6 +44,18 @@ logger = logging.getLogger(__name__)
 # --------------------------------------------------------------------- #
 
 
+def _ksd_block(config_path: Path) -> Any:
+    """The arm's ``audit.ksd`` block, or the schema defaults when it declares none."""
+    from spectramr.config.schemas.audit.ksd import KSDAuditConfigSchema
+    from spectramr.config.settings import TrainingSettings
+
+    audit = TrainingSettings.from_yaml(str(config_path)).audit
+    block = audit.ksd if audit is not None and audit.ksd is not None else KSDAuditConfigSchema()
+    if block.kernel != "imq":
+        raise ValueError(f"audit.ksd.kernel={block.kernel!r}: only 'imq' is implemented.")
+    return block
+
+
 def audit_ksd_cmd(args: argparse.Namespace) -> int:
     """Run the Tier-3 KSD defensibility audit standalone.
 
@@ -64,9 +76,14 @@ def audit_ksd_cmd(args: argparse.Namespace) -> int:
     )
 
     config_path: Path = args.config
-    threshold: float = args.threshold
-    n_bootstrap: int = args.bootstrap
-    n_samples: int = args.samples_count
+    if not Path(config_path).is_file():
+        print(f"audit-ksd: config not found: {config_path}", file=sys.stderr)
+        return 2
+    block = _ksd_block(config_path)
+    # An explicit flag wins; otherwise the arm's `audit.ksd` block, whose schema owns the defaults.
+    threshold: float = args.threshold if args.threshold is not None else block.threshold
+    n_bootstrap: int = args.bootstrap if args.bootstrap is not None else block.bootstrap_replications
+    n_samples: int = args.samples_count if args.samples_count is not None else block.samples
 
     if args.smoke:
         result = smoke_mode_self_test(n_samples=n_samples)
@@ -101,6 +118,7 @@ def audit_ksd_cmd(args: argparse.Namespace) -> int:
             n_samples=n_samples,
             threshold=threshold,
             n_bootstrap=n_bootstrap,
+            bandwidth=block.bandwidth,
         )
         message_lines = [
             f"[audit-ksd] config: {config_path}",
@@ -154,14 +172,14 @@ def _load_samples(path: Path) -> torch.Tensor:
 
     suffix = path.suffix.lower()
     if suffix == ".pt":
-        obj = torch.load(path, map_location="cpu")
-        if isinstance(obj, dict) and "samples" in obj:
-            return obj["samples"]
-        if isinstance(obj, torch.Tensor):
-            return obj
-        raise ValueError(
-            f"audit-ksd: .pt file at {path} must contain a Tensor or a dict with key 'samples'."
-        )
+        from spectramr.data.readers.pt_dict import read_pt_tensor
+
+        try:
+            return read_pt_tensor(path, ("samples",))
+        except KeyError as exc:
+            raise ValueError(
+                f"audit-ksd: .pt file at {path} must contain a Tensor or a dict with key 'samples'."
+            ) from exc
     if suffix in {".npy", ".npz"}:
         import numpy as np
 
@@ -347,8 +365,9 @@ def _load_image_tensor(path: Path) -> torch.Tensor:
 
     suffix = path.suffix.lower()
     if suffix == ".pt":
-        obj = torch.load(path, map_location="cpu")
-        img = obj["image"] if isinstance(obj, dict) and "image" in obj else obj
+        from spectramr.data.readers.pt_dict import read_pt_tensor
+
+        img = read_pt_tensor(path, ("image",))
     elif suffix in {".npy", ".npz"}:
         import numpy as np
 
@@ -491,9 +510,9 @@ def attach_subparsers(subparsers: Any) -> None:
             "the integration path)."
         ),
     )
-    ksd_p.add_argument("--threshold", type=float, default=0.05)
-    ksd_p.add_argument("--bootstrap", type=int, default=500)
-    ksd_p.add_argument("--samples-count", type=int, default=256)
+    ksd_p.add_argument("--threshold", type=float, default=None, help="Overrides audit.ksd.threshold.")
+    ksd_p.add_argument("--bootstrap", type=int, default=None, help="Overrides audit.ksd.bootstrap_replications.")
+    ksd_p.add_argument("--samples-count", type=int, default=None, help="Overrides audit.ksd.samples.")
     ksd_p.add_argument("--json", action="store_true")
     ksd_p.add_argument(
         "--certificate-pdf",

@@ -37,6 +37,7 @@ import torch
 from torch import Tensor
 
 from spectramr.config.schemas.enums import Regime
+from spectramr.core.fp32_precision import autocast_off
 
 from .registry import register_signal_model
 
@@ -158,7 +159,7 @@ def fid_to_spectrum(fid: Tensor) -> Tensor:
     ``norm="ortho"`` and the disabled autocast mirror ``fft_ops`` — the FP32
     context is what stops AMP producing NaN gradients through the transform.
     """
-    with torch.amp.autocast("cuda", enabled=False):
+    with autocast_off(fid):
         signal = fid if torch.is_complex(fid) else fid.to(torch.complex64)
         spectrum = torch.fft.fft(signal.to(torch.complex64), dim=-1, norm="ortho")
         return torch.fft.fftshift(spectrum, dim=-1)

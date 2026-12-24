@@ -65,15 +65,14 @@ Top-Level Structure
    # ---- additive blocks ----
    acquisition:    { ... }      # AcquisitionConfigSchema (PILOT codesign, BALD)
    certification:  { ... }      # CertificationConfigSchema (conformal / CHD / PRC / PAC-Bayes)
-   compression:                 # CompressionExportConfigSchema — post-training network export
-     enabled: true              #   re-scores the val pass on the compressed weights and writes
-     quantization:              #   compression_report.json (fp32 vs compressed, model_size_mb,
-       method: int8_weight      #   compression_ratio, weight_sparsity) + compressed_model.pt
-     pruning:                   #   quantization.method: none | int8_weight | int4_weight
-       method: l1_global        #   pruning.method: none | l1_global | l2_filter | random
-       amount: 0.3              #   fraction in (0, 1); refused with EMA enabled
    audit:          { ... }      # AuditConfigSchema (Tier-3 KSD defensibility)
    mrf:            { ... }      # MRFConfigSchema (MR-fingerprinting metadata)
+
+.. note::
+
+   Post-training compression is not a training block: ``compress_ptq`` and ``prune_static`` are
+   checkpoint operations (``spectramr checkpoint-op run``, blocks in
+   ``spectramr.config.schemas.compression``); a top-level ``compression:`` key is refused.
 
 .. note::
 
@@ -223,6 +222,9 @@ what representation comes out.*
        validation_fraction: 0.1
        holdout_site: null
        train_sites: null
+       site_file_name_pattern: null  # regex with (?P<site>...); only for records with no metadata.site
+       test_sites: null  # sites dropped from train and val; recorded in split_sites.json
+       few_shot: null  # {num_subjects, seed?}: nested seeded subject subset of train; unset seed derives from run.seeds.split
        holdout_subject: null
        loso_fold: null
        max_train_subjects: null
@@ -232,7 +234,6 @@ what representation comes out.*
        patch_size: [320, 320, 1]
        samples_per_volume: 8
        queue_length: 200
-       subject_prefetch: auto    # subjects each queue worker loads ahead; or an int >= 1
        enable_slab_mode: false
        enable_slice_2d: false
        num_synthetic_samples: 10
@@ -242,7 +243,7 @@ what representation comes out.*
        num_workers: 4
        persistent_workers: true  # default; forced off for 0-worker and single-pass loaders
        reserved_cores: 2         # worker ceiling = max(1, cpus_per_rank - reserved_cores)
-       prefetch_factor: 2
+       prefetch_factor: auto     # or an int >= 1: batches per worker (plain route), subjects per worker (queue route)
        pin_memory: true
 
      processing:                 # what is done to the VALUES
@@ -273,6 +274,14 @@ what representation comes out.*
        processing_mode: none     # rss | flatten | sense | svd | none
        num_virtual_coils: 4
        svd_calibration_lines: null
+       whitening:                # ZCA coil whitening at the chain head
+         enabled: false
+         source: committed       # committed (M4Raw matrix) | scan (noise_covariance_root store)
+       dropout:                  # train-only coil dropout, before the whitening
+         probability: 0.0
+         min_coils: 2
+       eval_keep: null           # coils kept at validation and predict, e.g. [0, 1, 2]
+       eval_keep_reference: full # full | subset; what an eval_keep pass is scored against
 
      expose:                     # opt-in extra batch keys (all default false)
        acquisition_params: false
@@ -284,15 +293,76 @@ what representation comes out.*
        cortex_flatten_grid: false
        glm_design_matrix: false
 
-``sampling.subject_prefetch`` is the ``prefetch_factor`` of the loader that feeds
-subjects to the training ``tio.Queue``. A refill needs
+``loader.prefetch_factor`` is the one prefetch knob. On the plain DataLoader route (and
+for the validation loader, which is always plain) ``auto`` is torch's 2 and an int is
+batches per worker. On the patch-queue route it is the ``prefetch_factor`` of the loader that
+feeds subjects to the training ``tio.Queue``: a refill needs
 ``ceil(queue_length / samples_per_volume)`` subjects, and torch's default of 2 per
-worker leaves most of them to load while the GPU waits (#2673). ``auto`` sizes it
+worker leaves most of them to load while the GPU waits (#2673), so ``auto`` sizes it
 to one refill, ``ceil(ceil(queue_length / samples_per_volume) / num_workers)``,
 never below 2. The value changes how many subjects are in flight, not which are
 drawn or their order. It costs host RAM of ``(prefetch - 2) x num_workers`` whole
 subjects over the old default. The resolved value is logged at build as
-``[QUEUE] Train queue subject prefetch: declared=..., resolved=...``.
+``[QUEUE] Train queue subject prefetch: declared=..., resolved=...``. ``data.sampling.subject_prefetch``
+no longer exists; a YAML that sets it fails validation.
+
+``coils.whitening`` mixes every coil-carrying key (input, target, the held-out and
+measured k-space, ``sensitivity_complex``) by the Hermitian ``Sigma^{-1/2}`` before the
+k-space normalisation, so the served noise is unit per coil and its level after the
+normalisation is ``1 / kspace_scale``. It requires ``coils.processing_mode: none`` and
+``physics.data_consistency.noise_sigma_source: whitened``, and that source requires it.
+``source: scan`` reads each scan's ``Sigma`` from ``data.noise_covariance_root`` (a group
+missing from the store raises). The val chain publishes ``Sigma^{1/2}`` as
+``coil_unwhitener``, and cold-diffusion predict maps its output back to raw coils with it.
+
+``coils.dropout`` (train chain) and ``coils.eval_keep`` (val chain, so predict too) zero
+the dropped physical coils in every coil-carrying key, renormalise the maps to unit
+coil-RSS and zero the dropped rows and columns of ``noise_covariance``, before the
+whitening. The whitening then uses the kept block's own ``Sigma_KK^{-1/2}``. The coil count
+stays fixed, so batches collate; the kept set is published as ``coil_keep``. Both require
+``coils.whitening.enabled`` and a ``coil_agnostic`` backbone (``sense_combined_unet``),
+and are refused at load otherwise.
+
+``coils.eval_keep_reference`` says what an ``eval_keep`` pass is scored against. With
+``full`` (the default), ``coil_subset`` keeps the unmasked target as ``target_full_coil``,
+which is normalised with the target but never whitened.
+
+The image metrics (the main pass, the zero-filled baseline and the measured-map family) then
+compare two combined images:
+
+- the full-coil target, combined with maps estimated from its own ACS;
+- the prediction's kept coils, combined with the same maps restricted to them (the measured-map
+  family uses its measured maps instead), each side divided by its coverage ``sum |S|^2``
+  (``coil_combine_sense``).
+
+Both sides are scored only on the **kept support**: the pixels where the kept coils' coverage
+reaches 0.01 of the full-coverage peak, and ``val_kept_coverage_fraction`` reports the share of
+the object support it holds. Every image metric is normalised over that support, not over the
+grid, so a row that keeps fewer coils gains nothing from its smaller support:
+
+- ``mse`` and ``nmse`` are sums over the support;
+- ``psnr`` comes from that ``mse``, with the usual data range;
+- ``ssim`` is the Gaussian SSIM map averaged over the support eroded by the window radius.
+
+These are the only image metrics a ``full`` row scores. Other configured image metrics are not
+scored on it, and an arm that configures none of the four is refused at the first scored batch. On that
+support a perfect subset reconstruction reads as the full-coil image, so a row measures the
+reconstruction rather than the coverage the dropped coils took with them. Maps renormalised over
+the kept coils alone return ``rho * |S_kept|``, a coverage shading. The measured-map family
+carries that shading by construction, because measurement-only maps cannot know the dropped
+coils' share.
+
+Under ``full`` every ``eval_keep`` row takes this path, including one that keeps every coil, so
+rows differ only by the kept coils. Score the all-coils row with ``eval_keep`` listing every coil.
+
+The loss, the per-coil k-space metrics (ring judge, gain, spread, bin errors) and the
+measurement-aware functionals are defined per coil, so they stay on the kept coils of the target.
+A dropped coil's zero prediction is never compared with a non-zero target.
+
+Only ``validation.scoring.output_transform: ifft_sense_adjoint`` with
+``validation.sampling.ensemble_samples: 1`` has this pairing; anything else is refused at load.
+``subset`` scores every metric against the masked target. The choice and the reading of each
+metric family are stamped in the snapshot provenance under ``coil_subset``.
 
 Naming inside ``pairing:`` is deliberately un-prefixed.  ``contrasts`` is **not**
 renamed to ``input_contrasts``, because singular-vs-plural would be the only
@@ -410,6 +480,9 @@ field validator:
    * - ``freeze_encoder``
      - ``false``
      - Freeze encoder weights during training
+   * - ``initialization``
+     - ``{scheme: default}``
+     - Weight initialisation of the generator; see `model.initialization`_ below
 
 Example:
 
@@ -422,6 +495,83 @@ Example:
      model_kwargs:
        num_timesteps: 1000
        rician_noise_std: 0.05
+
+``model.initialization``
+------------------------
+
+Re-initialises the generator's convolution and linear weights once, after construction and
+before any warm start, EMA restore or resume. A checkpoint or EMA restore therefore overwrites
+the scheme. Without the block, or with ``scheme: default``, nothing is drawn or written and the
+generator starts from exactly the weights it has today.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 22 30 48
+
+   * - ``scheme``
+     - Reads
+     - Draw
+   * - ``default``
+     - nothing
+     - each module keeps its own initialisation
+   * - ``kaiming_normal``
+     - ``nonlinearity``, ``negative_slope``, ``mode``, ``bias``, ``targets``
+     - ``N(0, gain^2 / fan)``, with ``fan`` = fan-in or fan-out per ``mode``
+   * - ``kaiming_uniform``
+     - as ``kaiming_normal``
+     - uniform with the same variance
+   * - ``xavier_normal``
+     - ``nonlinearity``, ``negative_slope``, ``bias``, ``targets``
+     - ``N(0, gain^2 * 2 / (fan_in + fan_out))``
+   * - ``xavier_uniform``
+     - as ``xavier_normal``
+     - uniform with the same variance
+   * - ``orthogonal``
+     - ``nonlinearity``, ``negative_slope``, ``bias``, ``targets``
+     - orthonormal rows or columns scaled by the gain
+   * - ``trunc_normal``
+     - ``std``, ``bias``, ``targets``
+     - ``N(0, std^2)`` truncated to ``[-2, 2]``
+
+The fields: ``nonlinearity`` (``linear``, ``relu``, ``leaky_relu``, ``tanh``, ``sigmoid``,
+``selu``; required by every scheme that reads it, it sets the gain through
+``torch.nn.init.calculate_gain``), ``negative_slope`` (required with ``leaky_relu`` and refused otherwise),
+``mode`` (``fan_in`` or ``fan_out``, default ``fan_in``; fans follow ``torch.nn.init``, so a
+transposed convolution's ``fan_in`` is ``out_channels / groups * kernel``), ``std`` (default
+``0.02``, at most ``0.5`` because the truncation bounds are absolute),
+``bias`` (``zeros`` or ``keep``, default ``zeros``) and ``targets`` (default
+``[conv, linear]``). A field the chosen scheme does not read must stay at its default, and an
+unregistered scheme name is refused at load. ``model_kwargs.weight_init`` together with a
+non-default scheme is refused as two owners of the same thing. A complex layer draws its real
+and imaginary parts so that ``E|w|^2`` matches the real scheme's variance.
+
+The scheme writes only layer types registered exactly (``nn.Conv1d/2d/3d``, their transposes,
+``nn.Linear``, ``ComplexConv2d``, ``ComplexConvTranspose2d``, ``ComplexLinear``). It never
+re-initialises:
+
+* modules marked with ``mark_init_protected``, which covers the zero or identity gates
+  (timestep and geometry gains, FiLM projections, zero-initialised attention outputs) and
+  weights loaded from a pretrained model in a constructor;
+* every KAN layer, declared by type, which owns its spline initialisation; plain convolutions
+  in the blocks around KAN layers are still written;
+* norms, embeddings and raw ``nn.Parameter`` tensors, which are not registered layer types,
+  nor a subclass of a registered type that is not registered itself;
+* parametrised weights and frozen (``requires_grad=False``) weights.
+
+A targeted weight that is constant, constant per channel, an identity or Dirac pattern, or a
+single element, or a bias outside the default ``|b| <= 1/sqrt(fan_in)`` range, is refused as
+an undeclared deliberate initialisation; mark that module instead. A non-default scheme is
+also refused for a model that builds layers after construction, and by the strategies that
+build a generator outside the model builder (CycleGAN, StarGAN v2, the pipeline strategy, and
+CUT when it falls back to its own generator). Discriminators keep their constructor
+initialisation. The
+draws come from a separate CPU generator seeded from ``run.seed``, so the global random stream
+is unchanged.
+
+The run records the block in ``provenance.json`` under ``initialization``: ``declared`` is the
+block as loaded, and ``applied`` holds the scheme, the resolved parameters and gain, the stream
+seed, the count of re-initialised tensors per layer type, the skipped and protected parameters
+with their reasons, and ``initial_weights_sha256``, a hash of the weights before any restore.
 
 
 ---
@@ -479,6 +629,10 @@ Five named sub-blocks, plus the scheduler keys that are still flat:
    * - ``beta1`` / ``beta2`` / ``betas``
      - ``0.5`` / ``0.999`` / ``None``
      - ``betas`` wins; declaring both with different values raises.
+   * - ``discriminator_betas``
+     - ``None``
+     - Beta pair for the discriminator's optimizer only; unset, it uses the generator's.
+       See :ref:`critic-loss-scaling-and-lazy-r1`.
    * - ``eps``, ``momentum``, ``nesterov``, ``amsgrad``
      - see schema
      - Dropped silently if left at default and unaccepted; **raises** if declared.
@@ -496,14 +650,17 @@ Five named sub-blocks, plus the scheduler keys that are still flat:
 ``detect_anomalies`` (false), and ``clip: {enabled, method, value}``.
 
 ``precision:`` — ``enabled`` (false) and ``dtype``. Note the third state:
-``dtype: float32`` disables AMP even when ``enabled: true``.
+``dtype: float32`` disables AMP even when ``enabled: true``. The fp32 backend
+policy lives here too: ``allow_tf32`` (false; TF32 for cuBLAS matmuls and cuDNN
+convolutions) and ``float32_matmul_precision`` (``highest``; ``high`` or
+``medium`` only with ``allow_tf32: true``). The default is true fp32 on every
+GPU family; see :doc:`training_throughput`.
 
 ``compile:`` — ``enabled`` (false), ``mode``, ``backend``, ``fullgraph``,
 ``dynamic``. Compilation failure raises rather than falling back to eager.
 
-``memory:`` — ``enable_monitoring``, ``monitoring_interval``,
-``enable_fragmentation_mitigation``, ``cleanup_interval``,
-``enable_batch_size_optimization``, ``safety_margin``. Diagnostics only.
+``memory:`` — ``enable_monitoring``, ``safety_margin``.
+Diagnostics only.
 
 .. admonition:: A declared scheduler family is honoured with or without a dict
    :class: note
@@ -693,7 +850,7 @@ Replaces all legacy ``objectives:`` + ``lambda_*`` flat keys.
      - Set ``false`` to skip without removing
    * - ``kwargs``
      - ``{}``
-     - Extra kwargs to loss constructor
+     - The loss's constructor arguments other than the prediction and target tensors, by the registered name. An unknown key, or one the building strategy fixes itself, raises naming the loss and the accepted set. ``losses.entry_kwargs`` in the run record holds the declared kwargs only; ``losses.strategy_fixed_kwargs`` holds the arguments the strategy fixes itself. On ``helmholtz_pde``, ``k_sq`` is in coordinate^-2 (the PINN's SIREN differentiates in [-1, 1] coordinates) and must be > 0 under ``physics.pinn.pde_type: helmholtz`` and is refused (as is 0 under helmholtz) otherwise; the PINN strategy runs ``laplace`` (default) and ``helmholtz``. A wavenumber of k_pix rad/pixel on an N-pixel axis is ``k_sq = (k_pix * (N - 1) / 2)^2``. The PINN strategy reads them for its four terms (``helmholtz_pde``, ``data_consistency``, ``magnitude_tv``, ``unit_norm_coil``).
 
 .. admonition:: Common Misconfiguration
    :class: warning
@@ -729,10 +886,9 @@ Replaces all legacy ``objectives:`` + ``lambda_*`` flat keys.
      - ``false``
      - Enable k-space data consistency
    * - ``data_consistency.method``
-     - ``"projection_2d_consistency"``
-     - Which DC layer to build. The schema default is **not** one of the names
-       the generator accepts -- declare ``hard`` (projection) or one of the
-       soft families explicitly.
+     - ``"hard"``
+     - Which DC layer to build; must be a member of
+       ``VALID_DC_METHODS``. ``hard`` is the projection default.
    * - ``data_consistency.weight``
      - ``1.0``
      - Soft-DC trust parameter only (``lambda_init`` / ``beta`` / ``hf_lambda``
@@ -903,6 +1059,7 @@ diffusion-only ``sampling``. Every value below is the live schema default.
        coil_manifold_projection: false   # project a k-space output onto s s^H before scoring; needs coil maps
        measurement_maps: off             # 'off' | 'metrics': kspace_cold_diffusion only; adds val_<m>_measmaps scored with maps from the masked measurement
        recorrupted_inference: null       # R2R arms only: {samples: J, alpha | angle_deg}; score the mean over J recorruptions
+       test_time_optimization: null      # bloch_parameter_bottleneck + data.coils.keep_measurement: {objective: bloch_signal, weight, steps, learning_rate}; SGD on the log-space maps before scoring (T1w slices skipped); refused by infer
        enable_image_metrics: true
 
      visualization:
@@ -912,6 +1069,12 @@ diffusion-only ``sampling``. Every value below is the live schema default.
      sampling:                           # diffusion paradigms only
        steps: null                       # null falls back to training.diffusion.sampling_steps
        enable_multistep_cold: false
+       sweep: null                       # {axis: nfe | cfg, values: [4, 8, 16]}: one extra held-out test
+                                         # pass per value on the same weights -> sampler_sweep.json beside
+                                         # final_eval.json, drawn as psnr_vs_nfe / psnr_vs_cfg. Values >= 1,
+                                         # strictly increasing (integers <= timesteps for nfe); cfg only for
+                                         # field_guided_diffusion. Refused at launch where the validation
+                                         # sampler cannot take the argument (sampler_sweep_admission).
 
      cascade:                            # diffusion paradigms only
        levels: null                      # null = framework default (2, 8, 32)
@@ -919,13 +1082,59 @@ diffusion-only ``sampling``. Every value below is the live schema default.
      gates:                              # checks that can FAIL a run, not just measure it
        input_dependence_tol: null        # L4 measurement-independence (DC-blob) gate
        held_out_severity_eval: false
+       held_out_severity_grid: null      # multipliers > 1 of the training severity (needs the switch on)
+       held_out_accelerations: null      # diffusion only: rungs above base_acceleration, off cascade.levels;
+                                         # val_<m>_heldout_<R>x
+       held_out_severity_axes: null      # axes a level scales; null = motion, b0, b1 the simulator reads
+       held_out_twin: null               # {levels: [1.0, 1.25, ...], twin: <digital_twin>}: a degradation-only
+                                         # twin on the loaded input, val_<m>_valtwin_x<s>; not with a grid.
+                                         # Corrupts in the domain the loader serves: k-space input takes
+                                         # noise, spike_noise and rf_zipper only, on its acquired samples
        hallucination_test:
-         enabled: false
+         enabled: false                  # diffusion cascade only; the audit rejects it elsewhere
          method: feature_insertion       # | lesion_swap | edge_jitter
          n_features: 5
          interval_validations: 4
 
      empty_cache_before_validation: true
+
+On a ``physics.multi_acquisition`` arm a held-out severity level scales the
+multi-acquisition simulator, and two of its constants are declared knobs:
+
+.. code-block:: yaml
+
+   physics:
+     multi_acquisition:
+       b1_range: null            # [lo, hi] B1 transmit scale; double_angle/afi/bloch_siegert
+                                 # (null = [0.7, 1.3]) and mrf (null = no B1 field)
+       temporal_noise_std: null  # lowrank_temporal only; noise std / clean std (null = 0.1)
+
+Both are refused on a method that does not read them, and ``b1_range`` needs
+``0 < lo <= hi``. The ``b1`` axis scales the deviation from 1, so ``[0.95, 1.05]``
+at level 3 is ``[0.85, 1.15]``, and a level that drives ``lo`` to 0 or below is
+refused. The ``noise`` axis multiplies ``temporal_noise_std`` and is refused
+once the temporal SNR ``20 log10(1/std)`` falls below 1 dB. MRF draws its B1 field
+after the tissue field, so declaring ``b1_range`` leaves the supervision target's
+realisation unchanged. MRF does not read ``b0``: spoiled-GRE MRF at a fixed TE
+carries B0 only as a common phase, which the magnitude transient discards, so a
+``b0`` level on an MRF arm is refused with that reason. The values the simulator
+trains with are stamped in the run provenance under
+``digital_twin.training_values``. Leaving both knobs ``null`` reproduces the
+synthesis of earlier runs exactly.
+
+The held-out switch and its levels are declared together, and both directions are
+**refused at load time**: ``held_out_severity_eval: true`` with none of
+``held_out_severity_grid``, ``held_out_accelerations`` or ``held_out_twin``, and any
+of them (or ``held_out_severity_axes``) declared with the switch off. The twin under
+``held_out_twin.twin`` may not declare ``degradation_ranges`` or name a registry
+operator in ``progressive_degradations``: a level scales the twin's nominal
+strengths alone. A diffusion arm declares its held-out rungs as
+``held_out_accelerations``: finite and strictly increasing (refused at load), each
+above ``undersampling.base_acceleration`` and off ``validation.cascade.levels``
+(``spectramr audit`` and the strategy refuse any other). A diffusion arm that declares
+``held_out_severity_grid`` is refused with the new key named. The grid's former location,
+``model.model_kwargs.digital_twin_kwargs.held_out_severity_grid``, is retired and
+refused at load with the canonical key named.
 
 ``validation.cascade.levels`` is the acceleration ladder the cascading
 validation sweep evaluates — one pass per rung, each written as its own row of

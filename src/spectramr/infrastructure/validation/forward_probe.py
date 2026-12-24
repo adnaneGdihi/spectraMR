@@ -26,11 +26,19 @@ import traceback
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from spectramr.core.parameter_free import declares_parameter_free
+from spectramr.core.seed_streams import SeedStream
+from spectramr.core.seeding import SeedPlan
+from spectramr.data.plane_spec.patch_plan import declared_patch_size
 from spectramr.infrastructure.builders.generator_kwargs import (
     apply_gradient_checkpointing,
     resolve_contract,
     resolve_full_generator_kwargs,
 )
+from spectramr.infrastructure.builders.model_kwarg_relocations import (
+    refuse_misplaced_model_kwargs,
+)
+from spectramr.models.initialization.initializer import initialize_weights
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +64,8 @@ class ProbeResult:
     device: str = "cpu"
     elapsed_seconds: float = 0.0
     traceback: str | None = None
+    #: What the probe chose for a forward input it had to supply, e.g. the timestep.
+    inputs: dict[str, str] = field(default_factory=dict)
 
     @property
     def accelerated(self) -> bool:
@@ -403,10 +413,12 @@ def _configured_loss_total(config: Any, y: Any, target: Any) -> Any:
         out_domain = losses_block.policy.output_domain if losses_block else "image"
         if out_domain not in (None, "image"):
             return _LOSS_PROBE_SKIP  # k-space/complex loss paths not modelled here
+        from spectramr.infrastructure.training.strategies.listed_loss_build import (
+            build_listed_losses,
+        )
         from spectramr.models.losses.computers.unified_diffusion_reconstruction import (
             UnifiedReconstructionLossComputer,
         )
-        from spectramr.models.losses.registry import create_loss
 
         losses_dict = {}
         for lc in image_losses:
@@ -430,7 +442,8 @@ def _configured_loss_total(config: Any, y: Any, target: Any) -> Any:
                 # to ``logger.warning`` and drops the term, so the probe judged the
                 # arm on exactly the partial objective this comment refuses — and
                 # only ever on a non-CPU run, which is why CI never saw it.
-                losses_dict[name] = create_loss(name).to(y.device)
+                # Entry ``kwargs:`` apply, so the probe judges the objective the run trains.
+                losses_dict.update(build_listed_losses(losses_block, [name], y.device))
         if not losses_dict:
             return _LOSS_PROBE_SKIP
         comp = UnifiedReconstructionLossComputer(config=config, device=y.device)
@@ -526,7 +539,11 @@ def synthetic_forward_probe(
             elapsed_seconds=time.perf_counter() - t0,
         )
 
-    patch_size = list(config.data.sampling.patch_size or []) if hasattr(config, "data") else []
+    patch_size = (
+        list(declared_patch_size(config.data.sampling, "the synthetic forward probe") or [])
+        if hasattr(config, "data")
+        else []
+    )
     if not patch_size or not all(isinstance(s, int) and s > 0 for s in patch_size):
         # Default to a tiny 2D patch to keep probes cheap.
         patch_size = [32, 32]
@@ -606,6 +623,7 @@ def synthetic_forward_probe(
     # own device -- otherwise a probe run under ``--device cuda`` would exercise
     # the CPU mask path while training exercises the table path (#1508).
     try:
+        refuse_misplaced_model_kwargs(config)
         resolved = resolve_full_generator_kwargs(config, model_cls=cls, device=device)
     except ValueError as exc:
         return ProbeResult(
@@ -629,13 +647,13 @@ def synthetic_forward_probe(
         )
 
     try:
-        from spectramr.models.factories.model_factory import ModelFactory, ModelRegistry
+        from spectramr.models.factories.model_factory import ModelRegistry, get_model_factory
 
         if ModelRegistry().has_generator(model_type):
             # The training path. Parameter mapping, signature filtering and
             # diffusion-wrapper inner-module construction all live in the
             # factory; the probe no longer reimplements any of them.
-            model = ModelFactory().create_generator(
+            model = get_model_factory().create_generator(
                 model_type,
                 in_channels=in_channels,
                 out_channels=out_channels,
@@ -666,6 +684,27 @@ def synthetic_forward_probe(
                     ctor_kwargs[_name] = _value
             model = cls(**ctor_kwargs)
         model = model.to(device)
+        # Training initialises here too (ModelBuilder.build_generator); probe the same weights.
+        init_cfg = getattr(config.model, "initialization", None)  # duck-typed probe stubs lack it
+        if init_cfg is not None:
+            try:
+                seed = SeedPlan.from_settings(config).stream(SeedStream.MODEL_INIT)
+                initialize_weights(model, init_cfg, seed=seed)
+            except ValueError as exc:
+                return ProbeResult(
+                    passed=False,
+                    category="instantiation",
+                    message=f"model.initialization refused {model_type}: {exc}",
+                    severity="error",
+                    yaml_keys=["model.initialization.scheme"],
+                    fix_hint=(
+                        "Mark the deliberately initialised module with mark_init_protected, "
+                        "or set model.initialization.scheme: default."
+                    ),
+                    device=device,
+                    elapsed_seconds=time.perf_counter() - t0,
+                    traceback=traceback.format_exc(),
+                )
         # The probe runs a real backward pass below, so an arm that enables
         # gradient checkpointing in training must checkpoint here too --
         # otherwise the probe validates a memory profile training never uses.
@@ -702,6 +741,22 @@ def synthetic_forward_probe(
             severity="info",
             device=device,
             elapsed_seconds=time.perf_counter() - t0,
+        )
+
+    # A score-prior backbone trains through ``denoise`` and samples under no_grad; probe those.
+    _prior = getattr(model, "score_prior", None)
+    if _prior is not None:
+        from spectramr.infrastructure.validation.score_prior_probe import score_prior_probe
+
+        return score_prior_probe(
+            model,
+            _prior,
+            in_channels=in_channels,
+            patch_size=patch_size,
+            batch_size=batch_size,
+            device=device,
+            model_type=str(model_type),
+            t0=t0,
         )
 
     # ── Runtime input-concatenation hint ─────────────────────────────
@@ -792,6 +847,7 @@ def synthetic_forward_probe(
     # model itself is healthy. Inspect the signature and pass synthetic
     # values for any required positional/keyword parameter we recognize.
     forward_extra: dict[str, object] = {}
+    probe_inputs: dict[str, str] = {}
     try:
         import inspect
 
@@ -847,33 +903,26 @@ def synthetic_forward_probe(
                             torch.zeros(batch_size, dtype=torch.long, device=device)
                         )
                 continue
-            # Diffusion timestep on a forward that makes it OPTIONAL. Third
-            # instance of the pattern the two branches above already handle: the
-            # parameter carries a default, and the model nonetheless needs a real
-            # value. ``KSpaceColdDiffusionGenerator.forward(x, timesteps=None,
-            # **kwargs)`` warns and DEGRADES TO t=0 when it is absent — the
-            # fully-denoised boundary, where cold diffusion legitimately
-            # approaches identity — so the probe was exercising the one timestep
-            # at which the time embedding cannot be wrong and the
-            # identity-collapse check below is meaningless. Its own warning text
-            # concedes "The probe path is expected", i.e. the model had been
-            # taught to expect the probe to get this wrong.
-            #
-            # Gated on the arm DECLARING a schedule, not applied unconditionally:
-            # a model whose ``timesteps=None`` selects a genuinely different mode
-            # must keep receiving None when no schedule is configured. Required
-            # ``timesteps`` params are unaffected — they fall through to the
-            # branch past the default-skip and fill as before.
+            # An optional timestep: the probe owns the t it feeds. With a declared
+            # schedule it feeds the midpoint, so the time embedding is exercised.
+            # Without one it feeds 0 only to a model that declares
+            # ``requires_timesteps`` (it raises on None); any other model keeps
+            # receiving None, since its None may select a different mode.
+            # Required ``timesteps`` params fall through to the branch below.
             if ("timestep" in plow or plow in ("t", "ts")) and (
                 p.default is not inspect.Parameter.empty
             ):
                 if _declared_schedule_length(config) is not None:
-                    forward_extra[pname] = torch.full(
-                        (batch_size,),
-                        _resolve_probe_timestep(config),
-                        dtype=torch.long,
-                        device=device,
-                    )
+                    t_fed = _resolve_probe_timestep(config)
+                    probe_inputs[pname] = f"{t_fed} (mid-schedule)"
+                elif getattr(model, "requires_timesteps", False):
+                    t_fed = 0
+                    probe_inputs[pname] = "0 (no schedule declared; the model requires timesteps)"
+                else:
+                    continue
+                forward_extra[pname] = torch.full(
+                    (batch_size,), t_fed, dtype=torch.long, device=device
+                )
                 continue
             # Only fill REQUIRED args (no default).
             if p.default is not inspect.Parameter.empty:
@@ -1175,7 +1224,22 @@ def synthetic_forward_probe(
     # so the configured l1 == 0 (output == phantom target) and this gate would
     # FALSE-POSITIVE even though the arm trains on the cluster. Mirrors the
     # identity_collapse / input_invariant opt-outs above.
-    if "dead_loss" not in _probe_skip:
+    # A declared parameter-free solver has nothing to train: no objective gradient and
+    # no backward to check. The optimizer builder asks the same owner.
+    try:
+        parameter_free = declares_parameter_free(model)
+    except ValueError as exc:
+        return ProbeResult(
+            passed=False,
+            category="parameter_free_declaration",
+            message=f"{model_type}: {exc}",
+            severity="error",
+            yaml_keys=["model.model_type", "model.model_kwargs"],
+            fix_hint="Declare parameter_free on the solver class, or register the layers.",
+            device=device,
+            elapsed_seconds=time.perf_counter() - t0,
+        )
+    if "dead_loss" not in _probe_skip and not parameter_free:
         _cfg_total = _configured_loss_total(config, y, target)
         if _cfg_total is not _LOSS_PROBE_SKIP:
             verdict = _loss_gradient_verdict(
@@ -1185,7 +1249,7 @@ def synthetic_forward_probe(
                 return verdict
 
     # ── Backward pass (catches AMP double-unscale, NaN gradients) ────
-    if backward:
+    if backward and not parameter_free:
         try:
             loss = (y - target).abs().mean()
             if not torch.isfinite(loss).all():
@@ -1374,11 +1438,17 @@ def synthetic_forward_probe(
         category="forward_pass_shape",
         message=(
             f"{model_type}: forward {tuple(x.shape)} -> {tuple(y.shape)} "
-            f"+ backward OK on {device}.{invariant_note}{sample_note}"
+            + (
+                "(backward not applicable: parameter-free) "
+                if parameter_free
+                else "+ backward OK "
+            )
+            + f"on {device}.{invariant_note}{sample_note}"
         ),
         severity="info",
         device=device,
         elapsed_seconds=time.perf_counter() - t0,
+        inputs=probe_inputs,
     )
 
 

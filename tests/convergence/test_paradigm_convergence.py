@@ -147,7 +147,7 @@ def _make_mock_config_convergence(strategy_key: str, device: torch.device) -> Ma
     recon = _LossAutoMock()
     recon.lambda_l1 = 1.0
     for attr in [
-        "lambda_l2", "lambda_perceptual", "lambda_ssim", "lambda_kspace",
+        "lambda_l2", "lambda_perceptual", "lambda_ssim", "lambda_spectral_kspace",
         "lambda_flow", "lambda_flow_likelihood", "lambda_graph_smoothness",
         "lambda_feature_alignment", "lambda_affine_regularization",
         "lambda_domain_adversarial", "lambda_sparsity_penalty",
@@ -246,7 +246,6 @@ def _make_env_convergence(
     env.optimizers = {"opt_g": opt_g, "opt_d": opt_d}
     env.schedulers = {}
     env.losses = {}
-    env.physics = {}
     env.data_loaders = {}
     env.metrics = {}
     env.scaler = None

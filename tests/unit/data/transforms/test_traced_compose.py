@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import pytest
 import torch
-import torchio as tio
 
 from spectramr.core import snapshot_trace as st
-from spectramr.data.transforms.traced_compose import TracedCompose, plane
+import spectramr.data.plane as tio
+from spectramr.data.plane.project.traced_compose import TracedCompose
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit]
 
 
 def _subject() -> tio.Subject:
@@ -42,6 +42,8 @@ def test_each_member_records_only_what_it_changed() -> None:
     trace = st.SnapshotTrace(phase="train", step=0, batched=False)
     with st.active(trace):
         TracedCompose([_ScaleInput(), tio.Lambda(lambda x: x)])(_subject())
+    assert set(trace.stages[1].tensors) == {"input", "target"}  # the change test is deferred
+    trace.settle()
     names = [s.name for s in trace.stages]
     assert names == ["dataset_output", "00__ScaleInput", "01_Lambda"]
     assert set(trace.stages[0].tensors) == {"input", "target"}
@@ -52,12 +54,6 @@ def test_each_member_records_only_what_it_changed() -> None:
 
 
 def test_the_builder_returns_a_traced_compose() -> None:
-    from spectramr.data.builders.torchio_transform_builder import _compose_copying_once
+    from spectramr.data.chain.chain_compose import _compose_copying_once
 
     assert isinstance(_compose_copying_once([_ScaleInput()]), TracedCompose)
-
-
-def test_plane_takes_the_central_depth_slice() -> None:
-    t = torch.arange(12.0).view(1, 2, 2, 3)
-    assert torch.equal(plane(t), t[..., 1])
-    assert plane(torch.ones(2, 3, 3)).shape == (2, 3, 3)

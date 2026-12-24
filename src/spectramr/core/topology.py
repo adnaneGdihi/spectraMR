@@ -49,6 +49,7 @@ from typing import Any, cast
 from spectramr.core.resources import (
     allocated_gpus_per_node,
     cpu_resources,
+    env_int,
     visible_gpu_count,
 )
 
@@ -58,7 +59,12 @@ __all__ = [
     "EXECUTION_MODES",
     "RunTopology",
     "TopologyResolutionError",
+    "resolve_local_rank",
+    "resolve_local_world_size",
+    "resolve_num_nodes",
+    "resolve_rank",
     "resolve_run_topology",
+    "resolve_world_size",
 ]
 
 #: The four ways a run is started. Mirrors ``cli.launch.WHERE_CHOICES``; kept as
@@ -180,6 +186,8 @@ class RunTopology:
     # keyword-only, so the position is not load-bearing.
     visible_gpus: int | None = None
     allocated_gpus_on_node: int | None = None
+    #: Ranks that divide ``cpus_on_node``; None means every local rank does.
+    ranks_sharing_cpus: int | None = None
 
     @property
     def is_distributed(self) -> bool:
@@ -213,7 +221,8 @@ class RunTopology:
                 "cannot be computed. Refusing to assume a default: that is how "
                 "num_workers came to be multiplied by the rank count."
             )
-        return max(1, int(self.cpus_on_node // max(1, self.local_world_size)))
+        sharing = self.ranks_sharing_cpus or self.local_world_size
+        return max(1, int(self.cpus_on_node // max(1, sharing)))
 
     def to_dict(self) -> dict[str, Any]:
         """Flat record for provenance, including the derived predicates."""
@@ -267,6 +276,121 @@ def resolve_rank(environ: Mapping[str, str] | None = None) -> tuple[int | None, 
     return None, "unresolved"
 
 
+def resolve_world_size(environ: Mapping[str, str] | None = None) -> tuple[int, str]:
+    """The number of ranks in the job and where it came from; the one rule for it.
+
+    ``WORLD_SIZE`` when the launcher set it, else 1 (a single process). Unset and blank both mean
+    "not declared"; a set value that is not a positive integer raises instead of reading as 1
+    (a wrong world size trains every rank on the wrong shard).
+
+    Returns:
+        ``(world_size, source)`` with source ``"env:WORLD_SIZE"`` or ``"default"``.
+
+    Raises:
+        TopologyResolutionError: ``WORLD_SIZE`` is set but malformed, negative or zero.
+    """
+    env = os.environ if environ is None else environ
+    world_size = _int_or_raise(env, "WORLD_SIZE", default=None)
+    if world_size is None:
+        return 1, "default"
+    if world_size < 1:
+        raise TopologyResolutionError(f"WORLD_SIZE={world_size} must be >= 1.")
+    return world_size, "env:WORLD_SIZE"
+
+
+def resolve_local_world_size(environ: Mapping[str, str] | None, world_size: int) -> tuple[int, str]:
+    """Ranks on this node and where that came from: ``LOCAL_WORLD_SIZE`` (torchrun), else
+    ``SLURM_NTASKS_PER_NODE`` (a hand-rolled ``srun``), else the whole world on one node.
+
+    Raises:
+        TopologyResolutionError: Malformed, below 1, or larger than the job.
+    """
+    env = os.environ if environ is None else environ
+    local_world_size = _int_or_raise(env, "LOCAL_WORLD_SIZE", default=None)
+    if local_world_size is not None:
+        source = "env:LOCAL_WORLD_SIZE"
+    else:
+        local_world_size = _int_or_raise(env, "SLURM_NTASKS_PER_NODE", default=None)
+        if local_world_size is not None:
+            source = "env:SLURM_NTASKS_PER_NODE"
+        else:
+            local_world_size, source = world_size, "derived:world_size"
+    if local_world_size < 1:
+        raise TopologyResolutionError(f"local_world_size={local_world_size} must be >= 1.")
+    if local_world_size > world_size:
+        raise TopologyResolutionError(
+            f"local_world_size={local_world_size} exceeds WORLD_SIZE={world_size}: "
+            f"a node cannot hold more ranks than the job has."
+        )
+    return local_world_size, source
+
+
+def ranks_sharing_cpus(environ: Mapping[str, str], local_world_size: int, source: str) -> int:
+    """How many local ranks divide this process's CPU grant.
+
+    ``torchrun`` forks its ranks inside one Slurm task, so they share that task's cores. ``srun``
+    starts one task per rank and ``SLURM_CPUS_PER_TASK`` is already this rank's share.
+    """
+    per_task = env_int(("SLURM_CPUS_PER_TASK",), environ) is not None
+    return 1 if source == "env:SLURM_NTASKS_PER_NODE" and per_task else local_world_size
+
+
+def resolve_local_rank(
+    environ: Mapping[str, str] | None, rank: int, local_world_size: int
+) -> tuple[int, str]:
+    """This process's rank within its node: ``LOCAL_RANK`` (torchrun), else ``SLURM_LOCALID``,
+    else ``rank % local_world_size``. The global rank is never the answer on a multi-node job.
+
+    Raises:
+        TopologyResolutionError: Malformed, or outside ``local_world_size``.
+    """
+    env = os.environ if environ is None else environ
+    local_rank = _int_or_raise(env, "LOCAL_RANK", default=None)
+    if local_rank is not None:
+        source = "env:LOCAL_RANK"
+    else:
+        local_rank = _int_or_raise(env, "SLURM_LOCALID", default=None)
+        if local_rank is not None:
+            source = "env:SLURM_LOCALID"
+        else:
+            local_rank, source = rank % local_world_size, "derived:rank%local"
+    if local_rank >= local_world_size:
+        raise TopologyResolutionError(
+            f"LOCAL_RANK={local_rank} is outside local_world_size={local_world_size}."
+        )
+    return local_rank, source
+
+
+def resolve_num_nodes(
+    environ: Mapping[str, str] | None, world_size: int, local_world_size: int
+) -> tuple[int, str]:
+    """The node count: derived by division, but a declared ``SLURM_NNODES`` outranks it (on a
+    heterogeneous allocation the division is wrong). A disagreement is logged, never resolved
+    silently; a declared count below 1 raises.
+    """
+    env = os.environ if environ is None else environ
+    derived_nodes = max(1, world_size // local_world_size)
+    declared_nodes = _int_or_raise(env, "SLURM_NNODES", default=None)
+    if declared_nodes is None:
+        return derived_nodes, "derived:world/local"
+    if declared_nodes < 1:
+        raise TopologyResolutionError(
+            f"SLURM_NNODES={declared_nodes} must be >= 1: a declared node count of zero is not "
+            "a topology, and ignoring it would fall back to a guess."
+        )
+    if declared_nodes != derived_nodes:
+        logger.warning(
+            "[TOPOLOGY] SLURM_NNODES=%d disagrees with world_size/local_world_size"
+            " = %d/%d = %d. Trusting SLURM_NNODES; the allocation is probably"
+            " heterogeneous, so per-node counts derived by division are unsafe.",
+            declared_nodes,
+            world_size,
+            local_world_size,
+            derived_nodes,
+        )
+    return declared_nodes, "env:SLURM_NNODES"
+
+
 def resolve_run_topology(
     environ: Mapping[str, str] | None = None,
     *,
@@ -310,13 +434,7 @@ def resolve_run_topology(
     sources["execution_mode"] = mode_source
 
     # --- world size / rank -------------------------------------------------
-    world_size = _int_or_raise(env, "WORLD_SIZE", default=None)
-    if world_size is None:
-        world_size, sources["world_size"] = 1, "default"
-    else:
-        sources["world_size"] = "env:WORLD_SIZE"
-    if world_size < 1:
-        raise TopologyResolutionError(f"WORLD_SIZE={world_size} must be >= 1.")
+    world_size, sources["world_size"] = resolve_world_size(env)
 
     rank, rank_source = resolve_rank(env)
     if rank is None:
@@ -328,58 +446,9 @@ def resolve_run_topology(
         )
 
     # --- ranks per node ----------------------------------------------------
-    local_world_size = _int_or_raise(env, "LOCAL_WORLD_SIZE", default=None)
-    if local_world_size is not None:
-        sources["local_world_size"] = "env:LOCAL_WORLD_SIZE"
-    else:
-        local_world_size = _int_or_raise(env, "SLURM_NTASKS_PER_NODE", default=None)
-        if local_world_size is not None:
-            sources["local_world_size"] = "env:SLURM_NTASKS_PER_NODE"
-        else:
-            local_world_size, sources["local_world_size"] = world_size, "derived:world_size"
-    if local_world_size < 1:
-        raise TopologyResolutionError(f"local_world_size={local_world_size} must be >= 1.")
-    if local_world_size > world_size:
-        raise TopologyResolutionError(
-            f"local_world_size={local_world_size} exceeds WORLD_SIZE={world_size}: "
-            f"a node cannot hold more ranks than the job has."
-        )
-
-    local_rank = _int_or_raise(env, "LOCAL_RANK", default=None)
-    if local_rank is not None:
-        sources["local_rank"] = "env:LOCAL_RANK"
-    else:
-        local_rank = _int_or_raise(env, "SLURM_LOCALID", default=None)
-        if local_rank is not None:
-            sources["local_rank"] = "env:SLURM_LOCALID"
-        else:
-            local_rank, sources["local_rank"] = rank % local_world_size, "derived:rank%local"
-    if local_rank >= local_world_size:
-        raise TopologyResolutionError(
-            f"LOCAL_RANK={local_rank} is outside local_world_size={local_world_size}."
-        )
-
-    # --- node count --------------------------------------------------------
-    # Derived by division, but SLURM_NNODES is a *declaration* and outranks it:
-    # on a heterogeneous allocation (unequal ranks per node — the same case
-    # SLURM_CPUS_ON_NODE's "72(x2)" form exists for) the division is simply
-    # wrong. Disagreement is logged, never silently resolved.
-    derived_nodes = max(1, world_size // local_world_size)
-    declared_nodes = _int_or_raise(env, "SLURM_NNODES", default=None)
-    if declared_nodes is not None and declared_nodes >= 1:
-        num_nodes, sources["num_nodes"] = declared_nodes, "env:SLURM_NNODES"
-        if declared_nodes != derived_nodes:
-            logger.warning(
-                "[TOPOLOGY] SLURM_NNODES=%d disagrees with world_size/local_world_size"
-                " = %d/%d = %d. Trusting SLURM_NNODES; the allocation is probably"
-                " heterogeneous, so per-node counts derived by division are unsafe.",
-                declared_nodes,
-                world_size,
-                local_world_size,
-                derived_nodes,
-            )
-    else:
-        num_nodes, sources["num_nodes"] = derived_nodes, "derived:world/local"
+    local_world_size, sources["local_world_size"] = resolve_local_world_size(env, world_size)
+    local_rank, sources["local_rank"] = resolve_local_rank(env, rank, local_world_size)
+    num_nodes, sources["num_nodes"] = resolve_num_nodes(env, world_size, local_world_size)
 
     # --- CPUs --------------------------------------------------------------
     # Fail-open probe (see core.resources): None is preserved, never defaulted.
@@ -412,4 +481,5 @@ def resolve_run_topology(
         sources=sources,
         visible_gpus=visible_gpus,
         allocated_gpus_on_node=allocated_gpus_on_node,
+        ranks_sharing_cpus=ranks_sharing_cpus(env, local_world_size, sources["local_world_size"]),
     )

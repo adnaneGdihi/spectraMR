@@ -134,7 +134,7 @@ class TestLatentWeightsAreResolved:
     def test_a_declared_latent_weight_is_resolved(self) -> None:
         """Was 0.0: the loss was built, then weighted to nothing."""
         table = build_loss_weight_table(_latent_arm())
-        assert table.weight("kl") == pytest.approx(PROBE_WEIGHT)
+        assert table.weight("kl", iteration=1_000_000) == pytest.approx(PROBE_WEIGHT)
 
     def test_latent_declared_on_both_surfaces_at_odds_raises(self) -> None:
         """Was: resolves to the lambda (0.5) and raises nothing."""
@@ -151,7 +151,7 @@ class TestLatentWeightsAreResolved:
         test above red for the wrong reason and this file would report it as a fix.
         """
         both = LossConfigSchema(
-            output_domain="image",
+            policy={"output_domain": "image"},
             image_losses=[{"name": "l1", "weight": PROBE_WEIGHT}],
             reconstruction={"lambda_l1": CONFLICTING_LAMBDA},
         )
@@ -167,7 +167,7 @@ class TestEveryWalkSiteSeesLatent:
         from spectramr.infrastructure.loss_audit import verify_startup_losses
 
         bogus = LossConfigSchema(
-            output_domain="latent",
+            policy={"output_domain": "latent"},
             latent_losses=[{"name": "definitely_not_a_registered_loss", "weight": 1.0}],
         )
         with pytest.raises(RuntimeError, match="definitely_not_a_registered_loss"):
@@ -204,7 +204,14 @@ class TestEveryWalkSiteSeesLatent:
 #: a future author reading a bare allowlist cannot tell a decision from an oversight.
 ALLOWED_SUBSET_SITES: dict[tuple[str, str], str] = {
     (
-        "infrastructure/validation/config_health_checker.py",
+        "infrastructure/validation/witness/checks/classical_recon_fits.py",
+        "fit_scoring_defects",
+    ): (
+        "Refuses every non-image list outright; image_losses is the one list a "
+        "classical fit may declare and is checked separately."
+    ),
+    (
+        "infrastructure/validation/config_health/loss_domain.py",
         "check_loss_domain_consistency",
     ): (
         "Mirrors LossBuilder's bridge matrix, which defines no bridge into a latent. "
@@ -214,6 +221,18 @@ ALLOWED_SUBSET_SITES: dict[tuple[str, str], str] = {
     ("models/losses/_legacy_weights.py", "_legacy_folding"): (
         "Frozen oracle for the PRE-SSOT semantics, which never read latent_losses. "
         "Deriving it would let the oracle drift with the code it exists to check."
+    ),
+    ("infrastructure/training/strategies/ib_vf_strategy.py", "<module>"): (
+        "folded_loss_lists declares what _apply_domain_losses folds; latent is the list "
+        "it drops, and the loss-ownership witness refuses an arm that declares one."
+    ),
+    ("infrastructure/training/strategies/virtual_fiducial_strategy.py", "<module>"): (
+        "folded_loss_lists declares what _apply_domain_losses folds; latent is the list "
+        "it drops, and the loss-ownership witness refuses an arm that declares one."
+    ),
+    ("infrastructure/validation/witness/checks/loss_ownership_checks.py", "<module>"): (
+        "_DOMAIN_LISTS feeds domain_losses_reach_the_objective; image_losses has its own "
+        "witness, image_losses_reach_the_objective, in the same module."
     ),
 }
 

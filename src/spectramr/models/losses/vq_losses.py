@@ -12,10 +12,11 @@ import torch.nn.functional as F
 from torch import nn
 
 from spectramr.models.losses.elementary import resolve_elementary_loss
+from spectramr.models.losses.missing_input import zero_or_raise
 from spectramr.models.losses.registry import register_loss
 
 
-@register_loss(name="vq", aliases=["VQLoss", "latent_vq", "LatentVQLoss"])
+@register_loss(name="vq")
 class VQLoss(nn.Module):
     """Unified Vector Quantization loss supporting multiple VQ-VAE variants.
 
@@ -92,18 +93,8 @@ class VQLoss(nn.Module):
         Returns:
             Tuple based on API used
 
-        forward method for VQLoss.
-
-        Executes PyTorch tensor operations.
-
         Args:
-            None
-
-        Returns:
-            tuple[torch.Tensor, dict] | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]: Dictionary containing tensor outputs.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            None"""
         # API detection: check number of positional arguments
         if len(args) in (2, 3):
             # Simple API: (quantized, targets) or (quantized, targets, inputs)
@@ -130,7 +121,7 @@ class VQLoss(nn.Module):
         quantized: torch.Tensor,
         targets: torch.Tensor,
         inputs: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, dict[str, float]]:
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Simple API: compute VQ loss from quantized embeddings.
 
         Args:
@@ -158,9 +149,9 @@ class VQLoss(nn.Module):
 
         total_loss = vq_loss
         loss_dict = {
-            "vq_loss": vq_loss.item(),
-            "codebook_loss": codebook_loss.item(),
-            "commitment_loss": commitment_loss.item(),
+            "vq_loss": vq_loss.detach(),
+            "codebook_loss": codebook_loss.detach(),
+            "commitment_loss": commitment_loss.detach(),
         }
 
         # Add perceptual loss if provided
@@ -171,7 +162,7 @@ class VQLoss(nn.Module):
         ):
             perceptual_loss = self.perceptual_loss_fn(inputs, quantized)
             total_loss = total_loss + self.perceptual_weight * perceptual_loss
-            loss_dict["perceptual_loss"] = perceptual_loss.item()
+            loss_dict["perceptual_loss"] = perceptual_loss.detach()
 
         return total_loss, loss_dict
 
@@ -218,7 +209,7 @@ class VQLoss(nn.Module):
         return total_loss, reconstruction_loss, commitment_loss, codebook_loss
 
 
-@register_loss(name="vqgan", aliases=["VQGANLoss"])
+@register_loss(name="vqgan")
 class VQGANLoss(nn.Module):
     """VQGAN loss combining VQ loss with adversarial and reconstruction losses.
 
@@ -269,7 +260,7 @@ class VQGANLoss(nn.Module):
         targets: torch.Tensor,
         quantized: torch.Tensor,
         latent_targets: torch.Tensor,
-    ) -> tuple[torch.Tensor, dict[str, float]]:
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Compute VQGAN loss.
 
         Args:
@@ -279,29 +270,13 @@ class VQGANLoss(nn.Module):
             latent_targets: Target latent vectors
 
         Returns:
-            Tuple of (total_loss, loss_dict)
-
-        forward method for VQGANLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            reconstructions (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            targets (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            quantized (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            latent_targets (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, dict]: Dictionary containing tensor outputs.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
-        loss_dict: dict[str, float] = {}
+            Tuple of (total_loss, loss_dict)"""
+        loss_dict: dict[str, torch.Tensor] = {}
 
         # Reconstruction loss (L1/L2)
         recon_loss = F.l1_loss(reconstructions, targets)
         total_loss = self.reconstruction_weight * recon_loss
-        loss_dict["reconstruction_loss"] = recon_loss.item()
+        loss_dict["reconstruction_loss"] = recon_loss.detach()
 
         # Same routing as VQLoss: the codebook term moves the codebook vectors
         # ``quantized``, the commitment term moves the encoder ``latent_targets``.
@@ -311,9 +286,9 @@ class VQGANLoss(nn.Module):
         total_loss = total_loss + vq_loss
         loss_dict.update(
             {
-                "vq_loss": vq_loss.item(),
-                "codebook_loss": codebook_loss.item(),
-                "commitment_loss": commitment_loss.item(),
+                "vq_loss": vq_loss.detach(),
+                "codebook_loss": codebook_loss.detach(),
+                "commitment_loss": commitment_loss.detach(),
             },
         )
 
@@ -321,7 +296,7 @@ class VQGANLoss(nn.Module):
         if self.perceptual_weight > 0 and self.perceptual_loss_fn is not None:
             perceptual_loss = self.perceptual_loss_fn(reconstructions, targets)
             total_loss = total_loss + self.perceptual_weight * perceptual_loss
-            loss_dict["perceptual_loss"] = perceptual_loss.item()
+            loss_dict["perceptual_loss"] = perceptual_loss.detach()
 
         # Adversarial loss (if discriminator provided)
         if self.adversarial_weight > 0 and self.discriminator is not None:
@@ -329,7 +304,7 @@ class VQGANLoss(nn.Module):
             disc_fake = self.discriminator(reconstructions)
             gen_loss = self.bce_loss(disc_fake, torch.ones_like(disc_fake))
             total_loss = total_loss + self.adversarial_weight * gen_loss
-            loss_dict["generator_loss"] = gen_loss.item()
+            loss_dict["generator_loss"] = gen_loss.detach()
 
         return total_loss, loss_dict
 
@@ -349,7 +324,14 @@ class VQGANLoss(nn.Module):
 
         """
         if self.discriminator is None:
-            return torch.tensor(0.0, device=reconstructions.device)
+            if self.adversarial_weight <= 0:
+                return torch.zeros((), device=reconstructions.device)
+            return zero_or_raise(
+                self,
+                reconstructions,
+                missing=f"adversarial_weight={self.adversarial_weight} with no discriminator",
+                opt_out="allow_missing_discriminator",
+            )
 
         # Real images
         disc_real = self.discriminator(targets)

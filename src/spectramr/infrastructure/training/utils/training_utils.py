@@ -6,96 +6,20 @@ including data loading, profiling, gradient scaling, and model calling.
 
 # Enhanced logging for performance
 import logging
-import os
 from collections.abc import Callable, Iterator
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import torch
+from torch.amp import GradScaler
 from torch.utils.data import DataLoader
-
-if TYPE_CHECKING:
-    from torch.cuda.amp import GradScaler as TorchGradScaler
-
-    # Use a dummy class for type checking if torch is not available
-    class GradScaler(TorchGradScaler):
-        """GradScaler class."""
-
-        pass
-
-else:
-    try:
-        # PyTorch 2.4+ (consolidated amp)
-        from torch.amp import GradScaler
-    except ImportError:
-        try:
-            # PyTorch 1.6 - 2.3
-            from torch.cuda.amp import GradScaler
-        except ImportError:
-            # Fallback for CPU-only or very old PyTorch
-            class GradScaler:  # type: ignore[no-redef]
-                """GradScaler class."""
-
-                def __init__(self, enabled: bool = False):
-                    """__init__.
-
-                    Args:
-                        enabled (bool): Description.
-                    """
-                    self._enabled = enabled
-
-                def scale(self, loss: torch.Tensor) -> torch.Tensor:
-                    """scale.
-
-                    Args:
-                        loss (torch.Tensor): Description.
-                    Returns:
-                        torch.Tensor: Description.
-                    """
-                    return loss
-
-                def step(self, optimizer: Any) -> None:
-                    """step.
-
-                    Args:
-                        optimizer (Any): Description.
-                    """
-                    optimizer.step()
-
-                def update(self) -> None:
-                    """update."""
-                    pass
-
-                def unscale_(self, optimizer: Any) -> None:
-                    """unscale_.
-
-                    Args:
-                        optimizer (Any): Description.
-                    """
-                    pass
-
-                def is_enabled(self) -> bool:
-                    """is_enabled.
-
-                    Returns:
-                        bool: Description.
-                    """
-                    return self._enabled
-
-                def get_scale(self) -> float:
-                    """get_scale.
-
-                    Returns:
-                        float: Description.
-                    """
-                    return 1.0
-
 
 from spectramr.config.schemas.enums import TrainingMode
 from spectramr.core.compute_device import (
     AcceleratorRequiredError,
-    cpu_opt_in_from_env,
     resolve_torch_device,
 )
+from spectramr.core.device_backend import backend_for, oom_exceptions
+from spectramr.core.memory_budget import apply_gpu_memory_cap
 from spectramr.infrastructure.logging import MetricsTracker  # noqa: F401
 
 # Default: issue tracker may not be available when running unit tests
@@ -110,6 +34,16 @@ ISSUE_TRACKER_AVAILABLE = False
 _vanishing_gradient_detected = False
 _exploding_gradient_detected = False
 _exploding_gradient_critical = False
+
+
+def output_range_enforced(config: Any) -> bool:
+    """Whether the arm declared ``training.diffusion.enforce_output_range: true``.
+
+    The one reader of the knob. Only a literal ``True`` enables the clamp, so an
+    absent block (and a mocked config) leaves the output untouched.
+    """
+    diffusion = getattr(getattr(config, "training", None), "diffusion", None)
+    return getattr(diffusion, "enforce_output_range", False) is True
 
 
 def clamp_to_range(
@@ -181,44 +115,23 @@ class LimitedDataLoader:
     """
 
     def __init__(self, dataloader: DataLoader[Any], max_batches: int) -> None:
-        """__init__.
-
-        Args:
-            dataloader (DataLoader[Any]): Description.
-            max_batches (int): Description.
-        """
         self.dataloader = dataloader
         self.max_batches = max_batches
         self.iterator: Iterator[Any] | None = None
         self.count = 0
 
     def __iter__(self) -> "LimitedDataLoader":
-        """__iter__.
-
-        Returns:
-            'LimitedDataLoader': Description.
-        """
         self.iterator = iter(self.dataloader)
         self.count = 0
         return self
 
     def __next__(self) -> Any:
-        """__next__.
-
-        Returns:
-            Any: Description.
-        """
         if self.count >= self.max_batches:
             raise StopIteration
         self.count += 1
         return next(self.iterator)
 
     def __len__(self) -> int:
-        """__len__.
-
-        Returns:
-            int: Description.
-        """
         return min(len(self.dataloader), self.max_batches)
 
 
@@ -237,12 +150,6 @@ class ProfilingState:
     """
 
     def __init__(self, profiler: Any = None, profiling_mode: bool = False) -> None:
-        """__init__.
-
-        Args:
-            profiler (Any): Description.
-            profiling_mode (bool): Description.
-        """
         self.profiler = profiler
         self.profiling_mode = profiling_mode
         self._cached_profiling_enabled: bool | None = None
@@ -431,31 +338,6 @@ def initialize_profiler() -> None:
         logging.warning("Profiler module not found.")
 
 
-_DEFAULT_GPU_MEMORY_FRACTION = 0.85
-
-
-def _resolve_gpu_memory_fraction() -> float:
-    """Resolve the per-process GPU memory cap (pitfall #15: wired knob).
-
-    The 85 % cap inside :func:`initialize_device` used to be hardcoded.
-    ``SPECTRAMR_GPU_MEMORY_FRACTION`` (registered in ``core/env.py``) now
-    overrides it; an invalid value RAISES (pitfall #9) — a silently-ignored
-    typo would leave the user running under a cap they never chose.
-    """
-    raw = os.environ.get("SPECTRAMR_GPU_MEMORY_FRACTION")
-    if raw is None:
-        return _DEFAULT_GPU_MEMORY_FRACTION
-    try:
-        fraction = float(raw)
-    except ValueError:
-        raise ValueError(
-            f"SPECTRAMR_GPU_MEMORY_FRACTION must be a float in (0, 1], got {raw!r}"
-        ) from None
-    if not (0.0 < fraction <= 1.0):
-        raise ValueError(f"SPECTRAMR_GPU_MEMORY_FRACTION must be in (0, 1], got {fraction}")
-    return fraction
-
-
 def initialize_device() -> torch.device:
     """Initialize the training device under the accelerated-run contract.
 
@@ -466,18 +348,11 @@ def initialize_device() -> torch.device:
     during the probe allocation all produced a *successful* CPU training run at
     ~100x slowdown. That was the most expensive silent fallback in the codebase.
 
-    CPU is still reachable, but only when the user dictates it:
-    ``CUDA_VISIBLE_DEVICES=""`` or ``FORCE_CPU=true``.
+    ``FORCE_CPU=true`` permits CPU on a host with no accelerator and never overrides one that is
+    present: that rule, and its Bend proof, belong to ``core.compute_device``, which decides
+    below. An empty ``CUDA_VISIBLE_DEVICES`` only hides the GPUs, so on its own it raises.
     """
     logging.info("Initializing device...")
-
-    # User-dictated CPU: the sanctioned opt-out (see core.compute_device).
-    if os.environ.get("CUDA_VISIBLE_DEVICES") == "" or cpu_opt_in_from_env():
-        logging.warning(
-            "[DEVICE] CPU mode forced by environment (CUDA_VISIBLE_DEVICES='' "
-            "or FORCE_CPU). Training will be ~100x slower than on GPU."
-        )
-        return torch.device("cpu")
 
     # No accelerator + no opt-in → raise. Never degrade silently.
     decision = resolve_torch_device("auto", pipeline="train", source="initialize_device")
@@ -491,10 +366,7 @@ def initialize_device() -> torch.device:
         if cuda_available:
             logging.info("CUDA is available. Attempting to initialize...")
 
-            # Conservative per-process memory cap to prevent OOM. Wired knob:
-            # SPECTRAMR_GPU_MEMORY_FRACTION (default 0.85), validated + logged.
-            memory_fraction = _resolve_gpu_memory_fraction()
-            torch.cuda.set_per_process_memory_fraction(memory_fraction)
+            memory_fraction = apply_gpu_memory_cap("cuda", pipeline="train")
 
             # Test GPU access without hanging
             device = torch.device("cuda")
@@ -579,29 +451,17 @@ def call_generator_model(
     """
 
     def _use_amp_context() -> bool:
-        """_use_amp_context.
-
-        Returns:
-            bool: Description.
-        """
         grad_enabled = torch.is_grad_enabled()
         # Enable mixed precision for GAN models, disable for diffusion models
         gan_models = ["unet", "vit", "swin", "stylegan", "standard", "kan"]
         if model_type == TrainingMode.DIFFUSION.value:
             return False
         if model_type in gan_models:
-            return (not grad_enabled) and (device.type == "cuda")
+            return (not grad_enabled) and backend_for(device).is_accelerator
         # Default behavior for other model types
-        return (not grad_enabled) and (device.type == "cuda")
+        return (not grad_enabled) and backend_for(device).is_accelerator
 
     def _forward_with_amp(fn: Callable[[], torch.Tensor]) -> torch.Tensor:
-        """_forward_with_amp.
-
-        Args:
-            fn (Callable[[], torch.Tensor]): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         if _use_amp_context():
             from torch.amp.autocast_mode import autocast as _autocast
 
@@ -611,13 +471,6 @@ def call_generator_model(
             return fn()
 
     def _ensure_dtype(input_tensor: torch.Tensor) -> tuple[torch.Tensor, torch.dtype]:
-        """_ensure_dtype.
-
-        Args:
-            input_tensor (torch.Tensor): Description.
-        Returns:
-            tuple[torch.Tensor, torch.dtype]: Description.
-        """
         try:
             gen_param = next(model.parameters())
             gen_dtype = gen_param.dtype
@@ -673,13 +526,6 @@ def call_generator_model(
         return input_tensor
 
     def _chunked_call(inputs: torch.Tensor) -> torch.Tensor | None:
-        """_chunked_call.
-
-        Args:
-            inputs (torch.Tensor): Description.
-        Returns:
-            Optional[torch.Tensor]: Description.
-        """
         if not _allow_chunking:
             return None
         batch = inputs.size(0)
@@ -700,7 +546,7 @@ def call_generator_model(
                     )
                     outputs.append(out)
                 return torch.cat(outputs, dim=0)
-            except torch.cuda.OutOfMemoryError:
+            except oom_exceptions(device):
                 # PyTorch allocator handles memory reclamation
                 chunk_size = chunk_size // 2
             except (RuntimeError, ValueError, TypeError):
@@ -730,16 +576,11 @@ def call_generator_model(
                 )
 
             def _call_diffusion() -> torch.Tensor:
-                """_call_diffusion.
-
-                Returns:
-                    torch.Tensor: Description.
-                """
                 return model(lr_input, timesteps)
 
             try:
                 output = _forward_with_amp(_call_diffusion)
-            except torch.cuda.OutOfMemoryError:
+            except oom_exceptions(device):
                 # Fallback to chunked processing
                 output = _chunked_call(lr_input)
                 if output is None:
@@ -751,11 +592,6 @@ def call_generator_model(
             stylegan_z_dim = getattr(model, "z_dim", 512)
 
             def _call_stylegan() -> torch.Tensor:
-                """_call_stylegan.
-
-                Returns:
-                    torch.Tensor: Description.
-                """
                 z = torch.randn(
                     batch_size,
                     stylegan_z_dim,
@@ -766,7 +602,7 @@ def call_generator_model(
 
             try:
                 output = _forward_with_amp(_call_stylegan)
-            except torch.cuda.OutOfMemoryError:
+            except oom_exceptions(device):
                 # Fallback to chunked processing
                 output = _chunked_call(lr_input)
                 if output is None:
@@ -777,17 +613,12 @@ def call_generator_model(
             batch_size = lr_input.size(0)
 
             def _call_noise() -> torch.Tensor:
-                """_call_noise.
-
-                Returns:
-                    torch.Tensor: Description.
-                """
                 z = torch.randn(batch_size, z_dim, device=device, dtype=gen_dtype)
                 return model(z)
 
             try:
                 output = _forward_with_amp(_call_noise)
-            except torch.cuda.OutOfMemoryError:
+            except oom_exceptions(device):
                 # Fallback to chunked processing
                 output = _chunked_call(lr_input)
                 if output is None:
@@ -802,16 +633,11 @@ def call_generator_model(
                 # The resizing logic was here. It has been removed.
 
                 def _call_transformer() -> torch.Tensor:
-                    """_call_transformer.
-
-                    Returns:
-                        torch.Tensor: Description.
-                    """
                     return model(lr_input)
 
                 try:
                     output = _forward_with_amp(_call_transformer)
-                except torch.cuda.OutOfMemoryError:
+                except oom_exceptions(device):
                     # Fallback to chunked processing
                     output = _chunked_call(lr_input)
                     if output is None:
@@ -827,16 +653,11 @@ def call_generator_model(
                     )
 
                 def _call_fallback() -> torch.Tensor:
-                    """_call_fallback.
-
-                    Returns:
-                        torch.Tensor: Description.
-                    """
                     return model(lr_input)
 
                 try:
                     output = _forward_with_amp(_call_fallback)
-                except torch.cuda.OutOfMemoryError:
+                except oom_exceptions(device):
                     # Fallback to chunked processing
                     output = _chunked_call(lr_input)
                     if output is None:
@@ -845,16 +666,11 @@ def call_generator_model(
         else:
             # Standard forward
             def _call_std() -> torch.Tensor:
-                """_call_std.
-
-                Returns:
-                    torch.Tensor: Description.
-                """
                 return model(lr_input)
 
             try:
                 output = _forward_with_amp(_call_std)
-            except torch.cuda.OutOfMemoryError:
+            except oom_exceptions(device):
                 # Fallback to chunked processing
                 output = _chunked_call(lr_input)
                 if output is None:
@@ -888,12 +704,6 @@ class SafeGradScaler:
     """Wrapper for GradScaler that handles state tracking, error recovery, and gradient stability"""
 
     def __init__(self, enabled: bool = True, stability_manager: Any = None) -> None:
-        """__init__.
-
-        Args:
-            enabled (bool): Description.
-            stability_manager (Any): Description.
-        """
         self.scaler = GradScaler(enabled=enabled)
         self.stability_manager = stability_manager
         self.step_count = 0
@@ -902,11 +712,6 @@ class SafeGradScaler:
         self.enabled = enabled  # Store the enabled state for safety
 
     def is_enabled(self) -> bool:
-        """is_enabled.
-
-        Returns:
-            bool: Description.
-        """
         try:
             return self.scaler.is_enabled()
         except (RuntimeError, ValueError, TypeError):
@@ -914,11 +719,6 @@ class SafeGradScaler:
             return self.enabled
 
     def get_scale(self) -> float:
-        """get_scale.
-
-        Returns:
-            float: Description.
-        """
         try:
             return self.scaler.get_scale()
         except (RuntimeError, ValueError, TypeError):
@@ -1078,14 +878,6 @@ class SafeGradScaler:
 def feature_matching_loss_fn(
     real_features_list: list[torch.Tensor], fake_features_list: list[torch.Tensor]
 ) -> torch.Tensor:
-    """feature_matching_loss_fn.
-
-    Args:
-        real_features_list (list[torch.Tensor]): Description.
-        fake_features_list (list[torch.Tensor]): Description.
-    Returns:
-        torch.Tensor: Description.
-    """
     # Place the accumulator on the same device as the features rather than a
     # module-global (the inputs are the source of truth for device placement).
     if real_features_list:

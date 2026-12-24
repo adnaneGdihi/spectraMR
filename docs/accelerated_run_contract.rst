@@ -105,7 +105,7 @@ Which device the launch surface asks for
 :func:`resolve_compute_device` can only honour what it is handed, so the
 *launch* surface has to hand it the user's actual request. ``--device`` defaults
 to ``None`` on every verb but the two pinned exceptions below, ``infer``,
-``infer-dataset``, ``predict`` and ``hpo`` included: a non-``None`` argparse
+``predict`` and ``hpo`` included: a non-``None`` argparse
 default makes the config's own device unreachable by construction — a knob the
 schema advertises with no consumer on those paths.
 
@@ -148,7 +148,7 @@ the configured batch/patch size and AMP / GradScaler double-unscale traps — an
 **neither exists on CPU**. A probe that runs on CPU certifies "did not crash on
 CPU", never "this arm will run on the GPU it was scheduled for".
 
-The gate (``_gate_probe_acceleration`` in :mod:`spectramr.cli.app`) resolves the
+The gate (``_gate_probe_acceleration`` in :mod:`spectramr.cli.commands.audit_probe_gate`) resolves the
 probe device as **CLI ``--device`` > the config's own ``training.device`` > a
 *declared* ``run.device`` > ``auto``** -- so by default the probe exercises the
 device the *real run* will use -- and then emits a ``tier2_probe_accelerated``
@@ -221,9 +221,9 @@ SSOT:
    * - ``bootstrap.build_container``
      - unset → ``cpu``; ``auto`` → ``cpu`` (this one made
        ``DeviceManager``'s correct CUDA guard unreachable)
-   * - ``cli.app._resolve_device``
+   * - ``cli.commands._shared._resolve_device``
      - ``auto`` → ``cpu``
-   * - ``cli.app.benchmark``
+   * - ``cli.commands.benchmark.benchmark``
      - ``"cuda" if is_available() else "cpu"`` (CPU timings tabulated against
        GPU baselines)
    * - ``services.device_policy.DevicePolicy``
@@ -247,7 +247,7 @@ Known residue
 
 Roughly 30 ``"cuda" if torch.cuda.is_available() else "cpu"`` one-liners remain
 under ``models/``, ``infrastructure/services/metrics_tracker``,
-``performance_optimizer``, and ``infrastructure/distributed/``. These are
+and ``infrastructure/distributed/``. These are
 **downstream per-component defaults**, not entry-point decisions: they run only
 after an entry point has already resolved (and, on a heavy run, *validated*) the
 device, so they can select CPU only when the user opted in. ``DeviceManager``'s
@@ -300,6 +300,82 @@ Every resolved capability is stamped into run provenance under
 ``device_capabilities``, alongside the ``source`` it came from — distinct from
 ``torch_runtime``'s hardware *inventory*, which lists what was visible rather
 than what the run concluded.
+
+Torch exemptions on an accelerator
+==================================
+
+The contract routes device choice to :mod:`spectramr.core.compute_device`, and
+``spectramr_io`` picks its CPU or CUDA kernel from the device of the call's tensors.
+Four operations stay on ``torch`` on purpose. Each is a documented exemption, not
+a silent fallback, and each names the ``spectramr_io`` gap that would end it
+(rows G2-G5 of the device-routing audit).
+
+.. list-table::
+   :header-rows: 1
+   :widths: 24 46 30
+
+   * - Operation
+     - Stays on torch because
+     - Gap
+   * - ``fft2c`` / ``ifft2c`` with a CUDA or autograd input
+     - ``spectramr_io`` serves the CPU, no-grad case (``fft2c_into``). On CUDA the
+       FFT already runs through cuFFT inside torch, and the io op has no autograd
+       rule, so a graph-carrying tensor cannot use it.
+     - G4: no CUDA row for ``fft2c`` in the op table.
+   * - ``sense_combine`` on CUDA
+     - ``coil_native`` exposes the host entry only.
+     - G2: a CUDA ``coils:sense_combine`` row.
+   * - ``hermitian_eigh`` above ``n = 32``
+     - The io CUDA kernel stops at ``CUDA_MAX_N = 32``; autograd stays on
+       ``torch.linalg.eigh`` at every size.
+     - G3: a CUDA eigensolver beyond 32.
+   * - ``quantile``
+     - The fast path declines off the CPU so that the value stays bit-identical to
+       ``torch.quantile``, the reference.
+     - G5: none by design; the io CUDA ``quantiles`` row exists but is not used.
+
+ESPIRiT, ``rss``, ``magnitude``, ``mask_covariance`` and ``coil_subset_keep`` run
+``spectramr_io`` on CUDA for complex64 / float32 without autograd (``rss`` also
+takes real float32). An autograd or double-precision input keeps the ``torch``
+expression. The CUDA ESPIRiT defers its data checks to the device status record,
+which ``estimate_csm_espirit`` reads before it returns.
+
+Raw ``torch.fft`` outside ``infrastructure/physics/fft_ops.py`` is classified by
+``tests/architecture/test_ssot_physics.py`` into three classes: the owner
+(``infrastructure/physics/``, 105 sites), spectral neural operators on real feature
+maps (``_fft_allowlist.txt``, exempt under non-negotiable 2, 36 sites), and recorded
+debt (``_known_violations.json``, 38 sites). A fourth class does not exist: any
+other file fails the gate. ``tests/architecture/baselines/fft_sites.txt`` caps the
+count per file, so an exempt file cannot add a k-space round trip, and the cap
+only moves down.
+
+Worker CPU affinity
+===================
+
+``data.loader.worker_affinity`` (``none`` by default, or ``gpu_local``) pins each loader
+thread to the CPUs local to the run's GPU, read through ``spectramr_io.gpu_local_cpus``.
+It is armed once per run, after the accelerator is resolved, and handed to every native
+pass by ``SubjectsLoader``; the training thread keeps its own cores. ``gpu_local`` on a CPU
+run, or with no CPU local to the device, raises instead of doing nothing; an unknown value
+fails validation. The CPUs are stamped as ``worker_affinity_cpus`` in the worker decisions.
+
+Requesting the right number of cores
+====================================
+
+Every training run measures the CPU time of each task (training thread, loader, snapshot,
+checkpoint and image writers) in each phase (training, training snapshot, validation) and
+writes it to ``run_summary.json`` as ``cpu_profile``. ``cpu_profile.demand`` holds
+``recommended_cpus``, the cores one rank needs: the largest phase, not the sum over tasks,
+because the phases follow one another. A job cannot change its cores while it runs, so the
+number is for the next submission::
+
+    spectramr launch <arm>.yaml --where slurm --cpus-per-task auto ...
+    spectramr campaign submit <campaign>.yaml --slurm cpus_per_task=auto
+
+``auto`` reads the arm's last training ``run_summary.json`` and multiplies by the GPUs per
+task. Without a measurement, and for inference or profile jobs, it requests 8 per GPU and
+says so. A run shorter than a minute recommends nothing. A phase that waited for data keeps
+the cores its loader threads need, and gets two more when the whole grant was busy.
 
 API
 ===

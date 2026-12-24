@@ -41,13 +41,14 @@ from __future__ import annotations
 
 import json
 import math
-import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
+
+from spectramr.data.ismrmrd_header import read_ismrmrd_header
 
 __all__ = [
     "LATERALITY_VERIFIED",
@@ -169,38 +170,6 @@ class VoxelGeometry:
         }
 
 
-def _as_text(header: Any) -> str:
-    if isinstance(header, np.ndarray):
-        header = header.item() if header.ndim == 0 else header[0]
-    if isinstance(header, bytes | bytearray | np.bytes_):
-        return bytes(header).decode("utf-8", errors="replace")
-    return str(header)
-
-
-def _strip_namespaces(root: ET.Element) -> ET.Element:
-    for el in root.iter():
-        el.tag = el.tag.rpartition("}")[2]
-    return root
-
-
-def _triplet(parent: ET.Element | None, tag: str, cast: type) -> tuple[Any, Any, Any]:
-    node = None if parent is None else parent.find(tag)
-    if node is None:
-        raise GeometryUnavailableError(f"ISMRMRD header has no reconSpace/{tag}")
-    out = []
-    for axis in ("x", "y", "z"):
-        child = node.find(axis)
-        if child is None or child.text is None:
-            raise GeometryUnavailableError(f"reconSpace/{tag} has no <{axis}>")
-        try:
-            out.append(cast(child.text))
-        except ValueError as exc:
-            raise GeometryUnavailableError(
-                f"reconSpace/{tag}/{axis} is not a number: {child.text!r}"
-            ) from exc
-    return out[0], out[1], out[2]
-
-
 def _checked(value: float, lo: float, hi: float, what: str) -> float:
     if not math.isfinite(value) or not lo <= value <= hi:
         raise GeometryUnavailableError(
@@ -224,16 +193,17 @@ def parse_ismrmrd_geometry(header: Any, *, n_slices: int, rows: int, cols: int) 
             "default would be a fabrication"
         )
     try:
-        root = _strip_namespaces(ET.fromstring(_as_text(header)))
-    except ET.ParseError as exc:
-        raise GeometryUnavailableError(f"ismrmrd_header is not valid XML: {exc}") from exc
+        fields = read_ismrmrd_header(header)
+    except ValueError as exc:
+        raise GeometryUnavailableError(f"ismrmrd_header is not valid XML or not ISMRMRD: {exc}") from exc
 
-    recon = root.find("encoding/reconSpace")
-    if recon is None:
-        raise GeometryUnavailableError("ISMRMRD header has no encoding/reconSpace")
-
-    mx, my, mz = _triplet(recon, "matrixSize", int)
-    fx, fy, fz = _triplet(recon, "fieldOfView_mm", float)
+    matrix, fov = fields["recon_matrix"], fields["recon_fov_mm"]
+    if matrix is None or fov is None:
+        raise GeometryUnavailableError(
+            "ISMRMRD header has no complete encoding/reconSpace matrixSize and fieldOfView_mm (x, y, z)"
+        )
+    mx, my, mz = matrix
+    fx, fy, fz = fov
 
     # ISMRMRD's x is the readout (columns), y the phase-encode (rows). Two things have
     # to be right here, and only one of them used to be.
@@ -331,7 +301,7 @@ def write_slice_first_nifti(
     ``no_qc_row`` and ``build_synthseg_region_cache`` declares the tissue axis unsound --
     after the GPU segmentation run has been paid for.
     """
-    import nibabel as nib
+    from spectramr.data.plane.writers.service import WRITER
 
     out = Path(path)
     if out.name.endswith(".nii"):
@@ -348,18 +318,14 @@ def write_slice_first_nifti(
             f"volume {tuple(volume.shape)} does not match the geometry it is being "
             f"written with ({geometry.n_slices}, {geometry.rows}, {geometry.cols})"
         )
-    array = volume.detach().cpu().numpy().astype(np.float32, copy=False)
+    array = WRITER.cast(volume.detach().cpu().numpy(), "float32")
     if not np.isfinite(array).all():
         raise ValueError(
             "volume contains non-finite values; SynthSeg's percentile rescale would "
             "propagate them into every label"
         )
-
-    img = nib.Nifti1Image(array, geometry.affine())
-    img.header.set_zooms(geometry.zooms())
-    img.header.set_xyzt_units("mm")
     out.parent.mkdir(parents=True, exist_ok=True)
-    nib.save(img, str(out))
+    WRITER.write_volume(out, array, geometry.affine(), zooms=geometry.zooms(), units="mm")
     return out
 
 
@@ -371,7 +337,7 @@ def write_slice_last_nifti(path: str | Path, volume: torch.Tensor, geometry: Vox
     the SynthSeg export's layout and would make a loader cut through the wrong plane. The
     affine permutes the same columns, so every voxel keeps its millimetre position.
     """
-    import nibabel as nib
+    from spectramr.data.plane.writers.service import WRITER, VolumeLayout
 
     out = Path(path)
     if not out.name.endswith((".nii.gz", ".nii")):
@@ -381,16 +347,18 @@ def write_slice_last_nifti(path: str | Path, volume: torch.Tensor, geometry: Vox
             f"volume {tuple(volume.shape)} does not match the geometry it is being "
             f"written with ({geometry.n_slices}, {geometry.rows}, {geometry.cols})"
         )
-    array = volume.detach().cpu().to(torch.float32).permute(1, 2, 0).contiguous().numpy()
+    array = WRITER.cast(volume.detach().cpu().numpy(), "float32")
     if not np.isfinite(array).all():
         raise ValueError("volume contains non-finite values")
-    affine = geometry.affine()
-    affine[:, :3] = affine[:, [1, 2, 0]]
-    img = nib.Nifti1Image(array, affine)
-    img.header.set_zooms((geometry.row_mm, geometry.col_mm, geometry.slice_mm))
-    img.header.set_xyzt_units("mm")
     out.parent.mkdir(parents=True, exist_ok=True)
-    nib.save(img, str(out))
+    WRITER.write_volume(
+        out,
+        array,
+        geometry.affine(),
+        layout=VolumeLayout.SLICE_LAST,
+        zooms=(geometry.row_mm, geometry.col_mm, geometry.slice_mm),
+        units="mm",
+    )
     return out
 
 

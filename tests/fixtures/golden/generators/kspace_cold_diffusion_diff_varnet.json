@@ -1,0 +1,448 @@
+{
+ "eval_forward": null,
+ "eval_forward_dc": {
+  "abs_sum": 6549.263720266521,
+  "dtype": "torch.float32",
+  "ramp_sum": -15.263628795672059,
+  "shape": [
+   2,
+   4,
+   32,
+   32
+  ],
+  "sq_sum": 8270.593773263328,
+  "sum": -55.05445257201791
+ },
+ "num_parameters": 167260,
+ "state_dict": {
+  "backbone.backbone.blocks.0.cond_layers.0.fc.1.bias": [
+   32
+  ],
+  "backbone.backbone.blocks.0.cond_layers.0.fc.1.weight": [
+   32,
+   256
+  ],
+  "backbone.backbone.blocks.0.cond_layers.1.fc.1.bias": [
+   32
+  ],
+  "backbone.backbone.blocks.0.cond_layers.1.fc.1.weight": [
+   32,
+   256
+  ],
+  "backbone.backbone.blocks.0.cond_layers.2.fc.1.bias": [
+   8
+  ],
+  "backbone.backbone.blocks.0.cond_layers.2.fc.1.weight": [
+   8,
+   256
+  ],
+  "backbone.backbone.blocks.0.layers.0.bias_imag": [
+   8
+  ],
+  "backbone.backbone.blocks.0.layers.0.bias_real": [
+   8
+  ],
+  "backbone.backbone.blocks.0.layers.0.weight_imag": [
+   8,
+   2,
+   3,
+   3
+  ],
+  "backbone.backbone.blocks.0.layers.0.weight_real": [
+   8,
+   2,
+   3,
+   3
+  ],
+  "backbone.backbone.blocks.0.layers.1.bias_imag": [
+   8
+  ],
+  "backbone.backbone.blocks.0.layers.1.bias_real": [
+   8
+  ],
+  "backbone.backbone.blocks.0.layers.1.weight_imag": [
+   8,
+   8,
+   3,
+   3
+  ],
+  "backbone.backbone.blocks.0.layers.1.weight_real": [
+   8,
+   8,
+   3,
+   3
+  ],
+  "backbone.backbone.blocks.0.layers.2.bias_imag": [
+   2
+  ],
+  "backbone.backbone.blocks.0.layers.2.bias_real": [
+   2
+  ],
+  "backbone.backbone.blocks.0.layers.2.weight_imag": [
+   2,
+   8,
+   3,
+   3
+  ],
+  "backbone.backbone.blocks.0.layers.2.weight_real": [
+   2,
+   8,
+   3,
+   3
+  ],
+  "backbone.backbone.blocks.1.cond_layers.0.fc.1.bias": [
+   32
+  ],
+  "backbone.backbone.blocks.1.cond_layers.0.fc.1.weight": [
+   32,
+   256
+  ],
+  "backbone.backbone.blocks.1.cond_layers.1.fc.1.bias": [
+   32
+  ],
+  "backbone.backbone.blocks.1.cond_layers.1.fc.1.weight": [
+   32,
+   256
+  ],
+  "backbone.backbone.blocks.1.cond_layers.2.fc.1.bias": [
+   8
+  ],
+  "backbone.backbone.blocks.1.cond_layers.2.fc.1.weight": [
+   8,
+   256
+  ],
+  "backbone.backbone.blocks.1.layers.0.bias_imag": [
+   8
+  ],
+  "backbone.backbone.blocks.1.layers.0.bias_real": [
+   8
+  ],
+  "backbone.backbone.blocks.1.layers.0.weight_imag": [
+   8,
+   2,
+   3,
+   3
+  ],
+  "backbone.backbone.blocks.1.layers.0.weight_real": [
+   8,
+   2,
+   3,
+   3
+  ],
+  "backbone.backbone.blocks.1.layers.1.bias_imag": [
+   8
+  ],
+  "backbone.backbone.blocks.1.layers.1.bias_real": [
+   8
+  ],
+  "backbone.backbone.blocks.1.layers.1.weight_imag": [
+   8,
+   8,
+   3,
+   3
+  ],
+  "backbone.backbone.blocks.1.layers.1.weight_real": [
+   8,
+   8,
+   3,
+   3
+  ],
+  "backbone.backbone.blocks.1.layers.2.bias_imag": [
+   2
+  ],
+  "backbone.backbone.blocks.1.layers.2.bias_real": [
+   2
+  ],
+  "backbone.backbone.blocks.1.layers.2.weight_imag": [
+   2,
+   8,
+   3,
+   3
+  ],
+  "backbone.backbone.blocks.1.layers.2.weight_real": [
+   2,
+   8,
+   3,
+   3
+  ],
+  "backbone.backbone.blocks.2.cond_layers.0.fc.1.bias": [
+   32
+  ],
+  "backbone.backbone.blocks.2.cond_layers.0.fc.1.weight": [
+   32,
+   256
+  ],
+  "backbone.backbone.blocks.2.cond_layers.1.fc.1.bias": [
+   32
+  ],
+  "backbone.backbone.blocks.2.cond_layers.1.fc.1.weight": [
+   32,
+   256
+  ],
+  "backbone.backbone.blocks.2.cond_layers.2.fc.1.bias": [
+   8
+  ],
+  "backbone.backbone.blocks.2.cond_layers.2.fc.1.weight": [
+   8,
+   256
+  ],
+  "backbone.backbone.blocks.2.layers.0.bias_imag": [
+   8
+  ],
+  "backbone.backbone.blocks.2.layers.0.bias_real": [
+   8
+  ],
+  "backbone.backbone.blocks.2.layers.0.weight_imag": [
+   8,
+   2,
+   3,
+   3
+  ],
+  "backbone.backbone.blocks.2.layers.0.weight_real": [
+   8,
+   2,
+   3,
+   3
+  ],
+  "backbone.backbone.blocks.2.layers.1.bias_imag": [
+   8
+  ],
+  "backbone.backbone.blocks.2.layers.1.bias_real": [
+   8
+  ],
+  "backbone.backbone.blocks.2.layers.1.weight_imag": [
+   8,
+   8,
+   3,
+   3
+  ],
+  "backbone.backbone.blocks.2.layers.1.weight_real": [
+   8,
+   8,
+   3,
+   3
+  ],
+  "backbone.backbone.blocks.2.layers.2.bias_imag": [
+   2
+  ],
+  "backbone.backbone.blocks.2.layers.2.bias_real": [
+   2
+  ],
+  "backbone.backbone.blocks.2.layers.2.weight_imag": [
+   2,
+   8,
+   3,
+   3
+  ],
+  "backbone.backbone.blocks.2.layers.2.weight_real": [
+   2,
+   8,
+   3,
+   3
+  ],
+  "backbone.backbone.blocks.3.cond_layers.0.fc.1.bias": [
+   32
+  ],
+  "backbone.backbone.blocks.3.cond_layers.0.fc.1.weight": [
+   32,
+   256
+  ],
+  "backbone.backbone.blocks.3.cond_layers.1.fc.1.bias": [
+   32
+  ],
+  "backbone.backbone.blocks.3.cond_layers.1.fc.1.weight": [
+   32,
+   256
+  ],
+  "backbone.backbone.blocks.3.cond_layers.2.fc.1.bias": [
+   8
+  ],
+  "backbone.backbone.blocks.3.cond_layers.2.fc.1.weight": [
+   8,
+   256
+  ],
+  "backbone.backbone.blocks.3.layers.0.bias_imag": [
+   8
+  ],
+  "backbone.backbone.blocks.3.layers.0.bias_real": [
+   8
+  ],
+  "backbone.backbone.blocks.3.layers.0.weight_imag": [
+   8,
+   2,
+   3,
+   3
+  ],
+  "backbone.backbone.blocks.3.layers.0.weight_real": [
+   8,
+   2,
+   3,
+   3
+  ],
+  "backbone.backbone.blocks.3.layers.1.bias_imag": [
+   8
+  ],
+  "backbone.backbone.blocks.3.layers.1.bias_real": [
+   8
+  ],
+  "backbone.backbone.blocks.3.layers.1.weight_imag": [
+   8,
+   8,
+   3,
+   3
+  ],
+  "backbone.backbone.blocks.3.layers.1.weight_real": [
+   8,
+   8,
+   3,
+   3
+  ],
+  "backbone.backbone.blocks.3.layers.2.bias_imag": [
+   2
+  ],
+  "backbone.backbone.blocks.3.layers.2.bias_real": [
+   2
+  ],
+  "backbone.backbone.blocks.3.layers.2.weight_imag": [
+   2,
+   8,
+   3,
+   3
+  ],
+  "backbone.backbone.blocks.3.layers.2.weight_real": [
+   2,
+   8,
+   3,
+   3
+  ],
+  "backbone.backbone.blocks.4.cond_layers.0.fc.1.bias": [
+   32
+  ],
+  "backbone.backbone.blocks.4.cond_layers.0.fc.1.weight": [
+   32,
+   256
+  ],
+  "backbone.backbone.blocks.4.cond_layers.1.fc.1.bias": [
+   32
+  ],
+  "backbone.backbone.blocks.4.cond_layers.1.fc.1.weight": [
+   32,
+   256
+  ],
+  "backbone.backbone.blocks.4.cond_layers.2.fc.1.bias": [
+   8
+  ],
+  "backbone.backbone.blocks.4.cond_layers.2.fc.1.weight": [
+   8,
+   256
+  ],
+  "backbone.backbone.blocks.4.layers.0.bias_imag": [
+   8
+  ],
+  "backbone.backbone.blocks.4.layers.0.bias_real": [
+   8
+  ],
+  "backbone.backbone.blocks.4.layers.0.weight_imag": [
+   8,
+   2,
+   3,
+   3
+  ],
+  "backbone.backbone.blocks.4.layers.0.weight_real": [
+   8,
+   2,
+   3,
+   3
+  ],
+  "backbone.backbone.blocks.4.layers.1.bias_imag": [
+   8
+  ],
+  "backbone.backbone.blocks.4.layers.1.bias_real": [
+   8
+  ],
+  "backbone.backbone.blocks.4.layers.1.weight_imag": [
+   8,
+   8,
+   3,
+   3
+  ],
+  "backbone.backbone.blocks.4.layers.1.weight_real": [
+   8,
+   8,
+   3,
+   3
+  ],
+  "backbone.backbone.blocks.4.layers.2.bias_imag": [
+   2
+  ],
+  "backbone.backbone.blocks.4.layers.2.bias_real": [
+   2
+  ],
+  "backbone.backbone.blocks.4.layers.2.weight_imag": [
+   2,
+   8,
+   3,
+   3
+  ],
+  "backbone.backbone.blocks.4.layers.2.weight_real": [
+   2,
+   8,
+   3,
+   3
+  ],
+  "backbone.backbone.time_pos_enc.0.bias": [
+   128
+  ],
+  "backbone.backbone.time_pos_enc.0.weight": [
+   128,
+   256
+  ],
+  "backbone.backbone.time_pos_enc.2.bias": [
+   256
+  ],
+  "backbone.backbone.time_pos_enc.2.weight": [
+   256,
+   128
+  ],
+  "diffusion_num_timesteps": [],
+  "kspace_generator_arch_version": [],
+  "kspace_pe_gap_rule": [],
+  "network_kspace_units_none": [
+   1
+  ],
+  "output_residual_none": [
+   1
+  ],
+  "timestep_embedding_scale_unit_interval": [
+   1
+  ]
+ },
+ "train_forward": [
+  {
+   "abs_sum": 6549.263720266521,
+   "dtype": "torch.float32",
+   "ramp_sum": -15.263628795672059,
+   "shape": [
+    2,
+    4,
+    32,
+    32
+   ],
+   "sq_sum": 8270.593773263328,
+   "sum": -55.05445257201791
+  },
+  {
+   "abs_sum": 6549.263720266521,
+   "dtype": "torch.float32",
+   "ramp_sum": -15.263628795672059,
+   "shape": [
+    2,
+    4,
+    32,
+    32
+   ],
+   "sq_sum": 8270.593773263328,
+   "sum": -55.05445257201791
+  }
+ ]
+}

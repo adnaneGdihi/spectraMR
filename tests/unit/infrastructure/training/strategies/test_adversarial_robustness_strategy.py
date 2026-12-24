@@ -87,7 +87,7 @@ def test_validation_step_attacks_through_the_production_class(monkeypatch) -> No
         gen.weight.mul_(20.0)  # high gain: a small input perturbation moves the output
     strat = _make_strategy(gen)
     strat.adapter_chains = {}
-    strat.sigma_smooth, strat.n_smooth_samples = 0.25, 4
+    strat.sigma_smooth, strat.num_smooth_samples = 0.25, 4
     strat._validation_forward = lambda z, ctx, **k: gen(z)
     x = torch.rand(2, 1, 8, 8)
     target = gen(x).detach()
@@ -215,7 +215,7 @@ def test_knobs_read_from_block_and_stamped() -> None:
     strat = _configured(epsilon=0.02, attack_steps=3, adv_weight=0.0, clean_weight=1.0)
     assert (strat.epsilon, strat.attack_steps, strat.adv_weight) == (0.02, 3, 0.0)
     assert strat.adversarial_provenance["epsilon"] == 0.02
-    assert strat.adversarial_provenance["n_smooth_samples"] == 32
+    assert strat.adversarial_provenance["num_smooth_samples"] == 32
 
 
 @pytest.mark.parametrize(
@@ -236,3 +236,10 @@ def test_attack_pass_refuses_a_forward_that_reads_the_context_measurement() -> N
     strat.validation_reads_context_measurement = True
     with pytest.raises(ValueError):
         strat._attack_validation_metrics(torch.rand(1, 1, 4, 4), torch.rand(1, 1, 4, 4), None)
+
+
+def test_missing_certified_robustness_block_raises() -> None:
+    """Planted: no block must not fall back to the class-attribute attack."""
+    strat = object.__new__(AdversarialRobustnessStrategy)
+    with pytest.raises(ValueError, match="certified_robustness block"):
+        strat._configure_adversarial_knobs(None)

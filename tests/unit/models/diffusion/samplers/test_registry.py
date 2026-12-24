@@ -41,13 +41,9 @@ def _isolated_registration():
     Because the registry is a class-level singleton, leaving entries
     behind would leak between tests. We register once, then prune.
     """
-    register_sampler("__dummy__", aliases=["__dummy_alias__", "DummyAlias"])(
-        _DummySampler
-    )
+    register_sampler("__dummy__")(_DummySampler)
     yield
     SamplerRegistry._samplers.pop("__dummy__", None)
-    for alias in ("__dummy_alias__", "dummyalias"):
-        SamplerRegistry._aliases.pop(alias, None)
 
 
 def test_register_and_lookup_canonical() -> None:
@@ -56,22 +52,11 @@ def test_register_and_lookup_canonical() -> None:
     assert isinstance(sampler, _DummySampler)
 
 
-def test_lookup_via_alias() -> None:
-    """An alias dispatches to the same canonical class."""
-    sampler = get_sampler("__dummy_alias__")
-    assert isinstance(sampler, _DummySampler)
-
-
-def test_alias_is_case_insensitive() -> None:
-    """Aliases are normalised to lower-case at registration."""
-    sampler = get_sampler("DummyAlias")
-    assert isinstance(sampler, _DummySampler)
-
-
-def test_canonical_name_case_insensitive() -> None:
-    """Canonical lookup is also case-insensitive."""
-    sampler = get_sampler("__DUMMY__")
-    assert isinstance(sampler, _DummySampler)
+@pytest.mark.parametrize("spelling", ["__DUMMY__", "__Dummy__"])
+def test_lookup_is_exact(spelling: str) -> None:
+    """One name per sampler: another casing is an unknown name, not a fold."""
+    with pytest.raises(KeyError, match="Unknown sampler"):
+        get_sampler(spelling)
 
 
 def test_constructor_kwargs_forwarded() -> None:
@@ -93,10 +78,10 @@ def test_list_available_sorted_includes_dummy() -> None:
     assert available == sorted(available)
 
 
-def test_is_registered_handles_alias_and_canonical() -> None:
-    """``is_registered`` covers both surfaces."""
+def test_is_registered_is_exact() -> None:
+    """``is_registered`` answers for the one name only."""
     assert SamplerRegistry.is_registered("__dummy__") is True
-    assert SamplerRegistry.is_registered("__dummy_alias__") is True
+    assert SamplerRegistry.is_registered("__DUMMY__") is False
     assert SamplerRegistry.is_registered("__missing__") is False
 
 

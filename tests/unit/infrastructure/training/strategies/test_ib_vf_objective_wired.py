@@ -96,7 +96,7 @@ class TestIBVFObjectiveWired:
         theta_hat = torch.randn(b, d)
         anatomy = torch.randn(b, d)
         monkeypatch.setattr(
-            s, "_ib_features", lambda target_complex: (z_m, theta_hat, anatomy)
+            s, "_ib_features", lambda target_complex, batch=None: (z_m, theta_hat, anatomy)
         )
 
         base_total = torch.tensor(2.0, requires_grad=True)
@@ -152,8 +152,32 @@ def test_ib_vf_block_coerces_from_raw_dict():
         "memory_bank_size": 0,
         "nav_latent_dim": 64,
         "nav_encoder_depth": 4,
-        "navigator_source": "dc_kspace",
     }
     cfg = IBVFConfig(**raw)
     assert cfg.beta_plus == 1.0
     assert cfg.nav_latent_dim == 64
+
+
+def test_the_ib_term_asks_the_shared_seam_before_inverting_the_target() -> None:
+    """An ``rss_image`` target is an image already; the raw dataset_type check re-inverted it."""
+    import inspect
+
+    from spectramr.infrastructure.training.strategies import ib_vf_strategy, simulator_builder
+
+    source = inspect.getsource(ib_vf_strategy.IBVFTrainingStrategy)
+    assert "twin_image_target(self.config" in source
+    helper = inspect.getsource(simulator_builder.twin_image_target)
+    assert "loss_inverts_kspace_target(config)" in helper
+    assert 'dataset_type == "kspace"' not in source
+
+
+def test_a_positive_beta_raises_while_z_m_never_reaches_the_generator(monkeypatch) -> None:
+    import pytest
+
+    parent = ib_vf_strategy.ConcreteVirtualFiducialStrategy
+    monkeypatch.setattr(parent, "__init__", lambda self, *a, **k: None)
+    cfg = {"beta_plus": 1.0, "beta_minus": 0.1}
+    s = object.__new__(IBVFTrainingStrategy)
+    s.config = types.SimpleNamespace(training=types.SimpleNamespace(ib_vf=cfg))
+    with pytest.raises(ValueError, match="z_m never enters the generator"):
+        IBVFTrainingStrategy.__init__(s)

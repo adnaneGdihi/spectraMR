@@ -29,6 +29,7 @@ import pytest
 import torch
 
 from spectramr.infrastructure.training.builders.environment import TrainingEnvironment
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.reconstruction import (
     ReconstructionTrainingStrategy,
 )
@@ -44,6 +45,8 @@ class TestReconstructionStrategy(unittest.TestCase):
         self.mock_config.physics = MagicMock()
         self.mock_config.physics.pinn = MagicMock()
         self.mock_config.physics.pinn.enabled = False
+        # Real default: an auto-mocked truthy flag would declare DC over a plain model.
+        self.mock_config.physics.data_consistency.enabled = False
         self.mock_config.training_mode = "reconstruction"
         self.mock_config.optimization = MagicMock()
         self.mock_config.optimization.optimizer.learning_rate = 1e-3
@@ -54,6 +57,7 @@ class TestReconstructionStrategy(unittest.TestCase):
         # amp_dtype wiring) — a bare MagicMock raises "amp_dtype must be one of ...".
         self.mock_config.optimization.precision.dtype = "float32"
         self.mock_config.optimization.gradient.clip.enabled = False
+        self.mock_config.optimization.gradient.activation_offload = "none"
         self.mock_config.optimization.gradient.clip.method = "norm"
         self.mock_config.optimization.gradient.clip.value = 1.0
         self.mock_config.objectives = MagicMock()
@@ -72,8 +76,6 @@ class TestReconstructionStrategy(unittest.TestCase):
         self.mock_config.losses.reconstruction.lambda_perceptual = 0.0
         self.mock_config.losses.reconstruction.enable_ssim = False
         self.mock_config.losses.reconstruction.lambda_ssim = 0.0
-        self.mock_config.losses.reconstruction.enable_kspace = False
-        self.mock_config.losses.reconstruction.lambda_kspace = 0.0
 
         # [FIX] Additional optional fields checked by LossBuilder
         self.mock_config.losses.reconstruction.lambda_complex_l1 = 0.0
@@ -118,7 +120,6 @@ class TestReconstructionStrategy(unittest.TestCase):
         self.mock_context = MagicMock()
         self.mock_context.config = self.mock_config
         self.mock_context.device = torch.device("cpu")
-        self.mock_context.fft_transformer = MagicMock()
 
         self.simple_model = torch.nn.Sequential(
             torch.nn.Conv2d(1, 32, kernel_size=3, padding=1),
@@ -227,31 +228,46 @@ class TestReconstructionStrategy(unittest.TestCase):
             strategy = ReconstructionTrainingStrategy(env=self.mock_env)
             self.assertIsNotNone(strategy.dc_layer)
 
-    def test_fft_transformer_extraction(self):
+    def test_dc_enabled_with_method_none_builds_no_layer(self):
+        self.mock_config.physics.data_consistency.enabled = True
+        self.mock_config.physics.data_consistency.method = "none"
+        self.simple_model.dc_layer = torch.nn.Identity()
+
         with patch.object(
             ReconstructionTrainingStrategy, "_setup_strategy_specific_components"
         ):
             strategy = ReconstructionTrainingStrategy(env=self.mock_env)
-            self.assertIsNotNone(strategy)
+            self.assertIsNone(strategy.dc_layer)
+
+    def test_strategy_holds_no_fft_wrapper(self):
+        """The k-space bridge calls ``fft_ops.ifft2c``; no FFT object is resolved."""
+        with patch.object(
+            ReconstructionTrainingStrategy, "_setup_strategy_specific_components"
+        ):
+            strategy = ReconstructionTrainingStrategy(env=self.mock_env)
+            self.assertFalse(hasattr(strategy, "fft_transformer"))
 
     def test_pinn_enabled_initialization(self):
         self.mock_config.physics = MagicMock()
         self.mock_config.physics.pinn = MagicMock()
         self.mock_config.physics.pinn.enabled = True
+        self.mock_config.physics.data_consistency.enabled = False
         self.mock_config.physics.pinn.pde_type = "wave_equation"
-        self.mock_config.physics.pinn.lambda_pde = 0.1
+        # The weight is the loss-list entry's; the module itself is unweighted.
+        self.mock_config.losses.image_losses = [{"name": "pinn", "weight": 0.1}]
 
         with patch.object(
             ReconstructionTrainingStrategy, "_setup_strategy_specific_components"
         ):
             with patch("spectramr.infrastructure.physics.pinn.get_pde"):
                 strategy = ReconstructionTrainingStrategy(env=self.mock_env)
-                self.assertTrue(hasattr(strategy, "pinn_module"))
+                self.assertEqual(strategy.pinn_module.weight, 1.0)
 
     def test_pinn_disabled_initialization(self):
         self.mock_config.physics = MagicMock()
         self.mock_config.physics.pinn = MagicMock()
         self.mock_config.physics.pinn.enabled = False
+        self.mock_config.physics.data_consistency.enabled = False
 
         with patch.object(
             ReconstructionTrainingStrategy, "_setup_strategy_specific_components"
@@ -386,6 +402,7 @@ def test_generate_predictions_applies_input_conditioning(monkeypatch):
     )
 
     strat = ReconstructionTrainingStrategy.__new__(ReconstructionTrainingStrategy)
+    strat.loop_state = LoopState()
 
     seen = {}
 
@@ -441,6 +458,7 @@ def test_batch_context_propagates_scanner_site_and_contrast_idx_alias():
 
     # Minimal host following the _host() pattern from test_reconstruction.py (mixin tests).
     host = ReconstructionTrainingStrategy.__new__(ReconstructionTrainingStrategy)
+    host.loop_state = LoopState()
     host.env = SimpleNamespace(
         generator=None,
         config=SimpleNamespace(
@@ -481,11 +499,12 @@ def test_batch_context_propagates_scanner_site_and_contrast_idx_alias():
     )
 
 
-def test_declared_loss_weights_reads_config_lists():
+def test_the_fold_reads_the_weight_table_built_from_config_lists():
     """The seam resolves per-entry declarative weights from config.losses.*_losses."""
     import types as _types
 
     strat = object.__new__(ReconstructionTrainingStrategy)
+    strat.loop_state = LoopState()
     strat.config = _types.SimpleNamespace(
         losses=_types.SimpleNamespace(
             image_losses=[
@@ -496,7 +515,8 @@ def test_declared_loss_weights_reads_config_lists():
             complex_losses=[],
         )
     )
-    assert strat._declared_loss_weights() == {"hfen": 0.2, "ms_ssim": 0.15}
+    table = strat._weight_table
+    assert {n: table[n].weight for n in table} == {"hfen": 0.2, "ms_ssim": 0.15}
 
 
 def test_apply_builder_image_losses_folds_weighted_terms():
@@ -506,6 +526,7 @@ def test_apply_builder_image_losses_folds_weighted_terms():
     from spectramr.models.losses.charbonnier_loss import CharbonnierLoss
 
     strat = object.__new__(ReconstructionTrainingStrategy)
+    strat.loop_state = LoopState()
     strat.env = _types.SimpleNamespace(losses={"charbonnier": CharbonnierLoss()})
     strat.config = _types.SimpleNamespace(
         losses=_types.SimpleNamespace(
@@ -535,6 +556,7 @@ def test_apply_builder_image_losses_honors_scheduled_override():
     from spectramr.models.losses.charbonnier_loss import CharbonnierLoss
 
     strat = object.__new__(ReconstructionTrainingStrategy)
+    strat.loop_state = LoopState()
     strat.env = _types.SimpleNamespace(losses={"charbonnier": CharbonnierLoss()})
     strat.config = _types.SimpleNamespace(
         losses=_types.SimpleNamespace(
@@ -545,7 +567,7 @@ def test_apply_builder_image_losses_honors_scheduled_override():
     )
     # The controller ramped charbonnier 0.5 -> 2.0 this step.
     strat.loop_state = _types.SimpleNamespace(
-        loss_weight_overrides={"charbonnier": 2.0}
+        iteration=0, loss_weight_overrides={"charbonnier": 2.0}
     )
     pred = torch.zeros(1, 1, 16, 16)
     target = torch.ones(1, 1, 16, 16)
@@ -564,6 +586,7 @@ def test_apply_builder_image_losses_empty_overrides_uses_static():
     from spectramr.models.losses.charbonnier_loss import CharbonnierLoss
 
     strat = object.__new__(ReconstructionTrainingStrategy)
+    strat.loop_state = LoopState()
     strat.env = _types.SimpleNamespace(losses={"charbonnier": CharbonnierLoss()})
     strat.config = _types.SimpleNamespace(
         losses=_types.SimpleNamespace(
@@ -572,7 +595,7 @@ def test_apply_builder_image_losses_empty_overrides_uses_static():
             complex_losses=[],
         )
     )
-    strat.loop_state = _types.SimpleNamespace(loss_weight_overrides={})
+    strat.loop_state = _types.SimpleNamespace(iteration=0, loss_weight_overrides={})
     pred = torch.zeros(1, 1, 16, 16)
     target = torch.ones(1, 1, 16, 16)
     components: dict = {}
@@ -586,6 +609,7 @@ def test_apply_builder_image_losses_noop_without_env_losses():
     import types as _types
 
     strat = object.__new__(ReconstructionTrainingStrategy)
+    strat.loop_state = LoopState()
     strat.env = _types.SimpleNamespace()  # no `losses` attribute
     components: dict = {}
     result = strat._apply_builder_image_losses(
@@ -604,6 +628,7 @@ def test_apply_builder_image_losses_skips_inline_l1():
     from spectramr.models.losses.hfen_loss import HFENLoss
 
     strat = object.__new__(ReconstructionTrainingStrategy)
+    strat.loop_state = LoopState()
     strat.env = _types.SimpleNamespace(losses={"l1": CharbonnierLoss(), "hfen": HFENLoss()})
     strat.config = _types.SimpleNamespace(
         losses=_types.SimpleNamespace(
@@ -670,9 +695,13 @@ class _StopForwardError(Exception):
 def _validation_probe():
     """A strategy whose ``_validation_forward`` records its context and stops."""
     strategy = ReconstructionTrainingStrategy.__new__(ReconstructionTrainingStrategy)
+    strategy.loop_state = LoopState()
     from types import SimpleNamespace
 
     strategy.adapter_chains = {}
+    strategy.config = SimpleNamespace(
+        model=SimpleNamespace(model_domain="image", input_type="image"), adapters=None
+    )
     strategy.env = SimpleNamespace(generator=torch.nn.Identity())
     strategy.state = None
     seen: dict = {}
@@ -688,7 +717,7 @@ def _validation_probe():
 def _run_validation(strategy, batch, x):
     import inspect
 
-    from spectramr.pipelines.train import select_validation_extra_fields
+    from spectramr.pipelines.training.validation.staging import select_validation_extra_fields
 
     extra = select_validation_extra_fields(batch, inspect.signature(strategy.validation_step).parameters)
     with pytest.raises(_StopForwardError):
@@ -740,6 +769,7 @@ def test_the_validation_forward_hands_contrast_id_to_the_generator():
 
     gen = _Recorder()
     strategy = ReconstructionTrainingStrategy.__new__(ReconstructionTrainingStrategy)
+    strategy.loop_state = LoopState()
     cfg = MagicMock()
     cfg.data.multislice_enabled = False
     cfg.model.in_channels = 1
@@ -761,6 +791,7 @@ def _chunking_strategy(gen, chunk_size):
     from types import SimpleNamespace
 
     strategy = ReconstructionTrainingStrategy.__new__(ReconstructionTrainingStrategy)
+    strategy.loop_state = LoopState()
     cfg = MagicMock()
     cfg.data.multislice_enabled = False
     cfg.model.in_channels = 1
@@ -864,9 +895,10 @@ def test_windowing_refuses_a_whole_volume_generator_input_and_a_shape_changing_m
     import pytest
 
     x = torch.randn(1, 1, 16, 16, 8)
-    strategy = _windowing_strategy(_PatchRecorder(), [8, 8, 4])
+    from spectramr.infrastructure.training.strategies.validation_windowing import window_3d
+
     with pytest.raises(ValueError, match="cannot be windowed"):
-        strategy._validation_window(x, {"mask": torch.ones_like(x)})
+        window_3d(x, [8, 8, 4], {"mask": torch.ones_like(x)})
     with pytest.raises(ValueError, match="shape of its input patch"):
         _windowing_strategy(_PatchRecorder(shrink=True), [8, 8, 4])._validation_forward(
             x, {"use_dc": False, "measured_kspace": None}

@@ -144,7 +144,6 @@ def test_build_safe_metric_set_rejects_unknown() -> None:
 def test_disabled_metrics_filtered_silently() -> None:
     """Radiomics metrics (frd, rfs) are in DISABLED_METRICS — filtered
     before any construction attempt, no ImportError warnings emitted."""
-    import logging
     from spectramr.core.metrics import list_available
     from spectramr.core.metrics.meta_evaluation.metric_adapter import DISABLED_METRICS
 

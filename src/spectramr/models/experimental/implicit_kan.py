@@ -14,14 +14,6 @@ class ImplicitKAN(nn.Module):
     """
 
     def __init__(self, spatial_dim=3, hidden_dim=64, num_layers=4, out_channels=1):
-        """__init__.
-
-        Args:
-            spatial_dim (Any): Description.
-            hidden_dim (Any): Description.
-            num_layers (Any): Description.
-            out_channels (Any): Description.
-        """
         super().__init__()
         self.spatial_dim = spatial_dim
         self.hidden_dim = hidden_dim
@@ -80,14 +72,6 @@ class ImplicitMRIField(nn.Module):
     """
 
     def __init__(self, spatial_dim=2, hidden_dim=128, num_layers=4, num_frequencies=6):
-        """__init__.
-
-        Args:
-            spatial_dim (Any): Description.
-            hidden_dim (Any): Description.
-            num_layers (Any): Description.
-            num_frequencies (Any): Description.
-        """
         super().__init__()
         # CoordinatePositionalEncoding expects [..., D] format for encoding.
         # We will handle the shape inside forward.
@@ -96,8 +80,7 @@ class ImplicitMRIField(nn.Module):
         self.net = ImplicitKAN(encoded_dim, hidden_dim, num_layers)
 
     def forward(self, coords):
-        """forward.
-
+        """
         Args:
             coords: [B, D, H, W] or [B, N, D]
         """

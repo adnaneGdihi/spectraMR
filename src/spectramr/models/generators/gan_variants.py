@@ -40,20 +40,19 @@ class EnergyBasedGANGenerator(nn.Module, IGenerator):
         in_channels: int = 2,
         out_channels: int = 2,
         base_features: int = 64,
-        n_res_blocks: int = 6,
-        n_refine_steps: int = 3,
-        **kwargs,
+        num_res_blocks: int = 6,
+        num_refine_steps: int = 3,
     ):
         super().__init__()
         bf = base_features
-        self.n_refine = n_refine_steps
+        self.n_refine = num_refine_steps
         self.stem = nn.Sequential(
             nn.Conv2d(in_channels, bf, 7, padding=3), nn.InstanceNorm2d(bf), nn.GELU()
         )
         self.down = nn.Sequential(
             nn.Conv2d(bf, bf * 2, 3, stride=2, padding=1), nn.InstanceNorm2d(bf * 2), nn.GELU()
         )
-        self.res_blocks = nn.Sequential(*[_ResBlock(bf * 2) for _ in range(n_res_blocks)])
+        self.res_blocks = nn.Sequential(*[_ResBlock(bf * 2) for _ in range(num_res_blocks)])
         self.up = nn.Sequential(
             nn.ConvTranspose2d(bf * 2, bf, 2, stride=2), nn.InstanceNorm2d(bf), nn.GELU()
         )
@@ -106,8 +105,7 @@ class SAGANGenerator(nn.Module, IGenerator):
         in_channels: int = 2,
         out_channels: int = 2,
         base_features: int = 64,
-        n_res: int = 6,
-        **kwargs,
+        num_res: int = 6,
     ):
         super().__init__()
         bf = base_features
@@ -120,7 +118,7 @@ class SAGANGenerator(nn.Module, IGenerator):
         self.down2 = nn.Sequential(
             nn.Conv2d(bf * 2, bf * 4, 3, stride=2, padding=1), nn.InstanceNorm2d(bf * 4), nn.ReLU()
         )
-        self.res = nn.Sequential(*[_ResBlock(bf * 4) for _ in range(n_res)])
+        self.res = nn.Sequential(*[_ResBlock(bf * 4) for _ in range(num_res)])
         self.sa = _SelfAttention2d(bf * 4)
         self.up1 = nn.Sequential(
             nn.ConvTranspose2d(bf * 4, bf * 2, 2, stride=2), nn.InstanceNorm2d(bf * 2), nn.ReLU()
@@ -156,7 +154,6 @@ class ContrastiveDivergenceGenerator(nn.Module, IGenerator):
         out_channels: int = 2,
         base_features: int = 64,
         cd_steps: int = 3,
-        **kwargs,
     ):
         super().__init__()
         bf = base_features

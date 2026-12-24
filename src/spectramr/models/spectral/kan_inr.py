@@ -37,15 +37,6 @@ class KANINR(nn.Module):
         out_features: int = 2,
         grid_size: int = 5,
     ):
-        """__init__.
-
-        Args:
-            in_features (int): Description.
-            hidden_features (int): Description.
-            hidden_layers (int): Description.
-            out_features (int): Description.
-            grid_size (int): Description.
-        """
         super().__init__()
 
         self.grid_size = grid_size
@@ -73,20 +64,7 @@ class KANINR(nn.Module):
             x: Coordinates [B, ..., in_features] in range [-1, 1]
 
         Returns:
-            Intensity [B, ..., out_features]
-
-        forward method for KANINR.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Intensity [B, ..., out_features]"""
         # Ensure x is in expected range for Fourier KAN
         out = self.net(x)
         out = self.final_proj(out)

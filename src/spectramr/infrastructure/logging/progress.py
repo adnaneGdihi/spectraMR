@@ -92,15 +92,30 @@ def resolve_progress_mode(logging_config: Any | None = None, *, is_tty: bool | N
             applied = current_level()
             level = applied.value if applied else effective_level(logging_config.sinks.level)
             enabled = level < logging.WARNING
-    if not enabled or declared == "off" or not console_enabled_on_this_rank():
+    if not enabled or not console_enabled_on_this_rank():
         return "off"
-    if declared == "auto":
-        tty = sys.stderr.isatty() if is_tty is None else is_tty
-        return "bar" if tty else "lines"
-    if declared == "bar" and not HAVE_TQDM:
-        logger.warning("tqdm is not installed: progress falls back to log lines")
-        return "lines"
-    return declared
+    return _APPLIED_MODE[declared](is_tty)
+
+
+def _auto_mode(is_tty: bool | None) -> str:
+    tty = sys.stderr.isatty() if is_tty is None else is_tty
+    return "bar" if tty else "lines"
+
+
+def _bar_mode(_is_tty: bool | None) -> str:
+    if HAVE_TQDM:
+        return "bar"
+    logger.warning("tqdm is not installed: progress falls back to log lines")
+    return "lines"
+
+
+#: The applied mode per declared ``logging.progress.mode``.
+_APPLIED_MODE: dict[str, Callable[[bool | None], str]] = {
+    "off": lambda _is_tty: "off",
+    "auto": _auto_mode,
+    "bar": _bar_mode,
+    "lines": lambda _is_tty: "lines",
+}
 
 
 def _hms(seconds: float) -> str:
@@ -160,6 +175,7 @@ class Progress:
         try:
             for item in self._iterable:
                 yield item
+                del item  # a device volume must not wait here for the next one
                 self._advance()
         finally:
             self.close()

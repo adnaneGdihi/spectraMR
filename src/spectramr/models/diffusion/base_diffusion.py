@@ -32,14 +32,6 @@ class DoubleConvWithTime(nn.Module):
     """(Convolution => GroupNorm => GELU) * 2, with time embedding."""
 
     def __init__(self, in_channels, out_channels, mid_channels=None, time_emb_dim=None):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            out_channels (Any): Description.
-            mid_channels (Any): Description.
-            time_emb_dim (Any): Description.
-        """
         super().__init__()
         if not mid_channels:
             mid_channels = out_channels
@@ -60,28 +52,6 @@ class DoubleConvWithTime(nn.Module):
         )
 
     def forward(self, x, t=None):
-        """forward.
-
-        Args:
-            x (Any): Description.
-            t (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for DoubleConvWithTime.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            t (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
-        """
         h = self.double_conv(x)
         if self.time_mlp is not None and t is not None:
             # Ensure t is on the same device as the model
@@ -95,13 +65,6 @@ class DownWithTime(nn.Module):
     """Downscaling with maxpool then DoubleConvWithTime."""
 
     def __init__(self, in_channels, out_channels, time_emb_dim):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            out_channels (Any): Description.
-            time_emb_dim (Any): Description.
-        """
         super().__init__()
         self.pool = nn.MaxPool2d(2)
         self.conv = DoubleConvWithTime(
@@ -111,28 +74,6 @@ class DownWithTime(nn.Module):
         )
 
     def forward(self, x, t):
-        """forward.
-
-        Args:
-            x (Any): Description.
-            t (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for DownWithTime.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            t (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
-        """
         x = self.pool(x)
         return self.conv(x, t)
 
@@ -141,13 +82,6 @@ class UpWithTime(nn.Module):
     """Upscaling then DoubleConvWithTime."""
 
     def __init__(self, in_channels, out_channels, time_emb_dim):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            out_channels (Any): Description.
-            time_emb_dim (Any): Description.
-        """
         super().__init__()
         # Using Upsample + Conv2d is often more stable and avoids checkerboard
         # artifacts
@@ -162,30 +96,6 @@ class UpWithTime(nn.Module):
         )
 
     def forward(self, x1, x2, t):
-        """forward.
-
-        Args:
-            x1 (Any): Description.
-            x2 (Any): Description.
-            t (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for UpWithTime.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x1 (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            x2 (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            t (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
-        """
         x1 = self.up(x1)
 
         diffY = x2.size()[2] - x1.size()[2]
@@ -201,12 +111,8 @@ class Diffusion:
     """Base class for DDPM-style diffusion models."""
 
     def __init__(self, timesteps=1000, beta_schedule="linear", device=None, betas=None):
-        """__init__.
-
+        """
         Args:
-            timesteps (Any): Description.
-            beta_schedule (Any): Description.
-            device (Any): Description.
             betas: Optional explicit beta sequence. When given it is used
                 verbatim and ``beta_schedule`` is kept only as a label.
                 A schedule NAME is not a schedule: the training-side forward
@@ -257,30 +163,12 @@ class Diffusion:
         self.sqrt_recipm1_alphas_cumprod = torch.sqrt(1.0 / self.alphas_cumprod - 1)
 
     def _extract(self, a, t, x_shape):
-        """_extract.
-
-        Args:
-            a (Any): Description.
-            t (Any): Description.
-            x_shape (Any): Description.
-        Returns:
-            Any: Description.
-        """
         batch_size = t.shape[0]
         # Ensure indices are on the same device as the source tensor
         out = a.gather(-1, t.to(a.device))
         return out.reshape(batch_size, *((1,) * (len(x_shape) - 1))).to(self.device)
 
     def q_sample(self, x_start, t, noise=None):
-        """q_sample.
-
-        Args:
-            x_start (Any): Description.
-            t (Any): Description.
-            noise (Any): Description.
-        Returns:
-            Any: Description.
-        """
         if noise is None:
             noise = torch.randn_like(x_start)
 
@@ -507,17 +395,6 @@ class Diffusion:
         return img
 
     def p_losses(self, denoise_model, x_start, t, noise=None, loss_type="l1"):
-        """p_losses.
-
-        Args:
-            denoise_model (Any): Description.
-            x_start (Any): Description.
-            t (Any): Description.
-            noise (Any): Description.
-            loss_type (Any): Description.
-        Returns:
-            Any: Description.
-        """
         if noise is None:
             noise = torch.randn_like(x_start)
 

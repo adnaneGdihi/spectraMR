@@ -9,6 +9,8 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
+from spectramr.core.step0_probe import report_weighted_terms
+
 #: Loss-dict key of the weighted locality term; the CSV header must name it too.
 TALL_LOCALITY_LOSS_KEY = "loss_locality"
 
@@ -68,6 +70,7 @@ def add_tall_locality(
     if locality is None:
         return total_loss
     losses[TALL_LOCALITY_LOSS_KEY] = locality
+    report_weighted_terms({TALL_LOCALITY_LOSS_KEY: (locality, 1.0)})  # already weighted
     return total_loss + locality
 
 

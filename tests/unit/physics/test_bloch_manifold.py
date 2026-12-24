@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import pytest
 import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 from spectramr.infrastructure.physics.manifolds import BlochRelaxationManifold
+from tests.utils.host_reads import host_reads
 
 
 @pytest.fixture
@@ -65,3 +67,22 @@ def test_geodesic_distance_zero_at_identity(manifold: BlochRelaxationManifold) -
     a = torch.tensor([[1.0, 1200.0, 80.0]])
     d = manifold.geodesic_distance(a, a)
     assert d.item() == pytest.approx(0.0, abs=1e-6)
+
+
+def test_batched_metric_equals_one_point_at_a_time(manifold: BlochRelaxationManifold) -> None:
+    torch.manual_seed(0)
+    theta = torch.rand(9, 3) * torch.tensor([1.4, 3000.0, 480.0]) + torch.tensor([0.1, 50.0, 10.0])
+    with torch.no_grad():  # validation grades the metric under no_grad
+        batched = manifold.metric_tensor(theta)
+    assert torch.equal(batched, torch.cat([manifold.metric_tensor(p[None]) for p in theta]))
+
+
+def test_log_map_reads_nothing_back_to_the_host(manifold: BlochRelaxationManifold) -> None:
+    a = torch.tensor([[1.0, 1200.0, 80.0], [1.0, 90.0, 90.0]])
+    assert host_reads(lambda: manifold.log_map(a, a.flip(0))) == 0
+
+
+def test_cached_metric_follows_the_query_to_the_gpu() -> None:
+    m = BlochRelaxationManifold(cache_resolution=2)
+    with FakeTensorMode(allow_non_fake_inputs=True):
+        assert m.metric_tensor(torch.empty(4, 3, device="cuda")).device.type == "cuda"

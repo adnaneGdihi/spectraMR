@@ -342,8 +342,8 @@ hooks: ``pre_model``, ``post_model``, ``pre_loss_target``, ``pre_metric``
 (:py:mod:`spectramr.infrastructure.validation`) validates every declared chain,
 and the training strategy applies it at forward time.
 
-The m4raw dataset's cross-contrast pipeline (lines 818–852 of
-``src/spectramr/data/datasets/m4raw_dataset.py``) emits a 4-channel tensor even
+The m4raw dataset's cross-contrast pipeline
+(``src/spectramr/data/plane/datasets/m4raw.py``) emits a 4-channel tensor even
 when the YAML declares ``coil_processing_mode: rss_image``: per-side
 RSS reduces to 1 ch, then source||target ``cat`` doubles it, then
 real/imag interleave doubles it again. The audit's
@@ -426,22 +426,21 @@ The column reaches the CSV because the strategies that forward
 K-space RSS phase-strip pitfall
 ===============================
 
-The legacy :py:meth:`spectramr.data.transforms.kspace_coil_transforms.CoilCombineTransform._rss_combine`
+``method="rss"`` of :py:class:`spectramr.data.plane.project.kspace_coil_transforms.CoilCombineTransform`
 chains IFFT → RSS-magnitude → FFT-back-to-k-space. The third step
 ``fft2c(|x|)`` is phase-stripping: the returned k-space is
 Hermitian-symmetric, and any downstream IFFT-then-magnitude produces a
 *centro-symmetric* image — a "doubled brain" reconstruction.
 
 Use ``method="rss_image"`` instead: it stops at step 2 and returns the real
-magnitude image directly. The TorchIO transform
-builder (:py:mod:`spectramr.data.builders.torchio_transform_builder`) routes
+magnitude image directly. The transform chain
+plan (:py:mod:`spectramr.data.chain.chain_plan`, with the coil steps in
+:py:mod:`spectramr.data.chain.chain_coil_steps`) routes
 ``coil_processing_mode: rss_image`` to this new branch at both
 training and eval sites.
 
 Pinned by :py:mod:`tests.unit.data.transforms.test_kspace_coil_transforms`
-(4 tests: real image-domain output, Hermitian-magnitude regression on
-legacy ``rss`` mode AND non-Hermitian on new ``rss_image``, end-to-end
-through ``tio.Subject``, unknown-method raise).
+and :py:mod:`tests.unit.data.plane.project.test_kspace_coil_transforms`.
 
 ---
 
@@ -1617,15 +1616,20 @@ MIND-SSC (Modality Independent Neighbourhood Descriptor)
 
 **Registry name:** ``mind_ssc`` — **Class:** ``MINDSSCLoss``
 
-Descriptor-based similarity metric for multimodal image registration
-(e.g., T1 → T2 registration without intensity normalization):
+Descriptor-based similarity for images of the same anatomy at different contrasts
+(e.g., T1 → T2, or ULF → HF, without intensity normalization):
 
 .. math::
 
-   \text{MIND}(x, p) = \frac{1}{n} \exp\left(-\frac{\text{SSC}(x, p)}{V(x)}\right)
+   \text{MIND}(I, x, r) = \exp\left(-\frac{D_p(I, x, r) - \min_{r} D_p(I, x, r)}{V(I, x)}\right)
 
-where :math:`\text{SSC}` is the self-similarity in a patch neighbourhood.
-Compared across modalities as an L1 distance of descriptors.
+where :math:`D_p` is the Gaussian-weighted patch distance (``patch_size``,
+``gaussian_sigma``) at offset :math:`r` and :math:`V` is its mean over the offsets, so
+the descriptor does not change under an affine change of intensity. With
+``use_self_similarity: true`` (default, MIND-SSC) the four neighbours at distance
+``search_radius`` are compared pairwise, giving 4 features per channel; with ``false``
+the centre is compared with its eight neighbours (original MIND, 8 features). The loss is
+the mean squared distance between the two descriptors.
 
 
 ---

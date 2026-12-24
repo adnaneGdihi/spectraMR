@@ -17,7 +17,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Literal
 
-from spectramr.config.schemas.enums import Regime, Task
+from spectramr.config.schemas.enums import LifecycleStage, Regime, Task
+from spectramr.core.memory_budget_declared import ComputeBudget
 
 # Component domains. Keep the literal closed so a typo in a decorator
 # fails the import, not at audit time.
@@ -143,7 +144,11 @@ class StrategyCapabilities:
     """
 
     required_config_fields: tuple[str, ...] = ()
-    supported_paradigms: frozenset[str] = field(default_factory=frozenset)
+    #: The paradigm this strategy trains (``"gan"``, ``"diffusion"``, ...): the one
+    #: owner of the fact ``training.training_mode`` used to carry, which the
+    #: strategy table cannot (many keys share one class). Read through
+    #: :func:`~spectramr.infrastructure.training.strategy_factory.paradigm_of`.
+    paradigm: str | None = None
     #: Validation keys the strategy's own ``validation_step`` writes directly
     #: (``val_field_mse``, ...), bypassing the MetricsRegistry computer. Declared
     #: so ``validation.scoring.compute`` / ``best_metric_name`` can be validated
@@ -156,6 +161,13 @@ class StrategyCapabilities:
     # that are genuinely regime/task-specific.
     workflows: frozenset[Regime] | None = None
     tasks: frozenset[Task] | None = None
+    #: SPEC-LIFECYCLE-001 X1/X4 declarations. ``None`` / empty = unannotated; the
+    #: lifecycle ratchet, not this class, decides when that stops being allowed.
+    lifecycle_stage: LifecycleStage | None = None
+    required_witnesses: tuple[str, ...] = ()
+    writes_ops: tuple[str, ...] = ()
+    #: SPEC-LIFECYCLE-001 X8: the per-step memory this strategy declares (the 16 GB card by default).
+    compute_budget: ComputeBudget = field(default_factory=ComputeBudget)
 
 
 @dataclass(frozen=True)

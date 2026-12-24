@@ -11,26 +11,34 @@ production simulator rather than through anything defined here.
 
 from __future__ import annotations
 
-import json
 import logging
 import statistics
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, ClassVar
 
 import torch
 import yaml
 
-from spectramr.infrastructure.physics.chain_fitter import FitResult, fit_chain
+from spectramr.core.seed_lookup import fixed_seed
+from spectramr.data.index.manifest_v1 import write_v1
+from spectramr.infrastructure.physics.chain_fitter import (
+    DegenerateFitError,
+    FitResult,
+    apply_chain,
+    check_fit,
+    fit_chain,
+)
 
 from .qm_selection import (
     ABSOLUTE_PATH_KEYS,
-    RELATIVE_PATH_KEYS,
+    acquisition_and_weighting,
     acquisition_of_path,
     contrast_matches,
     hq_source_paths,
     manifest_records,
-    manifest_root,
+    pair_weighting,
     record_path,
     ref_spacing_mm,
     select_paths,
@@ -39,6 +47,10 @@ from .qm_selection import (
 from .reconstruction import ReconstructionTrainingStrategy
 
 logger = logging.getLogger(__name__)
+
+#: The synthesised pairs' manifest v1 (under ``<output_dir>/synthetic``) and its contrast names.
+SYNTH_MANIFEST = "quality_matching_synth_pairs.json"
+SYNTH_LQ_CONTRAST, SYNTH_HQ_CONTRAST = "synth_lq", "synth_hq"
 
 __all__ = [
     "QualityMatchingStrategy",
@@ -55,6 +67,7 @@ __all__ = [
     "select_explicit_pairs",
     "select_field",
     "select_field_pairs",
+    "synthesis_provenance",
     "synthesise_pairs",
     "write_calibration_artifact",
 ]
@@ -67,7 +80,7 @@ def require_quality_matching_config(config: Any) -> Any:
     block reads as ``None``. Substituting a default chain here would let an arm
     advertise quality matching and silently run without it (pitfall #16).
     """
-    cfg = getattr(getattr(config, "training", None), "quality_matching", None)
+    cfg = getattr(config.training, "quality_matching", None)
     if cfg is None:
         raise ValueError(
             "training.quality_matching is required by QualityMatchingStrategy but is "
@@ -80,20 +93,17 @@ def require_quality_matching_config(config: Any) -> Any:
 def cohort_volume_paths(manifest_path: Path | str) -> list[str]:
     """Volume paths listed in a low-quality-cohort manifest. Raises if unusable.
 
-    ``read_manifest_records`` is deliberately tolerant -- it returns ``None`` for a
-    missing or unparseable manifest so the *audit* can report "skipped" rather than
-    crash. Here that tolerance would be dangerous: manifests are gitignored and
-    regenerated on-cluster, so a silently-empty cohort would fit the chain against
-    nothing and still emit a confident-looking calibration.
+    The audit's manifest read is deliberately tolerant -- a missing or unreadable
+    manifest is a reason to report "skipped" rather than crash. Here that tolerance would be
+    dangerous: a silently-empty cohort would fit the chain against nothing and still emit a
+    confident-looking calibration.
     """
     records = manifest_records(manifest_path)
-    root = manifest_root(manifest_path)
-    paths = [p for r in records if (p := record_path(r, root)) is not None]
+    paths = [p for r in records if (p := record_path(r)) is not None]
     if not paths:
         raise ValueError(
             f"cohort manifest {manifest_path!r} has {len(records)} records but none "
-            f"carries a usable volume path (looked for {list(ABSOLUTE_PATH_KEYS)}, "
-            f"and {list(RELATIVE_PATH_KEYS)} joined to the manifest's data_root)."
+            f"carries a usable volume path (looked for {list(ABSOLUTE_PATH_KEYS)})."
         )
     return paths
 
@@ -112,13 +122,12 @@ def select_field(
     target derived from zero volumes.
     """
     records = manifest_records(manifest_path)
-    root = manifest_root(manifest_path)
     hits = [
         p
         for r in records
         if abs(float(r.get("field_strength", float("nan"))) - float(field_t)) <= tol
         and contrast_matches(r, contrast)
-        and (p := record_path(r, root)) is not None
+        and (p := record_path(r)) is not None
     ]
     if not hits:
         available = sorted({float(r["field_strength"]) for r in records if "field_strength" in r})
@@ -145,22 +154,38 @@ def select_field_pairs(
     compared against the REAL low-field scan of that subject with full-reference
     metrics. No-reference attribute matching can never establish that.
 
+    A pair is one subject and one weighting: the low-field scan with no ``acq-`` entity and the
+    high-field ``acq-highres`` scan of the same weighting (``qm_selection.HIGH_FIELD_ACQ``); a
+    localizer or any other acquisition never pairs. ``contrast`` filters on the weighting. A
+    subject with several low-field scans of one weighting pairs its first by path.
+
     Subjects present at only one field are dropped -- they are not pairs. The count
     is logged rather than silently absorbed, because a manifest that yields far fewer
     pairs than expected usually means the cohort is retrospective (one field per
     volunteer) and was mislabelled as paired.
     """
-    records = manifest_records(manifest_path)
-    root = manifest_root(manifest_path)
-    groups: dict[str, dict[float, str]] = {}
-    for r in records:
-        path = record_path(r, root)
-        if path is None or "field_strength" not in r:
+    high_t = max(source_field_t, target_field_t)
+    wanted = None if contrast is None else acquisition_and_weighting(contrast)[1]
+
+    def _at_a_pair_field(r: dict[str, Any]) -> bool:
+        if "field_strength" not in r:
+            return False
+        field = float(r["field_strength"])
+        return abs(field - source_field_t) <= tol or abs(field - target_field_t) <= tol
+
+    located = [
+        (path, r)
+        for r in manifest_records(manifest_path)
+        if _at_a_pair_field(r) and (path := record_path(r)) is not None
+    ]
+    groups: dict[tuple[str, str], dict[float, str]] = {}
+    for path, r in sorted(located, key=lambda item: item[0]):
+        field = float(r["field_strength"])
+        weighting = pair_weighting(r, high_field=abs(field - high_t) <= tol)
+        if weighting is None or (wanted is not None and weighting != wanted):
             continue
-        if not contrast_matches(r, contrast):
-            continue
-        key = str(r.get("pairing_group") or r.get("subject_id") or path)
-        groups.setdefault(key, {})[float(r["field_strength"])] = path
+        key = (str(r.get("pairing_group") or r.get("subject_id") or path), weighting)
+        groups.setdefault(key, {}).setdefault(field, path)
 
     def _at(fields: dict[float, str], want: float) -> str | None:
         for got, path in fields.items():
@@ -210,20 +235,15 @@ def select_explicit_pairs(
     the ULF scan toward itself and still emit a confident-looking calibration, since
     the attributes would already nearly match.
 
-    Records missing either side are dropped: a v4 manifest may carry unpaired ULF
-    volumes (``target_path: null``) when ``allow_unpaired`` is set for the restoration
-    arms, and those cannot anchor a paired check.
+    Records missing either side are dropped: a paired manifest carries unpaired ULF volumes
+    (no ``target_path``), and those cannot anchor a paired check.
     """
     records = manifest_records(manifest_path)
-    root = manifest_root(manifest_path)
 
     def _pick(record: dict[str, Any], keys: Sequence[str]) -> str | None:
         for key in keys:
-            value = record.get(key)
-            if value:
-                # v4 records are relative to the manifest's data_root.
-                path = Path(str(value))
-                return str(path if root is None or path.is_absolute() else Path(root) / path)
+            if value := record.get(key):
+                return str(value)
         return None
 
     pairs: list[tuple[str, str]] = []
@@ -336,8 +356,6 @@ def measure_cohort_acquisition(
     quality target and the voxel grid are derived. A field absent from EVERY header
     stays ``None`` -- the prior then treats it as neutral rather than inventing one.
     """
-    import statistics as _stats
-
     from spectramr.infrastructure.physics.acquisition_params import AcquisitionParams
 
     paths = list(volume_paths)
@@ -350,7 +368,7 @@ def measure_cohort_acquisition(
 
     def _median(field: str) -> float | None:
         vals = [getattr(a, field) for a in per_volume if getattr(a, field) is not None]
-        return float(_stats.median(vals)) if vals else None
+        return float(statistics.median(vals)) if vals else None
 
     return AcquisitionParams(
         field_strength_t=_median("field_strength_t"),
@@ -442,24 +460,22 @@ def resolve_target(
 
 
 def _paired_agreement_over(
-    chain: Any | None,
+    chains: Sequence[Any | None],
     field_pairs: Sequence[tuple[str, str]],
     *,
     seed: int,
     dst_spacing_mm: tuple[float, float, float] | None,
     intensity_percentile: float,
     max_subjects: int | None = None,
-) -> dict[str, float]:
-    """Median full-reference agreement across paired subjects.
+) -> list[dict[str, float]]:
+    """Median full-reference agreement across paired subjects, one result per chain.
 
-    ``chain=None`` scores the UNDEGRADED high-quality volume: the comparator that says
-    what the chain has to beat. Both sides are put on the shared intensity unit, since
-    PSNR and SSIM depend on the scale they are read in. Median rather than mean for the
-    same reason the target is: one motion-corrupted volunteer should not set the
-    headline number.
+    A ``None`` chain scores the UNDEGRADED high-quality volume: the comparator that says
+    what the chain has to beat. Each subject's volumes are read once for all chains.
+    Both sides are put on the shared intensity unit, since PSNR and SSIM depend on the
+    scale they are read in. Median rather than mean for the same reason the target is:
+    one motion-corrupted volunteer should not set the headline number.
     """
-    import statistics as _stats
-
     from spectramr.data.reference_volume import load_reference_volume
     from spectramr.infrastructure.physics.quality_descriptors import (
         normalise_intensity,
@@ -470,22 +486,25 @@ def _paired_agreement_over(
     if max_subjects is not None:
         pairs = pairs[:max_subjects]
 
-    per_subject: list[dict[str, float]] = []
+    per_chain: list[list[dict[str, float]]] = [[] for _ in chains]
     for hq_path, lq_path in pairs:
         hq_ref = load_reference_volume(hq_path)
         vol = hq_ref["data"].float()
         if dst_spacing_mm is not None:
             vol = resample_to_spacing(vol, ref_spacing_mm(hq_path, hq_ref), dst_spacing_mm)
         real_lq = normalise_intensity(load_reference_volume(lq_path)["data"].float(), intensity_percentile)
-        if chain is None:
-            synth = vol.abs()
-        else:
-            synth = chain.apply(vol.unsqueeze(1), seed=seed).squeeze(1).abs()
-        synth = normalise_intensity(synth, intensity_percentile)
-        per_subject.append(paired_agreement(synth, real_lq))
+        for chain, per_subject in zip(chains, per_chain, strict=True):
+            if chain is None:
+                synth = vol.abs()
+            else:
+                synth = apply_chain(chain, vol.unsqueeze(1), seed=seed).squeeze(1)
+            synth = normalise_intensity(synth, intensity_percentile)
+            per_subject.append(paired_agreement(synth, real_lq))
 
-    keys = per_subject[0].keys()
-    return {k: float(_stats.median(d[k] for d in per_subject)) for k in keys}
+    return [
+        {k: float(statistics.median(d[k] for d in per_subject)) for k in per_subject[0]}
+        for per_subject in per_chain
+    ]
 
 
 def _volume_stem(path: str | Path) -> str:
@@ -507,7 +526,11 @@ def synthesise_pairs(
     val_fraction: float = 0.1,
     max_volumes: int | None = None,
 ) -> Path:
-    """Apply the fitted chain to each HQ volume; write the pairs and a v4 manifest.
+    """Apply the fitted chain to each HQ volume; write the pairs and their manifest v1.
+
+    The manifest is plain (``spectramr_io`` ``manifest_from_pairs``, profile ``flat_nifti``,
+    paths relative to ``output_dir``); the chain, seed and grid are recorded by
+    :func:`synthesis_provenance` in the calibration artifact.
 
     This is what turns a calibration into a usable dataset. Without it the fit is a
     number in a YAML and the downstream restoration arm has no data to read.
@@ -556,7 +579,7 @@ def synthesise_pairs(
         # Per-volume seed: distinct artefact realisations across the cohort, but
         # reproducible for a given (seed, index). One realisation reused for every
         # subject would teach the restorer that artefact, not the degradation.
-        degraded = chain.apply(volume.unsqueeze(1), seed=seed + idx).squeeze(1).abs().float()
+        degraded = apply_chain(chain, volume.unsqueeze(1), seed=seed + idx).squeeze(1)
 
         stem = _volume_stem(src)
         geom = VoxelGeometry(
@@ -576,45 +599,50 @@ def synthesise_pairs(
 
         records.append(
             {
+                "path": Path(lq_path).relative_to(out).as_posix(),
                 "subject_id": stem,
-                "primary_path": str(lq_path),
-                "target_path": str(hq_path),
+                "contrast": SYNTH_LQ_CONTRAST,
+                "target_path": Path(hq_path).relative_to(out).as_posix(),
+                "target_contrast": SYNTH_HQ_CONTRAST,
                 "pairing_status": "paired",
                 "split_hint": "val" if idx >= len(paths) - n_val else "train",
             }
         )
 
-    manifest = out / "quality_matching_synth_pairs.json"
-    manifest.write_text(
-        json.dumps(
-            {
-                "manifest_version": "4.0",
-                "generator": "spectramr.infrastructure.training.strategies."
-                "quality_matching_strategy.synthesise_pairs",
-                "chain": [{"axis": link.axis, "theta": float(link.theta)} for link in chain.links],
-                "seed": int(seed),
-                "spacing_mm": [float(v) for v in (dst_spacing_mm or ())] or None,
-                "records": records,
-            },
-            indent=2,
-        )
-    )
+    manifest = write_v1("manifest_from_pairs", out, "flat_nifti", records, out / SYNTH_MANIFEST)
     logger.info(
-        "QualityMatching: wrote %d synthetic pairs and a v4 manifest to %s",
+        "QualityMatching: wrote %d synthetic pairs and their manifest v1 to %s",
         len(records),
         manifest,
     )
     return manifest
 
 
+def synthesis_provenance(
+    output_dir: Path | str, *, seed: int, dst_spacing_mm: Sequence[float] | None
+) -> dict[str, Any]:
+    """What produced the synthesised pairs (the manifest v1 itself stays plain).
+
+    Per-volume realisations draw ``seed + index`` in the order the manifest lists them.
+    """
+    return {
+        "manifest": str(Path(output_dir) / SYNTH_MANIFEST),
+        "seed": int(seed),
+        "per_volume_seed": "seed + index",
+        "spacing_mm": None if dst_spacing_mm is None else [float(v) for v in dst_spacing_mm],
+    }
+
+
 def write_calibration_artifact(
     result: FitResult,
     output_dir: Path | str,
     *,
+    synthesis: dict[str, Any] | None = None,
     spacing_mm: tuple[float, float, float] | None = None,
     source_spacing_mm: tuple[float, float, float] | None = None,
     acquisition_snr_delta_db: float | None = None,
     acquisition_prior_enabled: bool | None = None,
+    acquisition_prior_declared: bool | None = None,
     theta0: Sequence[float] | None = None,
     pairing: str | None = None,
     paired_agreement: dict[str, float] | None = None,
@@ -680,6 +708,8 @@ def write_calibration_artifact(
         doc["fit_policy"] = fit_policy
     if held_out is not None:
         doc["held_out"] = held_out
+    if synthesis is not None:
+        doc["synthesis"] = synthesis
     if undegraded_agreement is not None:
         # The comparator the chain must beat: the undegraded HQ against the same real scans.
         doc["paired_agreement_undegraded_vs_real"] = {
@@ -689,6 +719,8 @@ def write_calibration_artifact(
         # Stamped on every run, so an arm that opted out says so in its artifact.
         doc["acquisition_prior"] = {
             "enabled": bool(acquisition_prior_enabled),
+            # The raw knob; None means the source-dependent default resolved `enabled`.
+            "declared": acquisition_prior_declared,
             "predicted_snr_delta_db": (
                 None if acquisition_snr_delta_db is None else float(acquisition_snr_delta_db)
             ),
@@ -714,13 +746,12 @@ def extract_hq_volume(batch: Any) -> torch.Tensor:
     if isinstance(batch, torch.Tensor):
         return batch
     if hasattr(batch, "get"):
-        for key in ("target", "image", "input", "data", "hq"):
-            value = batch.get(key)
-            if isinstance(value, torch.Tensor):
-                return value
+        value = batch.get("target")
+        if isinstance(value, torch.Tensor):
+            return value
         raise ValueError(
             "QualityMatchingStrategy could not find a high-quality volume in the "
-            f"batch: none of target/image/input/data/hq holds a tensor (keys: "
+            f"batch: 'target' holds no tensor (keys: "
             f"{sorted(batch.keys()) if hasattr(batch, 'keys') else '?'})."
         )
     raise ValueError(
@@ -796,6 +827,21 @@ def _fit_volume(
     return torch.cat(vols, dim=0), spacings[0], dst
 
 
+def _best_accepted_fit(
+    fits: Sequence[FitResult], *, min_gap_closed: float, max_residual: float | None
+) -> FitResult:
+    """The lowest-residual fit that passes :func:`check_fit`; raises the best fit's refusal if none does."""
+    ranked = sorted(fits, key=lambda f: f.residual)
+    for fit in ranked:
+        try:
+            check_fit(fit, min_gap_closed=min_gap_closed, max_residual=max_residual)
+        except DegenerateFitError:
+            continue
+        return fit
+    check_fit(ranked[0], min_gap_closed=min_gap_closed, max_residual=max_residual)
+    raise AssertionError("unreachable: check_fit raised above")
+
+
 def _theta_spread(fits: Sequence[FitResult]) -> dict[str, Any]:
     """Mean and sample sd of each severity over the fit seeds: the objective-3 estimand."""
     cols = list(zip(*[[float(link.theta) for link in f.chain.links] for f in fits], strict=True))
@@ -860,7 +906,7 @@ def run_quality_matching(
             all_pairs = field_pairs
             if qm_config.held_out_fraction > 0.0:
                 field_pairs, held_pairs = split_pairs(
-                    all_pairs, qm_config.held_out_fraction, seed=int(qm_config.fit_seed)
+                    all_pairs, qm_config.held_out_fraction, seed=fixed_seed("quality_matching_fit")
                 )
             cohort_paths = [lq for _hq, lq in field_pairs]
         else:
@@ -947,7 +993,7 @@ def run_quality_matching(
             predicted_snr_delta_db,
             read_acquisition_params,
         )
-        from spectramr.infrastructure.physics.chain_fitter import acquisition_warm_start
+        from spectramr.infrastructure.physics.chain_warm_start import acquisition_warm_start
 
         if hq_paths is not None:
             hq_acq = acquisition_of_path(hq_paths[0])
@@ -980,8 +1026,8 @@ def run_quality_matching(
             [round(t, 4) for t in theta0],
         )
 
-    # ── fit over every seed; the lowest-residual chain is the deliverable ──
-    seeds = [int(qm_config.fit_seed) + i for i in range(int(qm_config.fit_seeds))]
+    # ── fit over every seed; the lowest-residual chain is the deliverable, and only it is gated ──
+    seeds = [fixed_seed("quality_matching_fit") + i for i in range(int(qm_config.fit_seeds))]
     fits = [
         fit_chain(
             volume,
@@ -994,10 +1040,15 @@ def run_quality_matching(
             method=str(qm_config.method),
             min_gap_closed=float(qm_config.min_gap_closed),
             max_residual=qm_config.max_residual,
+            gate=False,
         )
         for seed in seeds
     ]
-    result = min(fits, key=lambda f: f.residual)
+    result = _best_accepted_fit(
+        fits,
+        min_gap_closed=float(qm_config.min_gap_closed),
+        max_residual=qm_config.max_residual,
+    )
     seed_spread = _theta_spread(fits)
 
     # ── paired check: does the chain reproduce the REAL low-field scan? ──
@@ -1007,23 +1058,32 @@ def run_quality_matching(
     agreement: dict[str, float] | None = None
     undegraded: dict[str, float] | None = None
     if eval_pairs:
-        agreement_kw = {
-            "seed": int(qm_config.fit_seed),
-            "dst_spacing_mm": dst_spacing,
-            "intensity_percentile": pct,
-            "max_subjects": qm_config.max_synth_volumes,
-        }
-        agreement = _paired_agreement_over(result.chain, eval_pairs, **agreement_kw)
-        undegraded = _paired_agreement_over(None, eval_pairs, **agreement_kw)
+        undegraded, agreement = _paired_agreement_over(
+            (None, result.chain),
+            eval_pairs,
+            seed=fixed_seed("quality_matching_fit"),
+            dst_spacing_mm=dst_spacing,
+            intensity_percentile=pct,
+            max_subjects=qm_config.max_synth_volumes,
+        )
         logger.info("QualityMatching: paired agreement vs REAL low-field: %s", agreement)
 
+    synth_dir = Path(qm_config.output_dir) / "synthetic"
+    synth_seed = fixed_seed("quality_matching_fit")
+    synthesising = bool(qm_config.synthesise and synth_paths is not None)
     write_calibration_artifact(
         result,
         qm_config.output_dir,
+        synthesis=(
+            synthesis_provenance(synth_dir, seed=synth_seed, dst_spacing_mm=dst_spacing)
+            if synthesising
+            else None
+        ),
         spacing_mm=dst_spacing,
         source_spacing_mm=src_spacing,
         acquisition_snr_delta_db=snr_delta_db,
         acquisition_prior_enabled=bool(qm_config.acquisition_prior_enabled),
+        acquisition_prior_declared=qm_config.enable_acquisition_prior,
         theta0=theta0,
         pairing=target_cfg.pairing,
         paired_agreement=agreement,
@@ -1045,12 +1105,12 @@ def run_quality_matching(
 
     # Turn the calibration into an actual dataset. Without this the fit is a number in a
     # YAML and the downstream restoration arm has nothing to read.
-    if qm_config.synthesise and synth_paths is not None:
+    if synthesising:
         synthesise_pairs(
             result.chain,
             synth_paths,
-            Path(qm_config.output_dir) / "synthetic",
-            seed=int(qm_config.fit_seed),
+            synth_dir,
+            seed=synth_seed,
             dst_spacing_mm=dst_spacing,
             max_volumes=qm_config.max_synth_volumes,
         )
@@ -1074,13 +1134,20 @@ class QualityMatchingStrategy(ReconstructionTrainingStrategy):
     harness's backward/step cycle stays valid while no parameter moves.
     """
 
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities,
+        paradigm="quality_matching",
+        workflows=None,
+        lifecycle_stage=None,
+    )
+
     #: Loss ownership (issue #1918). Terminates in `return {"loss_total": self._zero_loss()}` -- it computes no
     #: loss at all and folds nothing.
     inline_losses: ClassVar[frozenset[str]] = frozenset()
     folds_image_losses: ClassVar[bool] = False
 
     def _setup_strategy_specific_components(self) -> None:
-        self._verify_strategy_config(expected_modes=("quality_matching",))
+        self._verify_strategy_config()
         self._qm_config = require_quality_matching_config(self.config)
         self._fit_result: FitResult | None = None
         logger.info(
@@ -1097,6 +1164,17 @@ class QualityMatchingStrategy(ReconstructionTrainingStrategy):
     def fit_result(self) -> FitResult | None:
         """The completed fit, or ``None`` before the first batch."""
         return self._fit_result
+
+    def _validation_loss(
+        self,
+        input_batch: torch.Tensor,
+        target_batch: torch.Tensor,
+        prediction: torch.Tensor,
+        batch_context: dict[str, Any],
+        batch_data: Any,
+    ) -> torch.Tensor:
+        """The objective is exactly zero; answering here keeps validation from running the fit."""
+        return torch.zeros((), device=target_batch.device)
 
     def _zero_loss(self) -> torch.Tensor:
         """An exactly-zero loss that is still differentiable w.r.t. the model.
@@ -1118,8 +1196,9 @@ class QualityMatchingStrategy(ReconstructionTrainingStrategy):
         **kwargs: Any,
     ) -> dict[str, torch.Tensor]:
         if self._fit_result is None:
-            batch = input_batch if input_batch is not None else kwargs.get("batch")
-            volume = extract_hq_volume(batch)
+            # The HQ volume is the prepared target; the loader's batch carries the header.
+            batch = kwargs.get("batch", input_batch)
+            volume = extract_hq_volume(batch if target_batch is None else target_batch)
             # Metrics take [S, H, W]; a [B, C, H, W] batch collapses to slices.
             if volume.dim() == 4:
                 volume = volume.abs().mean(dim=1)

@@ -22,7 +22,19 @@ from .base_loss import BaseLoss
 logger = logging.getLogger(__name__)
 
 
-@register_loss(name="dino_perceptual", aliases=["DINOv2PerceptualLoss"], domain="image")
+def _validate_layer_indices(layers: list[int], n_blocks: int) -> list[int]:
+    """Return ``layers`` as ints, raising on any index outside ``0..n_blocks-1``."""
+    indices = [int(layer) for layer in layers]
+    bad = [i for i in indices if not 0 <= i < n_blocks]
+    if bad or not indices:
+        raise ValueError(
+            f"DINOv2PerceptualLoss: layers {indices} must be non-empty block indices in "
+            f"0..{n_blocks - 1} (the model has {n_blocks} blocks); out of range: {bad}."
+        )
+    return indices
+
+
+@register_loss(name="dino_perceptual", domain="image")
 class DINOv2PerceptualLoss(BaseLoss):
     """DINOv2-based perceptual loss for medical images.
 
@@ -53,12 +65,12 @@ class DINOv2PerceptualLoss(BaseLoss):
         Args:
             model_name: DINOv2 model variant ('vit_base_patch14_dinov2',
                 'vit_small_patch14_dinov2', etc.)
-            layers: Transformer layers to extract features from.
-                Defaults to [4, 8, 12] for base model.
+            layers: Zero-based transformer block indices to extract features from.
+                Defaults to [3, 7, 11] (the 4th, 8th and 12th blocks) for the base model.
             use_pretrained: Whether to use pre-trained DINOv2 weights
             normalize_input: Whether to normalize input images to ImageNet stats
-            spatial: Whether to return spatial feature maps instead of pooled
-                features
+            spatial: Compare the per-token (spatial) feature maps instead of the
+                token-pooled features
             reduction: Reduction method ('mean', 'sum', 'none')
         """
         try:
@@ -79,15 +91,13 @@ class DINOv2PerceptualLoss(BaseLoss):
             if "small" in model_name:
                 layers = [3, 6, 9]
             elif "base" in model_name:
-                layers = [4, 8, 12]
+                layers = [3, 7, 11]
             elif "large" in model_name:
                 layers = [6, 12, 18]
             elif "giant" in model_name:
                 layers = [8, 16, 24]
             else:
-                layers = [4, 8, 12]  # fallback
-
-        self.layers = layers
+                layers = [3, 7, 11]
 
         # Load DINOv2 model
         dino_model: Any = timm.create_model(
@@ -96,6 +106,7 @@ class DINOv2PerceptualLoss(BaseLoss):
             num_classes=0,  # Remove classification head
         )
         self.dino_model = dino_model
+        self.layers = _validate_layer_indices(layers, len(dino_model.blocks))
 
         # Get expected input size
         self.expected_size = int(dino_model.patch_embed.img_size[0])
@@ -123,38 +134,16 @@ class DINOv2PerceptualLoss(BaseLoss):
         self.hooks: list[Any] = []
 
         def hook_fn(name: str) -> Callable[[nn.Module, Any, torch.Tensor], None]:
-            """hook_fn.
-
-            Args:
-                name (Any): Description.
-            Returns:
-                Any: Description.
-            """
 
             def hook(module: nn.Module, input: Any, output: torch.Tensor) -> None:
-                """hook.
-
-                Args:
-                    module (Any): Description.
-                    input (Any): Description.
-                    output (Any): Description.
-                Returns:
-                    Any: Description.
-                """
                 self.feature_maps[name] = output
 
             return hook
 
         # Register hooks for specified layers
         for layer_idx in self.layers:
-            layer_name = f"blocks.{layer_idx}"
-            try:
-                # Access blocks as model.blocks[int(layer_idx)]
-                block = dino_model.blocks[int(layer_idx)]
-                hook = block.register_forward_hook(hook_fn(layer_name))
-                self.hooks.append(hook)
-            except (IndexError, ValueError):
-                logger.warning(f"Could not register hook for layer {layer_name}")
+            block = dino_model.blocks[layer_idx]
+            self.hooks.append(block.register_forward_hook(hook_fn(f"blocks.{layer_idx}")))
 
         # Normalization parameters (ImageNet stats, but adapted for medical images)
         self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
@@ -252,13 +241,15 @@ class DINOv2PerceptualLoss(BaseLoss):
             feat_pred = features_pred[key]  # [B, N, C] where N is sequence length
             feat_target = features_target[key]
 
-            # Global average pooling across sequence dimension
-            feat_pred_pooled = feat_pred.mean(dim=1)  # [B, C]
-            feat_target_pooled = feat_target.mean(dim=1)  # [B, C]
-
-            layer_loss_per_image = F.mse_loss(
-                feat_pred_pooled, feat_target_pooled, reduction="none"
-            ).mean(dim=1)  # [B]
+            if self.spatial:
+                # Per-token comparison: the [B, N, C] maps are matched position by position.
+                layer_loss_per_image = F.mse_loss(feat_pred, feat_target, reduction="none").mean(
+                    dim=(1, 2)
+                )
+            else:
+                layer_loss_per_image = F.mse_loss(
+                    feat_pred.mean(dim=1), feat_target.mean(dim=1), reduction="none"
+                ).mean(dim=1)  # [B]
 
             if loss_per_image is None:
                 loss_per_image = weight * layer_loss_per_image

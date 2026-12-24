@@ -48,10 +48,8 @@ from spectramr.infrastructure.orchestration.slurm_backend import JobStatus, SLUR
 from spectramr.infrastructure.orchestration.campaign_orchestrator import (
     CampaignOrchestrator,
 )
-from spectramr.infrastructure.orchestration.campaign_state import (
-    CampaignState,
-    ExperimentStatus,
-)
+from spectramr.infrastructure.orchestration.campaign_state import CampaignState
+from spectramr.infrastructure.orchestration.campaign_status import ExperimentStatus
 
 
 # ── Helpers ────────────────────────────────────────────────────────
@@ -435,6 +433,76 @@ class TestSubmitCampaignArray:
         with pytest.raises(ValueError, match="stem"):
             o.submit_campaign(str(cfg))
 
+    def _two_arm_campaign(self, tmp_path: Path, declared: tuple[int | None, int | None]) -> Path:
+        configs = []
+        for stem, num_devices in zip(("alpha", "beta"), declared, strict=True):
+            p = tmp_path / f"{stem}.yaml"
+            body: dict = {"config_version": "6.0", "experiment": {"name": stem}}
+            if num_devices is not None:
+                body["parallel"] = {"strategy": "deepspeed", "num_devices": num_devices}
+            p.write_text(yaml.safe_dump(body))
+            configs.append(p)
+        cfg = tmp_path / "campaign.yaml"
+        _write_campaign_yaml(cfg, experiment_configs=configs, output_dir=str(tmp_path / "out"), execution="array")
+        return cfg
+
+    def test_array_refuses_a_two_gpu_arm_on_a_one_gpu_grant(self, tmp_path: Path) -> None:
+        """PLANTED: the arm would run 1 rank at batch 2, half its declared samples."""
+        cfg = self._two_arm_campaign(tmp_path, (None, 2))
+        o = CampaignOrchestrator(base_dir=str(tmp_path), dry_run=True)
+        o.slurm.submit_job = lambda script, **kw: 1  # type: ignore[method-assign]
+        with pytest.raises(ValueError, match=r"arm_1 \(parallel.num_devices=2\)"):
+            o.submit_campaign(str(cfg))
+
+    def test_array_refuses_an_undeclared_arm_on_a_two_gpu_grant(self, tmp_path: Path) -> None:
+        """PLANTED: torchrun would start 2 ranks and double an undeclared arm's global batch."""
+        cfg = self._two_arm_campaign(tmp_path, (None, 2))
+        o = CampaignOrchestrator(base_dir=str(tmp_path), dry_run=True, slurm_overrides={"gpus": 2})
+        o.slurm.submit_job = lambda script, **kw: 1  # type: ignore[method-assign]
+        with pytest.raises(ValueError, match=r"arm_0 \(no parallel.num_devices\)"):
+            o.submit_campaign(str(cfg))
+
+    def test_array_refuses_an_arm_yaml_with_a_repeated_key(self, tmp_path: Path) -> None:
+        """PLANTED: a second ``parallel:`` block would silently replace the declared rank count."""
+        from spectramr.config.io import DuplicateKeyError
+
+        cfg = self._two_arm_campaign(tmp_path, (2, 2))
+        arm = tmp_path / "alpha.yaml"
+        arm.write_text(arm.read_text() + "parallel:\n  num_devices: 1\n")
+        o = CampaignOrchestrator(base_dir=str(tmp_path), dry_run=True, slurm_overrides={"gpus": 2})
+        o.slurm.submit_job = lambda script, **kw: 1  # type: ignore[method-assign]
+        with pytest.raises(DuplicateKeyError):
+            o.submit_campaign(str(cfg))
+
+    def test_array_accepts_arms_declaring_the_grant(self, tmp_path: Path) -> None:
+        cfg = self._two_arm_campaign(tmp_path, (2, 2))
+        o = CampaignOrchestrator(base_dir=str(tmp_path), dry_run=True, slurm_overrides={"gpus": 2})
+        scripts: list[str] = []
+        o.slurm.submit_job = lambda script, **kw: scripts.append(script) or 1  # type: ignore[method-assign]
+        o.submit_campaign(str(cfg))
+        assert "#SBATCH --gpus=2" in scripts[0]
+
+    def test_array_refuses_per_arm_slurm_overrides(self, tmp_path: Path) -> None:
+        """PLANTED: an arm's gpus override would be dropped by the single array header."""
+        cfg, _out, _configs = self._three_arm_campaign(tmp_path)
+        data = yaml.safe_load(cfg.read_text())
+        data["experiments"][1]["slurm_overrides"] = {"gpus": 2, "mem": "128GB"}
+        cfg.write_text(yaml.safe_dump(data, sort_keys=False))
+        o = CampaignOrchestrator(base_dir=str(tmp_path), dry_run=True)
+        o.slurm.submit_job = lambda script, **kw: 1  # type: ignore[method-assign]
+        with pytest.raises(ValueError, match=r"arm_1 \(gpus, mem\)"):
+            o.submit_campaign(str(cfg))
+
+    def test_array_override_refusal_names_every_overriding_arm(self, tmp_path: Path) -> None:
+        cfg, _out, _configs = self._three_arm_campaign(tmp_path)
+        data = yaml.safe_load(cfg.read_text())
+        data["experiments"][0]["slurm_overrides"] = {"time": "96:00:00"}
+        data["experiments"][2]["slurm_overrides"] = {"mem": "128GB", "gpus": 2}
+        cfg.write_text(yaml.safe_dump(data, sort_keys=False))
+        o = CampaignOrchestrator(base_dir=str(tmp_path), dry_run=True)
+        with pytest.raises(ValueError, match=r"arm_0 \(time\); arm_2 \(gpus, mem\)"):
+            o.submit_campaign(str(cfg))
+
     def test_array_requires_slurm_where(self, tmp_path: Path) -> None:
         cfg, _, _ = self._three_arm_campaign(tmp_path)
         o = CampaignOrchestrator(base_dir=str(tmp_path), dry_run=True, where="docker")
@@ -507,9 +575,7 @@ class TestCheckProgressNoOp:
     ) -> None:
         # Hand-build a state where every arm is already in a terminal
         # state — check_progress must NOT call sacct.
-        from spectramr.infrastructure.orchestration.campaign_state import (
-            ExperimentStatus,
-        )
+        from spectramr.infrastructure.orchestration.campaign_status import ExperimentStatus
 
         state = CampaignState(
             campaign_name="terminal",
@@ -544,9 +610,7 @@ class TestCheckProgressNoOp:
 
 class TestCancelCampaignNoActive:
     def test_no_active_jobs_short_circuits(self, tmp_path: Path) -> None:
-        from spectramr.infrastructure.orchestration.campaign_state import (
-            ExperimentStatus,
-        )
+        from spectramr.infrastructure.orchestration.campaign_status import ExperimentStatus
 
         state = CampaignState(
             campaign_name="done",
@@ -746,13 +810,15 @@ class TestVanishedJobResolution:
     hung. Resolution probes for an output artifact (no false success)."""
 
     @staticmethod
-    def _setup(tmp_path: Path, with_artifact: bool) -> Path:
+    def _setup(tmp_path: Path, with_artifact: bool, summary: dict | None = None) -> Path:
         campaign_dir = tmp_path / "out"
         campaign_dir.mkdir()
         out = campaign_dir / "arm1"
         (out / "checkpoints").mkdir(parents=True)
         if with_artifact:
             (out / "checkpoints" / "best.pt").write_text("x")
+        if summary is not None:
+            (out / "run_summary.json").write_text(json.dumps(summary))
         state = CampaignState(campaign_name="c", campaign_dir=str(campaign_dir))
         state.experiments.append(
             ExperimentStatus(
@@ -780,11 +846,25 @@ class TestVanishedJobResolution:
     def test_vanished_job_with_artifact_becomes_completed(
         self, tmp_path, monkeypatch
     ) -> None:
-        campaign_dir = self._setup(tmp_path, with_artifact=True)
+        campaign_dir = self._setup(tmp_path, with_artifact=True, summary={"success": True})
         orch = self._orch(tmp_path, monkeypatch)
         orch.check_progress(str(campaign_dir))  # poll 1 — transient, keep polling
         result = orch.check_progress(str(campaign_dir))  # poll 2 — terminal
         assert result.get_experiment("arm1").status == "completed"
+
+    @pytest.mark.parametrize(
+        "summary",
+        [None, {"success": None}, {"success": False}, {"success": True, "wall_clock_yield": True}],
+    )
+    def test_vanished_job_with_a_checkpoint_but_no_finished_summary_is_failed(
+        self, tmp_path, monkeypatch, summary
+    ) -> None:
+        """A run killed mid-training leaves a checkpoint; that is not a completion."""
+        campaign_dir = self._setup(tmp_path, with_artifact=True, summary=summary)
+        orch = self._orch(tmp_path, monkeypatch)
+        orch.check_progress(str(campaign_dir))
+        result = orch.check_progress(str(campaign_dir))
+        assert result.get_experiment("arm1").status == "failed"
 
     def test_vanished_job_without_artifact_becomes_failed(
         self, tmp_path, monkeypatch
@@ -1033,7 +1113,7 @@ def test_checkpoint_from_is_injected_as_a_run_reference() -> None:
     import inspect
 
     src = inspect.getsource(CampaignOrchestrator._submit_sequential)
-    assert "checkpoint_injections = {ref.inject_as: str(parent_output)}" in src
+    assert "campaign_dir / ref.experiment" in src and "exp.checkpoint_parents" in src  # one entry per parent
     assert "checkpoint_injections=checkpoint_injections" in src
     assert "best.pt" not in src
 
@@ -1085,6 +1165,8 @@ def test_completion_and_staleness_see_v1_and_pre_v1_files(tmp_path) -> None:
     _v1_step(run / "checkpoints" / "step_00000010.safetensors")
     orch = CampaignOrchestrator(base_dir=str(tmp_path), dry_run=True)
     exp = ExperimentStatus(name="arm", config_path="x.yaml", output_dir=str(run))
+    assert orch._has_completion_artifact(exp) is False
+    (run / "run_summary.json").write_text('{"success": true}')
     assert orch._has_completion_artifact(exp) is True
     for name in ("step_00000010.safetensors", "checkpoint_epoch_0001_step_000010.pt"):
         for p in (run / "checkpoints").iterdir():
@@ -1163,3 +1245,152 @@ def test_a_half_published_conversion_is_neither_complete_nor_failed(tmp_path) ->
     with pytest.raises(ConversionPendingError):
         orch._discover_results(exp)
     assert exp.checkpoint_path is None
+
+
+def test_sequential_submit_forwards_the_arm_config_overrides(tmp_path, monkeypatch) -> None:
+    cfg_file = tmp_path / "exp.yaml"
+    cfg_file.write_text("x: 1\n")
+    arm = {
+        "name": "p1",
+        "config": str(cfg_file),
+        "config_overrides": {"training.max_iterations": 50000},
+    }
+    config = CampaignConfigSchema.model_validate(
+        {
+            "name": "seq",
+            "description": "",
+            "execution": "sequential",
+            "output_dir": "out",
+            "stage_groups": [{"name": "parent", "experiments": [arm]}],
+        }
+    )
+    campaign_dir = tmp_path / "out"
+    campaign_dir.mkdir()
+    orch = CampaignOrchestrator(base_dir=str(tmp_path), dry_run=False)
+    scripts: list[str] = []
+    monkeypatch.setattr(
+        orch.slurm, "submit_job", lambda script, **kw: scripts.append(script) or len(scripts)
+    )
+    state = CampaignState(campaign_name="seq", campaign_dir=str(campaign_dir))
+    orch._submit_sequential(config, state, campaign_dir)
+    assert " -O training.max_iterations=50000" in scripts[0]
+
+
+# ── campaign-level config_overrides reach every arm ────────────────
+
+
+def _with_overrides(path: Path, overrides: dict) -> None:
+    data = yaml.safe_load(path.read_text())
+    data["config_overrides"] = overrides
+    path.write_text(yaml.safe_dump(data, sort_keys=False))
+
+
+@pytest.mark.usefixtures("_tmp_checkout")
+def test_array_campaign_overrides_travel_to_every_task(tmp_path: Path) -> None:
+    from spectramr.cli.manifest_dispatch import read_overrides_file
+
+    configs = []
+    for stem in ("alpha", "beta"):
+        configs.append(tmp_path / f"{stem}.yaml")
+        _write_min_experiment_yaml(configs[-1])
+    cfg = tmp_path / "campaign.yaml"
+    out_dir = tmp_path / "camp_out"
+    _write_campaign_yaml(cfg, experiment_configs=configs, output_dir=str(out_dir), execution="array")
+    _with_overrides(cfg, {"training.enable_cudnn": False})
+
+    o = CampaignOrchestrator(base_dir=str(tmp_path), dry_run=True)
+    scripts: list[str] = []
+    o.slurm.submit_job = lambda script, **kw: scripts.append(script) or 7  # type: ignore[method-assign]
+    state = o.submit_campaign(str(cfg))
+
+    # One script for every task: the flag is on the single dispatch line.
+    assert "--overrides-file ${ARRAY_MANIFEST_DIR}/array_overrides.txt" in scripts[0]
+    frozen = out_dir / "array_overrides.txt"
+    assert read_overrides_file(frozen) == ["--override", "training.enable_cudnn=False"]
+    assert state.config_overrides == {"training.enable_cudnn": False}
+    saved = json.loads((out_dir / "campaign_state.json").read_text())
+    assert saved["config_overrides"] == {"training.enable_cudnn": False}
+
+
+@pytest.mark.usefixtures("_tmp_checkout")
+def test_array_campaign_without_overrides_writes_no_overrides_file(tmp_path: Path) -> None:
+    configs = [tmp_path / "alpha.yaml"]
+    _write_min_experiment_yaml(configs[0])
+    cfg = tmp_path / "campaign.yaml"
+    out_dir = tmp_path / "camp_out"
+    _write_campaign_yaml(cfg, experiment_configs=configs, output_dir=str(out_dir), execution="array")
+    o = CampaignOrchestrator(base_dir=str(tmp_path), dry_run=True)
+    scripts: list[str] = []
+    o.slurm.submit_job = lambda script, **kw: scripts.append(script) or 7  # type: ignore[method-assign]
+    state = o.submit_campaign(str(cfg))
+    assert "--overrides-file" not in scripts[0]
+    assert not (out_dir / "array_overrides.txt").exists()
+    assert state.config_overrides == {}
+
+
+def test_parallel_campaign_overrides_reach_each_arm_script(tmp_path: Path) -> None:
+    configs = []
+    for stem in ("alpha", "beta"):
+        configs.append(tmp_path / f"{stem}.yaml")
+        _write_min_experiment_yaml(configs[-1])
+    cfg = tmp_path / "campaign.yaml"
+    _write_campaign_yaml(cfg, experiment_configs=configs, output_dir=str(tmp_path / "out"))
+    _with_overrides(cfg, {"training.enable_cudnn": False})
+    o = CampaignOrchestrator(base_dir=str(tmp_path), dry_run=True)
+    scripts: list[str] = []
+    o.slurm.submit_job = lambda script, **kw: scripts.append(script) or 7  # type: ignore[method-assign]
+    o.submit_campaign(str(cfg))
+    assert len(scripts) == 2
+    assert all(" -O training.enable_cudnn=False" in s for s in scripts)
+
+
+def test_sequential_applies_campaign_overrides_and_the_entry_wins(tmp_path, monkeypatch) -> None:
+    cfg_file = tmp_path / "exp.yaml"
+    cfg_file.write_text("x: 1\n")
+    arm = {
+        "name": "p1",
+        "config": str(cfg_file),
+        "config_overrides": {"training.max_iterations": 50000},
+    }
+    config = CampaignConfigSchema.model_validate(
+        {
+            "name": "seq",
+            "execution": "sequential",
+            "output_dir": "out",
+            "config_overrides": {"training.max_iterations": 10, "training.enable_cudnn": False},
+            "stage_groups": [{"name": "parent", "experiments": [arm]}],
+        }
+    )
+    campaign_dir = tmp_path / "out"
+    campaign_dir.mkdir()
+    orch = CampaignOrchestrator(base_dir=str(tmp_path), dry_run=False)
+    scripts: list[str] = []
+    monkeypatch.setattr(
+        orch.slurm, "submit_job", lambda script, **kw: scripts.append(script) or len(scripts)
+    )
+    state = CampaignState(campaign_name="seq", campaign_dir=str(campaign_dir))
+    orch._submit_sequential(config, state, campaign_dir)
+    assert " -O training.max_iterations=50000 -O training.enable_cudnn=False" in scripts[0]
+    assert "training.max_iterations=10" not in scripts[0]
+
+
+def test_container_arm_carries_the_campaign_overrides(tmp_path: Path, monkeypatch) -> None:
+    from spectramr.infrastructure import execution
+
+    seen: list = []
+
+    def _run(self, invocation, resources, dry_run=False):
+        seen.append(invocation)
+        return type("H", (), {"command": ["docker"], "returncode": 0})()
+
+    monkeypatch.setattr(execution.DockerBackend, "run", _run)
+    o = CampaignOrchestrator(base_dir=str(tmp_path), dry_run=True, where="docker")
+    o._run_arm_in_container(
+        name="a",
+        cfg_path="a.yaml",
+        exp_output=tmp_path / "a",
+        slurm_params={},
+        role="variant",
+        config_overrides={"training.enable_cudnn": False},
+    )
+    assert seen[0].extra_args[-2:] == ("-O", "training.enable_cudnn=False")

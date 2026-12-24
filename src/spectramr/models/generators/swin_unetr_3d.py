@@ -23,7 +23,6 @@ from collections.abc import Sequence
 
 import torch
 import torch.nn.functional as F
-from monai.networks.nets import SwinUNETR
 from torch import nn
 
 from spectramr.models.registry import register_model
@@ -79,7 +78,6 @@ def _validate(
     output_domain="image",
     accepts_complex=False,
     requires_paired_data=True,
-    strict_kwargs=True,
 )
 class SwinUNETR3D(nn.Module):
     """True-3D Swin UNETR regressor on ``[B, C, X, Y, Z]`` volumes.
@@ -91,7 +89,7 @@ class SwinUNETR3D(nn.Module):
         depths: Swin blocks per stage, four stages.
         num_heads: Attention heads per stage, four stages.
         window_size: Cubic attention window edge (paper: 7).
-        drop_rate: Dropout after the patch embedding.
+        dropout: Dropout after the patch embedding.
         attn_drop_rate: Attention dropout.
         dropout_path_rate: Stochastic-depth rate.
         use_checkpoint: Activation checkpointing inside the Swin stages.
@@ -107,7 +105,7 @@ class SwinUNETR3D(nn.Module):
         depths: Sequence[int] = (2, 2, 2, 2),
         num_heads: Sequence[int] = (3, 6, 12, 24),
         window_size: int = 7,
-        drop_rate: float = 0.0,
+        dropout: float = 0.0,
         attn_drop_rate: float = 0.0,
         dropout_path_rate: float = 0.0,
         use_checkpoint: bool = False,
@@ -118,6 +116,14 @@ class SwinUNETR3D(nn.Module):
         depths = tuple(int(d) for d in depths)
         num_heads = tuple(int(h) for h in num_heads)
         _validate(feature_size, depths, num_heads, window_size, pad_mode)
+        # MONAI ships in the `mri` extra, so the module must import without it.
+        try:
+            from monai.networks.nets import SwinUNETR
+        except ImportError as exc:
+            raise ImportError(
+                "monai_swin_unetr_3d needs MONAI, which is not installed: "
+                "pip install 'spectramr[mri]'."
+            ) from exc
         self.in_channels = in_channels
         self.out_channels = out_channels
         self.pad_mode = pad_mode
@@ -129,7 +135,7 @@ class SwinUNETR3D(nn.Module):
             num_heads=num_heads,
             window_size=window_size,
             feature_size=feature_size,
-            drop_rate=drop_rate,
+            drop_rate=dropout,
             attn_drop_rate=attn_drop_rate,
             dropout_path_rate=dropout_path_rate,
             use_checkpoint=use_checkpoint,

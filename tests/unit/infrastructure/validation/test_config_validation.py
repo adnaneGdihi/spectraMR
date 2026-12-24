@@ -19,6 +19,7 @@ from spectramr.infrastructure.validation.config_validation import (
     ConfigValidationError,
     ConfigValidator,
     _dispatchable_training_modes,
+    _validate_training_budget,
     _validate_training_mode_dispatchable,
 )
 
@@ -64,9 +65,9 @@ class TestDispatchableModes:
         assert "must be a string" in message
 
     def test_unresolvable_mode_rejected_even_with_strategy_class(self):
-        """The hole check_strategy_registry leaves open.
+        """The hole the retired check_strategy_registry left open.
 
-        That check is gated on `strategy_class is None`, so a bogus mode label
+        That check was gated on `strategy_class is None`, so a bogus mode label
         rode along unnoticed whenever an explicit strategy_class was present.
         """
         messages = _validate_training_mode_dispatchable(
@@ -123,8 +124,8 @@ def _registry_clean(mode):
     return _StubSettings(
         {
             "training": {"training_mode": mode, "epochs": 1},
-            "data": {"batch_size": 2},
-            "optimization": {"learning_rate": 1e-4},
+            "data": {"loader": {"batch_size": 2}},
+            "optimization": {"optimizer": {"learning_rate": 1e-4}},
         }
     )
 
@@ -181,3 +182,38 @@ class TestValidateFunnelActuallyRunsTheCheck:
         the old constraints table, so it is exactly the population this PR unblocked. Before the fix this raised "Unknown training mode".
         """
         ConfigValidator.validate(_registry_clean("physics_driven"))
+
+
+class TestTrainingBudget:
+    """``[epochs_valid]``: the budget rule, exempting a class that declares ``trains_nothing``."""
+
+    def test_positive_epochs_pass_in_either_spelling(self):
+        assert _validate_training_budget({"optimization": {"epochs": 100}}) == []
+        assert _validate_training_budget({"training": {"epochs": 1}}) == []
+
+    def test_zero_or_negative_epochs_fail(self):
+        """Planted violations, in the live and the legacy spelling."""
+        assert _validate_training_budget({"training": {"epochs": 0}})
+        assert _validate_training_budget({"optimization": {"epochs": -10}})
+
+    def test_a_calibration_class_is_exempt_whatever_names_it(self):
+        dotted = (
+            "spectramr.infrastructure.training.strategies.conformal_calibration_strategy."
+            "ConformalCalibrationStrategy"
+        )
+        for named in ({"strategy_class": dotted},):
+            assert _validate_training_budget({"training": {"epochs": 0, **named}}) == []
+
+    def test_an_unresolvable_strategy_is_not_exempt(self):
+        assert _validate_training_budget(
+            {"training": {"epochs": 0, "training_mode": "not_a_real_mode_xyz"}}
+        )
+
+    def test_a_non_string_mode_is_budget_checked_not_crashed(self):
+        assert _validate_training_budget({"training": {"training_mode": {"x": 1}, "epochs": 1}}) == []
+
+    def test_the_funnel_reports_it_under_epochs_valid(self):
+        payload = _registry_clean("reconstruction")._payload
+        payload["training"]["epochs"] = 0
+        with pytest.raises(ConfigValidationError, match=r"\[epochs_valid\]"):
+            ConfigValidator.validate(_StubSettings(payload))

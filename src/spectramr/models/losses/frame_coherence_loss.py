@@ -114,7 +114,6 @@ def validate_coherence_knobs(penalty: str, beta: float) -> None:
 
 @register_loss(
     name="frame_coherence",
-    aliases=["mutual_coherence_penalty", "frame_incoherence"],
     domain="agnostic",
 )
 class FrameCoherenceLoss(nn.Module):

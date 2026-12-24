@@ -7,12 +7,8 @@ Diffusion paradigms (latent / cold) and others with iterative reverse
 loops do NOT — their tile-then-aggregate composition is non-trivial
 and intentionally deferred.
 
-This module exposes a single helper that the audit ladder
-(``src/cli/app.py audit``) and the data-loader director both consult.
-Both call ``check_grid_tiling_supported`` before invoking
-``build_grid_inference_handle`` so an incompatible combo fails at
-config-load (CLAUDE.md #9) rather than producing wrong outputs at
-inference time.
+No route calls it today: ``spectramr infer`` feeds whole volumes and refuses
+``data.modes.infer.sampler.type: grid`` (``pipelines/infer_director.py``).
 """
 
 from __future__ import annotations

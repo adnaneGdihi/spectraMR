@@ -74,12 +74,12 @@ def test_declared_image_losses_fold_into_the_generator_total():
     base, _, _ = _closure_metrics({}, [])
     losses = {
         "gradient_domain_consistency": create_loss("gradient_domain_consistency"),
-        "mse": create_loss("mse"),
+        "l2": create_loss("l2"),
     }
-    entries = [_entry("gradient_domain_consistency", 1.0), _entry("mse", 2.0)]
+    entries = [_entry("gradient_domain_consistency", 1.0), _entry("l2", 2.0)]
     total, metrics, _ = _closure_metrics(losses, entries)
-    assert "loss_gradient_domain_consistency" in metrics and "loss_mse" in metrics
-    expected = base + metrics["loss_gradient_domain_consistency"] + 2.0 * metrics["loss_mse"]
+    assert "loss_gradient_domain_consistency" in metrics and "loss_l2" in metrics
+    expected = base + metrics["loss_gradient_domain_consistency"] + 2.0 * metrics["loss_l2"]
     torch.testing.assert_close(total.detach(), expected.detach())
 
 
@@ -99,9 +99,16 @@ def test_segmentation_equivariance_without_a_segmenter_raises():
 
 def test_cycle_criterion_is_read_from_config():
     _, l1, _ = _closure_metrics({}, [])
-    _, mse, strat = _closure_metrics({}, [], CycleBlochConfig(cycle_criterion="mse"))
-    assert strat.cycle_bloch_provenance["cycle_criterion"] == "mse"
+    _, mse, strat = _closure_metrics({}, [], CycleBlochConfig(cycle_criterion="l2"))
+    assert strat.cycle_bloch_provenance["cycle_criterion"] == "l2"
     assert not torch.isclose(l1["loss_cycle"], mse["loss_cycle"])
+
+
+def test_cycle_reduction_is_read_from_config_and_stamped():
+    _, mean, _ = _closure_metrics({}, [])
+    _, total, strat = _closure_metrics({}, [], CycleBlochConfig(cycle_reduction="sum"))
+    assert strat.cycle_bloch_provenance["cycle_reduction"] == "sum"
+    assert total["loss_cycle"] > mean["loss_cycle"]
 
 
 def test_split_routes_by_role():
@@ -131,13 +138,16 @@ def test_the_seg_arm_losses_build_through_the_production_loss_builder():
     from spectramr.config.schemas.metrics import MetricsConfigSchema
     from spectramr.config.schemas.model import ModelConfigSchema
     from spectramr.config.schemas.optimization import OptimizationConfigSchema
+    from spectramr.config.schemas.training.base import TrainingStrategyConfigSchema
     from spectramr.config.settings import TrainingSettings
     from spectramr.infrastructure.training.builders.loss_builder import LossBuilder
     from spectramr.infrastructure.training.strategies.loss_folding import declared_loss_weights
 
     arm = Path("experiments/inprogress/multi_contrast/exp_cycle_seg_equivariance.yaml")
-    losses = yaml.safe_load(arm.read_text())["losses"]
+    arm_yaml = yaml.safe_load(arm.read_text())
+    losses = arm_yaml["losses"]
     settings = TrainingSettings(
+        training=TrainingStrategyConfigSchema(strategy_class=arm_yaml["training"]["strategy_class"]),
         model=ModelConfigSchema(),
         data=DataConfigSchema(),
         optimization=OptimizationConfigSchema(),

@@ -37,6 +37,7 @@ from spectramr.infrastructure.physics.degradations.geometry import (
     AcquisitionGeometry,
     resolve_geometry,
 )
+from spectramr.infrastructure.physics.degradations.options import check_options
 from spectramr.infrastructure.physics.degradations.spec import (
     DegradationSpec,
     MissingInput,
@@ -234,8 +235,8 @@ def apply_degradation(
     Raises:
         UnsupportedAcquisitionMode: ``name`` has no implementation for the geometry's mode.
         MissingInput: a declared requirement of ``name`` was not supplied.
-        ValueError: both ``geometry`` and ``profile`` given, or a caller kwarg overlaps the
-            profile's conditioned kwargs.
+        ValueError: both ``geometry`` and ``profile`` given, a caller kwarg overlaps the
+            profile's conditioned kwargs, or a kwarg is one ``name`` does not read.
     """
     if name not in DEGRADATION_REGISTRY:
         raise KeyError(
@@ -256,6 +257,7 @@ def apply_degradation(
             spec.supported_modes,
             detail=spec.unsupported_detail.get(geom.mode, ""),
         )
+    check_options(spec, kwargs)
     check_requirements(spec, x, kwargs, profile)
     theta = float(max(0.0, min(1.0, theta)))
     if profile is not None and spec.condition is not None:

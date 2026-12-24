@@ -13,12 +13,11 @@ Coverage:
   rather than raising).
 - Malformed-file behavior is fail-soft for missing keys (returns
   ``None`` and logs a warning), not silent.
-- Reference tensors are **unnormalized** (no [-1, 1] rescaling like
-  :func:`spectramr.infrastructure.io.adapters.load_nifti` applies).
+- Reference tensors are **unnormalized** (no [-1, 1] rescaling as in
+  training-input ingestion).
 """
 from __future__ import annotations
 
-import pickle
 from pathlib import Path
 
 import numpy as np
@@ -31,7 +30,6 @@ from spectramr.data.builders.eval_dataset_builder import (
     load_per_sample_metrics,
     load_uncertainty_bundle,
 )
-
 
 # ── clean_reference ─────────────────────────────────────────────────────────
 
@@ -60,8 +58,7 @@ def test_clean_reference_loads_npy(tmp_path: Path) -> None:
 def test_clean_reference_does_not_normalize_npy(tmp_path: Path) -> None:
     """Critical: eval references must NOT be rescaled to [-1, 1].
 
-    :func:`spectramr.infrastructure.io.adapters.load_nifti` min-max
-    rescales to ``[-1, 1]`` for training-input ingestion. The eval
+    Training-input ingestion min-max rescales to ``[-1, 1]``. The eval
     loader must NOT apply this — metrics need the original range.
     """
     big = np.array([[1000.0, 2000.0], [3000.0, 4000.0]], dtype=np.float32)
@@ -89,10 +86,10 @@ def test_clean_reference_returns_none_for_unsupported_suffix(
 def test_clean_reference_loads_h5_recognized_key(tmp_path: Path) -> None:
     """Common dataset keys (``data``, ``image``, ``reconstruction``,
     ``kspace``) are detected in priority order."""
-    h5py = pytest.importorskip("h5py")
+    from tests.utils import h5_fixture as h5fx
     target = tmp_path / "ref.h5"
     arr = np.random.RandomState(0).randn(4, 6).astype(np.float32)
-    with h5py.File(target, "w") as f:
+    with h5fx.File(target, "w") as f:
         f["image"] = arr
     loaded = load_clean_reference(target)
     assert loaded is not None
@@ -102,20 +99,20 @@ def test_clean_reference_loads_h5_recognized_key(tmp_path: Path) -> None:
 def test_clean_reference_h5_returns_none_for_no_recognized_key(
     tmp_path: Path,
 ) -> None:
-    h5py = pytest.importorskip("h5py")
+    from tests.utils import h5_fixture as h5fx
     target = tmp_path / "weird.h5"
-    with h5py.File(target, "w") as f:
+    with h5fx.File(target, "w") as f:
         f["some_other_key"] = np.array([1, 2, 3])
     assert load_clean_reference(target) is None
 
 
 def test_clean_reference_loads_nifti(tmp_path: Path) -> None:
     """NIfTI loader returns unnormalized float32."""
-    nib = pytest.importorskip("nibabel")
+    from tests.utils import nifti_fixture as nii
     vol = np.random.RandomState(42).randn(8, 10, 12).astype(np.float32) * 200
     affine = np.eye(4, dtype=np.float32)
     target = tmp_path / "ref.nii.gz"
-    nib.save(nib.Nifti1Image(vol, affine), str(target))
+    nii.save(nii.Nifti1Image(vol, affine), str(target))
     loaded = load_clean_reference(target)
     assert loaded is not None
     assert loaded.shape == (8, 10, 12)
@@ -225,7 +222,7 @@ def test_campaign_evaluator_uses_eval_dataset_builder() -> None:
         "load_clean_reference",
         "load_paired_samples",
         "load_per_sample_metrics",
-        "load_uncertainty_bundle",
+        "read_uncertainty_estimates",
     ):
         assert name in src, (
             f"campaign_evaluator must use {name!r} — Phase 1 refactor "
@@ -252,3 +249,67 @@ def test_pickle_manifest_remains_inline_per_amendment_c(tmp_path: Path) -> None:
         "If pkl-manifest inline-loading was removed, Amendment C is "
         "obsolete — update the data-layer unification plan."
     )
+
+
+# ── The facade reads equal the nibabel / h5py reads they replaced ───────────
+
+
+def test_h5_reference_equals_the_first_present_key(tmp_path) -> None:
+    from spectramr.data.builders.eval_dataset_builder import _load_h5_reference
+    from tests.utils import h5_fixture as h5fx
+
+    rng = np.random.default_rng(0)
+    path, empty = tmp_path / "ref.h5", tmp_path / "none.h5"
+    with h5fx.File(path, "w") as f:
+        f["reconstruction"] = rng.standard_normal((2, 4, 4))
+        f["kspace"] = rng.standard_normal((2, 4, 4)).astype(np.float32)
+    with h5fx.File(empty, "w") as f:
+        f["other"] = np.zeros(2)
+    with h5fx.File(path, "r") as f:
+        want = torch.from_numpy(f["reconstruction"][()]).float()
+    assert torch.equal(_load_h5_reference(path), want)
+    assert _load_h5_reference(empty) is None
+
+
+def test_a_complex_reference_is_refused_not_reduced_to_its_real_part() -> None:
+    import pytest
+    import torch
+
+    from spectramr.data.builders.eval_dataset_builder import _held_float
+
+    with pytest.raises(TypeError, match="complex"):
+        _held_float(torch.ones(2, 2, dtype=torch.complex64))
+
+
+@pytest.mark.differential
+def test_npz_loaders_equal_np_load(tmp_path) -> None:
+    """Member names and every array as ``np.load`` returned them, for the three ``.npz`` roles."""
+    rng = np.random.default_rng(0)
+    arrays = {
+        "psnr": rng.standard_normal(4),
+        "ssim": rng.standard_normal(4).astype(np.float32),
+        "count": np.arange(4, dtype=np.int64),
+        "flag": np.array([True, False, True, True]),
+        "half": rng.standard_normal(4).astype(np.float16),
+    }
+    metrics = tmp_path / "metrics.npz"
+    np.savez(metrics, **arrays)
+    with np.load(metrics) as data:
+        want = {k: data[k] for k in data.files}
+    got = load_per_sample_metrics(metrics)
+    assert list(got) == list(want)
+    for key, value in want.items():
+        assert got[key].dtype == value.dtype and np.array_equal(got[key], value), key
+
+    bundle = tmp_path / "bundle.npz"
+    parts = {k: rng.standard_normal((3, 2, 2)) for k in ("predictions", "targets", "uncertainties")}
+    np.savez_compressed(bundle, **parts)
+    for got_t, key in zip(load_uncertainty_bundle(bundle), parts, strict=True):
+        assert torch.equal(got_t, torch.from_numpy(parts[key]).float())
+
+    paired = tmp_path / "paired.npz"
+    np.savez(paired, inputs=rng.standard_normal((2, 3, 3)), targets=rng.standard_normal((2, 3, 3)))
+    with np.load(paired) as data:
+        want_in = torch.from_numpy(data["inputs"]).float()
+    samples = load_paired_samples(paired)
+    assert len(samples) == 2 and all(torch.equal(s[0], want_in[i]) for i, s in enumerate(samples))

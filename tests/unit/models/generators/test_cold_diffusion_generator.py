@@ -12,6 +12,7 @@ import torch
 from torch import nn
 
 from spectramr.models.generators.cold_diffusion_generator import ColdDiffusionGenerator
+from tests.utils.tiny_children import build_with_module
 
 
 class _TimeCondDenoiser(nn.Module):
@@ -38,7 +39,7 @@ class _TimeBlindDenoiser(nn.Module):
 
 
 def _gen(denoiser: nn.Module) -> ColdDiffusionGenerator:
-    return ColdDiffusionGenerator(denoising_model=denoiser, timesteps=10)
+    return build_with_module(ColdDiffusionGenerator, denoiser, timesteps=10)
 
 
 def test_training_forward_passes_the_sampled_timestep():

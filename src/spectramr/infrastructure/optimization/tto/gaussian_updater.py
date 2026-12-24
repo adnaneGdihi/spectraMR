@@ -65,8 +65,8 @@ class GaussianUpdater:
                 gaussians._xyz.copy_(params.means)
 
             # Update scales
-            if hasattr(gaussians, "_scale") and params.scales is not None:
-                gaussians._scale.copy_(params.scales)
+            if hasattr(gaussians, "_scale") and params.scales_log is not None:
+                gaussians._scale.copy_(params.scales_log)
 
             # Update rotations
             if hasattr(gaussians, "_rotation") and params.rotations is not None:
@@ -77,8 +77,8 @@ class GaussianUpdater:
                 gaussians._features.copy_(params.features)
 
             # Update opacity
-            if hasattr(gaussians, "_opacity") and params.opacity is not None:
-                gaussians._opacity.copy_(params.opacity)
+            if hasattr(gaussians, "_opacity") and params.opacity_logit is not None:
+                gaussians._opacity.copy_(params.opacity_logit)
 
         return gaussians
 

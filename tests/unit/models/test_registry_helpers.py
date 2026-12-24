@@ -22,6 +22,7 @@ from __future__ import annotations
 import pytest
 
 import spectramr.models.registry as reg_mod
+import spectramr.models.registry_capability_queries as cap_mod
 from spectramr.models.capabilities import ModelCapabilities
 from spectramr.models.init_registry import populate_model_registry
 from spectramr.models.registry import (
@@ -30,9 +31,11 @@ from spectramr.models.registry import (
     get_model_class,
     get_model_mode,
     list_models,
+    register_model,
+)
+from spectramr.models.registry_capability_queries import (
     list_models_with_capability,
     model_supports,
-    register_model,
 )
 
 # ── Fixture: clean registry per-test ───────────────────────────────
@@ -343,11 +346,11 @@ def test_module_exports_required_names() -> None:
         "get_model_class",
         "get_model_mode",
         "list_models",
-        "model_supports",
         "get_model_capabilities",
-        "list_models_with_capability",
     ):
         assert hasattr(reg_mod, name), f"Missing public name: {name}"
+    for name in ("model_supports", "list_models_with_capability"):
+        assert hasattr(cap_mod, name), f"Missing public name: {name}"
 
 
 # ── The re-registration downgrade guard (#1916) ────────────────────

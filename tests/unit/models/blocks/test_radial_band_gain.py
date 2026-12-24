@@ -251,7 +251,7 @@ def test_the_gain_is_applied_before_the_pre_dc_capture():
     import inspect
     import pathlib
 
-    from spectramr.models.generators import kspace_cold_diffusion_generator as mod
+    from spectramr.models.generators.kspace_cold_diffusion import forward_smaps as mod
 
     src = pathlib.Path(inspect.getfile(mod)).read_text()
     tree = ast.parse(src)
@@ -269,3 +269,23 @@ def test_the_gain_is_applied_before_the_pre_dc_capture():
         and any(getattr(t, "id", None) == "x_pre_dc" for t in n.targets)
     )
     assert gain_line < capture_line
+
+
+def test_the_batched_band_reduce_matches_a_per_sample_loop():
+    """B=3, non-square grid, 24 bands (so one annulus holds a single bin)."""
+    from spectramr.infrastructure.physics.radial_bands import band_counts, band_reduce, radial_bins
+
+    n_bands = 24
+    index, inside, _ = radial_bins(40, 24, n_bands, "cpu")
+    assert int(band_counts(index, inside, n_bands).min()) == 1
+    plane = torch.rand(3, 40, 24, generator=torch.Generator().manual_seed(0))
+    reference = torch.stack(
+        [
+            torch.zeros(n_bands).index_add_(0, index[inside], plane[i][inside].float())
+            for i in range(3)
+        ]
+    )
+    got = band_reduce(plane, index, inside, n_bands)
+    # Only float32 summation order can differ; bins are summed in the same order, so 1e-6 relative.
+    assert torch.allclose(got, reference, rtol=1e-6, atol=1e-6)
+    assert torch.allclose(band_reduce(plane[1], index, inside, n_bands), reference[1], rtol=1e-6)

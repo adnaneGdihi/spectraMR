@@ -127,7 +127,3 @@ class TestBetaTCVAELoss:
     def test_registry_lookup(self):
         loss_fn = create_loss("beta_tc_vae")
         assert isinstance(loss_fn, BetaTCVAELoss)
-
-    def test_registry_alias_total_correlation(self):
-        loss_fn = create_loss("total_correlation")
-        assert isinstance(loss_fn, BetaTCVAELoss)

@@ -30,12 +30,11 @@ import torch
 
 from spectramr.models.diffusion.reverse_envelope import per_coefficient_support
 from spectramr.models.diffusion.reverse_hooks import (
-    bound_estimate,
+    call_operators,
     prepare_reverse,
-    refine_estimate,
 )
 from spectramr.models.diffusion.reverse_integrity import check_coverage, check_step
-from spectramr.models.diffusion.reverse_physics import SUPPORT_ORDERED_REVERSE_MODE
+from spectramr.models.diffusion.reverse_physics_constants import SUPPORT_ORDERED_REVERSE_MODE
 
 if TYPE_CHECKING:
     from torch import Tensor
@@ -98,8 +97,7 @@ def sample_support_ordered(
         visible = torch.clamp(rung.to(state.dtype) + obs, 0.0, 1.0)
         x0 = sampler.denoise(state * visible, t, visible)
         where = f"{SUPPORT_ORDERED_REVERSE_MODE} step {i} (t={t_idx})"
-        x0 = refine_estimate(sampler, x0, measurement, obs, ctx, where=where)
-        x0 = bound_estimate(sampler, x0, obs, ctx, eps)
+        x0 = call_operators(sampler, x0, measurement, obs, ctx, eps, step=i, where=where)
 
         open_bins = (1.0 - committed) * (1.0 - obs)
         if i + 1 >= steps:

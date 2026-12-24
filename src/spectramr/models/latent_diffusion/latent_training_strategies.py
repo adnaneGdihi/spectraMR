@@ -42,15 +42,6 @@ class VAETrainingStrategy(BaseTrainingStrategy):
         beta: float = 1.0,
         reconstruction_loss: nn.Module | None = None,
     ):
-        """__init__.
-
-        Args:
-            model (nn.Module): Description.
-            optimizer (torch.optim.Optimizer): Description.
-            device (torch.device): Description.
-            beta (float): Description.
-            reconstruction_loss (Optional[nn.Module]): Description.
-        """
         super().__init__(model, optimizer, device)
         self.beta = beta
         self.kl_loss = create_beta_kl_loss(beta=beta)
@@ -144,15 +135,6 @@ class VQVAETrainingStrategy(BaseTrainingStrategy):
         commitment_weight: float = 0.25,
         codebook_weight: float = 1.0,
     ):
-        """__init__.
-
-        Args:
-            model (nn.Module): Description.
-            optimizer (torch.optim.Optimizer): Description.
-            device (torch.device): Description.
-            commitment_weight (float): Description.
-            codebook_weight (float): Description.
-        """
         super().__init__(model, optimizer, device)
         self.vq_loss = VQLoss(
             commitment_weight=commitment_weight,
@@ -267,20 +249,6 @@ class LatentGANTrainingStrategy(BaseTrainingStrategy):
         disc_updates_per_gen: int = 1,
     ):
         # Initialize with generator as the main model for BaseTrainingStrategy
-        """__init__.
-
-        Args:
-            encoder (nn.Module): Description.
-            generator (nn.Module): Description.
-            pixel_discriminator (Optional[nn.Module]): Description.
-            latent_discriminator (nn.Module): Description.
-            g_optimizer (torch.optim.Optimizer): Description.
-            d_optimizer (torch.optim.Optimizer): Description.
-            device (torch.device): Description.
-            gan_loss (Optional[nn.Module]): Description.
-            r1_penalty_weight (float): Description.
-            disc_updates_per_gen (int): Description.
-        """
         super().__init__(generator, g_optimizer, device)
         self.encoder = encoder
         self.generator = generator  # Keep reference for clarity
@@ -542,15 +510,6 @@ class LatentDiffusionTrainingStrategy(BaseTrainingStrategy):
         noise_scheduler: Any,
         prediction_type: str = "epsilon",
     ):
-        """__init__.
-
-        Args:
-            model (nn.Module): Description.
-            optimizer (torch.optim.Optimizer): Description.
-            device (torch.device): Description.
-            noise_scheduler (Any): Description.
-            prediction_type (str): Description.
-        """
         super().__init__(model, optimizer, device)
         self.noise_scheduler = noise_scheduler
         self.prediction_type = prediction_type

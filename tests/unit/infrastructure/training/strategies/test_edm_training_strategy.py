@@ -20,8 +20,10 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.edm_training_strategy import (
     EDMTrainingStrategy,
 )
@@ -29,7 +31,9 @@ from spectramr.infrastructure.training.strategies.edm_training_strategy import (
 
 def _bare(recorder: dict) -> EDMTrainingStrategy:
     s = object.__new__(EDMTrainingStrategy)
+    s.loop_state = LoopState()
     s.device = torch.device("cpu")
+    s._sigma_data = 0.5
     s._resolve_legacy_batch = lambda input_batch, kwargs: input_batch  # type: ignore[method-assign]
     s._edm_schedule = SimpleNamespace(
         sample_sigma=lambda b, device: torch.full((b,), 1.5, device=device)
@@ -41,6 +45,18 @@ def _bare(recorder: dict) -> EDMTrainingStrategy:
 
     s.env = SimpleNamespace(generator=_gen)
     return s
+
+
+def test_edm_fits_the_prepared_target_not_the_raw_batch_field(declared) -> None:
+    s = _bare({})
+    raw, prepared = torch.randn(2, 1, 8, 8), torch.randn(2, 1, 8, 8)
+    s._compute_losses_impl(input_batch={"target": raw}, target_batch=prepared, epoch=0)
+    assert torch.equal(declared()[0]["target"], prepared)
+
+
+def test_edm_refuses_a_missing_target() -> None:
+    with pytest.raises(ValueError, match="needs a target batch"):
+        _bare({})._compute_losses_impl(input_batch={"target": torch.randn(2, 1, 8, 8)}, epoch=0)
 
 
 def test_edm_declares_the_preconditioned_input_not_the_noised_one(declared) -> None:
@@ -114,7 +130,13 @@ def test_it_declares_its_own_loss_ownership() -> None:
 
 def _image_cfg(weight: float) -> SimpleNamespace:
     entry = SimpleNamespace(name="l1", weight=weight, enabled=True, role="target")
-    return SimpleNamespace(losses=SimpleNamespace(image_losses=[entry]))
+    return SimpleNamespace(
+        losses=SimpleNamespace(
+            image_losses=[entry],
+            # past warm-up: l1 is warm-up gated by default and the fold obeys the gate
+            reconstruction=SimpleNamespace(warmup_iterations=0, warmup_losses=None),
+        )
+    )
 
 
 class _RecordingLoss:
@@ -161,3 +183,66 @@ def test_edm_fold_ignores_terms_not_declared_as_image_losses() -> None:
     s.env.losses = {"kspace_l1": kspace}
     s._compute_losses_impl(input_batch={"target": clean}, target_batch=clean)
     assert kspace.calls == [], "an undeclared (k-space) term must never be applied to image tensors"
+
+
+def _init_with(monkeypatch, edm: dict) -> EDMTrainingStrategy:
+    from spectramr.infrastructure.training.strategies import edm_training_strategy as mod
+
+    def _base_init(self, *args, **kwargs):
+        diffusion = SimpleNamespace(edm=edm, parameterization="edm")
+        self.config = SimpleNamespace(training=SimpleNamespace(diffusion=diffusion))
+
+    monkeypatch.setattr(mod.DiffusionTrainingStrategy, "__init__", _base_init)
+    return EDMTrainingStrategy()
+
+
+def test_edm_block_values_are_read_and_unread_keys_raise(monkeypatch) -> None:
+    s = _init_with(monkeypatch, {"sigma_data": 0.25, "sigma_max": 40.0})
+    assert s._sigma_data == 0.25
+    assert s._edm_schedule.sigma_max == 40.0
+    for unread in ({"rho": 5.0}, {"num_steps": 9}):
+        with pytest.raises(ValueError, match="rho or num_steps"):
+            _init_with(monkeypatch, unread)
+    with pytest.raises(ValueError, match="sampler"):
+        _init_with(monkeypatch, {"sampler": "edm_heun", "sampler_nfe": 25})
+
+
+def _perfect_denoiser(clean: torch.Tensor, sigma_data: float):
+    """F that makes D(noised, sigma) == clean exactly, recovering sigma from c_noise."""
+
+    def gen(x: torch.Tensor, c_noise: torch.Tensor) -> torch.Tensor:
+        from spectramr.models.diffusion.edm_schedule import edm_preconditioning_coefficients
+
+        sigma = torch.exp(4.0 * c_noise)
+        c_skip, c_out, c_in, _ = edm_preconditioning_coefficients(sigma, sigma_data)
+        v = (x.shape[0], 1, 1, 1)
+        noised = x / c_in.view(v)
+        return (clean - c_skip.view(v) * noised) / c_out.view(v)
+
+    return gen
+
+
+def test_validation_runs_the_denoiser_training_trains_with_its_preconditioning() -> None:
+    clean = torch.randn(2, 1, 8, 8)
+    s = _bare({})
+    s.env = SimpleNamespace(generator=_perfect_denoiser(clean, 0.5))
+    out = s._generate_validation_prediction(
+        clean, clean, torch.zeros(2, dtype=torch.long), None, {"batch_idx": 0}, accel=4.0
+    )
+    torch.testing.assert_close(out, clean, atol=1e-4, rtol=1e-4)
+    # The same generator drives a near-zero training loss: validation and training share one denoiser.
+    s._edm_schedule = SimpleNamespace(sample_sigma=lambda b, device: torch.full((b,), 0.7))
+    loss = s._compute_losses_impl(input_batch={"target": clean}, target_batch=clean, epoch=0)
+    assert float(loss["loss_total"]) < 1e-6
+
+
+def test_validation_noise_is_seeded_per_batch_and_leaves_the_training_stream_alone() -> None:
+    s = _bare({})
+    clean = torch.randn(2, 1, 8, 8)
+    t = torch.zeros(2, dtype=torch.long)
+    torch.manual_seed(3)
+    before = torch.get_rng_state()
+    a = s._generate_validation_prediction(clean, clean, t, None, {"batch_idx": 2})
+    assert torch.equal(torch.get_rng_state(), before)
+    torch.manual_seed(4)
+    assert torch.equal(a, s._generate_validation_prediction(clean, clean, t, None, {"batch_idx": 2}))

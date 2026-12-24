@@ -12,10 +12,14 @@ from __future__ import annotations
 from pathlib import Path
 
 import matplotlib.pyplot as plt
-from matplotlib.lines import Line2D
 import pandas as pd
+from matplotlib.lines import Line2D
 
-from spectramr.infrastructure.reporting.legend import reserve_legend_space, shared_legend, sparse_ticks
+from spectramr.infrastructure.reporting.legend import (
+    reserve_legend_space,
+    shared_legend,
+    sparse_ticks,
+)
 from spectramr.infrastructure.reporting.metadata import RunMetadata, stamp_figure, write_sidecar
 from spectramr.infrastructure.reporting.style import (
     colour_for,

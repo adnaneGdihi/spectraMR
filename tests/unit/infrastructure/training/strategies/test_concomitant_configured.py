@@ -41,10 +41,15 @@ def _make_strategy(field_strength: float = 0.064):
     physics = types.SimpleNamespace(
         field_strength=field_strength,
         concomitant=types.SimpleNamespace(
-            enabled=True, max_gradient_T_per_m=0.040
+            enabled=True,
+            max_gradient_T_per_m=0.040,
+            voxel_size_mm=(1.0, 1.0, 1.0),
+            readout_time_s=1e-3,
         ),
     )
-    s.config = types.SimpleNamespace(physics=physics)
+    s.config = types.SimpleNamespace(
+        physics=physics, model=types.SimpleNamespace(input_type="image")
+    )
 
     # Stub generator: identity-ish module the parent forward would call. We stub
     # the *parent* _compute_losses_impl so the test exercises only our override
@@ -165,3 +170,28 @@ def test_correct_input_preserves_real_interleaved_layout():
     out = s._correct_input(img)
     assert out.shape == img.shape
     assert out.dtype == img.dtype  # real, not complex — drop-in for the network
+
+
+def test_validation_forward_sees_the_corrected_input(monkeypatch):
+    """Training rotates the input into the concomitant frame; validation must grade the same."""
+    s, _ = _make_strategy()
+    seen = {}
+
+    def _parent(self, input_batch, batch_context, **kwargs):
+        seen["input"] = input_batch
+        return input_batch
+
+    monkeypatch.setattr(ReconstructionTrainingStrategy, "_validation_forward", _parent)
+    x = torch.rand(1, 2, 16, 16)
+    s._validation_forward(x, {"use_dc": False, "measured_kspace": None})
+    assert s._concomitant_configured
+    assert torch.equal(seen["input"], s._correct_input(x))
+    assert not torch.equal(seen["input"], x)
+
+
+def test_correct_input_returns_a_magnitude_image_without_running_the_operator() -> None:
+    s, _ = _make_strategy()
+    s._ensure_concomitant_configured(torch.zeros(1, 1, 8, 8))
+    s._concomitant_op.forward = None  # calling it would raise
+    img = torch.randn(3, 1, 8, 8)
+    assert s._correct_input(img) is img

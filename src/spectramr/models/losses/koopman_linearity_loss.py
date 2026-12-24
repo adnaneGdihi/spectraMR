@@ -58,7 +58,6 @@ _ENCODER_SEED = 0
 
 @register_loss(
     name="koopman_linearity",
-    aliases=["koopman_dmd_residual", "koopman_linearity_residual"],
     domain="image",
 )
 class KoopmanLinearityLoss(nn.Module):

@@ -104,7 +104,7 @@ def _phase_lowpass_unitvector(
 # ---------------------------------------------------------------------------
 # csr — Conjugate-Symmetry Residual after Smooth-Phase Demodulation
 # ---------------------------------------------------------------------------
-@register_metric("csr", aliases=["conjugate_symmetry_residual"], requires_reference=False)
+@register_metric("csr", requires_reference=False)
 class ConjugateSymmetryResidual:
     r"""Conjugate-Symmetry Residual after smooth-phase demodulation (↓).
 
@@ -137,9 +137,7 @@ class ConjugateSymmetryResidual:
     def name(self) -> str:
         return "csr"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(
         self,
@@ -172,7 +170,6 @@ class ConjugateSymmetryResidual:
 # ---------------------------------------------------------------------------
 @register_metric(
     "sher",
-    aliases=["structured_hankel_effective_rank", "block_hankel_effective_rank"],
     requires_reference=False,
 )
 class StructuredHankelEffectiveRank:
@@ -219,9 +216,7 @@ class StructuredHankelEffectiveRank:
     def name(self) -> str:
         return "sher"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def _effective_rank(self, x: torch.Tensor) -> torch.Tensor:
         """Entropy effective rank of the block-Hankel of ``F x`` (per batch)."""
@@ -267,7 +262,7 @@ class StructuredHankelEffectiveRank:
 # ---------------------------------------------------------------------------
 # bpci — Bicoherence Phase-Coupling Index
 # ---------------------------------------------------------------------------
-@register_metric("bpci", aliases=["bicoherence_phase_coupling"], requires_reference=False)
+@register_metric("bpci", requires_reference=False)
 class BicoherencePhaseCouplingIndex:
     r"""Bicoherence phase-coupling index over a coarse low-frequency grid (↓).
 
@@ -330,9 +325,7 @@ class BicoherencePhaseCouplingIndex:
     def name(self) -> str:
         return "bpci"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(
         self,
@@ -412,7 +405,6 @@ class BicoherencePhaseCouplingIndex:
 # ---------------------------------------------------------------------------
 @register_metric(
     "ssel",
-    aliases=["slepian_subspace_energy_leakage"],
     requires_reference=False,
     needs=("foreground_mask", "mask"),
 )
@@ -463,9 +455,7 @@ class SlepianSubspaceEnergyLeakage:
     def name(self) -> str:
         return "ssel"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     @staticmethod
     def _foreground_rowsupport(mag: torch.Tensor, fg: torch.Tensor | None) -> torch.Tensor:

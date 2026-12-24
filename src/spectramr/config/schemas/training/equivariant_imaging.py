@@ -174,6 +174,13 @@ class TrainingConfigEquivariantImaging(BaseModel):
                 "anchor on the measured y; the GSURE risk and the alternate-repetition "
                 "anchor (masked_kspace_l2) never read them."
             )
+        if self.robust_correction and self.noise_model == "gaussian_kspace":
+            raise ValueError(
+                "equivariant_imaging.robust_correction under noise_model='gaussian_kspace' is the "
+                "plain anchor scaled by 1/(2 sigma^2): the GSURE divergence term is not implemented, "
+                "so nothing is corrected. Use noise_model='ncchi_magnitude' (debiased magnitude) "
+                "or robust_correction=false."
+            )
         return self
 
 

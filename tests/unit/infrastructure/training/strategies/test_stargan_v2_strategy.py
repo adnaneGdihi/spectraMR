@@ -47,13 +47,13 @@ def minimal_stargan_config() -> TrainingSettings:
     """Tiny frozen ``TrainingSettings`` carrying the four ``losses.gan`` weights the
     StarGAN-v2 strategy reads from the config SSOT (Task 5)."""
     return TrainingSettings(
-        data={"train_path": "/tmp/t", "val_path": "/tmp/v", "batch_size": 2},
+        data={"train_path": "/tmp/t", "val_path": "/tmp/v", "loader": {"batch_size": 2}},
         model={
             "model_type": "stargan_v2_generator",
             "in_channels": 1,
             "out_channels": 1,
         },
-        optimization={"learning_rate": 2e-4},
+        optimization={"optimizer": {"learning_rate": 2e-4}},
         logging={},
         losses={
             "gan": {
@@ -121,6 +121,8 @@ def test_field_to_domain_nearest(minimal_stargan_config: TrainingSettings) -> No
     strat = _make_strategy(minimal_stargan_config)
     dom = strat._field_to_domain(torch.tensor([2.9, 6.5, 0.4]))
     assert dom.tolist() == [2, 4, 0]
+    # A tie (2.25 T is 0.75 T from both 1.5 and 3) goes to the lower level.
+    assert strat._field_to_domain(torch.tensor([2.25])).tolist() == [1]
 
 
 # --------------------------------------------------------------------------- #
@@ -226,7 +228,9 @@ def test_train_step_restores_train_mode_after_validation(
     """I1: ``_validation_forward`` leaves the generator in eval; the bespoke
     ``train_step`` must flip every net back to train mode."""
     strat = _make_strategy(minimal_stargan_config, wire_optimizers=True)
-    strat._validation_forward(torch.rand(2, 1, 32, 32))
+    strat._validation_forward(
+        torch.rand(2, 1, 32, 32), field_strength_target=torch.tensor([7.0, 3.0])
+    )
     assert strat.generator.training is False
     strat.train_step(_batch(), epoch=0, iteration=1)
     for module in (
@@ -291,7 +295,7 @@ def test_validation_forward_returns_translated_image(
     the default target field via the mapping network when no reference is given)."""
     strat = _make_strategy(minimal_stargan_config)
     x = torch.rand(2, 1, 32, 32)
-    pred = strat._validation_forward(x)
+    pred = strat._validation_forward(x, field_strength_target=torch.tensor([7.0, 3.0]))
     assert pred.shape == (2, 1, 32, 32)
     assert torch.isfinite(pred).all()
 
@@ -336,8 +340,44 @@ def test_r1_penalty_is_finite_and_positive(
     # both indicate the discriminator's gradient path is broken (facade, pitfall #16).
     assert r1_val > 0, (
         f"R1 penalty is zero (silently dead): {r1_val}. "
-        "The discriminator gradient path through _DomainBoundDiscriminator is broken."
+        "The discriminator gradient path is broken."
     )
+
+
+def test_r1_reads_the_adversarial_forward_and_equals_its_own(
+    minimal_stargan_config: TrainingSettings,
+) -> None:
+    """Two critic forwards per D step (real, fake), and the penalty of a separate forward."""
+    strat = _make_strategy(minimal_stargan_config, wire_optimizers=True)
+    batch = _batch()
+    d_cfg = strat.train_step(batch, epoch=0, iteration=1)[0]
+    seen: list[torch.dtype] = []
+    hook = strat.discriminator.register_forward_hook(lambda _m, _i, out: seen.append(out.dtype))
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        d_cfg["closure"]()
+    # Under autocast the real forward stays in full precision, which R1 needs.
+    assert seen == [torch.float32, torch.bfloat16]
+    seen.clear()
+    d_cfg["closure"]().backward()
+    hook.remove()
+    assert len(seen) == 2
+
+    y_trg = strat._field_to_domain(batch["field_strength_target"])
+    alone = strat._r1(strat.discriminator, batch["target"], critic_cond={"y": y_trg})
+    torch.testing.assert_close(strat._last_step_metrics["r1"], alone.detach(), rtol=1e-5, atol=0)
+    assert not batch["target"].requires_grad
+
+
+def test_both_fakes_come_from_one_generator_call(
+    minimal_stargan_config: TrainingSettings,
+) -> None:
+    """The input is encoded once for the two styles, once for the cycle."""
+    strat = _make_strategy(minimal_stargan_config, wire_optimizers=True)
+    encodes: list[torch.Size] = []
+    from_rgb = strat.generator.get_submodule("from_rgb")
+    from_rgb.register_forward_hook(lambda _m, i, _o: encodes.append(i[0].shape))
+    strat._compute_losses_impl(_batch()["input"], _batch()["target"], epoch=0, batch=_batch())
+    assert encodes == [_batch()["input"].shape] * 2
 
 
 # --------------------------------------------------------------------------- #
@@ -348,9 +388,9 @@ def test_r1_disabled_when_enable_r1_false() -> None:
     even when ``lambda_r1`` is non-zero — the knob must be read, not silently
     ignored (CLAUDE.md pitfall #15)."""
     config = TrainingSettings(
-        data={"train_path": "/tmp/t", "val_path": "/tmp/v", "batch_size": 2},
+        data={"train_path": "/tmp/t", "val_path": "/tmp/v", "loader": {"batch_size": 2}},
         model={"model_type": "stargan_v2_generator", "in_channels": 1, "out_channels": 1},
-        optimization={"learning_rate": 2e-4},
+        optimization={"optimizer": {"learning_rate": 2e-4}},
         logging={},
         losses={
             "gan": {
@@ -379,9 +419,9 @@ def test_r1_enabled_when_enable_r1_true() -> None:
     """With ``enable_r1: true`` and a positive ``lambda_r1``, the D-step's ``r1``
     metric must be strictly > 0 — the gradient penalty actually fires."""
     config = TrainingSettings(
-        data={"train_path": "/tmp/t", "val_path": "/tmp/v", "batch_size": 2},
+        data={"train_path": "/tmp/t", "val_path": "/tmp/v", "loader": {"batch_size": 2}},
         model={"model_type": "stargan_v2_generator", "in_channels": 1, "out_channels": 1},
-        optimization={"learning_rate": 2e-4},
+        optimization={"optimizer": {"learning_rate": 2e-4}},
         logging={},
         losses={
             "gan": {
@@ -422,3 +462,76 @@ def test_strategy_registered_in_factory() -> None:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_the_strategy_declares_that_it_applies_r1() -> None:
+    """The base refuses ``enable_r1`` on any strategy that does not declare this."""
+    assert StarGANv2TrainingStrategy.applies_r1 is True
+
+
+def test_a_non_default_initialization_is_refused(
+    minimal_stargan_config: TrainingSettings,
+) -> None:
+    """The mapping network and style encoder are built here; the scheme would not reach them."""
+    from spectramr.config.schemas.initialization import InitializationConfigSchema
+
+    block = InitializationConfigSchema(scheme="kaiming_normal", nonlinearity="relu")
+    config = minimal_stargan_config.model_copy(
+        update={"model": minimal_stargan_config.model.model_copy(update={"initialization": block})}
+    )
+    with pytest.raises(ValueError, match="not supported by StarGANv2TrainingStrategy"):
+        _make_strategy(config, wire_optimizers=True)
+
+
+def test_validation_without_field_strength_target_raises() -> None:
+    """B4-3: validation no longer defaults the target domain to the highest field."""
+    from types import SimpleNamespace
+
+    from spectramr.infrastructure.training.strategies.stargan_v2_strategy import (
+        StarGANv2TrainingStrategy,
+    )
+
+    fake = SimpleNamespace(generator=SimpleNamespace(eval=lambda: None))
+    with pytest.raises(ValueError, match="field_strength_target"):
+        StarGANv2TrainingStrategy._validation_forward(fake, torch.zeros(1, 1, 4, 4))
+
+
+def test_diversity_cycle_and_r1_weights_equal_the_raw_fields(
+    minimal_stargan_config: TrainingSettings,
+) -> None:
+    """The table read returns the written weights; ``style`` stays on the raw field."""
+    strat = _make_strategy(minimal_stargan_config)
+    gan = minimal_stargan_config.losses.gan
+    assert strat._weights() == (gan.lambda_style, gan.lambda_diversity, gan.lambda_cycle)
+    assert strat._lambda_r1() == gan.lambda_r1
+
+
+@pytest.mark.parametrize(("declared", "expected"), [(0.2, 0.2), (None, 0.0)])
+def test_the_lsgan_op_reads_losses_gan_label_smoothing(declared, expected) -> None:
+    """Planted: ``LSGANLoss()`` ignores ``losses.gan.label_smoothing``; unset keeps 0.0."""
+    gan = {"lambda_r1": 1.0}
+    if declared is not None:
+        gan["label_smoothing"] = declared
+    config = TrainingSettings(
+        data={"train_path": "/tmp/t", "val_path": "/tmp/v", "loader": {"batch_size": 2}},
+        model={"model_type": "stargan_v2_generator", "in_channels": 1, "out_channels": 1},
+        optimization={"optimizer": {"learning_rate": 2e-4}},
+        logging={},
+        losses={"gan": gan},
+    )
+    strat = _make_strategy(config, wire_optimizers=True)
+    assert strat._adv.label_smoothing == expected
+
+
+@pytest.mark.parametrize("name", ["gan_lsgan", "r1_regularization"])
+def test_entry_kwargs_on_a_block_owned_gan_term_are_refused(name):
+    from spectramr.domain.exceptions import ConfigurationError
+    from spectramr.infrastructure.training.strategies.inline_entry_kwargs import (
+        reject_kwargs_ignored_by_inline_strategy,
+    )
+    from spectramr.infrastructure.training.strategies.stargan_v2_strategy import (
+        StarGANv2TrainingStrategy,
+    )
+
+    with pytest.raises(ConfigurationError, match="inline"):
+        reject_kwargs_ignored_by_inline_strategy(StarGANv2TrainingStrategy, name, {"x": 1})

@@ -18,7 +18,6 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ..renames import reject_renamed_keys
-from .diffusion import TrainingConfigDiffusion
 
 # Pulse sequences the projector / Bloch forward map understands. Kept in
 # sync with BlochManifoldProjector (only steady-state SPGR/GRE is wired to
@@ -127,22 +126,7 @@ class BlochManifoldDPSConfig(BaseModel):
         return self
 
 
-class TrainingConfigBlochManifoldDPS(TrainingConfigDiffusion):
-    """Top-level training config when ``training_mode == 'bloch_manifold_dps'``.
-
-    Inherits the full diffusion schema (timesteps, noise_schedule,
-    prediction_type, sampler, …) and adds the Bloch-manifold projection
-    block. ``extra='allow'`` mirrors the sibling twin-DPS schema so VF
-    arms can carry their extended physics blocks.
-    """
-
-    model_config = ConfigDict(extra="allow", protected_namespaces=())
-
-    bloch_manifold_dps: BlochManifoldDPSConfig
-
-
 __all__ = [
     "_SUPPORTED_SEQUENCES",
     "BlochManifoldDPSConfig",
-    "TrainingConfigBlochManifoldDPS",
 ]

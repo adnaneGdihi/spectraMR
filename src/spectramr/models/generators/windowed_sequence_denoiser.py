@@ -28,7 +28,6 @@ __all__ = ["WindowedSequenceDenoiser"]
     output_domain="image",
     accepts_complex=False,
     requires_paired_data=False,
-    strict_kwargs=True,
 )
 class WindowedSequenceDenoiser(nn.Module):
     """Maps a sequence ``(B, C_in, N)`` to ``(B, C_out, N)`` reading at most ``receptive_half_width`` tokens either side.

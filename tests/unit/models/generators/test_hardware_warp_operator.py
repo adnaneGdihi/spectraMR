@@ -15,6 +15,7 @@ import torch
 
 from spectramr.data.hardware_warp_artifacts import identity_artifact, write_artifact
 from spectramr.infrastructure.physics.hardware_warp_calibration import calibrate_hardware_warp
+from spectramr.models.constructor_filter import declared_constructor_kwargs
 from spectramr.models.generators.hardware_warp_operator import HardwareWarpOperator
 from tests.utils.hardware_warp_synthesis import synthesize_planted_pose_set
 
@@ -49,7 +50,10 @@ class TestRegistration:
         assert "forward" in HardwareWarpOperator.synthetic_forward_probe_skip
 
     def test_accepts_the_factory_kwargs_and_builds_an_optimizer(self) -> None:
-        op = HardwareWarpOperator(in_channels=1, out_channels=1, base_channels=32, depth=4)
+        factory_bag = {"in_channels": 1, "out_channels": 1, "base_channels": 32, "depth": 4}
+        op = HardwareWarpOperator(
+            **declared_constructor_kwargs(HardwareWarpOperator, factory_bag, site="test")
+        )
         assert not op.calibrated
         assert op.get_parameter_count() == 0
         optimizer = torch.optim.AdamW(op.parameters(), lr=1e-4)

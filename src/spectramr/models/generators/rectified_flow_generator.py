@@ -16,7 +16,6 @@ from spectramr.infrastructure.physics.data_consistency import NoiseSimulatingDat
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
 
-
 #: ``model_kwargs.conditioning`` vocabulary of :class:`RectifiedFlowGenerator`.
 CONDITIONING_MODES = ("none", "global", "spatial")
 
@@ -30,13 +29,6 @@ class MeasurementEncoder(nn.Module):
         context_dim: int = 512,
         features: list[int] = [64, 128, 256],
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            context_dim (int): Description.
-            features (list[int]): Description.
-        """
         super().__init__()
         self.context_dim = context_dim
 
@@ -63,20 +55,7 @@ class MeasurementEncoder(nn.Module):
             x: Measurement tensor [B, C, H, W]
 
         Returns:
-            Context vector [B, context_dim]
-
-        forward method for MeasurementEncoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Context vector [B, context_dim]"""
         h = self.encoder(x)
         h = self.pool(h).flatten(1)
         return self.proj(h)
@@ -92,14 +71,6 @@ class VelocityNetwork(nn.Module):
         features: list[int] = [64, 128, 256, 512],
         context_dim: int = 512,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            features (list[int]): Description.
-            context_dim (int): Description.
-        """
         super().__init__()
         self.context_dim = context_dim
 
@@ -162,22 +133,7 @@ class VelocityNetwork(nn.Module):
             context: Conditioning vector [B, context_dim]
 
         Returns:
-            Velocity field [B, C, H, W]
-
-        forward method for VelocityNetwork.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            z_t (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            context (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Velocity field [B, C, H, W]"""
         B = z_t.shape[0]
 
         # Time embedding
@@ -248,16 +204,9 @@ class RectifiedFlowGenerator(nn.Module, IGenerator):
         context_dim: int = 512,
         flow_steps: int = 10,
         conditioning: str = "global",
-        **kwargs,
     ):
-        """__init__.
-
+        """
         Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            features (list[int]): Description.
-            context_dim (int): Description.
-            flow_steps (int): Description.
             conditioning: how the velocity sees the condition y (the ULF image):
                 ``global`` (a pooled embedding of y, the historical design),
                 ``spatial`` (that embedding plus y concatenated to z_t), or
@@ -333,22 +282,7 @@ class RectifiedFlowGenerator(nn.Module, IGenerator):
         """Forward pass - either training or inference.
 
         For training: x is the target, measurement is the conditioning
-        For inference: x is the initial noise, measurement is the conditioning
-
-        forward method for RectifiedFlowGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            measurement (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        For inference: x is the initial noise, measurement is the conditioning"""
         if t is not None:
             # Training: the velocity at the interpolant, through the module's forward
             # so a DDP wrapper's hooks still run.
@@ -356,7 +290,10 @@ class RectifiedFlowGenerator(nn.Module, IGenerator):
 
         # [FIX] Alias for strategy compatibility
         if measurement is None:
-            measurement = kwargs.get("kspace_measured") or kwargs.get("measured_kspace")
+            # Not ``a or b``: the truth value of a tensor is ambiguous and raises.
+            measurement = kwargs.get("kspace_measured")
+            if measurement is None:
+                measurement = kwargs.get("measured_kspace")
 
         if measurement is None:
             # If no measurement provided, assume x is target/noise and we can't do DC
@@ -431,28 +368,11 @@ class RectifiedFlowGenerator(nn.Module, IGenerator):
         return self.forward(z, **kwargs)
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return sum(p.numel() for p in self.parameters())
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         return input_shape
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "rectified_flow_generator"

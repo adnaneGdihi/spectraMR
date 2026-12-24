@@ -28,16 +28,6 @@ class ColdMRIKSpaceScheduler:
         accelerator: KSpaceAccelerator | None = None,
         strategy: str = "linear",  # linear, cosine
     ):
-        """__init__.
-
-        Args:
-            num_train_timesteps (int): Description.
-            prediction_type (str): Description.
-            min_mask_density (float): Description.
-            max_mask_density (float): Description.
-            accelerator (Optional[KSpaceAccelerator]): Description.
-            strategy (str): Description.
-        """
         self.num_train_timesteps = num_train_timesteps
         self.prediction_type = prediction_type
         self.min_density = min_mask_density
@@ -61,8 +51,7 @@ class ColdMRIKSpaceScheduler:
                 min_mask_density + (max_mask_density - min_mask_density) * cosine_factor
             )
         else:
-            # Default linear
-            self.densities = torch.linspace(max_mask_density, min_mask_density, num_train_timesteps)
+            raise ValueError(f"Unknown strategy {strategy!r}; expected 'linear' or 'cosine'.")
 
     def set_timesteps(self, num_inference_steps: int, device: str | torch.device = None):
         """

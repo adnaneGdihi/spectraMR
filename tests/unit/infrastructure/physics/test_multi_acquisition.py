@@ -456,3 +456,140 @@ def test_marker_gain_is_declared_not_proxied() -> None:
     # the marker follows ITS declared gain (0.5), not the anatomy's (0.4)
     torch.manual_seed(0)
     assert torch.allclose(sim(pd).marker_stack, plain * 2.0, atol=1e-4)
+
+
+def test_installed_psf_follows_the_requested_dtype_and_clears_on_none() -> None:
+    sim = MultiAcquisitionSimulator("double_angle")
+    assert sim._psf_on(torch.zeros(1, dtype=torch.float64)) is None
+    sim.set_forward_psf(torch.ones(1, 1, 1, 3, 3))
+    like = torch.zeros(1, dtype=torch.float64)
+    kernel = sim._psf_on(like)
+    assert kernel is not None and kernel.dtype == torch.float32  # dtype is the kernel's own
+    assert sim._psf_on(like) is kernel  # cached per device
+    sim.set_forward_psf(None)
+    assert sim._psf_on(like) is None
+
+
+def test_subvoxel_sr_forward_applies_an_installed_psf() -> None:
+    """The production forward runs the installed kernel and keeps the acquisition shape."""
+    sim = MultiAcquisitionSimulator("subvoxel_sr", n_frames=4, sr_scale=2)
+    img, g = _phantom(7)
+    sim.set_forward_psf(torch.full((1, 1, 1, 3, 3), 1.0 / 9.0))
+    res = sim(img, generator=g)
+    assert res.stack.shape == (2, 4, 16, 16)
+    assert torch.isfinite(res.stack).all()
+
+def test_subvoxel_sr_refuses_a_frame_size_that_sr_scale_does_not_divide():
+    import pytest
+
+    sim = MultiAcquisitionSimulator("subvoxel_sr", sr_scale=2)
+    with pytest.raises(ValueError, match="divisible by sr_scale"):
+        sim(torch.rand(1, 1, 7, 8) + 0.1)
+
+
+def test_at_severity_widens_the_b1_deviation_and_restores_it() -> None:
+    from spectramr.config.schemas.enums import TwinSeverityAxis
+
+    sim = MultiAcquisitionSimulator("double_angle")
+    with sim.at_severity({TwinSeverityAxis.B1: 2.0}):
+        assert sim.b1_range == pytest.approx((0.4, 1.6))
+    assert sim.b1_range == (0.7, 1.3)
+
+
+# ── declared b1_range / temporal_noise_std: existing arms stay bit-identical ─────
+
+
+def _old_mrf_stack(sim: MultiAcquisitionSimulator, img, g):
+    """The pre-knob MRF synthesis, verbatim: no B1 field, per-step ``fa.item()``."""
+    import math
+
+    from spectramr.infrastructure.physics import multi_acquisition as ma
+
+    pd = img
+    f = ma._smooth_field(pd.shape, 0.0, 1.0, pd.device, g)
+    t1m = torch.exp(ma._MRF_T1_LOG[0] + (ma._MRF_T1_LOG[1] - ma._MRF_T1_LOG[0]) * f)
+    t2m = torch.exp(ma._MRF_T2_LOG[0] + (ma._MRF_T2_LOG[1] - ma._MRF_T2_LOG[0]) * f)
+    sched = torch.sin(torch.linspace(0.1, math.pi, sim.n_timepoints)) * math.radians(60.0)
+    frames = [sim._bloch(t1m, t2m, pd, 10.0, 2.0, fa.item()) for fa in sched]
+    return torch.cat(frames, dim=1), torch.cat([f, f], dim=1)
+
+
+def test_mrf_without_b1_range_is_bit_identical_to_the_pre_knob_synthesis() -> None:
+    sim = MultiAcquisitionSimulator("mrf", n_timepoints=16)
+    img, _ = _phantom()
+    res = sim(img, generator=torch.Generator().manual_seed(7))
+    stack, field = _old_mrf_stack(sim, img, torch.Generator().manual_seed(7))
+    assert sim.b1_range is None
+    assert torch.equal(res.stack, stack)
+    assert torch.equal(res.field, field)
+
+
+def test_mrf_b1_range_is_drawn_after_the_tissue_field() -> None:
+    """The target realisation is unchanged; only the transient sees the B1 field."""
+    img, _ = _phantom()
+    plain = MultiAcquisitionSimulator("mrf")(img, generator=torch.Generator().manual_seed(3))
+    sim = MultiAcquisitionSimulator("mrf", b1_range=(0.95, 1.05))
+    with_b1 = sim(img, generator=torch.Generator().manual_seed(3))
+    assert torch.equal(with_b1.field, plain.field)
+    assert not torch.equal(with_b1.stack, plain.stack)
+
+
+def test_lowrank_default_noise_is_bit_identical_to_the_pre_knob_constant() -> None:
+    from spectramr.infrastructure.physics import multi_acquisition as ma
+
+    sim = MultiAcquisitionSimulator("lowrank_temporal", n_frames=8)
+    img, _ = _phantom()
+    res = sim(img, generator=torch.Generator().manual_seed(5))
+    g = torch.Generator().manual_seed(5)
+    t2 = ma._smooth_field(img.shape, 20.0, 150.0, img.device, g)
+    ts = torch.arange(8).view(1, 8, 1, 1) * sim.t2_decay_ms
+    clean = img * torch.exp(-ts / t2)
+    old = clean + 0.1 * clean.std() * torch.randn(clean.shape, generator=g)
+    assert sim.temporal_noise_std == 0.1
+    assert torch.equal(res.stack, old)
+
+
+def test_declared_temporal_noise_std_scales_the_noise() -> None:
+    img, _ = _phantom()
+    quiet = MultiAcquisitionSimulator("lowrank_temporal", temporal_noise_std=0.05)
+    loud = MultiAcquisitionSimulator("lowrank_temporal", temporal_noise_std=0.2)
+    a = quiet(img, generator=torch.Generator().manual_seed(1))
+    b = loud(img, generator=torch.Generator().manual_seed(1))
+    assert torch.allclose(b.stack - b.field, 4.0 * (a.stack - a.field), atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    ("method", "expected"),
+    [("double_angle", (0.7, 1.3)), ("afi", (0.7, 1.3)), ("bloch_siegert", (0.7, 1.3)),
+     ("mrf", None), ("dual_echo", None), ("lowrank_temporal", None)],
+)
+def test_b1_range_defaults_per_method(method: str, expected) -> None:
+    from spectramr.infrastructure.physics.multi_acquisition import resolved_b1_range
+
+    assert resolved_b1_range(method, None) == expected
+
+
+@pytest.mark.parametrize(
+    ("method", "declared", "match"),
+    [("dual_echo", (0.9, 1.1), "read only by"), ("mrf", (0.0, 1.1), "0 < lo"),
+     ("afi", (1.2, 1.1), "0 < lo")],
+)
+def test_b1_range_refusals(method: str, declared, match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        MultiAcquisitionSimulator(method, b1_range=declared)
+
+
+def test_temporal_noise_std_is_refused_off_lowrank() -> None:
+    with pytest.raises(ValueError, match="lowrank_temporal"):
+        MultiAcquisitionSimulator("mrf", temporal_noise_std=0.1)
+
+
+def test_subvoxel_dither_runs_the_native_fourier_shift(monkeypatch) -> None:
+    from tests.unit.infrastructure.physics._sio_spy import spy_ops
+
+    seen = spy_ops(monkeypatch)
+    sim = MultiAcquisitionSimulator("subvoxel_sr", n_frames=4, sr_scale=2)
+    img, g = _phantom(7)
+    res = sim(img, generator=g)
+    assert seen == [("transform:fourier_shift", "cpu")]
+    assert res.shift_rows == res.shifts.tolist()

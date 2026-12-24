@@ -32,6 +32,8 @@ class VAEInferenceStrategy(BaseInferenceStrategy):
         model: nn.Module,
         device: torch.device,
         config: dict[str, Any] | None = None,
+        *,
+        output_domain: str | None = None,
     ):
         """Initialize VAE inference strategy.
 
@@ -40,7 +42,7 @@ class VAEInferenceStrategy(BaseInferenceStrategy):
             device: Device to run inference on
             config: Configuration dictionary
         """
-        super().__init__(model, device, config)
+        super().__init__(model, device, config, output_domain=output_domain)
         self.vae_config = self.config.get("vae", {})
 
         # VAE-specific parameters

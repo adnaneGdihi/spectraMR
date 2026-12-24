@@ -3,13 +3,13 @@ Simplified but robust implementations of the three diffusion variants.
 """
 
 import math
-from typing import Any
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
 from spectramr.models.constants import DEFAULT_DIFFUSION_TIMESTEPS
+from spectramr.models.initialization import kan_layer
 from spectramr.models.registry import register_model
 
 
@@ -17,34 +17,10 @@ class SimpleTimeEmbedding(nn.Module):
     """Simple time embedding for diffusion models."""
 
     def __init__(self, dim: int):
-        """__init__.
-
-        Args:
-            dim (int): Description.
-        """
         super().__init__()
         self.dim = dim
 
     def forward(self, time):
-        """forward.
-
-        Args:
-            time (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for SimpleTimeEmbedding.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            time (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         device = time.device
         half_dim = self.dim // 2
         embeddings = math.log(10000) / (half_dim - 1)
@@ -54,19 +30,13 @@ class SimpleTimeEmbedding(nn.Module):
         return embeddings
 
 
+@kan_layer
 class KANLayer(nn.Module):
     """Simplified Kolmogorov-Arnold Network Layer
     Uses learnable spline-based activation functions
     """
 
     def __init__(self, in_features: int, out_features: int, grid_size: int = 5):
-        """__init__.
-
-        Args:
-            in_features (int): Description.
-            out_features (int): Description.
-            grid_size (int): Description.
-        """
         super().__init__()
         self.in_features = in_features
         self.out_features = out_features
@@ -84,36 +54,12 @@ class KANLayer(nn.Module):
         self.reset_parameters()
 
     def reset_parameters(self):
-        """reset_parameters.
-
-        Returns:
-            Any: Description.
-        """
         nn.init.kaiming_uniform_(self.spline_weight, a=math.sqrt(5))
         nn.init.kaiming_uniform_(self.base_weight, a=math.sqrt(5))
         nn.init.zeros_(self.bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # Normalize input to [-1, 1] range for splines
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for KANLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x_norm = torch.tanh(x)
 
         # Create grid points
@@ -144,10 +90,8 @@ class SimpleKANTimeEmbedding(nn.Module):
     """KAN-based time embedding using learnable spline activations."""
 
     def __init__(self, dim: int, num_timesteps: int):
-        """__init__.
-
+        """
         Args:
-            dim (int): Description.
             num_timesteps (int): Diffusion horizon; ``t`` is divided by it.
         """
         super().__init__()
@@ -163,25 +107,6 @@ class SimpleKANTimeEmbedding(nn.Module):
         )
 
     def forward(self, time):
-        """forward.
-
-        Args:
-            time (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for SimpleKANTimeEmbedding.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            time (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         time = time.float().unsqueeze(-1) / self.num_timesteps
         return self.kan_layers(time)
 
@@ -190,13 +115,6 @@ class SimpleResBlock(nn.Module):
     """Simple residual block with time conditioning."""
 
     def __init__(self, in_channels: int, out_channels: int, time_dim: int):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            time_dim (int): Description.
-        """
         super().__init__()
         self.conv1 = nn.Conv2d(in_channels, out_channels, 3, padding=1)
         self.conv2 = nn.Conv2d(out_channels, out_channels, 3, padding=1)
@@ -211,27 +129,6 @@ class SimpleResBlock(nn.Module):
             self.skip_conv = nn.Identity()
 
     def forward(self, x, time_emb):
-        """forward.
-
-        Args:
-            x (Any): Description.
-            time_emb (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for SimpleResBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            time_emb (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         residual = self.skip_conv(x)
 
         # First conv
@@ -266,16 +163,8 @@ class SimpleEnhancedDiffusionUNet(nn.Module):
         noise_type: str = "gaussian",
         num_timesteps: int = DEFAULT_DIFFUSION_TIMESTEPS,
     ):
-        """__init__.
-
+        """
         Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            model_channels (int): Description.
-            num_res_blocks (int): Description.
-            channel_mult (tuple): Description.
-            time_embedding_type (str): Description.
-            noise_type (str): Description.
             num_timesteps (int): Diffusion horizon the KAN time code divides by;
                 the builder injects ``training.diffusion.timesteps``.
         """
@@ -389,27 +278,6 @@ class SimpleEnhancedDiffusionUNet(nn.Module):
 
     def forward(self, x, timesteps):
         # Time embedding
-        """forward.
-
-        Args:
-            x (Any): Description.
-            timesteps (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for SimpleEnhancedDiffusionUNet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            timesteps (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         time_emb = self.time_embed(timesteps)
 
         # Input projection
@@ -484,12 +352,24 @@ class SimpleEnhancedDiffusionUNet(nn.Module):
 class SimpleGaussianDiffusionUNet(SimpleEnhancedDiffusionUNet):
     """Gaussian noise diffusion variant."""
 
-    def __init__(self, **kwargs):
-        """__init__."""
+    def __init__(
+        self,
+        in_channels: int = 1,
+        out_channels: int = 1,
+        model_channels: int = 64,
+        num_res_blocks: int = 2,
+        channel_mult: tuple = (1, 2, 4),
+        num_timesteps: int = DEFAULT_DIFFUSION_TIMESTEPS,
+    ):
         super().__init__(
             noise_type="gaussian",
             time_embedding_type="sinusoidal",
-            **kwargs,
+            in_channels=in_channels,
+            out_channels=out_channels,
+            model_channels=model_channels,
+            num_res_blocks=num_res_blocks,
+            channel_mult=channel_mult,
+            num_timesteps=num_timesteps,
         )
 
 
@@ -497,12 +377,24 @@ class SimpleGaussianDiffusionUNet(SimpleEnhancedDiffusionUNet):
 class SimpleChiSquareDiffusionUNet(SimpleEnhancedDiffusionUNet):
     """Chi-square noise diffusion variant."""
 
-    def __init__(self, **kwargs):
-        """__init__."""
+    def __init__(
+        self,
+        in_channels: int = 1,
+        out_channels: int = 1,
+        model_channels: int = 64,
+        num_res_blocks: int = 2,
+        channel_mult: tuple = (1, 2, 4),
+        num_timesteps: int = DEFAULT_DIFFUSION_TIMESTEPS,
+    ):
         super().__init__(
             noise_type="chi_square",
             time_embedding_type="sinusoidal",
-            **kwargs,
+            in_channels=in_channels,
+            out_channels=out_channels,
+            model_channels=model_channels,
+            num_res_blocks=num_res_blocks,
+            channel_mult=channel_mult,
+            num_timesteps=num_timesteps,
         )
 
 
@@ -510,13 +402,25 @@ class SimpleChiSquareDiffusionUNet(SimpleEnhancedDiffusionUNet):
 class SimpleGaussianKANDiffusionUNet(SimpleEnhancedDiffusionUNet):
     """Gaussian noise with KAN embeddings diffusion variant."""
 
-    def __init__(self, num_timesteps: int = DEFAULT_DIFFUSION_TIMESTEPS, **kwargs: Any):
+    def __init__(
+        self,
+        in_channels: int = 1,
+        out_channels: int = 1,
+        model_channels: int = 64,
+        num_res_blocks: int = 2,
+        channel_mult: tuple = (1, 2, 4),
+        num_timesteps: int = DEFAULT_DIFFUSION_TIMESTEPS,
+    ):
         """Name the horizon so the builder injects it into the KAN time code."""
         super().__init__(
             noise_type="gaussian_kan",
             time_embedding_type="kan",
+            in_channels=in_channels,
+            out_channels=out_channels,
+            model_channels=model_channels,
+            num_res_blocks=num_res_blocks,
+            channel_mult=channel_mult,
             num_timesteps=num_timesteps,
-            **kwargs,
         )
 
 

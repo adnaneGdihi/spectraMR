@@ -85,17 +85,63 @@ def test_upper_bound_regex_actually_matches_one() -> None:
     assert not _UPPER_BOUND.search("pip install pip-audit")
 
 
+# A cap is allowed only when another file in this repo owns it and still states it,
+# so the workflow copy cannot outlive its reason. Key: the exact spec; value: owner.
+_OWNED_CAPS: dict[str, str] = {
+    # The baselines plugin declares this exact version; CI installs it --no-deps.
+    "fastmri==0.3.0": "plugins/spectramr_baselines/pyproject.toml",
+    # `make test-mutation` passes CLI flags that mutmut 3 removed.
+    "mutmut<3": "Makefile",
+}
+
+_CAPPED_SPEC = re.compile(r"[A-Za-z0-9_.\-]+(?:\[[^\]]*\])?(?:[<>=!~]=?[0-9A-Za-z.*]+,?)+")
+
+
+def _unowned_caps(cmd: str, owned: dict[str, str], root: Path) -> list[str]:
+    """Capped specs in ``cmd`` that no owner file states verbatim."""
+    bad: list[str] = []
+    for spec in _CAPPED_SPEC.findall(cmd):
+        if not _UPPER_BOUND.search(spec):
+            continue
+        owner = owned.get(spec)
+        if owner is None or spec not in (root / owner).read_text():
+            bad.append(spec)
+    return bad
+
+
+def test_owned_cap_exemption_is_narrow(tmp_path: Path) -> None:
+    """Planted violations: an unlisted cap, a compound ceiling, and a stale owner."""
+    (tmp_path / "owner.txt").write_text("needs foo==1.2.3 here")
+    owned = {"foo==1.2.3": "owner.txt", "bar<3": "owner.txt"}
+    assert _unowned_caps("pip install foo==1.2.3 --no-deps", owned, tmp_path) == []
+    assert _unowned_caps("pip install 'baz==2.0'", owned, tmp_path) == ["baz==2.0"]
+    assert _unowned_caps("pip install 'setuptools>=78.1.1,<82'", owned, tmp_path) == [
+        "setuptools>=78.1.1,<82"
+    ]
+    # Listed, but the owner file no longer states it.
+    assert _unowned_caps("pip install 'bar<3'", owned, tmp_path) == ["bar<3"]
+    assert _unowned_caps("pip install 'setuptools>=83.0.0' pip-audit", owned, tmp_path) == []
+
+
+def test_every_owned_cap_is_still_used() -> None:
+    """The exemption table only shrinks: an entry no workflow uses must be removed."""
+    used = " ".join(cmd for _, _, cmd in _install_lines())
+    assert [spec for spec in _OWNED_CAPS if spec not in used] == []
+
+
 @pytest.mark.parametrize(
     ("path", "lineno", "cmd"),
     _install_lines(),
     ids=[f"{p.name}:{n}" for p, n, _ in _install_lines()],
 )
 def test_no_upper_bound_pins(path: Path, lineno: int, cmd: str) -> None:
-    """No `pip install` in CI may cap a package's version. Issue #839."""
-    assert not _UPPER_BOUND.search(cmd), (
-        f"{path.relative_to(_REPO_ROOT)}:{lineno} caps a dependency: {cmd!r}\n"
+    """No `pip install` in CI may cap a version unless a repo file owns the cap. Issue #839."""
+    bad = _unowned_caps(cmd, _OWNED_CAPS, _REPO_ROOT)
+    assert not bad, (
+        f"{path.relative_to(_REPO_ROOT)}:{lineno} caps a dependency: {bad} in {cmd!r}\n"
         "An upper bound in CI cannot track upstream. When the real constraint "
         "moves, this copy silently keeps the old ceiling, and a CVE fixed above "
         "it makes the job unsatisfiable (#839: setuptools<82 vs PYSEC-2026-3447 "
-        "fixed in 83.0.0). Express CVE floors with `>=`; let pip own ceilings."
+        "fixed in 83.0.0). Express CVE floors with `>=`; let pip own ceilings, or "
+        "name the repo file that owns the cap in _OWNED_CAPS."
     )

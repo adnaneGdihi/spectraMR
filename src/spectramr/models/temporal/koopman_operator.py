@@ -182,20 +182,7 @@ class KoopmanMotionFilter(nn.Module):
         }
 
     def forward(self, signal: Tensor) -> dict[str, Tensor]:
-        """Forward pass — alias for :meth:`filter_signal`.
-
-        forward method for KoopmanMotionFilter.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            signal (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            dict[str, Tensor]: Dictionary containing tensor outputs.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass — alias for :meth:`filter_signal`."""
         if signal.dim() == 2:
             signal = signal.unsqueeze(0)
         return self.filter_signal(signal)

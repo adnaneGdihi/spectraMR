@@ -14,6 +14,7 @@ import torch
 from torch import nn
 
 from spectramr.core.compute_device import resolve_torch_device
+from spectramr.core.device_backend import current_accelerator_backend
 
 logger = logging.getLogger(__name__)
 
@@ -31,17 +32,14 @@ class DevicePolicyType(Enum):
 class DevicePolicyConfig:
     """Configuration for device policy.
 
-    ``fallback_to_cpu`` defaults to **False**: silently degrading a GPU run to
-    CPU is the failure mode this project refuses (CLAUDE.md pitfall #9, and the
-    accelerated-run contract in :mod:`spectramr.core.compute_device`). A caller
-    that genuinely wants CPU must ask for it — ``DevicePolicyType.CPU`` or
-    ``fallback_to_cpu=True`` explicitly.
+    There is no CPU fallback: silently degrading a GPU run to CPU is the failure mode this
+    project refuses (CLAUDE.md pitfall #9, and the accelerated-run contract in
+    :mod:`spectramr.core.compute_device`). A caller that wants CPU asks for
+    ``DevicePolicyType.CPU``.
     """
 
     policy_type: DevicePolicyType
-    fallback_to_cpu: bool = False
     specific_device: str | None = None
-    memory_threshold_mb: int | None = None
 
 
 class DevicePolicy:
@@ -53,25 +51,10 @@ class DevicePolicy:
     ### Device Resolution Ladder
     ```mermaid
     graph TD
-        A[Resolution Start] --> B{Policy Type?}
-        B -- CPU --> C[Return CPU]
-        B -- CUDA --> D{CUDA Avail?}
-        D -- No --> E{Fallback CPU?}
-        E -- Yes --> C
-        E -- No --> F[Raise Error]
-        D -- Yes --> G[Return CUDA]
-        B -- SPECIFIC --> H{Device Avail?}
-        H -- Yes --> I[Return Device]
-        H -- No --> J{Fallback CPU?}
-        J -- Yes --> C
-        J -- No --> F
-        B -- AUTO --> K{CUDA Avail?}
-        K -- Yes --> L{Memory OK?}
-        L -- Yes --> G
-        L -- No --> M{Fallback CPU?}
-        M -- Yes --> C
-        M -- No --> F
-        K -- No --> C
+        A[Policy] --> B[type -> spec: cpu, cuda, auto or the specific device]
+        B --> C[compute_device.resolve_torch_device]
+        C -- device --> D[Return device]
+        C -- unavailable --> G[Raise AcceleratorRequiredError]
     ```
     """
 
@@ -95,9 +78,6 @@ class DevicePolicy:
             if not self.config.specific_device:
                 raise ValueError("specific_device must be provided for SPECIFIC policy")
 
-        if self.config.memory_threshold_mb is not None and not torch.cuda.is_available():
-            raise ValueError("Memory threshold only supported for CUDA devices")
-
     def get_device(self) -> torch.device:
         """Get the target device based on policy.
 
@@ -115,75 +95,26 @@ class DevicePolicy:
         return device
 
     def _resolve_device(self) -> torch.device:
-        """Resolve the actual device based on policy."""
-        if self.config.policy_type == DevicePolicyType.CPU:
-            return torch.device("cpu")
+        """Resolve the policy to a device through ``core.compute_device``, the one owner.
 
-        if self.config.policy_type == DevicePolicyType.CUDA:
-            if torch.cuda.is_available():
-                return torch.device("cuda")
-            if self.config.fallback_to_cpu:
-                logger.warning("CUDA requested but not available, falling back to CPU")
-                return torch.device("cpu")
-            raise RuntimeError("CUDA requested but not available")
-
-        if self.config.policy_type == DevicePolicyType.SPECIFIC:
-            device_str = self.config.specific_device
-            if device_str is None:
+        The policy only chooses the request; availability, the accelerated-run contract and the
+        ``cuda:N`` range check are the owner's.
+        """
+        kind = self.config.policy_type
+        if kind == DevicePolicyType.SPECIFIC:
+            spec = self.config.specific_device
+            if spec is None:
                 raise ValueError("specific_device must be provided for SPECIFIC policy")
-
-            if device_str.startswith("cuda"):
-                if not torch.cuda.is_available():
-                    if self.config.fallback_to_cpu:
-                        logger.warning(
-                            f"CUDA device {device_str} requested but not available, "
-                            "falling back to CPU",
-                        )
-                        return torch.device("cpu")
-                    msg = f"CUDA device {device_str} requested but CUDA not available"
-                    raise RuntimeError(msg)
-                return torch.device(device_str)
-            return torch.device(device_str)
-
-        if self.config.policy_type == DevicePolicyType.AUTO:
-            if torch.cuda.is_available():
-                # Check memory threshold if specified
-                if self.config.memory_threshold_mb is not None:
-                    if self._check_memory_threshold():
-                        return torch.device("cuda")
-                    if self.config.fallback_to_cpu:
-                        logger.warning(
-                            f"GPU memory threshold not met ({self.config.memory_threshold_mb}MB), "
-                            "falling back to CPU",
-                        )
-                        return torch.device("cpu")
-                    msg = "Memory threshold not met and fallback disabled"
-                    raise RuntimeError(msg)
-                return torch.device("cuda")
-            # No CUDA under an AUTO policy. Defer to the accelerated-run
-            # contract rather than assuming CPU is acceptable: it raises unless
-            # the caller opted in (fallback_to_cpu / FORCE_CPU).
-            if self.config.fallback_to_cpu:
-                return torch.device("cpu")
-            decision = resolve_torch_device("auto", pipeline="train", source="DevicePolicy(AUTO)")
-            return torch.device(decision.device)
-
-        raise ValueError(f"Unknown policy type: {self.config.policy_type}")
-
-    def _check_memory_threshold(self) -> bool:
-        """Check if available GPU memory meets the threshold."""
-        if not torch.cuda.is_available():
-            return False
-
-        try:
-            torch.cuda.empty_cache()
-            total_memory = torch.cuda.get_device_properties(0).total_memory
-            available_memory = total_memory - torch.cuda.memory_allocated(0)
-            available_mb = available_memory / (1024 * 1024)
-            threshold = self.config.memory_threshold_mb
-            return available_mb >= threshold if threshold is not None else True
-        except (RuntimeError, AttributeError, ValueError):
-            return False
+        elif kind in (DevicePolicyType.CPU, DevicePolicyType.CUDA, DevicePolicyType.AUTO):
+            spec = kind.value
+        else:
+            raise ValueError(f"Unknown policy type: {kind}")
+        # AUTO is the one request that leaves the choice to the contract (heavy: raises without an
+        # accelerator); the others name a device, so a missing one raises whatever the pipeline.
+        pipeline = "train" if kind == DevicePolicyType.AUTO else "device_policy"
+        return torch.device(
+            resolve_torch_device(spec, pipeline=pipeline, source=f"DevicePolicy({spec})").device
+        )
 
     def move_to_device(
         self,
@@ -269,64 +200,12 @@ class DevicePolicy:
 
         return model
 
-    def is_device_available(self, device: torch.device | None = None) -> bool:
-        """Check if a device is available.
-
-        Args:
-            device: Device to check. If None, checks the policy's device.
-
-        Returns:
-            bool: True if device is available
-
-        """
-        if device is None:
-            try:
-                device = self.get_device()
-            except RuntimeError:
-                return False
-
-        if device.type == "cpu":
-            return True
-        if device.type == "cuda":
-            return torch.cuda.is_available() and (device.index or 0) < torch.cuda.device_count()
-
-        return False
-
-    def get_device_info(self) -> dict[str, Any]:
-        """Get information about the current device.
-
-        Returns:
-            dict with device information
-
-        """
-        device = self.get_device()
-        info = {
-            "device": str(device),
-            "type": device.type,
-            "policy": self.config.policy_type.value,
-        }
-
-        if device.type == "cuda":
-            try:
-                props = torch.cuda.get_device_properties(device.index or 0)
-                info.update(
-                    {
-                        "name": str(props.name),
-                        "total_memory_mb": str(int(props.total_memory / (1024 * 1024))),
-                        "major": str(props.major),
-                        "minor": str(props.minor),
-                    },
-                )
-            except Exception as e:
-                info["error"] = str(e)
-
-        return info
-
     def clear_cache(self) -> None:
         """Clear device cache."""
         self._device_cache.clear()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        backend = current_accelerator_backend()
+        if backend is not None:
+            backend.empty_cache()
 
 
 # Convenience functions for common use cases
@@ -340,14 +219,9 @@ def create_cpu_device_policy() -> DevicePolicy:
     return DevicePolicy(DevicePolicyConfig(policy_type=DevicePolicyType.CPU))
 
 
-def create_cuda_device_policy(fallback_to_cpu: bool = False) -> DevicePolicy:
-    """Create a device policy that prefers CUDA with optional CPU fallback."""
-    return DevicePolicy(
-        DevicePolicyConfig(
-            policy_type=DevicePolicyType.CUDA,
-            fallback_to_cpu=fallback_to_cpu,
-        ),
-    )
+def create_cuda_device_policy() -> DevicePolicy:
+    """Create a device policy that requires CUDA."""
+    return DevicePolicy(DevicePolicyConfig(policy_type=DevicePolicyType.CUDA))
 
 
 def create_specific_device_policy(device: str) -> DevicePolicy:

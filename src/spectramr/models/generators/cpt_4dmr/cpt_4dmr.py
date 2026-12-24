@@ -20,35 +20,10 @@ import math
 
 import torch
 import torch.nn as nn
+from jaxtyping import Float
 from torch import Tensor
 
-try:
-    from beartype import beartype
-    from jaxtyping import Float, jaxtyped
-
-    JAXTYPING_AVAILABLE = True
-except ImportError:
-    JAXTYPING_AVAILABLE = False
-
-    def jaxtyped(fn):
-        """jaxtyped.
-
-        Args:
-            fn (Any): Description.
-        Returns:
-            Any: Description.
-        """
-        return fn
-
-    def beartype(fn):
-        """beartype.
-
-        Args:
-            fn (Any): Description.
-        Returns:
-            Any: Description.
-        """
-        return fn
+from spectramr.core.shape_contracts import shape_checked
 
 
 class SpatialAnatomyNetwork(nn.Module):
@@ -119,8 +94,7 @@ class SpatialAnatomyNetwork(nn.Module):
             if self.output.bias is not None:
                 self.output.bias.zero_()
 
-    @jaxtyped
-    @beartype
+    @shape_checked
     def forward(
         self,
         coords: Float[Tensor, "batch points 3"],
@@ -130,20 +104,7 @@ class SpatialAnatomyNetwork(nn.Module):
             coords: [B, N, 3] spatial coordinates in [-1, 1]
 
         Returns:
-            intensity: [B, N, 1] intensity values
-
-        forward method for SpatialAnatomyNetwork.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            coords (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Float[Tensor, 'batch points 1']: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            intensity: [B, N, 1] intensity values"""
         if self.use_hash_grid:
             x = self.hash_grid(coords)
         else:
@@ -221,8 +182,7 @@ class TemporalMotionNetwork(nn.Module):
         nn.init.zeros_(self.output.weight)
         nn.init.zeros_(self.output.bias)
 
-    @jaxtyped
-    @beartype
+    @shape_checked
     def forward(
         self,
         coords: Float[Tensor, "batch points 3"],
@@ -236,22 +196,7 @@ class TemporalMotionNetwork(nn.Module):
             surrogate: [B, 1] respiratory surrogate signal (optional)
 
         Returns:
-            displacement: [B, N, 3] DVF at each coordinate
-
-        forward method for TemporalMotionNetwork.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            coords (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            time (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            surrogate (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Float[Tensor, 'batch points 3']: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            displacement: [B, N, 3] DVF at each coordinate"""
         batch_size, num_points, _ = coords.shape
 
         # Positional encoding of coordinates
@@ -336,8 +281,7 @@ class CPT4DMR(nn.Module):
             use_surrogate=use_surrogate,
         )
 
-    @jaxtyped
-    @beartype
+    @shape_checked
     def forward(
         self,
         coords: Float[Tensor, "batch points 3"],
@@ -352,22 +296,7 @@ class CPT4DMR(nn.Module):
             surrogate: [B, 1] respiratory signal
 
         Returns:
-            intensity: [B, N, 1] image intensity
-
-        forward method for CPT4DMR.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            coords (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            time (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            surrogate (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Float[Tensor, 'batch points 1']: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            intensity: [B, N, 1] image intensity"""
         # Compute displacement field
         displacement = self.tmn(coords, time, surrogate)
 
@@ -420,17 +349,17 @@ class CPT4DMR(nn.Module):
 
         return volume
 
-    @jaxtyped
-    @beartype
+    @shape_checked
     def compute_jacobian_loss(
         self,
         coords: Float[Tensor, "batch points 3"],
         time: Float[Tensor, "batch 1"],
         surrogate: Float[Tensor, "batch 1"] | None = None,
     ) -> Float[Tensor, ""]:
-        """Compute Jacobian determinant regularization.
+        """Displacement-magnitude penalty standing in for the Jacobian regulariser.
 
-        Penalizes det(J) <= 0 which indicates topology violation (folding).
+        No Jacobian determinant is evaluated: the term is ``mean(displacement**2)``
+        on at most 1000 sampled points, a proxy that discourages folding.
 
         Args:
             coords: [B, N, 3] coordinates
@@ -458,20 +387,6 @@ class CPT4DMR(nn.Module):
             coords_sub = coords
             displacement_sub = displacement
 
-        # Finite difference approximation of Jacobian determinant
-        eps = 1e-3
-        J_det_sum = 0.0
-
-        for b in range(batch_size):
-            # Sample a few points for efficiency
-            for dim in range(3):
-                coords_plus = coords_sub.clone()
-                coords_plus[:, :, dim] += eps
-                disp_plus = self.tmn(coords_plus, time, surrogate)
-
-                # Gradient approximation
-                grad = (disp_plus - displacement_sub) / eps
-
         # Simplified: penalize large displacements (proxy for topology)
         loss = torch.mean(displacement_sub**2)
 
@@ -491,14 +406,6 @@ class SineLinear(nn.Module):
         omega_0: float = 30.0,
         is_first: bool = False,
     ) -> None:
-        """__init__.
-
-        Args:
-            in_features (int): Description.
-            out_features (int): Description.
-            omega_0 (float): Description.
-            is_first (bool): Description.
-        """
         super().__init__()
         self.omega_0 = omega_0
         self.is_first = is_first
@@ -508,7 +415,6 @@ class SineLinear(nn.Module):
         self._init_weights()
 
     def _init_weights(self) -> None:
-        """_init_weights."""
         with torch.no_grad():
             if self.is_first:
                 bound = 1.0 / self.in_features
@@ -517,25 +423,6 @@ class SineLinear(nn.Module):
             self.linear.weight.uniform_(-bound, bound)
 
     def forward(self, x: Tensor) -> Tensor:
-        """forward.
-
-        Args:
-            x (Tensor): Description.
-        Returns:
-            Tensor: Description.
-
-        forward method for SineLinear.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return torch.sin(self.omega_0 * self.linear(x))
 
 
@@ -547,12 +434,6 @@ class FourierEncoding(nn.Module):
         in_features: int = 3,
         num_frequencies: int = 10,
     ) -> None:
-        """__init__.
-
-        Args:
-            in_features (int): Description.
-            num_frequencies (int): Description.
-        """
         super().__init__()
         self.in_features = in_features
         self.num_frequencies = num_frequencies
@@ -564,25 +445,6 @@ class FourierEncoding(nn.Module):
 
     def forward(self, x: Tensor) -> Tensor:
         # x: [..., D]
-        """forward.
-
-        Args:
-            x (Tensor): Description.
-        Returns:
-            Tensor: Description.
-
-        forward method for FourierEncoding.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         scaled = x.unsqueeze(-1) * self.freqs * math.pi  # [..., D, L]
         encoded = torch.cat([torch.sin(scaled), torch.cos(scaled)], dim=-1)
         return encoded.flatten(start_dim=-2)
@@ -599,15 +461,6 @@ class HashGridEncoder(nn.Module):
         base_resolution: int = 16,
         finest_resolution: int = 512,
     ) -> None:
-        """__init__.
-
-        Args:
-            num_levels (int): Description.
-            features_per_level (int): Description.
-            log2_hashmap_size (int): Description.
-            base_resolution (int): Description.
-            finest_resolution (int): Description.
-        """
         super().__init__()
 
         self.num_levels = num_levels
@@ -636,20 +489,7 @@ class HashGridEncoder(nn.Module):
             coords: [..., 3] in [-1, 1]
 
         Returns:
-            features: [..., num_levels * features_per_level]
-
-        forward method for HashGridEncoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            coords (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            features: [..., num_levels * features_per_level]"""
         # Normalize to [0, 1]
         coords_norm = (coords + 1) / 2
 

@@ -18,6 +18,7 @@ import logging
 from spectramr.infrastructure.validation.witness.registry import (
     Severity,
     Tier,
+    WitnessRegistry,
     WitnessVerdict,
     get_witness_registry,
 )
@@ -40,15 +41,21 @@ class WitnessGateError(RuntimeError):
         super().__init__(f"{len(verdicts)} witness error(s):\n{detail}")
 
 
-def scheduled_witnesses(subject: WitnessSubject, *, tiers: frozenset[Tier]):
+def scheduled_witnesses(
+    subject: WitnessSubject,
+    *,
+    tiers: frozenset[Tier],
+    registry: WitnessRegistry | None = None,
+    names: frozenset[str] | None = None,
+):
     """The witnesses that both belong to a requested tier and can run here.
 
     Separated from :func:`run_witnesses` so a surface can report what it *will*
     check, and so the "did anything run at all?" question is answerable. A sweep
     that scheduled zero witnesses is not a pass.
     """
-    for witness in get_witness_registry().all():
-        if not (witness.tiers & tiers):
+    for witness in (get_witness_registry() if registry is None else registry).all():
+        if not (witness.tiers & tiers) or (names is not None and witness.name not in names):
             continue
         if not witness.applicability.matches(subject.config):
             continue
@@ -57,10 +64,12 @@ def scheduled_witnesses(subject: WitnessSubject, *, tiers: frozenset[Tier]):
         yield witness
 
 
-def run_witnesses(subject: WitnessSubject, *, tiers: frozenset[Tier]) -> list[WitnessVerdict]:
-    """Run every applicable witness and collect verdicts."""
+def run_witnesses(
+    subject: WitnessSubject, *, tiers: frozenset[Tier], names: frozenset[str] | None = None
+) -> list[WitnessVerdict]:
+    """Run every applicable witness (only those in ``names`` when given) and collect verdicts."""
     verdicts: list[WitnessVerdict] = []
-    for witness in scheduled_witnesses(subject, tiers=tiers):
+    for witness in scheduled_witnesses(subject, tiers=tiers, names=names):
         try:
             result = witness.fn(subject)
         except WitnessSubjectUnavailableError as exc:

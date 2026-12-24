@@ -41,10 +41,14 @@ class CertifiedRobustnessStrategy(AdversarialRobustnessStrategy):
 
     capabilities: ClassVar[StrategyCapabilities] = dataclasses.replace(
         AdversarialRobustnessStrategy.capabilities,
+        paradigm="certified_robustness",
         emitted_metrics=AdversarialRobustnessStrategy.capabilities.emitted_metrics
         | {"val_composed_spectral_norm_bound", "val_max_layer_spectral_norm"},
     )
     reads_lipschitz_knobs: ClassVar[bool] = True
+
+    #: The open validation pass's (bound, max layer norm); ``None`` outside a pass.
+    _pass_witnesses: list[tuple[float, float]] | None = None
 
     def _setup_strategy_specific_components(self) -> None:
         super()._setup_strategy_specific_components()
@@ -100,6 +104,25 @@ class CertifiedRobustnessStrategy(AdversarialRobustnessStrategy):
             losses["lipschitz_penalty"] = penalty.detach()
         return losses
 
+    def reset_validation_metrics(self) -> None:
+        """Open a validation pass: its batches share one SVD sweep of the weights."""
+        super().reset_validation_metrics()
+        self._pass_witnesses = []
+
+    def finalize_validation(self) -> dict[str, float]:
+        """Close the pass."""
+        self._pass_witnesses = None
+        return super().finalize_validation()
+
+    def _witnesses(self, gen: Any) -> tuple[float, float]:
+        """``(composed bound, max layer norm)`` of the current weights."""
+        if self._pass_witnesses:
+            return self._pass_witnesses[0]
+        values = (self._bound_metric(model=gen), self._max_layer_metric(model=gen))
+        if self._pass_witnesses is not None:
+            self._pass_witnesses.append(values)
+        return values
+
     def validation_step(self, input_batch: Any, target_batch: Any, **kwargs: Any) -> Any:
         """Emit the global certified-bound witnesses alongside the usual metrics.
 
@@ -113,8 +136,7 @@ class CertifiedRobustnessStrategy(AdversarialRobustnessStrategy):
         if isinstance(metrics, dict):
             gen = getattr(self.env, "generator", None)
             if gen is not None:
-                bound = self._bound_metric(model=gen)
-                max_layer = self._max_layer_metric(model=gen)
+                bound, max_layer = self._witnesses(gen)
                 if math.isfinite(bound):
                     metrics["val_composed_spectral_norm_bound"] = bound
                 if math.isfinite(max_layer):

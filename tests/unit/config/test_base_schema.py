@@ -16,7 +16,6 @@ from spectramr.config.schemas.base import (
     PEFTConfigSchema,
     R1RegularizationConfig,
     ReconstructionObjectiveConfig,
-    ServicesConfigSchema,
     SSLConfigSchema,
     SSLObjectiveConfig,
     TrainingTaskConfigSchema,
@@ -197,9 +196,11 @@ class TestBaseSchemas:
 
         assert not hasattr(base, "ArtifactConfig")
 
-    def test_services_config_schema(self):
-        schema = ServicesConfigSchema(enable_logging=False)
-        assert schema.enable_logging is False
+    def test_the_services_schema_is_gone(self):
+        """`training.services` was removed (2026-11-27): no reader, refused at load."""
+        from spectramr.config.schemas import base
+
+        assert not hasattr(base, "ServicesConfigSchema")
 
     def test_training_task_config_schema(self):
         schema = TrainingTaskConfigSchema(sr_factor=4)

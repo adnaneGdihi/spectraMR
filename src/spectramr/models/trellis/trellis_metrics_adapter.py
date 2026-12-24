@@ -23,13 +23,6 @@ class TrellisMetricsResult:
     rmse: float
 
     def as_dict(self, prefix: str | None = None) -> dict[str, float]:
-        """as_dict.
-
-        Args:
-            prefix (str | None): Description.
-        Returns:
-            dict[str, float]: Description.
-        """
         if prefix:
             return {f"{prefix}_{k}": float(v) for k, v in self.__dict__.items()}
         return {k: float(v) for k, v in self.__dict__.items()}
@@ -42,14 +35,8 @@ class TrellisMetricsAdapter:
         self,
         *,
         device: str | torch.device = "cpu",
-        data_range: float = 2.0,
+        data_range: float | None = None,
     ) -> None:
-        """__init__.
-
-        Args:
-            device (str | torch.device): Description.
-            data_range (float): Description.
-        """
         self.device = str(device)
         self.data_range = data_range
 
@@ -65,15 +52,6 @@ class TrellisMetricsAdapter:
         target_tensor = self._prepare(target)
 
         def _get_val(name, p, t):
-            """_get_val.
-
-            Args:
-                name (Any): Description.
-                p (Any): Description.
-                t (Any): Description.
-            Returns:
-                Any: Description.
-            """
             m = MetricsRegistry.get(name, device=self.device, data_range=self.data_range)
             v = m(p, t)
             return v.item() if hasattr(v, "item") else float(v)
@@ -101,24 +79,9 @@ class TrellisMetricsAdapter:
         prediction: Tensor,
         target: Tensor,
     ) -> TrellisMetricsResult:
-        """__call__.
-
-        Args:
-            prediction (Tensor): Description.
-            target (Tensor): Description.
-        Returns:
-            TrellisMetricsResult: Description.
-        """
         return self.compute(prediction, target)
 
     def _prepare(self, tensor: Tensor) -> Tensor:
-        """_prepare.
-
-        Args:
-            tensor (Tensor): Description.
-        Returns:
-            Tensor: Description.
-        """
         tensor = tensor.to(torch.float32)
 
         if tensor.ndim == 3:
@@ -133,6 +96,7 @@ class TrellisMetricsAdapter:
         if tensor.ndim == 4:  # shape (1, C, H, W) -> treat as depth 1
             tensor = tensor.unsqueeze(2)
 
+        # The volumetric strategy hands over generator output, NCDHW (depth second).
         batch, channels, depth, height, width = tensor.shape
         tensor = tensor.permute(0, 2, 1, 3, 4).reshape(
             batch * depth,
@@ -159,7 +123,7 @@ def compute_trellis_metrics(
     target: Tensor,
     *,
     device: str | torch.device = "cpu",
-    data_range: float = 2.0,
+    data_range: float | None = None,
     prefix: str | None = None,
 ) -> dict[str, float]:
     """Convenience helper mirroring the adapter interface."""

@@ -23,15 +23,6 @@ class GradientPoisonProtector:
         gradient_smoothing: bool = True,
         smoothing_momentum: float = 0.9,
     ):
-        """__init__.
-
-        Args:
-            max_grad_norm (float): Description.
-            poison_detection_threshold (float): Description.
-            nan_inf_protection (bool): Description.
-            gradient_smoothing (bool): Description.
-            smoothing_momentum (float): Description.
-        """
         self.max_grad_norm = max_grad_norm
         self.poison_detection_threshold = poison_detection_threshold
         self.nan_inf_protection = nan_inf_protection

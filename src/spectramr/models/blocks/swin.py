@@ -5,6 +5,8 @@ live in :mod:`spectramr.models.blocks.swin_windows`; ``window_partition`` and
 ``window_reverse`` are re-exported here so existing imports keep working.
 """
 
+import logging
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -12,10 +14,15 @@ import torch.nn.functional as F
 from spectramr.models.blocks.swin_windows import (
     ShiftedWindowMaskCache,
     padded_resolution,
+    relative_position_index,
     window_count,
 )
 from spectramr.models.blocks.swin_windows import window_partition as window_partition
 from spectramr.models.blocks.swin_windows import window_reverse as window_reverse
+
+logger = logging.getLogger(__name__)
+# One line per process: a Swin model has a block per stage, all carrying the key.
+_LEGACY_MASK_LOGGED: list[str] = []
 
 
 class MLP(nn.Module):
@@ -28,14 +35,6 @@ class MLP(nn.Module):
         out_features: int | None = None,
         dropout: float = 0.0,
     ):
-        """__init__.
-
-        Args:
-            in_features (int): Description.
-            hidden_features (Optional[int]): Description.
-            out_features (Optional[int]): Description.
-            dropout (float): Description.
-        """
         super().__init__()
         out_features = out_features or in_features
         hidden_features = hidden_features or in_features
@@ -45,25 +44,6 @@ class MLP(nn.Module):
         self.dropout = nn.Dropout(dropout)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for MLP.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = self.fc1(x)
         x = self.act(x)
         x = self.dropout(x)
@@ -92,34 +72,10 @@ class DropPath(nn.Module):
     """Drop paths (Stochastic Depth) per sample."""
 
     def __init__(self, drop_prob: float = 0.0):
-        """__init__.
-
-        Args:
-            drop_prob (float): Description.
-        """
         super().__init__()
         self.drop_prob = drop_prob
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for DropPath.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return drop_path(x, self.drop_prob, self.training)
 
 
@@ -136,17 +92,6 @@ class WindowAttention(nn.Module):
         proj_drop: float = 0.0,
         qk_scale: float | None = None,
     ):
-        """__init__.
-
-        Args:
-            dim (int): Description.
-            window_size (int): Description.
-            num_heads (int): Description.
-            qkv_bias (bool): Description.
-            attn_drop (float): Description.
-            proj_drop (float): Description.
-            qk_scale (Optional[float]): Description.
-        """
         super().__init__()
         self.dim = dim
         self.window_size = window_size
@@ -159,18 +104,7 @@ class WindowAttention(nn.Module):
             torch.zeros((2 * window_size - 1) * (2 * window_size - 1), num_heads)
         )
 
-        # Get pair-wise relative position index
-        coords_h = torch.arange(self.window_size)
-        coords_w = torch.arange(self.window_size)
-        coords = torch.stack(torch.meshgrid([coords_h, coords_w], indexing="ij"))
-        coords_flatten = torch.flatten(coords, 1)
-        relative_coords = coords_flatten[:, :, None] - coords_flatten[:, None, :]
-        relative_coords = relative_coords.permute(1, 2, 0).contiguous()
-        relative_coords[:, :, 0] += self.window_size - 1
-        relative_coords[:, :, 1] += self.window_size - 1
-        relative_coords[:, :, 0] *= 2 * self.window_size - 1
-        relative_position_index = relative_coords.sum(-1)
-        self.register_buffer("relative_position_index", relative_position_index)
+        self.register_buffer("relative_position_index", relative_position_index(window_size))
 
         self.qkv = nn.Linear(dim, dim * 3, bias=qkv_bias)
         self.attn_drop = nn.Dropout(attn_drop)
@@ -187,30 +121,11 @@ class WindowAttention(nn.Module):
         *,
         num_windows: int | None = None,
     ) -> torch.Tensor:
-        """forward.
-
+        """
         Args:
             num_windows: How many windows the caller partitioned into. Used
                 only to validate ``mask``; the shape checks cannot catch a
-                count that merely *divides* the row count (#1345).
-            x (torch.Tensor): Description.
-            mask (Optional[torch.Tensor]): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for WindowAttention.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+                count that merely *divides* the row count (#1345)."""
         B_, N, C = x.shape
         # qkv(x): [B, N, 3*C] -> reshape -> [B, N, 3, nH, C//nH] -> permute -> [3, B, nH, N, C//nH]
         qkv = (
@@ -282,22 +197,6 @@ class SwinBlock(nn.Module):
         input_resolution: tuple[int, int] | None = None,
         qk_scale: float | None = None,
     ):
-        """__init__.
-
-        Args:
-            dim (int): Description.
-            num_heads (int): Description.
-            window_size (int): Description.
-            shift_size (int): Description.
-            mlp_ratio (float): Description.
-            qkv_bias (bool): Description.
-            dropout (float): Description.
-            attn_dropout (float): Description.
-            drop_path (float): Description.
-            norm_layer (nn.Module): Description.
-            input_resolution (Optional[tuple[int, int]]): Description.
-            qk_scale (Optional[float]): Description.
-        """
         super().__init__()
         self.dim = dim
         self.num_heads = num_heads
@@ -375,34 +274,19 @@ class SwinBlock(nn.Module):
         It was a persistent buffer sized for that run's resolution, so it
         resolution-locked the weights. Derived state, rebuilt on demand.
         """
-        state_dict.pop(prefix + "attn_mask", None)
+        if state_dict.pop(prefix + "attn_mask", None) is not None and not _LEGACY_MASK_LOGGED:
+            _LEGACY_MASK_LOGGED.append(prefix)
+            logger.info(
+                "Dropped the pre-#1345 'attn_mask' buffer from a checkpoint (first at %r); "
+                "the mask is derived state and is rebuilt per resolution.",
+                prefix + "attn_mask",
+            )
         return super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def forward(
         self, x: torch.Tensor, input_resolution: tuple[int, int] | None = None
     ) -> torch.Tensor:
         # Support dynamic resolution if not set in init
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            input_resolution (Optional[tuple[int, int]]): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for SwinBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            input_resolution (tuple[int, int] | None): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         H, W = (
             input_resolution
             if input_resolution

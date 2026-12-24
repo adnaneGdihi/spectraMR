@@ -15,7 +15,12 @@ immediately rather than discovered at the end of a multi-day training run.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
+import yaml
+
+from tests.utils.corpus import tracked_yamls
 
 # ─────────────────────────────────────────────────────────────────────────────
 # KNOWN STATE — updated at last audit (2026-03-31)
@@ -26,42 +31,24 @@ import pytest
 # These flags are silently ignored — setting them in YAML has NO effect.
 KNOWN_SCHEMA_FLAGS_WITHOUT_MAP_ENTRY = {
     "compute_advanced_metrics",  # control flag, not a metric itself
-    "compute_aor",  # no map entry
     "compute_bat",  # no map entry
-    "compute_blur",  # no map entry
     "compute_cc_snr",  # no map entry (registered as 'cc_snr' though)
     "compute_cosine_similarity",  # no map entry
     "compute_crlb",  # no map entry
     "compute_cw_ssim",  # no map entry (registered in registry)
-    "compute_dietrich_snr",  # no map entry
     "compute_dists",  # no map entry
     "compute_divergence",  # no map entry
-    "compute_dvars",  # no map entry
-    "compute_fd",  # no map entry
     "compute_fid",  # no map entry (FID has no entry!)
     "compute_freq_domain_snr",  # no map entry
-    "compute_fwhm",  # no map entry
-    "compute_gcor",  # no map entry
-    "compute_gsr",  # no map entry
-    "compute_iauc",  # no map entry
-    "compute_kesa",  # no map entry
     "compute_ktrans",  # no map entry
     "compute_mad",  # no map entry
     "compute_mass_conservation",  # no map entry
-    "compute_medicalnet_distance",  # no map entry
-    "compute_mscn_var",  # no map entry
-    "compute_ndc",  # no map entry
     "compute_ndc_diffusion",  # no map entry
     "compute_neg_voxels",  # no map entry
     "compute_pdm",  # no map entry
-    "compute_pe_cross_corr",  # no map entry
     "compute_pearson",  # no map entry
-    "compute_piesno",  # no map entry
     "compute_precision_recall",  # no map entry (precision/recall)
-    "compute_rase",  # no map entry
     "compute_robust_mri_psnr",  # registered as 'robust_mri_psnr' but not in map
-    "compute_sam",  # no map entry
-    "compute_sfnr",  # no map entry
     "compute_spectral_linewidth",  # no map entry
     "compute_spike_detection",  # no map entry
     # compute_spike_percent removed 2026-07-18 (duplicate of compute_spike_percentage;
@@ -69,7 +56,7 @@ KNOWN_SCHEMA_FLAGS_WITHOUT_MAP_ENTRY = {
     "compute_spike_percentage",  # no map entry
     "compute_st_mad",  # no map entry
     "compute_vnr",  # no map entry
-    "compute_volume_similarity",  # no map entry
+    "compute_volume_consistency",  # no map entry
     "compute_wash_slope",  # no map entry
     # ── Clinical-agreement / registration family (added 2026-05-25) ──
     # Schema flags exist for report-step aggregate metrics, but they are
@@ -111,6 +98,38 @@ def _schema_compute_flags() -> set[str]:
     from spectramr.config.schemas.metrics import MetricsConfigSchema
 
     return {f for f in MetricsConfigSchema.model_fields if f.startswith("compute_")}
+
+
+def corpus_selected_metrics(root: Path | None = None) -> set[str]:
+    """Metric names any arm under ``root`` lists in ``metrics.compute`` or ``validation.scoring.compute``.
+
+    One YAML pass with the C loader; no config model is built.
+    """
+    loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+    paths = (
+        sorted(root.rglob("*.yaml"))
+        if root is not None
+        else tracked_yamls(Path(__file__).resolve().parents[3] / "experiments")
+    )
+    selected: set[str] = set()
+    for path in paths:
+        doc = yaml.load(path.read_text(encoding="utf-8"), Loader=loader)
+        if not isinstance(doc, dict):
+            continue
+        validation = doc.get("validation")
+        scoring = validation.get("scoring") if isinstance(validation, dict) else None
+        for block in (doc.get("metrics"), scoring):
+            entries = block.get("compute") if isinstance(block, dict) else None
+            for entry in entries if isinstance(entries, list) else ():
+                name = entry.get("name") if isinstance(entry, dict) else entry
+                if isinstance(name, str):
+                    selected.add(name)
+    return selected
+
+
+def census_orphans(registered: set[str], declared: set[str], selected: set[str]) -> set[str]:
+    """Registered metrics with no flag or exemption that no arm selects."""
+    return registered - declared - selected
 
 
 def _registered_metrics() -> set[str]:
@@ -222,92 +241,6 @@ class TestMetricMapToRegistryGaps:
             pytest.fail(
                 f"Metrics now registered that were in KNOWN_MAP_TO_REGISTRY_GAPS:\n"
                 f"  {sorted(fixed)}\nRemove from KNOWN_MAP_TO_REGISTRY_GAPS."
-            )
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 3. Core metrics are correctly wired end-to-end
-# ─────────────────────────────────────────────────────────────────────────────
-
-
-class TestCoreMetricsEndToEnd:
-    """The 4 always-enabled core metrics must be created by InfrastructureBuilder."""
-
-    ALWAYS_ENABLED = ["psnr", "ssim", "mse"]
-
-    @pytest.mark.parametrize("metric_name", ALWAYS_ENABLED)
-    def test_core_metric_created_by_builder(self, metric_name: str):
-        """Core metrics with default config must be in the built metrics dict."""
-        from spectramr.config.schemas.data import DataConfigSchema
-        from spectramr.config.schemas.logging import LoggingConfigSchema
-        from spectramr.config.schemas.metrics import MetricsConfigSchema
-        from spectramr.config.schemas.model import ModelConfigSchema
-        from spectramr.config.schemas.optimization import OptimizationConfigSchema
-        from spectramr.config.settings import TrainingSettings
-        from spectramr.infrastructure.training.builders.infrastructure_builder import (
-            InfrastructureBuilder,
-        )
-
-        settings = TrainingSettings(
-            model=ModelConfigSchema(),
-            data=DataConfigSchema(),
-            optimization=OptimizationConfigSchema(),
-            logging=LoggingConfigSchema(),
-            metrics=MetricsConfigSchema(
-                compute_psnr=True, compute_ssim=True, compute_mse=True
-            ),
-        )
-        builder = InfrastructureBuilder(config=settings, device="cpu")
-        metrics = builder.build_metrics().build()
-
-        assert metric_name in metrics, (
-            f"Core metric '{metric_name}' was not created by InfrastructureBuilder.\n"
-            f"Metrics created: {sorted(metrics.keys())}"
-        )
-
-    def test_optional_metric_created_when_enabled(self):
-        """Enabling compute_hfen=True should produce a 'hfen' metric object.
-
-        KNOWN BUG: InfrastructureBuilder.build_metrics() constructs `flags` dict
-        only for 6 hardcoded fields in default_flags + optional_flags. The full
-        metric_map has 30+ entries, but flags.get(flag, False) returns False for
-        ALL of them because they were never added to the `flags` dict.
-
-        This means setting compute_hfen=True, compute_kspace_error=True, etc.
-        in YAML has NO effect — InfrastructureBuilder silently ignores them all.
-
-        Fix: Replace the `flags` dict construction with:
-            flags = {f: getattr(metrics_cfg, f, False) for f in metric_map}
-        """
-        from spectramr.config.schemas.data import DataConfigSchema
-        from spectramr.config.schemas.logging import LoggingConfigSchema
-        from spectramr.config.schemas.metrics import MetricsConfigSchema
-        from spectramr.config.schemas.model import ModelConfigSchema
-        from spectramr.config.schemas.optimization import OptimizationConfigSchema
-        from spectramr.config.settings import TrainingSettings
-        from spectramr.infrastructure.training.builders.infrastructure_builder import (
-            InfrastructureBuilder,
-        )
-
-        settings = TrainingSettings(
-            model=ModelConfigSchema(),
-            data=DataConfigSchema(),
-            optimization=OptimizationConfigSchema(),
-            logging=LoggingConfigSchema(),
-            metrics=MetricsConfigSchema(compute_hfen=True),
-        )
-        builder = InfrastructureBuilder(config=settings, device="cpu")
-        metrics = builder.build_metrics().build()
-
-        if "hfen" not in metrics:
-            pytest.xfail(
-                reason="CRITICAL BUG: InfrastructureBuilder.build_metrics() only reads "
-                "flags for 6 hardcoded metrics (psnr, ssim, mse, mae, nmse, nrmse). "
-                "All other metric_map entries (30+) are silently unreachable because "
-                "flags.get('compute_hfen', False) always returns False — the flag was "
-                "never added to `flags`.\n"
-                "Fix: Replace flags dict construction with:\n"
-                "  flags = {f: getattr(metrics_cfg, f, False) for f in metric_map}"
             )
 
 
@@ -426,7 +359,10 @@ class TestRegistryMetricsWithoutSchemaFlag:
 
         So the guard moved to what actually matters — REACHABILITY — in
         ``TestEveryRegisteredMetricIsReachable`` below. This test keeps the census
-        visible without pretending it is a gate.
+        visible without pretending it is a gate. A metric some arm lists under
+        ``metrics.compute`` or ``validation.scoring.compute`` is selected by the drain's
+        own target, so it is not an orphan; counting it as one made the census rise
+        exactly as the drain succeeded.
         """
         from spectramr.config.schemas.metrics import MetricsConfigSchema
 
@@ -435,19 +371,33 @@ class TestRegistryMetricsWithoutSchemaFlag:
             for f in MetricsConfigSchema.model_fields
             if f.startswith("compute_")
         }
-        orphans = (
-            _registered_metrics()
-            - schema_metric_suffixes
-            - self.INTENTIONALLY_SCHEMA_EXEMPT
+        orphans = census_orphans(
+            _registered_metrics(),
+            schema_metric_suffixes | self.INTENTIONALLY_SCHEMA_EXEMPT,
+            corpus_selected_metrics(),
         )
         # Recorded, not gated: this number should DROP as the drain proceeds, and
         # an increase is not by itself a defect. A hard bound keeps it from
         # silently exploding while leaving the drain free to move.
         assert len(orphans) <= 160, (
-            f"{len(orphans)} registered metrics have no compute_* flag. That is "
-            "expected (flags are draining to metrics.compute), but the count "
-            "jumped far enough to be worth a look."
+            f"{len(orphans)} registered metrics have no compute_* flag and no arm "
+            "selects them; the count jumped far enough to be worth a look: "
+            f"{sorted(orphans)}"
         )
+
+    def test_the_census_counts_an_unselected_metric_and_not_a_selected_one(self, tmp_path):
+        """Planted: flagless and unselected is counted; listed by an arm, in either home, is not."""
+        (tmp_path / "a.yaml").write_text(
+            "metrics:\n  compute: [psnr, {name: in_metrics}]\n", encoding="utf-8"
+        )
+        (tmp_path / "b.yaml").write_text(
+            "validation:\n  scoring:\n    compute: [in_scoring]\n", encoding="utf-8"
+        )
+        (tmp_path / "c.yaml").write_text("- not a mapping\n", encoding="utf-8")
+        selected = corpus_selected_metrics(tmp_path)
+        assert selected == {"psnr", "in_metrics", "in_scoring"}
+        registered = {"psnr", "in_metrics", "in_scoring", "flagged", "exempt", "orphan"}
+        assert census_orphans(registered, {"flagged", "exempt"}, selected) == {"orphan"}
 
 
 class TestEveryRegisteredMetricIsReachable:

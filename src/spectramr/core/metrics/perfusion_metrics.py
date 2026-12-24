@@ -12,42 +12,16 @@ from __future__ import annotations
 
 import torch
 import torch.nn as nn
+from jaxtyping import Float
 from torch import Tensor
 
 from spectramr.config.schemas.enums import Regime
 from spectramr.core.metrics.registry import register_metric
-
-try:
-    from beartype import beartype
-    from jaxtyping import Float, jaxtyped
-
-    JAXTYPING_AVAILABLE = True
-except ImportError:
-    JAXTYPING_AVAILABLE = False
-
-    def jaxtyped(fn):
-        """jaxtyped.
-
-        Args:
-            fn (Any): Description.
-        Returns:
-            Any: Description.
-        """
-        return fn
-
-    def beartype(fn):
-        """beartype.
-
-        Args:
-            fn (Any): Description.
-        Returns:
-            Any: Description.
-        """
-        return fn
+from spectramr.core.shape_contracts import shape_checked
 
 
-@register_metric("wash_slope", aliases=["WashSlope"], workflows=frozenset({Regime.PERFUSION}))
-class WashSlope(nn.Module):
+@register_metric("wash_slope", workflows=frozenset({Regime.PERFUSION}))
+class WashSlope(nn.Module):  # type: ignore[misc]
     """Wash-in and Wash-out Slope metrics for DCE-MRI.
 
     Measures the rate of contrast agent uptake (wash-in) and
@@ -58,11 +32,6 @@ class WashSlope(nn.Module):
         self,
         temporal_resolution: float = 1.0,  # seconds per frame
     ) -> None:
-        """__init__.
-
-        Args:
-            temporal_resolution (float): Description.
-        """
         super().__init__()
         self.temporal_resolution = temporal_resolution
 
@@ -72,13 +41,12 @@ class WashSlope(nn.Module):
         peak_val = curve[peak_idx]
         return peak_idx.item(), peak_val
 
-    @jaxtyped
-    @beartype
+    @shape_checked
     def forward(
         self,
         dce_curve: Float[Tensor, "batch voxels time"],
         baseline_frames: int = 5,
-    ) -> dict:
+    ) -> dict[str, Tensor]:
         """Compute wash-in and wash-out slopes.
 
         Args:
@@ -88,19 +56,9 @@ class WashSlope(nn.Module):
         Returns:
             Dictionary with wash_in_slope, wash_out_slope, peak_enhancement
 
-        forward method for WashSlope.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            dce_curve (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            baseline_frames (int): Expected input tensor.
-
         Returns:
             dict: Dictionary containing tensor outputs.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """
         B, V, T = dce_curve.shape
 
         # Baseline
@@ -112,40 +70,30 @@ class WashSlope(nn.Module):
         # Find peak (per voxel)
         peak_vals, peak_times = enhancement.max(dim=-1)
 
-        # Wash-in slope (baseline to peak)
-        wash_in_slopes = []
-        wash_out_slopes = []
+        # Frames from baseline to peak and from peak to the end; a voxel with none has slope 0.
+        # The duration is formed in float64 and then cast, as the per-voxel Python product was.
+        rise = peak_times - baseline_frames
+        fall = (T - 1) - peak_times
 
-        for b in range(B):
-            for v in range(V):
-                peak_t = peak_times[b, v].item()
-                peak_v = peak_vals[b, v]
+        def slope(delta: Tensor, frames: Tensor) -> Tensor:
+            # Divide in at least float32: a half-precision divisor rounds 25.9 s to 26.
+            wide = torch.promote_types(delta.dtype, torch.float32)
+            seconds = (frames.clamp_min(1).double() * self.temporal_resolution).to(wide)
+            rate = (delta.to(wide) / seconds).to(delta.dtype)
+            return torch.where(frames > 0, rate, torch.zeros_like(delta))
 
-                # Wash-in: from baseline to peak
-                if peak_t > baseline_frames:
-                    wash_in = peak_v / ((peak_t - baseline_frames) * self.temporal_resolution)
-                else:
-                    wash_in = torch.tensor(0.0, device=dce_curve.device)
-
-                # Wash-out: from peak to end
-                if peak_t < T - 1:
-                    end_val = enhancement[b, v, -1]
-                    wash_out = (end_val - peak_v) / ((T - 1 - peak_t) * self.temporal_resolution)
-                else:
-                    wash_out = torch.tensor(0.0, device=dce_curve.device)
-
-                wash_in_slopes.append(wash_in)
-                wash_out_slopes.append(wash_out)
+        wash_in = slope(peak_vals, rise)
+        wash_out = slope(enhancement[..., -1] - peak_vals, fall)
 
         return {
-            "wash_in_slope": torch.stack(wash_in_slopes).mean(),
-            "wash_out_slope": torch.stack(wash_out_slopes).mean(),
+            "wash_in_slope": wash_in.mean(),
+            "wash_out_slope": wash_out.mean(),
             "peak_enhancement": peak_vals.mean(),
         }
 
 
-@register_metric("ktrans", aliases=["ToftsModel"], workflows=frozenset({Regime.PERFUSION}))
-class ToftsModel(nn.Module):
+@register_metric("ktrans", workflows=frozenset({Regime.PERFUSION}))
+class ToftsModel(nn.Module):  # type: ignore[misc]
     """Extended Tofts Model for DCE-MRI pharmacokinetics.
 
     Estimates K-trans (transfer constant) and Ve (extracellular volume fraction).
@@ -166,12 +114,6 @@ class ToftsModel(nn.Module):
         temporal_resolution: float = 1.0,
         fit_iterations: int = 100,
     ) -> None:
-        """__init__.
-
-        Args:
-            temporal_resolution (float): Description.
-            fit_iterations (int): Description.
-        """
         super().__init__()
         self.temporal_resolution = temporal_resolution
         self.fit_iterations = fit_iterations
@@ -202,13 +144,12 @@ class ToftsModel(nn.Module):
         aif = dose * (g1 + g2 + exp_term)
         return aif.clamp(min=0.0)
 
-    @jaxtyped
-    @beartype
+    @shape_checked
     def forward(
         self,
         tissue_curve: Float[Tensor, "batch time"],
-        aif: Float[Tensor, time] | None = None,
-    ) -> dict:
+        aif: Float[Tensor, "time"] | None = None,  # type: ignore[name-defined]  # noqa: UP037, F821
+    ) -> dict[str, Tensor]:
         """Fit Tofts model to tissue curve.
 
         Args:
@@ -218,19 +159,9 @@ class ToftsModel(nn.Module):
         Returns:
             Dictionary with Ktrans, Ve, Kep, and fit quality
 
-        forward method for ToftsModel.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            tissue_curve (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            aif (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
         Returns:
             dict: Dictionary containing tensor outputs.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """
         B, T = tissue_curve.shape
         device = tissue_curve.device
 
@@ -281,8 +212,8 @@ class ToftsModel(nn.Module):
         }
 
 
-@register_metric("bat", aliases=["BAT"], workflows=frozenset({Regime.PERFUSION}))
-class BAT(nn.Module):
+@register_metric("bat", workflows=frozenset({Regime.PERFUSION}))
+class BAT(nn.Module):  # type: ignore[misc]
     """Bolus Arrival Time (BAT) estimation.
 
     Detects when contrast agent first arrives at tissue.
@@ -292,22 +223,16 @@ class BAT(nn.Module):
         self,
         threshold_factor: float = 2.0,  # Multiples of baseline std
     ) -> None:
-        """__init__.
-
-        Args:
-            threshold_factor (float): Description.
-        """
         super().__init__()
         self.threshold_factor = threshold_factor
 
-    @jaxtyped
-    @beartype
+    @shape_checked
     def forward(
         self,
         dce_curve: Float[Tensor, "batch time"],
         baseline_frames: int = 5,
         temporal_resolution: float = 1.0,
-    ) -> Float[Tensor, batch]:
+    ) -> Float[Tensor, "batch"]:  # type: ignore[name-defined]  # noqa: UP037, F821
         """Estimate bolus arrival time.
 
         Args:
@@ -317,21 +242,7 @@ class BAT(nn.Module):
 
         Returns:
             BAT in seconds for each curve
-
-        forward method for BAT.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            dce_curve (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            baseline_frames (int): Expected input tensor.
-            temporal_resolution (float): Expected input tensor.
-
-        Returns:
-            Float[Tensor, batch]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """
         B, T = dce_curve.shape
         device = dce_curve.device
 
@@ -363,18 +274,16 @@ class BAT(nn.Module):
 # trusted it (#607).
 @register_metric(
     "negative_voxels",
-    aliases=["NegativeVoxelCount"],
     requires_reference=False,
     workflows=frozenset({Regime.PERFUSION}),
 )
-class NegativeVoxelCount(nn.Module):
+class NegativeVoxelCount(nn.Module):  # type: ignore[misc]
     """Count of negative voxels in perfusion maps.
 
     Negative values in CBF/CBV maps indicate fitting errors or artifacts.
     """
 
-    @jaxtyped
-    @beartype
+    @shape_checked
     def forward(
         self,
         perfusion_map: Float[Tensor, "batch channels height width"],
@@ -383,27 +292,15 @@ class NegativeVoxelCount(nn.Module):
 
         Returns:
             Percentage of negative voxels (lower is better)
-
-        forward method for NegativeVoxelCount.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            perfusion_map (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Float[Tensor, '']: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """
         negative_count = (perfusion_map < 0).float().sum()
         total_count = perfusion_map.numel()
 
         return (negative_count / total_count) * 100.0
 
 
-@register_metric("cbf_rmse", aliases=["CBFRMSE"], workflows=frozenset({Regime.PERFUSION}))
-class CBFRMSE(nn.Module):
+@register_metric("cbf_rmse", workflows=frozenset({Regime.PERFUSION}))
+class CBFRMSE(nn.Module):  # type: ignore[misc]
     """RMSE of cerebral blood flow maps (ASL / DSC), lower is better."""
 
     def forward(self, cbf_pred: Tensor, cbf_target: Tensor) -> Tensor:
@@ -411,8 +308,8 @@ class CBFRMSE(nn.Module):
         return torch.sqrt(torch.mean((cbf_pred - cbf_target) ** 2))
 
 
-@register_metric("att_mae", aliases=["ATTMae"], workflows=frozenset({Regime.PERFUSION}))
-class ATTMae(nn.Module):
+@register_metric("att_mae", workflows=frozenset({Regime.PERFUSION}))
+class ATTMae(nn.Module):  # type: ignore[misc]
     """Mean-absolute error of arterial transit time (ASL), lower is better."""
 
     def forward(self, att_pred: Tensor, att_target: Tensor) -> Tensor:

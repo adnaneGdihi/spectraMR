@@ -11,6 +11,7 @@ Subcommands:
 - ``regulatory verify`` — re-run the certificate gates from a bundle
   (without re-training) to confirm reproducibility.
 - ``regulatory status`` — print eligibility + missing gates.
+- ``regulatory badge`` — build the badge from ``manifest.certificates`` of a calibrated checkpoint.
 
 The implementation is deliberately thin: it composes the existing
 ``ValidationBadge``, ``ProvenanceManifest``, and ``ReaderStudyReport``
@@ -110,6 +111,30 @@ def _cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_badge(args: argparse.Namespace) -> int:
+    """Build the validation badge from ``manifest.certificates`` of a calibrated checkpoint."""
+    from spectramr.infrastructure.checkpointing.restore import read_certificates_section
+    from spectramr.infrastructure.reporting.validation_badge import (
+        PRODUCIBLE_GATES,
+        ValidationBadge,
+        require_producible_gates,
+    )
+
+    checkpoint = Path(args.checkpoint)
+    if not checkpoint.is_file():
+        logger.error("checkpoint not found: %s", checkpoint)
+        return 2
+    gates = tuple(args.gates) if args.gates else PRODUCIBLE_GATES
+    require_producible_gates(gates)
+    badge = ValidationBadge.from_manifest_certificates(
+        read_certificates_section(checkpoint), required_gates=gates
+    )
+    if args.out:
+        badge.write(args.out)
+    print(badge.to_json())
+    return 0 if badge.eligible else 1
+
+
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     sub = parser.add_subparsers(dest="cmd", required=True)
     p_bundle = sub.add_parser("bundle", help="Bundle artefacts into a zip")
@@ -120,6 +145,12 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     p_verify = sub.add_parser("verify", help="Re-verify gates from a bundle")
     p_verify.add_argument("--bundle-path", required=True)
     p_verify.set_defaults(func=_cmd_verify)
+
+    p_badge = sub.add_parser("badge", help="Validation badge from a checkpoint's certificates")
+    p_badge.add_argument("--checkpoint", required=True)
+    p_badge.add_argument("--gates", nargs="+", default=None, help="Required gates (default: all producible)")
+    p_badge.add_argument("--out", default=None, help="Write the badge JSON here")
+    p_badge.set_defaults(func=_cmd_badge)
 
     p_status = sub.add_parser("status", help="Print eligibility from a badge JSON")
     p_status.add_argument("--badge-path", required=True)

@@ -19,6 +19,7 @@ from __future__ import annotations
 import logging
 
 import numpy as np
+import spectramr_io
 import torch
 from scipy import ndimage, signal
 
@@ -58,6 +59,13 @@ def _warn_once(package: str, metric: str) -> None:
         )
 
 
+def _gaussian(x: np.ndarray, sigma: float) -> np.ndarray:
+    x = np.ascontiguousarray(x)
+    out = np.empty_like(x)
+    spectramr_io.gaussian_filter_into(x, out, (sigma,) * x.ndim)
+    return out
+
+
 def visual_information_fidelity(
     pred: np.ndarray, target: np.ndarray, *, data_range: float = 1.0
 ) -> float:
@@ -75,11 +83,11 @@ def visual_information_fidelity(
     info_ref = 0.0
     info_dist = 0.0
     for sigma in (1.0, 2.0, 4.0, 8.0):
-        mu_t = ndimage.gaussian_filter(t, sigma)
-        mu_p = ndimage.gaussian_filter(p, sigma)
-        var_t = ndimage.gaussian_filter(t * t, sigma) - mu_t * mu_t
-        var_p = ndimage.gaussian_filter(p * p, sigma) - mu_p * mu_p
-        cov = ndimage.gaussian_filter(t * p, sigma) - mu_t * mu_p
+        mu_t = _gaussian(t, sigma)
+        mu_p = _gaussian(p, sigma)
+        var_t = _gaussian(t * t, sigma) - mu_t * mu_t
+        var_p = _gaussian(p * p, sigma) - mu_p * mu_p
+        cov = _gaussian(t * p, sigma) - mu_t * mu_p
         g = cov / var_t.clip(min=1e-10)
         sv_sq = (var_p - g * cov).clip(min=0)
         info_ref += float(np.log2(1 + var_t / sigma_n2).sum())

@@ -284,7 +284,7 @@ class TestLookahead:
         )
 
         model = nn.Linear(4, 2)
-        cfg = OptimizationConfigSchema(optimizer_type="sgd")
+        cfg = OptimizationConfigSchema(optimizer={"type": "sgd"})
         opt = build_optimizer_from_spec(resolve_optimizer_spec(cfg, model=model), model)
         assert not isinstance(opt, Lookahead)
 

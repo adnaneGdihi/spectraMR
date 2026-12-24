@@ -22,6 +22,8 @@ import math
 import torch
 import torch.nn as nn
 
+from spectramr.core.seeding import generator_from_seed
+
 logger = logging.getLogger(__name__)
 
 
@@ -150,7 +152,7 @@ class VirtualFiducial(nn.Module):
         ``voxel_mm`` is the SAMPLING grid; ``effective_voxel_mm`` is the
         resolution the marker must remain visible at. These differ whenever a
         volume has been resampled onto a finer grid than the scanner resolved,
-        which is exactly the ULF→HF case: ``preprocess_ulf_paired.py`` puts the
+        which is exactly the ULF→HF case: the ULF paired preprocessing put the
         64mT volume on the 3T grid, so ``voxel_mm`` is 0.22-0.49 mm while the
         64mT scanner actually resolved 1.6-1.7 mm in-plane. Sizing the marker
         against the grid rather than the effective resolution makes it 3-7x too
@@ -259,7 +261,7 @@ class VirtualFiducial(nn.Module):
         centres = [c.reshape(-1) for c in torch.meshgrid(*axes, indexing="ij")]
 
         if jitter > 0.0:
-            g = torch.Generator().manual_seed(seed)
+            g = generator_from_seed(seed)
             centres = [
                 (c + (torch.rand(c.shape, generator=g) - 0.5) * (2.0 * jitter * sp)).clamp(
                     0.0, float(n) - 1.0
@@ -295,19 +297,6 @@ class VirtualFiducial(nn.Module):
 
         Returns:
             Complex tensor [B, 1, H, W].
-
-        forward method for VirtualFiducial.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            batch_size (int): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
         """
         return self.grid.expand(batch_size, *([-1] * (self.grid.ndim - 1)))
 
@@ -381,19 +370,6 @@ class MotionTrajectory(nn.Module):
 
         Returns:
             Motion parameters [B, 3, N_lines].
-
-        forward method for MotionTrajectory.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            batch_size (int): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
         """
         return self.theta.expand(batch_size, -1, -1)
 

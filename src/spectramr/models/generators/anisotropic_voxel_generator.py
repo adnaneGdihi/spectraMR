@@ -34,16 +34,6 @@ class AnisotropicConv3D(nn.Module):
         padding: tuple[int, int, int] = (1, 1, 1),
         anisotropic_factor: float = 1.0,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            kernel_size (tuple[int, int, int]): Description.
-            stride (tuple[int, int, int]): Description.
-            padding (tuple[int, int, int]): Description.
-            anisotropic_factor (float): Description.
-        """
         super().__init__()
         self.anisotropic_factor = anisotropic_factor
 
@@ -85,12 +75,6 @@ class AnisotropicUpsample3D(nn.Module):
         scale_factor: tuple[float, float, float] = (1.0, 2.0, 2.0),
         mode: str = "trilinear",
     ):
-        """__init__.
-
-        Args:
-            scale_factor (tuple[float, float, float]): Description.
-            mode (str): Description.
-        """
         super().__init__()
         self.scale_factor = scale_factor
         self.mode = mode
@@ -130,16 +114,6 @@ class AnisotropicVoxelGenerator(nn.Module, IGenerator):
         anisotropic_factor: float = 5.0,  # Typical slice thickness / in-plane resolution ratio
         dropout: float = 0.1,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            base_channels (int): Description.
-            num_levels (int): Description.
-            anisotropic_factor (float): Description.
-            dropout (float): Description.
-        """
         super().__init__()
 
         self.in_channels = in_channels
@@ -222,6 +196,7 @@ class AnisotropicVoxelGenerator(nn.Module, IGenerator):
         """
         # Initial 2D processing of input slices
         b, c, d, h, w = x.shape
+        # Depth-second by contract: this 3-D network owns an NCDHW interior (forward docstring).
         x_2d = x.permute(0, 2, 1, 3, 4).contiguous()  # (B, D, C, H, W)
         x_2d = x_2d.view(b * d, c, h, w)  # (B*D, C, H, W)
 
@@ -260,11 +235,6 @@ class AnisotropicVoxelGenerator(nn.Module, IGenerator):
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "anisotropic_voxel_generator"
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:

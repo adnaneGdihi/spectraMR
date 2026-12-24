@@ -38,6 +38,7 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from torch import nn  # noqa: E402
+from tests.fixtures.run_losses import director_losses  # noqa: E402
 
 
 class _Constant(nn.Module):
@@ -77,7 +78,12 @@ def _settings(losses: dict):
             "data": {"dataset_type": "synthetic"},
             "optimization": {},
             "logging": {},
-            "losses": {"output_domain": "image", **losses},
+            # ``lambda_reconstruction`` declared so the 5.0 stand-in below trains (#2280).
+            "losses": {
+                "output_domain": "image",
+                "reconstruction": {"lambda_reconstruction": 1.0},
+                **losses,
+            },
         }
     )
 
@@ -91,7 +97,7 @@ def _gan_settings():
     """
     return _settings(
         {
-            "image_losses": [{"name": "mse", "weight": 1.0}, {"name": "l1", "weight": 10.0}],
+            "image_losses": [{"name": "l2", "weight": 1.0}, {"name": "l1", "weight": 10.0}],
             "gan": {
                 "enable_adversarial": True,
                 "lambda_adv": 1.0,
@@ -114,7 +120,7 @@ def _perceptual_settings():
     return _settings(
         {
             "image_losses": [
-                {"name": "mse", "weight": 1.0},
+                {"name": "l2", "weight": 1.0},
                 {"name": "perceptual", "weight": 3.7, "enabled": True},
             ]
         }
@@ -124,7 +130,7 @@ def _perceptual_settings():
 def _computer(settings):
     from spectramr.models.losses.computers import UnifiedGANLossComputer
 
-    computer = UnifiedGANLossComputer(config=settings, device=torch.device("cpu"))
+    computer = UnifiedGANLossComputer(config=settings, device=torch.device("cpu"), losses=director_losses(settings))
     # Stand-ins with known values. The WEIGHTS stay the config's real ones --
     # only the loss magnitudes are pinned, so the arithmetic below is checkable.
     computer.reconstruction_loss_fn = _Constant(5.0)
@@ -144,8 +150,8 @@ def _pred_and_target():
 def test_the_warmup_gate_is_what_hid_this():
     """Below ``warmup_iterations`` the adversarial block is skipped entirely."""
     computer = _computer(_gan_settings())
-    assert computer._get_loss_weight("adversarial", 0, 0) == 0.0
-    assert computer._get_loss_weight("adversarial", 0, 5000) > 0.0
+    assert computer._get_loss_weight("adversarial", 0, iteration=0) == 0.0
+    assert computer._get_loss_weight("adversarial", 0, iteration=5000) > 0.0
 
 
 def test_perceptual_resolves_to_the_declared_non_default_weight():
@@ -153,8 +159,8 @@ def test_perceptual_resolves_to_the_declared_non_default_weight():
 
     computer = _computer(_perceptual_settings())
     assert "perceptual" in LEGACY_WARMUP_LOSSES
-    assert computer._get_loss_weight("perceptual", 0, 0) == 0.0
-    assert computer._get_loss_weight("perceptual", 0, 5000) == pytest.approx(3.7)
+    assert computer._get_loss_weight("perceptual", 0, iteration=0) == 0.0
+    assert computer._get_loss_weight("perceptual", 0, iteration=5000) == pytest.approx(3.7)
 
 
 # --------------------------------------------------------------------------
@@ -186,19 +192,22 @@ def test_the_library_total_is_added_exactly_once():
     )
 
     library_total = float(output.components["g_total_loss"])
-    # ``reconstruction`` is the only term the stack owns here: weight 1.0 on a
-    # stand-in pinned at 5.0.
-    assert float(output.total) == pytest.approx(5.0 + library_total, rel=1e-5)
+    # The declared ``l1`` at 10.0 owns the pixel L1, so the umbrella stand-in does not
+    # run; the library owns only the critic terms.
+    assert "reconstruction" not in output.components
+    stacked = 10.0 * float(output.components["l1"])
+    assert float(output.total) == pytest.approx(stacked + library_total, rel=1e-5)
 
-    # Falsify the double-count directly: the sub-terms are non-trivial, so a
-    # total that had summed them too would be strictly larger.
-    assert float(output.components["l1_loss"]) > 0.0
-    subterm_sum = float(output.components["l1_loss"]) + float(output.components["g_adv_loss"])
-    assert library_total == pytest.approx(subterm_sum, rel=1e-5)
-    assert float(output.total) != pytest.approx(5.0 + library_total + subterm_sum, rel=1e-5)
+    # Falsify the double-count directly: a total that had summed the sub-term too
+    # would differ by it.
+    assert "l1_loss" not in output.components, "the library computed l1 a second time"
+    assert library_total == pytest.approx(float(output.components["g_adv_loss"]), rel=1e-5)
+    assert float(output.components["g_adv_loss"]) != 0.0
 
 
-def test_discriminator_terms_are_reported_but_never_summed_into_the_generator_total():
+def test_compute_runs_no_discriminator_objective():
+    """The critic objective (and its gradient penalty) has its own step; a G step
+    computing it for reporting only paid a create_graph penalty every step."""
     computer = _computer(_gan_settings())
     pred, target = _pred_and_target()
 
@@ -206,13 +215,8 @@ def test_discriminator_terms_are_reported_but_never_summed_into_the_generator_to
         pred=pred, target=target, epoch=0, iteration=5000, discriminator=_TinyCritic()
     )
 
-    assert "d_d_total_loss" in output.components, "still reported"
-    assert "d_d_total_loss" in output.metrics
-    assert float(output.components["d_d_total_loss"]) > 0.0
-    # ...and absent from the total, which is what backward() runs on for G.
-    assert float(output.total) == pytest.approx(
-        5.0 + float(output.components["g_total_loss"]), rel=1e-5
-    )
+    assert not any(k.startswith("d_") for k in output.components)
+    assert output.metrics == {}
 
 
 def test_the_total_stays_grad_connected():
@@ -245,9 +249,10 @@ def test_a_tensor_adversarial_result_is_weighted_once_under_the_shared_key():
     # The name ``compute_generator_loss`` already used. ``adv_generator`` had no
     # ``lambda_adv_generator`` schema field, so the stack raised on it.
     assert "adv_generator" not in output.components
-    lambda_adv = computer._get_loss_weight("adversarial", 0, 5000)
+    lambda_adv = computer._get_loss_weight("adversarial", 0, iteration=5000)
     assert float(output.components["adversarial"]) == pytest.approx(4.0 * lambda_adv)
-    assert float(output.total) == pytest.approx(5.0 + 4.0 * lambda_adv, rel=1e-5)
+    stacked = 10.0 * float(output.components["l1"])
+    assert float(output.total) == pytest.approx(stacked + 4.0 * lambda_adv, rel=1e-5)
 
 
 # --------------------------------------------------------------------------

@@ -28,7 +28,7 @@ def test_storage_bytes_convention():
 
 def test_registry_metrics():
     net = _net()
-    size = MetricsRegistry.get("model_size")(model=net, weight_bits=8)
+    size = MetricsRegistry.get("model_size_mb")(model=net, weight_bits=8)
     assert size == pytest.approx(model_storage_bytes(net, weight_bits=8) / 2**20)
     ratio = MetricsRegistry.get("compression_ratio")(model=net, weight_bits=8)
     assert ratio == pytest.approx(

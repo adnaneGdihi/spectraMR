@@ -44,25 +44,6 @@ class Swish(nn.Module):
     """Swish activation function: x * sigmoid(x)"""
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for Swish.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return swish_jit(x)
 
 
@@ -70,25 +51,6 @@ class Mish(nn.Module):
     """Mish activation function: x * tanh(softplus(x))"""
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for Mish.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return mish_jit(x)
 
 
@@ -104,12 +66,6 @@ class ComplexActivation(nn.Module):
     """
 
     def __init__(self, channels: int, bias_init: float = 0.0):
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            bias_init (float): Description.
-        """
         super().__init__()
         self.bias = nn.Parameter(torch.full((1, channels, 1, 1), bias_init))
 

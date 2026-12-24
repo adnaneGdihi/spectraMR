@@ -9,7 +9,7 @@ from spectramr.models.generators.b0_hypernetwork import B0ConditionedGenerator, 
 
 
 def _gen(**kw) -> B0ConditionedGenerator:
-    return B0ConditionedGenerator(1, 1, ngf=8, n_blocks=1, hidden_dim=32, **kw)
+    return B0ConditionedGenerator(1, 1, ngf=8, num_blocks=1, hidden_dim=32, **kw)
 
 
 def test_gradient_reaches_hypernetwork_from_loss() -> None:
@@ -41,10 +41,10 @@ def test_field_count_mismatch_raises() -> None:
 
 
 def test_out_of_range_generated_tensor_count_raises() -> None:
-    with pytest.raises(ValueError, match="n_generated_tensors"):
-        _gen(n_generated_tensors=0)
-    with pytest.raises(ValueError, match="n_generated_tensors"):
-        _gen(n_generated_tensors=10_000)
+    with pytest.raises(ValueError, match="num_generated_tensors"):
+        _gen(num_generated_tensors=0)
+    with pytest.raises(ValueError, match="num_generated_tensors"):
+        _gen(num_generated_tensors=10_000)
 
 
 def test_template_length_mismatch_raises() -> None:
@@ -54,7 +54,7 @@ def test_template_length_mismatch_raises() -> None:
 
 
 def test_reverse_swaps_channels_and_keeps_architecture() -> None:
-    gen = B0ConditionedGenerator(2, 1, ngf=8, n_blocks=1, hidden_dim=32)
+    gen = B0ConditionedGenerator(2, 1, ngf=8, num_blocks=1, hidden_dim=32)
     rev = gen.reverse(1, 2)
     assert (rev.in_channels, rev.out_channels) == (1, 2)
     assert rev._cfg == gen._cfg

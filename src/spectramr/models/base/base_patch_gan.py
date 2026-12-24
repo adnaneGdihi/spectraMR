@@ -32,14 +32,6 @@ class BasePatchGAN(nn.Module, ABC):
         norm_layer: type | None = None,
         **kwargs: Any,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            features (tuple[int, ...]): Description.
-            n_layers (int): Description.
-            norm_layer (Optional[type]): Description.
-        """
         super().__init__()
 
         self.in_channels = in_channels
@@ -104,20 +96,7 @@ class BasePatchGAN(nn.Module, ABC):
             x: Input tensor
 
         Returns:
-            Discriminator output
-
-        forward method for BasePatchGAN.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Discriminator output"""
         for layer in self.layers:
             x = layer(x)
         return x

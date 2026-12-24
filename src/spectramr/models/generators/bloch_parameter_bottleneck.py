@@ -59,7 +59,7 @@ References
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 import torch.nn as nn
@@ -164,6 +164,9 @@ class BlochParameterBottleneckGenerator(nn.Module):
       forwarded into ``last_acquisition_params`` so the strategy can
       look up per-sample acquisition metadata externally.
     """
+
+    #: The keys of ``last_tissue_params``; the DECLARE witness of a test-time objective reads it.
+    TISSUE_PARAM_KEYS: ClassVar[tuple[str, ...]] = ("rho", "t1", "t2")
 
     def __init__(
         self,

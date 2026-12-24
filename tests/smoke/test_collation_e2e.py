@@ -19,7 +19,7 @@ class TestDataLoaderWithCollation:
     """Test that config-driven collation is applied to actual data loaders."""
 
     def test_dataloader_builder_respects_collation_config(self, tmp_path):
-        """DataLoaderBuilder should use collation from config"""
+        """The config carries the declared collation strategy."""
         config_yaml = f"""config_version: '{CANONICAL_CONFIG_VERSION}'
 data:
   dataset_type: "kspace"
@@ -119,4 +119,4 @@ model:
         # Verify all configs are independent
         assert loaded_configs[0].data.collation.strategy == "image"
         assert loaded_configs[1].data.collation.strategy == "robust"
-        assert loaded_configs[2].data.collation.strategy == "universal"
+        assert loaded_configs[2].data.collation.strategy == "physics"

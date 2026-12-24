@@ -27,7 +27,7 @@ pytestmark = pytest.mark.physics
     ],
 )
 def test_projection_recovers_exact_signal(m0, t1, t2):
-    proj = BlochManifoldProjector(n_inner_iterations=40)
+    proj = BlochManifoldProjector(num_inner_iterations=40)
     bank = proj._bloch_signal_bank(
         torch.tensor([[m0]]), torch.tensor([[t1]]), torch.tensor([[t2]])
     )  # [1, K]
@@ -42,7 +42,7 @@ def test_projection_recovers_exact_signal(m0, t1, t2):
 
 
 def test_manifold_residual_collapses_on_exact_signal():
-    proj = BlochManifoldProjector(n_inner_iterations=40)
+    proj = BlochManifoldProjector(num_inner_iterations=40)
     # A small grid of on-manifold voxels.
     k = proj.flip_angles_rad.numel()
     m0 = torch.tensor([[1.0], [1.2], [0.9], [1.1]])
@@ -57,7 +57,7 @@ def test_manifold_residual_collapses_on_exact_signal():
 
 def test_recovered_t1_correlates_with_truth():
     """Across a sweep, recovered T1 should track the generating T1 monotonically."""
-    proj = BlochManifoldProjector(n_inner_iterations=50)
+    proj = BlochManifoldProjector(num_inner_iterations=50)
     true_t1 = torch.tensor([[600.0], [900.0], [1200.0], [1600.0], [2200.0]])
     m0 = torch.full_like(true_t1, 1.0)
     t2 = torch.full_like(true_t1, 60.0)

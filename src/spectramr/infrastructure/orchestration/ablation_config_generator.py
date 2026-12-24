@@ -9,11 +9,15 @@ from __future__ import annotations
 import copy
 import itertools
 import logging
+import re
 from pathlib import Path
 from typing import Any, Literal
 
 from spectramr.config.io import read_yaml_dict, write_yaml_dict
 from spectramr.config.schemas.campaign import AblationAxisSchema
+from spectramr.config.schemas.renames import canonical_override_path
+from spectramr.core.seeding import SeedPlan
+from spectramr.infrastructure.hpo.dotted_override import canonicalise_path_in
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +48,7 @@ class AblationConfigGenerator:
             output_dir: Directory to write generated configs.
             mode: 'grid' for full factorial, 'random' for random sampling.
             n_random_samples: Number of samples for random mode.
-            seed: Random seed for random mode.
+            seed: Master of the ``ablation_axes`` stream for random mode (the design is fixed by it).
 
         Returns:
             List of paths to generated config files.
@@ -64,15 +68,13 @@ class AblationConfigGenerator:
 
         # Validate all axis paths exist in base config
         for axis in axes:
-            _get_nested(base_config, axis.config_path)
+            _get_nested(base_config, canonicalise_path_in(base_config, axis.config_path))
 
         # Generate parameter combinations
         if mode == "grid":
             combinations = list(itertools.product(*[a.values for a in axes]))
         elif mode == "random":
-            import numpy as np
-
-            rng = np.random.default_rng(seed)
+            rng = SeedPlan(master=seed).numpy_generator("ablation_axes")
             all_combos = list(itertools.product(*[a.values for a in axes]))
             n = min(n_random_samples, len(all_combos))
             indices = rng.choice(len(all_combos), size=n, replace=False)
@@ -94,7 +96,7 @@ class AblationConfigGenerator:
             # Apply each axis value
             suffix_parts = []
             for axis, value in zip(axes, combo, strict=True):
-                _set_nested(config, axis.config_path, value)
+                _set_nested(config, canonical_override_path(axis.config_path), value)
                 # Build a readable suffix
                 label = axis.label or axis.config_path.rsplit(".", maxsplit=1)[-1]
                 suffix_parts.append(f"{label}={value}")
@@ -164,48 +166,97 @@ class AblationConfigGenerator:
 # ── Internal helpers ─────────────────────────────────────────────────
 
 
+_SUBSCRIPT = re.compile(r"\[([^\[\]]*)\]")
+
+
+def _parse_path(dotted_path: str) -> list[tuple[str, Any]]:
+    """Split a path into ``("key", name)``, ``("index", i)`` and ``("name", value)`` steps.
+
+    ``image_losses[1]`` is a key then an index; ``image_losses[name=l1]`` is a key
+    then a name match. Malformed segments raise rather than being read leniently.
+    """
+    steps: list[tuple[str, Any]] = []
+    for segment in dotted_path.split("."):
+        key, bracket, rest = segment.partition("[")
+        if not key or "]" in key:
+            raise ValueError(f"Config path '{dotted_path}': malformed segment '{segment}'")
+        steps.append(("key", key))
+        if not bracket:
+            continue
+        subscripts = _SUBSCRIPT.findall(bracket + rest)
+        if "".join(f"[{t}]" for t in subscripts) != bracket + rest:
+            raise ValueError(f"Config path '{dotted_path}': malformed subscript in '{segment}'")
+        for token in subscripts:
+            if re.fullmatch(r"\d+", token):
+                steps.append(("index", int(token)))
+            elif token.startswith("name=") and len(token) > len("name="):
+                steps.append(("name", token[len("name=") :]))
+            else:
+                raise ValueError(
+                    f"Config path '{dotted_path}': subscript '[{token}]' must be a "
+                    "non-negative index or name=<entry name>"
+                )
+    return steps
+
+
+def _slot(current: Any, step: tuple[str, Any], dotted_path: str) -> tuple[Any, Any]:
+    """Return ``(container, key)`` so that ``container[key]`` is the step's target."""
+    kind, arg = step
+    if kind == "key":
+        if not isinstance(current, dict) or arg not in current:
+            raise KeyError(f"Config path '{dotted_path}' not found: key '{arg}' missing")
+        return current, arg
+    if not isinstance(current, list):
+        raise TypeError(
+            f"Config path '{dotted_path}': a list subscript applies to a list, "
+            f"got {type(current).__name__}"
+        )
+    if kind == "index":
+        if not 0 <= arg < len(current):
+            raise IndexError(
+                f"Config path '{dotted_path}': index {arg} out of range for a list of "
+                f"length {len(current)}"
+            )
+        return current, arg
+    matches = [
+        i for i, entry in enumerate(current) if isinstance(entry, dict) and entry.get("name") == arg
+    ]
+    if len(matches) != 1:
+        raise KeyError(
+            f"Config path '{dotted_path}': name '{arg}' matches {len(matches)} entries, "
+            "expected exactly one"
+        )
+    return current, matches[0]
+
+
 def _get_nested(config: dict, dotted_path: str) -> Any:
-    """Traverse a nested dict using a dotted path.
-
-    Args:
-        config: Nested dictionary.
-        dotted_path: Dot-separated key path (e.g., 'model.model_kwargs.features').
-
-    Returns:
-        Value at the path.
+    """Traverse a nested config by dotted path, with ``[i]`` and ``[name=x]`` list segments.
 
     Raises:
-        KeyError: If any segment is missing.
+        KeyError: A key is missing, or a name matches zero or several entries.
+        IndexError: A list index is out of range.
+        TypeError: A list subscript is applied to a non-list.
+        ValueError: The path is malformed.
     """
-    keys = dotted_path.split(".")
-    current = config
-    for key in keys:
-        if not isinstance(current, dict) or key not in current:
-            raise KeyError(
-                f"Config path '{dotted_path}' not found: "
-                f"key '{key}' missing at level {keys.index(key)}"
-            )
-        current = current[key]
+    current: Any = config
+    for step in _parse_path(dotted_path):
+        container, key = _slot(current, step, dotted_path)
+        current = container[key]
     return current
 
 
 def _set_nested(config: dict, dotted_path: str, value: Any) -> None:
-    """Set a value in a nested dict using a dotted path.
+    """Set the value at a dotted path (same segment grammar as :func:`_get_nested`).
 
-    Args:
-        config: Nested dictionary (mutated in place).
-        dotted_path: Dot-separated key path.
-        value: Value to set.
-
-    Raises:
-        KeyError: If parent keys are missing.
+    The final segment must be a key or an index; a name match addresses an
+    entry, not a value, so it cannot be the target.
     """
-    keys = dotted_path.split(".")
-    current = config
-    for key in keys[:-1]:
-        if not isinstance(current, dict) or key not in current:
-            raise KeyError(
-                f"Config path '{dotted_path}' not found: key '{key}' missing in parent dict"
-            )
-        current = current[key]
-    current[keys[-1]] = value
+    steps = _parse_path(dotted_path)
+    if steps[-1][0] == "name":
+        raise ValueError(f"Config path '{dotted_path}': a name match cannot be the sweep target")
+    current: Any = config
+    for step in steps[:-1]:
+        container, key = _slot(current, step, dotted_path)
+        current = container[key]
+    container, key = _slot(current, steps[-1], dotted_path)
+    container[key] = value

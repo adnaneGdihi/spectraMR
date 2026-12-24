@@ -31,7 +31,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 
-from spectramr.infrastructure.physics.non_cartesian_dc import NonCartesianDataConsistency
+from spectramr.infrastructure.physics.nufft_data_consistency import NonCartesianDataConsistency
 from spectramr.models.blocks.attention_domains import (
     complex_to_interleaved,
     interleaved_to_complex,
@@ -100,7 +100,6 @@ class NCPDNet(GradCheckpointingMixin, nn.Module, IGenerator):
         width: int = 64,
         depth: int = 4,
         step_size: float = 1.0,
-        **kwargs: Any,
     ):
         super().__init__()
         if in_channels % 2 != 0:

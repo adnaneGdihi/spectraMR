@@ -19,7 +19,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from spectramr.infrastructure.physics.fft_ops import FFTTransformer, fft2c
+from spectramr.infrastructure.physics.fft_ops import fft2c
 
 
 @pytest.fixture(scope="module")
@@ -57,7 +57,6 @@ class TestTheEquivariantImagingObjectiveReachesTheUNet:
         s = EquivariantImagingStrategy.__new__(EquivariantImagingStrategy)
         s.config = cfg
         s.env = SimpleNamespace(generator=generator, config=cfg, losses={})
-        s.fft_transformer = FFTTransformer(device=torch.device("cpu"))
         s.logging_service = None
         s.state = SimpleNamespace(config=cfg)
         s.group_name, s.alpha, s.n_group_samples = "dihedral", 1.0, 1

@@ -90,25 +90,30 @@ class NeuralCacheGenerator(IGenerator, nn.Module):
         self,
         in_channels: int = 2,
         out_channels: int = 2,
-        **kwargs: Any,
+        feature_dim: int = 64,
+        num_layers: int = 8,
+        cache_size: int = 1024,
+        key_value_dim: int = 64,
+        cache_mode: str = CacheMode.OFF.value,
+        cache_pool_size: int = 16,
+        cache_window: int | None = None,
+        spatial_dims: int | None = None,
     ) -> None:
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
 
-        feature_dim = _positive_int("feature_dim", kwargs.get("feature_dim", 64))
-        num_layers = _positive_int("num_layers", kwargs.get("num_layers", 8))
-        cache_size = _positive_int("cache_size", kwargs.get("cache_size", 1024))
-        kv_dim = _positive_int("key_value_dim", kwargs.get("key_value_dim", 64))
-        self.cache_mode = parse_enum_option(
-            CacheMode, kwargs.get("cache_mode", CacheMode.OFF.value), "cache_mode"
-        )
-        self.cache_pool_size = _positive_int("cache_pool_size", kwargs.get("cache_pool_size", 16))
+        feature_dim = _positive_int("feature_dim", feature_dim)
+        num_layers = _positive_int("num_layers", num_layers)
+        cache_size = _positive_int("cache_size", cache_size)
+        kv_dim = _positive_int("key_value_dim", key_value_dim)
+        self.cache_mode = parse_enum_option(CacheMode, cache_mode, "cache_mode")
+        self.cache_pool_size = _positive_int("cache_pool_size", cache_pool_size)
         # How many preceding slices a slice reads; None reads all of them. Capping it at the
         # training window keeps whole-volume validation inside the trained regime.
-        window = kwargs.get("cache_window")
-        self.cache_window = None if window is None else _positive_int("cache_window", window)
-        spatial_dims = kwargs.get("spatial_dims")
+        self.cache_window = (
+            None if cache_window is None else _positive_int("cache_window", cache_window)
+        )
         if self.cache_mode is CacheMode.SEQUENTIAL and spatial_dims != 3:
             raise ValueError(
                 "neural_cache cache_mode='sequential' reads the slice axis, which reaches the "

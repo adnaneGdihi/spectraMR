@@ -330,11 +330,6 @@ class TrellisPipeline(GenerationPipeline):
         }
 
     def _describe_representation_formats(self) -> list[str]:
-        """_describe_representation_formats.
-
-        Returns:
-            list[str]: Description.
-        """
         if isinstance(self.renderer, TrellisGaussianRenderer):
             return ["gaussian"]
         if isinstance(self.renderer, TrellisMeshRenderer):

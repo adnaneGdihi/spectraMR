@@ -6,7 +6,6 @@ a false positive must not abort a real run over a diagnostic.
 
 from __future__ import annotations
 
-import pytest
 import torch
 from torch import nn
 
@@ -14,10 +13,10 @@ from spectramr.infrastructure.training.model_input_contract import (
     STATUS_MATCH,
     STATUS_MISMATCH,
     STATUS_UNRESOLVED,
+    resolve_bare_in_channels,
     resolve_model_in_channels,
     verify_model_input,
 )
-
 
 
 def test_a_declared_in_channels_attribute_wins() -> None:
@@ -298,3 +297,51 @@ def test_the_record_is_json_serialisable() -> None:
     import json
 
     json.dumps(_verdict(torch.randn(1, 16, 8, 8), 16).as_record())
+
+
+class _Generator(nn.Module):
+    """A cold-diffusion-shaped stub: bare measurement 8, backbone 16."""
+
+    in_channels = 8
+    backbone_in_channels = 16
+
+    def __init__(self, concat: bool | None) -> None:
+        super().__init__()
+        if concat is not None:
+            self.expects_smaps_concat = concat
+
+
+def _bare_verdict(tensor, module):
+    return verify_model_input(
+        tensors={"arg.0": tensor},
+        model_input_key="arg.0",
+        in_channels=16,
+        in_channels_source="module.backbone_in_channels",
+        bare_in_channels=resolve_bare_in_channels(module),
+    )
+
+
+def test_the_bare_width_passes_when_the_module_declares_it_concatenates_smaps() -> None:
+    gen = _Generator(concat=True)
+    assert resolve_bare_in_channels(gen) == 8
+    v = _bare_verdict(torch.randn(1, 8, 8, 8), gen)
+    assert v.status == STATUS_MATCH
+    assert v.as_record()["applied"]["bare_in_channels"] == 8
+
+
+def test_the_bare_width_still_fails_without_the_declaration() -> None:
+    for gen in (_Generator(concat=False), _Generator(concat=None)):
+        assert resolve_bare_in_channels(gen) is None
+        assert _bare_verdict(torch.randn(1, 8, 8, 8), gen).status == STATUS_MISMATCH
+
+
+def test_a_wrong_width_still_fails_beside_a_declared_bare_width() -> None:
+    v = _bare_verdict(torch.randn(1, 6, 8, 8), _Generator(concat=True))
+    assert v.status == STATUS_MISMATCH
+    assert "bare 8" in v.detail
+
+
+def test_a_module_whose_widths_agree_has_no_bare_width() -> None:
+    gen = _Generator(concat=True)
+    gen.backbone_in_channels = 8
+    assert resolve_bare_in_channels(gen) is None

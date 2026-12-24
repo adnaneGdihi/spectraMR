@@ -155,3 +155,44 @@ class TestKANAdaptiveDataConsistency:
     def test_trust_map_zero_when_no_forward(self, dc_layer):
         """Buffer stays at zeros until _compute_lambda is called."""
         assert torch.equal(dc_layer._last_trust_stats, torch.zeros(4))
+
+
+def test_log_scaled_must_be_a_bool() -> None:
+    with pytest.raises(TypeError, match="log_scaled"):
+        KANAdaptiveDataConsistency(log_scaled=None)  # type: ignore[arg-type]
+
+
+def test_an_explicit_image_domain_is_not_overridden_by_the_shape_heuristic():
+    """Even real channels matching the measurement look like k-space; ``False`` must win."""
+    torch.manual_seed(0)
+    layer = KANAdaptiveDataConsistency().eval()
+    image = torch.randn(1, 2, 16, 16)
+    measured = torch.randn(1, 2, 16, 16)
+    mask = (torch.rand(1, 1, 16, 16) > 0.5).float()
+    with torch.no_grad():
+        as_image = layer(image, measured, mask, is_kspace_domain=False)
+        inferred = layer(image, measured, mask)
+        as_kspace = layer(image, measured, mask, is_kspace_domain=True)
+    assert torch.allclose(inferred, as_kspace)
+    assert not torch.allclose(as_image, as_kspace)
+
+
+@pytest.mark.parametrize("hw", [(16, 16), (15, 17)], ids=str)
+def test_kan_dc_full_trust_returns_the_sense_combined_image(dc_layer, monkeypatch, hw) -> None:
+    """Same identity as ``AdaptiveDataConsistency``: lambda = 1 gives the SENSE image of y."""
+    from spectramr.infrastructure.physics.fft_ops import fft2c
+
+    torch.manual_seed(0)
+    x = torch.randn(1, 1, *hw, dtype=torch.complex64)
+    smaps = torch.randn(1, 4, *hw, dtype=torch.complex64)
+    smaps = smaps / smaps.abs().pow(2).sum(1, keepdim=True).sqrt()
+    monkeypatch.setattr(dc_layer, "_compute_lambda", lambda y, m: torch.ones(1, 1, *hw))
+    with torch.no_grad():
+        out = dc_layer(
+            torch.zeros_like(x),
+            measured_kspace=fft2c(x * smaps),
+            mask=torch.ones(1, 1, *hw),
+            sensitivity_maps=smaps,
+            is_kspace_domain=False,
+        )
+    assert torch.allclose(out, x, atol=1e-5)

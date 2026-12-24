@@ -129,3 +129,26 @@ def test_calibration_mode_may_declare_a_zero_budget() -> None:
         _subject({"epochs": 0, "max_iterations": 0, "training_mode": "calibration"})
     )
     assert verdict.passed is True and "optimises nothing" in verdict.message
+
+
+def test_the_exemption_follows_the_class_not_the_spelling() -> None:
+    """A dotted path, a bare alias and the mode all resolve to a ``trains_nothing`` class."""
+    dotted = (
+        "spectramr.infrastructure.training.strategies.conformal_calibration_strategy."
+        "ValidationBadgeStrategy"
+    )
+    for training in (
+        {"strategy_class": dotted},
+        {"strategy_class": "calibration"},
+    ):
+        assert training_budget_is_positive(_subject({"epochs": 0, **training})).passed
+
+
+def test_a_trained_or_unresolvable_strategy_still_needs_a_budget() -> None:
+    """``twin_dps`` inherits the diffusion train step; an unknown name is not an exemption."""
+    for training in ({"training_mode": "twin_dps"}, {"training_mode": "not_a_real_mode_xyz"}):
+        assert training_budget_is_positive(_subject({"epochs": 0, **training})).passed is False
+
+
+def test_a_non_string_mode_gets_a_verdict_rather_than_a_crash() -> None:
+    assert training_budget_is_positive(_subject({"training_mode": {"x": 1}, "epochs": 1})).passed

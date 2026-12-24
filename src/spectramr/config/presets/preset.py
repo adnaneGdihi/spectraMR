@@ -3,8 +3,7 @@
 from pathlib import Path
 from typing import Any
 
-import yaml
-
+from spectramr.config.io import load_yaml_strict
 from spectramr.config.schemas.base import CANONICAL_CONFIG_VERSION
 from spectramr.config.settings import TrainingSettings
 
@@ -69,7 +68,7 @@ class ConfigPreset:
             raise FileNotFoundError(f"Preset config file not found: {self.yaml_path}")
 
         with open(self.yaml_path) as f:
-            data = yaml.safe_load(f)
+            data: dict[str, Any] = load_yaml_strict(f)
 
         if data.get("config_version") != self.version:
             raise ValueError(
@@ -109,11 +108,6 @@ class ConfigPreset:
         return TrainingSettings(**config_data)
 
     def __repr__(self) -> str:
-        """__repr__.
-
-        Returns:
-            str: Description.
-        """
         return (
             f"ConfigPreset(name={self.name!r}, category={self.category!r}, "
             f"description={self.description!r})"

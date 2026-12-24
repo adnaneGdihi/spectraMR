@@ -15,39 +15,15 @@ double-counted it.
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 import pytest
 import torch
 
 from spectramr.infrastructure.training.strategies.diffusion import DiffusionTrainingStrategy
 
+from ._pre_dc_stub import pre_dc_strategy as _strategy
+from ._pre_dc_stub import run_pre_dc
+
 _B, _C, _S = 1, 8, 16
-
-
-def _strategy(lam_null: float = 0.0, lam_acquired: float = 0.0):
-    """A strategy stub carrying only what ``_add_pre_dc_fidelity`` reads.
-
-    ``SimpleNamespace``, not ``MagicMock``: a mock's ``__float__`` returns 1.0,
-    so an unset weight would read as enabled and the assertions below would be
-    measuring the wrong term.
-    """
-    from unittest.mock import MagicMock
-
-    strategy = MagicMock(spec=DiffusionTrainingStrategy)
-    strategy._loss_dict_reuse = {}
-    strategy.config = SimpleNamespace(
-        losses=SimpleNamespace(
-            reconstruction=SimpleNamespace(
-                lambda_pre_dc_kspace=lam_null,
-                lambda_pre_dc_acquired=lam_acquired,
-            )
-        ),
-        model=SimpleNamespace(model_kwargs={}),
-    )
-    strategy._unsampled_weight = DiffusionTrainingStrategy._unsampled_weight
-    strategy._acquired_weight = DiffusionTrainingStrategy._acquired_weight
-    return strategy
 
 
 def _half_mask() -> torch.Tensor:
@@ -57,10 +33,8 @@ def _half_mask() -> torch.Tensor:
     return mask
 
 
-def _run(strategy, pre_dc, target, mask):
-    return DiffusionTrainingStrategy._add_pre_dc_fidelity(
-        strategy, torch.zeros(()), (torch.zeros_like(pre_dc), pre_dc), target, mask
-    )
+def _run(strategy, pre_dc, target, mask, base=None):
+    return run_pre_dc(strategy, (torch.zeros_like(pre_dc), pre_dc), target, mask, base=base)
 
 
 class TestTheGradientLandsOnTheAcquiredBins:
@@ -106,18 +80,15 @@ class TestTheGradientLandsOnTheAcquiredBins:
 
 
 class TestItIsOffUntilDeclared:
-    def test_both_weights_zero_is_the_same_object_back(self) -> None:
-        total = torch.zeros(())
+    def test_both_weights_zero_builds_nothing(self) -> None:
         strategy = _strategy()
-        out = DiffusionTrainingStrategy._add_pre_dc_fidelity(
+        terms, inactive = DiffusionTrainingStrategy._pre_dc_fidelity_terms(
             strategy,
-            total,
             (torch.zeros(_B, _C, _S, _S), torch.ones(_B, _C, _S, _S)),
             torch.zeros(_B, _C, _S, _S),
             _half_mask(),
         )
-        assert out is total
-        assert strategy._loss_dict_reuse == {}
+        assert terms == {} and inactive == {}
 
     def test_the_old_term_alone_stamps_only_its_own_key(self) -> None:
         strategy = _strategy(lam_null=0.3)
@@ -148,7 +119,7 @@ class TestAbsentSupportIsReportedNotInferred:
         assert float(strategy._loss_dict_reuse["pre_dc_acquired_l1"]) == 0.0
 
     def test_a_fully_sampled_rung_is_all_acquired(self) -> None:
-        """The mirror of ``_unsampled_weight``'s all-ones -> None contract."""
+        """A rung that keeps every acquired bin scores them all on the rung term."""
         strategy = _strategy(lam_acquired=1.0)
         ones = torch.ones(_B, 1, _S, _S)
         out = _run(strategy, torch.ones(_B, _C, _S, _S), torch.zeros(_B, _C, _S, _S), ones)
@@ -170,6 +141,36 @@ class TestTheColumnIsPromisedExactlyWhenItIsWritten:
         strategy = _strategy(lam_null=lam_null, lam_acquired=lam_acquired)
         keys = DiffusionTrainingStrategy.declared_metric_keys(strategy)
         assert set(keys) == expected
+
+
+class TestAPointMaskReadsItsSupportOffTheTarget:
+    """Without a line axis the acquired lines are read from the target's zero lines."""
+
+    def test_zero_columns_are_left_out_whichever_axis_they_run_along(self) -> None:
+        target = torch.randn(_B, _C, _S, _S)
+        target[..., :3] = 0.0
+        plane = DiffusionTrainingStrategy._written_support_of(target)
+        assert plane.shape == (_B, 1, _S, _S)
+        assert not plane[..., :3].any() and plane[..., 3:].all()
+        rows = DiffusionTrainingStrategy._written_support_of(target.transpose(-1, -2))
+        assert not rows[..., :3, :].any() and rows[..., 3:, :].all()
+
+    def test_a_fully_written_target_is_all_support_and_a_volume_has_none(self) -> None:
+        assert DiffusionTrainingStrategy._written_support_of(torch.randn(_B, _C, _S, _S)).all()
+        assert DiffusionTrainingStrategy._written_support_of(torch.randn(_B, _C, _S, _S, 2)) is None
+        assert DiffusionTrainingStrategy._written_support_of(torch.zeros(_B, _C, _S, _S)).all()
+
+    def test_never_acquired_bins_do_not_dilute_the_unsampled_term(self) -> None:
+        """PLANTED: zero columns, a point mask, a unit error on the written bins only."""
+        target = torch.randn(_B, _C, _S, _S)
+        target[..., :4] = 0.0
+        pre_dc = target.clone()
+        pre_dc[..., 4:] += 1.0
+        mask = torch.zeros(_B, 1, _S, _S)
+        mask[..., ::2, ::2] = 1.0
+        loss = _run(_strategy(lam_null=1.0), pre_dc, target, mask)
+        # Counting the zero columns as unsampled would give 0.75.
+        assert float(loss) == pytest.approx(1.0, rel=1e-5)
 
 
 class TestTheBuilderLeavesItToTheStrategy:
@@ -194,3 +195,56 @@ class TestTheBuilderLeavesItToTheStrategy:
 
         with pytest.raises(pydantic.ValidationError):
             ReconstructionLossesConfig(lambda_pre_dc_acquired=-0.1)
+
+
+class TestAnUnscorableDeclaredTermRaises:
+    """A declared pre-DC weight whose tensors cannot be compared is an error, not a skipped term."""
+
+    def test_a_rank_mismatch_raises(self) -> None:
+        with pytest.raises(ValueError, match="rank"):
+            _run(
+                _strategy(lam_acquired=1.0),
+                torch.randn(_B, _C, _S, _S),
+                torch.randn(_B, _C, _S, _S, 1),
+                _half_mask(),
+            )
+
+    def test_a_spatial_shape_mismatch_raises(self) -> None:
+        with pytest.raises(ValueError, match="differ in shape"):
+            _run(
+                _strategy(lam_null=1.0),
+                torch.randn(_B, _C, _S, _S),
+                torch.randn(_B, _C, _S, _S // 2),
+                _half_mask(),
+            )
+
+    def test_a_channel_mismatch_raises(self) -> None:
+        with pytest.raises(ValueError, match="channels"):
+            _run(
+                _strategy(lam_null=1.0),
+                torch.randn(_B, _C, _S, _S),
+                torch.randn(_B, _C // 2, _S, _S),
+                _half_mask(),
+            )
+
+
+def test_both_pre_dc_terms_are_reported_and_sum_to_the_loss(tmp_path) -> None:
+    from spectramr.core.step0_probe import report_weighted_terms
+    from spectramr.infrastructure.training.gradient_conflict import GradientConflict
+
+    torch.manual_seed(0)
+    model = torch.nn.Module()
+    model.p = torch.nn.Parameter(torch.randn(_B, _C, _S, _S))
+    target = torch.randn(_B, _C, _S, _S)
+    rec = GradientConflict(tmp_path, 1)
+    with rec.step(0):
+        base = model.p.pow(2).mean()
+        report_weighted_terms({"diffusion": (base, 1.0)})  # the computer's stacked total
+        total = _run(_strategy(lam_null=0.5, lam_acquired=0.25), model.p * 1.0, target, _half_mask(), base)
+        rec.after_closure(name="generator", model=model, loss=total, scaler=None, global_step=0)
+    names = {tuple(line.split(",")[2:4]) for line in rec.path.read_text().splitlines()[1:]}
+    assert names == {
+        ("diffusion", "pre_dc_acquired"),
+        ("diffusion", "pre_dc_kspace"),
+        ("pre_dc_kspace", "pre_dc_acquired"),
+    }

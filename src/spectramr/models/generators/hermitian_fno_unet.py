@@ -20,6 +20,26 @@ from spectramr.models.blocks.hermitian_equivariant import HermitianFNOBlock
 from spectramr.models.registry import register_model
 
 
+def _check_global_residual(enabled: bool, in_channels: int, out_channels: int) -> bool:
+    """Refuse a skip connection between tensors that cannot be added."""
+    if not isinstance(enabled, bool):
+        raise TypeError(f"global_residual must be a bool, got {enabled!r}.")
+    if enabled and in_channels != out_channels:
+        raise ValueError(
+            f"global_residual needs in_channels == out_channels, got {in_channels} != {out_channels}."
+        )
+    return enabled
+
+
+def _add_global_residual(out: torch.Tensor, inp: torch.Tensor, enabled: bool) -> torch.Tensor:
+    """Add the input back onto the output when the knob is on; identity otherwise."""
+    if not enabled:
+        return out
+    if out.shape != inp.shape:
+        raise ValueError(f"global_residual: output {tuple(out.shape)} != input {tuple(inp.shape)}.")
+    return out + inp
+
+
 @register_model(
     "hermitian_fno",
     training_mode="reconstruction",
@@ -50,10 +70,18 @@ class HermitianFNO(nn.Module):
         width: int = 32,
         modes: int = 12,
         depth: int = 4,
+        global_residual: bool = False,
+        spectral_init: str = "legacy",
     ) -> None:
         super().__init__()
+        self.global_residual = _check_global_residual(global_residual, in_channels, out_channels)
         self.lift = nn.Conv2d(in_channels, width, kernel_size=1)
-        self.blocks = nn.ModuleList([HermitianFNOBlock(width, modes, modes) for _ in range(depth)])
+        self.blocks = nn.ModuleList(
+            [
+                HermitianFNOBlock(width, modes, modes, spectral_init=spectral_init)
+                for _ in range(depth)
+            ]
+        )
         self.project = nn.Sequential(
             nn.Conv2d(width, width, kernel_size=1),
             nn.GELU(),
@@ -64,7 +92,7 @@ class HermitianFNO(nn.Module):
         h = self.lift(x)
         for block in self.blocks:
             h = block(h)
-        return self.project(h)
+        return _add_global_residual(self.project(h), x, self.global_residual)
 
 
 @register_model(
@@ -94,8 +122,11 @@ class HermitianKSpaceUNet(nn.Module):
         base_width: int = 32,
         modes: int = 12,
         depth: int = 4,
+        global_residual: bool = False,
+        spectral_init: str = "legacy",
     ) -> None:
         super().__init__()
+        self.global_residual = _check_global_residual(global_residual, in_channels, out_channels)
         self.enc1 = nn.Sequential(
             nn.Conv2d(in_channels, base_width, 3, padding=1),
             nn.GELU(),
@@ -104,7 +135,10 @@ class HermitianKSpaceUNet(nn.Module):
         )
         self.down = nn.Conv2d(base_width, 2 * base_width, 2, stride=2)
         self.bottleneck = nn.ModuleList(
-            [HermitianFNOBlock(2 * base_width, modes, modes) for _ in range(depth)]
+            [
+                HermitianFNOBlock(2 * base_width, modes, modes, spectral_init=spectral_init)
+                for _ in range(depth)
+            ]
         )
         self.up = nn.ConvTranspose2d(2 * base_width, base_width, 2, stride=2)
         self.dec1 = nn.Sequential(
@@ -119,7 +153,7 @@ class HermitianKSpaceUNet(nn.Module):
         for block in self.bottleneck:
             b = block(b)
         u = self.up(b)
-        return self.dec1(torch.cat([u, e1], dim=1))
+        return _add_global_residual(self.dec1(torch.cat([u, e1], dim=1)), x, self.global_residual)
 
 
 __all__ = ["HermitianFNO", "HermitianKSpaceUNet"]

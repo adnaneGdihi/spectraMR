@@ -28,6 +28,8 @@ raw ``torch.fft`` here.
 
 from __future__ import annotations
 
+from functools import cached_property
+
 import torch
 
 from .fft_ops import fft2c, ifft2c
@@ -121,10 +123,9 @@ class StructuredCovariance:
         self.eps = eps
         self.rho = rho_grid.clamp_min(0.0) + eps  # [B, 1|C, H, W]
         self.u = u if (u is not None and u.shape[-1] > 0) else None
-        # Working complex dtype. ``fft2c``/``ifft2c`` compute in complex64
-        # internally; we cast their results back to ``_cdtype`` so every
-        # einsum / linalg.solve below sees one consistent dtype (mixing
-        # complex64 and complex128 trips ``torch.linalg.solve``).
+        # Working complex dtype. ``fft2c``/``ifft2c`` follow their input, but ``rho`` enters
+        # them as complex64; results are cast to ``_cdtype`` so every einsum / linalg.solve
+        # below sees one dtype (mixing complex64 and complex128 trips ``torch.linalg.solve``).
         if (
             self.u is not None and self.u.dtype == torch.complex128
         ) or rho_grid.dtype == torch.float64:
@@ -159,19 +160,23 @@ class StructuredCovariance:
             out = out + self._unflatten(uu_v).to(out.dtype)
         return out
 
+    @cached_property
+    def capacitance(self) -> torch.Tensor | None:
+        r"""``M = I_r + U^H A^{-1} U`` (``[B, r, r]``), which ``solve`` and ``logdet`` both need."""
+        if self.u is None:
+            return None
+        r = self.u.shape[-1]
+        m = torch.einsum("bnr,bns->brs", self.u.conj(), self._apply_solve_diag_cols(self.u))
+        return m + torch.eye(r, dtype=self._cdtype, device=self.u.device).expand(self.batch, r, r)
+
     def solve(self, v: torch.Tensor) -> torch.Tensor:
         r"""Compute :math:`\Sigma^{-1} v` via the Woodbury identity."""
+        m = self.capacitance
         a = self._solve_diag(v)  # A⁻¹ v
-        if self.u is None:
+        if self.u is None or m is None:
             return a
         af = self._flatten(a).to(self._cdtype)
         uf = self.u
-        # M = I_r + Uᴴ A⁻¹ U
-        ainv_u = self._apply_solve_diag_cols(uf)  # [B, N, r]
-        m = torch.einsum("bnr,bns->brs", uf.conj(), ainv_u)
-        r = uf.shape[-1]
-        eye = torch.eye(r, dtype=self._cdtype, device=v.device).expand(self.batch, r, r)
-        m = m + eye
         b = torch.einsum("bnr,bn->br", uf.conj(), af)  # Uᴴ A⁻¹ v
         z = torch.linalg.solve(m, b.unsqueeze(-1)).squeeze(-1)  # M⁻¹ b
         uz = torch.einsum("bnr,br->bn", uf, z)  # U z
@@ -182,15 +187,9 @@ class StructuredCovariance:
         r"""Compute :math:`\log\det\Sigma` (real, shape ``[B]``)."""
         rho_full = self.rho.expand(self.batch, self.channels, self.height, self.width)
         logdet_a = torch.log(rho_full).sum(dim=(1, 2, 3))
-        if self.u is None:
+        if self.capacitance is None:
             return logdet_a
-        uf = self.u
-        ainv_u = self._apply_solve_diag_cols(uf)
-        m = torch.einsum("bnr,bns->brs", uf.conj(), ainv_u)
-        r = uf.shape[-1]
-        eye = torch.eye(r, dtype=self._cdtype, device=uf.device).expand(self.batch, r, r)
-        m = m + eye
-        _, logabsdet = torch.linalg.slogdet(m)
+        _, logabsdet = torch.linalg.slogdet(self.capacitance)
         return logdet_a + logabsdet.real
 
     # ── internals ────────────────────────────────────────────────────

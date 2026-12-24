@@ -30,13 +30,6 @@ class MultiHeadSelfAttention(nn.Module):
     """Multi-head self-attention mechanism"""
 
     def __init__(self, embed_dim: int = 768, num_heads: int = 12, dropout: float = 0.1):
-        """__init__.
-
-        Args:
-            embed_dim (int): Description.
-            num_heads (int): Description.
-            dropout (float): Description.
-        """
         super().__init__()
         assert embed_dim % num_heads == 0
 
@@ -51,25 +44,6 @@ class MultiHeadSelfAttention(nn.Module):
         self.proj_dropout = nn.Dropout(dropout)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for MultiHeadSelfAttention.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         B, N, C = x.shape
 
         # Generate Q, K, V
@@ -96,38 +70,12 @@ class FeedForward(nn.Module):
         hidden_dim: int = 3072,
         dropout: float = 0.0,
     ):
-        """__init__.
-
-        Args:
-            embed_dim (int): Description.
-            hidden_dim (int): Description.
-            dropout (float): Description.
-        """
         super().__init__()
         self.fc1 = nn.Linear(embed_dim, hidden_dim)
         self.fc2 = nn.Linear(hidden_dim, embed_dim)
         self.dropout = nn.Dropout(dropout)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for FeedForward.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = self.fc1(x)
         x = F.gelu(x)
         x = self.dropout(x)
@@ -140,13 +88,6 @@ class KANFeedForward(nn.Module):
     """Feed-forward network for transformers using KAN layers."""
 
     def __init__(self, embed_dim: int, hidden_dim: int, dropout: float = 0.0):
-        """__init__.
-
-        Args:
-            embed_dim (int): Description.
-            hidden_dim (int): Description.
-            dropout (float): Description.
-        """
         super().__init__()
         # NOTE: Using FastKANLinearLayer, which is assumed to exist.
         self.fc1 = FastKANLinearLayer(embed_dim, hidden_dim)
@@ -155,25 +96,6 @@ class KANFeedForward(nn.Module):
         self.dropout = nn.Dropout(dropout)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for KANFeedForward.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = self.fc1(x)
         x = self.act(x)
         x = self.dropout(x)
@@ -192,14 +114,6 @@ class TransformerBlock(nn.Module):
         mlp_ratio: float = 4.0,
         dropout: float = 0.0,
     ):
-        """__init__.
-
-        Args:
-            embed_dim (int): Description.
-            num_heads (int): Description.
-            mlp_ratio (float): Description.
-            dropout (float): Description.
-        """
         super().__init__()
         self.norm1 = nn.LayerNorm(embed_dim)
         self.attn = MultiHeadSelfAttention(embed_dim, num_heads, dropout)
@@ -208,25 +122,6 @@ class TransformerBlock(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # Pre-norm design
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for TransformerBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = x + self.attn(self.norm1(x))
         x = x + self.mlp(self.norm2(x))
         return x
@@ -242,14 +137,6 @@ class TransformerBlockWithKAN(nn.Module):
         mlp_ratio: float = 4.0,
         dropout: float = 0.0,
     ):
-        """__init__.
-
-        Args:
-            embed_dim (int): Description.
-            num_heads (int): Description.
-            mlp_ratio (float): Description.
-            dropout (float): Description.
-        """
         super().__init__()
         self.norm1 = nn.LayerNorm(embed_dim)
         self.attn = MultiHeadSelfAttention(embed_dim, num_heads, dropout)
@@ -258,25 +145,6 @@ class TransformerBlockWithKAN(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # Pre-norm design
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for TransformerBlockWithKAN.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = x + self.attn(self.norm1(x))
         x = x + self.mlp(self.norm2(x))
         return x
@@ -297,19 +165,6 @@ class StandardViT(nn.Module):
         mlp_ratio: float = 4.0,
         dropout: float = 0.1,
     ):
-        """__init__.
-
-        Args:
-            img_size (int): Description.
-            patch_size (int): Description.
-            in_channels (int): Description.
-            out_channels (int): Description.
-            embed_dim (int): Description.
-            depth (int): Description.
-            num_heads (int): Description.
-            mlp_ratio (float): Description.
-            dropout (float): Description.
-        """
         super().__init__()
         if out_channels != 1:
             raise NotImplementedError(
@@ -355,11 +210,6 @@ class StandardViT(nn.Module):
 
     def init_weights(self):
         # Initialize positional embeddings
-        """init_weights.
-
-        Returns:
-            Any: Description.
-        """
         nn.init.trunc_normal_(self.pos_embed, std=0.02)
         nn.init.trunc_normal_(self.cls_token, std=0.02)
 
@@ -371,25 +221,6 @@ class StandardViT(nn.Module):
                     nn.init.constant_(m.bias, 0)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for StandardViT.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         B, C, H, W = x.shape
 
         # Patch embedding
@@ -469,19 +300,6 @@ class StandardViTWithKAN(nn.Module):
         mlp_ratio: float = 4.0,
         dropout: float = 0.1,
     ):
-        """__init__.
-
-        Args:
-            img_size (int): Description.
-            patch_size (int): Description.
-            in_channels (int): Description.
-            out_channels (int): Description.
-            embed_dim (int): Description.
-            depth (int): Description.
-            num_heads (int): Description.
-            mlp_ratio (float): Description.
-            dropout (float): Description.
-        """
         super().__init__()
         if out_channels != 1:
             raise NotImplementedError(
@@ -522,25 +340,6 @@ class StandardViTWithKAN(nn.Module):
         self.output_activation = nn.Tanh()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for StandardViTWithKAN.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         B, C, H, W = x.shape
 
         x = self.patch_embed(x)

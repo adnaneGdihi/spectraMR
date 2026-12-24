@@ -32,6 +32,8 @@ class MaskedReplacementDataConsistency(nn.Module):
         M: Sampling mask (1 at sampled locs, 0 elsewhere)
         y: Measured k-space (0 at unsampled locs)
     """
+    IS_PHYSICS_MODULE: ClassVar[bool] = True
+
 
     #: Recorded as a ``post`` stage of the debug snapshot (``snapshot.hooks``).
     snapshot_stage: ClassVar[str] = "post"
@@ -57,22 +59,7 @@ class MaskedReplacementDataConsistency(nn.Module):
             mask: Sampling mask [B, 1, H, W] or broadcastable
 
         Returns:
-            Corrected image [B, C, H, W]
-
-        forward method for MaskedReplacementDataConsistency.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            image (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            measured_kspace (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Corrected image [B, C, H, W]"""
         # 1. Transform Image -> K-Space
         # Handle complex vs stacked-real input
         is_complex = torch.is_complex(image)

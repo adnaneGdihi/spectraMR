@@ -26,6 +26,7 @@ nn = pytest.importorskip("torch.nn")
 
 from spectramr.core.module_utils import (  # noqa: E402
     WRAPPER_ATTRS,
+    has_buffers_or_dropout,
     is_wrapped,
     strip_wrapper_prefixes,
     unwrap_model,
@@ -275,3 +276,17 @@ class TestMidPathWrapperSegments:
         """
         with pytest.raises(ValueError, match="collides"):
             strip_wrapper_prefixes(order)
+
+
+@pytest.mark.parametrize(
+    ("module", "expected"),
+    [
+        (nn.Sequential(nn.Conv2d(1, 1, 1), nn.InstanceNorm2d(1)), False),
+        (nn.Sequential(nn.BatchNorm2d(1)), True),
+        (nn.Sequential(nn.Dropout(0.0)), True),
+        (nn.utils.parametrizations.spectral_norm(nn.Linear(2, 2)), True),
+    ],
+    ids=["stateless", "norm-statistics", "dropout", "spectral-norm"],
+)
+def test_has_buffers_or_dropout(module: nn.Module, expected: bool) -> None:
+    assert has_buffers_or_dropout(module) is expected

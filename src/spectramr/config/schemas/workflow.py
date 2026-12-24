@@ -49,7 +49,7 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field, model_validator
 
-from spectramr.config.schemas.enums import Regime, SignalDomain, Task
+from spectramr.config.schemas.enums import Cohort, Regime, SignalDomain, Task
 from spectramr.config.schemas.renames import reject_renamed_keys
 
 
@@ -65,7 +65,9 @@ class WorkflowConfigSchema(BaseModel):
     # `extra="forbid"` would already reject a leftover `name:`, but with the
     # stock "Extra inputs are not permitted" — which does not say that the value
     # is still wanted under a new key. The shim names the replacement.
-    _reject_renamed = model_validator(mode="before")(classmethod(reject_renamed_keys("workflow")))
+    _reject_renamed = model_validator(mode="before")(
+        classmethod(reject_renamed_keys("workflow"))  # type: ignore[arg-type]
+    )
 
     regime: Regime = Field(
         description="Physical imaging regime — what the signal IS (closed enum).",
@@ -92,6 +94,16 @@ class WorkflowConfigSchema(BaseModel):
             "Spatial rank the arm operates at (2 = slices, 3 = volumes). "
             "Optional; when set the audit checks it against the regime's "
             "spatial_ranks and against the rank the dataset_type provides."
+        ),
+    )
+
+    cohort: Cohort | None = Field(
+        default=None,
+        description=(
+            "Audit cohort the arm declares membership of (closed enum, one value today: "
+            "kspace_filling). Absent means no cohort. Cohort-scoped refusals and "
+            "witnesses read this key only; TrainingSettings refuses it on any model "
+            "other than kspace_cold_diffusion."
         ),
     )
 

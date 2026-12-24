@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 import torch
 
@@ -11,7 +13,7 @@ from tests.utils.repo_scripts import require_repo_file
 
 
 def _net(**kw) -> KoopmanFieldPropagator:
-    return KoopmanFieldPropagator(width=24, koopman_dim=16, n_blocks=2, **kw)
+    return KoopmanFieldPropagator(width=24, koopman_dim=16, num_blocks=2, **kw)
 
 
 def _f(b_s, b_t, n=2):
@@ -43,7 +45,7 @@ def test_field_is_load_bearing_after_perturbation(width, kdim, spatial) -> None:
     # After the generator escapes zero-init, distinct field gaps give distinct propagation.
     # Pinned at toy AND production dims (width=48, koopman_dim=32).
     torch.manual_seed(0)
-    m = KoopmanFieldPropagator(width=width, koopman_dim=kdim, n_blocks=2).eval()
+    m = KoopmanFieldPropagator(width=width, koopman_dim=kdim, num_blocks=2).eval()
     with torch.no_grad():
         m.generator.normal_(0.0, 0.3)
     x = torch.rand(2, 1, spatial, spatial)
@@ -145,3 +147,25 @@ def test_registered() -> None:
 
     populate_model_registry()
     assert "koopman_field_propagator" in MODEL_REGISTRY
+
+
+@pytest.mark.parametrize("semigroup", [True, False])
+def test_extra_fields_match_separate_forwards_in_value_and_gradient(semigroup: bool) -> None:
+    torch.manual_seed(0)
+    m: Any = _net(use_koopman_semigroup=semigroup).double()
+    with torch.no_grad():  # leave the zero-delta start
+        (m.generator if semigroup else m.field_mlp[-1].weight).normal_(0.0, 0.3)
+    x = torch.rand(2, 1, 16, 16, dtype=torch.float64)
+    s, t = torch.tensor([0.1, 0.5]), torch.tensor([7.0, 3.0])
+
+    shared = m(x, field_strength=s, field_strength_target=t, extra_fields=[(s, s)])
+    separate = [m(x, field_strength=s, field_strength_target=b) for b in (t, s)]
+    params = list(m.parameters())
+    grads = [
+        torch.autograd.grad(sum(o.square().sum() for o in outs), params)
+        for outs in (shared, separate)
+    ]
+    for a, b in zip(shared, separate, strict=True):
+        assert torch.equal(a, b)
+    for a, b in zip(*grads, strict=True):
+        torch.testing.assert_close(a, b, rtol=1e-12, atol=1e-13)

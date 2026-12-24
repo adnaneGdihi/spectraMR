@@ -11,20 +11,19 @@ import json
 from pathlib import Path
 
 import spectramr
+from spectramr.cli.profile_phase_reports import build_phase_report, write_phase_reports
 from spectramr.cli.profile_phases import (
     MAX_HOTSPOTS,
     PHASE_MARKERS,
     UNATTRIBUTED,
-    build_phase_report,
     classify_stack,
     parse_frame,
     split_stacks,
-    write_phase_reports,
 )
 
 SRC = "/repo/src/spectramr"
-TRAIN_FRAME = f"{SRC}/pipelines/training_loop.py _execute_training_loop:812;"
-VAL_FRAME = f"{SRC}/pipelines/train.py _run_validation:1955;"
+TRAIN_FRAME = f"{SRC}/pipelines/training/loop/execute.py _execute_training_loop:812;"
+VAL_FRAME = f"{SRC}/pipelines/training/validation/run.py _run_validation:1955;"
 FORWARD_FRAME = f"{SRC}/models/generators/unet.py forward:214;"
 SETUP_FRAME = f"{SRC}/bootstrap.py build_container:88;"
 
@@ -39,7 +38,7 @@ def _stack(frames, cpu=1.0, count=1):
 def test_parse_frame_reads_the_real_scalene_shape():
     frame = parse_frame(TRAIN_FRAME)
     assert frame is not None
-    assert frame.filename == f"{SRC}/pipelines/training_loop.py"
+    assert frame.filename == f"{SRC}/pipelines/training/loop/execute.py"
     assert frame.function == "_execute_training_loop"
     assert frame.lineno == 812
 
@@ -85,7 +84,7 @@ def test_unmarked_stack_is_other_not_forced_into_a_phase():
 
 def test_function_name_is_matched_exactly_not_as_a_substring():
     """``'_run_validation' in frame`` would also match a cousin name."""
-    cousin = f"{SRC}/pipelines/train.py _run_validation_cascade:2100;"
+    cousin = f"{SRC}/pipelines/training/validation/run.py _run_validation_cascade:2100;"
     assert classify_stack([cousin]) == UNATTRIBUTED
 
 

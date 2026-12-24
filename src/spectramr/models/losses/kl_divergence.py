@@ -12,7 +12,7 @@ from torch import nn
 from spectramr.models.losses.registry import register_loss
 
 
-@register_loss(name="kl", aliases=["kl_divergence", "KLDivergenceLoss"])
+@register_loss(name="kl")
 class KLDivergenceLoss(nn.Module):
     """KL Divergence loss for VAE training.
 
@@ -66,21 +66,7 @@ class KLDivergenceLoss(nn.Module):
             log_var: Log variance of latent distribution [B, latent_dim]
 
         Returns:
-            KL divergence loss
-
-        forward method for KLDivergenceLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            mu (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            log_var (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            KL divergence loss"""
         # [FIX] Clamp values to prevent numerical instability
         # log_var: prevent exp() overflow (exp(20) ≈ 5e8, exp(-20) ≈ 2e-9)
         log_var_clamped = torch.clamp(log_var, min=-20.0, max=20.0)
@@ -128,7 +114,7 @@ class KLDivergenceLoss(nn.Module):
         return self.annealing_weight.item()
 
 
-@register_loss(name="vq_kl", aliases=["VQKLLoss"])
+@register_loss(name="vq_kl")
 class VQKLLoss(nn.Module):
     """KL divergence loss for VQ-VAE training.
 
@@ -175,23 +161,7 @@ class VQKLLoss(nn.Module):
             log_var: Optional log variance for KL regularization
 
         Returns:
-            Combined VQ-KL loss
-
-        forward method for VQKLLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            quantized (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            z (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            mu (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            log_var (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Combined VQ-KL loss"""
         # VQ loss (van den Oord et al. 2017): codebook term ||sg[z_e]-e||^2 updates
         # the codebook (stop-grad on encoder z), commitment term b*||z_e-sg[e]||^2
         # updates the encoder (stop-grad on codebook ``quantized``).

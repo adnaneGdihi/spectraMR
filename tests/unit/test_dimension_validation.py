@@ -348,12 +348,15 @@ class TestModelDimensionHandling:
             # 'hard', and the training forward now refuses to build a DC layer
             # it cannot run for want of `kspace_measured`.
             dc_method="none",
+            reverse_dc="unconstrained",
+            reverse_sampling_mode="replace_freeze_dc",
+            condition_with_smaps=False,
         )
 
         x = torch.randn(4, 2, 256, 256)
         timesteps = torch.tensor([50, 50, 50, 50])
 
-        output = model(x, timestep=timesteps)
+        output = model(x, timesteps=timesteps, mask=torch.ones(4, 1, 256, 256))
 
         # Should return tuple (tensor, scale) during training
         assert isinstance(output, tuple), "Should return (tensor, scale)"
@@ -370,8 +373,8 @@ class TestModelDimensionHandling:
         )
 
         model = KSpaceColdDiffusionGenerator(
-            in_channels=32,  # Collapsed depth dimension (2 * 16)
-            out_channels=32,
+            in_channels=2,
+            out_channels=2,
             unet_config={"num_channels": 32},
             model_type="standard_unet",
             # Shape contract only — see the 4-D sibling. Doubly right here: a
@@ -379,12 +382,17 @@ class TestModelDimensionHandling:
             # cannot broadcast against the prediction, so a shape test should not
             # be carrying that warning as noise.
             dc_method="none",
+            reverse_dc="unconstrained",
+            reverse_sampling_mode="replace_freeze_dc",
+            condition_with_smaps=False,
         )
 
-        x = torch.randn(4, 2, 256, 256, 16)  # 5D
-        timesteps = torch.tensor([50, 50, 50, 50])
+        # The generator reads a 5-D batch as [B, D, C, H, W] (the strategy permutes to it)
+        # and its mask as [B, C, H, W, D].
+        x = torch.randn(2, 4, 2, 64, 64)
+        timesteps = torch.tensor([50, 50])
 
-        output = model(x, timestep=timesteps)
+        output = model(x, timesteps=timesteps, mask=torch.ones(2, 1, 64, 64, 4))
 
         assert isinstance(output, tuple), "Should return (tensor, scale)"
         out_tensor, scale = output

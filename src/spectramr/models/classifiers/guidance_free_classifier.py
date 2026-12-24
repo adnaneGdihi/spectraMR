@@ -2,6 +2,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from spectramr.core.compute_device import resolve_torch_device
 from spectramr.infrastructure.di.di_container import resolve_service
 from spectramr.infrastructure.services import ILoggingService
 from spectramr.models.interfaces.classifiers import IDiffusionClassifier
@@ -48,9 +49,8 @@ class GuidanceFreeClassifier(IDiffusionClassifier):
         self.backbone_type = backbone_type
         self.pretrained = pretrained
 
-        # Set device
-        if device is None:
-            device = "cuda" if torch.cuda.is_available() else "cpu"
+        # The accelerated-run contract picks the device; CPU only when the caller asks for it.
+        device = resolve_torch_device(None if device is None else str(device), pipeline="train", source="GuidanceFreeClassifier(device=)").device
         self.device = device
 
         # Build the model
@@ -331,18 +331,6 @@ class GuidanceFreeClassifier(IDiffusionClassifier):
                 )
 
             def forward(self, x):
-                """forward method for MBConvBlock.
-
-                Executes PyTorch tensor operations.
-
-                Args:
-                    x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-                Returns:
-                    torch.Tensor: Output tensor with shape matching the operation.
-
-                Hardware/Device Context:
-                    Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
                 identity = x
                 out = self.block(x)
                 out = out * self.se(out)
@@ -406,18 +394,6 @@ class GuidanceFreeClassifier(IDiffusionClassifier):
                 )
 
             def forward(self, x):
-                """forward method for ViTClassifier.
-
-                Executes PyTorch tensor operations.
-
-                Args:
-                    x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-                Returns:
-                    torch.Tensor: Output tensor with shape matching the operation.
-
-                Hardware/Device Context:
-                    Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
                 b = x.shape[0]
                 x = self.patch_embed(x)  # (b, embed, h, w)
                 x = x.flatten(2).transpose(1, 2)  # (b, num_patches, embed)

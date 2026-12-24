@@ -71,7 +71,6 @@ def _as_complex(x: Tensor) -> Tensor:
 
 @register_loss(
     name="kspace_magnitude_phase",
-    aliases=["magnitude_phase_kspace"],
     domain="kspace",
 )
 class KSpaceMagnitudePhaseLoss(nn.Module):

@@ -1,0 +1,571 @@
+# One name per class: alias spellings, many-to-one names, factory/registry divergence and name folds. Shrink-only -- see tests/architecture/test_one_name_per_class.py
+# counts
+#   alias model_registry: 75
+#   alias src/spectramr/config/schemas/data/constants.py: 16
+#   alias src/spectramr/config/schemas/enums.py: 2
+#   alias src/spectramr/core/metrics/flag_map.py: 1
+#   alias src/spectramr/infrastructure/physics/sampling_registry.py: 12
+#   alias src/spectramr/infrastructure/reporting/cases/loader.py: 5
+#   alias src/spectramr/infrastructure/training/scheduler_resolution.py: 10
+#   alias src/spectramr/infrastructure/training/strategies/graph_cold_diffusion_strategy.py: 1
+#   alias src/spectramr/models/generators/disentangled_mri.py: 2
+#   alias src/spectramr/models/losses/computers/unified_vae.py: 4
+#   alias src/spectramr/models/losses/gan_loss_library.py: 8
+#   alias src/spectramr/models/losses/weights.py: 4
+#   alias src/spectramr/models/stubs.py: 38
+#   alias src/spectramr/pipelines/fit.py: 5
+#   alias_table: 17
+#   differs: 1
+#   fold: 16
+#   m2o dataset: 3
+#   m2o model_factory.discriminator: 6
+#   m2o model_factory.generator: 144
+#   m2o model_registry: 150
+#   m2o sampling_pattern: 4
+#   m2o strategy: 26
+#   two_banks: 5
+alias model_registry[MambaReconstruction] -> mamba_reconstruction
+alias model_registry[b0_mapping] -> b0_estimator
+alias model_registry[capsule_networks] -> capsule_network
+alias model_registry[causal_transformer] -> kspace_gpt
+alias model_registry[coil_sensitivity_network] -> coil_sensitivity
+alias model_registry[conditional_diffusion_generator] -> conditional_diffusion
+alias model_registry[continual_learning] -> continual_learning_unet
+alias model_registry[disentangled_vae] -> disentangled_mri
+alias model_registry[edsr_generator] -> edsr
+alias model_registry[elan_generator] -> elan
+alias model_registry[enhanced_deep_unet] -> configurable_unet
+alias model_registry[enhanced_unet] -> configurable_unet
+alias model_registry[equivariant_diffusion_generator] -> equivariant_diffusion
+alias model_registry[equivariant_unet] -> equivariant_diffusion
+alias model_registry[foundation_model] -> mamba
+alias model_registry[fusion_unet] -> multicontrast_fusion
+alias model_registry[gaussian_splatting] -> medgs
+alias model_registry[gflownet_generator] -> gflownet
+alias model_registry[han_generator] -> han
+alias model_registry[hobs_generator] -> hobs
+alias model_registry[hybrid_pinn] -> hybrid_qmap_generator
+alias model_registry[hypernetwork_generator] -> hypernetwork
+alias model_registry[kan] -> kan_gan
+alias model_registry[kspace_cold_diffusion_generator] -> kspace_cold_diffusion
+alias model_registry[kspace_gpt_foundation] -> kspace_gpt
+alias model_registry[lans_generator] -> lans
+alias model_registry[laplace_diffusion] -> laplace_diffusion_generator
+alias model_registry[latent_diffusion] -> latent_gan_generator
+alias model_registry[mae] -> mae_mri
+alias model_registry[mambareconstruction] -> mamba_reconstruction
+alias model_registry[medical_dino] -> medical_dino_encoder
+alias model_registry[mixture_density] -> mixture_density_network
+alias model_registry[moe_kan] -> moe_kan_generator
+alias model_registry[motion_inr] -> dual_motion_inr
+alias model_registry[multi_contrast_fusion] -> multicontrast_fusion
+alias model_registry[multi_contrast_fusion_generator] -> multicontrast_fusion
+alias model_registry[nafnet_generator] -> nafnet
+alias model_registry[nafnets] -> nafnet
+alias model_registry[nca_generator] -> nca
+alias model_registry[neural_ca] -> neural_cache
+alias model_registry[neural_ode_adaptive] -> neural_ode
+alias model_registry[neural_ode_generator] -> neural_ode
+alias model_registry[normalizing_flow_image] -> normalizing_flow
+alias model_registry[patch_gan_discriminator] -> patchgan_discriminator
+alias model_registry[patchgan] -> patchgan_discriminator
+alias model_registry[physics_aware_gaussian_splatter] -> medgs
+alias model_registry[physics_driven_network] -> physics_driven
+alias model_registry[pin_nerf] -> pinn_nerf
+alias model_registry[pinn] -> physics_driven
+alias model_registry[rcan_generator] -> rcan
+alias model_registry[reversible_network] -> invertible_network
+alias model_registry[rician_diffusion_generator] -> rician_diffusion
+alias model_registry[score_based_diffusion_generator] -> score_based_diffusion
+alias model_registry[score_based_unet] -> score_based_diffusion
+alias model_registry[slice_to_volume_generator] -> slice_to_volume
+alias model_registry[sparse_vae] -> sparse_vae_generator
+alias model_registry[standard_unet] -> configurable_unet
+alias model_registry[standard_vit] -> vision_transformer
+alias model_registry[stylegan] -> stylegan2
+alias model_registry[swin] -> transformer_unet
+alias model_registry[swin_ir] -> swinir
+alias model_registry[swin_transformer] -> transformer_unet
+alias model_registry[swin_transformer_kan] -> swin_kan_transformer
+alias model_registry[swinir_generator] -> swinir
+alias model_registry[trellis_gaussian] -> trellis_gaussian_vae
+alias model_registry[trellis_mesh] -> trellis_mesh_vae
+alias model_registry[unrolled_list] -> unrolled_reconstruction
+alias model_registry[vision_mamba] -> d2_mamba
+alias model_registry[vit] -> vision_transformer
+alias model_registry[vit_kan] -> vit_kan_generator
+alias model_registry[vnet_generator] -> vnet
+alias model_registry[vq_vae] -> vqvae_generator
+alias model_registry[vqgan] -> vqgan_generator
+alias model_registry[vqvae] -> vqvae_generator
+alias model_registry[world_model] -> generative_world_model
+alias src/spectramr/config/schemas/data/constants.py::DATASET_TYPE_ALIASES[2d] -> 'image'
+alias src/spectramr/config/schemas/data/constants.py::DATASET_TYPE_ALIASES[3d] -> 'nifti'
+alias src/spectramr/config/schemas/data/constants.py::DATASET_TYPE_ALIASES[3d_volumetric] -> 'nifti'
+alias src/spectramr/config/schemas/data/constants.py::DATASET_TYPE_ALIASES[dicom_series] -> 'dicom'
+alias src/spectramr/config/schemas/data/constants.py::DATASET_TYPE_ALIASES[fastmri_brain] -> 'kspace'
+alias src/spectramr/config/schemas/data/constants.py::DATASET_TYPE_ALIASES[fastmri_knee] -> 'kspace'
+alias src/spectramr/config/schemas/data/constants.py::DATASET_TYPE_ALIASES[fastmri_kspace] -> 'kspace'
+alias src/spectramr/config/schemas/data/constants.py::DATASET_TYPE_ALIASES[folder] -> 'image'
+alias src/spectramr/config/schemas/data/constants.py::DATASET_TYPE_ALIASES[image_folder] -> 'image'
+alias src/spectramr/config/schemas/data/constants.py::DATASET_TYPE_ALIASES[m4raw_multicoil] -> 'm4raw'
+alias src/spectramr/config/schemas/data/constants.py::DATASET_TYPE_ALIASES[npy_paired] -> 'npy_slice'
+alias src/spectramr/config/schemas/data/constants.py::DATASET_TYPE_ALIASES[paired_mri] -> 'nifti_paired'
+alias src/spectramr/config/schemas/data/constants.py::DATASET_TYPE_ALIASES[paired_nifti] -> 'nifti_paired'
+alias src/spectramr/config/schemas/data/constants.py::DATASET_TYPE_ALIASES[paired_slices] -> 'npy_slice'
+alias src/spectramr/config/schemas/data/constants.py::DATASET_TYPE_ALIASES[slice_paired] -> 'npy_slice'
+alias src/spectramr/config/schemas/data/constants.py::DATASET_TYPE_ALIASES[volume_h5] -> 'kspace'
+alias src/spectramr/config/schemas/enums.py::DIFFUSION_PARADIGM_ALIASES[ColdDiffusion] -> DiffusionParadigm.COLD.value
+alias src/spectramr/config/schemas/enums.py::DIFFUSION_PARADIGM_ALIASES[cold_diffusion] -> DiffusionParadigm.COLD.value
+alias src/spectramr/core/metrics/flag_map.py::_FLAG_TO_METRIC_ALIASES[compute_neg_voxels] -> 'negative_voxels'
+alias src/spectramr/infrastructure/physics/sampling_registry.py::SamplingPatternRegistry.ALIASES[cartesian_equispaced] -> 'uniform_cartesian'
+alias src/spectramr/infrastructure/physics/sampling_registry.py::SamplingPatternRegistry.ALIASES[cartesian_random] -> 'random_cartesian'
+alias src/spectramr/infrastructure/physics/sampling_registry.py::SamplingPatternRegistry.ALIASES[cartesian_vd] -> 'variable_density_1d'
+alias src/spectramr/infrastructure/physics/sampling_registry.py::SamplingPatternRegistry.ALIASES[fractional] -> 'fractional_variable_density'
+alias src/spectramr/infrastructure/physics/sampling_registry.py::SamplingPatternRegistry.ALIASES[fractional_vd] -> 'fractional_variable_density'
+alias src/spectramr/infrastructure/physics/sampling_registry.py::SamplingPatternRegistry.ALIASES[gaussian] -> 'variable_density_2d_gaussian'
+alias src/spectramr/infrastructure/physics/sampling_registry.py::SamplingPatternRegistry.ALIASES[multi] -> 'multi_mask'
+alias src/spectramr/infrastructure/physics/sampling_registry.py::SamplingPatternRegistry.ALIASES[poisson] -> 'poisson_disk'
+alias src/spectramr/infrastructure/physics/sampling_registry.py::SamplingPatternRegistry.ALIASES[radial_golden] -> 'golden_angle'
+alias src/spectramr/infrastructure/physics/sampling_registry.py::SamplingPatternRegistry.ALIASES[random] -> 'random_cartesian'
+alias src/spectramr/infrastructure/physics/sampling_registry.py::SamplingPatternRegistry.ALIASES[spiral_vds] -> 'spiral'
+alias src/spectramr/infrastructure/physics/sampling_registry.py::SamplingPatternRegistry.ALIASES[uniform] -> 'uniform_cartesian'
+alias src/spectramr/infrastructure/reporting/cases/loader.py::_PLOTTER_ALIASES[fs_ref] -> 'target'
+alias src/spectramr/infrastructure/reporting/cases/loader.py::_PLOTTER_ALIASES[hr] -> 'target'
+alias src/spectramr/infrastructure/reporting/cases/loader.py::_PLOTTER_ALIASES[lr] -> 'input'
+alias src/spectramr/infrastructure/reporting/cases/loader.py::_PLOTTER_ALIASES[pred] -> 'prediction'
+alias src/spectramr/infrastructure/reporting/cases/loader.py::_PLOTTER_ALIASES[zero_filled] -> 'input'
+alias src/spectramr/infrastructure/training/scheduler_resolution.py::_NAME_ALIASES[cosine] -> 'cosine_annealing'
+alias src/spectramr/infrastructure/training/scheduler_resolution.py::_NAME_ALIASES[cosine_warm_restarts] -> 'cosine_annealing_warm_restarts'
+alias src/spectramr/infrastructure/training/scheduler_resolution.py::_NAME_ALIASES[linear_decay] -> 'linear'
+alias src/spectramr/infrastructure/training/scheduler_resolution.py::_NAME_ALIASES[linear_warmup] -> 'constant'
+alias src/spectramr/infrastructure/training/scheduler_resolution.py::_NAME_ALIASES[step] -> 'step_lr'
+alias src/spectramr/infrastructure/training/scheduler_resolution.py::_NAME_ALIASES[warmup] -> 'constant'
+alias src/spectramr/infrastructure/training/scheduler_resolution.py::_NAME_ALIASES[warmup_cosine] -> 'cosine_annealing'
+alias src/spectramr/infrastructure/training/scheduler_resolution.py::_WARMUP_ALIASES[warm_up_end_lr] -> 'warmup_end_lr'
+alias src/spectramr/infrastructure/training/scheduler_resolution.py::_WARMUP_ALIASES[warm_up_epochs] -> 'warmup_steps'
+alias src/spectramr/infrastructure/training/scheduler_resolution.py::_WARMUP_ALIASES[warm_up_start_lr] -> 'warmup_start_lr'
+alias src/spectramr/infrastructure/training/strategies/graph_cold_diffusion_strategy.py::GraphColdDiffusionStrategy._PATTERN_ALIASES[cartesian] -> 'random_cartesian'
+alias src/spectramr/models/generators/disentangled_mri.py::_WEIGHT_INIT_ALIASES[he_normal] -> 'kaiming'
+alias src/spectramr/models/generators/disentangled_mri.py::_WEIGHT_INIT_ALIASES[xavier_normal] -> 'xavier'
+alias src/spectramr/models/losses/computers/unified_vae.py::_KL_ALIASES[anneal_kl_beta] -> ('anneal_kl_beta', 'enable_kl_annealing')
+alias src/spectramr/models/losses/computers/unified_vae.py::_KL_ALIASES[kl_anneal_steps] -> ('kl_anneal_steps',)
+alias src/spectramr/models/losses/computers/unified_vae.py::_KL_ALIASES[kl_beta_end] -> ('kl_beta_end', 'kl_anneal_end')
+alias src/spectramr/models/losses/computers/unified_vae.py::_KL_ALIASES[kl_beta_start] -> ('kl_beta_start', 'kl_anneal_start')
+alias src/spectramr/models/losses/gan_loss_library.py::CompositeLoss.compute_generator_loss.alias_map[g_l1_loss] -> 'l1_loss'
+alias src/spectramr/models/losses/gan_loss_library.py::CompositeLoss.compute_generator_loss.alias_map[g_loss_adv] -> 'g_adv_loss'
+alias src/spectramr/models/losses/gan_loss_library.py::CompositeLoss.compute_generator_loss.alias_map[g_loss_feat_match] -> 'feat_match_loss'
+alias src/spectramr/models/losses/gan_loss_library.py::CompositeLoss.compute_generator_loss.alias_map[g_loss_l1] -> 'l1_loss'
+alias src/spectramr/models/losses/gan_loss_library.py::CompositeLoss.compute_generator_loss.alias_map[g_loss_lpips] -> 'lpips_loss'
+alias src/spectramr/models/losses/gan_loss_library.py::CompositeLoss.compute_generator_loss.alias_map[g_loss_perceptual] -> 'perceptual_loss'
+alias src/spectramr/models/losses/gan_loss_library.py::CompositeLoss.compute_generator_loss.alias_map[g_loss_ssim] -> 'ssim_loss'
+alias src/spectramr/models/losses/gan_loss_library.py::CompositeLoss.compute_generator_loss.alias_map[g_loss_total] -> 'g_total_loss'
+alias src/spectramr/models/losses/weights.py::NAME_ALIASES[adv] -> 'adversarial'
+alias src/spectramr/models/losses/weights.py::NAME_ALIASES[commit] -> 'commitment'
+alias src/spectramr/models/losses/weights.py::NAME_ALIASES[gp] -> 'gradient_penalty'
+alias src/spectramr/models/losses/weights.py::NAME_ALIASES[r1_penalty] -> 'r1'
+alias src/spectramr/models/stubs.py::register_aliases._built_class_aliases[b0_mapping] -> 'b0_estimator'
+alias src/spectramr/models/stubs.py::register_aliases._built_class_aliases[disentangled_vae] -> 'disentangled_mri'
+alias src/spectramr/models/stubs.py::register_aliases._built_class_aliases[equivariant_unet] -> 'equivariant_diffusion'
+alias src/spectramr/models/stubs.py::register_aliases._built_class_aliases[fusion_unet] -> 'multicontrast_fusion'
+alias src/spectramr/models/stubs.py::register_aliases._built_class_aliases[gaussian_splatting] -> 'medgs'
+alias src/spectramr/models/stubs.py::register_aliases._built_class_aliases[kan] -> 'kan_gan'
+alias src/spectramr/models/stubs.py::register_aliases._built_class_aliases[laplace_diffusion] -> 'laplace_diffusion_generator'
+alias src/spectramr/models/stubs.py::register_aliases._built_class_aliases[mambareconstruction] -> 'mamba_reconstruction'
+alias src/spectramr/models/stubs.py::register_aliases._built_class_aliases[medical_dino] -> 'medical_dino_encoder'
+alias src/spectramr/models/stubs.py::register_aliases._built_class_aliases[motion_inr] -> 'dual_motion_inr'
+alias src/spectramr/models/stubs.py::register_aliases._built_class_aliases[multi_contrast_fusion] -> 'multicontrast_fusion'
+alias src/spectramr/models/stubs.py::register_aliases._built_class_aliases[patch_gan_discriminator] -> 'patchgan_discriminator'
+alias src/spectramr/models/stubs.py::register_aliases._built_class_aliases[patchgan] -> 'patchgan_discriminator'
+alias src/spectramr/models/stubs.py::register_aliases._built_class_aliases[physics_aware_gaussian_splatter] -> 'medgs'
+alias src/spectramr/models/stubs.py::register_aliases._built_class_aliases[physics_driven_network] -> 'physics_driven'
+alias src/spectramr/models/stubs.py::register_aliases._built_class_aliases[pin_nerf] -> 'pinn_nerf'
+alias src/spectramr/models/stubs.py::register_aliases._built_class_aliases[sparse_vae] -> 'sparse_vae_generator'
+alias src/spectramr/models/stubs.py::register_aliases._built_class_aliases[swin] -> 'transformer_unet'
+alias src/spectramr/models/stubs.py::register_aliases._built_class_aliases[vit_kan] -> 'vit_kan_generator'
+alias src/spectramr/models/stubs.py::register_aliases._built_class_aliases[vq_vae] -> 'vqvae_generator'
+alias src/spectramr/models/stubs.py::register_aliases._built_class_aliases[vqgan] -> 'vqgan_generator'
+alias src/spectramr/models/stubs.py::register_aliases._built_class_aliases[vqvae] -> 'vqvae_generator'
+alias src/spectramr/models/stubs.py::register_aliases._wave2_aliases[MambaReconstruction] -> 'mamba_reconstruction'
+alias src/spectramr/models/stubs.py::register_aliases._wave2_aliases[capsule_networks] -> 'capsule_network'
+alias src/spectramr/models/stubs.py::register_aliases._wave2_aliases[kspace_gpt_foundation] -> 'kspace_gpt'
+alias src/spectramr/models/stubs.py::register_aliases._wave2_aliases[mixture_density] -> 'mixture_density_network'
+alias src/spectramr/models/stubs.py::register_aliases._wave2_aliases[moe_kan] -> 'moe_kan_generator'
+alias src/spectramr/models/stubs.py::register_aliases._wave2_aliases[nafnets] -> 'nafnet'
+alias src/spectramr/models/stubs.py::register_aliases._wave2_aliases[neural_ode_adaptive] -> 'neural_ode'
+alias src/spectramr/models/stubs.py::register_aliases._wave2_aliases[normalizing_flow_image] -> 'normalizing_flow'
+alias src/spectramr/models/stubs.py::register_aliases._wave2_aliases[reversible_network] -> 'invertible_network'
+alias src/spectramr/models/stubs.py::register_aliases._wave2_aliases[standard_vit] -> 'vision_transformer'
+alias src/spectramr/models/stubs.py::register_aliases._wave2_aliases[stylegan] -> 'stylegan2'
+alias src/spectramr/models/stubs.py::register_aliases._wave2_aliases[swin_transformer_kan] -> 'swin_kan_transformer'
+alias src/spectramr/models/stubs.py::register_aliases._wave2_aliases[trellis_gaussian] -> 'trellis_gaussian_vae'
+alias src/spectramr/models/stubs.py::register_aliases._wave2_aliases[trellis_mesh] -> 'trellis_mesh_vae'
+alias src/spectramr/models/stubs.py::register_aliases._wave2_aliases[unrolled_list] -> 'unrolled_reconstruction'
+alias src/spectramr/models/stubs.py::register_aliases._wave2_aliases[vit] -> 'vision_transformer'
+alias src/spectramr/pipelines/fit.py::_PARADIGM_ALIASES[flow_matching] -> 'diffusion'
+alias src/spectramr/pipelines/fit.py::_PARADIGM_ALIASES[rectified_flow] -> 'diffusion'
+alias src/spectramr/pipelines/fit.py::_PARADIGM_ALIASES[stochastic_interpolants] -> 'diffusion'
+alias src/spectramr/pipelines/fit.py::_PARADIGM_ALIASES[tissue_diffusion_pretrain] -> 'diffusion'
+alias src/spectramr/pipelines/fit.py::_PARADIGM_ALIASES[x_diffusion] -> 'diffusion'
+alias_table src/spectramr/config/schemas/data/constants.py::DATASET_TYPE_ALIASES
+alias_table src/spectramr/config/schemas/enums.py::DIFFUSION_PARADIGM_ALIASES
+alias_table src/spectramr/core/metrics/flag_map.py::_FLAG_TO_METRIC_ALIASES
+alias_table src/spectramr/infrastructure/physics/sampling_registry.py::SamplingPatternRegistry.ALIASES
+alias_table src/spectramr/infrastructure/reporting/cases/loader.py::_PLOTTER_ALIASES
+alias_table src/spectramr/infrastructure/training/scheduler_resolution.py::_NAME_ALIASES
+alias_table src/spectramr/infrastructure/training/scheduler_resolution.py::_WARMUP_ALIASES
+alias_table src/spectramr/infrastructure/training/strategies/graph_cold_diffusion_strategy.py::GraphColdDiffusionStrategy._PATTERN_ALIASES
+alias_table src/spectramr/models/generators/disentangled_mri.py::_WEIGHT_INIT_ALIASES
+alias_table src/spectramr/models/losses/computers/unified_vae.py::_KL_ALIASES
+alias_table src/spectramr/models/losses/gan_loss_library.py::CompositeLoss.compute_generator_loss.alias_map
+alias_table src/spectramr/models/losses/weights.py::NAME_ALIASES
+alias_table src/spectramr/models/stubs.py::register_aliases._built_class_aliases
+alias_table src/spectramr/models/stubs.py::register_aliases._wave2_aliases
+alias_table src/spectramr/pipelines/fit.py::_PARADIGM_ALIASES
+differs model_factory[pggs_pipeline]: spectramr.application.pipelines.pggs_pipeline.PGGSReconstructionPipeline != spectramr.models.generators.physics_variant_generators.PGGSPipelineGenerator
+fold config/schemas/data/identity_rules.py::fold_dataset_type: value.lower()
+fold config/schemas/data/sources.py::DatasetSourceSchema.validate_variant: value.lower()
+fold core/metrics/registry.py::MetricsRegistry._canonical: name.lower()
+fold core/metrics/registry.py::MetricsRegistry.get: name.lower()
+fold core/metrics/registry.py::MetricsRegistry.is_registered: name.lower()
+fold infrastructure/domain_validation.py::_normalize_loss_name: loss_name.lower()
+fold infrastructure/physics/sampling_registry.py::SamplingPatternRegistry.resolve: str(name).strip()
+fold infrastructure/physics/sampling_registry.py::SamplingPatternRegistry.resolve: str(name).strip().lower()
+fold infrastructure/training/scheduler_resolution.py::_canonical_name: declared.lower()
+fold infrastructure/training/scheduler_resolution.py::resolve_scheduler_spec: str(declared_type or flat_type or strategy or 'cosine').lower()
+fold models/factories/model_factory.py::ModelFactory._create_diffusion_model_internal: model_type.lower()
+fold models/losses/registry.py::LossRegistry.canonical_name: name.lower()
+fold models/losses/registry.py::LossRegistry.create: name.lower()
+fold models/losses/registry.py::LossRegistry.get_loss_capabilities: name.lower()
+fold models/losses/registry.py::compatible_domains: name.lower()
+fold models/losses/weights.py::canonical_loss_name: name.lower()
+m2o dataset: spectramr.data.builders.dataset_instantiator.DatasetInstantiator._create_nifti_universal <- dicom
+m2o dataset: spectramr.data.builders.dataset_instantiator.DatasetInstantiator._create_nifti_universal <- nifti
+m2o dataset: spectramr.data.builders.dataset_instantiator.DatasetInstantiator._create_nifti_universal <- nifti_paired
+m2o model_factory.discriminator: spectramr.models.discriminators.patchgan_discriminator.PatchGANDiscriminator <- multiscale_latent_discriminator
+m2o model_factory.discriminator: spectramr.models.discriminators.patchgan_discriminator.PatchGANDiscriminator <- patch_gan
+m2o model_factory.discriminator: spectramr.models.discriminators.patchgan_discriminator.PatchGANDiscriminator <- patch_gan_discriminator
+m2o model_factory.discriminator: spectramr.models.discriminators.patchgan_discriminator.PatchGANDiscriminator <- patch_latent_discriminator
+m2o model_factory.discriminator: spectramr.models.discriminators.patchgan_discriminator.PatchGANDiscriminator <- patchgan
+m2o model_factory.discriminator: spectramr.models.discriminators.patchgan_discriminator.PatchGANDiscriminator <- patchgan_discriminator
+m2o model_factory.generator: spectramr.models.encoders.medical_dino_encoder.MedicalDINOv2Encoder <- medical_dino
+m2o model_factory.generator: spectramr.models.encoders.medical_dino_encoder.MedicalDINOv2Encoder <- medical_dino_encoder
+m2o model_factory.generator: spectramr.models.experimental.world_model.GenerativeWorldModel <- generative_world_model
+m2o model_factory.generator: spectramr.models.experimental.world_model.GenerativeWorldModel <- world_model
+m2o model_factory.generator: spectramr.models.gans.kan_gan.KANGenerator <- kan
+m2o model_factory.generator: spectramr.models.gans.kan_gan.KANGenerator <- kan_gan
+m2o model_factory.generator: spectramr.models.gans.stylegan_variants.StyleGAN2Generator <- stylegan
+m2o model_factory.generator: spectramr.models.gans.stylegan_variants.StyleGAN2Generator <- stylegan2
+m2o model_factory.generator: spectramr.models.gans.swin_transformer_kan.SwinKANGAN <- swin_kan_transformer
+m2o model_factory.generator: spectramr.models.gans.swin_transformer_kan.SwinKANGAN <- swin_transformer_kan
+m2o model_factory.generator: spectramr.models.gans.vit_kan_gan.ViTKANGenerator <- vit_kan
+m2o model_factory.generator: spectramr.models.gans.vit_kan_gan.ViTKANGenerator <- vit_kan_generator
+m2o model_factory.generator: spectramr.models.gaussian_splatting.medgs.MedGS <- gaussian_splatting
+m2o model_factory.generator: spectramr.models.gaussian_splatting.medgs.MedGS <- medgs
+m2o model_factory.generator: spectramr.models.gaussian_splatting.medgs.MedGS <- physics_aware_gaussian_splatter
+m2o model_factory.generator: spectramr.models.generators.bayesian_generators.MixtureDensityGenerator <- mixture_density
+m2o model_factory.generator: spectramr.models.generators.bayesian_generators.MixtureDensityGenerator <- mixture_density_network
+m2o model_factory.generator: spectramr.models.generators.bloch_cycle_network.BlochCycleNetwork <- bloch_cycle
+m2o model_factory.generator: spectramr.models.generators.bloch_cycle_network.BlochCycleNetwork <- bloch_cycle_network
+m2o model_factory.generator: spectramr.models.generators.capsule_network.CapsuleNetworkGenerator <- capsule_network
+m2o model_factory.generator: spectramr.models.generators.capsule_network.CapsuleNetworkGenerator <- capsule_networks
+m2o model_factory.generator: spectramr.models.generators.coil_sensitivity_network.CoilSensitivityNetwork <- coil_sensitivity
+m2o model_factory.generator: spectramr.models.generators.coil_sensitivity_network.CoilSensitivityNetwork <- coil_sensitivity_network
+m2o model_factory.generator: spectramr.models.generators.conditional_diffusion_generator.ConditionalDiffusionGenerator <- conditional_diffusion
+m2o model_factory.generator: spectramr.models.generators.conditional_diffusion_generator.ConditionalDiffusionGenerator <- conditional_diffusion_generator
+m2o model_factory.generator: spectramr.models.generators.continual_learning_unet.ContinualLearningUNet <- continual_learning
+m2o model_factory.generator: spectramr.models.generators.continual_learning_unet.ContinualLearningUNet <- continual_learning_unet
+m2o model_factory.generator: spectramr.models.generators.disentangled_mri.DisentangledMRI <- disentangled_mri
+m2o model_factory.generator: spectramr.models.generators.disentangled_mri.DisentangledMRI <- disentangled_vae
+m2o model_factory.generator: spectramr.models.generators.edsr_generator.EDSRGenerator <- edsr
+m2o model_factory.generator: spectramr.models.generators.edsr_generator.EDSRGenerator <- edsr_generator
+m2o model_factory.generator: spectramr.models.generators.elan_generator.ELANGenerator <- elan
+m2o model_factory.generator: spectramr.models.generators.elan_generator.ELANGenerator <- elan_generator
+m2o model_factory.generator: spectramr.models.generators.equivariant_diffusion_generator.EquivariantDiffusionGenerator <- equivariant_diffusion
+m2o model_factory.generator: spectramr.models.generators.equivariant_diffusion_generator.EquivariantDiffusionGenerator <- equivariant_diffusion_generator
+m2o model_factory.generator: spectramr.models.generators.equivariant_diffusion_generator.EquivariantDiffusionGenerator <- equivariant_unet
+m2o model_factory.generator: spectramr.models.generators.foundation_model.FoundationModel <- foundation_model
+m2o model_factory.generator: spectramr.models.generators.foundation_model.FoundationModel <- mamba
+m2o model_factory.generator: spectramr.models.generators.generative_variants.InvertibleNetworkGenerator <- invertible_network
+m2o model_factory.generator: spectramr.models.generators.generative_variants.InvertibleNetworkGenerator <- reversible_network
+m2o model_factory.generator: spectramr.models.generators.gflownet_generator.GFlowNetGenerator <- gflownet
+m2o model_factory.generator: spectramr.models.generators.gflownet_generator.GFlowNetGenerator <- gflownet_generator
+m2o model_factory.generator: spectramr.models.generators.graph_unet_generator.GraphUNetGenerator <- graph_unet
+m2o model_factory.generator: spectramr.models.generators.graph_unet_generator.GraphUNetGenerator <- graph_unet_diffusion
+m2o model_factory.generator: spectramr.models.generators.han_generator.HANGenerator <- han
+m2o model_factory.generator: spectramr.models.generators.han_generator.HANGenerator <- han_generator
+m2o model_factory.generator: spectramr.models.generators.hobs_generator.HoBSGenerator <- hobs
+m2o model_factory.generator: spectramr.models.generators.hobs_generator.HoBSGenerator <- hobs_generator
+m2o model_factory.generator: spectramr.models.generators.hybrid_pinn.HybridQMapGenerator <- hybrid_pinn
+m2o model_factory.generator: spectramr.models.generators.hybrid_pinn.HybridQMapGenerator <- hybrid_qmap_generator
+m2o model_factory.generator: spectramr.models.generators.hypernetwork_generator.HypernetworkGenerator <- hypernetwork
+m2o model_factory.generator: spectramr.models.generators.hypernetwork_generator.HypernetworkGenerator <- hypernetwork_generator
+m2o model_factory.generator: spectramr.models.generators.kan_vae_generator.KANVAEGenerator <- fourier_kan_vae
+m2o model_factory.generator: spectramr.models.generators.kan_vae_generator.KANVAEGenerator <- wavelet_kan_vae
+m2o model_factory.generator: spectramr.models.generators.kan_variants.MoEKANGenerator <- moe_kan
+m2o model_factory.generator: spectramr.models.generators.kan_variants.MoEKANGenerator <- moe_kan_generator
+m2o model_factory.generator: spectramr.models.generators.kspace_cold_diffusion.generator.KSpaceColdDiffusionGenerator <- kspace_cold_diffusion
+m2o model_factory.generator: spectramr.models.generators.kspace_cold_diffusion.generator.KSpaceColdDiffusionGenerator <- kspace_cold_diffusion_generator
+m2o model_factory.generator: spectramr.models.generators.kspace_gpt.KSpaceGPT <- causal_transformer
+m2o model_factory.generator: spectramr.models.generators.kspace_gpt.KSpaceGPT <- kspace_gpt
+m2o model_factory.generator: spectramr.models.generators.kspace_gpt.KSpaceGPT <- kspace_gpt_foundation
+m2o model_factory.generator: spectramr.models.generators.lans_generator.LaNSGenerator <- lans
+m2o model_factory.generator: spectramr.models.generators.lans_generator.LaNSGenerator <- lans_generator
+m2o model_factory.generator: spectramr.models.generators.laplace_diffusion_generator.LaplaceDiffusionGenerator <- laplace_diffusion
+m2o model_factory.generator: spectramr.models.generators.laplace_diffusion_generator.LaplaceDiffusionGenerator <- laplace_diffusion_generator
+m2o model_factory.generator: spectramr.models.generators.latent_diffusion_generator.LatentDiffusionGenerator <- latent_diffusion
+m2o model_factory.generator: spectramr.models.generators.latent_diffusion_generator.LatentDiffusionGenerator <- latent_gan_generator
+m2o model_factory.generator: spectramr.models.generators.mamba_unet.MambaReconstruction <- MambaReconstruction
+m2o model_factory.generator: spectramr.models.generators.mamba_unet.MambaReconstruction <- mamba_reconstruction
+m2o model_factory.generator: spectramr.models.generators.mamba_unet.MambaReconstruction <- mambareconstruction
+m2o model_factory.generator: spectramr.models.generators.multicontrast_fusion_generator.MultiContrastFusionGenerator <- fusion_unet
+m2o model_factory.generator: spectramr.models.generators.multicontrast_fusion_generator.MultiContrastFusionGenerator <- multi_contrast_fusion
+m2o model_factory.generator: spectramr.models.generators.multicontrast_fusion_generator.MultiContrastFusionGenerator <- multi_contrast_fusion_generator
+m2o model_factory.generator: spectramr.models.generators.multicontrast_fusion_generator.MultiContrastFusionGenerator <- multicontrast_fusion
+m2o model_factory.generator: spectramr.models.generators.nafnet_generator.NAFNetGenerator <- nafnet
+m2o model_factory.generator: spectramr.models.generators.nafnet_generator.NAFNetGenerator <- nafnet_generator
+m2o model_factory.generator: spectramr.models.generators.nafnet_generator.NAFNetGenerator <- nafnets
+m2o model_factory.generator: spectramr.models.generators.nca_generator.NCAGenerator <- nca
+m2o model_factory.generator: spectramr.models.generators.nca_generator.NCAGenerator <- nca_generator
+m2o model_factory.generator: spectramr.models.generators.neural_cache.NeuralCacheGenerator <- neural_ca
+m2o model_factory.generator: spectramr.models.generators.neural_cache.NeuralCacheGenerator <- neural_cache
+m2o model_factory.generator: spectramr.models.generators.neural_ode_generator.NeuralODEGenerator <- neural_ode
+m2o model_factory.generator: spectramr.models.generators.neural_ode_generator.NeuralODEGenerator <- neural_ode_adaptive
+m2o model_factory.generator: spectramr.models.generators.neural_ode_generator.NeuralODEGenerator <- neural_ode_generator
+m2o model_factory.generator: spectramr.models.generators.normalizing_flow_generator.NormalizingFlowGenerator <- normalizing_flow
+m2o model_factory.generator: spectramr.models.generators.normalizing_flow_generator.NormalizingFlowGenerator <- normalizing_flow_image
+m2o model_factory.generator: spectramr.models.generators.physics_driven_network.UnrolledPhysicsNetwork <- physics_driven
+m2o model_factory.generator: spectramr.models.generators.physics_driven_network.UnrolledPhysicsNetwork <- physics_driven_network
+m2o model_factory.generator: spectramr.models.generators.physics_driven_network.UnrolledPhysicsNetwork <- pinn
+m2o model_factory.generator: spectramr.models.generators.pinn_nerf_generator.PINNNeRFGenerator <- pin_nerf
+m2o model_factory.generator: spectramr.models.generators.pinn_nerf_generator.PINNNeRFGenerator <- pinn_nerf
+m2o model_factory.generator: spectramr.models.generators.pma_varnet.PMAVarNet <- jfe_varnet
+m2o model_factory.generator: spectramr.models.generators.pma_varnet.PMAVarNet <- pma_varnet
+m2o model_factory.generator: spectramr.models.generators.rcan_generator.RCANGenerator <- rcan
+m2o model_factory.generator: spectramr.models.generators.rcan_generator.RCANGenerator <- rcan_generator
+m2o model_factory.generator: spectramr.models.generators.rician_diffusion_generator.RicianDiffusionGenerator <- rician_diffusion
+m2o model_factory.generator: spectramr.models.generators.rician_diffusion_generator.RicianDiffusionGenerator <- rician_diffusion_generator
+m2o model_factory.generator: spectramr.models.generators.score_based_diffusion_generator.ScoreBasedDiffusionGenerator <- score_based_diffusion
+m2o model_factory.generator: spectramr.models.generators.score_based_diffusion_generator.ScoreBasedDiffusionGenerator <- score_based_diffusion_generator
+m2o model_factory.generator: spectramr.models.generators.score_based_diffusion_generator.ScoreBasedDiffusionGenerator <- score_based_unet
+m2o model_factory.generator: spectramr.models.generators.slice_to_volume_generator.SliceToVolumeGenerator <- slice_to_volume
+m2o model_factory.generator: spectramr.models.generators.slice_to_volume_generator.SliceToVolumeGenerator <- slice_to_volume_generator
+m2o model_factory.generator: spectramr.models.generators.sparse_vae_generator.SparseVAEGenerator <- sparse_vae
+m2o model_factory.generator: spectramr.models.generators.sparse_vae_generator.SparseVAEGenerator <- sparse_vae_generator
+m2o model_factory.generator: spectramr.models.generators.swin_transformer_generator.SwinTransformerGenerator <- swin
+m2o model_factory.generator: spectramr.models.generators.swin_transformer_generator.SwinTransformerGenerator <- swin_transformer
+m2o model_factory.generator: spectramr.models.generators.swin_transformer_generator.SwinTransformerGenerator <- transformer_unet
+m2o model_factory.generator: spectramr.models.generators.swinir_generator.SwinIRGenerator <- swin_ir
+m2o model_factory.generator: spectramr.models.generators.swinir_generator.SwinIRGenerator <- swinir
+m2o model_factory.generator: spectramr.models.generators.swinir_generator.SwinIRGenerator <- swinir_generator
+m2o model_factory.generator: spectramr.models.generators.trellis_structured_vae.TrellisStructuredGaussianVAEGenerator <- trellis_gaussian
+m2o model_factory.generator: spectramr.models.generators.trellis_structured_vae.TrellisStructuredGaussianVAEGenerator <- trellis_gaussian_vae
+m2o model_factory.generator: spectramr.models.generators.trellis_structured_vae.TrellisStructuredMeshVAEGenerator <- trellis_mesh
+m2o model_factory.generator: spectramr.models.generators.trellis_structured_vae.TrellisStructuredMeshVAEGenerator <- trellis_mesh_vae
+m2o model_factory.generator: spectramr.models.generators.unrolled_reconstruction_generator.UnrolledReconstructionGenerator <- unrolled_list
+m2o model_factory.generator: spectramr.models.generators.unrolled_reconstruction_generator.UnrolledReconstructionGenerator <- unrolled_reconstruction
+m2o model_factory.generator: spectramr.models.generators.vae_generator.VAEGenerator <- vae
+m2o model_factory.generator: spectramr.models.generators.vae_generator.VAEGenerator <- vae_generator
+m2o model_factory.generator: spectramr.models.generators.vision_transformer.VisionTransformer <- standard_vit
+m2o model_factory.generator: spectramr.models.generators.vision_transformer.VisionTransformer <- vision_transformer
+m2o model_factory.generator: spectramr.models.generators.vision_transformer.VisionTransformer <- vit
+m2o model_factory.generator: spectramr.models.generators.vnet_generator.VNetGenerator <- vnet
+m2o model_factory.generator: spectramr.models.generators.vnet_generator.VNetGenerator <- vnet_generator
+m2o model_factory.generator: spectramr.models.generators.vqgan_generator.VQGANGenerator <- vqgan
+m2o model_factory.generator: spectramr.models.generators.vqgan_generator.VQGANGenerator <- vqgan_generator
+m2o model_factory.generator: spectramr.models.generators.vqvae_generator.VQVAEGenerator <- vq_vae
+m2o model_factory.generator: spectramr.models.generators.vqvae_generator.VQVAEGenerator <- vqvae
+m2o model_factory.generator: spectramr.models.generators.vqvae_generator.VQVAEGenerator <- vqvae_generator
+m2o model_factory.generator: spectramr.models.geometric.b0_estimator.B0Estimator <- b0_estimator
+m2o model_factory.generator: spectramr.models.geometric.b0_estimator.B0Estimator <- b0_mapping
+m2o model_factory.generator: spectramr.models.inr.motion.DualMotionINR <- dual_motion_inr
+m2o model_factory.generator: spectramr.models.inr.motion.DualMotionINR <- motion_inr
+m2o model_factory.generator: spectramr.models.mae.mae_generator.MAEGenerator <- mae
+m2o model_factory.generator: spectramr.models.mae.mae_generator.MAEGenerator <- mae_mri
+m2o model_factory.generator: spectramr.models.mamba.d2_mamba.D2Mamba <- d2_mamba
+m2o model_factory.generator: spectramr.models.mamba.d2_mamba.D2Mamba <- vision_mamba
+m2o model_factory.generator: spectramr.models.reconstruction.unet.UNet <- configurable_unet
+m2o model_factory.generator: spectramr.models.reconstruction.unet.UNet <- enhanced_deep_unet
+m2o model_factory.generator: spectramr.models.reconstruction.unet.UNet <- enhanced_unet
+m2o model_factory.generator: spectramr.models.reconstruction.unet.UNet <- standard_unet
+m2o model_registry: spectramr.models.discriminators.patchgan_discriminator.PatchGANDiscriminator <- multiscale_latent_discriminator
+m2o model_registry: spectramr.models.discriminators.patchgan_discriminator.PatchGANDiscriminator <- patch_gan
+m2o model_registry: spectramr.models.discriminators.patchgan_discriminator.PatchGANDiscriminator <- patch_gan_discriminator
+m2o model_registry: spectramr.models.discriminators.patchgan_discriminator.PatchGANDiscriminator <- patch_latent_discriminator
+m2o model_registry: spectramr.models.discriminators.patchgan_discriminator.PatchGANDiscriminator <- patchgan
+m2o model_registry: spectramr.models.discriminators.patchgan_discriminator.PatchGANDiscriminator <- patchgan_discriminator
+m2o model_registry: spectramr.models.encoders.medical_dino_encoder.MedicalDINOv2Encoder <- medical_dino
+m2o model_registry: spectramr.models.encoders.medical_dino_encoder.MedicalDINOv2Encoder <- medical_dino_encoder
+m2o model_registry: spectramr.models.experimental.world_model.GenerativeWorldModel <- generative_world_model
+m2o model_registry: spectramr.models.experimental.world_model.GenerativeWorldModel <- world_model
+m2o model_registry: spectramr.models.gans.kan_gan.KANGenerator <- kan
+m2o model_registry: spectramr.models.gans.kan_gan.KANGenerator <- kan_gan
+m2o model_registry: spectramr.models.gans.stylegan_variants.StyleGAN2Generator <- stylegan
+m2o model_registry: spectramr.models.gans.stylegan_variants.StyleGAN2Generator <- stylegan2
+m2o model_registry: spectramr.models.gans.swin_transformer_kan.SwinKANGAN <- swin_kan_transformer
+m2o model_registry: spectramr.models.gans.swin_transformer_kan.SwinKANGAN <- swin_transformer_kan
+m2o model_registry: spectramr.models.gans.vit_kan_gan.ViTKANGenerator <- vit_kan
+m2o model_registry: spectramr.models.gans.vit_kan_gan.ViTKANGenerator <- vit_kan_generator
+m2o model_registry: spectramr.models.gaussian_splatting.medgs.MedGS <- gaussian_splatting
+m2o model_registry: spectramr.models.gaussian_splatting.medgs.MedGS <- medgs
+m2o model_registry: spectramr.models.gaussian_splatting.medgs.MedGS <- physics_aware_gaussian_splatter
+m2o model_registry: spectramr.models.generators.bayesian_generators.MixtureDensityGenerator <- mixture_density
+m2o model_registry: spectramr.models.generators.bayesian_generators.MixtureDensityGenerator <- mixture_density_network
+m2o model_registry: spectramr.models.generators.bloch_cycle_network.BlochCycleNetwork <- bloch_cycle
+m2o model_registry: spectramr.models.generators.bloch_cycle_network.BlochCycleNetwork <- bloch_cycle_network
+m2o model_registry: spectramr.models.generators.capsule_network.CapsuleNetworkGenerator <- capsule_network
+m2o model_registry: spectramr.models.generators.capsule_network.CapsuleNetworkGenerator <- capsule_networks
+m2o model_registry: spectramr.models.generators.coil_sensitivity_network.CoilSensitivityNetwork <- coil_sensitivity
+m2o model_registry: spectramr.models.generators.coil_sensitivity_network.CoilSensitivityNetwork <- coil_sensitivity_network
+m2o model_registry: spectramr.models.generators.conditional_diffusion_generator.ConditionalDiffusionGenerator <- conditional_diffusion
+m2o model_registry: spectramr.models.generators.conditional_diffusion_generator.ConditionalDiffusionGenerator <- conditional_diffusion_generator
+m2o model_registry: spectramr.models.generators.continual_learning_unet.ContinualLearningUNet <- continual_learning
+m2o model_registry: spectramr.models.generators.continual_learning_unet.ContinualLearningUNet <- continual_learning_unet
+m2o model_registry: spectramr.models.generators.disentangled_mri.DisentangledMRI <- disentangled_mri
+m2o model_registry: spectramr.models.generators.disentangled_mri.DisentangledMRI <- disentangled_vae
+m2o model_registry: spectramr.models.generators.edsr_generator.EDSRGenerator <- edsr
+m2o model_registry: spectramr.models.generators.edsr_generator.EDSRGenerator <- edsr_generator
+m2o model_registry: spectramr.models.generators.elan_generator.ELANGenerator <- elan
+m2o model_registry: spectramr.models.generators.elan_generator.ELANGenerator <- elan_generator
+m2o model_registry: spectramr.models.generators.equivariant_diffusion_generator.EquivariantDiffusionGenerator <- equivariant_diffusion
+m2o model_registry: spectramr.models.generators.equivariant_diffusion_generator.EquivariantDiffusionGenerator <- equivariant_diffusion_generator
+m2o model_registry: spectramr.models.generators.equivariant_diffusion_generator.EquivariantDiffusionGenerator <- equivariant_unet
+m2o model_registry: spectramr.models.generators.foundation_model.FoundationModel <- foundation_model
+m2o model_registry: spectramr.models.generators.foundation_model.FoundationModel <- mamba
+m2o model_registry: spectramr.models.generators.generative_variants.InvertibleNetworkGenerator <- invertible_network
+m2o model_registry: spectramr.models.generators.generative_variants.InvertibleNetworkGenerator <- reversible_network
+m2o model_registry: spectramr.models.generators.gflownet_generator.GFlowNetGenerator <- gflownet
+m2o model_registry: spectramr.models.generators.gflownet_generator.GFlowNetGenerator <- gflownet_generator
+m2o model_registry: spectramr.models.generators.graph_unet_generator.GraphUNetGenerator <- graph_unet
+m2o model_registry: spectramr.models.generators.graph_unet_generator.GraphUNetGenerator <- graph_unet_diffusion
+m2o model_registry: spectramr.models.generators.han_generator.HANGenerator <- han
+m2o model_registry: spectramr.models.generators.han_generator.HANGenerator <- han_generator
+m2o model_registry: spectramr.models.generators.hobs_generator.HoBSGenerator <- hobs
+m2o model_registry: spectramr.models.generators.hobs_generator.HoBSGenerator <- hobs_generator
+m2o model_registry: spectramr.models.generators.hybrid_pinn.HybridQMapGenerator <- hybrid_pinn
+m2o model_registry: spectramr.models.generators.hybrid_pinn.HybridQMapGenerator <- hybrid_qmap_generator
+m2o model_registry: spectramr.models.generators.hypernetwork_generator.HypernetworkGenerator <- hypernetwork
+m2o model_registry: spectramr.models.generators.hypernetwork_generator.HypernetworkGenerator <- hypernetwork_generator
+m2o model_registry: spectramr.models.generators.kan_vae_generator.KANVAEGenerator <- fourier_kan_vae
+m2o model_registry: spectramr.models.generators.kan_vae_generator.KANVAEGenerator <- wavelet_kan_vae
+m2o model_registry: spectramr.models.generators.kan_variants.MoEKANGenerator <- moe_kan
+m2o model_registry: spectramr.models.generators.kan_variants.MoEKANGenerator <- moe_kan_generator
+m2o model_registry: spectramr.models.generators.kspace_cold_diffusion.generator.KSpaceColdDiffusionGenerator <- kspace_cold_diffusion
+m2o model_registry: spectramr.models.generators.kspace_cold_diffusion.generator.KSpaceColdDiffusionGenerator <- kspace_cold_diffusion_generator
+m2o model_registry: spectramr.models.generators.kspace_gpt.KSpaceGPT <- causal_transformer
+m2o model_registry: spectramr.models.generators.kspace_gpt.KSpaceGPT <- kspace_gpt
+m2o model_registry: spectramr.models.generators.kspace_gpt.KSpaceGPT <- kspace_gpt_foundation
+m2o model_registry: spectramr.models.generators.lans_generator.LaNSGenerator <- lans
+m2o model_registry: spectramr.models.generators.lans_generator.LaNSGenerator <- lans_generator
+m2o model_registry: spectramr.models.generators.laplace_diffusion_generator.LaplaceDiffusionGenerator <- laplace_diffusion
+m2o model_registry: spectramr.models.generators.laplace_diffusion_generator.LaplaceDiffusionGenerator <- laplace_diffusion_generator
+m2o model_registry: spectramr.models.generators.latent_diffusion_generator.LatentDiffusionGenerator <- latent_diffusion
+m2o model_registry: spectramr.models.generators.latent_diffusion_generator.LatentDiffusionGenerator <- latent_gan_generator
+m2o model_registry: spectramr.models.generators.mamba_unet.MambaReconstruction <- MambaReconstruction
+m2o model_registry: spectramr.models.generators.mamba_unet.MambaReconstruction <- mamba_reconstruction
+m2o model_registry: spectramr.models.generators.mamba_unet.MambaReconstruction <- mambareconstruction
+m2o model_registry: spectramr.models.generators.multicontrast_fusion_generator.MultiContrastFusionGenerator <- fusion_unet
+m2o model_registry: spectramr.models.generators.multicontrast_fusion_generator.MultiContrastFusionGenerator <- multi_contrast_fusion
+m2o model_registry: spectramr.models.generators.multicontrast_fusion_generator.MultiContrastFusionGenerator <- multi_contrast_fusion_generator
+m2o model_registry: spectramr.models.generators.multicontrast_fusion_generator.MultiContrastFusionGenerator <- multicontrast_fusion
+m2o model_registry: spectramr.models.generators.nafnet_generator.NAFNetGenerator <- nafnet
+m2o model_registry: spectramr.models.generators.nafnet_generator.NAFNetGenerator <- nafnet_generator
+m2o model_registry: spectramr.models.generators.nafnet_generator.NAFNetGenerator <- nafnets
+m2o model_registry: spectramr.models.generators.nca_generator.NCAGenerator <- nca
+m2o model_registry: spectramr.models.generators.nca_generator.NCAGenerator <- nca_generator
+m2o model_registry: spectramr.models.generators.neural_cache.NeuralCacheGenerator <- neural_ca
+m2o model_registry: spectramr.models.generators.neural_cache.NeuralCacheGenerator <- neural_cache
+m2o model_registry: spectramr.models.generators.neural_ode_generator.NeuralODEGenerator <- neural_ode
+m2o model_registry: spectramr.models.generators.neural_ode_generator.NeuralODEGenerator <- neural_ode_adaptive
+m2o model_registry: spectramr.models.generators.neural_ode_generator.NeuralODEGenerator <- neural_ode_generator
+m2o model_registry: spectramr.models.generators.normalizing_flow_generator.NormalizingFlowGenerator <- normalizing_flow
+m2o model_registry: spectramr.models.generators.normalizing_flow_generator.NormalizingFlowGenerator <- normalizing_flow_image
+m2o model_registry: spectramr.models.generators.physics_driven_network.UnrolledPhysicsNetwork <- physics_driven
+m2o model_registry: spectramr.models.generators.physics_driven_network.UnrolledPhysicsNetwork <- physics_driven_network
+m2o model_registry: spectramr.models.generators.physics_driven_network.UnrolledPhysicsNetwork <- pinn
+m2o model_registry: spectramr.models.generators.pinn_nerf_generator.PINNNeRFGenerator <- pin_nerf
+m2o model_registry: spectramr.models.generators.pinn_nerf_generator.PINNNeRFGenerator <- pinn_nerf
+m2o model_registry: spectramr.models.generators.pma_varnet.PMAVarNet <- jfe_varnet
+m2o model_registry: spectramr.models.generators.pma_varnet.PMAVarNet <- pma_varnet
+m2o model_registry: spectramr.models.generators.rcan_generator.RCANGenerator <- rcan
+m2o model_registry: spectramr.models.generators.rcan_generator.RCANGenerator <- rcan_generator
+m2o model_registry: spectramr.models.generators.rician_diffusion_generator.RicianDiffusionGenerator <- rician_diffusion
+m2o model_registry: spectramr.models.generators.rician_diffusion_generator.RicianDiffusionGenerator <- rician_diffusion_generator
+m2o model_registry: spectramr.models.generators.score_based_diffusion_generator.ScoreBasedDiffusionGenerator <- score_based_diffusion
+m2o model_registry: spectramr.models.generators.score_based_diffusion_generator.ScoreBasedDiffusionGenerator <- score_based_diffusion_generator
+m2o model_registry: spectramr.models.generators.score_based_diffusion_generator.ScoreBasedDiffusionGenerator <- score_based_unet
+m2o model_registry: spectramr.models.generators.slice_to_volume_generator.SliceToVolumeGenerator <- slice_to_volume
+m2o model_registry: spectramr.models.generators.slice_to_volume_generator.SliceToVolumeGenerator <- slice_to_volume_generator
+m2o model_registry: spectramr.models.generators.sparse_vae_generator.SparseVAEGenerator <- sparse_vae
+m2o model_registry: spectramr.models.generators.sparse_vae_generator.SparseVAEGenerator <- sparse_vae_generator
+m2o model_registry: spectramr.models.generators.swin_transformer_generator.SwinTransformerGenerator <- swin
+m2o model_registry: spectramr.models.generators.swin_transformer_generator.SwinTransformerGenerator <- swin_transformer
+m2o model_registry: spectramr.models.generators.swin_transformer_generator.SwinTransformerGenerator <- transformer_unet
+m2o model_registry: spectramr.models.generators.swinir_generator.SwinIRGenerator <- swin_ir
+m2o model_registry: spectramr.models.generators.swinir_generator.SwinIRGenerator <- swinir
+m2o model_registry: spectramr.models.generators.swinir_generator.SwinIRGenerator <- swinir_generator
+m2o model_registry: spectramr.models.generators.trellis_structured_vae.TrellisStructuredGaussianVAEGenerator <- trellis_gaussian
+m2o model_registry: spectramr.models.generators.trellis_structured_vae.TrellisStructuredGaussianVAEGenerator <- trellis_gaussian_vae
+m2o model_registry: spectramr.models.generators.trellis_structured_vae.TrellisStructuredMeshVAEGenerator <- trellis_mesh
+m2o model_registry: spectramr.models.generators.trellis_structured_vae.TrellisStructuredMeshVAEGenerator <- trellis_mesh_vae
+m2o model_registry: spectramr.models.generators.unrolled_reconstruction_generator.UnrolledReconstructionGenerator <- unrolled_list
+m2o model_registry: spectramr.models.generators.unrolled_reconstruction_generator.UnrolledReconstructionGenerator <- unrolled_reconstruction
+m2o model_registry: spectramr.models.generators.vae_generator.VAEGenerator <- vae
+m2o model_registry: spectramr.models.generators.vae_generator.VAEGenerator <- vae_generator
+m2o model_registry: spectramr.models.generators.vision_transformer.VisionTransformer <- standard_vit
+m2o model_registry: spectramr.models.generators.vision_transformer.VisionTransformer <- vision_transformer
+m2o model_registry: spectramr.models.generators.vision_transformer.VisionTransformer <- vit
+m2o model_registry: spectramr.models.generators.vnet_generator.VNetGenerator <- vnet
+m2o model_registry: spectramr.models.generators.vnet_generator.VNetGenerator <- vnet_generator
+m2o model_registry: spectramr.models.generators.vqgan_generator.VQGANGenerator <- vqgan
+m2o model_registry: spectramr.models.generators.vqgan_generator.VQGANGenerator <- vqgan_generator
+m2o model_registry: spectramr.models.generators.vqvae_generator.VQVAEGenerator <- vq_vae
+m2o model_registry: spectramr.models.generators.vqvae_generator.VQVAEGenerator <- vqvae
+m2o model_registry: spectramr.models.generators.vqvae_generator.VQVAEGenerator <- vqvae_generator
+m2o model_registry: spectramr.models.geometric.b0_estimator.B0Estimator <- b0_estimator
+m2o model_registry: spectramr.models.geometric.b0_estimator.B0Estimator <- b0_mapping
+m2o model_registry: spectramr.models.inr.motion.DualMotionINR <- dual_motion_inr
+m2o model_registry: spectramr.models.inr.motion.DualMotionINR <- motion_inr
+m2o model_registry: spectramr.models.mae.mae_generator.MAEGenerator <- mae
+m2o model_registry: spectramr.models.mae.mae_generator.MAEGenerator <- mae_mri
+m2o model_registry: spectramr.models.mamba.d2_mamba.D2Mamba <- d2_mamba
+m2o model_registry: spectramr.models.mamba.d2_mamba.D2Mamba <- vision_mamba
+m2o model_registry: spectramr.models.reconstruction.unet.UNet <- configurable_unet
+m2o model_registry: spectramr.models.reconstruction.unet.UNet <- enhanced_deep_unet
+m2o model_registry: spectramr.models.reconstruction.unet.UNet <- enhanced_unet
+m2o model_registry: spectramr.models.reconstruction.unet.UNet <- standard_unet
+m2o sampling_pattern: spectramr.infrastructure.physics.sampling.accelerators.native_sweeps.RadialKSpaceAccelerator <- golden_angle
+m2o sampling_pattern: spectramr.infrastructure.physics.sampling.accelerators.native_sweeps.RadialKSpaceAccelerator <- radial
+m2o sampling_pattern: spectramr.infrastructure.physics.sampling.accelerators.native_lines.UniformCartesianKSpaceAccelerator <- equispaced
+m2o sampling_pattern: spectramr.infrastructure.physics.sampling.accelerators.native_lines.UniformCartesianKSpaceAccelerator <- uniform_cartesian
+m2o strategy: spectramr.infrastructure.training.strategies.cycle_bloch_strategy.CycleBlochStrategy <- cycle_bloch
+m2o strategy: spectramr.infrastructure.training.strategies.cycle_bloch_strategy.CycleBlochStrategy <- symplectic_bloch
+m2o strategy: spectramr.infrastructure.training.strategies.diffusion.strategy.DiffusionTrainingStrategy <- diffusion
+m2o strategy: spectramr.infrastructure.training.strategies.diffusion.strategy.DiffusionTrainingStrategy <- tissue_diffusion_pretrain
+m2o strategy: spectramr.infrastructure.training.strategies.equivariant_imaging_strategy.EquivariantImagingStrategy <- equivariant_imaging
+m2o strategy: spectramr.infrastructure.training.strategies.equivariant_imaging_strategy.EquivariantImagingStrategy <- robust_ei
+m2o strategy: spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy <- fisher_rao_flow
+m2o strategy: spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy <- frontdoor_federated
+m2o strategy: spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy <- frontdoor_scanner
+m2o strategy: spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy <- heisenberg_phase
+m2o strategy: spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy <- hjb_trajectory
+m2o strategy: spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy <- hjb_waveform
+m2o strategy: spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy <- hodge_motion
+m2o strategy: spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy <- hyperbolic_cardiac
+m2o strategy: spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy <- koopman_fmri
+m2o strategy: spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy <- primary_ideal
+m2o strategy: spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy <- reconstruction
+m2o strategy: spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy <- sheaf_kspace
+m2o strategy: spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy <- sheaf_multi_contrast
+m2o strategy: spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy <- sle_compressed_sensing
+m2o strategy: spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy <- spectral_triple
+m2o strategy: spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy <- stein_federated
+m2o strategy: spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy <- tropical_mrf
+m2o strategy: spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy <- tropical_quantitative_maps
+m2o strategy: spectramr.infrastructure.training.strategies.ssdu_strategy.SSDUReconstructionStrategy <- robust_ssdu
+m2o strategy: spectramr.infrastructure.training.strategies.ssdu_strategy.SSDUReconstructionStrategy <- ssdu
+two_banks degradation[b0]
+two_banks degradation[chemical_shift]
+two_banks degradation[gibbs]
+two_banks degradation[gradient_nonlinearity]
+two_banks degradation[magic_angle]

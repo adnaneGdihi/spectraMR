@@ -50,7 +50,7 @@ def test_kspace_generator_forward() -> None:
     mask = torch.zeros(2, 1, 64, 64)
     mask[..., ::2] = 1.0
 
-    output = model(x, timestep=timesteps, kspace_measured=x * mask, mask=mask)
+    output = model(x, timesteps=timesteps, kspace_measured=x * mask, mask=mask)
     if isinstance(output, tuple):  # (output, scale) when training=True
         output = output[0]
 
@@ -68,12 +68,12 @@ def test_pure_kspace_unet_rejects_explicit_attention() -> None:
         KSpaceColdDiffusionGenerator(**_PURE_KSPACE_KWARGS, attention_type="self")
 
 
-def test_pure_kspace_unet_rejects_defaulted_attention() -> None:
-    """Omitting the key is not an escape hatch: the default is ``'self'``.
+def test_pure_kspace_unet_resolves_omitted_attention_to_none() -> None:
+    """An omitted ``attention_type`` resolves to ``'none'`` on a seamless backbone.
 
-    This is the case the old forward test tripped over. An arm that simply never
-    declares ``attention_type`` must fail at build time too, otherwise the facade
-    returns through the back door.
+    The seam guard checks the EXPLICIT argument (see the test above); "nobody asked"
+    builds no attention, and the resolved value is what the model records.
     """
-    with pytest.raises(ValueError, match="no attention seam"):
-        KSpaceColdDiffusionGenerator(**_PURE_KSPACE_KWARGS)
+    model = KSpaceColdDiffusionGenerator(**_PURE_KSPACE_KWARGS)
+    assert type(model.backbone).__name__ == "PureKSpaceUNet"
+    assert not [n for n, m in model.backbone.named_modules() if "Attention" in type(m).__name__]

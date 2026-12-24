@@ -90,7 +90,7 @@ class GeoMambaUNet(nn.Module):
         out_channels: number of output channels (typically equal
             to in_channels for reconstruction).
         d_model: token embedding dimension (Mamba inner width).
-        n_blocks: number of stacked FiLMMambaBlock blocks.
+        num_blocks: number of stacked FiLMMambaBlock blocks.
         contrast_dim: contrast-embedding dimension; the
             ``n_contrasts`` learnable rows are looked up by
             ``contrast_id`` at forward time.
@@ -111,7 +111,7 @@ class GeoMambaUNet(nn.Module):
         in_channels: int = 1,
         out_channels: int = 1,
         d_model: int = 64,
-        n_blocks: int = 4,
+        num_blocks: int = 4,
         contrast_dim: int = 8,
         n_contrasts: int = 3,
         d_state: int = 16,
@@ -130,7 +130,7 @@ class GeoMambaUNet(nn.Module):
         self.in_channels = in_channels
         self.out_channels = out_channels
         self.d_model = d_model
-        self.n_blocks = n_blocks
+        self.n_blocks = num_blocks
         self.contrast_dim = contrast_dim
         self.n_contrasts = n_contrasts
 
@@ -175,7 +175,7 @@ class GeoMambaUNet(nn.Module):
                     film_hidden_mult=film_hidden_mult,
                     dropout=dropout,
                 )
-                for _ in range(n_blocks)
+                for _ in range(num_blocks)
             ]
         )
 

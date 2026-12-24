@@ -15,7 +15,12 @@ from typing import Any
 import torch
 
 #: The generator helpers this module reads, in the order their keys are merged.
-KAN_TELEMETRY_HELPERS: tuple[str, ...] = ("get_kan_gate_telemetry", "get_kan_trust_map_telemetry")
+KAN_TELEMETRY_HELPERS: tuple[str, ...] = (
+    "get_kan_gate_telemetry",
+    "get_kan_trust_map_telemetry",
+    "get_attention_gamma_telemetry",
+    "get_parameter_norm_telemetry",
+)
 
 
 def kan_telemetry_due(step: int, log_interval: int) -> bool:
@@ -55,9 +60,37 @@ def kan_telemetry_keys(model: Any) -> frozenset[str]:
     return frozenset(keys)
 
 
+#: Column for the step policy's global gradient norm, read before the engine clips.
+GRAD_NORM_KEY = "grad_norm/pre_clip"
+
+
+def grad_norm_telemetry_keys(step_policy: Any) -> frozenset[str]:
+    """The gradient-norm column, for a step policy that records one."""
+    if hasattr(step_policy, "last_pre_clip_grad_norm"):
+        return frozenset({GRAD_NORM_KEY})
+    return frozenset()
+
+
+def collect_grad_norm_telemetry(
+    step_policy: Any, step: int, log_interval: int
+) -> dict[str, torch.Tensor]:
+    """The previous optimizer step's pre-clip gradient norm, at the logging cadence.
+
+    Read while the next step's loss is assembled, so the value belongs to the step before
+    the row it lands in. Empty until the policy has recorded one.
+    """
+    if not kan_telemetry_due(step, log_interval):
+        return {}
+    norm = getattr(step_policy, "last_pre_clip_grad_norm", None)
+    return {} if norm is None else {GRAD_NORM_KEY: norm}
+
+
 __all__ = [
+    "GRAD_NORM_KEY",
     "KAN_TELEMETRY_HELPERS",
+    "collect_grad_norm_telemetry",
     "collect_kan_telemetry",
+    "grad_norm_telemetry_keys",
     "kan_telemetry_due",
     "kan_telemetry_keys",
 ]

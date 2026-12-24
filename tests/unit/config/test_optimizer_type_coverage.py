@@ -10,7 +10,7 @@ This test suite:
   1. Calls create_single_optimizer() with each enum value
   2. Verifies a valid torch.optim.Optimizer is returned
   3. Verifies param_groups are populated (parameters are registered)
-  4. Documents known third-party dependencies (lars, lamb) with xfail markers
+  4. Covers lars and lamb, which are implemented in-repo
 """
 
 from __future__ import annotations
@@ -41,30 +41,14 @@ def tiny_params():
 class TestOptimizerTypeCoverage:
     """Every OptimizerType enum value must produce a valid Optimizer."""
 
-    # (optimizer_type_value, requires_extra_pkg)
-    CASES = [
-        ("adam", False),
-        ("adamw", False),
-        ("sgd", False),
-        ("rmsprop", False),
-        ("lars", False),  # in-repo since 2026-07-30
-        ("lamb", False),  # in-repo since 2026-07-30
-    ]
+    CASES = ("adam", "adamw", "sgd", "rmsprop", "lars", "lamb")
 
-    @pytest.mark.parametrize("opt_type,needs_extra", CASES, ids=[c[0] for c in CASES])
-    def test_optimizer_created(self, opt_type: str, needs_extra: bool, tiny_params):
+    @pytest.mark.parametrize("opt_type", CASES)
+    def test_optimizer_created(self, opt_type: str, tiny_params):
         """create_single_optimizer must return a valid Optimizer for each type."""
         from spectramr.infrastructure.training.builders.optimization_builder import (
             OptimizationBuilder,
         )
-
-        if needs_extra:
-            pytest.xfail(
-                reason=f"'{opt_type}' optimizer requires a third-party package "
-                "(apex/timm). This is a DOCUMENTED GAP: the OptimizerType enum "
-                "declares it but the builder has no implementation. Either add "
-                "the implementation or remove the enum value.",
-            )
 
         optimizer = OptimizationBuilder.create_single_optimizer(
             parameters=tiny_params,
@@ -81,17 +65,12 @@ class TestOptimizerTypeCoverage:
             len(optimizer.param_groups[0]["params"]) > 0
         ), "First param_group has no parameters."
 
-    @pytest.mark.parametrize("opt_type,needs_extra", CASES, ids=[c[0] for c in CASES])
-    def test_optimizer_lr_is_respected(
-        self, opt_type: str, needs_extra: bool, tiny_params
-    ):
+    @pytest.mark.parametrize("opt_type", CASES)
+    def test_optimizer_lr_is_respected(self, opt_type: str, tiny_params):
         """The configured learning rate must appear in the optimizer's param_groups."""
         from spectramr.infrastructure.training.builders.optimization_builder import (
             OptimizationBuilder,
         )
-
-        if needs_extra:
-            pytest.xfail(reason=f"'{opt_type}' requires third-party package")
 
         target_lr = 3.7e-4
         optimizer = OptimizationBuilder.create_single_optimizer(
@@ -167,7 +146,7 @@ class TestOptimizerEnumCompleteness:
             OptimizationBuilder,
         )
 
-        with pytest.raises(ValueError, match="[Uu]nknown"):
+        with pytest.raises(ValueError, match=r"(?i)unknown"):
             OptimizationBuilder.create_single_optimizer(
                 parameters=tiny_params,
                 optimizer_type="nonexistent_optimizer_xyz",
@@ -201,7 +180,7 @@ class TestConfigOptimizerTypePropagation:
         )
 
         opt_config = OptimizationConfigSchema(
-            optimizer_type=opt_type, learning_rate=1e-4
+            optimizer={"type": opt_type, "learning_rate": 1e-4}
         )
         # Use the internal _create_optimizer method which reads from config
         builder = OptimizationBuilder.__new__(OptimizationBuilder)
@@ -250,7 +229,7 @@ class TestEveryAdvertisedNameActuallyConstructs:
 
         model = nn.Linear(4, 2)
         spec = resolve_optimizer_spec(
-            OptimizationConfigSchema(optimizer_type=opt_type, learning_rate=1e-4)
+            OptimizationConfigSchema(optimizer={"type": opt_type, "learning_rate": 1e-4})
         )
         try:
             optimizer = build_optimizer_from_spec(spec, model.named_parameters())
@@ -276,7 +255,7 @@ class TestEveryAdvertisedNameActuallyConstructs:
         torch.manual_seed(0)
         model = nn.Linear(4, 2)
         spec = resolve_optimizer_spec(
-            OptimizationConfigSchema(optimizer_type=opt_type, learning_rate=1e-4)
+            OptimizationConfigSchema(optimizer={"type": opt_type, "learning_rate": 1e-4})
         )
         try:
             optimizer = build_optimizer_from_spec(spec, model.named_parameters())
@@ -285,6 +264,13 @@ class TestEveryAdvertisedNameActuallyConstructs:
 
         if opt_type == "sparseadam":
             pytest.skip("sparseadam requires sparse gradients by construction")
+
+        # schedulefree builds in eval mode and refuses a step there; the training
+        # loop switches modes through this same predicate before its first step.
+        from spectramr.infrastructure.training.optimizers import supports_schedule_free_modes
+
+        if supports_schedule_free_modes(optimizer):
+            optimizer.train()
 
         def _closure():
             optimizer.zero_grad()

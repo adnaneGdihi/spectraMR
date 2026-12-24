@@ -15,19 +15,28 @@ import pytest
 
 from spectramr.core.execution_ledger import ExecutionLedger, SubstitutionClass
 from spectramr.infrastructure.validation.resolved_config_artifact import (
+    ADAPTER_CONTRACT_KEY,
     FAILURE_SENTINEL_NAME,
     RESOLVED_CONFIG_NAME,
     build_resolved_config_payload,
     resolved_config_run_name,
+)
+from spectramr.infrastructure.validation.resolved_config_rebuild import (
+    regrade_artifact,
+    regrade_declared,
+    regrade_settings,
+    settings_from_resolved_config,
+)
+from spectramr.infrastructure.validation.resolved_config_writer import (
     write_ledger_failure_sentinel,
     write_resolved_config,
 )
 
 BASE = {
     "model": {"model_type": "unet"},
-    "data": {"batch_size": 2},
+    "data": {"loader": {"batch_size": 2}},
     "training": {"max_iterations": 10},
-    "optimization": {"learning_rate": 1e-4},
+    "optimization": {"optimizer": {"learning_rate": 1e-4}},
     "logging": {},
 }
 
@@ -65,12 +74,12 @@ def test_the_same_config_yields_the_same_ledger_shape_on_both_surfaces():
     """Audit and train must not be able to disagree about the artifact."""
     ExecutionLedger.begin_run(source="audit")
     audit_payload = build_resolved_config_payload(
-        _settings({"acceleration": {"min_centre_fraction": 0.02}}),
+        _settings({"undersampling": {"min_centre_fraction": 0.02}}),
         ledger_source="audit",
     )
     ExecutionLedger.begin_run(source="train")
     train_payload = build_resolved_config_payload(
-        _settings({"acceleration": {"min_centre_fraction": 0.02}}),
+        _settings({"undersampling": {"min_centre_fraction": 0.02}}),
         ledger_source="run_training_pipeline",
     )
 
@@ -86,7 +95,7 @@ def test_the_audit_surface_records_the_drop_before_any_gpu_time():
     """The whole point: the pre-flight now leaves the evidence behind."""
     ExecutionLedger.begin_run(source="audit")
     payload = build_resolved_config_payload(
-        _settings({"acceleration": {"center_fraction": 0.08, "min_centre_fraction": 0.02}}),
+        _settings({"undersampling": {"center_fraction": 0.08, "min_centre_fraction": 0.02}}),
         ledger_source="audit",
     )
     dropped = [
@@ -94,7 +103,7 @@ def test_the_audit_surface_records_the_drop_before_any_gpu_time():
         for s in payload["_ledger"]["substitutions"]
         if s["class_id"] == SubstitutionClass.EXTRA_IGNORE_DROPPED.value
     ]
-    assert [s["path"] for s in dropped] == ["acceleration.min_centre_fraction"]
+    assert [s["path"] for s in dropped] == ["undersampling.min_centre_fraction"]
 
 
 def test_clean_config_records_no_drop():
@@ -305,7 +314,9 @@ def _reference_settings():
 def test_payload_carries_a_declared_block_that_revalidates_to_the_resolved_settings():
     from spectramr.config.settings import TrainingSettings
     from spectramr.infrastructure.validation.resolved_config_artifact import (
+        DATA_ROOT_KEY,
         DECLARED_KEY,
+        FACTS_KEY,
         LR_SCHEDULE_KEY,
         build_resolved_config_payload,
     )
@@ -315,16 +326,19 @@ def test_payload_carries_a_declared_block_that_revalidates_to_the_resolved_setti
     declared = payload[DECLARED_KEY]
     assert declared and set(declared) < set(payload)
     rebuilt = TrainingSettings.model_validate(declared)
-    additive = ("_ledger", DECLARED_KEY, LR_SCHEDULE_KEY)
+    additive = (
+        "_ledger", DECLARED_KEY, LR_SCHEDULE_KEY, ADAPTER_CONTRACT_KEY, FACTS_KEY, DATA_ROOT_KEY
+    )
+    assert payload[DATA_ROOT_KEY]["root"] == payload["data"]["source"]["root"]
     resolved = {k: v for k, v in payload.items() if k not in additive}
     assert rebuilt.model_dump(mode="json") == resolved
 
 
 def test_settings_from_resolved_config_rebuilds_the_run(tmp_path):
-    from spectramr.infrastructure.validation.resolved_config_artifact import (
+    from spectramr.infrastructure.validation.resolved_config_rebuild import (
         settings_from_resolved_config,
-        write_resolved_config,
     )
+    from spectramr.infrastructure.validation.resolved_config_writer import write_resolved_config
 
     settings = _reference_settings()
     path = write_resolved_config(tmp_path, settings, run_id="t")
@@ -333,7 +347,7 @@ def test_settings_from_resolved_config_rebuilds_the_run(tmp_path):
 
 
 def test_an_artifact_without_the_declared_block_is_refused_with_guidance(tmp_path):
-    from spectramr.infrastructure.validation.resolved_config_artifact import (
+    from spectramr.infrastructure.validation.resolved_config_rebuild import (
         settings_from_resolved_config,
     )
 
@@ -359,10 +373,8 @@ def test_resolved_config_beside_looks_in_the_checkpoint_dir_then_its_parent(tmp_
 
 
 def test_has_declared_block_reads_the_artifact_without_rebuilding(tmp_path):
-    from spectramr.infrastructure.validation.resolved_config_artifact import (
-        has_declared_block,
-        write_resolved_config,
-    )
+    from spectramr.infrastructure.validation.resolved_config_artifact import has_declared_block
+    from spectramr.infrastructure.validation.resolved_config_writer import write_resolved_config
 
     old = tmp_path / "resolved_config.json"
     old.write_text(json.dumps({"model": {}, "_ledger": {}}))
@@ -385,7 +397,7 @@ class TestTheDumpStatesTheBuiltSchedule:
         from spectramr.infrastructure.validation.resolved_config_artifact import LR_SCHEDULE_KEY
 
         settings = _settings()
-        assert settings.optimization.lr_scheduler_strategy == "cosine", "precondition"
+        assert settings.optimization.lr_scheduler_strategy == "cosine_annealing", "precondition"
         payload = build_resolved_config_payload(settings)
         assert payload["optimization"]["lr_scheduler_strategy"] is None
         assert payload[LR_SCHEDULE_KEY] == {"scheduler": None}
@@ -394,7 +406,11 @@ class TestTheDumpStatesTheBuiltSchedule:
     def test_a_declared_strategy_is_left_as_declared(self):
         from spectramr.infrastructure.validation.resolved_config_artifact import LR_SCHEDULE_KEY
 
-        extra = {"optimization": {"learning_rate": 1e-4, "lr_scheduler_strategy": "cosine"}}
+        extra = {
+            "optimization": {
+                "optimizer": {"learning_rate": 1e-4}, "lr_scheduler_strategy": "cosine"
+            },
+        }
         payload = build_resolved_config_payload(_settings(extra))
         assert payload["optimization"]["lr_scheduler_strategy"] == "cosine"
         assert payload[LR_SCHEDULE_KEY]["scheduler"] == "cosine_annealing"
@@ -402,7 +418,7 @@ class TestTheDumpStatesTheBuiltSchedule:
     def test_a_scheduler_declared_elsewhere_replaces_the_defaulted_family(self):
         extra = {
             "optimization": {
-                "learning_rate": 1e-4,
+                "optimizer": {"learning_rate": 1e-4},
                 "scheduler_type": "step",
                 "scheduler": {"step_size": 5},
             }
@@ -423,7 +439,7 @@ class TestTheDumpStatesTheBuiltSchedule:
         monkeypatch.setattr(_sr, "resolved_schedule_record", boom)
         payload = build_resolved_config_payload(_settings())
         assert payload[LR_SCHEDULE_KEY] == {"unresolved": "planted"}
-        assert payload["optimization"]["lr_scheduler_strategy"] == "cosine"
+        assert payload["optimization"]["lr_scheduler_strategy"] == "cosine_annealing"
 
 
 # ----------------------------------------------------------------------
@@ -456,7 +472,7 @@ def _declared_with(**blocks):
 def test_a_snapshot_with_a_retired_key_rebuilds_with_one_warning(tmp_path, caplog):
     import logging
 
-    from spectramr.infrastructure.validation.resolved_config_artifact import (
+    from spectramr.infrastructure.validation.resolved_config_rebuild import (
         settings_from_resolved_config,
     )
 
@@ -468,6 +484,19 @@ def test_a_snapshot_with_a_retired_key_rebuilds_with_one_warning(tmp_path, caplo
     warned = [r.getMessage() for r in caplog.records if "removed since the run" in r.getMessage()]
     assert len(warned) == 1, warned
     assert "`early_stopping.check_interval` (removed 2026-10-09" in warned[0]
+
+
+def test_a_snapshot_with_the_retired_scoring_store_rebuilds(tmp_path):
+    """Runs trained before 2026-11-01 carry `data.coil_maps_reference_root`; a re-grade
+    of their checkpoints must rebuild without it rather than refuse."""
+    from spectramr.infrastructure.validation.resolved_config_rebuild import (
+        settings_from_resolved_config,
+    )
+
+    declared = _declared_with(data={"coil_maps_reference_root": "databases/m4raw/coil_maps"})
+    rebuilt = settings_from_resolved_config(_snapshot(tmp_path, declared))
+
+    assert "coil_maps_reference_root" not in rebuilt.data.model_dump()
 
 
 def test_the_same_key_in_an_authored_yaml_is_still_refused(tmp_path):
@@ -493,9 +522,267 @@ def test_the_same_key_in_an_authored_yaml_is_still_refused(tmp_path):
 def test_a_key_that_was_not_removed_still_fails_the_snapshot(tmp_path, declared, named):
     """Only `removals.py` keys are dropped: an unknown key, or one that moved to a
     new path and whose value would matter there, still refuses the rebuild."""
-    from spectramr.infrastructure.validation.resolved_config_artifact import (
+    from spectramr.infrastructure.validation.resolved_config_rebuild import (
         settings_from_resolved_config,
     )
 
     with pytest.raises(ValueError, match=named):
         settings_from_resolved_config(_snapshot(tmp_path, declared))
+
+
+_DIFFUSION_POST_MODEL = {
+    "training": {
+        "max_iterations": 10,
+        "strategy_class": "spectramr.infrastructure.training.strategies.diffusion."
+        "DiffusionTrainingStrategy",
+    },
+    "adapters": {
+        "pre_model": [{"name": "fft_image_to_kspace"}],
+        "post_model": [{"name": "ifft_kspace_to_image"}],
+    },
+}
+
+
+def _adapter_snapshot(tmp_path, *, marked: bool) -> pathlib.Path:
+    payload = build_resolved_config_payload(_settings(_DIFFUSION_POST_MODEL))
+    if not marked:
+        del payload[ADAPTER_CONTRACT_KEY]
+    out = tmp_path / RESOLVED_CONFIG_NAME
+    out.write_text(json.dumps(payload))
+    return out
+
+
+def test_the_adapter_contract_marker_is_written():
+    assert build_resolved_config_payload(_settings())[ADAPTER_CONTRACT_KEY] == 2
+
+
+def test_a_pre_contract_snapshot_drops_the_post_model_that_never_ran(tmp_path, caplog):
+    with caplog.at_level("WARNING"):
+        settings = settings_from_resolved_config(_adapter_snapshot(tmp_path, marked=False))
+    assert settings.adapters.post_model == []
+    assert [s.name for s in settings.adapters.pre_model] == ["fft_image_to_kspace"]
+    assert "adapters.post_model" in caplog.text
+
+
+def test_a_marked_snapshot_keeps_its_post_model(tmp_path):
+    settings = settings_from_resolved_config(_adapter_snapshot(tmp_path, marked=True))
+    assert [s.name for s in settings.adapters.post_model] == ["ifft_kspace_to_image"]
+
+
+def test_a_snapshot_declaring_a_patch_val_sampler_still_rebuilds(tmp_path, caplog):
+    """Runs written before val became full-only carry ``modes.val.sampler.type: uniform``.
+
+    Validation always ran on full volumes, so the rebuild drops the block, warns, and
+    yields the settings the run actually used.
+    """
+    from spectramr.infrastructure.validation.resolved_config_artifact import DECLARED_KEY
+    from spectramr.infrastructure.validation.resolved_config_rebuild import (
+        settings_from_resolved_config,
+    )
+    from spectramr.infrastructure.validation.resolved_config_writer import write_resolved_config
+
+    path = pathlib.Path(write_resolved_config(tmp_path, _reference_settings(), run_id="t"))
+    payload = json.loads(path.read_text())
+    payload[DECLARED_KEY].setdefault("data", {})["modes"] = {
+        "val": {"sampler": {"type": "uniform", "samples_per_volume": 4, "shuffle": False}}
+    }
+    path.write_text(json.dumps(payload))
+    with caplog.at_level("WARNING"):
+        rebuilt = settings_from_resolved_config(path)
+    assert rebuilt.data.modes.val.sampler.type == "full"
+    assert "modes.val" in caplog.text
+
+
+def test_regrade_settings_rebuild_what_the_run_froze(tmp_path):
+    (tmp_path / "checkpoints").mkdir()
+    out = write_resolved_config(tmp_path, _settings({"training": {"max_iterations": 40}}))
+    settings, artifact = regrade_settings(tmp_path / "checkpoints" / "best.safetensors")
+    assert artifact == out.resolve() and settings.training.max_iterations == 40
+    declared, _ = regrade_declared(tmp_path / "checkpoints" / "best.safetensors")
+    assert declared["training"]["max_iterations"] == 40
+
+
+def test_regrade_refuses_a_run_with_no_frozen_config(tmp_path):
+    with pytest.raises(FileNotFoundError, match=str(tmp_path)):
+        regrade_artifact(tmp_path / "checkpoints" / "best.safetensors")
+
+
+def test_regrade_refuses_an_artifact_without_a_declared_block(tmp_path):
+    (tmp_path / RESOLVED_CONFIG_NAME).write_text(json.dumps({"model": {}}))
+    with pytest.raises(ValueError, match="_declared"):
+        regrade_artifact(tmp_path / "best.safetensors")
+
+
+@pytest.mark.parametrize("checkpoint", [None, "auto", "if-present"])
+def test_regrade_needs_an_explicit_checkpoint(checkpoint):
+    with pytest.raises(ValueError, match="explicit checkpoint"):
+        regrade_artifact(checkpoint)
+
+
+# ----------------------------------------------------------------------
+# Every artifact carries the arm's facts, outside the config fingerprint
+# ----------------------------------------------------------------------
+
+_ARM = (
+    pathlib.Path(__file__).resolve().parents[4]
+    / "experiments/inprogress/self_supervised/ssdu_m4raw_r4.yaml"
+)
+
+
+@pytest.fixture(scope="module")
+def _arm_settings():
+    from spectramr.config.settings import TrainingSettings
+
+    return TrainingSettings.from_yaml(_ARM)
+
+
+class TestFactsStamp:
+    def test_the_payload_carries_the_extracted_facts(self, _arm_settings):
+        from spectramr.infrastructure.validation.plan_facts import extract_facts
+        from spectramr.infrastructure.validation.resolved_config_artifact import FACTS_KEY
+
+        facts = build_resolved_config_payload(_arm_settings)[FACTS_KEY]
+        assert facts == extract_facts(_arm_settings).to_json()
+        assert facts["model"]["factory_class"] and facts["strategy"]["resolved"]
+        assert json.dumps(facts) == json.dumps(build_resolved_config_payload(_arm_settings)[FACTS_KEY])
+
+    def test_the_facts_leave_the_config_fingerprint_unchanged(self, _arm_settings):
+        from spectramr.infrastructure.checkpointing.horizon_evidence import _hashed_dumps
+        from spectramr.infrastructure.logging.provenance import config_fingerprint
+        from spectramr.infrastructure.validation.resolved_config_artifact import FACTS_KEY
+
+        payload = json.loads(json.dumps(build_resolved_config_payload(_arm_settings)))
+        assert FACTS_KEY in payload
+        assert config_fingerprint(next(_hashed_dumps(payload))) == config_fingerprint(
+            _arm_settings
+        )
+        # Planted: the same block under a key the fingerprint hashes breaks the tie.
+        planted = {**payload, "facts": payload[FACTS_KEY]}
+        assert config_fingerprint(next(_hashed_dumps(planted))) != config_fingerprint(
+            _arm_settings
+        )
+
+    def test_a_failed_extraction_is_recorded_and_logged_not_raised(
+        self, _arm_settings, monkeypatch, caplog
+    ):
+        import spectramr.infrastructure.validation.plan_facts as plan_facts
+        from spectramr.infrastructure.validation.resolved_config_artifact import FACTS_KEY
+
+        def boom(_settings):
+            raise RuntimeError("planted")
+
+        monkeypatch.setattr(plan_facts, "extract_facts", boom)
+        with caplog.at_level("ERROR"):
+            payload = build_resolved_config_payload(_arm_settings)
+        assert payload[FACTS_KEY] == {"error": "RuntimeError: planted"}
+        assert any(r.levelname == "ERROR" and FACTS_KEY in r.getMessage() for r in caplog.records)
+        assert "_ledger" in payload and "_declared" in payload
+
+    def test_a_cold_process_writes_facts_into_the_artifact(self, tmp_path):
+        """Reachable, not just registered: a fresh interpreter populates the model registry."""
+        import subprocess
+        import sys
+
+        code = (
+            "import json, sys, pathlib;"
+            "from spectramr.config.settings import TrainingSettings;"
+            "from spectramr.infrastructure.validation.resolved_config_writer import "
+            "write_resolved_config;"
+            "out = write_resolved_config(sys.argv[2], TrainingSettings.from_yaml(sys.argv[1]));"
+            "print(json.dumps(json.loads(pathlib.Path(out).read_text())['_facts']['model']))"
+        )
+        done = subprocess.run(
+            [sys.executable, "-c", code, str(_ARM), str(tmp_path)],
+            capture_output=True,
+            text=True,
+            check=True,
+            env={**__import__("os").environ, "SPECTRAMR_SUPPRESS_CLINICAL_WARNING": "1"},
+        )
+        model = json.loads(done.stdout.strip().splitlines()[-1])
+        assert model["factory_class"] and model["errors"] == []
+
+
+# ---- the applied density_power (owner decision 2026-11-20) ----
+
+_REPO = pathlib.Path(__file__).resolve().parents[4]
+_C0 = _REPO / "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0.yaml"
+_SCORE_FIELD = _REPO / "experiments/inprogress/novel_2026/idea_2_score_field_tomography.yaml"
+
+
+def _c0_settings(*, declared: bool):
+    import yaml
+
+    from spectramr.config.settings import TrainingSettings
+
+    raw = yaml.safe_load(_C0.read_text())
+    if not declared:
+        del raw["undersampling"]["density_power"]
+    return TrainingSettings.settings_from_dict(raw)
+
+
+def _built_density_power(settings) -> float:
+    """The density_power of the accelerator the C0 mask process draws from (no model)."""
+    from spectramr.models.diffusion.cold_rung import schedule_accelerator
+    from spectramr.models.diffusion.forward_process_registry import build_forward_process
+    from spectramr.models.diffusion.kspace_process import resolve_undersampling_kwargs
+
+    resolved = resolve_undersampling_kwargs(
+        settings.undersampling,
+        dict(settings.model.model_kwargs),
+        phase_encode_axis=settings.data.acquisition.phase_encode_axis,
+    )
+    process = build_forward_process(
+        "cartesian_mask", num_timesteps=settings.training.diffusion.timesteps, device="cpu", **resolved
+    )
+    return schedule_accelerator(process).accelerator.density_power
+
+
+class TestTheDumpStatesTheAppliedDensityPower:
+    def test_c0_stamps_the_density_power_its_accelerator_is_built_with(self):
+        settings = _c0_settings(declared=True)
+        stamped = build_resolved_config_payload(settings)["undersampling"]["density_power"]
+        assert stamped == _built_density_power(settings) == 1.6
+
+    def test_an_undeclared_arm_stamps_the_applied_value_not_the_schema_default(self):
+        settings = _c0_settings(declared=False)
+        built = _built_density_power(settings)
+        assert settings.model_dump(mode="json")["undersampling"]["density_power"] == 2.0 != built
+        payload = build_resolved_config_payload(settings)
+        assert payload["undersampling"]["density_power"] == built == 1.6
+        assert "density_power" not in payload["_declared"]["undersampling"]
+
+    def test_the_plant_without_the_stamp_is_a_mismatch(self, monkeypatch):
+        """Rule 15: with the stamp removed, the dump disagrees with the built accelerator."""
+        from spectramr.infrastructure.validation import resolved_config_artifact as artifact
+
+        monkeypatch.setattr(artifact, "_stamp_applied_density_power", lambda s, p: None)
+        settings = _c0_settings(declared=False)
+        stamped = build_resolved_config_payload(settings)["undersampling"]["density_power"]
+        assert stamped != _built_density_power(settings)
+
+    def test_an_arm_no_mask_process_reads_keeps_the_schema_value(self):
+        """The score-field strategy reads undersampling.density_power itself: 2.0 is applied."""
+        from spectramr.config.settings import TrainingSettings
+
+        settings = TrainingSettings.from_yaml(str(_SCORE_FIELD))
+        assert "density_power" not in settings.undersampling.model_fields_set
+        payload = build_resolved_config_payload(settings)
+        assert payload["undersampling"]["density_power"] == settings.undersampling.density_power == 2.0
+
+
+def test_the_payload_records_the_child_nodes_as_authored_and_the_judged_keys():
+    from spectramr.config.settings import TrainingSettings
+    from spectramr.infrastructure.validation.resolved_config_artifact import (
+        DECLARED_KEY,
+        build_resolved_config_payload,
+    )
+
+    arm = "n2n_repetition/n2n_k_rep_kernel_m4raw.yaml"
+    settings = TrainingSettings.from_yaml(pathlib.Path(__file__).parents[4] / "experiments/inprogress" / arm)
+    payload = build_resolved_config_payload(settings)
+    node = payload[DECLARED_KEY]["model"]["model_kwargs"]["kernel"]
+    assert node["type"] == "complex_unet" and node["params"]["features"] == [32, 64, 128, 256]
+    from spectramr.infrastructure.validation.plan_facts import extract_facts
+
+    judged = {row[0]: row for row in extract_facts(settings).to_json()["model"]["child_judgements"]}
+    assert judged["kernel.params.features"][1:3] == ["declared", "complex_unet"]

@@ -16,7 +16,6 @@ import torch
 
 from spectramr.shared.utils.safe_io import atomic_save_json, safe_torch_load
 
-
 # ---------------------------------------------------------------------------
 # safe_torch_load
 # ---------------------------------------------------------------------------
@@ -114,76 +113,6 @@ def test_atomic_save_json_rejects_non_serializable() -> None:
         atomic_save_json({"bad": object()}, "/tmp/test_should_not_exist.json")
 
 
-# --------------------------------------------------------------------------- #
-# #1352 -- checkpoint writes must be atomic
-# --------------------------------------------------------------------------- #
-class TestAtomicSaveTorch:
-    """A run killed mid-``torch.save`` used to leave a truncated checkpoint.
-
-    A truncated file passes every existence check and only fails at load, often
-    days later when the run is resumed or graded.
-    """
-
-    def test_payload_round_trips(self, tmp_path):
-        import torch
-
-        from spectramr.shared.utils.safe_io import atomic_save_torch
-
-        dst = tmp_path / "ckpt.pt"
-        atomic_save_torch({"step": 7}, dst)
-        assert torch.load(dst, weights_only=False)["step"] == 7
-
-    def test_missing_parent_directory_is_created(self, tmp_path):
-        from spectramr.shared.utils.safe_io import atomic_save_torch
-
-        dst = tmp_path / "nested" / "deeper" / "ckpt.pt"
-        atomic_save_torch({"a": 1}, dst)
-        assert dst.exists()
-
-    def test_a_failed_write_leaves_the_previous_file_intact(self, tmp_path):
-        """The property that makes it atomic, planted rather than assumed."""
-        import pytest
-        import torch
-
-        from spectramr.shared.utils import safe_io
-
-        dst = tmp_path / "ckpt.pt"
-        safe_io.atomic_save_torch({"generation": 1}, dst)
-
-        def explode(obj, path):
-            raise RuntimeError("disk full")
-
-        original = safe_io.torch.save
-        safe_io.torch.save = explode
-        try:
-            with pytest.raises(RuntimeError, match="disk full"):
-                safe_io.atomic_save_torch({"generation": 2}, dst)
-        finally:
-            safe_io.torch.save = original
-
-        assert torch.load(dst, weights_only=False)["generation"] == 1
-
-    def test_a_failed_write_leaves_no_temp_file_behind(self, tmp_path):
-        import pytest
-
-        from spectramr.shared.utils import safe_io
-
-        dst = tmp_path / "ckpt.pt"
-
-        def explode(obj, path):
-            raise RuntimeError("nope")
-
-        original = safe_io.torch.save
-        safe_io.torch.save = explode
-        try:
-            with pytest.raises(RuntimeError):
-                safe_io.atomic_save_torch({"a": 1}, dst)
-        finally:
-            safe_io.torch.save = original
-
-        assert list(tmp_path.iterdir()) == []
-
-
 class TestAtomicPublish:
     """The one temp-file-then-rename primitive every checkpoint writer uses."""
 
@@ -209,3 +138,60 @@ class TestAtomicPublish:
             atomic_publish(target, boom)
         assert target.read_bytes() == b"old"
         assert sorted(p.name for p in tmp_path.iterdir()) == ["best.pt"]
+
+
+class TestAtomicPublishSuffix:
+    """The temp file keeps the target's real suffix, so suffix-dispatching writers still work."""
+
+    def test_nifti_round_trip_leaves_exactly_the_target(self, tmp_path):
+        import numpy as np
+
+        from spectramr.shared.utils.safe_io import atomic_publish
+        from tests.utils import nifti_fixture as nii
+
+        target = tmp_path / "sub" / "vol.nii.gz"
+        data = np.arange(8, dtype=np.float32).reshape(2, 2, 2)
+        atomic_publish(target, lambda tmp: nii.save(nii.Nifti1Image(data, np.eye(4)), tmp))
+        assert sorted(p.name for p in target.parent.iterdir()) == ["vol.nii.gz"]
+        assert np.array_equal(np.asarray(nii.load(target).dataobj), data)
+
+    def test_npz_round_trip_leaves_exactly_the_target(self, tmp_path):
+        import numpy as np
+
+        from spectramr.shared.utils.safe_io import atomic_publish
+
+        target = tmp_path / "masks.npz"
+        atomic_publish(target, lambda tmp: np.savez_compressed(tmp, a=np.arange(3)))
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["masks.npz"]
+        with np.load(target) as z:
+            assert z["a"].tolist() == [0, 1, 2]
+
+    def test_temp_names_differ_across_calls_and_keep_the_suffix(self, tmp_path):
+        from spectramr.shared.utils.safe_io import atomic_publish
+
+        seen: list[str] = []
+
+        def record(tmp: str) -> None:
+            seen.append(tmp)
+            Path(tmp).write_bytes(b"x")
+
+        target = tmp_path / "best.pt"
+        atomic_publish(target, record)
+        atomic_publish(target, record)
+        assert len(set(seen)) == 2
+        assert all(Path(t).name.endswith(".pt") and Path(t).name != "best.pt" for t in seen)
+
+    def test_raising_writer_keeps_previous_bytes_and_removes_temp(self, tmp_path):
+        from spectramr.shared.utils.safe_io import atomic_publish
+
+        target = tmp_path / "vol.nii.gz"
+        target.write_bytes(b"previous generation")
+
+        def torn(tmp: str) -> None:
+            Path(tmp).write_bytes(b"half a gzip")
+            raise OSError("killed mid-write")
+
+        with pytest.raises(OSError, match="killed"):
+            atomic_publish(target, torn)
+        assert target.read_bytes() == b"previous generation"
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["vol.nii.gz"]

@@ -37,7 +37,7 @@ from spectramr.infrastructure.training.strategies.reconstruction import (
 class _FieldGen(nn.Module):
     """Cross-field renderer stub: field_strength is keyword-only + required."""
 
-    def forward(self, x, *, field_strength, contrast_id=None):  # noqa: D401
+    def forward(self, x, *, field_strength, contrast_id=None):
         # Echo the field so a test can assert it actually flowed through.
         self.last_field_strength = field_strength
         self.last_contrast_id = contrast_id
@@ -45,7 +45,7 @@ class _FieldGen(nn.Module):
 
 
 class _PlainGen(nn.Module):
-    def forward(self, x):  # noqa: D401
+    def forward(self, x):
         return x
 
 
@@ -59,7 +59,9 @@ def _host(generator: nn.Module) -> ReconstructionTrainingStrategy:
             # `multislice_enabled` is a declared DataConfigSchema field with a
             # default, so a real config always carries it. The stub omitted it,
             # which only passed while the reader used a hasattr fallback.
-            data=SimpleNamespace(multislice_enabled=False),
+            data=SimpleNamespace(
+                multislice_enabled=False, multi_contrast=SimpleNamespace(enabled=False)
+            ),
             training=SimpleNamespace(),
             validation=None,
         ),
@@ -187,10 +189,10 @@ def test_the_old_alias_order_is_red(monkeypatch) -> None:
     assert _measurement_error(batch, context) == "measured_kspace is the fully sampled target"
 
 
-def test_the_explicit_key_outranks_the_reference() -> None:
+def test_the_measurement_never_falls_back_to_the_reference() -> None:
     from spectramr.infrastructure.training.strategies.mixins.reconstruction import AUX_KEY_MAPPING
 
-    assert AUX_KEY_MAPPING["measured_kspace"][0] == "measured_kspace"
+    assert AUX_KEY_MAPPING["measured_kspace"] == ("measured_kspace",)
 
 
 def test_generator_input_preparation_has_one_owner() -> None:
@@ -216,3 +218,95 @@ def test_patch_location_reaches_the_batch_context():
     from spectramr.infrastructure.training.strategies.mixins.reconstruction import AUX_KEY_MAPPING
 
     assert AUX_KEY_MAPPING["location"] == ("location",)
+
+
+def _fitting_strategy(prediction_reads: dict) -> object:
+    """The step mixin around a generator that declares ``returns_maps``."""
+    from types import SimpleNamespace
+
+    from spectramr.infrastructure.training.strategies.reconstruction import ReconstructionStepMixin
+
+    class _Fit(torch.nn.Module):
+        returns_maps = True
+
+    class _Strategy(ReconstructionStepMixin):
+        pinn_module = None
+        env = SimpleNamespace(generator=_Fit(), losses={})
+        loop_state = SimpleNamespace(epoch=0, iteration=0)
+        config = SimpleNamespace(
+            validation=None,
+            data=SimpleNamespace(quantitative=SimpleNamespace(target_maps=["t1"])),
+        )
+
+        def _loss_inputs(self, prediction, target, context):
+            return prediction, {}
+
+        class loss_computer:  # noqa: N801
+            @staticmethod
+            def compute(pred, target, **kwargs):
+                prediction_reads.update(pred=pred, target=target)
+                return SimpleNamespace(total=(pred - target).abs().mean())
+
+    return object.__new__(_Strategy)
+
+
+def test_a_fit_is_scored_on_the_voxels_valid_in_both_maps():
+    from spectramr.infrastructure.training.utils.support_metrics import ValidVoxelViews
+
+    target = torch.full((1, 1, 4, 4), 100.0)
+    maps = target + 2.0
+    maps[..., 0, :] = float("nan")
+    reads: dict = {}
+    strategy = _fitting_strategy(reads)
+    loss = strategy._validation_loss(None, target, maps, {}, None)
+    assert float(loss) == 2.0 and reads["pred"].numel() == 12
+    assert isinstance(strategy._metric_transform_views(maps, target, None), ValidVoxelViews)
+
+
+@pytest.mark.parametrize("offset", [(0.0, 0.0), (3.0, 0.0), (0.0, -5.0)])
+def test_a_constant_added_to_either_susceptibility_map_leaves_loss_and_scores_alone(offset):
+    """Both the validation loss and the metric views take the one mean-removing pair."""
+    gen = torch.Generator().manual_seed(0)
+    target = torch.randn(3, 1, 4, 4, generator=gen)
+    maps = target + 0.1 * torch.randn(3, 1, 4, 4, generator=gen)
+    target[:, :, 0] = maps[:, :, 0] = float("nan")
+    strategy = _fitting_strategy({})
+    strategy.config.data.quantitative.target_maps = ["chi"]
+    loss = strategy._validation_loss(None, target + offset[1], maps + offset[0], {}, None)
+    views = strategy._metric_transform_views(maps + offset[0], target + offset[1], None)
+    [(pred, ref)] = views.valid_pairs()
+    known = torch.isfinite(target)
+    want_p, want_t = (x[known].double() - x[known].double().mean() for x in (maps, target))
+    assert torch.allclose(pred.flatten().double(), want_p, atol=1e-5)
+    assert torch.allclose(ref.flatten().double(), want_t, atol=1e-5)
+    assert float(loss) == pytest.approx(float((want_p - want_t).abs().mean()), abs=1e-5)
+
+
+def test_planted_a_fit_with_as_many_maps_as_contrasts_has_no_zero_filled_columns(
+    caplog, monkeypatch
+):
+    """Equal shapes once let the raw series be graded as maps."""
+    import logging
+    from types import SimpleNamespace
+
+    images = torch.rand(1, 2, 4, 4)
+    computer = SimpleNamespace(compute=lambda *a, **k: {"psnr": 1})
+    monkeypatch.setattr(ReconstructionTrainingStrategy, "_fits_maps", lambda self: True)
+    strategy = object.__new__(ReconstructionTrainingStrategy)
+    with caplog.at_level(logging.INFO):
+        scores = strategy._zero_filled_baseline_metrics(images, images + 1, computer, None, None)
+    assert scores == {} and "not a map" in caplog.text
+
+
+def test_a_fit_without_a_valid_voxel_has_no_finite_val_loss():
+    """The loss computer replaces a non-finite term, so the NaN is returned before it."""
+    reads: dict = {}
+    maps = torch.full((1, 1, 4, 4), float("nan"))
+    loss = _fitting_strategy(reads)._validation_loss(None, torch.ones(1, 1, 4, 4), maps, {}, None)
+    assert loss != loss and reads == {}
+
+
+def test_planted_an_item_without_a_valid_voxel_carries_no_weight_in_val_loss():
+    maps = torch.stack([torch.full((1, 4, 4), 3.0), torch.full((1, 4, 4), float("nan"))])
+    loss = _fitting_strategy({})._validation_loss(None, torch.ones(2, 1, 4, 4), maps, {}, None)
+    assert float(loss) == 2.0 and loss.known == 1.0

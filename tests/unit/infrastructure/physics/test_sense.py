@@ -2,8 +2,7 @@
 
 Targets ``spectramr.infrastructure.physics.sense``. ``SENSESubspaceProjector``
 projects multi-coil k-space onto the physical SENSE manifold via
-adjoint→forward; ``compute_sense_loss`` applies L1 in the
-SENSE-combined image domain.
+adjoint→forward.
 """
 
 from __future__ import annotations
@@ -11,12 +10,8 @@ from __future__ import annotations
 import pytest
 import torch
 
-from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
-from spectramr.infrastructure.physics.sense import (
-    SENSESubspaceProjector,
-    compute_sense_loss,
-)
-
+from spectramr.infrastructure.physics.fft_ops import fft2c
+from spectramr.infrastructure.physics.sense import SENSESubspaceProjector
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -93,38 +88,6 @@ def test_sense_projector_reduces_off_manifold_components() -> None:
 
 
 # ---------------------------------------------------------------------------
-# compute_sense_loss
-# ---------------------------------------------------------------------------
-
-
-def test_sense_loss_zero_when_pred_equals_target() -> None:
-    """Loss is exactly zero when prediction equals target."""
-    k = _random_complex_kspace(1, 4, 16, 16)
-    s = _normalised_smaps(1, 4, 16, 16)
-    loss = compute_sense_loss(k, k, s)
-    assert loss.item() < 1e-6
-
-
-def test_sense_loss_positive_when_pred_differs() -> None:
-    """Loss is strictly positive for non-equal pred/target."""
-    pred = _random_complex_kspace(1, 4, 16, 16)
-    target = _random_complex_kspace(1, 4, 16, 16)
-    s = _normalised_smaps(1, 4, 16, 16)
-    loss = compute_sense_loss(pred, target, s)
-    assert loss.item() > 0
-
-
-def test_sense_loss_returns_scalar() -> None:
-    """Output is a 0-dim scalar tensor."""
-    pred = _random_complex_kspace(1, 4, 16, 16)
-    target = _random_complex_kspace(1, 4, 16, 16)
-    s = _normalised_smaps(1, 4, 16, 16)
-    loss = compute_sense_loss(pred, target, s)
-    assert loss.dim() == 0
-    assert torch.isfinite(loss)
-
-
-# ---------------------------------------------------------------------------
 # Sanity-shape
 # ---------------------------------------------------------------------------
 
@@ -186,7 +149,7 @@ def _nrmse(a: torch.Tensor, b: torch.Tensor) -> float:
 
 def test_an_exact_prediction_survives_the_projection_in_either_domain() -> None:
     """On the coil manifold the projection is the identity, compressed or not."""
-    from spectramr.data.transforms.normalization import compress_kspace_log
+    from spectramr.data.normalization.kspace_log import compress_kspace_log
 
     k, maps = _coil_kspace_on_the_manifold()
     proj = SENSESubspaceProjector()
@@ -197,7 +160,7 @@ def test_an_exact_prediction_survives_the_projection_in_either_domain() -> None:
 
 def test_the_real_stacked_compressed_round_trip_matches_the_complex_one() -> None:
     """The generator hands over interleaved real channels; the decompression must use channel_dim=1."""
-    from spectramr.data.transforms.normalization import compress_kspace_log
+    from spectramr.data.normalization.kspace_log import compress_kspace_log
 
     k, maps = _coil_kspace_on_the_manifold()
     kc = compress_kspace_log(k)
@@ -208,7 +171,7 @@ def test_the_real_stacked_compressed_round_trip_matches_the_complex_one() -> Non
 
 def test_projecting_compressed_kspace_as_if_linear_distorts_it_violation() -> None:
     """PLANTED: the pre-#2488 call, compressed k-space projected as linear, moves an exact prediction."""
-    from spectramr.data.transforms.normalization import compress_kspace_log
+    from spectramr.data.normalization.kspace_log import compress_kspace_log
 
     k, maps = _coil_kspace_on_the_manifold()
     kc = compress_kspace_log(k)

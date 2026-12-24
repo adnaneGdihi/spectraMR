@@ -18,9 +18,13 @@ from spectramr.infrastructure.physics.degradations._common import _ensure_comple
 from spectramr.infrastructure.physics.degradations.blocks.volume_warp import warp_volume
 from spectramr.infrastructure.physics.degradations.catalogue.motion_timing import (
     check_input,
-    run_as_volume,
 )
 from spectramr.infrastructure.physics.degradations.geometry import AcquisitionGeometry
+from spectramr.infrastructure.physics.degradations.native_call import (
+    NativeDomain,
+    call_native,
+    native_axis,
+)
 from spectramr.infrastructure.physics.degradations.volume.geometric import gnl_displacement_px
 
 __all__ = ["gradwarp_residual_2d", "gradwarp_residual_volume", "residual_displacement_px"]
@@ -62,5 +66,6 @@ def gradwarp_residual_volume(
     return warp_volume(x, d)
 
 
+@native_axis("gradwarp_residual", domain=NativeDomain.COMPLEX, reads_voxel=True)
 def gradwarp_residual_2d(x: Tensor, theta: float, seed: int = 0, voxel_mm=None, **kwargs) -> Tensor:
-    return run_as_volume(gradwarp_residual_volume, x, theta, seed, voxel_mm, **kwargs)
+    return call_native("gradwarp_residual", x, theta, seed, voxel_mm=voxel_mm, **kwargs)

@@ -65,22 +65,19 @@ class OptimizerRegistry:
         cls,
         name: str,
         *,
-        aliases: Iterable[str] = (),
         params: Iterable[str] | None = None,
     ) -> Callable[[type[optim.Optimizer]], type[optim.Optimizer]]:
         def decorator(opt_cls: type[optim.Optimizer]) -> type[optim.Optimizer]:
-            for key in (name, *aliases):
-                lk = key.lower()
-                existing = cls._registry.get(lk)
-                if existing is not None and existing is not opt_cls:
-                    raise ValueError(
-                        f"Optimizer '{key}' already registered to "
-                        f"{existing.__name__}; refusing to overwrite with "
-                        f"{opt_cls.__name__}."
-                    )
-                cls._registry[lk] = opt_cls
-                if params is not None:
-                    cls._accepted[lk] = frozenset(params)
+            existing = cls._registry.get(name)
+            if existing is not None and existing is not opt_cls:
+                raise ValueError(
+                    f"Optimizer '{name}' already registered to "
+                    f"{existing.__name__}; refusing to overwrite with "
+                    f"{opt_cls.__name__}."
+                )
+            cls._registry[name] = opt_cls
+            if params is not None:
+                cls._accepted[name] = frozenset(params)
             return opt_cls
 
         return decorator
@@ -91,11 +88,10 @@ class OptimizerRegistry:
         name: str,
         opt_cls: type[optim.Optimizer],
         *,
-        aliases: Iterable[str] = (),
         params: Iterable[str] | None = None,
     ) -> None:
         """Imperatively register an existing optimizer class (e.g. torch's)."""
-        cls.register(name, aliases=aliases, params=params)(opt_cls)
+        cls.register(name, params=params)(opt_cls)
 
     @classmethod
     def accepted_kwargs(cls, name: str) -> frozenset[str]:
@@ -107,12 +103,11 @@ class OptimizerRegistry:
         registration time; failing to is an error here rather than a permissive
         default.
         """
-        lk = name.lower()
-        explicit = cls._accepted.get(lk)
+        explicit = cls._accepted.get(name)
         if explicit is not None:
             return explicit
 
-        opt_cls = cls._registry.get(lk)
+        opt_cls = cls._registry.get(name)
         if opt_cls is None:
             raise ValueError(f"Unknown optimizer: {name!r}. Available: {sorted(cls._registry)}")
 
@@ -127,8 +122,7 @@ class OptimizerRegistry:
 
     @classmethod
     def create(cls, name: str, params: Any, **kwargs: Any) -> optim.Optimizer:
-        lk = name.lower()
-        opt_cls = cls._registry.get(lk)
+        opt_cls = cls._registry.get(name)
         if opt_cls is None:
             raise ValueError(f"Unknown optimizer: {name!r}. Available: {sorted(cls._registry)}")
         return opt_cls(params, **kwargs)
@@ -143,7 +137,7 @@ class OptimizerRegistry:
         for an unregistered name so the caller can decide whether that is fatal;
         :meth:`create` remains the raising path.
         """
-        return cls._registry.get(name.lower())
+        return cls._registry.get(name)
 
     @classmethod
     def list_available(cls) -> list[str]:
@@ -151,7 +145,7 @@ class OptimizerRegistry:
 
 
 def register_optimizer(
-    name: str, *, aliases: Iterable[str] = (), params: Iterable[str] | None = None
+    name: str, *, params: Iterable[str] | None = None
 ) -> Callable[[type[optim.Optimizer]], type[optim.Optimizer]]:
     """Decorator to register a custom optimizer class (mirrors register_loss).
 
@@ -160,7 +154,7 @@ def register_optimizer(
     signature introspection would otherwise report "accepts everything" and the
     resolver's raise-on-unaccepted-knob guarantee would silently evaporate.
     """
-    return OptimizerRegistry.register(name, aliases=aliases, params=params)
+    return OptimizerRegistry.register(name, params=params)
 
 
 def accepted_optimizer_kwargs(name: str) -> frozenset[str]:

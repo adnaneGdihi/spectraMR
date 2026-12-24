@@ -7,7 +7,7 @@ anatomy boundary.
 Categories:
 
 - Construction: defaults match the docstring weights
-- Without marker info → falls back to plain L1 against the target
+- Without marker info → raises naming the missing input
 - Identity (pred == ideal == target) → loss = 0 inside mask
 - Disabling consistency (``lambda_consistency = 0``) yields a pure
   marker-region L1
@@ -38,18 +38,22 @@ def test_default_weights() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Fallback path
+# Missing marker info
 # ---------------------------------------------------------------------------
 
 
-def test_no_mask_falls_back_to_plain_l1() -> None:
-    """Without ``marker_mask`` / ``ideal_marker``, the loss is plain L1."""
-    pred = torch.zeros(1, 1, 4, 4)
-    target = torch.full((1, 1, 4, 4), 1.0)
-    loss = MarkerCorruptionLoss()
-    val = loss(pred, target).item()
-    # Plain L1 = mean(|0 - 1|) = 1
-    assert pytest.approx(val) == 1.0
+@pytest.mark.parametrize(
+    ("kwargs", "named"),
+    [
+        ({}, "marker_mask and ideal_marker"),
+        ({"ideal_marker": torch.ones(1, 1, 4, 4)}, "marker_mask"),
+        ({"marker_mask": torch.ones(1, 1, 4, 4)}, "ideal_marker"),
+    ],
+)
+def test_missing_marker_info_raises_naming_it(kwargs: dict, named: str) -> None:
+    """No silent plain-L1 fallback: the missing input is named."""
+    with pytest.raises(ValueError, match=named):
+        MarkerCorruptionLoss()(torch.zeros(1, 1, 4, 4), torch.ones(1, 1, 4, 4), **kwargs)
 
 
 # ---------------------------------------------------------------------------

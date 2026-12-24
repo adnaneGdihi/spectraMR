@@ -2,7 +2,7 @@
 
 With ``data.processing.enable_kspace_normalization`` on,
 ``enable_log_scaling`` compresses k-space magnitude with ``m -> log1p(m)``
-(``data/transforms/normalization.py::compress_kspace_log``).
+(``data/normalization/kspace_log.py::compress_kspace_log``).
 The inverse, :func:`decompress_kspace_log`, had exactly ONE caller in the tree --
 inside the diffusion strategy, gated on ``is_cold_diffusion`` -- so every other
 arm inverse-FFT'd the *compressed* spectrum.
@@ -29,7 +29,16 @@ import torch
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["decompress_for_view", "decompress_scored_against", "log_scaling_enabled"]
+__all__ = [
+    "KSpaceLogStateError",
+    "decompress_for_view",
+    "decompress_scored_against",
+    "log_scaling_enabled",
+]
+
+
+class KSpaceLogStateError(ValueError):
+    """A tensor contradicts the declared log-compression state; renderers must not swallow it."""
 
 
 def log_scaling_enabled(config: Any) -> bool:
@@ -59,7 +68,7 @@ def log_scaling_enabled(config: Any) -> bool:
             field was renamed or removed, and every k-space visualization is
             silently rendering a compressed spectrum.
     """
-    from spectramr.data.transforms.normalization import KSpaceNormalizationSpec
+    from spectramr.data.normalization.kspace_spec import KSpaceNormalizationSpec
 
     data = getattr(config, "data", None)
     processing = getattr(data, "processing", None) if data is not None else None
@@ -77,13 +86,11 @@ def decompress_scored_against(
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor | None]]:
     """Put a reference and every tensor scored against it on ONE level.
 
-    :func:`decompress_for_view` decides per tensor, which is right for a render
-    and wrong for a metric: a prediction whose compressed |k|max passes
-    ``DECOMPRESS_MAGNITUDE_CEILING`` was left compressed while its target was
-    decompressed, so the two were scored in different units. Here the decision is
-    made once, on ``reference`` (the pipeline's target, whose compression is
-    known), and the same ``decompress_kspace_log`` is applied to every tensor.
-    Its clamp turns a diverged prediction into an honestly bad finite score.
+    The declaration is checked once, on ``reference`` (the pipeline's target, whose
+    compression is known; :func:`decompress_for_view` raises when it is not
+    compressed), and the same ``decompress_kspace_log`` is applied to every tensor.
+    A prediction is not checked: its clamp turns a diverged prediction into an
+    honestly bad finite score, in the target's units.
 
     Args:
         reference: The target the others are compared with.
@@ -98,7 +105,7 @@ def decompress_scored_against(
     if decided is reference:
         return reference, dict(others)
 
-    from spectramr.data.transforms.normalization import decompress_kspace_log
+    from spectramr.data.normalization.kspace_log import decompress_kspace_log
 
     return decided, {
         name: None if t is None else decompress_kspace_log(t, channel_dim=channel_dim)
@@ -112,14 +119,13 @@ def decompress_for_view(x: torch.Tensor, *, log_scaled: bool, channel_dim: int =
     A no-op when ``log_scaled`` is False, so every call site can invoke it
     unconditionally instead of repeating the branch.
 
-    ``log_scaled`` is a *declaration*, and this verifies it against the tensor
-    before acting on it. The two can disagree -- ``data.processing`` says the arm
-    compresses k-space, but a given snapshot may have captured a tensor from the
-    uncompressed side of that transform -- and acting on the declaration alone is
-    what rendered ``experiment_11_attention_none``'s ground truth as an edge map:
-    ``expm1`` under the ``DECOMPRESS_MAGNITUDE_CEILING`` clamp collapses every
-    coefficient above the ceiling to the SAME magnitude while phase survives, so
-    the IFFT draws a phase-only reconstruction with no low-frequency content.
+    ``log_scaled`` is the *declaration* (``KSpaceNormalizationSpec.log_compressed``,
+    narrowed per key by the loader's applied marker), and it is the one owner of the
+    log state. The tensor is checked against it, never used to overrule it: a
+    magnitude above ``DECOMPRESS_MAGNITUDE_CEILING`` cannot be ``log1p`` output, and
+    ``expm1`` under that clamp would collapse every coefficient above the ceiling to
+    one magnitude (the phase-only render of ``experiment_11_attention_none``). Such a
+    tensor raises.
 
     **Do not "fix" a bad render by narrowing the caller's ``log_scaled_keys``**
     (e.g. passing ``set()`` for ``diffusion_step`` in ``strategies/base.py``).
@@ -137,6 +143,10 @@ def decompress_for_view(x: torch.Tensor, *, log_scaled: bool, channel_dim: int =
 
     Returns:
         The tensor in physical k-space magnitude, ready for ``ifft2c``.
+
+    Raises:
+        KSpaceLogStateError: ``log_scaled`` is declared but ``|k|max`` exceeds the
+            compressed-domain ceiling.
     """
     if not log_scaled:
         return x
@@ -147,37 +157,22 @@ def decompress_for_view(x: torch.Tensor, *, log_scaled: bool, channel_dim: int =
     if not (torch.is_complex(x) or (x.dim() >= 2 and x.shape[channel_dim] % 2 == 0)):
         return x
 
-    from spectramr.data.transforms.normalization import (
+    from spectramr.data.normalization.kspace_log import (
         DECOMPRESS_MAGNITUDE_CEILING,
         decompress_kspace_log,
     )
 
     before = float(x.abs().max())
 
-    # A compressed magnitude cannot plausibly exceed the ceiling: `log1p` of a
-    # few hundred is <= ~6, and the constant's own docstring states that 30.0
-    # "never touches legitimate data". Above it, `expm1` is guaranteed to be the
-    # wrong operation -- it would clamp the whole band to `expm1(30) ~ 1e13` --
-    # so skip it and say so. The previous guard fired only when decompression
-    # failed to EXPAND `|k|max`; spurious `expm1` always expands, so the
-    # catastrophic direction was the one direction that passed in silence.
     if before > DECOMPRESS_MAGNITUDE_CEILING:
-        logger.warning(
-            "[kspace-view] refusing to decompress: |k|max %.4g exceeds the "
-            "compressed-domain ceiling %.4g, so expm1 would clamp the entire "
-            "contrast-carrying band to one magnitude and render a phase-only "
-            "image. Rendering the tensor as-is. Two things produce this, and "
-            "they need different fixes: (a) for a pipeline tensor (target, "
-            "input_*, noisy_kspace) it means the tensor was declared log-scaled "
-            "but never compressed -- check that the arm's k-space normalization "
-            "actually reached this tensor; (b) for a model_output* tensor it may "
-            "instead mean the prediction DIVERGED in compressed units (this "
-            "arm's kernelized-attention sibling reached ~1750 at iter 1000). "
-            "Either way the render is not a decompression artifact.",
-            before,
-            DECOMPRESS_MAGNITUDE_CEILING,
+        raise KSpaceLogStateError(
+            f"[kspace-view] |k|max {before:.4g} exceeds the compressed-domain ceiling "
+            f"{DECOMPRESS_MAGNITUDE_CEILING:.4g}, so this tensor is not log1p output although "
+            "the arm declares k-space log compression. A pipeline tensor (target, input_*, "
+            "noisy_kspace) was declared compressed but never reached the compression; a "
+            "model_output* tensor diverged in compressed units. Either way, decompressing it "
+            "or rendering it as-is would misstate what it is."
         )
-        return x
 
     out = decompress_kspace_log(x, channel_dim=channel_dim)
     after = float(out.abs().max())

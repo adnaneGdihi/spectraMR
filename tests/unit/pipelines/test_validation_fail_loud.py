@@ -18,6 +18,8 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+from spectramr.config.schemas.model import ModelConfigSchema
+
 from tests.utils.config_block_stub import block_stub
 from tests.utils.data_config_stub import DataConfigStub
 
@@ -25,7 +27,7 @@ import pytest
 
 torch = pytest.importorskip("torch")  # noqa: E402
 
-from spectramr.pipelines.train import _run_validation  # noqa: E402
+from spectramr.pipelines.training.validation.run import _run_validation  # noqa: E402
 
 
 def _logging_cfg() -> SimpleNamespace:
@@ -67,7 +69,8 @@ def _make_pipeline(batches: list[dict]) -> SimpleNamespace:
         # 3-D arm to spatial_dims=2 and flattened depth into the batch axis. A real
         # TrainingSettings always carries `.model`, so a stub without it is not
         # modelling anything reachable; it just re-hid the fallback #370 deleted.
-        model=SimpleNamespace(spatial_dims=2),
+        model=ModelConfigSchema(spatial_dims=2),
+        metrics=SimpleNamespace(null_space_monitor=None),  # the pass reads the null-space alert knob
     )
     return SimpleNamespace(
         ema=None,
@@ -355,10 +358,14 @@ def test_a_batch_context_arm_saves_its_validation_image_through_the_loop(arm) ->
     across the axes; a builder-only test passed while the loop still dropped the image."""
     from unittest.mock import MagicMock
 
-    from spectramr.pipelines.train import _visual_capture_state
+    from spectramr.pipelines.training.validation.capture_state import _visual_capture_state
     from tests.fixtures.self_supervised_batches import build_strategy, load_arm, real_batches
 
     config = load_arm(arm)
+    # The cohort declares a CUDA prefetch depth; this pass runs on the CPU, which refuses one.
+    loader = config.validation.loader.model_copy(update={"device_prefetch": 0})
+    validation = config.validation.model_copy(update={"loader": loader})
+    config = config.model_copy(update={"validation": validation})
     _, val = real_batches(config, coils=4)
     strategy = build_strategy(config)
     pipeline = SimpleNamespace(

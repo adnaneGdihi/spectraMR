@@ -32,6 +32,12 @@ class XDiffusionGenerator(IGenerator, nn.Module):
         num_timesteps (int | None): Diffusion horizon T the time code spans
         cross_attention_dim (int): Cross-attention feature dimension
 
+    The source encoder hands the attention stack a token grid (4x4 for a 2D input,
+    2x2x2 for a volume); the tokens are averaged into the decoder seed afterwards.
+    A single pooled token made every softmax a softmax over one key, so the query
+    and key projections never received a gradient. ``conditioning`` may be ``[B, D]``
+    (one key: an additive conditioning term, the same for every query) or a
+    ``[B, N, D]`` token sequence.
     """
 
     def __init__(
@@ -126,8 +132,8 @@ class XDiffusionGenerator(IGenerator, nn.Module):
             nn.ReLU(),
             nn.Conv2d(dim // 2, dim, 4, 2, 1),  # 64 -> 32
             nn.ReLU(),
-            nn.AdaptiveAvgPool2d((1, 1)),
-            nn.Flatten(),
+            nn.AdaptiveAvgPool2d((4, 4)),
+            nn.Flatten(2),
         )
 
     def _build_3d_encoder(self, dim: int) -> nn.Module:
@@ -139,8 +145,8 @@ class XDiffusionGenerator(IGenerator, nn.Module):
             nn.ReLU(),
             nn.Conv3d(dim // 2, dim, 4, 2, 1),  # 16 -> 8
             nn.ReLU(),
-            nn.AdaptiveAvgPool3d((1, 1, 1)),
-            nn.Flatten(),
+            nn.AdaptiveAvgPool3d((2, 2, 2)),
+            nn.Flatten(2),
         )
 
     def _build_2d_decoder(self, dim: int) -> nn.Module:
@@ -201,21 +207,7 @@ class XDiffusionGenerator(IGenerator, nn.Module):
                 endpoint ``t = 0``, the one-shot synthesis :meth:`generate` runs.
 
         Returns:
-            Generated output in the target modality
-
-        forward method for XDiffusionGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            conditioning (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Generated output in the target modality"""
         if x.dim() == 4:  # 2D input -> 3D output
             output = self._generate_3d_from_2d(x, conditioning, timesteps)
             expected_shape = self.get_output_shape(x.shape)
@@ -259,6 +251,24 @@ class XDiffusionGenerator(IGenerator, nn.Module):
             )
         return self.time_embed(code.to(features.dtype))
 
+    def _attend(
+        self,
+        tokens: torch.Tensor,
+        conditioning: torch.Tensor | None,
+        timesteps: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Run the attention stack over ``[B, dim, N]`` encoder tokens; return the ``[B, dim]`` seed."""
+        features = tokens.transpose(1, 2)  # [B, N, dim]
+        features = features + self._time_embedding(features, timesteps).unsqueeze(1)
+        cond_features = None
+        if conditioning is not None:
+            cond_features = self.conditioning_proj(conditioning)
+            if cond_features.dim() == 2:
+                cond_features = cond_features.unsqueeze(1)  # one key/value token
+        for layer in self.cross_attention_layers:
+            features = layer(features, cond_features)
+        return features.mean(dim=1)
+
     def _generate_3d_from_2d(
         self,
         x_2d: torch.Tensor,
@@ -266,22 +276,7 @@ class XDiffusionGenerator(IGenerator, nn.Module):
         timesteps: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Generate 3D volume from 2D image."""
-        features_2d = self.encoder_2d(x_2d)  # (B, cross_attention_dim)
-        time_emb = self._time_embedding(features_2d, timesteps)
-
-        # Prepare conditioning for cross-attention
-        cond_features = None
-        if conditioning is not None:
-            cond_features = self.conditioning_proj(conditioning)
-            # Add sequence dimension for attention: (B, 1, C)
-            cond_features = cond_features.unsqueeze(1)
-
-        # Apply cross-attention layers
-        features = features_2d + time_emb
-        features = features.unsqueeze(1)  # Add sequence dimension
-        for layer in self.cross_attention_layers:
-            features = layer(features, cond_features)
-        features = features.squeeze(1)  # Remove sequence dimension
+        features = self._attend(self.encoder_2d(x_2d), conditioning, timesteps)
 
         # Seed a coarse 2x2x2 grid then decode to exact target
         # Expand features to spatial dimensions for 3D decoder
@@ -300,22 +295,7 @@ class XDiffusionGenerator(IGenerator, nn.Module):
         timesteps: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Generate 2D image from 3D volume."""
-        features_3d = self.encoder_3d(x_3d)  # (B, cross_attention_dim)
-        time_emb = self._time_embedding(features_3d, timesteps)
-
-        # Prepare conditioning for cross-attention
-        cond_features = None
-        if conditioning is not None:
-            cond_features = self.conditioning_proj(conditioning)
-            # Add sequence dimension for attention: (B, 1, C)
-            cond_features = cond_features.unsqueeze(1)
-
-        # Apply cross-attention layers
-        features = features_3d + time_emb
-        features = features.unsqueeze(1)  # Add sequence dimension
-        for layer in self.cross_attention_layers:
-            features = layer(features, cond_features)
-        features = features.squeeze(1)  # Remove sequence dimension
+        features = self._attend(self.encoder_3d(x_3d), conditioning, timesteps)
 
         # Seed minimal 4x4 spatial and decode to exact target 2D
         # Expand features to spatial dimensions for 2D decoder
@@ -378,12 +358,6 @@ class CrossAttentionBlock(nn.Module):
     """
 
     def __init__(self, dim: int, num_heads: int):
-        """__init__.
-
-        Args:
-            dim (int): Description.
-            num_heads (int): Description.
-        """
         super().__init__()
         self.norm = nn.LayerNorm(dim)
         self.attn = nn.MultiheadAttention(dim, num_heads, batch_first=True)
@@ -403,21 +377,7 @@ class CrossAttentionBlock(nn.Module):
                 self-attention.
 
         Returns:
-            Output features of shape (batch, seq_len, dim)
-
-        forward method for CrossAttentionBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            conditioning (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Output features of shape (batch, seq_len, dim)"""
         # Self-attention or cross-attention
         x_norm = self.norm(x)
         if conditioning is not None:

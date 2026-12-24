@@ -33,19 +33,6 @@ class _ResBlock(nn.Module):
         self.time_proj = nn.Linear(time_dim, ch) if time_dim else None
 
     def forward(self, x: torch.Tensor, t_emb: torch.Tensor | None = None) -> torch.Tensor:
-        """forward method for _ResBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t_emb (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         h = self.act(self.norm1(x))
         h = self.conv1(h)
         if self.time_proj is not None and t_emb is not None:
@@ -67,13 +54,13 @@ class XDiffusionLatentGenerator(IGenerator, nn.Module):
         self,
         in_channels: int = 1,
         out_channels: int = 1,
-        **kwargs: Any,
+        features: list[int] | None = None,
     ) -> None:
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
 
-        features: list[int] = kwargs.get("features", [32, 64, 128, 256])
+        features: list[int] = [32, 64, 128, 256] if features is None else features
         time_dim = features[-1] * 4
 
         # Sinusoidal timestep MLP
@@ -123,21 +110,7 @@ class XDiffusionLatentGenerator(IGenerator, nn.Module):
     def forward(
         self, x: torch.Tensor, timesteps: torch.Tensor | None = None, **kwargs: Any
     ) -> torch.Tensor:
-        """Predict velocity field / noise.
-
-        forward method for XDiffusionLatentGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            timesteps (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Predict velocity field / noise."""
         t_emb = None
         if timesteps is not None:
             t_emb = self._sinusoidal_embedding(timesteps, self._time_dim)

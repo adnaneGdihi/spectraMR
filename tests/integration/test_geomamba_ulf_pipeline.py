@@ -63,7 +63,7 @@ def test_forward_produces_finite_loss(tiny_paired_batch, tmp_path) -> None:
     linearizer = MetricSFCLinearizer(
         intensity_volume=template, mask=mask, cache_dir=str(tmp_path)
     )
-    model = GeoMambaUNet(d_model=16, n_blocks=2, linearizer=linearizer)
+    model = GeoMambaUNet(d_model=16, num_blocks=2, linearizer=linearizer)
     pred = model(inp, mask=mask, contrast_id=torch.tensor([0, 1]))
     loss = (pred - target).abs().mean()
     assert torch.isfinite(loss)
@@ -75,7 +75,7 @@ def test_loss_decreases_over_steps(tiny_paired_batch, tmp_path) -> None:
     linearizer = MetricSFCLinearizer(
         intensity_volume=template, mask=mask, cache_dir=str(tmp_path)
     )
-    model = GeoMambaUNet(d_model=16, n_blocks=2, linearizer=linearizer)
+    model = GeoMambaUNet(d_model=16, num_blocks=2, linearizer=linearizer)
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-2)
 
     losses: list[float] = []
@@ -95,7 +95,7 @@ def test_gradients_flow_to_film_and_mamba(tiny_paired_batch, tmp_path) -> None:
     linearizer = MetricSFCLinearizer(
         intensity_volume=template, mask=mask, cache_dir=str(tmp_path)
     )
-    model = GeoMambaUNet(d_model=16, n_blocks=2, linearizer=linearizer)
+    model = GeoMambaUNet(d_model=16, num_blocks=2, linearizer=linearizer)
     pred = model(inp, mask=mask, contrast_id=torch.tensor([0, 1]))
     loss = (pred - target).abs().mean()
     loss.backward()
@@ -132,7 +132,7 @@ def test_cubical_ph_w2_autograd_through_pipeline(tiny_paired_batch, tmp_path) ->
     linearizer = MetricSFCLinearizer(
         intensity_volume=template, mask=mask, cache_dir=str(tmp_path)
     )
-    model = GeoMambaUNet(d_model=16, n_blocks=1, linearizer=linearizer)
+    model = GeoMambaUNet(d_model=16, num_blocks=1, linearizer=linearizer)
     ph_loss = CubicalPHWassersteinLoss(homology_dims=(0,))
 
     pred = model(inp, mask=mask, contrast_id=torch.tensor([0, 1]))

@@ -23,6 +23,7 @@ check silently pass — which is the exact defect it exists to prevent.
 from __future__ import annotations
 
 import argparse
+import logging
 
 import pytest
 
@@ -58,6 +59,8 @@ def settings(
         training={"max_iterations": max_iterations},
         validation={
             "enabled": enabled,
+            # Under fsdp the schema refuses shard_across_ranks=true at construction.
+            "loader": {"shard_across_ranks": False},
             "schedule": {"interval_steps": interval_steps, "on_epoch": on_epoch},
         },
         parallel={"strategy": strategy, **_SUBBLOCK.get(strategy, {})},
@@ -318,7 +321,13 @@ def test_a_torchless_interpreter_reports_instead_of_guessing(monkeypatch, caplog
         raise ImportError("no torch", name="torch")
 
     monkeypatch.setattr("spectramr.cli.manifest_dispatch.declares_parameter_free_arm", no_torch)
-    pf.check_parameter_free(config="arm.yaml", target="train")
+    # An earlier test can leave an ancestor non-propagating, so caplog's root handler sees nothing.
+    caplog.set_level(logging.WARNING, logger=pf.logger.name)
+    pf.logger.addHandler(caplog.handler)
+    try:
+        pf.check_parameter_free(config="arm.yaml", target="train")
+    finally:
+        pf.logger.removeHandler(caplog.handler)
     assert any("check skipped" in r.getMessage() for r in caplog.records)
 
 
@@ -334,3 +343,9 @@ def test_importing_the_preflight_module_does_not_pull_torch() -> None:
     )
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
+
+
+def test_the_interval_check_is_owned_by_its_own_module() -> None:
+    from spectramr.cli.profile_preflight_interval import check_validation_interval
+
+    assert pf.check_validation_interval is check_validation_interval

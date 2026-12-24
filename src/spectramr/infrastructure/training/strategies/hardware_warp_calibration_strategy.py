@@ -11,7 +11,7 @@ loss so the harness's backward/step cycle stays valid while nothing moves.
 from __future__ import annotations
 
 import logging
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -79,7 +79,7 @@ def holdout_subject_from_split(config: Any) -> str | None:
     reads for this arm's substrate loader, while the calibration's subjects are the pose set's;
     one index would name two different subjects, so it is refused rather than reinterpreted.
     """
-    split = getattr(getattr(config, "data", None), "split", None)
+    split = getattr(config.data, "split", None)
     if split is None or getattr(split, "type", None) != "loso_subject":
         return None
     if getattr(split, "loso_fold", None) is not None:
@@ -94,70 +94,27 @@ def holdout_subject_from_split(config: Any) -> str | None:
 
 
 def require_hardware_warp_config(config: Any) -> HardwareWarpKnobs:
-    """Read every knob of ``config.training`` or RAISE, naming the field.
+    """Resolve ``config.training.hardware_warp_calibration`` into knobs, or RAISE.
 
-    Attributes are read directly rather than defaulted: a knob the schema advertises but the
-    strategy never reads is indistinguishable from one that works (pitfall #15), and a default
-    here would let an arm run a calibration it did not declare.
+    The block's schema owns every bound and the readout-term contract; what it cannot know is
+    whether the pose set exists on this host.
     """
     training = getattr(config, "training", None)
     if training is None:
         raise ValueError("config.training is required by HardwareWarpCalibrationStrategy")
-    values: dict[str, Any] = {}
-    for field in _FIELDS:
-        try:
-            values[field] = getattr(training, field)
-        except AttributeError:
-            raise ValueError(
-                f"training.{field} is required by HardwareWarpCalibrationStrategy but the "
-                "config does not carry it"
-            ) from None
-    if not (1 <= int(values["min_degree"]) <= int(values["max_degree"])):
+    block = getattr(training, "hardware_warp_calibration", None)
+    if block is None:
         raise ValueError(
-            f"need 1 <= training.min_degree <= training.max_degree, got "
-            f"{values['min_degree']}, {values['max_degree']}"
+            "HardwareWarpCalibrationStrategy requires the training.hardware_warp_calibration "
+            "block (pose_set_path, artifact_path, unit_id, software_version are mandatory)"
         )
-    if float(values["ball_radius_mm"]) <= 0:
-        raise ValueError(f"training.ball_radius_mm must be > 0, got {values['ball_radius_mm']}")
-    if int(values["basis_points_per_axis"]) < 2:
-        raise ValueError(
-            f"training.basis_points_per_axis must be >= 2, got {values['basis_points_per_axis']}"
-        )
-    if float(values["identifiability_floor"]) <= 0:
-        raise ValueError(
-            f"training.identifiability_floor must be > 0, got {values['identifiability_floor']}"
-        )
-    if values["readout_term"] != "off":
-        # The pose-set contract carries no within-session T1w/T2w residuals, so the readout
-        # term ``f e_ro`` cannot be estimated here; accepting the value and skipping the
-        # subtraction would be the silent fallback of non-negotiable 3.
-        raise ValueError(
-            f"training.readout_term={values['readout_term']!r} is not implemented: the pose set "
-            "carries no within-session residuals to estimate the readout term from. Declare "
-            "readout_term: off."
-        )
-    for field in ("unit_id", "software_version"):
-        if not isinstance(values[field], str) or not values[field]:
-            raise ValueError(f"training.{field} must be a non-empty string, got {values[field]!r}")
-    pose_set_path = Path(values["pose_set_path"])
-    if not pose_set_path.is_file():
+    if not block.pose_set_path.is_file():
         raise FileNotFoundError(
-            f"training.pose_set_path resolved to {pose_set_path}, which is not a file. The "
-            "calibration cannot run without the repeat-session pose set."
+            f"training.hardware_warp_calibration.pose_set_path resolved to {block.pose_set_path}, "
+            "which is not a file. The calibration cannot run without the repeat-session pose set."
         )
-    if not str(values["artifact_path"]):
-        raise ValueError("training.artifact_path must name where the warp artifact is written")
     return HardwareWarpKnobs(
-        max_degree=int(values["max_degree"]),
-        min_degree=int(values["min_degree"]),
-        ball_radius_mm=float(values["ball_radius_mm"]),
-        basis_points_per_axis=int(values["basis_points_per_axis"]),
-        identifiability_floor=float(values["identifiability_floor"]),
-        pose_set_path=pose_set_path,
-        artifact_path=Path(values["artifact_path"]),
-        readout_term=str(values["readout_term"]),
-        unit_id=values["unit_id"],
-        software_version=values["software_version"],
+        **{f: getattr(block, f) for f in _FIELDS},
         holdout_subject=holdout_subject_from_split(config),
     )
 
@@ -198,7 +155,7 @@ def run_hardware_warp_calibration(knobs: HardwareWarpKnobs) -> dict[str, Any]:
         raise ValueError(
             f"identifiability constant below the floor {knobs.identifiability_floor:g} for "
             f"degree(s) {below}: the pose set does not determine those blocks. Add repeat "
-            "sessions with a different head pose or lower training.max_degree."
+            "sessions with a different head pose or lower training.hardware_warp_calibration.max_degree."
         )
     if held_pairs:
         artifact["held_out"] = held_out_report(artifact, held_pairs, held_residuals)
@@ -228,12 +185,21 @@ class HardwareWarpCalibrationStrategy(ReconstructionTrainingStrategy):
     silently mean an artifact that is never written.
     """
 
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities,
+        paradigm="hardware_warp_calibration",
+        workflows=None,
+        lifecycle_stage=None,
+    )
+
     #: Loss ownership (issue #1918): computes no loss term and folds nothing.
     inline_losses: ClassVar[frozenset[str]] = frozenset()
     folds_image_losses: ClassVar[bool] = False
+    #: Builds no optimizer: the fit is loaded, nothing is stepped (core/parameter_free).
+    builds_no_optimizer: ClassVar[bool] = True
 
     def _setup_strategy_specific_components(self) -> None:
-        self._verify_strategy_config(expected_modes=("hardware_warp_calibration",))
+        self._verify_strategy_config()
         self._knobs = require_hardware_warp_config(self.config)
         generator = self.env.generator
         if not isinstance(generator, HardwareWarpOperator):

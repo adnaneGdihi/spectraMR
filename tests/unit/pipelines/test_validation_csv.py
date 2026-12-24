@@ -130,14 +130,14 @@ class TestValidationCSVWriter:
 
 
 class TestWriteValidationCsvRow:
-    """The production writer, ``train._write_validation_csv_row``."""
+    """The production writer, ``summary._write_validation_csv_row``."""
 
     def test_unchanged_keys_never_read_data_rows(self, tmp_path, monkeypatch):
-        from spectramr.pipelines import train
+        from spectramr.pipelines.training.validation import summary
 
         path = str(tmp_path / "validation_metrics.csv")
         for it in (1, 2, 3):
-            train._write_validation_csv_row(path, {"iteration": it, "psnr": 20.0 + it})
+            summary._write_validation_csv_row(path, {"iteration": it, "psnr": 20.0 + it})
 
         rows_read = []
         real_reader = csv.DictReader
@@ -147,31 +147,50 @@ class TestWriteValidationCsvRow:
                 rows_read.append(row)
                 yield row
 
-        monkeypatch.setattr(train.csv, "DictReader", counting)
-        train._write_validation_csv_row(path, {"iteration": 4, "psnr": 24.0})
+        monkeypatch.setattr(summary.csv, "DictReader", counting)
+        summary._write_validation_csv_row(path, {"iteration": 4, "psnr": 24.0})
 
         assert rows_read == []
         with open(path, newline="") as f:
             assert len(list(csv.DictReader(f))) == 4
 
     def test_new_key_rewrites_with_merged_header(self, tmp_path):
-        from spectramr.pipelines import train
+        from spectramr.pipelines.training.validation import summary
 
         path = tmp_path / "validation_metrics.csv"
-        train._write_validation_csv_row(str(path), {"iteration": 1, "psnr": 20.0})
-        train._write_validation_csv_row(str(path), {"iteration": 2, "psnr": 21.0, "kid": 0.5})
+        summary._write_validation_csv_row(str(path), {"iteration": 1, "psnr": 20.0})
+        summary._write_validation_csv_row(str(path), {"iteration": 2, "psnr": 21.0, "kid": 0.5})
 
         with open(path, newline="") as f:
             rows = list(csv.DictReader(f))
-        assert list(rows[0].keys()) == ["iteration", "psnr", "kid"]
+        # Every row carries the run's seed stamp after its own keys.
+        stamp = list(summary.seed_stamp())
+        assert list(rows[0].keys()) == ["iteration", "psnr", *stamp, "kid"]
         assert rows[0]["kid"] == "" and rows[1]["kid"] == "0.5"
 
     def test_failure_raises(self, tmp_path):
         import pytest
 
-        from spectramr.pipelines import train
+        from spectramr.pipelines.training.validation import summary
 
         blocker = tmp_path / "file"
         blocker.write_text("x")
         with pytest.raises(OSError):
-            train._write_validation_csv_row(str(blocker / "v.csv"), {"iteration": 1})
+            summary._write_validation_csv_row(str(blocker / "v.csv"), {"iteration": 1})
+
+
+def test_the_real_writer_stamps_the_seed_columns(tmp_path):
+    from spectramr.core import seeding
+    from spectramr.pipelines.training.validation.summary import _write_validation_csv_row
+
+    seeding.install_plan(seeding.SeedPlan(master=0, split=9))
+    try:
+        path = tmp_path / "validation_metrics.csv"
+        _write_validation_csv_row(str(path), {"iteration": 1, "val_psnr": 20.0})
+        _write_validation_csv_row(str(path), {"iteration": 2, "val_psnr": 21.0})
+    finally:
+        seeding._ACTIVE = None
+    rows = list(csv.DictReader(path.open()))
+    assert [r["seed"] for r in rows] == ["0", "0"]
+    assert rows[0]["split_seed"] == "9" and rows[0]["seed_rule_version"] == seeding.SEED_RULE_VERSION
+    assert rows[0]["determinism"] == "warn"

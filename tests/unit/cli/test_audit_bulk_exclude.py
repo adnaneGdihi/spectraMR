@@ -1,6 +1,6 @@
 """Tests for ``spectramr audit <dir> --exclude PATTERN`` (bulk mode).
 
-Targets ``spectramr.cli.app._excluded_by_patterns`` (the pure matcher) and its
+Targets ``spectramr.cli.commands.audit_bulk._excluded_by_patterns`` (the pure matcher) and its
 wiring into ``_audit_bulk``. The exclude filter lets a bulk audit skip ablation
 arms (``--exclude '*ablation*'``) to focus on training arms.
 """
@@ -13,7 +13,11 @@ from typing import Any
 
 import pytest
 
-from spectramr.cli.app import _audit_bulk, _excluded_by_patterns
+from spectramr.cli.commands.audit_bulk import (
+    _audit_bulk,
+    _collect_audit_yamls,
+    _excluded_by_patterns,
+)
 
 # ---------------------------------------------------------------------------
 # Pure matcher: _excluded_by_patterns
@@ -132,3 +136,40 @@ def test_bulk_audit_without_exclude_keeps_all(
     assert "main_arm.yaml" in out
     assert "exp_ablation_drop_x.yaml" in out
     assert "idea_3_overcompressed.yaml" in out
+
+
+# ---------------------------------------------------------------------------
+# Collection: the dot-skip reads the path under the root, and empty is a failure
+# ---------------------------------------------------------------------------
+
+
+def test_a_root_under_a_dot_directory_still_collects(tmp_path: Path) -> None:
+    root = tmp_path / ".hidden" / "arms"
+    root.mkdir(parents=True)
+    (root / "x.yaml").write_text("a: 1\n")
+    yamls, _ = _collect_audit_yamls(root, [])
+    assert [p.name for p in yamls] == ["x.yaml"]
+
+
+def test_a_dot_child_under_the_root_is_still_skipped(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    (root / ".cache").mkdir(parents=True)
+    (root / ".cache" / "y.yaml").write_text("a: 1\n")
+    (root / "keep.yaml").write_text("a: 1\n")
+    yamls, _ = _collect_audit_yamls(root, [])
+    assert [p.name for p in yamls] == ["keep.yaml"]
+
+
+def test_an_empty_directory_is_a_failed_audit(tmp_path: Path) -> None:
+    assert _audit_bulk(argparse.Namespace(config=tmp_path)) == 2
+
+
+def test_a_root_under_a_skipped_name_still_collects(tmp_path):
+    """The name skip reads the path relative to the root, like the dot skip."""
+    root = tmp_path / "templates" / "arms"
+    root.mkdir(parents=True)
+    (root / "x.yaml").write_text("a: 1\n")
+    (root / "archive").mkdir()
+    (root / "archive" / "old.yaml").write_text("a: 1\n")
+    yamls, _ = _collect_audit_yamls(root, [])
+    assert [p.name for p in yamls] == ["x.yaml"]

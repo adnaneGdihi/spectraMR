@@ -58,12 +58,6 @@ class ODEFunc(nn.Module):
         channels: int = 64,
         time_embed_dim: int = 32,
     ) -> None:
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            time_embed_dim (int): Description.
-        """
         super().__init__()
         self.channels = channels
 
@@ -124,11 +118,6 @@ class EulerODESolver:
     """
 
     def __init__(self, num_steps: int = 20) -> None:
-        """__init__.
-
-        Args:
-            num_steps (int): Description.
-        """
         self.num_steps = num_steps
 
     def solve(
@@ -183,14 +172,6 @@ class NeuralODERecon(nn.Module):
         num_steps: int = 20,
         data_weight: float = 1.0,
     ) -> None:
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            hidden_channels (int): Description.
-            num_steps (int): Description.
-            data_weight (float): Description.
-        """
         super().__init__()
         self.data_weight = data_weight
 

@@ -36,6 +36,17 @@ def test_kspace_operators_return_real_same_shape_and_change_input(op: str) -> No
     assert not torch.allclose(out, x)
 
 
+@pytest.mark.parametrize("op", ["fft_shift", "kspace_phase_shift", "rigid_rotation_small"])
+def test_operators_draw_from_the_passed_stream_not_the_global_rng(op: str) -> None:
+    x = torch.randn(2, 1, 8, 8)
+
+    def run(global_seed: int) -> torch.Tensor:
+        torch.manual_seed(global_seed)
+        return mod._apply_operator(x, op, generator=torch.Generator().manual_seed(5))
+
+    assert torch.equal(run(1), run(2))
+
+
 def test_unknown_operator_raises() -> None:
     with pytest.raises(ValueError, match="Unknown operator"):
         mod._apply_operator(torch.randn(1, 1, 4, 4), "nufft_warp")
@@ -50,3 +61,10 @@ def test_init_rejects_unknown_physics_eq_ssl_knob() -> None:
     src = inspect.getsource(mod.PhysicsEquivariantSSLStrategy.__init__)
     assert "Unknown physics_eq_ssl knob" in src
     assert "set(pe) - _known" in src
+
+
+def test_fft_shift_is_one_fixed_operator_whatever_the_stream() -> None:
+    x = torch.randn(2, 1, 8, 8)
+    a = mod._apply_operator(x, "fft_shift", generator=torch.Generator().manual_seed(1))
+    b = mod._apply_operator(x, "fft_shift", generator=torch.Generator().manual_seed(2))
+    assert torch.equal(a, b)

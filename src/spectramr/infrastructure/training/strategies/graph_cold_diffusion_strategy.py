@@ -22,15 +22,22 @@ from typing import Any, ClassVar
 
 import torch
 
+from spectramr.config.schemas.enums import LifecycleStage
+from spectramr.config.schemas.training.base import resolve_cold_degradation
 from spectramr.core.module_utils import unwrap_model
+from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
 from spectramr.infrastructure.training.contexts import TrainingEnvironment
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
+    validation_prepared_input,
+)
+from spectramr.infrastructure.training.strategies.mixins.utils import interleave_complex_channels
 from spectramr.infrastructure.training.utils.kspace_masks import KSpaceMaskGenerator
-from spectramr.infrastructure.training.utils.transform_ops import FFTTransformer
 from spectramr.models.blocks.kspace_geometry_encoding import (
     measurement_support,
     model_consumes_acquired_plane,
 )
+from spectramr.models.capabilities import StrategyCapabilities
 
 logger = logging.getLogger(__name__)
 
@@ -211,7 +218,6 @@ class GraphColdDiffusionStrategy(BaseTrainingStrategy):
     - ❌ Slower inference (one model forward per reverse step)
 
     Attributes:
-        fft_transformer: FFT operations with centering/normalization
         mask_generator: Generator for k-space undersampling masks
         timesteps: Number of degradation levels
         loss_computer: Loss computation, built lazily on first step
@@ -221,23 +227,31 @@ class GraphColdDiffusionStrategy(BaseTrainingStrategy):
         - Chiang et al.: Non-Cartesian MRI reconstruction with score-based models
     """
 
+    capabilities = StrategyCapabilities(
+        paradigm="cold_diffusion",
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
+    )
+    kspace_line_saliency_forward: ClassVar[str] = "sampler"
+
+    inference_requires: ClassVar[str | None] = (
+        "It validates one forward at training.diffusion.validation_timestep with the "
+        "measurement-support mask; no inference strategy runs that forward."
+    )
+
     #: Masks / corrupts inside the strategy (digital twin or its own schedule),
     #: so the ``undersampling:`` block is applied without a loader trajectory.
     applies_undersampling = True
+
+    #: Training feeds the generator ``fft2c`` of the target at a rung, never the loader input.
+    synthesises_model_input: ClassVar[bool] = True
 
     def __init__(
         self,
         env: TrainingEnvironment | None = None,
         **kwargs: object,
     ) -> None:
-        """__init__.
-
-        Args:
-            env (Optional[TrainingEnvironment]): Description.
-        """
         super().__init__(env=env, **kwargs)
 
-        self.fft_transformer = FFTTransformer(device=self.device)
         self.mask_generator = self._build_mask_generator()
 
         self._setup_cold_diffusion_components()
@@ -291,15 +305,7 @@ class GraphColdDiffusionStrategy(BaseTrainingStrategy):
     def _setup_strategy_specific_components(self) -> None:
         """Initialize strategy-specific components."""
         # Accept all diffusion-related modes
-        self._verify_strategy_config(
-            expected_modes=(
-                "reconstruction",
-                "diffusion",
-                "cold_diffusion",
-                "kspace_cold_diffusion",
-                "graph_cold_diffusion",
-            )
-        )
+        self._verify_strategy_config()
         self._log_config_features(self.logging_service)
 
     def _setup_cold_diffusion_components(self) -> None:
@@ -312,7 +318,7 @@ class GraphColdDiffusionStrategy(BaseTrainingStrategy):
         # Which k-space mask pattern drives the degradation. Resolved ONCE here so an
         # illegal value fails at setup rather than at the first training step.
         self.degradation_pattern = self._resolve_degradation_pattern()
-        self.degradation = diffusion.degradation or "kspace_mask"
+        self.degradation = resolve_cold_degradation(diffusion.degradation)
         if self.degradation not in self._DEGRADATIONS:
             raise ValueError(
                 f"training.diffusion.degradation={self.degradation!r} is not a forward "
@@ -374,7 +380,7 @@ class GraphColdDiffusionStrategy(BaseTrainingStrategy):
         pattern other than the one it declared is precisely the "reports success while
         training something the config did not ask for" failure (CLAUDE.md #9).
         """
-        from spectramr.infrastructure.physics.sampling import _ACCELERATOR_REGISTRY
+        from spectramr.infrastructure.physics.sampling.registry import _ACCELERATOR_REGISTRY
 
         declared = self.config.physics.compressed_sensing.sampling_pattern
         pattern = self._PATTERN_ALIASES.get(declared, declared)
@@ -403,23 +409,15 @@ class GraphColdDiffusionStrategy(BaseTrainingStrategy):
         return pattern
 
     def _setup_b0_simulator(self) -> None:
-        """Setup B0 field simulation for phase corruption."""
+        """Refuse a declared B0 phase corruption: no per-k-point time vector reaches the degradation."""
         self.b0_simulator = None
         self.field_strength = self.config.physics.field_strength
-
-        b0_config = self.config.physics.b0_simulation
-        if b0_config.enabled:
-            try:
-                from spectramr.infrastructure.physics.field_simulation import B0MapSimulator
-
-                self.b0_simulator = B0MapSimulator(field_strength=self.field_strength)
-                logger.debug(
-                    "[Cold Diffusion] B0 simulator: field=%sT, max_hz=%.1f",
-                    self.field_strength,
-                    self.b0_simulator.max_hz,
-                )
-            except ImportError:
-                logger.debug("[Cold Diffusion] Failed to import B0MapSimulator")
+        if self.config.physics.b0_simulation.enabled:
+            raise ValueError(
+                "physics.b0_simulation.enabled is true, but the cold-diffusion degradation has "
+                "no per-k-point readout time vector for apply_b0_phase_shift, so the phase "
+                "corruption would not run. Set it to false."
+            )
 
     # ``_setup_nufft_operator`` lived here. It eagerly imported and cached
     # ``NUFFTOperator`` for a branch of ``_apply_degradation`` that was gated on a
@@ -430,6 +428,11 @@ class GraphColdDiffusionStrategy(BaseTrainingStrategy):
     # degradation timestep -- something that returns progressively fewer spokes/arms as
     # t rises. The mask stack cannot provide that (it returns grid masks), which is why
     # the removed code had to invent an API. That remains unimplemented; #1092 tracks it.
+
+    #: Every built entry goes to the loss computer as ``losses_dict``, whatever its list.
+    folded_loss_lists: ClassVar[frozenset[str] | None] = frozenset({"image_losses", "kspace_losses", "complex_losses", "latent_losses"})
+    #: No term is computed inline; every declared loss is folded through ``losses_dict``.
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset()
 
     def _compute_losses_impl(
         self,
@@ -469,18 +472,15 @@ class GraphColdDiffusionStrategy(BaseTrainingStrategy):
 
         # 3. Model prediction: degraded signal, trajectory, timestep and the rung mask.
         forward_kwargs = self._build_forward_kwargs(x_t, t, trajectory, mask=rung_mask)
-        pred_signal = self.env.generator(x_t, **forward_kwargs)
+        # Real-stacked, as validation's chained input reaches the generator.
+        pred_signal = self.env.generator(interleave_complex_channels(x_t), **forward_kwargs)
 
         # A non-finite prediction is left to the executor's pre-backward guard;
         # a zero-grad leaf here trained nothing and synced the host every step.
 
-        # 4. Compute loss via SSOT loss_computer
-        # Convert prediction to image domain if it is in k-space
-        if pred_signal.shape[1] == 2:  # Heuristic for K-Space (2 channels)
-            pred_image = self.fft_transformer.ifft2c(pred_signal)
-        else:
-            pred_image = pred_signal
-
+        # 4. Compute loss via SSOT loss_computer; the bridge declared by
+        # losses.policy.output_domain is the one owner of k-space -> image for the loss.
+        pred_image = pred_signal
         target_image = target_batch
 
         # [STABILITY FIX] Normalize both prediction and target to a bounded range
@@ -528,6 +528,12 @@ class GraphColdDiffusionStrategy(BaseTrainingStrategy):
             **extra_losses,
         }
 
+    def _prediction_image(self, pred_signal: torch.Tensor) -> torch.Tensor:
+        """The generator's output as an image, the one conversion training and validation share."""
+        if pred_signal.shape[1] == 2:  # Heuristic for K-Space (2 channels)
+            return ifft2c(pred_signal)
+        return pred_signal
+
     def _apply_degradation(
         self,
         x_0: torch.Tensor,
@@ -554,31 +560,9 @@ class GraphColdDiffusionStrategy(BaseTrainingStrategy):
             ``(x_t, None, target, mask)`` -- degraded k-space, no trajectory, clean
             image, and the rung mask ``x_t`` was sampled on (``[1 or B, C, H, W]``).
         """
-        shape = x_0.shape
-        H, W = shape[2], shape[3]
-
         # 1-2. The declared forward process (validated at setup) at ``t_val``, the
         #      host-side copy of the uniform ``t``: ONE level per batch.
         x_t, mask = getattr(self, self._DEGRADATIONS[self.degradation])(x_0, t_val)
-
-        # 3. Optional B0 phase corruption, scaled by position along the schedule.
-        #
-        # BEHAVIOUR CHANGE, called out because it is a SECOND dead feature in this
-        # method rather than part of the accelerator fix. B0 used to be applied ONLY
-        # inside the unreachable NUFFT branch, so `physics.b0_simulation.enabled: true`
-        # built a B0MapSimulator that was then never used -- four of the eight arms on
-        # this strategy declare it. Leaving it dead while rewriting the method would be
-        # knowingly preserving a facade, and non-negotiable #8 says a declared knob must
-        # be read. So it is applied here, at the same t/T scaling the dead branch used.
-        #
-        # If that is not wanted, the fix is to set `physics.b0_simulation.enabled:
-        # false` on those arms -- an explicit declaration -- rather than to restore a
-        # silently-ignored one.
-        if self.b0_simulator is not None:
-            from spectramr.infrastructure.physics.b0_utils import apply_b0_phase_shift
-
-            b0_map = self.b0_simulator.generate_batch(shape[0], (H, W), device=x_0.device)
-            x_t = apply_b0_phase_shift(x_t, b0_map, None, t_val / self.timesteps)
 
         target_signal = x_0  # loss is against the clean image
         return x_t, None, target_signal, mask.to(dtype=torch.float32)
@@ -591,7 +575,7 @@ class GraphColdDiffusionStrategy(BaseTrainingStrategy):
         The pattern was once hardcoded to "random_cartesian" behind a NUFFT "fallback"
         that was the only path; ``self.degradation_pattern`` is validated at setup.
         """
-        k_full = self.fft_transformer.fft2c(x_0)
+        k_full = fft2c(x_0)
         if t_val > 0:
             mask = self.mask_generator.generate_acceleration_mask(
                 timestep=t_val,
@@ -625,7 +609,7 @@ class GraphColdDiffusionStrategy(BaseTrainingStrategy):
         # initialize_accelerator); no device sync.
         seed = int(torch.randint(0, 2**31 - 1, (1,)))
         x_noisy = degrade_rician_noise(x_0, theta, seed=seed, sigma_max=self.rician_sigma_max)
-        k_t = self.fft_transformer.fft2c(x_noisy)
+        k_t = fft2c(x_noisy)
         return k_t, torch.ones(k_t.shape, device=k_t.device, dtype=torch.float32)
 
     def _build_forward_kwargs(
@@ -694,8 +678,9 @@ class GraphColdDiffusionStrategy(BaseTrainingStrategy):
         if input_batch is None or target_batch is None:
             input_batch, target_batch = self._unpack_batch(batch)
 
-        input_batch = input_batch.to(self.device, non_blocking=True)
+        input_batch = validation_prepared_input(self, input_batch.to(self.device, non_blocking=True))
         target_batch = target_batch.to(self.device, non_blocking=True)
+        input_batch, target_batch = self._validation_chained_pair(input_batch, target_batch)
 
         self.env.generator.eval()
         # The declared level the input is taken to sit at; at the default t=0 a cold
@@ -710,7 +695,10 @@ class GraphColdDiffusionStrategy(BaseTrainingStrategy):
         )
 
         # Generate reconstruction
-        reconstructed = self.env.generator(input_batch, **forward_kwargs)
+        reconstructed = self._prediction_image(self.env.generator(input_batch, **forward_kwargs))
+        # Scored as an image against the (magnitude) target, the image training compares.
+        if reconstructed.is_complex() and not target_batch.is_complex():
+            reconstructed = reconstructed.abs()
 
         # Standardized Metric Computation
         val_config = self.config.validation
@@ -718,17 +706,9 @@ class GraphColdDiffusionStrategy(BaseTrainingStrategy):
 
         metrics = {}
         if compute_img_metrics:
-            # [Refactor] Use SSOT ValidationMetricsComputer
-            try:
-                computer = self._get_validation_metrics_computer(self.config)
-                computed = computer.compute(reconstructed, target_batch)
-
-                # Apply prefix
-                for k, v in computed.items():
-                    metrics[f"val_{k}"] = v
-            except Exception as e:
-                if hasattr(self, "logging_service") and logger.isEnabledFor(logging.WARNING):
-                    self.logging_service.log_warning("Validation metrics failed: %s", str(e))
+            computer = self._get_validation_metrics_computer(self.config)
+            for k, v in computer.compute(reconstructed, target_batch).items():
+                metrics[f"val_{k}"] = v
 
         # Log images to TensorBoard (if configured)
         self._log_validation_images_to_tensorboard(

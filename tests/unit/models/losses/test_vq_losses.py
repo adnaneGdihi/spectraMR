@@ -123,5 +123,26 @@ def test_simple_api_accepts_inputs_as_third_positional_argument() -> None:
     loss_fn = VQLoss(perceptual_weight=0.5, perceptual_loss_fn=torch.nn.L1Loss())
     total, logs = loss_fn(quantized, targets, inputs)
     assert "perceptual_loss" in logs
-    expected = logs["vq_loss"] + 0.5 * float(torch.nn.functional.l1_loss(inputs, quantized))
+    expected = float(logs["vq_loss"]) + 0.5 * float(torch.nn.functional.l1_loss(inputs, quantized))
     assert float(total) == pytest.approx(expected, rel=1e-5)
+
+
+def test_forward_makes_no_host_sync_and_keeps_the_loss(monkeypatch) -> None:
+    from spectramr.models.losses.vq_losses import VQGANLoss
+
+    quantized, targets = _pair()
+    recon, image = torch.rand(2, 1, 8, 8), torch.rand(2, 1, 8, 8)
+    vq_total, _ = VQLoss()(quantized, targets)
+    gan_total, _ = VQGANLoss(adversarial_weight=0.0)(recon, image, quantized, targets)
+
+    def _no_item(self):
+        raise AssertionError(".item() called in forward")
+
+    monkeypatch.setattr(torch.Tensor, "item", _no_item)
+    vq_again, vq_dict = VQLoss()(quantized, targets)
+    gan_again, gan_dict = VQGANLoss(adversarial_weight=0.0)(recon, image, quantized, targets)
+    monkeypatch.undo()
+    torch.testing.assert_close(vq_again, vq_total, rtol=0, atol=0)
+    torch.testing.assert_close(gan_again, gan_total, rtol=0, atol=0)
+    for value in (*vq_dict.values(), *gan_dict.values()):
+        assert isinstance(value, torch.Tensor) and not value.requires_grad

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import math
 import types
 from pathlib import Path
@@ -16,6 +17,7 @@ from spectramr.config.schemas.certification import CertificationConfigSchema
 from spectramr.infrastructure.training.strategies.conformal_calibration_strategy import (
     ConformalCalibrationStrategy,
 )
+from spectramr.infrastructure.training.strategies.rng_streams import run_plan
 from tests.fixtures.run_state_files import write_run_state
 
 
@@ -241,8 +243,11 @@ def test_run_calibration_passes_held_out_test_split() -> None:
     src = pathlib.Path(
         "src/spectramr/infrastructure/training/strategies/conformal_calibration_strategy.py"
     ).read_text(encoding="utf-8")
-    assert "runner.run(calib_batches, test_all)" in src
-    assert "self._subject_split(batches, int(self.config.run.seed))" in src
+    owner = pathlib.Path(
+        "src/spectramr/infrastructure/calibration/r1_conformal_payload.py"
+    ).read_text(encoding="utf-8")
+    assert "runner.run(calib_batches, test_all)" in owner
+    assert "self._subject_split(batches, self._split_seed())" in src
 
 
 # ── #1707: one Hoeffding draw per INDEPENDENT unit ─────────────────────────────
@@ -456,7 +461,7 @@ def _pac_cfg(tmp_path, posterior: nn.Module, prior: nn.Module, **over):
         "kl_estimator": "isotropic_gaussian",
         "posterior_sigma": 1e-2,
         "prior_sigma": 1e-2,
-        "n_mc_samples": 3,
+        "num_mc_samples": 3,
         "risk_loss": "nmse",
         "loss_out_of_range": "raise",
         "independence_unit": "subject",
@@ -503,7 +508,7 @@ def test_pac_bayes_certificate_fires_and_restores_weights(tmp_path) -> None:
     assert rep["mc_hoeffding_term"] == pytest.approx(mc_term)
     assert rep["empirical_risk"] == pytest.approx(rep["mc_risk_mean"] + mc_term)
     assert rep["delta"] == pytest.approx(0.04) and rep["delta_total"] == 0.05
-    assert rep["prior_checkpoint_path"].endswith("p.pt") and rep["mc_seed"] == 42
+    assert rep["prior_checkpoint_path"].endswith("p.pt") and rep["mc_seed"] == run_plan().stream("strategy_rng", "pac_bayes_mc") % 2**31
     assert torch.equal(model.weight, posterior.weight)  # perturbations undone
 
 
@@ -542,13 +547,14 @@ class _Scale(nn.Module):
         return self.w * x
 
 
-def _conformal_cert(n_calibration: int = 4):
+def _conformal_cert(n_calibration: int = 4, maps: bool = False, output_artefact=None):
     return types.SimpleNamespace(
         score_fn="absolute_residual",
         alpha=0.1,
         foreground_threshold=None,
         n_calibration=n_calibration,
-        output_artefact=None,
+        output_artefact=output_artefact,
+        maps=maps,
     )
 
 
@@ -576,7 +582,7 @@ def test_production_calibration_hook_certifies_the_producer_checkpoint(tmp_path)
     and pipelines.train._maybe_run_calibration drives run_calibration on the val loader."""
     import importlib
 
-    from spectramr.pipelines.train import _maybe_run_calibration
+    from spectramr.pipelines.training.calibration import _maybe_run_calibration
 
     dotted = (
         "spectramr.infrastructure.training.strategies.conformal_calibration_strategy."
@@ -604,6 +610,28 @@ def test_production_calibration_hook_certifies_the_producer_checkpoint(tmp_path)
     assert written["r1_cdfc"]["quantile"] == pytest.approx(0.0)
 
 
+def test_maps_flow_from_the_hook_to_the_figure_frame(tmp_path) -> None:
+    """U5 observed end to end: hook -> report_artifacts csv -> the frame fig_conformal_maps draws."""
+    import pandas as pd
+
+    from spectramr.infrastructure.reporting.plotters.conformal_maps import make
+    from spectramr.pipelines.training.calibration import _maybe_run_calibration
+
+    ckpt = _write_ckpt(tmp_path, _Scale(1.0))
+    cert = _conformal_cert(maps=True, output_artefact=str(tmp_path / "calibration_report.json"))
+    strat = _conformal_strategy(ckpt=ckpt, model=_Scale(0.0), conformal=cert)
+    batches = [
+        {"input": x, "target": x.clone(), "subject_id": [i, i]}
+        for i in "abcd"
+        for x in [torch.rand(2, 1, 8, 8) + 0.5]
+    ]
+    pipeline = types.SimpleNamespace(data_loaders={"val": batches})
+    _maybe_run_calibration(strat, pipeline, {"run_output_dir": str(tmp_path)}, None)
+    frame = pd.read_csv(tmp_path / "report_artifacts" / "fig_conformal_maps.csv")
+    assert len(frame) == 64 and bool(frame["constant_width"].iloc[0]) is True
+    assert make(frame, tmp_path / "fig", formats=("png",)) is not None
+
+
 def test_conformal_branch_refuses_without_a_checkpoint_path() -> None:
     strat = _conformal_strategy(conformal=_conformal_cert())
     with pytest.raises(ValueError, match=r"model\.checkpoint_path is required"):
@@ -629,3 +657,77 @@ def test_conformal_branch_refuses_a_partially_matching_checkpoint(tmp_path) -> N
     )
     with pytest.raises(RuntimeError):
         strat.run_calibration(_subject_batches([["a", "a"], ["b", "b"]]))
+
+
+def test_calibration_scores_the_model_on_the_chained_input(tmp_path) -> None:
+    """Validation runs adapters.pre_model before the generator; the certificates did not."""
+    seen = []
+
+    class _Spy(_Identity):
+        def forward(self, x, *args, **kwargs):
+            seen.append(x)
+            return super().forward(x, **kwargs)
+
+    model = _Spy()
+    strat = _bare_strategy(_cfg(alpha=0.3, checkpoint_path=_write_ckpt(tmp_path, model)), model)
+    strat.adapter_chains = {"pre_model": [lambda x: x + 1.0]}
+    x = torch.rand(4, 1, 16, 16)
+    strat.run_calibration([{"input": x, "target": x} for _ in range(8)])
+    torch.testing.assert_close(seen[0], x + 1.0)
+
+
+def test_a_batch_without_declared_chains_is_left_alone() -> None:
+    strat = _bare_strategy(_cfg())
+    batch = {"input": torch.rand(1, 1, 4, 4)}
+    assert strat._chained_calibration_batch(batch) is batch
+
+
+def test_dice_risk_loop_moves_batches_to_the_device_before_the_forward() -> None:
+    """B7-1: the dice-risk calibration feeds device batches to the model, like CHD."""
+    import inspect
+
+    from spectramr.infrastructure.calibration import dice_risk_payload as m
+
+    src = inspect.getsource(m)
+    moved = src.index("batch = batch_to_device(batch, device)")
+    assert moved < src.index("unpack_calibration_pair(batch, model)", moved)
+
+
+@pytest.mark.parametrize(
+    "batch", [{"input": torch.zeros(1, 2, 4, 4)}, "not a batch", (torch.zeros(1),)]
+)
+def test_a_calibration_batch_without_a_pair_raises_instead_of_being_skipped(batch) -> None:
+    with pytest.raises(ValueError, match="no input/target pair"):
+        ConformalCalibrationStrategy._unpack_calibration_pair(batch, torch.nn.Identity())
+
+
+def test_badge_requiring_a_gate_no_certificate_feeds_raises_instead_of_a_constant_verdict() -> None:
+    strat = _bare_strategy(None)
+    strat._enabled_certs = ["badge"]
+    badge = types.SimpleNamespace(
+        gates=["iqm", "downstream", "conformal_coverage"],
+        upstream_certificate_artefacts={},
+        output_path=None,
+    )
+    strat.config = types.SimpleNamespace(certification=types.SimpleNamespace(badge=badge))
+    with pytest.raises(ValueError, match=r"downstream.*iqm"):
+        strat.run_calibration([])
+
+
+def test_conformal_reads_no_run_seed() -> None:
+    from spectramr.infrastructure.training.strategies import conformal_calibration_strategy
+
+    assert "run.seed" not in inspect.getsource(conformal_calibration_strategy)
+
+
+def test_subject_split_seed_is_on_the_split_root(monkeypatch: pytest.MonkeyPatch) -> None:
+    from dataclasses import replace
+
+    from spectramr.core import seeding
+
+    strat = object.__new__(ConformalCalibrationStrategy)
+    base = strat._split_seed()
+    monkeypatch.setattr(seeding, "_ACTIVE", replace(seeding.SeedPlan(master=9), split=7))
+    assert strat._split_seed() != base
+    monkeypatch.setattr(seeding, "_ACTIVE", seeding.SeedPlan(master=9))
+    assert strat._split_seed() == base  # master does not move a held-out set

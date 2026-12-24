@@ -23,8 +23,9 @@ import pytest
 import torch
 
 import spectramr.core.metrics as core_metrics
-from spectramr.cli import app
-from spectramr.cli.app import meta_evaluate
+from spectramr.cli.commands import meta_evaluate as meta_evaluate_mod
+from spectramr.cli.commands import meta_evaluate_support
+from spectramr.cli.commands.meta_evaluate import meta_evaluate
 
 pytestmark = pytest.mark.unit
 
@@ -82,7 +83,7 @@ def isolated_meta_evaluate(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     """
     monkeypatch.setattr(core_metrics, "list_available", lambda: set(_KNOWN_METRICS))
     monkeypatch.setattr(
-        app,
+        meta_evaluate_mod,
         "_synthesize_phantom_volumes",
         lambda n, seed: [("phantom_0", object())],
     )
@@ -287,9 +288,9 @@ def test_cli_n_steps_axis_rejected(
 def test_damage_yardsticks_parser_rejects_unknown() -> None:
     import argparse
 
-    assert app._damage_yardsticks_arg("rel_l2, grad_l2") == ("rel_l2", "grad_l2")
+    assert meta_evaluate_support._damage_yardsticks_arg("rel_l2, grad_l2") == ("rel_l2", "grad_l2")
     with pytest.raises(argparse.ArgumentTypeError, match="bogus"):
-        app._damage_yardsticks_arg("rel_l2,bogus")
+        meta_evaluate_support._damage_yardsticks_arg("rel_l2,bogus")
 
 
 def test_blackwell_config_fails_before_the_sweep(
@@ -321,8 +322,11 @@ def test_blackwell_flag_reaches_the_config(
 
     _patch_safe_metric_set(monkeypatch)
     monkeypatch.setattr(rankers, "BlackwellConfig", _spy)
+    synth_calls: list = []
     monkeypatch.setattr(
-        app, "_synthesize_phantom_volumes", lambda n, seed: [("p", torch.zeros(2, 8, 8))]
+        meta_evaluate_mod,
+        "_synthesize_phantom_volumes",
+        lambda n, seed: synth_calls.append((n, seed)) or [("p", torch.zeros(2, 8, 8))],
     )
     isolated_meta_evaluate.from_defaults.return_value.run.side_effect = _StopError
     args = _meta_args(
@@ -336,6 +340,7 @@ def test_blackwell_flag_reaches_the_config(
     )
     with pytest.raises(_StopError):
         meta_evaluate(args)
+    assert synth_calls, "the patched phantom synthesiser was never reached"
     assert built[0].n_draws == 3 and built[0].q_fdr == 0.2 and built[0].seed == 0
     assert built[0].max_contents == 48 and built[0].envelope == "oracle_wiener"
 
@@ -344,14 +349,18 @@ def test_blackwell_rejects_a_single_slice_before_the_sweep(
     tmp_path: Path, isolated_meta_evaluate: MagicMock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _patch_safe_metric_set(monkeypatch)
+    synth_calls: list = []
     monkeypatch.setattr(
-        app, "_synthesize_phantom_volumes", lambda n, seed: [("a", torch.zeros(8, 8))]
+        meta_evaluate_mod,
+        "_synthesize_phantom_volumes",
+        lambda n, seed: synth_calls.append((n, seed)) or [("a", torch.zeros(8, 8))],
     )
     args = _meta_args(
         tmp_path, blackwell=True, blackwell_draws=4, blackwell_q_fdr=0.1, core_degradations=True
     )
     with pytest.raises(ValueError, match="two 2-D slices"):
         meta_evaluate(args)
+    assert synth_calls, "the patched phantom synthesiser was never reached"
     isolated_meta_evaluate.from_defaults.return_value.run.assert_not_called()
 
 
@@ -364,10 +373,12 @@ def test_blackwell_accepts_mixed_slice_shapes(
         pass
 
     _patch_safe_metric_set(monkeypatch)
+    synth_calls: list = []
     monkeypatch.setattr(
-        app,
+        meta_evaluate_mod,
         "_synthesize_phantom_volumes",
-        lambda n, seed: [("a", torch.zeros(8, 8)), ("b", torch.zeros(16, 16))],
+        lambda n, seed: synth_calls.append((n, seed))
+        or [("a", torch.zeros(8, 8)), ("b", torch.zeros(16, 16))],
     )
     isolated_meta_evaluate.from_defaults.return_value.run.side_effect = _StopError
     args = _meta_args(
@@ -375,6 +386,7 @@ def test_blackwell_accepts_mixed_slice_shapes(
     )
     with pytest.raises(_StopError):
         meta_evaluate(args)
+    assert synth_calls, "the patched phantom synthesiser was never reached"
 
 
 def test_blackwell_rejects_an_unknown_catalogue_before_the_sweep(
@@ -395,4 +407,4 @@ def test_blackwell_rejects_an_unknown_catalogue_before_the_sweep(
 
 
 def test_blackwell_catalogue_names_resolve_to_factories() -> None:
-    assert set(app._blackwell_catalogues()) == {"radial", "registry", "multicoil", "nuisance", "garbling"}
+    assert set(meta_evaluate_support._blackwell_catalogues()) == {"radial", "registry", "multicoil", "nuisance", "garbling"}

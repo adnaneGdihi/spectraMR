@@ -232,6 +232,11 @@ describe one config differently.
     the accelerator sat idle waiting for a batch, whatever its memory shows; it
     needs no profiler, and is ``null`` for a run that timed no step.
 
+    ``cpu_profile`` holds the mean cores of each task in each phase, a timeline, the
+    seconds the training thread waited on the loader or a writer, and ``demand``, the cores
+    the next run should request (see :doc:`accelerated_run_contract`). It is ``null``
+    where ``/proc`` is absent.
+
     ``hardware`` is the flattened ``env.node`` census —
     ``gpu_count`` / ``gpu_types`` / ``gpu_node_count`` / ``gpu_driver_version``,
     ``cpu_model`` / ``cpu_cores_usable`` / ``cpu_cores_total``,
@@ -558,6 +563,143 @@ tensor. It is therefore gated on ``logging.intervals.histogram`` (default
 sync happens only on the iterations that log. Lower it only for a short
 debugging run.
 
+Loss-term gradient conflict is opt-in on the same cadence:
+
+.. code-block:: yaml
+
+   logging:
+     diagnostics:
+       gradient_conflict:
+         enabled: true
+         scope: all        # or `module`, with `module: <dotted submodule>`
+         max_terms: 8      # 2..16
+
+On a sampled step each weighted loss term's gradient is taken separately, before
+the backward and without writing ``.grad``, so the optimizer step is the one an
+unarmed run takes. The pairwise cosine (negative: the terms pull the weights apart)
+and norm ratio go to ``analysis/gradient_logs/gradient_conflict.csv``, to TensorBoard
+under ``train/grad_conflict/<step>/<term_i>__<term_j>/{cos,ratio}``, and to the run
+page of the hub. The sampled step costs one extra backward pass per term and holds
+one full copy of the scoped gradients per term, on every rank: K x the scope's parameter
+count x the parameter dtype size (under FSDP2 the unsharded count, not the rank's shard).
+Every pair of terms needs a dot product, so all K stay live; ``max_terms`` and
+``scope: module`` are the bounds. Under FSDP2 each extra backward also re-gathers the
+units it reaches (about K extra gathers of the model), and after the first one FSDP2's
+``finalize_backward`` has cleared its forward order, so the rest of that step, the real
+backward included, runs without backward prefetch. Unsampled steps are unaffected.
+
+Under ``parallel.strategy: ddp`` (with ``static_graph: false``) and ``fsdp`` with
+``sharding_strategy`` ``full_shard``, ``shard_grad_op`` or ``no_shard``, the per-term
+gradients are **rank-local**: they are not all-reduced. Every rank measures its own batch
+share with the same extra backward passes in the same order, so a collective inside them
+(FSDP2 re-gathers each unit it reaches) pairs across ranks; rank 0 alone writes the rows.
+Before measuring, the ranks check with one small all-reduce that they report the same
+terms in the same order, and that none failed preparing them (input selection, the
+graph check, ``max_terms``, a stale CSV), and raise together if not; after the extra
+backwards one more small all-reduce shares any failure there (an exception, or a loss that
+is not the sum of its terms), so every rank raises instead of one waiting alone in the real
+backward. A failure *among* FSDP2's extra backwards (an out-of-memory error mid-gather)
+leaves the other ranks inside an all-gather: they stop on the transport's error (gloo) or
+the NCCL watchdog timeout, not on the consensus. Under FSDP2 the recorder
+differentiates the unsharded parameters, since the sharded ones are not on the graph
+after forward; an input the loss cannot reach as a sharded tensor raises. Each row
+carries the real ``world_size`` and ``reduction: rank_local``; the hub labels a
+multi-rank run "rank 0's batch share". Two-rank DDP and FSDP2 on CPU gloo are
+bit-identical armed vs unarmed and match a single-process reference; NCCL runs are
+admitted pending their GPU parity test (``test_gradient_conflict_parallel_gpu.py``),
+which waits for a cluster run. ``deepspeed`` is refused at every ``zero_stage`` and world
+size: its engine hooks every autograd traversal, so the extra backwards raise (ZeRO-0),
+reduce gradients mid-step then fail (ZeRO-1/2) or train to different weights (ZeRO-1
+with accumulation); see ``test_gradient_conflict_deepspeed_cpu.py``. Every other shape
+is refused with its reason: ``static_graph``, ``sync_batch_norm``,
+``optimization.compile`` on a multi-rank ddp run or on any fsdp run, ``dp``, fsdp
+``hybrid_shard``, ``cpu_offload`` or fp16, and a ``parallel.mesh`` axis above 1. The decision lives in
+``infrastructure/training/gradient_conflict_admissibility.py``. The run also refuses
+to start for a model carrying parameter or module backward hooks in the scope (they
+would fire once per term), or for a strategy without ``reports_loss_terms``
+(Diffusion, X-Diffusion, Reconstruction and Virtual Fiducial declare it, and their
+subclasses inherit it); a strategy whose loss is not the sum of its reported terms
+raises at the first sampled step.
+The block is stamped into provenance as ``diagnostics``.
+
+k-space line saliency is opt-in on the held-out test pass:
+
+.. code-block:: yaml
+
+   logging:
+     diagnostics:
+       kspace_line_saliency:
+         enabled: true
+         max_slices: null  # test slices probed; null: 4 (single forward), 2 (sampler)
+         line_stride: null # probe every s-th PE line; null: 1 (single forward), 4 (sampler)
+         chunk: 16         # perturbed copies per reconstruction call
+         cascade_rung: null # sampler: the cascade level perturbed; null: nearest base
+
+For each probed slice and each phase-encode line along
+``data.acquisition.phase_encode_axis``, an acquired line is zeroed in the measurement and
+its mask bit cleared (drop-one), and an unacquired line is filled from the batch's fully
+sampled ``kspace``, in the loader's normalisation frame, with its bit set (add-one). The
+copies go through the strategy's own validation forward with the context the scored
+forward used, so the coil maps in that context are the unperturbed batch's, and are scored
+with the registered ``nrmse`` in the validation scoring frame (``_metric_transform_views``).
+A model that estimates its own maps inside its forward from the measurement it is handed
+recalibrates them per copy: for such a model a dropped calibration line moves the maps too,
+and the saliency includes that.
+``test/kspace_line_saliency.csv`` holds one row per line of the ``line_stride`` grid along
+the phase-encode axis (one grid for both modes): ``case_id``, the loader identifiers,
+``line``, ``line_stride``, ``acquired``, ``mode`` (``drop``, ``add`` or ``skipped``),
+``skip_reason``, ``baseline_error``, ``perturbed_error``, ``delta`` (perturbed minus
+baseline) and ``saliency`` (positive when the line helps: ``delta`` for drop-one,
+``-delta`` for add-one). An add-one line must come from the measurement's own acquisition:
+the reference is compared with the measurement on the acquired lines (relative L2 above
+``1e-3`` is another acquisition), and where it differs every unacquired line is
+``skipped`` with ``addone_reference_mismatch`` while drop-one still runs. On M4Raw with
+``target_mode: phase_aligned_mean`` the batch's ``kspace`` is the NEX average and the input
+one repetition, so these arms run drop-one only. A line the reference does not carry is
+``skipped`` with ``not_in_reference_support``. ``test/kspace_line_saliency_slices.csv``
+summarises each slice (``add_one``: ``run`` or the reason), ``test_metrics.json`` records
+the forward-call count, and the hub run page draws the saliency against the line index.
+Each slice costs ``1 + ceil(L / chunk)`` reconstructions over ``1 + L`` samples, ``L`` the
+probed lines, and two host transfers (the line facts, then the results), plus two calls
+once per run that check the forward is deterministic. Line indices are in the model's
+k-space grid, after any validation square padding.
+
+Two kinds of strategy are admitted. A **single-forward** strategy
+(``kspace_line_saliency_forward = "single"``: the reconstruction strategy and the
+subclasses that keep its validation seam) probes the loader's measurement and mask through
+its validation forward. The **cold-diffusion k-space sampler** (``"sampler"`` with the rung
+seam wired: ``DiffusionTrainingStrategy`` on a ``kspace_cold_diffusion`` model) builds its
+own rung measurement and mask, so the probe perturbs those: after the scored cascade, each
+copy runs the strategy's own ``_generate_validation_prediction`` at the ``cascade_rung``
+(the full reverse loop, no second sampler) with the unperturbed loader input expanded over
+the copies; its conditioning maps are estimated once from that input and held for every
+copy. It is scored in the frame ``_compute_validation_metrics`` uses (decompressed,
+raw coils, physical units, ``_metric_transform_views``). The add-one reference is that
+input, the repetition the rung mask was cut from; lines it never acquired are skipped. A
+copy the sampler refuses (its decay-envelope fit, a guard) is rerun alone and written as
+``skipped`` / ``reconstruction_refused``, with the sampler's message in
+``test_metrics.json`` ``notes``. Per slice the sampler costs about
+``(1 + ceil(L / chunk))`` reconstructions of ``NFE`` model calls each (NFE: the rung's
+reverse steps; R=2 on the experiment_11 ladder is t=7), plus three reconstructions once
+per run for the determinism check (two single copies and one batch of two unperturbed
+copies, all of which must match). Other samplers (latent, score-SDE, graph cold
+diffusion) declare no rung seam and are refused (``sampler_seam_absent``), as are an
+ensemble (``ensemble_samples > 1``), ``eval_keep_reference: full`` and a ``cascade_rung``
+off the ladder.
+
+Both kinds also need a loader that serves k-space, a declared phase-encode axis with
+``undersampling.mask_direction`` resolving to it, a single process, and no adapters,
+``recorrupted_inference``, ``coil_manifold_projection``, ``multislice_enabled`` or
+``optimization.compile``. Every refusal raises at launch with its reason
+(``infrastructure/training/kspace_line_saliency_admission.py``, adapter in
+``kspace_line_saliency_settings.py``); a test batch without a mask or a ``kspace`` key, with a
+mask that is not constant along the readout, a rung the schedule does not realise or
+realises as the identity mask, or a reconstruction that differs between two calls stops
+the probing, and so does any exception the probe raises (an out-of-memory error included,
+recorded with its type and message); the test pass writes its scores first and then raises
+with that reason
+(recorded as ``refused`` in ``test_metrics.json``, beside the ``applied`` caps and rung).
+
 Deliberately **not** wired, so the advertised surface stays equal to the wired
 one: ``add_graph`` (tracing fails often on complex tensors and dict batches, and
 the natural ``try/except`` around it would swallow the failure silently),
@@ -609,7 +751,7 @@ run shorter than ``logging.intervals.log`` — a header with no data rows, and,
 through the same gate, no ``train`` TensorBoard scalars either, while the run
 exits reporting success. The first and last iterations are therefore logged
 unconditionally, in
-:func:`spectramr.pipelines.training_loop._execute_training_loop`.
+:func:`spectramr.pipelines.training.loop.execute._execute_training_loop`.
 
 Two details matter for anyone changing that gate:
 
@@ -789,8 +931,9 @@ patch is sampled per record and an epoch is one pass over the slices. With any
 other ``samples_per_volume``, that many patches of the same slice are sampled
 per epoch, so the audit check ``slice_level_records_queue_shape`` reports it as
 an error, as it does a patch depth other than 1. Under
-``coils.processing_mode: rss`` the phase-reference coil is selected per record,
-which on this route is per slice.
+``coils.processing_mode: rss`` the phase-reference coil is chosen per slice, from
+the input repetition of the sample, on both routes, so a slice record equals that slice
+of its group record.
 
 Two quantities follow the record and one does not. The k-space scale is one
 robust quantile per subject, so on this route it is measured per slice, in
@@ -814,15 +957,10 @@ and the banner renders that marker so it cannot be misread as a zero. Only the
 parameter count is gated on a model having been built, so the in-process ``env=``
 entry point keeps its data record either way.
 
-These counts also make one *unread* knob visible.
-``TorchIOQueueBuilder.build_val_queue`` has no production caller (the director
-builds validation through ``DataLoaderBuilder``), so ``data.modes.val.sampler``
-and a resolved ``use_queue_for_validation: True`` are never read and the val
-loader hands out whole volumes rather than patches. The signature on the record
-is ``samples == groups`` for that split, where a patch-sampled split would show
-``samples == groups x samples_per_volume``. Wiring it would move every
-validation metric on every arm carrying the block, so it is a science decision
-rather than plumbing.
+Validation always runs on whole volumes: the director builds it with a plain plane loader, and ``data.modes.val.sampler.type`` accepts only ``full``
+(any other value raises at config load). The signature on the record is
+``samples == groups`` for that split, where a patch-sampled split would show
+``samples == groups x samples_per_volume``.
 
 Parallel topology: nodes, ranks and which GPU each one got
 ==========================================================

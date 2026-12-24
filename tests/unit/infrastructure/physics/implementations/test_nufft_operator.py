@@ -18,11 +18,10 @@ from __future__ import annotations
 import pytest
 import torch
 
-pytest.importorskip("torchkbnufft")
-
 from spectramr.infrastructure.physics.implementations.nufft_operator import (  # noqa: E402
     NUFFTOperator,
 )
+from tests.utils.tkbn_oracle import needs_tkbn
 
 
 def _make_op(n_segments: int, K: int):
@@ -42,6 +41,7 @@ def test_b0_adjoint_raises_when_segments_exceed_points() -> None:
         op._adjoint_b0_corrected(kspace, smaps=None, b0_map=b0_map)
 
 
+@needs_tkbn
 def test_b0_adjoint_valid_segments_runs() -> None:
     """n_segments <= n_points (the working path) reconstructs a finite image."""
     K = 24

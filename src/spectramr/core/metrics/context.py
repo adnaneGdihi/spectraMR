@@ -55,6 +55,11 @@ class MetricContext:
     # by the strategy that produced it rather than declared in ``needs``: without it
     # ndcr re-projects the coil-combined image, which floors on multi-coil noise.
     pred_kspace: Tensor | None = None
+    # [B, H, W] bool: bins on a row and a column the per-coil TARGET k-space has energy in
+    # (``acquired_bin_error.acquirable_bins``). Never-acquired phase-encode lines are not
+    # "unmeasured" (nse_hall, eta_null, fabrication_excess, null_band_*, the held-out judge).
+    # Supplied by the strategy that holds the per-coil target: a coil-combined image smears them.
+    acquirable: Tensor | None = None
 
     # --- multi-contrast / quantitative --------------------------------------
     sibling_contrasts: dict[str, Tensor] | None = (
@@ -88,6 +93,27 @@ class MetricContext:
     # The model's output on a second repetition of the same slice, same layout as
     # the prediction (rep_variance, bias_squared).
     pred_alt: Tensor | None = None
+    # The second repetition itself, as complex coil k-space in y_kspace's layout
+    # (rep_cross_error).
+    alt_kspace: Tensor | None = None
+    # Repetitions neither the input nor read by the model, per-coil k-space in the
+    # prediction's frame and layout (data.emit_heldout_repetitions); heldout_b exists
+    # only on a group with >= 3 repetitions (heldout_ring_judge).
+    heldout_a: Tensor | None = None
+    heldout_b: Tensor | None = None
+    # [B] per-sample flag: heldout_b is real there (zero-filled where the group had 2 reps).
+    heldout_b_present: Tensor | None = None
+    # A stochastic sampler's draws (heldout_sampler_judge): members [N, B, C, H, W] complex
+    # k-space, their common mean mu [B, C, H, W], and residual_free [B, 1, H, W] bool, the
+    # bins the residual may occupy (empty in a ring whose gate is closed on that slice).
+    members: Tensor | None = None
+    mu: Tensor | None = None
+    residual_free: Tensor | None = None
+    # [B, 1, H, W] bool: residual_free before calibration (data gate only, independent of kappa).
+    residual_gate: Tensor | None = None
+    # One repetition's measurement-noise factor in the scoring basis, [B, C, C] or [C, C]
+    # complex: noise = factor @ eps, eps ~ CN(0, I) (ring_heldout_energy_score_*).
+    member_noise_factor: Tensor | None = None
     # The tensor the model was handed, for metrics that re-run ``reconstructor`` on a
     # transformed copy of it (monotone_remap_invariance).
     model_input: Tensor | None = None

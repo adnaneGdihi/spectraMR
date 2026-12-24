@@ -296,7 +296,7 @@ class TestItUndoesTheArmsLogCompression:
     """#2338: a rank-one coil field stays rank one only on the uncompressed plane."""
 
     def test_the_physical_field_scores_zero_from_compressed_kspace_when_flagged(self, parts):
-        from spectramr.data.transforms.normalization import compress_kspace_log
+        from spectramr.data.normalization.kspace_log import compress_kspace_log
         from spectramr.infrastructure.physics.fft_ops import fft2c
 
         k = compress_kspace_log(fft2c(parts["physical"]))
@@ -348,3 +348,23 @@ class TestTheSupportGuardDoesNotSync:
             loss(pred, None, coil_sensitivities=maps)
         finally:
             torch.cuda.set_sync_debug_mode("default")
+
+
+def test_kspace_input_shares_the_bridged_image(parts) -> None:
+    """The raw interleaved operand goes to kspace_to_image, so a shared scope reuses its image."""
+    from spectramr.models.losses.physics_losses import kspace_to_image, shared_kspace_images
+
+    loss = CoilSubspaceResidualLoss(input_domain="kspace")
+    k = _interleave(fft2c(parts["physical"]))
+    want = loss(k, None, coil_sensitivities=parts["maps"])
+    with shared_kspace_images():
+        image = kspace_to_image(k, return_complex=True)
+        assert loss._coil_images(k) is image
+        got = loss(k, None, coil_sensitivities=parts["maps"])
+    torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+
+def test_odd_channels_still_raise_the_coil_error() -> None:
+    loss = CoilSubspaceResidualLoss(input_domain="kspace")
+    with pytest.raises(ValueError, match="interleaved coils"):
+        loss._coil_images(torch.randn(1, 3, 4, 4))

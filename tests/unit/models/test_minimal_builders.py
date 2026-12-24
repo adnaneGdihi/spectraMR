@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import torch
 import torch.nn as nn
-import pytest
 
 from spectramr.models.capabilities import ModelCapabilities
 from tests.utils.minimal_builders import (
@@ -187,10 +186,6 @@ class TestFillRequiredParam:
     def test_spatial_shape_is_tuple(self):
         val = self._fill("spatial_shape")
         assert isinstance(val, tuple) and len(val) >= 2
-
-    def test_denoising_model_is_module(self):
-        val = self._fill("denoising_model")
-        assert isinstance(val, nn.Module)
 
     def test_generator_factory_is_callable(self):
         val = self._fill("generator_factory")

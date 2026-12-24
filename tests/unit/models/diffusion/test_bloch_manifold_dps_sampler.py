@@ -23,6 +23,7 @@ from spectramr.models.diffusion.bloch_manifold_dps_sampler import (
 )
 from spectramr.models.physics.bloch_manifold_projector import BlochManifoldProjector
 from spectramr.models.registry import MODEL_REGISTRY
+from tests.utils.host_reads import host_reads
 
 
 class _DummyEps(nn.Module):
@@ -50,7 +51,7 @@ class _NearIdentity(nn.Module):
 
 def _make_sampler(score=None, **kw) -> BlochManifoldDPSSampler:
     score = score or _DummyEps()
-    proj = BlochManifoldProjector(n_inner_iterations=3)
+    proj = BlochManifoldProjector(num_inner_iterations=3)
     defaults = {"sampling_steps": 50, "sampler_type": "ddim", "likelihood_weight_zeta": 0.5}
     defaults.update(kw)
     return BlochManifoldDPSSampler(score, projector=proj, **defaults)
@@ -91,7 +92,7 @@ def test_projection_lowers_manifold_residual():
 
 def test_likelihood_gradient_nonzero_and_scales_with_zeta():
     score = _DummyEps()
-    proj = BlochManifoldProjector(n_inner_iterations=2)
+    proj = BlochManifoldProjector(num_inner_iterations=2)
     b, c, h, w = 1, 1, 8, 8
     img = torch.complex(torch.rand(b, c, h, w) * 0.05, torch.rand(b, c, h, w) * 0.05)
     y = fft2c(img)
@@ -102,11 +103,11 @@ def test_likelihood_gradient_nonzero_and_scales_with_zeta():
         return s1.tweedie_x0(z, tt, ti)
 
     s1 = BlochManifoldDPSSampler(score, projector=proj, sampling_steps=50, likelihood_weight_zeta=1.0)
-    g1 = s1.likelihood_gradient(x_t, x0_fn, y, None, None)
+    g1 = s1._estimate_and_gradient(x_t, x0_fn, y, None, None)[1]
     assert torch.is_complex(g1)
     assert float(g1.abs().sum()) > 0  # non-trivial guidance
     s2 = BlochManifoldDPSSampler(score, projector=proj, sampling_steps=50, likelihood_weight_zeta=2.0)
-    g2 = s2.likelihood_gradient(x_t, x0_fn, y, None, None)
+    g2 = s2._estimate_and_gradient(x_t, x0_fn, y, None, None)[1]
     # The DPS gradient is linear in zeta.
     assert torch.allclose(g2, 2.0 * g1, atol=1e-5)
 
@@ -120,7 +121,7 @@ def test_zeta_zero_and_no_projection_runs_ddim():
     out = s.sample(y, shape=(b, c, h, w), num_steps=4, generator=g)
     assert torch.isfinite(out.real).all()
     # zeta=0 => the likelihood gradient is exactly zero.
-    z = s.likelihood_gradient(
+    _, z = s._estimate_and_gradient(
         torch.complex(torch.randn(b, c, h, w), torch.randn(b, c, h, w)),
         lambda v: v, y, None, None,
     )
@@ -210,3 +211,72 @@ def test_the_reverse_loop_strides_the_trained_horizon():
 def test_more_reverse_steps_than_the_trained_horizon_raises():
     with pytest.raises(ValueError, match="sampling_steps=50 must lie in"):
         _make_sampler(sampling_steps=50, num_timesteps=29)
+
+
+def test_the_reverse_loop_reads_its_schedule_once():
+    """A schedule entry read per step is a host sync per step on a GPU."""
+    s = _make_sampler(likelihood_weight_zeta=0.0, projection_every=10**6)
+    y = torch.zeros(1, 1, 8, 8, dtype=torch.complex64)
+
+    def run(n: int) -> int:
+        return host_reads(lambda: s.sample(y, shape=(1, 1, 8, 8), num_steps=n))
+
+    assert run(12) == run(3)
+
+
+@pytest.mark.parametrize("zeta", [0.5, 0.0])
+def test_each_reverse_step_calls_the_score_network_once(zeta: float) -> None:
+    score = _DummyEps()
+    calls: list[int] = []
+    score.register_forward_hook(lambda *_: calls.append(1))
+    s = _make_sampler(score, likelihood_weight_zeta=zeta)
+    y = fft2c(torch.complex(torch.rand(1, 1, 8, 8), torch.rand(1, 1, 8, 8)) * 0.05)
+    s.sample(y, shape=(1, 1, 8, 8), num_steps=4)
+    assert len(calls) == 4
+
+
+def test_the_shared_estimate_equals_a_separate_tweedie_call() -> None:
+    s = _make_sampler()
+    x_t = torch.complex(torch.randn(2, 1, 8, 8), torch.randn(2, 1, 8, 8))
+    t = torch.full((2,), 10)
+    x0, grad = s._estimate_and_gradient(
+        x_t, lambda z: s.tweedie_x0(z, t, 10), fft2c(x_t), None, None
+    )
+    with torch.no_grad():
+        assert torch.equal(x0, s.tweedie_x0(x_t, t, 10))
+    assert not x0.requires_grad and not grad.requires_grad
+
+
+class _Keyword(nn.Module):
+    def forward(self, x: torch.Tensor, *, timesteps: torch.Tensor) -> torch.Tensor:
+        return x + timesteps
+
+
+class _Named(nn.Module):
+    """``timesteps=`` would vanish into ``**kwargs`` and leave ``t`` at its default."""
+
+    def forward(self, x: torch.Tensor, t: int | torch.Tensor = 0, **kwargs: object) -> torch.Tensor:
+        return x + t
+
+
+class _Unconditioned(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x
+
+
+@pytest.mark.parametrize(("net", "added"), [(_Keyword, 3), (_Named, 3), (_Unconditioned, 0)])
+def test_the_score_network_is_called_in_the_form_its_signature_takes(net, added) -> None:
+    x = torch.zeros(1, 1, 2, 2)
+    out = _make_sampler(net())._call_score(x, torch.tensor(3))
+    assert torch.equal(out, x + added)
+
+
+def test_a_type_error_inside_the_network_is_not_retried_without_the_timestep() -> None:
+    class _Broken(nn.Module):
+        def forward(self, x: torch.Tensor, timesteps: torch.Tensor | None = None) -> torch.Tensor:
+            if timesteps is not None:
+                raise TypeError("planted")
+            return x
+
+    with pytest.raises(TypeError, match="planted"):
+        _make_sampler(_Broken())._call_score(torch.zeros(1, 1, 2, 2), torch.tensor(3))

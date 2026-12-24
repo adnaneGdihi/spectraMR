@@ -9,6 +9,24 @@ from torch import nn
 from spectramr.models.layers.kan.kan_convs.fast_kan_conv import FastKANConv2DLayer
 from spectramr.models.layers.kan.kan_convs.wav_kan import WavKANConv2DLayer
 
+_LEAF_OPTIONS = (
+    "groups",
+    "stride",
+    "dilation",
+    "grid_size",
+    "base_activation",
+    "grid_range",
+    "dropout",
+    "norm_layer",
+    "wavelet_type",
+    "wav_version",
+    "eps",
+    "momentum",
+    "affine",
+    "track_running_stats",
+    "num_groups",
+)
+
 
 class DoubleConvWithKAN(nn.Module):
     """(convolution => [GroupNorm] => LeakyReLU) * 2, using KAN layers."""
@@ -20,23 +38,35 @@ class DoubleConvWithKAN(nn.Module):
         mid_channels=None,
         time_emb_dim=None,
         kan_type="FastKAN",  # "FastKAN" or "WavKAN"
-        **kan_kwargs,
+        groups=None,
+        stride=None,
+        dilation=None,
+        grid_size=None,
+        base_activation=None,
+        grid_range=None,
+        dropout=None,
+        norm_layer=None,
+        wavelet_type=None,
+        wav_version=None,
+        eps=None,
+        momentum=None,
+        affine=None,
+        track_running_stats=None,
+        num_groups=None,
     ):
-        """__init__.
-
+        """
         Args:
-            in_channels (Any): Description.
-            out_channels (Any): Description.
-            mid_channels (Any): Description.
-            time_emb_dim (Any): Description.
-            kan_type (Any): Description.
+            groups, stride, dilation, grid_size, base_activation, grid_range, dropout,
+                norm_layer, wavelet_type, wav_version, eps, momentum, affine,
+                track_running_stats, num_groups: Options of the KAN conv layer and its
+                norm; ``None`` leaves the layer's own default.
         """
         super().__init__()
         if not mid_channels:
             mid_channels = out_channels
 
-        # Pop time_emb_dim from kan_kwargs to avoid passing it to KAN layers
-        kan_kwargs.pop("time_emb_dim", None)
+        local = locals()
+        kan_kwargs = {k: local[k] for k in _LEAF_OPTIONS if local[k] is not None}
 
         if kan_type == "WavKAN":
             KANLayer = WavKANConv2DLayer
@@ -72,40 +102,41 @@ class DoubleConvWithKAN(nn.Module):
         )
 
     def forward(self, x, t_emb=None):
-        """forward.
-
-        Args:
-            x (Any): Description.
-            t_emb (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for DoubleConvWithKAN.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            t_emb (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.double_conv(x)
 
 
 class DownWithKAN(nn.Module):
     """Downscaling with maxpool then DoubleConvWithKAN."""
 
-    def __init__(self, in_channels, out_channels, time_emb_dim=None, **kan_kwargs):
-        """__init__.
-
+    def __init__(
+        self,
+        in_channels,
+        out_channels,
+        time_emb_dim=None,
+        kan_type="FastKAN",
+        groups=None,
+        stride=None,
+        dilation=None,
+        grid_size=None,
+        base_activation=None,
+        grid_range=None,
+        dropout=None,
+        norm_layer=None,
+        wavelet_type=None,
+        wav_version=None,
+        eps=None,
+        momentum=None,
+        affine=None,
+        track_running_stats=None,
+        num_groups=None,
+    ):
+        """
         Args:
-            in_channels (Any): Description.
-            out_channels (Any): Description.
-            time_emb_dim (Any): Description.
+            kan_type (Any): "FastKAN" or "WavKAN".
+            groups, stride, dilation, grid_size, base_activation, grid_range, dropout,
+                norm_layer, wavelet_type, wav_version, eps, momentum, affine,
+                track_running_stats, num_groups: Options of the KAN conv layer and its
+                norm; ``None`` leaves the layer's own default.
         """
         super().__init__()
         self.maxpool_conv = nn.Sequential(
@@ -114,32 +145,26 @@ class DownWithKAN(nn.Module):
                 in_channels,
                 out_channels,
                 time_emb_dim=time_emb_dim,
-                **kan_kwargs,
+                kan_type=kan_type,
+            groups=groups,
+            stride=stride,
+            dilation=dilation,
+            grid_size=grid_size,
+            base_activation=base_activation,
+            grid_range=grid_range,
+            dropout=dropout,
+            norm_layer=norm_layer,
+            wavelet_type=wavelet_type,
+            wav_version=wav_version,
+            eps=eps,
+            momentum=momentum,
+            affine=affine,
+            track_running_stats=track_running_stats,
+            num_groups=num_groups,
             ),
         )
 
     def forward(self, x, t_emb=None):
-        """forward.
-
-        Args:
-            x (Any): Description.
-            t_emb (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for DownWithKAN.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            t_emb (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.maxpool_conv(x)
 
 
@@ -152,15 +177,30 @@ class UpWithKAN(nn.Module):
         out_channels,
         bilinear=False,
         time_emb_dim=None,
-        **kan_kwargs,
+        kan_type="FastKAN",
+        groups=None,
+        stride=None,
+        dilation=None,
+        grid_size=None,
+        base_activation=None,
+        grid_range=None,
+        dropout=None,
+        norm_layer=None,
+        wavelet_type=None,
+        wav_version=None,
+        eps=None,
+        momentum=None,
+        affine=None,
+        track_running_stats=None,
+        num_groups=None,
     ):
-        """__init__.
-
+        """
         Args:
-            in_channels (Any): Description.
-            out_channels (Any): Description.
-            bilinear (Any): Description.
-            time_emb_dim (Any): Description.
+            kan_type (Any): "FastKAN" or "WavKAN".
+            groups, stride, dilation, grid_size, base_activation, grid_range, dropout,
+                norm_layer, wavelet_type, wav_version, eps, momentum, affine,
+                track_running_stats, num_groups: Options of the KAN conv layer and its
+                norm; ``None`` leaves the layer's own default.
         """
         super().__init__()
         self.up = nn.ConvTranspose2d(
@@ -173,33 +213,25 @@ class UpWithKAN(nn.Module):
             in_channels,
             out_channels,
             time_emb_dim=time_emb_dim,
-            **kan_kwargs,
+            kan_type=kan_type,
+            groups=groups,
+            stride=stride,
+            dilation=dilation,
+            grid_size=grid_size,
+            base_activation=base_activation,
+            grid_range=grid_range,
+            dropout=dropout,
+            norm_layer=norm_layer,
+            wavelet_type=wavelet_type,
+            wav_version=wav_version,
+            eps=eps,
+            momentum=momentum,
+            affine=affine,
+            track_running_stats=track_running_stats,
+            num_groups=num_groups,
         )
 
     def forward(self, x1, x2, t_emb=None):
-        """forward.
-
-        Args:
-            x1 (Any): Description.
-            x2 (Any): Description.
-            t_emb (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for UpWithKAN.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x1 (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            x2 (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            t_emb (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x1 = self.up(x1)
         diffY = x2.size(2) - x1.size(2)
         diffX = x2.size(3) - x1.size(3)

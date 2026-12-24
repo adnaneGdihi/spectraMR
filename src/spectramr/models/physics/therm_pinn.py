@@ -56,11 +56,6 @@ class TemperatureNetwork(nn.Module):
         self,
         hidden_dims: tuple[int, ...] = (64, 64, 64, 64),
     ) -> None:
-        """__init__.
-
-        Args:
-            hidden_dims (tuple[int, ...]): Description.
-        """
         super().__init__()
 
         layers = []
@@ -91,21 +86,7 @@ class TemperatureNetwork(nn.Module):
             t: Time (batch, 1) in normalized space
 
         Returns:
-            Temperature (batch, 1) in Celsius
-
-        forward method for TemperatureNetwork.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            coords (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Temperature (batch, 1) in Celsius"""
         x = torch.cat([coords, t], dim=-1)
         return self.net(x)
 
@@ -140,19 +121,6 @@ class ThermPINN(nn.Module):
         T_blood: float = 37.0,
         T_limit: float = 40.0,
     ) -> None:
-        """__init__.
-
-        Args:
-            hidden_dims (tuple[int, ...]): Description.
-            rho (float): Description.
-            c (float): Description.
-            k (float): Description.
-            rho_b (float): Description.
-            c_b (float): Description.
-            omega (float): Description.
-            T_blood (float): Description.
-            T_limit (float): Description.
-        """
         super().__init__()
 
         self.T_net = TemperatureNetwork(hidden_dims)
@@ -179,21 +147,7 @@ class ThermPINN(nn.Module):
             t: (batch, 1) time
 
         Returns:
-            Temperature (batch, 1)
-
-        forward method for ThermPINN.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            coords (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Temperature (batch, 1)"""
         return self.T_net(coords, t)
 
     def compute_pde_residual(

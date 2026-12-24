@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from fractions import Fraction
+
 import pytest
 import torch
 from spectramr_baselines._normalization import (
     peak_magnitude,
-    phase_encode_mask,
+    plane_acceleration,
     require_image_size,
     to_complex,
     to_real_stack,
@@ -39,18 +41,17 @@ def test_peak_magnitude_floors_an_empty_slice_rather_than_dividing_by_zero() -> 
     assert torch.isfinite(torch.zeros(1, 2, 4, 4) / peak_magnitude(torch.zeros(1, 2, 4, 4))).all()
 
 
-def test_phase_encode_mask_samples_the_last_axis() -> None:
-    mask_1d = torch.tensor([1.0, 0.0, 1.0, 0.0, 0.0])
+def test_plane_acceleration_counts_the_whole_plane_exactly() -> None:
+    mask = torch.zeros(1, 1, 4, 6)
+    mask[..., ::2] = 1
+    assert plane_acceleration(mask) == Fraction(2)
+    mask[..., 1] = 1
+    assert plane_acceleration(mask) == Fraction(6, 4)
 
-    mask = phase_encode_mask(mask_1d, height=3)
 
-    assert mask.shape == (1, 1, 3, 5)
-    assert torch.equal(mask[0, 0, 2], mask_1d), "every readout row carries the same PE pattern"
-
-
-def test_phase_encode_mask_refuses_a_2d_mask() -> None:
-    with pytest.raises(ValueError, match="1-D"):
-        phase_encode_mask(torch.ones(4, 4), height=4)
+def test_plane_acceleration_refuses_an_empty_mask() -> None:
+    with pytest.raises(ValueError, match="no k-space sample"):
+        plane_acceleration(torch.zeros(1, 1, 4, 4))
 
 
 def test_zero_filled_through_a_full_mask_is_the_identity() -> None:
@@ -62,7 +63,7 @@ def test_zero_filled_removes_the_unsampled_lines() -> None:
     from spectramr.infrastructure.physics.fft_ops import fft2c
 
     x = torch.randn(1, 2, 8, 8)
-    mask = phase_encode_mask(torch.tensor([1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0]), height=8)
+    mask = torch.tensor([1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0]).expand(1, 1, 8, 8)
 
     kspace = fft2c(to_complex(zero_filled(x, mask)))
 
@@ -83,18 +84,3 @@ def test_require_image_size_names_both_keys_on_a_mismatch(shape: tuple[int, ...]
     """PLANTED VIOLATION: a patch of any other size than the adapter's masks."""
     with pytest.raises(ValueError, match=r"image_size.*data\.sampling\.patch_size"):
         require_image_size(torch.zeros(shape), 320, "Adapter", "model.model_kwargs.image_size")
-
-
-def test_shen_prepare_transforms_the_complex_magnitude() -> None:
-    """Planted: ``x.abs()`` on the stack is |Re| + i|Im|, not the complex modulus.
-
-    The two agree in magnitude, so a magnitude-only check cannot tell them apart;
-    the k-space of a real (magnitude) image is Hermitian, which |Re| + i|Im| is not.
-    """
-    import inspect
-
-    from spectramr_baselines import shen2024
-
-    src = inspect.getsource(shen2024.Shen2024Baseline._prepare)
-    assert "to_complex(x.abs())" not in src
-    assert "to_complex(x).abs()" in src

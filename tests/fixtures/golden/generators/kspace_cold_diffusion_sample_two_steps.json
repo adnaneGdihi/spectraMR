@@ -1,0 +1,24 @@
+{
+ "output": {
+  "abs_sum": 3483.2248961813866,
+  "dtype": "torch.float32",
+  "ramp_sum": -71.37716110659822,
+  "shape": [
+   2,
+   2,
+   32,
+   32
+  ],
+  "sq_sum": 8482.525222071454,
+  "sum": -80.2602874314764
+ },
+ "stats": {
+  "effective_steps": 3,
+  "frozen": false,
+  "integrity_check": "off",
+  "integrity_steps_verified": 0,
+  "reverse_mode": "additive",
+  "skipped_steps": 0,
+  "terminal_timestep_called": 1
+ }
+}

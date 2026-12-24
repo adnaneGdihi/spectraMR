@@ -26,7 +26,6 @@ cannot reappear without a deliberate code-review override.
 from __future__ import annotations
 
 import ast
-import re
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[4]

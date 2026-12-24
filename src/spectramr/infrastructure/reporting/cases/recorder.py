@@ -14,6 +14,8 @@ from pathlib import Path
 
 import numpy as np
 
+from spectramr.data.plane.writers.service import WRITER
+
 logger = logging.getLogger(__name__)
 
 
@@ -171,19 +173,8 @@ class ReportCaseRecorder:
         index: list[dict] = []
         for k, (rank, case) in enumerate(self._select()):
             npz_name = f"case_{k}.npz"
-            # Write-then-rename (#1685). ``np.savez_compressed`` streams a zip
-            # straight to its destination, so a reader that opens the path
-            # mid-write -- or a second writer racing on it -- sees a truncated
-            # archive and fails with ``Bad CRC-32``, which is what three of four
-            # ranks produced. ``os.replace`` is atomic within a filesystem, so
-            # the final name only ever names a complete archive.
-            #
-            # The tmp suffix goes BEFORE the extension: savez appends ``.npz``
-            # to any filename lacking it, so ``case_0.npz.tmp`` would land on
-            # disk as ``case_0.npz.tmp.npz`` and the rename would miss it.
-            tmp_npz = out / f"case_{k}.tmp.npz"
-            np.savez_compressed(tmp_npz, **case["arrays"])
-            os.replace(tmp_npz, out / npz_name)
+            # Published atomically, so a racing reader never sees a truncated archive (#1685).
+            WRITER.write_arrays(out / npz_name, case["arrays"])
             index.append(
                 {
                     "case_id": case["case_id"],

@@ -5,9 +5,12 @@ Consolidated embedding layers used across models.
 """
 
 import math
+from collections.abc import Callable
 
 import torch
 from torch import nn
+
+from spectramr.models.initialization import kan_layer
 
 # Import KAN classes from the kan_convs package
 try:
@@ -23,6 +26,23 @@ except ImportError:
     KAN_AVAILABLE = False
 
 
+#: KAN layer per ``kan_type``: (in_features, out_features, grid_size) -> module.
+_KAN_BUILDERS: dict[str, Callable[[int, int, int], nn.Module]] = {
+    "fast": lambda i, o, g: FastKAN(layers_hidden=[i, o], grid_size=g),
+    "chebyshev": lambda i, o, g: ChebyKANLayer(input_dim=i, output_dim=o, degree=g),
+    "wavelet": lambda i, o, _g: WavKANLayer(in_features=i, out_features=o),
+    "bspline": lambda i, o, g: KANLayer(input_features=i, output_features=o, grid_size=g),
+}
+
+
+def _build_kan(
+    kan_type: str, builders: dict[str, Callable[[int, int, int], nn.Module]], i: int, o: int, g: int
+) -> nn.Module:
+    if kan_type not in builders:
+        raise ValueError(f"Unknown kan_type {kan_type!r}; expected one of {sorted(builders)}.")
+    return builders[kan_type](i, o, g)
+
+
 class PatchEmbedding(nn.Module):
     """Patch embedding layer for Vision Transformer"""
 
@@ -33,14 +53,6 @@ class PatchEmbedding(nn.Module):
         in_channels: int = 3,
         embed_dim: int = 768,
     ):
-        """__init__.
-
-        Args:
-            img_size (int): Description.
-            patch_size (int): Description.
-            in_channels (int): Description.
-            embed_dim (int): Description.
-        """
         super().__init__()
         self.img_size = img_size
         self.patch_size = patch_size
@@ -61,25 +73,6 @@ class PatchEmbedding(nn.Module):
         self.norm = nn.LayerNorm(embed_dim)
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for PatchEmbedding.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         B, C, H, W = x.shape
         # (B, num_patches, embed_dim)
         x = self.proj(x).flatten(2).transpose(1, 2)
@@ -91,34 +84,10 @@ class SinusoidalPositionEmbedding(nn.Module):
     """Sinusoidal position embeddings for time steps in diffusion models"""
 
     def __init__(self, dim: int):
-        """__init__.
-
-        Args:
-            dim (int): Description.
-        """
         super().__init__()
         self.dim = dim
 
     def forward(self, time):
-        """forward.
-
-        Args:
-            time (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for SinusoidalPositionEmbedding.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            time (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         device = time.device
         half_dim = self.dim // 2
         emb_scale = math.log(10000) / (half_dim - 1)
@@ -128,17 +97,11 @@ class SinusoidalPositionEmbedding(nn.Module):
         return embeddings
 
 
+@kan_layer
 class FourierKANPositionalEmbedding(nn.Module):
     """Fourier-based KAN positional embedding for sequences"""
 
     def __init__(self, dim: int, max_positions: int = 10000, num_frequencies: int = 8):
-        """__init__.
-
-        Args:
-            dim (int): Description.
-            max_positions (int): Description.
-            num_frequencies (int): Description.
-        """
         super().__init__()
         self.dim = dim
         self.max_positions = max_positions
@@ -162,20 +125,7 @@ class FourierKANPositionalEmbedding(nn.Module):
             positions: Tensor of shape (batch_size, seq_len) or (seq_len,)
 
         Returns:
-            embeddings: Tensor of shape (batch_size, seq_len, dim)
-
-        forward method for FourierKANPositionalEmbedding.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            positions (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            embeddings: Tensor of shape (batch_size, seq_len, dim)"""
         if positions.dim() == 1:
             positions = positions.unsqueeze(0)  # Add batch dimension
 
@@ -215,14 +165,6 @@ class AdvancedKANPositionalEmbedding(nn.Module):
         kan_type: str = "fast",
         grid_size: int = 8,
     ):
-        """__init__.
-
-        Args:
-            dim (int): Description.
-            max_positions (int): Description.
-            kan_type (str): Description.
-            grid_size (int): Description.
-        """
         super().__init__()
         if not KAN_AVAILABLE:
             raise ImportError("KAN layers not available. Install kan_convs package.")
@@ -238,23 +180,7 @@ class AdvancedKANPositionalEmbedding(nn.Module):
             nn.ReLU(),
         )
 
-        # Choose KAN layer type
-        if kan_type == "fast":
-            self.kan_layer = FastKAN(layers_hidden=[dim // 2, dim], grid_size=grid_size)
-        elif kan_type == "chebyshev":
-            self.kan_layer = ChebyKANLayer(
-                input_dim=dim // 2,
-                output_dim=dim,
-                degree=grid_size,
-            )
-        elif kan_type == "wavelet":
-            self.kan_layer = WavKANLayer(in_features=dim // 2, out_features=dim)
-        else:
-            self.kan_layer = KANLayer(
-                input_features=dim // 2,
-                output_features=dim,
-                grid_size=grid_size,
-            )
+        self.kan_layer = _build_kan(kan_type, _KAN_BUILDERS, dim // 2, dim, grid_size)
 
         # Position normalization
         self.position_scale = nn.Parameter(torch.ones(1), requires_grad=True)
@@ -264,20 +190,7 @@ class AdvancedKANPositionalEmbedding(nn.Module):
             positions: Tensor of shape (batch_size, seq_len) or (seq_len,)
 
         Returns:
-            embeddings: Tensor of shape (batch_size, seq_len, dim)
-
-        forward method for AdvancedKANPositionalEmbedding.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            positions (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            embeddings: Tensor of shape (batch_size, seq_len, dim)"""
         if positions.dim() == 1:
             positions = positions.unsqueeze(0)  # Add batch dimension
 
@@ -312,14 +225,6 @@ class HybridFourierKANEmbedding(nn.Module):
         num_frequencies: int = 8,
         kan_type: str = "fast",
     ):
-        """__init__.
-
-        Args:
-            dim (int): Description.
-            max_positions (int): Description.
-            num_frequencies (int): Description.
-            kan_type (str): Description.
-        """
         super().__init__()
         if not KAN_AVAILABLE:
             raise ImportError("KAN layers not available. Install kan_convs package.")
@@ -334,22 +239,9 @@ class HybridFourierKANEmbedding(nn.Module):
             requires_grad=True,
         )
 
-        # KAN processing layers
-        fourier_dim = num_frequencies
-        if kan_type == "fast":
-            self.kan_processor = FastKAN(layers_hidden=[fourier_dim, dim], grid_size=8)
-        elif kan_type == "chebyshev":
-            self.kan_processor = ChebyKANLayer(
-                input_dim=fourier_dim,
-                output_dim=dim,
-                degree=8,
-            )
-        else:
-            self.kan_processor = KANLayer(
-                input_features=fourier_dim,
-                output_features=dim,
-                grid_size=8,
-            )
+        # KAN processing layers (no wavelet variant on the Fourier features)
+        fourier = {k: v for k, v in _KAN_BUILDERS.items() if k != "wavelet"}
+        self.kan_processor = _build_kan(kan_type, fourier, num_frequencies, dim, 8)
 
         # Position normalization
         self.position_scale = nn.Parameter(torch.ones(1), requires_grad=True)
@@ -359,20 +251,7 @@ class HybridFourierKANEmbedding(nn.Module):
             positions: Tensor of shape (batch_size, seq_len) or (seq_len,)
 
         Returns:
-            embeddings: Tensor of shape (batch_size, seq_len, dim)
-
-        forward method for HybridFourierKANEmbedding.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            positions (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            embeddings: Tensor of shape (batch_size, seq_len, dim)"""
         if positions.dim() == 1:
             positions = positions.unsqueeze(0)  # Add batch dimension
 
@@ -408,12 +287,9 @@ class KANTimeEmbedding(nn.Module):
     """KAN-based time embedding using advanced KAN layers"""
 
     def __init__(self, dim: int, max_timesteps: int, kan_type: str = "fast"):
-        """__init__.
-
+        """
         Args:
-            dim (int): Description.
             max_timesteps (int): Diffusion horizon the positional code spans.
-            kan_type (str): Description.
         """
         super().__init__()
         if KAN_AVAILABLE:
@@ -434,20 +310,7 @@ class KANTimeEmbedding(nn.Module):
         """Args:
             time: Tensor of shape (batch_size,) containing timestep values
         Returns:
-            embeddings: Tensor of shape (batch_size, dim)
-
-        forward method for KANTimeEmbedding.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            time (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            embeddings: Tensor of shape (batch_size, dim)"""
         # Convert time to position indices
         positions = time.float().unsqueeze(-1)  # (batch,) -> (batch, 1)
 
@@ -506,20 +369,7 @@ class CoordinatePositionalEncoding(nn.Module):
             coords: [..., in_features] coordinates
 
         Returns:
-            encoded: [..., out_features] positional encoding
-
-        forward method for CoordinatePositionalEncoding.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            coords (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            encoded: [..., out_features] positional encoding"""
         # coords: [..., D]
         # freq_bands: [L]
 

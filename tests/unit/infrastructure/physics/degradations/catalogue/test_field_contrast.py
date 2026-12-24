@@ -153,7 +153,9 @@ def test_it_delegates_to_the_ulf_operator_with_its_other_stages_off(monkeypatch)
         return real(**kw)
 
     monkeypatch.setattr(fc, "DifferentiableULFForwardOperator", spy)
-    apply_degradation(NAME, phantom(None), 1.0, qmaps=qmaps(None), tr_ms=100.0, te_ms=5.0)
+    apply_degradation(
+        NAME, phantom(VOLUME), 1.0, geometry=VOLUME, qmaps=qmaps(VOLUME), tr_ms=100.0, te_ms=5.0
+    )
     assert [s["b0_target"] for s in seen] == [3.0, pytest.approx(0.05)]
     for s in seen:
         assert s["b0_source"] == 3.0 and (s["tr"], s["te"]) == (100.0, 5.0)
@@ -212,7 +214,7 @@ def test_bad_qmaps_raise() -> None:
     x, q = phantom(None), qmaps(None)
     with pytest.raises(ValueError, match="'t1' and 't2'"):
         apply_degradation(NAME, x, 0.5, qmaps={"t1": q["t1"]})
-    with pytest.raises(ValueError, match="unknown qmaps keys"):
+    with pytest.raises(TypeError, match="takes no input"):
         apply_degradation(NAME, x, 0.5, qmaps={**q, "t2star": q["t2"]})
     with pytest.raises(ValueError, match="spatial shape"):
         apply_degradation(NAME, x, 0.5, qmaps={**q, "t2": q["t2"][..., :16]})
@@ -279,13 +281,13 @@ def test_equal_fields_give_ratio_one_through_the_operator() -> None:
     torch.testing.assert_close(ratio, torch.ones_like(ratio), rtol=1e-6, atol=0)
 
 
-def test_a_double_input_keeps_its_dtype_and_precision() -> None:
-    x = phantom(None).to(torch.complex128)
-    q = {k: v.double() for k, v in qmaps(None).items()}
-    y = apply_degradation(NAME, x, 0.7, qmaps=q)
+def test_a_double_volume_keeps_its_dtype_and_precision() -> None:
+    x = phantom(VOLUME).to(torch.complex128)
+    q = {k: v.double() for k, v in qmaps(VOLUME).items()}
+    y = apply_degradation(NAME, x, 0.7, geometry=VOLUME, qmaps=q)
     assert y.dtype == torch.complex128
 
 
-def test_theta_zero_returns_the_input_tensor_like_the_other_axes() -> None:
+def test_theta_zero_leaves_the_slice_unchanged() -> None:
     x = phantom(None)
-    assert apply_degradation(NAME, x, 0.0, qmaps=qmaps(None)) is x
+    assert torch.equal(apply_degradation(NAME, x, 0.0, qmaps=qmaps(None)), x)

@@ -1,0 +1,17 @@
+{
+  "_doc": "Constructor-owner debt: calls to an SSOT component outside its owner table, per file. Shrink only: lower or remove an entry in the change that fixes the call; never raise one. Gate: tests/architecture/test_constructor_owners.py.",
+  "debt": {
+    "training_settings": {
+      "src/spectramr/cli/commands/report.py": 1,
+      "src/spectramr/cli/profile_cli.py": 1,
+      "src/spectramr/config/presets/cli.py": 2,
+      "src/spectramr/config/presets/preset.py": 1,
+      "src/spectramr/pipelines/ablation.py": 2,
+      "src/spectramr/pipelines/distributed.py": 1
+    },
+    "data_pipeline_director": {
+      "src/spectramr/pipelines/make.py": 2,
+      "src/spectramr/shared/utils/data_utils.py": 1
+    }
+  }
+}

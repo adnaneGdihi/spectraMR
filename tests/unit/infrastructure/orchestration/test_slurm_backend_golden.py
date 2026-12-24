@@ -106,3 +106,38 @@ def test_mail_user_directive_is_emitted_when_configured(monkeypatch):
         config_overrides={"checkpoint.inject_as": "model.pretrained"},
     )
     assert "#SBATCH --mail-user=me@example.org" in out
+
+
+_ARRAY_GOLDEN = Path(__file__).parent / "fixtures" / "golden_campaign_array_sbatch.txt"
+
+
+def _array_script(**extra):
+    return SLURMBackend.generate_array_job_script(
+        manifest_path="experiments/results/campaigns/demo/array_manifest.txt",
+        n_tasks=3,
+        output_base="experiments/results/campaigns/demo",
+        base_dir="/scratch/myalloc/spectramr",
+        concurrency=2,
+        slurm_params={"gpus": 1, "mem": "64GB", "time": "96:00:00"},
+        manifest_text="a.yaml\nb.yaml\nc.yaml\n",
+        snapshot_text='{"head": "abc"}\n',
+        **extra,
+    )
+
+
+def test_array_script_without_overrides_is_byte_identical_to_the_pre_override_golden(monkeypatch):
+    """Captured from the generator before campaign config_overrides existed."""
+    monkeypatch.setenv("SPECTRAMR_SLURM_ACCOUNT", "test_alloc")
+    monkeypatch.delenv("SPECTRAMR_SLURM_PARTITION", raising=False)
+    monkeypatch.delenv("SPECTRAMR_SLURM_MAIL_USER", raising=False)
+    assert _array_script() == _ARRAY_GOLDEN.read_text()
+
+
+def test_array_script_embeds_and_forwards_the_overrides_file(monkeypatch):
+    monkeypatch.setenv("SPECTRAMR_SLURM_ACCOUNT", "test_alloc")
+    out = _array_script(
+        overrides_file="experiments/results/campaigns/demo/array_overrides.txt",
+        overrides_file_text="training.enable_cudnn=False\n",
+    )
+    assert "training.enable_cudnn=False\nSPECTRAMR_LIST_EOF" in out
+    assert "--prod ${RESUME_FLAG} --overrides-file ${ARRAY_MANIFEST_DIR}/array_overrides.txt" in out

@@ -9,7 +9,7 @@ from typing import Literal
 
 import torch
 
-from spectramr.infrastructure.physics.digital_twin_simulator import outer_line_count
+from spectramr.infrastructure.physics.digital_twin.undersampling import outer_line_count
 from spectramr.infrastructure.physics.fft_ops import centred_freqs
 
 __all__ = ["cartesian_mask_3d", "partial_fourier_mask_3d"]

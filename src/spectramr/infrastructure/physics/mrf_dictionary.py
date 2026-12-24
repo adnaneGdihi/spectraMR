@@ -46,17 +46,6 @@ class BlochDictionary(nn.Module):
         b0_step: float = 50.0,
         device: str = "cpu",
     ):
-        """__init__.
-
-        Args:
-            t1_range (tuple[float, float]): Description.
-            t2_range (tuple[float, float]): Description.
-            b0_range (tuple[float, float]): Description.
-            t1_step (float): Description.
-            t2_step (float): Description.
-            b0_step (float): Description.
-            device (str): Description.
-        """
         super().__init__()
         self.t1_range = t1_range
         self.t2_range = t2_range

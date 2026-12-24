@@ -1,6 +1,6 @@
 """Batch Preparation Mixin for Training Strategies.
 
-Provides common batch unpacking and device transfer utilities.
+Provides common batch unpacking; batches arrive on the device from the feed.
 Follows Single Responsibility Principle (SKILL_ARCHITECTURE.md).
 """
 
@@ -13,43 +13,15 @@ logger = logging.getLogger(__name__)
 
 
 class BatchPreparationMixin:
-    """Mixin for batch data preparation and device transfer.
+    """Mixin for batch data preparation.
 
-    Encapsulates batch unpacking and tensor-to-device operations,
+    Encapsulates batch unpacking (the batch feed has already put the tensors on the device),
     allowing strategies to focus on training logic rather than data handling.
 
     Used by: All training strategies that need batch preparation
     """
 
     device: torch.device
-
-    def _to_device(self, data: Any) -> Any:
-        """Recursively move data to the active device.
-
-        Handles:
-        - torch.Tensor: Move to device with non-blocking transfer
-        - uint8 tensors: Auto-cast to float (PNG/JPG inputs)
-        - dict/list/tuple: Recursively process containers
-        - Other types: Return as-is
-
-        Args:
-            data: Data to move (tensor, dict, list, tuple, or scalar)
-
-        Returns:
-            Data on self.device with appropriate dtype conversions
-        """
-        if isinstance(data, torch.Tensor):
-            # Auto-cast uint8 to float (common for PNG/JPG inputs)
-            if data.dtype == torch.uint8:
-                data = data.float() / 255.0
-            return data.to(self.device, non_blocking=True)
-        elif isinstance(data, dict):
-            return {k: self._to_device(v) for k, v in data.items()}
-        elif isinstance(data, list):
-            return [self._to_device(v) for v in data]
-        elif isinstance(data, tuple):
-            return tuple(self._to_device(v) for v in data)
-        return data
 
     def _unpack_batch(self, batch: Any) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         """Unpack batch into (input_batch, target_batch).

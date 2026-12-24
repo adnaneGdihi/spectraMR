@@ -205,20 +205,7 @@ class PhaseSteganographicMarker(nn.Module):
     def forward(self, clean_complex: torch.Tensor) -> torch.Tensor:
         """Forward pass — injects the phase marker.
 
-        Alias for :meth:`inject` for ``nn.Module`` compatibility.
-
-        forward method for PhaseSteganographicMarker.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            clean_complex (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        Alias for :meth:`inject` for ``nn.Module`` compatibility."""
         return self.inject(clean_complex)
 
 

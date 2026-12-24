@@ -36,6 +36,23 @@ def test_stargan_generator_shape_and_style_dependence() -> None:
     assert (y1 - y2).abs().mean() > 1e-4
 
 
+def test_two_styles_in_one_call_equal_two_calls() -> None:
+    torch.manual_seed(0)
+    g = StarGANv2Generator(img_channels=1, style_dim=16, base_channels=8).double()
+    x = torch.rand(2, 1, 32, 32, dtype=torch.float64)
+    s = torch.randn(2, 2, 16, dtype=torch.float64)
+    both = g(x, s)
+    assert both.shape == (2, 2, 1, 32, 32)
+    apart = torch.stack([g(x, s[:, 0]), g(x, s[:, 1])], dim=1)
+    torch.testing.assert_close(both, apart, rtol=1e-12, atol=1e-12)
+    w = torch.randn_like(both)
+    params = list(g.parameters())
+    g1 = torch.autograd.grad((both * w).sum(), params)
+    g2 = torch.autograd.grad((apart * w).sum(), params)
+    for a, b in zip(g1, g2, strict=True):
+        torch.testing.assert_close(a, b, rtol=1e-10, atol=1e-10)
+
+
 def test_stargan_generator_non_square_and_odd_batch() -> None:
     # Resolution/aspect-agnostic: spatial shape is preserved for a 1-sample batch.
     g = StarGANv2Generator(img_channels=1, style_dim=32)

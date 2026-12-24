@@ -11,6 +11,13 @@ import pytest
 import torch
 
 from spectramr.data.batch_types import BatchAdapter, TrainingBatch
+from spectramr.pipelines.training.loop.device_feed import open_feed
+
+
+def _moved(raw, device="cpu"):
+    """``raw`` through the feed, the one mover of a loader batch, then the adapter."""
+    (fed,) = open_feed([raw], device, 0)
+    return BatchAdapter.from_dict(fed)
 
 
 class TestEnd2EndTrainingWorkflow:
@@ -34,7 +41,7 @@ class TestEnd2EndTrainingWorkflow:
         assert batch.target.shape == (4, 36, 256, 256)
 
         # Step 3: Move to device
-        moved = batch.to("cpu")
+        moved = _moved(raw_batch_dict)
         assert moved.input.device.type == "cpu"
         assert moved.target.device.type == "cpu"
 
@@ -55,7 +62,7 @@ class TestEnd2EndTrainingWorkflow:
         assert batch.input.shape[0] == 1
 
         # Step 3: Move to device
-        moved = batch.to("cpu")
+        moved = _moved(batch_dict)
         assert moved.input.device.type == "cpu"
 
         # Step 4: Simulate model output
@@ -75,8 +82,7 @@ class TestEnd2EndTrainingWorkflow:
                 "batch_idx": batch_idx,
             }
 
-            batch = BatchAdapter.from_dict(batch_dict)
-            moved = batch.to("cpu")
+            moved = _moved(batch_dict)
 
             # All batches should have same structure
             assert moved.input.shape == (batch_size, 36, 256, 256)
@@ -95,8 +101,7 @@ class TestEnd2EndTrainingWorkflow:
                     "target": torch.randn(4, 2, 256, 256),
                 }
 
-                batch = BatchAdapter.from_dict(batch_dict)
-                moved = batch.to("cpu")
+                moved = _moved(batch_dict)
 
                 # Verify consistency
                 assert moved.input.shape[0] == 4
@@ -117,9 +122,8 @@ class TestBatchConsistency:
         assert batch.input is input_tensor
         assert batch.target is target_tensor
 
-        # After device move (both on CPU)
-        moved = batch.to("cpu")
-        # New tensors but same values
+        # After the feed (both on CPU)
+        moved = _moved({"input": input_tensor, "target": target_tensor})
         assert torch.allclose(moved.input, input_tensor)
         assert torch.allclose(moved.target, target_tensor)
 
@@ -131,17 +135,16 @@ class TestBatchConsistency:
             "acquisition_date": "2024-01-01",
         }
 
-        batch = TrainingBatch(
-            input=torch.randn(4, 2, 256, 256),
-            target=torch.randn(4, 2, 256, 256),
-            metadata=metadata.copy(),
+        moved = _moved(
+            {
+                "input": torch.randn(4, 2, 256, 256),
+                "target": torch.randn(4, 2, 256, 256),
+                **metadata,
+            }
         )
 
-        # Move to device
-        moved = batch.to("cpu")
-
         # Metadata should be identical
-        assert moved.metadata == batch.metadata
+        assert moved.metadata == metadata
         assert moved.metadata["filename"] == "test.h5"
         assert moved.metadata["slice_idx"] == 10
 
@@ -149,20 +152,15 @@ class TestBatchConsistency:
         """Test that shapes remain consistent through workflow."""
         shape = (4, 36, 256, 256)
 
-        batch = TrainingBatch(
-            input=torch.randn(*shape),
-            target=torch.randn(*shape),
-        )
+        raw = {"input": torch.randn(*shape), "target": torch.randn(*shape)}
 
         # Initial shape
-        assert batch.input.shape == shape
+        assert BatchAdapter.from_dict(raw).input.shape == shape
 
-        # After device move
-        moved = batch.to("cpu")
+        # After the feed, and after a second pass through it
+        moved = _moved(raw)
         assert moved.input.shape == shape
-
-        # After multiple device moves
-        moved2 = moved.to("cpu")
+        moved2 = _moved({"input": moved.input, "target": moved.target})
         assert moved2.input.shape == shape
 
 
@@ -201,7 +199,7 @@ class TestColdDiffusionCompleteWorkflow:
         assert torch.equal(batch.mask, mask.float())
 
         # Step 4: Move to device
-        moved = batch.to("cpu")
+        moved = _moved(batch_dict)
         assert moved.input.device.type == "cpu"
         assert moved.target.device.type == "cpu"
 
@@ -224,8 +222,7 @@ class TestColdDiffusionCompleteWorkflow:
             "mask": mask,
         }
 
-        batch = BatchAdapter.from_dict(batch_dict)
-        moved = batch.to("cpu")
+        moved = _moved(batch_dict)
 
         # Mask should be accessible and have correct shape
         assert moved.mask.shape == (4, 1, 256, 256)
@@ -251,7 +248,7 @@ class TestSuperResolutionWorkflow:
         assert batch.input.shape[0] == batch.target.shape[0]  # Same batch size
 
         # Move to device
-        moved = batch.to("cpu")
+        moved = _moved(batch_dict)
         assert moved.input.device == moved.target.device
 
     def test_super_resolution_scaling_integrity(self):
@@ -317,8 +314,7 @@ class TestDataTypeConsistency:
                 "target": torch.randn(4, 2, 256, 256, dtype=dtype),
             }
 
-            batch = BatchAdapter.from_dict(batch_dict)
-            moved = batch.to("cpu")
+            moved = _moved(batch_dict)
 
             assert moved.input.dtype == dtype
             assert moved.target.dtype == dtype
@@ -331,8 +327,7 @@ class TestDataTypeConsistency:
             "mask": torch.ones(4, 1, 256, 256, dtype=torch.bool),
         }
 
-        batch = BatchAdapter.from_dict(batch_dict)
-        moved = batch.to("cpu")
+        moved = _moved(batch_dict)
 
         assert moved.input.dtype == torch.float32
         assert moved.mask.dtype == torch.bool
@@ -343,12 +338,12 @@ class TestDeviceMovementPatterns:
 
     def test_cpu_to_cpu_movement(self):
         """Test moving batch from CPU to CPU (no-op)."""
-        batch = TrainingBatch(
-            input=torch.randn(4, 2, 256, 256, device="cpu"),
-            target=torch.randn(4, 2, 256, 256, device="cpu"),
+        moved = _moved(
+            {
+                "input": torch.randn(4, 2, 256, 256, device="cpu"),
+                "target": torch.randn(4, 2, 256, 256, device="cpu"),
+            }
         )
-
-        moved = batch.to("cpu")
 
         # Should remain on CPU
         assert moved.input.device.type == "cpu"
@@ -356,28 +351,13 @@ class TestDeviceMovementPatterns:
 
     def test_repeated_device_movement(self):
         """Test repeated device movement."""
-        batch = TrainingBatch(
-            input=torch.randn(4, 2, 256, 256),
-            target=torch.randn(4, 2, 256, 256),
-        )
+        batch = {"input": torch.randn(4, 2, 256, 256), "target": torch.randn(4, 2, 256, 256)}
 
-        # Multiple device moves should work
+        # Multiple passes through the feed should work
         for _ in range(5):
-            batch = batch.to("cpu")
-            assert batch.input.device.type == "cpu"
-
-    def test_nonblocking_movement_consistency(self):
-        """Test consistency of non-blocking movements."""
-        batch = TrainingBatch(
-            input=torch.randn(4, 2, 256, 256),
-            target=torch.randn(4, 2, 256, 256),
-        )
-
-        # Non-blocking move
-        moved = batch.to("cpu", non_blocking=True)
-
-        assert moved.input.device.type == "cpu"
-        assert moved.target.device.type == "cpu"
+            moved = _moved(batch)
+            batch = {"input": moved.input, "target": moved.target}
+            assert moved.input.device.type == "cpu"
 
 
 class TestNumericalConsistency:
@@ -388,8 +368,7 @@ class TestNumericalConsistency:
         input_vals = torch.randn(4, 2, 256, 256)
         target_vals = torch.randn(4, 2, 256, 256)
 
-        batch = TrainingBatch(input=input_vals, target=target_vals)
-        moved = batch.to("cpu")
+        moved = _moved({"input": input_vals, "target": target_vals})
 
         # Values should be numerically identical
         assert torch.allclose(moved.input, input_vals)
@@ -397,17 +376,14 @@ class TestNumericalConsistency:
 
     def test_batch_statistics_consistency(self):
         """Test that batch statistics remain consistent."""
-        batch = TrainingBatch(
-            input=torch.randn(4, 2, 256, 256),
-            target=torch.randn(4, 2, 256, 256),
-        )
+        raw = {"input": torch.randn(4, 2, 256, 256), "target": torch.randn(4, 2, 256, 256)}
 
         # Compute statistics before
-        input_mean_before = batch.input.mean()
-        target_mean_before = batch.target.mean()
+        input_mean_before = raw["input"].mean()
+        target_mean_before = raw["target"].mean()
 
         # Move to device
-        moved = batch.to("cpu")
+        moved = _moved(raw)
 
         # Compute statistics after
         input_mean_after = moved.input.mean()
@@ -442,14 +418,11 @@ class TestGradientFlowIntegrity:
         """Test gradient flow after device movement."""
         input_with_grad = torch.randn(4, 2, 256, 256, requires_grad=True)
 
-        batch = TrainingBatch(
-            input=input_with_grad,
-            target=torch.randn(4, 2, 256, 256),
-        )
+        raw = {"input": input_with_grad, "target": torch.randn(4, 2, 256, 256)}
 
         # Verify requires_grad preserved
-        assert batch.input.requires_grad is True
+        assert raw["input"].requires_grad is True
 
-        # After device move (CPU to CPU)
-        moved = batch.to("cpu")
+        # After the feed (CPU to CPU)
+        moved = _moved(raw)
         assert moved.input.requires_grad is True

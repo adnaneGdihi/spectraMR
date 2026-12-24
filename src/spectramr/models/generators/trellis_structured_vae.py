@@ -34,6 +34,7 @@ class TrellisStructuredVAEOutput:
     logvar: torch.Tensor
 
 
+@register_model(name="structured_vae", training_mode="vae")
 class TrellisStructuredVAEBase(nn.Module, IGenerator):
     """Base wrapper for Structured Latent VAE variants."""
 
@@ -48,17 +49,7 @@ class TrellisStructuredVAEBase(nn.Module, IGenerator):
         trainer_config: dict[str, Any] | None = None,
         sample_posterior: bool = True,
         trellis_root: str | None = None,
-        **_: Any,
     ) -> None:
-        """__init__.
-
-        Args:
-            encoder_config (dict[str, Any] | None): Description.
-            decoder_config (dict[str, Any] | None): Description.
-            trainer_config (dict[str, Any] | None): Description.
-            sample_posterior (bool): Description.
-            trellis_root (str | None): Description.
-        """
         super().__init__()
 
         encoder_config = encoder_config or {}
@@ -112,20 +103,7 @@ class TrellisStructuredVAEBase(nn.Module, IGenerator):
             sample_posterior: Override the default reparameterisation flag.
             return_output: When ``False`` only the decoded representation is
                 returned (useful when the caller is not interested in latent
-                statistics).
-
-        forward method for TrellisStructuredVAEBase.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            sparse_tensor (Any): Expected input tensor.
-
-        Returns:
-            TrellisStructuredVAEOutput | Any: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+                statistics)."""
 
         if not self._dependencies_available:
             raise RuntimeError("TRELLIS dependencies are required for forward pass.")
@@ -164,14 +142,6 @@ class TrellisStructuredVAEBase(nn.Module, IGenerator):
     # Convenience helpers
     # ------------------------------------------------------------------
     def encode(self, sparse_tensor: Any, *, sample_posterior: bool = True) -> Any:
-        """encode.
-
-        Args:
-            sparse_tensor (Any): Description.
-            sample_posterior (bool): Description.
-        Returns:
-            Any: Description.
-        """
         if not self._dependencies_available:
             raise RuntimeError("TRELLIS dependencies are required for encode.")
         return self.encoder(
@@ -181,25 +151,11 @@ class TrellisStructuredVAEBase(nn.Module, IGenerator):
         )
 
     def decode(self, latent: Any) -> Any:
-        """decode.
-
-        Args:
-            latent (Any): Description.
-        Returns:
-            Any: Description.
-        """
         if not self._dependencies_available:
             raise RuntimeError("TRELLIS dependencies are required for decode.")
         return self.decoder(latent)
 
     def generate(self, latent: Any, **_: Any) -> Any:  # pragma: no cover - thin wrapper
-        """generate.
-
-        Args:
-            latent (Any): Description.
-        Returns:
-            Any: Description.
-        """
         return self.decode(latent)
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
@@ -231,11 +187,6 @@ class TrellisStructuredVAEBase(nn.Module, IGenerator):
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return f"trellis_{self.representation_key}_vae"
 
 

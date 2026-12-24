@@ -16,6 +16,7 @@ from spectramr.infrastructure.physics.degradations import (
 from spectramr.infrastructure.physics.degradations.declarations import (
     PHYSICAL_OVERRIDE_KWARGS,
 )
+from spectramr.infrastructure.physics.degradations.slice2d import native_kernels
 from tests.utils.degradation_inputs import apply_degradation
 
 M = AcquisitionMode
@@ -232,6 +233,11 @@ def test_override_table_matches_kernels() -> None:
                 sig = inspect.signature(kernel).parameters
                 src = inspect.getsource(inspect.getmodule(kernel))
                 hit = hit or kw in sig or f'kw.get("{kw}"' in src
+                if inspect.getmodule(kernel) is native_kernels:
+                    # spectramr_io reads the option; observe it, since there is no source to grep.
+                    x = torch.randn(1, 1, 32, 32, dtype=torch.complex64)
+                    base = apply_degradation(name, x, 0.5, seed=1)
+                    hit = not torch.equal(base, apply_degradation(name, x, 0.5, seed=1, **{kw: 2.0}))
             assert hit, f"{name}: no kernel reads {kw!r}"
 
 

@@ -16,7 +16,7 @@ from spectramr.models.generators.field_conditioned_inr import FieldConditionedIN
 from spectramr.models.generators.field_guided_score_unet import FieldGuidedScoreUNet
 from spectramr.models.generators.field_velocity_unet import FieldVelocityUNet
 from spectramr.models.init_registry import populate_model_registry
-from spectramr.models.registry import model_supports
+from spectramr.models.registry_capability_queries import model_supports
 
 MODELS = ("field_conditioned_inr", "field_velocity_unet", "field_guided_score_unet")
 
@@ -56,7 +56,7 @@ def _build(name: str, conditioning: bool) -> torch.nn.Module:
     if name == "field_velocity_unet":
         return FieldVelocityUNet(width=8, use_contrast_conditioning=conditioning, num_contrasts=3)
     return FieldGuidedScoreUNet(
-        width=8, time_dim=8, use_contrast_conditioning=conditioning, num_contrasts=3
+        width=8, time_embedding_dim=8, use_contrast_conditioning=conditioning, num_contrasts=3
     )
 
 

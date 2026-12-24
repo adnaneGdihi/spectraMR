@@ -21,6 +21,7 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
+from spectramr.infrastructure.distributed.peer_inputs import check_first_input
 from spectramr.infrastructure.distributed.tensor_parallel.layers import (
     TensorParallelAttention,
     TensorParallelMLP,
@@ -150,6 +151,7 @@ def parallelize_tensor(model: nn.Module, group: Any) -> list[str]:
             "tensor-parallel split does not reproduce the unsplit blocks: "
             + ("; ".join(failures[:5]) if failures else "on another rank")
         )
+    check_first_input(targets[0][1], group, "tensor")
     return list(_record(model, group, targets).blocks)
 
 

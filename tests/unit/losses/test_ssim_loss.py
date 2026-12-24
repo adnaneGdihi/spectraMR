@@ -325,3 +325,17 @@ class TestConvenienceFunctions:
         y = _img(seed=5)
         out = msssim_loss(x, y)
         assert torch.isfinite(out)
+
+
+class TestSingleSliceVolumeLayout:
+
+    @pytest.mark.parametrize("name", ["ssim", "ms_ssim"])
+    @pytest.mark.parametrize("axis", [2, -1])
+    def test_single_slice_volume_scores_as_its_slice(self, name: str, axis: int):
+        # Collation emits [B, C, H, W, 1]; reading that as [B, C, D, H, W] scored W == 1 strips.
+        torch.manual_seed(0)
+        pred, target = torch.rand(2, 1, 32, 32), torch.rand(2, 1, 32, 32)
+        loss_fn = create_loss(name)
+        expected = loss_fn(pred, target)
+        got = loss_fn(pred.unsqueeze(axis), target.unsqueeze(axis))
+        assert torch.allclose(got, expected)

@@ -12,13 +12,17 @@ import torch
 import torch.nn as nn
 
 from spectramr.infrastructure.physics.fft_ops import fft2c
-from spectramr.models.losses.kspace_physics_losses import check_reduction
+from spectramr.models.losses.kspace_physics_losses import (
+    check_l1_form,
+    check_reduction,
+    interleaved_modulus,
+)
 from spectramr.models.losses.registry import register_loss
 
 logger = logging.getLogger(__name__)
 
 
-@register_loss(name="complex_l1", aliases=["ComplexL1Loss"], domain="agnostic")
+@register_loss(name="complex_l1", domain="agnostic")
 class ComplexL1Loss(nn.Module):
     r"""L1 Loss for complex-valued data.
 
@@ -36,19 +40,26 @@ class ComplexL1Loss(nn.Module):
         \mathcal{L}_{ComplexL1} = \| \hat{y} - y \|_1 = \sqrt{ (\Re(\hat{y}) - \Re(y))^2 + (\Im(\hat{y}) - \Im(y))^2 + \epsilon^2 }
     """
 
-    def __init__(self, reduction: str = "mean", restrict_to_acquired: bool = False) -> None:
-        """__init__.
-
+    def __init__(
+        self,
+        reduction: str = "mean",
+        restrict_to_acquired: bool = False,
+        refuse_channel_mismatch: bool = False,
+    ) -> None:
+        """
         Args:
-            reduction (str): Description.
             restrict_to_acquired (bool): Score only the lines the scanner wrote, so the
                 never-acquired zero lines do not dilute the mean. Off by default: it moves
                 the loss scale of every arm that already declares ``complex_l1``.
+            refuse_channel_mismatch (bool): Raise when the two operands differ in channels
+                instead of repeating or slicing coils. ``LossBuilder`` sets it for the M4Raw
+                k-space cohort only, so no other arm's outcome changes.
         """
         super().__init__()
         check_reduction(reduction, "complex_l1")
         self.reduction = reduction
         self.restrict_to_acquired = bool(restrict_to_acquired)
+        self.refuse_channel_mismatch = bool(refuse_channel_mismatch)
 
     def forward(
         self,
@@ -66,20 +77,6 @@ class ComplexL1Loss(nn.Module):
 
         Returns:
             Loss value
-
-        forward method for ComplexL1Loss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            input (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
         """
         logger.debug(
             "[ComplexL1Loss ENTRY] input: shape=%s, complex=%s, target: shape=%s, complex=%s",
@@ -123,7 +120,12 @@ class ComplexL1Loss(nn.Module):
             target.is_complex(),
         )
 
-        # Handle channel mismatch
+        if input.shape != target.shape and self.refuse_channel_mismatch:
+            # Repeating or slicing coils would score coil i against another coil.
+            raise ValueError(
+                f"complex_l1: input {tuple(input.shape)} and target {tuple(target.shape)} "
+                "differ after the complex view; it refuses to repeat or slice channels."
+            )
         if input.shape != target.shape:
             logger.warning(
                 f"[ComplexL1Loss] Shape mismatch: input={input.shape}, target={target.shape}. "
@@ -180,7 +182,7 @@ class ComplexL1Loss(nn.Module):
             return loss
 
 
-@register_loss(name="weighted_kspace_l1", aliases=["WeightedKSpaceL1Loss"], domain="kspace")
+@register_loss(name="weighted_kspace_l1", domain="kspace")
 class WeightedKSpaceL1Loss(nn.Module):
     r"""Frequency-Weighted L1 Loss for K-Space data.
 
@@ -202,12 +204,6 @@ class WeightedKSpaceL1Loss(nn.Module):
         \mathcal{L}_{WeightedKSpaceL1} = W(k_x, k_y) \odot | \hat{k} - k |"""
 
     def __init__(self, exponent: float = 1.0, reduction: str = "mean") -> None:
-        """__init__.
-
-        Args:
-            exponent (float): Description.
-            reduction (str): Description.
-        """
         super().__init__()
         check_reduction(reduction, "weighted_kspace_l1")
         self.exponent = exponent
@@ -249,20 +245,6 @@ class WeightedKSpaceL1Loss(nn.Module):
         Args:
             input: Input k-space (complex)
             target: Target k-space (complex)
-
-        forward method for WeightedKSpaceL1Loss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            input (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
         """
         # Ensure inputs are complex
         if not input.is_complex() and input.ndim == 4 and input.shape[1] % 2 == 0:
@@ -297,7 +279,7 @@ class WeightedKSpaceL1Loss(nn.Module):
             return weighted_diff
 
 
-@register_loss(name="log_spectral_phase", aliases=["LogSpectralPhaseLoss"])
+@register_loss(name="log_spectral_phase")
 class LogSpectralPhaseLoss(nn.Module):
     """Log-Spectral Phase Loss (Frequency-Weighted).
 
@@ -312,12 +294,6 @@ class LogSpectralPhaseLoss(nn.Module):
     """
 
     def __init__(self, phase_weight: float = 0.1, reduction: str = "mean") -> None:
-        """__init__.
-
-        Args:
-            phase_weight (float): Description.
-            reduction (str): Description.
-        """
         super().__init__()
         check_reduction(reduction, "log_spectral_phase")
         self.phase_weight = phase_weight
@@ -328,20 +304,6 @@ class LogSpectralPhaseLoss(nn.Module):
         Args:
             input: Complex tensor [B, C, H, W] (or [B, 2, H, W] as real/imag)
             target: Complex tensor [B, C, H, W]
-
-        forward method for LogSpectralPhaseLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            input (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
         """
         # Ensure inputs are complex
         if not input.is_complex() and input.shape[1] % 2 == 0:
@@ -363,13 +325,6 @@ class LogSpectralPhaseLoss(nn.Module):
         eps = 1e-8
 
         def stable_mag(c: torch.Tensor) -> torch.Tensor:
-            """stable_mag.
-
-            Args:
-                c (torch.Tensor): Description.
-            Returns:
-                torch.Tensor: Description.
-            """
             return torch.sqrt(c.real.pow(2) + c.imag.pow(2) + eps**2)
 
         input_mag = stable_mag(input_complex)
@@ -384,13 +339,17 @@ class LogSpectralPhaseLoss(nn.Module):
 
         # 2. Phase Loss (Weighted by Target Magnitude)
         # Phase coherence matters most where signal is strong
-        input_phase = torch.angle(input_complex)
-        target_phase = torch.angle(target_complex)
+        # Unit phasor e^(i*angle(z)) = z/|z|; exact zeros map to 1 (angle(0)=0).
+        # torch.angle's backward divides by |z|^2, which underflows to NaN for |z| < ~1e-19.
+        def unit_phasor(c: torch.Tensor) -> torch.Tensor:
+            nonzero = c != 0
+            safe = torch.where(nonzero, c, torch.ones_like(c))
+            return torch.where(nonzero, safe / safe.abs(), torch.ones_like(c))
 
         # Phase difference on unit circle: |e^(i*phi1) - e^(i*phi2)|
         # This handles 2pi wrap-around correctly
         # [AUDIT FIX] Stabilize phase diff magnitude
-        phase_vec_diff = torch.exp(1j * input_phase) - torch.exp(1j * target_phase)
+        phase_vec_diff = unit_phasor(input_complex) - unit_phasor(target_complex)
         phase_diff = stable_mag(phase_vec_diff)
 
         # Weight phase error by target magnitude (don't care about phase of noise)
@@ -411,7 +370,7 @@ class LogSpectralPhaseLoss(nn.Module):
             return total_loss
 
 
-@register_loss(name="complex_mse", aliases=["complex_l2", "ComplexMSELoss"])
+@register_loss(name="complex_mse")
 class ComplexMSELoss(nn.Module):
     r"""MSE Loss for complex-valued data.
 
@@ -423,32 +382,12 @@ class ComplexMSELoss(nn.Module):
     """
 
     def __init__(self, reduction: str = "mean") -> None:
-        """__init__.
-
-        Args:
-            reduction (str): Description.
-        """
         super().__init__()
         check_reduction(reduction, "complex_mse")
         self.reduction = reduction
 
     def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        """Compute complex MSE loss.
-
-        forward method for ComplexMSELoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            pred (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
-        """
+        """Compute complex MSE loss."""
         # Handle 2-channel format
         if not pred.is_complex() and pred.ndim == 4 and pred.shape[1] % 2 == 0:
             B, C, H, W = pred.shape
@@ -473,10 +412,7 @@ class ComplexMSELoss(nn.Module):
         return loss
 
 
-@register_loss(
-    name="frequency_domain_consistency",
-    aliases=["FrequencyDomainLoss", "frequency_domain"],
-)
+@register_loss(name="frequency_domain_consistency")
 class FrequencyDomainLoss(nn.Module):
     r"""Frequency Domain (K-Space) Consistency Loss.
 
@@ -488,12 +424,6 @@ class FrequencyDomainLoss(nn.Module):
         \mathcal{L}_{FrequencyDomain} = \| \mathcal{F}(\hat{y}) - \mathcal{F}(y) \|_2"""
 
     def __init__(self, use_log: bool = True, reduction: str = "mean") -> None:
-        """__init__.
-
-        Args:
-            use_log (bool): Description.
-            reduction (str): Description.
-        """
         super().__init__()
         check_reduction(reduction, "frequency_domain_consistency")
         self.use_log = use_log
@@ -505,20 +435,6 @@ class FrequencyDomainLoss(nn.Module):
         Args:
             pred_img: Predicted image [B, C, H, W]
             target_img: Target image [B, C, H, W]
-
-        forward method for FrequencyDomainLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            pred_img (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target_img (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
         """
         # Handle complex images
         if torch.is_complex(pred_img):
@@ -549,14 +465,13 @@ class FrequencyDomainLoss(nn.Module):
 
 @register_loss(
     name="sense_adjoint_l1",
-    aliases=["SENSESpatialLoss"],
     domain="kspace",
     compatible_with=["kspace", "image"],
 )
 class SENSEAdjointL1Loss(nn.Module):
     """SENSE Image-Domain Complex Loss as a Module.
 
-    Acts as a bridge to compute_sense_loss with unified signature support.
+    L1 on the coil-adjoint-combined image, with unified signature support.
     Expected to receive 'smaps' injected automatically via _call_safe_loss.
 
     The loss bridges from k-space itself (``use_fourier_bridge=True``, the
@@ -572,11 +487,10 @@ class SENSEAdjointL1Loss(nn.Module):
         use_fourier_bridge: bool = True,
         normalize: bool = False,
         min_support_frac: float = 1e-2,
+        l1_form: str = "componentwise",
     ) -> None:
-        """__init__.
-
+        """
         Args:
-            reduction (str): Description.
             use_fourier_bridge (bool): When True (default) ``pred``/``target``
                 are k-space and this loss applies the iFFT itself. Set False when
                 an outer bridge (LossBuilder's ``image_losses`` /
@@ -596,9 +510,13 @@ class SENSEAdjointL1Loss(nn.Module):
                 unless ``normalize``. Outside the object ``sum_c|S_c|^2 -> 0``,
                 and an unprotected divide there makes amplified air noise the
                 dominant term.
+            l1_form (str): ``componentwise`` (default) scores ``|Re| + |Im|`` of the
+                coil-combined residual; ``modulus`` scores ``|z|``.
         """
         super().__init__()
         check_reduction(reduction, "sense_adjoint_l1")
+        check_l1_form(l1_form, "sense_adjoint_l1")
+        self.l1_form = l1_form
         self.reduction = reduction
         self.use_fourier_bridge = use_fourier_bridge
         self.normalize = normalize
@@ -613,30 +531,6 @@ class SENSEAdjointL1Loss(nn.Module):
         smaps: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> torch.Tensor:
-        """forward.
-
-        Args:
-            pred (torch.Tensor): Description.
-            target (torch.Tensor): Description.
-            smaps (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for SENSEAdjointL1Loss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            pred (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            smaps (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
-        """
         if smaps is None:
             # 2026-05-30 DC-blob fix: a fidelity term that SILENTLY returns
             # ``pred.sum() * 0.0`` when smaps is absent is the exact
@@ -666,30 +560,31 @@ class SENSEAdjointL1Loss(nn.Module):
                 "only for an explicit no-coil run."
             )
 
-        # Ensure complex tensors
-        if not pred.is_complex() and pred.shape[1] % 2 == 0:
-            B, C, H, W = pred.shape
-            pred_complex = torch.view_as_complex(
-                pred.permute(0, 2, 3, 1)
-                .contiguous()
-                .view(B, H, W, C // 2, 2)
-                .permute(0, 3, 1, 2, 4)
-                .contiguous()
-            )
-        else:
-            pred_complex = pred
+        # The local complex copies are only needed when no image bridge runs here.
+        if not self.use_fourier_bridge:
+            if not pred.is_complex() and pred.shape[1] % 2 == 0:
+                B, C, H, W = pred.shape
+                pred_complex = torch.view_as_complex(
+                    pred.permute(0, 2, 3, 1)
+                    .contiguous()
+                    .view(B, H, W, C // 2, 2)
+                    .permute(0, 3, 1, 2, 4)
+                    .contiguous()
+                )
+            else:
+                pred_complex = pred
 
-        if not target.is_complex() and target.shape[1] % 2 == 0:
-            B, C, H, W = target.shape
-            target_complex = torch.view_as_complex(
-                target.permute(0, 2, 3, 1)
-                .contiguous()
-                .view(B, H, W, C // 2, 2)
-                .permute(0, 3, 1, 2, 4)
-                .contiguous()
-            )
-        else:
-            target_complex = target
+            if not target.is_complex() and target.shape[1] % 2 == 0:
+                B, C, H, W = target.shape
+                target_complex = torch.view_as_complex(
+                    target.permute(0, 2, 3, 1)
+                    .contiguous()
+                    .view(B, H, W, C // 2, 2)
+                    .permute(0, 3, 1, 2, 4)
+                    .contiguous()
+                )
+            else:
+                target_complex = target
 
         if not smaps.is_complex() and smaps.shape[1] % 2 == 0:
             B, C, H, W = smaps.shape
@@ -707,11 +602,13 @@ class SENSEAdjointL1Loss(nn.Module):
         # non-finite smaps (singular/rank-deficient ESPIRiT) would poison this
         # weight-bearing fidelity gradient and diverge training. Mirror the
         # None-guard above: raise at train time, tolerate at eval (#9/#16).
-        if self.training and not torch.isfinite(torch.view_as_real(smaps_complex)).all():
-            raise ValueError(
+        # Asserted on the device, so the refusal costs no per-step host sync.
+        if self.training:
+            torch._assert_async(
+                torch.isfinite(torch.view_as_real(smaps_complex)).all(),
                 "SENSEAdjointL1Loss received non-finite smaps during training "
                 "(NaN/Inf coil maps, e.g. rank-deficient ESPIRiT calibration). "
-                "Refusing to poison the fidelity gradient; fix coil estimation."
+                "Refusing to poison the fidelity gradient; fix coil estimation.",
             )
 
         from spectramr.models.losses.physics_losses import kspace_to_image
@@ -720,10 +617,10 @@ class SENSEAdjointL1Loss(nn.Module):
         # Skipped when an outer bridge already did it (use_fourier_bridge=False),
         # so the iFFT is applied exactly once on the loss path (issue #467).
         if self.use_fourier_bridge:
-            img_pred = kspace_to_image(pred_complex, return_complex=True, log_scaled=self.log_scaled)
-            img_target = kspace_to_image(
-                target_complex, return_complex=True, log_scaled=self.log_scaled
-            )
+            # The raw operands, not the local complex copies: kspace_to_image reads the same
+            # interleaved layout and can then share the image with the other bridged terms.
+            img_pred = kspace_to_image(pred, return_complex=True, log_scaled=self.log_scaled)
+            img_target = kspace_to_image(target, return_complex=True, log_scaled=self.log_scaled)
         else:
             img_pred = pred_complex
             img_target = target_complex
@@ -732,24 +629,29 @@ class SENSEAdjointL1Loss(nn.Module):
         # is A^H and carries a sum|S|^2 shading; ``normalize`` divides it out
         # through the owner of that divide. Slicing first handles the
         # cross-contrast mismatch, where the model emits fewer coils than smaps.
-        pred_coils = img_pred.shape[1]
-        smap_coils = smaps_complex.shape[1]
-        if smap_coils != pred_coils:
-            smaps_complex = smaps_complex[:, :pred_coils]
-        if self.normalize:
-            from spectramr.infrastructure.physics.coil_sensitivity import coil_combine_sense
+        from spectramr.infrastructure.physics.dc_mask import target_channels
 
-            sense_pred = coil_combine_sense(
-                img_pred, smaps_complex, min_support_frac=self.min_support_frac
+        smaps_complex = target_channels(smaps_complex, img_pred.shape[1])
+        if self.normalize:
+            from spectramr.infrastructure.physics.coil_sensitivity import (
+                coil_combine_sense,
+                sense_denominator,
             )
-            sense_target = coil_combine_sense(
-                img_target, smaps_complex, min_support_frac=self.min_support_frac
-            )
+
+            # Both images share the maps, so the floored sum|S|^2 is computed once.
+            denominator = sense_denominator(smaps_complex, self.min_support_frac)
+            sense_pred = coil_combine_sense(img_pred, smaps_complex, denominator=denominator)
+            sense_target = coil_combine_sense(img_target, smaps_complex, denominator=denominator)
         else:
             sense_pred = torch.sum(img_pred * smaps_complex.conj(), dim=1, keepdim=True)
             sense_target = torch.sum(img_target * smaps_complex.conj(), dim=1, keepdim=True)
 
         # 3. Direct Complex L1 Loss on the true anatomical manifold (NO RSS!)
+        if self.l1_form == "modulus":
+            residual = interleaved_modulus(sense_pred - sense_target)
+            if self.reduction == "mean":
+                return residual.mean()
+            return residual.sum() if self.reduction == "sum" else residual
         loss = torch.nn.functional.l1_loss(
             torch.view_as_real(sense_pred),
             torch.view_as_real(sense_target),

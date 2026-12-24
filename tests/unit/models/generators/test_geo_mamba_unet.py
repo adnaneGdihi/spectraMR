@@ -69,7 +69,7 @@ def test_metric_sfc_params_reach_lazy_linearizer() -> None:
         in_channels=1,
         out_channels=1,
         d_model=8,
-        n_blocks=1,
+        num_blocks=1,
         sfc_beta=2.5,
         sfc_smoothing_sigma=0.0,
         sfc_connectivity=6,
@@ -86,7 +86,7 @@ def test_metric_sfc_params_reach_lazy_linearizer() -> None:
 def test_metric_sfc_defaults_match_schema() -> None:
     """An unset config is behaviour-preserving: model defaults equal the
     MetricSFCConfig schema defaults (beta=10, sigma=1, conn=26)."""
-    model = GeoMambaUNet(in_channels=1, out_channels=1, d_model=8, n_blocks=1)
+    model = GeoMambaUNet(in_channels=1, out_channels=1, d_model=8, num_blocks=1)
     assert model.sfc_beta == 10.0
     assert model.sfc_smoothing_sigma == 1.0
     assert model.sfc_connectivity == 26
@@ -100,7 +100,7 @@ def test_forward_shape_with_injected_linearizer(tmp_path) -> None:
         intensity_volume=intensity, mask=mask, cache_dir=str(tmp_path)
     )
     model = GeoMambaUNet(
-        in_channels=1, out_channels=1, d_model=16, n_blocks=2, linearizer=linearizer
+        in_channels=1, out_channels=1, d_model=16, num_blocks=2, linearizer=linearizer
     )
     out = model(volume, mask=mask, contrast_id=torch.tensor([0]))
     assert out.shape == volume.shape
@@ -112,7 +112,7 @@ def test_lazy_linearizer_construction(tmp_path) -> None:
     and reuses it via the early-return path — no per-forward cache-key
     ``.item()`` / ``.cpu()`` GPU sync (the old ``_lazy_cache`` dict)."""
     volume, mask, _ = _toy_inputs()
-    model = GeoMambaUNet(in_channels=1, out_channels=1, d_model=16, n_blocks=1)
+    model = GeoMambaUNet(in_channels=1, out_channels=1, d_model=16, num_blocks=1)
     assert model._linearizer is None
     out = model(volume, mask=mask)
     assert out.shape == volume.shape
@@ -131,7 +131,7 @@ def test_lazy_build_is_stationary(tmp_path) -> None:
     permutation is a fixed first-batch template (matching MetricSFCLinearizer's
     'coregistered template' design), not a non-stationary per-batch curve."""
     volume, mask, _ = _toy_inputs()
-    model = GeoMambaUNet(in_channels=1, out_channels=1, d_model=16, n_blocks=1)
+    model = GeoMambaUNet(in_channels=1, out_channels=1, d_model=16, num_blocks=1)
     _ = model(volume, mask=mask)
     first = model._linearizer
     other = (torch.rand_like(mask) > 0.5).to(mask.dtype)
@@ -144,11 +144,11 @@ def test_lazy_linearizer_state_dict_round_trips(tmp_path) -> None:
     """After the first forward builds the linearizer, its buffers are part of
     the module tree and survive a state_dict save/load round-trip."""
     volume, mask, _ = _toy_inputs()
-    model = GeoMambaUNet(in_channels=1, out_channels=1, d_model=16, n_blocks=1)
+    model = GeoMambaUNet(in_channels=1, out_channels=1, d_model=16, num_blocks=1)
     _ = model(volume, mask=mask)
     sd = model.state_dict()
     assert any("_linearizer" in k for k in sd)
-    fresh = GeoMambaUNet(in_channels=1, out_channels=1, d_model=16, n_blocks=1)
+    fresh = GeoMambaUNet(in_channels=1, out_channels=1, d_model=16, num_blocks=1)
     _ = fresh(volume, mask=mask)  # build the same buffers, then load
     fresh.load_state_dict(sd)
 
@@ -161,7 +161,7 @@ def test_background_voxels_unchanged(tmp_path) -> None:
         intensity_volume=intensity, mask=mask, cache_dir=str(tmp_path)
     )
     model = GeoMambaUNet(
-        in_channels=1, out_channels=1, d_model=16, n_blocks=1, linearizer=linearizer
+        in_channels=1, out_channels=1, d_model=16, num_blocks=1, linearizer=linearizer
     )
     out = model(volume, mask=mask)
     bg_locations = mask < 0.5
@@ -178,7 +178,7 @@ def test_gradient_flows_to_film_and_mamba(tmp_path) -> None:
         intensity_volume=intensity, mask=mask, cache_dir=str(tmp_path)
     )
     model = GeoMambaUNet(
-        in_channels=1, out_channels=1, d_model=16, n_blocks=2, linearizer=linearizer
+        in_channels=1, out_channels=1, d_model=16, num_blocks=2, linearizer=linearizer
     )
     out = model(volume, mask=mask)
     out.sum().backward()
@@ -191,14 +191,14 @@ def test_gradient_flows_to_film_and_mamba(tmp_path) -> None:
 
 
 def test_rejects_wrong_input_dim() -> None:
-    model = GeoMambaUNet(in_channels=1, out_channels=1, d_model=16, n_blocks=1)
+    model = GeoMambaUNet(in_channels=1, out_channels=1, d_model=16, num_blocks=1)
     bad = torch.zeros(1, 1, 8, 8)  # 4D
     with pytest.raises(ValueError, match="(B, C, D, H, W)"):
         model(bad)
 
 
 def test_rejects_wrong_channel_count() -> None:
-    model = GeoMambaUNet(in_channels=2, out_channels=2, d_model=16, n_blocks=1)
+    model = GeoMambaUNet(in_channels=2, out_channels=2, d_model=16, num_blocks=1)
     volume, mask, _ = _toy_inputs()  # 1 channel
     with pytest.raises(ValueError, match="2"):
         model(volume, mask=mask)
@@ -209,7 +209,7 @@ def _lazy_curve_model(**kw) -> GeoMambaUNet:
         in_channels=1,
         out_channels=1,
         d_model=8,
-        n_blocks=1,
+        num_blocks=1,
         sfc_smoothing_sigma=0.0,
         sfc_cache_dir=None,
         **kw,
@@ -295,11 +295,12 @@ def test_beta_changes_the_full_grid_curve() -> None:
     assert not torch.equal(curves[0], curves[1])
 
 
+@requires_cuda_for_mamba
 def test_later_batch_foreground_gets_spatial_mixing() -> None:
     """The #2375 repro: after the first batch builds the curve, perturbing one voxel
     of a disjoint foreground changes its neighbours' outputs."""
     torch.manual_seed(0)
-    model = GeoMambaUNet(d_model=8, n_blocks=2, d_state=4, sfc_cache_dir=None).eval()
+    model = GeoMambaUNet(d_model=8, num_blocks=2, d_state=4, sfc_cache_dir=None).eval()
     va, ma = _half_volume(True)
     vb, mb = _half_volume(False)
     with torch.no_grad():
@@ -320,6 +321,7 @@ def test_linearizer_rejects_mismatched_spatial_shape() -> None:
         lin(torch.zeros(1, 1, 4, 8, 4))
 
 
+@requires_cuda_for_mamba
 def test_forward_rejects_a_grid_other_than_the_curves() -> None:
     model = _lazy_curve_model()
     volume, mask, _ = _toy_inputs()
@@ -344,8 +346,9 @@ def test_checkpoint_without_stored_curve_raises() -> None:
         fresh.load_state_dict(sd)
 
 
+@requires_cuda_for_mamba
 def test_displacement_head_off_exposes_no_displacement() -> None:
-    model = GeoMambaUNet(in_channels=1, out_channels=1, d_model=8, n_blocks=1)
+    model = GeoMambaUNet(in_channels=1, out_channels=1, d_model=8, num_blocks=1)
     volume, mask, _ = _toy_inputs()
     model(volume, mask=mask)
     assert model.last_displacement is None
@@ -358,10 +361,11 @@ def test_zero_displacement_is_the_identity_resample() -> None:
     assert torch.count_nonzero(disp_px) == 0
 
 
+@requires_cuda_for_mamba
 def test_head_bias_is_a_planted_shift_in_voxels() -> None:
     """A bias of 0.5 on x is 0.5 * (W-1)/2 voxels of displacement along W."""
     model = GeoMambaUNet(
-        in_channels=1, out_channels=1, d_model=8, n_blocks=1, displacement_head=True
+        in_channels=1, out_channels=1, d_model=8, num_blocks=1, displacement_head=True
     )
     assert model.displacement_head is not None
     with torch.no_grad():
@@ -373,9 +377,10 @@ def test_head_bias_is_a_planted_shift_in_voxels() -> None:
     assert torch.allclose(disp[:, 0], torch.full_like(disp[:, 0], 0.5 * (8 - 1) / 2))
 
 
+@requires_cuda_for_mamba
 def test_displacement_head_receives_gradient() -> None:
     model = GeoMambaUNet(
-        in_channels=1, out_channels=1, d_model=8, n_blocks=1, displacement_head=True
+        in_channels=1, out_channels=1, d_model=8, num_blocks=1, displacement_head=True
     )
     volume, mask, _ = _toy_inputs()
     out = model(volume, mask=mask)

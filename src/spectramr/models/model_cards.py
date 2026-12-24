@@ -16,6 +16,7 @@ from typing import Any
 import torch
 import yaml
 
+from spectramr.core.device_backend import current_accelerator_backend
 from spectramr.shared.utils.safe_io import safe_torch_load
 
 logger = logging.getLogger(__name__)
@@ -33,11 +34,6 @@ class ModelMetadata:
     license: str = "MIT"
 
     def to_dict(self) -> dict[str, Any]:
-        """to_dict.
-
-        Returns:
-            dict[str, Any]: Description.
-        """
         return asdict(self)
 
 
@@ -59,11 +55,6 @@ class TrainingDetails:
     loss_cocktail: dict[str, float] | None = None  # Loss function weights
 
     def to_dict(self) -> dict[str, Any]:
-        """to_dict.
-
-        Returns:
-            dict[str, Any]: Description.
-        """
         return asdict(self)
 
 
@@ -84,11 +75,6 @@ class PerformanceMetrics:
     peak_snr: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        """to_dict.
-
-        Returns:
-            dict[str, Any]: Description.
-        """
         return asdict(self)
 
 
@@ -103,11 +89,6 @@ class ModelLimitations:
     performance_degradation: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        """to_dict.
-
-        Returns:
-            dict[str, Any]: Description.
-        """
         return asdict(self)
 
 
@@ -123,11 +104,6 @@ class UsageGuidelines:
     performance_expectations: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        """to_dict.
-
-        Returns:
-            dict[str, Any]: Description.
-        """
         return asdict(self)
 
 
@@ -135,13 +111,6 @@ class ModelCard:
     """Comprehensive model documentation card."""
 
     def __init__(self, model_name: str, model_type: str, version: str = "1.0.0"):
-        """__init__.
-
-        Args:
-            model_name (str): Description.
-            model_type (str): Description.
-            version (str): Description.
-        """
         self.metadata = ModelMetadata(
             model_name=model_name,
             model_type=model_type,
@@ -395,6 +364,12 @@ class ModelCard:
                 )
             lines.append("")
 
+        for name, body in self.additional_info.get("provenance", {}).items():
+            lines.append(f"## Provenance: {name}")
+            items = sorted(body.items()) if isinstance(body, dict) else [("status", body)]
+            lines.extend(f"- **{k}**: {v}" for k, v in items)
+            lines.append("")
+
         # Additional Information
         if self.additional_info:
             lines.append("## Additional Information")
@@ -419,11 +394,6 @@ class ModelCardGenerator:
     """Automated model card generation from training results."""
 
     def __init__(self, output_dir: str | Path = "./model_cards"):
-        """__init__.
-
-        Args:
-            output_dir (str | Path): Description.
-        """
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -452,7 +422,7 @@ class ModelCardGenerator:
             },
             dataset=config.dataset if hasattr(config, "dataset") else "MRI Dataset",
             data_split={"train": 0.7, "val": 0.2, "test": 0.1},
-            hardware="GPU" if torch.cuda.is_available() else "CPU",
+            hardware="GPU" if current_accelerator_backend() is not None else "CPU",
             normalization="Min-Max normalization to [0,1] range",
             loss_cocktail={
                 "adversarial": 1.0,

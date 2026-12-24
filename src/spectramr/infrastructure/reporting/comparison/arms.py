@@ -19,21 +19,22 @@ numbers; :attr:`Arms.excluded` keeps it for the summary and the manifest.
 
 from __future__ import annotations
 
-import hashlib
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
+
+from spectramr.core.run_artifacts import FINAL_EVAL_JSON, keyed_inference_dirs
 
 from ..aggregator import aggregate_many
 from ..batch import discover_run_dirs
-from ..cases.loader import load_image_pair_cases, load_report_cases
+from ..cases.loader import load_image_pair_cases
 from ..per_case import call_unit, per_case_rows, read_per_call, validation_batch_size
-from .slice_cases import slice_case_rows
 from ..run_status import RunStatus, log_status, read_run_status
 from ..views import checkpoint_steps
+from .arms_alignment import _image_cases
+from .slice_cases import slice_case_rows
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +60,8 @@ class Arms:
     excluded_dirs: dict[str, Path] = field(default_factory=dict)
     #: ``metadata.comparison_note`` of each arm that declares one
     notes: dict[str, str] = field(default_factory=dict)
+    #: the reverse-keyed test pass a ``<arm>@<key>`` variant reads instead of its arm's own
+    test_dirs: dict[str, Path] = field(default_factory=dict)
 
 
 def comparison_note(run: Path) -> str | None:
@@ -94,6 +97,45 @@ def short_labels(names: list[str]) -> list[str]:
     return out if len(set(out)) == len(out) else list(names)
 
 
+def default_labels(run_dirs: list[Path]) -> list[str]:
+    """Basenames (parent-qualified when two collide) with the shared prefix and suffix stripped."""
+    names = [r.name for r in run_dirs]
+    if len(set(names)) != len(names):
+        # same basename in different folders (seeds, repeats): qualify by parent
+        names = [f"{r.parent.name}_{r.name}" for r in run_dirs]
+    return short_labels(names)
+
+
+def with_reverse_passes(
+    run_dirs: list[Path], labels: list[str] | None = None
+) -> tuple[list[Path], list[str], list[Path | None]]:
+    """Each run, then one ``<label>@<key>`` variant per keyed test pass under it.
+
+    A variant is the same run (same weights, training and validation rows) whose test phase is
+    ``inference/<keyed pass>/final_eval.json``, keyed by
+    :func:`~spectramr.core.run_artifacts.pass_key_of` (``reverse_<k>`` -> ``<k>``,
+    ``override_<h>`` as is); a keyed folder without one is left out, logged.
+    """
+    base = list(labels) if labels else default_labels(run_dirs)
+    if len(base) != len(run_dirs):
+        raise ValueError(f"{len(base)} labels for {len(run_dirs)} runs")
+    runs: list[Path] = []
+    out: list[str] = []
+    tests: list[Path | None] = []
+    for label, run in zip(base, run_dirs, strict=True):
+        runs.append(run)
+        out.append(label)
+        tests.append(None)
+        for key, test_dir in keyed_inference_dirs(run).items():
+            if not (test_dir / FINAL_EVAL_JSON).is_file():
+                logger.warning("%s: no final_eval.json; keyed pass %r left out", test_dir, key)
+                continue
+            runs.append(run)
+            out.append(f"{label}@{key}")
+            tests.append(test_dir)
+    return runs, out, tests
+
+
 def resolve_runs(roots: list[str | Path]) -> list[Path]:
     """Every run directory named by, or found under, ``roots``; order kept."""
     runs: list[Path] = []
@@ -102,49 +144,6 @@ def resolve_runs(roots: list[str | Path]) -> list[Path]:
             if run not in runs:
                 runs.append(run)
     return runs
-
-
-def _target_key(case: dict) -> str:
-    """Content key for a case: its acceleration and its reference slice.
-
-    Insensitive to float round-off and scale; the acceleration is part of the
-    key because one reference slice is reconstructed once per R.
-    """
-    arr = np.asarray(case["target"], dtype=np.float64)
-    peak = float(np.abs(arr).max()) or 1.0
-    digest = hashlib.sha1(np.round(arr / peak, 3).tobytes(), usedforsecurity=False).hexdigest()
-    return f"{case.get('acceleration')}|{digest}"
-
-
-def _image_cases(run: Path, step: int | None, prefer_png: bool) -> list[dict]:
-    if prefer_png:
-        cases = load_image_pair_cases(run, step=step)
-        if cases:
-            return cases
-    payload = load_report_cases(run, task="reconstruction", step=step)
-    return list(payload.get("cases_kspace", []))
-
-
-def align_cases(cases: dict[str, list[dict]], max_rows: int) -> list[str]:
-    """Case keys present in every arm, at most ``max_rows``, spread across accelerations.
-
-    Taken round-robin over R so a four-row mosaic of a three-R cascade shows
-    every R rather than four slices of the lowest one.
-    """
-    keyed = {label: {_target_key(c): c for c in cs} for label, cs in cases.items()}
-    if not keyed or any(not v for v in keyed.values()):
-        return []
-    first = next(iter(keyed.values()))
-    common = [k for k in first if all(k in v for v in keyed.values())]
-    by_r: dict[str, list[str]] = {}
-    for key in common:
-        by_r.setdefault(key.split("|", 1)[0], []).append(key)
-    picked: list[str] = []
-    while len(picked) < max_rows and any(by_r.values()):
-        for keys in by_r.values():
-            if keys and len(picked) < max_rows:
-                picked.append(keys.pop(0))
-    return picked
 
 
 def _case_rows(run: Path, *, step: int | None, label: str) -> tuple[pd.DataFrame, bool]:
@@ -178,22 +177,23 @@ def load_arms(
     labels: list[str] | None = None,
     view: str = "selected",
     with_images: bool = True,
+    test_dirs: list[Path | None] | None = None,
 ) -> Arms:
-    """Load ``runs`` for comparison; ``labels`` default to :func:`short_labels`."""
+    """Load ``runs`` for comparison; ``labels`` default to :func:`default_labels`.
+
+    ``test_dirs`` (from :func:`with_reverse_passes`) gives a run a keyed test pass.
+    """
     run_dirs = [Path(r) for r in runs]
     if len(run_dirs) < 2:
         raise ValueError(f"a comparison needs at least two runs, got {len(run_dirs)}")
     if not labels:
-        names = [r.name for r in run_dirs]
-        if len(set(names)) != len(names):
-            # same basename in different folders (seeds, repeats): qualify by parent
-            names = [f"{r.parent.name}_{r.name}" for r in run_dirs]
-        labels = short_labels(names)
+        labels = default_labels(run_dirs)
     labels = list(labels)
     if len(labels) != len(run_dirs):
         raise ValueError(f"{len(labels)} labels for {len(run_dirs)} runs")
     if len(set(labels)) != len(labels):
         raise ValueError(f"arm labels must be unique, got {labels}; pass distinct --labels")
+    tests = dict(zip(labels, test_dirs or [None] * len(labels), strict=True))
     # Labels are fixed over every run first, so excluding one never renames the rest.
     status = {lab: read_run_status(run) for lab, run in zip(labels, run_dirs, strict=True)}
     excluded = {lab: s for lab, s in status.items() if s.state == "failed"}
@@ -210,7 +210,9 @@ def load_arms(
         )
     labels = [lab for lab, _ in kept]
     run_dirs = [run for _, run in kept]
-    df = aggregate_many(run_dirs, method_names=labels)
+    df = aggregate_many(
+        run_dirs, method_names=labels, test_dirs=[tests[lab] for lab in labels] if test_dirs else None
+    )
     by_run = checkpoint_steps(df, view)
     steps = {
         lab: by_run[f"{lab}_run{i}"] for i, lab in enumerate(labels) if f"{lab}_run{i}" in by_run
@@ -235,6 +237,7 @@ def load_arms(
         excluded=excluded,
         excluded_dirs=excluded_dirs,
     )
+    arms.test_dirs = {lab: d for lab in labels if (d := tests[lab]) is not None}
     arms.notes = {
         lab: note
         for lab, run in zip(labels, run_dirs, strict=True)
@@ -249,4 +252,11 @@ def load_arms(
     return arms
 
 
-__all__ = ["Arms", "align_cases", "load_arms", "resolve_runs", "short_labels"]
+__all__ = [
+    "Arms",
+    "default_labels",
+    "load_arms",
+    "resolve_runs",
+    "short_labels",
+    "with_reverse_passes",
+]

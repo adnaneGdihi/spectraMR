@@ -1,0 +1,1932 @@
+{
+ "names": {
+  "Affine": {
+   "kind": "class",
+   "members": {
+    "apply_affine_transform": "method",
+    "apply_transform": "method",
+    "get_affine_transform": "method",
+    "get_default_pad_value": "method",
+    "get_images": "method",
+    "get_mask_from_anatomical_label": "method",
+    "get_mask_from_bounds": "method",
+    "get_mask_from_masking_method": "method",
+    "get_sitk_interpolator": "method",
+    "inverse": "method",
+    "is_invertible": "method",
+    "mean": "method",
+    "name": "property",
+    "nib_to_sitk": "method",
+    "ones": "method",
+    "parse_bounds": "method",
+    "parse_include_and_exclude_keys": "method",
+    "parse_interpolation": "method",
+    "parse_params": "method",
+    "parse_probability": "method",
+    "sitk_to_nib": "method",
+    "to_hydra_config": "method",
+    "to_range": "method"
+   },
+   "parameters": [
+    {
+     "default": "<required>",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "scales"
+    },
+    {
+     "default": "<required>",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "degrees"
+    },
+    {
+     "default": "<required>",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "translation"
+    },
+    {
+     "default": "'image'",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "center"
+    },
+    {
+     "default": "'minimum'",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "default_pad_value"
+    },
+    {
+     "default": "0",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "default_pad_label"
+    },
+    {
+     "default": "'linear'",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "image_interpolation"
+    },
+    {
+     "default": "'nearest'",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "label_interpolation"
+    },
+    {
+     "default": "True",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "check_shape"
+    },
+    {
+     "default": "<required>",
+     "kind": "VAR_KEYWORD",
+     "name": "kwargs"
+    }
+   ]
+  },
+  "Compose": {
+   "kind": "class",
+   "members": {
+    "apply_transform": "method",
+    "get_mask_from_anatomical_label": "method",
+    "get_mask_from_bounds": "method",
+    "get_mask_from_masking_method": "method",
+    "get_sitk_interpolator": "method",
+    "inverse": "method",
+    "is_invertible": "method",
+    "mean": "method",
+    "name": "property",
+    "nib_to_sitk": "method",
+    "ones": "method",
+    "parse_bounds": "method",
+    "parse_include_and_exclude_keys": "method",
+    "parse_interpolation": "method",
+    "parse_params": "method",
+    "parse_probability": "method",
+    "sitk_to_nib": "method",
+    "to_hydra_config": "method",
+    "to_range": "method"
+   },
+   "parameters": [
+    {
+     "default": "<required>",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "transforms"
+    },
+    {
+     "default": "<required>",
+     "kind": "VAR_KEYWORD",
+     "name": "kwargs"
+    }
+   ]
+  },
+  "Crop": {
+   "kind": "class",
+   "members": {
+    "apply_transform": "method",
+    "get_images": "method",
+    "get_mask_from_anatomical_label": "method",
+    "get_mask_from_bounds": "method",
+    "get_mask_from_masking_method": "method",
+    "get_sitk_interpolator": "method",
+    "inverse": "method",
+    "is_invertible": "method",
+    "mean": "method",
+    "name": "property",
+    "nib_to_sitk": "method",
+    "ones": "method",
+    "parse_bounds": "method",
+    "parse_include_and_exclude_keys": "method",
+    "parse_interpolation": "method",
+    "parse_params": "method",
+    "parse_probability": "method",
+    "sitk_to_nib": "method",
+    "to_hydra_config": "method",
+    "to_range": "method"
+   },
+   "parameters": [
+    {
+     "default": "<required>",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "cropping"
+    },
+    {
+     "default": "True",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "copy"
+    },
+    {
+     "default": "<required>",
+     "kind": "VAR_KEYWORD",
+     "name": "kwargs"
+    }
+   ]
+  },
+  "CropOrPad": {
+   "kind": "class",
+   "members": {
+    "apply_transform": "method",
+    "get_images": "method",
+    "get_mask_from_anatomical_label": "method",
+    "get_mask_from_bounds": "method",
+    "get_mask_from_masking_method": "method",
+    "get_sitk_interpolator": "method",
+    "inverse": "method",
+    "is_invertible": "method",
+    "mean": "method",
+    "name": "property",
+    "nib_to_sitk": "method",
+    "ones": "method",
+    "parse_bounds": "method",
+    "parse_include_and_exclude_keys": "method",
+    "parse_interpolation": "method",
+    "parse_params": "method",
+    "parse_probability": "method",
+    "sitk_to_nib": "method",
+    "to_hydra_config": "method",
+    "to_range": "method"
+   },
+   "parameters": [
+    {
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "target_shape"
+    },
+    {
+     "default": "0",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "padding_mode"
+    },
+    {
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "mask_name"
+    },
+    {
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "labels"
+    },
+    {
+     "default": "False",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "only_crop"
+    },
+    {
+     "default": "False",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "only_pad"
+    },
+    {
+     "default": "'center'",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "location"
+    },
+    {
+     "default": "'voxels'",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "units"
+    },
+    {
+     "default": "<required>",
+     "kind": "VAR_KEYWORD",
+     "name": "kwargs"
+    }
+   ]
+  },
+  "DATA": {
+   "kind": "constant",
+   "value": "'data'"
+  },
+  "ElasticDeformation": {
+   "kind": "class",
+   "members": {
+    "apply_bspline_transform": "method",
+    "apply_transform": "method",
+    "get_bspline_transform": "method",
+    "get_images": "method",
+    "get_mask_from_anatomical_label": "method",
+    "get_mask_from_bounds": "method",
+    "get_mask_from_masking_method": "method",
+    "get_sitk_interpolator": "method",
+    "inverse": "method",
+    "is_invertible": "method",
+    "mean": "method",
+    "name": "property",
+    "nib_to_sitk": "method",
+    "ones": "method",
+    "parse_bounds": "method",
+    "parse_free_form_transform": "method",
+    "parse_include_and_exclude_keys": "method",
+    "parse_interpolation": "method",
+    "parse_params": "method",
+    "parse_probability": "method",
+    "sitk_to_nib": "method",
+    "to_hydra_config": "method",
+    "to_range": "method"
+   },
+   "parameters": [
+    {
+     "default": "<required>",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "control_points"
+    },
+    {
+     "default": "<required>",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "max_displacement"
+    },
+    {
+     "default": "'linear'",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "image_interpolation"
+    },
+    {
+     "default": "'nearest'",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "label_interpolation"
+    },
+    {
+     "default": "<required>",
+     "kind": "VAR_KEYWORD",
+     "name": "kwargs"
+    }
+   ]
+  },
+  "Flip": {
+   "kind": "class",
+   "members": {
+    "apply_transform": "method",
+    "get_images": "method",
+    "get_mask_from_anatomical_label": "method",
+    "get_mask_from_bounds": "method",
+    "get_mask_from_masking_method": "method",
+    "get_sitk_interpolator": "method",
+    "inverse": "method",
+    "is_invertible": "method",
+    "mean": "method",
+    "name": "property",
+    "nib_to_sitk": "method",
+    "ones": "method",
+    "parse_bounds": "method",
+    "parse_include_and_exclude_keys": "method",
+    "parse_interpolation": "method",
+    "parse_params": "method",
+    "parse_probability": "method",
+    "sitk_to_nib": "method",
+    "to_hydra_config": "method",
+    "to_range": "method"
+   },
+   "parameters": [
+    {
+     "default": "<required>",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "axes"
+    },
+    {
+     "default": "<required>",
+     "kind": "VAR_KEYWORD",
+     "name": "kwargs"
+    }
+   ]
+  },
+  "GridAggregator": {
+   "kind": "class",
+   "members": {
+    "add_batch": "method",
+    "get_output_tensor": "method"
+   },
+   "parameters": [
+    {
+     "default": "<required>",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "sampler"
+    },
+    {
+     "default": "'crop'",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "overlap_mode"
+    },
+    {
+     "default": "1",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "downsampling_factor"
+    }
+   ]
+  },
+  "GridSampler": {
+   "kind": "class",
+   "members": {
+    "crop": "method",
+    "extract_patch": "method"
+   },
+   "parameters": [
+    {
+     "default": "<required>",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "subject"
+    },
+    {
+     "default": "<required>",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "patch_size"
+    },
+    {
+     "default": "(0, 0, 0)",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "patch_overlap"
+    },
+    {
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "padding_mode"
+    }
+   ]
+  },
+  "Image": {
+   "kind": "class",
+   "members": {
+    "affine": "property",
+    "as_pil": "method",
+    "as_sitk": "method",
+    "axis_name_to_index": "method",
+    "bounds": "property",
+    "check_is_2d": "method",
+    "data": "property",
+    "direction": "property",
+    "flip_axis": "method",
+    "from_sitk": "method",
+    "get_bounds": "method",
+    "get_center": "method",
+    "get_spacing_string": "method",
+    "height": "property",
+    "is_2d": "method",
+    "itemsize": "property",
+    "load": "method",
+    "memory": "property",
+    "num_channels": "property",
+    "numpy": "method",
+    "orientation": "property",
+    "orientation_str": "property",
+    "origin": "property",
+    "plot": "method",
+    "read_and_check": "method",
+    "save": "method",
+    "set_check_nans": "method",
+    "set_data": "method",
+    "shape": "property",
+    "show": "method",
+    "spacing": "property",
+    "spatial_shape": "property",
+    "tensor": "property",
+    "to_gif": "method",
+    "to_ras": "method",
+    "type": "property",
+    "unload": "method",
+    "width": "property"
+   },
+   "parameters": [
+    {
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "path"
+    },
+    {
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "type"
+    },
+    {
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "tensor"
+    },
+    {
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "affine"
+    },
+    {
+     "default": "False",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "check_nans"
+    },
+    {
+     "default": "<callable>",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "reader"
+    },
+    {
+     "default": "True",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "verify_path"
+    },
+    {
+     "default": "<required>",
+     "kind": "VAR_KEYWORD",
+     "name": "kwargs"
+    }
+   ]
+  },
+  "IntensityTransform": {
+   "kind": "class",
+   "members": {
+    "apply_transform": "method",
+    "arguments_are_dict": "method",
+    "get_images": "method",
+    "get_images_dict": "method",
+    "get_mask_from_anatomical_label": "method",
+    "get_mask_from_bounds": "method",
+    "get_mask_from_masking_method": "method",
+    "get_parameter": "method",
+    "get_sitk_interpolator": "method",
+    "inverse": "method",
+    "is_invertible": "method",
+    "mean": "method",
+    "name": "property",
+    "nib_to_sitk": "method",
+    "ones": "method",
+    "parse_bounds": "method",
+    "parse_include_and_exclude_keys": "method",
+    "parse_interpolation": "method",
+    "parse_params": "method",
+    "parse_probability": "method",
+    "sitk_to_nib": "method",
+    "to_hydra_config": "method",
+    "to_range": "method"
+   },
+   "parameters": [
+    {
+     "default": "1",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "p"
+    },
+    {
+     "default": "True",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "copy"
+    },
+    {
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "include"
+    },
+    {
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "exclude"
+    },
+    {
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "keys"
+    },
+    {
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "keep"
+    },
+    {
+     "default": "True",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "parse_input"
+    },
+    {
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "label_keys"
+    }
+   ]
+  },
+  "LOCATION": {
+   "kind": "constant",
+   "value": "'location'"
+  },
+  "LabelMap": {
+   "kind": "class",
+   "members": {
+    "affine": "property",
+    "as_pil": "method",
+    "as_sitk": "method",
+    "axis_name_to_index": "method",
+    "bounds": "property",
+    "check_is_2d": "method",
+    "count_labels": "method",
+    "count_nonzero": "method",
+    "data": "property",
+    "direction": "property",
+    "flip_axis": "method",
+    "from_sitk": "method",
+    "get_bounds": "method",
+    "get_center": "method",
+    "get_spacing_string": "method",
+    "height": "property",
+    "is_2d": "method",
+    "itemsize": "property",
+    "load": "method",
+    "memory": "property",
+    "num_channels": "property",
+    "numpy": "method",
+    "orientation": "property",
+    "orientation_str": "property",
+    "origin": "property",
+    "plot": "method",
+    "read_and_check": "method",
+    "save": "method",
+    "set_check_nans": "method",
+    "set_data": "method",
+    "shape": "property",
+    "show": "method",
+    "spacing": "property",
+    "spatial_shape": "property",
+    "tensor": "property",
+    "to_gif": "method",
+    "to_ras": "method",
+    "type": "property",
+    "unload": "method",
+    "width": "property"
+   },
+   "parameters": [
+    {
+     "default": "<required>",
+     "kind": "VAR_POSITIONAL",
+     "name": "args"
+    },
+    {
+     "default": "<required>",
+     "kind": "VAR_KEYWORD",
+     "name": "kwargs"
+    }
+   ]
+  },
+  "LabelSampler": {
+   "kind": "class",
+   "members": {
+    "clear_probability_borders": "method",
+    "crop": "method",
+    "extract_patch": "method",
+    "get_cumulative_distribution_function": "method",
+    "get_probabilities_from_label_map": "method",
+    "get_probability_map": "method",
+    "get_probability_map_image": "method",
+    "get_random_index_ini": "method",
+    "process_probability_map": "method",
+    "sample_probability_map": "method"
+   },
+   "parameters": [
+    {
+     "default": "<required>",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "patch_size"
+    },
+    {
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "label_name"
+    },
+    {
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "label_probabilities"
+    }
+   ]
+  },
+  "Lambda": {
+   "kind": "class",
+   "members": {
+    "apply_transform": "method",
+    "get_mask_from_anatomical_label": "method",
+    "get_mask_from_bounds": "method",
+    "get_mask_from_masking_method": "method",
+    "get_sitk_interpolator": "method",
+    "inverse": "method",
+    "is_invertible": "method",
+    "mean": "method",
+    "name": "property",
+    "nib_to_sitk": "method",
+    "ones": "method",
+    "parse_bounds": "method",
+    "parse_include_and_exclude_keys": "method",
+    "parse_interpolation": "method",
+    "parse_params": "method",
+    "parse_probability": "method",
+    "sitk_to_nib": "method",
+    "to_hydra_config": "method",
+    "to_range": "method"
+   },
+   "parameters": [
+    {
+     "default": "<required>",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "function"
+    },
+    {
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "types_to_apply"
+    },
+    {
+     "default": "<required>",
+     "kind": "VAR_KEYWORD",
+     "name": "kwargs"
+    }
+   ]
+  },
+  "OneOf": {
+   "kind": "class",
+   "members": {
+    "apply_transform": "method",
+    "get_mask_from_anatomical_label": "method",
+    "get_mask_from_bounds": "method",
+    "get_mask_from_masking_method": "method",
+    "get_sitk_interpolator": "method",
+    "inverse": "method",
+    "is_invertible": "method",
+    "mean": "method",
+    "name": "property",
+    "nib_to_sitk": "method",
+    "ones": "method",
+    "parse_bounds": "method",
+    "parse_degrees": "method",
+    "parse_include_and_exclude_keys": "method",
+    "parse_interpolation": "method",
+    "parse_params": "method",
+    "parse_probability": "method",
+    "parse_translation": "method",
+    "sample_uniform": "method",
+    "sample_uniform_sextet": "method",
+    "sitk_to_nib": "method",
+    "to_hydra_config": "method",
+    "to_range": "method"
+   },
+   "parameters": [
+    {
+     "default": "<required>",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "transforms"
+    },
+    {
+     "default": "<required>",
+     "kind": "VAR_KEYWORD",
+     "name": "kwargs"
+    }
+   ]
+  },
+  "Pad": {
+   "kind": "class",
+   "members": {
+    "PADDING_MODES": "attribute",
+    "apply_transform": "method",
+    "check_padding_mode": "method",
+    "get_images": "method",
+    "get_mask_from_anatomical_label": "method",
+    "get_mask_from_bounds": "method",
+    "get_mask_from_masking_method": "method",
+    "get_sitk_interpolator": "method",
+    "inverse": "method",
+    "is_invertible": "method",
+    "mean": "method",
+    "name": "property",
+    "nib_to_sitk": "method",
+    "ones": "method",
+    "parse_bounds": "method",
+    "parse_include_and_exclude_keys": "method",
+    "parse_interpolation": "method",
+    "parse_params": "method",
+    "parse_probability": "method",
+    "sitk_to_nib": "method",
+    "to_hydra_config": "method",
+    "to_range": "method"
+   },
+   "parameters": [
+    {
+     "default": "<required>",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "padding"
+    },
+    {
+     "default": "0",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "padding_mode"
+    },
+    {
+     "default": "<required>",
+     "kind": "VAR_KEYWORD",
+     "name": "kwargs"
+    }
+   ]
+  },
+  "PatchSampler": {
+   "kind": "class",
+   "members": {
+    "crop": "method",
+    "extract_patch": "method"
+   },
+   "parameters": [
+    {
+     "default": "<required>",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "patch_size"
+    }
+   ]
+  },
+  "Queue": {
+   "kind": "class",
+   "members": {
+    "get_max_memory": "method",
+    "get_max_memory_pretty": "method",
+    "iterations_per_epoch": "property",
+    "num_patches": "property",
+    "num_subjects": "property",
+    "subjects_iterable": "property"
+   },
+   "parameters": [
+    {
+     "default": "<required>",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "subjects_dataset"
+    },
+    {
+     "default": "<required>",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "max_length"
+    },
+    {
+     "default": "<required>",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "samples_per_volume"
+    },
+    {
+     "default": "<required>",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "sampler"
+    },
+    {
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "subject_sampler"
+    },
+    {
+     "default": "0",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "num_workers"
+    },
+    {
+     "default": "True",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "shuffle_subjects"
+    },
+    {
+     "default": "True",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "shuffle_patches"
+    },
+    {
+     "default": "True",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "start_background"
+    },
+    {
+     "default": "False",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "verbose"
+    }
+   ]
+  },
+  "RandomAffine": {
+   "kind": "class",
+   "members": {
+    "apply_transform": "method",
+    "get_images": "method",
+    "get_mask_from_anatomical_label": "method",
+    "get_mask_from_bounds": "method",
+    "get_mask_from_masking_method": "method",
+    "get_params": "method",
+    "get_sitk_interpolator": "method",
+    "inverse": "method",
+    "is_invertible": "method",
+    "mean": "method",
+    "name": "property",
+    "nib_to_sitk": "method",
+    "ones": "method",
+    "parse_bounds": "method",
+    "parse_degrees": "method",
+    "parse_include_and_exclude_keys": "method",
+    "parse_interpolation": "method",
+    "parse_params": "method",
+    "parse_probability": "method",
+    "parse_translation": "method",
+    "sample_uniform": "method",
+    "sample_uniform_sextet": "method",
+    "sitk_to_nib": "method",
+    "to_hydra_config": "method",
+    "to_range": "method"
+   },
+   "parameters": [
+    {
+     "default": "0.1",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "scales"
+    },
+    {
+     "default": "10",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "degrees"
+    },
+    {
+     "default": "0",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "translation"
+    },
+    {
+     "default": "False",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "isotropic"
+    },
+    {
+     "default": "'image'",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "center"
+    },
+    {
+     "default": "'minimum'",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "default_pad_value"
+    },
+    {
+     "default": "0",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "default_pad_label"
+    },
+    {
+     "default": "'linear'",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "image_interpolation"
+    },
+    {
+     "default": "'nearest'",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "label_interpolation"
+    },
+    {
+     "default": "True",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "check_shape"
+    },
+    {
+     "default": "<required>",
+     "kind": "VAR_KEYWORD",
+     "name": "kwargs"
+    }
+   ]
+  },
+  "RandomAnisotropy": {
+   "kind": "class",
+   "members": {
+    "apply_transform": "method",
+    "get_mask_from_anatomical_label": "method",
+    "get_mask_from_bounds": "method",
+    "get_mask_from_masking_method": "method",
+    "get_params": "method",
+    "get_sitk_interpolator": "method",
+    "inverse": "method",
+    "is_invertible": "method",
+    "mean": "method",
+    "name": "property",
+    "nib_to_sitk": "method",
+    "ones": "method",
+    "parse_axes": "method",
+    "parse_bounds": "method",
+    "parse_degrees": "method",
+    "parse_include_and_exclude_keys": "method",
+    "parse_interpolation": "method",
+    "parse_params": "method",
+    "parse_probability": "method",
+    "parse_translation": "method",
+    "sample_uniform": "method",
+    "sample_uniform_sextet": "method",
+    "sitk_to_nib": "method",
+    "to_hydra_config": "method",
+    "to_range": "method"
+   },
+   "parameters": [
+    {
+     "default": "(0, 1, 2)",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "axes"
+    },
+    {
+     "default": "(1.5, 5)",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "downsampling"
+    },
+    {
+     "default": "'linear'",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "image_interpolation"
+    },
+    {
+     "default": "True",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "scalars_only"
+    },
+    {
+     "default": "<required>",
+     "kind": "VAR_KEYWORD",
+     "name": "kwargs"
+    }
+   ]
+  },
+  "RandomBiasField": {
+   "kind": "class",
+   "members": {
+    "apply_transform": "method",
+    "arguments_are_dict": "method",
+    "get_images": "method",
+    "get_images_dict": "method",
+    "get_mask_from_anatomical_label": "method",
+    "get_mask_from_bounds": "method",
+    "get_mask_from_masking_method": "method",
+    "get_parameter": "method",
+    "get_params": "method",
+    "get_sitk_interpolator": "method",
+    "inverse": "method",
+    "is_invertible": "method",
+    "mean": "method",
+    "name": "property",
+    "nib_to_sitk": "method",
+    "ones": "method",
+    "parse_bounds": "method",
+    "parse_degrees": "method",
+    "parse_include_and_exclude_keys": "method",
+    "parse_interpolation": "method",
+    "parse_params": "method",
+    "parse_probability": "method",
+    "parse_translation": "method",
+    "sample_uniform": "method",
+    "sample_uniform_sextet": "method",
+    "sitk_to_nib": "method",
+    "to_hydra_config": "method",
+    "to_range": "method"
+   },
+   "parameters": [
+    {
+     "default": "0.5",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "coefficients"
+    },
+    {
+     "default": "3",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "order"
+    },
+    {
+     "default": "<required>",
+     "kind": "VAR_KEYWORD",
+     "name": "kwargs"
+    }
+   ]
+  },
+  "RandomBlur": {
+   "kind": "class",
+   "members": {
+    "apply_transform": "method",
+    "arguments_are_dict": "method",
+    "get_images": "method",
+    "get_images_dict": "method",
+    "get_mask_from_anatomical_label": "method",
+    "get_mask_from_bounds": "method",
+    "get_mask_from_masking_method": "method",
+    "get_parameter": "method",
+    "get_params": "method",
+    "get_sitk_interpolator": "method",
+    "inverse": "method",
+    "is_invertible": "method",
+    "mean": "method",
+    "name": "property",
+    "nib_to_sitk": "method",
+    "ones": "method",
+    "parse_bounds": "method",
+    "parse_degrees": "method",
+    "parse_include_and_exclude_keys": "method",
+    "parse_interpolation": "method",
+    "parse_params": "method",
+    "parse_probability": "method",
+    "parse_translation": "method",
+    "sample_uniform": "method",
+    "sample_uniform_sextet": "method",
+    "sitk_to_nib": "method",
+    "to_hydra_config": "method",
+    "to_range": "method"
+   },
+   "parameters": [
+    {
+     "default": "(0, 2)",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "std"
+    },
+    {
+     "default": "<required>",
+     "kind": "VAR_KEYWORD",
+     "name": "kwargs"
+    }
+   ]
+  },
+  "RandomElasticDeformation": {
+   "kind": "class",
+   "members": {
+    "apply_transform": "method",
+    "get_images": "method",
+    "get_mask_from_anatomical_label": "method",
+    "get_mask_from_bounds": "method",
+    "get_mask_from_masking_method": "method",
+    "get_params": "method",
+    "get_sitk_interpolator": "method",
+    "inverse": "method",
+    "is_invertible": "method",
+    "mean": "method",
+    "name": "property",
+    "nib_to_sitk": "method",
+    "ones": "method",
+    "parse_bounds": "method",
+    "parse_degrees": "method",
+    "parse_include_and_exclude_keys": "method",
+    "parse_interpolation": "method",
+    "parse_params": "method",
+    "parse_probability": "method",
+    "parse_translation": "method",
+    "sample_uniform": "method",
+    "sample_uniform_sextet": "method",
+    "sitk_to_nib": "method",
+    "to_hydra_config": "method",
+    "to_range": "method"
+   },
+   "parameters": [
+    {
+     "default": "7",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "num_control_points"
+    },
+    {
+     "default": "7.5",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "max_displacement"
+    },
+    {
+     "default": "2",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "locked_borders"
+    },
+    {
+     "default": "'linear'",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "image_interpolation"
+    },
+    {
+     "default": "'nearest'",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "label_interpolation"
+    },
+    {
+     "default": "<required>",
+     "kind": "VAR_KEYWORD",
+     "name": "kwargs"
+    }
+   ]
+  },
+  "RandomFlip": {
+   "kind": "class",
+   "members": {
+    "apply_transform": "method",
+    "get_images": "method",
+    "get_mask_from_anatomical_label": "method",
+    "get_mask_from_bounds": "method",
+    "get_mask_from_masking_method": "method",
+    "get_params": "method",
+    "get_sitk_interpolator": "method",
+    "inverse": "method",
+    "is_invertible": "method",
+    "mean": "method",
+    "name": "property",
+    "nib_to_sitk": "method",
+    "ones": "method",
+    "parse_bounds": "method",
+    "parse_degrees": "method",
+    "parse_include_and_exclude_keys": "method",
+    "parse_interpolation": "method",
+    "parse_params": "method",
+    "parse_probability": "method",
+    "parse_translation": "method",
+    "sample_uniform": "method",
+    "sample_uniform_sextet": "method",
+    "sitk_to_nib": "method",
+    "to_hydra_config": "method",
+    "to_range": "method"
+   },
+   "parameters": [
+    {
+     "default": "0",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "axes"
+    },
+    {
+     "default": "0.5",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "flip_probability"
+    },
+    {
+     "default": "<required>",
+     "kind": "VAR_KEYWORD",
+     "name": "kwargs"
+    }
+   ]
+  },
+  "RandomGamma": {
+   "kind": "class",
+   "members": {
+    "apply_transform": "method",
+    "arguments_are_dict": "method",
+    "get_images": "method",
+    "get_images_dict": "method",
+    "get_mask_from_anatomical_label": "method",
+    "get_mask_from_bounds": "method",
+    "get_mask_from_masking_method": "method",
+    "get_parameter": "method",
+    "get_params": "method",
+    "get_sitk_interpolator": "method",
+    "inverse": "method",
+    "is_invertible": "method",
+    "mean": "method",
+    "name": "property",
+    "nib_to_sitk": "method",
+    "ones": "method",
+    "parse_bounds": "method",
+    "parse_degrees": "method",
+    "parse_include_and_exclude_keys": "method",
+    "parse_interpolation": "method",
+    "parse_params": "method",
+    "parse_probability": "method",
+    "parse_translation": "method",
+    "sample_uniform": "method",
+    "sample_uniform_sextet": "method",
+    "sitk_to_nib": "method",
+    "to_hydra_config": "method",
+    "to_range": "method"
+   },
+   "parameters": [
+    {
+     "default": "(-0.3, 0.3)",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "log_gamma"
+    },
+    {
+     "default": "<required>",
+     "kind": "VAR_KEYWORD",
+     "name": "kwargs"
+    }
+   ]
+  },
+  "RandomGhosting": {
+   "kind": "class",
+   "members": {
+    "apply_transform": "method",
+    "arguments_are_dict": "method",
+    "get_images": "method",
+    "get_images_dict": "method",
+    "get_mask_from_anatomical_label": "method",
+    "get_mask_from_bounds": "method",
+    "get_mask_from_masking_method": "method",
+    "get_parameter": "method",
+    "get_params": "method",
+    "get_sitk_interpolator": "method",
+    "inverse": "method",
+    "is_invertible": "method",
+    "mean": "method",
+    "name": "property",
+    "nib_to_sitk": "method",
+    "ones": "method",
+    "parse_bounds": "method",
+    "parse_degrees": "method",
+    "parse_include_and_exclude_keys": "method",
+    "parse_interpolation": "method",
+    "parse_params": "method",
+    "parse_probability": "method",
+    "parse_translation": "method",
+    "sample_uniform": "method",
+    "sample_uniform_sextet": "method",
+    "sitk_to_nib": "method",
+    "to_hydra_config": "method",
+    "to_range": "method"
+   },
+   "parameters": [
+    {
+     "default": "(4, 10)",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "num_ghosts"
+    },
+    {
+     "default": "(0, 1, 2)",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "axes"
+    },
+    {
+     "default": "(0.5, 1)",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "intensity"
+    },
+    {
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "restore"
+    },
+    {
+     "default": "<required>",
+     "kind": "VAR_KEYWORD",
+     "name": "kwargs"
+    }
+   ]
+  },
+  "RandomNoise": {
+   "kind": "class",
+   "members": {
+    "apply_transform": "method",
+    "arguments_are_dict": "method",
+    "get_images": "method",
+    "get_images_dict": "method",
+    "get_mask_from_anatomical_label": "method",
+    "get_mask_from_bounds": "method",
+    "get_mask_from_masking_method": "method",
+    "get_parameter": "method",
+    "get_params": "method",
+    "get_sitk_interpolator": "method",
+    "inverse": "method",
+    "is_invertible": "method",
+    "mean": "method",
+    "name": "property",
+    "nib_to_sitk": "method",
+    "ones": "method",
+    "parse_bounds": "method",
+    "parse_degrees": "method",
+    "parse_include_and_exclude_keys": "method",
+    "parse_interpolation": "method",
+    "parse_params": "method",
+    "parse_probability": "method",
+    "parse_translation": "method",
+    "sample_uniform": "method",
+    "sample_uniform_sextet": "method",
+    "sitk_to_nib": "method",
+    "to_hydra_config": "method",
+    "to_range": "method"
+   },
+   "parameters": [
+    {
+     "default": "0",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "mean"
+    },
+    {
+     "default": "(0, 0.25)",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "std"
+    },
+    {
+     "default": "<required>",
+     "kind": "VAR_KEYWORD",
+     "name": "kwargs"
+    }
+   ]
+  },
+  "RandomSpike": {
+   "kind": "class",
+   "members": {
+    "apply_transform": "method",
+    "arguments_are_dict": "method",
+    "fourier_transform": "method",
+    "get_images": "method",
+    "get_images_dict": "method",
+    "get_mask_from_anatomical_label": "method",
+    "get_mask_from_bounds": "method",
+    "get_mask_from_masking_method": "method",
+    "get_parameter": "method",
+    "get_params": "method",
+    "get_sitk_interpolator": "method",
+    "inv_fourier_transform": "method",
+    "inverse": "method",
+    "is_invertible": "method",
+    "mean": "method",
+    "name": "property",
+    "nib_to_sitk": "method",
+    "ones": "method",
+    "parse_bounds": "method",
+    "parse_degrees": "method",
+    "parse_include_and_exclude_keys": "method",
+    "parse_interpolation": "method",
+    "parse_params": "method",
+    "parse_probability": "method",
+    "parse_translation": "method",
+    "sample_uniform": "method",
+    "sample_uniform_sextet": "method",
+    "sitk_to_nib": "method",
+    "to_hydra_config": "method",
+    "to_range": "method"
+   },
+   "parameters": [
+    {
+     "default": "(1, 1)",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "num_spikes"
+    },
+    {
+     "default": "(1, 3)",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "intensity"
+    },
+    {
+     "default": "<required>",
+     "kind": "VAR_KEYWORD",
+     "name": "kwargs"
+    }
+   ]
+  },
+  "Resample": {
+   "kind": "class",
+   "members": {
+    "apply_transform": "method",
+    "check_affine": "method",
+    "check_affine_key_presence": "method",
+    "get_images": "method",
+    "get_mask_from_anatomical_label": "method",
+    "get_mask_from_bounds": "method",
+    "get_mask_from_masking_method": "method",
+    "get_reference_image": "method",
+    "get_sitk_interpolator": "method",
+    "inverse": "method",
+    "is_invertible": "method",
+    "mean": "method",
+    "name": "property",
+    "nib_to_sitk": "method",
+    "ones": "method",
+    "parse_bounds": "method",
+    "parse_include_and_exclude_keys": "method",
+    "parse_interpolation": "method",
+    "parse_params": "method",
+    "parse_probability": "method",
+    "sitk_to_nib": "method",
+    "to_hydra_config": "method",
+    "to_range": "method"
+   },
+   "parameters": [
+    {
+     "default": "1",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "target"
+    },
+    {
+     "default": "'linear'",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "image_interpolation"
+    },
+    {
+     "default": "'nearest'",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "label_interpolation"
+    },
+    {
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "pre_affine_name"
+    },
+    {
+     "default": "False",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "scalars_only"
+    },
+    {
+     "default": "False",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "antialias"
+    },
+    {
+     "default": "<required>",
+     "kind": "VAR_KEYWORD",
+     "name": "kwargs"
+    }
+   ]
+  },
+  "RescaleIntensity": {
+   "kind": "class",
+   "members": {
+    "apply_normalization": "method",
+    "apply_transform": "method",
+    "arguments_are_dict": "method",
+    "get_images": "method",
+    "get_images_dict": "method",
+    "get_mask_from_anatomical_label": "method",
+    "get_mask_from_bounds": "method",
+    "get_mask_from_masking_method": "method",
+    "get_parameter": "method",
+    "get_sitk_interpolator": "method",
+    "inverse": "method",
+    "is_invertible": "method",
+    "mean": "method",
+    "name": "property",
+    "nib_to_sitk": "method",
+    "ones": "method",
+    "parse_bounds": "method",
+    "parse_include_and_exclude_keys": "method",
+    "parse_interpolation": "method",
+    "parse_params": "method",
+    "parse_probability": "method",
+    "rescale": "method",
+    "sitk_to_nib": "method",
+    "to_hydra_config": "method",
+    "to_range": "method"
+   },
+   "parameters": [
+    {
+     "default": "(0, 1)",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "out_min_max"
+    },
+    {
+     "default": "(0, 100)",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "percentiles"
+    },
+    {
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "masking_method"
+    },
+    {
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "in_min_max"
+    },
+    {
+     "default": "<required>",
+     "kind": "VAR_KEYWORD",
+     "name": "kwargs"
+    }
+   ]
+  },
+  "Resize": {
+   "kind": "class",
+   "members": {
+    "apply_transform": "method",
+    "get_images": "method",
+    "get_mask_from_anatomical_label": "method",
+    "get_mask_from_bounds": "method",
+    "get_mask_from_masking_method": "method",
+    "get_sitk_interpolator": "method",
+    "inverse": "method",
+    "is_invertible": "method",
+    "mean": "method",
+    "name": "property",
+    "nib_to_sitk": "method",
+    "ones": "method",
+    "parse_bounds": "method",
+    "parse_include_and_exclude_keys": "method",
+    "parse_interpolation": "method",
+    "parse_params": "method",
+    "parse_probability": "method",
+    "sitk_to_nib": "method",
+    "to_hydra_config": "method",
+    "to_range": "method"
+   },
+   "parameters": [
+    {
+     "default": "<required>",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "target_shape"
+    },
+    {
+     "default": "'linear'",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "image_interpolation"
+    },
+    {
+     "default": "'nearest'",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "label_interpolation"
+    },
+    {
+     "default": "<required>",
+     "kind": "VAR_KEYWORD",
+     "name": "kwargs"
+    }
+   ]
+  },
+  "ScalarImage": {
+   "kind": "class",
+   "members": {
+    "affine": "property",
+    "as_pil": "method",
+    "as_sitk": "method",
+    "axis_name_to_index": "method",
+    "bounds": "property",
+    "check_is_2d": "method",
+    "data": "property",
+    "direction": "property",
+    "flip_axis": "method",
+    "from_sitk": "method",
+    "get_bounds": "method",
+    "get_center": "method",
+    "get_spacing_string": "method",
+    "height": "property",
+    "hist": "method",
+    "is_2d": "method",
+    "itemsize": "property",
+    "load": "method",
+    "memory": "property",
+    "num_channels": "property",
+    "numpy": "method",
+    "orientation": "property",
+    "orientation_str": "property",
+    "origin": "property",
+    "plot": "method",
+    "read_and_check": "method",
+    "save": "method",
+    "set_check_nans": "method",
+    "set_data": "method",
+    "shape": "property",
+    "show": "method",
+    "spacing": "property",
+    "spatial_shape": "property",
+    "tensor": "property",
+    "to_gif": "method",
+    "to_ras": "method",
+    "to_video": "method",
+    "type": "property",
+    "unload": "method",
+    "width": "property"
+   },
+   "parameters": [
+    {
+     "default": "<required>",
+     "kind": "VAR_POSITIONAL",
+     "name": "args"
+    },
+    {
+     "default": "<required>",
+     "kind": "VAR_KEYWORD",
+     "name": "kwargs"
+    }
+   ]
+  },
+  "SpatialTransform": {
+   "kind": "class",
+   "members": {
+    "apply_transform": "method",
+    "get_images": "method",
+    "get_mask_from_anatomical_label": "method",
+    "get_mask_from_bounds": "method",
+    "get_mask_from_masking_method": "method",
+    "get_sitk_interpolator": "method",
+    "inverse": "method",
+    "is_invertible": "method",
+    "mean": "method",
+    "name": "property",
+    "nib_to_sitk": "method",
+    "ones": "method",
+    "parse_bounds": "method",
+    "parse_include_and_exclude_keys": "method",
+    "parse_interpolation": "method",
+    "parse_params": "method",
+    "parse_probability": "method",
+    "sitk_to_nib": "method",
+    "to_hydra_config": "method",
+    "to_range": "method"
+   },
+   "parameters": [
+    {
+     "default": "1",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "p"
+    },
+    {
+     "default": "True",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "copy"
+    },
+    {
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "include"
+    },
+    {
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "exclude"
+    },
+    {
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "keys"
+    },
+    {
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "keep"
+    },
+    {
+     "default": "True",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "parse_input"
+    },
+    {
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "label_keys"
+    }
+   ]
+  },
+  "Subject": {
+   "kind": "class",
+   "members": {
+    "add_image": "method",
+    "add_transform": "method",
+    "apply_inverse_transform": "method",
+    "check_consistent_affine": "method",
+    "check_consistent_attribute": "method",
+    "check_consistent_orientation": "method",
+    "check_consistent_space": "method",
+    "check_consistent_spatial_shape": "method",
+    "clear_history": "method",
+    "get_applied_transforms": "method",
+    "get_composed_history": "method",
+    "get_first_image": "method",
+    "get_image": "method",
+    "get_images": "method",
+    "get_images_dict": "method",
+    "get_images_names": "method",
+    "get_inverse_transform": "method",
+    "get_label_map": "method",
+    "get_scalar_image": "method",
+    "history": "property",
+    "is_2d": "method",
+    "load": "method",
+    "plot": "method",
+    "remove_image": "method",
+    "shape": "property",
+    "spacing": "property",
+    "spatial_shape": "property",
+    "unload": "method",
+    "update_attributes": "method"
+   },
+   "parameters": [
+    {
+     "default": "<required>",
+     "kind": "VAR_POSITIONAL",
+     "name": "args"
+    },
+    {
+     "default": "<required>",
+     "kind": "VAR_KEYWORD",
+     "name": "kwargs"
+    }
+   ]
+  },
+  "SubjectsDataset": {
+   "kind": "class",
+   "members": {
+    "dry_iter": "method",
+    "from_batch": "method",
+    "set_transform": "method"
+   },
+   "parameters": [
+    {
+     "default": "<required>",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "subjects"
+    },
+    {
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "transform"
+    },
+    {
+     "default": "True",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "load_getitem"
+    }
+   ]
+  },
+  "SubjectsLoader": {
+   "kind": "class",
+   "members": {
+    "check_worker_number_rationality": "method",
+    "multiprocessing_context": "property"
+   },
+   "parameters": [
+    {
+     "default": "<required>",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "dataset"
+    },
+    {
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "collate_fn"
+    },
+    {
+     "default": "<required>",
+     "kind": "VAR_KEYWORD",
+     "name": "kwargs"
+    }
+   ]
+  },
+  "Transform": {
+   "kind": "class",
+   "members": {
+    "apply_transform": "method",
+    "get_mask_from_anatomical_label": "method",
+    "get_mask_from_bounds": "method",
+    "get_mask_from_masking_method": "method",
+    "get_sitk_interpolator": "method",
+    "inverse": "method",
+    "is_invertible": "method",
+    "mean": "method",
+    "name": "property",
+    "nib_to_sitk": "method",
+    "ones": "method",
+    "parse_bounds": "method",
+    "parse_include_and_exclude_keys": "method",
+    "parse_interpolation": "method",
+    "parse_params": "method",
+    "parse_probability": "method",
+    "sitk_to_nib": "method",
+    "to_hydra_config": "method",
+    "to_range": "method"
+   },
+   "parameters": [
+    {
+     "default": "1",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "p"
+    },
+    {
+     "default": "True",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "copy"
+    },
+    {
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "include"
+    },
+    {
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "exclude"
+    },
+    {
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "keys"
+    },
+    {
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "keep"
+    },
+    {
+     "default": "True",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "parse_input"
+    },
+    {
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "label_keys"
+    }
+   ]
+  },
+  "UniformSampler": {
+   "kind": "class",
+   "members": {
+    "crop": "method",
+    "extract_patch": "method",
+    "get_probability_map": "method"
+   },
+   "parameters": [
+    {
+     "default": "<required>",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "patch_size"
+    }
+   ]
+  },
+  "WeightedSampler": {
+   "kind": "class",
+   "members": {
+    "clear_probability_borders": "method",
+    "crop": "method",
+    "extract_patch": "method",
+    "get_cumulative_distribution_function": "method",
+    "get_probability_map": "method",
+    "get_probability_map_image": "method",
+    "get_random_index_ini": "method",
+    "process_probability_map": "method",
+    "sample_probability_map": "method"
+   },
+   "parameters": [
+    {
+     "default": "<required>",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "patch_size"
+    },
+    {
+     "default": "<required>",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "probability_map"
+    }
+   ]
+  },
+  "ZNormalization": {
+   "kind": "class",
+   "members": {
+    "apply_normalization": "method",
+    "apply_transform": "method",
+    "arguments_are_dict": "method",
+    "get_images": "method",
+    "get_images_dict": "method",
+    "get_mask_from_anatomical_label": "method",
+    "get_mask_from_bounds": "method",
+    "get_mask_from_masking_method": "method",
+    "get_parameter": "method",
+    "get_sitk_interpolator": "method",
+    "inverse": "method",
+    "is_invertible": "method",
+    "mean": "method",
+    "name": "property",
+    "nib_to_sitk": "method",
+    "ones": "method",
+    "parse_bounds": "method",
+    "parse_include_and_exclude_keys": "method",
+    "parse_interpolation": "method",
+    "parse_params": "method",
+    "parse_probability": "method",
+    "sitk_to_nib": "method",
+    "to_hydra_config": "method",
+    "to_range": "method",
+    "znorm": "method"
+   },
+   "parameters": [
+    {
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "masking_method"
+    },
+    {
+     "default": "<required>",
+     "kind": "VAR_KEYWORD",
+     "name": "kwargs"
+    }
+   ]
+  },
+  "data": {
+   "kind": "namespace"
+  },
+  "transforms": {
+   "kind": "namespace"
+  }
+ },
+ "torchio_version": "1.2.1"
+}

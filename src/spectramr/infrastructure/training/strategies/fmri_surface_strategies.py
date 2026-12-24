@@ -30,11 +30,26 @@ from typing import Any, ClassVar
 import torch
 import torch.nn.functional as F
 
+from spectramr.config.schemas.enums import LifecycleStage
+from spectramr.data.batch_types import read_batch_field
 from spectramr.infrastructure.physics.manifolds.spd_manifold import (
     SPDManifold,
 )
 from spectramr.infrastructure.training.builders.environment import TrainingEnvironment
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.cortical_flatten import flatten_pair_to_disk
+from spectramr.infrastructure.training.strategies.fmri_surface_steps import (
+    cortical_losses,
+    hrf_losses,
+    riemannian_losses,
+)
+from spectramr.infrastructure.training.strategies.loss_folding import (
+    declared_loss_weights,
+)
+from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
+    validation_prepared_input,
+)
+from spectramr.models.capabilities import StrategyCapabilities
 
 logger = logging.getLogger(__name__)
 
@@ -42,8 +57,29 @@ logger = logging.getLogger(__name__)
 class CorticalConformalFMRIReconStrategy(BaseTrainingStrategy):
     """Surface-based BOLD reconstruction in conformal cortical coordinates."""
 
+    capabilities = StrategyCapabilities(
+        paradigm="cortical_conformal_fmri_recon",
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
+    )
+
+    #: Validation is one ``generator(x)`` forward graded as an image, which this family runs.
+    inference_family: ClassVar[str | None] = "reconstruction"
+
+    #: The L1 fidelity is inline; every other declared image loss folds onto (recon, target).
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset({"l1"})
+    folds_image_losses: ClassVar[bool | None] = True
+    empty_loss_stack_is_design: ClassVar[bool] = True
+
     def __init__(self, env: TrainingEnvironment, **kwargs: Any) -> None:
         super().__init__(env=env, **kwargs)
+        self._declared_weights = declared_loss_weights(self.config)
+        weight = self._declared_weights.get("l1")
+        if weight is None:
+            raise ValueError(
+                f"{type(self).__name__} computes an inline L1 term whose weight lives on "
+                "losses.image_losses: declare `- {name: l1, weight: <w>}`."
+            )
+        self.lambda_l1 = float(weight)
         # Typed sub-block (pitfall #15); the mount coerces a YAML mapping to the
         # validated block, so this is now a real typed read (was a silent
         # getattr-against-dict default).
@@ -55,11 +91,23 @@ class CorticalConformalFMRIReconStrategy(BaseTrainingStrategy):
             self.lambda_curv,
         )
 
-    @staticmethod
-    def _disk_laplacian(x: torch.Tensor) -> torch.Tensor:
-        kernel = x.new_tensor([[0, 1, 0], [1, -4, 1], [0, 1, 0]])
-        kernel = kernel.view(1, 1, 3, 3).expand(x.shape[1], 1, 3, 3)
-        return F.conv2d(x, kernel, padding=1, groups=x.shape[1])
+    @torch.no_grad()
+    def validation_step(
+        self,
+        input_batch: torch.Tensor,
+        target_batch: torch.Tensor,
+        *,
+        batch_data: Any = None,
+        **kwargs: Any,
+    ) -> dict[str, float]:
+        """Grade in the flattened coordinates training reconstructs in."""
+        x_disk, y_disk = flatten_pair_to_disk(
+            input_batch.to(self.device, non_blocking=True),
+            target_batch.to(self.device, non_blocking=True),
+            read_batch_field(batch_data, "cortex_flatten_grid"),
+            type(self).__name__,
+        )
+        return super().validation_step(x_disk, y_disk, **kwargs)
 
     def _compute_losses_impl(
         self,
@@ -68,45 +116,7 @@ class CorticalConformalFMRIReconStrategy(BaseTrainingStrategy):
         epoch: int,
         **kwargs: Any,
     ) -> dict[str, torch.Tensor]:
-        del epoch
-        batch = kwargs.get("batch", {})
-        flatten_grid = batch.get("cortex_flatten_grid")
-        if isinstance(flatten_grid, torch.Tensor):
-            flatten_grid = flatten_grid.to(input_batch.device)
-            x_disk = F.grid_sample(
-                input_batch,
-                flatten_grid,
-                mode="bilinear",
-                padding_mode="zeros",
-                align_corners=True,
-            )
-            y_disk = F.grid_sample(
-                target_batch,
-                flatten_grid,
-                mode="bilinear",
-                padding_mode="zeros",
-                align_corners=True,
-            )
-        else:
-            x_disk, y_disk = input_batch, target_batch
-        recon = self.generator_model(x_disk)
-        recon_loss = F.l1_loss(recon, y_disk)
-        u = batch.get("conformal_factor")
-        if isinstance(u, torch.Tensor):
-            u = u.to(input_batch.device)
-            curv = (
-                (self._disk_laplacian(recon) - torch.exp(-2.0 * u) * self._disk_laplacian(y_disk))
-                .pow(2)
-                .mean()
-            )
-        else:
-            curv = (self._disk_laplacian(recon) - self._disk_laplacian(y_disk)).pow(2).mean()
-        total = recon_loss + self.lambda_curv * curv
-        return {
-            "g_total_loss": total,
-            "cortical_fmri_recon": recon_loss.detach(),
-            "cortical_fmri_conformal_curvature": curv.detach(),
-        }
+        return cortical_losses(self, input_batch, target_batch, epoch, **kwargs)
 
 
 class RiemannianDFCDiffusionStrategy(BaseTrainingStrategy):
@@ -118,6 +128,16 @@ class RiemannianDFCDiffusionStrategy(BaseTrainingStrategy):
     Frobenius residual between the predicted tangent score and the
     chart-space target tangent.
     """
+
+    capabilities = StrategyCapabilities(
+        paradigm="riemannian_dfc_diffusion",
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
+    )
+
+    inference_requires: ClassVar[str | None] = (
+        "Its generator is a score network over connectivity matrices and no sampler is "
+        "defined."
+    )
 
     # Computes its own objective and reads no `losses:` block, so an empty builder stack
     # is the design (LossBuilder.validate) and any declared image loss is a decoy.
@@ -143,39 +163,51 @@ class RiemannianDFCDiffusionStrategy(BaseTrainingStrategy):
         epoch: int,
         **kwargs: Any,
     ) -> dict[str, torch.Tensor]:
-        del epoch
-        if input_batch.dim() < 3:
-            raise ValueError("RiemannianDFCDiffusionStrategy expects SPD [B, n, n] input")
-        C_clean = input_batch
-        n = C_clean.shape[-1]
-        device = C_clean.device
-        manifold = SPDManifold(n=n)
-        b = C_clean.shape[0]
-        log_lo, log_hi = (
-            torch.tensor(self.sigma_min, device=device).log(),
-            torch.tensor(self.sigma_max, device=device).log(),
+        return riemannian_losses(self, input_batch, target_batch, epoch, **kwargs)
+
+    @torch.no_grad()
+    def validation_step(
+        self, input_batch: torch.Tensor, target_batch: torch.Tensor, **kwargs: Any
+    ) -> dict[str, Any]:
+        """One-step denoise of a fixed-noise SPD matrix with the trained score, scored vs clean."""
+        del kwargs
+        clean, _ = self._validation_chained_pair(
+            validation_prepared_input(self, input_batch.to(self.device, non_blocking=True)),
+            target_batch.to(self.device, non_blocking=True),
         )
-        sigma = (log_lo + torch.rand(b, device=device) * (log_hi - log_lo)).exp()
-        # Sample a symmetric noise tangent, exp-map it onto the manifold.
-        noise = torch.randn_like(C_clean)
+        sigma = clean.new_full((clean.shape[0],), (self.sigma_min * self.sigma_max) ** 0.5)
+        gen = torch.Generator(device=clean.device).manual_seed(0)
+        noise = torch.randn(clean.shape, generator=gen, device=clean.device, dtype=clean.dtype)
         noise = 0.5 * (noise + noise.transpose(-1, -2)) * sigma.view(-1, 1, 1)
-        C_noisy = manifold.exp_map(C_clean, noise)
-        # (Removed a dead ``use_cayley`` knob that gated a discarded
-        # ``cayley_transform(C_noisy)`` whose result never entered the score or
-        # loss — flipping it changed nothing, pitfall #15.)
-        # Generator returns a symmetric tangent score.
-        self._declare_model_input({"C_noisy": C_noisy, "sigma": sigma}, extra={"model_input_key": "C_noisy"})
-        score = self.generator_model(C_noisy, sigma)
+        manifold = SPDManifold(n=clean.shape[-1])
+        noisy = manifold.exp_map(clean, noise)
+        self.generator_model.eval()
+        score = self.generator_model(noisy, sigma)
+        self.generator_model.train()
+        denoised = manifold.exp_map(noisy, sigma.view(-1, 1, 1) * score)
+        computer = self._get_validation_metrics_computer(self.config)
+        metrics = {f"val_{k}": v for k, v in computer.compute(denoised, clean).items()}
         target_score = -noise / sigma.view(-1, 1, 1).clamp_min(1e-6)
-        loss = F.mse_loss(score, target_score)
-        return {
-            "g_total_loss": loss,
-            "riemannian_dfc_dsm": loss.detach(),
-        }
+        metrics["val_riemannian_dfc_dsm"] = F.mse_loss(score, target_score)
+        return metrics
 
 
 class HRFManifoldDiffusionStrategy(BaseTrainingStrategy):
     """1-D diffusion over the HRF function manifold."""
+
+    validation_skips_input_preparation = (
+        "validation noises a fixed clean HRF; the loaded input is unused"
+    )
+
+    capabilities = StrategyCapabilities(
+        paradigm="hrf_manifold_diffusion",
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
+    )
+
+    inference_requires: ClassVar[str | None] = (
+        "Its generator is a score network over haemodynamic responses and no sampler is "
+        "defined."
+    )
 
     # Computes its own objective and reads no `losses:` block, so an empty builder stack
     # is the design (LossBuilder.validate) and any declared image loss is a decoy.
@@ -201,32 +233,30 @@ class HRFManifoldDiffusionStrategy(BaseTrainingStrategy):
         epoch: int,
         **kwargs: Any,
     ) -> dict[str, torch.Tensor]:
-        del epoch
-        # input_batch[B, T] is a noisy HRF observation, target a clean canonical HRF.
-        device = input_batch.device
-        b = input_batch.shape[0]
-        log_lo, log_hi = (
-            torch.tensor(self.sigma_min, device=device).log(),
-            torch.tensor(self.sigma_max, device=device).log(),
-        )
-        sigma = (log_lo + torch.rand(b, device=device) * (log_hi - log_lo)).exp()
-        noise = torch.randn_like(target_batch)
-        h_noisy = target_batch + sigma.view(-1, 1) * noise
-        self._declare_model_input({"h_noisy": h_noisy, "sigma": sigma}, extra={"model_input_key": "h_noisy"})
-        score = self.generator_model(h_noisy, sigma)
+        return hrf_losses(self, input_batch, target_batch, epoch, **kwargs)
+
+    @torch.no_grad()
+    def validation_step(
+        self, input_batch: torch.Tensor, target_batch: torch.Tensor, **kwargs: Any
+    ) -> dict[str, Any]:
+        """One-step denoise of a fixed-noise HRF with the trained score (called with sigma)."""
+        del kwargs, input_batch
+        clean = self._validation_chained_target(target_batch.to(self.device, non_blocking=True))
+        sigma = clean.new_full((clean.shape[0],), (self.sigma_min * self.sigma_max) ** 0.5)
+        gen = torch.Generator(device=clean.device).manual_seed(0)
+        noise = torch.randn(clean.shape, generator=gen, device=clean.device, dtype=clean.dtype)
+        noisy = clean + sigma.view(-1, 1) * noise
+        self.generator_model.eval()
+        score = self.generator_model(noisy, sigma)
+        self.generator_model.train()
         if score.dim() == 3:
             score = score.squeeze(1)
+        denoised = noisy + sigma.view(-1, 1) * score
+        computer = self._get_validation_metrics_computer(self.config)
+        metrics = {f"val_{k}": v for k, v in computer.compute(denoised, clean).items()}
         target_score = -noise / sigma.view(-1, 1).clamp_min(1e-6)
-        dsm = F.mse_loss(score, target_score)
-        # (Removed a dead Beltrami ``tau_reg`` term: it built ``raw =
-        # torch.zeros(...)`` so the constraint output was a non-learnable
-        # constant and ``tau_reg`` was identically 0 with no gradient path —
-        # ``1e-3 * 0`` contributed nothing. The ``tau_eps`` knob that fed it was
-        # likewise a no-op. pitfall #15 / dead loss term.)
-        return {
-            "g_total_loss": dsm,
-            "hrf_diffusion_dsm": dsm.detach(),
-        }
+        metrics["val_hrf_diffusion_dsm"] = F.mse_loss(score, target_score)
+        return metrics
 
 
 __all__ = [

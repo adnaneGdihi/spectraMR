@@ -100,6 +100,7 @@ def split_padded_batches(loader: Iterable[Any]) -> Iterator[Any]:
             yield from split_padded_batch(batch)
         else:
             yield batch
+        del batch  # a device volume must not outlive its rows
 
 
 __all__ = [

@@ -16,7 +16,8 @@ import yaml
 
 from spectramr.config.schemas.base import LAUNCH_REFUSED_STATUSES
 from spectramr.config.settings import TrainingSettings
-from spectramr.data.transforms.normalization import normalize_tensor, resolve_image_normalization
+from spectramr.data.normalization.image_math import normalize_tensor
+from spectramr.data.normalization.image_spec import resolve_image_normalization
 
 ARM = (
     Path(__file__).resolve().parents[3]
@@ -43,7 +44,7 @@ def test_the_decoder_emits_an_image_so_no_sequence_map_is_declared(
 ) -> None:
     kwargs = settings.model.model_kwargs or {}
     assert kwargs.get("output_mode") != "tissue_params"
-    assert "bloch_sequence_by_contrast" not in kwargs
+    assert settings.training.disentangled.bloch_sequence_by_contrast is None
     assert kwargs["num_classes"] >= 4  # contrast_idx runs 0..3 (T1, T2, FLAIR, PD)
 
 
@@ -56,6 +57,7 @@ def test_the_target_spans_the_tanh_decoders_range(settings: TrainingSettings) ->
         dataset_type=settings.data.dataset_type,
         normalization_kwargs=processing.normalization_kwargs,
         kspace_normalization_enabled=processing.enable_kspace_normalization,
+        coil_processing_mode=settings.data.coils.processing_mode,
     )
     assert spec is not None and spec.enabled
     out = normalize_tensor(torch.rand(1, 1, 8, 8) * 40.0 + 3.0, spec.config)

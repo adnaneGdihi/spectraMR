@@ -78,18 +78,16 @@ def minimal_reconstruction_config_dict(temp_experiment_dir):
         },
         "data": {
             "dataset_type": "synthetic",
-            "batch_size": 2,
-            "num_workers": 0,
-            "image_size": [64, 64],
+            "loader": {"batch_size": 2, "num_workers": 0},
+            "processing": {"enable_kspace_normalization": True},
+            "sampling": {"patch_size": [64, 64, 1]},
             "acceleration": 4,
             "center_fraction": 0.08,
-            "normalize_kspace": True,
         },
         "optimization": {
-            "learning_rate": 1e-4,
+            "optimizer": {"learning_rate": 1e-4, "type": "adam"},
+            "precision": {"enabled": False},
             "num_epochs": 2,
-            "use_amp": False,
-            "optimizer_type": "adam",
             "scheduler_type": "constant",
         },
         "training": {
@@ -106,7 +104,7 @@ def minimal_reconstruction_config_dict(temp_experiment_dir):
         },
         "physics": {
             "data_consistency": {
-                "enabled": True,
+                "enabled": False,
                 "train_noise_level": 0.01,
                 "eval_noise_level": 0.005,
                 "noise_type": "gaussian",
@@ -123,7 +121,7 @@ def minimal_reconstruction_config_dict(temp_experiment_dir):
             "save_last": True,
         },
         "validation": {
-            "compute_image_metrics": True,
+            "scoring": {"enable_image_metrics": True},
             "save_visualizations": False,
         },
     }
@@ -148,21 +146,20 @@ def minimal_diffusion_config_dict(temp_experiment_dir):
         },
         "data": {
             "dataset_type": "synthetic",
-            "batch_size": 2,
-            "num_workers": 0,
-            "image_size": [64, 64],
+            "loader": {"batch_size": 2, "num_workers": 0},
+            "processing": {"enable_kspace_normalization": True},
+            "sampling": {"patch_size": [64, 64, 1]},
             "acceleration": 4,
-            "normalize_kspace": True,
         },
         "optimization": {
-            "learning_rate": 1e-4,
+            "optimizer": {"learning_rate": 1e-4},
+            "precision": {"enabled": False},
             "num_epochs": 2,
-            "use_amp": False,
         },
         "training": {
             "training_mode": "diffusion",
             "diffusion": {
-                "num_timesteps": 100,
+                "timesteps": 100,
                 "beta_schedule": "linear",
                 "cold_diffusion": True,
                 "degradation_type": "kspace_undersampling",
@@ -207,11 +204,11 @@ def config_factory(temp_experiment_dir):
                 "in_channels": 2,
                 "out_channels": 2,
             },
-            "data": {"dataset_type": "synthetic", "batch_size": 2},
-            "optimization": {"learning_rate": 1e-4, "num_epochs": 1},
+            "data": {"dataset_type": "synthetic", "loader": {"batch_size": 2}},
+            "optimization": {"optimizer": {"learning_rate": 1e-4}, "num_epochs": 1},
             "training": {"training_mode": "reconstruction"},
             "objectives": {"reconstruction": {"lambda_l1": 1.0}},
-            "physics": {"data_consistency": {"enabled": True}},
+            "physics": {"data_consistency": {"enabled": False}},
         }
 
         # Apply overrides

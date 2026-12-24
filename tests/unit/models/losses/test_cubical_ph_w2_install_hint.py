@@ -108,3 +108,29 @@ def test_constructor_raises_importerror_carrying_the_hint(env, monkeypatch) -> N
     monkeypatch.setattr(platform, "machine", lambda: "aarch64")
     with pytest.raises(ImportError, match="no aarch64 wheel and no sdist"):
         mod.CubicalPHWassersteinLoss(homology_dims=(0,))
+
+
+def test_pot_is_imported_at_construction_not_by_the_loss_registry() -> None:
+    """POT is only a presence gate; importing it in the registry walk cost every launch ~0.2 s."""
+    import os
+    import subprocess
+    import sys
+    import textwrap
+
+    code = textwrap.dedent(
+        """
+        import importlib.util, sys
+        import spectramr.models.losses.cubical_ph_w2_loss as m
+        assert 'ot' not in sys.modules, 'the loss registry imported POT'
+        if m._gudhi is not None and importlib.util.find_spec('ot') is not None:
+            m.CubicalPHWassersteinLoss(homology_dims=(0,))
+            assert 'ot' in sys.modules and m._ot is sys.modules['ot']
+        print('OK')
+        """
+    )
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
+    env.setdefault("SPECTRAMR_SUPPRESS_CLINICAL_WARNING", "1")
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=600
+    )
+    assert result.returncode == 0, result.stderr

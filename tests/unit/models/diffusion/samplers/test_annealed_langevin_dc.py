@@ -62,7 +62,7 @@ def test_registry_resolves_the_sampler_by_name_and_alias() -> None:
         "seed": 1,
     }
     assert isinstance(SamplerRegistry.get("annealed_langevin_dc", **kw), AnnealedLangevinDCSampler)
-    assert isinstance(SamplerRegistry.get("annealed_langevin", **kw), AnnealedLangevinDCSampler)
+    assert not SamplerRegistry.is_registered("annealed_langevin")  # one name
 
 
 @pytest.mark.parametrize("bad", [{"step_size": 2.0}, {"num_levels": 1}, {"sigma_min": 2.0}])

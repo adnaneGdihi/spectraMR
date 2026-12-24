@@ -11,6 +11,7 @@ from spectramr.infrastructure.training.snapshot_coil_maps import (
     COIL_MAP_KEYS,
     render_coil_map_grid,
 )
+from tests.utils.png_fixture import open_png
 
 pytestmark = pytest.mark.unit
 
@@ -57,8 +58,6 @@ def test_an_odd_real_channel_count_is_refused() -> None:
 
 def test_the_snapshot_writes_the_per_coil_grid(tmp_path) -> None:
     """Wiring: the snapshot writer routes ``coil_maps`` through the grid, not the RSS preview."""
-    from PIL import Image
-
     from spectramr.core import snapshot_trace as st
     from spectramr.infrastructure.training.snapshot.writer import TraceWriter
 
@@ -68,7 +67,7 @@ def test_the_snapshot_writes_the_per_coil_grid(tmp_path) -> None:
         st.record("batch", "input_raw", {"coil_maps": _maps(size=16)})
     TraceWriter(tmp_path).write(trace, {})
     (png_path,) = tmp_path.rglob("*coil_maps.png")
-    with Image.open(png_path) as png:
+    with open_png(png_path) as png:
         width, height = png.size
     # nrow=4 with torchvision's 2-px padding: 4 tiles wide, 3 rows (mags, phases, rss).
     assert width == 4 * 16 + 5 * 2
@@ -83,4 +82,6 @@ def test_kspace_conditioning_maps_render_as_their_image_domain_grid() -> None:
     stacked_k = torch.view_as_real(0.3 * fft2c(maps)).permute(0, 1, 4, 2, 3).reshape(1, 8, 16, 16)
     assert {"smaps", "model_input__smaps"} <= COIL_MAP_KEYS
     grid = render_coil_map_grid(stacked_k, in_kspace=True)
-    assert torch.allclose(grid, render_coil_map_grid(maps), atol=1e-4)
+    # Phase maps onto [0, 1] circularly: a pixel at +-pi flips edge under round-off.
+    gap = (grid - render_coil_map_grid(maps)).abs()
+    assert torch.minimum(gap, 1.0 - gap).max() < 1e-4

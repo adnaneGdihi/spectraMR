@@ -28,6 +28,7 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
+from spectramr.core.volume_layout import fold_depth_into_batch
 from spectramr.models.blocks.topology_linearizer import (
     ImageTopologyLinearizer,
     resolution_agnostic_mode,
@@ -93,7 +94,7 @@ def _soft_dtw_distance(
     return prev1[:, n]
 
 
-@register_loss("soft_dtw", aliases=["SoftDTW", "sdtw"])
+@register_loss("soft_dtw")
 class SoftDTWLoss(nn.Module):
     """Windowed Soft-DTW loss over a linearized image sequence.
 
@@ -162,21 +163,7 @@ class SoftDTWLoss(nn.Module):
             target: Target tensor (same shape as prediction).
 
         Returns:
-            Scalar loss value.
-
-        forward method for SoftDTWLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            prediction (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Scalar loss value."""
         # Volumetric (5-D) inputs: the Soft-DTW sequence is per-slice, so
         # fold the trailing depth axis into the batch dimension (TorchIO
         # emits [B, C, H, W, D]) and align each in-plane slice independently.
@@ -184,10 +171,7 @@ class SoftDTWLoss(nn.Module):
         # own DTW alignment. This is what lets volumetric Hilbert-Mamba arms
         # (e.g. exp_hm_08_sdtw_mamba, hdsf_mamba_unet backbone) use the loss
         # at all — the pre-2026-06 contract raised on any 5-D input.
-        if prediction.dim() == 5:
-            b, c, h, w, depth = prediction.shape
-            prediction = prediction.permute(0, 4, 1, 2, 3).reshape(b * depth, c, h, w)
-            target = target.permute(0, 4, 1, 2, 3).reshape(b * depth, c, h, w)
+        (prediction, target), _ = fold_depth_into_batch(prediction, target)
 
         # Flatten to [B, L, D] if spatial, in the declared order
         if prediction.dim() == 4:

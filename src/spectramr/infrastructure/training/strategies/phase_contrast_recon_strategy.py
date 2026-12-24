@@ -1,6 +1,7 @@
 """Phase-contrast reconstruction: undersampled velocity-encoded k-space to images and velocity.
 
-The model (``flow_kt_unrolled``) reconstructs per-encoding complex images from a
+The model (``flow_kt_unrolled``, or the solver of ``classical_recon``) reconstructs
+per-encoding complex images from a
 readout slice of k-space ``[B, C, E, T, H, W]`` with its mask and coil maps.
 Velocity is never a network output: it is decoded from the images by the physics,
 so it is in m/s by construction. This PR trains supervised, against reference
@@ -20,18 +21,20 @@ from typing import Any, ClassVar
 
 import torch
 
-from spectramr.config.schemas.enums import Regime, Task
+from spectramr.config.schemas.enums import LifecycleStage, Regime, Task
 from spectramr.infrastructure.physics.fft_ops import sense_adjoint
-from spectramr.infrastructure.training.snapshot.session import loader_compressed
 from spectramr.infrastructure.physics.signal_models.flow_encoding import (
     encoding_directions,
     phase_difference,
     wrap_phase,
 )
+from spectramr.infrastructure.training.snapshot.session import loader_compressed
 from spectramr.models.capabilities import StrategyCapabilities
+from spectramr.models.interfaces.bottleneck import scored_reconstruction
 
-from .base import BaseTrainingStrategy
-from .phase_contrast_volume_validation import FlowVolumeAccumulator
+from .base import PAST_WARMUP, BaseTrainingStrategy
+from .mixins.solve_report import SolveReportMixin
+from .phase_contrast_volume_validation import PROJECTED_SUFFIX, FlowVolumeAccumulator
 
 _LOSSES = ("phase_contrast_image_nmse", "phase_contrast_phasor")
 
@@ -50,10 +53,16 @@ def velocity_error(
     return wrap_phase(d_pred - d_ref) * venc[:, :, None, None, None] / math.pi
 
 
-class PhaseContrastReconStrategy(BaseTrainingStrategy):
+class PhaseContrastReconStrategy(SolveReportMixin, BaseTrainingStrategy):
     """Supervised reconstruction of phase-contrast cine k-space slices."""
 
+    inference_requires: ClassVar[str | None] = (
+        "Its generator requires the sampling mask and coil maps beside the k-space, "
+        "which infer does not pass."
+    )
+
     capabilities: ClassVar[StrategyCapabilities] = StrategyCapabilities(
+        paradigm="phase_contrast_recon",
         workflows=frozenset({Regime.FLOW}),
         tasks=frozenset({Task.RECONSTRUCTION, Task.PARAMETER_MAPPING}),
         emitted_metrics=frozenset(
@@ -66,17 +75,28 @@ class PhaseContrastReconStrategy(BaseTrainingStrategy):
                 "val_divergence_normalised",
                 "val_mass_conservation",
                 "val_velocity_rmse_roi_volume",
+                *(
+                    f"val_{name}{PROJECTED_SUFFIX}"
+                    for name in (
+                        "divergence_normalised",
+                        "mass_conservation",
+                        "velocity_rmse_roi_volume",
+                    )
+                ),
             }
         ),
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
     )
     inline_losses: ClassVar[frozenset[str] | None] = frozenset(_LOSSES)
+    #: Neither train_step nor validation_step runs _prepare_model_input: both feed the input as loaded.
+    prepares_model_input: ClassVar[bool] = False
     folds_image_losses: ClassVar[bool | None] = False
     # Validation assembles each subject's volume from consecutive slices; any
     # multi-process backend shards the validation loader and splits volumes.
     parallel_compat = frozenset()
 
     def _setup_strategy_specific_components(self) -> None:
-        self._verify_strategy_config(expected_modes=("phase_contrast_recon",))
+        self._verify_strategy_config()
         pc = getattr(self.config.data, "phase_contrast", None)
         if pc is None or not pc.enabled:
             raise ValueError(
@@ -104,8 +124,8 @@ class PhaseContrastReconStrategy(BaseTrainingStrategy):
                 "cannot be capped (validation.loader.num_batches / num_samples). Use "
                 "fewer validation subjects instead."
             )
-        self._weights = {name: self._get_loss_weight(name) for name in _LOSSES}
-        if self._weights["phase_contrast_image_nmse"] <= 0.0:
+        declared = {name: self._get_loss_weight(name, iteration=PAST_WARMUP) for name in _LOSSES}
+        if declared["phase_contrast_image_nmse"] <= 0.0:
             raise ValueError(
                 "losses.physics.lambda_phase_contrast_image_nmse must be > 0: the phasor "
                 "term alone can be lowered by shrinking the reconstructed image."
@@ -119,7 +139,16 @@ class PhaseContrastReconStrategy(BaseTrainingStrategy):
             "phase_contrast_image_nmse": PhaseContrastImageNMSELoss(),
             "phase_contrast_phasor": PhaseContrastPhasorLoss(),
         }
-        self._volumes = FlowVolumeAccumulator()
+        projection = self.config.validation.scoring.divergence_projection if self.config.validation else None
+        if projection is not None and self._n_dir != 3:
+            raise ValueError(
+                "validation.scoring.divergence_projection needs all three velocity components, "
+                f"and encoding_scheme {pc.encoding_scheme!r} decodes {self._n_dir}; the "
+                "divergence of a through-plane field is not defined."
+            )
+        self._volumes = FlowVolumeAccumulator(
+            None if projection is None else projection.weight_mm2
+        )
 
     def declared_metric_keys(self) -> frozenset[str]:
         return frozenset(f"loss_{name}" for name in _LOSSES)
@@ -169,7 +198,7 @@ class PhaseContrastReconStrategy(BaseTrainingStrategy):
         batch = self._resolve_legacy_batch(input_batch, kwargs)
         images, reference = self._reconstruct(batch)
         terms = self._losses(images, reference)
-        total = sum(self._weights[n] * terms[n] for n in _LOSSES)
+        total = sum(self._live_loss_weight(n) * terms[n] for n in _LOSSES)
         self._snapshot(batch, images, reference, step=int(kwargs.get("iteration", 0)))
         return {"g_total_loss": total, **{f"loss_{n}": t.detach() for n, t in terms.items()}}
 
@@ -203,7 +232,8 @@ class PhaseContrastReconStrategy(BaseTrainingStrategy):
         batch = batch_data
         self.env.generator.eval()
         with torch.no_grad():
-            images, reference = self._reconstruct(batch)
+            with scored_reconstruction():
+                images, reference = self._reconstruct(batch)
             terms = self._losses(images, reference)
             zero_filled = sense_adjoint(
                 batch.input, batch.coil_maps[:, :, None, None], batch.mask[:, None]
@@ -232,7 +262,7 @@ class PhaseContrastReconStrategy(BaseTrainingStrategy):
         self._last_visual_target = self._mid_frame(reference)
         nmse = self._loss_fns["phase_contrast_image_nmse"]
         return {
-            "val_loss": sum(self._weights[n] * terms[n] for n in _LOSSES),
+            "val_loss": sum(self._live_loss_weight(n) * terms[n] for n in _LOSSES),
             "val_image_nmse": terms["phase_contrast_image_nmse"],
             "val_zf_image_nmse": nmse(zero_filled, reference),
             "val_phasor": terms["phase_contrast_phasor"],

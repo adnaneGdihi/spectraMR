@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import pytest
 import torch
 
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
-from spectramr.models.diffusion.samplers import get_sampler, list_available
+from spectramr.models.diffusion.samplers import (
+    get_sampler,
+    list_available,
+    posterior_samplers,
+)
 from spectramr.models.diffusion.samplers.posterior_samplers import (
     DDSReconSampler,
     DDSSampler,
@@ -13,6 +18,7 @@ from spectramr.models.diffusion.samplers.posterior_samplers import (
     DynamicDPSSampler,
     PiGDMSampler,
 )
+from tests.utils.host_reads import host_reads
 
 
 def test_samplers_registered() -> None:
@@ -260,11 +266,11 @@ def test_dds_sampler_runs_short_chain() -> None:
     assert torch.isfinite(out).all()
 
 
-def test_sampler_factory_resolves_aliases() -> None:
-    """Aliases registered alongside canonical names resolve correctly."""
-    s1 = get_sampler("dps_posterior", n_steps=2)
-    s2 = get_sampler("DPSPosterior", n_steps=2)
-    assert type(s1) is type(s2)
+def test_sampler_factory_takes_only_the_exact_name() -> None:
+    """One name per sampler: the class-name spelling is no longer a second name."""
+    assert type(get_sampler("dps_posterior", n_steps=2)).__name__ == "DPSSampler"
+    with pytest.raises(KeyError, match="Unknown sampler"):
+        get_sampler("DPSPosterior", n_steps=2)
 
 
 @pytest.mark.parametrize("mode", ["adaptive_step", "ncchi"])
@@ -290,3 +296,17 @@ def test_dynamic_dps_guidance_step_independent_of_batch(mode: str) -> None:
     d8 = s._guide(xb, fwd, adj, yb, ab) - xb
     for b in range(8):
         torch.testing.assert_close(d8[b], d1[0], rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("cls", [DDSReconSampler, DynamicDPSSampler])
+def test_the_reverse_loop_reads_its_schedule_once(cls, monkeypatch) -> None:
+    """A schedule entry read per step is a host sync per step on a GPU."""
+    # The CG solver reads its own stopping test; only the loop around it is counted.
+    monkeypatch.setattr(posterior_samplers, "cg_data_consistency", lambda x0, *_a, **_k: x0)
+    y, mask = torch.randn(1, 1, 8, 8, dtype=torch.complex64), torch.ones(1, 1, 8, 8)
+
+    def run(steps: int) -> int:
+        sampler = cls(model=_ScoreModelStub(), sampling_steps=steps)
+        return host_reads(lambda: sampler.sample(y, mask))
+
+    assert run(12) == run(3)

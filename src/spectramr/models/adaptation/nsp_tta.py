@@ -57,12 +57,6 @@ class NullSpaceNetwork(nn.Module):
         in_channels: int = 2,
         hidden_channels: int = 64,
     ) -> None:
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            hidden_channels (int): Description.
-        """
         super().__init__()
 
         self.net = nn.Sequential(
@@ -108,13 +102,6 @@ class NSPTTA(nn.Module):
         hidden_channels: int = 64,
         mask: torch.Tensor | None = None,
     ) -> None:
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            hidden_channels (int): Description.
-            mask (torch.Tensor | None): Description.
-        """
         super().__init__()
 
         self.null_net = NullSpaceNetwork(in_channels, hidden_channels)

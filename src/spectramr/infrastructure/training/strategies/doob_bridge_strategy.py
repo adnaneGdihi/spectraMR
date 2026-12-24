@@ -40,9 +40,13 @@ training noise stays global/stochastic. Fixed-target (->7T) specialisation.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
+
+from spectramr.core.seed_lookup import stream_seed
+from spectramr.core.seeding import generator_from_seed
 
 from .field_guided_diffusion_strategy import make_alphas_cumprod, q_sample
 from .reconstruction import ReconstructionTrainingStrategy
@@ -89,7 +93,7 @@ def _seeded_randn(shape: tuple[int, ...], ref: torch.Tensor, seed: int | None) -
     """``randn`` like ``ref`` (device/dtype), from a fixed generator when ``seed`` is set."""
     if seed is None:
         return torch.randn(shape, device=ref.device, dtype=ref.dtype)
-    g = torch.Generator(device=ref.device).manual_seed(int(seed))
+    g = generator_from_seed(seed, ref.device)
     return torch.randn(shape, generator=g, device=ref.device, dtype=ref.dtype)
 
 
@@ -156,15 +160,15 @@ def doob_h_transform_sample(
     a_t0 = alphas_cumprod[t0]
     x = a_t0.sqrt() * source + (1.0 - a_t0).sqrt() * _seeded_randn(source.shape, source, seed)
     use_anchor = int(anchor_scale) >= 2  # 0/1 = off (no low-pass / trivial whole-image swap)
-    idx = torch.linspace(t0, 0, n, device=source.device).round().long()
+    idx = torch.linspace(t0, 0, n, device=source.device).round().long().tolist()
     for i in range(n):
-        t = int(idx[i])
+        t = idx[i]
         a_t = alphas_cumprod[t]
         t_b = torch.full((x.shape[0],), t, device=x.device, dtype=torch.long)
         eps = h_scale * model(x, timesteps=t_b)  # h_scale scales the 7T-marginal score
         x0_hat = ((x - (1.0 - a_t).sqrt() * eps) / a_t.sqrt().clamp_min(1e-3)).clamp(-1.0, 2.0)
         if i < n - 1:
-            a_next = alphas_cumprod[int(idx[i + 1])]
+            a_next = alphas_cumprod[idx[i + 1]]
             sigma = (
                 eta
                 * ((1.0 - a_next) / (1.0 - a_t)).clamp_min(0.0).sqrt()
@@ -213,9 +217,9 @@ def doob_residual_sample(
     # zero-residual SDEdit init: r_t0 = sqrt(a_t0)*0 + sqrt(1-a_t0)*noise
     x = (1.0 - a_t0).sqrt() * _seeded_randn(source.shape, source, seed)
     use_anchor = int(anchor_scale) >= 2  # 0/1 = off (no residual low-freq zeroing)
-    idx = torch.linspace(t0, 0, n, device=source.device).round().long()
+    idx = torch.linspace(t0, 0, n, device=source.device).round().long().tolist()
     for i in range(n):
-        t = int(idx[i])
+        t = idx[i]
         a_t = alphas_cumprod[t]
         t_b = torch.full((x.shape[0],), t, device=x.device, dtype=torch.long)
         eps = h_scale * model(x, timesteps=t_b, cond_image=source)  # source-conditioned score
@@ -223,7 +227,7 @@ def doob_residual_sample(
         if use_anchor:  # residual-space ILVR: zero the residual low-freq -> output low-freq==source
             r0_hat = r0_hat - _ilvr_lowpass(r0_hat, int(anchor_scale))
         if i < n - 1:
-            a_next = alphas_cumprod[int(idx[i + 1])]
+            a_next = alphas_cumprod[idx[i + 1]]
             sigma = (
                 eta
                 * ((1.0 - a_next) / (1.0 - a_t)).clamp_min(0.0).sqrt()
@@ -240,12 +244,18 @@ def doob_residual_sample(
 class DoobBridgeStrategy(ReconstructionTrainingStrategy):
     """Train the 7T marginal score; sample the Doob h-transform bridge (B-1.10)."""
 
+    reads_raw_batch_target = True
+
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities, paradigm="doob_bridge", workflows=None
+    )
+
     #: Loss ownership (mrixfields review 2026-09-03): computes its objective inline and folds NOTHING else: any other declared image loss is a decoy.
     inline_losses: ClassVar[frozenset[str] | None] = frozenset()
     folds_image_losses: ClassVar[bool | None] = False
 
     def _setup_strategy_specific_components(self) -> None:
-        self._verify_strategy_config(expected_modes=("doob_bridge", "reconstruction"))
+        self._verify_strategy_config()
         if getattr(self, "logging_service", None):
             self._log_config_features(self.logging_service)
         cfg = getattr(self.config.training, "doob_bridge", None)
@@ -255,7 +265,7 @@ class DoobBridgeStrategy(ReconstructionTrainingStrategy):
         self._db_strength = float(getattr(cfg, "strength", 0.6)) if cfg else 0.6
         self._db_h_scale = float(getattr(cfg, "h_scale", 1.0)) if cfg else 1.0
         self._db_eta = float(getattr(cfg, "eta", 0.0)) if cfg else 0.0
-        self._db_val_seed = int(getattr(cfg, "val_seed", 0)) if cfg else 0
+        self._db_val_seed = stream_seed("validation_draw", "doob_bridge", 0)
         self._db_anchor_scale = int(getattr(cfg, "anchor_scale", 0)) if cfg else 0
         # Residual mode: predict the source->7T residual, source-conditioned (needs the
         # doob_residual_score_unet, which consumes cond_image); False = unconditional bridge.

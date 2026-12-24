@@ -16,13 +16,6 @@ class LayerNorm32(nn.LayerNorm):
         self,
         x: torch.Tensor,
     ) -> torch.Tensor:  # type: ignore[override]
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         return super().forward(x.float()).type(x.dtype)
 
 
@@ -33,13 +26,6 @@ class GroupNorm32(nn.GroupNorm):
         self,
         x: torch.Tensor,
     ) -> torch.Tensor:  # type: ignore[override]
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         return super().forward(x.float()).type(x.dtype)
 
 
@@ -50,13 +36,6 @@ class ChannelLayerNorm32(LayerNorm32):
         self,
         x: torch.Tensor,
     ) -> torch.Tensor:  # type: ignore[override]
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         dim = x.dim()
         x_permuted = x.permute(0, *range(2, dim), 1).contiguous()
         normed = super().forward(x_permuted)

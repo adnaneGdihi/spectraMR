@@ -200,19 +200,6 @@ class _ComplexConvBlock(nn.Module):
         self.act = ComplexReLU()
 
     def forward(self, real: torch.Tensor, imag: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """forward method for _ComplexConvBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            real (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            imag (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         real, imag = self.conv(real, imag)
         real, imag = self.norm(real, imag)
         real, imag = self.act(real, imag)
@@ -234,7 +221,7 @@ class KSpacePhaseRampConjugator(_KSpaceMixin, IGenerator, nn.Module):
 
     .. math::
 
-        \mathcal{O}_{mot}(Y) = Y(k) \odot \exp(+i 2\pi k \cdot \Delta r)
+        \mathcal{O}_{\mathrm{motion}}(Y) = Y(k) \odot \exp(+i 2\pi k \cdot \Delta r)
 
     Uses complex-valued convolutions throughout to preserve phase structure.
     The ``_KSpaceMarkerIsolator`` extracts the marker's frequency spectrum
@@ -251,7 +238,6 @@ class KSpacePhaseRampConjugator(_KSpaceMixin, IGenerator, nn.Module):
         self,
         in_channels: int = 2,
         out_channels: int = 2,
-        **kwargs: Any,
     ) -> None:
         super().__init__()
         ch = in_channels // 2 if in_channels > 1 else 1
@@ -271,18 +257,6 @@ class KSpacePhaseRampConjugator(_KSpaceMixin, IGenerator, nn.Module):
         return "kspace_phase_ramp"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for KSpacePhaseRampConjugator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x_real, x_imag = _to_ri(x)
         B, C, H, W = x_real.shape
 
@@ -366,13 +340,13 @@ class MTFDeApodizationOperator(_KSpaceMixin, IGenerator, nn.Module):
         in_channels: int = 2,
         out_channels: int = 2,
         lambda_noise: float = 0.01,
-        **kwargs: Any,
+        use_marker: bool = True,
     ) -> None:
         super().__init__()
         # use_marker=False forces the no-MTF-estimate path (no de-apodization —
         # the model already passes k-space through when ``marker_prior is None``)
         # → paired baseline is one config knob (pitfall #17).
-        self.use_marker = bool(kwargs.get("use_marker", True))
+        self.use_marker = bool(use_marker)
         # zero-init residual ⇒ identity at init by design (learns the residual);
         # opt out of the Tier-2 identity-collapse FP (other probe checks apply).
         self.synthetic_forward_probe_skip = {"identity_collapse"}
@@ -399,18 +373,6 @@ class MTFDeApodizationOperator(_KSpaceMixin, IGenerator, nn.Module):
         return "mtf_deapodization"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for MTFDeApodizationOperator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x_real, x_imag = _to_ri(x)
 
         # 1. Isolate marker k-space for MTF estimation
@@ -485,7 +447,6 @@ class PhaseNavigatorLock(_KSpaceMixin, IGenerator, nn.Module):
         self,
         in_channels: int = 2,
         out_channels: int = 2,
-        **kwargs: Any,
     ) -> None:
         super().__init__()
         ch = in_channels // 2 if in_channels > 1 else 1
@@ -507,18 +468,6 @@ class PhaseNavigatorLock(_KSpaceMixin, IGenerator, nn.Module):
         return "phase_navigator_lock"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for PhaseNavigatorLock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x_real, x_imag = _to_ri(x)
         B, C, H, W = x_real.shape
 
@@ -584,13 +533,13 @@ class MarkerGRAPPAConvolution(_KSpaceMixin, IGenerator, nn.Module):
         in_channels: int = 2,
         out_channels: int = 2,
         kernel_size: int = 5,
-        **kwargs: Any,
+        use_marker: bool = True,
     ) -> None:
         super().__init__()
         # use_marker=False forces the native-calibration path (no marker ACS —
         # the model already uses the input k-space when ``marker_prior is None``)
         # → paired baseline is one config knob (pitfall #17).
-        self.use_marker = bool(kwargs.get("use_marker", True))
+        self.use_marker = bool(use_marker)
         # zero-init residual ⇒ identity at init by design (learns the residual);
         # opt out of the Tier-2 identity-collapse FP (other probe checks apply).
         self.synthetic_forward_probe_skip = {"identity_collapse"}
@@ -622,18 +571,6 @@ class MarkerGRAPPAConvolution(_KSpaceMixin, IGenerator, nn.Module):
         return "marker_grappa_conv"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for MarkerGRAPPAConvolution.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x_real, x_imag = _to_ri(x)
 
         # 1. Isolate marker for calibration target
@@ -696,7 +633,6 @@ class DifferentiableTrajectoryOptimizer(_KSpaceMixin, IGenerator, nn.Module):
         in_channels: int = 2,
         out_channels: int = 2,
         hidden_dim: int = 64,
-        **kwargs: Any,
     ) -> None:
         super().__init__()
         ch = in_channels // 2 if in_channels > 1 else 1
@@ -727,18 +663,6 @@ class DifferentiableTrajectoryOptimizer(_KSpaceMixin, IGenerator, nn.Module):
         return "diff_trajectory_opt"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for DifferentiableTrajectoryOptimizer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x_real, x_imag = _to_ri(x)
         B, C, H, W = x_real.shape
         alpha = self.correction_gate.sigmoid()

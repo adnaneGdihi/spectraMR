@@ -14,9 +14,6 @@ from spectramr.infrastructure.physics.degradations import (
     apply_degradation,
     slice_capable_degradations,
 )
-from spectramr.infrastructure.physics.degradations.catalogue.multislice_common import (
-    slab_coverage,
-)
 
 M = AcquisitionMode
 AXES = {
@@ -61,15 +58,6 @@ def test_an_excluded_mode_raises_with_its_reason(name, mode, text):
 def test_the_four_are_among_the_volume_only_axes():
     # The exact volume-only set is pinned once, by the golden gate's exemption check.
     assert set(AXES) <= set(DEGRADATION_REGISTRY) - set(slice_capable_degradations())
-
-
-def test_slab_coverage_is_the_voxel_fraction_inside_the_moved_slab():
-    zero = slab_coverage(torch.zeros(1, 1, 1, 1, 1), 6)
-    assert torch.equal(zero, torch.ones_like(zero))
-    up = slab_coverage(torch.full((1, 1, 1, 1, 1), 1.25), 6).flatten()
-    assert up.tolist() == pytest.approx([0.0, 0.75, 1, 1, 1, 1])
-    down = slab_coverage(torch.full((1, 1, 1, 1, 1), -0.5), 6).flatten()
-    assert down.tolist() == pytest.approx([1, 1, 1, 1, 1, 0.5])
 
 
 @pytest.mark.parametrize(("name", "modes"), AXES.items())

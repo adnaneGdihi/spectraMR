@@ -27,6 +27,8 @@ import torch
 
 from spectramr.core.metrics.meta_evaluation.blackwell.order import RelationGraph
 from spectramr.core.metrics.meta_evaluation.blackwell.relations import RelationCatalogue
+from spectramr.core.seed_lookup import fixed_seed
+from spectramr.core.seeding import generator_from_seed
 from spectramr.infrastructure.physics.degradations.registry import apply_degradation
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
 
@@ -58,11 +60,11 @@ class NuisanceExperiment:
 
 def probe_unitary(code: str, theta: float, seed: int, shape: tuple[int, int]) -> torch.Tensor:
     """The complex unit-modulus transfer of ``code``, or raise if it is not one."""
-    gen = torch.Generator().manual_seed(4321)
+    gen = generator_from_seed(fixed_seed("catalogue_nuisance"))
     x1, x2 = (torch.randn((1, 1, *shape), dtype=torch.complex64, generator=gen) for _ in "ab")
 
     def op(x: torch.Tensor) -> torch.Tensor:
-        return apply_degradation(code, x, theta, seed=seed)
+        return apply_degradation(code, x, theta, seed)
 
     y1, y2, y12 = op(x1), op(x2), op(x1 + x2)
     h1 = (fft2c(y1) / fft2c(x1))[0, 0].to(torch.complex128)
@@ -96,7 +98,7 @@ class NuisanceRealiser:
         if key not in self._checked:
             probe_unitary(exp.code, exp.severity, seed, key[3])
             self._checked.add(key)
-        y = apply_degradation(exp.code, x[None, None].to(torch.complex64), exp.severity, seed=seed)
+        y = apply_degradation(exp.code, x[None, None].to(torch.complex64), exp.severity, seed)
         return fft2c(y[0, 0])
 
     def __call__(

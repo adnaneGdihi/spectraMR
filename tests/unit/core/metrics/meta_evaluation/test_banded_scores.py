@@ -12,6 +12,7 @@ from spectramr.core.metrics.meta_evaluation.banded_composite import (
 from spectramr.core.metrics.meta_evaluation.banded_leaderboard import banded_leaderboard
 from spectramr.core.metrics.meta_evaluation.banded_scores import cell_stats, reduce_scores
 from spectramr.core.metrics.meta_evaluation.damage import DAMAGE_BANDS
+from tests.utils.repo_scripts import importorskip
 
 tiered_ranks = pytest.importorskip("scripts.sim2rank.strata_report").tiered_ranks
 
@@ -102,6 +103,7 @@ def test_discriminability_threshold_is_z_root2_floors() -> None:
 def test_null_hit_rate_of_a_flat_metric_at_k3_is_controlled() -> None:
     # One-sided: a step counts only when the oriented metric rises past z·√2 floors, so the
     # baseline for a flat metric with a known sigma is Phi(-2) = 0.023 at z = 2.
+    importorskip("scripts.sim2rank.response_floor")
     from scripts.sim2rank.response_floor import axis_response_floor
 
     rng = np.random.default_rng(1)

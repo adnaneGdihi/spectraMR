@@ -38,20 +38,7 @@ class LatentInputWrapper(nn.Module, IGenerator, metaclass=ModuleABCMeta):
             z: Latent vector [N, latent_dim]
 
         Returns:
-            Reconstructed output [N, C, H, W]
-
-        forward method for LatentInputWrapper.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            z (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Reconstructed output [N, C, H, W]"""
         return self.model.decode(z)
 
     def generate(self, z: torch.Tensor) -> torch.Tensor:

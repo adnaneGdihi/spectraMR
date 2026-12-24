@@ -21,7 +21,6 @@ from spectramr.infrastructure.physics.degradations.families import (
 from spectramr.infrastructure.physics.degradations.slice2d.fields import (
     _delegate_b0,
     _delegate_b0_geometric,
-    _delegate_chemical_shift,
     _delegate_magic_angle,
     degrade_bias_field,
     degrade_coil_sensitivity_miscal,
@@ -29,6 +28,9 @@ from spectramr.infrastructure.physics.degradations.slice2d.fields import (
 )
 from spectramr.infrastructure.physics.degradations.slice2d.kspace_phase import (
     degrade_concomitant_phase,
+)
+from spectramr.infrastructure.physics.degradations.slice2d.native_kernels import (
+    degrade_chemical_shift,
 )
 from spectramr.infrastructure.physics.degradations.spec import ActivationGate, Realisation
 from spectramr.infrastructure.physics.degradations.volume.fields_b0 import (
@@ -127,7 +129,7 @@ ENTRIES = (
         code="D16",
         name="chemical_shift",
         family="field",
-        fn=_delegate_chemical_shift,
+        fn=degrade_chemical_shift,
         description="Chemical shift (delegated)",
         severity=SeveritySpec(
             (_P(
@@ -143,8 +145,8 @@ ENTRIES = (
         affects=BOTH,
         origin=ArtifactOrigin.ACQUISITION,
         modes={
-            MS: exact(_delegate_chemical_shift, volume_kwargs=_FAT_MAP),
-            VOL: exact(_delegate_chemical_shift, volume_kwargs=_FAT_MAP),
+            MS: exact(degrade_chemical_shift, volume_kwargs=_FAT_MAP),
+            VOL: exact(degrade_chemical_shift, volume_kwargs=_FAT_MAP),
         },
         condition=chemical_shift_condition,
         active_when=frozenset({ActivationGate.FAT_PRESENT}),

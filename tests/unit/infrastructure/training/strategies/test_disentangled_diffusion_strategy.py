@@ -8,10 +8,13 @@ mixin's generic metric-only ``validation_step``, leaving the DDPM sampling
 logic permanently unreachable.
 """
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import torch
 
+from spectramr.config.schemas.training.disentangled_diffusion import DisentangledDiffusionConfigSchema
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.disentangled_diffusion_strategy import (
     DisentangledDiffusionStrategy,
 )
@@ -20,41 +23,27 @@ from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
 )
 
 
-def _make_strategy() -> DisentangledDiffusionStrategy:
-    """Build a DisentangledDiffusionStrategy without the heavy base ``__init__``.
+class _Gen(torch.nn.Module):
+    n_steps = 4
+    out_channels = 1
 
-    ``object.__new__`` skips ``BaseTrainingStrategy.__init__`` (which needs a DI
-    container / real models); we wire only the attributes ``validation_step``
-    touches.
-    """
+    def forward(self, x, timesteps=None, **kwargs):
+        return torch.zeros_like(x)
+
+
+def _make_strategy() -> DisentangledDiffusionStrategy:
+    """Build the strategy without the heavy base ``__init__``."""
     strategy = object.__new__(DisentangledDiffusionStrategy)
     strategy.device = torch.device("cpu")
-
-    # Generator: tracks ddpm_sample invocation and returns a tissue dict.
-    generator = MagicMock()
-    # A bare module: unwrap_model must stop here, not descend into an auto-created mock child.
-    for attr in ("module", "_orig_mod", "_fsdp_wrapped_module", "_checkpoint_wrapped_module"):
-        setattr(generator, attr, None)
-    generator.tissue_channels = 6
-    generator.ddpm_sample = MagicMock(
-        return_value={"rho": torch.zeros(2, 6, 8, 8)}
-    )
-
     env = MagicMock()
-    env.generator = generator
+    env.generator = _Gen()
     env.losses = {}
     strategy.env = env
-
-    # Bloch layer maps the tissue dict back to an image matching the target.
-    strategy._bloch_layer = MagicMock(return_value=torch.zeros(2, 1, 8, 8))
-
-    # Loss computer returns a scalar-bearing object with ``.total``.
+    strategy.config = SimpleNamespace(validation=None)
     loss_computer = MagicMock()
-    loss_computer.compute = MagicMock(
-        return_value=MagicMock(total=torch.tensor(0.25))
-    )
+    loss_computer.compute = MagicMock(return_value=MagicMock(total=torch.tensor(0.25)))
     strategy.loss_computer = loss_computer
-
+    strategy.loop_state = LoopState(iteration=0)
     return strategy
 
 
@@ -76,51 +65,122 @@ def test_validation_step_is_the_public_name():
     )
 
 
-def test_validation_step_reaches_ddpm_sampling():
-    """SGV-001: calling ``validation_step`` reaches the DDPM sampling path."""
+def test_validation_samples_with_the_registered_model_and_scores_it():
     strategy = _make_strategy()
-    batch = {
-        "input": torch.zeros(2, 1, 8, 8),
-        "target": torch.zeros(2, 1, 8, 8),
-    }
-
+    batch = {"input": torch.zeros(2, 1, 8, 8), "target": torch.zeros(2, 1, 8, 8)}
     metrics = strategy.validation_step(batch)
-
-    strategy.env.generator.ddpm_sample.assert_called_once()
-    strategy._bloch_layer.assert_called_once()
+    pred = strategy.loss_computer.compute.call_args.kwargs["pred"]
+    assert pred.shape == (2, 1, 8, 8)
     assert "val_mse" in metrics
     assert "val_psnr" in metrics
 
 
-def test_compute_losses_impl_uses_live_loop_iteration() -> None:
-    """Regression (2026-07-01): ``_compute_losses_impl`` must forward the LIVE
-    ``loop_state.iteration`` to ``compute_generator_loss`` — NOT the old
-    ``kwargs.get("step", 0)``, which read a key the training loop never sets and
-    so forced iteration=0 every step, firing the Bloch-DC throttle
-    (``iteration % _bloch_dc_interval == 0``) on every step instead of every N.
-    """
-    from spectramr.infrastructure.training.loop_state import LoopState
+def test_validation_loss_is_weighted_at_the_live_iteration():
+    """A loss warmup gates on the iteration, so a defaulted 0 would hold it closed."""
+    strategy = _make_strategy()
+    strategy.loop_state = LoopState(iteration=1234)
+    strategy.validation_step({"input": torch.zeros(2, 1, 8, 8)})
+    compute = vars(strategy)["loss_computer"].compute
+    assert compute.call_args.kwargs["iteration"] == 1234
+
+
+def test_validation_sampling_noise_is_fixed_per_batch():
+    """Two passes over one batch must draw the same chain noise."""
+    strategy = _make_strategy()
+    preds = []
+    strategy.loss_computer.compute = lambda **kw: (
+        preds.append(kw["pred"]) or MagicMock(total=torch.tensor(0.25))
+    )
+    batch = {"input": torch.zeros(2, 1, 8, 8), "target": torch.zeros(2, 1, 8, 8)}
+    torch.manual_seed(1)
+    strategy.validation_step(batch, batch_idx=2)
+    torch.manual_seed(2)
+    strategy.validation_step(batch, batch_idx=2)
+    strategy.validation_step(batch, batch_idx=3)
+    assert torch.equal(preds[0], preds[1])
+    assert not torch.equal(preds[0], preds[2])
+
+
+def test_bloch_dc_lambda_raises_for_an_image_space_generator():
+    import pytest
 
     strategy = object.__new__(DisentangledDiffusionStrategy)
     strategy.device = torch.device("cpu")
-    strategy.loop_state = LoopState(iteration=7)
+    strategy.config = MagicMock()
+    strategy.config.training.disentangled_diffusion = DisentangledDiffusionConfigSchema(
+        lambda_bloch_dc=0.1
+    )
+    with pytest.raises(ValueError, match="tissue maps"):
+        DisentangledDiffusionStrategy._setup_strategy_specific_components(strategy)
 
-    captured: dict[str, object] = {}
 
-    def _capture(batch: object, **kwargs: object) -> MagicMock:
-        captured["iteration"] = kwargs.get("iteration")
-        result = MagicMock()
-        result.losses = {}
-        result.g_total_loss = torch.zeros(())
-        return result
+class _PerfectEps(torch.nn.Module):
+    """Predicts the exact eps of x_t = sqrt(ab) x + sqrt(1-ab) eps for one fixed clean image."""
 
-    strategy.compute_generator_loss = _capture
+    n_steps = 20
+    out_channels = 1
 
-    inp = torch.zeros(2, 1, 8, 8)
-    tgt = torch.zeros(2, 1, 8, 8)
-    # A bogus ``step`` kwarg must be IGNORED in favour of the loop_state seam.
-    strategy._compute_losses_impl(
-        input_batch=inp, target_batch=tgt, epoch=0, step=999
+    def __init__(self, clean: torch.Tensor, alphas_cumprod: torch.Tensor) -> None:
+        super().__init__()
+        self.clean, self.ab, self.calls = clean, alphas_cumprod, 0
+
+    def forward(self, x, timesteps=None, **kwargs):
+        self.calls += 1
+        ab = self.ab[timesteps].view(-1, 1, 1, 1)
+        return (x - ab.sqrt() * self.clean) / (1.0 - ab).sqrt()
+
+
+def test_validation_denoises_the_input_training_fits_and_honours_the_declared_steps():
+    from spectramr.data.batch_types import BatchAdapter
+
+    strategy = _make_strategy()
+    _, _, ab = strategy._schedule(_PerfectEps.n_steps)
+    x = torch.randn(2, 1, 8, 8)
+    gen = _PerfectEps(x, ab)
+    strategy.env.generator = gen
+    strategy.config = SimpleNamespace(
+        validation=SimpleNamespace(sampling=SimpleNamespace(steps=3))
+    )
+    seen = {}
+    strategy.loss_computer.compute = lambda **kw: (
+        seen.update(kw) or MagicMock(total=torch.tensor(0.0))
+    )
+    other = torch.randn(2, 1, 8, 8)
+    batch = BatchAdapter.from_dict({"input": x, "target": other})
+    strategy.validation_step(batch, batch_idx=0)
+    assert gen.calls == 3
+    torch.testing.assert_close(seen["pred"], x, atol=1e-3, rtol=1e-3)
+    assert torch.equal(seen["target"], x)
+
+
+def test_omitted_block_defaults_the_weights():
+    strategy = object.__new__(DisentangledDiffusionStrategy)
+    strategy.device = torch.device("cpu")
+    strategy.config = MagicMock()
+    strategy.config.training.disentangled_diffusion = None
+    DisentangledDiffusionStrategy._setup_strategy_specific_components(strategy)
+    assert (strategy._lambda_bloch_dc, strategy._lambda_noise) == (0.0, 1.0)
+
+
+def _setup_noise_criterion(monkeypatch, block):
+    from spectramr.infrastructure.training.strategies import (
+        disentangled_diffusion_strategy as mod,
     )
 
-    assert captured["iteration"] == 7, "must read loop_state.iteration, not 0 or step"
+    monkeypatch.setattr(mod.BaseTrainingStrategy, "_setup_strategy_specific_components", lambda s: None)
+    monkeypatch.setattr(mod, "UnifiedReconstructionLossComputer", lambda **kw: None)
+    s = object.__new__(DisentangledDiffusionStrategy)
+    s.device = torch.device("cpu")
+    s.config = SimpleNamespace(training=SimpleNamespace(disentangled_diffusion=block))
+    s._setup_strategy_specific_components()
+    return s._noise_criterion
+
+
+def test_noise_reduction_reaches_the_built_criterion(monkeypatch):
+    a, b = torch.zeros(2, 3), torch.ones(2, 3)
+    default = _setup_noise_criterion(monkeypatch, None)
+    assert default.reduction == "mean" and default(a, b).item() == 1.0
+    summed = _setup_noise_criterion(
+        monkeypatch, DisentangledDiffusionConfigSchema(noise_reduction="sum")
+    )
+    assert summed.reduction == "sum" and summed(a, b).item() == 6.0

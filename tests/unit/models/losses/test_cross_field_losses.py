@@ -68,7 +68,6 @@ def test_losses_reachable_via_framework_create_loss() -> None:
 
     assert isinstance(create_loss("latent_cycle"), LatentCycleLoss)
     assert isinstance(create_loss("field_flow_velocity"), FieldFlowVelocityLoss)
-    assert isinstance(create_loss("field_flow"), FieldFlowVelocityLoss)  # alias
 
 
 # --- idea 4.2 cocycle-consistent unified operator losses ---------------------

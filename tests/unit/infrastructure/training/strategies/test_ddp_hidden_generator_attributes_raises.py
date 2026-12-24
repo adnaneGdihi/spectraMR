@@ -43,13 +43,6 @@ class _PadNet(_Linear):
         return torch.zeros(x.shape[0], 3, *x.shape[-2:])
 
 
-class _DiffNet(_Linear):
-    n_steps = 10
-
-    def bloch(self, x):
-        return x
-
-
 class _VAENet(_Linear):
     def encode_content(self, x):
         return x
@@ -57,9 +50,10 @@ class _VAENet(_Linear):
     def decode(self, z, phys):
         return z
 
-    def forward(self, x, phys):
+    def forward(self, x, phys, return_content=False):
         y = self.conv(x)
-        return y, torch.zeros(x.shape[0], 2), torch.zeros(x.shape[0], 2)
+        out = (y, torch.zeros(x.shape[0], 2), torch.zeros(x.shape[0], 2))
+        return (*out, x) if return_content else out
 
 
 class _CoordNet(_Linear):
@@ -106,29 +100,6 @@ def _check_padnet_predict_q_maps_refuses_wrapper(rank: int) -> None:
     x = torch.randn(1, 1, 4, 4)
     with pytest.raises(ConfigurationError, match="outside the wrapped forward"):
         s._compute_losses_impl(x, x, 0, batch={"tr": 1.0, "te": 0.01})
-
-
-def _check_disentangled_bloch_refuses_wrapper(rank: int) -> None:
-    import torch.nn.functional as F
-
-    from spectramr.domain.exceptions import ConfigurationError
-    from spectramr.infrastructure.training.strategies.disentangled_diffusion_strategy import (
-        DisentangledDiffusionStrategy,
-    )
-
-    s = object.__new__(DisentangledDiffusionStrategy)
-    s.config = _DDP_CONFIG
-    s.device = torch.device("cpu")
-    s.env = SimpleNamespace(generator=_ddp(_DiffNet()), losses={})
-    s._declare_model_input = lambda *a, **k: None
-    s._noise_criterion = F.mse_loss
-    s._lambda_noise = 1.0
-    s._lambda_bloch_dc = 1.0
-    s._bloch_dc_interval = 1
-    s.loss_computer = SimpleNamespace(compute=lambda **k: SimpleNamespace(total=torch.tensor(0.5)))
-    x = torch.rand(1, 1, 4, 4)
-    with pytest.raises(ConfigurationError, match="outside the wrapped forward"):
-        s.compute_generator_loss({"input": x}, iteration=0)
 
 
 def _check_disentangled_vae_refuses_wrapper(rank: int) -> None:
@@ -186,7 +157,6 @@ def _check_cross_contrast_contrast_idx_gated_by_inner(rank: int) -> None:
 
 SCENARIOS = {
     "padnet_predict_q_maps": _check_padnet_predict_q_maps_refuses_wrapper,
-    "disentangled_bloch": _check_disentangled_bloch_refuses_wrapper,
     "disentangled_vae": _check_disentangled_vae_refuses_wrapper,
     "physics_coordinates": _check_physics_coordinate_sampling_reaches_wrapper,
     "dtn2s_declaration": _check_dtn2s_backbone_declaration_seen_through_ddp,
@@ -213,10 +183,6 @@ def _spawn(scenario: str) -> None:
 
 def test_padnet_predict_q_maps_refuses_ddp() -> None:
     _spawn("padnet_predict_q_maps")
-
-
-def test_disentangled_bloch_refuses_ddp() -> None:
-    _spawn("disentangled_bloch")
 
 
 def test_disentangled_vae_refuses_ddp() -> None:

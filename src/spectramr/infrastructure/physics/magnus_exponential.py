@@ -36,7 +36,7 @@ Design notes
 References
 ----------
 W. Magnus, "On the exponential solution of differential equations for a
-linear operator," *Commun. Pure Appl. Math.*, 7(4), 1954.
+linear operator," *Communications on Pure and Applied Mathematics*, 7(4), 1954.
 
 S. Blanes, F. Casas, J. A. Oteo, J. Ros, "The Magnus expansion and some
 of its applications," *Phys. Rep.*, 470(5-6), 2009.
@@ -201,14 +201,24 @@ def bch_two_term(x: LinearOperator, y: LinearOperator, order: int) -> LinearOper
             f"bch_order must be one of {SUPPORTED_BCH_ORDERS}, got {order!r}. "
             "Higher orders are not implemented."
         )
-    z = x + y
-    if order >= 2:
-        z = z + commutator(x, y).scaled(0.5)
-    if order >= 3:
-        xxy = commutator(x, commutator(x, y))
-        yyx = commutator(y, commutator(y, x))
-        z = z + (xxy + yyx).scaled(1.0 / 12.0)
-    return z
+
+    def series(x: _Matvec, y: _Matvec, v: torch.Tensor) -> torch.Tensor:
+        # x(v) and y(v) are shared: applying each term separately costs a third fold per level.
+        xv, yv = x(v), y(v)
+        z = xv + yv
+        if order >= 2:
+            bracket = x(yv) - y(xv)
+            z = z + 0.5 * bracket
+        if order >= 3:
+            d = yv - xv
+            z = z + (x(bracket + y(d)) - y(bracket + x(d))) / 12.0
+        return z
+
+    return LinearOperator(
+        lambda v: series(x, y, v),
+        lambda v: series(y.adjoint, x.adjoint, v),  # Z(X, Y)^H = Z(Y^H, X^H)
+        name=f"bch{order}({x.name},{y.name})",
+    )
 
 
 def assemble_omega(

@@ -8,7 +8,7 @@ import pytest
 import torch
 import torch.nn as nn
 
-from spectramr.infrastructure.physics.digital_twin_simulator import DigitalTwinSimulator
+from spectramr.infrastructure.physics.digital_twin.simulator import DigitalTwinSimulator
 from spectramr.infrastructure.training.strategies.ood_acceleration_readout import (
     ood_acceleration_readout,
     ood_accelerations,
@@ -41,6 +41,8 @@ def _admm(rng):
         snr_range=(100.0, 100.0),
         enable_undersampling=True,
         acceleration=4.0,
+        mask_axis="phase",
+        phase_encode_axis=-2,
     )
     s.config = SimpleNamespace(
         physics=SimpleNamespace(
@@ -54,14 +56,13 @@ def test_ood_readout_scores_every_rung_on_the_real_twin_and_restores_it() -> Non
     strategy = _admm([16.0])
     target = torch.complex(torch.randn(2, 1, 32, 32), torch.randn(2, 1, 32, 32))
     with torch.no_grad():
-        scored = strategy._score_at_current_twin(target, cache_visuals=True)
+        scored = strategy._score_at_current_twin(target)
         out = ood_acceleration_readout(
             strategy.simulator,
             ood_accelerations(strategy.config),
-            lambda: strategy._score_at_current_twin(target, cache_visuals=False),
+            lambda: strategy._score_at_current_twin(target),
         )
     assert set(scored) == {"val_psnr"}
-    assert strategy._last_visual_pred is not None
     assert set(out) == {"val_ood_16x_psnr", "val_ood_accelerations"}
     assert out["val_ood_accelerations"] == 1.0 and torch.isfinite(
         torch.tensor(out["val_ood_16x_psnr"])
@@ -247,11 +248,106 @@ def test_g_factor_is_measured_from_target_coil_maps_at_the_twin_rate() -> None:
     """Reachability: the real computer's g_factor receives maps + R from the strategy."""
     strategy = _admm_scoring_g_factor(2.0)
     with torch.no_grad():
-        scores = strategy._score_at_current_twin(_coil_target(), cache_visuals=False)
+        scores = strategy._score_at_current_twin(_coil_target())
     assert torch.isfinite(torch.tensor(scores["g_factor"])) and scores["g_factor"] > 1.0
 
 
 def test_g_factor_at_a_rate_above_the_coil_count_raises() -> None:
     strategy = _admm_scoring_g_factor(6.0)
     with torch.no_grad(), pytest.raises(ValueError, match="underdetermined"):
-        strategy._score_at_current_twin(_coil_target(), cache_visuals=False)
+        strategy._score_at_current_twin(_coil_target())
+
+
+def test_the_admm_loss_converts_a_kspace_target_itself() -> None:
+    def cfg(dataset_type):
+        return SimpleNamespace(data=SimpleNamespace(dataset_type=dataset_type))
+
+    assert ConcreteVFADMMStrategy.converts_loader_target(cfg("kspace"))
+    assert not ConcreteVFADMMStrategy.converts_loader_target(cfg("nifti_paired"))
+
+    def image_mode():
+        return SimpleNamespace(
+            data=SimpleNamespace(
+                dataset_type="kspace", coils=SimpleNamespace(processing_mode="rss_image")
+            )
+        )
+
+    assert not ConcreteVFADMMStrategy.converts_loader_target(image_mode())
+
+
+def test_the_strategy_declares_the_context_metrics_it_routes() -> None:
+    """The audit reads this; it must match what ``_score_at_current_twin`` supplies."""
+    assert ConcreteVFADMMStrategy.routes_context_metric("g_factor")
+    assert not ConcreteVFADMMStrategy.routes_context_metric("sense_psnr")
+
+
+def test_validation_scores_a_phase_metric_instead_of_dropping_the_set(monkeypatch) -> None:
+    """A declared kspace_error used to raise PhaseBlindInputError and leave only val_psnr."""
+    from spectramr.core.metrics.computer import create_validation_metrics_computer
+
+    strategy = _admm(None)
+    computer = create_validation_metrics_computer(["psnr", "kspace_error"], device="cpu")
+    monkeypatch.setattr(type(strategy), "validation_metrics_computer", computer, raising=False)
+    target = torch.complex(torch.randn(1, 1, 32, 32), torch.randn(1, 1, 32, 32))
+    with torch.no_grad():
+        scores = strategy._score_at_current_twin(target)
+    assert {"val_psnr", "kspace_error"} <= set(scores)
+
+
+def test_a_failing_validation_computer_raises_not_val_psnr_alone(monkeypatch) -> None:
+    from spectramr.core.metrics.computer import create_validation_metrics_computer
+
+    class _Broken:
+        config = create_validation_metrics_computer(["psnr"], device="cpu").config
+
+        def compute(self, *_args, **_kwargs):
+            raise RuntimeError("metric blew up")
+
+    strategy = _admm(None)
+    monkeypatch.setattr(type(strategy), "validation_metrics_computer", _Broken(), raising=False)
+    target = torch.complex(torch.randn(1, 1, 32, 32), torch.randn(1, 1, 32, 32))
+    with torch.no_grad(), pytest.raises(RuntimeError, match="metric blew up"):
+        strategy._score_at_current_twin(target)
+
+
+def test_the_generator_receives_the_real_stacked_marker_prior() -> None:
+    from typing import Any
+
+    strategy: Any = _admm_with_spy(_LIVE_ITERATION)[0]
+    seen: list[Any] = []
+
+    class _Echo(_RealStackedIdentity):
+        def forward(self, x, marker_prior=None, **kwargs):
+            seen.append(marker_prior)
+            return x
+
+    strategy.env.generator = _Echo()
+    target = torch.complex(torch.randn(1, 1, 32, 32), torch.randn(1, 1, 32, 32))
+    strategy._compute_losses_impl(input_batch=target, target_batch=target, epoch=0)
+    assert not torch.is_complex(seen[0]) and seen[0].shape[1:] == (2, 32, 32)
+
+
+def test_validation_scores_the_loss_pass(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One twin and one generator run in distribution, scored as a separate pass would be."""
+    import contextlib
+    from typing import Any
+
+    from spectramr.core import seeding
+    from spectramr.infrastructure.training.strategies import vf_admm_strategy as mod
+
+    monkeypatch.setattr(seeding, "_ACTIVE", seeding.SeedPlan(master=0))
+    strategy: Any = _admm_with_spy(_LIVE_ITERATION)[0]
+    monkeypatch.setattr(strategy, "snapshot_source", lambda *_: contextlib.nullcontext(), False)
+    monkeypatch.setattr(
+        strategy, "_capture_model_output", lambda **_: contextlib.nullcontext(), False
+    )
+    monkeypatch.setattr(strategy, "_validation_chained_target", lambda t: t, False)
+    network = strategy.env.generator.eval()
+    target = torch.complex(torch.randn(1, 1, 32, 32), torch.randn(1, 1, 32, 32))
+    out = strategy.validation_step(target, target)
+    assert len(network.seen_masks) == 2  # the loss pass and one rung
+    assert {"g_total_loss", "val_psnr", "val_ood_16x_psnr"} <= set(out)
+    with torch.no_grad(), mod.fixed_validation_draws(strategy.device, 0):
+        want = strategy._score_at_current_twin(target)
+    assert out["val_psnr"] == pytest.approx(want["val_psnr"], abs=1e-4)
+    assert strategy._last_visual_pred is not None

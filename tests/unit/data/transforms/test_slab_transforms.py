@@ -1,6 +1,6 @@
 """Tests for ``SlabToChannel`` and ``SelectMiddleSlice``.
 
-Targets ``spectramr.data.transforms.slab_transforms``. Two TorchIO
+Targets ``spectramr.data.plane.project.slab_transforms``. Two TorchIO
 transforms used for 2.5D slicing of 3D volumes.
 
 Categories:
@@ -16,14 +16,10 @@ Categories:
 from __future__ import annotations
 
 import numpy as np
-import pytest
 import torch
-import torchio as tio
 
-from spectramr.data.transforms.slab_transforms import (
-    SelectMiddleSlice,
-    SlabToChannel,
-)
+import spectramr.data.plane as tio
+from spectramr.data.plane.project.slab_transforms import SelectMiddleSlice, SlabToChannel
 
 
 # ---------------------------------------------------------------------------

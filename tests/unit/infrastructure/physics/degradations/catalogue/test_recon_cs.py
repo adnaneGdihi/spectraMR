@@ -187,20 +187,13 @@ def test_severity_is_monotone_in_theta_for_every_seed(name, x, grid, seed):
 
 
 @pytest.mark.parametrize("r_max", [12.0, 16.0])
-def test_2d_mask_realises_r_past_the_acs_cap(r_max, monkeypatch):
+def test_2d_mask_realises_r_past_the_acs_cap(r_max):
     # An 8 % ACS alone caps R at 12.5; past it the ACS must take the whole line budget.
-    from spectramr.infrastructure.physics.degradations.catalogue import recon_cs
-
-    masks = []
-    draw = recon_cs.cartesian_mask_3d
-
-    def spy(*args, **kwargs):
-        masks.append(draw(*args, **kwargs))
-        return masks[-1]
-
-    monkeypatch.setattr(recon_cs, "cartesian_mask_3d", spy)
-    apply_degradation("cs_recon_artifacts", _cplx(1, 1, 64, 64), theta=1.0, seed=0, r_max=r_max)
-    assert masks[-1].numel() / float(masks[-1].sum()) == pytest.approx(r_max, rel=0.12)
+    # With lambda_max = 0 the reconstruction is the zero-filled image, so its lines are the mask.
+    x = _cplx(1, 1, 64, 64)
+    out = apply_degradation(NAME, x, theta=1.0, seed=0, r_max=r_max, lambda_max=0.0)
+    lines = fftnc(out, (-2, -1)).abs().amax(dim=(0, 1, 3)) > 1e-4
+    assert 64 / float(lines.sum()) == pytest.approx(r_max, rel=0.12)
 
 
 def test_2d_acs_cap_is_inactive_at_the_declared_r_max():

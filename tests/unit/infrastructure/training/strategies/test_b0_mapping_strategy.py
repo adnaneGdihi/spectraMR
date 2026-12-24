@@ -3,12 +3,11 @@
 from unittest.mock import ANY, MagicMock, patch
 
 import pytest
-
-from tests.utils.config_block_stub import block_stub
 import torch
 import torch.nn as nn
 
 from spectramr.infrastructure.training.strategies.b0_mapping_strategy import B0MappingStrategy
+from tests.utils.config_block_stub import block_stub
 
 
 class MockConfig:
@@ -92,7 +91,10 @@ def mock_env():
     config = MockConfig()
     config.losses = MockConfig()
     config.losses.reconstruction = MockConfig(enable_l1=False, lambda_l1=0.0)
-    config.losses.registration = MockConfig(lambda_sim=1.0, lambda_smooth=1.5)
+    config.losses.image_losses = [
+        MockConfig(name="local_cross_correlation_loss", weight=1.0, enabled=True, kwargs={}),
+        MockConfig(name="smoothness_loss", weight=1.5, enabled=True, kwargs={}),
+    ]
     # The SHARED stub. Production reads `optimization.gradient.clip.method`
     # (standard_optimizer_stepper.py:30, `method not in _valid_clip`), and a
     # bare MockConfig fabricates a fresh MockConfig for `gradient` -- which is
@@ -109,7 +111,10 @@ def mock_env():
         gradient_clip_method="norm",
         gradient_clip_value=1.0,
     )
-    config.model = MockConfig(model_type="b0_mapping", domain="image")
+    config.model = MockConfig(
+        model_type="b0_mapping", domain="image", model_domain="image", input_type="image"
+    )
+    config.adapters = None
     config.physics = MockConfig()
     config.physics.kspace = MockConfig(enable_kspace_recon=False)
     # `logging.log_interval` folded to `logging.intervals.log`, which the
@@ -203,3 +208,57 @@ def test_validation_logging(strategy, mock_env):
     assert strategy.logging_service.log_images.call_count >= 2
     strategy.logging_service.log_images.assert_any_call("val/corrected", ANY, 100)
     strategy.logging_service.log_images.assert_any_call("val/flow", ANY, 100)
+
+
+def test_the_objective_is_the_weighted_sum_training_and_val_loss_share():
+    from types import SimpleNamespace
+
+    from spectramr.config.schemas.loss import LossConfigSchema
+    from spectramr.infrastructure.training.strategies.b0_mapping_strategy import B0MappingStrategy
+    from spectramr.models.losses.weights import build_loss_weight_table
+
+    losses = LossConfigSchema(
+        image_losses=[
+            {"name": "local_cross_correlation_loss", "weight": 2.0},
+            {"name": "smoothness_loss", "weight": 0.5},
+        ],
+        policy={"output_domain": "image"},
+    )
+    holder = SimpleNamespace(_weight_table=build_loss_weight_table(losses))
+    out = B0MappingStrategy._objective(holder, torch.tensor(-0.4), torch.tensor(0.2))
+    assert float(out) == pytest.approx(2.0 * -0.4 + 0.5 * 0.2)
+
+
+def _b0_strategy(entries):
+    from types import SimpleNamespace
+
+    from spectramr.config.schemas.loss import LossConfigSchema
+    from spectramr.infrastructure.training.strategies.b0_mapping_strategy import B0MappingStrategy
+
+    s = object.__new__(B0MappingStrategy)
+    s.device = torch.device("cpu")
+    s.config = SimpleNamespace(
+        losses=LossConfigSchema(image_losses=entries, policy={"output_domain": "image"})
+    )
+    return s
+
+
+def test_b0_entry_kwargs_reach_the_built_losses_and_missing_entries_raise():
+    from unittest.mock import patch
+
+    from spectramr.infrastructure.training.strategies import b0_mapping_strategy as mod
+    from spectramr.infrastructure.training.strategies.b0_mapping_strategy import B0MappingStrategy
+
+    assert B0MappingStrategy.routed_loss_kwargs == {"local_cross_correlation_loss", "smoothness_loss"}
+    s = _b0_strategy(
+        [
+            {"name": "local_cross_correlation_loss", "weight": 1.0, "kwargs": {"kernel_size": 5}},
+            {"name": "smoothness_loss", "weight": 1.0},
+        ]
+    )
+    bare = _b0_strategy([{"name": "local_cross_correlation_loss"}])
+    with patch.object(mod.BaseTrainingStrategy, "__init__", lambda self, *a, **k: None):
+        B0MappingStrategy.__init__(s)
+        assert s.lncc_loss.kernel_size == 5
+        with pytest.raises(Exception, match="smoothness_loss"):
+            B0MappingStrategy.__init__(bare)

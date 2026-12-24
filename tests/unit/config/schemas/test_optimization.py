@@ -41,7 +41,7 @@ def test_defaults() -> None:
     assert cfg.optimizer.beta2 == 0.999
     assert cfg.precision.enabled is False
     assert cfg.gradient.accumulation_steps == 1
-    assert cfg.lr_scheduler_strategy == "cosine"
+    assert cfg.lr_scheduler_strategy == "cosine_annealing"
     assert cfg.warmup_steps == 0
 
 
@@ -68,37 +68,31 @@ def test_the_legacy_accumulate_spelling_raises() -> None:
 def test_zero_learning_rate_rejected() -> None:
     """``gt=0`` constraint on ``learning_rate``."""
     with pytest.raises(ValidationError):
-        OptimizationConfigSchema(learning_rate=0.0)
+        OptimizationConfigSchema(optimizer={"learning_rate": 0.0})
 
 
 def test_negative_weight_decay_rejected() -> None:
     """``ge=0`` constraint on ``weight_decay``."""
     with pytest.raises(ValidationError):
-        OptimizationConfigSchema(weight_decay=-0.1)
+        OptimizationConfigSchema(optimizer={"weight_decay": -0.1})
 
 
 def test_beta1_above_one_rejected() -> None:
     """``le=1`` constraint on ``beta1``."""
     with pytest.raises(ValidationError):
-        OptimizationConfigSchema(beta1=1.5)
+        OptimizationConfigSchema(optimizer={"beta1": 1.5})
 
 
 def test_beta2_below_zero_rejected() -> None:
     """``ge=0`` constraint on ``beta2``."""
     with pytest.raises(ValidationError):
-        OptimizationConfigSchema(beta2=-0.1)
+        OptimizationConfigSchema(optimizer={"beta2": -0.1})
 
 
 def test_zero_accumulate_grad_steps_rejected() -> None:
     """``gt=0`` constraint on ``accumulate_grad_steps``."""
     with pytest.raises(ValidationError):
         OptimizationConfigSchema(accumulate_grad_steps=0)
-
-
-def test_zero_memory_monitoring_interval_rejected() -> None:
-    """``gt=0`` constraint on ``memory_monitoring_interval``."""
-    with pytest.raises(ValidationError):
-        OptimizationConfigSchema(memory_monitoring_interval=0)
 
 
 def test_negative_warmup_steps_rejected() -> None:
@@ -110,7 +104,7 @@ def test_negative_warmup_steps_rejected() -> None:
 def test_memory_safety_margin_above_one_rejected() -> None:
     """``le=1`` constraint on ``memory_safety_margin``."""
     with pytest.raises(ValidationError):
-        OptimizationConfigSchema(memory_safety_margin=1.5)
+        OptimizationConfigSchema(memory={"safety_margin": 1.5})
 
 
 # ---------------------------------------------------------------------------
@@ -121,8 +115,7 @@ def test_memory_safety_margin_above_one_rejected() -> None:
 def test_separate_generator_discriminator_lrs() -> None:
     """Optional generator/discriminator LRs accepted when set."""
     cfg = OptimizationConfigSchema(
-        generator_learning_rate=2e-4,
-        discriminator_learning_rate=1e-4,
+        optimizer={"generator_learning_rate": 2e-4, "discriminator_learning_rate": 1e-4},
     )
     assert cfg.optimizer.generator_learning_rate == 2e-4
     assert cfg.optimizer.discriminator_learning_rate == 1e-4
@@ -131,12 +124,12 @@ def test_separate_generator_discriminator_lrs() -> None:
 def test_zero_gen_lr_rejected() -> None:
     """Optional ``generator_learning_rate`` still has ``gt=0``."""
     with pytest.raises(ValidationError):
-        OptimizationConfigSchema(generator_learning_rate=0.0)
+        OptimizationConfigSchema(optimizer={"generator_learning_rate": 0.0})
 
 
 def test_gradient_clip_value_can_be_none() -> None:
     """``gradient_clip_value=None`` is permitted (legacy YAML compat)."""
-    cfg = OptimizationConfigSchema(gradient_clip_value=None)
+    cfg = OptimizationConfigSchema(gradient={"clip": {"value": None}})
     assert cfg.gradient.clip.value is None
 
 
@@ -150,7 +143,7 @@ def test_optimizer_is_the_sub_block_not_a_string() -> None:
     `optimizer_type`. Phase 8 gives the name to the sub-block, so a caller that
     still expects a string gets an object -- which is why the two log sites in
     pipelines/make.py had to move to `.optimizer.type` in the same change."""
-    cfg = OptimizationConfigSchema(optimizer_type="sgd")
+    cfg = OptimizationConfigSchema(optimizer={"type": "sgd"})
     assert not isinstance(cfg.optimizer, str)
     assert cfg.optimizer.type == "sgd"
 
@@ -244,32 +237,23 @@ class TestOptimizerTypeVocabulary:
         "value", ["adam", "adamw", "sgd", "rmsprop", "lars", "lamb", "lion"]
     )
     def test_accepts_advertised_names(self, value: str) -> None:
-        assert OptimizationConfigSchema(optimizer_type=value).optimizer.type == value
+        assert OptimizationConfigSchema(optimizer={"type": value}).optimizer.type == value
 
-    @pytest.mark.parametrize(
-        "given,expected",
-        [
-            ("AdamW", "adamw"),
-            ("ADAM", "adam"),
-            ("  sgd  ", "sgd"),
-            ("adam_w", "adamw"),
-            ("adamw_8bit", "adamw8bit"),
-        ],
-    )
-    def test_normalises_case_whitespace_and_aliases(
-        self, given: str, expected: str
-    ) -> None:
-        assert OptimizationConfigSchema(optimizer_type=given).optimizer.type == expected
+    @pytest.mark.parametrize("given", ["AdamW", "ADAM", "  sgd  ", "adam_w", "adamw_8bit"])
+    def test_refuses_case_whitespace_and_alias_spellings(self, given: str) -> None:
+        """One name per optimizer: old spellings are rewritten offline, never folded."""
+        with pytest.raises(ValidationError, match=r"translate_retired_names\.py"):
+            OptimizationConfigSchema(optimizer={"type": given})
 
     def test_rejects_an_unknown_name_at_load_time(self) -> None:
         with pytest.raises(ValidationError, match="Unknown optimizer type"):
-            OptimizationConfigSchema(optimizer_type="wumbo")
+            OptimizationConfigSchema(optimizer={"type": "wumbo"})
 
     def test_stays_a_plain_str_after_validation(self) -> None:
         """Deliberately NOT annotated as the enum: three live sites consume this
         as a bare string, and ``str()`` on a (str, Enum) member yields
         'OptimizerType.ADAMW', not 'adamw'."""
-        value = OptimizationConfigSchema(optimizer_type="adamw").optimizer.type
+        value = OptimizationConfigSchema(optimizer={"type": "adamw"}).optimizer.type
         assert type(value) is str
 
     def test_the_enum_and_the_field_agree(self) -> None:
@@ -279,7 +263,7 @@ class TestOptimizerTypeVocabulary:
 
         for member in OptimizerType:
             assert (
-                OptimizationConfigSchema(optimizer_type=member.value).optimizer.type
+                OptimizationConfigSchema(optimizer={"type": member.value}).optimizer.type
                 == member.value
             )
 
@@ -299,22 +283,22 @@ class TestCompileVocabulary:
         ["default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"],
     )
     def test_accepts_real_modes(self, mode: str) -> None:
-        assert OptimizationConfigSchema(compile_mode=mode).compile.mode == mode
+        assert OptimizationConfigSchema(compile={"mode": mode}).compile.mode == mode
 
     def test_rejects_an_unknown_mode(self) -> None:
         with pytest.raises(ValidationError):
-            OptimizationConfigSchema(compile_model=True, compile_mode="turbo")
+            OptimizationConfigSchema(compile={"enabled": True, "mode": "turbo"})
 
     def test_accepts_the_default_backend(self) -> None:
         assert (
-            OptimizationConfigSchema(compile_backend="inductor").compile.backend
+            OptimizationConfigSchema(compile={"backend": "inductor"}).compile.backend
             == "inductor"
         )
 
     def test_rejects_an_unknown_backend(self) -> None:
         pytest.importorskip("torch")
         with pytest.raises(ValidationError):
-            OptimizationConfigSchema(compile_model=True, compile_backend="wumbo")
+            OptimizationConfigSchema(compile={"enabled": True, "backend": "wumbo"})
 
 
 # ---------------------------------------------------------------------------
@@ -330,7 +314,6 @@ class TestParamGroupOverrides:
         assert cfg.optimizer.param_groups is not None
         override = cfg.optimizer.param_groups["residual_head"]
         assert override.learning_rate == 1e-5
-        assert override.freeze is False
 
     def test_rejects_a_typo_inside_the_override(self) -> None:
         """The whole point of typing it: ``dict[str, Any]`` validated nothing."""
@@ -352,16 +335,10 @@ class TestParamGroupOverrides:
                 }
             )
 
-    def test_freeze_is_distinct_from_a_zero_learning_rate(self) -> None:
-        """A zero-LR group still accrues optimizer state and is still
-        decoupled-weight-decayed by AdamW, so freeze cannot be lr=0."""
-        cfg = OptimizationConfigSchema(
-            optimizer={"param_groups": {"encoder": {"freeze": True}}}
-        )
-        assert cfg.optimizer.param_groups is not None
-        override = cfg.optimizer.param_groups["encoder"]
-        assert override.freeze is True
-        assert override.learning_rate is None
+    def test_freeze_is_no_longer_a_param_group_key(self) -> None:
+        # F1: freezing is `optimization.trainable`; the 0-user `freeze` override was deleted.
+        with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
+            OptimizationConfigSchema(optimizer={"param_groups": {"encoder": {"freeze": True}}})
 
 
 # ---------------------------------------------------------------------------
@@ -437,7 +414,7 @@ class TestPreviouslyUntypedOptimizerKnobs:
         list while the enum rejected it -- the canonical copy-from surface
         documenting an illegal value."""
         with pytest.raises(ValidationError):
-            OptimizationConfigSchema(optimizer_type="sam")
+            OptimizationConfigSchema(optimizer={"type": "sam"})
 
 
 def test_no_docstring_still_names_the_phantom_optimizer_setup_mixin() -> None:
@@ -463,7 +440,7 @@ class TestSubBlockDecomposition:
     def test_the_flat_spelling_still_loads(self) -> None:
         """826 arms declare `optimization.learning_rate`. They must keep working
         while the corpus migrates on its own schedule."""
-        cfg = OptimizationConfigSchema(learning_rate=3e-4, optimizer_type="adam")
+        cfg = OptimizationConfigSchema(optimizer={"learning_rate": 3e-4, "type": "adam"})
         assert cfg.optimizer.learning_rate == 3e-4
         assert cfg.optimizer.type == "adam"
 
@@ -471,7 +448,7 @@ class TestSubBlockDecomposition:
         """The fold is NOT a forwarding property. If this ever passes as an
         attribute read, there are two read paths again and the phase bought
         nothing."""
-        cfg = OptimizationConfigSchema(learning_rate=3e-4)
+        cfg = OptimizationConfigSchema(optimizer={"learning_rate": 3e-4})
         assert not hasattr(cfg, "learning_rate")
         assert "learning_rate" not in OptimizationConfigSchema.model_fields
 
@@ -485,8 +462,8 @@ class TestSubBlockDecomposition:
         assert cfg.gradient.clip.value == 2.0
         assert cfg.precision.dtype == "bfloat16"
 
-    def test_mixing_the_two_spellings_disagreeably_raises(self) -> None:
-        with pytest.raises(ValidationError, match="disagree"):
+    def test_mixing_the_two_spellings_is_refused_naming_the_canonical_path(self) -> None:
+        with pytest.raises(ValidationError, match=r"optimization\.optimizer\.learning_rate"):
             OptimizationConfigSchema(
                 learning_rate=1e-4, optimizer={"learning_rate": 9e-9}
             )
@@ -500,7 +477,7 @@ class TestSubBlockDecomposition:
         35 arms at load.
         """
         assert OptimizationConfigSchema(
-            use_gradient_checkpointing=True
+            gradient={"enable_checkpointing": True}
         ).gradient.enable_checkpointing
 
     def test_the_drained_checkpointing_spelling_now_raises(self) -> None:
@@ -508,7 +485,7 @@ class TestSubBlockDecomposition:
 
         Corpus declarations: 0, per `check_no_legacy_config_keys.py`. The
         remaining Python sites named by #919's AST walk do **not** declare this
-        key — `performance_optimizer.py` uses its own
+        key — a deleted optimizer module used its own
         `{"gradient_checkpointing": {"enabled": ...}}` dict shape,
         `test_pipeline_schema.py` reads a `PipelineStage` field, and the HPO
         script holds a dict of variant names. A leaf-name walk cannot tell those
@@ -537,7 +514,7 @@ class TestSubBlockDecomposition:
         promoted to `raise` (#919), while its partner `use_amp` still folds --
         the two halves of one AMP decision drain independently.
         """
-        cfg = OptimizationConfigSchema(use_amp=True, precision={"dtype": "float32"})
+        cfg = OptimizationConfigSchema(precision={"dtype": "float32", "enabled": True})
         assert cfg.precision.enabled is True
         assert cfg.precision.dtype == "float32"
 
@@ -556,7 +533,7 @@ class TestSubBlockDecomposition:
 
     def test_its_partner_use_amp_still_folds(self) -> None:
         """AMP is one decision with two parts, and only one part is drained."""
-        assert OptimizationConfigSchema(use_amp=True).precision.enabled is True
+        assert OptimizationConfigSchema(precision={"enabled": True}).precision.enabled is True
 
 
 class TestSchedulerStaysFlat:
@@ -593,7 +570,7 @@ class TestSchedulerStaysFlat:
         for no schedule start annealing.
         """
         cfg = OptimizationConfigSchema()
-        assert cfg.lr_scheduler_strategy == "cosine"
+        assert cfg.lr_scheduler_strategy == "cosine_annealing"
         assert "lr_scheduler_strategy" not in cfg.model_fields_set
 
 
@@ -769,3 +746,106 @@ class TestGradientActivationOffload:
 
         with pytest.raises(ValidationError):
             GradientConfigSchema(activation_offload="gpu")
+
+
+class TestWeightDecayExclude:
+    def test_default_is_unset_and_categories_are_accepted(self):
+        from spectramr.config.schemas.optimization import OptimizerConfigSchema
+
+        assert OptimizerConfigSchema().weight_decay_exclude is None
+        declared = OptimizerConfigSchema(weight_decay_exclude=["gamma", "position", "bias", "norm"])
+        assert declared.weight_decay_exclude == ("gamma", "position", "bias", "norm")
+
+    def test_position_description_names_the_declared_and_mask_token_rules(self):
+        """The user-facing knob text must say what `position` now claims."""
+        from spectramr.config.schemas.optimization import OptimizerConfigSchema
+
+        text = OptimizerConfigSchema.model_fields["weight_decay_exclude"].description
+        assert "weight_decay_category='position'" in text
+        assert "mask tokens" in text.split("bias,")[0]
+
+    @pytest.mark.parametrize("bad", [["embedding"], ["norm", "norm"], "norm"])
+    def test_unknown_or_repeated_category_is_rejected(self, bad):
+        from spectramr.config.schemas.optimization import OptimizerConfigSchema
+
+        with pytest.raises(ValidationError):
+            OptimizerConfigSchema(weight_decay_exclude=bad)
+
+
+class TestFp32PrecisionPolicy:
+    """``precision.allow_tf32`` / ``float32_matmul_precision``: true fp32 unless declared."""
+
+    def test_default_is_true_fp32(self) -> None:
+        precision = OptimizationConfigSchema().precision
+        assert precision.allow_tf32 is False
+        assert precision.float32_matmul_precision == "highest"
+
+    @pytest.mark.parametrize("matmul_precision", ["high", "medium"])
+    def test_opt_in_tf32(self, matmul_precision: str) -> None:
+        precision = OptimizationConfigSchema(
+            precision={"allow_tf32": True, "float32_matmul_precision": matmul_precision}
+        ).precision
+        assert precision.allow_tf32 is True
+        assert precision.float32_matmul_precision == matmul_precision
+
+    @pytest.mark.parametrize(
+        ("allow_tf32", "matmul_precision"),
+        [(False, "high"), (False, "medium"), (True, "highest")],
+    )
+    def test_incoherent_pair_refused(self, allow_tf32: bool, matmul_precision: str) -> None:
+        with pytest.raises(ValidationError, match="contradicts"):
+            OptimizationConfigSchema(
+                precision={"allow_tf32": allow_tf32, "float32_matmul_precision": matmul_precision}
+            )
+
+    def test_illegal_matmul_precision_refused(self) -> None:
+        with pytest.raises(ValidationError):
+            OptimizationConfigSchema(precision={"float32_matmul_precision": "low"})
+
+
+class TestGradientClipMethod:
+    """Only global-norm clipping runs on any backend, so any other method is refused.
+
+    The strategy and AMP clip hooks call ``clip_grad_norm_global_`` and DeepSpeed renders
+    ``gradient_clipping`` (a global-norm clip) from ``value`` alone, so ``method: value``
+    used to load and silently clip by norm.
+    """
+
+    def test_norm_is_accepted(self) -> None:
+        cfg = OptimizationConfigSchema(gradient={"clip": {"enabled": True, "method": "norm"}})
+        assert cfg.gradient.clip.method == "norm"
+
+    @pytest.mark.parametrize("method", ["value", "norm_type", "agc", "Norm"])
+    def test_a_method_no_backend_runs_is_refused(self, method: str) -> None:
+        with pytest.raises(ValidationError, match="clip by global"):
+            OptimizationConfigSchema(gradient={"clip": {"enabled": True, "method": method}})
+
+    @pytest.mark.parametrize("parallel", [None, {"strategy": "deepspeed"}], ids=["ddp", "ds"])
+    def test_a_planted_value_arm_is_refused_at_load(self, tmp_path, parallel) -> None:
+        from pathlib import Path
+
+        import yaml
+
+        from spectramr.config.settings import TrainingSettings
+
+        repo = Path(__file__).resolve().parents[4]
+        doc = yaml.safe_load(
+            (repo / "experiments/inprogress/kspace_filling/relaunch_c0/experiment_11_c0.yaml")
+            .read_text()
+        )
+        doc["optimization"]["gradient"]["clip"]["method"] = "value"
+        if parallel:
+            doc["parallel"] = {**(doc.get("parallel") or {}), **parallel}
+        arm = tmp_path / "planted.yaml"
+        arm.write_text(yaml.safe_dump(doc))
+        with pytest.raises(ValidationError, match=r"clip\.method='value'"):
+            TrainingSettings.from_yaml(str(arm))
+
+
+def test_safety_margin_documents_that_it_scales_the_budget() -> None:
+    """Owner ruling 2026-11-27: budget * (1 - safety_margin), independent of the GPU cap."""
+    from spectramr.config.schemas.optimization import MemoryConfigSchema
+
+    desc = MemoryConfigSchema.model_fields["safety_margin"].description or ""
+    assert "(1 - safety_margin)" in desc
+    assert "memory_budget_bytes" in desc

@@ -1,3 +1,5 @@
+from collections.abc import Sequence
+
 import torch
 import torch.nn as nn
 
@@ -32,27 +34,19 @@ class FNOGenerator(nn.Module):
         depth: int = 4,
         output_domain: str = "image",  # 'image' or 'kspace'
         output_form: str = "complex",  # 'complex' ([Re,Im]) or 'magnitude' (1-ch |x|)
-        **kwargs,
+        modes: Sequence[int] | int | None = None,
     ):
-        """__init__.
-
+        """
         Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            width (int): Description.
-            modes1 (int): Description.
-            modes2 (int): Description.
-            depth (int): Description.
-            output_domain (str): Description.
+            modes (Sequence[int] | int | None): A two-element sequence sets ``modes1`` and
+                ``modes2``; any other value is ignored.
             output_form (str): ``complex`` emits [Re, Im] (out_channels=2);
                 ``magnitude`` emits |x| on image output (out_channels=1).
         """
         super().__init__()
 
-        if "modes" in kwargs:
-            modes = kwargs.pop("modes")
-            if isinstance(modes, (list, tuple)) and len(modes) >= 2:
-                modes1, modes2 = modes[0], modes[1]
+        if isinstance(modes, (list, tuple)) and len(modes) >= 2:
+            modes1, modes2 = modes[0], modes[1]
 
         if output_domain not in ("image", "kspace"):
             raise ValueError(
@@ -208,16 +202,7 @@ class UNOGenerator(nn.Module):
         out_channels: int = 2,
         width: int = 64,
         modes: int = 32,  # Tuples handled in logic if needed
-        **kwargs,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            width (int): Description.
-            modes (int): Description.
-        """
         super().__init__()
         self.width = width
         # U-Net structure with FNO blocks
@@ -253,14 +238,6 @@ class UNOGenerator(nn.Module):
 
     def get_grid(self, shape, device):
         # Same grid logic as FNOGenerator
-        """get_grid.
-
-        Args:
-            shape (Any): Description.
-            device (Any): Description.
-        Returns:
-            Any: Description.
-        """
         batchsize, size_x, size_y = shape[0], shape[2], shape[3]
         device_key = str(device)
         grid_key = (size_x, size_y, device_key)
@@ -276,25 +253,6 @@ class UNOGenerator(nn.Module):
 
     def forward(self, x, **kwargs):
         # x: (B, C, H, W)
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for UNOGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         grid = self.get_grid(x.shape, x.device)
         x = torch.cat((x, grid), dim=1)
 

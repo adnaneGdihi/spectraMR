@@ -22,12 +22,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from spectramr.cli.app import _gate_probe_acceleration
+from spectramr.cli.commands.audit_probe_gate import _gate_probe_acceleration
 from spectramr.infrastructure.validation.config_health_checker import HealthCheckReport
+from tests.unit.cli._cli_source import cli_source
 
-APP_SRC = (
-    Path(__file__).resolve().parents[3] / "src" / "spectramr" / "cli" / "app.py"
-).read_text()
+APP_SRC_DIR = Path(__file__).resolve().parents[3] / "src" / "spectramr" / "cli" / "commands"
+APP_SRC = (APP_SRC_DIR / "audit_one.py").read_text()
 
 
 def _args(**kw) -> argparse.Namespace:
@@ -40,6 +40,9 @@ def _config(device: str | None = None, training_device: str | None = None):
     return SimpleNamespace(
         device=device,
         training=SimpleNamespace(device=training_device),
+        optimization=SimpleNamespace(
+            precision=SimpleNamespace(allow_tf32=False, float32_matmul_precision="highest")
+        ),
     )
 
 
@@ -132,6 +135,8 @@ class TestProbeDeviceResolution:
         import torch
 
         monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        # cuda:1 needs a second device: the policy refuses an index the host does not have.
+        monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
         report = HealthCheckReport()
         decision = _gate_probe_acceleration(
             _args(device="cuda:1"), _config(device="cuda"), report
@@ -151,7 +156,7 @@ class TestProbeDeviceResolution:
             _args(), _config(device=None, training_device="cuda"), report
         )
         assert decision.device == "cuda"
-        assert decision.source == "config.device"
+        assert decision.source == "training.device"
 
     def test_gate_is_a_noop_without_probe(self) -> None:
         report = HealthCheckReport()
@@ -164,14 +169,20 @@ class TestCliDefaults:
         """Regression: the old `choices=["cpu","cuda"], default="cpu"` made every
         cluster probe run on CPU, silently voiding its OOM/AMP coverage."""
         assert (
-            'default="cpu",\n        help="Device for the Tier-2 probe' not in APP_SRC
+            'default="cpu",\n        help="Device for the Tier-2 probe' not in cli_source()
         )
-        assert 'choices=["cpu", "cuda"]' not in APP_SRC
+        assert 'choices=["cpu", "cuda"]' not in cli_source()
 
     def test_probe_dispatches_use_the_resolved_device(self) -> None:
-        """All four paradigm probes must receive the gated device, not args.device."""
+        """Every paradigm probe receives the gated device, not args.device.
+
+        Three dispatch from ``audit_one``; the PR-CC probe moved to the operation-YAML audit.
+        """
         assert "device=probe_device" in APP_SRC
-        assert APP_SRC.count("device=probe_device") == 4
+        assert APP_SRC.count("device=probe_device") == 3
+        operation_src = APP_SRC_DIR.joinpath("audit_operation.py").read_text()
+        assert "decision = _gate_probe_acceleration(args, settings, gate)" in operation_src
+        assert "probe_fn(block, settings, decision.device)" in operation_src
 
 
 class TestBenchmarkIsGated:
@@ -181,9 +192,9 @@ class TestBenchmarkIsGated:
     def test_benchmark_no_longer_silently_picks_cpu(self) -> None:
         assert (
             'device = torch.device("cuda" if torch.cuda.is_available() else "cpu")'
-            not in APP_SRC
+            not in cli_source()
         ), "benchmark() still resolves its device outside the accelerated-run contract"
-        assert 'pipeline="benchmark"' in APP_SRC
+        assert 'pipeline="benchmark"' in cli_source("commands/benchmark.py")
 
     def test_benchmark_exposes_a_device_flag(self) -> None:
         """The CPU escape hatch must be reachable from the CLI (pitfall #15)."""

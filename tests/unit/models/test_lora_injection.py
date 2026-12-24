@@ -9,6 +9,7 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
+from spectramr.infrastructure.training.trainable_selection import freeze_lora_base_weights
 from spectramr.models.lora import LoRAConv2d, LoRALinear, inject_lora_adapters
 
 
@@ -71,9 +72,10 @@ class TestInjectLoraAdapters:
         assert torch.allclose(model.attn_proj.bias.data, original_bias)
 
     def test_base_weights_frozen(self) -> None:
-        """Base weights should be frozen after LoRA injection."""
+        """Base weights are frozen by the one owner after injection (F1: not by the layer)."""
         model = SimpleModel()
         inject_lora_adapters(model, target_modules=["attn_proj"], rank=4)
+        freeze_lora_base_weights(model)
 
         assert isinstance(model.attn_proj, LoRALinear)
         assert model.attn_proj.weight.requires_grad is False

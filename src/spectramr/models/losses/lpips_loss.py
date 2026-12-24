@@ -16,7 +16,7 @@ except ImportError:
     _lpips_available = None
 
 
-@register_loss(name="lpips", aliases=["LPIPSLoss"], domain="image")
+@register_loss(name="lpips", domain="image")
 class LPIPSLoss(MetricsAwareLossMixin, nn.Module):
     """Learned Perceptual Image Patch Similarity (LPIPS) loss with optional metrics.
 
@@ -33,13 +33,6 @@ class LPIPSLoss(MetricsAwareLossMixin, nn.Module):
     """
 
     def __init__(self, net: str = "alex", verbose: bool = False, compute_metrics: bool = False):
-        """__init__.
-
-        Args:
-            net (str): Description.
-            verbose (bool): Description.
-            compute_metrics (bool): Description.
-        """
         super().__init__()
         if _lpips_available is None:
             raise ImportError("lpips package is not installed. Please install it to use LPIPSLoss.")
@@ -57,21 +50,7 @@ class LPIPSLoss(MetricsAwareLossMixin, nn.Module):
     def forward(
         self, pred: torch.Tensor, target: torch.Tensor
     ) -> torch.Tensor | tuple[torch.Tensor, dict[str, float]]:
-        """Compute LPIPS perceptual distance.
-
-        forward method for LPIPSLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            pred (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor | tuple[torch.Tensor, dict[str, float]]: Dictionary containing tensor outputs.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Compute LPIPS perceptual distance."""
         loss_value: torch.Tensor = self.loss_fn(pred, target).mean()
         if self.compute_metrics_flag:
             metrics = self.compute_metrics(pred, target, loss_value)

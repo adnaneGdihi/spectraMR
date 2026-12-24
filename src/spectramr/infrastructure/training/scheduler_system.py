@@ -47,13 +47,6 @@ def register_scheduler(name: str):
             torch.optim.lr_scheduler._LRScheduler,
         ],
     ):
-        """decorator.
-
-        Args:
-            func (Callable[[torch.optim.Optimizer, dict[str, Any]], torch.optim.lr_scheduler._LRScheduler]): Description.
-        Returns:
-            Any: Description.
-        """
         SCHEDULER_REGISTRY[name] = func
         return func
 
@@ -152,15 +145,6 @@ class WarmupScheduler:
         warmup_start_lr: float | None = None,
         warmup_end_lr: float | None = None,
     ):
-        """__init__.
-
-        Args:
-            optimizer (torch.optim.Optimizer): Description.
-            main_scheduler (torch.optim.lr_scheduler._LRScheduler): Description.
-            warmup_steps (int): Description.
-            warmup_start_lr (Optional[float]): Description.
-            warmup_end_lr (Optional[float]): Description.
-        """
         self.optimizer = optimizer
         self.main_scheduler = main_scheduler
         self.warmup_steps = warmup_steps
@@ -230,6 +214,9 @@ class WarmupScheduler:
         )
         self.current_step = state_dict["current_step"]
         self.main_scheduler.load_state_dict(state_dict["main_scheduler"])
+        # Inside warm-up the main scheduler's load writes its t=0 LR, so re-apply this step's.
+        for group, lr in zip(self.optimizer.param_groups, self.get_last_lr(), strict=True):
+            group["lr"] = lr
 
 
 class SchedulerStateMismatchError(ValueError):
@@ -505,16 +492,6 @@ class AdaptiveWarmupScheduler(WarmupScheduler):
         stability_threshold: float = 0.1,
         max_warmup_extension: int = 500,
     ):
-        """__init__.
-
-        Args:
-            optimizer (torch.optim.Optimizer): Description.
-            main_scheduler (torch.optim.lr_scheduler._LRScheduler): Description.
-            initial_warmup_steps (int): Description.
-            loss_history_window (int): Description.
-            stability_threshold (float): Description.
-            max_warmup_extension (int): Description.
-        """
         super().__init__(optimizer, main_scheduler, initial_warmup_steps)
         self.initial_warmup_steps = initial_warmup_steps
         self.loss_history = []

@@ -5,7 +5,6 @@ Migrated from src/implementations/blocks/attention.py during consolidation.
 
 from __future__ import annotations
 
-
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -19,15 +18,6 @@ except ImportError:  # pragma: no cover - fallback for older PyTorch
         k: torch.Tensor,
         v: torch.Tensor,
     ) -> torch.Tensor:
-        """torch_sdpa.
-
-        Args:
-            q (torch.Tensor): Description.
-            k (torch.Tensor): Description.
-            v (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         return F.scaled_dot_product_attention(q, k, v)
 
 
@@ -35,36 +25,11 @@ class MultiHeadRMSNorm(nn.Module):
     """Per-head RMS normalisation used by TRELLIS attention."""
 
     def __init__(self, dim: int, heads: int) -> None:
-        """__init__.
-
-        Args:
-            dim (int): Description.
-            heads (int): Description.
-        """
         super().__init__()
         self.scale = dim**0.5
         self.gamma = nn.Parameter(torch.ones(heads, dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for MultiHeadRMSNorm.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         normed = F.normalize(x.float(), dim=-1, eps=1e-6)
         gamma = self.gamma.unsqueeze(0).unsqueeze(0)
         return (normed * gamma * self.scale).to(dtype=x.dtype)
@@ -74,12 +39,6 @@ class RotaryPositionEmbedder(nn.Module):
     """Rotary position embedding for TRELLIS attention."""
 
     def __init__(self, hidden_size: int, in_channels: int = 3) -> None:
-        """__init__.
-
-        Args:
-            hidden_size (int): Description.
-            in_channels (int): Description.
-        """
         super().__init__()
         if hidden_size % 2 != 0:
             raise ValueError("hidden_size must be divisible by 2")
@@ -94,14 +53,6 @@ class RotaryPositionEmbedder(nn.Module):
         x: torch.Tensor,
         phases: torch.Tensor,
     ) -> torch.Tensor:
-        """_rotary_embedding.
-
-        Args:
-            x (torch.Tensor): Description.
-            phases (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         reshaped = x.float().reshape(*x.shape[:-1], -1, 2)
         x_complex = torch.view_as_complex(reshaped)
         x_rotated = x_complex * phases
@@ -114,29 +65,6 @@ class RotaryPositionEmbedder(nn.Module):
         k: torch.Tensor,
         indices: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """forward.
-
-        Args:
-            q (torch.Tensor): Description.
-            k (torch.Tensor): Description.
-            indices (torch.Tensor | None): Description.
-        Returns:
-            tuple[torch.Tensor, torch.Tensor]: Description.
-
-        forward method for RotaryPositionEmbedder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            q (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            k (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            indices (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         if indices is None:
             indices = torch.arange(q.shape[-2], device=q.device)
             if len(q.shape) > 2:
@@ -164,17 +92,6 @@ class TrellisMultiHeadAttention(nn.Module):
         use_rope: bool = False,
         qk_rms_norm: bool = False,
     ) -> None:
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            num_heads (int): Description.
-            ctx_channels (int | None): Description.
-            attn_type (str): Description.
-            qkv_bias (bool): Description.
-            use_rope (bool): Description.
-            qk_rms_norm (bool): Description.
-        """
         super().__init__()
         if channels % num_heads != 0:
             raise ValueError("channels must be divisible by num_heads")
@@ -211,13 +128,6 @@ class TrellisMultiHeadAttention(nn.Module):
         self.rope = RotaryPositionEmbedder(channels) if use_rope else None
 
     def _reshape_heads(self, x: torch.Tensor) -> torch.Tensor:
-        """_reshape_heads.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         bsz, seq_len, _ = x.shape
         return x.view(bsz, seq_len, self.num_heads, self.head_dim)
 
@@ -227,15 +137,6 @@ class TrellisMultiHeadAttention(nn.Module):
         k: torch.Tensor,
         indices: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """_apply_rope.
-
-        Args:
-            q (torch.Tensor): Description.
-            k (torch.Tensor): Description.
-            indices (torch.Tensor | None): Description.
-        Returns:
-            tuple[torch.Tensor, torch.Tensor]: Description.
-        """
         if self.rope is None:
             return q, k
         return self.rope(q, k, indices)
@@ -246,29 +147,6 @@ class TrellisMultiHeadAttention(nn.Module):
         context: torch.Tensor | None = None,
         indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            context (torch.Tensor | None): Description.
-            indices (torch.Tensor | None): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for TrellisMultiHeadAttention.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            context (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            indices (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         bsz, seq_len, _ = x.shape
         if self.attn_type == "self":
             qkv = self.to_qkv(x)
@@ -315,15 +193,6 @@ class TrellisSelfAttention2D(nn.Module):
         qk_rms_norm: bool = True,
         ff_multiplier: int = 4,
     ) -> None:
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            num_heads (int): Description.
-            use_rope (bool): Description.
-            qk_rms_norm (bool): Description.
-            ff_multiplier (int): Description.
-        """
         super().__init__()
         self.channels = channels
         self.num_heads = num_heads
@@ -344,25 +213,6 @@ class TrellisSelfAttention2D(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for TrellisSelfAttention2D.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         bsz, channels, height, width = x.shape
         seq = x.view(bsz, channels, height * width).transpose(1, 2)
         seq_norm = self.norm(seq)
@@ -385,17 +235,6 @@ class MultiHeadAttention(nn.Module):
         qk_rms_norm: bool = False,
         qkv_bias: bool = True,
     ) -> None:
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            num_heads (int): Description.
-            ctx_channels (int | None): Description.
-            kind (str): Description.
-            use_rope (bool): Description.
-            qk_rms_norm (bool): Description.
-            qkv_bias (bool): Description.
-        """
         super().__init__()
         if channels % num_heads != 0:
             raise ValueError("channels must be divisible by num_heads")
@@ -429,13 +268,6 @@ class MultiHeadAttention(nn.Module):
         self.rope = RotaryPositionEmbedder(channels) if use_rope else None
 
     def _split_heads(self, tensor: torch.Tensor) -> torch.Tensor:
-        """_split_heads.
-
-        Args:
-            tensor (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         return tensor.reshape(
             tensor.shape[0],
             tensor.shape[1],
@@ -449,29 +281,6 @@ class MultiHeadAttention(nn.Module):
         context: torch.Tensor | None = None,
         indices: torch.Tensor | None = None,
     ) -> torch.Tensor:  # type: ignore[override]
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            context (torch.Tensor | None): Description.
-            indices (torch.Tensor | None): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for MultiHeadAttention.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            context (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            indices (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         if self.kind == "self":
             qkv = self.to_qkv(x)
             q, k, v = qkv.chunk(3, dim=-1)
@@ -508,12 +317,6 @@ class FeedForwardNet(nn.Module):
     """Two-layer MLP used inside Transformer blocks."""
 
     def __init__(self, channels: int, mlp_ratio: float = 4.0) -> None:
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            mlp_ratio (float): Description.
-        """
         super().__init__()
         hidden = int(channels * mlp_ratio)
         self.net = nn.Sequential(
@@ -526,25 +329,6 @@ class FeedForwardNet(nn.Module):
         self,
         x: torch.Tensor,
     ) -> torch.Tensor:  # type: ignore[override]
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for FeedForwardNet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.net(x)
 
 
@@ -563,19 +347,6 @@ class ModulatedTransformerCrossBlock(nn.Module):
         qkv_bias: bool = True,
         share_mod: bool = False,
     ) -> None:
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            ctx_channels (int): Description.
-            num_heads (int): Description.
-            mlp_ratio (float): Description.
-            use_rope (bool): Description.
-            qk_rms_norm (bool): Description.
-            qk_rms_norm_cross (bool): Description.
-            qkv_bias (bool): Description.
-            share_mod (bool): Description.
-        """
         super().__init__()
         self.share_mod = share_mod
         from .trellis_norm import LayerNorm32
@@ -613,13 +384,6 @@ class ModulatedTransformerCrossBlock(nn.Module):
         self,
         modulation: torch.Tensor,
     ) -> tuple[torch.Tensor, ...]:
-        """_unpack_modulation.
-
-        Args:
-            modulation (torch.Tensor): Description.
-        Returns:
-            tuple[torch.Tensor, ...]: Description.
-        """
         if self.share_mod:
             return modulation.chunk(6, dim=1)
         return self.adaLN_modulation(modulation).chunk(6, dim=1)
@@ -630,29 +394,6 @@ class ModulatedTransformerCrossBlock(nn.Module):
         modulation: torch.Tensor,
         context: torch.Tensor,
     ) -> torch.Tensor:  # type: ignore[override]
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            modulation (torch.Tensor): Description.
-            context (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for ModulatedTransformerCrossBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            modulation (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            context (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         (
             shift_msa,
             scale_msa,

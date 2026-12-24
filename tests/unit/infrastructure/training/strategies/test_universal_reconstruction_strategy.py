@@ -119,6 +119,20 @@ def test_validation_step_conditions_on_the_batch_prompt(monkeypatch) -> None:
     )
 
 
+def test_validation_uses_the_dc_owning_context(monkeypatch) -> None:
+    strategy = _strategy(_backbone(), monkeypatch)
+    seen: dict[str, Any] = {}
+    monkeypatch.setattr(
+        ModelValidationMixin,
+        "validation_step",
+        lambda self, i, t, *, batch_data=None, **kw: seen.update(kw["batch_context"]) or {},
+    )
+    strategy.validation_batch_context = lambda i, t, b: {"use_dc": True, "measured_kspace": "y"}
+    x = torch.randn(2, 2, 16, 16)
+    strategy.validation_step(x, x, batch_data=TrainingBatch(input=x, target=x, metadata={}))
+    assert seen["use_dc"] is True and seen["measured_kspace"] == "y"
+
+
 def test_missing_metadata_raises(monkeypatch) -> None:
     strategy = _strategy(_backbone(), monkeypatch)
     with pytest.raises(KeyError, match="acquisition_metadata"):
@@ -169,13 +183,13 @@ def test_the_arm_metadata_block_emits_the_prompt_from_a_fastmri_header(
     tmp_path, monkeypatch
 ) -> None:
     """File header -> LoadAcquisitionMetadata (the arm's block) -> collate -> batch -> prompt."""
-    h5py = pytest.importorskip("h5py")
-    import torchio as tio
     from torch.utils.data import default_collate
 
     from spectramr.config.schemas.data import AcquisitionMetadataConfigSchema
+    import spectramr.data.plane as tio
     from spectramr.data.batch_types import BatchAdapter
-    from spectramr.data.transforms.acquisition_metadata import LoadAcquisitionMetadata
+    from spectramr.data.plane.project.acquisition_metadata import LoadAcquisitionMetadata
+    from tests.utils import h5_fixture as h5fx
 
     scans = [(2750.0, 27.0, 90.0, 2.89362), (3000.0, 33.0, 140.0, 1.494)]
     transform = LoadAcquisitionMetadata(
@@ -186,7 +200,7 @@ def test_the_arm_metadata_block_emits_the_prompt_from_a_fastmri_header(
     samples = []
     for i, (tr, te, fa, b0) in enumerate(scans):
         path = tmp_path / f"file{i}.h5"
-        with h5py.File(path, "w") as f:
+        with h5fx.File(path, "w") as f:
             f["ismrmrd_header"] = _FASTMRI_HEADER.format(tr=tr, te=te, fa=fa, b0=b0)
         image = torch.zeros(2, 16, 16, 1)
         subject = tio.Subject(input=tio.ScalarImage(tensor=image), source_path=str(path))

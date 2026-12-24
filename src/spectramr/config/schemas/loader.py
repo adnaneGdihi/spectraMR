@@ -6,21 +6,19 @@ following SOLID principles.
 """
 
 import json
-import logging
 from pathlib import Path
 from typing import Any
 
 try:
     import yaml
 except ImportError:
-    yaml = None
+    yaml = None  # type: ignore[assignment]
 
 from spectramr.config import IConfig, IConfigLoader, IConfigValidator
-from spectramr.config.schemas.renames import UNDECLARED, override_knob
+from spectramr.config.schemas.renames import override_knob
 
 # Legacy data.coil_processing_mode → the four physics.coil_processing axes.
-# Behavior-preserving: each row is the axis-combination that reproduces that mode
-# (enforced by tests/unit/data/builders/test_coil_processing_parity.py).
+# Behavior-preserving: each row is the axis-combination that reproduces that mode.
 _MODE_TO_AXES: dict[str, dict[str, str]] = {
     "none": {"compression": "none", "combine": "none", "domain": "kspace", "channels": "complex"},
     "flatten": {
@@ -56,6 +54,85 @@ _MODE_TO_AXES: dict[str, dict[str, str]] = {
 }
 
 
+def _declared_coil_knob(
+    data: Any, canonical_leaf: str, legacy_leaf: str, default: Any = None
+) -> Any:
+    """Read a `data.coils.*` knob under either spelling, canonical first.
+
+    All three of these fold to `data.coils.*`, and the bridges run BEFORE the
+    fold, so a drained arm presents only the canonical spelling.
+    """
+    if not isinstance(data, dict):
+        return default
+    coils = data.get("coils")
+    if isinstance(coils, dict) and canonical_leaf in coils:
+        return coils[canonical_leaf]
+    return data.get(legacy_leaf, default)
+
+
+def served_coil_mode(coils: Any) -> str:
+    """``data.coils.processing_mode`` as the sync bridge derived it from the block.
+
+    Config-time validators read the mode here: they run while settings load, before a
+    ``CoilPlan`` can exist, and ``config/`` cannot import ``data/``.
+    """
+    return str(coils.processing_mode)
+
+
+#: Schema defaults of ``(compression, combine, domain, channels)`` for an axis left unset.
+_DEFAULT_AXES: tuple[str, str, str, str] = ("none", "none", "kspace", "complex")
+
+
+def legacy_mode_of_axes(compression: str, combine: str, domain: str, channels: str) -> str | None:
+    """The legacy mode the data-load axes reproduce, or ``None`` for a combination with none.
+
+    ``sense`` keeps the coils at data load (SENSE needs maps that exist only after the model).
+    """
+    key = {
+        "compression": compression,
+        "combine": "none" if combine == "sense" else combine,
+        "domain": domain,
+        "channels": channels,
+    }
+    return next((mode for mode, axes in _MODE_TO_AXES.items() if axes == key), None)
+
+
+def block_axes(cp: Any) -> tuple[str, str, str, str]:
+    """``(compression, combine, domain, channels)`` of a raw or resolved block, defaults filled."""
+
+    def leaf(sub: str, name: str) -> Any:
+        node = cp.get(sub) if isinstance(cp, dict) else getattr(cp, sub, None)
+        return node.get(name) if isinstance(node, dict) else getattr(node, name, None)
+
+    picked = (
+        leaf("compression", "method"),
+        leaf("combine", "method"),
+        leaf("output", "domain"),
+        leaf("output", "channels"),
+    )
+    return tuple(  # type: ignore[return-value]
+        default if value is None else str(value)
+        for value, default in zip(picked, _DEFAULT_AXES, strict=True)
+    )
+
+
+def refuse_mode_against_block(
+    declared: str, derived: str | None, axes: tuple[Any, ...]
+) -> None:
+    """A declared mode must be the one the block derives; where the block has none, its compression."""
+    if derived is not None and declared in _MODE_TO_AXES:
+        if declared == derived:
+            return
+    elif (declared == "svd") == (axes[0] == "svd"):
+        return
+    raise ValueError(
+        f"data.coils.processing_mode {declared!r} disagrees with physics.coil_processing "
+        f"(compression/combine/domain/channels = {'/'.join(axes)}, which derives "
+        f"{derived!r}). The block decides coil handling and the mode is derived from it: "
+        "delete the mode, or set the block to what should run."
+    )
+
+
 def _derive_coil_processing_from_legacy(raw: dict[str, Any]) -> dict[str, Any]:
     """Synthesize the full 4-axis ``physics.coil_processing`` block from the legacy
     ``data.coil_processing_mode`` so the data-load can read ONE resolved block.
@@ -77,20 +154,9 @@ def _derive_coil_processing_from_legacy(raw: dict[str, Any]) -> dict[str, Any]:
     # and a legacy-spelling-only lookup silently no-ops -- leaving `physics`
     # unbuilt entirely, which is a resolved-document change from a rewrite that
     # is supposed to be a no-op. Caught by the drain oracle on
-    # `physics_driven/experiment_53_multi_echo_b0_fit.yaml`; the same shape as
-    # the `image_size` guard in data.py.
-    def _coil_knob(canonical_leaf: str, legacy_leaf: str, default=None):
-        """Read a `data.coils.*` knob under either spelling, canonical first.
-
-        All three of these fold to `data.coils.*`, and this runs BEFORE the
-        fold, so a drained arm presents only the canonical spelling.
-        """
-        if not isinstance(data, dict):
-            return default
-        coils = data.get("coils")
-        if isinstance(coils, dict) and canonical_leaf in coils:
-            return coils[canonical_leaf]
-        return data.get(legacy_leaf, default)
+    # `physics_driven/experiment_53_multi_echo_b0_fit.yaml`.
+    def _coil_knob(canonical_leaf: str, legacy_leaf: str, default: Any = None) -> Any:
+        return _declared_coil_knob(data, canonical_leaf, legacy_leaf, default)
 
     mode = _coil_knob("processing_mode", "coil_processing_mode")
     if mode not in _MODE_TO_AXES:
@@ -128,24 +194,14 @@ def _derive_coil_processing_from_legacy(raw: dict[str, Any]) -> dict[str, Any]:
 
 
 def _sync_coil_processing_to_legacy(raw: dict[str, Any]) -> dict[str, Any]:
-    """Drive the legacy ``data.coil_processing_mode`` machinery from the unified
-    ``physics.coil_processing`` block (compression axis).
+    """Derive ``data.coils.processing_mode`` from the ``physics.coil_processing`` block.
 
-    The battle-tested per-sample compression path
-    (``FastMRISubjectBuilder._apply_coil_processing``) reads the string
-    ``data.coil_processing_mode``. When a user authors the new unified block,
-    this sync derives the legacy mode from it so the new knob actually executes
-    compression — without reimplementing it or double-applying (pitfall #15).
-
-    Opt-in and silent: a no-op when the new block is absent, so legacy YAMLs that
-    use ``data.coil_processing_mode`` load byte-for-byte unchanged (the knob is
-    NOT deprecated — there is deliberately no legacy→new migration that would
-    warn on every such config). Only the *compression* axis maps to
-    ``coil_processing_mode``; the estimation axis is consumed by the strategy
-    smaps path and the combine axis by ``coil_combine`` target generation. An
-    explicit new block wins over a conflicting legacy mode. Raises
-    ``NotImplementedError`` on the reserved ``gcc`` method (no silent no-op —
-    pitfall #9).
+    The block is the single source of coil handling; the mode is derived from it, after
+    :func:`_derive_coil_processing_from_legacy` has filled the axes a mode-only arm leaves
+    unset. A block with a legacy mode (:func:`legacy_mode_of_axes`) sets it; a block with
+    none keeps the declared mode, except that ``svd`` compression always derives ``svd``
+    (chain-owned). A declared mode that disagrees raises; ``gcc`` raises
+    ``NotImplementedError``. A no-op when the block is absent.
     """
     physics = raw.get("physics")
     if not isinstance(physics, dict):
@@ -153,43 +209,34 @@ def _sync_coil_processing_to_legacy(raw: dict[str, Any]) -> dict[str, Any]:
     cp = physics.get("coil_processing")
     if not isinstance(cp, dict):
         return raw
-    comp = cp.get("compression")
-    if not isinstance(comp, dict):
-        return raw
-    method = comp.get("method", "none")
+    axes = block_axes(cp)
     data = raw.get("data")
     if not isinstance(data, dict):
         data = {}
         raw["data"] = data
-    if method == "svd":
-        # Canonical path, and the legacy spelling cleared with it. This bridge
-        # used to write `data.coil_processing_mode`, which collided with an arm
-        # already migrated to `data.coils.processing_mode` ("two spellings
-        # disagree"). `override_knob` rather than `default_knob` because the
-        # docstring's contract is that the new block WINS -- the v6.1 template
-        # authors `coils.processing_mode: 'none'`, so deferring would make the
-        # unified block inert for every arm derived from it (pitfall #16).
-        derived = {"coil_processing_mode": "svd"}
-        if "num_virtual_coils" in comp:
-            derived["num_virtual_coils"] = comp["num_virtual_coils"]
-        if comp.get("calibration_lines") is not None:
-            derived["svd_calibration_lines"] = comp["calibration_lines"]
-        for leaf, value in derived.items():
-            displaced = override_knob(data, "data", leaf, value)
-            if displaced is not UNDECLARED and displaced != value:
-                logging.getLogger(__name__).info(
-                    "[COIL SYNC] physics.coil_processing.compression -> "
-                    "data.%s=%r (was %r; the unified block wins)",
-                    leaf,
-                    value,
-                    displaced,
-                )
-    elif method == "gcc":
+    declared = _declared_coil_knob(data, "processing_mode", "coil_processing_mode")
+    derived = legacy_mode_of_axes(*axes)
+    if declared is not None:
+        refuse_mode_against_block(declared, derived, axes)
+    if axes[0] == "gcc":
         raise NotImplementedError(
             "physics.coil_processing.compression.method='gcc' is reserved but "
             "not implemented; use 'svd' or 'none'."
         )
-    # method == "none": leave data.coil_processing_mode at its existing value.
+    if axes[0] == "svd":
+        derived = "svd"
+    # svd always writes its leaves: the block's coil count wins over data.coils.
+    if derived is None or (derived != "svd" and derived == (declared or "none")):
+        return raw
+    leaves = {"coil_processing_mode": derived}
+    comp = cp.get("compression")
+    if derived == "svd" and isinstance(comp, dict):
+        if "num_virtual_coils" in comp:
+            leaves["num_virtual_coils"] = comp["num_virtual_coils"]
+        if comp.get("calibration_lines") is not None:
+            leaves["svd_calibration_lines"] = comp["calibration_lines"]
+    for leaf, value in leaves.items():
+        override_knob(data, "data", leaf, value)
     return raw
 
 
@@ -201,8 +248,10 @@ class YAMLConfigLoader(IConfigLoader):
         if yaml is None:
             msg = "PyYAML not available. Install with: pip install PyYAML"
             raise ImportError(msg)
+        from spectramr.config.io import load_yaml_strict
+
         with open(path) as f:
-            data = yaml.safe_load(f)
+            data = load_yaml_strict(f)
         return Config(data)
 
     def load_from_dict(self, config_dict: dict[str, Any]) -> IConfig:
@@ -228,7 +277,6 @@ class ConfigValidator(IConfigValidator):
     """Configuration validator."""
 
     def __init__(self) -> None:
-        """__init__."""
         self._errors: list[str] = []
 
     def validate(self, config: IConfig) -> bool:
@@ -250,11 +298,6 @@ class Config(IConfig):
     """
 
     def __init__(self, data: dict[str, Any]):
-        """__init__.
-
-        Args:
-            data (dict[str, Any]): Description.
-        """
         self._data = data
         self._validator = ConfigValidator()
 
@@ -297,90 +340,45 @@ class Config(IConfig):
     # Training config properties
     @property
     def epochs(self) -> int:
-        """epochs.
-
-        Returns:
-            int: Description.
-        """
         val = self._data.get("epochs")
         return int(val) if val is not None else 200
 
     @property
     def batch_size(self) -> int:
-        """batch_size.
-
-        Returns:
-            int: Description.
-        """
         val = self._data.get("batch_size")
         return int(val) if val is not None else 4
 
     @property
     def learning_rate(self) -> float:
-        """learning_rate.
-
-        Returns:
-            float: Description.
-        """
         val = self._data.get("learning_rate")
         return float(val) if val is not None else 1e-5
 
     @property
     def model_type(self) -> str:
-        """model_type.
-
-        Returns:
-            str: Description.
-        """
         return str(self._data.get("model_type", "unet"))
 
     # Model config properties
     @property
     def in_channels(self) -> int:
-        """in_channels.
-
-        Returns:
-            int: Description.
-        """
         val = self._data.get("in_channels")
         return int(val) if val is not None else 1
 
     @property
     def out_channels(self) -> int:
-        """out_channels.
-
-        Returns:
-            int: Description.
-        """
         val = self._data.get("out_channels")
         return int(val) if val is not None else 1
 
     @property
     def model_kwargs(self) -> dict[str, Any]:
-        """model_kwargs.
-
-        Returns:
-            dict[str, Any]: Description.
-        """
         return dict(self._data.get("model_kwargs", {}))
 
     # Data config properties
     @property
     def input_lr_dir(self) -> str:
-        """input_lr_dir.
-
-        Returns:
-            str: Description.
-        """
         return str(self._data.get("input_lr_dir", "./data_synthetic/A_LRSI"))
 
     @property
     def input_hr_dir(self) -> str:
-        """input_hr_dir.
-
-        Returns:
-            str: Description.
-        """
         return str(self._data.get("input_hr_dir", "./data_synthetic/A_HRSI"))
 
 
@@ -392,7 +390,6 @@ class ConfigFactory:
     """
 
     def __init__(self) -> None:
-        """__init__."""
         self._loaders: dict[str, IConfigLoader] = {
             ".yaml": YAMLConfigLoader(),
             ".yml": YAMLConfigLoader(),

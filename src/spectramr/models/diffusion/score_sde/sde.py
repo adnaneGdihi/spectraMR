@@ -76,13 +76,6 @@ class VESDE(SDE):
     """
 
     def __init__(self, sigma_min: float = 0.01, sigma_max: float = 50.0, N: int = 1000):
-        """__init__.
-
-        Args:
-            sigma_min (float): Description.
-            sigma_max (float): Description.
-            N (int): Description.
-        """
         super().__init__(N)
         self.sigma_min = sigma_min
         self.sigma_max = sigma_max
@@ -90,11 +83,6 @@ class VESDE(SDE):
 
     @property
     def T(self) -> float:
-        """T.
-
-        Returns:
-            float: Description.
-        """
         return 1.0
 
     def sigma(self, t: Tensor) -> Tensor:
@@ -104,14 +92,6 @@ class VESDE(SDE):
     def sde(
         self, x: Float[Tensor, "B C D H W"], t: Float[Tensor, B]
     ) -> tuple[Float[Tensor, "B C D H W"], Float[Tensor, "B C D H W"]]:
-        """sde.
-
-        Args:
-            x (Float[Tensor, 'B C D H W']): Description.
-            t (Float[Tensor, B]): Description.
-        Returns:
-            tuple[Float[Tensor, 'B C D H W'], Float[Tensor, 'B C D H W']]: Description.
-        """
         sigma = self.sigma(t)
         drift = torch.zeros_like(x)
 
@@ -136,14 +116,6 @@ class VESDE(SDE):
         # Using simplified version for now.
 
         # sigma(t) = sigma_min * (sigma_max/sigma_min)^t
-        """marginal_prob.
-
-        Args:
-            x (Float[Tensor, 'B C D H W']): Description.
-            t (Float[Tensor, B]): Description.
-        Returns:
-            tuple[Float[Tensor, 'B C D H W'], Float[Tensor, 'B C D H W']]: Description.
-        """
         t = t.to(x.device)
         std = self.sigma(t)
 
@@ -155,25 +127,10 @@ class VESDE(SDE):
         return mean, std
 
     def prior_sampling(self, shape: tuple[int, ...], device: torch.device) -> Float[Tensor, ...]:
-        """prior_sampling.
-
-        Args:
-            shape (tuple[int, ...]): Description.
-            device (torch.device): Description.
-        Returns:
-            Float[Tensor, ...]: Description.
-        """
         return torch.randn(*shape, device=device) * self.sigma_max
 
     def prior_logp(self, z: Float[Tensor, "B C D H W"]) -> Float[Tensor, B]:
         # N(0, sigma_max^2 I)
-        """prior_logp.
-
-        Args:
-            z (Float[Tensor, 'B C D H W']): Description.
-        Returns:
-            Float[Tensor, B]: Description.
-        """
         shape = z.shape
         N = np.prod(shape[1:])
 
@@ -189,13 +146,6 @@ class VPSDE(SDE):
     """
 
     def __init__(self, beta_min: float = 0.1, beta_max: float = 20.0, N: int = 1000):
-        """__init__.
-
-        Args:
-            beta_min (float): Description.
-            beta_max (float): Description.
-            N (int): Description.
-        """
         super().__init__(N)
         self.beta_0 = beta_min
         self.beta_1 = beta_max
@@ -207,25 +157,12 @@ class VPSDE(SDE):
 
     @property
     def T(self) -> float:
-        """T.
-
-        Returns:
-            float: Description.
-        """
         return 1.0
 
     def sde(
         self, x: Float[Tensor, "B C D H W"], t: Float[Tensor, B]
     ) -> tuple[Float[Tensor, "B C D H W"], Float[Tensor, "B C D H W"]]:
         # beta(t) = beta_0 + t * (beta_1 - beta_0)
-        """sde.
-
-        Args:
-            x (Float[Tensor, 'B C D H W']): Description.
-            t (Float[Tensor, B]): Description.
-        Returns:
-            tuple[Float[Tensor, 'B C D H W'], Float[Tensor, 'B C D H W']]: Description.
-        """
         beta_t = self.beta_0 + t * (self.beta_1 - self.beta_0)
 
         view_shape = [t.shape[0]] + [1] * (x.ndim - 1)
@@ -240,14 +177,6 @@ class VPSDE(SDE):
         self, x: Float[Tensor, "B C D H W"], t: Float[Tensor, B]
     ) -> tuple[Float[Tensor, "B C D H W"], Float[Tensor, "B C D H W"]]:
         # Integ beta(s) ds = 0.5 * t^2 * (b1-b0) + t * b0
-        """marginal_prob.
-
-        Args:
-            x (Float[Tensor, 'B C D H W']): Description.
-            t (Float[Tensor, B]): Description.
-        Returns:
-            tuple[Float[Tensor, 'B C D H W'], Float[Tensor, 'B C D H W']]: Description.
-        """
         log_mean_coeff = -0.25 * t**2 * (self.beta_1 - self.beta_0) - 0.5 * t * self.beta_0
 
         view_shape = [t.shape[0]] + [1] * (x.ndim - 1)
@@ -259,25 +188,10 @@ class VPSDE(SDE):
         return mean_coeff * x, std
 
     def prior_sampling(self, shape: tuple[int, ...], device: torch.device) -> Float[Tensor, ...]:
-        """prior_sampling.
-
-        Args:
-            shape (tuple[int, ...]): Description.
-            device (torch.device): Description.
-        Returns:
-            Float[Tensor, ...]: Description.
-        """
         return torch.randn(*shape, device=device)
 
     def prior_logp(self, z: Float[Tensor, "B C D H W"]) -> Float[Tensor, B]:
         # N(0, I)
-        """prior_logp.
-
-        Args:
-            z (Float[Tensor, 'B C D H W']): Description.
-        Returns:
-            Float[Tensor, B]: Description.
-        """
         shape = z.shape
         N = np.prod(shape[1:])
         return -N / 2.0 * np.log(2 * np.pi) - torch.sum(z**2, dim=(1, 2, 3, 4)) / 2.0

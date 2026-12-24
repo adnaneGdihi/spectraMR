@@ -23,6 +23,9 @@ def test_trajectory_recon_config_fields_and_validation():
     # invalid units rejected (Literal)
     with pytest.raises(Exception):
         TrainingConfigTrajectoryRecon(trajectory_units="furlongs")
+    # The metric grades cycles_per_fov only: rad_per_pixel is refused at load, not at construction.
+    with pytest.raises(ValueError, match="cycles_per_fov"):
+        TrainingConfigTrajectoryRecon(trajectory_units="rad_per_pixel")
 
 
 def test_trajectory_recon_mounted_on_training_schema():

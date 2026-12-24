@@ -48,35 +48,10 @@ class StochasticDepth(nn.Module):
     """Implements DropPath/Stochastic Depth used in residual blocks."""
 
     def __init__(self, drop_prob: float) -> None:
-        """__init__.
-
-        Args:
-            drop_prob (float): Description.
-        """
         super().__init__()
         self.drop_prob = float(drop_prob)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for StochasticDepth.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
-        """
         if not self.training or self.drop_prob == 0.0:
             return x
         keep_prob = 1.0 - self.drop_prob
@@ -98,12 +73,6 @@ class DIVOv3ResidualBlock(nn.Module):
         channels: int,
         drop_path_prob: float = 0.0,
     ) -> None:
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            drop_path_prob (float): Description.
-        """
         super().__init__()
         self.conv_dw = nn.Conv2d(
             channels,
@@ -140,26 +109,6 @@ class DIVOv3ResidualBlock(nn.Module):
         self.stochastic_depth = StochasticDepth(drop_path_prob)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for DIVOv3ResidualBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
-        """
         identity = x
         out = self.conv_dw(x)
         out = self.norm_dw(out)
@@ -187,11 +136,6 @@ class DIVOv3Encoder(LatentAccessMixin, nn.Module, IModel, metaclass=ModuleABCMet
         config: DIVOv3EncoderConfig | None = None,
         **kwargs,
     ) -> None:
-        """__init__.
-
-        Args:
-            config (DIVOv3EncoderConfig | None): Description.
-        """
         super().__init__()
         LatentAccessMixin.__init__(self)
         if config is None:
@@ -290,27 +234,6 @@ class DIVOv3Encoder(LatentAccessMixin, nn.Module, IModel, metaclass=ModuleABCMet
         *,
         return_embedding: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            return_embedding (bool): Description.
-        Returns:
-            torch.Tensor | tuple[torch.Tensor, torch.Tensor]: Description.
-
-        forward method for DIVOv3Encoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor | tuple[torch.Tensor, torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
-        """
         skips: list[torch.Tensor] = []
         out = self.stem(x)
         skips.append(out)

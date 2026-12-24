@@ -7,7 +7,7 @@ D-H). Each is validated here, once, and the generator, the sampler and the
 and the audit cannot disagree about a value.
 
 ``reverse_decay_envelope`` (F)
-    ``off`` | ``per_sample`` | ``batch_pooled`` | ``per_sample_radial`` |
+    ``off`` | ``per_sample`` | ``batch_pooled`` | ``per_sample_directional`` | ``per_sample_radial`` |
     ``batch_pooled_radial``. Fits the power-law decay of the measured bins and
     bounds every unmeasured bin by it (``reverse_decay``). A bin is one of the
     mask's lines (a row or a column, whichever axis the mask removes lines
@@ -39,9 +39,15 @@ and the audit cannot disagree about a value.
     helps. Every other loop refuses it: ``additive`` discards the measured-line
     update until its last step, and the remaining loops pin or blend by
     construction.
+``reverse_noise_order``
+    ``before_bound`` | ``after_bound``. Where ``sampler_sigma`` noise enters an
+    estimate: before the clamp (the default), which then bounds mean plus noise,
+    or after it, so the clamp bounds only the mean and the noise keeps its spread.
+    Declaring it at ``sampler_sigma: 0`` raises, since it then changes nothing.
 
-None of the four changes the energy bound of the loop it runs in; each only
-removes energy or moves an estimate before the bound is applied. Plain
+No key changes the energy bound of the loop it runs in; each removes energy or
+moves an estimate before the bound is applied, except ``reverse_noise_order:
+after_bound``, which adds the noise after it. Plain
 ``additive`` and hard-freeze ``replace_freeze`` do not call the hooks, so a key
 set under them would be unread and raises. ``additive`` also bounds nothing, so
 ``reverse_clip_ratio`` raises there too unless ``reverse_integrity_check`` reads it
@@ -52,54 +58,31 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-#: Bansal's additive loop, the one reverse mode that applies no magnitude bound.
-UNBOUNDED_REVERSE_MODE = "additive"
-
-#: The freeze loop that hard-pins the measured lines whatever ``dc_method`` says.
-HARD_PINNED_REVERSE_MODE = "replace_freeze"
-
-#: The support-ordered commitment loop (Algorithm D).
-SUPPORT_ORDERED_REVERSE_MODE = "support_ordered_dc"
-
-#: The loops whose measured lines are rewritten each step, so ``reverse_dc`` changes the trajectory.
-UNCONSTRAINABLE_REVERSE_MODES: frozenset[str] = frozenset({"replace_freeze_dc", "replace_freeze_dc_t0"})
-
-#: Reverse modes whose loops call the projection and decay-bound hooks.
-HOOKED_REVERSE_MODES: frozenset[str] = frozenset(
-    {
-        "additive_normalized",
-        "replace_freeze_dc",
-        "replace_freeze_dc_t0",
-        "reveal_refine_dc",
-        "single_call_dc",
-        SUPPORT_ORDERED_REVERSE_MODE,
-    }
+from spectramr.infrastructure.physics.data_consistency import DISABLED_DC_METHOD
+from spectramr.models.diffusion.reverse_physics_constants import (
+    DECAY_ENVELOPE_SHAPES,
+    HARD_PINNED_REVERSE_MODE,
+    HOOKED_REVERSE_MODES,
+    LINE_ENVELOPE_AXIS,
+    REVERSE_PHYSICS_KEYS,
+    SUPPORT_ORDERED_REVERSE_MODE,
+    UNBOUNDED_REVERSE_MODE,
+    UNCONSTRAINABLE_REVERSE_MODES,
+    VALID_DC_TRUST,
+    VALID_DECAY_ENVELOPES,
+    VALID_NOISE_ORDERS,
+    VALID_OBSERVED_INPUT,
+    VALID_PROJECTIONS,
+    VALID_REVERSE_DC,
 )
 
-#: ``reverse_decay_envelope`` -> (one slope pooled across the batch, the axis the fit bins over).
-#: ``line`` is the mask's own line axis, resolved per sampler from its process
-#: (``reverse_decay_axis.LINE_DECAY_AXES``); it was a fixed ``row`` until #2160.
-LINE_ENVELOPE_AXIS = "line"
-DECAY_ENVELOPE_SHAPES: dict[str, tuple[bool, str]] = {
-    "per_sample": (False, LINE_ENVELOPE_AXIS),
-    "batch_pooled": (True, LINE_ENVELOPE_AXIS),
-    "per_sample_radial": (False, "radial"),
-    "batch_pooled_radial": (True, "radial"),
-}
 
-VALID_DECAY_ENVELOPES: frozenset[str] = frozenset({"off", *DECAY_ENVELOPE_SHAPES})
-VALID_PROJECTIONS: frozenset[str] = frozenset({"none", "spirit", "joint_tv"})
-VALID_DC_TRUST: frozenset[str] = frozenset({"measured", "fitted_decay"})
-VALID_REVERSE_DC: frozenset[str] = frozenset({"per_step", "unconstrained"})
+class ReversePhysicsError(ValueError):
+    """A refused reverse-physics combination; ``code`` names which check fired."""
 
-#: ``model_kwargs`` key of each field, for error messages and the audit's yaml_keys.
-REVERSE_PHYSICS_KEYS: dict[str, str] = {
-    "decay_envelope": "reverse_decay_envelope",
-    "projection": "reverse_projection",
-    "dc_trust": "reverse_dc_trust",
-    "support_radius": "reverse_support_radius",
-    "reverse_dc": "reverse_dc",
-}
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 @dataclass(frozen=True)
@@ -111,13 +94,15 @@ class ReversePhysics:
     dc_trust: str = "measured"
     support_radius: int | None = None
     reverse_dc: str = "per_step"
+    observed_input: str = "state"
+    noise_order: str = "before_bound"
 
 
 def _choice(key: str, value: object, valid: frozenset[str], default: str) -> str:
     if value is None:
         return default
     if not isinstance(value, str) or value not in valid:
-        raise ValueError(f"{key}={value!r} is not one of {sorted(valid)}.")
+        raise ReversePhysicsError("bad_value", f"{key}={value!r} is not one of {sorted(valid)}.")
     return value
 
 
@@ -125,18 +110,20 @@ def _support_radius(reverse_mode: str, value: object) -> int | None:
     key = REVERSE_PHYSICS_KEYS["support_radius"]
     if reverse_mode != SUPPORT_ORDERED_REVERSE_MODE:
         if value is not None:
-            raise ValueError(
+            raise ReversePhysicsError(
+                "radius_unread",
                 f"{key} is read only by reverse_sampling_mode="
                 f"{SUPPORT_ORDERED_REVERSE_MODE!r}; it was set under {reverse_mode!r}."
             )
         return None
     if value is None:
-        raise ValueError(
+        raise ReversePhysicsError(
+            "radius_missing",
             f"reverse_sampling_mode={SUPPORT_ORDERED_REVERSE_MODE!r} requires {key}, "
             "the reach in phase-encode lines within which a line counts as supported."
         )
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise ValueError(f"{key} must be an integer >= 1, got {value!r}.")
+        raise ReversePhysicsError("radius_bad", f"{key} must be an integer >= 1, got {value!r}.")
     return value
 
 
@@ -149,6 +136,8 @@ def resolve_reverse_physics(
     dc_trust: object = None,
     support_radius: object = None,
     reverse_dc: object = None,
+    observed_input: object = None,
+    noise_order: object = None,
 ) -> ReversePhysics:
     """Validate the physics keys against the mode and ``dc_method``; raise on any mismatch."""
     resolved = ReversePhysics(
@@ -163,16 +152,48 @@ def resolve_reverse_physics(
         reverse_dc=_choice(
             REVERSE_PHYSICS_KEYS["reverse_dc"], reverse_dc, VALID_REVERSE_DC, "per_step"
         ),
+        observed_input=_choice(
+            REVERSE_PHYSICS_KEYS["observed_input"], observed_input, VALID_OBSERVED_INPUT, "state"
+        ),
+        noise_order=_choice(
+            REVERSE_PHYSICS_KEYS["noise_order"], noise_order, VALID_NOISE_ORDERS, "before_bound"
+        ),
     )
+    if resolved.observed_input != "state" and reverse_mode not in UNCONSTRAINABLE_REVERSE_MODES:
+        raise ReversePhysicsError(
+            "observed_unread",
+            f"{REVERSE_PHYSICS_KEYS['observed_input']}={resolved.observed_input!r} is read only by "
+            f"reverse_sampling_mode in {sorted(UNCONSTRAINABLE_REVERSE_MODES)}; under "
+            f"{reverse_mode!r} the observed bins are not rewritten between calls."
+        )
+    if (
+        resolved.observed_input != "state"
+        and dc_method == "hard"
+        and resolved.reverse_dc == "per_step"
+    ):
+        raise ReversePhysicsError(
+            "observed_inert",
+            f"{REVERSE_PHYSICS_KEYS['observed_input']}={resolved.observed_input!r} changes nothing "
+            "under dc_method='hard': hard DC already pins the observed bins to the measurement."
+        )
+    if dc_method == DISABLED_DC_METHOD and resolved.reverse_dc != "unconstrained":
+        raise ReversePhysicsError(
+            "dc_none_constrained",
+            f"dc_method={DISABLED_DC_METHOD!r} writes no data consistency, which only "
+            "reverse_dc='unconstrained' runs; under reverse_dc="
+            f"{resolved.reverse_dc!r} the reverse loop would need a DC operator."
+        )
     if resolved.reverse_dc == "unconstrained":
         if reverse_mode not in UNCONSTRAINABLE_REVERSE_MODES:
-            raise ValueError(
+            raise ReversePhysicsError(
+                "unconstrained_unread",
                 f"reverse_dc='unconstrained' is read only by reverse_sampling_mode in "
                 f"{sorted(UNCONSTRAINABLE_REVERSE_MODES)}; under {reverse_mode!r} the "
                 "control would still be data-consistent or would differ only at its last step."
             )
         if resolved.dc_trust != "measured":
-            raise ValueError(
+            raise ReversePhysicsError(
+                "unconstrained_trust",
                 f"reverse_dc='unconstrained' writes no data consistency, so "
                 f"reverse_dc_trust={resolved.dc_trust!r} would be unread."
             )
@@ -182,34 +203,40 @@ def resolve_reverse_physics(
             ("decay_envelope", "off"),
             ("projection", "none"),
             ("dc_trust", "measured"),
+            ("noise_order", "before_bound"),
         )
         if getattr(resolved, name) != off
     ]
     if engaged and reverse_mode not in HOOKED_REVERSE_MODES:
-        raise ValueError(
+        raise ReversePhysicsError(
+            "hooks_unread",
             f"{', '.join(engaged)} {'is' if len(engaged) == 1 else 'are'} not read by "
             f"reverse_sampling_mode={reverse_mode!r}. Modes that read them: "
             f"{sorted(HOOKED_REVERSE_MODES)}."
         )
     if reverse_mode == HARD_PINNED_REVERSE_MODE and dc_method != "hard":
-        raise ValueError(
+        raise ReversePhysicsError(
+            "pinned_reads_no_dc",
             f"reverse_sampling_mode={HARD_PINNED_REVERSE_MODE!r} pins the measured lines to "
             f"the measurement and never reads dc_method={dc_method!r}; use "
             "'replace_freeze_dc' to run that data consistency in the same loop."
         )
     if resolved.dc_trust == "fitted_decay":
         if dc_method != "noise_adaptive":
-            raise ValueError(
+            raise ReversePhysicsError(
+                "trust_needs_noise_adaptive",
                 "reverse_dc_trust='fitted_decay' sets the Wiener signal power of "
                 f"dc_method='noise_adaptive'; this arm declares dc_method={dc_method!r}."
             )
         if resolved.decay_envelope == "off":
-            raise ValueError(
+            raise ReversePhysicsError(
+                "trust_needs_envelope",
                 "reverse_dc_trust='fitted_decay' takes its signal power from the decay "
                 "envelope; set reverse_decay_envelope to 'per_sample' or 'batch_pooled'."
             )
         if DECAY_ENVELOPE_SHAPES[resolved.decay_envelope][1] != LINE_ENVELOPE_AXIS:
-            raise ValueError(
+            raise ReversePhysicsError(
+                "trust_needs_line_envelope",
                 "reverse_dc_trust='fitted_decay' builds a separable S(|k_line|) q(k_across) "
                 "signal power from a line envelope; "
                 f"reverse_decay_envelope={resolved.decay_envelope!r} "
@@ -239,6 +266,12 @@ def resolve_reverse_physics_kwargs(
             "reverse_dc='unconstrained' with dc_passthrough_center_size pins the centre "
             "patch to the measurement after the loop; drop one of them."
         )
+    noise_key = REVERSE_PHYSICS_KEYS["noise_order"]
+    if noise_key in model_kwargs and float(model_kwargs.get("sampler_sigma") or 0.0) == 0.0:
+        raise ValueError(
+            f"{noise_key} changes nothing at sampler_sigma=0: no reverse-step noise is "
+            "injected. Remove it, or set model.model_kwargs.sampler_sigma > 0."
+        )
     return resolve_reverse_physics(
         reverse_mode,
         dc_method,
@@ -247,19 +280,8 @@ def resolve_reverse_physics_kwargs(
 
 
 __all__ = [
-    "DECAY_ENVELOPE_SHAPES",
-    "LINE_ENVELOPE_AXIS",
-    "HARD_PINNED_REVERSE_MODE",
-    "HOOKED_REVERSE_MODES",
-    "REVERSE_PHYSICS_KEYS",
-    "SUPPORT_ORDERED_REVERSE_MODE",
-    "UNBOUNDED_REVERSE_MODE",
-    "UNCONSTRAINABLE_REVERSE_MODES",
-    "VALID_DC_TRUST",
-    "VALID_DECAY_ENVELOPES",
-    "VALID_PROJECTIONS",
-    "VALID_REVERSE_DC",
     "ReversePhysics",
+    "ReversePhysicsError",
     "resolve_reverse_physics",
     "resolve_reverse_physics_kwargs",
 ]

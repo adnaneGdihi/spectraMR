@@ -23,12 +23,6 @@ class WassersteinDiscriminator(nn.Module):
     """Critic network for estimating Wasserstein Distance."""
 
     def __init__(self, in_channels: int = 1, ndf: int = 64):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            ndf (int): Description.
-        """
         super().__init__()
 
         # Simple 3D PatchGAN-style discriminator
@@ -48,25 +42,6 @@ class WassersteinDiscriminator(nn.Module):
         )
 
     def forward(self, x: Float[Tensor, "B C D H W"]) -> Float[Tensor, "B 1 D2 H2 W2"]:
-        """forward.
-
-        Args:
-            x (Float[Tensor, 'B C D H W']): Description.
-        Returns:
-            Float[Tensor, 'B 1 D2 H2 W2']: Description.
-
-        forward method for WassersteinDiscriminator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Float[Tensor, 'B 1 D2 H2 W2']: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.main(x)
 
 
@@ -79,13 +54,6 @@ class KidotTransport:
         optimizer_D: torch.optim.Optimizer,
         lambda_gp: float = 10.0,
     ):
-        """__init__.
-
-        Args:
-            discriminator (WassersteinDiscriminator): Description.
-            optimizer_D (torch.optim.Optimizer): Description.
-            lambda_gp (float): Description.
-        """
         self.discriminator = discriminator
         self.optimizer_D = optimizer_D
         self.lambda_gp = lambda_gp

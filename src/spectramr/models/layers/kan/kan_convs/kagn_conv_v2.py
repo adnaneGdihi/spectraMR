@@ -4,7 +4,10 @@ import torch
 from torch import nn
 from torch.nn.functional import conv1d, conv2d, conv3d
 
+from spectramr.models.initialization import kan_layer
 
+
+@kan_layer
 class KAGNConvNDLayerV2(nn.Module):
     """KAGNConvNDLayerV2 class."""
 
@@ -25,23 +28,6 @@ class KAGNConvNDLayerV2(nn.Module):
         ndim: int = 2.0,
         **norm_kwargs,
     ):
-        """__init__.
-
-        Args:
-            conv_class (Any): Description.
-            norm_class (Any): Description.
-            conv_w_fun (Any): Description.
-            input_dim (Any): Description.
-            output_dim (Any): Description.
-            degree (Any): Description.
-            kernel_size (Any): Description.
-            groups (Any): Description.
-            padding (Any): Description.
-            stride (Any): Description.
-            dilation (Any): Description.
-            dropout (float): Description.
-            ndim (int): Description.
-        """
         super().__init__()
         self.inputdim = input_dim
         self.outdim = output_dim
@@ -116,26 +102,10 @@ class KAGNConvNDLayerV2(nn.Module):
         )
 
     def beta(self, n, m):
-        """beta.
-
-        Args:
-            n (Any): Description.
-            m (Any): Description.
-        Returns:
-            Any: Description.
-        """
         return (((m + n) * (m - n) * n**2) / (m**2 / (4.0 * n**2 - 1.0))) * self.beta_weights[n]
 
     # @lru_cache(maxsize=128) # This is commented out as it can cause errors with tensor inputs
     def gram_poly(self, x, degree):
-        """gram_poly.
-
-        Args:
-            x (Any): Description.
-            degree (Any): Description.
-        Returns:
-            Any: Description.
-        """
         p0 = x.new_ones(x.size())
 
         if degree == 0:
@@ -157,13 +127,6 @@ class KAGNConvNDLayerV2(nn.Module):
     def forward_kag(self, x):
         # Apply base activation to input and then linear transform with base
         # weights
-        """forward_kag.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-        """
         basis = self.base_conv(self.base_activation(x))
 
         # Normalize x to the range [-1, 1] for stable Legendre polynomial
@@ -185,25 +148,6 @@ class KAGNConvNDLayerV2(nn.Module):
         return y
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for KAGNConvNDLayerV2.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.forward_kag(x)
 
 
@@ -224,20 +168,6 @@ class KAGNConv3DLayerV2(KAGNConvNDLayerV2):
         norm_layer=nn.InstanceNorm3d,
         **norm_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_dim (Any): Description.
-            output_dim (Any): Description.
-            kernel_size (Any): Description.
-            degree (Any): Description.
-            groups (Any): Description.
-            padding (Any): Description.
-            stride (Any): Description.
-            dilation (Any): Description.
-            dropout (float): Description.
-            norm_layer (Any): Description.
-        """
         super().__init__(
             nn.Conv3d,
             norm_layer,
@@ -273,20 +203,6 @@ class KAGNConv2DLayerV2(KAGNConvNDLayerV2):
         norm_layer=nn.InstanceNorm2d,
         **norm_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_dim (Any): Description.
-            output_dim (Any): Description.
-            kernel_size (Any): Description.
-            degree (Any): Description.
-            groups (Any): Description.
-            padding (Any): Description.
-            stride (Any): Description.
-            dilation (Any): Description.
-            dropout (float): Description.
-            norm_layer (Any): Description.
-        """
         super().__init__(
             nn.Conv2d,
             norm_layer,
@@ -322,20 +238,6 @@ class KAGNConv1DLayerV2(KAGNConvNDLayerV2):
         norm_layer=nn.InstanceNorm1d,
         **norm_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_dim (Any): Description.
-            output_dim (Any): Description.
-            kernel_size (Any): Description.
-            degree (Any): Description.
-            groups (Any): Description.
-            padding (Any): Description.
-            stride (Any): Description.
-            dilation (Any): Description.
-            dropout (float): Description.
-            norm_layer (Any): Description.
-        """
         super().__init__(
             nn.Conv1d,
             norm_layer,

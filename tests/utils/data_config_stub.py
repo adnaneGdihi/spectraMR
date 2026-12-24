@@ -67,6 +67,12 @@ _BLOCK_SCHEMAS: dict[str, str] = {
     "augmentation": "AugmentationConfigSchema",
     # Always present on the real schema; the m4raw route reads its vendor_map.
     "multi_contrast": "MultiContrastConfigSchema",
+    # Always present on the real schema; the m4raw and kspace routes and the director read it.
+    "groups": "DataGroupsConfigSchema",
+    # Always present on the real schema; every loader builder reads it for the reader cache.
+    "caching": "CachingPolicy",
+    # Always present on the real schema; every loader builder reads it for the data precision.
+    "precision": "PrecisionConfigSchema",
 }
 
 # Legacy flat kwarg -> (sub-block, canonical leaf). Mirrors the `fold` records in
@@ -137,7 +143,6 @@ FLAT_TO_CANONICAL: dict[str, tuple[str, str]] = {
     "patch_size": ("sampling", "patch_size"),
     "samples_per_volume": ("sampling", "samples_per_volume"),
     "queue_length": ("sampling", "queue_length"),
-    "subject_prefetch": ("sampling", "subject_prefetch"),
     "enable_slab_mode": ("sampling", "enable_slab_mode"),
     "slice_2d": ("sampling", "enable_slice_2d"),
     "num_synthetic_samples": ("sampling", "num_synthetic_samples"),
@@ -184,7 +189,7 @@ class DataConfigStub(SimpleNamespace):
 
     def __init__(self, **kwargs: Any) -> None:
         blocks = nested_blocks()
-        # `TorchIOTransformConfig.from_training_config` reads `config.undersampling`,
+        # `chain_config_from_training_config` reads `config.undersampling`,
         # the phase-11 TOP-LEVEL block. Production never hands it a bare
         # `data:` object -- every call site wraps one in a `ConfigProxy` that
         # sets `self.undersampling = a_conf` (four of them, e.g.
@@ -193,6 +198,10 @@ class DataConfigStub(SimpleNamespace):
         from spectramr.config.schemas.acceleration import AccelerationConfigSchema
 
         blocks.setdefault("undersampling", AccelerationConfigSchema())
+        # Root fields every chain reads, at the schema's own defaults.
+        from spectramr.config.schemas.data import DataConfigSchema
+
+        kwargs.setdefault("nufft_backend", DataConfigSchema.model_fields["nufft_backend"].default)
         for flat, (block, leaf) in FLAT_TO_CANONICAL.items():
             if flat in kwargs:
                 # Every sub-block is frozen=True, so copy rather than mutate.

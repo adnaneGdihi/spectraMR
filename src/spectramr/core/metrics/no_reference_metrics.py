@@ -18,10 +18,14 @@ import torch.nn.functional as F
 
 from spectramr.core.metrics.registry import register_metric
 
+# Paired-product orientations (horizontal, vertical, two diagonals).
+_NIQE_SHIFTS = ((0, 1), (1, 0), (1, 1), (-1, 1))
+# Patch elements fitted per batch, bounding the float64 temporaries to ~100 MB.
+_NIQE_CHUNK_ELEMS = 1 << 21
+
 
 @register_metric(
     "tenengrad_variance",
-    aliases=["TenengradVariance", "tenengrad"],
     requires_reference=False,
 )
 class TenengradVariance:
@@ -42,21 +46,9 @@ class TenengradVariance:
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "tenengrad_variance"
 
-    @property
-    def higher_is_better(self) -> bool:
-        """higher_is_better.
-
-        Returns:
-            bool: Description.
-        """
-        return True
+    higher_is_better = True
 
     def __call__(
         self,
@@ -101,12 +93,11 @@ class TenengradVariance:
         gy = F.conv2d(x, sobel_y, padding=1)
         gradient_mag = torch.sqrt(gx**2 + gy**2 + 1e-8)
 
-        return gradient_mag.var().item()
+        return float(gradient_mag.var().item())
 
 
 @register_metric(
     "laplacian_variance",
-    aliases=["LaplacianVariance", "lap_var"],
     requires_reference=False,
 )
 class LaplacianVariance:
@@ -124,21 +115,9 @@ class LaplacianVariance:
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "laplacian_variance"
 
-    @property
-    def higher_is_better(self) -> bool:
-        """higher_is_better.
-
-        Returns:
-            bool: Description.
-        """
-        return True
+    higher_is_better = True
 
     def __call__(
         self,
@@ -174,10 +153,10 @@ class LaplacianVariance:
         ).reshape(1, 1, 3, 3)
 
         response = F.conv2d(x, lap, padding=1)
-        return response.var().item()
+        return float(response.var().item())
 
 
-@register_metric("niqe", aliases=["NIQE"], requires_reference=False)
+@register_metric("niqe", requires_reference=False)
 class NIQE:
     """Natural Image Quality Evaluator (NIQE) — Blind quality metric.
 
@@ -199,32 +178,14 @@ class NIQE:
     """
 
     def __init__(self, patch_size: int = 96, stride: int = 48) -> None:
-        """__init__.
-
-        Args:
-            patch_size (int): Description.
-            stride (int): Description.
-        """
         self.patch_size = patch_size
         self.stride = stride
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "niqe"
 
-    @property
-    def higher_is_better(self) -> bool:
-        """higher_is_better.
-
-        Returns:
-            bool: Description.
-        """
-        return False
+    higher_is_better = False
 
     def _compute_mscn(self, img: torch.Tensor) -> torch.Tensor:
         """Compute Mean Subtracted Contrast Normalized coefficients.
@@ -247,56 +208,63 @@ class NIQE:
 
         return (img - mu) / (sigma + 1.0)
 
-    def _fit_generalized_gaussian(self, data: torch.Tensor) -> tuple[float, float, float, float]:
-        """Fit asymmetric generalized Gaussian to MSCN data.
+    @staticmethod
+    def _fit_rows(rows: torch.Tensor) -> torch.Tensor:
+        """Asymmetric generalized-Gaussian features of each row of ``rows`` ``[P, N]``.
 
-        Returns mean, variance, left shape, right shape as features.
+        Returns ``[P, 4]``: mean, variance, and the variances left of (``<``) and
+        right of (``>=``) the mean, each falling back to the full variance when its
+        side holds fewer than two values. Every statistic is reduced the way CPU
+        ``torch.var`` reduces a compacted vector (float32 mean, float64 two-pass
+        deviations), so the batched result equals the former per-patch fit bit for bit.
         """
-        flat = data.flatten()
-        mean_val = flat.mean().item()
-        var_val = flat.var().item()
+        n = rows.shape[1]
+        mean = rows.mean(dim=1, keepdim=True)
+        x64 = rows.double()
+        var = ((x64 - mean.double()) ** 2).sum(dim=1) / (n - 1)
 
-        # Left and right variances for asymmetry
-        left = flat[flat < mean_val]
-        right = flat[flat >= mean_val]
-        left_var = left.var().item() if left.numel() > 1 else var_val
-        right_var = right.var().item() if right.numel() > 1 else var_val
+        def side_var(mask: torch.Tensor) -> torch.Tensor:
+            # where(), not a multiply: an inf outside the side must not become inf * 0 = nan.
+            count = mask.sum(dim=1)
+            side_mean = torch.where(mask, x64, 0.0).sum(dim=1, keepdim=True) / count.unsqueeze(1)
+            dev = torch.where(mask, (x64 - side_mean) ** 2, 0.0).sum(dim=1) / (count - 1)
+            return torch.where(count > 1, dev, var)
 
-        return mean_val, var_val, left_var, right_var
+        left = side_var(rows < mean)
+        right = side_var(rows >= mean)
+        return torch.stack([mean.squeeze(1), var.float(), left.float(), right.float()], dim=1)
 
     def _extract_features(self, img: torch.Tensor) -> torch.Tensor:
         """Extract NSS feature vector from patches.
 
         Args:
-            img: [1, 1, H, W] image.
+            img: [B, 1, H, W] image; each patch's statistics pool the whole batch.
 
         Returns:
-            Feature vector [num_patches, num_features].
+            Feature vector [num_patches, num_features], patches in row-major order.
         """
         mscn = self._compute_mscn(img)
-        h, w = mscn.shape[-2], mscn.shape[-1]
+        b, c, h, w = mscn.shape
         ps = self.patch_size
         st = self.stride
-
-        features_list = []
-        for y in range(0, h - ps + 1, st):
-            for x in range(0, w - ps + 1, st):
-                patch = mscn[:, :, y : y + ps, x : x + ps]
-                feats = list(self._fit_generalized_gaussian(patch))
-
-                # Paired products (horizontal, vertical, diag)
-                shifts = [(0, 1), (1, 0), (1, 1), (-1, 1)]
-                for dy, dx in shifts:
-                    shifted = torch.roll(patch, shifts=(dy, dx), dims=(2, 3))
-                    product = patch * shifted
-                    feats.extend(list(self._fit_generalized_gaussian(product)))
-
-                features_list.append(feats)
-
-        if not features_list:
+        if h < ps or w < ps:
             return torch.zeros(1, 20, device=img.device)
 
-        return torch.tensor(features_list, device=img.device, dtype=img.dtype)
+        # [nY, nX, B, C, ps, ps]; a view, copied one band of patch rows at a time.
+        grid = mscn.unfold(2, ps, st).unfold(3, ps, st).permute(2, 3, 0, 1, 4, 5)
+        n_x = grid.shape[1]
+        rows_per_chunk = max(1, _NIQE_CHUNK_ELEMS // (n_x * b * c * ps * ps))
+
+        features = []
+        for band in grid.split(rows_per_chunk):
+            # Each patch rolls within itself, as the per-patch loop did.
+            patches = band.reshape(-1, b, c, ps, ps)
+            fits = [self._fit_rows(patches.reshape(patches.shape[0], -1))]
+            for dy, dx in _NIQE_SHIFTS:
+                product = patches * torch.roll(patches, shifts=(dy, dx), dims=(3, 4))
+                fits.append(self._fit_rows(product.reshape(patches.shape[0], -1)))
+            features.append(torch.cat(fits, dim=1))
+        return torch.cat(features).to(img.dtype)
 
     def __call__(
         self,
@@ -351,12 +319,12 @@ class NIQE:
                     min=0.0,
                 )
             )
-            return mahal.mean().item()
+            return float(mahal.mean().item())
         except torch.linalg.LinAlgError:
             return float(features.var().item())
 
 
-@register_metric("brisque", aliases=["BRISQUE"], requires_reference=False)
+@register_metric("brisque", requires_reference=False)
 class BRISQUE:
     """BRISQUE — Blind/Referenceless Image Spatial Quality Evaluator.
 
@@ -381,21 +349,9 @@ class BRISQUE:
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "brisque"
 
-    @property
-    def higher_is_better(self) -> bool:
-        """higher_is_better.
-
-        Returns:
-            bool: Description.
-        """
-        return False
+    higher_is_better = False
 
     def _compute_mscn(self, img: torch.Tensor) -> torch.Tensor:
         """Compute MSCN coefficients."""
@@ -485,7 +441,7 @@ class BRISQUE:
 
         # Score is the norm of feature deviation from ideal natural stats
         # Natural images have specific NSS distributions; deviation = quality loss
-        return features.norm().item()
+        return float(features.norm().item())
 
 
 # ---------------------------------------------------------------------------
@@ -541,7 +497,6 @@ def _nr_fg_mask(mag2d: torch.Tensor, ctx_mask: torch.Tensor | None) -> torch.Ten
 
 @register_metric(
     "ecfd",
-    aliases=["ECFD", "empirical_cf_rician_deviation"],
     requires_reference=False,
     needs=("foreground_mask",),
     direction="lower",
@@ -571,9 +526,7 @@ class EmpiricalCharacteristicFunctionRicianDeviation:
     def name(self) -> str:
         return "ecfd"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(
         self,
@@ -585,7 +538,7 @@ class EmpiricalCharacteristicFunctionRicianDeviation:
     ) -> float:
         from spectramr.core.metrics.context import resolve_context
 
-        ctx = resolve_context(context, kwargs)
+        ctx = resolve_context(context, kwargs)  # type: ignore[arg-type]
         mag = _nr_magnitude(prediction)
         if mag is None or mag.numel() < 16:
             return float("nan")
@@ -648,7 +601,6 @@ class EmpiricalCharacteristicFunctionRicianDeviation:
 
 @register_metric(
     "bnac",
-    aliases=["BNAC", "background_noise_autocorrelation_colour"],
     requires_reference=False,
     needs=("foreground_mask",),
     direction="lower",
@@ -680,9 +632,7 @@ class BackgroundNoiseAutocorrelationColour:
     def name(self) -> str:
         return "bnac"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(
         self,
@@ -694,7 +644,7 @@ class BackgroundNoiseAutocorrelationColour:
     ) -> float:
         from spectramr.core.metrics.context import resolve_context
 
-        ctx = resolve_context(context, kwargs)
+        ctx = resolve_context(context, kwargs)  # type: ignore[arg-type]
         mag = _nr_magnitude(prediction)
         if mag is None or mag.numel() < 64:
             return float("nan")

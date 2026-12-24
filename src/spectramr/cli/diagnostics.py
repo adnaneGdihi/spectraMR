@@ -67,18 +67,30 @@ def collect_diagnostics() -> dict[str, Any]:
     except Exception as exc:  # pragma: no cover
         cache_root = f"<error: {exc}>"
 
+    from spectramr.infrastructure.logging.io_backend_provenance import io_backend_provenance
+
     data_root = os.environ.get("SPECTRAMR_DATA_ROOT", "databases/")
+    torch_info = _torch_info()
     return {
         "version": _version(),
         "python": sys.version.split()[0],
         "platform": platform.platform(),
         "executable": sys.executable,
-        "torch": _torch_info(),
+        "torch": torch_info,
         "cache_root": cache_root,
         "data_root": {"path": data_root, "exists": Path(data_root).exists()},
         "env": {k: os.environ.get(k) for k in _ENV_KNOBS if os.environ.get(k) is not None},
         "in_slurm": "SLURM_JOB_ID" in os.environ,
+        "io_backend": io_backend_provenance(_accelerator_device()),
     }
+
+
+def _accelerator_device() -> Any:
+    from spectramr.core.compute_device import resolve_torch_device
+
+    # "doctor" is not a heavy pipeline: auto resolves to cpu on a host without an accelerator.
+    decision = resolve_torch_device("auto", pipeline="doctor", source="doctor")
+    return decision.device if decision.accelerated else None
 
 
 def render_diagnostics(diag: dict[str, Any]) -> str:
@@ -112,6 +124,13 @@ def render_diagnostics(diag: dict[str, Any]) -> str:
     dr = diag["data_root"]
     lines.append(f"data_root     : {dr['path']} ({'present' if dr['exists'] else 'MISSING'})")
     lines.append(f"in SLURM job  : {diag['in_slurm']}")
+    io = diag["io_backend"]
+    # A probe the build cannot answer prints its state, not its reason.
+    brief = {k: v["state"] if isinstance(v, dict) and "state" in v else v for k, v in io.items()}
+    lines.append(
+        f"spectramr_io  : version={brief['extension_version']} cpu={brief['cpu_features']} "
+        f"threads={io['threads']['num_threads']} gpu_status={brief['gpu_status']}"
+    )
     if diag["env"]:
         lines.append("env knobs set :")
         for k, v in diag["env"].items():

@@ -7,17 +7,22 @@ and multi-scale perceptual/structural losses.
 
 import logging
 import math
+from collections.abc import Mapping
 from typing import Any
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from spectramr.config.schemas.enums import SignalDomain
+from spectramr.config.schemas.loss import LOSS_LIST_DOMAINS
+from spectramr.domain.exceptions import ConfigurationError
 from spectramr.models.losses.computers.base import (
     DEFAULT_LOSS_DEVICE,
     BaseLossComputer,
     LossOutput,
 )
+from spectramr.models.losses.weights import canonical_loss_name
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +51,27 @@ KNOWN_LOSS_COMPONENTS = [
     "patch_nce",
 ]
 
+#: Component key -> the loss name its weight is declared under in the shared table. The
+#: reconstruction term is stacked under ``losses.reconstruction.loss_type`` itself.
+_WEIGHT_NAMES = {
+    "recon_b": "recon",
+    "recon_ba": "recon",
+    "style_consistency": "style",
+    "bloch_regression": "bloch",
+    "patch_nce": "cut_patch_nce",
+}
+
+#: Built losses scored on ``(pred, target)`` for a config without declarative lists.
+_LEGACY_STRUCTURAL = (
+    "ssim",
+    "ms_ssim",
+    "perceptual",
+    "mind_ssc",
+    "hfen",
+    "ffl",
+    "explicit_gradient",
+    "hist",
+)
 
 
 def _patch_nce(real: torch.Tensor, fake: torch.Tensor, tau: float, max_patches: int = 256):
@@ -72,15 +98,18 @@ class UnifiedDisentangledLossComputer(BaseLossComputer):
     Handles the complex loss landscape of Disentangled Representation Learning (DRL).
     """
 
-    def __init__(self, config: Any, device: torch.device = DEFAULT_LOSS_DEVICE):
-        """__init__.
-
-        Args:
-            config (Any): Description.
-            device (torch.device): Description.
+    def __init__(
+        self,
+        config: Any,
+        device: torch.device = DEFAULT_LOSS_DEVICE,
+        losses: Mapping[str, nn.Module | None] | None = None,
+    ):
         """
-        super().__init__(config, device)
-        # Store log variances for homoscedastic uncertainty weighting
+        Args:
+            losses: The director's loss modules (``env.losses``); required with a config.
+        """
+        super().__init__(config, device, losses)
+        # Unused (no schema field enables uncertainty weighting); kept for checkpoint state.
         self.log_vars = nn.ParameterDict(
             {
                 name: nn.Parameter(torch.zeros(1, dtype=torch.float32, device=device))
@@ -89,24 +118,22 @@ class UnifiedDisentangledLossComputer(BaseLossComputer):
         )
 
     def _initialize_losses(self) -> None:
-        """Initialize all loss functions using LossBuilder or manual fallback."""
-        from spectramr.infrastructure.training.builders.loss_builder import LossBuilder
-
+        """Take the director's loss modules; no config is the test fallback."""
         if self.config is not None:
-            # Build errors with a real config MUST propagate (pitfall #9). The
-            # old `except Exception: logger.debug(...)` swallowed the failure at
-            # DEBUG (filtered out by default) and silently collapsed the
-            # reconstruction/adversarial/physics/latent stack to a bare
-            # L1+MSE+KL — review 2026-07-01. Fail loud instead.
-            builder = LossBuilder(self.config, self.device)
-            self.losses = (
-                builder.build_reconstruction_losses()
-                .build_adversarial_losses()
-                .build_physics_losses()
-                .build_latent_losses()
-                .build()
-            )
+            self.losses = self._director_losses()
             self._declared_recon_loss()
+            unscored = [
+                f"{list_name}[{entry.name}]"
+                for list_name, domain in LOSS_LIST_DOMAINS.items()
+                if domain in (SignalDomain.KSPACE, SignalDomain.COMPLEX_IMAGE)
+                for entry in getattr(self.config.losses, list_name, None) or ()
+                if entry.enabled and entry.weight > 0
+            ]
+            if unscored:
+                raise ConfigurationError(
+                    f"The disentangled loss computer scores image-domain terms only; "
+                    f"losses.{unscored} would not be trained. Declare them under image_losses."
+                )
             return
 
         # No config supplied (direct construction in a test/script) — the ONLY
@@ -125,17 +152,13 @@ class UnifiedDisentangledLossComputer(BaseLossComputer):
         iteration: int = 0,
         **kwargs: Any,
     ) -> LossOutput:
-        """Compute all disentanglement losses."""
-        components: dict[str, torch.Tensor] = {}
+        """Compute all disentanglement losses, each weighted once by the shared table."""
+        loss_type = self.config.losses.reconstruction.loss_type
+        recon = self._compute_recon_losses(pred, target, **kwargs)
 
-        # 1. Primary Reconstruction Loss
-        recon_dict = self._compute_recon_losses(pred, target, **kwargs)
-        components.update(recon_dict)
-
-        recon_type = getattr(self.config.losses.reconstruction, "loss_type", "l1")
-        if "recon_a" in recon_dict:
-            components[recon_type] = recon_dict["recon_a"]
-            components["recon"] = recon_dict["recon_a"]  # Alias for backward compatibility
+        # 1. The declared reconstruction loss, stacked under its own name (one weight).
+        components: dict[str, torch.Tensor] = {loss_type: recon.pop("recon_a")}
+        components.update(recon)
 
         # 2. Style/Content Latent Consistency & PatchNCE
         components.update(self._compute_latent_losses(**kwargs))
@@ -149,8 +172,14 @@ class UnifiedDisentangledLossComputer(BaseLossComputer):
         # 5. KL Divergence (Controlled Capacity)
         components.update(self._compute_kl_losses(iteration=iteration, **kwargs))
 
-        # Weight and assembly
-        total = self._stack_components(components, epoch=epoch, iteration=iteration)
+        weights = {
+            key: self._get_loss_weight(_WEIGHT_NAMES.get(key, key), epoch, iteration=iteration)
+            for key in components
+        }
+        total = self._stack_components(components, weights, epoch=epoch, iteration=iteration)
+
+        # Logged under the historical keys too, after stacking, so never summed twice.
+        components["recon_a"] = components["recon"] = components[loss_type]
 
         # Detached tensors, not ``.item()``: one device sync per component per
         # step for a dict no training-path caller reads.
@@ -210,10 +239,18 @@ class UnifiedDisentangledLossComputer(BaseLossComputer):
             pred = F.interpolate(pred, size=target.shape[2:], mode="bilinear", align_corners=False)
         return pred
 
+    def _built_l2(self) -> nn.Module:
+        """The built l2 module under whichever spelling the arm declared, else a plain MSE."""
+        # Keyed by canonical name: the builder keys by declared spelling (mse or l2).
+        return next(
+            (fn for name, fn in self.losses.items() if canonical_loss_name(name) == "l2"),
+            nn.MSELoss(),
+        )
+
     def _compute_latent_losses(self, **kwargs: Any) -> dict[str, torch.Tensor]:
         """Compute MSE losses on style and content codes."""
         components: dict[str, torch.Tensor] = {}
-        mse_fn = self.losses.get("mse", nn.MSELoss())
+        mse_fn = self._built_l2()
 
         s_a, s_b = kwargs.get("s_a"), kwargs.get("s_b")
         c_a, c_b = kwargs.get("c_a"), kwargs.get("c_b")
@@ -273,17 +310,17 @@ class UnifiedDisentangledLossComputer(BaseLossComputer):
     def _compute_physics_losses(self, **kwargs: Any) -> dict[str, torch.Tensor]:
         """Compute Bloch regression and bias field penalty."""
         components: dict[str, torch.Tensor] = {}
-        mse_fn = self.losses.get("mse", nn.MSELoss())
+        mse_fn = self._built_l2()
 
         p_a, p_a_pred = kwargs.get("p_a"), kwargs.get("p_a_pred")
         if p_a is not None and p_a_pred is not None:
             components["bloch_regression"] = mse_fn(p_a_pred, p_a)
 
         tissue_params_a = kwargs.get("tissue_params_a")
+        # No schema field declares this weight, so it fires only once the table carries it.
         if (
             tissue_params_a is not None
-            and hasattr(self.config.losses, "physics")
-            and getattr(self.config.losses.physics, "lambda_tv_bias_field", 0.0) > 0
+            and "tv_bias_field" in self._weight_table
             and "bias_field" in tissue_params_a
         ):
             bf = tissue_params_a["bias_field"]
@@ -298,22 +335,21 @@ class UnifiedDisentangledLossComputer(BaseLossComputer):
     def _compute_structural_losses(
         self, pred: torch.Tensor, target: torch.Tensor, **kwargs: Any
     ) -> dict[str, torch.Tensor]:
-        """Compute structural and perceptual losses."""
-        components: dict[str, torch.Tensor] = {}
-        for name in [
-            "ssim",
-            "ms_ssim",
-            "perceptual",
-            "mind_ssc",
-            "hfen",
-            "ffl",
-            "explicit_gradient",
-            "hist",
-        ]:
-            fn = self.losses.get(name)
-            if fn:
-                components[name] = fn(pred, target)
-        return components
+        """Every other built image loss the arm declares, scored on ``(pred, target)``."""
+        loss_type = self.config.losses.reconstruction.loss_type
+        declared = [
+            entry.name
+            for entry in getattr(self.config.losses, "image_losses", None) or []
+            if entry.enabled and entry.weight > 0
+        ]
+        names = declared if declared else _LEGACY_STRUCTURAL
+        return {
+            name: self.losses[name](pred, target)
+            for name in names
+            if name in self.losses
+            and name != loss_type
+            and canonical_loss_name(name) != "adversarial"
+        }
 
     def _compute_kl_losses(self, **kwargs: Any) -> dict[str, torch.Tensor]:
         """Compute KL divergence with capacity scheduling."""
@@ -352,101 +388,28 @@ class UnifiedDisentangledLossComputer(BaseLossComputer):
             components["kl"] = kl_div
         return components
 
-    def _stack_components(
-        self,
-        components: dict[str, torch.Tensor],
-        weights: dict[str, float] | None = None,
-        epoch: int = 0,
-        iteration: int = 0,
-    ) -> torch.Tensor:
-        """Stack components with optional homoscedastic uncertainty weighting."""
-        if not components:
-            return torch.tensor(0.0, device=self.device, requires_grad=True)
-
-        # Not a ``requires_grad`` leaf: see ``BaseLossComputer._stack_components``.
-        total = torch.zeros((), device=self.device)
-        use_uncertainty = False
-        latent_cfg = self.config.losses.latent if self.config.losses else None
-        if latent_cfg:
-            use_uncertainty = getattr(latent_cfg, "use_homoscedastic_uncertainty", False)
-
-        for name, loss_val in components.items():
-            if loss_val is None:
-                continue
-            if weights and name in weights:
-                base_w = weights[name]
-            else:
-                base_w = self._get_loss_weight(name, epoch, iteration)
-
-            if use_uncertainty and name in self.log_vars:
-                log_var = self.log_vars[name]
-                precision = torch.exp(-log_var)
-                total = total + base_w * (precision * loss_val + log_var)
-            else:
-                total = total + base_w * loss_val
-        return total
-
     def _get_loss_weight(
-        self, loss_name: str, epoch: int = 0, iteration: int = 0, **kwargs: Any
+        self, loss_name: str, epoch: int = 0, *, iteration: int, **kwargs: Any
     ) -> float:
-        """Get DRL-specific weight mapping with Curriculum Loss Scheduling."""
-        recon_cfg = (
-            getattr(self.config.losses, "reconstruction", None)
-            if self.config and hasattr(self.config, "losses")
-            else None
-        )
+        """The shared table's weight, shaped over epochs by the optional curriculum.
 
-        if recon_cfg and getattr(recon_cfg, "use_curriculum_scheduling", False):
-            warmup_epochs = getattr(recon_cfg, "curriculum_warmup_epochs", 20.0)
-            max_epochs = getattr(recon_cfg, "curriculum_max_epochs", 100.0)
-
-            l1_start = getattr(recon_cfg, "lambda_recon", getattr(recon_cfg, "lambda_l1", 5.0))
-            l1_end = getattr(recon_cfg, "curriculum_l1_end_weight", 1.0)
-
-            if epoch < warmup_epochs:
-                if loss_name in ["recon", "l1"]:
-                    return l1_start
-            elif epoch <= max_epochs:
-                p = (epoch - warmup_epochs) / max(max_epochs - warmup_epochs, 1e-6)
-                decay = 0.5 * (1.0 + math.cos(math.pi * p))
-                if loss_name in ["recon", "l1"]:
-                    return l1_end + (l1_start - l1_end) * decay
-
-        # The declared reconstruction loss is weighted by its image_losses entry, the one place
-        # an arm states it; the lambda_<name> lookup below never saw that list.
-        if recon_cfg is not None and loss_name == getattr(recon_cfg, "loss_type", None):
-            for entry in getattr(self.config.losses, "image_losses", None) or []:
-                if entry.name == loss_name and entry.enabled:
-                    return float(entry.weight)
-
-        # Mapping
-        mapping = {
-            "recon": "lambda_recon",
-            "recon_a": "lambda_recon",
-            "recon_b": "lambda_recon",
-            "recon_ba": "lambda_recon",
-            "style_consistency": "lambda_style",
-            "content_consistency": "lambda_content_consistency",
-            "bloch_regression": "lambda_bloch",
-            "kl": "lambda_kl",
-            "mind_ssc": "lambda_mind_ssc",
-            "ssim": "lambda_ssim",
-            "perceptual": "lambda_perceptual",
-            "hfen": "lambda_hfen",
-            "ffl": "lambda_ffl",
-            "hist": "lambda_hist",
-            "explicit_gradient": "lambda_explicit_gradient",
-            "ms_ssim": "lambda_ms_ssim",
-            "patch_nce": "lambda_patch_nce",
-        }
-        lambda_key = mapping.get(loss_name, f"lambda_{loss_name}")
-
-        if not hasattr(self.config, "losses") or self.config.losses is None:
-            return 1.0
-
-        for section in [self.config.losses.reconstruction, self.config.losses.latent]:
-            if section and hasattr(section, lambda_key):
-                val = getattr(section, lambda_key)
-                if val is not None:
-                    return float(val)
-        return 1.0
+        The curriculum acts on the declared reconstruction loss only: its declared weight
+        holds for ``curriculum_warmup_epochs``, then decays on a cosine to
+        ``curriculum_l1_end_weight`` at ``curriculum_max_epochs`` and stays there. A zero
+        weight (disabled, warm-up gate) and a ``loss_schedule`` override are left alone.
+        """
+        weight = super()._get_loss_weight(loss_name, epoch=epoch, iteration=iteration)
+        recon_cfg = self.config.losses.reconstruction
+        if (
+            not recon_cfg.use_curriculum_scheduling
+            or weight == 0.0
+            or canonical_loss_name(loss_name) != canonical_loss_name(recon_cfg.loss_type)
+            or self._scheduled_override(loss_name) is not None
+        ):
+            return weight
+        warmup = recon_cfg.curriculum_warmup_epochs
+        if epoch < warmup:
+            return weight
+        end = recon_cfg.curriculum_l1_end_weight
+        p = min((epoch - warmup) / max(recon_cfg.curriculum_max_epochs - warmup, 1e-6), 1.0)
+        return end + (weight - end) * 0.5 * (1.0 + math.cos(math.pi * p))

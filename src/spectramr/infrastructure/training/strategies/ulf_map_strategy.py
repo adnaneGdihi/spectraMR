@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 import torch
@@ -153,6 +154,9 @@ def resolve_ulf_map_config(training: Any) -> Any:
 class UlfMapStrategy(PnPStrategy):
     """ULF→HF physics-noise MAP (B-2.1): PnP denoiser + Hoult-weighted data term."""
 
+    capabilities = replace(PnPStrategy.capabilities, paradigm="ulf_map", workflows=None)
+    consumes_admm_knobs = True
+
     # parallel_compat: Adds no parameters to PnP's (the low-pass operator is a plain object);
     # PnP's _denoiser declaration is inherited. A permission is not, so it is restated here.
     parallel_compat = frozenset({"replicated"})
@@ -160,7 +164,7 @@ class UlfMapStrategy(PnPStrategy):
     def _setup_strategy_specific_components(self) -> None:
         # ulf_map reuses the reconstruction/PnP plumbing; accept its mode
         # explicitly (the parent only accepts reconstruction-family modes).
-        self._verify_strategy_config(expected_modes=("ulf_map", "reconstruction"))
+        self._verify_strategy_config()
         if getattr(self, "logging_service", None):
             self._log_config_features(self.logging_service)
         self._ulf_cfg = resolve_ulf_map_config(self.config.training)

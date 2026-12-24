@@ -25,14 +25,17 @@ from spectramr.models.constants import DEFAULT_DIFFUSION_TIMESTEPS
 _CATEGORY = "schedule_certification"
 _DEFAULT_MATRIX = (256, 256)
 
-#: One ``KSpaceUndersamplingProcess`` per distinct construction, shared by the
-#: three witnesses that ask for one. Each build materialises a mask generator
-#: whose accelerator logs ``Creating Accelerator`` at INFO, so an un-memoised
-#: helper printed the same line once per call and made a single-owner run look
-#: like it had several. Bounded because a corpus sweep audits many configs;
-#: keyed on the resolved kwargs, so two arms that resolve alike legitimately
-#: share one process.
+#: One audit-twin ``KSpaceUndersamplingProcess`` per distinct construction, shared by
+#: the witnesses and health checks that ask for one, so its accelerator is built (and
+#: logs ``Creating Accelerator``) once. Keyed on the resolved kwargs; bounded because a
+#: corpus sweep audits many configs. A training process fills it during the health
+#: check and the bootstrap witnesses, then empties it (:func:`release_process_memo`).
 _PROCESS_MEMO: BoundedLRUCache[tuple[Any, ...], Any] = BoundedLRUCache()
+
+
+def release_process_memo() -> None:
+    """Drop every memoised twin; the training process calls it once the bootstrap witnesses ran."""
+    _PROCESS_MEMO.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -95,38 +98,76 @@ def _timesteps(doc: dict) -> int:
     return DEFAULT_DIFFUSION_TIMESTEPS if declared is None else int(declared)
 
 
-def build_process_from_config(doc: dict) -> Any | None:
-    """The ``KSpaceUndersamplingProcess`` this config actually builds, or None.
+def subject_settings(subject: Any) -> Any | None:
+    """The resolved ``TrainingSettings`` when the surface holds them (audit), else None (CI)."""
+    from spectramr.infrastructure.validation.witness.registry import Subject
 
-    Routed through ``AccelerationConfigSchema`` + ``resolve_undersampling_kwargs``
+    return subject.get(Subject.SETTINGS) if subject.provides(frozenset({Subject.SETTINGS})) else None
+
+
+def build_process_from_config(doc: dict, settings: Any | None = None) -> Any | None:
+    """The audit twin of the forward process this config builds, or None.
+
+    Resolved through ``forward_process_registry`` by ``process.type``, with
+    ``AccelerationConfigSchema`` + ``resolve_undersampling_kwargs`` and the process's params
     exactly like the runtime generator and the ladder CI gate (issue #550:
     reading raw YAML makes the audit blind to keys the schema drops). Returns
     ``None`` when the config is not a cold-diffusion arm, or when its forward
     process is not a mask cascade (a Rician arm has no ladder to certify).
+
+    ``settings`` is the live config on the audit surface, whose ``doc`` is a full
+    ``model_dump``: rebuilding the schema from a dump marks every default as
+    declared (an undeclared ``density_power`` reads 2.0 where the runtime builds
+    1.6), so the block is taken from ``settings`` and ``model_kwargs`` is the
+    overrides, as the generator does.
     """
     if not _is_cold_diffusion(doc) or not _degrades_by_mask(doc):
         return None
     from spectramr.config.schemas.acceleration import AccelerationConfigSchema
-    from spectramr.models.diffusion.kspace_process import (
-        KSpaceUndersamplingProcess,
-        resolve_undersampling_kwargs,
+    from spectramr.config.schemas.child_node import child_params, child_type
+    from spectramr.models.diffusion.forward_process_registry import (
+        DEFAULT_PROCESS_TYPE,
+        build_forward_process,
+        off_grid_forced_kwargs,
+        process_params_model,
     )
+    from spectramr.models.diffusion.kspace_process import resolve_undersampling_kwargs
 
-    accel = _undersampling(doc)
-    resolved = resolve_undersampling_kwargs(
-        AccelerationConfigSchema(**accel), phase_encode_axis=phase_encode_axis_of(doc)
-    )
+    if settings is not None:
+        acquisition = settings.data.acquisition
+        model_kwargs = dict(settings.model.model_kwargs or {})
+        resolved = resolve_undersampling_kwargs(
+            settings.undersampling,
+            model_kwargs,
+            phase_encode_axis=None if acquisition is None else acquisition.phase_encode_axis,
+        )
+        log_scaled = bool(getattr(settings.data.processing, "enable_log_scaling", False))
+    else:
+        model_kwargs = dict((doc.get("model") or {}).get("model_kwargs") or {})
+        resolved = resolve_undersampling_kwargs(
+            AccelerationConfigSchema(**_undersampling(doc)),
+            dict(model_kwargs),
+            phase_encode_axis=phase_encode_axis_of(doc),
+        )
+        processing = (doc.get("data") or {}).get("processing") or {}
+        log_scaled = bool(processing.get("enable_log_scaling", False))
+    # The arm's own process: an off-grid arm certified on a Cartesian ladder certifies nothing.
+    process_type = child_type(model_kwargs, "process", DEFAULT_PROCESS_TYPE)
+    declared = process_params_model(process_type).model_validate(child_params(model_kwargs, "process"))
+    resolved.update(declared.model_dump(exclude_unset=True))
+    resolved.update(off_grid_forced_kwargs(process_type, model_kwargs, kspace_log_scaled=log_scaled))
     timesteps = _timesteps(doc)
 
     # Shared rather than rebuilt. The witnesses only read the process -- the two
     # that touch ``enforce_nested`` restore it in a ``finally`` -- so one
     # instance answers all three, and the accelerator is constructed once.
-    key = (timesteps, tuple(sorted((k, repr(v)) for k, v in resolved.items())))
+    key = (process_type, timesteps, tuple(sorted((k, repr(v)) for k, v in resolved.items())))
     cached = _PROCESS_MEMO.get(key)
     if cached is not None:
         return cached
 
-    process = KSpaceUndersamplingProcess(num_timesteps=timesteps, **resolved)
+    # Through the run's registry, as the process the run itself builds.
+    process = build_forward_process(process_type, num_timesteps=timesteps, **resolved)
     _PROCESS_MEMO[key] = process
     return process
 
@@ -196,5 +237,6 @@ def _declared_certification_levels(doc: dict) -> list[dict]:
 __all__ = [
     "build_process_from_config",
     "phase_encode_axis_of",
+    "subject_settings",
     "synthetic_spectral_prior",
 ]

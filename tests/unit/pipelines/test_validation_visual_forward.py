@@ -7,7 +7,7 @@ from unittest.mock import MagicMock
 
 import torch
 
-from spectramr.pipelines.train import _run_validation
+from spectramr.pipelines.training.validation.run import _run_validation
 from tests.unit.pipelines import test_validation_fail_loud as _base
 
 # Ramps spanning [0, 1] survive the logger's min-max scaling unchanged, and differ from the

@@ -35,7 +35,7 @@ def _settings(image_losses: list[dict]):
             "data": {"dataset_type": "synthetic"},
             "optimization": {},
             "logging": {},
-            "losses": {"output_domain": "image", "image_losses": image_losses},
+            "losses": {"policy": {"output_domain": "image"}, "image_losses": image_losses},
         }
     )
 
@@ -43,7 +43,7 @@ def _settings(image_losses: list[dict]):
 def test_only_the_declared_mse_is_trained() -> None:
     """An undeclared L1 is not trained (#2280): the objective is the declared MSE alone."""
     pred, target = _pair()
-    computer = UnifiedMAELossComputer(config=_settings([{"name": "mse", "weight": 1.0}]))
+    computer = UnifiedMAELossComputer(config=_settings([{"name": "l2", "weight": 1.0}]))
     out = computer.compute(pred, target)
 
     assert float(out.total) == pytest.approx(float(F.mse_loss(pred, target)))
@@ -55,7 +55,7 @@ def test_a_declared_l1_is_weighted_by_the_ssot() -> None:
     pred, target = _pair()
     computer = UnifiedMAELossComputer(
         config=_settings(
-            [{"name": "mse", "weight": 1.0}, {"name": "l1", "weight": 0.1}],
+            [{"name": "l2", "weight": 1.0}, {"name": "l1", "weight": 0.1}],
         )
     )
     # l1 is warm-up gated (LEGACY_WARMUP_LOSSES), so step past the gate.
@@ -73,7 +73,7 @@ def test_metrics_are_detached_tensors_with_the_unweighted_values(monkeypatch) ->
         raise AssertionError("float(tensor) on the training path")
 
     monkeypatch.setattr(torch.Tensor, "__float__", no_float)
-    out = UnifiedMAELossComputer(config=_settings([{"name": "mse", "weight": 1.0}])).compute(
+    out = UnifiedMAELossComputer(config=_settings([{"name": "l2", "weight": 1.0}])).compute(
         pred, target
     )
     monkeypatch.undo()
@@ -92,3 +92,26 @@ def test_an_arm_with_no_reconstruction_term_raises_instead_of_a_zero_objective()
     pred, target = _pair()
     with pytest.raises(ConfigurationError, match="neither an mse nor an l1"):
         UnifiedMAELossComputer(config=None).compute(pred, target)
+
+
+def test_a_declared_builder_term_trains_once_at_its_weight() -> None:
+    """Every declared term other than l1/l2 used to be dropped with losses_dict (#1918)."""
+    from spectramr.infrastructure.training.builders.loss_builder import LossBuilder
+
+    pred, target = _pair()
+    settings = _settings([{"name": "l2", "weight": 1.0}, {"name": "ssim", "weight": 0.5}])
+    built = LossBuilder(settings, torch.device("cpu")).build_reconstruction_losses().build()
+    out = UnifiedMAELossComputer(config=settings).compute(pred, target, losses_dict=built)
+
+    expected = F.mse_loss(pred, target) + 0.5 * built["ssim"](pred, target)
+    torch.testing.assert_close(out.total, expected)
+    assert set(out.components) == {"reconstruction_loss", "loss_ssim"}
+
+
+def test_a_declared_term_missing_from_the_builder_output_raises() -> None:
+    from spectramr.domain.exceptions import ConfigurationError
+
+    pred, target = _pair()
+    settings = _settings([{"name": "l2", "weight": 1.0}, {"name": "ssim", "weight": 0.5}])
+    with pytest.raises(ConfigurationError, match="ssim"):
+        UnifiedMAELossComputer(config=settings).compute(pred, target, losses_dict={})

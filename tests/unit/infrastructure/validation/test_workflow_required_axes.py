@@ -184,7 +184,7 @@ def test_any_of_semantics_matches_the_message_the_check_prints() -> None:
 
 def test_the_declaration_is_what_answers_not_the_type_table() -> None:
     """``bart_kspace`` is unannotated, so a pass can only have come from the map."""
-    from spectramr.data.datasets.axis_exposure import exposed_axes_for
+    from spectramr.data.axis_exposure import exposed_axes_for
 
     assert exposed_axes_for("bart_kspace") is None
     assert _check_bart(Regime.QUANTITATIVE, _ECHO_ARM_DIM_MAP).passed

@@ -17,18 +17,17 @@ See ``docs/cs_mno.rst`` for math + usage and
 from __future__ import annotations
 
 import math
-from typing import Any
 
 import torch
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
 from spectramr.models.blocks.cs_mno_layer import CSMNOLayer
+from spectramr.models.blocks.grad_checkpointing import GradCheckpointingMixin
 from spectramr.models.blocks.topology_linearizer import (
     ImageTopologyLinearizer,
     resolution_agnostic_mode,
 )
-from spectramr.models.blocks.grad_checkpointing import GradCheckpointingMixin
 from spectramr.models.registry import register_model
 
 #: ``physical``: the per-token arc length of the curve (Theorem A).
@@ -85,7 +84,7 @@ class CSMNOOperator(GradCheckpointingMixin, nn.Module):
                           3-D. Permutation is precomputed for this
                           fixed shape; if your dataloader yields a
                           different shape the model will raise.
-        n_layers:         Number of CSMNOLayer stacks.
+        num_layers:       Number of CSMNOLayer stacks.
         modes:            Spectral truncation modes per axis.
         dim:              Hidden width through the stack.
         d_state:          Mamba state dimension.
@@ -103,6 +102,8 @@ class CSMNOOperator(GradCheckpointingMixin, nn.Module):
                           discrete Δ) and C-MNO (no spectral, physical
                           arc) variants from the spec.
         activation:       Pointwise nonlinearity name.
+        kernel_backend:   Selective-scan backend (python, compile, triton, auto,
+                          mamba_ssm); unknown values raise. ``python`` is the per-token loop.
     """
 
     def __init__(
@@ -110,7 +111,7 @@ class CSMNOOperator(GradCheckpointingMixin, nn.Module):
         in_channels: int,
         out_channels: int,
         spatial_shape: tuple[int, ...],
-        n_layers: int = 4,
+        num_layers: int = 4,
         modes: int = 16,
         dim: int = 32,
         d_state: int = 16,
@@ -119,7 +120,7 @@ class CSMNOOperator(GradCheckpointingMixin, nn.Module):
         disable_spectral: bool = False,
         activation: str = "gelu",
         arc_step: str = "physical",
-        **_unused: Any,  # absorb config keys not relevant here
+        kernel_backend: str = "python",
     ) -> None:
         super().__init__()
 
@@ -137,16 +138,17 @@ class CSMNOOperator(GradCheckpointingMixin, nn.Module):
                 f"CSMNOOperator: arc_step={arc_step!r} only applies with use_physical_arc=True; "
                 "with use_physical_arc=False the step is the learnt scalar and the knob would be inert."
             )
-        # Cross-check that the scan mode dimension matches the spatial rank.
-        if scan_mode.endswith("_3d") and spatial_dims != 3:
+        # Cross-check that the scan mode dimension matches the spatial rank (``*_rect`` keeps its dim).
+        mode_dim = scan_mode.removesuffix("_rect")
+        if mode_dim.endswith("_3d") and spatial_dims != 3:
             raise ValueError(
                 f"scan_mode={scan_mode!r} requires 3-D spatial_shape, got {spatial_shape}"
             )
-        if scan_mode.endswith("_2d") and spatial_dims != 2:
+        if mode_dim.endswith("_2d") and spatial_dims != 2:
             raise ValueError(
                 f"scan_mode={scan_mode!r} requires 2-D spatial_shape, got {spatial_shape}"
             )
-        if scan_mode.endswith("_1d") and spatial_dims != 1:
+        if mode_dim.endswith("_1d") and spatial_dims != 1:
             raise ValueError(
                 f"scan_mode={scan_mode!r} requires 1-D spatial_shape, got {spatial_shape}"
             )
@@ -154,7 +156,7 @@ class CSMNOOperator(GradCheckpointingMixin, nn.Module):
         self.in_channels = in_channels
         self.out_channels = out_channels
         self.spatial_shape = tuple(spatial_shape)
-        self.n_layers = n_layers
+        self.n_layers = num_layers
         self.dim = dim
 
         # Mamba is natively 1-D — the only thing that needs a per-rank
@@ -178,8 +180,9 @@ class CSMNOOperator(GradCheckpointingMixin, nn.Module):
                     use_physical_arc=use_physical_arc,
                     disable_spectral=disable_spectral,
                     activation=activation,
+                    kernel_backend=kernel_backend,
                 )
-                for _ in range(n_layers)
+                for _ in range(num_layers)
             ]
         )
 

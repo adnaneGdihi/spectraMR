@@ -73,7 +73,7 @@ def is_distribution_head(config: Any, strategy: Any = None) -> bool:
     """Whether the model emits distribution PARAMETERS rather than an image.
 
     Deliberately the *same* declaration the width guard in
-    ``BaseTrainingStrategy.train_step`` consults. That guard already has to know
+    ``BaseTrainingStrategy.target_width_guard_deferral`` consults. That guard already has to know
     which heads legitimately emit more channels than the target; the
     visualization side asked the question separately and got a different answer,
     which is why ``evidential_unet`` rendered as a parameter blend while

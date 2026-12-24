@@ -44,6 +44,7 @@ import torch
 
 from spectramr.core.metrics.context import MetricContext
 from spectramr.core.metrics.registry import register_metric
+from spectramr.core.quantile import robust_quantile
 
 
 def _stack_images(obj: Any) -> torch.Tensor | None:
@@ -110,15 +111,14 @@ def w1_1d(a: torch.Tensor, b: torch.Tensor, n_quantiles: int = 256) -> float:
     b = b.reshape(-1).float()
     if a.numel() == 0 or b.numel() == 0:
         return float("nan")
-    q = torch.linspace(0.0, 1.0, n_quantiles, device=a.device)
-    qa = torch.quantile(a, q)
-    qb = torch.quantile(b, q)
+    q = torch.linspace(0.0, 1.0, n_quantiles).tolist()
+    qa = robust_quantile(a, q)
+    qb = robust_quantile(b, q)
     return float((qa - qb).abs().mean())
 
 
 @register_metric(
     "srf_bound",
-    aliases=["synthetic_real_fidelity_bound", "sim2real_w1", "srf_w1"],
     requires_reference=False,
     direction="lower",
 )
@@ -145,9 +145,7 @@ class SyntheticToRealFidelityBound:
     def name(self) -> str:
         return "srf_bound"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(
         self,

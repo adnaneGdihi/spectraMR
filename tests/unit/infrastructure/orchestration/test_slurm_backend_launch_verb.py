@@ -173,3 +173,19 @@ class TestResumeSpellingPerLink:
             tmp_path, "parallel:\n  strategy: deepspeed\n", resume=False, restart_count=2
         )
         assert "train-distributed" in out.stdout and "--resume if-present" in out.stdout
+
+
+def test_a_non_train_verb_replaces_the_command_and_refuses_train_only_arguments(tmp_path):
+    args = {
+        "experiment_name": "op",
+        "config_path": str(tmp_path / "op.yaml"),
+        "output_dir": str(tmp_path / "out"),
+        "base_dir": str(tmp_path),
+    }
+    script = SLURMBackend.generate_job_script(**args, verb="checkpoint-op run")
+    assert "TRAIN_CMD='python -m spectramr.cli checkpoint-op run" in script
+    for bad in ({"resume": True}, {"config_overrides": {"run.seed": 1}}):
+        with pytest.raises(ValueError, match="takes no resume"):
+            SLURMBackend.generate_job_script(**args, verb="checkpoint-op run", **bad)
+    with pytest.raises(ValueError, match="unknown job verb"):
+        SLURMBackend.generate_job_script(**args, verb="predict")

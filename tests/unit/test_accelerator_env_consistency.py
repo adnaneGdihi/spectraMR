@@ -107,7 +107,7 @@ def test_both_entry_points_configure_caches_through_the_shared_helper(
     repo = Path(__file__).resolve().parents[2]
     src = _package_source(repo, module)
 
-    assert "configure_cache_environment()" in src, (
+    assert "configure_cache_environment(" in src, (
         f"spectramr/{module} does not call configure_cache_environment(). If this "
         "is the path a launcher uses, it will run with the library caches "
         "defaulting under $HOME — which is how `import deepspeed` came to fail "

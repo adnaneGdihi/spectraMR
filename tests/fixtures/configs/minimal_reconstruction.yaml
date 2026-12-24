@@ -4,8 +4,9 @@
 config_version: "5.0"
 
 data:
-  batch_size: 2
 
+  loader:
+    batch_size: 2
 model:
   model_type: variational_network
   in_channels: 1
@@ -15,14 +16,17 @@ training:
   training_mode: reconstruction
 
 optimization:
-  learning_rate: 0.0001
 
+  optimizer:
+    learning_rate: 0.0001
 logging:
-  log_interval: 10
-  level: warning
 
+  sinks:
+    level: warning
+  intervals:
+    log: 10
 losses:
-  
+
 
 checkpoint: {}
 

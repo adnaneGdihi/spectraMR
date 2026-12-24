@@ -28,6 +28,7 @@ class Fold(StrEnum):
     SHARED = "channel"
 
 
+# The degradation engine's canonical volume is (B, C, D, H, W): geometry.SLICE_DIM == -3.
 def _fold_batch(v: Tensor) -> Tensor:
     b, c, d, h, w = v.shape
     return v.permute(0, 2, 1, 3, 4).reshape(b * d, c, h, w)

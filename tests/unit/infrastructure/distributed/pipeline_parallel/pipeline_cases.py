@@ -119,7 +119,7 @@ def _nc_pdnet():
 
 def _nc_pdnet_batch(g, size):
     from spectramr.infrastructure.physics.nufft_ops import NUFFTForwardModel
-    from spectramr.infrastructure.physics.trajectories import get_trajectory
+    from spectramr.infrastructure.physics.trajectory_dispatch import get_trajectory
 
     traj, dcf = get_trajectory("spiral", im_size=(16, 16))
     truth = torch.randn(size, 1, 16, 16, generator=g, dtype=torch.complex64)
@@ -138,7 +138,7 @@ def _unrolled():
     )
 
     return UnrolledReconstructionGenerator(
-        in_channels=2, out_channels=2, img_size=(H, H), num_unrolls=4, features=4, num_coils=2
+        in_channels=2, out_channels=2, image_size=(H, H), num_cascades=4, features=4, num_coils=2
     )
 
 

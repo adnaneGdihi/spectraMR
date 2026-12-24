@@ -10,6 +10,8 @@ still insert exactly one nonlinearity per layer (byte-identical numerics).
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 import torch.nn as nn
 
@@ -62,7 +64,7 @@ class TestVariationalNetworkOutputActivation:
         return VariationalNetworkGenerator(
             in_channels=2,
             out_channels=2,
-            img_size=(16, 16),
+            image_size=(16, 16),
             num_stages=1,
             features=8,
             output_activation=output_activation,
@@ -109,8 +111,8 @@ class TestTheUnrolledModelCanRunDataConsistency:
         model = UnrolledReconstructionGenerator(
             in_channels=2,
             out_channels=2,
-            img_size=(16, 16),
-            num_unrolls=2,
+            image_size=(16, 16),
+            num_cascades=2,
             features=8,
             num_coils=4,
             output_activation="none",
@@ -119,9 +121,41 @@ class TestTheUnrolledModelCanRunDataConsistency:
         out = model(x, kspace_measured=kspace, mask=mask, sensitivity_maps=maps)
         assert out.shape == (2, 2, 16, 16) and not out.is_complex()
 
+    def test_dc_mode_selects_the_step(self) -> None:
+        """Hard is A^H(My + (1-M)FSx); soft at 0.5 is another step."""
+        import torch
+
+        from spectramr.infrastructure.physics.fft_ops import sense_forward
+
+        _, _, mask, maps = self._inputs()
+        truth = torch.randn(2, 1, 16, 16, dtype=torch.complex64)
+        kspace = sense_forward(truth, maps, mask)
+        dc = {}
+        for mode in ("soft", "hard"):
+            torch.manual_seed(0)
+            model = UnrolledReconstructionGenerator(
+                in_channels=2, out_channels=2, image_size=(16, 16), num_cascades=1, features=8,
+                num_coils=4, output_activation="none", lambda_dc=0.5, dc_mode=mode,
+            )
+            layer: Any = model.dc_layers[0]
+            layer.A.set_coil_sensitivities(maps)
+            layer.A.set_mask(mask)
+            dc[mode] = layer(truth + 1.0, kspace)
+        assert not torch.allclose(dc["soft"], dc["hard"], atol=1e-3)
+        # A^H(M y + (1 - M) F S x), from the definition.
+        full = sense_forward(truth + 1.0, maps, None)
+        from spectramr.infrastructure.physics.fft_ops import sense_adjoint
+
+        expected = sense_adjoint(kspace * mask + full * (1 - mask), maps)
+        torch.testing.assert_close(dc["hard"], expected, atol=1e-5, rtol=1e-5)
+
+    def test_an_unknown_dc_mode_raises(self) -> None:
+        with pytest.raises(ValueError, match="'soft' or 'hard'"):
+            UnrolledReconstructionGenerator(dc_mode="gradient_descent")
+
     def test_a_coil_count_the_model_was_not_built_for_raises(self) -> None:
         model = UnrolledReconstructionGenerator(
-            in_channels=2, out_channels=2, img_size=(16, 16), num_unrolls=1, features=8, num_coils=1
+            in_channels=2, out_channels=2, image_size=(16, 16), num_cascades=1, features=8, num_coils=1
         )
         x, kspace, mask, maps = self._inputs()
         with pytest.raises(ValueError, match="num_coils=1"):
@@ -129,7 +163,7 @@ class TestTheUnrolledModelCanRunDataConsistency:
 
     def test_multicoil_dc_without_maps_raises(self) -> None:
         model = UnrolledReconstructionGenerator(
-            in_channels=2, out_channels=2, img_size=(16, 16), num_unrolls=1, features=8, num_coils=4
+            in_channels=2, out_channels=2, image_size=(16, 16), num_cascades=1, features=8, num_coils=4
         )
         x, kspace, mask, _ = self._inputs()
         with pytest.raises(ValueError, match="needs sensitivity_maps"):
@@ -138,7 +172,7 @@ class TestTheUnrolledModelCanRunDataConsistency:
     @pytest.mark.parametrize("missing", ["kspace_measured", "mask"])
     def test_a_half_supplied_dc_pair_raises(self, missing) -> None:
         model = UnrolledReconstructionGenerator(
-            in_channels=2, out_channels=2, img_size=(16, 16), num_unrolls=1, features=8, num_coils=4
+            in_channels=2, out_channels=2, image_size=(16, 16), num_cascades=1, features=8, num_coils=4
         )
         x, kspace, mask, maps = self._inputs()
         given = {"kspace_measured": kspace, "mask": mask}
@@ -148,22 +182,22 @@ class TestTheUnrolledModelCanRunDataConsistency:
 
     def test_image_only_forward_still_runs(self) -> None:
         model = UnrolledReconstructionGenerator(
-            in_channels=2, out_channels=2, img_size=(16, 16), num_unrolls=1, features=8, num_coils=1
+            in_channels=2, out_channels=2, image_size=(16, 16), num_cascades=1, features=8, num_coils=1
         )
         out = model(self._inputs()[0])
         assert out.shape == (2, 2, 16, 16)
 
     @pytest.mark.parametrize(("name", "expected"), [("tanh", nn.Tanh), ("none", nn.Identity)])
     def test_the_output_activation_is_declared(self, name, expected) -> None:
-        model = UnrolledReconstructionGenerator(num_unrolls=1, features=8, output_activation=name)
+        model = UnrolledReconstructionGenerator(num_cascades=1, features=8, output_activation=name)
         assert isinstance(model.output_activation, expected)
 
     def test_the_default_keeps_what_every_existing_arm_ran(self) -> None:
-        assert isinstance(UnrolledReconstructionGenerator(num_unrolls=1).output_activation, nn.Tanh)
+        assert isinstance(UnrolledReconstructionGenerator(num_cascades=1).output_activation, nn.Tanh)
 
     def test_an_unknown_output_activation_raises(self) -> None:
         with pytest.raises(ValueError, match="Unknown output_activation"):
-            UnrolledReconstructionGenerator(num_unrolls=1, output_activation="softplus")
+            UnrolledReconstructionGenerator(num_cascades=1, output_activation="softplus")
 
 
 class TestResidualAndLearnableDC:
@@ -172,7 +206,7 @@ class TestResidualAndLearnableDC:
     @staticmethod
     def _model(**kwargs):
         return UnrolledReconstructionGenerator(
-            in_channels=2, out_channels=2, img_size=(16, 16), num_unrolls=2,
+            in_channels=2, out_channels=2, image_size=(16, 16), num_cascades=2,
             features=8, num_coils=4, output_activation="none", **kwargs,
         )
 
@@ -216,7 +250,7 @@ def test_varnet_does_not_turn_a_nan_input_into_zeros() -> None:
     )
 
     model = VariationalNetworkGenerator(
-        in_channels=2, out_channels=2, img_size=(16, 16), num_stages=1, features=8
+        in_channels=2, out_channels=2, image_size=(16, 16), num_stages=1, features=8
     ).eval()
     x = torch.randn(1, 2, 16, 16)
     x[0, 0, 0, 0] = float("nan")

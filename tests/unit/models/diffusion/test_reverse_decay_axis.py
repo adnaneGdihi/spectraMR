@@ -86,3 +86,25 @@ def test_the_column_axis_is_the_row_axis_of_the_transposed_plane(h: int, w: int)
 
 def test_the_mask_line_axis_selects_the_binning() -> None:
     assert LINE_DECAY_AXES == {"y": "row", "x": "column", None: "row"}
+
+
+@pytest.mark.parametrize("name", sorted(DECAY_AXES))
+def test_the_axis_is_built_once_per_shape_and_equals_a_fresh_build(name: str) -> None:
+    """The per-step fit reuses one axis per plane; its values are the builder's."""
+    first = build_decay_axis(name, 12, 10, CPU)
+    assert build_decay_axis(name, 12, 10, CPU) is first
+    fresh = DECAY_AXES[name](12, 10, CPU)
+    assert torch.equal(first.coord, fresh.coord)
+    assert (first.bins is None) == (fresh.bins is None)
+    if fresh.bins is not None:
+        assert torch.equal(first.bins, fresh.bins)
+    assert build_decay_axis(name, 12, 11, CPU) is not first
+
+
+def test_an_axis_first_built_under_inference_mode_serves_autograd() -> None:
+    with torch.inference_mode():
+        axis = build_decay_axis("radial", 14, 9, CPU)
+    assert not axis.coord.is_inference()
+    x = torch.rand(1, 1, 14, 9, requires_grad=True)
+    (axis.reduce_sum(x).sum() * axis.coord.sum()).backward()
+    assert x.grad is not None

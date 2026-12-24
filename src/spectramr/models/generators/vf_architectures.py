@@ -2,7 +2,7 @@
 
 Purpose-built generator architectures for the VF experiment pipeline.
 Each model is registered via ``@register_model`` and follows the standard
-``IGenerator`` interface: ``__init__(in_channels, out_channels, **kwargs)``
+``IGenerator`` interface: ``__init__(in_channels, out_channels, ...)``
 plus ``forward(x) -> Tensor``.
 
 Models
@@ -26,6 +26,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from spectramr.models.blocks.conv_bn import DoubleConvBNReLU
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
 
@@ -55,57 +56,15 @@ class _VFGeneratorMixin:
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 
-class _ConvBlock(nn.Module):
-    """Double convolution block: Conv-BN-ReLU × 2."""
-
-    def __init__(self, in_ch: int, out_ch: int) -> None:
-        super().__init__()
-        self.block = nn.Sequential(
-            nn.Conv2d(in_ch, out_ch, 3, padding=1, bias=False),
-            nn.BatchNorm2d(out_ch),
-            nn.ReLU(inplace=True),
-            nn.Conv2d(out_ch, out_ch, 3, padding=1, bias=False),
-            nn.BatchNorm2d(out_ch),
-            nn.ReLU(inplace=True),
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward method for _ConvBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
-        return self.block(x)
-
-
 class _DownBlock(nn.Module):
     """Encoder block: MaxPool → ConvBlock."""
 
     def __init__(self, in_ch: int, out_ch: int) -> None:
         super().__init__()
         self.pool = nn.MaxPool2d(2)
-        self.conv = _ConvBlock(in_ch, out_ch)
+        self.conv = DoubleConvBNReLU(in_ch, out_ch)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward method for _DownBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.conv(self.pool(x))
 
 
@@ -115,22 +74,9 @@ class _UpBlock(nn.Module):
     def __init__(self, in_ch: int, out_ch: int) -> None:
         super().__init__()
         self.up = nn.ConvTranspose2d(in_ch, in_ch // 2, 2, stride=2)
-        self.conv = _ConvBlock(in_ch, out_ch)
+        self.conv = DoubleConvBNReLU(in_ch, out_ch)
 
     def forward(self, x: torch.Tensor, skip: torch.Tensor) -> torch.Tensor:
-        """forward method for _UpBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            skip (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = self.up(x)
         # Pad if spatial dims differ
         dy = skip.shape[2] - x.shape[2]
@@ -147,7 +93,7 @@ def _build_encoder_decoder(
     """Build a standard 4-level U-Net encoder-decoder."""
     if features is None:
         features = [32, 64, 128, 256]
-    inc = _ConvBlock(in_ch, features[0])
+    inc = DoubleConvBNReLU(in_ch, features[0])
     downs = nn.ModuleList(
         [_DownBlock(features[i], features[i + 1]) for i in range(len(features) - 1)]
     )
@@ -186,18 +132,6 @@ class _BlochModulationLayer(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward method for _BlochModulationLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         scale = self.scale_net(x).unsqueeze(-1).unsqueeze(-1)
         shift = self.shift_net(x).unsqueeze(-1).unsqueeze(-1)
         return x * scale + shift
@@ -221,7 +155,6 @@ class BlochAwareUNet(_VFGeneratorMixin, IGenerator, nn.Module):
         in_channels: int = 2,
         out_channels: int = 2,
         features: list[int] | None = None,
-        **kwargs: Any,
     ) -> None:
         super().__init__()
         if features is None:
@@ -236,18 +169,6 @@ class BlochAwareUNet(_VFGeneratorMixin, IGenerator, nn.Module):
         return "bloch_aware_unet"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for BlochAwareUNet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         skips: list[torch.Tensor] = []
         h = self.inc(x)
         h = self.bloch_mods[0](h)
@@ -281,18 +202,6 @@ class _ResBlock(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward method for _ResBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return F.relu(self.block(x) + x, inplace=True)
 
 
@@ -304,18 +213,6 @@ class _CascadeStage(nn.Module):
         self.blocks = nn.Sequential(*[_ResBlock(channels) for _ in range(num_blocks)])
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward method for _CascadeStage.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.blocks(x)
 
 
@@ -332,6 +229,8 @@ class CascadeResidualGenerator(_VFGeneratorMixin, IGenerator, nn.Module):
         num_cascades: Number of cascade stages.
         features: Hidden feature channels per cascade.
         num_blocks: Residual blocks per cascade stage.
+        blocks_per_cascade: Alternative spelling of ``num_blocks``; must agree with it.
+        residual_connection: Always on in this network; ``False`` is refused.
     """
 
     def __init__(
@@ -341,9 +240,20 @@ class CascadeResidualGenerator(_VFGeneratorMixin, IGenerator, nn.Module):
         num_cascades: int = 5,
         features: list[int] | None = None,
         num_blocks: int = 3,
-        **kwargs: Any,
+        blocks_per_cascade: int | None = None,
+        residual_connection: bool = True,
     ) -> None:
         super().__init__()
+        if blocks_per_cascade is not None and int(blocks_per_cascade) != int(num_blocks):
+            raise ValueError(
+                f"CascadeResidualGenerator: blocks_per_cascade={blocks_per_cascade} disagrees "
+                f"with num_blocks={num_blocks}; declare num_blocks only."
+            )
+        if residual_connection is not True:
+            raise ValueError(
+                "CascadeResidualGenerator: residual_connection=False is not built; every "
+                "cascade and the output are residual."
+            )
         hidden = (features or [64])[0]
         self.stem = nn.Conv2d(in_channels, hidden, 3, padding=1)
         self.cascades = nn.ModuleList(
@@ -356,18 +266,6 @@ class CascadeResidualGenerator(_VFGeneratorMixin, IGenerator, nn.Module):
         return "cascade_residual"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for CascadeResidualGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         identity = x
         h = self.stem(x)
         for cascade in self.cascades:
@@ -395,19 +293,6 @@ class _CINLayer(nn.Module):
         self.beta_fc = nn.Linear(num_conditions, num_features)
 
     def forward(self, x: torch.Tensor, condition: torch.Tensor) -> torch.Tensor:
-        """forward method for _CINLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            condition (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         normed = self.norm(x)
         gamma = self.gamma_fc(condition).unsqueeze(-1).unsqueeze(-1)
         beta = self.beta_fc(condition).unsqueeze(-1).unsqueeze(-1)
@@ -435,7 +320,6 @@ class CINUNet(_VFGeneratorMixin, IGenerator, nn.Module):
         out_channels: int = 2,
         features: list[int] | None = None,
         num_conditioning_channels: int = 2,
-        **kwargs: Any,
     ) -> None:
         super().__init__()
         if features is None:
@@ -451,18 +335,6 @@ class CINUNet(_VFGeneratorMixin, IGenerator, nn.Module):
         return "cin_unet"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for CINUNet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         # Extract or create conditioning vector
         cond = kwargs.get("condition")
         if cond is None:
@@ -496,19 +368,6 @@ class _CrossAttention(nn.Module):
         self.norm = nn.LayerNorm(dim)
 
     def forward(self, query: torch.Tensor, kv: torch.Tensor) -> torch.Tensor:
-        """forward method for _CrossAttention.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            query (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            kv (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         b, c, h, w = query.shape
         q = query.flatten(2).transpose(1, 2)  # [B, HW, C]
         k = kv.flatten(2).transpose(1, 2)
@@ -538,7 +397,6 @@ class CrossAttentionFusionGenerator(_VFGeneratorMixin, IGenerator, nn.Module):
         out_channels: int = 2,
         features: list[int] | None = None,
         num_heads: int = 4,
-        **kwargs: Any,
     ) -> None:
         super().__init__()
         if features is None:
@@ -561,18 +419,6 @@ class CrossAttentionFusionGenerator(_VFGeneratorMixin, IGenerator, nn.Module):
         return "cross_attention_fusion"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for CrossAttentionFusionGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         skips: list[torch.Tensor] = []
         h = self.inc(x)
         skips.append(h)
@@ -611,18 +457,6 @@ class _ProximalBlock(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward method for _ProximalBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return x + self.net(x)
 
 
@@ -637,27 +471,38 @@ class DeepUnfoldingGenerator(_VFGeneratorMixin, IGenerator, nn.Module):
     Args:
         in_channels: Input channels.
         out_channels: Output channels.
-        num_iterations: Number of unrolled iterations.
-        features: Channel list for internal proximal blocks.
+        num_cascades: Number of unrolled iterations.
+        learnable_step_size: Always on in this network; ``False`` is refused.
+        prox_type: Only ``"learned"`` is built.
     """
 
     def __init__(
         self,
         in_channels: int = 2,
         out_channels: int = 2,
-        num_iterations: int = 8,
-        features: list[int] | None = None,
-        **kwargs: Any,
+        num_cascades: int = 8,
+        learnable_step_size: bool = True,
+        prox_type: str = "learned",
     ) -> None:
         super().__init__()
-        self.num_iterations = num_iterations
+        if learnable_step_size is not True:
+            raise ValueError(
+                "DeepUnfoldingGenerator: learnable_step_size=False is not built; each "
+                "iteration owns a learned step size."
+            )
+        if prox_type != "learned":
+            raise ValueError(
+                f"DeepUnfoldingGenerator: prox_type={prox_type!r} is not built; the proximal "
+                "operator is a learned block ('learned')."
+            )
+        self.num_iterations = num_cascades
         # Learned step sizes per iteration
         self.step_sizes = nn.ParameterList(
-            [nn.Parameter(torch.tensor(0.1)) for _ in range(num_iterations)]
+            [nn.Parameter(torch.tensor(0.1)) for _ in range(num_cascades)]
         )
         # Learned proximal operators (shared or per-iteration)
         self.prox_blocks = nn.ModuleList(
-            [_ProximalBlock(in_channels) for _ in range(num_iterations)]
+            [_ProximalBlock(in_channels) for _ in range(num_cascades)]
         )
         # Output projection
         self.output_proj = nn.Conv2d(in_channels, out_channels, 1)
@@ -667,18 +512,6 @@ class DeepUnfoldingGenerator(_VFGeneratorMixin, IGenerator, nn.Module):
         return "deep_unfolding"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for DeepUnfoldingGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x_cur = x
         for i in range(self.num_iterations):
             # Gradient step (simplified: gradient of ||Ax - y||^2 ≈ x - input)
@@ -704,19 +537,6 @@ class _LISTALayer(nn.Module):
         self.theta = nn.Parameter(torch.tensor(0.1))
 
     def forward(self, x: torch.Tensor, z_prev: torch.Tensor) -> torch.Tensor:
-        """forward method for _LISTALayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            z_prev (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         z = self.W(x) + self.S(z_prev)
         # Soft thresholding
         return torch.sign(z) * F.relu(torch.abs(z) - self.theta.abs())
@@ -734,7 +554,7 @@ class LearnedDictionaryGenerator(_VFGeneratorMixin, IGenerator, nn.Module):
         out_channels: Output channels.
         num_atoms: Dictionary size (number of atoms).
         atom_size: Spatial size of dictionary atoms (unused, for config compat).
-        num_iterations: LISTA unrolling iterations.
+        num_cascades: LISTA unrolling iterations.
     """
 
     def __init__(
@@ -743,13 +563,12 @@ class LearnedDictionaryGenerator(_VFGeneratorMixin, IGenerator, nn.Module):
         out_channels: int = 2,
         num_atoms: int = 256,
         atom_size: int = 8,
-        num_iterations: int = 10,
-        **kwargs: Any,
+        num_cascades: int = 10,
     ) -> None:
         super().__init__()
-        self.num_iterations = num_iterations
+        self.num_iterations = num_cascades
         self.lista_layers = nn.ModuleList(
-            [_LISTALayer(in_channels, num_atoms) for _ in range(num_iterations)]
+            [_LISTALayer(in_channels, num_atoms) for _ in range(num_cascades)]
         )
         # Synthesis: sparse code -> reconstruction
         self.synthesis = nn.Sequential(
@@ -763,18 +582,6 @@ class LearnedDictionaryGenerator(_VFGeneratorMixin, IGenerator, nn.Module):
         return "learned_dictionary"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for LearnedDictionaryGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         z = torch.zeros(
             x.shape[0],
             self.lista_layers[0].W.out_channels,
@@ -801,18 +608,6 @@ class _SinActivation(nn.Module):
         self.omega = omega
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward method for _SinActivation.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return torch.sin(self.omega * x)
 
 
@@ -839,7 +634,6 @@ class PINNMRIGenerator(_VFGeneratorMixin, IGenerator, nn.Module):
         num_layers: int = 6,
         hidden_dim: int = 256,
         omega_0: float = 30.0,
-        **kwargs: Any,
     ) -> None:
         super().__init__()
         # Feature extraction front-end (conv-based, not pure MLP)
@@ -875,18 +669,6 @@ class PINNMRIGenerator(_VFGeneratorMixin, IGenerator, nn.Module):
         return "pinn_mri"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for PINNMRIGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         h = self.stem_act(self.stem(x))
         h = self.backbone(h)
         return self.head(h) + x  # residual
@@ -912,19 +694,6 @@ class _VarNetBlock(nn.Module):
         self.dc_weight = nn.Parameter(torch.tensor(1.0))
 
     def forward(self, x_cur: torch.Tensor, x_ref: torch.Tensor) -> torch.Tensor:
-        """forward method for _VarNetBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x_cur (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            x_ref (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         # Regulariser step
         reg = self.regulariser(x_cur)
         # DC step: pull towards reference (input)
@@ -952,7 +721,6 @@ class VariationalNetworkGenerator(_VFGeneratorMixin, IGenerator, nn.Module):
         out_channels: int = 2,
         num_cascades: int = 8,
         chans: int = 18,
-        **kwargs: Any,
     ) -> None:
         super().__init__()
         self.cascades = nn.ModuleList(
@@ -965,18 +733,6 @@ class VariationalNetworkGenerator(_VFGeneratorMixin, IGenerator, nn.Module):
         return "variational_network"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for VariationalNetworkGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x_ref = x
         x_cur = x
         for cascade in self.cascades:

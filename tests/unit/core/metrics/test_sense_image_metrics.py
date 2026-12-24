@@ -19,6 +19,7 @@ from spectramr.core.metrics.computer import ValidationMetricsComputer
 from spectramr.core.metrics.context import MetricContext
 from spectramr.core.metrics.registry import MetricsRegistry
 from spectramr.core.metrics.sense_image_metrics import (
+    SENSE_WEIGHTED,
     SenseMapsMissingError,
     sense_scoring_pair,
 )
@@ -55,6 +56,34 @@ def _noise(seed: int, sigma: float) -> torch.Tensor:
 
 def _ctx(maps: torch.Tensor) -> MetricContext:
     return MetricContext(coil_maps=maps, signal_domain="kspace")
+
+
+class TestTheWeightedPairKeepsTheCoilWeight:
+    """``sense_weighted_magnitude`` on maps that fade towards the edge, as ESPIRiT's do."""
+
+    @staticmethod
+    def _fading():
+        m, maps, support = _phantom()
+        yy, xx = torch.meshgrid(torch.arange(_N), torch.arange(_N), indexing="ij")
+        radius = ((yy - _N / 2) ** 2 + (xx - _N / 2) ** 2).sqrt() / (0.35 * _N)
+        fade = (1.0 - 0.95 * radius.clamp(max=1.0) ** 4).double()
+        return m, maps * fade, support, fade
+
+    def test_an_exact_image_and_exact_kspace_both_score_perfectly(self) -> None:
+        m, maps, _, fade = self._fading()
+        target_k = fft2c(maps * m)
+        for prediction in (m, target_k):
+            pred, ref = sense_scoring_pair(prediction, target_k, maps, metric=SENSE_WEIGHTED)
+            torch.testing.assert_close(pred, ref, atol=1e-6, rtol=0)
+            torch.testing.assert_close(ref, m * fade**2, atol=1e-6, rtol=0)
+
+    def test_edge_noise_does_not_set_the_reference_peak(self) -> None:
+        m, maps, _, _ = self._fading()
+        target_k = fft2c(maps * m + _noise(seed=2, sigma=0.05))
+        _, divided = sense_scoring_pair(target_k, target_k, maps)
+        _, weighted = sense_scoring_pair(target_k, target_k, maps, metric=SENSE_WEIGHTED)
+        assert divided.abs().max() > 1.1 * m.abs().max()
+        assert weighted.abs().max() < 1.1 * m.abs().max()
 
 
 class TestTheTargetIsTheSenseCombination:

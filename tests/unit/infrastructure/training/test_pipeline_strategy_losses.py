@@ -69,7 +69,7 @@ class TestStageEnvironmentSchema:
         """Verify optimization overrides are stored."""
         env = StageEnvironmentSchema(
             optimization={
-                "learning_rate": 1e-5,
+                "optimizer": {"learning_rate": 1e-5},
             }
         )
         assert env.optimization is not None
@@ -132,7 +132,7 @@ class TestMultiStageSchemaWithStageConfig:
                     }
                 },
                 "optimization": {
-                    "learning_rate": 2e-4,
+                    "optimizer": {"learning_rate": 2e-4},
                 },
                 "early_stopping": {
                     "enabled": True,
@@ -221,3 +221,35 @@ class TestLossAggregation:
 Complexity:3
 Description:Unit tests for per-stage loss building, config proxy merging, and loss namespace aggregation in the multi-stage pipeline strategy.
 """
+
+
+class TestDefaultGatedStageLoss:
+    @staticmethod
+    def _check(**losses: object) -> None:
+        from types import SimpleNamespace
+
+        from spectramr.config.schemas.loss import LossConfigSchema
+        from spectramr.infrastructure.training.strategies.pipeline_strategy import (
+            _refuse_default_gated_stage_loss,
+        )
+        from spectramr.models.losses.weights import build_loss_weight_table
+
+        cfg = SimpleNamespace(
+            losses=LossConfigSchema(
+                image_losses=[{"name": "l1", "weight": 1.0}],
+                policy={"output_domain": "image"},
+                **losses,
+            ),
+        )
+        _refuse_default_gated_stage_loss("s", cfg, build_loss_weight_table(cfg.losses))
+
+    def test_undeclared_default_warmup_on_the_only_term_is_refused(self) -> None:
+        import pytest
+
+        from spectramr.domain.exceptions import ConfigurationError
+
+        with pytest.raises(ConfigurationError, match="default warm-up set"):
+            self._check()
+
+    def test_declared_warmup_is_accepted(self) -> None:
+        self._check(reconstruction={"warmup_iterations": 0})

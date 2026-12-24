@@ -48,11 +48,11 @@ class TestHilbert2D:
         assert set(idx.tolist()) == set(range(64))
 
     def test_rejects_non_power_of_2(self):
-        with pytest.raises(AssertionError):
+        with pytest.raises(ValueError):
             _hilbert_2d_indices(6, 6)
 
     def test_rejects_non_square(self):
-        with pytest.raises(AssertionError):
+        with pytest.raises(ValueError):
             _hilbert_2d_indices(4, 8)
 
 
@@ -356,3 +356,13 @@ class TestArcLengthStepsReference:
 
         with pytest.raises(ValueError, match="rank"):
             arc_length_steps(np.arange(16), (4, 4), (4, 4, 4))
+
+
+def test_hilbert_3d_non_power_of_two_raises_value_error() -> None:
+    with pytest.raises(ValueError, match="cubic power-of-2"):
+        _hilbert_3d_indices(24, 24, 24)
+
+
+def test_hilbert_3d_rect_accepts_24_cube() -> None:
+    lin = ImageTopologyLinearizer((24, 24, 24), mode="hilbert_3d_rect")
+    assert lin.forward_idx.numel() == 24**3

@@ -112,7 +112,6 @@ def test_defaults_are_the_documented_ones():
     assert cfg.max_evals == 400
     assert cfg.method == "differential_evolution"
     assert cfg.min_gap_closed == 0.5
-    assert cfg.fit_seed == 0
 
 
 def test_is_mounted_on_the_training_schema():

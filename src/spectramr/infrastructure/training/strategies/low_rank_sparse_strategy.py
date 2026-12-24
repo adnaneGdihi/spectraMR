@@ -29,10 +29,10 @@ from typing import Any, ClassVar
 
 import torch
 
-from spectramr.config.schemas.enums import Regime, Task
+from spectramr.config.schemas.enums import LifecycleStage, Regime, Task
+from spectramr.data.batch_types import read_batch_field
 from spectramr.models.capabilities import StrategyCapabilities
 
-from .mixins.utils import pick_present
 from .reconstruction import ReconstructionTrainingStrategy
 
 
@@ -43,8 +43,10 @@ class LowRankSparseStrategy(ReconstructionTrainingStrategy):
     #: + sparse residual) is the canonical dynamic-MRI decomposition; the temporal
     #: stack is Axis.TEMPORAL, the profile's required axis.
     capabilities: ClassVar[StrategyCapabilities] = StrategyCapabilities(
+        paradigm="low_rank_sparse",
         workflows=frozenset({Regime.DYNAMIC}),
         tasks=frozenset({Task.RECONSTRUCTION}),
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
     )
 
     # Documented defaults (used only when ``training.low_rank_sparse`` is
@@ -169,12 +171,15 @@ class LowRankSparseStrategy(ReconstructionTrainingStrategy):
             )
 
         batch = self._resolve_legacy_batch(input_batch, kwargs)
-        if isinstance(batch, dict):
-            gen_input = pick_present(batch.get("input"), batch.get("image"), batch.get("kspace"))
+        # The prepared input_batch is what the model sees; the raw batch is the legacy fallback.
+        if isinstance(input_batch, torch.Tensor):
+            gen_input = input_batch
+        elif batch is None or isinstance(batch, torch.Tensor):
+            gen_input = batch
         else:
-            gen_input = batch if batch is not None else input_batch
+            gen_input = read_batch_field(batch, "input")
         if gen_input is None:
-            return base
+            raise ValueError("low_rank_sparse needs the batch 'input' to decompose the prediction.")
 
         pred = gen(gen_input)
         if isinstance(pred, tuple):

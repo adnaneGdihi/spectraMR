@@ -19,16 +19,6 @@ class TTConv2d(nn.Module):
         padding: int = 1,
         tt_ranks: list[int] | None = None,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            kernel_size (int): Description.
-            stride (int): Description.
-            padding (int): Description.
-            tt_ranks (Optional[list[int]]): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -65,20 +55,7 @@ class TTConv2d(nn.Module):
         return self
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass using unfolded convolution.
-
-        forward method for TTConv2d.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass using unfolded convolution."""
         # Reconstruct approximate weight tensor
         if self.training or self.cached_weight is None:
             # (In*K*K, Rank) @ (Rank, Out) -> (In*K*K, Out)
@@ -121,13 +98,6 @@ class TTLinear(nn.Module):
         out_features: int,
         tt_rank: int = 8,
     ):
-        """__init__.
-
-        Args:
-            in_features (int): Description.
-            out_features (int): Description.
-            tt_rank (int): Description.
-        """
         super().__init__()
         self.in_features = in_features
         self.out_features = out_features
@@ -140,29 +110,11 @@ class TTLinear(nn.Module):
         self._initialize_weights()
 
     def _initialize_weights(self):
-        """_initialize_weights.
-
-        Returns:
-            Any: Description.
-        """
         nn.init.xavier_normal_(self.core1)
         nn.init.xavier_normal_(self.core2)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass.
-
-        forward method for TTLinear.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass."""
         # x @ core1 @ core2 = x @ W
         return torch.mm(torch.mm(x, self.core1), self.core2)
 

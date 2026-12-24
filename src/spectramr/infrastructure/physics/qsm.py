@@ -243,16 +243,14 @@ def tkd_dipole_inversion(
     spatial_dims = (-3, -2, -1)
 
     # Get dipole kernel
-    D_k = get_dipole_kernel_3d(local_field.shape, voxel_sizes).to(local_field.device)
+    dipole_k = get_dipole_kernel_3d(local_field.shape, voxel_sizes, local_field.device)
 
     # Truncated inverse
-    D_inv = torch.zeros_like(D_k)
-    valid = D_k.abs() >= threshold
-    D_inv[valid] = 1.0 / D_k[valid]
+    dipole_inv = torch.where(dipole_k.abs() >= threshold, 1.0 / dipole_k, 0.0)
 
     # Apply inversion in k-space
     field_k = torch.fft.fftn(local_field * mask.float(), dim=spatial_dims)
-    chi_k = field_k * D_inv
+    chi_k = field_k * dipole_inv
     chi = torch.fft.ifftn(chi_k, dim=spatial_dims).real
 
     return chi * mask.float()
@@ -294,12 +292,12 @@ def ilsqr_dipole_inversion(
     spatial_dims = (-3, -2, -1)
     W = mask.float()
 
-    D_k = get_dipole_kernel_3d(local_field.shape, voxel_sizes).to(local_field.device)
+    dipole_k = get_dipole_kernel_3d(local_field.shape, voxel_sizes, local_field.device)
 
     def forward_dipole(chi: torch.Tensor) -> torch.Tensor:
         """Apply forward dipole convolution: D * chi."""
         chi_k = torch.fft.fftn(chi, dim=spatial_dims)
-        return torch.fft.ifftn(chi_k * D_k, dim=spatial_dims).real
+        return torch.fft.ifftn(chi_k * dipole_k, dim=spatial_dims).real
 
     def adjoint_dipole(field: torch.Tensor) -> torch.Tensor:
         """Apply adjoint dipole convolution: D^H * field."""

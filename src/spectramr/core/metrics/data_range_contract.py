@@ -15,10 +15,20 @@ batch of the second, so the second is declared, not inferred.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import Any, ClassVar
 
-__all__ = ["DataRangeContractError", "QuantileScaleContract"]
+__all__ = [
+    "SLICE_DATA_RANGE_KWARG",
+    "DataRangeContractError",
+    "QuantileScaleContract",
+    "declared_data_range",
+]
+
+#: The computer keyword carrying a ``[B]`` per-slice range; the computer hands it only to
+#: metrics whose class sets ``consumes_slice_data_range``, and drops it under a declared range.
+SLICE_DATA_RANGE_KWARG = "slice_data_range"
 
 
 class DataRangeContractError(ValueError):
@@ -83,3 +93,18 @@ class QuantileScaleContract:
         return (
             f"quantile {self.quantile:g} of the magnitude image at {self.anchor:g} ({self.source})"
         )
+
+
+def declared_data_range(config: Any, fallback: Any = None) -> float | None:
+    """The image ``data_range`` a config declares: ``data.processing`` first, then ``fallback``.
+
+    ``fallback`` is the metrics or validation block (object or mapping). One owner for
+    training validation and ``infer``, so both grade against the same range.
+    """
+    processing = getattr(getattr(config, "data", None), "processing", None)
+    declared = getattr(processing, "data_range", None)
+    if declared is not None or fallback is None:
+        return declared
+    if isinstance(fallback, Mapping):
+        return fallback.get("data_range")
+    return getattr(fallback, "data_range", None)

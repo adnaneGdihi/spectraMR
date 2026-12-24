@@ -68,6 +68,18 @@ def test_no_rungs_writes_only_a_zero_count_and_never_scores() -> None:
     assert calls == []
 
 
+def test_rungs_are_skipped_inside_a_held_out_level() -> None:
+    from spectramr.infrastructure.training import held_out_pass
+
+    twin = _Twin()
+    token = held_out_pass._ACTIVE.set(True)
+    try:
+        out = ood_acceleration_readout(twin, (16.0,), lambda: pytest.fail("rung scored"))
+    finally:
+        held_out_pass._ACTIVE.reset(token)
+    assert out == {} and twin.entered == []
+
+
 def test_the_twin_is_restored_when_a_rung_raises() -> None:
     """Planted violation: a failing rung must not leave the twin at the OOD rate."""
     twin = _Twin()

@@ -1,19 +1,10 @@
 r"""Schema for B-1 Equivariance-Defect Conformal Prediction (Idea 1).
 
-Defines the ``training.equivariance_conformal`` sub-block and the top-level
-``TrainingConfigEquivarianceConformal`` that mounts it. The strategy
+Defines the ``training.equivariance_conformal`` sub-block. The strategy
 (:class:`~spectramr.infrastructure.training.strategies.equivariance_conformal_strategy.EquivarianceConformalCalibrationStrategy`)
 is a degenerate, no-gradient calibration pass: it loads a frozen reconstructor,
 computes the equivariance-defect score over ``num_rotations_K`` rotations per
 calibration sample, and emits the split-conformal quantile :math:`q_\alpha`.
-
-Mounting (lead wires this — not edited here): add to
-``spectramr/config/schemas/training/__init__.py``::
-
-    from .equivariance_conformal import TrainingConfigEquivarianceConformal
-    _MODE_DISPATCH["equivariance_conformal"] = "TrainingConfigEquivarianceConformal"
-
-and re-export the name in ``__all__``.
 """
 
 from __future__ import annotations
@@ -23,7 +14,6 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ..renames import reject_renamed_keys
-from .base import BaseTrainingConfigSchema
 
 
 class EquivarianceConformalConfig(BaseModel):
@@ -50,11 +40,6 @@ class EquivarianceConformalConfig(BaseModel):
         default=4,
         ge=0,
         description="Max integer pixel shift for the SE2 translation part.",
-    )
-    seed: int = Field(
-        default=0,
-        ge=0,
-        description="Base seed for the per-sample (exchangeable) rotation draws.",
     )
     exchangeability_test: Literal["ks_test", "none"] = Field(
         default="ks_test",
@@ -89,15 +74,6 @@ class EquivarianceConformalConfig(BaseModel):
     )
 
 
-class TrainingConfigEquivarianceConformal(BaseTrainingConfigSchema):
-    """Top-level training config when ``training_mode == 'equivariance_conformal'``."""
-
-    model_config = ConfigDict(extra="allow", protected_namespaces=())
-
-    equivariance_conformal: EquivarianceConformalConfig
-
-
 __all__ = [
     "EquivarianceConformalConfig",
-    "TrainingConfigEquivarianceConformal",
 ]

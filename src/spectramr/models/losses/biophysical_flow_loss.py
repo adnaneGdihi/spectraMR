@@ -4,7 +4,7 @@ import torch.nn as nn
 from spectramr.models.losses.registry import register_loss
 
 
-@register_loss(name="biophysical_flow", aliases=["BiophysicalFlowLoss", "velocity_prediction"])
+@register_loss(name="biophysical_flow")
 class BiophysicalFlowLoss(nn.Module):
     """Joint loss function for LaNS (Flow) and HoBS (Biophysics).
     Mathematical Formulation:
@@ -21,16 +21,6 @@ class BiophysicalFlowLoss(nn.Module):
         t1_range: tuple[float, float] = (10.0, 3000.0),  # ms
         t2_range: tuple[float, float] = (5.0, 500.0),  # ms
     ) -> None:
-        """__init__.
-
-        Args:
-            lambda_dc (float): Description.
-            lambda_bloch (float): Description.
-            lambda_sparsity (float): Description.
-            lambda_smoothness (float): Description.
-            t1_range (tuple): Description.
-            t2_range (tuple): Description.
-        """
         super().__init__()
         self.lambda_dc = lambda_dc
         self.lambda_bloch = lambda_bloch
@@ -50,33 +40,6 @@ class BiophysicalFlowLoss(nn.Module):
         opacity: torch.Tensor | None = None,
         psi: torch.Tensor | None = None,  # Vector Potential for smoothness
     ) -> dict[str, torch.Tensor]:
-        """forward.
-
-        Args:
-            k_pred (torch.Tensor): Description.
-            k_target (torch.Tensor): Description.
-            biophysics_map (Optional[torch.Tensor]): Description.
-            opacity (Optional[torch.Tensor]): Description.
-            psi (Optional[torch.Tensor]): Description.
-        Returns:
-            dict[str, torch.Tensor]: Description.
-
-        forward method for BiophysicalFlowLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            k_pred (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            k_target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            biophysics_map (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            opacity (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            psi (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            dict[str, torch.Tensor]: Dictionary containing tensor outputs.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         losses: dict[str, torch.Tensor] = {}
 
         # 1. Data Consistency (DC)

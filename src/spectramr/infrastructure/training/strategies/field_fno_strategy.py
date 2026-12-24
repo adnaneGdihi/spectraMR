@@ -8,6 +8,7 @@ so the one-knob ablation is ``model_kwargs.field_token_enable``.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
@@ -37,12 +38,21 @@ def compute_field_fno_loss(
 class FieldFNOStrategy(ReconstructionTrainingStrategy):
     """Train a field-conditioned spectral transfer operator (B-1.6/3.7)."""
 
+    reads_raw_batch_target = True
+
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities, paradigm="field_fno", workflows=None
+    )
+
     #: Loss ownership (mrixfields review 2026-09-03): folds the builder's other declared entries (calls the fold or the parent path).
     inline_losses: ClassVar[frozenset[str] | None] = frozenset({"l1"})
     folds_image_losses: ClassVar[bool | None] = True
 
     def _setup_strategy_specific_components(self) -> None:
-        self._verify_strategy_config(expected_modes=("field_fno", "reconstruction"))
+        self._verify_strategy_config()
+        if self.adapter_chains.get("pre_model"):
+            # The loss reads the raw batch["input"]; a target chain is refused by the shared builder.
+            raise ValueError("FieldFNOStrategy reads the raw batch; remove adapters.pre_model.")
         if getattr(self, "logging_service", None):
             self._log_config_features(self.logging_service)
         cfg = getattr(self.config.training, "field_fno", None)
@@ -62,7 +72,7 @@ class FieldFNOStrategy(ReconstructionTrainingStrategy):
                 f"got {type(batch)!r}."
             )
         out = compute_field_fno_loss(
-            self.env.generator, batch, lambda_l1=getattr(self, "_fno_lambda_l1", 1.0)
+            self.env.generator, batch, lambda_l1=self._live_loss_weight("l1")
         )
         # Loss-SSOT seam: fold declarative image losses (hfen/ms_ssim sharpness) onto
         # the inline L1 so losses.image_losses is LIVE here. No-op when empty; the

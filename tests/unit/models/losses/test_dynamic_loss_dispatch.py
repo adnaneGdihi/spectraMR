@@ -45,6 +45,7 @@ from spectramr.models.losses.computers.unified_vae import (
     _NON_PRED_TARGET_LOSS_NAMES as VAE_BLOCKED,
 )
 from spectramr.models.losses.kl_divergence import KLDivergenceLoss
+from tests.fixtures.run_losses import director_losses
 
 # ---------------------------------------------------------------------------
 # Minimal config fixtures (mirrors `tests/unit/test_loss_computers.py`)
@@ -111,7 +112,7 @@ def test_unified_gan_skips_kl_with_warning(caplog: pytest.LogCaptureFixture) -> 
     Previously: KL was silently miscalled as ``loss_fn(image_pred, image_target)``,
     treating the images as ``(mu, log_var)`` and producing garbage.
     """
-    computer = UnifiedGANLossComputer(_Cfg(), device=torch.device("cpu"))
+    computer = UnifiedGANLossComputer(_Cfg(), device=torch.device("cpu"), losses=director_losses(_Cfg()))
     pred = torch.randn(2, 4, 16, 16)
     target = torch.randn(2, 4, 16, 16)
     losses_dict = {"kl": KLDivergenceLoss(beta=1.0)}
@@ -172,7 +173,7 @@ def _real_stacked_normed_smaps(
 
 def test_unified_gan_forwards_smaps_to_sense_adjoint_l1() -> None:
     """The new `_call_safe_loss` routing must pipe smaps through to the loss."""
-    computer = UnifiedGANLossComputer(_Cfg(), device=torch.device("cpu"))
+    computer = UnifiedGANLossComputer(_Cfg(), device=torch.device("cpu"), losses=director_losses(_Cfg()))
     pred = _real_stacked(2, 4, 32, 32, seed=0)
     target = _real_stacked(2, 4, 32, 32, seed=1)
     smaps = _real_stacked_normed_smaps(2, 4, 32, 32, seed=2)
@@ -194,49 +195,6 @@ def test_unified_gan_forwards_smaps_to_sense_adjoint_l1() -> None:
     )
 
 
-def test_unified_gan_without_smaps_drops_sense_adjoint_l1_entirely() -> None:
-    """Documents what actually happens today: the term VANISHES from the objective.
-
-    Not an endorsement — a record. ``SENSEAdjointL1Loss`` raises on ``smaps=None``
-    (its anti-DC-blob guard), the computer's ``except Exception`` catches it, warns,
-    and SKIPS the loss. So ``sense_adjoint_l1`` is not zero — it is **absent**, and
-    the total is computed without the fidelity term at all.
-
-    The old assertion here (``component is not None`` and ``== 0.0``) pinned the
-    pre-guard fallback and had been red on ``dev`` ever since the guard landed
-    (issue #188).
-
-    See ``test_unified_gan_must_not_silently_drop_a_failing_loss`` below for the
-    behaviour this SHOULD have (issue #289).
-    """
-    computer = UnifiedGANLossComputer(_Cfg(), device=torch.device("cpu"))
-    pred = _real_stacked(2, 4, 32, 32, seed=0)
-    target = _real_stacked(2, 4, 32, 32, seed=1)
-    loss_fn = SENSEAdjointL1Loss(reduction="mean")
-
-    out = computer.compute(
-        pred,
-        target,
-        losses_dict={"sense_adjoint_l1": loss_fn},
-        # smaps deliberately absent
-    )
-    assert "sense_adjoint_l1" not in out.components, (
-        "The guard raised and the computer skipped the loss, so the term is "
-        "absent — not zero. If this now holds a value, the swallow was fixed: "
-        "update this test and drop the xfail below."
-    )
-
-
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "issue #289: the unified loss computers catch ANY loss exception and skip "
-        "the term, so SENSEAdjointL1Loss's smaps=None guard is neutralised — the "
-        "fidelity term contributes zero to the objective anyway, which is the exact "
-        "DC-blob the guard exists to prevent. Remove this marker (strict=True will "
-        "force you to) once the swallow re-raises."
-    ),
-)
 def test_unified_gan_must_not_silently_drop_a_failing_loss() -> None:
     """A loss that cannot be computed is a CONFIG ERROR — it must not be skipped.
 
@@ -244,7 +202,7 @@ def test_unified_gan_must_not_silently_drop_a_failing_loss() -> None:
     in the YAML, for the entire run, and still reports ``success: true``
     (CLAUDE.md #9 / #10 / #16).
     """
-    computer = UnifiedGANLossComputer(_Cfg(), device=torch.device("cpu"))
+    computer = UnifiedGANLossComputer(_Cfg(), device=torch.device("cpu"), losses=director_losses(_Cfg()))
     pred = _real_stacked(2, 4, 32, 32, seed=0)
     target = _real_stacked(2, 4, 32, 32, seed=1)
     loss_fn = SENSEAdjointL1Loss(reduction="mean")
@@ -271,9 +229,9 @@ class _VAECfg(_Cfg):
         from spectramr.config.schemas.loss import LossComponentConfig, LossConfigSchema
 
         self.losses = LossConfigSchema(
-            output_domain="image",
+            policy={"output_domain": "image"},
             image_losses=[
-                LossComponentConfig(name="mse", weight=1.0),
+                LossComponentConfig(name="l2", weight=1.0),
                 LossComponentConfig(name="sense_adjoint_l1", weight=1.0),
             ],
         )
@@ -281,7 +239,7 @@ class _VAECfg(_Cfg):
 
 def test_unified_vae_forwards_smaps_to_sense_adjoint_l1() -> None:
     """A VAE config that uses sense-adjoint reconstruction must get smaps."""
-    computer = UnifiedVAELossComputer(_VAECfg(), device=torch.device("cpu"))
+    computer = UnifiedVAELossComputer(_VAECfg(), device=torch.device("cpu"), losses=director_losses(_VAECfg()))
     pred = _real_stacked(2, 4, 16, 16, seed=0)
     target = _real_stacked(2, 4, 16, 16, seed=1)
     smaps = _real_stacked_normed_smaps(2, 4, 16, 16, seed=2)
@@ -306,7 +264,7 @@ def test_unified_vae_skips_kl_without_posterior_with_warning(
     ``KLDivergenceLoss`` instance leaks into ``losses_dict`` it must be
     skipped, not miscalled.
     """
-    computer = UnifiedVAELossComputer(_VAECfg(), device=torch.device("cpu"))
+    computer = UnifiedVAELossComputer(_VAECfg(), device=torch.device("cpu"), losses=director_losses(_VAECfg()))
     pred = torch.randn(2, 4, 16, 16)
     target = torch.randn(2, 4, 16, 16)
 

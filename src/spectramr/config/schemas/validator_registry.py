@@ -16,6 +16,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from .renames import UNDECLARED, declared_knob
+
 logger = logging.getLogger(__name__)
 
 
@@ -29,32 +31,36 @@ class ValidationRule:
         category: Category for organizing rules (e.g., "data", "optimization")
         description: Human-readable description of what is validated
         severity: "error" (fails validation) or "warning" (informational)
-        applies_to: Optional list of training modes this rule applies to
+        applies_to: Optional strategy keys this rule applies to, matched against the
+            arm's paradigm and declared strategy key (``strategy_keys``)
+        reads_strategy_keys: The validator takes ``strategy_keys`` as a second argument
+            (for a rule that must report when the arm is NOT one of a set)
         applies_to_models: Optional list of model types this rule applies to
     """
 
     name: str
-    validator_fn: Callable[[dict[str, Any]], list[str]]
+    # (config) -> messages, or (config, strategy_keys) -> messages when reads_strategy_keys.
+    validator_fn: Callable[..., list[str]]
     category: str
     description: str
     severity: str = "error"
     applies_to: list[str] | None = None
     applies_to_models: list[str] | None = None
+    reads_strategy_keys: bool = False
 
-    def applies(self, config: dict[str, Any]) -> bool:
+    def applies(self, config: dict[str, Any], strategy_keys: frozenset[str]) -> bool:
         """Check if this rule applies to the given configuration.
 
         Args:
             config: Configuration dictionary
+            strategy_keys: The arm's paradigm and declared strategy key, resolved by
+                the caller from the strategy class (``config/`` cannot import it)
 
         Returns:
             True if rule should be applied, False otherwise
         """
-        # Check training mode applicability
-        if self.applies_to:
-            training_mode = config.get("training", {}).get("training_mode")
-            if training_mode not in self.applies_to:
-                return False
+        if self.applies_to and not strategy_keys.intersection(self.applies_to):
+            return False
 
         # Check model type applicability
         if self.applies_to_models:
@@ -64,7 +70,7 @@ class ValidationRule:
 
         return True
 
-    def execute(self, config: dict[str, Any]) -> list[str]:
+    def execute(self, config: dict[str, Any], strategy_keys: frozenset[str]) -> list[str]:
         """Execute the validation rule on a configuration.
 
         Args:
@@ -74,6 +80,8 @@ class ValidationRule:
             List of validation messages (errors/warnings)
         """
         try:
+            if self.reads_strategy_keys:
+                return self.validator_fn(config, strategy_keys)
             return self.validator_fn(config)
         except Exception as e:
             logger.error(f"Error executing validation rule '{self.name}': {e}")
@@ -90,13 +98,13 @@ class ValidatorRegistry:
         registry = ValidatorRegistry()
 
         # Run all applicable validators
-        errors = registry.validate(config)
+        errors = registry.validate(config, strategy_keys=keys)
 
         # Run validators for specific category
-        data_errors = registry.validate(config, category="data")
+        data_errors = registry.validate(config, category="data", strategy_keys=keys)
 
         # Check if specific rule passes
-        if registry.check_rule(config, "batch_size_positive"):
+        if registry.check_rule(config, "batch_size_positive", strategy_keys=keys):
             print("Batch size is valid")
     """
 
@@ -170,6 +178,8 @@ class ValidatorRegistry:
         config: dict[str, Any],
         category: str | None = None,
         severity: str | None = None,
+        *,
+        strategy_keys: frozenset[str],
     ) -> list[tuple[str, str]]:
         """Validate configuration using applicable rules.
 
@@ -180,6 +190,7 @@ class ValidatorRegistry:
             config: Configuration dictionary to validate
             category: Optional category to validate (e.g., "data")
             severity: Optional severity filter ("error" or "warning")
+            strategy_keys: The arm's paradigm and declared strategy key
 
         Returns:
             List of (rule_name, message) tuples for each validation issue
@@ -194,17 +205,19 @@ class ValidatorRegistry:
                 continue
 
             # Skip if rule doesn't apply
-            if not rule.applies(config):
+            if not rule.applies(config, strategy_keys):
                 continue
 
             # Execute validator
-            messages = rule.execute(config)
+            messages = rule.execute(config, strategy_keys)
             for message in messages:
                 results.append((rule.name, message))
 
         return results
 
-    def check_rule(self, config: dict[str, Any], rule_name: str) -> bool:
+    def check_rule(
+        self, config: dict[str, Any], rule_name: str, *, strategy_keys: frozenset[str]
+    ) -> bool:
         """Check if a specific rule passes validation.
 
         Args:
@@ -219,11 +232,11 @@ class ValidatorRegistry:
             logger.warning(f"Rule '{rule_name}' not found in registry")
             return False
 
-        if not rule.applies(config):
+        if not rule.applies(config, strategy_keys):
             logger.debug(f"Rule '{rule_name}' does not apply to this config")
             return True  # Consider as passing if doesn't apply
 
-        messages = rule.execute(config)
+        messages = rule.execute(config, strategy_keys)
         return len(messages) == 0
 
     def get_stats(self) -> dict[str, Any]:
@@ -297,99 +310,76 @@ def _initialize_default_validators(registry: ValidatorRegistry) -> None:
     Args:
         registry: ValidatorRegistry to populate with default rules
     """
-    # Data validation rules
-    registry.register(
+    # Built per call so a rule's applies_to lists are never shared between registries.
+    rules = (
+        # Data validation rules
         ValidationRule(
             name="batch_size_positive",
             category="data",
             description="Batch size must be positive",
             validator_fn=_validate_batch_size_positive,
-        )
-    )
+        ),
 
-    registry.register(
         ValidationRule(
             name="num_workers_valid",
             category="data",
             description="Number of workers must be non-negative",
             validator_fn=_validate_num_workers,
-        )
-    )
+        ),
 
-    registry.register(
         ValidationRule(
             name="dataset_config",
             category="data",
             description="Dataset configuration validation",
             severity="warning",
             validator_fn=_validate_dataset_config,
-        )
-    )
+        ),
 
-    # Optimization validation rules
-    registry.register(
+        # Optimization validation rules
         ValidationRule(
             name="learning_rate_positive",
             category="optimization",
             description="Learning rate must be positive",
             validator_fn=_validate_learning_rate,
-        )
-    )
+        ),
 
-    registry.register(
-        ValidationRule(
-            name="epochs_valid",
-            category="optimization",
-            description="Epochs must be >= 1",
-            validator_fn=_validate_epochs,
-        )
-    )
-
-    registry.register(
         ValidationRule(
             name="acceleration_factors",
             category="optimization",
             description="Acceleration configuration compatibility",
             severity="warning",
             validator_fn=_validate_acceleration_factors,
-        )
-    )
+        ),
 
-    # Training validation rules
-    registry.register(
+        # Training validation rules
         ValidationRule(
             name="training_mode_specified",
             category="training",
             description="Training mode must be specified",
             validator_fn=_validate_training_mode_specified,
-        )
-    )
+        ),
 
-    # Model validation rules
-    registry.register(
+        # Model validation rules
         ValidationRule(
             name="model_channels",
             category="model",
             description="Model input/output channels within bounds",
             validator_fn=_validate_model_in_out_channels,
-        )
-    )
+        ),
 
-    registry.register(
         ValidationRule(
             name="discriminator_architecture",
             category="model",
             description="GAN discriminator configuration",
             severity="warning",
             validator_fn=_validate_discriminator_architecture,
+            applies_to=["gan"],
             applies_to_models=["gan"],
-        )
-    )
+        ),
 
-    # Loss-weight validation rules. `category` was "objectives" (a v4.0
-    # block the v1.0 root schema rejects, issue #933); repointed to "losses",
-    # the block the validator_fn actually reads.
-    registry.register(
+        # Loss-weight validation rules. `category` was "objectives" (a v4.0
+        # block the v1.0 root schema rejects, issue #933); repointed to "losses",
+        # the block the validator_fn actually reads.
         ValidationRule(
             name="loss_weights",
             category="losses",
@@ -399,78 +389,74 @@ def _initialize_default_validators(registry: ValidatorRegistry) -> None:
                 "not loss weights generally"
             ),
             validator_fn=_validate_loss_weights_positive,
-        )
-    )
+        ),
 
-    # Physics validation rules
-    registry.register(
+        # Physics validation rules
         ValidationRule(
             name="data_consistency",
             category="physics",
             description="Data consistency configuration",
             severity="warning",
             validator_fn=_validate_data_consistency_config,
-        )
-    )
+        ),
 
-    registry.register(
         ValidationRule(
             name="kspace_model_config",
             category="physics",
             description="K-space model configuration consistency",
             severity="warning",
             validator_fn=_validate_kspace_model_config,
-        )
-    )
+        ),
 
-    # Metrics validation rules
-    registry.register(
+        # Metrics validation rules
         ValidationRule(
             name="metric_domain_compatibility",
             category="metrics",
             description="Metrics compatible with model/data configuration",
             severity="warning",
             validator_fn=_validate_metric_domain_compatibility,
-        )
-    )
+        ),
 
-    # Checkpoint validation rules
-    registry.register(
+        # Checkpoint validation rules
         ValidationRule(
             name="checkpoint_config",
             category="checkpoint",
             description="Checkpoint configuration validity",
             severity="warning",
             validator_fn=_validate_checkpoint_config,
-        )
-    )
+        ),
 
-    # Logging validation rules
-    registry.register(
+        # Logging validation rules
         ValidationRule(
             name="logging_config",
             category="logging",
             description="Logging configuration validity",
             severity="warning",
             validator_fn=_validate_logging_config,
-        )
-    )
+        ),
 
-    # Device validation rules
-    registry.register(
+        # Device validation rules
         ValidationRule(
             name="device_config",
             category="device",
             description="Device configuration validity",
             severity="warning",
             validator_fn=_validate_device_config,
-        )
+        ),
     )
+    for rule in rules:
+        registry.register(rule)
 
 
 # ============================================================================
 # Default Validator Functions
 # ============================================================================
+
+
+def _knob(config: dict[str, Any], block: str, legacy_leaf: str) -> Any:
+    """A knob's value under its legacy or canonical spelling (``RENAMES`` owns the path)."""
+    value = declared_knob(config.get(block), block, legacy_leaf)
+    return None if value is UNDECLARED else value
 
 
 def _validate_batch_size_positive(config: dict[str, Any]) -> list[str]:
@@ -516,22 +502,6 @@ def _validate_learning_rate(config: dict[str, Any]) -> list[str]:
     return messages
 
 
-def _validate_epochs(config: dict[str, Any]) -> list[str]:
-    """Validate the training budget through the one shared predicate.
-
-    ``optimization.epochs`` is the older spelling; ``training.epochs`` the live one.
-    The rule itself (and the calibration modes it exempts) lives in
-    :mod:`spectramr.config.training_budget`, which the audit witness reads too.
-    """
-    from spectramr.config.training_budget import zero_budget_defect
-
-    training = dict(config.get("training", {}) or {})
-    if training.get("epochs") is None and config.get("optimization", {}).get("epochs") is not None:
-        training["epochs"] = config["optimization"]["epochs"]
-    message = zero_budget_defect(training)
-    return [message] if message else []
-
-
 def _validate_training_mode_specified(config: dict[str, Any]) -> list[str]:
     """Validate that training mode is specified.
 
@@ -557,7 +527,7 @@ def _validate_training_mode_specified(config: dict[str, Any]) -> list[str]:
 #: metrics (lpips, hfen, ms_ssim, fid, ...) read a real intensity field: those
 #: are what the rule below exists to catch.
 _KSPACE_GRADEABLE_METRICS: frozenset[str] = frozenset(
-    {"kspace_error", "phase_mse", "nmse", "mse", "mae", "psnr"}
+    {"kspace_error", "kspace_error_combined", "kspace_error_per_coil", "phase_mse", "nmse", "mse", "mae", "psnr"}
 )
 
 
@@ -676,20 +646,11 @@ def _validate_model_in_out_channels(config: dict[str, Any]) -> list[str]:
 
 
 def _validate_acceleration_factors(config: dict[str, Any]) -> list[str]:
-    """Validate acceleration-specific configuration."""
+    """Warn when mixed precision runs with a learning rate above 0.1."""
     messages: list[str] = []
 
-    acceleration_config = config.get("acceleration")
-    if acceleration_config is None:
-        return messages
-
-    amp_enabled = acceleration_config.get("amp_enabled", False)
-
-    if amp_enabled:
-        # Only the canonical nested knob is read — the flat ``optimization.lr``
-        # alias was removed in v6.0 (NN#1) and is rejected by extra="forbid"
-        # before reaching this validator, so a fallback to it would be dead code.
-        lr = config.get("optimization", {}).get("learning_rate")
+    if _knob(config, "optimization", "use_amp"):
+        lr = _knob(config, "optimization", "learning_rate")
 
         if lr is not None and lr > 0.1:
             messages.append(
@@ -771,18 +732,16 @@ def _validate_metric_domain_compatibility(config: dict[str, Any]) -> list[str]:
     """Validate metrics are compatible with training mode and model type."""
     messages: list[str] = []
 
-    validation_config = config.get("validation") or {}
-    metrics = validation_config.get("metrics", [])
+    metrics = _knob(config, "validation", "metrics") or []
 
     if not metrics:
         return messages
 
-    data_config = config.get("data") or {}
-    patch_size = data_config.get("patch_size")
+    patch_size = _knob(config, "data", "patch_size")
 
-    # FID requires high-resolution images
+    # FID requires high-resolution images; an 'auto' patch is resolved at run time.
     if "fid" in metrics:
-        if patch_size is not None:
+        if patch_size is not None and patch_size != "auto":
             # Handle both scalar and sequence patch_size
             min_patch = patch_size
             if isinstance(patch_size, (list, tuple)):
@@ -826,20 +785,14 @@ def _validate_discriminator_architecture(config: dict[str, Any]) -> list[str]:
     )
 
     messages = []
-    training_mode = config.get("training", {}).get("training_mode")
-
-    if training_mode == "gan":
-        model_config = config.get("model", {})
-        discriminator_layers = model_config.get("discriminator_layers")
-
-        if discriminator_layers is not None:
-            if not (
-                MIN_GAN_DISCRIMINATOR_LAYERS <= discriminator_layers <= MAX_GAN_DISCRIMINATOR_LAYERS
-            ):
-                messages.append(
-                    f"discriminator_layers must be between {MIN_GAN_DISCRIMINATOR_LAYERS} and {MAX_GAN_DISCRIMINATOR_LAYERS}, got {discriminator_layers}"
-                )
-
+    discriminator_layers = config.get("model", {}).get("discriminator_layers")
+    if discriminator_layers is not None and not (
+        MIN_GAN_DISCRIMINATOR_LAYERS <= discriminator_layers <= MAX_GAN_DISCRIMINATOR_LAYERS
+    ):
+        messages.append(
+            f"discriminator_layers must be between {MIN_GAN_DISCRIMINATOR_LAYERS} and "
+            f"{MAX_GAN_DISCRIMINATOR_LAYERS}, got {discriminator_layers}"
+        )
     return messages
 
 
@@ -868,7 +821,7 @@ def _validate_logging_config(config: dict[str, Any]) -> list[str]:
     logging_config = config.get("logging", {})
 
     if logging_config:
-        log_interval = logging_config.get("log_interval")
+        log_interval = _knob(config, "logging", "log_interval")
         if log_interval is not None and log_interval < 1:
             messages.append("logging.log_interval must be at least 1")
 
@@ -908,8 +861,8 @@ def _validate_dataset_config(config: dict[str, Any]) -> list[str]:
     if split_ratio is not None and not (0.0 <= split_ratio <= 1.0):
         messages.append(f"data.split_ratio must be between 0.0 and 1.0, got {split_ratio}")
 
-    patch_size = data_config.get("patch_size")
-    if patch_size is not None:
+    patch_size = _knob(config, "data", "patch_size")
+    if patch_size is not None and patch_size != "auto":  # auto: candidates start at 16
         # Handle both int and tuple (for 2D/3D)
         if isinstance(patch_size, (list, tuple)):
             patch_size = patch_size[0] if patch_size else None

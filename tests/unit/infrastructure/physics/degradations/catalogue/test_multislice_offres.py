@@ -14,9 +14,6 @@ from spectramr.infrastructure.physics.degradations import (
     AcquisitionMode,
     apply_degradation,
 )
-from spectramr.infrastructure.physics.degradations.catalogue.multislice_offres import (
-    slice_select_gradient_mt_per_m,
-)
 from spectramr.infrastructure.physics.scanner_presets import FASTMRI_3T
 
 from .invariants import GEOMETRIES, assert_axis_invariants
@@ -100,14 +97,6 @@ def test_a_profile_scales_the_field_by_b0_over_3_tesla():
     assert not torch.allclose(a, b)
 
 
-def test_the_slice_select_gradient_follows_from_the_bandwidth():
-    # G_ss = BW / (gamma_bar thk): 1 kHz over 4 mm at 42.577 MHz/T is 5.87 mT/m.
-    assert slice_select_gradient_mt_per_m(1000.0, 4.0) == pytest.approx(5.872, abs=2e-3)
-    assert slice_select_gradient_mt_per_m(2000.0, 4.0) == pytest.approx(
-        2 * slice_select_gradient_mt_per_m(1000.0, 4.0)
-    )
-
-
 def test_a_gradient_limit_below_g_ss_raises_and_one_above_passes():
     x = _ramp()
     with pytest.raises(ValueError, match="gradient_max_mT_per_m"):
@@ -118,7 +107,6 @@ def test_a_gradient_limit_below_g_ss_raises_and_one_above_passes():
         apply_degradation(NAME, x, 0.5, profile=prof)
     # The slab of a 3-D acquisition is D pitches thick, so its gradient is far weaker.
     apply_degradation(NAME, x, 0.5, geometry=VOL, gradient_max_mT_per_m=1.0)
-    assert slice_select_gradient_mt_per_m(1000.0, 8 * 5.0) < 1.0
 
 
 @pytest.mark.parametrize(

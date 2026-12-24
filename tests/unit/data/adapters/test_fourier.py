@@ -81,3 +81,35 @@ def test_kspace_to_real_imag_interleave_rejects_real_input():
     with pytest.raises(ValueError, match="complex k-space"):
         KSpaceToRealImagInterleave()(torch.zeros(1, 1, 2, 2))
 
+
+def test_a_depth_last_volume_is_transformed_slice_by_slice():
+    """``[B, C, H, W, D]``: the FFT acts on ``(H, W)`` of each slice, not on ``(W, D)``."""
+    torch.manual_seed(0)
+    vol = torch.randn(2, 1, 8, 10, 3, dtype=torch.complex64)
+
+    k = FFTImageToKspace()(vol)
+    back = IFFTKspaceToImage()(k)
+
+    assert k.shape == vol.shape
+    for d in range(vol.shape[-1]):
+        assert torch.allclose(k[..., d], fft2c(vol[..., d]), atol=1e-5)
+    assert torch.allclose(back, vol, atol=1e-5)
+    assert not torch.allclose(k, fft2c(vol), atol=1e-3)  # the old reading: last two axes
+
+
+def test_a_real_interleaved_volume_is_deinterleaved_per_slice():
+    vol = torch.randn(2, 2, 8, 8, 4)
+
+    out = IFFTKspaceToImage()(vol)
+
+    assert out.shape == (2, 1, 8, 8, 4) and torch.is_complex(out)
+    assert torch.allclose(out[..., 1], ifft2c(vol[..., 1]), atol=1e-5)
+
+
+def test_a_depth_second_single_slice_keeps_its_layout():
+    one = torch.randn(2, 1, 1, 8, 8, dtype=torch.complex64)
+
+    out = FFTImageToKspace()(one)
+
+    assert out.shape == one.shape
+    assert torch.allclose(out[:, :, 0], fft2c(one[:, :, 0]), atol=1e-5)

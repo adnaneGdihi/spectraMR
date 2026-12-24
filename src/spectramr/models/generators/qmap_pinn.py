@@ -53,12 +53,11 @@ class QMapGenerator(nn.Module, IGeneratorProtocol):
         output_shape (tuple): Shape of output maps [1, 1, H, W].
     """
 
-    def __init__(self, input_dim: int = 1, features: int = 64, **kwargs):
+    def __init__(self, input_dim: int = 1, features: int = 64):
         """
         Args:
             input_dim: Number of input channels (typically 1 for magnitude, 2 for real/imag).
             features: Base filter count (multiplied for deeper layers).
-            **kwargs: Absorbed for compatibility with factory patterns.
         """
         super().__init__()
         self.input_dim = input_dim
@@ -148,20 +147,7 @@ class QMapGenerator(nn.Module, IGeneratorProtocol):
             T1, T2: Based on typical human tissue at 3T
             PD: Normalized across tissues
             B0: Off-resonance field (negative = phase advance, positive = phase delay)
-            B1: Transmit field correction (< 1.0 means weaker flip, > 1.0 means stronger flip)
-
-        forward method for QMapGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            B1: Transmit field correction (< 1.0 means weaker flip, > 1.0 means stronger flip)"""
         # Extract encoder features
         feat = self.encoder(x)
 

@@ -19,13 +19,13 @@ import torch
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
+from spectramr.core.volume_layout import fold_depth_into_batch, unfold_depth_from_batch
 from spectramr.infrastructure.physics.conditioning import PhysicsInformedConditioning
 from spectramr.infrastructure.physics.data_consistency_layer import MaskedReplacementDataConsistency
 from spectramr.models.blocks.contrast_conditioning import (
     expand_contrast_over_slices,
     fuse_contrast_embedding,
 )
-from spectramr.models.blocks.timestep_embedding import sinusoidal_timestep_embedding
 from spectramr.models.blocks.grad_checkpointing import GradCheckpointingMixin
 from spectramr.models.blocks.pipeline_stages import (
     CascadeStage,
@@ -33,6 +33,7 @@ from spectramr.models.blocks.pipeline_stages import (
     build_cascade_stages,
     cascade_at,
 )
+from spectramr.models.blocks.timestep_embedding import sinusoidal_timestep_embedding
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.layers.complex_conv import ComplexConv2d
 from spectramr.models.registry import register_model
@@ -58,15 +59,6 @@ class ComplexUnrolledBlock(nn.Module):
         physics_emb_dim: int = 256,
         kernel_size: int = 3,
     ):
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            features (int): Description.
-            num_layers (int): Description.
-            physics_emb_dim (int): Description.
-            kernel_size (int): Description.
-        """
         super().__init__()
 
         # Input: [B, 2*channels, H, W] (Stacked Real/Imag)
@@ -120,23 +112,7 @@ class ComplexUnrolledBlock(nn.Module):
             x: Input image guess [B, 2*C, H, W]
             emb: Physics embedding [B, emb_dim]
             measured_kspace: [B, 2*C, H, W] or None
-            mask: [B, 1, H, W] or None
-
-        forward method for ComplexUnrolledBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            emb (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            measured_kspace (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            mask: [B, 1, H, W] or None"""
         residual = x
 
         h = x
@@ -187,17 +163,6 @@ class DiffVarNet(GradCheckpointingMixin, nn.Module, IGenerator):
         dropout: float = 0.0,  # Kept for interface consistency
         **kwargs,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            image_size (int): Description.
-            num_unrolls (int): Description.
-            base_channels (int): Description.
-            physics_emb_dim (int): Description.
-            dropout (float): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -248,13 +213,6 @@ class DiffVarNet(GradCheckpointingMixin, nn.Module, IGenerator):
 
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         return input_shape
 
     def forward(
@@ -272,24 +230,7 @@ class DiffVarNet(GradCheckpointingMixin, nn.Module, IGenerator):
             timesteps: [B]
             acceleration: [B] or [B, 1].
             mask: [B, 1, H, W]
-            measured_kspace: [B, 2*C, H, W]
-
-        forward method for DiffVarNet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            timesteps (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            acceleration (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            measured_kspace (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            measured_kspace: [B, 2*C, H, W]"""
         payload = _enter(self, x, timesteps, acceleration, mask, measured_kspace, kwargs)
         everything = range(len(self.blocks))
         return _exit(_cascade(self, everything, payload, self._checkpointing_active()))
@@ -315,19 +256,9 @@ class DiffVarNet(GradCheckpointingMixin, nn.Module, IGenerator):
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "DiffVarNet"
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return sum(p.numel() for p in self.parameters())
 
     def generate(self, z: torch.Tensor, **kwargs) -> torch.Tensor:
@@ -352,22 +283,22 @@ def _enter(
     """Fold a volume into slices and build the conditioning embedding.
 
     Payload: ``(estimate, emb, measured_kspace, mask, restore)``; ``restore`` is the
-    ``(B, D, C)`` of a folded volume, or ``None``.
+    5-D input shape of a folded volume, or ``None``.
     """
     # [FIX] Alias for strategy compatibility
     if measured_kspace is None:
         measured_kspace = kwargs.get("kspace_measured")
 
-    # [FIX] Handle 5D volumetric input [B, C, D, H, W] → [B*D, C, H, W]
+    # [FIX] Handle 5D volumetric input [B, C, H, W, D] → [B*D, C, H, W]
     _was_5d = False
     if x.ndim == 5:
         _was_5d = True
-        B, C, D, H, W = x.shape
-        x = x.permute(0, 2, 1, 3, 4).reshape(B * D, C, H, W)
+        shape_5d = tuple(x.shape)
+        (x,), D = fold_depth_into_batch(x)
         if measured_kspace is not None and measured_kspace.ndim == 5:
-            measured_kspace = measured_kspace.permute(0, 2, 1, 3, 4).reshape(B * D, C, H, W)
+            (measured_kspace,), _ = fold_depth_into_batch(measured_kspace)
         if mask is not None and mask.ndim == 5:
-            mask = mask.permute(0, 2, 1, 3, 4).reshape(B * D, mask.shape[1], H, W)
+            (mask,), _ = fold_depth_into_batch(mask)
 
     # 1. Embedding
     cond_input = acceleration if acceleration is not None else timesteps.float().unsqueeze(1)
@@ -414,7 +345,7 @@ def _enter(
             contrast_emb = expand_contrast_over_slices(contrast_emb, emb.shape[0], D)
         emb = fuse_contrast_embedding(emb, contrast_emb, owner="DiffVarNet")
 
-    restore = torch.tensor([B, D, C]) if _was_5d else None
+    restore = torch.tensor(shape_5d) if _was_5d else None
     return (x, emb, measured_kspace, mask, restore)
 
 
@@ -435,8 +366,7 @@ def _exit(payload: Payload) -> torch.Tensor:
     """Unfold a volume that ``_enter`` folded into slices."""
     curr_x, restore = payload[0], payload[4]
     if restore is not None:
-        B, D, C = (int(v) for v in restore)
-        curr_x = curr_x.reshape(B, D, C, *curr_x.shape[2:]).permute(0, 2, 1, 3, 4)
+        curr_x = unfold_depth_from_batch(curr_x, restore.tolist())
     return curr_x
 
 
@@ -465,5 +395,5 @@ class _DiffVarNetStage(CascadeStage):
         return _exit(payload)
 
     def batched_entries(self, payload: Payload, batch: int) -> tuple[bool, ...]:
-        # ``restore`` is three integers, never a per-sample tensor.
+        # ``restore`` is the five-integer input shape, never a per-sample tensor.
         return (*super().batched_entries(payload[:4], batch), False)

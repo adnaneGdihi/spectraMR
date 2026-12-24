@@ -27,9 +27,9 @@ class TestTrainingDiffusionPathResolution:
                 "in_channels": 2,
                 "out_channels": 2,
             },
-            "data": {"dataset_type": "kspace", "batch_size": 4},
-            "optimization": {"optimizer_type": "adam", "learning_rate": 1e-4},
-            "logging": {"log_interval": 100},
+            "data": {"dataset_type": "kspace", "loader": {"batch_size": 4}},
+            "optimization": {"optimizer": {"type": "adam", "learning_rate": 1e-4}},
+            "logging": {"intervals": {"log": 100}},
             "training": {"diffusion": {"timesteps": 500, "noise_schedule": "cosine"}},
         }
         config_dict.pop("config_version")
@@ -47,9 +47,9 @@ class TestTrainingDiffusionPathResolution:
                 "in_channels": 2,
                 "out_channels": 2,
             },
-            "data": {"dataset_type": "kspace", "batch_size": 4},
-            "optimization": {"optimizer_type": "adam", "learning_rate": 1e-4},
-            "logging": {"log_interval": 100},
+            "data": {"dataset_type": "kspace", "loader": {"batch_size": 4}},
+            "optimization": {"optimizer": {"type": "adam", "learning_rate": 1e-4}},
+            "logging": {"intervals": {"log": 100}},
             "objectives": {"diffusion": {"timesteps": 1000}},
         }
         with pytest.raises(ValidationError, match=r"objectives"):
@@ -65,7 +65,7 @@ class TestConfigSchemaDefaults:
         ``enable_l1`` defaults to ``False`` (opt-in) and the YAML must
         flip it on — this prevents an experiment from silently picking
         up L1 just by omitting the flag. The lambda values are still
-        the documented baseline (``lambda_l1=10.0``) so that turning
+        the documented baseline (``lambda_l1=1.0``) so that turning
         the flag on doesn't require also specifying a weight.
         """
         from spectramr.config.schemas.loss import ReconstructionLossesConfig
@@ -74,7 +74,7 @@ class TestConfigSchemaDefaults:
         assert (
             config.lambda_weighted_kspace_l1 == 0.0
         ), "Default should be 0.0 (disabled)"
-        assert config.lambda_l1 == 10.0, "Default L1 weight should be 10.0"
+        assert config.lambda_l1 == 1.0, "Default L1 weight should be 1.0"
         assert config.enable_l1 is False, "L1 should be opt-in (flag-driven)"
 
 

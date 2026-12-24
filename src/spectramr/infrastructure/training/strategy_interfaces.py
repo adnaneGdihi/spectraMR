@@ -206,26 +206,3 @@ class IMetricsReporter(ABC):
         raise NotImplementedError(
             "IMetricsReporter.detect_anomalies must be implemented",
         )
-
-    @abstractmethod
-    def compute_validation_metrics(
-        self,
-        hr_fakes: torch.Tensor,
-        hr_reals: torch.Tensor,
-        device: str,
-    ) -> dict[str, float]:
-        """Compute validation metrics.
-
-        Args:
-            hr_fakes: Generated fake images
-            hr_reals: Real images
-            device: Device string
-
-        Returns:
-            Dictionary of validation metrics
-
-        """
-        # TODO: Subclasses must implement this method
-        raise NotImplementedError(
-            "IMetricsReporter.compute_validation_metrics must be implemented",
-        )

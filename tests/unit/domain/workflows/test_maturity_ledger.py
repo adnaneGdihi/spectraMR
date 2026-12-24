@@ -620,7 +620,7 @@ def test_qspace_strategy_reads_the_directions_key_the_data_layer_writes() -> Non
     # Consumer: the strategy reads that exact key, and its old 'bvecs' facade key
     # is gone — so the get() no longer returns None on every batch.
     strat_src = inspect.getsource(qspace_diffusion_strategy)
-    assert 'batch.get("b_vectors")' in strat_src, (
+    assert 'read_batch_field(batch, "b_vectors")' in strat_src, (
         "QSpaceDiffusionStrategy no longer reads the produced 'b_vectors' key — the "
         "q-space regulariser would be inert again (#350 regression)"
     )

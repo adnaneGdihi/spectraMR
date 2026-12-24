@@ -42,10 +42,12 @@ class TestFullTrainingIntegration:
         config_dict = {
             "config_version": "1.0",
             "logging": {
-                "experiment_name": "test_reconstruction_integration",
-                "log_dir": str(temp_experiment_dir / "checkpoints"),
-                "log_to_file": False,
-                "log_to_console": False,
+                "identity": {"experiment": "test_reconstruction_integration"},
+                "sinks": {
+                    "dir": str(temp_experiment_dir / "checkpoints"),
+                    "to_file": False,
+                    "to_console": False,
+                },
             },
             "model": {
                 "model_type": "standard_unet",
@@ -57,20 +59,18 @@ class TestFullTrainingIntegration:
             },
             "data": {
                 "dataset_type": "synthetic",
-                "batch_size": 2,
-                "num_workers": 0,
-                "patch_size": [64, 64, 1],
-                "normalize_kspace": True,
+                "loader": {"batch_size": 2, "num_workers": 0},
+                "sampling": {"patch_size": [64, 64, 1]},
+                "processing": {"enable_kspace_normalization": True},
             },
             "acceleration": {
                 "base_acceleration": 4.0,
                 "center_fraction": 0.08,
             },
             "optimization": {
-                "learning_rate": 1e-4,
-                "use_amp": False,  # Disable AMP for testing
-                "optimizer_type": "adam",
-                "gradient_clip_value": 1.0,
+                "optimizer": {"learning_rate": 1e-4, "type": "adam"},
+                "precision": {"enabled": False},  # Disable AMP for testing
+                "gradient": {"clip": {"value": 1.0}},
             },
             "training": {
                 "strategy_class": "spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy",
@@ -111,9 +111,9 @@ class TestFullTrainingIntegration:
                 "save_last": True,
             },
             "validation": {
-                "frequency_epochs": 1,
-                "compute_image_metrics": True,
-                "enable_visualization": False,
+                "schedule": {"interval_epochs": 1},
+                "scoring": {"enable_image_metrics": True},
+                "visualization": {"enabled": False},
             },
             # Required fields
             "loss_logging": {},
@@ -134,10 +134,12 @@ class TestFullTrainingIntegration:
         config_dict = {
             "config_version": "1.0",
             "logging": {
-                "experiment_name": "test_diffusion_integration",
-                "log_dir": str(temp_experiment_dir / "checkpoints"),
-                "log_to_file": False,
-                "log_to_console": False,
+                "identity": {"experiment": "test_diffusion_integration"},
+                "sinks": {
+                    "dir": str(temp_experiment_dir / "checkpoints"),
+                    "to_file": False,
+                    "to_console": False,
+                },
             },
             "model": {
                 "model_type": "kspace_cold_diffusion_generator",
@@ -149,20 +151,18 @@ class TestFullTrainingIntegration:
             },
             "data": {
                 "dataset_type": "synthetic",
-                "batch_size": 2,
-                "num_workers": 0,
-                "patch_size": [64, 64, 1],
-                "normalize_kspace": True,
+                "loader": {"batch_size": 2, "num_workers": 0},
+                "sampling": {"patch_size": [64, 64, 1]},
+                "processing": {"enable_kspace_normalization": True},
             },
             "acceleration": {
                 "base_acceleration": 4.0,
                 "center_fraction": 0.08,
             },
             "optimization": {
-                "learning_rate": 1e-4,
-                "use_amp": False,
-                "optimizer_type": "adam",
-                "gradient_clip_value": 1.0,
+                "optimizer": {"learning_rate": 1e-4, "type": "adam"},
+                "precision": {"enabled": False},
+                "gradient": {"clip": {"value": 1.0}},
             },
             "training": {
                 "strategy_class": "spectramr.infrastructure.training.strategies.diffusion.DiffusionTrainingStrategy",
@@ -170,7 +170,6 @@ class TestFullTrainingIntegration:
                 "diffusion": {
                     "timesteps": 100,  # Minimal for testing
                     "noise_schedule": "linear",
-                    "degradation": "kspace_undersampling",
                     "type": "ColdDiffusion",
                 },
             },
@@ -200,7 +199,7 @@ class TestFullTrainingIntegration:
                 "mode": "min",
             },
             "validation": {
-                "frequency_epochs": 1,
+                "schedule": {"interval_epochs": 1},
             },
             # Infrastructure fields
             "metrics": {},
@@ -266,7 +265,8 @@ class TestFullTrainingIntegration:
 
         # Verify cold diffusion enabled
         assert config.training.strategy_class.endswith("DiffusionTrainingStrategy")
-        assert config.training.diffusion.type == "ColdDiffusion"
+        # The alias "ColdDiffusion" resolves to the canonical "cold" (enums.py).
+        assert config.training.diffusion.type == "cold"
 
         # CRITICAL: Verify data leak prevention is active
         assert config.physics.data_consistency.enabled is True
@@ -279,7 +279,7 @@ class TestFullTrainingIntegration:
         invalid_config = {
             "config_version": "1.0",
             "logging": {
-                "log_dir": str(temp_experiment_dir),
+                "sinks": {"dir": str(temp_experiment_dir)},
             },
             "model": {
                 "model_type": "standard_unet",
@@ -289,14 +289,14 @@ class TestFullTrainingIntegration:
             },
             "data": {
                 "dataset_type": "synthetic",
-                "batch_size": 2,
-                "patch_size": [64, 64, 1],
+                "loader": {"batch_size": 2},
+                "sampling": {"patch_size": [64, 64, 1]},
             },
             "acceleration": {
                 "base_acceleration": 4.0,
             },
             "optimization": {
-                "learning_rate": 1e-4,
+                "optimizer": {"learning_rate": 1e-4},
             },
             "training": {
                 "strategy_class": "spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy",
@@ -414,7 +414,7 @@ class TestFullTrainingIntegration:
         config = TrainingSettings.from_yaml(str(minimal_diffusion_config))
 
         assert config.training.strategy_class.endswith("DiffusionTrainingStrategy")
-        assert config.training.diffusion.type == "ColdDiffusion"
+        assert config.training.diffusion.type == "cold"
 
         # To actually run: run_training_pipeline(config)
         # SKIPPED for CI speed
@@ -498,8 +498,8 @@ class TestMultiStrategyTraining:
         base_config = {
             "config_version": "1.0",
             "logging": {
-                "experiment_name": "test_multi_strategy",
-                "log_dir": str(tmp_path / "checkpoints"),
+                "identity": {"experiment": "test_multi_strategy"},
+                "sinks": {"dir": str(tmp_path / "checkpoints")},
             },
             "model": {
                 "model_type": "standard_unet",
@@ -510,16 +510,15 @@ class TestMultiStrategyTraining:
             },
             "data": {
                 "dataset_type": "synthetic",
-                "batch_size": 2,
-                "num_workers": 0,
-                "patch_size": [64, 64, 1],
+                "loader": {"batch_size": 2, "num_workers": 0},
+                "sampling": {"patch_size": [64, 64, 1]},
             },
             "acceleration": {
                 "base_acceleration": 4.0,
             },
             "optimization": {
-                "learning_rate": 1e-4,
-                "use_amp": False,
+                "optimizer": {"learning_rate": 1e-4},
+                "precision": {"enabled": False},
             },
             "losses": {
                 "reconstruction": {"lambda_l1": 1.0},
@@ -582,7 +581,7 @@ class TestMultiStrategyTraining:
                 config["losses"]["gan"] = {
                     # "discriminator_type": "patchgan", # Removed: invalid in losses schema
                 }
-                config["optimization"]["discriminator_learning_rate"] = 1e-4
+                config["optimization"].setdefault("optimizer", {})["discriminator_learning_rate"] = 1e-4
 
             config_path = tmp_path / f"config_{mode}.yaml"
             with open(config_path, "w") as f:

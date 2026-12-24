@@ -84,8 +84,11 @@ def _poisoning_scaler(sharded: bool, poison: bool):
     class _Poison(ComplexGradScaler):
         def _unscale_grads_(self, optimizer, inv_scale, found_inf, allow_fp16):
             if poison:  # this rank alone holds a non-finite gradient
-                grad = optimizer.param_groups[0]["params"][0].grad
-                local = grad.to_local() if hasattr(grad, "to_local") else grad
+                # FSDP can leave this rank an empty shard of a small parameter: take the first
+                # parameter that has local elements here.
+                grads = (p.grad for p in optimizer.param_groups[0]["params"] if p.grad is not None)
+                locals_ = (g.to_local() if hasattr(g, "to_local") else g for g in grads)
+                local = next(g for g in locals_ if g.numel() > 0)
                 local.view(-1)[0] = float("inf")
             return super()._unscale_grads_(optimizer, inv_scale, found_inf, allow_fp16)
 

@@ -30,12 +30,6 @@ class BlochParameterEstimator(nn.Module):
     """Predicts physical parameters (T1, T2, B0) from input features."""
 
     def __init__(self, d_model: int, d_out: int = 1) -> None:
-        """__init__.
-
-        Args:
-            d_model (int): Description.
-            d_out (int): Description.
-        """
         super().__init__()
         self.net = nn.Sequential(
             nn.Linear(d_model, d_model // 2),
@@ -55,20 +49,7 @@ class BlochParameterEstimator(nn.Module):
         Args:
             x: Input features
         Returns:
-            T1, T2, B0 maps (enforced to be positive/physical)
-
-        forward method for BlochParameterEstimator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[Float[torch.Tensor, 'B L D_out'], Float[torch.Tensor, 'B L D_out'], Float[torch.Tensor, 'B L D_out']]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            T1, T2, B0 maps (enforced to be positive/physical)"""
         params = self.net(x)
         B, L, _ = params.shape
         params = params.view(B, L, 3, self.d_out)
@@ -91,13 +72,6 @@ class BlochSSM(nn.Module):
         d_state: int = 16,
         dt: float = 0.001,  # 1ms
     ) -> None:
-        """__init__.
-
-        Args:
-            d_model (int): Description.
-            d_state (int): Description.
-            dt (float): Description.
-        """
         super().__init__()
         self.d_model = d_model
         self.d_state = d_state
@@ -140,25 +114,6 @@ class BlochSSM(nn.Module):
         return h
 
     def forward(self, x: Float[torch.Tensor, "B L D"]) -> Float[torch.Tensor, "B L D"]:
-        """forward.
-
-        Args:
-            x (Float[torch.Tensor, 'B L D']): Description.
-        Returns:
-            Float[torch.Tensor, 'B L D']: Description.
-
-        forward method for BlochSSM.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Float[torch.Tensor, 'B L D']: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         B, L, D = x.shape
 
         # 1. Physics Parameters
@@ -239,19 +194,21 @@ class BlochMambaV2(nn.Module):
         out_channels: int | None = None,
         base_dim: int = 64,
         num_layers: int = 4,
-        **kwargs,
+        bidirectional: bool = True,
+        dim: int | None = None,
+        d_state: int | None = None,
     ) -> None:
         super().__init__()
         if out_channels is None:
             out_channels = in_channels
         self.in_channels = in_channels
         self.out_channels = out_channels
-        self.bidirectional = kwargs.get("bidirectional", True)
+        self.bidirectional = bidirectional
 
-        # Accept kwargs from model_kwargs
-        dim = kwargs.get("dim", base_dim)
-        d_state = kwargs.get("d_state", dim // 2)
-        num_layers = kwargs.get("num_layers", num_layers)
+        if dim is None:
+            dim = base_dim
+        if d_state is None:
+            d_state = dim // 2
 
         self.encoder = nn.Linear(in_channels, dim)
 

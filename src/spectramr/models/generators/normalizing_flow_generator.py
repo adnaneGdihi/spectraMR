@@ -27,7 +27,6 @@ class NormalizingFlowGenerator(nn.Module, IGenerator):
         out_channels: int = 1,
         hidden_channels: int = 64,
         num_flows: int = 4,
-        **kwargs,
     ):
         """Initialize Normalizing Flow Generator.
 
@@ -64,21 +63,7 @@ class NormalizingFlowGenerator(nn.Module, IGenerator):
             reverse: Whether to run in reverse (generation) or forward (inference)
 
         Returns:
-            Transformed tensor
-
-        forward method for NormalizingFlowGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            reverse (bool): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Transformed tensor"""
         log_det_sum = 0.0
 
         if not reverse:
@@ -103,13 +88,6 @@ class AffineCouplingLayer(nn.Module):
     """
 
     def __init__(self, channels: int, hidden_channels: int, reverse_split: bool = False):
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            hidden_channels (int): Description.
-            reverse_split (bool): Description.
-        """
         super().__init__()
         self.reverse_split = reverse_split
         half_channels = max(channels // 2, 1)
@@ -135,21 +113,7 @@ class AffineCouplingLayer(nn.Module):
         """Apply affine coupling.
 
         Returns:
-            (transformed_x, log_det_jacobian)
-
-        forward method for AffineCouplingLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            reverse (bool): Expected input tensor.
-
-        Returns:
-            tuple: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            (transformed_x, log_det_jacobian)"""
         if self.reverse_split:
             x1, x2 = x[:, self.half_channels :], x[:, : self.half_channels]
         else:
@@ -179,38 +143,14 @@ class AffineCouplingLayer(nn.Module):
     def generate(self, x: torch.Tensor) -> torch.Tensor:
         # Usually generation involves sampling from latent and running reverse
         # Here we assume x is the latent input
-        """generate.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         return self.forward(x, reverse=True)
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         return (input_shape[0], self.out_channels, input_shape[2], input_shape[3])
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return sum(p.numel() for p in self.parameters())
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "normalizing_flow"

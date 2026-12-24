@@ -7,6 +7,14 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from spectramr.core.metrics.diagnostic_columns import (
+    D_ACC_COLUMN,
+    GP_NORM_COLUMN,
+    kl_latent_columns,
+    timestep_bin_starts,
+    timestep_columns,
+)
+
 
 def make_long_metrics_df() -> pd.DataFrame:
     """Long-format DataFrame matching ``aggregator.aggregate*`` output.
@@ -30,8 +38,8 @@ def make_long_metrics_df() -> pd.DataFrame:
         "kl_loss",
         "g_loss",
         "d_loss",
-        "d_acc",
-        "gp_norm",
+        D_ACC_COLUMN,
+        GP_NORM_COLUMN,
     ]
     for method in methods:
         for step in steps:
@@ -127,7 +135,7 @@ def make_long_metrics_df() -> pd.DataFrame:
             )
 
     # Per-step diffusion / generative binned metrics.
-    for binned in ("loss_per_timestep", "psnr_vs_nfe", "psnr_vs_cfg"):
+    for binned in ("psnr_vs_nfe", "psnr_vs_cfg"):
         for step in steps:
             rows.append(
                 {
@@ -140,12 +148,26 @@ def make_long_metrics_df() -> pd.DataFrame:
                 }
             )
 
+    # Per-timestep-bin error, one column per bin as the diffusion strategy emits it.
+    for t_start, column in zip(timestep_bin_starts(1000), timestep_columns(1000), strict=True):
+        for step in steps:
+            rows.append(
+                {
+                    "method": "full",
+                    "metric": column,
+                    "step": float(step),
+                    "value": float(0.01 + 0.2 * t_start / 1000 + rng.uniform(0, 0.01)),
+                    "split": "train",
+                    "subject_id": None,
+                }
+            )
+
     # Per-latent KL for VAE collapse check.
     for latent_idx in range(4):
         rows.append(
             {
                 "method": "full",
-                "metric": f"kl_latent_{latent_idx}",
+                "metric": kl_latent_columns()[latent_idx],
                 "step": float(max(steps)),
                 "value": float(rng.uniform(0.0, 1.0)),
                 "split": "train",

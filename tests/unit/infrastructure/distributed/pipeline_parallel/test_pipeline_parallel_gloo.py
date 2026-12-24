@@ -88,7 +88,7 @@ def _scenario_parity(rank, strategy, world, case, microbatches, fsdp) -> None:
 
 def _check_metric_counts(dp: int) -> None:
     """Validation sums reduce over dp only: pipeline peers must not count a sample twice."""
-    from spectramr.pipelines.train import _all_reduce_val_metrics
+    from spectramr.pipelines.training.validation.collectives import _all_reduce_val_metrics
 
     per = float(pc.B // dp)
     one = {"psnr": per}

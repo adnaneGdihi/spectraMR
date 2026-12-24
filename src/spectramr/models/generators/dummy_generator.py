@@ -7,10 +7,12 @@ Minimal implementation of IGenerator for fast smoke testing.
 import torch
 import torch.nn as nn
 
+from spectramr.models.initialization import builds_layers_lazily
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
 
 
+@builds_layers_lazily("proj3d is built on the first 5-D forward")
 @register_model(name="dummy", training_mode="experimental")
 class DummyGenerator(IGenerator, nn.Module):
     """Minimal generator that projects channels using 1x1 convolution.
@@ -25,14 +27,7 @@ class DummyGenerator(IGenerator, nn.Module):
         self,
         in_channels: int = 1,
         out_channels: int = 1,
-        **kwargs,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -42,11 +37,6 @@ class DummyGenerator(IGenerator, nn.Module):
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "dummy_generator"
 
     def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
@@ -54,25 +44,6 @@ class DummyGenerator(IGenerator, nn.Module):
         # For simplicity in "dummy", we assume 2D (B, C, H, W) mostly.
         # If input is (B, C, D, H, W), we might need to handle it.
 
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for DummyGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         if x.ndim == 5:
             # (B, C, D, H, W) -> Proj (B, C, D, H, W) via Conv3d or reshaping
             # Let's just use Conv3d for 5D input dynamically if needed, or simple projection
@@ -90,21 +61,9 @@ class DummyGenerator(IGenerator, nn.Module):
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
         # Preserves spatial dims, changes channels
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         dims = list(input_shape)
         dims[1] = self.out_channels
         return tuple(dims)
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return sum(p.numel() for p in self.parameters() if p.requires_grad)

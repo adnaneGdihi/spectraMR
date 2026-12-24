@@ -19,7 +19,7 @@ import pytest
 import yaml
 
 # Include critical variables fixtures
-pytest_plugins = ["tests.fixtures.critical_variables"]
+pytest_plugins = ["tests.fixtures.critical_variables", "tests.utils.plane_draws"]
 
 
 def pytest_configure(config):
@@ -62,10 +62,19 @@ def pytest_configure(config):
         #   -n 8  on 24 cores -> 3 threads x 8  = 24
         #   -n 24 on 24 cores -> 1 thread x 24  = 24
         # `PYTEST_XDIST_WORKER_COUNT` is set alongside `PYTEST_XDIST_WORKER`.
+        # A launcher that sized the job (the CPU array exports OMP_NUM_THREADS=1 per worker)
+        # owns the count; otherwise share the CPUs this process may run on, not the host's.
         workers = int(os.environ.get("PYTEST_XDIST_WORKER_COUNT") or 1)
-        threads = max(1, (os.cpu_count() or 1) // max(1, workers))
+        usable = (
+            len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+        )
+        threads = int(os.environ.get("OMP_NUM_THREADS") or 0) or max(
+            1, (usable or 1) // max(1, workers)
+        )
         os.environ.setdefault("OMP_NUM_THREADS", str(threads))
         os.environ.setdefault("MKL_NUM_THREADS", str(threads))
+        # Importing spectramr.main re-pins to the SLURM grant unless this override is set.
+        os.environ.setdefault("SPECTRAMR_CPU_THREADS", str(threads))
         import torch
 
         torch.set_num_threads(threads)
@@ -145,6 +154,13 @@ def _gpu_source_blob(item) -> str:
     if cls is not None:
         blob += _cached_source(cls)
     return blob
+
+
+def pytest_sessionstart(session):
+    """A SIGTERM (``timeout``, scancel) ends the session through pytest's teardown, which stops workers."""
+    from spectramr.core.process_shutdown import install_sigterm_exit
+
+    install_sigterm_exit(KeyboardInterrupt)
 
 
 def pytest_collection_modifyitems(config, items):
@@ -545,15 +561,41 @@ def memory_monitoring():
 
 
 @pytest.fixture(autouse=True)
+def fresh_index_memo():
+    """``ManifestLoader`` memoises splits per process; no test may see another test's build."""
+    import sys
+
+    yield
+    loader = sys.modules.get("spectramr.data.index.manifest_loader")
+    if loader is not None:
+        loader.ManifestLoader.clear_cache()
+
+
+@pytest.fixture(autouse=True)
+def installed_seed_plan(monkeypatch):
+    """A run installs its SeedPlan in ``seed_and_check_health``; a unit test has no run, so give it one.
+
+    Tests that need the no-plan state null ``seeding._ACTIVE`` themselves.
+    """
+    from spectramr.core import seeding
+
+    monkeypatch.setattr(seeding, "_ACTIVE", seeding.SeedPlan(master=0))
+
+
+@pytest.fixture(autouse=True)
 def ensure_di_container_initialized():
     """Ensure DI container is initialized for all tests."""
     import logging as std_logging
     import tempfile
 
+    from spectramr.core.execution_ledger import ExecutionLedger
     from spectramr.domain.interfaces.service_interfaces import ILoggingService
     from spectramr.infrastructure.di.di_container import init_container
     from tests.utils.logging_service import make_logging_service
 
+    # The ledger is a ContextVar pytest never resets; build_container allows one
+    # build per ledger run, so a ledger leaked from the previous test would refuse.
+    ExecutionLedger.reset()
     try:
         # Initialize container if not already done
         container = init_container()
@@ -577,6 +619,7 @@ def ensure_di_container_initialized():
         pass
 
     yield
+    ExecutionLedger.reset()
 
     # Teardown: close any FileHandlers / TensorBoard writer attached to the
     # GANTraining logger so file descriptors are not leaked across tests.
@@ -734,14 +777,10 @@ def setup_di_container(tmp_path):
     from spectramr.domain.interfaces.model_card_interface import IModelCardService
     from spectramr.domain.interfaces.service_interfaces import (
         ILoggingService,
-        IMemoryOptimizationService,
         IMetricsService,
     )
     from spectramr.infrastructure.di.di_container import init_container
     from spectramr.infrastructure.checkpointing.facade import CheckpointStore
-    from spectramr.infrastructure.services.memory_optimization_service import (
-        NoOpMemoryOptimizationService,
-    )
     from spectramr.models.factories.model_factory import ModelFactory
     from spectramr.models.interfaces.models import IModelFactory
     from tests.utils.logging_service import make_logging_service
@@ -758,7 +797,6 @@ def setup_di_container(tmp_path):
         ILoggingService,
         provider=lambda: make_logging_service(str(log_dir)),
     )
-    container.register(IMemoryOptimizationService, NoOpMemoryOptimizationService)
     container.register(ICheckpointService, CheckpointStore)
     container.register(IMetricsService, MetricsService)
     container.register(IModelCardService, ModelCardService)

@@ -37,6 +37,8 @@ from dataclasses import dataclass
 
 import torch
 
+from spectramr.core.rank_select import argsort
+
 from ..ranking_guards import assert_not_degenerate
 from ..types import MetricEvaluationDataset, MetricSet, RankingResult
 from .base import BaseRanker
@@ -81,8 +83,8 @@ def _spearman_rho(x: torch.Tensor, y: torch.Tensor) -> float:
         return 0.0
     xm = x[mask].double()
     ym = y[mask].double()
-    rx = torch.argsort(torch.argsort(xm)).double()
-    ry = torch.argsort(torch.argsort(ym)).double()
+    rx = argsort(argsort(xm)).double()
+    ry = argsort(argsort(ym)).double()
     rx -= rx.mean()
     ry -= ry.mean()
     denom = float((rx.norm() * ry.norm()).item())
@@ -117,7 +119,7 @@ def _midranks(x: torch.Tensor) -> torch.Tensor:
     """
     xm = x.double()
     n = xm.numel()
-    order = torch.argsort(xm)
+    order = argsort(xm)
     sorted_x = xm[order]
     ranks = torch.empty(n, dtype=torch.float64)
     i = 0
@@ -228,17 +230,16 @@ def compute_adr(
         return 0.0
     if float(finite.float().mean().item()) < 0.5:
         return 0.0
-    # Replace remaining NaNs with column mean.
-    if (~finite).any():
-        mean = float(traj[finite].mean().item())
-        traj = torch.where(finite, traj, torch.full_like(traj, mean))
+    # Score the finite levels at their own severity indices. Filling a gap with the
+    # trajectory mean plants a non-monotone step that both factors then read as signal.
+    timestep = torch.arange(traj.numel(), dtype=torch.float64)[finite]
+    traj = traj[finite]
 
     tmin, tmax = float(traj.min().item()), float(traj.max().item())
     if tmax - tmin < 1e-12:
         return 0.0
     norm = (traj - tmin) / (tmax - tmin)
 
-    timestep = torch.arange(traj.numel(), dtype=torch.float64)
     # Tie-corrected Spearman (critique H1): a saturated/tied trajectory must not
     # score |rho| = 1 the way the tie-blind argsort(argsort) estimator does.
     rho = _spearman_midrank(norm, timestep)

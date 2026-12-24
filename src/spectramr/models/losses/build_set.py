@@ -21,10 +21,8 @@ from spectramr.models.losses.weights import (
 #: Losses that ``LossBuilder`` must NOT instantiate as standalone modules
 #: because a training strategy computes them inline (they need gradients,
 #: encoder features, an injected ``context`` dict, or are bundled inside a
-#: composite GAN loss). This is the SSOT for the skip set — the loss-coverage
-#: auditor (``infrastructure/loss_audit.py``) imports it so the two cannot
-#: drift (the F41 2026-05-23 incident, re-broken when this set grew but the
-#: auditor's private copy did not — re-derived 2026-06-11).
+#: composite GAN loss). This is the SSOT for the skip set; a private copy drifted
+#: from it once (the F41 2026-05-23 incident).
 STRATEGY_MANAGED_LOSSES: frozenset[str] = frozenset(
     {
         # Strategy-managed (built by the training strategy)
@@ -62,18 +60,19 @@ STRATEGY_MANAGED_LOSSES: frozenset[str] = frozenset(
         # gate and no list entry possible. Each is exempt because its read site
         # was verified, not because it looked unbuilt (#9: a declared exemption,
         # never a silent fallback).
-        "pre_dc_kspace",  # strategies/diffusion.py:2593 — `lam > 0.0` then inline
-        "pre_dc_acquired",  # same site, the acquired-bin half — `lam > 0.0` then inline
+        "pre_dc_kspace",  # DiffusionTrainingStrategy._pre_dc_fidelity_terms, stacked by the computer
+        "pre_dc_acquired",  # same site, the acquired-bin half
         "cycle_adv",  # strategies/cycle_bloch_strategy.py:212 — losses.gan.lambda_cycle_adv
         "cycle_bloch",  # strategies/cycle_bloch_strategy.py:211 — losses.gan.lambda_cycle_bloch
-        "nce",  # strategies/cut_strategy.py:336/384 — losses.gan.lambda_nce, adv_g + lambda_nce * nce
+        "pinn",  # strategies/reconstruction.py — _build_pinn_module, weighted once at the stack
     }
 )
 
 #: Declaration *sources* whose weight a loss **computer** resolves from the weight
 #: table directly, rather than naming a module ``LossBuilder`` must instantiate.
-#: Each entry cites the read site that consumes the weight and computes the term
-#: inline, so refusing the declaration would refuse a term that does train.
+#: Each value names the function that consumes the weight and computes the term
+#: inline, so refusing the declaration would refuse a term that does train. Values
+#: name functions, not lines, so they cannot drift as the files change.
 #:
 #: Keyed on the exact ``LossWeightSpec.source`` string and NOT on the loss name.
 #: Several sections canonicalise onto one name -- ``losses.diffusion.lambda_mse``,
@@ -81,49 +80,37 @@ STRATEGY_MANAGED_LOSSES: frozenset[str] = frozenset(
 #: ``l2`` -- and only the fields listed here have had their read site read.
 #: Exempting the name would carry the next such field in unexamined.
 #:
-#: **The exemptions are strategy-blind.** ``udr.py:751/757`` run under
-#: ``UnifiedReconstructionLossComputer`` and ``unified_vae.py:281`` under the VAE
-#: computer; under a different strategy the same lambdas are inert and this guard
-#: now passes them. That bound is shared by every skip set in this module
-#: (``STRATEGY_MANAGED_LOSSES`` included) and is not narrowed here.
+#: **The exemptions are strategy-blind.** The reconstruction lambdas train under
+#: ``UnifiedReconstructionLossComputer`` and ``lambda_kl`` under the VAE computer;
+#: under a different strategy the same lambdas are inert and this guard passes them.
+#: That bound is shared by every skip set in this module (``STRATEGY_MANAGED_LOSSES``
+#: included) and is not narrowed here.
 COMPUTER_RESOLVED_LAMBDA_SOURCES: dict[str, str] = {
     # 4-source resolution chain, ending at the weight table.
-    "losses.diffusion.lambda_mse": (
-        "models/losses/computers/unified_diffusion_reconstruction.py:381-413"
-    ),
-    # Weight-gated only, term computed inline by ``_complex_safe_l1`` /
-    # ``_complex_safe_mse``. ``self.l1_loss_fn`` / ``self.l2_loss_fn`` are assigned
-    # ``None`` at udr.py:716-717 and never read, and
-    # ``UnifiedReconstructionLossComputer._initialize_losses`` is ``pass`` --
-    # no computer asks the builder for an l1 or l2 module.
-    "losses.reconstruction.lambda_l1": (
-        "models/losses/computers/unified_diffusion_reconstruction.py:751-754"
-    ),
-    "losses.reconstruction.lambda_l2": (
-        "models/losses/computers/unified_diffusion_reconstruction.py:757-760"
-    ),
-    # ``lambda_l1`` exists on LatentLossesConfig too and canonicalises to the same
-    # ``l1`` the read site above consumes.
-    "losses.latent.lambda_l1": (
-        "models/losses/computers/unified_diffusion_reconstruction.py:751-754"
-    ),
-    # Weight-gated only; the closed-form KL is computed in the branch itself.
-    "losses.latent.lambda_kl": ("models/losses/computers/unified_vae.py:281-301"),
-    # CycleGAN computes the cycle and identity L1 terms inline and weights them with
-    # these two knobs (strategies/cyclegan_strategy.py:154).
-    "losses.gan.lambda_cycle": "strategies/cyclegan_strategy.py:154 (read at :378)",
-    "losses.gan.lambda_identity": "strategies/cyclegan_strategy.py:154 (read at :378)",
-    # The GRL domain head is built inline with this weight (cyclegan_strategy.py:265).
-    "losses.gan.lambda_domain": "strategies/cyclegan_strategy.py:265",
-    # StarGAN v2 computes the diversity-sensitive term inline (stargan_v2_strategy.py:382).
-    "losses.gan.lambda_diversity": "strategies/stargan_v2_strategy.py:321 (read at :382)",
-    # The VQ-VAE computer weights the quantiser term the strategy hands it (unified_vae.py:482).
-    "losses.latent.lambda_vq": "models/losses/computers/unified_vae.py:482",
+    "losses.diffusion.lambda_mse": "UnifiedDiffusionLossComputer._resolve_diffusion_weight",
+    # Lambda-only l1/l2 have no built module: the computer's raw ``_complex_safe_l1`` /
+    # ``_complex_safe_mse`` path computes them. A list entry is built and owns the term.
+    "losses.reconstruction.lambda_l1": "UnifiedReconstructionLossComputer.compute",
+    "losses.reconstruction.lambda_l2": "UnifiedReconstructionLossComputer.compute",
+    # ``lambda_l1`` exists on LatentLossesConfig too and canonicalises to the same ``l1``.
+    "losses.latent.lambda_l1": "UnifiedReconstructionLossComputer.compute",
+    # Scales the annealed beta; the closed-form KL is computed inline. Building a
+    # module for it would hand a (mu, logvar) loss to the (pred, target) loops.
+    "losses.latent.lambda_kl": "UnifiedVAELossComputer._get_loss_weight",
+    # CycleGAN computes the cycle and identity L1 terms inline with these two knobs.
+    "losses.gan.lambda_cycle": "cyclegan_strategy.compute_cyclegan_losses",
+    "losses.gan.lambda_identity": "cyclegan_strategy.compute_cyclegan_losses",
+    # The GRL domain head is built inline with this weight.
+    "losses.gan.lambda_domain": "CycleGANTrainingStrategy.setup_models",
+    # StarGAN v2 computes the diversity-sensitive term inline.
+    "losses.gan.lambda_diversity": "StarGANv2TrainingStrategy._compute_losses_impl",
+    # The VQ-VAE computer weights the quantiser term the strategy hands it.
+    "losses.latent.lambda_vq": "UnifiedVQVAELossComputer.compute",
 }
 
 #: The subset of the above whose computer reads the lambda as a *different knob*
 #: from the table key it canonicalises to. ``losses.diffusion.lambda_mse`` is step
-#: 3 of ``UnifiedDiffusionReconstructionLossComputer._resolve_diffusion_weight``
+#: 3 of ``UnifiedDiffusionLossComputer._resolve_diffusion_weight``
 #: and means the diffusion-term weight, while the table aliases ``lambda_mse`` to
 #: ``l2`` and joins it to any image or k-space ``mse`` entry. One table key, two
 #: knobs, so such a lambda beside a list entry of the same name is not a duplicate.
@@ -200,3 +187,20 @@ def declared_build_set(loss_config: Any) -> dict[str, float]:
             continue
         build[canonical_loss_name(spec.name)] = spec.weight
     return build
+
+
+#: Spellings under which an arm asks for the R1 gradient penalty: the ``lambda_r1`` /
+#: ``r1_penalty`` table key and the registered list-entry names.
+R1_REQUEST_NAMES: frozenset[str] = frozenset({"r1", "r1_regularization", "R1RegularizationLoss"})
+
+
+def r1_request_sources(loss_config: Any) -> list[str]:
+    """Where ``loss_config`` asks for an active R1 penalty; empty when it does not."""
+    if loss_config is None:
+        return []
+    return sorted(
+        spec.source
+        for spec in build_loss_weight_table(loss_config).values()
+        if is_active(spec)
+        and (spec.name in R1_REQUEST_NAMES or declared_names_in(spec.source) & R1_REQUEST_NAMES)
+    )

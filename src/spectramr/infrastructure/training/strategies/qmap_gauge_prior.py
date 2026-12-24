@@ -1,4 +1,4 @@
-"""Gauge prior for tissue maps fitted with a per-image gain (``model_kwargs.gain_ratio_prior``).
+"""Gauge prior for tissue maps fitted with a per-image gain (``calibrated_qmap.gain_ratio_prior``).
 
 From weighted contrasts with an unknown gain per image, (rho, T1, T2) leave exactly two
 directions free: the T2/T1 and FLAIR/T1 gain ratios (``gi_scbd_rank_gate``). The series-gain
@@ -17,10 +17,12 @@ Expected block, values from the gate's train split::
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from typing import Any, NamedTuple
+from collections.abc import Sequence
+from typing import NamedTuple
 
 import torch
+
+from spectramr.config.schemas.training.calibrated_qmap import GainRatioPriorSchema
 
 _RATIO_SERIES = ("T2", "FLAIR")  # each relative to T1, series 0
 
@@ -31,30 +33,13 @@ class GainRatioPrior(NamedTuple):
     std_log: torch.Tensor  # (2,)
 
 
-def parse_gain_ratio_prior(block: Mapping[str, Any] | None) -> GainRatioPrior | None:
-    """Validate ``model_kwargs.gain_ratio_prior``; ``None`` when the arm declares none."""
+def gain_ratio_prior(block: GainRatioPriorSchema | None) -> GainRatioPrior | None:
+    """The validated block as tensors; ``None`` when the arm declares none."""
     if block is None:
         return None
-    unknown = set(block) - {"weight", *_RATIO_SERIES}
-    if unknown:
-        raise ValueError(f"gain_ratio_prior: unknown key(s) {sorted(unknown)}")
-    missing = [s for s in _RATIO_SERIES if s not in block]
-    if missing:
-        raise ValueError(f"gain_ratio_prior must give {list(_RATIO_SERIES)}; missing {missing}")
-    weight = float(block.get("weight", 1.0))
-    if weight <= 0:
-        raise ValueError(f"gain_ratio_prior.weight={weight}; must be > 0 (omit the block for none)")
-    med, std = [], []
-    for s in _RATIO_SERIES:
-        entry = dict(block[s])
-        m, sd = float(entry["median"]), float(entry["std_log"])
-        if m <= 0:
-            raise ValueError(f"gain_ratio_prior.{s}.median={m}; a gain ratio must be > 0")
-        if sd <= 0:
-            raise ValueError(f"gain_ratio_prior.{s}.std_log={sd}; must be > 0")
-        med.append(torch.tensor(m).log())
-        std.append(sd)
-    return GainRatioPrior(weight, torch.stack(med), torch.tensor(std))
+    ratios = [getattr(block, s) for s in _RATIO_SERIES]
+    log_median = torch.tensor([r.median for r in ratios]).log()
+    return GainRatioPrior(float(block.weight), log_median, torch.tensor([r.std_log for r in ratios]))
 
 
 def projected_gains(

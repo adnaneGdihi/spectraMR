@@ -79,16 +79,20 @@ def _validate_hermitian_model_output_domain(config: dict[str, Any]) -> list[str]
 
 
 def _validate_acquisition_params_for_score_field(config: dict[str, Any]) -> list[str]:
-    mode = config.get("training", {}).get("training_mode")
-    if mode != "score_field_tomography":
-        return []
     expose = _expose_flag(config, "acquisition_params")
     if not expose:
         return [
-            "training_mode='score_field_tomography' requires "
+            "strategy 'score_field_tomography' requires "
             "data.expose.acquisition_params=true so that the strategy "
             "receives (TR, TE, TI, α, B0) on every batch. "
             "Set data.expose.acquisition_params: true."
+        ]
+    metadata = (config.get("data") or {}).get("acquisition_metadata") or {}
+    if not metadata.get("enabled"):
+        return [
+            "strategy 'score_field_tomography' with data.expose.acquisition_params=true "
+            "needs data.acquisition_metadata (enabled, with a source that carries TR, TE, TI, "
+            "FA and B0): the batch vector is published from that block and nowhere else."
         ]
     return []
 
@@ -103,8 +107,6 @@ _REQUIRED_ATLAS_KEYS = ("t1_scale_ulf", "t2_scale_ulf", "lambda_bloch_eq")
 
 def _validate_bloch_eq_atlas_coverage(config: dict[str, Any]) -> list[str]:
     training = config.get("training", {})
-    if training.get("training_mode") != "bloch_equivariant_translation":
-        return []
     bet = training.get("bloch_equivariant_translation", {}) or {}
     missing = [k for k in _REQUIRED_ATLAS_KEYS if k not in bet]
     if missing:
@@ -125,8 +127,6 @@ def _validate_bloch_eq_atlas_coverage(config: dict[str, Any]) -> list[str]:
 
 def _validate_ib_active_acquisition_prior(config: dict[str, Any]) -> list[str]:
     training = config.get("training", {})
-    if training.get("training_mode") not in {"ib_active_acquisition", "ib_bald"}:
-        return []
     ib = training.get("ib_active_acquisition", {}) or {}
     mode = ib.get("mode", "linear_gaussian")
     if mode == "nonlinear":
@@ -155,12 +155,10 @@ def _validate_ib_active_acquisition_prior(config: dict[str, Any]) -> list[str]:
 
 def _validate_riemannian_bloch_diffusion(config: dict[str, Any]) -> list[str]:
     training = config.get("training", {})
-    if training.get("training_mode") != "riemannian_bloch_diffusion":
-        return []
     model_type = config.get("model", {}).get("model_type", "")
     if model_type != "riemannian_diffusion_qmap":
         return [
-            f"training_mode='riemannian_bloch_diffusion' expects "
+            f"strategy 'riemannian_bloch_diffusion' expects "
             f"model.model_type='riemannian_diffusion_qmap', got {model_type!r}. "
             f"The reverse SDE relies on the model's tangent-projection layer; "
             f"plugging in a Euclidean-output model produces drift off the "
@@ -186,8 +184,6 @@ def _validate_riemannian_bloch_diffusion(config: dict[str, Any]) -> list[str]:
 
 def _validate_phys_eq_ssl_linear_latent_operator(config: dict[str, Any]) -> list[str]:
     training = config.get("training", {})
-    if training.get("training_mode") not in {"physics_equivariant_ssl", "phys_eq_ssl"}:
-        return []
     pe = training.get("physics_eq_ssl", {}) or {}
     op_type = pe.get("latent_operator_type", "linear")
     if op_type != "linear":
@@ -207,12 +203,13 @@ def _validate_phys_eq_ssl_linear_latent_operator(config: dict[str, Any]) -> list
 # --------------------------------------------------------------------- #
 
 
-def _validate_ksd_audit_compatibility(config: dict[str, Any]) -> list[str]:
+def _validate_ksd_audit_compatibility(
+    config: dict[str, Any], strategy_keys: frozenset[str]
+) -> list[str]:
     audit = config.get("audit", {}) or {}
     ksd = audit.get("ksd", {}) or {}
     if not ksd.get("enabled", False):
         return []
-    mode = config.get("training", {}).get("training_mode", "")
     # KSD audits are only meaningful for generative-prior strategies.
     generative_modes = {
         "diffusion",
@@ -227,18 +224,16 @@ def _validate_ksd_audit_compatibility(config: dict[str, Any]) -> list[str]:
         "spin_sde",
         "stochastic_interpolants",
         "pnp",
-        "pnp_red",
-        "tto",
         "test_time_optimization",
         "riemannian_bloch_diffusion",
     }
-    if mode not in generative_modes:
+    if not strategy_keys & generative_modes:
         return [
-            f"audit.ksd.enabled=true but training_mode={mode!r} does not "
+            f"audit.ksd.enabled=true but the strategy ({sorted(strategy_keys)}) does not "
             f"expose a callable score. KSD goodness-of-fit only makes "
             f"sense for generative / score-based strategies "
             f"({sorted(generative_modes)[:5]}...). "
-            f"Either disable audit.ksd or use a compatible training_mode."
+            f"Either disable audit.ksd or use a compatible strategy_class."
         ]
     return []
 
@@ -286,7 +281,7 @@ _RULES = [
         description=("Nonlinear IB-acquisition requires a registered score-based prior (Idea 4)."),
         validator_fn=_validate_ib_active_acquisition_prior,
         severity="error",
-        applies_to=["ib_active_acquisition", "ib_bald"],
+        applies_to=["ib_active_acquisition"],
     ),
     ValidationRule(
         name="riemannian_bloch_diffusion_step_size",
@@ -304,13 +299,14 @@ _RULES = [
         description=("Operator-equivariant SSL latent operator should be linear (Idea 6)."),
         validator_fn=_validate_phys_eq_ssl_linear_latent_operator,
         severity="warning",
-        applies_to=["physics_equivariant_ssl", "phys_eq_ssl"],
+        applies_to=["physics_equivariant_ssl"],
     ),
     ValidationRule(
         name="ksd_audit_requires_generative_prior",
         category="audit_plan_novel",
         description=("KSD audit only meaningful for generative-prior strategies (Idea 7)."),
         validator_fn=_validate_ksd_audit_compatibility,
+        reads_strategy_keys=True,
         severity="warning",
     ),
 ]

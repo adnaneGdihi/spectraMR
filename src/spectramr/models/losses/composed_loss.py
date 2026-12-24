@@ -149,21 +149,7 @@ class ComposedLoss(nn.Module, MetricsAwareLossMixin):
             **kwargs: Additional arguments passed to loss functions
 
         Returns:
-            Total weighted loss
-
-        forward method for ComposedLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            pred (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Total weighted loss"""
         total_loss = _zero_total(pred)
 
         for loss_obj in self.losses:

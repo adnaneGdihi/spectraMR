@@ -24,6 +24,7 @@ import pytest
 from tests.utils.repo_scripts import (
     ALLOWLIST_REL,
     REPO_ROOT,
+    importorskip,
     is_public_export,
     load_script_module,
     require_repo_file,
@@ -203,3 +204,24 @@ def test_corpus_guard_is_inert_in_a_private_tree(tmp_path: Path) -> None:
 def test_corpus_guard_is_inert_in_the_live_tree() -> None:
     """Non-vacuity where it counts: this suite's own tree is not an export."""
     skip_if_public_export("cohort absent", REPO_ROOT)
+
+
+# --- importorskip(): the in-tree import guard --------------------------------
+
+
+def test_an_absent_module_skips_in_the_export(tmp_path: Path) -> None:
+    with pytest.raises(pytest.skip.Exception):
+        importorskip("scripts_absent_under_test.thing", _tree(tmp_path))
+
+
+def test_an_absent_module_fails_in_a_private_tree(tmp_path: Path) -> None:
+    """The masking plant: a moved or broken script must not read as a skip here."""
+    root = _tree(tmp_path, "scripts/ci/private_only.py")
+    with pytest.raises(ModuleNotFoundError):
+        importorskip("scripts_absent_under_test.thing", root)
+
+
+def test_a_present_module_is_returned() -> None:
+    import json
+
+    assert importorskip("json") is json

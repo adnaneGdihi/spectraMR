@@ -79,6 +79,20 @@ class VisionTransformer(nn.Module, IGenerator):
                 (Xiao et al., 2021) whose total stride equals ``patch_size``.
         """
         super().__init__()
+        # Alternative spellings name the same two quantities; a value that disagrees with
+        # what is built would declare a network this class does not construct.
+        declared_layers = kwargs.pop("num_layers", None)
+        if declared_layers is not None and int(declared_layers) != int(depth):
+            raise ValueError(
+                f"VisionTransformer: num_layers={declared_layers} disagrees with depth={depth}; "
+                "declare depth only."
+            )
+        declared_mlp = kwargs.pop("mlp_dim", None)
+        if declared_mlp is not None and int(declared_mlp) != int(embed_dim * mlp_ratio):
+            raise ValueError(
+                f"VisionTransformer: mlp_dim={declared_mlp} disagrees with "
+                f"embed_dim * mlp_ratio = {int(embed_dim * mlp_ratio)}; declare mlp_ratio only."
+            )
         self.img_size = img_size
         self.patch_size = patch_size
         self.in_channels = in_channels
@@ -121,11 +135,6 @@ class VisionTransformer(nn.Module, IGenerator):
         self._init_weights()
 
     def _init_weights(self):
-        """_init_weights.
-
-        Returns:
-            Any: Description.
-        """
         nn.init.trunc_normal_(self.pos_embed, std=0.02)
         if isinstance(self.patch_embed, nn.Sequential):
             for m in self.patch_embed:
@@ -143,20 +152,7 @@ class VisionTransformer(nn.Module, IGenerator):
             x: Input tensor [N, C, H, W]
 
         Returns:
-            Reconstructed tensor [N, C_out, H, W]
-
-        forward method for VisionTransformer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Reconstructed tensor [N, C_out, H, W]"""
         B, C, H, W = x.shape
         if tuple(x.shape[-2:]) != (self.img_size, self.img_size):
             raise ValueError(
@@ -193,38 +189,14 @@ class VisionTransformer(nn.Module, IGenerator):
         return x
 
     def generate(self, x: torch.Tensor) -> torch.Tensor:
-        """generate.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         return self.forward(x)
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         return (input_shape[0], self.out_channels, input_shape[2], input_shape[3])
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return sum(p.numel() for p in self.parameters())
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "vision_transformer"

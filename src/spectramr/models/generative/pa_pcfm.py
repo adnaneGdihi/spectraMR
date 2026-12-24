@@ -60,15 +60,6 @@ class PAPCFMVelocityNet(nn.Module):
         cond_channels: int = 2,
         num_res_blocks: int = 2,
     ) -> None:
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            base_channels (int): Description.
-            time_embed_dim (int): Description.
-            cond_channels (int): Description.
-            num_res_blocks (int): Description.
-        """
         super().__init__()
 
         self.time_embed = nn.Sequential(
@@ -167,13 +158,6 @@ class ResBlock(nn.Module):
         out_channels: int,
         time_embed_dim: int,
     ) -> None:
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            time_embed_dim (int): Description.
-        """
         super().__init__()
 
         self.norm1 = nn.GroupNorm(8, in_channels)
@@ -193,27 +177,6 @@ class ResBlock(nn.Module):
             self.skip = nn.Identity()
 
     def forward(self, x: torch.Tensor, t_emb: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            t_emb (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for ResBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t_emb (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         h = F.silu(self.norm1(x))
         h = self.conv1(h)
 
@@ -253,17 +216,6 @@ class PAPCFM(nn.Module):
         hidden_channels: int = 64,
         num_layers: int = 4,
     ) -> None:
-        """__init__.
-
-        Args:
-            velocity_net (PAPCFMVelocityNet | None): Description.
-            forward_operator (MultiCoilForwardOperator | None): Description.
-            sigma_min (float): Description.
-            use_null_projection (bool): Description.
-            in_channels (int): Description.
-            hidden_channels (int): Description.
-            num_layers (int): Description.
-        """
         super().__init__()
 
         if velocity_net is None:

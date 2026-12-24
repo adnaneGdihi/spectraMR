@@ -5,6 +5,8 @@ import os
 import torch
 import torch.nn as nn
 
+from spectramr.core.fp32_precision import autocast_off
+
 logger = logging.getLogger(__name__)
 
 
@@ -51,15 +53,6 @@ class MambaBlock(nn.Module):
         dropout: float = 0.0,
         **kwargs,
     ):
-        """__init__.
-
-        Args:
-            d_model (int): Description.
-            d_state (int): Description.
-            d_conv (int): Description.
-            expand (int): Description.
-            dropout (float): Description.
-        """
         super().__init__()
         self.d_model = d_model
         self.d_state = d_state
@@ -152,7 +145,7 @@ class MambaBlock(nn.Module):
         if self.use_official:
             # Disable AMP autocast for official Mamba SSM — its internal
             # GRU layers crash with cuDNN under float16 inputs.
-            with torch.amp.autocast(device_type="cuda", enabled=False):
+            with autocast_off(x):
                 return self.mamba(x.float()).to(x.dtype)
 
         # Fallback implementation
@@ -180,7 +173,7 @@ class MambaBlock(nn.Module):
         # Conv1d→transpose even after .contiguous(). Disable cuDNN entirely
         # and use the native PyTorch GRU backend (universally compatible).
         with (
-            torch.amp.autocast(device_type="cuda", enabled=False),
+            autocast_off(x_conv),
             torch.backends.cudnn.flags(enabled=False),
         ):
             x_ssm, _ = self.gru(x_conv.float())

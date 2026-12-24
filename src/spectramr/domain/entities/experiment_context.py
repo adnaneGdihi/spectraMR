@@ -137,10 +137,8 @@ class ResolvedExperimentContext:
             + f"dc={self.physics_profile.data_consistency} "
             + f"coil={self.physics_profile.coil_estimation}",
         ]
-        if self.strategy_profile.supported_paradigms:
-            lines.append(
-                "  paradigms : " + ", ".join(sorted(self.strategy_profile.supported_paradigms))
-            )
+        if self.strategy_profile.paradigm:
+            lines.append(f"  paradigm  : {self.strategy_profile.paradigm}")
         if self.adapter_chain:
             lines.append(f"  adapters  : {len(self.adapter_chain)} in chain")
         return "\n".join(lines)

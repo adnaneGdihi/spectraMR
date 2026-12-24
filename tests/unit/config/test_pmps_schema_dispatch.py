@@ -1,4 +1,4 @@
-"""PMPS schema-dispatch + Phase-0 schema-validator tests."""
+"""PMPS Phase-0 schema-validator tests."""
 
 from __future__ import annotations
 
@@ -9,14 +9,7 @@ from spectramr.config.schemas.data import (
     MultiContrastConfigSchema,
     ReferenceTissuePanelConfig,
 )
-from spectramr.config.schemas.training import (
-    TrainingConfigCorruptionCalibration,
-    TrainingConfigDataEfficiencyHarness,
-    TrainingConfigPairedSynthesis,
-    TrainingConfigTissueDiffusionPretrain,
-    _MODE_DISPATCH,
-    create_training_config,
-)
+from spectramr.config.schemas.training.pmps_blocks import DataEfficiencyHarnessConfig
 
 
 class TestMultiContrastBlochGroundedValidator:
@@ -75,36 +68,10 @@ class TestAcquisitionConcomitantAutoRule:
         assert a.include_concomitant is False
 
 
-class TestSchemaDispatch:
-    @pytest.mark.parametrize(
-        "mode,cls",
-        [
-            ("tissue_diffusion_pretrain", TrainingConfigTissueDiffusionPretrain),
-            ("corruption_calibration", TrainingConfigCorruptionCalibration),
-            ("paired_synthesis", TrainingConfigPairedSynthesis),
-            ("data_efficiency_harness", TrainingConfigDataEfficiencyHarness),
-        ],
-    )
-    def test_mode_dispatch_present(self, mode: str, cls: type) -> None:
-        assert mode in _MODE_DISPATCH, f"mode {mode} not in _MODE_DISPATCH."
-        assert _MODE_DISPATCH[mode] == cls.__name__
-
-    def test_construct_tissue_diffusion_pretrain(self) -> None:
-        # Direct construction — `training_mode` is deprecated on the
-        # schema (callers use `strategy_class`); the _MODE_DISPATCH
-        # routing still exists for tools that pre-pop training_mode out
-        # of the dict.
-        cfg = TrainingConfigTissueDiffusionPretrain(
-            timesteps=500,
-            noise_schedule="cosine",
-            prediction_type="v",
-        )
-        assert cfg.timesteps == 500
-        assert cfg.field_strength_conditioning is True
-
+class TestDataEfficiencyHarness:
     def test_construct_data_efficiency_harness_rejects_empty_settings(self) -> None:
         with pytest.raises(Exception, match="settings"):
-            TrainingConfigDataEfficiencyHarness(
+            DataEfficiencyHarnessConfig(
                 real_paired_manifest="/tmp/real.json",
                 synthetic_paired_manifest="/tmp/synth.json",
                 settings=[],

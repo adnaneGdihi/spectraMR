@@ -9,8 +9,6 @@ type coercion and the module's re-export contract.
 
 from __future__ import annotations
 
-from contextlib import suppress
-
 import pytest
 
 from spectramr.config.overrides import (
@@ -18,6 +16,7 @@ from spectramr.config.overrides import (
     applied_override_paths,
     apply_overrides,
 )
+from spectramr.config.settings import TrainingSettings
 from tests.unit.config.test_settings import _minimal_config
 
 
@@ -45,10 +44,58 @@ def test_parse_value_type_coercion(raw, expected):
     assert type(result) is type(expected)
 
 
+@pytest.mark.parametrize(
+    "raw,expected",
+    [('"off"', "off"), ("'off'", "off"), ('"true"', "true"), ('"42"', "42"), ('""', ""), ('"a', '"a')],
+)
+def test_a_quoted_value_is_the_string_inside_the_quotes(raw, expected):
+    assert _parse_value(raw) == expected
+
+
+def test_a_quoted_enum_override_reaches_the_determinism_field():
+    settings = apply_overrides(TrainingSettings(**_minimal_config()), ['training.deterministic="off"'])
+    assert settings.training.deterministic == "off"
+
+
 def test_parse_value_int_before_float():
     # "10" must land as int, not float (integer branch runs first).
     assert _parse_value("10") == 10
     assert isinstance(_parse_value("10"), int)
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ('["psnr","ssim"]', ["psnr", "ssim"]),
+        ("[]", []),
+        ("[1, 2.5]", [1, 2.5]),
+        (' {"psnr": true}', {"psnr": True}),
+    ],
+)
+def test_parse_value_reads_a_json_list_or_dict(raw, expected):
+    assert _parse_value(raw) == expected
+
+
+@pytest.mark.parametrize("raw", ["[psnr,ssim]", "{psnr: true}", "[1,"])
+def test_a_malformed_list_or_dict_raises_naming_the_key(raw):
+    with pytest.raises(ValueError, match=r"validation\.scoring\.compute=.*must be JSON"):
+        _parse_value(raw, "validation.scoring.compute")
+
+
+@pytest.mark.parametrize("raw", ["a[0]", "psnr]", "x{y}", "", " 7 "])
+def test_a_value_not_starting_with_a_bracket_keeps_the_scalar_parse(raw):
+    expected = {"a[0]": "a[0]", "psnr]": "psnr]", "x{y}": "x{y}", "": "", " 7 ": 7}[raw]
+    assert _parse_value(raw) == expected
+
+
+def test_a_list_override_extends_a_list_valued_setting():
+    from spectramr.config.settings import TrainingSettings
+
+    base = TrainingSettings(**_minimal_config())
+    settings = apply_overrides(base, ['validation.scoring.compute=["psnr","lpips"]'])
+    assert settings.validation.scoring.compute == ["psnr", "lpips"]
+    with pytest.raises(ValueError, match=r"validation\.scoring\.compute"):
+        apply_overrides(base, ["validation.scoring.compute=[psnr,lpips]"])
 
 
 def test_main_reexports_same_objects():
@@ -139,7 +186,7 @@ def test_override_preserves_previously_authored_fields():
     from spectramr.config.settings import TrainingSettings
 
     cfg = _minimal_config()
-    cfg["optimization"] = {"learning_rate": 3e-4}  # the FLAT spelling, folded
+    cfg["optimization"] = {"optimizer": {"learning_rate": 3e-4}}
     settings = TrainingSettings(**cfg)
     assert "learning_rate" in settings.optimization.optimizer.model_fields_set
 
@@ -236,107 +283,39 @@ def test_override_does_not_promote_defaults_to_declarations():
 
 
 class TestLegacySpellingOverrides:
-    """A staged (``fold``) rename must keep its legacy ``--override`` working.
+    """A retired spelling given to ``--override`` is refused, naming its replacement.
 
-    Regression for a break introduced by phase 8 and live until phase 9b.
-    ``apply_overrides`` re-validates a dump of the settings, so whenever the arm
-    authored the canonical path it is already present. Writing the legacy
-    spelling beside it looked to the fold validator like two spellings that
-    disagree, and it raised. (The dump became ``exclude_unset`` in #1113, which
-    narrows the collision to authored keys but does not remove it -- every
-    override below targets a key ``_minimal_config`` authors.)
-
-    That is correct for a YAML document -- there both keys are in the source and
-    only a human can say which was meant -- and wrong here, where one of the two
-    is an artefact of the dump. The fix translates the path before the write.
-
-    These are not hypothetical spellings: ``optimization.learning_rate`` is the
-    example in ``config/overrides.py``'s own docstring and in
-    ``.claude/rules/commands.md``, and ``data.max_train_subjects`` is injected by
-    ``scripts/ci/smoke_test_vf_configs.sh`` into every cluster smoke run.
+    ``apply_overrides`` leaves a ``raise`` record untranslated, so the owning
+    block's reject validator speaks instead of the value being silently moved.
     """
 
-    # Every override below must differ from the value ``_minimal_config`` already
-    # declares (lr=1e-4, batch_size=2). Overriding a key to the value it already
-    # holds makes the fold see AGREEING duplicates, which it drops silently --
-    # so the test passes with the translation removed and proves nothing.
+    def test_legacy_flat_override_is_refused(self):
+        with pytest.raises(ValueError, match=r"optimization\.optimizer\.learning_rate"):
+            apply_overrides(_settings(), ["optimization.learning_rate=7e-4"])
 
-    def test_legacy_flat_override_lands_on_the_canonical_field(self):
-        from spectramr.config.settings import TrainingSettings
-
-        settings = TrainingSettings(**_minimal_config())
-        assert (
-            settings.optimization.optimizer.learning_rate == 1e-4
-        ), "fixture drifted -- pick an override value that differs from it"
-        updated = apply_overrides(settings, ["optimization.learning_rate=7e-4"])
+    def test_canonical_override_lands_and_marks_the_field_authored(self):
+        """``models/losses/weights.py`` reads ``model_fields_set`` to tell a declaration from a default."""
+        settings = _settings()
+        assert settings.optimization.optimizer.learning_rate == 1e-4, "fixture drifted"
+        updated = apply_overrides(settings, ["optimization.optimizer.learning_rate=7e-4"])
         assert updated.optimization.optimizer.learning_rate == 7e-4
-
-    def test_canonical_override_still_works(self):
-        """Both spellings resolve to the same field -- neither shadows the other."""
-        from spectramr.config.settings import TrainingSettings
-
-        settings = TrainingSettings(**_minimal_config())
-        legacy = apply_overrides(settings, ["optimization.learning_rate=2e-4"])
-        canon = apply_overrides(settings, ["optimization.optimizer.learning_rate=2e-4"])
-        assert (
-            legacy.optimization.optimizer.learning_rate
-            == canon.optimization.optimizer.learning_rate
-            == 2e-4
-        )
-
-    def test_legacy_override_marks_the_canonical_field_authored(self):
-        """Authorship must follow the value, not the spelling.
-
-        ``models/losses/weights.py`` reads ``model_fields_set`` to tell a
-        declaration from a default; crediting the legacy leaf would leave the
-        real field looking undeclared.
-        """
-        from spectramr.config.settings import TrainingSettings
-
-        settings = TrainingSettings(**_minimal_config())
-        updated = apply_overrides(settings, ["optimization.learning_rate=7e-4"])
-        assert "optimizer" in updated.optimization.model_fields_set
         assert "learning_rate" in updated.optimization.optimizer.model_fields_set
 
-    def test_data_block_legacy_override_lands(self):
-        """The same break existed in ``data:`` after phase 9a."""
-        from spectramr.config.settings import TrainingSettings
+    def test_data_block_legacy_override_is_refused(self):
+        with pytest.raises(ValueError, match=r"data\.loader\.batch_size"):
+            apply_overrides(_settings(), ["data.batch_size=8"])
 
-        settings = TrainingSettings(**_minimal_config())
+    def test_data_block_canonical_override_lands(self):
+        settings = _settings()
         assert settings.data.loader.batch_size == 2, "fixture drifted"
-        updated = apply_overrides(settings, ["data.batch_size=8"])
-        assert updated.data.loader.batch_size == 8
+        assert apply_overrides(settings, ["data.loader.batch_size=8"]).data.loader.batch_size == 8
 
-    def test_every_fold_record_is_overridable(self):
-        """Totality, not a sample.
-
-        A fold record the CLI cannot express is a key that YAML accepts and
-        ``--override`` rejects -- the two surfaces disagreeing about what the
-        config language is. Asserting per-record keeps new folds honest without
-        anyone remembering to extend this file.
-        """
+    def test_a_retired_record_is_never_translated(self):
+        """Every record must fall through untranslated, or a gone key would be rewritten silently."""
         from spectramr.config.schemas.renames import RENAMES, canonical_override_path
 
-        folds = [r for r in RENAMES.values() if r.posture == "fold"]
-        assert folds, "no fold records -- this test needs a new anchor"
-        for rec in folds:
-            assert canonical_override_path(rec.legacy) == rec.canonical, (
-                f"--override {rec.legacy}=... would write the legacy path and "
-                "collide with the dumped canonical default"
-            )
-
-    def test_a_retired_raise_record_still_raises(self):
-        """Translation is for ``fold`` only.
-
-        A ``raise`` record must fall through untranslated so the owning block's
-        reject validator produces the message that names the replacement --
-        silently rewriting it would hide the fact that the key is gone.
-        """
-        from spectramr.config.schemas.renames import RENAMES, canonical_override_path
-
-        retired = [r for r in RENAMES.values() if r.posture == "raise"]
-        assert retired, "no raise records left -- this test needs a new anchor"
-        for rec in retired:
+        assert RENAMES
+        for rec in RENAMES.values():
             assert canonical_override_path(rec.legacy) == rec.legacy
 
 
@@ -381,24 +360,6 @@ class TestOverrideEcho:
         assert any("Overrides applied (1)" in m for m in info)
         assert any("training.max_iterations=40" in m for m in info)
 
-    def test_echo_names_the_canonical_destination_after_a_fold(self, caplog):
-        """A legacy spelling lands somewhere else; the echo has to say where,
-        or it confirms a write to a path that was never written."""
-        from spectramr.config.schemas.renames import RENAMES
-
-        folded = [r for r in RENAMES.values() if r.posture == "fold"]
-        assert folded, "no fold records left -- this test needs a new anchor"
-        rec = folded[0]
-        config = _settings()
-        # The echo precedes re-validation, so a value that does not validate for
-        # this particular key still exercises the path under test.
-        with caplog.at_level("INFO", logger="spectramr.config.overrides"), suppress(
-            ValueError
-        ):
-            apply_overrides(config, [f"{rec.legacy}=1"])
-        info = " ".join(r.getMessage() for r in caplog.records)
-        assert f"{rec.legacy}→{rec.canonical}" in info
-
     def test_no_echo_when_no_overrides_are_passed(self, caplog):
         config = _settings()
         with caplog.at_level("INFO", logger="spectramr.config.overrides"):
@@ -433,22 +394,9 @@ class TestOverrideProvenance:
         assert applied_override_paths(_settings()) == ()
         assert applied_override_paths(apply_overrides(_settings(), [])) == ()
 
-    def test_the_record_is_the_canonical_path_not_the_typed_one(self):
-        """A fold moves the key. Recording the spelling the caller TYPED would
-        make the banner miss an override that did land, because every consumer
-        asks about the canonical path."""
-        from spectramr.config.schemas.renames import RENAMES
-
-        folded = [
-            r
-            for r in RENAMES.values()
-            if r.posture == "fold" and r.canonical == "optimization.optimizer.learning_rate"
-        ]
-        assert folded, "no fold record for the anchor path -- pick a new anchor"
-        updated = apply_overrides(_settings(), [f"{folded[0].legacy}=7e-4"])
-        paths = applied_override_paths(updated)
-        assert folded[0].canonical in paths
-        assert folded[0].legacy not in paths
+    def test_the_record_is_the_canonical_path(self):
+        updated = apply_overrides(_settings(), ["optimization.optimizer.learning_rate=7e-4"])
+        assert "optimization.optimizer.learning_rate" in applied_override_paths(updated)
 
     def test_the_record_survives_a_second_apply_overrides_call(self):
         """Private attrs do NOT survive the dump/re-validate round trip inside
@@ -482,3 +430,60 @@ class TestOverrideProvenance:
         truthful answer for an object no override ever touched; an
         ``AttributeError`` at the launch banner would not be."""
         assert applied_override_paths(object()) == ()
+
+
+def test_a_dict_override_merges_into_the_authored_subtree_never_replaces_it():
+    """Planted: a dict value used to replace ``training`` whole, dropping output_dir."""
+    from spectramr.config.settings import TrainingSettings
+
+    base = TrainingSettings(**_minimal_config())
+    settings = apply_overrides(
+        base, ["training.output_dir=/x/inference/override_a", 'training={"max_iterations":3}']
+    )
+    assert settings.training.max_iterations == 3
+    assert settings.training.output_dir == "/x/inference/override_a"
+    kwargs = apply_overrides(base, ['model.model_kwargs={"a":{"b":1}}', 'model.model_kwargs={"a":{"c":2}}'])
+    assert kwargs.model.model_kwargs["a"] == {"b": 1, "c": 2}
+
+
+def test_a_dict_onto_a_non_dict_node_raises():
+    from spectramr.config.settings import TrainingSettings
+
+    base = apply_overrides(TrainingSettings(**_minimal_config()), ["training.output_dir=/x"])
+    with pytest.raises(ValueError, match="gives a dict, but the config node holds a str"):
+        apply_overrides(base, ['training.output_dir={"a":1}'])
+
+
+def test_the_train_path_merges_a_dict_override(monkeypatch, tmp_path):
+    """`train -O` goes through apply_overrides; the merged settings reach the pipeline."""
+    import argparse
+    from pathlib import Path
+
+    import yaml
+
+    import spectramr.main as main_mod
+    import spectramr.pipelines as pipelines
+
+    fixture = Path(__file__).resolve().parents[2] / "_fixtures" / "minimal_settings" / "gan.yaml"
+    raw = yaml.safe_load(fixture.read_text())
+    raw.setdefault("training", {})["output_dir"] = str(tmp_path / "out")
+    cfg = tmp_path / "arm.yaml"
+    cfg.write_text(yaml.safe_dump(raw))
+    captured = {}
+    monkeypatch.setattr(
+        pipelines,
+        "run_training_pipeline",
+        lambda settings, **kw: captured.update(settings=settings) or {"success": True},
+        raising=False,
+    )
+    monkeypatch.setattr(main_mod, "initialize_accelerator", lambda *a, **k: "cpu")
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    from spectramr.cli.commands.train import train
+
+    args = argparse.Namespace(
+        config=str(cfg), device="cpu", override=['training={"max_iterations":3}'],
+        seed=None, resume=None, dry_run=False,
+    )
+    train(args)
+    assert captured["settings"].training.max_iterations == 3
+    assert captured["settings"].training.output_dir == str(tmp_path / "out")

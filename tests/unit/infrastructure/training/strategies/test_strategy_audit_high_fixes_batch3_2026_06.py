@@ -33,11 +33,21 @@ def test_volumetric_metrics_adapter_defaulted() -> None:
     from spectramr.infrastructure.training.strategies.volumetric import (
         TRELLISTrainingStrategy,
     )
+    from spectramr.models.trellis.trellis_metrics_adapter import TrellisMetricsAdapter
 
-    src = inspect.getsource(
-        TRELLISTrainingStrategy._setup_strategy_specific_components
+    stub = types.SimpleNamespace(
+        device=torch.device("cpu"),
+        logging_service=None,
+        _verify_strategy_config=lambda: None,
+        _log_config_features=lambda _svc: None,
     )
-    assert "self.metrics_adapter = None" in src
+    TRELLISTrainingStrategy._setup_strategy_specific_components(stub)
+
+    assert isinstance(stub.metrics_adapter, TrellisMetricsAdapter)
+    assert stub.metrics_adapter.data_range is None  # core auto-detects the range
+    vol = torch.rand(1, 1, 4, 8, 8)
+    metrics = stub.metrics_adapter.summarize(vol, vol.clone(), prefix="val")
+    assert {"val_psnr", "val_ssim", "val_mse", "val_mae"} <= set(metrics)
 
 
 def test_virtual_fiducial_docstring_no_false_fixed_noise_claim() -> None:
@@ -45,13 +55,12 @@ def test_virtual_fiducial_docstring_no_false_fixed_noise_claim() -> None:
         ConcreteVirtualFiducialStrategy,
     )
 
-    src = inspect.getsource(ConcreteVirtualFiducialStrategy.validation_step)
-    # The old false opening docstring is gone; the honest caveat is present.
-    assert (
-        "Validate with fixed noise for reproducibility and image quality metrics."
-        not in src
-    )
-    assert "does NOT fix the simulator noise" in src
+    src = inspect.getsource(ConcreteVirtualFiducialStrategy._validation_step_body)
+    assert "Validate with fixed noise for reproducibility and image quality metrics." not in src
+    # The twin's draws are pinned per batch by the wrapper, not left to the global RNG.
+    wrapper = inspect.getsource(ConcreteVirtualFiducialStrategy.validation_step)
+    assert "fixed_validation_draws(" in wrapper
+    assert "does NOT fix the simulator noise" not in wrapper
 
 
 def test_meta_learning_inner_loss_is_deterministic_preferred_key() -> None:
@@ -87,14 +96,25 @@ def test_disentangled_val_image_errors_logged_not_swallowed() -> None:
     assert "val image save failed" in src
 
 
-def test_pmps_fixtures_check_is_anchored() -> None:
-    from spectramr.infrastructure.training.strategies import pmps_strategies
+def test_pmps_fixtures_check_is_anchored(tmp_path) -> None:
+    import pytest
 
-    src = inspect.getsource(pmps_strategies)
-    # The bare-substring ``"fixtures" in str(...)`` (which a
-    # ``/data/fixtures_run/`` path would satisfy) is replaced by the anchored
-    # ``tests/fixtures`` path check at every site.
-    assert '"tests/fixtures" in str(' in src
+    from spectramr.infrastructure.training.strategies import pmps_strategies as pmps
+
+    # The unimplemented strategies refuse at construction rather than train inert knobs.
+    with pytest.raises(NotImplementedError, match="calibration"):
+        pmps.CorruptionCalibrationStrategy()
+    with pytest.raises(NotImplementedError, match="grid"):
+        pmps.DataEfficiencyHarnessStrategy()
+
+    # A manifest path is never waved through on a substring such as "fixtures".
+    with pytest.raises(ValueError, match="unset"):
+        pmps._resolve_manifest(None, "manifest")
+    with pytest.raises(FileNotFoundError, match="does not exist"):
+        pmps._resolve_manifest(tmp_path / "fixtures_run" / "m.json", "manifest")
+    real = tmp_path / "m.json"
+    real.write_text("{}")
+    assert pmps._resolve_manifest(real, "manifest") == real
 
 
 def test_mrf_kspace_dead_solver_removed() -> None:
@@ -114,7 +134,7 @@ def test_pretraining_uses_resolve_legacy_batch_and_reraises_val() -> None:
     )
 
     compute_src = inspect.getsource(MAEPretrainingStrategy._compute_losses_impl)
-    assert "_resolve_legacy_batch" in compute_src
+    assert "_resolve_legacy_batch" not in compute_src  # dead dict leg removed; target_batch is the input
     val_src = inspect.getsource(MAEPretrainingStrategy.validation_step)
     # The validation-metrics failure now re-raises instead of swallowing.
     assert "raise" in val_src

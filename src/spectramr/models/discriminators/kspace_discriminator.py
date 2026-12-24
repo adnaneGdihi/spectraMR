@@ -40,31 +40,20 @@ class KSpaceDiscriminator(nn.Module):
         use_phase: bool = True,
         spatial_weight: float = 0.7,
         frequency_weight: float = 0.3,
-        spectral_norm: bool = True,
+        use_spectral_norm: bool = True,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            base_channels (int): Description.
-            num_layers (int): Description.
-            use_phase (bool): Description.
-            spatial_weight (float): Description.
-            frequency_weight (float): Description.
-            spectral_norm (bool): Description.
-        """
         super().__init__()
         self.use_phase = use_phase
         self.spatial_weight = spatial_weight
         self.frequency_weight = frequency_weight
-        self.spectral_norm = spectral_norm
+        self.spectral_norm = use_spectral_norm
 
         # Spatial discriminator (PatchGAN-like)
         self.spatial_disc = self._build_spatial_discriminator(
             in_channels,
             base_channels,
             num_layers,
-            spectral_norm,
+            use_spectral_norm,
         )
 
         # Frequency discriminator
@@ -75,7 +64,7 @@ class KSpaceDiscriminator(nn.Module):
             freq_channels,
             base_channels,
             num_layers,
-            spectral_norm,
+            use_spectral_norm,
         )
 
         # Output layers — compute final channels dynamically from network depth
@@ -95,17 +84,6 @@ class KSpaceDiscriminator(nn.Module):
         channels = in_channels
 
         def conv_layer(in_c, out_c, k, s, p):
-            """conv_layer.
-
-            Args:
-                in_c (Any): Description.
-                out_c (Any): Description.
-                k (Any): Description.
-                s (Any): Description.
-                p (Any): Description.
-            Returns:
-                Any: Description.
-            """
             conv = nn.Conv2d(in_c, out_c, kernel_size=k, stride=s, padding=p)
             return nn.utils.spectral_norm(conv) if spectral_norm else conv
 
@@ -134,17 +112,6 @@ class KSpaceDiscriminator(nn.Module):
         channels = in_channels
 
         def conv_layer(in_c, out_c, k, s, p):
-            """conv_layer.
-
-            Args:
-                in_c (Any): Description.
-                out_c (Any): Description.
-                k (Any): Description.
-                s (Any): Description.
-                p (Any): Description.
-            Returns:
-                Any: Description.
-            """
             conv = nn.Conv2d(in_c, out_c, kernel_size=k, stride=s, padding=p)
             return nn.utils.spectral_norm(conv) if spectral_norm else conv
 
@@ -248,22 +215,12 @@ class FrequencyDomainDiscriminator(nn.Module):
         num_layers: int = 4,
         use_phase: bool = True,
         center_crop: tuple[int, int] | None = None,
-        spectral_norm: bool = True,
+        use_spectral_norm: bool = True,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            base_channels (int): Description.
-            num_layers (int): Description.
-            use_phase (bool): Description.
-            center_crop (Optional[tuple[int, int]]): Description.
-            spectral_norm (bool): Description.
-        """
         super().__init__()
         self.use_phase = use_phase
         self.center_crop = center_crop
-        self.spectral_norm = spectral_norm
+        self.spectral_norm = use_spectral_norm
 
         # Frequency feature extraction
         freq_channels = in_channels * 2 if use_phase else in_channels
@@ -271,7 +228,7 @@ class FrequencyDomainDiscriminator(nn.Module):
             freq_channels,
             base_channels,
             num_layers,
-            spectral_norm,
+            use_spectral_norm,
         )
 
         # Output layer
@@ -293,17 +250,6 @@ class FrequencyDomainDiscriminator(nn.Module):
         channels = in_channels
 
         def conv_layer(in_c, out_c, k, s, p):
-            """conv_layer.
-
-            Args:
-                in_c (Any): Description.
-                out_c (Any): Description.
-                k (Any): Description.
-                s (Any): Description.
-                p (Any): Description.
-            Returns:
-                Any: Description.
-            """
             conv = nn.Conv2d(in_c, out_c, kernel_size=k, stride=s, padding=p)
             return nn.utils.spectral_norm(conv) if spectral_norm else conv
 
@@ -427,20 +373,8 @@ class KSpaceAwareDiscriminator(IDiscriminator, nn.Module):
         spatial_weight: float = 0.6,
         frequency_weight: float = 0.4,
         center_crop: tuple[int, int] | None = None,
-        spectral_norm: bool = True,
+        use_spectral_norm: bool = True,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            base_channels (int): Description.
-            num_layers (int): Description.
-            use_phase (bool): Description.
-            spatial_weight (float): Description.
-            frequency_weight (float): Description.
-            center_crop (Optional[tuple[int, int]]): Description.
-            spectral_norm (bool): Description.
-        """
         super().__init__()
         # Stored because ``get_output_shape`` needs the DEPTH, and the depth is
         # not recoverable from the built module: ``_build_spatial_discriminator``
@@ -453,7 +387,7 @@ class KSpaceAwareDiscriminator(IDiscriminator, nn.Module):
             use_phase=use_phase,
             spatial_weight=spatial_weight,
             frequency_weight=frequency_weight,
-            spectral_norm=spectral_norm,
+            use_spectral_norm=use_spectral_norm,
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -493,11 +427,6 @@ class KSpaceAwareDiscriminator(IDiscriminator, nn.Module):
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "KSpaceAwareDiscriminator"
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:

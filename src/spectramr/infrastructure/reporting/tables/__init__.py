@@ -32,6 +32,7 @@ def list_available() -> list[str]:
     return sorted(TABLES)
 
 
+from .. import learning_curve  # noqa: E402
 from . import (  # noqa: E402
     ablation_table,
     dataset_descriptor,
@@ -49,6 +50,7 @@ register("tab_2_4_dataset_descriptor", dataset_descriptor.make)
 # of them return None on a plain run — which is why the default report used to
 # emit nothing at all from a run dir full of metrics.
 register("tab_run_summary", run_summary.make)
+register("tab_few_shot_learning_curve", learning_curve.make)
 
 
 def dispatch(

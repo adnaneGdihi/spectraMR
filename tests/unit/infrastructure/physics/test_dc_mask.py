@@ -123,3 +123,26 @@ def test_hard_dc_layer_shares_the_same_reduction():
         dc(image, measured, _line_mask(1)),
         atol=1e-6,
     )
+
+
+def test_target_channels_take_the_tail_of_a_cross_contrast_stack():
+    """``[source, target]`` stacks: the model predicts the target, so the tail is taken."""
+    from spectramr.infrastructure.physics.dc_mask import target_channels
+
+    source, target = torch.zeros(1, 4, 2, 2), torch.ones(1, 4, 2, 2)
+    stack = torch.cat([source, target], dim=1)
+    assert torch.equal(target_channels(stack, 4), target)
+    assert target_channels(target, 4) is target
+    shared = torch.ones(1, 1, 2, 2)
+    assert target_channels(shared, 4) is shared
+
+
+def test_hard_dc_pins_a_wider_measurement_to_its_target_channels():
+    """Characterisation: hard DC used to pin the SOURCE channels (first C) of a wider stack."""
+    from spectramr.infrastructure.physics.data_consistency import HardDataConsistency
+
+    recon = torch.zeros(1, 2, 4, 4)
+    source, target = torch.full((1, 2, 4, 4), 3.0), torch.full((1, 2, 4, 4), 7.0)
+    mask = torch.ones(1, 1, 4, 4)
+    out = HardDataConsistency()(recon, torch.cat([source, target], dim=1), mask, is_kspace_domain=True)
+    assert torch.equal(out, target)

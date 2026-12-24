@@ -10,6 +10,8 @@ import math
 import torch
 from torch import nn
 
+from spectramr.models.initialization import kan_layer
+
 
 class FourierBasis(nn.Module):
     """Fourier basis functions for KAN activations."""
@@ -21,14 +23,6 @@ class FourierBasis(nn.Module):
         trainable: bool = True,
         use_gabor: bool = False,
     ):
-        """__init__.
-
-        Args:
-            num_bases (int): Description.
-            max_frequency (float): Description.
-            trainable (bool): Description.
-            use_gabor (bool): Description.
-        """
         super().__init__()
         self.num_bases = num_bases
         self.max_frequency = max_frequency
@@ -58,20 +52,7 @@ class FourierBasis(nn.Module):
                 self.register_buffer("variances", torch.ones(num_bases))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Compute Fourier basis functions.
-
-        forward method for FourierBasis.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Compute Fourier basis functions."""
         # x shape: (batch, channels, height, width) or (batch, features)
         original_shape = x.shape
 
@@ -123,6 +104,7 @@ class FourierBasis(nn.Module):
 from spectramr.models.layers.complex_conv import ComplexConv2d
 
 
+@kan_layer
 class FourierKANConv2DLayer(nn.Module):
     """Convolutional layer with Fourier-based KAN activations."""
 
@@ -139,20 +121,6 @@ class FourierKANConv2DLayer(nn.Module):
         use_complex_conv: bool = False,
         use_gabor: bool = False,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            kernel_size (int): Description.
-            stride (int): Description.
-            padding (int): Description.
-            num_bases (int): Description.
-            max_frequency (float): Description.
-            basis_trainable (bool): Description.
-            use_complex_conv (bool): Description.
-            use_gabor (bool): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -197,25 +165,6 @@ class FourierKANConv2DLayer(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # Standard convolution
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for FourierKANConv2DLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         conv_out = self.conv(x)
 
         # Get Fourier basis functions

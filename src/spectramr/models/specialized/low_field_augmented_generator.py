@@ -7,11 +7,14 @@ Adapts high-field trained models to low-field imaging conditions.
 
 import logging
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from typing import Any
 
 import torch
 from torch import nn
 
+from spectramr.config.schemas.child_node import ChildNode, child_node
+from spectramr.models.child_registries import CHILD_REGISTRIES
 from spectramr.models.interfaces import IGenerator
 from spectramr.models.registry import register_model
 
@@ -21,20 +24,7 @@ class IStyleAugmentation(nn.Module, ABC):
 
     @abstractmethod
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Apply style augmentation to input tensor.
-
-        forward method for IStyleAugmentation.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Apply style augmentation to input tensor."""
 
     @abstractmethod
     def get_augmentation_params(self) -> dict[str, Any]:
@@ -316,7 +306,6 @@ class LowFieldStyleAugmentedGenerator(IGenerator, nn.Module):
         style_augmentation: IStyleAugmentation,
         condition_encoder: nn.Module | None = None,
         adaptation_layers: nn.ModuleList | None = None,
-        **kwargs,
     ):
         """Initialize low-field style augmented generator.
 
@@ -326,7 +315,6 @@ class LowFieldStyleAugmentedGenerator(IGenerator, nn.Module):
             condition_encoder: Optional condition encoder for
                 adaptive augmentation
             adaptation_layers: Optional additional adaptation layers
-            **kwargs: Additional parameters
 
         """
         super().__init__()
@@ -416,6 +404,10 @@ class LowFieldStyleAugmentedGenerator(IGenerator, nn.Module):
 
         return stats
 
+_BASE_STANDARD_UNET = ChildNode(type="standard_unet")
+_BASE_ENHANCED_UNET = ChildNode(type="enhanced_unet")
+_BASE_VIT_KAN = ChildNode(type="vit_kan")
+
 
 class LowFieldAugmentationBundle:
     """Bundle for creating low-field style augmented generators.
@@ -425,14 +417,14 @@ class LowFieldAugmentationBundle:
 
     @staticmethod
     def create_basic_shift_augmentation(
-        base_model_type: str = "standard_unet",
+        base: ChildNode | Mapping[str, Any] = _BASE_STANDARD_UNET,
         shift_scale: float = 0.1,
         **kwargs,
     ) -> dict[str, Any]:
         """Create config for basic InstanceNorm shift augmentation.
 
         Args:
-            base_model_type: Type of base SR model
+            base: ``{type, params}`` of the base SR model
             shift_scale: Scale for statistics shift
             **kwargs: Additional configuration parameters
 
@@ -442,7 +434,7 @@ class LowFieldAugmentationBundle:
         """
         return {
             "model_type": "low_field_augmented",
-            "base_model_type": base_model_type,
+            "base": child_node(base, path="LowFieldAugmentationBundle.base").model_dump(),
             "style_augmentation_type": "instance_norm_shift",
             "shift_scale": shift_scale,
             "learnable_shift": True,
@@ -451,7 +443,7 @@ class LowFieldAugmentationBundle:
 
     @staticmethod
     def create_adaptive_shift_augmentation(
-        base_model_type: str = "enhanced_unet",
+        base: ChildNode | Mapping[str, Any] = _BASE_ENHANCED_UNET,
         condition_dim: int = 64,
         shift_scale: float = 0.1,
         **kwargs,
@@ -459,7 +451,7 @@ class LowFieldAugmentationBundle:
         """Create config for adaptive InstanceNorm shift with conditioning.
 
         Args:
-            base_model_type: Type of base SR model
+            base: ``{type, params}`` of the base SR model
             condition_dim: Dimension of condition vector
             shift_scale: Scale for statistics shift
             **kwargs: Additional configuration parameters
@@ -470,7 +462,7 @@ class LowFieldAugmentationBundle:
         """
         return {
             "model_type": "low_field_augmented",
-            "base_model_type": base_model_type,
+            "base": child_node(base, path="LowFieldAugmentationBundle.base").model_dump(),
             "style_augmentation_type": "adaptive_instance_norm_shift",
             "condition_dim": condition_dim,
             "shift_scale": shift_scale,
@@ -480,14 +472,14 @@ class LowFieldAugmentationBundle:
 
     @staticmethod
     def create_full_adaptation_augmentation(
-        base_model_type: str = "vit_kan",
+        base: ChildNode | Mapping[str, Any] = _BASE_VIT_KAN,
         adaptation_layers: int = 2,
         **kwargs,
     ) -> dict[str, Any]:
         """Create config for full adaptation with multiple layers.
 
         Args:
-            base_model_type: Type of base SR model
+            base: ``{type, params}`` of the base SR model
             adaptation_layers: Number of additional adaptation layers
             **kwargs: Additional configuration parameters
 
@@ -497,7 +489,7 @@ class LowFieldAugmentationBundle:
         """
         return {
             "model_type": "low_field_augmented",
-            "base_model_type": base_model_type,
+            "base": child_node(base, path="LowFieldAugmentationBundle.base").model_dump(),
             "style_augmentation_type": "adaptive_instance_norm_shift",
             "condition_dim": 128,
             "shift_scale": 0.2,
@@ -510,38 +502,35 @@ class LowFieldAugmentationBundle:
 
 # Factory function for creating low-field augmented generators
 def create_low_field_augmented_generator(
-    base_model_type: str,
+    base: ChildNode | Mapping[str, Any],
     style_augmentation_type: str,
-    factory,
     shift_scale: float = 0.1,
     condition_dim: int = 64,
     use_condition_encoder: bool = False,
     num_adaptation_layers: int = 0,
     adaptatioin_channels: int = 64,
-    **kwargs,
 ) -> IGenerator:
     """Create a low-field style augmented generator.
 
     Args:
-        base_model_type: Type of base SR generator
+        base: ``{type, params}`` of the base SR generator, built through the model registry
         style_augmentation_type: Type of style augmentation
-        factory: Model factory instance
         shift_scale: Scale for statistics shift
         condition_dim: Dimension of condition vector
         use_condition_encoder: Whether to use condition encoder
         num_adaptation_layers: Number of additional adaptation layers
         adaptatioin_channels: Channels for adaptation layers
-        **kwargs: Additional parameters for base generator
 
     Returns:
         Configured low-field augmented generator
 
     """
     # Create base generator
-    base_generator = factory.create_generator(base_model_type, **kwargs)
+    node = child_node(base, path="create_low_field_augmented_generator.base")
+    base_generator = CHILD_REGISTRIES["model"].build(node.type, node.params, role="generator")
 
     # Get number of features from base generator (assume first conv layer)
-    num_features = kwargs.get("in_channels", 1) * 64  # Rough estimate
+    num_features = node.params.get("in_channels", 1) * 64  # Rough estimate
 
     # Create style augmentation
     if style_augmentation_type == "instance_norm_shift":
@@ -563,7 +552,7 @@ def create_low_field_augmented_generator(
     condition_encoder = None
     if use_condition_encoder:
         condition_encoder = LowFieldConditionEncoder(
-            input_channels=kwargs.get("in_channels", 1),
+            input_channels=node.params.get("in_channels", 1),
             condition_dim=condition_dim,
         )
 
@@ -588,7 +577,6 @@ def create_low_field_augmented_generator(
         style_augmentation=style_augmentation,
         condition_encoder=condition_encoder,
         adaptation_layers=adaptation_layers,
-        **kwargs,
     )
 
     return augmented_generator

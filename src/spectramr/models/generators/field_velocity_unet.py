@@ -14,8 +14,7 @@ conditioning channel (anti-facade, pitfall #16).
 
 Contrast conditioning (opt-in). By default the velocity conditions on :math:`B_0`
 alone and the FiLM sequence slot is a zero vector. When ``use_contrast_conditioning``
-is set, the batch's ``contrast_id`` (one of T1w/T2w/T2-FLAIR — mirrors ``_CONTRAST_INDEX``
-in ``data.datasets.mrixfields_dataset``) is one-hot-encoded into that sequence slot so
+is set, the batch's ``contrast_id`` (one of T1w/T2w/T2-FLAIR — ids 0/1/2) is one-hot-encoded into that sequence slot so
 the model stops mode-averaging across contrasts. The flag is validated (raises when set
 without a ``contrast_id``, #15) and out-of-range ids raise (no silent clamp, #9).
 """

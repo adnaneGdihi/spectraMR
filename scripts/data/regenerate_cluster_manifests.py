@@ -32,6 +32,13 @@ DATASET_CONFIGS = {
         "manifest": "data/manifests/fastmri_knee_singlecoil.json",
         "file_type": "h5",
     },
+    # The official validation set: the knee ports' test split.
+    "fastmri_knee_singlecoil_val": {
+        "subpath": "knee/fastmri/singlecoil_val/singlecoil_val",
+        "pattern": "**/*.h5",
+        "manifest": "data/manifests/fastmri_knee_singlecoil_val.json",
+        "file_type": "h5",
+    },
     "fastmri_knee_multicoil": {
         "subpath": "knee/fastmri/multicoil_train/multicoil_train",
         "pattern": "**/*.h5",
@@ -49,6 +56,13 @@ DATASET_CONFIGS = {
         "subpath": "brain/fastmri/multicoil_train",
         "pattern": "**/*.h5",
         "manifest": "data/manifests/fastmri_brain_multicoil_train.json",
+        "file_type": "h5",
+    },
+    # The official validation set: the coil-agnostic zero-shot ports' test split.
+    "fastmri_brain_multicoil_val": {
+        "subpath": "brain/fastmri/multicoil_val",
+        "pattern": "**/*.h5",
+        "manifest": "data/manifests/fastmri_brain_multicoil_val.json",
         "file_type": "h5",
     },
     # ── M4Raw ─────────────────────────────────────────────────────
@@ -102,14 +116,14 @@ def _reader_missing(package: str, suffix: str) -> str:
     """Message for a missing metadata reader.
 
     ``shape`` is not decoration. ``universal_dataset.py`` retains it per record
-    so ``TorchIOQueueBuilder._filter_patch_compatible_subjects`` can check
+    so ``queue_guards.filter_patch_compatible_subjects`` can check
     spatial extent without opening the volume; a manifest built without the
-    reader loads fine and then OOMs at queue-build (F-OOM 2026-06-08).
+    reader loads fine, and the filter then loads every volume whose header it cannot read.
     """
     return (
         f"{package} is required to read {suffix} metadata, and is not installed.\n"
         f"Indexing {suffix} files without it would write records with no 'shape', "
-        "which loads without complaint and OOMs later at queue-build time.\n"
+        "and the queue build would then load every such volume to learn its size.\n"
         f"Install it first:  pip install {package}"
     )
 
@@ -125,7 +139,7 @@ def repetition_group_key(file_id: str) -> str:
     drift: it used to "mirror" the dataset's ``stem[:-2]``, which is the
     two-owners shape that only stays correct while nobody edits either.
     """
-    from spectramr.data.datasets.m4raw_identity import repetition_group_key as _key
+    from spectramr.data.index.m4raw_identity import repetition_group_key as _key
 
     return _key(file_id)
 
@@ -235,7 +249,7 @@ def create_manifest(
                     if acquisition is not None:
                         contrast = _attr_str(acquisition)
                     # One fastMRI patient can own several volumes; the split
-                    # keeps them on one side (scripts/data/split_manifest.py).
+                    # keeps them on one side.
                     patient = f.attrs.get("patient_id")
                     if patient is not None:
                         patient_id = _attr_str(patient)

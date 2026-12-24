@@ -54,6 +54,22 @@ def test_a_late_ramp_starves_the_top_rung(mod) -> None:
     assert e.share(8) < e.share(1) / 4
 
 
+def test_a_new_sampler_helper_needs_no_stub_change(mod, monkeypatch) -> None:
+    """PLANTED: the drift that broke this script -- the sampler starts calling a new helper."""
+    import spectramr.infrastructure.training.strategies.diffusion as diffusion
+
+    cls = diffusion.DiffusionTrainingStrategy
+    real_cap = cls._curriculum_timestep_cap
+    monkeypatch.setattr(cls, "_a_helper_added_later", lambda self, it: it, raising=False)
+    monkeypatch.setattr(
+        cls,
+        "_curriculum_timestep_cap",
+        lambda self, it: real_cap(self, self._a_helper_added_later(it)),
+    )
+    e = mod.measure(_cfg(1e-3, iters=10_000))
+    assert e.first_drawable[-1] == 8_000
+
+
 def test_first_drawable_matches_the_curriculum_state(mod) -> None:
     from spectramr.core.curriculum import resolve_curriculum_state
 

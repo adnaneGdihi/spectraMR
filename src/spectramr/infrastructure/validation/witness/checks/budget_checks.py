@@ -20,7 +20,9 @@ import (the witness package walk).
 
 from __future__ import annotations
 
-from spectramr.config.training_budget import NO_TRAINING_MODES, zero_budget_defect
+from spectramr.config.training_budget import zero_budget_defect
+from spectramr.domain.exceptions import ConfigurationError
+from spectramr.infrastructure.training.strategy_factory import trains_nothing
 from spectramr.infrastructure.validation.witness.registry import (
     Severity,
     Stage,
@@ -120,13 +122,13 @@ def warmup_shorter_than_budget(subject: WitnessSubject) -> WitnessVerdict:
 def training_budget_is_positive(subject: WitnessSubject) -> WitnessVerdict:
     """Error on ``epochs: 0`` with no positive ``max_iterations``."""
     training = subject.raw_config.get("training") or {}
-    if str(training.get("training_mode") or "").lower() in NO_TRAINING_MODES:
-        return _verdict(
-            _BUDGET,
-            True,
-            f"training_mode={training.get('training_mode')!r} optimises nothing; a zero budget is its contract",
-        )
-    message = zero_budget_defect(training)
+    try:
+        exempt = trains_nothing(subject.raw_config)
+    except ConfigurationError:
+        exempt = False  # an unresolvable strategy is its own witness's finding
+    if exempt:
+        return _verdict(_BUDGET, True, "the strategy class optimises nothing; a zero budget is its contract")
+    message = zero_budget_defect(training, trains_nothing=False)
     if message is not None:
         return _verdict(
             _BUDGET,

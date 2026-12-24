@@ -4,10 +4,8 @@ This module complements ``nufft_ops.py`` / ``nufft_utils.py`` (which wrap
 ``torchkbnufft``) with the missing density-compensation function (DCF)
 estimators and a thin gridding kernel used by analytical reconstructors.
 
-Two DCF estimators are provided (both autograd-friendly):
-
-- ``RadialDCF`` — analytic |kr| weighting for radial trajectories.
-- ``IterativeDCF`` — Pipe-Menon iterative DCF for arbitrary trajectories.
+``RadialDCF`` is the analytic |kr| weighting for radial trajectories (autograd-friendly); the
+Pipe-Menon iterative DCF for arbitrary trajectories is the NUFFT owner's ``prefix_dcf``.
 
 A simple ``KaiserBesselKernel`` apodization helper is exposed for use in
 analytic gridding inside iterative solvers.
@@ -69,68 +67,6 @@ class RadialDCF(nn.Module):
         return weights / weights.mean().clamp(min=1e-12)
 
 
-class IterativeDCF(nn.Module):
-    """Pipe-Menon iterative DCF for an arbitrary trajectory.
-
-    Iteratively re-weights the trajectory so the convolution with the
-    (Kaiser-Bessel) gridding kernel sums to unity at every sample.
-
-    Args:
-        kernel_width: gridding kernel width (samples).
-        beta: Kaiser-Bessel shape parameter.
-        num_iters: fixed-point iteration count.
-        eps: stabiliser used in the kernel-weight division.
-    """
-
-    def __init__(
-        self,
-        kernel_width: float = 4.0,
-        beta: float = 13.9,
-        num_iters: int = 25,
-        eps: float = 1e-6,
-    ) -> None:
-        super().__init__()
-        if kernel_width <= 0 or beta <= 0:
-            raise ValueError(f"kernel_width and beta must be > 0, got {kernel_width}, {beta}")
-        self.kernel_width = float(kernel_width)
-        self.beta = float(beta)
-        self.num_iters = int(num_iters)
-        self.eps = float(eps)
-
-    def _kb_kernel(self, distance: torch.Tensor) -> torch.Tensor:
-        """Kaiser-Bessel kernel evaluated at sample distance."""
-        # arg = beta * sqrt(1 - (2 d / W)^2) inside the support.
-        ratio = (2.0 * distance / self.kernel_width).clamp(max=1.0)
-        arg = self.beta * torch.sqrt((1.0 - ratio.pow(2)).clamp(min=0.0))
-        # Modified Bessel I_0; torch.special.i0 keeps autograd intact.
-        kb = torch.special.i0(arg)
-        # Zero outside the support.
-        return torch.where(2.0 * distance <= self.kernel_width, kb, torch.zeros_like(kb))
-
-    def forward(self, traj: torch.Tensor) -> torch.Tensor:
-        """Compute DCF weights.
-
-        Args:
-            traj: trajectory ``[N, 2]`` (flattened across batch / spokes).
-
-        Returns:
-            Weights of shape ``[N]``.
-        """
-        if traj.dim() != 2 or traj.shape[-1] != 2:
-            raise ValueError(f"traj must be [N, 2], got {tuple(traj.shape)}")
-        n = traj.shape[0]
-        weights = torch.ones(n, device=traj.device, dtype=traj.dtype)
-        # Pairwise distances — O(n^2). Caller is responsible for batching.
-        # For typical 2D trajectories with n<=1e4 this fits comfortably.
-        diff = traj.unsqueeze(0) - traj.unsqueeze(1)  # [N, N, 2]
-        dist = torch.linalg.vector_norm(diff, dim=-1)  # [N, N]
-        kernel = self._kb_kernel(dist)  # [N, N]
-        for _ in range(self.num_iters):
-            denom = kernel @ weights  # [N]
-            weights = weights / denom.clamp(min=self.eps)
-        return weights / weights.mean().clamp(min=1e-12)
-
-
 class KaiserBesselKernel(nn.Module):
     """Standalone Kaiser-Bessel apodization kernel for analytical gridding.
 
@@ -159,7 +95,6 @@ class KaiserBesselKernel(nn.Module):
 
 
 __all__ = [
-    "IterativeDCF",
     "KaiserBesselKernel",
     "RadialDCF",
 ]

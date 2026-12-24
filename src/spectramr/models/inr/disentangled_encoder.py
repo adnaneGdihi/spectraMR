@@ -20,13 +20,6 @@ class AnatomyEncoder(nn.Module):
         out_dim: int = 256,
         base_filters: int = 32,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_dim (int): Description.
-            base_filters (int): Description.
-        """
         super().__init__()
         self.out_dim = out_dim
 
@@ -45,14 +38,6 @@ class AnatomyEncoder(nn.Module):
         self.fc = nn.Linear(base_filters * 8, out_dim)
 
     def _make_layer(self, in_c: int, out_c: int) -> nn.Module:
-        """_make_layer.
-
-        Args:
-            in_c (int): Description.
-            out_c (int): Description.
-        Returns:
-            nn.Module: Description.
-        """
         return nn.Sequential(
             nn.Conv3d(in_c, out_c, kernel_size=3, stride=2, padding=1),
             nn.BatchNorm3d(out_c),
@@ -63,25 +48,6 @@ class AnatomyEncoder(nn.Module):
         )
 
     def forward(self, x: Float[Tensor, "B C D H W"]) -> Float[Tensor, "B OutDim"]:
-        """forward.
-
-        Args:
-            x (Float[Tensor, 'B C D H W']): Description.
-        Returns:
-            Float[Tensor, 'B OutDim']: Description.
-
-        forward method for AnatomyEncoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Float[Tensor, 'B OutDim']: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = self.act(self.bn_in(self.conv_in(x)))
         x = self.blocks(x)
         x = self.global_pool(x)
@@ -103,13 +69,6 @@ class PhysicsEncoder(nn.Module):
         out_dim: int = 64,
         base_filters: int = 16,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_dim (int): Description.
-            base_filters (int): Description.
-        """
         super().__init__()
         self.out_dim = out_dim
 
@@ -129,25 +88,6 @@ class PhysicsEncoder(nn.Module):
         self.fc = nn.Linear(base_filters * 4, out_dim)
 
     def forward(self, x: Float[Tensor, "B C D H W"]) -> Float[Tensor, "B OutDim"]:
-        """forward.
-
-        Args:
-            x (Float[Tensor, 'B C D H W']): Description.
-        Returns:
-            Float[Tensor, 'B OutDim']: Description.
-
-        forward method for PhysicsEncoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Float[Tensor, 'B OutDim']: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = self.features(x)
         x = x.flatten(1)
         x = self.fc(x)
@@ -164,13 +104,6 @@ class DisentangledEncoder(nn.Module):
         physics_dim: int = 64,
         in_channels: int = 1,
     ):
-        """__init__.
-
-        Args:
-            anatomy_dim (int): Description.
-            physics_dim (int): Description.
-            in_channels (int): Description.
-        """
         super().__init__()
         self.encoder_geo = AnatomyEncoder(in_channels, anatomy_dim)
         self.encoder_phy = PhysicsEncoder(in_channels, physics_dim)
@@ -184,20 +117,7 @@ class DisentangledEncoder(nn.Module):
             x: Input 3D volume.
 
         Returns:
-            Tuple of (z_geo, z_phy).
-
-        forward method for DisentangledEncoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[Float[Tensor, 'B D_geo'], Float[Tensor, 'B D_phy']]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Tuple of (z_geo, z_phy)."""
         z_geo = self.encoder_geo(x)
         z_phy = self.encoder_phy(x)
         return z_geo, z_phy

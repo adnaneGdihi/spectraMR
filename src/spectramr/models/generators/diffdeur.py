@@ -20,12 +20,6 @@ class ImplicitNeuralRepresentation(nn.Module):
     """Coordinate-based MLP for continuous image representation."""
 
     def __init__(self, hidden_dim: int = 256, num_layers: int = 4):
-        """__init__.
-
-        Args:
-            hidden_dim (int): Description.
-            num_layers (int): Description.
-        """
         super().__init__()
         self.net = nn.Sequential(
             nn.Linear(2, hidden_dim),  # 2D coordinates (x, y)
@@ -44,20 +38,7 @@ class ImplicitNeuralRepresentation(nn.Module):
             coords: [B, N, 2] coordinates in [-1, 1]
 
         Returns:
-            Intensity values [B, N, 1]
-
-        forward method for ImplicitNeuralRepresentation.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            coords (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Intensity values [B, N, 1]"""
         return self.net(coords)
 
 
@@ -73,13 +54,8 @@ class DiffDeuR(nn.Module, IGenerator):
         hidden_dim: int = 256,
         num_timesteps: int = DEFAULT_DIFFUSION_TIMESTEPS,
     ):
-        """__init__.
-
+        """
         Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            _prior_model_path (str): Description.
-            hidden_dim (int): Description.
             num_timesteps (int): Horizon the prior was trained on; SDS draws t from it.
         """
         super().__init__()
@@ -105,29 +81,12 @@ class DiffDeuR(nn.Module, IGenerator):
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "DiffDeuR"
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return sum(p.numel() for p in self.prior.parameters())
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         return input_shape
 
     def forward(self, x: torch.Tensor, timesteps: torch.Tensor = None) -> torch.Tensor:
@@ -139,21 +98,7 @@ class DiffDeuR(nn.Module, IGenerator):
 
         Args:
             x: Input tensor — noisy image for training, VLF image for inference.
-            timesteps: Diffusion timesteps (training mode only).
-
-        forward method for DiffDeuR.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            timesteps (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            timesteps: Diffusion timesteps (training mode only)."""
         if timesteps is not None:
             return self.prior(x, timesteps)
 

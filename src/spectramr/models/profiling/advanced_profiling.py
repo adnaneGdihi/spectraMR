@@ -6,7 +6,6 @@ Comprehensive performance profiling for spectraMR research including:
 - PyTorch profiler integration with NVTX markers
 - FLOP counting and parameter analysis
 - Memory usage tracking and optimization
-- Gradient checkpointing utilities
 - Sliding window inference for large volumes
 - Performance bottleneck identification
 
@@ -16,13 +15,14 @@ Date: August 2025
 
 import logging
 
+from spectramr.core.device_backend import memory_backend
+
 logger = logging.getLogger(__name__)
 
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from functools import wraps
 from typing import Any
 
 try:
@@ -34,7 +34,6 @@ import psutil
 import torch
 import torch.nn as nn
 from torch.profiler import ProfilerActivity, profile, record_function
-from torch.utils.checkpoint import checkpoint
 
 # Initialize issue tracker
 # init_issue_tracker(log_dir="logs", csv_filename="profiling_issues.csv")
@@ -65,12 +64,6 @@ class NVTXProfiler:
     """NVTX (NVIDIA Tools Extension) profiler for GPU tracing."""
 
     def __init__(self, enabled: bool = True, config: ProfilingConfig | None = None):
-        """__init__.
-
-        Args:
-            enabled (bool): Description.
-            config (Optional[ProfilingConfig]): Description.
-        """
         self.enabled = enabled and torch.cuda.is_available()
         self.config = config or ProfilingConfig()
 
@@ -107,11 +100,6 @@ class MemoryTracker:
     """Advanced memory tracking and analysis."""
 
     def __init__(self, config: ProfilingConfig):
-        """__init__.
-
-        Args:
-            config (ProfilingConfig): Description.
-        """
         self.config = config
         self.memory_history: list[dict[str, float]] = []
         self.peak_memory = 0.0
@@ -121,12 +109,13 @@ class MemoryTracker:
         stats = {}
 
         # GPU memory
-        if torch.cuda.is_available():
+        backend = memory_backend()
+        if backend is not None:
             stats.update(
                 {
-                    "gpu_allocated": torch.cuda.memory_allocated() / 1024**3,  # GB
-                    "gpu_reserved": torch.cuda.memory_reserved() / 1024**3,
-                    "gpu_max_allocated": torch.cuda.max_memory_allocated() / 1024**3,
+                    "gpu_allocated": backend.memory_allocated() / 1024**3,  # GB
+                    "gpu_reserved": backend.memory_reserved() / 1024**3,
+                    "gpu_max_allocated": backend.max_memory_allocated() / 1024**3,
                 }
             )
 
@@ -265,81 +254,6 @@ class FLOPProfiler:
             return {"error": str(e)}
 
 
-def _make_checkpointed_forward(orig_forward: Callable) -> Callable:
-    """Build a checkpointed ``forward`` that wraps ``orig_forward``.
-
-    Defined at module scope (not as an inline lambda inside the patch loop) so
-    each layer's own ``forward`` is bound once, by value, at factory-call time
-    — sidestepping Python's closure late-binding over the loop variable.
-
-    Uses the non-reentrant checkpoint variant: with reentrant checkpointing a
-    layer whose input tensor does not itself require grad (e.g. a stem conv fed
-    straight from the dataloader) silently produces ``None`` gradients, so the
-    layer never trains. ``use_reentrant=False`` keeps gradients flowing.
-    """
-
-    def checkpointed_forward(x: "torch.Tensor") -> "torch.Tensor":
-        def custom_forward(*inputs: "torch.Tensor") -> "torch.Tensor":
-            return orig_forward(*inputs)
-
-        return checkpoint(custom_forward, x, use_reentrant=False)
-
-    return checkpointed_forward
-
-
-class GradientCheckpointing:
-    """Utilities for gradient checkpointing to save memory."""
-
-    @staticmethod
-    def apply_checkpointing(model: nn.Module, checkpoint_ratio: float = 0.5):
-        """
-        Apply gradient checkpointing to model layers.
-
-        Args:
-            model: PyTorch model
-            checkpoint_ratio: Ratio of layers to checkpoint (0.0 to 1.0)
-        """
-        if not 0 <= checkpoint_ratio <= 1:
-            raise ValueError("checkpoint_ratio must be between 0 and 1")
-
-        # Get all modules that support checkpointing
-        checkpointable_modules = []
-        for name, module in model.named_modules():
-            if isinstance(module, (nn.Conv2d, nn.Linear, nn.BatchNorm2d)):
-                checkpointable_modules.append((name, module))
-
-        # Apply checkpointing to a subset
-        n_to_checkpoint = int(len(checkpointable_modules) * checkpoint_ratio)
-        modules_to_checkpoint = checkpointable_modules[:n_to_checkpoint]
-
-        logger.info(f"Applying gradient checkpointing to {len(modules_to_checkpoint)} layers")
-
-        for name, module in modules_to_checkpoint:
-            # Replace forward with a checkpointed wrapper. The factory binds
-            # ``module.forward`` per layer; assigning the lambda inline inside
-            # the loop instead would capture the loop variable by reference
-            # (Python closure late-binding) and collapse EVERY patched layer's
-            # forward onto the last module's — a network whose stem is
-            # ``Conv2d(1, C)`` then crashes with "expected input to have C
-            # channels, but got 1" the instant the stem runs the head's conv.
-            module.forward = _make_checkpointed_forward(module.forward)
-
-    @staticmethod
-    def create_checkpointed_function(func: Callable, *args, **kwargs) -> Callable:
-        """Create a checkpointed version of a function."""
-
-        @wraps(func)
-        def checkpointed_func(*inputs):
-            """checkpointed_func.
-
-            Returns:
-                Any: Description.
-            """
-            return checkpoint(func, *inputs, **kwargs)
-
-        return checkpointed_func
-
-
 class SlidingWindowInference:
     """Sliding window inference for large volume processing."""
 
@@ -474,11 +388,6 @@ class PerformanceProfiler:
     """Main performance profiling class."""
 
     def __init__(self, config: ProfilingConfig):
-        """__init__.
-
-        Args:
-            config (ProfilingConfig): Description.
-        """
         self.config = config
         self.nvtx_profiler = NVTXProfiler(config.enable_nvtx)
         self.memory_tracker = MemoryTracker(config) if config.track_memory else None
@@ -582,11 +491,6 @@ class PerformanceProfiler:
         loss = output.mean()
 
         def backward_fn():
-            """backward_fn.
-
-            Returns:
-                Any: Description.
-            """
             loss.backward()
 
         _, backward_metrics = self.profile_function(backward_fn)
@@ -660,9 +564,9 @@ class PerformanceProfiler:
             peak_memory = memory_report.get("peak_gpu_allocated", 0)
 
             # Check if memory usage is close to GPU limit
-            if torch.cuda.is_available():
-                gpu_props = torch.cuda.get_device_properties(0)
-                total_memory = gpu_props.total_memory / 1024**3
+            backend = memory_backend()
+            if backend is not None:
+                total_memory = backend.total_memory(0) / 1024**3
                 memory_utilization = peak_memory / total_memory
 
                 if memory_utilization > 0.9:
@@ -705,25 +609,6 @@ def profile_model_performance(
     report = profiler.stop_profiling()
 
     return {**metrics, **report}
-
-
-def apply_memory_optimizations(
-    model: nn.Module, checkpoint_ratio: float = 0.3, enable_cudnn_benchmark: bool = True
-):
-    """Apply memory optimizations to a model."""
-    logger.info("Applying memory optimizations...")
-
-    # Enable cuDNN benchmark for faster convolutions
-    if enable_cudnn_benchmark and torch.cuda.is_available():
-        torch.backends.cudnn.benchmark = True
-        logger.info("Enabled cuDNN benchmark")
-
-    # Apply gradient checkpointing
-    if checkpoint_ratio > 0:
-        GradientCheckpointing.apply_checkpointing(model, checkpoint_ratio)
-        logger.info(f"Applied gradient checkpointing with ratio {checkpoint_ratio}")
-
-    return model
 
 
 def create_sliding_window_inference(

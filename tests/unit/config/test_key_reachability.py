@@ -343,3 +343,42 @@ class TestAccessorMediatedReads:
         for key in (self.TOKENLESS, self.ALSO_LIVE, self.DEAD_SITES):
             assert is_key_reachable(key) == is_key_reachable(key, external_reads=None)
             assert is_key_reachable(key) == is_key_reachable(key, external_reads={})
+
+
+@pytest.fixture(scope="module")
+def planted_index(tmp_path_factory: pytest.TempPathFactory):
+    from spectramr.config.key_reachability_index import _collect_index
+    from tests.unit.config.test_key_reader_roots import plant_reader_tree
+
+    root = plant_reader_tree(tmp_path_factory.mktemp("reader_tree"))
+    return root, _collect_index(root), _collect_index(root, include_plugins=False)
+
+
+class TestFirstPartyPluginsAreReaders:
+    """Planted: a live read under ``plugins/*/src`` is reachable; tests and experiments are not."""
+
+    def _verdicts(self, index, monkeypatch: pytest.MonkeyPatch) -> dict[str, ReachabilityVerdict]:
+        from spectramr.config import key_reachability
+        from tests.unit.config.test_key_reader_roots import PLANTED
+
+        monkeypatch.setattr(key_reachability, "_index", lambda: index)
+        return {leaf: is_key_reachable(f"training.{leaf}") for leaf in PLANTED}
+
+    def test_each_planted_leaf_is_reachable_only_where_it_is_read(
+        self, planted_index, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from tests.unit.config.test_key_reader_roots import PLANTED
+
+        verdicts = self._verdicts(planted_index[1], monkeypatch)
+        assert {leaf: v.reachable for leaf, v in verdicts.items()} == PLANTED
+        assert verdicts["plugin_knob"].evidence is ReadEvidence.LIVE_READ
+        assert verdicts["plugin_knob"].sites == ("plugins/p/src/p/reader.py:2",)
+        for leaf in ("plugin_test_knob", "tests_knob", "experiments_knob", "dead_knob"):
+            assert verdicts[leaf].evidence is ReadEvidence.NO_READ_FOUND, leaf
+
+    def test_without_the_plugin_root_the_plugin_read_is_invisible(
+        self, planted_index, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Anti-vacuity: the plant turns red under the package-only scope."""
+        verdict = self._verdicts(planted_index[2], monkeypatch)["plugin_knob"]
+        assert verdict.evidence is ReadEvidence.NO_READ_FOUND

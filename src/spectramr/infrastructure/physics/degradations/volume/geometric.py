@@ -24,7 +24,7 @@ from spectramr.infrastructure.physics.degradations.volume.fields_maps import (
     check_volume,
     field_coords,
 )
-from spectramr.infrastructure.physics.digital_twin_simulator import _GNL_REFERENCE_GRID
+from spectramr.infrastructure.physics.digital_twin.image_geometry import _GNL_REFERENCE_GRID
 from spectramr.infrastructure.physics.per_sample_rng import per_sample_rand, per_sample_randn
 
 __all__ = [

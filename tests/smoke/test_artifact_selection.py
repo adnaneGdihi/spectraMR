@@ -2,13 +2,14 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
-import nibabel as nib
 import numpy as np
 
-from spectramr.data.datasets.preprocessed_dataset import PreprocessedMRIDataset
-from types import SimpleNamespace
+from spectramr.config.schemas.seeds import RunSeedsSchema
+from spectramr.data.plane.datasets.preprocessed import PreprocessedMRIDataset
+from tests.utils import nifti_fixture as nii
 
 
 class TestArtifactSelection(unittest.TestCase):
@@ -23,10 +24,10 @@ class TestArtifactSelection(unittest.TestCase):
         # Create dummy NIfTI files
         affine = np.eye(4)
         data = np.zeros((10, 10, 10), dtype=np.float32)
-        img = nib.Nifti1Image(data, affine)
+        img = nii.Nifti1Image(data, affine)
 
-        nib.save(img, self.root / "custom_input" / "sub-01.nii.gz")
-        nib.save(img, self.root / "custom_target" / "sub-01.nii.gz")
+        nii.save(img, self.root / "custom_input" / "sub-01.nii.gz")
+        nii.save(img, self.root / "custom_target" / "sub-01.nii.gz")
 
         # Create 'default' artifacts to prove we are NOT using them
         (self.root / "compressed_kspace").mkdir()
@@ -50,8 +51,8 @@ class TestArtifactSelection(unittest.TestCase):
         )
 
         # Check internal state
-        self.assertEqual(ds.input_artifact_override, "custom_input")
-        self.assertEqual(ds.target_artifact_override, "custom_target")
+        self.assertEqual(ds.input_artifact_override, "custom_input")  # ty: ignore[missing-attribute]
+        self.assertEqual(ds.target_artifact_override, "custom_target")  # ty: ignore[missing-attribute]
 
         # Check validation logic (should pass since files exist)
         # Check if samples were found
@@ -65,8 +66,8 @@ class TestArtifactSelection(unittest.TestCase):
         # Check that it actually loaded the correct files
         sample = ds[0]
         # Verify keys
-        self.assertIn("input", sample)
-        self.assertIn("target", sample)
+        assert "input" in sample
+        assert "target" in sample
 
         # Verify path
         input_image = sample["input"]
@@ -95,21 +96,16 @@ class TestArtifactSelection(unittest.TestCase):
 
         mock_config = DataConfigSchema(
             dataset_type="preprocessed",
-            data_root=str(self.root),
-            input_artifact="custom_input",
-            target_artifact="custom_target",
-            patch_size=(64, 64),
-            queue_length=10,
+            source={"root": str(self.root)},
+            sampling={"patch_size": (64, 64), "queue_length": 10, "samples_per_volume": 1},
+            loader={"batch_size": 4, "num_workers": 0, "pin_memory": False},
+            domain={"input_artifact": "custom_input", "target_artifact": "custom_target"},
             max_queue_length=10,
-            samples_per_volume=1,
-            batch_size=4,
-            num_workers=0,
-            pin_memory=False,
         )
 
         # We need to mock PreprocessedMRIDataset to check args passed
         with patch(
-            "spectramr.data.datasets.preprocessed_dataset.PreprocessedMRIDataset"
+            "spectramr.data.plane.datasets.preprocessed.PreprocessedMRIDataset"
         ) as MockDataset:
             # Set length to avoid DataLoader error
             MockDataset.return_value.__len__.return_value = 10
@@ -121,7 +117,11 @@ class TestArtifactSelection(unittest.TestCase):
             # The director reads `config.data.*`: BuilderContext expects a
             # TrainingSettings-shaped object, not a bare DataConfigSchema, so the
             # old call produced `data.data` and raised. Wrap it at the seam.
-            settings_like = SimpleNamespace(data=mock_config)
+            # The director seeds the M4Raw repetition pairing from `run.seed`.
+            # run.seeds is the real schema: SeedPlan reads its split and strict fields.
+            settings_like = SimpleNamespace(
+                data=mock_config, run=SimpleNamespace(seed=0, seeds=RunSeedsSchema())
+            )
             director = DataPipelineDirector(BuilderContext(config=settings_like))
             _ = director.build_dataloaders()
 

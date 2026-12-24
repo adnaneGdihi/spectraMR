@@ -113,6 +113,36 @@ class TestHFENLoss:
         loss_fn = create_loss("hfen")
         assert isinstance(loss_fn, HFENLoss)
 
-    def test_registry_alias_lookup(self):
-        loss_fn = create_loss("high_frequency_error_norm")
-        assert isinstance(loss_fn, HFENLoss)
+
+class TestHFENSeparableFilter:
+
+    @pytest.mark.parametrize("shape", [(2, 1, 32, 28), (2, 4, 24, 40), (1, 2, 9, 9)])
+    @pytest.mark.parametrize("sigma,kernel_size", [(1.5, 15), (0.8, 7), (3.0, 21)])
+    def test_matches_dense_log_convolution(self, shape, sigma, kernel_size):
+        torch.manual_seed(0)
+        loss_fn = HFENLoss(sigma=sigma, kernel_size=kernel_size)
+        x = torch.randn(*shape, requires_grad=True)
+        dense = torch.nn.functional.conv2d(
+            x, loss_fn.log_kernel.expand(shape[1], 1, -1, -1), padding=loss_fn.pad, groups=shape[1]
+        )
+        fast = loss_fn._apply_log(x)
+        assert torch.allclose(fast, dense, rtol=1e-4, atol=1e-6)
+        (g_dense,) = torch.autograd.grad(dense.square().sum(), x, retain_graph=True)
+        (g_fast,) = torch.autograd.grad(fast.square().sum(), x)
+        assert torch.allclose(g_fast, g_dense, rtol=1e-4, atol=1e-6)
+
+    def test_trailing_depth_axis_is_folded(self):
+        # Collation emits [B, C, H, W, D]; a single-slice volume must score as its 2-D slice.
+        torch.manual_seed(0)
+        pred, target = torch.rand(2, 1, 24, 20), torch.rand(2, 1, 24, 20)
+        loss_fn = HFENLoss()
+        assert torch.allclose(loss_fn(pred[..., None], target[..., None]), loss_fn(pred, target))
+        vol_p, vol_t = torch.rand(2, 1, 24, 20, 3), torch.rand(2, 1, 24, 20, 3)
+        per_slice = torch.stack([loss_fn(vol_p[..., d], vol_t[..., d]) for d in range(3)]).mean()
+        assert torch.allclose(loss_fn(vol_p, vol_t), per_slice)
+
+    def test_single_slice_depth_second_scores_as_its_slice(self):
+        torch.manual_seed(0)
+        pred, target = torch.rand(2, 1, 24, 20), torch.rand(2, 1, 24, 20)
+        loss_fn = HFENLoss()
+        assert torch.allclose(loss_fn(pred[:, :, None], target[:, :, None]), loss_fn(pred, target))

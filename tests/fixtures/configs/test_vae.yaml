@@ -5,16 +5,20 @@ checkpoint:
   save_interval: 10
 config_version: '5.0'
 data:
-  batch_size: 2
   dataset_type: synthetic
-  num_workers: 0
-  patch_size:
-  - 64
-  - 64
-  - 1
+  loader:
+    batch_size: 2
+    num_workers: 0
+  sampling:
+    patch_size:
+    - 64
+    - 64
+    - 1
 logging:
-  log_dir: ./tests/output/vae
-  log_interval: 1
+  sinks:
+    dir: ./tests/output/vae
+  intervals:
+    log: 1
 loss:
   latent:
     latent_loss_type: kl_divergence
@@ -36,16 +40,18 @@ model:
   model_type: vae
   out_channels: 1
   spatial_dims: 2
-  z_dim: 4
+  latent_dim: 4
 model_type: vae
 objectives:
   latent:
     beta_kl: 0.1
     lambda_kl: 0.1
 optimization:
-  learning_rate: 0.0001
-  optimizer_type: adamw
-  use_amp: false
+  optimizer:
+    type: adamw
+    learning_rate: 0.0001
+  precision:
+    enabled: false
 task: reconstruction
 training:
   device: cpu
@@ -57,8 +63,9 @@ training:
 training_mode: vae
 validation:
   enabled: true
-  eval_interval: 2
 
+  schedule:
+    interval_steps: 2
 workflow:
   regime: mri_structural
   task: reconstruction

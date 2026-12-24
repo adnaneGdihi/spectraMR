@@ -35,18 +35,6 @@ class _PrimaryCapsules(nn.Module):
         return scale * x
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward method for _PrimaryCapsules.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         B, _, H, W = x.shape
         h = self.conv(x)  # [B, N*D, H, W]
         h = h.reshape(B, self.num_capsules, self.capsule_dim, H, W)
@@ -73,18 +61,6 @@ class _RoutingCapsules(nn.Module):
         return scale * x
 
     def forward(self, u: torch.Tensor) -> torch.Tensor:
-        """forward method for _RoutingCapsules.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            u (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         # u: [BHW, in_caps, in_dim]
         N = u.shape[0]
         # Per-sample prediction vectors u_hat[n,i,j] = W[i,j] @ u[n,i] (Sabour 2017).
@@ -109,16 +85,16 @@ class CapsuleNetworkGenerator(IGenerator, nn.Module):
         self,
         in_channels: int = 2,
         out_channels: int = 2,
-        **kwargs: Any,
+        feature_dim: int = 32,
+        num_capsules: int = 8,
+        capsule_dim: int = 16,
+        routing_iterations: int = 3,
     ) -> None:
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
 
-        feature_dim: int = kwargs.get("feature_dim", 32)
-        num_capsules: int = kwargs.get("num_capsules", 8)
-        capsule_dim: int = kwargs.get("capsule_dim", 16)
-        routing_iters: int = kwargs.get("routing_iterations", 3)
+        routing_iters = routing_iterations
 
         # CNN encoder for initial features
         self.encoder = nn.Sequential(
@@ -151,18 +127,6 @@ class CapsuleNetworkGenerator(IGenerator, nn.Module):
         return "capsule_network"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for CapsuleNetworkGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         B, C, H, W = x.shape
         feat = self.encoder(x)
         primary, (_, pH, pW) = self.primary_caps(feat)  # [BHW, caps, dim]

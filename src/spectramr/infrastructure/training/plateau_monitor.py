@@ -10,7 +10,7 @@ It is the shared core behind two consumers:
   which *acts* on a plateau (reweighting / enabling / disabling a loss term).
 
 Before this module the plateau logic was reimplemented three times
-(``EarlyStoppingService``, ``TrainingState.check_early_stopping``, and inline in
+(``EarlyStoppingService``, the removed ``TrainingState``, and inline in
 ``PipelineMultiStageStrategy.on_epoch_end``) with divergent comparators. This is
 the single source of truth.
 

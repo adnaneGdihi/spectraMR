@@ -15,6 +15,9 @@ Pipeline (matches Spec §8.1)::
                             →  IFFT to image domain
                             →  loss
 
+The batch input and target arrive as images; k-space for the Hermitian + DC steps is rebuilt
+with ``fft2c``.
+
 This strategy is intentionally minimal: it composes the existing
 ``HilbertOrder``, ``MambaBlock``, FFT ops, and ``UnifiedReconstructionLossComputer``
 into the spec's Hermitian-projected DC-clamped pipeline. The model
@@ -36,10 +39,18 @@ from typing import Any, ClassVar
 
 import torch
 
-from spectramr.infrastructure.physics.fft_ops import ifft2c
+from spectramr.config.schemas.enums import LifecycleStage
+from spectramr.data.batch_types import read_batch_field
+from spectramr.infrastructure.physics.dc_settings import resolve_effective_dc
+from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
 from spectramr.infrastructure.physics.hermitian import enforce_hermitian
 from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
+    validation_prepared_input,
+)
+from spectramr.infrastructure.training.strategies.mixins.utils import interleave_complex_channels
+from spectramr.models.capabilities import StrategyCapabilities
 from spectramr.models.losses.computers import UnifiedReconstructionLossComputer
 
 
@@ -58,7 +69,15 @@ class HSSCStrategy(BaseTrainingStrategy):
     * Composite loss = complex k-space MSE + α · image-domain (1 − SSIM)
     """
 
+    capabilities = StrategyCapabilities(paradigm="hssc", lifecycle_stage=LifecycleStage.OBJECTIVE)
+
+    #: Validation is one ``generator(x)`` forward graded as an image, which this family runs.
+    inference_family: ClassVar[str | None] = "reconstruction"
+
     forwards_loss_components: ClassVar[bool] = True
+
+    #: ``UnifiedReconstructionLossComputer`` folds the declared image-loss list.
+    folds_image_losses: ClassVar[bool] = True
 
     def __init__(self, env=None, **kwargs: Any) -> None:
         super().__init__(env=env, **kwargs)
@@ -89,6 +108,79 @@ class HSSCStrategy(BaseTrainingStrategy):
         """Hard DC: trust observed k-space inside the mask, model elsewhere."""
         return torch.where(mask.bool(), k_obs, k_hat)
 
+    @staticmethod
+    def _as_complex(t: torch.Tensor, what: str) -> torch.Tensor:
+        """Complex view of an image tensor: complex stays, real-interleaved pairs are paired."""
+        if torch.is_complex(t):
+            return t
+        if t.shape[1] % 2:
+            msg = f"HSSC {what} has {t.shape[1]} real channels; need (real, imag) pairs."
+            raise ValueError(msg)
+        return torch.complex(t[:, 0::2], t[:, 1::2])
+
+    @staticmethod
+    def _require_mask(batch: Any) -> torch.Tensor:
+        mask = read_batch_field(batch, "mask")
+        if mask is None:
+            # The sampling mask is authoritative; inferring it from non-zero k-space would
+            # mislabel sampled-but-zero bins and corrupt the hard DC clamp.
+            msg = (
+                "HSSCStrategy requires an explicit k-space sampling mask on the batch "
+                "(batch['mask']); refusing to infer it from non-zero k-space entries."
+            )
+            raise ValueError(msg)
+        return mask
+
+    @property
+    def _dc_enabled(self) -> bool:
+        """Whether the arm's declared ``physics.data_consistency`` applies the clamp."""
+        return resolve_effective_dc(self.config).enabled
+
+    def _measurement(self, input_batch: torch.Tensor, batch: Any) -> torch.Tensor:
+        """The batch's measured k-space, else ``fft2c`` of the zero-filled input (equal on the mask)."""
+        measured = read_batch_field(batch, "measured_kspace")
+        if measured is None:
+            return fft2c(self._as_complex(input_batch, "input"))
+        measured = self._as_complex(measured.to(input_batch.device), "measured_kspace")
+        expected = (input_batch.shape[0], input_batch.shape[1] // 2, *input_batch.shape[2:])
+        if tuple(measured.shape) != expected:
+            msg = f"HSSC measured_kspace {tuple(measured.shape)} does not match the input {tuple(input_batch.shape)}."
+            raise ValueError(msg)
+        return measured
+
+    def _reconstruct(self, input_batch: torch.Tensor, batch: Any) -> torch.Tensor:
+        """Generator + Hermitian projection + (declared) hard DC, as a real-interleaved image."""
+        pred = self.env.generator(input_batch)
+        k_hat = self._hermitian_project(fft2c(self._as_complex(pred, "prediction")))
+        if self._dc_enabled:
+            mask = self._require_mask(batch).to(input_batch.device)
+            k_hat = self._data_consistency(k_hat, self._measurement(input_batch, batch), mask)
+        return interleave_complex_channels(ifft2c(k_hat))
+
+    @torch.no_grad()
+    def validation_step(
+        self,
+        input_batch: torch.Tensor,
+        target_batch: torch.Tensor,
+        *,
+        batch_data: Any = None,
+        **kwargs: Any,
+    ) -> dict[str, float]:
+        """Grade the same Hermitian + DC reconstruction training optimises, against the image target."""
+        if not self.validation_metrics_computer.get_metric_names():
+            return {}
+        if self._dc_enabled:
+            self._require_mask(batch_data)
+        self.env.generator.eval()
+        input_batch = input_batch.to(self.device, non_blocking=True)
+        target_batch = target_batch.to(self.device, non_blocking=True)
+        input_batch = validation_prepared_input(self, input_batch)
+        input_batch, target_batch = self._validation_chained_pair(input_batch, target_batch)
+        output = self._reconstruct(input_batch, batch_data)
+        metrics = self._score_validation_output(output, self._ensure_image_domain_target(target_batch))
+        self.env.generator.train()
+        return metrics
+
     def _compute_losses_impl(
         self,
         input_batch: torch.Tensor,
@@ -97,67 +189,10 @@ class HSSCStrategy(BaseTrainingStrategy):
         **kwargs: Any,
     ) -> dict[str, torch.Tensor]:
         """Run the HSSC forward + DC + Hermitian + loss."""
-        generator = self.env.generator
-
-        # Treat input_batch as observed (masked) k-space; target as fully sampled.
-        # The dataset is responsible for delivering complex tensors, but we
-        # tolerate real-stacked even-channel inputs by re-pairing here for
-        # the Hermitian + DC steps below (CLAUDE.md: no raw FFT).
-        is_complex_in = torch.is_complex(input_batch)
-        if not is_complex_in and input_batch.shape[1] % 2 == 0:
-            ev = input_batch[:, 0::2]
-            od = input_batch[:, 1::2]
-            k_obs = torch.complex(ev, od)
-        else:
-            k_obs = input_batch
-        # The sampling mask lives on the batch (TrainingBatch.mask / metadata),
-        # NOT as a top-level kwarg — the training loop only forwards
-        # ``batch=``/``iteration=``/``batch_data=``/``scaler=`` into
-        # ``_compute_losses``. Reading ``kwargs['mask']`` (the old code) always
-        # found None and raised at step 1, so no HSSC arm could run.
-        batch = kwargs.get("batch")
-        mask = batch.get("mask") if batch is not None else None
-        if mask is None:
-            # No silent fallback: inferring the sampling mask from non-zero
-            # k-space entries (the old "safe fallback") mislabels
-            # genuinely-sampled-but-zero bins as unobserved and corrupts the
-            # DC clamp this strategy is built around (pitfalls #9/#10). The
-            # sampling mask is authoritative and must be threaded through the
-            # batch by the data pipeline.
-            msg = (
-                "HSSCStrategy requires an explicit k-space sampling mask on the "
-                "batch (batch['mask']); refusing to infer it from non-zero "
-                "k-space entries, which would silently mislabel sampled-but-zero "
-                "bins and corrupt the hard data-consistency clamp. Thread the "
-                "sampling mask through the DataPipelineDirector batch."
-            )
-            raise ValueError(msg)
-
-        # Forward: model returns the same shape as input (k-space prediction)
-        pred = generator(input_batch)
-
-        if not torch.is_complex(pred) and pred.shape[1] % 2 == 0:
-            ev = pred[:, 0::2]
-            od = pred[:, 1::2]
-            k_hat = torch.complex(ev, od)
-        else:
-            k_hat = pred
-
-        # Hermitian projection + DC clamp (Spec §8.3)
-        k_hat = self._hermitian_project(k_hat)
-        k_hat = self._data_consistency(k_hat, k_obs, mask)
-
-        # Image-domain reconstruction for the SSIM term
-        x_hat = ifft2c(k_hat)
-        x_gt = ifft2c(target_batch) if torch.is_complex(target_batch) else target_batch
-
-        # Convert back to real-stacked layout for the unified loss computer
-        # (the existing computer expects real tensors)
-        if torch.is_complex(x_hat):
-            x_hat_r = torch.cat([x_hat.real, x_hat.imag], dim=1)
-            x_gt_r = torch.cat([x_gt.real, x_gt.imag], dim=1) if torch.is_complex(x_gt) else x_gt
-        else:
-            x_hat_r, x_gt_r = x_hat, x_gt
+        # The base input preparation delivers an IMAGE (ifft2c applied); the loader's target is
+        # still k-space, so it is brought to the image domain here (interleaved layout).
+        x_hat_r = self._reconstruct(input_batch, kwargs.get("batch"))
+        x_gt_r = interleave_complex_channels(self._ensure_image_domain_target(target_batch))
 
         env_losses = (self.env.losses or {}) if self.env else {}
         loss_output = self.loss_computer.compute(

@@ -21,24 +21,29 @@ import torch
 
 from spectramr.infrastructure.services.device_manager import DeviceManager
 
-
 # ---------------------------------------------------------------------------
 # Construction
 # ---------------------------------------------------------------------------
 
 
-def test_default_construction_auto_detects() -> None:
-    """No explicit preference → auto-detect (CUDA if available, else CPU).
+def test_default_construction_follows_the_accelerated_run_contract(monkeypatch) -> None:
+    """No preference → the SSOT picks: the accelerator when there is one, a raise when not.
 
-    Documented behaviour: ``preferred_device=None`` is the only ambiguous
-    input and means "auto-detect"; the manager picks cuda when CUDA is
-    visible to PyTorch and falls back to cpu otherwise. (Explicitly
-    requesting a device is the path that raises — see
-    ``test_cuda_unavailable_raises``.)
+    ``preferred_device=None`` used to fall back to CPU quietly; CPU now needs the caller
+    (``preferred_device="cpu"``) or ``FORCE_CPU=true`` to ask for it.
     """
-    manager = DeviceManager()
-    expected = "cuda" if torch.cuda.is_available() else "cpu"
-    assert manager.get_device().type == expected
+    from spectramr.core.compute_device import AcceleratorRequiredError
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: False, raising=False)
+    monkeypatch.delenv("FORCE_CPU", raising=False)
+    with pytest.raises(AcceleratorRequiredError):
+        DeviceManager()
+    monkeypatch.setenv("FORCE_CPU", "true")
+    assert DeviceManager().get_device().type == "cpu"
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.delenv("FORCE_CPU")
+    assert DeviceManager().get_device().type == "cuda"
 
 
 def test_explicit_cpu_preference() -> None:
@@ -47,58 +52,67 @@ def test_explicit_cpu_preference() -> None:
     assert manager.get_device().type == "cpu"
 
 
-def test_cuda_preference_falls_back_when_unavailable() -> None:
-    """When CUDA isn't available, the manager silently falls back to CPU."""
-    if torch.cuda.is_available():
-        pytest.skip("Test only meaningful when CUDA is unavailable")
-    manager = DeviceManager(preferred_device="cuda")
-    assert manager.get_device().type == "cpu"
-
-
 # ---------------------------------------------------------------------------
-# is_cuda_available + list_devices
+# is_cuda_available
 # ---------------------------------------------------------------------------
 
 
 def test_is_cuda_available_matches_torch() -> None:
     """``is_cuda_available`` mirrors ``torch.cuda.is_available``."""
-    manager = DeviceManager()
+    manager = DeviceManager(preferred_device="cpu")
     assert manager.is_cuda_available() is torch.cuda.is_available()
 
 
-def test_list_devices_always_includes_cpu() -> None:
-    """CPU is always in the listing (whether or not CUDA is present)."""
-    manager = DeviceManager()
-    devices = manager.list_devices()
-    assert "cpu" in devices
-
-
 # ---------------------------------------------------------------------------
-# set_device
+# the device is decided once, by the accelerated-run contract
 # ---------------------------------------------------------------------------
 
 
-def test_set_device_to_cpu_succeeds() -> None:
-    """``set_device('cpu')`` is always allowed."""
-    manager = DeviceManager()
-    manager.set_device("cpu")
-    assert manager.get_device().type == "cpu"
+@pytest.fixture
+def no_accelerator(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: False)
+    monkeypatch.delenv("FORCE_CPU", raising=False)
 
 
-def test_set_device_unknown_string_raises() -> None:
-    """Unknown device string → ``ValueError``."""
-    manager = DeviceManager()
-    with pytest.raises(ValueError, match="Unsupported device"):
-        manager.set_device("tpu")
+def test_a_cuda_request_without_cuda_raises_and_never_becomes_cpu(no_accelerator) -> None:
+    from spectramr.core.compute_device import AcceleratorRequiredError
+
+    with pytest.raises(AcceleratorRequiredError, match="CUDA is not available"):
+        DeviceManager(preferred_device="cuda")
 
 
-def test_set_device_cuda_without_availability_raises() -> None:
-    """Requesting CUDA when unavailable → ``RuntimeError``."""
-    if torch.cuda.is_available():
-        pytest.skip("Test only meaningful without CUDA")
-    manager = DeviceManager()
-    with pytest.raises(RuntimeError, match="CUDA is not available"):
-        manager.set_device("cuda")
+def test_auto_without_an_accelerator_raises_unless_cpu_was_dictated(
+    no_accelerator, monkeypatch
+) -> None:
+    from spectramr.core.compute_device import AcceleratorRequiredError
+
+    with pytest.raises(AcceleratorRequiredError):
+        DeviceManager(preferred_device="auto")
+    monkeypatch.setenv("FORCE_CPU", "true")
+    assert DeviceManager(preferred_device="auto").get_device().type == "cpu"
+
+
+def test_an_unknown_device_string_raises_value_error() -> None:
+    with pytest.raises(ValueError, match="unrecognized"):
+        DeviceManager(preferred_device="tpu")
+
+
+def test_a_cuda_index_beyond_the_visible_devices_raises(monkeypatch) -> None:
+    from spectramr.core.compute_device import AcceleratorRequiredError
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    assert DeviceManager(preferred_device="cuda:1").get_device() == torch.device("cuda:1")
+    with pytest.raises(AcceleratorRequiredError, match=r"2 CUDA device\(s\)"):
+        DeviceManager(preferred_device="cuda:2")
+
+
+def test_the_device_is_not_mutable_after_construction() -> None:
+    """``set_device`` and ``list_devices`` were deleted: one decision, made once."""
+    manager = DeviceManager(preferred_device="cpu")
+    assert not hasattr(manager, "set_device")
+    assert not hasattr(manager, "list_devices")
 
 
 # ---------------------------------------------------------------------------
@@ -113,3 +127,19 @@ def test_move_tensor_to_device() -> None:
     moved = manager.move_to_device(tensor)
     assert moved.device.type == "cpu"
     assert torch.equal(moved, tensor)
+
+
+def test_a_run_that_resolved_its_device_names_its_own_pipeline(monkeypatch) -> None:
+    """bootstrap passes its pipeline, so the contract's messages never say ``train`` for an infer run."""
+    seen: list[str] = []
+    from spectramr.core.compute_device import resolve_torch_device as real
+
+    def spy(spec, *, pipeline, source):
+        seen.append(pipeline)
+        return real(spec, pipeline=pipeline, source=source)
+
+    monkeypatch.setattr(
+        "spectramr.infrastructure.services.device_manager.resolve_torch_device", spy
+    )
+    DeviceManager(preferred_device="cpu", pipeline="infer")
+    assert seen == ["infer"]

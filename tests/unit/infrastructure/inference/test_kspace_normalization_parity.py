@@ -16,15 +16,16 @@ See ``docs/kspace_normalization_ssot.rst``.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 import torch
 import torch.nn as nn
 
-from spectramr.data.transforms.normalization import (
-    denormalize_kspace_robust,
-    kspace_image_domain_scale,
+from spectramr.data.normalization.kspace_robust import (
     normalize_kspace_robust,
 )
+from spectramr.data.normalization.kspace_scale import kspace_image_domain_scale
 from spectramr.infrastructure.physics.fft_ops import fft2c
 
 # The exp_11 kspace_filling attention-shootout settings.
@@ -33,6 +34,8 @@ ARM_DATA_CFG = {
     "kspace_percentile": 0.95,
     "log_scaling": True,
     "kspace_scale_domain": "image",
+    # Predict measures on the input, so the arm declares the reference training measured.
+    "kspace_scale_reference": "input",
     # Legacy IMAGE-normalization block. Inert for training; the inference
     # strategies used to key off it. Left set to a DIFFERENT percentile on
     # purpose so a regression to the old resolver is visible.
@@ -65,38 +68,72 @@ class _IdentityModel(nn.Module):
         return x
 
 
-def _cold_strategy(cfg: dict):
+#: ARM_DATA_CFG in the nested ``data.processing`` spelling the run config carries.
+ARM_PROCESSING = {
+    "enable_kspace_normalization": True,
+    "kspace_percentile": 0.95,
+    "enable_log_scaling": True,
+    "kspace_scale_domain": "image",
+    "kspace_scale_reference": "input",
+    "normalization_kwargs": {"percentile": 0.99, "clamp": False},
+}
+
+
+def _cold_data(**overrides) -> dict:
+    from spectramr.config.schemas.data.processing import DataProcessingConfigSchema
+
+    processing = DataProcessingConfigSchema(**{**ARM_PROCESSING, **overrides}).model_dump()
+    return {"dataset_type": "kspace", "coils": {"processing_mode": "none"}, "processing": processing}
+
+
+def _cold_strategy(data: dict | None = None, units: str = "none"):
+    """``units`` other than ``none`` is a noise-unit network, where a measured scale cancels."""
     from spectramr.infrastructure.inference.cold_diffusion_inference_strategy import (
         ColdDiffusionInferenceStrategy,
     )
 
     return ColdDiffusionInferenceStrategy(
-        model=_IdentityModel(), device=torch.device("cpu"), config={"data": cfg}
+        model=_IdentityModel(),
+        device=torch.device("cpu"),
+        config={
+            "data": data or _cold_data(),
+            "model": {"model_kwargs": {"network_kspace_units": units}},
+        },
     )
 
 
-def test_cold_diffusion_preprocess_matches_training_normalization():
-    """The tensor handed to the network must be the tensor training produced.
+def test_cold_diffusion_resolves_the_spec_training_used():
+    """Percentile 0.95, image domain and log1p: the training knobs, not normalization_kwargs."""
+    spec = _cold_strategy().kspace_norm
+    assert (spec.enabled, spec.percentile, spec.log_scaling, spec.scale_domain) == (
+        True,
+        0.95,
+        True,
+        "image",
+    )
 
-    Fails on the old resolver three ways at once: percentile 0.99 instead of
-    0.95, the scale measured on |k| instead of the image domain, and no log1p.
-    """
+
+def test_cold_diffusion_does_not_normalize_the_loader_input_a_second_time(monkeypatch):
+    """The loader-normalized input reaches the model bit for bit; nothing normalizes it again."""
+    from spectramr.data.normalization.kspace_spec import KSpaceNormalizationSpec
+
     x = _multicoil_kspace()
-    expected, _ = _training_normalization(x)
+    normed, scale = _training_normalization(x)
+    calls = []
+    monkeypatch.setattr(KSpaceNormalizationSpec, "normalize", lambda *a, **k: calls.append(1))
 
-    got = _cold_strategy(ARM_DATA_CFG).preprocess_input(x.clone())
+    got = _cold_strategy().preprocess_input(normed.clone(), kspace_scale=scale.reshape(1))
 
-    assert torch.allclose(
-        got, expected, rtol=1e-4, atol=1e-6
-    ), "inference normalization diverges from training normalization"
+    assert torch.equal(got, normed) and calls == []
 
 
 def test_cold_diffusion_round_trip_recovers_physical_kspace():
     """Denormalizing the network's output must undo BOTH the log and the scale."""
-    strategy = _cold_strategy(ARM_DATA_CFG)
+    strategy = _cold_strategy()
     x = _multicoil_kspace()
+    normed, scale = _training_normalization(x)
 
-    normed = strategy.preprocess_input(x.clone())
+    strategy.preprocess_input(normed.clone(), kspace_scale=scale.reshape(1))
     restored = strategy.denormalize_kspace(normed)
 
     assert torch.allclose(
@@ -111,14 +148,14 @@ def test_scale_uses_all_coils_not_just_the_first():
     real/imag — so an 8-channel 4-coil arm derived its entire scale from one
     coil. Scaling the other coils must therefore move the scale.
     """
-    strategy = _cold_strategy(ARM_DATA_CFG)
+    spec = _cold_strategy().kspace_norm
     x = _multicoil_kspace(coils=4)
 
     boosted = x.clone()
     boosted[:, 2:] *= 8.0  # leave coil 0 (channels 0,1) untouched
 
-    s_ref = strategy.compute_kspace_scale(x)
-    s_boost = strategy.compute_kspace_scale(boosted)
+    s_ref = spec.compute_scale(x, channel_dim=1, reference="input")
+    s_boost = spec.compute_scale(boosted, channel_dim=1, reference="input")
 
     assert not torch.allclose(
         s_ref, s_boost, rtol=1e-3
@@ -126,10 +163,12 @@ def test_scale_uses_all_coils_not_just_the_first():
 
 
 def test_no_normalization_when_flag_is_off():
-    """``normalize_kspace: false`` must leave the tensor untouched."""
-    cfg = dict(ARM_DATA_CFG, normalize_kspace=False)
+    """``enable_kspace_normalization: false`` leaves the tensor and the output untouched."""
+    data = _cold_data(enable_kspace_normalization=False, normalization_kwargs={})
+    strategy = _cold_strategy(data)
     x = _multicoil_kspace()
-    assert torch.allclose(_cold_strategy(cfg).preprocess_input(x.clone()), x)
+    assert torch.equal(strategy.preprocess_input(x.clone()), x)
+    assert torch.equal(strategy.denormalize_kspace(x), x)
 
 
 @pytest.mark.parametrize("domain", ["kspace", "image"])
@@ -139,13 +178,14 @@ def test_diffusion_strategy_round_trip(domain):
         DiffusionInferenceStrategy,
     )
 
-    cfg = dict(ARM_DATA_CFG, kspace_scale_domain=domain)
     strategy = DiffusionInferenceStrategy(
-        model=_IdentityModel(), device=torch.device("cpu"), config={"data": cfg}
+        model=_IdentityModel(),
+        device=torch.device("cpu"),
+        config={"data": _cold_data(kspace_scale_domain=domain)},
     )
     x = _multicoil_kspace()
 
-    normed, scale = strategy.kspace_norm.normalize(x, channel_dim=1)
+    normed, scale = strategy.kspace_norm.normalize(x, channel_dim=1, reference="input")
     restored = strategy.kspace_norm.denormalize(normed, scale, channel_dim=1)
 
     assert torch.allclose(restored, x, rtol=1e-3, atol=1e-4 * x.abs().max())
@@ -153,7 +193,7 @@ def test_diffusion_strategy_round_trip(domain):
 
 def test_spec_reads_training_knobs_not_the_legacy_block():
     """The resolver must key off kspace_percentile, never normalization_kwargs."""
-    from spectramr.data.transforms.normalization import KSpaceNormalizationSpec
+    from spectramr.data.normalization.kspace_spec import KSpaceNormalizationSpec
 
     spec = KSpaceNormalizationSpec.from_data_config(ARM_DATA_CFG)
     assert spec.enabled is True
@@ -164,7 +204,7 @@ def test_spec_reads_training_knobs_not_the_legacy_block():
 
 def test_spec_rejects_unknown_scale_domain():
     """Closed set — a typo must raise, not silently pick a domain."""
-    from spectramr.data.transforms.normalization import KSpaceNormalizationSpec
+    from spectramr.data.normalization.kspace_spec import KSpaceNormalizationSpec
 
     with pytest.raises(ValueError, match="scale_domain"):
         KSpaceNormalizationSpec.from_data_config(
@@ -172,41 +212,58 @@ def test_spec_rejects_unknown_scale_domain():
         )
 
 
-def test_the_volume_scale_does_not_depend_on_the_batch_size():
-    """Training measures one scale per volume; predict measured one per batch.
-
-    Normalising a 4-slice volume in batches of 1 and of 2 with the volume's scale gives
-    the slices the full-volume normalisation. Planted: the per-batch scale does not.
-    """
-    strategy = _cold_strategy(ARM_DATA_CFG)
+def test_the_inverse_takes_each_row_its_own_loader_scale_in_any_chunking():
+    """Rows of one batch carry their own scale; chunking the batch does not change the inverse."""
+    strategy = _cold_strategy()
     volume = _multicoil_kspace(batch=4)
-    volume[2:] *= 5.0  # slices of one volume at different intensities
-    scale = strategy.volume_kspace_scale(volume, per_slice=False)
-    assert scale.shape == (4,) and torch.all(scale == scale[0])
+    volume[2:] *= 5.0
+    scales = torch.stack(
+        [strategy.kspace_norm.compute_scale(v, channel_dim=0, reference="input") for v in volume]
+    ).reshape(-1)
+    normed = torch.cat(
+        [strategy.kspace_norm.normalize(v[None], scale=s, channel_dim=1, reference="input")[0]
+         for v, s in zip(volume, scales, strict=True)]
+    )
 
-    full = strategy.preprocess_input(volume.clone(), kspace_scale=scale)
+    strategy.preprocess_input(normed, kspace_scale=scales)
+    full = strategy.denormalize_kspace(normed)
     for size in (1, 2):
-        parts = [
-            strategy.preprocess_input(volume[i : i + size].clone(), kspace_scale=scale[i : i + size])
-            for i in range(0, 4, size)
-        ]
+        parts = []
+        for i in range(0, 4, size):
+            strategy.preprocess_input(normed[i : i + size], kspace_scale=scales[i : i + size])
+            parts.append(strategy.denormalize_kspace(normed[i : i + size]))
         torch.testing.assert_close(torch.cat(parts), full)
-    per_batch = torch.cat([strategy.preprocess_input(volume[i : i + 2].clone()) for i in (0, 2)])
-    assert not torch.allclose(per_batch, full)
+    assert torch.allclose(full, volume, rtol=1e-3, atol=1e-4 * volume.abs().max())
 
 
-def test_a_slice_level_arm_gets_one_scale_per_slice():
-    strategy = _cold_strategy(ARM_DATA_CFG)
-    volume = _multicoil_kspace(batch=3)
-    volume[1] *= 4.0
-    scale = strategy.volume_kspace_scale(volume, per_slice=True)
-    assert scale[1] == pytest.approx(4.0 * scale[0], rel=1e-2)
+@pytest.mark.parametrize("units", ["none", "noise_log1p"])
+def test_an_unsupplied_loader_scale_is_refused(units):
+    """The strategy never measures a scale of its own, on any network or scale domain."""
+    with pytest.raises(ValueError, match="pass the batch's kspace_scale"):
+        _cold_strategy(units=units).preprocess_input(_multicoil_kspace())
 
 
-def test_the_volume_scale_round_trips_through_denormalize():
-    strategy = _cold_strategy(ARM_DATA_CFG)
-    volume = _multicoil_kspace(batch=2)
-    scale = strategy.volume_kspace_scale(volume, per_slice=False)
-    normed = strategy.preprocess_input(volume.clone(), kspace_scale=scale)
-    restored = strategy.denormalize_kspace(normed)
-    assert torch.allclose(restored, volume, rtol=1e-3, atol=1e-4 * volume.abs().max())
+_COHORT = Path(__file__).resolve().parents[4] / "experiments" / "inprogress" / "kspace_filling"
+
+
+@pytest.mark.parametrize(
+    "arm",
+    [
+        "relaunch_c0/experiment_11_c0.yaml",
+        "coil_agnostic/experiment_11_c0_coil_agnostic.yaml",
+        "phase5_transformers/experiment_11_c5.yaml",
+    ],
+)
+def test_a_cohort_arm_inverts_with_the_spec_its_loader_normalized_with(arm):
+    """The strategy's spec, read off the dumped run config, is the val chain's."""
+    from spectramr.config.settings import TrainingSettings
+    from spectramr.data.chain.chain_config_reader import chain_config_from_settings
+    from spectramr.infrastructure.inference.cold_diffusion_inference_strategy import (
+        ColdDiffusionInferenceStrategy,
+    )
+
+    settings = TrainingSettings.from_yaml(str(_COHORT / arm))
+    strategy = ColdDiffusionInferenceStrategy(
+        model=_IdentityModel(), device=torch.device("cpu"), config=settings.model_dump()
+    )
+    assert strategy.kspace_norm == chain_config_from_settings(settings).normalization.kspace

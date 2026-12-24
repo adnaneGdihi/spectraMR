@@ -88,7 +88,7 @@ def _parse_stage_2(block: Mapping[str, Any] | None, kspace_filter: str) -> bool:
     return True
 
 
-@register_model(name="cascaded_diffusion", training_mode="cascaded_diffusion", strict_kwargs=True)
+@register_model(name="cascaded_diffusion", training_mode="cascaded_diffusion")
 class CascadedDiffusionGenerator(nn.Module, IGenerator):
     """Stage-1 low-band and stage-2 high-band residual x0-denoisers."""
 
@@ -97,7 +97,7 @@ class CascadedDiffusionGenerator(nn.Module, IGenerator):
         in_channels: int = 1,
         out_channels: int = 1,
         features: tuple[int, ...] | list[int] = (32, 64, 128, 256),
-        time_dim: int = 256,
+        time_embedding_dim: int = 256,
         stage_1: Mapping[str, Any] | None = None,
         stage_2: Mapping[str, Any] | None = None,
     ) -> None:
@@ -118,7 +118,7 @@ class CascadedDiffusionGenerator(nn.Module, IGenerator):
                     out_channels=self.out_channels,
                     features=widths,
                     depth=len(widths) - 1,
-                    time_dim=int(time_dim),
+                    time_dim=int(time_embedding_dim),
                 )
             )
 

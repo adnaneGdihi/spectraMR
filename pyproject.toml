@@ -33,8 +33,8 @@ dependencies = [
   # FLOOR = 2.8, held by ONE reason since the index moved to cu126 (2026-08-31):
   #   - it is the highest torch floor any dependency actually DECLARES: `monai
   #     1.6.1` requires `torch>=2.8.0`. Every other declaration in the installed
-  #     set is lower (diffusers >=2.6, transformers >=2.5, bitsandbytes >=2.4,
-  #     torchio >=1.9), so 2.8 is where this graph already sits.
+  #     set is lower (diffusers >=2.6, transformers >=2.5, bitsandbytes >=2.4),
+  #     so 2.8 is where this graph already sits.
   # The second reason this floor used to have -- "oldest torch on the index" --
   # LAPSED when the pin moved from cu129 to cu126: cu126 carries 2.6.0 through
   # 2.13.0 (listing read 2026-08-31), so the index no longer holds any floor. Only
@@ -48,11 +48,14 @@ dependencies = [
   "numpy>=2.0",
   "pydantic>=2.13",
   "pydantic-settings>=2.14",
+  # `deprecated` marks backward-compatibility paths for type checkers (PEP 702;
+  # `warnings.deprecated` needs Python 3.13). Already required by pydantic.
+  "typing-extensions>=4.5",
   "pillow>=12",
   "pyyaml>=6",
-  "h5py>=3.16",
   "tqdm>=4.67",
   "scipy>=1.17",
+  "spectramr-io==0.1.0",
   "pandas>=2.3",
   "openpyxl>=3.1",
   "jaxtyping>=0.3",
@@ -86,11 +89,8 @@ dependencies = [
   # accident. Pure-wheel and already in torch's ecosystem, so declaring it costs
   # nothing and removes an accident.
   "safetensors>=0.4",
-  # Memory telemetry — imported unconditionally by
-  # infrastructure/services/memory_optimization_service.py, which bootstrap.py
-  # loads for EVERY training command (train/sanity/ablation/campaign). Was an
-  # undeclared hard import that crashed on any env without psutil incidentally
-  # present (cluster .pip, 2026-05-29). Core, not optional.
+  # Host memory and CPU topology: core/memory_budget.py (the host budget under a
+  # dictated CPU run) and core/resources.py. Core, not optional.
   "psutil>=7.2",
   # Perceptual / distribution validation metrics — LPIPS/FID/KID/MS-SSIM/UQI in
   # core/metrics/evaluation_metrics.py, imported at module top-level. Undeclared
@@ -113,7 +113,7 @@ dependencies = [
   # modules that `populate_model_registry()` loads eagerly:
   #   models/losses/perceptual_loss.py      `from torchvision import models`
   #   models/losses/gan_loss_library.py     `from torchvision import models`
-  #   infrastructure/training/strategies/diffusion.py
+  #   infrastructure/training/strategies/diffusion/strategy.py
   #                                         `from torchvision.utils import save_image`
   # CLAUDE.md makes that populate call mandatory and load-bearing, so a core
   # install could not build its own registry. Invisible because `.[dev]` pulls
@@ -189,12 +189,21 @@ dependencies = [
 # import it and it was declared in no group at all, so `.[mri]` could not read
 # a DICOM series — the one input format the extra's name promises.
 mri = [
-  "torchio>=1.2",
+  "h5py>=3.16",
   "monai>=1.6.1",
   "nibabel>=5.4",
-  "torchkbnufft>=1.5",
   "pydicom>=3.0",
 ]
+
+# EXCLUDED FROM `all`: a test-only reference; the differential tests compare the native NUFFT
+# with torchkbnufft on live inputs. Nothing under `src/` imports it; `dev` carries it.
+oracle = [
+  "torchkbnufft>=1.5",
+]
+
+# SimpleITK: rigid/demons registration of repeat sessions and the hardware-warp pose-set
+# builder, both offline tools; they raise when it is absent.
+eda = ["SimpleITK>=2.3"]
 
 # Pretrained Stable-Diffusion VAE backbone for the latent diffusion generator
 # (model_kwargs.vae_backbone: sd → spectramr.models.generators.pretrained_vae_adapter).
@@ -218,6 +227,21 @@ viz = [
 ]
 
 hpo = ["optuna>=4.8"]
+
+# ONNX export (`spectramr export`) and its CPU verification: onnx + onnxscript back
+# torch.onnx.export(dynamo=True); onnxruntime runs the exported graph. Each is imported under
+# its own HAVE_<X> flag in exports/_optional.py. Pure Python, so it rides in `all` (and hence
+# `dev`), which is what makes the real-export test run for contributors.
+export = [
+  "onnx>=1.17",
+  "onnxscript>=0.2",
+  "onnxruntime>=1.20",
+]
+
+# Laptop-side run tracking: `spectramr report --sync-mlflow` loads downloaded run trees into a
+# local MLflow store.
+# EXCLUDED FROM `all`: it brings a Flask server stack no cluster lane needs.
+tracking = ["mlflow>=3.18"]
 
 # Closed-form perceptual IQA metrics (HaarPSI, MDSI, VSI, DSS, MS-GMSD) used by
 # the sim2rank metric sweep, plus the VIF/FSIM pair in
@@ -325,15 +349,6 @@ registration = ["antspyx==0.5.3"]
 # bootstrap a Julia runtime, but on FIRST USE, not at install — a runtime cost
 # for the arms that ask for it, not an install-time blocker.
 symbolic = ["pysr>=1.0"]
-
-# Distributed HPO scaling behind models/tuning/enhanced_hyperparameter_tuning.py
-# (deferred import). Optuna's local sequential path (the `hpo` group) is what the
-# documented workflows use; this is for fanning a study across a cluster.
-# Rides in `all`, but it is the single heaviest group here — ray + pyarrow +
-# tensorboardx is ~198 MB installed. Recorded explicitly so the cost is a
-# visible decision rather than a surprise in the image size; if a cluster image
-# needs to shed weight, this is the first group to reconsider.
-ray = ["ray[tune]>=2.35"]
 
 # Schedule-free optimizers (Defazio et al. 2024), as schedulefree_adamw /
 # schedulefree_sgd. Registered unconditionally and RAISING at construction when
@@ -507,8 +522,8 @@ docs = [
 # dependency look installed, so a fresh clone had a documented command it could
 # not run. `spectramr profile` raises an actionable error when scalene is absent
 # rather than degrading to another profiler, so this extra is what makes it
-# reachable. GPUtil and nvtx join it: models/profiling/advanced_profiling.py and
-# infrastructure/performance_optimizer.py guard-import both for GPU utilisation
+# reachable. GPUtil and nvtx join it: models/profiling/advanced_profiling.py
+# guard-imports both for GPU utilisation
 # sampling and NVTX range annotation, and neither was declared anywhere.
 #
 # scalene is marked off aarch64, for a DIFFERENT reason than gudhi above -- keep
@@ -568,7 +583,7 @@ profile = [
 #     make install-mamba                               # on a node with nvcc
 #     pip install -e '.[registration]'                 # only if you need ANTs
 all = [
-  "spectramr[mri,diffusion,viz,hpo,iqa,eval,quality,topology,encoders,dynamics,sigpy,graph,symbolic,ray,schedulefree,bnb,deepspeed,test,qa,docs,profile]",
+  "spectramr[mri,eda,diffusion,viz,hpo,iqa,eval,quality,topology,encoders,dynamics,sigpy,graph,symbolic,schedulefree,bnb,deepspeed,export,test,qa,docs,profile]",
 ]
 
 # DEV — the full contributor environment. `pip install -e '.[dev]'` is the one
@@ -580,7 +595,7 @@ all = [
 # nothing said so. Since `all` now carries the role groups too, `dev` is `all`
 # plus only what is genuinely dev-box-only.
 dev = [
-  "spectramr[all]",
+  "spectramr[all,oracle]",
   # The config-migration toolchain (#976). 12 scripts under scripts/ and tools/
   # import it, including `scripts/ci/migrate_config_keys.py`, which
   # `check_no_legacy_config_keys.py` execs at startup — so on a fresh clone the
@@ -626,6 +641,10 @@ path = "src/spectramr/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/spectramr"]
+
+# `spectramr audit` proves each arm's PLAN.bend against these models (plan_bend.MODELS_ROOT).
+[tool.hatch.build.targets.wheel.force-include]
+"verification/bend" = "spectramr/_verification_bend"
 
 [tool.hatch.build.targets.sdist]
 exclude = [
@@ -704,7 +723,7 @@ warn_redundant_casts = true
 files = ["src/spectramr/core", "src/spectramr/config", "src/spectramr/domain"]
 
 [[tool.mypy.overrides]]
-module = ["torch.*", "monai.*", "torchio.*", "torchkbnufft.*", "h5py.*"]
+module = ["torch.*", "monai.*", "torchkbnufft.*", "h5py.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
@@ -728,6 +747,7 @@ markers = [
   "property: hypothesis-driven property test",
   "fuzz: stochastic input generation; nondeterministic by design",
   "differential: cross-implementation diff (needs reference lib)",
+  "formal: Bend law proofs and Python-vs-Bend conformance (needs bend; --verdict needs Lean)",
   "registry_contract: parametric over a registry",
   "architecture: AST-level fitness function",
   # Red BY DESIGN until the recorded debt is paid down, so these carry
@@ -761,7 +781,6 @@ filterwarnings = [
   # supported until 2.10; the torchao migration is tracked separately, and the
   # `spectramr.*` error rule is deliberately left untouched.
   "ignore:torch.ao.quantization is deprecated:DeprecationWarning",
-  "ignore::DeprecationWarning:torchio.*",
   "ignore::DeprecationWarning:monai.*",
 ]
 
@@ -788,7 +807,7 @@ show_missing = true
 # ============================================================
 
 [tool.uv]
-# Python 3.15 has no Linux wheels yet for gudhi or ray[tune], so any re-lock
+# Python 3.15 has no Linux wheels yet for gudhi, so any re-lock
 # (Dependabot included) fails on that split; lift the cap once they ship.
 environments = [
     "sys_platform == 'linux' and python_full_version < '3.15'",

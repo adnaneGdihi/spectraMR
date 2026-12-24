@@ -28,15 +28,6 @@ class ComplexBatchNorm2d(nn.Module):
         affine: bool = True,
         track_running_stats: bool = True,
     ) -> None:
-        """__init__.
-
-        Args:
-            num_features (int): Description.
-            eps (float): Description.
-            momentum (float): Description.
-            affine (bool): Description.
-            track_running_stats (bool): Description.
-        """
         super().__init__()
         self.num_features = num_features
         self.eps = eps
@@ -72,27 +63,6 @@ class ComplexBatchNorm2d(nn.Module):
         input_imag: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         # Parse input format
-        """forward.
-
-        Args:
-            input_real (torch.Tensor): Description.
-            input_imag (torch.Tensor | None): Description.
-        Returns:
-            torch.Tensor | tuple[torch.Tensor, torch.Tensor]: Description.
-
-        forward method for ComplexBatchNorm2d.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            input_real (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            input_imag (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor | tuple[torch.Tensor, torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         if torch.is_complex(input_real):
             x_real = input_real.real
             x_imag = input_real.imag
@@ -157,13 +127,6 @@ class ComplexLinear(nn.Module):
     """
 
     def __init__(self, in_features: int, out_features: int, bias: bool = True) -> None:
-        """__init__.
-
-        Args:
-            in_features (int): Description.
-            out_features (int): Description.
-            bias (bool): Description.
-        """
         super().__init__()
         self.in_features = in_features
         self.out_features = out_features
@@ -181,9 +144,13 @@ class ComplexLinear(nn.Module):
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
-        """Initialize parameters using Kaiming uniform."""
+        """Kaiming uniform, with each part scaled so the complex weight has the real layer's variance."""
         nn.init.kaiming_uniform_(self.weight_real, a=math.sqrt(5))
         nn.init.kaiming_uniform_(self.weight_imag, a=math.sqrt(5))
+        with torch.no_grad():
+            # Var(a + ib) = Var(a) + Var(b): halve each part's variance.
+            self.weight_real.mul_(1.0 / math.sqrt(2.0))
+            self.weight_imag.mul_(1.0 / math.sqrt(2.0))
         if self.bias_real is not None:
             fan_in, _ = nn.init._calculate_fan_in_and_fan_out(self.weight_real)
             bound = 1 / math.sqrt(fan_in) if fan_in > 0 else 0
@@ -193,27 +160,6 @@ class ComplexLinear(nn.Module):
     def forward(
         self, input_real: torch.Tensor, input_imag: torch.Tensor | None = None
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        """forward.
-
-        Args:
-            input_real (torch.Tensor): Description.
-            input_imag (torch.Tensor | None): Description.
-        Returns:
-            torch.Tensor | tuple[torch.Tensor, torch.Tensor]: Description.
-
-        forward method for ComplexLinear.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            input_real (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            input_imag (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor | tuple[torch.Tensor, torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         if torch.is_complex(input_real):
             x_real = input_real.real
             x_imag = input_real.imag
@@ -243,12 +189,6 @@ class ComplexReLU(nn.Module):
     """
 
     def __init__(self, learnable_bias: bool = False, num_features: int | None = None) -> None:
-        """__init__.
-
-        Args:
-            learnable_bias (bool): Description.
-            num_features (int | None): Description.
-        """
         super().__init__()
         if learnable_bias:
             if num_features is None:
@@ -260,27 +200,6 @@ class ComplexReLU(nn.Module):
     def forward(
         self, input_real: torch.Tensor, input_imag: torch.Tensor | None = None
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        """forward.
-
-        Args:
-            input_real (torch.Tensor): Description.
-            input_imag (torch.Tensor | None): Description.
-        Returns:
-            torch.Tensor | tuple[torch.Tensor, torch.Tensor]: Description.
-
-        forward method for ComplexReLU.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            input_real (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            input_imag (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor | tuple[torch.Tensor, torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         if torch.is_complex(input_real):
             x_real = input_real.real
             x_imag = input_real.imag

@@ -27,6 +27,29 @@ import textwrap
 #: list because the metric-discovery walk pulled it in via ``core/__init__``.
 HEAVY_MODULES = ("torch", "timm", "wandb", "scipy", "pandas")
 
+#: Packages only specific features use, which config loading (the registry
+#: walks) and the startup health checks must not import. On 2026-12-03 they cost
+#: ~6 s of a ~11 s `spectramr audit` on a laptop: bitsandbytes (8-bit optimizers),
+#: sigpy+numba (ESPIRiT), sklearn+pandas (classification/segmentation metrics),
+#: POT (cubical PH loss), torchmetrics+transformers (the metric-backend probe).
+DEFERRED_FROM_STARTUP = (
+    "bitsandbytes",
+    "sigpy",
+    "numba",
+    "sklearn",
+    "pandas",
+    "ot",
+    "torchmetrics",
+    "transformers",
+    "gudhi",
+)
+
+#: Packages the training pipeline first uses after ``build_strategy``: reporting in
+#: ``finalise`` (pandas, sklearn, matplotlib) and the TensorBoard writer opened by
+#: ``open_observers`` (tensorboard, boto3). On 2026-12-03 they were ~1,300 of the ~7,400
+#: modules loaded by config load, health checks and ``import spectramr.pipelines``.
+DEFERRED_FROM_TRAIN_LAUNCH = (*DEFERRED_FROM_STARTUP, "matplotlib", "tensorboard", "boto3")
+
 
 def _run_in_clean_subprocess(code: str) -> subprocess.CompletedProcess[str]:
     """Run ``code`` in a fresh interpreter that can import the package."""
@@ -58,6 +81,28 @@ def test_build_parser_is_torch_free() -> None:
     )
     assert result.returncode == 0, (
         f"build_parser() pulled heavy imports.\n"
+        f"stdout={result.stdout}\nstderr={result.stderr}"
+    )
+
+
+def test_importing_one_schema_module_does_not_build_the_others() -> None:
+    """``config.schemas`` re-exports lazily: one enum import must not build every schema."""
+    result = _run_in_clean_subprocess(
+        """
+        import sys
+        from spectramr.config.schemas.enums import GroupAxis
+
+        loaded = sorted(m for m in sys.modules if m.startswith('spectramr.config.schemas.'))
+        # _exports is the lazy re-export's name table; it imports no schema.
+        table = 'spectramr.config.schemas._exports'
+        assert loaded == [table, 'spectramr.config.schemas.enums'], loaded
+        from spectramr.config.schemas import StrictSchema  # the lazy re-export still resolves
+        assert StrictSchema.__name__ == 'StrictSchema'
+        print('OK')
+        """
+    )
+    assert result.returncode == 0, (
+        f"importing one schema module builds the whole package again.\n"
         f"stdout={result.stdout}\nstderr={result.stderr}"
     )
 
@@ -176,4 +221,100 @@ def test_core_lazy_exports_still_resolve_on_demand() -> None:
     )
     assert result.returncode == 0, (
         f"lazy spectramr.core lost a resolution path.\nstdout={result.stdout}\nstderr={result.stderr}"
+    )
+
+
+def test_config_load_and_health_checks_do_not_import_feature_packages() -> None:
+    """Loading an arm and running its startup health checks stays off the feature packages.
+
+    ``from_yaml`` populates the model registry (which walks the losses, metrics,
+    optimizers and strategies as well) and ``validate_config_health`` is the gate
+    ``train`` and ``audit`` both run before any work. A package listed in
+    ``DEFERRED_FROM_STARTUP`` must be imported only by the feature that uses it.
+    """
+    from pathlib import Path
+
+    arm = Path(__file__).resolve().parents[3] / "experiments" / "active" / "dummy_basic.yaml"
+    result = _run_in_clean_subprocess(
+        """
+        import sys, warnings
+        warnings.simplefilter('ignore')
+        from spectramr.config.settings import TrainingSettings
+        from spectramr.infrastructure.validation.config_health.checker import (
+            validate_config_health,
+        )
+        import spectramr.models.losses
+        import spectramr.infrastructure.training.optimizers
+
+        config = TrainingSettings.from_yaml(ARM)
+        validate_config_health(config, log_summary=False)
+        loaded = sorted(set(DEFERRED) & set(sys.modules))
+        assert not loaded, f'startup imported feature packages: {loaded}'
+        print('OK')
+        """.replace("DEFERRED", repr(DEFERRED_FROM_STARTUP)).replace("ARM", repr(str(arm)))
+    )
+    assert result.returncode == 0, (
+        f"a deferred package came back on the startup path.\n"
+        f"stdout={result.stdout}\nstderr={result.stderr[-4000:]}"
+    )
+
+
+def test_train_launch_does_not_import_reporting_or_tensorboard() -> None:
+    """Importing the training pipeline stays off the end-of-run packages.
+
+    ``pipelines/training/pipeline/finalise`` imports ``reporting.run_hook``, and an
+    eager ``reporting/__init__`` used to load the whole figure stack with it.
+    """
+    from pathlib import Path
+
+    arm = Path(__file__).resolve().parents[3] / "experiments" / "active" / "dummy_basic.yaml"
+    result = _run_in_clean_subprocess(
+        """
+        import sys, warnings
+        warnings.simplefilter('ignore')
+        from spectramr.config.settings import TrainingSettings
+        from spectramr.infrastructure.validation.config_health.checker import (
+            validate_config_health,
+        )
+
+        config = TrainingSettings.from_yaml(ARM)
+        validate_config_health(config, log_summary=False)
+        from spectramr.pipelines import run_training_pipeline
+        loaded = sorted(set(DEFERRED) & set(sys.modules))
+        assert not loaded, f'train launch imported end-of-run packages: {loaded}'
+        print('OK')
+        """.replace("DEFERRED", repr(DEFERRED_FROM_TRAIN_LAUNCH)).replace("ARM", repr(str(arm)))
+    )
+    assert result.returncode == 0, (
+        f"an end-of-run package came back on the train launch path.\n"
+        f"stdout={result.stdout}\nstderr={result.stderr[-4000:]}"
+    )
+
+
+def test_reporting_lazy_exports_resolve_and_fill_the_registries() -> None:
+    """The lazy ``reporting`` package still serves every export and fills both registries."""
+    result = _run_in_clean_subprocess(
+        """
+        import spectramr.infrastructure.reporting as reporting
+
+        assert 'pandas' not in __import__('sys').modules
+        for name in reporting.__all__:
+            getattr(reporting, name)
+        from spectramr.infrastructure.reporting import generate_report
+        from spectramr.infrastructure.reporting.plotters import PLOTTERS
+        from spectramr.infrastructure.reporting.tables import TABLES
+
+        assert generate_report.__module__.endswith('reporting.pipeline')
+        assert PLOTTERS and TABLES, (len(PLOTTERS), len(TABLES))
+        try:
+            reporting.not_a_real_export
+        except AttributeError as exc:
+            assert 'not_a_real_export' in str(exc), exc
+        else:
+            raise AssertionError('unknown attribute did not raise AttributeError')
+        print('OK')
+        """
+    )
+    assert result.returncode == 0, (
+        f"lazy reporting lost an export.\nstdout={result.stdout}\nstderr={result.stderr[-4000:]}"
     )

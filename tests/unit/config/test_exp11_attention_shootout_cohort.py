@@ -16,11 +16,10 @@ samples and taking half the steps (#1265); the owner's 2026-10-04 decision is
 one batch size and one accumulation on every arm, which the micro-batch test
 pins, and a samples-seen budget that survives any memory fallback.
 
-Rank count is the other multiplier and no YAML can pin it: ``num_devices`` is
-overwritten from ``LOCAL_WORLD_SIZE`` by ``pipelines/distributed.py`` on any
-``train-distributed`` launch. The cohort is therefore comparable at any world
-size PROVIDED every arm is launched at the same one. That is launch discipline,
-not config, and it is stated here because this file is where someone will look.
+Rank count is the other multiplier. An arm that authors ``parallel.num_devices``
+is refused by ``pipelines/distributed.py`` at any other world size, so the batch
+compared here is the global one, ``data.loader.batch_size x num_devices``. An arm
+that leaves it unset is comparable only when launched at the control's world size.
 
 **First-class scientific metadata** is the declarative one. ``hypothesis`` /
 ``primary_metric`` / ``baseline`` began life smuggled into ``metadata.tags``
@@ -108,13 +107,13 @@ def test_the_cohort_is_present(arms) -> None:
 
 
 def _exposure(cfg: TrainingSettings) -> tuple[int, int, int]:
-    """``(micro-batch, accumulation, max_iterations)`` as the run reads them.
+    """``(global micro-batch, accumulation, max_iterations)`` as the run reads them.
 
-    ``data.loader.batch_size`` is the one the DataLoader is built from;
+    ``data.loader.batch_size`` is the one each rank's DataLoader is built from;
     ``training.batch_size`` has no reader in ``src/`` and must not stand in.
     """
     return (
-        cfg.data.loader.batch_size,
+        cfg.data.loader.batch_size * cfg.parallel.num_devices,
         cfg.optimization.gradient.accumulation_steps,
         cfg.training.max_iterations,
     )
@@ -243,11 +242,13 @@ def test_every_non_control_arm_names_its_baseline(arms) -> None:
 
 def test_a_named_baseline_exists_in_the_cohort(arms) -> None:
     """A baseline pointing at nothing is worse than none: it reads as a
-    comparison that was made."""
+    comparison that was made. The headline arms one folder up count: two KAN
+    arms compare against ``experiment_11_kan_dual_domain`` there."""
+    known = set(arms) | {p.stem for p in tracked_yamls(COHORT.parent, "*.yaml", recursive=False)}
     dangling = {
         stem: _meta(cfg, "baseline")
         for stem, cfg in arms.items()
-        if _meta(cfg, "baseline") and _meta(cfg, "baseline") not in arms
+        if _meta(cfg, "baseline") and _meta(cfg, "baseline") not in known
     }
     assert not dangling, f"metadata.baseline names a non-existent arm: {dangling}"
 

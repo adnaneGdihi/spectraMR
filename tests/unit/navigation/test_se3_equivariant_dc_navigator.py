@@ -21,7 +21,7 @@ from tests.utils.optional_backends import requires_cuda_for_mamba
 def model() -> SE3EquivariantDCNavigator:
     torch.manual_seed(0)
     return SE3EquivariantDCNavigator(
-        in_channels=2, out_channels=2, n_mamba_layers=2, d_state=8
+        in_channels=2, out_channels=2, num_mamba_layers=2, d_state=8
     ).eval()
 
 
@@ -83,9 +83,9 @@ def test_gradient_flow(model: SE3EquivariantDCNavigator) -> None:
 @requires_cuda_for_mamba
 def test_deterministic_seeding() -> None:
     torch.manual_seed(42)
-    m1 = SE3EquivariantDCNavigator(in_channels=2, n_mamba_layers=2, d_state=8).eval()
+    m1 = SE3EquivariantDCNavigator(in_channels=2, num_mamba_layers=2, d_state=8).eval()
     torch.manual_seed(42)
-    m2 = SE3EquivariantDCNavigator(in_channels=2, n_mamba_layers=2, d_state=8).eval()
+    m2 = SE3EquivariantDCNavigator(in_channels=2, num_mamba_layers=2, d_state=8).eval()
     x = torch.randn(2, 2, 32, 32)
     assert torch.allclose(m1(x), m2(x), atol=1e-6)
 
@@ -94,7 +94,7 @@ def test_deterministic_seeding() -> None:
 def test_multicoil_channels() -> None:
     """4-channel (2 complex coils) input is accepted."""
     torch.manual_seed(1)
-    m = SE3EquivariantDCNavigator(in_channels=4, out_channels=4, n_mamba_layers=2).eval()
+    m = SE3EquivariantDCNavigator(in_channels=4, out_channels=4, num_mamba_layers=2).eval()
     x = torch.randn(2, 4, 32, 32)
     out = m(x)
     assert out.shape == (2, 4, 32, 32)
@@ -103,7 +103,7 @@ def test_multicoil_channels() -> None:
 def test_zero_init_refine_starts_as_pure_warp() -> None:
     """With zero-init refine, output equals the rigid-warped input at init."""
     torch.manual_seed(2)
-    m = SE3EquivariantDCNavigator(in_channels=2, out_channels=2, n_mamba_layers=2).eval()
+    m = SE3EquivariantDCNavigator(in_channels=2, out_channels=2, num_mamba_layers=2).eval()
     # last refine conv is zero-initialised → refine(.) == 0 at construction.
     assert torch.equal(
         m.refine[-1].weight, torch.zeros_like(m.refine[-1].weight)
@@ -112,10 +112,18 @@ def test_zero_init_refine_starts_as_pure_warp() -> None:
 
 
 def test_invalid_layers_raises() -> None:
-    with pytest.raises(ValueError, match="n_mamba_layers"):
-        SE3EquivariantDCNavigator(in_channels=2, n_mamba_layers=0)
+    with pytest.raises(ValueError, match="num_mamba_layers"):
+        SE3EquivariantDCNavigator(in_channels=2, num_mamba_layers=0)
 
 
 def test_bad_input_dim_raises(model: SE3EquivariantDCNavigator) -> None:
     with pytest.raises(ValueError, match=r"4D input"):
         model(torch.randn(2, 2, 32))
+
+
+@requires_cuda_for_mamba
+def test_latent_split_composes_to_estimate_motion_latent(model: SE3EquivariantDCNavigator) -> None:
+    ksp = torch.randn(2, 2, 16, 16)
+    z = model.encode_motion_latent(ksp)
+    assert z.shape == (2, 16, 6)
+    assert torch.equal(model.refine_motion_latent(z), model.estimate_motion_latent(ksp))

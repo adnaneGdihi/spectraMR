@@ -11,16 +11,14 @@ already-built dependencies, collapsing all three onto one frozen shape (the
 This is the **freeze**: the dataclass + the :func:`accepts_builder_context`
 adapter are landed so component workstreams (Phase B) migrate builders to
 ``def __init__(self, ctx: BuilderContext)`` while their legacy ``(config, device)``
-/ ``(config, models)`` call sites keep working. Silent by default (the repo
-promotes ``spectramr.*`` ``DeprecationWarning`` to a test error); ``warn=True`` is
-the flagged removal-pass escalation.
+/ ``(config, models)`` call sites keep working. Silent on the legacy path (the repo
+promotes ``spectramr.*`` ``DeprecationWarning`` to a test error).
 """
 
 from __future__ import annotations
 
 import functools
 import inspect
-import warnings
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -54,15 +52,13 @@ class BuilderContext:
         return cls(config=config, device=device, extras=deps, **named)
 
 
-def accepts_builder_context(
-    func: Callable[..., Any] | None = None, *, warn: bool = False
-) -> Callable[..., Any]:
+def accepts_builder_context(func: Callable[..., Any] | None = None) -> Callable[..., Any]:
     """Decorator for a builder ``__init__`` to accept either shape.
 
     Wrap ``def __init__(self, ctx: BuilderContext)``; the wrapper also accepts
     the legacy ``__init__(self, config, device=..., models=..., ...)`` form and
     normalizes it into a ``BuilderContext`` before calling the new body. Legacy
-    calls are silent unless ``warn=True``.
+    calls are silent.
     """
 
     def _decorate(fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -73,13 +69,6 @@ def accepts_builder_context(
             if "ctx" in kwargs and isinstance(kwargs["ctx"], BuilderContext):
                 return fn(self, kwargs["ctx"])
             # Legacy path: (config, device=?, **deps) -> BuilderContext
-            if warn:
-                warnings.warn(
-                    f"{fn.__qualname__} called with legacy (config, device, ...) "
-                    "args; pass a BuilderContext instead.",
-                    DeprecationWarning,
-                    stacklevel=2,
-                )
             ctx = BuilderContext.from_args(*args, **kwargs)
             return fn(self, ctx)
 

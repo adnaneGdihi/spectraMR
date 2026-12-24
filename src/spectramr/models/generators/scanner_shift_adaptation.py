@@ -32,14 +32,6 @@ class ScannerShiftAdapter(nn.Module):
         learning_rate: float = 1e-4,
         adaptation_layers: list[str] | None = None,
     ):
-        """__init__.
-
-        Args:
-            base_model (nn.Module): Description.
-            adaptation_steps (int): Description.
-            learning_rate (float): Description.
-            adaptation_layers (Optional[list[str]]): Description.
-        """
         super().__init__()
         self.base_model = base_model
         self.adaptation_steps = adaptation_steps
@@ -271,12 +263,6 @@ class DomainNormalizer(nn.Module):
     """
 
     def __init__(self, num_features: int, num_domains: int = 10):
-        """__init__.
-
-        Args:
-            num_features (int): Description.
-            num_domains (int): Description.
-        """
         super().__init__()
         self.num_features = num_features
         self.num_domains = num_domains
@@ -294,20 +280,7 @@ class DomainNormalizer(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Apply domain-specific normalization.
-
-        forward method for DomainNormalizer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Apply domain-specific normalization."""
         # Predict domain
         domain_logits = self.domain_classifier(x)
         domain_probs = F.softmax(domain_logits, dim=1)
@@ -331,11 +304,6 @@ class ScannerAdaptiveGenerator(nn.Module, IGenerator):
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "scanner_adaptive_generator"
 
     def __init__(
@@ -343,12 +311,6 @@ class ScannerAdaptiveGenerator(nn.Module, IGenerator):
         base_generator: IGenerator,
         adaptation_config: dict[str, Any] | None = None,
     ):
-        """__init__.
-
-        Args:
-            base_generator (IGenerator): Description.
-            adaptation_config (Optional[dict[str, Any]]): Description.
-        """
         super().__init__()
         self.base_generator = base_generator
 
@@ -387,20 +349,7 @@ class ScannerAdaptiveGenerator(nn.Module, IGenerator):
             self.domain_normalizer = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass with optional domain normalization.
-
-        forward method for ScannerAdaptiveGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass with optional domain normalization."""
         # Apply domain normalization if available
         if self.domain_normalizer is not None:
             x = self.domain_normalizer(x)
@@ -482,11 +431,6 @@ class ScannerDomainDataset:
     """
 
     def __init__(self, domain_datasets: list[torch.utils.data.Dataset]):
-        """__init__.
-
-        Args:
-            domain_datasets (list[torch.utils.data.Dataset]): Description.
-        """
         self.domain_datasets = domain_datasets
         self.domain_labels = []
 
@@ -495,22 +439,10 @@ class ScannerDomainDataset:
             self.domain_labels.extend([i] * len(dataset))
 
     def __len__(self):
-        """__len__.
-
-        Returns:
-            Any: Description.
-        """
         return sum(len(dataset) for dataset in self.domain_datasets)
 
     def __getitem__(self, idx):
         # Find which domain this index belongs to
-        """__getitem__.
-
-        Args:
-            idx (Any): Description.
-        Returns:
-            Any: Description.
-        """
         cumulative_len = 0
         for domain_idx, dataset in enumerate(self.domain_datasets):
             if idx < cumulative_len + len(dataset):

@@ -3,7 +3,7 @@
 Defines undersampling patterns, acceleration factor schedules, and k-space
 masking strategies for k-space based reconstruction tasks (SENSE, compressed sensing).
 
-This schema is imported and embedded in training/base.py::BaseTrainingConfigSchema
+This schema is imported and embedded in the training settings
 as the "acceleration" field, making it part of the unified training configuration.
 """
 
@@ -12,6 +12,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .enums import AccelerationSchedule, reject_log_schedule
+from .renames import reject_renamed_keys
 
 
 class AdaptiveAccelerationConfig(BaseModel):
@@ -104,7 +105,7 @@ class AccelerationConfigSchema(BaseModel):
         undersampling:
           base_acceleration: 4.0
           max_acceleration: 8.0
-          acceleration_schedule: linear
+          schedule_type: linear
           acceleration_type: variable_density
           mask_types: [variable_density]
           center_fraction: 0.08
@@ -116,6 +117,12 @@ class AccelerationConfigSchema(BaseModel):
         "extra": "ignore",  # Improved flexibility for experimental configs
         "frozen": True,
     }
+
+    # Retired spellings (renames.py) are refused with their replacement, not dropped.
+    # pydantic accepts the classmethod at runtime; its protocol types cannot describe one.
+    _reject_renamed = model_validator(mode="before")(
+        classmethod(reject_renamed_keys("undersampling"))  # type: ignore[arg-type]
+    )
 
     # ============================================================
     # CORE K-SPACE ACCELERATION PARAMETERS
@@ -135,11 +142,6 @@ class AccelerationConfigSchema(BaseModel):
         gt=0,
         description="Maximum acceleration factor for progressive/curriculum training",
     )
-    acceleration_schedule: AccelerationSchedule = Field(
-        default=AccelerationSchedule.LINEAR,
-        description="Acceleration ramp schedule: linear, polynomial, exponential, step, power_law",
-    )
-
     # Schedule parameters
     schedule_steps: int = Field(
         default=10000,
@@ -153,10 +155,13 @@ class AccelerationConfigSchema(BaseModel):
     )
     schedule_type: AccelerationSchedule | None = Field(
         default=None,
-        description="Alias for acceleration_schedule or specific schedule type",
+        description=(
+            "Acceleration ramp over timesteps: linear, polynomial, exponential, step, "
+            "power_law. Unset, the k-space generator ramps power_law."
+        ),
     )
 
-    @field_validator("acceleration_schedule", "schedule_type")
+    @field_validator("schedule_type")
     @classmethod
     def _no_log_schedule(cls, v: Any) -> Any:
         return reject_log_schedule(v)
@@ -174,9 +179,22 @@ class AccelerationConfigSchema(BaseModel):
         default=None,
         description=(
             "Direction of masking: 'phase' (lines indexed by k_y) or 'readout' "
-            "(lines indexed by k_x). Mapped onto the accelerator's ``line_axis`` "
-            "and honoured only by the line-based Cartesian families; the "
-            "trajectory families define their own support."
+            "(lines indexed by k_x), or the raw 'y'/'x'. Mapped onto the accelerator's "
+            "``line_axis`` and honoured only by the line-based Cartesian families; the "
+            "trajectory families define their own support. Required on a Cartesian line "
+            "mask (base_acceleration above 1): unset, the audit and the loader refuse it."
+        ),
+    )
+    allow_non_acquirable_mask: bool = Field(
+        default=False,
+        description=(
+            "Acknowledge a mask a 2D Cartesian scan cannot acquire. When "
+            "data.acquisition.phase_encode_axis is declared, only that axis may be "
+            "undersampled, so a point pattern or trajectory family (variable_density, "
+            "poisson_disk, radial, spiral, ...) or density_nested without "
+            "mask_direction also undersamples the readout. The audit refuses such an "
+            "arm unless this is true; such an arm is a k-space extrapolation "
+            "ablation, and its R is not comparable with the line arms' R."
         ),
     )
 
@@ -389,17 +407,12 @@ class AccelerationConfigSchema(BaseModel):
             "acceleration_type / mask_types. None or 'random_cartesian' draws uniform "
             "random lines, 'variable_density_1d' (alias 'cartesian_vd') draws lines from "
             "a centre-weighted PDF, 'sle_kappa' spends the same budget on multi-shot SLE "
-            "curves; the ACS band is the same for all. Requires the loader to mask "
+            "curves, 'equispaced' keeps every R-th acquired line (integer base_acceleration); "
+            "the ACS band is the same for all. Requires the loader to mask "
             "(data.trajectory: cartesian, base_acceleration != 1); the transform "
             "builder raises otherwise, and on any other pattern."
         ),
     )
-    rate: float | None = Field(
-        default=None,
-        gt=0,
-        description="Alias for ``base_acceleration`` — convenience for control YAMLs.",
-    )
-
     @property
     def declares_no_acceleration(self) -> bool:
         """True for the explicit fully-sampled declaration.
@@ -419,34 +432,6 @@ class AccelerationConfigSchema(BaseModel):
         ):
             return False
         return not self.enable_dynamic_mask
-
-    @model_validator(mode="before")
-    @classmethod
-    def _reject_line_axis(cls, data: object) -> object:
-        # `undersampling.line_axis` was a second, unread spelling of which axis a
-        # line mask removes; the block is extra="ignore", so without this a
-        # declared value would vanish silently (#2160).
-        if isinstance(data, dict) and "line_axis" in data:
-            raise ValueError(
-                "undersampling.line_axis is retired and was never read. Declare the "
-                "dataset's data.acquisition.phase_encode_axis and an "
-                "undersampling.mask_direction (phase/readout, or the raw axis x/y)."
-            )
-        return data
-
-    @model_validator(mode="before")
-    @classmethod
-    def _apply_rate_alias(cls, data: object) -> object:
-        # ``rate`` is a documented convenience alias for ``base_acceleration``
-        # (WS1-physics-03): wire it so the advertised behaviour is real. When
-        # ``rate`` is provided and ``base_acceleration`` is not explicitly set,
-        # copy it across; an explicit ``base_acceleration`` always wins. No
-        # current YAML sets ``rate``, so this is a no-op for existing arms.
-        if isinstance(data, dict):
-            rate = data.get("rate")
-            if rate is not None and data.get("base_acceleration") is None:
-                data["base_acceleration"] = rate
-        return data
 
     @model_validator(mode="after")
     def _check_center_fraction_ordering(self) -> "AccelerationConfigSchema":

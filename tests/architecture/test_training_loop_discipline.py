@@ -30,6 +30,8 @@ from pathlib import Path
 
 import pytest
 
+from ._fitness_lib import parse_file, src_files
+
 # ---------------------------------------------------------------------------
 # Paths
 # ---------------------------------------------------------------------------
@@ -41,6 +43,99 @@ VIOLATIONS_FILE = Path(__file__).parent / "_known_violations.json"
 # The entry point of the per-step path. Everything the base strategy calls from
 # here, transitively, IS the training loop.
 STEP_ENTRY_POINT = "train_step"
+
+
+_BASE_SUPPORT = "base_support"
+
+
+def _self_calls(fn: ast.AST) -> set[str]:
+    return {
+        n.func.attr
+        for n in ast.walk(fn)
+        if isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Attribute)
+        and isinstance(n.func.value, ast.Name)
+        and n.func.value.id == "self"
+    }
+
+
+def _bound_member(value: ast.expr) -> tuple[str, str] | None:
+    """``(module alias, function)`` for ``mod.fn``, ``staticmethod(mod.fn)`` or ``classmethod(mod.fn)``."""
+    if (
+        isinstance(value, ast.Call)
+        and isinstance(value.func, ast.Name)
+        and value.func.id in ("staticmethod", "classmethod")
+        and len(value.args) == 1
+    ):
+        value = value.args[0]
+    if (
+        isinstance(value, ast.Attribute)
+        and isinstance(value.value, ast.Name)
+        and not value.attr.startswith("__")
+    ):
+        return value.value.id, value.attr
+    return None
+
+
+def _composed_call_graph(root: Path) -> dict[str, set[str]]:
+    """``{method: self.X callees}`` for ``BaseTrainingStrategy`` as it is composed at import.
+
+    Since split 4e the class body binds per-step methods out of ``base_support/``
+    (``_compute_losses = _loss_orchestration._compute_losses``) and inherits others from
+    ``base_support/training_step_strategy.py``; a walk of ``base.py`` alone saw ``train_step``
+    call a name nothing defined there and stopped at one method. Follow the bindings and
+    the base_support classes so the graph is the one the running class has.
+    """
+    support = root / _BASE_SUPPORT
+    base_tree = parse_file(root / "base.py")
+    mod_of: dict[str, str] = {}  # import alias -> base_support module stem
+    for node in ast.walk(base_tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            if node.module.endswith(_BASE_SUPPORT):
+                for a in node.names:
+                    mod_of[a.asname or a.name] = a.name
+            elif f".{_BASE_SUPPORT}." in f".{node.module}.":
+                for a in node.names:
+                    mod_of[a.asname or a.name] = node.module.rsplit(".", 1)[1]
+    funcs: dict[str, dict[str, set[str]]] = {}
+
+    def module_funcs(stem: str) -> dict[str, set[str]]:
+        if stem not in funcs:
+            path = support / f"{stem}.py"
+            funcs[stem] = {}
+            if path.is_file():
+                for n in parse_file(path).body:
+                    if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        funcs[stem][n.name] = _self_calls(n)
+        return funcs[stem]
+
+    defined: dict[str, set[str]] = {}
+
+    def add(name: str, callees: set[str]) -> None:
+        defined.setdefault(name, set()).update(callees)
+
+    for cls in (n for n in base_tree.body if isinstance(n, ast.ClassDef)):
+        for m in cls.body:
+            if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                add(m.name, _self_calls(m))
+            elif isinstance(m, ast.Assign) and len(m.targets) == 1:
+                bound = _bound_member(m.value)
+                target = m.targets[0]
+                if bound and isinstance(target, ast.Name) and bound[0] in mod_of:
+                    fn = module_funcs(mod_of[bound[0]]).get(bound[1])
+                    if fn is not None:
+                        add(target.id, fn)
+    inherited = support / "training_step_strategy.py"
+    if inherited.is_file():
+        for cls in (
+            n
+            for n in parse_file(inherited).body
+            if isinstance(n, ast.ClassDef)
+        ):
+            for m in cls.body:
+                if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    add(m.name, _self_calls(m))
+    return defined
 
 
 def _derive_target_methods() -> frozenset[str]:
@@ -64,19 +159,7 @@ def _derive_target_methods() -> frozenset[str]:
     ``base.py``, and the rule this enforces is about the *training* loop. Adding
     it is a separate decision with a much larger allow-list, not a free widening.
     """
-    tree = ast.parse((STRATEGIES_ROOT / "base.py").read_text(encoding="utf-8"))
-    defined: dict[str, set[str]] = {}
-    for cls in (n for n in tree.body if isinstance(n, ast.ClassDef)):
-        for m in cls.body:
-            if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                defined[m.name] = {
-                    n.func.attr
-                    for n in ast.walk(m)
-                    if isinstance(n, ast.Call)
-                    and isinstance(n.func, ast.Attribute)
-                    and isinstance(n.func.value, ast.Name)
-                    and n.func.value.id == "self"
-                }
+    defined = _composed_call_graph(STRATEGIES_ROOT)
     if STEP_ENTRY_POINT not in defined:
         # Absent is a state to REPORT, never one to infer (non-negotiable #18).
         # Silently returning {} here would make every violation vanish and the
@@ -142,7 +225,74 @@ def _forced_sync_in_test(test: ast.expr) -> str | None:
     return None
 
 
-class _ImplicitSyncFinder(ast.NodeVisitor):
+def _deferred_callables(method: ast.FunctionDef | ast.AsyncFunctionDef) -> frozenset[int]:
+    """``id``s of the lambdas and nested defs in ``method`` whose bodies the method does not run.
+
+    A call written in a callable's body runs when the callable is called, not
+    where it is written. The rule, failing closed:
+
+    * a ``lambda`` is deferred only when it is a value of a dict literal (a table
+      of thunks resolved later, e.g. a snapshot ``extra={"k": lambda: ...}``);
+      called in place, passed to any call, bound to a name or anything else, it
+      counts;
+    * a nested ``def`` is deferred only when its name is never loaded in the
+      method outside its own body; called or passed anywhere, it counts.
+
+    Each body is still scanned once, where it is written, so a helper called
+    twice reports its sites once. Defaults and decorators are evaluated at
+    definition time and are always scanned.
+    """
+    parents = {c: p for p in ast.walk(method) for c in ast.iter_child_nodes(p)}
+    deferred: set[int] = set()
+    for node in ast.walk(method):
+        if node is method:
+            continue
+        if isinstance(node, ast.Lambda):
+            parent = parents[node]
+            if isinstance(parent, ast.Dict) and any(v is node for v in parent.values):
+                deferred.add(id(node))
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            own = {id(n) for n in ast.walk(node)}
+            loaded = any(
+                isinstance(n, ast.Name)
+                and n.id == node.name
+                and isinstance(n.ctx, ast.Load)
+                and id(n) not in own
+                for n in ast.walk(method)
+            )
+            if not loaded:
+                deferred.add(id(node))
+    return frozenset(deferred)
+
+
+class _SkipsDeferredBodies(ast.NodeVisitor):
+    """Visit a method without descending into the bodies it does not run."""
+
+    def __init__(self, deferred: frozenset[int] = frozenset()) -> None:
+        self.deferred = deferred
+        self.found: list[tuple[str, int]] = []
+
+    def _visit_callable(self, node: ast.Lambda | ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        if id(node) not in self.deferred:
+            self.generic_visit(node)
+            return
+        for d in getattr(node, "decorator_list", []):
+            self.visit(d)
+        for d in [*node.args.defaults, *node.args.kw_defaults]:
+            if d is not None:
+                self.visit(d)
+
+    def visit_Lambda(self, node: ast.Lambda) -> None:
+        self._visit_callable(node)
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._visit_callable(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        self._visit_callable(node)
+
+
+class _ImplicitSyncFinder(_SkipsDeferredBodies):
     """Collect (label, lineno) for ``if`` tests that force a tensor to bool.
 
     Scoped to ``ast.If`` as the row specifies.  ``while`` and ``assert`` sync
@@ -152,9 +302,6 @@ class _ImplicitSyncFinder(ast.NodeVisitor):
     is reported separately, which is correct: each is a distinct branch.
     """
 
-    def __init__(self) -> None:
-        self.found: list[tuple[str, int]] = []
-
     def visit_If(self, node: ast.If) -> None:
         label = _forced_sync_in_test(node.test)
         if label is not None:
@@ -162,11 +309,8 @@ class _ImplicitSyncFinder(ast.NodeVisitor):
         self.generic_visit(node)
 
 
-class _BannedCallFinder(ast.NodeVisitor):
+class _BannedCallFinder(_SkipsDeferredBodies):
     """Collect (attr_name, lineno) for banned calls inside a node."""
-
-    def __init__(self) -> None:
-        self.found: list[tuple[str, int]] = []
 
     def visit_Call(self, node: ast.Call) -> None:
         # tensor.item(), tensor.cpu(), etc.
@@ -179,6 +323,72 @@ class _BannedCallFinder(ast.NodeVisitor):
         self.generic_visit(node)
 
 
+_DIFFUSION_PKG = "spectramr.infrastructure.training.strategies.diffusion"
+
+
+def _package_imports(tree: ast.Module) -> dict[str, str]:
+    """``{bound name: module stem}`` for ``from <diffusion package>.<stem> import name``."""
+    bound: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            prefix, _, stem = node.module.rpartition(".")
+            if prefix == _DIFFUSION_PKG:
+                for alias in node.names:
+                    bound[alias.asname or alias.name] = stem
+    return bound
+
+
+def _derive_loss_stage_modules(root: Path) -> frozenset[Path]:
+    """Modules the diffusion loss pass was split into, read off the delegation.
+
+    ``DiffusionTrainingStrategy._compute_losses_impl`` is a one-line
+    ``Collaborator(self).run(...)``; its body lives in the collaborator's module
+    and in the stage modules that module imports from the package. Scanning by
+    method name alone lost those sites when the body moved (the three baselined
+    ``.item()``s), so every function of these modules is audited. One level
+    deep on purpose: helpers the stages call were never part of the old body.
+    """
+    strategy = root / "diffusion" / "strategy.py"
+    if not strategy.is_file():
+        return frozenset()  # a planted tree without the package has no delegation
+    tree = parse_file(strategy)
+    imports = _package_imports(tree)
+    collaborators: set[str] = set()
+    for fn in ast.walk(tree):
+        if isinstance(fn, ast.FunctionDef) and fn.name == "_compute_losses_impl":
+            for call in ast.walk(fn):
+                if not isinstance(call, ast.Call):
+                    continue
+                f = call.func
+                if isinstance(f, ast.Attribute) and f.attr == "run":
+                    f = f.value.func if isinstance(f.value, ast.Call) else f
+                if isinstance(f, ast.Name) and f.id in imports:
+                    collaborators.add(imports[f.id])
+    if not collaborators:
+        raise RuntimeError(
+            f"_compute_losses_impl in {strategy} delegates to no module of {_DIFFUSION_PKG}. "
+            "The delegation shape changed; update _derive_loss_stage_modules rather than "
+            "letting the audited set silently empty out."
+        )
+    stems = set(collaborators)
+    for stem in collaborators:
+        stems |= set(
+            _package_imports(
+                parse_file(root / "diffusion" / f"{stem}.py")
+            ).values()
+        )
+    return frozenset(root / "diffusion" / f"{stem}.py" for stem in stems)
+
+
+def _functions_outermost(tree: ast.AST):
+    """Every def not nested in another def (nested bodies are visited with their parent)."""
+    for node in ast.iter_child_nodes(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            yield node
+        elif isinstance(node, ast.ClassDef):
+            yield from _functions_outermost(node)
+
+
 def _scan_violations(root: Path | None = None) -> list[dict[str, str | int]]:
     """Return all training-loop discipline violations found via AST.
 
@@ -187,26 +397,30 @@ def _scan_violations(root: Path | None = None) -> list[dict[str, str | int]]:
     """
     root = STRATEGIES_ROOT if root is None else root
     violations: list[dict[str, str | int]] = []
-    for py_file in sorted(root.rglob("*.py")):
-        if "__pycache__" in str(py_file):
-            continue
+    stage_modules = _derive_loss_stage_modules(root)
+    for py_file in src_files(root):
         try:
             # Real tree: keep the src-relative key the allow-list is written in.
             rel = str(py_file.relative_to(REPO_ROOT / "src"))
         except ValueError:  # a planted tree lives outside the repo
             rel = str(py_file.relative_to(root))
         try:
-            source = py_file.read_text(encoding="utf-8")
-            tree = ast.parse(source)
+            tree = parse_file(py_file)
         except (OSError, SyntaxError):
             continue
-        for node in ast.walk(tree):
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            if node.name not in TARGET_METHODS:
-                continue
-            finder = _BannedCallFinder()
-            implicit = _ImplicitSyncFinder()
+        if py_file in stage_modules:
+            candidates = list(_functions_outermost(tree))
+        else:
+            candidates = [
+                n
+                for n in ast.walk(tree)
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and n.name in TARGET_METHODS
+            ]
+        for node in candidates:
+            deferred = _deferred_callables(node)
+            finder = _BannedCallFinder(deferred)
+            implicit = _ImplicitSyncFinder(deferred)
             # Visit only the *body* of the method (not nested class defs)
             for child in node.body:
                 finder.visit(child)
@@ -573,6 +787,201 @@ class TestTheImplicitSyncVisitorFiresOnPlantedViolations:
         assert _scan_violations(root) == [], "the plant is being caught by some other rule"
 
 
+class TestCallableBodiesCountOnlyWhenRun:
+    """A lambda or nested def's body is attributed to the method only if the method runs it.
+
+    The false positive this pins: ``diffusion._compute_losses_impl`` hands the
+    snapshot writer ``extra={"timesteps": lambda: timesteps...tolist()}``. The
+    thunk ran zero times per training step and once when the writer resolved it,
+    yet the gate reported the ``tolist()`` as a new per-step sync.
+    """
+
+    @staticmethod
+    def _calls(tmp_path: Path, body: str) -> list[str]:
+        src = "class S:\n    def _compute_losses_impl(self, x, xs):\n" + body
+        return [v["call"] for v in _scan_violations(_plant_strategy(tmp_path, src))]
+
+    @pytest.mark.architecture
+    def test_a_thunk_in_a_dict_literal_is_deferred(self, tmp_path) -> None:
+        body = '        self.save(extra={"t": lambda: x.tolist()})\n'
+        assert self._calls(tmp_path, body) == []
+
+    @pytest.mark.architecture
+    def test_the_same_thunk_passed_directly_is_counted(self, tmp_path) -> None:
+        """Pairs the green plant above: only the dict-value position defers."""
+        body = "        self.save(extra=lambda: x.tolist())\n"
+        assert self._calls(tmp_path, body) == ["tolist()"]
+
+    @pytest.mark.architecture
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "        y = (lambda: x.item())()\n",
+            "        y = list(map(lambda t: t.item(), xs))\n",
+            "        y = sorted(xs, key=lambda t: t.item())\n",
+            # An unknown callee may call it per step: fail closed.
+            "        self.run(cb=lambda: x.item())\n",
+            "        f = lambda: x.item()\n        y = f()\n",
+        ],
+    )
+    def test_a_lambda_that_runs_is_counted(self, tmp_path, body) -> None:
+        assert len(self._calls(tmp_path, body)) == 1
+
+    @pytest.mark.architecture
+    def test_a_nested_def_called_per_step_is_counted(self, tmp_path) -> None:
+        body = "        def _h(t):\n            return t.tolist()\n        y = _h(x)\n"
+        assert self._calls(tmp_path, body) == ["tolist()"]
+
+    @pytest.mark.architecture
+    def test_a_nested_def_passed_to_a_call_is_counted(self, tmp_path) -> None:
+        body = "        def _h(t):\n            return t.item()\n        y = list(map(_h, xs))\n"
+        assert self._calls(tmp_path, body) == ["item()"]
+
+    @pytest.mark.architecture
+    def test_a_nested_def_called_twice_reports_its_sites_once(self, tmp_path) -> None:
+        """The ``diffusion._stat`` shape: its 3 baselined ``item()`` must not read as 6."""
+        body = "        def _h(t):\n            return t.item()\n        a = _h(x)\n        b = _h(x)\n"
+        assert self._calls(tmp_path, body) == ["item()"]
+
+    @pytest.mark.architecture
+    def test_a_nested_def_never_referenced_is_deferred(self, tmp_path) -> None:
+        body = "        def _h(t):\n            return t.tolist()\n"
+        assert self._calls(tmp_path, body) == []
+
+    @pytest.mark.architecture
+    def test_an_implicit_sync_in_a_deferred_body_is_deferred(self, tmp_path) -> None:
+        body = "        def _h(t):\n            if t.any():\n                pass\n"
+        assert self._calls(tmp_path, body) == []
+        assert self._calls(tmp_path, body + "        _h(x)\n") == ["if any()"]
+
+    @pytest.mark.architecture
+    def test_a_default_argument_runs_at_definition(self, tmp_path) -> None:
+        body = '        self.save(extra={"t": lambda n=x.item(): n})\n'
+        assert self._calls(tmp_path, body) == ["item()"]
+
+    @pytest.mark.architecture
+    def test_a_real_call_in_the_method_body_is_counted(self, tmp_path) -> None:
+        body = '        self.save(extra={"t": lambda: x.tolist()})\n        y = x.tolist()\n'
+        assert self._calls(tmp_path, body) == ["tolist()"]
+
+    @pytest.mark.architecture
+    def test_disabling_the_deferral_makes_the_thunk_red(self, tmp_path, monkeypatch) -> None:
+        """Mutation: the dict-value plant is green because of the rule, not a blind walk."""
+        monkeypatch.setattr(
+            sys.modules[__name__], "_deferred_callables", lambda _m: frozenset(), raising=True
+        )
+        body = '        self.save(extra={"t": lambda: x.tolist()})\n'
+        assert self._calls(tmp_path, body) == ["tolist()"]
+
+
+_PLANT_STRATEGY = (
+    "from spectramr.infrastructure.training.strategies.diffusion.losses_pass import Assembler\n"
+    "class S:\n"
+    "    def _compute_losses_impl(self, x):\n"
+    "        return Assembler(self).run(x)\n"
+)
+_PLANT_PASS = (
+    "from spectramr.infrastructure.training.strategies.diffusion.losses_stage import stage\n"
+    "class Assembler:\n"
+    "    def __init__(self, host):\n"
+    "        self.host = host\n"
+    "    def run(self, x):\n"
+    "        return stage(self.host, x)\n"
+)
+
+
+def _plant_loss_package(tmp_path: Path, **modules: str) -> Path:
+    """A throwaway ``diffusion`` package whose loss pass delegates, as the real one does."""
+    pkg = tmp_path / "diffusion"
+    pkg.mkdir()
+    (pkg / "strategy.py").write_text(_PLANT_STRATEGY, encoding="utf-8")
+    files = {"losses_pass": _PLANT_PASS, "losses_stage": "def stage(self, x):\n    return x\n"}
+    files.update(modules)
+    for stem, body in files.items():
+        (pkg / f"{stem}.py").write_text(body, encoding="utf-8")
+    return tmp_path
+
+
+class TestTheLossStagesAreAudited:
+    """The diffusion loss pass moved out of ``_compute_losses_impl``; the gate follows it."""
+
+    @pytest.mark.architecture
+    @pytest.mark.parametrize(
+        ("module", "body", "expected"),
+        [
+            # A stage function under a name the method-name scan never matches.
+            ("losses_stage", "def stage(self, x):\n    return x.item()\n", ["item()"]),
+            # The collaborator's own module, including a method and a nested helper.
+            (
+                "losses_pass",
+                _PLANT_PASS + "    def extra(self):\n        return self.t.cpu()\n",
+                ["cpu()"],
+            ),
+            (
+                "losses_stage",
+                "def stage(self, x):\n    def h(v):\n        return v.numpy()\n    return h(x)\n",
+                ["numpy()"],
+            ),
+            # An implicit sync in a stage-function ``if`` test.
+            ("losses_stage", "def stage(self, x):\n    if x.any():\n        pass\n", ["if any()"]),
+            # A second function of the stage module, not the first one.
+            (
+                "losses_stage",
+                "def stage(self, x):\n    return x\n\ndef other(self):\n    return t.tolist()\n",
+                ["tolist()"],
+            ),
+        ],
+    )
+    def test_a_sync_in_a_loss_stage_is_caught(self, tmp_path, module, body, expected) -> None:
+        root = _plant_loss_package(tmp_path, **{module: body})
+        assert [v["call"] for v in _scan_violations(root)] == expected
+
+    @pytest.mark.architecture
+    def test_a_sync_off_the_loss_path_is_not_flagged(self, tmp_path) -> None:
+        """Negative control: the package's other modules, and a stage's own helpers."""
+        root = _plant_loss_package(
+            tmp_path,
+            inputs_shape="def prepare(self):\n    return x.item()\n",
+            helper="def deep(self):\n    return x.item()\n",
+            losses_stage=(
+                "from spectramr.infrastructure.training.strategies.diffusion.helper import deep\n"
+                "def stage(self, x):\n    return deep(self)\n"
+            ),
+        )
+        assert _scan_violations(root) == []
+
+    @pytest.mark.architecture
+    def test_a_compliant_stage_stays_green(self, tmp_path) -> None:
+        root = _plant_loss_package(
+            tmp_path,
+            losses_stage="def stage(self, x):\n    return x.detach().mean()\n",
+        )
+        assert _scan_violations(root) == []
+
+    @pytest.mark.architecture
+    def test_a_delegation_that_resolves_to_nothing_raises(self, tmp_path) -> None:
+        root = _plant_loss_package(tmp_path)
+        (root / "diffusion" / "strategy.py").write_text(
+            "class S:\n    def _compute_losses_impl(self, x):\n        return x\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(RuntimeError, match="delegates to no module"):
+            _scan_violations(root)
+
+    @pytest.mark.architecture
+    def test_the_real_loss_stages_are_derived(self) -> None:
+        stems = {p.stem for p in _derive_loss_stage_modules(STRATEGIES_ROOT)}
+        assert {"losses_pass", "losses_forward", "losses_terms", "losses_report"} <= stems
+
+    @pytest.mark.architecture
+    def test_the_three_moved_sites_are_still_counted(self) -> None:
+        """The recorded count survives the move: same sites, new key, equal total."""
+        found = [v for v in _scan_violations() if "strategies/diffusion/" in v["file"]]
+        recorded = sum(_allowance(k) for k in _load_known() if "strategies/diffusion/" in k["file"])
+        assert len(found) == recorded == 3
+        assert {v["file"].rsplit("/", 1)[1] for v in found} == {"losses_terms.py"}
+
+
 class TestTargetMethodDerivation:
     """The audited set is read off the code, not typed into this file."""
 
@@ -592,9 +1001,8 @@ class TestTargetMethodDerivation:
         retired = {"training_step", "optimizer_step", "compute_loss"}
         defined = {
             node.name
-            for py in STRATEGIES_ROOT.rglob("*.py")
-            if "__pycache__" not in str(py)
-            for node in ast.walk(ast.parse(py.read_text(encoding="utf-8")))
+            for py in src_files(STRATEGIES_ROOT)
+            for node in ast.walk(parse_file(py))
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
         }
         assert not (retired & defined), (
@@ -617,3 +1025,80 @@ class TestTargetMethodDerivation:
         monkeypatch.setattr(sys.modules[__name__], "STRATEGIES_ROOT", tmp_path, raising=True)
         with pytest.raises(RuntimeError, match="not defined in"):
             _derive_target_methods()
+
+
+_PLANT_BASE = (
+    "from pkg.base_support import step as _step\n"
+    "\n"
+    "class BaseTrainingStrategy(Inherited):\n"
+    "    def train_step(self):\n"
+    "        self._bound()\n"
+    "        self._stat()\n"
+    "        self._cls()\n"
+    "        self._inherited()\n"
+    "    def _local(self):\n"
+    "        pass\n"
+    "    _bound = _step._bound\n"
+    "    _stat = staticmethod(_step._stat)\n"
+    "    _cls = classmethod(_step._cls)\n"
+)
+_PLANT_SUPPORT = {
+    "step.py": (
+        "def _bound(self):\n    self._local()\n\n"
+        "def _stat(self):\n    pass\n\ndef _cls(cls):\n    pass\n\n"
+        "def _unbound(self):\n    self._never()\n"
+    ),
+    "training_step_strategy.py": "class Inherited:\n    def _inherited(self):\n        self._inh_callee()\n",
+}
+
+
+def _plant_composed_tree(tmp_path: Path, *, with_support: bool = True) -> Path:
+    (tmp_path / "base.py").write_text(_PLANT_BASE, encoding="utf-8")
+    if with_support:
+        (tmp_path / "base_support").mkdir(parents=True)
+        for rel, body in _PLANT_SUPPORT.items():
+            (tmp_path / "base_support" / rel).write_text(body, encoding="utf-8")
+    return tmp_path
+
+
+class TestTheDerivationFollowsTheComposedClass:
+    """Split 4e moved the per-step methods out of ``base.py``; the walk must follow them."""
+
+    @pytest.mark.architecture
+    def test_the_real_set_reaches_the_methods_that_live_in_base_support(self) -> None:
+        for name in (
+            "_compute_losses",
+            "_compute_losses_impl",
+            "_handle_anomalies",
+            "_snapshot_views",
+        ):
+            assert name in TARGET_METHODS
+
+    @pytest.mark.architecture
+    def test_bindings_and_inherited_methods_are_followed(self, tmp_path, monkeypatch) -> None:
+        monkeypatch.setattr(
+            sys.modules[__name__], "STRATEGIES_ROOT", _plant_composed_tree(tmp_path)
+        )
+        reached = _derive_target_methods()
+        assert {"_bound", "_stat", "_cls", "_inherited", "_local"} <= reached
+        assert "_never" not in reached  # defined in base_support but never bound into the class
+
+    @pytest.mark.architecture
+    def test_not_following_base_support_collapses_the_set(self, tmp_path, monkeypatch) -> None:
+        """The pre-fix failure, reproduced: without base_support only the entry point is reached."""
+        monkeypatch.setattr(
+            sys.modules[__name__],
+            "STRATEGIES_ROOT",
+            _plant_composed_tree(tmp_path, with_support=False),
+        )
+        assert _derive_target_methods() == frozenset({"train_step"})
+
+    @pytest.mark.architecture
+    def test_a_sync_in_a_base_support_function_is_audited(self, tmp_path) -> None:
+        root = tmp_path / "strategies"
+        (root / "base_support").mkdir(parents=True)
+        (root / "base_support" / "loss_orchestration.py").write_text(
+            "def _compute_losses(self):\n    return loss.item()\n", encoding="utf-8"
+        )
+        found = _scan_violations(root)
+        assert [(v["method"], v["call"]) for v in found] == [("_compute_losses", "item()")]

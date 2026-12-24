@@ -5,24 +5,37 @@ Provides a configurable system for computing validation metrics using the SSOT r
 
 import inspect
 import logging
-from collections.abc import Collection
+import math
+from collections.abc import Collection, Generator, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
 import torch
 
+from spectramr.core.metrics import batch_memo
+from spectramr.core.metrics.coil_manifold import coil_support
 from spectramr.core.metrics.complex_input import as_phase_bearing
+from spectramr.core.metrics.context import resolve_context
 from spectramr.core.metrics.data_range_contract import (
+    SLICE_DATA_RANGE_KWARG,
     DataRangeContractError,
     QuantileScaleContract,
 )
+from spectramr.core.metrics.evaluation_metrics.ssim_core import (
+    check_codomain,
+    deferred_codomain_checks,
+)
+from spectramr.core.metrics.instance_reuse import InstanceReuse
 from spectramr.core.metrics.metric_directions import metric_higher_is_better
 from spectramr.core.metrics.outcome import (
     MetricContractError,
     MetricNotApplicableError,
     NotApplicableReason,
+    NotApplicableSample,
 )
 from spectramr.core.metrics.registry import MetricsRegistry
+from spectramr.core.metrics.sample_scores import PerSampleValue, sample_inputs, scoring_per_sample
 from spectramr.core.metrics.scalar_transfer import fuse_to_host
 from spectramr.core.metrics.types import (
     MetricMode,
@@ -41,7 +54,7 @@ _NAMEABLE = (
 
 
 @dataclass(frozen=True, slots=True)
-class MetricCallShape:
+class MetricCallShape:  # type: ignore[misc, unused-ignore]  # mypy run-dependent slots misread
     """What a metric's callable will actually accept.
 
     The registry's ``requires_reference`` flag is a *declaration*; this is the
@@ -94,6 +107,14 @@ def resolve_metric_call_shape(fn: Any) -> MetricCallShape:
     return MetricCallShape(accepts_target=accepts_target, accepted_kwargs=accepted)
 
 
+def _coil_support_total(metric: Any, kwargs: dict[str, Any]) -> torch.Tensor | None:
+    """The coil-map weight total of a metric that is undefined without one, else ``None``."""
+    if not getattr(metric, "undefined_without_coil_support", False):
+        return None
+    maps = resolve_context(kwargs.get("context"), kwargs).coil_maps
+    return coil_support(maps) if torch.is_tensor(maps) and torch.is_complex(maps) else None
+
+
 class ValidationMetricsComputer:
     """Configurable validation metrics computer.
 
@@ -135,6 +156,9 @@ class ValidationMetricsComputer:
 
         # Cache for stateful metric instances
         self._metric_instances: dict[str, Any] = {}
+        self._reuse = InstanceReuse()
+        self._summary_suspended = False
+        self._subset_skips: frozenset[str] = frozenset()
         # Resolved once per (metric, callable) -- `inspect.signature` on every
         # metric of every validation batch would be a per-step cost in the hot
         # path (non-negotiable 9).
@@ -156,9 +180,39 @@ class ValidationMetricsComputer:
         #: call; a metric that scores normally is absent.
         self.last_not_applicable: dict[str, NotApplicableReason] = {}
 
+    @contextmanager
+    def suspend_summary(self) -> Iterator[None]:
+        """Skip summary metrics (FID, KID, IS) inside the block: no update and no key.
+
+        A held-out validation level scores the same batch again; feeding it to a summary
+        metric would count the batch twice in the pass value ``finalize`` reports.
+        """
+        previous, self._summary_suspended = self._summary_suspended, True
+        try:
+            yield
+        finally:
+            self._summary_suspended = previous
+
+    @contextmanager
+    def skip_in_subsets(self, names: Collection[str]) -> Generator[None, None, None]:
+        """Leave ``names`` out of every ``only=`` call inside the block: not computed, no key.
+
+        A full call (``only=None``) still runs them, so ``last_not_applicable`` keeps
+        describing the arm's whole metric set.
+        """
+        previous, self._subset_skips = self._subset_skips, self._subset_skips | frozenset(names)
+        try:
+            yield
+        finally:
+            self._subset_skips = previous
+
     def reset(self) -> None:
-        """Reset all cached metrics (clearing internal states like FID features)."""
+        """Reset all cached metrics (clearing internal states like FID features).
+
+        The network-backed ones come back from ``InstanceReuse`` with their state cleared.
+        """
         self._metric_instances.clear()
+        self._reuse.clear_state()
         self._call_shapes.clear()
 
     def _invoke_metric(
@@ -274,6 +328,24 @@ class ValidationMetricsComputer:
         Returns:
             Dictionary of metric name -> value
         """
+        # Per-slice scoring alternates between the batch and its slices under every metric.
+        depth = 1 + predictions.shape[0] if scoring_per_sample() else 1
+        # SSIM codomain guards join the one transfer below instead of syncing per call.
+        with batch_memo.holding(depth), deferred_codomain_checks() as guarded:
+            return self._compute(
+                predictions, targets, guarded, only=only, complex_pair=complex_pair, **kwargs
+            )
+
+    def _compute(
+        self,
+        predictions: torch.Tensor,
+        targets: torch.Tensor,
+        guarded: list[tuple[torch.Tensor, str]],
+        *,
+        only: Collection[str] | None,
+        complex_pair: tuple[torch.Tensor, torch.Tensor] | None,
+        **kwargs: Any,
+    ) -> dict[str, float]:
         metrics: dict[str, float] = {}
         # Per-call, not cumulative: a metric that was N/A on the previous batch
         # and scores on this one must not still be reported as excluded.
@@ -286,47 +358,69 @@ class ValidationMetricsComputer:
         # launching while metric k was still running.
         pending_keys: list[str] = []
         pending_scalars: list[torch.Tensor] = []
+        # Map-weighted metrics: their weight total rides the same transfer (no extra sync).
+        support_keys: list[str] = []
+        support_scalars: list[torch.Tensor] = []
+        # (metric, guarded value, guard name): checked on the host after the transfer.
+        guard_checks: list[tuple[str, torch.Tensor, str]] = []
 
         # Ensure tensors are on correct device and detached
-        predictions = predictions.detach().to(self.device)
-        targets = targets.detach().to(self.device)
+        predictions, targets = self._graded(predictions), self._graded(targets)
         phase_source = (
             (predictions, targets)
             if complex_pair is None
-            else (complex_pair[0].detach().to(self.device), complex_pair[1].detach().to(self.device))
+            else (self._graded(complex_pair[0]), self._graded(complex_pair[1]))
         )
 
         # Add domain context to kwargs for metrics that support it
         compute_kwargs = {**kwargs, "domain": self.domain}
+        # A per-slice range reaches only the metrics that declare it, and a declared range wins.
+        slice_range = compute_kwargs.pop(SLICE_DATA_RANGE_KWARG, None)
 
         # Add data_range if configured (overrides metric default)
         if self.data_range is not None:
             compute_kwargs["data_range"] = self.data_range
+            slice_range = None
         if self.scale_contract is not None:
             compute_kwargs["scale_contract"] = self.scale_contract
+        # Per-slice values for the per-slice validation rows (core.metrics.sample_scores).
+        per_sample = (
+            sample_inputs(predictions, targets, phase_source, slice_range, compute_kwargs)
+            if scoring_per_sample() and predictions.shape[0] > 1
+            else None
+        )
+        samples: dict[str, torch.Tensor] = {}
 
         for spec in self.config.metrics:
             if not spec.enabled:
                 continue
-            if only is not None and spec.name not in only:
+            if only is not None and (spec.name not in only or spec.name in self._subset_skips):
                 continue
 
             # Outside the ``try``: a phase metric fed a magnitude image is a
             # wiring defect, and the broad handler below would turn it into NaN.
             if MetricsRegistry.requires_complex(spec.name):
-                metric_preds = as_phase_bearing(spec.name, phase_source[0], "prediction")
-                metric_targets = as_phase_bearing(spec.name, phase_source[1], "target")
+                # Under domain="kspace" a real even-channel stack is interleaved k-space.
+                kspace = self.domain == "kspace"
+                metric_preds = as_phase_bearing(
+                    spec.name, phase_source[0], "prediction", interleaved=kspace
+                )
+                metric_targets = as_phase_bearing(
+                    spec.name, phase_source[1], "target", interleaved=kspace
+                )
             else:
                 metric_preds, metric_targets = predictions, targets
 
             try:
                 # Use SSOT registry with caching
                 if spec.name not in self._metric_instances:
-                    self._metric_instances[spec.name] = MetricsRegistry.get(
-                        spec.name, device=self.device
-                    )
+                    self._metric_instances[spec.name] = self._reuse.build(spec.name, self.device)
 
                 metric_inst = self._metric_instances[spec.name]
+                metric_kwargs = compute_kwargs
+                consumes = getattr(metric_inst, "consumes_slice_data_range", False)
+                if slice_range is not None and consumes:
+                    metric_kwargs = {**compute_kwargs, SLICE_DATA_RANGE_KWARG: slice_range}
 
                 # A distribution head (e.g. the heteroscedastic [mean, logvar] output of
                 # B-2.9) is deliberately wider than its target: `gaussian_nll` consumes
@@ -343,6 +437,8 @@ class ValidationMetricsComputer:
                 # These metrics accumulate during the loop and compute only once at finalize()
                 is_summary = getattr(metric_inst, "summarize", False)
 
+                if is_summary and self._summary_suspended:
+                    continue
                 if is_summary:
                     # Update internal state, but don't perform expensive full-pass computation
                     if hasattr(metric_inst, "update"):
@@ -352,7 +448,7 @@ class ValidationMetricsComputer:
                             metric_inst.update,
                             pred_for_metric,
                             metric_targets,
-                            compute_kwargs,
+                            metric_kwargs,
                             slot="update",
                         )
                     else:
@@ -363,7 +459,7 @@ class ValidationMetricsComputer:
                             getattr(metric_inst, "forward", metric_inst),
                             pred_for_metric,
                             metric_targets,
-                            compute_kwargs,
+                            metric_kwargs,
                             slot="call",
                         )
 
@@ -371,15 +467,19 @@ class ValidationMetricsComputer:
                     metrics[spec.name] = 0.0
                 else:
                     # Incremental metric (PSNR, SSIM, etc.); compute normally
+                    mark = len(guarded)
                     value = self._invoke_metric(
                         spec.name,
                         metric_inst,
                         getattr(metric_inst, "forward", metric_inst),
                         pred_for_metric,
                         metric_targets,
-                        compute_kwargs,
+                        metric_kwargs,
                         slot="call",
                     )
+                    if per_sample is not None:
+                        samples[spec.name] = self._score_samples(spec.name, metric_inst, per_sample)
+                    guard_checks.extend((spec.name, t, g) for t, g in guarded[mark:])
 
                     # Defer the host transfer for REAL SCALAR tensors only, so
                     # this stays value-identical to the `.item()` it replaces:
@@ -400,12 +500,18 @@ class ValidationMetricsComputer:
                         metrics[spec.name] = float("nan")
                         pending_keys.append(spec.name)
                         pending_scalars.append(value.detach())
+                        support = _coil_support_total(metric_inst, metric_kwargs)
+                        if support is not None:
+                            support_keys.append(spec.name)
+                            support_scalars.append(support)
                         continue
 
                     # Handle scalar tensors
                     if hasattr(value, "item"):
                         value = value.item()
                     metrics[spec.name] = float(value)
+                    if spec.name in samples:
+                        metrics[spec.name] = PerSampleValue(float(value), samples[spec.name])
 
             except KeyError as exc:
                 # RAISE (#173). This used to warn-and-`continue`, which produced a
@@ -496,15 +602,86 @@ class ValidationMetricsComputer:
                     self._warned_metrics.add(spec.name)
                 metrics[spec.name] = float("nan")
 
-        if pending_keys:
+        if pending_keys or guard_checks:
             # The single sync. Deliberately outside the per-metric `try`: an
             # error surfacing here is a device fault, not "metric X is bad", and
             # attributing it to whichever metric happens to be next would be a
             # worse lie than letting it propagate (pitfall #9).
-            for name, host_value in zip(pending_keys, fuse_to_host(pending_scalars), strict=True):
-                metrics[name] = host_value
+            guards = [t for _, t, _ in guard_checks]
+            host = fuse_to_host([*pending_scalars, *support_scalars, *guards])
+            n_pending = len(pending_keys)
+            n_support = n_pending + len(support_keys)
+            for (name, _, guard_name), scalar in zip(guard_checks, host[n_support:], strict=True):
+                try:
+                    check_codomain(scalar, metric_name=guard_name)
+                except ValueError as e:
+                    raise ValueError(
+                        f"Metric '{name}' raised ValueError (typically a shape mismatch "
+                        f"between pred and target): {e}. Fix the pipeline that produced the "
+                        "predictions / targets rather than ignoring the metric. CLAUDE.md "
+                        "pitfall #9."
+                    ) from e
+            for name, host_value in zip(pending_keys, host[:n_pending], strict=True):
+                metrics[name] = (
+                    PerSampleValue(host_value, samples[name]) if name in samples else host_value
+                )
+            for name, total in zip(support_keys, host[n_pending:n_support], strict=True):
+                # Exactly zero only: a NaN map gives a NaN total, and that stays a NaN.
+                if total == 0.0 and math.isnan(metrics[name]):
+                    self._declare_no_anatomy(name)
+                    metrics[name] = NotApplicableSample(
+                        NotApplicableReason.NO_ANATOMY_UNDER_COIL_MAPS
+                    )
 
         return metrics
+
+    def _graded(self, tensor: torch.Tensor) -> torch.Tensor:
+        """``tensor`` detached and on the computer's device; itself when it already is.
+
+        ``detach()`` always makes a new object, which would hide from ``batch_memo`` that two
+        calls grade the same tensor.
+        """
+        return (tensor.detach() if tensor.requires_grad else tensor).to(self.device)
+
+    def _score_samples(self, name: str, metric_inst: Any, inputs: list[Any]) -> torch.Tensor:
+        """``[B]`` float64: the metric on each slice's views, as a batch of one would score it."""
+        values = []
+        for one in inputs:
+            preds, targets = one.predictions, one.targets
+            if MetricsRegistry.requires_complex(name):
+                kspace = self.domain == "kspace"
+                preds = as_phase_bearing(name, one.phase_source[0], "prediction", interleaved=kspace)
+                targets = as_phase_bearing(name, one.phase_source[1], "target", interleaved=kspace)
+            kwargs = one.kwargs
+            if one.slice_range is not None and getattr(metric_inst, "consumes_slice_data_range", False):
+                kwargs = {**kwargs, SLICE_DATA_RANGE_KWARG: one.slice_range}
+            try:
+                value = self._invoke_metric(
+                    name,
+                    metric_inst,
+                    getattr(metric_inst, "forward", metric_inst),
+                    self._align_prediction(metric_inst, preds, targets, name),
+                    targets,
+                    kwargs,
+                    slot="call",
+                )
+            except MetricNotApplicableError:
+                value = float("nan")  # undefined on this slice alone, defined on the batch
+            values.append(torch.as_tensor(value, device=self.device).detach().reshape(()).double())
+        return torch.stack(values)
+
+    def _declare_no_anatomy(self, name: str) -> None:
+        reason = NotApplicableReason.NO_ANATOMY_UNDER_COIL_MAPS
+        self.last_not_applicable[name] = reason
+        if (name, reason) not in self._not_applicable_seen:
+            self._not_applicable_seen.add((name, reason))
+            logging.getLogger(__name__).warning(
+                "Metric '%s' is NOT APPLICABLE to a slice with no anatomy under the coil "
+                "maps (%s). The slice leaves this column's sample count; it is not a failed "
+                "computation. Further identical reports are suppressed.",
+                name,
+                reason,
+            )
 
     def _align_prediction(
         self,

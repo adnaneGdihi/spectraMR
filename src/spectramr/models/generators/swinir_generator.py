@@ -35,24 +35,6 @@ class RSTB(nn.Module):
         img_size: int = 224,
         patch_norm: bool = True,
     ):
-        """__init__.
-
-        Args:
-            dim (int): Description.
-            input_resolution (tuple[int, int]): Description.
-            depth (int): Description.
-            num_heads (int): Description.
-            window_size (int): Description.
-            mlp_ratio (float): Description.
-            qkv_bias (bool): Description.
-            qk_scale (Optional[float]): Description.
-            drop (float): Description.
-            attn_drop (float): Description.
-            drop_path (float): Description.
-            norm_layer (nn.Module): Description.
-            img_size (int): Description.
-            patch_norm (bool): Description.
-        """
         super().__init__()
 
         self.dim = dim
@@ -81,26 +63,10 @@ class RSTB(nn.Module):
         self.conv = nn.Conv2d(dim, dim, 3, 1, 1)
 
     def forward(self, x: torch.Tensor, x_size: tuple[int, int]) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for RSTB.
-
-        Executes PyTorch tensor operations.
-
+        """
         Args:
             x (torch.Tensor, shape (B, H*W, C)): Token sequence.
-            x_size (tuple[int, int]): The (H, W) the tokens tile.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            x_size (tuple[int, int]): The (H, W) the tokens tile."""
         res = x
         for block in self.residual_group:
             res = block(res, input_resolution=x_size)
@@ -119,14 +85,6 @@ class PatchEmbed(nn.Module):
         in_chans: int = 3,
         embed_dim: int = 96,
     ):
-        """__init__.
-
-        Args:
-            img_size (int): Description.
-            patch_size (int): Description.
-            in_chans (int): Description.
-            embed_dim (int): Description.
-        """
         super().__init__()
         self.img_size = img_size
         self.patch_size = patch_size
@@ -145,25 +103,6 @@ class PatchEmbed(nn.Module):
         self.norm = nn.LayerNorm(embed_dim)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for PatchEmbed.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         B, C, H, W = x.shape
         x = self.conv(x).flatten(2).transpose(1, 2)  # B Ph*Pw C
         x = self.norm(x)
@@ -180,14 +119,6 @@ class PatchUnEmbed(nn.Module):
         in_chans: int = 3,
         embed_dim: int = 96,
     ):
-        """__init__.
-
-        Args:
-            img_size (int): Description.
-            patch_size (int): Description.
-            in_chans (int): Description.
-            embed_dim (int): Description.
-        """
         super().__init__()
         self.img_size = img_size
         self.patch_size = patch_size
@@ -198,27 +129,6 @@ class PatchUnEmbed(nn.Module):
         self.embed_dim = embed_dim
 
     def forward(self, x: torch.Tensor, x_size: tuple[int, int]) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            x_size (tuple[int, int]): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for PatchUnEmbed.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            x_size (tuple[int, int]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         B, HW, C = x.shape
         x = x.transpose(1, 2).view(B, self.embed_dim, x_size[0], x_size[1])  # B Ph*Pw C
         return x
@@ -251,30 +161,9 @@ class SwinIRGenerator(IGenerator, nn.Module):
         drop_path_rate: float = 0.1,
         norm_layer: nn.Module = nn.LayerNorm,
         patch_norm: bool = True,
+        global_residual: bool = False,
         **kwargs,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            upscale (int): Description.
-            window_size (int): Description.
-            img_size (int): Description.
-            patch_size (int): Description.
-            in_chans (int): Description.
-            embed_dim (int): Description.
-            depths (tuple[int, ...]): Description.
-            num_heads (tuple[int, ...]): Description.
-            mlp_ratio (float): Description.
-            qkv_bias (bool): Description.
-            qk_scale (Optional[float]): Description.
-            drop_rate (float): Description.
-            attn_drop_rate (float): Description.
-            drop_path_rate (float): Description.
-            norm_layer (nn.Module): Description.
-            patch_norm (bool): Description.
-        """
         super().__init__()
         if patch_size != 1:
             raise ValueError(
@@ -284,6 +173,14 @@ class SwinIRGenerator(IGenerator, nn.Module):
         self.in_channels = in_channels
         self.out_channels = out_channels
         self.upscale = upscale
+        if not isinstance(global_residual, bool):
+            raise TypeError(f"global_residual must be a bool, got {global_residual!r}.")
+        if global_residual and (upscale != 1 or in_channels != out_channels):
+            raise ValueError(
+                "global_residual needs upscale == 1 and in_channels == out_channels, "
+                f"got upscale={upscale}, in_channels={in_channels}, out_channels={out_channels}."
+            )
+        self.global_residual = global_residual
         self.window_size = window_size
         self.img_size = img_size
         self.patch_size = patch_size
@@ -365,14 +262,7 @@ class SwinIRGenerator(IGenerator, nn.Module):
         self.apply(self._init_weights)
 
     def _init_weights(self, m):
-        # Weight initialization handled by centralized weight_initialization module
-        """_init_weights.
-
-        Args:
-            m (Any): Description.
-        Returns:
-            Any: Description.
-        """
+        # No-op: the layers keep PyTorch's default initialisation.
         pass
 
     @property
@@ -425,21 +315,9 @@ class SwinIRGenerator(IGenerator, nn.Module):
         return pos_embed
 
     def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
-        """Forward pass through the SwinIR model.
-
-        forward method for SwinIRGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass through the SwinIR model."""
         H, W = x.shape[2:]
+        inp = x
         x = self.check_image_size(x)
 
         # shallow feature extraction
@@ -461,7 +339,11 @@ class SwinIRGenerator(IGenerator, nn.Module):
         x = self.conv_before_upsample(x)
         x = self.upsample(x)
 
-        return x[:, :, : H * self.upscale, : W * self.upscale]
+        out = x[:, :, : H * self.upscale, : W * self.upscale]
+        if self.global_residual:
+            # Checked at construction: upscale == 1 and channels match, so shapes agree.
+            out = out + inp
+        return out
 
     def generate(self, z: torch.Tensor, **kwargs) -> torch.Tensor:
         """Generate samples using the generator interface.

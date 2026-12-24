@@ -57,6 +57,7 @@ from spectramr.core.cascade_round_trip import (
     legacy_linear_timestep,
     training_band,
 )
+from spectramr.core.validation_fingerprint import FINGERPRINT_KEY, combine_fingerprints
 
 __all__ = [
     "CASCADE_ID_COLUMNS",
@@ -83,6 +84,7 @@ def build_cascade_row(
     timestep: float | None,
     metrics: dict[str, Any],
     acceleration_realized: float | None = None,
+    input_fingerprint: Any = None,
 ) -> dict[str, Any]:
     """One tall row: the severity point as data, metrics under their own names.
 
@@ -102,6 +104,10 @@ def build_cascade_row(
     by SUBTRACTION (#1295). It is optional so a caller with no accelerator
     wired (the linear-fallback path) records ``None`` rather than restating the
     request and turning an unknown into a false confirmation.
+
+    ``input_fingerprint`` is the exact fingerprint of the masked input and mask
+    the rung scored (``core.validation_fingerprint``), so a pass that scored a
+    different input than the last one is detectable.
     """
     row: dict[str, Any] = {
         "acceleration_level": float(acceleration_level),
@@ -111,6 +117,8 @@ def build_cascade_row(
             None if acceleration_realized is None else float(acceleration_realized)
         ),
     }
+    if input_fingerprint is not None:
+        row[FINGERPRINT_KEY] = input_fingerprint
     # Identity keys win: a metric literally named `timestep` must not silently
     # overwrite the severity point this row is about.
     row.update({k: v for k, v in metrics.items() if k not in row})
@@ -127,7 +135,8 @@ def aggregate_cascade_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     would put two different numbers under two labels that claim to be the same
     measurement -- the failure this record shape exists to prevent.
 
-    Numeric values are averaged; non-numeric ones pass through from the first
+    Numeric values are averaged, per-batch input fingerprints are combined in
+    batch order, and other non-numeric values pass through from the first
     row of the group (dropping them is how the retired implementation lost 45
     columns). ``n_batches`` is emitted so the row states its own provenance; it
     is the GROUP size, so a column only some batches computed is averaged over
@@ -138,10 +147,13 @@ def aggregate_cascade_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     would fold a robustness probe into the training regime. Group order follows
     first appearance, so the ascending sweep stays ascending.
     """
+    # Deferred: the metrics package import walks every metric module.
+    from spectramr.core.metrics.pooled_ratio import part_mean, pool_ratio_columns
+
     grouped: dict[tuple[float, bool], list[dict[str, Any]]] = {}
     for row in rows:
-        key = (float(row["acceleration_level"]), bool(row["heldout"]))
-        grouped.setdefault(key, []).append(row)
+        point = (float(row["acceleration_level"]), bool(row["heldout"]))
+        grouped.setdefault(point, []).append(row)
 
     out: list[dict[str, Any]] = []
     for (level, heldout), group in grouped.items():
@@ -161,14 +173,22 @@ def aggregate_cascade_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if key in merged:
                 continue
             values = [r[key] for r in group if r.get(key) is not None]
+            if key == FINGERPRINT_KEY:
+                # A pass's fingerprint covers every batch it scored, in order.
+                merged[key] = combine_fingerprints(values) if values else None
+                continue
             # `bool` is an `int` subclass; excluded above as a grouping key, but
             # guard anyway so a boolean diagnostic is not averaged into 0.5.
             numeric = [v for v in values if isinstance(v, (int, float)) and not isinstance(v, bool)]
-            if numeric and len(numeric) == len(values):
+            pooled_part = part_mean(key, group)
+            if pooled_part is not None:
+                # A judge's per-slice sum is weighted by the batch's slices, as train.py weights it.
+                merged[key] = pooled_part
+            elif numeric and len(numeric) == len(values):
                 merged[key] = sum(numeric) / len(numeric)
             else:
                 merged[key] = values[0] if values else None
-        out.append(merged)
+        out.append(pool_ratio_columns(merged))
     return out
 
 

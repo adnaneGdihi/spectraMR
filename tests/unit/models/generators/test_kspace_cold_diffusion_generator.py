@@ -1,14 +1,17 @@
 from types import SimpleNamespace
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import pytest
 import torch
 import torch.nn as nn
 
+from spectramr.infrastructure.physics.dc_plan import DCPlan
 from spectramr.models.blocks.kspace_geometry_encoding import KSPACE_GEOMETRY_CHANNELS
 from spectramr.models.generators.kspace_cold_diffusion_generator import (
     KSpaceColdDiffusionGenerator,
 )
+from tests.unit.models.generators._node_support import to_node
+from tests.utils.optional_backends import requires_cuda_for_mamba
 
 #: Real channels the v2 geometry planes add to every non-exempt backbone input.
 _GEOMETRY_WIDTH = 2 * KSPACE_GEOMETRY_CHANNELS
@@ -17,7 +20,7 @@ _GEOMETRY_WIDTH = 2 * KSPACE_GEOMETRY_CHANNELS
 def _measurement_kwargs(x: torch.Tensor) -> dict:
     """The measurement kwargs a real training forward always supplies.
 
-    ``dc_method`` defaults to ``'hard'``, so a bare ``model(x, timestep=...)``
+    ``dc_method`` defaults to ``'hard'``, so a bare ``model(x, timesteps=...)``
     in train mode builds a DC layer and an output magnitude bound and then runs
     NEITHER, because both are gated on ``kspace_measured``. These tests passed
     that way for as long as the skip was silent — the mock-fed shape assertions
@@ -36,10 +39,10 @@ def test_generator_dc_methods_sourced_from_physics_ssot():
     frozenset, not a private literal copy (canonical-homes / SSOT). This keeps
     the model-internal DC builder and the reverse-diffusion sampler in lockstep
     (the 2026-07-05 ``dc_method='adaptive'`` divergence)."""
-    import spectramr.models.generators.kspace_cold_diffusion_generator as kcg
     from spectramr.infrastructure.physics import data_consistency as dc
+    from spectramr.infrastructure.physics import dc_plan
 
-    assert kcg.VALID_DC_METHODS is dc.VALID_DC_METHODS
+    assert dc_plan.VALID_DC_METHODS is dc.VALID_DC_METHODS
 
 
 def test_generator_builds_noise_adaptive_dc_layer():
@@ -90,6 +93,38 @@ def test_generator_builds_wiener_gain_dc_layer():
     assert model.dc_layer.log_scaled is True
     assert float(model.dc_layer.beta) == pytest.approx(0.5)
     assert "wiener_gain/alpha" in model.get_kan_trust_map_telemetry()
+
+
+def test_generator_builds_and_fires_the_whitened_guard():
+    """``dc_method='whitened_guard'`` builds the guard, its forward DC call clamps, and
+    the bind fraction reaches the telemetry the training loop reads."""
+    from spectramr.infrastructure.physics.whitened_guard_dc import WhitenedGuardDataConsistency
+
+    model = KSpaceColdDiffusionGenerator(
+        in_channels=8,
+        out_channels=8,
+        condition_with_smaps=False,
+        base_channels=8,
+        num_layers=2,
+        attention_type="none",
+        dc_method="whitened_guard",
+        dc_guard_radius=3.0,
+        dc_noise_sigma_source="committed",
+        kspace_log_scaled=False,
+    )
+    assert isinstance(model.dc_layer, WhitenedGuardDataConsistency)
+    assert model.dc_layer.guard_radius == 3.0
+    measured = torch.zeros(1, 8, 16, 16)
+    with torch.no_grad():
+        model(
+            torch.randn(1, 8, 16, 16),
+            timesteps=torch.zeros(1, dtype=torch.long),
+            kspace_measured=measured,
+            mask=torch.ones(1, 1, 16, 16),
+            measurement_noise_sigma=torch.full((1,), 1e-6),
+        )
+    bound = model.get_kan_trust_map_telemetry()["whitened_guard/bind_fraction"]
+    assert float(bound) > 0.5  # an untrained net sits far outside a 3e-6 disc around zero
 
 
 def test_wiener_gain_refuses_an_undeclared_kspace_domain():
@@ -172,7 +207,7 @@ class TestKSpaceColdDiffusionGenerator:
                 out_channels=2,
                 base_channels=8,
                 num_layers=2,
-                backbone_type="unet",
+                backbone={"type": "unet"},
                 attention_type="self",
             )
 
@@ -197,7 +232,7 @@ class TestKSpaceColdDiffusionGenerator:
         x = torch.randn(2, 2, 32, 32)
         timestep = torch.randint(0, 1000, (2,))
 
-        output = model(x, timestep=timestep, **_measurement_kwargs(x))
+        output = model(x, timesteps=timestep, **_measurement_kwargs(x))
 
         if isinstance(output, tuple):
             output = output[0]
@@ -226,14 +261,14 @@ class TestKSpaceColdDiffusionGenerator:
         timestep = torch.randint(0, 1000, (2,))
 
         model.train()
-        out = model(x, timestep=timestep, **_measurement_kwargs(x))
+        out = model(x, timesteps=timestep, **_measurement_kwargs(x))
         assert isinstance(out, tuple) and len(out) == 2
         post_dc, pre_dc = out
         assert torch.is_tensor(pre_dc)  # not None
         assert pre_dc.shape == post_dc.shape
 
         model.eval()
-        out_eval = model(x, timestep=timestep, **_measurement_kwargs(x))
+        out_eval = model(x, timesteps=timestep, **_measurement_kwargs(x))
         assert torch.is_tensor(out_eval)  # single tensor in eval, not a tuple
 
     def test_output_kspace_clip_ratio_rejects_nonpositive(self):
@@ -285,14 +320,14 @@ class TestKSpaceColdDiffusionGenerator:
         )
         bounded.train()
         with torch.no_grad():
-            ob = bounded(x, timestep=t, kspace_measured=measured, mask=mask)
+            ob = bounded(x, timesteps=t, kspace_measured=measured, mask=mask)
         ob = ob[0] if isinstance(ob, tuple) else ob
         assert float(ob.abs().max()) <= ceil + 1e-4
 
         free = KSpaceColdDiffusionGenerator(**kw)  # guard off (default None)
         free.train()
         with torch.no_grad():
-            of = free(x, timestep=t, kspace_measured=measured, mask=mask)
+            of = free(x, timesteps=t, kspace_measured=measured, mask=mask)
         of = of[0] if isinstance(of, tuple) else of
         assert float(of.abs().max()) > ceil  # unbounded head exceeds the ceiling
 
@@ -326,7 +361,7 @@ class TestKSpaceColdDiffusionGenerator:
         with torch.no_grad():
             out = model(
                 torch.randn(1, 2, 32, 32),
-                timestep=torch.zeros(1, dtype=torch.long),
+                timesteps=torch.zeros(1, dtype=torch.long),
                 kspace_measured=measured,
                 mask=mask,
             )
@@ -344,39 +379,21 @@ class TestKSpaceColdDiffusionGenerator:
         # The mask matches x: a mismatched mask is refused earlier, by the
         # geometry planes, so it cannot reach the DC alignment check under test.
         with pytest.raises(ValueError, match="do not align"):
-            model(x, timestep=torch.zeros(1, dtype=torch.long), kspace_measured=measured,
+            model(x, timesteps=torch.zeros(1, dtype=torch.long), kspace_measured=measured,
                   mask=torch.ones(1, 1, 16, 16))
 
-    def test_output_clip_skips_on_a_batch_mismatch_without_dc(self):
+    def test_output_clip_refuses_a_batch_mismatch_without_dc(self):
         """The clip ceiling is per sample, so a measurement it cannot broadcast
-        against is skipped; with DC off that is the only consumer of it."""
+        against is refused rather than skipped; with DC off that is the only consumer of it."""
         torch.manual_seed(0)
-        model = self._clip_generator(dc_method="none")
-        # The same weights without the ceiling, which is what a skip must produce.
-        twin = KSpaceColdDiffusionGenerator(
-            in_channels=2,
-            out_channels=2,
-            condition_with_smaps=False,
-            base_channels=8,
-            num_layers=2,
-            attention_type="none",
-            kspace_log_scaled=False,
-            dc_method="none",
-        )
-        twin.load_state_dict(model.state_dict())
+        model = self._clip_generator(**_NO_DC)
         model.train()
-        twin.train()
         x = torch.randn(1, 2, 16, 16)
         t = torch.zeros(1, dtype=torch.long)
-        measured = 0.001 * torch.randn(2, 2, 16, 16)
+        measured = 0.001 * torch.randn(2, 2, 16, 16)  # batch 2 != x batch 1
         mask = torch.ones(1, 1, 16, 16)
-        with torch.no_grad():
-            out = model(x, timestep=t, kspace_measured=measured, mask=mask)
-            ref = twin(x, timestep=t, mask=mask)
-        out = out[0] if isinstance(out, tuple) else out
-        ref = ref[0] if isinstance(ref, tuple) else ref
-        assert torch.isfinite(out).all()
-        assert torch.equal(out, ref), "a skipped ceiling must leave the prediction untouched"
+        with pytest.raises(ValueError, match="does not match the prediction"):
+            model(x, timesteps=t, kspace_measured=measured, mask=mask)
 
     def test_timesteps_kwarg_binds_num_timesteps(self):
         """model_kwargs.timesteps must drive num_timesteps (the time-embedding
@@ -445,7 +462,7 @@ class TestKSpaceColdDiffusionGenerator:
         x = torch.randn(2, 2, 32, 32)
         timestep = torch.randint(0, 1000, (2,))
 
-        output = model(x, timestep=timestep, **_measurement_kwargs(x))
+        output = model(x, timesteps=timestep, **_measurement_kwargs(x))
 
         if isinstance(output, tuple):
             output = output[0]
@@ -475,7 +492,7 @@ class TestKSpaceColdDiffusionGenerator:
             # difference under test. Previously DC was built and then silently
             # skipped for want of a measurement, which happened to give the same
             # result for the wrong reason.
-            dc_method="none",
+            **_NO_DC,
         )
 
         x = torch.randn(1, 2, 32, 32)
@@ -515,14 +532,14 @@ class TestKSpaceColdDiffusionGenerator:
             condition_with_smaps=False,
             base_channels=8,
             num_layers=2,
-            backbone_type="complex_unet",
+            backbone={"type": "complex_unet"},
             attention_type="dual_domain",
         )
 
         x = torch.randn(2, 2, 32, 32)
         timestep = torch.randint(0, 1000, (2,))
 
-        output = model(x, timestep=timestep, **_measurement_kwargs(x))
+        output = model(x, timesteps=timestep, **_measurement_kwargs(x))
 
         if isinstance(output, tuple):
             output = output[0]
@@ -563,7 +580,7 @@ class TestKSpaceColdDiffusionDCBlobRegression:
             num_layers=2,
             attention_type=attention_type,
             activation="complex",
-            backbone_type="complex_unet",
+            backbone={"type": "complex_unet"},
             force_pure_kspace=True,
             condition_with_smaps=False,
             num_timesteps=1000,
@@ -602,10 +619,10 @@ class TestKSpaceColdDiffusionDCBlobRegression:
         try:
             with torch.no_grad():
                 const["v"] = 1.0
-                o1 = model(x, timesteps=t, mask=mask)
+                o1 = model(x, timesteps=t, mask=mask, generator_dc=False)
                 o1 = o1[0] if isinstance(o1, tuple) else o1
                 const["v"] = -1.0
-                o2 = model(x, timesteps=t, mask=mask)
+                o2 = model(x, timesteps=t, mask=mask, generator_dc=False)
                 o2 = o2[0] if isinstance(o2, tuple) else o2
         finally:
             handle.remove()
@@ -676,6 +693,31 @@ class TestKSpaceColdDiffusionMultiStepSample:
     (matching ``forward()``) so the downstream cold-branch IFFT stays correct —
     calling ``generate()`` (image output) instead would re-create the DC blob."""
 
+    @pytest.mark.parametrize("log_scaled", [False, True])
+    def test_generate_combines_interleaved_coils(self, log_scaled):
+        """``generate`` reads the sampler's (Re, Im) pairs, in linear k-space, as [B, 1, H, W]."""
+        from types import SimpleNamespace
+
+        from spectramr.infrastructure.physics.coil_basis import unit_coil_rss
+        from spectramr.infrastructure.physics.fft_ops import fft2c
+        from spectramr.models.diffusion.reverse_domain import stacked_kspace
+        from spectramr.models.generators.kspace_cold_diffusion.sampling import generate
+
+        gen = torch.Generator().manual_seed(0)
+        image = torch.randn(2, 1, 16, 16, dtype=torch.complex64, generator=gen)
+        maps = torch.randn(2, 3, 16, 16, dtype=torch.complex64, generator=gen)
+        maps = unit_coil_rss(maps)
+        k = stacked_kspace(fft2c(image * maps), torch.zeros(1), log_scaled=log_scaled)
+        stub = SimpleNamespace(
+            sample=lambda **_kw: k, _kspace_log_scaled=log_scaled, _sampling_steps=2
+        )
+
+        out = generate(stub, k, sensitivity_maps=maps)
+        torch.testing.assert_close(out, image.abs(), atol=1e-4, rtol=1e-4)
+        assert torch.equal(generate(stub, k, output_domain="kspace"), k)
+        with pytest.raises(ValueError, match="no sensitivity_maps"):
+            generate(stub, k)
+
     def test_sample_returns_finite_kspace_matching_measurement(self):
         model = KSpaceColdDiffusionGenerator(
             in_channels=2,
@@ -707,7 +749,6 @@ class TestKSpaceColdDiffusionMultiStepSample:
         assert torch.isfinite(out).all(), "sample() produced non-finite k-space"
 
 
-
 class TestChannelAdapterWidthContract:
     """The train/validation width skew that made experiment_11_attention_none's
     R8x/R32x fakes anticorrelated with their targets (#1326 on the sampling
@@ -736,7 +777,7 @@ class TestChannelAdapterWidthContract:
             "out_channels": self.IN_CH,
             "base_channels": 8,
             "num_layers": 2,
-            "backbone_type": "complex_unet",
+            "backbone": {"type": "complex_unet"},
             "attention_type": "none",
             "timesteps": 4,
             "kspace_log_scaled": False,
@@ -1050,7 +1091,7 @@ class TestInternalDCBackboneSmapChannels:
             out_channels=8,
             base_channels=16,
             num_layers=2,
-            backbone_type=backbone_type,
+            backbone={"type": backbone_type},
             # force_pure_kspace is incidental to what this class asserts (S-map
             # channel arithmetic). It was True; the internal-DC backbones now
             # reject that pairing, because their MaskedReplacementDataConsistency takes an
@@ -1149,6 +1190,47 @@ class TestWaveletGateDispatch:
         )
         assert block.attention.inner.gate_type == "kan"
 
+    def test_unread_kwarg_is_refused_at_build(self):
+        """The dispatch used to filter ``num_bands`` away in silence; now it raises."""
+        from spectramr.models.generators.kspace_cold_diffusion_generator import (
+            KSpaceUpsampleBlock,
+        )
+
+        with pytest.raises(ValueError, match="num_bands"):
+            KSpaceUpsampleBlock(
+                in_channels=8,
+                out_channels=8,
+                attention_type="wavelet_freq",
+                kan_dual_domain_kwargs={"num_levels": 1, "num_bands": 8},
+                feature_domain="kspace",
+            )
+
+    def test_unread_kwarg_is_a_config_defect(self):
+        """The audit reports it through backbone_kwargs_defects, not only the build."""
+        from spectramr.models.generators.kspace_cold_diffusion.kwarg_refusals.refusals import (
+            backbone_kwargs_defects,
+        )
+
+        clean = {
+            "backbone": {"type": "complex_unet"},
+            "force_pure_kspace": True,
+            "attention_type": "wavelet_freq",
+            "kan_dual_domain_kwargs": {"num_levels": 2},
+        }
+        planted = {**clean, "kan_dual_domain_kwargs": {"num_levels": 2, "num_bands": 8}}
+        assert not [d for d in backbone_kwargs_defects(clean) if "kan_dual_domain_kwargs" in d]
+        assert any("num_bands" in d for d in backbone_kwargs_defects(planted))
+
+    def test_spatial_still_builds_only_in_the_up_block(self):
+        from spectramr.models.generators.kspace_cold_diffusion_generator import (
+            KSpaceDownsampleBlock,
+            KSpaceUpsampleBlock,
+        )
+
+        up = KSpaceUpsampleBlock(8, 8, attention_type="spatial", feature_domain="image")
+        assert type(up.attention.inner).__name__ == "CBAMSpatialAttention"
+        with pytest.raises(ValueError, match="Unsupported attention_type"):
+            KSpaceDownsampleBlock(8, 8, attention_type="spatial", feature_domain="image")
 
 
 class TestChannelAttentionIsPhasePreservingOnComplexFeatures:
@@ -1345,7 +1427,7 @@ class TestFeatureDomainDerivation:
             base_channels=16,
             num_res_blocks=2,
             attention_type="kan_dual_domain",
-            backbone_type="complex_unet",
+            backbone={"type": "complex_unet"},
             force_pure_kspace=True,
             activation="complex",
             time_embedding_dim=64,
@@ -1361,7 +1443,7 @@ class TestFeatureDomainDerivation:
             base_channels=16,
             num_res_blocks=2,
             attention_type="dual_domain",
-            backbone_type="complex_unet",
+            backbone={"type": "complex_unet"},
             force_pure_kspace=False,
             activation="complex",
             time_embedding_dim=64,
@@ -1379,7 +1461,7 @@ class TestFeatureDomainDerivation:
                 base_channels=16,
                 num_res_blocks=2,
                 attention_type="self",
-                backbone_type="unet",
+                backbone={"type": "unet"},
                 force_pure_kspace=True,
                 activation="complex",
                 time_embedding_dim=64,
@@ -1393,7 +1475,7 @@ class TestFeatureDomainDerivation:
             base_channels=16,
             num_res_blocks=2,
             attention_type="none",
-            backbone_type="unet",
+            backbone={"type": "unet"},
             force_pure_kspace=True,
             activation="complex",
             time_embedding_dim=64,
@@ -1557,20 +1639,23 @@ class TestReverseSamplingModeKnob:
 
     def test_reverse_physics_fires_on_the_sample_path(self):
         """Support-ordered commitment with the joint-TV projection runs under ``sample()``."""
-        model = KSpaceColdDiffusionGenerator(
-            in_channels=2,
-            out_channels=2,
-            base_channels=8,
-            num_layers=2,
-            attention_type="none",
-            process_type="cold_diffusion",
-            kspace_log_scaled=False,
-            condition_with_smaps=False,
-            reverse_sampling_mode="support_ordered_dc",
-            reverse_support_radius=2,
-            reverse_projection="joint_tv",
-            reverse_integrity_check="raise",
-        ).eval()
+        arm: dict[str, Any] = {
+            "in_channels": 2,
+            "out_channels": 2,
+            "base_channels": 8,
+            "num_layers": 2,
+            "attention_type": "none",
+            "process_type": "cold_diffusion",
+            "kspace_log_scaled": False,
+            "condition_with_smaps": False,
+            "reverse_sampling_mode": "support_ordered_dc",
+            "reverse_support_radius": 2,
+            "reverse_projection": "joint_tv",
+            "reverse_integrity_check": "raise",
+        }
+        with pytest.raises(ValueError, match="no line axis"):
+            KSpaceColdDiffusionGenerator(acceleration_type="gaussian", **arm)
+        model = KSpaceColdDiffusionGenerator(acceleration_type="equispaced", **arm).eval()
         meas = torch.randn(1, 2, 32, 32)
         mask = torch.zeros(1, 1, 32, 32)
         mask[..., 14:19, :] = 1.0
@@ -1611,6 +1696,44 @@ class TestReverseSamplingModeKnob:
             assert model.last_reverse_stats["reverse_physics"]["reverse_dc"] == reverse_dc
         assert not torch.allclose(outs["per_step"], outs["unconstrained"])
 
+    @staticmethod
+    def _noise_order_arm() -> KSpaceColdDiffusionGenerator:
+        return KSpaceColdDiffusionGenerator(
+            in_channels=2,
+            out_channels=2,
+            base_channels=8,
+            num_layers=2,
+            attention_type="none",
+            process_type="cold_diffusion",
+            kspace_log_scaled=False,
+            condition_with_smaps=False,
+            reverse_sampling_mode="replace_freeze_dc",
+            reverse_integrity_check="raise",
+            sampler_sigma=0.1,
+            sampler_seed=0,
+            reverse_noise_order="after_bound",
+        ).eval()
+
+    def test_the_noise_order_reaches_the_sample_path_and_is_stamped(self):
+        mask = torch.zeros(1, 1, 32, 32)
+        mask[..., 14:19, :] = 1.0
+        mask[..., ::4, :] = 1.0
+        meas = torch.randn(1, 2, 32, 32, generator=torch.Generator().manual_seed(1)) * mask
+        model = self._noise_order_arm()
+        with torch.no_grad():
+            model.sample(measurement=meas, mask=mask, inference_timesteps=3)
+        stats = model.last_reverse_stats
+        assert stats["reverse_physics"]["noise_order"] == "after_bound"
+        assert stats["integrity_steps_verified"] == stats["effective_steps"] > 0
+
+    def test_a_noise_order_under_a_non_cold_sampler_raises(self):
+        """PLANTED: only cold_mri reads the order; another sampler would drop it silently."""
+        model = self._noise_order_arm()
+        model._sampler_name = "stub_sampler"
+        mask = torch.ones(1, 1, 32, 32)
+        with pytest.raises(ValueError, match="reverse_noise_order orders"):
+            model.sample(measurement=torch.randn(1, 2, 32, 32), mask=mask, inference_timesteps=3)
+
 
 class TestTimestepEmbeddingScaleKnob:
     """``model_kwargs.timestep_embedding_scale`` is read, validated at build and
@@ -1619,7 +1742,8 @@ class TestTimestepEmbeddingScaleKnob:
     def _build(self, **kwargs):
         return KSpaceColdDiffusionGenerator(
             in_channels=2, out_channels=2, base_channels=8, num_layers=2,
-            attention_type="none", **kwargs,
+            # complex_unet honours every scale; the default unet refuses horizon_band.
+            attention_type="none", backbone={"type": "complex_unet"}, **kwargs,
         )
 
     def test_default_is_the_legacy_dividing_form(self):
@@ -1649,7 +1773,7 @@ class TestKSpaceFeatureNormPlumbing:
             num_layers=2,
             attention_type="none",
             force_pure_kspace=True,
-            backbone_type="complex_unet",
+            backbone={"type": "complex_unet"},
             kspace_feature_norm="rms",
         )
         norms = [m for m in model.modules() if isinstance(m, ComplexRMSNorm)]
@@ -1665,7 +1789,7 @@ class TestKSpaceFeatureNormPlumbing:
                 base_channels=8,
                 num_layers=2,
                 attention_type="none",
-                backbone_type="unet",
+                backbone={"type": "unet"},
                 kspace_feature_norm="rms",
             )
 
@@ -1686,7 +1810,7 @@ class TestKSpaceFeatureNormPlumbing:
                 num_layers=2,
                 attention_type="none",
                 force_pure_kspace=True,
-                backbone_type="unet",
+                backbone={"type": "unet"},
                 kspace_feature_norm="rms",
             )
 
@@ -1699,7 +1823,7 @@ class TestKSpaceFeatureNormPlumbing:
             num_layers=2,
             attention_type="none",
             force_pure_kspace=True,
-            backbone_type="complex_unet",
+            backbone={"type": "complex_unet"},
             time_embedding_dim=64,
         )
         assert model.backbone.backbone.time_embedding_dim == 64
@@ -1889,7 +2013,7 @@ class TestAttentionDefaultIsBackboneAware:
 
     def test_complex_unet_keeps_self_attention(self) -> None:
         """The other backbone's default is unchanged — this is not a global swap."""
-        assert _tiny(backbone_type="complex_unet") is not None
+        assert _tiny(backbone={"type": "complex_unet"}) is not None
 
 
 # ---------------------------------------------------------------------------
@@ -1910,6 +2034,13 @@ class TestAttentionDefaultIsBackboneAware:
 # constructed without the ``.[mamba]`` extra, so it was never measured.
 # ---------------------------------------------------------------------------
 
+#: DC declared off. Only the unconstrained freeze loop runs without a DC operator.
+_NO_DC = {
+    "dc_method": "none",
+    "reverse_dc": "unconstrained",
+    "reverse_sampling_mode": "replace_freeze_dc",
+}
+
 _SEAMLESS = [
     "swin_diff_rec",
     "swin_diff_rec_kan",
@@ -1919,26 +2050,80 @@ _SEAMLESS = [
     "restormer",
     "swinir",
     "vision_transformer",
-    "vit",
     "swin_transformer",
     "vision_mamba",
-    "mamba_unet",
     "dit",
     "uvit",
-    "u_vit",
     "hat",
     "diffit",
     "kspace_ar",
     "kspace_masked",
+    "kspace_former",
+    "classical_sense",
+    "e2e_varnet",
+    "modl",
+    "score_mri",
+    "sense_combined_unet",
 ]
+
+#: What a seamless backbone needs beyond the shared kwargs: the classical solver has no defaults.
+_UNROLLED_SEAT = {
+    "condition_with_smaps": False,
+    "kspace_geometry_planes": [],
+    "kspace_log_scaled": False,
+}
+_SEAMLESS_KWARGS = {
+    "classical_sense": {
+        "classical_regularization": "none",
+        "classical_num_iterations": 2,
+        "kspace_log_scaled": False,
+    },
+    "e2e_varnet": {
+        **_UNROLLED_SEAT,
+        "e2e_varnet_num_cascades": 1,
+        "e2e_varnet_chans": 2,
+        "e2e_varnet_pools": 1,
+        "e2e_varnet_sens_chans": 2,
+        "e2e_varnet_sens_pools": 1,
+    },
+    "sense_combined_unet": {
+        **_UNROLLED_SEAT,
+        # The anchor needs a line acquisition with an always-acquired centre.
+        "acceleration_type": "density_nested",
+        "mask_direction": "phase",
+        "phase_encode_axis": -1,
+    },
+    "modl": {
+        **_UNROLLED_SEAT,
+        "modl_num_unrolls": 1,
+        "modl_cg_iterations": 1,
+        "modl_features": 2,
+        "modl_layers": 2,
+    },
+    "score_mri": {
+        "kspace_log_scaled": False,
+        "score_mri_sigma_min": 0.01,
+        "score_mri_sigma_max": 5.0,
+        "score_mri_num_steps": 2,
+        "score_mri_snr": 0.16,
+        "score_mri_corrector_steps": 1,
+        "score_mri_dc_weight": 1.0,
+        "score_mri_seed": 0,
+        "score_mri_channel_mult": [1, 2],
+    },
+}
 
 #: Names in ``_SEAMLESS`` that cannot be CONSTRUCTED in this environment, so the
 #: build-side cases below skip them while the raise-side cases still run: the
 #: mamba pair needs the ``.[mamba]`` extra (deliberately outside ``[dev]``).
-_SEAMLESS_UNBUILDABLE = {"vision_mamba", "mamba_unet"}
+_SEAMLESS_UNBUILDABLE = {"vision_mamba"}
 
-#: Line-token backbones have no image-domain view, so they build only under pure k-space.
-_PURE_KSPACE_ONLY = {"kspace_ar", "kspace_masked"}
+#: Line-token backbones have no image-domain view, and the classical solver reads k-space.
+_PURE_KSPACE_ONLY = {"kspace_ar", "kspace_masked", "classical_sense", "score_mri"}
+
+#: Seamless backbones that never read the timestep: the generator refuses to build on them.
+_TIME_BLIND = {"restormer", "swinir", "vision_transformer", "swin_transformer"}
+_TIME_BLIND_MATCH = "never reads the diffusion timestep"
 
 
 @pytest.mark.parametrize("backbone", _SEAMLESS)
@@ -1947,14 +2132,16 @@ def test_seamless_backbone_rejects_non_none_attention(backbone, attention):
     """A backbone with no attention seam must RAISE rather than silently drop
     the request. The message has to name 'none' (the fix) and 'complex_unet'
     (where the seam actually lives), so the user can act without grepping."""
-    with pytest.raises(ValueError, match="no attention seam"):
+    match = _TIME_BLIND_MATCH if backbone in _TIME_BLIND else "no attention seam"
+    with pytest.raises(ValueError, match=match):
         KSpaceColdDiffusionGenerator(
             in_channels=2,
             out_channels=2,
             base_channels=8,
             num_layers=2,
-            backbone_type=backbone,
+            **to_node({"backbone_type": backbone, **_SEAMLESS_KWARGS.get(backbone, {})}),
             attention_type=attention,
+            force_pure_kspace=backbone in _PURE_KSPACE_ONLY,
         )
 
 
@@ -1964,26 +2151,33 @@ def test_seamless_backbone_accepts_none_attention(backbone):
     Guarding must not make these backbones unreachable."""
     if backbone in _SEAMLESS_UNBUILDABLE:
         pytest.skip(f"{backbone} needs the .[mamba] extra to construct")
+    if backbone in _TIME_BLIND:
+        with pytest.raises(ValueError, match=_TIME_BLIND_MATCH):
+            KSpaceColdDiffusionGenerator(
+                in_channels=2, out_channels=2, backbone={"type": backbone}, attention_type="none"
+            )
+        return
     model = KSpaceColdDiffusionGenerator(
         in_channels=2,
         out_channels=2,
         base_channels=8,
         num_layers=2,
-        backbone_type=backbone,
+        **to_node({"backbone_type": backbone, **_SEAMLESS_KWARGS.get(backbone, {})}),
         attention_type="none",
         force_pure_kspace=backbone in _PURE_KSPACE_ONLY,
     )
     assert isinstance(model, nn.Module)
 
 
-def test_seamless_set_excludes_the_backbone_that_has_a_seam():
-    """complex_unet DOES implement the block-attention seam, so it must never be
-    caught by this guard — that would delete the cohort's whole attention axis.
-    Anchors the set against the class attribute rather than a literal copy."""
-    assert "complex_unet" not in KSpaceColdDiffusionGenerator._SEAMLESS_ATTENTION_BACKBONES
-    assert "unet" not in KSpaceColdDiffusionGenerator._SEAMLESS_ATTENTION_BACKBONES
-    # unet has its own, narrower guard (none/channel/spatial) — keep them distinct.
-    assert set(_SEAMLESS) == set(KSpaceColdDiffusionGenerator._SEAMLESS_ATTENTION_BACKBONES)
+def test_only_the_seam_table_builds_attention():
+    """complex_unet and unet own the seam; every backbone listed here has none.
+    Anchors the set against attention_plan's positive table rather than a copy."""
+    from spectramr.models.blocks.attention_plan import ATTENTION_SEAM, SEAM_NONE, attention_seam
+
+    assert set(ATTENTION_SEAM) == {"complex_unet", "unet"}
+    for backbone in _SEAMLESS:
+        seam = attention_seam(backbone, force_pure_kspace=False, use_complex_conv=False)
+        assert seam == SEAM_NONE, backbone
 
 
 @pytest.mark.parametrize("backbone", _SEAMLESS)
@@ -1995,12 +2189,14 @@ def test_seamless_backbone_unspecified_attention_resolves_to_none(backbone):
     branch of this resolution was written to prevent."""
     if backbone in _SEAMLESS_UNBUILDABLE:
         pytest.skip(f"{backbone} needs the .[mamba] extra to construct")
+    if backbone in _TIME_BLIND:
+        pytest.skip(f"{backbone} is refused as timestep-blind before attention resolves")
     model = KSpaceColdDiffusionGenerator(
         in_channels=2,
         out_channels=2,
         base_channels=8,
         num_layers=2,
-        backbone_type=backbone,
+        **to_node({"backbone_type": backbone, **_SEAMLESS_KWARGS.get(backbone, {})}),
         force_pure_kspace=backbone in _PURE_KSPACE_ONLY,
     )
     assert isinstance(model, nn.Module)
@@ -2020,7 +2216,7 @@ def test_internal_dc_backbone_rejects_force_pure_kspace(backbone):
             out_channels=2,
             base_channels=8,
             num_layers=2,
-            backbone_type=backbone,
+            backbone={"type": backbone},
             attention_type="none",
             force_pure_kspace=True,
         )
@@ -2035,7 +2231,7 @@ def test_internal_dc_backbone_builds_in_bridge_mode(backbone):
         out_channels=2,
         base_channels=8,
         num_layers=2,
-        backbone_type=backbone,
+        backbone={"type": backbone},
         attention_type="none",
         force_pure_kspace=False,
     )
@@ -2059,7 +2255,7 @@ class TestGradCheckpointingDelegation:
             base_channels=16,
             num_layers=2,
             attention_type="none",
-            backbone_type="complex_unet",
+            backbone={"type": "complex_unet"},
         )
 
     def test_model_builder_native_branch_is_reachable(self):
@@ -2122,9 +2318,25 @@ def test_fallback_concat_prepares_smaps_and_leaves_sense_input_untouched() -> No
     """
     import ast
     import inspect
-    import textwrap
 
-    src = textwrap.dedent(inspect.getsource(KSpaceColdDiffusionGenerator.forward))
+    from spectramr.models.generators.kspace_cold_diffusion import (
+        forward_clip,
+        forward_conditioning,
+        forward_dc,
+        forward_inputs,
+        forward_smaps,
+    )
+
+    src = "\n".join(
+        inspect.getsource(f)
+        for f in (
+            forward_inputs.forward,
+            forward_conditioning.condition_and_run,
+            forward_smaps.project_smaps,
+            forward_dc.apply_dc,
+            forward_clip.clip_and_return,
+        )
+    )
     tree = ast.parse(src)
 
     prepared = [
@@ -2162,7 +2374,7 @@ def test_the_projection_refuses_to_guess_the_kspace_domain() -> None:
         out_channels=4,
         base_channels=8,
         num_layers=2,
-        backbone_type="complex_unet",
+        backbone={"type": "complex_unet"},
         attention_type="none",
         timesteps=4,
         condition_with_smaps=False,
@@ -2196,7 +2408,7 @@ class TestTheOneWidthResolver:
         kwargs = {
             "in_channels": 8,
             "out_channels": 8,
-            "backbone_type": backbone_type,
+            "backbone": {"type": backbone_type},
             "condition_with_smaps": True,
             "base_channels": 8,
             "num_timesteps": 4,
@@ -2392,7 +2604,7 @@ class TestSampleStartTimestepForwarding:
 
         with caplog.at_level(
             logging.WARNING,
-            logger="spectramr.models.generators.kspace_cold_diffusion_generator",
+            logger="spectramr.models.generators.kspace_cold_diffusion.sampling_loop",
         ):
             self._generator().sample(measurement, mask=mask, start_timestep=7)
 
@@ -2445,7 +2657,7 @@ class TestForcePureKSpaceDomainGuard:
             base_channels=16,
             num_res_blocks=2,
             attention_type="none",
-            backbone_type=backbone_type,
+            backbone={"type": backbone_type},
             force_pure_kspace=True,
             activation="complex",
             time_embedding_dim=64,
@@ -2550,19 +2762,9 @@ class TestRepetitionFusionCapabilityProbes:
         import ast
         import inspect
 
-        from spectramr.models.generators import kspace_cold_diffusion_generator as mod
+        from spectramr.models.generators.kspace_cold_diffusion.init_stages import process
 
-        tree = ast.parse(inspect.getsource(mod))
-        gen_cls = next(
-            n
-            for n in ast.walk(tree)
-            if isinstance(n, ast.ClassDef) and n.name == "KSpaceColdDiffusionGenerator"
-        )
-        init = next(
-            n
-            for n in ast.walk(gen_cls)
-            if isinstance(n, ast.FunctionDef) and n.name == "__init__"
-        )
+        init = ast.parse(inspect.getsource(process.build_process)).body[0]
 
         # Every ComplexRepetitionFusion(...) call inside __init__ must sit under
         # an `if` that tests num_repetitions.
@@ -2751,6 +2953,46 @@ def test_generator_declares_that_it_exposes_pre_dc():
     # keys; `train.py:_all_reduce_val_metrics` packs sorted keys positionally,
     # so that decision has to be rank-invariant.
     assert KSpaceColdDiffusionGenerator.exposes_pre_dc is True
+
+
+class _ZeroBackbone(nn.Module):
+    def __init__(self, channels: int) -> None:
+        super().__init__()
+        self.channels = channels
+
+    def forward(self, x: torch.Tensor, **_: object) -> torch.Tensor:
+        return x.new_zeros(x.shape[0], self.channels, *x.shape[2:])
+
+
+@pytest.mark.parametrize(("backbone_type", "pure"), [("unet", False), ("complex_unet", True)])
+def test_output_residual_input_returns_the_measured_coils_when_the_backbone_is_silent(
+    backbone_type: str, pure: bool
+):
+    model = _dc_generator(
+        dc_method="hard",
+        kspace_log_scaled=False,
+        backbone={"type": backbone_type},
+        force_pure_kspace=pure,
+        output_residual="input",
+    ).eval()
+    bridge = model.backbone
+    bridge.backbone = _ZeroBackbone(bridge.config.out_channels)
+    x = torch.randn(2, bridge.config.in_channels, 16, 16)
+    out = bridge(x)
+    torch.testing.assert_close(out, x[:, : out.shape[1]], atol=1e-5, rtol=0)
+
+
+def test_a_checkpoint_does_not_load_across_output_residual():
+    from spectramr.domain.exceptions import ConfigurationError
+
+    kwargs = {"dc_method": "hard", "kspace_log_scaled": False, "backbone": {"type": "complex_unet"}}
+    plain = _dc_generator(**kwargs)
+    residual = _dc_generator(**kwargs, output_residual="input")
+    with pytest.raises(ConfigurationError, match="output_residual='none'"):
+        residual.load_state_dict(plain.state_dict())
+    with pytest.raises(ConfigurationError, match="output_residual='input'"):
+        plain.load_state_dict(residual.state_dict())
+    residual.load_state_dict(_dc_generator(**kwargs, output_residual="input").state_dict())
 
 
 def test_eval_forward_without_the_flag_still_returns_a_bare_tensor():
@@ -3079,7 +3321,7 @@ def _null_space_generator(size: int = 32):
         base_channels=16,
         num_res_blocks=4,
         attention_type="null_space_dual_domain",
-        backbone_type="complex_unet",
+        backbone={"type": "complex_unet"},
         force_pure_kspace=True,
         activation="complex",
         time_embedding_dim=64,
@@ -3165,7 +3407,7 @@ _BAND_BASE = {
     "num_layers": 2,
     "attention_type": "none",
     "force_pure_kspace": True,
-    "backbone_type": "complex_unet",
+    "backbone": {"type": "complex_unet"},
     "condition_with_smaps": False,
     "use_dc": False,
     "kspace_log_scaled": False,
@@ -3193,7 +3435,7 @@ class TestRadialBandTokensPlumbing:
         assert self._tokens(self._generator()) is None
 
     def test_the_rung_count_is_derived_from_the_process_not_declared(self):
-        """One owner: ``model_kwargs.timesteps`` already states how many rungs exist."""
+        """One owner: ``training.diffusion.timesteps`` already states how many rungs exist."""
         assert self._tokens(self._generator(radial_band_tokens_bands=8)).n_rungs == 29
 
     def test_declaring_the_rung_count_raises(self):
@@ -3208,7 +3450,7 @@ class TestRadialBandTokensPlumbing:
     @pytest.mark.parametrize(
         "extra",
         [
-            {"backbone_type": "unet", "attention_type": "none"},
+            {"backbone": {"type": "unet"}, "attention_type": "none"},
             {"force_pure_kspace": False},
         ],
     )
@@ -3330,6 +3572,8 @@ class TestPhaseSafeGuidanceLayout:
                 _t.zeros(1, dtype=_t.long),
                 sensitivity_maps=_t.randn(1, max(channels // 2, 1), 64, 64, dtype=_t.complex64),
                 mask=_t.ones(1, 1, 64, 64),
+                # The control arm is contrast-conditioned; without an index forward raises first.
+                contrast_idx=_t.zeros(1, dtype=_t.long),
             )
         assert "q" in captured, "the attention never fired"
         return captured["q"]
@@ -3348,9 +3592,20 @@ class TestPhaseSafeGuidanceLayout:
     def test_the_guidance_is_built_with_the_layout_ssot(self):
         import inspect
 
-        from spectramr.models.generators import kspace_cold_diffusion_generator as mod
+        from spectramr.models.generators.kspace_cold_diffusion.fourier_bridge import (
+            forward_backbone,
+            forward_finish,
+            forward_prepare,
+        )
 
-        src = inspect.getsource(mod.FourierBridgeNetwork.forward)
+        src = "".join(
+            inspect.getsource(f)
+            for f in (
+                forward_prepare.forward,
+                forward_backbone.run_backbone,
+                forward_finish.finish_forward,
+            )
+        )
         assert "complex_to_interleaved(spatial_complex)" in src
         assert "torch.cat([spatial_complex.real, spatial_complex.imag], dim=1)" not in src
 
@@ -3369,6 +3624,7 @@ class TestTimestepScaleCheckpointGuard:
             "base_channels": 8,
             "num_layers": 2,
             "attention_type": "none",
+            "backbone": {"type": "complex_unet"},
         }
         if scale is not None:
             kwargs["timestep_embedding_scale"] = scale
@@ -3402,9 +3658,42 @@ class TestTimestepScaleCheckpointGuard:
         with pytest.raises(ValueError, match="more than one timestep-scale marker"):
             self._build("integer").load_state_dict(state)
 
-    def test_legacy_state_dict_is_unchanged(self):
-        """Default-scale checkpoints carry no marker, so every existing one still loads."""
-        assert not any("timestep_embedding_scale" in k for k in self._build().state_dict())
+    def test_the_default_scale_is_marked_too(self):
+        """Absence means a checkpoint saved before the marker, so the default is recorded."""
+        keys = [k for k in self._build().state_dict() if "timestep_embedding_scale" in k]
+        assert keys == ["timestep_embedding_scale_unit_interval"]
+
+    def test_a_dotted_key_under_the_marker_prefix_is_not_a_marker(self):
+        state = self._build("integer").state_dict()
+        state["timestep_embedding_scale_horizon_band.weight"] = torch.ones(1)
+        self._build("integer").load_state_dict(state, strict=False)
+
+
+class TestFactMarkers:
+    """One reader of a fact's markers, shared by the scale and units guards."""
+
+    def test_dotted_remainders_are_not_markers(self):
+        from spectramr.models.generators.kspace_cold_diffusion.legacy_markers import fact_markers
+
+        state = {"p.network_kspace_units_noise": 0, "p.network_kspace_units_x.weight": 0, "q": 0}
+        assert fact_markers(state, "p.", "network_kspace_units_") == ["noise"]
+
+    def test_both_residual_markers_are_refused(self):
+        from spectramr.domain.exceptions import ConfigurationError
+
+        gen = KSpaceColdDiffusionGenerator(
+            in_channels=2,
+            out_channels=2,
+            base_channels=8,
+            num_layers=2,
+            attention_type="none",
+            backbone={"type": "complex_unet"},
+        )
+        state = gen.state_dict()
+        state["output_residual_input"] = torch.ones(1)
+        state["output_residual_none"] = torch.ones(1)
+        with pytest.raises(ConfigurationError, match="both output_residual markers"):
+            gen.load_state_dict(state)
 
 
 @pytest.mark.parametrize("log_scaled", [True, False])
@@ -3421,11 +3710,12 @@ def test_an_off_grid_process_is_told_whether_the_plane_is_compressed(log_scaled:
         condition_with_smaps=False,
         timesteps=4,
         num_timesteps=4,
-        kspace_process_type="golden_angle_spokes",
-        num_spokes=128,
-        samples_per_spoke=64,
-        im_size=32,
-        dc_method="none",
+        process={
+            "type": "golden_angle_spokes",
+            "params": {"num_spokes": 128, "samples_per_spoke": 64},
+        },
+        image_size=32,
+        **_NO_DC,
         acceleration_config={"acceleration_range": [1.0, 2.0, 4.0, 16.0]},
     )
     assert gen.kspace_process.kspace_log_scaled is log_scaled
@@ -3463,15 +3753,19 @@ class TestContrastStashScope:
         assert len(fired) == 1
         assert getattr(gen, "_current_contrast_idx", None) is None
 
-    def test_an_uncontrasted_sample_after_a_contrasted_forward_is_unconditioned(self):
+    def test_an_uncontrasted_sample_after_a_contrasted_forward_is_refused(self):
+        """The last batch's contrast must not condition a sample that declared none: it raises."""
+        from spectramr.domain.exceptions import ConfigurationError
+
         gen, fired = self._gen_and_spy()
         x = torch.randn(1, 4, 32, 32)
         mask = torch.ones(1, 1, 32, 32)
         with torch.no_grad():
             gen(x, torch.zeros(1, dtype=torch.long), contrast_idx=torch.tensor([2]), mask=mask)
             fired.clear()
-            gen.sample(measurement=x, mask=torch.ones_like(x), inference_timesteps=2)
-        assert fired == [], "the last training batch's contrast conditioned an unconditioned sample"
+            with pytest.raises(ConfigurationError, match="no contrast_idx"):
+                gen.sample(measurement=x, mask=torch.ones_like(x), inference_timesteps=2)
+        assert fired == []
 
     def test_sample_still_conditions_every_inner_forward_on_its_contrast(self):
         gen, fired = self._gen_and_spy()
@@ -3502,6 +3796,8 @@ class TestProbeSuppliesTheReference:
             dc_layer=None,
             _output_kspace_clip_ratio=None,
             _dc_passthrough_size=None,
+            # Not a cohort arm: no per-call operators in the training forward.
+            _train_reverse_operators=False,
             kspace_geometry_channels=KSPACE_GEOMETRY_CHANNELS,
             _PROBE_MASK_STRIDE=KSpaceColdDiffusionGenerator._PROBE_MASK_STRIDE,
         )
@@ -3529,6 +3825,48 @@ class TestProbeSuppliesTheReference:
         assert set(kwargs) == {"mask"}
         assert kwargs["mask"].shape == (1, 1, 16, 16)
         assert 0.0 < float(kwargs["mask"].mean()) < 1.0, "an undersampled, not all-ones, mask"
+
+    def test_contrast_conditioned_arm_gets_a_contrast_index(self) -> None:
+        """PLANTED: without it the probe's forward raised on every arm with num_contrasts > 0."""
+        from spectramr.models.generators.kspace_cold_diffusion_generator import (
+            KSpaceColdDiffusionGenerator,
+        )
+
+        stub = self._stub(0)
+        stub.contrast_embedding = torch.nn.Embedding(3, 4)
+        kwargs = KSpaceColdDiffusionGenerator.synthetic_forward_probe_kwargs(
+            stub, torch.randn(2, 8, 16, 16)
+        )
+        assert kwargs["contrast_idx"].dtype == torch.long
+        assert kwargs["contrast_idx"].tolist() == [0, 0]
+
+    def test_off_grid_arm_probes_through_the_process_measurement(self) -> None:
+        """PLANTED: nufft_sample raised on the probe, which never published a sample measurement."""
+        from spectramr.infrastructure.physics.nufft_process_dc import NUFFTSampleDataConsistency
+        from spectramr.models.diffusion.noncartesian_spoke_process import (
+            NonCartesianSpokeProcess,
+        )
+        from spectramr.models.generators.kspace_cold_diffusion_generator import (
+            KSpaceColdDiffusionGenerator,
+        )
+
+        process = NonCartesianSpokeProcess(
+            num_spokes=16,
+            samples_per_spoke=32,
+            im_size=(16, 16),
+            num_timesteps=3,
+            max_acceleration=4.0,
+            schedule_kwargs={"acceleration_range": [1.0, 2.0, 4.0]},
+        )
+        stub = self._stub(0)
+        stub.dc_layer = NUFFTSampleDataConsistency(process, iterations=1)
+        stub.kspace_process, stub.num_timesteps, stub._process_off_grid = process, 3, True
+        stub.dc_noise_sigma_source = "estimate"
+        x = torch.randn(2, 4, 16, 16)
+        kwargs = KSpaceColdDiffusionGenerator.synthetic_forward_probe_kwargs(stub, x)
+        assert torch.equal(kwargs["mask"][:, 0], process.grid_coverage[1].expand(2, -1, -1))
+        out = stub.dc_layer(x, kwargs["kspace_measured"], kwargs["mask"])
+        assert out.shape == x.shape and torch.isfinite(out).all()
 
 
 class TestContrastEmbeddingRows:
@@ -3569,7 +3907,7 @@ class TestContrastEmbeddingRows:
             num_layers=2,
             attention_type="none",
             num_contrasts=3,
-            dc_method="none",
+            **_NO_DC,
         ).eval()
         ids = torch.tensor([0, 2])
         with torch.no_grad():
@@ -3592,9 +3930,8 @@ def test_differential_lr_groups_route_through_the_spline_selector() -> None:
     from spectramr.models.blocks.kan_layer import KANLayer
 
     tiny = nn.Sequential(KANLayer(3, 2), nn.Linear(2, 2))
-    tiny._kan_lr_ratio, tiny._kan_weight_decay_ratio = 0.1, 0.1
     groups = KSpaceColdDiffusionGenerator.get_differential_lr_param_groups(
-        tiny, base_lr=1e-3, weight_decay=0.01
+        tiny, base_lr=1e-3, weight_decay=0.01, kan_lr_ratio=0.1, kan_weight_decay_ratio=0.1
     )
     kan = next(g for g in groups if g.get("name") == "kan")
     assert [id(p) for p in kan["params"]] == [id(tiny[0].spline_weight)]
@@ -3642,9 +3979,9 @@ class TestGeometryPlanes:
     @pytest.mark.parametrize(
         "over",
         [
-            {"backbone_type": "complex_unet", "force_pure_kspace": True},
-            {"backbone_type": "complex_unet", "force_pure_kspace": False},
-            {"backbone_type": "unet", "force_pure_kspace": True},
+            {"backbone": {"type": "complex_unet"}, "force_pure_kspace": True},
+            {"backbone": {"type": "complex_unet"}, "force_pure_kspace": False},
+            {"backbone": {"type": "unet"}, "force_pure_kspace": True},
         ],
     )
     def test_the_output_depends_on_the_mask(self, over):
@@ -3657,7 +3994,7 @@ class TestGeometryPlanes:
         assert not torch.allclose(a, b)
 
     def test_the_output_depends_on_the_acquired_plane(self):
-        model = _trained_geometry_gain(_v2(backbone_type="complex_unet", force_pure_kspace=True))
+        model = _trained_geometry_gain(_v2(backbone={"type": "complex_unet"}, force_pure_kspace=True))
         x, t, mask = torch.randn(1, 4, 32, 32), torch.tensor([2]), _column_mask(16)
         with torch.no_grad():
             full = model(x, t, mask=mask)
@@ -3665,7 +4002,7 @@ class TestGeometryPlanes:
         assert not torch.allclose(full, padded)
 
     def test_a_forward_without_a_mask_raises(self):
-        model = _v2(backbone_type="complex_unet", force_pure_kspace=True)
+        model = _v2(backbone={"type": "complex_unet"}, force_pure_kspace=True)
         with pytest.raises(ValueError, match="forward needs mask="):
             model(torch.randn(1, 4, 32, 32), torch.tensor([1]))
 
@@ -3677,19 +4014,22 @@ class TestGeometryPlanes:
             kspace_geometry_channels,
         )
 
-        model = _v2(backbone_type="complex_unet", force_pure_kspace=False)
+        model = _v2(backbone={"type": "complex_unet"}, force_pure_kspace=False)
         seen: list[torch.Tensor] = []
         model.backbone.backbone.register_forward_pre_hook(lambda m, i: seen.append(i[0]))
         mask = _column_mask(3, 16, 29)
         with torch.no_grad():
             model(torch.randn(1, 4, 32, 32), torch.tensor([1]), mask=mask)
-        expected = as_interleaved_complex(kspace_geometry_channels(mask, None, (32, 32), batch=1))
+        assert model._geometry_line_dim is None  # variable_density: a 2-D point family
+        expected = as_interleaved_complex(
+            kspace_geometry_channels(mask, None, (32, 32), batch=1, line_dim=None)
+        )
         assert seen[0].shape[1] == 4 + _GEOMETRY_WIDTH
         torch.testing.assert_close(seen[0][:, 4:], expected)
 
     def test_a_pure_kspace_complex_unet_takes_the_planes_as_a_gain(self):
         """Not as input channels: those are a k-space term independent of the measurement."""
-        model = _v2(backbone_type="complex_unet", force_pure_kspace=True)
+        model = _v2(backbone={"type": "complex_unet"}, force_pure_kspace=True)
         bridge = model.backbone
         assert bridge.config.in_channels == model.in_channels
         assert bridge.backbone.geometry_gain.num_planes == model.kspace_geometry_channels
@@ -3704,16 +4044,16 @@ class TestGeometryPlanes:
 
     def test_the_derived_gain_width_is_not_a_knob(self):
         with pytest.raises(ValueError, match="declare kspace_geometry_planes instead"):
-            _v2(backbone_type="complex_unet", force_pure_kspace=True, kspace_geometry_gain_planes=6)
+            _v2(backbone={"type": "complex_unet"}, force_pure_kspace=True, kspace_geometry_gain_planes=6)
 
     @pytest.mark.parametrize("backbone_type", ["diff_varnet", "diff_varnet_kan"])
     def test_the_internal_dc_backbones_are_built_without_planes(self, backbone_type):
-        model = _v2(backbone_type=backbone_type, force_pure_kspace=False)
+        model = _v2(backbone={"type": backbone_type}, force_pure_kspace=False)
         assert model.kspace_geometry_channels == 0
         assert model.backbone.config.in_channels == model.in_channels
 
     def test_the_probe_supplies_the_mask_the_planes_need(self):
-        model = _v2(backbone_type="complex_unet", force_pure_kspace=True)
+        model = _v2(backbone={"type": "complex_unet"}, force_pure_kspace=True)
         x = torch.randn(1, 4, 32, 32)
         kwargs = model.synthetic_forward_probe_kwargs(x)
         with torch.no_grad():
@@ -3724,7 +4064,7 @@ class TestMaskScope:
     """The stashed mask conditions a bare forward only inside ``mask_scope``."""
 
     def test_a_masked_call_leaves_nothing_for_a_later_bare_call(self):
-        model = _v2(backbone_type="complex_unet", force_pure_kspace=True)
+        model = _v2(backbone={"type": "complex_unet"}, force_pure_kspace=True)
         x, t = torch.randn(1, 4, 32, 32), torch.tensor([1])
         with torch.no_grad():
             model(x, t, mask=_column_mask(3, 16))
@@ -3732,13 +4072,13 @@ class TestMaskScope:
                 model(x, t)
 
     def test_a_set_stash_alone_does_not_condition_a_bare_call(self):
-        model = _v2(backbone_type="complex_unet", force_pure_kspace=True)
+        model = _v2(backbone={"type": "complex_unet"}, force_pure_kspace=True)
         model.set_current_mask(_column_mask(16))
         with torch.no_grad(), pytest.raises(ValueError, match="mask_scope"):
             model(torch.randn(1, 4, 32, 32), torch.tensor([1]))
 
     def test_inside_the_scope_a_bare_call_reads_the_stash_and_exit_restores(self):
-        model = _v2(backbone_type="complex_unet", force_pure_kspace=True)
+        model = _v2(backbone={"type": "complex_unet"}, force_pure_kspace=True)
         x, t, mask = torch.randn(1, 4, 32, 32), torch.tensor([1]), _column_mask(5, 16)
         outer = _column_mask(1)
         with torch.no_grad():
@@ -3755,7 +4095,7 @@ class TestMaskScope:
         """Non-cold samplers re-enter ``forward(x, t)`` with no kwargs."""
         import spectramr.models.diffusion.samplers as samplers
 
-        model = _v2(backbone_type="complex_unet", force_pure_kspace=True)
+        model = _v2(backbone={"type": "complex_unet"}, force_pure_kspace=True)
         mask = _column_mask(*range(12, 20))
         seen: list[torch.Tensor] = []
 
@@ -3776,40 +4116,40 @@ class TestMaskScope:
 
 class TestArchitectureVersionGuard:
     def test_the_version_travels_in_the_state_dict(self):
-        from spectramr.models.generators.kspace_cold_diffusion_generator import (
+        from spectramr.models.generators.kspace_cold_diffusion.constants import (
             KSPACE_GENERATOR_ARCH_VERSION_KEY,
         )
 
-        state = _v2(backbone_type="complex_unet", force_pure_kspace=True).state_dict()
+        state = _v2(backbone={"type": "complex_unet"}, force_pure_kspace=True).state_dict()
         assert int(state[KSPACE_GENERATOR_ARCH_VERSION_KEY]) == 2
-        _v2(backbone_type="complex_unet", force_pure_kspace=True).load_state_dict(state)
+        _v2(backbone={"type": "complex_unet"}, force_pure_kspace=True).load_state_dict(state)
 
     @pytest.mark.parametrize("strict", [True, False])
     def test_a_v1_state_dict_raises_naming_the_change(self, strict):
         from spectramr.domain.exceptions import ConfigurationError
-        from spectramr.models.generators.kspace_cold_diffusion_generator import (
+        from spectramr.models.generators.kspace_cold_diffusion.constants import (
             KSPACE_GENERATOR_ARCH_VERSION_KEY,
         )
 
-        model = _v2(backbone_type="complex_unet", force_pure_kspace=True)
+        model = _v2(backbone={"type": "complex_unet"}, force_pure_kspace=True)
         state = model.state_dict()
         del state[KSPACE_GENERATOR_ARCH_VERSION_KEY]
-        with pytest.raises(ConfigurationError, match=r"architecture v1.*geometry channels"):
+        with pytest.raises(ConfigurationError, match=r"no arch_version marker.*before that marker existed"):
             model.load_state_dict(state, strict=strict)
 
     def test_a_prefixed_v1_state_dict_raises_too(self):
         """A wrapper (DDP ``module.``) loads the generator under a prefix."""
         from spectramr.domain.exceptions import ConfigurationError
-        from spectramr.models.generators.kspace_cold_diffusion_generator import (
+        from spectramr.models.generators.kspace_cold_diffusion.constants import (
             KSPACE_GENERATOR_ARCH_VERSION_KEY,
         )
 
         wrapper = nn.Module()
-        wrapper.module = _v2(backbone_type="complex_unet", force_pure_kspace=True)
+        wrapper.module = _v2(backbone={"type": "complex_unet"}, force_pure_kspace=True)
         state = wrapper.state_dict()
         assert f"module.{KSPACE_GENERATOR_ARCH_VERSION_KEY}" in state
         del state[f"module.{KSPACE_GENERATOR_ARCH_VERSION_KEY}"]
-        with pytest.raises(ConfigurationError, match="architecture v1"):
+        with pytest.raises(ConfigurationError, match="no arch_version marker"):
             wrapper.load_state_dict(state)
 def test_dc_trust_scalars_are_excluded_from_weight_decay() -> None:
     """Planted: soft-DC lambda under AdamW decay drifts towards ignoring the measurement."""
@@ -3818,9 +4158,8 @@ def test_dc_trust_scalars_are_excluded_from_weight_decay() -> None:
     tiny = nn.Module()
     tiny.body = nn.Linear(2, 2)
     tiny.dc_layer = SoftDataConsistency(lambda_init=1.0)
-    tiny._kan_lr_ratio, tiny._kan_weight_decay_ratio = 0.1, 0.1
     groups = KSpaceColdDiffusionGenerator.get_differential_lr_param_groups(
-        tiny, base_lr=1e-3, weight_decay=0.01
+        tiny, base_lr=1e-3, weight_decay=0.01, kan_lr_ratio=0.1, kan_weight_decay_ratio=0.1
     )
     trust = next(g for g in groups if g.get("name") == "dc_trust")
     assert [id(p) for p in trust["params"]] == [id(tiny.dc_layer.lambda_param)]
@@ -3828,6 +4167,8 @@ def test_dc_trust_scalars_are_excluded_from_weight_decay() -> None:
     others = [id(p) for g in groups if g is not trust for p in g["params"]]
     assert id(tiny.dc_layer.lambda_param) not in others
     assert {id(p) for p in tiny.body.parameters()} <= set(others)
+    # A call that passes no attention-gamma ratio builds no group for it.
+    assert not any(g.get("name") == "attention_gamma" for g in groups)
 
 
 @pytest.mark.parametrize("method", ["soft", "noise_adaptive", "noise_adjusted", "target_aware_fsdc"])
@@ -3842,23 +4183,6 @@ def test_blend_dc_refuses_an_undeclared_compression(method: str) -> None:
             attention_type="none",
             dc_method=method,
         )
-
-
-def test_accepts_timesteps_matches_the_exact_parameter_name() -> None:
-    from torch import nn
-
-    from spectramr.models.generators.kspace_cold_diffusion_generator import _accepts_timesteps
-
-    class _Takes(nn.Module):
-        def forward(self, x, timesteps=None):
-            return x
-
-    class _Lookalike(nn.Module):
-        def forward(self, x, timesteps_unused=None):
-            return x
-
-    assert _accepts_timesteps(_Takes())
-    assert not _accepts_timesteps(_Lookalike())
 
 
 def _contrast_model(**extra):
@@ -3880,7 +4204,7 @@ def test_forward_without_a_contrast_id_raises_on_a_contrast_model():
     model = _contrast_model()
     x = torch.randn(2, 2, 32, 32)
     with pytest.raises(ConfigurationError, match="contrast_idx"):
-        model(x, timestep=torch.zeros(2, dtype=torch.long), **_measurement_kwargs(x))
+        model(x, timesteps=torch.zeros(2, dtype=torch.long), **_measurement_kwargs(x))
 
 
 def test_forward_with_a_contrast_id_runs_on_a_contrast_model():
@@ -3888,7 +4212,7 @@ def test_forward_with_a_contrast_id_runs_on_a_contrast_model():
     x = torch.randn(2, 2, 32, 32)
     out = model(
         x,
-        timestep=torch.zeros(2, dtype=torch.long),
+        timesteps=torch.zeros(2, dtype=torch.long),
         contrast_idx=torch.tensor([0, 2]),
         **_measurement_kwargs(x),
     )
@@ -3905,7 +4229,7 @@ def test_a_declared_scale_these_backbones_ignore_is_refused(backbone):
             out_channels=2,
             base_channels=8,
             num_layers=2,
-            backbone_type=backbone,
+            backbone={"type": backbone},
             timestep_embedding_scale="horizon_band",
         )
 
@@ -3930,24 +4254,29 @@ class TestForwardNoiseKnob:
             **kw,
         )
 
+    @staticmethod
+    def _noise(**params) -> dict:
+        """The process node that carries the forward-noise knobs (they left ``model_kwargs``)."""
+        return {"process": {"type": "cartesian_mask", "params": params}}
+
     def test_defaults_are_off(self) -> None:
         model = self._build()
         assert model.kspace_process.forward_noise_sigma == 0.0
         assert model.kspace_process.forward_noise_schedule == "linear_t"
 
     def test_knobs_are_read_into_the_forward_process(self) -> None:
-        model = self._build(forward_noise_sigma=0.3, forward_noise_schedule="sqrt_t")
+        model = self._build(**self._noise(forward_noise_sigma=0.3, forward_noise_schedule="sqrt_t"))
         assert model.kspace_process.forward_noise_sigma == pytest.approx(0.3)
         assert model.kspace_process.forward_noise_schedule == "sqrt_t"
         assert model.kspace_process.forward_noise_record() == {"sigma": 0.3, "schedule": "sqrt_t"}
 
     def test_unknown_schedule_raises_at_build(self) -> None:
         with pytest.raises(ValueError, match="forward_noise_schedule"):
-            self._build(forward_noise_sigma=0.3, forward_noise_schedule="cosine_t")
+            self._build(**self._noise(forward_noise_sigma=0.3, forward_noise_schedule="cosine_t"))
 
     def test_forward_noise_beside_sampler_sigma_raises_at_build(self) -> None:
         with pytest.raises(ValueError, match="one"):
-            self._build(forward_noise_sigma=0.3, sampler_sigma=0.1)
+            self._build(**self._noise(forward_noise_sigma=0.3), sampler_sigma=0.1)
 
     def test_sample_path_re_noises_the_denoiser_input(self, monkeypatch) -> None:
         from spectramr.models.diffusion.kspace_process import PhysicsInformedColdDiffusion
@@ -3961,7 +4290,10 @@ class TestForwardNoiseKnob:
 
         monkeypatch.setattr(PhysicsInformedColdDiffusion, "_renoise_unmeasured", _spy)
         model = self._build(
-            forward_noise_sigma=0.3, sampling_steps=3, timesteps=10, condition_with_smaps=False
+            **self._noise(forward_noise_sigma=0.3),
+            sampling_steps=3,
+            timesteps=10,
+            condition_with_smaps=False,
         )
         measurement = torch.randn(1, 2, 16, 16)
         mask = torch.zeros(1, 1, 16, 16)
@@ -3975,7 +4307,7 @@ class TestBackboneKwargsDefectsReachability:
 
     @staticmethod
     def _defects(**kw) -> list[str]:
-        from spectramr.models.generators.kspace_cold_diffusion_generator import (
+        from spectramr.models.generators.kspace_cold_diffusion.kwarg_refusals.refusals import (
             backbone_kwargs_defects,
         )
 
@@ -3996,26 +4328,26 @@ class TestBackboneKwargsDefectsReachability:
             ("swin_diff_rec_kan", True, False, True),
             ("diff_varnet", False, True, True),  # absorbs **kwargs
             ("nafnet", False, True, False),  # reads the flag
-            ("mamba_unet", True, False, False),
+            ("vision_mamba", True, False, False),
         ],
     )
     def test_use_complex_conv_must_match_the_backbone(
         self, backbone: str, fpk: bool, declared: bool, fires: bool
     ) -> None:
         defects = self._defects(
-            backbone_type=backbone, force_pure_kspace=fpk, use_complex_conv=declared
+            backbone={"type": backbone}, force_pure_kspace=fpk, use_complex_conv=declared
         )
         assert bool(
             [d for d in defects if "use_complex_conv" in d]
         ) is fires, defects
 
     def test_unset_use_complex_conv_is_never_a_defect(self) -> None:
-        assert not [d for d in self._defects(backbone_type="diff_varnet") if "use_complex_conv" in d]
+        assert not [d for d in self._defects(backbone={"type": "diff_varnet"}) if "use_complex_conv" in d]
 
     def test_num_repetitions_is_a_defect_until_the_layout_is_decided(self) -> None:
-        defects = self._defects(backbone_type="unet", num_repetitions=3)
+        defects = self._defects(backbone={"type": "unet"}, num_repetitions=3)
         assert [d for d in defects if "num_repetitions" in d and "#1463" in d]
-        assert not self._defects(backbone_type="unet")
+        assert not self._defects(backbone={"type": "unet"})
 
 
 class TestRealChannelLiftAndDeclaredBridge:
@@ -4116,7 +4448,7 @@ class TestRealChannelLiftAndDeclaredBridge:
             "image_size": 32,
             "base_channels": 8,
             "num_layers": 2,
-            "backbone_type": "complex_unet",
+            "backbone": {"type": "complex_unet"},
             "condition_with_smaps": False,
         }
         legacy = [
@@ -4152,3 +4484,1519 @@ class TestRealChannelLiftAndDeclaredBridge:
             condition_with_smaps=False,
         )
         assert model.backbone.backbone.__class__.__name__ == "ComplexUNet"
+
+
+class TestInternalDCMeasurementAtEvaluation:
+    """An internal-DC backbone skipped its own DC whenever an evaluation forward lacked
+    ``kspace_measured`` (audit F2); the guard now raises instead. Stubs, no model build."""
+
+    _guard = staticmethod(KSpaceColdDiffusionGenerator._assert_measurement_reaches_declared_mechanisms)
+
+    @staticmethod
+    def _stub(backbone_type: str, dc_layer=None) -> SimpleNamespace:
+        stub = SimpleNamespace(
+            backbone_type=backbone_type,
+            dc_layer=dc_layer,
+            dc_method="hard",
+            _IMAGE_DOMAIN_DC_BACKBONES=KSpaceColdDiffusionGenerator._IMAGE_DOMAIN_DC_BACKBONES,
+            training=False,
+        )
+        stub.consumes_measurement = KSpaceColdDiffusionGenerator.consumes_measurement.fget(stub)
+        return stub
+
+    @pytest.mark.parametrize("backbone", ["swin_diff_rec", "swin_diff_rec_kan", "diff_varnet", "diff_varnet_kan"])
+    def test_eval_forward_without_measurement_raises(self, backbone):
+        stub = self._stub(backbone)
+        assert stub.consumes_measurement
+        with pytest.raises(ValueError, match="runs its own data consistency"):
+            self._guard(stub, {"mask": torch.ones(1, 1, 4, 4)}, torch.zeros(1, 2, 4, 4))
+
+    @pytest.mark.parametrize("backbone", ["swin_diff_rec", "diff_varnet"])
+    def test_eval_forward_with_measurement_passes(self, backbone):
+        x = torch.zeros(1, 2, 4, 4)
+        self._guard(self._stub(backbone), {"kspace_measured": x, "mask": torch.ones(1, 1, 4, 4)}, x)
+
+    @pytest.mark.parametrize("backbone", ["complex_unet", "dit", "nafnet"])
+    def test_other_backbones_still_sample_without_it(self, backbone):
+        stub = self._stub(backbone)
+        assert not stub.consumes_measurement
+        self._guard(stub, {"mask": torch.ones(1, 1, 4, 4)}, torch.zeros(1, 2, 4, 4))
+
+    def test_a_built_dc_layer_refuses_a_bare_evaluation_forward(self):
+        stub = self._stub("complex_unet", dc_layer=object())
+        x = torch.zeros(1, 2, 4, 4)
+        mask = torch.ones(1, 1, 4, 4)
+        with pytest.raises(ValueError, match=r"no `kspace_measured`"):
+            self._guard(stub, {"mask": mask}, x)
+        with pytest.raises(ValueError, match=r"no `mask`"):
+            self._guard(stub, {"kspace_measured": x}, x)
+        with pytest.raises(ValueError, match=r"no `mask` and no `kspace_measured`|no `kspace_measured` and no `mask`"):
+            self._guard(stub, {}, x)
+
+    def test_generator_dc_off_or_both_inputs_pass(self):
+        stub = self._stub("complex_unet", dc_layer=object())
+        x = torch.zeros(1, 2, 4, 4)
+        mask = torch.ones(1, 1, 4, 4)
+        self._guard(stub, {}, x, generator_dc=False)
+        self._guard(stub, {"kspace_measured": x, "mask": mask}, x)
+
+
+class TestDCNoiseKwargs:
+    """``_dc_noise_kwargs``: the committed noise level reaches a Wiener layer or the call raises."""
+
+    @staticmethod
+    def _gen(source: str, layer):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(dc_noise_sigma_source=source, dc_layer=layer)
+
+    @staticmethod
+    def _call(gen, sigma, batch):
+        from spectramr.models.generators.kspace_cold_diffusion_generator import (
+            KSpaceColdDiffusionGenerator,
+        )
+
+        return KSpaceColdDiffusionGenerator._dc_noise_kwargs(gen, sigma, batch)
+
+    def test_estimate_passes_nothing(self) -> None:
+        from spectramr.infrastructure.physics.wiener_gain_dc import WienerGainDataConsistency
+
+        gen = self._gen("estimate", WienerGainDataConsistency(log_scaled=True))
+        assert self._call(gen, torch.ones(2), 2) == {}
+
+    def test_committed_forwards_sigma_to_a_wiener_layer(self) -> None:
+        from spectramr.infrastructure.physics.wiener_gain_dc import WienerGainDataConsistency
+
+        gen = self._gen("committed", WienerGainDataConsistency(log_scaled=True))
+        sigma = torch.tensor([0.1, 0.2])
+        assert self._call(gen, sigma, 2)["noise_sigma"] is not None
+
+    def test_committed_without_sigma_raises(self) -> None:
+        """PLANTED: falling back to the rim estimate is what the knob exists to stop."""
+        from spectramr.infrastructure.physics.wiener_gain_dc import WienerGainDataConsistency
+
+        gen = self._gen("committed", WienerGainDataConsistency(log_scaled=True))
+        with pytest.raises(ValueError, match="no measurement_noise_sigma"):
+            self._call(gen, None, 2)
+
+    def test_committed_with_a_misaligned_sigma_raises(self) -> None:
+        from spectramr.infrastructure.physics.wiener_gain_dc import WienerGainDataConsistency
+
+        gen = self._gen("committed", WienerGainDataConsistency(log_scaled=True))
+        with pytest.raises(ValueError, match="3 entries for a DC batch of 2"):
+            self._call(gen, torch.ones(3), 2)
+
+    def test_whitened_forwards_sigma_to_the_guard(self) -> None:
+        from spectramr.infrastructure.physics.whitened_guard_dc import WhitenedGuardDataConsistency
+
+        layer = WhitenedGuardDataConsistency(guard_radius=3.0, log_scaled=False, noise_basis="identity")
+        sigma = torch.tensor([0.1, 0.2])
+        assert torch.equal(self._call(self._gen("whitened", layer), sigma, 2)["noise_sigma"], sigma)
+        with pytest.raises(ValueError, match="'whitened', but this DC call received no"):
+            self._call(self._gen("whitened", layer), None, 2)
+
+    def test_a_layer_without_a_noise_level_takes_nothing(self) -> None:
+        from spectramr.infrastructure.physics.data_consistency import HardDataConsistency
+
+        assert self._call(self._gen("committed", HardDataConsistency()), None, 2) == {}
+
+
+class TestProbeSuppliesTheCommittedNoiseLevel:
+    """``audit --probe`` on a committed Wiener arm: the probe kwargs must carry a noise level."""
+
+    @staticmethod
+    def _stub(source: str):
+        from types import SimpleNamespace
+
+        from spectramr.infrastructure.physics.wiener_gain_dc import WienerGainDataConsistency
+        from spectramr.models.generators.kspace_cold_diffusion_generator import (
+            KSpaceColdDiffusionGenerator as G,
+        )
+
+        return SimpleNamespace(
+            reference_channels=0,
+            kspace_geometry_channels=0,
+            dc_layer=WienerGainDataConsistency(log_scaled=False),
+            _output_kspace_clip_ratio=None,
+            _dc_passthrough_size=None,
+            _train_reverse_operators=False,
+            _PROBE_MASK_STRIDE=G._PROBE_MASK_STRIDE,
+            dc_noise_sigma_source=source,
+        )
+
+    def test_committed_probe_kwargs_satisfy_the_forward_dc_call(self) -> None:
+        """PLANTED: without a noise level the forward DC call raised and the probe failed every committed arm."""
+        from spectramr.models.generators.kspace_cold_diffusion_generator import (
+            KSpaceColdDiffusionGenerator as G,
+        )
+
+        stub = self._stub("committed")
+        x = torch.randn(2, 8, 16, 16)
+        kwargs = G.synthetic_forward_probe_kwargs(stub, x)
+        assert kwargs["measurement_noise_sigma"].shape == (2,)
+        assert G._dc_noise_kwargs(stub, kwargs["measurement_noise_sigma"], 2)["noise_sigma"].shape == (2,)
+
+    def test_whitened_probe_kwargs_carry_unit_noise(self) -> None:
+        from spectramr.models.generators.kspace_cold_diffusion_generator import (
+            KSpaceColdDiffusionGenerator as G,
+        )
+
+        kwargs = G.synthetic_forward_probe_kwargs(self._stub("whitened"), torch.randn(2, 8, 16, 16))
+        assert torch.equal(kwargs["measurement_noise_sigma"], torch.ones(2))
+
+    def test_estimate_probe_kwargs_carry_no_noise_level(self) -> None:
+        from spectramr.models.generators.kspace_cold_diffusion_generator import (
+            KSpaceColdDiffusionGenerator as G,
+        )
+
+        assert "measurement_noise_sigma" not in G.synthetic_forward_probe_kwargs(
+            self._stub("estimate"), torch.randn(2, 8, 16, 16)
+        )
+
+
+class TestFourierBridgeLinearKspace:
+    """An image-domain bridge must FFT linear k-space, not ``log1p``-compressed k-space."""
+
+    @staticmethod
+    def _bridge(
+        log_scaled: bool,
+        input_channels: int = 4,
+        backbone_type: str = "swin_diff_rec",
+        reference_channels: int = 0,
+    ):
+        from spectramr.models.generators.kspace_cold_diffusion_generator import FourierBridgeNetwork
+
+        bridge = FourierBridgeNetwork.__new__(FourierBridgeNetwork)  # no backbone build
+        bridge.kspace_log_scaled = log_scaled
+        bridge.input_channels = input_channels
+        bridge.reference_channels = reference_channels
+        bridge.backbone_type = backbone_type
+        return bridge
+
+    def test_a_prepended_reference_and_the_target_are_both_decompressed(self):
+        """PLANTED: with a 4-channel reference prepended, the old slice decompressed only the
+        reference coils and handed the target to ifft2c still log-compressed (refenc arm)."""
+        from spectramr.data.normalization.kspace_log import compress_kspace_log
+
+        _img, k_lin, k_log = self._kspace()
+        ref_lin = k_lin.flip(-1) * 2.0
+        smap_spectra = torch.randn(1, 2, 16, 16, dtype=torch.complex64)
+        stack = torch.cat([compress_kspace_log(ref_lin), k_log, smap_spectra], dim=1)
+        out = self._bridge(True, input_channels=4, reference_channels=4)._linear_kspace(stack)
+        torch.testing.assert_close(out[:, :2], ref_lin, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(out[:, 2:4], k_lin, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(out[:, 4:], smap_spectra)
+        old_slice = self._bridge(True, input_channels=4)._linear_kspace(stack)
+        assert not torch.allclose(old_slice[:, 2:4], k_lin, atol=1e-2)
+
+    @staticmethod
+    def _kspace(n: int = 16):
+        from spectramr.data.normalization.kspace_log import compress_kspace_log
+        from spectramr.infrastructure.physics.fft_ops import fft2c
+
+        g = torch.Generator().manual_seed(0)
+        img = torch.randn(1, 2, n, n, dtype=torch.complex64, generator=g)
+        k_lin = fft2c(img)
+        return img, k_lin, compress_kspace_log(k_lin)
+
+    def test_backbone_sees_the_image_of_linear_kspace(self):
+        """PLANTED: ifft2c of the compressed k-space is not the image (the pre-fix input)."""
+        from spectramr.infrastructure.physics.fft_ops import ifft2c
+
+        img, _k_lin, k_log = self._kspace()
+        seen = ifft2c(self._bridge(True)._linear_kspace(k_log))
+        torch.testing.assert_close(seen, img, rtol=1e-4, atol=1e-4)
+        assert not torch.allclose(ifft2c(k_log), img, atol=1e-2)
+
+    def test_identity_backbone_round_trips_the_compressed_input(self):
+        from spectramr.data.normalization.kspace_log import compress_kspace_log
+        from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
+
+        _img, _k_lin, k_log = self._kspace()
+        image = ifft2c(self._bridge(True)._linear_kspace(k_log))
+        torch.testing.assert_close(compress_kspace_log(fft2c(image)), k_log, rtol=1e-4, atol=1e-4)
+
+    def test_smap_channels_beyond_the_kspace_width_are_left_alone(self):
+        _img, _k_lin, k_log = self._kspace()
+        smap_spectra = torch.randn(1, 2, 16, 16, dtype=torch.complex64)
+        stack = torch.cat([k_log, smap_spectra], dim=1)
+        out = self._bridge(True, input_channels=4)._linear_kspace(stack)
+        torch.testing.assert_close(out[:, 2:], smap_spectra)
+
+    def test_linear_arms_are_unchanged(self):
+        _img, _k_lin, k_log = self._kspace()
+        assert self._bridge(False)._linear_kspace(k_log) is k_log
+
+    def test_internal_dc_backbones_get_the_measurement_in_the_linear_domain(self):
+        """PLANTED: their DC compares fft2c(linear image) with the measurement, so a compressed one mismatches."""
+        from spectramr.data.normalization.kspace_log import compress_kspace_log
+
+        stacked = torch.randn(1, 4, 16, 16)
+        compressed = compress_kspace_log(stacked, channel_dim=1)
+        bridge = self._bridge(True)
+        bridge.force_pure_kspace = False
+        out = bridge._linear_measurement({"kspace_measured": compressed, "mask": "m"})
+        torch.testing.assert_close(out["kspace_measured"], stacked, rtol=1e-4, atol=1e-5)
+        assert out["mask"] == "m"
+        bridge.force_pure_kspace = True
+        assert bridge._linear_measurement({"kspace_measured": compressed})["kspace_measured"] is compressed
+
+    def test_backbones_without_internal_dc_skip_the_measurement_decompress(self):
+        compressed = torch.randn(1, 4, 16, 16)
+        bridge = self._bridge(True, backbone_type="unet")
+        bridge.force_pure_kspace = False
+        out = bridge._linear_measurement({"kspace_measured": compressed})
+        assert out["kspace_measured"] is compressed
+
+    def test_fewer_coils_than_the_declared_kspace_width_raises(self):
+        _img, _k_lin, k_log = self._kspace()  # 2 complex coils
+        with pytest.raises(ValueError, match="at least 3 complex k-space coils"):
+            self._bridge(True, input_channels=6)._linear_kspace(k_log)
+
+
+class TestGeneratorDCSwitch:
+    """``generator_dc=False`` turns off the generator's own DC and clip; training keeps them."""
+
+    @staticmethod
+    def _generator(**extra):
+        from spectramr.models.generators.kspace_cold_diffusion_generator import (
+            KSpaceColdDiffusionGenerator,
+        )
+
+        return KSpaceColdDiffusionGenerator(
+            in_channels=2,
+            out_channels=2,
+            base_channels=8,
+            num_res_blocks=1,
+            backbone={"type": "complex_unet"},
+            attention_type="none",
+            timesteps=8,
+            sampling_steps=4,
+            dc_method="hard",
+            kspace_log_scaled=False,
+            force_pure_kspace=True,
+            condition_with_smaps=False,
+            acceleration_type="equispaced",
+            base_acceleration=1.0,
+            max_acceleration=4.0,
+            center_fraction=0.08,
+            **extra,
+        )
+
+    @staticmethod
+    def _spy(gen):
+        calls = []
+        inner = gen.dc_layer.forward
+
+        def spy(*a, **k):
+            calls.append(1)
+            return inner(*a, **k)
+
+        gen.dc_layer.forward = spy
+        return calls
+
+    @staticmethod
+    def _inputs():
+        torch.manual_seed(0)
+        x = torch.randn(1, 2, 16, 16)
+        mask = torch.zeros(1, 1, 16, 16)
+        mask[..., ::2] = 1.0
+        return x, mask
+
+    def test_training_forward_runs_the_dc_layer(self):
+        gen = self._generator().train()
+        calls = self._spy(gen)
+        x, mask = self._inputs()
+        gen(x, torch.tensor([3]), mask=mask, kspace_measured=x * mask)
+        assert calls == [1]
+
+    def test_the_switch_skips_the_dc_layer(self):
+        """PLANTED: without the switch the reverse sampler's state reached this layer as data."""
+        gen = self._generator().eval()
+        calls = self._spy(gen)
+        x, mask = self._inputs()
+        with torch.no_grad():
+            gen(x, torch.tensor([3]), mask=mask, kspace_measured=x * mask, generator_dc=False)
+        assert calls == []
+
+
+class TestBridgeAttentionEqualised:
+    """The bridge-level phase-safe attention is built for every attention arm, and queries linear k-space."""
+
+    @staticmethod
+    def _gen(attention_type: str, channels: int = 8, **extra):
+        from spectramr.models.generators.kspace_cold_diffusion_generator import (
+            KSpaceColdDiffusionGenerator,
+        )
+
+        return KSpaceColdDiffusionGenerator(
+            in_channels=channels,
+            out_channels=channels,
+            base_channels=8,
+            num_res_blocks=1,
+            backbone={"type": "complex_unet"},
+            attention_type=attention_type,
+            timesteps=8,
+            sampling_steps=4,
+            dc_method="hard",
+            kspace_log_scaled=extra.pop("kspace_log_scaled", False),
+            force_pure_kspace=True,
+            condition_with_smaps=False,
+            acceleration_type="equispaced",
+            base_acceleration=1.0,
+            max_acceleration=4.0,
+            center_fraction=0.08,
+            **extra,
+        )
+
+    @pytest.mark.parametrize("attention_type", ["dual_domain", "channel", "self", "wavelet_freq"])
+    def test_every_attention_arm_builds_it(self, attention_type):
+        """PLANTED: only dual_domain built it, so the shootout compared two knobs at once."""
+        bridge = self._gen(attention_type).backbone
+        assert bridge.phase_safe_attention is not None
+        assert bridge.phase_safe_attention_record["built"] is True
+
+    def test_no_attention_builds_none(self):
+        bridge = self._gen("none").backbone
+        assert bridge.phase_safe_attention is None
+        assert bridge.phase_safe_attention_record == {
+            "attention_type": "none",
+            "source": "declared",
+            "built": False,
+            "reason": "attention_type is none",
+        }
+
+    def test_one_complex_coil_does_not_build_a_module_it_cannot_run(self):
+        """PLANTED: a single-coil arm used to build it and skip it in silence every forward."""
+        bridge = self._gen("dual_domain", channels=2).backbone
+        assert bridge.phase_safe_attention is None
+        assert "out_channels=2" in bridge.phase_safe_attention_record["reason"]
+
+    def test_a_checkpoint_from_the_skipping_era_still_loads(self):
+        built = self._gen("dual_domain", channels=8).backbone.phase_safe_attention.state_dict()
+        gen = self._gen("dual_domain", channels=2)
+        state = gen.state_dict()
+        state.update({f"backbone.phase_safe_attention.{k}": v for k, v in built.items()})
+        gen.load_state_dict(state, strict=True)
+
+    def test_a_checkpoint_predating_the_bridge_attention_is_refused_by_name(self):
+        """PLANTED: a pre-#3579 channel-attention checkpoint has no bridge attention keys; a
+        strict load must not start that module untrained inside the trained arm."""
+        gen = self._gen("channel")
+        old = {k: v for k, v in gen.state_dict().items() if "backbone.phase_safe_attention." not in k}
+        with pytest.raises(RuntimeError, match=r"predates it; retrain the arm"):
+            gen.load_state_dict(old, strict=True)
+
+    def test_a_non_strict_load_leaves_the_missing_bridge_attention_to_the_caller(self):
+        gen = self._gen("channel")
+        old = {k: v for k, v in gen.state_dict().items() if "backbone.phase_safe_attention." not in k}
+        result = gen.load_state_dict(old, strict=False)
+        assert any("phase_safe_attention" in k for k in result.missing_keys)
+
+    def test_the_query_is_the_image_of_linear_kspace(self):
+        """PLANTED: under force_pure_kspace the query was ifft2c of log-compressed k-space."""
+        from spectramr.data.normalization.kspace_log import (
+            compress_kspace_log,
+            decompress_kspace_log,
+        )
+        from spectramr.infrastructure.physics.fft_ops import ifft2c
+        from spectramr.models.blocks.attention_domains import complex_to_interleaved
+
+        gen = self._gen("dual_domain", kspace_log_scaled=True).eval()
+        seen = {}
+
+        class _Recorder(torch.nn.Module):
+            def forward(self, value, guidance):
+                seen["guidance"] = guidance
+                return value
+
+        gen.backbone.phase_safe_attention = _Recorder()
+        torch.manual_seed(0)
+        k_lin = torch.randn(1, 4, 16, 16, dtype=torch.complex64)
+        x = complex_to_interleaved(compress_kspace_log(k_lin))
+        with torch.no_grad():
+            gen(x, torch.tensor([3]), mask=torch.ones(1, 1, 16, 16), generator_dc=False)
+        expected = complex_to_interleaved(ifft2c(decompress_kspace_log(compress_kspace_log(k_lin))))
+        torch.testing.assert_close(seen["guidance"], expected, rtol=1e-4, atol=1e-4)
+
+
+def test_contrast_idx_without_an_embedding_raises():
+    """PLANTED: a generator with num_contrasts=0 used to drop contrast_idx in silence."""
+    gen = TestBridgeAttentionEqualised._gen("none").eval()
+    with pytest.raises(Exception, match="num_contrasts=0"):
+        gen(torch.randn(1, 8, 16, 16), torch.tensor([3]), mask=torch.ones(1, 1, 16, 16), contrast_idx=torch.tensor([1]))
+
+
+class TestInternalDCBackboneOwnsDC:
+    """swin_diff_rec / diff_varnet pin measured bins themselves; the generator builds no DC layer."""
+
+    @staticmethod
+    def _gen(dc_method: str):
+        from spectramr.models.generators.kspace_cold_diffusion_generator import (
+            KSpaceColdDiffusionGenerator,
+        )
+
+        return KSpaceColdDiffusionGenerator(
+            in_channels=8,
+            out_channels=8,
+            base_channels=8,
+            num_res_blocks=1,
+            backbone={"type": "diff_varnet"},
+            attention_type="none",
+            timesteps=8,
+            sampling_steps=4,
+            dc_method=dc_method,
+            kspace_log_scaled=False,
+            force_pure_kspace=False,
+            condition_with_smaps=False,
+            acceleration_type="equispaced",
+            base_acceleration=1.0,
+            max_acceleration=4.0,
+            center_fraction=0.08,
+        )
+
+    def test_hard_builds_no_second_layer(self):
+        assert self._gen("hard").dc_layer is None
+
+    def test_a_non_hard_method_is_refused(self):
+        """PLANTED: a Wiener layer on top of the backbone's pin acted a second time."""
+        with pytest.raises(Exception, match="runs its own hard data consistency"):
+            self._gen("wiener_gain")
+
+
+class TestConditioningDefects:
+    """A cold-diffusion backbone must read t, and the contrast when contrasts are declared."""
+
+    @staticmethod
+    def _defects(**kw):
+        from spectramr.models.generators.kspace_cold_diffusion.kwarg_refusals.refusals import (
+            backbone_kwargs_defects,
+        )
+
+        return backbone_kwargs_defects(kw)
+
+    @pytest.mark.parametrize("backbone", ["swinir", "restormer", "swin_transformer", "vision_transformer"])
+    def test_a_backbone_that_never_reads_t_is_refused(self, backbone):
+        """PLANTED: these forwards drop ``timesteps``, so every rung looks the same to them."""
+        assert any("never reads the diffusion timestep" in d for d in self._defects(backbone={"type": backbone}))
+
+    @pytest.mark.parametrize("backbone", ["swin_diff_rec_kan", "diff_varnet_kan"])
+    def test_declared_contrasts_on_a_contrast_blind_backbone_are_refused(self, backbone):
+        """PLANTED: the KAN variants drop ``contrast_idx`` (probe |d out / d contrast| = 0)."""
+        assert any("ignores the contrast embedding" in d for d in self._defects(backbone={"type": backbone}, num_contrasts=3))
+        assert not any("contrast" in d for d in self._defects(backbone={"type": backbone}, num_contrasts=0))
+
+    @pytest.mark.parametrize(
+        "backbone", ["complex_unet", "unet", "nafnet", "swin_diff_rec", "diff_varnet", "vision_mamba"]
+    )
+    def test_conditioned_backbones_pass(self, backbone):
+        defects = self._defects(backbone={"type": backbone}, num_contrasts=3)
+        assert not any("timestep" in d or "contrast embedding" in d for d in defects)
+
+    def test_every_chain_backbone_is_classified(self):
+        from spectramr.models.generators.backbone_capabilities import (
+            BACKBONE_CAPABILITIES,
+            backbone_reads_timestep,
+        )
+        from spectramr.models.generators.kspace_cold_diffusion.constants import (
+            CONTRAST_CONDITIONED_CHAIN_BACKBONES,
+        )
+
+        chain = {n for n, c in BACKBONE_CAPABILITIES.items() if c.refuses_ignored_contrast}
+        timed = {n for n in chain if backbone_reads_timestep(n)}
+        assert timed >= CONTRAST_CONDITIONED_CHAIN_BACKBONES
+        # Exact sets, so a backbone added to the chain is classified on purpose, not by omission.
+        time_blind = {"restormer", "swin_transformer", "swinir", "vision_transformer"}
+        assert chain - timed == time_blind
+        contrast_blind = {"diff_varnet_kan", "swin_diff_rec_kan"}
+        assert chain - CONTRAST_CONDITIONED_CHAIN_BACKBONES == time_blind | contrast_blind
+
+    def test_the_contrast_index_route_refuses_a_missing_or_stray_index(self):
+        from spectramr.domain.exceptions import ConfigurationError
+        from spectramr.models.generators.kspace_cold_diffusion.kwarg_refusals.conditioning import (
+            contrast_index_route,
+        )
+
+        assert contrast_index_route("embedding", True, 3) == "embed"
+        assert contrast_index_route("ignored_by_backbone", True, 3) == "none"
+        assert contrast_index_route("off", False, 0) == "none"
+        with pytest.raises(ConfigurationError, match="received no contrast_idx"):
+            contrast_index_route("embedding", False, 3)
+        with pytest.raises(ConfigurationError, match="num_contrasts=0"):
+            contrast_index_route("off", True, 0)
+        with pytest.raises(ValueError, match="unknown contrast_conditioning mode"):
+            contrast_index_route("film", False, 0)
+
+    def test_forward_without_timesteps_raises(self):
+        """PLANTED: the real forward refuses a missing t instead of conditioning on t=0."""
+        gen = object.__new__(KSpaceColdDiffusionGenerator)  # the method only, no model build
+        assert KSpaceColdDiffusionGenerator.requires_timesteps is True
+        with pytest.raises(ValueError, match="received no timesteps"):
+            KSpaceColdDiffusionGenerator.forward(gen, torch.zeros(1, 2, 8, 8))
+
+    def test_a_single_contrast_is_refused(self):
+        """PLANTED: one contrast id is a learned constant, not conditioning."""
+        assert any("at least two contrasts" in d for d in self._defects(backbone={"type": "unet"}, num_contrasts=1))
+
+
+@requires_cuda_for_mamba
+def test_a_vision_mamba_generator_conditions_on_the_contrast(monkeypatch) -> None:
+    """PLANTED: the generator built a contrast embedding that MambaUNet dropped in **kwargs."""
+    from spectramr.models.blocks.kspace_geometry_encoding import support_forward_kwargs
+
+    # The Gated-Conv fallback stands in for the CUDA SSM kernel; only the conditioning is under test.
+    monkeypatch.setenv("SPECTRAMR_ALLOW_MAMBA_FALLBACK", "1")
+    torch.manual_seed(0)
+    model = KSpaceColdDiffusionGenerator(
+        in_channels=2,
+        out_channels=2,
+        base_channels=8,
+        num_layers=2,
+        attention_type="none",
+        dc_method="hard",
+        kspace_log_scaled=True,
+        backbone={
+            "type": "vision_mamba",
+            "params": {"mamba_config": {"d_state": 4, "d_conv": 2, "linearization_mode": "raster"}},
+        },
+        num_contrasts=2,
+        condition_with_smaps=False,
+        use_dc=False,
+    ).eval()
+    x = torch.randn(1, 2, 16, 16)
+    x[..., ::2, :] = 0
+    t = torch.tensor([3])
+    support = support_forward_kwargs(model, x)
+    with torch.no_grad():
+        first = model(x, t, contrast_idx=torch.tensor([0]), **support)
+        second = model(x, t, contrast_idx=torch.tensor([1]), **support)
+    first = first[0] if isinstance(first, tuple) else first
+    second = second[0] if isinstance(second, tuple) else second
+    assert (first - second).abs().max() > 1e-6
+
+
+def test_the_adaptive_dc_layers_are_linear_domain_methods() -> None:
+    """adaptive/kan_adaptive blend on linear k-space, so an arm must declare its log scaling."""
+    from spectramr.infrastructure.physics.dc_plan import LINEAR_DOMAIN_DC_METHODS
+
+    assert {"adaptive", "kan_adaptive"} <= LINEAR_DOMAIN_DC_METHODS
+
+
+class TestBuildDCLayer:
+    """``build_dc_layer`` is the one constructor of the generator's DC layer."""
+
+    def test_an_arms_ta_fsdc_taper_reaches_the_layer(self):
+        """PLANTED: the stress harness built TA-FSDC without the arm's declared ACS taper."""
+        from spectramr.models.generators.kspace_cold_diffusion.dc_layer_factory import (
+            build_dc_layer,
+            dc_layer_model_kwargs,
+        )
+
+        kw = dc_layer_model_kwargs({"ta_fsdc_acs_taper": "hann", "kan_dc_kwargs": None})
+        assert kw == {
+            "kan_dc_kwargs": {},
+            "ta_fsdc_acs_taper": "hann",
+            "wiener_learnable_beta": None,
+            "wiener_floor": None,
+        }
+        layer = build_dc_layer(
+            DCPlan("target_aware_fsdc", None), dc_weight=1.0, log_scaled=True, target_channels=8, **kw
+        )
+        assert layer.acs_taper == "hann"
+
+    @pytest.mark.parametrize(
+        ("method", "cls_name"),
+        [
+            ("soft", "SoftDataConsistency"),
+            ("noise_adjusted", "NoiseAdjustedDataConsistency"),
+            ("adaptive", "AdaptiveDataConsistency"),
+            ("kan_adaptive", "KANAdaptiveDataConsistency"),
+            ("noise_adaptive", "NoiseAdaptiveDataConsistency"),
+            ("wiener_gain", "WienerGainDataConsistency"),
+            ("hard", "HardDataConsistency"),
+            ("target_aware_fsdc", "TargetAwareFSDC"),
+        ],
+    )
+    def test_each_method_builds_its_layer_with_the_log_flag(self, method, cls_name):
+        from spectramr.models.generators.kspace_cold_diffusion.dc_layer_factory import (
+            build_dc_layer,
+        )
+
+        layer = build_dc_layer(DCPlan(method, None), dc_weight=1.0, log_scaled=True, target_channels=8)
+        assert type(layer).__name__ == cls_name
+        if method != "hard":  # replacement commutes with log1p and takes no flag
+            assert layer.log_scaled is True
+
+    def test_an_unknown_method_raises(self):
+        from spectramr.models.generators.kspace_cold_diffusion.dc_layer_factory import (
+            build_dc_layer,
+        )
+
+        with pytest.raises(ValueError, match="no DC layer"):
+            build_dc_layer(DCPlan("simple", None), dc_weight=1.0, log_scaled=False)
+
+    def test_the_wiener_trust_is_frozen_when_declared(self):
+        from spectramr.models.generators.kspace_cold_diffusion.dc_layer_factory import (
+            build_dc_layer,
+            dc_layer_model_kwargs,
+        )
+
+        kw = dc_layer_model_kwargs({"wiener_learnable_beta": False})
+        frozen = build_dc_layer(DCPlan("wiener_gain", None), dc_weight=1.0, log_scaled=True, **kw)
+        default = build_dc_layer(DCPlan("wiener_gain", None), dc_weight=1.0, log_scaled=True)
+        assert not any(p.requires_grad for p in frozen.parameters())
+        assert any(p.requires_grad for p in default.parameters())
+
+    @pytest.mark.parametrize("basis", ["committed", "identity"])
+    def test_the_guard_is_built_in_the_planned_basis(self, basis):
+        from spectramr.models.generators.kspace_cold_diffusion.dc_layer_factory import (
+            build_dc_layer,
+        )
+
+        layer = build_dc_layer(
+            DCPlan("whitened_guard", basis), dc_weight=1.0, log_scaled=False, guard_radius=3.0
+        )
+        assert layer.noise_basis == basis
+
+
+def test_wiener_gain_telemetry_carries_the_gain_spread_and_bound_fraction():
+    """No generator build: the telemetry method reads only ``self.dc_layer``."""
+    from types import SimpleNamespace
+
+    from spectramr.infrastructure.physics.wiener_gain_dc import WienerGainDataConsistency
+    from spectramr.models.generators.kspace_cold_diffusion_generator import (
+        KSpaceColdDiffusionGenerator,
+    )
+
+    layer = WienerGainDataConsistency(log_scaled=False)
+    layer._last_gain_stats = torch.tensor([1.5, 1.0, 2.0, 0.25])
+    out = KSpaceColdDiffusionGenerator.get_kan_trust_map_telemetry(SimpleNamespace(dc_layer=layer))
+    assert float(out["wiener_gain/alpha_min"]) == 1.0
+    assert float(out["wiener_gain/alpha_max"]) == 2.0
+    assert float(out["wiener_gain/alpha_bound_frac"]) == 0.25
+
+
+def test_a_prepended_reference_is_decompressed_by_a_transformer_stem():
+    """PLANTED: the stem was told only the target width, so with a prepended reference it
+    decompressed the reference coils and left the target compressed."""
+    gen = KSpaceColdDiffusionGenerator(
+        in_channels=8,
+        out_channels=8,
+        base_channels=16,
+        num_layers=2,
+        backbone={"type": "dit", "params": {"num_layers": 1, "num_heads": 2, "patch_size": 8}},
+        attention_type="none",
+        image_size=32,
+        timesteps=4,
+        sampling_steps=2,
+        dc_method="hard",
+        kspace_log_scaled=True,
+        force_pure_kspace=True,
+        reference_channels=8,
+        condition_with_smaps=False,
+    )
+    assert gen.backbone.backbone.stem.lift.log_scaled_channels == 16
+
+
+def test_the_geometry_planes_reach_a_transformer_stem_as_geometry():
+    """PLANTED: a stem that took the appended planes for field would inverse-FFT them."""
+    gen = KSpaceColdDiffusionGenerator(
+        in_channels=8,
+        out_channels=8,
+        base_channels=16,
+        num_layers=2,
+        backbone={"type": "dit", "params": {"num_layers": 1, "num_heads": 2, "patch_size": 8}},
+        attention_type="none",
+        image_size=32,
+        timesteps=4,
+        sampling_steps=2,
+        dc_method="hard",
+        kspace_log_scaled=False,
+        force_pure_kspace=True,
+        condition_with_smaps=False,
+    )
+    lift = gen.backbone.backbone.stem.lift
+    assert lift.geometry_channels == 2 * gen.kspace_geometry_channels > 0
+
+
+def test_a_generator_that_owns_dc_exposes_pre_dc():
+    assert _pre_dc_generator().exposes_pre_dc is True
+
+
+def test_a_backbone_with_internal_dc_does_not_expose_pre_dc():
+    """Its ``x_pre_dc`` is already pinned to the measurement, which at t=0 is the input."""
+    model = _dc_generator(
+        dc_method="hard", backbone={"type": "diff_varnet"}, kspace_log_scaled=False
+    )
+    assert model.dc_layer is None
+    assert model.exposes_pre_dc is False
+
+
+@pytest.mark.parametrize("n", [6, 8, 10, 12, 14])
+def test_kspace_crop_and_pad_keep_dc_on_the_fft2c_centre(n):
+    """A constant image is a delta at ``N // 2``; crop and pad must keep it at the centre bin."""
+    from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
+    from spectramr.models.generators.kspace_cold_diffusion.unet_blocks.crop_pad import KSpacePad
+    from spectramr.models.generators.kspace_cold_diffusion_generator import KSpaceCrop
+
+    k = fft2c(torch.ones(1, 1, n, n, dtype=torch.complex64))
+    assert k.abs()[0, 0, n // 2, n // 2] > 1.0
+
+    small = KSpaceCrop(2)(k)
+    m = n // 2
+    assert small.abs().argmax().item() == (m // 2) * m + m // 2
+    # Centred DC transforms back to a constant image with no phase ramp.
+    img = ifft2c(small)
+    assert torch.allclose(img, img[..., :1, :1].expand_as(img), atol=1e-5)
+
+    big = KSpacePad(2, taper_fraction=0.0)(small)
+    assert big.abs().argmax().item() == (n // 2) * n + n // 2
+
+
+def test_smaps_coil_mismatch_bypass_is_logged_once_and_recorded(caplog):
+    """The SENSE bypass on a coil-count mismatch stays tolerated but is no longer silent."""
+    model = KSpaceColdDiffusionGenerator(
+        in_channels=8,
+        out_channels=8,
+        condition_with_smaps=False,
+        base_channels=8,
+        num_layers=2,
+        attention_type="none",
+        kspace_log_scaled=False,
+    )
+    x = torch.randn(1, 8, 16, 16)
+    smaps = torch.randn(1, 4, 16, 16)  # 2 complex coils against 4 predicted
+    assert model.sense_projection_bypassed is False
+    with caplog.at_level("WARNING"):
+        model(x, timesteps=torch.tensor([10]), smaps=smaps, **_measurement_kwargs(x))
+        model(x, timesteps=torch.tensor([10]), smaps=smaps, **_measurement_kwargs(x))
+    assert model.sense_projection_bypassed is True
+    assert sum("SENSE projection NOT applied" in r.getMessage() for r in caplog.records) == 1
+
+
+def test_odd_channel_kspace_raises_instead_of_zero_padding():
+    """An odd real-stacked channel count must raise, not be zero-padded into fake coils."""
+    model = KSpaceColdDiffusionGenerator(
+        in_channels=4,
+        out_channels=4,
+        condition_with_smaps=False,
+        base_channels=8,
+        num_layers=2,
+        attention_type="none",
+        kspace_log_scaled=False,
+        dc_method="none",
+        reverse_dc="unconstrained",
+        reverse_sampling_mode="replace_freeze_dc",
+    )
+    x = torch.randn(1, 3, 16, 16)
+    with pytest.raises(ValueError, match="odd channel count"):
+        model(x, timesteps=torch.tensor([10]), **_measurement_kwargs(x))
+
+
+@pytest.mark.parametrize("n", [8, 9, 12, 16])
+@pytest.mark.parametrize("alpha", [0.5, 1.0])
+def test_kspace_pad_taper_is_centred_on_dc(n, alpha):
+    """A window symmetric about ``N // 2`` keeps a real image real through the pad."""
+    from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
+    from spectramr.models.generators.kspace_cold_diffusion.unet_blocks.crop_pad import KSpacePad
+
+    window = KSpacePad._tukey_1d(n, alpha, torch.device("cpu"), torch.float32)
+    offsets = torch.arange(1, (n - 1) // 2 + 1)
+    assert torch.allclose(window[n // 2 + offsets], window[n // 2 - offsets])
+
+    torch.manual_seed(0)
+    k = fft2c(torch.randn(1, 1, n, n).to(torch.complex64))
+    pad = KSpacePad(2, taper_fraction=alpha)
+    upsampled = ifft2c(torch.complex(pad(k.real), pad(k.imag)))
+    assert upsampled.imag.abs().max() < 1e-5 * upsampled.real.abs().max()
+
+
+# ---------------------------------------------------------------------------
+# Registered capabilities the generator reads: coil maps, contrast, provenance.
+# ---------------------------------------------------------------------------
+
+_COILS, _SIDE = 4, 16
+
+
+def _unrolled_generator(backbone_type: str, **knobs) -> KSpaceColdDiffusionGenerator:
+    declared = {**_SEAMLESS_KWARGS[backbone_type], **knobs}
+    return KSpaceColdDiffusionGenerator(
+        in_channels=2 * _COILS,
+        out_channels=2 * _COILS,
+        base_channels=8,
+        num_layers=2,
+        attention_type="none",
+        timesteps=8,
+        sampling_steps=8,
+        dc_method="hard",
+        reverse_sampling_mode="single_call_dc",
+        num_contrasts=3,
+        **to_node({"backbone_type": backbone_type, **declared}),
+    )
+
+
+def _unrolled_batch() -> dict:
+    torch.manual_seed(0)
+    maps = torch.randn(1, _COILS, _SIDE, _SIDE, dtype=torch.complex64)
+    maps = maps / maps.abs().pow(2).sum(1, keepdim=True).sqrt()
+    mask = torch.zeros(1, 1, _SIDE, _SIDE)
+    mask[..., ::2] = 1
+    mask[..., 6:10] = 1
+    measured = torch.randn(1, 2 * _COILS, _SIDE, _SIDE) * mask
+    return {
+        "x": measured,
+        "timesteps": torch.tensor([3]),
+        "mask": mask,
+        "kspace_measured": measured,
+        "smaps": maps,
+        "contrast_idx": torch.tensor([1]),
+    }
+
+
+def _spy_on_backbone(model: KSpaceColdDiffusionGenerator) -> dict:
+    """Record what reaches the inner backbone, keeping its keyword-only signature."""
+    inner = model.backbone.backbone
+    original = inner.forward
+    seen: dict = {}
+
+    def spy(x, *, mask=None, smaps=None):
+        seen.update(mask=mask, smaps=smaps)
+        return original(x, mask=mask, smaps=smaps)
+
+    inner.forward = spy
+    return seen
+
+
+_PROVIDED = {
+    "e2e_varnet_sens_maps": "provided",
+    "e2e_varnet_sens_chans": None,
+    "e2e_varnet_sens_pools": None,
+}
+
+
+@pytest.mark.parametrize(
+    ("backbone_type", "knobs", "reaches"),
+    [
+        ("modl", {}, True),
+        ("e2e_varnet", _PROVIDED, True),
+        ("e2e_varnet", {}, False),
+    ],
+)
+def test_smaps_reach_only_a_backbone_declaring_it_reads_them(backbone_type, knobs, reaches):
+    model = _unrolled_generator(backbone_type, **knobs)
+    seen = _spy_on_backbone(model)
+    batch = _unrolled_batch()
+    model(batch.pop("x"), **batch)
+    assert seen["mask"] is not None
+    assert (seen["smaps"] is not None) is reaches
+
+
+@pytest.mark.parametrize("backbone_type", ["e2e_varnet", "modl"])
+def test_a_backbone_that_ignores_contrast_gets_no_embedding(backbone_type):
+    model = _unrolled_generator(backbone_type)
+    assert not hasattr(model, "contrast_embedding")
+    assert model.contrast_conditioning == "ignored_by_backbone"
+    assert model.mechanism_record["contrast_conditioning"] == "ignored_by_backbone"
+
+
+def test_a_contrast_reading_backbone_keeps_its_embedding():
+    model = KSpaceColdDiffusionGenerator(
+        in_channels=2, out_channels=2, base_channels=8, num_layers=2, num_contrasts=3
+    )
+    assert model.contrast_conditioning == "embedding" and hasattr(model, "contrast_embedding")
+    assert model.mechanism_record is None
+
+
+@pytest.mark.parametrize("backbone_type", ["e2e_varnet", "modl"])
+def test_the_mechanism_record_stamps_every_knob(backbone_type):
+    record = _unrolled_generator(backbone_type).mechanism_record
+    for key, value in _SEAMLESS_KWARGS[backbone_type].items():
+        if key.startswith(f"{backbone_type}_"):
+            assert record[key] == value
+    assert record["timestep"] == "ignored (rung read from mask)"
+    assert "pre_dc" in record
+    if backbone_type == "e2e_varnet":
+        assert "phase-encode" in record["acs"]
+    else:
+        assert record["denoiser_bn_momentum"] == pytest.approx(0.1)
+        assert record["deviations"] and all(isinstance(d, str) for d in record["deviations"])
+    # The projection is the generator's, so the backbone no longer asserts it.
+    assert "sense_projection" not in record
+    assert "sense_projection" in record["generator"]
+
+
+@pytest.mark.parametrize("backbone_type", ["e2e_varnet", "modl"])
+def test_an_unrolled_backbone_runs_end_to_end_through_the_generator(backbone_type):
+    model = _unrolled_generator(backbone_type).train()
+    batch = _unrolled_batch()
+    x = batch.pop("x")
+    out = model(x, **batch)
+    assert isinstance(out, tuple) and len(out) == 2
+    x_out, x_pre_dc = out
+    assert x_out.shape == x_pre_dc.shape == x.shape
+    assert model.exposes_pre_dc
+
+
+def _score_mri_generator() -> KSpaceColdDiffusionGenerator:
+    return KSpaceColdDiffusionGenerator(
+        in_channels=2 * _COILS,
+        out_channels=2 * _COILS,
+        base_channels=8,
+        num_layers=2,
+        attention_type="none",
+        force_pure_kspace=True,
+        timesteps=8,
+        sampling_steps=8,
+        dc_method="hard",
+        reverse_sampling_mode="single_call_dc",
+        num_contrasts=3,
+        **to_node({"backbone_type": "score_mri", **_SEAMLESS_KWARGS["score_mri"], "kspace_log_scaled": True}),
+    )
+
+
+def test_a_score_prior_backbone_is_exposed_and_declines_the_pre_dc_probe():
+    model = _score_mri_generator()
+    inner = model.backbone.backbone
+    assert model.score_prior is inner and model.exposes_pre_dc is False
+    assert model.contrast_conditioning == "ignored_by_backbone"
+    assert model.mechanism_record["backbone"] == "score_mri"
+    # The prior is reached through the property, never registered a second time.
+    assert not any(k.startswith("score_prior") for k in model.state_dict())
+    assert _unrolled_generator("modl").score_prior is None
+
+
+def test_a_score_prior_runs_through_the_generator_and_keeps_the_measured_bins():
+    from spectramr.data.normalization.kspace_log import compress_kspace_log
+
+    model = _score_mri_generator().eval()
+    batch = _unrolled_batch()
+    batch["x"] = batch["kspace_measured"] = compress_kspace_log(batch["x"], channel_dim=1)
+    x = batch.pop("x")
+    with torch.no_grad():
+        out = model(x, **batch)
+    out = out[0] if isinstance(out, tuple) else out
+    assert out.shape == x.shape and torch.isfinite(out).all()
+    measured = batch["mask"].expand_as(out).bool()
+    assert torch.equal(out[measured], x[measured])
+
+
+def _attention_generator(
+    attention_type: str, *, kspace: bool, backbone_type: str = "complex_unet", **extra
+):
+    torch.manual_seed(0)
+    return KSpaceColdDiffusionGenerator(
+        in_channels=2,
+        out_channels=2,
+        base_channels=8,
+        num_layers=2,
+        attention_type=attention_type,
+        backbone={"type": backbone_type},
+        force_pure_kspace=kspace,
+        timesteps=8,
+        sampling_steps=8,
+        **extra,
+    )
+
+
+def _set_attention_blocks(model: nn.Module) -> list[nn.Module]:
+    from spectramr.models.blocks.attention import KernelizedAttention, LinearAttention
+
+    return [m for m in model.modules() if isinstance(m, (LinearAttention, KernelizedAttention))]
+
+
+def _block_permutation_error(block: nn.Module, x: torch.Tensor) -> float:
+    perm = torch.randperm(x.shape[-2] * x.shape[-1], generator=torch.Generator().manual_seed(1))
+    inv = torch.argsort(perm)
+    with torch.no_grad():
+        ref = block(x)
+        out = block(x.flatten(2)[:, :, perm].reshape(x.shape)).flatten(2)[:, :, inv]
+    return float((out.reshape(x.shape) - ref).norm() / ref.norm())
+
+
+@pytest.mark.parametrize("attention_type", ["self", "kernelized"])
+def test_kspace_set_attention_carries_the_grid_code(attention_type):
+    blocks = _set_attention_blocks(_attention_generator(attention_type, kspace=True))
+    assert blocks and all(b.positional == "kspace_grid" for b in blocks)
+    block = blocks[0].eval()
+    torch.manual_seed(0)
+    x = torch.randn(2, block.channels, 8, 8)
+    assert _block_permutation_error(block, x) > 1e-4
+
+
+@pytest.mark.parametrize(
+    ("backbone_type", "extra"), [("complex_unet", {}), ("unet", {"use_complex_conv": True})]
+)
+@pytest.mark.parametrize("attention_type", ["self", "kernelized"])
+def test_image_domain_set_attention_state_is_unchanged(
+    attention_type, backbone_type, extra, monkeypatch
+):
+    """The pre-change build (no positional argument) and the current one share every key and value."""
+    import spectramr.models.blocks.kspace_attention_registry as kcg
+
+    now = _attention_generator(attention_type, kspace=False, backbone_type=backbone_type, **extra)
+    blocks = _set_attention_blocks(now)
+    assert blocks and all(b.positional == "none" for b in blocks)
+    for name in ("LinearAttention", "KernelizedAttention"):
+        cls = getattr(kcg, name)
+        monkeypatch.setattr(
+            kcg, name, lambda *a, _cls=cls, positional="none", **k: _cls(*a, **k)
+        )
+    before = _attention_generator(
+        attention_type, kspace=False, backbone_type=backbone_type, **extra
+    )
+    ref, cur = before.state_dict(), now.state_dict()
+    assert list(ref) == list(cur)
+    assert all(torch.equal(ref[k], cur[k]) for k in ref)
+
+
+@pytest.mark.parametrize("attention_type", ["self", "kernelized"])
+def test_a_position_blind_kspace_attention_checkpoint_is_refused(attention_type):
+    from spectramr.domain.exceptions import ConfigurationError
+    from spectramr.models.blocks.kspace_grid_positions import ATTENTION_ARCH_VERSION_KEY
+
+    model = _attention_generator(attention_type, kspace=True)
+    old = {
+        k: v
+        for k, v in model.state_dict().items()
+        if ATTENTION_ARCH_VERSION_KEY not in k and "positional_code" not in k
+    }
+    with pytest.raises(ConfigurationError, match="attention architecture v1"):
+        model.load_state_dict(old, strict=False)
+
+
+@pytest.mark.parametrize("backbone_type", ["e2e_varnet", "modl"])
+def test_the_mechanism_record_states_the_generator_dc_and_projection(backbone_type):
+    gen = _unrolled_generator(backbone_type).mechanism_record["generator"]
+    assert gen["use_dc"] is True and gen["dc_method"] == "hard"
+    assert gen["dc_layer"] is not None and gen["dc_owner"] == "generator"
+    assert gen["sense_projection_bypassed_observed"] is False
+    assert gen["num_timesteps"] == 8
+
+
+def test_the_mechanism_record_reflects_use_dc_false():
+    """The unrolled seats refuse use_dc: false, so a recording stub stands in for one."""
+    model = _attention_generator("none", kspace=True, use_dc=False)
+    model.backbone.backbone.mechanism_record = {"backbone": "stub"}
+    off = model.mechanism_record["generator"]
+    assert off["use_dc"] is False and off["dc_method"] is None
+    assert off["dc_layer"] is None and off["dc_owner"] is None
+
+
+def test_the_score_prior_record_carries_the_generator_state():
+    gen = _score_mri_generator().mechanism_record["generator"]
+    assert gen["use_dc"] is True and gen["dc_method"] == "hard"
+
+
+def test_a_backbone_without_a_record_still_records_none():
+    model = _attention_generator("none", kspace=True)
+    assert model.mechanism_record is None
+
+
+class TestNetworkKspaceUnits:
+    """``network_kspace_units``: the bridge's backbone reads k / sigma, and sigma reaches every call."""
+
+    _KW: ClassVar[dict] = {
+        "in_channels": 2,
+        "out_channels": 2,
+        "base_channels": 8,
+        "num_layers": 2,
+        "attention_type": "none",
+        "backbone": {"type": "complex_unet"},
+        "force_pure_kspace": True,
+        "condition_with_smaps": False,
+        "timesteps": 8,
+        "dc_method": "none",
+        "reverse_dc": "unconstrained",
+        "reverse_sampling_mode": "replace_freeze_dc",
+        "kspace_log_scaled": False,
+        "dc_noise_sigma_source": "whitened",
+    }
+    _SIGMA = torch.tensor([0.5, 4.0])
+
+    def _gen(self, **extra) -> KSpaceColdDiffusionGenerator:
+        torch.manual_seed(0)
+        return KSpaceColdDiffusionGenerator(**{**self._KW, **extra}).eval()
+
+    @staticmethod
+    def _x() -> torch.Tensor:
+        return 5.0 * torch.randn(2, 2, 16, 16, generator=torch.Generator().manual_seed(1))
+
+    def _forward(self, gen, x, **kw):
+        with torch.no_grad():
+            out = gen(x, timesteps=torch.tensor([3, 3]), mask=torch.ones(2, 1, 16, 16), **kw)
+        return out[0] if isinstance(out, tuple) else out
+
+    def test_every_sample_reverse_step_hands_the_bridge_sigma(self) -> None:
+        """PLANTED: without the sample() stash the bare reverse calls carry no sigma and raise."""
+        gen = self._gen(network_kspace_units="noise_log1p")
+        seen: list[torch.Tensor | None] = []
+        gen.backbone.register_forward_pre_hook(
+            lambda _m, _a, kw: seen.append(kw.get("measurement_noise_sigma")), with_kwargs=True
+        )
+        x = self._x()
+        with torch.no_grad():
+            gen.sample(
+                measurement=x,
+                mask=torch.ones_like(x),
+                inference_timesteps=3,
+                measurement_noise_sigma=self._SIGMA,
+            )
+        assert len(seen) >= 2
+        for sigma in seen:
+            assert sigma is not None
+            torch.testing.assert_close(sigma, self._SIGMA)
+        assert gen._current_noise_sigma is None, "the stash outlived its reverse loop"
+
+    def test_a_forward_without_sigma_raises(self) -> None:
+        gen = self._gen(network_kspace_units="noise")
+        with pytest.raises(ValueError, match="needs measurement_noise_sigma"):
+            self._forward(gen, self._x())
+
+    def test_the_backbone_reads_log1p_noise_units_and_its_output_is_expanded(self) -> None:
+        gen = self._gen(network_kspace_units="noise_log1p")
+        seen: dict[str, torch.Tensor] = {}
+        gen.backbone.backbone.register_forward_hook(
+            lambda _m, args, out: seen.update(inp=args[0].detach(), out=out.detach())
+        )
+        x = self._x()
+        out = self._forward(gen, x, measurement_noise_sigma=self._SIGMA)
+        sigma = self._SIGMA.reshape(-1, 1, 1)
+
+        def modulus(t: torch.Tensor) -> torch.Tensor:
+            return torch.sqrt(t[:, 0] ** 2 + t[:, 1] ** 2)
+
+        torch.testing.assert_close(
+            modulus(seen["inp"]), torch.log1p(modulus(x) / sigma), atol=1e-5, rtol=1e-4
+        )
+        torch.testing.assert_close(
+            modulus(out), sigma * torch.expm1(modulus(seen["out"])), atol=1e-4, rtol=1e-4
+        )
+
+    def test_output_residual_adds_the_input_in_the_prediction_units(self) -> None:
+        """PLANTED: a residual added outside the encode/decode pair would return x * sigma-ish, not x."""
+        gen = self._gen(network_kspace_units="noise_log1p", output_residual="input")
+        gen.backbone.backbone.register_forward_hook(lambda _m, _a, out: torch.zeros_like(out))
+        x = self._x()
+        out = self._forward(gen, x, measurement_noise_sigma=self._SIGMA)
+        torch.testing.assert_close(out, x, atol=1e-5 * float(x.abs().max()), rtol=1e-6)
+
+    def test_none_builds_the_same_model_and_output(self) -> None:
+        bare, declared = self._gen(), self._gen(network_kspace_units="none")
+        assert list(bare.state_dict()) == list(declared.state_dict())
+        assert [k for k in bare.state_dict() if k.startswith("network_kspace_units")] == [
+            "network_kspace_units_none"
+        ]
+        seen: list[dict] = []
+        declared.backbone.register_forward_pre_hook(
+            lambda _m, _a, kw: seen.append(dict(kw)), with_kwargs=True
+        )
+        x = self._x()
+        reference = self._forward(bare, x)
+        torch.testing.assert_close(
+            self._forward(declared, x, measurement_noise_sigma=self._SIGMA), reference, rtol=0, atol=0
+        )
+        assert "measurement_noise_sigma" not in seen[0]
+
+    def test_s_map_spectra_stay_unencoded(self) -> None:
+        """PLANTED: encoding every channel would divide the S-map spectra by sigma too."""
+        x = self._x()
+        smaps = torch.randn(2, 1, 16, 16, dtype=torch.complex64, generator=torch.Generator().manual_seed(2))
+        inputs: dict[str, torch.Tensor] = {}
+        for units in ("none", "noise"):
+            gen = self._gen(condition_with_smaps=True, network_kspace_units=units)
+            gen.backbone.backbone.register_forward_pre_hook(
+                lambda _m, args, units=units: inputs.update({units: args[0].detach()})
+            )
+            self._forward(gen, x, smaps=smaps, measurement_noise_sigma=self._SIGMA)
+        sigma = self._SIGMA.reshape(-1, 1, 1, 1)
+        torch.testing.assert_close(inputs["noise"][:, :2], inputs["none"][:, :2] / sigma)
+        torch.testing.assert_close(inputs["noise"][:, 2:4], inputs["none"][:, 2:4], rtol=0, atol=0)
+
+    def test_a_volume_repeats_each_sigma_over_its_slices(self) -> None:
+        """PLANTED: without the depth repeat, 2 sigmas meet 6 slices and the seat raises."""
+        gen = self._gen(network_kspace_units="noise_log1p")
+        x = 5.0 * torch.randn(2, 3, 2, 16, 16, generator=torch.Generator().manual_seed(3))
+        with torch.no_grad():
+            out = gen(
+                x,
+                timesteps=torch.tensor([3, 3]),
+                mask=torch.ones(2, 1, 16, 16, 3),
+                measurement_noise_sigma=self._SIGMA,
+            )
+        out = out[0] if isinstance(out, tuple) else out
+        for d in range(3):
+            torch.testing.assert_close(
+                out[..., d], self._forward(gen, x[:, d], measurement_noise_sigma=self._SIGMA)
+            )
+
+    def test_the_bridge_repeats_sigma_over_a_trailing_depth(self) -> None:
+        """PLANTED: the bridge's own [B, C, H, W, D] flatten needs the same per-slice repeat."""
+        gen = self._gen(network_kspace_units="noise_log1p", kspace_geometry_planes=[])
+        bridge = gen.backbone
+        x = 5.0 * torch.randn(2, 2, 16, 16, 3, generator=torch.Generator().manual_seed(4))
+        extra = {"max_timesteps": 8.0, "timestep_scale": gen._timestep_embedding_scale}
+        with torch.no_grad():
+            out = bridge(x, torch.full((6,), 3), measurement_noise_sigma=self._SIGMA, **extra)
+            for d in range(3):
+                torch.testing.assert_close(
+                    out[..., d],
+                    bridge(x[..., d], torch.full((2,), 3), measurement_noise_sigma=self._SIGMA, **extra),
+                )
+
+    def test_a_checkpoint_loads_only_into_its_own_units(self) -> None:
+        from spectramr.domain.exceptions import ConfigurationError
+
+        none, log1p = self._gen(), self._gen(network_kspace_units="noise_log1p")
+        assert "network_kspace_units_noise_log1p" in log1p.state_dict()
+        log1p.load_state_dict(self._gen(network_kspace_units="noise_log1p").state_dict())
+        with pytest.raises(ConfigurationError, match="network_kspace_units='noise_log1p'"):
+            none.load_state_dict(log1p.state_dict())
+        with pytest.raises(ConfigurationError, match="network_kspace_units='none'"):
+            log1p.load_state_dict(none.state_dict())
+
+    def test_the_audit_probe_supplies_sigma(self) -> None:
+        gen = self._gen(network_kspace_units="noise")
+        kwargs = gen.synthetic_forward_probe_kwargs(self._x())
+        torch.testing.assert_close(kwargs["measurement_noise_sigma"], torch.ones(2))
+        assert "measurement_noise_sigma" not in self._gen().synthetic_forward_probe_kwargs(self._x())
+
+    @pytest.mark.parametrize(
+        ("change", "match"),
+        [
+            ({"network_kspace_units": "noise_log"}, "unknown"),
+            ({"force_pure_kspace": False}, "force_pure_kspace"),
+            ({"dc_noise_sigma_source": "estimate"}, "noise_sigma_source"),
+            ({"network_log_compress": True}, "network_log_compress"),
+            ({"kspace_log_scaled": True}, "enable_log_scaling"),
+            ({"backbone": {"type": "unet"}}, "PureKSpaceUNet"),
+            ({"backbone": {"type": "diff_varnet"}, "force_pure_kspace": False, "network_kspace_units": "noise"}, "raw units"),
+            ({"backbone": {"type": "sense_combined_unet"}}, "raw units"),
+            ({"backbone": {"type": "classical_sense"}}, "solver"),
+            ({"backbone": {"type": "score_mri"}}, "DSM"),
+            ({"backbone": {"type": "score_mri"}, "force_pure_kspace": False, "network_kspace_units": "noise"}, "DSM"),
+            ({"backbone": {"type": "dit"}}, "read their input as features"),
+            ({"backbone": {"type": "kspace_former"}}, "read their input as features"),
+            ({"backbone": {"type": "a_backbone_nobody_listed"}}, "read their input as features"),
+        ],
+    )
+    def test_each_illegal_declaration_is_a_defect(self, change: dict, match: str) -> None:
+        from spectramr.models.generators.kspace_cold_diffusion.kwarg_refusals.refusals import (
+            backbone_kwargs_defects,
+        )
+
+        kw = {**self._KW, "network_kspace_units": "noise_log1p", **change}
+        defects = backbone_kwargs_defects(kw)
+        assert any(match in d for d in defects), defects
+
+    @pytest.mark.parametrize(
+        "kw",
+        [
+            {"backbone": {"type": "dit"}, "force_pure_kspace": False, "network_kspace_units": "noise"},
+            {"backbone": {"type": "kspace_masked"}, "network_kspace_units": "noise_log1p"},
+            {"backbone": {"type": "kspace_ar"}, "network_kspace_units": "noise_asinh"},
+            {"backbone": {"type": "dit"}, "network_kspace_units": "noise"},
+            {"backbone": {"type": "e2e_varnet"}, "force_pure_kspace": False, "network_kspace_units": "noise"},
+            {"network_kspace_units": "noise_asinh"},
+        ],
+    )
+    def test_the_phase5_arm_declarations_are_legal(self, kw: dict) -> None:
+        from spectramr.models.generators.kspace_cold_diffusion.kwarg_refusals.refusals import (
+            backbone_kwargs_defects,
+        )
+
+        defects = backbone_kwargs_defects({**self._KW, **kw})
+        # e2e_varnet carries rules of its own; only this knob's verdict is asserted.
+        assert not [d for d in defects if "network_kspace_units" in d], defects
+        if kw.get("backbone", {}).get("type") != "e2e_varnet":
+            assert defects == []
+
+
+def test_sense_combined_probe_kwargs_supply_unit_rss_coil_maps() -> None:
+    """PLANTED: the Tier-2 probe gave sense_combined_unet the anchor but no smaps, and forward raised."""
+    from spectramr.models.generators.kspace_cold_diffusion_generator import (
+        KSpaceColdDiffusionGenerator,
+    )
+
+    torch.manual_seed(0)
+    gen = KSpaceColdDiffusionGenerator(
+        in_channels=8,
+        out_channels=8,
+        base_channels=8,
+        num_layers=2,
+        attention_type="none",
+        timesteps=8,
+        sampling_steps=8,
+        dc_method="hard",
+        kspace_log_scaled=False,
+        backbone={"type": "sense_combined_unet"},
+        force_pure_kspace=False,
+        condition_with_smaps=False,
+        kspace_geometry_planes=[],
+        acceleration_type="density_nested",
+        mask_direction="phase",
+        phase_encode_axis=-1,
+        max_acceleration=4.0,
+        center_fraction=0.25,
+    )
+    x = torch.randn(2, 8, 16, 16)
+    kwargs = gen.synthetic_forward_probe_kwargs(x)
+    smaps = kwargs["smaps"]
+    assert smaps.shape == (2, 4, 16, 16) and smaps.is_complex()
+    assert torch.allclose(smaps.abs().pow(2).sum(1), torch.ones(2, 16, 16), atol=1e-5)
+    assert not torch.allclose(smaps[:, 0], smaps[:, 1]), "maps must differ per coil"
+    assert torch.equal(smaps, gen.synthetic_forward_probe_kwargs(x)["smaps"])
+    # The Tier-2 probe runs in train mode with a backward pass.
+    out = gen.train()(x, timesteps=torch.tensor([3, 3]), **kwargs)
+    out = out[0] if isinstance(out, tuple) else out
+    assert out.shape == x.shape and torch.isfinite(out).all()
+    out.abs().mean().backward()
+
+
+def test_an_unmeasured_acs_core_raises_value_error_like_the_process_check() -> None:
+    """``kspace_process._check_core_fits`` raises ValueError for this failure; so does the anchor."""
+    core = torch.zeros(1, 1, 8, 8)
+    core[..., 3:5] = 1.0
+    host = SimpleNamespace(
+        _current_anchor=None,
+        backbone_type="sense_combined",
+        _anchor_core=lambda shape, device: core,
+    )
+    measured = torch.ones(1, 2, 8, 8, dtype=torch.complex64)
+    mask = torch.zeros(1, 1, 8, 8)
+    mask[..., 3] = 1.0
+    with pytest.raises(ValueError, match="ACS core is not measured"):
+        KSpaceColdDiffusionGenerator._anchor_kspace(
+            host, {"kspace_measured": measured, "mask": mask}
+        )
+    mask[..., 4] = 1.0
+    out = KSpaceColdDiffusionGenerator._anchor_kspace(
+        host, {"kspace_measured": measured, "mask": mask}
+    )
+    torch.testing.assert_close(out, measured * core)
+
+
+class TestBackboneKwargFilterCache:
+    """The bridge reads the backbone's forward signature once, not every forward."""
+
+    @staticmethod
+    def _bridge(backbone: nn.Module):
+        from spectramr.models.generators.kspace_cold_diffusion_generator import (
+            FourierBridgeNetwork,
+        )
+
+        bridge = FourierBridgeNetwork.__new__(FourierBridgeNetwork)
+        nn.Module.__init__(bridge)
+        bridge.backbone = backbone
+        return bridge
+
+    class _Named(nn.Module):
+        def forward(self, x, time=None, smaps=None):
+            return x
+
+    class _VarKw(nn.Module):
+        def forward(self, x, **kwargs):
+            return x
+
+    def test_named_and_var_keyword_backbones(self) -> None:
+        assert self._bridge(self._Named())._backbone_named_kwargs() == frozenset({"x", "time", "smaps"})
+        assert self._bridge(self._VarKw())._backbone_named_kwargs() is None
+
+    def test_signature_read_once_per_backbone(self, monkeypatch) -> None:
+        import spectramr.models.generators.kspace_cold_diffusion.fourier_bridge.measurement as kcg
+
+        calls = []
+        real = kcg.inspect.signature
+        monkeypatch.setattr(kcg.inspect, "signature", lambda f: calls.append(f) or real(f))
+        bridge = self._bridge(self._Named())
+        for _ in range(5):
+            bridge._backbone_named_kwargs()
+        assert len(calls) == 1
+
+    def test_reassigned_backbone_is_reread(self) -> None:
+        bridge = self._bridge(self._Named())
+        assert bridge._backbone_named_kwargs() is not None
+        bridge.backbone = self._VarKw()
+        assert bridge._backbone_named_kwargs() is None
+
+    def test_interleave_is_a_view_of_the_stack(self) -> None:
+        z = torch.randn(2, 3, 4, 5, dtype=torch.complex64)
+        stacked = torch.stack([z.real, z.imag], dim=2)
+        old = stacked.permute(0, 1, 2, 3, 4).contiguous().view(2, 6, 4, 5)
+        new = stacked.view(2, 6, 4, 5)
+        assert old.data_ptr() == new.data_ptr() == stacked.data_ptr()
+        assert torch.equal(old, new)
+
+
+def test_kan_kwargs_on_bridge_only_are_judged_without_the_bridge_width() -> None:
+    """The kwargs check reads attention_sites: bridge_only's no-bridge refusal does not hide them."""
+    from spectramr.models.generators.kspace_cold_diffusion.kwarg_refusals.attention_defects import (
+        generator_attention_kwargs_defects,
+    )
+
+    kw = {"attention_type": "bridge_only", "kan_dual_domain_kwargs": {"num_heads": 2}}
+    defects = generator_attention_kwargs_defects("complex_unet", kw)
+    assert defects and "not read by attention_type='none'" in defects[0]
+
+
+def test_the_process_measurement_estimate_reaches_the_provenance_record() -> None:
+    """The off-grid process's least-squares step count is stamped beside the residual."""
+    record = {"method": "least_squares_cg", "iterations": 8}
+    from spectramr.models.diffusion.reverse_physics import resolve_reverse_physics
+
+    stub = SimpleNamespace(
+        output_residual="none",
+        dc_layer=None,
+        kspace_process=SimpleNamespace(measurement_estimate_record=lambda: record),
+        # The operator record the provenance carries beside the residual.
+        _train_reverse_operators=False,
+        _sampler_name="cold_mri",
+        _reverse_physics=resolve_reverse_physics("replace_freeze_dc", "hard"),
+        _dc_method="hard",
+        _sampler_sigma=0.0,
+    )
+    assert KSpaceColdDiffusionGenerator.provenance_record(stub)["measurement_estimate"] == record
+    stub.kspace_process = SimpleNamespace()
+    assert "measurement_estimate" not in KSpaceColdDiffusionGenerator.provenance_record(stub)
+
+
+class TestInferenceOnlyOperators:
+    """Which sampler operators the training forward never applies (no model is built)."""
+
+    @staticmethod
+    def _stub(sampler: str = "cold_mri", sigma: float = 0.0, train_ops: bool = False, **knobs):
+        from types import SimpleNamespace
+
+        from spectramr.models.diffusion.reverse_physics import resolve_reverse_physics
+
+        return SimpleNamespace(
+            _sampler_name=sampler,
+            _reverse_physics=resolve_reverse_physics("replace_freeze_dc", "hard", **knobs),
+            _dc_method="hard",
+            _sampler_sigma=sigma,
+            _train_reverse_operators=train_ops,
+        )
+
+    def test_the_default_sampler_applies_none(self):
+        assert KSpaceColdDiffusionGenerator.inference_only_operators(self._stub()) == frozenset()
+
+    def test_the_decay_envelope_and_step_noise_are_inference_only(self):
+        stub = self._stub(sigma=0.05, decay_envelope="per_sample")
+        got = KSpaceColdDiffusionGenerator.inference_only_operators(stub)
+        assert got == {"decay_envelope", "step_noise"}
+
+    def test_a_generator_training_its_operators_leaves_only_step_noise(self):
+        stub = self._stub(sigma=0.05, train_ops=True, decay_envelope="per_sample")
+        assert KSpaceColdDiffusionGenerator.inference_only_operators(stub) == {"step_noise"}
+
+    def test_another_sampler_reads_no_reverse_physics(self):
+        stub = self._stub(sampler="dps_posterior", decay_envelope="per_sample")
+        assert KSpaceColdDiffusionGenerator.inference_only_operators(stub) == frozenset()
+
+
+def test_generator_has_no_p_losses_surface() -> None:
+    # Training owns the loss; a generator-side p_losses was dead and could not run.
+    from spectramr.models.generators.kspace_cold_diffusion_generator import (
+        KSpaceColdDiffusionGenerator,
+    )
+
+    assert not hasattr(KSpaceColdDiffusionGenerator, "p_losses")

@@ -24,14 +24,6 @@ class ScannerSpecificNormalization(nn.Module):
         eps: float = 1e-5,
         momentum: float = 0.1,
     ):
-        """__init__.
-
-        Args:
-            num_scanners (int): Description.
-            channels (int): Description.
-            eps (float): Description.
-            momentum (float): Description.
-        """
         super().__init__()
         self.num_scanners = num_scanners
         self.channels = channels
@@ -111,45 +103,25 @@ class DomainDiscriminator(nn.Module):
         self,
         in_channels: int,
         num_domains: int = 2,
-        hiddein_channels: int = 512,
+        hidden_channels: int = 512,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            num_domains (int): Description.
-            hiddein_channels (int): Description.
-        """
         super().__init__()
         self.num_domains = num_domains
 
         self.discriminator = nn.Sequential(
             nn.AdaptiveAvgPool2d(1),
             nn.Flatten(),
-            nn.Linear(in_channels, hiddein_channels),
+            nn.Linear(in_channels, hidden_channels),
             nn.ReLU(inplace=True),
             nn.Dropout(0.5),
-            nn.Linear(hiddein_channels, hiddein_channels // 2),
+            nn.Linear(hidden_channels, hidden_channels // 2),
             nn.ReLU(inplace=True),
             nn.Dropout(0.5),
-            nn.Linear(hiddein_channels // 2, num_domains),
+            nn.Linear(hidden_channels // 2, num_domains),
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Discriminate domain of input features.
-
-        forward method for DomainDiscriminator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Discriminate domain of input features."""
         return self.discriminator(x)
 
 
@@ -163,14 +135,6 @@ class DomainAdaptationLayer(nn.Module):
         hiddein_channels: int = 512,
         alpha: float = 1.0,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            num_domains (int): Description.
-            hiddein_channels (int): Description.
-            alpha (float): Description.
-        """
         super().__init__()
         self.alpha = alpha
         self.discriminator = DomainDiscriminator(
@@ -180,20 +144,7 @@ class DomainAdaptationLayer(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Apply gradient reversal and domain discrimination.
-
-        forward method for DomainAdaptationLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Apply gradient reversal and domain discrimination."""
         reversed_x = grad_reverse(x, self.alpha)
         domain_logits = self.discriminator(reversed_x)
         return domain_logits
@@ -203,12 +154,6 @@ class FeatureAlignmentLayer(nn.Module):
     """Feature alignment layer for domain adaptation."""
 
     def __init__(self, channels: int, reduction_ratio: int = 16):
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            reduction_ratio (int): Description.
-        """
         super().__init__()
         self.channels = channels
 
@@ -247,21 +192,7 @@ class FeatureAlignmentLayer(nn.Module):
             target_features: Features from target domain
 
         Returns:
-            Aligned source and target features
-
-        forward method for FeatureAlignmentLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            source_features (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target_features (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Aligned source and target features"""
         # Compute channel attention weights
         source_channel_weights = self.channel_attention(source_features)
         target_channel_weights = self.channel_attention(target_features)
@@ -293,7 +224,7 @@ class FeatureAlignmentLayer(nn.Module):
         return source_output, target_output
 
 
-@register_model(name="cross_scanner_adaptation", training_mode="adaptation")
+@register_model(name="cross_scanner_adaptation", training_mode="domain_adaptation")
 class CrossScannerAdaptationNetwork(nn.Module):
     """Complete cross-scanner adaptation network."""
 
@@ -303,13 +234,6 @@ class CrossScannerAdaptationNetwork(nn.Module):
         num_scanners: int,
         feature_channels: int = 256,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            num_scanners (int): Description.
-            feature_channels (int): Description.
-        """
         super().__init__()
         self.num_scanners = num_scanners
 
@@ -406,7 +330,7 @@ class CrossScannerAdaptationNetwork(nn.Module):
         return self.feature_aligner(source_features, target_features)
 
 
-@register_model(name="multi_domain_extractor", training_mode="adaptation")
+@register_model(name="multi_domain_extractor", training_mode="domain_adaptation")
 class MultiDomainFeatureExtractor(nn.Module):
     """Feature extractor that handles multiple domains/scanners."""
 
@@ -416,13 +340,6 @@ class MultiDomainFeatureExtractor(nn.Module):
         feature_channels: int = 256,
         num_domains: int = 3,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            feature_channels (int): Description.
-            num_domains (int): Description.
-        """
         super().__init__()
         self.num_domains = num_domains
 
@@ -462,21 +379,7 @@ class MultiDomainFeatureExtractor(nn.Module):
             domain_ids: Domain/scanner IDs (if None, use all extractors)
 
         Returns:
-            Dictionary with features and domain predictions
-
-        forward method for MultiDomainFeatureExtractor.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            domain_ids (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            dict[str, torch.Tensor]: Dictionary containing tensor outputs.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Dictionary with features and domain predictions"""
         if domain_ids is None:
             # Use ensemble of all extractors
             all_features = []

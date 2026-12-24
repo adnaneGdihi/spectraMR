@@ -146,6 +146,5 @@ def test_accepts_positional_frame() -> None:
 
 def test_registered_and_constructible() -> None:
     assert "frame_coherence" in list_available()
-    assert isinstance(create_loss("mutual_coherence_penalty"), FrameCoherenceLoss)  # via alias
     built = create_loss("frame_coherence", penalty="frobenius", beta=7.0)
     assert built.penalty == "frobenius" and built.beta == 7.0

@@ -15,10 +15,10 @@ from __future__ import annotations
 
 import pytest
 import torch
-import torchio as tio
 
-from spectramr.data.transforms.multi_echo import BundleMultiEcho, parse_echo_index_from_filename
-
+import spectramr.data.plane as tio
+from spectramr.data.index.file_lookup import parse_echo_index_from_filename
+from spectramr.data.plane.project.multi_echo import BundleMultiEcho
 
 # ── parse_echo_index_from_filename ────────────────────────────────────────────
 

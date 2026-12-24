@@ -52,19 +52,6 @@ def test_receptive_field_crosses_slices() -> None:
     assert delta > 0, "perturbing slice 0 must change the last slice in a 3-D model"
 
 
-def test_strict_kwargs_rejects_unread_knob() -> None:
-    from spectramr.models.factories.model_factory import ModelCreationError
-
-    with pytest.raises(ModelCreationError, match="dim"):
-        _factory().create_generator(
-            model_type="monai_swin_unetr_3d",
-            in_channels=1,
-            out_channels=1,
-            dim=64,
-            _declared_keys=frozenset({"dim"}),
-        )
-
-
 @pytest.mark.parametrize(
     "override",
     [
@@ -83,3 +70,14 @@ def test_invalid_knobs_raise(override: dict) -> None:
 def test_rejects_non_volumetric_input() -> None:
     with pytest.raises(ValueError, match="5-D"):
         SwinUNETR3D(**_TINY)(torch.zeros(1, 1, 32, 32))
+
+
+def test_missing_monai_fails_at_construction_and_names_the_package(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PLANTED: MONAI absent. The module is already imported; only the build may fail."""
+    import sys
+
+    monkeypatch.setitem(sys.modules, "monai.networks.nets", None)
+    with pytest.raises(ImportError, match="needs MONAI"):
+        SwinUNETR3D(in_channels=1, out_channels=1, **_TINY)

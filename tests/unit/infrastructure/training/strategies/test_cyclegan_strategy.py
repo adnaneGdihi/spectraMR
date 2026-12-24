@@ -11,15 +11,18 @@ green smoke must mean "method fired", not just "did not crash").
 from __future__ import annotations
 
 import types
+from typing import Any, cast
 
 import pytest
 import torch
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.config.settings import TrainingSettings
 from spectramr.infrastructure.training.strategies.cyclegan_strategy import (
     CycleGANTrainingStrategy,
     compute_cyclegan_losses,
 )
+from tests.unit.infrastructure.training.strategies._unpaired_gan_steps import run_two_steps
 
 
 def _batch() -> dict:
@@ -37,20 +40,21 @@ def minimal_cyclegan_config() -> TrainingSettings:
     """Tiny frozen ``TrainingSettings`` carrying the ``losses.gan`` weights the
     strategy reads (``lambda_cycle`` / ``lambda_identity``, added in Task 5)."""
     return TrainingSettings(
-        data={"train_path": "/tmp/t", "val_path": "/tmp/v", "batch_size": 2},
+        data={"train_path": "/tmp/t", "val_path": "/tmp/v", "loader": {"batch_size": 2}},
         model={
             "model_type": "cyclegan_generator",
             "in_channels": 1,
             "out_channels": 1,
         },
-        optimization={"learning_rate": 2e-4},
+        optimization={"optimizer": {"learning_rate": 2e-4}},
         logging={},
-        losses={"gan": {"lambda_cycle": 10.0, "lambda_identity": 0.5}},
+        losses={"gan": {"lambda_cycle": 10.0, "lambda_identity": 0.5, "gan_loss_type": "lsgan", "enable_adversarial": True}, "reconstruction": {"warmup_iterations": 0}},
     )
 
 
 def _make_strategy(config: TrainingSettings) -> CycleGANTrainingStrategy:
     strat = CycleGANTrainingStrategy.__new__(CycleGANTrainingStrategy)
+    strat.loop_state = LoopState()
     strat._owned_modules, strat._owned_wrappers = {}, {}
     strat.config = config
     strat.env = types.SimpleNamespace(
@@ -205,6 +209,7 @@ def test_setup_models_amp_configures_extra_nets(
     the strategy-owned ``gen_ba`` / ``disc_a`` must be AMP-configured inside
     ``setup_models`` too."""
     strat = CycleGANTrainingStrategy.__new__(CycleGANTrainingStrategy)
+    strat.loop_state = LoopState()
     strat._owned_modules, strat._owned_wrappers = {}, {}
     strat.config = minimal_cyclegan_config
     strat.env = types.SimpleNamespace(
@@ -257,12 +262,12 @@ if __name__ == "__main__":
 
 def _cg_cfg_with_image_losses(image_losses: list[dict]) -> TrainingSettings:
     return TrainingSettings(
-        data={"train_path": "/tmp/t", "val_path": "/tmp/v", "batch_size": 2},
+        data={"train_path": "/tmp/t", "val_path": "/tmp/v", "loader": {"batch_size": 2}},
         model={"model_type": "cyclegan_generator", "in_channels": 1, "out_channels": 1},
-        optimization={"learning_rate": 2e-4},
+        optimization={"optimizer": {"learning_rate": 2e-4}},
         logging={},
         losses={
-            "gan": {"lambda_cycle": 10.0, "lambda_identity": 0.5},
+            "gan": {"lambda_cycle": 10.0, "lambda_identity": 0.5, "gan_loss_type": "lsgan", "enable_adversarial": True}, "reconstruction": {"warmup_iterations": 0},
             "image_losses": image_losses,
             "policy": {"output_domain": "image"},
         },
@@ -302,11 +307,12 @@ def _make_b0_strategy(config: TrainingSettings) -> CycleGANTrainingStrategy:
     from spectramr.models.generators.b0_hypernetwork import B0ConditionedGenerator
 
     strat = CycleGANTrainingStrategy.__new__(CycleGANTrainingStrategy)
+    strat.loop_state = LoopState()
 
     strat._owned_modules, strat._owned_wrappers = {}, {}
     strat.config = config
     strat.env = types.SimpleNamespace(
-        generator=B0ConditionedGenerator(1, 1, ngf=8, n_blocks=1, hidden_dim=32),
+        generator=B0ConditionedGenerator(1, 1, ngf=8, num_blocks=1, hidden_dim=32),
         discriminator=None,
         losses={},
         opt_g=None,
@@ -381,7 +387,7 @@ def test_validation_step_declares_and_forwards_field_seam(
 ) -> None:
     import inspect
 
-    from spectramr.pipelines.train import select_validation_extra_fields
+    from spectramr.pipelines.training.validation.staging import select_validation_extra_fields
 
     strat = _make_b0_strategy(minimal_cyclegan_config)
     seen: list[dict] = []
@@ -397,18 +403,20 @@ def test_validation_step_declares_and_forwards_field_seam(
 
 def _domain_cfg() -> TrainingSettings:
     return TrainingSettings(
-        data={"train_path": "/tmp/t", "val_path": "/tmp/v", "batch_size": 2},
+        data={"train_path": "/tmp/t", "val_path": "/tmp/v", "loader": {"batch_size": 2}},
         model={"model_type": "cyclegan_generator", "in_channels": 1, "out_channels": 1},
-        optimization={"learning_rate": 2e-4},
+        optimization={"optimizer": {"learning_rate": 2e-4}},
         logging={},
         training={"strategy_class": "cyclegan"},
         losses={
             "gan": {
-                "lambda_cycle": 10.0,
+                "lambda_cycle": 10.0, "gan_loss_type": "lsgan", "enable_adversarial": True,
                 "lambda_identity": 0.5,
+                "lambda_adv": 1.0,
                 "lambda_domain": 0.5,
                 "domain_grl": {"enabled": True},
-            }
+            },
+            "reconstruction": {"warmup_iterations": 0},
         },
     )
 
@@ -474,11 +482,12 @@ def test_domain_grl_on_a_generator_without_a_tap_raises() -> None:
     from spectramr.models.generators.b0_hypernetwork import B0ConditionedGenerator
 
     strat = CycleGANTrainingStrategy.__new__(CycleGANTrainingStrategy)
+    strat.loop_state = LoopState()
 
     strat._owned_modules, strat._owned_wrappers = {}, {}
     strat.config = _domain_cfg()
     strat.env = types.SimpleNamespace(
-        generator=B0ConditionedGenerator(1, 1, ngf=8, n_blocks=1, hidden_dim=32),
+        generator=B0ConditionedGenerator(1, 1, ngf=8, num_blocks=1, hidden_dim=32),
         discriminator=None,
         losses={},
         opt_g=None,
@@ -488,3 +497,144 @@ def test_domain_grl_on_a_generator_without_a_tap_raises() -> None:
     strat.device = torch.device("cpu")
     with pytest.raises(ValueError, match="bottleneck tap"):
         strat.setup_models()
+
+
+def _with_scheme(config: TrainingSettings) -> TrainingSettings:
+    from spectramr.config.schemas.initialization import InitializationConfigSchema
+
+    block = InitializationConfigSchema(scheme="kaiming_normal", nonlinearity="relu")
+    return config.model_copy(
+        update={"model": config.model.model_copy(update={"initialization": block})}
+    )
+
+
+def test_a_non_default_initialization_is_refused(
+    minimal_cyclegan_config: TrainingSettings,
+) -> None:
+    """gen_ba is built here, outside the model builder; the scheme would never reach it."""
+    with pytest.raises(ValueError, match=r"not supported by CycleGANTrainingStrategy.*gen_ba"):
+        _make_strategy(_with_scheme(minimal_cyclegan_config))
+
+
+def test_unpaired_gan_block_refuses_what_the_lsgan_step_cannot_honour() -> None:
+    """B4-8: losses.gan.* is read; an unsupported value raises instead of being ignored."""
+    from types import SimpleNamespace
+
+    from spectramr.infrastructure.training.strategies.cyclegan_strategy import (
+        unpaired_gan_adv_weight,
+    )
+
+    ok = {
+        "gan_loss_type": "lsgan",
+        "enable_adversarial": True,
+        "disc_updates": 1,
+        "disc_update_interval": 1,
+        "enable_gradient_penalty": False,
+        "label_smoothing": 0.0,
+    }
+
+    def _owner(**over: object) -> SimpleNamespace:
+        gan = SimpleNamespace(**{**ok, **over})
+        return SimpleNamespace(
+            config=SimpleNamespace(losses=SimpleNamespace(gan=gan)),
+            _live_loss_weight=lambda name: 2.0 if name == "adversarial" else 0.0,
+        )
+
+    assert unpaired_gan_adv_weight(_owner(), "X") == 2.0
+    for knob, bad in (
+        ("gan_loss_type", "wgan-gp"),
+        ("enable_adversarial", False),
+        ("disc_updates", 2),
+        ("enable_gradient_penalty", True),
+        ("label_smoothing", 0.1),
+    ):
+        with pytest.raises(ValueError, match=knob):
+            unpaired_gan_adv_weight(_owner(**{knob: bad}), "X")
+
+
+def test_the_unpaired_adversarial_weight_obeys_the_declared_warmup_gate() -> None:
+    """Item 24: the weight comes from the loss-weight resolver, so warm-up applies."""
+    from types import SimpleNamespace
+
+    from spectramr.config.schemas.loss import LossConfigSchema
+    from spectramr.infrastructure.training.strategies.cyclegan_strategy import (
+        unpaired_gan_adv_weight,
+    )
+    from spectramr.models.losses.weights import build_loss_weight_table, resolve_loss_weight
+
+    def _owner(warmup: int, iteration: int) -> SimpleNamespace:
+        losses = LossConfigSchema(
+            gan={"enable_adversarial": True, "gan_loss_type": "lsgan", "lambda_adv": 1.0},
+            reconstruction={"warmup_iterations": warmup},
+        )
+        table = build_loss_weight_table(losses)
+        return SimpleNamespace(
+            config=SimpleNamespace(losses=losses),
+            _live_loss_weight=lambda name: resolve_loss_weight(
+                table, name, iteration=iteration, declared_only=True
+            ),
+        )
+
+    assert unpaired_gan_adv_weight(_owner(1000, 0), "X") == 0.0
+    assert unpaired_gan_adv_weight(_owner(1000, 1000), "X") == 1.0
+    assert unpaired_gan_adv_weight(_owner(0, 0), "X") == 1.0
+
+
+def test_cycle_and_identity_weights_equal_the_raw_fields(minimal_cyclegan_config: TrainingSettings) -> None:
+    """The table read returns the written ``lambda_cycle`` / ``lambda_identity``."""
+    strat = _make_strategy(minimal_cyclegan_config)
+    gan = minimal_cyclegan_config.losses.gan
+    assert strat._weights() == (gan.lambda_cycle, gan.lambda_identity)
+
+
+def test_entry_kwargs_on_the_block_owned_domain_head_are_refused():
+    from spectramr.domain.exceptions import ConfigurationError
+    from spectramr.infrastructure.training.strategies.cyclegan_strategy import (
+        CycleGANTrainingStrategy,
+    )
+    from spectramr.infrastructure.training.strategies.inline_entry_kwargs import (
+        reject_kwargs_ignored_by_inline_strategy,
+    )
+
+    with pytest.raises(ConfigurationError, match="inline"):
+        reject_kwargs_ignored_by_inline_strategy(
+            CycleGANTrainingStrategy, "domain_adversarial_grl", {"alpha": 2.0}
+        )
+
+
+def _two_steps(config: TrainingSettings) -> tuple[list[torch.Tensor], list[torch.Tensor], int]:
+    torch.manual_seed(0)
+    strat = _make_strategy(config)
+    nets = (strat.gen_ab, strat.gen_ba, strat.disc_a, strat.disc_b)
+    env = cast("Any", strat.env)
+    env.opt_g = torch.optim.Adam([p for g in nets[:2] for p in g.parameters()], lr=1e-3)
+    env.opt_d = torch.optim.Adam([p for d in nets[2:] for p in d.parameters()], lr=1e-3)
+    return run_two_steps(strat, _batch, nets[:2], nets)
+
+
+def test_the_generator_step_reuses_the_discriminator_steps_fakes_bit_for_bit(
+    minimal_cyclegan_config: TrainingSettings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from spectramr.infrastructure.training.strategies import cyclegan_strategy
+
+    losses, weights, passes = _two_steps(minimal_cyclegan_config)
+    monkeypatch.setattr(cyclegan_strategy, "shares_fake_across_steps", lambda *_gens: False)
+    old_losses, old_weights, old_passes = _two_steps(minimal_cyclegan_config)
+    assert (passes, old_passes) == (12, 16)
+    assert all(map(torch.equal, losses, old_losses))
+    assert all(map(torch.equal, weights, old_weights))
+
+
+def test_fakes_are_shared_only_where_the_result_is_identical() -> None:
+    from spectramr.infrastructure.training.strategies.cyclegan_strategy import (
+        shares_fake_across_steps,
+    )
+    from spectramr.models.generators.cycle_gan import ResNetGenerator
+
+    gen = ResNetGenerator(1, 1, 8, 1)
+    assert shares_fake_across_steps(gen, gen)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        assert not shares_fake_across_steps(gen)
+    assert not shares_fake_across_steps(gen, torch.nn.DataParallel(gen))
+    gen.model.append(torch.nn.Dropout(0.5))
+    assert not shares_fake_across_steps(gen)

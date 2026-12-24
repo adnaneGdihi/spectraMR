@@ -66,7 +66,6 @@ def _sliced_score_loss(
 
 @register_loss(
     name="sliced_score_matching",
-    aliases=["SlicedScoreMatching", "ssm"],
     domain="image",
 )
 class SlicedScoreMatchingLoss(nn.Module):

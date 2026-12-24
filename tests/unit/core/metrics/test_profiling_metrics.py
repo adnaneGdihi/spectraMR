@@ -18,12 +18,10 @@ class TestRegistration:
         "key,canonical",
         [
             ("param_count", "param_count"),
-            ("num_params", "param_count"),
             ("inference_latency_ms", "inference_latency_ms"),
-            ("latency", "inference_latency_ms"),
         ],
     )
-    def test_registered_and_aliased(self, key, canonical):
+    def test_registered_under_the_canonical_name(self, key, canonical):
         assert get_metric(key).name == canonical
 
     def test_higher_is_better_is_false(self):

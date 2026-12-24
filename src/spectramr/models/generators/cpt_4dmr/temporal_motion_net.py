@@ -44,16 +44,6 @@ class TemporalMotionNet(nn.Module):
         use_respiratory: bool = True,
         max_displacement: float = 0.5,
     ):
-        """__init__.
-
-        Args:
-            spatial_dim (int): Description.
-            hidden_dim (int): Description.
-            num_layers (int): Description.
-            time_embed_dim (int): Description.
-            use_respiratory (bool): Description.
-            max_displacement (float): Description.
-        """
         super().__init__()
 
         self.spatial_dim = spatial_dim
@@ -116,22 +106,7 @@ class TemporalMotionNet(nn.Module):
             resp_signal: Respiratory surrogate [B] or [B, 1], optional
 
         Returns:
-            DVF: Displacement field [B, N, D]
-
-        forward method for TemporalMotionNet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            coords (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            time (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            resp_signal (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            DVF: Displacement field [B, N, D]"""
         B, N, D = coords.shape
         device = coords.device
 
@@ -252,11 +227,6 @@ class SinusoidalTimeEmbedding(nn.Module):
     """
 
     def __init__(self, dim: int):
-        """__init__.
-
-        Args:
-            dim (int): Description.
-        """
         super().__init__()
         self.dim = dim
 
@@ -272,20 +242,7 @@ class SinusoidalTimeEmbedding(nn.Module):
             time: Time values [B, 1] in range [0, 1]
 
         Returns:
-            Embeddings [B, dim]
-
-        forward method for SinusoidalTimeEmbedding.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            time (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Embeddings [B, dim]"""
         # Scale time to larger range for better frequency coverage
         time = time * 1000.0
 

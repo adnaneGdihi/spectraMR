@@ -9,18 +9,14 @@ Verifies that NonCartesianSimulationTransform correctly:
 
 import pytest
 import torch
-import torchio as tio
 
-# Skip if torchkbnufft not available
-try:
-    import torchkbnufft as tkbn
-except ImportError:
-    pytest.skip("torchkbnufft not installed", allow_module_level=True)
-
-from spectramr.data.transforms.non_cartesian import NonCartesianSimulationTransform
+import spectramr.data.plane as tio
+from spectramr.data.plane.project.non_cartesian import NonCartesianSimulationTransform
 from spectramr.infrastructure.physics.trajectories import TrajectoryFactory
+from tests.utils.tkbn_oracle import needs_tkbn
 
 
+@needs_tkbn
 class TestNUFFTPipeline:
     @pytest.fixture
     def sample_subject(self):
@@ -104,23 +100,3 @@ class TestNUFFTPipeline:
             # (C, 2, N) or (2, N)?
             # Tkbn output is complex. Subject storage might depend.
             pass
-
-    def test_forward_adjoint_consistency(self):
-        """Test that Adjoint(Forward(x)) is somewhat consistent (geometry wise)."""
-        im_size = (64, 64)
-        image = torch.randn(1, 1, 64, 64).to(torch.complex64)
-
-        transform = NonCartesianSimulationTransform(
-            pattern="spiral",
-            im_size=im_size,
-            acceleration=1.0,  # Fully sampledish
-        )
-
-        # Manually invoke operators
-        nufft, adj = transform._get_operators(im_size, image.device)
-        traj, dcf = TrajectoryFactory.get_spiral_trajectory(im_size, num_arms=48)
-
-        kspace = nufft(image, traj)
-        recon = adj(kspace * dcf.unsqueeze(0).unsqueeze(0), traj)
-
-        assert recon.shape == image.shape

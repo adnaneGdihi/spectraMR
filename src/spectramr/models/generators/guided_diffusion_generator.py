@@ -8,6 +8,7 @@ or classifier-free guidance during the generation process.
 import torch
 from torch import nn
 
+from spectramr.models.constructor_filter import declared_constructor_kwargs
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.reconstruction.unet import StandardUNetGenerator
 from spectramr.models.registry import register_model
@@ -28,7 +29,7 @@ class GuidedDiffusionGenerator(nn.Module, IGenerator):
         features: tuple[int, ...] = (64, 128, 256, 512),
         num_classes: int = 0,
         guidance_scale: float = 1.0,
-        time_dim: int = 256,
+        time_embedding_dim: int = 256,
         **kwargs,
     ):
         """Initialize Guided Diffusion Generator.
@@ -39,19 +40,19 @@ class GuidedDiffusionGenerator(nn.Module, IGenerator):
             features: Feature map sizes
             num_classes: Number of classes for conditional generation
             guidance_scale: Default guidance scale
-            time_dim: Dimension for time embeddings
+            time_embedding_dim: Dimension for time embeddings
         """
         super().__init__()
         self.guidance_scale = guidance_scale
         self.num_classes = num_classes
-        self.time_dim = time_dim
+        self.time_dim = time_embedding_dim
 
         # Multi-layer Perceptron to map classes into the same embedding space as time
         self.use_class_cond = num_classes > 0
         if self.use_class_cond:
-            self.class_embed = nn.Embedding(num_classes, time_dim)
+            self.class_embed = nn.Embedding(num_classes, time_embedding_dim)
             self.class_mlp = nn.Sequential(
-                nn.Linear(time_dim, time_dim * 4), nn.SiLU(), nn.Linear(time_dim * 4, time_dim)
+                nn.Linear(time_embedding_dim, time_embedding_dim * 4), nn.SiLU(), nn.Linear(time_embedding_dim * 4, time_embedding_dim)
             )
 
         # We configure the inner UNet to accept time embeddings
@@ -59,8 +60,10 @@ class GuidedDiffusionGenerator(nn.Module, IGenerator):
             in_channels=in_channels,
             out_channels=out_channels,
             features=features,
-            time_dim=time_dim,
-            **kwargs,
+            time_dim=time_embedding_dim,
+            **declared_constructor_kwargs(
+                StandardUNetGenerator, kwargs, site="guided_diffusion.generator"
+            ),
         )
 
     def forward(
@@ -81,23 +84,7 @@ class GuidedDiffusionGenerator(nn.Module, IGenerator):
             **kwargs: Extra arguments
 
         Returns:
-            Generated output
-
-        forward method for GuidedDiffusionGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            time (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            class_labels (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            guidance_scale (float | None): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Generated output"""
         # Proper context embedding incorporating both time and classes
         cond_kwargs = {}
 
@@ -117,31 +104,12 @@ class GuidedDiffusionGenerator(nn.Module, IGenerator):
         return self.generator(x, **cond_kwargs, **kwargs)
 
     def generate(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
-        """generate.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         return self.forward(x, **kwargs)
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         return self.generator.get_output_shape(input_shape)
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         count = self.generator.get_parameter_count()
         if self.use_class_cond:
             count += sum(p.numel() for p in self.class_embed.parameters())
@@ -149,9 +117,4 @@ class GuidedDiffusionGenerator(nn.Module, IGenerator):
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "guided_diffusion"

@@ -9,7 +9,6 @@ import torch
 from torch import nn
 
 from spectramr.models.interfaces.models import IModel
-from spectramr.models.registry import register_model
 
 from .decoder import VAEDecoder
 from .encoder import VAEEncoder
@@ -18,7 +17,6 @@ from .encoder import VAEEncoder
 # ``forward`` returns ``(reconstruction, mu, log_var)``: the tensor a loss sees is the
 # decoded image. ``output_domain="latent"`` (until 2026-09-03) failed the two arms
 # that declare an image-domain loss on it, which is the only loss a VAE has.
-@register_model(name="vae", training_mode="vae", spatial_dims=(2,), output_domain="image")
 class VAE(nn.Module, IModel):
     """Variational Autoencoder for MRI super-resolution.
 
@@ -82,7 +80,7 @@ class VAE(nn.Module, IModel):
 
     def _init_weights(self, module: nn.Module):
         """Initialize network weights."""
-        # Weight initialization handled by centralized weight_initialization module
+        # No-op: the layers keep PyTorch's default initialisation.
         pass
 
     def forward(
@@ -95,20 +93,7 @@ class VAE(nn.Module, IModel):
             x: Input tensor [B, C, H, W]
 
         Returns:
-            Tuple of (reconstruction, mu, log_var)
-
-        forward method for VAE.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor, torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Tuple of (reconstruction, mu, log_var)"""
         # Encode
         mu, log_var = self.encoder(x)
 

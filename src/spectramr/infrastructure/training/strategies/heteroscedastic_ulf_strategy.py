@@ -11,6 +11,7 @@ Pure helper :func:`compute_heteroscedastic_ulf_losses` holds the testable math.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
@@ -19,6 +20,7 @@ from spectramr.infrastructure.training.utils.metric_views import MetricViews
 from spectramr.models.losses.heteroscedastic_losses import heteroscedastic_ulf_loss
 
 from .reconstruction import ReconstructionTrainingStrategy
+from .validation_windowing import chunk_size_of, chunked_forward
 
 
 def _hoult_sigma_per_sample(
@@ -98,6 +100,12 @@ def compute_heteroscedastic_ulf_losses(
 class HeteroscedasticULFStrategy(ReconstructionTrainingStrategy):
     """Train a mean+variance ULF restorer with a Hoult-anchored NLL (B-2.9)."""
 
+    reads_raw_batch_target = True
+
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities, paradigm="heteroscedastic_ulf", workflows=None
+    )
+
     #: Loss ownership (mrixfields review 2026-09-03): computes its objective inline and folds NOTHING else: any other declared image loss is a decoy.
     inline_losses: ClassVar[frozenset[str] | None] = frozenset({"heteroscedastic_ulf"})
     folds_image_losses: ClassVar[bool | None] = False
@@ -110,9 +118,14 @@ class HeteroscedasticULFStrategy(ReconstructionTrainingStrategy):
     predicts_distribution_params: ClassVar[bool] = True
 
     def _setup_strategy_specific_components(self) -> None:
-        self._verify_strategy_config(expected_modes=("heteroscedastic_ulf", "reconstruction"))
+        self._verify_strategy_config()
         if getattr(self, "logging_service", None):
             self._log_config_features(self.logging_service)
+        if self._weight_table.get("heteroscedastic_ulf") is None:
+            raise ValueError(
+                "heteroscedastic_ulf needs losses.image_losses to declare "
+                "{name: heteroscedastic_ulf, weight: ...}."
+            )
         cfg = getattr(self.config.training, "heteroscedastic_ulf", None)
         self._het_sigma_floor = (
             float(getattr(cfg, "sigma_floor", 0.05)) if cfg is not None else 0.05
@@ -147,7 +160,7 @@ class HeteroscedasticULFStrategy(ReconstructionTrainingStrategy):
                 "HeteroscedasticULFStrategy requires a mapping batch (dict/TrainingBatch) from the mrixfields "
                 f"dataset; got {type(batch)!r}."
             )
-        return compute_heteroscedastic_ulf_losses(
+        out = compute_heteroscedastic_ulf_losses(
             self.env.generator,
             batch,
             sigma_floor=getattr(self, "_het_sigma_floor", 0.05),
@@ -158,6 +171,11 @@ class HeteroscedasticULFStrategy(ReconstructionTrainingStrategy):
             logvar_max=getattr(self, "_het_logvar_max", 2.0),
             source_field=getattr(self, "_het_source_field", None),
         )
+        # The declared weight scales the NLL; the prior keeps its training.* owner.
+        out["loss_total"] = out["loss_total"] + (
+            self._live_loss_weight("heteroscedastic_ulf") - 1.0
+        ) * out["loss_nll"]
+        return out
 
     def _validation_forward(
         self, input_batch: Any, batch_context: dict[str, Any], **_: Any
@@ -171,7 +189,7 @@ class HeteroscedasticULFStrategy(ReconstructionTrainingStrategy):
         (pitfall #18). ``mean`` is recoverable as channel 0 for any mean-only viz.
         """
         x0 = batch_context.get("input", input_batch)
-        out = self.env.generator(x0)
+        out = chunked_forward(self.env.generator, x0, {}, chunk_size_of(self.config))
         if isinstance(out, tuple):
             out = out[0]
         if isinstance(out, dict):

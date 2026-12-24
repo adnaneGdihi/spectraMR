@@ -17,6 +17,7 @@ helpers hold the testable math.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
@@ -36,6 +37,7 @@ def compute_field_flow_losses(
     model: Any,
     batch: dict[str, Any],
     lambda_straightness: float = 0.0,
+    velocity_weight: float = 1.0,
     velocity_norm: str = "l2",
 ) -> dict[str, torch.Tensor]:
     """Conditional-flow-matching velocity regression along the field axis.
@@ -83,7 +85,7 @@ def compute_field_flow_losses(
     else:
         loss_straightness = v.new_zeros(())
     return {
-        "loss_total": loss_velocity + loss_straightness,
+        "loss_total": velocity_weight * loss_velocity + loss_straightness,
         "loss_velocity": loss_velocity,
         "loss_straightness": loss_straightness,
     }
@@ -138,15 +140,26 @@ def integrate_field_flow(
 class FieldFlowStrategy(ReconstructionTrainingStrategy):
     """Train a field-axis velocity field by CFM velocity regression (B-3.1)."""
 
+    reads_raw_batch_target = True
+
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities, paradigm="field_flow", workflows=None
+    )
+
     #: Loss ownership (mrixfields review 2026-09-03): computes its objective inline and folds NOTHING else: any other declared image loss is a decoy.
     inline_losses: ClassVar[frozenset[str] | None] = frozenset({"field_flow_velocity"})
     folds_image_losses: ClassVar[bool | None] = False
 
     def _setup_strategy_specific_components(self) -> None:
-        self._verify_strategy_config(expected_modes=("field_flow", "reconstruction"))
+        self._verify_strategy_config()
         if getattr(self, "logging_service", None):
             self._log_config_features(self.logging_service)
         cfg = getattr(self.config.training, "field_flow", None)
+        if self._weight_table.get("field_flow_velocity") is None:
+            raise ValueError(
+                "field_flow needs losses.image_losses to declare "
+                "{name: field_flow_velocity, weight: ...}."
+            )
         self._lambda_straightness = (
             float(getattr(cfg, "lambda_straightness", 0.0)) if cfg is not None else 0.0
         )
@@ -175,6 +188,7 @@ class FieldFlowStrategy(ReconstructionTrainingStrategy):
             batch,
             lambda_straightness=lam,
             velocity_norm=getattr(self, "_ff_velocity_norm", "l2"),
+            velocity_weight=self._live_loss_weight("field_flow_velocity"),
         )
 
     def validation_step(

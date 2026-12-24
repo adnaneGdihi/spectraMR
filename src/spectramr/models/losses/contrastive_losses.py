@@ -9,7 +9,7 @@ from torch import Tensor
 from spectramr.models.losses.registry import register_loss
 
 
-@register_loss(name="contrastive", aliases=["ContrastiveLoss"])
+@register_loss(name="contrastive")
 class ContrastiveLoss(nn.Module):
     r"""InfoNCE-style contrastive loss with temperature scaling.
     Mathematical Formulation:
@@ -42,22 +42,7 @@ class ContrastiveLoss(nn.Module):
                 are positive pairs.
 
         Returns:
-            Scalar loss value.
-
-        forward method for ContrastiveLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            features (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            labels (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Float[Tensor, '']: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Scalar loss value."""
         device = features.device
         batch_size = features.shape[0]
 
@@ -110,7 +95,7 @@ class ContrastiveLoss(nn.Module):
         return loss
 
 
-@register_loss(name="contrastive_anatomy_disentanglement", aliases=["CAContrastiveLoss", "cacd"])
+@register_loss(name="contrastive_anatomy_disentanglement")
 class CAContrastiveLoss(nn.Module):
     r"""Contrastive Anatomy-Contrast Disentanglement (CACD) Loss.
     Mathematical Formulation:
@@ -152,23 +137,7 @@ class CAContrastiveLoss(nn.Module):
             contrast_ids: Tensor of contrast/sequence IDs.
 
         Returns:
-            Tuple of (total_loss, loss_geo, loss_phy).
-
-        forward method for CAContrastiveLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            z_geo (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            z_phy (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            subject_ids (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            contrast_ids (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[Float[Tensor, ''], Float[Tensor, ''], Float[Tensor, '']]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Tuple of (total_loss, loss_geo, loss_phy)."""
         # Anatomy Loss: Positives are same subject (invariant to contrast)
         # labels = subject_ids
         loss_geo = self.contrastive_loss(z_geo, labels=subject_ids)

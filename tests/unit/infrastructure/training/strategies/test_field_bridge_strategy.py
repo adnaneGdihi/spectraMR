@@ -11,12 +11,14 @@ import types
 import torch
 from torch import nn
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.field_bridge_strategy import (
     FieldBridgeStrategy,
     bridge_sample,
     compute_field_bridge_losses,
 )
 from spectramr.models.generators.field_velocity_unet import FieldVelocityUNet
+from tests.utils.weight_table_stub import weight_table
 
 
 class _OracleVelocity(nn.Module):
@@ -170,6 +172,7 @@ def test_velocity_loss_reduces() -> None:
 
 def test_validation_forward_reads_fields_from_kwargs() -> None:
     strat = object.__new__(FieldBridgeStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=_OracleVelocity(torch.full((1, 1, 4, 4), 0.3)))
     strat._fb_n_steps = 8
     strat._fb_sigma = 0.0
@@ -202,6 +205,8 @@ def test_compute_losses_accepts_canonical_trainingbatch() -> None:
 
     tb = BatchAdapter.from_dict(_batch())
     strat = object.__new__(FieldBridgeStrategy)
+    strat.loop_state = LoopState()
+    strat._loss_weight_table = weight_table({"field_flow_velocity": 1.0})
     strat.env = types.SimpleNamespace(generator=FieldVelocityUNet(width=8))
 
     out = strat._compute_losses_impl(

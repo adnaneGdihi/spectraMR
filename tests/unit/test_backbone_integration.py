@@ -1,7 +1,7 @@
 """Unit tests for backbone integration in KSpaceColdDiffusionGenerator.
 
-Tests validate that different backbone types (Vision Mamba, Swin Transformer, etc.)
-properly integrate with the cold diffusion framework.
+Tiny CPU models: each time-conditioned backbone runs a forward at the rung mask, and a
+backbone that ignores the timestep is refused at construction.
 """
 
 import pytest
@@ -10,6 +10,12 @@ import torch
 from spectramr.models.generators.kspace_cold_diffusion_generator import (
     KSpaceColdDiffusionGenerator,
 )
+from tests.utils.optional_backends import requires_cuda_for_mamba
+
+
+def _full_support(x: torch.Tensor) -> torch.Tensor:
+    """The rung mask the v2 forward is conditioned on: every bin known."""
+    return torch.ones(x.shape[0], 1, *x.shape[-2:], device=x.device)
 
 
 class TestBackboneIntegration:
@@ -18,7 +24,7 @@ class TestBackboneIntegration:
     @pytest.fixture
     def device(self):
         """Get appropriate device for tests."""
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        return torch.device("cpu")
 
     @pytest.fixture
     def common_kwargs(self):
@@ -26,16 +32,18 @@ class TestBackboneIntegration:
         return {
             "in_channels": 2,
             "out_channels": 2,
-            "base_channels": 64,
-            "num_layers": 4,
+            "base_channels": 16,
+            "num_layers": 2,
             "num_timesteps": 1000,
-            "time_embedding_dim": 256,
+            "time_embedding_dim": 32,
+            # Plain contract: no S-map planes concatenated to the backbone input.
+            "condition_with_smaps": False,
         }
 
     @pytest.fixture
     def sample_input(self, device):
         """Create sample input tensor."""
-        return torch.randn(1, 2, 256, 256, device=device)
+        return torch.randn(1, 2, 64, 64, device=device)
 
     @pytest.fixture
     def sample_timesteps(self, device):
@@ -55,7 +63,7 @@ class TestBackboneIntegration:
         generator.to(x.device)  # Ensure model is on same device as input
         generator.eval()  # Set to eval mode before forward
         with torch.no_grad():
-            output = generator(x, timesteps)
+            output = generator(x, timesteps, mask=_full_support(x), generator_dc=False)
 
         # In eval mode, should return tensor directly; in training mode returns (output, scale)
         if isinstance(output, tuple):
@@ -67,11 +75,7 @@ class TestBackboneIntegration:
     @pytest.mark.parametrize(
         "backbone_type,backbone_kwargs",
         [
-            ("vision_mamba", {"mamba_depth": 4, "mamba_hidden_dim": 128}),
-            ("vision_transformer", {"patch_size": 16, "num_heads": 8}),
-            ("swin_transformer", {"window_size": 8}),
-            ("restormer", {"num_blocks": 4, "num_refinement_blocks": 4, "scale": 1}),
-            ("swinir", {"window_size": 8, "depths": (6,), "upscale": 1}),
+            pytest.param("vision_mamba", {"hidden_dim": 32}, marks=requires_cuda_for_mamba),
             ("nafnet", {}),
             ("unet", {}),
         ],
@@ -92,7 +96,8 @@ class TestBackboneIntegration:
         """
         # Create generator with specified backbone
         generator = KSpaceColdDiffusionGenerator(
-            **common_kwargs, backbone_type=backbone_type, **backbone_kwargs
+            **common_kwargs,
+            backbone={"type": backbone_type, "params": backbone_kwargs},
         )
         assert generator is not None
         assert hasattr(generator, "backbone")
@@ -117,26 +122,29 @@ class TestBackboneIntegration:
         ).all(), f"{backbone_type} output contains NaN or Inf values"
 
         del generator, output
-        import gc
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
 
+    @pytest.mark.parametrize(
+        "backbone_type", ["vision_transformer", "swin_transformer", "restormer", "swinir"]
+    )
+    def test_backbone_without_time_conditioning_is_refused(self, common_kwargs, backbone_type):
+        """A backbone that never reads the timestep cannot tell the rungs apart."""
+        with pytest.raises(ValueError, match="never reads the diffusion timestep"):
+            KSpaceColdDiffusionGenerator(**common_kwargs, backbone={"type": backbone_type})
+
+    @requires_cuda_for_mamba
     def test_timestep_edge_cases(self, common_kwargs, sample_input):
         """Test generator with edge case timestep values."""
         device = sample_input.device
         generator = KSpaceColdDiffusionGenerator(
             **common_kwargs,
-            backbone_type="vision_mamba",
-            mamba_depth=4,
-            mamba_hidden_dim=128,
+            backbone={"type": "vision_mamba", "params": {"hidden_dim": 32}},
         )
         generator.to(device).eval()
 
         # Test with t=0 (first timestep)
         timesteps_start = torch.zeros((1,), dtype=torch.long, device=device)
         with torch.no_grad():
-            output_start = generator(sample_input, timesteps_start)
+            output_start = generator(sample_input, timesteps_start, mask=_full_support(sample_input), generator_dc=False)
         if isinstance(output_start, tuple):
             output_start = output_start[0]
         assert output_start.shape == sample_input.shape
@@ -145,7 +153,7 @@ class TestBackboneIntegration:
         # Test with t=999 (last valid timestep)
         timesteps_end = torch.full((1,), 999, dtype=torch.long, device=device)
         with torch.no_grad():
-            output_end = generator(sample_input, timesteps_end)
+            output_end = generator(sample_input, timesteps_end, mask=_full_support(sample_input), generator_dc=False)
         if isinstance(output_end, tuple):
             output_end = output_end[0]
         assert output_end.shape == sample_input.shape
@@ -156,49 +164,54 @@ class TestBackboneIntegration:
             output_start, output_end, atol=1e-5
         ), "Outputs at t=0 and t=999 should differ"
 
+    @requires_cuda_for_mamba
     def test_batch_dimension_handling(self, common_kwargs):
         """Test proper handling of batch dimension."""
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        device = torch.device("cpu")
         generator = KSpaceColdDiffusionGenerator(
             **common_kwargs,
-            backbone_type="vision_mamba",
-            mamba_depth=4,
-            mamba_hidden_dim=128,
+            backbone={"type": "vision_mamba", "params": {"hidden_dim": 32}},
         )
         generator.to(device).eval()
 
         # Test batch size 1
-        x_b1 = torch.randn(1, 2, 128, 128, device=device)
+        x_b1 = torch.randn(1, 2, 64, 64, device=device)
         timesteps_b1 = torch.full((1,), 500, dtype=torch.long, device=device)
         with torch.no_grad():
-            output_b1 = generator(x_b1, timesteps_b1)
+            output_b1 = generator(x_b1, timesteps_b1, mask=_full_support(x_b1), generator_dc=False)
         if isinstance(output_b1, tuple):
             output_b1 = output_b1[0]
         assert output_b1.shape == x_b1.shape
 
         # Test batch size 4
-        x_b4 = torch.randn(4, 2, 128, 128, device=device)
+        x_b4 = torch.randn(4, 2, 64, 64, device=device)
         timesteps_b4 = torch.full((4,), 500, dtype=torch.long, device=device)
         with torch.no_grad():
-            output_b4 = generator(x_b4, timesteps_b4)
+            output_b4 = generator(x_b4, timesteps_b4, mask=_full_support(x_b4), generator_dc=False)
         if isinstance(output_b4, tuple):
             output_b4 = output_b4[0]
         assert output_b4.shape == x_b4.shape
 
+    @requires_cuda_for_mamba
     def test_scale_output_in_training_mode(self, common_kwargs, sample_input):
         """Test that generator returns scale factor in training mode."""
         device = sample_input.device
         generator = KSpaceColdDiffusionGenerator(
             **common_kwargs,
-            backbone_type="vision_mamba",
-            mamba_depth=4,
-            mamba_hidden_dim=128,
+            backbone={"type": "vision_mamba", "params": {"hidden_dim": 32}},
         )
         # Keep generator in training mode
         generator.to(device).train()
 
         timesteps = torch.full((1,), 500, dtype=torch.long, device=device)
-        output = generator(sample_input, timesteps)
+        # Hard DC is declared by default, and the training forward refuses to run without
+        # the measurement it constrains to.
+        output = generator(
+            sample_input,
+            timesteps,
+            mask=_full_support(sample_input),
+            kspace_measured=sample_input,
+        )
 
         # In training mode, should return tuple
         assert isinstance(
@@ -211,14 +224,13 @@ class TestBackboneIntegration:
         if scale is not None:
             assert isinstance(scale, (float, torch.Tensor))
 
+    @requires_cuda_for_mamba
     def test_deterministic_behavior_with_eval(self, common_kwargs, sample_input):
         """Test that generator is deterministic in eval mode."""
         device = sample_input.device
         generator = KSpaceColdDiffusionGenerator(
             **common_kwargs,
-            backbone_type="vision_mamba",
-            mamba_depth=4,
-            mamba_hidden_dim=128,
+            backbone={"type": "vision_mamba", "params": {"hidden_dim": 32}},
         )
         generator.to(device).eval()
 
@@ -226,11 +238,11 @@ class TestBackboneIntegration:
 
         # Run twice with same input
         with torch.no_grad():
-            output1 = generator(sample_input, timesteps)
+            output1 = generator(sample_input, timesteps, mask=_full_support(sample_input), generator_dc=False)
             if isinstance(output1, tuple):
                 output1 = output1[0]
 
-            output2 = generator(sample_input, timesteps)
+            output2 = generator(sample_input, timesteps, mask=_full_support(sample_input), generator_dc=False)
             if isinstance(output2, tuple):
                 output2 = output2[0]
 
@@ -244,7 +256,7 @@ class TestBackboneIntegration:
         with pytest.raises(ValueError, match="Unknown backbone_type"):
             KSpaceColdDiffusionGenerator(
                 **common_kwargs,
-                backbone_type="invalid_backbone",
+                backbone={"type": "invalid_backbone"},
             )
 
     def test_5d_input_handling(self, common_kwargs):
@@ -256,12 +268,12 @@ class TestBackboneIntegration:
         (``x.shape[1] > 1 and x.shape[2] == self.in_channels``) and exercises
         the pure depth-flatten path.
         """
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        device = torch.device("cpu")
         generator = KSpaceColdDiffusionGenerator(
             **common_kwargs,
-            backbone_type="unet",
+            backbone={"type": "unet"},
         )
-        generator.to(device)
+        generator.to(device).eval()
 
         # Depth-first 5D input (B, D, C, H, W) with D=1 so the heuristic
         # ``x.shape[1] > 1`` is False — bypasses RepetitionFusion and goes
@@ -270,7 +282,7 @@ class TestBackboneIntegration:
         timesteps = torch.tensor([500], device=device)
 
         with torch.no_grad():
-            output = generator(x, timesteps)
+            output = generator(x, timesteps, mask=_full_support(x), generator_dc=False)
 
         if isinstance(output, tuple):
             output = output[0]

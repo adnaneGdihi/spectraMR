@@ -4,7 +4,7 @@ import torch.nn as nn
 from spectramr.models.registry import register_model
 
 
-@register_model(name="latent_aligner", training_mode="adaptation")
+@register_model(name="latent_aligner", training_mode="domain_adaptation")
 class LatentAligner(nn.Module):
     """
     Computes statistical alignment (MMD) between local latent batches and
@@ -12,24 +12,10 @@ class LatentAligner(nn.Module):
     """
 
     def __init__(self, kernel_type="rbf"):
-        """__init__.
-
-        Args:
-            kernel_type (Any): Description.
-        """
         super().__init__()
         self.kernel_type = kernel_type
 
     def gaussian_kernel(self, x, y, sigma=1.0):
-        """gaussian_kernel.
-
-        Args:
-            x (Any): Description.
-            y (Any): Description.
-            sigma (Any): Description.
-        Returns:
-            Any: Description.
-        """
         beta = 1.0 / (2.0 * sigma)
         dist = torch.cdist(x, y) ** 2
         return torch.exp(-beta * dist)
@@ -84,11 +70,6 @@ class FederatedServer:
     """
 
     def __init__(self, feature_dim: int):
-        """__init__.
-
-        Args:
-            feature_dim (int): Description.
-        """
         self.feature_dim = feature_dim
         self.global_stats = {"mean": torch.zeros(feature_dim), "count": 0}
 
@@ -113,9 +94,4 @@ class FederatedServer:
         self.global_stats["count"] = total_n
 
     def get_global_statistics(self):
-        """get_global_statistics.
-
-        Returns:
-            Any: Description.
-        """
         return self.global_stats

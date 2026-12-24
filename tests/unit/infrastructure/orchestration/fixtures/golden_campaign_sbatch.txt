@@ -48,7 +48,7 @@ export PYTHONPYCACHEPREFIX="${TMPDIR:-/tmp}/${USER}/spectramr_pycache"
 # (once per process — audit and train are separate processes).
 export SPECTRAMR_SUPPRESS_CLINICAL_WARNING=1
 
-cd /scratch/myalloc/spectramr
+cd /scratch/myalloc/spectramr || exit 3
 
 # ── GPUs and cores granted to this task ──
 GPU_COUNT_HELPER="/scratch/myalloc/spectramr/scripts/common/gpu_count.sh"

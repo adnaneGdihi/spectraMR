@@ -16,10 +16,8 @@ import math
 import pytest
 import torch
 
-from spectramr.infrastructure.physics.trajectories import (
-    TrajectoryFactory,
-    get_trajectory,
-)
+from spectramr.infrastructure.physics.trajectories import TrajectoryFactory
+from spectramr.infrastructure.physics.trajectory_dispatch import get_trajectory
 
 
 # ── Radial ─────────────────────────────────────────────────────────
@@ -243,3 +241,30 @@ def test_spiral_readout_times_restart_on_every_interleave():
     assert math.isclose(float(times[31]), 31 * SPIRAL_DWELL_S, rel_tol=1e-6)
     with pytest.raises(ValueError, match="interleaves"):
         spiral_readout_times((16, 16), traj.shape[-1] + 1)
+
+
+class TestNativeRadialAndEpiAgainstTheFrozenOwner:
+    """Radial and EPI come from ``spectramr_io.masks.trajectory``: EPI is bitwise, radial within libm's ulp."""
+
+    @pytest.mark.parametrize("golden", [False, True])
+    @pytest.mark.parametrize("spokes", [1, 16, 128])
+    def test_radial_matches_to_float32_ulps(self, spokes, golden) -> None:
+        from tests.unit.infrastructure.physics._torch_kt_traj_reference import (
+            TrajectoryFactory as Owner,
+        )
+
+        for im in ((64, 64), (96, 80)):
+            ours = TrajectoryFactory.get_radial_trajectory(im, num_spokes=spokes, golden_angle=golden)
+            want = Owner.get_radial_trajectory(im, num_spokes=spokes, golden_angle=golden)
+            torch.testing.assert_close(ours[0], want[0], rtol=0, atol=5e-7)
+            torch.testing.assert_close(ours[1], want[1], rtol=2e-6, atol=0)
+
+    @pytest.mark.parametrize("acceleration", [1, 2, 4])
+    def test_epi_is_bitwise(self, acceleration) -> None:
+        from tests.unit.infrastructure.physics._torch_kt_traj_reference import (
+            TrajectoryFactory as Owner,
+        )
+
+        ours = TrajectoryFactory.get_epi_trajectory((96, 80), acceleration=acceleration)
+        want = Owner.get_epi_trajectory((96, 80), acceleration=acceleration)
+        assert torch.equal(ours[0], want[0]) and torch.equal(ours[1], want[1])

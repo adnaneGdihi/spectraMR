@@ -15,7 +15,7 @@ from spectramr.models.losses.ssim_loss import SSIMLoss
 logger = logging.getLogger(__name__)
 
 
-@register_loss("pma_global", aliases=["PMAGlobalLoss"])
+@register_loss("pma_global")
 class PMAGlobalLoss(nn.Module):
     r"""Joint Multi-Contrast Objective Loss for PMA-VarNet.
 
@@ -64,21 +64,7 @@ class PMAGlobalLoss(nn.Module):
             marker_prior: Ideal marker `[B, N_con, H, W]` (or broadcastable)
 
         Returns:
-            Scalar objective loss.
-
-        forward method for PMAGlobalLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            prediction (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Scalar objective loss."""
         if prediction.shape != target.shape:
             raise ValueError(f"Shape mismatch: {prediction.shape} != {target.shape}")
 

@@ -16,6 +16,7 @@ tree-walker filters it out is still a hole.
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 from pathlib import Path
 
@@ -24,6 +25,19 @@ import pytest
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _SCRIPT = _REPO_ROOT / "scripts" / "ci" / "check_dataloader_construction_ssot.py"
 _REFRESHER = _REPO_ROOT / "scripts" / "ci" / "refresh_dataloader_binding_names.py"
+_VOCABULARY = _REPO_ROOT / "scripts" / "ci" / "dataloader_binding_names.txt"
+
+
+def _generated_unimportable() -> set[str]:
+    """The modules the committed vocabulary's header says were not importable when generated."""
+    lines = _VOCABULARY.read_text(encoding="utf-8").splitlines()
+    start = next(i for i, line in enumerate(lines) if "were not importable" in line)
+    out = set()
+    for line in lines[start + 2 :]:
+        if not line.startswith("#   "):
+            break
+        out.add(line[4:].strip())
+    return out - {"(none)"}
 
 
 def _load_module(path: Path, name: str):
@@ -233,13 +247,66 @@ class TestVocabularyContract:
         """
         refresher = _load_module(_REFRESHER, "_dl_vocab_refresh")
         discovered, unimportable = refresher.discover(_REPO_ROOT)
-        committed = gate.read_vocabulary()
-        assert committed == discovered, (
-            f"Vocabulary is stale. Regenerate with `python {_REFRESHER.name}`. "
-            f"missing={sorted(discovered - committed)} "
-            f"extra={sorted(committed - discovered)}"
-        )
         assert isinstance(unimportable, list), "unimportable must be reported, not swallowed"
+        verdict, message = _freshness(
+            discovered, unimportable, gate.read_vocabulary(), _generated_unimportable()
+        )
+        if verdict == "narrower":
+            pytest.xfail(message)
+        assert verdict == "fresh", message
+
+    def test_an_import_that_ends_the_interpreter_is_reported_not_fatal(self, tmp_path, monkeypatch):
+        """The plant for the shard-023 worker crash: ``import torch, pysr`` exits from C.
+
+        Discovery imported every dependency in the calling process, so one such import
+        killed the pytest worker. The planted module ends its interpreter the same
+        uncatchable way; discovery must survive and name it.
+        """
+        deps = tmp_path / "deps"
+        deps.mkdir()
+        (deps / "_planted_interpreter_killer.py").write_text("import os\nos._exit(1)\n")
+        tree = _plant(tmp_path / "tree", "import _planted_interpreter_killer\n", name="uses.py")
+        monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(deps), os.environ.get("PYTHONPATH", "")]))
+        refresher = _load_module(_REFRESHER, "_dl_vocab_refresh")
+        names, unimportable = refresher.discover(tree)
+        assert "_planted_interpreter_killer" in unimportable
+        assert "DataLoader" in names
+
+    @pytest.mark.parametrize(
+        ("discovered", "unimportable", "verdict"),
+        [
+            ({"DataLoader", "NewLoader"}, [], "stale"),  # a new loader nobody recorded
+            ({"DataLoader"}, [], "stale"),  # a recorded name gone in the same environment
+            ({"DataLoader"}, ["torch_geometric"], "narrower"),  # gone because unimportable here
+            ({"DataLoader", "NewLoader"}, ["torch_geometric"], "stale"),  # narrower never hides new
+            ({"DataLoader", "GraphLoader"}, [], "fresh"),
+        ],
+        ids=["missing", "extra", "extra-narrower-env", "missing-narrower-env", "fresh"],
+    )
+    def test_the_freshness_verdict(self, discovered, unimportable, verdict):
+        committed = {"DataLoader", "GraphLoader"}
+        assert _freshness(discovered, unimportable, committed, set())[0] == verdict
+
+
+def _freshness(
+    discovered: set[str], unimportable: list[str], committed: set[str], generated: set[str]
+) -> tuple[str, str]:
+    """``fresh``, ``stale`` or ``narrower`` (recorded names this environment cannot import)."""
+    missing, extra = sorted(discovered - committed), sorted(committed - discovered)
+    regen = f"Vocabulary is stale. Regenerate with `python {_REFRESHER.name}`."
+    if missing:
+        return "stale", f"{regen} missing={missing}"
+    if not extra:
+        return "fresh", ""
+    # A name only a module that fails to import HERE exposes cannot be rediscovered here; the
+    # generating machine had it. Say so rather than calling the file stale.
+    narrower = sorted(set(unimportable) - generated)
+    if narrower:
+        return "narrower", (
+            f"this environment cannot import {narrower}, which the vocabulary was generated "
+            f"with, so {extra} cannot be rediscovered here"
+        )
+    return "stale", f"{regen} extra={extra}"
 
 
 class TestStaleAllowListEntries:
@@ -257,7 +324,7 @@ class TestStaleAllowListEntries:
     def test_the_real_tree_matches_every_entry(self, gate):
         """The regression pin for #1362 itself.
 
-        Four of the five entries are ``tio.SubjectsLoader`` sites the gate could
+        Several entries are ``tio.SubjectsLoader`` sites the gate could
         not see before the vocabulary was widened. If matching ever narrows back
         to the name ``DataLoader``, those entries stop matching and this fails —
         so the fix cannot silently regress.
@@ -265,8 +332,8 @@ class TestStaleAllowListEntries:
         _, matched = gate.find_unsanctioned(_REPO_ROOT)
         assert gate.find_stale_entries(matched) == []
         assert (
-            "src/spectramr/data/builders/torchio_queue_builder.py",
-            "TorchIOQueueBuilder.build_train_queue",
+            "src/spectramr/data/plane/queue.py",
+            "Queue._subject_loader",
         ) in matched
 
 
@@ -276,7 +343,7 @@ class TestGateOnTheRealTree:
     def test_repo_is_clean(self, gate):
         assert gate.check(_REPO_ROOT) == [], (
             "Unsanctioned DataLoader construction site(s) appeared. Route "
-            "through the leaf DataLoaderBuilder, or extend _ALLOWED with a reason."
+            "through DataPipelineDirector, or extend _ALLOWED with a reason."
         )
 
     @pytest.mark.parametrize(
@@ -341,12 +408,9 @@ class TestGateOnTheRealTree:
 class TestTheAllowListIsClassQualified:
     """Plan row ``D05#8``: a bare method name sanctions that name on EVERY class.
 
-    ``_ALLOWED`` keyed the enclosing function by ``node.name``, so the entry
-    ``"build"`` for ``infrastructure/builders/leaf/data_builders.py`` covered both
-    ``DatasetBuilder.build`` (:165) and ``DataLoaderBuilder.build`` (:404). Its own
-    reason string named only the second, so the allow-list *documented* one method
-    and *exempted* two -- and a loader constructed in ``DatasetBuilder.build`` would
-    have been accepted in silence.
+    ``_ALLOWED`` keyed the enclosing function by ``node.name``, so a bare ``build``
+    entry sanctions every ``build`` in the file. The plants below reproduce that
+    shape with two classes, which is what the resolver must tell apart.
 
     This is the other half of the gate #1362 fixed: **row 8 keys the allow-list,
     #1362 keys the match.** Fixing one and not the other leaves a hole either way.
@@ -358,8 +422,7 @@ class TestTheAllowListIsClassQualified:
 
     _REL = "src/spectramr/infrastructure/rogue.py"
 
-    #: Two classes, same method name, one construction each -- the real shape of
-    #: ``data_builders.py`` reduced to its essentials.
+    #: Two classes, same method name, one construction each.
     _TWO_CLASSES = (
         "from torch.utils.data import DataLoader\n"
         "class DatasetBuilder:\n"
@@ -371,37 +434,6 @@ class TestTheAllowListIsClassQualified:
     )
 
     _REASON = "planted allow-list entry, long enough to satisfy the reason contract"
-
-    def test_the_premise_still_holds_in_the_real_file(self) -> None:
-        """Guard the row's premise, not just the fix.
-
-        If ``data_builders.py`` ever collapses to one ``build``, the plants below
-        still pass while testing a shape the repo no longer has -- and the reader
-        would have no way to tell.
-        """
-        import ast
-
-        tree = ast.parse(
-            (
-                _REPO_ROOT
-                / "src"
-                / "spectramr"
-                / "infrastructure"
-                / "builders"
-                / "leaf"
-                / "data_builders.py"
-            ).read_text(encoding="utf-8")
-        )
-        owners = sorted(
-            cls.name
-            for cls in ast.walk(tree)
-            if isinstance(cls, ast.ClassDef)
-            and any(
-                isinstance(m, ast.FunctionDef | ast.AsyncFunctionDef) and m.name == "build"
-                for m in cls.body
-            )
-        )
-        assert owners == ["DataLoaderBuilder", "DatasetBuilder"], owners
 
     def test_the_two_sites_report_different_names(self, gate) -> None:
         assert sorted(gate.find_construction_sites(self._TWO_CLASSES)) == [

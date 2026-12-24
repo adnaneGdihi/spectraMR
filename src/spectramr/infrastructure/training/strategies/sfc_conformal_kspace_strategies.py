@@ -27,19 +27,34 @@ References (numbers match the plan):
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 import torch.nn.functional as F
 
+from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.infrastructure.distributed.owned_modules import OWNED_MODULE
 from spectramr.infrastructure.physics.data_consistency import ConformalDataConsistency
 from spectramr.infrastructure.training.builders.environment import TrainingEnvironment
+from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.loss_folding import (
+    declared_loss_weights,
+    scheduled_overrides,
+)
+from spectramr.infrastructure.training.strategies.loss_folding_apply import (
+    fold_builder_image_losses,
+)
 from spectramr.infrastructure.training.strategies.mixins.utils import (
     _callable_accepts_kwarg,
 )
+from spectramr.infrastructure.training.strategies.sfc_conformal_losses import (
+    _inline_weight,
+    adaptive_sfc_terms,
+    conformal_diffusion_terms,
+)
 from spectramr.models.blocks.space_filling_curves import BeltramiSFCBlock
+from spectramr.models.capabilities import StrategyCapabilities
 
 logger = logging.getLogger(__name__)
 
@@ -55,18 +70,55 @@ class AdaptiveSFCHSSCStrategy(BaseTrainingStrategy):
     objective and the regulariser still constrains the SFC head.
     """
 
+    capabilities = StrategyCapabilities(
+        paradigm="adaptive_sfc_hssc",
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
+    )
+
     # parallel_compat: The SFC block is an owned module, DDP-wrapped and run via call_owned.
     parallel_compat = frozenset({"replicated"})
 
+    #: The fixed-Hilbert control validates with one ``generator(x)`` forward.
+    inference_family: ClassVar[str | None] = "reconstruction"
+
+    #: The L1 fidelity is inline; every other declared image loss folds onto (recon, target).
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset({"l1"})
+    folds_image_losses: ClassVar[bool | None] = True
+    empty_loss_stack_is_design: ClassVar[bool] = True
+
+    @classmethod
+    def _learns_scan_order(cls, config: object) -> bool:
+        training = config.training
+        cfg = training.adaptive_sfc_hssc if training is not None else None
+        return cfg is None or bool(cfg.learn_scan_order)
+
+    @classmethod
+    def resolve_inference_family(cls, config: object) -> str | None:
+        """``reconstruction`` for the fixed order; a learned order lives outside the generator."""
+        return None if cls._learns_scan_order(config) else cls.inference_family
+
+    @classmethod
+    def resolve_inference_requirement(cls, config: object) -> str | None:
+        if cls._learns_scan_order(config):
+            return (
+                "It validates along the scan order of its strategy-owned Beltrami SFC head, "
+                "which infer does not load."
+            )
+        return None
+
     @classmethod
     def owned_module_declarations(cls, config: object) -> tuple[tuple[str, str], ...]:
-        cfg = getattr(getattr(config, "training", None), "adaptive_sfc_hssc", None)
+        cfg = getattr(config.training, "adaptive_sfc_hssc", None)
         if cfg is not None and not cfg.learn_scan_order:
             return super().owned_module_declarations(config)
-        return (*super().owned_module_declarations(config), ("sfc", OWNED_MODULE),)
+        return (
+            *super().owned_module_declarations(config),
+            ("sfc", OWNED_MODULE),
+        )
 
     def __init__(self, env: TrainingEnvironment, **kwargs: Any) -> None:
         super().__init__(env=env, **kwargs)
+        _inline_weight(declared_loss_weights(self.config), "l1", "l1", type(self).__name__)
         cfg = getattr(self.config.training, "adaptive_sfc_hssc", None)
         grid_size = int(getattr(cfg, "grid_size", 32)) if cfg else 32
         in_channels = int(getattr(cfg, "in_channels", 1)) if cfg else 1
@@ -91,7 +143,9 @@ class AdaptiveSFCHSSCStrategy(BaseTrainingStrategy):
             if new_params:
                 opt.add_param_group({"params": new_params})
 
-    def _scan_order(self, input_batch: torch.Tensor, *, soft: bool = True) -> dict[str, torch.Tensor]:
+    def _scan_order(
+        self, input_batch: torch.Tensor, *, soft: bool = True
+    ) -> dict[str, torch.Tensor]:
         # The Beltrami head sees the input resized to its grid; the reconstructor
         # sees the unrestricted input.
         gs = self.sfc.grid_size
@@ -110,7 +164,9 @@ class AdaptiveSFCHSSCStrategy(BaseTrainingStrategy):
                 kwargs["sfc_soft_perm"] = sfc_out["soft_perm"]
         return kwargs
 
-    def _validation_generator_forward(self, input_batch: torch.Tensor) -> Any:
+    def _validation_generator_forward(
+        self, input_batch: torch.Tensor, batch_idx: int | None = None
+    ) -> Any:
         """Validate along the same learned order the training step scans."""
         if self.sfc is None:
             return self.env.generator(input_batch)
@@ -130,24 +186,20 @@ class AdaptiveSFCHSSCStrategy(BaseTrainingStrategy):
         **kwargs: Any,
     ) -> dict[str, torch.Tensor]:
         del epoch
-        if self.sfc is None:
-            recon = self.generator_model(input_batch)
-            recon_loss = F.l1_loss(recon, target_batch)
-            return {"g_total_loss": recon_loss, "adaptive_sfc_recon": recon_loss.detach()}
-        sfc_out = self._scan_order(input_batch)
-        recon = self.generator_model(input_batch, **self._order_kwargs(sfc_out, soft=True))
-        recon_loss = F.l1_loss(recon, target_batch)
-        beltrami_reg = sfc_out["mu"].abs().pow(2).mean()
-        traj_smooth = (
-            sfc_out["phi"].diff(dim=-1).abs().mean() + sfc_out["phi"].diff(dim=-2).abs().mean()
-        ) * 0.5
-        total = recon_loss + self.lambda_mu * beltrami_reg + self.lambda_traj * traj_smooth
-        return {
-            "g_total_loss": total,
-            "adaptive_sfc_recon": recon_loss.detach(),
-            "adaptive_sfc_beltrami_reg": beltrami_reg.detach(),
-            "adaptive_sfc_trajectory_smoothness": traj_smooth.detach(),
-        }
+        out, recon = adaptive_sfc_terms(self, input_batch, target_batch)
+        aux = fold_builder_image_losses(
+            getattr(self.env, "losses", None),
+            self._weight_table,
+            scheduled_overrides(self),
+            recon,
+            target_batch,
+            out,
+            inline_managed=self.inline_losses,
+            iteration=resolve_loop_iteration(self),
+        )
+        if aux is not None:
+            out["g_total_loss"] = out["g_total_loss"] + aux
+        return out
 
 
 class ConformalDiffusionReconStrategy(BaseTrainingStrategy):
@@ -169,12 +221,31 @@ class ConformalDiffusionReconStrategy(BaseTrainingStrategy):
     guarantees the wiring is exercised even while the Jacobian is trivial.
     """
 
+    capabilities = StrategyCapabilities(
+        paradigm="conformal_diffusion_recon",
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
+    )
+
+    inference_requires: ClassVar[str | None] = (
+        "It trains a denoiser on noised targets and defines no sampler."
+    )
+
+    # Training's generator call is not the one the default validation step makes (see base.py).
+    default_validation_mirrors_training: ClassVar[bool] = False
+
     # parallel_compat: Builds no parameters (ConformalDataConsistency holds a float alpha); the
     # generator runs only through its wrapped forward.
     parallel_compat = frozenset({"replicated"})
 
+    #: The MSE of the data-consistent recon against the target is inline; every other declared
+    #: image loss folds onto the same pair.
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset({"l2"})
+    folds_image_losses: ClassVar[bool | None] = True
+    empty_loss_stack_is_design: ClassVar[bool] = True
+
     def __init__(self, env: TrainingEnvironment, **kwargs: Any) -> None:
         super().__init__(env=env, **kwargs)
+        _inline_weight(declared_loss_weights(self.config), "l2", "l2", type(self).__name__)
         cfg = getattr(self.config.training, "conformal_diffusion_recon", None)
         alpha = float(getattr(cfg, "dc_alpha", 1.0)) if cfg else 1.0
         self.sigma_min = float(getattr(cfg, "sigma_min", 1e-2)) if cfg else 1e-2
@@ -189,46 +260,20 @@ class ConformalDiffusionReconStrategy(BaseTrainingStrategy):
         **kwargs: Any,
     ) -> dict[str, torch.Tensor]:
         del epoch
-        device = target_batch.device
-        b = target_batch.shape[0]
-        log_lo, log_hi = (
-            torch.tensor(self.sigma_min, device=device).log(),
-            torch.tensor(self.sigma_max, device=device).log(),
-        )
-        sigma = (log_lo + torch.rand(b, device=device) * (log_hi - log_lo)).exp()
-        noisy = target_batch + sigma.view(-1, 1, 1, 1) * torch.randn_like(target_batch)
-        self._declare_model_input({"noisy": noisy, "sigma": sigma}, extra={"model_input_key": "noisy"})
-        recon = self.generator_model(noisy)
-        batch = kwargs.get("batch", {})
-        mask = batch.get("mask")
-        jac = batch.get("conformal_jacobian")
-        if not (isinstance(mask, torch.Tensor) and isinstance(jac, torch.Tensor)):
-            # Fail loud, do NOT warn-and-run-plain-MSE. The conformal
-            # data-consistency projection IS this strategy's method claim;
-            # without 'mask' + 'conformal_jacobian' the loss is an ordinary
-            # Gaussian-denoising MSE and the "conformal" paradigm is inert
-            # (pitfall #16 — the run smoke-PASSes while measuring nothing).
-            # The keys are populated by the SFCConformalFMRIKeysWrapper when the
-            # arm sets ``data.expose_conformal_jacobian: true`` and threads the
-            # sampling mask through the DataPipelineDirector batch.
-            raise ValueError(
-                "ConformalDiffusionReconStrategy requires 'mask' and "
-                "'conformal_jacobian' in the batch to run the conformal "
-                "data-consistency step; got mask=%s, conformal_jacobian=%s. "
-                "Set `data.expose_conformal_jacobian: true` and thread the "
-                "sampling mask through the pipeline." % (type(mask).__name__, type(jac).__name__)
-            )
-        recon = self.dc(
+        out, recon = conformal_diffusion_terms(self, input_batch, target_batch, **kwargs)
+        aux = fold_builder_image_losses(
+            getattr(self.env, "losses", None),
+            self._weight_table,
+            scheduled_overrides(self),
             recon,
-            y_tilde=input_batch,
-            mask=mask.to(device),
-            conformal_jacobian=jac.to(device),
+            target_batch,
+            out,
+            inline_managed=self.inline_losses,
+            iteration=resolve_loop_iteration(self),
         )
-        loss = F.mse_loss(recon, target_batch)
-        return {
-            "g_total_loss": loss,
-            "conformal_diffusion_dsm": loss.detach(),
-        }
+        if aux is not None:
+            out["g_total_loss"] = out["g_total_loss"] + aux
+        return out
 
 
 __all__ = [

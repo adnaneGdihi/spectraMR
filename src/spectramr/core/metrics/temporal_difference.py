@@ -40,7 +40,6 @@ logger = logging.getLogger(__name__)
 
 @register_metric(
     "temporal_difference_nrmse",
-    aliases=["inter_frame_nrmse", "TemporalDifferenceNRMSE"],
     direction="lower",
     workflows=frozenset({Regime.FUNCTIONAL, Regime.DYNAMIC}),
     tasks=frozenset({Task.RECONSTRUCTION, Task.DENOISING, Task.SUPER_RESOLUTION}),
@@ -52,9 +51,7 @@ class TemporalDifferenceNRMSE:
     def name(self) -> str:
         return "temporal_difference_nrmse"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(
         self,

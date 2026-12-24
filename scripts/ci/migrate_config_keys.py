@@ -48,7 +48,7 @@ def _is_loadable(text: str) -> bool:
     """Whether the loader would accept this document's ``config_version``.
 
     A rename only matters where the file loads. The ~613 YAMLs still at 5.0 are
-    rejected by ``validate_config_version`` before any schema is built, so
+    rejected by the ``TrainingSettings`` version gate before any schema is built, so
     rewriting them is churn against a corpus CLAUDE.md defers wholesale.
     """
     m = _VERSION.search(text)
@@ -69,40 +69,74 @@ def _is_content(line: str) -> bool:
     return bool(stripped) and not stripped.startswith("#")
 
 
-def _find_path(
-    lines: list[str],
-    path: list[str],
-    lo: int = 0,
-    hi: int | None = None,
-    depth: int = 0,
-) -> tuple[int, int] | None:
-    """Line index and indent of the mapping key at ``path``, or ``None``.
+def _key_index(lines: list[str]) -> dict[tuple[str, ...], tuple[int, int]]:
+    """Line index and indent of every mapping key the rewriter can reach in ``lines``.
 
     Descends by indentation rather than parsing, so the surrounding file is never
-    re-emitted. ``lo``/``hi`` bound the search to the parent's body.
+    re-emitted: per level the first content line fixes the indent, a shallower line ends
+    the level, and only a key's FIRST occurrence is descended, so a duplicate block's
+    children stay unreachable.
     """
-    hi = len(lines) if hi is None else hi
-    want = path[0]
-    parent_indent: int | None = None
-    for i in range(lo, hi):
-        line = lines[i]
-        if not _is_content(line):
-            continue
-        ind = _indent_of(line)
-        if parent_indent is None:
-            parent_indent = ind
-        if ind < parent_indent:
-            break
-        if ind != parent_indent:
-            continue
-        key = line.strip().split(":", 1)[0].strip()
-        if key != want or ":" not in line:
-            continue
-        if len(path) == 1:
-            return i, ind
-        body_lo, body_hi = i + 1, _body_end(lines, i, ind, hi)
-        return _find_path(lines, path[1:], body_lo, body_hi, depth + 1)
-    return None
+    index: dict[tuple[str, ...], tuple[int, int]] = {}
+
+    def walk(lo: int, hi: int, prefix: tuple[str, ...]) -> None:
+        parent_indent: int | None = None
+        seen: set[str] = set()
+        for i in range(lo, hi):
+            line = lines[i]
+            if not _is_content(line):
+                continue
+            ind = _indent_of(line)
+            if parent_indent is None:
+                parent_indent = ind
+            if ind < parent_indent:
+                break
+            if ind != parent_indent or ":" not in line:
+                continue
+            key = line.strip().split(":", 1)[0].strip()
+            if key in seen:
+                continue
+            seen.add(key)
+            index[(*prefix, key)] = (i, ind)
+            walk(i + 1, _body_end(lines, i, ind, hi), (*prefix, key))
+
+    walk(0, len(lines), ())
+    return index
+
+
+class _Lines(list):
+    """A document's lines that own their key index; any in-place edit drops it."""
+
+    _index: dict[tuple[str, ...], tuple[int, int]] | None = None
+
+    def key_index(self) -> dict[tuple[str, ...], tuple[int, int]]:
+        if self._index is None:
+            self._index = _key_index(self)
+        return self._index
+
+
+def _dropping_index(name: str):
+    edit = getattr(list, name)
+
+    def mutate(self, *args, **kwargs):
+        self._index = None
+        return edit(self, *args, **kwargs)
+
+    mutate.__name__ = name
+    return mutate
+
+
+for _name in (
+    "__setitem__", "__delitem__", "__iadd__", "__imul__", "append", "extend", "insert",
+    "pop", "remove", "clear", "sort", "reverse",
+):  # fmt: skip
+    setattr(_Lines, _name, _dropping_index(_name))
+
+
+def _find(lines: list[str], path: list[str]) -> tuple[int, int] | None:
+    """Line index and indent of the mapping key at ``path``, or ``None``."""
+    index = lines.key_index() if isinstance(lines, _Lines) else _key_index(lines)
+    return index.get(tuple(path))
 
 
 def _body_end(lines: list[str], start: int, indent: int, hi: int) -> int:
@@ -203,7 +237,7 @@ def _ensure_parent(lines: list[str], path: list[str]) -> tuple[int, int] | None:
     """
     if not path:
         return len(lines), 0
-    found = _find_path(lines, path)
+    found = _find(lines, path)
     if found is not None:
         idx, ind = found
         return _body_end(lines, idx, ind, len(lines)), ind + 2
@@ -245,7 +279,7 @@ def migrate_file(
     if not isinstance(before, dict):
         return []
 
-    lines = text.splitlines(keepends=True)
+    lines = _Lines(text.splitlines(keepends=True))
     out: list[str] = []
     changed = False
     refused: set[str] = set()
@@ -253,7 +287,7 @@ def migrate_file(
     for rec in (RENAMES if records is None else records).values():
         src_path = rec.legacy.split(".")
         dst_path = rec.canonical.split(".")
-        found = _find_path(lines, src_path)
+        found = _find(lines, src_path)
         if found is None:
             # Detector and rewriter disagree: the key IS declared, the
             # line-scanner just cannot reach it (flow mapping). Reporting that as
@@ -263,7 +297,7 @@ def migrate_file(
             # Two parses, in this order, and the order is the whole point.
             #
             # `before` (the file as it arrived) is free -- already parsed -- and is
-            # a NECESSARY condition: reaching this branch means `_find_path` found
+            # a NECESSARY condition: reaching this branch means `_find` found
             # nothing, and everything this tool writes is block style and therefore
             # findable, so a key present now but absent on arrival cannot get here.
             # Screening on it first keeps the common case (record simply absent)
@@ -288,7 +322,7 @@ def migrate_file(
         src_idx, src_indent = found
 
         # --- refusals: a decision a human owes -------------------------------
-        dst_found = _find_path(lines, dst_path)
+        dst_found = _find(lines, dst_path)
         if dst_found is not None:
             # Both spellings present. If they AGREE the legacy line is merely
             # redundant and is dropped; if they disagree the file records two
@@ -341,7 +375,7 @@ def migrate_file(
             continue
         if (
             len(dst_path) > 1
-            and _find_path(lines, dst_path[:1]) is None
+            and _find(lines, dst_path[:1]) is None
             and not rec.create_destination_block
         ):
             out.append(
@@ -469,17 +503,17 @@ def _still_declared(lines: list[str], path: list[str]) -> bool:
 def _declares(doc, path: list[str]) -> bool:
     """Does the PARSED document contain ``path``? The detector half of the tool.
 
-    Deliberately separate from ``_find_path``, which is the rewriter half. The
+    Deliberately separate from ``_find``, which is the rewriter half. The
     two answer different questions and are allowed to disagree:
 
     * ``_declares``  -- "is this key present?"    (parser; sees everything)
-    * ``_find_path`` -- "can I move its lines?"   (line-scanner; block style only)
+    * ``_find``      -- "can I move its lines?"   (line-scanner; block style only)
 
     A flow mapping is the case that splits them::
 
         validation: {metrics: [psnr], val_batch_size: 4}
 
-    ``_find_path`` descends by indentation, and a flow mapping has no indented
+    ``_find`` descends by indentation, and a flow mapping has no indented
     body, so it reports the key ABSENT -- indistinguishable from a file that
     never declared it. That silence is the bug: 108 legacy keys across 16
     ``fmri_2026``/``mrf_2026`` arms were invisible to this migrator *and*, since

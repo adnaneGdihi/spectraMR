@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import torch
 
-__all__ = ["align_dc_mask"]
+__all__ = ["align_dc_mask", "target_channels"]
 
 
 def align_dc_mask(mask: torch.Tensor, target_channels: int) -> torch.Tensor:
@@ -61,3 +61,14 @@ def align_dc_mask(mask: torch.Tensor, target_channels: int) -> torch.Tensor:
     if channels == 2 * target_channels:
         return torch.maximum(mask[..., 0::2, :, :], mask[..., 1::2, :, :])
     return mask.amax(dim=-3, keepdim=True)
+
+
+def target_channels(tensor: torch.Tensor, channels: int) -> torch.Tensor:
+    """The last ``channels`` channels of ``tensor`` (axis 1), the target contrast's.
+
+    A cross-contrast measurement, mask or map stack is ``[source, target]``
+    concatenated and the model predicts the target only, so the target is the
+    tail. A tensor with ``channels`` or fewer (a shared mask, or one the DC layer
+    aligns itself, see :func:`align_dc_mask`) is returned unchanged.
+    """
+    return tensor[:, -channels:] if tensor.shape[1] > channels else tensor

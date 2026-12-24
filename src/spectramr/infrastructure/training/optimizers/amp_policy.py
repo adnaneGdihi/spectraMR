@@ -4,6 +4,7 @@ from typing import Any
 
 import torch
 
+from spectramr.core.device_backend import backend_for
 from spectramr.infrastructure.training.strategy_interfaces import IAMPPolicy
 
 logger = logging.getLogger(__name__)
@@ -47,13 +48,6 @@ class AMPPolicy(IAMPPolicy):
         max_grad_norm: float = 1.0,
         enable_gradient_clipping: bool = True,
     ):
-        """__init__.
-
-        Args:
-            force_disable_amp (bool): Description.
-            max_grad_norm (float): Description.
-            enable_gradient_clipping (bool): Description.
-        """
         self.force_disable_amp = force_disable_amp
         self.max_grad_norm = max_grad_norm
         self.enable_gradient_clipping = enable_gradient_clipping
@@ -110,11 +104,11 @@ class AMPPolicy(IAMPPolicy):
             precision = config.optimization.precision
             enabled, _ = resolve_amp_precision(precision.enabled, precision.dtype)
 
-        return device.type == "cuda" and enabled
+        return backend_for(device).is_accelerator and enabled
 
     def get_autocast_device(self, device: torch.device) -> str:
         """Get device type for autocast."""
-        return "cuda" if device.type == "cuda" else "cpu"
+        return backend_for(device).autocast_device_type()
 
     def clip_gradients(self, model: torch.nn.Module, max_norm: float) -> None:
         """Clip by global norm over the model's own parameters.

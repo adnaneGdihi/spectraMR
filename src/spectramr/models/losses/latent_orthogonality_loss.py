@@ -34,7 +34,7 @@ def latent_cross_covariance(mu: Tensor, split: int) -> Tensor:
     return cross.pow(2).sum()
 
 
-@register_loss("latent_orthogonality", aliases=["latent_ortho"])
+@register_loss("latent_orthogonality", domain="agnostic")
 class LatentOrthogonalityLoss(nn.Module):
     """Decorrelate the physics and anatomy blocks of the VAE posterior mean.
 

@@ -9,6 +9,8 @@ import torch
 
 from spectramr.infrastructure.training.strategies.hypernetwork_strategy import (
     AcquisitionHypernetworkStrategy,
+)
+from spectramr.infrastructure.training.strategies.hypernetwork_loss import (
     acquisition_vector,
     require_finite_acquisition,
 )
@@ -33,7 +35,8 @@ def _strategy() -> AcquisitionHypernetworkStrategy:
         generator=LCAHEncoder(in_channels=1, acq_dim=5, hidden_channels=8, out_channels=1)
     )
     strategy._lcah_acquisition_key = "acquisition"
-    strategy._lcah_lambda_l1 = 1.0
+    strategy._lcah_block_lambda_l1 = 1.0
+    strategy._loss_weight_table = {}
     strategy._lcah_lipschitz_weight = 0.0
     strategy._lcah_lipschitz_target = None
     strategy._lcah_report_radius = True
@@ -126,3 +129,113 @@ def test_acquisition_vector_reads_the_image_collates_per_sample_dicts() -> None:
     ]
     phi = acquisition_vector({"acquisition_metadata": rows})
     assert torch.allclose(phi, torch.tensor([list(r.values()) for r in rows]))
+
+
+class TestBlockMatchesModel:
+    """`training.acq_hypernetwork` describes the network `model.*` builds."""
+
+    def _cfg(self, **kw):
+        from spectramr.config.schemas.training.acq_hypernetwork import AcqHypernetworkConfig
+
+        return AcqHypernetworkConfig(**kw)
+
+    def test_agreeing_block_passes(self) -> None:
+        from spectramr.infrastructure.training.strategies.hypernetwork_loss import (
+            require_block_matches_model,
+        )
+
+        require_block_matches_model(self._cfg(hyper_layers=3), 3, "lcah_encoder")
+
+    def test_a_depth_the_model_was_not_built_with_is_refused(self) -> None:
+        from spectramr.infrastructure.training.strategies.hypernetwork_loss import (
+            require_block_matches_model,
+        )
+
+        with pytest.raises(ValueError, match="hyper_layers=3"):
+            require_block_matches_model(self._cfg(hyper_layers=3), 2, "lcah_encoder")
+
+    def test_a_backbone_other_than_the_model_type_is_refused(self) -> None:
+        from spectramr.infrastructure.training.strategies.hypernetwork_loss import (
+            require_block_matches_model,
+        )
+
+        with pytest.raises(ValueError, match="target_backbone"):
+            require_block_matches_model(self._cfg(), 2, "configurable_unet")
+
+
+def _bound(*, block: dict, l1_weight: float | None) -> AcquisitionHypernetworkStrategy:
+    strategy = object.__new__(AcquisitionHypernetworkStrategy)
+    strategy._verify_strategy_config = lambda: None
+    image_losses = [] if l1_weight is None else [SimpleNamespace(name="l1", weight=l1_weight)]
+    strategy.config = SimpleNamespace(
+        training=SimpleNamespace(
+            acq_hypernetwork=SimpleNamespace(
+                hyper_layers=2, target_backbone="lcah_encoder", acquisition_key="acquisition", **block
+            )
+        ),
+        model=SimpleNamespace(model_type="lcah_encoder", model_kwargs={}),
+        losses=SimpleNamespace(
+            image_losses=image_losses,
+            reconstruction=SimpleNamespace(warmup_iterations=0, warmup_losses=None),
+        ),
+    )
+    strategy._setup_strategy_specific_components()
+    return strategy
+
+
+def _l1_read(strategy) -> float:
+    from spectramr.models.losses.weights import build_loss_weight_table
+
+    strategy._loss_weight_table = build_loss_weight_table(strategy.config.losses)
+    strategy.loop_state = SimpleNamespace(iteration=0, loss_weight_overrides={})
+    return strategy._live_or_static_weight("l1", strategy._lcah_block_lambda_l1)
+
+
+def test_the_block_is_the_l1_weight_when_losses_declare_none() -> None:
+    block = {"lambda_l1": 2.0, "lipschitz_weight": 0.0, "lipschitz_target": None}
+    assert _l1_read(_bound(block=block, l1_weight=None)) == 2.0
+
+
+def test_declared_and_block_l1_weights_that_agree_resolve() -> None:
+    block = {"lambda_l1": 3.0, "lipschitz_weight": 0.0, "lipschitz_target": None}
+    assert _l1_read(_bound(block=block, l1_weight=3.0)) == 3.0
+
+
+def test_a_disagreeing_l1_weight_is_refused_not_silently_won_by_losses() -> None:
+    from spectramr.domain.exceptions import ConfigurationError
+
+    block = {"lambda_l1": 1.0, "lipschitz_weight": 0.0, "lipschitz_target": None}
+    with pytest.raises(ConfigurationError, match="'l1'"):
+        _l1_read(_bound(block=block, l1_weight=3.0))
+
+
+def test_a_lipschitz_weight_without_a_target_is_refused() -> None:
+    block = {"lambda_l1": 1.0, "lipschitz_weight": 0.5, "lipschitz_target": None}
+    with pytest.raises(ValueError, match="lipschitz_target"):
+        _bound(block=block, l1_weight=1.0)
+
+
+def test_certificate_host_reads_do_not_grow_with_the_protocol_count() -> None:
+    from tests.utils.host_reads import host_reads
+
+    strategy = _strategy()
+    strategy.env.generator.eval()
+    support = torch.rand(3, 5)
+
+    def reads(rows: int) -> int:
+        strategy._lcah_train_phi = [support]
+        phi = torch.rand(rows, 5, generator=torch.Generator().manual_seed(rows))
+        return host_reads(lambda: strategy._certificate_metrics(phi))
+
+    assert reads(8) == reads(1)
+
+
+def test_certificate_metrics_match_the_per_protocol_radius() -> None:
+    strategy = _strategy()
+    strategy.env.generator.eval()
+    strategy._lcah_train_phi = [torch.rand(3, 5)]
+    phi = torch.rand(4, 5)
+    radii = torch.stack([strategy.certified_radius_for(row) for row in phi])
+    out = strategy._certificate_metrics(phi)
+    assert out["val_lcah_certified_radius"] == float(radii.mean())
+    assert out["val_lcah_certified_radius_max"] == float(radii.max())

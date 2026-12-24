@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from spectramr.infrastructure.physics.data_consistency import SimpleDataConsistency
-from spectramr.infrastructure.physics.fft_ops import FFTTransformer
+from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
 from spectramr.infrastructure.physics.sampling import KSpaceMaskGenerator
 
 
@@ -12,12 +12,7 @@ from spectramr.infrastructure.physics.sampling import KSpaceMaskGenerator
 def complex_image_tensors(benchmark_config):
     """Generate complex image tensors for benchmarking."""
     B, C, H, W = benchmark_config["batch_size"], 1, 256, 256
-    # Create real-valued image, convert to complex representation if needed
-    # FFTTransformer expects real [B, C, H, W] for forward, or complex [B, C, H, W, 2]?
-    # Actually FFTTransformer.forward expects [B, C, H, W] real and returns [B, C, H, W, 2] complex
-    # or [B, C, H, W] complex64.
-
-    # Let's test with FP32 real input
+    # FP32 real input; fft2c casts it to complex64.
     return torch.randn(
         B, C, H, W, device=benchmark_config["device"], dtype=torch.float32
     )
@@ -35,11 +30,8 @@ def kspace_tensors(benchmark_config):
 
 def benchmark_fft_forward(benchmark, complex_image_tensors, benchmark_config):
     """Benchmark FFT Forward (Image -> KSpace)."""
-    fft = FFTTransformer()
-    # Ensure it runs on correct device
-
     def _op():
-        return fft.forward(complex_image_tensors)
+        return fft2c(complex_image_tensors)
 
     # Warmup
     _op()
@@ -49,10 +41,8 @@ def benchmark_fft_forward(benchmark, complex_image_tensors, benchmark_config):
 
 def benchmark_fft_backward(benchmark, kspace_tensors, benchmark_config):
     """Benchmark FFT Backward (KSpace -> Image)."""
-    fft = FFTTransformer()
-
     def _op():
-        return fft.backward(kspace_tensors)
+        return ifft2c(kspace_tensors)
 
     # Warmup
     _op()

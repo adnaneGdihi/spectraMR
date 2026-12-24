@@ -38,13 +38,13 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "FACTS_KEY",
     "FAILURE_SENTINEL_NAME",
     "LR_SCHEDULE_KEY",
     "RESOLVED_CONFIG_NAME",
     "build_resolved_config_payload",
+    "recorded_run_seed",
     "resolved_config_run_name",
-    "write_ledger_failure_sentinel",
-    "write_resolved_config",
 ]
 
 RESOLVED_CONFIG_NAME = "resolved_config.json"
@@ -55,6 +55,18 @@ FAILURE_SENTINEL_NAME = "_ledger_write_FAILED.json"
 DECLARED_KEY = "_declared"
 
 LR_SCHEDULE_KEY = "_lr_schedule"  #: the LR schedule the run actually builds
+
+#: The arm's facts (``plan_facts.extract_facts``); underscore-led, so outside the fingerprint.
+FACTS_KEY = "_facts"
+
+#: ``data.source.root`` as read (the resolved path), as declared and its base token. The rebuild
+#: reads ``root``; ``declared`` and ``base`` are provenance and feed only the plan digest.
+DATA_ROOT_KEY = "_data_root"
+
+#: Present when the run applied ``adapters.post_model`` (PR #3632, 2026-11-06). A
+#: snapshot without it declared post_model / pre_metric steps that never ran.
+ADAPTER_CONTRACT_KEY = "_adapter_contract"
+ADAPTER_CONTRACT_VERSION = 2
 
 #: The artifact's file name, as ``write_resolved_config`` writes it.
 RESOLVED_CONFIG_FILENAME = "resolved_config.json"
@@ -77,6 +89,16 @@ def resolved_config_beside(checkpoint_path: str | Path | None) -> Path | None:
     return None
 
 
+def recorded_run_seed(path: str | Path) -> int | None:
+    """``run.seed`` of a resolved-config artifact; None when it declares none, ValueError when not an int."""
+    seed = (json.loads(Path(path).read_text()).get("run") or {}).get("seed")
+    if seed is None:
+        return None
+    if not isinstance(seed, int) or isinstance(seed, bool):
+        raise ValueError(f"{path} declares a non-integer run.seed: {seed!r}")
+    return seed
+
+
 def has_declared_block(path: str | Path) -> bool:
     """Whether the artifact at ``path`` carries a non-empty ``_declared`` block.
 
@@ -91,40 +113,6 @@ def has_declared_block(path: str | Path) -> bool:
     return isinstance(declared, dict) and bool(declared)
 
 
-def settings_from_resolved_config(path: str | Path) -> Any:
-    """Rebuild the run's ``TrainingSettings`` from the artifact's declared block.
-
-    Raises ``ValueError`` when the artifact predates the block: the resolved
-    dump it holds does not re-validate (see ``build_resolved_config_payload``),
-    so the caller must fall back to the training YAML explicitly.
-
-    This is the one place a run's snapshot becomes settings again, so it alone
-    drops keys retired (``removals.py``) after the run was written, with one
-    warning naming each. Nothing read such a key, so the rebuilt run is the run
-    that trained; an authored YAML still has the key refused. Any other key the
-    schema refuses, a moved one included, still raises.
-    """
-    from spectramr.config.schemas.removals import strip_removed_keys
-    from spectramr.config.settings import TrainingSettings
-
-    payload = json.loads(Path(path).read_text())
-    declared = payload.get(DECLARED_KEY) if isinstance(payload, dict) else None
-    if not isinstance(declared, dict) or not declared:
-        raise ValueError(
-            f"{path} carries no {DECLARED_KEY!r} block (written before 2026-09-03), so the "
-            "run's settings cannot be rebuilt from it; pass the training YAML with "
-            "--config and --from-yaml."
-        )
-    declared, dropped = strip_removed_keys(declared)
-    if dropped:
-        logger.warning(
-            "[config] %s declares %d key(s) removed since the run was written; they are "
-            "dropped, and the rebuilt settings are unchanged because nothing read them: %s",
-            path,
-            len(dropped),
-            "; ".join(f"`{rec.legacy}` (removed {rec.since}: {rec.reason})" for rec in dropped),
-        )
-    return TrainingSettings.model_validate(declared)
 
 
 def resolved_config_run_name(run_id: str) -> str:
@@ -163,6 +151,8 @@ def build_resolved_config_payload(
         settings.model_dump(mode="json") if hasattr(settings, "model_dump") else {}
     )
     _stamp_resolved_schedule(settings, payload)
+    _stamp_applied_density_power(settings, payload)
+    _stamp_facts(settings, payload)
     ledger = ExecutionLedger.current_or_begin(source=ledger_source)
     if health_report is not None:
         ledger.attach_health_report(health_report)
@@ -173,6 +163,7 @@ def build_resolved_config_payload(
     # that payload entirely and the bare `schema_version: 2` was the only
     # version in sight -- next to a `metadata.version` of "6.0" surfacing inside
     # a substitution, which read as the two contradicting each other.
+    payload[ADAPTER_CONTRACT_KEY] = ADAPTER_CONTRACT_VERSION
     payload["_ledger"] = ledger.to_dict(
         run_id=run_id, config_version=_declared_config_version(payload)
     )
@@ -185,7 +176,18 @@ def build_resolved_config_payload(
         # materialised default as a declaration (``parallel.deepspeed.compile``
         # is the first to refuse). ``predict`` rebuilds from this block (#1379).
         payload[DECLARED_KEY] = settings.model_dump(mode="json", exclude_unset=True)
+    _stamp_data_root(settings, payload)
     return payload
+
+
+def _stamp_data_root(settings: Any, payload: dict[str, Any]) -> None:
+    from spectramr.shared.utils.path_normalizer import PathNormalizer
+
+    source = getattr(getattr(settings, "data", None), "source", None)
+    if source is None:
+        return
+    declared, base = PathNormalizer.declared_form(source.root)
+    payload[DATA_ROOT_KEY] = {"root": str(source.root), "declared": declared, "base": base}
 
 
 def _stamp_resolved_schedule(settings: Any, payload: dict[str, Any]) -> None:
@@ -207,6 +209,51 @@ def _stamp_resolved_schedule(settings: Any, payload: dict[str, Any]) -> None:
         dumped["lr_scheduler_strategy"] = record["scheduler"]
 
 
+def _stamp_applied_density_power(settings: Any, payload: dict[str, Any]) -> None:
+    """Replace each mask-process block's dumped ``density_power`` by the value the resolver applies.
+
+    The dump carries the schema's 2.0 for an arm that declares none, while the resolver runs
+    1.6. A block no mask process is resolved from keeps its dump: the score-field strategy
+    reads the schema value itself, so 2.0 is what it applies.
+    """
+    from spectramr.infrastructure.validation.mask_process_surfaces import mask_process_surfaces
+    from spectramr.models.diffusion.kspace_process import resolve_undersampling_kwargs
+
+    acquisition = getattr(getattr(settings, "data", None), "acquisition", None)
+    axis = getattr(acquisition, "phase_encode_axis", None)
+    for path, block, overrides in mask_process_surfaces(settings):
+        dumped: Any = payload
+        for key in path.split("."):
+            dumped = dumped.get(key) if isinstance(dumped, dict) else None
+        if block is None or not isinstance(dumped, dict):
+            continue
+        # The audit builds this payload for every arm; the build raises on the same conflict.
+        try:
+            resolved = resolve_undersampling_kwargs(block, overrides, phase_encode_axis=axis)
+        except ValueError as exc:
+            logger.warning("[resolved_config] %s.density_power left as dumped: %s", path, exc)
+            continue
+        applied = resolved["schedule_kwargs"].get("density_power")
+        if applied is not None:
+            dumped["density_power"] = applied
+
+
+def _stamp_facts(settings: Any, payload: dict[str, Any]) -> None:
+    """Stamp the arm's facts; a failed extraction is recorded and logged, never raised."""
+    try:
+        from spectramr.infrastructure.validation.plan_facts import extract_facts
+
+        payload[FACTS_KEY] = extract_facts(settings).to_json()
+    except Exception as exc:  # the artifact must not kill a run start or an audit
+        logger.error(
+            "[resolved_config] arm facts could not be extracted; %s records the error: %s",
+            FACTS_KEY,
+            exc,
+            exc_info=True,
+        )
+        payload[FACTS_KEY] = {"error": f"{type(exc).__name__}: {exc}"}
+
+
 def _declared_config_version(payload: dict[str, Any]) -> str | None:
     """Read the config's schema tier off a dumped ``TrainingSettings`` payload.
 
@@ -223,93 +270,3 @@ def _declared_config_version(payload: dict[str, Any]) -> str | None:
         if version is not None:
             return str(version)
     return None
-
-
-def write_resolved_config(
-    directory: str | Path,
-    settings: Any,
-    *,
-    run_id: str | None = None,
-    health_report: Any = None,
-    ledger_source: str = "resolved_config_artifact",
-) -> Path:
-    """Write the artifact into ``directory`` and return the canonical path.
-
-    Raises on failure. Callers that must never die from a stamping hiccup (the
-    training pipeline) catch it and fall back to
-    :func:`write_ledger_failure_sentinel`; callers that should fail loudly (the
-    audit) let it propagate.
-
-    When ``run_id`` is known the payload lands a second time under
-    :func:`resolved_config_run_name`. The canonical name is overwrite-on-launch,
-    so relaunching an arm into the same directory destroys the record of which
-    config produced the artifacts already sitting there -- the failure #1299
-    fixed for ``provenance.json`` and the debug snapshots, which left the config
-    artifact behind. It is the same defect with the same blast radius:
-    ``reporting/cohort_ablation.py`` pairs ``resolved_config.json`` with
-    ``logs/validation_metrics.csv``, and after a relaunch those two describe
-    different runs while reading as one. Measured on
-    ``experiment_11_attention_none``, which holds three runs' artifacts and one
-    config: a 40-iteration smoke config paired against a 4000-step run's metrics
-    (#1379).
-
-    Additive, not a rename: the canonical name keeps working for every existing
-    reader and the copy costs a few KB. No rank gating here, unlike the
-    ``provenance_run_*`` writer it mirrors -- the training call site is already
-    ``_is_rank_zero``-gated and the audit path passes no ``run_id``, so this is a
-    no-op by construction on every caller that must not fan out.
-    """
-    out = Path(directory) / RESOLVED_CONFIG_NAME
-    payload = build_resolved_config_payload(
-        settings,
-        run_id=run_id,
-        health_report=health_report,
-        ledger_source=ledger_source,
-    )
-    # Serialized once and written twice: two ``json.dumps`` calls could diverge
-    # on a value whose repr is not stable, and a run-id copy that differs from
-    # the canonical file would be worse than no copy at all.
-    rendered = json.dumps(payload, indent=2, default=str)
-    out.write_text(rendered)
-    if run_id:
-        (Path(directory) / resolved_config_run_name(run_id)).write_text(rendered)
-    return out
-
-
-def write_ledger_failure_sentinel(directory: str | Path, exc: BaseException) -> Path | None:
-    """Turn a failed artifact write into a disk artifact, not just a log line.
-
-    Soft-failing the stamp is right, since a diagnostic must never kill GPU work,
-    but soft-failing *silently* would reproduce the exact class this artifact
-    exists to detect. ``SPECTRAMR_LEDGER_STRICT`` escalates to an abort for CI and
-    cluster-audit contexts that want "a run without a ledger did not happen".
-    """
-    import traceback
-
-    from spectramr.core.execution_ledger import ExecutionLedger
-
-    if ExecutionLedger.strict():
-        raise RuntimeError(
-            f"resolved-config write failed and SPECTRAMR_LEDGER_STRICT is set: {exc}"
-        ) from exc
-    try:
-        ledger = ExecutionLedger.current()
-        out = Path(directory) / FAILURE_SENTINEL_NAME
-        out.write_text(
-            json.dumps(
-                {
-                    "write_status": "failed",
-                    "error": f"{type(exc).__name__}: {exc}",
-                    "traceback": traceback.format_exc(),
-                    "substitutions": (
-                        [s.to_dict() for s in ledger.substitutions] if ledger else []
-                    ),
-                },
-                indent=2,
-                default=str,
-            )
-        )
-        return out
-    except Exception:  # pragma: no cover - last resort
-        logger.error("could not write the resolved-config failure sentinel")
-        return None

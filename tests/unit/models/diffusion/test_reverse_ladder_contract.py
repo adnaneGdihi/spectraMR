@@ -28,12 +28,12 @@ from spectramr.models.diffusion.kspace_process import (
 
 ROOT = Path(__file__).resolve().parents[4]
 LADDERS = {
-    "T29_headline": "experiments/inprogress/kspace_filling/experiment_11_kspace_cold_diffusion.yaml",
+    "T29_headline": "experiments/inprogress/kspace_filling/experiment_11_ladder_29.yaml",
     "T31_even_ladder": (
         "experiments/inprogress/kspace_filling/ablations/reverse/"
         "experiment_11_reverse_additive_normalized_even_ladder.yaml"
     ),
-    "T35_regrid": "experiments/inprogress/kspace_filling/experiment_11_regrid_r1_r2.yaml",
+    "T35_regrid": "experiments/inprogress/kspace_filling/experiment_11_kspace_cold_diffusion.yaml",
 }
 MODES = sorted(VALID_REVERSE_MODES)
 SIZE = 64

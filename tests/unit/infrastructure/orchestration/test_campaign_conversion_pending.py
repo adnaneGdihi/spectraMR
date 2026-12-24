@@ -10,7 +10,8 @@ import torch
 
 from spectramr.infrastructure.checkpointing.select import CONVERSION_JOURNAL
 from spectramr.infrastructure.orchestration.campaign_orchestrator import CampaignOrchestrator
-from spectramr.infrastructure.orchestration.campaign_state import CampaignState, ExperimentStatus
+from spectramr.infrastructure.orchestration.campaign_state import CampaignState
+from spectramr.infrastructure.orchestration.campaign_status import ExperimentStatus
 from spectramr.infrastructure.orchestration.slurm_backend import JobStatus
 from tests.fixtures.run_state_files import write_run_state
 
@@ -30,6 +31,7 @@ def _run(root: Path, name: str, *, pending: bool) -> Path:
     )
     if pending:
         (run / "checkpoints" / CONVERSION_JOURNAL).write_text("{}")
+    (run / "run_summary.json").write_text('{"success": true}')
     return run
 
 

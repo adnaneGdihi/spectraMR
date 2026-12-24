@@ -16,6 +16,7 @@ from __future__ import annotations
 from typing import Any
 
 from spectramr.config.schemas.loss import LOSS_LIST_DOMAINS
+from spectramr.data.plane_spec.coil_plan import coil_mode_of, coil_plan_of
 from spectramr.models.capabilities import ModelCapabilities
 
 
@@ -57,18 +58,16 @@ def derive_loader_output_domain(config: Any) -> str:
     model OUTPUT), which rejected five physics arms whose loader emits images
     under ``rss_image`` (2026-09-03).
     """
-    from spectramr.data.signal_domain import is_kspace_dataset_type
+    from spectramr.data.signal_domain import is_complex_kspace_input
 
     data = getattr(config, "data", None)
     dataset_type = _safe_get(data, "dataset_type")
-    coil_mode = _safe_get(data, "coils.processing_mode", "coil_processing_mode")
-    domain = "image"
-    if is_kspace_dataset_type(dataset_type):
-        domain = "kspace"
+    coil_mode = coil_mode_of(data)
+    declared = _safe_get(data, "domain.output")
+    kspace = is_complex_kspace_input(dataset_type, coil_mode, declared_output=declared)
+    domain = "kspace" if kspace else "image"
     if dataset_type and dataset_type == "pde_synthetic":
         domain = "pde_grid"
-    if coil_mode in ("rss_image", "magnitude"):
-        domain = "image"
     return domain
 
 
@@ -95,23 +94,19 @@ def _derive_data_form(config: Any) -> dict[str, Any]:
     dataset_type = _safe_get(data, "dataset_type")
     domain_inferred = derive_loader_output_domain(config)
 
-    # Surface the unified physics.coil_processing block (compression / estimation
-    # / combine) alongside the legacy coil_processing_mode so the spec card
-    # reflects the new config SSOT.
-    coil_proc = getattr(getattr(config, "physics", None), "coil_processing", None)
-    coil_processing_block = (
-        {
-            "compression": getattr(getattr(coil_proc, "compression", None), "method", None),
-            "estimation": getattr(getattr(coil_proc, "estimation", None), "method", None),
-            "combine": getattr(getattr(coil_proc, "combine", None), "method", None),
-            "output": (
-                getattr(getattr(coil_proc, "output", None), "domain", None),
-                getattr(getattr(coil_proc, "output", None), "channels", None),
-            ),
+    # The plan's block axes and the derived mode, so the card states what the loader runs.
+    physics = getattr(config, "physics", None)
+    plan = coil_plan_of(data, physics)
+    coil_processing_block = None
+    if plan is not None and plan.block_declared:
+        compression, combine, domain, channels = plan.axes
+        estimation = getattr(getattr(physics, "coil_processing", None), "estimation", None)
+        coil_processing_block = {
+            "compression": compression,
+            "estimation": getattr(estimation, "method", None),
+            "combine": combine,
+            "output": (domain, channels),
         }
-        if coil_proc is not None
-        else None
-    )
 
     return {
         "present": True,
@@ -120,7 +115,7 @@ def _derive_data_form(config: Any) -> dict[str, Any]:
         "patch_size": tuple(patch_size) if patch_size else None,
         "spatial_dims": spatial_dims,
         "domain_inferred": domain_inferred,
-        "coil_processing_mode": _safe_get(data, "coils.processing_mode", "coil_processing_mode"),
+        "coil_mode": coil_mode_of(data),
         "normalization_type": _safe_get(
             data, "processing.normalization_type", "normalization_type"
         ),
@@ -136,7 +131,10 @@ def _derive_data_form(config: Any) -> dict[str, Any]:
 
 
 def _derive_model_form(config: Any) -> dict[str, Any]:
+    from spectramr.models.init_registry import populate_model_registry
     from spectramr.models.registry import MODEL_REGISTRY
+
+    populate_model_registry()  # config loading no longer does; capabilities live in the registry
 
     model = getattr(config, "model", None)
     if model is None:
@@ -216,8 +214,8 @@ def _format_card(
         )
         lines.append(f"    domain (inferred):   {data.get('domain_inferred')}")
         lines.append(f"    target_channels:     {data.get('target_channels')}")
-        if data.get("coil_processing_mode") and data["coil_processing_mode"] != "none":
-            lines.append(f"    coil_processing:     {data['coil_processing_mode']}")
+        if data.get("coil_mode") and data["coil_mode"] != "none":
+            lines.append(f"    coil_processing:     {data['coil_mode']}")
         cp = data.get("coil_processing_block")
         if cp is not None:
             out = cp.get("output") or (None, None)

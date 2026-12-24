@@ -63,22 +63,17 @@ def test_functional_requires_rank3_rejects_a_rank2_dataset() -> None:
     assert "rank 2" in r.message
 
 
-def test_no_canonical_dataset_type_declares_rank_3() -> None:
-    """The check can reject or skip a rank-3-only regime, never affirm one.
+def test_only_the_flow_phantom_declares_rank_3() -> None:
+    """Rank 3 is annotated only where no config knob can degenerate it to rank 2.
 
-    Every rank-3-capable route degenerates to rank 2 through a knob this table
-    cannot see: ``nifti`` emits per-slice records under ``variant:
-    "2d_slices"``, and a single-slice ``cine`` arrives in TorchIO's 2-D layout.
-    Annotating either rank 3 would be a claim the config can contradict, so
-    ``DATASET_TYPE_RANKS`` honestly declares none — which means mri_functional
-    cannot be *confirmed* by rank on any real dataset_type today.
-
-    Pinned so the absence reads as a known limit rather than an oversight, and
-    so that adding a rank-3 annotation forces a decision here.
+    ``nifti`` emits per-slice records under ``variant: "2d_slices"`` and a
+    single-slice ``cine`` arrives in TorchIO's 2-D layout, so neither is annotated.
+    ``flow_synthetic`` is a 3-D Cartesian acquisition whose assembled volume is
+    always rank 3. Pinned so a further rank-3 annotation forces a decision here.
     """
-    from spectramr.data.datasets.axis_exposure import DATASET_TYPE_RANKS
+    from spectramr.data.dataset_type_domains import DATASET_TYPE_RANKS
 
-    assert 3 not in DATASET_TYPE_RANKS.values()
+    assert {k for k, v in DATASET_TYPE_RANKS.items() if v == 3} == {"flow_synthetic"}
 
 
 def test_structural_accepts_a_rank2_dataset() -> None:

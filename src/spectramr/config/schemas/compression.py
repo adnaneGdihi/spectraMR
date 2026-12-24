@@ -1,89 +1,79 @@
-"""Post-training model-compression export (``compression:``).
+"""Typed blocks of the ``compress_ptq`` and ``prune_static`` checkpoint operations.
 
 Not to be confused with ``physics.coil_processing.compression``, which reduces the coil axis of
-the data. This block compresses the trained *network*: after the run finishes, the weights the
-validation grades are pruned and/or quantized, the validation pass is re-run on them, and the
-fp32 and compressed numbers are written side by side to ``compression_report.json``.
+the data. These compress the trained *network*, after training, as operations on a checkpoint.
 """
 
-from __future__ import annotations
+from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from spectramr.config.schemas.enums import CompressionPruning, CompressionQuantization
 
+ActivationCalibrator = Literal["max", "percentile"]
+PinnedDtypeName = Literal["fp32", "fp16"]
+_DEFAULT_PERCENTILE = 99.99
+_DEFAULT_BATCHES = 32
 
-class CompressionQuantizationConfig(BaseModel):
-    """Weight-only symmetric per-tensor quantization of Conv/Linear weights."""
 
+class _Block(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    method: CompressionQuantization = Field(
-        default=CompressionQuantization.NONE,
-        description="none | int8_weight | int4_weight. Biases and activations stay fp32.",
-    )
+
+class CompressionQuantizationConfig(_Block):
+    method: CompressionQuantization = CompressionQuantization.INT8_STATIC
+    activation_calibrator: ActivationCalibrator = "percentile"
+    activation_percentile: float = Field(default=_DEFAULT_PERCENTILE, gt=99.0, le=100.0)
+    calibration_batches: int = Field(default=_DEFAULT_BATCHES, ge=1)
+
+    @model_validator(mode="after")
+    def _refuse_unread_knobs(self) -> Self:
+        unread = []
+        if self.method is CompressionQuantization.INT8_WEIGHT:
+            unread = [
+                k
+                for k, default in (
+                    ("activation_calibrator", "percentile"),
+                    ("activation_percentile", _DEFAULT_PERCENTILE),
+                    ("calibration_batches", _DEFAULT_BATCHES),
+                )
+                if getattr(self, k) != default
+            ]
+        elif self.activation_calibrator == "max" and self.activation_percentile != _DEFAULT_PERCENTILE:
+            unread = ["activation_percentile"]
+        if unread:
+            raise ValueError(f"quantization knob(s) {unread} are unread for this method/calibrator")
+        return self
 
 
-class CompressionPruningConfig(BaseModel):
-    """Post-training weight pruning of Conv/Linear weights."""
+class CompressionPrecisionConfig(_Block):
+    pinned_dtype: PinnedDtypeName = "fp32"
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
-    method: CompressionPruning = Field(
-        default=CompressionPruning.NONE,
-        description=(
-            "none | l1_global (global magnitude) | l2_filter (per-layer filter L2) | "
-            "random (unstructured, seeded from run.seed)."
-        ),
-    )
+class CompressionPruningConfig(_Block):
+    method: CompressionPruning
     amount: float = Field(
-        default=0.0,
-        ge=0.0,
+        gt=0.0,
         lt=1.0,
         description="Fraction of prunable weights (l1_global, random) or filters (l2_filter) zeroed.",
     )
 
-    @model_validator(mode="after")
-    def _amount_matches_method(self) -> CompressionPruningConfig:
-        if self.method is CompressionPruning.NONE and self.amount > 0.0:
-            raise ValueError(
-                f"compression.pruning.amount={self.amount} is unread while method is 'none'; "
-                "declare a pruning method or remove the amount."
-            )
-        if self.method is not CompressionPruning.NONE and self.amount <= 0.0:
-            raise ValueError(
-                f"compression.pruning.method={self.method.value!r} needs amount in (0, 1)."
-            )
-        return self
+
+class CompressPTQOpConfig(_Block):
+    quantization: CompressionQuantizationConfig = Field(default_factory=CompressionQuantizationConfig)
+    precision: CompressionPrecisionConfig = Field(default_factory=CompressionPrecisionConfig)
 
 
-class CompressionExportConfigSchema(BaseModel):
-    """Top-level ``compression:`` block: the post-training export the run performs."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    enabled: bool = Field(default=False, description="Run the post-training compression export.")
-    quantization: CompressionQuantizationConfig = Field(
-        default_factory=CompressionQuantizationConfig
-    )
-    pruning: CompressionPruningConfig = Field(default_factory=CompressionPruningConfig)
-
-    @model_validator(mode="after")
-    def _enabled_needs_a_method(self) -> CompressionExportConfigSchema:
-        no_method = (
-            self.quantization.method is CompressionQuantization.NONE
-            and self.pruning.method is CompressionPruning.NONE
-        )
-        if self.enabled and no_method:
-            raise ValueError(
-                "compression.enabled is true but neither quantization.method nor pruning.method "
-                "is set; the export would re-score the unchanged fp32 weights."
-            )
-        return self
+class PruneOpConfig(_Block):
+    pruning: CompressionPruningConfig
 
 
 __all__ = [
-    "CompressionExportConfigSchema",
+    "ActivationCalibrator",
+    "CompressPTQOpConfig",
+    "CompressionPrecisionConfig",
     "CompressionPruningConfig",
     "CompressionQuantizationConfig",
+    "PinnedDtypeName",
+    "PruneOpConfig",
 ]

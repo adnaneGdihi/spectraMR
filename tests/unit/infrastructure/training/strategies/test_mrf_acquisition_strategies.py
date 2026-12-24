@@ -20,13 +20,14 @@ from spectramr.config.schemas.validation import ValidationConfigSchema
 from spectramr.infrastructure.physics.acquisition.mrf_acquisition_manifold import (
     AcquisitionBound,
 )
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies import base as strategy_base
 from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import MetricsMixin
 from spectramr.infrastructure.training.strategies.mrf_acquisition_strategies import (
     CRLBMRFPulseDesignStrategy,
 )
-from spectramr.infrastructure.training.strategies.rng_streams import rank_seeded_generator
 from spectramr.models.generators.mrf_pulse_design import MRFPulseDesign
+from tests.utils.amp_helper_stub import amp_off_helper
 
 _ARM = (
     Path(__file__).resolve().parents[5]
@@ -41,6 +42,8 @@ def _strategy(
     strategy = object.__new__(CRLBMRFPulseDesignStrategy)
     strategy.env = SimpleNamespace(generator=generator)
     strategy.device = torch.device("cpu")
+    strategy.loop_state = LoopState()
+    strategy.amp_helper = amp_off_helper()
     strategy.config = SimpleNamespace(
         validation=ValidationConfigSchema(scoring={"compute": compute, "primary": "crlb_objective"})
     )
@@ -48,12 +51,12 @@ def _strategy(
     strategy.t1_range_ms, strategy.t2_range_ms = (100.0, 3000.0), (20.0, 500.0)
     strategy.prior_samples, strategy.te_ms = 16, 2.0
     strategy.bound = bound or AcquisitionBound(4.0, 200.0)
-    strategy._prior_rng = rank_seeded_generator(0)
+    strategy._prior_rng = torch.Generator().manual_seed(0)
     return strategy
 
 
 def _design() -> MRFPulseDesign:
-    return MRFPulseDesign(n_tr=12, alpha_init_rad=1.0, tr_init_ms=10.0)
+    return MRFPulseDesign(num_tr=12, alpha_init_rad=1.0, tr_init_ms=10.0)
 
 
 def _batch() -> tuple[torch.Tensor, torch.Tensor]:
@@ -109,7 +112,8 @@ def test_no_registry_metric_is_scored_on_the_pulse() -> None:
     strategy = _strategy(["crlb_objective"], _design())
     with torch.no_grad():
         keys = set(strategy.validation_step(*_batch()))
-    assert keys == set(CRLBMRFPulseDesignStrategy.capabilities.emitted_metrics)
+    # val_loss is the owner's objective, written beside the emitted metrics; nothing else.
+    assert keys == set(CRLBMRFPulseDesignStrategy.capabilities.emitted_metrics) | {"val_loss"}
 
 
 def test_unowned_validation_name_raises() -> None:
@@ -156,6 +160,7 @@ def test_arm_resolves_and_its_design_lowers_the_crlb(monkeypatch: pytest.MonkeyP
 
     def _light_init(self, env, **_):
         self.env, self.config, self.device = env, env.config, torch.device("cpu")
+        self.loop_state, self.amp_helper = LoopState(), amp_off_helper()
 
     monkeypatch.setattr(strategy_base.BaseTrainingStrategy, "__init__", _light_init)
     strategy = strategy_cls(env=SimpleNamespace(generator=generator, config=config))
@@ -218,3 +223,62 @@ def test_te_at_or_above_the_reachable_tr_floor_raises() -> None:
         CRLBMRFPulseDesignStrategy._check_te_below_tr(design, 5.5)
     with pytest.raises(TypeError, match="mrf_pulse_design"):
         CRLBMRFPulseDesignStrategy._check_te_below_tr(nn.Identity(), 2.0)
+
+
+def test_the_pulse_design_depends_on_the_batch_size_only() -> None:
+    """Validation calls the design on the unchained input; its content must not matter."""
+    design = MRFPulseDesign(num_tr=12, alpha_init_rad=1.0, tr_init_ms=10.0)
+    first = design(torch.zeros(3, 2, 8, 8))
+    second = design(torch.randn(3, 5, 4, 4))
+    assert torch.equal(first, second)
+    assert first.shape[0] == 3
+
+
+def _conformal(fp_len: int):
+    from spectramr.infrastructure.training.strategies.mrf_acquisition_strategies import (
+        ConformalMRFDictlessReconStrategy,
+    )
+    from spectramr.models.generators.mrf_models import ConformalFPEmbedding
+
+    model = ConformalFPEmbedding(fingerprint_length=fp_len, embedding_dim=5, hidden=16, num_blocks=1)
+    strategy = object.__new__(ConformalMRFDictlessReconStrategy)
+    strategy.env = SimpleNamespace(generator=model)
+    strategy.lambda_c = 0.0
+    return strategy
+
+
+@pytest.mark.parametrize("shape", [(4, 1, 32), (4, 1, 32, 1), (4, 32)])
+def test_conformal_mrf_guarded_channel_layouts_reach_the_embedding_as_b_by_n(shape) -> None:
+    """The base channel guard makes [B, 1, N(, 1)]; the agreement term must still see [B, B] cosines."""
+    from spectramr.data.batch_types import BatchAdapter
+
+    batch = BatchAdapter.from_dict({"input": torch.randn(*shape), "target": torch.randn(*shape)})
+    strategy = _conformal(32)
+    out = strategy._compute_losses_impl(batch.input, batch.target, epoch=0)
+    assert out["conformal_mrf_cos_agree"] > 0  # on [B,1,N] the 1x1 cosine is 1 on both sides
+
+
+def test_conformal_mrf_one_value_per_sample_raises() -> None:
+    strategy = _conformal(1)
+    with pytest.raises(ValueError, match="identically 1"):
+        strategy._compute_losses_impl(torch.randn(4, 1, 1), torch.randn(4, 1, 1), epoch=0)
+
+
+def test_one_validation_pass_scores_the_design_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(MetricsMixin, "validation_step", lambda self, *a, **k: {})
+    generator = _design()
+    strategy = _strategy(["crlb_objective"], generator)
+    runs: list[int] = []
+    generator.register_forward_hook(lambda *_: runs.append(1))
+    with torch.no_grad():
+        strategy.reset_validation_metrics()
+        first, second = (strategy.validation_step(*_batch()) for _ in range(2))
+        strategy.finalize_validation()
+        assert first == second and len(runs) == 1
+        for p in generator.parameters():
+            p.add_(0.1)
+        strategy.reset_validation_metrics()
+        moved = strategy.validation_step(*_batch())
+        strategy.finalize_validation()
+    assert moved["crlb_objective"] != first["crlb_objective"]
+    assert moved["crlb_objective_initial"] == first["crlb_objective_initial"]

@@ -10,17 +10,19 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import nibabel as nib
 import numpy as np
 import pytest
 import torch
 
 from spectramr.infrastructure.physics import scanner_frame as sf
 from tests.utils.hardware_warp_synthetic_sessions import rotation_matrix
+from tests.utils.nibabel_oracle import nib
+from tests.utils.sitk_oracle import require_sitk
 
-sitk = pytest.importorskip("SimpleITK")
+sitk = require_sitk()
 
-pytestmark = [pytest.mark.unit]
+
+pytestmark = [pytest.mark.unit, pytest.mark.differential]
 
 
 def _image(origin=(10.0, 20.0, 30.0), spacing=(1.5, 2.0, 5.0), direction=None):

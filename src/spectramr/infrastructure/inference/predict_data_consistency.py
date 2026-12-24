@@ -29,6 +29,7 @@ import torch
 
 from spectramr.domain.exceptions import ConfigurationError
 from spectramr.infrastructure.physics.data_consistency import HardDataConsistency
+from spectramr.infrastructure.training.utils.domain_inference import registered_output_domain
 from spectramr.models.registry import MODEL_REGISTRY, get_model_capabilities
 
 logger = logging.getLogger(__name__)
@@ -236,10 +237,11 @@ class PredictDataConsistency:
 
 def _resolve_output_domain(model_type: str) -> str:
     """The projection domain, from the model's registered capabilities."""
+    registered = registered_output_domain(model_type) if model_type else None
+    if registered is not None:
+        return registered
     caps = get_model_capabilities(model_type) if model_type else None
     domain = getattr(caps, "output_domain", None)
-    if isinstance(domain, str) and domain in _DOMAIN_IS_KSPACE:
-        return domain
     if model_type and model_type not in MODEL_REGISTRY:
         state = "is not in MODEL_REGISTRY (populate_model_registry() not run, or unknown name)"
     elif domain is None:

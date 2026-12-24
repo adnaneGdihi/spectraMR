@@ -14,6 +14,8 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
+from spectramr.config.schemas.loss import LossConfigSchema  # noqa: E402
+from spectramr.infrastructure.training.loop_state import LoopState  # noqa: E402
 from spectramr.infrastructure.training.strategies.trajectory_recon_strategy import (
     TrajectoryReconstructionStrategy,
 )
@@ -24,6 +26,9 @@ from spectramr.models.generators.spiral_trajectory_estimator import (
 
 def _cfg(self_supervised_sharpness: bool = False) -> SimpleNamespace:
     return SimpleNamespace(
+        losses=LossConfigSchema(
+            policy={"output_domain": "image"}, image_losses=[{"name": "l2", "weight": 1.0}]
+        ),
         training=SimpleNamespace(
             trajectory_recon=SimpleNamespace(
                 read_measured_trajectory=True,
@@ -38,9 +43,9 @@ def _cfg(self_supervised_sharpness: bool = False) -> SimpleNamespace:
 
 def _strategy(self_supervised_sharpness: bool = False) -> TrajectoryReconstructionStrategy:
     st = TrajectoryReconstructionStrategy.__new__(TrajectoryReconstructionStrategy)
+    st.loop_state = LoopState()
     st.config = _cfg(self_supervised_sharpness)
     st.device = torch.device("cpu")
-    st._to_device = lambda t: t  # type: ignore[method-assign]
     st._setup_strategy_specific_components()
     st.env = SimpleNamespace(
         generator=SpiralTrajectoryEstimator(girf_param_dim=21)
@@ -98,3 +103,24 @@ def test_validation_step_declares_trajectory_kwargs_for_gating():
     ).parameters
     assert "trajectory_measured" in params
     assert "trajectory_nominal" in params
+
+
+def test_trajectories_are_read_from_a_training_batch():
+    from spectramr.data.batch_types import BatchAdapter
+
+    st = _strategy()
+    k_nom, k_meas = _traj_pair(2)
+    img = torch.zeros(2, 1, 16, 16)
+    batch = BatchAdapter.from_dict(
+        {"input": img, "target": img, "trajectory_nominal": k_nom, "trajectory_measured": k_meas}
+    )
+    out = st._compute_losses_impl(img, img, 0, batch=batch)
+    assert out["g_total_loss"].requires_grad
+
+
+def test_incomparable_trajectories_raise_instead_of_dropping_the_metric():
+    s = object.__new__(TrajectoryReconstructionStrategy)
+    s.loop_state = LoopState()
+    s._traj_metric = lambda a, b: float("nan")
+    with pytest.raises(ValueError, match="not comparable"):
+        s._score_trajectory(torch.zeros(1, 4, 2), torch.zeros(1, 4, 2))

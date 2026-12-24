@@ -1,0 +1,223 @@
+{
+ "eval_forward": {
+  "abs_sum": 4.744829855684031,
+  "dtype": "torch.float32",
+  "ramp_sum": 1.0173060794358793,
+  "shape": [
+   2,
+   2,
+   32,
+   32
+  ],
+  "sq_sum": 6.270707563848016,
+  "sum": -2.862488181217657
+ },
+ "eval_forward_dc": {
+  "abs_sum": 1786.0651893076401,
+  "dtype": "torch.float32",
+  "ramp_sum": -33.70103014364197,
+  "shape": [
+   2,
+   2,
+   32,
+   32
+  ],
+  "sq_sum": 2198.260373464845,
+  "sum": -40.639624311117586
+ },
+ "num_parameters": 541917,
+ "state_dict": {
+  "backbone.backbone.decoder.0.0.bias": [
+   8
+  ],
+  "backbone.backbone.decoder.0.0.weight": [
+   24,
+   8,
+   2,
+   2
+  ],
+  "backbone.backbone.decoder.0.1.0.conv1.weight": [
+   8,
+   8,
+   3,
+   3
+  ],
+  "backbone.backbone.decoder.0.1.0.conv2.weight": [
+   8,
+   8,
+   3,
+   3
+  ],
+  "backbone.backbone.decoder.0.1.0.norm1.bias": [
+   8
+  ],
+  "backbone.backbone.decoder.0.1.0.norm1.weight": [
+   8
+  ],
+  "backbone.backbone.decoder.0.1.0.norm2.bias": [
+   8
+  ],
+  "backbone.backbone.decoder.0.1.0.norm2.weight": [
+   8
+  ],
+  "backbone.backbone.decoder.0.1.0.skip_scale": [],
+  "backbone.backbone.decoder.0.1.0.time_proj.1.bias": [
+   8
+  ],
+  "backbone.backbone.decoder.0.1.0.time_proj.1.weight": [
+   8,
+   256
+  ],
+  "backbone.backbone.encoder.0.0.weight": [
+   8,
+   14,
+   1,
+   1
+  ],
+  "backbone.backbone.encoder.0.1.bias": [
+   8
+  ],
+  "backbone.backbone.encoder.0.1.weight": [
+   8
+  ],
+  "backbone.backbone.encoder.0.3.conv1.weight": [
+   8,
+   8,
+   3,
+   3
+  ],
+  "backbone.backbone.encoder.0.3.conv2.weight": [
+   8,
+   8,
+   3,
+   3
+  ],
+  "backbone.backbone.encoder.0.3.norm1.bias": [
+   8
+  ],
+  "backbone.backbone.encoder.0.3.norm1.weight": [
+   8
+  ],
+  "backbone.backbone.encoder.0.3.norm2.bias": [
+   8
+  ],
+  "backbone.backbone.encoder.0.3.norm2.weight": [
+   8
+  ],
+  "backbone.backbone.encoder.0.3.skip_scale": [],
+  "backbone.backbone.encoder.0.3.time_proj.1.bias": [
+   8
+  ],
+  "backbone.backbone.encoder.0.3.time_proj.1.weight": [
+   8,
+   256
+  ],
+  "backbone.backbone.encoder.1.1.weight": [
+   16,
+   8,
+   1,
+   1
+  ],
+  "backbone.backbone.encoder.1.2.bias": [
+   16
+  ],
+  "backbone.backbone.encoder.1.2.weight": [
+   16
+  ],
+  "backbone.backbone.encoder.1.4.conv1.weight": [
+   16,
+   16,
+   3,
+   3
+  ],
+  "backbone.backbone.encoder.1.4.conv2.weight": [
+   16,
+   16,
+   3,
+   3
+  ],
+  "backbone.backbone.encoder.1.4.norm1.bias": [
+   16
+  ],
+  "backbone.backbone.encoder.1.4.norm1.weight": [
+   16
+  ],
+  "backbone.backbone.encoder.1.4.norm2.bias": [
+   16
+  ],
+  "backbone.backbone.encoder.1.4.norm2.weight": [
+   16
+  ],
+  "backbone.backbone.encoder.1.4.skip_scale": [],
+  "backbone.backbone.encoder.1.4.time_proj.1.bias": [
+   16
+  ],
+  "backbone.backbone.encoder.1.4.time_proj.1.weight": [
+   16,
+   256
+  ],
+  "backbone.backbone.outc.bias": [
+   2
+  ],
+  "backbone.backbone.outc.weight": [
+   2,
+   8,
+   1,
+   1
+  ],
+  "backbone.backbone.time_mlp.1.bias": [
+   1024
+  ],
+  "backbone.backbone.time_mlp.1.weight": [
+   1024,
+   256
+  ],
+  "backbone.backbone.time_mlp.3.bias": [
+   256
+  ],
+  "backbone.backbone.time_mlp.3.weight": [
+   256,
+   1024
+  ],
+  "diffusion_num_timesteps": [],
+  "kspace_generator_arch_version": [],
+  "kspace_pe_gap_rule": [],
+  "network_kspace_units_none": [
+   1
+  ],
+  "output_residual_none": [
+   1
+  ],
+  "timestep_embedding_scale_unit_interval": [
+   1
+  ]
+ },
+ "train_forward": [
+  {
+   "abs_sum": 1786.0651893076401,
+   "dtype": "torch.float32",
+   "ramp_sum": -33.70103014364197,
+   "shape": [
+    2,
+    2,
+    32,
+    32
+   ],
+   "sq_sum": 2198.260373464845,
+   "sum": -40.639624311117586
+  },
+  {
+   "abs_sum": 4.744829855684031,
+   "dtype": "torch.float32",
+   "ramp_sum": 1.0173060794358793,
+   "shape": [
+    2,
+    2,
+    32,
+    32
+   ],
+   "sq_sum": 6.270707563848016,
+   "sum": -2.862488181217657
+  }
+ ]
+}

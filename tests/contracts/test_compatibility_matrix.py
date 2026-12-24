@@ -104,70 +104,8 @@ def test_default_context_is_clean() -> None:
     assert cm.check_combination(_mk()) == []
 
 
-def test_domain_chain_input_mismatch_fires() -> None:
-    ctx = _mk(
-        data_profile=DataProfile(domain="image"),
-        model_profile=ModelCapabilities(input_domain="kspace"),
-    )
-    assert "domain_chain" in _fired(ctx)
-
-
-def test_domain_chain_matching_input_is_clean() -> None:
-    ctx = _mk(
-        data_profile=DataProfile(domain="image"),
-        model_profile=ModelCapabilities(input_domain="image"),
-    )
-    assert "domain_chain" not in _fired(ctx)
-
-
-def test_domain_chain_adapter_bridges_is_clean() -> None:
-    ctx = _mk(
-        data_profile=DataProfile(domain="image"),
-        model_profile=ModelCapabilities(input_domain="kspace"),
-        adapter_chain=(
-            AdapterCapabilities(bridges_from={"domain": "image"}, bridges_to={"domain": "kspace"}),
-        ),
-    )
-    assert "domain_chain" not in _fired(ctx)
-
-
-def test_domain_chain_internal_crossing_model_is_clean() -> None:
-    # An internal domain-crossing model (registered input_domain != output_domain,
-    # e.g. hamiltonian_trajectory_generator: kspace -> image via an internal iFFT)
-    # bridges the domains itself. data_profile.domain is proxied from
-    # model.target_domain (== the model OUTPUT), so it equals the output, not the
-    # input-feeding data; comparing that proxy to input_domain false-rejects the
-    # legitimate crossing. The exemption applies only when the proxy == output.
-    ctx = _mk(
-        data_profile=DataProfile(domain="image"),  # proxy == model OUTPUT domain
-        model_profile=ModelCapabilities(input_domain="kspace", output_domain="image"),
-    )
-    assert "domain_chain" not in _fired(ctx)
-
-
-def test_domain_chain_crossing_model_proxy_not_output_still_fires() -> None:
-    # The exemption is narrow: it applies ONLY when the proxied data domain equals
-    # the model OUTPUT (a self-consistent IR). A proxy matching neither input nor
-    # output is a real inconsistency and must still fire.
-    ctx = _mk(
-        data_profile=DataProfile(domain="complex"),
-        model_profile=ModelCapabilities(input_domain="kspace", output_domain="image"),
-    )
-    assert "domain_chain" in _fired(ctx)
-
-
-def test_domain_chain_output_loss_mismatch_does_not_fire() -> None:
-    # The model.output -> loss.domain leg is intentionally NOT checked by the
-    # matrix: the LossBuilder auto-bridges domain-specific loss blocks
-    # (image/kspace/complex_losses) to the output domain, so an output<->loss
-    # "mismatch" is a false positive. That leg is owned by
-    # config_health_checker.loss_domain_consistency (bridge-aware).
-    ctx = _mk(
-        loss_names=("kspace_l1",),
-        model_profile=ModelCapabilities(output_domain="image"),
-        loss_profile=(LossCapabilities(domain="kspace"),),
-    )
-    assert "domain_chain" not in _fired(ctx)
+# The matrix has no ``domain_chain`` rule: ``check_data_model_compatibility`` owns the
+# data-to-model domain leg, and the unit test file refuses the rule's return.
 
 
 def test_required_config_fields_fires() -> None:

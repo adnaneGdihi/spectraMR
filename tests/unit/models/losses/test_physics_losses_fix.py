@@ -11,7 +11,7 @@ from spectramr.models.losses.physics_losses import (
 class TestPhysicsLossesFix:
     def test_kspace_loss_centered(self):
         """Verify that the loss generates CENTERED K-space (fft2c) matches."""
-        loss_fn = ParallelImagingKSpaceLoss(fft_transformer=None)
+        loss_fn = ParallelImagingKSpaceLoss()
 
         B, C, H, W = 1, 1, 32, 32
         img = torch.randn(B, C, H, W, dtype=torch.complex64)
@@ -32,7 +32,7 @@ class TestPhysicsLossesFix:
 
     def test_parallel_imaging_loss_centered(self):
         """Verify parallel imaging path uses sense_forward (centered)."""
-        loss_fn = ParallelImagingKSpaceLoss(fft_transformer=None)
+        loss_fn = ParallelImagingKSpaceLoss()
 
         B, H, W = 1, 16, 16
         imgs = torch.randn(B, 1, H, W, dtype=torch.complex64)

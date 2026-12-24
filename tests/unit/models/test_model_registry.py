@@ -94,7 +94,9 @@ class TestModelInstantiation:
             ), f"get_model_class returned None for {model_name}"
 
             # Try to instantiate with minimal params
-            model = model_class(in_channels=1, latent_dim=64)
+            # ``vae`` requires input_size (VAEGenerator: no default); the others do not take it.
+            kwargs = {"input_size": 64} if model_name == "vae" else {}
+            model = model_class(in_channels=1, latent_dim=64, **kwargs)
             assert model is not None, f"Failed to instantiate {model_name}"
         except Exception as e:
             pytest.fail(f"Failed to instantiate {model_name}: {e}")
@@ -165,7 +167,7 @@ class TestModelInterfaces:
     def test_vae_models_have_forward(self):
         """Verify VAE models have forward method."""
         model_class = get_model_class("vae")
-        model = model_class(in_channels=1, latent_dim=64)
+        model = model_class(in_channels=1, latent_dim=64, input_size=64)
 
         assert hasattr(model, "forward"), "Model should have forward method"
         assert callable(model.forward), "forward should be callable"
@@ -173,14 +175,14 @@ class TestModelInterfaces:
     def test_models_have_name_property(self):
         """Verify models have name property."""
         model_class = get_model_class("vae")
-        model = model_class(in_channels=1, latent_dim=64)
+        model = model_class(in_channels=1, latent_dim=64, input_size=64)
 
         assert hasattr(model, "name"), "Model should have name property"
 
     def test_models_have_parameter_count(self):
         """Verify models can report parameter count."""
         model_class = get_model_class("vae")
-        model = model_class(in_channels=1, latent_dim=64)
+        model = model_class(in_channels=1, latent_dim=64, input_size=64)
 
         assert hasattr(
             model, "get_parameter_count"
@@ -230,7 +232,7 @@ class TestModelForwardPass:
     def test_vae_forward_pass(self):
         """Test VAE can process input tensor."""
         model_class = get_model_class("vae")
-        model = model_class(in_channels=1, latent_dim=64)
+        model = model_class(in_channels=1, latent_dim=64, input_size=64)
 
         # Create dummy input
         x = torch.randn(2, 1, 64, 64)
@@ -299,3 +301,61 @@ class TestRegistryEdgeCases:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "--tb=short"])
+
+
+class TestResolveModelSpatialDims:
+    """The registry's declared rank is the one owner; the YAML may only agree with it."""
+
+    @staticmethod
+    def _block(model_type: str, spatial_dims: int | None = None):
+        from spectramr.config.schemas.model import ModelConfigSchema
+
+        kwargs = {"model_type": model_type}
+        if spatial_dims is not None:
+            kwargs["spatial_dims"] = spatial_dims
+        return ModelConfigSchema(**kwargs)
+
+    @pytest.fixture
+    def declared(self, monkeypatch):
+        from spectramr.models.capabilities import ModelCapabilities
+        from spectramr.models.registry import MODEL_REGISTRY
+
+        for name, dims in {
+            "_test_vol3d": (3,),
+            "_test_2d": (2,),
+            "_test_both": (2, 3),
+            "_test_plain": None,
+        }.items():
+            caps = ModelCapabilities(spatial_dims=dims)
+            monkeypatch.setitem(MODEL_REGISTRY, name, {"class": None, "mode": "x", "capabilities": caps})
+
+    def test_unannotated_model_keeps_yaml_value(self, declared):
+        from spectramr.models.registry_capability_queries import resolve_model_spatial_dims
+
+        assert resolve_model_spatial_dims(self._block("_test_plain")) == 2
+        assert resolve_model_spatial_dims(self._block("_test_plain", 3)) == 3
+
+    def test_registry_rank_wins_over_yaml_default(self, declared):
+        from spectramr.models.registry_capability_queries import resolve_model_spatial_dims
+
+        assert resolve_model_spatial_dims(self._block("_test_vol3d")) == 3
+
+    def test_explicit_yaml_conflict_with_single_rank_raises(self, declared):
+        from spectramr.models.registry_capability_queries import resolve_model_spatial_dims
+
+        with pytest.raises(ValueError, match="contradicts"):
+            resolve_model_spatial_dims(self._block("_test_vol3d", 2))
+        with pytest.raises(ValueError, match="contradicts"):
+            resolve_model_spatial_dims(self._block("_test_2d", 3))
+
+    def test_multi_rank_model_accepts_yaml_member(self, declared):
+        from spectramr.models.registry_capability_queries import resolve_model_spatial_dims
+
+        assert resolve_model_spatial_dims(self._block("_test_both", 3)) == 3
+        assert resolve_model_spatial_dims(self._block("_test_both")) == 2
+
+    def test_multi_rank_model_rejects_non_member(self, declared):
+        from spectramr.models.registry_capability_queries import resolve_model_spatial_dims
+
+        with pytest.raises(ValueError, match="not one of"):
+            resolve_model_spatial_dims(self._block("_test_both", 1))

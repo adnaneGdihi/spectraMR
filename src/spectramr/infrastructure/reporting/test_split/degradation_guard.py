@@ -17,7 +17,7 @@ from typing import Any
 
 import torch
 
-from spectramr.data.transforms.tio_physics import REALISED_ACCELERATION_KEY
+from spectramr.data.subject_keys import REALISED_ACCELERATION_KEY
 
 #: A realised rate at or below this is a fully sampled input.
 FULLY_SAMPLED_RATE = 1.01

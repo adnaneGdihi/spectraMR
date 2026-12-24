@@ -36,18 +36,6 @@ class _EnsembleMember(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward method for _EnsembleMember.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.head(x)
 
 
@@ -59,16 +47,17 @@ class EnsembleDisagreementGenerator(IGenerator, nn.Module):
         self,
         in_channels: int = 2,
         out_channels: int = 2,
-        **kwargs: Any,
+        feature_dim: int = 64,
+        num_layers: int = 8,
+        num_ensemble_members: int = 5,
+        disagreement_weight: float = 0.5,
     ) -> None:
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
 
-        feature_dim: int = kwargs.get("feature_dim", 64)
-        num_layers: int = kwargs.get("num_layers", 8)
-        num_members: int = kwargs.get("num_ensemble_members", 5)
-        self.disagreement_weight: float = kwargs.get("disagreement_weight", 0.5)
+        num_members = num_ensemble_members
+        self.disagreement_weight = disagreement_weight
 
         # Shared backbone
         self.intro = nn.Conv2d(in_channels, feature_dim, 3, padding=1)
@@ -93,18 +82,6 @@ class EnsembleDisagreementGenerator(IGenerator, nn.Module):
         return "ensemble_disagreement"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward method for EnsembleDisagreementGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         shared = self.backbone(self.intro(x))
         predictions = [member(shared) for member in self.members]
         # Mean prediction

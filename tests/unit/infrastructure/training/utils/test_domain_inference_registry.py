@@ -23,11 +23,12 @@ import pytest
 from spectramr.infrastructure.training.utils.domain_inference import (
     KNOWN_IMAGE_OUTPUT_MODELS,
     KNOWN_KSPACE_OUTPUT_MODELS,
-    _registry_output_domain,
     infer_output_domain,
     looks_like_kspace,
     needs_ifft_for_visualization,
+    registered_output_domain,
 )
+from tests.unit.infrastructure.training.strategies._diffusion_source import package_source
 from tests.utils.data_config_stub import DataConfigStub
 
 
@@ -128,7 +129,7 @@ def test_p2_registry_capability_consulted():
 
 
 def test_p2_registry_lookup_helper_returns_none_for_unknown():
-    assert _registry_output_domain("nonexistent_model_xyz") is None
+    assert registered_output_domain("nonexistent_model_xyz") is None
 
 
 def test_p2_registry_lookup_handles_missing_capabilities():
@@ -140,7 +141,7 @@ def test_p2_registry_lookup_handles_missing_capabilities():
     for name, entry in MODEL_REGISTRY.items():
         caps = entry.get("capabilities")
         if caps is None or getattr(caps, "output_domain", None) is None:
-            assert _registry_output_domain(name) is None
+            assert registered_output_domain(name) is None
             break
     else:
         pytest.skip("All registered models annotate output_domain — nothing to test")
@@ -231,8 +232,14 @@ def test_vf_field_backbone_no_spurious_ifft_on_predictions(model_type):
 
 def test_p6_normalize_kspace_triggers_kspace_when_no_higher_signal():
     """Unannotated model + normalize_kspace=True falls through to P6."""
-    cfg = _cfg(model_type="some_unknown_model", normalize_kspace=True)
+    cfg = _cfg(model_type="some_unknown_model", dataset_type="npy_slice", normalize_kspace=True)
     assert infer_output_domain(cfg) == "kspace"
+
+
+def test_p6_an_image_dataset_stays_image_under_kspace_normalisation():
+    """The flag only touches k-space keys an image loader never creates."""
+    cfg = _cfg(model_type="some_unknown_model", dataset_type="image", normalize_kspace=True)
+    assert infer_output_domain(cfg) == "image"
 
 
 def test_p7_default_image_when_nothing_declared():
@@ -275,11 +282,8 @@ def test_diffusion_strategy_uses_domain_inference_not_input_type():
     can't reintroduce the ``input_type``-based heuristic without
     deleting this test.
     """
-    import pathlib
 
-    diffusion_src = pathlib.Path(
-        "src/spectramr/infrastructure/training/strategies/diffusion.py"
-    ).read_text(encoding="utf-8")
+    diffusion_src = package_source()
 
     # The SSOT import must be present in the validation logging path.
     assert "needs_ifft_for_visualization" in diffusion_src, (

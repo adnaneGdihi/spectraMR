@@ -13,14 +13,21 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
-from spectramr.data.adapters.registry import register_adapter
+from spectramr.data.adapters.registry import PostModelContext, register_adapter
+
+_DEPTH_AXES = (-1, 2, 3, 4)
+
+
+def _depth_axis(axis: int) -> int:
+    """The depth axis of a 5-D ``[B, C, *spatial]`` tensor as a non-negative index."""
+    return axis if axis >= 0 else 5 + axis
 
 
 @register_adapter(
     name="slice_3d_to_2d",
     bridges_from={"spatial_dims": 3, "domain": "image"},
     bridges_to={"spatial_dims": 2, "domain": "image"},
-    insertion_points=("pre_model",),
+    insertion_points=("pre_model", "pre_loss_target"),
     invertible=True,
     side_effects=("batch_multiplied_by_depth", "loses_inter_slice_context"),
 )
@@ -37,8 +44,8 @@ class Slice3Dto2D(nn.Module):
 
     def __init__(self, axis: int = 2):
         super().__init__()
-        if axis not in (-1, 2, 3, 4):
-            raise ValueError(f"slice_3d_to_2d expects depth axis in (-1, 2, 3, 4); got {axis}.")
+        if axis not in _DEPTH_AXES:
+            raise ValueError(f"slice_3d_to_2d expects depth axis in {_DEPTH_AXES}; got {axis}.")
         self.axis = axis
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -46,11 +53,10 @@ class Slice3Dto2D(nn.Module):
             raise ValueError(
                 f"slice_3d_to_2d expects a 5-D tensor [B, C, *spatial]; got shape {tuple(x.shape)}."
             )
-        # Move depth to position 2 if it isn't already, then fold into batch.
-        ax = self.axis if self.axis >= 0 else x.dim() + self.axis
-        if ax != 2:
-            x = x.movedim(ax, 2)
-        b, c, d, h, w = x.shape
+        # Depth goes next to batch before the fold; folding [B, C, D, ...] directly
+        # would interleave channels and slices whenever C > 1.
+        x = x.movedim(_depth_axis(self.axis), 1)
+        b, d, c, h, w = x.shape
         return x.reshape(b * d, c, h, w)
 
 
@@ -58,7 +64,7 @@ class Slice3Dto2D(nn.Module):
     name="flatten_spatial_to_1d",
     bridges_from={"spatial_dims": 2, "domain": "image"},
     bridges_to={"spatial_dims": 1, "domain": "image"},
-    insertion_points=("pre_model",),
+    insertion_points=("pre_model", "pre_loss_target"),
     invertible=False,
     side_effects=("flattens_spatial_to_sequence", "loses_2d_locality"),
 )
@@ -108,6 +114,11 @@ class Unflatten1DtoSpatial(nn.Module):
     ``gather_2d_to_3d``.
     """
 
+    def post_model_kwargs(self, context: PostModelContext) -> dict[str, int]:
+        """``h, w`` are the target's trailing spatial extent."""
+        h, w = context.require("target_shape", self)[-2:]
+        return {"h": int(h), "w": int(w)}
+
     def forward(self, x: torch.Tensor, h: int, w: int) -> torch.Tensor:
         if x.dim() != 3:
             raise ValueError(
@@ -132,17 +143,27 @@ class Unflatten1DtoSpatial(nn.Module):
     side_effects=("requires_known_depth_at_runtime",),
 )
 class Gather2Dto3D(nn.Module):
-    """Inverse of :class:`Slice3Dto2D`: ``[B*D, C, H, W]`` → ``[B, C, D, H, W]``.
+    """Inverse of :class:`Slice3Dto2D`: ``[B*D, C, H, W]`` → the 5-D input layout.
 
-    The strategy must pass ``depth`` at call time (the adapter cannot
-    infer it from B*D alone). At audit time only the capability shape
-    is checked; the runtime contract lives in the strategy that wires
-    the chain.
+    ``axis`` must equal the slicer's: it names where depth sat in the model input, so
+    the gathered tensor is restored to that layout and ``depth`` is read from that axis
+    of the pre-``pre_model`` input shape (:meth:`post_model_kwargs`).
     """
 
     def __init__(self, axis: int = 2):
         super().__init__()
+        if axis not in _DEPTH_AXES:
+            raise ValueError(f"gather_2d_to_3d expects depth axis in {_DEPTH_AXES}; got {axis}.")
         self.axis = axis
+
+    def post_model_kwargs(self, context: PostModelContext) -> dict[str, int]:
+        """``depth`` is the extent of the sliced axis in the model input before slicing."""
+        shape = context.require("input_shape", self)
+        if len(shape) != 5:
+            raise ValueError(
+                f"gather_2d_to_3d needs the 5-D pre-slice input shape; got {tuple(shape)}."
+            )
+        return {"depth": int(shape[_depth_axis(self.axis)])}
 
     def forward(self, x: torch.Tensor, depth: int) -> torch.Tensor:
         if x.dim() != 4:
@@ -152,9 +173,7 @@ class Gather2Dto3D(nn.Module):
         bd, c, h, w = x.shape
         if bd % depth != 0:
             raise ValueError(f"gather_2d_to_3d: leading dim {bd} not divisible by depth {depth}.")
-        b = bd // depth
-        out = x.reshape(b, depth, c, h, w).movedim(1, 2)  # [B, C, D, H, W]
-        return out
+        return x.reshape(bd // depth, depth, c, h, w).movedim(1, _depth_axis(self.axis))
 
 
 __all__ = [

@@ -2,7 +2,7 @@ r"""Cross-arm mosaic: every arm beside the reference, and every arm's error.
 
 Two rows per reference slice: the reconstructions of each arm next to the
 target, then each arm's ``|error|`` on *one* scale shared by the whole figure.
-Slices are aligned across arms by target content (:func:`.arms.align_cases`),
+Slices are aligned across arms by target content (:func:`.arms_alignment.align_cases`),
 so a column never compares two arms on different anatomy. Each slice zooms
 where the arms' mean error is largest, and its error maps share one scale with
 its own colour bar -- arms are compared within a slice, and a figure-wide scale
@@ -29,7 +29,8 @@ from ..plotters._mosaic import (
     zoom_box,
 )
 from ..style import column_width, save_figure, use_default_style
-from .arms import Arms, _target_key, align_cases
+from .arms import Arms
+from .arms_alignment import _target_key, align_cases
 
 
 def _rows(arms: Arms, keys: list[str]) -> list[dict[str, dict]]:

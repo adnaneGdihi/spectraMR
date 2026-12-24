@@ -37,7 +37,6 @@ from spectramr.models.registry import register_model
     accepts_complex=False,
     expects_real_imag_interleaved=True,
     requires_paired_data=False,
-    strict_kwargs=True,
 )
 @register_model(
     name="bloch_cycle_network",
@@ -48,7 +47,6 @@ from spectramr.models.registry import register_model
     accepts_complex=False,
     expects_real_imag_interleaved=True,
     requires_paired_data=False,
-    strict_kwargs=True,
 )
 class BlochCycleNetwork(nn.Module, IGenerator):
     """Bloch Cycle Network for MRI Reconstruction.
@@ -176,40 +174,16 @@ class BlochCycleNetwork(nn.Module, IGenerator):
         return signal, [maps, signal]
 
     def generate(self, x: torch.Tensor) -> torch.Tensor:
-        """generate.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         return self.forward(x)
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
         # Output shape matches input spatial dims, 1 channel
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         B, C, H, W = input_shape
         return (B, 1, H, W)
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return sum(p.numel() for p in self.parameters())
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "bloch_cycle_network"

@@ -29,7 +29,7 @@ class _Root:
 def _cfg() -> LossConfigSchema:
     """A loss block whose only declaration is a LIST entry -- no ``lambda_hfen`` anywhere."""
     return LossConfigSchema(
-        output_domain="image",
+        policy={"output_domain": "image"},
         reconstruction={"warmup_iterations": 0},
         image_losses=[{"name": "hfen", "weight": 0.2}],
     )
@@ -93,7 +93,8 @@ def test_unknown_family_raises() -> None:
         # `wrong` is the weight the MISCLASSIFICATION produced, measured -- not
         # assumed to be 0.0. `computer` answers with whatever `lambda_<n>` defaults
         # to, which differs per term, so the damage differs per arm.
-        ("acq_hypernetwork", "lcah_recon_multifield", "l1", 10.0),
+        # Coincides with the declared 1.0 since the lambda_l1 default fell to 1.0.
+        ("acq_hypernetwork", "lcah_recon_multifield", "l1", 1.0),
         # Unaffected BY COINCIDENCE: lambda_multifield_data_consistency happens to
         # default to the same 1.0 the arm declares. Pinned at the value rather than
         # dropped, so a change to that default surfaces here instead of silently
@@ -122,17 +123,17 @@ def test_the_five_late_adopters_select_folding(
     list weight and substitutes the ``lambda_<n>`` schema default.
 
     That is NOT always the 0.0 of the 37- and 52-arm incidents in the module
-    docstring: ``lambda_l1`` defaults to **10.0**, so ``lcah_recon_multifield`` was
-    training its only objective term at ten times the weight it declared. The
-    assertion below pins the measured wrong value per term, because "it resolves to
-    something plausible" is exactly how this class of bug survives.
+    docstring: a ``lambda_<n>`` default can be any value (``lambda_l1`` was 10.0 before
+    b49f0312f0 and is 1.0 now). The assertion below pins the measured wrong value per
+    term, because "it resolves to something plausible" is exactly how this class of bug
+    survives.
     """
     assert legacy_family_for(strategy_class=strategy, training_mode=None) == "folding"
     if term is None:
         return
     root = _Root(
         LossConfigSchema(
-            output_domain="image",
+            policy={"output_domain": "image"},
             reconstruction={"warmup_iterations": 0},
             image_losses=[{"name": term, "weight": 1.0}],
         )
@@ -143,3 +144,9 @@ def test_the_five_late_adopters_select_folding(
     assert legacy_effective_weight(root, term, family="computer") == pytest.approx(
         wrong
     ), f"{arm}: the misclassification resolved '{term}' to {wrong}, not the declared 1.0"
+
+
+@pytest.mark.parametrize("strategy", ["edm", "flow_matching", "i2sb", "cycle_bloch"])
+def test_the_diffusion_and_bloch_folders_select_the_folding_family(strategy: str) -> None:
+    # These adopted the fold after the set was last re-derived.
+    assert legacy_family_for(strategy_class=strategy, training_mode="diffusion") == "folding"

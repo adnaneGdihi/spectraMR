@@ -11,7 +11,6 @@ CPU-only; no GPU dependency.
 
 from __future__ import annotations
 
-import time
 
 import pytest
 import torch

@@ -27,6 +27,7 @@ from spectramr.config.schemas.physics import (  # noqa: E402
 # #520) while it hand-listed them; a stub cannot drift from what it is built
 # from. See issue #501 section 1.
 _MACQ_DEFAULTS = MultiAcquisitionConfig(enabled=True, method="afi")
+from spectramr.infrastructure.training.loop_state import LoopState  # noqa: E402
 from spectramr.infrastructure.training.strategies.multi_acquisition_strategy import (
     ConcreteMultiAcquisitionStrategy,
 )
@@ -121,6 +122,7 @@ def _strategy(
     relax: RelaxometricCalibrationConfig | None = None,
 ) -> ConcreteMultiAcquisitionStrategy:
     st = ConcreteMultiAcquisitionStrategy.__new__(ConcreteMultiAcquisitionStrategy)
+    st.loop_state = LoopState()
     st.config = _cfg(
         method,
         lambda_smooth=lambda_smooth,
@@ -134,7 +136,7 @@ def _strategy(
     )
     st.config.model.out_channels = out_ch
     st.device = torch.device("cpu")
-    st._to_device = lambda t: t  # type: ignore[method-assign]
+    st.adapter_chains = {}  # set by BaseTrainingStrategy.__init__ in production
     st._setup_strategy_specific_components()
     st.env = SimpleNamespace(
         generator=get_model_class(model_name)(
@@ -422,10 +424,32 @@ def test_train_step_bypasses_raw_batch_channel_guard(
 
 def test_unknown_method_raises_at_setup() -> None:
     st = ConcreteMultiAcquisitionStrategy.__new__(ConcreteMultiAcquisitionStrategy)
+    st.loop_state = LoopState()
     st.config = _cfg("triple_angle")  # not an implemented paired method
     st.device = torch.device("cpu")
     with pytest.raises(ValueError, match="method"):
         st._setup_strategy_specific_components()
+
+
+def test_setup_hands_the_declared_knobs_to_the_simulator() -> None:
+    """``b1_range`` and ``temporal_noise_std`` reach the simulator the strategy trains with."""
+    from spectramr.infrastructure.logging.provenance import digital_twin_provenance
+
+    for method, field, value in (
+        ("mrf", "b1_range", (0.95, 1.05)),
+        ("lowrank_temporal", "temporal_noise_std", 0.2),
+    ):
+        st = ConcreteMultiAcquisitionStrategy.__new__(ConcreteMultiAcquisitionStrategy)
+        st.loop_state = LoopState()
+        st.config = _cfg(method, in_channels=16)
+        setattr(st.config.physics.multi_acquisition, field, value)
+        st.device = torch.device("cpu")
+        st._setup_strategy_specific_components()
+        assert getattr(st.macq, field) == value
+        stamped = digital_twin_provenance(st.config, st)["training_values"]
+        assert [v for axis in stamped.values() for v in axis.values()] == [
+            list(value) if isinstance(value, tuple) else value
+        ]
 
 
 # ── real-reference seam: grade against a real B0/B1 field from the batch ───────
@@ -459,9 +483,9 @@ def test_use_real_stack_grades_real_stack_vs_b0(monkeypatch) -> None:
     cfg = _cfg("bssfp_banding")
     cfg.physics.multi_acquisition.use_real_stack = True
     st = ConcreteMultiAcquisitionStrategy.__new__(ConcreteMultiAcquisitionStrategy)
+    st.loop_state = LoopState()
     st.config = cfg
     st.device = torch.device("cpu")
-    st._to_device = lambda t: t  # type: ignore[method-assign]
     st._setup_strategy_specific_components()
     st.env = SimpleNamespace(
         generator=get_model_class("bssfp_b0_regressor")(in_channels=4, out_channels=1)
@@ -472,6 +496,38 @@ def test_use_real_stack_grades_real_stack_vs_b0(monkeypatch) -> None:
     assert val["val_field_reference_real"] == 1.0
     assert "val_b0_field_rmse" in val
     assert val["val_b0_field_rmse"] == val["val_b0_field_rmse"]  # not NaN
+
+
+def test_use_real_stack_train_step_feeds_the_loaded_stack() -> None:
+    """Path A trained on ``None`` (train_step never unpacked the loaded input)."""
+    from spectramr.data.batch_types import BatchAdapter
+
+    cfg = _cfg("bssfp_banding")
+    cfg.physics.multi_acquisition.use_real_stack = True
+    st = ConcreteMultiAcquisitionStrategy.__new__(ConcreteMultiAcquisitionStrategy)
+    st.loop_state = LoopState()
+    st.config = cfg
+    st.device = torch.device("cpu")
+    st.adapter_chains = {}
+    st._setup_strategy_specific_components()
+    st.env = SimpleNamespace(
+        generator=get_model_class("bssfp_b0_regressor")(in_channels=4, out_channels=1),
+        opt_g=SimpleNamespace(),
+    )
+    st.amp_helper = SimpleNamespace(get_autocast_context=contextlib.nullcontext)
+    tb = BatchAdapter.from_dict(
+        {
+            "input": torch.randn(2, 4, 16, 16),
+            "target": torch.randn(2, 4, 16, 16),
+            "b0_map": torch.full((2, 1, 16, 16), 18.0),
+        }
+    )
+    assert st._needs_loaded_input
+    step = st.train_step(tb, epoch=0, iteration=1)[0]
+    loss = step["closure"]()
+    assert torch.isfinite(loss) and loss.requires_grad
+    with pytest.raises(ValueError, match="loaded input stack"):
+        st._compute_losses_impl(None, tb.target, 0, batch=tb)
 
 
 def test_bssfp_banding_emits_guarded_b0_field_rmse() -> None:
@@ -1585,6 +1641,7 @@ def test_conformal_strata_are_scored_on_the_prediction_not_the_truth() -> None:
             return super().half_width(difficulty)
 
     st = ConcreteMultiAcquisitionStrategy.__new__(ConcreteMultiAcquisitionStrategy)
+    st.loop_state = LoopState()
     st._conformal = _Spy(alpha=0.1, n_strata=2)
     st._subject_bank = None
     st._marker_channels = False
@@ -1592,8 +1649,268 @@ def test_conformal_strata_are_scored_on_the_prediction_not_the_truth() -> None:
     st._append_shift_maps = lambda stack, shifts: stack
     st.env = SimpleNamespace(generator=lambda _x: marker_pred)
     res = SimpleNamespace(marker_stack=torch.zeros(2, 4, 16, 16), marker_hr=marker_hr, field=field)
-    out = st._calibrate_conformal(res, pred)
+    # The tiled reference on ``res`` must never be subtracted from the cropped prediction.
+    res.field = torch.rand(8, 1, 16, 16)
+    out = st._calibrate_conformal(res, pred, field)
     assert "conformal_mean_half_width" in out
     assert torch.equal(seen["fit"], local_detail_score(marker_pred))
     assert torch.equal(seen["coverage"], local_detail_score(pred))
     assert torch.equal(seen["half_width"], local_detail_score(pred))
+
+
+def test_the_clean_magnitude_converts_a_kspace_target_itself() -> None:
+    def cfg(dataset_type):
+        return SimpleNamespace(data=SimpleNamespace(dataset_type=dataset_type))
+
+    assert ConcreteMultiAcquisitionStrategy.converts_loader_target(cfg("kspace"))
+    assert not ConcreteMultiAcquisitionStrategy.converts_loader_target(cfg("bart_kspace"))
+
+    def image_mode():
+        return SimpleNamespace(
+            data=SimpleNamespace(
+                dataset_type="kspace", coils=SimpleNamespace(processing_mode="rss_image")
+            )
+        )
+
+    assert not ConcreteMultiAcquisitionStrategy.converts_loader_target(image_mode())
+
+
+def test_validation_grades_the_chained_target_where_the_chain_is_the_conversion() -> None:
+    """A bart_kspace arm trains on the chained target; validation scored the raw one."""
+    st = object.__new__(ConcreteMultiAcquisitionStrategy)
+    st.loop_state = LoopState()
+    st.device = torch.device("cpu")
+    st.adapter_chains = {"pre_loss_target": [lambda x: x + 1.0]}
+    raw = torch.zeros(1, 1, 4, 4)
+    torch.testing.assert_close(st._validation_chained_target(raw), raw + 1.0)
+    import inspect
+
+    body = inspect.getsource(ConcreteMultiAcquisitionStrategy.validation_step)
+    assert body.index("_validation_chained_target") < body.index("validation_tile_for")
+
+
+def test_held_out_level_scales_the_synthesis_and_keeps_the_subject_bank_in_distribution() -> None:
+    from spectramr.config.schemas.enums import HeldOutLevelKind
+
+    class _Bank:
+        def __init__(self) -> None:
+            self.adds = 0
+
+        def add(self, subjects, residual, detail) -> None:
+            self.adds += 1
+
+    st = _strategy(*CASES[0][:4], CASES[0][5])
+    st.config.validation = SimpleNamespace(gates=SimpleNamespace(held_out_severity_axes=None))
+    st._subject_bank = bank = _Bank()
+    base = tuple(st.macq.b1_range)
+    target_k = torch.randn(2, 1, 32, 32, dtype=torch.complex64)
+    batch = {"subject_id": ["a", "b"]}
+    ident = st.validation_step(target_k, target_k, batch_data=batch, batch_idx=0)
+
+    assert st.held_out_axes() == ("b1",)
+    with st.held_out_level(HeldOutLevelKind.SEVERITY, 2.0):
+        assert st._subject_bank is bank
+        assert st.macq.b1_range == pytest.approx(tuple(1.0 + (b - 1.0) * 2.0 for b in base))
+        held = st.validation_step(target_k, target_k, batch_data=batch, batch_idx=0)
+    # The bank stays attached (the conformal path is the in-distribution one) and records
+    # the in-distribution batch only, so no held-out conformal column appears either.
+    assert st._subject_bank is bank and bank.adds == 1
+    assert not any(k.startswith("val_conformal") for k in held)
+    assert tuple(st.macq.b1_range) == base
+    assert held["val_field_mse"] != ident["val_field_mse"]
+
+
+def test_a_validation_twin_level_holds_the_bank_and_leaves_the_synthesis_alone() -> None:
+    from spectramr.config.schemas.enums import HeldOutLevelKind
+
+    st = _strategy(*CASES[0][:4], CASES[0][5])
+    base = tuple(st.macq.b1_range)
+    with st.held_out_level(HeldOutLevelKind.VALIDATION_TWIN, 2.0):
+        assert st._record_subjects is False
+        assert tuple(st.macq.b1_range) == base
+    assert st._record_subjects is True
+    with pytest.raises(NotImplementedError), st.held_out_level(HeldOutLevelKind.ACCELERATION, 2.0):
+        pass
+
+
+@pytest.mark.parametrize(
+    ("axes", "refused"),
+    [({}, False), ({"enable_spike_noise": True}, True), ({"enable_motion": True}, True)],
+)
+def test_the_path_a_validation_twin_takes_the_noise_axis_only(axes, refused) -> None:
+    from spectramr.config.schemas.enums import HeldOutLevelKind
+    from spectramr.config.schemas.held_out import HeldOutTwinConfigSchema
+    from spectramr.config.schemas.physics import DigitalTwinConfig
+
+    cfg = _cfg("dual_echo")
+    cfg.physics.multi_acquisition.use_real_stack = True
+    twin = DigitalTwinConfig(enabled=True, marker_type="none", **axes)
+    cfg.validation = SimpleNamespace(
+        gates=SimpleNamespace(
+            held_out_severity_eval=True,
+            held_out_twin=HeldOutTwinConfigSchema(levels=[1.0, 1.25], twin=twin),
+        )
+    )
+    why = ConcreteMultiAcquisitionStrategy.held_out_level_blocker(
+        cfg, HeldOutLevelKind.VALIDATION_TWIN
+    )
+    assert (why is not None) is refused
+    assert not refused or "noise axis only" in why
+
+
+def _severity_cfg(method: str, axes: list[str], **bart: bool) -> SimpleNamespace:
+    cfg = _cfg(method)
+    cfg.data = SimpleNamespace(
+        bart=SimpleNamespace(**{"b0_from_echo": False, "b1_from_dam": False, **bart})
+    )
+    cfg.validation = SimpleNamespace(
+        gates=SimpleNamespace(
+            held_out_severity_eval=True,
+            held_out_severity_grid=[1.5, 2.0],
+            held_out_severity_axes=axes,
+        )
+    )
+    return cfg
+
+
+@pytest.mark.parametrize(
+    ("method", "axis", "flag"),
+    [("bloch_siegert", "b1", "b1_from_dam"), ("dual_echo", "b0", "b0_from_echo")],
+)
+def test_a_severity_level_on_a_measured_field_is_refused(method, axis, flag) -> None:
+    """A measured field never reads the range a level scales; every score would be unchanged."""
+    from spectramr.config.schemas.enums import HeldOutLevelKind
+
+    cfg = _severity_cfg(method, [axis], **{flag: True})
+    why = ConcreteMultiAcquisitionStrategy.held_out_level_blocker(cfg, HeldOutLevelKind.SEVERITY)
+    assert why is not None and f"data.bart.{flag}" in why
+
+
+@pytest.mark.parametrize(
+    ("method", "axis", "bart"),
+    [
+        ("bloch_siegert", "b1", {}),  # simulated field: the level acts
+        ("bloch_siegert", "b1", {"b0_from_echo": True}),  # measured B0 does not touch a B1 axis
+    ],
+)
+def test_a_severity_level_on_a_simulated_field_is_not_refused(method, axis, bart) -> None:
+    from spectramr.config.schemas.enums import HeldOutLevelKind
+
+    cfg = _severity_cfg(method, [axis], **bart)
+    assert (
+        ConcreteMultiAcquisitionStrategy.held_out_level_blocker(cfg, HeldOutLevelKind.SEVERITY)
+        is None
+    )
+
+
+def test_pooled_shift_rows_are_the_device_division_bitwise() -> None:
+    """The host float32 division in ``_pooled_shift_rows`` is the one ``shifts[:, :1] / s`` did."""
+    for source in ("oracle", "recovered"):
+        st = _strategy(
+            "subvoxel_sr", _SUBVOXEL["model_name"], _SUBVOXEL["in_ch"], _SUBVOXEL["out_ch"],
+            _SUBVOXEL["mk"], shift_source=source, relax=_relax_cfg(True),
+        )  # fmt: skip
+        torch.manual_seed(0)
+        st._condition_on_shifts(st.macq(st._clean_magnitude(_disk_kspace(b=3, h=32, w=32))))
+        want = (st._last_shifts[:, :1] / st.macq.sr_scale).tolist()
+        assert st._pooled_shift_rows() == want
+        assert st._pooled_shift_rows() != (st._last_shifts[:, :1] / (st.macq.sr_scale + 1)).tolist()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_one_acquisition_step_syncs_the_shifts_to_the_host_once() -> None:
+    """forward + conditioning + the kappa measurement: one device-to-host copy, not one per call."""
+    import warnings
+
+    st = _strategy(
+        "subvoxel_sr", _SUBVOXEL["model_name"], _SUBVOXEL["in_ch"], _SUBVOXEL["out_ch"],
+        _SUBVOXEL["mk"], shift_source="oracle", relax=_relax_cfg(True),
+    )  # fmt: skip
+    pd = st._clean_magnitude(_disk_kspace(b=2, h=32, w=32)).cuda()
+
+    def step() -> None:
+        res = st.macq(pd)
+        st._condition_on_shifts(res)
+        st._measure_kappa(res)
+
+    step()  # one-time kernel and context initialisation syncs are not the step's
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("warn")
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            step()
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    assert sum("synchroniz" in str(w.message) for w in caught) <= 1
+
+
+def _count_generator_calls(st) -> list[bool]:
+    """Record, per generator forward, whether it ran with gradients."""
+    calls: list[bool] = []
+    st.generator_model.register_forward_pre_hook(
+        lambda *_a: calls.append(torch.is_grad_enabled())
+    )
+    return calls
+
+
+def _run_steps(st, steps, log: int = 10, last: int = 57) -> dict[int, dict]:
+    st.config.logging = SimpleNamespace(intervals=SimpleNamespace(log=log))
+    st.loop_state = LoopState(final_iteration=last)
+    target = _disk_kspace(b=1, h=64, w=64)
+    out = {}
+    for i in steps:
+        st.loop_state.iteration = i
+        out[i] = st._compute_losses_impl(None, target, 0, iteration=i)
+    return out
+
+
+def test_the_unweighted_probe_runs_only_on_logged_steps_and_without_gradients() -> None:
+    st = _probe_strategy(lambda_band=0.0)
+    calls = _count_generator_calls(st)
+    out = _run_steps(st, [1, 2, 10, 11, 57])
+    assert [i for i, o in out.items() if "band_probe_loss" in o] == [1, 10, 57]
+    assert calls == [True, False, True, True, False, True, True, False]
+
+
+def test_the_weighted_probe_runs_every_step_with_gradients() -> None:
+    st = _probe_strategy(lambda_band=0.5)
+    calls = _count_generator_calls(st)
+    out = _run_steps(st, [1, 2])
+    assert all("band_probe_loss" in o for o in out.values())
+    assert calls == [True] * 4
+
+
+def test_a_generator_with_buffers_keeps_the_probe_forward_and_its_grad_mode() -> None:
+    """Skipping it changes BatchNorm statistics; a no-grad pass stops DDP's next broadcast."""
+    st = _probe_strategy(lambda_band=0.0)
+    st.generator_model.register_buffer("running", torch.zeros(1))
+    calls = _count_generator_calls(st)
+    _run_steps(st, [1, 2])
+    assert calls == [True] * 4
+
+
+@pytest.mark.parametrize("kind", ["functional_noise", "dropout_module_at_rate_0"])
+def test_a_random_generator_keeps_the_probe_forward(kind: str) -> None:
+    """Skipping a pass that draws random numbers shifts every later draw of the run."""
+    st = _probe_strategy(lambda_band=0.0)
+    calls = _count_generator_calls(st)
+    if kind == "functional_noise":
+        st.generator_model.register_forward_hook(lambda *a: a[2] * (1 + 0 * torch.rand(1)))
+    else:
+        st.generator_model.add_module("late_dropout", torch.nn.Dropout(0.0))
+    _run_steps(st, [1, 2, 3])
+    assert len(calls) == 6
+
+
+def test_skipping_the_unweighted_probe_leaves_the_gradients_unchanged() -> None:
+    st = _probe_strategy(lambda_band=0.0)
+    _run_steps(st, [1])
+    params = list(st.generator_model.parameters())
+    grads = []
+    for step in (10, 11):  # probed, skipped
+        torch.manual_seed(0)
+        loss = _run_steps(st, [step])[step]["g_total_loss"]
+        grads.append(torch.autograd.grad(loss, params, allow_unused=True))
+    for a, b in zip(*grads, strict=True):
+        assert (a is None and b is None) or torch.equal(a, b)

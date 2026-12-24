@@ -17,28 +17,16 @@ from __future__ import annotations
 
 import warnings
 from dataclasses import dataclass
-from collections.abc import Callable
 from typing import Any
 
 import numpy as np
 import torch
+from jaxtyping import Float, Int
 from numpy.typing import NDArray
 from torch import Tensor
 
 from spectramr.core.metrics.registry import register_metric
-
-try:
-    from beartype import beartype
-    from jaxtyping import Float, Int, jaxtyped
-
-    JAXTYPING_AVAILABLE = True
-except ImportError:
-    JAXTYPING_AVAILABLE = False
-
-def _typechecked[F: Callable[..., Any]](fn: F) -> F:
-    """``jaxtyped(beartype(fn))`` when both are installed, else ``fn`` unchanged."""
-    return jaxtyped(beartype(fn)) if JAXTYPING_AVAILABLE else fn  # type: ignore[no-any-return, unused-ignore]
-
+from spectramr.core.shape_contracts import shape_checked
 
 try:
     import radiomics
@@ -249,7 +237,7 @@ class RadiomicFeatureExtractor:
             "force2Ddimension": 0,
         }
 
-    @_typechecked
+    @shape_checked
     def extract_from_array(
         self,
         image: NDArray[np.floating],
@@ -315,7 +303,7 @@ class RadiomicFeatureExtractor:
             sample_id=f"array_{id(image)}",
         )
 
-    @_typechecked
+    @shape_checked
     def extract_from_tensor(
         self,
         image: Float[Tensor, "batch channels height width"],
@@ -360,7 +348,7 @@ class RadiomicFeatureExtractor:
         return self.EXPECTED_FEATURE_DIM
 
 
-@register_metric("frd", aliases=["FRD"])
+@register_metric("frd")
 class FrechetRadiomicDistance:
     """Fréchet Radiomic Distance (FRD) metric.
 
@@ -399,7 +387,7 @@ class FrechetRadiomicDistance:
         self.device = device
 
     @staticmethod
-    @_typechecked
+    @shape_checked
     def _compute_statistics(
         features: FeatureMatrix,
     ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
@@ -422,7 +410,7 @@ class FrechetRadiomicDistance:
         return mu, sigma
 
     @staticmethod
-    @_typechecked
+    @shape_checked
     def _frechet_distance(
         mu1: NDArray[np.float64],
         sigma1: NDArray[np.float64],
@@ -536,7 +524,7 @@ class FrechetRadiomicDistance:
         return self.compute(real_features, gen_features)
 
 
-@register_metric("rfs", aliases=["RadiomicStability"])
+@register_metric("rfs")
 class RadiomicFeatureStability:
     """Radiomic Feature Stability (RFS) metric.
 

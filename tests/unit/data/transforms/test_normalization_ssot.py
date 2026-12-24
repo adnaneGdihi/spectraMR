@@ -12,13 +12,11 @@ Tests cover:
 - KSpaceNormalizationTransform (TorchIO wrapper)
 """
 
+import pytest
 import torch
-import torchio as tio
 
-from spectramr.data.transforms.normalization import (
-    KSpaceNormalizationTransform,
-    NormalizationConfig,
-    NormalizationStrategy,
+import spectramr.data.plane as tio
+from spectramr.data.normalization.image_math import (
     compute_magnitude,
     denormalize_percentile,
     normalize_minmax,
@@ -26,6 +24,9 @@ from spectramr.data.transforms.normalization import (
     normalize_tensor,
     normalize_zscore,
 )
+from spectramr.data.normalization.kspace_spec import KSpaceNormalizationSpec
+from spectramr.data.normalization.strategy import NormalizationConfig, NormalizationStrategy
+from spectramr.data.plane.project.normalization import KSpaceNormalizationTransform
 
 # ---------------------------------------------------------------------------
 # NormalizationStrategy
@@ -176,13 +177,6 @@ class TestNormalizePercentile:
         normalized, _ = normalize_percentile(data, percentile=1.0)
         assert not torch.isnan(normalized).any()
 
-    def test_precomputed_magnitude(self):
-        data = torch.randn(2, 8, 8)
-        mag = compute_magnitude(data)
-        norm1, scale1 = normalize_percentile(data, magnitude=mag)
-        norm2, scale2 = normalize_percentile(data)
-        assert torch.allclose(scale1, scale2)
-
 
 # ---------------------------------------------------------------------------
 # denormalize_percentile
@@ -331,3 +325,64 @@ class TestKSpaceNormalizationTransform:
         subject = tio.Subject(input=tio.ScalarImage(tensor=data))
         result = transform(subject)
         assert result["input"].data.shape == data.shape
+
+
+# ---------------------------------------------------------------------------
+# Predict-time scale reference (H5)
+# ---------------------------------------------------------------------------
+
+
+class TestPredictScaleReference:
+    """The scale a deployed model sees is the scale training measured, or it raises."""
+
+    @staticmethod
+    def _kspace_and_undersampled() -> tuple[torch.Tensor, torch.Tensor]:
+        from spectramr.data.normalization.kspace_scale import acs_band_rows
+
+        gen = torch.Generator().manual_seed(7)
+        full = torch.complex(torch.randn(2, 64, 48, generator=gen), torch.randn(2, 64, 48, generator=gen))
+        full = full * torch.linspace(1.0, 40.0, 64).reshape(1, 64, 1)  # centre-heavy, like k-space
+        keep = torch.rand(64, generator=gen) < 0.25
+        keep[acs_band_rows(64, 0.125)] = True  # the calibration band is acquired in full
+        return full, full * keep.reshape(1, 64, 1)
+
+    @staticmethod
+    def _spec(domain: str, reference: str = "target") -> KSpaceNormalizationSpec:
+        return KSpaceNormalizationSpec(
+            enabled=True,
+            percentile=0.95,
+            scale_domain=domain,
+            center_fraction=0.125,
+            phase_encode_axis=-2,
+            scale_reference=reference,
+        )
+
+    @pytest.mark.parametrize("domain", ["acs"])
+    def test_predict_scale_equals_train_scale(self, domain: str) -> None:
+        full, undersampled = self._kspace_and_undersampled()
+        spec = self._spec(domain)
+        train = spec.compute_scale(full, channel_dim=0, reference="target")
+        predict_ref = spec.select_reference(["input"], deployed=True)
+        assert predict_ref == "input"
+        predict = spec.compute_scale(undersampled, channel_dim=0, reference=predict_ref)
+        assert torch.equal(train, predict)
+
+    @pytest.mark.parametrize("domain", ["kspace", "image", "acs_window"])
+    def test_target_reference_non_acs_raises_at_predict(self, domain: str) -> None:
+        spec = self._spec(domain)
+        with pytest.raises(ValueError, match="kspace_scale_reference"):
+            spec.select_reference(["input"], deployed=True)
+
+    def test_input_reference_predicts_on_the_input(self) -> None:
+        spec = self._spec("kspace", reference="input")
+        assert spec.select_reference(["input"], deployed=True) == "input"
+
+    def test_disabled_spec_is_inert_at_predict(self) -> None:
+        spec = KSpaceNormalizationSpec(enabled=False, scale_reference="target")
+        assert spec.select_reference(["input"], deployed=True) == "input"
+
+    def test_training_selection_keeps_the_declared_order(self) -> None:
+        spec = self._spec("kspace")
+        assert spec.select_reference(["input", "target", "kspace"]) == "kspace"
+        assert spec.select_reference(["input", "target"]) == "target"
+        assert self._spec("kspace", "input").select_reference(["input", "kspace"]) == "input"

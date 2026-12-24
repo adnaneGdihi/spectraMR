@@ -53,7 +53,7 @@ class MonotoneFieldOrderedGenerator(nn.Module):
         in_channels: int = 1,
         out_channels: int = 1,
         width: int = 48,
-        n_bases: int = 4,
+        num_bases: int = 4,
         tau_min: float = -1.0,  # log10(0.1 T)
         tau_max: float = 0.85,  # ~log10(7 T)
         enforce_monotone: bool = True,
@@ -64,8 +64,8 @@ class MonotoneFieldOrderedGenerator(nn.Module):
                 "MonotoneFieldOrderedGenerator is magnitude-only (1->1); "
                 f"got in={in_channels}, out={out_channels}."
             )
-        if n_bases < 1:
-            raise ValueError(f"n_bases must be >= 1; got {n_bases}")
+        if num_bases < 1:
+            raise ValueError(f"num_bases must be >= 1; got {num_bases}")
         if not (tau_max > tau_min):
             # The monotone-by-construction guarantee requires increasing bases, i.e.
             # ramp_width > 0, i.e. tau_max > tau_min. A swapped/typo'd range would
@@ -74,7 +74,7 @@ class MonotoneFieldOrderedGenerator(nn.Module):
                 f"tau_max ({tau_max}) must be > tau_min ({tau_min}) so the field bases "
                 "are monotone increasing."
             )
-        self.n_bases = int(n_bases)
+        self.n_bases = int(num_bases)
         self.enforce_monotone = bool(enforce_monotone)
         self.encoder = _conv_block(in_channels, width)
         self.base_head = nn.Conv2d(width, out_channels, 1)
@@ -85,7 +85,7 @@ class MonotoneFieldOrderedGenerator(nn.Module):
         self.ramp_width = float((tau_max - tau_min) / max(self.n_bases - 1, 1)) or 1.0
 
     def _phi(self, tau: torch.Tensor) -> torch.Tensor:
-        """Monotone non-decreasing bases phi_k(tau) in (0,1): ``[B, n_bases]``."""
+        """Monotone non-decreasing bases phi_k(tau) in (0,1): ``[B, num_bases]``."""
         t = tau.reshape(-1, 1).float()
         anchors = self.anchors.reshape(1, -1).to(t.device)  # device-safe (CUDA)
         return torch.sigmoid((t - anchors) / self.ramp_width)

@@ -40,13 +40,25 @@ def _device_us(event: Any) -> float:
     return 0.0
 
 
+def _is_device_kernel(event: Any) -> bool:
+    """The table footer's rule: device-side events that are not user annotations."""
+    from torch.autograd import DeviceType
+
+    if getattr(event, "is_user_annotation", False):
+        return False
+    if event.device_type == DeviceType.CPU:
+        return bool(getattr(event, "is_legacy", False))
+    return True
+
+
 def summarise(prof: Any, wall_s: float, steps: int) -> dict[str, float]:
     """Wall seconds of the window, device seconds, and their ratio.
 
-    The device total is torch's own ``total_average`` (the table footer): summing the
-    ``key_averages`` rows counts a kernel under its op and again under ``ProfilerStep*``.
+    The device total is the table footer's ("Self CUDA time total"). ``total_average``
+    is not: it also adds the ``ProfilerStep*`` annotation's device span, which on a
+    20-step smoke inflated the kernel time about 7x and put the ratio above 1.
     """
-    kernel_s = _device_us(prof.key_averages().total_average()) / 1e6
+    kernel_s = sum(_device_us(e) for e in prof.key_averages() if _is_device_kernel(e)) / 1e6
     return {
         "active_steps": float(steps),
         "wall_s": wall_s,
@@ -90,6 +102,7 @@ def main(argv: list[str] | None = None) -> int:
     from torch.profiler import ProfilerActivity, profile, schedule
 
     from spectramr.cli.app import main as spectramr_main
+    from spectramr.core.device_backend import current_accelerator_backend
     from spectramr.infrastructure.training.step_executor import StepExecutor
 
     if not torch.cuda.is_available():
@@ -104,14 +117,18 @@ def main(argv: list[str] | None = None) -> int:
     count = {"n": 0}
     real = StepExecutor.execute_step
 
+    accelerator = current_accelerator_backend()
+    if accelerator is None:
+        raise SystemExit("no accelerator: this profiles GPU time and will not fall back to CPU")
+
     def stepped(self, *a, **k):
         out = real(self, *a, **k)
         count["n"] += 1
         if count["n"] == first_active:
-            torch.cuda.synchronize()
+            accelerator.synchronize()
             stamps["start"] = time.perf_counter()
         if count["n"] == last_active:
-            torch.cuda.synchronize()
+            accelerator.synchronize()
             stamps["end"] = time.perf_counter()
         prof.step()
         return out

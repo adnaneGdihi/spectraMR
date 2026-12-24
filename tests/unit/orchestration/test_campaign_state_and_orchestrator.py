@@ -31,10 +31,8 @@ from spectramr.infrastructure.orchestration.ablation_config_generator import (
     _get_nested,
     _set_nested,
 )
-from spectramr.infrastructure.orchestration.campaign_state import (
-    CampaignState,
-    ExperimentStatus,
-)
+from spectramr.infrastructure.orchestration.campaign_state import CampaignState
+from spectramr.infrastructure.orchestration.campaign_status import ExperimentStatus
 from spectramr.infrastructure.orchestration.slurm_backend import (
     JobStatus,
     SLURMBackend,
@@ -697,17 +695,15 @@ class TestAblationConfigGeneratorExtended:
         for p in configs:
             assert Path(p).exists()
 
-    def test_grid_1x1_yields_1_config(self, tmp_path: Path) -> None:
-        base = self._write_base(tmp_path)
-        axes = [
+    def test_a_single_value_axis_is_refused(self) -> None:
+        """One value is not a sweep; the axis schema requires at least two."""
+        from pydantic import ValidationError
+
+        with pytest.raises(ValidationError, match="at least 2"):
             AblationAxisSchema(
                 config_path="objectives.reconstruction.lambda_l1",
                 values=[0.5],
-            ),
-        ]
-        out = tmp_path / "ablation1"
-        configs = AblationConfigGenerator.generate(str(base), axes, str(out))
-        assert len(configs) == 1
+            )
 
     def test_generated_config_has_correct_lambda(self, tmp_path: Path) -> None:
         """Each generated config carries its swept value."""
@@ -786,7 +782,7 @@ class TestAblationConfigGeneratorExtended:
         axes = [
             AblationAxisSchema(
                 config_path="objectives.reconstruction.lambda_l1",
-                values=[0.5],
+                values=[0.5, 0.9],
             ),
         ]
         with pytest.raises(ValueError, match=r"(?i)unknown mode"):

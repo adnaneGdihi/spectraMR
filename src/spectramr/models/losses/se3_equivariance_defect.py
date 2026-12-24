@@ -77,7 +77,6 @@ def _random_rotation_3d(n: int, device: torch.device, generator: torch.Generator
 
 @register_loss(
     name="se3_equivariance_defect",
-    aliases=["se3_equivariance", "equivariance_defect_se3"],
     domain="agnostic",
 )
 class SE3EquivarianceDefectLoss(nn.Module):

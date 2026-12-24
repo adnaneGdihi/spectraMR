@@ -21,7 +21,7 @@ from spectramr.infrastructure.training.utils.diffusion_mixin import (
     build_training_scheduler,
 )
 
-from .base_inference_strategy import BaseInferenceStrategy
+from .base_inference_strategy import BaseInferenceStrategy, remap_signed_per_sample
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +39,8 @@ class LatentDiffusionInferenceStrategy(BaseInferenceStrategy):
         model: nn.Module,
         device: torch.device,
         config: dict[str, Any] | None = None,
+        *,
+        output_domain: str | None = None,
     ):
         """Initialize latent diffusion inference strategy.
 
@@ -47,7 +49,7 @@ class LatentDiffusionInferenceStrategy(BaseInferenceStrategy):
             device: Device to run inference on.
             config: Full config dict (``model_dump()``), read for ``training.diffusion``.
         """
-        super().__init__(model, device, config)
+        super().__init__(model, device, config, output_domain=output_domain)
 
         self.ldm_config = self.config.get("latent_diffusion", {})
         self.num_inference_steps = self.ldm_config.get("num_inference_steps")
@@ -153,8 +155,7 @@ class LatentDiffusionInferenceStrategy(BaseInferenceStrategy):
         output = output.detach().cpu()
 
         if output.ndim == 4:
-            if output.min() < 0:
-                output = (output + 1.0) / 2.0
+            output = remap_signed_per_sample(output)
             output = torch.clamp(output, 0.0, 1.0)
 
         return output, metadata

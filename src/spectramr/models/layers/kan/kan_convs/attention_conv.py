@@ -4,8 +4,8 @@ from math import prod
 
 import torch
 from torch import nn
-from torch.amp import autocast
 
+from spectramr.core.fp32_precision import autocast_off
 from spectramr.models.layers.layer_norm_2d import LayerNorm2d
 
 from .fast_kan_conv import FastKANConv1DLayer, FastKANConv2DLayer, FastKANConv3DLayer
@@ -97,16 +97,6 @@ def _init_2d_freqs_for_mixed_rope(
     theta: float = 10.0,
     rotate: bool = True,
 ):
-    """_init_2d_freqs_for_mixed_rope.
-
-    Args:
-        dim (int): Description.
-        num_heads (int): Description.
-        theta (float): Description.
-        rotate (bool): Description.
-    Returns:
-        Any: Description.
-    """
     freqs_x = []
     freqs_y = []
     mag = 1 / (theta ** (torch.arange(0, dim, 4)[: (dim // 4)].float() / dim))
@@ -134,20 +124,10 @@ def _compute_mixed_cis_2d(
     t_y: torch.Tensor,
     num_heads: int,
 ):
-    """_compute_mixed_cis_2d.
-
-    Args:
-        freqs (torch.Tensor): Description.
-        t_x (torch.Tensor): Description.
-        t_y (torch.Tensor): Description.
-        num_heads (int): Description.
-    Returns:
-        Any: Description.
-    """
     N = t_x.shape[0]
     # Force float32 math to avoid Half/Float dtype issues in trig and complex
     # ops
-    with autocast(device_type="cuda", enabled=False):
+    with autocast_off(t_x):
         freqs_x = (
             (t_x.float().unsqueeze(-1) @ freqs[0].float().unsqueeze(-2))
             .view(N, num_heads, -1)
@@ -166,14 +146,6 @@ def _compute_mixed_cis_2d(
 
 
 def reshape_for_broadcast(freqs_cis: torch.Tensor, x: torch.Tensor):
-    """reshape_for_broadcast.
-
-    Args:
-        freqs_cis (torch.Tensor): Description.
-        x (torch.Tensor): Description.
-    Returns:
-        Any: Description.
-    """
     ndim = x.ndim
     assert 0 <= 1 < ndim
     if freqs_cis.shape == (x.shape[-2], x.shape[-1]):
@@ -185,15 +157,6 @@ def reshape_for_broadcast(freqs_cis: torch.Tensor, x: torch.Tensor):
 
 def apply_rotary_emb(xq: torch.Tensor, xk: torch.Tensor, freqs_cis: torch.Tensor):
     # Ensure float32 compute path to avoid Half/Float mismatches
-    """apply_rotary_emb.
-
-    Args:
-        xq (torch.Tensor): Description.
-        xk (torch.Tensor): Description.
-        freqs_cis (torch.Tensor): Description.
-    Returns:
-        Any: Description.
-    """
     xq_ = torch.view_as_complex(xq.float().reshape(*xq.shape[:-1], -1, 2).contiguous())
     xk_ = torch.view_as_complex(xk.float().reshape(*xk.shape[:-1], -1, 2).contiguous())
     freqs_cis = reshape_for_broadcast(freqs_cis, xq_)
@@ -235,29 +198,6 @@ class SelfKANtentionND(nn.Module):
         grid_range: list[float] | None = None,
         **kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_dim (int): Description.
-            conv_kan_layer (type[nn.Module]): Description.
-            inner_projection (int | None): Description.
-            kernel_size (int): Description.
-            stride (int): Description.
-            padding (int | tuple[int, ...]): Description.
-            dilation (int): Description.
-            groups (int): Description.
-            bias (bool): Description.
-            dropout (float): Description.
-            norm_layer (type[nn.Module] | None): Description.
-            affine (bool): Description.
-            grid_size (int): Description.
-            spline_order (int): Description.
-            degree (int): Description.
-            g (int): Description.
-            k (int): Description.
-            train_ab (bool): Description.
-            grid_range (list[float] | None): Description.
-        """
         super().__init__()
 
         self.input_dim = input_dim
@@ -403,15 +343,6 @@ class SelfKANtentionND(nn.Module):
         self.softmax = nn.Softmax(dim=-1)
 
     def attention(self, q, k, v):
-        """attention.
-
-        Args:
-            q (Any): Description.
-            k (Any): Description.
-            v (Any): Description.
-        Returns:
-            Any: Description.
-        """
         input_shape = v.size()
         m_batchsize = input_shape[0]
         total_pixels = prod(input_shape[2:])
@@ -428,25 +359,6 @@ class SelfKANtentionND(nn.Module):
         return out
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for SelfKANtentionND.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         if self.inner_proj is not None:
             att = self.inner_proj(x)
         else:
@@ -468,12 +380,6 @@ class RoPESelfKANtentionND(SelfKANtentionND):
     """Multi-head Attention block with rotary position embeddings."""
 
     def __init__(self, *args, rope_theta=10.0, rope_mixed=True, **kwargs):
-        """__init__.
-
-        Args:
-            rope_theta (Any): Description.
-            rope_mixed (Any): Description.
-        """
         super().__init__(*args, **kwargs)
 
         if self.dims % 2 != 0:
@@ -513,15 +419,6 @@ class RoPESelfKANtentionND(SelfKANtentionND):
             )
 
     def attention(self, q, k, v):
-        """attention.
-
-        Args:
-            q (Any): Description.
-            k (Any): Description.
-            v (Any): Description.
-        Returns:
-            Any: Description.
-        """
         input_shape = v.size()
         m_batchsize = input_shape[0]
         spatial_dims = input_shape[2:]
@@ -580,20 +477,6 @@ class SelfKAGNtention1D(SelfKANtentionND):
         norm_layer=nn.LayerNorm,
         **norm_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_dim (Any): Description.
-            inner_projection (Any): Description.
-            kernel_size (Any): Description.
-            degree (Any): Description.
-            groups (Any): Description.
-            padding (Any): Description.
-            stride (Any): Description.
-            dilation (Any): Description.
-            dropout (float): Description.
-            norm_layer (Any): Description.
-        """
         super().__init__(
             input_dim,
             KAGNConv1DLayer,
@@ -628,20 +511,6 @@ class SelfKAGNtention2D(SelfKANtentionND):
         **norm_kwargs,
     ):
         # Calculate padding to preserve spatial dimensions for attention
-        """__init__.
-
-        Args:
-            input_dim (Any): Description.
-            inner_projection (Any): Description.
-            kernel_size (Any): Description.
-            degree (Any): Description.
-            groups (Any): Description.
-            padding (Any): Description.
-            stride (Any): Description.
-            dilation (Any): Description.
-            dropout (float): Description.
-            norm_layer (Any): Description.
-        """
         if padding is None:
             padding = (kernel_size - 1) // 2  # Same padding for attention
 
@@ -678,20 +547,6 @@ class SelfKAGNtention3D(SelfKANtentionND):
         norm_layer=nn.LayerNorm,
         **norm_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_dim (Any): Description.
-            inner_projection (Any): Description.
-            kernel_size (Any): Description.
-            degree (Any): Description.
-            groups (Any): Description.
-            padding (Any): Description.
-            stride (Any): Description.
-            dilation (Any): Description.
-            dropout (float): Description.
-            norm_layer (Any): Description.
-        """
         super().__init__(
             input_dim,
             KAGNConv3DLayer,
@@ -725,20 +580,6 @@ class BottleNeckSelfKAGNtention2D(nn.Module):
         norm_layer=LayerNorm2d,
         **norm_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_dim (Any): Description.
-            bottleneck_dim (Any): Description.
-            kernel_size (Any): Description.
-            degree (Any): Description.
-            groups (Any): Description.
-            padding (Any): Description.
-            stride (Any): Description.
-            dilation (Any): Description.
-            dropout (float): Description.
-            norm_layer (Any): Description.
-        """
         super().__init__()
 
         # Set bottleneck dimension
@@ -770,25 +611,6 @@ class BottleNeckSelfKAGNtention2D(nn.Module):
 
     def forward(self, x):
         # Apply bottleneck
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for BottleNeckSelfKAGNtention2D.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         bottleneck = self.bottleneck_down(x)
 
         # Apply attention in bottleneck space
@@ -818,20 +640,6 @@ class BottleNeckSelfKAGNtention1D(SelfKANtentionND):
         **norm_kwargs,
     ):
         # Calculate padding to preserve spatial dimensions for attention
-        """__init__.
-
-        Args:
-            input_dim (Any): Description.
-            inner_projection (Any): Description.
-            kernel_size (Any): Description.
-            degree (Any): Description.
-            groups (Any): Description.
-            padding (Any): Description.
-            stride (Any): Description.
-            dilation (Any): Description.
-            dropout (float): Description.
-            norm_layer (Any): Description.
-        """
         if padding is None:
             padding = (kernel_size - 1) // 2  # Same padding for attention
 
@@ -869,20 +677,6 @@ class BottleNeckSelfKAGNtention3D(SelfKANtentionND):
         **norm_kwargs,
     ):
         # Calculate padding to preserve spatial dimensions for attention
-        """__init__.
-
-        Args:
-            input_dim (Any): Description.
-            inner_projection (Any): Description.
-            kernel_size (Any): Description.
-            degree (Any): Description.
-            groups (Any): Description.
-            padding (Any): Description.
-            stride (Any): Description.
-            dilation (Any): Description.
-            dropout (float): Description.
-            norm_layer (Any): Description.
-        """
         if padding is None:
             padding = (kernel_size - 1) // 2  # Same padding for attention
 
@@ -921,22 +715,6 @@ class RoPEBottleNeckSelfKAGNtention1D(RoPESelfKANtentionND):
         norm_layer=nn.LayerNorm,
         **norm_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_dim (Any): Description.
-            inner_projection (Any): Description.
-            kernel_size (Any): Description.
-            degree (Any): Description.
-            groups (Any): Description.
-            padding (Any): Description.
-            stride (Any): Description.
-            dilation (Any): Description.
-            dropout (float): Description.
-            rope_theta (Any): Description.
-            rope_mixed (Any): Description.
-            norm_layer (Any): Description.
-        """
         super().__init__(
             input_dim,
             BottleNeckKAGNConv1DLayer,
@@ -974,22 +752,6 @@ class RoPEBottleNeckSelfKAGNtention2D(RoPESelfKANtentionND):
         norm_layer=LayerNorm2d,
         **norm_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_dim (Any): Description.
-            inner_projection (Any): Description.
-            kernel_size (Any): Description.
-            degree (Any): Description.
-            groups (Any): Description.
-            padding (Any): Description.
-            stride (Any): Description.
-            dilation (Any): Description.
-            dropout (float): Description.
-            rope_theta (Any): Description.
-            rope_mixed (Any): Description.
-            norm_layer (Any): Description.
-        """
         super().__init__(
             input_dim,
             BottleNeckKAGNConv2DLayer,
@@ -1027,22 +789,6 @@ class RoPEBottleNeckSelfKAGNtention3D(RoPESelfKANtentionND):
         norm_layer=nn.LayerNorm,
         **norm_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_dim (Any): Description.
-            inner_projection (Any): Description.
-            kernel_size (Any): Description.
-            degree (Any): Description.
-            groups (Any): Description.
-            padding (Any): Description.
-            stride (Any): Description.
-            dilation (Any): Description.
-            dropout (float): Description.
-            rope_theta (Any): Description.
-            rope_mixed (Any): Description.
-            norm_layer (Any): Description.
-        """
         super().__init__(
             input_dim,
             BottleNeckKAGNConv3DLayer,
@@ -1080,22 +826,6 @@ class SelfReLUKANtention1D(SelfKANtentionND):
         norm_layer=nn.LayerNorm,
         **norm_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_dim (Any): Description.
-            inner_projection (Any): Description.
-            kernel_size (Any): Description.
-            g (Any): Description.
-            k (Any): Description.
-            train_ab (Any): Description.
-            groups (Any): Description.
-            padding (Any): Description.
-            stride (Any): Description.
-            dilation (Any): Description.
-            dropout (float): Description.
-            norm_layer (Any): Description.
-        """
         super().__init__(
             input_dim,
             ReLUKANConv1DLayer,
@@ -1133,22 +863,6 @@ class SelfReLUKANtention2D(SelfKANtentionND):
         norm_layer=LayerNorm2d,
         **norm_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_dim (Any): Description.
-            inner_projection (Any): Description.
-            kernel_size (Any): Description.
-            g (Any): Description.
-            k (Any): Description.
-            train_ab (Any): Description.
-            groups (Any): Description.
-            padding (Any): Description.
-            stride (Any): Description.
-            dilation (Any): Description.
-            dropout (float): Description.
-            norm_layer (Any): Description.
-        """
         super().__init__(
             input_dim,
             ReLUKANConv2DLayer,
@@ -1186,22 +900,6 @@ class SelfReLUKANtention3D(SelfKANtentionND):
         norm_layer=nn.LayerNorm,
         **norm_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_dim (Any): Description.
-            inner_projection (Any): Description.
-            kernel_size (Any): Description.
-            g (Any): Description.
-            k (Any): Description.
-            train_ab (Any): Description.
-            groups (Any): Description.
-            padding (Any): Description.
-            stride (Any): Description.
-            dilation (Any): Description.
-            dropout (float): Description.
-            norm_layer (Any): Description.
-        """
         super().__init__(
             input_dim,
             ReLUKANConv3DLayer,
@@ -1239,22 +937,6 @@ class BottleNeckSelfReLUKANtention1D(SelfKANtentionND):
         norm_layer=nn.LayerNorm,
         **norm_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_dim (Any): Description.
-            inner_projection (Any): Description.
-            kernel_size (Any): Description.
-            g (Any): Description.
-            k (Any): Description.
-            train_ab (Any): Description.
-            groups (Any): Description.
-            padding (Any): Description.
-            stride (Any): Description.
-            dilation (Any): Description.
-            dropout (float): Description.
-            norm_layer (Any): Description.
-        """
         super().__init__(
             input_dim,
             BottleNeckReLUKANConv1DLayer,
@@ -1292,22 +974,6 @@ class BottleNeckSelfReLUKANtention2D(SelfKANtentionND):
         norm_layer=LayerNorm2d,
         **norm_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_dim (Any): Description.
-            inner_projection (Any): Description.
-            kernel_size (Any): Description.
-            g (Any): Description.
-            k (Any): Description.
-            train_ab (Any): Description.
-            groups (Any): Description.
-            padding (Any): Description.
-            stride (Any): Description.
-            dilation (Any): Description.
-            dropout (float): Description.
-            norm_layer (Any): Description.
-        """
         super().__init__(
             input_dim,
             BottleNeckReLUKANConv2DLayer,
@@ -1345,22 +1011,6 @@ class BottleNeckSelfReLUKANtention3D(SelfKANtentionND):
         norm_layer=nn.LayerNorm,
         **norm_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_dim (Any): Description.
-            inner_projection (Any): Description.
-            kernel_size (Any): Description.
-            g (Any): Description.
-            k (Any): Description.
-            train_ab (Any): Description.
-            groups (Any): Description.
-            padding (Any): Description.
-            stride (Any): Description.
-            dilation (Any): Description.
-            dropout (float): Description.
-            norm_layer (Any): Description.
-        """
         super().__init__(
             input_dim,
             BottleNeckReLUKANConv3DLayer,
@@ -1403,27 +1053,6 @@ class KANFocalModulationND(nn.Module):
         dropout: float = 0.0,
         **kwargs,
     ):
-        """__init__.
-
-        Args:
-            dim (int): Description.
-            conv_kan_layer (type[nn.Module]): Description.
-            focal_norm_layer (dict): Description.
-            focal_window (int): Description.
-            focal_level (int): Description.
-            focal_factor (int): Description.
-            use_postln_in_modulation (bool): Description.
-            normalize_modulator (bool): Description.
-            full_kan (bool): Description.
-            grid_size (int): Description.
-            spline_order (int): Description.
-            degree (int): Description.
-            g (int): Description.
-            k (int): Description.
-            train_ab (bool): Description.
-            grid_range (list[float] | None): Description.
-            dropout (float): Description.
-        """
         super().__init__()
 
         self.dim = dim
@@ -1553,9 +1182,8 @@ class KANFocalModulationND(nn.Module):
             )
 
     def forward(self, x):
-        """Args:
+        """
         x: input features with shape of (B, C, H, W)
-
         """
         channels = x.shape[1]
 
@@ -1607,20 +1235,6 @@ class BottleNeckKAGNFocalModulation1D(KANFocalModulationND):
         norm_layer=nn.LayerNorm,
         **norm_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_dim (Any): Description.
-            focal_window (Any): Description.
-            focal_level (Any): Description.
-            focal_factor (Any): Description.
-            use_postln_in_modulation (Any): Description.
-            normalize_modulator (Any): Description.
-            full_kan (bool): Description.
-            degree (Any): Description.
-            dropout (float): Description.
-            norm_layer (Any): Description.
-        """
         focal_norm_layer = {"layer": norm_layer, "params": norm_kwargs}
 
         super().__init__(
@@ -1657,20 +1271,6 @@ class BottleNeckKAGNFocalModulation2D(KANFocalModulationND):
         norm_layer=LayerNorm2d,
         **norm_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_dim (Any): Description.
-            focal_window (Any): Description.
-            focal_level (Any): Description.
-            focal_factor (Any): Description.
-            use_postln_in_modulation (Any): Description.
-            normalize_modulator (Any): Description.
-            full_kan (bool): Description.
-            degree (Any): Description.
-            dropout (float): Description.
-            norm_layer (Any): Description.
-        """
         focal_norm_layer = {"layer": norm_layer, "params": norm_kwargs}
         super().__init__(
             input_dim,
@@ -1706,20 +1306,6 @@ class BottleNeckKAGNFocalModulation3D(KANFocalModulationND):
         norm_layer=nn.LayerNorm,
         **norm_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_dim (Any): Description.
-            focal_window (Any): Description.
-            focal_level (Any): Description.
-            focal_factor (Any): Description.
-            use_postln_in_modulation (Any): Description.
-            normalize_modulator (Any): Description.
-            full_kan (bool): Description.
-            degree (Any): Description.
-            dropout (float): Description.
-            norm_layer (Any): Description.
-        """
         focal_norm_layer = {"layer": norm_layer, "params": norm_kwargs}
 
         super().__init__(
@@ -1756,20 +1342,6 @@ class KAGNFocalModulation1D(KANFocalModulationND):
         norm_layer=nn.LayerNorm,
         **norm_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_dim (Any): Description.
-            focal_window (Any): Description.
-            focal_level (Any): Description.
-            focal_factor (Any): Description.
-            use_postln_in_modulation (Any): Description.
-            normalize_modulator (Any): Description.
-            full_kan (bool): Description.
-            degree (Any): Description.
-            dropout (float): Description.
-            norm_layer (Any): Description.
-        """
         focal_norm_layer = {"layer": norm_layer, "params": norm_kwargs}
 
         super().__init__(
@@ -1806,20 +1378,6 @@ class KAGNFocalModulation2D(KANFocalModulationND):
         norm_layer=LayerNorm2d,
         **norm_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_dim (Any): Description.
-            focal_window (Any): Description.
-            focal_level (Any): Description.
-            focal_factor (Any): Description.
-            use_postln_in_modulation (Any): Description.
-            normalize_modulator (Any): Description.
-            full_kan (bool): Description.
-            degree (Any): Description.
-            dropout (float): Description.
-            norm_layer (Any): Description.
-        """
         focal_norm_layer = {"layer": norm_layer, "params": norm_kwargs}
         super().__init__(
             input_dim,
@@ -1855,20 +1413,6 @@ class KAGNFocalModulation3D(KANFocalModulationND):
         norm_layer=nn.LayerNorm,
         **norm_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_dim (Any): Description.
-            focal_window (Any): Description.
-            focal_level (Any): Description.
-            focal_factor (Any): Description.
-            use_postln_in_modulation (Any): Description.
-            normalize_modulator (Any): Description.
-            full_kan (bool): Description.
-            degree (Any): Description.
-            dropout (float): Description.
-            norm_layer (Any): Description.
-        """
         focal_norm_layer = {"layer": norm_layer, "params": norm_kwargs}
 
         super().__init__(

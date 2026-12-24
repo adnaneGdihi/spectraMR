@@ -6,14 +6,15 @@ from __future__ import annotations
 import pytest
 import torch
 
-import spectramr.infrastructure.physics.degradations.slice2d.fields as fields
-from spectramr.infrastructure.physics.degradations import degrade_iq_ghost, degrade_susceptibility
-from spectramr.infrastructure.physics.degradations.slice2d.motion import _apply_pe_line_shift
-from spectramr.infrastructure.physics.digital_twin_simulator import (
-    simulate_chemical_shift,
-    simulate_gradient_nonlinearity,
-    simulate_rigid_motion_kspace,
+from spectramr.infrastructure.physics.degradations import (
+    degrade_iq_ghost,
+    degrade_sudden_motion,
 )
+from spectramr.infrastructure.physics.digital_twin.image_geometry import (
+    simulate_gradient_nonlinearity,
+)
+from spectramr.infrastructure.physics.digital_twin.kspace_phase import simulate_chemical_shift
+from spectramr.infrastructure.physics.digital_twin.motion import simulate_rigid_motion_kspace
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
 
 
@@ -23,10 +24,13 @@ def _img(n: int, b: int = 1) -> torch.Tensor:
 
 
 @pytest.mark.parametrize("n", [64, 65])
-def test_pe_line_shift_by_an_integer_is_a_roll(n: int) -> None:
+def test_sudden_motion_shifts_the_upper_lines_by_an_integer_roll(n: int) -> None:
     x = _img(n)
-    out = _apply_pe_line_shift(x, torch.full((n,), 7.0))
-    assert torch.allclose(out, torch.roll(x, 7, dims=-1), atol=1e-5)
+    out = fft2c(degrade_sudden_motion(x, 1.0, seed=0, max_shift_px=7.0))
+    upper = n // 2
+    assert torch.allclose(out[..., :upper, :], fft2c(x)[..., :upper, :], atol=1e-4)
+    rolled = fft2c(torch.roll(x, 7, dims=-1))
+    assert torch.allclose(out[..., upper:, :], rolled[..., upper:, :], atol=1e-4)
 
 
 @pytest.mark.parametrize("n", [64, 65])
@@ -34,25 +38,6 @@ def test_chemical_shift_moves_fat_by_exactly_the_declared_pixels(n: int) -> None
     x = _img(n)
     k = simulate_chemical_shift(fft2c(x), (n, n), shift_pixels=7.0, fat_fraction=1.0)
     assert torch.allclose(ifft2c(k), torch.roll(x, 7, dims=-1), atol=1e-5)
-
-
-@pytest.mark.parametrize("n", [64, 65, 128])
-def test_susceptibility_field_has_no_discarded_imaginary_part(
-    n: int, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The dipole kernel must be Hermitian on the fft2c grid; on an even linspace grid
-    the imaginary part dropped by ``.real`` was ~half the real part."""
-    ratios: list[float] = []
-    orig = fields.ifft2c
-
-    def spy(k: torch.Tensor) -> torch.Tensor:
-        out = orig(k)
-        ratios.append((out.imag.norm() / out.real.norm()).item())
-        return out
-
-    monkeypatch.setattr(fields, "ifft2c", spy)
-    degrade_susceptibility(_img(n), 1.0, seed=1)
-    assert ratios[0] < 1e-5
 
 
 def test_rigid_motion_sample_does_not_depend_on_batch_size() -> None:

@@ -40,12 +40,6 @@ class SliceGapPerception(nn.Module):
         embed_dim: int = 256,
         temperature: float = 0.07,
     ):
-        """__init__.
-
-        Args:
-            embed_dim (int): Description.
-            temperature (float): Description.
-        """
         super().__init__()
         self.temperature = temperature
 
@@ -149,13 +143,6 @@ class CycleDiffusionBlock(nn.Module):
         base_channels: int = 64,
         channel_mults: tuple[int, ...] = (1, 2, 4, 8),
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            base_channels (int): Description.
-            channel_mults (tuple[int, ...]): Description.
-        """
         super().__init__()
 
         # Time embedding
@@ -229,22 +216,7 @@ class CycleDiffusionBlock(nn.Module):
             domain: 0=LF, 1=HF target domain
 
         Returns:
-            Predicted noise or x0
-
-        forward method for CycleDiffusionBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            domain (int): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Predicted noise or x0"""
         B = x.shape[0]
 
         # Embeddings
@@ -300,17 +272,7 @@ class CSSdiffGenerator(nn.Module, IGenerator):
         base_channels: int = 64,
         timesteps: int = 1000,
         enable_sgp: bool = True,
-        **kwargs,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            base_channels (int): Description.
-            timesteps (int): Description.
-            enable_sgp (bool): Description.
-        """
         super().__init__()
 
         self.in_channels = in_channels
@@ -503,21 +465,7 @@ class CSSdiffGenerator(nn.Module, IGenerator):
             condition: Optional conditioning input
 
         Returns:
-            Enhanced image or loss dict
-
-        forward method for CSSdiffGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            condition (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Enhanced image or loss dict"""
         if self.training:
             # Training mode: expect x to be LF, condition to be HF
             x_hf = condition if condition is not None else x

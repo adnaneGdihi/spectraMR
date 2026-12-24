@@ -91,3 +91,21 @@ def test_quadratic_form_is_real_and_positive(small_cov):
     q = cov.quadratic_form(v)
     assert q.shape == (2,)
     assert torch.all(q > 0)
+
+
+def test_the_nll_builds_the_capacitance_once(small_cov, monkeypatch):
+    from spectramr.models.losses.complex.structured_gaussian_nll import StructuredGaussianNLL
+
+    cov, _, c, h, w = small_cov
+    v = torch.randn(2, c, h, w, dtype=DT)
+    want = (cov.quadratic_form(v) + cov.logdet()).mean()
+    builds = []
+    real = StructuredCovariance._apply_solve_diag_cols
+    monkeypatch.setattr(
+        StructuredCovariance,
+        "_apply_solve_diag_cols",
+        lambda self, u: builds.append(1) or real(self, u),
+    )
+    got = StructuredGaussianNLL(eps=0.0)(v, cov.rho, cov.u)
+    assert len(builds) == 1
+    assert torch.allclose(got, want, rtol=1e-12)

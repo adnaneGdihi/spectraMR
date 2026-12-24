@@ -13,14 +13,11 @@ from __future__ import annotations
 
 import pytest
 import torch
-import torchio as tio
 
-from spectramr.data.transforms.intensity_augmentation import (
-    RandomBrightness,
-    RandomContrast,
-    RandomMotionBlur,
-    RandomRicianNoise,
-)
+import spectramr.data.plane as tio
+from spectramr.data.plane.project.intensity_augmentation import RandomBrightness, RandomContrast, RandomMotionBlur, RandomRicianNoise
+
+pytestmark = pytest.mark.usefixtures("plane_draws")
 
 # TorchIO layout is [C, W, H, D]; a 2-D slice is stored with D == 1.
 SHAPE_2D = (1, 16, 16, 1)
@@ -83,7 +80,7 @@ class TestRandomContrast:
 
 class TestRandomRicianNoise:
     def test_zero_level_is_a_no_op(self) -> None:
-        """``RicianNoise`` short-circuits at 0, so the image must be untouched."""
+        """``AbsoluteSigmaRicianNoise`` short-circuits at 0, so the image must be untouched."""
         subject = _subject(SHAPE_3D)
         before = subject.image.data.clone()
         after = RandomRicianNoise(0.0)(subject).image.data

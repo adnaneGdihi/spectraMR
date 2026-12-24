@@ -190,3 +190,20 @@ def test_the_wrapped_diffusion_models_weights_reach_parameters(method):
     assert "reconstructor" in dict(model.named_children())
     assert sum(1 for _ in model.parameters()) == expected
     assert all(k.startswith("reconstructor.") for k in model.state_dict())
+
+
+def test_a_key_the_method_does_not_read_raises():
+    with pytest.raises(ValueError, match="does not read"):
+        ReconstructionWithDiffusionPrior(method="red", diffusion_model=MagicMock(), eta=0.2)
+
+
+def test_pnp_forwards_each_key_to_the_child_that_names_it():
+    recon = ReconstructionWithDiffusionPrior(
+        method="pnp",
+        diffusion_model=MagicMock(),
+        noise_scheduler=MagicMock(),
+        forward_operator=MagicMock(),
+        num_inference_steps=7,
+        num_iterations=3,
+    )
+    assert recon.reconstructor.num_iterations == 3

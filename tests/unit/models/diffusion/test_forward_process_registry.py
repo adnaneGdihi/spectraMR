@@ -55,7 +55,7 @@ def test_an_empty_registry_is_rebuilt_from_this_module_alone() -> None:
 
 def test_an_unknown_name_raises_and_names_the_alternatives() -> None:
     """No silent fallback to Cartesian acquisition (non-negotiable 3)."""
-    with pytest.raises(ValueError, match="Unknown kspace_process_type"):
+    with pytest.raises(ValueError, match="Unknown process type"):
         reg.build_forward_process("no_such_acquisition")
 
 
@@ -79,3 +79,42 @@ def test_build_returns_the_registered_class() -> None:
         schedule_kwargs={"acceleration_range": [1.0, 2.0, 4.0, 16.0]},
     )
     assert type(process).__name__ == "NonCartesianSpokeProcess"
+
+
+def test_an_off_grid_process_takes_the_matrix_and_log_state() -> None:
+    kw = reg.off_grid_forced_kwargs("golden_angle_spokes", {"im_size": 32}, kspace_log_scaled=True)
+    assert kw == {"im_size": (32, 32), "kspace_log_scaled": True}
+    assert reg.off_grid_forced_kwargs("cartesian_mask", {"im_size": 32}, kspace_log_scaled=True) == {}
+    with pytest.raises(ValueError, match="needs"):
+        reg.off_grid_forced_kwargs("golden_angle_spokes", {}, kspace_log_scaled=False)
+
+
+@pytest.mark.parametrize(
+    ("process", "knob"),
+    [
+        ("golden_angle_spokes", "num_spokes"),
+        ("golden_angle_spokes", "least_squares_iterations"),
+        ("golden_angle_spiral", "num_interleaves"),
+        ("golden_angle_spiral", "least_squares_iterations"),
+        ("cartesian_mask", "forward_noise_sigma"),
+    ],
+)
+def test_each_process_declares_its_own_knobs_and_refuses_another_processes(process, knob) -> None:
+    model = reg.process_params_model(process)
+    assert knob in model.model_fields
+    assert "max_acceleration" not in model.model_fields
+    with pytest.raises(ValueError):
+        model.model_validate({"not_a_knob": 1})
+
+
+def test_a_cartesian_process_refuses_an_off_grid_knob() -> None:
+    with pytest.raises(ValueError):
+        reg.process_params_model("cartesian_mask").model_validate({"num_spokes": 8})
+
+
+def test_the_forced_keys_cover_everything_the_undersampling_resolver_returns() -> None:
+    from spectramr.models.diffusion.forward_process_params import PROCESS_FORCED
+    from spectramr.models.diffusion.kspace_process import resolve_undersampling_kwargs
+
+    resolved = resolve_undersampling_kwargs({}, {"mask_direction": "phase"}, phase_encode_axis=-1)
+    assert set(resolved) <= PROCESS_FORCED

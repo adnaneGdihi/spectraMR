@@ -21,12 +21,23 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import weakref
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
-from spectramr.infrastructure.training.backward_guard import ensure_backward_ready
+from spectramr.core.step0_probe import notify_closure_observers
+from spectramr.infrastructure.training.accumulation_owner import (
+    executor_accumulation,
+    is_accumulation_boundary,
+    policy_owns_accumulation,
+    starts_accumulation_window,
+)
+from spectramr.infrastructure.training.backward_guard import (
+    ensure_backward_ready,
+    refuse_warmup_dead_objective,
+)
 from spectramr.infrastructure.training.memory_context_managers import (
     gpu_memory_monitor,
     memory_cleanup_context,
@@ -35,6 +46,9 @@ from spectramr.infrastructure.training.nonfinite_monitor import (
     NonFiniteMonitor,
     guard_nonfinite_loss,
 )
+
+if TYPE_CHECKING:  # pragma: no cover
+    from spectramr.models.losses.weights import LossWeightTable
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +126,9 @@ class StepExecutor:
         # Attached by the training loop for its run; None keeps the guard's
         # synchronous raise for every other caller.
         self.nonfinite_monitor: NonFiniteMonitor | None = None
+        # Attached by the training loop: the first step refuses a warm-up with no objective.
+        self.warmup_table: LossWeightTable | None = None
+        self._first_step: int | None = None
 
         # Capability negotiation, read once. Polymorphism on an injected object,
         # NOT a backend name test -- an engine-owned backend (DeepSpeed) divides
@@ -136,16 +153,14 @@ class StepExecutor:
         executor) is constructed, so the flags have to be re-derived when the
         real policy finally arrives.
         """
-        self._policy_owns_accumulation = (
-            getattr(self.amp_policy, "owns_gradient_accumulation", False) is True
-        )
+        self._policy_owns_accumulation = policy_owns_accumulation(self.amp_policy)
         self._policy_owns_zero_grad = getattr(self.amp_policy, "owns_zero_grad", False) is True
         self._policy_owns_lr_scheduler = (
             getattr(self.amp_policy, "owns_lr_scheduler", False) is True
         )
-        self.gradient_accumulation_steps = (
-            1 if self._policy_owns_accumulation else self.requested_gradient_accumulation_steps
-        )
+        plan = executor_accumulation(self.requested_gradient_accumulation_steps, self.amp_policy)
+        self.gradient_accumulation_steps = plan.steps
+        self._divides_loss = plan.divides_loss
 
     def adopt_step_policy(self, policy: Any) -> None:
         """Install the parallel strategy's step policy and re-negotiate.
@@ -205,6 +220,16 @@ class StepExecutor:
         # accumulation divide and before ``scaler.scale()``, because both are
         # multiplies that give a leaf a ``grad_fn`` and hide it (#1952).
         ensure_backward_ready(loss, name=name, global_step=global_step)
+        if self._first_step is None:
+            self._first_step = global_step
+        if self.warmup_table is not None and global_step == self._first_step:
+            refuse_warmup_dead_objective(
+                loss, self.warmup_table, name=name, global_step=global_step
+            )
+
+    def is_step_boundary(self, global_step: int) -> bool:
+        """Whether the micro-batch at ``global_step`` ends an accumulation cycle and steps."""
+        return is_accumulation_boundary(global_step, self.gradient_accumulation_steps)
 
     def execute_step(
         self,
@@ -232,13 +257,32 @@ class StepExecutor:
             step_configs = [step_configs]
 
         losses_record: dict[str, torch.Tensor] = {}
+        optimizer_ids = [id(c.get("optimizer")) for c in step_configs]
+        stepped = [
+            i
+            for c, i in zip(step_configs, optimizer_ids, strict=True)
+            if c.get("optimizer") is not None
+        ]
+        repeats_an_optimizer = len(set(stepped)) < len(stepped)
+        if repeats_an_optimizer and self.gradient_accumulation_steps > 1:
+            # Each repeat would step at the boundary on a different set of micro-batches.
+            raise ValueError(
+                "One iteration steps the same optimizer more than once (e.g. "
+                "losses.gan.disc_updates >= 2), which has no defined meaning with "
+                f"gradient_accumulation_steps={self.gradient_accumulation_steps}. Use "
+                "losses.gan.disc_updates: 1 or gradient_accumulation_steps: 1."
+            )
 
         for idx, config in enumerate(step_configs):
             optimizer = config["optimizer"]
             closure = config["closure"]
             model = config.get("model")
             name = config.get("name", f"step_{idx}")
-            is_last_config = idx == len(step_configs) - 1
+            # The scaler's update is deferred across configs, except before a later config
+            # unscales the same optimizer again, which GradScaler refuses after step().
+            defer_scaler_update = idx < len(step_configs) - 1 and (
+                optimizer_ids[idx] not in optimizer_ids[idx + 1 :]
+            )
 
             # F-OPT-NONE-LOUD / 2026-05-20 — a None optimizer here used
             # to crash with the cryptic ``AttributeError: 'NoneType'
@@ -264,8 +308,8 @@ class StepExecutor:
             # unless the policy zeroes them inside its own step, in which case
             # doing it here as well discards the accumulation the engine is
             # mid-way through building.
-            if not self._policy_owns_zero_grad and (
-                global_step % self.gradient_accumulation_steps == 0
+            if not self._policy_owns_zero_grad and starts_accumulation_window(
+                global_step, self.gradient_accumulation_steps
             ):
                 optimizer.zero_grad(set_to_none=True)
 
@@ -273,7 +317,7 @@ class StepExecutor:
             # forward: DDP arms its reducer (prepare_for_backward) when the forward runs,
             # so a ``no_sync`` entered only around backward() is too late and every
             # micro-batch still all-reduces.
-            perform_step = (global_step + 1) % self.gradient_accumulation_steps == 0
+            perform_step = self.is_step_boundary(global_step)
 
             # 2. Forward pass & loss inside AMP context.
             with contextlib.ExitStack() as stack:
@@ -301,6 +345,12 @@ class StepExecutor:
                 if isinstance(loss, tuple):
                     loss = loss[0]
 
+            # Outside autocast and before the accumulation divide (gradient_conflict.py).
+            notify_closure_observers(
+                name=name, model=model, loss=loss, scaler=self.amp_helper.scaler,
+                global_step=global_step,
+            )  # fmt: skip
+
             # Record loss for metrics before scaling
             if loss is not None:
                 # Pre-backward finite guard; the rule lives on the policy so a
@@ -310,16 +360,12 @@ class StepExecutor:
                 losses_record[f"{name}_loss"] = loss.detach()
 
                 # Handle Gradient Accumulation scaling
-                if self.gradient_accumulation_steps > 1:
+                if self._divides_loss:
                     loss = loss / self.gradient_accumulation_steps
 
                 # 3. Backward & Step via AMP policy
-                clip_fn = self._make_clip_fn(clip_and_log_fn, model, epoch, global_step, name)
+                clip_fn = self._make_clip_fn(clip_and_log_fn, model, epoch, global_step, name, optimizer)
 
-                # Defer scaler.update() until all configs are done to avoid
-                # 'unscale_() already called' when multiple configs share
-                # the same GradScaler.
-                #
                 # `no_sync` on the non-boundary micro-batches suppresses DDP's
                 # per-micro-batch gradient all-reduce. Numerically identical
                 # (averaging is linear, so reducing N times and reducing once
@@ -339,7 +385,7 @@ class StepExecutor:
                         scaler=self.amp_helper.scaler,
                         perform_step=perform_step,
                         gradient_clipping_fn=clip_fn,
-                        skip_scaler_update=not is_last_config,
+                        skip_scaler_update=defer_scaler_update,
                     )
 
         return losses_record
@@ -351,15 +397,48 @@ class StepExecutor:
         epoch: int,
         global_step: int,
         name: str,
+        optimizer: Any = None,
     ) -> Callable | None:
         """Build a gradient-clipping closure (avoids B023)."""
         if clip_and_log_fn is not None and model is not None:
 
             def _clip(m: Any) -> None:
+                # The model keeps its TP/PP-aware global clip; the optimizer's other
+                # parameters are clipped by the same max_norm as their own group.
                 clip_and_log_fn(m, epoch, global_step, model_name=name)
+                extra = _extra_params(m, optimizer)
+                if extra is not None:
+                    clip_and_log_fn(extra, epoch, global_step, model_name=f"{name}.extra")
 
             return _clip
         return None
+
+
+_EXTRA_PARAMS: weakref.WeakKeyDictionary[Any, dict[int, tuple[int, Any]]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _extra_params(model: Any, optimizer: Any) -> Any:
+    """A holder of the parameters ``optimizer`` steps beyond ``model``'s, or ``None``.
+
+    A step whose optimizer also owns other models (CycleGAN's two generators) must clip
+    their gradients too. Built once per (optimizer, model) and rebuilt only if the
+    optimizer's parameter count changes, so no list is assembled per step.
+    """
+    groups = getattr(optimizer, "param_groups", None)
+    if not groups:
+        return None
+    count = sum(len(g["params"]) for g in groups)
+    per_model = _EXTRA_PARAMS.setdefault(optimizer, {})
+    cached = per_model.get(id(model))
+    if cached is not None and cached[0] == count:
+        return cached[1]
+    owned = {id(p) for p in model.parameters()}
+    extra = [p for g in groups for p in g["params"] if id(p) not in owned]
+    holder = torch.nn.ParameterList(extra) if extra else None
+    per_model[id(model)] = (count, holder)
+    return holder
 
 
 __all__ = ["OptimizationStepConfig", "StepExecutor"]

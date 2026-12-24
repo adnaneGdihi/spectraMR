@@ -36,12 +36,16 @@ def _div(px: torch.Tensor, py: torch.Tensor) -> torch.Tensor:
 
     The forward gradient lives in the subspace ``{p : p[..., -1]=0}`` (its last column/row are
     the padding zeros). Zeroing that boundary here makes ``<grad u, p> = <u, -div p>`` hold for
-    ARBITRARY ``p`` (verified to ~1e-6), not only gradient-fields. Inside the ROF loop ``p`` is
-    already a gradient-field, so this is a no-op on the decomposition — it only guarantees the
-    operator is a genuine adjoint pair.
+    ARBITRARY ``p`` (verified to ~1e-6), not only gradient-fields. The ROF loop's ``p`` is already
+    a gradient-field, so it calls :func:`_div_grad_field` without the zeroing.
     """
     px = F.pad(px[:, :, :, :-1], (0, 1))  # force px[..., -1] = 0 (the gradient-field boundary)
     py = F.pad(py[:, :, :-1, :], (0, 0, 0, 1))  # force py[..., -1, :] = 0
+    return _div_grad_field(px, py)
+
+
+def _div_grad_field(px: torch.Tensor, py: torch.Tensor) -> torch.Tensor:
+    """:func:`_div` for a ``p`` whose last column/row are already zero."""
     dx = px - F.pad(px[:, :, :, :-1], (1, 0))
     dy = py - F.pad(py[:, :, :-1, :], (0, 0, 1, 0))
     return dx + dy
@@ -72,7 +76,7 @@ def rof_cartoon(
     for _ in range(n_iter):
         gx, gy = _grad_fwd(u)
         norm = torch.sqrt(gx**2 + gy**2 + grad_eps**2).clamp_min(norm_floor)
-        div = _div(gx / norm, gy / norm)
+        div = _div_grad_field(gx / norm, gy / norm)
         u = u - step * ((u - f) - tv_weight * div)
     return u
 

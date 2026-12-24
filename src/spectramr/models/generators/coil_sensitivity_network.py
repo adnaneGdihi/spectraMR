@@ -34,7 +34,6 @@ class CoilSensitivityNetwork(nn.Module, IGenerator):
         dropout: float = 0.0,
         normalization: str = "instance",  # Instance norm is common in MRI
         activation: str = "leaky",
-        **kwargs,
     ):
         """Initialize Coil Sensitivity Network.
 
@@ -71,56 +70,19 @@ class CoilSensitivityNetwork(nn.Module, IGenerator):
             x: Input tensor [N, C, H, W]
 
         Returns:
-            Estimated sensitivity maps [N, C_out, H, W]
-
-        forward method for CoilSensitivityNetwork.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Estimated sensitivity maps [N, C_out, H, W]"""
         # Ensure input is normalized if needed, though usually handled by data loader
         return self.generator(x)
 
     def generate(self, x: torch.Tensor) -> torch.Tensor:
-        """generate.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         return self.forward(x)
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         return self.generator.get_output_shape(input_shape)
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return self.generator.get_parameter_count()
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "coil_sensitivity_network"

@@ -28,22 +28,11 @@ class ModelCreationError(Exception):
     """Exception raised when model creation fails."""
 
     def __init__(self, message: str, code: FallbackCode | None = None):
-        """__init__.
-
-        Args:
-            message (str): Description.
-            code (FallbackCode | None): Description.
-        """
         super().__init__(message)
         self.code = code
         self.message = message
 
     def __str__(self) -> str:
-        """__str__.
-
-        Returns:
-            str: Description.
-        """
         if self.code:
             return f"{self.code.value}: {self.message}"
         return self.message

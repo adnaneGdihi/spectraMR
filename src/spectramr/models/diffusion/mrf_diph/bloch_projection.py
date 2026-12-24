@@ -43,15 +43,6 @@ class BlochProjector(nn.Module):
         smooth_matching: bool = True,
         temperature: float = 0.1,
     ):
-        """__init__.
-
-        Args:
-            dictionary (BlochDictionary): Description.
-            bloch_sim (Optional[DifferentiableBlochSimulator]): Description.
-            sequence_type (str): Description.
-            smooth_matching (bool): Description.
-            temperature (float): Description.
-        """
         super().__init__()
 
         self.dictionary = dictionary
@@ -77,23 +68,7 @@ class BlochProjector(nn.Module):
 
         Returns:
             projected_signal: Physically valid signal [B, 1, H, W]
-            tissue_maps: Estimated tissue parameters [B, 3, H, W]
-
-        forward method for BlochProjector.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            signal (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            TR (float): Expected input tensor.
-            TE (float): Expected input tensor.
-            alpha (float): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            tissue_maps: Estimated tissue parameters [B, 3, H, W]"""
         # Step 1: Dictionary matching to estimate tissue parameters
         if self.smooth_matching:
             tissue_maps = self.dictionary.match_soft(signal, TR, TE, alpha, self.temperature)
@@ -155,13 +130,6 @@ class BlendedProjector(nn.Module):
         lambda_physics: float = 0.5,
         learnable: bool = False,
     ):
-        """__init__.
-
-        Args:
-            projector (BlochProjector): Description.
-            lambda_physics (float): Description.
-            learnable (bool): Description.
-        """
         super().__init__()
 
         self.projector = projector
@@ -175,11 +143,6 @@ class BlendedProjector(nn.Module):
 
     @property
     def lambda_physics(self) -> torch.Tensor:
-        """lambda_physics.
-
-        Returns:
-            torch.Tensor: Description.
-        """
         if self.learnable:
             return torch.sigmoid(self._lambda_logit)
         return self._lambda_physics
@@ -200,23 +163,7 @@ class BlendedProjector(nn.Module):
             alpha: Flip angle in degrees
 
         Returns:
-            Blended signal [B, 1, H, W]
-
-        forward method for BlendedProjector.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            signal (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            TR (float): Expected input tensor.
-            TE (float): Expected input tensor.
-            alpha (float): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Blended signal [B, 1, H, W]"""
         projected_signal = self.projector.project(signal, TR, TE, alpha)
 
         lam = self.lambda_physics

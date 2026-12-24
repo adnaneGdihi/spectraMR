@@ -102,6 +102,5 @@ class TestSPAMMGrid:
             im_size=(64, 64), spatial_freq_x=8.0, spatial_freq_y=8.0, notch_radius=2
         )
         mask = notch.get_loss_mask()
-        # Center of notch at (32+8, 32+8) = (40, 40) should be 0
-        assert mask[40, 40] == 0.0
-
+        # Tag peaks sit 2*f bins from centre (the injector's FOV is 2 units wide): (32+16, 32+16).
+        assert mask[48, 48] == 0.0

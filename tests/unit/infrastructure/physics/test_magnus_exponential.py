@@ -12,10 +12,13 @@ times instead of ``2^s`` times, so for ``s ≥ 2`` it computed
 
 from __future__ import annotations
 
+import pytest
 import torch
 
 from spectramr.infrastructure.physics.magnus_exponential import (
     LinearOperator,
+    bch_two_term,
+    commutator,
     expm_multiply,
 )
 
@@ -62,3 +65,33 @@ def test_squaring_and_no_squaring_agree_for_moderate_norm() -> None:
     )
     exact = torch.exp(diag) * x
     assert (y_scaled - exact).abs().max() / exact.abs().max() < 1e-4
+
+
+@pytest.mark.parametrize(("order", "calls"), [(1, 1), (2, 2), (3, 4)])
+def test_bch_two_term_shares_the_repeated_applications(order: int, calls: int) -> None:
+    torch.manual_seed(0)
+    counts = {"x": 0, "y": 0}
+
+    def matrix_operator(name: str) -> LinearOperator:
+        a = torch.randn(5, 5, dtype=torch.complex128)
+
+        def apply(m: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+            counts[name] += 1
+            return v @ m.mT
+
+        return LinearOperator(lambda v: apply(a, v), lambda v: apply(a.mH, v), name=name)
+
+    x, y = matrix_operator("x"), matrix_operator("y")
+    want = x + y
+    if order >= 2:
+        want = want + commutator(x, y).scaled(0.5)
+    if order >= 3:
+        nested = commutator(x, commutator(x, y)) + commutator(y, commutator(y, x))
+        want = want + nested.scaled(1.0 / 12.0)
+    z = bch_two_term(x, y, order)
+    v = torch.randn(3, 5, dtype=torch.complex128)
+    for got, ref in ((z.apply, want.apply), (z.adjoint, want.adjoint)):
+        counts.update(x=0, y=0)
+        out = got(v)
+        assert counts == {"x": calls, "y": calls}
+        assert torch.allclose(out, ref(v), rtol=1e-12, atol=1e-12)

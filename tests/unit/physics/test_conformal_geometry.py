@@ -105,6 +105,69 @@ def test_beltrami_solver_zero_mu_is_identity() -> None:
     assert torch.allclose(phi, z, atol=1e-6)
 
 
+def _reference_solve(mu: torch.Tensor, max_iter: int, tol: float) -> tuple[torch.Tensor, int]:
+    """The fixed point written plainly on ``h``: four FFTs per iteration, all in the graph."""
+    n_h, n_w = mu.shape[-2:]
+    ys, xs = torch.linspace(-1, 1, n_h), torch.linspace(-1, 1, n_w)
+    y, x = torch.meshgrid(ys, xs, indexing="ij")
+    k_y, k_x = torch.meshgrid(
+        torch.fft.fftfreq(n_h, d=2.0 / n_h) * (2 * torch.pi),
+        torch.fft.fftfreq(n_w, d=2.0 / n_w) * (2 * torch.pi),
+        indexing="ij",
+    )
+    s_z, s_zbar = 0.5 * (k_y + 1j * k_x), 0.5 * (-k_y + 1j * k_x)
+    inv = torch.zeros_like(s_zbar)
+    inv[s_zbar.abs() > 1e-12] = s_zbar[s_zbar.abs() > 1e-12].reciprocal()
+    h = torch.zeros_like(mu)
+    it = 0
+    for _ in range(max_iter):
+        it += 1
+        dz_h = torch.fft.ifft2(s_z * torch.fft.fft2(h))
+        h_new = torch.fft.ifft2(inv * torch.fft.fft2(mu * (1.0 + dz_h)))
+        gap = float((h_new - h).detach().abs().mean())
+        h = h_new
+        if gap < tol:
+            break
+    return (x + 1j * y) + h, it
+
+
+@pytest.mark.parametrize(("amp", "size"), [(0.02, (32, 32)), (0.3, (33, 48)), (3.0, (16, 64))])
+def test_beltrami_solver_matches_the_plain_fixed_point(amp: float, size: tuple[int, int]) -> None:
+    torch.manual_seed(0)
+    raw = (torch.randn(2, *size, dtype=torch.complex64) * amp).requires_grad_()
+    mu = enforce_beltrami_constraint(raw, k_max=0.9)
+    weight = torch.rand(size)
+    want, iterations = _reference_solve(mu, 15, 1e-3)
+    got = LinearBeltramiSolver(max_iter=15, tol=1e-3)(mu)
+    assert got.iterations == iterations
+    assert torch.allclose(got.phi, want, atol=1e-5)
+    (g_want,) = torch.autograd.grad((want.abs() ** 2 * weight).sum(), raw, retain_graph=True)
+    (g_got,) = torch.autograd.grad((got.phi.abs() ** 2 * weight).sum(), raw)
+    assert (g_got - g_want).norm() < 1e-5 * g_want.norm()
+
+
+def test_beltrami_solver_runs_three_ffts_per_iteration(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+    for name in ("fft2", "ifft2"):
+        real = getattr(torch.fft, name)
+        monkeypatch.setattr(
+            torch.fft, name, lambda *a, _r=real, _n=name, **k: (calls.append(_n), _r(*a, **k))[1]
+        )
+    mu = 0.3 * torch.ones(1, 16, 16, dtype=torch.complex64) * torch.rand(1, 16, 16)
+    out = LinearBeltramiSolver(max_iter=15, tol=1e-3)(mu)
+    assert out.iterations > 1
+    assert len(calls) == 3 * out.iterations - 1
+
+
+def test_beltrami_solver_trains_after_a_solve_under_inference_mode() -> None:
+    """The cached grid must not be an inference tensor, which backward refuses."""
+    solver = LinearBeltramiSolver(max_iter=5, tol=1e-3)
+    mu = 0.2 * torch.rand(1, 14, 18) + 0j
+    with torch.inference_mode():
+        solver(mu)
+    solver(mu.clone().requires_grad_()).phi.abs().sum().backward()
+
+
 def test_teichmuller_geodesic_hits_endpoints() -> None:
     mu0 = torch.full((1, 4, 4), 0.1 + 0.0j, dtype=torch.complex64)
     mu1 = torch.full((1, 4, 4), 0.5 + 0.2j, dtype=torch.complex64)

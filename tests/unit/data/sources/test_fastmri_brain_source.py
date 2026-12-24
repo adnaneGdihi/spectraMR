@@ -168,7 +168,7 @@ class TestTheAXT1PrefixTrap:
             acquisition_from_filename("file_brain_AXT2FLAIR_201_6002717.h5")
 
     def test_the_error_type_is_owned_by_the_contrast_grid(self) -> None:
-        from spectramr.data.datasets import contrast_grid
+        from spectramr.data.index import contrast_grid
 
         assert ContrastMismatchError is contrast_grid.ContrastMismatchError
 

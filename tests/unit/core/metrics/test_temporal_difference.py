@@ -30,7 +30,6 @@ def test_metrics_compute_list_reaches_the_metric() -> None:
 
 
 def test_registered_lower_is_better() -> None:
-    assert MetricsRegistry.is_registered("inter_frame_nrmse")
     assert TemporalDifferenceNRMSE().higher_is_better is False
 
 

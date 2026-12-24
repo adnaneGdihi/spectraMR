@@ -35,10 +35,12 @@ import math
 import torch
 from torch import nn
 
+from spectramr.models.initialization import kan_layer
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
 
 
+@kan_layer
 class KANLayer(nn.Module):
     """Kolmogorov-Arnold Network Layer
 
@@ -52,14 +54,6 @@ class KANLayer(nn.Module):
         degree: int = 3,
         grid_size: int = 5,
     ):
-        """__init__.
-
-        Args:
-            input_dim (int): Description.
-            output_dim (int): Description.
-            degree (int): Description.
-            grid_size (int): Description.
-        """
         super().__init__()
         self.input_dim = input_dim
         self.output_dim = output_dim
@@ -139,20 +133,7 @@ class KANLayer(nn.Module):
             x: Input tensor of shape (batch_size, input_dim)
 
         Returns:
-            Output tensor of shape (batch_size, output_dim)
-
-        forward method for KANLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Output tensor of shape (batch_size, output_dim)"""
         basis = self.b_spline_basis(x)  # (batch_size, input_dim, num_basis)
         # Apply coefficients: (output_dim, input_dim, num_basis) * (batch_size,
         # input_dim, num_basis)
@@ -173,14 +154,6 @@ class KANEncoder(nn.Module):
         hidden_dims: tuple[int, ...] = (32, 64, 128),
         kan_hidden_dim: int = 64,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            latent_dim (int): Description.
-            hidden_dims (tuple[int, ...]): Description.
-            kan_hidden_dim (int): Description.
-        """
         super().__init__()
 
         # Convolutional encoder
@@ -224,20 +197,7 @@ class KANEncoder(nn.Module):
             x: Input tensor of shape (batch_size, in_channels, H, W)
 
         Returns:
-            Tuple of (mu, logvar) tensors, each of shape (batch_size, latent_dim)
-
-        forward method for KANEncoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Tuple of (mu, logvar) tensors, each of shape (batch_size, latent_dim)"""
         # Convolutional encoding
         for layer in self.encoder_layers:
             x = layer(x)
@@ -271,14 +231,6 @@ class KANDecoder(nn.Module):
         hidden_dims: tuple[int, ...] = (128, 64, 32),
         kan_hidden_dim: int = 64,
     ):
-        """__init__.
-
-        Args:
-            latent_dim (int): Description.
-            out_channels (int): Description.
-            hidden_dims (tuple[int, ...]): Description.
-            kan_hidden_dim (int): Description.
-        """
         super().__init__()
 
         # KAN layers for latent processing
@@ -337,20 +289,7 @@ class KANDecoder(nn.Module):
             z: Latent tensor of shape (batch_size, latent_dim)
 
         Returns:
-            Reconstructed tensor of shape (batch_size, out_channels, H, W)
-
-        forward method for KANDecoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            z (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Reconstructed tensor of shape (batch_size, out_channels, H, W)"""
         # KAN processing
         x = self.kan_decoder(z)
 
@@ -399,18 +338,7 @@ class KANVAEGenerator(nn.Module, IGenerator):
         kl_weight: float = 0.001,
         hidden_dims: tuple[int, ...] = (32, 64, 128),
         kan_hidden_dim: int = 64,
-        **kwargs,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            latent_dim (int): Description.
-            kl_weight (float): Description.
-            hidden_dims (tuple[int, ...]): Description.
-            kan_hidden_dim (int): Description.
-        """
         super().__init__()
 
         self.in_channels = in_channels
@@ -433,8 +361,7 @@ class KANVAEGenerator(nn.Module, IGenerator):
             kan_hidden_dim=kan_hidden_dim,
         )
 
-        # Initialize weights - handled by centralized weight initialization
-        # self.apply(self._init_weights)
+        # The layers keep PyTorch's default initialisation.
         self._last_aux: dict[str, torch.Tensor] | None = None
 
     def _init_weights(self, module: nn.Module):
@@ -470,20 +397,7 @@ class KANVAEGenerator(nn.Module, IGenerator):
             x: Input tensor of shape (batch_size, in_channels, H, W)
 
         Returns:
-            Reconstructed tensor of shape (batch_size, out_channels, H, W)
-
-        forward method for KANVAEGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Reconstructed tensor of shape (batch_size, out_channels, H, W)"""
         # Encode
         mu, logvar = self.encoder(x)
 
@@ -606,7 +520,6 @@ def create_kan_vae_generator(
     out_channels: int = 1,
     latent_dim: int = 128,
     kl_weight: float = 0.001,
-    **kwargs,
 ) -> KANVAEGenerator:
     """Factory function for creating KAN VAE generator.
 
@@ -615,7 +528,6 @@ def create_kan_vae_generator(
         out_channels: Number of output channels
         latent_dim: Dimension of latent space
         kl_weight: Weight for KL divergence loss
-        **kwargs: Additional arguments
 
     Returns:
         KANVAEGenerator instance
@@ -626,5 +538,4 @@ def create_kan_vae_generator(
         out_channels=out_channels,
         latent_dim=latent_dim,
         kl_weight=kl_weight,
-        **kwargs,
     )

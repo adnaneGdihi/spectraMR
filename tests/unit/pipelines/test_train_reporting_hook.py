@@ -1,11 +1,15 @@
 import inspect
 
-from spectramr.pipelines import train
+from spectramr.infrastructure.reporting import run_hook
+from spectramr.pipelines import training as train
+from spectramr.pipelines.training.pipeline import environment
+from spectramr.pipelines.training.pipeline import finalise
+from spectramr.pipelines.training.pipeline import observers
 from tests.utils.config_block_stub import block_stub
 
 
 def test_maybe_run_reporting_threads_style_and_formats():
-    src = inspect.getsource(train._maybe_run_reporting)
+    src = inspect.getsource(run_hook.maybe_run_reporting)
     assert "style=" in src
     assert "formats=" in src
     assert "dpi=" in src
@@ -20,7 +24,7 @@ def test_build_report_case_recorder_returns_none_when_disabled():
         reporting = _Rep()
     class _Strat:
         pass
-    assert train._build_report_case_recorder(_Cfg(), _Strat()) is None
+    assert observers._build_report_case_recorder(_Cfg(), _Strat()) is None
 
 
 def test_build_report_case_recorder_attaches_when_enabled():
@@ -38,7 +42,7 @@ def test_build_report_case_recorder_attaches_when_enabled():
     class _Strat:
         pass
     strat = _Strat()
-    rec = train._build_report_case_recorder(_Cfg(), strat)
+    rec = observers._build_report_case_recorder(_Cfg(), strat)
     assert rec is not None
     assert getattr(strat, "_report_case_recorder", None) is rec
     assert rec.n_cases == 4
@@ -47,27 +51,27 @@ def test_build_report_case_recorder_attaches_when_enabled():
 def test_maybe_run_reporting_threads_panel_labels():
     import inspect
 
-    src = inspect.getsource(train._maybe_run_reporting)
+    src = inspect.getsource(run_hook.maybe_run_reporting)
     assert "panel_labels=" in src
 
 
 def test_maybe_run_reporting_threads_tikz():
     """The reporting.tikz knob must reach generate_report (pitfall #15:
     an advertised knob is read + passed through in the same change)."""
-    src = inspect.getsource(train._maybe_run_reporting)
+    src = inspect.getsource(run_hook.maybe_run_reporting)
     assert "tikz=" in src
 
 
 def test_maybe_run_reporting_threads_qc_and_html_knobs():
     """The qc_figures / html_report knobs must reach generate_report."""
-    src = inspect.getsource(train._maybe_run_reporting)
+    src = inspect.getsource(run_hook.maybe_run_reporting)
     assert "qc_figures=" in src
     assert "html_report=" in src
 
 
 def test_maybe_run_reporting_threads_interactive_knob():
     """The interactive knob must reach generate_report (pitfall #15)."""
-    src = inspect.getsource(train._maybe_run_reporting)
+    src = inspect.getsource(run_hook.maybe_run_reporting)
     assert "interactive=" in src
 
 
@@ -86,7 +90,7 @@ def test_build_report_case_recorder_threads_record_volumes():
         validation = block_stub("validation", primary_metric="psnr")
         logging = block_stub("logging", save_report_cases=True)
     strat = type("_S", (), {})()
-    rec = train._build_report_case_recorder(_Cfg(), strat)
+    rec = observers._build_report_case_recorder(_Cfg(), strat)
     assert rec is not None and rec.record_volumes is True
 
 
@@ -95,7 +99,7 @@ def test_build_per_case_sink_none_when_disabled():
         enabled = False
     class _Cfg:
         reporting = _Rep()
-    assert train._build_per_case_metric_sink(_Cfg(), object()) is None
+    assert observers._build_per_case_metric_sink(_Cfg(), object()) is None
 
 
 def test_build_per_case_sink_none_when_knob_off():
@@ -104,7 +108,7 @@ def test_build_per_case_sink_none_when_knob_off():
         per_call_metrics = False
     class _Cfg:
         reporting = _Rep()
-    assert train._build_per_case_metric_sink(_Cfg(), object()) is None
+    assert observers._build_per_case_metric_sink(_Cfg(), object()) is None
 
 
 def test_build_per_case_sink_attaches_when_enabled():
@@ -116,7 +120,7 @@ def test_build_per_case_sink_attaches_when_enabled():
     class _Strat:
         pass
     strat = _Strat()
-    sink = train._build_per_case_metric_sink(_Cfg(), strat)
+    sink = observers._build_per_case_metric_sink(_Cfg(), strat)
     assert sink is not None and sink.enabled is True
     assert getattr(strat, "_per_case_metric_sink", None) is sink
 
@@ -147,7 +151,7 @@ class TestRunSummaryIsOnDiskBeforeTheHookDraws:
             "logging": {},
             "checkpoint": {},
             "losses": {
-                "output_domain": "image",
+                "policy": {"output_domain": "image"},
                 "image_losses": [{"name": "l1", "weight": 1.0}],
             },
             "training": {
@@ -183,7 +187,7 @@ class TestRunSummaryIsOnDiskBeforeTheHookDraws:
     ) -> None:
         from pathlib import Path
 
-        import spectramr.pipelines.training_loop as training_loop_mod
+        import spectramr.pipelines.training.loop.runner as training_loop_mod
         from spectramr.config.settings import TrainingSettings
 
         cfg = TrainingSettings.settings_from_dict(self._config_dict(tmp_path))
@@ -198,7 +202,7 @@ class TestRunSummaryIsOnDiskBeforeTheHookDraws:
             seen["run_dir"] = Path(run_dir)
             seen["existed"] = (Path(run_dir) / "run_summary.json").exists()
 
-        monkeypatch.setattr(train, "_maybe_run_reporting", _spy)
+        monkeypatch.setattr(finalise, "maybe_run_reporting", _spy)
         monkeypatch.setattr(
             training_loop_mod,
             "_execute_training_loop",
@@ -236,15 +240,15 @@ class TestOnlyRankZeroWritesTheEndOfRunArtifacts(
     """
 
     def _fired(self, monkeypatch, tmp_path, *, rank_zero: bool) -> bool:
-        import spectramr.pipelines.training_loop as training_loop_mod
+        import spectramr.pipelines.training.loop.runner as training_loop_mod
         from spectramr.config.settings import TrainingSettings
 
         cfg = TrainingSettings.settings_from_dict(self._config_dict(tmp_path))
         env = self._env(cfg)
 
         calls: list[int] = []
-        monkeypatch.setattr(train, "_maybe_run_reporting", lambda *a, **k: calls.append(1))
-        monkeypatch.setattr(train, "is_rank_zero", lambda _cfg: rank_zero)
+        monkeypatch.setattr(finalise, "maybe_run_reporting", lambda *a, **k: calls.append(1))
+        monkeypatch.setattr(environment, "is_rank_zero", lambda _cfg: rank_zero)
         monkeypatch.setattr(
             training_loop_mod,
             "_execute_training_loop",

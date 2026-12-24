@@ -48,20 +48,19 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from spectramr.infrastructure.physics.radial_bands import band_counts, radial_bins
+from spectramr.infrastructure.physics.radial_bands import (
+    band_counts,
+    band_reduce,
+    radial_bins,
+)
 from spectramr.models.blocks.attention_domains import (
     complex_to_interleaved,
     interleaved_to_complex,
 )
+from spectramr.models.blocks.radial_band_tokens_defaults import DEFAULT_MAX_LOG_SCALE
+from spectramr.models.initialization import mark_init_protected
 
-__all__ = ["DEFAULT_MAX_LOG_SCALE", "RadialBandTokens"]
-
-#: Per-site bound on ``|log m|``; it compounds across up-steps, hence not A's 1.6.
-DEFAULT_MAX_LOG_SCALE = 0.40
-
-#: ``DEFAULT_MAX_LOG_SCALE`` times the cohort's up-step count -- the network-level
-#: ceiling the default is chosen to hit, pinned by a test so it cannot drift.
-COMPOUNDED_LOG_CEILING = 1.6
+__all__ = ["RadialBandTokens"]
 
 
 class RadialBandTokens(nn.Module):
@@ -133,6 +132,7 @@ class RadialBandTokens(nn.Module):
         for head in self.write_heads:
             nn.init.zeros_(head.weight)
             nn.init.zeros_(head.bias)
+            mark_init_protected(head, "zero write head: every scale starts at 1")
 
         self._grid_cache: dict[tuple, tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]] = {}
         self._rung_checked: set[torch.device] = set()
@@ -245,10 +245,7 @@ class RadialBandTokens(nn.Module):
         # population band_counts measured. float32 because an fp16 scatter over
         # ~1e5 terms loses accuracy log1p then bakes into the query.
         amplitude = complex_features.abs().mean(dim=1)
-        masked = (amplitude * inside).reshape(batch, -1).float()
-        pooled = torch.zeros(batch, n_level, device=masked.device, dtype=masked.dtype).index_add_(
-            1, index.reshape(-1), masked
-        )
+        pooled = band_reduce(amplitude, index, inside, n_level)
         pooled = torch.log1p((pooled / counts.clamp_min(1.0)).clamp_min(0.0))
         # Centred, so the query is blind to the global level ComplexRMSNorm
         # renormalises away and sees only the shape this block can act on.

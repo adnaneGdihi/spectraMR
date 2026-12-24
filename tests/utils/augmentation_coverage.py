@@ -22,10 +22,9 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-import torchio as tio
-
 from spectramr.config.schemas.augmentation import AugmentationConfigSchema
-from spectramr.data.transforms.augmentation_factory import TorchIOAugmentationFactory
+from spectramr.data import plane as tio
+from spectramr.data.chain.augmentation_factory import TorchIOAugmentationFactory
 
 BuildFn = Callable[[AugmentationConfigSchema, str], "tio.Compose | None"]
 
@@ -33,8 +32,6 @@ BuildFn = Callable[[AugmentationConfigSchema, str], "tio.Compose | None"]
 #: is a documented decision, not an omission, and ``NOT_PER_SAMPLE`` is audited
 #: for staleness by the suites that import it.
 NOT_PER_SAMPLE: dict[str, str] = {
-    "enable_mixup": "batch-level op; needs two samples, not a tio.Transform",
-    "enable_cutmix": "batch-level op; needs two samples, not a tio.Transform",
     "enable_kspace_undersampling_augmentation": (
         "deferred to the physics lane: must route through fft_ops.fft2c "
         "(non-negotiable 2) and must be reported applied-vs-declared in the "

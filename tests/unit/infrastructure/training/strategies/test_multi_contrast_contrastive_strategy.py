@@ -364,3 +364,25 @@ def test_the_masked_loss_does_not_sync_the_gpu() -> None:
         s._info_nce(za, zb, 0.07, 0, s._same_subject(subj, 0))
     finally:
         torch.cuda.set_sync_debug_mode("default")
+
+
+def test_an_empty_loss_stack_is_the_declared_design() -> None:
+    # InfoNCE is computed inline, so LossBuilder.validate() must not refuse the arm
+    # once its declared image loss is disabled.
+    from spectramr.infrastructure.training.strategies.loss_folding import declares_inline_objective
+    from spectramr.infrastructure.training.strategies.multi_contrast_contrastive_strategy import (
+        MultiContrastContrastiveStrategy,
+    )
+
+    assert declares_inline_objective(MultiContrastContrastiveStrategy)
+
+
+def test_cross_subject_validation_masks_the_local_block_under_two_ranks(monkeypatch) -> None:
+    """Validation logits are local [B, B]; the same-subject mask must not be all-gathered to [B, 2B]."""
+    monkeypatch.setattr(
+        MultiContrastContrastiveStrategy, "_ddp_gather", staticmethod(lambda z: torch.cat([z, z + 1]))
+    )
+    s = _make_strategy(block=_block(use_momentum=False), generator=_ProjEncoder())
+    s._negative_sampling = "cross_subject"
+    out = s.validation_step(None, None, batch_data=_views_batch(4, (0, 0, 1, 1)))
+    assert torch.isfinite(out["infonce"])

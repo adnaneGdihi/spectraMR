@@ -33,13 +33,6 @@ class MultimodalEncoder(nn.Module):
         latent_dim: int = 32,
         dropout_prob: float = 0.0,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            latent_dim (int): Description.
-            dropout_prob (float): Description.
-        """
         super().__init__()
         self.dropout_prob = dropout_prob
         # Use StandardUNet as the encoder backbone
@@ -56,21 +49,7 @@ class MultimodalEncoder(nn.Module):
             training: Whether in training mode (for modality dropout)
 
         Returns:
-            Latent representation [B, latent_dim, H, W]
-
-        forward method for MultimodalEncoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            training (bool): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Latent representation [B, latent_dim, H, W]"""
         if training and self.dropout_prob > 0 and x.shape[1] > 1:
             # Independent channel dropout (PADNet-style modality dropout)
             # Each channel has dropout_prob chance of being zeroed
@@ -107,15 +86,6 @@ class PaDNet(nn.Module, IGenerator):
         diffusion_timesteps: int = 1000,
         q_map_channels: int = 3,  # T1, T2, PD
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            latent_dim (int): Description.
-            diffusion_timesteps (int): Description.
-            q_map_channels (int): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -146,31 +116,14 @@ class PaDNet(nn.Module, IGenerator):
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "PaDNet"
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return sum(p.numel() for p in self.encoder.parameters()) + sum(
             p.numel() for p in self.diffusion_model.parameters()
         )
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         return input_shape
 
     def forward(
@@ -194,22 +147,7 @@ class PaDNet(nn.Module, IGenerator):
 
         Returns:
             - Training: Predicted noise [B, 3, H, W]
-            - Inference: Synthesized image [B, 1, H, W]
-
-        forward method for PaDNet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            timesteps (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            context (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            - Inference: Synthesized image [B, 1, H, W]"""
         if timesteps is not None:
             # Training Mode
             if context is None:
@@ -326,15 +264,6 @@ class PaDNet(nn.Module, IGenerator):
         # 2. Sample from diffusion model (Reverse Process)
         # Wrapper for DDIMSampler to match signature
         def model_wrapper(x, t, cond=None):
-            """model_wrapper.
-
-            Args:
-                x (Any): Description.
-                t (Any): Description.
-                cond (Any): Description.
-            Returns:
-                Any: Description.
-            """
             if cond is None:
                 raise ValueError("Condition required for PaDNet sampling")
             # Concatenate noisy input and latent code

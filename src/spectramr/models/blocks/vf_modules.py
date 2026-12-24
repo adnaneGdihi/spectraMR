@@ -76,20 +76,7 @@ class NeuralPSFEstimator(nn.Module):
             marker_crop: Cropped marker region ``[B, 1, crop_H, crop_W]``.
 
         Returns:
-            Estimated PSF ``[B, 1, kH, kW]`` (non-negative, sums to 1).
-
-        forward method for NeuralPSFEstimator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            marker_crop (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Estimated PSF ``[B, 1, kH, kW]`` (non-negative, sums to 1)."""
         B = marker_crop.shape[0]
         flat = marker_crop.reshape(B, -1)
         raw = self.mlp(flat)  # [B, kH*kW]
@@ -133,21 +120,7 @@ class NoiseVarianceEstimator(nn.Module):
             marker_mask: Binary mask ``[1, 1, H, W]`` for uniform marker ROI.
 
         Returns:
-            Noise variance ``[B]`` (one per batch element).
-
-        forward method for NoiseVarianceEstimator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            image (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            marker_mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Noise variance ``[B]`` (one per batch element)."""
         B = image.shape[0]
         mask_flat = marker_mask.flatten().bool()
 
@@ -221,22 +194,7 @@ class MarkerMetaAdapter(nn.Module):
             marker_prior: Known ideal marker ``[1, 1, H, W]``.
 
         Returns:
-            Corrected image ``[B, C, H, W]``.
-
-        forward method for MarkerMetaAdapter.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            corrupted_image (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            marker_mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            marker_prior (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Corrected image ``[B, C, H, W]``."""
         # Extract marker region
         corrupted_marker = corrupted_image * marker_mask
 
@@ -450,21 +408,7 @@ class MarkerDictionaryLearner(nn.Module):
             artifact_mask: Boolean ``[num_atoms]`` marking artifact atoms.
 
         Returns:
-            Cleaned image ``[B, 1, H, W]``.
-
-        forward method for MarkerDictionaryLearner.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            image (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            artifact_mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Cleaned image ``[B, 1, H, W]``."""
         B, C, H, W = image.shape
         p = self.patch_size
         nH, nW = H // p, W // p
@@ -558,21 +502,7 @@ class SpatiotemporalMarkerAttention(nn.Module):
                 or flattened ``[B, T]``.
 
         Returns:
-            Noise-subtracted anatomy ``[B, 1, H, W]``.
-
-        forward method for SpatiotemporalMarkerAttention.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            anatomy_frame (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            marker_temporal (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Noise-subtracted anatomy ``[B, 1, H, W]``."""
         B, _, H, W = anatomy_frame.shape
 
         # Spatial features from anatomy

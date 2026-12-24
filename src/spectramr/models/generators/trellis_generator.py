@@ -34,36 +34,11 @@ class ReshapeTransform(nn.Module):
         input_shape: tuple[int, ...],
         output_shape: tuple[int, ...],
     ):
-        """__init__.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-            output_shape (tuple[int, ...]): Description.
-        """
         super().__init__()
         self.input_shape = input_shape
         self.output_shape = output_shape
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for ReshapeTransform.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return x.view(x.shape[0], *self.output_shape)
 
 
@@ -104,7 +79,6 @@ class TRELLISGenerator(IGenerator, nn.Module):
         num_stages: int = 3,  # Number of refinement stages
         renderer_type: str = "volume",  # "gaussian", "mesh", or "volume"
         num_gaussians: int = 8192,  # Number of Gaussian primitives for splatting
-        **kwargs: Any,
     ):
         """Initialize TRELLIS generator.
 
@@ -543,13 +517,6 @@ class TransformerBlock(nn.Module):
     """Simplified transformer block for TRELLIS backbone."""
 
     def __init__(self, dim: int, num_heads: int, mlp_ratio: float = 4.0):
-        """__init__.
-
-        Args:
-            dim (int): Description.
-            num_heads (int): Description.
-            mlp_ratio (float): Description.
-        """
         super().__init__()
         self.norm1 = nn.LayerNorm(dim)
         self.attn = nn.MultiheadAttention(dim, num_heads, batch_first=True)
@@ -562,25 +529,6 @@ class TransformerBlock(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # Self-attention
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for TransformerBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = x + self.attn(self.norm1(x), self.norm1(x), self.norm1(x))[0]
         # MLP
         x = x + self.mlp(self.norm2(x))

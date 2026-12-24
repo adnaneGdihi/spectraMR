@@ -12,29 +12,32 @@ import textwrap
 import torch
 
 from spectramr.config.settings import TrainingSettings
-from spectramr.data.collation.strategies import FlowCollateStrategy
-from spectramr.data.datasets.flow_sample import REQUIRED_FLOW_KEYS
+from spectramr.data.plane.collation.default import FlowCollateStrategy
+from spectramr.data.plane.loader import SubjectsLoader
 from spectramr.infrastructure.builders.directors.data_pipeline_director import (
     DataPipelineDirector,
 )
 from spectramr.infrastructure.training.validation_rows import expand_depth
+from tests.utils.flow_contract import REQUIRED_FLOW_KEYS
 
 GRID_X = 8
 
 
-def _settings(tmp_path) -> TrainingSettings:
+def _settings(tmp_path, run: str = "{seed: 3}") -> TrainingSettings:
     cfg = tmp_path / "flow.yaml"
     cfg.write_text(
         textwrap.dedent(f"""
         config_version: '1.0'
         workflow: {{regime: mri_flow, task: reconstruction}}
+        run: {run}
         model: {{model_type: standard_unet, in_channels: 1, out_channels: 1}}
         training: {{training_mode: reconstruction, epochs: 1}}
-        optimization: {{optimizer_type: adam, learning_rate: 0.001}}
-        logging: {{log_dir: {tmp_path}/logs, tensorboard_enabled: false}}
+        optimization: {{optimizer: {{type: adam, learning_rate: 0.001}}}}
+        logging: {{sinks: {{dir: {tmp_path}/logs}}, tensorboard_enabled: false}}
         data:
           dataset_type: flow_synthetic
-          batch_size: 2
+          loader:
+            batch_size: 2
           phase_contrast: {{enabled: true, venc: 1.5}}
           flow_synthetic:
             enabled: true
@@ -62,7 +65,7 @@ def test_the_director_serves_flow_slices_in_subject_order(tmp_path) -> None:
         num_workers=0, pin_memory=False
     )
     for loader in (train_loader, val_loader):
-        assert isinstance(loader.collate_fn.__self__, FlowCollateStrategy)
+        assert isinstance(loader.collate_fn.collate.__self__, FlowCollateStrategy)
 
     _assert_flow_batch(next(iter(train_loader)))
 
@@ -82,3 +85,54 @@ def test_a_flow_batch_passes_the_test_split_depth_expansion_unchanged(tmp_path) 
     batch = next(iter(val_loader))
     (out,) = list(expand_depth([batch]))
     assert out is batch
+
+
+def _first_batch(tmp_path, run: str) -> dict:
+    loader, _ = DataPipelineDirector(_settings(tmp_path, run)).build_dataloaders(
+        num_workers=0, pin_memory=False
+    )
+    return next(iter(loader))
+
+
+def test_the_director_batches_follow_the_named_seed_streams(tmp_path) -> None:
+    base = _first_batch(tmp_path, "{seed: 3}")
+    again = _first_batch(tmp_path, "{seed: 3}")
+    torch.testing.assert_close(again["target"], base["target"])
+    # run.seeds.mask and run.seeds.split address other streams: the loader is untouched.
+    for other in ("{seed: 3, seeds: {mask: 9}}", "{seed: 3, seeds: {split: 7}}"):
+        torch.testing.assert_close(_first_batch(tmp_path, other)["target"], base["target"])
+    pinned = _first_batch(tmp_path, "{seed: 3, seeds: {flow_synthetic: 5}}")
+    assert not torch.equal(pinned["target"], base["target"])
+
+
+def test_val_only_builds_no_train_loader(tmp_path) -> None:
+    train_loader, val_loader = DataPipelineDirector(_settings(tmp_path)).build_dataloaders(
+        num_workers=0, pin_memory=False, persistent_workers=False, val_only=True
+    )
+
+    assert train_loader is None
+    assert isinstance(val_loader, SubjectsLoader)
+    assert val_loader.draw_role == "val"
+    _assert_flow_batch(next(iter(val_loader)))
+
+
+def test_train_only_builds_no_val_loader(tmp_path) -> None:
+    train_loader, val_loader = DataPipelineDirector(_settings(tmp_path)).build_dataloaders(
+        num_workers=0, pin_memory=False, persistent_workers=False, train_only=True
+    )
+
+    assert val_loader is None
+    assert isinstance(train_loader, SubjectsLoader)
+    assert train_loader.draw_role == "train"
+    _assert_flow_batch(next(iter(train_loader)))
+
+
+def test_build_stamps_the_loader_plan_into_provenance(tmp_path) -> None:
+    director = DataPipelineDirector(_settings(tmp_path))
+    director.build_dataloaders(
+        num_workers=0, pin_memory=False, persistent_workers=False, train_only=True
+    )
+    plan = director.split_provenance.loader_plan
+    assert plan["route"] == "flow_synthetic"
+    assert plan["sampler"]["plain_loader"] is True
+    assert len(plan["digest"]) == 64

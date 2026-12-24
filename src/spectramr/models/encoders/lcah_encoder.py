@@ -26,6 +26,8 @@ not declare ``supports_contrast_conditioning`` (#1938).
 
 from __future__ import annotations
 
+from itertools import pairwise
+
 import torch
 import torch.nn as nn
 from torch.nn.utils.parametrizations import spectral_norm as _spectral_norm
@@ -57,7 +59,9 @@ class LCAHEncoder(nn.Module):
         hidden_channels: Target feature width (also the FiLM channel count).
         out_channels: Output feature channels.
         hyper_hidden: Hypernetwork hidden width.
-        spectral_norm: Spectral-normalise both networks (required for the
+        hyper_layers: Number of linear layers in the hypernetwork (1 maps the
+            acquisition vector straight to the FiLM parameters).
+        use_spectral_norm: Spectral-normalise both networks (required for the
             certificate to be valid).
     """
 
@@ -68,23 +72,29 @@ class LCAHEncoder(nn.Module):
         hidden_channels: int = 16,
         out_channels: int = 1,
         hyper_hidden: int = 32,
+        hyper_layers: int = 2,
         *,
-        spectral_norm: bool = True,
+        use_spectral_norm: bool = True,
     ) -> None:
         super().__init__()
-        self.spectral_norm = bool(spectral_norm)
+        if hyper_layers < 1:
+            raise ValueError(f"hyper_layers={hyper_layers} must be >= 1")
+        self.spectral_norm = bool(use_spectral_norm)
+        self.hyper_layers = int(hyper_layers)
 
-        self.hypernet = nn.Sequential(
-            _maybe_sn(nn.Linear(acq_dim, hyper_hidden), spectral_norm),
-            nn.ReLU(),
-            _maybe_sn(nn.Linear(hyper_hidden, 2 * hidden_channels), spectral_norm),
-        )
+        widths = [acq_dim, *([hyper_hidden] * (self.hyper_layers - 1)), 2 * hidden_channels]
+        layers: list[nn.Module] = []
+        for i, (w_in, w_out) in enumerate(pairwise(widths)):
+            if i:
+                layers.append(nn.ReLU())
+            layers.append(_maybe_sn(nn.Linear(w_in, w_out), use_spectral_norm))
+        self.hypernet = nn.Sequential(*layers)
         self.target_pre = _maybe_sn(
-            nn.Conv2d(in_channels, hidden_channels, 3, padding=1), spectral_norm
+            nn.Conv2d(in_channels, hidden_channels, 3, padding=1), use_spectral_norm
         )
         self.target_post = nn.Sequential(
             nn.ReLU(),
-            _maybe_sn(nn.Conv2d(hidden_channels, out_channels, 3, padding=1), spectral_norm),
+            _maybe_sn(nn.Conv2d(hidden_channels, out_channels, 3, padding=1), use_spectral_norm),
         )
 
     def forward(self, x: torch.Tensor, acquisition: torch.Tensor) -> torch.Tensor:

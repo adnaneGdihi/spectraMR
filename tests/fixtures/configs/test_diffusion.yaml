@@ -5,16 +5,20 @@ checkpoint:
   save_interval: 10
 config_version: '5.0'
 data:
-  batch_size: 2
   dataset_type: synthetic
-  num_workers: 0
-  patch_size:
-  - 64
-  - 64
-  - 1
+  loader:
+    batch_size: 2
+    num_workers: 0
+  sampling:
+    patch_size:
+    - 64
+    - 64
+    - 1
 logging:
-  log_dir: ./tests/output/diffusion
-  log_interval: 1
+  sinks:
+    dir: ./tests/output/diffusion
+  intervals:
+    log: 1
 loss:
   diffusion:
     noise_schedule: linear
@@ -38,15 +42,17 @@ model:
   out_channels: 1
   spatial_dims: 2
 objectives:
-  
+
   diffusion:
     noise_schedule: linear
     prediction_type: epsilon
     timesteps: 10
 optimization:
-  learning_rate: 0.0001
-  optimizer_type: adamw
-  use_amp: false
+  optimizer:
+    type: adamw
+    learning_rate: 0.0001
+  precision:
+    enabled: false
 task: reconstruction
 training:
   device: cpu
@@ -58,8 +64,9 @@ training:
 training_mode: diffusion
 validation:
   enabled: true
-  eval_interval: 2
 
+  schedule:
+    interval_steps: 2
 workflow:
   regime: mri_structural
   task: reconstruction

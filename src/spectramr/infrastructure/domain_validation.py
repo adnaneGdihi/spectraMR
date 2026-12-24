@@ -43,35 +43,12 @@ def _loss_domain_of(loss_name: str) -> tuple[str | None, bool, bool]:
     from spectramr.models.losses.registry import LossRegistry, get_loss_capabilities
 
     canonical = _normalize_loss_name(loss_name)
-    registered = canonical in LossRegistry.list_available() or canonical in getattr(
-        LossRegistry, "_aliases", {}
-    )
+    registered = canonical in LossRegistry.list_available()
     caps = get_loss_capabilities(canonical)
     if caps is None:
         return None, False, registered
     domain = getattr(caps.domain, "value", caps.domain)
     return domain, bool(caps.domain_agnostic), registered
-
-
-# Normalize aliases to canonical names
-LOSS_ALIASES = {
-    "mae": "l1",
-    "mean_absolute_error": "l1",
-    "mse": "l2",
-    "mean_squared_error": "l2",
-    "bce": "l1",
-    "cross_entropy": "l1",
-    "gan_standard": "l1",
-    "gan_vanilla": "l1",
-    "lsgan": "l1",
-    "r1_regularization": "l1",
-    "gan_bce": "l1",
-    "contrastive": "l1",
-    "domain_adversarial": "l1",
-    "deep_supervision": "l1",
-    "modality_swap": "l1",
-    "uncertainty": "l1",
-}
 
 
 @dataclass
@@ -96,9 +73,8 @@ class DomainValidationResult:
 
 
 def _normalize_loss_name(loss_name: str) -> str:
-    """Normalize loss name to canonical form via aliases."""
-    canonical = loss_name.lower()
-    return LOSS_ALIASES.get(canonical, canonical)
+    """Lower-case ``loss_name``; the loss registry owns alias resolution."""
+    return loss_name.lower()
 
 
 def validate_loss_domains(config: LossConfigSchema, input_domain: str) -> DomainValidationResult:
@@ -147,11 +123,6 @@ def validate_loss_domains(config: LossConfigSchema, input_domain: str) -> Domain
         """ConfigShim class."""
 
         def __init__(self, loss_config):
-            """__init__.
-
-            Args:
-                loss_config (Any): Description.
-            """
             self.losses = loss_config
             self.objectives = None
             self.training = None
@@ -168,7 +139,7 @@ def validate_loss_domains(config: LossConfigSchema, input_domain: str) -> Domain
         return result
 
     # Check each enabled loss against input domain
-    for loss_name, weight in enabled_losses.items():
+    for loss_name in enabled_losses:
         loss_domain, is_agnostic, is_registered = _loss_domain_of(loss_name)
 
         if loss_domain is None:

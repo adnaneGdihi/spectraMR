@@ -8,7 +8,6 @@ Also proves the back-compat glob path is unchanged when ``index_path`` is absent
 """
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import numpy as np
@@ -17,6 +16,7 @@ import pytest
 from spectramr.config.schemas.data import BartConfigSchema
 from spectramr.data.builders.dataset_instantiator import DatasetInstantiator
 from tests.utils.data_config_stub import DataConfigStub
+from tests.utils.manifest_v1 import build_profile_manifest
 
 
 def _write_bart(directory: Path, name: str, arr: np.ndarray):
@@ -27,20 +27,9 @@ def _write_bart(directory: Path, name: str, arr: np.ndarray):
     arr.astype(np.complex64).flatten(order="F").tofile(directory / f"{name}.cfl")
 
 
-def _manifest(path: Path, data_root: Path, rels: list[str], file_type="bart"):
-    path.write_text(
-        json.dumps(
-            {
-                "manifest_version": "3.0",
-                "dataset_name": "demo",
-                "data_root": str(data_root),
-                "file_type": file_type,
-                "total_records": len(rels),
-                "records": [{"relative_path": r, "file_id": r} for r in rels],
-                "status": "downloaded",
-            }
-        )
-    )
+def _manifest(path: Path, data_root: Path) -> Path:
+    """The crate's v1 manifest of the BART tree at ``data_root`` (profile ``bart_cfl``)."""
+    return build_profile_manifest(data_root, "bart_cfl", path)
 
 
 def test_bart_dispatch_uses_manifest_when_index_path_set(tmp_path: Path):
@@ -49,9 +38,10 @@ def test_bart_dispatch_uses_manifest_when_index_path_set(tmp_path: Path):
     _write_bart(root, "scanA", arr)
     _write_bart(root, "scanB", arr)
     mf = tmp_path / "demo.json"
-    _manifest(mf, root, ["scanA", "scanB"])
+    _manifest(mf, root)
 
     cfg = DataConfigStub(
+        dataset_type="bart_kspace",
         bart=BartConfigSchema(
             enabled=True, sampling="cartesian", bart_dim_map={"readout": 0, "phase": 1, "coil": 2}
         ),
@@ -72,6 +62,7 @@ def test_bart_dispatch_glob_path_unchanged_without_index_path(tmp_path: Path):
     _write_bart(root, "g2", np.ones((4, 4, 1), dtype=np.complex64))
 
     cfg = DataConfigStub(
+        dataset_type="bart_kspace",
         bart=BartConfigSchema(
             enabled=True, sampling="cartesian", bart_dim_map={"readout": 0, "phase": 1, "coil": 2}
         ),
@@ -85,11 +76,21 @@ def test_bart_dispatch_glob_path_unchanged_without_index_path(tmp_path: Path):
 
 
 def test_bart_dispatch_unpopulated_manifest_raises(tmp_path: Path):
-    """An empty-records manifest must fail loud, not silently build nothing."""
-    mf = tmp_path / "demo.json"
-    _manifest(mf, tmp_path / "raw", [])
+    """A manifest that yields no record must fail loud, not silently build nothing.
+
+    The crate refuses to write a manifest of an empty tree, so the empty index comes from a
+    ``file_pattern`` no record matches.
+    """
+    root = tmp_path / "raw"
+    _write_bart(root, "scanA", np.ones((4, 4, 1), dtype=np.complex64))
+    mf = _manifest(tmp_path / "demo.json", root)
     cfg = DataConfigStub(
-        bart=BartConfigSchema(enabled=True, bart_dim_map={"readout": 0, "phase": 1, "coil": 2}),
+        dataset_type="bart_kspace",
+        bart=BartConfigSchema(
+            enabled=True,
+            bart_dim_map={"readout": 0, "phase": 1, "coil": 2},
+            file_pattern="no_such_scan",
+        ),
         data_root=str(tmp_path / "x"),
         validation_split=0.5,
         index_path=str(mf),

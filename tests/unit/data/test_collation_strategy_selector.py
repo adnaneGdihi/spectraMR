@@ -12,6 +12,7 @@ import pytest
 import torch
 
 from spectramr.config.schemas.collation import CollationConfigSchema
+from spectramr.config.schemas.data.collation_compatibility import COLLATION_COMPATIBILITY
 from spectramr.data.collation.strategies import ImageCollateStrategy
 from spectramr.data.collation.strategy_selector import CollationStrategySelector
 
@@ -37,7 +38,7 @@ class TestCollationStrategyAutoSelection:
         """AUTO: Multiple dataset types should auto-select 'image'"""
         config = CollationConfigSchema(strategy=None)
 
-        for dataset_type in ["kspace", "nifti", "fastmri", "image", "m4raw"]:
+        for dataset_type in ["kspace", "nifti", "image", "m4raw"]:
             strategy_name, kwargs = CollationStrategySelector.select_strategy(
                 config=config,
                 dataset_type=dataset_type,
@@ -61,29 +62,36 @@ class TestCollationStrategyAutoSelection:
         assert kwargs.get("flat_input") is True
         assert kwargs.get("target_mode") == "middle"
 
-    def test_auto_select_robust_for_unknown_type(self):
-        """AUTO: Unknown dataset_type → fallback to 'robust'"""
+    def test_auto_select_raises_for_unknown_type(self):
+        """AUTO: an unregistered dataset_type raises instead of falling back to 'robust'."""
         config = CollationConfigSchema(strategy=None)
 
-        strategy_name, kwargs = CollationStrategySelector.select_strategy(
-            config=config,
-            dataset_type="unknown_type_12345",
+        with pytest.raises(ValueError, match="unknown_type_12345"):
+            CollationStrategySelector.select_strategy(
+                config=config,
+                dataset_type="unknown_type_12345",
+                enable_slab_mode=False,
+            )
+
+    def test_auto_select_image_for_preprocessed(self):
+        """Preprocessed trees collate as images; robust would drop None samples silently."""
+        strategy_name, _ = CollationStrategySelector.select_strategy(
+            config=CollationConfigSchema(strategy=None),
+            dataset_type="preprocessed",
             enable_slab_mode=False,
+        )
+        assert strategy_name == "image"
+
+    @pytest.mark.parametrize("dataset_type", ["fmri", "m4raw_triplet"])
+    def test_auto_select_explicit_robust_for_canonical_types(self, dataset_type):
+        """Canonical types without a collate owner are named, not left to the fallback."""
+        config = CollationConfigSchema(strategy=None)
+
+        strategy_name, _ = CollationStrategySelector.select_strategy(
+            config=config, dataset_type=dataset_type, enable_slab_mode=False
         )
 
         assert strategy_name == "robust"
-
-    def test_auto_select_graph_for_graph_type(self):
-        """AUTO: dataset_type='graph' → strategy='graph'"""
-        config = CollationConfigSchema(strategy=None)
-
-        strategy_name, kwargs = CollationStrategySelector.select_strategy(
-            config=config,
-            dataset_type="graph",
-            enable_slab_mode=False,
-        )
-
-        assert strategy_name == "graph"
 
 
 class TestUserSpecifiedStrategy:
@@ -297,7 +305,7 @@ class TestCompatibilityValidation:
         }
         buildable = set(CollateStrategyFactory.STRATEGIES)
         assert literal == buildable
-        assert set(CollationStrategySelector.COMPATIBILITY_MAP) == buildable
+        assert set(COLLATION_COMPATIBILITY) == buildable
 
 
 class TestInvalidConfigurations:

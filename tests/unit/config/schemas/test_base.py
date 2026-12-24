@@ -3,8 +3,7 @@
 These assert the **seam**, not the constant. A test that restates the accepted
 set as a literal passes whether or not any gate actually consults it, which is
 the condition the constant exists to rule out. The set was three independent
-literals (``config/settings.py`` twice, ``config/schemas/training/base.py``
-once) and nothing tied them together, so each could drift while agreeing with
+literals (``config/settings.py`` twice and a schema field validator) and nothing tied them together, so each could drift while agreeing with
 itself.
 
 The three tiers introduced on 2026-08-03 have since collapsed to two.
@@ -37,7 +36,6 @@ from spectramr.config.schemas.base import (
     CANONICAL_CONFIG_VERSION,
     LEGACY_CONFIG_VERSIONS,
 )
-from spectramr.config.schemas.training.base import BaseTrainingConfigSchema
 from spectramr.config.settings import TrainingSettings
 
 #: A version no future release will take, and the one 39 *committed* YAMLs carry —
@@ -48,33 +46,11 @@ from spectramr.config.settings import TrainingSettings
 _UNSUPPORTED = "5.0"
 
 
-def _infrastructure_sections() -> dict:
-    """The blocks ``BaseTrainingConfigSchema``'s model validator demands.
-
-    Added 2026-08-03. The three gate-1 tests below constructed the schema with
-    ``config_version`` alone; that stopped working when the CRITICAL
-    INFRASTRUCTURE FIELDS validator landed, and they had been red for every
-    version — 1.0, 6.0 and 6.1 alike — so the failure was not about versions at
-    all. Supplying the blocks restores what the tests were built to assert (the
-    version gate) instead of re-asserting the infrastructure gate.
-    """
-    return {
-        "logging": {},
-        "loss_logging": {},
-        "metrics": {},
-        "early_stopping": {},
-        "ema": {},
-        "validation": {},
-        "checkpoint": {},
-        "services": {},
-    }
-
-
 def _base_sections() -> dict:
     """The always-required sections, mirroring ``tests/unit/config/test_settings.py``."""
     return {
-        "data": {"train_path": "/tmp/train", "val_path": "/tmp/val", "batch_size": 2},
-        "optimization": {"learning_rate": 1e-4},
+        "data": {"train_path": "/tmp/train", "val_path": "/tmp/val", "loader": {"batch_size": 2}},
+        "optimization": {"optimizer": {"learning_rate": 1e-4}},
         "logging": {},
         "model": {"model_type": "unet"},
     }
@@ -90,30 +66,6 @@ def test_accepted_versions_is_a_nonempty_frozenset() -> None:
 def test_unsupported_is_actually_excluded() -> None:
     """Guards this file: every rejection test below is vacuous if 5.0 is in the set."""
     assert _UNSUPPORTED not in ACCEPTED_CONFIG_VERSIONS
-
-
-# --- gate 1: the schema field validator (config/schemas/training/base.py) ---
-#
-# Driven through construction rather than by calling ``validate_config_version``
-# directly. Pydantic does not guarantee the decorated classmethod stays reachable
-# via ``getattr`` — on ``TrainingStrategyConfigSchema`` it is not — so calling it
-# by name would test an implementation detail. Construction is the path configs
-# actually take.
-
-
-@pytest.mark.parametrize("version", sorted(ACCEPTED_CONFIG_VERSIONS))
-def test_schema_gate_accepts_every_version_in_the_ssot(version: str) -> None:
-    schema = BaseTrainingConfigSchema(
-        config_version=version, **_infrastructure_sections()
-    )
-    assert schema.config_version == version
-
-
-def test_schema_gate_rejects_a_version_outside_the_ssot() -> None:
-    """No infrastructure blocks needed: the field validator runs first, so this
-    still fails on the version rather than on a missing block."""
-    with pytest.raises(ValidationError, match="Unsupported config_version"):
-        BaseTrainingConfigSchema(config_version=_UNSUPPORTED)
 
 
 # --- gate 2: TrainingSettings.settings_from_dict (config/settings.py) ---
@@ -190,20 +142,6 @@ def test_from_yaml_names_the_ssot_versions_when_config_version_is_missing(
 _INJECTED = "6.2"
 
 
-def test_schema_gate_reads_the_constant_not_a_private_literal(monkeypatch) -> None:
-    import spectramr.config.schemas.training.base as training_base
-
-    monkeypatch.setattr(
-        training_base,
-        "ACCEPTED_CONFIG_VERSIONS",
-        frozenset(ACCEPTED_CONFIG_VERSIONS | {_INJECTED}),
-    )
-    schema = BaseTrainingConfigSchema(
-        config_version=_INJECTED, **_infrastructure_sections()
-    )
-    assert schema.config_version == _INJECTED
-
-
 def test_settings_from_dict_reads_the_constant_not_a_private_literal(
     monkeypatch,
 ) -> None:
@@ -238,22 +176,10 @@ def test_from_yaml_reads_the_constant_not_a_private_literal(
 
 
 def test_injected_version_is_rejected_without_the_patch() -> None:
-    """Guards the three tests above: they are vacuous if 6.2 is accepted anyway."""
+    """Guards the two tests above: they are vacuous if 6.2 is accepted anyway."""
     assert _INJECTED not in ACCEPTED_CONFIG_VERSIONS
-    with pytest.raises(ValidationError, match="Unsupported config_version"):
-        BaseTrainingConfigSchema(config_version=_INJECTED)
-
-
-def test_the_field_description_tracks_the_ssot() -> None:
-    """The user-visible copy is a gate too — it feeds JSON schema and Sphinx autodoc.
-
-    It was the fifth copy of the set and the one a config author actually reads, left
-    restating "'6.0', '6.1'" while the three code gates were hoisted.
-    """
-    description = BaseTrainingConfigSchema.model_fields["config_version"].description
-    assert description is not None
-    for version in ACCEPTED_CONFIG_VERSIONS:
-        assert repr(version) in description
+    with pytest.raises(ValueError, match="not supported"):
+        TrainingSettings.settings_from_dict({"config_version": _INJECTED, **_base_sections()})
 
 
 class TestVersionRetirement:
@@ -405,7 +331,7 @@ class TestParallelStrategyVocabulary:
 
         cfg = ParallelismConfigSchema()
         assert cfg.strategy == "none"
-        assert cfg.backend == "nccl"
+        assert cfg.backend is None  # follows the run's device; see resolve_distributed_backend
         assert cfg.fsdp.enabled is False
         assert cfg.deepspeed.enabled is False
 
@@ -690,6 +616,15 @@ class TestDeepSpeedFeatureBlocks:
             zero_stage=3, compile={"enabled": True, "passes": ["z3"]}
         ).compile.passes == ["z3"]
 
+    @pytest.mark.parametrize("stage", [1, 2, 3])
+    @pytest.mark.parametrize("device", ["cpu", "nvme"])
+    def test_deepcompile_with_an_offloaded_optimizer_is_refused(self, stage, device):
+        """It runs without an error and never moves a weight."""
+        knobs = {"zero_stage": stage, "offload_optimizer": device, "nvme_path": "/tmp/x"}
+        assert self._ds(**knobs).compile.enabled is False
+        with pytest.raises(ValueError, match="trains nothing"):
+            self._ds(**knobs, compile={"enabled": True})
+
     def test_compile_knobs_without_enabled_are_rejected(self):
         """DeepSpeed reads the compile block only when deepcompile is true, so
         these would render faithfully into the ds_config and be ignored."""
@@ -880,8 +815,7 @@ def looks_like_a_config_tier(value: object) -> bool:
     not membership: ``LEGACY_CONFIG_VERSIONS`` is empty since PR #891, so every
     retired tier (``5.0``, ``6.0``, ``6.1``) belongs to no set the code still
     holds, and a membership test goes green on exactly the values that motivated
-    it. Imported by ``test_defaults_provider.py``, which owns the same invariant
-    for the defaults provider — one definition, two call sites (non-negotiable 17).
+    it.
     """
     return isinstance(value, str) and bool(_CONFIG_TIER_SHAPE.fullmatch(value))
 
@@ -889,12 +823,10 @@ def looks_like_a_config_tier(value: object) -> bool:
 class TestExperimentMetadataVersionIsNotASchemaTier:
     """``ExperimentMetadataSchema.version`` versions the ARM, not the SCHEMA.
 
-    The twin of the defect already pinned in
-    ``tests/unit/config/schemas/test_defaults_provider.py``. That file fixed the
-    *defaults provider*'s ``metadata: {"version": "6.0"}``; this schema declared
-    the same retired tier as its own field default, and nothing tied the two
-    together — exactly the "three independent literals, each agreeing with
-    itself" shape this module's docstring opens with.
+    The deleted defaults provider carried ``metadata: {"version": "6.0"}``; this
+    schema declared the same retired tier as its own field default — the "three
+    independent literals, each agreeing with itself" shape this module's
+    docstring opens with.
 
     Kept separate from the corpus drain deliberately. The production load path
     types ``TrainingSettings.metadata`` as a raw ``dict[str, Any]``, so this
@@ -970,8 +902,8 @@ class TestComparisonNote:
 
         arm = (
             Path(__file__).resolve().parents[4]
-            / "experiments/inprogress/kspace_filling/attention_shootout"
-            / "experiment_11_attention_dual_domain.yaml"
+            / "experiments/inprogress/kspace_filling"
+            / "experiment_11_kspace_cold_diffusion.yaml"
         )
         meta = TrainingSettings.from_yaml(str(arm)).metadata
         note = meta.get("comparison_note") if isinstance(meta, dict) else meta.comparison_note
@@ -989,16 +921,6 @@ class TestExperimentMetadataTagsDefault:
         from spectramr.config.schemas.base import ExperimentMetadataSchema
 
         assert ExperimentMetadataSchema.validate_tags(["a", "b"]) == {"a": "a", "b": "b"}
-
-
-def test_the_mypy_hook_does_not_follow_imports_into_unrelated_packages() -> None:
-    """#2706: without --follow-imports=silent the torch-less hook env reports errors in
-    models/ for any commit under config/, core/ or domain/."""
-    from pathlib import Path
-
-    text = (Path(__file__).resolve().parents[4] / ".pre-commit-config.yaml").read_text()
-    mypy_block = text[text.index("id: mypy") :].split("- repo:")[0]
-    assert "--follow-imports=silent" in mypy_block
 
 
 class TestFSDPPrecisionDefault:

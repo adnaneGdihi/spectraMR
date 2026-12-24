@@ -4,6 +4,7 @@ Calculates the Frechet Distance between two distributions of features.
 """
 
 import logging
+from typing import Any
 
 import numpy as np
 import torch.nn as nn
@@ -14,11 +15,10 @@ from torch import Tensor
 logger = logging.getLogger(__name__)
 
 
-class FrdMetric(nn.Module):
+class FrdMetric(nn.Module):  # type: ignore[misc]
     """Calculates Frechet Radiomic Distance (connected to FID)."""
 
-    def __init__(self):
-        """__init__."""
+    def __init__(self) -> None:
         super().__init__()
 
     def forward(
@@ -29,26 +29,13 @@ class FrdMetric(nn.Module):
         Args:
             real_features: Features from real images.
             fake_features: Features from generated images.
-
-        forward method for FrdMetric.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            real_features (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            fake_features (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            float: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """
         mu1, sigma1 = self._compute_statistics(real_features)
         mu2, sigma2 = self._compute_statistics(fake_features)
 
-        return self._calculate_frechet_distance(mu1, sigma1, mu2, sigma2)
+        return float(self._calculate_frechet_distance(mu1, sigma1, mu2, sigma2))
 
-    def _compute_statistics(self, features: Tensor):
+    def _compute_statistics(self, features: Tensor) -> tuple[Any, Any]:
         """Compute mean and covariance."""
         # Transfer to CPU numpy
         x = features.detach().cpu().numpy()
@@ -57,7 +44,9 @@ class FrdMetric(nn.Module):
         sigma = np.cov(x, rowvar=False)
         return mu, sigma
 
-    def _calculate_frechet_distance(self, mu1, sigma1, mu2, sigma2, eps=1e-6):
+    def _calculate_frechet_distance(
+        self, mu1: Any, sigma1: Any, mu2: Any, sigma2: Any, eps: float = 1e-6
+    ) -> float:
         """Numpy implementation of Frechet Distance."""
         mu1 = np.atleast_1d(mu1)
         mu2 = np.atleast_1d(mu2)
@@ -88,4 +77,4 @@ class FrdMetric(nn.Module):
 
         tr_covmean = np.trace(covmean)
 
-        return diff.dot(diff) + np.trace(sigma1) + np.trace(sigma2) - 2 * tr_covmean
+        return float(diff.dot(diff) + np.trace(sigma1) + np.trace(sigma2) - 2 * tr_covmean)

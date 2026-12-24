@@ -10,6 +10,7 @@ the strategy's generator objective is driven by the ``loss_schedule`` curriculum
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -158,6 +159,57 @@ def test_curriculum_override_drives_cocycle_weight() -> None:
     assert (g_hi - g_base) == pytest.approx((10.0 - 0.1) * resid_base, rel=1e-3)
 
 
+def test_a_zero_cocycle_weight_logs_the_residual_without_a_backward() -> None:
+    """The ablation arm logs the residual, so its two extra renders keep no graph."""
+    s: Any = _make_strategy()
+    x, y = torch.rand(2, 1, 32, 32), torch.rand(2, 1, 32, 32)
+    s._current_batch = {
+        "field_strength": torch.tensor([0.1, 1.5]),
+        "field_strength_target": torch.tensor([7.0, 3.0]),
+        "contrast_id": torch.tensor([0, 1]),
+    }
+    closure = s._train_generator_step(x, y, s.env.discriminator, 0, 0, {})
+    seen: list[bool] = []
+    loss = s._cocycle_loss
+    s._cocycle_loss = lambda a, b: (seen.append(a.requires_grad), loss(a, b))[1]
+    residuals = []
+    for weight in (0.0, 0.1):
+        s._cocycle_weight = weight
+        torch.manual_seed(0)
+        closure().backward()
+        residuals.append(s.last_cocycle_residual)
+    assert seen == [False, True]
+    assert torch.equal(residuals[0], residuals[1])
+
+
+def test_the_generator_step_reuses_the_critic_steps_direct_pass() -> None:
+    """One direct encode for both steps, with the gradients of a pass of its own."""
+    s: Any = _make_strategy()
+    x, y = torch.rand(2, 1, 32, 32), torch.rand(2, 1, 32, 32)
+    s._current_batch = {
+        "field_strength": torch.tensor([0.1, 1.5]),
+        "field_strength_target": torch.tensor([7.0, 3.0]),
+        "contrast_id": torch.tensor([0, 1]),
+    }
+    gen, disc = s.env.generator, s.env.discriminator
+    encode, inputs = gen.encode, []
+    gen.encode = lambda im, b: (inputs.append(im), encode(im, b))[1]
+    grads = []
+    for shares in (True, False):
+        s._shares_direct_pass = s._shares_direct_pass if shares else (lambda _gen: False)
+        gen.zero_grad(set_to_none=True)
+        inputs.clear()
+        torch.manual_seed(0)
+        s._train_discriminator_step(x, y, disc, 0, 0, {})().backward()
+        s._train_generator_step(x, y, disc, 0, 0, {})().backward()
+        assert sum(im is x for im in inputs) == (1 if shares else 2)
+        assert s._direct_pass is None
+        grads.append([p.grad for p in gen.parameters()])
+    assert all(map(torch.equal, *grads))
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        assert not FieldCocycleTranslationStrategy._shares_direct_pass(gen)
+
+
 def test_cocycle_residual_is_stamped() -> None:
     s = _make_strategy()
     x = torch.rand(2, 1, 32, 32)
@@ -295,3 +347,94 @@ def test_inline_terms_are_declared_so_the_fold_skips_them() -> None:
     assert skip is not None and "cocycle_consistency" in skip
     assert {"l1", "cocycle_consistency", "field_identity", "latent_cycle"} <= skip
     assert FieldCocycleTranslationStrategy.folds_image_losses is True
+
+
+def test_validation_forward_clamps_only_when_the_arm_declares_it() -> None:
+    """``training.diffusion.enforce_output_range`` is the declared path of the clamp."""
+    strategy = FieldCocycleTranslationStrategy.__new__(FieldCocycleTranslationStrategy)
+    gen = FieldCocycleGenerator(latent_channels=4, width=8)
+    gen.render = lambda z, b_t, cid: torch.full((2, 1, 16, 16), 3.0)
+    strategy.env = SimpleNamespace(generator=gen)
+    strategy._contrast_conditioning = False
+    x = torch.rand(2, 1, 16, 16)
+    ctx = {
+        "input": x,
+        "field_strength": torch.tensor([0.1, 1.5]),
+        "field_strength_target": torch.tensor([3.0, 7.0]),
+    }
+
+    def _declared(value: bool) -> SimpleNamespace:
+        diffusion = SimpleNamespace(enforce_output_range=value)
+        return SimpleNamespace(training=SimpleNamespace(diffusion=diffusion))
+
+    strategy.config = _declared(True)
+    assert strategy._validation_forward(x, ctx).max() == 1.0
+    strategy.config = _declared(False)
+    assert strategy._validation_forward(x, ctx).max() == 3.0
+
+
+def test_the_cocycle_step_does_not_promise_the_loss_computers_columns():
+    """Its generator step never calls the loss computer, so the stamped count would stay empty."""
+    import inspect
+
+    from spectramr.infrastructure.training.strategies.field_cocycle_strategy import (
+        FieldCocycleTranslationStrategy,
+    )
+
+    assert FieldCocycleTranslationStrategy.forwards_loss_components is False
+    step = inspect.getsource(FieldCocycleTranslationStrategy._train_generator_step)
+    assert "loss_computer" not in step
+
+
+def test_declared_losses_weight_and_the_training_block_must_agree() -> None:
+    """B6-6/B6-7: a term declared under losses.* is read live; a disagreeing block raises."""
+    import functools
+    from types import SimpleNamespace
+
+    import pytest
+
+    from spectramr.domain.exceptions import ConfigurationError
+    from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+    from spectramr.infrastructure.training.strategies.field_cocycle_strategy import (
+        FieldCocycleTranslationStrategy as S,
+    )
+
+    fake = SimpleNamespace(
+        _weight_table={"adversarial": SimpleNamespace(weight=0.1)},
+        _live_loss_weight=lambda name: 0.1,
+        _scheduled=lambda: {"field_identity": 0.7},
+    )
+    fake._live_or_static_weight = functools.partial(BaseTrainingStrategy._live_or_static_weight, fake)
+    assert S._term_weight(fake, "adversarial", 0.1) == 0.1
+    with pytest.raises(ConfigurationError, match="adversarial"):
+        S._term_weight(fake, "adversarial", 1.0)
+    assert S._term_weight(fake, "field_identity", 0.5) == 0.7
+    assert S._term_weight(fake, "latent_cycle", 0.1) == 0.1
+
+
+def test_enable_adversarial_false_disables_the_term_instead_of_falling_back() -> None:
+    """Item 23: a declared GAN block with the flag off owns the weight; the block's 1.0 is not used."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from spectramr.infrastructure.training.strategies.field_cocycle_strategy import (
+        FieldCocycleTranslationStrategy as S,
+    )
+
+    def _setup(gan: object) -> S:
+        s = object.__new__(S)
+        s.config = SimpleNamespace(training=SimpleNamespace(), losses=SimpleNamespace(gan=gan))
+        with patch.object(S, "setup_adversarial"):
+            S._setup_strategy_specific_components(s)
+        return s
+
+    def _weight(s: S) -> float:
+        view = SimpleNamespace(
+            _adversarial_disabled=s._adversarial_disabled, _weight_table={}, _scheduled=lambda: {}
+        )
+        return S._term_weight(view, "adversarial", s._adversarial_weight)
+
+    off = _setup(SimpleNamespace(enable_adversarial=False, gan_loss_type="hinge", r1_interval=0))
+    assert _weight(off) == 0.0
+    on = _setup(SimpleNamespace(enable_adversarial=True, gan_loss_type="hinge", r1_interval=0))
+    assert _weight(on) == 1.0

@@ -139,11 +139,6 @@ class LieDiffusion(nn.Module):
     """Diffusion Model on SO(3)."""
 
     def __init__(self, hidden_dim=64):
-        """__init__.
-
-        Args:
-            hidden_dim (Any): Description.
-        """
         super().__init__()
         # Score network: takes rotation R (flattened? or as log map vectors?) and time t
         # Predicts epsilon in tangent space (so(3) vector)
@@ -164,21 +159,7 @@ class LieDiffusion(nn.Module):
 
     def forward(self, R0: torch.Tensor, t: int = 0):
         """
-        R0: Ground truth rotation [B, 3, 3]
-
-        forward method for LieDiffusion.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            R0 (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t (int): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        R0: Ground truth rotation [B, 3, 3]"""
         # Noise injection
         # Random vector in so(3)
         B = R0.shape[0]
@@ -230,9 +211,4 @@ class LieDiffusion(nn.Module):
 
 
 def create_lie_diffusion() -> LieDiffusion:
-    """create_lie_diffusion.
-
-    Returns:
-        LieDiffusion: Description.
-    """
     return LieDiffusion()

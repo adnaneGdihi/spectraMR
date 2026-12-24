@@ -22,12 +22,13 @@ from __future__ import annotations
 
 import importlib
 import logging
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.config.schemas.training.pipeline import (
     ActionSchema,
     MultiStageSchema,
@@ -35,15 +36,68 @@ from spectramr.config.schemas.training.pipeline import (
     TrainingStateSchema,
 )
 from spectramr.config.settings import TrainingSettings
+from spectramr.data.batch_types import batch_side_fields
+from spectramr.domain.exceptions import ConfigurationError
 from spectramr.infrastructure.checkpointing.restore import CheckpointPartMissingError, weights
 from spectramr.infrastructure.services.metric_keys import resolve_metric_key
 from spectramr.infrastructure.training.builders.loss_builder import LossBuilder
+from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
 from spectramr.infrastructure.training.optimizer_registry import create_optimizer
 from spectramr.infrastructure.training.strategies import pipeline_stage_state
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.loss_folding import scheduled_overrides
+from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
+    validation_prepared_input,
+)
+from spectramr.infrastructure.training.trainable_selection import (
+    freeze_lora_base_weights,
+    set_trainable,
+)
+from spectramr.models.capabilities import StrategyCapabilities
+from spectramr.models.initialization.initializer import refuse_non_default_scheme
 from spectramr.models.lora import inject_lora_adapters
+from spectramr.models.losses.weights import (
+    build_loss_weight_table,
+    refuse_default_gated_objective,
+    resolve_loss_weight,
+)
+from spectramr.models.registry_capability_queries import resolve_model_spatial_dims
 
 logger = logging.getLogger(__name__)
+
+
+def _overlay(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """Return ``base`` with ``override`` laid over it, recursing into nested mappings."""
+    merged = dict(base)
+    for key, value in override.items():
+        current = merged.get(key)
+        if isinstance(current, dict) and isinstance(value, dict):
+            merged[key] = _overlay(current, value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def _refuse_stateful_stage_losses(stage: str, losses: dict[str, Any]) -> None:
+    """Raise on a stage loss that keeps running state: stage losses are not checkpointed."""
+    stateful = sorted(
+        name
+        for name, loss in losses.items()
+        if isinstance(loss, nn.Module)
+        and any(hasattr(type(m), "loss_state_dict") for m in loss.modules())
+    )
+    if stateful:
+        raise ConfigurationError(
+            f"Stage '{stage}' builds the stateful losses {stateful}, but a pipeline stage's "
+            "losses are not checkpointed, so a resume would restart them cold. Declare them "
+            "on a single-stage arm until stage loss state is captured."
+        )
+
+
+def _refuse_default_gated_stage_loss(stage: str, config: Any, table: Any) -> None:
+    """Refuse a stage whose only live terms are held at zero by a warm-up the arm never wrote."""
+    live = sorted(n for n, spec in table.items() if spec.enabled and spec.weight > 0)
+    refuse_default_gated_objective(config, table, live, subject=f"Stage '{stage}'")
 
 
 class MultiTrainingStrategy(BaseTrainingStrategy):
@@ -60,6 +114,15 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
         routines: Dict mapping routine name → list of ActionSchema.
         _finetune_epoch: Epoch at which all stages are unfrozen.
     """
+
+    capabilities = StrategyCapabilities(
+        paradigm="multi",
+        # Per-stage, per-eval-metric and per-intermediate keys follow the config and are not listed.
+        emitted_metrics=frozenset({"val_l1", "val_mse"}),
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
+    )
+
+    inference_family: ClassVar[str | None] = "multi"
 
     # parallel_compat: Holds the stage models outside env.models, freezes them mid-run and builds
     # its own per-stage optimizers.
@@ -81,13 +144,18 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
 
     def _setup_strategy_specific_components(self) -> None:
         """Instantiate, configure, and register multi-stage models."""
+        refuse_non_default_scheme(
+            self.config.model.initialization,
+            type(self).__name__,
+            "it builds every stage model outside the model builder",
+        )
         multi_cfg = self._get_multi_config()
 
         self.multi_stages: dict[str, nn.Module] = {}
         self.stage_configs: dict[str, MultiStageSchema] = {}
 
-        for stage_cfg in multi_cfg.stages:
-            model = self._create_stage_model(stage_cfg)
+        for index, stage_cfg in enumerate(multi_cfg.stages):
+            model = self._create_stage_model(stage_cfg, index)
 
             if stage_cfg.checkpoint_path:
                 self._load_stage_weights(model, stage_cfg.checkpoint_path, stage_cfg.name)
@@ -120,7 +188,9 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
 
         # Build per-stage losses and optimizers (framework-compliant)
         self._stage_losses: dict[str, dict[str, nn.Module]] = {}
-        self._stage_loss_weights: dict[str, dict[str, float]] = {}
+        self._stage_weight_tables: dict[str, Any] = {}
+        # State key (a routine's ``outputs`` name) -> the stage that wrote it; losses are keyed by stage.
+        self._state_stage: dict[str, str] = {}
         self._stage_optimizers: dict[str, torch.optim.Optimizer] = {}
         self._stage_early_stopping: dict[str, Any] = {}
         # Stages whose early-stopping monitor could not be resolved against
@@ -148,8 +218,12 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
             raise ValueError("Multi-stage strategy requires training.multi configuration.")
         return self.config.training.multi
 
-    def _create_stage_model(self, stage_cfg: MultiStageSchema) -> nn.Module:
-        """Create a model via GeneratorBuilder with per-stage overrides."""
+    def _create_stage_model(self, stage_cfg: MultiStageSchema, index: int | None = None) -> nn.Module:
+        """Create a model via GeneratorBuilder with per-stage overrides.
+
+        Raises:
+            ValueError: On a stage key its ``model_type`` refuses or does not declare.
+        """
         # Only the training ModelBuilder loads a stage-1 VAE; a stage would silently
         # train in a random latent space (NN3/NN8).
         if "vae_checkpoint_path" in (stage_cfg.model_kwargs or {}):
@@ -159,7 +233,16 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
                 "arm, or load the trained stage through the stage's checkpoint_path."
             )
         from spectramr.infrastructure.builders.leaf.model_builders import GeneratorBuilder
+        from spectramr.infrastructure.builders.model_kwarg_relocations import (
+            refuse_node_model_kwargs,
+        )
 
+        where = index if index is not None else repr(stage_cfg.name)
+        refuse_node_model_kwargs(
+            stage_cfg.model_type,
+            stage_cfg.model_kwargs or {},
+            f"training.multi.stages[{where}].model_kwargs",
+        )
         in_ch = stage_cfg.in_channels or self.config.model.in_channels
         out_ch = stage_cfg.out_channels or self.config.model.out_channels
 
@@ -169,8 +252,8 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
             .with_input_channels(in_ch)
             .with_output_channels(out_ch)
         )
-        if stage_cfg.spatial_dims is not None:
-            builder.with_parameter("spatial_dims", stage_cfg.spatial_dims)
+        # The stage's own model_type owns its rank; the raw field defaults to 2.
+        builder.with_injected_parameter("spatial_dims", resolve_model_spatial_dims(stage_cfg))
         for k, v in stage_cfg.model_kwargs.items():
             builder.with_parameter(k, v)
 
@@ -197,16 +280,11 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
         total_params = sum(p.numel() for p in model.parameters())
 
         if state.freeze_all:
-            for param in model.parameters():
-                param.requires_grad = False
+            set_trainable(model, False)
             logger.info("[Multi] Stage '%s': all %d params frozen", stage_name, total_params)
 
         if state.unfreeze_modules:
-            unfrozen_count = 0
-            for name, param in model.named_parameters():
-                if any(pattern in name for pattern in state.unfreeze_modules):
-                    param.requires_grad = True
-                    unfrozen_count += int(param.numel())
+            unfrozen_count = set_trainable(model, True, name_contains=state.unfreeze_modules)
             logger.info(
                 "[Multi] Stage '%s': unfroze %d params matching %s",
                 stage_name,
@@ -221,6 +299,7 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
                 rank=state.lora_rank,
                 alpha=state.lora_alpha,
             )
+            freeze_lora_base_weights(model)
             lora_params = sum(int(p.numel()) for p in model.parameters() if p.requires_grad)
             logger.info(
                 "[Multi] Stage '%s': LoRA (r=%d, α=%d) → %d trainable",
@@ -524,8 +603,10 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
                 else:
                     # Default: treat as main tensor output
                     state[state_key] = output
+                self._state_stage[state_key] = node_name
         else:
             state[node_name] = output
+            self._state_stage[node_name] = node_name
 
     def _execute_loop(
         self,
@@ -680,8 +761,7 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
                 self._finetune_epoch,
             )
             for stage_name, model in self.multi_stages.items():
-                for param in model.parameters():
-                    param.requires_grad = True
+                set_trainable(model, True)
                 logger.info("[Multi] Stage '%s': fully unfrozen", stage_name)
             self._trainable_params = self._collect_trainable_params()
             # Newly-unfrozen params must be handed to opt_g, else they keep
@@ -772,9 +852,7 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
                     current_val,
                 )
                 # Freeze the stage
-                model = self.multi_stages[stage_name]
-                for param in model.parameters():
-                    param.requires_grad = False
+                set_trainable(self.multi_stages[stage_name], False)
                 self._es_frozen = {*getattr(self, "_es_frozen", ()), stage_name}
                 self._trainable_params = self._collect_trainable_params()
             elif wait > 0:
@@ -842,22 +920,22 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
         Returns:
             A new ``TrainingSettings`` with merged overrides.
         """
-        base_data = self.config.model_dump(mode="python")
+        # Authored keys only: a full dump declares every default (see config/overrides.py).
+        base_data = self.config.model_dump(mode="python", exclude_unset=True)
         stage_env = stage_cfg.stage_config
 
         if stage_env is None:
             return self.config
 
         if stage_env.loss is not None:
-            base_data["losses"] = stage_env.loss.model_dump(mode="python")
+            base_data["losses"] = stage_env.loss.model_dump(mode="python", exclude_unset=True)
         if stage_env.optimization is not None:
-            opt_override = stage_env.optimization.model_dump(mode="python", exclude_none=True)
-            existing_opt = base_data.get("optimization", {})
-            if isinstance(existing_opt, dict):
-                existing_opt.update(opt_override)
-                base_data["optimization"] = existing_opt
-            else:
-                base_data["optimization"] = opt_override
+            # Key-by-key overlay of authored keys: a stage that sets only its learning
+            # rate keeps the global optimizer type, weight decay and schedule.
+            base_data["optimization"] = _overlay(
+                base_data.get("optimization") or {},
+                stage_env.optimization.model_dump(mode="python", exclude_unset=True),
+            )
         if stage_env.early_stopping is not None:
             base_data["early_stopping"] = stage_env.early_stopping.model_dump(mode="python")
         if stage_env.metrics is not None:
@@ -901,9 +979,15 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
             builder = LossBuilder(config=merged_config, device=self.device)
             builder._build_all_dynamic()
             built_losses = builder.build()
+            _refuse_stateful_stage_losses(name, built_losses)
             if built_losses:
                 self._stage_losses[name] = built_losses
-                self._stage_loss_weights[name] = builder.get_loss_weights()
+                self._stage_weight_tables[name] = build_loss_weight_table(
+                    getattr(merged_config, "losses", None)
+                )
+                _refuse_default_gated_stage_loss(
+                    name, merged_config, self._stage_weight_tables[name]
+                )
                 logger.info(
                     "[Multi] Stage '%s': built %d losses → %s",
                     name,
@@ -936,7 +1020,7 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
             if not trainable:
                 continue
 
-            opt_config = stage_cfg.stage_config.optimization
+            opt_config = self._merge_stage_config(stage_cfg).optimization
             lr = opt_config.optimizer.learning_rate
             opt_type = opt_config.optimizer.type
             weight_decay = opt_config.optimizer.weight_decay
@@ -1021,7 +1105,11 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
 
         for stage_name, optimizer in self._stage_optimizers.items():
             # Find the stage output in state
-            output = state.get(stage_name)
+            state_key = next(
+                (k for k, st in self._state_stage.items() if st == stage_name and k in state),
+                stage_name,
+            )
+            output = state.get(state_key)
             if not isinstance(output, torch.Tensor):
                 continue
             out_tensor: torch.Tensor = output
@@ -1061,6 +1149,16 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
 
         return stepped_losses
 
+    def _stage_live_weight(self, stage_name: str, loss_name: str) -> float:
+        """``loss_name``'s applied weight in ``stage_name``'s own loss table at the live iteration."""
+        return resolve_loss_weight(
+            self._stage_weight_tables[stage_name],
+            loss_name,
+            scheduled=scheduled_overrides(self),
+            iteration=resolve_loop_iteration(self),
+            declared_only=True,
+        )
+
     def _compute_stage_losses(
         self,
         stage_name: str,
@@ -1082,14 +1180,13 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
             return stage_losses
 
         losses = self._stage_losses[stage_name]
-        weights = self._stage_loss_weights.get(stage_name, {})
 
         for loss_name, loss_fn in losses.items():
             # No try/except here: a configured loss that errors must fail loudly
             # (pitfall #9/#10). Silently dropping the term would train on a
             # subset of the declared objective with a green-looking run.
             val = loss_fn(prediction, target)
-            weight = weights.get(loss_name, 1.0)
+            weight = self._stage_live_weight(stage_name, loss_name)
             stage_losses[f"{stage_name}/{loss_name}"] = weight * val
         return stage_losses
 
@@ -1127,31 +1224,27 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
         stepped_stages = set(self._stage_optimizers.keys())
 
         # Step 2: Aggregate losses for stages using the GLOBAL optimizer
+        counted_stages: set[str] = set()
         for key, output in state.items():
             if not isinstance(output, torch.Tensor):
                 continue
             if output.shape != target_batch.shape:
                 continue
-            if key in stepped_stages:
-                continue  # Already stepped independently
+            stage = self._state_stage.get(key, key)
+            if stage in stepped_stages or stage in counted_stages:
+                continue  # stepped independently, or already counted via another state key
+            counted_stages.add(stage)
 
-            stage_losses = self._compute_stage_losses(key, output, target_batch)
+            stage_losses = self._compute_stage_losses(stage, output, target_batch)
             for loss_key, loss_val in stage_losses.items():
                 all_losses[loss_key] = loss_val
                 total = total + loss_val
 
-        # If no per-stage losses were configured, fall back to global losses
         if not all_losses:
-            final_key = list(state.keys())[-1] if state else None
-            final_output = state[final_key] if final_key else target_batch
-            if isinstance(final_output, torch.Tensor):
-                loss_l1 = F.l1_loss(final_output, target_batch)
-                loss_mse = F.mse_loss(final_output, target_batch)
-                all_losses["loss_l1"] = loss_l1
-                all_losses["loss_mse"] = loss_mse
-                lambda_l1 = self._get_loss_weight("l1", epoch)
-                lambda_l2 = self._get_loss_weight("l2", epoch)
-                total = lambda_l1 * loss_l1 + lambda_l2 * loss_mse
+            raise ConfigurationError(
+                "No stage produced a loss: no trainable stage declares one and the global "
+                "losses.* block builds none. Declare the arm's losses; there is no implicit L1+MSE."
+            )
 
         all_losses["g_total_loss"] = total
         return all_losses
@@ -1177,13 +1270,9 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
 
         if self._use_routines:
             # Build batch_data dict
-            batch = kwargs.get("batch", {})
-            if isinstance(batch, dict):
-                batch_data = dict(batch)
-                batch_data.setdefault("input", input_batch)
-                batch_data.setdefault("target", target_batch)
-            else:
-                batch_data = {"input": input_batch, "target": target_batch}
+            batch_data = batch_side_fields(kwargs.get("batch"))
+            batch_data.setdefault("input", input_batch)
+            batch_data.setdefault("target", target_batch)
 
             # Execute the 'train' routine (or the only available routine)
             routine_name = "train" if "train" in self.routines else next(iter(self.routines))
@@ -1238,8 +1327,7 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
         else:
             input_data = target = val_batch
 
-        input_data = self._to_device(input_data)
-        target = self._to_device(target)
+        input_data = validation_prepared_input(self, input_data)
 
         with torch.no_grad():
             if self._use_routines:
@@ -1273,13 +1361,20 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
                     continue
                 if output.shape != target.shape:
                     continue
-                stage_losses = self._compute_stage_losses(key, output, target)
+                stage_losses = self._compute_stage_losses(
+                    self._state_stage.get(key, key), output, target
+                )
                 for loss_key, loss_val in stage_losses.items():
                     metrics[f"val_{loss_key}"] = loss_val.item()
 
             # Global validation metrics (always computed)
             metrics["val_l1"] = F.l1_loss(final_output, target).item()
             metrics["val_mse"] = F.mse_loss(final_output, target).item()
+
+            # The declared validation metrics (val_psnr, ...) the arm's monitor reads.
+            val_config = getattr(self.config, "validation", None)
+            views = self._metric_transform_views(final_output, target, val_config)
+            metrics.update(self._convert_metrics_to_floats(views.compute(self.validation_metrics_computer)))
 
             # Custom eval metrics from MultiEvalSchema.metrics
             if self._eval_metrics:
@@ -1306,11 +1401,7 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
                             result = result.mean().item()
                         metrics[f"val_{metric_name}"] = float(result)
                     except Exception as e:
-                        logger.warning(
-                            "[Multi] Eval metric '%s' failed: %s",
-                            metric_name,
-                            e,
-                        )
+                        raise RuntimeError(f"[Multi] Eval metric {metric_name!r} failed: {e}") from e
 
             if self._evaluate_intermediates:
                 for key, output in intermediates.items():

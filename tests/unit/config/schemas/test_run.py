@@ -15,6 +15,7 @@ from pydantic import ValidationError
 from spectramr.config.schemas.base import CANONICAL_CONFIG_VERSION
 from spectramr.config.schemas.run import RunConfigSchema
 from spectramr.config.settings import TrainingSettings
+from tests.fixtures.pipeline_source import pipeline_source
 
 #: The four blocks `TrainingSettings` requires. Kept minimal so a failure here
 #: is about the `run:` move, not about an unrelated required field.
@@ -159,13 +160,10 @@ class TestThereIsOnlyOneSeed:
     def test_the_pipeline_reads_run_seed(self) -> None:
         """Guards against the move landing a field nothing consumes. The reader
         had a ``config.training.seed`` fallback that took precedence; if it
-        survived, ``run.seed`` would be inert on day one."""
-        import inspect
-
-        from spectramr.pipelines import train
-
-        src = inspect.getsource(train.run_training_pipeline)
-        assert "config.run.seed" in src
+        survived, ``run.seed`` would be inert on day one. The pipeline reads it
+        through the installed SeedPlan (``run_seed()``), built from ``run.seed``."""
+        src = pipeline_source()
+        assert "run_seed()" in src
         assert "config.training.seed" not in src, (
             "the training.seed fallback is still in the seeding path, so it can "
             "still win over run.seed"

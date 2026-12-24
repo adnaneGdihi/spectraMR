@@ -13,14 +13,16 @@ Pattern in MRI" (IPMI 2019, MRM 2020).
 from __future__ import annotations
 
 import logging
-from typing import Any
+from dataclasses import replace
+from typing import Any, ClassVar
 
 import torch
 from torch import nn
 
+from spectramr.core.rank_select import topk
 from spectramr.infrastructure.distributed.owned_modules import OWNED_MODULE, OwnedParameter
-from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
 
+from .line_undersampling import undersample_lines
 from .mixins.utils import pick_present
 from .reconstruction import ReconstructionTrainingStrategy
 
@@ -30,6 +32,10 @@ logger = logging.getLogger(__name__)
 class LOUPEStrategy(ReconstructionTrainingStrategy):
     """Joint learnable-mask + reconstruction strategy."""
 
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities, paradigm="learnable_acquisition", workflows=None
+    )
+
     # parallel_compat: The mask logits are an owned module, built on every rank's first batch,
     # DDP-wrapped and read via call_owned.
     parallel_compat = frozenset({"replicated"})
@@ -38,11 +44,23 @@ class LOUPEStrategy(ReconstructionTrainingStrategy):
     #: applied in-strategy (witness ``undersampling_block_is_applied``).
     applies_undersampling = True
 
+    #: The Gumbel-temperature anneal reads this; a resume must continue it, not replay it.
+    checkpointed_counters: ClassVar[tuple[str, ...]] = ("_steps_seen",)
+
     @classmethod
     def owned_module_declarations(cls, config: Any) -> tuple[tuple[str, str], ...]:
-        adaptive = getattr(getattr(config, "undersampling", None), "adaptive", None)
+        adaptive = getattr(config.undersampling, "adaptive", None)
         own = (("_mask_logits", OWNED_MODULE),) if getattr(adaptive, "enabled", False) else ()
         return (*super().owned_module_declarations(config), *own)
+
+    @classmethod
+    def standalone_infer_blocker(cls, config: Any) -> str | None:
+        if not config.undersampling.adaptive.enabled:
+            return None
+        return (
+            "the model is trained on inputs undersampled by the learned mask, and infer would "
+            "feed it the fully sampled input; score it through validation or infer --test-split"
+        )
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -139,7 +157,7 @@ class LOUPEStrategy(ReconstructionTrainingStrategy):
             w = logits.shape[-1]
             k = max(1, round(self._adaptive_cfg.target_rate * w))
             flat = logits.reshape(-1, w)
-            keep = torch.zeros_like(flat).scatter_(-1, flat.topk(k, dim=-1).indices, 1.0)
+            keep = torch.zeros_like(flat).scatter_(-1, topk(flat.detach(), k, dim=-1)[1], 1.0)
             return keep.reshape(logits.shape)
         raise ValueError(f"undersampling.adaptive.budget must be soft|hard_topk, got {budget!r}")
 
@@ -151,60 +169,19 @@ class LOUPEStrategy(ReconstructionTrainingStrategy):
         """
         return False
 
-    def _validation_forward(
-        self,
-        input_batch: torch.Tensor,
-        batch_context: dict[str, Any],
-        **kwargs: Any,
+    def undersampled_input(
+        self, input_batch: torch.Tensor, batch_context: dict[str, Any]
     ) -> torch.Tensor:
-        """Grade the deterministic learned mask, not the fully sampled input (cohort5 §2.0)."""
+        """The input under the deterministic learned mask, not the fully sampled one (cohort5 §2.0)."""
         if not self._adaptive_cfg.enabled:
-            return super()._validation_forward(input_batch, batch_context, **kwargs)
+            return input_batch
         n_coils = input_batch.shape[1] if input_batch.ndim == 4 else 1
         logits = self._ensure_mask(input_batch.shape[-2], input_batch.shape[-1], n_coils=n_coils)
-        masked = self._apply_learned_mask(input_batch, self._eval_mask(logits.detach()))
-        return super()._validation_forward(masked, batch_context, **kwargs)
+        return self._apply_learned_mask(input_batch, self._eval_mask(logits.detach()))
 
     def _apply_learned_mask(self, image: torch.Tensor, mask_line: torch.Tensor) -> torch.Tensor:
-        """Undersample ``image`` with the learned per-line mask in k-space.
-
-        ``image`` is the dataloader's input in ``[B, C, H, W]`` layout (C may be
-        interleaved real/imag). We round-trip through the centered orthonormal
-        FFT (never raw ``torch.fft`` on complex k-space) and keep the input
-        layout/channel-count so the result drops straight into the recon
-        backbone. The per-line mask (shape ``(W,)`` or ``(n_coils, W)``)
-        broadcasts over the phase-encode columns of k-space.
-
-        A single real channel (a magnitude image) returns the zero-filled magnitude:
-        keeping ``.real`` would symmetrise the mask, since a real image's spectrum is
-        Hermitian, and leak every mirrored, unacquired column into the input.
-        """
-        complex_in = torch.is_complex(image)
-        even_channels = image.ndim == 4 and not complex_in and image.shape[1] % 2 == 0
-
-        kspace = fft2c(image)  # complex (..., H, W); shares grad with mask
-        # Broadcast the per-line mask over the column (phase-encode) axis; a mask already
-        # shaped like k-space (SCAS's per-sample (B, 1, 1, W)) broadcasts as given.
-        if mask_line.ndim == kspace.ndim:
-            mask = mask_line
-        else:
-            mask = mask_line.reshape(*([1] * (kspace.ndim - 1)), -1)
-        masked = ifft2c(kspace * mask)  # complex (..., H, W)
-
-        if complex_in:
-            return masked.reshape(image.shape).to(image.dtype)
-        if even_channels:
-            # Re-interleave real/imag to restore the [B, C, H, W] channel count.
-            # fft2c collapsed C -> C//2 complex; view_as_real splits each back
-            # into (real, imag) at a new trailing axis, then we fold it into C.
-            b, c_half, h, w = masked.shape
-            ri = torch.view_as_real(masked)  # (B, C//2, H, W, 2)
-            recon = ri.permute(0, 1, 4, 2, 3).reshape(b, c_half * 2, h, w)
-            return recon.to(image.dtype).reshape(image.shape)
-        if image.ndim == 4 and image.shape[1] == 1:
-            return masked.abs().to(image.dtype).reshape(image.shape)
-        # Pure-real input (zero-phase): magnitude/real channel round-trips 1:1.
-        return masked.real.to(image.dtype).reshape(image.shape)
+        """Undersample ``image`` with the learned per-line mask in k-space."""
+        return undersample_lines(image, mask_line)
 
     def _compute_losses_impl(
         self,
@@ -271,8 +248,7 @@ class LOUPEStrategy(ReconstructionTrainingStrategy):
             if owned is None:
                 owned = self.call_owned("_mask_logits")
             expected_rate = torch.sigmoid(owned).mean()
-            target = torch.tensor(self._adaptive_cfg.target_rate, device=self.device)
-            density_loss = (expected_rate - target).pow(2)
+            density_loss = (expected_rate - self._adaptive_cfg.target_rate).pow(2)
             base_losses["loss_density_penalty"] = (
                 self._adaptive_cfg.density_penalty_lambda * density_loss
             )

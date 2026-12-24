@@ -9,6 +9,7 @@ strategy/loss/metric/operator registries lives in
 """
 
 from spectramr.domain.workflows.declaration import (
+    REGIME_PATH,
     declared_regime,
     declared_task,
     workflow_block,
@@ -24,6 +25,7 @@ from spectramr.domain.workflows.profiles import (
 )
 
 __all__ = [
+    "REGIME_PATH",
     "WORKFLOW_PROFILES",
     "WorkflowProfile",
     "declared_regime",

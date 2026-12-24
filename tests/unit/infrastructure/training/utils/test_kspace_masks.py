@@ -283,21 +283,8 @@ class TestTheCacheKeyIsTheResolvedTypeNotTheSpelling:
     def test_two_spellings_of_one_type_build_the_same_key(self) -> None:
         gen = _generator("cpu")
         for first, second in self._multi_spelling_pairs():
-            acc = gen._get_accelerator(first)
-            key_a = MaskTableCache.build_key(
-                gen._resolve_acceleration_type(first),
-                (8, 8),
-                4,
-                torch.device("cpu"),
-                acc,
-            )
-            key_b = MaskTableCache.build_key(
-                gen._resolve_acceleration_type(second),
-                (8, 8),
-                4,
-                torch.device("cpu"),
-                acc,
-            )
+            key_a = gen.mask_table_key(first, (8, 8))
+            key_b = gen.mask_table_key(second, (8, 8))
             assert key_a == key_b, f"{first!r} and {second!r} must share a key"
 
     def test_keying_on_the_raw_spelling_would_not_collapse_them(self) -> None:
@@ -308,9 +295,10 @@ class TestTheCacheKeyIsTheResolvedTypeNotTheSpelling:
         """
         gen = _generator("cpu")
         acc = gen._get_accelerator("uniform")
-        raw_a = MaskTableCache.build_key("uniform", (8, 8), 4, torch.device("cpu"), acc)
+        kw = {"resolved_kwargs": "{}", "num_timesteps": T}
+        raw_a = MaskTableCache.build_key("uniform", (8, 8), torch.device("cpu"), acc, **kw)
         raw_b = MaskTableCache.build_key(
-            "uniform_cartesian", (8, 8), 4, torch.device("cpu"), acc
+            "uniform_cartesian", (8, 8), torch.device("cpu"), acc, **kw
         )
         assert raw_a != raw_b
 
@@ -376,7 +364,13 @@ class TestAppliedRecord:
         record = gen.applied_record()
         assert record["acceleration"] == "<accelerator default>"
         assert record["center_fraction"] == "<accelerator default>"
-        assert record["mask_seed"] == "None: global RNG, redrawn per call"
+        assert record["mask_seed"] == "None: the native stream draws at seed 0"
+
+    def test_the_record_stamps_the_mask_backend(self) -> None:
+        native = KSpaceMaskGenerator(num_timesteps=T, accelerator_kwargs={"seed": 1})
+        stamp = native.applied_record("random")["backend_provenance"]
+        assert (stamp["mask_backend"], stamp["family"]) == ("spectramr_io.masks", "random_cartesian")
+        assert native.applied_record("radial")["backend_provenance"]["family"] == "radial"
 
     def test_reading_the_record_builds_no_accelerator(self) -> None:
         """The first snapshot precedes the first mask; reading must not build one."""
@@ -401,3 +395,38 @@ class TestAppliedRecord:
         assert record["acceleration_range"] == ladder
         assert record["density_power"] == 1.6
         assert "schedule_power" not in record
+
+
+class TestTheCacheKeyCoversTheResolvedKwargs:
+    """Two accelerators of one type with different kwargs must not share a table."""
+
+    @staticmethod
+    def _gen(density_power: float) -> KSpaceMaskGenerator:
+        return KSpaceMaskGenerator(
+            num_timesteps=T,
+            default_pattern="variable_density",
+            accelerator_kwargs={
+                "base_acceleration": 2.0,
+                "max_acceleration": 16.0,
+                "center_fraction": 0.08,
+                "seed": 3,
+                "density_power": density_power,
+            },
+        )
+
+    def test_density_power_alone_yields_distinct_tables(self) -> None:
+        cache = MaskTableCache()
+        tables = []
+        for power in (1.0, 4.0):
+            gen = self._gen(power)
+            key = gen.mask_table_key(None, (H, W))
+            tables.append(
+                cache.table_for(key, T, lambda t, g=gen: g.generate_acceleration_mask(t, (H, W)))
+            )
+        assert len(cache) == 2
+        assert not torch.equal(tables[0], tables[1]), "density_power must change the cascade"
+
+    def test_equal_kwargs_share_a_key(self) -> None:
+        assert self._gen(2.0).mask_table_key(None, (H, W)) == self._gen(2.0).mask_table_key(
+            None, (H, W)
+        )

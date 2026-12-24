@@ -28,7 +28,7 @@ For each registered model class the builder tries, in order:
    * ``num_capsules`` → 4
    * ``num_variables`` → 4
    * ``basis_dim`` / ``time_emb_dim`` → 16
-   * ``denoising_model`` / ``base_model`` / ``base_generator`` / ``model`` → a
+   * ``base_model`` / ``base_generator`` / ``model`` → a
      zero-weight 1-layer ``nn.Linear(1, 1)`` stand-in
    * ``generator_factory`` → a callable that returns ``nn.Linear(1, 1)``
    * ``num_scanners`` → 2
@@ -114,7 +114,6 @@ _SDIM_PARAM_NAMES: frozenset[str] = frozenset({"spatial_dims", "ndim"})
 # Param names that receive a module stand-in (nn.Linear)
 _MODULE_PARAM_NAMES: frozenset[str] = frozenset(
     {
-        "denoising_model",
         "base_model",
         "base_generator",
         "model",
@@ -171,9 +170,10 @@ _OVERRIDES: dict[str, dict[str, Any]] = {
         "spatial_shape": (8, 8, 8),
     },
     # Models that wrap a mandatory base model / base generator
-    "adversarial_purification": {"base_model": nn.Linear(1, 1)},
-    "laplace_diffusion_generator": {"denoising_model": nn.Linear(1, 1)},
-    "rician_diffusion": {"denoising_model": nn.Linear(1, 1)},
+    "adversarial_purification": {"base": {"type": "unet"}},
+    "uncertainty_wrapper": {"base": {"type": "unet"}},
+    "laplace_diffusion_generator": {"denoising_model": {"type": "unet"}},
+    "rician_diffusion": {"denoising_model": {"type": "unet"}},
     "scanner_adaptive_generator": {"base_model": nn.Linear(1, 1)},
     "mc_dropout": {"base_generator": nn.Linear(1, 1)},
     "deep_ensemble": {"generator_factory": lambda: nn.Linear(1, 1)},

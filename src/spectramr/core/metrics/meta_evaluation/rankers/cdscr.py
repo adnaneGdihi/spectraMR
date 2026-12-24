@@ -25,6 +25,8 @@ from dataclasses import dataclass, field
 
 import torch
 
+from spectramr.core.rank_select import argsort
+
 from ..descriptors import DescriptorConfig, residual_descriptor
 from ..types import MetricEvaluationDataset, MetricSet, RankingResult
 from .base import BaseRanker
@@ -58,7 +60,7 @@ def _rank_normal_score(values: torch.Tensor) -> torch.Tensor:
     if float(finite_vals.std(unbiased=False).item()) < 1e-12:
         # Constant series: every rank-normal score is 0.
         return out
-    order = torch.argsort(finite_vals)
+    order = argsort(finite_vals)
     ranks = torch.empty_like(order, dtype=torch.float64)
     ranks[order] = torch.arange(1, len(order) + 1, dtype=torch.float64)
     # Average rank within tied groups.

@@ -28,8 +28,8 @@ from typing import Any
 import torch
 from torch import Tensor
 
+from spectramr.core.acquired_lines import acquired_lines
 from spectramr.domain.exceptions import ConfigurationError
-from spectramr.models.diffusion.acquired_line_budget import acquired_lines_of
 from spectramr.models.diffusion.cold_rung import (
     Rung,
     acceleration_over_acquired,
@@ -129,8 +129,8 @@ def _mask_plane(mask: Tensor, tensor: Tensor, line_dim: int | None) -> Tensor:
 
 def _mask_acceleration(plane: Tensor, tensor: Tensor, acquired: Tensor | None, dim: int) -> float:
     rows = plane.expand(tensor.shape[0], -1, -1, -1)
-    support = acquired if acquired is not None else torch.ones_like(acquired_lines_of(rows, dim))
-    per_row = acceleration_over_acquired(acquired_lines_of(rows, dim), support.to(rows.device))
+    support = acquired if acquired is not None else torch.ones_like(acquired_lines(rows, dim))
+    per_row = acceleration_over_acquired(acquired_lines(rows, dim), support.to(rows.device))
     if not torch.allclose(per_row, per_row[:1].expand_as(per_row), rtol=0.0, atol=1e-6):
         raise ValueError(
             "the file's mask keeps a different share of the acquired lines on different "
@@ -178,7 +178,7 @@ def resolve_predict_rung(
 
     if file_mask is None:
         if dim is not None and acquired is not None:
-            carried = acquired_lines_of(tensor, dim)
+            carried = acquired_lines(tensor, dim)
             if not torch.equal(carried, acquired.to(carried.device).bool()):
                 raise ValueError(
                     f"{input_file.name}: --acceleration degrades a fully sampled input, but this "

@@ -8,13 +8,17 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shlex
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from spectramr.core.dispatch_snapshot import snapshot_path
+from spectramr.config.schemas.campaign import ConfigOverrideValue, override_assignments
+from spectramr.core.dispatch_snapshot import parse_manifest_entries, snapshot_path
+from spectramr.infrastructure.execution.cpu_request import resolve_cpus_per_task
+from spectramr.infrastructure.orchestration import operation_launch
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +94,17 @@ class JobStatus:
         # other real terminal states (DEADLINE, BOOT_FAIL, …) now resolve via
         # ``_base_state`` instead of falling through to that default.
         return mapping.get(self._base_state, "submitted")
+
+
+def _shell_path(path: str) -> str:
+    """Quote a path for a bash line; a leading ``${VAR}`` is left for the shell to expand."""
+    return path if path.startswith("${") else shlex.quote(path)
+
+
+def _eval_word(text: str) -> str:
+    """``text`` as one word of ``TRAIN_CMD="..."`` that ``eval`` hands over unexpanded."""
+    # shlex quotes for eval; the backslashes survive the enclosing double-quoted assignment.
+    return re.sub(r'([\\"$`])', r"\\\1", shlex.quote(text))
 
 
 def _array_resume_block(*, resume: bool, fresh: bool) -> str:
@@ -197,6 +212,12 @@ export OMP_NUM_THREADS="${{_THREADS}}"
 export MKL_NUM_THREADS="${{_THREADS}}"
 echo "[ENV] cpus-per-task=${{_CPUS}} gpus=${{GPUS_PER_NODE}} -> OMP_NUM_THREADS=${{_THREADS}} per rank"
 """
+
+
+def _array_run_dirs(manifest_path: str, manifest_text: str | None, output_base: str) -> list[Path]:
+    """The run directory of each arm an array manifest lists (``<output_base>/<stem>``)."""
+    text = Path(manifest_path).read_text() if manifest_text is None else manifest_text
+    return [Path(output_base) / Path(entry).stem for entry in parse_manifest_entries(text)]
 
 
 class SLURMBackend:
@@ -416,8 +437,12 @@ class SLURMBackend:
             timeout=30,
         )
         if result.returncode != 0:
-            logger.warning(f"sacct failed for array jobs {job_ids}: {result.stderr.strip()}")
-            return {}
+            # Raise, never {}: an empty answer reads every task as vanished, and two
+            # such polls mark a still-running arm completed (a terminal state).
+            raise RuntimeError(
+                f"sacct failed for array jobs {job_ids} (exit {result.returncode}): "
+                f"{result.stderr.strip()}; no task state was read, so none was changed"
+            )
         return parse_array_task_lines(result.stdout)
 
     # ── Cancel ───────────────────────────────────────────────────
@@ -496,8 +521,9 @@ class SLURMBackend:
         resume: bool = False,
         venv_path: str | None = None,
         test_manifest: str | None = None,
-        config_overrides: dict[str, str] | None = None,
+        config_overrides: dict[str, ConfigOverrideValue] | None = None,
         checkpoint_injections: dict[str, str] | None = None,
+        verb: str = "train",
     ) -> str:
         """Generate a SLURM job script for a single experiment.
 
@@ -521,10 +547,14 @@ class SLURMBackend:
             checkpoint_injections: ``inject_as`` -> parent run dir; the parent's
                 checkpoint is resolved when the job starts, and the job exits 3
                 if the parent left none.
+            verb: ``train`` or ``checkpoint-op run``; the latter takes no resume or overrides, and
+                its injected checkpoints become ``--source`` arguments.
 
         Returns:
             Complete bash script content.
         """
+        if verb != "train" and (resume or config_overrides):
+            raise ValueError(f"verb {verb!r} takes no resume or config_overrides")
         params = {
             # No literal here: ResourceSpec is the single owner of account
             # resolution ($SPECTRAMR_SLURM_ACCOUNT). This generator used to
@@ -545,6 +575,12 @@ class SLURMBackend:
         }
         if slurm_params:
             params.update(slurm_params)
+        params["cpus_per_task"] = resolve_cpus_per_task(
+            params["cpus_per_task"],
+            lambda: [Path(output_dir)] if verb == "train" else [],
+            gpus=params["gpus"],
+            nodes=params["nodes"],
+        )
 
         if venv_path is None:
             venv_path = f"{base_dir}/.venv/bin/activate"
@@ -555,16 +591,17 @@ class SLURMBackend:
         # are written directly into the campaign directory structure.
         output_override = f" -O training.output_dir={output_dir}"
 
-        extra_overrides = ""
-        if config_overrides:
-            for key, value in config_overrides.items():
-                extra_overrides += f" -O {key}={value}"
+        extra_overrides = "".join(
+            f" -O {_eval_word(assignment)}"
+            for assignment in override_assignments(config_overrides or {})
+        )
 
         # A parent's checkpoint is chosen when this job starts, after the dependency
         # finished: best, else its latest step. Resolving at submission would see nothing.
         # The path is shell-quoted because a campaign dir may hold spaces or a `$`.
         injection_lines = ""
-        for i, (key, parent_dir) in enumerate(sorted((checkpoint_injections or {}).items())):
+        source_vars: list[str] = []
+        for i, (key, parent_dir) in enumerate((checkpoint_injections or {}).items()):  # insertion order = source order
             var = f"PARENT_CHECKPOINT_{i}"
             fatal = f"FATAL: could not resolve a checkpoint from {parent_dir} to inject as {key}"
             injection_lines += (
@@ -572,6 +609,9 @@ class SLURMBackend:
                 f'{shlex.quote(f"{parent_dir}/checkpoints")})" '
                 f"|| {{ echo {shlex.quote(fatal)} >&2; exit 3; }}\n"
             )
+            source_vars.append(var)
+            if verb != "train":
+                continue
             # `\$` defers the expansion to `eval`, which then quotes the value once.
             extra_overrides += f' -O {key}=\\"\\${{{var}}}\\"'
 
@@ -604,6 +644,20 @@ class SLURMBackend:
             mail_user=os.environ.get(env_names.SPECTRAMR_SLURM_MAIL_USER),
         )
 
+        launch_block = operation_launch.launch_block(
+            verb,
+            config_path=config_path,
+            nodes=params["nodes"],
+            resume_flag=resume_flag,
+            output_override=output_override,
+            extra_overrides=extra_overrides,
+            injection_lines=injection_lines,
+            run_dir=output_dir,
+            source_vars=tuple(source_vars),
+        )
+        epilogue = operation_launch.epilogue(
+            verb, experiment_name=experiment_name, output_dir=output_dir, test_manifest=test_manifest
+        )
         script = f"""{header}
 # ── Diagnostics ──
 echo "=========================================="
@@ -625,7 +679,7 @@ source "{venv_path}"
 # The package lives in src/, so the repo root alone selects nothing: the job then imports
 # whichever clone the venv's editable install points at, which can be an older tree than
 # the one this script was generated for.
-export PYTHONPATH={base_dir}/src:{base_dir}:${{PYTHONPATH:-}}
+export PYTHONPATH={_shell_path(base_dir)}/src:{_shell_path(base_dir)}:${{PYTHONPATH:-}}
 # Bytecode cache: write .pyc to NODE-LOCAL scratch rather than disabling
 # it. With ~1000 spectramr.* modules, disabling the cache forced a full
 # source recompile on EVERY array task — a large, repeated startup tax on
@@ -640,7 +694,7 @@ export PYTHONPYCACHEPREFIX="${{TMPDIR:-/tmp}}/${{USER}}/spectramr_pycache"
 # (once per process — audit and train are separate processes).
 export SPECTRAMR_SUPPRESS_CLINICAL_WARNING=1
 
-cd {base_dir}
+cd {_shell_path(base_dir)} || exit 3
 
 {_granted_topology_block(base_dir, params["cpus_per_task"])}
 {_environment_guard_block(base_dir)}
@@ -650,50 +704,7 @@ echo "CUDA: $(python -c 'import torch; print(torch.cuda.get_device_name(0) if to
 echo "spectramr: $(python -c 'import spectramr; print(spectramr.__file__)' 2>/dev/null)"
 echo ""
 
-# ── Training ──
-# Note: training.output_dir is overridden to redirect all outputs
-# (checkpoints, metrics CSVs) into the campaign directory tree.
-# v6.2 PR-14: when the per-arm parallel block requests >1 GPU, dispatch
-# through torchrun so FSDP / DDP land on every rank. Single-GPU path is
-# unchanged.
-#
-# The multi-rank verb is `train-distributed`, NOT `train`: `train` never calls
-# `setup_distributed`, so no process group exists and every group-requiring
-# strategy raises out of `_require_process_group` during `adopt` -- at Stage B,
-# after the model and the data are already built. `launcher.py` fixed the same
-# defect in its own emitter; this was the copy that kept it (#2228).
-NUM_GPUS=${{GPUS_PER_NODE}}
-NUM_NODES={params["nodes"]}
-# The first link follows the arm's own setting. Every REQUEUED link (a wall-clock yield, or a
-# node failure) must continue the run that link started, but tolerate an empty directory: the
-# strict `auto` spelling raises when there is no checkpoint, which is the wall-clock chain's
-# `if-present` spelling the error message itself names.
-RESUME_ARG="{resume_flag}"
-if [[ "${{SLURM_RESTART_COUNT:-0}}" -gt 0 ]]; then
-    RESUME_ARG=" --resume if-present"
-fi
-# A process-group backend (ddp, fsdp, deepspeed) needs torchrun and `train-distributed` even at
-# ONE rank: `train` never creates the group, so the arm builds its model and data and only then
-# refuses at Stage B. The answer comes from the same two functions the array path uses (the
-# arm's declared parallel.strategy, then the strategy registry), not from the GPU count.
-NEEDS_GROUP="$(python -c 'import sys; from spectramr.cli.manifest_dispatch import read_parallel_strategy, requires_process_group; print(int(requires_process_group(read_parallel_strategy(sys.argv[1]))))' "{config_path}")" || {{
-    echo "FATAL: could not read parallel.strategy from {config_path}; refusing to guess the launch verb." >&2
-    exit 3
-}}
-{injection_lines}if [[ "${{NUM_GPUS}}" -gt 1 || "${{NUM_NODES}}" -gt 1 || "${{NEEDS_GROUP}}" -eq 1 ]]; then
-    # Rendezvous on the first allocated node, keyed by the job id: a fixed port
-    # on the node's own name made two jobs on one node join the same c10d group,
-    # and gave every node of a multi-node job a different endpoint.
-    MASTER_ADDR="$(scontrol show hostnames "${{SLURM_JOB_NODELIST:-localhost}}" | head -n1)"
-    MASTER_PORT="$(( 20000 + (${{SLURM_JOB_ID:-0}} % 20000) ))"
-    # One torchrun per node: a batch script runs on the first node only, so
-    # nodes > 1 needs srun to put a launcher on each of them.
-    LAUNCH=""
-    [[ "${{NUM_NODES}}" -gt 1 ]] && LAUNCH="srun --kill-on-bad-exit=1 --ntasks=${{NUM_NODES}} --ntasks-per-node=1 "
-    TRAIN_CMD="${{LAUNCH}}torchrun --nproc_per_node=${{NUM_GPUS}} --nnodes=${{NUM_NODES}} --rdzv_id=${{SLURM_JOB_ID:-spectramr}} --rdzv_backend=c10d --rdzv_endpoint=${{MASTER_ADDR}}:${{MASTER_PORT}} -m spectramr.cli train-distributed --config \\"{config_path}\\"${{RESUME_ARG}}{output_override}{extra_overrides}"
-else
-    TRAIN_CMD="python -m spectramr.cli train --config \\"{config_path}\\"${{RESUME_ARG}}{output_override}{extra_overrides}"
-fi
+{launch_block}
 
 echo "Config: {config_path}"
 echo "Output: {output_dir}"
@@ -739,41 +750,7 @@ if [[ -n "${{SPECTRAMR_WALL_CLOCK_MARKER:-}}" && -f "${{SPECTRAMR_WALL_CLOCK_MAR
     exit 1
 fi
 
-if [[ ${{TRAIN_EXIT_CODE}} -eq 0 ]]; then
-    echo ""
-    echo "✅ Training completed: {experiment_name}"
-
-    # ── Automated Inference ──
-    # Python chooses the checkpoint, with the same rule campaign evaluation uses; a bash
-    # glob here was a second owner and picked the deleted writer's files by mtime (#2853).
-    # With nothing to evaluate the resolver says so on stderr and inference is skipped.
-    CHECKPOINT="$(python -m spectramr.cli.resolve_checkpoint "{output_dir}/checkpoints")" || CHECKPOINT=""
-
-    # Use campaign test manifest if available, fall back to experiment-local
-    MANIFEST=""
-    if [[ -f "{test_manifest or ""}" ]]; then
-        MANIFEST="{test_manifest or ""}"
-    elif [[ -f "{output_dir}/test_split_manifest.txt" ]]; then
-        MANIFEST="{output_dir}/test_split_manifest.txt"
-    fi
-
-    if [[ -n "${{CHECKPOINT}}" && -f "${{CHECKPOINT}}" && -n "${{MANIFEST}}" ]]; then
-        INFER_OUT="{output_dir}/inference_test_split"
-        mkdir -p "${{INFER_OUT}}"
-        python -m spectramr.cli predict \\
-            --model "${{CHECKPOINT}}" \\
-            --input "${{MANIFEST}}" \\
-            --output "${{INFER_OUT}}"
-        echo "Inference results: ${{INFER_OUT}}"
-    else
-        echo "Skipping auto-inference (checkpoint=${{CHECKPOINT:-missing}}, manifest=${{MANIFEST:-missing}})"
-    fi
-else
-    echo ""
-    echo "❌ Training failed: {experiment_name} (exit ${{TRAIN_EXIT_CODE}})"
-fi
-
-echo ""
+{epilogue}echo ""
 echo "End: $(date)"
 exit ${{TRAIN_EXIT_CODE}}
 """
@@ -801,6 +778,8 @@ exit ${{TRAIN_EXIT_CODE}}
         profile_run_dirs_text: str | None = None,
         profile_args: str | None = None,
         profile_args_text: str | None = None,
+        overrides_file: str | None = None,
+        overrides_file_text: str | None = None,
     ) -> str:
         """Generate ONE SLURM job-array script for a whole campaign cohort.
 
@@ -850,6 +829,10 @@ exit ${{TRAIN_EXIT_CODE}}
             profile_run_dirs_text: The list's content, embedded like ``inference_checkpoints_text``.
             profile_args: Frozen ``profile`` flags, one argv element per line (``--verb-args-file``).
             profile_args_text: Its content, embedded the same way.
+            overrides_file: Frozen ``key=value`` list every task forwards to its verb as
+                ``--override`` (``manifest_dispatch --overrides-file``): the campaign's
+                ``config_overrides``.
+            overrides_file_text: Its content, embedded the same way.
 
         Returns:
             Complete bash script content (with the ``--array`` directive).
@@ -900,6 +883,14 @@ exit ${{TRAIN_EXIT_CODE}}
         }
         if slurm_params:
             params.update(slurm_params)
+        # Only training writes a CPU profile; the other arrays do different work.
+        trains = profile_run_dirs is None and inference_checkpoints is None
+        params["cpus_per_task"] = resolve_cpus_per_task(
+            params["cpus_per_task"],
+            lambda: _array_run_dirs(manifest_path, manifest_text, output_base) if trains else [],
+            gpus=params["gpus"],
+            nodes=params["nodes"],
+        )
 
         if venv_path is None:
             venv_path = f"{base_dir}/.venv/bin/activate"
@@ -918,6 +909,9 @@ exit ${{TRAIN_EXIT_CODE}}
             if profile_args is not None and profile_args_text is not None:
                 manifest_block += _embedded_file_block(profile_args, profile_args_text)
                 profile_args = "${ARRAY_MANIFEST_DIR}/" + Path(profile_args).name
+            if overrides_file is not None and overrides_file_text is not None:
+                manifest_block += _embedded_file_block(overrides_file, overrides_file_text)
+                overrides_file = "${ARRAY_MANIFEST_DIR}/" + Path(overrides_file).name
 
         # %C above the task count reads misleadingly — cap it at N.
         eff_concurrency = min(concurrency, n_tasks)
@@ -963,8 +957,10 @@ exit ${{TRAIN_EXIT_CODE}}
             mode_flags = f"--inference-checkpoints {inference_checkpoints}"
         else:
             mode_flags = "--prod ${RESUME_FLAG}"
+        if overrides_file is not None:
+            mode_flags += f" --overrides-file {_shell_path(overrides_file)}"
         # A profile task is filed by its run-dir line, so it takes no --output-base.
-        output_flag = "" if profile_run_dirs is not None else f"--output-base {output_base} \\\n    "
+        output_flag = "" if profile_run_dirs is not None else f"--output-base {_shell_path(output_base)} \\\n    "
 
         script = f"""{header}
 # ── Diagnostics ──
@@ -987,7 +983,7 @@ source "{venv_path}"
 # The package lives in src/, so the repo root alone selects nothing: the job then imports
 # whichever clone the venv's editable install points at, which can be an older tree than
 # the one this script was generated for.
-export PYTHONPATH={base_dir}/src:{base_dir}:${{PYTHONPATH:-}}
+export PYTHONPATH={_shell_path(base_dir)}/src:{_shell_path(base_dir)}:${{PYTHONPATH:-}}
 # Bytecode cache: write .pyc to NODE-LOCAL scratch rather than disabling it.
 # This is the array path — literally "EVERY array task" — so disabling the
 # cache (the old PYTHONDONTWRITEBYTECODE=1) forced a full source recompile of
@@ -1003,7 +999,7 @@ export SPECTRAMR_SUPPRESS_CLINICAL_WARNING=1
 # The device mask is left to Slurm. A hard-coded mask to device 0 pinned every
 # task to the first device whatever --gpus granted, so a four-GPU task saw one.
 
-cd {base_dir}
+cd {_shell_path(base_dir)} || exit 3
 
 {_granted_topology_block(base_dir, params["cpus_per_task"])}
 {_environment_guard_block(base_dir)}
@@ -1016,11 +1012,11 @@ cd {base_dir}
 # experiment (--prod = full config max_iterations), routing output into the
 # campaign tree (<output-base>/<config-stem>).
 python -m spectramr.cli.manifest_dispatch \\
-    --manifest {manifest_path} \\
+    --manifest {_shell_path(manifest_path)} \\
     --index ${{SLURM_ARRAY_TASK_ID}} \\
     --nproc-per-node ${{GPUS_PER_NODE}} \\
     {mode_flags}{audit_flag} \\
-    {output_flag}--dispatch-dir {dispatch_dir}
+    {output_flag}--dispatch-dir {_shell_path(dispatch_dir)}
 TASK_EXIT_CODE=$?
 
 echo ""

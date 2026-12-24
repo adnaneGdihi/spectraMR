@@ -14,13 +14,18 @@ import torch
 
 from spectramr.infrastructure.physics.sampling import (
     ACCELERATOR_TO_MASK_TYPE,
+    FAMILY_KNOBS,
     ColdDiffusionAccelerator,
     MaskGenerator,
     MaskType,
     create_kspace_accelerator,
 )
+from spectramr.infrastructure.physics.sampling.native_cascade import mask_backend_provenance
 from spectramr.infrastructure.physics.sampling_registry import SamplingPatternRegistry
-from spectramr.infrastructure.training.utils.mask_table_cache import MaskTableCache
+from spectramr.infrastructure.training.utils.mask_table_cache import (
+    MaskTableCache,
+    freeze_accelerator_kwargs,
+)
 
 
 class KSpaceMaskGenerator:
@@ -60,6 +65,8 @@ class KSpaceMaskGenerator:
         overrides = pattern_overrides or {}
         self._pattern_overrides = {k.lower(): v for k, v in overrides.items()}
         self._accelerators: dict[str, ColdDiffusionAccelerator] = {}
+        # The kwargs each accelerator was built with, frozen once for the table key.
+        self._frozen_kwargs: dict[str, str] = {}
         self._warned_about_factor = False
         # Device-resident cascade cache; see ``mask_table_cache`` for why the
         # fixed-seed path is memoisable and the dynamic-mask path is not.
@@ -75,13 +82,6 @@ class KSpaceMaskGenerator:
         return SamplingPatternRegistry.resolve(pattern)
 
     def _accelerator_kwargs_for(self, key: str) -> dict[str, Any]:
-        """_accelerator_kwargs_for.
-
-        Args:
-            key (str): Description.
-        Returns:
-            dict[str, Any]: Description.
-        """
         overrides = self._pattern_overrides.get(key.lower())
         if overrides is None:
             overrides = self._pattern_overrides.get(
@@ -104,6 +104,12 @@ class KSpaceMaskGenerator:
         unset = "<accelerator default>"
         base, peak = kwargs.get("base_acceleration"), kwargs.get("max_acceleration")
         seed = kwargs.get("seed", unset)
+        backend = mask_backend_provenance(self._resolve_acceleration_type(declared), self.device)
+        unseeded = (
+            "None: global RNG, redrawn per call"
+            if backend["mask_backend"] == "torch"
+            else "None: the native stream draws at seed 0"
+        )
         record = {
             "pattern": declared,
             "family": self._resolve_acceleration_type(declared),
@@ -112,10 +118,11 @@ class KSpaceMaskGenerator:
             "min_center_fraction": kwargs.get("min_center_fraction", unset),
             "acceleration_schedule": kwargs.get("acceleration_schedule", unset),
             "enforce_nested": kwargs.get("enforce_nested", unset),
-            "mask_seed": "None: global RNG, redrawn per call" if seed is None else seed,
+            "mask_seed": unseeded if seed is None else seed,
+            "backend_provenance": backend,
         }
         # A step schedule indexes the ladder, so [base, max] alone misstates it.
-        for key in ("acceleration_range", "density_power", "schedule_power"):
+        for key in ("acceleration_range", "density_power", "schedule_power", *FAMILY_KNOBS):
             if key in kwargs:
                 record[key] = kwargs[key]
         return record
@@ -124,13 +131,6 @@ class KSpaceMaskGenerator:
         self,
         pattern: str | None,
     ) -> ColdDiffusionAccelerator:
-        """_get_accelerator.
-
-        Args:
-            pattern (str | None): Description.
-        Returns:
-            ColdDiffusionAccelerator: Description.
-        """
         resolved = self._resolve_acceleration_type(
             pattern or self.default_pattern,
         )
@@ -141,21 +141,27 @@ class KSpaceMaskGenerator:
                 num_timesteps=self.num_timesteps,
                 **kwargs,
             )
+            self._frozen_kwargs[resolved] = freeze_accelerator_kwargs(kwargs)
         return self._accelerators[resolved]
+
+    def mask_table_key(self, pattern: str | None, image_shape: tuple[int, int]) -> tuple[Any, ...]:
+        """The :class:`MaskTableCache` key of ``pattern``'s cascade at ``image_shape``."""
+        accelerator = self._get_accelerator(pattern)
+        resolved = self._resolve_acceleration_type(pattern or self.default_pattern)
+        return MaskTableCache.build_key(
+            resolved,
+            image_shape,
+            self.device,
+            accelerator,
+            resolved_kwargs=self._frozen_kwargs[resolved],
+            num_timesteps=self.num_timesteps,
+        )
 
     def _ensure_batch_dimensions(
         self,
         mask: torch.Tensor,
         batch_size: int,
     ) -> torch.Tensor:
-        """_ensure_batch_dimensions.
-
-        Args:
-            mask (torch.Tensor): Description.
-            batch_size (int): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         if mask.dim() == 2:  # [H, W]
             mask = mask.unsqueeze(0).unsqueeze(0)
         elif mask.dim() == 3:  # [C, H, W]
@@ -300,6 +306,8 @@ class KSpaceMaskGenerator:
                 "``num_timesteps`` matches this generator's."
             )
         accelerator = self._get_accelerator(pattern or self.default_pattern)
+        if accelerator.native:
+            return accelerator.cascade_table(image_shape, self.device)[int(timestep)].clone()
         height, width = image_shape
         mask = accelerator.get_acceleration_mask(
             (1, height, width),
@@ -338,28 +346,18 @@ class KSpaceMaskGenerator:
                 "the batch on CUDA and raise IndexError on CPU."
             )
 
-        # Fast path: serve from a memoised on-device cascade so the timestep
-        # tensor never leaves the accelerator (the host copy below is BLOCKING;
-        # a Scalene profile charged 24.24 % of a run to it, against 0.8 s of
-        # actual mask building). Gated on BOTH sides being off-CPU: a host-side
-        # table would need the index moved back, reintroducing this very sync.
-        # See ``mask_table_cache`` for why memoising is safe here and is not
-        # safe on the dynamic-mask training path.
+        # The native cascade is one table per (shape, seed): the timesteps stay on the device.
+        accelerator = self._get_accelerator(pattern)
+        if accelerator.native:
+            table = accelerator.cascade_table(image_shape, self.device)
+            index = timesteps.detach().reshape(-1)[:batch_size].to(table.device, torch.long)
+            # An out-of-range timestep fails in index_select; it never clamps to a neighbour.
+            return table.index_select(0, index)
+
+        # Torch families (radial, spiral, Poisson, multi_mask): memoised on-device cascade, so the
+        # timestep tensor never leaves the accelerator (see ``mask_table_cache``).
         if timesteps.device.type != "cpu" and self.device.type != "cpu":
-            declared_pattern = pattern or self.default_pattern
-            accelerator = self._get_accelerator(declared_pattern)
-            # Key on the RESOLVED type, not the declared spelling: 9 of the 19
-            # canonical types have more than one accepted spelling, and
-            # ``_get_accelerator`` already caches one instance per resolved type,
-            # so two spellings share an accelerator and produce identical masks.
-            # Keying on the spelling held a second, bit-identical table.
-            key = MaskTableCache.build_key(
-                self._resolve_acceleration_type(declared_pattern),
-                image_shape,
-                acceleration_factor,
-                self.device,
-                accelerator,
-            )
+            key = self.mask_table_key(pattern, image_shape)
             table = self._mask_tables.table_for(
                 key,
                 self.num_timesteps,
@@ -372,9 +370,6 @@ class KSpaceMaskGenerator:
                 .reshape(-1)[:batch_size]
                 .to(device=table.device, dtype=torch.long)
             )
-            # A timestep outside [0, num_timesteps) raises a device-side index
-            # error here. That is deliberate: it fails loud rather than
-            # clamping to a neighbouring mask (non-negotiable 3).
             return table.index_select(0, index)
 
         # Single host sync for the whole batch instead of one ``.item()`` per

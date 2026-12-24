@@ -11,7 +11,8 @@ Tests verify physics-level correctness properties from Uecker et al. MRM 2014:
 
 from __future__ import annotations
 
-import logging
+from typing import Any
+
 import math
 
 import numpy as np
@@ -20,7 +21,6 @@ import torch
 
 from spectramr.infrastructure.physics import coil_sensitivity as coil_sensitivity_mod
 from spectramr.infrastructure.physics.coil_sensitivity import (
-    _robust_eigh,
     coil_combine_sense,
     espirit_min_acs_size,
     estimate_csm_espirit,
@@ -182,6 +182,31 @@ class TestESPIRiTMinAcsSize:
         smaps = estimate_csm_espirit(kspace, num_coils=16, acs_size=acs, kernel_size=6)
         assert smaps.shape == kspace.shape
         assert torch.isfinite(smaps).all()
+
+
+class TestESPIRiTAcsWindow:
+    """The window is the only k-space the estimate reads, so a cache may key on it."""
+
+    def test_it_is_centred_and_clamped(self) -> None:
+        assert coil_sensitivity_mod.espirit_acs_window(256, 256, 20) == (
+            slice(118, 138),
+            slice(118, 138),
+        )
+        assert coil_sensitivity_mod.espirit_acs_window(16, 64, (24, 8)) == (
+            slice(0, 16),
+            slice(28, 36),
+        )
+
+    def test_the_maps_ignore_kspace_outside_it(self) -> None:
+        kspace, _ = _make_birdcage_kspace(num_coils=4, height=48, width=48)
+        rows, cols = coil_sensitivity_mod.espirit_acs_window(48, 48, 24)
+        outside = torch.ones_like(kspace)
+        outside[..., rows, cols] = 0
+        altered = kspace + 5.0 * outside
+        reference = estimate_csm_espirit(kspace, num_coils=4, acs_size=24, kernel_size=6)
+        assert torch.equal(
+            estimate_csm_espirit(altered, num_coils=4, acs_size=24, kernel_size=6), reference
+        )
 
 
 class TestESPIRiTNumericalSanity:
@@ -439,6 +464,22 @@ class TestCoilCombineSense:
         assert torch.allclose(scaled, base / 3.0, atol=1e-5)
 
 
+def test_shared_sense_denominator_is_bit_identical() -> None:
+    """A precomputed ``sense_denominator`` gives exactly the combine's own divide."""
+    from spectramr.infrastructure.physics.coil_sensitivity import sense_denominator
+
+    g = torch.Generator().manual_seed(3)
+    smaps = torch.randn(2, 4, 12, 10, dtype=torch.complex64, generator=g)
+    smaps[:, :, :2] *= 1e-4  # some voxels under the floor
+    coils = torch.randn(2, 4, 12, 10, dtype=torch.complex64, generator=g)
+    for frac in (0.0, 1e-2):
+        shared = sense_denominator(smaps, frac)
+        assert torch.equal(
+            coil_combine_sense(coils, smaps, frac),
+            coil_combine_sense(coils, smaps, denominator=shared),
+        )
+
+
 class TestSenseSupportFloor:
     """The denominator floor must kill the air blow-up WITHOUT biasing the object (#603).
 
@@ -536,67 +577,74 @@ class TestSenseSupportFloor:
         assert torch.allclose(batched[:1], alone, atol=1e-6)
 
 
-class TestRobustEighCusolverFallback:
-    """Regression: cuSOLVER's batched Hermitian eigensolver
-    (``cusolverDnXsyevBatched``) requests a pathological workspace for large
-    batches of small *complex* matrices — ~33 GiB for a ``(65536, 4, 4)``
-    complex64 batch (the per-pixel ESPIRiT Gram). Depending on GPU capacity
-    this surfaces as ``CUSOLVER_STATUS_INVALID_VALUE`` (buffer-size overflow)
-    or a CUDA OOM. The misleading "input contains NaN" hint does not apply —
-    the buffer-size query never reads the data.
+class TestEspiritEighRunsInSpectramrIo:
+    """The per-pixel Gram eigh runs spectramr_io's ``linalg:eigh`` op, and the maps equal the
+    ``torch.linalg.eigh`` result up to rounding (its eigenvector phase is absorbed by the
+    phase_ref_coil rotation; the null projector and eigenvalues are phase-invariant)."""
 
-    Before the fix this exception escaped ``estimate_csm_espirit`` and forced
-    the m4raw pseudo-GT to silently fall back to RSS coil maps, changing
-    ``x_gt`` and invalidating downstream sim2rank/BT comparisons.
-    """
+    @staticmethod
+    def _spy(monkeypatch):
+        from spectramr_io import dispatch
 
-    def test_robust_eigh_falls_back_to_cpu_on_backend_error(self, monkeypatch) -> None:
-        """A simulated cuSOLVER LinAlgError on the first eigh call must trigger
-        exactly one CPU-LAPACK retry that returns the correct decomposition."""
+        seen: list[tuple[str, str]] = []
+        real = dispatch.op
+
+        def spy(name, *tensors, **kw):
+            seen.append((name, tensors[0].device.type))
+            return real(name, *tensors, **kw)
+
+        monkeypatch.setattr(dispatch, "op", spy)
+        return seen
+
+    @pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
+    def test_op_fires_and_maps_match_torch_eigh(self, monkeypatch, dtype) -> None:
         from spectramr.infrastructure.physics import coil_sensitivity as cs
 
-        torch.manual_seed(0)
-        g = torch.randn(128, 4, 6, dtype=torch.complex64)
-        gram = g @ g.conj().transpose(-2, -1)  # Hermitian PSD, finite
-        ref_vals, _ = torch.linalg.eigh(gram)
+        kspace, _ = _make_birdcage_kspace(num_coils=4, height=48, width=48)
+        kspace = kspace.to(dtype)
+        kw = {"num_coils": 4, "kernel_size": 6, "acs_size": 24, "return_subspace": True}
+        monkeypatch.setattr(cs, "hermitian_eigh", torch.linalg.eigh)
+        old = estimate_csm_espirit(kspace, **kw)
+        monkeypatch.undo()
+        seen = self._spy(monkeypatch)
+        new = estimate_csm_espirit(kspace, **kw)
+        assert ("linalg:eigh", "cpu") in seen
+        tol = 1e-4 if dtype == torch.complex64 else 1e-10
+        torch.testing.assert_close(new.maps, old.maps, atol=tol, rtol=0)
+        torch.testing.assert_close(new.leading_eigenvalue, old.leading_eigenvalue, atol=tol, rtol=0)
+        torch.testing.assert_close(new.second_eigenvalue, old.second_eigenvalue, atol=tol, rtol=0)
+        torch.testing.assert_close(new.null_projector, old.null_projector, atol=tol, rtol=0)
 
-        real_eigh = torch.linalg.eigh
-        calls = {"n": 0}
+    @pytest.mark.gpu
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA kernel")
+    def test_cuda_op_fires_without_host_sync_in_the_eigh(self, monkeypatch) -> None:
+        from spectramr.infrastructure.physics.native_linalg import hermitian_eigh
 
-        def flaky_eigh(mat):
-            calls["n"] += 1
-            if calls["n"] == 1:
-                raise torch.linalg.LinAlgError(
-                    "cusolver error: CUSOLVER_STATUS_INVALID_VALUE"
-                )
-            return real_eigh(mat)
-
-        monkeypatch.setattr(torch.linalg, "eigh", flaky_eigh)
-
-        vals, vecs = cs._robust_eigh(gram)
-
-        assert calls["n"] == 2, "must retry exactly once after the backend error"
-        assert torch.isfinite(vals).all()
-        torch.testing.assert_close(vals, ref_vals, rtol=1e-5, atol=1e-5)
-        # Eigenvectors are unique only up to per-vector phase; verify via the
-        # phase-invariant reconstruction M ~= V diag(lambda) V^H.
-        recon = (
-            vecs @ torch.diag_embed(vals.to(vecs.dtype)) @ vecs.conj().transpose(-2, -1)
-        )
-        torch.testing.assert_close(recon, gram, rtol=1e-4, atol=1e-4)
-
-    def test_robust_eigh_happy_path_matches_eigh(self) -> None:
-        """When the backend succeeds, ``_robust_eigh`` is a transparent
-        pass-through with no extra cost (no spurious CPU retry)."""
-        from spectramr.infrastructure.physics import coil_sensitivity as cs
-
-        torch.manual_seed(1)
-        g = torch.randn(64, 4, 5, dtype=torch.complex64)
+        seen = self._spy(monkeypatch)
+        g = torch.randn(65536, 4, 6, dtype=torch.complex64, device="cuda")
         gram = g @ g.conj().transpose(-2, -1)
-        ref_vals, ref_vecs = torch.linalg.eigh(gram)
-        vals, vecs = cs._robust_eigh(gram)
-        torch.testing.assert_close(vals, ref_vals)
-        torch.testing.assert_close(vecs, ref_vecs)
+        torch.cuda.synchronize()
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            w, v = hermitian_eigh(gram)
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
+        assert ("linalg:eigh", "cuda") in seen
+        ref_w, ref_v = torch.linalg.eigh(gram.cpu())
+        torch.testing.assert_close(w.cpu(), ref_w, atol=2e-4, rtol=2e-5)
+        p_new = v[..., -1:] @ v[..., -1:].conj().transpose(-2, -1)
+        p_ref = ref_v[..., -1:] @ ref_v[..., -1:].conj().transpose(-2, -1)
+        torch.testing.assert_close(p_new.cpu(), p_ref, atol=2e-3, rtol=0)
+
+    def test_autograd_input_keeps_torch_eigh(self) -> None:
+        from spectramr.infrastructure.physics.native_linalg import hermitian_eigh
+
+        g = torch.randn(8, 4, 5, dtype=torch.complex128)
+        gram = (g @ g.conj().transpose(-2, -1)).requires_grad_()
+        w, _ = hermitian_eigh(gram)
+        assert w.requires_grad
+        w.sum().backward()
+        assert gram.grad is not None
 
     @pytest.mark.gpu
     def test_estimate_csm_espirit_succeeds_on_full_size_image(self) -> None:
@@ -729,6 +777,23 @@ class TestSenseGfactorMap:
         with pytest.raises(ValueError):
             sense_gfactor_map(smaps, accel=4)
 
+    @pytest.mark.parametrize("accel", [2, 3, 4])
+    def test_gfactor_runs_the_io_eigh_and_matches_torch_eigh(self, monkeypatch, accel) -> None:
+        # The g-factor reads |V|^2 only, so the io eigh's phase convention drops out; measured
+        # max relative difference to torch.linalg.eigh is 1.9e-6 (complex64, R = 2..4).
+        from spectramr.infrastructure.physics import coil_sensitivity as cs
+
+        smaps = self._rand_smaps(8, 12 * accel, 16, seed=3)
+        monkeypatch.setattr(cs, "hermitian_eigh", torch.linalg.eigh)
+        ref = sense_gfactor_map(smaps, accel=accel)
+        monkeypatch.undo()
+        calls = []
+        real = cs.hermitian_eigh
+        monkeypatch.setattr(cs, "hermitian_eigh", lambda m: calls.append(m.shape) or real(m))
+        got = sense_gfactor_map(smaps, accel=accel)
+        assert calls and calls[0][-2:] == (accel, accel)
+        torch.testing.assert_close(got, ref, rtol=1e-5, atol=1e-6)
+
 
 class TestEspiritRankViability:
     """Guard: ESPIRiT's block-Hankel calibration must not be rank-deficient.
@@ -770,35 +835,11 @@ class TestEspiritFiniteGuard:
                 torch.full((n, c, c), float("nan"), dtype=mat.dtype),
             )
 
-        monkeypatch.setattr(cs, "_robust_eigh", nan_eigh)
+        monkeypatch.setattr(cs, "hermitian_eigh", nan_eigh)
         kspace, _ = _make_birdcage_kspace(num_coils=4, height=64, width=64)
+        kspace = kspace.requires_grad_()  # a graph keeps the torch solve this guard is on
         with pytest.raises(ValueError, match="non-finite"):
             estimate_csm_espirit(kspace, num_coils=4, kernel_size=6, acs_size=24)
-
-    def test_cusolver_fallback_logs_at_warning(self, monkeypatch, caplog) -> None:
-        """The device→host fallback must be LOUD (WARNING), not silent DEBUG."""
-        import logging
-
-        from spectramr.infrastructure.physics import coil_sensitivity as cs
-
-        real_eigh = torch.linalg.eigh
-        calls = {"n": 0}
-
-        def flaky_eigh(mat):
-            calls["n"] += 1
-            if calls["n"] == 1:
-                raise torch.linalg.LinAlgError(
-                    "cusolver: CUSOLVER_STATUS_INVALID_VALUE"
-                )
-            return real_eigh(mat)
-
-        monkeypatch.setattr(torch.linalg, "eigh", flaky_eigh)
-        gram = torch.randn(16, 4, 5, dtype=torch.complex64)
-        gram = gram @ gram.conj().transpose(-2, -1)
-        with caplog.at_level(logging.WARNING):
-            cs._robust_eigh(gram)
-        assert any(r.levelno == logging.WARNING for r in caplog.records)
-        assert "CPU LAPACK" in caplog.text
 
 
 class TestPowerIterDeterminism:
@@ -810,125 +851,6 @@ class TestPowerIterDeterminism:
         a = estimate_csm_power_iter(kspace, num_coils=4, kernel_size=12)
         b = estimate_csm_power_iter(kspace, num_coils=4, kernel_size=12)
         torch.testing.assert_close(a, b)
-
-
-class TestRobustEighCpuFallbackLatch:
-    """``_robust_eigh`` must fall back once per accelerator, then remember.
-
-    cuSOLVER's batched-complex ``eigh`` asks for a pathological workspace and
-    fails on the per-pixel ESPIRiT Gram. The CPU-LAPACK fallback is correct and
-    deliberate, but it used to re-attempt the doomed GPU call -- and re-emit its
-    WARNING -- once per slice, burying the log in identical lines. The failure is
-    a property of (device, dtype) rather than of the data, so it is latched.
-
-    The latch is accelerator-only: see ``test_cpu_input_is_never_latched``.
-    """
-
-    @pytest.fixture(autouse=True)
-    def _clear_latch(self):
-        coil_sensitivity_mod._EIGH_CPU_FALLBACK.clear()
-        yield
-        coil_sensitivity_mod._EIGH_CPU_FALLBACK.clear()
-
-    @staticmethod
-    def _hermitian(device: str = "cpu", n: int = 4) -> torch.Tensor:
-        torch.manual_seed(0)
-        a = torch.randn(3, n, n, dtype=torch.complex64, device=device)
-        return a + a.conj().transpose(-1, -2)
-
-    @staticmethod
-    def _fail_once(calls: list[str]):
-        """Return an eigh stand-in that fails the first call, then delegates."""
-        real_eigh = torch.linalg.eigh
-
-        def flaky(matrix):
-            calls.append(matrix.device.type)
-            if len(calls) == 1:
-                raise torch.linalg.LinAlgError("simulated cuSOLVER workspace failure")
-            return real_eigh(matrix)
-
-        return flaky
-
-    @pytest.mark.gpu
-    @pytest.mark.skipif(
-        not torch.cuda.is_available(), reason="latch is accelerator-only"
-    )
-    def test_accelerator_fallback_is_latched_and_not_retried(self, monkeypatch) -> None:
-        calls: list[str] = []
-        monkeypatch.setattr(torch.linalg, "eigh", self._fail_once(calls))
-        m = self._hermitian(device="cuda:0")
-
-        _robust_eigh(m)
-        assert (
-            len(calls) == 2
-        ), "first call should attempt on cuda, then fall back to cpu"
-        assert calls == ["cuda", "cpu"]
-        assert ("cuda", m.dtype) in coil_sensitivity_mod._EIGH_CPU_FALLBACK
-
-        _robust_eigh(m)
-        # 3, not 4: the latched call skips the attempt known to fail.
-        assert len(calls) == 3, "latched call must not re-attempt the failing cuda path"
-        assert calls[2] == "cpu"
-
-    @pytest.mark.gpu
-    @pytest.mark.skipif(
-        not torch.cuda.is_available(), reason="latch is accelerator-only"
-    )
-    def test_first_accelerator_fallback_warns_once_then_drops_to_debug(
-        self, monkeypatch, caplog
-    ) -> None:
-        calls: list[str] = []
-        monkeypatch.setattr(torch.linalg, "eigh", self._fail_once(calls))
-        m = self._hermitian(device="cuda:0")
-
-        with caplog.at_level(logging.WARNING):
-            _robust_eigh(m)
-            _robust_eigh(m)
-            _robust_eigh(m)
-
-        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
-        assert len(warnings) == 1, f"expected exactly one warning, got {len(warnings)}"
-        assert "CPU LAPACK" in warnings[0].getMessage()
-
-    @pytest.mark.gpu
-    @pytest.mark.skipif(
-        not torch.cuda.is_available(), reason="latch is accelerator-only"
-    )
-    def test_latched_fallback_still_returns_correct_eigenvalues(
-        self, monkeypatch
-    ) -> None:
-        real_eigh = torch.linalg.eigh
-        m = self._hermitian(device="cuda:0")
-        expected = real_eigh(m)[0]
-
-        calls: list[str] = []
-        monkeypatch.setattr(torch.linalg, "eigh", self._fail_once(calls))
-        first = _robust_eigh(m)[0]
-        second = _robust_eigh(m)[0]
-
-        torch.testing.assert_close(first, expected)
-        torch.testing.assert_close(second, expected)
-        assert first.device == m.device, "results must come back on the original device"
-
-    def test_cpu_input_is_never_latched(self, monkeypatch) -> None:
-        """A CPU matrix has no accelerated path to skip, so it must not latch.
-
-        Latching CPU would make the retry order-dependent and silence the
-        WARNING that ``TestEspiritFiniteGuard`` relies on.
-        """
-        calls: list[str] = []
-        monkeypatch.setattr(torch.linalg, "eigh", self._fail_once(calls))
-        m = self._hermitian(device="cpu")
-
-        _robust_eigh(m)
-        assert not coil_sensitivity_mod._EIGH_CPU_FALLBACK, "CPU must not latch"
-
-    def test_healthy_eigh_never_latches(self) -> None:
-        """A working path must not be poisoned: no fallback, no latch entry."""
-        m = self._hermitian()
-        vals, _ = _robust_eigh(m)
-        torch.testing.assert_close(vals, torch.linalg.eigh(m)[0])
-        assert not coil_sensitivity_mod._EIGH_CPU_FALLBACK
 
 
 def test_rank_deficient_espirit_names_the_viable_acs_size():
@@ -1389,7 +1311,7 @@ class TestReturnSubspace:
         k = self._kspace()
         bare = estimate_csm_espirit(k, num_coils=4, acs_size=24)
         rich = estimate_csm_espirit(k, num_coils=4, acs_size=24, return_subspace=True)
-        assert torch.equal(bare, rich.maps)
+        assert torch.equal(bare, rich.maps)  # both from the host kernel; only the eigen products are torch
 
     def test_the_shapes_are_what_the_consumer_indexes(self):
         rich = estimate_csm_espirit(self._kspace(), num_coils=4, acs_size=24, return_subspace=True)
@@ -1488,3 +1410,157 @@ def test_coil_support_is_where_the_sense_combine_does_not_clamp() -> None:
     image = torch.randn(1, 1, 4, 4, dtype=torch.complex64)
     combined = coil_combine_sense(image * maps, maps)
     torch.testing.assert_close(combined[support[:, 0:1]], image[support[:, 0:1]])
+
+
+# smaps_kspace_spectrum: step 1 of the conditioning, transformed once per map set
+
+
+def _complex_maps(b: int = 2, c: int = 4, h: int = 16, w: int = 16) -> torch.Tensor:
+    g = torch.Generator().manual_seed(3)
+    return torch.complex(torch.randn(b, c, h, w, generator=g), torch.randn(b, c, h, w, generator=g))
+
+
+def _interleaved(maps: torch.Tensor) -> torch.Tensor:
+    return torch.view_as_real(maps).permute(0, 1, 4, 2, 3).reshape(maps.shape[0], -1, *maps.shape[2:])
+
+
+@pytest.mark.parametrize("layout", ["interleaved", "complex"])
+@pytest.mark.parametrize("keyed_on", ["prepared", "complex_source"])
+def test_a_shared_spectrum_prepares_bit_identical_maps(layout: str, keyed_on: str) -> None:
+    """The passed spectrum reproduces the in-place transform exactly, from either key.
+
+    ``complex_source`` is the generator's case: the spectrum is keyed on the contiguous
+    complex maps while ``prepare`` receives their interleaving.
+    """
+    maps = _complex_maps()
+    smaps = _interleaved(maps) if layout == "interleaved" else maps
+    reference = torch.randn(2, smaps.shape[1], 16, 16, dtype=smaps.dtype)
+    spectrum = coil_sensitivity_mod.smaps_kspace_spectrum(maps if keyed_on == "complex_source" else smaps)
+    own, own_scale = coil_sensitivity_mod.prepare_smaps_for_kspace_conditioning(smaps, reference)
+    shared, shared_scale = coil_sensitivity_mod.prepare_smaps_for_kspace_conditioning(
+        smaps, reference, spectrum=spectrum
+    )
+    assert torch.equal(own, shared) and torch.equal(own_scale, shared_scale)
+
+
+def test_the_spectrum_is_transformed_once_per_map_set(monkeypatch) -> None:
+    from spectramr.infrastructure.physics import fft_ops
+
+    calls = []
+    real = fft_ops.fft2c
+    monkeypatch.setattr(fft_ops, "fft2c", lambda x, *a, **k: calls.append(1) or real(x, *a, **k))
+    maps = _complex_maps()
+    first = coil_sensitivity_mod.smaps_kspace_spectrum(maps)
+    assert coil_sensitivity_mod.smaps_kspace_spectrum(maps) is first and len(calls) == 1
+    coil_sensitivity_mod.smaps_kspace_spectrum(maps.clone())
+    maps.mul_(2)
+    coil_sensitivity_mod.smaps_kspace_spectrum(maps)
+    assert len(calls) == 3
+
+
+def test_maps_carrying_grad_get_no_shared_spectrum() -> None:
+    with torch.enable_grad():
+        assert coil_sensitivity_mod.smaps_kspace_spectrum(_complex_maps().requires_grad_()) is None
+
+
+def test_the_spectrum_memo_stays_out_of_a_compiled_graph() -> None:
+    """Python memo state is not traced: a compiled caller gets the eager value."""
+    maps = _complex_maps()
+    compiled = torch.compile(
+        lambda m: coil_sensitivity_mod.smaps_kspace_spectrum(m) * 1, backend="eager"
+    )
+    assert torch.equal(compiled(maps), coil_sensitivity_mod.smaps_kspace_spectrum(maps))
+
+
+class TestEspiritRunsTheHostKernel:
+    """``espirit_maps_into`` serves complex64 CPU k-space without a graph; the rest stays torch."""
+
+    @staticmethod
+    def _spy(monkeypatch) -> list[tuple[int, int]]:
+        calls: list[tuple[int, int]] = []
+        real = coil_sensitivity_mod.espirit_maps_into
+        monkeypatch.setattr(
+            coil_sensitivity_mod,
+            "espirit_maps_into",
+            lambda k, out, rows, cols, *a: calls.append(rows) or real(k, out, rows, cols, *a),
+        )
+        return calls
+
+    def test_the_kernel_fires_and_matches_the_torch_solve_to_float_rounding(self, monkeypatch):
+        kspace, _ = _make_birdcage_kspace(num_coils=4, height=48, width=48, batch_size=2)
+        calls = self._spy(monkeypatch)
+        native = estimate_csm_espirit(kspace, num_coils=4, kernel_size=6, acs_size=24)
+        assert calls == [(12, 36)]
+        graph = kspace.clone().requires_grad_()  # a graph keeps the torch solve
+        ref = estimate_csm_espirit(graph, num_coils=4, kernel_size=6, acs_size=24)
+        assert calls == [(12, 36)]
+        assert float((native - ref.detach()).abs().max() / ref.detach().abs().max()) < 1e-4
+
+    def test_a_dtype_the_kernel_does_not_serve_stays_torch(self, monkeypatch):
+        kspace, _ = _make_birdcage_kspace(num_coils=4, height=48, width=48)
+        calls = self._spy(monkeypatch)
+        estimate_csm_espirit(kspace.to(torch.complex128), num_coils=4, acs_size=24)
+        assert calls == []
+
+    def test_a_subspace_request_takes_its_maps_from_the_kernel_too(self, monkeypatch):
+        kspace, _ = _make_birdcage_kspace(num_coils=4, height=48, width=48)
+        calls = self._spy(monkeypatch)
+        rich = estimate_csm_espirit(kspace, num_coils=4, acs_size=24, return_subspace=True)
+        assert len(calls) == 1 and rich.leading_eigenvalue is not None
+
+    def test_a_strided_view_gets_contiguous_maps(self):
+        kspace, _ = _make_birdcage_kspace(num_coils=4, height=48, width=48)
+        view = kspace.permute(0, 1, 3, 2).contiguous().permute(0, 1, 3, 2)  # not C-contiguous
+        assert not view.is_contiguous()
+        maps = estimate_csm_espirit(view, num_coils=4, acs_size=24)
+        torch.testing.assert_close(maps, estimate_csm_espirit(kspace, num_coils=4, acs_size=24))
+
+    def test_non_finite_k_space_raises_instead_of_emitting_maps(self):
+        kspace, _ = _make_birdcage_kspace(num_coils=4, height=48, width=48)
+        kspace[0, 0, 24, 24] = float("nan")
+        with pytest.raises((ValueError, RuntimeError)):
+            estimate_csm_espirit(kspace, num_coils=4, acs_size=24)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA kernel")
+class TestEspiritCudaRunsInSpectramrIo:
+    """CUDA complex64 no-grad k-space runs ``coils:espirit``, matching the CPU route."""
+
+    @pytest.mark.parametrize(
+        "options",
+        [{}, {"sigma_threshold": 0.1}, {"max_n_keep": 40}, {"phase_ref_coil": 2}],
+        ids=["default", "sigma", "max_n_keep", "phase_ref"],
+    )
+    @pytest.mark.parametrize("subspace", [False, True], ids=["maps", "subspace"])
+    def test_matches_the_cpu_route(self, monkeypatch, options, subspace) -> None:
+        kspace, _ = _make_birdcage_kspace(num_coils=4, height=64, width=48, batch_size=2)
+        kw: dict[str, Any] = {"num_coils": 4, "acs_size": (24, 80), **options}
+        kw["return_subspace"] = subspace
+        ref = estimate_csm_espirit(kspace, **kw)
+        seen = TestEspiritEighRunsInSpectramrIo._spy(monkeypatch)
+        got = estimate_csm_espirit(kspace.cuda(), **kw)
+        lazy = estimate_csm_espirit(kspace.conj().resolve_conj().cuda().conj(), **kw)
+        neg = estimate_csm_espirit(torch._neg_view((-kspace).cuda()), **kw)
+        assert seen == [("coils:espirit", "cuda")] * 3
+        def tensors(r: Any) -> tuple[torch.Tensor, ...]:
+            return tuple(r) if subspace else (r,)  # maps come first
+
+        for out, want in zip(tensors(got), tensors(ref), strict=True):
+            assert out.is_cuda
+            torch.testing.assert_close(out.cpu(), want, atol=1e-4, rtol=0)
+        torch.testing.assert_close(tensors(lazy)[0], tensors(got)[0], atol=1e-6, rtol=0)
+        torch.testing.assert_close(tensors(neg)[0], tensors(got)[0], atol=1e-6, rtol=0)
+
+    def test_non_finite_data_raises(self) -> None:
+        kspace = torch.full((1, 4, 32, 32), complex("nan"), dtype=torch.complex64, device="cuda")
+        with pytest.raises(ValueError):
+            estimate_csm_espirit(kspace, num_coils=4)
+
+    @pytest.mark.parametrize("case", ["grad", "complex128"])
+    def test_unserved_input_keeps_torch(self, monkeypatch, case) -> None:
+        kspace = _make_birdcage_kspace(num_coils=4, height=32, width=32)[0].cuda()
+        kspace = kspace.requires_grad_() if case == "grad" else kspace.to(torch.complex128)
+        seen = TestEspiritEighRunsInSpectramrIo._spy(monkeypatch)
+        estimate_csm_espirit(kspace, num_coils=4)
+        assert not [n for n, _ in seen if n == "coils:espirit"]

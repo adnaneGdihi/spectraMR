@@ -7,8 +7,13 @@ microtrabecular bone) is geometrically preserved by the reconstruction.
 
 .. math::
 
-    \text{HFEN} = \frac{\| \text{LoG}(\hat{x}) - \text{LoG}(x) \|_1}
-                       {\| \text{LoG}(x) \|_1 + \epsilon}
+    \text{HFEN}_i = \frac{\| \text{LoG}(\hat{x}_i) - \text{LoG}(x_i) \|_1}
+                         {\| \text{LoG}(x_i) \|_1}
+
+per slice :math:`i`; the batch value is the mean over slices, so a slice's score does
+not depend on its batch-mates. ``pred = c * target`` scores :math:`|c - 1|` and a zero
+prediction 1.0. A slice whose target has no LoG energy (all zeros) is NaN and drops out
+of the mean; a batch of only such slices is NaN.
 
 Higher HFEN indicates worse edge preservation (lower is better).
 
@@ -19,11 +24,15 @@ Reference:
 
 from __future__ import annotations
 
+from typing import Any
+
 import torch
 import torch.nn.functional as F
 from torch import Tensor
 
+from spectramr.core.metrics.batch_memo import memo
 from spectramr.core.metrics.registry import register_metric
+from spectramr.core.volume_layout import fold_depth_into_batch
 
 
 def _log_kernel(size: int = 15, sigma: float = 1.5) -> Tensor:
@@ -54,7 +63,7 @@ def _log_kernel(size: int = 15, sigma: float = 1.5) -> Tensor:
     return log.unsqueeze(0).unsqueeze(0)  # (1, 1, size, size)
 
 
-@register_metric("hfen", aliases=["HFEN", "HighFrequencyErrorNorm"])
+@register_metric("hfen")
 class HFENMetric:
     """High-Frequency Error Norm.
 
@@ -72,7 +81,7 @@ class HFENMetric:
         self,
         kernel_size: int = 15,
         sigma: float = 1.5,
-        **kwargs,  # absorb unknown kwargs (e.g. device= from InfrastructureBuilder)
+        **kwargs: Any,  # absorb unknown kwargs (e.g. device= from InfrastructureBuilder)
     ) -> None:
         """Initialise HFEN.
 
@@ -82,6 +91,7 @@ class HFENMetric:
         """
         self._kernel = _log_kernel(kernel_size, sigma)
         self._pad = kernel_size // 2
+        self._reference_slot = f"hfen_reference:{kernel_size}:{sigma}"
         # A pageable host-to-device copy is a sync, so the kernel is uploaded once
         # per (device, dtype) rather than on every call.
         self._kernel_cache: dict[tuple[torch.device, torch.dtype], Tensor] = {}
@@ -91,24 +101,13 @@ class HFENMetric:
         """Metric canonical name."""
         return "hfen"
 
-    @property
-    def higher_is_better(self) -> bool:
-        """Lower HFEN → better edge preservation."""
-        return False
+    higher_is_better = False
 
     def _apply_log(self, x: Tensor) -> Tensor:
-        """Apply LoG filter to a ``(B, C, H, W)`` or ``(B, C, D, H, W)`` tensor.
+        """Apply the 2-D LoG filter to ``(B, C, H, W)`` or a depth-last ``(B, C, H, W, D)`` volume.
 
-        Accepts 2D-spatial (4D) and 3D-spatial (5D) inputs. 5D volumes
-        are processed slice-by-slice along ``D``; the kernel is a
-        2D LoG. Rank-3 ``(C, H, W)`` and rank-2 ``(H, W)`` inputs are
-        promoted with leading singleton batch dims.
-
-        Previous implementation used ``reshape(B*C, 1, H, W)`` against
-        ``x.shape[-2:]``, which silently mismatched the element count
-        for 5D inputs (``B*C*D*H*W ≠ B*C*H*W``) and triggered the
-        ``"shape ... invalid for input of size N"`` warning observed in
-        the 2026-05-14 smoke run.
+        A volume is filtered slice by slice along ``D``. Rank-3 ``(C, H, W)`` and rank-2
+        ``(H, W)`` inputs are promoted with leading singleton batch dims.
         """
         key = (x.device, x.dtype)
         kernel = self._kernel_cache.get(key)
@@ -129,11 +128,14 @@ class HFENMetric:
             return filtered.reshape(B, C, H, W)
 
         if x.dim() == 5:
-            # (B, C, D, H, W) — fold depth into the per-slice batch
-            B, C, D, H, W = x.shape
-            x_flat = x.reshape(B * C * D, 1, H, W)
-            filtered = F.conv2d(x_flat, kernel, padding=self._pad)
-            return filtered.reshape(B, C, D, H, W)
+            # Depth-last volume: filter each (H, W) slice, return the same layout.
+            (folded,), depth = fold_depth_into_batch(x)
+            n, C, H, W = folded.shape
+            filtered = F.conv2d(folded.reshape(n * C, 1, H, W), kernel, padding=self._pad)
+            filtered = filtered.reshape(n, C, H, W)
+            if depth == 1:
+                return filtered.reshape(x.shape)
+            return filtered.reshape(n // depth, depth, C, H, W).permute(0, 2, 3, 4, 1)
 
         raise ValueError(
             f"[HFEN] Unsupported input rank {x.dim()} (shape={tuple(x.shape)}). "
@@ -141,12 +143,12 @@ class HFENMetric:
             "to higher-rank tensors without an explicit reduction policy."
         )
 
-    @torch.no_grad()
+    @torch.no_grad()  # type: ignore[misc]
     def __call__(
         self,
         prediction: Tensor,
         target: Tensor,
-        **kwargs,
+        **kwargs: Any,
     ) -> Tensor:
         """Compute HFEN.
 
@@ -155,22 +157,34 @@ class HFENMetric:
             target: Ground truth ``(B, C, H, W)``.
 
         Returns:
-            0-d tensor on the input's device (lower = better). It stays on the
-            device so the metrics computer's fused host transfer is the only sync.
+            0-d tensor on the input's device (lower = better): the mean of the
+            per-slice ratios, NaN when no slice is defined. It stays on the device
+            so the metrics computer's fused host transfer is the only sync.
         """
         # Handle complex inputs → magnitude
         if torch.is_complex(prediction):
             prediction = prediction.abs()
-        if torch.is_complex(target):
-            target = target.abs()
 
-        pred_log = self._apply_log(prediction)
-        tgt_log = self._apply_log(target)
+        def reference() -> Tensor:
+            magnitude = target.abs() if torch.is_complex(target) else target
+            return self._slices(self._apply_log(magnitude))
 
-        numerator = (pred_log - tgt_log).abs().sum()
-        denom = tgt_log.abs().sum() + 1e-8
+        pred_log = self._slices(self._apply_log(prediction))
+        # The zero-filled baseline and the prediction are graded against one reference.
+        tgt_log = memo(self._reference_slot, reference, target)
 
-        return numerator / denom
+        numerator = (pred_log - tgt_log).abs().sum(dim=1)
+        denom = tgt_log.abs().sum(dim=1)
+        # A slice whose target has no LoG energy has no edges to preserve: NaN, not a huge ratio.
+        per_slice = torch.where(denom > 0, numerator / denom.clamp_min(1e-30), float("nan"))
+        return torch.nanmean(per_slice)
+
+    @staticmethod
+    def _slices(filtered: Tensor) -> Tensor:
+        """``[N, K]``: one row per 2-D slice (depth-last volumes split along ``D``)."""
+        if filtered.dim() == 5:
+            filtered = filtered.permute(0, 4, 1, 2, 3).flatten(0, 1)
+        return filtered.flatten(1)
 
 
 __all__ = ["HFENMetric"]

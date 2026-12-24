@@ -179,3 +179,29 @@ def test_evaluator_raises_clear_error_when_sklearn_absent(monkeypatch) -> None:
     target = torch.tensor([0, 1, 0, 0])
     with pytest.raises(ImportError, match="scikit-learn"):
         ClassificationEvaluator(num_classes=2)(pred, target)
+
+
+def test_sklearn_is_imported_at_first_use_not_by_the_metric_walk() -> None:
+    """The metric-registry walk imports this module on every launch; sklearn (+ pandas) cost ~1 s there."""
+    import os
+    import subprocess
+    import sys
+    import textwrap
+
+    code = textwrap.dedent(
+        """
+        import sys
+        import torch
+        from spectramr.core.metrics.classification import ClassificationEvaluator
+        assert 'sklearn' not in sys.modules, 'importing the metric registry imported sklearn'
+        ClassificationEvaluator(num_classes=2)(torch.tensor([0, 1, 1, 0]), torch.tensor([0, 1, 0, 0]))
+        assert 'sklearn.metrics' in sys.modules
+        print('OK')
+        """
+    )
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
+    env.setdefault("SPECTRAMR_SUPPRESS_CLINICAL_WARNING", "1")
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=600
+    )
+    assert result.returncode == 0, result.stderr

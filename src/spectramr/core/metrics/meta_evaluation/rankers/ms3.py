@@ -81,10 +81,6 @@ class MS3Config:
     lambda_spec: float = 0.3  # λ₂ — weight on the specificity term
 
 
-def _empty(method: str) -> RankingResult:
-    return RankingResult(method=method, scores={}, ranks=[], diagnostics={})
-
-
 def _abs_pearson(a: torch.Tensor, b: torch.Tensor) -> float:
     """``|corr(a, b)|`` over the severity axis; constant input → 0.0, never NaN."""
     x = np.nan_to_num(a.detach().cpu().numpy().astype(np.float64))
@@ -110,7 +106,7 @@ class MS3Ranker(BaseRanker):
 
     def rank(self, metric_set: MetricSet, dataset: MetricEvaluationDataset) -> RankingResult:
         if dataset.n_samples == 0:
-            return _empty(self.method_name)
+            return RankingResult.empty(self.method_name)
 
         names = metric_set.names()
         n_metrics = len(names)
@@ -132,9 +128,9 @@ class MS3Ranker(BaseRanker):
                 row = family_avgs.get(fam)
                 if row is None:
                     continue
-                mat.setdefault(fam, []).append(row)  # type: ignore[union-attr]
+                mat.setdefault(fam, []).append(row)
         mat = {
-            fam: torch.stack(rows, dim=0)  # type: ignore[arg-type]
+            fam: torch.stack(rows, dim=0)
             for fam, rows in mat.items()
             if rows
         }
@@ -174,14 +170,14 @@ class MS3Ranker(BaseRanker):
         sqrt_2t = math.sqrt(2.0 * max(n_t, 1))
 
         for axis in axes:
-            traj = mat[axis]  # (M, T)
+            axis_traj = mat[axis]  # (M, T)
 
             # Signed tie-corrected Spearman per metric row (scipy mid-ranks + the
             # exact ``_spearman_per_metric`` all-NaN / population-std<1e-12 → 0
             # guard). The in-core tie-blind ``_spearman_rho`` diverges on
             # tied/constant rows — adversarial verification 2026-05-30.
             rho_rows = torch.tensor(
-                [srocc_signed(traj[i], severity_grid) for i in range(n_metrics)],
+                [srocc_signed(axis_traj[i], severity_grid) for i in range(n_metrics)],
                 dtype=torch.float64,
             )
             srocc[axis] = rho_rows.abs()
@@ -190,7 +186,7 @@ class MS3Ranker(BaseRanker):
             # Sensitivity — normalised dynamic range, dimensionless and in [0, 1].
             # √(2T) is the supremum of |m(s_T) − m(s_1)| / σ_m over all length-T
             # trajectories (attained by a ±spike at the two endpoints).
-            filled = torch.nan_to_num(traj)
+            filled = torch.nan_to_num(axis_traj)
             if n_t >= 2:
                 net = (filled[:, -1] - filled[:, 0]).abs()
             else:

@@ -16,6 +16,7 @@ from spectramr.infrastructure.checkpointing.async_writer import (
 from spectramr.infrastructure.checkpointing.layout import CheckpointLayout
 from spectramr.infrastructure.distributed.checkpoint_adapters import DefaultCheckpointAdapter
 from spectramr.infrastructure.distributed.state_io import PassthroughStateIO
+from tests.fixtures.manifest_stub import stub_manifest
 from tests.unit.infrastructure.checkpointing.conftest import FakeEarlyStopping, make_pipeline
 
 
@@ -31,6 +32,7 @@ def _step(tmp_path: Path, step: int, *, fmt: str = "pt", parallel=None, **kw) ->
         strategy=None,
         parallel=parallel,
         early_stopping=FakeEarlyStopping(),
+        manifest=stub_manifest(),
         reason="periodic",
         epoch=0,
         step=step,
@@ -133,6 +135,7 @@ def _best(tmp_path: Path, step: int, value: float = 21.5) -> Path:
         strategy=None,
         parallel=None,
         early_stopping=FakeEarlyStopping(),
+        manifest=stub_manifest(),
         epoch=0,
         step=step,
         metric_name="val_psnr",
@@ -185,6 +188,7 @@ class TestWithAWriter:
             strategy=None,
             parallel=None,
             early_stopping=FakeEarlyStopping(),
+            manifest=stub_manifest(),
             reason="periodic",
             epoch=0,
             step=step,
@@ -209,6 +213,7 @@ class TestWithAWriter:
             strategy=None,
             parallel=None,
             early_stopping=FakeEarlyStopping(),
+            manifest=stub_manifest(),
             epoch=0,
             step=4,
             metric_name="val_psnr",
@@ -234,6 +239,7 @@ class TestWithAWriter:
             strategy=None,
             parallel=None,
             early_stopping=FakeEarlyStopping(),
+            manifest=stub_manifest(),
             epoch=0,
             step=step,
             metric_name="val_psnr",
@@ -272,6 +278,7 @@ class TestWithAWriter:
                 strategy=None,
                 parallel=None,
                 early_stopping=FakeEarlyStopping(),
+                manifest=stub_manifest(),
                 reason="loss_schedule",
                 epoch=0,
                 step=1,

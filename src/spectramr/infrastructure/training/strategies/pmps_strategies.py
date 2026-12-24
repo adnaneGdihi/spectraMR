@@ -23,16 +23,21 @@ bootstrap CIs) is delegated to dedicated models / losses / use cases.
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, ClassVar
 
 import torch
 from torch import nn
 
-from spectramr.config.schemas.training.pmps import TrainingConfigPairedSynthesis
+from spectramr.config.schemas.training.pmps_blocks import PairedSynthesisConfig
+from spectramr.data.plane_spec.patch_plan import declared_patch_size
 from spectramr.infrastructure.training.schedulers.diffusion_scheduler import DiffusionScheduler
+from spectramr.models.constructor_filter import declared_constructor_kwargs
 from spectramr.models.generators.paired_synthesis_generator import PairedSynthesisGenerator
+from spectramr.models.losses.entry_kwargs import resolve_entry_kwargs
 from spectramr.models.losses.registry import create_loss
+from spectramr.models.losses.weights import listed_entry_kwargs
 from spectramr.models.registry import get_model_class
 
 from .pmps_synthesis import (
@@ -62,39 +67,52 @@ def _resolve_manifest(value: Any, field_name: str) -> Path:
 class CorruptionCalibrationStrategy(ReconstructionTrainingStrategy):
     """Fit psi for (C_ULF, C_HF) against the real paired corpus (Phase 2)."""
 
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities,
+        paradigm="corruption_calibration",
+        workflows=None,
+        lifecycle_stage=None,
+    )
+
     def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        cfg = self.config.training
-        logger.info(
-            "CorruptionCalibrationStrategy: %d calibration iters.",
-            getattr(cfg, "calibration_iters", -1),
+        msg = (
+            "CorruptionCalibrationStrategy runs plain reconstruction: no MMD psi-fit loop exists, "
+            "so training.corruption_calibration.* (calibration_iters, mmd and the corruption knobs) would be inert. "
+            "Implement the calibration loop before using this strategy."
         )
+        raise NotImplementedError(msg)
 
 
 def build_frozen_prior(
-    cfg: TrainingConfigPairedSynthesis, device: torch.device
+    cfg: PairedSynthesisConfig, device: torch.device
 ) -> tuple[nn.Module, str]:
     """Build the Stage-A ``tissue_parameter_diffusion`` and load its checkpoint, frozen."""
     prior_cfg = cfg.tissue_prior
     declared_t = prior_cfg.model_kwargs.get("num_timesteps", prior_cfg.timesteps)
     if declared_t != prior_cfg.timesteps:
         raise ValueError(
-            f"training.tissue_prior.model_kwargs.num_timesteps={declared_t} disagrees with "
-            f"training.tissue_prior.timesteps={prior_cfg.timesteps}"
+            f"training.paired_synthesis.tissue_prior.model_kwargs.num_timesteps={declared_t} disagrees with "
+            f"training.paired_synthesis.tissue_prior.timesteps={prior_cfg.timesteps}"
         )
-    prior = get_model_class("tissue_parameter_diffusion")(
-        in_channels=3, out_channels=3, **prior_cfg.model_kwargs
+    prior_cls = get_model_class("tissue_parameter_diffusion")
+    prior = prior_cls(
+        in_channels=3,
+        out_channels=3,
+        **declared_constructor_kwargs(prior_cls, prior_cfg.model_kwargs, site="pmps:prior"),
     )
     return prior, load_frozen(prior, prior_cfg.checkpoint, prior_cfg.part, device)
 
 
 def build_frozen_operators(
-    cfg: TrainingConfigPairedSynthesis, device: torch.device
+    cfg: PairedSynthesisConfig, device: torch.device
 ) -> tuple[nn.Module, nn.Module, str]:
     """The calibrated ULF operator from the Stage-B checkpoint and the declared HF operator."""
     corr = cfg.corruption
-    ulf = get_model_class("ulf_corruption_operator")(
-        in_channels=1, out_channels=1, **corr.ulf_model_kwargs
+    ulf_cls = get_model_class("ulf_corruption_operator")
+    ulf = ulf_cls(
+        in_channels=1,
+        out_channels=1,
+        **declared_constructor_kwargs(ulf_cls, corr.ulf_model_kwargs, site="pmps:ulf_operator"),
     )
     source = load_frozen(ulf, corr.checkpoint, corr.part, device)
     hf = get_model_class("hf_corruption_operator")(
@@ -120,12 +138,28 @@ class PairedSynthesisStrategy(ReconstructionTrainingStrategy):
     summary instead of running the generator on a loader batch it cannot condition.
     """
 
+    validation_skips_input_preparation = (
+        "validation reports the synthesis summary; no model forward on the loaded input"
+    )
+
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities,
+        paradigm="paired_synthesis",
+        emitted_metrics=frozenset(
+            {"per_pair_consistency_residual", "acceptance_rate", "n_accepted", "n_rendered"}
+        ),
+        workflows=None,
+        lifecycle_stage=None,
+    )
+
+    routed_loss_kwargs: ClassVar[frozenset[str]] = frozenset({"per_pair_consistency_residual"})
     #: The declared loss scores each pair inside the synthesis pass; no step folds it.
     inline_losses: ClassVar[frozenset[str]] = frozenset({"per_pair_consistency_residual"})
     folds_image_losses: ClassVar[bool] = False
+    fixed_loss_kwargs: ClassVar[dict[str, dict[str, Any]]] = {}
 
     def _setup_strategy_specific_components(self) -> None:
-        self._verify_strategy_config(expected_modes=("paired_synthesis",))
+        self._verify_strategy_config()
         cfg = require_paired_synthesis_config(self.config.training)
         generator = self.env.generator
         if not isinstance(generator, PairedSynthesisGenerator):
@@ -137,7 +171,7 @@ class PairedSynthesisStrategy(ReconstructionTrainingStrategy):
         if declared is not None and float(declared) != cfg.defensibility_threshold:
             raise ValueError(
                 f"model.model_kwargs.defensibility_threshold={declared} disagrees with "
-                f"training.defensibility_threshold={cfg.defensibility_threshold}; declare it "
+                f"training.paired_synthesis.defensibility_threshold={cfg.defensibility_threshold}; declare it "
                 "once, under training"
             )
         weights = {e.name: e.weight for e in self.config.losses.image_losses}
@@ -149,7 +183,7 @@ class PairedSynthesisStrategy(ReconstructionTrainingStrategy):
         if weights["per_pair_consistency_residual"] != 1.0:
             # The residual is recorded per pair, never weighted into an objective.
             raise ValueError("per_pair_consistency_residual is recorded, not weighted: weight 1.0")
-        patch = list(self.config.data.sampling.patch_size)
+        patch = list(declared_patch_size(self.config.data.sampling, "the PMPS strategy"))
         geometry = SynthesisGeometry(
             batch_size=int(self.config.training.batch_size), height=patch[0], width=patch[1]
         )
@@ -193,7 +227,13 @@ class PairedSynthesisStrategy(ReconstructionTrainingStrategy):
             generator,
             prior,
             scheduler,
-            create_loss("per_pair_consistency_residual"),
+            create_loss(
+                "per_pair_consistency_residual",
+                **resolve_entry_kwargs(
+                    "per_pair_consistency_residual",
+                    listed_entry_kwargs(self.config.losses, "per_pair_consistency_residual"),
+                ),
+            ),
             cfg,
             geometry,
             self.paired_synthesis_provenance,
@@ -230,35 +270,20 @@ class PairedSynthesisStrategy(ReconstructionTrainingStrategy):
 class DataEfficiencyHarnessStrategy(ReconstructionTrainingStrategy):
     """Orchestrate the data-efficiency curve grid (Phase 4)."""
 
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities,
+        paradigm="data_efficiency_harness",
+        workflows=None,
+        lifecycle_stage=None,
+    )
+
     def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        cfg = self.config.training
-        settings = list(getattr(cfg, "settings", []) or [])
-        if not settings:
-            raise ValueError(
-                "DataEfficiencyHarnessStrategy: training.settings must "
-                "list at least one cell (e.g. R10, R10_S100, R10_S1000)."
-            )
-        # Manifest paths are validated by Pydantic but the audit ladder
-        # benefits from a strategy-level check that points at the right
-        # YAML keys when something is missing on disk.
-        for field in (
-            "real_paired_manifest",
-            "synthetic_paired_manifest",
-        ):
-            val = getattr(cfg, field, None)
-            if val is None or "tests/fixtures" in str(val).replace("\\", "/"):
-                continue
-            _resolve_manifest(val, f"training.{field}")
-        logger.info(
-            "DataEfficiencyHarnessStrategy: %d settings x %d folds x %d seeds = %d cells.",
-            len(settings),
-            getattr(cfg, "loso_n_folds", 1),
-            getattr(cfg, "n_seeds_per_setting", 1),
-            len(settings)
-            * int(getattr(cfg, "loso_n_folds", 1))
-            * int(getattr(cfg, "n_seeds_per_setting", 1)),
+        msg = (
+            "DataEfficiencyHarnessStrategy runs one plain training pass: nothing iterates "
+            "training.settings x loso_n_folds x n_seeds_per_setting, so the declared grid would "
+            "be inert. Implement the grid driver before using this strategy."
         )
+        raise NotImplementedError(msg)
 
 
 __all__ = [

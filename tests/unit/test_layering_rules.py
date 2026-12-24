@@ -64,26 +64,6 @@ def test_dotted_override_canonical_home_is_infrastructure() -> None:
     )
 
 
-def test_hpo_search_spaces_is_thin_shim_for_dotted_override() -> None:
-    """``spectramr.pipelines.hpo_search_spaces.apply_dotted_override`` re-exports the canonical fn."""
-    from spectramr.infrastructure.hpo.dotted_override import (
-        apply_dotted_override as canonical,
-    )
-    from spectramr.pipelines.hpo_search_spaces import apply_dotted_override
-
-    assert apply_dotted_override is canonical
-
-
-def test_hpo_coordinator_no_longer_imports_dotted_override_from_pipelines() -> None:
-    """The coordinator's import is inward (infrastructure/hpo)."""
-    from spectramr.infrastructure.coordination import hpo_coordinator
-
-    src = inspect.getsource(hpo_coordinator)
-    assert "from spectramr.infrastructure.hpo.dotted_override import" in src
-    # No longer imports apply_dotted_override from pipelines/
-    assert "from spectramr.pipelines.hpo_search_spaces import apply_dotted_override" not in src
-
-
 def test_profiling_helpers_no_longer_imports_pipelines() -> None:
     """The thin ``run_*_training`` wrappers were removed; no models→pipelines import."""
     helpers = REPO_ROOT / "src" / "models" / "analysis" / "profiling_helpers.py"

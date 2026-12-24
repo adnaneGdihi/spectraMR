@@ -26,7 +26,7 @@ from spectramr.infrastructure.training.scheduler_resolution import (
 
 
 def _opt(**kwargs) -> OptimizationConfigSchema:
-    base: dict[str, Any] = {"learning_rate": 5e-5}
+    base: dict[str, Any] = {"optimizer": {"learning_rate": 5e-5}}
     base.update(kwargs)
     return OptimizationConfigSchema(**base)
 
@@ -435,7 +435,7 @@ class TestDeclaredStrategyWithoutSchedulerBlock:
         asked for nothing -- the failure this fix exists to remove, inverted.
         """
         opt = _opt()  # declares neither `scheduler` nor a strategy
-        assert opt.lr_scheduler_strategy == "cosine", "precondition: the default is set"
+        assert opt.lr_scheduler_strategy == "cosine_annealing", "precondition: the default is set"
         assert "lr_scheduler_strategy" not in opt.model_fields_set
         assert resolve_scheduler_spec(opt, max_iterations=100_000) is None
 
@@ -522,7 +522,7 @@ class TestResolvedScheduleRecord:
         )
 
         opt = _opt()
-        assert opt.lr_scheduler_strategy == "cosine", "precondition: the default is set"
+        assert opt.lr_scheduler_strategy == "cosine_annealing", "precondition: the default is set"
         assert resolved_schedule_record(self._config(opt)) == {"scheduler": None}
 
     def test_a_declared_scheduler_is_recorded_as_built(self):
@@ -532,3 +532,12 @@ class TestResolvedScheduleRecord:
 
         record = resolved_schedule_record(self._config(_opt(lr_scheduler_strategy="cosine")))
         assert record == {"scheduler": "cosine_annealing", "T_max": 100}
+
+
+def test_the_fallback_literal_and_the_default_name_build_the_same_scheduler() -> None:
+    """``resolve_scheduler_spec`` falls back to the literal ``cosine`` inside a folded
+    expression the one-name gate tracks as debt; it must keep resolving to the key the
+    schema default (``cosine_annealing``) names until that fold is deleted."""
+    from spectramr.infrastructure.training.scheduler_resolution import _canonical_name
+
+    assert _canonical_name("cosine") == _canonical_name("cosine_annealing") == "cosine_annealing"

@@ -34,7 +34,7 @@ import torch.nn.functional as F
 from spectramr.models.losses.registry import register_loss
 
 
-@register_loss(name="infonce_critic", aliases=["infonce", "cpc"], domain="image")
+@register_loss(name="infonce_critic", domain="image")
 class InfoNCECritic(nn.Module):
     r"""Bilinear-critic InfoNCE lower bound on :math:`I(z; y)`.
 

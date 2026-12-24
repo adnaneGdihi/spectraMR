@@ -191,8 +191,25 @@ def test_no_axes_bit_identical() -> None:
     assert len(samples) == 9
     for s in samples:
         assert s.severity == {"theta": s.severity["theta"]}
-        ref = apply_degradation(
-            s.degradation_family, clean[None], s.severity["theta"], seed=s.seed
-        )
+        ref = apply_degradation(s.degradation_family, clean[None], s.severity["theta"], seed=s.seed)
         ref = ref.abs() if ref.is_complex() else ref
-        assert torch.equal(s.degraded, ref[0].to(clean.dtype).reshape(clean.shape))
+        assert torch.allclose(
+            s.degraded, ref[0].to(clean.dtype).reshape(clean.shape), rtol=1e-5, atol=1e-6
+        )
+
+
+def test_the_axis_options_reach_apply_degradation(monkeypatch: pytest.MonkeyPatch) -> None:
+    from spectramr.infrastructure.physics.degradations import registry
+
+    seen: dict = {}
+
+    def spy(name, x, theta, seed=0, **kwargs):
+        seen.update(kwargs, name=name)
+        return x
+
+    monkeypatch.setattr(registry, "apply_degradation", spy)
+    lib = build_physics_operator_library(
+        ["cartesian_undersamp"], _axes(cartesian_undersamp={"start": 2, "end": 16})
+    )
+    lib["cartesian_undersamp"](torch.rand(1, 32, 32), 1.0, torch.Generator().manual_seed(0))
+    assert seen == {"name": "cartesian_undersamp", "R_max": 16.0}

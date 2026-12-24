@@ -37,7 +37,6 @@ def _magnitude(x: torch.Tensor) -> torch.Tensor:
 
 @register_loss(
     name="ncchi_consistency",
-    aliases=["NcChiConsistency", "ncchi_dc", "noncentral_chi_consistency"],
     domain="image",
 )
 class NcChiConsistencyLoss(nn.Module):

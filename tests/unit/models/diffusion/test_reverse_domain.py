@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from spectramr.data.transforms.normalization import compress_kspace_log
+from spectramr.data.normalization.kspace_log import compress_kspace_log
 from spectramr.models.diffusion.reverse_domain import linear_kspace, stacked_kspace
 
 pytestmark = pytest.mark.unit

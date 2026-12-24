@@ -15,13 +15,15 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from spectramr.domain.exceptions import ConfigurationError
 from spectramr.infrastructure.checkpointing import codecs
 from spectramr.infrastructure.checkpointing.payload import build_meta
 from spectramr.infrastructure.training.strategies import pmps_strategies
 from spectramr.infrastructure.training.strategies.pmps_strategies import PairedSynthesisStrategy
 from spectramr.models.registry import get_model_class
+from tests.fixtures.manifest_stub import stub_manifest
 
-from .test_pmps_synthesis import ConstantX0Prior, stage_c_extras
+from .test_pmps_synthesis import ConstantX0Prior, stage_c_training
 
 pytestmark = [pytest.mark.unit]
 
@@ -41,6 +43,7 @@ def _write_ulf_checkpoint(path: Path) -> torch.nn.Module:
             step=1,
             fmt="pt",
             topology={"world_size": 1, "parallel_strategy": "none"},
+            manifest=stub_manifest(),
         ),
         "models": {"generator": ulf.state_dict()},
     }
@@ -48,12 +51,12 @@ def _write_ulf_checkpoint(path: Path) -> torch.nn.Module:
     return ulf
 
 
-def _strategy(tmp_path: Path, **overrides: object) -> PairedSynthesisStrategy:
+def _strategy(tmp_path: Path, kwargs: dict | None = None, **overrides: object) -> PairedSynthesisStrategy:
     config = SimpleNamespace(
-        training=SimpleNamespace(model_extra=stage_c_extras(tmp_path, **overrides), batch_size=2),
+        training=stage_c_training(tmp_path, **overrides),
         model=SimpleNamespace(model_kwargs={}),
         losses=SimpleNamespace(
-            image_losses=[SimpleNamespace(name="per_pair_consistency_residual", weight=1.0)]
+            image_losses=[SimpleNamespace(name="per_pair_consistency_residual", weight=1.0, kwargs=kwargs or {})]
         ),
         data=SimpleNamespace(sampling=SimpleNamespace(patch_size=[8, 8, 1])),
     )
@@ -173,3 +176,36 @@ def test_disagreeing_threshold_raises(tmp_path: Path) -> None:
     strategy.config.model.model_kwargs = {"defensibility_threshold": 2.0}
     with pytest.raises(ValueError, match="declare it once"):
         strategy._setup_strategy_specific_components()
+
+
+@pytest.mark.parametrize("name", ["CorruptionCalibrationStrategy", "DataEfficiencyHarnessStrategy"])
+def test_the_strategies_with_no_loop_refuse_to_construct(name: str) -> None:
+    from spectramr.infrastructure.training.strategies import pmps_strategies
+
+    with pytest.raises(NotImplementedError, match=r"inert|iterates|no MMD"):
+        getattr(pmps_strategies, name)()
+
+
+def _built_loss(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kwargs: dict | None):
+    saved: list = []
+    monkeypatch.setattr(pmps_strategies, "build_frozen_prior", lambda cfg, device: (ConstantX0Prior(), "stub"))
+    monkeypatch.setattr(pmps_strategies, "run_paired_synthesis", lambda g, p, s, loss, *a: saved.append(loss) or {})
+    _write_ulf_checkpoint(tmp_path / "ulf.pt")
+    _strategy(tmp_path, kwargs)._setup_strategy_specific_components()
+    return saved[0]
+
+
+def test_a_listed_norm_reaches_the_residual(tmp_path, monkeypatch) -> None:
+    assert _built_loss(tmp_path, monkeypatch, None).norm == "l1"
+    loss = _built_loss(tmp_path, monkeypatch, {"norm": "l2"})
+    pred, target = torch.zeros(4), torch.full((4,), 2.0)
+    assert loss(pred, target).item() == 4.0
+
+
+def test_an_unknown_listed_kwarg_raises(tmp_path, monkeypatch) -> None:
+    with pytest.raises(ConfigurationError, match="cannot consume"):
+        _built_loss(tmp_path, monkeypatch, {"bogus": 1})
+
+
+def test_the_stamp_has_no_fixed_kwargs() -> None:
+    assert PairedSynthesisStrategy.fixed_loss_kwargs == {}

@@ -10,15 +10,44 @@ the declared spec.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from spectramr.config.io import load_yaml_strict
 from spectramr.config.schemas.enums import AccelerationSchedule
 
-__all__ = ["SeverityAxesFile", "SeverityAxis", "load_file", "reject_severity_overlap"]
+__all__ = [
+    "NATIVE_DEGRADATION_AXES",
+    "SeverityAxesFile",
+    "SeverityAxis",
+    "load_file",
+    "reject_degradation_range_bounds",
+    "reject_severity_overlap",
+]
+
+#: Axes the digital twin's OWN forward pass applies, each modulated by its effective corruption
+#: factor: severity multipliers on the built-in pipeline, not standalone registry operators.
+NATIVE_DEGRADATION_AXES: frozenset[str] = frozenset(
+    {
+        "motion",
+        "noise",
+        "b0",
+        "b1",
+        "undersampling",
+        "gibbs",
+        "chemical_shift",
+        "eddy_current",
+        "spike_noise",
+        "rf_zipper",
+        "rf_crosstalk",
+        "b0_distortion",
+        "gradient_nonlinearity",
+        "magic_angle",
+    }
+)
 
 
 class SeverityAxis(BaseModel):
@@ -53,6 +82,21 @@ def reject_severity_overlap(
             )
 
 
+def reject_degradation_range_bounds(degradation_ranges: Mapping[str, object]) -> None:
+    """Raise unless every ``degradation_ranges`` entry is a pair with 0 <= vmin <= vmax <= 1."""
+    for feat, rng in degradation_ranges.items():
+        if not isinstance(rng, Sequence) or len(rng) != 2:
+            raise ValueError(
+                f"degradation_ranges[{feat!r}] must be a (vmin, vmax) pair; got {rng!r}"
+            )
+        vmin, vmax = float(rng[0]), float(rng[1])
+        if not (0.0 <= vmin <= vmax <= 1.0):
+            raise ValueError(
+                f"degradation_ranges[{feat!r}] = ({vmin}, {vmax}) must satisfy "
+                "0 <= vmin <= vmax <= 1 (it remaps the corruption factor)."
+            )
+
+
 class SeverityAxesFile(BaseModel):
     """A file of per-degradation severity axes, keyed by registered degradation name."""
 
@@ -71,7 +115,7 @@ def load_file(path: str | Path) -> dict[str, SeverityAxis]:
     if not p.is_file():
         raise FileNotFoundError(f"no such file {str(p)!r}")
     try:
-        raw = yaml.safe_load(p.read_text())
+        raw = load_yaml_strict(p.read_text())
     except yaml.YAMLError as exc:
         raise ValueError(f"{p}: {exc}") from exc
     return dict(SeverityAxesFile.model_validate(raw).axes)

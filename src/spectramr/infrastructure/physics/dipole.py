@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import functools
+
 import torch
 
 from spectramr.infrastructure.physics.fft_ops import centred_freqs
@@ -33,9 +35,28 @@ def generate_kspace_grid_3d(
     return kx_grid, ky_grid, kz_grid
 
 
+# Two grids: training and validation. Each entry stays on the device for the process.
+@functools.lru_cache(maxsize=2)
+def _dipole_kernel(
+    grid: tuple[int, int, int],
+    voxel_sizes: tuple[float, float, float],
+    device: torch.device,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """``D(k)`` of one ``(D, H, W)`` grid, built on the host in ``dtype`` and kept on ``device``."""
+    # A tensor first built in inference mode would break every later autograd call.
+    with torch.inference_mode(False):
+        kx, ky, kz = generate_kspace_grid_3d(grid, voxel_sizes)
+        k_sq = kx**2 + ky**2 + kz**2 + 1e-8
+        kernel = (1.0 / 3.0) - (kz**2 / k_sq)
+        kernel[k_sq < 1e-7] = 0.0  # the singularity at k = 0
+        return kernel.to(device=device, dtype=dtype)
+
+
 def get_dipole_kernel_3d(
     shape: tuple[int, ...],
     voxel_sizes: tuple[float, float, float] = (1.0, 1.0, 1.0),
+    device: torch.device | str = "cpu",
 ) -> torch.Tensor:
     """Return the 3D unit dipole kernel D(k) = 1/3 - kz² / |k|².
 
@@ -45,27 +66,19 @@ def get_dipole_kernel_3d(
     Args:
         shape: (B, C, D, H, W) or (D, H, W)
         voxel_sizes: tuple of (dz, dy, dx) in mm
+        device: where the kernel lives; a repeated grid is served from a small cache
 
     Returns:
         Real-valued dipole kernel tensor of shape (D, H, W),
         expanded to match the number of leading batch/channel
-        dimensions in *shape*.
+        dimensions in *shape*. It is shared between calls: do not edit it in place.
     """
-    kx, ky, kz = generate_kspace_grid_3d(shape, voxel_sizes)
-
-    k_sq = kx**2 + ky**2 + kz**2 + 1e-8
-    dipole_kernel = (1.0 / 3.0) - (kz**2 / k_sq)
-
-    # Remove singularity at k=0 (DC component)
-    dipole_kernel[k_sq < 1e-7] = 0.0
-
-    # Expand to match batch and channel dims if needed
-    ndim = len(shape) if isinstance(shape, (tuple, list)) else shape
-    if isinstance(shape, (tuple, list)):
-        while dipole_kernel.dim() < len(shape):
-            dipole_kernel = dipole_kernel.unsqueeze(0)
-
-    return dipole_kernel
+    grid = tuple(shape[2:] if len(shape) == 5 else shape)
+    kernel = _dipole_kernel(
+        grid, tuple(voxel_sizes), torch.device(device), torch.get_default_dtype()
+    )
+    # Match the batch and channel dims.
+    return kernel[(None,) * (len(shape) - 3)]
 
 
 def dipole_kernel_centred(
@@ -140,7 +153,7 @@ def apply_3d_dipole_kernel(
         chi_padded = chi_map_3d
 
     # 2. Generate dipole kernel on the padded grid
-    dipole_kernel = get_dipole_kernel_3d(chi_padded.shape, voxel_sizes).to(chi_padded.device)
+    dipole_kernel = get_dipole_kernel_3d(chi_padded.shape, voxel_sizes, chi_padded.device)
 
     # 3. Forward physics: ΔB₀ = χ ⊛ d (convolution = multiplication in k-space)
     chi_k = torch.fft.fftn(chi_padded, dim=(-3, -2, -1))

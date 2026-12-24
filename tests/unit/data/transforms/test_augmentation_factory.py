@@ -1,6 +1,6 @@
 """Unit tests for ``TorchIOAugmentationFactory``.
 
-Pairs ``src/spectramr/data/transforms/augmentation_factory.py``, which had **no**
+Pairs ``src/spectramr/data/chain/augmentation_factory.py``, which had **no**
 paired test until this file — which is how the defect below survived.
 
 Until this commit, lines 133-141 of the factory read::
@@ -34,8 +34,8 @@ import inspect
 import pytest
 
 from spectramr.config.schemas.augmentation import AugmentationConfigSchema
-from spectramr.data.transforms import augmentation_factory
-from spectramr.data.transforms.augmentation_factory import TorchIOAugmentationFactory
+from spectramr.data.chain import augmentation_artifacts, augmentation_factory, augmentation_geometric
+from spectramr.data.chain.augmentation_factory import TorchIOAugmentationFactory
 from tests.utils.augmentation_coverage import (
     NOT_PER_SAMPLE,
     build_ignoring,
@@ -43,6 +43,9 @@ from tests.utils.augmentation_coverage import (
     real_build,
     unwired_flags,
 )
+
+pytestmark = pytest.mark.usefixtures("plane_draws")
+
 
 
 class TestEveryFlagIsWired:
@@ -101,7 +104,10 @@ class TestNoElisionMarkers:
         assert self._markers_in("        # ... (unchanged) ...\n")
 
     def test_factory_source_carries_no_elision_marker(self) -> None:
-        source = inspect.getsource(augmentation_factory)
+        source = "".join(
+            inspect.getsource(m)
+            for m in (augmentation_factory, augmentation_geometric, augmentation_artifacts)
+        )
         assert not self._markers_in(source), (
             "paste-elision marker in production source — a section was replaced "
             "by a placeholder comment instead of being written"
@@ -145,13 +151,6 @@ class TestGammaIsParameterisedInLogSpace:
         gamma = result.transforms[0]
         assert gamma.log_gamma_range == pytest.approx((math.log(0.5), math.log(2.0)))
 
-    def test_a_raw_range_would_have_been_a_harsher_remap(self) -> None:
-        """Guards the conversion itself: passing the range through unlogged
-        requests exp(0.8)..exp(1.2), not 0.8..1.2."""
-        import math
-
-        assert math.exp(0.8) > 2.2
-
     def test_disabled_config_returns_none(self) -> None:
         assert (
             TorchIOAugmentationFactory.build(
@@ -180,7 +179,7 @@ class TestDegradationsSkipTheTarget:
 
     @staticmethod
     def _subject(x):
-        import torchio as tio
+        import spectramr.data.plane as tio
 
         return tio.Subject(
             input=tio.ScalarImage(tensor=x.clone()),
@@ -223,7 +222,8 @@ class TestDegradationsSkipTheTarget:
 
     def test_a_single_image_subject_is_still_degraded(self) -> None:
         import torch
-        import torchio as tio
+
+        import spectramr.data.plane as tio
 
         torch.manual_seed(0)
         x = torch.rand(1, 16, 16, 1)
@@ -233,79 +233,131 @@ class TestDegradationsSkipTheTarget:
         assert not torch.equal(out["input"].data, x)
 
 
-class TestForwardOperatorAugmentation:
-    """``enable_forward_operator`` swaps the input for a ULF image simulated from the target."""
+class TestRetiredForwardOperatorKnobs:
+    """The HF-to-ULF forward-operator augmentation is gone; its keys refuse to load."""
 
-    @staticmethod
-    def _subject():
-        import numpy as np
-        import torch
-        import torchio as tio
-
-        torch.manual_seed(0)
-        target = torch.rand(1, 16, 16, 4)
-        return tio.Subject(
-            input=tio.ScalarImage(tensor=torch.zeros_like(target), affine=np.eye(4)),
-            target=tio.ScalarImage(tensor=target, affine=np.eye(4)),
-        )
-
-    @staticmethod
-    def _only(prob: float, **kwargs):
-        cfg = AugmentationConfigSchema(
-            enabled=True,
-            enable_forward_operator=True,
-            prob_forward_operator=prob,
-            forward_operator_kwargs=kwargs,
-        )
-        return TorchIOAugmentationFactory.build(cfg)
-
-    def test_the_input_becomes_a_simulation_of_the_target_and_the_target_is_kept(self) -> None:
-        import torch
-
-        from spectramr.data.transforms.synthetic_ulf_simulator import SimulateULFFromHF
-
-        pipeline = self._only(1.0, target_snr_db=20.0, b0_distortion_strength=0.0)
-        (sim,) = pipeline.transforms
-        assert isinstance(sim, SimulateULFFromHF) and sim.target_snr_db == 20.0
-        subject = self._subject()
-        target = subject["target"].data.clone()
-        out = pipeline(subject)
-        assert torch.equal(out["target"].data, target)
-        assert not torch.equal(out["input"].data, torch.zeros_like(target))
-        assert torch.corrcoef(torch.stack([out["input"].data.flatten(), target.flatten()]))[0, 1] > 0.5
-
-    def test_probability_zero_leaves_the_measured_input(self) -> None:
-        import torch
-
-        out = self._only(0.0)(self._subject())
-        assert torch.equal(out["input"].data, torch.zeros(1, 16, 16, 4))
-
-    def test_it_is_built_by_the_train_chain_only(self) -> None:
-        from spectramr.data.builders.torchio_transform_builder import TorchIOTransformBuilder
-
-        train = inspect.getsource(TorchIOTransformBuilder.build_train_transforms)
-        val = inspect.getsource(TorchIOTransformBuilder.build_val_transforms)
-        assert "TorchIOAugmentationFactory.build" in train
-        assert "TorchIOAugmentationFactory" not in val
-
-    def test_refusals(self) -> None:
-        with pytest.raises(ValueError, match="may not set"):
-            AugmentationConfigSchema(enable_forward_operator=True, forward_operator_kwargs={"p": 1})
-        with pytest.raises(ValueError, match="nothing reads it"):
-            AugmentationConfigSchema(forward_operator_kwargs={"target_snr_db": 9.0})
-        with pytest.raises(TypeError):
-            self._only(0.5, no_such_knob=1)
-        cfg = AugmentationConfigSchema(enabled=True, enable_forward_operator=True)
-        with pytest.raises(ValueError, match="cannot run on dataset_type"):
-            TorchIOAugmentationFactory.build(cfg, dataset_type="kspace")
+    @pytest.mark.parametrize(
+        "key, value",
+        [
+            ("enable_forward_operator", True),
+            ("prob_forward_operator", 0.5),
+            ("forward_operator_kwargs", {"target_snr_db": 9.0}),
+        ],
+    )
+    def test_each_retired_key_raises_naming_itself(self, key, value) -> None:
+        with pytest.raises(ValueError, match=key):
+            AugmentationConfigSchema(**{key: value})
 
 
 def test_factory_b0_distortion_excludes_the_target() -> None:
     from spectramr.config.schemas.augmentation import AugmentationConfigSchema
-    from spectramr.data.transforms.augmentation_factory import TorchIOAugmentationFactory
-    from spectramr.data.transforms.realistic_degradations import RandomB0Distortion
+    from spectramr.data.chain.augmentation_factory import TorchIOAugmentationFactory
+    from spectramr.data.plane.project.realistic_degradations import RandomB0Distortion
 
     cfg = AugmentationConfigSchema(enabled=True, enable_b0_distortion=True, b0_prob=1.0)
     pipeline = TorchIOAugmentationFactory.build(cfg)
     (b0,) = [t for t in pipeline.transforms if isinstance(t, RandomB0Distortion)]
     assert "target" in b0.exclude
+
+
+@pytest.mark.parametrize("prob", [0.0, 0.7, 1.0])
+def test_prob_elastic_reaches_transform(prob: float) -> None:
+    import spectramr.data.plane as tio
+
+    cfg = AugmentationConfigSchema(
+        enabled=True, enable_elastic_deformation=True, prob_elastic=prob
+    )
+    pipeline = TorchIOAugmentationFactory.build(cfg, dataset_type="image")
+    (elastic,) = [t for t in pipeline.transforms if isinstance(t, tio.RandomElasticDeformation)]
+    assert elastic.probability == prob
+
+
+# One owner of "is this dataset complex k-space" (non-negotiable 17): the factory
+# must agree with signal_domain for every family, not only the two spellings it
+# used to list.
+_DATASET_TYPES = (
+    "image",
+    "nifti",
+    "kspace",
+    "kspace_3d",
+    "bart_kspace",
+    "fastmri_kspace",
+    "ismrmrd_kspace",
+    "m4raw",
+    "fastmri_brain",
+    "flow_synthetic",
+)
+
+
+@pytest.mark.parametrize("dataset_type", _DATASET_TYPES)
+def test_augmentation_complexity_matches_signal_domain(dataset_type: str) -> None:
+    """Rotation is the probe: it is skipped exactly when the data is complex."""
+    from spectramr.data.signal_domain import is_kspace_dataset_type
+
+    cfg = AugmentationConfigSchema(enabled=True, enable_rotation=True)
+    skipped = TorchIOAugmentationFactory.build(cfg, dataset_type=dataset_type) is None
+    assert skipped == is_kspace_dataset_type(dataset_type)
+
+
+def test_m4raw_counts_as_complex() -> None:
+    """M4Raw serves measured k-space, so a magnitude-only artifact must raise on it."""
+    cfg = AugmentationConfigSchema(enabled=True, enable_ghosting=True)
+    with pytest.raises(ValueError, match="enable_ghosting"):
+        TorchIOAugmentationFactory.build(cfg, dataset_type="m4raw")
+
+
+_ARTIFACT_FLAGS = ("enable_ghosting", "enable_spike", "enable_anisotropy", "enable_b0_distortion")
+
+
+@pytest.mark.parametrize("flag", _ARTIFACT_FLAGS)
+@pytest.mark.parametrize("dataset_type", ["kspace", "bart_kspace"])
+def test_artifact_aug_on_complex_raises(flag: str, dataset_type: str) -> None:
+    cfg = AugmentationConfigSchema(enabled=True, **{flag: True})
+    with pytest.raises(ValueError, match=flag):
+        TorchIOAugmentationFactory.build(cfg, dataset_type=dataset_type)
+
+
+@pytest.mark.parametrize("flag", _ARTIFACT_FLAGS)
+def test_artifact_aug_on_image_still_builds(flag: str) -> None:
+    cfg = AugmentationConfigSchema(enabled=True, **{flag: True})
+    assert TorchIOAugmentationFactory.build(cfg, dataset_type="nifti") is not None
+
+
+def test_rss_image_collapses_before_augmentation_so_artifacts_build() -> None:
+    """32a-type arm: m4raw with the combine before augmentation sees a real magnitude image."""
+    cfg = AugmentationConfigSchema(enabled=True, enable_ghosting=True, enable_gamma=True)
+    out = TorchIOAugmentationFactory.build(
+        cfg, dataset_type="m4raw", coil_processing_mode="rss_image", coil_combine_pending=False
+    )
+    assert out is not None
+    assert {type(t).__name__ for t in out.transforms} >= {"RandomGhosting", "RandomGamma"}
+
+
+def test_rss_image_deferred_past_masking_stays_complex() -> None:
+    cfg = AugmentationConfigSchema(enabled=True, enable_ghosting=True)
+    with pytest.raises(ValueError, match="enable_ghosting"):
+        TorchIOAugmentationFactory.build(
+            cfg, dataset_type="m4raw", coil_processing_mode="rss_image", coil_combine_pending=True
+        )
+
+
+@pytest.mark.parametrize("count", [1, 2])
+def test_num_spikes_is_an_exact_count(count: int) -> None:
+    """``num_spikes`` places exactly that many spikes on every draw, never fewer."""
+    import torch
+
+    import spectramr.data.plane as tio
+
+    config = AugmentationConfigSchema(
+        enabled=True, probability=1.0, enable_spike=True, num_spikes=count
+    )
+    pipeline = TorchIOAugmentationFactory.build(config)
+    image = torch.rand(1, 16, 16, 4)
+    subject = tio.Subject(
+        input=tio.ScalarImage(tensor=image.clone()), target=tio.ScalarImage(tensor=image)
+    )
+    torch.manual_seed(0)
+    for _ in range(20):
+        out = pipeline(subject)
+        assert len(out.history[-1].spikes_positions["input"]) == count
+        assert not torch.equal(out.input.data, image)

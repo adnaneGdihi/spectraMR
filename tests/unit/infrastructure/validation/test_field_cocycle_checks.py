@@ -76,3 +76,25 @@ def test_single_model_guard_fires_on_wrong_model() -> None:
     )
     r = _by_name(results)["field_cocycle_single_model"]
     assert not r.passed and r.severity == "error"
+
+
+def _with_losses(cfg, **gan):
+    from spectramr.config.schemas.loss import LossConfigSchema
+
+    cfg.losses = LossConfigSchema(gan=gan)
+    return cfg
+
+
+def test_guard_reads_the_resolved_adversarial_weight_when_losses_gan_is_declared() -> None:
+    cfg = _with_losses(
+        _cfg(field_cocycle={"adversarial_weight": 0.0}), enable_adversarial=True, lambda_adv=0.1
+    )
+    assert _by_name(_checker().check_field_cocycle_arm(cfg))["field_cocycle_fidelity_nonzero"].passed
+
+
+def test_guard_fires_when_the_declared_gan_block_has_the_term_off() -> None:
+    cfg = _with_losses(
+        _cfg(field_cocycle={"adversarial_weight": 1.0}), enable_adversarial=False
+    )
+    r = _by_name(_checker().check_field_cocycle_arm(cfg))["field_cocycle_fidelity_nonzero"]
+    assert not r.passed and "losses.gan.lambda_adv" in r.yaml_keys

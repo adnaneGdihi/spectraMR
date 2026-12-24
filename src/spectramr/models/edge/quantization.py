@@ -21,15 +21,6 @@ class SplineQuantizer(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, input, bits=2):
-        """forward.
-
-        Args:
-            ctx (Any): Description.
-            input (Any): Description.
-            bits (Any): Description.
-        Returns:
-            Any: Description.
-        """
         ctx.save_for_backward(input)
 
         if bits == 1:
@@ -51,14 +42,6 @@ class SplineQuantizer(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         # Straight Through Estimator: return grad_output directly
-        """backward.
-
-        Args:
-            ctx (Any): Description.
-            grad_output (Any): Description.
-        Returns:
-            Any: Description.
-        """
         (input,) = ctx.saved_tensors
         return grad_output, None
 
@@ -71,15 +54,6 @@ class QKANLayer(FourierKANLayer):
     """
 
     def __init__(self, in_features, out_features, grid_size=300, add_bias=True, bits=2):
-        """__init__.
-
-        Args:
-            in_features (Any): Description.
-            out_features (Any): Description.
-            grid_size (Any): Description.
-            add_bias (Any): Description.
-            bits (Any): Description.
-        """
         super().__init__(in_features, out_features, grid_size, add_bias)
         self.bits = bits
         if bits not in (1, 2):
@@ -91,13 +65,6 @@ class QKANLayer(FourierKANLayer):
     def forward(self, x):
         # 1. Quantize weights on the fly
         # We explicitly quantize fourier_coeffs
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-        """
         q_coeffs = SplineQuantizer.apply(self.fourier_coeffs, self.bits)
 
         # 2. Compute Fourier features
@@ -162,9 +129,4 @@ class QKANLayer(FourierKANLayer):
 
 
 def create_q_kan(**kwargs):
-    """create_q_kan.
-
-    Returns:
-        Any: Description.
-    """
     return QKANLayer(**kwargs)

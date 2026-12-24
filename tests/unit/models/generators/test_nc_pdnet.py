@@ -11,7 +11,7 @@ import pytest
 import torch
 
 from spectramr.infrastructure.physics.nufft_ops import NUFFTForwardModel
-from spectramr.infrastructure.physics.trajectories import get_trajectory
+from spectramr.infrastructure.physics.trajectory_dispatch import get_trajectory
 from spectramr.models.generators.nc_pdnet import NCPDNet
 from spectramr.models.init_registry import populate_model_registry
 from spectramr.models.registry import MODEL_REGISTRY

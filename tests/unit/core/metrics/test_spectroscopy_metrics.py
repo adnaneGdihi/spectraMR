@@ -139,10 +139,9 @@ def test_wrong_ndim_raises():
 # exact thing the bare-name bug broke. We also pin the happy path (a correctly
 # shaped float freq_axis is accepted).
 #
-# Enforcement-form note: jaxtyping is installed in this env, but the source
-# gates BOTH `jaxtyped` and `beartype` on one `try: import ...` block, and
-# beartype is NOT installed here -> the decorators degrade to identity no-ops
-# (JAXTYPING_AVAILABLE is False), so passing a wrong-dtype/wrong-length
+# Enforcement-form note: `@shape_checked` (core.shape_contracts) needs beartype,
+# which is NOT installed here -> it returns the function unchanged
+# (CONTRACTS_ACTIVE is False), so passing a wrong-dtype/wrong-length
 # freq_axis does NOT raise a *type-check* error at runtime in this env. Per
 # the task's explicit fallback, we therefore assert the structural fix (quoted
 # dims that evaluate to a real jaxtyping spec, vs. the NameError-raising

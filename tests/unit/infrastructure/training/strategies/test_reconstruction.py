@@ -13,12 +13,13 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+import types
+
 import torch
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.loss_folding import (
-    _INLINE_MANAGED,
     declared_inline_losses,
-    inline_managed_with,
 )
 from spectramr.infrastructure.training.strategies.reconstruction import (
     ReconstructionTrainingStrategy,
@@ -26,22 +27,20 @@ from spectramr.infrastructure.training.strategies.reconstruction import (
 
 
 def test_base_strategy_owns_nothing_inline_and_folds_everything() -> None:
-    """The base recon strategy computes every declared entry through the builder."""
-    assert ReconstructionTrainingStrategy.inline_losses == frozenset()
+    """The base recon strategy computes every declared entry through the builder but pinn."""
+    assert ReconstructionTrainingStrategy.inline_losses == frozenset({"pinn"})
     assert ReconstructionTrainingStrategy.folds_image_losses is True
 
 
-def test_an_undeclared_subclass_keeps_the_universal_skip_set() -> None:
-    """The base's empty declaration must not reach a subclass that has not declared:
-    that subclass's inline l1 would be folded a second time (the fold passes
-    ``below=ReconstructionTrainingStrategy``)."""
+def test_an_undeclared_subclass_inherits_the_base_declaration() -> None:
+    """One view: the fold and the witness both read the nearest declaration, so a subclass
+    that has not declared folds every entry, as the base does."""
 
     class _Undeclared(ReconstructionTrainingStrategy):
         pass
 
-    assert declared_inline_losses(_Undeclared, below=ReconstructionTrainingStrategy) is None
-    assert inline_managed_with() == _INLINE_MANAGED == frozenset({"l1", "l2"})
-    assert declared_inline_losses(_Undeclared) == frozenset()  # the witness's view
+    assert declared_inline_losses(_Undeclared) == frozenset({"pinn"})
+    assert object.__new__(_Undeclared)._inline_skip_set() == frozenset({"pinn"})
 
 
 def test_a_declared_subclass_replaces_the_skip_set_with_its_own_terms() -> None:
@@ -51,7 +50,7 @@ def test_a_declared_subclass_replaces_the_skip_set_with_its_own_terms() -> None:
     )
 
     assert issubclass(BlochSynthesisStrategy, ReconstructionTrainingStrategy)
-    declared = declared_inline_losses(BlochSynthesisStrategy, below=ReconstructionTrainingStrategy)
+    declared = declared_inline_losses(BlochSynthesisStrategy)
     assert declared == frozenset({"l1", "segmentation_dice"})
     assert BlochSynthesisStrategy.folds_image_losses is True
 
@@ -74,6 +73,7 @@ def test_the_inline_l1_weight_comes_from_the_loss_weight_table() -> None:
     import pytest
 
     s = ReconstructionTrainingStrategy.__new__(ReconstructionTrainingStrategy)
+    s.loop_state = LoopState()
     s.config = SimpleNamespace(
         losses=SimpleNamespace(
             image_losses=[{"name": "l1", "weight": 0.25}], kspace_losses=[], complex_losses=[]
@@ -87,6 +87,69 @@ def test_the_inline_l1_weight_comes_from_the_loss_weight_table() -> None:
     )
     with pytest.raises(ValueError, match="losses.image_losses"):
         s._declared_inline_l1_weight()
+
+
+class _UnitResidual(torch.nn.Module):
+    """A PDE whose residual is 1 everywhere, so the module returns exactly its weight."""
+
+    def compute_residual(self, u: torch.Tensor, coords: torch.Tensor) -> torch.Tensor:
+        return torch.ones_like(u)
+
+
+def _pinn_settings(image_losses: list[dict], **pinn: object):
+    from spectramr.config.settings import TrainingSettings
+
+    return TrainingSettings.settings_from_dict(
+        {
+            "model": {"model_type": "unet"},
+            "data": {"dataset_type": "synthetic"},
+            "optimization": {},
+            "logging": {},
+            "physics": {"pinn": {"enabled": True, **pinn}},
+            "losses": {"policy": {"output_domain": "image"}, "image_losses": image_losses},
+        }
+    )
+
+
+def _pinn_host(settings) -> ReconstructionTrainingStrategy:
+    s = ReconstructionTrainingStrategy.__new__(ReconstructionTrainingStrategy)
+    s.loop_state = LoopState()
+    s.config, s.device = settings, torch.device("cpu")
+    return s
+
+
+def test_the_pinn_term_is_weighted_once_by_its_declared_entry() -> None:
+    """Built at lambda_pde and weighted again at the stack, the term was counted twice."""
+    from spectramr.models.losses.computers import UnifiedReconstructionLossComputer
+
+    settings = _pinn_settings([{"name": "l2", "weight": 1.0}, {"name": "pinn", "weight": 0.1}])
+    module = _pinn_host(settings)._build_pinn_module()
+    assert module is not None and module.weight == 1.0
+    module.pde = _UnitResidual()
+    target = torch.rand(2, 1, 8, 8)
+    pred = target.clone().requires_grad_(True)
+
+    out = UnifiedReconstructionLossComputer(settings, torch.device("cpu")).compute(
+        pred=pred, target=target, iteration=0, pinn_loss=module(pred)
+    )
+
+    assert float(out.total.detach()) == pytest.approx(0.1)
+
+
+@pytest.mark.parametrize(
+    ("image_losses", "pinn", "match"),
+    [
+        ([{"name": "pinn", "weight": 0.1}], {"lambda_pde": 0.1}, "lambda_pde is no longer read"),
+        ([{"name": "pinn", "weight": 0.1}], {"boundary_condition": "dirichlet"}, "read by no PDE"),
+        ([{"name": "l2", "weight": 1.0}], {}, "no loss list declares"),
+        ([{"name": "pinn", "weight": 0.1}], {"enabled": False}, "enabled is not true"),
+    ],
+)
+def test_the_pinn_weight_has_one_declaration(image_losses, pinn, match) -> None:
+    from spectramr.domain.exceptions import ConfigurationError
+
+    with pytest.raises(ConfigurationError, match=match):
+        _pinn_host(_pinn_settings(image_losses, **pinn))._build_pinn_module()
 
 
 def test_multislice_flag_is_read_without_a_hasattr_fallback() -> None:
@@ -124,12 +187,15 @@ class TestCoilMapsReachTheLosses:
             ReconstructionTrainingStrategy,
         )
 
-        source = inspect.getsource(ReconstructionTrainingStrategy._compute_losses_impl)
+        source = inspect.getsource(ReconstructionTrainingStrategy._loss_inputs)
         assert 'batch_context["coil_sensitivities"]' in source, (
             "the strategy no longer threads the coil maps into the loss computer, so "
             "a term like coil_subspace_residual is invoked as (pred, target) and raises"
         )
-        assert "**loss_context" in source, "the threaded kwargs no longer reach compute()"
+        step = inspect.getsource(ReconstructionTrainingStrategy._compute_losses_impl)
+        assert "self._loss_inputs(" in step and "**loss_context" in step, (
+            "the threaded kwargs no longer reach compute()"
+        )
 
     def test_it_is_conditional_so_armless_runs_are_untouched(self) -> None:
         """An arm with no maps must not gain a `coil_sensitivities=None` kwarg."""
@@ -139,7 +205,7 @@ class TestCoilMapsReachTheLosses:
             ReconstructionTrainingStrategy,
         )
 
-        source = inspect.getsource(ReconstructionTrainingStrategy._compute_losses_impl)
+        source = inspect.getsource(ReconstructionTrainingStrategy._loss_inputs)
         assert 'if batch_context.get("coil_sensitivities") is not None:' in source
 
 
@@ -158,13 +224,12 @@ class TestTheCoNEXLossMaskReachesTheLoss:
     @staticmethod
     def _batch(with_mask: bool = True):
         import torch
-        import torchio as tio
 
+        import spectramr.data.plane as tio
         from spectramr.data.batch_types import BatchAdapter
         from spectramr.data.collation.strategies import ImageCollateStrategy
-        from spectramr.data.transforms.complementary_rep_masking import (
-            ComplementaryRepMasking,
-        )
+        from spectramr.data.plane.project.complementary_rep_masking import ComplementaryRepMasking
+        from spectramr.data.plane.project.espirit_sensitivity import ESPIRiTSensitivityTransform
 
         subjects = []
         for i in range(2):
@@ -175,6 +240,8 @@ class TestTheCoNEXLossMaskReachesTheLoss:
                 target=tio.ScalarImage(tensor=data + 0.1),
             )
             subject["file_id"] = f"scan{i}"
+            # The arm scores sense_magnitude (coil_maps_missing: raise), so its batches carry maps.
+            subject = ESPIRiTSensitivityTransform(acs_size=8, kernel_size=3, keys=["input"])(subject)
             subjects.append(ComplementaryRepMasking(2.0, 0.125)(subject))
         collated = ImageCollateStrategy(squeeze_depth_dim=True).collate(subjects)
         if not with_mask:
@@ -253,16 +320,44 @@ class TestTheCoNEXLossMaskReachesTheLoss:
         collated, batch = self._batch()
         loss = self._spy_loss()
         strategy = self._strategy(loss)
+        strategy.loop_state = types.SimpleNamespace(iteration=1, epoch=0)
         pred = batch.input * 0.5
-        val_loss = strategy._validation_loss(pred, batch.target, {}, batch)
+        val_loss = strategy._validation_loss(batch.input, batch.target, pred, {}, batch)
         assert torch.equal(loss.seen[-1], collated["loss_mask"])
         expected = loss(pred, batch.target, loss_mask=collated["loss_mask"])
         assert torch.allclose(val_loss, expected)
 
-    def test_val_loss_defers_to_the_mixin_without_a_loss_mask(self) -> None:
+    def test_val_loss_without_a_loss_mask_fails_as_training_does(self) -> None:
+        import pytest
+
         _, batch = self._batch(with_mask=False)
         strategy = self._strategy(self._spy_loss())
-        assert strategy._validation_loss(batch.input, batch.target, {}, batch) is None
+        strategy.loop_state = types.SimpleNamespace(iteration=1, epoch=0)
+        with pytest.raises(ValueError, match="loss_mask"):
+            strategy._validation_loss(batch.input, batch.target, batch.input, {}, batch)
+
+
+def test_val_loss_hands_a_coil_term_the_complex_maps_training_reads() -> None:
+    """The n2n_d barrier arms raised at every validation batch: val_loss dropped the maps."""
+    from spectramr.data.batch_types import BatchAdapter
+
+    s = ReconstructionTrainingStrategy.__new__(ReconstructionTrainingStrategy)
+    s.config = SimpleNamespace(model=SimpleNamespace(model_type="unet"))
+    s.env = SimpleNamespace(generator=torch.nn.Identity(), losses={})
+    s.pinn_module = None
+    s.loop_state = SimpleNamespace(iteration=1, epoch=0)
+    seen: dict = {}
+    s.loss_computer = SimpleNamespace(
+        compute=lambda **kw: seen.update(kw) or SimpleNamespace(total=torch.zeros(()))
+    )
+    x = torch.randn(2, 8, 8, 8)
+    maps = torch.randn(2, 4, 8, 8, dtype=torch.complex64)
+    # The loader serves both; the magnitude is what the alias table binds as `coil_maps`.
+    batch = BatchAdapter.from_dict(
+        {"input": x, "target": x, "sensitivity": maps.abs(), "sensitivity_complex": maps}
+    )
+    s._validation_loss(x, x, x, {}, batch)
+    assert torch.equal(seen["coil_sensitivities"], maps)
 
 
 class TestArmFValidationReadsTheCoilManifold:
@@ -296,9 +391,9 @@ class TestArmFValidationReadsTheCoilManifold:
 
     def _subject(self, seed: int):
         import torch
-        import torchio as tio
 
-        from spectramr.data.transforms.espirit_sensitivity import ESPIRiTSensitivityTransform
+        import spectramr.data.plane as tio
+        from spectramr.data.plane.project.espirit_sensitivity import ESPIRiTSensitivityTransform
         from spectramr.infrastructure.physics.fft_ops import fft2c
 
         c, s = self._C, self._S
@@ -362,7 +457,7 @@ class TestArmFValidationReadsTheCoilManifold:
         # its error to the noise-free scene, with the maps the batch carries.
         from spectramr.core.metrics.coil_manifold import coil_images
         from spectramr.infrastructure.physics.fft_ops import fft2c
-        from spectramr.infrastructure.training.strategies.mixins.validation_context import (
+        from spectramr.infrastructure.training.strategies.mixins.validation_measurement import (
             project_prediction,
         )
 
@@ -377,8 +472,9 @@ class TestArmFValidationReadsTheCoilManifold:
         # N_eq; 5.48 against 4.87 on this scene, and within 1 % with the true maps.
         assert abs(out["val_nex_equivalent"] / oracle - 1.0) < 0.2
         assert out["val_rep_variance"] > 0
-        # The projected prediction is what PSNR grades; the unprojected input is not.
-        assert abs(out["val_psnr"] - out["val_zf_psnr"]) > 0.1
+        # sense_magnitude combines with S^H, and S^H P = S^H S S^H = S^H for normalised maps,
+        # so the coil-manifold projection is invisible to PSNR under SENSE scoring.
+        assert abs(out["val_psnr"] - out["val_zf_psnr"]) < 1e-3
 
     def test_the_arms_own_estimator_runs_j_forwards_per_input(self) -> None:
         """Arm F as declared: every metric fires on the mean over its J recorruptions."""
@@ -405,7 +501,9 @@ class TestArmFValidationReadsTheCoilManifold:
         for subject in subjects:
             # What the normalization transform publishes on every m4raw subject.
             subject["kspace_scale"] = torch.tensor(80.0)
-        batch = BatchAdapter.from_dict(ImageCollateStrategy(squeeze_depth_dim=True).collate(subjects))
+        collated = ImageCollateStrategy(squeeze_depth_dim=True).collate(subjects)
+        collated.update(file_id=["a", "b"], slice_index=torch.tensor([0, 1]))
+        batch = BatchAdapter.from_dict(collated)
         cfg = TrainingSettings.from_yaml(self._ARM)
         samples = cfg.validation.scoring.recorrupted_inference.samples
         model = _Counting()
@@ -434,14 +532,18 @@ class TestValidationBatchContext:
     capture share (#2431)."""
 
     @staticmethod
-    def _stub(enabled: bool) -> tuple[SimpleNamespace, list]:
+    def _stub(enabled: bool, owns_dc: bool = False) -> tuple[SimpleNamespace, list]:
         calls: list = []
 
         def prepare(input_batch, target_batch, **kwargs):
             calls.append(kwargs.get("batch"))
             return {"mask": torch.ones(2, 1, 4, 4), "use_dc": False}
 
-        stub = SimpleNamespace(validates_on_batch_context=enabled, _prepare_batch_context=prepare)
+        stub = SimpleNamespace(
+            validates_on_batch_context=enabled,
+            _prepare_batch_context=prepare,
+            _forward_reads_batch_context=lambda: owns_dc,
+        )
         return stub, calls
 
     def test_the_base_strategy_keeps_the_bare_context(self) -> None:
@@ -472,6 +574,39 @@ class TestValidationBatchContext:
         x = torch.zeros(3, 2, 4, 4)
         with pytest.raises(ValueError, match="mask"):
             ReconstructionTrainingStrategy.validation_batch_context(stub, x, x, {"input": x})
+
+    def test_a_generator_that_owns_a_dc_layer_gets_the_batch_context(self) -> None:
+        stub, calls = self._stub(enabled=False, owns_dc=True)
+        x = torch.zeros(2, 2, 4, 4)
+        batch = {"input": x}
+        context = ReconstructionTrainingStrategy.validation_batch_context(stub, x, x, batch)
+        assert calls == [batch] and context["mask"].shape == (2, 1, 4, 4)
+
+    def test_validation_step_hands_a_dc_generator_the_measurement_context(self, monkeypatch) -> None:
+        """Training passes the measurement and mask to a DC layer; validation must too."""
+        from spectramr.infrastructure.training.strategies.mixins.model_validation import (
+            ModelValidationMixin,
+        )
+
+        seen: list = []
+        monkeypatch.setattr(
+            ModelValidationMixin,
+            "validation_step",
+            lambda self, x, y, **kw: seen.append(kw.get("batch_context")) or {},
+        )
+        x = torch.zeros(2, 2, 4, 4)
+        context = {"use_dc": True, "measured_kspace": x, "mask": torch.ones(2, 1, 4, 4)}
+        for dc_layer, expected in ((object(), context), (None, None)):
+            strategy = object.__new__(ReconstructionTrainingStrategy)
+            strategy.env = None
+            strategy.dc_layer = dc_layer
+            strategy._prepare_batch_context = lambda *a, **k: dict(context)
+            seen.clear()
+            strategy.validation_step(x, x, batch_data={"input": x})
+            if expected is None:
+                assert seen[0] is None
+            else:
+                assert seen[0]["use_dc"] is True and seen[0]["measured_kspace"] is not None
 
 
 # ---------------------------------------------------------------------------
@@ -530,7 +665,7 @@ def _time_host(generator: torch.nn.Module) -> ReconstructionTrainingStrategy:
     host = ReconstructionTrainingStrategy.__new__(ReconstructionTrainingStrategy)
     config = SimpleNamespace(
         model=SimpleNamespace(model_type="complex_unet", input_type="image"),
-        data=SimpleNamespace(multislice_enabled=False),
+        data=SimpleNamespace(multislice_enabled=False, multi_contrast=SimpleNamespace(enabled=False)),
         training=SimpleNamespace(),
         validation=None,
     )
@@ -699,14 +834,14 @@ class TestTheNIGTensorReachesTheEvidentialLoss:
 
     def test_the_epistemic_column_is_declared_for_the_csv(self) -> None:
         """The CSV header is built from declared keys; an undeclared stamp is dropped."""
-        from spectramr.pipelines.training_loop import resolve_producer_declared_columns
+        from spectramr.pipelines.training.loop.csv_columns import resolve_producer_declared_columns
 
         strategy = self._build("evidential_learning", {})
         assert "nig_epistemic_var" in resolve_producer_declared_columns(strategy)
 
     def test_mse_on_the_mean_leaves_the_evidence_untrained(self) -> None:
         """The control: only gamma's scale moves."""
-        _, grad = self._run("control_mse", {"mse": torch.nn.MSELoss()})
+        _, grad = self._run("control_mse", {"l2": torch.nn.MSELoss()})
         assert grad[0].abs() > 0
         assert torch.all(grad[1:] == 0), grad
 
@@ -762,7 +897,7 @@ class TestTwoFieldForwardGetsEachField:
             training=SimpleNamespace(enforce_output_range=False),
             losses=SimpleNamespace(lambda_deep_supervision=0.0),
             model=SimpleNamespace(model_type="test", in_channels=1),
-            data=SimpleNamespace(multislice_enabled=False),
+            data=SimpleNamespace(multislice_enabled=False, multi_contrast=SimpleNamespace(enabled=False)),
             validation=None,
         )
         s.logging_service = None
@@ -797,3 +932,220 @@ class TestTwoFieldForwardGetsEachField:
         kwargs = self._kwargs(_OneField())
         assert kwargs["field_strength"].tolist() == [7.0, 7.0]
         assert "field_strength_target" not in kwargs
+
+
+def _post_model_train_step(adapters: dict, inp: torch.Tensor, tgt: torch.Tensor) -> dict:
+    """Run the real train_step and reconstruction loss step with a stand-in generator."""
+    import contextlib
+    import types
+
+    from torch import nn
+
+    from spectramr.config.schemas.adapters import AdaptersConfigSchema
+    from spectramr.infrastructure.builders.leaf.adapter_builders import AdapterChainBuilder
+
+    seen: dict = {}
+
+    class _Computer:
+        def compute(self, *, pred, target, **_):
+            seen["pred"], seen["target"] = pred, target
+            return types.SimpleNamespace(total=(pred - target).abs().mean(), components={})
+
+    st = object.__new__(ReconstructionTrainingStrategy)
+    st.loop_state = LoopState()
+    st.config = types.SimpleNamespace(
+        model=types.SimpleNamespace(model_type="unet_recon", in_channels=1, out_channels=1),
+        training=types.SimpleNamespace(
+            strategy_class=None, tall_sr=None, enforce_output_range=False
+        ),
+    )
+    st.adapter_chains = AdapterChainBuilder(AdaptersConfigSchema(**adapters)).build()
+    st.env = types.SimpleNamespace(
+        discriminator=None, generator=nn.Conv2d(1, 1, 1), opt_g=None, losses={}
+    )
+    st.device = torch.device("cpu")
+    st.amp_helper = types.SimpleNamespace(get_autocast_context=contextlib.nullcontext)
+    st.pinn_module = None
+    st.loss_computer = _Computer()
+    st._loss_dict_reuse = {}
+    st._prepare_model_input = lambda x: x
+    st._ensure_input_contract_guard = lambda: None
+    st._prepare_batch_context = lambda i, t, **k: {"hr": t}
+    st._prepare_generator_inputs = lambda bc, x: (x, {})
+    st._apply_input_conditioning = lambda x, bc: x
+    st._compute_training_metrics = lambda **k: {}
+    st._handle_anomalies = lambda losses, metrics, epoch: losses
+    (step,) = st.train_step({}, epoch=0, input_batch=inp, target_batch=tgt, iteration=1)
+    step["closure"]()
+    return seen
+
+
+def test_post_model_gather_reaches_the_loss_with_the_volume_shape() -> None:
+    """Slice on pre_model, gather on post_model, 3-D target."""
+    inp, tgt = torch.rand(2, 1, 3, 4, 5), torch.rand(2, 1, 3, 4, 5)
+    seen = _post_model_train_step(
+        {"pre_model": [{"name": "slice_3d_to_2d"}], "post_model": [{"name": "gather_2d_to_3d"}]},
+        inp,
+        tgt,
+    )
+    assert seen["pred"].shape == tgt.shape == seen["target"].shape
+
+
+def test_post_model_without_its_context_raises_instead_of_guessing() -> None:
+    """A gather with no 5-D model input has no depth to read."""
+    with pytest.raises(ValueError, match="pre-slice input shape"):
+        _post_model_train_step(
+            {"post_model": [{"name": "gather_2d_to_3d"}]},
+            torch.rand(6, 1, 4, 5),
+            torch.rand(6, 1, 4, 5),
+        )
+
+
+def test_reconstruction_applies_a_declared_post_model() -> None:
+    assert object.__new__(ReconstructionTrainingStrategy).applies_declared_post_model()
+
+
+def test_image_domain_input_is_never_taken_as_measured_kspace_for_the_adjoint() -> None:
+    """A model-domain image must not reach the k-space adjoint as if it were k-space."""
+    from spectramr.infrastructure.training.strategies.reconstruction import (
+        ReconstructionTrainingStrategy,
+    )
+
+    cfg = SimpleNamespace(
+        model=SimpleNamespace(
+            model_type="pilot", input_type="kspace", in_channels=1, out_channels=1
+        ),
+        data=SimpleNamespace(
+            dataset_type="kspace",
+            coils=SimpleNamespace(processing_mode="none"),
+            processing=SimpleNamespace(enable_kspace_normalization=False),
+            acquisition=None,
+            domain=None,
+            multislice_enabled=False,
+            multi_contrast=SimpleNamespace(enabled=False),
+        ),
+        training=SimpleNamespace(),
+        physics=None,
+    )
+    s = object.__new__(ReconstructionTrainingStrategy)
+    s.config = cfg
+    s.env = SimpleNamespace(config=cfg, generator=torch.nn.Identity())
+    s.state = SimpleNamespace(config=cfg)
+    s.dc_layer = None
+    s.device = torch.device("cpu")
+    s.logging_service = None
+    s._kspace_bridge = True
+    s._kspace_bridge_checked = False
+    s._input_converted_to_image = True
+    image = torch.rand(1, 1, 16, 16)
+
+    ctx = s._prepare_batch_context_reconstruction(image, image)
+    assert ctx.get("measured_kspace") is None
+    with pytest.raises(ValueError, match="already image-domain"):
+        s._prepare_generator_inputs(ctx, image)
+
+    # Real-stacked k-space the preparation did not recognise is still k-space: the
+    # declared domain reads "image" but nothing was converted, so the bridge runs.
+    s._input_converted_to_image = False
+    from spectramr.infrastructure.physics.fft_ops import fft2c
+
+    spectrum = fft2c(torch.rand(1, 1, 16, 16).to(torch.complex64))
+    kspace = torch.cat([spectrum.real, spectrum.imag], dim=1)
+    ctx = s._prepare_batch_context_reconstruction(kspace, kspace)
+    assert ctx.get("measured_kspace") is kspace
+    bridged, _ = s._prepare_generator_inputs(ctx, kspace)
+    assert not torch.equal(bridged, kspace)
+
+
+def test_multislice_aux_tensors_pair_sample_major_with_kspace() -> None:
+    """B2-X1: mask and maps repeat per sample, like the (B, S, ...) k-space view."""
+    import inspect
+
+    from spectramr.infrastructure.training.strategies import reconstruction
+
+    src = inspect.getsource(reconstruction)
+    assert "repeat(num_slices" not in src
+    assert src.count("repeat_interleave(num_slices, dim=0)") >= 4
+
+
+def test_a_generator_that_reads_the_acquisition_gets_the_batch_context() -> None:
+    """A solver declaring ``reads_acquisition`` is handed mask and maps; a network is not."""
+
+    class _Solver(torch.nn.Module):
+        reads_acquisition = True
+
+    strategy = object.__new__(ReconstructionTrainingStrategy)
+    strategy.dc_layer = None
+    strategy.env = SimpleNamespace(generator=_Solver())
+    assert strategy._forward_reads_batch_context() is True
+    strategy.env = SimpleNamespace(generator=torch.nn.Linear(1, 1))
+    assert strategy._forward_reads_batch_context() is False
+
+
+@pytest.mark.parametrize(("solver", "graded_on"), [(False, "raw"), (True, "transformed")])
+def test_only_a_solver_changes_the_validation_objective(solver: bool, graded_on: str) -> None:
+    """A generator without ``reads_acquisition`` scores the raw pair, as before."""
+
+    class _StopError(Exception):
+        pass
+
+    def _loss_inputs(prediction, target, context):
+        raise _StopError(prediction, target)
+
+    network = torch.nn.Linear(1, 1)
+    network.reads_acquisition = True  # an instance attribute is no declaration
+    if solver:
+        network = type("_Solver", (torch.nn.Module,), {"reads_acquisition": True})()
+    strategy = object.__new__(ReconstructionTrainingStrategy)
+    strategy.env = SimpleNamespace(generator=network)
+    strategy.__dict__["config"] = SimpleNamespace(validation=None)
+    strategy._loss_inputs = _loss_inputs
+    pair = ("transformed", "transformed")
+    strategy._apply_metric_transforms = lambda *args, **kwargs: pair
+    raw = torch.zeros(1)
+    with pytest.raises(_StopError) as stop:
+        strategy._validation_loss(raw, raw, raw, {"coil_sensitivities": raw}, None)
+    assert ("raw" if stop.value.args[0] is raw else "transformed") == graded_on
+
+
+def test_a_solver_is_handed_its_arrays_and_density_weights() -> None:
+    """The arrays come from their owners; the density weights ride the forward kwargs."""
+
+    class _Solver(torch.nn.Module):
+        reads_acquisition = True
+        array_names = ("te",)
+
+        def forward(self, x, dcf=None, solver_arrays=None):
+            return x
+
+    strategy = object.__new__(ReconstructionTrainingStrategy)
+    strategy.dc_layer = None
+    strategy.env = SimpleNamespace(generator=_Solver())
+    block = SimpleNamespace(enabled=True, source="yaml_inline", defaults={"TE": [2.0, 4.0]})
+    data = SimpleNamespace(
+        acquisition_metadata=block,
+        multislice_enabled=False,
+        multi_contrast=SimpleNamespace(enabled=False),
+        quantitative=SimpleNamespace(input_maps=["b1"]),
+    )
+    strategy.__dict__["config"] = SimpleNamespace(data=data, model=SimpleNamespace(in_channels=2))
+    strategy._needs_kspace_adjoint = lambda context: False
+    strategy._is_implicit_model = lambda: False
+    x = torch.zeros(1, 2, 4, 4)
+    context = {"use_dc": False, "dcf": x, "lr": x, "input_map_b1": x[:, :1] + 0.9}
+    _, kwargs = strategy._prepare_generator_inputs(context, x, validation=True)
+    assert kwargs["solver_arrays"]["te"].tolist() == [2.0, 4.0]
+    assert torch.equal(kwargs["solver_arrays"]["b1"], torch.full((1, 4, 4), 0.9))
+    assert kwargs["dcf"] is x
+
+
+def test_a_solver_never_takes_the_kspace_bridge() -> None:
+    """An image-or-k-space solver declares both domains; the strategy must not ``ifft2c``."""
+
+    class _Solver(torch.nn.Module):
+        reads_acquisition = True
+
+    strategy = object.__new__(ReconstructionTrainingStrategy)
+    strategy.env = SimpleNamespace(generator=_Solver())
+    strategy._kspace_bridge = True
+    assert strategy._needs_kspace_adjoint({}) is False

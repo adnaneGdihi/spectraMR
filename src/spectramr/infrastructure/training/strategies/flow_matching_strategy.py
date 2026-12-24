@@ -3,10 +3,8 @@
 Reference: Lipman et al. 2023, *Flow Matching for Generative Modeling*;
 Liu et al. 2023, *Rectified Flow*.
 
-This is a genuine velocity-field flow-matching loop — distinct from the
-``flow_matching`` registry key, which merely aliases the generic
-:class:`DiffusionTrainingStrategy`. The new ``flow_matching_pfode`` key
-points here.
+This is a genuine velocity-field flow-matching loop; the ``flow_matching``
+registry key points here.
 
 Conditional probability path (straight line / rectified flow)::
 
@@ -33,15 +31,19 @@ with explicit Euler steps or Heun (2nd-order, trapezoidal) steps.
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
 from torch.nn import functional as func
 
+from spectramr.config.schemas.training.flow import FlowConfig
+from spectramr.core.module_utils import unwrap_model
 from spectramr.data.batch_types import read_batch_field
 
-from .diffusion import DiffusionTrainingStrategy
+from .diffusion import DiffusionTrainingStrategy, as_validation_prediction
 from .mixins.validation_context import fold_depth
+from .validation_rng import fixed_validation_draws
 
 VelocityFn = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
 
@@ -54,11 +56,22 @@ class FlowMatchingStrategy(DiffusionTrainingStrategy):
     introspection, no ``except TypeError`` swallow).
     """
 
+    capabilities = replace(DiffusionTrainingStrategy.capabilities, paradigm="flow_matching")
+
     #: Loss ownership (issue #1918). mse_loss(pred, u_t) regresses the VELOCITY FIELD; declared
     #: ``losses.image_losses`` are folded onto the endpoint estimate x_t + (1 - t) * v.
     inline_losses: ClassVar[frozenset[str]] = frozenset()
     folds_image_losses: ClassVar[bool] = True
     empty_loss_stack_is_design: ClassVar[bool] = True
+
+    def _coupling(
+        self, batch: Any, target: torch.Tensor, conditional: bool, epoch: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The ``(x0, x1)`` pair the straight path joins: noise (or ``source``) to the data target."""
+        x0 = None if conditional else read_batch_field(batch, "source")
+        if x0 is None:
+            x0 = torch.randn_like(target)
+        return x0, target
 
     def _compute_losses_impl(
         self,
@@ -71,21 +84,11 @@ class FlowMatchingStrategy(DiffusionTrainingStrategy):
         # from self.env.generator — the StrategyContext has no such field.
         batch = self._resolve_legacy_batch(input_batch, kwargs)
         gen = getattr(self.env, "generator", None)
-        # ``read_batch_field``, not ``isinstance(batch, dict)``. The batch the
-        # loop delivers is a ``TrainingBatch`` dataclass, so the isinstance leg
-        # is False and the ``else`` handed the WHOLE BATCH OBJECT on as if it
-        # were the target tensor -- which surfaced as
-        # ``'TrainingBatch' object has no attribute 'shape'`` / ``randn_like():
-        # must be Tensor, not TrainingBatch``. ``TrainingBatch`` implements the
-        # mapping protocol precisely so this accessor is shape-agnostic, and its
-        # docstring names this pairing 'the single most repeated defect at this
-        # seam'.
-        target = read_batch_field(batch, "target")
+        # The prepared target, not ``batch["target"]``: it carries ``pre_loss_target``.
+        target = target_batch
         if gen is None or target is None:
-            return {
-                "loss_total": torch.tensor(0.0, device=self.device),
-                "loss_fm_velocity": torch.tensor(0.0, device=self.device),
-            }
+            missing = "a generator" if gen is None else "a target batch"
+            raise ValueError(f"flow_matching needs {missing}; a zero loss would train nothing.")
 
         conditional = bool(getattr(getattr(gen, "module", gen), "conditional_velocity", False))
         condition = None
@@ -98,10 +101,7 @@ class FlowMatchingStrategy(DiffusionTrainingStrategy):
             target, _ = fold_depth(target)
             condition, _ = fold_depth(condition)
 
-        x1 = target
-        x0 = None if conditional else read_batch_field(batch, "source")
-        if x0 is None:
-            x0 = torch.randn_like(x1)
+        x0, x1 = self._coupling(batch, target, conditional, epoch)
 
         b = x1.shape[0]
         # Per-sample time, broadcast across spatial/channel dims.
@@ -149,7 +149,10 @@ class FlowMatchingStrategy(DiffusionTrainingStrategy):
         elif self._generator_accepts_time(gen):
             pred = gen(x_t, t.flatten())
         else:
-            pred = gen(x_t)
+            raise ValueError(
+                f"{type(gen).__name__}.forward takes no time argument, so it cannot be a velocity "
+                "field v(x, t); flow matching will not train it as a time-blind map."
+            )
 
         loss = func.mse_loss(pred, u_t)
         # Endpoint estimate on the straight path: x_t + (1 - t) * v is x1 when v = x1 - x0.
@@ -158,6 +161,70 @@ class FlowMatchingStrategy(DiffusionTrainingStrategy):
         if aux is not None:
             loss = loss + aux
         return {"loss_total": loss, **components}
+
+    def _generate_validation_prediction(
+        self,
+        input_batch: torch.Tensor,
+        target_batch: torch.Tensor,
+        timestep: torch.Tensor,
+        batch_data: Any,
+        kwargs: dict,
+        *,
+        start_timestep: int | None = None,
+        with_second_repetition: bool = False,
+        accel: float | None = None,
+    ) -> torch.Tensor:
+        """Integrate the learned velocity field from noise, as training fits it (no DDPM chain)."""
+        for stash in (
+            "_zf_measurement",
+            "_rung_mask",
+            "_rung_measured_maps",
+            "_rung_gain_proposals",
+            "_rung_input_fingerprint",
+            "_ensemble_members",
+            "_residual_rung",
+            "_calibration_rung",
+        ):
+            setattr(self, stash, None)
+        gen = self.env.generator
+        if hasattr(unwrap_model(gen), "generate"):
+            # A generator that owns its ODE sampler (rectified flow) is sampled by it.
+            return super()._generate_validation_prediction(
+                input_batch,
+                target_batch,
+                timestep,
+                batch_data,
+                kwargs,
+                start_timestep=start_timestep,
+                with_second_repetition=with_second_repetition,
+                accel=accel,
+            )
+        if bool(getattr(getattr(gen, "module", gen), "conditional_velocity", False)):
+            condition, _ = fold_depth(input_batch)
+            noise_like = fold_depth(target_batch)[0]
+            x0 = None
+
+            def velocity(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+                return gen(x, t=t, condition=condition)
+        else:
+            if not self._generator_accepts_time(gen):
+                raise ValueError(f"{type(gen).__name__}.forward takes no time argument.")
+            source = read_batch_field(batch_data, "source")
+            x0 = source if source is not None and source.shape == target_batch.shape else None
+            noise_like = target_batch
+
+            def velocity(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+                return gen(x, t)
+
+        steps = self._resolve_validation_sampling_steps()
+        with fixed_validation_draws(noise_like.device, kwargs.get("batch_idx")):
+            if x0 is None:
+                x0 = torch.randn_like(noise_like)
+            if steps is None:
+                flow = getattr(self.config.training, "flow", None) or FlowConfig()
+                steps = flow.num_inference_steps
+            out = self.sample(velocity, x0, n_steps=int(steps))
+        return as_validation_prediction(out, target_batch)
 
     @torch.no_grad()
     def sample(

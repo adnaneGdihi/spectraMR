@@ -40,99 +40,37 @@ References
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 import torch.nn.functional as F
 
-from spectramr.data.batch_types import read_batch_field
-from spectramr.data.transforms.slice_profile import (
-    SLICE_PROFILE_RATIO_KEY,
-    SLICE_PROFILE_Z_AXIS_KEY,
-)
+from spectramr.config.schemas.enums import LifecycleStage
+from spectramr.core.volume_layout import fold_depth_into_batch
 from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.slice_profile_anchor import (
+    SliceProfileStamp,
+    read_slice_profile_stamp,
+    replicated_stack_anchor,
+)
+from spectramr.models.capabilities import StrategyCapabilities
 from spectramr.models.losses.computers import UnifiedReconstructionLossComputer
 
 logger = logging.getLogger(__name__)
 
 
-@dataclass(frozen=True)
-class SliceProfileStamp:
-    """Decimation applied by ``slice_profile``, plus the patch z-start when cropped."""
-
-    ratio: int
-    batch_dim: int
-    z_start: torch.Tensor | None  # (B,) patch start along the through-plane axis
-
-
-def _uniform(values: Any, key: str) -> int:
-    vals = {int(v) for v in values} if isinstance(values, (list, tuple)) else {int(values)}
-    if len(vals) != 1:
-        raise ValueError(f"slice_to_volume: batch mixes {key} values {sorted(vals)}")
-    return vals.pop()
-
-
-def read_slice_profile_stamp(batch: Any) -> SliceProfileStamp | None:
-    """Read the transform's stamp from the collated batch (dict or TrainingBatch)."""
-    ratio = read_batch_field(batch, SLICE_PROFILE_RATIO_KEY)
-    if ratio is None:
-        return None
-    ratio = _uniform(ratio, SLICE_PROFILE_RATIO_KEY)
-    z_axis = _uniform(read_batch_field(batch, SLICE_PROFILE_Z_AXIS_KEY), SLICE_PROFILE_Z_AXIS_KEY)
-    loc = read_batch_field(batch, "location")  # torchio.LOCATION, set by every patch sampler
-    # LOCATION is (i0, j0, k0, i1, j1, k1); absent means an uncropped volume (phase 0).
-    z_start = loc[:, z_axis - 1] if isinstance(loc, torch.Tensor) else None
-    return SliceProfileStamp(ratio=ratio, batch_dim=z_axis + 1, z_start=z_start)
-
-
-def replicated_stack_anchor(
-    x_hi: torch.Tensor, x_lo: torch.Tensor, stamp: SliceProfileStamp
-) -> torch.Tensor:
-    """Avg-pool ``x_hi`` over each thick-slice block and compare to that block's value.
-
-    The transform decimated the whole volume from index 0 and replicated each thick
-    slice ``ratio`` times, so a patch starting at ``k0`` has its first full block at
-    ``(-k0) mod ratio``. Only blocks wholly inside the patch enter the term.
-    """
-    r = stamp.ratio
-    if r < 2:
-        raise ValueError(
-            f"slice_to_volume: slice_profile decimation ratio is {r}; with no "
-            "decimation the anchor is an identity MSE. Raise slice_thickness_mm "
-            "above the through-plane spacing."
-        )
-    if x_hi.shape != x_lo.shape:
-        raise ValueError(
-            f"slice_to_volume: a replicated stack needs D_hi == D_lo; got "
-            f"{tuple(x_hi.shape)} vs {tuple(x_lo.shape)}"
-        )
-    hi = x_hi.movedim(stamp.batch_dim, -1)
-    lo = x_lo.movedim(stamp.batch_dim, -1)
-    depth, batch = hi.shape[-1], hi.shape[0]
-    if stamp.z_start is None:
-        phase = torch.zeros(batch, dtype=torch.long, device=hi.device)
-        n_blocks = depth // r
-    else:
-        phase = (-stamp.z_start.to(device=hi.device, dtype=torch.long)) % r
-        n_blocks = (depth - r + 1) // r  # fits every phase without a host sync
-    if n_blocks < 1:
-        raise ValueError(f"slice_to_volume: depth {depth} holds no full block of {r}")
-    starts = phase[:, None] + r * torch.arange(n_blocks, device=hi.device)  # (B, n)
-    win = (starts[:, :, None] + torch.arange(r, device=hi.device)).reshape(batch, -1)
-    lead = hi.shape[1:-1]
-    view = (batch,) + (1,) * len(lead)
-
-    def take(t: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
-        return t.gather(-1, idx.view(*view, -1).expand(*t.shape[:-1], idx.shape[-1]))
-
-    pooled = take(hi, win).unflatten(-1, (n_blocks, r)).mean(-1)
-    return F.mse_loss(pooled, take(lo, starts))
-
-
 class SliceToVolumeStrategy(BaseTrainingStrategy):
     """Slice-to-volume isotropic upsampling (Spec §2.7)."""
+
+    capabilities = StrategyCapabilities(
+        paradigm="slice_to_volume",
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
+    )
+
+    inference_requires: ClassVar[str | None] = (
+        "Its generator takes a 3-D volume, and infer serves one slice per forward."
+    )
 
     # Consistency-term weights; overridable via the typed training.slice_to_volume
     # block (previously hardcoded as inline 0.1 / 0.05 magic constants).
@@ -254,13 +192,8 @@ class SliceToVolumeStrategy(BaseTrainingStrategy):
         # Recon loss against the isotropic target via the unified computer
         # (operates on whatever dim structure the computer accepts; for 5-D
         # we collapse the depth axis into the batch dimension).
-        if target_batch.dim() == 5:
-            B, C, D, H, W = target_batch.shape
-            tgt_2d = target_batch.permute(0, 2, 1, 3, 4).reshape(B * D, C, H, W)
-            pred_2d = x_hi.permute(0, 2, 1, 3, 4).reshape(B * D, C, H, W)
-        else:
-            tgt_2d = target_batch
-            pred_2d = x_hi
+        # A collated batch is [B, C, H, W, D], depth last (the stamp path above reads it so).
+        (tgt_2d, pred_2d), _ = fold_depth_into_batch(target_batch, x_hi)
 
         env_losses = (self.env.losses or {}) if self.env else {}
         # Live iteration (loop_state seam): the loop passes ``iteration=``,
@@ -296,4 +229,4 @@ class SliceToVolumeStrategy(BaseTrainingStrategy):
         return out
 
 
-__all__ = ["SliceProfileStamp", "SliceToVolumeStrategy", "read_slice_profile_stamp"]
+__all__ = ["SliceToVolumeStrategy"]

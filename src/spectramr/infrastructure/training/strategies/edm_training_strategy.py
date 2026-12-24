@@ -14,19 +14,32 @@ Generative Models" (NeurIPS 2022).
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
-
-from spectramr.data.batch_types import read_batch_field
 
 from .diffusion import DiffusionTrainingStrategy
 
 logger = logging.getLogger(__name__)
 
+_EDM_KNOBS = frozenset({"sigma_min", "sigma_max", "sigma_data"})
+_RUNG_STASHES = (
+    "_zf_measurement",
+    "_rung_mask",
+    "_rung_measured_maps",
+    "_rung_gain_proposals",
+    "_rung_input_fingerprint",
+    "_ensemble_members",
+    "_residual_rung",
+    "_calibration_rung",
+)
+
 
 class EDMTrainingStrategy(DiffusionTrainingStrategy):
     """Diffusion strategy with Karras EDM noise schedule + preconditioning."""
+
+    capabilities = replace(DiffusionTrainingStrategy.capabilities, paradigm="edm")
 
     #: Loss ownership (issue #1918). The EDM denoising term is computed inline; declared
     #: ``losses.image_losses`` are folded onto it against the clean target.
@@ -38,8 +51,21 @@ class EDMTrainingStrategy(DiffusionTrainingStrategy):
         super().__init__(*args, **kwargs)
         from spectramr.models.diffusion.edm_schedule import EDMNoiseSchedule
 
-        self._edm_schedule = EDMNoiseSchedule()
         diff_cfg = getattr(self.config.training, "diffusion", None)
+        edm_cfg = getattr(diff_cfg, "edm", None) or {}
+        if not isinstance(edm_cfg, dict):
+            edm_cfg = edm_cfg.model_dump()
+        unread = sorted(set(edm_cfg) - _EDM_KNOBS)
+        if unread:
+            raise ValueError(
+                f"training.diffusion.edm declares {unread}, which EDMTrainingStrategy does not "
+                "read (validation is one preconditioned denoise at sigma_data, so no sampler "
+                f"consumes rho or num_steps); allowed: {sorted(_EDM_KNOBS)}."
+            )
+        self._sigma_data = float(edm_cfg.get("sigma_data", 0.5))
+        self._edm_schedule = EDMNoiseSchedule(
+            **{k: edm_cfg[k] for k in ("sigma_min", "sigma_max") if k in edm_cfg}
+        )
         if diff_cfg is not None:
             param = getattr(diff_cfg, "parameterization", None) or getattr(diff_cfg, "type", None)
             if param != "edm":
@@ -49,6 +75,32 @@ class EDMTrainingStrategy(DiffusionTrainingStrategy):
                     param,
                 )
 
+    def _generate_validation_prediction(
+        self,
+        input_batch: torch.Tensor,
+        target_batch: torch.Tensor,
+        timestep: torch.Tensor,
+        batch_data: Any,
+        kwargs: dict,
+        **_rung: Any,
+    ) -> torch.Tensor:
+        """One preconditioned denoise of the target noised at ``sigma_data``, as training fits it."""
+        for stash in _RUNG_STASHES:
+            setattr(self, stash, None)
+        from spectramr.infrastructure.training.strategies.validation_rng import (
+            fixed_validation_draws,
+        )
+        from spectramr.models.diffusion.edm_schedule import edm_preconditioning_coefficients
+
+        b = target_batch.shape[0]
+        view = (b, *([1] * (target_batch.dim() - 1)))
+        sigma = torch.full((b,), self._sigma_data, device=target_batch.device)
+        c_skip, c_out, c_in, c_noise = edm_preconditioning_coefficients(sigma, self._sigma_data)
+        with fixed_validation_draws(target_batch.device, kwargs.get("batch_idx")):
+            noised = target_batch + torch.randn_like(target_batch) * sigma.view(view)
+        f = self.env.generator(c_in.view(view) * noised, c_noise)
+        return c_skip.view(view) * noised + c_out.view(view) * f
+
     def _compute_losses_impl(
         self,
         input_batch: Any = None,
@@ -57,35 +109,26 @@ class EDMTrainingStrategy(DiffusionTrainingStrategy):
         **kwargs: Any,
     ) -> dict[str, torch.Tensor]:
         """Sample sigma per Karras log-normal, apply preconditioning, regress."""
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
         gen = getattr(self.env, "generator", None)
         if gen is None:
-            return {"loss_total": torch.tensor(0.0, device=self.device)}
+            raise ValueError("EDMTrainingStrategy needs env.generator; none is set.")
 
         from spectramr.models.diffusion.edm_schedule import (
             edm_loss_weight,
             edm_preconditioning_coefficients,
         )
 
-        # ``read_batch_field``, not ``isinstance(batch, dict)``. The batch the
-        # loop delivers is a ``TrainingBatch`` dataclass, so the isinstance leg
-        # is False and the ``else`` handed the WHOLE BATCH OBJECT on as if it
-        # were the target tensor -- which surfaced as
-        # ``'TrainingBatch' object has no attribute 'shape'`` / ``randn_like():
-        # must be Tensor, not TrainingBatch``. ``TrainingBatch`` implements the
-        # mapping protocol precisely so this accessor is shape-agnostic, and its
-        # docstring names this pairing 'the single most repeated defect at this
-        # seam'.
-        clean = read_batch_field(batch, "target")
+        # The prepared target, not ``batch["target"]``: it carries ``pre_loss_target``.
+        clean = target_batch
         if clean is None:
-            return {"loss_total": torch.tensor(0.0, device=self.device)}
+            raise ValueError("EDMTrainingStrategy needs a target batch; none was passed.")
 
         b = clean.shape[0]
         sigma = self._edm_schedule.sample_sigma(b, device=self.device)
         noise = torch.randn_like(clean) * sigma.view(b, *([1] * (clean.dim() - 1)))
         noised = clean + noise
 
-        c_skip, c_out, c_in, c_noise = edm_preconditioning_coefficients(sigma)
+        c_skip, c_out, c_in, c_noise = edm_preconditioning_coefficients(sigma, self._sigma_data)
         c_skip = c_skip.view(b, *([1] * (clean.dim() - 1)))
         c_out = c_out.view(b, *([1] * (clean.dim() - 1)))
         c_in = c_in.view(b, *([1] * (clean.dim() - 1)))
@@ -116,7 +159,7 @@ class EDMTrainingStrategy(DiffusionTrainingStrategy):
         )
         f = gen(model_input, c_noise)
         denoised = c_skip * noised + c_out * f
-        weight = edm_loss_weight(sigma).view(b, *([1] * (clean.dim() - 1)))
+        weight = edm_loss_weight(sigma, self._sigma_data).view(b, *([1] * (clean.dim() - 1)))
         loss = (weight * (denoised - clean).pow(2)).mean()
         components = {"loss_edm": loss.detach()}
         aux = self._apply_builder_image_losses(denoised, clean, components)

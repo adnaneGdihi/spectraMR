@@ -33,6 +33,8 @@ registered metric ends up with neither.
 
 from __future__ import annotations
 
+import functools
+
 # name -> True if a larger value indicates better reconstruction quality.
 # Sourced from scripts/sim2rank/metrics_list.py::METRIC_SPECS (the authoritative
 # annotated list); zipper_detection has no spec entry (artifact-detection metric,
@@ -95,6 +97,8 @@ METRIC_HIGHER_IS_BETTER: dict[str, bool] = {
     "iw_ssim": True,
     "kid": False,
     "kspace_error": False,
+    "kspace_error_combined": False,
+    "kspace_error_per_coil": False,
     "ktrans": True,
     "limits_of_agreement_halfwidth": False,
     "limits_of_agreement_lower": True,
@@ -199,7 +203,10 @@ NON_REGISTRY_METRIC_DIRECTIONS: dict[str, bool] = {
     # ring-NRMSE ratio, lower is better. The guard flag is 1.0 when a guard trips.
     "guarded_ring_fidelity_mean": False,
     "guarded_ring_fidelity_mean_partial": False,
+    "guarded_hfen_vs_zf_mean": False,
+    "guarded_hfen_vs_zf_mean_partial": False,
     "selection_guard_tripped": False,
+    "selection_guard_excess": False,
     # multi_contrast_contrastive validation: InfoNCE on the val pairs, and the share of
     # views whose nearest neighbour is their own co-registered partner.
     "infonce": False,
@@ -263,11 +270,8 @@ NON_REGISTRY_METRIC_DIRECTIONS: dict[str, bool] = {
     "sfnr": True,
     "tsnr": True,  # temporal SNR
     "pe_cross_corr": True,
-    # NOTE: legacy declared "blur" as higher-is-better. That looks wrong (more
-    # blur is worse), but it is not a registered metric and no experiment YAML
-    # monitors it, so the value is preserved rather than silently flipped.
-    # Tracked in the audit notes; flip it in a dedicated change with a test.
-    "blur": True,
+    # More blur is worse; no emitter or YAML uses this key (was True in the legacy table).
+    "blur": False,
     "l1": False,
     "fwhm": False,
     "dvars": False,
@@ -325,12 +329,23 @@ def _registered_direction(name: str) -> bool | None:
             continue
         if isinstance(declared, bool):
             return declared
-        # A property/descriptor — instantiate to read it.
-        try:
-            return bool(MetricsRegistry.get(name).higher_is_better)
-        except Exception:  # an un-instantiable metric is not a direction source
-            return None
+        return _instance_direction(metric_cls, name)
     return None
+
+
+@functools.cache
+def _instance_direction(metric_cls: type, name: str) -> bool | None:
+    """A property-declared direction, read off one instance per (class, name).
+
+    Keyed on the class as well as the name, so a re-registration or a registry restore
+    never serves a stale answer; the registry lookup and the MRO walk above stay live.
+    """
+    from spectramr.core.metrics.registry import MetricsRegistry
+
+    try:
+        return bool(MetricsRegistry.get(name).higher_is_better)
+    except Exception:  # an un-instantiable metric is not a direction source
+        return None
 
 
 def _direct_lookup(key: str) -> bool | None:

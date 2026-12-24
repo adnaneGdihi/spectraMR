@@ -26,7 +26,8 @@ model:
     timesteps: 100
     time_embedding_dim: 64
     activation: complex
-    backbone_type: complex_unet
+    backbone:
+      type: complex_unet
     attention_type: dual_domain
     process_type: cold_diffusion
 
@@ -38,23 +39,29 @@ adapters:
 
 data:
   dataset_type: synthetic
-  patch_size:
-    - 32
-    - 32
-    - 1
-  batch_size: 2
-  num_workers: 0
-  validation_split: 0.1
-  target_channels: 1
-  normalization_type: robust_percentile
-  normalize_kspace: true
-  coil_processing_mode: none
-  num_virtual_coils: 1
-  samples_per_volume: 4
   datasets:
     - name: dummy
       path: databases/m4raw/data/multicoil_train
 
+  loader:
+    batch_size: 2
+    num_workers: 0
+  coils:
+    processing_mode: none
+    num_virtual_coils: 1
+  split:
+    validation_fraction: 0.1
+  domain:
+    target_channels: 1
+  processing:
+    enable_kspace_normalization: true
+    normalization_type: robust_percentile
+  sampling:
+    patch_size:
+      - 32
+      - 32
+      - 1
+    samples_per_volume: 4
 training:
   strategy_class: spectramr.infrastructure.training.strategies.diffusion.DiffusionTrainingStrategy
   epochs: 1
@@ -72,25 +79,28 @@ training:
     guidance_scale: 1.0
     type: cold
     prediction_type: sample
-    enable_diffusion_amp: false
 
 optimization:
-  learning_rate: 0.0002
-  optimizer_type: adamw
-  use_amp: false
-  weight_decay: 0.0001
-  beta1: 0.9
-  beta2: 0.999
-  gradient_clip_value: 1.0
-  gradient_clip_method: norm
-  enable_gradient_clipping: true
   scheduler:
     type: cosine_annealing
     T_max: 10
     eta_min: 0.000001
     warm_up_epochs: 0
 
-acceleration:
+  optimizer:
+    type: adamw
+    learning_rate: 0.0002
+    weight_decay: 0.0001
+    beta1: 0.9
+    beta2: 0.999
+  gradient:
+    clip:
+      enabled: true
+      method: norm
+      value: 1.0
+  precision:
+    enabled: false
+undersampling:
   acceleration_type: equispaced
   base_acceleration: 1.0
   max_acceleration: 8.0
@@ -98,14 +108,17 @@ acceleration:
   schedule_steps: 100
 
 logging:
-  level: warning
-  log_interval: 10
-  log_dir: experiments/results/corpus_diffusion_kspace/logs
-  enable_tensorboard: false
-  log_to_file: false
-  log_to_console: true
-  enable_experiment_tracking: false
 
+  sinks:
+    level: warning
+    to_console: true
+    to_file: false
+    dir: experiments/results/corpus_diffusion_kspace/logs
+  intervals:
+    log: 10
+  tracking:
+    enabled: false
+    enable_tensorboard: false
 metrics:
   compute_kspace_error: true
   compute_psnr: false
@@ -121,10 +134,12 @@ physics:
 
 validation:
   enabled: true
-  eval_interval: 10
-  domain: image
-  output_transform: ifft_magnitude
 
+  schedule:
+    interval_steps: 10
+  scoring:
+    domain: image
+    output_transform: ifft_magnitude
 checkpoint:
   enabled: false
 
@@ -132,15 +147,16 @@ early_stopping:
   enabled: false
 
 losses:
-  # The model is `kspace_cold_diffusion_generator`, which declares
-  # output_domain=kspace. Grading its output against image-domain losses needs
-  # an explicit bridge (CLAUDE.md #9 — no silent rescue), and this arm trains in
-  # k-space: `validation.output_transform: ifft_magnitude` is what moves the
-  # PREDICTION to image space for scoring. So the objective is k-space.
-  output_domain: kspace
   image_losses:
-    - name: mse
+    - name: l2
       weight: 1.0
       enabled: true
   kspace_losses: []
   complex_losses: []
+  policy:
+    # The model is `kspace_cold_diffusion_generator`, which declares
+    # output_domain=kspace. Grading its output against image-domain losses needs
+    # an explicit bridge (CLAUDE.md #9 — no silent rescue), and this arm trains in
+    # k-space: `validation.output_transform: ifft_magnitude` is what moves the
+    # PREDICTION to image space for scoring. So the objective is k-space.
+    output_domain: kspace

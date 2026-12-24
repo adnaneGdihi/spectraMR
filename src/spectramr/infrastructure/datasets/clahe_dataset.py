@@ -39,14 +39,6 @@ class CLAHEDataset(Dataset[dict[str, torch.Tensor]]):
         device: torch.device | None = None,
         simulate_worker_delay: float = 0.2,
     ) -> None:
-        """__init__.
-
-        Args:
-            length (int): Description.
-            image_shape (tuple[int, int, int]): Description.
-            device (torch.device | None): Description.
-            simulate_worker_delay (float): Description.
-        """
         super().__init__()
         self.length = length
         self.image_shape = image_shape
@@ -54,21 +46,9 @@ class CLAHEDataset(Dataset[dict[str, torch.Tensor]]):
         self.simulate_worker_delay = simulate_worker_delay
 
     def __len__(self) -> int:  # pragma: no cover - trivial
-        """__len__.
-
-        Returns:
-            int: Description.
-        """
         return self.length
 
     def _generate_base_image(self, index: int) -> torch.Tensor:
-        """_generate_base_image.
-
-        Args:
-            index (int): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         generator = torch.Generator()
         generator.manual_seed(index)
         image = torch.rand(
@@ -79,13 +59,6 @@ class CLAHEDataset(Dataset[dict[str, torch.Tensor]]):
         return _apply_fake_clahe(image)
 
     def __getitem__(self, index: int) -> dict[str, Any]:
-        """__getitem__.
-
-        Args:
-            index (int): Description.
-        Returns:
-            dict[str, Any]: Description.
-        """
         dataset_length = len(self)
         if dataset_length <= 0:
             raise IndexError("CLAHEDataset is empty")

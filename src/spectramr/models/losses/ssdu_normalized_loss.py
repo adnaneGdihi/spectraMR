@@ -26,7 +26,7 @@ from spectramr.models.losses.ssdu_loss import _coerce_mask, _predicted_kspace
 __all__ = ["SSDUNormalizedLoss"]
 
 
-@register_loss(name="ssdu_normalized", aliases=["SSDUNormalizedLoss"], domain="kspace")
+@register_loss(name="ssdu_normalized", domain="kspace")
 class SSDUNormalizedLoss(nn.Module):
     r"""Normalised L1-L2 SSDU loss on the held-out set :math:`\Theta`.
 

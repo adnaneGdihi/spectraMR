@@ -10,12 +10,6 @@ class SpatialTransformer(nn.Module):
     """
 
     def __init__(self, size, mode="bilinear"):
-        """__init__.
-
-        Args:
-            size (Any): Description.
-            mode (Any): Description.
-        """
         super().__init__()
 
         # Create sampling grid
@@ -31,27 +25,6 @@ class SpatialTransformer(nn.Module):
 
     def forward(self, src, flow):
         # flow shape: [B, Dims, H, W, (D)]
-        """forward.
-
-        Args:
-            src (Any): Description.
-            flow (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for SpatialTransformer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            src (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            flow (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         new_locs = self.grid + flow
         shape = flow.shape[2:]
 

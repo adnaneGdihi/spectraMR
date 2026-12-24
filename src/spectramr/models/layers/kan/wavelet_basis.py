@@ -9,6 +9,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from spectramr.models.initialization import kan_layer
+
 
 class WaveletBasis(nn.Module):
     """Wavelet basis functions for KAN layers."""
@@ -19,13 +21,6 @@ class WaveletBasis(nn.Module):
         wavelet_family: str = "haar",
         basis_trainable: bool = True,
     ):
-        """__init__.
-
-        Args:
-            num_bases (int): Description.
-            wavelet_family (str): Description.
-            basis_trainable (bool): Description.
-        """
         super().__init__()
         self.num_bases = num_bases
         self.wavelet_family = wavelet_family
@@ -106,20 +101,7 @@ class WaveletBasis(nn.Module):
             self.register_buffer("coeffs", coeffs)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Compute wavelet basis functions.
-
-        forward method for WaveletBasis.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Compute wavelet basis functions."""
         batch, channels, h, w = x.shape
 
         # LIMITATION: This is an approximation of a full wavelet transform.
@@ -160,6 +142,7 @@ class WaveletBasis(nn.Module):
         return basis_tensor
 
 
+@kan_layer
 class WaveletKANConv2DLayer(nn.Module):
     """Convolutional layer with wavelet-based KAN activations."""
 
@@ -176,19 +159,6 @@ class WaveletKANConv2DLayer(nn.Module):
         norm_layer: type[nn.Module] | None = None,
         **norm_kwargs,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            kernel_size (int): Description.
-            stride (int): Description.
-            padding (int): Description.
-            num_bases (int): Description.
-            wavelet_family (str): Description.
-            basis_trainable (bool): Description.
-            norm_layer (Optional[type[nn.Module]]): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -226,25 +196,6 @@ class WaveletKANConv2DLayer(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # Standard convolution
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for WaveletKANConv2DLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         conv_out = self.conv(x)
 
         # Get wavelet basis functions

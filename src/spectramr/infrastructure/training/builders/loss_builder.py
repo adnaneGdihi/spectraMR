@@ -12,8 +12,9 @@ import torch
 import torch.nn as nn
 
 from spectramr.config.settings import TrainingSettings
-from spectramr.core.component_signature import signature_contract
+from spectramr.data.plane_spec.patch_plan import declared_patch_size
 from spectramr.domain.exceptions import ConfigurationError
+from spectramr.infrastructure.builders.leaf.adapter_builders import declared_chain_domain
 
 # Re-exported: the skip sets are owned by models/losses/build_set.py.
 from spectramr.models.losses.build_set import (  # noqa: F401
@@ -23,7 +24,10 @@ from spectramr.models.losses.build_set import (  # noqa: F401
     declared_build_set,
     declared_names_in,
 )
-from spectramr.models.losses.registry import LossRegistry, create_loss, get_loss_capabilities
+from spectramr.models.losses.entry_kwargs import reject_unroutable_kwargs
+from spectramr.models.losses.registry import create_loss, get_loss_capabilities
+from spectramr.models.losses.static_weight import static_loss_weight
+from spectramr.models.losses.weights import listed_entry_kwargs
 
 from .base import Builder
 
@@ -45,12 +49,6 @@ class LossBuilder(Builder):
     """
 
     def __init__(self, config: TrainingSettings, device: Any):
-        """__init__.
-
-        Args:
-            config (TrainingSettings): Description.
-            device (Any): Description.
-        """
         self._config = config
         self._device = device
         self._losses: dict[str, nn.Module] = {}
@@ -94,27 +92,12 @@ class LossBuilder(Builder):
         return spec.weight
 
     def get_enabled_losses(self) -> dict[str, float]:
-        """get_enabled_losses.
-
-        Returns:
-            dict[str, float]: Description.
-        """
         return declared_build_set(self._config.losses)
 
     def get_loss_weights(self) -> dict[str, float]:
-        """get_loss_weights.
-
-        Returns:
-            dict[str, float]: Description.
-        """
         return self.get_enabled_losses()
 
     def validate_loss_configuration(self) -> bool:
-        """validate_loss_configuration.
-
-        Returns:
-            bool: Description.
-        """
         return True
 
     def _build_all_dynamic(self):
@@ -195,7 +178,6 @@ class LossBuilder(Builder):
 
             # Registry name translation (same map as legacy flag-based path)
             _fallback_registry_map = {
-                "l2": "mse",
                 "r1": "r1_regularization",
                 "hist": "histogram_consistency",
                 "ffl": "focal_frequency",
@@ -308,11 +290,6 @@ class LossBuilder(Builder):
             """Wraps any spatial loss with a Fourier Bridge for k-space compatibility."""
 
             def __init__(self, inner_loss: nn.Module):
-                """__init__.
-
-                Args:
-                    inner_loss (nn.Module): Description.
-                """
                 super().__init__()
                 from spectramr.models.losses.physics_losses import (
                     DifferentiableFourierBridge,
@@ -323,38 +300,9 @@ class LossBuilder(Builder):
                 )
 
             def forward(self, pred: torch.Tensor, target: torch.Tensor, **kwargs) -> torch.Tensor:
-                """forward.
-
-                        Args:
-                            pred (torch.Tensor): Description.
-                            target (torch.Tensor): Description.
-                        Returns:
-                            torch.Tensor: Description.
-
-                forward method for FourierBridgeLossWrapper.
-
-                Executes PyTorch tensor operations.
-
-                Args:
-                    pred (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-                    target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-                Returns:
-                    torch.Tensor: Output tensor.
-
-                Hardware/Device Context:
-                    Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService.
-                """
                 return self.bridge(pred, target, **kwargs)
 
         def wrap_spatial_loss(loss_module: nn.Module) -> nn.Module:
-            """wrap_spatial_loss.
-
-            Args:
-                loss_module (nn.Module): Description.
-            Returns:
-                nn.Module: Description.
-            """
             if use_universal_bridge:
                 return FourierBridgeLossWrapper(loss_module)
             return loss_module
@@ -362,7 +310,7 @@ class LossBuilder(Builder):
         spatial_losses = {
             "l1",
             "smooth_l1",
-            "mse",
+            "l2",
             "perceptual",
             "ssim",
             "ms_ssim",
@@ -375,7 +323,6 @@ class LossBuilder(Builder):
         }
 
         registry_map = {
-            "l2": "mse",
             "hist": "histogram_consistency",
             "ffl": "focal_frequency",
             "edge": "sobel_edge",
@@ -506,23 +453,32 @@ class LossBuilder(Builder):
                 "patch_size": recon_config.spectral_graph_patch_size,
             }
             try:
-                patch_size = self._config.data.sampling.patch_size
+                patch_size = declared_patch_size(
+                    self._config.data.sampling, "frequency_weighted_l1_kspace"
+                )
                 kwargs_map["frequency_weighted_l1_kspace"]["height"] = patch_size[0]
                 kwargs_map["frequency_weighted_l1_kspace"]["width"] = patch_size[1]
             except Exception as _exc:
                 logger.debug("Suppressed exception: %s", _exc)
 
+        # lambda_dc and coeff are module-internal scalars, not stack weights: the table
+        # weight of a list entry is applied once, at the stack.
         if physics_config:
-            kwargs_map["data_consistency"] = {"lambda_dc": physics_config.lambda_physics_constraint}
+            kwargs_map["data_consistency"] = {
+                "lambda_dc": physics_config.lambda_physics_constraint
+            }
             kwargs_map["complex_spatial_gradient"] = {
                 "use_fourier_bridge": physics_config.complex_spatial_gradient_use_fourier_bridge
             }
 
         if gan_config:
-            kwargs_map["r1_regularization"] = {"weight": gan_config.lambda_r1}
+            # Unweighted: lambda_r1 is applied once, by the weight table at the stack.
+            kwargs_map["r1_regularization"] = {"weight": 1.0}
 
         if evidential_config:
-            kwargs_map["evidential"] = {"coeff": evidential_config.lambda_evidential}
+            kwargs_map["evidential"] = {
+                "coeff": evidential_config.lambda_evidential
+            }
 
         return kwargs_map
 
@@ -557,13 +513,22 @@ class LossBuilder(Builder):
 
         output_domain = self._config.losses.policy.output_domain
 
+        # A declared pre_loss_target that lands the target in the loss domain owns it, and the
+        # bridge converts only the prediction; one that lands it beside the prediction is bridged too.
+        adapters_cfg = getattr(self._config, "adapters", None)
+        target_owned_by_adapter = bool(getattr(adapters_cfg, "pre_loss_target", None)) and (
+            declared_chain_domain(adapters_cfg, "pre_loss_target") != output_domain
+        )
+
         class _BridgedLoss(nn.Module):
             """Wraps a spatial loss with DifferentiableFourierBridge for auto domain conversion."""
 
             def __init__(self, inner_loss: nn.Module, return_complex: bool = False):
                 super().__init__()
                 self.bridge = DifferentiableFourierBridge(
-                    spatial_loss_fn=inner_loss, return_complex=return_complex
+                    spatial_loss_fn=inner_loss,
+                    return_complex=return_complex,
+                    bridge_target=not target_owned_by_adapter,
                 )
 
             def forward(self, pred: torch.Tensor, target: torch.Tensor, **kwargs) -> torch.Tensor:
@@ -703,42 +668,19 @@ class LossBuilder(Builder):
         schema_kwargs = self._schema_loss_kwargs()
 
         def _merged(component) -> dict:
+            if component.kwargs:
+                from spectramr.infrastructure.training.strategies.inline_entry_kwargs import (
+                    reject_kwargs_ignored_by_inline_strategy,
+                )
+
+                reject_kwargs_ignored_by_inline_strategy(
+                    self._strategy_class(), component.name, component.kwargs
+                )
             merged = {
                 **schema_kwargs.get(component.name, {}),
                 **(component.kwargs or {}),
             }
-            if not merged:
-                return merged
-
-            # A kwarg that never reaches the constructor changes the OBJECTIVE
-            # silently. `sobolev_order: 1` was declared by 56 arms, swallowed by
-            # `extra="ignore"`, and only found by a manual audit weeks later
-            # (#560, #615) -- `SobolevKSpaceLoss` had no `order` parameter at
-            # all. Raising here rather than letting `create` fail with a bare
-            # TypeError is what makes the message actionable.
-            #
-            # Posture is RAISE, and that is a measured choice: across the
-            # loadable corpus all 33 declared `kwargs:` keys and all 19
-            # schema-derived `kwargs_map` entries already reach their ctor, so
-            # this rejects nothing that exists today. Same rung as
-            # `scheduler_resolution`, which raises on an unroutable knob.
-            loss_cls = LossRegistry.get_loss_class(component.name)
-            if loss_cls is None:
-                return merged  # an unknown loss name is `create`'s error to report
-            contract = signature_contract(loss_cls)
-            # A **kwargs ctor accepts everything (it may read keys via
-            # `kwargs.get`), and a class with no owned `__init__` declares no
-            # contract. Neither can be checked here.
-            if contract.accepts_var_kwargs or not contract.owner:
-                return merged
-            unroutable = sorted(k for k in merged if k not in contract.accepted)
-            if unroutable:
-                raise ConfigurationError(
-                    f"Loss {component.name!r} cannot consume {unroutable}. "
-                    f"{contract.owner}.__init__ accepts "
-                    f"{sorted(contract.accepted)}. A kwarg that never reaches "
-                    f"the constructor changes the objective silently."
-                )
+            reject_unroutable_kwargs(component.name, merged)
             return merged
 
         # `_losses` is keyed by bare name, so a name in two domain lists would keep only the
@@ -766,6 +708,24 @@ class LossBuilder(Builder):
                 _create_and_register(
                     component.name, component.weight, _merged(component), bridge_mode
                 )
+
+    def _listed_composite_modules(self) -> dict[str, nn.Module]:
+        """The list-built ``ssim``/``ms_ssim``/``lpips`` modules, unwrapped from their Fourier bridge.
+
+        An ``lpips`` entry that sets no ``net`` is not shared: the composite keeps its own
+        ``COMPOSITE_LPIPS_NET`` network so existing arms train against the same one.
+        """
+        shared: dict[str, nn.Module] = {}
+        for name in ("ssim", "ms_ssim", "lpips"):
+            module = self._losses.get(name)
+            if module is None:
+                continue
+            bridge = getattr(module, "bridge", None)
+            module = getattr(bridge, "spatial_loss_fn", module)
+            if name == "lpips" and "net" not in listed_entry_kwargs(self._config.losses, name):
+                continue
+            shared[f"{name}_loss"] = module
+        return shared
 
     def _build_composite_gan(self, gan_config, recon_config):
         """Helper to build CompositeGANLoss."""
@@ -855,7 +815,19 @@ class LossBuilder(Builder):
             # ``autograd.grad`` double-backward is not reducible under DeepSpeed
             # ZeRO-2 and the run died in ``reduce_ipg_grads``, for a term the arm
             # had switched off in writing (non-negotiables 8 and 17).
-            lambda_gp = gan_config.lambda_gp if gan_config.enable_gradient_penalty else 0.0
+            lambda_gp = (
+                static_loss_weight(self._loss_weight_table(), "lambda_gp")
+                if gan_config.enable_gradient_penalty
+                else 0.0
+            )
+            if gan_loss_type.lower() == "wgan-gp" and lambda_gp <= 0:
+                # A Wasserstein critic with no penalty is unconstrained, not WGAN-GP.
+                raise ConfigurationError(
+                    "losses.gan.gan_loss_type is 'wgan-gp' (the schema default), but no gradient "
+                    "penalty would be applied: set losses.gan.enable_gradient_penalty: true with "
+                    "lambda_gp > 0, or choose another gan_loss_type (plain 'wgan', 'hinge', "
+                    "'lsgan', ...)."
+                )
             lambda_feat_match = (
                 gan_config.feature_matching if gan_config.enable_feature_matching else 0.0
             )
@@ -865,12 +837,17 @@ class LossBuilder(Builder):
                 perceptual_loss=perceptual,
                 lambda_l1=self._declared_weight("l1"),
                 lambda_perceptual=lambda_perceptual,
-                lambda_adv=gan_config.lambda_adv,
+                lambda_adv=static_loss_weight(self._loss_weight_table(), "lambda_adv"),
+                # None keeps the critic's own loss scaled by lambda_adv.
+                critic_loss_weight=(
+                    None if gan_config.scale_critic_loss_by_lambda_adv else 1.0
+                ),
                 lambda_feat_match=lambda_feat_match,
                 lambda_gp=lambda_gp,
                 lambda_ssim=self._declared_weight("ssim"),
                 lambda_ms_ssim=self._declared_weight("ms_ssim"),
                 lambda_lpips=self._declared_weight("lpips"),
+                **self._listed_composite_modules(),
             ).to(self._device, non_blocking=True)
 
             self._losses["adversarial"] = gan_loss
@@ -884,74 +861,34 @@ class LossBuilder(Builder):
 
     # Aliases to keep API compatibility with pipelines calling build_X_losses()
     def build_reconstruction_losses(self) -> "LossBuilder":
-        """build_reconstruction_losses.
-
-        Returns:
-            'LossBuilder': Description.
-        """
         self._build_all_dynamic()
         return self
 
     def build_adversarial_losses(self) -> "LossBuilder":
-        """build_adversarial_losses.
-
-        Returns:
-            'LossBuilder': Description.
-        """
         self._build_all_dynamic()
         return self
 
     def build_physics_losses(self) -> "LossBuilder":
-        """build_physics_losses.
-
-        Returns:
-            'LossBuilder': Description.
-        """
         self._build_all_dynamic()
         return self
 
     def build_regularization_losses(self) -> "LossBuilder":
-        """build_regularization_losses.
-
-        Returns:
-            'LossBuilder': Description.
-        """
         self._build_all_dynamic()
         return self
 
     def build_structural_losses(self) -> "LossBuilder":
-        """build_structural_losses.
-
-        Returns:
-            'LossBuilder': Description.
-        """
         self._build_all_dynamic()
         return self
 
     def build_diffusion_losses(self) -> "LossBuilder":
-        """build_diffusion_losses.
-
-        Returns:
-            'LossBuilder': Description.
-        """
         self._build_all_dynamic()
         return self
 
     def build_latent_losses(self) -> "LossBuilder":
-        """build_latent_losses.
-
-        Returns:
-            'LossBuilder': Description.
-        """
         self._build_all_dynamic()
         return self
 
     def build_ssl_losses(self) -> "LossBuilder":
-        """build_ssl_losses.
-
-        Returns:
-            'LossBuilder': Description.
-        """
         self._build_all_dynamic()
         return self
 
@@ -1018,10 +955,10 @@ class LossBuilder(Builder):
 
         Read from the same spec the data path normalises with, so the answer is
         the one the tensors were produced under rather than a second reading of
-        the YAML. The loss-only shims (``loss_audit``, ``domain_validation``) carry
+        the YAML. The loss-only shim (``domain_validation``) carries
         no ``data`` block, and with no data there is no compressed k-space.
         """
-        from spectramr.data.transforms.normalization import KSpaceNormalizationSpec
+        from spectramr.data.normalization.kspace_spec import KSpaceNormalizationSpec
 
         data = getattr(self._config, "data", None)
         if data is None:
@@ -1035,7 +972,8 @@ class LossBuilder(Builder):
         bridges, or a loss with ``use_fourier_bridge`` -- must decompress
         ``log1p``-compressed k-space first, or it scores the inverse FFT of the
         compressed plane instead of the image. A transform that cannot take the
-        flag raises, so a new self-bridging loss cannot silently skip it.
+        flag raises, so a new self-bridging loss cannot silently skip it. A module
+        declaring ``requires_linear_kspace`` raises under log scaling.
         """
         from spectramr.models.losses.physics_losses import DifferentiableFourierBridge
 
@@ -1044,6 +982,13 @@ class LossBuilder(Builder):
             if not isinstance(loss, nn.Module):
                 continue
             for module in loss.modules():
+                if log_scaled and getattr(type(module), "requires_linear_kspace", False) is True:
+                    raise ConfigurationError(
+                        f"Loss '{name}' ({type(module).__name__}) scores linear k-space, but "
+                        "data.processing.enable_log_scaling compresses it with log1p. Set "
+                        "enable_log_scaling: false and model.model_kwargs.network_log_compress: "
+                        "true to keep the compression inside the network."
+                    )
                 bridges = isinstance(module, DifferentiableFourierBridge)
                 if not bridges and getattr(module, "use_fourier_bridge", False) is not True:
                     continue
@@ -1058,6 +1003,21 @@ class LossBuilder(Builder):
                         "physics_losses.kspace_to_image and declare `log_scaled`."
                     )
 
+    def _apply_cohort_refusals(self) -> None:
+        """Arm the k-space filling cohort's refusals on every built module that offers one.
+
+        A refusal outside the cohort would change the outcome of arms that train today.
+        """
+        from spectramr.infrastructure.validation.cohort_scope import is_kspace_filling_cohort
+
+        cohort = is_kspace_filling_cohort(self._config)
+        for loss in self._losses.values():
+            if not isinstance(loss, nn.Module):
+                continue
+            for module in loss.modules():
+                if hasattr(module, "refuse_channel_mismatch"):
+                    module.refuse_channel_mismatch = cohort
+
     def build(self) -> dict[str, nn.Module]:
         """Return the built losses, with every k-space -> image step matched to the data.
 
@@ -1065,4 +1025,5 @@ class LossBuilder(Builder):
             dict[str, nn.Module]: The loss modules by name.
         """
         self._apply_kspace_log_scaling()
+        self._apply_cohort_refusals()
         return dict(self._losses)

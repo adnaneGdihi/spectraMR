@@ -29,18 +29,16 @@ def parker_population_aif(t_s: Tensor) -> Tensor:
     Two Gaussian boluses plus a sigmoid-modulated exponential washout, using
     the published Parker et al. (2006) population parameters.
     """
-    a = torch.tensor([0.809, 0.330], dtype=t_s.dtype, device=t_s.device)  # mM*min
-    t0 = torch.tensor([0.17046, 0.365], dtype=t_s.dtype, device=t_s.device)  # min
-    sigma = torch.tensor([0.0563, 0.132], dtype=t_s.dtype, device=t_s.device)  # min
+    boluses = ((0.809, 0.17046, 0.0563), (0.330, 0.365, 0.132))  # area mM*min, centre min, width min
     alpha, beta, s, tau = 1.050, 0.1685, 38.078, 0.483  # mM, /min, /min, min
 
     t_min = t_s / 60.0
-    tt = t_min.unsqueeze(-1)  # [..., 1]
-    gaussians: Tensor = (
-        a / (sigma * (2 * torch.pi) ** 0.5) * torch.exp(-((tt - t0) ** 2) / (2 * sigma**2))
-    ).sum(dim=-1)
+    first, second = (
+        a / (sigma * (2 * torch.pi) ** 0.5) * torch.exp(-((t_min - t0) ** 2) / (2 * sigma**2))
+        for a, t0, sigma in boluses
+    )
     washout: Tensor = alpha * torch.exp(-beta * t_min) / (1.0 + torch.exp(-s * (t_min - tau)))
-    return gaussians + washout
+    return first + second + washout
 
 
 @register_signal_model(

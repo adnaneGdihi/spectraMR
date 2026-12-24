@@ -22,10 +22,7 @@ from spectramr.infrastructure.physics.degradations._common import (
     derive_axis_seed,
 )
 from spectramr.infrastructure.physics.degradations.blocks.volume_fields import smooth_random_field
-from spectramr.infrastructure.physics.degradations.catalogue.motion_timing import (
-    check_input,
-    run_as_volume,
-)
+from spectramr.infrastructure.physics.degradations.catalogue.motion_timing import check_input
 from spectramr.infrastructure.physics.degradations.catalogue.sense_core import (
     AliasPlan,
     alias_plan,
@@ -38,6 +35,11 @@ from spectramr.infrastructure.physics.degradations.catalogue.sense_core import (
 from spectramr.infrastructure.physics.degradations.geometry import (
     AcquisitionGeometry,
     AcquisitionMode,
+)
+from spectramr.infrastructure.physics.degradations.native_call import (
+    NativeDomain,
+    call_native,
+    native_axis,
 )
 from spectramr.infrastructure.physics.per_sample_rng import per_sample_normal_pair
 
@@ -258,9 +260,27 @@ def pi_residual_volume(
     return x + residual_image(x, st, eps)
 
 
+def _native_kwargs(x: Tensor, kwargs: dict) -> dict:
+    """Unset options are not sent; the covariance travels as a float64 input on ``x``'s device."""
+    given = {k: v for k, v in kwargs.items() if v is not None}
+    if "coil_covariance" in given:
+        given["coil_covariance"] = torch.as_tensor(
+            given["coil_covariance"], dtype=torch.float64, device=x.device
+        )
+    return given
+
+
+@native_axis("gfactor_noise", domain=NativeDomain.COMPLEX, reads_voxel=True)
 def gfactor_noise_2d(x: Tensor, theta: float, seed: int = 0, voxel_mm=None, **kwargs) -> Tensor:
-    return run_as_volume(gfactor_noise_volume, x, theta, seed, voxel_mm, **kwargs)
+    """:func:`gfactor_noise_volume` on a ``(B, C, H, W)`` slice, run by spectramr_io."""
+    return call_native(
+        "gfactor_noise", x, theta, seed, voxel_mm=voxel_mm, **_native_kwargs(x, kwargs)
+    )
 
 
+@native_axis("pi_residual_aliasing", domain=NativeDomain.COMPLEX, reads_voxel=True)
 def pi_residual_2d(x: Tensor, theta: float, seed: int = 0, voxel_mm=None, **kwargs) -> Tensor:
-    return run_as_volume(pi_residual_volume, x, theta, seed, voxel_mm, **kwargs)
+    """:func:`pi_residual_volume` on a ``(B, C, H, W)`` slice, run by spectramr_io."""
+    return call_native(
+        "pi_residual_aliasing", x, theta, seed, voxel_mm=voxel_mm, **_native_kwargs(x, kwargs)
+    )

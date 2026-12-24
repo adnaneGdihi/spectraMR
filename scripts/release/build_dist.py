@@ -6,8 +6,9 @@ re-uploading a filename it has already seen**, so every defect below ships
 permanently and costs a version number rather than an amend. Each check is chosen
 for a failure that is *quiet* at build time:
 
-* **completeness** -- the wheel payload must equal ``src/spectramr`` exactly; a
-  ``[tool.hatch.build] exclude`` can take the config presets with it.
+* **completeness** -- the wheel payload must equal ``src/spectramr`` plus the declared
+  ``force-include`` trees exactly; a ``[tool.hatch.build] exclude`` can take the config
+  presets with it.
 * **version agreement** -- four files state the version independently and nothing
   else compares them. ``--expect-version`` adds the git tag as a fifth, the one
   disagreement that cannot be repaired: ``v0.1.1`` at a tree declaring ``0.1.0``
@@ -59,6 +60,23 @@ def wheel_payload_paths(wheel: Path) -> set[str]:
 def package_source_paths(src_root: Path) -> set[str]:
     """Files under ``src/<package>/`` that a complete wheel must carry."""
     return {str(p.relative_to(src_root)) for p in src_root.rglob("*") if p.is_file()}
+
+
+def force_included_paths(repo: Path, pyproject: dict) -> set[str]:
+    """Package-relative paths the wheel's ``force-include`` table adds from outside ``src/``."""
+    wheel = pyproject.get("tool", {}).get("hatch", {}).get("build", {}).get("targets", {})
+    table = wheel.get("wheel", {}).get("force-include", {})
+    paths: set[str] = set()
+    for source, target in table.items():
+        root = repo / source
+        files = [root] if root.is_file() else [p for p in root.rglob("*") if p.is_file()]
+        if not files:
+            raise SystemExit(f"force-include source {source!r} holds no file")
+        for f in files:
+            dest = Path(target) if f == root else Path(target) / f.relative_to(root)
+            if dest.parts[0] == PACKAGE:
+                paths.add(dest.relative_to(PACKAGE).as_posix())
+    return paths
 
 
 def completeness(in_wheel: set[str], on_disk: set[str]) -> tuple[list[str], list[str]]:
@@ -278,7 +296,9 @@ def main(argv: list[str] | None = None) -> int:
 
     failures: list[str] = []
     payload = wheel_payload_paths(wheel)
+    pyproject = tomllib.loads((repo / "pyproject.toml").read_text(encoding="utf-8"))
     on_disk = package_source_paths(repo / "src" / PACKAGE)
+    on_disk |= force_included_paths(repo, pyproject)
 
     missing, extra = completeness(payload, on_disk)
     print(f"\ncompleteness : {len(payload)} in wheel / {len(on_disk)} on disk")
@@ -310,7 +330,6 @@ def main(argv: list[str] | None = None) -> int:
         for p in version_disagreements(wheel_v, others, changelog_text)
     ]
 
-    pyproject = tomllib.loads((repo / "pyproject.toml").read_text(encoding="utf-8"))
     target = entry_point_target(pyproject)
     if target is None:
         failures.append(f"no [project.scripts] entry for {PACKAGE!r}")

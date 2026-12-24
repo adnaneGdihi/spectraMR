@@ -14,6 +14,8 @@ import numpy as np
 import pytest
 
 from spectramr.data import profiler
+from tests.utils.h5py_oracle import h5py
+from tests.utils.pydicom_oracle import pyd, require_pydicom
 
 # --- canonical feature <-> need map -------------------------------------------------
 
@@ -189,11 +191,10 @@ def test_profile_bart_filename_reveals_qmri(tmp_path):
 
 
 def test_profile_nifti_reads_spacing_and_4d_is_temporal(tmp_path):
-    import nibabel as nib
-
+    from tests.utils import nifti_fixture as nii
     vol3d = tmp_path / "anat.nii.gz"
-    nib.save(
-        nib.Nifti1Image(np.zeros((192, 192, 20), dtype=np.float32), np.diag([1.1, 1.1, 4.0, 1.0])),
+    nii.save(
+        nii.Nifti1Image(np.zeros((192, 192, 20), dtype=np.float32), np.diag([1.1, 1.1, 4.0, 1.0])),
         vol3d,
     )
     rec = profiler.profile_nifti(vol3d)
@@ -204,7 +205,7 @@ def test_profile_nifti_reads_spacing_and_4d_is_temporal(tmp_path):
     assert rec["features"]["temporal_4d"]["state"] == profiler.ABSENT
 
     vol4d = tmp_path / "bold.nii.gz"
-    nib.save(nib.Nifti1Image(np.zeros((64, 64, 30, 100), dtype=np.float32), np.eye(4)), vol4d)
+    nii.save(nii.Nifti1Image(np.zeros((64, 64, 30, 100), dtype=np.float32), np.eye(4)), vol4d)
     rec4 = profiler.profile_nifti(vol4d)
     assert rec4["features"]["temporal_4d"]["state"] == profiler.PRESENT
 
@@ -226,7 +227,6 @@ _ISMRMRD_XML = """<?xml version="1.0"?>
 
 
 def _write_ismrmrd(path, *, vendor="Siemens", field=3.0, coils=32, traj="spiral", te=(2.0,)):
-    import h5py
 
     te_xml = "".join(f"<TE>{t}</TE>" for t in te)
     xml = _ISMRMRD_XML.format(
@@ -238,6 +238,7 @@ def _write_ismrmrd(path, *, vendor="Siemens", field=3.0, coils=32, traj="spiral"
         g.create_dataset("xml", data=np.array([xml.encode()]))
 
 
+@pytest.mark.differential
 def test_profile_ismrmrd_reads_header_and_trajectory(tmp_path):
     mrd = tmp_path / "spiral.mrd"
     _write_ismrmrd(mrd, traj="spiral", coils=32, field=7.0)
@@ -250,6 +251,7 @@ def test_profile_ismrmrd_reads_header_and_trajectory(tmp_path):
     assert rec["features"]["trajectory"]["state"] == profiler.PRESENT  # spiral != cartesian
 
 
+@pytest.mark.differential
 def test_profile_ismrmrd_cartesian_trajectory_is_absent(tmp_path):
     mrd = tmp_path / "cart.mrd"
     _write_ismrmrd(mrd, traj="cartesian")
@@ -257,6 +259,7 @@ def test_profile_ismrmrd_cartesian_trajectory_is_absent(tmp_path):
     assert rec["features"]["trajectory"]["state"] == profiler.ABSENT
 
 
+@pytest.mark.differential
 def test_profile_ismrmrd_multi_echo_reveals_b0(tmp_path):
     mrd = tmp_path / "multiecho.mrd"
     _write_ismrmrd(mrd, traj="cartesian", te=(2.3, 4.6, 6.9))
@@ -265,10 +268,11 @@ def test_profile_ismrmrd_multi_echo_reveals_b0(tmp_path):
     assert rec["contrast"]["n_echoes"] == 3
 
 
+@pytest.mark.differential
 def test_profile_dicom_reads_sequence_params(tmp_path):
-    pydicom = pytest.importorskip("pydicom")
-    from pydicom.dataset import Dataset, FileMetaDataset
-    from pydicom.uid import ExplicitVRLittleEndian
+    pydicom = require_pydicom()
+    Dataset, FileMetaDataset = pyd("pydicom.dataset", "Dataset", "FileMetaDataset")  # noqa: N806
+    ExplicitVRLittleEndian, = pyd("pydicom.uid", "ExplicitVRLittleEndian")  # noqa: N806
 
     ds = Dataset()
     ds.MagneticFieldStrength = 1.5
@@ -295,13 +299,14 @@ def test_profile_dicom_reads_sequence_params(tmp_path):
     assert rec["geometry"]["matrix"] == [256, 256]
 
 
+@pytest.mark.differential
 def test_profile_record_dispatches_siemens_ima_to_dicom(tmp_path):
     """A Siemens ``.IMA`` record dispatches to the DICOM reader. The extension is
     uppercase as Siemens writes it, so the suffix dispatch must be case-insensitive
     (the St. Jude NIST-phantom ingest, 2026-06-11)."""
-    pydicom = pytest.importorskip("pydicom")
-    from pydicom.dataset import Dataset, FileMetaDataset
-    from pydicom.uid import ExplicitVRLittleEndian
+    pydicom = require_pydicom()
+    Dataset, FileMetaDataset = pyd("pydicom.dataset", "Dataset", "FileMetaDataset")  # noqa: N806
+    ExplicitVRLittleEndian, = pyd("pydicom.uid", "ExplicitVRLittleEndian")  # noqa: N806
 
     ds = Dataset()
     ds.MagneticFieldStrength = 3.0
@@ -451,9 +456,8 @@ def test_profile_dataset_flags_unsupported_claim(tmp_path) -> None:
     """A dataset asserting B1+ whose files provably lack it is flagged (pitfall #18)."""
     root = tmp_path / "raw"
     root.mkdir()
-    import nibabel as nib
-
-    nib.save(nib.Nifti1Image(np.zeros((64, 64, 10), dtype=np.float32), np.eye(4)), root / "anat.nii.gz")
+    from tests.utils import nifti_fixture as nii
+    nii.save(nii.Nifti1Image(np.zeros((64, 64, 10), dtype=np.float32), np.eye(4)), root / "anat.nii.gz")
     records = [{"relative_path": "anat.nii.gz", "file_id": "anat"}]
     block = profiler.profile_dataset(root, "nifti", records, asserted_needs=[2], stamp="S", host="H")
     # NIfTI can't observe B1+; it is unknown (not contradicted) -> NOT a hard miss.
@@ -501,3 +505,31 @@ def test_crosscheck_manifest_flags_committed_mismatch() -> None:
 
 def test_crosscheck_manifest_none_without_profile() -> None:
     assert profiler.crosscheck_manifest({"source": {"needs": [1]}}) is None
+
+
+def test_parse_ismrmrd_xml_reads_a_namespace_less_header() -> None:
+    xml = _ISMRMRD_XML.format(
+        vendor=" Acme ", field=1.5, coils=8, traj="cartesian", mx=64, my=48, mz=1, fx=220, fy=165, fz=5,
+        te="<TE>3.0</TE>",
+    ).replace(' xmlns="http://www.ismrm.org/ISMRMRD"', "")  # fmt: skip
+    got = profiler._parse_ismrmrd_xml(xml)
+    assert got == {
+        "trajectory": "cartesian",
+        "field_strength_t": 1.5,
+        "n_coils": 8,
+        "vendor": "Acme",
+        "matrix": [64, 48],
+        "fov_mm": [220.0, 165.0, 5.0],
+        "te_ms": [3.0],
+    }
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "<ismrmrdHeader>",
+        "<ismrmrdHeader><sequenceParameters><TE>fast</TE></sequenceParameters></ismrmrdHeader>",
+    ],
+)
+def test_parse_ismrmrd_xml_tolerates_a_malformed_header(text) -> None:
+    assert set(profiler._parse_ismrmrd_xml(text).values()) == {None}

@@ -3,7 +3,7 @@
 `data.sampling.enable_slab_mode` collates a 5D volume to [B, C*D, H, W]. Training samples
 depth-1 patches, so for them it changes nothing; validation loads whole volumes, and an
 M4Raw volume of 18 slices becomes 18 channels. Experiment 32a declared the flag with a
-one-channel model and failed all 45 validation batches on the first sabine run.
+one-channel model and failed all 45 validation batches on the first cluster run.
 """
 
 from __future__ import annotations
@@ -13,7 +13,9 @@ from pathlib import Path
 import pytest
 import yaml
 
-ARMS = sorted(Path(__file__).resolve().parents[3].glob("experiments/inprogress/**/*.yaml"))
+from tests.utils.corpus import tracked_yamls
+
+ARMS = tracked_yamls(Path(__file__).resolve().parents[3] / "experiments" / "inprogress")
 
 
 def _slab_arms_with_depth_one_patches() -> list[Path]:

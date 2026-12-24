@@ -1,3 +1,5 @@
+from unittest.mock import MagicMock
+
 import pytest
 import torch
 
@@ -15,6 +17,7 @@ from spectramr.config.settings import TrainingSettings
 from spectramr.infrastructure.training.strategies.pipeline_strategy import (
     MultiTrainingStrategy,
 )
+from tests.utils.minimal_settings import minimal_settings_for
 
 
 @pytest.fixture
@@ -28,7 +31,7 @@ def multi_stage_settings() -> TrainingSettings:
                 in_channels=1,
                 out_channels=1,
                 spatial_dims=2,
-                model_kwargs={"features": [8, 8]},
+                model_kwargs={"features": [8, 16], "depth": 1},
                 training_state=TrainingStateSchema(freeze_all=True),
             ),
             MultiStageSchema(
@@ -37,11 +40,12 @@ def multi_stage_settings() -> TrainingSettings:
                 in_channels=1,
                 out_channels=1,
                 spatial_dims=2,
-                model_kwargs={"features": [8, 8]},
+                model_kwargs={"features": [8, 16], "depth": 1},
                 training_state=TrainingStateSchema(freeze_all=False),
                 stage_config=StageEnvironmentSchema(
                     optimization=OptimizationConfigSchema(
-                        learning_rate=1e-3, optimizer_type="adamw", use_amp=False
+                        optimizer={"learning_rate": 1e-3, "type": "adamw"},
+                        precision={"enabled": False}
                     ),
                     # We omit loss to simply test the forward pass mechanics
                 ),
@@ -67,36 +71,46 @@ def multi_stage_settings() -> TrainingSettings:
                 ),
             ]
         },
-        end_to_end_finetune_epoch=-1,
+        end_to_end_finetune_epoch=None,
     )
 
-    return TrainingSettings(
-        experiment_name="smoke_test_multi",
-        config_version="5.0",
-        training=TrainingStrategyConfigSchema(
-            strategy_class="multi",
-            num_epochs=1,
-            device="cpu",
-            multi=multi_cfg,
-        ),
-        optimization=OptimizationConfigSchema(
-            learning_rate=1e-4, optimizer_type="adamw", use_amp=False
-        ),
-        model=ModelConfigSchema(
-            model_type="standard_unet",
-            in_channels=1,
-            out_channels=1,
-            spatial_dims=2,
-        ),
+    # The canonical minimal fixture supplies the required sections (data, logging, run).
+    base = minimal_settings_for("reconstruction").model_dump(exclude_unset=True)
+    return TrainingSettings.model_validate(
+        {
+            **base,
+            "training": TrainingStrategyConfigSchema(
+                strategy_class="multi",
+                epochs=1,
+                device="cpu",
+                multi=multi_cfg,
+            ),
+            "optimization": OptimizationConfigSchema(
+                optimizer={"learning_rate": 1e-4, "type": "adamw"},
+                precision={"enabled": False}
+            ),
+            "model": ModelConfigSchema(
+                model_type="standard_unet",
+                in_channels=1,
+                out_channels=1,
+                spatial_dims=2,
+            ),
+        }
     )
+
+
+def _env(settings: TrainingSettings) -> MagicMock:
+    """A TrainingEnvironment stand-in, as in test_pipeline_smoke; stage models are built for real."""
+    env = MagicMock()
+    env.config = settings
+    env.device = torch.device("cpu")
+    env.opt_g = None
+    return env
 
 
 def test_multi_stage_strategy_initialization(multi_stage_settings: TrainingSettings) -> None:
     """Test that the MultiTrainingStrategy initializes correctly."""
-    strategy = MultiTrainingStrategy(
-        env=multi_stage_settings,
-        device=torch.device("cpu"),
-    )
+    strategy = MultiTrainingStrategy(env=_env(multi_stage_settings), device=torch.device("cpu"))
 
     assert "stage1" in strategy.multi_stages
     assert "stage2" in strategy.multi_stages
@@ -108,10 +122,7 @@ def test_multi_stage_strategy_initialization(multi_stage_settings: TrainingSetti
 
 def test_multi_stage_strategy_forward(multi_stage_settings: TrainingSettings) -> None:
     """Test that the interpreter can execute a forward pass routine safely."""
-    strategy = MultiTrainingStrategy(
-        env=multi_stage_settings,
-        device=torch.device("cpu"),
-    )
+    strategy = MultiTrainingStrategy(env=_env(multi_stage_settings), device=torch.device("cpu"))
 
     dummy_batch = {
         "input": torch.randn(2, 1, 16, 16),

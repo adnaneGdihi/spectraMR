@@ -5,8 +5,8 @@ from __future__ import annotations
 import pytest
 import torch
 
-from spectramr.models.blocks.kspace_attention_kernels import crop_to_level_grid
 from spectramr.models.blocks.kspace_geometry_gain import KSpaceGeometryGain
+from spectramr.models.blocks.kspace_grid_geometry import crop_to_level_grid
 
 pytestmark = pytest.mark.unit
 

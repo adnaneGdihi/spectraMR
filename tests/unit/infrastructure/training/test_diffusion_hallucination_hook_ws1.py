@@ -1,18 +1,18 @@
 """WS1-core-03 (#3): the gated feature-insertion hallucination hook in the
 diffusion validation. Disabled by default; runs every interval_validations;
-never raises into the validation loop."""
+a failure when enabled raises."""
 
 from __future__ import annotations
 
 from types import SimpleNamespace
 
-from tests.utils.config_block_stub import block_stub
-
+import pytest
 import torch
 
 from spectramr.infrastructure.training.strategies.diffusion import (
     DiffusionTrainingStrategy,
 )
+from tests.utils.config_block_stub import block_stub
 
 
 def _stub(*, enabled, interval=1, step=0, predict=None, method="feature_insertion"):
@@ -29,7 +29,7 @@ def _stub(*, enabled, interval=1, step=0, predict=None, method="feature_insertio
             )
         )
     )
-    s.validation_step_count = step
+    s._validation_events = step + 1  # 1-based count of validation passes; step 0 is the first
     s.logging_service = SimpleNamespace(log_warning=lambda *a, **k: None)
     s._generate_validation_prediction = predict
     return s
@@ -57,8 +57,11 @@ def test_enabled_on_interval_returns_index() -> None:
     assert out["val_hallucination_preservation_index"] > 0.9
 
 
-def test_predict_error_is_swallowed() -> None:
+def test_predict_error_raises() -> None:
+    """An enabled hallucination gate that cannot predict fails the pass, never logs "skipped"."""
+
     def boom(*a, **k):
         raise RuntimeError("boom")
 
-    assert _run(_stub(enabled=True, predict=boom), torch.zeros(1, 1, 16, 16)) == {}
+    with pytest.raises(RuntimeError, match="boom"):
+        _run(_stub(enabled=True, predict=boom), torch.zeros(1, 1, 16, 16))

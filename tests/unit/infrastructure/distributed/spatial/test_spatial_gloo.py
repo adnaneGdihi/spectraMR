@@ -172,6 +172,22 @@ def _scenario_models() -> None:
         make_spatial(VNetGenerator(1, 1, base_channels=4, num_levels=2), group, (1, 1, 12, 8, 8))
 
 
+def _scenario_float32_rounding() -> None:
+    """A tolerance float32 cannot meet is settled in float64, and the weights come back as they were."""
+    from spectramr.infrastructure.distributed.spatial import SpatialEquivalenceError, make_spatial
+    from spectramr.models.generators.unet3d_generator import UNet3DGenerator
+
+    group, tight = torch.distributed.group.WORLD, {"atol": 0.0, "rtol": 1e-10}
+    torch.manual_seed(0)
+    model = UNet3DGenerator(1, 1, features=(4, 8, 16))
+    before = {k: v.clone() for k, v in model.state_dict().items()}
+    make_spatial(model, group, (1, 1, 16, 16, 16), **tight)
+    after = model.state_dict()
+    assert all(torch.equal(v, after[k]) and v.dtype == after[k].dtype for k, v in before.items())
+    with pytest.raises(SpatialEquivalenceError):
+        make_spatial(_planted()["mean over depth"], group, SHAPE, **tight)
+
+
 def _worker(rank: int, world: int, store: str, scenario: str) -> None:
     import torch.distributed as dist
 
@@ -201,5 +217,6 @@ def test_depth_split(world: int, scenario: str) -> None:
     _spawn(world, scenario)
 
 
-def test_vnet_and_dcsrn_convert() -> None:
-    _spawn(2, "models")
+@pytest.mark.parametrize("scenario", ["models", "float32_rounding"])
+def test_registered_models_convert(scenario: str) -> None:
+    _spawn(2, scenario)

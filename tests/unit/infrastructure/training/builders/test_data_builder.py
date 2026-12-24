@@ -1,15 +1,16 @@
 """Unit tests for DataBuilder."""
 
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
-import torch
 
+from spectramr.config.schemas.seeds import RunSeedsSchema
 from spectramr.config.schemas.physics import PhysicsConfigSchema
 from spectramr.config.settings import TrainingSettings
+from spectramr.data.splits.split_provenance import SplitProvenance
 from spectramr.infrastructure.builders.context import BuilderContext
+from spectramr.data.builders.loader_plan import pin_memory_decision
 from spectramr.infrastructure.training.builders.data_builder import DataBuilder
 from tests.utils.data_config_stub import DataConfigStub
 
@@ -40,6 +41,12 @@ def mock_settings():
     # Real defaults: a Mock `physics` would answer `apply_as_transform` truthy.
     settings.physics = PhysicsConfigSchema()
     return settings
+
+
+def _declare_seeds(builder) -> None:
+    """The ablation shuffle derives from run.seed; a mock config declares none."""
+    builder._config.run = SimpleNamespace(seed=0, seeds=RunSeedsSchema())
+    builder._config.training = None
 
 
 @pytest.fixture
@@ -108,29 +115,29 @@ class TestDataBuilder:
         "spectramr.infrastructure.builders.directors.data_pipeline_director.DataPipelineDirector"
     )
     def test_the_director_partition_stamp_is_kept_for_provenance(self, mock_director_cls, builder):
-        stamp = {"route": "config_owned", "subjects": {"train": ["01"], "val": ["02"], "test": []}}
+        stamp = SplitProvenance(dataset_route={"name": "nifti_paired"})
         mock_director = MagicMock()
         mock_director.build_dataloaders.return_value = (MagicMock(), MagicMock())
         mock_director.split_provenance = stamp
+        mock_director.group_vocabulary = vocab = object()
         mock_director_cls.return_value = mock_director
 
         builder.build_train_val_loaders()
 
-        assert builder.split_provenance == stamp
-        assert builder.split_provenance is not stamp
+        # The record is frozen, so the builder holds the director's own; nothing can edit it.
+        assert builder.split_provenance is stamp
+        assert builder.group_vocabulary is vocab
 
-    @patch("spectramr.infrastructure.training.builders.data_builder.torch")
     @patch(
         "spectramr.infrastructure.builders.directors.data_pipeline_director.DataPipelineDirector"
     )
     def test_explicit_pin_memory_false_is_honored_on_cuda(
-        self, mock_director_cls, mock_torch, builder
+        self, mock_director_cls, builder
     ):
         """Pitfall-#15 regression (2026-07-02): an explicit ``data.pin_memory:
         false`` must reach the director as ``pin_memory=False`` even on a CUDA
         box — the old code forced ``torch.cuda.is_available()`` unconditionally,
         making the knob a silent no-op."""
-        mock_torch.cuda.is_available.return_value = True
         # Rebind the block rather than mutating it: the loader sub-block is
         # frozen like a live config, so an in-place set raises. It only
         # appeared to work while `data` was a MagicMock -- i.e. the test
@@ -145,18 +152,21 @@ class TestDataBuilder:
         builder.build_train_val_loaders()
 
         _, kwargs = mock_director.build_dataloaders.call_args
-        assert kwargs["pin_memory"] is False
+        # DataBuilder no longer gates pin: the director owns it, and it reads the config.
+        assert kwargs.get("pin_memory") is None
+        assert (
+            pin_memory_decision(kwargs.get("pin_memory"), builder._config.data, cuda_available=True)
+            is False
+        )
 
-    @patch("spectramr.infrastructure.training.builders.data_builder.torch")
     @patch(
         "spectramr.infrastructure.builders.directors.data_pipeline_director.DataPipelineDirector"
     )
     def test_pin_memory_true_still_gated_on_cuda(
-        self, mock_director_cls, mock_torch, builder
+        self, mock_director_cls, builder
     ):
         """``pin_memory: true`` (default) stays gated on real CUDA — no pinned
         host memory / warning on CPU-only runs."""
-        mock_torch.cuda.is_available.return_value = False
         # Rebind the block rather than mutating it: the loader sub-block is
         # frozen like a live config, so an in-place set raises. It only
         # appeared to work while `data` was a MagicMock -- i.e. the test
@@ -171,7 +181,11 @@ class TestDataBuilder:
         builder.build_train_val_loaders()
 
         _, kwargs = mock_director.build_dataloaders.call_args
-        assert kwargs["pin_memory"] is False
+        assert kwargs.get("pin_memory") is None
+        assert (
+            pin_memory_decision(kwargs.get("pin_memory"), builder._config.data, cuda_available=False)
+            is False
+        )
 
     def test_build_train_val_loaders_missing_config(self, builder):
         """Test error when data config is missing."""
@@ -179,183 +193,22 @@ class TestDataBuilder:
         with pytest.raises(ValueError, match="TrainingSettings.data is required"):
             builder.build_train_val_loaders()
 
-    @patch("spectramr.infrastructure.training.builders.data_builder.Path")
-    @patch("spectramr.data.datasets.universal_dataset.UniversalMRIDataset")
-    def test_build_inference_loader_success(self, mock_ds, mock_path, builder):
-        """Test successful creation of inference loader."""
-        # Mock file system
-        mock_path_obj = MagicMock()
-        mock_path.return_value = mock_path_obj
-        mock_path_obj.glob.return_value = [Path("test.nii.gz")]
+    def test_ablation_subsets_are_refused_by_name_without_building_a_loader(self, builder):
+        from spectramr.data.plane_spec.errors import PlaneRefused
 
-        # Mock transforms to avoid complex dependencies
-        with (
-            patch("spectramr.data.builders.TorchIOTransformBuilder.build_val_transforms"),
-            patch("spectramr.data.collation.strategies.CollateStrategyFactory.create"),
-        ):
-            builder.build_inference_loader(Path("/tmp/input"))
-
-        assert "inference" in builder._loaders
-        assert isinstance(builder._loaders["inference"], torch.utils.data.DataLoader)
-
-    @patch("spectramr.infrastructure.training.builders.data_builder.Path")
-    @patch("spectramr.data.datasets.universal_dataset.UniversalMRIDataset")
-    def test_inference_loader_is_non_persistent_despite_the_schema_default(
-        self, mock_ds, mock_path, builder
-    ):
-        """A single-pass walk must not hold a worker pool (#194), even though
-        ``data.loader.persistent_workers`` now defaults to True."""
-        from spectramr.infrastructure.builders.leaf.data_builders import (
-            DataLoaderBuilder,
-        )
-
-        assert builder._config.data.loader.persistent_workers is True
-        mock_path.return_value.glob.return_value = [Path("test.nii.gz")]
-        seen: list[bool] = []
-        orig = DataLoaderBuilder.with_persistent_workers
-
-        def _spy(self_, persistent=True):
-            seen.append(persistent)
-            return orig(self_, persistent)
-
-        with (
-            patch("spectramr.data.builders.TorchIOTransformBuilder.build_val_transforms"),
-            patch("spectramr.data.collation.strategies.CollateStrategyFactory.create"),
-            patch.object(DataLoaderBuilder, "with_persistent_workers", _spy),
-        ):
-            builder.build_inference_loader(Path("/tmp/input"))
-
-        assert seen == [False]
-
-    @patch("spectramr.infrastructure.training.builders.data_builder.Path")
-    @patch("spectramr.infrastructure.training.builders.data_builder.ContrastAwarePairedDataset")
-    def test_contrast_aware_inference_admits_targetless_records(
-        self, mock_ds, mock_path, builder
-    ):
-        """Inference records have no target_path; a paired-only dataset raises on them."""
-        from types import SimpleNamespace
-
-        contrast = SimpleNamespace(
-            name="c", normalization="percentile", percentile=99.5, out_range=None,
-            clamp=False, keywords=[],
-        )
-        builder._config.data.dataset_type = "contrast_aware_paired"
-        builder._config.data.input_contrast = contrast
-        builder._config.data.target_contrast = contrast
-        mock_path.return_value.glob.return_value = [Path("test.nii.gz")]
-        with (
-            patch("spectramr.data.builders.TorchIOTransformBuilder.build_val_transforms"),
-            patch("spectramr.data.collation.strategies.CollateStrategyFactory.create"),
-            patch("spectramr.infrastructure.training.builders.data_builder.ContrastConfig"),
-        ):
-            builder.build_inference_loader(Path("/tmp/input"))
-        assert mock_ds.call_args.kwargs["allow_unpaired"] is True
-
-    @patch("spectramr.infrastructure.training.builders.data_builder.Path")
-    def test_inference_refuses_the_digital_twin_transform(self, mock_path, builder):
-        """The twin sits in the val chain; on real acquisitions it would degrade them."""
-        mock_path.return_value.glob.return_value = [Path("test.nii.gz")]
-        builder._config.physics = PhysicsConfigSchema(digital_twin={"apply_as_transform": True})
-        with pytest.raises(ValueError, match="apply_as_transform"):
-            builder.build_inference_loader(Path("/tmp/input"))
-
-    def test_build_inference_loader_no_files(self, builder):
-        """Test error when no NIfTI files found."""
-        with patch(
-            "spectramr.infrastructure.training.builders.data_builder.Path"
-        ) as mock_path:
-            mock_path.return_value.glob.return_value = []
-
-            with pytest.raises(ValueError, match="No NIfTI files found"):
-                builder.build_inference_loader(Path("/empty"))
-
-    def test_build_ablation_subsets_success(self, builder):
-        """Test creating ablation subsets."""
-        # Setup mock train loader
-        mock_dataset = MagicMock()
-        mock_dataset.__len__.return_value = 100
-
-        mock_loader = MagicMock()
-        mock_loader.dataset = mock_dataset
-        mock_loader.batch_size = 4
-        mock_loader.num_workers = 0
-        mock_loader.collate_fn = None
-
-        builder._loaders["train"] = mock_loader
-
-        fractions = [0.1, 0.5]
-        builder.build_ablation_subsets(fractions, seed=42)
-
-        assert "ablation_10pct" in builder._loaders
-        assert "ablation_50pct" in builder._loaders
-
-        # Check subset sizes
-        loader_10 = builder._loaders["ablation_10pct"]
-        assert len(loader_10.dataset) == 10
-
-    def test_build_ablation_subsets_no_train_loader(self, builder):
-        """Test error when creating subsets without train loader."""
-        # Mock build_train_val_loaders to do nothing or fail
-        with patch.object(builder, "build_train_val_loaders"):
-            with pytest.raises(ValueError, match="Cannot create ablation subsets"):
-                builder.build_ablation_subsets([0.1])
-
-    def test_build_ablation_subsets_invalid_fraction(self, builder, caplog):
-        """Test warning on invalid fractions."""
-        # Setup mock train loader
-        mock_dataset = MagicMock()
-        mock_dataset.__len__.return_value = 100
-        mock_loader = MagicMock()
-        mock_loader.dataset = mock_dataset
-        builder._loaders["train"] = mock_loader
-
-        builder.build_ablation_subsets([1.5, -0.1])
-
-        assert "Invalid fraction 1.5" in caplog.text
-        assert "Invalid fraction -0.1" in caplog.text
-
-
-class TestAblationSubsetsCorpusSizing:
-    """Review 2026-07-01: ``build_ablation_subsets`` sized subsets against
-    ``len(train_loader.dataset)``. For patch-sampled training that dataset is a
-    ``tio.Queue`` whose ``len`` is the patch-buffer capacity, not the number of
-    training volumes — a data-fraction ablation against it is meaningless. The
-    fix fails loud for the queue path and proceeds for non-patch datasets."""
-
-    def test_raises_on_patch_queue_dataset(self, builder):
-        # Class named ``Queue`` mirrors ``torchio.Queue`` — detection is a
-        # class-name check (robust against MagicMock auto-vivification).
-        class Queue:
-            def __len__(self):
-                return 256  # patch-buffer capacity, NOT the corpus size
-
-        loader = MagicMock()
-        loader.dataset = Queue()
-        builder._loaders = {"train": loader}
-
-        with pytest.raises(NotImplementedError, match="patch-buffer"):
-            builder.build_ablation_subsets([0.5])
-
-    def test_allows_non_patch_dataset(self, builder):
-        """A plain (non-queue) dataset passes the guard; empty fractions avoid
-        constructing any DataLoader, so the guard itself is exercised in
-        isolation."""
-        loader = MagicMock()
-        loader.dataset = list(range(10))  # no ``subjects_dataset`` attribute
-        builder._loaders = {"train": loader}
-
-        result = builder.build_ablation_subsets([])
-        assert result is builder
+        with patch.object(builder, "build_train_val_loaders") as build, pytest.raises(
+            PlaneRefused
+        ) as err:
+            builder.build_ablation_subsets([0.5], seed=0)
+        assert (err.value.area, err.value.kind) == ("loader", "ablation_subsets")
+        build.assert_not_called()
+        assert not [k for k in builder._loaders if k.startswith("ablation_")]
 
 
 class TestLoaderConstructionRoutesThroughTheLeafBuilder:
-    """D22: ``DataBuilder`` no longer constructs ``DataLoader`` itself.
+    """``DataBuilder`` constructs no ``DataLoader`` itself; the director's plane entry does.
 
-    Both sites now go through ``infrastructure/builders/leaf/DataLoaderBuilder``,
-    which is what supplies collate selection, ``worker_init_fn`` seeding and the
-    prefetch/persistent knobs each hand-rolled call had dropped a different
-    subset of. ``scripts/ci/check_dataloader_construction_ssot.py`` is the
-    standing gate; these pin the two behaviours a reroute could silently change.
+    ``scripts/ci/check_dataloader_construction_ssot.py`` is the standing gate.
     """
 
     def test_no_direct_dataloader_construction_remains(self) -> None:
@@ -382,61 +235,8 @@ class TestLoaderConstructionRoutesThroughTheLeafBuilder:
         ]
         assert constructions == [], (
             "DataBuilder constructs a DataLoader directly again; route it "
-            "through the leaf DataLoaderBuilder (data.md SSOT)."
+            "through DataPipelineDirector (data.md SSOT)."
         )
-
-    def test_inference_loader_pins_the_image_collate_explicitly(self) -> None:
-        """The reroute must NOT hand collate selection to the leaf.
-
-        The leaf derives a strategy from ``data.collation`` whenever no
-        ``collate_fn`` is given, so dropping the explicit ``"image"`` pin would
-        swap the strategy on slab-mode / non-image arms — a change to inference
-        OUTPUT wearing a refactor's clothes.
-        """
-        import inspect
-
-        from spectramr.infrastructure.training.builders.data_builder import DataBuilder
-        src = inspect.getsource(DataBuilder.build_inference_loader)
-        assert 'CollateStrategyFactory.create("image")' in src
-        assert ".with_collate_fn(collate_strategy.collate)" in src
-
-    def test_inference_loader_reads_prefetch_from_config_and_is_never_persistent(self) -> None:
-        """#194: both were hardcoded (2 / True) past the schema fields that exist
-        to set them.
-
-        The negative half asserts against CODE only. The method's comment
-        explains what the old hardcoded values were, so it necessarily contains
-        the very literals the test forbids — a naive substring check over the raw
-        source fails on the prose that documents the fix. (It did, on the first
-        run of this test; the same trap caught the ordering pin in
-        ``test_data_pipeline_director.py``.)
-        """
-        import inspect
-
-        from spectramr.infrastructure.training.builders.data_builder import DataBuilder
-
-        src = inspect.getsource(DataBuilder.build_inference_loader)
-        code = "\n".join(
-            line for line in src.splitlines() if not line.lstrip().startswith("#")
-        )
-
-        assert ".with_prefetch_factor(data_config.loader.prefetch_factor)" in code
-        assert ".with_persistent_workers(False)" in code
-        assert "prefetch_factor=2" not in code
-        assert "persistent_workers=True" not in code
-
-    def test_ablation_loader_forwards_a_concrete_collate(self) -> None:
-        """torch always populates ``loader.collate_fn`` (``default_collate`` when
-        the caller passed None), so a falsy value means a stand-in rather than a
-        real absence. Forwarding an explicit default keeps that case identical
-        instead of silently promoting it to a config-derived strategy."""
-        import inspect
-
-        from spectramr.infrastructure.training.builders.data_builder import DataBuilder
-
-        src = inspect.getsource(DataBuilder.build_ablation_subsets)
-        assert "train_loader.collate_fn" in src
-        assert "default_collate" in src
 
 
 class TestMultiDomainRouting:
@@ -528,12 +328,23 @@ def test_the_test_loader_batch_size_is_owned_by_the_test_split(monkeypatch):
 
     seen = {}
     monkeypatch.setattr(test_split, "declares_test_set", lambda cfg: True)
-    monkeypatch.setattr(test_split, "build_test_loader", lambda cfg, **kw: seen.update(kw) or "t")
+    monkeypatch.setattr(test_split, "build_test_loader", lambda cfg, dev, **kw: seen.update(kw) or "t")
     builder = DataBuilder.__new__(DataBuilder)
     builder._config = SimpleNamespace(data=SimpleNamespace(loader=SimpleNamespace(num_workers=2)))
-    builder._loaders = {}
+    builder._loaders, builder._device = {}, None
     builder.build_test_loader()
     assert builder._loaders["test"] == "t" and "val_batch_size" not in seen
+
+
+@patch("spectramr.infrastructure.builders.directors.data_pipeline_director.DataPipelineDirector")
+def test_num_workers_is_read_without_a_silent_default(mock_director_cls, builder):
+    """``num_workers`` always exists on the loader schema; a missing field must raise,
+    not quietly build the loaders with a hardcoded 4 workers."""
+    builder._config.data.loader = SimpleNamespace(batch_size=2)
+    # build_train_val_loaders wraps the failure in ValueError; the cause is the missing field.
+    with pytest.raises(ValueError, match="num_workers"):
+        builder.build_train_val_loaders()
+    mock_director_cls.return_value.build_dataloaders.assert_not_called()
 
 
 @patch("spectramr.infrastructure.builders.directors.data_pipeline_director.DataPipelineDirector")
@@ -566,3 +377,56 @@ def test_validation_enabled_true_still_attaches_the_val_loader(mock_director_cls
     builder.build_train_val_loaders()
 
     assert builder._loaders["val"] is mock_val
+
+
+def test_no_inference_loader_owner() -> None:
+    """Inference loaders route through DataPipelineDirector, not a DataBuilder method."""
+    assert not hasattr(DataBuilder, "build_inference_loader")
+
+
+
+@patch("spectramr.infrastructure.builders.directors.data_pipeline_director.DataPipelineDirector")
+def test_the_train_val_build_passes_the_training_role(mock_director_cls, builder) -> None:
+    mock_director_cls.return_value.build_dataloaders.return_value = (MagicMock(), MagicMock())
+    builder.build_train_val_loaders()
+    kwargs = mock_director_cls.return_value.build_dataloaders.call_args.kwargs
+    # Always strict (user decision): a train/val build refuses any subject overlap (I10).
+    assert kwargs["split_role"].value == "training"
+
+
+@pytest.mark.parametrize("test_only", [True, False])
+@patch("spectramr.infrastructure.builders.directors.data_pipeline_director.DataPipelineDirector")
+def test_only_a_test_only_run_reads_its_train_and_val_files_in_place(mock_director_cls, test_only) -> None:
+    """The barely read loaders are not copied to the node; the test loader still is."""
+    from tests.unit.config.test_settings import _minimal_config
+
+    raw = _minimal_config()
+    raw["data"]["staging"] = {"mode": "node_local", "root": "/scratch"}
+    raw["data"]["source"] = {**raw["data"].get("source", {}), "test_index_path": "test.json"}
+    raw["training"] = {**raw.get("training", {}), "test_pass_only": test_only}
+    mock_director_cls.return_value.build_dataloaders.return_value = (MagicMock(), MagicMock())
+    config = TrainingSettings.settings_from_dict(raw)
+    DataBuilder(config).build_train_val_loaders().build_test_loader()
+    configs = [getattr(c.args[0], "config", c.args[0]) for c in mock_director_cls.call_args_list]
+    modes = [config.data.staging.mode for config in configs]
+    assert modes == ["off" if test_only else "node_local", "node_local"]
+
+
+@pytest.mark.parametrize(
+    ("model_type", "fraction", "val_only"),
+    [("classical_recon", 1.0, True), ("classical_recon", 0.1, False), ("unet", 0.1, False)],
+)
+@patch("spectramr.infrastructure.builders.directors.data_pipeline_director.DataPipelineDirector")
+def test_a_whole_pool_builds_no_train_loader(
+    mock_director_cls, model_type, fraction, val_only
+) -> None:
+    """Which models may declare 1 is the director's check (``test_build_preflight.py``)."""
+    from tests.unit.config.test_settings import _minimal_config
+
+    raw = _minimal_config()
+    raw["model"] = {**raw["model"], "model_type": model_type}
+    raw["data"]["split"] = {"type": "random", "validation_fraction": fraction}
+    config = TrainingSettings.settings_from_dict(raw)
+    mock_director_cls.return_value.build_dataloaders.return_value = (None, MagicMock())
+    DataBuilder(config).build_train_val_loaders()
+    assert mock_director_cls.return_value.build_dataloaders.call_args.kwargs["val_only"] is val_only

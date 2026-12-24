@@ -344,6 +344,6 @@ class TestTheCorpusClearsTheTripwire:
             "skip": 1,
             "done": 29,
             "part": 4,
-            "refuted": 14,
+            "refuted": 15,
             "corrected": 25,
         }, f"class split moved to {dict(got)} -- update 00_MASTER.md in the same change"

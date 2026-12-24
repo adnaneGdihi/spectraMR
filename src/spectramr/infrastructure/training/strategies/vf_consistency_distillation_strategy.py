@@ -62,17 +62,19 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
 from torch.nn import functional as func
 
 from spectramr.core.module_utils import unwrap_model
-from spectramr.data.batch_types import read_batch_field
 from spectramr.infrastructure.physics.vf_operators import MarkerPriorProjection
 from spectramr.infrastructure.physics.virtual_fiducial import VirtualFiducial
 
 from .diffusion import DiffusionTrainingStrategy
+from .ssl_views import ema_update
+from .validation_rng import fixed_validation_draws
 
 
 class VFConsistencyDistillationStrategy(DiffusionTrainingStrategy):
@@ -91,6 +93,8 @@ class VFConsistencyDistillationStrategy(DiffusionTrainingStrategy):
         vf_im_size: ``(H, W)`` for the fiducial; inferred from the batch if
             left unset.
     """
+
+    capabilities = replace(DiffusionTrainingStrategy.capabilities, paradigm="vf_consistency_distillation")
 
     # parallel_compat: The EMA teacher is a frozen copy of the inner generator, updated on
     # every rank from the synchronised weights, so it needs no reduction.
@@ -156,33 +160,26 @@ class VFConsistencyDistillationStrategy(DiffusionTrainingStrategy):
     @torch.no_grad()
     def _update_ema(self, student: torch.nn.Module) -> None:
         """``theta^- <- decay * theta^- + (1 - decay) * theta`` (params+buffers)."""
-        teacher = self._ema_teacher
-        student = unwrap_model(student)
-        decay = float(self._knob("ema_decay"))
-        for tp, sp in zip(teacher.parameters(), student.parameters(), strict=False):
-            tp.mul_(decay).add_(sp.detach(), alpha=1.0 - decay)
-        # Buffers (e.g. running stats) tracked verbatim so the teacher stays valid.
-        for tb, sb in zip(teacher.buffers(), student.buffers(), strict=False):
-            tb.copy_(sb)
+        ema_update([self._ema_teacher], [unwrap_model(student)], float(self._knob("ema_decay")))
 
     # ------------------------------------------------------------- VF marker
     def _ensure_vf(self, ref: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Build (and cache) the data-independent marker ``m*`` and its mask.
+        """Build (and cache, per image size) the data-independent marker ``m*`` and its mask.
 
         Returns ``(marker, mask)`` both broadcastable to ``ref`` ([B,C,H,W]).
         The marker is a fixed Gaussian-grid probe -- it never sees the target,
         so anchoring to it cannot leak the reconstruction target.
         """
-        if getattr(self, "_vf_marker", None) is not None:
+        h, w = self._knob("vf_im_size") or ref.shape[-2:]
+        cached = getattr(self, "_vf_marker", None)
+        if cached is not None and cached.shape[-2:] == (h, w):
             return self._vf_marker, self._vf_mask
 
-        h, w = ref.shape[-2], ref.shape[-1]
-        im_size = self._knob("vf_im_size") or (h, w)
         spacing = int(self._knob("vf_grid_spacing"))
-        spacing = max(1, min(spacing, min(im_size)))
+        spacing = max(1, min(spacing, h, w))
 
         fiducial = VirtualFiducial(
-            im_size=tuple(im_size), grid_spacing=spacing, learnable=False
+            im_size=(h, w), grid_spacing=spacing, learnable=False
         ).to(ref.device)
         # Real-valued magnitude marker, [1, 1, H, W].
         marker = fiducial().abs().to(ref.dtype)
@@ -215,20 +212,13 @@ class VFConsistencyDistillationStrategy(DiffusionTrainingStrategy):
         epoch: int = 0,
         **kwargs: Any,
     ) -> dict[str, torch.Tensor]:
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
         gen = getattr(self.env, "generator", None)
-        # ``read_batch_field``, not ``isinstance(batch, dict)``: the loop delivers a
-        # ``TrainingBatch`` dataclass, so the isinstance leg is False and the
-        # ``else`` handed the WHOLE BATCH OBJECT on as if it were a tensor.
-        target = read_batch_field(batch, "target")
-        if gen is None or target is None:
-            return {
-                "loss_total": torch.tensor(0.0, device=self.device),
-                "loss_consistency": torch.tensor(0.0, device=self.device),
-                "loss_vf_anchor": torch.tensor(0.0, device=self.device),
-            }
+        if gen is None or target_batch is None:
+            missing = "a generator" if gen is None else "a target batch"
+            raise ValueError(f"vf_consistency_distillation needs {missing}; neither loss can be formed.")
 
-        x0 = target
+        # The prepared target, not ``batch["target"]``: it carries ``pre_loss_target``.
+        x0 = target_batch
         b = x0.shape[0]
         dim_pad = [1] * (x0.dim() - 1)
 
@@ -348,6 +338,28 @@ class VFConsistencyDistillationStrategy(DiffusionTrainingStrategy):
         return {"loss_total": loss_total, **components}
 
     # ------------------------------------------------------------- few-step sample
+    def _generate_validation_prediction(
+        self,
+        input_batch: torch.Tensor,
+        target_batch: torch.Tensor,
+        timestep: torch.Tensor,
+        batch_data: Any,
+        kwargs: dict,
+        **_: Any,
+    ) -> torch.Tensor | None:
+        """Validate with the declared few-step consistency sampler, not the parent reverse loop."""
+        gen = unwrap_model(self.generator_model)
+        n_steps = int(self._knob("num_consistency_steps"))
+        if input_batch.shape != target_batch.shape:
+            raise ValueError(
+                f"vf_consistency_distillation validation starts from input + noise, but the input "
+                f"{tuple(input_batch.shape)} and target {tuple(target_batch.shape)} differ in shape."
+            )
+        with fixed_validation_draws(target_batch.device, kwargs.get("batch_idx")):
+            # Training's t=1 state is x0 + 1.0 * noise; the input stands in for the unseen x0.
+            x_init = input_batch + torch.randn_like(target_batch)
+            return self.sample(gen, x_init, n_steps=n_steps)
+
     @torch.no_grad()
     def sample(
         self,

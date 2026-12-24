@@ -23,7 +23,7 @@ def _paradigms() -> list[str]:
     return sorted(set(_PARADIGM_DEFAULTS) | set(_PARADIGM_ALIASES))
 
 
-def _settings_for(paradigm: str):
+def _settings_for(paradigm: str, losses: dict | None = None):
     """The config ``fit()`` assembles for one paradigm, minus the runtime knobs."""
     from spectramr.config.settings import TrainingSettings
     from spectramr.pipelines.fit import _PARADIGM_ALIASES, _PARADIGM_DEFAULTS
@@ -40,7 +40,7 @@ def _settings_for(paradigm: str):
             "optimization": {},
             "logging": {},
             "checkpoint": {},
-            "losses": defaults["losses"],
+            "losses": defaults["losses"] if losses is None else losses,
             "training": training,
         }
     )
@@ -51,7 +51,7 @@ def test_the_sweep_covers_every_declared_paradigm():
     from spectramr.pipelines.fit import _PARADIGM_ALIASES, _PARADIGM_DEFAULTS
 
     paradigms = _paradigms()
-    assert len(paradigms) >= 24, paradigms
+    assert len(paradigms) >= 17, paradigms
     assert {"reconstruction", "gan", "vae", "vqvae", "diffusion"} <= set(paradigms)
     # Every alias must route to a real block, or its row is untested rather than passing.
     unrouted = sorted(t for t in _PARADIGM_ALIASES.values() if t not in _PARADIGM_DEFAULTS)
@@ -83,3 +83,46 @@ def test_the_vae_defaults_declare_a_lambda_only_kl():
     losses = _PARADIGM_DEFAULTS["vae"]["losses"]
     assert losses["latent"]["lambda_kl"] == 1.0
     assert not any(e.get("name") == "kl" for e in losses.get("image_losses", []))
+
+
+@pytest.mark.parametrize("paradigm", _paradigms())
+def test_paradigm_default_l1_is_not_warmup_gated(paradigm):
+    """A default whose only step-0 term is ``l1`` must not gate it: the step-0 zero-loss guard raises."""
+    from spectramr.models.losses.weights import build_loss_weight_table, resolve_loss_weight
+    from spectramr.pipelines.fit import _PARADIGM_ALIASES, _PARADIGM_DEFAULTS
+
+    losses = _PARADIGM_DEFAULTS[_PARADIGM_ALIASES.get(paradigm, paradigm)]["losses"]
+    if not any(t["name"] == "l1" for t in losses.get("image_losses", [])):
+        pytest.skip("default declares no l1")
+    table = build_loss_weight_table(_settings_for(paradigm).losses)
+    assert resolve_loss_weight(table, "l1", iteration=0) == 1.0
+
+
+def _assert_gan_gates_held_at_step_0(settings) -> None:
+    """Through the computer's own weight path: l1 trains at step 0, adversarial waits."""
+    from spectramr.models.losses.computers import UnifiedGANLossComputer
+    from tests.fixtures.run_losses import director_losses
+
+    computer = UnifiedGANLossComputer(config=settings, losses=director_losses(settings))
+    warmup = settings.losses.reconstruction.warmup_iterations
+    assert computer._get_loss_weight("l1", iteration=0) == 1.0
+    assert computer._get_loss_weight("adversarial", iteration=0) == 0.0
+    assert computer._get_loss_weight("adversarial", iteration=warmup) == 1.0
+    if "perceptual" in computer._weight_table:
+        assert computer._get_loss_weight("perceptual", iteration=0) == 0.0
+
+
+def test_gan_default_holds_adversarial_through_the_warmup():
+    """Only ``l1`` leaves the gate: a GAN must not train adversarially from step 0."""
+    settings = _settings_for("gan")
+    assert settings.losses.reconstruction.warmup_iterations > 0
+    _assert_gan_gates_held_at_step_0(settings)
+
+
+def test_a_zero_warmup_window_fails_the_gan_assertion():
+    """Planted: ``warmup_iterations: 0`` ungates every term, which the check above must catch."""
+    from spectramr.pipelines.fit import _PARADIGM_DEFAULTS
+
+    planted = {**_PARADIGM_DEFAULTS["gan"]["losses"], "reconstruction": {"warmup_iterations": 0}}
+    with pytest.raises(AssertionError, match="adversarial"):
+        _assert_gan_gates_held_at_step_0(_settings_for("gan", losses=planted))

@@ -6,15 +6,17 @@ import types
 
 import torch
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.field_fno_strategy import (
     FieldFNOStrategy,
     compute_field_fno_loss,
 )
 from spectramr.models.generators.field_conditioned_fno import FieldConditionedFNO
+from tests.utils.weight_table_stub import weight_table
 
 
 def _net() -> FieldConditionedFNO:
-    return FieldConditionedFNO(width=16, modes=8, n_layers=2, field_hidden=16)
+    return FieldConditionedFNO(width=16, modes=8, num_layers=2, field_hidden=16)
 
 
 def _batch() -> dict:
@@ -53,6 +55,7 @@ def test_loss_reduces() -> None:
 def test_validation_forward_renders_at_field() -> None:
     m = _net().eval()
     strat = object.__new__(FieldFNOStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=m)
     pred = strat._validation_forward(
         torch.rand(2, 1, 16, 16),
@@ -66,6 +69,7 @@ def test_validation_forward_raises_without_field() -> None:
     import pytest
 
     strat = object.__new__(FieldFNOStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=_net())
     with pytest.raises(ValueError, match="field_strength_target"):
         strat._validation_forward(torch.rand(1, 1, 16, 16), {"use_dc": False})
@@ -86,9 +90,10 @@ def test_score_fno_zero_when_mechanism_inert() -> None:
     # field_token_enable=False -> the field branch is skipped -> identical render at any
     # field -> witness EXACTLY 0. This is the one-knob control (#16/#17).
     m = FieldConditionedFNO(
-        width=16, modes=8, n_layers=2, field_hidden=16, field_token_enable=False
+        width=16, modes=8, num_layers=2, field_hidden=16, field_token_enable=False
     ).eval()
     strat = object.__new__(FieldFNOStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=m)
     x = torch.rand(2, 1, 16, 16)
     score = strat._score_fno(x, {"input": x})
@@ -103,6 +108,7 @@ def test_score_fno_zero_at_init_rises_when_trained() -> None:
     torch.manual_seed(0)
     m = _net().eval()  # default field_token_enable=True, zero-init field MLP
     strat = object.__new__(FieldFNOStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=m)
     x = torch.rand(2, 1, 16, 16)
     assert strat._score_fno(x, {"input": x})["val_fno_field_sensitivity"] == 0.0
@@ -113,6 +119,7 @@ def test_score_fno_zero_at_init_rises_when_trained() -> None:
 def test_score_fno_self_gates_on_bad_input() -> None:
     # Non-4D / empty input must not crash validation — the witness self-gates to {}.
     strat = object.__new__(FieldFNOStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=_net())
     assert strat._score_fno(None, {}) == {}
     assert strat._score_fno(torch.zeros(0), {}) == {}
@@ -131,6 +138,7 @@ def test_validation_step_merges_field_sensitivity_witness(monkeypatch) -> None:
     )
     m = _perturb_field_mlp(_net().eval())
     strat = object.__new__(FieldFNOStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=m)
     x = torch.rand(2, 1, 16, 16)
     out = FieldFNOStrategy.validation_step(
@@ -160,6 +168,8 @@ def test_compute_losses_accepts_canonical_trainingbatch() -> None:
 
     tb = BatchAdapter.from_dict(_batch())
     strat = object.__new__(FieldFNOStrategy)
+    strat.loop_state = LoopState()
+    strat._loss_weight_table = weight_table({"l1": 1.0})
     strat.env = types.SimpleNamespace(generator=_net())
 
     out = strat._compute_losses_impl(
@@ -176,6 +186,7 @@ def test_builder_image_losses_folded_via_seam() -> None:
     from spectramr.models.losses.hfen_loss import HFENLoss
 
     strat = object.__new__(FieldFNOStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(
         generator=_net(),
         losses={"l1": CharbonnierLoss(), "hfen": HFENLoss()})

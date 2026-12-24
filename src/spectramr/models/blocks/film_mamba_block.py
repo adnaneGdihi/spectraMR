@@ -28,8 +28,10 @@ import torch.nn as nn
 
 from spectramr.models.blocks.contrast_conditioning import require_contrast_rows
 from spectramr.models.blocks.mamba_block import MambaBlock
+from spectramr.models.param_roles import register_param_role
 
 
+@register_param_role("film")
 class FiLMMambaBlock(nn.Module):
     """Bidirectional Mamba block with FiLM contrast conditioning.
 

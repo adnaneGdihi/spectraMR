@@ -62,10 +62,10 @@ def test_acquisition_metadata_defaults_are_disabled() -> None:
     assert "TR" in cfg.fields
 
 
-def test_acquisition_metadata_strict_defaults_to_false() -> None:
-    """``strict=False`` is the user-friendly default; flipping to True is opt-in."""
+def test_acquisition_metadata_strict_defaults_to_true() -> None:
+    """A missing required field raises by default; the warn-and-fall-back path is opt-in."""
     cfg = AcquisitionMetadataConfigSchema()
-    assert cfg.strict is False
+    assert cfg.strict is True
 
 
 def test_acquisition_metadata_source_enum_is_closed() -> None:
@@ -122,3 +122,30 @@ def test_data_config_threads_quantitative_block_end_to_end() -> None:
     )
     assert cfg.quantitative.enabled is True
     assert cfg.quantitative.target_maps == ["t1", "t2"]
+
+
+# ── quantitative.input_maps ──────────────────────────────────────────────────
+
+_VFA = {"enabled": True, "target_maps": ["t1"], "input_source": "contrasts"}
+
+
+def test_a_fit_may_read_a_b1_map() -> None:
+    assert QuantitativeConfigSchema(**_VFA, input_maps=["b1"]).input_maps == ["b1"]
+    assert QuantitativeConfigSchema(**_VFA).input_maps == []
+
+
+@pytest.mark.parametrize(
+    ("changes", "says"),
+    [
+        ({"input_maps": ["t1"]}, "both name"),
+        ({"input_maps": ["b1", "b1"]}, "repeats"),
+        ({"input_maps": ["b0"]}, "Input should be"),
+        ({"input_maps": ["b1"], "units": "normalized"}, "units: physical"),
+        ({"input_maps": ["b1"], "input_source": "maps"}, "input_source: contrasts"),
+        ({"input_maps": ["b1"], "enabled": False}, "enabled: true"),
+        ({"input_maps": ["b1"], "target_maps": ["chi"]}, "chi"),
+    ],
+)
+def test_planted_an_input_map_the_route_cannot_serve(changes: dict, says: str) -> None:
+    with pytest.raises(ValidationError, match=says):
+        QuantitativeConfigSchema(**{**_VFA, **changes})

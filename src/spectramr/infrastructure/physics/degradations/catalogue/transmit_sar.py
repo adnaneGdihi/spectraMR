@@ -29,11 +29,15 @@ from spectramr.infrastructure.physics.degradations.blocks.acquisition_timing imp
 )
 from spectramr.infrastructure.physics.degradations.catalogue.motion_timing import (
     check_input,
-    run_as_volume,
     slice_geometry,
 )
 from spectramr.infrastructure.physics.degradations.geometry import (
     AcquisitionGeometry,
+)
+from spectramr.infrastructure.physics.degradations.native_call import (
+    NativeDomain,
+    call_native,
+    native_axis,
 )
 from spectramr.infrastructure.physics.degradations.volume.motion_schedules import ENCODING_DIMS
 from spectramr.infrastructure.physics.epg import simulate_full_epg_fse
@@ -131,8 +135,9 @@ def sar_limited_flip_volume(
     return ifftnc(k, dims=dims)
 
 
+@native_axis("sar_limited_flip", domain=NativeDomain.COMPLEX, reads_voxel=True)
 def degrade_sar_limited_flip(
     x: Tensor, theta: float, seed: int = 0, *, voxel_mm=None, **kwargs: Any
 ) -> Tensor:
     """2-D ``sar_limited_flip`` on ``(B, C, H, W)``: one ky echo train."""
-    return run_as_volume(sar_limited_flip_volume, x, theta, seed, voxel_mm, **kwargs)
+    return call_native("sar_limited_flip", x, theta, seed, voxel_mm=voxel_mm, **kwargs)

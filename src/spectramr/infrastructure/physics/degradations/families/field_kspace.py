@@ -13,16 +13,16 @@ from spectramr.infrastructure.physics.degradations.families import (
     independent,
     native_2d,
 )
-from spectramr.infrastructure.physics.degradations.slice2d.blur import (
-    degrade_resolution_snr,
-    degrade_slice_thickness_pve,
-    degrade_t2star_blur,
-)
+from spectramr.infrastructure.physics.degradations.slice2d.blur import degrade_resolution_snr
 from spectramr.infrastructure.physics.degradations.slice2d.kspace_phase import (
     _delegate_eddy,
     degrade_iq_ghost,
+)
+from spectramr.infrastructure.physics.degradations.slice2d.native_kernels import (
     degrade_nyquist_ghost,
+    degrade_slice_thickness_pve,
     degrade_stimulated_echo,
+    degrade_t2star_blur,
 )
 from spectramr.infrastructure.physics.degradations.slice2d.noise import _delegate_spike
 from spectramr.infrastructure.physics.degradations.slice2d.sampling_cartesian import _delegate_gibbs

@@ -23,7 +23,7 @@ from spectramr.core.metrics.quantitative.cubical_ph_w2_distance import (  # noqa
 
 
 def test_registered_in_a_cold_interpreter() -> None:
-    """The name and its aliases resolve after the registry is populated the way the computer does it."""
+    """The name resolves, and its former aliases do not, once the registry is populated the way the computer does it."""
     code = (
         "from spectramr.core.metrics.registry import MetricsRegistry\n"
         "import spectramr.core.metrics\n"
@@ -33,7 +33,7 @@ def test_registered_in_a_cold_interpreter() -> None:
     )
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=600)
     assert out.returncode == 0, out.stderr[-800:]
-    assert out.stdout.strip().endswith("True True True"), out.stdout
+    assert out.stdout.strip().endswith("True False False"), out.stdout
 
 
 def test_missing_topology_extra_raises_not_zero(monkeypatch) -> None:

@@ -70,3 +70,8 @@ class TestDispatchSnapshotNames:
         for name in ("SPECTRAMR_DISPATCH_ALLOW_DRIFT", "SPECTRAMR_DISPATCH_SNAPSHOT_RECORD"):
             assert name in env_names.__all__
             assert name in env.names()
+
+
+def test_the_mkl_cbwr_name_is_the_one_spectramr_io_reads() -> None:
+    assert env_names.SPECTRAMR_IO_MKL_CBWR == "SPECTRAMR_IO_MKL_CBWR"
+    assert "SPECTRAMR_IO_MKL_CBWR" in env_names.__all__

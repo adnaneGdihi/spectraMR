@@ -183,3 +183,29 @@ def test_a_parent_step_without_a_total_key_raises(monkeypatch: pytest.MonkeyPatc
         strat._compute_losses_impl(
             input_batch=torch.zeros(1, 1, 4, 4), target_batch=torch.zeros(1, 1, 4, 4)
         )
+
+
+@pytest.mark.parametrize(
+    ("model_type", "explicit_dims", "raises"),
+    [("vae", 3, True), ("vae", None, False)],
+)
+def test_init_reads_the_rank_through_the_registry_resolver(
+    monkeypatch: pytest.MonkeyPatch, model_type: str, explicit_dims: int | None, raises: bool
+) -> None:
+    """vae declares (2,): an explicit 3-D YAML rank raises; the default passes."""
+    from spectramr.config.schemas.model import ModelConfigSchema
+
+    model = ModelConfigSchema(model_type=model_type, out_channels=1)
+    if explicit_dims is not None:
+        model = ModelConfigSchema(model_type=model_type, spatial_dims=explicit_dims, out_channels=1)
+
+    def _base_init(self, env=None, **kwargs):
+        self.config = SimpleNamespace(model=model)
+
+    monkeypatch.setattr(ReconstructionTrainingStrategy, "__init__", _base_init)
+    monkeypatch.setattr(DiffeomorphicReconStrategy, "_build_velocity_head", lambda self, c: None)
+    if raises:
+        with pytest.raises(ValueError, match="contradicts"):
+            DiffeomorphicReconStrategy()
+    else:
+        DiffeomorphicReconStrategy()

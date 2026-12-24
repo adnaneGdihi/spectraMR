@@ -30,6 +30,8 @@ from collections.abc import Sequence
 import torch
 
 from spectramr.core.metrics.meta_evaluation.blackwell import DiagonalExperiment
+from spectramr.core.seed_lookup import fixed_seed
+from spectramr.core.seeding import generator_from_seed
 from spectramr.infrastructure.physics.degradations.registry import apply_degradation
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
 
@@ -66,11 +68,11 @@ def probe_transfer(
         ValueError: the operator is not deterministic, linear, diagonal or real
             nonnegative within :data:`PROBE_TOL` at this setting.
     """
-    gen = torch.Generator().manual_seed(1234)
+    gen = generator_from_seed(fixed_seed("catalogue_diagonal"))
     x1, x2 = (torch.randn((1, 1, *shape), dtype=torch.complex64, generator=gen) for _ in "ab")
 
     def op(x: torch.Tensor) -> torch.Tensor:
-        return apply_degradation(code, x, theta, seed=seed)
+        return apply_degradation(code, x, theta, seed)
 
     y1, y2, y12 = op(x1), op(x2), op(x1 + x2)
     if not y1.is_complex():
@@ -109,7 +111,7 @@ def check_on_contents(
     worst = 0.0
     for x in contents:
         xc = x.to(torch.complex64)[None, None]
-        y = apply_degradation(code, xc, theta, seed=seed)[0, 0]
+        y = apply_degradation(code, xc, theta, seed)[0, 0]
         pred = ifft2c(transfer.to(device=x.device, dtype=torch.float32) * fft2c(xc[0, 0]))
         worst = max(worst, float((y - pred).norm() / y.norm().clamp_min(1e-12)))
     if worst > PROBE_TOL:

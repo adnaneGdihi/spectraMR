@@ -1,4 +1,4 @@
-"""Tests for the ``spectramr report`` handler (``spectramr.cli.app.report``).
+"""Tests for the ``spectramr report`` handler (``spectramr.cli.commands.report.report``).
 
 Covers the --config reporting-block parity path and CLI-override precedence
 without loading a full TrainingSettings YAML (stubbed) or rendering figures
@@ -10,8 +10,11 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from spectramr.cli import app
+import pytest
+
+from spectramr.cli.commands import report as report_cmd
 from spectramr.config.schemas.logging import LoggingConfigSchema
+from spectramr.config.schemas.seeds import RunSeedsSchema
 
 
 class _Rep:
@@ -37,6 +40,7 @@ class _Rep:
 
 class _Run:
     seed = 11
+    seeds = RunSeedsSchema()  # the plan reads every stream key off this block
 
 
 class _Settings:
@@ -76,13 +80,13 @@ def _patch(monkeypatch):
 
 
 def test_missing_dir_returns_2(tmp_path):
-    assert app.report(_ns(tmp_path / "nope")) == 2
+    assert report_cmd.report(_ns(tmp_path / "nope")) == 2
 
 
 def test_config_block_is_forwarded(tmp_path, monkeypatch):
     captured = _patch(monkeypatch)
     exp = tmp_path / "run"; exp.mkdir()
-    rc = app.report(_ns(exp, config=tmp_path / "c.yaml"))
+    rc = report_cmd.report(_ns(exp, config=tmp_path / "c.yaml"))
     assert rc == 0
     assert captured["task"] == "reconstruction"
     assert captured["method_name"] == "cfgmethod"
@@ -96,7 +100,7 @@ def test_config_block_is_forwarded(tmp_path, monkeypatch):
 def test_cli_flags_override_config(tmp_path, monkeypatch):
     captured = _patch(monkeypatch)
     exp = tmp_path / "run"; exp.mkdir()
-    rc = app.report(_ns(exp, config=tmp_path / "c.yaml", task="synthesis",
+    rc = report_cmd.report(_ns(exp, config=tmp_path / "c.yaml", task="synthesis",
                         html=False, qc=True, method="cli_method"))
     assert rc == 0
     assert captured["task"] == "synthesis"
@@ -108,7 +112,7 @@ def test_cli_flags_override_config(tmp_path, monkeypatch):
 def test_no_config_uses_cli_defaults(tmp_path, monkeypatch):
     captured = _patch(monkeypatch)
     exp = tmp_path / "run"; exp.mkdir()
-    rc = app.report(_ns(exp))  # no --config
+    rc = report_cmd.report(_ns(exp))  # no --config
     assert rc == 0
     assert captured["task"] == "default"
     assert captured["method_name"] == "run"  # exp_dir.name fallback
@@ -125,7 +129,7 @@ def test_recursive_dispatches_to_batch(tmp_path, monkeypatch):
         return {"runs": [], "index": None, "n_runs": 2, "n_ok": 2}
 
     monkeypatch.setattr("spectramr.infrastructure.reporting.generate_reports", _fake_batch)
-    rc = app.report(_ns(exp, recursive=True))
+    rc = report_cmd.report(_ns(exp, recursive=True))
     assert rc == 0
     assert seen["root"] == exp
     # method_name must NOT be forwarded (batch names each run itself)
@@ -137,7 +141,7 @@ def test_recursive_no_runs_found(tmp_path, monkeypatch):
     monkeypatch.setattr("spectramr.infrastructure.reporting.generate_reports",
                         lambda root, **kw: {"runs": [], "index": None,
                                             "n_runs": 0, "n_ok": 0})
-    assert app.report(_ns(exp, recursive=True)) == 0
+    assert report_cmd.report(_ns(exp, recursive=True)) == 0
 
 
 # ---- contrast folders and the all-metrics flags ------------------------------------
@@ -161,7 +165,7 @@ def _contrast_ns(**over):
     base = {
         "exp_dir": None, "contrasts": None, "contrast_pairs": None, "out_root": None,
         "only": None, "results_root": None, "baseline": None, "view": "selected",
-        "style": None, "html": False, "metrics": None, "phases": None,
+        "style": None, "html": None, "metrics": None, "phases": None,
         "max_panels": 12, "train_window": 50,
     }
     base.update(over)
@@ -169,14 +173,14 @@ def _contrast_ns(**over):
 
 
 def test_exp_dir_is_required_without_contrasts(capsys):
-    from spectramr.cli.app import report
+    from spectramr.cli.commands.report import report
 
     assert report(_ns(None)) == 2
     assert "--exp-dir is required" in capsys.readouterr().out
 
 
 def test_contrast_pairs_write_one_folder_per_arm_for_any_cohort(tmp_path, capsys):
-    from spectramr.cli.app import report
+    from spectramr.cli.commands.report import report
 
     cohort = _cohort(tmp_path / "cohort")
     code = report(
@@ -192,7 +196,7 @@ def test_contrast_pairs_write_one_folder_per_arm_for_any_cohort(tmp_path, capsys
 
 
 def test_contrasts_and_contrast_pairs_together_are_refused(tmp_path, capsys):
-    from spectramr.cli.app import report
+    from spectramr.cli.commands.report import report
 
     code = report(_contrast_ns(contrasts=tmp_path / "x.yaml", contrast_pairs="pairs"))
     assert code == 2 and "not both" in capsys.readouterr().out
@@ -201,7 +205,7 @@ def test_contrasts_and_contrast_pairs_together_are_refused(tmp_path, capsys):
 def test_a_contrast_file_needs_an_out_root(tmp_path, capsys):
     import yaml
 
-    from spectramr.cli.app import report
+    from spectramr.cli.commands.report import report
 
     spec = tmp_path / "set.yaml"
     spec.write_text(yaml.safe_dump({"contrasts": [{"name": "c", "arms": ["a", "b"]}]}))
@@ -210,10 +214,41 @@ def test_a_contrast_file_needs_an_out_root(tmp_path, capsys):
 
 
 def test_metric_flags_become_keyword_arguments():
-    from spectramr.cli.app import _metric_flags
+    from spectramr.cli.commands.report_views import _metric_flags
 
     assert _metric_flags(_contrast_ns(metrics="all", phases="val, test")) == {
         "metrics": "all", "phases": ("val", "test"), "max_panels": 12, "train_window": 50,
     }
     assert _metric_flags(_contrast_ns(metrics="psnr, cjv"))["metrics"] == ["psnr", "cjv"]
     assert "metrics" not in _metric_flags(_contrast_ns())
+
+
+def test_the_runs_resolved_config_gives_the_seed_over_the_config(tmp_path, monkeypatch):
+    captured = _patch(monkeypatch)
+    exp = tmp_path / "run"
+    exp.mkdir()
+    (exp / "resolved_config.json").write_text('{"run": {"seed": 23}}')
+
+    assert report_cmd.report(_ns(exp, config=tmp_path / "c.yaml")) == 0
+    assert captured["seed"] == 23
+
+
+def test_an_artifact_without_a_run_seed_falls_to_the_config(tmp_path, monkeypatch):
+    captured = _patch(monkeypatch)
+    exp = tmp_path / "run"
+    exp.mkdir()
+    (exp / "resolved_config.json").write_text("{}")
+    assert report_cmd.report(_ns(exp, config=tmp_path / "c.yaml")) == 0
+    assert captured["seed"] == 11
+
+
+@pytest.mark.parametrize("body", ['{"run": {"seed": true}}', '{"run": {"seed": "42"}}'])
+def test_a_non_integer_recorded_seed_is_refused(tmp_path, body):
+    from spectramr.infrastructure.validation.resolved_config_artifact import recorded_run_seed
+
+    path = tmp_path / "resolved_config.json"
+    path.write_text(body)
+    with pytest.raises(ValueError, match=r"non-integer run\.seed"):
+        recorded_run_seed(path)
+    path.write_text('{"run": null}')
+    assert recorded_run_seed(path) is None

@@ -11,7 +11,7 @@ single Python ``float`` (mean over the batch). They obey the house NR contract:
 * an absent *optional heavy dependency* (PyWavelets) is signalled by raising
   ``ImportError`` in ``__init__`` so ``get_metric`` cleanly skips the metric
   (the ``frd`` / pyradiomics precedent);
-* the direction is **self-declared** via a ``higher_is_better`` property so the
+* the direction is **self-declared** via a ``higher_is_better`` attribute so the
   central ``metric_directions`` map is never touched.
 
 The metrics
@@ -41,9 +41,11 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from spectramr.core.library_route import separable_blur
 from spectramr.core.metrics.context import MetricContext, resolve_context
 from spectramr.core.metrics.hallucination_metrics import _to_magnitude
 from spectramr.core.metrics.registry import register_metric
+from spectramr.core.rank_select import topk
 
 # ---------------------------------------------------------------------------
 # Shared, dependency-free helpers (torch + stdlib only).
@@ -116,16 +118,9 @@ def _unfold_patches(
 def _gaussian_blur(img: torch.Tensor, sigma: float, truncate: float = 3.0) -> torch.Tensor:
     """Separable Gaussian blur of a ``[B, 1, H, W]`` real image (reflect-pad)."""
     radius = max(1, int(truncate * sigma + 0.5))
-    coords = torch.arange(-radius, radius + 1, dtype=img.dtype, device=img.device)
+    coords = torch.arange(-radius, radius + 1, dtype=img.dtype)
     k1d = torch.exp(-(coords**2) / (2.0 * sigma * sigma))
-    k1d = k1d / k1d.sum()
-    kx = k1d.view(1, 1, 1, -1)
-    ky = k1d.view(1, 1, -1, 1)
-    out = F.pad(img, (radius, radius, 0, 0), mode="reflect")
-    out = F.conv2d(out, kx)
-    out = F.pad(out, (0, 0, radius, radius), mode="reflect")
-    out = F.conv2d(out, ky)
-    return out
+    return separable_blur(img, k1d / k1d.sum())
 
 
 def _mutual_information_abs(a: torch.Tensor, b: torch.Tensor, bins: int = 16) -> float:
@@ -199,9 +194,7 @@ class WaveletLeaderMultifractalSpectrumWidth:
     def name(self) -> str:
         return "wlms"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def _width(self, mag2d: torch.Tensor) -> float:
         import numpy as np
@@ -296,9 +289,7 @@ class WaveletParentChildDependencyEntropy:
     def name(self) -> str:
         return "wpde"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def _score(self, mag2d: torch.Tensor) -> float:
         import numpy as np
@@ -415,9 +406,7 @@ class PatchGraphLaplacianEntropy:
     def name(self) -> str:
         return "pgle"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def _entropy(self, img: torch.Tensor, generator: torch.Generator | None) -> float:
         cols = _unfold_patches(img, self.patch, self.stride, self.max_patches, generator)
@@ -435,7 +424,7 @@ class PatchGraphLaplacianEntropy:
         w = torch.exp(-d2 / med)
         # k-NN sparsify: keep top-k per row (excluding self), symmetrise.
         kk = min(self.k + 1, n)
-        topv, topi = w.topk(kk, dim=1)
+        topv, topi = topk(w.detach(), kk, dim=1)
         wknn = torch.zeros_like(w)
         wknn.scatter_(1, topi, topv)
         wknn = torch.maximum(wknn, wknn.t())
@@ -511,9 +500,7 @@ class PatchIntrinsicDimensionality:
     def name(self) -> str:
         return "pid"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def _twonn(self, img: torch.Tensor, generator: torch.Generator | None) -> float:
         cols = _unfold_patches(img, self.patch, self.stride, self.max_patches, generator)
@@ -524,7 +511,7 @@ class PatchIntrinsicDimensionality:
             return float("nan")
         d = torch.cdist(cols, cols)
         d.fill_diagonal_(float("inf"))
-        nn, _ = d.topk(2, dim=1, largest=False)  # [N, 2]: r1, r2
+        nn, _ = topk(d.detach(), 2, dim=1, largest=False)  # [N, 2]: r1, r2
         r1 = nn[:, 0].clamp_min(1e-12)
         r2 = nn[:, 1].clamp_min(1e-12)
         mu = (r2 / r1).clamp_min(1.0 + 1e-9)
@@ -564,7 +551,7 @@ class PatchIntrinsicDimensionality:
 # ---------------------------------------------------------------------------
 
 
-@register_metric("bemd_ier", requires_reference=False, aliases=["bemd"], direction="lower")
+@register_metric("bemd_ier", requires_reference=False, direction="lower")
 class BEMDIntrinsicEnergyRatio:
     r"""Bidimensional Empirical-Mode Intrinsic-Energy Ratio · ↓.
 
@@ -592,9 +579,7 @@ class BEMDIntrinsicEnergyRatio:
     def name(self) -> str:
         return "bemd_ier"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def _decompose(self, img: torch.Tensor) -> list[torch.Tensor]:
         """Return up to ``n_imf`` IMFs of a ``[1,1,H,W]`` image plus residual."""
@@ -675,9 +660,7 @@ class PhaseCongruencyDispersion:
     def name(self) -> str:
         return "pcd"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def _log_gabor_pc(self, img: torch.Tensor) -> torch.Tensor:
         """Orientation-pooled phase congruency map for a ``[1,1,H,W]`` image.
@@ -790,9 +773,7 @@ class SpatialAllanVarianceSlope:
     def name(self) -> str:
         return "savs"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def _background(self, mag: torch.Tensor, ctx: MetricContext) -> torch.Tensor:
         """Boolean background mask ``[B,1,H,W]`` (True = Omega^c)."""

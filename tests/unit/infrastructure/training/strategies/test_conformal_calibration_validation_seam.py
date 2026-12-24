@@ -19,7 +19,7 @@ import inspect
 from spectramr.infrastructure.training.strategies.conformal_calibration_strategy import (
     ConformalCalibrationStrategy,
 )
-from spectramr.pipelines.train import _VALIDATION_FORWARD_FIELDS
+from spectramr.pipelines.training.validation.staging import _VALIDATION_FORWARD_FIELDS
 
 
 class TestCalibrationValidationSeam:

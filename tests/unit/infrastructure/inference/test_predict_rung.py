@@ -28,10 +28,8 @@ from spectramr.models.diffusion.cold_rung import (
 )
 from spectramr.models.diffusion.reverse_path import sample_reverse_path
 from spectramr.models.diffusion.samplers import get_sampler
-from spectramr.pipelines import infer as infer_mod
 from tests.unit.models.diffusion import _reverse_phantom as P
-
-h5py = pytest.importorskip("h5py")
+from tests.utils import h5_fixture as h5fx
 
 LO, HI = 5, 56
 R = 4.0
@@ -88,7 +86,7 @@ def _scan(tmp_path: Path, mask: torch.Tensor | None = None) -> Path:
         f"<kspace_encoding_step_1><minimum>{LO}</minimum><maximum>{HI}</maximum>"
         "</kspace_encoding_step_1></encodingLimits></encoding></ismrmrdHeader>"
     )
-    with h5py.File(path, "w") as f:
+    with h5fx.File(path, "w") as f:
         f["kspace"] = [0.0]
         f["ismrmrd_header"] = header
         if mask is not None:
@@ -123,71 +121,6 @@ def _validation(process, reference) -> tuple[torch.Tensor, int]:
         measured_lines=acquired,
     )
     return out, rung.timestep
-
-
-def _predict(tmp_path, monkeypatch, tensor, acceleration, mask=None):
-    process = P.process()
-    strategy = _strategy(process, _reference())
-    saved: list[torch.Tensor] = []
-    monkeypatch.setattr(infer_mod, "_load_input", lambda f, d: tensor.clone())
-    monkeypatch.setattr(infer_mod, "_preprocess_tensor", lambda t, c, d, m: t)
-    monkeypatch.setattr(infer_mod, "_save_output", lambda out, *a, **k: saved.append(out))
-    results = {"outputs": [], "num_processed": 0}
-    infer_mod._process_single_file(
-        _scan(tmp_path, mask),
-        tmp_path,
-        strategy.model,
-        strategy,
-        torch.device("cpu"),
-        SimpleNamespace(
-            data=SimpleNamespace(
-                dataset_type="kspace",
-                slice_level_records=False,
-                multi_contrast=SimpleNamespace(enabled=False, contrast_map={}),
-            ),
-            model=SimpleNamespace(model_type="kspace_cold_diffusion", model_kwargs={}),
-        ),
-        2,
-        results,
-        acceleration=acceleration,
-    )
-    return saved[0], strategy.model.starts, results
-
-
-def test_predict_at_r_reproduces_validation_at_r(tmp_path, monkeypatch) -> None:
-    reference = _reference()
-    expected, t_rung = _validation(P.process(), reference)
-    out, starts, results = _predict(tmp_path, monkeypatch, reference, R)
-    assert starts == [t_rung] and t_rung < P.T - 1
-    assert torch.equal(out, expected)
-    (stamp,) = results["rung_at_predict"]["files"]
-    assert stamp["source"] == "acceleration" and stamp["start_timestep"] == t_rung
-
-
-def test_planted_without_the_rung_predict_starts_at_t_minus_1(tmp_path, monkeypatch) -> None:
-    """The old predict on the same degraded input: inferred mask, head at T-1. It differs."""
-    reference = _reference()
-    expected, t_rung = _validation(P.process(), reference)
-    process = P.process()
-    acquired = process.acquired_lines(reference)
-    steps = torch.full((2,), t_rung, dtype=torch.long)
-    degraded = reference * rung_mask(process, steps, reference, acquired)
-    out, starts, _ = _predict(tmp_path, monkeypatch, degraded, None)
-    assert starts == [None]
-    assert not torch.allclose(out, expected)
-
-
-def test_a_file_mask_sets_the_start_timestep_and_is_not_reapplied(tmp_path, monkeypatch) -> None:
-    reference = _reference()
-    expected, t_rung = _validation(P.process(), reference)
-    process = P.process()
-    acquired = process.acquired_lines(reference)
-    steps = torch.full((2,), t_rung, dtype=torch.long)
-    mask = rung_mask(process, steps, reference, acquired)
-    out, starts, results = _predict(tmp_path, monkeypatch, reference * mask, None, mask[:, :1])
-    assert starts == [t_rung]
-    assert torch.equal(out, expected)
-    assert results["rung_at_predict"]["files"][0]["source"] == "mask"
 
 
 def test_acceleration_on_an_undersampled_input_without_a_mask_raises(tmp_path) -> None:

@@ -6,16 +6,7 @@ Follows Single Responsibility Principle (SKILL_ARCHITECTURE.md).
 
 from typing import TYPE_CHECKING, Any
 
-import torch
-
-# Import CUDA OOM error with fallback for CPU-only environments
-try:
-    from torch.cuda import OutOfMemoryError as CudaOutOfMemoryError
-except (ImportError, AttributeError):  # pragma: no cover
-
-    class CudaOutOfMemoryError(RuntimeError):
-        """Sentinel error used when CUDA OOM class is unavailable."""
-
+from spectramr.core.device_backend import current_accelerator_backend
 
 if TYPE_CHECKING:
     from spectramr.domain.interfaces.service_interfaces import ILoggingService
@@ -52,10 +43,8 @@ class ValidationMixin:
             - Logs warning message if recovery attempted
             - Clears CUDA cache (implicit via PyTorch)
         """
-        if not isinstance(error, CudaOutOfMemoryError):
-            return
-
-        if not torch.cuda.is_available():
+        backend = current_accelerator_backend()
+        if backend is None or not isinstance(error, backend.oom_exceptions()):
             return
 
         if hasattr(self, "logging_service"):
@@ -99,21 +88,6 @@ class ValidationMixin:
 
         # Fail-fast: re-raise the exception
         raise error
-
-    def _verify_strategy_config(
-        self,
-        *,
-        expected_modes: tuple[str, ...] | None = None,
-    ) -> None:
-        """Legacy method for training_mode validation - now deprecated.
-
-        This method is preserved for backward compatibility but no longer
-        performs validation. Override in subclasses if custom validation needed.
-
-        Args:
-            expected_modes: (Unused) Expected training mode identifiers
-        """
-        pass
 
     def _log_config_features(self, logger: Any) -> None:
         """Log active configuration feature flags once per strategy.

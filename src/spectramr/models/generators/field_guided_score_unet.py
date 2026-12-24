@@ -61,7 +61,7 @@ class FieldGuidedScoreUNet(nn.Module):
         out_channels: int = 1,
         cond_channels: int = 1,
         width: int = 64,
-        time_dim: int = 64,
+        time_embedding_dim: int = 64,
         use_contrast_conditioning: bool = False,
         num_contrasts: int = 3,
     ) -> None:
@@ -76,15 +76,15 @@ class FieldGuidedScoreUNet(nn.Module):
         self.num_contrasts = int(num_contrasts)
         # timestep -> sinusoidal -> small MLP, used as the FiLM sequence vector.
         self.time_embed = nn.Sequential(
-            SinusoidalPositionEmbedding(time_dim),
-            nn.Linear(time_dim, time_dim),
+            SinusoidalPositionEmbedding(time_embedding_dim),
+            nn.Linear(time_embedding_dim, time_embedding_dim),
             nn.SiLU(),
         )
         self.body_in = _conv_block(in_channels + self.cond_channels, width)
         # FiLM conditions on (continuous field, timestep embedding), plus a contrast
         # one-hot appended to the timestep vector when contrast conditioning is on.
         seq_dim = contrast_sequence_dim(
-            time_dim, self.num_contrasts, self.use_contrast_conditioning
+            time_embedding_dim, self.num_contrasts, self.use_contrast_conditioning
         )
         self.film = FieldFiLMBlock(num_channels=width, sequence_dim=seq_dim)
         # Learned NULL-field FiLM: substituted when the field is dropped (CFG).

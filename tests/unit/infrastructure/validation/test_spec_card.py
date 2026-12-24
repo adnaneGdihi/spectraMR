@@ -97,21 +97,21 @@ def test_spec_card_reads_the_decomposed_data_blocks():
             "data": {
                 "train_path": "/tmp/t",
                 "val_path": "/tmp/v",
-                "patch_size": [256, 256, 1],
-                "coil_processing_mode": "rss",
-                "normalization_type": "none",
-                "target_channels": 2,
+                "sampling": {"patch_size": [256, 256, 1]},
+                "coils": {"processing_mode": "rss"},
+                "processing": {"normalization_type": "none"},
+                "domain": {"target_channels": 2},
             },
-            "optimization": {"learning_rate": 1e-4},
+            "optimization": {"optimizer": {"learning_rate": 1e-4}},
             "logging": {},
             "model": {"model_type": "unet"},
-            "losses": {"output_domain": "image"},
+            "losses": {"policy": {"output_domain": "image"}},
         }
     )
     data_form = _derive_data_form(settings)
     assert data_form["patch_size"] == (256, 256, 1)
     assert data_form["spatial_dims"] == 2
-    assert data_form["coil_processing_mode"] == "rss"
+    assert data_form["coil_mode"] == "rss"
     assert data_form["normalization_type"] == "none"
     assert data_form["target_channels"] == 2
     assert _derive_loss_form(settings)["output_domain"] == "image"
@@ -129,3 +129,22 @@ def test_safe_get_walks_dotted_paths_and_falls_back():
     assert _safe_get(flat, "sampling.patch_size", "patch_size") == (32, 32, 1)
     # A path that exists nowhere yields the default rather than raising.
     assert _safe_get(flat, "nope.nothing", default="d") == "d"
+
+
+def _data_config(**data) -> SimpleNamespace:
+    from spectramr.config.schemas.data import DataConfigSchema
+
+    return SimpleNamespace(data=DataConfigSchema(**data))
+
+
+def test_loader_domain_follows_a_declared_kspace_output_on_the_preprocessed_route():
+    from spectramr.infrastructure.validation.spec_card import derive_loader_output_domain
+
+    for output in ("kspace", "kspace_complex", "kspace_2ch"):
+        config = _data_config(dataset_type="preprocessed", domain={"output": output})
+        assert derive_loader_output_domain(config) == "kspace"
+    image = _data_config(
+        dataset_type="preprocessed",
+        domain={"output": "image", "input_artifact": "rss", "target_artifact": "rss"},
+    )
+    assert derive_loader_output_domain(image) == "image"

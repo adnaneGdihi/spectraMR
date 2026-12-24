@@ -41,7 +41,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
+from tests.unit.infrastructure.training.strategies._diffusion_source import package_source
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 # Path corrected 2026-05-24: the 2026-05 src→spectramr refactor moved the
@@ -56,7 +56,7 @@ MIXIN_PY = (
 )
 DIFFUSION_PY = (
     REPO_ROOT
-    / "src" / "spectramr" / "infrastructure" / "training" / "strategies" / "diffusion.py"
+    / "src" / "spectramr" / "infrastructure" / "training" / "strategies" / "diffusion" / "strategy.py"
 )
 
 
@@ -65,7 +65,7 @@ def _mixin_src() -> str:
 
 
 def _diffusion_src() -> str:
-    return DIFFUSION_PY.read_text()
+    return package_source()
 
 
 # ── F14a: mixin domain-misclassification fallback ─────────────────────
@@ -80,7 +80,7 @@ def test_f14_mixin_raises_when_image_classified_but_kspace_shaped() -> None:
     stacked).
     """
     src = _mixin_src()
-    assert "looks_like_kspace = (" in src, (
+    assert "looks_like_kspace = torch.is_complex(ksp)" in src, (
         "F14 mixin fix missing: the image-domain branch must inspect "
         "tensor shape before falling back to to_magnitude(). See "
         "src/spectramr/infrastructure/training/strategies/mixins/metrics_mixin.py "

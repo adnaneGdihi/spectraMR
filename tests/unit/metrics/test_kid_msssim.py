@@ -11,6 +11,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from tests.utils.data_config_stub import DataConfigStub
 from tests.utils.optional_backends import requires_torch_fidelity
 import torch
 
@@ -165,6 +166,7 @@ def _make_full_config(**metric_flags):
     """Build a minimal top-level config mock for MetricsMixin tests."""
     config = MagicMock()
     config.metrics = _make_metrics_config(**metric_flags)
+    config.data = DataConfigStub()  # real `data.processing`: the scale contract validates it
     config.data.data_range = None
     config.physics = None
     # No validation config → uses training metrics fallback
@@ -172,14 +174,15 @@ def _make_full_config(**metric_flags):
     return config
 
 
-class _ConcreteMetricsMixin:
-    """Minimal concrete class using MetricsMixin for testing."""
-
+def _metrics_mixin():
     from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import MetricsMixin
 
-    # Bring methods in without full strategy hierarchy
-    _get_training_metrics_computer = MetricsMixin._get_training_metrics_computer
-    _extract_metrics_from_config = MetricsMixin._extract_metrics_from_config
+    return MetricsMixin
+
+
+class _ConcreteMetricsMixin(_metrics_mixin()):
+    """MetricsMixin without the strategy hierarchy; inheriting keeps its helpers in step."""
+
     _validate_metrics_domain_consistency = lambda self, cfg: None  # no-op
 
     def __init__(self, config):
@@ -230,10 +233,13 @@ def test_training_computer_excludes_kid_when_flag_false():
     assert "kid" not in metric_names, f"Unexpected 'kid' in {metric_names}"
 
 
-def test_training_computer_fallback_when_no_flags():
-    """MetricsMixin training computer has psnr+ssim fallback when no flags enabled."""
+def test_training_computer_measures_the_declared_list():
+    """The training computer measures the declared ``metrics.compute`` list (no fallback)."""
+    from spectramr.config.schemas.metrics import MetricsConfigSchema
+
     config = MagicMock()
-    config.metrics = None
+    config.metrics = MetricsConfigSchema(compute=["psnr", "ssim"])
+    config.data = DataConfigStub()
     config.data.data_range = None
     config.physics = None
     config.validation = None

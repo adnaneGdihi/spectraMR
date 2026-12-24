@@ -11,6 +11,7 @@ from torch.utils.data import DataLoader, TensorDataset
 
 from spectramr.bootstrap import build_container
 from spectramr.config.settings import TrainingSettings
+from spectramr.infrastructure.physics.fft_ops import fft2c
 from spectramr.infrastructure.training.builders.director import TrainingEnvironmentDirector
 from spectramr.infrastructure.training.strategies.diffusion import DiffusionTrainingStrategy
 from spectramr.infrastructure.training.strategies.gan import GANTrainingStrategy
@@ -34,8 +35,11 @@ class TestStrategyExecution:
         """Create synthetic DataLoader."""
         batch_size = 2
         num_samples = 4
-        # (B, C, H, W)
-        kspace_data = torch.randn(num_samples, 2, 64, 64)
+        # (B, C, H, W): the centred k-space of a positive image as [real, imag], so the
+        # input carries the DC peak the strategy checks before it applies ifft2c.
+        image = torch.rand(num_samples, 64, 64) + 1.0
+        kspace = fft2c(image.to(torch.complex64))
+        kspace_data = torch.stack([kspace.real, kspace.imag], dim=1)
         targets = torch.randn(num_samples, 2, 64, 64)
         masks = torch.ones(num_samples, 1, 64, 64)
 
@@ -63,60 +67,54 @@ class TestStrategyExecution:
             },
             "data": {
                 "dataset_type": "synthetic",
-                "batch_size": 2,
-                "num_workers": 0,
-                "image_size": [64, 64],
+                "loader": {"batch_size": 2, "num_workers": 0},
+                "processing": {"enable_kspace_normalization": True},
+                "sampling": {"patch_size": [64, 64, 1]},
                 "acceleration": 4,
                 "center_fraction": 0.08,
-                "normalize_kspace": True,
-                "patch_size": [64, 64, 1],
             },
             "optimization": {
-                "learning_rate": 1e-4,
-                "optimizer_type": "adam",
+                "optimizer": {"learning_rate": 1e-4, "type": "adam"},
+                "gradient": {
+                    "clip": {"value": 1.0, "method": "norm", "enabled": True},
+                    "accumulation_steps": 1,
+                },
                 "scheduler_type": "constant",
-                # GAN specific
-                "gradient_clip_value": 1.0,
-                "gradient_clip_method": "norm",
-                "enable_gradient_clipping": True,
-                "gradient_accumulation_steps": 1,
             },
             # `seed` is a fact about the RUN. Both `training.seed` and the top-level
             # `seed` were retired to `run.seed` on 2026-07-31 with posture=raise, so a
             # fixture declaring either fails to construct.
-            "run": {"seed": 42},
+            # CPU dictated explicitly (non-negotiable 9b): the batches below are CPU tensors.
+            "run": {"seed": 42, "device": "cpu"},
             "training": {
                 # strategy_class will be set in tests
                 "epochs": 2,
                 "output_dir": str(output_dir),
             },
             "losses": {
-                "reconstruction": {
-                    "lambda_l1": 1.0,
-                },
+                "policy": {"output_domain": "image"},
+                "image_losses": [{"name": "l1", "weight": 1.0, "enabled": True}],
+                # No warm-up: the gate holds l1 at weight 0 for the first 1000 iterations.
+                "reconstruction": {"warmup_iterations": 0},
             },
-            "physics": {
-                "data_consistency": {
-                    "enabled": True,
-                    "train_noise_level": 0.01,
-                },
-            },
+            # standard_unet owns no data-consistency layer, so declaring one is refused.
+            "physics": {"data_consistency": {"enabled": False}},
             "checkpoint": {
                 "save_top_k": 1,
                 "monitor": "val_loss",
                 "mode": "min",
             },
             "validation": {
-                "compute_image_metrics": False,
+                "scoring": {"enable_image_metrics": False},
             },
             "logging": {
-                "log_interval": 1,
+                "intervals": {"log": 1},
+                "images": {"log_validation": False},
                 # `logging.debug_log_steps` -> `logging.snapshots.log_steps`,
                 # posture="raise", so the flat spelling no longer loads.
                 # Non-vacuous: the canonical default is [0, 1, 2, 10], so a
                 # fixture asking for [0] still proves the value was read.
                 "snapshots": {"log_steps": [0]},
-                "log_validation_images": False,
             },
             # Required infrastructure fields. `services` is NOT one of them
             # any more: it is not a `TrainingSettings` field and has no
@@ -189,15 +187,16 @@ class TestStrategyExecution:
 
         # Configure GAN losses
         config_dict["losses"]["gan"] = {
+            "enable_adversarial": True,
             "lambda_adv": 0.1,
             "gan_loss_type": "wgan-gp",
+            "enable_gradient_penalty": True,
         }
 
-        # Add discriminator config to training.gan (for ModelBuilder)
-        # ModelBuilder looks at config.training.gan.discriminator
-        # Since we use dict, ModelBuilder getattr will fail but default to patchgan, which is fine
-        config_dict["training"]["gan"] = {
-            "discriminator": {"type": "patchgan", "kwargs": {"ndf": 16, "n_layers": 2}}
+        # ModelBuilder builds the critic from model.discriminator_component.
+        config_dict["model"]["discriminator_component"] = {
+            "name": "patch_gan",
+            "kwargs": {"ndf": 16, "num_layers": 2},
         }
 
         config_path = temp_experiment_dir / "gan_config.yaml"
@@ -250,10 +249,8 @@ class TestStrategyExecution:
             assert "g_total_loss" in losses
             if "d_total_loss" in losses:
                 val = losses["d_total_loss"]
-                if isinstance(val, torch.Tensor):
-                    assert val.item() > 0
-                else:
-                    assert val > 0
+                # A WGAN critic loss has no sign; finite is the property a step owes.
+                assert torch.isfinite(torch.as_tensor(val)).all()
 
     def test_diffusion_execution(self, temp_experiment_dir, synthetic_dataloader):
         """Test DiffusionTrainingStrategy execution."""
@@ -265,7 +262,10 @@ class TestStrategyExecution:
         config_dict["training"]["diffusion"] = {
             "timesteps": 10,  # Small number for test
             "noise_schedule": "linear",
-            "type": "GaussianDiffusion",
+            "type": "ddpm",
+            "beta_start": 0.0001,
+            "beta_end": 0.02,
+            "prediction_type": "epsilon",
         }
         config_dict["model"][
             "model_type"

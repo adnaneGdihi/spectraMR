@@ -112,3 +112,17 @@ def test_train_mode_reconstructs_what_eval_mode_does() -> None:
         assert len(run) == len(inputs[0])
         assert all(torch.equal(a, b) for a, b in zip(run, inputs[0], strict=True))
     assert all(torch.equal(out, outs[0]) for out in outs[1:])
+
+
+@pytest.mark.parametrize(("mask_type", "refused"), [("gaussian", True), ("equispaced", False)])
+def test_a_point_mask_has_no_lines_to_order(mask_type, refused) -> None:
+    """On a 2-D point mask every row is at distance 0, so the first call would commit all."""
+    from spectramr.models.diffusion.kspace_process import (
+        KSpaceUndersamplingProcess,
+        reverse_mode_defect,
+    )
+
+    proc = KSpaceUndersamplingProcess(num_timesteps=8, mask_type=mask_type)
+    defect = reverse_mode_defect("support_ordered_dc", proc)
+    assert ("no line axis" in (defect or "")) is refused
+    assert reverse_mode_defect("replace_freeze_dc", proc) is None

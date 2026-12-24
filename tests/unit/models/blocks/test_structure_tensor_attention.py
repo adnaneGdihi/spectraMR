@@ -55,3 +55,24 @@ def test_a_nonzero_gamma_reads_the_structure_tensor() -> None:
 def test_a_non_bool_flag_raises() -> None:
     with pytest.raises(TypeError, match="gamma_trainable must be a bool"):
         _attn(gamma_trainable="false")
+
+
+def test_fused_attention_matches_explicit_softmax():
+    """SDPA with the structure-tensor mask equals the explicit softmax, values and gamma grads."""
+    torch.manual_seed(0)
+    block = StructureTensorAttention(dim=16, window_size=(2, 4, 4), num_heads=4)
+    with torch.no_grad():
+        block.gamma_param.fill_(0.7)
+    n = 2 * 4 * 4
+    x = torch.randn(3, n, 16)
+    s = torch.randn(3, 6, n) * 0.1
+    qkv = block.qkv(x).reshape(3, n, 3, 4, 4).permute(2, 0, 3, 1, 4)
+    q, k, v = qkv[0], qkv[1], qkv[2]
+    dx, dy, dz = block.relative_coords[2], block.relative_coords[1], block.relative_coords[0]
+    c = [s[:, i, :].unsqueeze(2) for i in range(6)]
+    dist = c[0] * dx**2 + c[1] * dy**2 + c[2] * dz**2 + 2 * c[3] * dx * dy + 2 * c[4] * dx * dz
+    dist = dist + 2 * c[5] * dy * dz
+    mask = (-block.gamma_param.abs() * dist.unsqueeze(1))
+    attn = ((q @ k.transpose(-2, -1)) * block.scale + mask).softmax(dim=-1)
+    explicit = block.proj((attn @ v).transpose(1, 2).reshape(3, n, 16))
+    assert torch.allclose(block(x, s), explicit, atol=1e-5, rtol=1e-4)

@@ -28,7 +28,7 @@ from spectramr.models.registry import get_model_class
 # Helpers
 # ---------------------------------------------------------------------------
 
-_RESNET_TINY = {"ngf": 8, "n_blocks": 1}
+_RESNET_TINY = {"ngf": 8, "num_blocks": 1}
 _STARGAN_TINY = {"img_size": 32, "max_conv_dim": 64}
 _LATENT_DIM = 16
 _NUM_DOMAINS = 15
@@ -259,3 +259,13 @@ def test_unknown_method_raises(tmp_path):
     ckpt, _ = _make_resnet_ckpt(tmp_path)
     with pytest.raises(ValueError, match="unknown method"):
         load_baseline_generator("pix2pix", ckpt, "cpu")
+
+
+def test_the_default_resnet_dims_are_all_declared_by_the_constructor() -> None:
+    """A key the constructor does not name is dropped, and the loader would build 6 blocks, not 9."""
+    from spectramr.infrastructure.evaluation.mrixfields_baselines.generator_loader import _RESNET
+    from spectramr.models.constructor_filter import declared_constructor_kwargs
+
+    gen_cls = get_model_class("cyclegan_generator")
+    kept = declared_constructor_kwargs(gen_cls, _RESNET, site="test")
+    assert set(kept) == set(_RESNET)

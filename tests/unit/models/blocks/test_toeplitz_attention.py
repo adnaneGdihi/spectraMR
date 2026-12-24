@@ -54,3 +54,23 @@ def test_initial_kernel_is_normalised() -> None:
     assert torch.allclose(
         block.tau[0].sum(), torch.tensor(1.0), atol=1e-4
     )
+
+
+def test_init_kernel_is_local_not_far_lag():
+    """The Gaussian init must weight nearby tokens most (lag 0 is the peak)."""
+    torch.manual_seed(0)
+    n = 16
+    block = ToeplitzSpectralAttention(embed_dim=4, num_heads=1, token_len=n)
+    with torch.no_grad():
+        block.in_proj.weight.copy_(torch.eye(4))
+        block.in_proj.bias.zero_()
+        block.out_proj.weight.copy_(torch.eye(4))
+        block.out_proj.bias.zero_()
+        kernel = torch.zeros(n, n)
+        for j in range(n):
+            x = torch.zeros(1, n, 4)
+            x[0, j, 0] = 1.0
+            kernel[:, j] = block(x)[0, :, 0]
+    lag = torch.tensor([[abs(i - j) for j in range(n)] for i in range(n)])
+    assert kernel[lag == 0].mean() > kernel[lag == n - 1].mean()
+    assert kernel[lag == 1].mean() > kernel[lag == n // 2].mean()

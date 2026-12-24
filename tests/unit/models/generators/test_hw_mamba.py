@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from spectramr.models.generators.hw_mamba import HWMamba, haar_dwt, haar_idwt
-from spectramr.models.registry import is_strict_kwargs
+from tests.utils.optional_backends import requires_cuda_for_mamba
 
 BATCH, H, W = 2, 8, 8
 D_MODEL, LAYERS, D_STATE = 16, 1, 4
@@ -38,12 +38,14 @@ def test_band_count_and_lengths_follow_wavelet_levels():
     assert approx.shape[-1] == 8
 
 
+@requires_cuda_for_mamba
 def test_zero_corrections_reconstruct_the_ulf_features_exactly():
     model = _model(wavelet_levels=3)
     seq = torch.randn(BATCH, D_MODEL, H * W)
     torch.testing.assert_close(model._wavelet_reconstruct(seq), seq, atol=1e-5, rtol=1e-5)
 
 
+@requires_cuda_for_mamba
 def test_approximation_band_is_the_ulf_band_exactly():
     model = _model(wavelet_levels=3)
     _randomise_corrections(model)
@@ -52,6 +54,7 @@ def test_approximation_band_is_the_ulf_band_exactly():
     torch.testing.assert_close(haar_dwt(recon, 3)[0], haar_dwt(seq, 3)[0], atol=1e-5, rtol=1e-5)
 
 
+@requires_cuda_for_mamba
 def test_corrections_change_the_detail_bands():
     model = _model(wavelet_levels=3)
     _randomise_corrections(model)
@@ -71,6 +74,7 @@ def test_length_not_divisible_by_two_to_the_levels_raises():
         model._wavelet_reconstruct(torch.randn(1, D_MODEL, H * W))
 
 
+@requires_cuda_for_mamba
 def test_forward_shape_and_gradients_reach_the_detail_predictor():
     model = _model(wavelet_levels=3)
     _randomise_corrections(model)
@@ -81,6 +85,7 @@ def test_forward_shape_and_gradients_reach_the_detail_predictor():
     assert model.detail_predictor.layers[0].in_proj.weight.grad is not None
 
 
+@requires_cuda_for_mamba
 def test_pixel_residual_control_has_no_wavelet_path():
     model = _model(wavelet_domain=False)
     assert not hasattr(model, "detail_corrections")
@@ -96,10 +101,3 @@ def test_wavelet_levels_with_the_pixel_control_raises():
 def test_non_positive_wavelet_levels_raise(bad):
     with pytest.raises(ValueError, match="wavelet_levels"):
         _model(wavelet_levels=bad)
-
-
-def test_hw_mamba_is_registered_strict():
-    from spectramr.models.init_registry import populate_model_registry
-
-    populate_model_registry()
-    assert is_strict_kwargs("hw_mamba")

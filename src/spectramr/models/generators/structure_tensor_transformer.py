@@ -5,7 +5,6 @@ This architecture uses a Swin-like hierarchical structure where the self-attenti
 matrix is explicitly modulated by the 3D Structure Tensor of the 64mT input volume.
 """
 
-from typing import Any
 
 import torch
 import torch.nn as nn
@@ -128,17 +127,16 @@ class StructureTensorTransformer(nn.Module):
         self,
         in_channels: int = 2,
         out_channels: int = 2,
-        embed_dim: int = 64,
+        embedding_dim: int = 64,
         depths: tuple[int, ...] = (2, 2, 6, 2),
         num_heads: tuple[int, ...] = (2, 4, 8, 16),
         window_size: tuple[int, int, int] = (4, 4, 4),
         mlp_ratio: float = 4.0,
         gamma: float = 1.0,
         gamma_trainable: bool = True,
-        **kwargs: Any,
     ):
         super().__init__()
-        self.embed_dim = embed_dim
+        self.embed_dim = embedding_dim
         self.window_size = window_size
 
         # [FIX] Determine if operating in 2D mode (depth window = 1)
@@ -149,13 +147,13 @@ class StructureTensorTransformer(nn.Module):
 
         # Embed input [B, in_channels, D, H, W] -> [B, embed_dim, D, H, W]
         # We do not patchify aggressively to preserve exact spatial resolution for S mapping
-        self.patch_embed = nn.Conv3d(in_channels, embed_dim, kernel_size=3, padding=1)
+        self.patch_embed = nn.Conv3d(in_channels, embedding_dim, kernel_size=3, padding=1)
 
         self.layers = nn.ModuleList()
         # Scale levels
         for i in range(len(depths)):
             layer = BasicLayer(
-                dim=int(embed_dim * 2**i),
+                dim=int(embedding_dim * 2**i),
                 depth=depths[i],
                 num_heads=num_heads[i],
                 window_size=window_size,
@@ -169,8 +167,8 @@ class StructureTensorTransformer(nn.Module):
             if i < len(depths) - 1:
                 self.layers.append(
                     nn.Conv3d(
-                        int(embed_dim * 2**i),
-                        int(embed_dim * 2 ** (i + 1)),
+                        int(embedding_dim * 2**i),
+                        int(embedding_dim * 2 ** (i + 1)),
                         kernel_size=down_kernel,
                         stride=down_stride,
                     )
@@ -181,14 +179,14 @@ class StructureTensorTransformer(nn.Module):
         for i in range(len(depths) - 1, 0, -1):
             self.up_layers.append(
                 nn.ConvTranspose3d(
-                    int(embed_dim * 2**i),
-                    int(embed_dim * 2 ** (i - 1)),
+                    int(embedding_dim * 2**i),
+                    int(embedding_dim * 2 ** (i - 1)),
                     kernel_size=down_kernel,
                     stride=down_stride,
                 )
             )
             layer = BasicLayer(
-                dim=int(embed_dim * 2 ** (i - 1)),
+                dim=int(embedding_dim * 2 ** (i - 1)),
                 depth=depths[i - 1],
                 num_heads=num_heads[i - 1],
                 window_size=window_size,
@@ -198,21 +196,9 @@ class StructureTensorTransformer(nn.Module):
             )
             self.up_layers.append(layer)
 
-        self.final_proj = nn.Conv3d(embed_dim, out_channels, kernel_size=1)
+        self.final_proj = nn.Conv3d(embedding_dim, out_channels, kernel_size=1)
 
     def forward(self, x: Tensor) -> Tensor:
-        """forward method for StructureTensorTransformer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         # Handle 4D input [B, C, H, W] by adding a depth dimension
         squeeze_output = False
         if x.dim() == 4:

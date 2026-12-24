@@ -39,10 +39,10 @@ def create_mae_generator(
 
     """
     return MAEGenerator(
-        img_size=img_size,
+        image_size=img_size,
         patch_size=patch_size,
         in_channels=in_channels,
-        embed_dim=embed_dim,
+        embedding_dim=embed_dim,
         encoder_depth=encoder_depth,
         decoder_depth=decoder_depth,
         num_heads=num_heads,

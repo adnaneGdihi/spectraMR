@@ -73,7 +73,7 @@ def test_training_settings_mutation_raises() -> None:
             "training_mode": "reconstruction",
         },
         "data": {
-            "batch_size": 2,
+            "loader": {"batch_size": 2},
         },
         "optimization": {},
         "logging": {},

@@ -61,7 +61,7 @@ class MoDLULFGenerator(nn.Module, IGenerator):
         out_channels: see ``in_channels``.
         features: CNN width.
         num_layers: CNN depth (>= 3).
-        iterations: unrolled iterations K.
+        num_cascades: unrolled iterations K.
         data_consistency: ``lowpass`` (the MoDL step) or ``none`` (the same CNN
             applied K times, the control). Anything else raises.
         blur_cutoff: cutoff of the low-pass ``A``; required with ``lowpass`` and
@@ -75,7 +75,7 @@ class MoDLULFGenerator(nn.Module, IGenerator):
         out_channels: int = 1,
         features: int = 32,
         num_layers: int = 5,
-        iterations: int = 5,
+        num_cascades: int = 5,
         data_consistency: str = "lowpass",
         blur_cutoff: float | None = None,
         lambda_init: float = 1.0,
@@ -95,11 +95,11 @@ class MoDLULFGenerator(nn.Module, IGenerator):
                 f"modl_ulf needs in_channels == out_channels (got {in_channels}, {out_channels}): "
                 "the DC step compares the estimate with the input in one image space."
             )
-        if num_layers < 3 or iterations < 1 or lambda_init <= 0:
-            raise ValueError("modl_ulf needs num_layers >= 3, iterations >= 1, lambda_init > 0.")
+        if num_layers < 3 or num_cascades < 1 or lambda_init <= 0:
+            raise ValueError("modl_ulf needs num_layers >= 3, num_cascades >= 1, lambda_init > 0.")
         self.in_channels = in_channels
         self.out_channels = out_channels
-        self.iterations = int(iterations)
+        self.iterations = int(num_cascades)
         self.data_consistency = data_consistency
         self.blur_cutoff = None if blur_cutoff is None else float(blur_cutoff)
         self.denoiser = _ResidualDenoiser(in_channels, features, num_layers)

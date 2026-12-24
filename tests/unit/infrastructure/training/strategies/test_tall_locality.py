@@ -149,3 +149,24 @@ def test_strategy_zero_weight_leaves_loss_dict_untouched() -> None:
     assert TALL_LOCALITY_LOSS_KEY not in out
     assert out["g_total_loss"] is total
     assert gen.calls == 0 and gen.track_locality is False
+
+
+def test_locality_and_auxiliary_terms_are_reported_and_sum_to_the_loss(tmp_path) -> None:
+    from spectramr.core.step0_probe import report_weighted_terms
+    from spectramr.infrastructure.training.gradient_conflict import GradientConflict
+    from spectramr.infrastructure.training.strategies.generator_artifact_hooks import (
+        fold_auxiliary_losses,
+    )
+
+    gen = _StubTALLGenerator()
+    gen.auxiliary_losses = lambda: {"loss_aux": gen.scale.pow(3) * 0.25}
+    rec = GradientConflict(tmp_path, 1)
+    with rec.step(0):
+        base = gen.scale.pow(2)
+        report_weighted_terms({"l1": (base, 1.0)})  # what the loss computer stacks
+        losses: dict = {}
+        total = add_tall_locality(base, losses, tall_locality_term(gen, 0.3))
+        total = fold_auxiliary_losses(gen, total, losses)
+        rec.after_closure(name="generator", model=gen, loss=total, scaler=None, global_step=0)
+    pairs = [line.split(",")[2:4] for line in rec.path.read_text().splitlines()[1:]]
+    assert pairs == [["l1", TALL_LOCALITY_LOSS_KEY], ["l1", "loss_aux"], [TALL_LOCALITY_LOSS_KEY, "loss_aux"]]

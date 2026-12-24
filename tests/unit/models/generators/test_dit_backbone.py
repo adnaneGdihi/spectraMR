@@ -301,7 +301,7 @@ def test_attn_mask_reaches_the_block_attention() -> None:
     torch.manual_seed(0)
     block = DiTBlock(64, 4, 4.0)
     with torch.no_grad():
-        torch.nn.init.normal_(block.modulation.weight, std=0.5)
+        torch.nn.init.normal_(block.modulation[1].weight, std=0.5)
     tokens, cond = torch.randn(1, 8, 64), torch.randn(1, 64)
     later = tokens.clone()
     later[:, 5] += 1.0

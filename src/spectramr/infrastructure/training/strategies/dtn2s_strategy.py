@@ -22,17 +22,20 @@ The mask construction is delegated to
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 
-from spectramr.core.module_utils import unwrap_model
+from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.config.schemas.training.strategy_knobs_2026_08 import (
     DTN2STrainingConfigSchema,
 )
+from spectramr.core.module_utils import unwrap_model
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.loss_folding import declared_loss_weights
 from spectramr.models.blocks.dtn2s_mask import build_dtn2s_mask, dual_traversal_pair
 from spectramr.models.blocks.hilbert_order import HilbertOrder
+from spectramr.models.capabilities import StrategyCapabilities
 
 
 class DTN2SStrategy(BaseTrainingStrategy):
@@ -46,6 +49,18 @@ class DTN2SStrategy(BaseTrainingStrategy):
     instead of being trained on a mask that does not cover it. The window is
     ``config.training.dtn2s.receptive_window`` (default 8 tokens).
     """
+
+    capabilities = StrategyCapabilities(paradigm="dtn2s", lifecycle_stage=LifecycleStage.OBJECTIVE)
+
+    inference_requires: ClassVar[str | None] = (
+        "Its estimator zeroes the blind-spot voxels and reads the image through "
+        "strategy-owned traversals; a plain forward is not that estimator."
+    )
+
+    #: The objective is the sequence MSE, weighted by its ``l2`` entry; the pair is a
+    #: (B, C, N) traversal, not an image, so no image loss is folded on top.
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset({"l2"})
+    folds_image_losses: ClassVar[bool | None] = False
 
     @classmethod
     def standalone_infer_blocker(cls, config: object) -> str | None:
@@ -61,7 +76,11 @@ class DTN2SStrategy(BaseTrainingStrategy):
         self._mask: torch.Tensor | None = None
 
     def _setup_strategy_specific_components(self) -> None:
-        return
+        if declared_loss_weights(self.config).get("l2") is None:
+            raise ValueError(
+                "DTN2SStrategy trains a J-invariant MSE whose weight lives on "
+                "losses.image_losses: declare `- {name: l2, weight: <w>}`."
+            )
 
     def _resolve_traversals(self, x: torch.Tensor) -> tuple[HilbertOrder, HilbertOrder]:
         spatial = tuple(x.shape[-2:])
@@ -136,9 +155,13 @@ class DTN2SStrategy(BaseTrainingStrategy):
         self._require_j_invariant_backbone(generator)
         phi_a, phi_b = self._resolve_traversals(input_batch)
         mask = self._resolve_mask(input_batch)
-        s_a = phi_a.linearize(input_batch).clone()
-        s_a[..., mask] = 0.0
+        s_a = phi_a.linearize(input_batch).masked_fill(mask, 0.0)
         return phi_b.unflatten(generator(s_a), tuple(input_batch.shape[-2:]))
+
+    def _validation_generator_forward(self, input_batch: torch.Tensor, batch_idx: int | None = None) -> Any:
+        """Score the J-invariant estimator training fits, not a plain generator(image) call."""
+        del batch_idx
+        return self._validation_forward(input_batch, {})
 
     def _compute_losses_impl(
         self,
@@ -164,8 +187,7 @@ class DTN2SStrategy(BaseTrainingStrategy):
         s_b = phi_b.linearize(input_batch)  # (B, C, N) — target
 
         # 2) Zero blocked positions in s_a (J-invariance enforcement)
-        s_a_masked = s_a.clone()
-        s_a_masked[..., mask] = 0.0
+        s_a_masked = s_a.masked_fill(mask, 0.0)
 
         # 3) Backbone prediction on the SFC-ordered masked sequence
         pred = generator(s_a_masked)
@@ -188,7 +210,7 @@ class DTN2SStrategy(BaseTrainingStrategy):
         # this line only because the mask was all-True (#1028).
         loss = ((pred - s_b) ** 2).mean()
 
-        return {"g_total_loss": loss, "g_dtn2s_mse": loss.detach()}
+        return {"g_total_loss": self._live_loss_weight("l2") * loss, "g_dtn2s_mse": loss.detach()}
 
 
 __all__ = ["DTN2SStrategy"]

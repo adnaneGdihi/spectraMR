@@ -32,8 +32,16 @@ _GLOB_EXEMPT = {
         "tests/unit/experiments/test_kspace_filling_cohort_consistency.py"
         "::test_no_cohort_directory_is_covered_by_a_gitignore_rule"
     ),
+    # The planted violations live in tmp_path, which git does not track: the glob is the subject.
+    "tests/unit/config/schemas/test_campaign_corpus_gate.py::collect_violations",
+    "tests/unit/config/test_metrics_schema_coverage.py::corpus_selected_metrics",
     "tests/unit/test_corpus_enumeration_ssot.py::test_tracked_yamls_excludes_an_untracked_arm",
     "tests/unit/test_corpus_enumeration_ssot.py::test_no_test_module_globs_the_corpus_directly",
+    # The cohort is planted in tmp_path (fixture exclude_cohort), which git does not track.
+    "tests/unit/scripts/test_dispatch_experiments.py::test_command_form_accepts_an_unquoted_glob",
+    "tests/unit/scripts/test_dispatch_experiments.py::test_command_form_deduplicates_selectors",
+    # Globs the script's own output directory under tmp_path, which git does not track.
+    "tests/unit/scripts/test_exp11_reverse_sampler_ab.py::test_main_writes_to_a_target_outside_the_graded_tree",
 }
 
 _GLOB_EXEMPT_FILES = {

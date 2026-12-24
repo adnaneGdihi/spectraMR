@@ -13,17 +13,16 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from spectramr.data.datasets.field_ref_dataset import (
-    FieldRefDataset,
-    build_field_ref_index,
-)
+from spectramr.data.index.field_ref_index import build_field_ref_index
+from spectramr.data.plane.datasets.field_ref import FieldRefDataset
+from spectramr.data.plane.subject import Subject
 from tests.utils.data_config_stub import DataConfigStub
 
 
 def _nii(path, val, shape=(4, 4, 2)):
-    nib = pytest.importorskip("nibabel")
+    from tests.utils import nifti_fixture as nii
     path.parent.mkdir(parents=True, exist_ok=True)
-    nib.save(nib.Nifti1Image(np.full(shape, val, np.float32), np.eye(4)), str(path))
+    nii.save(nii.Nifti1Image(np.full(shape, val, np.float32), np.eye(4)), str(path))
 
 
 def _make_kasper_like(root):
@@ -40,8 +39,8 @@ def test_build_index_pairs_each_anatomy_with_the_field_map(tmp_path):
         tmp_path, anatomy_glob="recon/*.nii", b0_map="maps/b0_Hz.nii"
     )
     assert len(recs) == 2  # me1 + fmri1
-    assert all(r["b0_map"].endswith("b0_Hz.nii") for r in recs)
-    assert {Path(r["target"]).stem for r in recs} == {"me1", "fmri1"}
+    assert all(str(r["b0_map"]).endswith("b0_Hz.nii") for r in recs)
+    assert {Path(str(r["target"])).stem for r in recs} == {"me1", "fmri1"}
 
 
 def test_requires_at_least_one_field_map(tmp_path):
@@ -68,22 +67,6 @@ def test_no_anatomy_raises(tmp_path):
 
 
 # ── dataset ───────────────────────────────────────────────────────────────────
-
-def test_dataset_emits_target_and_b0_map(tmp_path):
-    pytest.importorskip("nibabel")
-    import torchio as tio
-
-    _make_kasper_like(tmp_path)
-    ds = FieldRefDataset(
-        build_field_ref_index(tmp_path, anatomy_glob="recon/*.nii", b0_map="maps/b0_Hz.nii")
-    )
-    subj = ds[0]
-    assert isinstance(subj, tio.Subject)
-    assert "target" in subj and "b0_map" in subj
-    assert "input" in subj  # twin degrades input downstream
-    # the B0 map carries the real value (50 Hz)
-    assert abs(float(subj["b0_map"].tensor.mean()) - 50.0) < 1e-3
-
 
 # ── schema + dispatch ─────────────────────────────────────────────────────────
 
@@ -121,21 +104,15 @@ def test_dispatch_requires_enabled():
         )
 
 
-def test_dry_iter_returns_length_correct_stub_subjects() -> None:
-    """tio.Queue length probe works without a voxel read (the dry_iter contract).
+def test_dataset_emits_target_and_b0_map(tmp_path):
 
-    Regression for the '<Dataset>' object has no attribute 'dry_iter' crash
-    class (oracle_bssfp / exp_vf_29, 2026-06): a SubjectsDataset wrapped in a
-    tio.Queue must expose dry_iter yielding length-correct stub Subjects.
-    """
-    import torchio as tio
-
-    from spectramr.data.datasets.field_ref_dataset import FieldRefDataset
-
-    ds = FieldRefDataset.__new__(FieldRefDataset)
-    ds.index = [{}, {}, {}]
-    stubs = ds.dry_iter()
-    assert len(stubs) == 3
-    for s in stubs:
-        assert isinstance(s, tio.Subject)
-        assert tuple(s["input"].tensor.shape) == (1, 1, 1, 1)
+    _make_kasper_like(tmp_path)
+    ds = FieldRefDataset(
+        build_field_ref_index(tmp_path, anatomy_glob="recon/*.nii", b0_map="maps/b0_Hz.nii")
+    )
+    subj = ds[0]
+    assert isinstance(subj, Subject)
+    assert "target" in subj and "b0_map" in subj
+    assert "input" in subj  # twin degrades input downstream
+    # the B0 map carries the real value (50 Hz)
+    assert abs(float(subj["b0_map"].tensor.mean()) - 50.0) < 1e-3

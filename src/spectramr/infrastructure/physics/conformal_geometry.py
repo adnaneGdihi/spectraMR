@@ -48,9 +48,12 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from functools import lru_cache
 
 import torch
 from torch.nn.functional import grid_sample
+
+from spectramr.infrastructure.physics.digital_twin.grid import normalised_grid
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +76,37 @@ class LinearBeltramiSolverResult:
     phi: torch.Tensor  # complex [B, H, W] — the recovered q-c map values on the grid
     iterations: int
     residual: float
+
+
+@lru_cache(maxsize=8)
+def _solver_grid(
+    h: int, w: int, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``(z, s_z, inv_zbar)`` of an ``h x w`` grid, fixed for every solve on it.
+
+    Multipliers are for the canonical ``[-1, 1]^2`` grid (physical spacing
+    ``2/N``, domain length 2), so they are unit-consistent with the boundary
+    term ``∂_z z = 1``. With the FFT convention ``∂_x → i k_x`` (torch
+    ``ifft`` reconstructs ``e^{+i k x}``):
+
+        ``s_z    = ½(k_y + i k_x)``   for ``∂_z  = ½(∂_x - i∂_y)``
+        ``s_zbar = ½(-k_y + i k_x)``  for ``∂_z̄ = ½(∂_x + i∂_y)``
+
+    ``inv_zbar`` is the anti-derivative ``∂_z̄⁻¹`` (Cauchy transform on the
+    torus) with the DC nullspace projected out: the mean of ``h`` is fixed by
+    the boundary condition ``φ = z``. It is NOT the Beurling transform
+    ``∂_z∂_z̄⁻¹`` (see :class:`LinearBeltramiSolver`).
+    """
+    # An inference tensor in the cache could not be saved for a later backward.
+    with torch.inference_mode(False):
+        y, x = normalised_grid(h, w, device, torch.float32)
+        # Angular wavenumbers on the physical [-1, 1] grid (length 2).
+        ky = torch.fft.fftfreq(h, d=2.0 / h, device=device) * (2 * torch.pi)
+        kx = torch.fft.fftfreq(w, d=2.0 / w, device=device) * (2 * torch.pi)
+        k_y, k_x = torch.meshgrid(ky, kx, indexing="ij")
+        s_zbar = 0.5 * (-k_y + 1j * k_x)
+        inv_zbar = torch.where(s_zbar.abs() > 1e-12, s_zbar.reciprocal(), 0.0)
+        return (x + 1j * y).unsqueeze(0), 0.5 * (k_y + 1j * k_x), inv_zbar
 
 
 class LinearBeltramiSolver(torch.nn.Module):
@@ -112,27 +146,6 @@ class LinearBeltramiSolver(torch.nn.Module):
         self.max_iter = max_iter
         self.tol = tol
 
-    def _spectral_dz_dzbar(self, mu: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return ``(s_z, s_zbar)`` Wirtinger spectral multipliers.
-
-        Multipliers are for the canonical ``[-1, 1]^2`` grid (physical
-        spacing ``2/N``, domain length 2), so they are unit-consistent
-        with the boundary term ``∂_z z = 1``. With the FFT convention
-        ``∂_x → i k_x`` (torch ``ifft`` reconstructs ``e^{+i k x}``):
-
-            ``s_z    = ½(k_y + i k_x)``   for ``∂_z  = ½(∂_x − i∂_y)``
-            ``s_zbar = ½(−k_y + i k_x)``  for ``∂_z̄ = ½(∂_x + i∂_y)``
-        """
-        _, H, W = mu.shape
-        device = mu.device
-        # Angular wavenumbers on the physical [-1, 1] grid (length 2).
-        ky = torch.fft.fftfreq(H, d=2.0 / H, device=device) * (2 * torch.pi)
-        kx = torch.fft.fftfreq(W, d=2.0 / W, device=device) * (2 * torch.pi)
-        KY, KX = torch.meshgrid(ky, kx, indexing="ij")
-        s_z = 0.5 * (KY + 1j * KX)
-        s_zbar = 0.5 * (-KY + 1j * KX)
-        return s_z, s_zbar
-
     def forward(self, mu: torch.Tensor) -> LinearBeltramiSolverResult:
         """Solve for :math:`\\varphi` given Beltrami coefficient :math:`\\mu`.
 
@@ -148,33 +161,24 @@ class LinearBeltramiSolver(torch.nn.Module):
         B, H, W = mu.shape
         device, dtype = mu.device, mu.dtype
 
-        # z = x + iy on the canonical [-1, 1] grid.
-        ys = torch.linspace(-1, 1, H, device=device, dtype=torch.float32)
-        xs = torch.linspace(-1, 1, W, device=device, dtype=torch.float32)
-        Y, X = torch.meshgrid(ys, xs, indexing="ij")
-        z = (X + 1j * Y).to(dtype).unsqueeze(0).expand(B, -1, -1)
+        z, s_z, inv_zbar = _solver_grid(H, W, device)
+        z = z.to(dtype).expand(B, -1, -1)
 
-        s_z, s_zbar = self._spectral_dz_dzbar(mu)
-        # Anti-derivative ∂_z̄⁻¹ multiplier (Cauchy transform on the torus):
-        # invert the ∂_z̄ symbol and project out the DC nullspace (the mean of
-        # h is fixed by the boundary condition φ = z). NB: this is the inverse
-        # of ∂_z̄, NOT the Beurling transform ∂_z∂_z̄⁻¹ — see the class docstring.
-        inv_zbar = torch.zeros_like(s_zbar)
-        nonzero = s_zbar.abs() > 1e-12
-        inv_zbar[nonzero] = s_zbar[nonzero].reciprocal()
-
+        # Iterate on ĥ = FFT(h): ∂_z h needs only ĥ, so h itself is formed for the stopping test.
         h = torch.zeros_like(z)
+        h_hat, rhs = h, mu  # h = 0 makes the first right-hand side μ
         residual = float("inf")
         it = 0
         for it in range(1, self.max_iter + 1):
-            # ∂_z h via spectral derivative (h is the periodic perturbation).
-            dz_h = torch.fft.ifft2(s_z * torch.fft.fft2(h))
-            # Beltrami equation for the perturbation: ∂_z̄ h = μ (1 + ∂_z h).
-            rhs = mu * (1.0 + dz_h)
+            if it > 1:
+                # Beltrami equation for the perturbation: ∂_z̄ h = μ (1 + ∂_z h).
+                rhs = mu * (1.0 + torch.fft.ifft2(s_z * h_hat))
             # Recover h = ∂_z̄⁻¹[rhs] (applying the Beurling transform here would
             # instead yield ∂_z h, the original bug).
-            h_new = torch.fft.ifft2(inv_zbar * torch.fft.fft2(rhs))
-            residual = (h_new - h).abs().mean().item()
+            h_hat = inv_zbar * torch.fft.fft2(rhs)
+            h_new = torch.fft.ifft2(h_hat)
+            with torch.no_grad():
+                residual = (h_new - h).abs().mean().item()
             h = h_new
             if residual < self.tol:
                 break

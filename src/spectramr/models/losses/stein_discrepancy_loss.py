@@ -45,7 +45,6 @@ from spectramr.models.losses.registry import register_loss
 
 @register_loss(
     name="stein_discrepancy",
-    aliases=["ksd", "kernelized_stein_discrepancy", "stein_federated_consistency"],
     domain="image",
 )
 class SteinDiscrepancyLoss(nn.Module):

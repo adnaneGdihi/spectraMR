@@ -74,7 +74,7 @@ class TestCapabilitiesDataclasses:
     def test_strategy_capabilities_defaults(self):
         caps = StrategyCapabilities()
         assert caps.required_config_fields == ()
-        assert caps.supported_paradigms == frozenset()
+        assert caps.paradigm is None
 
     def test_model_capabilities_field_units_and_trajectory_param(self):
         # The two field/trajectory metadata fields the VF field-domain metrics

@@ -71,12 +71,6 @@ class DomainClassifier(nn.Module):
     """
 
     def __init__(self, in_channels: int, num_domains: int = 2):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            num_domains (int): Description.
-        """
         super().__init__()
         self.classifier = nn.Sequential(
             nn.Conv2d(in_channels, 512, kernel_size=4, stride=2, padding=1),
@@ -91,27 +85,6 @@ class DomainClassifier(nn.Module):
         )
 
     def forward(self, x: torch.Tensor, alpha: float = 1.0) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            alpha (float): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for DomainClassifier.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            alpha (float): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         features = grad_reverse(x, alpha)
         domain_output = self.classifier(features)
         return domain_output
@@ -121,23 +94,4 @@ class nn_Flatten(nn.Module):
     """nn_Flatten class."""
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for nn_Flatten.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return x.view(x.size(0), -1)

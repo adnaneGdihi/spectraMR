@@ -51,11 +51,13 @@ def _get_dummy_multi_config() -> dict:
                     },
                     "stage_config": {
                         "loss": {
-                            "reconstruction": {"enable_l1": True, "lambda_l1": 1.0}
+                            "policy": {"output_domain": "image"},
+                            "image_losses": [{"name": "l1", "weight": 1.0}],
+                            # A stage's loss block replaces the run's; train l1 from step 0.
+                            "reconstruction": {"warmup_iterations": 0},
                         },
                         "optimization": {
-                            "optimizer_type": "adamw",
-                            "learning_rate": 0.001,
+                            "optimizer": {"type": "adamw", "learning_rate": 0.001},
                         },
                     },
                 },
@@ -67,7 +69,8 @@ def _get_dummy_multi_config() -> dict:
                     },
                     "stage_config": {
                         "loss": {
-                            "reconstruction": {"enable_l2": True, "lambda_l2": 2.0}
+                            "policy": {"output_domain": "image"},
+                            "image_losses": [{"name": "l2", "weight": 2.0}],
                         },
                         "early_stopping": {
                             "enabled": True,
@@ -126,7 +129,7 @@ class TestMultiStageSmoke:
 
         # Verify nested stage environments
         stage_a = schema.multi.stages[0]
-        assert stage_a.stage_config.loss.reconstruction.enable_l1
+        assert stage_a.stage_config.loss.image_losses[0].name == "l1"
         assert stage_a.stage_config.optimization.optimizer.learning_rate == 0.001
 
         stage_b = schema.multi.stages[1]
@@ -146,7 +149,7 @@ class TestMultiStageSmoke:
         # 1. Build a full, valid TrainingSettings wrapping the multi-stage config.
         settings = TrainingSettings.model_validate(
             {
-                "device": "cpu",
+                "run": {"device": "cpu"},
                 "model": {
                     "model_type": "standard_unet",
                     "in_channels": 1,
@@ -154,11 +157,11 @@ class TestMultiStageSmoke:
                 },
                 "data": {
                     "dataset_type": "synthetic",
-                    "patch_size": [64, 64],
-                    "batch_size": 2,
+                    "sampling": {"patch_size": [64, 64]},
+                    "loader": {"batch_size": 2},
                 },
                 "training": _get_dummy_multi_config(),
-                "optimization": {"learning_rate": 1e-4},
+                "optimization": {"optimizer": {"learning_rate": 1e-4}},
                 "logging": {},
             }
         )
@@ -236,3 +239,35 @@ class TestMultiStageSmoke:
         strategy.on_epoch_end(epoch=3, metrics=metrics)
 
         assert all(not p.requires_grad for p in stage_b_model.parameters())
+
+    def test_a_stage_optimization_override_keeps_the_other_global_settings(self) -> None:
+        """A stage that sets only its learning rate inherits the global type and decay."""
+        multi = _get_dummy_multi_config()
+        multi["multi"]["stages"][0]["stage_config"]["optimization"] = {
+            "optimizer": {"learning_rate": 0.001}
+        }
+        settings = TrainingSettings.model_validate(
+            {
+                "run": {"device": "cpu"},
+                "model": {"model_type": "standard_unet", "in_channels": 1, "out_channels": 1},
+                "data": {
+                    "dataset_type": "synthetic",
+                    "sampling": {"patch_size": [64, 64]},
+                    "loader": {"batch_size": 2},
+                },
+                "training": multi,
+                "optimization": {
+                    "optimizer": {"type": "sgd", "learning_rate": 1e-4, "weight_decay": 0.05}
+                },
+                "logging": {},
+            }
+        )
+        strategy = object.__new__(MultiTrainingStrategy)
+        strategy.config = settings
+        stage_a = settings.training.multi.stages[0]
+
+        merged = strategy._merge_stage_config(stage_a).optimization.optimizer
+
+        assert merged.learning_rate == 0.001
+        assert merged.type == "sgd"
+        assert merged.weight_decay == 0.05

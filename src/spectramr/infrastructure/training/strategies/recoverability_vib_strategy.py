@@ -9,10 +9,13 @@ input. The headline witness ``val_recoverability_rate`` is the reported budget.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
 import torch.nn.functional as F
+
+from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
 
 from .reconstruction import ReconstructionTrainingStrategy
 
@@ -103,7 +106,7 @@ def compute_recoverability_vib_loss(
     loss_recon = F.l1_loss(recon, y)
     # honest reported budget (unclamped), in the configured units
     rate = _kl_rate(mu, logvar, rate_reduction)
-    rate_penalty = _kl_rate_free_bits(mu, logvar, free_bits, rate_reduction)
+    rate_penalty = rate.clamp_min(free_bits) if free_bits > 0.0 else rate
     total = lambda_recon * loss_recon + beta * rate_penalty
     # rate_nats is a REPORTED metric (the recoverability budget); detach so logging never
     # converts a grad tensor to a scalar. loss_total retains grad via `total` above.
@@ -117,12 +120,21 @@ def compute_recoverability_vib_loss(
 class RecoverabilityVIBStrategy(ReconstructionTrainingStrategy):
     """Train the deep-VIB recoverability-ceiling restorer (B-2.3)."""
 
+    reads_raw_batch_target = True
+
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities, paradigm="recoverability_vib", workflows=None
+    )
+
     #: Loss ownership (mrixfields review 2026-09-03): computes its objective inline and folds NOTHING else: any other declared image loss is a decoy.
     inline_losses: ClassVar[frozenset[str] | None] = frozenset({"l1"})
     folds_image_losses: ClassVar[bool | None] = False
+    inline_warmup_ramps: ClassVar[dict[str, str]] = {
+        "vib_beta": "training.recoverability_vib.beta_warmup_iters"
+    }
 
     def _setup_strategy_specific_components(self) -> None:
-        self._verify_strategy_config(expected_modes=("recoverability_vib", "reconstruction"))
+        self._verify_strategy_config()
         cfg = getattr(self.config.training, "recoverability_vib", None)
         self._vib_beta = float(getattr(cfg, "beta", 1.0e-3)) if cfg is not None else 1.0e-3
         self._vib_lambda_recon = self._declared_inline_l1_weight()
@@ -177,22 +189,20 @@ class RecoverabilityVIBStrategy(ReconstructionTrainingStrategy):
                 "RecoverabilityVIBStrategy requires a mapping batch (dict/TrainingBatch); "
                 f"got {type(batch)!r}."
             )
-        iteration = int(kwargs.get("iteration", 0) or 0)
+        iteration = resolve_loop_iteration(self)
         return compute_recoverability_vib_loss(
             self.env.generator,
             batch,
             beta=self._effective_beta(iteration),
-            lambda_recon=getattr(self, "_vib_lambda_recon", 1.0),
+            lambda_recon=self._live_loss_weight("l1"),
             free_bits=getattr(self, "_vib_free_bits", 0.0),
             rate_reduction=getattr(self, "_vib_rate_reduction", "sum"),
         )
 
-    def validation_step(self, input_batch: Any, target_batch: Any, **kwargs: Any) -> Any:
-        kwargs.pop("batch_context", None)
-        metrics = super().validation_step(input_batch, target_batch, **kwargs)
-        if isinstance(metrics, dict):
-            metrics.update(self._score_recoverability(input_batch))
-        return metrics
+    def _validation_witnesses(
+        self, input_batch: Any, target_batch: Any, batch_context: Any
+    ) -> dict[str, float]:
+        return self._score_recoverability(input_batch)
 
     def _score_recoverability(self, input_batch: Any) -> dict[str, float]:
         """Witnesses: the recoverability RATE (budget, nats) + an input-dependence sanity check.
@@ -209,7 +219,7 @@ class RecoverabilityVIBStrategy(ReconstructionTrainingStrategy):
         x = input_batch
         if not isinstance(x, torch.Tensor) or x.numel() == 0 or x.ndim < 2:
             return {}
-        gen = self.env.generator
+        gen: Any = self.env.generator
         with torch.no_grad():
             mu, logvar = gen.encode(x)
             # Same units as the training objective — otherwise the reported budget and
@@ -217,7 +227,7 @@ class RecoverabilityVIBStrategy(ReconstructionTrainingStrategy):
             rate = float(_kl_rate(mu, logvar, getattr(self, "_vib_rate_reduction", "sum")))
             mu_l2 = float((mu.pow(2).mean()).sqrt())  # RMS of the posterior mean
             logvar_mean = float(logvar.mean())
-            o1 = gen(x)
+            o1 = gen.decode(mu, x.shape[-2:])  # gen(x), without encoding x again
             o2 = gen(
                 torch.flip(x, dims=[-2, -1])
             )  # flip BOTH spatial dims (any-direction collapse)

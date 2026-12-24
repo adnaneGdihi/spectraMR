@@ -39,14 +39,6 @@ class SpectralConv2d(nn.Module):
         modes1: int = 12,
         modes2: int = 12,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            modes1 (int): Description.
-            modes2 (int): Description.
-        """
         super().__init__()
 
         self.in_channels = in_channels
@@ -73,20 +65,7 @@ class SpectralConv2d(nn.Module):
         return torch.einsum("bixy,ioxy->boxy", input, weights)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass through spectral convolution.
-
-        forward method for SpectralConv2d.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass through spectral convolution."""
         B, C, H, W = x.shape
 
         # FFT
@@ -126,12 +105,6 @@ class CoordinateDeformer(nn.Module):
         hidden_dim: int = 64,
         num_layers: int = 3,
     ):
-        """__init__.
-
-        Args:
-            hidden_dim (int): Description.
-            num_layers (int): Description.
-        """
         super().__init__()
 
         layers = []
@@ -153,20 +126,7 @@ class CoordinateDeformer(nn.Module):
             coords: [B, 2, H, W] or [N, 2] coordinate tensor
 
         Returns:
-            Deformed coordinates (same shape)
-
-        forward method for CoordinateDeformer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            coords (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Deformed coordinates (same shape)"""
         if coords.dim() == 4:
             B, C, H, W = coords.shape
             coords_flat = coords.permute(0, 2, 3, 1).reshape(-1, 2)
@@ -185,13 +145,6 @@ class FNOBlock(nn.Module):
         modes1: int = 12,
         modes2: int = 12,
     ):
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            modes1 (int): Description.
-            modes2 (int): Description.
-        """
         super().__init__()
 
         self.spectral = SpectralConv2d(channels, channels, modes1, modes2)
@@ -199,25 +152,6 @@ class FNOBlock(nn.Module):
         self.norm = nn.GroupNorm(8, channels)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for FNOBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return F.gelu(self.norm(self.spectral(x) + self.bypass(x)))
 
 
@@ -245,18 +179,7 @@ class GeoFNOGenerator(nn.Module, IGenerator):
         modes: int = 12,
         num_layers: int = 4,
         use_deformation: bool = True,
-        **kwargs,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            hidden_channels (int): Description.
-            modes (int): Description.
-            num_layers (int): Description.
-            use_deformation (bool): Description.
-        """
         super().__init__()
 
         self.in_channels = in_channels
@@ -310,20 +233,7 @@ class GeoFNOGenerator(nn.Module, IGenerator):
             x: [B, C, H, W] input image
 
         Returns:
-            [B, C_out, H, W] output image
-
-        forward method for GeoFNOGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            [B, C_out, H, W] output image"""
         B, C, H, W = x.shape
 
         # Get coordinate grid
@@ -347,41 +257,17 @@ class GeoFNOGenerator(nn.Module, IGenerator):
         return self.project(h)
 
     def generate(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
-        """generate.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         return self.forward(x)
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "GeoFNOGenerator"
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         B, C, H, W = input_shape
         return (B, self.out_channels, H, W)
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return sum(p.numel() for p in self.parameters())
 
 

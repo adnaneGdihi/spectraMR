@@ -113,12 +113,13 @@ def test_gain_drift_is_the_centre_referenced_map_on_every_line(geom) -> None:
     torch.testing.assert_close(  # the same gain on every coil and every readout sample
         ratio.real, gain[None, None, :, :, None].expand_as(ratio.real), rtol=0, atol=2e-4
     )
-    _, tau = _ranks(geom, x5)
-    u = per_sample_rand(1, 2, generator=control_generator(torch.device("cpu"), seed))
-    sign = torch.where(u[:, 0] < 0.5, -1.0, 1.0)
     per_slice = geom is None or geom.mode is not M.VOLUME_3D
-    expected = drift_gain_map(tau, theta * 0.05, sign * theta, u[:, 1], per_slice=per_slice)
-    torch.testing.assert_close(gain, expected[0, 0, :, :, 0], rtol=0, atol=3e-4)
+    if geom is not None:  # the slice kernel draws from the native stream, not the torch one
+        _, tau = _ranks(geom, x5)
+        u = per_sample_rand(1, 2, generator=control_generator(torch.device("cpu"), seed))
+        sign = torch.where(u[:, 0] < 0.5, -1.0, 1.0)
+        expected = drift_gain_map(tau, theta * 0.05, sign * theta, u[:, 1], per_slice=per_slice)
+        torch.testing.assert_close(gain, expected[0, 0, :, :, 0], rtol=0, atol=3e-4)
     d, h = gain.shape
     centre = gain[:, h // 2] if per_slice else gain[d // 2, h // 2]
     assert float((centre - 1.0).abs().max()) < 3e-4  # the image scale is untouched
@@ -266,3 +267,17 @@ def test_bad_amplitude_knobs_raise(name, kwargs) -> None:
 def test_full_dropout_returns_complex_for_real_input() -> None:
     out = apply_degradation("coil_dropout", torch.randn(1, 4, 8, 8), 0.5, seed=1)
     assert out.is_complex()
+
+
+def test_coil_dropout_ranks_coils_through_spectramr_io_and_matches_torch() -> None:
+    from spectramr.core.rank_select import argsort
+    from tests.utils.select_spy import observe_select
+
+    geom = GEOMS["ms_interleaved"]  # the slice kernel is native and ranks nothing in torch
+    x = _rand(geom, c=6)
+    with observe_select() as calls:
+        out = apply_degradation("coil_dropout", x, 1.0, seed=7, geometry=geom)
+    assert calls == ["select:argsort", "select:argsort"]
+    u = torch.rand(4, 7, generator=torch.Generator().manual_seed(1))  # continuous: no ties
+    assert torch.equal(argsort(argsort(u, dim=1), dim=1), u.argsort(dim=1).argsort(dim=1))
+    assert int((out.abs().flatten(2).amax(dim=2)[0] == 0).sum()) == 3

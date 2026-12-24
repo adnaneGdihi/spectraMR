@@ -48,20 +48,11 @@ def _stub_loader(monkeypatch: pytest.MonkeyPatch) -> None:
                           fix_hint="remove the legacy key"),
     ])
 
-    def _fake_validate(_cfg: Any, **_kwargs: Any) -> HealthCheckReport:
-        # ``**_kwargs`` is load-bearing. The production caller passes
-        # ``log_summary=``; without it the double raised TypeError *inside* the
-        # witness gate, which caught it and appended an ERROR result -- so the
-        # audit returned 2 for a reason that had nothing to do with strictness,
-        # and the two exit-code tests below have been red on `dev` while
-        # nominally guarding this exact flag. A double whose signature has
-        # drifted from its seam does not isolate; it fabricates a verdict.
-        return fake_report
-
+    # The report builder is the seam, as in ``test_audit_returns_0_when_clean``: the witness
+    # ladder behind it reads a real settings object, and a witness that crashes on the stub
+    # is an ERROR, so patching anything deeper made the exit code measure the crash.
     monkeypatch.setattr(
-        "spectramr.infrastructure.validation.config_health_checker.validate_config_health",
-        _fake_validate,
-        raising=True,
+        "spectramr.cli.commands.audit_one._audit_report", lambda _path, _cfg: fake_report, raising=True
     )
 
 
@@ -95,16 +86,10 @@ def test_audit_returns_2_on_warnings_under_strict(
 def test_audit_returns_0_when_clean(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """PRE-EXISTING FAILURE on `dev`, left red deliberately (see #1390).
+    """A report with no error and no warning exits 0, under ``--strict`` too.
 
-    It was red for a signature drift the fixture above now repairs; with that
-    gone it is red for an honest reason, which is the more useful state. The
-    audit path runs a whole witness set, and several of them
-    (`legacy.validator_registry`, `schedule.nesting_leakfree`,
-    `schedule.no_inert_steps`) emit real warnings against a stub settings
-    object. So the run is not "clean" and 0 is not the correct expectation
-    here. Making it green needs the witness set stubbed too -- a wider change
-    than the flag this file guards, and not this PR's scope.
+    The report builder is the seam: the witness ladder behind it reads a real
+    settings object, so a stub settings cannot audit clean through it.
     """
     class _StubSettings:
         logging = LoggingConfigSchema()
@@ -115,8 +100,8 @@ def test_audit_returns_0_when_clean(
 
     monkeypatch.setattr("spectramr.config.settings.TrainingSettings", _StubSettings, raising=True)
     monkeypatch.setattr(
-        "spectramr.infrastructure.validation.config_health_checker.validate_config_health",
-        lambda _cfg, **_kw: HealthCheckReport(results=[
+        "spectramr.cli.commands.audit_one._audit_report",
+        lambda _path, _cfg: HealthCheckReport(results=[
             HealthCheckResult(passed=True, check_name="x", message="ok", severity="info"),
         ]),
         raising=True,
@@ -194,7 +179,7 @@ def test_a_failed_probe_is_an_error_never_a_warning() -> None:
     """
     import inspect
 
-    from spectramr.cli import app
+    from spectramr.cli.commands import audit_one
 
-    src = inspect.getsource(app._audit_one if hasattr(app, "_audit_one") else app)
+    src = inspect.getsource(audit_one._audit_one)
     assert 'probe_record.get("severity") == "warning"' not in src

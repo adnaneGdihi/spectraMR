@@ -1,0 +1,592 @@
+{
+ "cjv": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "CJV",
+  "higher_is_better": false,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": false,
+  "requires_reference": true,
+  "tasks": [],
+  "workflows": [
+   "mri_structural"
+  ]
+ },
+ "clinical_ssim": {
+  "bases": [
+   "SSIMMetric"
+  ],
+  "class": "ClinicalSSIM",
+  "higher_is_better": true,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": false,
+  "requires_reference": true,
+  "tasks": [],
+  "workflows": []
+ },
+ "cnr": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "CNR",
+  "higher_is_better": true,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": false,
+  "requires_reference": true,
+  "tasks": [],
+  "workflows": []
+ },
+ "complex_hfen": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "ComplexHFEN",
+  "higher_is_better": false,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": true,
+  "requires_reference": true,
+  "tasks": [],
+  "workflows": []
+ },
+ "cosine_similarity": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "CosineSimilarity",
+  "higher_is_better": true,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": false,
+  "requires_reference": true,
+  "tasks": [],
+  "workflows": []
+ },
+ "dice": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "Dice",
+  "higher_is_better": true,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": false,
+  "requires_reference": true,
+  "tasks": [],
+  "workflows": []
+ },
+ "efc": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "EFC",
+  "higher_is_better": false,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": false,
+  "requires_reference": false,
+  "tasks": [],
+  "workflows": []
+ },
+ "fber": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "FBER",
+  "higher_is_better": true,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": false,
+  "requires_reference": false,
+  "tasks": [],
+  "workflows": []
+ },
+ "fid": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "FID",
+  "higher_is_better": false,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": false,
+  "requires_reference": true,
+  "tasks": [],
+  "workflows": []
+ },
+ "fsim": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "FSIM",
+  "higher_is_better": true,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": false,
+  "requires_reference": true,
+  "tasks": [],
+  "workflows": []
+ },
+ "ghosting_ratio": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "GhostingRatio",
+  "higher_is_better": false,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": false,
+  "requires_reference": false,
+  "tasks": [],
+  "workflows": []
+ },
+ "gmsd": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "GMSD",
+  "higher_is_better": false,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": false,
+  "requires_reference": true,
+  "tasks": [],
+  "workflows": []
+ },
+ "gradient_entropy": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "GradientEntropy",
+  "higher_is_better": false,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": false,
+  "requires_reference": false,
+  "tasks": [],
+  "workflows": []
+ },
+ "gradient_error": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "GradientError",
+  "higher_is_better": false,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": false,
+  "requires_reference": true,
+  "tasks": [],
+  "workflows": []
+ },
+ "inception_score": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "InceptionScoreMetric",
+  "higher_is_better": true,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": false,
+  "requires_reference": true,
+  "tasks": [],
+  "workflows": []
+ },
+ "iou": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "IoU",
+  "higher_is_better": true,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": false,
+  "requires_reference": true,
+  "tasks": [],
+  "workflows": []
+ },
+ "ipen": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "IPEN",
+  "higher_is_better": false,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": true,
+  "requires_reference": true,
+  "tasks": [],
+  "workflows": []
+ },
+ "kid": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "KID",
+  "higher_is_better": false,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": false,
+  "requires_reference": true,
+  "tasks": [],
+  "workflows": []
+ },
+ "kspace_error": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "KSpaceError",
+  "higher_is_better": false,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": true,
+  "requires_reference": true,
+  "tasks": [],
+  "workflows": []
+ },
+ "kspace_error_combined": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "KSpaceErrorCombined",
+  "higher_is_better": false,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": true,
+  "requires_reference": true,
+  "tasks": [],
+  "workflows": []
+ },
+ "kspace_error_per_coil": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "KSpaceErrorPerCoil",
+  "higher_is_better": false,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": true,
+  "requires_reference": true,
+  "tasks": [],
+  "workflows": []
+ },
+ "lpips": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "LPIPS",
+  "higher_is_better": false,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": false,
+  "requires_reference": true,
+  "tasks": [],
+  "workflows": []
+ },
+ "mae": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "MAE",
+  "higher_is_better": false,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": false,
+  "requires_reference": true,
+  "tasks": [],
+  "workflows": []
+ },
+ "med_fid": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "MedFID",
+  "higher_is_better": false,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": false,
+  "requires_reference": true,
+  "tasks": [],
+  "workflows": []
+ },
+ "ms_ssim": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "MSSSIM",
+  "higher_is_better": true,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": false,
+  "requires_reference": true,
+  "tasks": [],
+  "workflows": []
+ },
+ "mse": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "MSE",
+  "higher_is_better": false,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": false,
+  "requires_reference": true,
+  "tasks": [],
+  "workflows": []
+ },
+ "nmse": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "NMSE",
+  "higher_is_better": false,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": false,
+  "requires_reference": true,
+  "tasks": [],
+  "workflows": []
+ },
+ "normalized_gradient_squared": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "NormalizedGradientSquared",
+  "higher_is_better": true,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": false,
+  "requires_reference": false,
+  "tasks": [],
+  "workflows": []
+ },
+ "nr_iqa": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "NRIQA",
+  "higher_is_better": true,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": false,
+  "requires_reference": false,
+  "tasks": [],
+  "workflows": []
+ },
+ "nrmse": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "NRMSE",
+  "higher_is_better": false,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": false,
+  "requires_reference": true,
+  "tasks": [],
+  "workflows": []
+ },
+ "pearson": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "PearsonCorrelation",
+  "higher_is_better": true,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": false,
+  "requires_reference": true,
+  "tasks": [],
+  "workflows": []
+ },
+ "phase_mse": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "PhaseMSE",
+  "higher_is_better": false,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": true,
+  "requires_reference": true,
+  "tasks": [],
+  "workflows": []
+ },
+ "power_spectrum_consistency": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "PowerSpectrumConsistency",
+  "higher_is_better": false,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": false,
+  "requires_reference": true,
+  "tasks": [],
+  "workflows": []
+ },
+ "psnr": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "PSNR",
+  "higher_is_better": true,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": false,
+  "requires_reference": true,
+  "tasks": [],
+  "workflows": []
+ },
+ "rmse": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "RMSE",
+  "higher_is_better": false,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": false,
+  "requires_reference": true,
+  "tasks": [],
+  "workflows": []
+ },
+ "robust_mri_psnr": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "RobustMRI_PSNR",
+  "higher_is_better": true,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": false,
+  "requires_reference": true,
+  "tasks": [],
+  "workflows": []
+ },
+ "snr": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "SNR",
+  "higher_is_better": true,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": false,
+  "requires_reference": true,
+  "tasks": [],
+  "workflows": []
+ },
+ "spike_detection": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "SpikeDetection",
+  "higher_is_better": false,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": false,
+  "requires_reference": true,
+  "tasks": [],
+  "workflows": []
+ },
+ "ssim": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "SSIMMetric",
+  "higher_is_better": true,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": false,
+  "requires_reference": true,
+  "tasks": [],
+  "workflows": []
+ },
+ "uqi": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "UQI",
+  "higher_is_better": true,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": false,
+  "requires_reference": true,
+  "tasks": [],
+  "workflows": []
+ },
+ "vif": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "VIF",
+  "higher_is_better": true,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": false,
+  "requires_reference": true,
+  "tasks": [],
+  "workflows": []
+ },
+ "zipper_detection": {
+  "bases": [
+   "BaseMetric"
+  ],
+  "class": "ZipperDetection",
+  "higher_is_better": false,
+  "input_signature": "image_pair",
+  "needs": [],
+  "needs_context": false,
+  "requires_complex": false,
+  "requires_reference": false,
+  "tasks": [],
+  "workflows": []
+ }
+}

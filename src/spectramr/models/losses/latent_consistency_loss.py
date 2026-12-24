@@ -23,7 +23,7 @@ class _DisentangledModel(Protocol):
     generator: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
 
 
-@register_loss("latent_consistency", aliases=["LatentConsistencyLoss", "latent_swap"])
+@register_loss("latent_consistency")
 class LatentConsistencyLoss(nn.Module):
     """Latent consistency loss for disentanglement.
 
@@ -54,12 +54,6 @@ class LatentConsistencyLoss(nn.Module):
     """
 
     def __init__(self, reduction: str = "mean", norm_type: int = 2):
-        """__init__.
-
-        Args:
-            reduction (str): Description.
-            norm_type (int): Description.
-        """
         super().__init__()
         self.reduction = reduction
         self.norm_type = norm_type
@@ -75,22 +69,7 @@ class LatentConsistencyLoss(nn.Module):
             x_b: Image B (e.g., HF) [B, C, H, W]
 
         Returns:
-            Scalar loss value
-
-        forward method for LatentConsistencyLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            model (nn.Module): Expected input tensor.
-            x_a (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            x_b (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Scalar loss value"""
         # Extract original content codes
         with torch.no_grad():
             z_c_a = model.content_encoder(x_a)  # Content from A

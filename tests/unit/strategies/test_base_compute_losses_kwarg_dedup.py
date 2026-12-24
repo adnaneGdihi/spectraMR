@@ -32,6 +32,7 @@ from unittest.mock import MagicMock
 
 import torch
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
 
 
@@ -59,12 +60,15 @@ def _make_strategy() -> _RecordingStrategy:
     hook reads ``self.env`` unguarded, so the double needs it.
     """
     s = _RecordingStrategy.__new__(_RecordingStrategy)
+    s.loop_state = LoopState()
     amp_helper = MagicMock()
     amp_helper.get_autocast_context.return_value = nullcontext()
     s.amp_helper = amp_helper
     # `getattr(self.env, "generator", None)` guards the ATTRIBUTE but not the
     # object; a generator of None is the "nothing to hook" path.
     s.env = SimpleNamespace(generator=None)
+    # The declared-loss check reads the arm's loss lists; none are declared here.
+    s.config = SimpleNamespace(losses=None)
     return s
 
 

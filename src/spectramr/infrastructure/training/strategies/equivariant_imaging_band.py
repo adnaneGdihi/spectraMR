@@ -19,7 +19,7 @@ from typing import Any
 import torch
 
 from spectramr.core.metrics.coil_manifold import as_interleaved
-from spectramr.data.transforms.complementary_rep_masking import SUPPORT_MASK_KEY
+from spectramr.data.subject_keys import SUPPORT_MASK_KEY
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
 from spectramr.infrastructure.physics.multicoil_ei_operator import interleaved_to_complex
 from spectramr.infrastructure.training.strategies.mixins.reconstruction import _as_aux_mapping

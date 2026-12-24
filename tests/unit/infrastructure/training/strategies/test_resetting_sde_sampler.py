@@ -48,7 +48,7 @@ def _strategy(**levy: object) -> LevyDenoisingStrategy:
     strat.config = config
     strat.env = SimpleNamespace(generator=_Counting())
     strat.logging_service = None
-    strat._verify_strategy_config = lambda expected_modes: None  # type: ignore[method-assign]
+    strat._verify_strategy_config = lambda: None  # type: ignore[method-assign]
     strat._apply_input_conditioning = lambda image, ctx: image  # type: ignore[method-assign]
     strat._setup_strategy_specific_components()
     return strat
@@ -106,7 +106,7 @@ class TestSchema:
             )
 
     def test_mode_is_routed_to_the_denoiser(self) -> None:
-        path = TrainingStrategyFactory.STRATEGY_CLASS_PATHS["resetting_diffusion"]
+        path = TrainingStrategyFactory.STRATEGY_CLASS_PATHS["levy_diffusion"]
         assert path.endswith("LevyDenoisingStrategy")
         assert SAMPLERS["resetting_sde"] is resetting_sde_sampler
 

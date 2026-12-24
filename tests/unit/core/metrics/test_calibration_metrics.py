@@ -29,12 +29,10 @@ from spectramr.core.metrics.registry import MetricsRegistry, get_metric
         ("classwise_ece", ["cwece", "class_wise_ece"]),
     ],
 )
-def test_registered_with_aliases(name: str, aliases: list[str]) -> None:
+def test_registered_under_the_canonical_name_only(name: str, aliases: list[str]) -> None:
     assert MetricsRegistry.is_registered(name)
-    for alias in aliases:
-        assert MetricsRegistry.is_registered(alias)
-        # alias resolves to the same canonical metric class
-        assert get_metric(alias).__class__ is get_metric(name).__class__
+    for former in aliases:
+        assert not MetricsRegistry.is_registered(former)
 
 
 @pytest.mark.parametrize("name", ["brier_score", "adaptive_ece", "classwise_ece"])

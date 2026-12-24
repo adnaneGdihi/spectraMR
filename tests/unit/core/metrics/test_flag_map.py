@@ -86,10 +86,15 @@ class TestBuilderMap:
 _NAME_FLAG = re.compile(r'"([\w_]+)":\s*"(compute_\w+)"')
 
 
-def _training_loop_map() -> dict[str, str]:
-    from spectramr.pipelines.training_loop import _CSV_METRIC_NAME_MAP
+def _training_loop_delegates() -> bool:
+    """The ``losses.csv`` header asks the producer's resolver instead of mirroring it."""
+    from spectramr.pipelines.training.loop import csv_columns as loop_csv_columns
+    from spectramr.pipelines.training.loop import runner as training_loop
 
-    return dict(_CSV_METRIC_NAME_MAP)
+    src = inspect.getsource(loop_csv_columns._csv_metric_names)
+    return "_extract_metrics_from_config" in src and not hasattr(
+        training_loop, "_CSV_METRIC_NAME_MAP"
+    )
 
 
 def _mixin_map() -> dict[str, str]:
@@ -124,7 +129,7 @@ class TestConsumerMapsDeriveFromSSOT:
     def test_both_consumers_are_the_ssot_map(self):
         ssot = schema_flag_to_metric()
         assert ssot, "the SSOT map is empty — schema introspection broke"
-        assert _training_loop_map() == ssot
+        assert _training_loop_delegates()
         assert _mixin_map() == ssot
 
     def test_coverage_is_complete_against_the_schema(self):
@@ -209,7 +214,10 @@ if __name__ == "__main__":
 
 
 class TestClaudeMdFlagCensusIsCurrent:
-    """CLAUDE.md's metrics-drain section quotes four measured numbers.
+    """The metrics-compute migration skill quotes four measured numbers.
+
+    The section moved out of CLAUDE.md when that file became the global tier; the
+    numbers and their reproducer now live in the skill this test reads.
 
     They drifted: the "flags naming an unregistered metric" figure read 17 while
     the live answer was 21. Nothing could have caught that, because the numbers
@@ -224,7 +232,13 @@ class TestClaudeMdFlagCensusIsCurrent:
     let them drift and it fails with both values.
     """
 
-    _CLAUDE_MD = Path(__file__).resolve().parents[4] / "CLAUDE.md"
+    _CLAUDE_MD = (
+        Path(__file__).resolve().parents[4]
+        / ".claude"
+        / "skills"
+        / "spectramr-metrics-compute-migration"
+        / "SKILL.md"
+    )
 
     @staticmethod
     def _census() -> tuple[int, int, int, int]:
@@ -246,51 +260,29 @@ class TestClaudeMdFlagCensusIsCurrent:
     def test_the_documented_tuple_matches_the_live_census(self) -> None:
         text = self._CLAUDE_MD.read_text()
         match = re.search(r"# -> \((\d+), (\d+), (\d+), (\d+)\)", text)
-        assert match, "CLAUDE.md no longer carries the census reproducer's output"
+        assert match, "the migration skill no longer carries the census reproducer's output"
         documented = tuple(int(g) for g in match.groups())
         assert documented == self._census(), (
-            f"CLAUDE.md says {documented}, the registry says {self._census()}. "
-            "Re-run the snippet in the 'Drain metrics.compute_*' section."
+            f"the skill says {documented}, the registry says {self._census()}. "
+            "Re-run the snippet in its 'Re-measure, never quote' section."
         )
 
-    def test_the_census_is_alias_blind_and_that_is_recorded(self) -> None:
-        """The census counts against ``_metrics``; the runtime asks ``is_registered``.
+    def test_retired_short_flags_raise_naming_the_replacement(self) -> None:
+        """The four short flag spellings are gone; the schema names the registered metric."""
+        from pydantic import ValidationError
 
-        ``is_registered`` also consults the 296-entry ALIAS table, so the census
-        overstates how many flags dangle. ``compute_fwhm``, ``compute_gsr``,
-        ``compute_ndc`` and ``compute_volume_similarity`` each name an alias of a
-        canonical metric: unreachable by the census's arithmetic, perfectly
-        selectable at runtime.
-
-        This is not a bug in the census — it measures *canonical* coverage, which
-        is what the drain-to-``metrics.compute`` migration cares about. It IS a
-        trap for anyone who reads those four numbers as "reachability", so the
-        gap is pinned here rather than left to be rediscovered. Reachability is
-        ``is_registered``; the census is not it.
-        """
         from spectramr.config.schemas.metrics import MetricsConfigSchema
         from spectramr.core.metrics.registry import MetricsRegistry
 
-        flags = [
-            f for f in MetricsConfigSchema.model_fields if f.startswith("compute_")
-        ]
-        canonical_only = {
-            f for f in flags if metric_for_flag(f) not in set(MetricsRegistry._metrics)
-        }
-        alias_aware = {
-            f for f in flags if not MetricsRegistry.is_registered(metric_for_flag(f))
-        }
-        assert alias_aware < canonical_only, (
-            "the two predicates no longer disagree — if the alias table stopped "
-            "covering flag names, this test has lost its subject and the census "
-            "may now be quoted as reachability."
-        )
-        assert canonical_only - alias_aware == {
-            "compute_fwhm",
-            "compute_gsr",
-            "compute_ndc",
-            "compute_volume_similarity",
-        }, "the alias-only reachable set moved; re-check before quoting the census"
+        for old, new in {
+            "compute_fwhm": "compute_spectral_linewidth",
+            "compute_ndc": "compute_ndc_diffusion",
+            "compute_volume_similarity": "compute_volume_consistency",
+        }.items():
+            with pytest.raises(ValidationError, match=new):
+                MetricsConfigSchema(**{old: True})
+            assert new in MetricsConfigSchema.model_fields
+            assert MetricsRegistry.is_registered(metric_for_flag(new)), new
 
     def test_the_prose_numbers_match_the_tuple(self) -> None:
         """The prose and the reproducer must not disagree with each other either.
@@ -301,12 +293,12 @@ class TestClaudeMdFlagCensusIsCurrent:
         text = self._CLAUDE_MD.read_text()
         flags, reg, no_flag, unreg = self._census()
         for value, phrase in (
-            (flags, f"{flags} `compute_*` booleans"),
-            (reg, f"the registry holds {reg} metrics"),
-            (no_flag, f"**{no_flag} of those metrics"),
+            (flags, f"**{flags}** `compute_*` booleans"),
+            (reg, f"the registry holds **{reg}** metrics"),
+            (no_flag, f"**{no_flag} registered metrics have no flag"),
             (unreg, f"**{unreg} flags name a metric"),
         ):
-            assert phrase in text, f"CLAUDE.md prose is stale for {value}: {phrase!r}"
+            assert phrase in text, f"the skill's prose is stale for {value}: {phrase!r}"
 
     def test_the_two_derivations_really_do_disagree(self) -> None:
         """Anti-vacuity: if they agreed, naming the SSOT would be pointless.

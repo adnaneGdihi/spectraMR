@@ -44,3 +44,10 @@ def test_assets_carries_metric_context():
     assert s.assets.coil_maps is not None
     # The residual property still works with assets attached.
     assert s.residual_energy >= 0.0
+
+
+def test_ranking_result_empty_carries_only_the_method() -> None:
+    from spectramr.core.metrics.meta_evaluation.types import RankingResult
+
+    r = RankingResult.empty("ms3")
+    assert (r.method, r.scores, r.ranks, r.diagnostics) == ("ms3", {}, [], {})

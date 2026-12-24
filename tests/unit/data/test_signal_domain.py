@@ -10,7 +10,11 @@ from __future__ import annotations
 
 import pytest
 
-from spectramr.data.signal_domain import KSPACE_DATASET_TYPES, is_kspace_dataset_type
+from spectramr.data.signal_domain import (
+    KSPACE_DATASET_TYPES,
+    is_complex_kspace_input,
+    is_kspace_dataset_type,
+)
 
 
 @pytest.mark.parametrize(
@@ -51,10 +55,17 @@ def test_spec_card_uses_this_and_does_not_keep_its_own_copy() -> None:
     from spectramr.infrastructure.validation import spec_card
 
     source = inspect.getsource(spec_card)
-    assert "is_kspace_dataset_type" in source
+    assert "is_complex_kspace_input" in source
+    assert "IMAGE_DOMAIN_COIL_MODES" not in source, "spec_card re-derived the coil-mode rule inline"
     assert "KSPACE_DATASET_TYPES = {" not in source, (
         "spec_card redeclared the set instead of importing it"
     )
+
+
+def test_the_image_domain_coil_modes_have_one_owner() -> None:
+    from spectramr.data import signal_domain
+
+    assert {"rss_image", "magnitude"} == signal_domain.IMAGE_DOMAIN_COIL_MODES
 
 
 def test_the_set_is_immutable() -> None:
@@ -65,3 +76,34 @@ def test_the_set_is_immutable() -> None:
 def test_phase_contrast_slices_are_kspace() -> None:
     """flow_synthetic's input is multicoil k-space; calling it an image fails the audit's domain check."""
     assert is_kspace_dataset_type("flow_synthetic")
+
+
+@pytest.mark.parametrize(
+    ("dataset_type", "coil_mode", "pending", "expected"),
+    [
+        ("m4raw", "none", False, True),
+        ("m4raw", "rss_image", False, False),
+        ("m4raw", "rss_image", True, True),
+        ("m4raw", "magnitude", False, False),
+        ("m4raw", "svd", False, True),
+        ("m4raw", "sense", False, True),
+        ("fastmri_kspace", "none", False, True),
+        ("kspace", "svd", False, True),
+        ("nifti", "none", False, False),
+        (None, "none", False, False),
+    ],
+)
+def test_complex_kspace_input_follows_coil_collapse(
+    dataset_type, coil_mode, pending, expected
+) -> None:
+    from spectramr.data.signal_domain import is_complex_kspace_input
+
+    got = is_complex_kspace_input(dataset_type, coil_mode, coil_combine_pending=pending)
+    assert got is expected
+
+
+def test_a_declared_kspace_output_serves_kspace_on_a_route_that_is_not_kspace_by_type() -> None:
+    for output in ("kspace", "kspace_complex", "kspace_2ch"):
+        assert is_complex_kspace_input("preprocessed", "none", declared_output=output)
+    assert not is_complex_kspace_input("preprocessed", "none", declared_output="image")
+    assert not is_complex_kspace_input("preprocessed", "rss_image", declared_output="kspace")

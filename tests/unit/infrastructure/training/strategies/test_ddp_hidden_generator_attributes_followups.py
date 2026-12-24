@@ -104,7 +104,8 @@ class _GraphInner(torch.nn.Module):
         super().__init__()
         self.model = _ScoreNet()
 
-    def forward(self, x_t, timesteps=None):
+    def forward(self, x_t, **kwargs):
+        # A bare delegator: only then does the inner model's signature decide (f497d1626b).
         return self.model(x_t)
 
 

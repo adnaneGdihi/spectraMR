@@ -140,21 +140,7 @@ class StructureTensorAttention(nn.Module):
         Args:
             x: Input features of shape (B * num_windows, N, C)
             structure_tensor: Structure tensor of shape (B * num_windows, 6, N)
-                representing the 6 unique components of the 3x3 tensor per voxel.
-
-        forward method for StructureTensorAttention.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            structure_tensor (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+                representing the 6 unique components of the 3x3 tensor per voxel."""
         B_, N, C = x.shape
         qkv = (
             self.qkv(x)
@@ -164,7 +150,6 @@ class StructureTensorAttention(nn.Module):
         q, k, v = qkv[0], qkv[1], qkv[2]  # (B_, H, N, head_dim)
 
         # Standard attention scores
-        attn = (q @ k.transpose(-2, -1)) * self.scale  # (B_, H, N, N)
 
         # Modulate with Structure Tensor
         # S_i has 6 components: Sxx, Syy, Szz, Sxy, Sxz, Syz
@@ -204,11 +189,11 @@ class StructureTensorAttention(nn.Module):
         # Expand for heads: (B_, 1, N, N)
         M_tensor = -torch.abs(self.gamma_param) * dist_sq.unsqueeze(1)
 
-        attn = attn + M_tensor
-        attn = attn.softmax(dim=-1)
+        # Fused softmax(q k^T * scale + M) v: the mask is added before the softmax.
+        x = F.scaled_dot_product_attention(q, k, v, attn_mask=M_tensor.to(q.dtype), scale=self.scale)
 
         # Output projection
-        x = (attn @ v).transpose(1, 2).reshape(B_, N, C)
+        x = x.transpose(1, 2).reshape(B_, N, C)
         x = self.proj(x)
 
         return x
@@ -245,21 +230,7 @@ class StructureTensorTransformerBlock(nn.Module):
         """
         Args:
             x: (B_, N, C) Windowed features
-            S: (B_, 6, N) Windowed structure tensor components
-
-        forward method for StructureTensorTransformerBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            S (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            S: (B_, 6, N) Windowed structure tensor components"""
         x = x + self.attn(self.norm1(x), S)
         x = x + self.mlp(self.norm2(x))
         return x

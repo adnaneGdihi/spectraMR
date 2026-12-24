@@ -15,6 +15,7 @@ import pytest
 from spectramr.infrastructure.physics.dc_settings import (
     DC_SSOT_KEYS,
     SUPPORTED_NOISE_TYPES,
+    declared_dc_knobs,
     inert_dc_knobs,
     reads_knob,
     resolve_effective_dc,
@@ -179,6 +180,15 @@ class TestInertKnobDetection:
         cfg = _config(_dc(method="projection_2d_consistency", weight=0.5))
         assert inert_dc_knobs(cfg) == ()
 
+    def test_declared_knobs_carry_the_read_answer_the_inert_list_filters(self) -> None:
+        """One enumeration: the fate reads every row, the checker only the unread ones."""
+        cfg = _config(_dc(method="hard", weight=0.5, train_noise_level=0.09))
+        assert declared_dc_knobs(cfg) == (
+            ("dc_weight", 0.5, "hard", False),
+            ("train_noise_level", 0.09, "hard", True),
+        )
+        assert [k for k, _, _ in inert_dc_knobs(cfg)] == ["dc_weight"]
+
 
 class TestSupportedNoiseTypes:
     def test_only_gaussian_is_implemented(self) -> None:
@@ -215,3 +225,126 @@ class TestApplyAtPredictIsNotAGeneratorKwarg:
             ),
         )
         assert inert_dc_knobs(cfg) == ()
+
+
+class TestNoiseSigmaSourceKnob:
+    """``noise_sigma_source`` reaches the generator and is read only by the Wiener layers."""
+
+    def test_it_is_forwarded(self) -> None:
+        assert ("dc_noise_sigma_source", "noise_sigma_source") in DC_SSOT_KEYS
+
+    @pytest.mark.parametrize(
+        ("method", "expected"),
+        [
+            ("wiener_gain", True),
+            ("noise_adaptive", True),
+            ("noise_adjusted", True),  # PLANTED: a subclass the generator feeds, once reported inert
+            ("hard", False),
+            ("soft", False),
+        ],
+    )
+    def test_readership(self, method: str, expected: bool) -> None:
+        assert reads_knob(method, "dc_noise_sigma_source") is expected
+
+    def test_committed_under_hard_dc_is_reported_inert(self) -> None:
+        """PLANTED: hard DC weighs no noise level, so a declared source changes nothing."""
+        found = inert_dc_knobs(_config(_dc(method="hard", noise_sigma_source="committed")))
+        assert [k for k, _, _ in found] == ["dc_noise_sigma_source"]
+
+    def test_committed_under_wiener_gain_is_not_reported(self) -> None:
+        assert inert_dc_knobs(_config(_dc(method="wiener_gain", noise_sigma_source="committed"))) == ()
+
+
+@pytest.mark.parametrize("knob", ["train_noise_level", "eval_noise_level", "noise_type"])
+def test_only_hard_dc_reads_the_noise_level_knobs(knob: str) -> None:
+    from spectramr.infrastructure.physics.dc_settings import DCKnobReadership
+
+    assert DCKnobReadership[knob] == frozenset({"hard"})
+
+
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [
+        # PLANTED: predict's raw dict once read as "estimate" through the getattr-only owner.
+        ({"physics": {"data_consistency": {"noise_sigma_source": "committed"}}}, "committed"),
+        ({"model": {"model_kwargs": {"dc_noise_sigma_source": "committed"}}}, "committed"),
+        ({"model": {"model_kwargs": {}}}, "estimate"),
+        (SimpleNamespace(physics=SimpleNamespace(data_consistency=SimpleNamespace(noise_sigma_source="committed"))), "committed"),
+        (SimpleNamespace(model=SimpleNamespace(model_kwargs={"dc_noise_sigma_source": "committed"}), physics=None), "committed"),
+    ],
+)
+def test_noise_sigma_source_reads_mappings_and_settings_alike(config, expected) -> None:
+    from spectramr.infrastructure.physics.dc_settings import noise_sigma_source
+
+    assert noise_sigma_source(config) == expected
+
+
+class TestWhitenedGuardKnobs:
+    """``guard_radius`` is read only by whitened_guard, and the guard refuses what it cannot whiten."""
+
+    def test_guard_radius_is_forwarded_and_read_only_by_the_guard(self) -> None:
+        assert ("dc_guard_radius", "guard_radius") in DC_SSOT_KEYS
+        assert reads_knob("whitened_guard", "dc_guard_radius") is True
+        assert reads_knob("wiener_gain", "dc_guard_radius") is False
+        assert reads_knob("whitened_guard", "dc_noise_sigma_source") is True
+
+    def test_planted_guard_radius_under_wiener_gain_raises(self) -> None:
+        from spectramr.config.schemas.physics import DataConsistencyConfig
+
+        with pytest.raises(ValueError, match="read only by method: whitened_guard"):
+            DataConsistencyConfig(method="wiener_gain", guard_radius=3.0)
+
+    def test_the_guard_radius_reaches_the_generator_kwargs(self) -> None:
+        from spectramr.config.schemas.physics import DataConsistencyConfig
+
+        ok = DataConsistencyConfig(
+            method="whitened_guard", guard_radius=3.0, noise_sigma_source="committed"
+        )
+        assert dict(ssot_pairs(ok))["dc_guard_radius"] == 3.0
+
+
+class TestDefaultsHaveOneOwner:
+    """The ``model_kwargs`` fallbacks are the schema field defaults, read from one place."""
+
+    def test_the_constants_are_the_schema_field_defaults(self) -> None:
+        from spectramr.config.schemas.physics import (
+            DEFAULT_DC_METHOD,
+            DEFAULT_DC_NOISE_SIGMA_SOURCE,
+            DataConsistencyConfig,
+        )
+
+        dc = DataConsistencyConfig()
+        assert dc.method == DEFAULT_DC_METHOD == "hard"
+        assert dc.noise_sigma_source == DEFAULT_DC_NOISE_SIGMA_SOURCE == "estimate"
+
+    def test_an_undeclared_arm_resolves_through_the_owner(self, monkeypatch) -> None:
+        import spectramr.infrastructure.physics.dc_settings as dc_settings
+        from spectramr.infrastructure.physics.dc_settings import noise_sigma_source
+
+        cfg = SimpleNamespace(model=SimpleNamespace(model_kwargs={}), physics=None)
+        assert resolve_effective_dc(cfg).method == "hard"
+        assert noise_sigma_source(cfg) == "estimate"
+        monkeypatch.setattr(dc_settings, "DEFAULT_DC_METHOD", "soft")
+        monkeypatch.setattr(dc_settings, "DEFAULT_DC_NOISE_SIGMA_SOURCE", "committed")
+        assert resolve_effective_dc(cfg).method == "soft"
+        assert noise_sigma_source(cfg) == "committed"
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {},
+        {"dc_method": "soft", "dc_weight": 0.3},
+        {"use_dc": False, "dc_method": "hard"},
+        {"dc_method": "none", "dc_noise_sigma_source": "loader"},
+        {"dc_guard_radius": 2.0, "unrelated": 1},
+    ],
+)
+def test_the_kwargs_entry_is_the_settings_entry_without_a_physics_block(kw) -> None:
+    assert resolve_effective_dc(model_kwargs=kw) == resolve_effective_dc({"model": {"model_kwargs": kw}})
+
+
+@pytest.mark.parametrize("spelling", [None, "none", "off"])
+def test_a_no_dc_spelling_through_the_kwargs_entry_disables_dc(spelling) -> None:
+    resolved = resolve_effective_dc(model_kwargs={"dc_method": spelling, "use_dc": True})
+    assert (resolved.enabled, resolved.method) == (False, None)

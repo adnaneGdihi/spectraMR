@@ -35,6 +35,7 @@ from typing import Any
 import torch
 
 from spectramr.data.hardware_warp_artifacts import write_pose_set
+from spectramr.data.plane.writers.service import WRITER
 from spectramr.infrastructure.physics import repeat_session_registration as rsr
 
 __all__ = [
@@ -200,7 +201,7 @@ def build_pose_set(
                 f"{center.tolist()} by more than {tolerance:g} mm; one pose set is one frame"
             )
         rel = Path("residuals") / f"{pair.stem}.pt"
-        torch.save({"points": reg.points, "residual": reg.residual}, out / rel)
+        WRITER.write_payload(out / rel, {"points": reg.points, "residual": reg.residual})
         records.append(
             {
                 "subject_id": pair.fixed.subject,

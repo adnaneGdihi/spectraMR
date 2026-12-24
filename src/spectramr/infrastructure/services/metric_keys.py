@@ -18,8 +18,6 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
-_CASCADE_SUFFIXES = ("_2x", "_8x", "_32x")
-
 
 def early_stop_monitor_candidates(monitor_key: str) -> list[str]:
     """Ordered candidate ``val_metrics`` keys for a monitored metric.
@@ -31,15 +29,14 @@ def early_stop_monitor_candidates(monitor_key: str) -> list[str]:
     surfaced -- see the ``F-EARLYSTOP-*`` entries in
     ``docs/smoke_audit_20260521_fixes.rst``:
 
-    * **prefix** -- YAMLs use the ``val_`` namespace; the validator may
-      return the bare metric (``psnr``).
+    * **prefix** -- ``val_`` is a namespace in both directions: ``val_psnr`` also
+      reads ``psnr`` and ``psnr`` also reads ``val_psnr``.
     * **loss-alias** -- ``monitor: val_loss`` against a validator emitting
       ``val_recon_loss`` / ``g_total_loss`` / (recon-only) only image
       metrics, where ``val_mse`` is the min-mode-compatible proxy.
-    * **cascade-add** -- cascading-validation arms suffix the metric with
-      the acceleration level (``val_psnr_2x``); bare monitors must gain it.
-    * **cascade-strip** -- the inverse: a monitor carries ``_2x`` while a
-      non-cascading validator emits the bare key.
+
+    A rung or mean suffix is never added or stripped: a monitor names the key the
+    validator emits, so ``val_psnr_2x`` on a bare-key strategy resolves to nothing.
 
     Args:
         monitor_key: The configured metric name.
@@ -55,6 +52,8 @@ def early_stop_monitor_candidates(monitor_key: str) -> list[str]:
 
     if monitor_key.startswith("val_"):
         _add(monitor_key.removeprefix("val_"))
+    else:
+        _add(f"val_{monitor_key}")
     if monitor_key in ("val_loss", "loss"):
         for alias in (
             "val_recon_loss",
@@ -69,19 +68,6 @@ def early_stop_monitor_candidates(monitor_key: str) -> list[str]:
             "mse",
         ):
             _add(alias)
-    # cascade-add: bare monitor -> suffixed metric (prefer easiest level).
-    for suffix in _CASCADE_SUFFIXES:
-        bare = monitor_key.removeprefix("val_") if monitor_key.startswith("val_") else None
-        _add(f"{monitor_key}{suffix}")
-        if bare is not None:
-            _add(f"{bare}{suffix}")
-    # cascade-strip: suffixed monitor -> bare metric.
-    for suffix in _CASCADE_SUFFIXES:
-        if monitor_key.endswith(suffix):
-            stripped = monitor_key[: -len(suffix)]
-            _add(stripped)
-            if stripped.startswith("val_"):
-                _add(stripped.removeprefix("val_"))
     return candidates
 
 

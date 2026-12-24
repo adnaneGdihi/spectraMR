@@ -175,7 +175,7 @@ class AMPMiddleware(TrainingMiddleware):
 
     def __init__(
         self,
-        device_type: str = "cuda",
+        device_type: str,
         dtype: torch.dtype = torch.float16,
         enabled: bool = True,
     ) -> None:
@@ -189,7 +189,7 @@ class AMPMiddleware(TrainingMiddleware):
         self.device_type = device_type
         self.dtype = dtype
         self.enabled = enabled
-        self.scaler = torch.amp.GradScaler() if enabled else None
+        self.scaler = torch.amp.GradScaler(device_type) if enabled else None
 
     def wrap_forward(
         self,

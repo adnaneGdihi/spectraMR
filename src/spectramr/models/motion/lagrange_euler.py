@@ -60,12 +60,6 @@ class LagrangianStream(nn.Module):
         in_channels: int = 2,
         hidden_channels: int = 32,
     ) -> None:
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            hidden_channels (int): Description.
-        """
         super().__init__()
 
         # U-Net style encoder-decoder
@@ -154,12 +148,6 @@ class EulerianStream(nn.Module):
         in_channels: int = 2,
         hidden_channels: int = 32,
     ) -> None:
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            hidden_channels (int): Description.
-        """
         super().__init__()
 
         # Velocity prediction network
@@ -209,11 +197,6 @@ class RegionMask(nn.Module):
     """
 
     def __init__(self, in_channels: int = 2) -> None:
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-        """
         super().__init__()
 
         self.net = nn.Sequential(
@@ -254,12 +237,6 @@ class LagrangeEuler(nn.Module):
         in_channels: int = 2,
         hidden_channels: int = 32,
     ) -> None:
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            hidden_channels (int): Description.
-        """
         super().__init__()
 
         self.lagrange = LagrangianStream(in_channels, hidden_channels)

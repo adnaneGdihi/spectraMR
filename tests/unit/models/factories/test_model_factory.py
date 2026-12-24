@@ -27,9 +27,7 @@ import pytest
 
 from spectramr.core.execution_ledger import (
     ExecutionLedger,
-    SubstitutionClass,
 )
-from spectramr.models.factories.model_factory import _filter_kwargs_to_signature
 
 logger = logging.getLogger(__name__)
 
@@ -55,229 +53,6 @@ class Permissive:
     def __init__(self, in_channels: int, **kwargs):
         self.in_channels = in_channels
         self.kwargs = kwargs
-
-
-def _drops(ledger):
-    return [
-        s for s in ledger.substitutions if s.class_id is SubstitutionClass.DROPPED_UNCONSUMED_KWARG
-    ]
-
-
-def test_accepted_kwargs_pass_through_and_record_nothing():
-    """CONTROL: proves the seam is not simply always recording."""
-    ledger = ExecutionLedger.begin_run()
-    out = _filter_kwargs_to_signature(
-        {"in_channels": 2, "out_channels": 1},
-        Narrow,
-        logger_=logger,
-        site="test",
-    )
-    assert out == {"in_channels": 2, "out_channels": 1}
-    assert _drops(ledger) == []
-
-
-def test_rejected_kwarg_is_dropped_and_recorded_with_its_consumer():
-    """DEFECT: the sampler_steps class (#480)."""
-    ledger = ExecutionLedger.begin_run()
-    out = _filter_kwargs_to_signature(
-        {"in_channels": 2, "sampler_steps": 25},
-        Narrow,
-        logger_=logger,
-        site="model_factory:create_generator",
-    )
-    assert out == {"in_channels": 2}, "the filter must still filter"
-
-    dropped = _drops(ledger)
-    assert [s.path for s in dropped] == ["sampler_steps"]
-    assert dropped[0].requested == 25
-    assert dropped[0].consumer == "Narrow.__init__"
-    assert "sampler_steps" in dropped[0].reason
-
-
-def test_var_keyword_constructor_drops_nothing():
-    """A **kwargs constructor consumes everything, so there is nothing to record.
-
-    This is the case that keeps the flexibility intact: recording a "drop" here
-    would be a false positive, since the value really does arrive.
-    """
-    ledger = ExecutionLedger.begin_run()
-    out = _filter_kwargs_to_signature(
-        {"in_channels": 2, "anything": True},
-        Permissive,
-        logger_=logger,
-        site="test",
-    )
-    assert out == {"in_channels": 2, "anything": True}
-    assert _drops(ledger) == []
-
-
-def test_role_label_distinguishes_the_wrapper_seam():
-    """Three call sites share this helper; the record must say which one fired."""
-    ledger = ExecutionLedger.begin_run()
-    _filter_kwargs_to_signature(
-        {"base_channels": 64},
-        Narrow,
-        logger_=logger,
-        site="model_factory:diffusion_wrapper",
-        role="wrapper",
-    )
-    assert _drops(ledger)[0].consumer == "Narrow wrapper.__init__"
-
-
-def test_none_target_class_is_passed_through_untouched():
-    """A registry miss is the caller's error to report, not this seam's to mask."""
-    ledger = ExecutionLedger.begin_run()
-    out = _filter_kwargs_to_signature({"in_channels": 2}, None, logger_=logger, site="test")
-    assert out == {"in_channels": 2}
-    assert _drops(ledger) == []
-
-
-def test_filtering_is_unchanged_when_no_ledger_is_armed():
-    """Instrumentation must never alter the caller's behaviour.
-
-    Every production path that existed before the ledger must build the same
-    object whether or not anything is watching.
-    """
-    assert ExecutionLedger.recording() is False
-    out = _filter_kwargs_to_signature(
-        {"in_channels": 2, "sampler_steps": 25},
-        Narrow,
-        logger_=logger,
-        site="test",
-    )
-    assert out == {"in_channels": 2}
-
-
-def test_uninspectable_signature_passes_through():
-    """C extensions have no introspectable signature; behaviour is unchanged."""
-    ledger = ExecutionLedger.begin_run()
-    out = _filter_kwargs_to_signature({"anything": 1}, type(len), logger_=logger, site="test")
-    assert out == {"anything": 1}
-    assert _drops(ledger) == []
-
-
-class TestFilterKwargsToSignatureRecording:
-    """The signature filter must leave evidence in every branch it takes.
-
-    Before PR #718 / issue #878 the `**kwargs` branch returned early, so a key
-    a `**kwargs` constructor swallowed produced no record at all -- the same
-    invisibility the DROPPED_UNCONSUMED_KWARG class was introduced to break
-    after `validation.sampler_steps` silently died (#480).
-    """
-
-    @staticmethod
-    def _filter(mapped, cls, **kw):
-        import logging
-
-        from spectramr.models.factories.model_factory import (
-            _filter_kwargs_to_signature,
-        )
-
-        return _filter_kwargs_to_signature(
-            mapped, cls, logger_=logging.getLogger(__name__), site="test", **kw
-        )
-
-    def test_named_param_class_drops_and_records_the_surplus(self):
-        from spectramr.core.execution_ledger import ExecutionLedger, SubstitutionClass
-
-        class _Named:
-            def __init__(self, alpha: float = 1.0):
-                pass
-
-        ledger = ExecutionLedger.begin_run(source="test")
-        out = self._filter({"alpha": 2.0, "nowhere": 7}, _Named)
-
-        assert out == {"alpha": 2.0}, "the unroutable key must be dropped"
-        dropped = [
-            s.path
-            for s in ledger.substitutions
-            if s.class_id is SubstitutionClass.DROPPED_UNCONSUMED_KWARG
-        ]
-        assert dropped == ["nowhere"]
-
-    def test_var_kwargs_class_records_untyped_acceptance_instead_of_silence(self):
-        """A **kwargs ctor drops nothing, so the old code recorded nothing."""
-        from spectramr.core.execution_ledger import ExecutionLedger, SubstitutionClass
-
-        class _Swallows:
-            def __init__(self, alpha: float = 1.0, **kwargs):
-                pass
-
-        ledger = ExecutionLedger.begin_run(source="test")
-        out = self._filter(
-            {"alpha": 2.0, "nowhere": 7},
-            _Swallows,
-            declared=frozenset({"alpha", "nowhere"}),
-        )
-
-        assert out == {"alpha": 2.0, "nowhere": 7}, "a **kwargs ctor drops nothing"
-        untyped = [
-            s.path
-            for s in ledger.substitutions
-            if s.class_id is SubstitutionClass.EXTRA_ALLOW_UNTYPED
-        ]
-        assert untyped == ["nowhere"]
-
-    def test_opportunistically_forwarded_keys_are_not_recorded(self):
-        """`GeneratorBuilder` forwards every top-level `model.*` field on spec.
-
-        Recording those would bury the author-declared `model_kwargs` entries
-        that are the actual signal under one record per schema field per arm.
-        """
-        from spectramr.core.execution_ledger import ExecutionLedger, SubstitutionClass
-
-        class _Swallows:
-            def __init__(self, alpha: float = 1.0, **kwargs):
-                pass
-
-        ledger = ExecutionLedger.begin_run(source="test")
-        self._filter(
-            {"alpha": 2.0, "forwarded": 7},
-            _Swallows,
-            declared=frozenset({"alpha"}),  # `forwarded` was NOT author-written
-        )
-
-        assert not [
-            s
-            for s in ledger.substitutions
-            if s.class_id is SubstitutionClass.EXTRA_ALLOW_UNTYPED
-        ]
-
-    def test_declared_none_records_nothing_in_the_var_kwargs_branch(self):
-        """Every pre-existing caller passes no `declared`; they stay silent."""
-        from spectramr.core.execution_ledger import ExecutionLedger, SubstitutionClass
-
-        class _Swallows:
-            def __init__(self, **kwargs):
-                pass
-
-        ledger = ExecutionLedger.begin_run(source="test")
-        self._filter({"anything": 1}, _Swallows)
-
-        assert not [
-            s
-            for s in ledger.substitutions
-            if s.class_id is SubstitutionClass.EXTRA_ALLOW_UNTYPED
-        ]
-
-    def test_class_with_no_owned_init_passes_through_unfiltered(self):
-        """nn.Module reports `(*args, **kwargs)`; the contract reports no owner.
-
-        Both pass through -- but for different reasons, and the contract's is
-        the correct one. This is the PR #718 bug class.
-        """
-        import torch.nn as nn
-
-        class _InheritsInit(nn.Module):
-            pass
-
-        out = self._filter({"anything": 1}, _InheritsInit)
-        assert out == {"anything": 1}
-
-
-# ---------------------------------------------------------------------------
-# create_model -- the config-sniffing convenience layer being retired
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.filterwarnings(
@@ -312,58 +87,11 @@ class TestCreateModelIsReachableAndFullConfigOnly:
             "module-level logger every one of them is a NameError."
         )
 
-    def test_create_model_rejects_a_bare_model_schema(self) -> None:
-        """The retired branch B: a bare schema must now fail loud.
+class TestTheCanonicalPathDoesNotWarn:
+    """Constructing a factory and ``create_generator`` raise no DeprecationWarning.
 
-        Passing ``config.model`` used to select a degraded branch that resolved
-        a strict subset of the builder's kwargs -- no ``acceleration_config``,
-        no ``kspace_log_scaled``, no ``ModelConfigSchema`` sweep. Nothing warned;
-        the model was simply built wrong.
-        """
-        from spectramr.config.schemas.model import ModelConfigSchema
-        from spectramr.models.factories.model_factory import get_model_factory
-
-        factory = get_model_factory()
-        with pytest.raises(TypeError) as excinfo:
-            factory.create_model(ModelConfigSchema(model_type="unet"))
-
-        message = str(excinfo.value)
-        assert "ModelBuilder" in message, (
-            "the error must name the replacement that takes responsibility, "
-            "not merely reject the input"
-        )
-
-    def test_bare_schema_rejection_is_not_a_nameerror(self) -> None:
-        """Sensitivity pair: the raise must be the *intended* one.
-
-        On unfixed code this method raises ``NameError`` for every input, so a
-        bare ``pytest.raises(Exception)`` would pass against the defect.
-        """
-        from spectramr.config.schemas.model import ModelConfigSchema
-        from spectramr.models.factories.model_factory import get_model_factory
-
-        factory = get_model_factory()
-        try:
-            factory.create_model(ModelConfigSchema(model_type="unet"))
-        except NameError as exc:  # pragma: no cover - fails loudly if it fires
-            pytest.fail(f"create_model is still unreachable: {exc}")
-        except TypeError:
-            pass
-
-
-class TestDeprecationSitsOnTheRetiredSurface:
-    """The deprecation must fire on ``create_model`` and nothing else.
-
-    It used to fire in ``ModelFactory.__init__``, i.e. on *every* construction
-    -- including ``GeneratorBuilder.build()``, the canonical path. That forced
-    the builder to wrap its own import in ``catch_warnings`` and mute it, which
-    is the failure mode this class pins against: a warning the correct path has
-    to silence stops being a signal. It also made enforcement caller-dependent,
-    because ``pyproject.toml`` promotes ``error::DeprecationWarning:spectramr.*``
-    while ``stacklevel=2`` attributes the warning to whoever called.
-
-    Sensitivity pairs throughout: the retired surface must warn, and the
-    primitives the canonical path depends on must not.
+    ``GeneratorBuilder.build()`` reaches both; ``pyproject.toml`` promotes
+    ``error::DeprecationWarning:spectramr.*``, so a warning here would fail every build.
     """
 
     @staticmethod
@@ -403,33 +131,6 @@ class TestDeprecationSitsOnTheRetiredSurface:
             )
             == []
         )
-
-    def test_create_model_warns(self) -> None:
-        """The retired surface, and the only one that may warn."""
-        from spectramr.config.schemas.model import ModelConfigSchema
-        from spectramr.models.factories.model_factory import ModelFactory
-
-        factory = ModelFactory()
-        found = self._deprecations(
-            lambda: factory.create_model(ModelConfigSchema(model_type="unet"))
-        )
-        assert len(found) == 1, f"expected exactly one deprecation, got {found}"
-
-    def test_the_warning_names_its_replacement(self) -> None:
-        """A deprecation that does not say what to use instead is a dead end.
-
-        CLAUDE.md's standing constraint on retirement is that something else
-        must take responsibility; the message is where the caller learns what.
-        """
-        from spectramr.config.schemas.model import ModelConfigSchema
-        from spectramr.models.factories.model_factory import ModelFactory
-
-        factory = ModelFactory()
-        (found,) = self._deprecations(
-            lambda: factory.create_model(ModelConfigSchema(model_type="unet"))
-        )
-        assert "ModelBuilder" in str(found.message)
-
 
 class TestCreateClassmethod:
     """``ModelFactory.create`` raised ``TypeError`` on every call (#1511).
@@ -701,36 +402,6 @@ def test_enhanced_deep_unet_builds_the_configurable_unet():
     assert model.config.use_dense_skip and model.config.dropout == 0.1
 
 
-def test_strict_target_raises_on_a_declared_key_it_cannot_accept():
-    """register_model(strict_kwargs=True): a declared model_kwargs key must not vanish."""
-    from spectramr.models.errors import ModelCreationError
-
-    ExecutionLedger.begin_run()
-    with pytest.raises(ModelCreationError, match="sampler_steps"):
-        _filter_kwargs_to_signature(
-            {"in_channels": 2, "sampler_steps": 25},
-            Narrow,
-            logger_=logger,
-            site="test",
-            declared=frozenset({"sampler_steps"}),
-            strict=True,
-        )
-
-
-def test_strict_target_ignores_undeclared_forwarded_fields():
-    """Top-level model.* fields are forwarded opportunistically; they must not raise."""
-    ExecutionLedger.begin_run()
-    out = _filter_kwargs_to_signature(
-        {"in_channels": 2, "dropout": 0.1},
-        Narrow,
-        logger_=logger,
-        site="test",
-        declared=frozenset({"in_channels"}),
-        strict=True,
-    )
-    assert out == {"in_channels": 2}
-
-
 def test_pimn_kwargs_are_not_silently_filtered() -> None:
     """experiment_41 declared ``hidden_channels`` and the mapper dropped it without a
     word. PIMN takes no such parameter, so the key must reach the build and be refused."""
@@ -827,3 +498,180 @@ class TestDeclaredKeysReachAWrapperThatNamesThem:
             "stub_plain", in_channels=1, out_channels=1, _declared_keys=frozenset({"k"}), k=1
         )
         assert "_declared_keys" not in model.seen
+
+
+def _registry_factory_disagreements(
+    registry: dict, generators: dict, discriminators: dict
+) -> dict[str, str]:
+    """Every name on which MODEL_REGISTRY and the factory buckets do not say the same thing."""
+    out: dict[str, str] = {}
+    for name in sorted(set(registry) | set(generators) | set(discriminators)):
+        entry = registry.get(name)
+        if name in generators and name in discriminators:
+            out[name] = "in both factory buckets"
+            continue
+        built = discriminators.get(name, generators.get(name))
+        role = "discriminator" if name in discriminators else "generator"
+        if entry is None:
+            out[name] = f"factory builds {built.__qualname__}; MODEL_REGISTRY has no entry"
+        elif built is None:
+            out[name] = "in MODEL_REGISTRY; the factory cannot build it"
+        elif entry["class"] is not built:
+            out[name] = f"factory builds {built.__qualname__}; registry says {entry['class'].__qualname__}"
+        elif entry.get("role", "generator") != role:
+            out[name] = f"registry role {entry.get('role')!r}; factory bucket {role!r}"
+    return out
+
+
+@pytest.fixture(scope="module")
+def buckets():
+    from spectramr.models.factories.model_factory import ModelFactory
+    from spectramr.models.registry import MODEL_REGISTRY
+
+    registry = ModelFactory()._registry
+    return MODEL_REGISTRY, registry._generators, registry._discriminators
+
+
+class TestModelRegistryIsTheOneTable:
+    """MODEL_REGISTRY names exactly the class the factory builds, for every name.
+
+    The factory once overwrote its copy of MODEL_REGISTRY with ~250 hand-written
+    ``register_generator`` calls, so 21 names built one class while ``get_model_class``,
+    the capability declarations and the audit described another, and 11 names existed
+    only in the factory. Resolution only: nothing here builds a model.
+    """
+
+    #: The one name still bound by hand: its class lives in ``application/``, which the
+    #: model registry walk may not import. A ratchet -- it may only shrink.
+    KNOWN_SPLIT = frozenset({"pggs_pipeline"})
+
+    def test_every_name_resolves_to_the_class_the_factory_builds(self, buckets):
+        disagreements = _registry_factory_disagreements(*buckets)
+        new = {n: why for n, why in disagreements.items() if n not in self.KNOWN_SPLIT}
+        assert not new, new
+        fixed = self.KNOWN_SPLIT - set(disagreements)
+        assert not fixed, f"{sorted(fixed)} now agree: drop them from KNOWN_SPLIT"
+
+    def test_a_cold_factory_populates_the_registry_it_copies(self):
+        """Without the populate call a factory built first held only what happened to be imported."""
+        import subprocess
+        import sys
+
+        code = (
+            "from spectramr.models.factories.model_factory import ModelFactory;"
+            "r = ModelFactory()._registry;"
+            "print(all(n in r._generators for n in ('vqvae', 'kan', 'swin', 'configurable_unet')),"
+            " 'patchgan' in r._discriminators)"
+        )
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+        assert out.stdout.split() == ["True", "True"], out.stderr[-2000:]
+
+    # Planted violations: each shape the agreement can break in must turn the check red.
+
+    def test_a_factory_class_differing_from_the_registry_is_reported(self, buckets):
+        from spectramr.models.factories.model_factory import ModelFactory
+
+        factory = ModelFactory()
+        factory.register_generator("unet", Narrow)
+        registry, gens, discs = buckets[0], factory._registry._generators, factory._registry._discriminators
+        assert "unet" in _registry_factory_disagreements(registry, gens, discs)
+
+    def test_a_registry_entry_pointing_at_another_class_is_reported(self, buckets):
+        registry, gens, discs = buckets
+        planted = {**registry, "unet": {**registry["unet"], "class": Narrow}}
+        assert set(_registry_factory_disagreements(planted, gens, discs)) == self.KNOWN_SPLIT | {"unet"}
+
+    def test_a_factory_only_name_is_reported(self, buckets):
+        registry, gens, discs = buckets
+        found = _registry_factory_disagreements(registry, {**gens, "planted_only": Narrow}, discs)
+        assert "planted_only" in found
+
+    def test_a_registry_only_name_is_reported(self, buckets):
+        registry, gens, discs = buckets
+        planted = {**registry, "planted_only": {"class": Narrow, "role": "generator"}}
+        assert "planted_only" in _registry_factory_disagreements(planted, gens, discs)
+
+    def test_a_discriminator_in_the_generator_bucket_is_reported(self, buckets):
+        registry, gens, discs = buckets
+        cls = discs["patchgan"]
+        moved = {k: v for k, v in discs.items() if k != "patchgan"}
+        found = _registry_factory_disagreements(registry, {**gens, "patchgan": cls}, moved)
+        assert "role" in found["patchgan"]
+
+    def test_a_name_in_both_buckets_is_reported(self, buckets):
+        registry, gens, discs = buckets
+        found = _registry_factory_disagreements(registry, {**gens, "patchgan": discs["patchgan"]}, discs)
+        assert found["patchgan"] == "in both factory buckets"
+
+    def test_a_model_registered_after_the_factory_is_cached_resolves(self, monkeypatch):
+        """The factory used to copy MODEL_REGISTRY once, hiding later plugin registrations."""
+        from spectramr.models.factories.model_factory import get_model_factory
+        from spectramr.models.registry import MODEL_REGISTRY
+
+        factory = get_model_factory()
+        assert get_model_factory() is factory
+        monkeypatch.setitem(MODEL_REGISTRY, "late_stub", {"class": Narrow, "role": "generator"})
+        monkeypatch.setitem(MODEL_REGISTRY, "late_critic", {"class": Narrow, "role": "discriminator"})
+        registry = factory._registry
+        assert registry.get_generator_class("late_stub") is Narrow
+        assert registry.get_discriminator_class("late_critic") is Narrow
+        assert not registry.has_generator("late_critic")
+        assert "late_stub" in factory.get_available_types()["generators"]
+
+
+
+
+class TestInjectedKeysReachOnlyTheConstructorsThatTakeThem:
+    """``in_channels``, ``out_channels`` and the swept ``model.*`` fields are injected only where taken."""
+
+    class _Named:
+        def __init__(self, in_channels: int = 1, features: int = 8) -> None:
+            pass
+
+    class _VarKw:
+        def __init__(self, in_channels: int = 1, **kwargs: object) -> None:
+            pass
+
+    class _Forwarder:
+        def __init__(self, **kwargs: object) -> None:
+            self.inner = dict(kwargs)
+
+    @staticmethod
+    def _drop(cls, mapped, declared=frozenset()):
+        from types import SimpleNamespace
+
+        from spectramr.models.factories.model_factory import ModelCreator, ParameterMapper
+
+        stub = SimpleNamespace(_parameter_mapper=ParameterMapper())
+        return ModelCreator._drop_undeclared_injections(stub, "fake", cls, mapped, frozenset(declared))
+
+    def test_an_injected_key_the_constructor_does_not_name_is_dropped(self) -> None:
+        kept = self._drop(self._Named, {"in_channels": 2, "out_channels": 1, "features": 4})
+        assert kept == {"in_channels": 2, "features": 4}
+
+    def test_an_authored_key_always_passes_so_the_constructor_raises_on_it(self) -> None:
+        kept = self._drop(self._Named, {"in_channels": 2, "time_dim": 2}, {"time_dim"})
+        assert kept == {"in_channels": 2, "time_dim": 2}
+
+    def test_a_class_that_only_swallows_kwargs_is_not_given_the_swept_fields(self) -> None:
+        kept = self._drop(self._VarKw, {"in_channels": 2, "depth": 3})
+        assert kept == {"in_channels": 2}
+
+    def test_a_class_that_forwards_its_kwargs_receives_everything(self) -> None:
+        mapped = {"in_channels": 2, "depth": 3}
+        assert self._drop(self._Forwarder, mapped) == mapped
+
+
+def test_the_module_does_not_advertise_alias_resolution_or_fallbacks() -> None:
+    """It resolves no aliases and wires no fallback; registries own name resolution."""
+    import spectramr.models.factories.model_factory as mf
+
+    doc = (mf.__doc__ or "").lower()
+    assert "alias" not in doc and "fallback" not in doc
+
+
+def test_create_diffusion_model_requires_explicit_device():
+    from spectramr.models.factories.model_factory import ModelFactory
+
+    with pytest.raises(TypeError):
+        ModelFactory().create_diffusion_model("standard_unet_diffusion")

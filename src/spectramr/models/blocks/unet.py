@@ -16,12 +16,6 @@ class Down(nn.Module):
     """Downsampling block - maxpool followed by DoubleConv."""
 
     def __init__(self, in_channels: int, out_channels: int):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-        """
         super().__init__()
         self.maxpool_conv = nn.Sequential(
             nn.MaxPool2d(2),
@@ -29,25 +23,6 @@ class Down(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for Down.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.maxpool_conv(x)
 
 
@@ -55,13 +30,6 @@ class Up(nn.Module):
     """Upsampling block - upsample then DoubleConv with skip concat."""
 
     def __init__(self, in_channels: int, out_channels: int, bilinear: bool = True):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            bilinear (bool): Description.
-        """
         super().__init__()
 
         if bilinear:
@@ -77,27 +45,6 @@ class Up(nn.Module):
             self.conv = DoubleConv(in_channels, out_channels)
 
     def forward(self, x1: torch.Tensor, x2: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x1 (torch.Tensor): Description.
-            x2 (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for Up.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x1 (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            x2 (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x1 = self.up(x1)
 
         # Optimization: Center Crop x2 to match x1 (Zero-Copy View)
@@ -121,37 +68,11 @@ class OutConv(nn.Module):
         out_channels: int,
         activation: nn.Module | None = None,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            activation (Optional[nn.Module]): Description.
-        """
         super().__init__()
         self.conv = nn.Conv2d(in_channels, out_channels, kernel_size=1)
         self.activation = activation or nn.Identity()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for OutConv.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.activation(self.conv(x))
 
 
@@ -159,12 +80,6 @@ class Down3D(nn.Module):
     """3D Downsampling block - maxpool followed by DoubleConv3D."""
 
     def __init__(self, in_channels: int, out_channels: int):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-        """
         super().__init__()
         self.maxpool_conv = nn.Sequential(
             nn.MaxPool3d(2),
@@ -172,25 +87,6 @@ class Down3D(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for Down3D.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.maxpool_conv(x)
 
 
@@ -198,13 +94,6 @@ class Up3D(nn.Module):
     """3D Upsampling block - upsample then DoubleConv3D with skip concat."""
 
     def __init__(self, in_channels: int, out_channels: int, trilinear: bool = True):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            trilinear (bool): Description.
-        """
         super().__init__()
 
         if trilinear:
@@ -220,27 +109,6 @@ class Up3D(nn.Module):
             self.conv = DoubleConv3D(in_channels, out_channels)
 
     def forward(self, x1: torch.Tensor, x2: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x1 (torch.Tensor): Description.
-            x2 (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for Up3D.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x1 (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            x2 (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x1 = self.up(x1)
         diffZ = x2.size()[2] - x1.size()[2]
         diffY = x2.size()[3] - x1.size()[3]
@@ -270,37 +138,11 @@ class OutConv3D(nn.Module):
         out_channels: int,
         activation: nn.Module | None = None,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            activation (Optional[nn.Module]): Description.
-        """
         super().__init__()
         self.conv = nn.Conv3d(in_channels, out_channels, kernel_size=1)
         self.activation = activation or nn.Identity()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for OutConv3D.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.activation(self.conv(x))
 
 

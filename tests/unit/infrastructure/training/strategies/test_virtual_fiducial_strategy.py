@@ -258,7 +258,7 @@ def test_conditioner_film_on_input_is_identity_at_init():
 # symmetric to the target IFFT already present in ``validation_step``.
 # ---------------------------------------------------------------------------
 
-from spectramr.infrastructure.physics.fft_ops import FFTTransformer  # noqa: E402
+from spectramr.infrastructure.physics.fft_ops import fft2c  # noqa: E402
 
 
 def test_kspace_prediction_is_ifft_to_image_before_visual():
@@ -270,7 +270,7 @@ def test_kspace_prediction_is_ifft_to_image_before_visual():
     device = torch.device("cpu")
     image = torch.zeros(1, 1, 16, 16, dtype=torch.complex64)
     image[0, 0, 8, 8] = 1.0
-    ksp = FFTTransformer(device=device).fft2c(image)
+    ksp = fft2c(image)
 
     out = _VF._to_image_domain(ksp, "kspace", device)
 
@@ -565,7 +565,7 @@ def test_the_twin_docstring_does_not_claim_a_gate_it_does_not_own() -> None:
 # scores them so the headline qMRI claim is actually tested (not image-recon
 # only). These pin the seam end-to-end without the heavyweight training stack.
 
-from spectramr.infrastructure.physics.digital_twin_simulator import (  # noqa: E402
+from spectramr.infrastructure.physics.digital_twin.image_geometry import (  # noqa: E402
     simulate_b0_geometric_distortion,
 )
 
@@ -728,7 +728,7 @@ def test_the_twin_snapshot_is_emitted_unconditionally() -> None:
 
 def _ood_vfs(rng):
     """A bare VFS on a real twin (4x in distribution) with an identity generator."""
-    from spectramr.infrastructure.physics.digital_twin_simulator import DigitalTwinSimulator
+    from spectramr.infrastructure.physics.digital_twin.simulator import DigitalTwinSimulator
 
     class _Probe(ConcreteVirtualFiducialStrategy):
         validation_metrics_computer = None  # the base property needs a validation block
@@ -744,6 +744,8 @@ def _ood_vfs(rng):
         snr_range=(100.0, 100.0),
         enable_undersampling=True,
         acceleration=4.0,
+        mask_axis="phase",
+        phase_encode_axis=-2,
     )
     s.config = SimpleNamespace(
         model=SimpleNamespace(conditioning=ConditioningConfig(), target_domain="image"),
@@ -760,7 +762,7 @@ def test_ood_readout_scores_every_rung_on_the_real_twin_and_restores_it() -> Non
         ood_accelerations,
     )
 
-    strat = _ood_vfs([16.0, 32.0])
+    strat = _ood_vfs([8.0, 16.0])  # 32 lines cap the twin at 16x
     target = torch.complex(torch.randn(2, 1, 32, 32), torch.randn(2, 1, 32, 32))
     with torch.no_grad():
         scored = strat._score_at_current_twin(target, None, cache_visuals=True)
@@ -771,7 +773,7 @@ def test_ood_readout_scores_every_rung_on_the_real_twin_and_restores_it() -> Non
         )
     assert set(scored) == {"val_psnr"} and torch.isfinite(torch.tensor(scored["val_psnr"]))
     assert strat._last_visual_pred is not None  # the in-distribution pass caches visuals
-    assert set(out) == {"val_ood_16x_psnr", "val_ood_32x_psnr", "val_ood_accelerations"}
+    assert set(out) == {"val_ood_8x_psnr", "val_ood_16x_psnr", "val_ood_accelerations"}
     assert out["val_ood_accelerations"] == 2.0
     assert all(torch.isfinite(torch.tensor(v)) for v in out.values())
     assert strat.simulator.acceleration == 4.0 and strat.simulator.enable_undersampling is True
@@ -794,7 +796,7 @@ def test_validation_step_scores_the_field_before_the_ood_rungs() -> None:
     """The field self-consistency reads the twin's LAST fields: it must run before the rungs."""
     import inspect
 
-    src = inspect.getsource(ConcreteVirtualFiducialStrategy.validation_step)
+    src = inspect.getsource(ConcreteVirtualFiducialStrategy._validation_step_body)
     assert src.index("self._score_field(") < src.index("ood_acceleration_readout(")
 
 
@@ -888,7 +890,7 @@ def test_train_metrics_score_phase_metrics_on_the_complex_pair_at_the_live_step(
     )
     image = torch.zeros(1, 1, 32, 32, dtype=torch.complex64)
     image[0, 0, 8:24, 8:24] = 0.5 + 0.5j
-    ksp = FFTTransformer(device=torch.device("cpu")).fft2c(image)
+    ksp = fft2c(image)
 
     out = strategy._train_metrics(ksp, image)
     assert set(out) == {"train_psnr", "train_complex_hfen", "train_phase_mse"}
@@ -927,9 +929,10 @@ def _vfs_from_arm(name: str, monkeypatch) -> ConcreteVirtualFiducialStrategy:
     return s
 
 
-def test_validation_scores_the_severity_arm_at_every_held_out_multiplier(monkeypatch) -> None:
+def test_the_held_out_pass_scores_the_severity_arm_at_every_multiplier(monkeypatch) -> None:
+    from spectramr.infrastructure.training.held_out_pass import HeldOutPass
+
     s = _vfs_from_arm("exp_vf_severity_prompt_conditioning_v1", monkeypatch)
-    assert s._heldout_severities == (1.5, 2.0, 3.0)
     sim = s.simulator
     base = (sim._motion_severity, sim.b0_strength, sim.b1_strength)
 
@@ -943,9 +946,18 @@ def test_validation_scores_the_severity_arm_at_every_held_out_multiplier(monkeyp
 
     monkeypatch.setattr(type(s), "_severity_vector", staticmethod(spy))
     target = torch.randn(1, 8, *sim.im_size)
-    with torch.no_grad():
-        out = s.validation_step(target, target)
+    runner = HeldOutPass.for_strategy(s, torch.device("cpu"))
+    assert runner is not None and runner.levels == (1.5, 2.0, 3.0)
 
+    def step():
+        return s.validation_step(target, target, batch_idx=0)
+
+    with torch.no_grad():
+        id_rng = runner.rng_state()
+        ident = step()
+        out = runner.run(step, ident, id_rng)
+
+    assert not any("heldout" in k for k in ident)
     for k in ("1.5", "2", "3"):
         assert f"val_psnr_heldout_x{k}" in out
     assert out["val_heldout_severities"] == 3.0
@@ -959,10 +971,274 @@ def test_validation_scores_the_severity_arm_at_every_held_out_multiplier(monkeyp
     assert (sim._motion_severity, sim.b0_strength, sim.b1_strength) == base
 
 
-def test_a_held_out_multiplier_inside_the_training_range_is_rejected() -> None:
-    s = _VFS.__new__(_VFS)
-    gates = SimpleNamespace(held_out_severity_eval=True, held_out_severity_grid=[0.5])
-    s.config = SimpleNamespace(validation=SimpleNamespace(gates=gates))
+def test_an_inert_operator_is_refused_on_the_real_severity_arm(monkeypatch) -> None:
+    from spectramr.infrastructure.training.held_out_pass import HeldOutIdentityError, HeldOutPass
+
+    s = _vfs_from_arm("exp_vf_severity_prompt_conditioning_v1", monkeypatch)
+    monkeypatch.setattr(type(s), "held_out_level", lambda self, kind, level: contextlib.nullcontext())
+    target = torch.randn(1, 8, *s.simulator.im_size)
+    runner = HeldOutPass.for_strategy(s, torch.device("cpu"))
+
+    def step():
+        return s.validation_step(target, target, batch_idx=0)
+
+    with torch.no_grad():
+        id_rng = runner.rng_state()
+        ident = step()
+        runner.run(step, ident, id_rng)
+    with pytest.raises(HeldOutIdentityError):
+        runner.refuse_inert(runner.counts())
+
+
+def test_a_held_out_multiplier_inside_the_training_range_is_refused() -> None:
+    from spectramr.config.schemas.physics import DigitalTwinConfig
+    from spectramr.infrastructure.training.utils.held_out_severity import held_out_blocker
+
+    gates = SimpleNamespace(
+        held_out_severity_eval=True,
+        held_out_severity_grid=[0.5],
+        held_out_accelerations=None,
+        held_out_severity_axes=None,
+    )
+    config = SimpleNamespace(
+        validation=SimpleNamespace(gates=gates),
+        physics=SimpleNamespace(digital_twin=DigitalTwinConfig(enabled=True, enable_motion=True)),
+    )
+    found = held_out_blocker(_VFS, config)
+    assert found is not None and "must exceed 1" in found
+
+
+def test_validation_scores_the_same_batch_identically_and_keeps_the_training_rng() -> None:
+    """The twin's draws are pinned per batch: two passes agree, and the caller's RNG is untouched."""
+    from spectramr.core.metrics.computer import ValidationMetricsComputer
+    from spectramr.core.metrics.types import ValidationMetricsConfig
+
+    strat = _ood_vfs([])
+    strat.validation_metrics_computer = ValidationMetricsComputer(
+        ValidationMetricsConfig.from_dict({"metrics": ["psnr"]}), device="cpu"
+    )
+    from spectramr.infrastructure.training.strategies.validation_rng import (
+        fixed_validation_draws,
+    )
+
+    target = torch.complex(torch.rand(1, 1, 32, 32), torch.rand(1, 1, 32, 32))
+    torch.manual_seed(7)
+    before = torch.get_rng_state()
+    with fixed_validation_draws(torch.device("cpu"), 3):
+        first = strat._score_at_current_twin(target, None, cache_visuals=False)
+    with fixed_validation_draws(torch.device("cpu"), 3):
+        second = strat._score_at_current_twin(target, None, cache_visuals=False)
+    assert first["val_psnr"] == second["val_psnr"]
+    assert torch.equal(torch.get_rng_state(), before)
+
+
+def test_the_loss_converts_a_kspace_target_itself_and_says_so() -> None:
+    def cfg(dataset_type):
+        return SimpleNamespace(data=SimpleNamespace(dataset_type=dataset_type))
+
+    assert ConcreteVirtualFiducialStrategy.converts_loader_target(cfg("kspace"))
+    assert not ConcreteVirtualFiducialStrategy.converts_loader_target(cfg("bart_kspace"))
+
+    def image_mode():
+        return SimpleNamespace(
+            data=SimpleNamespace(
+                dataset_type="kspace", coils=SimpleNamespace(processing_mode="rss_image")
+            )
+        )
+
+    assert not ConcreteVirtualFiducialStrategy.converts_loader_target(image_mode())
+
+
+def test_validation_grades_the_chained_target_and_chains_it_once() -> None:
+    """Where the chain is the only conversion, validation grades what training fits."""
+    s = _bare_vfs(_PlainModel())
     s.device = torch.device("cpu")
-    with pytest.raises(ValueError, match="must exceed 1"):
-        s._setup_strategy_specific_components()
+    s.adapter_chains = {"pre_loss_target": [lambda x: x + 1.0]}
+    seen = []
+    s._validation_step_body = lambda _i, target, **kw: seen.append((target, kw)) or {}
+    raw = torch.zeros(1, 2, 4, 4)
+
+    s.validation_step(raw, raw, batch_idx=0)
+
+    torch.testing.assert_close(seen[0][0], raw + 1.0)
+    assert len(seen) == 1
+
+
+# ── Losses come from LossBuilder (env.losses) and the shared weight resolver ──────────
+
+
+def test_the_arm_trains_the_builder_instances_at_the_shared_weight(monkeypatch) -> None:
+    """``create_loss(name)`` + the raw entry weight skipped kwargs, warm-up and loss_schedule."""
+    from spectramr.infrastructure.training.builders.loss_builder import LossBuilder
+
+    s = _vfs_from_arm("experiment_vf_method_b_hyper_mamba_v2", monkeypatch)
+    built = LossBuilder(s.config, torch.device("cpu")).build_reconstruction_losses().build()
+    s.env.losses = built
+
+    s.loop_state = SimpleNamespace(iteration=0, loss_weight_overrides={})
+    # The arm declares ``warmup_losses: []``, so its l1 trains from step 0.
+    assert s._weighted_loss_specs() == [("l1", built["l1"], 10.0, "image")]
+    s.loop_state = SimpleNamespace(iteration=2000, loss_weight_overrides={})
+    assert s._weighted_loss_specs() == [("l1", built["l1"], 10.0, "image")]
+    s.loop_state = SimpleNamespace(iteration=2000, loss_weight_overrides={"l1": 2.0})
+    assert s._weighted_loss_specs()[0][2] == 2.0
+
+
+def _losses(output_domain: str = "image", **entry) -> SimpleNamespace:
+    from spectramr.config.schemas.loss import LossComponentConfig
+
+    return SimpleNamespace(
+        losses=SimpleNamespace(
+            image_losses=[LossComponentConfig(name="l1", weight=1.0, **entry)],
+            kspace_losses=[],
+            complex_losses=[],
+            policy=SimpleNamespace(output_domain=output_domain),
+        )
+    )
+
+
+def test_a_declared_loss_the_builder_did_not_build_raises() -> None:
+    from spectramr.domain.exceptions import ConfigurationError
+    from spectramr.infrastructure.training.strategies.virtual_fiducial_strategy import (
+        bind_builder_losses,
+    )
+
+    with pytest.raises(ConfigurationError, match=r"\['l1'\] are not in env.losses"):
+        bind_builder_losses({"hfen": nn.L1Loss()}, [("l1", "image")], "VF")
+
+
+@pytest.mark.parametrize(
+    ("config", "match"),
+    [(_losses("kspace"), "transformed twice"), (_losses(role="source"), "role='source'")],
+)
+def test_entries_the_builder_would_not_hand_over_bare_are_refused(config, match) -> None:
+    from spectramr.domain.exceptions import ConfigurationError
+    from spectramr.infrastructure.training.strategies.virtual_fiducial_strategy import (
+        declared_domain_losses,
+    )
+
+    with pytest.raises(ConfigurationError, match=match):
+        declared_domain_losses(config, ("kspace", "image", "complex"), "VF")
+
+
+def test_marker_inputs_reach_the_correction_losses_that_name_them() -> None:
+    """``gnl_consistency`` trains on the marker term, and a plain loss never sees the kwargs."""
+    import torch
+
+    from spectramr.infrastructure.training.strategies.virtual_fiducial_strategy import (
+        ConcreteVirtualFiducialStrategy,
+    )
+    from spectramr.models.losses.vf_correction_losses import GNLConsistencyLoss
+
+    torch.manual_seed(0)
+    pred = torch.randn(2, 1, 8, 8, dtype=torch.complex64)
+    target = torch.randn(2, 1, 8, 8, dtype=torch.complex64)
+    mask = torch.zeros(1, 1, 8, 8)
+    mask[..., 2:4, 2:4] = 1.0
+    prior = torch.randn(1, 1, 8, 8, dtype=torch.complex64)
+    gnl = GNLConsistencyLoss().train()
+
+    total, parts = ConcreteVirtualFiducialStrategy._apply_domain_losses(
+        [("gnl_consistency", gnl, 1.0, "image"), ("l1", torch.nn.L1Loss(), 1.0, "image")],
+        pred,
+        target,
+        torch.device("cpu"),
+        marker_inputs={"marker_mask": mask, "marker_prior": prior},
+    )
+
+    expected = gnl(pred.abs(), target.abs(), marker_mask=mask, marker_prior=prior.abs())
+    torch.testing.assert_close(parts["loss_gnl_consistency"], expected)
+    assert torch.isfinite(total)
+
+
+def test_domain_losses_reach_the_gradient_conflict_recorder(tmp_path) -> None:
+    from spectramr.infrastructure.training.gradient_conflict import GradientConflict
+
+    model = nn.Module()
+    model.w = nn.Parameter(torch.ones(1))
+    mag = torch.rand(2, 1, 8, 8) + 0.5
+    pred = (mag * model.w).to(torch.complex64) * torch.exp(torch.tensor(0.3j))
+    target = mag.to(torch.complex64)
+    rec = GradientConflict(tmp_path, 1)
+    with rec.step(0):
+        total, _ = ConcreteVirtualFiducialStrategy._apply_domain_losses(
+            [("a", _SpyLoss(), 2.0, "complex"), ("b", _SpyLoss(), 0.5, "image")],
+            pred,
+            target,
+            torch.device("cpu"),
+        )
+        rec.after_closure(name="generator", model=model, loss=total, scaler=None, global_step=0)
+    rows = rec.path.read_text().splitlines()
+    assert len(rows) == 2 and ",loss_a,loss_b," in rows[1]
+
+
+class _Twin:
+    """The simulator surface ``_compute_losses_impl`` reads: a call and a marker mask."""
+
+    def __init__(self) -> None:
+        self.marker_mask = torch.zeros(1, 1, 8, 8)
+        self.marker_mask[..., 2:4, 2:4] = 1.0
+
+    def __call__(self, x, external_b0_field=None):
+        return x * 0.9, x * self.marker_mask, x
+
+
+def test_compute_losses_impl_reports_every_term_including_the_marker(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from spectramr.infrastructure.training.gradient_conflict import GradientConflict
+    from spectramr.infrastructure.training.strategies import simulator_builder
+
+    monkeypatch.setattr(simulator_builder, "loss_inverts_kspace_target", lambda config: False)
+    gen = nn.Module()
+    gen.w = nn.Parameter(torch.ones(1))
+    gen.eval()  # validation-mode branch: no train metrics
+    st = object.__new__(ConcreteVirtualFiducialStrategy)
+    st.__dict__.update(
+        config=SimpleNamespace(model=SimpleNamespace(conditioning=SimpleNamespace(sources=[]))),
+        device=torch.device("cpu"),
+        simulator=_Twin(),
+        env=SimpleNamespace(generator=gen),
+        _twin_input=lambda x: x,
+        _slice_field=lambda f: f,
+        _compute_marker_residual=lambda corrupted, prior: corrupted - prior,
+        _normalize_to_range=lambda x: (x, torch.tensor(0.0), torch.tensor(1.0)),
+        _snapshot_twin_outputs=lambda **_: None,
+        _build_conditioning_context=lambda *_: None,
+        _forward_model=lambda corrupted, residual, **_: corrupted * gen.w,
+        _weighted_loss_specs=lambda: [("l1", _SpyLoss(), 2.0, "image")],
+        loss_marker=lambda pred, clean, marker_mask, ideal_marker: (
+            ((pred - clean).abs() ** 2) * marker_mask
+        ).mean(),
+        _lambda_marker=0.5,
+    )
+    target = (torch.rand(1, 1, 8, 8) + 0.5).to(torch.complex64)
+    rec = GradientConflict(tmp_path, 1)
+    with rec.step(0):
+        out = st._compute_losses_impl(target, target, 0)
+        rec.after_closure(
+            name="generator", model=gen, loss=out["g_total_loss"], scaler=None, global_step=0
+        )
+    [row] = rec.path.read_text().splitlines()[1:]
+    assert row.split(",")[2:4] == ["loss_l1", "loss_marker"]
+
+
+def test_vf_setup_builds_marker_corruption_from_its_list_entry(monkeypatch) -> None:
+    """Planted: ``create_loss("marker_corruption")`` with no kwargs drops the entry's lambdas."""
+    from types import SimpleNamespace
+
+    from spectramr.config.schemas.loss import LossConfigSchema
+    from spectramr.infrastructure.training.strategies import virtual_fiducial_strategy as mod
+
+    monkeypatch.setattr(mod, "build_simulator_from_config", lambda *a, **k: None)
+    monkeypatch.setattr(mod, "require_epi_profile", lambda *_: None)
+    monkeypatch.setattr(mod, "declared_domain_losses", lambda *a, **k: [("l1", "image")])
+    entry = {"name": "marker_corruption", "kwargs": {"lambda_l1": 3.0, "lambda_consistency": 0.4}}
+    s = object.__new__(mod.ConcreteVirtualFiducialStrategy)
+    s.device = torch.device("cpu")
+    s.config = SimpleNamespace(
+        losses=LossConfigSchema(image_losses=[entry], policy={"output_domain": "image"}),
+        training=SimpleNamespace(),
+    )
+    s._setup_strategy_specific_components()
+    assert (s.loss_marker.lambda_l1, s.loss_marker.lambda_consistency) == (3.0, 0.4)

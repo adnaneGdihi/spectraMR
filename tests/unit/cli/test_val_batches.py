@@ -99,10 +99,28 @@ def test_conflict_with_an_explicit_override_raises():
         resolve_val_batches_overrides(["validation.loader.num_batches=9"], 2)
 
 
-def test_conflict_is_detected_through_the_legacy_spelling():
-    """A textual match would miss this: the legacy path still folds onto the key."""
-    with pytest.raises(ValueError, match=r"conflicts with the override"):
-        resolve_val_batches_overrides(["validation.num_validation_batches=9"], 2)
+def test_the_retired_spelling_is_refused_by_the_config_not_folded_onto_the_key():
+    """The legacy path is a ``raise`` record now, so it is not a silent duplicate of the key.
+
+    The flag leaves it in place; the config's own refusal names the replacement when the
+    overrides are applied.
+    """
+    import yaml
+
+    from spectramr.config.overrides import apply_overrides
+    from spectramr.config.schemas.renames import RENAMES
+    from spectramr.config.settings import TrainingSettings
+    from tests.utils.minimal_settings import _FIXTURE_DIR
+
+    assert RENAMES["validation.num_validation_batches"].posture == "raise"
+    out = resolve_val_batches_overrides(["validation.num_validation_batches=9"], 2)
+    assert out == ["validation.num_validation_batches=9", "validation.loader.num_batches=2"]
+    # Applying it is where the operator's -O is refused, naming the replacement.
+    base = TrainingSettings.settings_from_dict(
+        yaml.safe_load((_FIXTURE_DIR / "reconstruction.yaml").read_text())
+    )
+    with pytest.raises(ValueError, match=r"renamed to `validation\.loader\.num_batches`"):
+        apply_overrides(base, out)
 
 
 def test_an_unrelated_override_is_not_mistaken_for_a_conflict():

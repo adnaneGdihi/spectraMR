@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -14,13 +15,13 @@ from spectramr.infrastructure.reporting.dashboard.shell import (
     write_font_assets,
     write_plotly_asset,
 )
+from tests.utils.pil_oracle import Image
+from tests.utils.png_fixture import write_png
 
 
 def _png(path, width):
-    from PIL import Image
-
     path.parent.mkdir(parents=True, exist_ok=True)
-    Image.new("RGB", (width, width // 2), "white").save(path)
+    write_png(path, np.zeros((width // 2, width, 3), np.uint8))
     return path
 
 
@@ -32,14 +33,13 @@ def test_figure_links_every_format_and_shows_a_small_png_as_is(tmp_path):
     assert "base64" not in tile
 
 
+@pytest.mark.differential
 def test_large_png_tile_loads_a_cached_preview_and_links_the_original(tmp_path):
     png = _png(tmp_path / "figures" / "big.png", 4000)
     tile = figure_html(png, tmp_path / "page.html", caption="Big")
     small = tmp_path / "figures" / "_preview" / "big.webp"
     assert "src='figures/_preview/big.webp'" in tile and "href='figures/big.png'" in tile
-    from PIL import Image
-
-    with Image.open(small) as im:
+    with Image.open(small) as im:  # the preview is WebP, which spectramr_io only encodes
         assert im.width == PREVIEW_WIDTH
     mtime = small.stat().st_mtime_ns
     figure_html(png, tmp_path / "page.html", caption="Big")
@@ -106,3 +106,49 @@ def test_font_assets_ship_their_licences_and_are_written_once(tmp_path):
     assert {"LICENSE-IBM-Plex.txt", "LICENSE-Source-Serif.md"} <= {p.name for p in css.parent.iterdir()}
     mtime = css.stat().st_mtime_ns
     assert write_font_assets(tmp_path).stat().st_mtime_ns == mtime
+
+
+@pytest.mark.differential
+@pytest.mark.parametrize("channels", [3, 4])
+def test_the_preview_decodes_to_the_source_thumbnail_exactly(tmp_path, channels):
+    from spectramr.infrastructure.reporting.dashboard.shell import preview
+
+    rng = np.random.default_rng(0)
+    pixels = (rng.random((900, 2600, channels)) * 255).astype(np.uint8)
+    png = tmp_path / "f.png"
+    write_png(png, pixels)
+    out = preview(png)
+    with Image.open(png) as im:
+        thumb = im.convert("RGBA" if channels == 4 else "RGB")
+        thumb.thumbnail((PREVIEW_WIDTH, PREVIEW_WIDTH * 4))
+        want = np.asarray(thumb)
+    with Image.open(out) as got:
+        assert out.suffix == ".webp" and got.mode == thumb.mode
+        assert np.array_equal(np.asarray(got), want)
+
+
+def test_the_preview_is_written_by_the_writer_service(tmp_path, monkeypatch):
+    from spectramr.infrastructure.reporting.dashboard import shell
+
+    seen = []
+    monkeypatch.setattr(
+        shell.WRITER, "write_lossless_webp", lambda p, a, max_size: seen.append((p, max_size))
+    )
+    shell.preview(_png(tmp_path / "f.png", 2400))
+    assert seen == [(tmp_path / "_preview" / "f.webp", (PREVIEW_WIDTH, PREVIEW_WIDTH * 4))]
+
+
+def test_the_preview_decodes_and_shrinks_natively(tmp_path, monkeypatch):
+    from spectramr.core import native_extension
+    from spectramr.data.plane import _native
+    from spectramr.infrastructure.reporting.dashboard import shell
+    from tests.unit.data.readers._native_fixtures import CountingExtension
+
+    spy = CountingExtension(native_extension.spectramr_io)
+    monkeypatch.setattr(native_extension, "spectramr_io", spy)
+    monkeypatch.setattr("spectramr.data.plane.writers.service.native", spy)
+    assert shell.preview(_png(tmp_path / "f.png", 2400)).suffix == ".webp"
+    assert {k: spy.calls[k] for k in ("read_png", "thumbnail_u8", "write_webp")} == {
+        "read_png": 1, "thumbnail_u8": 1, "write_webp": 1,
+    }
+    assert _native.native is not spy

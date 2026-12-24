@@ -2,16 +2,14 @@
 
 Locks in the contract from ``TODO/backlog_unify_dc_config.md``:
 ``physics.data_consistency`` is the single source of truth for
-data-consistency behaviour. ``model.model_kwargs`` may not also specify
-``dc_method`` / ``dc_weight`` / ``use_dc`` with conflicting values — the
-resolution must fail loudly on disagreement (CLAUDE.md #9).
+data-consistency behaviour. A ``model.model_kwargs`` copy of ``dc_method`` /
+``dc_weight`` / ``use_dc`` is refused by ``misplaced_model_kwargs`` (Article 8.3);
+the resolver only records the block as its owner, and the block's value wins.
 
 Categories:
 
-- ``ValueError`` raised when ``model_kwargs.dc_method`` ≠
-  ``physics.data_consistency.method``
-- No raise when the YAML keys agree
-- No raise when only one source is specified
+- The block claims a copy, equal or not, and its value is injected
+- Only one source specified: injected
 - Generators that consume ``dc_method`` via ``**kwargs`` (e.g.
   ``KSpaceColdDiffusionGenerator``) are also reconciled — previously they
   silently bypassed SSOT because their ``__init__`` does not list
@@ -65,34 +63,18 @@ def _config(model_kwargs=None, *, method="soft", enabled=True, weight=0.5):
     )
 
 
-def test_conflicting_dc_method_raises() -> None:
-    """The documented failure: two sources, two answers, no error.
-
-    Silent divergence here previously disabled experiment-32a's adversarial
-    training (CLAUDE.md pitfall #9).
-    """
-    with pytest.raises(ValueError, match="Data-consistency configuration conflict"):
-        resolve_generator_kwargs(
-            _config({"dc_method": "hard"}, method="soft"),
-            model_cls=_ExplicitDCGenerator,
-        )
-
-
-def test_conflict_message_names_the_ssot_and_the_remedy() -> None:
-    with pytest.raises(ValueError) as excinfo:
-        resolve_generator_kwargs(
-            _config({"dc_weight": 0.9}, weight=0.5), model_cls=_ExplicitDCGenerator
-        )
-    message = str(excinfo.value)
-    assert "physics.data_consistency" in message
-    assert "backlog_unify_dc_config.md" in message
-
-
-def test_agreeing_values_do_not_raise() -> None:
+@pytest.mark.parametrize("declared", ["hard", "soft"])
+def test_a_copy_is_claimed_by_the_block_equal_or_not(declared: str) -> None:
+    """Silent divergence here previously disabled experiment-32a's adversarial
+    training (CLAUDE.md pitfall #9); the copy is now refused before resolution."""
+    owners: dict[str, str] = {}
     kwargs = resolve_generator_kwargs(
-        _config({"dc_method": "soft"}, method="soft"), model_cls=_ExplicitDCGenerator
+        _config({"dc_method": declared}, method="soft"),
+        model_cls=_ExplicitDCGenerator,
+        ssot_owners=owners,
     )
     assert kwargs["dc_method"] == "soft"
+    assert owners["dc_method"] == "physics.data_consistency"
 
 
 def test_single_source_is_injected_without_complaint() -> None:
@@ -103,9 +85,7 @@ def test_single_source_is_injected_without_complaint() -> None:
 
 
 def test_ssot_wins_over_a_silent_overwrite() -> None:
-    """Prior behaviour was ``gen_kwargs['dc_method'] = dc.method`` — a silent
-    overwrite. The value must still come from the SSOT, but only after the
-    conflict check above has had its say."""
+    """The value comes from the SSOT."""
     kwargs = resolve_generator_kwargs(_config(method="soft"), model_cls=_VarKwargsGenerator)
     assert kwargs["dc_method"] == "soft"
 
@@ -121,11 +101,13 @@ def test_var_keyword_generators_are_reconciled() -> None:
     ``physics.data_consistency.method`` and the generator's internal default
     (``"hard"``). See ``TODO/backlog_unify_dc_config.md``.
     """
-    with pytest.raises(ValueError, match="Data-consistency configuration conflict"):
-        resolve_generator_kwargs(
-            _config({"dc_method": "hard"}, method="soft"),
-            model_cls=_VarKwargsGenerator,
-        )
+    owners: dict[str, str] = {}
+    kwargs = resolve_generator_kwargs(
+        _config({"dc_method": "hard"}, method="soft"),
+        model_cls=_VarKwargsGenerator,
+        ssot_owners=owners,
+    )
+    assert kwargs["dc_method"] == "soft" and owners["dc_method"] == "physics.data_consistency"
 
 
 def test_generator_that_cannot_accept_dc_is_left_alone() -> None:
@@ -139,8 +121,8 @@ def test_generator_that_cannot_accept_dc_is_left_alone() -> None:
     )
     # The arm's own model_kwargs entry passes through untouched (the factory's
     # signature filter drops it downstream); what must NOT happen is the SSOT
-    # value being injected over it, and no conflict is raised for a generator
-    # that could never have consumed either value.
+    # value being injected over it for a generator that could never have
+    # consumed either value.
     assert kwargs["dc_method"] == "hard"
     assert "use_dc" not in kwargs
     assert "dc_weight" not in kwargs

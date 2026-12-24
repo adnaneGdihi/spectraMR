@@ -40,6 +40,26 @@ share one unit and ``bias_squared`` is a plain difference.
     Corrected MSE minus ``rep_variance``, from :math:`E\lVert f-x\rVert^2=
     \lVert Ef-x\rVert^2+E\lVert f-Ef\rVert^2`.
 
+``rep_cross_error``
+    :math:`\overline{\operatorname{Re}\langle y_2-f,\;y_3-f\rangle}` for two repetitions
+    the estimator did not read. With :math:`y_k=x+d_k+n_k` and the :math:`d_k+n_k`
+    zero-mean and independent across repetitions, its expectation is
+    :math:`\lVert f-x\rVert^2`: no noise level, no coil maps, and a repetition-specific
+    discrepancy :math:`d_k` (motion, drift) drops out, where it stays in the corrected
+    MSE at :math:`\lVert\bar d\rVert^2`. The difference of the two columns therefore
+    estimates the reference's discrepancy energy. The third repetition is recovered as
+    :math:`y_3=2t-y_2` from the leave-one-out reference :math:`t`, so the metric is
+    **valid only when the reference is the mean of exactly two repetitions, one of
+    them** ``alt_kspace`` (M4Raw groups of three); nothing in the batch can check this.
+
+``rep_heldout_error``
+    :math:`\overline{\lVert y_3-f\rVert^2}` against the third repetition alone (recovered
+    as above, same validity limit). Its expectation is the error plus the noise of one
+    repetition, a constant across arms, so differences between arms are error
+    differences. It is the only column here that stays valid for an estimator that
+    **read** ``alt_kspace`` (a kernel taken from the second repetition): that
+    repetition's noise is then in the estimate, and in every reference containing it.
+
 Every metric raises on a missing context field and returns a device scalar.
 """
 
@@ -50,75 +70,93 @@ from typing import Any
 import torch
 from torch import Tensor
 
-from spectramr.core.metrics.coil_manifold import (
-    coil_images,
-    null_space_energy,
-    require_complex_maps,
-    require_kspace_domain,
-    weighted_mean,
-)
-from spectramr.core.metrics.context import MetricContext, resolve_context
+from spectramr.core.metrics.batch_memo import memo
+from spectramr.core.metrics.coil_manifold import coil_images, require_complex_maps
+from spectramr.core.metrics.context import MetricContext
 from spectramr.core.metrics.registry import register_metric
+from spectramr.core.metrics.rep_bv_ops import (
+    align,
+    energy,
+    images,
+    kspace_context,
+    noise_trace,
+    sample_mean,
+)
 
 __all__ = [
     "BiasSquared",
     "NexEquivalent",
     "ReferenceNoiseCorrectedMSE",
+    "RepCrossError",
+    "RepHeldoutError",
     "RepVariance",
 ]
 
 
-def _energy(z: Tensor) -> Tensor:
-    """Coil-summed ``|z|^2`` per pixel, ``[B, H, W]``."""
-    return (z.real.square() + z.imag.square()).sum(1)
+def _rep_variance_samples(metric: str, prediction: Tensor, ctx: MetricContext) -> Tensor:
+    """``[B]`` estimator variance per pixel of each slice."""
 
+    def compute() -> Tensor:
+        f = coil_images(prediction)
+        g = images(ctx.pred_alt, field="pred_alt", metric=metric)
+        if g.shape != f.shape:
+            raise ValueError(
+                f"{metric}: pred_alt {tuple(g.shape)} vs prediction {tuple(f.shape)}."
+            )
+        return 0.5 * energy(f - align(g, f)).mean(dim=(1, 2))
 
-def _align(moving: Tensor, fixed: Tensor) -> Tensor:
-    """``moving`` rotated by the per-sample global phase that best matches ``fixed``."""
-    inner = (moving.conj() * fixed).sum(dim=(1, 2, 3), keepdim=True)
-    magnitude = inner.abs()
-    rotation = inner / magnitude.clamp(min=torch.finfo(magnitude.dtype).tiny)
-    return moving * torch.where(magnitude > 0, rotation, torch.ones_like(rotation))
-
-
-def _images(tensor: Tensor | None, *, field: str, metric: str) -> Tensor:
-    if tensor is None:
-        raise ValueError(f"{metric} needs MetricContext.{field} and it was not supplied.")
-    return coil_images(tensor, name=field)
-
-
-def _noise_trace(images: Tensor, maps: Tensor, *, metric: str) -> Tensor:
-    """Per-pixel ``tr Sigma`` of ``images``' noise, from their coil null space."""
-    coils = images.shape[1]
-    if coils < 2:
-        raise ValueError(f"{metric}: a single coil has no null space to read noise from.")
-    residual, weights = null_space_energy(images, maps)
-    return coils / (coils - 1) * weighted_mean(residual, weights)
-
-
-def _context(metric: str, context: MetricContext | None, kwargs: dict[str, Any]) -> MetricContext:
-    ctx = resolve_context(context, kwargs)
-    require_kspace_domain(ctx.signal_domain, metric=metric)
-    return ctx
+    return memo("rep_variance", compute, prediction, ctx.pred_alt)
 
 
 def _rep_variance(metric: str, prediction: Tensor, ctx: MetricContext) -> Tensor:
-    f = coil_images(prediction)
-    g = _images(ctx.pred_alt, field="pred_alt", metric=metric)
-    if g.shape != f.shape:
-        raise ValueError(f"{metric}: pred_alt {tuple(g.shape)} vs prediction {tuple(f.shape)}.")
-    return 0.5 * _energy(f - _align(g, f)).mean()
+    return _rep_variance_samples(metric, prediction, ctx).mean()
+
+
+def _corrected_mse_samples(
+    metric: str, prediction: Tensor, target: Tensor | None, ctx: MetricContext
+) -> Tensor:
+    """``[B]`` coil-image MSE of each slice minus its reference noise; ``nan`` without maps."""
+
+    def compute() -> Tensor:
+        f = coil_images(prediction)
+        t = images(target, field="target", metric=metric)
+        if t.shape != f.shape:
+            raise ValueError(
+                f"{metric}: target {tuple(t.shape)} vs prediction {tuple(f.shape)}."
+            )
+        maps = require_complex_maps(ctx.coil_maps, t, metric=metric)
+        return energy(f - align(t, f)).mean(dim=(1, 2)) - noise_trace(t, maps, metric=metric)
+
+    return memo("corrected_mse", compute, prediction, target, ctx.coil_maps)
 
 
 def _corrected_mse(
     metric: str, prediction: Tensor, target: Tensor | None, ctx: MetricContext
 ) -> Tensor:
+    return sample_mean(_corrected_mse_samples(metric, prediction, target, ctx))
+
+
+def _unread_pair(
+    metric: str, prediction: Tensor, target: Tensor | None, ctx: MetricContext
+) -> tuple[Tensor, Tensor, Tensor]:
+    """``(f, y2 - f, y3 - f)`` with ``y3 = 2t - y2`` and both repetitions aligned to ``f``."""
     f = coil_images(prediction)
-    t = _images(target, field="target", metric=metric)
-    if t.shape != f.shape:
-        raise ValueError(f"{metric}: target {tuple(t.shape)} vs prediction {tuple(f.shape)}.")
-    maps = require_complex_maps(ctx.coil_maps, t, metric=metric)
-    return _energy(f - _align(t, f)).mean() - _noise_trace(t, maps, metric=metric)
+    t = images(target, field="target", metric=metric)
+    second = images(ctx.alt_kspace, field="alt_kspace", metric=metric)
+    if t.shape != f.shape or second.shape != f.shape:
+        raise ValueError(
+            f"{metric}: target {tuple(t.shape)} and alt_kspace {tuple(second.shape)} must "
+            f"match the prediction {tuple(f.shape)}."
+        )
+    third = 2.0 * t - second
+    return f, align(second, f) - f, align(third, f) - f
+
+
+def _cross_error(
+    metric: str, prediction: Tensor, target: Tensor | None, ctx: MetricContext
+) -> Tensor:
+    _, u, v = _unread_pair(metric, prediction, target, ctx)
+    return (u.real * v.real + u.imag * v.imag).sum(1).mean()
 
 
 class _RepBVMetric:
@@ -134,7 +172,7 @@ class _RepBVMetric:
         context: MetricContext | None = None,
         **kwargs: Any,
     ) -> Tensor:
-        return self.compute(prediction, target, _context(self.name, context, kwargs))
+        return self.compute(prediction, target, kspace_context(self.name, context, kwargs))
 
     def compute(self, prediction: Tensor, target: Tensor | None, ctx: MetricContext) -> Tensor:
         raise NotImplementedError
@@ -161,6 +199,7 @@ class ReferenceNoiseCorrectedMSE(_RepBVMetric):
     """Coil-image MSE with the reference's own noise energy removed."""
 
     name = "reference_noise_corrected_mse"
+    undefined_without_coil_support = True
 
     def compute(self, prediction: Tensor, target: Tensor | None, ctx: MetricContext) -> Tensor:
         return _corrected_mse(self.name, prediction, target, ctx)
@@ -176,14 +215,17 @@ class NexEquivalent(_RepBVMetric):
     """How many averaged repetitions the reconstruction's error is worth."""
 
     name = "nex_equivalent"
+    undefined_without_coil_support = True
 
     def compute(self, prediction: Tensor, target: Tensor | None, ctx: MetricContext) -> Tensor:
-        y = _images(ctx.y_kspace, field="y_kspace", metric=self.name)
+        y = images(ctx.y_kspace, field="y_kspace", metric=self.name)
         maps = require_complex_maps(ctx.coil_maps, y, metric=self.name)
-        floor = _noise_trace(y, maps, metric=self.name)
-        corrected = _corrected_mse(self.name, prediction, target, ctx)
+        floor = noise_trace(y, maps, metric=self.name)
+        corrected = _corrected_mse_samples(self.name, prediction, target, ctx)
         # A corrected MSE at or below zero (noise estimate >= error) has no repetition count; NaN, not inf or negative.
-        return torch.where(corrected > 0, floor / corrected, torch.full_like(corrected, float("nan")))
+        ratio = torch.where(corrected > 0, floor / corrected, torch.full_like(corrected, float("nan")))
+        # Harmonic over slices: the pass averages this column on the reciprocal scale.
+        return torch.reciprocal(sample_mean(torch.reciprocal(ratio)))
 
 
 @register_metric(
@@ -196,7 +238,32 @@ class BiasSquared(_RepBVMetric):
     """Squared bias per pixel: corrected MSE minus the repetition variance."""
 
     name = "bias_squared"
+    undefined_without_coil_support = True
 
     def compute(self, prediction: Tensor, target: Tensor | None, ctx: MetricContext) -> Tensor:
-        corrected = _corrected_mse(self.name, prediction, target, ctx)
-        return corrected - _rep_variance(self.name, prediction, ctx)
+        corrected = _corrected_mse_samples(self.name, prediction, target, ctx)
+        return sample_mean(corrected - _rep_variance_samples(self.name, prediction, ctx))
+
+
+@register_metric(
+    "rep_cross_error", requires_reference=True, needs=("alt_kspace",), direction="lower"
+)
+class RepCrossError(_RepBVMetric):
+    """Error per pixel from two unread repetitions, with no noise level or maps."""
+
+    name = "rep_cross_error"
+
+    def compute(self, prediction: Tensor, target: Tensor | None, ctx: MetricContext) -> Tensor:
+        return _cross_error(self.name, prediction, target, ctx)
+
+
+@register_metric(
+    "rep_heldout_error", requires_reference=True, needs=("alt_kspace",), direction="lower"
+)
+class RepHeldoutError(_RepBVMetric):
+    """Squared distance to the third repetition alone: error plus one repetition's noise."""
+
+    name = "rep_heldout_error"
+
+    def compute(self, prediction: Tensor, target: Tensor | None, ctx: MetricContext) -> Tensor:
+        return energy(_unread_pair(self.name, prediction, target, ctx)[2]).mean()

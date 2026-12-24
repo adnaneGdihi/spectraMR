@@ -14,7 +14,7 @@ from torch import nn
 
 from spectramr.config.schemas.enums import TrainingModeTypes
 
-from .base_inference_strategy import BaseInferenceStrategy
+from .base_inference_strategy import BaseInferenceStrategy, remap_signed_per_sample
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +30,8 @@ class LatentGANInferenceStrategy(BaseInferenceStrategy):
         model: nn.Module,
         device: torch.device,
         config: dict[str, Any] | None = None,
+        *,
+        output_domain: str | None = None,
     ):
         """Initialize latent GAN inference strategy.
 
@@ -38,7 +40,7 @@ class LatentGANInferenceStrategy(BaseInferenceStrategy):
             device: Device to run inference on
             config: Configuration dictionary
         """
-        super().__init__(model, device, config)
+        super().__init__(model, device, config, output_domain=output_domain)
 
         self.latent_config = self.config.get("latent_gan", {})
         self.latent_dim = self.latent_config.get("latent_dim", None)
@@ -121,8 +123,7 @@ class LatentGANInferenceStrategy(BaseInferenceStrategy):
         # Check if output is image-like (4D) or latent (maybe 2D/4D but different scale)
         # Assuming image output is normalized [-1, 1] or [0, 1]
         if output.ndim == 4:
-            if output.min() < 0:
-                output = (output + 1.0) / 2.0
+            output = remap_signed_per_sample(output)
             output = torch.clamp(output, 0.0, 1.0)
 
         return output, metadata

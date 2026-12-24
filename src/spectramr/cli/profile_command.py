@@ -58,13 +58,19 @@ DEFAULT_PROFILE_ITERATIONS = 100
 #: few steps (the cs_mno arms: five full passes with LPIPS inside 40 min, each one a timeout).
 DEFAULT_PROFILE_VAL_BATCHES = 4
 
+
+def _phase_focus(markers) -> dict[str, str]:
+    """The ``--focus`` filter of each phase: its package prefix when it declares one, else its file."""
+    return {m.phase: m.focus_prefix or m.file_suffix for m in markers}
+
+
 #: Which module defines each phase's driver — read off the marker table instead
 #: of restated here. The two declarations DID diverge while both read plausibly:
 #: this module asserted ``_run_validation`` sat in ``pipelines/training_loop.py``,
 #: so ``--focus val-loop`` narrowed the report to files that do not contain the
 #: validation loop at all. One owner, and it is :data:`PHASE_MARKERS`, which is
 #: already pinned to the source by ``test_profile_phases.py`` (non-negotiable 17).
-_PHASE_FILE: dict[str, str] = {m.phase: m.file_suffix for m in PHASE_MARKERS}
+_PHASE_FILE: dict[str, str] = _phase_focus(PHASE_MARKERS)
 
 #: ``--focus`` -> ``--profile-only`` substrings. A lookup table rather than an
 #: ``if/elif`` chain (non-negotiable 20); ``all`` maps to the empty tuple, which
@@ -112,7 +118,7 @@ OUTPUT_INJECTION: dict[str, tuple[str, str]] = {
 
 #: Overrides every ``--override`` target's child runs with. Scalene re-arms itself
 #: in forked DataLoader workers without reporting them, and a worker freeing the
-#: parent's CUDA memory aborts the run (sabine, 2026-10-21, every mode). Loading in
+#: parent's CUDA memory aborts the run (cluster run, 2026-10-21, every mode). Loading in
 #: the main process both avoids that and puts the data path in the profile. The
 #: held-out test pass is not the loop being profiled and aborted the same way.
 PROFILE_CHILD_OVERRIDES: tuple[str, ...] = (

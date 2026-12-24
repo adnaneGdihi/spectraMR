@@ -18,7 +18,12 @@ import math
 
 import torch
 
-from spectramr.infrastructure.physics.fft_ops import centred_freqs, fft2c, ifft2c
+from spectramr.infrastructure.physics.degradations.native_call import (
+    NativeDomain,
+    call_native,
+    native_axis,
+)
+from spectramr.infrastructure.physics.fft_ops import centred_freqs
 from spectramr.infrastructure.physics.per_sample_rng import per_sample_rand
 
 __all__ = ["add_readout_tones", "degrade_emi", "readout_tone_field"]
@@ -67,6 +72,7 @@ def add_readout_tones(
     return k + float(rms_ratio) * rms * field
 
 
+@native_axis("emi", domain=NativeDomain.COMPLEX)
 def degrade_emi(
     x: torch.Tensor,
     theta: float,
@@ -82,15 +88,4 @@ def degrade_emi(
     The tone frequencies, relative amplitudes and per-line phases are fixed by ``seed``
     and do not depend on ``theta``, so ``theta`` is the only free variable.
     """
-    if n_tones < 1:
-        raise ValueError(f"n_tones must be >= 1; got {n_tones}.")
-    if not x.is_complex():
-        x = torch.complex(x, torch.zeros_like(x))
-    W = x.shape[-1]
-    g = torch.Generator(device=x.device)
-    g.manual_seed(int(seed))
-
-    # Tone position along the frequency-encode axis, in (fractional) columns from centre.
-    u = (torch.rand(n_tones, generator=g, device=x.device) - 0.5) * (0.9 * W)
-    rel_amp = 0.5 + 0.5 * torch.rand(n_tones, generator=g, device=x.device)
-    return ifft2c(add_readout_tones(fft2c(x), u, rel_amp, float(theta) * max_amp_ratio, g))
+    return call_native("emi", x, theta, seed, n_tones=n_tones, max_amp_ratio=max_amp_ratio)

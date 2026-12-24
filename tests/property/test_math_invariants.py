@@ -1,89 +1,54 @@
+"""Algebraic invariants of the centred, orthonormal k-space transform (rule 2's owner)."""
+
+from __future__ import annotations
+
+import pytest
 import torch
-import torch.fft
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
-from spectramr.core.verification.property_testing import floats, given, tensors
+from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
 
-# Tolerance for float32 comparisons
+pytestmark = pytest.mark.property
+
 ATOL = 1e-4
 RTOL = 1e-4
+_SETTINGS = settings(max_examples=25, deadline=None)
 
 
+@st.composite
+def complex_images(draw: st.DrawFn) -> torch.Tensor:
+    """A complex ``[B, C, H, W]`` tensor; odd and even sides, non-square included."""
+    b = draw(st.integers(1, 2))
+    c = draw(st.integers(1, 3))
+    h = draw(st.integers(2, 17))
+    w = draw(st.integers(2, 17))
+    seed = draw(st.integers(0, 2**31 - 1))
+    gen = torch.Generator().manual_seed(seed)
+    return torch.randn(b, c, h, w, dtype=torch.complex64, generator=gen)
+
+
+@_SETTINGS
 @given(
-    x=tensors(ndim=3, dtype=torch.complex64),
-    a=floats(-10, 10),
-    b=floats(-10, 10),
-    y=tensors(ndim=3, dtype=torch.complex64),
+    x=complex_images(),
+    a=st.complex_numbers(max_magnitude=10.0, allow_nan=False, allow_infinity=False),
 )
-def test_fft_linearity(x, a, b, y):
-    """Verify DFT(ax + by) == a*DFT(x) + b*DFT(y)."""
-    # Ensure y has same shape as x for addition
-    if x.shape != y.shape:
-        # Simple strategy fallback: resize y to match x or just skip
-        # For this test, let's just use x's shape for y if we could constrain strategy
-        # But our simple strategy doesn't support dependent drawing yet.
-        # Workaround: Generate y with same shape manually or just accept random fail risk?
-        # Better: Just test DFT(ax) == a*DFT(x) for simplicity of v1 framework
-        return
-
-    # Simplified Linearity: DFT(a*x) == a*DFT(x)
-    term1 = torch.fft.fftn(a * x)
-    term2 = a * torch.fft.fftn(x)
-
-    assert torch.allclose(term1, term2, atol=ATOL, rtol=RTOL), "FFT Linearity Violated"
+def test_fft2c_is_linear(x: torch.Tensor, a: complex) -> None:
+    y = torch.randn_like(x)
+    assert torch.allclose(fft2c(a * x + y), a * fft2c(x) + fft2c(y), atol=ATOL * 10, rtol=RTOL)
 
 
-@given(x=tensors(ndim=2, dtype=torch.complex64))
-def test_fft_scaling(x):
-    """Verify DFT(a*x) == a*DFT(x) - Scaling Property."""
-    a = 2.0
-    term1 = torch.fft.fftn(a * x)
-    term2 = a * torch.fft.fftn(x)
-    assert torch.allclose(term1, term2, atol=ATOL, rtol=RTOL)
+@_SETTINGS
+@given(x=complex_images())
+def test_fft2c_preserves_energy(x: torch.Tensor) -> None:
+    """Orthonormal: Parseval holds with no 1/N factor."""
+    energy_image = x.abs().pow(2).sum()
+    energy_kspace = fft2c(x).abs().pow(2).sum()
+    assert torch.isclose(energy_image, energy_kspace, rtol=1e-4)
 
 
-@given(x=tensors(ndim=3, dtype=torch.complex64, min_dim=8, max_dim=32))
-def test_parseval_theorem(x):
-    """Verify Parseval's Theorem: sum(|x|^2) = sum(|X|^2) / N."""
-    X = torch.fft.fftn(x, norm="forward")  # 1/N normalization
-
-    # Energy in time domain
-    energy_time = torch.sum(torch.abs(x) ** 2)
-
-    # Energy in freq domain (with forward normalization, energy is scaled by N? No wait)
-    # With norm="forward" (1/N), X = 1/N * sum(x)
-    # Parseval normally: sum(|x|^2) = 1/N * sum(|DFT(x)|^2) doesn't hold with 1/N scaling directly without factor check.
-
-    # Standard Ortho Norm check is easier
-    X_ortho = torch.fft.fftn(x, norm="ortho")
-    energy_freq_ortho = torch.sum(torch.abs(X_ortho) ** 2)
-
-    assert torch.isclose(
-        energy_time, energy_freq_ortho, atol=1e-2, rtol=1e-2
-    ), f"Parseval Violated: {energy_time} vs {energy_freq_ortho}"
-
-
-@given(x=tensors(ndim=3, dtype=torch.complex64, min_dim=8, max_dim=32))
-def test_fft_invertibility(x):
-    """Verify IDFT(DFT(x)) == x."""
-    X = torch.fft.fftn(x)
-    x_rec = torch.fft.ifftn(X)
-
-    assert torch.allclose(x, x_rec, atol=ATOL, rtol=RTOL), "FFT Invertibility Violated"
-
-
-if __name__ == "__main__":
-    print("Running Property Tests...")
-    # Manually invoke tests since we don't have pytest discovery for this script easily in this env
-    # Or just rely on the decorator's print
-    try:
-        # Wrap manual execution
-        print("Test: FFT Scaling")
-        test_fft_scaling()
-        print("Test: Parseval")
-        test_parseval_theorem()
-        print("Test: Invertibility")
-        test_fft_invertibility()
-        print("All Properties Verified.")
-    except Exception as e:
-        print(f"Test Failed: {e}")
-        exit(1)
+@_SETTINGS
+@given(x=complex_images())
+def test_ifft2c_inverts_fft2c(x: torch.Tensor) -> None:
+    assert torch.allclose(ifft2c(fft2c(x)), x, atol=ATOL, rtol=RTOL)
+    assert torch.allclose(fft2c(ifft2c(x)), x, atol=ATOL, rtol=RTOL)

@@ -165,11 +165,11 @@ Where the framework looks for data, caches and legacy mounts.
    * - ``SPECTRAMR_DATA_ROOT``
      - ``./databases``
      - Data root. Every ``${SPECTRAMR_DATA_ROOT}/...`` placeholder in YAML expands against it.
-       Read by ``src/spectramr/data/metadata/path_resolver.py`` (+4 more)
+       Read by ``src/spectramr/data/index/path_resolver.py`` (+4 more)
    * - ``PROJECT_ROOT``
      - *unset*
      - Project root; synonym for the data root used by ``PathResolver`` / ``PathNormalizer``.
-       Read by ``src/spectramr/data/metadata/path_resolver.py`` (+1 more)
+       Read by ``src/spectramr/data/index/path_resolver.py`` (+1 more)
    * - ``SPECTRAMR_ROOT``
      - *unset*
      - Third project-root spelling, read only by ``PathNormalizer`` and the config health checker.
@@ -180,12 +180,14 @@ Where the framework looks for data, caches and legacy mounts.
        Read by ``src/spectramr/tools/cluster_explorer.py`` (+1 more)
    * - ``SPECTRAMR_CACHE_ROOT``
      - *unset*
-     - Cache dir for weights and metric backbones. Also \*written\* by ``env_resolver``.
+     - Cache dir for weights, metric backbones and spectramr_io's compiled CUDA kernels
+       (``spectramr_io_kernels/``, for training and inference runs; a later job reuses them
+       only if this directory outlives the job). Also \*written\* by ``env_resolver``.
        Read by ``src/spectramr/infrastructure/config/env_resolver.py`` (+2 more)
    * - ``SPECTRAMR_LEGACY_ABS_PREFIXES``
      - *unset*
      - Colon-separated legacy absolute prefixes stripped before resolving.
-       Read by ``src/spectramr/data/metadata/path_resolver.py`` (+1 more)
+       Read by ``src/spectramr/data/index/path_resolver.py`` (+1 more)
    * - ``SPECTRAMR_LEGACY_CLUSTER_PREFIX``
      - *unset*
      - Single legacy cluster prefix auto-rewritten to the project root.
@@ -229,20 +231,21 @@ Non-negotiable 9b: heavy pipelines run on an accelerator or raise. These are the
      - Skips the ``nvidia-smi`` probe in the container entrypoint. Read by shell, not Python.
        Read by ``src/spectramr/core/env.py``
    * - ``SPECTRAMR_GPU_MEMORY_FRACTION``
-     - *unset*
-     - Per-process GPU memory cap, float in (0, 1]. An invalid value raises at device init.
-       Read by ``src/spectramr/infrastructure/training/utils/training_utils.py`` (+1 more)
+     - ``0.9``
+     - Per-process GPU memory cap, float in (0, 1], applied once per run at bootstrap and
+       used by the memory budget. An invalid value raises.
+       Read by ``src/spectramr/core/memory_budget.py``
    * - ``CUDA_VISIBLE_DEVICES``
      - *unset*
      - Standard CUDA device mask; read for provenance and for the CPU-fallback warning.
        Read by ``src/spectramr/infrastructure/training/utils/training_utils.py`` (+2 more)
    * - ``PYTHONHASHSEED``
      - ``0``
-     - Hash seed; \*written\* by ``seed_control`` from the run's base seed.
-       Read by ``src/spectramr/shared/utils/seed_control.py`` (+2 more)
+     - Hash seed; recorded only. A process cannot change it after start, so set it in the launcher.
+       Read by ``src/spectramr/core/env_names.py`` (+2 more)
    * - ``CUBLAS_WORKSPACE_CONFIG``
      - ``:4096:8``
-     - cuBLAS determinism workspace; ``setdefault`` to ``:4096:8`` by ``pipelines/train``.
+     - cuBLAS determinism workspace; ``setdefault`` to ``:4096:8`` by ``core/cublas_workspace.py`` (``ensure_cublas_workspace``).
        Read by ``src/spectramr/core/env.py``
 
 Framework behaviour and the CLI
@@ -351,9 +354,21 @@ Most of these the framework **sets for you** — see `Variables the framework wr
        ``SLURM_CPUS_PER_TASK`` divided by ``LOCAL_WORLD_SIZE`` (``1`` outside a Slurm job);
        a non-positive or non-integer value raises.
        Read by ``src/spectramr/infrastructure/config/cpu_threads.py``
+   * - ``SPECTRAMR_IO_BACKEND``
+     - *unset*
+     - ``spectramr_io`` compute backend: ``rust``, ``mkl`` or ``auto``; unset keeps the extension's
+       default, anything else raises. Fixed once at import of ``main.py`` and stamped under
+       ``io_backend.runtime_config`` and ``io_backend.backend_provenance``.
+       Read by ``src/spectramr/core/native_runtime.py``
+   * - ``SPECTRAMR_IO_MKL_CBWR``
+     - ``avx2``
+     - MKL conditional-bitwise-reproducibility branch, ``avx2`` or ``fastest``; needs
+       ``SPECTRAMR_IO_BACKEND``. DataLoader workers get the pair their parent applied.
+       The retired spelling ``SPECTRAMR_IO_CBWR`` raises when set.
+       Read by ``src/spectramr/core/native_runtime.py``
    * - ``PYTORCH_CUDA_ALLOC_CONF``
      - *unset*
-     - Allocator config; ``main.py`` writes ``expandable_segments:True,max_split_size_mb:512``.
+     - Allocator config; ``main.py`` writes ``garbage_collection_threshold:0.9``.
        Read by ``src/spectramr/main.py`` (+4 more)
    * - ``CUDA_CACHE_MAXSIZE``
      - *unset*
@@ -390,7 +405,7 @@ Most of these the framework **sets for you** — see `Variables the framework wr
    * - ``TORCH_CUDA_EAGER_CACHE_MANAGER``
      - *unset*
      - Eager cache manager flag; written by ``main.py``.
-       Read by ``src/spectramr/core/metrics/evaluation_metrics.py`` (+1 more)
+       Read by ``src/spectramr/core/metrics/evaluation_metrics/__init__.py`` (+1 more)
    * - ``TORCHDYNAMO_VERBOSE``
      - ``0``
      - Dynamo verbosity; written, not read.
@@ -654,7 +669,7 @@ you export can be silently replaced. Two different disciplines are in use:
      - ``src/spectramr/main.py`` (+1 more)
    * - ``PYTHONHASHSEED``
      - ``0``
-     - ``src/spectramr/shared/utils/seed_control.py``, ``tests/unit/shared/utils/test_seed_control.py`` (+1 more)
+     - ``src/spectramr/core/env_names.py``
    * - ``PYTORCH_CUDA_ALLOC_CONF``
      - *unset*
      - ``src/spectramr/main.py``, ``tests/integration/test_determinism_sentinel.py`` (+3 more)
@@ -669,7 +684,7 @@ you export can be silently replaced. Two different disciplines are in use:
      - ``tests/conftest.py``
    * - ``TORCH_CUDA_EAGER_CACHE_MANAGER``
      - *unset*
-     - ``src/spectramr/core/metrics/evaluation_metrics.py``, ``src/spectramr/main.py``
+     - ``src/spectramr/core/metrics/evaluation_metrics/__init__.py``, ``src/spectramr/main.py``
    * - ``TORCH_HOME``
      - ``<cache root>/torch_cache``
      - ``src/spectramr/accelerator.py``, ``src/spectramr/main.py`` (+2 more)
@@ -678,7 +693,7 @@ you export can be silently replaced. Two different disciplines are in use:
      - ``src/spectramr/main.py``
    * - ``TRITON_CACHE_DIR``
      - ``<cache root>/triton_cache``
-     - ``src/spectramr/infrastructure/config/env_resolver.py``, ``src/spectramr/infrastructure/services/memory_optimization_service.py``
+     - ``src/spectramr/infrastructure/config/env_resolver.py``
    * - ``WORLD_SIZE``
      - ``-1``
      - ``src/spectramr/infrastructure/distributed/launcher.py``, ``src/spectramr/pipelines/distributed.py`` (+1 more)

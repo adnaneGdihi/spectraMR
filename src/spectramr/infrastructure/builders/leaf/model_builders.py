@@ -17,9 +17,7 @@ import torch.nn as nn
 
 from spectramr.config.settings import TrainingSettings
 from spectramr.infrastructure.builders.core import FluentBuilder
-from spectramr.infrastructure.builders.generator_kwargs import (
-    apply_model_field_sweep,
-)
+from spectramr.infrastructure.builders.generator_kwargs_sweep import apply_model_field_sweep
 from spectramr.infrastructure.checkpointing.restore import weights
 
 logger = logging.getLogger(__name__)
@@ -42,7 +40,7 @@ class GeneratorBuilder(FluentBuilder[nn.Module]):
         ...     .build())
     """
 
-    def __init__(self, config: TrainingSettings, device: str = "cuda"):
+    def __init__(self, config: TrainingSettings, device: str):
         """Initialize generator builder.
 
         Args:
@@ -57,6 +55,7 @@ class GeneratorBuilder(FluentBuilder[nn.Module]):
         self._out_channels: int | None = None
         self._checkpoint_path: str | None = None
         self._kwargs: dict[str, Any] = {}
+        self._injected: dict[str, Any] = {}
         logger.info(f"GeneratorBuilder initialized on {self._device}")
 
     def with_architecture(self, architecture: str) -> "GeneratorBuilder":
@@ -120,6 +119,17 @@ class GeneratorBuilder(FluentBuilder[nn.Module]):
         self._kwargs[key] = value
         return self
 
+    def with_injected_parameter(self, key: str, value: Any) -> "GeneratorBuilder":
+        """Set a framework-supplied parameter, passed only if the constructor takes it.
+
+        Unlike :meth:`with_parameter`, the key is not counted as author-declared, so the
+        factory drops it for a constructor that does not name it instead of raising.
+        It overrides the swept top-level ``model.*`` field of the same name, never a key
+        set through :meth:`with_parameter`.
+        """
+        self._injected[key] = value
+        return self
+
     def validate(self) -> "GeneratorBuilder":
         """Validate builder state.
 
@@ -168,17 +178,20 @@ class GeneratorBuilder(FluentBuilder[nn.Module]):
             # trains readers to ignore the real one; with the suppression gone,
             # pyproject's ``error::DeprecationWarning:spectramr.*`` becomes a live
             # gate on this line instead of something this builder defeats.
-            from spectramr.models.factories.model_factory import ModelFactory
+            from spectramr.models.factories.model_factory import get_model_factory
 
-            factory = ModelFactory()
+            factory = get_model_factory()
 
             # Second half of kwarg resolution: strip the explicit channel
             # args, snapshot declared_keys, then sweep top-level model fields.
             # Shared with ModelBuilder and the audit probe so the probed model
             # is the model this builder builds.
             resolved = apply_model_field_sweep(self._kwargs, self._config)
-            clean_kwargs = resolved.kwargs
             declared_keys = resolved.declared_keys
+            clean_kwargs = {
+                **resolved.kwargs,
+                **{k: v for k, v in self._injected.items() if k not in declared_keys},
+            }
 
             generator = factory.create_generator(
                 model_type=self._architecture,
@@ -224,7 +237,7 @@ class DiscriminatorBuilder(FluentBuilder[nn.Module]):
         ...     .build())
     """
 
-    def __init__(self, config: TrainingSettings, device: str = "cuda"):
+    def __init__(self, config: TrainingSettings, device: str):
         """Initialize discriminator builder.
 
         Args:
@@ -330,9 +343,9 @@ class DiscriminatorBuilder(FluentBuilder[nn.Module]):
             # trains readers to ignore the real one; with the suppression gone,
             # pyproject's ``error::DeprecationWarning:spectramr.*`` becomes a live
             # gate on this line instead of something this builder defeats.
-            from spectramr.models.factories.model_factory import ModelFactory
+            from spectramr.models.factories.model_factory import get_model_factory
 
-            factory = ModelFactory()
+            factory = get_model_factory()
 
             discriminator = factory.create_discriminator(
                 model_type=self._architecture,
@@ -376,7 +389,7 @@ class EncoderBuilder(FluentBuilder[nn.Module]):
         ...     .build())
     """
 
-    def __init__(self, config: TrainingSettings, device: str = "cuda"):
+    def __init__(self, config: TrainingSettings, device: str):
         """Initialize encoder builder.
 
         Args:
@@ -475,6 +488,7 @@ class EncoderBuilder(FluentBuilder[nn.Module]):
         self.validate()
 
         try:
+            from spectramr.models.constructor_filter import declared_constructor_kwargs
             from spectramr.models.factories.model_factory import (
                 ModelRegistry,
                 ParameterMapper,
@@ -495,7 +509,11 @@ class EncoderBuilder(FluentBuilder[nn.Module]):
                 **self._kwargs,
             )
 
-            encoder = encoder_class(**mapped_params)
+            encoder = encoder_class(
+                **declared_constructor_kwargs(
+                    encoder_class, mapped_params, site="model_builders:EncoderBuilder"
+                )
+            )
 
             # Move to device
             encoder = encoder.to(self._device)
@@ -528,7 +546,7 @@ class DecoderBuilder(FluentBuilder[nn.Module]):
         ...     .build())
     """
 
-    def __init__(self, config: TrainingSettings, device: str = "cuda"):
+    def __init__(self, config: TrainingSettings, device: str):
         """Initialize decoder builder.
 
         Args:
@@ -627,6 +645,7 @@ class DecoderBuilder(FluentBuilder[nn.Module]):
         self.validate()
 
         try:
+            from spectramr.models.constructor_filter import declared_constructor_kwargs
             from spectramr.models.factories.model_factory import (
                 ModelRegistry,
                 ParameterMapper,
@@ -646,7 +665,11 @@ class DecoderBuilder(FluentBuilder[nn.Module]):
                 **self._kwargs,
             )
 
-            decoder = decoder_class(**mapped_params)
+            decoder = decoder_class(
+                **declared_constructor_kwargs(
+                    decoder_class, mapped_params, site="model_builders:DecoderBuilder"
+                )
+            )
 
             # Move to device
             decoder = decoder.to(self._device)

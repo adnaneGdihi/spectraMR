@@ -5,15 +5,30 @@ Training strategy for Experiment 5.1: Anatomy-Agnostic Meta-Learning.
 Implements the outer loop for meta-learning (e.g. MAML/Reptile style).
 """
 
+import inspect
 import logging
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
+from pydantic import BaseModel
 
+from spectramr.config.schemas.enums import LifecycleStage
+from spectramr.core.module_utils import unwrap_model
+from spectramr.data.batch_types import read_batch_field
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
-from spectramr.models.losses.computers import UnifiedReconstructionLossComputer
+from spectramr.models.capabilities import StrategyCapabilities
 
 logger = logging.getLogger(__name__)
+
+_RETIRED_MODEL_KEYS = (
+    "meta_lr_inner",
+    "inner_lr",
+    "adaptation_lr",
+    "inner_steps",
+    "num_inner_steps",
+    "adaptation_steps",
+    "first_order",
+)
 
 
 class MetaLearningTrainingStrategy(BaseTrainingStrategy):
@@ -54,14 +69,10 @@ class MetaLearningTrainingStrategy(BaseTrainingStrategy):
     ## Configuration
 
     - `training.training_mode`: 'meta_learning' or 'reconstruction'
-    - Inner-loop hyperparameters (``_meta_hyperparams``) are read from the FIRST
-      present of: ``config.meta_learning`` / ``training.meta_learning`` /
-      ``training.meta`` / ``model.adaptation_config`` / ``model.model_kwargs``,
-      under any of the aliases:
-      ``inner_lr`` | ``meta_lr_inner`` | ``adaptation_lr`` (default 0.01),
-      ``num_inner_steps`` | ``inner_steps`` | ``adaptation_steps`` (default 5),
-      and ``first_order`` (default False). The outer/meta LR is the base
-      optimizer's ``optimization.optimizer.learning_rate``.
+    - Inner-loop hyperparameters (``_meta_hyperparams``) are read from
+      ``training.meta_learning`` only: ``inner_lr`` (default 0.01),
+      ``num_inner_steps`` (default 1) and ``first_order`` (default False).
+      The outer/meta LR is the base optimizer's ``optimization.optimizer.learning_rate``.
 
     ## Loss Components
 
@@ -93,7 +104,6 @@ class MetaLearningTrainingStrategy(BaseTrainingStrategy):
 
     Attributes:
         state: TrainingState with support/query split capability
-        loss_computer: UnifiedReconstructionLossComputer for task losses
         inner_lr: Inner-loop learning rate (task-specific adaptation)
         outer_lr: Outer-loop learning rate (meta-weight update)
         device: Computation device (CUDA/CPU)
@@ -103,26 +113,23 @@ class MetaLearningTrainingStrategy(BaseTrainingStrategy):
         - Nichol et al. (2018): On First-Order Meta-Learning Algorithms
     """
 
+    #: Loss ownership (the inner objective is one configured loss (l1, else mse)).
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset({"l1", "l2"})
+    folds_image_losses: ClassVar[bool | None] = False
+
+    capabilities = StrategyCapabilities(
+        paradigm="meta_learning",
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
+    )
+    # functional_call on the unwrapped module bypasses DDP's all-reduce; no backend is safe.
+    parallel_compat = frozenset()
+
     def __init__(
         self,
         env=None,
         **kwargs: Any,
     ) -> None:
-        """__init__.
-
-        Args:
-            env (Any): Description.
-        """
         super().__init__(env=env, **kwargs)
-
-        # Initialize loss computer for reconstruction using unified pattern
-        self.loss_computer = UnifiedReconstructionLossComputer(
-            config=self.env.config, device=self.device
-        )
-
-        # We need a separate optimizer for the inner loop if not provided by model
-        # But MetaLearningWrapper.adapt_to_domain creates one if needed.
-        pass
 
     def _compute_losses_impl(
         self,
@@ -161,7 +168,8 @@ class MetaLearningTrainingStrategy(BaseTrainingStrategy):
         support_y, query_y = target_batch[:mid], target_batch[mid:]
 
         del epoch  # meta loss is the inner objective; no epoch-warmup schedule
-        model = self.env.generator
+        # Unwrapped: a DDP wrapper prefixes parameter names with ``module.``, which functional_call rejects.
+        model = unwrap_model(self.env.generator)
 
         # MAML inner/outer loop via ``torch.func.functional_call`` against the
         # model's REAL forward signature. There is NO ``adapt_to_domain``
@@ -174,18 +182,26 @@ class MetaLearningTrainingStrategy(BaseTrainingStrategy):
         from torch.func import functional_call
 
         inner_lr, inner_steps, first_order = self._meta_hyperparams()
-        params = {name: p for name, p in model.named_parameters()}
+        params: dict[str, torch.Tensor] = dict(model.named_parameters())
+        # Frozen parameters are not adapted; autograd.grad refuses them.
+        adaptable = [name for name, p in params.items() if p.requires_grad]
 
-        def _forward(p: dict[str, torch.Tensor], x: torch.Tensor) -> torch.Tensor:
-            try:
+        # A model whose forward takes an explicit sampling mask (meta_varnet) must get the real one.
+        mask = read_batch_field(kwargs.get("batch"), "mask")
+        per_row = isinstance(mask, torch.Tensor) and mask.shape[:1] == (batch_size,)
+        support_m, query_m = (mask[:mid], mask[mid:]) if per_row else (mask, mask)
+        needs_mask = "mask" in inspect.signature(model.forward).parameters
+        if needs_mask and mask is None:
+            msg = "meta_learning: the model forward takes a sampling mask but the batch has none."
+            raise ValueError(msg)
+
+        def _forward(
+            p: dict[str, torch.Tensor], x: torch.Tensor, m: torch.Tensor | None
+        ) -> torch.Tensor:
+            if needs_mask:
+                out = functional_call(model, p, (x, m))
+            else:
                 out = functional_call(model, p, (x,))
-            except TypeError:
-                # Models that also need an explicit sampling mask (e.g.
-                # meta_varnet ``forward(masked_kspace, mask, ...)``).
-                mask = kwargs.get("mask")
-                if mask is None:
-                    mask = torch.ones_like(x)
-                out = functional_call(model, p, (x, mask))
             if isinstance(out, dict):
                 out = out.get("reconstruction", next(iter(out.values())))
             if isinstance(out, (tuple, list)):
@@ -200,20 +216,21 @@ class MetaLearningTrainingStrategy(BaseTrainingStrategy):
             adapted = params
             support_loss = support_x.new_zeros(())
             for _ in range(inner_steps):
-                support_loss = self._inner_loss(_forward(adapted, support_x), support_y)
+                support_loss = self._inner_loss(_forward(adapted, support_x, support_m), support_y)
                 grads = torch.autograd.grad(
                     support_loss,
-                    list(adapted.values()),
+                    [adapted[name] for name in adaptable],
                     create_graph=not first_order,
                     allow_unused=True,
                 )
-                adapted = {
-                    name: (p if g is None else p - inner_lr * g)
-                    for (name, p), g in zip(adapted.items(), grads)
+                adapted = adapted | {
+                    name: adapted[name] - inner_lr * g
+                    for name, g in zip(adaptable, grads, strict=True)
+                    if g is not None
                 }
 
             # --- Outer loop: meta loss on the query set with adapted params ---
-            meta_loss = self._inner_loss(_forward(adapted, query_x), query_y)
+            meta_loss = self._inner_loss(_forward(adapted, query_x, query_m), query_y)
 
         return {
             "g_total_loss": meta_loss,
@@ -241,56 +258,23 @@ class MetaLearningTrainingStrategy(BaseTrainingStrategy):
         return create_loss("l1")(pred, target)
 
     def _meta_hyperparams(self) -> tuple[float, int, bool]:
-        """``(inner_lr, inner_steps, first_order)`` scanned across EVERY known
-        config home so the knob is never a silent no-op (CLAUDE.md pitfall #15):
-        a dedicated ``meta_learning`` block (root or under ``training``), the
-        legacy ``training.meta`` block, and ``model.model_kwargs`` (where
-        ``exp_meta_varnet.yaml`` actually puts ``meta_lr_inner`` / ``inner_steps``).
-        Robust to MockConfig (its ``__float__``/``__int__`` collapse-to-0 is
-        treated as "unset") and to dict- or attribute-style blocks."""
+        """``(inner_lr, inner_steps, first_order)`` from ``training.meta_learning`` only.
+
+        The retired model-level spellings raise instead of being silently ignored."""
         cfg = getattr(self, "config", None) or getattr(self.env, "config", None)
-        training = getattr(cfg, "training", None) if cfg is not None else None
-        model = getattr(cfg, "model", None) if cfg is not None else None
-        model_kwargs = getattr(model, "model_kwargs", None) or {}
+        model = getattr(cfg, "model", None)
+        model_kwargs = getattr(model, "model_kwargs", None)
+        stale = [f"model.model_kwargs.{k}" for k in _RETIRED_MODEL_KEYS if isinstance(model_kwargs, dict) and k in model_kwargs]
+        if isinstance(getattr(model, "adaptation_config", None), (dict, BaseModel)):
+            stale.append("model.adaptation_config")
+        if stale:
+            raise ValueError(
+                f"meta_learning: {', '.join(stale)} is no longer read. Declare "
+                "training.meta_learning.{inner_lr, num_inner_steps, first_order} instead."
+            )
+        block = cfg.training.meta_learning
+        if block is None:
+            from spectramr.config.schemas.training.meta_learning import MetaLearningConfig
 
-        blocks: list[Any] = [
-            getattr(cfg, "meta_learning", None) if cfg is not None else None,
-            getattr(training, "meta_learning", None) if training is not None else None,
-            getattr(training, "meta", None) if training is not None else None,
-            # v6 home: MetaLearningModelConfig.adaptation_config (AdaptationConfig
-            # → adaptation_lr / adaptation_steps), see schemas/training/meta_learning.py.
-            getattr(model, "adaptation_config", None) if model is not None else None,
-            model_kwargs,
-        ]
-
-        def _attr(obj: Any, name: str) -> Any:
-            if isinstance(obj, dict):
-                return obj.get(name)
-            return getattr(obj, name, None)
-
-        def _coerce(value: Any, default: float | int) -> float | int:
-            try:
-                coerced = type(default)(value)
-            except (TypeError, ValueError):
-                return default
-            return coerced if coerced else default
-
-        def _read(names: tuple[str, ...], default: float | int) -> float | int:
-            for block in blocks:
-                if block is None:
-                    continue
-                for name in names:
-                    coerced = _coerce(_attr(block, name), default)
-                    if coerced != default:
-                        return coerced
-            return default
-
-        inner_lr = _read(("inner_lr", "meta_lr_inner", "adaptation_lr"), 0.01)
-        inner_steps = _read(("num_inner_steps", "inner_steps", "adaptation_steps"), 1)
-        first_order = False
-        for block in blocks:
-            value = _attr(block, "first_order") if block is not None else None
-            if isinstance(value, bool):
-                first_order = value
-                break
-        return float(inner_lr), max(1, int(inner_steps)), first_order
+            block = MetaLearningConfig()
+        return block.inner_lr, block.num_inner_steps, block.first_order

@@ -22,6 +22,19 @@ def test_parker_aif_nonneg_and_peaks_early() -> None:
     assert aif.argmax().item() < 60
 
 
+def test_parker_aif_matches_the_published_form_without_copying_constants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    t = torch.linspace(0, 300, 61, dtype=torch.float64)
+    a, t0 = torch.tensor([[0.809], [0.330]]).double(), torch.tensor([[0.17046], [0.365]]).double()
+    width = torch.tensor([[0.0563], [0.132]]).double()
+    m = t / 60
+    want = (a / (width * (2 * torch.pi) ** 0.5) * torch.exp(-((m - t0) ** 2) / (2 * width**2))).sum(0)
+    want = want + 1.050 * torch.exp(-0.1685 * m) / (1 + torch.exp(-38.078 * (m - 0.483)))
+    monkeypatch.setattr(torch, "tensor", None)  # torch.tensor(..., device=cuda) blocks on a copy
+    assert torch.allclose(parker_population_aif(t), want, rtol=1e-5)
+
+
 def test_tofts_forward_shape_and_monotone_in_ktrans() -> None:
     t = torch.linspace(0, 300, 151)
     aif = parker_population_aif(t)

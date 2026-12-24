@@ -18,7 +18,7 @@ metadata:
   name: Failing — cycle_bloch_requires_discriminator (cycle_bloch, no disc_component)
 
 training:
-  strategy_class: spectramr.infrastructure.training.strategies.cycle_bloch.CycleBlochStrategy
+  strategy_class: spectramr.infrastructure.training.strategies.cycle_bloch_strategy.CycleBlochStrategy
   training_mode: cycle_bloch    # <<< requires model.discriminator_component
   max_iterations: 10
   device: cuda
@@ -27,14 +27,17 @@ training:
 
 data:
   dataset_type: synthetic
-  coil_processing_mode: rss
-  patch_size: [32, 32, 1]
-  batch_size: 2
-  num_workers: 0
   datasets:
     - name: dummy
       path: databases/m4raw/data/multicoil_train
 
+  loader:
+    batch_size: 2
+    num_workers: 0
+  coils:
+    processing_mode: rss
+  sampling:
+    patch_size: [32, 32, 1]
 model:
   model_type: standard_unet
   in_channels: 1
@@ -42,18 +45,20 @@ model:
   # discriminator_component is intentionally ABSENT — this is the violation
 
 optimization:
-  learning_rate: 0.0001
-  optimizer_type: adam
 
+  optimizer:
+    type: adam
+    learning_rate: 0.0001
 logging:
-  log_interval: 5
-  level: warning
-  log_dir: experiments/results/corpus_failing_cycle_bloch_disc/logs
 
+  sinks:
+    level: warning
+    dir: experiments/results/corpus_failing_cycle_bloch_disc/logs
+  intervals:
+    log: 5
 losses:
-  output_domain: image
   image_losses:
-    - name: mse
+    - name: l2
       weight: 1.0
       enabled: true
   kspace_losses: []
@@ -65,3 +70,5 @@ losses:
     r1_interval: 16
     r1_probability: 0.5
     gan_loss_type: hinge
+  policy:
+    output_domain: image

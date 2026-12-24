@@ -1,20 +1,18 @@
-"""WS-1 physics-03: ``rate`` is a documented alias for ``base_acceleration`` —
-wire it so the advertised behaviour is real, with explicit ``base_acceleration``
-taking precedence."""
+"""``undersampling.rate`` is retired: ``base_acceleration`` is the one spelling."""
 
 from __future__ import annotations
+
+import pytest
+from pydantic import ValidationError
 
 from spectramr.config.schemas.acceleration import AccelerationConfigSchema
 
 
-def test_rate_aliases_base_acceleration() -> None:
-    assert AccelerationConfigSchema(rate=8.0).base_acceleration == 8.0
+def test_rate_is_refused_and_names_base_acceleration() -> None:
+    with pytest.raises(ValidationError, match=r"undersampling\.base_acceleration"):
+        AccelerationConfigSchema(rate=8.0)
+    assert "rate" not in AccelerationConfigSchema.model_fields
 
 
-def test_explicit_base_acceleration_wins_over_rate() -> None:
-    c = AccelerationConfigSchema(rate=8.0, base_acceleration=4.0)
-    assert c.base_acceleration == 4.0
-
-
-def test_default_base_acceleration_without_rate() -> None:
+def test_default_base_acceleration() -> None:
     assert AccelerationConfigSchema().base_acceleration == 4.0

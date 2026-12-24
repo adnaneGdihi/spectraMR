@@ -41,7 +41,7 @@ def test_valid_orders_construct_and_forward(order: str) -> None:
 def _disentangled():
     from spectramr.models.generators.disentangled_mri import DisentangledMRI
 
-    return DisentangledMRI(in_channels=1, style_dim=8, n_downsample=2)
+    return DisentangledMRI(in_channels=1, style_dim=8, num_downsample=2)
 
 
 def test_physics_projection_is_registered_before_forward() -> None:
@@ -69,7 +69,7 @@ def test_vae_physics_posterior_has_a_learned_variance_head() -> None:
 
     det = _disentangled()
     assert det.phys_to_style_logvar is None
-    model = DisentangledMRI(in_channels=1, style_dim=8, n_downsample=2, use_vae=True)
+    model = DisentangledMRI(in_channels=1, style_dim=8, num_downsample=2, use_vae=True)
     assert "phys_to_style_logvar.weight" in model.state_dict()
     phys = torch.rand(2, 4)
     _, mu, logvar = model(torch.randn(2, 1, 32, 32), phys)
@@ -83,7 +83,7 @@ def test_vae_physics_posterior_has_a_learned_variance_head() -> None:
 def test_vae_rejects_a_ready_style_code_as_style_source() -> None:
     from spectramr.models.generators.disentangled_mri import DisentangledMRI
 
-    model = DisentangledMRI(in_channels=1, style_dim=8, n_downsample=2, use_vae=True)
+    model = DisentangledMRI(in_channels=1, style_dim=8, num_downsample=2, use_vae=True)
     with pytest.raises(ValueError, match="carries no posterior"):
         model(torch.randn(1, 1, 32, 32), torch.rand(1, 8))
 
@@ -92,7 +92,7 @@ def _tissue_model():
     from spectramr.models.generators.disentangled_mri import DisentangledMRI
 
     return DisentangledMRI(
-        in_channels=1, style_dim=8, n_downsample=2, output_mode="tissue_params",
+        in_channels=1, style_dim=8, num_downsample=2, output_mode="tissue_params",
         enable_bias_field=True, num_classes=3,
     ).eval()
 
@@ -115,10 +115,22 @@ def test_forward_and_decode_agree_with_decode_tissue() -> None:
     assert torch.allclose(via_decode["predicted_tr"], via_method["predicted_tr"])
 
 
+def test_restyle_tissue_equals_a_second_decode_of_the_same_content() -> None:
+    model = _tissue_model().train()
+    content = model.enc_c(torch.randn(1, 1, 32, 32))
+    first = model.decode_tissue(content, torch.zeros(1, 8))
+    before = dict(first)
+    style = torch.randn(1, 8)
+    restyled, again = model.restyle_tissue(first, style), model.decode_tissue(content, style)
+    assert set(restyled) == set(again)
+    assert all(torch.equal(restyled[k], again[k]) for k in again)
+    assert all(first[k] is before[k] for k in before)
+
+
 def test_decode_tissue_applies_the_bias_field_to_an_image_output() -> None:
     from spectramr.models.generators.disentangled_mri import DisentangledMRI
 
-    model = DisentangledMRI(in_channels=1, style_dim=8, n_downsample=2, enable_bias_field=True).eval()
+    model = DisentangledMRI(in_channels=1, style_dim=8, num_downsample=2, enable_bias_field=True).eval()
     # BiasFieldGenerator emits a fixed 256x256 field, so the image must be 256x256.
     content = model.enc_c(torch.randn(1, 1, 256, 256))
     style = torch.zeros(1, 8)
@@ -134,3 +146,37 @@ def test_condition_style_adds_the_clamped_class_embedding() -> None:
     out = model.condition_style(style, torch.tensor([7]))
     assert torch.allclose(out, model.class_embedding(torch.tensor([2])))
     assert model.condition_style(style, None) is style
+
+
+def test_return_content_is_the_code_encode_content_gives() -> None:
+    model = _disentangled().eval()
+    x, phys = torch.randn(2, 1, 16, 16), torch.randn(2, 4)
+    out, mu, logvar, content = model(x, phys, return_content=True)
+    assert torch.equal(content, model.encode_content(x))
+    plain = model(x, phys)
+    assert len(plain) == 3
+    for got, want in zip((out, mu, logvar), plain, strict=True):
+        assert torch.equal(got, want)
+
+
+def test_unknown_weight_init_raises_and_he_normal_is_kaiming() -> None:
+    """An unlisted ``weight_init`` used to fall through to N(0, 0.02) without notice."""
+    from spectramr.models.generators.disentangled_mri import DisentangledMRI
+
+    with pytest.raises(ValueError, match="Unknown weight_init"):
+        DisentangledMRI(in_channels=1, style_dim=8, num_downsample=2, weight_init="orthogonal")
+    model = DisentangledMRI(in_channels=1, style_dim=8, num_downsample=2, weight_init="he_normal")
+    assert model.weight_init == "kaiming"
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+def test_check_nan_names_the_bad_map_and_reads_the_host_once(bad: float) -> None:
+    from spectramr.models.generators.disentangled_mri import DisentangledMRI
+    from tests.utils.host_reads import host_reads
+
+    maps = {k: torch.zeros(2, 1, 4, 4) for k in ("rho", "t1", "t2")}
+    assert host_reads(lambda: DisentangledMRI._check_nan(maps, "Generator Output")) == 1
+
+    maps["t1"][0, 0, 1, 1] = bad
+    with pytest.raises(RuntimeError, match=r"detected in Generator Output\[t1\]"):
+        DisentangledMRI._check_nan(maps, "Generator Output")

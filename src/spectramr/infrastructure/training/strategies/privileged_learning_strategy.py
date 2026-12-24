@@ -43,13 +43,15 @@ from __future__ import annotations
 import copy
 import logging
 import math
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 import torch.nn as nn
 
+from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.core.module_utils import unwrap_model
 from spectramr.data.batch_types import read_batch_field
+from spectramr.infrastructure.builders.network_settings import check_network_settings
 from spectramr.infrastructure.checkpointing.restore import weights
 from spectramr.infrastructure.distributed.owned_modules import OWNED_MODULE
 from spectramr.infrastructure.physics.marker_estimators import (
@@ -57,6 +59,7 @@ from spectramr.infrastructure.physics.marker_estimators import (
 )
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
 from spectramr.models.blocks.domain_adaptation import grad_reverse
+from spectramr.models.capabilities import StrategyCapabilities
 
 logger = logging.getLogger(__name__)
 
@@ -137,6 +140,39 @@ class PrivilegedLearningStrategy(BaseTrainingStrategy):
       teacher is loaded from; required when ``beta > 0``
     """
 
+    capabilities = StrategyCapabilities(
+        paradigm="privileged_learning",
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
+    )
+
+    #: The student validates on the plain input with one ``generator(x)`` forward.
+    inference_family: ClassVar[str | None] = "reconstruction"
+
+    #: The objective is inline and weighted by ``training.privileged`` (alpha/beta/delta); recon
+    #: and distill are restricted to the synthetic samples, so no image loss is folded on top.
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset()
+    folds_image_losses: ClassVar[bool | None] = False
+
+    @classmethod
+    def _is_teacher(cls, config: object) -> bool:
+        training = config.training
+        cfg = training.privileged if training is not None else None
+        return str(getattr(cfg, "stage", "student")) == "teacher"
+
+    @classmethod
+    def resolve_inference_family(cls, config: object) -> str | None:
+        """``reconstruction`` for the student stage; the teacher needs the marker."""
+        return None if cls._is_teacher(config) else cls.inference_family
+
+    @classmethod
+    def resolve_inference_requirement(cls, config: object) -> str | None:
+        if cls._is_teacher(config):
+            return (
+                "Its teacher stage validates on input + marker, and a bare input file "
+                "carries no marker."
+            )
+        return None
+
     # parallel_compat: The domain discriminator is an owned module, wrapped in __init__ and called
     # through call_owned. The teacher is a frozen copy taken after the env broadcast, never trained.
     parallel_compat = frozenset({"replicated"})
@@ -200,6 +236,7 @@ class PrivilegedLearningStrategy(BaseTrainingStrategy):
         """The frozen teacher: the student architecture with the stage-1 weights loaded exactly."""
         teacher = copy.deepcopy(unwrap_model(student))
         report = weights(self._teacher_checkpoint, "generator", teacher, policy="exact")
+        check_network_settings(report, self.config.model, refuse=True)
         for p in teacher.parameters():
             p.requires_grad_(False)
         teacher.eval()
@@ -440,7 +477,8 @@ class PrivilegedLearningStrategy(BaseTrainingStrategy):
             # "_features", ...)`` always fell through to the prediction anyway,
             # so we discriminate on it explicitly rather than mask the dead
             # branch behind an attribute that never exists.)
-            disc_logits = self.call_owned("_domain_discriminator", student_pred, lambda_=self._delta)
+            # delta is the loss weight only; the reversal is unit-scaled (it was delta^2 on the student).
+            disc_logits = self.call_owned("_domain_discriminator", student_pred, lambda_=1.0)
             disc_loss = nn.functional.binary_cross_entropy_with_logits(
                 disc_logits,
                 domain_label,

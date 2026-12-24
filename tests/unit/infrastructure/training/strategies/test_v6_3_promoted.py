@@ -12,7 +12,11 @@ Each test instantiates the relevant module/helper and verifies:
 from __future__ import annotations
 
 import math
+
+import pytest
 import torch
+
+from spectramr.infrastructure.training.loop_state import LoopState
 
 
 # ----------------------------------------------------------------------------
@@ -24,6 +28,7 @@ def test_diffeomorphic_exp_zero_is_identity():
     )
 
     s = DiffeomorphicReconStrategy.__new__(DiffeomorphicReconStrategy)
+    s.loop_state = LoopState()
     s.n_squarings = 6
     v = torch.zeros(2, 2, 16, 16)
     grid = s.exp_velocity(v)
@@ -38,6 +43,7 @@ def test_diffeomorphic_smoothness_and_fold_penalty():
     )
 
     s = DiffeomorphicReconStrategy.__new__(DiffeomorphicReconStrategy)
+    s.loop_state = LoopState()
     v = torch.randn(1, 2, 16, 16) * 0.1
     smooth = DiffeomorphicReconStrategy._smoothness(v)
     det = DiffeomorphicReconStrategy._jacobian_determinant(v)
@@ -52,6 +58,7 @@ def test_spin_sde_zero_diffusion_t2_decay():
     from spectramr.infrastructure.training.strategies.spin_sde_strategy import SpinSDEStrategy
 
     s = SpinSDEStrategy.__new__(SpinSDEStrategy)
+    s.loop_state = LoopState()
     s.n_steps = 200
     s.dt = 1e-4
     s.diffusion = 0.0
@@ -103,6 +110,7 @@ def test_cross_contrast_corruption_schedule():
     )
 
     s = Strat.__new__(Strat)
+    s.loop_state = LoopState()
     s.sigma_max = 0.0  # turn off noise → deterministic check
     k_src = torch.randn(2, 1, 8, 8)
     k_dst = torch.randn(2, 1, 8, 8)
@@ -141,6 +149,7 @@ def test_pgd_attack_linf_bound():
     )
 
     s = AdversarialRobustnessStrategy.__new__(AdversarialRobustnessStrategy)
+    s.loop_state = LoopState()
     s.epsilon = 0.05
     s.attack_steps = 5
     s.attack_norm = "linf"
@@ -167,6 +176,7 @@ def test_svt_zeros_small_singular_values():
     )
 
     s = LowRankSparseStrategy.__new__(LowRankSparseStrategy)
+    s.loop_state = LoopState()
     s.tau_low_rank = 1.0
     X = torch.randn(2, 3, 16) * 0.1  # singular values < 1
     L, sv_sum = s._svt(X, tau=s.tau_low_rank)
@@ -178,9 +188,12 @@ def test_svt_zeros_small_singular_values():
 # QSM pipeline: end-to-end pass through chains primitives
 # ----------------------------------------------------------------------------
 def test_qsm_pipeline_runs():
-    from spectramr.infrastructure.training.strategies.qsm_pipeline_strategy import QSMPipelineStrategy
+    from spectramr.infrastructure.training.strategies.qsm_pipeline_strategy import (
+        QSMPipelineStrategy,
+    )
 
     s = QSMPipelineStrategy.__new__(QSMPipelineStrategy)
+    s.loop_state = LoopState()
     field = torch.randn(1, 1, 8, 8, 8) * 0.01
     out = s.run_pipeline({"field_map": field})
     for k in ("field_map", "unwrapped", "background_removed", "chi"):
@@ -227,7 +240,7 @@ def test_stochastic_interpolant_endpoints():
 # JEPA multi-block mask: context + targets disjoint
 # ----------------------------------------------------------------------------
 def test_jepa_multi_block_mask_disjoint():
-    from spectramr.infrastructure.training.strategies.jepa_strategy import multi_block_mask
+    from spectramr.infrastructure.training.strategies.jepa_masks import multi_block_mask
 
     ctx, tgts = multi_block_mask(32, 32, n_targets=3, ctx_scale=0.85, tgt_scale=0.2)
     occupied = torch.zeros(32, 32, dtype=torch.bool)
@@ -248,6 +261,7 @@ def test_field_probe_demod_round_trip():
     )
 
     s = Strat.__new__(Strat)
+    s.loop_state = LoopState()
     H = 16
     k = torch.complex(torch.randn(2, 1, H, H), torch.randn(2, 1, H, H))
     phase = torch.randn(2, H) * 0.1
@@ -375,7 +389,7 @@ def test_peft_lora_freezes_base():
 
 
 def test_peft_adapter_method_replaces_module():
-    from spectramr.infrastructure.distributed.peft_inject import inject_peft, AdapterModule
+    from spectramr.infrastructure.distributed.peft_inject import AdapterModule, inject_peft
 
     class Cfg:
         enabled = True
@@ -396,7 +410,7 @@ def test_peft_adapter_method_replaces_module():
 
 
 def test_peft_prefix_tuning_replaces_module():
-    from spectramr.infrastructure.distributed.peft_inject import inject_peft, PrefixModule
+    from spectramr.infrastructure.distributed.peft_inject import PrefixModule, inject_peft
 
     class Cfg:
         enabled = True
@@ -433,3 +447,156 @@ def test_peft_bitfit_only_biases():
             assert p.requires_grad
         else:
             assert not p.requires_grad
+
+
+def test_coord_kspace_gen_raises_without_measured_kspace(monkeypatch) -> None:
+    from spectramr.infrastructure.training.strategies.coord_kspace_gen_strategy import (
+        CoordKSpaceGenStrategy,
+    )
+    from spectramr.infrastructure.training.strategies.diffusion import DiffusionTrainingStrategy
+
+    monkeypatch.setattr(
+        DiffusionTrainingStrategy, "_compute_losses_impl", lambda self, **kw: {"loss_total": 0.0}
+    )
+    s = object.__new__(CoordKSpaceGenStrategy)
+    s.loop_state = LoopState()
+    s.lambda_dc, s.lambda_radial = 1.0, 1e-2
+    img = torch.zeros(1, 1, 4, 4)
+    # ``kspace`` is an image-domain alias in the subject builder and must not be consumed.
+    with pytest.raises(ValueError, match="measured_kspace"):
+        s._compute_losses_impl(img, img, 0, batch={"input": img, "kspace": img})
+
+
+def test_girf_aware_raises_without_gradient_waveform() -> None:
+    from spectramr.infrastructure.training.strategies.girf_aware_strategy import GIRFAwareStrategy
+
+    s = object.__new__(GIRFAwareStrategy)
+    s.loop_state = LoopState()
+    img = torch.zeros(1, 1, 4, 4)
+    with pytest.raises(ValueError, match="gradient_waveform"):
+        s._compute_losses_impl(img, img, 0, batch={"input": img})
+
+
+def test_field_probe_coupled_raises_without_b0_trace() -> None:
+    from spectramr.infrastructure.training.strategies.field_probe_coupled_strategy import (
+        FieldProbeCoupledStrategy,
+    )
+
+    s = object.__new__(FieldProbeCoupledStrategy)
+    s.loop_state = LoopState()
+    img = torch.zeros(1, 1, 4, 4)
+    with pytest.raises(ValueError, match="b0_trace"):
+        s._compute_losses_impl(img, img, 0, batch={"input": img, "kspace": img})
+
+
+def _stub_parent(monkeypatch, module: str, name: str) -> None:
+    import importlib
+
+    parent = getattr(importlib.import_module(module), name)
+    monkeypatch.setattr(parent, "_compute_losses_impl", lambda self, **kw: {"loss_total": torch.zeros(())})
+
+
+_S = "spectramr.infrastructure.training.strategies."
+
+
+def test_mri_slam_raises_without_trajectory(monkeypatch) -> None:
+    from spectramr.infrastructure.training.strategies.mri_slam_strategy import MRISLAMStrategy
+
+    _stub_parent(monkeypatch, _S + "reconstruction", "ReconstructionTrainingStrategy")
+    s = object.__new__(MRISLAMStrategy)
+    s.loop_state = LoopState()
+    s.lambda_photometric = 0.5
+    img = torch.zeros(1, 1, 4, 4)
+    with pytest.raises(ValueError, match="trajectory"):
+        s._compute_losses_impl(img, img, 0, batch={"input": img, "subject_id": "s1"})
+
+
+def test_mri_slam_raises_without_photometric_inputs_unless_the_lambda_is_zero(monkeypatch) -> None:
+    from spectramr.infrastructure.training.strategies.mri_slam_strategy import MRISLAMStrategy
+
+    _stub_parent(monkeypatch, _S + "reconstruction", "ReconstructionTrainingStrategy")
+    s = object.__new__(MRISLAMStrategy)
+    s.loop_state = LoopState()
+    s.lambda_photometric = 0.5
+    img = torch.zeros(1, 1, 4, 4)
+    batch = {"input": img, "subject_id": "s1", "trajectory": torch.zeros(1, 8, 2)}
+    with pytest.raises(ValueError, match="prediction"):
+        s._compute_losses_impl(img, img, 0, batch=batch)
+
+
+def test_bloch_bottleneck_raises_without_predicted_params(monkeypatch) -> None:
+    from spectramr.infrastructure.training.strategies.bloch_bottleneck_strategy import (
+        BlochBottleneckStrategy,
+    )
+
+    _stub_parent(
+        monkeypatch, _S + "multi_param_mapping_strategy", "OneShotMultiParameterStrategy"
+    )
+    s = object.__new__(BlochBottleneckStrategy)
+    s.loop_state = LoopState()
+    img = torch.zeros(1, 1, 4, 4)
+    with pytest.raises(ValueError, match="predicted_params"):
+        s._compute_losses_impl(img, img, 0, batch={"input": img})
+
+
+def test_cycle_bloch_twin_raises_without_predicted_params(monkeypatch) -> None:
+    from spectramr.infrastructure.training.strategies.cycle_bloch_digital_twin_strategy import (
+        CycleBlochDigitalTwinStrategy,
+    )
+    from spectramr.infrastructure.training.strategies.cycle_bloch_strategy import CycleBlochStrategy
+
+    monkeypatch.setattr(
+        CycleBlochStrategy, "_compute_losses_impl", lambda self, **kw: {"loss_total": torch.zeros(())}
+    )
+    s = object.__new__(CycleBlochDigitalTwinStrategy)
+    s.loop_state = LoopState()
+    img = torch.zeros(1, 1, 4, 4)
+    with pytest.raises(ValueError, match="predicted_params"):
+        s._compute_losses_impl(img, img, 0, batch={"input": img})
+
+
+def test_coord_kspace_gen_radial_profile_averages_coils_and_reads_the_host_once() -> None:
+    from spectramr.infrastructure.training.strategies import coord_kspace_gen_strategy as mod
+    from tests.utils.host_reads import host_reads
+
+    profile = mod.CoordKSpaceGenStrategy._radial_profile
+    mag = torch.rand(2, 3, 12, 9)
+    coils = torch.stack([profile(mag[:, c : c + 1]) for c in range(3)])
+    assert torch.allclose(profile(mag), coils.mean(dim=0))
+    assert profile(torch.ones(1, 1, 12, 9))[0].unique().tolist() in ([1.0], [0.0, 1.0])
+    assert host_reads(lambda: profile(mag)) == 0
+
+
+@pytest.mark.parametrize("contrast", [False, True])
+def test_coord_kspace_gen_evaluates_a_shared_grid_once(monkeypatch, contrast: bool) -> None:
+    from spectramr.infrastructure.training.strategies import coord_kspace_gen_strategy as mod
+    from spectramr.infrastructure.training.strategies.diffusion import DiffusionTrainingStrategy
+    from spectramr.models.blocks.siren_inr import kspace_coordinate_grid
+
+    monkeypatch.setattr(
+        DiffusionTrainingStrategy,
+        "_compute_losses_impl",
+        lambda self, **kw: {"loss_total": torch.zeros(())},
+    )
+    torch.manual_seed(0)
+    s = object.__new__(mod.CoordKSpaceGenStrategy)
+    s.lambda_dc, s.lambda_radial = 1.0, 1e-2
+    net = torch.nn.Linear(3 if contrast else 2, 2, dtype=torch.float64)
+    rows: list[int] = []
+
+    def siren(coords: torch.Tensor) -> torch.Tensor:
+        rows.append(coords.shape[0])
+        return net(coords.double())
+
+    monkeypatch.setattr(s, "_ensure_siren", lambda *a: siren, raising=False)
+    batch = {"measured_kspace": torch.randn(3, 2, 6, 5, dtype=torch.complex128)}
+    if contrast:
+        batch["contrast_id"] = torch.tensor([0, 1, 2])
+    grid = kspace_coordinate_grid(6, 5, torch.device("cpu")).expand(3, -1, -1)
+    grads = []
+    for b in (batch, {**batch, "coords": grid}):
+        loss = s._compute_losses_impl(None, None, 0, batch=b)["loss_total"]
+        grads.append((loss, *torch.autograd.grad(loss, list(net.parameters()))))
+    assert rows == [3 if contrast else 1, 3]
+    for got, want in zip(*grads, strict=True):
+        assert torch.allclose(got, want, rtol=1e-12)

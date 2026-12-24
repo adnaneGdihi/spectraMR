@@ -7,6 +7,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from spectramr.core.seed_draws import fixture_rng
+
 
 def make_predictions_df() -> pd.DataFrame:
     """``predicted`` vs ``target`` long table for regression-style plotters."""
@@ -70,6 +72,21 @@ def make_accel_frame() -> pd.DataFrame:
                     }
                 )
     return pd.DataFrame(rows)
+
+
+def make_conformal_maps_frame() -> pd.DataFrame:
+    """Coverage and width maps on a 4x4 grid (fig_conformal_maps)."""
+    rng = fixture_rng(7)
+    grid = np.indices((4, 4)).reshape(2, -1)
+    return pd.DataFrame(
+        {
+            "row": grid[0],
+            "col": grid[1],
+            "coverage": 0.9 + 0.02 * rng.standard_normal(16),
+            "width": 1.0 + rng.random(16),
+            "constant_width": False,
+        }
+    )
 
 
 def make_calibration_frame() -> pd.DataFrame:

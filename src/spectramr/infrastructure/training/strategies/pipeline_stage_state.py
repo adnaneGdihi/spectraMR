@@ -13,6 +13,8 @@ from typing import Any
 
 from torch import nn
 
+from spectramr.infrastructure.training.trainable_selection import set_trainable
+
 #: The key of the multi-stage entry inside the ``strategy`` part.
 PIPELINE_KEY = "pipeline"
 #: The ``models`` key prefix of a stage's weights; the reader's ``stage:<name>`` part.
@@ -40,11 +42,6 @@ def capture_pipeline_state(strategy: Any) -> dict[str, Any]:
         "frozen_by_early_stopping": sorted(getattr(strategy, "_es_frozen", ())),
         "all_unfrozen": bool(strategy._all_unfrozen),
     }
-
-
-def _set_trainable(module: nn.Module, flag: bool) -> None:
-    for param in module.parameters():
-        param.requires_grad = flag
 
 
 def check_pipeline_state(strategy: Any, entry: Mapping[str, Any] | None) -> None:
@@ -90,13 +87,13 @@ def restore_pipeline_state(
     # _register_global_params sees the stale list and adds no group.
     if entry["all_unfrozen"]:
         for module in strategy.multi_stages.values():
-            _set_trainable(module, True)
+            set_trainable(module, True)
         strategy._trainable_params = strategy._collect_trainable_params()
         strategy._register_global_params()
         strategy._all_unfrozen = True
     frozen = set(entry["frozen_by_early_stopping"])
     for name in frozen:
-        _set_trainable(strategy.multi_stages[name], False)
+        set_trainable(strategy.multi_stages[name], False)
     strategy._es_frozen = frozen
     strategy._trainable_params = strategy._collect_trainable_params()
     if load_optimizer:

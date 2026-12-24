@@ -17,15 +17,7 @@ from spectramr.models.registry import register_model
 class ResNetGenerator(nn.Module):
     """ResNetGenerator class."""
 
-    def __init__(self, input_nc=1, output_nc=1, ngf=64, n_blocks=6):
-        """__init__.
-
-        Args:
-            input_nc (Any): Description.
-            output_nc (Any): Description.
-            ngf (Any): Description.
-            n_blocks (Any): Description.
-        """
+    def __init__(self, input_nc=1, output_nc=1, ngf=64, num_blocks=6):
         super().__init__()
         model = [
             nn.ReflectionPad2d(3),
@@ -46,7 +38,7 @@ class ResNetGenerator(nn.Module):
 
         # ResBlocks
         mult = 2**n_downsampling
-        for i in range(n_blocks):
+        for _ in range(num_blocks):
             model += [ResnetBlock(ngf * mult)]
 
         # Z_anat is the encoder output (after the ResBlocks): the split index below.
@@ -82,25 +74,6 @@ class ResNetGenerator(nn.Module):
         return self.model[self._anatomy_split :](z), z
 
     def forward(self, x: Tensor) -> Tensor:
-        """forward.
-
-        Args:
-            x (Tensor): Description.
-        Returns:
-            Tensor: Description.
-
-        forward method for ResNetGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.model(x)
 
 
@@ -108,11 +81,6 @@ class ResnetBlock(nn.Module):
     """ResnetBlock class."""
 
     def __init__(self, dim):
-        """__init__.
-
-        Args:
-            dim (Any): Description.
-        """
         super().__init__()
         self.conv_block = nn.Sequential(
             nn.ReflectionPad2d(1),
@@ -125,25 +93,6 @@ class ResnetBlock(nn.Module):
         )
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for ResnetBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return x + self.conv_block(x)
 
 
@@ -151,13 +100,6 @@ class NLayerDiscriminator(nn.Module):
     """NLayerDiscriminator class."""
 
     def __init__(self, input_nc=1, ndf=64, n_layers=3):
-        """__init__.
-
-        Args:
-            input_nc (Any): Description.
-            ndf (Any): Description.
-            n_layers (Any): Description.
-        """
         super().__init__()
         kw = 4
         padw = 1
@@ -180,38 +122,14 @@ class NLayerDiscriminator(nn.Module):
         self.model = nn.Sequential(*sequence)
 
     def forward(self, input):
-        """forward.
-
-        Args:
-            input (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for NLayerDiscriminator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            input (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.model(input)
 
 
+@register_model(name="cycle_gan", training_mode="gan")
 class CycleGAN(nn.Module):
     """Container for CycleGAN training steps."""
 
     def __init__(self, input_nc=1, output_nc=1):
-        """__init__.
-
-        Args:
-            input_nc (Any): Description.
-            output_nc (Any): Description.
-        """
         super().__init__()
         self.netG_A = ResNetGenerator(input_nc, output_nc)  # A->B (e.g. 3T -> 7T)
         self.netG_B = ResNetGenerator(output_nc, input_nc)  # B->A (e.g. 7T -> 3T)
@@ -223,21 +141,7 @@ class CycleGAN(nn.Module):
         self.mse_loss = nn.MSELoss()
 
     def forward(self, real_A: Tensor, real_B: Tensor) -> dict[str, Tensor]:
-        """Performs a forward pass and computes losses for one batch.
-
-        forward method for CycleGAN.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            real_A (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            real_B (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            dict[str, Tensor]: Dictionary containing tensor outputs.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Performs a forward pass and computes losses for one batch."""
         fake_B = self.netG_A(real_A)
         rec_A = self.netG_B(fake_B)
 

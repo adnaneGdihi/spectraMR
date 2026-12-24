@@ -18,11 +18,6 @@ class LAM_Module(nn.Module):
     """Local Attention Module for spatial attention."""
 
     def __init__(self, in_dim: int):
-        """__init__.
-
-        Args:
-            in_dim (int): Description.
-        """
         super().__init__()
         self.chanel_in = in_dim
 
@@ -34,20 +29,7 @@ class LAM_Module(nn.Module):
             x: input features with shape [N, C, H, W]
 
         Returns:
-            output features with attention applied
-
-        forward method for LAM_Module.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            output features with attention applied"""
         m_batchsize, C, height, width = x.size()
         proj_query = x.view(m_batchsize, C, -1)
         proj_key = x.view(m_batchsize, C, -1).permute(0, 2, 1)
@@ -67,11 +49,6 @@ class CAM_Module(nn.Module):
     """Channel Attention Module for channel-wise attention."""
 
     def __init__(self, in_dim: int):
-        """__init__.
-
-        Args:
-            in_dim (int): Description.
-        """
         super().__init__()
         self.chanel_in = in_dim
 
@@ -83,20 +60,7 @@ class CAM_Module(nn.Module):
             x: input features with shape [N, C, H, W]
 
         Returns:
-            output features with attention applied
-
-        forward method for CAM_Module.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            output features with attention applied"""
         m_batchsize, C, height, width = x.size()
         proj_query = x.view(m_batchsize, C, -1).permute(0, 2, 1)
         proj_key = x.view(m_batchsize, C, -1)
@@ -116,30 +80,12 @@ class CSAM_Module(nn.Module):
     """Cross-Scale Attention Module combining LAM and CAM."""
 
     def __init__(self, in_dim: int):
-        """__init__.
-
-        Args:
-            in_dim (int): Description.
-        """
         super().__init__()
         self.lam = LAM_Module(in_dim)
         self.cam = CAM_Module(in_dim)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Apply both local and channel attention.
-
-        forward method for CSAM_Module.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Apply both local and channel attention."""
         x = self.lam(x)
         x = self.cam(x)
         return x
@@ -156,15 +102,6 @@ class HANBlock(nn.Module):
         bias: bool = True,
         act: nn.Module = nn.ReLU(inplace=True),
     ):
-        """__init__.
-
-        Args:
-            n_feat (int): Description.
-            kernel_size (int): Description.
-            reduction (int): Description.
-            bias (bool): Description.
-            act (nn.Module): Description.
-        """
         super().__init__()
 
         self.conv1 = nn.Conv2d(
@@ -194,20 +131,7 @@ class HANBlock(nn.Module):
         self.act = act
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass through HAN block.
-
-        forward method for HANBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass through HAN block."""
         res = self.conv1(x)
         res = self.act(res)
 
@@ -235,7 +159,7 @@ class HANGenerator(nn.Module, IGenerator):
         in_channels: int = 1,
         out_channels: int = 1,
         n_feat: int = 64,
-        n_blocks: int = 8,
+        num_blocks: int = 8,
         scale: int = 4,
     ):
         """Initialize HAN generator.
@@ -244,7 +168,7 @@ class HANGenerator(nn.Module, IGenerator):
             in_channels: Number of input channels
             out_channels: Number of output channels
             n_feat: Number of feature channels
-            n_blocks: Number of HAN blocks
+            num_blocks: Number of HAN blocks
             scale: Upscaling factor
 
         """
@@ -258,7 +182,7 @@ class HANGenerator(nn.Module, IGenerator):
         self.conv_first = nn.Conv2d(in_channels, n_feat, 3, padding=1, bias=True)
 
         # HAN blocks
-        self.han_blocks = nn.ModuleList([HANBlock(n_feat) for _ in range(n_blocks)])
+        self.han_blocks = nn.ModuleList([HANBlock(n_feat) for _ in range(num_blocks)])
 
         # Feature fusion
         self.conv_after_body = nn.Conv2d(n_feat, n_feat, 3, padding=1, bias=True)
@@ -294,20 +218,7 @@ class HANGenerator(nn.Module, IGenerator):
             x: Input tensor of shape [N, C, H, W]
 
         Returns:
-            Output tensor of shape [N, out_channels, H*scale, W*scale]
-
-        forward method for HANGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Output tensor of shape [N, out_channels, H*scale, W*scale]"""
         # Skip connection
         skip = self.skip_conv(x)
 
@@ -398,6 +309,6 @@ def create_han_generator(
         in_channels=in_channels,
         out_channels=out_channels,
         n_feat=n_feat,
-        n_blocks=n_blocks,
+        num_blocks=n_blocks,
         scale=scale,
     )

@@ -51,7 +51,8 @@ def test_a_strategy_without_a_config_is_treated_as_single_process() -> None:
     [
         "spectramr.infrastructure.training.strategies.mixins.conditioning_mixin",
         "spectramr.infrastructure.training.strategies.virtual_fiducial_strategy",
-        "spectramr.infrastructure.training.strategies.diffusion",
+        # The diffusion audit site moved out of strategy.py with the x-diffusion conditioning.
+        "spectramr.infrastructure.training.strategies.diffusion.x_diffusion_conditioning",
     ],
 )
 def test_no_strategy_calls_add_param_group_directly(module: str) -> None:

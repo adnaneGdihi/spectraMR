@@ -103,3 +103,9 @@ def test_model_input_is_a_context_field() -> None:
     x = torch.zeros(1, 1, 2, 2)
     assert MetricContext(model_input=x).has("model_input")
     assert MetricContext.from_kwargs({"model_input": x}).model_input is x
+
+
+def test_acquirable_plane_is_a_context_field() -> None:
+    plane = torch.ones(1, 4, 4, dtype=torch.bool)
+    assert resolve_context(None, {"acquirable": plane}).acquirable is plane
+    assert MetricContext().acquirable is None

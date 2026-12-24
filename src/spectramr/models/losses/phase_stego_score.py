@@ -26,7 +26,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 
-from spectramr.infrastructure.physics.fft_ops import _to_complex
+from spectramr.infrastructure.physics.fft_ops import _to_complex, fft2c
 from spectramr.models.losses.registry import register_loss
 
 
@@ -85,7 +85,12 @@ class PhaseStegoScoreLoss(nn.Module):
         # geometry without the magnitude confound.
         phase_unit = torch.complex(torch.cos(phase), torch.sin(phase))
         if self.basis == "fourier":
-            spectrum: torch.Tensor = torch.fft.fftn(phase_unit, dim=(-2, -1), norm="ortho")
+            # The marker template is stored with DC at index 0, so the centred transform is
+            # shifted back to that layout: ifftshift(fft2c(fftshift(x))) is the plain ortho FFT.
+            dims = (-2, -1)
+            spectrum: torch.Tensor = torch.fft.ifftshift(
+                fft2c(torch.fft.fftshift(phase_unit, dim=dims)), dim=dims
+            )
             return spectrum
         # Haar-style 2-D wavelet via stride-2 convolutions (LL band).
         # Avoids a hard dependency on PyWavelets.

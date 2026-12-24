@@ -47,15 +47,15 @@ _SPATIAL_2D = [
     "variational_network",
     "diff_varnet",
     "mamba_unet",
-    "enhanced_kan_unet",
+    "kan_unet",
     # batch 2
     "kspace_gpt",
     "diffusion_unet",
     "swin_diff_rec",
     "varnet",
-    "attention_unet",
-    "vit_kan",
-    "refined_kan_unet",
+    # The 2D declaration followed the attention_variants ViT-KAN to `vit_with_kan`; the
+    # attention_variants AttentionUNet it described is no longer registered.
+    "vit_with_kan",
     "diff_varnet_kan",
     "multicontrast_fusion",
     "d2_mamba",
@@ -102,7 +102,7 @@ def test_agnostic_models_do_not_declare_a_domain(caps_for):
     # it now aliases `configurable_unet`, which DOES declare image->image, so
     # asserting `input_domain is None` over it would assert the opposite of what
     # that model advertises.
-    for name in ("unet", "se_residual_unet", "nafnet", "mamba", "enhanced_kan_unet"):
+    for name in ("unet", "se_residual_unet", "nafnet", "mamba"):
         caps = caps_for(name)
         assert caps.input_domain is None
         assert caps.output_domain is None

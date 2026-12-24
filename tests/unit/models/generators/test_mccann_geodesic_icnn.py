@@ -10,7 +10,7 @@ from tests.utils.repo_scripts import require_repo_file
 
 
 def _net(**kw) -> McCannGeodesicICNN:
-    return McCannGeodesicICNN(hidden_channels=16, n_layers=3, **kw)
+    return McCannGeodesicICNN(hidden_channels=16, num_layers=3, **kw)
 
 
 def _fields(b_s, b_t, n=2):

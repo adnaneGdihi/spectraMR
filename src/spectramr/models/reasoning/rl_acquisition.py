@@ -21,12 +21,6 @@ class MRIEnv:
     """
 
     def __init__(self, shape=(32, 32), max_steps=10):
-        """__init__.
-
-        Args:
-            shape (Any): Description.
-            max_steps (Any): Description.
-        """
         self.shape = shape
         self.max_steps = max_steps
         self.current_step = 0
@@ -35,11 +29,6 @@ class MRIEnv:
         self.ground_truth = torch.randn(1, 1, *shape)  # Dummy
 
     def reset(self) -> torch.Tensor:
-        """reset.
-
-        Returns:
-            torch.Tensor: Description.
-        """
         self.current_step = 0
         self.mask = torch.zeros(self.shape[0])
         self.ground_truth = torch.randn(1, 1, *self.shape)  # New sample
@@ -48,11 +37,6 @@ class MRIEnv:
     def _get_obs(self) -> torch.Tensor:
         # Observation: Current Mask state
         # In real RL, would return zero-filled recon + mask
-        """_get_obs.
-
-        Returns:
-            torch.Tensor: Description.
-        """
         return self.mask.clone()
 
     def step(self, action: int) -> tuple[torch.Tensor, float, bool]:
@@ -81,11 +65,6 @@ class ActiveScanner(nn.Module):
     """
 
     def __init__(self, num_lines: int = 32):
-        """__init__.
-
-        Args:
-            num_lines (int): Description.
-        """
         super().__init__()
         self.num_lines = num_lines
 
@@ -97,30 +76,10 @@ class ActiveScanner(nn.Module):
     def forward(self, mask_state: torch.Tensor) -> torch.Tensor:
         """
         Predict logits for next line to acquire.
-        Prioritize unacquired lines? The net should learn this.
-
-        forward method for ActiveScanner.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            mask_state (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        Prioritize unacquired lines? The net should learn this."""
         return self.net(mask_state)
 
     def select_action(self, mask_state: torch.Tensor) -> int:
-        """select_action.
-
-        Args:
-            mask_state (torch.Tensor): Description.
-        Returns:
-            int: Description.
-        """
         logits = self(mask_state)
         # Mask out already acquired lines actions to force exploration?
         # Standard RL would let it learn, but we can heuristic mask.
@@ -130,9 +89,4 @@ class ActiveScanner(nn.Module):
 
 
 def create_rl_mri(**kwargs):
-    """create_rl_mri.
-
-    Returns:
-        Any: Description.
-    """
     return ActiveScanner(**kwargs)

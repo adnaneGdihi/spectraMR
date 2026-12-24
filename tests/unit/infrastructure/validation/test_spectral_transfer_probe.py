@@ -264,6 +264,12 @@ def test_complex_unet_rms_norm_scores_far_below_none():
     ``ComplexRMSNorm`` divisor falls by 2 and the trunk gains 2x over the flat
     full-resolution skip at every up-step. Both nets are built from the same
     seed, so the only difference between the two readings is that norm.
+
+    The ``none`` net does not read 1.0 either: the coarser levels see only the
+    cropped k-space centre, so the centre sums skip and trunk while the outer band
+    is carried by the full-resolution skip alone. That leaves a smooth fall to a
+    plateau near 0.7 (0.70 to 0.72 over three seeds). The ~1.0 read before the
+    time norm lost its additive shift was that shift's flat floor over every bin.
     """
     from spectramr.models.generators.complex_unet import ComplexUNet
 
@@ -282,7 +288,7 @@ def test_complex_unet_rms_norm_scores_far_below_none():
     none = _measure(build("none"), channels=8, n_bins=12)
 
     assert rms.outer_band_retention < 0.5
-    assert none.outer_band_retention > 0.8
+    assert none.outer_band_retention > 0.65
     assert rms.outer_band_retention < 0.6 * none.outer_band_retention
     # The roll-off is a shape, not an overall attenuation: DC survives in both.
     assert rms.normalized[0] == pytest.approx(1.0)

@@ -67,15 +67,3 @@ __all__ = [
     # Multi-stage pipeline
     "MultiTrainingStrategy",
 ]
-
-
-def _validate_registry() -> None:
-    """Validate that all exported strategies are registered in the factory."""
-    from spectramr.infrastructure.training.strategy_factory import TrainingStrategyFactory
-
-    # Simple validation to ensure factory can load what we export
-    # This acts as a self-check for the module
-    pass
-
-
-_validate_registry()

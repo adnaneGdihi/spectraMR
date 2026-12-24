@@ -235,6 +235,45 @@ def test_does_not_flag_a_retry_that_supplies_more_arguments() -> None:
     assert hits == set()
 
 
+def test_does_not_flag_an_empty_default_after_a_signature_read() -> None:
+    # The `virtual_fiducial_strategy._marker_inputs_accepted` shape: the handler binds an
+    # empty value of the same builtin type; no callable is called again with fewer arguments.
+    hits = _hits(
+        "def accepted(fn):\n"
+        "    try:\n"
+        "        found = frozenset({'a'} & set(inspect.signature(fn).parameters))\n"
+        "    except (TypeError, ValueError):\n"
+        "        found = frozenset()\n"
+        "    return found\n"
+    )
+    assert hits == set()
+
+
+def test_flags_a_retry_beside_an_empty_default() -> None:
+    hits = _hits(
+        "def step(gen, x, t):\n"
+        "    try:\n"
+        "        out = gen(x, t)\n"
+        "        seen = set(out)\n"
+        "    except TypeError:\n"
+        "        seen = set()\n"
+        "        out = gen(x)\n"
+        "    return out, seen\n"
+    )
+    assert hits == {("step", "gen", 1)}
+
+
+def test_still_flags_a_user_callable_named_like_a_builtin_with_arguments() -> None:
+    hits = _hits(
+        "def step(x, t):\n"
+        "    try:\n"
+        "        return dict(x, t=t)\n"
+        "    except TypeError:\n"
+        "        return dict(x)\n"
+    )
+    assert hits == {("step", "dict", 1)}
+
+
 def test_does_not_flag_a_handler_catching_something_else() -> None:
     hits = _hits(
         "def step(gen, x, t):\n"

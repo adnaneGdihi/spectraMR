@@ -1,0 +1,129 @@
+#!/bin/bash
+#SBATCH --job-name=campaign_array
+#SBATCH --account=test_alloc
+#SBATCH --output=experiments/results/campaigns/demo/dispatch/slurm_%A_%a.out
+#SBATCH --error=experiments/results/campaigns/demo/dispatch/slurm_%A_%a.err
+#SBATCH --time=96:00:00
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=64GB
+#SBATCH --gpus=1
+#SBATCH --array=0-2%2
+#SBATCH --requeue
+#SBATCH --open-mode=append
+#SBATCH --mail-type=END,FAIL
+
+# ── Diagnostics ──
+echo "=========================================="
+echo "Campaign array job ${SLURM_ARRAY_JOB_ID} task ${SLURM_ARRAY_TASK_ID}"
+echo "Node: ${SLURMD_NODENAME}  |  GPU: ${SLURM_GPUS}"
+echo "Start: $(date)"
+echo "=========================================="
+
+# ── Environment ──
+# The project venv is the torch SSOT. No `module load torchvision`: a second, module-provided
+# torch (and the PYTHONPATH its module sets) shadows the venv's, and the first torch-dependent
+# import then fails with a misleading "cannot import name".
+if [[ ! -f "/scratch/myalloc/spectramr/.venv/bin/activate" ]]; then
+    echo "FATAL: venv activate script not found: /scratch/myalloc/spectramr/.venv/bin/activate" >&2
+    exit 3
+fi
+source "/scratch/myalloc/spectramr/.venv/bin/activate"
+
+# The package lives in src/, so the repo root alone selects nothing: the job then imports
+# whichever clone the venv's editable install points at, which can be an older tree than
+# the one this script was generated for.
+export PYTHONPATH=/scratch/myalloc/spectramr/src:/scratch/myalloc/spectramr:${PYTHONPATH:-}
+# Bytecode cache: write .pyc to NODE-LOCAL scratch rather than disabling it.
+# This is the array path — literally "EVERY array task" — so disabling the
+# cache (the old PYTHONDONTWRITEBYTECODE=1) forced a full source recompile of
+# the ~1000 spectramr.* modules on every task, the exact startup tax the
+# single-arm script avoids. Redirect to per-node local disk so each node
+# compiles once and reuses it (and avoids shared-FS __pycache__ contention).
+export PYTHONPYCACHEPREFIX="${TMPDIR:-/tmp}/${USER}/spectramr_pycache"
+# The clinical-use disclaimer is a UserWarning emitted at ``import spectramr``.
+# It advertises this knob as the way to silence it "in batch jobs", but no
+# submitter ever set it, so every job log opened with the same paragraph
+# (once per process — audit and train are separate processes).
+export SPECTRAMR_SUPPRESS_CLINICAL_WARNING=1
+# The device mask is left to Slurm. A hard-coded mask to device 0 pinned every
+# task to the first device whatever --gpus granted, so a four-GPU task saw one.
+
+cd /scratch/myalloc/spectramr || exit 3
+
+# ── GPUs and cores granted to this task ──
+GPU_COUNT_HELPER="/scratch/myalloc/spectramr/scripts/common/gpu_count.sh"
+if [[ ! -f "${GPU_COUNT_HELPER}" ]]; then
+    echo "FATAL: missing ${GPU_COUNT_HELPER}; is the campaign base_dir correct?" >&2
+    exit 3
+fi
+source "${GPU_COUNT_HELPER}"
+derive_gpus_per_node   # sets GPUS_PER_NODE, or exits 1 rather than assume 1
+_CPUS="${SLURM_CPUS_PER_TASK:-8}"
+_THREADS=$(( _CPUS / GPUS_PER_NODE ))
+(( _THREADS < 1 )) && _THREADS=1
+export OMP_NUM_THREADS="${_THREADS}"
+export MKL_NUM_THREADS="${_THREADS}"
+echo "[ENV] cpus-per-task=${_CPUS} gpus=${GPUS_PER_NODE} -> OMP_NUM_THREADS=${_THREADS} per rank"
+
+# ── Environment guard ──
+LD_PATH_HELPER="/scratch/myalloc/spectramr/scripts/common/torch_ld_path.sh"
+if [[ ! -f "${LD_PATH_HELPER}" ]]; then
+    echo "FATAL: missing ${LD_PATH_HELPER}; is the campaign base_dir correct?" >&2
+    exit 3
+fi
+source "${LD_PATH_HELPER}"
+scrub_freesurfer_from_ld_path
+echo "[ENV] python: $(command -v python)"
+if ! python -c "import torch; print('[ENV] torch', torch.__version__, '| cuda_available', torch.cuda.is_available())"; then
+    echo "FATAL: 'import torch' failed in the active environment." >&2
+    echo "       active python: $(command -v python)" >&2
+    echo "       LD_LIBRARY_PATH: ${LD_LIBRARY_PATH:-<unset>}" >&2
+    echo "       A module-provided torch or a leaked site module can shadow the venv's;" >&2
+    echo "       submit from a shell with no such module loaded, or install into the venv:" >&2
+    echo "       pip install -e '.[dev]'." >&2
+    exit 3
+fi
+
+WALL_CLOCK_HELPER="/scratch/myalloc/spectramr/scripts/common/wall_clock.sh"
+if [[ ! -f "${WALL_CLOCK_HELPER}" ]]; then
+    echo "FATAL: missing ${WALL_CLOCK_HELPER}; is the campaign base_dir correct?" >&2
+    exit 3
+fi
+source "${WALL_CLOCK_HELPER}"
+derive_wall_clock_deadline
+
+# Neither --fresh nor --resume: --prod implies --resume if-present on every
+# link, so a checkpoint already in the output dir is continued.
+RESUME_FLAG=""
+echo "Resume: default (--prod implies --resume if-present)"
+
+# Frozen at submit; the campaign dir may be moved before this task starts.
+ARRAY_MANIFEST_DIR="${TMPDIR:-/tmp}/${USER}/array_manifest_${SLURM_ARRAY_JOB_ID}_${SLURM_ARRAY_TASK_ID}"
+mkdir -p "${ARRAY_MANIFEST_DIR}"
+cat > "${ARRAY_MANIFEST_DIR}/array_manifest.txt" <<'SPECTRAMR_MANIFEST_EOF'
+a.yaml
+b.yaml
+c.yaml
+SPECTRAMR_MANIFEST_EOF
+cat > "${ARRAY_MANIFEST_DIR}/array_manifest.snapshot.json" <<'SPECTRAMR_SNAPSHOT_EOF'
+{"head": "abc"}
+SPECTRAMR_SNAPSHOT_EOF
+# ── Resolve + audit + train THIS array task's arm ──
+# manifest_dispatch reads config line $SLURM_ARRAY_TASK_ID from the frozen
+# manifest, runs the Tier-0/1 audit pre-flight, then trains it as the real
+# experiment (--prod = full config max_iterations), routing output into the
+# campaign tree (<output-base>/<config-stem>).
+python -m spectramr.cli.manifest_dispatch \
+    --manifest ${ARRAY_MANIFEST_DIR}/array_manifest.txt \
+    --index ${SLURM_ARRAY_TASK_ID} \
+    --nproc-per-node ${GPUS_PER_NODE} \
+    --prod ${RESUME_FLAG} \
+    --output-base experiments/results/campaigns/demo \
+    --dispatch-dir experiments/results/campaigns/demo/dispatch
+TASK_EXIT_CODE=$?
+
+echo ""
+echo "End: $(date)  (task ${SLURM_ARRAY_TASK_ID} exit ${TASK_EXIT_CODE})"
+exit ${TASK_EXIT_CODE}

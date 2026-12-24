@@ -111,10 +111,7 @@ class MarkerPriorProjection(nn.Module):
                 :meth:`_match_channels`.
 
         Returns:
-            Anchored image ``[B, C, H, W]``.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Anchored image ``[B, C, H, W]``."""
         c = x.shape[1]
         mask = self._match_channels(self.mask, c)
         prior = self._match_channels(self.prior, c)
@@ -146,6 +143,8 @@ class MarkerKSpaceDCProjection(nn.Module):
         marker_mask: Image-space marker mask ``[1, 1, H, W]``.
         marker_prior: Ideal marker image ``[1, 1, H, W]``.
     """
+    IS_PHYSICS_MODULE: ClassVar[bool] = True
+
 
     #: Recorded as a ``post`` stage of the debug snapshot (``snapshot.hooks``).
     snapshot_stage: ClassVar[str] = "post"
@@ -175,20 +174,7 @@ class MarkerKSpaceDCProjection(nn.Module):
             x: Image estimate ``[B, C, H, W]``.
 
         Returns:
-            DC-projected image ``[B, C, H, W]``.
-
-        forward method for MarkerKSpaceDCProjection.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            DC-projected image ``[B, C, H, W]``."""
         from spectramr.infrastructure.physics.fft_ops import fft2c as _fft2c
 
         if not x.is_complex():
@@ -254,21 +240,7 @@ class RigidKinematicOperator(nn.Module):
             motion_params: ``[B, 3, H]``  per-line ``(dx, dy, dθ)`` in pixels/radians.
 
         Returns:
-            Motion-corrected k-space ``[B, C, H, W]``.
-
-        forward method for RigidKinematicOperator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            kspace (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            motion_params (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Motion-corrected k-space ``[B, C, H, W]``."""
         B, C, H, W = kspace.shape
         dx = motion_params[:, 0, :]  # [B, H]
         dy = motion_params[:, 1, :]  # [B, H]
@@ -347,20 +319,7 @@ class B0PhaseOperator(nn.Module):
             x: Complex image ``[B, C, H, W]``.
 
         Returns:
-            Phase-corrected image ``[B, C, H, W]``.
-
-        forward method for B0PhaseOperator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Phase-corrected image ``[B, C, H, W]``."""
         if self.b0_map is None:
             return x
         # Phase to correct: +Δω·TE  (inverse of the corruption -Δω·TE)
@@ -416,21 +375,7 @@ class GeometricWarpOperator(nn.Module):
             flow: Displacement field ``[B, 2, H, W]`` in pixels (dx, dy).
 
         Returns:
-            Warped image ``[B, C, H, W]``.
-
-        forward method for GeometricWarpOperator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            flow (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Warped image ``[B, C, H, W]``."""
         B = x.shape[0]
         H, W = self.im_size
 
@@ -488,20 +433,7 @@ class ToeplitzPSFOperator(nn.Module):
             x: Image ``[B, C, H, W]``.
 
         Returns:
-            Blurred image ``[B, C, H, W]``.
-
-        forward method for ToeplitzPSFOperator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Blurred image ``[B, C, H, W]``."""
         B, C, H, W = x.shape
         pad = self.kernel_size // 2
         # Normalise PSF to unit sum
@@ -592,20 +524,7 @@ class NoisePreWhitening(nn.Module):
             kspace: ``[B, num_coils, H, W]`` complex.
 
         Returns:
-            Pre-whitened k-space ``[B, num_coils, H, W]``.
-
-        forward method for NoisePreWhitening.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            kspace (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Pre-whitened k-space ``[B, num_coils, H, W]``."""
         if self.num_coils <= 1:
             return kspace
 
@@ -657,20 +576,7 @@ class MasterForwardChain(nn.Module):
             **kwargs: Reserved; ignored (not forwarded to chained operators).
 
         Returns:
-            Encoded data.
-
-        forward method for MasterForwardChain.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Encoded data."""
         for op in self.chain:
             x = op(x)
         return x
@@ -751,21 +657,7 @@ class ADMMSolver(nn.Module):
             x_init: Initial image estimate (default: adjoint of ``y``).
 
         Returns:
-            Reconstructed image ``[B, C, H, W]``.
-
-        forward method for ADMMSolver.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            y (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            x_init (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Reconstructed image ``[B, C, H, W]``."""
         # Initialise
         if x_init is not None:
             x = x_init

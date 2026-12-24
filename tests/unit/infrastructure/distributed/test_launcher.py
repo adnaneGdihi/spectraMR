@@ -181,3 +181,28 @@ class TestRendezvousPort:
         )
         assert "--rdzv_id=${SLURM_JOB_ID:-spectramr}" in command
         assert "$MASTER_ADDR:${MASTER_PORT:-29500}" in command
+
+
+def test_a_spawned_worker_selects_its_device_through_the_backend(monkeypatch) -> None:
+    from spectramr.infrastructure.distributed import launcher
+    from tests.utils.fake_cuda_backend import FakeCudaBackend, replace_backend
+
+    fake = FakeCudaBackend(device_count=2)
+    previous = replace_backend(fake)
+    order: list[str] = []
+    select = fake.set_device
+
+    def set_device(index: int) -> None:
+        order.append("device")
+        select(index)
+
+    monkeypatch.setattr(fake, "set_device", set_device)
+    monkeypatch.setattr(launcher, "_init_process_group", lambda *a: order.append("group"))
+    monkeypatch.setattr(launcher, "_destroy_process_group", lambda: None)
+    try:
+        launcher._spawn_worker(3, 4, "gloo", lambda **_: order.append("run"), object())
+    finally:
+        replace_backend(previous)
+    # Rank 3 of 4 on two devices takes device 1, chosen before the group binds a device.
+    assert fake.current == 1
+    assert order == ["device", "group", "run"]

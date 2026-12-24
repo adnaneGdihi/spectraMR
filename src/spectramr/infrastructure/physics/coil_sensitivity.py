@@ -26,90 +26,24 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Mapping
-from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
 
+from spectramr.core.tensor_memo import TensorMemo
+from spectramr.infrastructure.physics import coil_native
+from spectramr.infrastructure.physics.native_csm import (
+    ESPIRiTSubspace,
+    calibrated_maps,
+    check_device_status,
+    espirit_maps,
+    espirit_maps_into,
+    power_iter_maps,
+    read_maps,
+)
+from spectramr.infrastructure.physics.native_linalg import hermitian_eigh
+
 logger = logging.getLogger(__name__)
-
-# (device.type, dtype) pairs whose cuSOLVER batched-complex eigh has already
-# been proven broken in this process. See :func:`_robust_eigh`.
-_EIGH_CPU_FALLBACK: set[tuple[str, torch.dtype]] = set()
-
-
-def _robust_eigh(matrix: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Batched Hermitian eigendecomposition resilient to cuSOLVER's
-    batched-complex workspace failure.
-
-    ``torch.linalg.eigh`` on CUDA routes large batches of small *complex*
-    Hermitian matrices to ``cusolverDnXsyevBatched``, which requests a
-    pathological workspace — e.g. ~33 GiB for a ``(65536, 4, 4)`` complex64
-    batch (the per-pixel ESPIRiT Gram). Depending on GPU capacity this raises
-    :class:`torch.linalg.LinAlgError` (``CUSOLVER_STATUS_INVALID_VALUE`` from
-    the buffer-size query) or :class:`torch.cuda.OutOfMemoryError`. The error's
-    "input matrix contains NaN" hint is misleading — the buffer-size query
-    never inspects the data; only the batch count and complex dtype trigger it.
-
-    On such a failure we recompute on CPU LAPACK (correct and, for the small
-    per-pixel matrices here, ~0.1 s) and move the result back to the original
-    device. ``.cpu()`` / ``eigh`` / ``.to`` are all differentiable, so callers
-    inside an autograd graph are unaffected. ``magma`` is deliberately not used
-    as a fallback: it is deprecated and re-dispatches the calibration SVD to a
-    different (also-failing) cuSOLVER path.
-
-    The failure is a property of the (device, dtype) pair, not of the data, so
-    for an *accelerator* matrix it is latched in :data:`_EIGH_CPU_FALLBACK` on
-    first occurrence: subsequent calls skip the doomed cuSOLVER workspace query
-    outright rather than paying for it (and re-warning) once per slice. The
-    first fallback warns; the rest log at debug level. The latch never
-    suppresses a *new* device/dtype, and CPU input is never latched (it has no
-    accelerated path to skip, so every CPU failure still warns).
-
-    Args:
-        matrix: ``(..., C, C)`` batch of Hermitian matrices.
-
-    Returns:
-        ``(eigenvalues, eigenvectors)`` — eigenvalues ascending — matching
-        :func:`torch.linalg.eigh`.
-    """
-
-    def _cpu_eigh() -> tuple[torch.Tensor, torch.Tensor]:
-        eigvals, eigvecs = torch.linalg.eigh(matrix.cpu())
-        return eigvals.to(matrix.device), eigvecs.to(matrix.device)
-
-    # The workspace bug is a cuSOLVER (accelerator) defect. A CPU matrix has no
-    # accelerated path to skip -- its "fallback" re-runs the same LAPACK call --
-    # so latching a CPU key would buy nothing and would only make the retry
-    # order-dependent. Latch accelerators only.
-    latchable = matrix.device.type != "cpu"
-    key = (matrix.device.type, matrix.dtype)
-    if latchable and key in _EIGH_CPU_FALLBACK:
-        logger.debug(
-            "eigh: using latched CPU LAPACK path for %s/%s (cuSOLVER "
-            "batched-complex workspace bug seen earlier this process).",
-            matrix.device,
-            matrix.dtype,
-        )
-        return _cpu_eigh()
-
-    try:
-        return torch.linalg.eigh(matrix)
-    except (torch.linalg.LinAlgError, torch.cuda.OutOfMemoryError) as exc:
-        if latchable:
-            _EIGH_CPU_FALLBACK.add(key)
-        logger.warning(
-            "torch.linalg.eigh failed on %s (%s); retrying on CPU LAPACK "
-            "(cuSOLVER batched-complex workspace bug). This is a real "
-            "device→host fallback, not silent. Further %s/%s eigh calls take "
-            "the CPU path directly and log at debug level.",
-            matrix.device,
-            type(exc).__name__,
-            matrix.device.type,
-            matrix.dtype,
-        )
-        return _cpu_eigh()
-
 
 def estimate_csm_rss(
     kspace: torch.Tensor,
@@ -191,164 +125,29 @@ def estimate_csm_power_iter(
     num_iter: int = 10,
     seed: int = 0,
 ) -> torch.Tensor:
-    """Estimate coil sensitivity maps using Power Method (ESPIRiT approximation).
-
-    This method approximates the principal eigenvector of the local calibration
-    matrix using power iteration, which is computationally more efficient than
-    full SVD while providing similar robustness to ESPIRiT.
+    """Power-iteration coil maps ``(B, C, H, W)`` (or 5-D, depth folded), run by spectramr_io.
 
     Args:
-        kspace: Complex k-space data (B, num_coils, H, W)
+        kspace: Complex k-space; the device picks the backend (CPU, or CUDA complex64).
+            A tensor that requires grad raises.
         num_coils: Number of coils
         kernel_size: Size of calibration kernel (default: 7)
         num_iter: Number of power iterations (default: 10)
-
-    Returns:
-        Complex sensitivity maps (B, num_coils, H, W)
     """
-    is_5d = kspace.dim() == 5
-    if is_5d:
-        B_orig, C_orig, H_orig, W_orig, D_orig = kspace.shape
-        kspace = kspace.permute(0, 4, 1, 2, 3).reshape(B_orig * D_orig, C_orig, H_orig, W_orig)
-
-    if kspace.dim() != 4:
-        raise ValueError(f"Expected 4D kspace, got {kspace.dim()}D")
-
-    batch_size, n_coils, height, width = kspace.shape
-    device = kspace.device
-
-    # 1. IFFT to image domain
-    from .fft_ops import ifft2c
-
-    images = ifft2c(kspace)  # (B, C, H, W)
-
-    # 2. Extract calibration region (center of k-space)
-    # Note: We perform calibration in image domain using a sliding window approach
-    # efficiently implemented via convolution or patch extraction.
-    # For efficiency in this implementation, we use a simplified approach:
-    # We estimate the dominant eigenvector of the local covariance matrix R = x * x^H
-    # smoothed by a boxcar filter (kernel_size).
-
-    # Compute local covariance matrices R (B, H, W, C, C)
-    # This is memory intensive, so we use a power iteration approach directly on images
-    # v_{k+1} = R * v_k / ||R * v_k||
-    # where R is the local correlation matrix.
-    # R * v can be computed as: (x * x^H) * v = x * (x^H * v)
-    # smoothed over a local neighborhood.
-
-    # Initialize sensitivity map estimate (random or uniform)
-    # (B, 1, H, W, C) - last dim is coil dimension for matrix mul.
-    # Seed a LOCAL generator (not a global manual_seed — perf/determinism SSOT is
-    # initialize_accelerator) so the maps are reproducible run-to-run; power
-    # iteration converges to the same dominant eigenvector regardless of init in
-    # signal regions, so the seed only pins the degenerate/background pixels.
-    gen = torch.Generator(device=device).manual_seed(seed)
-    v = torch.randn(
-        batch_size,
-        1,
-        height,
-        width,
-        n_coils,
-        dtype=images.dtype,
-        device=device,
-        generator=gen,
-    )
-    v = v / (torch.norm(v, dim=-1, keepdim=True) + 1e-8)
-
-    # Prepare smoothing kernel
-    box_kernel = torch.ones(1, 1, kernel_size, kernel_size, device=device) / (kernel_size**2)
-
-    # Permute images for easier broadcasting: (B, 1, H, W, C)
-    imgs_perm = images.permute(0, 2, 3, 1).unsqueeze(1)  # (B, 1, H, W, C)
-
-    for _ in range(num_iter):
-        # 1. Compute inner product: x^H * v -> (B, 1, H, W, 1)
-        # Sum over coils (last dim)
-        # conj(imgs) * v
-        inner = torch.sum(torch.conj(imgs_perm) * v, dim=-1, keepdim=True)
-
-        # 2. Apply smoothing (local neighborhood aggregation)
-        # Reshape to (B, 1, H, W) for conv2d
-        inner_real = inner.real.squeeze(-1)  # (B, 1, H, W)
-        inner_imag = inner.imag.squeeze(-1)
-
-        # Apply box filter with explicit padding to avoid UserWarning with padding='same'.
-        # For even kernel sizes, padding=k//2 yields output size H+1, so we trim back.
-        pad = kernel_size // 2
-        B1, C1, H1, W1 = inner_real.shape
-        inner_smooth_real = F.conv2d(inner_real, box_kernel, padding=pad)[..., :H1, :W1]
-        inner_smooth_imag = F.conv2d(inner_imag, box_kernel, padding=pad)[..., :H1, :W1]
-
-        # Reconstruct complex smoothed inner product
-        inner_smooth = torch.complex(inner_smooth_real, inner_smooth_imag)
-        # (B, 1, H, W, 1)
-        inner_smooth = inner_smooth.unsqueeze(-1)
-
-        # 3. Multiply by x: x * (smoothed_inner) -> (B, 1, H, W, C)
-        v_new = imgs_perm * inner_smooth
-
-        # 4. Normalize
-        v_norm = torch.norm(v_new, dim=-1, keepdim=True)
-        v = v_new / (v_norm + 1e-8)
-
-    # v is now the dominant eigenvector (sensitivity map)
-    # Reshape back to (B, C, H, W)
-    smaps = v.squeeze(1).permute(0, 3, 1, 2)
-
-    if is_5d:
-        smaps = smaps.view(B_orig, D_orig, C_orig, H_orig, W_orig).permute(0, 2, 3, 4, 1)
-
-    return smaps
+    return power_iter_maps(kspace, num_coils, kernel_size, num_iter, seed)
 
 
 def load_csm_from_file(
     file_path: str,
     expected_shape: tuple[int, ...] | None = None,
 ) -> torch.Tensor:
-    """Load coil sensitivity maps from file.
-
-    Args:
-        file_path: Path to CSM file (.pt, .pth, .npy, .nii, .nii.gz)
-        expected_shape: Expected shape (B, num_coils, H, W)
-
-    Returns:
-        Complex sensitivity maps tensor
-
-    """
-    import numpy as np
-
-    from spectramr.shared.utils.safe_io import safe_torch_load
-
-    if file_path.endswith((".pt", ".pth")):
-        smaps = safe_torch_load(file_path, map_location="cpu")
-    elif file_path.endswith(".npy"):
-        smaps = torch.from_numpy(np.load(file_path))
-    elif file_path.endswith((".nii", ".nii.gz")):
-        try:
-            import nibabel as nib
-
-            nii_img = nib.load(file_path)
-            smaps = torch.from_numpy(nii_img.get_fdata())
-        except ImportError:
-            raise ImportError("nibabel required for NIfTI files")
-    else:
-        raise ValueError(f"Unsupported file format: {file_path}")
-
-    # Ensure complex dtype
-    if not torch.is_complex(smaps):
-        if smaps.shape[-1] == 2:
-            smaps = torch.view_as_complex(smaps)
-        else:
-            smaps = torch.complex(smaps, torch.zeros_like(smaps))
-
-    # Validate shape if expected_shape provided -- explicit precondition, fail fast
-    # (no silent fallback: CLAUDE.md NN#3/#8, pitfall #9/#15).
+    """Load complex coil maps from ``.pt``/``.pth``/``.npy``/``.nii``/``.nii.gz`` (spectramr_io's readers)."""
+    smaps = torch.from_numpy(read_maps(file_path))
     if expected_shape is not None and tuple(smaps.shape) != tuple(expected_shape):
         raise ValueError(
             f"Loaded CSM shape {tuple(smaps.shape)} != expected {tuple(expected_shape)} "
             f"(file_path={file_path!r})"
         )
-
     return smaps
 
 
@@ -453,6 +252,8 @@ def coil_combine_sense(
     coil_images: torch.Tensor,
     smaps: torch.Tensor,
     min_support_frac: float = 1e-2,
+    *,
+    denominator: torch.Tensor | None = None,
 ) -> torch.Tensor:
     r"""SENSE (Roemer-optimal) coil combination.
 
@@ -506,14 +307,31 @@ def coil_combine_sense(
         smaps: Complex sensitivity maps (B, num_coils, H, W)
         min_support_frac: Lower bound on :math:`\sum_c |S_c|^2`, as a fraction of that
             map's own spatial maximum. ``0.0`` restores the unprotected division.
+        denominator: :func:`sense_denominator` of the same ``smaps`` and
+            ``min_support_frac``, for a caller combining several images with one map set.
 
     Returns:
         Combined image (B, 1, H, W)
 
     """
+    if (
+        denominator is None
+        and coil_images.shape == smaps.shape
+        and coil_images.is_complex()
+        and smaps.dtype == coil_images.dtype
+        and coil_native.on_host(coil_images, smaps)
+    ):
+        return coil_native.sense_combine(coil_images, smaps, 1, min_support_frac)
     numerator = torch.sum(coil_images * smaps.conj(), dim=1, keepdim=True)
+    if denominator is None:
+        denominator = sense_denominator(smaps, min_support_frac)
+    return numerator / denominator
+
+
+def sense_denominator(smaps: torch.Tensor, min_support_frac: float = 1e-2) -> torch.Tensor:
+    r"""The floored :math:`\sum_c |S_c|^2` that :func:`coil_combine_sense` divides by."""
     denominator, floor = _support_floor(smaps, min_support_frac)
-    return numerator / denominator.clamp(min=floor)
+    return denominator.clamp(min=floor)
 
 
 def _support_floor(smaps: torch.Tensor, min_support_frac: float) -> tuple[torch.Tensor, torch.Tensor]:
@@ -535,20 +353,6 @@ def coil_support(smaps: torch.Tensor, min_support_frac: float = 1e-2) -> torch.T
     """
     denominator, floor = _support_floor(smaps, min_support_frac)
     return denominator >= floor
-
-
-def coil_combine_rss(coil_images: torch.Tensor) -> torch.Tensor:
-    """Root sum of squares coil combination.
-
-    Args:
-        coil_images: Complex coil images (B, num_coils, H, W)
-
-    Returns:
-        Combined magnitude image (B, 1, H, W)
-
-    """
-    rss = torch.sqrt(torch.sum(torch.abs(coil_images) ** 2, dim=1, keepdim=True))
-    return rss
 
 
 def estimate_acs_hanning_csm(
@@ -611,6 +415,23 @@ def estimate_acs_hanning_csm(
     return smaps
 
 
+def espirit_acs_window(
+    height: int, width: int, acs_size: int | tuple[int, int]
+) -> tuple[slice, slice]:
+    """The centred ``(rows, cols)`` window :func:`estimate_csm_espirit` calibrates from.
+
+    The maps depend on k-space only through this window (and the matrix size), so a
+    caller can key a cache on its content.
+    """
+    if isinstance(acs_size, int):
+        acs_h, acs_w = min(acs_size, height), min(acs_size, width)
+    else:
+        acs_h, acs_w = min(acs_size[0], height), min(acs_size[1], width)
+    h0 = height // 2 - acs_h // 2
+    w0 = width // 2 - acs_w // 2
+    return slice(h0, h0 + acs_h), slice(w0, w0 + acs_w)
+
+
 def espirit_min_acs_size(
     num_coils: int,
     kernel_size: int = 6,
@@ -653,34 +474,12 @@ def espirit_min_acs_size(
     return side
 
 
-class ESPIRiTSubspace(NamedTuple):
-    """Sensitivity maps plus the coil subspace they were read off.
-
-    ``estimate_csm_espirit`` eigendecomposes a per-pixel Gram matrix and keeps
-    only the leading eigenvector. The remaining ``C - k`` eigenvectors span the
-    coil NULL space: directions no coil combination can produce, so a physical
-    signal has exactly zero component there while noise does not. Returning the
-    projector makes that measurable instead of discarding it.
-
-    Attributes:
-        maps: ``(B, C, H, W)`` complex sensitivity maps -- what the bare
-            ``estimate_csm_espirit`` call returns.
-        null_projector: ``(B, H, W, C, C)`` complex ``P = I - V V^H``, with ``V``
-            the eigenvectors at or above ``eigen_threshold``. Hermitian and
-            idempotent per pixel.
-        leading_eigenvalue: ``(B, H, W)`` real. Near 1 inside the support,
-            near 0 outside it.
-        second_eigenvalue: ``(B, H, W)`` real. The rank-one signal model this
-            module assumes holds only where this is well below 1; where it is
-            not, the pixel needs a second ESPIRiT map (FOV wrap) and its null
-            space is ``C - 2`` rather than ``C - 1``. Checking it is how you
-            find that out instead of assuming it.
-    """
-
-    maps: torch.Tensor
-    null_projector: torch.Tensor
-    leading_eigenvalue: torch.Tensor
-    second_eigenvalue: torch.Tensor
+def _native_espirit_serves(kspace: torch.Tensor) -> bool:
+    """spectramr_io's ESPIRiT takes complex64 k-space with no autograd graph (a device it lacks
+    raises there); autograd and complex128 stay torch."""
+    return kspace.dtype == torch.complex64 and not (
+        torch.is_grad_enabled() and kspace.requires_grad
+    )
 
 
 def estimate_csm_espirit(
@@ -747,10 +546,8 @@ def estimate_csm_espirit(
     # -----------------------------------------------------------------------
     # Step 1: Extract ACS region
     # -----------------------------------------------------------------------
-    if isinstance(acs_size, int):
-        acs_h, acs_w = min(acs_size, height), min(acs_size, width)
-    else:
-        acs_h, acs_w = min(acs_size[0], height), min(acs_size[1], width)
+    acs_rows, acs_cols = espirit_acs_window(height, width, acs_size)
+    acs_h, acs_w = acs_rows.stop - acs_rows.start, acs_cols.stop - acs_cols.start
 
     if acs_h < kernel_size or acs_w < kernel_size:
         raise ValueError(
@@ -780,11 +577,41 @@ def estimate_csm_espirit(
             f"zero-filled lines into the calibration."
         )
 
-    ch, cw = height // 2, width // 2
-    h0, h1 = ch - acs_h // 2, ch - acs_h // 2 + acs_h
-    w0, w1 = cw - acs_w // 2, cw - acs_w // 2 + acs_w
+    native = _native_espirit_serves(kspace)
+    if native and kspace.device.type != "cpu":
+        made = espirit_maps(
+            kspace.detach(),
+            kernel_size=kernel_size,
+            acs_size=(acs_h, acs_w),
+            sigma_threshold=sigma_threshold,
+            eigen_threshold=eigen_threshold,
+            phase_ref_coil=phase_ref_coil,
+            max_n_keep=max_n_keep,
+            return_subspace=return_subspace,
+        )
+        # The kernel's data checks are deferred; read them here so bad data raises as on CPU.
+        check_device_status(kspace.device)
+        return made
+
+    def _native_maps() -> torch.Tensor:
+        maps = torch.empty(kspace.shape, dtype=kspace.dtype)
+        espirit_maps_into(
+            kspace.detach().resolve_conj().resolve_neg().contiguous().numpy(), maps.numpy(),
+            (acs_rows.start, acs_rows.stop), (acs_cols.start, acs_cols.stop),
+            kernel_size, sigma_threshold, eigen_threshold, phase_ref_coil, max_n_keep,
+        )  # fmt: skip
+        if not bool(torch.isfinite(maps).all()):
+            raise ValueError(
+                f"ESPIRiT produced non-finite maps (acs {acs_h}x{acs_w}, kernel {kernel_size}, "
+                f"{n_coils} coils); calibration is singular/ill-conditioned."
+            )
+        return maps
+
+    if native and not return_subspace:
+        return _native_maps()
+
     # acs: (B, C, acs_h, acs_w)
-    acs = kspace[:, :, h0:h1, w0:w1]
+    acs = kspace[:, :, acs_rows, acs_cols]
 
     # We operate per-batch item. Collect smaps for each item then stack.
     smaps_batch: list[torch.Tensor] = []
@@ -894,11 +721,10 @@ def estimate_csm_espirit(
 
         # -------------------------------------------------------------------
         # Step 6: Per-pixel eigendecomposition and Soft-SENSE Weighting
-        # torch.linalg.eigh returns eigenvalues in ascending order
+        # Eigenvalues ascending. spectramr_io's eigh fixes each eigenvector's phase its own way;
+        # everything below is phase-invariant (projectors, magnitudes, the phase_ref_coil rotation).
         # -------------------------------------------------------------------
-        # CPU-resilient: cuSOLVER's batched complex eigh blows up the workspace
-        # (~33 GiB for the (H*W, C, C) Gram) → CUSOLVER_STATUS_INVALID_VALUE / OOM.
-        eigenvalues, eigenvectors = _robust_eigh(M)  # (N, C), (N, C, C)
+        eigenvalues, eigenvectors = hermitian_eigh(M)  # (N, C), (N, C, C)
         # Finite-guard: a singular/ill-conditioned Gram (e.g. rank-deficient
         # calibration on low-SNR data) can yield NaN/Inf eig; never propagate
         # that into a coil map feeding a training loss (#9). Raise loudly.
@@ -954,6 +780,8 @@ def estimate_csm_espirit(
     maps = torch.stack(smaps_batch, dim=0)
     if not return_subspace:
         return maps
+    if native:  # the maps are the same with or without the subspace; only the eigen products come from torch
+        maps = _native_maps()
     return ESPIRiTSubspace(
         maps=maps,
         null_projector=torch.stack(null_batch, dim=0),
@@ -1259,30 +1087,6 @@ def estimate_smaps(
     )
 
 
-def confine_to_acs(kspace: torch.Tensor, acs_size: int | tuple[int, int]) -> torch.Tensor:
-    """Zero every bin outside the central ACS block, keeping the full grid.
-
-    The same calibration confinement :func:`extract_acs_region` performs by
-    cropping, expressed so the estimator still receives a full-resolution grid
-    and returns full-resolution maps. Cropping buys the same protection against
-    aliased periphery and then costs the resolution back, which a caller can
-    only recover by interpolating.
-    """
-    if kspace.dim() != 4:
-        raise ValueError(f"Expected 4D kspace (B, C, H, W), got {kspace.dim()}D.")
-    _, _, height, width = kspace.shape
-    if isinstance(acs_size, int):
-        acs_h, acs_w = min(acs_size, height), min(acs_size, width)
-    else:
-        acs_h, acs_w = min(acs_size[0], height), min(acs_size[1], width)
-    h0, w0 = height // 2 - acs_h // 2, width // 2 - acs_w // 2
-    confined = torch.zeros_like(kspace)
-    confined[:, :, h0 : h0 + acs_h, w0 : w0 + acs_w] = kspace[
-        :, :, h0 : h0 + acs_h, w0 : w0 + acs_w
-    ]
-    return confined
-
-
 def estimate_smaps_calibrated(
     kspace: torch.Tensor,
     *,
@@ -1294,30 +1098,14 @@ def estimate_smaps_calibrated(
 ) -> torch.Tensor | None:
     """Calibrate coil maps from the ACS and return them RSS-normalised at full size.
 
-    The single owner (non-negotiable 17) of the three-step sequence every
-    runtime consumer needs: confine the calibration to the ACS, estimate, and
-    normalise so ``sum_c |s_c|^2 == 1``. It replaces three hand-rolled copies --
-    training (``DiffusionTrainingStrategy._estimate_smaps_from_acs``), validation
-    (the same class's validation branch) and sampling
-    (``ColdDiffusionInferenceStrategy``) -- which had to agree for a checkpoint
-    to sample with the maps it trained with, and were kept in step by hand.
+    The one owner (non-negotiable 17) of the sequence every runtime consumer needs, reached through
+    :func:`estimate_smaps_from_measurement` by training, validation and sampling alike: confine the
+    calibration to the ACS, estimate (``spectramr_io`` for ``power_iter`` and ``espirit``, which
+    returns at input resolution), and normalise so ``sum_c |s_c|^2 == 1``.
 
-    **The order is the whole point.** All three copies normalised on the
-    ``acs_size x acs_size`` grid and then bilinearly interpolated ``real`` and
-    ``imag`` separately up to the image size. Linear interpolation between two
-    unit-modulus complex numbers whose phases differ returns the chord, not the
-    arc, so the modulus collapsed everywhere between grid nodes: RSS was 1.0
-    exactly at the 24 node positions and 0.0024 between them, i.e. a 256/24 =
-    10.67 px mesh, with ``E[sum_c |s_c|^2] = 0.58`` against the contracted 1.0.
-    Measured identically on a synthetic 4-coil phantom (0.5824) and on the
-    archived ``experiment_11_attention_none`` snapshot (0.5717); #2213.
-
-    So nothing is interpolated here. ``power_iter`` is handed an ACS-confined
-    grid at full resolution rather than a crop (:func:`confine_to_acs`), and
-    ``espirit`` extracts its own ACS internally and already returns at input
-    resolution -- both come back the size they went in, and ``out_size`` exists
-    only for a caller whose k-space genuinely differs from its image grid. When
-    it does fire, the normalisation runs *after* it.
+    **The normalisation runs last.** Interpolating ``real`` and ``imag`` of an already normalised map
+    returns the chord between two unit-modulus phases and collapses the modulus between grid nodes
+    (#2213), so ``out_size``, needed only when the k-space differs from the image grid, resizes first.
 
     **Calibration runs on linear k-space.** Each coil's k-space is the object's
     spectrum convolved with that coil's sensitivity spectrum, and that is the
@@ -1341,20 +1129,40 @@ def estimate_smaps_calibrated(
         ``(B, C, H, W)`` complex maps with unit coil-RSS, or ``None`` for
         ``method="none"``.
     """
+    if method == "pinn":  # the SIREN fit runs autograd, which spectramr_io does not port
+        return _pinn_calibrated(kspace, log_scaled, out_size, eps, estimation_kwargs)
+    grid = tuple(kspace.shape[-2:])
+    resize = out_size is not None and method not in ("none", "file") and tuple(out_size) != grid
+    maps = calibrated_maps(
+        kspace.detach(),
+        log_scaled=log_scaled,
+        method=method,
+        out_size=None if resize else out_size,
+        eps=eps,
+        **estimation_kwargs,
+    )
+    return _resized_unit_rss(maps, out_size, eps) if resize else maps
+
+
+def _pinn_calibrated(
+    kspace: torch.Tensor,
+    log_scaled: bool,
+    out_size: tuple[int, int] | None,
+    eps: float,
+    estimation_kwargs: dict[str, object],
+) -> torch.Tensor:
     if log_scaled:
-        from spectramr.data.transforms.normalization import decompress_kspace_log
+        from spectramr.data.normalization.kspace_log import decompress_kspace_log
 
         kspace = decompress_kspace_log(kspace)
-    acs_size = int(estimation_kwargs.get("acs_size", 24))  # type: ignore[call-overload]
-    # ``espirit`` crops internally and is measured against the FULL grid's
-    # eigenvalues; ``power_iter`` IFFTs whatever it is given, so it is the one
-    # that needs the periphery zeroed before it sees the tensor.
-    calibration = confine_to_acs(kspace, acs_size) if method == "power_iter" else kspace
-    smaps = estimate_smaps(calibration, method=method, acs_only=False, **estimation_kwargs)  # type: ignore[arg-type]
-    if smaps is None:
-        return None
-    smaps = smaps.detach()
+    smaps = estimate_smaps(kspace, method="pinn", acs_only=False, **estimation_kwargs).detach()  # type: ignore[arg-type,union-attr]
+    return _resized_unit_rss(smaps, out_size, eps)
 
+
+def _resized_unit_rss(
+    smaps: torch.Tensor, out_size: tuple[int, int] | None, eps: float
+) -> torch.Tensor:
+    """Bilinear resize onto ``out_size`` when it differs, then unit coil-RSS (the order matters, #2213)."""
     if out_size is not None and tuple(smaps.shape[-2:]) != tuple(out_size):
         smaps = torch.complex(
             F.interpolate(smaps.real, size=out_size, mode="bilinear", align_corners=False),
@@ -1433,7 +1241,7 @@ def estimate_smaps_from_measurement(
 
     The measurement-only estimator, shared by predict
     (``ColdDiffusionInferenceStrategy._estimate_smaps``) and by the validation
-    scoring that reports measured-map metrics beside the oracle-map ones. Both
+    scoring that reports measured-map metrics beside the primary ones. Both
     see only the acquired lines, so the ACS confinement inside
     :func:`estimate_smaps_calibrated` is the only thing keeping the aliased
     periphery out of the maps; no fully sampled reference is read.
@@ -1512,8 +1320,8 @@ def sense_gfactor_map(
     a = eh @ fold  # (B, Hr, W, R, R), Hermitian PSD
     # Invert via eigendecomposition with an eigenvalue floor — robust to the
     # singular (degenerate-map) case where LU hits a zero pivot; diag(A⁻¹)_kk =
-    # Σ_j |V_kj|²/λ_j. Background pixels (diag_a≈0) → g≈0 (no signal, undefined).
-    eigvals, eigvecs = torch.linalg.eigh(a)
+    # Σ_j |V_kj|²/λ_j, which is eigenvector-phase invariant. Background pixels → g≈0.
+    eigvals, eigvecs = hermitian_eigh(a)
     inv_eigvals = 1.0 / torch.clamp(eigvals, min=1e-8)
     diag_ai = (eigvecs.abs() ** 2 * inv_eigvals.unsqueeze(-2)).sum(dim=-1)
     diag_a = torch.diagonal(a, dim1=-2, dim2=-1).real
@@ -1623,6 +1431,33 @@ def _per_sample(values: torch.Tensor, ndim: int) -> torch.Tensor:
     return values.reshape(-1, *([1] * (ndim - 1)))
 
 
+#: One entry per map tensor a batch conditions on: the whole set and each reverse-loop chunk.
+_SPECTRUM_MEMO: TensorMemo[torch.Tensor] = TensorMemo(slots=64)
+
+
+def clear_smaps_spectrum_memo() -> None:
+    """Release every memoised spectrum (validation calls this when its pass ends)."""
+    _SPECTRUM_MEMO.clear()
+
+
+@torch.compiler.disable
+def smaps_kspace_spectrum(smaps: torch.Tensor, *, channel_dim: int = 1) -> torch.Tensor | None:
+    """Step 1 of :func:`prepare_smaps_for_kspace_conditioning` for ``smaps``, memoised.
+
+    The same ``fft2c`` of the same complex field that function computes when handed
+    ``smaps``, keyed on the maps object, so a validation batch whose rungs and reverse
+    steps condition on one map tensor transforms it once. ``None`` for maps carrying grad.
+    Kept out of compiled graphs: the memo is Python state dynamo would specialise on.
+    """
+    if smaps.requires_grad and torch.is_grad_enabled():
+        return None
+    from .fft_ops import fft2c
+
+    return _SPECTRUM_MEMO.get_or_compute(
+        smaps, lambda: fft2c(_as_complex_field(smaps, channel_dim)), channel_dim
+    )
+
+
 def prepare_smaps_for_kspace_conditioning(
     smaps: torch.Tensor,
     reference: torch.Tensor,
@@ -1630,6 +1465,7 @@ def prepare_smaps_for_kspace_conditioning(
     channel_dim: int = 1,
     peak_ratio: float = SMAP_KSPACE_PEAK_RATIO,
     eps: float = 1e-12,
+    spectrum: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Make image-domain S-maps safe to concatenate onto a k-space model input.
 
@@ -1675,6 +1511,8 @@ def prepare_smaps_for_kspace_conditioning(
             2 for ``[B, D, C, H, W]``).
         peak_ratio: Clamp ceiling as a multiple of the reference peak.
         eps: Division guard.
+        spectrum: Step 1 already done, from :func:`smaps_kspace_spectrum` of the
+            complex maps ``smaps`` lays out; ``smaps`` then sets only the output layout.
 
     Returns:
         ``(prepared, scale)`` — ``prepared`` has the dtype, layout and shape of
@@ -1694,11 +1532,10 @@ def prepare_smaps_for_kspace_conditioning(
     was_complex = torch.is_complex(smaps)
     orig_dtype = smaps.dtype
 
-    smaps_c = _as_complex_field(smaps, channel_dim)
     ref_c = _as_reference_field(reference, channel_dim)
 
     # 1. Domain: image space -> k-space (centred, orthonormal).
-    smaps_k = fft2c(smaps_c)
+    smaps_k = fft2c(_as_complex_field(smaps, channel_dim)) if spectrum is None else spectrum
 
     # 2. Level: per-sample RMS match against the half it rides next to.
     ref_rms = ref_c.abs().pow(2).flatten(1).mean(dim=1).sqrt()
@@ -1720,11 +1557,11 @@ def prepare_smaps_for_kspace_conditioning(
 
 __all__ = [
     "SMAP_KSPACE_PEAK_RATIO",
-    "coil_combine_rss",
+    "clear_smaps_spectrum_memo",
     "coil_combine_sense",
     "coil_support",
-    "confine_to_acs",
     "create_synthetic_csm",
+    "espirit_acs_window",
     "espirit_min_acs_size",
     "estimate_acs_hanning_csm",
     "estimate_csm_espirit",
@@ -1738,6 +1575,8 @@ __all__ = [
     "load_csm_from_file",
     "prepare_smaps_for_kspace_conditioning",
     "resolve_estimation_settings",
+    "smaps_kspace_spectrum",
+    "sense_denominator",
     "sense_gfactor_map",
     "validate_csm",
 ]

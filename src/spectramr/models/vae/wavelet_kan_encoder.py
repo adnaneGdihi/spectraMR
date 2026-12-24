@@ -15,6 +15,7 @@ from spectramr.models.constants import (
     DEFAULT_VAE_LATENT_DIM,
     DEFAULT_WAVELET_FAMILY,
 )
+from spectramr.models.initialization import builds_layers_lazily
 from spectramr.models.shape_inference import (
     WAVELET_KAN_ENCODER_LAYERS,
     compute_flattened_size,
@@ -24,6 +25,7 @@ from spectramr.models.shape_inference import (
 from ..layers.kan.wavelet_basis import WaveletKANConv2DLayer
 
 
+@builds_layers_lazily("fc_mu/fc_logvar are rebuilt in forward on a size mismatch")
 class WaveletKANEncoder(nn.Module):
     """VAE Encoder with WaveletKAN layers."""
 
@@ -35,15 +37,6 @@ class WaveletKANEncoder(nn.Module):
         wavelet_family: str = DEFAULT_WAVELET_FAMILY,
         basis_trainable: bool = True,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            latent_dim (int): Description.
-            num_bases (int): Description.
-            wavelet_family (str): Description.
-            basis_trainable (bool): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.latent_dim = latent_dim
@@ -97,25 +90,6 @@ class WaveletKANEncoder(nn.Module):
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         # Encoder
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            tuple[torch.Tensor, torch.Tensor]: Description.
-
-        forward method for WaveletKANEncoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = self.pool(self.enc1(x))
         x = self.pool(self.enc2(x))
         x = self.pool(self.enc3(x))
@@ -135,14 +109,6 @@ class WaveletKANEncoder(nn.Module):
         return mu, logvar
 
     def reparameterize(self, mu: torch.Tensor, logvar: torch.Tensor) -> torch.Tensor:
-        """reparameterize.
-
-        Args:
-            mu (torch.Tensor): Description.
-            logvar (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         std = torch.exp(0.5 * logvar)
         eps = torch.randn_like(std)
         return mu + eps * std

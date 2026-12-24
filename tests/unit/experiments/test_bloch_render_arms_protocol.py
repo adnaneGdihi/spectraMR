@@ -1,6 +1,6 @@
 """The Bloch-render arms declare the acquisition each M4Raw contrast was scanned with (#2618).
 
-The values are the carya header census recorded in the arms' own comments: T1w spin echo
+The values are the cluster header census recorded in the arms' own comments: T1w spin echo
 (TR 500, TE 18.4), T2w fast spin echo (TR 5500, TE 128), FLAIR (TR 7500, TE 98, TI 1655), ms.
 """
 
@@ -32,12 +32,12 @@ CENSUS = {
 
 
 def test_only_the_fno_arm_declares_a_surrogate_and_it_names_its_weights() -> None:
-    """use_fno_epg without fno_epg_weights raises at start; weights without it are unread."""
+    """enable_fno_epg without fno_epg_weights raises at start; weights without it are unread."""
     declared = {}
     for arm in ARMS:
-        kwargs = yaml.safe_load((ROOT / arm).read_text())["model"]["model_kwargs"]
+        kwargs = yaml.safe_load((ROOT / arm).read_text())["training"]["disentangled"]
         declared[arm.split("/")[-1]] = (
-            bool(kwargs.get("use_fno_epg")),
+            bool(kwargs.get("enable_fno_epg")),
             kwargs.get("fno_epg_weights"),
         )
     assert declared == {
@@ -52,7 +52,7 @@ def test_only_the_fno_arm_declares_a_surrogate_and_it_names_its_weights() -> Non
 
 @pytest.mark.parametrize("arm", ARMS)
 def test_no_arm_declares_a_flip_angle_that_nothing_reads(arm: str) -> None:
-    kwargs = yaml.safe_load((ROOT / arm).read_text())["model"]["model_kwargs"]
+    kwargs = yaml.safe_load((ROOT / arm).read_text())["training"]["disentangled"]
     assert not kwargs.get("learnable_flip_angle", False)
     check_flip_angle_is_read(
         bool(kwargs.get("learnable_flip_angle", False)),
@@ -62,7 +62,7 @@ def test_no_arm_declares_a_flip_angle_that_nothing_reads(arm: str) -> None:
 
 @pytest.mark.parametrize("arm", ARMS)
 def test_the_declared_protocol_is_the_census_and_agrees_with_the_families(arm: str) -> None:
-    kwargs = yaml.safe_load((ROOT / arm).read_text())["model"]["model_kwargs"]
+    kwargs = yaml.safe_load((ROOT / arm).read_text())["training"]["disentangled"]
     protocol = parse_protocol_map(kwargs["bloch_protocol_by_contrast"])
     assert protocol == CENSUS
     check_protocol_matches_families(

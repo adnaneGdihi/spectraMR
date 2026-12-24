@@ -229,3 +229,22 @@ class TestAStepThatTrainsNothingRaises:
         import torch
 
         self._run(lambda m: 0.0 * (m(torch.ones(2, 3)) ** 2).mean(), steps=2)
+
+
+class TestAutocastDeviceComesFromTheBackend:
+    def test_each_device_type_names_its_own_autocast_type(self) -> None:
+        import torch
+
+        from spectramr.infrastructure.training.optimizers.amp_policy import AMPPolicy
+
+        policy = AMPPolicy()
+        assert policy.get_autocast_device(torch.device("cuda")) == "cuda"
+        assert policy.get_autocast_device(torch.device("cpu")) == "cpu"
+
+    def test_a_device_with_no_verified_autocast_raises_and_never_maps_to_cpu(self) -> None:
+        import torch
+
+        from spectramr.infrastructure.training.optimizers.amp_policy import AMPPolicy
+
+        with pytest.raises(NotImplementedError, match="MPS autocast and GradScaler"):
+            AMPPolicy().get_autocast_device(torch.device("mps"))

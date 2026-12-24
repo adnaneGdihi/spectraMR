@@ -28,7 +28,6 @@ logger = logging.getLogger(__name__)
 
 @register_metric(
     "b0_field_rmse",
-    aliases=["b0_rmse_hz"],
     direction="lower",
     workflows=frozenset({Regime.QUANTITATIVE}),
     tasks=frozenset({Task.PARAMETER_MAPPING, Task.FIELD_TRANSLATION}),
@@ -48,9 +47,7 @@ class B0FieldRMSE:
     def name(self) -> str:
         return "b0_field_rmse"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(
         self,

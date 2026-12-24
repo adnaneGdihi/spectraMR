@@ -4,10 +4,12 @@ import pytest
 import torch
 import torch.nn as nn
 
+from spectramr.config.schemas.data import DataStagingConfigSchema
 from spectramr.config.schemas.run import RunConfigSchema
 from spectramr.config.settings import TrainingSettings
 from spectramr.infrastructure.training.builders.director import TrainingEnvironmentDirector
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from tests.utils.container_device import container_device
 
 
 # Mock strategy concrete class for testing
@@ -24,23 +26,14 @@ def create_mock_config(mode="reconstruction"):
     """Create a minimal valid training configuration."""
     conf = MagicMock(spec=TrainingSettings)
 
-    # The REAL schema, not a MagicMock child. `TrainingEnvironmentDirector`
-    # reads `run.device` (director.py:255) on the path it takes whenever the DI
-    # container is not built -- which is every test in this file, because none
-    # of them call `build_container`. A spec'd mock does not auto-vivify it:
-    # pydantic v2 keeps fields in `model_fields`, not on the class, so `run` is
-    # absent from `dir(TrainingSettings)` and the getattr raises.
-    #
-    # That AttributeError surfaced UNDER the caught `ServiceResolutionError:
-    # Service IDeviceManager not registered`, which is why 26 failures pointed
-    # at a registration bug that does not exist -- bootstrap.py:233 registers
-    # that service, under its `IDeviceService` alias. The resolve failing here
-    # is the expected fallback, not the defect.
-    #
-    # `device="cpu"` is explicit, not a default: RunConfigSchema defaults to
-    # "cuda", and train is a heavy pipeline, so a defaulted stub would raise
-    # AcceleratorRequiredError on the CPU nodes this suite runs on.
+    # The real schema, not a MagicMock child: a spec'd mock has no pydantic fields.
+    # The director's device comes from the container (``container_device`` below).
     conf.run = RunConfigSchema(device="cpu")
+
+    # Same reason as `run`: the director reads `data.staging.mode` before it builds
+    # the loaders, and a spec'd mock has no `data`.
+    conf.data = MagicMock()
+    conf.data.staging = DataStagingConfigSchema()
 
     conf.model = MagicMock()
     conf.model.model_type = "mock_model"
@@ -71,9 +64,7 @@ def gan_config():
     return create_mock_config("gan")
 
 
-def setup_builder_mocks(
-    mock_mb_cls, mock_ob_cls, mock_lb_cls, mock_pb_cls, mock_db_cls, mock_ib_cls
-):
+def setup_builder_mocks(mock_mb_cls, mock_ob_cls, mock_lb_cls, mock_db_cls):
     """Helper to configure builder mocks for chaining."""
     # ModelBuilder
     mock_mb = mock_mb_cls.return_value
@@ -100,14 +91,6 @@ def setup_builder_mocks(
     mock_lb.validate.return_value = mock_lb
     mock_lb.build.return_value = {}
 
-    # PhysicsBuilder
-    mock_pb = mock_pb_cls.return_value
-    mock_pb.build_fft_transformer.return_value = mock_pb
-    mock_pb.build_data_consistency.return_value = mock_pb
-    mock_pb.build_coil_sensitivity.return_value = mock_pb
-    mock_pb.validate.return_value = mock_pb
-    mock_pb.build.return_value = {}
-
     # DataBuilder
     mock_db = mock_db_cls.return_value
     mock_db.build_train_val_loaders.return_value = mock_db
@@ -115,13 +98,7 @@ def setup_builder_mocks(
     mock_db.validate.return_value = mock_db
     mock_db.build.return_value = {}
 
-    # InfrastructureBuilder
-    mock_ib = mock_ib_cls.return_value
-    mock_ib.build_metrics.return_value = mock_ib
-    mock_ib.validate.return_value = mock_ib
-    mock_ib.build.return_value = {}
-
-    return mock_mb, mock_ob, mock_lb, mock_pb, mock_db, mock_ib
+    return mock_mb, mock_ob, mock_lb, mock_db
 
 
 @pytest.mark.parametrize(
@@ -133,7 +110,6 @@ def setup_builder_mocks(
         ("vae", "opt_g", False),
         ("vqvae", "opt_g", False),
         ("mae", "opt_g", False),
-        ("ssl", "opt_g", False),
         ("domain_adaptation", "opt_g", False),
         ("physics_driven", "opt_g", False),
         ("pinn", "opt_g", False),
@@ -141,7 +117,6 @@ def setup_builder_mocks(
         ("disentangled_vae", "opt_g", False),
         ("masked", "opt_g", False),
         ("padnet", "opt_g", False),
-        ("swarm", "opt_g", False),
         ("cs", "opt_g", False),
         ("compressed_sensing", "opt_g", False),
         ("graph_cold_diffusion", "opt_g", False),
@@ -179,17 +154,11 @@ def test_environment_optimizer_resolution(mode, expected_main_key, expect_opt_d)
             "spectramr.infrastructure.training.builders.director.LossBuilder"
         ) as mock_lb_cls,
         patch(
-            "spectramr.infrastructure.training.builders.director.PhysicsBuilder"
-        ) as mock_pb_cls,
-        patch(
             "spectramr.infrastructure.training.builders.director.DataBuilder"
         ) as mock_db_cls,
-        patch(
-            "spectramr.infrastructure.training.builders.director.InfrastructureBuilder"
-        ) as mock_ib_cls,
     ):
-        mock_mb, mock_ob, _, _, _, _ = setup_builder_mocks(
-            mock_mb_cls, mock_ob_cls, mock_lb_cls, mock_pb_cls, mock_db_cls, mock_ib_cls
+        mock_mb, mock_ob, _, _ = setup_builder_mocks(
+            mock_mb_cls, mock_ob_cls, mock_lb_cls, mock_db_cls
         )
 
         # Configure OptimizationBuilder mock based on mode (simulating its internal logic)
@@ -215,7 +184,8 @@ def test_environment_optimizer_resolution(mode, expected_main_key, expect_opt_d)
             mock_ob.build.return_value = ({"opt_g": main_opt}, {}, None)
             mock_mb.build.return_value = {"generator": nn.Linear(1, 1)}
 
-        director = TrainingEnvironmentDirector(conf)
+        with container_device():
+            director = TrainingEnvironmentDirector(conf)
         env = director.build_environment()
 
         # Check optimizer dictionary. `opt_g` is canonical for every mode; the
@@ -252,7 +222,6 @@ def test_strategy_access_to_opt_g_manual_env():
         optimizers={"opt_g": main_opt},
         schedulers={},
         losses={},
-        physics={},
         data_loaders={},
         metrics={},
         scaler=None,

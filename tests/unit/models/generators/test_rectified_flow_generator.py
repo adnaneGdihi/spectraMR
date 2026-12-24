@@ -84,3 +84,12 @@ def test_sampling_is_conditioned_on_the_input() -> None:
 
 def test_the_vocabulary_is_closed() -> None:
     assert CONDITIONING_MODES == ("none", "global", "spatial")
+
+
+@pytest.mark.parametrize("alias", ["kspace_measured", "measured_kspace"])
+def test_sampling_accepts_the_measurement_under_either_strategy_alias(alias: str) -> None:
+    """A tensor passed by alias used to hit ``tensor or tensor`` and raise."""
+    gen = _gen("global")
+    x, _, y = _pair()
+    out = gen(x, **{alias: y})
+    assert out.shape == x.shape

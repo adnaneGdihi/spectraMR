@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +31,7 @@ from spectramr.infrastructure.training.snapshot.stats import (
     tensor_report,
 )
 from spectramr.infrastructure.training.snapshot_coil_maps import COIL_MAP_KEYS, render_coil_map_grid
+from spectramr.infrastructure.training.utils.kspace_view import KSpaceLogStateError
 
 logger = logging.getLogger(__name__)
 
@@ -115,9 +115,17 @@ class TraceWriter:
                 json.dumps(json_safe(manifest), indent=2, default=json_default)
             )
         if tiles:
-            _overview(tiles, out / OVERVIEW)
+            # Imported here: the reporting package pulls in matplotlib.
+            from spectramr.infrastructure.reporting.plotters.snapshot_overview import (
+                write_snapshot_overview,
+            )
+
+            write_snapshot_overview(tiles, out / OVERVIEW)
         if self.save_tensors:
-            torch.save({f"{s.group}/{s.name}": s.tensors for s in trace.stages}, out / TENSORS)
+            from spectramr.data.plane.writers.service import WRITER
+
+            stages = {f"{s.group}/{s.name}": s.tensors for s in trace.stages}
+            WRITER.write_payload(out / TENSORS, stages)
         return out
 
     def _tensor_entry(
@@ -130,8 +138,6 @@ class TraceWriter:
         tiles: list[tuple[str, torch.Tensor]],
         stage: Any,
     ) -> dict[str, Any]:
-        from torchvision.utils import save_image
-
         entry: dict[str, Any] = {
             "key": key,
             "view": {
@@ -145,22 +151,31 @@ class TraceWriter:
         if not self.save_images:
             return entry
         if _is_coil_map(key, t):
-            fp = (tuple(t.shape), round(float(t.float().abs().sum()), 4))
+            # abs() before float(): casting complex maps to real would drop the imaginary part.
+            fp = (tuple(t.shape), round(float(t.abs().float().sum()), 4))
             if fp not in self._coil_pngs:
                 grid = render_coil_map_grid(t, in_kspace=view.kspace, log_scaled=view.log_scaled)
                 path = out / f"{stem}.png"
-                save_image(grid, str(path), nrow=(grid.shape[0] - 1) // 2)
+                # Deferred: the native plane stays off training imports.
+                from spectramr.data.plane.writers.service import WRITER
+
+                WRITER.write_image_grid(path, grid, nrow=(grid.shape[0] - 1) // 2)
                 self._coil_pngs[fp] = str(path.relative_to(self.root))
             entry["png"].append(self._coil_pngs[fp])
             return entry
         notes = [entry["note"]] if entry["note"] else []
         for name, sub, unit_view in _units(key, t, view):
-            preview = render_image_preview(
-                sub,
-                in_kspace=unit_view.kspace,
-                authoritative=unit_view.authoritative,
-                log_scaled=unit_view.log_scaled,
-            )
+            try:
+                preview = render_image_preview(
+                    sub,
+                    in_kspace=unit_view.kspace,
+                    authoritative=unit_view.authoritative,
+                    log_scaled=unit_view.log_scaled,
+                )
+            except KSpaceLogStateError as exc:
+                # The disagreement goes into the manifest; the step's other tensors still render.
+                notes.append(f"LOG STATE in {name}: {exc}")
+                continue
             if preview is None:
                 continue
             if unit_view.kspace:
@@ -171,30 +186,14 @@ class TraceWriter:
                         "zero; a k-space mask appears to have been applied in the image domain"
                     )
             path = out / f"{safe_name(stem + name[len(key) :])}.png"
-            save_image(preview[:1], str(path))
+            # Deferred: the native plane stays off training imports.
+            from spectramr.data.plane.writers.service import WRITER
+
+            WRITER.write_image_grid(path, preview[:1])
             entry["png"].append(str(path.relative_to(self.root)))
             tiles.append((f"{stage.group}/{stage.name}\n{name}", preview[0, 0]))
         entry["note"] = "; ".join(notes)
         return entry
-
-
-def _overview(tiles: list[tuple[str, torch.Tensor]], path: Path) -> None:
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    cols = min(6, len(tiles))
-    rows = math.ceil(len(tiles) / cols)
-    fig, axes = plt.subplots(rows, cols, figsize=(2.6 * cols, 2.9 * rows), squeeze=False)
-    for ax in axes.flat:
-        ax.axis("off")
-    for ax, (label, img) in zip(axes.flat, tiles, strict=False):
-        ax.imshow(img.numpy(), cmap="gray", vmin=0.0, vmax=1.0)
-        ax.set_title(label, fontsize=7)
-    fig.tight_layout()
-    fig.savefig(path, dpi=110)
-    plt.close(fig)
 
 
 __all__ = ["MANIFEST", "OVERVIEW", "TENSORS", "TraceWriter"]

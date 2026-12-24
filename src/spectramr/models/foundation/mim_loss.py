@@ -21,12 +21,6 @@ class KSpaceMIMLoss(nn.Module):
     """
 
     def __init__(self, mask_ratio: float = 0.75, acs_radius: int = 4):
-        """__init__.
-
-        Args:
-            mask_ratio (float): Description.
-            acs_radius (int): Description.
-        """
         super().__init__()
         self.mask_ratio = mask_ratio
         self.acs_radius = acs_radius
@@ -40,20 +34,7 @@ class KSpaceMIMLoss(nn.Module):
         Returns:
             loss: scalar loss value.
             masked_x: input with locations masked out (replaced with zeros or token).
-            mask: binary mask [B, 1, H, 1] (1 = masked/drop, 0 = keep).
-
-        forward method for KSpaceMIMLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor, torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            mask: binary mask [B, 1, H, 1] (1 = masked/drop, 0 = keep)."""
         B, C, H, W = x.shape[:4]
 
         # 1. Create Mask

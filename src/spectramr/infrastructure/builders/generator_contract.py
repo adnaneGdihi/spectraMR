@@ -42,7 +42,6 @@ SKIP_MODEL_FIELDS = frozenset(
         "generator_component",
         "discriminator_component",
         "discriminator",
-        "denoising_model",
         # Domain-inference metadata, consumed by infer_output_domain() /
         # data-model-compatibility, not by model __init__. Strict configs
         # (e.g. UNetConfig) raise on unexpected kwargs, so leaking these
@@ -61,6 +60,10 @@ SKIP_MODEL_FIELDS = frozenset(
         # ModelBuilder._warm_start AFTER the generator is built.
         # Leaking it crashed exp_p1_b1_equivariance_conformal (2026-06-16).
         "checkpoint_path",
+        # Read by ModelBuilder (and injected by name only) through resolve_warm_start.
+        "warm_start",
+        # Applied by initialize_weights after construction; forwarding it hid the 2026-11 knobs.
+        "initialization",
     }
 )
 

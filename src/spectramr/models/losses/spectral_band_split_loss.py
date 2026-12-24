@@ -66,7 +66,6 @@ def _build_frequency_mask(
 
 @register_loss(
     name="spectral_band_split",
-    aliases=["band_split"],
     domain="kspace",
     compatible_with=["image"],
 )
@@ -132,22 +131,7 @@ class SpectralBandSplitLoss(nn.Module):
                 None for unpaired mode (high-freq loss disabled).
 
         Returns:
-            Dict with 'loss_low', 'loss_high', and 'spectral_total'.
-
-        forward method for SpectralBandSplitLoss.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            prediction (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            source (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            dict[str, torch.Tensor]: Dictionary containing tensor outputs.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Dict with 'loss_low', 'loss_high', and 'spectral_total'."""
         H, W = prediction.shape[-2], prediction.shape[-1]
         device = prediction.device
         m_low, m_high = self._get_masks((H, W), device)

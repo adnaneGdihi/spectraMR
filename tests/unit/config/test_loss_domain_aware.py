@@ -62,7 +62,7 @@ class TestLossConfigSchemaListBased:
     def test_list_based_config_parses(self):
         """List-based config with output_domain parses correctly."""
         schema = LossConfigSchema(
-            output_domain="kspace",
+            policy={"output_domain": "kspace"},
             kspace_losses=[
                 LossComponentConfig(name="sobolev_kspace", weight=1.0),
                 LossComponentConfig(name="log_spectral", weight=0.08, kwargs={"skip_fft": False}),
@@ -83,7 +83,7 @@ class TestLossConfigSchemaListBased:
     def test_list_based_losses_appear_in_get_enabled_losses(self):
         """List-based losses must appear in get_enabled_losses()."""
         schema = LossConfigSchema(
-            output_domain="kspace",
+            policy={"output_domain": "kspace"},
             kspace_losses=[
                 LossComponentConfig(name="sobolev_kspace", weight=1.0),
             ],
@@ -100,7 +100,7 @@ class TestLossConfigSchemaListBased:
     def test_disabled_list_losses_excluded(self):
         """Disabled list-based losses (enabled=False or weight=0) must not appear."""
         schema = LossConfigSchema(
-            output_domain="kspace",
+            policy={"output_domain": "kspace"},
             reconstruction=None,  # Disable default recon to isolate list-based behavior
             kspace_losses=[
                 LossComponentConfig(name="sobolev_kspace", weight=1.0, enabled=True),
@@ -128,7 +128,7 @@ class TestLossConfigSchemaListBased:
         """Must reject unknown output_domain values."""
         with pytest.raises(ValidationError, match="invalid"):
             LossConfigSchema(
-                output_domain="frequency",
+                policy={"output_domain": "frequency"},
                 kspace_losses=[
                     LossComponentConfig(name="sobolev_kspace", weight=1.0),
                 ],
@@ -136,14 +136,14 @@ class TestLossConfigSchemaListBased:
 
     def test_output_domain_alone_without_lists_is_valid(self):
         """Setting output_domain without lists is fine (no-op for backward compat)."""
-        schema = LossConfigSchema(output_domain="kspace")
+        schema = LossConfigSchema(policy={"output_domain": "kspace"})
         assert not schema.uses_list_based_losses
         # No validator error — output_domain alone is allowed
 
     def test_mixed_list_and_paradigm_losses(self):
         """List-based losses can coexist with paradigm-specific sections."""
         schema = LossConfigSchema(
-            output_domain="kspace",
+            policy={"output_domain": "kspace"},
             kspace_losses=[
                 LossComponentConfig(name="sobolev_kspace", weight=1.0),
             ],
@@ -159,14 +159,13 @@ class TestLossConfigSchemaListBased:
     def test_disable_default_losses_applies_to_lists(self):
         """disable_default_losses should also filter list-based losses."""
         schema = LossConfigSchema(
-            output_domain="kspace",
             kspace_losses=[
                 LossComponentConfig(name="sobolev_kspace", weight=1.0),
             ],
             image_losses=[
                 LossComponentConfig(name="l1", weight=5.0),
             ],
-            policy={"exclude_defaults": ["l1"]},
+            policy={"exclude_defaults": ["l1"], "output_domain": "kspace"},
         )
         enabled = declared_build_set(schema)
 

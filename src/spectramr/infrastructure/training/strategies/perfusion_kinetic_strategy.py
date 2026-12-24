@@ -25,9 +25,10 @@ from typing import Any, ClassVar
 
 import torch
 
-from spectramr.config.schemas.enums import Regime, Task
+from spectramr.config.schemas.enums import LifecycleStage, Regime, Task
 from spectramr.models.capabilities import StrategyCapabilities
 
+from .base import PAST_WARMUP
 from .reconstruction import ReconstructionTrainingStrategy
 
 
@@ -41,15 +42,27 @@ class PerfusionKineticMappingStrategy(ReconstructionTrainingStrategy):
         - ``kinetic_maps``: ``[B, 3, H, W]`` optional supervised map target
     """
 
+    #: Terms weighed inline by train_step; the image_losses fold must skip them.
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset(
+        {
+            "pinn",
+            "tofts_residual",
+            "perfusion_physiological_box",
+            "perfusion_map_smoothness",
+        }
+    )
+
     #: The trainable backing for mri_perfusion. PARAMETER_MAPPING only — this
     #: strategy does no reconstruction, and the profile supports nothing else.
     capabilities: ClassVar[StrategyCapabilities] = StrategyCapabilities(
+        paradigm="perfusion_kinetic",
         workflows=frozenset({Regime.PERFUSION}),
         tasks=frozenset({Task.PARAMETER_MAPPING}),
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
     )
 
     def _setup_strategy_specific_components(self) -> None:
-        self._verify_strategy_config(expected_modes=("perfusion_kinetic", "reconstruction"))
+        self._verify_strategy_config()
         if getattr(self, "logging_service", None):
             self._log_config_features(self.logging_service)
 
@@ -113,24 +126,23 @@ class PerfusionKineticMappingStrategy(ReconstructionTrainingStrategy):
             str(getattr(cfg, "parameter_activation", "softplus")) if cfg is not None else "softplus"
         )
 
-        self._lambda_tofts = self._get_loss_weight("tofts_residual")
-        self._lambda_aif = self._get_loss_weight("aif_consistency")
-        self._lambda_box = self._get_loss_weight("perfusion_physiological_box")
-        self._lambda_smooth = self._get_loss_weight("perfusion_map_smoothness")
-        weights = (
-            self._lambda_tofts,
-            self._lambda_aif,
-            self._lambda_box,
-            self._lambda_smooth,
-        )
-        if max(weights) <= 0.0:
+        declared = {
+            name: self._get_loss_weight(name, iteration=PAST_WARMUP)
+            for name in (
+                "tofts_residual",
+                "aif_consistency",
+                "perfusion_physiological_box",
+                "perfusion_map_smoothness",
+            )
+        }
+        if max(declared.values()) <= 0.0:
             raise ValueError(
                 "No PERFUSION loss carries a non-zero weight, so this arm would "
                 "train as a plain regressor while advertising tracer-kinetic "
                 "physics (pitfall #16). Declare at least "
                 "losses.physics.lambda_tofts_residual > 0."
             )
-        if self._lambda_aif > 0.0:
+        if declared["aif_consistency"] > 0.0:
             raise ValueError(
                 "lambda_aif_consistency > 0 grades a LEARNED AIF against the "
                 "population reference, but no registered model exposes an AIF "
@@ -277,7 +289,10 @@ class PerfusionKineticMappingStrategy(ReconstructionTrainingStrategy):
         # (t_s, aif, ktrans, ve, vp, measured_curve) — six positional tensors,
         # NOT (pred, target). Through ComposedLoss it would bind pred -> t_s and
         # target -> aif and raise a shape error that reads like a data bug.
-        if self._lambda_tofts > 0.0:
+        lambda_tofts = self._live_loss_weight("tofts_residual")
+        lambda_box = self._live_loss_weight("perfusion_physiological_box")
+        lambda_smooth = self._live_loss_weight("perfusion_map_smoothness")
+        if lambda_tofts > 0.0:
             # [B, T, H, W] -> [B, H, W, T]: extended_tofts_forward broadcasts the
             # kinetic params over the leading dims and puts time LAST.
             measured = curve.permute(0, 2, 3, 1)
@@ -290,17 +305,17 @@ class PerfusionKineticMappingStrategy(ReconstructionTrainingStrategy):
                 measured_curve=measured,
             )
             components["loss_tofts_residual"] = loss_tofts.detach()
-            total = total + self._lambda_tofts * loss_tofts
+            total = total + lambda_tofts * loss_tofts
 
-        if self._lambda_box > 0.0:
+        if lambda_box > 0.0:
             loss_box = PerfusionPhysiologicalBoxLoss()(ktrans=ktrans, ve=ve, vp=vp)
             components["loss_perfusion_physiological_box"] = loss_box.detach()
-            total = total + self._lambda_box * loss_box
+            total = total + lambda_box * loss_box
 
-        if self._lambda_smooth > 0.0:
+        if lambda_smooth > 0.0:
             loss_smooth = PerfusionMapSmoothnessLoss()(param_map=maps)
             components["loss_perfusion_map_smoothness"] = loss_smooth.detach()
-            total = total + self._lambda_smooth * loss_smooth
+            total = total + lambda_smooth * loss_smooth
 
         # Fold the declarative losses.image_losses block ONLY when a supervised
         # map target exists. Image losses grade a (pred, target) pair, and the

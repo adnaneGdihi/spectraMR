@@ -18,9 +18,6 @@ class TestSubgroupDisparityRegistration:
         assert MetricsRegistry.is_registered("subgroup_psnr_disparity")
         assert MetricsRegistry.is_registered("subgroup_ssim_gap")
 
-    def test_aliases_registered(self) -> None:
-        assert MetricsRegistry.is_registered("psnr_disparity")
-        assert MetricsRegistry.is_registered("ssim_disparity")
 
     def test_higher_is_better_false(self) -> None:
         assert get_metric("subgroup_psnr_disparity").higher_is_better is False

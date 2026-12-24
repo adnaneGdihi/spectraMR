@@ -33,6 +33,8 @@ import pathlib
 
 import pytest
 
+from ._fitness_lib import parse_file, src_files
+
 pytestmark = pytest.mark.architecture
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -61,9 +63,9 @@ def _collect_from_imports(root: pathlib.Path | None = None) -> list[tuple[str, i
     """
     root = root or _SRC
     found: list[tuple[str, int, str, str]] = []
-    for path in sorted(root.rglob("*.py")):
+    for path in src_files(root):
         try:
-            tree = ast.parse(path.read_text(encoding="utf-8"))
+            tree = parse_file(path)
         except (SyntaxError, UnicodeDecodeError):  # pragma: no cover
             continue
         try:

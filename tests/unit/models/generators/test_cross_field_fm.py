@@ -23,8 +23,24 @@ def _factory():
         return ModelFactory()
 
 
+def _judge_refuses(model_type: str, key: str, value: object) -> str:
+    """The message the settings-level judge raises for an undeclared ``model_kwargs`` key."""
+    import yaml
+
+    from spectramr.config.settings import TrainingSettings
+    from spectramr.infrastructure.builders.model_kwarg_relocations import (
+        refuse_misplaced_model_kwargs,
+    )
+    from tests.utils.minimal_settings import _FIXTURE_DIR
+
+    raw = yaml.safe_load((_FIXTURE_DIR / "reconstruction.yaml").read_text())
+    raw["model"] = {"model_type": model_type, "model_kwargs": {key: value}}
+    with pytest.raises(ValueError, match="never reaches") as info:
+        refuse_misplaced_model_kwargs(TrainingSettings.settings_from_dict(raw))
+    return str(info.value)
+
+
 def test_registry_builds_the_real_model_and_refuses_an_unread_knob() -> None:
-    from spectramr.models.factories.model_factory import ModelCreationError
     from spectramr.models.registry import MODEL_REGISTRY
 
     kw = {**_TINY, "field_conditioning_dim": 8}
@@ -39,7 +55,9 @@ def test_registry_builds_the_real_model_and_refuses_an_unread_knob() -> None:
         model, CrossFieldFM
     )
     assert set(model.films) == {"encoders_0", "encoders_1", "decoders_0"}
-    with pytest.raises(ModelCreationError, match="bottomley_alpha"):
+    # The judge refuses the key from the arm's settings; the constructor refuses it again.
+    assert "bottomley_alpha" in _judge_refuses("cross_field_fm", "bottomley_alpha", {"csf": 0.05})
+    with pytest.raises(TypeError, match="bottomley_alpha"):
         _factory().create_generator(
             model_type="cross_field_fm",
             in_channels=1,

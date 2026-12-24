@@ -10,15 +10,18 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 import torch.nn as nn
 
+import spectramr.core.metrics
+import spectramr.models.diffusion
+
 # Force-populate registries.
 import spectramr.models.generators  # noqa: F401
-import spectramr.models.diffusion  # noqa: F401
 import spectramr.models.losses  # noqa: F401
-import spectramr.core.metrics  # noqa: F401
-
+from spectramr.infrastructure.training.loop_state import LoopState
+from tests.utils.weight_table_stub import weight_table
 
 # --- Shared physics smoke ---------------------------------------------------
 
@@ -130,16 +133,16 @@ def test_10_fmri_mrf_strategies_registered() -> None:
 
 def _alloc(strategy_cls, generator: nn.Module):
     inst = strategy_cls.__new__(strategy_cls)
+    inst.loop_state = LoopState()
     inst.config = SimpleNamespace(training=SimpleNamespace(seed=0))
     inst.device = torch.device("cpu")
     inst.env = SimpleNamespace(
         models={"generator": generator},
+        generator=generator,
         device=torch.device("cpu"),
         config=inst.config,
     )
-    type(inst).generator_model = property(  # type: ignore[assignment]
-        lambda s: s.env.models["generator"]
-    )
+    inst._loss_weight_table = weight_table({"l1": 1.0, "l2": 1.0})
     return inst
 
 
@@ -177,10 +180,19 @@ def test_beltrami_epi_distortion_smoke() -> None:
 
     s = _alloc(BeltramiEPIDistortionStrategy, _B0Head())
     s.t_esp = 0.5e-3
+    s.phase_encode_axis = -2
+    s.lambda_residual = 1.0
     s.lambda_mu = 0.01
+    s._loss_weight_table = weight_table({"beltrami_epi_residual": 1.0})
     x = torch.randn(2, 1, 16, 16)
     out = s._compute_losses_impl(x, x, epoch=0)
     assert torch.isfinite(out["g_total_loss"])
+
+
+def _identity_grid(b: int, n: int) -> torch.Tensor:
+    ax = torch.linspace(-1, 1, n)
+    yy, xx = torch.meshgrid(ax, ax, indexing="ij")
+    return torch.stack([xx, yy], dim=-1).expand(b, n, n, 2).contiguous()
 
 
 def test_cortical_conformal_fmri_recon_smoke() -> None:
@@ -190,8 +202,11 @@ def test_cortical_conformal_fmri_recon_smoke() -> None:
     s = _alloc(CorticalConformalFMRIReconStrategy, _Identity())
     s.lambda_curv = 0.1
     x = torch.randn(1, 1, 16, 16)
-    out = s._compute_losses_impl(x, x, epoch=0)
+    grid = _identity_grid(1, 16)
+    out = s._compute_losses_impl(x, x, epoch=0, batch={"cortex_flatten_grid": grid})
     assert torch.isfinite(out["g_total_loss"])
+    with pytest.raises(ValueError, match="cortex_flatten_grid"):
+        s._compute_losses_impl(x, x, epoch=0, batch={})
 
 
 def test_riemannian_dfc_diffusion_smoke() -> None:
@@ -240,11 +255,11 @@ def test_spatiotemporal_mrf_recon_smoke() -> None:
 
 
 def test_riemannian_mrf_diffusion_smoke() -> None:
-    from spectramr.infrastructure.training.strategies.mrf_kspace_strategies import (
-        RiemannianMRFDiffusionStrategy,
-    )
     from spectramr.infrastructure.physics.manifolds.bloch_mrf_manifold import (
         BlochMRFManifold,
+    )
+    from spectramr.infrastructure.training.strategies.mrf_kspace_strategies import (
+        RiemannianMRFDiffusionStrategy,
     )
 
     class _ScoreT(nn.Module):
@@ -311,7 +326,7 @@ def test_conformal_mrf_dictless_recon_smoke() -> None:
         ConformalMRFDictlessReconStrategy,
     )
     from spectramr.models.generators.mrf_models import ConformalFPEmbedding
-    model = ConformalFPEmbedding(fingerprint_length=32, embedding_dim=5, hidden=16, n_blocks=2)
+    model = ConformalFPEmbedding(fingerprint_length=32, embedding_dim=5, hidden=16, num_blocks=2)
     s = _alloc(ConformalMRFDictlessReconStrategy, model)
     s.lambda_c = 0.0  # disable jacobian computation to keep test fast
     f = torch.randn(4, 32)
@@ -326,19 +341,16 @@ def test_crlb_mrf_pulse_design_smoke() -> None:
     from spectramr.infrastructure.training.strategies.mrf_acquisition_strategies import (
         CRLBMRFPulseDesignStrategy,
     )
-    from spectramr.infrastructure.training.strategies.rng_streams import (
-        rank_seeded_generator,
-    )
     from spectramr.models.generators.mrf_pulse_design import MRFPulseDesign
 
     s = _alloc(
         CRLBMRFPulseDesignStrategy,
-        MRFPulseDesign(n_tr=8, alpha_init_rad=1.0, tr_init_ms=10.0),
+        MRFPulseDesign(num_tr=8, alpha_init_rad=1.0, tr_init_ms=10.0),
     )
     s.lambda_beltrami = 1e-3
     s.t1_range_ms, s.t2_range_ms, s.prior_samples, s.te_ms = (100.0, 3000.0), (20.0, 500.0), 8, 2.0
     s.bound = AcquisitionBound(4.0, 200.0)
-    s._prior_rng = rank_seeded_generator(0)
+    s._prior_rng = torch.Generator().manual_seed(0)
     out = s._compute_losses_impl(torch.randn(2, 8), torch.randn(2, 8), epoch=0)
     assert torch.isfinite(out["g_total_loss"])
 
@@ -357,3 +369,28 @@ def test_cross_scanner_mrf_harmonisation_smoke() -> None:
     canonical = torch.randn(2, 32)
     out = s._compute_losses_impl(observed, canonical, epoch=0)
     assert torch.isfinite(out["g_total_loss"])
+
+
+def test_hrf_and_dfc_validation_run_the_denoiser_with_sigma() -> None:
+    from spectramr.infrastructure.training.strategies.fmri_surface_strategies import (
+        HRFManifoldDiffusionStrategy,
+        RiemannianDFCDiffusionStrategy,
+    )
+
+    class _NeedsSigma(nn.Module):
+        def forward(self, x, t, *a, **kw):
+            return torch.zeros_like(x)
+
+    class _Computer:
+        def compute(self, pred, target):
+            return {"mse": torch.mean((pred - target) ** 2)}
+
+    for cls, data in (
+        (HRFManifoldDiffusionStrategy, torch.randn(2, 32)),
+        (RiemannianDFCDiffusionStrategy, torch.eye(4).expand(2, 4, 4).contiguous()),
+    ):
+        s = _alloc(cls, _NeedsSigma())
+        s.sigma_min, s.sigma_max = 0.01, 0.5
+        s._validation_computer = _Computer()
+        out = s.validation_step(data, data)
+        assert "val_mse" in out and torch.isfinite(out["val_mse"])

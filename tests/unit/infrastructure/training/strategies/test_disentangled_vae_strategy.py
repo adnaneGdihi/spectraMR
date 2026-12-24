@@ -36,9 +36,11 @@ def mock_env():
     # Mock config
     env.config = MagicMock()
     env.config.training.kl_anneal_end = 0.01
+    env.config.training.disentangled_vae = None  # schema default (no physics axis)
     env.config.optimization.optimizer.learning_rate = 1e-4
     # schema defaults; bare MagicMock fails StandardOptimizerStepper's raise-on-unknown
     env.config.optimization.gradient.clip.enabled = False
+    env.config.optimization.gradient.activation_offload = "none"
     env.config.optimization.gradient.clip.method = "norm"
     env.config.optimization.gradient.clip.value = 1.0
     # mixed_precision.py validates amp_dtype against a fixed set; a bare
@@ -91,10 +93,11 @@ class _TinyVAE(torch.nn.Module):
         super().__init__()
         self.conv = torch.nn.Conv2d(1, 1, 3, padding=1)
 
-    def forward(self, x, phys):
-        recon = self.conv(x)
+    def forward(self, x, phys, return_content=False):
+        z = self.conv(x)
         mu = x.mean(dim=(1, 2, 3), keepdim=False).unsqueeze(-1).expand(-1, 4)
-        return recon, mu, torch.zeros_like(mu)
+        out = (z, mu, torch.zeros_like(mu))
+        return (*out, z) if return_content else out
 
     def encode_content(self, x):
         return self.conv(x)
@@ -115,13 +118,15 @@ def flow_strategy():
     from spectramr.models.losses.registry import create_loss
 
     s = DisentangledVAETrainingStrategy.__new__(DisentangledVAETrainingStrategy)
+    s.loop_state = LoopState()
     s.device = torch.device("cpu")
     s.env = SimpleNamespace(generator=_TinyVAE(), losses={})
     s.config = SimpleNamespace(
         model=SimpleNamespace(model_type="disentangled_mri"),
         training=SimpleNamespace(kl_anneal_end=0.01),
     )
-    s._anatomy_criterion = create_loss("mse")
+    s._anatomy_criterion = create_loss("l2")
+    s._term_weights = {"w_translation": 10.0, "w_anatomy": 5.0, "w_perceptual": 0.1}
     s._loss_dict_reuse = {}
     # The loss computer has its own suite; here it only has to return a real
     # scalar so the strategy's weighted sum is exercised on live tensors.
@@ -130,7 +135,7 @@ def flow_strategy():
             total=torch.nn.functional.l1_loss(pred, target)
         )
     )
-    s._get_loss_weight = lambda name, epoch: 1.0
+    s._live_loss_weight = lambda name: 1.0
     s._compute_training_metrics = lambda **kw: {}
     return s
 
@@ -164,16 +169,63 @@ def test_total_loss_is_the_documented_weighted_sum(flow_strategy):
     assert torch.allclose(losses["g_total_loss"], expected)
 
 
-def test_kl_weight_follows_the_configured_anneal_end(flow_strategy):
-    """``kl`` scales with ``training.kl_anneal_end``; a knob that changed nothing
-    would be pitfall #15 in the objective itself."""
+def test_each_image_is_encoded_once_per_step(flow_strategy):
+    """The swap decodes the content code the reconstruction already used."""
+    gen = flow_strategy.env.generator
+    calls = []
+    gen.conv.register_forward_hook(lambda _m, i, _o: calls.append(i[0]))
+    gen.encode_content = lambda x: pytest.fail("the content is encoded a second time")
+    a, b = torch.randn(2, 1, 16, 16), torch.randn(2, 1, 16, 16)
+    losses = flow_strategy._compute_losses_impl(a, b, epoch=0)
+    assert len(calls) == 3  # two encodes, one decode of the swap
+    z_a, z_b = gen.conv(a), gen.conv(b)
+    torch.testing.assert_close(losses["l_anat"], ((z_a - z_b) ** 2).mean())
+
+
+def test_kl_weight_is_the_declared_weight_exactly(flow_strategy):
+    """A declared weight of 1.0 is used as declared, not swapped for another value."""
     img = torch.randn(2, 1, 16, 16)
 
+    flow_strategy._live_loss_weight = lambda name: 0.1
     kl_small = flow_strategy._compute_losses_impl(img, img, epoch=0)["kl"].clone()
-    flow_strategy.config.training.kl_anneal_end = 0.1  # 10x
+    flow_strategy._live_loss_weight = lambda name: 1.0
     kl_large = flow_strategy._compute_losses_impl(img, img, epoch=0)["kl"]
 
     assert torch.allclose(kl_large, kl_small * 10.0, rtol=1e-4)
+
+
+def test_the_translation_perceptual_term_is_weighted_by_w_perceptual_alone(flow_strategy):
+    """A listed perceptual loss reaches both self-reconstructions, never the translation computer."""
+    seen: list[set[str]] = []
+    compute = flow_strategy.loss_computer.compute
+
+    def spy(**kwargs):
+        seen.append(set(kwargs["losses_dict"]))
+        return compute(**kwargs)
+
+    flow_strategy.loss_computer.compute = spy
+    calls: list[int] = []
+
+    def perceptual(pred, target):
+        calls.append(1)
+        return (pred - target).abs().mean()
+
+    flow_strategy.env.losses = {"perceptual": perceptual}
+    x, y = torch.rand(2, 1, 16, 16), torch.rand(2, 1, 16, 16)
+    flow_strategy._compute_losses_impl(x, y, epoch=0)
+    assert seen == [{"perceptual"}, {"perceptual"}, set()]
+    assert len(calls) == 1  # the strategy's own weighted term
+    assert set(flow_strategy.env.losses) == {"perceptual"}  # the shared dict is not consumed
+
+
+def test_perceptual_failure_is_not_swallowed(flow_strategy):
+    def _boom(a, b):
+        raise RuntimeError("perceptual backbone failed")
+
+    flow_strategy.env.losses = {"perceptual": _boom}
+    img = torch.randn(2, 1, 16, 16)
+    with pytest.raises(RuntimeError, match="perceptual backbone failed"):
+        flow_strategy._compute_losses_impl(img, img, epoch=0)
 
 
 def test_paired_field_source_refuses_a_missing_target(flow_strategy):
@@ -284,8 +336,9 @@ _LIVE_ITERATION = 1337
 class _TupleVAE(nn.Module):
     """The generator contract this strategy checks for: 3-tuple + content codec."""
 
-    def forward(self, img, phys):
-        return img, torch.zeros(img.shape[0], 4), torch.zeros(img.shape[0], 4)
+    def forward(self, img, phys, return_content=False):
+        out = (img, torch.zeros(img.shape[0], 4), torch.zeros(img.shape[0], 4))
+        return (*out, img) if return_content else out
 
     def encode_content(self, img):
         return img
@@ -301,7 +354,8 @@ def _dvae_with_spy(iteration: int):
     s._loss_dict_reuse = {}
     s.loop_state = LoopState(iteration=iteration, epoch=1)
     s._anatomy_criterion = lambda a, b: torch.zeros(())
-    s._get_loss_weight = lambda name, epoch: 1.0
+    s._term_weights = {"w_translation": 10.0, "w_anatomy": 5.0, "w_perceptual": 0.1}
+    s._live_loss_weight = lambda name: 1.0
     compute_iters: list[int] = []
 
     def _compute(**kw):
@@ -348,9 +402,9 @@ def test_the_loss_schedule_and_the_metric_throttle_now_agree() -> None:
 class _TissueVAE(_TinyVAE):
     """A tissue_params-mode generator: returns a dict of maps, not an image."""
 
-    def forward(self, x, phys):
-        out, mu, logvar = super().forward(x, phys)
-        return {"rho": out}, mu, logvar
+    def forward(self, x, phys, return_content=False):
+        out, *rest = super().forward(x, phys, return_content)
+        return ({"rho": out}, *rest)
 
 
 def test_tissue_dict_output_is_refused(flow_strategy):
@@ -382,15 +436,13 @@ _ARM_32A = "experiments/inprogress/vae_latent/experiment_32a_vae_ulf_to_hf_paire
 def _arm_32a(variant: str):
     """Declared model kwargs and KL weight, through the production resolvers."""
     from spectramr.config.settings import TrainingSettings
-    from spectramr.infrastructure.builders.generator_kwargs import (
-        apply_model_field_sweep,
-        resolve_generator_kwargs,
-    )
+    from spectramr.infrastructure.builders.generator_kwargs import resolve_generator_kwargs
+    from spectramr.infrastructure.builders.generator_kwargs_sweep import apply_model_field_sweep
     from spectramr.models.losses.weights import build_loss_weight_table, resolve_loss_weight
 
     cfg = TrainingSettings.from_yaml(_ARM_32A.format(variant))
     kwargs = apply_model_field_sweep(resolve_generator_kwargs(cfg, device="cpu"), cfg).kwargs
-    return kwargs, resolve_loss_weight(build_loss_weight_table(cfg.losses), "kl_divergence")
+    return kwargs, resolve_loss_weight(build_loss_weight_table(cfg.losses), "kl", iteration=0)
 
 
 @pytest.mark.parametrize(("variant", "use_vae"), [("CORRECTED", True), ("deterministic", False)])
@@ -429,7 +481,7 @@ def test_32a_arms_differ_only_in_the_vae_posterior(variant, use_vae, lambda_kl):
 
     torch.manual_seed(0)
     model = get_model_class("disentangled_mri")(
-        dim=8, n_res=1, z_dim=kwargs["z_dim"], use_vae=kwargs["use_vae"]
+        dim=8, num_res=1, latent_dim=kwargs["latent_dim"], use_vae=kwargs["use_vae"]
     ).train()
     img = torch.rand(2, 1, 16, 16)
     phys = torch.rand(2, PHYSICS_VECTOR_DIM)
@@ -446,7 +498,7 @@ def test_kl_weight_on_a_deterministic_latent_raises(flow_strategy):
 
 def test_zero_kl_weight_on_a_deterministic_latent_trains_no_kl(flow_strategy):
     flow_strategy.env.generator.use_vae = False
-    flow_strategy._get_loss_weight = lambda name, epoch: 0.0
+    flow_strategy._live_loss_weight = lambda name: 0.0
     img = torch.randn(2, 1, 16, 16)
     assert float(flow_strategy._compute_losses_impl(img, img, epoch=0)["kl"]) == 0.0
 
@@ -457,9 +509,9 @@ def test_32a_treatment_learns_its_style_posterior_variance(flow_strategy):
     from spectramr.models.registry import get_model_class
 
     torch.manual_seed(0)
-    model = get_model_class("disentangled_mri")(dim=8, n_res=1, z_dim=16, use_vae=True).train()
+    model = get_model_class("disentangled_mri")(dim=8, num_res=1, latent_dim=16, use_vae=True).train()
     flow_strategy.env.generator = model
-    flow_strategy._get_loss_weight = lambda name, epoch: 1.0e-4
+    flow_strategy._live_loss_weight = lambda name: 1.0e-4
     img = torch.rand(2, 1, 16, 16)
     losses = flow_strategy._compute_losses_impl(img, img, epoch=0)
     losses["g_total_loss"].backward()
@@ -468,3 +520,40 @@ def test_32a_treatment_learns_its_style_posterior_variance(flow_strategy):
     torch.optim.SGD(head.parameters(), lr=1.0).step()
     _, _, logvar = model(img, torch.rand(2, PHYSICS_VECTOR_DIM))
     assert logvar.abs().sum() > 0
+
+
+def test_term_weights_default_to_the_legacy_values_and_are_declarable() -> None:
+    from pydantic import ValidationError
+
+    from spectramr.config.schemas.training.disentangled_vae import DisentangledVAEConfig
+
+    block = DisentangledVAEConfig()
+    assert (block.w_translation, block.w_anatomy, block.w_perceptual) == (10.0, 5.0, 0.1)
+    assert DisentangledVAEConfig(w_anatomy=1.0).w_anatomy == 1.0
+    with pytest.raises(ValidationError):
+        DisentangledVAEConfig(w_translation=-1.0)
+
+
+@pytest.mark.parametrize("variant", ["CORRECTED", "deterministic"])
+def test_32a_infers_through_the_declared_vae_family(variant):
+    """The declaration, not the generator name, routes 32a; training resolves as before."""
+    from spectramr.config.schemas.training.disentangled_vae import DisentangledVAEConfig
+    from spectramr.config.settings import TrainingSettings
+    from spectramr.infrastructure.training.strategy_factory import (
+        TrainingStrategyFactory,
+        paradigm_of,
+    )
+    from spectramr.pipelines.infer import _resolve_inference_paradigm
+
+    cfg = TrainingSettings.from_yaml(_ARM_32A.format(variant))
+    assert _resolve_inference_paradigm(cfg) == "vae"
+    assert TrainingStrategyFactory().get_strategy_class(cfg) is DisentangledVAETrainingStrategy
+    assert paradigm_of(cfg) == "vae"
+    block = cfg.training.disentangled_vae
+    unset = {"inference_family"}
+    assert block.model_dump(exclude=unset) == DisentangledVAEConfig().model_dump(exclude=unset)
+
+    undeclared = cfg.model_copy(
+        update={"training": cfg.training.model_copy(update={"disentangled_vae": None})}
+    )
+    assert _resolve_inference_paradigm(undeclared) == "disentangled"

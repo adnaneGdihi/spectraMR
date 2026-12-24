@@ -46,7 +46,6 @@ class TestTenengradVariance:
     def test_registered(self) -> None:
         """Metric should be in the registry."""
         assert MetricsRegistry.is_registered("tenengrad_variance")
-        assert MetricsRegistry.is_registered("tenengrad")
 
     def test_2d_input(self) -> None:
         """Handles 2D input (no batch/channel dims)."""
@@ -82,7 +81,6 @@ class TestLaplacianVariance:
 
     def test_registered(self) -> None:
         assert MetricsRegistry.is_registered("laplacian_variance")
-        assert MetricsRegistry.is_registered("lap_var")
 
 
 class TestNIQE:
@@ -234,7 +232,6 @@ class TestNEMASNR:
 
     def test_registered(self) -> None:
         assert MetricsRegistry.is_registered("nema_snr")
-        assert MetricsRegistry.is_registered("NemaSNR")
 
     def test_properties(self) -> None:
         m = NEMASNR()
@@ -253,9 +250,151 @@ class TestGFactor:
 
     def test_registered(self) -> None:
         assert MetricsRegistry.is_registered("g_factor")
-        assert MetricsRegistry.is_registered("GFactor")
 
     def test_properties(self) -> None:
         m = GFactor()
         assert m.name == "g_factor"
         assert m.higher_is_better is False
+
+
+# The pre-vectorisation NIQE patch loop, kept verbatim as the definition the batched path must match.
+def _reference_fit(data: torch.Tensor) -> tuple[float, float, float, float]:
+    flat = data.flatten()
+    mean_val = flat.mean().item()
+    var_val = flat.var().item()
+    left = flat[flat < mean_val]
+    right = flat[flat >= mean_val]
+    left_var = left.var().item() if left.numel() > 1 else var_val
+    right_var = right.var().item() if right.numel() > 1 else var_val
+    return mean_val, var_val, left_var, right_var
+
+
+def _reference_features(metric: NIQE, img: torch.Tensor) -> torch.Tensor:
+    mscn = metric._compute_mscn(img)
+    h, w = mscn.shape[-2], mscn.shape[-1]
+    ps, st = metric.patch_size, metric.stride
+    features_list = []
+    for y in range(0, h - ps + 1, st):
+        for x in range(0, w - ps + 1, st):
+            patch = mscn[:, :, y : y + ps, x : x + ps]
+            feats = list(_reference_fit(patch))
+            for dy, dx in [(0, 1), (1, 0), (1, 1), (-1, 1)]:
+                shifted = torch.roll(patch, shifts=(dy, dx), dims=(2, 3))
+                feats.extend(list(_reference_fit(patch * shifted)))
+            features_list.append(feats)
+    if not features_list:
+        return torch.zeros(1, 20, device=img.device)
+    return torch.tensor(features_list, device=img.device, dtype=img.dtype)
+
+
+def _reference_score(metric: NIQE, prediction: torch.Tensor) -> float:
+    x = prediction.float()
+    if x.dim() == 2:
+        x = x.unsqueeze(0).unsqueeze(0)
+    elif x.dim() == 3:
+        x = x.unsqueeze(0)
+    if x.shape[1] == 2:
+        x = torch.sqrt(x[:, 0:1] ** 2 + x[:, 1:2] ** 2)
+    elif x.shape[1] > 1:
+        x = x.mean(dim=1, keepdim=True)
+    features = _reference_features(metric, x)
+    if features.shape[0] < 2:
+        return 0.0
+    mu = features.mean(dim=0)
+    cov = torch.cov(features.T)
+    cov += torch.eye(cov.shape[0], device=cov.device) * 1e-6
+    diff = features - mu.unsqueeze(0)
+    try:
+        cov_inv = torch.linalg.inv(cov)
+        mahal = torch.sqrt(torch.clamp((diff @ cov_inv * diff).sum(dim=1), min=0.0))
+        return float(mahal.mean().item())
+    except torch.linalg.LinAlgError:
+        return float(features.var().item())
+
+
+def _phantom(b: int, h: int, w: int, seed: int) -> torch.Tensor:
+    g = torch.Generator().manual_seed(seed)
+    yy, xx = torch.meshgrid(torch.linspace(-1, 1, h), torch.linspace(-1, 1, w), indexing="ij")
+    disk = ((xx**2 + yy**2) < 0.5).float() * (1.0 + 0.3 * xx)
+    return (disk + 0.05 * torch.randn(b, 1, h, w, generator=g)).abs()
+
+
+def _same(a: float, b: float) -> bool:
+    return (math.isnan(a) and math.isnan(b)) or a == b
+
+
+class TestNIQEBatchedParity:
+    """The batched patch statistics reproduce the per-patch loop bit for bit on CPU.
+
+    Exactness holds because every per-row reduction is the one CPU ``torch.var``
+    performs on the compacted vector: a float32 mean, then a two-pass sum of squared
+    deviations in float64.
+    """
+
+    @pytest.mark.parametrize(
+        ("b", "h", "w", "ps", "st"),
+        [
+            (1, 128, 128, 32, 16),
+            (2, 128, 128, 32, 16),  # patch statistics pool across the batch
+            (1, 100, 70, 32, 16),  # strides that do not tile the image
+            (1, 256, 256, 96, 48),  # production defaults
+            (1, 200, 152, 96, 48),
+            (3, 40, 40, 32, 16),  # a single patch, score 0.0
+            (1, 16, 16, 32, 16),  # smaller than a patch, zeros(1, 20)
+        ],
+    )
+    def test_features_and_score_match_the_loop(self, b, h, w, ps, st) -> None:
+        metric = NIQE(patch_size=ps, stride=st)
+        x = _phantom(b, h, w, seed=h * w + b)
+        assert torch.equal(metric._extract_features(x), _reference_features(metric, x))
+        assert _same(metric(x), _reference_score(metric, x))
+
+    @pytest.mark.parametrize("const", [0.0, 0.1, 0.25, 1.0])
+    def test_zero_variance_patches(self, const: float) -> None:
+        metric = NIQE(patch_size=32, stride=16)
+        x = _phantom(1, 96, 96, seed=3)
+        x[..., :, :48] = const  # constant half: one side of the split holds equal values
+        # On a side of equal values the loop reported the float32 rounding error of the
+        # compacted side mean, squared (<= 1e-27 here); the batched mean is exact there.
+        torch.testing.assert_close(
+            metric._extract_features(x), _reference_features(metric, x), rtol=0, atol=1e-12
+        )
+        assert _same(metric(x), _reference_score(metric, x))
+
+    @pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+    def test_non_finite_pixels(self, bad: float) -> None:
+        metric = NIQE(patch_size=32, stride=16)
+        x = _phantom(1, 80, 80, seed=5)
+        x[0, 0, 40, 40] = bad
+        new, ref = metric._extract_features(x), _reference_features(metric, x)
+        assert torch.equal(new.isnan(), ref.isnan())
+        assert torch.equal(new.nan_to_num(), ref.nan_to_num())
+        assert _same(metric(x), _reference_score(metric, x))
+
+    def test_two_channel_input(self) -> None:
+        metric = NIQE(patch_size=32, stride=16)
+        x = torch.randn(1, 2, 96, 64, generator=torch.Generator().manual_seed(7))
+        assert _same(metric(x), _reference_score(metric, x))
+
+    @pytest.mark.parametrize(
+        "row",
+        [
+            [0.0] * 15 + [-1.0],  # one element left of the mean: falls back to the full variance
+            [0.0] * 15 + [1.0],  # one element right of the mean
+            [2.0] * 16,  # constant: nothing left of the mean
+            [0.0, 1.0],
+        ],
+    )
+    def test_degenerate_split_rows(self, row: list[float]) -> None:
+        data = torch.tensor([row])
+        new = NIQE._fit_rows(data)[0].tolist()
+        ref = list(_reference_fit(data[0]))
+        assert all(_same(a, b) for a, b in zip(new, ref, strict=True))
+
+    def test_chunked_fit_matches_the_loop(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import spectramr.core.metrics.no_reference_metrics as nrm
+
+        monkeypatch.setattr(nrm, "_NIQE_CHUNK_ELEMS", 1)  # one band of patch rows per chunk
+        metric = NIQE(patch_size=32, stride=16)
+        x = _phantom(2, 112, 80, seed=11)
+        assert torch.equal(metric._extract_features(x), _reference_features(metric, x))

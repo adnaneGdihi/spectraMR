@@ -1,17 +1,12 @@
 # b1: mri_structural x reconstruction. The second control.
 #
-# Input  = 4x retrospectively undersampled phase-aligned mean
-# Target = phase-aligned mean of reps
+# Input  = 4x retrospectively undersampled rep[0]  (single NEX, b0's input masked)
+# Target = phase-aligned mean of reps              (b0's target)
 #
-# READ THIS BEFORE COMPARING b1 TO b0. b1 is NOT "b0 plus a mask". Turning
-# undersampling on also SWAPS THE INPUT: PhysicsInformedMasking sources from the
-# `kspace` subject key, which M4Raw sets to the averaged TARGET, and overwrites
-# `input` with the masked version of it. So b0's noisy rep[0] input is discarded
-# here. b0 -> b1 is a TWO-factor change (mask on, AND input provenance
-# rep[0] -> clean mean), and no delta measured between the two arms is
-# attributable to the mask alone. Each arm is a clean control for its OWN task;
-# neither is a variant of the other. Both therefore carry `baseline: null`.
-# See README "Why b0 and b1 are not a single-factor pair".
+# The arm reconstructs the missing lines AND denoises: the input carries one
+# repetition's noise, the target the average's. The average includes rep[0]
+# (nex_target_exclude_input is false), so input and target share part of that noise.
+# b0 -> b1 changes the mask only. See README "b0 and b1 differ by the mask".
 config_version: '1.0'
 
 workflow:
@@ -25,9 +20,8 @@ metadata:
   name: b1_structural_recon_m4raw
   description: >-
     Control arm. 4x Cartesian retrospective undersampling on M4Raw 0.3T brain:
-    predict the fully-sampled phase-aligned multi-rep mean from a 4x undersampled
-    version of that same mean. Both input and target derive from the clean mean;
-    the single-rep noise of b0 plays no part here.
+    predict the fully-sampled phase-aligned multi-rep mean from the 4x undersampled
+    k-space of one repetition, the input of b0 with the mask applied.
   author: Adnane
   group: workflow_baselines_m4raw_structural
   hypothesis: >-
@@ -35,9 +29,7 @@ metadata:
     mean from 4x Cartesian-undersampled k-space with higher image-domain PSNR
     than the zero-filled reconstruction of that same undersampled input.
   primary_metric: psnr
-  # A control, not a variant. It is not "b0 plus one knob" (see the header), so
-  # pointing baseline at b0 would assert a single-factor pairing that does not
-  # hold.
+  # Each arm of the pair is the control of its own task (denoising, reconstruction).
   baseline: null
   tags:
     type: reconstruction
@@ -45,19 +37,19 @@ metadata:
     domain: kspace
 
 data:
+  staging:
+    mode: node_local
+    root: /tmp
   dataset_type: m4raw
   target_mode: phase_aligned_mean
   nex_registration: translation  # register repetitions onto the input before averaging (#2849)
-  # FACTOR 1 of 2 (absent in b0). Selects the Cartesian physics slot. Combined
-  # with acceleration.base_acceleration > 1 below this yields
-  # PhysicsInformedMasking, which masks `kspace` into `input` and emits the
-  # `mask` key the reconstruction strategy consumes.
-  # NOTE: `trajectory` WITHOUT an acceleration block selects
-  # _KSpaceToInputTransform instead, which makes input == target (identity task).
-  # These two knobs are only safe together.
+  # Half of the mask (absent in b0). With undersampling.base_acceleration > 1 below it
+  # yields PhysicsInformedMasking, which masks the measured repetition into `input` and
+  # emits the `mask` key the strategy consumes. Without that block nothing is
+  # undersampled and the arm is b0's task.
   trajectory: cartesian
 
-# FACTOR 2 of 2 (absent in b0). base_acceleration MUST be > 1.0: at exactly 1.0
+# The other half of the mask (absent in b0). base_acceleration MUST be > 1.0: at exactly 1.0
 # the transform builder falls through to max_acceleration (default 8.0), so a
 # "1x" arm would silently run at 8x. max_acceleration is NOT declared because it
 # is unread on this path whenever base_acceleration > 1.
@@ -70,6 +62,10 @@ data:
     type: manifest
   domain:
     target_channels: 2
+  processing:
+    # Pins the target image's 99th percentile to 1; PSNR and SSIM have no data range without it.
+    enable_kspace_normalization: true
+    kspace_scale_domain: image
   sampling:
     patch_size:
     - 256
@@ -80,12 +76,16 @@ data:
   pairing:
     single_contrast: true
   source:
-    root: databases/m4raw/data
-    index_path: data/manifests/m4raw_train.json
-    validation_index_path: data/manifests/m4raw_multicoil_val.json
+    root: databases/m4raw/data_slicechunked
+    index_path: data/manifests/m4raw_train_slicechunked.json
+    validation_index_path: data/manifests/m4raw_multicoil_val_slicechunked.json
+  acquisition:
+    phase_encode_axis: -1
+    acquired_pe_lines: {FLAIR: 198, T1: 195, T2: 195}
 undersampling:
   base_acceleration: 4.0
   center_fraction: 0.08
+  mask_direction: phase
 
 model:
   model_type: complex_unet
@@ -117,6 +117,8 @@ optimization:
   optimizer:
     learning_rate: 0.0001
 losses:
+  reconstruction:
+    warmup_iterations: 0  # l1 is the only live term; a warm-up would leave the first 1000 steps with no objective (owner 2026-11-20)
   kspace_losses:
   - name: l1
     weight: 1.0
@@ -138,3 +140,5 @@ logging:
     experiment: b1_structural_recon_m4raw
 run:
   seed: 42
+  seeds:
+    split: 42

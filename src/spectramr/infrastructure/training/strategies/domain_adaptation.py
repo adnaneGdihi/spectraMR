@@ -4,14 +4,17 @@ This module contains DomainAdaptation training strategies.
 """
 
 import logging
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 from torch import nn
 
+from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.infrastructure.training.contexts import TrainingEnvironment
 from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
+from spectramr.models.capabilities import StrategyCapabilities
 from spectramr.models.losses.computers import UnifiedGANLossComputer
+from spectramr.models.losses.static_weight import static_loss_weight
 
 from .base import BaseTrainingStrategy
 
@@ -85,24 +88,35 @@ class DomainAdaptationTrainingStrategy(BaseTrainingStrategy):
         domain_discriminator: Adversarial domain classifier (source vs. target)
         domain_optimizer: Optimizer for discriminator (separate LR)
         domain_loss_fn: BCEWithLogitsLoss for binary domain classification
-        lambda_domain: Weight factor for adversarial term (default 1.0)
+        lambda_domain: Weight factor for adversarial term (config default 0.0)
         device: Computation device (CUDA/CPU)
     """
+
+    #: Loss ownership (image_losses reach the objective through the GAN loss computer).
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset()
+    folds_image_losses: ClassVar[bool | None] = True
+
+    capabilities = StrategyCapabilities(
+        paradigm="adaptation",
+        lifecycle_stage=LifecycleStage.ADAPT,
+        required_witnesses=("adapt_stage_declares_parent",),
+    )
+
+    inference_family: ClassVar[str | None] = "domain_adaptation"
+    #: Neither train_step nor validation_step runs _prepare_model_input: both feed the input as loaded.
+    prepares_model_input: ClassVar[bool] = False
 
     def __init__(
         self,
         env: TrainingEnvironment | None = None,
         **kwargs: object,
     ) -> None:
-        """__init__.
-
-        Args:
-            env (Optional[TrainingEnvironment]): Description.
-        """
         super().__init__(env=env, **kwargs)
 
         # Initialize strategy-specific components using unified loss computer
-        self.loss_computer = UnifiedGANLossComputer(config=self.config, device=self.device)
+        self.loss_computer = UnifiedGANLossComputer(
+            config=self.config, device=self.device, losses=self.env.losses
+        )
         self._setup_strategy_specific_components()
 
         # Set device from context
@@ -113,12 +127,17 @@ class DomainAdaptationTrainingStrategy(BaseTrainingStrategy):
         self.domain_optimizer = None
         self.domain_loss_fn = None
         # SSOT: read domain adversarial weight from config.losses.gan (GANLossesConfig)
-        self.lambda_domain = self.config.losses.gan.lambda_domain
+        self.lambda_domain = static_loss_weight(self._weight_table, "lambda_domain")
+        if self.lambda_domain > 0:
+            raise ValueError(
+                f"losses.gan.lambda_domain={self.lambda_domain} > 0 but no domain discriminator "
+                "builder exists for DomainAdaptationTrainingStrategy; set it to 0.0."
+            )
 
     def _setup_strategy_specific_components(self) -> None:
         """Initialize domain adaptation-specific components and perform
         validation."""
-        self._verify_strategy_config(expected_modes=("gan", "domain_adaptation"))
+        self._verify_strategy_config()
         self._log_config_features(self.logging_service)
 
     def initialize_domain_adaptation(
@@ -188,7 +207,7 @@ class DomainAdaptationTrainingStrategy(BaseTrainingStrategy):
         components = loss_output.components
 
         # === Domain Adaptation Losses ===
-        domain_loss_val = torch.tensor(0.0, device=self.device)
+        domain_loss_val = torch.zeros((), device=self.device)
         if self.domain_discriminator is not None:
             # Domain discriminator loss
             domain_loss_val = self.compute_domain_loss(hr_fakes, hr_reals)
@@ -270,20 +289,11 @@ class DomainAdaptationTrainingStrategy(BaseTrainingStrategy):
             else:
                 input_batch, target_batch = self._unpack_batch(batch)
 
-        if input_batch is not None:
-            input_batch = self._to_device(input_batch)
-        if target_batch is not None:
-            target_batch = self._to_device(target_batch)
 
         iteration = kwargs.get("iteration", 0)
 
         # Generator Closure
         def g_closure() -> torch.Tensor:
-            """g_closure.
-
-            Returns:
-                torch.Tensor: Description.
-            """
             # #1190: this closure calls ``_compute_losses_impl`` DIRECTLY, so it
             # bypasses the ``_compute_losses`` wrapper that normally emits the
             # ``model_output`` debug snapshot. Arm it here instead. The module is
@@ -324,11 +334,6 @@ class DomainAdaptationTrainingStrategy(BaseTrainingStrategy):
 
             def d_closure() -> torch.Tensor:
                 # We need hr_fakes from generator without gradients
-                """d_closure.
-
-                Returns:
-                    torch.Tensor: Description.
-                """
                 with torch.no_grad():
                     hr_fakes = self.env.generator(input_batch)
 
@@ -357,7 +362,7 @@ class DomainAdaptationTrainingStrategy(BaseTrainingStrategy):
     ) -> torch.Tensor:
         """Compute domain adaptation loss."""
         if self.domain_discriminator is None:
-            return torch.tensor(0.0, device=self.device)
+            return torch.zeros((), device=self.device)
 
         # Extract features from discriminator layers for domain classification
         # This assumes the discriminator has intermediate feature extraction
@@ -399,34 +404,28 @@ class DomainAdaptationTrainingStrategy(BaseTrainingStrategy):
     ) -> dict[str, float]:
         """Compute evaluation metrics."""
         # [Refactor] Use SSOT ValidationMetricsComputer
-        try:
-            computer = self._get_validation_metrics_computer(self.config)
+        computer = self._get_validation_metrics_computer(self.config)
 
-            with torch.no_grad():
-                if hr_fakes.dim() == 5 and hr_reals.dim() == 5:
-                    # 3D evaluation - flatten spatial dimensions
-                    # (B, C, H, W, D) -> (B, C, H*W*D) or similar for metrics?
-                    # Computer usually expects (B, C, H, W).
-                    # If we flatten to (B, C, -1), it becomes (B, C, N).
-                    # Standard metrics might expect image-like shapes.
-                    # Best effort: flatten 3D to large 2D-like strip or just pass as is if computer supports it?
-                    # Legacy code flattened: view(B, C, -1).
-                    # If we pass (B, C, L), metrics need to handle 1D spatial.
-                    generated_flat = hr_fakes.view(hr_fakes.shape[0], hr_fakes.shape[1], -1)
-                    target_flat = hr_reals.view(hr_reals.shape[0], hr_reals.shape[1], -1)
-                    # We assume computer's underlying metrics can handle this shape (or legacy did)
-                    # Actually standard torchmetrics usually handle (B, C, ...) generic.
-                    metrics = computer.compute(generated_flat, target_flat)
-                else:
-                    # Standard 2D evaluation
-                    metrics = computer.compute(hr_fakes, hr_reals)
+        with torch.no_grad():
+            if hr_fakes.dim() == 5 and hr_reals.dim() == 5:
+                # 3D evaluation - flatten spatial dimensions
+                # (B, C, H, W, D) -> (B, C, H*W*D) or similar for metrics?
+                # Computer usually expects (B, C, H, W).
+                # If we flatten to (B, C, -1), it becomes (B, C, N).
+                # Standard metrics might expect image-like shapes.
+                # Best effort: flatten 3D to large 2D-like strip or just pass as is if computer supports it?
+                # Legacy code flattened: view(B, C, -1).
+                # If we pass (B, C, L), metrics need to handle 1D spatial.
+                generated_flat = hr_fakes.view(hr_fakes.shape[0], hr_fakes.shape[1], -1)
+                target_flat = hr_reals.view(hr_reals.shape[0], hr_reals.shape[1], -1)
+                # We assume computer's underlying metrics can handle this shape (or legacy did)
+                # Actually standard torchmetrics usually handle (B, C, ...) generic.
+                metrics = computer.compute(generated_flat, target_flat)
+            else:
+                # Standard 2D evaluation
+                metrics = computer.compute(hr_fakes, hr_reals)
 
-            return metrics
-
-        except Exception as e:
-            if hasattr(self, "logging_service") and logger.isEnabledFor(logging.WARNING):
-                self.logging_service.log_warning("Validation metrics failed: %s", str(e))
-            return {}
+        return metrics
 
     @torch.no_grad()
     def validation_step(

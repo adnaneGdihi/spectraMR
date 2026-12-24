@@ -3,16 +3,17 @@ import sys
 import tempfile
 import time
 
-import h5py
 import numpy as np
 import torch
-import torchio as tio
+
+from spectramr.data import plane as tio
+from tests.utils import h5_fixture as h5fx
 
 # Add project root to sys.path
 sys.path.insert(0, os.getcwd())
 
 from spectramr.data.io_strategies import FastMRIH5Strategy
-from spectramr.data.transforms.geometric import SmartGeometricStandardization
+from spectramr.data.plane.project.geometric import SmartGeometricStandardization
 
 
 def benchmark_fastmri_h5_strategy():
@@ -26,7 +27,7 @@ def benchmark_fastmri_h5_strategy():
         # Create a large-ish volume (e.g. 30 slices, 15 coils, 640x320)
         # Slices, Coils, Height, Width
         shape = (30, 15, 640, 320)
-        with h5py.File(tmp_path, "w") as hf:
+        with h5fx.File(tmp_path, "w") as hf:
             hf.create_dataset(
                 "kspace",
                 data=np.random.randn(*shape).astype(np.float32)
@@ -55,7 +56,7 @@ def benchmark_fastmri_h5_strategy():
         print(f"  Strategy Slice Load (NEW): {(end_time - start_time) / 100:.4f} s")
 
         # Benchmark intended slice load (simulated by manually slicing for now to see potential)
-        with h5py.File(tmp_path, "r") as hf:
+        with h5fx.File(tmp_path, "r") as hf:
             start_time = time.time()
             for _ in range(100):
                 # Simulate what we WANT to do: read 1 slice

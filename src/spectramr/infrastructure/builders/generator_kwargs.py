@@ -18,9 +18,10 @@ future edit cannot reintroduce a second answer without deleting a call site.
 Resolution is **two halves**, kept apart because their callers differ:
 
 ``resolve_generator_kwargs`` (owned by ``ModelBuilder``)
-    1. ``config.model.model_kwargs`` -- what the arm wrote.
-    2. Diffusion wrapper fields (``denoising_model``, ``base_diffusion_config``).
+    1. ``config.model.model_kwargs`` -- what the arm wrote, less the keys moved to
+       another block (``MODEL_KWARG_RELOCATIONS``), which the build refuses.
     3. Contract-gated SSOT injections (acceleration, log-scaling, DC, device).
+    4. The same steps for each child node the generator declares (``child_slots``).
 
 ``apply_model_field_sweep`` (owned by ``GeneratorBuilder``)
     4. ``in_channels``/``out_channels`` stripped -- the factory passes those.
@@ -40,8 +41,10 @@ the halves in the same order ``ModelBuilder`` -> ``GeneratorBuilder`` does.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
 from typing import Any
+
+from spectramr.config.schemas.child_node import backbone_scope
+from spectramr.infrastructure.builders.child_kwargs import resolve_child_nodes
 
 # Constructor-contract resolution and the post-construction checkpoint wrapper
 # live in sibling modules (300-LOC ceiling, NN20). Re-exported here under their
@@ -49,38 +52,29 @@ from typing import Any
 # importers -- forward_probe.py, model_builder.py and three test modules --
 # resolve them through this module unchanged.
 from spectramr.infrastructure.builders.generator_contract import (
-    SKIP_MODEL_FIELDS as _SKIP_MODEL_FIELDS,
-)
-from spectramr.infrastructure.builders.generator_contract import (
     accepts as _accepts,
 )
 from spectramr.infrastructure.builders.generator_contract import (
     resolve_contract as resolve_contract,
 )
+from spectramr.infrastructure.builders.generator_kwargs_diffusion import inject_diffusion_kwargs
+from spectramr.infrastructure.builders.generator_kwargs_geometry import (
+    inject_field_geometry,
+    inject_scan_values,
+)
+from spectramr.infrastructure.builders.generator_kwargs_seed import inject_mask_seed
+from spectramr.infrastructure.builders.generator_kwargs_sweep import (
+    ResolvedGeneratorKwargs,
+    apply_model_field_sweep,
+)
 from spectramr.infrastructure.builders.gradient_checkpointing import (
     apply_gradient_checkpointing as apply_gradient_checkpointing,
 )
+from spectramr.infrastructure.builders.model_kwarg_relocations import moved_model_kwargs
+from spectramr.infrastructure.builders.warm_start import inject_warm_start
 from spectramr.infrastructure.physics.dc_settings import ssot_pairs
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True)
-class ResolvedGeneratorKwargs:
-    """The kwargs a generator is constructed with, plus what the arm declared.
-
-    Attributes:
-        kwargs: Constructor keyword arguments, excluding ``in_channels`` and
-            ``out_channels`` (the factory passes those explicitly).
-        declared_keys: Keys present before the opportunistic sweep. The factory
-            needs the two apart: a top-level field forwarded on spec and
-            swallowed by a ``**kwargs`` constructor is expected, while a
-            ``model_kwargs`` entry that lands nowhere is the ``sobolev_order``
-            failure (#560, #878).
-    """
-
-    kwargs: dict[str, Any]
-    declared_keys: frozenset[str]
 
 
 def resolve_generator_kwargs(
@@ -89,6 +83,7 @@ def resolve_generator_kwargs(
     model_cls: type | None = None,
     model_type: str | None = None,
     device: Any = None,
+    ssot_owners: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Resolve the full generator constructor kwargs from ``config``.
 
@@ -110,31 +105,41 @@ def resolve_generator_kwargs(
             into constructors that name ``device`` explicitly. ``None`` skips
             the injection entirely -- this function never resolves a device of
             its own (non-negotiable 9b).
+        ssot_owners: Filled, when given, with ``{kwarg: block}`` for every kwarg
+            whose value a config block set here (``model_kwarg_claims`` reads it).
 
     Returns:
         The constructor kwargs from steps 1-3.
 
     Raises:
-        ValueError: If ``model_kwargs`` contradicts an SSOT block -- a declared
-            ``kspace_log_scaled`` disagreeing with
-            :attr:`KSpaceNormalizationSpec.log_compressed`, or a DC key disagreeing
-            with ``physics.data_consistency``. Both describe the same fact
-            twice; silent divergence here previously disabled experiment-32a's
-            adversarial training (pitfall #9).
+        ValueError: If ``model_kwargs`` contradicts an SSOT block it is not refused
+            for -- a declared ``kspace_log_scaled`` disagreeing with
+            :attr:`KSpaceNormalizationSpec.log_compressed`, or an axis or device
+            disagreeing with the run's. A copy of an owned value is refused before
+            this runs (``misplaced_model_kwargs``), so here the owner overwrites it.
     """
     model_cfg = config.model
     kwargs: dict[str, Any] = dict(model_cfg.model_kwargs or {})
+    owners: dict[str, str] = {} if ssot_owners is None else ssot_owners
     if model_type is None:
         model_type = getattr(model_cfg, "model_type", None)
 
-    # 2. Diffusion wrapper fields. Separate fields on ModelConfigSchema, not
-    #    part of model_kwargs, but required by the wrapper handlers.
-    for field in ("denoising_model", "base_diffusion_config"):
-        value = getattr(model_cfg, field, None)
-        if value is not None and field not in kwargs:
-            kwargs[field] = dict(value)
+    # 1-bis. A generator that retired a model_kwargs spelling folds it here, and only here.
+    fold = getattr(model_cls, "fold_legacy_model_kwargs", None)
+    if callable(fold):
+        kwargs = fold(kwargs)
+
+    # 1-ter. A key moved to its own block never reaches the constructor; its home owns it.
+    moved = moved_model_kwargs(str(model_type), kwargs, backbone_scope(kwargs))
+    for key in moved:
+        del kwargs[key]
+        owners[key] = moved[key]
 
     contract = resolve_contract(model_cls=model_cls, model_type=model_type)
+
+    # 2-bis. model.warm_start is ModelBuilder's; a constructor receives
+    #     vae_checkpoint_path / freeze_vae only when it names them.
+    inject_warm_start(kwargs, model_cfg, contract.accepted, owners)
 
     # 3a. Global acceleration config, only if the constructor accepts it.
     if hasattr(config, "undersampling") and "acceleration_config" in contract.accepted:
@@ -154,50 +159,12 @@ def resolve_generator_kwargs(
                     "the data block is the single source of truth."
                 )
             kwargs["phase_encode_axis"] = acquisition.phase_encode_axis
+            owners["phase_encode_axis"] = "data.acquisition.phase_encode_axis"
 
-    # 3a-bis. training.diffusion.sampler, only when the arm declared it: the schema
-    #     default names no sampler every generator registers (#2445). The consumer
-    #     validates it, since a model whose reverse loop never looks it up must not be refused.
-    _diffusion = getattr(getattr(config, "training", None), "diffusion", None)
-    _declared_sampler = (
-        _diffusion.sampler
-        if _diffusion and "sampler" in getattr(_diffusion, "model_fields_set", ())
-        else None
-    )
-    if _declared_sampler and "sampler" not in kwargs and (
-        "sampler" in contract.accepted or contract.accepts_var_kwargs
-    ):
-        kwargs["sampler"] = str(_declared_sampler)
-
-    # 3a-ter. training.diffusion.timesteps is the horizon the strategy samples t
-    #     from, so a generator that names ``num_timesteps`` takes its mask ladder
-    #     and time embedding from it; a model_kwargs copy must agree, and an agreeing
-    #     ``timesteps`` copy is folded in because x_diffusion's **kwargs would drop it.
-    _horizon = getattr(_diffusion, "timesteps", None) if _diffusion else None
-    if isinstance(_horizon, int) and "num_timesteps" in contract.accepted:
-        for key in ("timesteps", "num_timesteps"):
-            if key in kwargs and int(kwargs[key]) != _horizon:
-                raise ValueError(
-                    f"model_kwargs.{key}={kwargs[key]} disagrees with "
-                    f"training.diffusion.timesteps={_horizon}; the strategy samples t "
-                    "from the latter, so the generator's mask ladder and time "
-                    "embedding must use the same horizon. Declare it once."
-                )
-        if "timesteps" not in contract.accepted:
-            kwargs.pop("timesteps", None)
-        kwargs["num_timesteps"] = _horizon
-
-    # 3a-quater. training.diffusion.sampling_steps is the reverse budget validation resolves,
-    #     so a generator that names ``sampling_steps`` takes it and a model_kwargs copy must agree (#566).
-    _steps = getattr(_diffusion, "sampling_steps", None) if _diffusion else None
-    if isinstance(_steps, int) and "sampling_steps" in contract.accepted:
-        if "sampling_steps" in kwargs and int(kwargs["sampling_steps"]) != _steps:
-            raise ValueError(
-                f"model_kwargs.sampling_steps={kwargs['sampling_steps']} disagrees with "
-                f"training.diffusion.sampling_steps={_steps}; validation samples with the "
-                "latter. Declare it once."
-            )
-        kwargs["sampling_steps"] = _steps
+    inject_diffusion_kwargs(config, kwargs, contract, owners)
+    inject_mask_seed(config, kwargs, model_cls, owners)
+    inject_field_geometry(config, kwargs, contract, owners)
+    inject_scan_values(config, kwargs, contract, owners)
 
     # 3b. Whether the data path log1p-compresses k-space. The cold-diffusion
     #     magnitude ceilings enforce a PHYSICAL ratio, so they must know what
@@ -213,7 +180,7 @@ def resolve_generator_kwargs(
                 model_type,
             )
         else:
-            from spectramr.data.transforms.normalization import KSpaceNormalizationSpec
+            from spectramr.data.normalization.kspace_spec import KSpaceNormalizationSpec
 
             ssot = KSpaceNormalizationSpec.from_data_config(data).log_compressed
             declared = kwargs.get("kspace_log_scaled")
@@ -227,6 +194,29 @@ def resolve_generator_kwargs(
                     "source of truth."
                 )
             kwargs["kspace_log_scaled"] = ssot
+            owners["kspace_log_scaled"] = "data.processing"
+
+    # 3a''. The k-space filling cohort trains under its sampler's per-call operators (cohort rule
+    #       2026-11-22, train equals sample); the cohort, not the YAML, decides it.
+    if "train_reverse_operators" in contract.accepted:
+        if "train_reverse_operators" in kwargs:
+            raise ValueError(
+                "model_kwargs.train_reverse_operators is framework-owned: the builder sets it "
+                "from the arm's cohort (is_kspace_filling_cohort). Remove it from the YAML."
+            )
+        from spectramr.infrastructure.validation.cohort_scope import is_kspace_filling_cohort
+
+        kwargs["train_reverse_operators"] = is_kspace_filling_cohort(config)
+        owners["train_reverse_operators"] = "cohort_scope"
+
+    # 3b'. data.multi_contrast.n_contrasts sizes the contrast embedding: one owner.
+    #      Only a model naming its width kwarg (``contrast_width_kwarg``) is reconciled;
+    #      other contrast-conditioned models size their tables under their own names.
+    multi_contrast = getattr(getattr(config, "data", None), "multi_contrast", None)
+    width_kwarg = getattr(model_cls, "contrast_width_kwarg", None)
+    if width_kwarg and multi_contrast is not None and bool(getattr(multi_contrast, "enabled", False)):
+        kwargs[width_kwarg] = int(multi_contrast.n_contrasts)
+        owners[width_kwarg] = "data.multi_contrast.n_contrasts"
 
     # 3c. physics.data_consistency is the SSOT for DC behaviour
     #     (TODO/backlog_unify_dc_config.md).
@@ -244,16 +234,12 @@ def resolve_generator_kwargs(
         for name, ssot_value in ssot_pairs(dc):
             if not _accepts(contract, name):
                 continue
-            existing = kwargs.get(name)
-            if existing is not None and existing != ssot_value:
-                raise ValueError(
-                    f"Data-consistency configuration conflict for '{name}': "
-                    f"model.model_kwargs has {existing!r} but "
-                    f"physics.data_consistency has {ssot_value!r}. The SSOT is "
-                    "physics.data_consistency — remove the redundant "
-                    "model_kwargs entry."
-                )
             kwargs[name] = ssot_value
+            owners[name] = "physics.data_consistency"
+        # A network whose strategy owns the switch keeps its default mode when the block is off.
+        if "dc_mode" in contract.accepted and dc.enabled:
+            kwargs["dc_mode"] = dc.method
+            owners["dc_mode"] = "physics.data_consistency"
 
     # 3d. The run's compute device. A generator whose *internals* build
     #     device-resident state cannot discover the device from its own
@@ -281,60 +267,10 @@ def resolve_generator_kwargs(
             )
         kwargs["device"] = device
 
+    # 4. Each child node the generator declares resolves as a generator of its own.
+    resolve_child_nodes(config, model_cls, model_type, kwargs, device=device)
+
     return kwargs
-
-
-def apply_model_field_sweep(kwargs: dict[str, Any], config: Any) -> ResolvedGeneratorKwargs:
-    """Strip the explicit channel args, snapshot, then sweep top-level fields.
-
-    The second half of resolution, owned by ``GeneratorBuilder.build``.
-
-    Args:
-        kwargs: Kwargs so far -- from :func:`resolve_generator_kwargs` on the
-            training path, or a caller's own ``with_parameter`` values.
-        config: Provides ``config.model`` for the sweep. A Pydantic schema is
-            swept over its declared ``model_fields`` (so an unset field still
-            contributes its default); anything else is swept over its instance
-            ``__dict__``. Both honour ``_SKIP_MODEL_FIELDS``, so a duck-typed
-            stand-in forwards ``spatial_dims`` and withholds ``input_type`` /
-            ``output_type`` exactly as a real config does.
-
-    Returns:
-        The swept kwargs and the pre-sweep ``declared_keys`` snapshot.
-    """
-    kwargs = dict(kwargs)
-
-    # 4. The factory passes these explicitly; leaving them here raises
-    #    "multiple values for keyword argument".
-    kwargs.pop("in_channels", None)
-    kwargs.pop("out_channels", None)
-
-    # 5. Snapshot BEFORE the opportunistic sweep below adds to it.
-    declared_keys = frozenset(kwargs)
-
-    # 6. Forward top-level config.model.* fields the constructor might accept
-    #    (spatial_dims, base_channels, depth, ...). Without this,
-    #    `model.spatial_dims: 3` was dropped before reaching MONAI, defaulting
-    #    the model to Conv2d and crashing on 3D data (#560, #878). The factory
-    #    filters against the signature, so unknown fields drop harmlessly.
-    model_cfg = getattr(config, "model", None)
-    if model_cfg is None:
-        return ResolvedGeneratorKwargs(kwargs=kwargs, declared_keys=declared_keys)
-    # Declared fields for a schema; instance attributes for anything else. The
-    # probe passes duck-typed stand-ins, and forwarding must not depend on
-    # which kind it got -- that difference is the divergence this module exists
-    # to remove.
-    field_names = getattr(type(model_cfg), "model_fields", None) or vars(model_cfg)
-    if field_names:
-        for field_name in field_names:
-            if field_name in _SKIP_MODEL_FIELDS or field_name in kwargs:
-                continue
-            value = getattr(model_cfg, field_name, None)
-            if value is None:
-                continue
-            kwargs.setdefault(field_name, value)
-
-    return ResolvedGeneratorKwargs(kwargs=kwargs, declared_keys=declared_keys)
 
 
 def resolve_full_generator_kwargs(

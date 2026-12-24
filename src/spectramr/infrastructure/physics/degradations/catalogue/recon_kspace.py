@@ -19,6 +19,11 @@ from torch import Tensor
 from spectramr.infrastructure.physics.degradations._common import _ensure_complex
 from spectramr.infrastructure.physics.degradations.catalogue.motion_timing import check_input
 from spectramr.infrastructure.physics.degradations.geometry import AcquisitionGeometry
+from spectramr.infrastructure.physics.degradations.native_call import (
+    NativeDomain,
+    call_native,
+    native_axis,
+)
 from spectramr.infrastructure.physics.fft_ops import centred_freqs, fftnc, ifftnc
 
 __all__ = [
@@ -77,12 +82,14 @@ def _apodize(
     return ifftnc(fftnc(x, dims) * (1.0 - float(theta) * max_strength * (1.0 - w)), dims)
 
 
+@native_axis("recon_apodization", domain=NativeDomain.COMPLEX)
 def apodization_2d(
     x: Tensor, theta: float, seed: int = 0, window: str = "hamming", max_strength: float = 1.0
 ) -> Tensor:
     """recon_apodization on a ``(B, C, H, W)`` slice: in-plane (ky, kx) window."""
-    x = _ensure_complex(x)
-    return _apodize(x, theta, window, (-2, -1), max_strength)
+    return call_native(
+        "recon_apodization", x, theta, seed, window=window, max_strength=max_strength
+    )
 
 
 def apodization_volume(
@@ -124,9 +131,10 @@ def _zero_fill(x: Tensor, theta: float, max_fraction: float, dims: tuple[int, ..
     return ifftnc(fftnc(x, dims) * mask, dims)
 
 
+@native_axis("zero_fill_interp", domain=NativeDomain.COMPLEX)
 def zero_fill_2d(x: Tensor, theta: float, seed: int = 0, max_fraction: float = 0.5) -> Tensor:
     """zero_fill_interp on a ``(B, C, H, W)`` slice: acquire the central ``1 - f`` of (ky, kx), ``f = theta max_fraction``."""
-    return _zero_fill(x, theta, max_fraction, (-2, -1))
+    return call_native("zero_fill_interp", x, theta, seed, max_fraction=max_fraction)
 
 
 def zero_fill_volume(

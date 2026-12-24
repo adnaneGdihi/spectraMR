@@ -33,80 +33,92 @@ from the dataset class. Normalizes everything into a standard format:
         IOStrategyFactory ..> IOStrategy : creates
 """
 
+import functools
 import logging
-import operator
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import numpy as np
 import torch
 
-if TYPE_CHECKING:  # h5py stays a lazy import on every load path below
-    import h5py
+from spectramr.data.io_native_routes import (
+    ITK_VOLUME_SUFFIXES,
+    ItkVolumeStrategy,
+    load_dicom_native,
+    load_twix_native,
+)
+from spectramr.data.ismrmrd_header import header_text, read_ismrmrd_header
+from spectramr.data.precision import active_precision
+from spectramr.data.readers.registry import RawRecord, slice_index_tuple
 
 logger = logging.getLogger(__name__)
 
 
-def read_h5_kspace(ds: "h5py.Dataset", slice_index: int | None = None) -> np.ndarray:
-    """Read one slice, or the whole array, of an open HDF5 ``kspace`` dataset.
+def _hold_complex(arr: np.ndarray) -> np.ndarray:
+    """Hold a complex k-space read in the run's precision (complex64 unless ``data.precision`` says otherwise)."""
+    if arr.dtype.kind == "c":
+        return active_precision().cast_array(arr)
+    return arr
 
-    The single spelling of the HDF5 k-space read for both routes that have one:
-    :meth:`FastMRIH5Strategy.load` (slice-aware through ``metadata["slice_index"]``)
-    and ``M4RawRepetitionDataset._load_kspace`` (whole volume by default, one
-    slice under ``data.slice_level_records``, #1757). Factoring the read here is
-    what keeps the second route from becoming a third HDF5 reader; dtype
-    conversion stays with each caller because the two disagree on it (M4Raw
-    casts to complex64 / float32, fastMRI only downcasts float64).
 
-    Args:
-        ds: The open ``h5py.Dataset`` (``f["kspace"]``); the caller keeps the
-            file handle and its own presence check.
-        slice_index: ``None`` reads the whole array (``ds[()]``). An int reads
-            ``ds[slice_index]`` along the leading axis, which h5py drops, so a
-            ``(S, C, H, W)`` store yields ``(C, H, W)``.
+def read_h5_dataset_native(path: Path, key: str, slice_index: int | None = None) -> RawRecord:
+    """One named HDF5 dataset (or one slice of it) from the native hdf5 reader (native backend only).
 
-    Returns:
-        The numpy array h5py hands back, untouched.
-
-    Raises:
-        IndexError: ``slice_index`` is outside ``[0, ds.shape[0])``. h5py's own
-            error for that case does not name the slice count, and a negative
-            index would wrap silently, so the bound is checked here.
-        TypeError: ``slice_index`` is not an integer.
+    The format is known here, so the read goes to that reader directly: ``read()`` would first
+    open the file with h5py to test whether it is an ISMRMRD container, and a file with a
+    ``{key}`` dataset is not one (that needs ``data`` and ``xml`` groups). A missing dataset
+    raises ``KeyError`` and a slice outside the file ``IndexError``, with the reader's messages.
     """
-    if slice_index is None:
-        return ds[()]
-    index = operator.index(slice_index)
-    # Every real ``h5py.Dataset`` carries ``shape``; the bound is checked
-    # against it so a negative index cannot wrap and an overrun names the
-    # count. A stand-in without ``shape`` (the e2e tests hand in a list) is
-    # indexed natively and still raises IndexError on overrun.
-    shape = getattr(ds, "shape", None)
-    if shape is not None:
-        n_slices = int(shape[0]) if len(shape) else 0
-        if not 0 <= index < n_slices:
-            raise IndexError(
-                f"slice_index={index} is out of range for the kspace dataset "
-                f"{getattr(ds, 'name', '?')!s} in "
-                f"{getattr(getattr(ds, 'file', None), 'filename', '?')!s}: "
-                f"it has {n_slices} slice(s) (shape {tuple(shape)})."
-            )
-    return ds[index]
+    from spectramr.data.readers import Selector
+    from spectramr.data.readers.reader_backend import NATIVE_READERS
+
+    selector = Selector(index=slice_index_tuple(slice_index), key=key)
+    return NATIVE_READERS["hdf5"](Path(path), selector, None)
 
 
-def _downcast_real_float64(t: torch.Tensor) -> torch.Tensor:
-    """Downcast a REAL float64 tensor to float32; leave everything else alone.
-
-    NumPy defaults to float64, so ``torch.from_numpy(np.load(...))`` on a
-    double-stored ``.npy`` yields a float64 tensor that silently upcasts the
-    (float32) model downstream. This guards the real-valued ingestion paths.
-    Complex tensors are preserved untouched — coil-sensitivity maps and k-space
-    are legitimately complex and must not be coerced to real.
+def read_h5_kspace_native(path: Path, slice_index: int | None = None) -> np.ndarray:
+    """``path``'s ``kspace`` dataset (or one slice) through the native reader, held complex.
     """
-    if t.dtype == torch.float64:
-        return t.float()
+    return _hold_complex(read_h5_dataset_native(path, "kspace", slice_index).array.numpy())
+
+
+def read_tensor_native(p: Path) -> torch.Tensor:
+    """A ``.npy``, ``.pt`` or NIfTI file as the facade's Rust reader returns it.
+
+    No dtype change, so callers keep their own downcast. A ``.pt`` holding anything but a
+    tensor raises.
+    """
+    from spectramr.data.readers import read
+
+    return read(p).array
+
+
+def _h5_header_and_attrs(path: Path) -> tuple[Any, dict]:
+    """The raw ``ismrmrd_header`` (dataset or root attribute) and a copy of the root attributes.
+
+    Probed once per file version: every slice of a volume shares them.
+    """
+    from spectramr.data.readers import containers
+    from spectramr.data.readers.file_facts import file_fact
+
+    def resolve() -> tuple[Any, dict]:
+        attrs = containers.read_attrs(path, arrays=True)
+        return containers.read_ismrmrd_header(path, attrs), attrs
+
+    header, attrs = file_fact(path, "ismrmrd_header_and_attrs", resolve)
+    return header, dict(attrs)
+
+
+def _hold_real(t: torch.Tensor) -> torch.Tensor:
+    """Hold a REAL floating tensor in the run's precision; leave everything else alone.
+
+    By default a float64 store becomes float32, so a double-stored ``.npy`` does not upcast
+    the float32 model downstream. Complex tensors (coil maps, k-space) are not touched here.
+    """
+    if t.is_floating_point():
+        return active_precision().cast(t)
     return t
 
 
@@ -126,12 +138,9 @@ class BaseIOStrategy(ABC):
     def load_sensitivity(self, path: str) -> torch.Tensor:
         """Default handler for sensitivity maps (usually .pt or .npy)."""
         p = Path(path)
-        if p.suffix == ".pt":
-            return _downcast_real_float64(torch.load(p, map_location="cpu", weights_only=True))
-        elif p.suffix == ".npy":
-            return _downcast_real_float64(torch.from_numpy(np.load(p)))
-        else:
+        if p.suffix not in (".pt", ".npy"):
             raise ValueError(f"Unsupported sensitivity map format: {p.suffix}")
+        return load_tensor_from_file(p)
 
 
 class FastMRIH5Strategy(BaseIOStrategy):
@@ -148,14 +157,6 @@ class FastMRIH5Strategy(BaseIOStrategy):
     def load(self, path: str, metadata: dict | None = None) -> dict[str, Any]:
         # SAFETY CHECK: If path is clearly NIfTI, this is a config mismatch and
         # must be surfaced — do NOT silently delegate (NN#3 / pitfall #9).
-        """load.
-
-        Args:
-            path (str): Description.
-            metadata (Optional[dict]): Description.
-        Returns:
-            dict[str, Any]: Description.
-        """
         path_str = str(path).lower()
         if path_str.endswith((".nii", ".nii.gz")):
             raise ValueError(
@@ -164,73 +165,55 @@ class FastMRIH5Strategy(BaseIOStrategy):
                 "FastMRIH5Strategy only handles .h5 files."
             )
 
-        import h5py
+        slice_idx = metadata["slice_index"] if metadata and "slice_index" in metadata else None
+        return self._load_native(Path(path), slice_idx)
 
-        result = {"metadata": {}}
-
-        with h5py.File(path, "r", swmr=True) as f:
-            # [PERFORMANCE] Slice-Specific Loading
-            slice_idx = None
-            if metadata and "slice_index" in metadata:
-                slice_idx = metadata["slice_index"]
-
-            # 1. Load K-Space
+    def _load_native(self, path: Path, slice_idx: int | None) -> dict[str, Any]:
+        """:meth:`load` with k-space and target read by the Rust reader; the header and file
+        attributes are probed once per file version (:func:`_h5_header_and_attrs`)."""
+        try:
+            kspace_t = self._held_kspace(read_h5_kspace_native(path, slice_idx))
+        except KeyError:  # no 'kspace' dataset, as on the python branch
             kspace_t = None
-            if "kspace" in f:
-                # Whole volume, or one slice along the leading axis when the
-                # caller named one: (Slices, [Coils,] H, W) -> ([Coils,] H, W).
-                # The read itself is shared with the M4Raw loader (#1757).
-                kspace_np = read_h5_kspace(f["kspace"], slice_idx)
+        target_t = None
+        for key in ("reconstruction_rss", "reconstruction_esc"):
+            try:
+                record = read_h5_dataset_native(path, key, slice_idx)
+            except KeyError:
+                continue
+            target_t = _hold_real(record.array)
+            break
+        header, file_metadata = self._header_and_metadata(path, slice_idx)
+        return self._result(kspace_t, target_t, header, file_metadata)
 
-                # Downcast a real float64 store to float32 BEFORE the complex
-                # view (double real/imag pairs → complex64, not complex128);
-                # a natively-complex array is left untouched.
-                kspace_t = _downcast_real_float64(torch.from_numpy(kspace_np))
+    @staticmethod
+    def _held_kspace(kspace_np: np.ndarray) -> torch.Tensor:
+        """K-space held in the run's precision; a trailing (real, imag) pair becomes complex."""
+        kspace_t = torch.from_numpy(kspace_np)
+        if not torch.is_complex(kspace_t) and kspace_t.shape[-1] == 2:
+            return active_precision().complex_from_pair(kspace_t)
+        return _hold_real(kspace_t)
 
-                # Handle complex conversion if stored as (... ,2) float
-                if not torch.is_complex(kspace_t):
-                    if kspace_t.shape[-1] == 2:
-                        kspace_t = torch.view_as_complex(kspace_t)
+    @staticmethod
+    def _header_and_metadata(path: Path, slice_idx: int | None) -> tuple[Any, dict]:
+        header, metadata = _h5_header_and_attrs(path)
+        if header is None:
+            logger.warning(
+                f"[H5-LOAD] Missing 'ismrmrd_header' in {path}. "
+                "This is required for accurate physics simulation (M4Raw/FastMRI)."
+            )
+        if slice_idx is not None:
+            metadata["slice_index"] = slice_idx
+        return header, metadata
 
-            # 2. Load Target Image (RSS)
-            target_t = None
-            key = None
-            if "reconstruction_rss" in f:
-                key = "reconstruction_rss"
-            elif "reconstruction_esc" in f:
-                key = "reconstruction_esc"
-
-            if key:
-                if slice_idx is not None:
-                    target_np = f[key][slice_idx]
-                else:
-                    target_np = f[key][()]
-                target_t = _downcast_real_float64(torch.from_numpy(target_np))
-
-            # 3. Metadata & Header Check
-            # Both FastMRI and M4Raw use 'ismrmrd_header' (XML string)
-            header = None
-            if "ismrmrd_header" in f:
-                header = f["ismrmrd_header"][()]  # Dataset
-            elif "ismrmrd_header" in f.attrs:
-                header = f.attrs["ismrmrd_header"]  # Attribute
-
-            if header is None:
-                logger.warning(
-                    f"[H5-LOAD] Missing 'ismrmrd_header' in {path}. "
-                    "This is required for accurate physics simulation (M4Raw/FastMRI)."
-                )
-            else:
-                result["header"] = header  # Store explicit header
-
-            result["metadata"] = dict(f.attrs)
-            if slice_idx is not None:
-                result["metadata"]["slice_index"] = slice_idx
-
+    @staticmethod
+    def _result(kspace_t: Any, target_t: Any, header: Any, metadata: dict) -> dict[str, Any]:
+        result: dict[str, Any] = {"metadata": metadata}
+        if header is not None:
+            result["header"] = header
         result["kspace"] = kspace_t
         result["data"] = target_t
         result["affine"] = np.eye(4)  # Identity for H5 (no spatial info)
-
         return result
 
     @staticmethod
@@ -246,24 +229,18 @@ class FastMRIH5Strategy(BaseIOStrategy):
         raw ``header``, which is the only place voxel spacing exists -- an h5 has no
         affine. See ``spectramr.data.nifti_export``.
         """
-        import h5py
+        from spectramr.data.readers.containers import has_member
 
-        with h5py.File(path, "r", swmr=True) as f:
-            key = next(
-                (k for k in ("reconstruction_rss", "reconstruction_esc") if k in f),
-                None,
+        key = next(
+            (k for k in ("reconstruction_rss", "reconstruction_esc") if has_member(path, k)), None
+        )
+        if key is None:
+            raise KeyError(
+                f"{path} has no reconstruction_rss/_esc: there is no clean reference "
+                "to segment or to grade against."
             )
-            if key is None:
-                raise KeyError(
-                    f"{path} has no reconstruction_rss/_esc: there is no clean reference "
-                    "to segment or to grade against."
-                )
-            data = _downcast_real_float64(torch.from_numpy(f[key][()]))
-            header = f["ismrmrd_header"][()] if "ismrmrd_header" in f else None
-            if header is None:
-                header = f.attrs.get("ismrmrd_header")
-            attrs = dict(f.attrs)
-
+        data = _hold_real(read_h5_dataset_native(Path(path), key).array)
+        header, attrs = _h5_header_and_attrs(Path(path))
         return {"data": data, "header": header, "metadata": attrs}
 
     @staticmethod
@@ -274,35 +251,28 @@ class FastMRIH5Strategy(BaseIOStrategy):
         """Read the first available dataset from an H5 file and shape it
         for ``tio.ScalarImage``.
 
-        Used by the manifest-driven subject builder in
-        ``spectramr.data.metadata.index_builder`` to keep the h5py read inside
-        the canonical data layer (CLAUDE.md pitfall #11 — data-loading
-        SSOT). Preserves the manifest reader's key-precedence behaviour:
+        Keeps the h5py read inside the canonical data layer (data-loading
+        SSOT). Key precedence:
 
         1. Walk ``key_precedence`` and use the first key that exists.
-        2. Fall back to ``list(f.keys())[0]`` if none matched.
+        2. A single-dataset file is read as-is; several datasets with no
+           preferred key raise (``containers.resolve_key``).
         3. Stack complex arrays into ``[2, H, W]`` (real/imag).
         4. Promote ``[H, W]`` slices to ``[1, H, W]``.
 
         Returns a CPU tensor suitable for ``tio.ScalarImage(tensor=...)``.
         """
-        import h5py
+        from spectramr.data.readers.containers import resolve_key
 
-        with h5py.File(path, "r") as f:
-            for k in key_precedence:
-                if k in f:
-                    data = f[k][()]
-                    break
-            else:
-                first_key = list(f.keys())[0]
-                data = f[first_key][()]
+        key = resolve_key(path, key_precedence)
+        data = read_h5_dataset_native(Path(path), key).array.numpy()
 
         if np.iscomplexobj(data):
             data = np.stack([data.real, data.imag], axis=0)
         elif data.ndim == 2:
             data = data[np.newaxis, ...]
 
-        return torch.from_numpy(data)
+        return active_precision().cast(torch.from_numpy(data))
 
 
 def _nifti_spacing_mm(affine: Any) -> tuple[float, float, float]:
@@ -322,36 +292,21 @@ class NiftiStrategy(BaseIOStrategy):
     """
 
     def load(self, path: str, metadata: dict | None = None) -> dict[str, Any]:
-        """load.
+        from spectramr.data.readers import read
 
-        Args:
-            path (str): Description.
-            metadata (Optional[dict]): Description.
-        Returns:
-            dict[str, Any]: Description.
-        """
-        import nibabel as nib
-
-        img = nib.load(path)
-
-        # SLICING LOGIC
         slice_idx = metadata.get("slice_index") if metadata else None
-
+        selector = None
         if slice_idx is not None:
-            # Efficiently load single slice (if backend supports it, nibabel lazy loading)
-            # NIfTI is (W, H, D)
-            data = img.dataobj[..., slice_idx]
-        else:
-            # dtype=float32: get_fdata() defaults to float64, which doubles both the
-            # decode cost and the transient host RAM of a full-volume read. The result
-            # is cast to float32 on the next line regardless, so the wide intermediate
-            # buys nothing. Callers that cannot take the lazy slice branch above (every
-            # `slice_2d` arm, whose volume-level normalization forces a whole-volume
-            # read) pay this on every cache miss.
-            data = img.get_fdata(dtype=np.float32)
+            # Depth is axis 2, the axis the index builder counts; on a 4-D (W, H, D, C) file the last axis is channels.
+            # Only a NIfTI has that header: another format routed here keeps its own reader's refusal.
+            from spectramr.data.readers.headers import nifti_header
+            from spectramr.data.readers.registry import resolve_reader
 
-        # Normalize to float32 Tensor
-        tensor = torch.from_numpy(np.asanyarray(data)).float()
+            is_nifti = resolve_reader(path).name == "nifti"
+            rank = len(nifti_header(Path(path))[0].shape) if is_nifti else 0
+            selector = (slice(None), slice(None), slice_idx) if rank >= 4 else (Ellipsis, slice_idx)
+        record = read(path, selector)
+        tensor = record.array.to(active_precision().float_dtype(record.array.dtype))
 
         # Ensure Channel Dimension:
         # 2D Slice: (W, H) -> (1, W, H, 1) or (1, W, H) - TorchIO expects (C, W, H, D) usually?
@@ -375,10 +330,10 @@ class NiftiStrategy(BaseIOStrategy):
         final_shape = tensor.shape
         return {
             "data": tensor,
-            "affine": np.array(img.affine),
+            "affine": np.array(record.attrs["affine"]),
             "metadata": {
                 "shape": final_shape,
-                "original_shape": img.shape,
+                "original_shape": record.attrs["shape_on_disk"],
                 "slice_index": slice_idx,
             },
         }
@@ -391,25 +346,24 @@ class NiftiStrategy(BaseIOStrategy):
         (``dataobj[..., i]``). Spacing comes from the affine; the acquisition sidecar
         is read by the caller.
         """
-        import nibabel as nib
+        from spectramr.data.readers import read
 
-        img = nib.load(str(path))
-        data = torch.from_numpy(np.asanyarray(img.dataobj, dtype=np.float32).copy())
-        return {"data": data.movedim(-1, 0), "spacing_mm": _nifti_spacing_mm(img.affine)}
+        record = read(path)
+        data = record.array.to(active_precision().float_dtype(record.array.dtype))
+        return {"data": data.movedim(-1, 0), "spacing_mm": _nifti_spacing_mm(record.attrs["affine"])}
 
     @staticmethod
     def read_spacing_mm(path: str | Path) -> tuple[float, float, float]:
         """``(slice, row, col)`` mm from the affine alone; no voxel is decoded."""
-        import nibabel as nib
+        from spectramr.data.readers import read_headers
 
-        return _nifti_spacing_mm(nib.load(str(path)).affine)
+        return _nifti_spacing_mm(read_headers(path)[0].affine)
 
 
 class DicomStrategy(BaseIOStrategy):
     """Handles DICOM folders or individual DICOM files.
 
-    Uses pydicom for DICOM parsing and properly stacks slices into volumes.
-    Supports both single files and directory-based series.
+    Reads through ``spectramr_io``, which stacks a series into a volume.
     """
 
     def load(self, path: str, metadata: dict | None = None) -> dict[str, Any]:
@@ -422,164 +376,10 @@ class DicomStrategy(BaseIOStrategy):
         Returns:
             Dictionary with 'data' tensor and metadata
         """
-        try:
-            import pydicom
-        except ImportError:
-            raise ImportError(
-                "pydicom is required for DICOM loading. Install with: pip install pydicom"
-            )
-
         p = Path(path)
-
-        if p.is_file():
-            # Single DICOM file
-            return self._load_single_file(p)
-        elif p.is_dir():
-            # DICOM directory (series)
-            return self._load_series(p)
-        else:
+        if not p.exists():
             raise FileNotFoundError(f"DICOM path not found: {path}")
-
-    def _load_single_file(self, path: Path) -> dict[str, Any]:
-        """Load a single DICOM file."""
-        import pydicom
-
-        ds = pydicom.dcmread(str(path))
-        pixel_array = ds.pixel_array.astype(np.float32)
-
-        # Apply rescale slope/intercept if present
-        slope = getattr(ds, "RescaleSlope", 1.0)
-        intercept = getattr(ds, "RescaleIntercept", 0.0)
-        pixel_array = pixel_array * slope + intercept
-
-        tensor = torch.from_numpy(pixel_array).float()
-        if tensor.ndim == 2:
-            tensor = tensor.unsqueeze(0)  # Add channel dim
-
-        return {
-            "data": tensor,
-            "affine": self._build_affine(ds),
-            "metadata": self._extract_metadata(ds),
-        }
-
-    def _load_series(self, directory: Path, metadata: dict | None = None) -> dict[str, Any]:
-        """Load DICOM series from directory with lazy optimization."""
-        import pydicom
-
-        # Find all DICOM files
-        dicom_files = []
-        for f in directory.iterdir():
-            if f.is_file():
-                try:
-                    # Quick check if it's a DICOM
-                    with open(f, "rb") as test_f:
-                        test_f.seek(128)
-                        if test_f.read(4) == b"DICM":
-                            dicom_files.append(f)
-                except Exception:
-                    continue
-
-        if not dicom_files:
-            raise ValueError(f"No valid DICOM files found in {directory}")
-
-        # 1. Lazy Header Read & Sort
-        # We need headers to sort, but don't need pixels yet
-        headers = []
-        for f in dicom_files:
-            try:
-                ds = pydicom.dcmread(str(f), stop_before_pixels=True)
-                headers.append((f, ds))
-            except Exception as _exc:
-                logger.debug("Suppressed exception: %s", _exc)
-
-        # Sort by instance number or slice location
-        try:
-            headers.sort(key=lambda x: int(x[1].InstanceNumber))
-        except (AttributeError, ValueError):
-            try:
-                headers.sort(key=lambda x: float(x[1].SliceLocation))
-            except (AttributeError, ValueError) as _exc:
-                logger.debug("Suppressed exception: %s", _exc)  # Keep original order
-
-        # 2. Check for Slice Index
-        slice_idx = None
-        if metadata and "slice_index" in metadata:
-            slice_idx = metadata["slice_index"]
-
-        # 3. Load Data
-        if slice_idx is not None:
-            # Load SINGLE slice
-            if slice_idx < 0 or slice_idx >= len(headers):
-                raise IndexError(
-                    f"Slice index {slice_idx} out of range for series of length {len(headers)}"
-                )
-
-            target_file, target_header = headers[slice_idx]
-            ds = pydicom.dcmread(str(target_file))  # Full load
-
-            pixel_array = ds.pixel_array.astype(np.float32)
-            slope = getattr(ds, "RescaleSlope", 1.0)
-            intercept = getattr(ds, "RescaleIntercept", 0.0)
-            pixel_array = pixel_array * slope + intercept
-
-            # (H, W) -> (1, 1, H, W)
-            tensor = torch.from_numpy(pixel_array).float().unsqueeze(0).unsqueeze(0)
-
-            # Use this header for metadata
-            ref_ds = ds
-        else:
-            # Load ALL slices
-            volume = []
-            # We already have headers, but need full load for pixels
-            # We iterate over SORTED headers
-            for f, _ in headers:
-                ds = pydicom.dcmread(str(f))  # Full load
-                pixel_array = ds.pixel_array.astype(np.float32)
-                slope = getattr(ds, "RescaleSlope", 1.0)
-                intercept = getattr(ds, "RescaleIntercept", 0.0)
-                pixel_array = pixel_array * slope + intercept
-                volume.append(pixel_array)
-
-            volume = np.stack(volume, axis=0)  # [D, H, W]
-            tensor = torch.from_numpy(volume).float().unsqueeze(0)  # [1, D, H, W]
-
-            ref_ds = headers[0][1] if headers else None
-
-        return {
-            "data": tensor,
-            "affine": self._build_affine(ref_ds) if ref_ds else np.eye(4),
-            "metadata": self._extract_metadata(ref_ds) if ref_ds else {},
-        }
-
-    def _build_affine(self, ds) -> np.ndarray:
-        """Build affine matrix from DICOM metadata."""
-        affine = np.eye(4)
-        try:
-            # Extract spatial information
-            pixel_spacing = getattr(ds, "PixelSpacing", [1.0, 1.0])
-            slice_thickness = getattr(ds, "SliceThickness", 1.0)
-            affine[0, 0] = float(pixel_spacing[0])
-            affine[1, 1] = float(pixel_spacing[1])
-            affine[2, 2] = float(slice_thickness)
-        except Exception as _exc:
-            logger.debug("Suppressed exception: %s", _exc)
-        return affine
-
-    def _extract_metadata(self, ds) -> dict[str, Any]:
-        """Extract relevant metadata from DICOM dataset."""
-        metadata = {}
-        fields = [
-            "PatientID",
-            "StudyDescription",
-            "SeriesDescription",
-            "Modality",
-            "Manufacturer",
-            "MagneticFieldStrength",
-        ]
-        for field in fields:
-            if hasattr(ds, field):
-                metadata[field] = str(getattr(ds, field))
-        return metadata
+        return load_dicom_native(p, metadata)
 
 
 class BartCflStrategy(BaseIOStrategy):
@@ -617,29 +417,22 @@ class BartCflStrategy(BaseIOStrategy):
         if not cfl_path.is_file():
             raise FileNotFoundError(f"BART payload not found: {cfl_path}")
 
-        dims = self._parse_dims(hdr_path.read_text())
-        flat = np.fromfile(cfl_path, dtype=np.complex64)
-        expected = int(np.prod(dims)) if dims else 0
-        if flat.size != expected:
-            raise ValueError(
-                f"BART dim/payload mismatch for {cfl_path.name}: header dims "
-                f"{dims} imply {expected} complex samples but the .cfl holds "
-                f"{flat.size}. Header and payload are out of sync."
-            )
-        # BART payloads are column-major; recover the logical array, then copy to
-        # C-order so the returned tensor has standard contiguous strides.
-        arr = np.ascontiguousarray(flat.reshape(dims, order="F"))
-        data = torch.from_numpy(arr)
+        return self._load_native(cfl_path, metadata)
 
+    def _load_native(self, cfl_path: Path, metadata: dict | None) -> dict[str, Any]:
+        """The same pair through the Rust reader: F-contiguous, so ``canonicalize_bart_array``'s
+        permute is the only copy."""
+        from spectramr.data.readers import read
+
+        record = read(cfl_path)
         out_meta = dict(metadata or {})
         out_meta["format"] = "bart_cfl"
         out_meta["source_path"] = str(cfl_path)
         return {
-            "data": data,
-            "header": {"bart_dims": dims},
+            "data": active_precision().cast(record.array),
+            "header": {"bart_dims": [int(d) for d in record.attrs["bart_dims"]]},
             "metadata": out_meta,
         }
-
     @staticmethod
     def _parse_dims(text: str) -> list[int]:
         """Extract the BART dimension vector from a ``.hdr`` text body.
@@ -675,56 +468,43 @@ class IsmrmrdStrategy(BaseIOStrategy):
     acquisitions are ragged (varying samples/channels) — pitfall #9.
     """
 
-    _NS = "{http://www.ismrm.org/ISMRMRD}"
+    def load(
+        self, path: str, metadata: dict | None = None, include: tuple[str, ...] = ()
+    ) -> dict[str, Any]:
+        """Decode an ISMRMRD ``.mrd`` container into the standard IO dict.
 
-    def load(self, path: str, metadata: dict | None = None) -> dict[str, Any]:
-        """Decode an ISMRMRD ``.mrd`` container into the standard IO dict."""
-        import h5py
+        The acquisitions come from the facade: imaging rows only, cropped by discard_pre/post,
+        plus the ``include`` categories.
+        """
+        return self._load_native(path, metadata, include)
 
-        p = Path(path)
-        if not p.is_file():
-            raise FileNotFoundError(f"ISMRMRD file not found: {p}")
+    def _load_native(
+        self, path: str, metadata: dict | None, include: tuple[str, ...]
+    ) -> dict[str, Any]:
+        from spectramr.data.readers import Selector, read
 
-        with h5py.File(p, "r") as f:
-            group = self._find_ismrmrd_group(f)
-            prefix = f"{group}/" if group else ""
-            xml_raw = f[f"{prefix}xml"][0]
-            header = self._parse_header(xml_raw)
-            kspace, trajectory = self._read_acquisitions(f[f"{prefix}data"][:])
-
+        record = read(path, Selector(include=tuple(include)))
+        attrs: dict[str, Any] = dict(record.attrs)
+        if "xml" not in attrs:
+            raise ValueError(f"No ISMRMRD group (dataset/data with dataset/xml) in {path}")
+        plan = active_precision()
+        kspace = plan.cast(record.array)
+        traj = attrs.get("trajectory")
+        header = self._parse_header(attrs["xml"])
         header["n_acquisitions"] = int(kspace.shape[0])
         out_meta = dict(metadata or {})
         out_meta["format"] = "ismrmrd"
-        out_meta["source_path"] = str(p)
+        out_meta["source_path"] = str(Path(path))
         result: dict[str, Any] = {
             "data": kspace,
             "kspace": kspace,
             "header": header,
             "metadata": out_meta,
         }
-        if trajectory is not None:
-            result["trajectory"] = trajectory
+        if traj is not None:
+            traj_t = torch.as_tensor(np.ascontiguousarray(traj))
+            result["trajectory"] = traj_t.to(plan.coordinate_dtype(traj_t.dtype))
         return result
-
-    @staticmethod
-    def _find_ismrmrd_group(f: Any) -> str:
-        """Return the name of the group holding both ``data`` and ``xml``.
-
-        ISMRMRD wraps acquisitions in a named group (default ``dataset``);
-        dispatch is by *structure*, not by the group's name. Returns ``""`` if
-        the datasets sit at the file root. Raises if no such group exists.
-        """
-        for key in f:
-            item = f[key]
-            if hasattr(item, "keys") and "data" in item and "xml" in item:
-                return str(key)
-        if "data" in f and "xml" in f:
-            return ""
-        raise ValueError(
-            f"No ISMRMRD group (a group containing both 'data' and 'xml') found "
-            f"in {getattr(f, 'filename', '<in-memory>')}; top-level keys: "
-            f"{list(f.keys())}."
-        )
 
     @classmethod
     def is_ismrmrd_h5(cls, path: str | Path) -> bool:
@@ -736,97 +516,38 @@ class IsmrmrdStrategy(BaseIOStrategy):
         lets ``AutoDetectStrategy`` route it here instead. Reads only the group
         structure, not the payload.
         """
-        try:
-            import h5py
+        from spectramr.data.readers.formats import is_ismrmrd_container
 
-            with h5py.File(path, "r") as f:
-                cls._find_ismrmrd_group(f)  # raises if not an ISMRMRD container
-            return True
-        except Exception:
-            return False
-
-    @classmethod
-    def _read_acquisitions(cls, acqs: Any) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Assemble the structured acquisition array into k-space + trajectory."""
-        heads = acqs["head"]
-        n_samp = heads["number_of_samples"].astype(int)
-        n_chan = heads["active_channels"].astype(int)
-        traj_dim = heads["trajectory_dimensions"].astype(int)
-
-        if len(np.unique(n_samp)) != 1 or len(np.unique(n_chan)) != 1:
-            raise ValueError(
-                "Ragged ISMRMRD acquisitions (varying number_of_samples / "
-                "active_channels) are not yet supported — refusing to pad or "
-                "truncate silently (pitfall #9). "
-                f"samples={np.unique(n_samp).tolist()}, "
-                f"channels={np.unique(n_chan).tolist()}."
-            )
-        ns, nc, td = int(n_samp[0]), int(n_chan[0]), int(traj_dim[0])
-        n_acq = len(acqs)
-
-        kspace = np.empty((n_acq, nc, ns), dtype=np.complex64)
-        for i in range(n_acq):
-            raw = np.asarray(acqs["data"][i], dtype=np.float32).reshape(nc, ns, 2)
-            kspace[i] = raw[..., 0] + 1j * raw[..., 1]
-        kspace_t = torch.from_numpy(kspace)
-
-        trajectory_t: torch.Tensor | None = None
-        if td > 0:
-            trajectory = np.empty((n_acq, ns, td), dtype=np.float32)
-            for i in range(n_acq):
-                trajectory[i] = np.asarray(acqs["traj"][i], dtype=np.float32).reshape(ns, td)
-            trajectory_t = torch.from_numpy(trajectory)
-        return kspace_t, trajectory_t
+        return is_ismrmrd_container(Path(path))
 
     @classmethod
     def _parse_header(cls, xml_raw: Any) -> dict[str, Any]:
-        """Extract trajectory + encoded/recon matrix sizes from the ISMRMRD XML.
+        """Extract trajectory + encoded matrix size from the ISMRMRD XML.
 
         Header parsing is provenance, not the correctness path: missing fields
         degrade to ``None`` and a malformed body records ``parsed=False`` rather
         than raising (the *acquisitions* are what must decode correctly).
         """
-        import xml.etree.ElementTree as ET
-
-        text = xml_raw.decode() if isinstance(xml_raw, bytes | bytearray) else str(xml_raw)
+        text = header_text(xml_raw)
         header: dict[str, Any] = {"raw_xml_present": bool(text)}
         try:
-            root = ET.fromstring(text)
-        except ET.ParseError:
+            fields = read_ismrmrd_header(text)
+        except ValueError:
             header["parsed"] = False
             return header
-        ns = cls._NS
-        enc = root.find(f"{ns}encoding")
-        if enc is not None:
-            header["trajectory"] = enc.findtext(f"{ns}trajectory")
-            matrix = enc.find(f"{ns}encodedSpace/{ns}matrixSize")
-            if matrix is not None:
-                header["encoded_matrix"] = [
-                    int(matrix.findtext(f"{ns}{axis}", default="0")) for axis in ("x", "y", "z")
-                ]
+        header["trajectory"] = fields["trajectory"]
+        if fields["encoded_matrix"] is not None:
+            header["encoded_matrix"] = list(fields["encoded_matrix"])
         header["parsed"] = True
         return header
 
 
 class MatStrategy(BaseIOStrategy):
-    """Reads MATLAB ``.mat`` containers — v7.3 (HDF5) and legacy v5 (spec — 4D-flow / OCMR).
+    """Reads one variable of a MATLAB ``.mat`` (v7.3 or v5) through ``spectramr_io`` (4D-flow / OCMR).
 
-    A ``.mat`` is a *container of named variables*, not a single array, so this
-    reader returns the full decoded structure under ``variables`` (nested dicts
-    mirroring MATLAB structs), decoding the MATLAB complex-compound dtype
-    ``[('real', f4), ('imag', f4)]`` into native complex tensors. The MATLAB
-    internal ``#refs#`` reference table is skipped.
-
-    Version dispatch is by *try-open*, not a silent fallback: v7.3 files are
-    HDF5 (read with ``h5py``, which transparently handles the MATLAB userblock);
-    if the file is not HDF5 it is a legacy v5 file (read with ``scipy.io``). A
-    file that is neither raises.
-
-    ``metadata['mat_key']`` selects a single variable via a dotted path (e.g.
-    ``'D.kb'``) into ``data``; without it, ``data`` is the whole ``variables``
-    dict (the caller / dataset layer picks). Axis order is as the backend reads
-    it (h5py reverses MATLAB's column-major order) — the dataset layer owns that
-    convention, the reader does not silently transpose.
+    ``metadata['mat_key']`` names the variable by a dotted path (``'D.kb'``); the Rust reader
+    decodes one variable per call, so a call without it raises. Axes are as stored: MATLAB's
+    for v5, the HDF5 dataspace's (reversed) for v7.3; nothing is transposed here.
     """
 
     def load(self, path: str, metadata: dict | None = None) -> dict[str, Any]:
@@ -834,112 +555,45 @@ class MatStrategy(BaseIOStrategy):
         p = Path(path)
         if not p.is_file():
             raise FileNotFoundError(f"MAT file not found: {p}")
+        return self._load_native(p, metadata)
 
-        try:
-            import h5py
+    def _load_native(self, p: Path, metadata: dict | None) -> dict[str, Any]:
+        """One variable (``metadata['mat_key']``, dots as ``/``) through the Rust reader.
 
-            with h5py.File(p, "r") as f:
-                variables = {k: self._decode_h5(f[k]) for k in f if k != "#refs#"}
-            fmt = "mat_v73"
-        except OSError:
-            import scipy.io
-
-            raw = scipy.io.loadmat(str(p))
-            variables = {k: self._decode_scipy(v) for k, v in raw.items() if not k.startswith("__")}
-            fmt = "mat_v5"
+        Complex values with an inf or NaN imaginary part, or a negative zero, differ from
+        ``real + 1j * imag`` arithmetic (spectramr_io's ``tests/test_mat_golden.py``).
+        """
+        from spectramr.data.readers import Selector, read
 
         mat_key = (metadata or {}).get("mat_key")
-        data = self._navigate(variables, mat_key) if mat_key else variables
-
+        if not mat_key:
+            raise NotImplementedError(
+                f"MAT {p} needs metadata mat_key: the Rust reader decodes one variable per call"
+            )
+        record = read(p, Selector(key=str(mat_key).replace(".", "/")))
         out_meta = dict(metadata or {})
-        out_meta["format"] = fmt
+        out_meta["format"] = record.attrs["mat_format"]
         out_meta["source_path"] = str(p)
-        out_meta["keys"] = sorted(variables.keys())
-        return {"data": data, "variables": variables, "metadata": out_meta}
-
-    @classmethod
-    def _decode_h5(cls, item: Any) -> Any:
-        """Recursively decode an HDF5 group/dataset into dicts / tensors."""
-        if hasattr(item, "keys"):  # group → MATLAB struct
-            return {k: cls._decode_h5(item[k]) for k in item if k != "#refs#"}
-        arr = item[()]
-        return cls._array_to_tensor(arr)
-
-    @staticmethod
-    def _array_to_tensor(arr: Any) -> Any:
-        names = getattr(arr.dtype, "names", None)
-        if names and {"real", "imag"} <= set(names):
-            cplx = arr["real"].astype(np.float32) + 1j * arr["imag"].astype(np.float32)
-            return torch.from_numpy(np.ascontiguousarray(cplx))
-        if arr.dtype.kind in "fc":
-            return torch.from_numpy(np.ascontiguousarray(arr))
-        if arr.dtype.kind in "iu":
-            try:
-                return torch.from_numpy(np.ascontiguousarray(arr))
-            except TypeError:  # torch has no uint16/uint32 → widen
-                return torch.from_numpy(np.ascontiguousarray(arr.astype(np.int64)))
-        return arr  # char / object arrays: leave as numpy
-
-    @classmethod
-    def _decode_scipy(cls, value: Any) -> Any:
-        """Convert a top-level scipy ``loadmat`` value to a tensor when numeric."""
-        if hasattr(value, "dtype") and value.dtype.kind in "fc":
-            return torch.from_numpy(np.ascontiguousarray(value))
-        if hasattr(value, "dtype") and value.dtype.kind in "iu":
-            try:
-                return torch.from_numpy(np.ascontiguousarray(value))
-            except TypeError:
-                return torch.from_numpy(np.ascontiguousarray(value.astype(np.int64)))
-        return value
-
-    @staticmethod
-    def _navigate(variables: dict[str, Any], key: str) -> Any:
-        """Resolve a dotted ``mat_key`` path into the nested ``variables`` dict."""
-        node: Any = variables
-        for part in key.split("."):
-            if not isinstance(node, dict) or part not in node:
-                available = list(node.keys()) if isinstance(node, dict) else type(node)
-                raise KeyError(
-                    f"mat_key {key!r} not found at segment {part!r}; available: {available}."
-                )
-            node = node[part]
-        return node
-
+        return {
+            "data": active_precision().cast(record.array),
+            "metadata": out_meta,
+        }
 
 class TwixStrategy(BaseIOStrategy):
     """Reads Siemens TWIX ``.dat`` raw-acquisition files (phase-cycled bSSFP / oracle_bssfp).
 
-    TWIX is Siemens' proprietary raw-data container. This strategy delegates the binary
-    decoding to the dependency-free :mod:`spectramr.data.twix` decoder (the SSOT, also used
-    by the header-only profiler) and adapts its output to the standard IO dict, returning
-    the imaging measurement's *flat* complex k-space ``[n_acq, n_coil, n_samp]`` as a
-    torch tensor. Like :class:`IsmrmrdStrategy` it does **not** grid the acquisitions into
-    a ``[Lin, Par, …]`` volume — that loop-counter mapping is sequence-specific and owned
-    by the dataset layer (pitfall #9: no silent reshape). VB-format k-space is unimplemented
-    and the decoder raises rather than guess.
+    The decoding is ``spectramr_io``'s (:func:`load_twix_native`): the imaging measurement's
+    *flat* complex k-space ``[n_acq, n_coil, n_samp]`` as a torch tensor. Like
+    :class:`IsmrmrdStrategy` it does **not** grid the acquisitions into a ``[Lin, Par, …]``
+    volume (pitfall #9: no silent reshape). VB-format k-space is refused.
     """
 
     def load(self, path: str, metadata: dict | None = None) -> dict[str, Any]:
         """Decode a TWIX ``.dat`` into ``{data, kspace, line_indices, header, metadata}``."""
-        from dataclasses import asdict
-
-        from spectramr.data.twix import read_twix
-
         p = Path(path)
         if not p.is_file():
             raise FileNotFoundError(f"TWIX file not found: {p}")
-
-        result = read_twix(p)
-        kspace = torch.from_numpy(np.ascontiguousarray(result["kspace"]))
-        out_meta = dict(metadata or {})
-        out_meta.update(result["metadata"])
-        return {
-            "data": kspace,  # raw-k-space reader: 'data' mirrors 'kspace'
-            "kspace": kspace,
-            "line_indices": torch.from_numpy(result["line_indices"]),
-            "header": asdict(result["header"]),
-            "metadata": out_meta,
-        }
+        return load_twix_native(p, metadata)
 
 
 class AutoDetectStrategy(BaseIOStrategy):
@@ -950,14 +604,6 @@ class AutoDetectStrategy(BaseIOStrategy):
     """
 
     def load(self, path: str, metadata: dict | None = None) -> dict[str, Any]:
-        """load.
-
-        Args:
-            path (str): Description.
-            metadata (Optional[dict]): Description.
-        Returns:
-            dict[str, Any]: Description.
-        """
         p = Path(path)
         suffix = p.suffix.lower()
 
@@ -983,6 +629,8 @@ class AutoDetectStrategy(BaseIOStrategy):
             strategy = MatStrategy()
         elif suffix == ".dat":
             strategy = TwixStrategy()
+        elif suffix in ITK_VOLUME_SUFFIXES:
+            strategy = ItkVolumeStrategy()
         elif suffix in (".dcm", ".dicom", ".ima") or p.is_dir():
             # ``.ima`` is Siemens' uppercase DICOM export extension (lower-cased above).
             strategy = DicomStrategy()
@@ -995,7 +643,7 @@ class AutoDetectStrategy(BaseIOStrategy):
             raise ValueError(
                 f"Unrecognised file extension {suffix!r} for {path!r}: no IO "
                 f"reader is registered for it. Known: .h5/.mrd/.nii(.gz)/.cfl/"
-                f".hdr/.mat/.dat/.dcm/.ima or a DICOM directory."
+                f".hdr/.mat/.dat/{'/'.join(ITK_VOLUME_SUFFIXES)}/.dcm/.ima or a DICOM directory."
             )
 
         return strategy.load(path, metadata)
@@ -1022,6 +670,8 @@ class IOStrategyFactory:
         "matlab": MatStrategy,
         "twix": TwixStrategy,  # Siemens TWIX .dat raw acquisition (oracle_bssfp / phase-cycled bSSFP)
         "dat": TwixStrategy,
+        "metaimage": ItkVolumeStrategy,  # .mha/.mhd through the reader facade
+        "nrrd": ItkVolumeStrategy,  # .nrrd/.nhdr through the reader facade
         "auto": AutoDetectStrategy,  # Explicit auto-detect option
     }
 
@@ -1043,11 +693,8 @@ class IOStrategyFactory:
 def load_tensor_from_file(path: str | Path, h5_keys: Sequence[str] | None = None) -> torch.Tensor:
     """Load a single tensor from a file, dispatching on suffix.
 
-    Centralizes the multi-format reader that the data-layer builders
-    used to inline. Reusing this from
-    ``src/data/builders/torchio_subject_builder.py`` and from the inference
-    pipeline keeps the "any-format → torch.Tensor" surface in one place
-    (CLAUDE.md pitfall #11: data-loading SSOT under ``src/data/``).
+    Keeps the "any-format → torch.Tensor" surface in one place (CLAUDE.md pitfall #11:
+    data-loading SSOT under ``src/data/``).
 
     Supported suffixes: ``.pt``, ``.npy``, ``.nii`` / ``.nii.gz``, ``.h5`` /
     ``.hdf5``.
@@ -1056,14 +703,16 @@ def load_tensor_from_file(path: str | Path, h5_keys: Sequence[str] | None = None
         path: Local filesystem path.
         h5_keys: Optional ordered preference of dataset keys to read from an
             HDF5 file (e.g. ``("kspace", "reconstruction_rss", "data")``). The
-            first key present in the file wins; if none match (or ``h5_keys`` is
-            ``None``) the first key in the file is used. Ignored for non-HDF5.
+            first key present in the file wins. A file with exactly one dataset
+            is read as-is; a file with several datasets and no matching key is
+            an error. Ignored for non-HDF5.
 
     Returns:
         ``torch.Tensor`` with the file contents.
 
     Raises:
-        ValueError: If the suffix isn't one of the supported formats.
+        ValueError: If the suffix isn't one of the supported formats, or an HDF5
+            file holds several datasets and none of ``h5_keys`` is among them.
     """
     p = Path(path)
     suffix = p.suffix.lower()
@@ -1071,27 +720,16 @@ def load_tensor_from_file(path: str | Path, h5_keys: Sequence[str] | None = None
     if suffix == ".gz" and p.stem.lower().endswith(".nii"):
         suffix = ".nii.gz"
 
-    if suffix == ".pt":
-        return _downcast_real_float64(torch.load(p, map_location="cpu", weights_only=True))
-    if suffix == ".npy":
-        return _downcast_real_float64(torch.from_numpy(np.load(p)))
+    if suffix in (".pt", ".npy"):
+        return _hold_real(read_tensor_native(p))
     if suffix in (".nii", ".nii.gz"):
-        import nibabel as nib
-
-        img = nib.load(str(p))
-        # float32: get_fdata() would decode the whole volume as float64 only for it to
-        # be cast down on the same line (see NiftiStrategy.load).
-        return torch.from_numpy(img.get_fdata(dtype=np.float32)).float()
+        array = read_tensor_native(p)
+        return array.to(active_precision().float_dtype(array.dtype))
     if suffix in (".h5", ".hdf5"):
-        import h5py
+        from spectramr.data.readers.containers import resolve_key
 
-        with h5py.File(p, "r") as f:
-            key = None
-            if h5_keys:
-                key = next((k for k in h5_keys if k in f), None)
-            if key is None:
-                key = list(f.keys())[0]
-            return _downcast_real_float64(torch.from_numpy(f[key][:]))
+        key = resolve_key(p, h5_keys)
+        return _hold_real(read_h5_dataset_native(p, key).array)
     raise ValueError(f"Unsupported file format: {suffix} ({p})")
 
 
@@ -1115,50 +753,29 @@ def load_h5_dataset_if_present(path: str | Path, key: str) -> torch.Tensor | Non
     p = Path(path)
     if p.suffix.lower() not in (".h5", ".hdf5"):
         return None
-    import h5py
+    from spectramr.data.readers.containers import has_member
 
-    with h5py.File(p, "r") as f:
-        if key not in f:
-            return None
-        return _downcast_real_float64(torch.from_numpy(f[key][:]))
+    if not has_member(p, key):
+        return None
+    return _hold_real(read_h5_dataset_native(p, key).array)
+
+
+@functools.cache
+def _nifti_proxy_module():
+    """The extension's proxy submodule, resolved once; absent, it raises at the first call."""
+    from spectramr.core.native_extension import extension_submodule
+
+    return extension_submodule("the lazy NIfTI proxy", "nifti_proxy", ("NiftiProxy",))
 
 
 def lazy_load_nifti(path):
-    # type signature: path: str | pathlib.Path -> nibabel image handle
-    # (Plain annotation kept off the def line because this module is
-    # imported under Python without ``from __future__ import annotations``
-    # and the parent has runtime-evaluated unions in this position.)
-    """Return the ``nib.Nifti1Image`` (or compatible) handle WITHOUT eagerly loading the data.
+    # type signature: path: str | pathlib.Path -> spectramr_io.NiftiProxy
+    # (Plain annotation kept off the def line because this module is imported under Python
+    # without ``from __future__ import annotations``.)
+    """Return a ``spectramr_io.NiftiProxy`` of a ``.nii`` / ``.nii.gz`` WITHOUT loading the data.
 
-    Use this when a caller needs the lazy ``dataobj`` proxy for memory-
-    mapped / chunked reads — e.g. streaming inference over a volume too
-    large to fit in RAM. The eager ``NiftiStrategy.load()`` returns the
-    full array, which defeats streaming.
-
-    Centralising the ``nib.load`` call here keeps it inside the data
-    SSOT subtree (CLAUDE.md pitfall #11) so consumers in
-    ``src/infrastructure/inference/`` don't import ``nibabel`` directly.
-    Phase 4 of ``TODO/backlog_ssot_and_layering_cleanup.md``.
-
-    Args:
-        path: Path to a ``.nii`` / ``.nii.gz`` file.
-
-    Returns:
-        A ``nibabel`` image handle. Caller accesses ``.dataobj`` for the
-        lazy proxy, ``.shape`` for dimensions, and ``.affine`` for the
-        transformation matrix.
+    Construction reads the header only. ``.shape``, ``.affine`` and ``.dtype`` come from it, and
+    ``proxy[selection]`` reads just the selected region, so a caller can stream a volume too large
+    for memory; the eager ``NiftiStrategy.load()`` returns the full array instead.
     """
-    import nibabel as nib
-
-    return nib.load(str(path))
-
-
-def save_nifti(path, array, affine):
-    """Write *array* as a NIfTI volume at *path* with *affine*.
-
-    The write-side twin of :func:`lazy_load_nifti`: keeps ``nib.save`` inside the
-    data SSOT so ``infrastructure/inference/`` never imports ``nibabel``.
-    """
-    import nibabel as nib
-
-    nib.save(nib.Nifti1Image(array, affine), str(path))
+    return _nifti_proxy_module().NiftiProxy(path)

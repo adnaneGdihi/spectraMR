@@ -13,6 +13,8 @@ All tensors here are ``[B, 2, H, W]`` real / imaginary image-domain stacks, the 
 
 from __future__ import annotations
 
+from fractions import Fraction
+
 import torch
 
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
@@ -59,15 +61,17 @@ def peak_magnitude(x: torch.Tensor) -> torch.Tensor:
     return peak.clamp_min(_PEAK_FLOOR)
 
 
-def phase_encode_mask(mask_1d: torch.Tensor, height: int) -> torch.Tensor:
-    """Tile a 1-D phase-encode mask over the readout axis, ``[W]`` -> ``[1, 1, H, W]``.
+def plane_acceleration(mask: torch.Tensor) -> Fraction:
+    """``H W / acquired`` of one slice's ``[..., H, W]`` 0/1 mask, exact.
 
-    The phase-encode axis is the LAST one for M4Raw, and it is the axis CDiffMR's own
-    ``get_ksu_mask`` samples (``mask.permute(0, 2, 1).repeat(1, fe, 1)``).
+    Counted over the whole plane, as both upstream samplers see it: the cohort's rung R
+    counts over the acquired phase-encode lines only, so the two differ on M4Raw.
     """
-    if mask_1d.dim() != 1:
-        raise ValueError(f"Expected a 1-D phase-encode mask, got shape {tuple(mask_1d.shape)}.")
-    return mask_1d.reshape(1, 1, 1, -1).expand(1, 1, height, mask_1d.shape[0])
+    plane = mask.reshape(-1, *mask.shape[-2:])[0]
+    acquired = int(torch.count_nonzero(plane))
+    if acquired == 0:
+        raise ValueError("The rung mask acquires no k-space sample.")
+    return Fraction(plane.numel(), acquired)
 
 
 def zero_filled(x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
@@ -88,7 +92,7 @@ def zero_filled(x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
 
 __all__ = [
     "peak_magnitude",
-    "phase_encode_mask",
+    "plane_acceleration",
     "require_image_size",
     "to_complex",
     "to_real_stack",

@@ -3,18 +3,14 @@
 A name in that list is owned by exactly one of two producers. The metrics
 registry computes it, or the strategy's own ``validation_step`` writes it. The
 strategy declares the second kind in ``capabilities.emitted_metrics``, and
-``val_loss`` is written by ``ModelValidationMixin.validation_step``. It is not
-written by ``MetricsMixin.validation_step``, which returns only the registry
-computer's keys, so the caller says which universal keys its strategy's
-validation path writes (#2838). A name neither producer owns is a column that
-never appears.
+``val_loss`` is written by both default validation paths
+(``ModelValidationMixin`` and ``MetricsMixin``) through ``validation_objective``.
+A name neither producer owns is a column that never appears.
 
-The training runtime (``MetricsMixin._registry_backed_validation_metrics``) and
-the audit (``ConfigHealthChecker.check_metric_names_are_registered``) both read
-this module. They used to keep separate copies, and the audit's registry-only
-copy rejected ``val_loss``, which every run produces. The two still differ in
-polarity, which is deliberate: the runtime only logs an unowned name on a
-strategy that has declared no emitted set, while the audit errors on it.
+The training runtime (through ``validation_metric_set``) and the audit
+(``ConfigHealthChecker.check_metric_names_are_registered``) both read this module,
+and both refuse an unowned name: a declared metric that nothing computes is never
+dropped silently, whether or not the strategy has declared an emitted set.
 
 The strategy is passed in as its emitted set, so this module stays in ``core``
 and never imports a strategy.
@@ -24,10 +20,15 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 
-__all__ = ["UNIVERSAL_VALIDATION_KEYS", "is_emitted", "partition_validation_compute"]
+__all__ = [
+    "UNIVERSAL_VALIDATION_KEYS",
+    "is_emitted",
+    "partition_validation_compute",
+    "refuse_repeated_metrics",
+    "selected_validation_metrics",
+]
 
-#: Written by ``ModelValidationMixin.validation_step`` without a declaration;
-#: ``MetricsMixin.validation_step`` does not write them.
+#: Written by both default validation paths without a declaration.
 UNIVERSAL_VALIDATION_KEYS: frozenset[str] = frozenset({"loss", "val_loss"})
 
 
@@ -69,3 +70,45 @@ def partition_validation_compute(
         elif not is_emitted(name, emitted_set, universal=universal_set):
             unowned.append(name)
     return registry_names, unowned
+
+
+def selected_validation_metrics(
+    declared: Iterable[str],
+    emitted: Iterable[str],
+    is_registered: Callable[[str], bool],
+    *,
+    universal: Iterable[str],
+    canonical: Callable[[str], str],
+) -> list[str]:
+    """The registry names the computer builds from a declared list, or a raise.
+
+    Raises:
+        ValueError: a declared name no producer owns (it would never be computed), or
+            two registry names that are one metric (``psnr`` and ``PSNR`` would be two
+            columns of one measurement).
+    """
+    declared = list(declared)
+    registry_names, unowned = partition_validation_compute(
+        declared, emitted, is_registered, universal=universal
+    )
+    if unowned:
+        raise ValueError(
+            f"validation.scoring.compute names {sorted(unowned)}, which no registered "
+            f"metric and no emitted key of the strategy ({sorted(frozenset(emitted))}) owns: "
+            "they would never be computed. Fix the name, register the metric, or declare "
+            "it in the strategy's capabilities.emitted_metrics."
+        )
+    refuse_repeated_metrics(registry_names, canonical, "validation.scoring.compute")
+    return registry_names
+
+
+def refuse_repeated_metrics(names: list[str], canonical: Callable[[str], str], where: str) -> None:
+    seen: dict[str, str] = {}
+    for name in names:
+        key = canonical(name)
+        if key in seen:
+            raise ValueError(
+                f"{where} names {seen[key]!r} and {name!r}, one metric under two spellings: "
+                "it would be measured and reported twice. Declare it once."
+            )
+        seen[key] = name

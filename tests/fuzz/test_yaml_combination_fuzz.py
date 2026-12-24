@@ -104,12 +104,14 @@ def test_known_invalid_combo_is_rejected_with_error() -> None:
     from spectramr.infrastructure.validation.compatibility_matrix import check_combination
     from spectramr.models.capabilities import ModelCapabilities
 
+    # Complex data into a model that declares it cannot take complex input (rule 5). The
+    # domain-chain rule that used to fire here is owned by the config health checker now.
     ctx = ResolvedExperimentContext(
         config_version="6.1",
         model_type="m",
         strategy_name="s",
-        data_profile=DataProfile(domain="image"),
-        model_profile=ModelCapabilities(input_domain="kspace"),
+        data_profile=DataProfile(channel_layout="complex"),
+        model_profile=ModelCapabilities(accepts_complex=False),
     )
     msgs = check_combination(ctx)
     assert any(m.severity == "error" for m in msgs)

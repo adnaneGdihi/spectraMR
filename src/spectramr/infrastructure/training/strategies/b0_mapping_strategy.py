@@ -1,10 +1,20 @@
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 
+from spectramr.config.schemas.enums import LifecycleStage
+from spectramr.domain.exceptions import ConfigurationError
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
-from spectramr.models.losses.registration import LocalCrossCorrelationLoss, SmoothnessLoss
+from spectramr.infrastructure.training.strategies.listed_loss_build import build_listed_losses
+from spectramr.infrastructure.training.strategies.loss_folding import declared_loss_weights
+from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
+    validation_prepared_input,
+)
+from spectramr.models.capabilities import StrategyCapabilities
+from spectramr.models.losses.static_weight import static_loss_weight
 
+_LNCC = "local_cross_correlation_loss"
+_SMOOTH = "smoothness_loss"
 
 class B0MappingStrategy(BaseTrainingStrategy):
     """Deformable registration-based image alignment (NOT B0 field estimation).
@@ -31,10 +41,10 @@ class B0MappingStrategy(BaseTrainingStrategy):
 
     Loss terms
     ----------
-    - **LNCC** (``losses.registration.lambda_sim``): local normalised
+    - **LNCC** (``local_cross_correlation_loss`` entry): local normalised
       cross-correlation image similarity between the warped moving image and the
       fixed image (intensity-invariant; minimised as a negative correlation).
-    - **Smoothness** (``losses.registration.lambda_smooth``): ``||∇flow||²`` on
+    - **Smoothness** (``smoothness_loss`` entry): ``||∇flow||²`` on
       the *deformation field* (not a B0 field) to keep the warp diffeomorphic.
 
     Attributes:
@@ -47,19 +57,34 @@ class B0MappingStrategy(BaseTrainingStrategy):
         - Hutton et al. (2002): Image registration: Part II.
     """
 
-    def __init__(self, env=None, **kwargs):
-        """__init__.
+    #: Loss ownership: both terms are weighed inline and built from their list entries.
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset({_LNCC, _SMOOTH})
+    routed_loss_kwargs: ClassVar[frozenset[str]] = frozenset({_LNCC, _SMOOTH})
+    folds_image_losses: ClassVar[bool | None] = False
 
-        Args:
-            env (Any): Description.
-        """
+    capabilities = StrategyCapabilities(
+        paradigm="b0_mapping",
+        emitted_metrics=frozenset({"val_lncc"}),
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
+    )
+
+    def __init__(self, env=None, **kwargs):
         super().__init__(env=env, **kwargs)
 
         # Model is already initialized in env.generator via TrainingEnvironmentDirector
         # self.model = self.env.generator
 
-        self.lncc_loss = LocalCrossCorrelationLoss()
-        self.smooth_loss = SmoothnessLoss()
+        declared = declared_loss_weights(self.config)
+        missing = [n for n in (_LNCC, _SMOOTH) if n not in declared]
+        if missing:
+            raise ConfigurationError(
+                f"B0MappingTrainingStrategy requires list entries for {missing} "
+                "(it replaces the retired losses.registration block)."
+            )
+        built = build_listed_losses(
+            self.config.losses, (_LNCC, _SMOOTH), getattr(self, "device", torch.device("cpu"))
+        )
+        self.lncc_loss, self.smooth_loss = built[_LNCC], built[_SMOOTH]
 
     def _compute_losses_impl(
         self,
@@ -85,18 +110,21 @@ class B0MappingStrategy(BaseTrainingStrategy):
         loss_sim = self.lncc_loss(corrected, target_batch)
         loss_smooth = self.smooth_loss(flow)
 
-        # SSOT: read weights from config.losses.registration (RegistrationLossesConfig)
-        lambda_sim = self.config.losses.registration.lambda_sim
-        lambda_smooth = self.config.losses.registration.lambda_smooth
-
-        # Weighted sum (LNCC is negative, minimize it)
-        loss = lambda_sim * loss_sim + lambda_smooth * loss_smooth
+        loss = self._objective(loss_sim, loss_smooth)
 
         return {
             "g_total_loss": loss,  # Required by BaseTrainingStrategy
             "sim_loss": loss_sim,
             "smooth_loss": loss_smooth,
         }
+
+    def _objective(self, loss_sim: torch.Tensor, loss_smooth: torch.Tensor) -> torch.Tensor:
+        """Weighted sum (LNCC is negative, minimize it): one owner for training and ``val_loss``."""
+        table = self._weight_table
+        return (
+            static_loss_weight(table, _LNCC) * loss_sim
+            + static_loss_weight(table, _SMOOTH) * loss_smooth
+        )
 
     @torch.no_grad()
     def validation_step(
@@ -113,10 +141,12 @@ class B0MappingStrategy(BaseTrainingStrategy):
         with torch.no_grad():
             self.env.generator.eval()
 
+            input_batch = validation_prepared_input(self, input_batch)
             # Forward pass
             corrected, flow = self.env.generator(input_batch, target_batch)
 
             loss_sim = self.lncc_loss(corrected, target_batch)
+            objective = self._objective(loss_sim, self.smooth_loss(flow))
 
             # Log images occasionally
             if (
@@ -135,4 +165,4 @@ class B0MappingStrategy(BaseTrainingStrategy):
 
             self.env.generator.train()
 
-        return {"val_loss": loss_sim.detach(), "val_lncc": loss_sim.detach()}
+        return {"val_loss": objective.detach(), "val_lncc": loss_sim.detach()}

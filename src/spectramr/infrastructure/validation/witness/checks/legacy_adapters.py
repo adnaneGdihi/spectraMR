@@ -94,11 +94,11 @@ def config_health_checker(subject: WitnessSubject) -> list[WitnessVerdict]:
         validate_config_health,
     )
 
-    # ``log_summary=False``: every result below is republished as a verdict and
-    # rendered by the witness surface. Letting the checker narrate as well
-    # printed "Config Health: n/m checks passed" twice in a train run —
-    # once from the pipeline's own fail-fast gate, once from here via bootstrap.
-    report = validate_config_health(subject.settings, log_summary=False)
+    # A train run hands over the report its fail-fast gate already computed; other
+    # surfaces compute it here, silently, because the witness surface renders it.
+    report = subject.health_report
+    if report is None:
+        report = validate_config_health(subject.settings, log_summary=False)
     return [health_result_to_verdict(r, prefix="health") for r in report.results]
 
 

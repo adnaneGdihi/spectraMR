@@ -10,18 +10,30 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
+
+from spectramr.config.schemas.campaign_declared import LPFTPairSchema, SourceRetentionSchema
+from spectramr.config.schemas.campaign_kind import refuse_illegal_operations
+from spectramr.config.schemas.enums import ConfigKind
+from spectramr.config.schemas.evaluation_protocol import (
+    EvaluationProtocolSchema,
+    validate_protocol_reads,
+)
 
 __all__ = [
     "AblationAxisSchema",
     "CampaignConfigSchema",
     "CampaignExperimentSchema",
     "CheckpointFromSchema",
+    "checkpoint_parents_of",
+    "ConfigOverrideValue",
     "EvaluationConfigSchema",
     "SlurmDefaultsSchema",
     "StageGroupSchema",
+    "override_assignments",
+    "validate_config_override",
 ]
 
 
@@ -38,7 +50,10 @@ class SlurmDefaultsSchema(BaseModel):
     partition: str | None = Field(default=None)
     time: str = Field(default="96:00:00")
     mem: str = Field(default="64GB")
-    cpus_per_task: int = Field(default=8, gt=0)
+    cpus_per_task: Annotated[int, Field(gt=0)] | Literal["auto"] = Field(
+        default=8,
+        description="Cores per task; 'auto' requests what an earlier run of the arm measured.",
+    )
     gpus: int = Field(default=1, ge=0)
     nodes: int = Field(default=1, gt=0)
     ntasks: int = Field(default=1, gt=0)
@@ -70,7 +85,69 @@ class CheckpointFromSchema(BaseModel):
     )
 
 
+def checkpoint_parents_of(
+    ref: CheckpointFromSchema | list[CheckpointFromSchema] | None,
+) -> tuple[CheckpointFromSchema, ...]:
+    """The parents one ``checkpoint_from`` value names, in source order; empty when unset."""
+    if ref is None:
+        return ()
+    return tuple(ref) if isinstance(ref, list) else (ref,)
+
+
 _SEED_SUFFIX = re.compile(r"_seed\d+$")
+
+ConfigOverrideValue = str | int | float | bool
+
+
+def override_assignments(overrides: dict[str, ConfigOverrideValue]) -> list[str]:
+    """Render overrides as the ``key=value`` strings ``spectramr train --override`` parses."""
+    return [f"{key}={value}" for key, value in overrides.items()]
+
+
+def validate_config_override(key: str, value: ConfigOverrideValue) -> None:
+    """Raise unless ``key`` names a declared settings leaf that accepts ``value``.
+
+    Walks declared ``model_fields`` rather than loading an arm, because an
+    ``extra="allow"`` block would accept a typo. The value checked is the one the
+    train CLI will parse back from ``key=value``.
+    """
+    from pydantic import TypeAdapter, ValidationError
+
+    from spectramr.config.overrides import _parse_value
+    from spectramr.config.overrides_schema import _models_in
+    from spectramr.config.schemas.renames import RENAMES, canonical_override_path
+    from spectramr.config.settings import TrainingSettings
+
+    text = str(value)
+    if "\n" in text or "=" in key:
+        raise ValueError(f"config_overrides {key!r}: key may not hold '=' nor value a newline")
+    path = canonical_override_path(key).split(".")
+    models: list[type[BaseModel]] = [TrainingSettings]
+    field = None
+    for depth, part in enumerate(path):
+        if not models:
+            raise ValueError(
+                f"config_overrides key {key!r}: {'.'.join(path[:depth])!r} is not a config "
+                "block, so it has no declared field to override"
+            )
+        field = next((m.model_fields[part] for m in models if part in m.model_fields), None)
+        if field is None:
+            hint = f" {RENAMES[key].message()}" if key in RENAMES else ""
+            raise ValueError(
+                f"config_overrides key {key!r}: {part!r} is not a declared field of "
+                f"{'.'.join(path[:depth]) or 'the settings root'}.{hint}"
+            )
+        models = _models_in(field.annotation)
+    if field is None or models:
+        raise ValueError(f"config_overrides key {key!r} names a config block, not a leaf")
+    try:
+        # The field's metadata carries its constraints (ge, gt, ...); the bare annotation drops them.
+        constrained = (
+            Annotated[field.annotation, *field.metadata] if field.metadata else field.annotation
+        )
+        TypeAdapter(constrained).validate_python(_parse_value(text))
+    except ValidationError as exc:
+        raise ValueError(f"config_overrides {key!r}={text!r} is not valid there: {exc}") from exc
 
 
 class CampaignExperimentSchema(BaseModel):
@@ -87,12 +164,36 @@ class CampaignExperimentSchema(BaseModel):
         description="Per-experiment SLURM overrides (time, mem, gpus, etc.)",
     )
     enabled: bool = Field(default=True, description="Set False to skip this experiment")
-    checkpoint_from: CheckpointFromSchema | None = Field(
+    kind: ConfigKind = Field(
+        default=ConfigKind.TRAIN, description="'operation' runs `checkpoint-op run`; sequential only."
+    )
+    config_overrides: dict[str, ConfigOverrideValue] = Field(
+        default_factory=dict,
+        description=(
+            "Dotted config path -> scalar for this arm only, passed to its train command "
+            "as `-O path=value`; wins over the campaign-level config_overrides. Only "
+            "applied when campaign execution is 'sequential'; the other modes refuse it."
+        ),
+    )
+
+    @field_validator("config_overrides")
+    @classmethod
+    def _overrides_name_real_fields(
+        cls, value: dict[str, ConfigOverrideValue]
+    ) -> dict[str, ConfigOverrideValue]:
+        for key, val in value.items():
+            validate_config_override(key, val)
+        return value
+    checkpoint_from: CheckpointFromSchema | list[CheckpointFromSchema] | None = Field(
         default=None,
         description=(
-            "Inject a checkpoint from a prior stage group's experiment. "
-            "Only used when campaign execution is 'sequential'."
+            "Inject a checkpoint from a prior stage group's experiment. A list (one entry per "
+            "source, in order) is for an operation arm that merges several parents; a train arm "
+            "takes one. Only used when campaign execution is 'sequential'."
         ),
+    )
+    lpft: LPFTPairSchema | None = Field(
+        default=None, description="Marks this arm as the fine-tune of an LP-FT pair; see LPFTPairSchema."
     )
     compare_to: list[str] = Field(
         default_factory=list,
@@ -109,6 +210,20 @@ class CampaignExperimentSchema(BaseModel):
         if not value.endswith((".yaml", ".yml")):
             raise ValueError(f"Config must be a YAML file, got: {value}")
         return value
+
+    @field_validator("checkpoint_from")
+    @classmethod
+    def _checkpoint_from_list_is_not_empty(
+        cls, value: CheckpointFromSchema | list[CheckpointFromSchema] | None
+    ) -> CheckpointFromSchema | list[CheckpointFromSchema] | None:
+        if isinstance(value, list) and not value:
+            raise ValueError("checkpoint_from is an empty list; name at least one parent or omit it")
+        return value
+
+    @property
+    def checkpoint_parents(self) -> tuple[CheckpointFromSchema, ...]:
+        """The parents ``checkpoint_from`` names, in source order; empty when it is unset."""
+        return checkpoint_parents_of(self.checkpoint_from)
 
     @property
     def replicate_group(self) -> str:
@@ -197,6 +312,13 @@ class EvaluationConfigSchema(BaseModel):
         description="Run inference on shared test set to get per-sample metrics",
     )
     batch_size: int = Field(default=4, gt=0, description="Batch size for inference")
+    source_retention: SourceRetentionSchema | None = Field(
+        default=None, description="Required by any arm that sets training.fine_tune.anchor (F5)."
+    )
+    held_out_site: str | None = Field(
+        default=None,
+        description="The OOD target site (F4): no arm trains on it; an arm naming test_sites or train_sites names this one.",
+    )
 
 
 class StageGroupSchema(BaseModel):
@@ -311,10 +433,49 @@ class CampaignConfigSchema(BaseModel):
         default_factory=SlurmDefaultsSchema,
     )
 
+    protocol: EvaluationProtocolSchema | None = Field(
+        default=None,
+        description="Final-evaluation protocol (seeds, shift tags, effective robustness); absent = off",
+    )
+
     output_dir: str = Field(
         default="",
         description="Override output directory (defaults to experiments/results/campaigns/<name>)",
     )
+
+    config_overrides: dict[str, ConfigOverrideValue] = Field(
+        default_factory=dict,
+        description=(
+            "Dotted config path -> scalar applied to EVERY arm in every execution mode, "
+            "forwarded as `spectramr train --override path=value`. An arm's own "
+            "config_overrides wins over this on the same key. Each key must be a declared "
+            "settings field and its value must validate there."
+        ),
+    )
+
+    @field_validator("config_overrides")
+    @classmethod
+    def _campaign_overrides_name_real_fields(
+        cls, value: dict[str, ConfigOverrideValue]
+    ) -> dict[str, ConfigOverrideValue]:
+        for key, val in value.items():
+            validate_config_override(key, val)
+        return value
+
+    @model_validator(mode="after")
+    def _overrides_spare_ablation_axes(self) -> CampaignConfigSchema:
+        """A campaign override on a swept path would flatten the sweep to one value."""
+        from spectramr.config.schemas.renames import canonical_override_path
+
+        swept = {canonical_override_path(a.config_path) for a in self.ablation_axes}
+        hit = sorted(k for k in self.config_overrides if canonical_override_path(k) in swept)
+        if hit:
+            raise ValueError(f"config_overrides {hit} set a path an ablation axis sweeps")
+        return self
+
+    def overrides_for(self, experiment: CampaignExperimentSchema) -> dict[str, ConfigOverrideValue]:
+        """Campaign overrides then the arm's own, so the arm's value is applied last and wins."""
+        return {**self.config_overrides, **experiment.config_overrides}
 
     @model_validator(mode="before")
     @classmethod
@@ -333,6 +494,11 @@ class CampaignConfigSchema(BaseModel):
                 raise ValueError("Sequential campaigns require 'stage_groups' to be defined")
             if self.experiments:
                 raise ValueError("Sequential campaigns must use 'stage_groups', not 'experiments'")
+            if self.ablation_axes:
+                raise ValueError(
+                    "ablation_axes is not expanded in execution: sequential (its arms are written "
+                    "by hand in stage_groups); remove ablation_axes or use another execution mode"
+                )
             # Validate depends_on references
             group_names = {g.name for g in self.stage_groups}
             for group in self.stage_groups:
@@ -345,8 +511,7 @@ class CampaignConfigSchema(BaseModel):
             # Validate checkpoint_from references
             for group in self.stage_groups:
                 for exp in group.experiments:
-                    if exp.checkpoint_from:
-                        ref = exp.checkpoint_from
+                    for ref in exp.checkpoint_parents:
                         if ref.stage not in group_names:
                             raise ValueError(
                                 f"Experiment '{exp.name}' references unknown "
@@ -374,6 +539,30 @@ class CampaignConfigSchema(BaseModel):
         else:
             if not self.experiments and not self.stage_groups:
                 raise ValueError("Parallel campaigns require 'experiments' to be defined")
+        return self
+
+    @model_validator(mode="after")
+    def _overrides_need_sequential_execution(self) -> CampaignConfigSchema:
+        """Only the sequential submitter forwards ``config_overrides`` to the train command."""
+        if self.execution == "sequential":
+            return self
+        declaring = [e.name for e in self.all_declared_experiments if e.config_overrides]
+        if declaring:
+            raise ValueError(
+                f"config_overrides is only applied in execution: sequential, but execution is "
+                f"{self.execution!r} and {declaring} declare it."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _operations_need_sequential_execution(self) -> CampaignConfigSchema:
+        refuse_illegal_operations(self.execution, self.all_declared_experiments, self.overrides_for)
+        return self
+
+    @model_validator(mode="after")
+    def _validate_protocol(self) -> CampaignConfigSchema:
+        """Refuse protocol fields no code reads yet, and shift or ER declarations that cannot run."""
+        validate_protocol_reads(self.protocol, {e.name for e in self.all_declared_experiments})
         return self
 
     @model_validator(mode="after")
@@ -441,13 +630,13 @@ class CampaignConfigSchema(BaseModel):
         """
         from pathlib import Path as _Path
 
-        import yaml
+        from spectramr.config.io import load_yaml_strict
 
         config_path = _Path(path)
         if not config_path.exists():
             raise FileNotFoundError(f"Campaign config not found: {path}")
 
         with open(config_path) as f:
-            data = yaml.safe_load(f)
+            data = load_yaml_strict(f)
 
         return cls.model_validate(data)

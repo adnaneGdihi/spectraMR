@@ -18,7 +18,7 @@ def _model() -> HierarchicalVQVAE:
         out_channels=1,
         codebook_size_top=64,
         codebook_size_bot=64,
-        embed_dim=16,
+        embedding_dim=16,
         hidden=32,
     )
 

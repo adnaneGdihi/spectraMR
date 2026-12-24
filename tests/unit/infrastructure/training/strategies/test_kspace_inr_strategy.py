@@ -200,3 +200,8 @@ def _init_tail(s: KSpaceINRStrategy) -> None:
 
     with mock.patch.object(ReconstructionTrainingStrategy, "__init__", lambda self, *a, **k: None):
         KSpaceINRStrategy.__init__(s)
+
+
+def test_builds_own_model_input_without_an_instance() -> None:
+    """The audit reads the answer from the class, before any strategy is built."""
+    assert KSpaceINRStrategy.builds_own_model_input_for(object()) is True

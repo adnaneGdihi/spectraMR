@@ -31,6 +31,8 @@ from pathlib import Path
 
 import pytest
 
+from ._fitness_lib import parse_file, src_files
+
 REPO_ROOT = Path(__file__).parent.parent.parent
 SRC_ROOT = REPO_ROOT / "src" / "spectramr"
 VIOLATIONS_FILE = Path(__file__).parent / "_known_violations.json"
@@ -93,15 +95,12 @@ class _PrintFinder(ast.NodeVisitor):
 def _scan_files_with_prints() -> dict[str, int]:
     """Return ``{relative_path: print_count}`` for every library file with prints."""
     found: dict[str, int] = {}
-    for py_file in sorted(SRC_ROOT.rglob("*.py")):
-        if "__pycache__" in str(py_file):
-            continue
+    for py_file in src_files(SRC_ROOT):
         rel = str(py_file.relative_to(REPO_ROOT / "src"))
         if _is_blanket_exempt(rel):
             continue
         try:
-            source = py_file.read_text(encoding="utf-8")
-            tree = ast.parse(source)
+            tree = parse_file(py_file)
         except (OSError, SyntaxError):
             continue
         finder = _PrintFinder()

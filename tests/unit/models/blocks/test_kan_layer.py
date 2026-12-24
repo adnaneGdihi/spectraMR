@@ -12,7 +12,8 @@ import types
 import pytest
 import torch
 
-from spectramr.models.blocks.kan_layer import KANMLP, KANLayer
+from spectramr.models.blocks.kan_layer import KANLayer
+from spectramr.models.blocks.kan_mlp import KANMLP
 
 
 class TestKANLayer:
@@ -290,7 +291,7 @@ def test_the_sample_gather_is_a_passthrough_without_a_process_group():
     """Single-process training must be unaffected by the distributed path."""
     import torch as _t
 
-    from spectramr.models.blocks.kan_layer import _gather_samples_across_ranks
+    from spectramr.models.blocks.kan_layer_dist import _gather_samples_across_ranks
 
     x = _t.randn(64, 4)
     assert _gather_samples_across_ranks(x) is x
@@ -308,13 +309,13 @@ def test_the_grid_update_fits_the_gathered_samples_not_the_local_shard():
     """
     import inspect
 
-    from spectramr.models.blocks import kan_layer
+    from spectramr.models.blocks import kan_layer, kan_layer_dist
 
     src = inspect.getsource(kan_layer.KANLayer.update_grid_from_samples)
     assert "_gather_samples_across_ranks(x_flat)" in src, (
         "the grid is fitted to the rank-local shard again"
     )
-    gather = inspect.getsource(kan_layer._gather_samples_across_ranks)
+    gather = inspect.getsource(kan_layer_dist._gather_samples_across_ranks)
     assert "all_gather" in gather and "ReduceOp.MIN" in gather, (
         "the gather must be shape-safe across ranks with unequal sample counts"
     )

@@ -36,9 +36,7 @@ class TestE2ETrainingWithMockedDatasets:
         assert len(nifti_files) > 0, "No NIfTI files found in ulf_paired mock data"
 
         # Verify the canonical config-loading path works end-to-end.
-        # (Previously called the now-removed ``create_training_config``
-        # factory — see D2 / audit-04 F-S-010.) Loading via
-        # ``TrainingSettings.from_yaml`` is the SSOT entry point.
+        # Loading via ``TrainingSettings.from_yaml`` is the SSOT entry point.
         from spectramr.config.settings import TrainingSettings
 
         config_path = Path("experiments/training/experiment_01_baseline_gan.yaml")

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
+from spectramr.config.schemas.renames import reject_renamed_keys
 from spectramr.config.schemas.strictness import StrictSchema
 
 
@@ -15,6 +16,10 @@ class KoopmanFieldConfig(StrictSchema):
     ``model_kwargs.koopman_dim`` — the observable dimension); this block carries the loss
     weights only.
     """
+
+    _reject_renamed = model_validator(mode="before")(
+        classmethod(reject_renamed_keys("training.koopman_field"))  # type: ignore[arg-type]
+    )
 
     lambda_recon: float = Field(
         default=0.5,

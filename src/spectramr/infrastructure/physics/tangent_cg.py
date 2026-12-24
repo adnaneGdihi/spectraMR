@@ -31,16 +31,26 @@ from collections.abc import Callable
 import torch
 
 
-def _real_inner(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """Hermitian inner product ``Re(<a, b>)`` over all elements.
+def _real_inner(a: torch.Tensor, b: torch.Tensor, *, per_sample: bool = False) -> torch.Tensor:
+    """Hermitian inner product ``Re(<a, b>)`` over all elements, or per leading index.
 
     Real for real tensors, ``Re(sum(conj(a) * b))`` for complex tensors. This is
     the quantity CG needs (a real, positive curvature measure) regardless of
-    whether the data is complex k-space or real image-domain.
+    whether the data is complex k-space or real image-domain. ``per_sample`` keeps
+    dim 0 and every other dim as size 1, so step sizes broadcast per sample.
     """
     prod = a.conj() * b if torch.is_complex(a) else a * b
-    s = prod.sum()
+    s = prod.sum(dim=tuple(range(1, prod.dim())), keepdim=True) if per_sample else prod.sum()
     return s.real if torch.is_complex(s) else s
+
+
+def _ratio_or_zero(num: torch.Tensor, den: torch.Tensor) -> torch.Tensor:
+    """``num / den``, and 0 where ``den`` is exactly 0 (a converged or all-zero sample).
+
+    Scale-free, unlike an absolute floor; the inner ``where`` keeps the gradient finite.
+    """
+    nonzero = den != 0
+    return torch.where(nonzero, num / torch.where(nonzero, den, torch.ones_like(den)), 0.0)
 
 
 def cg_data_consistency(
@@ -50,8 +60,9 @@ def cg_data_consistency(
     y: torch.Tensor,
     *,
     n_iter: int = 5,
-    lam: float = 1e-2,
-    tol: float = 1e-6,
+    lam: float | torch.Tensor = 1e-2,
+    tol: float | None = 1e-6,
+    per_sample: bool = False,
 ) -> torch.Tensor:
     r"""Tikhonov data-consistency solve by conjugate gradient.
 
@@ -65,17 +76,27 @@ def cg_data_consistency(
         adjoint_op: Its Hermitian adjoint :math:`A^{H}`.
         y: Measurement in the range of :math:`A`.
         n_iter: Maximum CG iterations (typically 5 for DDS). Must be >= 1.
-        lam: Tikhonov weight :math:`\lambda` (anchors the solution to ``x0``).
-        tol: Early-stop on residual norm.
+        lam: Tikhonov weight :math:`\lambda` (anchors the solution to ``x0``); a tensor
+            receives gradients through every iteration.
+        tol: Early-stop on residual norm. ``None`` runs exactly ``n_iter`` iterations
+            with no host sync.
+        per_sample: Solve each index of dim 0 as its own system, so one sample's
+            answer does not depend on the others in its batch, with scale-free guards
+            (``cg(s z, s y) = s cg(z, y)``). Needs ``tol=None``.
 
     Returns:
         The data-consistent estimate, same shape/dtype as ``x0``.
 
     Raises:
-        ValueError: if ``n_iter < 1`` (a silent no-op would mask a wiring bug).
+        ValueError: if ``n_iter < 1`` (a silent no-op would mask a wiring bug), or
+            ``per_sample`` with a ``tol``.
     """
     if n_iter < 1:
         raise ValueError(f"n_iter must be >= 1, got {n_iter}")
+    if per_sample and tol is not None:
+        raise ValueError(
+            "per-sample early stop would need a per-sample mask; pass tol=None with per_sample=True."
+        )
 
     def normal(v: torch.Tensor) -> torch.Tensor:
         return adjoint_op(forward_op(v)) + lam * v
@@ -84,18 +105,21 @@ def cg_data_consistency(
     x = x0.clone()
     r = rhs - normal(x)
     p = r.clone()
-    rs_old = _real_inner(r, r)
-    tol2 = tol * tol
+    rs_old = _real_inner(r, r, per_sample=per_sample)
+    tol2 = None if tol is None else tol * tol
     for _ in range(n_iter):
-        if rs_old <= tol2:
+        if tol2 is not None and rs_old <= tol2:
             break
         Ap = normal(p)
-        denom = _real_inner(p, Ap).clamp_min(1e-12)
-        alpha = rs_old / denom
+        denom = _real_inner(p, Ap, per_sample=per_sample)
+        alpha = _ratio_or_zero(rs_old, denom) if per_sample else rs_old / denom.clamp_min(1e-12)
         x = x + alpha * p
         r = r - alpha * Ap
-        rs_new = _real_inner(r, r)
-        p = r + (rs_new / rs_old.clamp_min(1e-12)) * p
+        rs_new = _real_inner(r, r, per_sample=per_sample)
+        beta = (
+            _ratio_or_zero(rs_new, rs_old) if per_sample else rs_new / rs_old.clamp_min(1e-12)
+        )
+        p = r + beta * p
         rs_old = rs_new
     return x
 

@@ -17,6 +17,8 @@ import pytest
 import torch
 import torch.nn as nn
 
+from spectramr.config.schemas.loss import LossConfigSchema
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.bloch_manifold_dps_strategy import (
     BlochManifoldDPSStrategy,
     _cfg_get,
@@ -68,12 +70,16 @@ def _make_config(bm_block=None, timesteps=50) -> SimpleNamespace:
         bloch_manifold_dps=bm_block if bm_block is not None else _bm_block(),
         diffusion=SimpleNamespace(timesteps=timesteps),
     )
-    return SimpleNamespace(training=training)
+    losses = LossConfigSchema(
+        policy={"output_domain": "image"}, image_losses=[{"name": "l2", "weight": 1.0}]
+    )
+    return SimpleNamespace(training=training, losses=losses)
 
 
 def _build_strategy(config, generator) -> BlochManifoldDPSStrategy:
     """Run the real ``__init__`` with only the heavy base-class init stubbed out."""
     strat = object.__new__(BlochManifoldDPSStrategy)
+    strat.loop_state = LoopState()
     strat.config = config
     strat.device = torch.device("cpu")
     strat.env = SimpleNamespace(generator=generator, config=config)
@@ -238,6 +244,7 @@ def test_missing_block_raises(monkeypatch, generator):
     cfg = _make_config()
     cfg.training.bloch_manifold_dps = None
     strat = object.__new__(BlochManifoldDPSStrategy)
+    strat.loop_state = LoopState()
     # Stub the heavy base __init__ so only the strategy's own guard runs.
     monkeypatch.setattr(
         BlochManifoldDPSStrategy.__bases__[0],
@@ -321,6 +328,28 @@ def test_validation_step_runs_forward_with_timesteps(generator, monkeypatch):
     assert all(k.startswith("val_") for k in out), out
     assert "val_robust_mri_psnr" in out  # the early-stopping monitor resolves
     assert all(isinstance(v, float) for v in out.values())
+
+
+def test_validation_noise_is_pinned_per_batch(generator, monkeypatch):
+    """The forward-noised input is the same on two passes of one batch, and the RNG is restored."""
+    strat = _build_strategy(_make_config(), generator)
+    monkeypatch.setattr(
+        strat, "_get_validation_metrics_computer", lambda cfg: _FakeMetricsComputer()
+    )
+    seen = []
+    real = strat.q_sample
+    monkeypatch.setattr(
+        strat, "q_sample", lambda x0, t, noise: seen.append(noise.clone()) or real(x0, t, noise)
+    )
+    target = torch.rand(2, 1, 8, 8)
+    torch.manual_seed(3)
+    before = torch.get_rng_state()
+    strat.validation_step(target, target, batch_idx=2)
+    strat.validation_step(target, target, batch_idx=2)
+    strat.validation_step(target, target, batch_idx=3)
+    assert torch.equal(seen[0], seen[1])
+    assert not torch.equal(seen[0], seen[2])
+    assert torch.equal(torch.get_rng_state(), before)
 
 
 def test_validation_step_does_not_call_model_without_timesteps(generator, monkeypatch):
@@ -443,3 +472,34 @@ def test_a_short_trained_chain_has_a_finite_schedule(generator):
 def test_more_reverse_steps_than_trained_steps_raises_at_construction(generator):
     with pytest.raises(ValueError, match="sampling_steps=50 must lie in"):
         _build_strategy(_make_config(_bm_block(sampling_steps=50), timesteps=29), generator)
+
+
+def test_the_epsilon_mse_trains_at_its_declared_weight(generator):
+    """The arm declares mse at 1.0 (the weight that ran); another weight scales the term."""
+    target = torch.rand(2, 1, 8, 8)
+    out = {}
+    for weight in (1.0, 4.0):
+        cfg = _make_config()
+        cfg.losses = LossConfigSchema(
+            policy={"output_domain": "image"}, image_losses=[{"name": "l2", "weight": weight}]
+        )
+        strat = _build_strategy(cfg, generator)
+        torch.manual_seed(0)
+        out[weight] = strat._compute_losses_impl(target, target, epoch=0)
+    assert float(out[1.0]["g_total_loss"]) == pytest.approx(float(out[1.0]["diffusion_mse"]))
+    assert float(out[4.0]["g_total_loss"]) == pytest.approx(4.0 * float(out[4.0]["diffusion_mse"]))
+
+
+def test_a_score_output_with_the_wrong_channel_count_raises():
+    class _Narrow(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv = nn.Conv2d(2, 1, 3, padding=1)
+
+        def forward(self, x, timesteps=None):
+            return self.conv(x)
+
+    strat = _build_strategy(_make_config(), _Narrow())
+    target = torch.rand(2, 2, 8, 8)
+    with pytest.raises(ValueError, match="out_channels"):
+        strat._compute_losses_impl(target, target, epoch=0)

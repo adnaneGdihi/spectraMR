@@ -28,16 +28,6 @@ class qSpaceTranslation(nn.Module, IGenerator):
         b0_high: float = 3.0,  # 3T
         beta: float = 0.4,  # Empirical constant for T1 scaling
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            q_map_channels (int): Description.
-            b0_low (float): Description.
-            b0_high (float): Description.
-            beta (float): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -58,29 +48,12 @@ class qSpaceTranslation(nn.Module, IGenerator):
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "qSpaceTranslation"
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return sum(p.numel() for p in self.estimator.parameters())
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         return input_shape
 
     def generate(self, z: torch.Tensor, **kwargs) -> torch.Tensor:
@@ -91,20 +64,7 @@ class qSpaceTranslation(nn.Module, IGenerator):
         """Forward pass.
 
         This implements the full pipeline:
-        VLF Image -> q-maps (Low Field) -> q-maps (High Field) -> HF Image
-
-        forward method for qSpaceTranslation.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        VLF Image -> q-maps (Low Field) -> q-maps (High Field) -> HF Image"""
         # 1. Estimate Low-Field q-maps
         q_maps_low = self.estimator(x)
 

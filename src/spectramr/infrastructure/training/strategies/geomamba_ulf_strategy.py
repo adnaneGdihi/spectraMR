@@ -42,14 +42,24 @@ from typing import Any, ClassVar
 import torch
 import torch.nn.functional as F
 
+from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.core.module_utils import unwrap_model
+from spectramr.core.volume_layout import from_depth_second, to_depth_second
 from spectramr.data.batch_types import read_batch_field
 from spectramr.infrastructure.distributed.owned_modules import OWNED_MODULE
 from spectramr.infrastructure.physics.ulf_unwarp import UlfUnwarp
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.listed_loss_build import build_listed_losses
 from spectramr.infrastructure.training.strategies.loss_folding import declared_loss_weights
+from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
+    validation_prepared_input,
+)
+from spectramr.models.capabilities import StrategyCapabilities
 
 logger = logging.getLogger(__name__)
+
+
+_UNCERTAINTY = "masked_uncertainty_multi_contrast"
 
 
 class GeoMambaULFStrategy(BaseTrainingStrategy):
@@ -61,14 +71,20 @@ class GeoMambaULFStrategy(BaseTrainingStrategy):
     under the short name ``"geomamba_ulf"``.
     """
 
+    capabilities = StrategyCapabilities(
+        paradigm="geomamba_ulf",
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
+    )
+
+    inference_family: ClassVar[str | None] = "geomamba_ulf"
+
     # parallel_compat: The uncertainty weights are an owned module, built in __init__ when
     # enabled and run via call_owned. The SFC linearizer broadcasts rank 0's curve itself.
     parallel_compat = frozenset({"replicated"})
 
     @classmethod
     def owned_module_declarations(cls, config: Any) -> tuple[tuple[str, str], ...]:
-        geo = getattr(getattr(config, "training", None), "geomamba_ulf", None)
-        on = bool(getattr(getattr(geo, "uncertainty", None), "enabled", False))
+        on = _UNCERTAINTY in declared_loss_weights(config)
         own = (("_uncertainty_loss", OWNED_MODULE),) if on else ()
         return (*super().owned_module_declarations(config), *own)
 
@@ -79,10 +95,17 @@ class GeoMambaULFStrategy(BaseTrainingStrategy):
     #: (``declared_inline_losses`` / ``declared_folds_image_losses`` in
     #: ``loss_folding``, landing with the mrixfields review); a declared entry
     #: outside ``inline_losses`` is a dropped term, not an objective.
+    routed_loss_kwargs: ClassVar[frozenset[str]] = frozenset(
+        {"beltrami_diagnostic", _UNCERTAINTY}
+    )
     inline_losses: ClassVar[frozenset[str] | None] = frozenset(
-        {"l1", "cubical_ph_w2", "beltrami_diagnostic"}
+        {"l1", "cubical_ph_w2", "beltrami_diagnostic", _UNCERTAINTY}
     )
     folds_image_losses: ClassVar[bool | None] = False
+    inline_warmup_ramps: ClassVar[dict[str, str]] = {
+        "cubical_ph_w2": "training.geomamba_ulf.topology.warmup_epochs",
+        "beltrami_diagnostic": "training.geomamba_ulf.topology.warmup_epochs",
+    }
 
     def _setup_strategy_specific_components(self) -> None:
         """Read paradigm-specific parameters from `config.training.geomamba_ulf`."""
@@ -99,13 +122,13 @@ class GeoMambaULFStrategy(BaseTrainingStrategy):
         # every other strategy (cohort review 2026-09-03). An absent entry is
         # an absent term (0.0), never a silent default.
         weights = declared_loss_weights(self.config)
-        self._lambda_l1 = float(weights.get("l1", 0.0))
-        self._lambda_ph_w2 = float(weights.get("cubical_ph_w2", 0.0))
-        self._lambda_beltrami = float(weights.get("beltrami_diagnostic", 0.0))
+        fidelity = _UNCERTAINTY if _UNCERTAINTY in weights else "l1"
+        self._lambda_l1 = float(weights.get(fidelity, 0.0))
         if self._lambda_l1 <= 0.0:
             raise ValueError(
                 "GeoMambaULFStrategy computes an L1 fidelity term whose weight lives on "
-                "losses.image_losses: declare `- {name: l1, weight: <w>}` there."
+                "losses.image_losses: declare `- {name: l1, weight: <w>}` there (or "
+                f"`- {{name: {_UNCERTAINTY}, weight: <w>}}` for the per-contrast uncertainty L1)."
             )
 
         # P3 warmup: ramp PH and Beltrami weights linearly from 0 to their
@@ -141,33 +164,58 @@ class GeoMambaULFStrategy(BaseTrainingStrategy):
         # before any forward, so it lands before the lazy linearizer is built.
         self._apply_metric_sfc_config(geo_cfg)
 
-        # P2 uncertainty-weighted multi-contrast L1. When enabled it
-        # *replaces* the foreground-masked L1 above (Kendall & Gal 2018).
-        unc_cfg = getattr(geo_cfg, "uncertainty", None) if geo_cfg is not None else None
-        self._uncertainty_enabled = bool(getattr(unc_cfg, "enabled", False))
+        # Declaring the masked_uncertainty_multi_contrast entry replaces the
+        # foreground-masked L1 above (Kendall & Gal 2018); its weight multiplies it.
+        self._uncertainty_enabled = _UNCERTAINTY in declared_loss_weights(self.config)
         self._uncertainty_loss: torch.nn.Module | None = None
         if self._uncertainty_enabled:
-            from spectramr.models.losses.masked_uncertainty_multi_contrast_loss import (
-                MaskedUncertaintyMultiContrastLoss,
-            )
-
-            self._uncertainty_loss = MaskedUncertaintyMultiContrastLoss(
-                n_contrasts=self._film_n_contrasts,
-                init_log_sigma=float(getattr(unc_cfg, "init_log_sigma", 0.0)),
-                eps=float(getattr(unc_cfg, "eps", 1.0e-6)),
-            )
-            if self.device is not None:
-                self._uncertainty_loss = self._uncertainty_loss.to(self.device)
+            self._uncertainty_loss = self._build_uncertainty_loss()
             self.register_owned_module("_uncertainty_loss", self._uncertainty_loss)
-            # Register the learnable per-contrast log-sigma weights with opt_g
-            # so the P2 uncertainty weighting actually trains (it was created
-            # but never moved to device nor handed to any optimizer).
-            opt = getattr(self.env, "opt_g", None)
-            if opt is not None:
-                existing = {p for g in opt.param_groups for p in g["params"]}
-                new_params = [p for p in self._uncertainty_loss.parameters() if p not in existing]
-                if new_params:
-                    opt.add_param_group({"params": new_params, "lr": 1e-3})
+            self._register_uncertainty_group(getattr(self.env, "opt_g", None))
+
+    def _build_uncertainty_loss(self) -> torch.nn.Module:
+        return build_listed_losses(
+            self.config.losses,
+            (_UNCERTAINTY,),
+            self.device,
+            fixed={_UNCERTAINTY: {"n_contrasts": self._film_n_contrasts}},
+        )[_UNCERTAINTY]
+
+    def _register_uncertainty_group(self, opt: Any) -> None:
+        """Hand the learnable per-contrast log-sigma to ``opt_g`` at the learning rate ``opt_g`` uses."""
+        if opt is None or self._uncertainty_loss is None:
+            return
+        existing = {p for g in opt.param_groups for p in g["params"]}
+        new_params = [p for p in self._uncertainty_loss.parameters() if p not in existing]
+        if new_params:
+            head = opt.param_groups[0]
+            self._uncertainty_group_lr = float(head.get("initial_lr", head["lr"]))
+            opt.add_param_group({"params": new_params, "lr": self._uncertainty_group_lr})
+
+    def strategy_state_dict(self) -> dict[str, Any]:
+        """The owned state, stamped with the lr its optimizer group was created at."""
+        state = super().strategy_state_dict()
+        lr = getattr(self, "_uncertainty_group_lr", None)
+        if lr is not None:
+            state["uncertainty_group_lr"] = lr
+        return state
+
+    def load_strategy_state_dict(
+        self, state: dict[str, Any] | None, *, load_optimizer: bool = True
+    ) -> None:
+        """Refuse a checkpoint written before the group lr followed ``opt_g`` (its saved lr is stale)."""
+        if (
+            state
+            and load_optimizer
+            and getattr(self, "_uncertainty_group_lr", None) is not None
+            and "uncertainty_group_lr" not in state
+        ):
+            raise RuntimeError(
+                "This checkpoint predates the uncertainty-group learning-rate fix: its saved "
+                "optimizer group carries the wrong lr, so resuming would train log-sigma at it. "
+                "Start a fresh run, or resume with checkpoint.load_optimizer_state: false."
+            )
+        super().load_strategy_state_dict(state, load_optimizer=load_optimizer)
 
     @staticmethod
     def _build_ulf_unwarp(geo_cfg: Any) -> UlfUnwarp | None:
@@ -177,14 +225,37 @@ class GeoMambaULFStrategy(BaseTrainingStrategy):
         return UlfUnwarp(geo_cfg.unwarp)
 
     def _prepare_input(self, input_batch: torch.Tensor, batch: Any) -> torch.Tensor:
-        """The model's input after the physical unwarp.
+        """The depth-second model input: the loader volume, unwarped when declared.
 
-        The one place the unwarp is applied. Validation must call it too, so
-        training and validation see the same correction.
+        The loader delivers ``[B, C, H, W, D]``; the unwarp and ``GeoMambaUNet`` read
+        ``[B, C, D, H, W]``. This is the one place that conversion happens. Validation
+        calls it too, so training and validation see the same correction.
         """
+        volume = to_depth_second(input_batch)
         if self._ulf_unwarp is None:
-            return input_batch
-        return self._ulf_unwarp.apply(input_batch, batch)
+            return volume
+        return self._ulf_unwarp.apply(volume, batch)
+
+    def _run_generator(
+        self,
+        model: torch.nn.Module,
+        input_batch: torch.Tensor,
+        batch: Any,
+        mask: torch.Tensor | None,
+        contrast_id: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Run the generator in its depth-second frame and return the raw output.
+
+        Callers convert the output back to the loader layout for the depth-last target.
+        The Beltrami term keeps the raw frame, because its displacement components are
+        tied to the model's grid.
+        """
+        model_mask = None if mask is None else to_depth_second(mask)
+        return model(
+            self._prepare_input(input_batch, batch),
+            mask=model_mask,
+            contrast_id=contrast_id,
+        )
 
     def _apply_metric_sfc_config(self, geo_cfg: Any) -> None:
         """Push ``config.training.geomamba_ulf.metric_sfc`` onto the generator.
@@ -240,11 +311,8 @@ class GeoMambaULFStrategy(BaseTrainingStrategy):
         mask = self._extract_mask(batch, input_batch)
         contrast_id = self._extract_contrast_id(batch, input_batch)
 
-        prediction = model(
-            self._prepare_input(input_batch, batch),
-            mask=mask,
-            contrast_id=contrast_id,
-        )
+        raw_prediction = self._run_generator(model, input_batch, batch, mask, contrast_id)
+        prediction = from_depth_second(raw_prediction)
 
         # Reconstruction loss: per-contrast uncertainty-weighted L1
         # (P2) or vanilla foreground-masked L1 (v0/P0+P1 default).
@@ -267,16 +335,17 @@ class GeoMambaULFStrategy(BaseTrainingStrategy):
             loss_recon = F.l1_loss(prediction, target_batch)
             losses["loss_l1"] = loss_recon
 
-        g_total_loss = self._lambda_l1 * loss_recon
+        g_total_loss = self._live_loss_weight(
+            _UNCERTAINTY if self._uncertainty_loss is not None else "l1"
+        ) * loss_recon
 
         # P3 warmup factor for the topology losses. Linearly ramps both
         # PH and Beltrami weights from 0 -> target over `warmup_epochs`.
         warmup = self._topology_warmup_factor(epoch)
 
-        # Optional: cubical PH-W2 loss. Lazy-constructed so the strategy
-        # can be loaded without the [topology] extra. Skipped silently
-        # when weight is 0.
-        effective_ph_w2 = self._lambda_ph_w2 * warmup
+        # Optional: cubical PH-W2 loss, skipped when the arm does not declare it or
+        # weighs it 0. Lazy-constructed so the strategy loads without [topology].
+        effective_ph_w2 = self._optional_live_weight("cubical_ph_w2") * warmup
         if effective_ph_w2 > 0:
             # _get_ph_loss raises if the [topology] extra is missing — no silent
             # skip (the PH term is this arm's headline claim).
@@ -287,16 +356,17 @@ class GeoMambaULFStrategy(BaseTrainingStrategy):
 
         # Optional: Beltrami on the model's displacement field. The head must be on:
         # the old check on a 2-channel intensity output was never reachable.
-        effective_beltrami = self._lambda_beltrami * warmup
+        lambda_beltrami = self._optional_live_weight("beltrami_diagnostic")
+        effective_beltrami = lambda_beltrami * warmup
         if effective_beltrami > 0:
             displacement = getattr(unwrap_model(model), "last_displacement", None)
             if displacement is None:
                 raise ValueError(
-                    f"beltrami_diagnostic is weighted {self._lambda_beltrami} but the model "
+                    f"beltrami_diagnostic is weighted {lambda_beltrami} but the model "
                     "produced no displacement field. Set model.model_kwargs.displacement_head: "
                     "true, or delete the beltrami_diagnostic entry."
                 )
-            loss_bel = self._get_beltrami_loss()(prediction, displacement=displacement)
+            loss_bel = self._get_beltrami_loss()(raw_prediction, displacement=displacement)
             losses["loss_beltrami_diagnostic"] = loss_bel
             g_total_loss = g_total_loss + effective_beltrami * loss_bel
 
@@ -321,7 +391,7 @@ class GeoMambaULFStrategy(BaseTrainingStrategy):
         if not computer.get_metric_names():
             return {}
         batch = batch_data if batch_data is not None else {}
-        input_batch = input_batch.to(self.device, non_blocking=True)
+        input_batch = validation_prepared_input(self, input_batch.to(self.device, non_blocking=True))
         target_batch = target_batch.to(self.device, non_blocking=True)
         mask = self._extract_mask(batch, input_batch)
         contrast_id = self._extract_contrast_id(batch, input_batch)
@@ -333,8 +403,8 @@ class GeoMambaULFStrategy(BaseTrainingStrategy):
             )
         generator = self.env.generator
         generator.eval()
-        output = generator(
-            self._prepare_input(input_batch, batch), mask=mask, contrast_id=contrast_id
+        output = from_depth_second(
+            self._run_generator(generator, input_batch, batch, mask, contrast_id)
         )
         metrics = self._score_validation_output(output, target_batch)
         generator.train()
@@ -408,11 +478,9 @@ class GeoMambaULFStrategy(BaseTrainingStrategy):
     def _get_beltrami_loss(self) -> torch.nn.Module | None:
         if self._beltrami_loss is not None:
             return self._beltrami_loss
-        from spectramr.models.losses.beltrami_diagnostic_loss import (
-            BeltramiDiagnosticLoss,
-        )
-
-        self._beltrami_loss = BeltramiDiagnosticLoss(reduction="mean")
+        self._beltrami_loss = build_listed_losses(
+            self.config.losses, ("beltrami_diagnostic",), self.device
+        )["beltrami_diagnostic"]
         return self._beltrami_loss
 
     @staticmethod

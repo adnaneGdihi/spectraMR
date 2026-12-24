@@ -301,25 +301,6 @@ class TestFoldPosture:
         }
         assert fold_renamed_keys("blk", raising)(None, {"gone": 1}) == {"gone": 1}
 
-    @pytest.mark.parametrize("legacy", sorted(k for k, r in RENAMES.items() if r.posture == "fold"))
-    def test_every_fold_stays_inside_its_own_block(self, legacy: str) -> None:
-        """A per-block fold validator is mounted on ONE class and cannot reach a
-        sibling, so a cross-block fold would drop the value on the floor.
-
-        ROOT records are exempt, and not by widening the predicate to make a
-        failure go away: the root validator is mounted on `TrainingSettings`,
-        which genuinely CAN reach every top-level block, and pydantic runs it
-        before any sub-model is constructed. That is the whole reason a block
-        rename (`acceleration:` -> `undersampling:`) has to live at the root.
-        """
-        rec = RENAMES[legacy]
-        if rec.block == ROOT:
-            return
-        assert rec.canonical.split(".", 1)[0] == rec.block, (
-            f"{rec.legacy} folds into {rec.canonical}, a different top-level "
-            "block. Use posture='raise' for a cross-block move."
-        )
-
 
 class TestPhase8FoldTableIsTotal:
     """Every field that ``optimization:`` used to declare must be accounted for.
@@ -386,11 +367,12 @@ class TestPhase8FoldTableIsTotal:
     @pytest.mark.parametrize("name", sorted(FIELDS_BEFORE_PHASE_8))
     def test_every_old_field_still_has_somewhere_to_go(self, name: str) -> None:
         from spectramr.config.schemas.optimization import OptimizationConfigSchema
+        from spectramr.config.schemas.removals import REMOVALS
 
         still_declared = name in OptimizationConfigSchema.model_fields
-        has_record = f"optimization.{name}" in RENAMES
+        has_record = f"optimization.{name}" in RENAMES or f"optimization.{name}" in REMOVALS
         assert still_declared or has_record, (
-            f"`optimization.{name}` is neither a field nor a rename record. "
+            f"`optimization.{name}` is neither a field nor a rename or removal record. "
             "Under extra='forbid' every arm that sets it now fails to load with "
             "'extra fields not permitted' and no hint about where it went."
         )
@@ -507,17 +489,19 @@ class TestPhase9FoldTableIsTotal:
     def test_the_pinned_list_is_the_size_it_was(self) -> None:
         assert len(self.SCALARS_BEFORE_PHASE_9) == 86
 
-    def test_the_flat_reserved_cores_knob_is_folded_like_its_loader_siblings(self) -> None:
+    def test_the_flat_reserved_cores_knob_is_retired_to_the_loader_block(self) -> None:
         # Added after the phase-9 list was pinned, so it is outside the 86 above.
         assert RENAMES["data.reserved_cores"].canonical == "data.loader.reserved_cores"
-        assert RENAMES["data.reserved_cores"].posture == RENAMES["data.num_workers"].posture
+        assert RENAMES["data.reserved_cores"].posture == "raise"
 
     @pytest.mark.parametrize("name", sorted(SCALARS_BEFORE_PHASE_9))
     def test_every_old_scalar_still_has_somewhere_to_go(self, name: str) -> None:
         from spectramr.config.schemas.data import DataConfigSchema
 
         still_declared = name in DataConfigSchema.model_fields
-        has_record = f"data.{name}" in RENAMES
+        from spectramr.config.schemas.removals import REMOVALS
+
+        has_record = f"data.{name}" in RENAMES or f"data.{name}" in REMOVALS
         assert still_declared or has_record, (
             f"`data.{name}` is neither a field nor a rename record. `data` is "
             "extra='ignore', so every arm that sets it now has the value "
@@ -701,104 +685,8 @@ class TestFoldMergesIntoAPartiallyAuthoredTarget:
         assert sub == {"untouched": "keep me"}, "caller's dict was mutated"
 
 
-class TestFoldValidatorRunsLast:
-    """The fold must be the LAST ``mode="before"`` validator on its block.
-
-    Every other before-validator on these classes reads and writes the *legacy*
-    flat namespace -- ``DataConfigSchema.migrate_legacy_sizes`` injects the
-    M4Raw preset (``coil_processing_mode``, ``use_repetitions``, ...) and
-    rewrites ``known_dataset`` into ``dataset_type``. If the fold ran first,
-    those writes would land at the old level *after* it, and ``extra="ignore"``
-    would discard them without a word (#550).
-
-    Pydantic runs ``mode="before"`` model validators in REVERSE definition
-    order, so "runs last" means "mounted FIRST in the class body" -- the exact
-    opposite of how the file reads top-to-bottom. That inversion is why this is
-    pinned rather than left to a comment: a new validator added above the mount
-    would break it, and nothing else would notice.
-    """
-
-    @pytest.mark.parametrize("module", ["data", "optimization"])
-    def test_the_fold_mount_precedes_every_other_before_validator(self, module: str) -> None:
-        import importlib
-        import inspect
-        import re
-
-        src = inspect.getsource(importlib.import_module(f"spectramr.config.schemas.{module}"))
-        lines = src.splitlines()
-        mount = next(i for i, ln in enumerate(lines) if "_fold_renamed = model_validator" in ln)
-        later = [
-            i
-            for i, ln in enumerate(lines)
-            if re.search(r'model_validator\(mode="before"\)', ln)
-            and i > mount
-            and "_reject_renamed" not in ln
-        ]
-        # A validator DEFINED after the mount runs BEFORE it. That is required.
-        # One defined before the mount would run after the fold -- the bug.
-        earlier = [
-            i
-            for i, ln in enumerate(lines)
-            if re.search(r'model_validator\(mode="before"\)', ln)
-            and i < mount
-            and "_reject_renamed" not in ln
-            # Nested helper classes declared above the block have their own
-            # namespace; only same-class validators can race the fold.
-            and _enclosing_class(lines, i) == _enclosing_class(lines, mount)
-        ]
-        assert not earlier, (
-            f'{module}.py: `mode="before"` validator(s) at line(s) '
-            f"{[i + 1 for i in earlier]} are mounted ABOVE the fold, so they run "
-            "AFTER it. Any legacy key they write lands at the old level and is "
-            "silently dropped. Move the fold mount above them."
-        )
-        # `later` is informational per-module: a block may legitimately have no
-        # other before-validator (optimization.py does not). The anti-vacuity
-        # guard is suite-level, below -- asserting it here would fail a class
-        # for being simple.
-        assert isinstance(later, list)
-
-    def test_the_check_is_not_vacuous_across_the_suite(self) -> None:
-        """At least one folded block must actually have a validator to order.
-
-        Without this, both blocks could quietly lose their other
-        before-validators and the parametrised test above would keep passing
-        while guarding nothing.
-        """
-        import inspect
-        import re
-
-        from spectramr.config.schemas import data as data_mod
-
-        lines = inspect.getsource(data_mod).splitlines()
-        mount = next(i for i, ln in enumerate(lines) if "_fold_renamed = model_validator" in ln)
-        later_same_class = [
-            i
-            for i, ln in enumerate(lines)
-            if re.search(r'model_validator\(mode="before"\)', ln)
-            and i > mount
-            and _enclosing_class(lines, i) == _enclosing_class(lines, mount)
-        ]
-        assert later_same_class, (
-            "DataConfigSchema no longer has a before-validator after the fold "
-            "mount, so the ordering rule is untested. It had "
-            "`migrate_legacy_sizes`, which injects the M4Raw preset."
-        )
-
-
-def _enclosing_class(lines: list[str], idx: int) -> str | None:
-    """Name of the ``class`` whose body contains ``lines[idx]``."""
-    import re
-
-    for i in range(idx, -1, -1):
-        m = re.match(r"class (\w+)", lines[i])
-        if m:
-            return m.group(1)
-    return None
-
-
 class TestM4RawPresetSurvivesTheFold:
-    """The concrete instance of the ordering rule above.
+    """The M4Raw preset injection still lands in the canonical sub-block.
 
     ``migrate_legacy_sizes`` injects three M4Raw defaults using the FLAT key
     names, and two of them now live in ``processing.*``, so this
@@ -809,7 +697,7 @@ class TestM4RawPresetSurvivesTheFold:
     def test_injected_preset_reaches_the_sub_block(self) -> None:
         from spectramr.config.schemas.data import DataConfigSchema
 
-        cfg = DataConfigSchema(dataset_type="m4raw", data_root="/tmp")
+        cfg = DataConfigSchema(dataset_type="m4raw", source={"root": "/tmp"})
         default = type(cfg.processing).model_fields["enable_kspace_normalization"].default
         assert default is not True, (
             "the schema default now equals the preset, so this test can no "
@@ -820,7 +708,7 @@ class TestM4RawPresetSurvivesTheFold:
     def test_an_explicit_value_still_wins_over_the_preset(self) -> None:
         from spectramr.config.schemas.data import DataConfigSchema
 
-        cfg = DataConfigSchema(dataset_type="m4raw", data_root="/tmp", coil_processing_mode="rss")
+        cfg = DataConfigSchema(dataset_type="m4raw", source={"root": "/tmp"}, coils={"processing_mode": "rss"})
         assert cfg.coils.processing_mode == "rss"
 
     # The case above passes the LEGACY spelling, so it could never see the
@@ -854,7 +742,7 @@ class TestM4RawPresetSurvivesTheFold:
     ) -> None:
         from spectramr.config.schemas.data import DataConfigSchema
 
-        cfg = DataConfigSchema(dataset_type="m4raw", data_root="/tmp", **kwargs)
+        cfg = DataConfigSchema(dataset_type="m4raw", source={"root": "/tmp"}, **kwargs)
         block, leaf = read
         assert getattr(getattr(cfg, block), leaf) == expected
 
@@ -862,7 +750,7 @@ class TestM4RawPresetSurvivesTheFold:
         """Anti-vacuity: the fix must not have simply stopped injecting."""
         from spectramr.config.schemas.data import DataConfigSchema
 
-        cfg = DataConfigSchema(dataset_type="m4raw", data_root="/tmp")
+        cfg = DataConfigSchema(dataset_type="m4raw", source={"root": "/tmp"})
         assert cfg.processing.enable_kspace_normalization is True
         assert cfg.processing.kspace_percentile == 0.99
         assert cfg.use_repetitions is True
@@ -870,7 +758,7 @@ class TestM4RawPresetSurvivesTheFold:
     def test_a_non_m4raw_arm_is_untouched(self) -> None:
         from spectramr.config.schemas.data import DataConfigSchema
 
-        cfg = DataConfigSchema(dataset_type="nifti", data_root="/tmp")
+        cfg = DataConfigSchema(dataset_type="nifti", source={"root": "/tmp"})
         assert cfg.coils.processing_mode != "svd"
         assert cfg.processing.enable_kspace_normalization is False
 
@@ -1102,8 +990,12 @@ class TestCoilProcessingBridgeIsNotInert:
             "calibration_lines": 24,
         }
 
-    def test_it_wins_over_the_templates_own_coils_block(self, tmp_path) -> None:
-        cfg = self._load(tmp_path, self._svd)
+    def test_it_reaches_data_coils_when_no_mode_is_declared(self, tmp_path) -> None:
+        def mutate(doc: dict) -> None:
+            self._svd(doc)
+            doc["data"].pop("coils", None)
+
+        cfg = self._load(tmp_path, mutate)
         assert cfg.data.coils.processing_mode == "svd"
         assert cfg.data.coils.num_virtual_coils == 8
         assert cfg.data.coils.svd_calibration_lines == 24
@@ -1111,18 +1003,23 @@ class TestCoilProcessingBridgeIsNotInert:
     @pytest.mark.parametrize(
         "conflicting",
         [
+            None,
             {"coils": {"processing_mode": "rss"}},
             {"coil_processing_mode": "rss"},
         ],
-        ids=["canonical", "legacy"],
+        ids=["template", "canonical", "legacy"],
     )
-    def test_it_wins_over_either_conflicting_spelling(self, tmp_path, conflicting: dict) -> None:
+    def test_a_declared_mode_that_disagrees_is_refused(self, tmp_path, conflicting) -> None:
+        """Since 03634cbe3a the block no longer overrides a declared mode silently."""
+
         def mutate(doc: dict) -> None:
             self._svd(doc)
-            doc["data"].pop("coils", None)
-            doc["data"].update(conflicting)
+            if conflicting is not None:
+                doc["data"].pop("coils", None)
+                doc["data"].update(conflicting)
 
-        assert self._load(tmp_path, mutate).data.coils.processing_mode == "svd"
+        with pytest.raises(ValueError, match="disagrees with"):
+            self._load(tmp_path, mutate)
 
     def test_it_is_a_no_op_without_the_physics_block(self, tmp_path) -> None:
         """Anti-vacuity: the bridge must not just force svd unconditionally."""
@@ -1223,13 +1120,34 @@ _NOT_CONFIG_RECEIVERS: frozenset[tuple[str, str, str]] = frozenset(
             "metrics",
         ),
         (
-            "src/spectramr/infrastructure/validation/config_health_checker.py",
+            "src/spectramr/infrastructure/validation/config_health/checkpoint_selection.py",
             "config",
             "metrics",
         ),
-        ("src/spectramr/pipelines/training_loop.py", "config", "metrics"),
+        (
+            "src/spectramr/infrastructure/validation/config_health/loss_metric_domain.py",
+            "config",
+            "metrics",
+        ),
+        (
+            "src/spectramr/infrastructure/validation/config_health/metric_declarations.py",
+            "config",
+            "metrics",
+        ),
+        (
+            "src/spectramr/infrastructure/validation/config_health/metric_routing.py",
+            "config",
+            "metrics",
+        ),
+        (
+            "src/spectramr/infrastructure/validation/config_health/metrics.py",
+            "config",
+            "metrics",
+        ),
+        ("src/spectramr/pipelines/training/loop/intervals.py", "config", "metrics"),
+        ("src/spectramr/pipelines/training/loop/csv_file.py", "config", "metrics"),
         # `reporting.metrics`, a third block with the same leaf.
-        ("src/spectramr/cli/app.py", "rep", "metrics"),
+        ("src/spectramr/cli/commands/report.py", "rep", "metrics"),
         ("src/spectramr/infrastructure/reporting/run_hook.py", "reporting", "metrics"),
         # top-level `metrics.best_metric_name`, the checkpoint selector.
         (
@@ -1244,31 +1162,19 @@ _NOT_CONFIG_RECEIVERS: frozenset[tuple[str, str, str]] = frozenset(
             "domain",
         ),
         (
-            "src/spectramr/infrastructure/validation/config_health_checker.py",
+            "src/spectramr/infrastructure/validation/config_health/loss_metric_domain.py",
             "metrics",
             "domain",
         ),
         # ExperimentMetadataSchema, not validation/logging.
         ("src/spectramr/core/metrics/computer.py", "config", "primary_metric"),
         (
-            "src/spectramr/infrastructure/validation/config_health_checker.py",
+            "src/spectramr/infrastructure/validation/config_health/scientific_metadata.py",
             "meta",
             "primary_metric",
         ),
-        (
-            "src/spectramr/infrastructure/validation/config_health_checker.py",
-            "meta",
-            "tags",
-        ),
-        ("src/spectramr/infrastructure/validation/inference.py", "metadata", "tags"),
         # a stdlib `logging.Handler`, not `logging.sinks.level`.
         ("src/spectramr/infrastructure/services/logging_service.py", "handler", "level"),
-        # physics coil-processing output domain, not losses.policy.output_domain.
-        (
-            "src/spectramr/infrastructure/validation/spec_card.py",
-            "getattr(coil_proc, 'output', None)",
-            "domain",
-        ),
         # --- `num_timesteps` is BOTH a retired config key and a live runtime
         # attribute, so the same spelling has two owners. The config key folds
         # (`training.diffusion.num_timesteps` -> `.timesteps`) and no schema
@@ -1279,43 +1185,11 @@ _NOT_CONFIG_RECEIVERS: frozenset[tuple[str, str, str]] = frozenset(
         #
         # `DiffusionTrainingStrategy(BaseTrainingStrategy, DiffusionStrategyMixin)`
         # inherits the attribute, so these reads are live, not vestigial.
-        ("src/spectramr/infrastructure/training/strategies/diffusion.py", "self", "num_timesteps"),
+        ("src/spectramr/infrastructure/training/strategies/diffusion/validation_sampling.py", "self", "num_timesteps"),
         # an nn.Module (e.g. BlurringDiffusion, which sets it in __init__).
         ("src/spectramr/infrastructure/validation/phase3_probes.py", "model", "num_timesteps"),
-        # argparse Namespaces
-        ("src/spectramr/cli/app.py", "args", "batch_size"),
-        ("src/spectramr/main.py", "args", "batch_size"),
-        # physics.coil_processing.compression, a different block
-        (
-            "src/spectramr/infrastructure/validation/config_health_checker.py",
-            "compression",
-            "num_virtual_coils",
-        ),
-        # the strategy's own uncertainty block, not optimization.optimizer.eps
-        (
-            "src/spectramr/infrastructure/training/strategies/geomamba_ulf_strategy.py",
-            "unc_cfg",
-            "eps",
-        ),
         # a diffusion model's registered `betas` buffer
         ("src/spectramr/models/diffusion/cold_diffusion.py", "self", "betas"),
-        # AMPPolicy / StepExecutor attributes that happen to share a config name
-        (
-            "src/spectramr/pipelines/training_loop.py",
-            "current",
-            "enable_gradient_clipping",
-        ),
-        # The receiver was `getattr(strategy, 'step_executor', None)` until the
-        # cadence resolver hoisted it into a local `executor`, because that site
-        # now reads TWO attributes off it -- `requested_gradient_accumulation_steps`
-        # first (the configured value, which is what cadence wants) and this
-        # negotiated one only as a fallback. Only the negotiated name is a folded
-        # leaf, so only it reaches this scan.
-        (
-            "src/spectramr/pipelines/training_loop.py",
-            "executor",
-            "gradient_accumulation_steps",
-        ),
         # `output_domain` also exists on `losses` and on ModelCapabilities, and
         # those did NOT move -- only `data.output_domain` folded (to
         # `data.domain.output`). The gate keys on the leaf name alone, so it
@@ -1332,20 +1206,30 @@ _NOT_CONFIG_RECEIVERS: frozenset[tuple[str, str, str]] = frozenset(
         # block. Neither moved; only `data.transforms` / `data.data_range` did.
         # This is the cost of a genuinely generic leaf name, and the receiver is
         # what separates them.
-        ("src/spectramr/data/transforms/signature.py", "t", "transforms"),
-        ("src/spectramr/data/transforms/signature.py", "transforms", "transforms"),
+        ("src/spectramr/data/chain/signature.py", "t", "transforms"),
+        ("src/spectramr/data/chain/signature.py", "transforms", "transforms"),
+        # More reads of the TOP-LEVEL `metrics:` block (see above) and of other objects
+        # that share a folded leaf name: a Compose's `.transforms`, a discriminator
+        # output's `.metrics`, ModelCapabilities' `.output_domain`.
+        ("src/spectramr/config/settings.py", "settings", "metrics"),
+        ("src/spectramr/core/metrics/retired_names.py", "config", "metrics"),
+        ("src/spectramr/infrastructure/validation/context_metric_routing.py", "config", "metrics"),
+        ("src/spectramr/infrastructure/validation/plan_facts/metric_transform.py", "settings", "metrics"),
         (
-            "src/spectramr/infrastructure/training/strategies/mixins/metrics_mixin.py",
-            "metrics_s",
-            "data_range",
+            "src/spectramr/infrastructure/training/strategies/measured_map_family_scoring.py",
+            "getattr(computer, 'config', None)",
+            "metrics",
         ),
+        ("src/spectramr/infrastructure/training/strategies/mixins/adversarial.py", "d_out", "metrics"),
+        ("src/spectramr/data/chain/chain_compose.py", "transform", "transforms"),
+        ("src/spectramr/data/plane/device_placement.py", "member", "transforms"),
+        ("src/spectramr/data/plane/device_probe.py", "member", "transforms"),
+        ("src/spectramr/infrastructure/validation/plan_facts/output_domain.py", "caps", "output_domain"),
         # Receivers that are not config blocks: argparse namespaces, model and loss
         # capabilities, the twin spec, and `metadata.tags`, which already is the
         # canonical path. The gate keys on the leaf name alone.
-        ("src/spectramr/cli/app.py", "args", "acceleration"),
-        ("src/spectramr/cli/app.py", "args", "metrics"),
-        ("src/spectramr/cli/app.py", "args", "contrasts"),
-        ("src/spectramr/data/transforms/normalization.py", "transform", "transforms"),
+        ("src/spectramr/cli/commands/predict.py", "args", "acceleration"),
+        ("src/spectramr/cli/commands/report_views.py", "args", "metrics"),
         (
             "src/spectramr/infrastructure/inference/cold_diffusion_inference_strategy.py",
             "unwrap_model(self.model)",
@@ -1363,11 +1247,6 @@ _NOT_CONFIG_RECEIVERS: frozenset[tuple[str, str, str]] = frozenset(
             "twin",
             "acceleration",
         ),
-        (
-            "src/spectramr/infrastructure/validation/witness/checks/strategy_override_checks.py",
-            "metadata",
-            "tags",
-        ),
         # PRE-EXISTING flat-root reads that never worked on the nested schema
         # (pitfall #1, predates the renames). Tracked separately; listed here so
         # this gate reports only NEW breakage.
@@ -1377,17 +1256,72 @@ _NOT_CONFIG_RECEIVERS: frozenset[tuple[str, str, str]] = frozenset(
 )
 
 
+#: The 54 retired spellings that used to fold at load; the scan below still hunts reads keyed on them.
+_FORMER_FOLDS: dict[str, str] = {
+    "acceleration": "undersampling",
+    "data.batch_size": "data.loader.batch_size",
+    "data.bidirectional_mode": "data.pairing.bidirectional_mode",
+    "data.coil_processing_mode": "data.coils.processing_mode",
+    "data.data_root": "data.source.root",
+    "data.index_path": "data.source.index_path",
+    "data.max_prefetch": "data.loader.prefetch_factor",
+    "data.normalization_type": "data.processing.normalization_type",
+    "data.num_virtual_coils": "data.coils.num_virtual_coils",
+    "data.num_workers": "data.loader.num_workers",
+    "data.patch_size": "data.sampling.patch_size",
+    "data.persistent_workers": "data.loader.persistent_workers",
+    "data.pin_memory": "data.loader.pin_memory",
+    "data.prefetch_factor": "data.loader.prefetch_factor",
+    "data.queue_length": "data.sampling.queue_length",
+    "data.samples_per_volume": "data.sampling.samples_per_volume",
+    "data.split_strategy": "data.split.type",
+    "data.target_channels": "data.domain.target_channels",
+    "data.transforms": "data.processing.transforms",
+    "data.validation_index_path": "data.source.validation_index_path",
+    "data.validation_split": "data.split.validation_fraction",
+    "logging.enable_tensorboard": "logging.tracking.enable_tensorboard",
+    "logging.experiment_name": "logging.identity.experiment",
+    "logging.level": "logging.sinks.level",
+    "logging.log_difference_images": "logging.images.log_difference",
+    "logging.log_dir": "logging.sinks.dir",
+    "logging.log_input_images": "logging.images.log_input",
+    "logging.log_interval": "logging.intervals.log",
+    "logging.log_validation_images": "logging.images.log_validation",
+    "logging.max_images_per_batch": "logging.images.max_per_batch",
+    "logging.save_interval": "logging.intervals.save",
+    "logging.save_validation_images": "logging.images.save_validation",
+    "logging.silent": "logging.sinks.silent",
+    "logging.tracking_service": "logging.tracking.service",
+    "logging.validation_image_interval": "logging.intervals.validation_images",
+    "losses.output_domain": "losses.policy.output_domain",
+    "optimization.betas": "optimization.optimizer.betas",
+    "optimization.discriminator_learning_rate": "optimization.optimizer.discriminator_learning_rate",
+    "optimization.gradient_clip_value": "optimization.gradient.clip.value",
+    "optimization.learning_rate": "optimization.optimizer.learning_rate",
+    "optimization.optimizer_type": "optimization.optimizer.type",
+    "optimization.use_amp": "optimization.precision.enabled",
+    "optimization.use_gradient_checkpointing": "optimization.gradient.enable_checkpointing",
+    "optimization.weight_decay": "optimization.optimizer.weight_decay",
+    "training.diffusion.num_timesteps": "training.diffusion.timesteps",
+    "validation.compute_image_metrics": "validation.scoring.enable_image_metrics",
+    "validation.domain": "validation.scoring.domain",
+    "validation.enable_visualization": "validation.visualization.enabled",
+    "validation.eval_interval": "validation.schedule.interval_steps",
+    "validation.metrics": "validation.scoring.compute",
+    "validation.output_transform": "validation.scoring.output_transform",
+    "validation.primary_metric": "validation.scoring.primary",
+    "validation.validation_batch_size": "validation.loader.batch_size",
+    "validation.visualization_interval": "validation.visualization.interval",
+}
+
 def _string_keyed_reads_of_folded_names() -> list[tuple[str, int, str, str, str]]:
     """Every ``getattr``/``hasattr`` in ``src/`` keyed on a folded legacy leaf."""
     import ast
     import pathlib as _pl
 
-    from spectramr.config.schemas.renames import RENAMES
-
     leaves: dict[str, set[str]] = {}
-    for legacy, rec in RENAMES.items():
-        if rec.posture == "fold":
-            leaves.setdefault(legacy.split(".")[-1], set()).add(rec.canonical)
+    for legacy, canonical in _FORMER_FOLDS.items():
+        leaves.setdefault(legacy.split(".")[-1], set()).add(canonical)
     subblocks = {c.split(".")[1] for cs in leaves.values() for c in cs if c.count(".") >= 2}
 
     found: list[tuple[str, int, str, str, str]] = []
@@ -1482,7 +1416,7 @@ class TestNoStringKeyedReadsOfFoldedNames:
         """Anti-vacuity: a scan that returns nothing would pass silently."""
         assert _string_keyed_reads_of_folded_names(), (
             "the AST scan found no string-keyed reads at all -- it has stopped "
-            "working (check RENAMES has fold records and src/ is reachable)"
+            "working (check _FORMER_FOLDS and that src/ is reachable)"
         )
 
 
@@ -1563,8 +1497,7 @@ class TestPhase10FoldTableIsTotal:
         Nothing regresses: the rescue existed for arms declaring BOTH, and an
         arm declaring both is now told, accurately, which spelling is retired
         and what replaced it. The long form alone is unaffected -- pinned by
-        `test_the_long_batch_size_spelling_still_works_alone` just below, which
-        is what the 26 arms actually rely on.
+        `test_the_canonical_batch_size_loads` just below.
         """
         from spectramr.config.schemas.validation import ValidationConfigSchema
 
@@ -1576,10 +1509,16 @@ class TestPhase10FoldTableIsTotal:
             ValidationConfigSchema(val_batch_size=2, validation_batch_size=1)
         assert "validation.loader.batch_size" in str(exc.value)
 
-    def test_the_long_batch_size_spelling_still_works_alone(self) -> None:
+    def test_the_long_batch_size_spelling_is_refused(self) -> None:
         from spectramr.config.schemas.validation import ValidationConfigSchema
 
-        assert ValidationConfigSchema(validation_batch_size=3).loader.batch_size == 3
+        with pytest.raises(ValidationError, match="was renamed to"):
+            ValidationConfigSchema(validation_batch_size=3)
+
+    def test_the_canonical_batch_size_loads(self) -> None:
+        from spectramr.config.schemas.validation import ValidationConfigSchema
+
+        assert ValidationConfigSchema(loader={"batch_size": 3}).loader.batch_size == 3
 
 
 class TestNoLegacyLeafNamesADestinationBlock:
@@ -1656,8 +1595,8 @@ class TestNoLegacyLeafNamesADestinationBlock:
         assert cfg.scoring.primary == "ssim"
         assert cfg.scoring.domain == "image"
 
-    def test_declaration_order_does_not_change_the_result(self) -> None:
-        """With the collision gone, any rotation of the legacy keys agrees."""
+    def test_declaration_order_does_not_change_the_refusal(self) -> None:
+        """Any rotation of the retired keys is refused, naming a canonical path."""
         from spectramr.config.schemas.validation import ValidationConfigSchema
 
         items = list(
@@ -1669,9 +1608,9 @@ class TestNoLegacyLeafNamesADestinationBlock:
                 "compute_image_metrics": False,
             }.items()
         )
-        builds = [ValidationConfigSchema(**dict(items[i:] + items[:i])) for i in range(len(items))]
-        assert all(b == builds[0] for b in builds)
-        assert builds[0].scoring.compute == ["psnr", "ssim"]
+        for i in range(len(items)):
+            with pytest.raises(ValidationError, match=r"validation\.scoring\."):
+                ValidationConfigSchema(**dict(items[i:] + items[:i]))
 
     def test_it_still_refuses_a_genuine_disagreement(self) -> None:
         """The fix must not have cost the two-spellings-disagree guard."""
@@ -1746,11 +1685,12 @@ class TestPhase10bFoldTableIsTotal:
     @pytest.mark.parametrize("name", sorted(SCALARS_BEFORE_PHASE_10B))
     def test_every_old_scalar_still_has_somewhere_to_go(self, name: str) -> None:
         from spectramr.config.schemas.logging import LoggingConfigSchema
+        from spectramr.config.schemas.removals import REMOVALS
 
         still_declared = name in LoggingConfigSchema.model_fields
-        has_record = f"logging.{name}" in RENAMES
+        has_record = f"logging.{name}" in RENAMES or f"logging.{name}" in REMOVALS
         assert still_declared or has_record, (
-            f"`logging.{name}` is neither a field nor a rename record. "
+            f"`logging.{name}` is neither a field nor a rename or removal record. "
             "`logging` is extra='ignore', so every arm that sets it now has the "
             "value SILENTLY DISCARDED and runs on the default -- no error, no "
             "warning, a different run."
@@ -1760,7 +1700,8 @@ class TestPhase10bFoldTableIsTotal:
         from spectramr.config.schemas.logging import LoggingConfigSchema as L
 
         blocks = {k for k, v in L.model_fields.items() if hasattr(v.annotation, "model_fields")}
-        assert blocks == {
+        # `diagnostics` was born nested (2026-11), not folded from a flat scalar.
+        assert blocks - {"diagnostics"} == {
             "identity",
             "sinks",
             "intervals",
@@ -2076,21 +2017,16 @@ class TestAccelerationBlockRename:
             **extra,
         }
 
-    def test_the_legacy_block_still_loads(self) -> None:
+    def test_the_legacy_block_is_refused(self) -> None:
         from spectramr.config.settings import TrainingSettings
 
-        cfg = TrainingSettings(**self._minimal(acceleration={"base_acceleration": 6.0}))
-        assert cfg.undersampling is not None
-        assert cfg.undersampling.base_acceleration == 6.0
+        with pytest.raises(ValidationError, match=r"`acceleration` was renamed to `undersampling`"):
+            TrainingSettings(**self._minimal(acceleration={"base_acceleration": 6.0}))
 
     def test_the_legacy_name_is_gone_from_python(self) -> None:
-        """One read path: the whole point of a fold is that only the YAML
-        surface keeps two spellings."""
         from spectramr.config.settings import TrainingSettings
 
         assert "acceleration" not in TrainingSettings.model_fields
-        cfg = TrainingSettings(**self._minimal(acceleration={"base_acceleration": 6.0}))
-        assert not hasattr(cfg, "acceleration")
 
     def test_the_canonical_block_loads(self) -> None:
         from spectramr.config.settings import TrainingSettings
@@ -2098,12 +2034,10 @@ class TestAccelerationBlockRename:
         cfg = TrainingSettings(**self._minimal(undersampling={"base_acceleration": 3.0}))
         assert cfg.undersampling.base_acceleration == 3.0
 
-    def test_declaring_both_with_different_values_is_refused(self) -> None:
-        """A block-level fold must refuse rather than merge -- silently unioning
-        two blocks would invent a configuration nobody wrote."""
+    def test_declaring_both_is_still_refused_naming_the_canonical_block(self) -> None:
         from spectramr.config.settings import TrainingSettings
 
-        with pytest.raises(ValidationError, match="disagree"):
+        with pytest.raises(ValidationError, match="undersampling"):
             TrainingSettings(
                 **self._minimal(
                     acceleration={"base_acceleration": 6.0},
@@ -2111,9 +2045,9 @@ class TestAccelerationBlockRename:
                 )
             )
 
-    def test_the_record_is_a_root_fold(self) -> None:
+    def test_the_record_is_a_root_raise(self) -> None:
         rec = RENAMES["acceleration"]
-        assert rec.block == ROOT and rec.posture == "fold"
+        assert rec.block == ROOT and rec.posture == "raise"
         assert rec.canonical == "undersampling"
 
 
@@ -2127,47 +2061,57 @@ class TestFoldedInputPaths:
     invisible.
     """
 
-    def test_root_fold_resolves_acceleration_to_undersampling(self) -> None:
-        from spectramr.config.schemas.renames import ROOT, folded_input_paths
+    _TABLE: ClassVar[dict] = {
+        r.legacy: r
+        for r in (
+            RenameRecord(
+                legacy="acceleration", canonical="undersampling", since="x", reason="y", posture="fold"
+            ),
+            RenameRecord(
+                legacy="data.batch_size",
+                canonical="data.loader.batch_size",
+                since="x",
+                reason="y",
+                posture="fold",
+            ),
+            RenameRecord(
+                legacy="optimization.gradient_clip_value",
+                canonical="optimization.gradient.clip.value",
+                since="x",
+                reason="y",
+                posture="fold",
+            ),
+        )
+    }
 
-        assert folded_input_paths(ROOT)["acceleration"] == ("undersampling",)
+    def test_root_fold_resolves_to_the_new_block(self) -> None:
+        from spectramr.config.schemas.renames import folded_input_paths
+
+        assert folded_input_paths(ROOT, self._TABLE)["acceleration"] == ("undersampling",)
 
     def test_a_block_fold_is_relative_to_its_block(self) -> None:
-        """`data.batch_size` -> `data.loader.batch_size` yields ('loader','batch_size').
-
-        Relative, because the ledger is already positioned on the block's model
-        when it descends; an absolute chain would walk `data.data.loader`.
-        """
+        """Relative, because the ledger is already positioned on the block's model."""
         from spectramr.config.schemas.renames import folded_input_paths
 
-        assert folded_input_paths("data")["batch_size"] == ("loader", "batch_size")
+        assert folded_input_paths("data", self._TABLE)["batch_size"] == ("loader", "batch_size")
 
     def test_depth_is_not_capped(self) -> None:
-        """A truncated chain does not fail loudly, it walks to the wrong object.
-
-        Same reason ``flat_to_canonical`` refuses a cap: the three
-        ``optimization.gradient.clip.*`` records are three levels deep, and a
-        two-level cap silently returned the enclosing block.
-        """
+        """A truncated chain walks to the wrong object instead of failing."""
         from spectramr.config.schemas.renames import folded_input_paths
 
-        assert folded_input_paths("optimization")["gradient_clip_value"] == (
+        assert folded_input_paths("optimization", self._TABLE)["gradient_clip_value"] == (
             "gradient",
             "clip",
             "value",
         )
 
-    def test_keys_agree_with_folded_input_keys(self) -> None:
-        """The two publications must describe the same set, or the ledger would
-        accept a key it cannot then descend into."""
-        from spectramr.config.schemas.renames import (
-            ROOT,
-            folded_input_keys,
-            folded_input_paths,
-        )
+    def test_the_production_table_folds_nothing(self) -> None:
+        """Every retired spelling is refused, so no input path is rewritten."""
+        from spectramr.config.schemas.renames import folded_input_paths
 
-        for block in (ROOT, "data", "logging", "losses", "optimization", "validation"):
-            assert set(folded_input_paths(block)) == set(folded_input_keys(block)), block
+        assert {r.posture for r in RENAMES.values()} == {"raise"}
+        assert folded_input_paths(ROOT) == {}
+        assert folded_input_paths("data") == {}
 
 
 class TestDrainedRecordsArePromoted:
@@ -2348,24 +2292,31 @@ class TestAFoldedKeyLeavesEvidence:
     named, so `diff_declared_vs_resolved`'s walker cannot find it.
 
     A folded KEY has exactly the same shape and recorded nothing — across a
-    corpus that folds 29,250 declarations. `losses.output_domain` arriving at
-    `losses.policy.output_domain` was indistinguishable from an arm that
+    corpus that folds 29,250 declarations. a retired `losses` key arriving at its
+    canonical path was indistinguishable from an arm that
     declared the canonical path directly, so nothing downstream could tell a
     migrated arm from an unmigrated one.
     """
 
-    @staticmethod
-    def _fold(block: str, data: dict):
+    _FOLD_REC: ClassVar[RenameRecord] = RenameRecord(
+        legacy="losses.old_domain",
+        canonical="losses.policy.new_domain",
+        since="x",
+        reason="y",
+        posture="fold",
+    )
+
+    def _fold(self, block: str, data: dict):
         from spectramr.core.execution_ledger import ExecutionLedger
 
         ledger = ExecutionLedger.begin_run(source="test")
-        out = fold_renamed_keys(block)(type(None), data)
+        out = fold_renamed_keys(block, {self._FOLD_REC.legacy: self._FOLD_REC})(type(None), data)
         return out, ledger
 
     def test_a_folded_key_is_recorded_with_both_spellings(self) -> None:
         from spectramr.core.execution_ledger import SubstitutionClass
 
-        rec = next(r for r in RENAMES.values() if r.posture == "fold" and r.block == "losses")
+        rec = self._FOLD_REC
         out, ledger = self._fold("losses", {rec.legacy_key: "kspace"})
 
         subs = [
@@ -2381,7 +2332,7 @@ class TestAFoldedKeyLeavesEvidence:
 
     def test_an_unfolded_document_records_nothing(self) -> None:
         """No fold, no record -- the ledger must not accrue noise per load."""
-        _, ledger = self._fold("losses", {"policy": {"output_domain": "kspace"}})
+        _, ledger = self._fold("losses", {"policy": {"new_domain": "kspace"}})
         assert not ledger.substitutions
 
     def test_folding_works_with_no_ledger_armed(self) -> None:
@@ -2390,8 +2341,8 @@ class TestAFoldedKeyLeavesEvidence:
 
         ExecutionLedger.reset()
         assert ExecutionLedger.current() is None
-        rec = next(r for r in RENAMES.values() if r.posture == "fold" and r.block == "losses")
-        out = fold_renamed_keys("losses")(type(None), {rec.legacy_key: "kspace"})
+        rec = self._FOLD_REC
+        out = fold_renamed_keys("losses", {rec.legacy: rec})(type(None), {rec.legacy_key: "kspace"})
         assert rec.legacy_key not in out
 
 
@@ -2426,37 +2377,20 @@ class TestNestedMount:
             "validator, which would look for the key in the wrong place"
         )
 
-    def test_the_fold_fires_and_lands_on_the_field(self) -> None:
-        """Registered is not enough — the mechanism has to do work."""
+    def test_the_nested_legacy_key_is_refused_naming_the_canonical_path(self) -> None:
+        """Registered is not enough: the nested validator must actually fire."""
         from spectramr.config.schemas.training.base import DiffusionTrainingConfigSchema
 
-        config = DiffusionTrainingConfigSchema(num_timesteps=250)
-
-        assert config.timesteps == 250, (
-            "num_timesteps did not fold onto timesteps; without the fold this is "
-            "1000 (the default) and the declared value is silently discarded"
-        )
-        assert config.model_extra == {}, "num_timesteps is still being absorbed as an untyped extra"
+        with pytest.raises(
+            ValidationError,
+            match=r"`training\.diffusion\.num_timesteps` was renamed to `training\.diffusion\.timesteps`",
+        ):
+            DiffusionTrainingConfigSchema(num_timesteps=250)
 
     def test_the_canonical_spelling_still_works(self) -> None:
         from spectramr.config.schemas.training.base import DiffusionTrainingConfigSchema
 
         assert DiffusionTrainingConfigSchema(timesteps=250).timesteps == 250
-
-    def test_two_spellings_that_disagree_raise(self) -> None:
-        """A fold must not silently pick a winner."""
-        import pytest
-
-        from spectramr.config.schemas.training.base import DiffusionTrainingConfigSchema
-
-        with pytest.raises(Exception, match="disagree"):
-            DiffusionTrainingConfigSchema(timesteps=250, num_timesteps=500)
-
-    def test_two_spellings_that_agree_are_accepted(self) -> None:
-        from spectramr.config.schemas.training.base import DiffusionTrainingConfigSchema
-
-        config = DiffusionTrainingConfigSchema(timesteps=250, num_timesteps=250)
-        assert config.timesteps == 250
 
     def test_a_mount_that_does_not_own_its_legacy_key_raises(self) -> None:
         """The constraint is enforced, not documented.
@@ -2518,7 +2452,17 @@ class TestNestedMount:
         """
         from spectramr.config.schemas.renames import folded_input_paths
 
-        assert folded_input_paths("training.diffusion")["num_timesteps"] == ("timesteps",)
+        table = {
+            "training.diffusion.num_timesteps": RenameRecord(
+                legacy="training.diffusion.num_timesteps",
+                canonical="training.diffusion.timesteps",
+                since="x",
+                reason="y",
+                mount="training.diffusion",
+                posture="fold",
+            )
+        }
+        assert folded_input_paths("training.diffusion", table)["num_timesteps"] == ("timesteps",)
 
 
 def test_enable_validation_augmentation_is_refused_at_load() -> None:
@@ -2527,3 +2471,90 @@ def test_enable_validation_augmentation_is_refused_at_load() -> None:
 
     with pytest.raises(ValueError, match="enable_validation_augmentation"):
         ValidationConfigSchema(enable_validation_augmentation=False)
+
+
+_MOUNTED_TRAINING_SUBBLOCK_RECORDS = sorted(
+    (rec.legacy, rec.canonical)
+    for rec in RENAMES.values()
+    if rec.mount is not None
+    and rec.mount.startswith("training.")
+    and rec.mount != "training.diffusion"
+    and rec.legacy_key in {"lambda_l1", "lambda_recon"}
+)
+
+
+class TestEveryRecordIsServedAtItsOwnDepth:
+    def test_every_legacy_path_sits_one_component_below_its_mount(self) -> None:
+        offenders = []
+        for rec in RENAMES.values():
+            mount = rec.mount_path
+            parent = "" if mount == ROOT else mount
+            expected = rec.legacy_key if not parent else f"{parent}.{rec.legacy_key}"
+            if rec.legacy != expected:
+                offenders.append((rec.legacy, mount))
+        assert not offenders, f"records served one level too high: {offenders}"
+
+    def test_no_two_records_share_a_mount_and_a_leaf(self) -> None:
+        seen: dict[tuple[str, str], str] = {}
+        clashes = []
+        for rec in RENAMES.values():
+            key = (rec.mount_path, rec.legacy_key)
+            if key in seen:
+                clashes.append((key, seen[key], rec.legacy))
+            seen[key] = rec.legacy
+        assert not clashes, f"records collide on (mount, leaf): {clashes}"
+
+    def test_the_fifteen_sub_block_records_are_present(self) -> None:
+        assert len(_MOUNTED_TRAINING_SUBBLOCK_RECORDS) == 15
+
+    @pytest.mark.parametrize(("legacy", "canonical"), _MOUNTED_TRAINING_SUBBLOCK_RECORDS)
+    def test_the_retired_key_is_refused_under_its_own_sub_block(
+        self, legacy: str, canonical: str
+    ) -> None:
+        from spectramr.config.schemas.training.base import TrainingStrategyConfigSchema
+
+        _, sub, leaf = legacy.split(".")
+        with pytest.raises(ValidationError) as excinfo:
+            TrainingStrategyConfigSchema.model_validate({sub: {leaf: 1.0}})
+        message = str(excinfo.value)
+        assert f"`{legacy}` was renamed to `{canonical}`" in message
+        assert "Extra inputs are not permitted" not in message
+
+
+_WAVE2_PROMOTED = (
+    "data.contrasts", "data.data_range", "data.holdout_site", "data.kspace_percentile",
+    "data.log_scaling", "data.log_scaling_center_fraction", "data.normalization_kwargs",
+    "data.normalize_kspace", "data.single_contrast", "logging.enable_experiment_tracking",
+    "logging.log_to_console", "logging.log_to_file", "logging.notes", "logging.run_name",
+    "logging.tags", "optimization.compile_backend", "optimization.compile_mode",
+    "optimization.compile_model", "optimization.enable_gradient_clipping",
+    "optimization.generator_learning_rate", "optimization.gradient_accumulation_steps",
+    "optimization.gradient_clip_method",
+    "optimization.memory_safety_margin", "optimization.optimizer_kwargs",
+    "validation.frequency_epochs", "validation.num_samples",
+)
+
+
+@pytest.mark.parametrize("legacy", _WAVE2_PROMOTED)
+def test_wave2_records_are_promoted_to_raise(legacy: str) -> None:
+    """Drained in configs and Python on 2026-11-26; a fold would hide a regression."""
+    assert RENAMES[legacy].posture == "raise"
+
+
+def test_a_promoted_spelling_is_refused_at_load_naming_the_canonical_key() -> None:
+    """PLANTED: `logging.run_name` folded silently until wave 2; now it raises."""
+    from pydantic import ValidationError
+
+    from spectramr.config.schemas.logging import LoggingConfigSchema
+
+    with pytest.raises(ValidationError, match=r"logging\.identity\.run"):
+        LoggingConfigSchema.model_validate({"run_name": "x"})
+
+
+@pytest.mark.parametrize(
+    "legacy",
+    ["data.paired_manifest_path", "optimization.beta1", "optimization.beta2", "optimization.eps"],
+)
+def test_wave3_records_are_promoted_to_raise(legacy: str) -> None:
+    """Promoted once their last test inputs moved to canonical paths (2026-11-27)."""
+    assert RENAMES[legacy].posture == "raise"

@@ -26,17 +26,9 @@ class DiffusionKAN(Diffusion):
     """
 
     def __init__(self, *args, **kwargs):
-        """__init__."""
         super().__init__(*args, **kwargs)
 
     def _to_complex(self, x):
-        """_to_complex.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-        """
         if torch.is_complex(x):
             return x
         if x.shape[1] == 2:
@@ -44,14 +36,6 @@ class DiffusionKAN(Diffusion):
         return x
 
     def _from_complex(self, x_c, original_shape):
-        """_from_complex.
-
-        Args:
-            x_c (Any): Description.
-            original_shape (Any): Description.
-        Returns:
-            Any: Description.
-        """
         if len(original_shape) == 4 and original_shape[1] == 2 and not torch.is_complex(x_c):
             # Already real? check calling context.
             # If x_c is complex
@@ -107,7 +91,6 @@ class ColdDiffusionKAN(ColdDiffusion):
     """
 
     def __init__(self, *args, **kwargs):
-        """__init__."""
         super().__init__(*args, **kwargs)
         # Cold Diffusion logic is different (deterministic degradation),
         # so noise injection might not be the primary mechanism.
@@ -135,12 +118,6 @@ class ComplexKanBlock(nn.Module):
     """
 
     def __init__(self, in_features, out_features, **kwargs):
-        """__init__.
-
-        Args:
-            in_features (Any): Description.
-            out_features (Any): Description.
-        """
         super().__init__()
         # Use FastKANConv2DLayer as the learnable function
         # Using kernel_size=3, padding=1 for spatial preservation
@@ -156,25 +133,6 @@ class ComplexKanBlock(nn.Module):
         # The prompt implies (B, 2, H, W) or similar.
         # If input has more channels (e.g. 64), we split them.
 
-        """forward.
-
-        Args:
-            x_complex (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for ComplexKanBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x_complex (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         C = x_complex.shape[1]
         half_c = C // 2
 

@@ -13,6 +13,8 @@ from spectramr.infrastructure.physics.degradations.catalogue.flow import (
     flow_ghosts_2d,
     flow_voids,
     flow_voids_2d,
+)
+from spectramr.infrastructure.physics.degradations.catalogue.native_volume import (
     inflow_enhancement,
 )
 from spectramr.infrastructure.physics.degradations.declarations import BOTH, MAG

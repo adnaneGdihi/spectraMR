@@ -8,7 +8,7 @@ TRELLIS-specific configurations have been extracted to trellis.py for clarity.
 
 from typing import Any
 
-from pydantic import BaseModel, Field, ValidationInfo, field_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 
 from spectramr.config.validation_constants import (
     VALID_INPUT_TYPES,
@@ -17,15 +17,40 @@ from spectramr.config.validation_constants import (
 
 from .base import EncoderDecoderDefinitionSchema
 from .conditioning import ConditioningConfig
+from .initialization import InitializationConfigSchema
+from .model_type_validation import validate_model_type as _validate_model_type
+from .renames import reject_renamed_keys
 from .trellis import TrellisConfigSchema, TrellisVAEConfigSchema
+from .warm_start import WarmStartConfigSchema
 
 __all__ = [
     "ConditioningConfig",
+    "InitializationConfigSchema",
     "ModelComponentSchema",
     "ModelConfigSchema",
     "TrellisConfigSchema",
     "TrellisVAEConfigSchema",
+    "WarmStartConfigSchema",
+    "COIL_AGNOSTIC_BACKBONES",
+    "is_coil_agnostic_backbone",
+    "is_kspace_cold_diffusion",
 ]
+
+
+def is_kspace_cold_diffusion(model_type: object) -> bool:
+    """Whether ``model.model_type`` names a k-space cold-diffusion model (the strategy's test)."""
+    return "kspace_cold_diffusion" in str(model_type or "").lower()
+
+
+#: ``backbone_type`` values that run on any even coil-image width with one parameter tree.
+#: The one owner: the backbone registration reads it, and the load-time refusal of coil
+#: dropout / ``eval_keep`` reads it without importing ``spectramr.models``.
+COIL_AGNOSTIC_BACKBONES: frozenset[str] = frozenset({"sense_combined_unet"})
+
+
+def is_coil_agnostic_backbone(backbone_type: object) -> bool:
+    """Whether ``model_kwargs.backbone_type`` names a coil-agnostic backbone; absent is not."""
+    return backbone_type in COIL_AGNOSTIC_BACKBONES
 
 
 class ModelComponentSchema(BaseModel):
@@ -69,6 +94,11 @@ class ModelConfigSchema(BaseModel):
         "frozen": True,
     }
 
+    # The block is extra="ignore", so a removed key (removals.py) is refused here by name.
+    _reject_renamed = model_validator(mode="before")(
+        classmethod(reject_renamed_keys("model"))  # type: ignore[arg-type]
+    )
+
     in_channels: int = Field(default=1, gt=0)
     out_channels: int = Field(default=1, gt=0)
     base_channels: int = Field(default=64, gt=0, description="Base channel count")
@@ -108,8 +138,25 @@ class ModelConfigSchema(BaseModel):
         "training.multi.stages.*.checkpoint_path): it loads weights only, not "
         "optimizer/scheduler state.",
     )
+    allow_frozen_physics_override: bool = Field(
+        default=False,
+        description="Let this run train physics parameters (data-consistency layers) its "
+        "warm-start parent froze. The default refuses the checkpoint write on any change; the "
+        "override is per run, never inherited, and the changed names are stamped under "
+        "lifecycle.unfreeze in the manifest.",
+    )
+    warm_start: WarmStartConfigSchema | None = Field(
+        default=None,
+        description="Stage-1 autoencoder and pretrained-backbone checkpoints ModelBuilder "
+        "loads into the built generator (train path only).",
+    )
 
-    z_dim: int = Field(default=256, gt=0)
+    latent_dim: int | None = Field(
+        default=None,
+        gt=0,
+        description="Latent width forwarded to a constructor that names latent_dim; None pushes nothing, "
+        "so every constructor keeps its own default.",
+    )
     kan_type: str = Field(default="BSpline")
     wavelet_type: str | None = Field(
         default=None,
@@ -126,6 +173,11 @@ class ModelConfigSchema(BaseModel):
         description="Adaptive conditioning: which condition sources (severity, "
         "diffusion time, acquisition, contrast, motion pose) the model adapts to.",
     )
+    initialization: InitializationConfigSchema = Field(
+        default_factory=InitializationConfigSchema,
+        description="Weight initialisation applied to the generator after construction, "
+        "before any checkpoint load. 'default' keeps every module's own initialisation.",
+    )
     trellis_vae: TrellisVAEConfigSchema | None = Field(default=None)
     generator_component: ModelComponentSchema | None = Field(default=None)
     discriminator_component: ModelComponentSchema | None = Field(
@@ -135,35 +187,6 @@ class ModelConfigSchema(BaseModel):
     decoder_component: ModelComponentSchema | None = Field(default=None)
     architecture: str | EncoderDecoderDefinitionSchema | None = Field(
         default=None,
-    )
-
-    # Weight initialization
-    weight_init_type: str = Field(
-        default="he_normal",
-        description="Weight initialization strategy: he_normal, he_uniform, xavier_normal, xavier_uniform, orthogonal, normal",
-    )
-    weight_init_gain: float = Field(
-        default=1.0,
-        ge=0.0,
-        description="Gain parameter for Xavier/orthogonal initialization",
-    )
-    weight_init_activation: str = Field(
-        default="relu",
-        description="Activation function for He initialization: relu, leaky_relu, tanh, sigmoid",
-    )
-    apply_weight_init: bool = Field(
-        default=True,
-        description="Apply weight initialization to model",
-    )
-
-    # Diffusion wrappers
-    denoising_model: dict[str, Any] | None = Field(
-        default=None,
-        description="Configuration for denoising model inside diffusion wrapper",
-    )
-    base_diffusion_config: dict[str, Any] | None = Field(
-        default=None,
-        description="Base configuration for diffusion process",
     )
 
     # ==================== PHASE 5 ARCHITECTURE ENHANCEMENTS ====================
@@ -186,68 +209,39 @@ class ModelConfigSchema(BaseModel):
     @field_validator("model_type")
     @classmethod
     def validate_model_type(cls, value: str) -> str:
-        """Validate ``model_type`` against the live MODEL_REGISTRY.
+        """Validate ``model_type`` against the live MODEL_REGISTRY (see the shared check)."""
+        return _validate_model_type(value)
 
-        The registry is the only authority here (#978). There used to be a
-        second one: a fallback onto the static ``VALID_MODEL_TYPES`` whitelist,
-        documented as covering "the bootstrap window before
-        ``populate_model_registry()`` runs". Two measurements retired it.
+    @model_validator(mode="after")
+    def _one_initialisation_owner(self) -> "ModelConfigSchema":
+        if self.initialization.scheme != "default" and "weight_init" in self.model_kwargs:
+            raise ValueError(
+                "two owners of weight initialisation: model.model_kwargs.weight_init (read by "
+                "the generator's constructor) and model.initialization.scheme; declare one"
+            )
+        return self
 
-        **It could not fire on the real load path.** ``TrainingSettings.
-        from_yaml`` calls ``populate_model_registry()`` unconditionally
-        whenever ``model_type`` is present, *before* these validators run
-        (``config/settings.py``, step 1) — and its own comment explains why
-        that call must not be gated on the registry looking empty. Measured:
-        ``MODEL_REGISTRY`` is 0 on a bare import and 590 by the time this
-        validator sees a value.
+    @model_validator(mode="after")
+    def _override_needs_a_parent(self) -> "ModelConfigSchema":
+        if self.allow_frozen_physics_override and not self.checkpoint_path:
+            raise ValueError("model.allow_frozen_physics_override needs model.checkpoint_path (the parent)")
+        return self
 
-        **Where it could fire — direct ``ModelConfigSchema(...)`` construction
-        with an unpopulated registry — it gave the wrong answer.** The
-        whitelist is a strict *subset* of the registry (460 vs 590, with 0
-        advertised-but-unregistered), so it never accepted anything the
-        registry would have rejected; it only rejected 130 names that are
-        legitimately registered. The old docstring called it "a permissive
-        lower bound". It was a restrictive upper bound, in the only window
-        where it applied.
-
-        So this populates instead of falling back. ``populate_model_registry``
-        is idempotent and its discovery walk is cached, making it a no-op on
-        the ``from_yaml`` path where the loader has already run it.
-
-        ``VALID_MODEL_TYPES`` itself is **not** dead and is deliberately left
-        alone: it is the advertised-surface contract, enforced by
-        ``scripts/audit/framework_coverage_audit.py`` and six test modules
-        (every advertised name must resolve, rejected names must never appear,
-        every wired alias must be advertised). What was dead was this branch.
-        """
-        from spectramr.models.init_registry import (
-            populate_model_registry,
-        )
-        from spectramr.models.registry import MODEL_REGISTRY
-
-        # Not gated on emptiness, for the reason config/settings.py records at
-        # its own call site: eager ``@register_model`` import side-effects leave
-        # the registry PARTIALLY populated, so an emptiness check would skip the
-        # walk and silently drop the walk-only models and every alias.
-        populate_model_registry()
-        if value in MODEL_REGISTRY:
-            return value
-        raise ValueError(
-            f"model_type {value!r} not found in MODEL_REGISTRY "
-            f"({len(MODEL_REGISTRY)} entries). Add an @register_model "
-            f"decorator or update src/models/init_registry.py."
-        )
+    @model_validator(mode="after")
+    def _no_legacy_held_out_grid(self) -> "ModelConfigSchema":
+        twin = self.model_kwargs.get("digital_twin_kwargs")
+        if isinstance(twin, dict) and "held_out_severity_grid" in twin:
+            raise ValueError(
+                "`model.model_kwargs.digital_twin_kwargs.held_out_severity_grid` was retired "
+                "(2026-11-19): nothing reads it. Declare acceleration rungs at "
+                "`validation.gates.held_out_accelerations` (diffusion) or severity multipliers "
+                "at `validation.gates.held_out_severity_grid`, with held_out_severity_eval: true."
+            )
+        return self
 
     @field_validator("kan_type")
     @classmethod
     def validate_kan_type(cls, value: str) -> str:
-        """validate_kan_type.
-
-        Args:
-            value (str): Description.
-        Returns:
-            str: Description.
-        """
         if value not in VALID_KAN_TYPES:
             raise ValueError(f"kan_type must be one of {VALID_KAN_TYPES}")
         return value
@@ -255,13 +249,6 @@ class ModelConfigSchema(BaseModel):
     @field_validator("input_type")
     @classmethod
     def validate_input_type(cls, value: str) -> str:
-        """validate_input_type.
-
-        Args:
-            value (str): Description.
-        Returns:
-            str: Description.
-        """
         if value not in VALID_INPUT_TYPES:
             raise ValueError(f"input_type must be one of {VALID_INPUT_TYPES}")
         return value
@@ -273,14 +260,6 @@ class ModelConfigSchema(BaseModel):
         value: TrellisVAEConfigSchema | None,
         info: ValidationInfo,
     ) -> TrellisVAEConfigSchema | None:
-        """ensure_trellis_vae_config.
-
-        Args:
-            value (Optional[TrellisVAEConfigSchema]): Description.
-            info (ValidationInfo): Description.
-        Returns:
-            Optional[TrellisVAEConfigSchema]: Description.
-        """
         data = getattr(info, "data", {}) or {}
         model_type = data.get("model_type")
         if (

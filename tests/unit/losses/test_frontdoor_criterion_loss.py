@@ -36,9 +36,8 @@ class TestRegistration:
         loss = create_loss("frontdoor_criterion")
         assert isinstance(loss, FrontdoorCriterionLoss)
 
-    def test_aliases_resolve(self) -> None:
-        for alias in ("front_door_adjustment", "pearl_frontdoor", "frontdoor_federated_loss"):
-            assert isinstance(create_loss(alias), FrontdoorCriterionLoss)
+    def test_registry_lookup(self) -> None:
+        assert isinstance(create_loss("frontdoor_criterion"), FrontdoorCriterionLoss)
 
     def test_domain_is_image(self) -> None:
         meta = LossRegistry._loss_domains["frontdoor_criterion"]

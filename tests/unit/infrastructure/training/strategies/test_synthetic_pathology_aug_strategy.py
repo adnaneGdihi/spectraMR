@@ -310,3 +310,21 @@ def test_head_builder_raises_without_optimizer() -> None:
     strat.env = SimpleNamespace(opt_g=None)
     with pytest.raises(RuntimeError, match="opt_g"):
         strat._build_lesion_head()
+
+
+def test_lesion_is_composited_onto_the_prepared_tensors_not_the_raw_batch(monkeypatch) -> None:
+    """A TrainingBatch carries RAW tensors; the model must see the prepared ones plus the lesion."""
+    from spectramr.data.batch_types import BatchAdapter
+
+    strat, _gen = _make_strategy()
+    raw = torch.randn(2, 1, 16, 16)
+    prepared_in, prepared_tgt = raw * 10.0, raw * -3.0
+    batch = BatchAdapter.from_dict({"input": raw, "target": raw.clone()})
+    _patch_parent(monkeypatch)(strat._test_parent_impl)
+    strat._compute_losses_impl(
+        input_batch=prepared_in, target_batch=prepared_tgt, epoch=0, batch=batch
+    )
+    seen_in, seen_tgt = strat._seen
+    torch.testing.assert_close(seen_in - prepared_in, seen_tgt - prepared_tgt)
+    assert (seen_in - prepared_in).abs().amax() > 0.1
+    assert torch.equal(batch.input, raw), "the raw batch must stay untouched"

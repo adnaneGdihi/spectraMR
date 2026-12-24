@@ -91,21 +91,7 @@ class VelocityField(nn.Module):
             x: [B, D] state at time t
 
         Returns:
-            v: [B, D] velocity at (x, t)
-
-        forward method for VelocityField.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            t (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            v: [B, D] velocity at (x, t)"""
         # Time embedding
         t_emb = self._time_embedding(t, x.device)  # [1, time_embed_dim]
         t_emb = self.time_mlp(t_emb)  # [1, hidden_dim]
@@ -131,13 +117,6 @@ class ConvVelocityField(nn.Module):
         hidden_channels: int = 64,
         time_embed_dim: int = 128,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            hidden_channels (int): Description.
-            time_embed_dim (int): Description.
-        """
         super().__init__()
 
         self.time_embed_dim = time_embed_dim
@@ -185,21 +164,7 @@ class ConvVelocityField(nn.Module):
             x: [B, C, H, W] image state
 
         Returns:
-            v: [B, C, H, W] velocity field
-
-        forward method for ConvVelocityField.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            t (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            v: [B, C, H, W] velocity field"""
         B, C, H, W = x.shape
 
         # Time embedding
@@ -257,22 +222,7 @@ class PhysicsInformedCost(nn.Module):
             measurements: [B, ...] measured data (e.g., undersampled k-space)
 
         Returns:
-            cost: [B] transport cost per sample
-
-        forward method for PhysicsInformedCost.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            source (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            measurements (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            cost: [B] transport cost per sample"""
         # Wasserstein term: transport distance
         wasserstein = torch.sum((source - target) ** 2, dim=tuple(range(1, source.dim())))
 
@@ -293,37 +243,11 @@ class ODEFunc(nn.Module):
     """Wrapper for velocity field to work with torchdiffeq."""
 
     def __init__(self, velocity_field: nn.Module):
-        """__init__.
-
-        Args:
-            velocity_field (nn.Module): Description.
-        """
         super().__init__()
         self.velocity_field = velocity_field
         self.nfe = 0  # Number of function evaluations
 
     def forward(self, t: Tensor, x: Tensor) -> Tensor:
-        """forward.
-
-        Args:
-            t (Tensor): Description.
-            x (Tensor): Description.
-        Returns:
-            Tensor: Description.
-
-        forward method for ODEFunc.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            t (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         self.nfe += 1
         return self.velocity_field(t, x)
 
@@ -454,22 +378,7 @@ class KIDOTTransport(nn.Module):
             measurements: [B, ...] measured data for physics consistency
 
         Returns:
-            Dictionary with transported image and losses
-
-        forward method for KIDOTTransport.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            source (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            target_gt (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            measurements (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            dict: Dictionary containing tensor outputs.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Dictionary with transported image and losses"""
         # Transport
         transported, trajectory = self.transport(source, return_trajectory=True)
 

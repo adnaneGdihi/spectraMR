@@ -25,19 +25,20 @@ recorruption at the wrong level (about 20x on M4Raw), so an absent scale raises.
 The null-space split needs no scale: it is linear and its whitener needs only
 the shape of :math:`\Sigma`.
 
-**Randomness.** Draws come from dedicated generators, so turning the knob on
-does not shift the training RNG stream. A call carrying the validation batch
-index reseeds them from ``(run.seed, index)``, so every epoch scores batch ``i``
-under the same recorruptions; ``pred_alt`` passes no index and continues the
-stream, so its draws are independent of the prediction's (identical draws would
-cancel out of ``rep_variance``).
+**Randomness.** Draws come from one CPU generator per sample, seeded by the sample's own
+``(file_id, slice_index)`` (SeedPlan stream ``validation_draw``, component ``r2r_recorrupt``), so a
+slice is recorrupted identically at any validation batch size and every epoch, and turning the
+knob on does not shift the training RNG stream. A call carrying the validation batch index
+restarts those streams; ``pred_alt`` passes no index and continues them, so its draws are
+independent of the prediction's (identical draws would cancel out of ``rep_variance``).
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 import torch
@@ -47,9 +48,12 @@ from spectramr.core.metrics.coil_manifold import (
     as_interleaved,
     require_complex_maps,
 )
-from spectramr.data.batch_types import align_scale_to_batch, read_batch_field
 
-from .validation_context import coil_maps, fold_depth, unfold_depth
+from ..rng_streams import stacked_sample_draws, validation_sample_generators
+from ..robust_ssdu import host_to
+from .recorrupted_covariance import _batch_covariance, _raw_covariance_and_scale, _support
+from .validation_context import fold_depth, unfold_depth
+from .validation_measurement import coil_maps
 
 logger = logging.getLogger(__name__)
 
@@ -155,44 +159,26 @@ _OTHER_MODES_STRENGTH = {
 
 
 def draw_r2r_noise(
-    chol: torch.Tensor, shape: tuple[int, ...], generator: torch.Generator
+    chol: torch.Tensor,
+    shape: tuple[int, ...],
+    generator: torch.Generator | None = None,
+    sample_generators: Sequence[torch.Generator] | None = None,
 ) -> torch.Tensor:
-    """``z = L w`` with ``w`` circular white, per sample: ``(B, C, C)`` x ``(B, C, H, W)``."""
+    """``z = L w`` with ``w`` circular white, per sample: ``(B, C, C)`` x ``(B, C, H, W)``.
+
+    ``sample_generators`` (one CPU generator per sample, no ``generator``) keys each sample's
+    white draw to its own stream; the rows are drawn on the host and copied once.
+    """
     b, c, h, w = shape
-    real = torch.randn((b, c, h * w), generator=generator, device=chol.device, dtype=torch.float64)
-    imag = torch.randn((b, c, h * w), generator=generator, device=chol.device, dtype=torch.float64)
+    if sample_generators is not None:
+        draw = partial(torch.randn, dtype=torch.float64)
+        pair = stacked_sample_draws(draw, sample_generators, b, (2, c, h * w), generator)
+        real, imag = host_to(pair, chol.device).unbind(0)
+    else:
+        real = torch.randn((b, c, h * w), generator=generator, device=chol.device, dtype=torch.float64)
+        imag = torch.randn((b, c, h * w), generator=generator, device=chol.device, dtype=torch.float64)
     white = torch.complex(real, imag) / (2.0**0.5)
     return (chol @ white).reshape(b, c, h, w)
-
-
-def _support(kspace: torch.Tensor) -> torch.Tensor:
-    """``(B, 1, 1, W)`` bool: the phase-encode columns each sample acquired."""
-    return (kspace.abs().sum(dim=(1, 2)) > 0)[:, None, None, :]
-
-
-def _batch_covariance(batch_data: Any, source: str | None, like: torch.Tensor) -> torch.Tensor:
-    """``(B, C, C)`` complex128 Sigma_n in raw units, from the arm's declared source."""
-    from spectramr.infrastructure.physics.m4raw_noise import single_repetition_covariance
-
-    b, c = like.shape[0], like.shape[1]
-    if source in (None, "none", "committed"):
-        cov = single_repetition_covariance(device=like.device, dtype=torch.complex128)
-        if cov.shape[-1] != c:
-            raise ValueError(
-                f"the committed covariance describes {cov.shape[-1]} coils, the input {c}."
-            )
-        return cov.expand(b, c, c)
-    cov = read_batch_field(batch_data, "noise_covariance")
-    if not isinstance(cov, torch.Tensor):
-        raise ValueError(
-            f"recorrupted inference draws from the scan's own Sigma_n ({source}) and the "
-            "validation batch carries no `noise_covariance`; the M4Raw loader publishes it "
-            "on the validation split of a self-calibrated arm."
-        )
-    cov = cov.to(device=like.device, dtype=torch.complex128).reshape(-1, c, c)
-    if cov.shape[0] != b:
-        cov = cov.repeat_interleave(b // cov.shape[0], dim=0)
-    return cov
 
 
 class RecorruptedInference:
@@ -200,50 +186,34 @@ class RecorruptedInference:
 
     def __init__(self, spec: RecorruptionSpec) -> None:
         self.spec = spec
-        self._generators: dict[str, torch.Generator] = {}
-        self._batch_key: int | None = None
+        self._streams: list[torch.Generator] | None = None
 
-    def _reseed_for(self, batch_key: int | None) -> None:
-        """Restart every stream at ``(run.seed, batch_key)``; ``None`` continues."""
-        if batch_key is None:
-            return
-        self._batch_key = int(batch_key)
-        for generator in self._generators.values():
-            generator.manual_seed(self._seed())
+    def _sample_streams(
+        self, batch_data: Any, rows: int, batch_key: int | None
+    ) -> list[torch.Generator]:
+        """One generator per row keyed by its ``(file_id, slice_index)``; ``batch_key=None`` continues."""
+        if batch_key is not None or self._streams is None or len(self._streams) != rows:
+            self._streams = validation_sample_generators("r2r_recorrupt", batch_data, rows)
+        return self._streams
 
-    def _generator(self, device: torch.device) -> torch.Generator:
-        key = str(device)
-        if key not in self._generators:
-            self._generators[key] = torch.Generator(device=device).manual_seed(self._seed())
-        return self._generators[key]
-
-    def _seed(self) -> int:
-        if self._batch_key is None:
-            return self.spec.seed
-        return self.spec.seed * 1_000_003 + self._batch_key
-
-    def _r2r(self, input_batch: torch.Tensor, batch_data: Any) -> Callable[[], torch.Tensor]:
+    def _r2r(
+        self, input_batch: torch.Tensor, batch_data: Any, streams: list[torch.Generator]
+    ) -> Callable[[], torch.Tensor]:
         y = as_complex_coils(input_batch, name="input")
-        scale = read_batch_field(batch_data, "kspace_scale")
-        if scale is None:
-            raise ValueError(
-                "recorrupted inference needs the per-sample `kspace_scale` to bring the raw-"
-                "unit Sigma_n to the normalized input; the batch carries none."
-            )
-        scale = align_scale_to_batch(scale, y.shape[0], field="kspace_scale", device=y.device)
-        cov = _batch_covariance(batch_data, self.spec.covariance_source, y)
+        cov, scale = _raw_covariance_and_scale(batch_data, self.spec.covariance_source, y)
         chol = torch.linalg.cholesky(cov) / scale.reshape(-1, 1, 1).to(torch.float64)
         support = _support(y)
         alpha = float(self.spec.alpha or 1.0)
-        generator = self._generator(y.device)
 
         def recorrupt() -> torch.Tensor:
-            z = draw_r2r_noise(chol, tuple(y.shape), generator).to(y.dtype)
+            z = draw_r2r_noise(chol, tuple(y.shape), sample_generators=streams).to(y.dtype)
             return as_interleaved(y + alpha * z * support)
 
         return recorrupt
 
-    def _nullspace(self, input_batch: torch.Tensor, batch_data: Any) -> Callable[[], torch.Tensor]:
+    def _nullspace(
+        self, input_batch: torch.Tensor, batch_data: Any, streams: list[torch.Generator]
+    ) -> Callable[[], torch.Tensor]:
         from spectramr.infrastructure.physics.coil_split_r2r import (
             prepare_coil_split,
             split_kspace_prepared,
@@ -257,39 +227,29 @@ class RecorruptedInference:
         maps = require_complex_maps(maps, y, metric="recorrupted_inference")
         support = _support(y)
         coils = y.shape[1]
-        # One whitener for the batch, except a self-calibrated one, which is per
-        # scan and so per sample; the split takes one whitener per call.
+        # The null direction is drawn per sample from its own stream, so the split is prepared per
+        # sample (a loop over the batch, not over the J draws); the whitener is shared unless it is
+        # self-calibrated, which is per scan.
         if self.spec.whitening == "none":
-            whiteners = [whitener(None, coils)]
+            shared = whitener(None, coils)
         elif self.spec.whitening == "committed":
-            whiteners = [whitener(single_repetition_covariance(), coils)]
+            shared = whitener(single_repetition_covariance(), coils)
         else:
             cov = _batch_covariance(batch_data, self.spec.whitening, y)
-            whiteners = [whitener(cov[b], coils) for b in range(y.shape[0])]
-        if "cpu" not in self._generators:
-            self._generators["cpu"] = torch.Generator().manual_seed(self._seed())
-        generator = self._generators["cpu"]
+            shared = None
+        whiteners = [shared if shared is not None else whitener(cov[b], coils) for b in range(y.shape[0])]
         angle = float(self.spec.angle_deg or 45.0)
 
         # Everything but the draw of v is fixed per slice; compute it once for all J samples.
         images = ifft2c(y)
-        prepared = (
-            [
-                prepare_coil_split(images[b : b + 1], maps[b : b + 1], whitening=w)
-                for b, w in enumerate(whiteners)
-            ]
-            if len(whiteners) > 1
-            else [prepare_coil_split(images, maps, whitening=whiteners[0])]
-        )
+        prepared = [
+            prepare_coil_split(images[b : b + 1], maps[b : b + 1], whitening=w)
+            for b, w in enumerate(whiteners)
+        ]
 
         def recorrupt() -> torch.Tensor:
-            if len(prepared) == 1:
-                first = split_kspace_prepared(
-                    prepared[0], support, angle_deg=angle, generator=generator
-                )
-                return as_interleaved(first)
             halves = [
-                split_kspace_prepared(p, support[b : b + 1], angle_deg=angle, generator=generator)
+                split_kspace_prepared(p, support[b : b + 1], angle_deg=angle, generator=streams[b])
                 for b, p in enumerate(prepared)
             ]
             return as_interleaved(torch.cat(halves, dim=0))
@@ -306,16 +266,15 @@ class RecorruptedInference:
     ) -> torch.Tensor:
         """``mean_j forward(recorrupt_j(input_batch))``, J forwards run sequentially.
 
-        ``batch_key`` (the validation batch index) reseeds the draws; ``None``
-        continues the current stream.
+        ``batch_key`` (the validation batch index) restarts every sample's stream; ``None``
+        continues them.
         """
-        self._reseed_for(batch_key)
         build = self._r2r if self.spec.target_mode == "r2r" else self._nullspace
         # The loop may hand over the TorchIO (B, C, H, W, D) layout; the draw is
         # a per-slice coil operation, so depth folds into the batch and unfolds
         # again before the forward, which expects the layout it was given.
         four_d, layout = fold_depth(input_batch)
-        recorrupt = build(four_d, batch_data)
+        recorrupt = build(four_d, batch_data, self._sample_streams(batch_data, four_d.shape[0], batch_key))
         total: torch.Tensor | None = None
         for _ in range(self.spec.samples):
             out = forward(unfold_depth(recorrupt(), layout).to(input_batch.dtype))

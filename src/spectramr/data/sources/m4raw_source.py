@@ -13,7 +13,7 @@ cache exists) the tissue tiers -- never ``path:*`` or ``control:*``.
 The reference is the NEX pseudo-GT
 ----------------------------------
 Multi-repetition complex k-space averaging (Macovski 1996) gives the full sqrt(N)
-SNR boost, and :func:`~spectramr.data.datasets.pseudo_gt_reference.synthesize_pseudo_gt`
+SNR boost, and :func:`~spectramr.data.pseudo_gt_reference.synthesize_pseudo_gt`
 is the SSOT for it. This source wraps it rather than re-deriving a reference --
 sim2rank grades every metric against this image, so a second, subtly different
 reference implementation would silently change what "correct" means.
@@ -26,13 +26,15 @@ from pathlib import Path
 
 import torch
 
-from spectramr.data.datasets.contrast_grid import contrast_label
-from spectramr.data.datasets.m4raw_repetition_groups import discover_repetition_groups
+from spectramr.data.index.contrast_grid import contrast_label
+from spectramr.data.index.m4raw_identity import path_group_key
+from spectramr.data.index.m4raw_repetition_groups import discover_repetition_groups
+from spectramr.data.pseudo_gt_reference import synthesize_pseudo_gt
 from spectramr.data.regions.mask_cache import RegionMaskCache
 from spectramr.data.regions.region_registry import REGION_SPECS, RegionTier
 from spectramr.data.sources.sim2rank_source import Sim2RankSlice
 from spectramr.infrastructure.physics.fft_ops import fft2c
-from spectramr.data.datasets.pseudo_gt_reference import synthesize_pseudo_gt
+from spectramr.infrastructure.physics.m4raw_pseudo_gt import NEX_REDUCTION
 
 __all__ = ["M4RawSource"]
 
@@ -55,13 +57,17 @@ class M4RawSource:
         self.slices_per_volume = slices_per_volume
         self._region_cache = region_cache
 
+        # Singletons are requested so the refusal below owns the error message.
         groups = discover_repetition_groups(
-            self.data_root, max_subjects=max_subjects, max_contrasts=max_contrasts
+            self.data_root,
+            max_subjects=max_subjects,
+            max_contrasts=max_contrasts,
+            allow_singletons=True,
         )
 
-        # discover_repetition_groups() falls back to SINGLETON groups when it finds
-        # no multi-rep ones. A 1-rep "pseudo-GT" is just the noisy acquisition
-        # itself: there is no sqrt(N) averaging, so the reference carries the same
+        # With no multi-rep groups, discovery returns SINGLETON groups. A 1-rep
+        # "pseudo-GT" is just the noisy acquisition itself: there is no sqrt(N)
+        # averaging, so the reference carries the same
         # noise as the input. Every metric would then be graded on how well it
         # tracks degradation away from a noisy image -- which is not the question,
         # and it would silently depress every full-reference metric at once. Refuse.
@@ -103,7 +109,7 @@ class M4RawSource:
         ``content_id`` is the ranker's covariate C, so an id that changed between
         runs would look like a different subject.
         """
-        return rep_paths[0].name.split(".")[0][:-2]
+        return path_group_key(rep_paths[0])
 
     @staticmethod
     def _subject_id(group_id: str) -> str:
@@ -182,6 +188,7 @@ class M4RawSource:
                         "source": self.name,
                         "reference": "nex_pseudo_gt",
                         "n_reps": len(paths),
+                        "nex_reduction": NEX_REDUCTION,
                         "normalisation": {"mode": "p99", "value": float(p99)},
                         "regions": provenance,
                     },
@@ -189,19 +196,16 @@ class M4RawSource:
 
     @staticmethod
     def _volume_depth(path: Path) -> int:
-        """Slice count, without reading a single voxel.
+        """Slice count of ``kspace`` (else the first root member), without reading a voxel."""
+        from spectramr.data.readers.headers import hdf5_rows
 
-        A shape probe, not a load. ``h5py`` is legal here because this IS the data
-        layer -- the SSOT rule forbids h5py in the layers *above* it.
-        """
-        import h5py
-
-        with h5py.File(path, "r", swmr=True) as f:
-            key = "kspace" if "kspace" in f else next(iter(f))
-            node = f[key]
-            if not isinstance(node, h5py.Dataset):
-                raise TypeError(f"{path}:{key} is a {type(node).__name__}, not a Dataset")
-            return int(node.shape[0])
+        rows = hdf5_rows(Path(path))
+        if not rows:
+            raise ValueError(f"{path} has no members to take a slice count from")
+        name, kind, shape, _ = next((r for r in rows if r[0] == "kspace"), rows[0])
+        if kind != "dataset":
+            raise TypeError(f"{path}:{name} is a Group, not a Dataset")
+        return int(shape[0])
 
     def _slice_indices(self, depth: int) -> list[int]:
         """``slices_per_volume`` absolute indices centred on the volume.

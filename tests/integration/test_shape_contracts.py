@@ -2,7 +2,7 @@ import pytest
 import torch
 
 from spectramr.config.schemas.data import DataConfigSchema
-from spectramr.data.collation.strategies import squeezing_collate
+from spectramr.data.collation.strategies import ImageCollateStrategy
 
 
 class TestShapeContracts:
@@ -15,8 +15,14 @@ class TestShapeContracts:
 
     @pytest.fixture
     def collate_fn(self):
-        """Get the squeezing collate function."""
-        return squeezing_collate
+        """The flatten_3d_to_2d collate contract, on the surviving owner."""
+        return ImageCollateStrategy(
+            padding_mode="zeros",
+            padding_value=0.0,
+            allow_variable_shapes=False,
+            squeeze_depth_dim=False,
+            flatten_3d_to_2d=True,
+        ).collate
 
     def test_2d_slice_contract(self, collate_fn):
         """
@@ -81,8 +87,15 @@ class TestShapeContracts:
             }
             batch.append(sample)
 
-        # Act
-        collated = collate_fn(batch)
+        # Act: the shared fixture flattens volumes to slices; this contract keeps them whole.
+        collate_volume = ImageCollateStrategy(
+            padding_mode="zeros",
+            padding_value=0.0,
+            allow_variable_shapes=False,
+            squeeze_depth_dim=False,
+            flatten_3d_to_2d=False,
+        ).collate
+        collated = collate_volume(batch)
 
         # Assert - K-space
         kspace_tensor = collated["kspace"]
@@ -98,15 +111,3 @@ class TestShapeContracts:
             image_tensor.ndim == 5
         ), f"Expected 5D image for 3D volume, got {image_tensor.shape}"
         assert image_tensor.shape == (batch_size, C, H, W, D)
-
-    def test_legacy_shape_migration(self):
-        """Test strict validator for patch_size migration."""
-        # Legacy case 1: img_size 2D
-        legacy_config = {"dataset_type": "kspace", "img_size": [128, 128]}
-        cfg = DataConfigSchema(**legacy_config)
-        assert cfg.sampling.patch_size == (128, 128, 1)
-
-        # Legacy case 2: target_size 3D
-        legacy_config_3d = {"dataset_type": "kspace", "target_size": [64, 64, 32]}
-        cfg_3d = DataConfigSchema(**legacy_config_3d)
-        assert cfg_3d.sampling.patch_size == (64, 64, 32)

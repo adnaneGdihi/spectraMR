@@ -26,14 +26,34 @@ Metrics
 - **eta_null** — Invented Null Energy, trust functional T2 (↓, no-reference)
 - **fabrication_excess** — Fabrication Excess :math:`\mathcal{H}_T` (↓, full-reference)
 - **null_band_energy_deficit** — unfilled fraction of the unacquired band (↓, full-reference)
+
+**Unmeasured means acquirable and not measured.** The null-band family (``nse_hall``,
+``eta_null``, ``fabrication_excess``, ``null_band_energy_deficit``) reads the complement
+:math:`\mathbf{1}-\mathbf{M}` only on the acquirable bins, the rule
+``acquired_bin_error.acquirable_bins`` applies to the per-coil target: a phase-encode line
+the scanner never wrote (M4Raw: 61 of 256) is not one the mask left out, and it is dropped
+from numerator and denominator alike. The strategy that holds the per-coil target passes the
+plane as ``context.acquirable``; without it every bin counts, as before the filter
+(see :func:`_acquirable_plane`).
+
+**Zero-filled reference values hold single-coil only.** On multi-coil data these metrics
+see SENSE-combined images, and the combine is a k-space convolution with the coil-map
+spectra: the zero-filled image carries energy on the unmeasured bins, so it does not score
+the round values a single-coil zero-filling does (deficit 1.0, ``eta_null`` 0). The exact
+reconstruction still scores 0 error. Read the ``val_zf_delta_*`` columns, model minus
+zero-filled through the same code and maps, where that bias cancels.
 """
 
 from __future__ import annotations
 
+from typing import cast
+
 import torch
 from torch import Tensor
 
+from spectramr.core.metrics.batch_memo import memo
 from spectramr.core.metrics.context import MetricContext, resolve_context
+from spectramr.core.metrics.dc_residual import dc_residual_sums, residual_ratio
 from spectramr.core.metrics.registry import register_metric
 
 NAN = float("nan")
@@ -72,6 +92,16 @@ def _single_channel_complex(x: Tensor) -> Tensor:
     return mag.to(torch.complex64)
 
 
+def _null_band_spectrum(x: Tensor, role: str) -> Tensor:
+    """``fft2c`` of :func:`_single_channel_complex`, taken once for the null-band family; read-only.
+
+    ``role`` keeps the prediction's and the target's spectrum in separate memo slots.
+    """
+    from spectramr.infrastructure.physics.fft_ops import fft2c
+
+    return memo(f"null_band_spectrum:{role}", lambda: fft2c(_single_channel_complex(x)), x)
+
+
 def _coil_count(kspace: Tensor) -> int:
     return int(kspace.shape[1]) if kspace.dim() >= 4 else 1
 
@@ -83,12 +113,42 @@ def _norm(x: Tensor) -> Tensor:
     return torch.sqrt((x**2).sum())
 
 
+def _mask_plane(mask: Tensor, device: torch.device) -> Tensor:
+    """The sampling mask as a real ``[B|1, 1|C, H, W]`` float tensor on ``device``."""
+    m = mask.real if torch.is_complex(mask) else mask
+    m = m.to(dtype=torch.float32, device=device)
+    if m.dim() == 2:
+        m = m[None, None]
+    elif m.dim() == 3:
+        m = m[:, None]
+    return m
+
+
+def _acquirable_plane(acquirable: Tensor | None) -> Tensor | None:
+    """``ctx.acquirable`` as a ``[B, 1, H, W]`` float plane; ``None`` keeps every bin.
+
+    The plane is read off the per-coil target by the strategy that holds it. It is not
+    re-derived here from the single-channel target: a coil-combined image smears the
+    never-acquired lines, and an image's FFT round trip leaves float residue on them, so
+    either reading would find no line to drop and still look like a filter.
+    """
+    if acquirable is None:
+        return None
+    plane = acquirable.to(dtype=torch.float32)
+    return plane[:, None] if plane.dim() == 3 else plane
+
+
+def _unmeasured_weight(mask: Tensor, acquirable: Tensor | None) -> Tensor:
+    """``(1 - M)`` restricted to the acquirable bins: never-acquired lines are not unmeasured."""
+    null = 1.0 - mask
+    return null if acquirable is None else null * acquirable.to(null.device)
+
+
 # ---------------------------------------------------------------------------
 # ndcr — Normalised Data-Consistency Residual
 # ---------------------------------------------------------------------------
 @register_metric(
     "ndcr",
-    aliases=["NDCR", "data_consistency_residual", "kappa_T", "t1_inconsistency"],
     requires_reference=False,
     needs=("y_kspace", "mask", "coil_maps"),
 )
@@ -138,9 +198,7 @@ class NormalisedDataConsistencyResidual:
     def name(self) -> str:
         return "ndcr"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(
         self,
@@ -149,7 +207,7 @@ class NormalisedDataConsistencyResidual:
         *,
         context: MetricContext | None = None,
         **kwargs: object,
-    ) -> float:
+    ) -> float | Tensor:
         ctx = resolve_context(context, kwargs)
         # ``mask`` is optional: ``mask=None`` is a *fully-sampled* measurement
         # (the convention ``sense_forward``/``ifft2c`` already honour), so the
@@ -163,8 +221,6 @@ class NormalisedDataConsistencyResidual:
         assert y is not None
         y = y if torch.is_complex(y) else y.to(torch.complex64)
         m = ctx.mask
-        if m is not None and torch.is_complex(m):
-            m = m.real
 
         if ctx.pred_kspace is not None:
             k_pred = ctx.pred_kspace
@@ -183,12 +239,9 @@ class NormalisedDataConsistencyResidual:
             )
 
         # The one residual both branches share: compared on acquired samples only.
-        resid = k_pred - y
-        y_obs = y
-        if m is not None:
-            resid = resid * m
-            y_obs = y * m
-        return float((_norm(resid) / (_norm(y_obs) + self.eps)).detach())
+        num2, den2 = dc_residual_sums(k_pred, y, m)
+        # A 0-d device tensor: the computer defers it into its single fused host transfer.
+        return residual_ratio(num2.sum(), den2.sum(), self.eps).detach()
 
 
 # ---------------------------------------------------------------------------
@@ -216,7 +269,6 @@ def _split_mask_columns(mask: Tensor, *, parity: int) -> Tensor:
 
 @register_metric(
     "prp_snr",
-    aliases=["PRP_SNR", "pseudo_replica_snr"],
     requires_reference=False,
     needs=("y_kspace", "mask", "coil_maps", "reconstructor"),
 )
@@ -248,9 +300,7 @@ class PseudoReplicaPartitionSNR:
     def name(self) -> str:
         return "prp_snr"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return True
+    higher_is_better = True
 
     def _recon(
         self,
@@ -299,7 +349,6 @@ class PseudoReplicaPartitionSNR:
 # ---------------------------------------------------------------------------
 @register_metric(
     "fmrs",
-    aliases=["FMRS", "round_trip_stability"],
     requires_reference=False,
     needs=("reconstructor", "mask"),
 )
@@ -328,9 +377,7 @@ class ForwardModelRoundTripStability:
     def name(self) -> str:
         return "fmrs"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(
         self,
@@ -352,6 +399,7 @@ class ForwardModelRoundTripStability:
         xhat = _single_channel_complex(prediction)
         h, w = xhat.shape[-2], xhat.shape[-1]
         mask = ctx.mask
+        assert mask is not None  # ctx.has("mask") above
         m = mask.real if torch.is_complex(mask) else mask
         density = float((m > 0).float().mean().clamp(min=1e-3, max=1.0))
         # The VD mask generator needs R > 1 (a full-density resample is a
@@ -390,7 +438,6 @@ class ForwardModelRoundTripStability:
 # ---------------------------------------------------------------------------
 @register_metric(
     "csoe",
-    aliases=["CSOE", "coil_subspace_orthogonal_energy"],
     requires_reference=False,
     needs=("y_kspace", "coil_maps"),
 )
@@ -420,9 +467,7 @@ class CoilSubspaceOrthogonalEnergy:
     def name(self) -> str:
         return "csoe"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(
         self,
@@ -456,7 +501,7 @@ class CoilSubspaceOrthogonalEnergy:
             )
 
             acs = min(24, y.shape[-2], y.shape[-1])
-            smaps = estimate_csm_espirit(y, num_coils, acs_size=acs)
+            smaps = cast(Tensor, estimate_csm_espirit(y, num_coils, acs_size=acs))
         smaps = smaps if torch.is_complex(smaps) else smaps.to(torch.complex64)
 
         # V = normalised per-pixel coil vector (1-D signal subspace).
@@ -479,7 +524,6 @@ class CoilSubspaceOrthogonalEnergy:
 # ---------------------------------------------------------------------------
 @register_metric(
     "aoqv",
-    aliases=["AOQV", "acq_order_quadratic_variation"],
     requires_reference=False,
     needs=("acq_order", "y_kspace", "reconstructor"),
 )
@@ -511,9 +555,7 @@ class AcquisitionOrderQuadraticVariation:
     def name(self) -> str:
         return "aoqv"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def _sampled_columns(self, ctx: MetricContext, w: int) -> Tensor:
         """Acquisition order of sampled columns (acq_order if given, else index)."""
@@ -589,7 +631,6 @@ class AcquisitionOrderQuadraticVariation:
 # ---------------------------------------------------------------------------
 @register_metric(
     "nse_hall",
-    aliases=["NSE_Hall", "null_space_energy_hallucination"],
     requires_reference=True,
     needs=("mask",),
     direction="lower",
@@ -638,6 +679,8 @@ class NullSpaceEnergyHallucination:
     monitor (config-audit guard backlogged — A-8.2 note).
 
     Full-reference; needs ``mask`` (multi-coil predictions are RSS-combined first).
+    Both energies are taken over the acquirable bins only (module docstring), so
+    the ratio partitions the error on the bins that could have been measured.
     Returns ``nan`` if ``mask`` is absent or the error is ~zero (a perfect
     reconstruction has no error to decompose — pitfall #20, no measurement-
     independent output).
@@ -650,9 +693,7 @@ class NullSpaceEnergyHallucination:
     def name(self) -> str:
         return "nse_hall"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(
         self,
@@ -661,30 +702,24 @@ class NullSpaceEnergyHallucination:
         *,
         context: MetricContext | None = None,
         **kwargs: object,
-    ) -> float:
+    ) -> float | Tensor:
         ctx = resolve_context(context, kwargs)
         if target is None or not ctx.has("mask"):
             return NAN
-        from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
-
-        pred = _single_channel_complex(prediction)
-        tgt = _single_channel_complex(target)
-        if pred.shape != tgt.shape:
+        k_pred = _null_band_spectrum(prediction, "prediction")
+        k_tgt = _null_band_spectrum(target, "target")
+        if k_pred.shape != k_tgt.shape:
             return NAN
-        err = pred - tgt  # complex [B,1,H,W]
-        total = (err.real**2 + err.imag**2).sum()
-        if float(total) < self.eps:
-            return NAN  # perfect recon: no error to decompose (pitfall #20)
-
-        m = ctx.mask.to(dtype=torch.float32, device=err.device)
-        if m.dim() == 2:
-            m = m[None, None]
-        elif m.dim() == 3:
-            m = m[:, None]
-        # P_null e = F^H (1 - M) F e — error in the UNMEASURED k-space lines.
-        null_img = ifft2c((1.0 - m) * fft2c(err))
-        null_energy = (null_img.real**2 + null_img.imag**2).sum()
-        return float((null_energy / total).clamp(0.0, 1.0).detach())
+        k_err = k_pred - k_tgt  # F e, complex [B,1,H,W]
+        acq = _acquirable_plane(ctx.acquirable)
+        # P_null e = F^H (1 - M) F e; by Parseval its energy is the unmeasured bins' error energy.
+        null = _unmeasured_weight(_mask_plane(ctx.mask, k_err.device), acq)
+        null_energy = (null * k_err).abs().pow(2).sum()
+        total = (k_err if acq is None else acq * k_err).abs().pow(2).sum()
+        # A perfect reconstruction has no error to decompose (pitfall #20).
+        fraction = (null_energy / total.clamp_min(self.eps)).clamp(0.0, 1.0)
+        ratio = torch.where(total >= self.eps, fraction, NAN)
+        return ratio.detach()
 
 
 # ---------------------------------------------------------------------------
@@ -692,7 +727,6 @@ class NullSpaceEnergyHallucination:
 # ---------------------------------------------------------------------------
 @register_metric(
     "eta_null",
-    aliases=["null_energy_fraction", "invented_null_energy", "t2_null_energy"],
     requires_reference=False,
     needs=("mask",),
 )
@@ -717,9 +751,14 @@ class InventedNullEnergy:
     tier), with low ``ndcr``/:math:`\kappa_T` + anomalously high
     :math:`\eta^{\mathrm{null}}` as the confident-fabrication signature.
 
+    Both norms run over the acquirable bins only (module docstring). A
+    single-coil zero-filled image scores 0; on multi-coil SENSE images it does
+    not, because the combine spreads measured energy onto unmeasured bins.
+
     Returns ``nan`` if ``mask`` is absent: with a fully-sampled measurement
     the value is identically 0 for every input — a measurement-independent
-    constant (pitfall #20), not a score.
+    constant (pitfall #20), not a score. Also ``nan`` for a zero prediction,
+    which has no energy to apportion (0/0).
     """
 
     def __init__(self, eps: float = 1e-8) -> None:
@@ -729,9 +768,7 @@ class InventedNullEnergy:
     def name(self) -> str:
         return "eta_null"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(
         self,
@@ -740,26 +777,19 @@ class InventedNullEnergy:
         *,
         context: MetricContext | None = None,
         **kwargs: object,
-    ) -> float:
+    ) -> float | Tensor:
         ctx = resolve_context(context, kwargs)
         if not ctx.has("mask"):
             return NAN
-        from spectramr.infrastructure.physics.fft_ops import fft2c
-
-        pred = _single_channel_complex(prediction)
-        k_pred = fft2c(pred)
-        m = ctx.mask
-        assert m is not None
-        if torch.is_complex(m):
-            m = m.real
-        m = m.to(dtype=torch.float32, device=k_pred.device)
-        if m.dim() == 2:
-            m = m[None, None]
-        elif m.dim() == 3:
-            m = m[:, None]
-        null_energy = _norm((1.0 - m) * k_pred)
-        total = _norm(k_pred) + self.eps
-        return float((null_energy / total).clamp(0.0, 1.0).detach())
+        k_pred = _null_band_spectrum(prediction, "prediction")
+        assert ctx.mask is not None
+        acq = _acquirable_plane(ctx.acquirable)
+        null_energy = _norm(_unmeasured_weight(_mask_plane(ctx.mask, k_pred.device), acq) * k_pred)
+        total = _norm(k_pred if acq is None else acq * k_pred)
+        # A zero prediction has no energy to apportion: 0/0 is NaN, not 0.
+        fraction = (null_energy / total.clamp_min(self.eps)).clamp(0.0, 1.0)
+        ratio = torch.where(total > 0, fraction, NAN)
+        return ratio.detach()
 
 
 # ---------------------------------------------------------------------------
@@ -767,7 +797,6 @@ class InventedNullEnergy:
 # ---------------------------------------------------------------------------
 @register_metric(
     "fabrication_excess",
-    aliases=["H_T", "null_band_error"],
     requires_reference=True,
     needs=("mask",),
 )
@@ -785,8 +814,9 @@ class FabricationExcess:
     operator: for the linear masking degradation the fibre through the ground
     truth is exactly "same acquired lines, anything on the complement", so the
     fibre distance is the **unacquired-line** discrepancy against the truth.
-    Normalised by *total* truth energy (the null band alone can be nearly
-    empty, which would blow the ratio up).
+    Normalised by the truth energy on all acquirable bins (the null band alone
+    can be nearly empty, which would blow the ratio up); never-acquired lines are
+    in neither norm (module docstring).
 
     Complements ``nse_hall``: NSE-Hall reports the null-space *fraction* of
     the error (where the error sits), :math:`\mathcal{H}_T` reports its *magnitude*
@@ -805,9 +835,7 @@ class FabricationExcess:
     def name(self) -> str:
         return "fabrication_excess"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(
         self,
@@ -816,29 +844,19 @@ class FabricationExcess:
         *,
         context: MetricContext | None = None,
         **kwargs: object,
-    ) -> float:
+    ) -> float | Tensor:
         ctx = resolve_context(context, kwargs)
         if target is None or not ctx.has("mask"):
             return NAN
-        from spectramr.infrastructure.physics.fft_ops import fft2c
-
-        pred = _single_channel_complex(prediction)
-        tgt = _single_channel_complex(target)
-        if pred.shape != tgt.shape:
+        k_pred = _null_band_spectrum(prediction, "prediction")
+        k_tgt = _null_band_spectrum(target, "target")
+        if k_pred.shape != k_tgt.shape:
             return NAN
-        k_err = fft2c(pred) - fft2c(tgt)
-        m = ctx.mask
-        assert m is not None
-        if torch.is_complex(m):
-            m = m.real
-        m = m.to(dtype=torch.float32, device=k_err.device)
-        if m.dim() == 2:
-            m = m[None, None]
-        elif m.dim() == 3:
-            m = m[:, None]
-        null_err = _norm((1.0 - m) * k_err)
-        denom = _norm(fft2c(tgt)) + self.eps
-        return float((null_err / denom).detach())
+        k_err = k_pred - k_tgt
+        acq = _acquirable_plane(ctx.acquirable)
+        null_err = _norm(_unmeasured_weight(_mask_plane(ctx.mask, k_err.device), acq) * k_err)
+        denom = _norm(k_tgt if acq is None else acq * k_tgt) + self.eps
+        return (null_err / denom).detach()
 
 
 # ---------------------------------------------------------------------------
@@ -846,7 +864,6 @@ class FabricationExcess:
 # ---------------------------------------------------------------------------
 @register_metric(
     "null_band_energy_deficit",
-    aliases=["null_fill_deficit"],
     requires_reference=True,
     needs=("mask",),
     direction="lower",
@@ -861,8 +878,12 @@ class NullBandEnergyDeficit:
              {\lVert(\mathbf{1}-\mathbf{M})\odot\mathbf{F}\mathbf{x}\rVert_2}\right)
         \in [0,1]
 
-    A zero-filled reconstruction leaves the unacquired band empty and scores
-    **1.0**; one carrying the truth's null-band energy scores **0.0**. It is the
+    On single-coil data a zero-filled reconstruction leaves the unacquired band
+    empty and scores **1.0**; one carrying the truth's null-band energy scores
+    **0.0**. On multi-coil SENSE images the zero-filled one scores below 1.0 by
+    an amount set by the coil maps (module docstring): compare
+    ``val_zf_delta_null_band_energy_deficit``, not the raw value against 1.0.
+    The band is the acquirable unmeasured bins. It is the
     direct answer to "how much of what was missing did the model actually put
     back?", and it is the one direction the rest of the battery cannot see: a
     reconstruction whose null band is uniformly attenuated keeps ``ndcr`` at the
@@ -898,9 +919,7 @@ class NullBandEnergyDeficit:
     def name(self) -> str:
         return "null_band_energy_deficit"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(
         self,
@@ -909,34 +928,23 @@ class NullBandEnergyDeficit:
         *,
         context: MetricContext | None = None,
         **kwargs: object,
-    ) -> float:
+    ) -> float | Tensor:
         ctx = resolve_context(context, kwargs)
         if target is None or not ctx.has("mask"):
             return NAN
-        from spectramr.infrastructure.physics.fft_ops import fft2c
-
-        pred = _single_channel_complex(prediction)
-        tgt = _single_channel_complex(target)
-        if pred.shape != tgt.shape:
+        k_pred = _null_band_spectrum(prediction, "prediction")
+        k_tgt = _null_band_spectrum(target, "target")
+        if k_pred.shape != k_tgt.shape:
             return NAN
-        m = ctx.mask
-        assert m is not None
-        if torch.is_complex(m):
-            m = m.real
-        k_pred = fft2c(pred)
-        m = m.to(dtype=torch.float32, device=k_pred.device)
-        if m.dim() == 2:
-            m = m[None, None]
-        elif m.dim() == 3:
-            m = m[:, None]
-        null = 1.0 - m
-        target_null = _norm(null * fft2c(tgt))
+        assert ctx.mask is not None
+        acq = _acquirable_plane(ctx.acquirable)
+        null = _unmeasured_weight(_mask_plane(ctx.mask, k_pred.device), acq)
+        target_null = _norm(null * k_tgt)
         # A fully-sampled mask leaves nothing to fill, so the ratio is 0/0.
         # Report it as absent rather than as a perfect or a total deficit.
-        if float(target_null) <= self.eps:
-            return NAN
-        ratio = _norm(null * k_pred) / target_null
-        return float((1.0 - ratio).clamp(0.0, 1.0).detach())
+        ratio = _norm(null * k_pred) / target_null.clamp_min(self.eps)
+        deficit = torch.where(target_null > self.eps, (1.0 - ratio).clamp(0.0, 1.0), NAN)
+        return deficit.detach()
 
 
 __all__ = [

@@ -51,15 +51,37 @@ import torch.nn as nn
 
 from spectramr.models.losses.registry import register_loss
 
-try:
-    import gudhi as _gudhi  # type: ignore[import-untyped]
-except ImportError:  # pragma: no cover - environment dependent
-    _gudhi = None
+_UNRESOLVED = object()
+# gudhi and POT are resolved at construction: the loss-registry walk imports this
+# module on every launch, and the two cost ~0.2 s and ~35 modules there.
+_gudhi: Any = _UNRESOLVED
+_ot: Any = _UNRESOLVED
 
-try:
-    import ot as _ot  # type: ignore[import-untyped]
-except ImportError:  # pragma: no cover - environment dependent
-    _ot = None
+
+def _resolve_gudhi() -> Any:
+    """Import gudhi once; ``None`` when it is not installed."""
+    global _gudhi
+    if _gudhi is _UNRESOLVED:
+        try:
+            import gudhi  # type: ignore[import-untyped]
+        except ImportError:  # pragma: no cover - environment dependent
+            _gudhi = None
+        else:
+            _gudhi = gudhi
+    return _gudhi
+
+
+def _resolve_ot() -> Any:
+    """Import POT once; ``None`` when it is not installed."""
+    global _ot
+    if _ot is _UNRESOLVED:
+        try:
+            import ot  # type: ignore[import-untyped]
+        except ImportError:  # pragma: no cover - environment dependent
+            _ot = None
+        else:
+            _ot = ot
+    return _ot
 
 
 def _install_hint() -> str:
@@ -72,9 +94,11 @@ def _install_hint() -> str:
     sdist -- so pointing there would send the user round a loop that always ends
     back here.
     """
-    missing = [n for n, m in (("gudhi", _gudhi), ("POT (ot)", _ot)) if m is None]
+    missing = [
+        n for n, m in (("gudhi", _resolve_gudhi()), ("POT (ot)", _resolve_ot())) if m is None
+    ]
     hint = f"CubicalPHWassersteinLoss requires {' and '.join(missing)} (the [topology] extra)."
-    if _gudhi is None and (platform.system(), platform.machine()) == ("Linux", "aarch64"):
+    if _resolve_gudhi() is None and (platform.system(), platform.machine()) == ("Linux", "aarch64"):
         return (
             f"{hint}\n"
             "gudhi ships no aarch64 wheel and no sdist, so [topology] cannot install it "
@@ -86,10 +110,7 @@ def _install_hint() -> str:
     )
 
 
-@register_loss(
-    name="cubical_ph_w2",
-    aliases=["CubicalPHWasserstein", "ph_w2", "persistent_homology_w2"],
-)
+@register_loss(name="cubical_ph_w2")
 class CubicalPHWassersteinLoss(nn.Module):
     """Cubical PH + Wasserstein-2 between prediction and target volumes.
 
@@ -114,7 +135,7 @@ class CubicalPHWassersteinLoss(nn.Module):
         stratify_subvolumes: int = 1,
     ) -> None:
         super().__init__()
-        if _gudhi is None or _ot is None:
+        if _resolve_gudhi() is None or _resolve_ot() is None:
             raise ImportError(_install_hint())
         if wasserstein_p < 1:
             raise ValueError(f"wasserstein_p must be >= 1, got {wasserstein_p}")
@@ -206,7 +227,9 @@ class CubicalPHWassersteinLoss(nn.Module):
         target_dgms = self._persistence_with_voxels(target_slice.detach().cpu().numpy())
         flat_pred = pred_slice.reshape(-1)
 
-        total = flat_pred.sum() * 0.0  # keeps the graph attached when no pair is finite
+        # An exact zero that keeps the graph attached. Summing every voxel would give NaN
+        # under a mask, whose background is +inf.
+        total = flat_pred[:0].sum()
         for dim in self.homology_dims:
             p_pairs, p_birth, p_death = pred_dgms[dim]
             t_pairs, _, _ = target_dgms[dim]
@@ -239,39 +262,38 @@ class CubicalPHWassersteinLoss(nn.Module):
 
         assert _ot is not None  # narrowed by __init__ guard
         n_b = len(target_dgm)
-        _cost, pairs = _wasserstein_matching(
+        p = self.wasserstein_p
+        matched = _wasserstein_matching(
             np.asarray(pred_dgm, dtype="float64").reshape(-1, 2),
             np.asarray(target_dgm, dtype="float64").reshape(-1, 2),
-            p=self.wasserstein_p,
-            ot_module=_ExactAssignment,
+            p=p,
         )
-        p = self.wasserstein_p
         dev, dt = flat_pred.device, flat_pred.dtype
-        rows = np.asarray([i for i, _ in pairs], dtype=np.int64)
-        cols = np.asarray([j for _, j in pairs], dtype=np.int64)
-        births = flat_pred[torch.as_tensor(np.asarray(birth_vox, dtype=np.int64), device=dev)]
-        deaths = flat_pred[torch.as_tensor(np.asarray(death_vox, dtype=np.int64), device=dev)]
-        rows_t = torch.as_tensor(rows, device=dev)
-        pb, pd = births[rows_t], deaths[rows_t]
-        genuine = cols < n_b
-        genuine_t = torch.as_tensor(genuine, device=dev)
 
+        def values(voxels: Any, features: Any) -> torch.Tensor:
+            """Prediction values at ``voxels[features]``, selected on the host (no GPU sync)."""
+            index = np.asarray(voxels, dtype=np.int64)[features]
+            return flat_pred[torch.as_tensor(index, device=dev)]
+
+        genuine = np.flatnonzero(matched < n_b)
+        erased = np.flatnonzero(matched >= n_b)
+        partner = matched[genuine]
         total = flat_pred.new_zeros(())
-        if genuine.any():
-            g_cols = cols[genuine]
-            tb = torch.as_tensor(target_dgm[g_cols, 0], dtype=dt, device=dev)
-            td = torch.as_tensor(target_dgm[g_cols, 1], dtype=dt, device=dev)
+        if genuine.size:
+            tb = torch.as_tensor(target_dgm[partner, 0], dtype=dt, device=dev)
+            td = torch.as_tensor(target_dgm[partner, 1], dtype=dt, device=dev)
             # L_inf ground metric; the sum of coordinates would be an L_1 cost.
-            pair_cost = torch.maximum((pb[genuine_t] - tb).abs(), (pd[genuine_t] - td).abs())
+            pair_cost = torch.maximum(
+                (values(birth_vox, genuine) - tb).abs(), (values(death_vox, genuine) - td).abs()
+            )
             total = total + pair_cost.pow(p).sum()
-        if (~genuine).any():
+        if erased.size:
             # Erasing a prediction feature costs its distance to the diagonal.
-            erased_cost = ((pd[~genuine_t] - pb[~genuine_t]).abs() / 2.0).pow(p)
-            total = total + erased_cost.sum()
+            persistence = (values(death_vox, erased) - values(birth_vox, erased)).abs()
+            total = total + (persistence / 2.0).pow(p).sum()
 
-        matched = set(cols[genuine].tolist())
-        unmatched = [j for j in range(n_b) if j not in matched]
-        if unmatched:
+        unmatched = np.setdiff1d(np.arange(n_b), partner)
+        if unmatched.size:
             t_pers = np.abs(target_dgm[unmatched, 1] - target_dgm[unmatched, 0]) / 2.0
             total = total + float((t_pers**p).sum())
         return total
@@ -290,8 +312,9 @@ class CubicalPHWassersteinLoss(nn.Module):
         """
         import numpy as np
 
-        assert _gudhi is not None  # narrowed by __init__ guard
-        cc = _gudhi.CubicalComplex(top_dimensional_cells=vol_np)
+        gudhi = _resolve_gudhi()
+        assert gudhi is not None  # narrowed by __init__ guard
+        cc = gudhi.CubicalComplex(top_dimensional_cells=vol_np)
         cc.compute_persistence()
         flat = vol_np.reshape(-1)
 
@@ -328,68 +351,59 @@ class CubicalPHWassersteinLoss(nn.Module):
         return out
 
 
-class _ExactAssignment:
-    """Exact square assignment behind the ``emd`` interface.
-
-    POT's ``emd`` stops at an iteration cap and returns a non-optimal plan on
-    large diagrams (a 3k x 3k cost matrix gave 192 where the optimum is 6.6), so
-    the loss silently over-reported W_p. With uniform marginals the optimal plan
-    is a permutation, which ``linear_sum_assignment`` solves exactly.
-    """
-
-    @staticmethod
-    def emd(weights_a: Any, weights_b: Any, cost: Any) -> Any:
-        import numpy as np
-        from scipy.optimize import linear_sum_assignment
-
-        rows, cols = linear_sum_assignment(cost)
-        plan = np.zeros_like(cost, dtype="float64")
-        plan[rows, cols] = weights_a[0]
-        return plan
+#: Rows of the pairwise-cost block built at once; bounds the temporary to chunk x n_b.
+_MATCH_CHUNK = 1024
 
 
-def _wasserstein_matching(
-    a: Any, b: Any, p: int, ot_module: Any
-) -> tuple[float, list[tuple[int, int]]]:
-    """Two-sided augmented matching of diagrams ``a`` and ``b`` under W_p.
+def _wasserstein_matching(a: Any, b: Any, p: int) -> Any:
+    """Exact two-sided matching of diagrams ``a`` and ``b`` under W_p, diagonal included.
 
-    Both diagrams are augmented with the diagonal, as in the Edelsbrunner-Harer
-    reduction. A point's cost to the diagonal is its own distance to it, the
-    same for every diagonal copy, and the diagonal-to-diagonal block costs 0.
-    Returns the matching cost (sum of p-th powers over the chosen permutation)
-    and the pairs ``(i, j)`` for every point ``i`` of ``a``. ``j >= len(b)``
-    means ``a[i]`` is erased to the diagonal. The caller reads the unmatched
-    target features from the pairs.
+    Erasing every point costs ``sum(erase_a) + sum(erase_b)``, and matching ``a[i]`` to
+    ``b[j]`` changes that by ``c_ij - erase_a[i] - erase_b[j]``. An optimal matching needs
+    only pairs that lower the cost, so the assignment is solved over those pairs plus one
+    private "erase" column per row. It equals the dense ``(n_a + n_b)``-square
+    Edelsbrunner-Harer reduction without building that matrix.
+
+    Returns, for every point of ``a``, the index of its partner in ``b``; an index of
+    ``len(b)`` or more means the point is erased to the diagonal.
     """
     import numpy as np
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import min_weight_full_bipartite_matching
 
     n_a, n_b = a.shape[0], b.shape[0]
-    a_mid = a.sum(axis=1) / 2.0
-    b_mid = b.sum(axis=1) / 2.0
-    a_diag = np.column_stack([a_mid, a_mid])
-    b_diag = np.column_stack([b_mid, b_mid])
-
-    # Rows: a then b's diagonal copies. Columns: b then a's diagonal copies.
-    src = np.vstack([a, b_diag])
-    tgt = np.vstack([b, a_diag])
-    # L_inf ground metric, built per coordinate to avoid an (n, n, 2) temporary.
-    d_birth = np.abs(src[:, None, 0] - tgt[None, :, 0])
-    d_death = np.abs(src[:, None, 1] - tgt[None, :, 1])
-    cost_matrix = np.maximum(d_birth, d_death) ** p
     erase_a = (np.abs(a[:, 1] - a[:, 0]) / 2.0) ** p
     erase_b = (np.abs(b[:, 1] - b[:, 0]) / 2.0) ** p
-    cost_matrix[:n_a, n_b:] = erase_a[:, None]
-    cost_matrix[n_a:, :n_b] = erase_b[None, :]
-    cost_matrix[n_a:, n_b:] = 0.0
+    if n_a == 0 or n_b == 0:
+        return n_b + np.arange(n_a)
 
-    # Uniform marginals on a square matrix: the optimal plan is a permutation.
-    n = n_a + n_b
-    weights = np.ones(n) / n
-    transport_plan = ot_module.emd(weights, weights, cost_matrix)
-    cols = np.argmax(transport_plan, axis=1)
-    cost = float(sum(cost_matrix[r, cols[r]] for r in range(n)))
-    pairs = [(i, int(cols[i])) for i in range(n_a)]
-    return cost, pairs
+    rows, cols = [np.arange(n_a)], [n_b + np.arange(n_a)]
+    gains = [np.zeros(n_a)]
+    for start in range(0, n_a, _MATCH_CHUNK):
+        part = a[start : start + _MATCH_CHUNK]
+        # L_inf ground metric, relative to erasing both points.
+        gain = np.maximum(
+            np.abs(part[:, None, 0] - b[None, :, 0]), np.abs(part[:, None, 1] - b[None, :, 1])
+        )
+        gain = gain**p - erase_a[start : start + _MATCH_CHUNK, None] - erase_b[None]
+        r, c = np.nonzero(gain < 0.0)
+        rows.append(r + start)
+        cols.append(c)
+        gains.append(gain[r, c])
+    gain_all = np.concatenate(gains)
+    # Every row is matched exactly once, so a constant shift keeps the optimum, and the
+    # solver reads a stored zero as a missing edge. Scaling to [-1, 0] first keeps small
+    # intensities from being rounded away by the shift.
+    best = float(gain_all.min())
+    if best < 0.0:
+        gain_all = gain_all / -best
+    graph = csr_matrix(
+        (gain_all + 2.0, (np.concatenate(rows), np.concatenate(cols))), shape=(n_a, n_b + n_a)
+    )
+    row_ind, col_ind = min_weight_full_bipartite_matching(graph)
+    matched = np.empty(n_a, dtype=np.int64)
+    matched[row_ind] = col_ind
+    return matched
 
 
 __all__ = ["CubicalPHWassersteinLoss"]

@@ -22,7 +22,7 @@ from typing import Any
 import torch
 from torch import Tensor
 
-from spectramr.infrastructure.physics.digital_twin_simulator import gre_flip_modulation
+from spectramr.infrastructure.physics.digital_twin.fields import gre_flip_modulation
 
 __all__ = [
     "DEFAULT_SEQUENCE",
@@ -32,7 +32,6 @@ __all__ = [
     "apply_transmit",
     "calibrated_kappa",
     "check_signal_args",
-    "lift_maps",
     "object_support",
     "signal_ratio",
 ]
@@ -115,16 +114,6 @@ def signal_ratio(
 def apply_transmit(x: Tensor, kappa: Tensor, **signal: Any) -> Tensor:
     """``x`` times the signal ratio of the B1+ scale map ``kappa`` (broadcast over channels)."""
     return x * signal_ratio(kappa, **signal)
-
-
-def lift_maps(kwargs: Mapping[str, Any], names: tuple[str, ...]) -> dict[str, Any]:
-    """A 2-D call's rank-4 ``(B, 1, H, W)`` maps among ``names`` gain a slice axis (5-D path)."""
-    out = dict(kwargs)
-    for name in names:
-        m = out.get(name)
-        if m is not None and torch.as_tensor(m).dim() == 4:
-            out[name] = torch.as_tensor(m).unsqueeze(2)
-    return out
 
 
 def object_support(x: Tensor) -> Tensor:

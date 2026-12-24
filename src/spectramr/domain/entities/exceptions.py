@@ -1,28 +1,15 @@
-"""Domain Entities Exceptions (Back-compat)
-Restored for backward compatibility with stale cluster code.
+"""Back-compat names for :mod:`spectramr.domain.exceptions`.
+
+Aliases, not a second hierarchy: an ``except`` written against either module
+catches a raise from the other.
 """
 
+from spectramr.domain.exceptions import ConfigurationError, SpectraMRError
 
-class SPECTRAMRError(Exception):
-    """Base exception for all spectraMR errors.
+SPECTRAMRError = SpectraMRError
 
-    ### Exception Hierarchy
-    ```mermaid
-    classDiagram
-        Exception <|-- SPECTRAMRError
-        SPECTRAMRError <|-- ConfigurationError
-        SPECTRAMRError <|-- BufferAllocationError
-    ```
-    """
+__all__ = ["BufferAllocationError", "ConfigurationError", "SPECTRAMRError"]
 
 
-class ConfigurationError(SPECTRAMRError):
-    """Raised when configuration is invalid or missing."""
-
-    pass
-
-
-class BufferAllocationError(SPECTRAMRError):
+class BufferAllocationError(SpectraMRError):
     """Raised when tensor buffer allocation fails."""
-
-    pass

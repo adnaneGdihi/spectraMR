@@ -38,16 +38,6 @@ class ComplexKANUnrolledBlock(nn.Module):
         kan_type: str = "RBF",
         num_grids: int = 4,
     ):
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            features (int): Description.
-            num_layers (int): Description.
-            physics_emb_dim (int): Description.
-            kan_type (str): Description.
-            num_grids (int): Description.
-        """
         super().__init__()
 
         self.layers = nn.ModuleList()
@@ -111,23 +101,7 @@ class ComplexKANUnrolledBlock(nn.Module):
             x: Input image guess [B, 2*C, H, W]
             emb: Physics embedding [B, emb_dim]
             measured_kspace: [B, 2*C, H, W] or None
-            mask: [B, 1, H, W] or None
-
-        forward method for ComplexKANUnrolledBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            emb (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            measured_kspace (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            mask: [B, 1, H, W] or None"""
         residual = x
         h = x
         for i, (conv, cond) in enumerate(zip(self.layers, self.cond_layers, strict=False)):
@@ -163,19 +137,6 @@ class DiffVarNetKAN(GradCheckpointingMixin, nn.Module, IGenerator):
         dropout: float = 0.0,
         **kwargs,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            image_size (int): Description.
-            num_unrolls (int): Description.
-            base_channels (int): Description.
-            physics_emb_dim (int): Description.
-            kan_type (str): Description.
-            kan_num_grids (int): Description.
-            dropout (float): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -206,13 +167,6 @@ class DiffVarNetKAN(GradCheckpointingMixin, nn.Module, IGenerator):
 
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         return input_shape
 
     def forward(
@@ -225,33 +179,6 @@ class DiffVarNetKAN(GradCheckpointingMixin, nn.Module, IGenerator):
         **kwargs: Any,
     ) -> torch.Tensor:
         # [FIX] Alias for strategy compatibility
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            timesteps (torch.Tensor): Description.
-            acceleration (torch.Tensor | None): Description.
-            mask (torch.Tensor | None): Description.
-            measured_kspace (torch.Tensor | None): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for DiffVarNetKAN.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            timesteps (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            acceleration (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            measured_kspace (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         if measured_kspace is None:
             measured_kspace = kwargs.get("kspace_measured")
 
@@ -274,19 +201,9 @@ class DiffVarNetKAN(GradCheckpointingMixin, nn.Module, IGenerator):
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "DiffVarNetKAN"
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return sum(p.numel() for p in self.parameters())
 
     def generate(self, z: torch.Tensor, **kwargs) -> torch.Tensor:

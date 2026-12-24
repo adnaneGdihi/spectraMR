@@ -1,76 +1,80 @@
 """Integration tests for GAN training pipeline."""
 
-from unittest.mock import MagicMock, patch
+from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 import torch
 import torch.nn as nn
+import yaml
 
+from spectramr.config.settings import TrainingSettings
 from spectramr.infrastructure.training.strategies.gan import GANTrainingStrategy
+from spectramr.models.losses.gan_loss_library import CompositeGANLoss, WGANLoss
 
 
-@pytest.fixture
-def mock_gan_settings():
-    """Create settings for GAN training."""
-    settings = MagicMock()
-    # Mock the configuration structure
-    settings.training = MagicMock()
-    settings.training.training_mode = "gan"
-    settings.training.gan_config = MagicMock()
-    settings.training.gan_config.lambda_adv = 1.0
-
-    settings.data = MagicMock()
-    settings.data.loader.batch_size = 2
-
-    settings.optimization = MagicMock()
-    settings.optimization.precision.enabled = False  # Must be bool for torch.autocast
-    settings.optimization.gradient.clip.enabled = True
-    settings.optimization.gradient.clip.value = 1.0
-
-    settings.model = MagicMock()
-    settings.model.generator.model_type = "unet"
-
-    settings.physics = MagicMock()
-    settings.physics.kspace.enable_kspace_recon = False
-
-    return settings
+def _gan_settings(tmp_path: Path, clip: bool) -> TrainingSettings:
+    """A real, loaded GAN config: the strategy validates its knobs at construction."""
+    doc = {
+        "config_version": "1.0",
+        "metadata": {"name": "gan_integration"},
+        "model": {"model_type": "standard_unet", "in_channels": 1, "out_channels": 1},
+        "data": {"dataset_type": "synthetic", "loader": {"batch_size": 2, "num_workers": 0}},
+        "optimization": {"gradient": {"clip": {"enabled": clip, "value": 1.0}}},
+        "run": {"seed": 0, "device": "cpu"},
+        "training": {"training_mode": "gan", "output_dir": str(tmp_path)},
+        "losses": {
+            "policy": {"output_domain": "image"},
+            "image_losses": [{"name": "l1", "weight": 1.0}],
+            "reconstruction": {"warmup_iterations": 0},
+            "gan": {"enable_adversarial": True, "lambda_adv": 1.0, "gan_loss_type": "wgan"},
+        },
+        "physics": {"data_consistency": {"enabled": False}},
+        "logging": {"intervals": {"log": 1}},
+    }
+    path = tmp_path / "gan.yaml"
+    path.write_text(yaml.safe_dump(doc), encoding="utf-8")
+    return TrainingSettings.from_yaml(str(path))
 
 
-@pytest.fixture
-def mock_gan_env(mock_gan_settings):
-    """Create environment with simple models."""
+def _gan_env(settings: TrainingSettings) -> MagicMock:
+    """Environment with two one-layer models and their optimizers."""
     env = MagicMock()
     env.device = torch.device("cpu")
-    env.settings = mock_gan_settings
-    env.config = mock_gan_settings  # Ensure config is available
-
-    # Simple models
+    env.settings = settings
+    env.config = settings
     env.generator = nn.Conv2d(1, 1, 3, padding=1)
     env.discriminator = nn.Conv2d(1, 1, 3, padding=1)
-
-    # Optimizers
     env.opt_g = torch.optim.Adam(env.generator.parameters())
     env.opt_d = torch.optim.Adam(env.discriminator.parameters())
-
+    # The run's loss stack: settings enable the adversarial term, so the module must exist.
+    env.losses = {
+        "adversarial": CompositeGANLoss(
+            adv_strategy=WGANLoss(),
+            perceptual_loss=None,
+            lambda_l1=1.0,
+            lambda_perceptual=0.0,
+            lambda_adv=1.0,
+            lambda_feat_match=0.0,
+            lambda_gp=0.0,
+        )
+    }
     return env
 
 
-def test_gan_training_step_integration(mock_gan_env):
+def test_gan_training_step_integration(tmp_path: Path) -> None:
     """Verify GAN strategy runs a full training step without error."""
-    # Setup strategy
+    env = _gan_env(_gan_settings(tmp_path, clip=True))
     state = MagicMock()
     state.device = torch.device("cpu")
-    state.config = mock_gan_env.settings
+    state.config = env.settings
 
-    strategy = GANTrainingStrategy(env=mock_gan_env, state=state)
+    strategy = GANTrainingStrategy(env=env, state=state)
 
-    # Mock batch
     batch = {"input": torch.randn(2, 1, 32, 32), "target": torch.randn(2, 1, 32, 32)}
 
-    # Run step. ``GANTrainingStrategy.train_step`` returns a list of step
-    # descriptors (closures + optimizers + models) instead of a metrics dict —
-    # the metrics are recorded on the strategy and exposed via ``get_last_metrics()``
-    # after the closures fire.
+    # ``GANTrainingStrategy.train_step`` returns a list of step descriptors
+    # (closures + optimizers + models) instead of a metrics dict.
     step_configs = strategy.train_step(batch, epoch=0)
 
     assert isinstance(step_configs, list) and step_configs
@@ -84,75 +88,24 @@ def test_gan_training_step_integration(mock_gan_env):
 
 
 @pytest.mark.integration
-def test_gan_pipeline_execution():
-    """Test full pipeline execution with mocked dataloader."""
-    # This represents a "mini" training loop
-    device = torch.device("cpu")
-
-    # 1. Models
-    gen = nn.Conv2d(1, 1, 3, padding=1).to(device)
-    disc = nn.Conv2d(1, 1, 3, padding=1).to(device)
-
-    # 2. Env
-    env = MagicMock()
-    env.device = device
-    env.generator = gen
-    env.discriminator = disc
-    env.opt_g = torch.optim.Adam(gen.parameters())
-    env.opt_d = torch.optim.Adam(disc.parameters())
-
-    # Setup config on env
-    env.config = MagicMock()
-    env.config.training = MagicMock()
-    env.config.training.training_mode = "gan"
-    env.config.training.gan_config = MagicMock()
-    env.config.training.gan_config.lambda_adv = 1.0
-
-    env.config.optimization = MagicMock()
-    env.config.optimization.precision.enabled = False
-    env.config.optimization.gradient.clip.enabled = False
-    env.config.optimization.gradient.clip.value = 1.0
-
-    env.config.physics = MagicMock()
-    env.config.physics.kspace.enable_kspace_recon = False
-
-    env.config.logging = MagicMock()
-    env.config.logging.log_gradients = False
-
-    # 3. Strategy (state is legacy but passed for compatibility if needed)
+def test_gan_pipeline_execution(tmp_path: Path) -> None:
+    """A mini loop: run every closure, step its optimizer, read the recorded metrics."""
+    env = _gan_env(_gan_settings(tmp_path, clip=False))
     state = MagicMock()
-    state.device = device
+    state.device = env.device
     state.epoch = 0
     state.config = env.config
 
-    # Patch loss computer or ensure defaults work
-    with patch(
-        "spectramr.infrastructure.training.strategies.mixins.adversarial.UnifiedGANLossComputer"
-    ) as MockLoss:
-        # Configure mock loss computer to return tensors
-        mock_computer = MockLoss.return_value
+    strategy = GANTrainingStrategy(env=env, state=state)
 
-        # Generator result
-        g_result = MagicMock()
-        g_result.total = torch.tensor(0.5, requires_grad=True)
-        g_result.losses = {"g_loss": 0.5}
-        mock_computer.compute_generator_loss.return_value = g_result
+    for _ in range(2):
+        batch = {"input": torch.randn(2, 1, 16, 16), "target": torch.randn(2, 1, 16, 16)}
+        for cfg in strategy.train_step(batch, epoch=0):
+            cfg["optimizer"].zero_grad(set_to_none=True)
+            loss = cfg["closure"]()
+            assert torch.isfinite(loss).all(), cfg["name"]
+            cfg["optimizer"].step()
 
-        # Discriminator result
-        d_result = MagicMock()
-        d_result.total = torch.tensor(0.5, requires_grad=True)
-        d_result.losses = {"d_loss": 0.5}
-        mock_computer.compute_discriminator_loss.return_value = d_result
-
-        strategy = GANTrainingStrategy(env=env, state=state)
-
-        # 4. Loop
-        for i in range(2):
-            batch = {
-                "input": torch.randn(2, 1, 16, 16).to(device),
-                "target": torch.randn(2, 1, 16, 16).to(device),
-            }
-            metrics = strategy.train_step(batch, epoch=0)
-
-            assert metrics is not None
-            assert "g_total_loss" in metrics
+        metrics = strategy.get_last_metrics()
+        assert "g_total_loss" in metrics
+        assert "d_total_loss" in metrics

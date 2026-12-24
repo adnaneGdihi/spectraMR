@@ -179,14 +179,6 @@ class TestUnregisteredMethodsAreNotAllBlack:
 
         assert colour_for("whatever", fallback_index=2) == _FALLBACK_PALETTE[2]
 
-    def test_the_two_cyclegan_spellings_agree(self):
-        """One method must not change colour because a caller spelled it
-        differently -- `cyclegan` is the registered strategy, `cycle_gan` the
-        spelling older figures used."""
-        from spectramr.infrastructure.reporting.style import colour_for
-
-        assert colour_for("cyclegan") == colour_for("cycle_gan")
-
 
 def test_panel_letters_continue_past_z_instead_of_into_punctuation():
     from spectramr.infrastructure.reporting.style import panel_letter
@@ -201,3 +193,10 @@ def test_select_style_records_the_choice_without_touching_rcparams(monkeypatch):
     assert dict(mpl.rcParams) == before and style_mod._ACTIVE_STYLE == "ieee"
     with pytest.raises(ValueError, match="unknown report style"):
         style_mod.select_style("sepia")
+
+
+def test_classical_and_heteroscedastic_methods_have_family_colours():
+    from spectramr.infrastructure.reporting.style import METHOD_COLOURS
+
+    assert METHOD_COLOURS["classical_kspace_recon"] == METHOD_COLOURS["cs_sense"]
+    assert METHOD_COLOURS["heteroscedastic_gan"] == METHOD_COLOURS["gan"]

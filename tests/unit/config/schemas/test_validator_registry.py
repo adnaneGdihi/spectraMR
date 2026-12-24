@@ -188,3 +188,56 @@ class TestKspaceMetricDomainRule:
 
     def test_reference_template_passes(self, resolved_dump):
         assert _validate_kspace_model_config(resolved_dump) == []
+
+
+# ---------------------------------------------------------------------------
+# The readers take each knob under either spelling; ``RENAMES`` owns the path.
+# PLANTED: reading only the flat key turns every canonical case red.
+# ---------------------------------------------------------------------------
+
+_KNOB_CASES = [
+    (
+        "_validate_metric_domain_compatibility",
+        {"validation": {"scoring": {"compute": ["fid"]}}, "data": {"sampling": {"patch_size": 32}}},
+        {"validation": {"metrics": ["fid"]}, "data": {"patch_size": 32}},
+        "fid",
+    ),
+    (
+        "_validate_logging_config",
+        {"logging": {"intervals": {"log": 0}}},
+        {"logging": {"log_interval": 0}},
+        "log_interval",
+    ),
+    (
+        "_validate_dataset_config",
+        {"data": {"sampling": {"patch_size": 8}}},
+        {"data": {"patch_size": 8}},
+        "patch_size",
+    ),
+    (
+        "_validate_acceleration_factors",
+        {"optimization": {"precision": {"enabled": True}, "optimizer": {"learning_rate": 0.5}}},
+        {"optimization": {"use_amp": True, "learning_rate": 0.5}},
+        "learning_rate",
+    ),
+]
+
+
+@pytest.mark.parametrize(("fn", "canonical", "legacy", "needle"), _KNOB_CASES)
+def test_each_reader_fires_on_both_spellings(fn, canonical, legacy, needle) -> None:
+    from spectramr.config.schemas import validator_registry as vr
+
+    validator = getattr(vr, fn)
+    for config in (canonical, legacy):
+        messages = validator(config)
+        assert any(needle in m for m in messages), (fn, config, messages)
+
+
+def test_the_amp_learning_rate_warning_reads_the_live_amp_knob() -> None:
+    """PLANTED: keyed on a root `acceleration.amp_enabled` that no schema has, it never fired."""
+    from spectramr.config.schemas import validator_registry as vr
+
+    on = {"optimization": {"precision": {"enabled": True}, "optimizer": {"learning_rate": 0.5}}}
+    off = {"optimization": {"precision": {"enabled": False}, "optimizer": {"learning_rate": 0.5}}}
+    assert any("AMP enabled" in m for m in vr._validate_acceleration_factors(on))
+    assert vr._validate_acceleration_factors(off) == []

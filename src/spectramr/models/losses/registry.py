@@ -26,6 +26,7 @@ import torch.nn as nn
 
 from spectramr.config.schemas.enums import Regime, Task
 from spectramr.models.capabilities import Domain, LossCapabilities
+from spectramr.models.losses.former_names import retired_loss_hint
 
 logger = logging.getLogger(__name__)
 
@@ -95,7 +96,7 @@ class LossRegistry:
     Phase 3 Enhancement: Supports domain metadata for runtime validation.
 
     Usage:
-        @LossRegistry.register("my_loss", aliases=["MyLoss"])
+        @LossRegistry.register("my_loss")
         class MyLossFunction(nn.Module):
             ...
 
@@ -105,7 +106,6 @@ class LossRegistry:
 
     _instance: ClassVar[LossRegistry | None] = None
     _custom_losses: ClassVar[dict[str, type[nn.Module]]] = {}
-    _aliases: ClassVar[dict[str, str]] = {}
     # Phase 3: Domain metadata for each registered loss
     _loss_domains: ClassVar[dict[str, dict[str, Any]]] = {}
     # Cached-cascade WS-X: explicit LossCapabilities contracts (opt-in). The
@@ -115,11 +115,6 @@ class LossRegistry:
     _loss_capabilities: ClassVar[dict[str, LossCapabilities]] = {}
 
     def __new__(cls) -> LossRegistry:
-        """__new__.
-
-        Returns:
-            LossRegistry: Description.
-        """
         if cls._instance is None:
             cls._instance = super().__new__(cls)
         return cls._instance
@@ -128,7 +123,6 @@ class LossRegistry:
     def register(
         cls,
         name: str,
-        aliases: list[str] | None = None,
         domain: str | None = None,
         compatible_with: list[str] | None = None,
         capabilities: LossCapabilities | None = None,
@@ -139,7 +133,6 @@ class LossRegistry:
 
         Args:
             name: Canonical name for the loss (lowercase)
-            aliases: Optional list of alternative names
             domain: One of :data:`REGISTRABLE_DOMAINS`. Anything else raises.
                    Signal domains ('image', 'kspace', 'complex',
                    'complex_image', 'latent') bind the loss to the matching
@@ -155,7 +148,7 @@ class LossRegistry:
             Decorator function
 
         Example:
-            @register_loss("my_loss", aliases=["custom"], domain="image")
+            @register_loss("my_loss", domain="image")
             class MyLoss(nn.Module):
                 ...
         """
@@ -193,33 +186,6 @@ class LossRegistry:
                     "Rename one of the two registrations."
                 )
 
-            # ``create`` consults the alias table before the canonical one, so a
-            # name that is both an alias and another loss's canonical key resolves
-            # to whichever registered first. Every name check runs before the first
-            # write, so a refused registration leaves no partial entry behind.
-            shadowed_by = cls._aliases.get(name)
-            if shadowed_by is not None and shadowed_by != name:
-                raise ValueError(
-                    f"Loss name '{name}' is already an alias of '{shadowed_by}'; "
-                    f"create('{name}') would resolve to '{shadowed_by}'. "
-                    "Rename the loss or drop the alias."
-                )
-            alias_keys = [alias.lower() for alias in aliases or []]
-            for alias_key in alias_keys:
-                if alias_key != name and alias_key in cls._custom_losses:
-                    raise ValueError(
-                        f"Loss alias '{alias_key}' for '{name}' is already the canonical "
-                        f"name of another loss; it would hijack create('{alias_key}'). "
-                        "Pick a different alias."
-                    )
-                existing_alias = cls._aliases.get(alias_key)
-                if existing_alias is not None and existing_alias != name:
-                    raise ValueError(
-                        f"Loss alias '{alias_key}' already maps to canonical "
-                        f"'{existing_alias}'; refusing to remap to '{name}'. "
-                        "Pick a different alias."
-                    )
-
             cls._custom_losses[name] = loss_cls
 
             # Phase 3: Store domain metadata if provided. Workflow tags
@@ -244,9 +210,6 @@ class LossRegistry:
             if capabilities is not None:
                 cls._loss_capabilities[name] = capabilities
 
-            for alias_key in alias_keys:
-                cls._aliases[alias_key] = name
-
             logger.debug(f"Registered custom loss: {name}")
             return loss_cls
 
@@ -256,11 +219,12 @@ class LossRegistry:
     def create(cls, name: str, **kwargs: Any) -> nn.Module:
         """Create a loss instance by name.
 
-        Resolves ``name`` through the alias table, then the registry. A miss
-        raises with the available set -- there is no fallback lookup.
+        Resolves the lower-cased ``name`` against the canonical registry. A miss
+        raises with the available set -- there is no fallback lookup, and a former
+        alias is a miss that names its canonical replacement.
 
         Args:
-            name: Loss name or alias
+            name: Canonical loss name (case-insensitive)
             **kwargs: Arguments passed to loss constructor
 
         Returns:
@@ -269,10 +233,7 @@ class LossRegistry:
         Raises:
             ValueError: If loss not found
         """
-        lookup_name = name.lower()
-
-        # Check aliases
-        canonical = cls._aliases.get(lookup_name, lookup_name)
+        canonical = name.lower()
 
         # Custom losses (primary path)
         if canonical in cls._custom_losses:
@@ -293,9 +254,8 @@ class LossRegistry:
 
         # If not found
         available = sorted(cls._custom_losses)
-        raise ValueError(
-            f"Unknown loss: '{name}' (canonical: '{canonical}'). Available losses: {available}"
-        )
+        hint = retired_loss_hint(name)
+        raise ValueError(f"Unknown loss: '{name}'.{hint} Available losses: {available}")
 
     @classmethod
     def list_available(cls) -> list[str]:
@@ -304,24 +264,19 @@ class LossRegistry:
 
     @classmethod
     def canonical_name(cls, name: str) -> str:
-        """Resolve an alias to its canonical registry name (``mse`` -> ``l2``).
+        """The registry key for ``name``: lower-cased, nothing else.
 
-        The public seam for alias resolution. Unregistered names pass through
-        unchanged, so callers that legitimately handle non-registry terms (a
-        strategy-inline lambda such as ``pre_dc_kspace``) can canonicalise
-        unconditionally. Reach for this rather than ``_aliases.get(n, n)``: code that
-        keys on the RAW name treats ``mae`` and ``l1`` as two losses and double-counts
-        them.
+        Names are canonical or unknown; there is no spelling table. Unregistered names pass
+        through, so callers that handle non-registry terms (a strategy-inline lambda such
+        as ``pre_dc_kspace``) can fold case unconditionally.
         """
-        lookup_name = name.lower()
-        return cls._aliases.get(lookup_name, lookup_name)
+        return name.lower()
 
     @classmethod
     def is_registered(cls, name: str) -> bool:
         """Return whether ``name`` resolves to a registered loss.
 
-        Mirrors the resolution order used by :meth:`create` (alias →
-        canonical → custom losses) but instantiates nothing. Used by the
+        Mirrors :meth:`create` (lower-cased canonical name) but instantiates nothing. Used by the
         startup loss audit to validate configured loss names without
         paying the construction cost (e.g. the VGG backbone of
         ``perceptual``).
@@ -332,8 +287,7 @@ class LossRegistry:
     def get_loss_class(cls, name: str) -> type[nn.Module] | None:
         """The registered class for ``name``, or ``None`` if unregistered.
 
-        Mirrors :meth:`create`'s resolution order (alias → canonical → custom
-        losses) but constructs nothing, so a caller can ask what a loss's
+        Mirrors :meth:`create`'s resolution (lower-cased canonical name) but constructs nothing, so a caller can ask what a loss's
         ``__init__`` accepts without paying the construction cost (the VGG
         backbone of ``perceptual``, say).
 
@@ -342,12 +296,6 @@ class LossRegistry:
         losses — the double-count :meth:`canonical_name` exists to prevent.
         """
         return cls._custom_losses.get(cls.canonical_name(name))
-
-    @classmethod
-    def get_loss_aliases(cls, name: str) -> list[str]:
-        """Get all aliases for a loss."""
-        canonical = cls.canonical_name(name)
-        return [alias for alias, canon in cls._aliases.items() if canon == canonical]
 
     @classmethod
     def get_loss_capabilities(cls, name: str) -> LossCapabilities | None:
@@ -375,7 +323,7 @@ class LossRegistry:
         reason an un-annotated one did, and any tightening of the ``None``
         branch would have started rejecting them.
         """
-        canonical = cls._aliases.get(name.lower(), name.lower())
+        canonical = name.lower()
         explicit = cls._loss_capabilities.get(canonical)
         if explicit is not None:
             return explicit
@@ -396,14 +344,13 @@ class LossRegistry:
 
     @classmethod
     def get_loss_info(cls, name: str) -> dict[str, Any]:
-        """Get metadata about a loss, resolving aliases the way :meth:`create` does."""
+        """Get metadata about a registered loss."""
         loss_cls = cls.get_loss_class(name)
         if loss_cls is None:
             raise KeyError(f"Unknown loss: {name}")
         return {
             "name": name,
             "description": loss_cls.__doc__ or "",
-            "aliases": cls.get_loss_aliases(name),
             "type": "custom",
         }
 
@@ -411,7 +358,6 @@ class LossRegistry:
 # Convenience functions
 def register_loss(
     name: str,
-    aliases: list[str] | None = None,
     domain: str | None = None,
     compatible_with: list[str] | None = None,
     capabilities: LossCapabilities | None = None,
@@ -422,7 +368,6 @@ def register_loss(
 
     Args:
         name: Canonical loss name (lowercase, snake_case).
-        aliases: Optional alternative names.
         domain: One of :data:`REGISTRABLE_DOMAINS`; anything else raises at
             import. When it is a SIGNAL domain the LossBuilder validates that
             this loss is placed under the matching ``losses.<domain>_losses``
@@ -439,7 +384,6 @@ def register_loss(
     """
     return LossRegistry.register(
         name,
-        aliases=aliases,
         domain=domain,
         compatible_with=compatible_with,
         capabilities=capabilities,
@@ -466,7 +410,7 @@ def compatible_domains(name: str) -> frozenset[str]:
     meant a domain or meant a strategy. ``test_registry.py`` pins the polluted
     set so it can shrink but not grow.
     """
-    canonical = LossRegistry._aliases.get(name.lower(), name.lower())
+    canonical = name.lower()
     meta = LossRegistry._loss_domains.get(canonical)
     if meta is None:
         return frozenset()
@@ -489,7 +433,7 @@ def create_loss(name: str, **kwargs: Any) -> nn.Module:
     """Create a loss instance by name.
 
     Args:
-        name: Loss name or alias
+        name: Canonical loss name
         **kwargs: Arguments for loss constructor
 
     Returns:

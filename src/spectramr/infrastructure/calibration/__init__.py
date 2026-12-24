@@ -19,13 +19,15 @@ broader roadmap context.
 """
 
 from .chd import CalibratedHallucinationDetector, dkw_slack
-from .conformal import ConformalCalibrator, IConformalCalibrator
+from .conformal import ConformalCalibrator, IConformalCalibrator, conformal_p_value
 from .dice_risk_certificate import (
     DiceRiskCertificate,
     DiceRiskReport,
     hoeffding_risk_upper_bound,
     rcps_threshold,
 )
+from .drift_monitor import DriftAlarm, DriftMonitor, group_coverage
+from .ood_gate import ConformalOODGate, label_groups
 from .pac_bayes_certificate import (
     PACBayesCertificate,
     PACBayesReport,
@@ -59,6 +61,9 @@ __all__ = [
     "CalibrationScoreFn",
     "ConformalCalibrationRunner",
     "ConformalCalibrator",
+    "ConformalOODGate",
+    "DriftAlarm",
+    "DriftMonitor",
     "DiceRiskCertificate",
     "DiceRiskReport",
     "IConformalCalibrator",
@@ -68,9 +73,12 @@ __all__ = [
     "PathologyRecallReport",
     "absolute_residual",
     "conformalised_quantile_regression",
+    "conformal_p_value",
     "dkw_slack",
+    "group_coverage",
     "hoeffding_recall_lower_bound",
     "hoeffding_risk_upper_bound",
+    "label_groups",
     "list_calibration_scores",
     "marker_basis_condition_number",
     "mcallester_complexity_term",

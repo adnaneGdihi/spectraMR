@@ -4,6 +4,9 @@ import logging
 
 import torch
 
+from spectramr.core.compute_device import resolve_torch_device
+from spectramr.core.device_backend import memory_backend
+
 logger = logging.getLogger(__name__)
 
 
@@ -176,10 +179,12 @@ def get_device() -> torch.device:
     """Get the best available device for PyTorch operations.
 
     Returns:
-        torch.device: CUDA device if available, otherwise CPU
+        torch.device: the accelerator when one is available (CUDA, then MPS), otherwise CPU.
+            A non-heavy utility query: a heavy pipeline resolves its device through
+            ``core.compute_device`` itself and raises instead of degrading.
 
     """
-    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return torch.device(resolve_torch_device("auto", pipeline="utility", source="get_device").device)
 
 
 def log_memory_usage(device: torch.device, message: str = "") -> None:
@@ -190,7 +195,8 @@ def log_memory_usage(device: torch.device, message: str = "") -> None:
         message: Optional message prefix for logging
 
     """
-    if device.type == "cuda":
-        allocated = torch.cuda.memory_allocated(device) / (1024**2)
-        reserved = torch.cuda.memory_reserved(device) / (1024**2)
+    backend = memory_backend(device)
+    if backend is not None:
+        allocated = backend.memory_allocated(device) / (1024**2)
+        reserved = backend.memory_reserved(device) / (1024**2)
         logger.debug(f"{message} - Allocated: {allocated:.2f} MB, Reserved: {reserved:.2f} MB")

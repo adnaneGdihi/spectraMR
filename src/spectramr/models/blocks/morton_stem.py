@@ -183,20 +183,7 @@ class MortonLocalityStem(nn.Module):
             x: Input image [B, C, H, W].
 
         Returns:
-            Z-ordered token sequence [B, L, D] where L = grid_h * grid_w.
-
-        forward method for MortonLocalityStem.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Z-ordered token sequence [B, L, D] where L = grid_h * grid_w."""
         patches = self.proj(x)  # [B, D, grid_h, grid_w]
         seq = rearrange(patches, "b c h w -> b (h w) c")
         return seq[:, self.morton_fwd, :]
@@ -284,23 +271,7 @@ class QuadScanFusion(nn.Module):
             z_trev: Transposed reverse sequence (auto-computed if None).
 
         Returns:
-            Fused output [B, L, D] in forward Z-order space.
-
-        forward method for QuadScanFusion.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            z_fwd (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            z_rev (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            z_tfwd (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            z_trev (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Fused output [B, L, D] in forward Z-order space."""
         if z_rev is None:
             z_rev = torch.flip(z_fwd, dims=[1])
         if z_tfwd is None:

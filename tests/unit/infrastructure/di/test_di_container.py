@@ -583,3 +583,68 @@ def test_autowire_still_resolves_with_cached_typing_namespace():
     assert isinstance(c.b, MockServiceB)
     assert isinstance(c.b.a, MockServiceA)
     assert c.value == 42
+
+
+class _Closable:
+    def __init__(self, *, fail: bool = False) -> None:
+        self.closed = 0
+        self._fail = fail
+
+    def close(self) -> None:
+        self.closed += 1
+        if self._fail:
+            raise RuntimeError("planted close failure")
+
+
+class _ShutsDown:
+    def __init__(self) -> None:
+        self.shut = 0
+
+    def shutdown(self) -> None:
+        self.shut += 1
+
+
+class _IA:
+    pass
+
+
+class _IB:
+    pass
+
+
+def test_shutdown_closes_a_service_registered_under_two_keys_exactly_once():
+    container = DIContainer()
+    svc = _Closable()
+    container.register(_IA, svc)
+    container.register(_IB, svc)
+    container.resolve(_IA)
+    container.shutdown()
+    assert svc.closed == 1
+    assert not container.has_service(_IA)
+
+
+def test_shutdown_closes_registered_instances_that_were_never_resolved():
+    container = DIContainer()
+    svc = _ShutsDown()
+    container.register(_IA, svc)
+    container.shutdown()
+    assert svc.shut == 1
+
+
+def test_shutdown_never_builds_a_provider_or_a_type_impl():
+    container = DIContainer()
+    built: list[str] = []
+    container.register(_IA, provider=lambda: built.append("provider") or _Closable())
+    container.register(_IB, _Closable)
+    container.shutdown()
+    assert built == []
+
+
+def test_a_failing_close_does_not_stop_the_others(caplog):
+    container = DIContainer()
+    bad, good = _Closable(fail=True), _Closable()
+    container.register(_IA, bad)
+    container.register(_IB, good)
+    container.shutdown()
+    assert (bad.closed, good.closed) == (1, 1)
+    assert any(r.exc_info and "planted close failure" in str(r.exc_info[1]) for r in caplog.records)

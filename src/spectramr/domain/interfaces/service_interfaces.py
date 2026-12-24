@@ -13,7 +13,6 @@ if TYPE_CHECKING:
     from spectramr.config.settings import TrainingSettings
 
 import torch
-from torch import nn
 
 from spectramr.domain.entities.data.types import MetricsDict, TensorDict
 
@@ -277,22 +276,6 @@ class IMetricsService(ABC):
     @abstractmethod
     def log_metrics(self, step: int) -> None:
         """Log metrics at a specific step."""
-
-
-class IMemoryOptimizationService(ABC):
-    """Interface for memory optimization."""
-
-    @abstractmethod
-    def optimize_memory_usage(self) -> None:
-        """Optimize memory usage."""
-
-    @abstractmethod
-    def clear_cache(self) -> None:
-        """Clear memory cache."""
-
-    @abstractmethod
-    def get_memory_stats(self) -> dict[str, float]:
-        """Get memory statistics."""
 
 
 class I3DGenerator(ABC):

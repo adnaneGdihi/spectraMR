@@ -39,11 +39,6 @@ class ServiceRegistration:
     error_message: str | None = None
 
     def __str__(self) -> str:
-        """__str__.
-
-        Returns:
-            str: Description.
-        """
         status = "✅ REGISTERED" if self.registered else "❌ MISSING"
         impl = f" ({self.implementation_type})" if self.implementation_type else ""
         return f"{status} {self.name}{impl}"
@@ -188,7 +183,7 @@ def verify_startup_services(container: Any, fail_on_missing: bool = True) -> boo
     # Log summary (if logging available)
     try:
         logging_service = container.resolve(ILoggingService)
-        logging_service.log_info(result.summary(), level="info")
+        logging_service.log_info(result.summary())
     except Exception:
         # DI logging service not available; fall back to the stdlib logger.
         logger.info(result.summary())

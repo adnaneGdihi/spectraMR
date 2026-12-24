@@ -1,6 +1,9 @@
 """Fitness function: no NEW oversized files or over-deep inheritance towers.
 
-Cached-cascade Phase 0, report-only baseline. Flags source files > 300 LOC and
+Cached-cascade Phase 0, report-only baseline. Flags source files and
+``verification/bend`` files > 300 LOC (a proof carrying the generated marker of an
+existing ``scripts/bend`` generator whose ``TARGET`` is that proof is exempt, and so is an
+owner-signed ``LAWS.bend`` under ``verification/bend``), and
 classes whose inheritance chain *through our own classes* exceeds depth 2
 (framework bases like ``nn.Module`` terminate the chain). Existing offenders are
 baselined so they don't block; only NEW ones fail. Structural refactors of the
@@ -45,10 +48,35 @@ CURRENT_SCANS = {
 #: actually IMPORTING the target module, which every scanner here deliberately
 #: avoids (they are pure-AST). Its staleness is owned by
 #: ``test_import_names_resolve.py::test_baseline_has_no_stale_entries``.
+#: ``one_name_per_class.txt`` reads the populated registries, so its staleness is
+#: owned by ``test_one_name_per_class.py::test_baseline_has_no_stale_entries``.
+#: ``device_fallback.txt``, ``paradigm_dispatch.txt`` and
+#: ``training_loop_body_syncs.txt`` are read by their own gates
+#: (``test_device_resolved_through_compute_device.py``, ``test_no_paradigm_dispatch.py``,
+#: ``test_training_loop_body_discipline.py``); the last two also own staleness, the
+#: device-fallback gate does not yet. ``device_backend.txt`` and
+#: ``uncontrolled_seed_sites.txt``, ``depth_second_folds.txt`` and ``depth_second_reads.txt`` are read by their own gates likewise.
 NOT_REPRODUCIBLE_HERE = {
     "step_signature_drift.txt",
     "builder_signature_drift.txt",
     "unresolved_imports.txt",
+    "one_name_per_class.txt",
+    "device_fallback.txt",
+    "paradigm_dispatch.txt",
+    "training_loop_body_syncs.txt",
+    "device_backend.txt",
+    "uncontrolled_seed_sites.txt",
+    "depth_second_folds.txt",
+    "depth_second_reads.txt",
+    # Sublayer gate: read, and checked for staleness, by test_data_sublayers.py.
+    "data_sublayers.txt",
+    # Read, ratcheted and checked for staleness by test_doomed_import_closure.py.
+    "doomed_imports.txt",
+    "normalization_deciders.txt",
+    # Read by test_run_seed_reads.py, which ratchets it; nothing checks its staleness yet.
+    "run_seed_reads.txt",
+    # Read, and checked for growth and staleness, by test_ssot_physics.py.
+    "fft_sites.txt",
 }
 
 #: Flat per-baseline slack a hard growth gate would use (00_MASTER.md §5):

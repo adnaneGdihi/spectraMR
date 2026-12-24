@@ -16,9 +16,9 @@ Fix scaffold:
      ``kspace_to_image`` — so the RSS only mixes coils within one
      contrast.
 
-The single grep-pin below reads ``m4raw_dataset.py``'s source text — the
-producer half, which no test here executes. The strategy half is driven for
-real instead: :func:`test_the_marker_reaches_the_logger_from_a_producer_batch`
+The producer half is the plane M4Raw cross route (``spectramr_io``), covered by
+``tests/unit/data/plane/datasets/test_m4raw_cross.py``. The strategy half is driven for
+real: :func:`test_the_marker_reaches_the_logger_from_a_producer_batch`
 runs ``_compute_validation_metrics`` and reads the kwarg the logger actually
 received. The rest exercise
 :meth:`DiffusionTrainingStrategy._resolve_federated_target_start` directly.
@@ -26,7 +26,6 @@ received. The rest exercise
 
 from __future__ import annotations
 
-import pathlib
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -40,32 +39,6 @@ from spectramr.infrastructure.training.strategies.diffusion import (
     DiffusionTrainingStrategy,
 )
 from spectramr.infrastructure.training.utils.metric_views import MetricViews
-
-# The grep-pin reads a file by path, so anchor on the repo root rather than the
-# process cwd — tests/unit/infrastructure/training/strategies/ -> parents[5].
-REPO_ROOT = pathlib.Path(__file__).resolve().parents[5]
-
-
-# ─── Grep-pin: the dataset must publish the marker. This one stays a source
-# read because nothing here constructs an M4Raw subject; the strategy side is
-# pinned behaviourally below instead.
-
-
-def test_m4raw_dataset_publishes_federated_split_metadata():
-    """Cross-contrast M4Raw must mark the (subject) with the channel boundary.
-
-    Without this metadata, the strategy can't recover the split and the
-    visualization would RSS T1 + T2 anatomy into a single mixed render.
-    """
-    src = (REPO_ROOT / "src/spectramr/data/datasets/m4raw_dataset.py").read_text(
-        encoding="utf-8"
-    )
-    assert 'subject["federated_target_channel_start"]' in src, (
-        "M4RawRepetitionDataset must publish ``federated_target_channel_start`` "
-        "on the cross-contrast subject so the validation save can slice the "
-        "target-contrast half only."
-    )
-
 
 # ─── The strategy half, driven rather than grepped (#1939).
 #
@@ -89,6 +62,7 @@ def _metrics_mock() -> MagicMock:
 
     mock = MagicMock()
     mock.config = SimpleNamespace(
+        metrics=None,
         data=SimpleNamespace(
             processing=DataProcessingConfigSchema(
                 enable_kspace_normalization=False, enable_log_scaling=False

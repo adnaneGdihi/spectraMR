@@ -24,25 +24,12 @@ from typing import Any
 import torch
 import torch.nn as nn
 
+from spectramr.core.rician_noise import absolute_sigma_rician
 from spectramr.infrastructure.physics.fft_ops import centred_freqs, fft2c, ifft2c
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
 
 _SNR_SCALING_LAWS = ("hoult", "learned")
-
-
-def _rician_noise(x: torch.Tensor, sigma: torch.Tensor) -> torch.Tensor:
-    """Add Rician noise with magnitude ``sigma`` to ``x``.
-
-    Rician magnitude is :math:`|x + (n_R + i n_I)|` with independent
-    Gaussian real/imag parts of std :math:`\\sigma`. The function is
-    differentiable in ``sigma`` (used for calibration).
-    """
-    if sigma.ndim == 0:
-        sigma = sigma.view(1)
-    real = torch.randn_like(x) * sigma
-    imag = torch.randn_like(x) * sigma
-    return torch.sqrt((x + real).pow(2) + imag.pow(2))
 
 
 def _smooth_bias_field(x: torch.Tensor, severity: torch.Tensor, n_basis: int = 4) -> torch.Tensor:
@@ -117,7 +104,6 @@ class ULFCorruptionOperator(nn.Module, IGenerator):
         snr_scaling_law: str = "hoult",
         reference_noise_sigma: float = 3.5725e-5,
         reference_b0_t: float | None = 3.0,
-        **kwargs: Any,
     ) -> None:
         super().__init__()
         if snr_scaling_law not in _SNR_SCALING_LAWS:
@@ -179,7 +165,7 @@ class ULFCorruptionOperator(nn.Module, IGenerator):
                 f"ULFCorruptionOperator expects (B, {self._in_channels}, H, W); "
                 f"got {tuple(mag.shape)}."
             )
-        noisy = _rician_noise(mag, self.noise_sigma().view(1, -1, 1, 1))
+        noisy = absolute_sigma_rician(mag, self.noise_sigma().view(1, -1, 1, 1))
         moved = _random_fourier_shift(noisy, self.motion_severity * 5.0)
         biased = _smooth_bias_field(moved, severity=self.recon_artifact_severity.abs())
         return biased * (1.0 + self.coil_bias)
@@ -208,7 +194,6 @@ class HFCorruptionOperator(nn.Module, IGenerator):
         initial_rician_sigma: float = 0.02,
         initial_bias_field_severity: float = 0.05,
         initial_motion_severity: float = 0.01,
-        **kwargs: Any,
     ) -> None:
         super().__init__()
         self._in_channels = in_channels
@@ -241,7 +226,7 @@ class HFCorruptionOperator(nn.Module, IGenerator):
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
         mag = x.abs() if x.is_complex() else x
-        noisy = _rician_noise(mag, self.rician_sigma.abs())
+        noisy = absolute_sigma_rician(mag, self.rician_sigma.abs().view(1))
         biased = _smooth_bias_field(noisy, severity=self.bias_field_severity.abs())
         return _random_fourier_shift(biased, self.motion_severity * 3.0)
 

@@ -19,13 +19,6 @@ class StandardDiffusionUNet(ScoreBasedUNet):
 
     def __init__(self, in_channels=1, out_channels=1, time_emb_dim=128, **kwargs):
         # Map parameter names to ScoreBasedUNet parameters
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            out_channels (Any): Description.
-            time_emb_dim (Any): Description.
-        """
         super().__init__(
             in_channels=in_channels,
             out_channels=out_channels,
@@ -64,15 +57,6 @@ class DiffusionPrior(torch.nn.Module):
         num_inference_steps=50,
         **kwargs,
     ):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            out_channels (Any): Description.
-            time_emb_dim (Any): Description.
-            guidance_scale (Any): Description.
-            num_inference_steps (Any): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -94,21 +78,7 @@ class DiffusionPrior(torch.nn.Module):
         self.diffusion = Diffusion(timesteps=1000, device="cpu")
 
     def forward(self, x, timestep=None):
-        """Forward pass through the denoising model.
-
-        forward method for DiffusionPrior.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            timestep (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass through the denoising model."""
         if timestep is None:
             # If no timestep provided, assume we're denoising
             timestep = torch.randint(

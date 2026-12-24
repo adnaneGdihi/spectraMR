@@ -16,11 +16,12 @@ import torch
 from spectramr_baselines._cdiffmr_upstream import _UPSTREAM_NETWORK_FILE
 from spectramr_baselines.cdiffmr import CDiffMRBaseline
 from spectramr_baselines.fdb import _FDB_SCRIPT_UTIL, FDBBaseline
-from spectramr_baselines.shen2024 import Shen2024Baseline
+from spectramr_baselines.shen2024 import _SHEN_DIR, Shen2024Baseline
 
 from spectramr.infrastructure.reporting.metadata import baseline_provenance
-from spectramr.models.baselines import BaselineAdapter, CoilHandling, FFTNorm
-from spectramr.models.baselines._base import UpstreamLossFamily
+from spectramr.models.baselines import BaselineAdapter
+from spectramr.models.baselines._base_enums import CoilHandling, FFTNorm, UpstreamLossFamily
+from tests.unit.plugins.baselines._upstream_deps import needs_fastmri
 
 # ---------------------------------------------------------------------------
 # Vendored-upstream gates
@@ -45,6 +46,11 @@ needs_cdiffmr = pytest.mark.skipif(
 needs_fdb = pytest.mark.skipif(
     not _FDB_SCRIPT_UTIL.exists(),
     reason=f"FDB {_VENDOR_HINT}",
+)
+# Shen 2024 is a submodule too; its adapter imports ``net.u_net_diffusion`` from the root.
+needs_shen = pytest.mark.skipif(
+    not (_SHEN_DIR / "net" / "u_net_diffusion.py").exists(),
+    reason=f"Shen2024 {_VENDOR_HINT}",
 )
 
 
@@ -73,17 +79,18 @@ def _cuda_actually_usable() -> bool:
         #   Karaoglu2024:FDB    -> no author of the paper, and not its year. It is
         #                          Mirza et al., arXiv:2308.01096 (2023).
         #   Shen2024:CondDiffMRI -> names a conditional-diffusion method; the paper
-        #                          is k-space cold diffusion (Sci. Rep. 14, 2024).
+        #                          is k-space cold diffusion, arXiv:2311.10162 (2023).
         # PREFERRED_MASK_TYPE read `gaussian_density` for both, which names neither
         # a registered accelerator nor a MaskType. The values below are each
         # author's own: CDiffMR's option file selects `fMRI_Ran_AF4_CF0.08_PE320`
-        # (the random family), Shen's `sample_mask.py` builds a 2D Gaussian (#2087).
+        # (the random family). Shen trains and is scored on the cohort's
+        # `density_nested` line ladder, not the authors' Gaussian draw.
         (CDiffMRBaseline, "cdiffmr", "Huang2023:CDiffMR", "random_cartesian"),
         (
             Shen2024Baseline,
             "shen2024",
-            "Shen2024:KSpaceColdDiffusion",
-            "variable_density_2d_gaussian",
+            "Shen2023:KSpaceColdDiffusion",
+            "density_nested",
         ),
         (FDBBaseline, "fdb", "Mirza2023:FDB", "cartesian_peripheral"),
     ],
@@ -132,7 +139,7 @@ def test_validation_sample_default_raises_never_silently_forwards() -> None:
     adapter = _Minimal()
     x = torch.zeros(1, 2, 4, 4)
     with pytest.raises(NotImplementedError, match="no wired reverse-sampling validation"):
-        adapter.validation_sample(x, x)
+        adapter.validation_sample(x, x, mask=torch.ones(1, 1, 4, 4), acceleration=2)
 
 
 @pytest.mark.parametrize(
@@ -140,7 +147,7 @@ def test_validation_sample_default_raises_never_silently_forwards() -> None:
     [
         (CDiffMRBaseline, CoilHandling.RSS),
         (Shen2024Baseline, CoilHandling.RSS),
-        (FDBBaseline, CoilHandling.MULTI_COIL_KSPACE),
+        (FDBBaseline, CoilHandling.RSS),
     ],
 )
 def test_coil_handling_matches_paper(cls: type, expected_coil: CoilHandling) -> None:
@@ -156,6 +163,7 @@ def test_fft_norm_is_ortho(cls: type) -> None:
     assert cls.PREFERRED_FFT_NORM is FFTNorm.ORTHO
 
 
+@needs_shen
 def test_shen2024_forwards_through_the_authors_unet() -> None:
     """Shen is wired now; this pins WHAT it is wired to.
 
@@ -172,6 +180,7 @@ def test_shen2024_forwards_through_the_authors_unet() -> None:
     assert out.shape == (1, 2, 64, 64)
 
 
+@needs_shen
 def test_shen2024_holds_the_published_capacity() -> None:
     """``Unet(dim=64, dim_mults=(1,2,4,8), channels=2)`` -- the notebook's build.
 
@@ -188,6 +197,7 @@ def test_shen2024_holds_the_published_capacity() -> None:
     )
 
 
+@needs_shen
 def test_shen2024_sample_raises_off_an_accelerator() -> None:
     """FINDING 21/upstream `.cuda()` hard-code: the reverse loop refuses on CPU, loudly.
 
@@ -196,25 +206,21 @@ def test_shen2024_sample_raises_off_an_accelerator() -> None:
     CUDA error surface with no context.
     """
     adapter = Shen2024Baseline(image_size=32, timesteps=5)
-    x = torch.randn(1, 2, 32, 32)
+    k = torch.zeros(1, 1, 32, 32, 2)
+    mask = torch.ones(1, 1, 32, 32)
     with pytest.raises(RuntimeError, match=r"hard-codes `\.cuda\(\)`"):
-        adapter.sample(x)
+        adapter.sample(k, mask, mask[:, :, :1, :])
 
 
-def test_shen2024_validation_sample_delegates_to_sample() -> None:
-    """`validation_sample` is `sample()` driven from the input -- same guard."""
-    adapter = Shen2024Baseline(image_size=32, timesteps=5)
-    x = torch.randn(1, 2, 32, 32)
-    with pytest.raises(RuntimeError, match=r"hard-codes `\.cuda\(\)`"):
-        adapter.validation_sample(input_batch=x, target_batch=torch.zeros_like(x))
-
-
+@needs_shen
 @pytest.mark.skipif(not _cuda_actually_usable(), reason="no usable CUDA device on this box")
 def test_shen2024_sample_runs_the_real_reverse_loop_on_an_accelerator() -> None:
     """On a working accelerator, `sample()` runs upstream's real reverse loop."""
     adapter = Shen2024Baseline(image_size=32, timesteps=3).cuda()
     x = torch.randn(1, 2, 32, 32, device="cuda")
-    out = adapter.sample(x)
+    mask = torch.zeros(1, 1, 32, 32, device="cuda")
+    mask[..., 12:20] = 1
+    out = adapter.validation_sample(x, x, mask=mask, acceleration=4, slice_keys=["s:0"])
     assert out.shape == x.shape
 
 
@@ -399,13 +405,22 @@ def test_cdiffmr_upstream_process_does_not_double_the_checkpoint() -> None:
     )
 
 
+@needs_shen
+def _half_lines(size: int) -> torch.Tensor:
+    mask = torch.zeros(1, 1, size, size)
+    mask[..., ::2] = 1
+    return mask
+
+
+@needs_shen
+@needs_fastmri
 def test_shen2024_upstream_process_does_not_double_the_checkpoint() -> None:
     """Building the lazy `KspaceDiffusion` must not change `state_dict()`."""
     adapter = Shen2024Baseline(image_size=32, timesteps=5)
     before_keys = set(adapter.state_dict())
     before_children = set(dict(adapter.named_children()))
 
-    adapter.training_loss(torch.randn(1, 2, 32, 32))  # builds `_process()` lazily
+    adapter.training_loss(torch.randn(1, 2, 32, 32), mask=_half_lines(32))  # builds lazily
 
     assert set(adapter.state_dict()) == before_keys, (
         "building the upstream KspaceDiffusion changed state_dict() -- it "
@@ -605,10 +620,14 @@ def test_fdb_validation_refuses_a_schedule_too_short_for_its_mask() -> None:
     Upstream ``create_mask`` would rejection-sample forever here, so validation names
     the round that fails instead of hanging the run at its first eval interval.
     """
-    adapter = FDBBaseline(image_size=32, bridge_steps=3)
+    adapter = FDBBaseline(image_size=32, bridge_steps=3, model_kwarg_overrides={"num_channels": 32})
     x = torch.randn(1, 2, 32, 32)
+    mask = torch.zeros(1, 1, 32, 32)
+    mask[..., ::2] = 1
     with pytest.raises(ValueError, match="cannot finish on this mask"):
-        adapter.validation_sample(input_batch=x, target_batch=x)
+        adapter.validation_sample(
+            input_batch=x, target_batch=x, mask=mask, acceleration=2, slice_keys=["s:0"]
+        )
 
 
 @needs_cdiffmr
@@ -622,7 +641,7 @@ def test_cdiffmr_sample_raises_off_an_accelerator() -> None:
     adapter = CDiffMRBaseline(resolution=32)
     x = torch.randn(1, 2, 32, 32)
     with pytest.raises(RuntimeError, match=r"hard-codes `\.cuda\(\)`"):
-        adapter.sample(x_start=x)
+        adapter.sample(x_start=x, x_obs=x, mask=torch.ones(1, 1, 32, 32))
 
 
 @needs_cdiffmr
@@ -631,21 +650,22 @@ def test_cdiffmr_sample_runs_the_real_reverse_loop_on_an_accelerator() -> None:
     """On a working accelerator, `sample()` is wired for real, not deferred."""
     adapter = CDiffMRBaseline(resolution=32, num_steps=3).cuda()
     x = torch.randn(1, 2, 32, 32, device="cuda")
-    out = adapter.sample(x_start=x)
+    out = adapter.sample(x_start=x, x_obs=x, mask=torch.ones(1, 1, 32, 32, device="cuda"))
     assert out.shape == x.shape
 
 
 @needs_cdiffmr
-def test_cdiffmr_validation_sample_delegates_to_sample(monkeypatch) -> None:
-    """`validation_sample` is `sample()` driven from the input -- same guard.
-
-    The upstream ships no mask below pe48, so the mask is stubbed to reach the guard.
-    """
+def test_cdiffmr_validation_sample_delegates_to_sample() -> None:
+    """`validation_sample` is `sample()` driven from the masked input -- same guard."""
     adapter = CDiffMRBaseline(resolution=32)
-    monkeypatch.setattr(adapter, "acquisition_mask_tensor", lambda device: torch.ones(1, 1, 32, 32))
     x = torch.randn(1, 2, 32, 32)
     with pytest.raises(RuntimeError, match=r"hard-codes `\.cuda\(\)`"):
-        adapter.validation_sample(input_batch=x, target_batch=torch.zeros_like(x))
+        adapter.validation_sample(
+            input_batch=x,
+            target_batch=torch.zeros_like(x),
+            mask=adapter.validation_mask(2, tuple(x.shape), x.device),
+            acceleration=2,
+        )
 
 
 @pytest.mark.parametrize(
@@ -690,7 +710,14 @@ def test_vendored_dir_resolves_to_the_checkout_holding_external_baselines() -> N
         )
 
 
-@pytest.mark.parametrize("cls", [CDiffMRBaseline, Shen2024Baseline, FDBBaseline])
+@pytest.mark.parametrize(
+    "cls",
+    [
+        pytest.param(CDiffMRBaseline, marks=needs_cdiffmr),
+        pytest.param(Shen2024Baseline, marks=needs_shen),
+        pytest.param(FDBBaseline, marks=needs_fdb),
+    ],
+)
 def test_unconsumed_model_kwargs_are_reported_in_provenance(cls: type) -> None:
     """A model_kwargs key that names no parameter must be visible, not vanish.
 
@@ -725,6 +752,7 @@ def test_unconsumed_model_kwargs_are_reported_in_provenance(cls: type) -> None:
     assert "bridge_steps" not in reported, "a CONSUMED knob must not be reported as dropped"
 
 
+@needs_shen
 def test_provenance_reports_empty_string_when_nothing_was_dropped() -> None:
     """Consumed-everything and never-asked must not render alike.
 

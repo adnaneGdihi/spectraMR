@@ -17,11 +17,6 @@ class DifferentiableBlochSimulator(nn.Module):
     """
 
     def __init__(self, sequence_type="SE"):
-        """__init__.
-
-        Args:
-            sequence_type (Any): Description.
-        """
         super().__init__()
         self.sequence_type = sequence_type
 
@@ -30,23 +25,7 @@ class DifferentiableBlochSimulator(nn.Module):
         tissue_maps: [Batch, 3, H, W] -> (ProtonDensity, T1, T2)
         TR: Repetition Time (ms)
         TE: Echo Time (ms)
-        alpha: Flip Angle (degrees), defaults to 90 if None
-
-        forward method for DifferentiableBlochSimulator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            tissue_maps (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            TR (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            TE (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            alpha (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        alpha: Flip Angle (degrees), defaults to 90 if None"""
         # Ensure positive values
         tissue_maps = torch.abs(tissue_maps)
 
@@ -214,23 +193,7 @@ class ContinuousBlochODE(nn.Module):
                 displacements.  ``None`` for static imaging.
 
         Returns:
-            Signal time series ``[n_steps, B, 1, H, W]``.
-
-        forward method for ContinuousBlochODE.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            tissue_maps (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            n_steps (int): Expected input tensor.
-            tr (float): Expected input tensor.
-            deformation_z_sequence (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Signal time series ``[n_steps, B, 1, H, W]``."""
         tissue_maps = torch.abs(tissue_maps)
         m0 = tissue_maps[:, 0:1]
         t1 = tissue_maps[:, 1:2]

@@ -8,10 +8,12 @@ import pytest
 import torch
 from torch import nn
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.heteroscedastic_ulf_strategy import (
     HeteroscedasticULFStrategy,
     compute_heteroscedastic_ulf_losses,
 )
+from tests.utils.weight_table_stub import weight_table
 
 
 class _TwoChannelNet(nn.Module):
@@ -67,7 +69,9 @@ def test_validation_forward_returns_two_channels_for_calibration() -> None:
     # Validation returns the full [mean, logvar] output so gaussian_nll can score the
     # variance (the B-2.9 calibration claim is measured, not invisible — pitfall #18).
     strat = object.__new__(HeteroscedasticULFStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=_TwoChannelNet())
+    strat.config = types.SimpleNamespace(validation=None, data=None)
     x = torch.rand(2, 1, 16, 16)
     pred = strat._validation_forward(x, {"use_dc": False})
     assert pred.shape == (2, 2, 16, 16)  # [mean, logvar]
@@ -85,6 +89,7 @@ def test_apply_metric_transforms_is_noop_for_distribution_head() -> None:
     2-channel head flows to ``gaussian_nll`` (which slices it) untouched.
     """
     strat = object.__new__(HeteroscedasticULFStrategy)
+    strat.loop_state = LoopState()
     strat.config = types.SimpleNamespace(validation=None, data=None)
     pred = torch.rand(2, 2, 16, 16)  # [mean, logvar]
     target = torch.rand(2, 1, 16, 16)  # 1-channel clean image
@@ -104,6 +109,7 @@ def test_prediction_for_visualization_returns_mean_channel() -> None:
     channel 0 so a single-channel mean flows through ``to_magnitude`` untouched.
     """
     strat = object.__new__(HeteroscedasticULFStrategy)
+    strat.loop_state = LoopState()
     mean = torch.rand(2, 1, 16, 16)
     logvar = torch.rand(2, 1, 16, 16)
     pred = torch.cat([mean, logvar], dim=1)  # [mean, logvar]
@@ -124,6 +130,7 @@ def test_gaussian_nll_metric_scores_noop_transformed_head() -> None:
     from spectramr.core.metrics.registry import MetricsRegistry
 
     strat = object.__new__(HeteroscedasticULFStrategy)
+    strat.loop_state = LoopState()
     strat.config = types.SimpleNamespace(validation=None, data=None)
     pred = torch.rand(2, 2, 16, 16)
     target = torch.rand(2, 1, 16, 16)
@@ -176,6 +183,8 @@ def test_compute_losses_accepts_canonical_trainingbatch() -> None:
 
     tb = BatchAdapter.from_dict(_batch())
     strat = object.__new__(HeteroscedasticULFStrategy)
+    strat.loop_state = LoopState()
+    strat._loss_weight_table = weight_table({"heteroscedastic_ulf": 1.0})
     strat.env = types.SimpleNamespace(generator=_TwoChannelNet())
 
     out = strat._compute_losses_impl(
@@ -201,6 +210,7 @@ def test_train_step_width_guard_allows_distribution_head() -> None:
     import types
 
     st = object.__new__(HeteroscedasticULFStrategy)
+    st.loop_state = LoopState()
     st.config = types.SimpleNamespace(
         model=types.SimpleNamespace(
             model_type="configurable_unet", in_channels=1, out_channels=2

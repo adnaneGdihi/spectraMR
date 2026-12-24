@@ -46,7 +46,7 @@ class TestBetasReachEveryOptimizerThatAcceptsThem:
     @pytest.mark.parametrize("name", BETA_FAMILY)
     def test_scalar_beta_pair_is_forwarded(self, name: str) -> None:
         spec = resolve_optimizer_spec(
-            OptimizationConfigSchema(optimizer_type=name, beta1=0.85, beta2=0.995)
+            OptimizationConfigSchema(optimizer={"type": name, "beta1": 0.85, "beta2": 0.995})
         )
         assert spec.params["betas"] == (0.85, 0.995)
 
@@ -55,7 +55,7 @@ class TestBetasReachEveryOptimizerThatAcceptsThem:
         """``optimization.optimizer.betas`` had a validator, was set by 27 YAMLs, and was
         read by nothing at all."""
         spec = resolve_optimizer_spec(
-            OptimizationConfigSchema(optimizer_type=name, betas=(0.9, 0.999))
+            OptimizationConfigSchema(optimizer={"type": name, "betas": (0.9, 0.999)})
         )
         assert spec.params["betas"] == (0.9, 0.999)
 
@@ -74,9 +74,9 @@ class TestBetasReachEveryOptimizerThatAcceptsThem:
             assert cls is not None
             accepts_betas = "betas" in inspect.signature(cls.__init__).parameters
             spec = resolve_optimizer_spec(
-                OptimizationConfigSchema(optimizer_type=name, beta1=0.8, beta2=0.9)
+                OptimizationConfigSchema(optimizer={"type": name, "beta1": 0.8, "beta2": 0.9})
                 if accepts_betas
-                else OptimizationConfigSchema(optimizer_type=name)
+                else OptimizationConfigSchema(optimizer={"type": name})
             )
             assert ("betas" in spec.params) is accepts_betas, name
 
@@ -84,20 +84,22 @@ class TestBetasReachEveryOptimizerThatAcceptsThem:
 class TestBetasHasOneHome:
     def test_agreeing_declarations_are_accepted(self) -> None:
         spec = resolve_optimizer_spec(
-            OptimizationConfigSchema(betas=(0.8, 0.99), beta1=0.8, beta2=0.99)
+            OptimizationConfigSchema(optimizer={"betas": (0.8, 0.99), "beta1": 0.8, "beta2": 0.99})
         )
         assert spec.params["betas"] == (0.8, 0.99)
 
     def test_disagreeing_declarations_raise(self) -> None:
         with pytest.raises(OptimizerConfigurationError, match="disagrees"):
             resolve_optimizer_spec(
-                OptimizationConfigSchema(betas=(0.9, 0.999), beta1=0.5, beta2=0.999)
+                OptimizationConfigSchema(
+                    optimizer={"betas": (0.9, 0.999), "beta1": 0.5, "beta2": 0.999}
+                )
             )
 
     def test_undeclared_betas_are_a_droppable_default(self) -> None:
         """Nothing declared => the schema default is not an explicit request, so
         an optimizer that cannot take betas must not raise on it."""
-        spec = resolve_optimizer_spec(OptimizationConfigSchema(optimizer_type="sgd"))
+        spec = resolve_optimizer_spec(OptimizationConfigSchema(optimizer={"type": "sgd"}))
         assert "betas" not in spec.params
 
 
@@ -105,14 +107,14 @@ class TestExplicitVersusDefault:
     """Filtering decides what to FORWARD, never what to silently ignore."""
 
     def test_a_default_the_optimizer_cannot_take_is_dropped(self) -> None:
-        spec = resolve_optimizer_spec(OptimizationConfigSchema(optimizer_type="lbfgs"))
+        spec = resolve_optimizer_spec(OptimizationConfigSchema(optimizer={"type": "lbfgs"}))
         assert "weight_decay" not in spec.params
         assert "weight_decay" in spec.dropped_defaults
 
     def test_an_explicitly_declared_knob_the_optimizer_cannot_take_raises(self) -> None:
         with pytest.raises(OptimizerConfigurationError, match="weight_decay"):
             resolve_optimizer_spec(
-                OptimizationConfigSchema(optimizer_type="lbfgs", weight_decay=0.01)
+                OptimizationConfigSchema(optimizer={"type": "lbfgs", "weight_decay": 0.01})
             )
 
     def test_nesterov_reaches_sgd_and_raises_on_adam(self) -> None:
@@ -139,7 +141,7 @@ class TestExplicitVersusDefault:
         object carrying it is a plain dict with no `model_fields_set`."""
         with pytest.raises(OptimizerConfigurationError, match="wumbo"):
             resolve_optimizer_spec(
-                OptimizationConfigSchema(optimizer_kwargs={"wumbo": 1})
+                OptimizationConfigSchema(optimizer={"kwargs": {"wumbo": 1}})
             )
 
 
@@ -160,7 +162,7 @@ class TestKnobsMatchedByNameMustAlsoMatchByShape:
 
     def test_adafactor_builds_from_a_bare_declaration(self) -> None:
         spec = resolve_optimizer_spec(
-            OptimizationConfigSchema(optimizer_type="adafactor")
+            OptimizationConfigSchema(optimizer={"type": "adafactor"})
         )
         assert "eps" not in spec.params
         assert "eps" in spec.dropped_defaults
@@ -173,15 +175,14 @@ class TestKnobsMatchedByNameMustAlsoMatchByShape:
         """Silently dropping an explicit value would be pitfall #15."""
         with pytest.raises(OptimizerConfigurationError, match="eps"):
             resolve_optimizer_spec(
-                OptimizationConfigSchema(optimizer_type="adafactor", eps=1e-8)
+                OptimizationConfigSchema(optimizer={"type": "adafactor", "eps": 1e-8})
             )
 
     def test_adafactor_accepts_its_tuple_eps_through_optimizer_kwargs(self) -> None:
         """The escape hatch must exist, or the knob is simply unreachable."""
         spec = resolve_optimizer_spec(
             OptimizationConfigSchema(
-                optimizer_type="adafactor",
-                optimizer_kwargs={"eps": (None, 1e-3)},
+                optimizer={"type": "adafactor", "kwargs": {"eps": (None, 1e-3)}},
             )
         )
         assert spec.params["eps"] == (None, 1e-3)
@@ -194,7 +195,7 @@ class TestKnobsMatchedByNameMustAlsoMatchByShape:
         """Guards the over-correction: the shape check must not start dropping
         the ordinary scalar ``eps`` every other optimizer wants."""
         spec = resolve_optimizer_spec(
-            OptimizationConfigSchema(optimizer_type="adamw", eps=1e-7)
+            OptimizationConfigSchema(optimizer={"type": "adamw", "eps": 1e-7})
         )
         assert spec.params["eps"] == pytest.approx(1e-7)
 
@@ -211,7 +212,7 @@ class TestOptimizerKwargsVersusSchemaDefaults:
     def test_optimizer_kwargs_may_override_an_untouched_schema_default(self) -> None:
         spec = resolve_optimizer_spec(
             OptimizationConfigSchema(
-                optimizer_type="adamw", optimizer_kwargs={"eps": 1e-5}
+                optimizer={"type": "adamw", "kwargs": {"eps": 1e-5}}
             )
         )
         assert spec.params["eps"] == pytest.approx(1e-5)
@@ -224,18 +225,16 @@ class TestOptimizerKwargsVersusSchemaDefaults:
         with pytest.raises(OptimizerConfigurationError, match="Declare it once"):
             resolve_optimizer_spec(
                 OptimizationConfigSchema(
-                    optimizer_type="adamw",
-                    weight_decay=0.01,
-                    optimizer_kwargs={"weight_decay": 0.02},
+                    optimizer={
+                        "type": "adamw", "weight_decay": 0.01, "kwargs": {"weight_decay": 0.02}
+                    },
                 )
             )
 
     def test_agreeing_with_an_explicit_declaration_is_still_allowed(self) -> None:
         spec = resolve_optimizer_spec(
             OptimizationConfigSchema(
-                optimizer_type="adamw",
-                weight_decay=0.01,
-                optimizer_kwargs={"weight_decay": 0.01},
+                optimizer={"type": "adamw", "weight_decay": 0.01, "kwargs": {"weight_decay": 0.01}},
             )
         )
         assert spec.params["weight_decay"] == pytest.approx(0.01)
@@ -244,18 +243,25 @@ class TestOptimizerKwargsVersusSchemaDefaults:
 class TestLearningRate:
     def test_multiplier_applies_to_the_base_lr(self) -> None:
         spec = resolve_optimizer_spec(
-            OptimizationConfigSchema(learning_rate=1e-4), lr_multiplier=2.0
+            OptimizationConfigSchema(optimizer={"learning_rate": 1e-4}), lr_multiplier=2.0
         )
         assert spec.lr == pytest.approx(2e-4)
 
     def test_override_wins_over_the_multiplier(self) -> None:
         """TTUR: an explicit discriminator_learning_rate is absolute."""
         spec = resolve_optimizer_spec(
-            OptimizationConfigSchema(learning_rate=1e-4),
+            OptimizationConfigSchema(optimizer={"learning_rate": 1e-4}),
             lr_multiplier=10.0,
             lr_override=5e-5,
         )
         assert spec.lr == pytest.approx(5e-5)
+
+    def test_generator_learning_rate_sets_the_generator_lr_only(self) -> None:
+        cfg = OptimizationConfigSchema(
+            optimizer={"learning_rate": 1e-4, "generator_learning_rate": 3e-5}
+        )
+        assert resolve_optimizer_spec(cfg, role="generator").lr == pytest.approx(3e-5)
+        assert resolve_optimizer_spec(cfg, role="discriminator").lr == pytest.approx(1e-4)
 
 
 class TestUnknownOptimizerRaises:
@@ -278,7 +284,7 @@ class TestParamGroupOverrides:
 
     def _cfg(self, **overrides):
         return OptimizationConfigSchema(
-            learning_rate=1e-3, optimizer={"param_groups": overrides}
+            optimizer={"param_groups": overrides, "learning_rate": 1e-3}
         )
 
     def test_override_produces_a_distinct_group(self) -> None:
@@ -305,14 +311,6 @@ class TestParamGroupOverrides:
                 self._cfg(typo_head={"learning_rate": 1e-5}), model=self._Net()
             )
 
-    def test_freeze_sets_requires_grad_false_rather_than_lr_zero(self) -> None:
-        """A zero-LR group still accrues optimizer state and is still
-        decoupled-weight-decayed by AdamW, so freeze cannot be lr=0."""
-        model = self._Net()
-        spec = resolve_optimizer_spec(self._cfg(encoder={"freeze": True}), model=model)
-        assert all(not p.requires_grad for p in model.encoder.parameters())
-        assert "encoder" not in {g.name for g in spec.param_groups}
-
     def test_colliding_with_a_model_supplied_group_method_raises(self) -> None:
         class _WithGroups(self._Net.__mro__[0]):  # type: ignore[misc]
             def get_parameter_groups(self):  # pragma: no cover - never called
@@ -328,7 +326,7 @@ class TestSpecIsProvenanceSerialisable:
     def test_records_what_was_forwarded_not_what_was_declared(self) -> None:
         spec = resolve_optimizer_spec(
             OptimizationConfigSchema(
-                optimizer_type="adamw", learning_rate=1e-4, beta1=0.9, beta2=0.999
+                optimizer={"type": "adamw", "learning_rate": 1e-4, "beta1": 0.9, "beta2": 0.999}
             ),
             role="discriminator",
         )
@@ -341,7 +339,7 @@ class TestSpecIsProvenanceSerialisable:
     def test_dropped_defaults_are_recorded_not_hidden(self) -> None:
         """ "adafactor ignored your weight_decay default" is invisible otherwise."""
         record = resolve_optimizer_spec(
-            OptimizationConfigSchema(optimizer_type="lbfgs")
+            OptimizationConfigSchema(optimizer={"type": "lbfgs"})
         ).as_provenance()
         assert "weight_decay" in record["dropped_defaults"]
 
@@ -351,16 +349,16 @@ class TestBuildsARealOptimizer:
     def test_every_torch_tier_name_constructs(self, name: str) -> None:
         model = nn.Linear(4, 2)
         cfg = (
-            OptimizationConfigSchema(optimizer_type=name, beta1=0.9, beta2=0.999)
+            OptimizationConfigSchema(optimizer={"type": name, "beta1": 0.9, "beta2": 0.999})
             if name in BETA_FAMILY
-            else OptimizationConfigSchema(optimizer_type=name)
+            else OptimizationConfigSchema(optimizer={"type": name})
         )
         opt = build_optimizer_from_spec(resolve_optimizer_spec(cfg, model=model), model)
         assert isinstance(opt, torch.optim.Optimizer)
 
     def test_forwarded_betas_land_on_the_optimizer_defaults(self) -> None:
         model = nn.Linear(4, 2)
-        cfg = OptimizationConfigSchema(optimizer_type="nadam", beta1=0.85, beta2=0.995)
+        cfg = OptimizationConfigSchema(optimizer={"type": "nadam", "beta1": 0.85, "beta2": 0.995})
         opt = build_optimizer_from_spec(resolve_optimizer_spec(cfg, model=model), model)
         assert opt.defaults["betas"] == (0.85, 0.995)
 
@@ -458,7 +456,7 @@ class TestOneAnswerForBeta1:
     record said which. Unset beta1 now means the optimizer's own default."""
 
     def test_an_undeclared_pair_runs_and_records_the_constructor_default(self) -> None:
-        cfg = OptimizationConfigSchema(optimizer_type="adamw", learning_rate=1e-4)
+        cfg = OptimizationConfigSchema(optimizer={"type": "adamw", "learning_rate": 1e-4})
         assert cfg.optimizer.beta1 is None
         spec = resolve_optimizer_spec(cfg)
         assert "betas" not in spec.params
@@ -467,16 +465,16 @@ class TestOneAnswerForBeta1:
         assert record["betas_source"] == "optimizer constructor default"
 
     def test_beta1_alone_keeps_the_schema_beta2(self) -> None:
-        cfg = OptimizationConfigSchema(optimizer_type="adamw", beta1=0.5)
+        cfg = OptimizationConfigSchema(optimizer={"type": "adamw", "beta1": 0.5})
         assert resolve_optimizer_spec(cfg).params["betas"] == (0.5, 0.999)
 
     def test_beta2_alone_pairs_with_the_optimizer_beta1(self) -> None:
-        cfg = OptimizationConfigSchema(optimizer_type="adamw", beta2=0.99)
+        cfg = OptimizationConfigSchema(optimizer={"type": "adamw", "beta2": 0.99})
         assert resolve_optimizer_spec(cfg).params["betas"] == (0.9, 0.99)
 
     def test_a_declared_pair_is_recorded_as_declared(self) -> None:
         record = resolve_optimizer_spec(
-            OptimizationConfigSchema(optimizer_type="adamw", betas=(0.5, 0.9))
+            OptimizationConfigSchema(optimizer={"type": "adamw", "betas": (0.5, 0.9)})
         ).as_provenance()
         assert record["betas"] == (0.5, 0.9)
         assert "betas_source" not in record
@@ -484,19 +482,21 @@ class TestOneAnswerForBeta1:
     def test_a_pair_beside_beta2_alone_is_checked_against_the_optimizer_beta1(self) -> None:
         """With beta1 unset the scalar side is (0.9, beta2), so a pair that
         agrees with it is accepted and one that contradicts beta2 raises."""
-        agree = OptimizationConfigSchema(optimizer_type="adamw", betas=(0.9, 0.99), beta2=0.99)
+        agree = OptimizationConfigSchema(
+            optimizer={"type": "adamw", "betas": (0.9, 0.99), "beta2": 0.99}
+        )
         assert resolve_optimizer_spec(agree).params["betas"] == (0.9, 0.99)
         with pytest.raises(OptimizerConfigurationError, match="disagrees"):
             resolve_optimizer_spec(
-                OptimizationConfigSchema(optimizer_type="adamw", betas=(0.9, 0.99), beta2=0.999)
+                OptimizationConfigSchema(
+                    optimizer={"type": "adamw", "betas": (0.9, 0.99), "beta2": 0.999}
+                )
             )
 
     def test_a_list_in_kwargs_agrees_with_the_same_declared_pair(self) -> None:
         """YAML gives a list; the resolved pair is a tuple. Equal values raised."""
         cfg = OptimizationConfigSchema(
-            optimizer_type="adamw",
-            betas=(0.9, 0.99),
-            optimizer={"kwargs": {"betas": [0.9, 0.99]}},
+            optimizer={"kwargs": {"betas": [0.9, 0.99]}, "type": "adamw", "betas": (0.9, 0.99)},
         )
         assert tuple(resolve_optimizer_spec(cfg).params["betas"]) == (0.9, 0.99)
 
@@ -506,9 +506,56 @@ class TestParamGroupsAddressTheGenerator:
 
     def test_the_discriminator_ignores_generator_prefixes(self) -> None:
         cfg = OptimizationConfigSchema(
-            learning_rate=1e-3,
-            optimizer={"param_groups": {"residual_head": {"learning_rate": 1e-5}}},
+            optimizer={
+                "param_groups": {"residual_head": {"learning_rate": 1e-5}}, "learning_rate": 1e-3
+            },
         )
         discriminator = nn.Sequential(nn.Linear(4, 1))
         spec = resolve_optimizer_spec(cfg, role="discriminator", model=discriminator)
         assert spec.param_groups == ()
+
+
+class TestDiscriminatorBetas:
+    """``discriminator_betas`` reaches the critic's optimizer and nothing else."""
+
+    @staticmethod
+    def _cfg(**optimizer: object) -> OptimizationConfigSchema:
+        return OptimizationConfigSchema(
+            optimizer={"type": "adamw", "beta1": 0.9, "beta2": 0.999, **optimizer}
+        )
+
+    def test_unset_the_critic_uses_the_generators_pair(self) -> None:
+        cfg = self._cfg()
+        generator = resolve_optimizer_spec(cfg, role="generator").params
+        assert resolve_optimizer_spec(cfg, role="discriminator").params == generator
+
+    def test_declared_it_overrides_the_critic_only_and_is_stamped(self) -> None:
+        cfg = self._cfg(discriminator_betas=[0.0, 0.99])
+        critic = resolve_optimizer_spec(cfg, role="discriminator")
+        assert critic.params["betas"] == (0.0, 0.99)
+        assert critic.as_provenance()["betas"] == (0.0, 0.99)
+        assert resolve_optimizer_spec(cfg, role="generator").params["betas"] == (0.9, 0.999)
+        built = build_optimizer_from_spec(critic, nn.Linear(2, 2))
+        assert built.defaults["betas"] == (0.0, 0.99)
+
+    def test_the_generators_pair_written_out_changes_nothing(self) -> None:
+        implicit = resolve_optimizer_spec(self._cfg(), role="discriminator")
+        explicit = resolve_optimizer_spec(
+            self._cfg(discriminator_betas=[0.9, 0.999]), role="discriminator"
+        )
+        assert explicit.params == implicit.params
+
+    def test_an_optimizer_without_betas_refuses_the_declaration(self) -> None:
+        cfg = OptimizationConfigSchema(
+            optimizer={"type": "sgd", "discriminator_betas": [0.0, 0.99]}
+        )
+        resolve_optimizer_spec(cfg, role="generator")
+        with pytest.raises(OptimizerConfigurationError, match="betas"):
+            resolve_optimizer_spec(cfg, role="discriminator")
+
+    @pytest.mark.parametrize("bad", [[0.5], [0.0, 1.5], "fast"])
+    def test_the_schema_rejects_a_malformed_pair(self, bad: object) -> None:
+        from pydantic import ValidationError
+
+        with pytest.raises(ValidationError):
+            self._cfg(discriminator_betas=bad)

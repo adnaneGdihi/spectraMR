@@ -106,7 +106,6 @@ def pisco_self_consistency(
 
 @register_loss(
     name="pisco_self_consistency",
-    aliases=["pisco", "PISCO"],
     domain="kspace",
 )
 class PiscoSelfConsistencyLoss(nn.Module):

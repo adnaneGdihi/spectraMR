@@ -5,11 +5,14 @@ from torch import nn
 from torch.distributions.normal import Normal
 from torch.nn.functional import conv1d, conv2d, conv3d
 
+from spectramr.models.initialization import kan_layer
+
 from .kans import GRAMLayer
 from .moe_utils import SparseDispatcher
 from .utils import NoiseInjection
 
 
+@kan_layer
 class BottleNeckKAGNConvNDLayer(nn.Module):
     """BottleNeckKAGNConvNDLayer class."""
 
@@ -32,25 +35,6 @@ class BottleNeckKAGNConvNDLayer(nn.Module):
         min_internal: int = 16,
         **norm_kwargs,
     ):
-        """__init__.
-
-        Args:
-            conv_class (Any): Description.
-            norm_class (Any): Description.
-            conv_w_fun (Any): Description.
-            input_dim (Any): Description.
-            output_dim (Any): Description.
-            degree (Any): Description.
-            kernel_size (Any): Description.
-            groups (Any): Description.
-            padding (Any): Description.
-            stride (Any): Description.
-            dilation (Any): Description.
-            dropout (float): Description.
-            ndim (int): Description.
-            dim_reduction (float): Description.
-            min_internal (int): Description.
-        """
         super().__init__()
         self.inputdim = input_dim
         self.outdim = output_dim
@@ -165,26 +149,10 @@ class BottleNeckKAGNConvNDLayer(nn.Module):
         )
 
     def beta(self, n, m):
-        """beta.
-
-        Args:
-            n (Any): Description.
-            m (Any): Description.
-        Returns:
-            Any: Description.
-        """
         return (((m + n) * (m - n) * n**2) / (m**2 / (4.0 * n**2 - 1.0))) * self.beta_weights[n]
 
     # @lru_cache(maxsize=128)  # This is commented out as it can cause errors with tensor inputs
     def gram_poly(self, x, degree):
-        """gram_poly.
-
-        Args:
-            x (Any): Description.
-            degree (Any): Description.
-        Returns:
-            Any: Description.
-        """
         p0 = x.new_ones(x.size())
 
         if degree == 0:
@@ -201,14 +169,6 @@ class BottleNeckKAGNConvNDLayer(nn.Module):
         return torch.concatenate(grams_basis, dim=1)
 
     def forward_kag(self, x, group_index):
-        """forward_kag.
-
-        Args:
-            x (Any): Description.
-            group_index (Any): Description.
-        Returns:
-            Any: Description.
-        """
         if self.dropout is not None:
             x = self.dropout(x)
 
@@ -238,25 +198,6 @@ class BottleNeckKAGNConvNDLayer(nn.Module):
         return y
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for BottleNeckKAGNConvNDLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         split_x = torch.split(x, self.inputdim // self.groups, dim=1)
         output = []
         for group_ind, _x in enumerate(split_x):
@@ -284,21 +225,6 @@ class BottleNeckKAGNConv3DLayer(BottleNeckKAGNConvNDLayer):
         dim_reduction: float = 4,
         **norm_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_dim (Any): Description.
-            output_dim (Any): Description.
-            kernel_size (Any): Description.
-            degree (Any): Description.
-            groups (Any): Description.
-            padding (Any): Description.
-            stride (Any): Description.
-            dilation (Any): Description.
-            dropout (float): Description.
-            norm_layer (Any): Description.
-            dim_reduction (float): Description.
-        """
         super().__init__(
             nn.Conv3d,
             norm_layer,
@@ -336,21 +262,6 @@ class BottleNeckKAGNConv2DLayer(BottleNeckKAGNConvNDLayer):
         dim_reduction: float = 4,
         **norm_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_dim (Any): Description.
-            output_dim (Any): Description.
-            kernel_size (Any): Description.
-            degree (Any): Description.
-            groups (Any): Description.
-            padding (Any): Description.
-            stride (Any): Description.
-            dilation (Any): Description.
-            dropout (float): Description.
-            norm_layer (Any): Description.
-            dim_reduction (float): Description.
-        """
         super().__init__(
             nn.Conv2d,
             norm_layer,
@@ -388,21 +299,6 @@ class BottleNeckKAGNConv1DLayer(BottleNeckKAGNConvNDLayer):
         dim_reduction: float = 4,
         **norm_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_dim (Any): Description.
-            output_dim (Any): Description.
-            kernel_size (Any): Description.
-            degree (Any): Description.
-            groups (Any): Description.
-            padding (Any): Description.
-            stride (Any): Description.
-            dilation (Any): Description.
-            dropout (float): Description.
-            norm_layer (Any): Description.
-            dim_reduction (float): Description.
-        """
         super().__init__(
             nn.Conv1d,
             norm_layer,
@@ -422,6 +318,7 @@ class BottleNeckKAGNConv1DLayer(BottleNeckKAGNConvNDLayer):
         )
 
 
+@kan_layer
 class KAGNExpert(nn.Module):
     """KAGNExpert class."""
 
@@ -439,21 +336,6 @@ class KAGNExpert(nn.Module):
         dropout: float = 0.0,
         ndim: int = 2.0,
     ):
-        """__init__.
-
-        Args:
-            conv_w_fun (Any): Description.
-            input_dim (Any): Description.
-            output_dim (Any): Description.
-            degree (Any): Description.
-            kernel_size (Any): Description.
-            groups (Any): Description.
-            padding (Any): Description.
-            stride (Any): Description.
-            dilation (Any): Description.
-            dropout (float): Description.
-            ndim (int): Description.
-        """
         super().__init__()
         self.inputdim = input_dim
         self.outdim = output_dim
@@ -496,26 +378,10 @@ class KAGNExpert(nn.Module):
         )
 
     def beta(self, n, m):
-        """beta.
-
-        Args:
-            n (Any): Description.
-            m (Any): Description.
-        Returns:
-            Any: Description.
-        """
         return (((m + n) * (m - n) * n**2) / (m**2 / (4.0 * n**2 - 1.0))) * self.beta_weights[n]
 
     # @lru_cache(maxsize=128)  # This is commented out as it can cause errors with tensor inputs
     def gram_poly(self, x, degree):
-        """gram_poly.
-
-        Args:
-            x (Any): Description.
-            degree (Any): Description.
-        Returns:
-            Any: Description.
-        """
         p0 = x.new_ones(x.size())
 
         if degree == 0:
@@ -532,14 +398,6 @@ class KAGNExpert(nn.Module):
         return torch.concatenate(grams_basis, dim=1)
 
     def forward_kag(self, x, group_index):
-        """forward_kag.
-
-        Args:
-            x (Any): Description.
-            group_index (Any): Description.
-        Returns:
-            Any: Description.
-        """
         x = torch.tanh(x).contiguous()
 
         grams_basis = self.base_activation(self.gram_poly(x, self.degree))
@@ -559,25 +417,6 @@ class KAGNExpert(nn.Module):
         return y
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for KAGNExpert.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         split_x = torch.split(x, self.inputdim // self.groups, dim=1)
         output = []
         for group_ind, _x in enumerate(split_x):
@@ -590,14 +429,12 @@ class KAGNExpert(nn.Module):
 class KAGNMoE(nn.Module):
     """Call a Sparsely gated mixture of experts layer with 1-layer Feed-Forward networks as experts.
 
-    Args:
     input_size: integer - size of the input
     output_size: integer - size of the input
     num_experts: an integer - number of experts
     hidden_size: an integer - hidden size of the experts
     noisy_gating: a boolean
     k: an integer - how many experts to use for each batch element
-
     """
 
     def __init__(
@@ -618,25 +455,6 @@ class KAGNMoE(nn.Module):
         k=4,
         pregate: bool = False,
     ):
-        """__init__.
-
-        Args:
-            num_experts (Any): Description.
-            conv_w_fun (Any): Description.
-            input_dim (Any): Description.
-            output_dim (Any): Description.
-            degree (Any): Description.
-            kernel_size (Any): Description.
-            groups (Any): Description.
-            padding (Any): Description.
-            stride (Any): Description.
-            dilation (Any): Description.
-            dropout (float): Description.
-            ndim (int): Description.
-            noisy_gating (Any): Description.
-            k (Any): Description.
-            pregate (bool): Description.
-        """
         super().__init__()
         self.noisy_gating = noisy_gating
         self.num_experts = num_experts
@@ -696,12 +514,9 @@ class KAGNMoE(nn.Module):
         Epsilons added for numerical stability.
         Returns 0 for an empty Tensor.
 
-        Args:
         x: a `Tensor`.
 
-        Returns:
         a `Scalar`.
-
         """
         eps = 1e-10
         # if only num_experts = 1
@@ -714,12 +529,9 @@ class KAGNMoE(nn.Module):
         """Compute the true load per expert, given the gates.
         The load is the number of examples for which the corresponding gate is >0.
 
-        Args:
         gates: a `Tensor` of shape [batch_size, n]
 
-        Returns:
         a float32 `Tensor` of shape [n]
-
         """
         return (gates > 0).sum(0)
 
@@ -737,16 +549,13 @@ class KAGNMoE(nn.Module):
         In the case of no noise, pass in None for noise_stddev, and the result will
         not be differentiable.
 
-        Args:
         clean_values: a `Tensor` of shape [batch, n].
         noisy_values: a `Tensor` of shape [batch, n].  Equal to clean values plus
           normally distributed noise with standard deviation noise_stddev.
         noise_stddev: a `Tensor` of shape [batch, n], or None
         noisy_top_values: a `Tensor` of shape [batch, m].
            "values" Output of tf.top_k(noisy_top_values, m).  m >= k+1
-        Returns:
         a `Tensor` of shape [batch, n].
-
         """
         batch = clean_values.size(0)
         m = noisy_top_values.size(1)
@@ -816,30 +625,15 @@ class KAGNMoE(nn.Module):
         return gates, load
 
     def forward(self, x, loss_coef=1e-2):
-        """Args:
+        """
         x: tensor shape [batch_size, input_size]
         train: a boolean scalar.
         loss_coef: a scalar - multiplier on load-balancing losses
 
-        Returns:
         y: a tensor with shape [batch_size, output_size].
         extra_training_loss: a scalar.  This should be added into the overall
         training loss of the model.  The backpropagation of this loss
-        encourages all experts to be approximately equally used across a batch.
-
-        forward method for KAGNMoE.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            loss_coef (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        encourages all experts to be approximately equally used across a batch."""
         gate_x = torch.flatten(self.avgpool(x), 1)
         if self.pre_gate:
             gate_x = self.pre_gate(gate_x)
@@ -857,17 +651,16 @@ class KAGNMoE(nn.Module):
         return y, loss
 
 
+@kan_layer
 class MoEBottleNeckKAGNConvND(nn.Module):
     """Call a Sparsely gated mixture of experts layer with 1-layer Feed-Forward networks as experts.
 
-    Args:
     input_size: integer - size of the input
     output_size: integer - size of the input
     num_experts: an integer - number of experts
     hidden_size: an integer - hidden size of the experts
     noisy_gating: a boolean
     k: an integer - how many experts to use for each batch element
-
     """
 
     def __init__(
@@ -893,29 +686,6 @@ class MoEBottleNeckKAGNConvND(nn.Module):
         pregate: bool = False,
         **norm_kwargs,
     ):
-        """__init__.
-
-        Args:
-            conv_class (Any): Description.
-            conv_w_fun (Any): Description.
-            norm_class (Any): Description.
-            input_dim (Any): Description.
-            output_dim (Any): Description.
-            num_experts (Any): Description.
-            noisy_gating (Any): Description.
-            k (Any): Description.
-            kernel_size (Any): Description.
-            stride (Any): Description.
-            padding (Any): Description.
-            degree (Any): Description.
-            groups (Any): Description.
-            dilation (Any): Description.
-            dropout (float): Description.
-            ndim (int): Description.
-            dim_reduction (float): Description.
-            min_internal (int): Description.
-            pregate (bool): Description.
-        """
         super().__init__()
         self.noisy_gating = noisy_gating
         self.num_experts = num_experts
@@ -1043,41 +813,16 @@ class MoEBottleNeckKAGNConvND(nn.Module):
     def forward_moe_base(self, x, group_index):
         # Apply base activation to input and then linear transform with base
         # weights
-        """forward_moe_base.
-
-        Args:
-            x (Any): Description.
-            group_index (Any): Description.
-        Returns:
-            Any: Description.
-        """
         basis = self.base_conv[group_index](self.base_activation(x))
 
         return basis
 
     def forward_moe_inner(self, x, group_index):
-        """forward_moe_inner.
-
-        Args:
-            x (Any): Description.
-            group_index (Any): Description.
-        Returns:
-            Any: Description.
-        """
         y = self.inner_proj[group_index](x)
 
         return y
 
     def forward_moe_outer(self, x, basis, group_index):
-        """forward_moe_outer.
-
-        Args:
-            x (Any): Description.
-            basis (Any): Description.
-            group_index (Any): Description.
-        Returns:
-            Any: Description.
-        """
         y = self.out_proj[group_index](x)
 
         y = self.base_activation(self.layer_norm[group_index](y + basis))
@@ -1085,29 +830,6 @@ class MoEBottleNeckKAGNConvND(nn.Module):
         return y
 
     def forward(self, x, train=True, loss_coef=1e-2):
-        """forward.
-
-        Args:
-            x (Any): Description.
-            train (Any): Description.
-            loss_coef (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for MoEBottleNeckKAGNConvND.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            train (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            loss_coef (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         split_x = torch.split(x, self.input_size // self.groups, dim=1)
         output = []
         bases = []
@@ -1150,25 +872,6 @@ class MoEBottleNeckKAGNConv3DLayer(MoEBottleNeckKAGNConvND):
         pregate: bool = False,
         **norm_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_dim (Any): Description.
-            output_dim (Any): Description.
-            kernel_size (Any): Description.
-            degree (Any): Description.
-            groups (Any): Description.
-            padding (Any): Description.
-            stride (Any): Description.
-            dilation (Any): Description.
-            dropout (float): Description.
-            norm_layer (Any): Description.
-            dim_reduction (float): Description.
-            num_experts (Any): Description.
-            noisy_gating (Any): Description.
-            k (Any): Description.
-            pregate (bool): Description.
-        """
         super().__init__(
             nn.Conv3d,
             conv3d,
@@ -1214,25 +917,6 @@ class MoEBottleNeckKAGNConv2DLayer(MoEBottleNeckKAGNConvND):
         pregate: bool = False,
         **norm_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_dim (Any): Description.
-            output_dim (Any): Description.
-            kernel_size (Any): Description.
-            degree (Any): Description.
-            groups (Any): Description.
-            padding (Any): Description.
-            stride (Any): Description.
-            dilation (Any): Description.
-            dropout (float): Description.
-            norm_layer (Any): Description.
-            num_experts (Any): Description.
-            noisy_gating (Any): Description.
-            k (Any): Description.
-            dim_reduction (float): Description.
-            pregate (bool): Description.
-        """
         super().__init__(
             nn.Conv2d,
             conv2d,
@@ -1278,25 +962,6 @@ class MoEBottleNeckKAGNConv1DLayer(MoEBottleNeckKAGNConvND):
         pregate: bool = False,
         **norm_kwargs,
     ):
-        """__init__.
-
-        Args:
-            input_dim (Any): Description.
-            output_dim (Any): Description.
-            kernel_size (Any): Description.
-            degree (Any): Description.
-            groups (Any): Description.
-            padding (Any): Description.
-            stride (Any): Description.
-            dilation (Any): Description.
-            dropout (float): Description.
-            norm_layer (Any): Description.
-            num_experts (Any): Description.
-            noisy_gating (Any): Description.
-            k (Any): Description.
-            dim_reduction (float): Description.
-            pregate (bool): Description.
-        """
         super().__init__(
             nn.Conv1d,
             conv1d,

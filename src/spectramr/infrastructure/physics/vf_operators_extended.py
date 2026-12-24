@@ -64,22 +64,7 @@ class RFModulationOperator(nn.Module):
                       ``[B, 1, H, W]`` for single-coil.
 
         Returns:
-            Modulated image ``[B, num_coils, H, W]``.
-
-        forward method for RFModulationOperator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            image (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            b1_plus (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            b1_minus (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Modulated image ``[B, num_coils, H, W]``."""
         # Transmit modulation: image * B1+
         modulated = image * b1_plus
 
@@ -265,20 +250,7 @@ class NUFFTTrajectoryCalibrator(nn.Module):
             kspace: Complex k-space ``[B, 1, H, W]``.
 
         Returns:
-            Corrected k-space ``[B, 1, H, W]``.
-
-        forward method for NUFFTTrajectoryCalibrator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            kspace (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Corrected k-space ``[B, 1, H, W]``."""
         correction = self.compute_phase_correction(self.delays)
         return kspace * correction
 

@@ -107,10 +107,10 @@ class CrossFieldConfig(StrictSchema):
     """Encode-once / render-anywhere cross-field translation knobs."""
 
     lambda_latent_cycle: float = Field(
-        default=0.1,
         ge=0.0,
         description=(
-            "Weight of the latent-cycle identifiability loss ||E(R(q,b)) - q||_1 (0 disables it)."
+            "Weight of the latent-cycle identifiability loss ||E(R(q,b)) - q||_1 (0 disables it). "
+            "Required when the block is declared: there is no default to fall back on."
         ),
     )
     n_render_fields: int = Field(

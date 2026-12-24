@@ -9,6 +9,7 @@ from torch import nn
 from spectramr.models.generators.score_based_diffusion_generator import (
     ScoreBasedDiffusionGenerator,
 )
+from tests.utils.tiny_children import build_with_module
 
 pytestmark = pytest.mark.unit
 
@@ -27,8 +28,8 @@ class _Eps(nn.Module):
 
 
 def _gen(in_channels: int = 1) -> ScoreBasedDiffusionGenerator:
-    return ScoreBasedDiffusionGenerator(
-        denoising_model=_Eps(in_channels), timesteps=8, device="cpu"
+    return build_with_module(
+        ScoreBasedDiffusionGenerator, _Eps(in_channels), timesteps=8, device="cpu"
     ).eval()
 
 
@@ -82,8 +83,9 @@ def test_strategy_dispatch_passes_timesteps() -> None:
 
 
 def _vesde_gen() -> ScoreBasedDiffusionGenerator:
-    return ScoreBasedDiffusionGenerator(
-        denoising_model=_Eps(),
+    return build_with_module(
+        ScoreBasedDiffusionGenerator,
+        _Eps(),
         timesteps=8,
         device="cpu",
         sde_type="vesde",
@@ -109,7 +111,7 @@ def test_vesde_knobs_are_held() -> None:
 )
 def test_unknown_or_incomplete_sde_raises(kwargs: dict) -> None:
     with pytest.raises(ValueError):
-        ScoreBasedDiffusionGenerator(denoising_model=_Eps(), timesteps=8, device="cpu", **kwargs)
+        build_with_module(ScoreBasedDiffusionGenerator, _Eps(), timesteps=8, device="cpu", **kwargs)
 
 
 def test_vesde_refuses_the_discrete_path() -> None:

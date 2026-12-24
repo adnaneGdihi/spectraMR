@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import pytest
 
-from spectramr.infrastructure.training.snapshot.policy import SnapshotSchedule, ViewPolicy
+from spectramr.infrastructure.training.snapshot.policy import (
+    SnapshotSchedule,
+    ViewPolicy,
+    image_domain_key,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -54,7 +58,30 @@ def test_domain_exact_makes_the_caller_set_the_whole_answer() -> None:
     assert not v["model_input"].kspace
 
 
+def test_image_keys_override_the_canonical_kspace_claim() -> None:
+    v = ViewPolicy(targets_kspace=True).views(
+        ["input_prepared", "target"], image_keys={"input_prepared"}
+    )
+    assert not v["input_prepared"].kspace and not v["input_prepared"].authoritative
+    assert v["target"].kspace and v["target"].authoritative
+
+
 def test_segments_ride_on_their_tensor() -> None:
     segs = [("x_t", 2, True), ("smaps", 2, True, False)]
     v = ViewPolicy(targets_kspace=True).views(["model_input"], segments={"model_input": segs})
     assert v["model_input"].segments == tuple(segs)
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["kw.smaps", "smaps", "model_input__smaps", "coil_maps", "kw.mask", "mask", "kw.acquired"],
+)
+def test_masks_and_coil_maps_are_image_domain_keys(key: str) -> None:
+    assert image_domain_key(key)
+
+
+@pytest.mark.parametrize(
+    "key", ["arg.0", "out", "0", "kw.kspace_measured", "kw.timesteps", "target"]
+)
+def test_spectra_and_other_tensors_are_not_image_domain_keys(key: str) -> None:
+    assert not image_domain_key(key)

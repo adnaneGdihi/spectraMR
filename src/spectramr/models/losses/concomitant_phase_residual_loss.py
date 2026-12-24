@@ -37,7 +37,6 @@ from spectramr.models.losses.registry import register_loss
 
 @register_loss(
     name="concomitant_phase_residual",
-    aliases=["ConcomitantPhaseResidualLoss"],
     domain="kspace",
     # Its input is a residual-phase head output in radians, not k-space or image
     # data; forward() refuses the (prediction, target) call a loss list makes.

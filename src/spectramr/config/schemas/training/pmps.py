@@ -1,19 +1,7 @@
 """PMPS training schemas — bundled for the four PMPS phases.
 
-One file per phase would be slop; the four schemas share the same
-structural pattern (paradigm-specific block on top of
-``BaseTrainingConfigSchema``) and can co-exist here without coupling.
-
-Phases covered:
-
-* :class:`TrainingConfigTissueDiffusionPretrain` — Phase 1, tissue
-  parameter diffusion prior pretraining.
-* :class:`TrainingConfigCorruptionCalibration` — Phase 2,
-  :math:`\\psi` calibration via MMD.
-* :class:`TrainingConfigPairedSynthesis` — Phase 3, frozen-model paired
-  synthesis pipeline.
-* :class:`TrainingConfigDataEfficiencyHarness` — Phase 4, downstream
-  utility data-efficiency curve.
+Shared building blocks of the PMPS phases (corruption calibration, paired synthesis,
+data-efficiency harness); the mounted blocks live in ``pmps_blocks``.
 """
 
 from __future__ import annotations
@@ -21,56 +9,13 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from spectramr.config.schemas.data import AcquisitionParamsSchema
-
-from .base import BaseTrainingConfigSchema
 
 # ----------------------------------------------------------------------
 # Phase 1 — TissueDiffusionPretrain.
 # ----------------------------------------------------------------------
-
-
-class SiteConditioningConfig(BaseModel):
-    """Per-site conditioning for the tissue-parameter prior."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    enabled: bool = Field(default=False)
-    n_sites: int = Field(default=1, ge=1)
-    site_embed_dim: int = Field(default=32, ge=1)
-
-
-class PseudoQMRIBackrecoveryConfig(BaseModel):
-    """Pseudo-qMRI back-recovery from multi-contrast HF (Phase 1).
-
-    When the heterogeneous corpus carries multi-contrast HF images but
-    no qMRI maps, the BlochSignalEncoder is used in reverse to recover
-    approximate tissue parameters. ``pseudo_qmri_noise_inflation``
-    widens the diffusion-prior variance on back-recovered samples to
-    reflect the additional uncertainty.
-    """
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    enabled: bool = Field(default=True)
-    pseudo_qmri_noise_inflation: float = Field(default=2.0, gt=0.0)
-
-
-class TrainingConfigTissueDiffusionPretrain(BaseTrainingConfigSchema):
-    """Tissue-parameter diffusion prior pretraining (PMPS Phase 1)."""
-
-    model_config = ConfigDict(extra="allow", protected_namespaces=())
-
-    timesteps: int = Field(default=1000, ge=1)
-    noise_schedule: Literal["cosine", "linear", "edm"] = Field(default="cosine")
-    prediction_type: Literal["epsilon", "v", "x0"] = Field(default="v")
-    site_conditioning: SiteConditioningConfig = Field(default_factory=SiteConditioningConfig)
-    field_strength_conditioning: bool = Field(default=True)
-    pseudo_qmri_backrecovery: PseudoQMRIBackrecoveryConfig = Field(
-        default_factory=PseudoQMRIBackrecoveryConfig
-    )
 
 
 # ----------------------------------------------------------------------
@@ -123,17 +68,6 @@ class MMDConfig(BaseModel):
         if any(b <= 0 for b in v):
             raise ValueError("kernel_bandwidths must all be > 0.")
         return v
-
-
-class TrainingConfigCorruptionCalibration(BaseTrainingConfigSchema):
-    """Corruption-operator calibration training config (PMPS Phase 2)."""
-
-    model_config = ConfigDict(extra="allow", protected_namespaces=())
-
-    ulf_corruption: ULFCorruptionConfig = Field(default_factory=ULFCorruptionConfig)
-    hf_corruption: HFCorruptionConfig = Field(default_factory=HFCorruptionConfig)
-    mmd: MMDConfig = Field(default_factory=MMDConfig)
-    calibration_iters: int = Field(default=5000, ge=1)
 
 
 # ----------------------------------------------------------------------
@@ -203,26 +137,6 @@ class SynthesisCorruptionConfig(BaseModel):
     hf: HFCorruptionConfig = Field(default_factory=HFCorruptionConfig)
 
 
-class TrainingConfigPairedSynthesis(BaseTrainingConfigSchema):
-    """Paired-synthesis pipeline config (PMPS Phase 3).
-
-    ``training:`` loads through ``TrainingStrategyConfigSchema``, so ``PairedSynthesisStrategy``
-    validates the arm's extra keys against this schema at construction.
-    """
-
-    model_config = ConfigDict(extra="allow", protected_namespaces=())
-
-    n_synthetic_pairs: int = Field(default=10_000, ge=1)
-    protocol_sampling: ProtocolSamplingConfig = Field(default_factory=ProtocolSamplingConfig)
-    output_format: Literal["nifti", "h5", "npz"] = Field(default="nifti")
-    output_root: Path
-    defensibility_threshold: float = Field(default=1.5, ge=1.0, le=5.0)
-    write_rejected: bool = Field(default=True)
-    parallel_shards: int = Field(default=8, ge=1)
-    tissue_prior: SynthesisTissuePriorConfig
-    corruption: SynthesisCorruptionConfig
-
-
 # ----------------------------------------------------------------------
 # Phase 4 — DataEfficiencyHarness.
 # ----------------------------------------------------------------------
@@ -239,64 +153,13 @@ class DataEfficiencySettingConfig(BaseModel):
     max_iterations: int = Field(default=100, ge=1)
 
 
-class TrainingConfigDataEfficiencyHarness(BaseTrainingConfigSchema):
-    """Downstream-utility data-efficiency harness (PMPS Phase 4)."""
-
-    model_config = ConfigDict(extra="allow", protected_namespaces=())
-
-    downstream_translator_model: str = Field(
-        default="enhanced_unet",
-        description="Registry name of the translator trained per cell.",
-    )
-    downstream_translator_kwargs: dict[str, Any] = Field(default_factory=dict)
-    real_paired_manifest: Path
-    synthetic_paired_manifest: Path | None = Field(
-        default=None,
-        description="Synthetic pair manifest; required only when a cell has n_synthetic > 0.",
-    )
-    settings: list[DataEfficiencySettingConfig] = Field(default_factory=list)
-    n_seeds_per_setting: int = Field(default=5, ge=1)
-    loso_n_folds: int = Field(default=10, ge=1)
-    primary_metric: Literal["lpips", "ssim", "psnr"] = Field(default="lpips")
-    secondary_metrics: list[str] = Field(default_factory=lambda: ["ssim", "psnr", "haarpsi"])
-    bootstrap_n_resamples: int = Field(default=1000, ge=1)
-    multiple_comparison_correction: Literal["holm_sidak", "bonferroni", "fdr_bh"] = Field(
-        default="holm_sidak"
-    )
-
-    @field_validator("settings")
-    @classmethod
-    def _at_least_one_setting(
-        cls, v: list[DataEfficiencySettingConfig]
-    ) -> list[DataEfficiencySettingConfig]:
-        if not v:
-            raise ValueError("data_efficiency_harness.settings must contain at least one cell.")
-        return v
-
-    @model_validator(mode="after")
-    def _synthetic_manifest_when_used(self) -> TrainingConfigDataEfficiencyHarness:
-        needs = [s.name for s in self.settings if s.n_synthetic > 0]
-        if needs and self.synthetic_paired_manifest is None:
-            raise ValueError(
-                "data_efficiency_harness.synthetic_paired_manifest is unset, but cells "
-                f"{needs} declare n_synthetic > 0."
-            )
-        return self
-
-
 __all__ = [
     "AcquisitionParam",
     "DataEfficiencySettingConfig",
     "HFCorruptionConfig",
     "MMDConfig",
     "ProtocolSamplingConfig",
-    "PseudoQMRIBackrecoveryConfig",
-    "SiteConditioningConfig",
     "SynthesisCorruptionConfig",
     "SynthesisTissuePriorConfig",
-    "TrainingConfigCorruptionCalibration",
-    "TrainingConfigDataEfficiencyHarness",
-    "TrainingConfigPairedSynthesis",
-    "TrainingConfigTissueDiffusionPretrain",
     "ULFCorruptionConfig",
 ]

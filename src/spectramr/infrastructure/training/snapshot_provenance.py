@@ -28,6 +28,7 @@ import logging
 from typing import Any
 
 from spectramr.core.module_utils import unwrap_model
+from spectramr.data.batch_types import read_batch_field
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +57,6 @@ _UNDERSAMPLING_FIELDS = (
     "max_acceleration",
     # The step schedule indexes acceleration_range; base/max alone misstate the ladder.
     "acceleration_range",
-    "acceleration_schedule",
     "schedule_type",
     "schedule_steps",
     "enforce_nested",
@@ -65,6 +65,7 @@ _UNDERSAMPLING_FIELDS = (
     "undersampling_pattern",
     "sampling_pattern",
     "mask_direction",
+    "allow_non_acquirable_mask",
     "mask_type",
     "center_fraction",
     "enable_dynamic_mask",
@@ -112,6 +113,8 @@ _CONSTRUCTION_FIELDS = (
     # Whether validation batches also carry `input_alt`, a second repetition;
     # every metric computed from it exists only when this is true.
     "emit_alternate_input",
+    # Whether validation batches carry the held-out repetitions the judge metrics read.
+    "emit_heldout_repetitions",
     # Whether the training split served a target at all, or a repetition stack
     # the Noise2Noise strategy paired from, and which pairing.
     "n2n_pairing",
@@ -237,6 +240,7 @@ _SELECTION_FIELDS: tuple[str, ...] = (
     "nse_hall_max",
     "power_ratio_max",
     "penalty",
+    "guard_accelerations",
 )
 
 
@@ -246,7 +250,8 @@ def _scoring(config: Any) -> dict[str, Any] | None:
     ``recorrupted_inference`` replaces the model by its Monte-Carlo mean and
     ``coil_manifold_projection`` grades the projected output; two runs differing
     only there report different estimators under the same metric names.
-    ``measurement_maps`` decides whether the ``_measmaps`` family was declared.
+    ``measurement_maps`` decides whether the ``_measmaps`` family was declared, and
+    ``divergence_projection`` whether the ``_div_projected`` one was.
     """
     scoring = getattr(getattr(config, "validation", None), "scoring", None)
     if scoring is None or _is_mock(scoring):
@@ -261,6 +266,12 @@ def _scoring(config: Any) -> dict[str, Any] | None:
     recorrupted = getattr(scoring, "recorrupted_inference", None)
     dump = getattr(recorrupted, "model_dump", None)
     out["recorrupted_inference"] = _scalarize(dump()) if callable(dump) else None
+    tto = getattr(scoring, "test_time_optimization", None)
+    dump = getattr(tto, "model_dump", None)
+    out["test_time_optimization"] = _scalarize(dump()) if callable(dump) else None
+    projection = getattr(scoring, "divergence_projection", None)
+    dump = getattr(projection, "model_dump", None)
+    out["divergence_projection"] = _scalarize(dump()) if callable(dump) else None
     return out
 
 
@@ -291,6 +302,47 @@ def _declared(config: Any, incomplete: list[str]) -> dict[str, Any]:
         declared["validation_selection"] = _read_block(
             selection, _SELECTION_FIELDS, incomplete, label="validation.selection."
         )
+    # Coil whitening rewrites every coil key before the normalisation; the applied half
+    # is the coil_whitening transform's own record in the chain.
+    whitening = getattr(getattr(data, "coils", None), "whitening", None)
+    if hasattr(whitening, "model_dump"):
+        declared["coil_whitening"] = whitening.model_dump()
+        if whitening.enabled:
+            declared["coil_whitening"]["bases"] = {
+                "input_raw": "raw",
+                "target": "raw",
+                "input_prepared": "whitened (what the model sees)",
+                "training_loss_and_dc": "whitened",
+                "validation_metrics": "raw",
+            }
+    # Coil dropout (train) and eval_keep (val, predict) zero coils before the whitening;
+    # the applied half is the coil_dropout / coil_subset transform's record in the chain.
+    # Stamped only when declared, so an arm without either keeps its provenance unchanged.
+    coils = getattr(data, "coils", None)
+    subsets = getattr(coils, "subsets_coils", None)
+    if callable(subsets) and not _is_mock(coils) and subsets():
+        declared["coil_subset"] = {
+            "dropout": coils.dropout.model_dump(),
+            "eval_keep": coils.eval_keep,
+        }
+        if coils.eval_keep is not None:
+            from spectramr.infrastructure.training.utils.coil_reference import (
+                reference_families,
+            )
+
+            declared["coil_subset"]["eval_keep_reference"] = coils.eval_keep_reference
+            declared["coil_subset"]["reference_by_family"] = reference_families(
+                coils.eval_keep_reference
+            )
+    # Stamped only when declared; the applied half is KeptMeasurementCheck's record.
+    keep = getattr(coils, "keep_measurement", "off")
+    if isinstance(keep, str) and keep != "off":
+        declared["keep_measurement"] = {
+            "mode": keep,
+            "coil_maps_root": _scalarize(getattr(data, "coil_maps_root", None)),
+            "coil_maps_acs_size": _scalarize(getattr(data, "coil_maps_acs_size", None)),
+            "keys": "measured_kspace, mask, sensitivity_complex, measurement_grid (validation)",
+        }
     # The phase-encode axis and acquired-line count a line mask resolves
     # through (#2160); null is the declaration "not stated".
     acquisition = getattr(data, "acquisition", None)
@@ -377,6 +429,13 @@ def _flatten_transforms(transform: Any, out: list[dict[str, Any]], depth: int) -
         return
     if isinstance(children, dict):  # OneOf maps transform -> probability
         for child in children:
+            _flatten_transforms(child, out, depth + 1)
+        return
+    weighted = getattr(transform, "transforms_dict", None)
+    if isinstance(weighted, dict):  # OneOf keeps its members under transforms_dict
+        probabilities = [float(w) for w in weighted.values()]
+        out.append({"name": type(transform).__name__, "probabilities": probabilities})
+        for child in weighted:
             _flatten_transforms(child, out, depth + 1)
         return
     record: dict[str, Any] = {"name": type(transform).__name__}
@@ -483,6 +542,26 @@ def _linearization(model: Any, incomplete: list[str]) -> list[dict[str, Any]]:
     return found
 
 
+def _token_geometry(model: Any, incomplete: list[str]) -> list[dict[str, Any]]:
+    """Token stem, tail and grid each patch-transformer stem was BUILT with, off the modules."""
+    if model is None or _is_mock(model):
+        return []
+    modules = getattr(model, "modules", None)
+    if not callable(modules):
+        return []
+    found: list[dict[str, Any]] = []
+    try:
+        for module in modules():
+            # Looked up on the class: a mock submodule would fabricate the method.
+            if callable(getattr(type(module), "token_geometry_record", None)):
+                record = {"module": type(module).__name__, **module.token_geometry_record()}
+                if record not in found:
+                    found.append(record)
+    except Exception as exc:  # a model that resists iteration must not kill a run
+        incomplete.append(f"model token geometry scan failed: {exc}")
+    return found
+
+
 def _timestep_floor(config: Any, model: Any, incomplete: list[str]) -> dict[str, Any] | None:
     """Declared ``train_identity_rung`` beside the floor the process resolved.
 
@@ -582,6 +661,56 @@ def forward_noise_scope(model: Any) -> dict[str, Any] | None:
     return record()
 
 
+def bridge_attention(model: Any) -> dict[str, Any] | None:
+    """Whether the Fourier bridge built its phase-safe attention, and why; None off the bridge."""
+    if model is None or _is_mock(model):
+        return None
+    record = getattr(getattr(unwrap_model(model), "backbone", None), "phase_safe_attention_record", None)
+    return dict(record) if isinstance(record, dict) else None
+
+
+def generator_bridge(model: Any) -> dict[str, Any] | None:
+    """The generator's own record of its network seat; None for a model that keeps none."""
+    if model is None or _is_mock(model):
+        return None
+    generator = unwrap_model(model)
+    # Looked up on the class: a mock or a data transform's record is not a generator seat.
+    reader = getattr(type(generator), "applied_record", None)
+    if not callable(reader):
+        return None
+    return _scalarize(reader(generator))
+
+
+def dc_noise_level(config: Any, model: Any) -> dict[str, Any] | None:
+    """The noise-level DC layer's source as declared, and what it last applied.
+
+    The Wiener layers report the sigma^2 they applied; the whitened guard reports its
+    radius, its noise basis and the fraction of measured channel-bins its clamp bound. None when the
+    model carries no noise-level layer. A snapshot runs off the step, so the one host
+    read of the layer's telemetry here is not a training-loop sync.
+    """
+    if model is None or _is_mock(model):
+        return None
+    from spectramr.infrastructure.physics.data_consistency import NoiseAdaptiveDataConsistency
+    from spectramr.infrastructure.physics.whitened_guard_dc import WhitenedGuardDataConsistency
+
+    layer = getattr(unwrap_model(model), "dc_layer", None)
+    dc = getattr(getattr(config, "physics", None), "data_consistency", None)
+    if isinstance(layer, WhitenedGuardDataConsistency):
+        return {
+            "declared_source": _scalarize(getattr(dc, "noise_sigma_source", None)),
+            "guard_radius": layer.guard_radius,
+            "noise_basis": layer.noise_basis,
+            "applied_bind_fraction": float(layer._last_bind_fraction),
+        }
+    if not isinstance(layer, NoiseAdaptiveDataConsistency):
+        return None
+    return {
+        "declared_source": _scalarize(getattr(dc, "noise_sigma_source", None)),
+        "applied_sigma2_mean": float(layer._last_sigma2),
+    }
+
+
 def realised_acceleration(batch: Any) -> float | str:
     """The realised factor the loader's mask stamped on ``batch``.
 
@@ -596,13 +725,9 @@ def realised_acceleration(batch: Any) -> float | str:
     distinct factors joined into one string, which the snapshot's scalar
     ``extra`` can carry.
     """
-    from spectramr.data.transforms.tio_physics import REALISED_ACCELERATION_KEY
+    from spectramr.data.subject_keys import REALISED_ACCELERATION_KEY
 
-    if isinstance(batch, dict):
-        value = batch.get(REALISED_ACCELERATION_KEY)
-    else:
-        metadata = getattr(batch, "metadata", None)
-        value = metadata.get(REALISED_ACCELERATION_KEY) if isinstance(metadata, dict) else None
+    value = read_batch_field(batch, REALISED_ACCELERATION_KEY)
     if value is None:
         return REALISED_NOT_RECORDED
     values = value.tolist() if hasattr(value, "tolist") else value
@@ -612,6 +737,57 @@ def realised_acceleration(batch: Any) -> float | str:
     if len(distinct) == 1:
         return distinct[0]
     return ", ".join(f"{v:.3f}" for v in distinct)
+
+
+def espirit_calibration(batch: Any) -> str:
+    """What ``espirit_sensitivity`` calibrated from on ``batch``, read off the batch.
+
+    The key it read and the fraction of the ACS window that was nonzero: below
+    1.0 the loader's mask reached the calibration region. ``REALISED_NOT_RECORDED``
+    when the transform did not estimate (absent, or precomputed maps).
+    """
+    from spectramr.data.subject_keys import (
+        ACS_SAMPLED_FRACTION_KEY,
+        CALIBRATION_SOURCE_KEY,
+    )
+
+    source = read_batch_field(batch, CALIBRATION_SOURCE_KEY)
+    fraction = read_batch_field(batch, ACS_SAMPLED_FRACTION_KEY)
+    if source is None or fraction is None:
+        return REALISED_NOT_RECORDED
+    sources = sorted({str(s) for s in (source if isinstance(source, (list, tuple)) else [source])})
+    values = fraction.tolist() if hasattr(fraction, "tolist") else fraction
+    if not isinstance(values, (list, tuple)):
+        values = [values]
+    fractions = ", ".join(f"{v:.3f}" for v in sorted({round(float(v), 3) for v in values}))
+    return f"{'/'.join(sources)}: ACS window sampled fraction {fractions}"
+
+
+def coil_compression(batch: Any) -> str:
+    """What SVD coil compression did to each sample of ``batch``, read off the batch."""
+    from spectramr.data.subject_keys import COIL_COMPRESSION_KEY
+
+    return _text_stamp(batch, COIL_COMPRESSION_KEY)
+
+
+def mask_source(batch: Any) -> str:
+    """The k-space key the loader's Cartesian mask was applied to, read off the batch.
+
+    ``REALISED_NOT_RECORDED`` when the loader mask did not run, and on items that serve one
+    k-space, which was then its source.
+    """
+    from spectramr.data.subject_keys import MASK_SOURCE_KEY
+
+    return _text_stamp(batch, MASK_SOURCE_KEY)
+
+
+def _text_stamp(batch: Any, key: str) -> str:
+    """The distinct per-sample texts under ``key``, or the not-recorded marker."""
+    stamp = read_batch_field(batch, key)
+    if stamp is None:
+        return REALISED_NOT_RECORDED
+    stamps = stamp if isinstance(stamp, (list, tuple)) else [stamp]
+    return " | ".join(sorted({str(s) for s in stamps}))
 
 
 def build_snapshot_provenance(
@@ -642,7 +818,7 @@ def build_snapshot_provenance(
     Returns:
         A JSON-serialisable dict with ``source``, ``declared``, ``applied``,
         ``model_input_linearization`` and ``incomplete``, plus
-        ``timestep_floor``, ``line_axis_gate`` and ``mask_scope`` on k-space
+        ``model_token_geometry`` on patch-transformer arms, ``timestep_floor``, ``line_axis_gate`` and ``mask_scope`` on k-space
         diffusion arms. Never raises.
     """
     incomplete: list[str] = []
@@ -653,6 +829,9 @@ def build_snapshot_provenance(
             "applied": _applied(dataset, incomplete),
             "model_input_linearization": _linearization(model, incomplete),
         }
+        geometry = _token_geometry(model, incomplete)
+        if geometry:
+            record["model_token_geometry"] = geometry
         reader = getattr(mask_generator, "applied_record", None)
         if callable(reader) and not _is_mock(mask_generator):
             try:
@@ -671,6 +850,19 @@ def build_snapshot_provenance(
         noise = forward_noise_scope(model)
         if noise is not None:
             record["forward_noise"] = noise
+        dc_noise = dc_noise_level(config, model)
+        if dc_noise is not None:
+            record["dc_noise_level"] = dc_noise
+        try:
+            bridge = generator_bridge(model)
+        except Exception as exc:  # a provenance probe must never kill a run
+            bridge = None
+            incomplete.append(f"generator bridge record failed: {exc}")
+        if bridge is not None:
+            record["applied"]["generator_bridge"] = bridge
+        attention = bridge_attention(model)
+        if attention is not None:
+            record["bridge_attention"] = attention
     except Exception as exc:
         logger.debug("snapshot provenance build failed: %s", exc)
         return {"source": source, "error": f"{type(exc).__name__}: {exc}"}
@@ -800,6 +992,9 @@ __all__ = [
     "NOT_DECLARED",
     "REALISED_NOT_RECORDED",
     "build_snapshot_provenance",
+    "coil_compression",
+    "espirit_calibration",
+    "mask_source",
     "realised_acceleration",
     "reset_run_identity",
     "run_identity",

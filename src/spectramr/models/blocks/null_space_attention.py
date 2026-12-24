@@ -60,11 +60,11 @@ from spectramr.models.blocks.attention_domains import (
 )
 from spectramr.models.blocks.kspace_attention_kernels import (
     MaskedInstanceNorm2d,
-    align_mask_to_grid,
     masked_linear_attention,
     pe_biased_linear_attention,
     sample_density_attention,
 )
+from spectramr.models.blocks.kspace_grid_geometry import align_mask_to_grid
 from spectramr.models.layers.complex_conv import ComplexConv2d
 
 __all__ = [
@@ -94,8 +94,7 @@ class ObservedKeyLinearAttention(nn.Module):
     """
 
     def __init__(self, channels: int, num_heads: int = 4, eps: float = 1e-6):
-        """__init__.
-
+        """
         Args:
             channels (int): Interleaved-real channel count; ``channels // 2``
                 must divide by ``num_heads`` so a complex pair never straddles
@@ -188,8 +187,7 @@ class NullSpaceDualDomainAttention(nn.Module):
         *,
         feature_domain: str,
     ):
-        """__init__.
-
+        """
         Args:
             in_channels (int): Interleaved-real channel count; must be even.
             num_heads (int): Heads for both attention branches.
@@ -254,7 +252,8 @@ class NullSpaceDualDomainAttention(nn.Module):
 
         observed = self.align_mask(mask.to(x.dtype), h_k.shape[-2], h_k.shape[-1])
 
-        x_k = complex_to_interleaved(h_k)
+        # In the k-space feature domain h_k is x itself; skip the complex round trip.
+        x_k = x if self.feature_domain == "kspace" else complex_to_interleaved(h_k)
         kspace_branch = self.kspace_attn(x_k, observed)
         image_branch = complex_to_interleaved(
             fft2c(interleaved_to_complex(self.image_attn(complex_to_interleaved(h_i))))

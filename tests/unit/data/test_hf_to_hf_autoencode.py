@@ -10,11 +10,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import nibabel as nib
 import numpy as np
 import torch
 
 from spectramr.data.builders.dataset_instantiator import DatasetInstantiator
+from tests.utils import nifti_fixture as nii
 from tests.utils.data_config_stub import DataConfigStub
 
 
@@ -24,7 +24,7 @@ def _write_nifti(path: Path, ramp: str) -> None:
     h = np.arange(8, dtype=np.float32)
     col = h if ramp == "up" else h[::-1]
     vol = np.broadcast_to(col[:, None, None], (8, 8, 2)).astype(np.float32)
-    nib.save(nib.Nifti1Image(vol, affine=np.eye(4)), str(path))
+    nii.save(nii.Nifti1Image(vol, affine=np.eye(4)), str(path))
 
 
 def test_hf_to_hf_input_equals_target_and_is_hf(tmp_path) -> None:

@@ -28,6 +28,7 @@ from torch import nn
 from spectramr.models.registry import register_model
 
 from .latent_diffusion_generator import LatentDiffusionGenerator
+from .latent_diffusion_options import LDG_OPTIONS
 
 __all__ = ["LatentRegressionGenerator"]
 
@@ -46,10 +47,46 @@ _PREFIX = "ldm."
 class LatentRegressionGenerator(nn.Module):
     """Predict the HF latent from the ULF latent in one U-Net pass, then decode."""
 
-    def __init__(self, in_channels: int = 1, out_channels: int = 1, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        in_channels: int = 1,
+        out_channels: int = 1,
+        vae_checkpoint_path: str | None = None,
+        freeze_vae: bool = True,
+        latent_channels: Any = None,
+        base_channels: Any = None,
+        timesteps: Any = None,
+        beta_schedule: Any = None,
+        device: Any = None,
+        spatial_dims: Any = None,
+        use_contrast_guidance: Any = None,
+        num_contrasts: Any = None,
+        contrast_embed_dim: Any = None,
+        conditional_translation: Any = None,
+        text_conditioning_enabled: Any = None,
+        text_model_id: Any = None,
+        conditioning_key: Any = None,
+        vae_backbone: Any = None,
+        vae_pretrained_id: Any = None,
+        channel_multipliers: Any = None,
+        attention_levels: Any = None,
+        num_res_blocks: Any = None,
+        cfg_drop_probs: Any = None,
+        cfg_weights: Any = None,
+        cfg_schedule: Any = None,
+        acquisition_film: Any = None,
+        latent_scaling_factor: Any = None,
+    ) -> None:
         super().__init__()
+        # None leaves LatentDiffusionGenerator's own default; only what is set is forwarded.
+        local = locals()
+        options = {k: local[k] for k in LDG_OPTIONS if local[k] is not None}
         self.ldm = LatentDiffusionGenerator(
-            in_channels=in_channels, out_channels=out_channels, **kwargs
+            in_channels=in_channels,
+            out_channels=out_channels,
+            vae_checkpoint_path=vae_checkpoint_path,
+            freeze_vae=freeze_vae,
+            **options,
         )
         if not self.ldm.config.conditional_translation:
             raise ValueError(

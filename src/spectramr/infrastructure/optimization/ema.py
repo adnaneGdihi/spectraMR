@@ -5,39 +5,7 @@ import torch
 import torch.nn as nn
 
 from spectramr.core.module_utils import strip_wrapper_prefixes
-
-
-class EMAKeyMismatchError(RuntimeError):
-    """The shadow and the live model share no state-dict keys.
-
-    Raised rather than skipped because the blend loop is key-matched: a shadow
-    whose keys are all absent from the live model blends **nothing**, every
-    step, without raising. Every observable stays healthy — ``num_updates``
-    increments, the decay ramp advances, the checkpoint writes an
-    ``ema_state`` — and the only symptom is that EMA and non-EMA numbers
-    coincide, which reads as "EMA did not help on this arm" (#2172).
-
-    The cause is always a wrapper asymmetry: the shadow is deep-copied from the
-    bare module at build time, while the live model handed to :meth:`update`
-    has since been wrapped by ``DistributedDataParallel`` / ``FSDP`` /
-    ``DeepSpeedEngine`` / ``torch.compile``, each of which prefixes every key.
-    Unwrap with ``spectramr.core.module_utils.unwrap_model`` before calling.
-    """
-
-
-class EMAWeightRestoreError(RuntimeError):
-    """Validation's EMA swap could not put the training weights back.
-
-    The swap overwrites the live generator in place and restores it afterwards
-    from a clone. A tensor whose *shape* changed during the validation forward
-    (a rebuilt ``channel_adapter``) can no longer accept its saved value, so
-    that entry is dropped from the restore and the generator keeps the EMA
-    value for it — permanently, and silently under ``strict=False``.
-
-    Training would then continue from a blend of trained and shadow weights.
-    That is unrecoverable rather than merely wrong, so it is raised rather than
-    logged.
-    """
+from spectramr.infrastructure.optimization.ema_blend import blend_shadow
 
 
 class ModelEma(nn.Module):
@@ -130,14 +98,6 @@ class ModelEma(nn.Module):
             self.module.to(device)
 
     def _update(self, model: nn.Module, update_fn: Any):
-        """_update.
-
-        Args:
-            model (nn.Module): Description.
-            update_fn (Any): Description.
-        Returns:
-            Any: Description.
-        """
         with torch.no_grad():
             for ema_v, model_v in zip(
                 self.module.state_dict().values(),
@@ -185,71 +145,9 @@ class ModelEma(nn.Module):
 
             effective_decay = min(decay, (1 + num_updates) / (10 + num_updates))
         """
-        from spectramr.infrastructure.distributed.tensor_parallel import (
-            tensor_parallel_local_state,
-        )
-
         self.num_updates += 1
         decay = self._current_decay()
-        # Local state: a tensor-parallel shadow is split like the live model, so the
-        # blend is slice against slice, without gathering every split weight per step.
-        with torch.no_grad(), tensor_parallel_local_state():
-            msd = model.state_dict()
-            esd = self.module.state_dict()
-            # Blend in fused ``_foreach_lerp_`` batches instead of two kernel
-            # launches per tensor. A Scalene profile of
-            # experiment_11_attention_none charged this update ~18 s over 300
-            # steps: the work is trivial per tensor, so the cost was launch
-            # overhead proportional to the parameter COUNT. Buckets key on both
-            # dtypes as well as device because ``_foreach_*`` needs a uniform
-            # bucket, and a mixed-precision shadow legitimately pairs an fp32
-            # ``ema_v`` with an fp16 ``model_v``. The lists are rebuilt each
-            # call rather than cached, so a ``load_state_dict(assign=True)`` or
-            # module rebuild can never leave us blending a stale tensor.
-            buckets: dict[Any, tuple[list[torch.Tensor], list[torch.Tensor]]] = {}
-            # Counted here rather than by intersecting the two key sets, so the
-            # guard below costs one host-side int increment per tensor instead
-            # of building a set every step (non-negotiable 9). Counting also
-            # keeps the check live: a cached first-call result would miss a
-            # model that gains a wrapper mid-run.
-            matched = 0
-            for k, ema_v in esd.items():
-                if k in msd:
-                    matched += 1
-                    model_v = msd[k]
-                    # Reconcile device: a memory-saving CPU-EMA / GPU-model config
-                    # (or the reverse) would otherwise raise a device-mismatch in
-                    # the in-place ops below. Move the live value onto the shadow's
-                    # device before blending.
-                    if model_v.device != ema_v.device:
-                        model_v = model_v.to(ema_v.device)
-
-                    if not ema_v.dtype.is_floating_point:
-                        # For non-float (LongTensor buffers etc), just copy
-                        ema_v.copy_(model_v)
-                    elif ema_v.dtype is model_v.dtype:
-                        shadows, lives = buckets.setdefault((ema_v.device, ema_v.dtype), ([], []))
-                        shadows.append(ema_v)
-                        lives.append(model_v)
-                    else:
-                        # Mixed dtypes cannot share a foreach bucket; keep the
-                        # per-tensor blend, which upcasts as it always did.
-                        ema_v.mul_(decay).add_(model_v, alpha=1.0 - decay)
-            if esd and matched == 0:
-                raise EMAKeyMismatchError(
-                    f"EMA shadow and live model share no state-dict keys, so this "
-                    f"update would blend 0 of {len(esd)} tensors and raise nothing. "
-                    f"Shadow key example: {next(iter(esd), '<empty>')!r}; live key "
-                    f"example: {next(iter(msd), '<empty>')!r}. The live model is "
-                    f"wrapped and the shadow is not — unwrap it with "
-                    f"spectramr.core.module_utils.unwrap_model before calling update()."
-                )
-            # ``lerp_(a, b, w) == (1 - w) * a + w * b``, so ``w = 1 - decay``
-            # reproduces ``mul_(decay).add_(live, alpha=1 - decay)``. It is one
-            # fused op rather than two, so results may differ in the last ulp --
-            # compare EMA weights with a tolerance, never bitwise.
-            for shadows, lives in buckets.values():
-                torch._foreach_lerp_(shadows, lives, 1.0 - decay)
+        blend_shadow(self.module, model, decay)
 
     # Key under which the warmup counter is persisted alongside the shadow
     # weights. Kept a plain Python int on the instance (no device / no per-step
@@ -333,30 +231,11 @@ class ModelEma(nn.Module):
         return super().load_state_dict(sd, strict=strict, assign=assign)
 
     def forward(self, *args, **kwargs):
-        """forward.
-
-        Returns:
-            Any: Description.
-
-        forward method for ModelEma.
-
-        Executes PyTorch tensor operations.
-
+        """
         Args:
-            None
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            None"""
         return self.module(*args, **kwargs)
 
     @property
     def device(self):
-        """device.
-
-        Returns:
-            Any: Description.
-        """
         return next(self.module.parameters()).device

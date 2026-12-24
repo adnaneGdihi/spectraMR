@@ -1,0 +1,8 @@
+# permute(0, 2, 1, 3, 4) sites that assume [B, C, D, H, W]; counts may only fall
+src/spectramr/infrastructure/physics/degradations/adapters.py  # 2 sites
+src/spectramr/infrastructure/physics/degradations/catalogue/field_contrast.py  # 2 sites
+src/spectramr/infrastructure/physics/digital_twin/levels.py  # 2 sites
+src/spectramr/infrastructure/training/strategies/disentangled_strategy.py  # 1 sites
+src/spectramr/models/generators/anisotropic_voxel_generator.py  # 2 sites
+src/spectramr/models/losses/beltrami_diagnostic_loss.py  # 1 sites
+src/spectramr/models/trellis/trellis_metrics_adapter.py  # 1 sites

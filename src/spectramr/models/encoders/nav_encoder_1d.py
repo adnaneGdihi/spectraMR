@@ -52,7 +52,6 @@ class NavEncoder1D(nn.Module, IGenerator):
         depth: int = 4,
         base_channels: int = 32,
         out_channels: int | None = None,
-        **kwargs: object,
     ) -> None:
         super().__init__()
         self._in_channels = in_channels

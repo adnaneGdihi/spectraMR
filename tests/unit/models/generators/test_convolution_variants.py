@@ -11,7 +11,7 @@ import pytest
 import torch
 
 from spectramr.models.factories.model_factory import ModelFactory
-from spectramr.models.generators.convolution_variants import EnhancedUNet
+from spectramr.models.generators.convolution_variants import EnhancedUNet, UNetRecon
 from spectramr.models.init_registry import populate_model_registry
 from spectramr.models.registry import MODEL_REGISTRY
 
@@ -71,3 +71,13 @@ class TestEnhancedUNetNameIsUndivided:
         rather than ``setdefault`` so it cannot become import-order dependent.
         """
         assert "enhanced_unet" in MODEL_REGISTRY
+
+
+def test_unet_recon_accepts_the_spellings_of_what_it_builds_and_refuses_the_rest():
+    """``base_channels`` and ``use_batch_norm`` were absorbed unread by ``**kwargs``."""
+    built = UNetRecon(in_channels=1, out_channels=1, base_channels=32, use_batch_norm=True)
+    assert built.enc1(torch.zeros(1, 1, 8, 8)).shape[1] == 32
+    with pytest.raises(ValueError, match="disagrees with base_features"):
+        UNetRecon(base_channels=64)
+    with pytest.raises(ValueError, match="use_batch_norm=False is not built"):
+        UNetRecon(use_batch_norm=False)

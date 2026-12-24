@@ -36,13 +36,15 @@ from __future__ import annotations
 
 import torch
 
+from spectramr.core.metrics.dkw import dkw_slack
+
 # ``dkw_slack`` is twelve lines of pure ``math`` and one of its consumers lives in
 # ``core/`` (trajectory_metrics), so its home is ``core/`` — importing it upward from
 # here was a non-negotiable 5 violation invisible to the ``^``-anchored layering grep
 # (#1183). Re-exported below so every existing ``from ...chd import dkw_slack`` and
 # ``from spectramr.infrastructure.calibration import dkw_slack`` keeps working against
 # the single implementation (non-negotiable 17).
-from spectramr.core.metrics.dkw import dkw_slack
+from spectramr.core.quantile import robust_quantile
 
 
 class CalibratedHallucinationDetector:
@@ -143,7 +145,7 @@ class CalibratedHallucinationDetector:
         # Empirical (1-β)-quantile.
         rank = 1.0 - self._beta
         rank = min(max(rank, 0.0), 1.0)
-        self._threshold = float(torch.quantile(flat, rank).item())
+        self._threshold = float(robust_quantile(flat, rank).item())
         self._n_calibration = int(n)
         return self
 

@@ -27,12 +27,6 @@ class PhysicsInformedUNet(nn.Module):
     """
 
     def __init__(self, base_unet, num_cascades=5):
-        """__init__.
-
-        Args:
-            base_unet (Any): Description.
-            num_cascades (Any): Description.
-        """
         super().__init__()
         self.num_cascades = num_cascades
 
@@ -63,23 +57,7 @@ class PhysicsInformedUNet(nn.Module):
         x_input: The aliased/noisy input image
         kspace_measured: The actual data from the scanner
         mask: The sampling pattern used
-        sensitivity_maps: Coil sensitivity maps for multicoil data
-
-        forward method for PhysicsInformedUNet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x_input (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            kspace_measured (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            sensitivity_maps (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        sensitivity_maps: Coil sensitivity maps for multicoil data"""
         x = x_input
 
         for i, model in enumerate(self.cascades):

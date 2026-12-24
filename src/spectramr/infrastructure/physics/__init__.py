@@ -6,7 +6,6 @@ from . import (
 # Grand Unified VF pipeline physics
 from .bloch_simulation import ContinuousBlochODE
 from .coil_sensitivity import (
-    coil_combine_rss,
     coil_combine_sense,
     estimate_csm_rss,
     load_csm_from_file,
@@ -15,10 +14,10 @@ from .coil_sensitivity import (
 from .data_consistency import SimpleDataConsistency
 from .dc_navigator import DCNavigatorExtractor
 from .differentiable_bloch import DifferentiableBlochLayer, SPGRBlochSimulator
-from .digital_twin_simulator import CornerFiducialEmbedder, DigitalTwinSimulator
+from .digital_twin.fiducials import CornerFiducialEmbedder
+from .digital_twin.simulator import DigitalTwinSimulator
 from .engine import PhysicsEngine, get_physics_engine, image_to_kspace, kspace_to_image
 from .fft_ops import (
-    NUFFTOperators,
     apply_mask,
     fft2c,
     fft2c_masked,
@@ -54,7 +53,6 @@ __all__ = [
     "image_to_kspace",
     "kspace_to_image",
     # FFT operations
-    "NUFFTOperators",
     "apply_mask",
     "fft2c",
     "fft2c_masked",
@@ -65,7 +63,6 @@ __all__ = [
     "sense_adjoint",
     "sense_forward",
     # Coil sensitivity
-    "coil_combine_rss",
     "coil_combine_sense",
     "create_synthetic_csm",
     "estimate_csm_rss",

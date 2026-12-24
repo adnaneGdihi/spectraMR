@@ -9,23 +9,13 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from spectramr.models.blocks.conv_bn import ConvInstanceNormGELU
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
 
 # ---------------------------------------------------------------------------
 # Shared blocks
 # ---------------------------------------------------------------------------
-
-
-class _ConvBN(nn.Module):
-    def __init__(self, in_ch: int, out_ch: int, k: int = 3):
-        super().__init__()
-        self.block = nn.Sequential(
-            nn.Conv2d(in_ch, out_ch, k, padding=k // 2), nn.InstanceNorm2d(out_ch), nn.GELU()
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.block(x)
 
 
 # ---------------------------------------------------------------------------
@@ -62,7 +52,6 @@ class ConvNeXtGenerator(nn.Module, IGenerator):
         out_channels: int = 2,
         dims: list[int] | None = None,
         depths: list[int] | None = None,
-        **kwargs,
     ):
         super().__init__()
         dims = dims or [48, 96, 192]
@@ -121,15 +110,14 @@ class DenseNetPlusGenerator(nn.Module, IGenerator):
         in_channels: int = 2,
         out_channels: int = 2,
         growth: int = 16,
-        n_blocks: int = 4,
-        **kwargs,
+        num_blocks: int = 4,
     ):
         super().__init__()
         ch = 64
         self.stem = nn.Conv2d(in_channels, ch, 3, padding=1)
         self.blocks = nn.ModuleList()
         self.transitions = nn.ModuleList()
-        for _ in range(n_blocks):
+        for _ in range(num_blocks):
             self.blocks.append(_DenseBlock(ch, growth, n_layers=4))
             out_ch = ch + growth * 4
             self.transitions.append(
@@ -138,7 +126,9 @@ class DenseNetPlusGenerator(nn.Module, IGenerator):
             ch = out_ch // 2
         self.head = nn.Sequential(nn.AdaptiveAvgPool2d(1), nn.Flatten(), nn.Linear(ch, 256))
         self.decoder = nn.Sequential(
-            nn.ConvTranspose2d(ch, 64, 4, stride=4), _ConvBN(64, 32), nn.Conv2d(32, out_channels, 1)
+            nn.ConvTranspose2d(ch, 64, 4, stride=4),
+            ConvInstanceNormGELU(64, 32),
+            nn.Conv2d(32, out_channels, 1),
         )
 
     def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
@@ -189,27 +179,35 @@ class _SEBlock(nn.Module):
 class EnhancedUNet(nn.Module, IGenerator):
     """U-Net with squeeze-excitation and residual blocks."""
 
-    def __init__(
-        self, in_channels: int = 2, out_channels: int = 2, base_features: int = 32, **kwargs
-    ):
+    def __init__(self, in_channels: int = 2, out_channels: int = 2, base_features: int = 32):
         super().__init__()
         bf = base_features
-        self.enc1 = nn.Sequential(_ConvBN(in_channels, bf), _ConvBN(bf, bf), _SEBlock(bf))
+        self.enc1 = nn.Sequential(
+            ConvInstanceNormGELU(in_channels, bf), ConvInstanceNormGELU(bf, bf), _SEBlock(bf)
+        )
         self.enc2 = nn.Sequential(
-            nn.MaxPool2d(2), _ConvBN(bf, bf * 2), _ConvBN(bf * 2, bf * 2), _SEBlock(bf * 2)
+            nn.MaxPool2d(2),
+            ConvInstanceNormGELU(bf, bf * 2),
+            ConvInstanceNormGELU(bf * 2, bf * 2),
+            _SEBlock(bf * 2),
         )
         self.enc3 = nn.Sequential(
-            nn.MaxPool2d(2), _ConvBN(bf * 2, bf * 4), _ConvBN(bf * 4, bf * 4), _SEBlock(bf * 4)
+            nn.MaxPool2d(2),
+            ConvInstanceNormGELU(bf * 2, bf * 4),
+            ConvInstanceNormGELU(bf * 4, bf * 4),
+            _SEBlock(bf * 4),
         )
         self.bottleneck = nn.Sequential(
-            nn.MaxPool2d(2), _ConvBN(bf * 4, bf * 8), _ConvBN(bf * 8, bf * 8)
+            nn.MaxPool2d(2),
+            ConvInstanceNormGELU(bf * 4, bf * 8),
+            ConvInstanceNormGELU(bf * 8, bf * 8),
         )
         self.up3 = nn.ConvTranspose2d(bf * 8, bf * 4, 2, stride=2)
-        self.dec3 = nn.Sequential(_ConvBN(bf * 8, bf * 4), _SEBlock(bf * 4))
+        self.dec3 = nn.Sequential(ConvInstanceNormGELU(bf * 8, bf * 4), _SEBlock(bf * 4))
         self.up2 = nn.ConvTranspose2d(bf * 4, bf * 2, 2, stride=2)
-        self.dec2 = nn.Sequential(_ConvBN(bf * 4, bf * 2), _SEBlock(bf * 2))
+        self.dec2 = nn.Sequential(ConvInstanceNormGELU(bf * 4, bf * 2), _SEBlock(bf * 2))
         self.up1 = nn.ConvTranspose2d(bf * 2, bf, 2, stride=2)
-        self.dec1 = nn.Sequential(_ConvBN(bf * 2, bf), _SEBlock(bf))
+        self.dec1 = nn.Sequential(ConvInstanceNormGELU(bf * 2, bf), _SEBlock(bf))
         self.head = nn.Conv2d(bf, out_channels, 1)
 
     def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
@@ -232,15 +230,13 @@ class EnhancedUNet(nn.Module, IGenerator):
 class FPNUNet(nn.Module, IGenerator):
     """Feature Pyramid Network: top-down pathway + lateral connections."""
 
-    def __init__(
-        self, in_channels: int = 2, out_channels: int = 2, base_features: int = 32, **kwargs
-    ):
+    def __init__(self, in_channels: int = 2, out_channels: int = 2, base_features: int = 32):
         super().__init__()
         bf = base_features
-        self.enc1 = _ConvBN(in_channels, bf)
-        self.enc2 = nn.Sequential(nn.MaxPool2d(2), _ConvBN(bf, bf * 2))
-        self.enc3 = nn.Sequential(nn.MaxPool2d(2), _ConvBN(bf * 2, bf * 4))
-        self.enc4 = nn.Sequential(nn.MaxPool2d(2), _ConvBN(bf * 4, bf * 8))
+        self.enc1 = ConvInstanceNormGELU(in_channels, bf)
+        self.enc2 = nn.Sequential(nn.MaxPool2d(2), ConvInstanceNormGELU(bf, bf * 2))
+        self.enc3 = nn.Sequential(nn.MaxPool2d(2), ConvInstanceNormGELU(bf * 2, bf * 4))
+        self.enc4 = nn.Sequential(nn.MaxPool2d(2), ConvInstanceNormGELU(bf * 4, bf * 8))
         self.lat4 = nn.Conv2d(bf * 8, bf, 1)
         self.lat3 = nn.Conv2d(bf * 4, bf, 1)
         self.lat2 = nn.Conv2d(bf * 2, bf, 1)
@@ -271,7 +267,6 @@ class FPNUNet(nn.Module, IGenerator):
 # ---------------------------------------------------------------------------
 
 
-@register_model(name="fusion_unet", training_mode="reconstruction")
 class FusionUNet(nn.Module, IGenerator):
     """Dual-encoder U-Net: processes input in two streams and fuses at bottleneck."""
 
@@ -282,25 +277,25 @@ class FusionUNet(nn.Module, IGenerator):
         bf = base_features
         half = in_channels // 2 if in_channels > 1 else in_channels
         self.enc_a = nn.Sequential(
-            _ConvBN(half, bf),
+            ConvInstanceNormGELU(half, bf),
             nn.MaxPool2d(2),
-            _ConvBN(bf, bf * 2),
+            ConvInstanceNormGELU(bf, bf * 2),
             nn.MaxPool2d(2),
-            _ConvBN(bf * 2, bf * 4),
+            ConvInstanceNormGELU(bf * 2, bf * 4),
         )
         self.enc_b = nn.Sequential(
-            _ConvBN(in_channels - half, bf),
+            ConvInstanceNormGELU(in_channels - half, bf),
             nn.MaxPool2d(2),
-            _ConvBN(bf, bf * 2),
+            ConvInstanceNormGELU(bf, bf * 2),
             nn.MaxPool2d(2),
-            _ConvBN(bf * 2, bf * 4),
+            ConvInstanceNormGELU(bf * 2, bf * 4),
         )
-        self.fusion = _ConvBN(bf * 8, bf * 4)
+        self.fusion = ConvInstanceNormGELU(bf * 8, bf * 4)
         self.decoder = nn.Sequential(
             nn.ConvTranspose2d(bf * 4, bf * 2, 2, stride=2),
-            _ConvBN(bf * 2, bf * 2),
+            ConvInstanceNormGELU(bf * 2, bf * 2),
             nn.ConvTranspose2d(bf * 2, bf, 2, stride=2),
-            _ConvBN(bf, bf),
+            ConvInstanceNormGELU(bf, bf),
             nn.Conv2d(bf, out_channels, 1),
         )
 
@@ -328,7 +323,6 @@ class MultiBranchResidual(nn.Module, IGenerator):
         out_channels: int = 2,
         features: int = 32,
         depth: int = 8,
-        **kwargs,
     ):
         super().__init__()
         self.stem = nn.Conv2d(in_channels, features, 3, padding=1)
@@ -366,28 +360,27 @@ class EnsembleUNet(nn.Module, IGenerator):
         self,
         in_channels: int = 2,
         out_channels: int = 2,
-        n_heads: int = 3,
+        num_heads: int = 3,
         base_features: int = 32,
-        **kwargs,
     ):
         super().__init__()
         bf = base_features
         self.encoder = nn.Sequential(
-            _ConvBN(in_channels, bf),
+            ConvInstanceNormGELU(in_channels, bf),
             nn.MaxPool2d(2),
-            _ConvBN(bf, bf * 2),
+            ConvInstanceNormGELU(bf, bf * 2),
             nn.MaxPool2d(2),
-            _ConvBN(bf * 2, bf * 4),
+            ConvInstanceNormGELU(bf * 2, bf * 4),
         )
         self.heads = nn.ModuleList(
             [
                 nn.Sequential(
                     nn.ConvTranspose2d(bf * 4, bf * 2, 2, stride=2),
-                    _ConvBN(bf * 2, bf),
+                    ConvInstanceNormGELU(bf * 2, bf),
                     nn.ConvTranspose2d(bf, bf, 2, stride=2),
                     nn.Conv2d(bf, out_channels, 1),
                 )
-                for _ in range(n_heads)
+                for _ in range(num_heads)
             ]
         )
 
@@ -409,9 +402,7 @@ class EnsembleUNet(nn.Module, IGenerator):
 class MotionRobustUNet(nn.Module, IGenerator):
     """U-Net with deformable-conv-inspired offsets for motion robustness."""
 
-    def __init__(
-        self, in_channels: int = 2, out_channels: int = 2, base_features: int = 32, **kwargs
-    ):
+    def __init__(self, in_channels: int = 2, out_channels: int = 2, base_features: int = 32):
         super().__init__()
         bf = base_features
         self.offset_net = nn.Sequential(
@@ -421,12 +412,12 @@ class MotionRobustUNet(nn.Module, IGenerator):
             nn.Tanh(),
         )
         self.backbone = nn.Sequential(
-            _ConvBN(in_channels, bf),
-            _ConvBN(bf, bf * 2),
+            ConvInstanceNormGELU(in_channels, bf),
+            ConvInstanceNormGELU(bf, bf * 2),
             nn.MaxPool2d(2),
-            _ConvBN(bf * 2, bf * 4),
+            ConvInstanceNormGELU(bf * 2, bf * 4),
             nn.ConvTranspose2d(bf * 4, bf * 2, 2, stride=2),
-            _ConvBN(bf * 2, bf),
+            ConvInstanceNormGELU(bf * 2, bf),
             nn.Conv2d(bf, out_channels, 1),
         )
 
@@ -449,7 +440,6 @@ class MotionRobustUNet(nn.Module, IGenerator):
 # ---------------------------------------------------------------------------
 
 
-@register_model(name="equivariant_unet", training_mode="reconstruction")
 class EquivariantUNet(nn.Module, IGenerator):
     """U-Net with rotation-equivariant group convolutions (4-fold C4 symmetry)."""
 
@@ -496,21 +486,19 @@ class EquivariantUNet(nn.Module, IGenerator):
 class RotationPredictionUNet(nn.Module, IGenerator):
     """U-Net with auxiliary rotation prediction head for self-supervised features."""
 
-    def __init__(
-        self, in_channels: int = 2, out_channels: int = 2, base_features: int = 32, **kwargs
-    ):
+    def __init__(self, in_channels: int = 2, out_channels: int = 2, base_features: int = 32):
         super().__init__()
         bf = base_features
         self.enc = nn.Sequential(
-            _ConvBN(in_channels, bf),
+            ConvInstanceNormGELU(in_channels, bf),
             nn.MaxPool2d(2),
-            _ConvBN(bf, bf * 2),
+            ConvInstanceNormGELU(bf, bf * 2),
             nn.MaxPool2d(2),
-            _ConvBN(bf * 2, bf * 4),
+            ConvInstanceNormGELU(bf * 2, bf * 4),
         )
         self.decoder = nn.Sequential(
             nn.ConvTranspose2d(bf * 4, bf * 2, 2, stride=2),
-            _ConvBN(bf * 2, bf),
+            ConvInstanceNormGELU(bf * 2, bf),
             nn.ConvTranspose2d(bf, bf, 2, stride=2),
             nn.Conv2d(bf, out_channels, 1),
         )
@@ -541,17 +529,32 @@ class UNetRecon(nn.Module, IGenerator):
     """Streamlined U-Net variant designed for direct MRI reconstruction."""
 
     def __init__(
-        self, in_channels: int = 2, out_channels: int = 2, base_features: int = 32, **kwargs
+        self,
+        in_channels: int = 2,
+        out_channels: int = 2,
+        base_features: int = 32,
+        base_channels: int | None = None,
+        use_batch_norm: bool = True,
     ):
         super().__init__()
+        # Alternative spellings of what is built; a disagreeing value names another network.
+        if base_channels is not None and int(base_channels) != int(base_features):
+            raise ValueError(
+                f"UNetRecon: base_channels={base_channels} disagrees with "
+                f"base_features={base_features}; declare base_features only."
+            )
+        if use_batch_norm is not True:
+            raise ValueError(
+                "UNetRecon: use_batch_norm=False is not built; every block is Conv-BN."
+            )
         bf = base_features
-        self.enc1 = _ConvBN(in_channels, bf)
-        self.enc2 = nn.Sequential(nn.MaxPool2d(2), _ConvBN(bf, bf * 2))
-        self.bottleneck = nn.Sequential(nn.MaxPool2d(2), _ConvBN(bf * 2, bf * 4))
+        self.enc1 = ConvInstanceNormGELU(in_channels, bf)
+        self.enc2 = nn.Sequential(nn.MaxPool2d(2), ConvInstanceNormGELU(bf, bf * 2))
+        self.bottleneck = nn.Sequential(nn.MaxPool2d(2), ConvInstanceNormGELU(bf * 2, bf * 4))
         self.up2 = nn.ConvTranspose2d(bf * 4, bf * 2, 2, stride=2)
-        self.dec2 = _ConvBN(bf * 4, bf * 2)
+        self.dec2 = ConvInstanceNormGELU(bf * 4, bf * 2)
         self.up1 = nn.ConvTranspose2d(bf * 2, bf, 2, stride=2)
-        self.dec1 = _ConvBN(bf * 2, bf)
+        self.dec1 = ConvInstanceNormGELU(bf * 2, bf)
         self.head = nn.Conv2d(bf, out_channels, 1)
 
     def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:

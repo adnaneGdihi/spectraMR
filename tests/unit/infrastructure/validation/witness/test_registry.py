@@ -73,6 +73,20 @@ class TestApplicability:
         assert app.matches({"model": {"model_type": "unet"}}) is True
         assert app.matches({"model": {"model_type": "swinir"}}) is False
 
+    def test_regimes_filter_reads_workflow_regime_key(self):
+        app = Applicability(regimes=frozenset({"mri_structural"}))
+        assert app.matches({"workflow": {"regime": "mri_structural"}})
+        assert not app.matches({"workflow": {"regime": "mri_flow"}})
+        assert not app.matches({"workflow": {"name": "mri_structural"}})
+
+    def test_regimes_path_is_the_declaration_owner_and_a_schema_field(self):
+        from spectramr.config.schemas.workflow import WorkflowConfigSchema
+        from spectramr.domain.workflows.declaration import REGIME_PATH
+
+        block, field = REGIME_PATH
+        assert dict(Applicability._PATHS)["regimes"] == REGIME_PATH
+        assert block == "workflow" and field in WorkflowConfigSchema.model_fields
+
     def test_missing_block_does_not_crash(self):
         assert Applicability(model_types=frozenset({"unet"})).matches({}) is False
 

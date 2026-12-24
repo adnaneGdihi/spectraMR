@@ -1,6 +1,6 @@
 """Phase 4 regression — rejected aspirational names stay rejected.
 
-``spectramr.models.registry.REJECTED_NAMES`` records the 24 deletion-ledger
+``spectramr.models.registry_rejected.REJECTED_NAMES`` records the 24 deletion-ledger
 names that have no implementation and were judged ill-specified. None may be
 advertised in ``VALID_MODEL_TYPES`` or resolve in ``MODEL_REGISTRY`` — doing
 so would re-create the audit-surface lie the deletion fixed.
@@ -12,7 +12,7 @@ from __future__ import annotations
 import pytest
 
 from spectramr.config.validation_constants import VALID_MODEL_TYPES
-from spectramr.models.registry import REJECTED_NAMES
+from spectramr.models.registry_rejected import REJECTED_NAMES
 
 
 @pytest.mark.registry_contract

@@ -116,3 +116,17 @@ def test_fsim_sees_errors_in_negative_valued_images():
     pred = target.copy()
     pred[pred < 0] = -3.0
     assert feature_similarity_index(pred, target) < 0.999
+
+
+def test_the_vif_gaussian_is_scipys_on_strided_input() -> None:
+    import numpy as np
+    from scipy import ndimage
+
+    from spectramr.infrastructure.reporting.metrics.vif_fsim import _gaussian
+
+    x = np.random.default_rng(0).random((48, 64))[:, ::2]
+    for sigma in (1.0, 8.0):
+        # SciPy's last bit changes with the CPU type, so equality would hold on some nodes only.
+        np.testing.assert_allclose(
+            _gaussian(x, sigma), ndimage.gaussian_filter(x, sigma), rtol=1e-12, atol=0
+        )

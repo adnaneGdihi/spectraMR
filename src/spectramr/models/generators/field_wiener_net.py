@@ -50,7 +50,7 @@ class FieldWienerNet(nn.Module):
         in_channels: int = 1,
         out_channels: int = 1,
         width: int = 48,
-        n_blocks: int = 3,
+        num_blocks: int = 3,
         kernel_size: int = 3,
         use_field_noise: bool = True,
         use_target_field: bool = False,
@@ -60,8 +60,8 @@ class FieldWienerNet(nn.Module):
             raise ValueError(
                 f"FieldWienerNet is magnitude-only (1->1); got in={in_channels}, out={out_channels}."
             )
-        if n_blocks < 1:
-            raise ValueError(f"n_blocks must be >= 1; got {n_blocks}.")
+        if num_blocks < 1:
+            raise ValueError(f"num_blocks must be >= 1; got {num_blocks}.")
         if not isinstance(use_field_noise, bool):
             raise ValueError(
                 f"use_field_noise must be a bool; got {type(use_field_noise).__name__}."
@@ -71,7 +71,7 @@ class FieldWienerNet(nn.Module):
                 f"use_target_field must be a bool; got {type(use_target_field).__name__}."
             )
         self.width = int(width)
-        self.n_blocks = int(n_blocks)
+        self.n_blocks = int(num_blocks)
         self.use_field_noise = bool(use_field_noise)
         # Any-to-any (Task 3) maps one input to several target fields; without the target field
         # the estimate regresses to their conditional mean (#196). Identity-init FiLM.
@@ -81,7 +81,7 @@ class FieldWienerNet(nn.Module):
         )
         pad = kernel_size // 2
         layers: list[nn.Module] = [nn.Conv2d(1, width, kernel_size, padding=pad), nn.SiLU()]
-        for _ in range(n_blocks):
+        for _ in range(num_blocks):
             layers += [
                 nn.Conv2d(width, width, kernel_size, padding=pad),
                 nn.GroupNorm(min(8, width), width),

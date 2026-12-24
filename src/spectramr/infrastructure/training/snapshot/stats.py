@@ -31,6 +31,13 @@ class TensorReport:
     note: str = ""  # human-readable interpretation
 
 
+def _extremes(flat: torch.Tensor) -> tuple[float, float] | None:
+    if flat.numel() == 0:
+        return None
+    low, high = torch.aminmax(flat)
+    return float(low), float(high)
+
+
 def tensor_report(name: str, t: torch.Tensor) -> TensorReport:
     """Compute a one-shot diagnostic for a single tensor.
 
@@ -61,20 +68,22 @@ def tensor_report(name: str, t: torch.Tensor) -> TensorReport:
         is_cx = x.is_complex()
         x_view = x.abs().float() if is_cx else x.float()
 
-        n_total = x_view.numel()
-        nan_count = int(torch.isnan(x_view).sum().item())
-        inf_count = int(torch.isinf(x_view).sum().item())
-        finite = n_total - nan_count - inf_count
-
-        if finite > 0:
-            x_finite = x_view[torch.isfinite(x_view)]
-            mn = float(x_finite.min().item())
-            mx = float(x_finite.max().item())
-            mu = float(x_finite.mean().item())
-            sd = float(x_finite.std().item()) if x_finite.numel() > 1 else 0.0
-            am = float(x_finite.abs().max().item())
-        else:
-            mn = mx = mu = sd = am = None
+        flat = x_view.reshape(-1)
+        nan_count = inf_count = 0
+        mn = mx = mu = sd = am = None
+        extremes = _extremes(flat)
+        # aminmax propagates NaN and keeps Inf, so finite extremes mean every element is finite.
+        if extremes is not None and not all(map(math.isfinite, extremes)):
+            nan_count = int(torch.isnan(flat).sum().item())
+            inf_count = int(torch.isinf(flat).sum().item())
+            flat = flat[torch.isfinite(flat)]
+            extremes = _extremes(flat)
+        finite = flat.numel()
+        if extremes is not None:
+            mn, mx = extremes
+            mu = float(flat.mean().item())
+            sd = float(flat.std().item()) if finite > 1 else 0.0
+            am = max(abs(mn), abs(mx))
 
         even_ch = x.dim() >= 4 and x.shape[1] % 2 == 0 and not is_cx
 

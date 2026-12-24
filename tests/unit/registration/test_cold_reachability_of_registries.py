@@ -35,7 +35,7 @@ Two guards keep a green result from being an artefact:
 Curation differs per registry, and getting it wrong is silent:
 
 ===========  ===========================================================
-transforms   a hand-written ``noqa: F401`` block in ``__init__``
+transforms   the imports of ``data.plane.project``
 losses       ``from . import (...)`` in ``models/losses/__init__.py``
 metrics      a ``pkgutil`` walk over the package
 models       a ``pkgutil`` walk over a hand-curated **package list**
@@ -148,9 +148,9 @@ _READS = {
     return metrics.list_available()
 """,
     "transforms": """
-    import spectramr.data.transforms as transforms
+    from spectramr.data.chain.registry import list_transforms
 
-    return transforms.list_transforms()
+    return list(list_transforms())
 """,
 }
 
@@ -158,7 +158,7 @@ _WALK_ROOTS = {
     "models": "spectramr.models",
     "losses": "spectramr.models.losses",
     "metrics": "spectramr.core.metrics",
-    "transforms": "spectramr.data.transforms",
+    "transforms": "spectramr.data.plane.project",
 }
 
 #: One name per registry that sits behind that registry's curation step, so an

@@ -20,8 +20,9 @@ class TestReExportIdentity:
     def test_generator_kwargs_reexports_the_same_objects(self) -> None:
         """One owner per symbol (NN17): the old spellings must not be copies."""
         from spectramr.infrastructure.builders import generator_kwargs as gk
+        from spectramr.infrastructure.builders import generator_kwargs_sweep as sweep
 
-        assert gk._SKIP_MODEL_FIELDS is SKIP_MODEL_FIELDS
+        assert sweep._SKIP_MODEL_FIELDS is SKIP_MODEL_FIELDS
         assert gk._accepts is accepts
         assert gk.resolve_contract is resolve_contract
 

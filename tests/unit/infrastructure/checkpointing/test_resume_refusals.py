@@ -128,3 +128,23 @@ class TestMissingNativeState:
         path = self._without_generator_optim(tmp_path, tag=None)
         result = _resume(path, load_optimizer_state=False, allow_parallel_strategy_change=True)
         assert result.step == 4
+
+
+def test_a_checkpoint_written_before_the_seed_handler_is_refused(tmp_path: Path) -> None:
+    """Without meta.seeds its random streams cannot be reproduced, so resuming it is refused."""
+    path = _save(tmp_path)
+    state = codecs.read(path)
+    assert state["meta"]["seeds"]["master"] == 42
+    del state["meta"]["seeds"]
+    codecs.write(path, state)
+    with pytest.raises(RuntimeError, match=rf"SeedRecordMissingError.*{path.name}.*meta\.seeds"):
+        _resume(path)
+
+
+def test_a_checkpoint_from_another_seed_rule_version_is_refused(tmp_path: Path) -> None:
+    path = _save(tmp_path)
+    state = codecs.read(path)
+    state["meta"]["seeds"]["rule_version"] = "1.b1"
+    codecs.write(path, state)
+    with pytest.raises(RuntimeError, match=rf"SeedRuleMismatchError.*{path.name}.*'1.b1'"):
+        _resume(path)

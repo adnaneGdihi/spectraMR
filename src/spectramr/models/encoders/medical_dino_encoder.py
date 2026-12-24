@@ -11,6 +11,7 @@ import logging
 import torch
 from torch import nn
 
+from spectramr.models.initialization import mark_init_protected
 from spectramr.models.interfaces.latent_access import LatentAccessMixin
 from spectramr.models.lora import LoRAAdapter
 from spectramr.models.registry import register_model
@@ -23,13 +24,6 @@ class LoRAWrapper(nn.Module):
     """LoRAWrapper class."""
 
     def __init__(self, original_layer: nn.Linear, rank: int = 8, alpha: float = 1.0):
-        """__init__.
-
-        Args:
-            original_layer (nn.Linear): Description.
-            rank (int): Description.
-            alpha (float): Description.
-        """
         super().__init__()
         self.original_layer = original_layer
         self.lora_adapter = LoRAAdapter(
@@ -40,34 +34,10 @@ class LoRAWrapper(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for LoRAWrapper.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.original_layer(x) + self.lora_adapter(x)
 
     @property
     def lora_layer(self):
-        """lora_layer.
-
-        Returns:
-            Any: Description.
-        """
         return self.lora_adapter
 
 
@@ -97,9 +67,9 @@ class MedicalDINOv2Encoder(LatentAccessMixin, nn.Module, metaclass=ModuleABCMeta
         self,
         in_channels: int = 1,
         model_name: str = "vit_base_patch14_dinov2",
-        img_size: int = 224,
+        image_size: int = 224,
         patch_size: int = 14,
-        embed_dim: int = 768,
+        embedding_dim: int = 768,
         use_pretrained: bool = True,
         freeze_backbone: bool = True,
         num_register_tokens: int = 4,
@@ -108,9 +78,9 @@ class MedicalDINOv2Encoder(LatentAccessMixin, nn.Module, metaclass=ModuleABCMeta
 
         Args:
             model_name: DINOv2 model variant from timm
-            img_size: Expected input image size (square)
+            image_size: Expected input image size (square)
             patch_size: Patch size for ViT
-            embed_dim: Embedding dimension
+            embedding_dim: Embedding dimension
             use_pretrained: Whether to load pre-trained weights
             freeze_backbone: Whether to freeze model parameters
             num_register_tokens: Number of register tokens (DINOv2 feature)
@@ -131,7 +101,7 @@ class MedicalDINOv2Encoder(LatentAccessMixin, nn.Module, metaclass=ModuleABCMeta
             )
 
         self.model_name = model_name
-        self.img_size = img_size
+        self.img_size = image_size
         self.patch_size = patch_size
         self.freeze_backbone = freeze_backbone
         self.num_register_tokens = num_register_tokens
@@ -140,7 +110,7 @@ class MedicalDINOv2Encoder(LatentAccessMixin, nn.Module, metaclass=ModuleABCMeta
         self.dino_model = timm.create_model(
             model_name,
             pretrained=use_pretrained,
-            img_size=img_size,
+            img_size=image_size,
             patch_size=patch_size,
             num_classes=0,  # Remove classification head
             global_pool="",  # No global pooling
@@ -151,9 +121,11 @@ class MedicalDINOv2Encoder(LatentAccessMixin, nn.Module, metaclass=ModuleABCMeta
 
         # Adapt for single-channel medical input
         self._adapt_for_medical_input()
+        if use_pretrained:
+            mark_init_protected(self.dino_model, "pretrained weights")
 
         # Create resize layer for input adaptation
-        self.resize = nn.Upsample(size=(img_size, img_size), mode="bilinear", align_corners=False)
+        self.resize = nn.Upsample(size=(image_size, image_size), mode="bilinear", align_corners=False)
 
         # Freeze parameters if requested
         if freeze_backbone:
@@ -217,20 +189,7 @@ class MedicalDINOv2Encoder(LatentAccessMixin, nn.Module, metaclass=ModuleABCMeta
             x: Input tensor [B, 1, H, W] (single-channel medical image)
 
         Returns:
-            Encoded features [B, embed_dim] (CLS token or pooled)
-
-        forward method for MedicalDINOv2Encoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Encoded features [B, embed_dim] (CLS token or pooled)"""
         if x.dim() != 4:
             raise ValueError(f"Input must be 4D tensor [B, C, H, W], got {x.shape}")
 
@@ -330,13 +289,6 @@ class MedicalDINOv2Encoder(LatentAccessMixin, nn.Module, metaclass=ModuleABCMeta
         lora_params = []
 
         def collect_lora_params(module):
-            """collect_lora_params.
-
-            Args:
-                module (Any): Description.
-            Returns:
-                Any: Description.
-            """
             for child in module.children():
                 if isinstance(child, LoRAWrapper):
                     lora_params.extend(child.lora_layer.parameters())
@@ -559,24 +511,21 @@ class MedicalDINOv2SmallEncoder(MedicalDINOv2Encoder):
     """Medical-adapted DINOv2 Small encoder."""
 
     def __init__(self, **kwargs):
-        """__init__."""
-        super().__init__(model_name="vit_small_patch14_dinov2", embed_dim=384, **kwargs)
+        super().__init__(model_name="vit_small_patch14_dinov2", embedding_dim=384, **kwargs)
 
 
 class MedicalDINOv2BaseEncoder(MedicalDINOv2Encoder):
     """Medical-adapted DINOv2 Base encoder."""
 
     def __init__(self, **kwargs):
-        """__init__."""
-        super().__init__(model_name="vit_base_patch14_dinov2", embed_dim=768, **kwargs)
+        super().__init__(model_name="vit_base_patch14_dinov2", embedding_dim=768, **kwargs)
 
 
 class MedicalDINOv2LargeEncoder(MedicalDINOv2Encoder):
     """Medical-adapted DINOv2 Large encoder."""
 
     def __init__(self, **kwargs):
-        """__init__."""
-        super().__init__(model_name="vit_large_patch14_dinov2", embed_dim=1024, **kwargs)
+        super().__init__(model_name="vit_large_patch14_dinov2", embedding_dim=1024, **kwargs)
 
 
 # Alias for backward compatibility

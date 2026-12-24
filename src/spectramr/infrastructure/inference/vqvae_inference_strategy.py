@@ -12,7 +12,7 @@ from torch import nn
 
 from spectramr.config.schemas.enums import TrainingModeTypes
 
-from .base_inference_strategy import BaseInferenceStrategy
+from .base_inference_strategy import BaseInferenceStrategy, remap_signed_per_sample
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +36,8 @@ class VQVAEInferenceStrategy(BaseInferenceStrategy):
         model: nn.Module,
         device: torch.device,
         config: dict[str, Any] | None = None,
+        *,
+        output_domain: str | None = None,
     ):
         """Initialize VQ-VAE inference strategy.
 
@@ -44,7 +46,7 @@ class VQVAEInferenceStrategy(BaseInferenceStrategy):
             device: Device to run inference on
             config: Configuration dictionary
         """
-        super().__init__(model, device, config)
+        super().__init__(model, device, config, output_domain=output_domain)
 
         # Extract VQ-VAE-specific config
         self.vqvae_config = self.config.get("vqvae", {})
@@ -178,8 +180,7 @@ class VQVAEInferenceStrategy(BaseInferenceStrategy):
         # Normalize to [0, 1] if needed
         if self.vqvae_config.get("normalize_output", True):
             # Handle tanh output [-1, 1] → [0, 1]
-            if output.min() < 0:
-                output = (output + 1.0) / 2.0
+            output = remap_signed_per_sample(output)
             output = torch.clamp(output, 0.0, 1.0)
 
         return output, metadata

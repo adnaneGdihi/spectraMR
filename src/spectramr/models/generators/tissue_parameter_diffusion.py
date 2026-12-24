@@ -58,27 +58,26 @@ class TissueParameterDiffusion(nn.Module, IGenerator):
         out_channels: int = 3,
         condition_on_b0: bool = True,
         condition_on_site: bool = False,
-        n_sites: int = 0,
+        num_sites: int = 0,
         site_embed_dim: int = 8,
         base_dim: int = 64,
         num_timesteps: int = 1000,
-        **kwargs: Any,
     ) -> None:
         super().__init__()
         self._in_channels = in_channels
         self._out_channels = out_channels
         self.condition_on_b0 = condition_on_b0
         self.condition_on_site = condition_on_site
-        self.n_sites = n_sites
+        self.n_sites = num_sites
 
         n_extra_ch = 0
         if condition_on_b0:
             n_extra_ch += 1
         if condition_on_site:
-            if n_sites <= 0:
-                raise ValueError("condition_on_site=True requires n_sites > 0.")
+            if num_sites <= 0:
+                raise ValueError("condition_on_site=True requires num_sites > 0.")
             n_extra_ch += site_embed_dim
-            self.site_embed = nn.Embedding(n_sites, site_embed_dim)
+            self.site_embed = nn.Embedding(num_sites, site_embed_dim)
         else:
             self.site_embed = None
 
@@ -86,7 +85,7 @@ class TissueParameterDiffusion(nn.Module, IGenerator):
         self.backbone = TissueDiffusionMRIGenerator(
             in_channels=backbone_in,
             out_channels=out_channels,
-            base_dim=base_dim,
+            base_channels=base_dim,
             num_timesteps=num_timesteps,
         )
 

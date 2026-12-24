@@ -49,8 +49,11 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from spectramr.core.compute_device import resolve_torch_device
+from spectramr.core.device_backend import backend_for
 from spectramr.core.metrics.computer import create_validation_metrics_computer
 from spectramr.core.metrics.quantitative.segmentation import get_segmenter
+from spectramr.core.seeding import seed_stamp
 from spectramr.data.builders.mrixfields_baseline_eval import (
     iter_paired_volumes,
     load_manifest_records,
@@ -333,16 +336,15 @@ def _chunked_voxel_compute(
     chunk_size: int,
     **kwargs: object,
 ) -> dict[str, float]:
-    """Compute voxel metrics over chunks of the slice batch and return the mean.
+    """Compute voxel metrics over chunks of the slice batch and return the per-slice mean.
 
     Prevents CUDA OOM when perceptual metrics (LPIPS / AlexNet) receive a full
     [D, 1, H, W] batch where D and H, W are both large (e.g. D=H=W=192 would
     push ~1.5 GiB of AlexNet activations onto an already-loaded GPU).
 
-    For per-slice-mean metrics (SSIM, LPIPS) the result is identical to the
-    full-batch computation.  For global-ratio NRMSE it is an approximation
-    (mean of per-chunk ratios ≈ global ratio when signal is uniform across
-    slices — negligible error for typical brain MRI).
+    Chunks are weighted by their slice count, since the last one is usually shorter. For
+    per-slice-mean metrics (SSIM, LPIPS) the result equals the full-batch computation. For a
+    global-ratio metric (NRMSE) it stays an approximation: a mean of per-chunk ratios.
 
     Args:
         computer: Metric computer with a ``compute(pred, target, **kwargs)``
@@ -353,7 +355,7 @@ def _chunked_voxel_compute(
         **kwargs: Forwarded to ``computer.compute`` (e.g. ``segmenter=``).
 
     Returns:
-        Dict of metric name → mean across chunks.
+        Dict of metric name → slice-weighted mean across chunks.
     """
     if chunk_size <= 0 or pred.shape[0] <= chunk_size:
         return dict(computer.compute(pred, target, **kwargs))  # type: ignore[union-attr]
@@ -363,8 +365,13 @@ def _chunked_voxel_compute(
         dict(computer.compute(cp, ct, **kwargs))  # type: ignore[union-attr]
         for cp, ct in zip(chunks_pred, chunks_target)
     ]
-    keys = per_chunk[0].keys()
-    return {k: float(np.mean([row[k] for row in per_chunk if k in row])) for k in keys}
+    sizes = [len(chunk) for chunk in chunks_pred]
+    out: dict[str, float] = {}
+    for k in per_chunk[0]:
+        rows = [(row[k], n) for row, n in zip(per_chunk, sizes, strict=True) if k in row]
+        values, weights = zip(*rows, strict=True)
+        out[k] = float(np.average(values, weights=weights))
+    return out
 
 
 def _aggregate(
@@ -411,6 +418,8 @@ def _write_outputs(out_dir: Path, results: list[BaselineResult]) -> None:
     ]
     for m in metric_names:
         fieldnames += [f"{m}_mean", f"{m}_std"]
+    stamp = seed_stamp()
+    fieldnames += list(stamp)
 
     with open(out_dir / "baseline_results.csv", "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -424,6 +433,7 @@ def _write_outputs(out_dir: Path, results: list[BaselineResult]) -> None:
                 "target_field": r.target_field,
                 "contrast": r.contrast,
                 "n_subjects": r.n_subjects,
+                **stamp,
             }
             for m in metric_names:
                 row[f"{m}_mean"] = r.metrics_mean.get(m, "")
@@ -442,7 +452,7 @@ def run_baseline_evaluation(
     synthseg_model: str | object | None = None,
     synthseg_device: str = "cpu",
     seed: int = 0,
-    device: str = "cuda",
+    device: str,
     contrasts: tuple[str, ...] = ("T1w", "T2w", "T2FLAIR"),
     fields: tuple[float, ...] = (0.1, 1.5, 3.0, 5.0, 7.0),
     task3_pairs: str = "all",
@@ -540,10 +550,9 @@ def run_baseline_evaluation(
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    dev = torch.device(device)
-    if dev.type == "cuda" and not torch.cuda.is_available():
-        logger.warning("CUDA requested but unavailable; falling back to CPU.")
-        dev = torch.device("cpu")
+    dev = torch.device(
+        resolve_torch_device(str(device), pipeline="evaluate", source="eval_baselines(device=)").device
+    )
 
     # -- split voxel vs segmentation metrics; build the segmenter if requested -
     voxel_metrics = [m for m in metrics if m not in _SEG_METRICS]
@@ -592,6 +601,7 @@ def run_baseline_evaluation(
         "device": str(dev),
         "synthseg_device": synthseg_device if segmenter == "synthseg" else None,
         "metric_slice_chunk": metric_slice_chunk,
+        "metric_chunk_weighting": "slices",
     }
 
     records = None if dry_run else load_manifest_records(manifest_path)
@@ -754,8 +764,8 @@ def run_baseline_evaluation(
         # budget.  empty_cache() is banned in the training loop (performance) but
         # is appropriate here — evaluation is throughput-limited by I/O, not GPU.
         del loaded
-        if dev.type == "cuda":
-            torch.cuda.empty_cache()
+        if backend_for(dev).is_accelerator:
+            backend_for(dev).empty_cache()
 
     # C2: a non-dry-run that scored ZERO subjects across every task is almost
     # always a pairing / data_root / manifest mismatch (e.g. subject_id pairing on

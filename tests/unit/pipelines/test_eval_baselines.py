@@ -27,7 +27,7 @@ import torch
 
 from spectramr.models.registry import get_model_class
 
-_RESNET_TINY = {"ngf": 8, "n_blocks": 1}
+_RESNET_TINY = {"ngf": 8, "num_blocks": 1}
 _SPLIT = "Validating_prospective"
 
 
@@ -64,12 +64,11 @@ def _build_baselines_tree(tmp_path, methods=("cut", "cyclegan")):
 
 
 def _write_nifti(path, data):
-    import nibabel as nib
-
+    from tests.utils import nifti_fixture as nii
     path.parent.mkdir(parents=True, exist_ok=True)
-    img = nib.Nifti1Image(data.astype(np.float32), affine=np.eye(4))
+    img = nii.Nifti1Image(data.astype(np.float32), affine=np.eye(4))
     img.header.set_zooms((1.0, 1.0, 1.0))
-    nib.save(img, str(path))
+    nii.save(img, str(path))
 
 
 def _build_manifest_and_data(tmp_path, *, n_subjects=1, shape=(16, 16, 4)):
@@ -859,7 +858,6 @@ def test_run_baseline_evaluation_synthseg_device_in_provenance(tmp_path):
 @pytest.mark.unit
 def test_chunked_voxel_compute_matches_full_for_ssim():
     """_chunked_voxel_compute with chunk_size=1 gives the same result as chunk_size=0."""
-    from unittest.mock import MagicMock
 
     from spectramr.pipelines.eval_baselines import _chunked_voxel_compute
 
@@ -886,6 +884,21 @@ def test_chunked_voxel_compute_matches_full_for_ssim():
 
 
 @pytest.mark.unit
+def test_a_short_last_chunk_counts_only_its_own_slices():
+    """18 slices in chunks of 8, 8 and 2 average like the whole batch."""
+    from spectramr.pipelines.eval_baselines import _chunked_voxel_compute
+
+    class _MeanComputer:
+        def compute(self, p: torch.Tensor, t: torch.Tensor) -> dict[str, float]:
+            return {"mae": float((p - t).abs().mean())}
+
+    target = torch.zeros(18, 1, 4, 4)
+    pred = target.clone()
+    pred[16:] = 1.0  # only the two slices of the last chunk are wrong
+    assert _chunked_voxel_compute(_MeanComputer(), pred, target, 8)["mae"] == pytest.approx(2 / 18)
+
+
+@pytest.mark.unit
 def test_metric_slice_chunk_stamped_in_provenance(tmp_path):
     """metric_slice_chunk is written into provenance (#15 — every knob stamped)."""
     from spectramr.pipelines.eval_baselines import run_baseline_evaluation
@@ -904,6 +917,7 @@ def test_metric_slice_chunk_stamped_in_provenance(tmp_path):
     )
     assert results
     assert results[0].provenance.get("metric_slice_chunk") == 4
+    assert results[0].provenance.get("metric_chunk_weighting") == "slices"
 
 
 def test_prewarm_dummy_size_does_not_trigger_metric_warning(tmp_path, caplog):
@@ -936,3 +950,10 @@ def test_prewarm_dummy_size_does_not_trigger_metric_warning(tmp_path, caplog):
     # No "Failed to compute metric" during the pre-warm phase
     prewarm_warns = [r for r in caplog.records if "Failed to compute metric" in r.message]
     assert not prewarm_warns, f"Spurious pre-warm WARNING(s): {prewarm_warns}"
+
+
+def test_run_baseline_evaluation_requires_explicit_device(tmp_path):
+    from spectramr.pipelines.eval_baselines import run_baseline_evaluation
+
+    with pytest.raises(TypeError):
+        run_baseline_evaluation(tmp_path, tmp_path / "m.json", tmp_path, tmp_path / "o")

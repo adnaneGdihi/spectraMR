@@ -12,25 +12,35 @@ Benefits over legacy version:
 
 import logging
 from collections.abc import Iterable, Mapping
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 from torch import nn
 
+from spectramr.core.metrics.diagnostic_columns import D_ACC_COLUMN, GP_NORM_COLUMN
+from spectramr.core.step0_probe import report_weighted_terms
+from spectramr.domain.exceptions import ConfigurationError
 from spectramr.models.losses.computers.base import (
     DEFAULT_LOSS_DEVICE,
+    NONFINITE_SUBSTITUTIONS_KEY,
     BaseLossComputer,
     LossOutput,
 )
 from spectramr.models.losses.computers.unified_diffusion_reconstruction import (
     _call_safe_loss,
+    _director_adversarial,
 )
-from spectramr.models.losses.critic_domain import (
+from spectramr.models.losses.critic_diagnostics import critic_accuracy, critic_decision_threshold
+from spectramr.models.losses.critic_domain import resolve_conversion, to_critic_input
+from spectramr.models.losses.critic_domain_config import (
     critic_accepts_complex,
     critic_input_domain,
-    generator_output_domain,
-    resolve_conversion,
-    to_critic_input,
+    loss_output_domain,
+)
+from spectramr.models.losses.weights import (
+    canonical_loss_name,
+    lambda_schema_default,
+    resolve_loss_weight,
 )
 
 logger = logging.getLogger(__name__)
@@ -79,11 +89,26 @@ _NON_PRED_TARGET_LOSS_NAMES = frozenset(
 #: beside them -- every term counted twice.
 _LIBRARY_TOTAL_KEYS = ("g_total_loss", "d_total_loss")
 
-#: Terms this computer computes in its own slots, so the dynamic ``losses_dict``
-#: loop must not compute them a second time (``l1`` is the reconstruction slot).
+#: Terms with one owner other than the dynamic ``losses_dict`` loop: this computer's
+#: slots, and the critic terms the adversarial library or the critic step computes.
 _BUILTIN_SLOTS = frozenset(
-    {"reconstruction", "adversarial", "perceptual", "r1", "r1_penalty", "l1"}
+    {
+        "reconstruction",
+        "l1",
+        "perceptual",
+        "adversarial",
+        "gradient_penalty",
+        "feature_matching",
+        "r1",
+        "r1_penalty",
+        "r1_regularization",
+    }
 )
+
+
+def _is_builtin_slot(name: str) -> bool:
+    """Whether ``name`` (in any alias spelling) has an owner outside the dynamic loop."""
+    return name in _BUILTIN_SLOTS or canonical_loss_name(name) in _BUILTIN_SLOTS
 
 
 def _absorb_preweighted(
@@ -128,13 +153,6 @@ def _fold_adversarial(
       ``HingeLoss`` -- five of the seven concrete strategies -- return a bare
       **tensor** that still owes ``lambda_adv``. It is applied here, once.
 
-    One helper rather than two copies (non-negotiable 17): ``compute`` and
-    ``compute_generator_loss`` both fold a generator adversarial result and had
-    drifted into different answers -- the copy in ``compute`` stored the tensor
-    branch **unweighted** under ``adv_generator``, a name with no
-    ``lambda_adv_generator`` schema field, so ``_stack_components`` refused to
-    invent a weight and raised before any caller could observe the key.
-
     Returns:
         ``(total, keys)`` -- the caller excludes ``keys`` from whatever it
         stacks and adds ``total`` exactly once. ``total`` is ``None`` only when
@@ -151,6 +169,10 @@ class UnifiedGANLossComputer(BaseLossComputer):
 
     Computes generator and discriminator losses in standardized format.
     """
+
+    #: Stamped by the two generator-side entry points. The count is the computer's running
+    #: total, so skips on the discriminator pass are in it without a second ``d_`` column.
+    stamped_component_keys: ClassVar[frozenset[str]] = frozenset({NONFINITE_SUBSTITUTIONS_KEY})
 
     # The critic-domain seam (#1920/#1921). Resolved ONCE by
     # ``_resolve_critic_seam``, which ``_initialize_losses`` calls first thing
@@ -173,52 +195,52 @@ class UnifiedGANLossComputer(BaseLossComputer):
     #: False on a shell that never ran ``__init__``; the test above is what
     #: makes that distinguishable from "resolved, nothing to convert".
     _critic_seam_resolved: bool = False
+    #: The one slot that computes the pixel L1; both slots run the same ``l1`` module.
+    _pixel_l1_slot: str = "reconstruction"
+    #: Critic-accuracy threshold of the adversarial family (``critic_diagnostics``); ``None``
+    #: where accuracy is undefined. Resolved once in ``_initialize_losses``.
+    _critic_threshold: float | None = None
 
-    def __init__(self, config: Any, device: torch.device = DEFAULT_LOSS_DEVICE):
+    def __init__(
+        self,
+        config: Any,
+        device: torch.device = DEFAULT_LOSS_DEVICE,
+        losses: Mapping[str, nn.Module | None] | None = None,
+    ):
         """Initialize GAN loss computer.
 
         Args:
             config: Configuration with GAN loss settings
             device: Compute device
+            losses: The director's loss modules (``env.losses``); required with a config
         """
         # Duck-typed: the GAN loss library object exposing ``compute_*_loss``.
         self.adversarial_loss_fn: Any = None
         self.reconstruction_loss_fn: nn.Module | None = None
+        self.l1_loss_fn: nn.Module | None = None
         self.perceptual_loss_fn: nn.Module | None = None
         self.r1_regularizer: nn.Module | None = None
 
-        super().__init__(config, device)
+        super().__init__(config, device, losses)
 
     def _initialize_losses(self) -> None:
-        """Initialize loss functions from config using LossBuilder.
-
-        Uses the LossBuilder pattern for SSOT loss creation. Falls back to
-        sensible defaults if config is missing or builder fails.
-        """
-        from spectramr.infrastructure.training.builders.loss_builder import LossBuilder
-
+        """Take the loss modules from the director's stack; no config is the test fallback."""
         self._resolve_critic_seam()
 
         if self.config is not None:
-            # Build errors with a real config MUST propagate (pitfall #9). The
-            # old `try/except Exception: pass` swallowed LossBuilder's own
-            # fail-fast `ValueError("Unknown gan_loss_type")` and silently
-            # collapsed the adversarial/perceptual/R1 stack to a bare L1 —
-            # a run indistinguishable in logs from a correct adversarial run
-            # (review 2026-07-01). A typo in `losses.gan.gan_loss_type` (or a
-            # missing VGG weight, a bad loss sub-block) must fail loud, not
-            # train the whole GAN family on vanilla L1.
-            builder = LossBuilder(self.config, self.device)
-            losses = (
-                builder.build_reconstruction_losses()
-                .build_adversarial_losses()
-                .build_regularization_losses()
-                .build()
-            )
+            losses = self._director_losses()
+            # The umbrella L1 trains only when ``lambda_reconstruction`` is declared.
             self.reconstruction_loss_fn = losses.get("l1", nn.L1Loss())
-            self.adversarial_loss_fn = losses.get("adversarial")
-            self.perceptual_loss_fn = losses.get("perceptual")
-            self.r1_regularizer = losses.get("r1")
+            self.l1_loss_fn = losses.get("l1", nn.L1Loss())
+            self._pixel_l1_slot = self._resolve_pixel_l1_slot()
+            self.adversarial_loss_fn = _director_adversarial(self)
+            self._critic_threshold = critic_decision_threshold(self.adversarial_loss_fn)
+            # The builder keys a module by its declared spelling (``content``, ``vgg``).
+            self.perceptual_loss_fn = next(
+                (fn for key, fn in losses.items() if canonical_loss_name(key) == "perceptual"),
+                None,
+            )
+            self.r1_regularizer = self._build_r1_regularizer()
             return
 
         # No config supplied (direct construction in a test/script) — the ONLY
@@ -227,6 +249,52 @@ class UnifiedGANLossComputer(BaseLossComputer):
         self.perceptual_loss_fn = None
         self.adversarial_loss_fn = None
         self.r1_regularizer = None
+
+    def _resolve_pixel_l1_slot(self) -> str:
+        """``l1`` when the arm declares an ``l1`` term, else the umbrella ``reconstruction``.
+
+        The two slots run one module, so computing both trained L1 at the sum of their
+        weights. Beside an ``l1`` declaration, ``lambda_reconstruction`` must agree with it
+        or sit at its schema default (what a materialised config writes); otherwise raise.
+        """
+        table = self._weight_table
+        l1 = table.get("l1")
+        if l1 is None:
+            return "reconstruction"
+        recon = table.get("reconstruction")
+        if recon is not None and recon.weight > 0:
+            default = lambda_schema_default("reconstruction", "lambda_reconstruction")
+            if recon.weight not in (l1.weight, default):
+                raise ConfigurationError(
+                    f"{recon.source} = {recon.weight} and {l1.source} = {l1.weight} both "
+                    "weight the same pixel L1 in the GAN computer, which counts it once. "
+                    "Keep one declaration, or make the two agree."
+                )
+        return "l1"
+
+    def _build_r1_regularizer(self) -> nn.Module | None:
+        """The R1 module when the config requests an active penalty, else ``None``.
+
+        Built here rather than by ``LossBuilder``: R1 takes ``(critic, real)``, so in the
+        builder's ``(pred, target)`` dictionary it could only return zero. It is unweighted;
+        the weight table applies ``lambda_r1`` once, at the stack.
+        """
+        from spectramr.models.losses.build_set import r1_request_sources
+        from spectramr.models.losses.gan_loss_library import R1RegularizationLoss
+
+        losses = getattr(self.config, "losses", None)
+        if not hasattr(losses, "model_fields_set"):
+            return None
+        sources = r1_request_sources(losses)
+        if not sources:
+            return None
+        if not bool(self._resolve_gan_loss_setting("enable_r1", False)):
+            raise ConfigurationError(
+                f"R1 is requested ({', '.join(sources)}) but losses.gan.enable_r1 is not "
+                "true, so the penalty would never fire. Set losses.gan.enable_r1: true, or "
+                "remove losses.gan.lambda_r1."
+            )
+        return R1RegularizationLoss(weight=1.0)
 
     def _resolve_critic_seam(self) -> None:
         """Resolve the generator/critic domain pair ONCE, at build time.
@@ -250,7 +318,7 @@ class UnifiedGANLossComputer(BaseLossComputer):
         self._critic_seam_resolved = True
         if self.config is None:
             return
-        self._critic_from_domain = generator_output_domain(self.config)
+        self._critic_from_domain = loss_output_domain(self.config)
         self._critic_to_domain = critic_input_domain(self.config)
         self._critic_conversion = resolve_conversion(
             self._critic_from_domain, self._critic_to_domain
@@ -302,259 +370,47 @@ class UnifiedGANLossComputer(BaseLossComputer):
         losses_dict: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> LossOutput:
-        """Compute combined GAN losses.
+        """The generator objective; :meth:`compute_generator_loss` is its one owner.
 
-        Args:
-            pred: Generated images (B, C, H, W)
-            target: Real images (B, C, H, W)
-            epoch: Current epoch
-            iteration: Current iteration
-            **kwargs: discriminator, discriminator_outputs, ``critic_cond``, etc.
-                ``critic_cond`` is read out of ``**kwargs`` rather than named,
-                to match how ``discriminator`` itself arrives here -- the two
-                travel together and a caller that has one has the other.
-                ``compute_generator_loss`` names it explicitly instead, because
-                that signature names ``discriminator`` explicitly.
-
-        Returns:
-            LossOutput with total loss and components
+        ``discriminator`` and ``critic_cond`` arrive in ``**kwargs``. The critic is scored
+        WITH gradient, so a strategy that trains on ``compute().total`` (domain adaptation)
+        receives the adversarial gradient. The discriminator objective is not computed here:
+        it has its own step and its own call to :meth:`compute_discriminator_loss`.
         """
-        device = target.device
-        components: dict[str, Any] = {}
-        # Keys that belong to the DISCRIMINATOR's objective. Reported in
-        # ``components`` (so they still reach logs and metrics) but excluded from
-        # the total, which is the generator's.
-        discriminator_only: dict[str, Any] = {}
-        # Set by ``_fold_adversarial`` below: the authoritative total of the
-        # already-weighted adversarial terms, and the keys that carry them.
-        library_total: torch.Tensor | None = None
-        preweighted: set[str] = set()
-
-        # 1. RECONSTRUCTION LOSS
-        lambda_rec = self._get_loss_weight("reconstruction", epoch, iteration)
-        if lambda_rec > 0 and self.reconstruction_loss_fn:
-            # Image/generator-space: the reconstruction loss compares the
-            # generator's own output against the target in the domain the
-            # generator emits. Never routed through ``_to_critic``.
-            rec_loss = self.reconstruction_loss_fn(pred, target)
-            components["reconstruction"] = rec_loss
-
-        # 2. ADVERSARIAL LOSS
-        discriminator = kwargs.get("discriminator")
-        # Conditioning for every ``discriminator(...)`` call below (#1931).
-        # ``compute_discriminator_loss`` on this same class already accepts and
-        # forwards this; the G-side methods did not, so one class gave two
-        # answers to "does the critic take conditioning" (non-negotiable 17).
-        # ``{}`` reproduces the unconditioned call byte-for-byte, which is what
-        # every caller in the tree passes today.
-        # ``get``, not ``pop``: the key is left in ``**kwargs``, which is
-        # forwarded wholesale to ``_call_safe_loss`` below. That is safe and
-        # deliberate -- ``_call_safe_loss`` filters kwargs against the callee's
-        # signature, so a loss that does not declare ``critic_cond`` never sees
-        # it, and one that declares ``**kwargs`` received it before this change
-        # too. Popping would make the two paths disagree about the payload.
-        cond = dict(kwargs.get("critic_cond") or {})
-        lambda_adv = self._get_loss_weight("adversarial", epoch, iteration)
-
-        if lambda_adv > 0 and discriminator and self.adversarial_loss_fn:
-            # Get or compute discriminator outputs
-            if "discriminator_outputs" in kwargs:
-                if self._critic_conversion is not None:
-                    raise ValueError(
-                        "discriminator_outputs= was supplied for an arm whose critic "
-                        f"scores in {self._critic_to_domain!r} while the generator emits "
-                        f"{self._critic_from_domain!r}. This computer cannot verify which "
-                        "space those logits were scored in, and silently trusting them is "
-                        "how a critic ends up trained on one domain and scored on another "
-                        "(#1921). Pass discriminator= and let this computer score, or "
-                        "convert before scoring."
-                    )
-                disc_out = kwargs["discriminator_outputs"]
-                fake_pred = disc_out.get("fake_pred")
-                real_pred = disc_out.get("real_pred")
-            else:
-                # Compute on the fly
-                with torch.no_grad():
-                    # Both halves are required and orthogonal. ``_to_critic``
-                    # puts the tensor in the domain the critic DECLARED (#1920);
-                    # ``**cond`` forwards the t/contrast conditioning the D step
-                    # already passes (#1931). Dropping either is silent: a wrong
-                    # domain still scores a plausible number, and an unforwarded
-                    # condition still returns logits.
-                    fake_pred = discriminator(self._to_critic(pred.detach()), **cond)
-                    real_pred = discriminator(self._to_critic(target), **cond)
-
-            # Generator loss (fool discriminator)
-            if hasattr(self.adversarial_loss_fn, "compute_generator_loss"):
-                g_adv = self.adversarial_loss_fn.compute_generator_loss(
-                    fake_outputs_d=fake_pred,
-                    # NOT converted, deliberately. The parameter names are the
-                    # same as ``compute_discriminator_loss``'s and the domain
-                    # requirement is the OPPOSITE: this method never calls the
-                    # critic (``fake_outputs_d`` arrives pre-scored above), and
-                    # spends these two on l1 / perceptual / feat-match / ssim /
-                    # ms-ssim / lpips. Converting here would compute L1 in
-                    # k-space -- invisible on every same-side arm, wrong on a
-                    # cross-domain one (#1921).
-                    real_images=target,
-                    fake_images=pred,
-                )
-                # Pre-weighted, and excluded from the stack below. Folding the
-                # dict raw re-weighted terms ``gan_loss_library`` had already
-                # scaled (and raised on ``g_adv_loss``, which has no schema
-                # field); the tensor branch dropped ``lambda_adv`` entirely.
-                library_total, preweighted = _fold_adversarial(g_adv, lambda_adv, components)
-
-            # Discriminator loss.
-            #
-            # These are REPORTED, never summed into the total this method
-            # returns. The total is backpropagated through the GENERATOR; the
-            # discriminator has its own optimizer step, its own closure, and its
-            # own call to ``compute_discriminator_loss`` (see
-            # ``AdversarialMixin`` / ``GANTrainingStrategy.train_step``). Folding
-            # them in here both double-counted the D objective and pushed it
-            # through G. It also crashed: ``d_loss_real`` has no declared weight
-            # and no ``lambda_d_loss_real`` schema field, so
-            # ``resolve_loss_weight`` refused to invent one and raised -- which
-            # is what made ``fit(paradigm="gan")`` fail outright.
-            #
-            # Keys are recorded AS THEY ARE PRODUCED rather than matched by a
-            # ``d_``-prefix afterwards: a name test would sweep up any legitimate
-            # generator loss that happens to start with those letters (``dice``,
-            # ``dists``, ...), which is a silent wrong answer of exactly the kind
-            # this fix is removing.
-            if hasattr(self.adversarial_loss_fn, "compute_discriminator_loss"):
-                d_loss_result = self.adversarial_loss_fn.compute_discriminator_loss(
-                    real_outputs_d=real_pred,
-                    fake_outputs_d=fake_pred,
-                    discriminator=discriminator,
-                    # CRITIC-space: ``CompositeGANLoss.compute_discriminator_loss``
-                    # spends these ONLY on ``gradient_penalty_loss``, which calls
-                    # the critic on the interpolates. Contrast the sibling
-                    # ``compute_generator_loss`` call above, whose identically
-                    # named arguments feed L1/perceptual/SSIM and stay raw.
-                    real_images=self._to_critic(target),
-                    fake_images=self._to_critic(pred),
-                )
-
-                if isinstance(d_loss_result, dict):
-                    produced = {f"d_{k}": v for k, v in d_loss_result.items()}
-                elif isinstance(d_loss_result, tuple):
-                    d_real, d_fake = d_loss_result
-                    produced = {"d_real": d_real, "d_fake": d_fake}
-                else:
-                    produced = {"d_total": d_loss_result}
-                components.update(produced)
-                discriminator_only.update(produced)
-
-        # 3. PERCEPTUAL LOSS
-        lambda_percep = self._get_loss_weight("perceptual", epoch, iteration)
-        if lambda_percep > 0 and self.perceptual_loss_fn:
-            percep_loss = self.perceptual_loss_fn(pred, target)
-            if isinstance(percep_loss, tuple):
-                percep_loss = percep_loss[0]
-            components["perceptual"] = percep_loss
-
-        # 4. R1 REGULARIZATION
-        if discriminator and self.r1_regularizer and self._should_apply_r1(epoch, iteration):
-            # R1 is a FEED SITE, not just a penalty: ``R1RegularizationLoss``
-            # calls ``discriminator(real_images)`` itself to get the logits it
-            # differentiates -- so it owes the critic BOTH its declared domain
-            # and the conditioning. An unconditioned call here regularizes a
-            # gradient the critic never takes; ``forward`` names ``critic_cond``
-            # explicitly because its ``**kwargs`` would have swallowed the
-            # payload silently.
-            r1_loss = self.r1_regularizer(discriminator, self._to_critic(target), critic_cond=cond)
-            components["r1_penalty"] = r1_loss
-
-        # 5. DYNAMIC COMPONENT LOSSES (from losses_dict)
-        # Weights are resolved inside the loop's ``try`` and handed to the stack,
-        # so each is applied exactly once.
-        dynamic_weights: dict[str, float] = {}
-        if losses_dict:
-            for loss_name, loss_fn in losses_dict.items():
-                if loss_name in components or loss_name in _BUILTIN_SLOTS:
-                    continue
-                # Latent / KL / VQ / coords / flow losses do NOT take
-                # ``(pred, target)`` positionally — silently miscalling them
-                # against image tensors would produce garbage values and
-                # CLAUDE.md #9 silent fallbacks. They belong to dedicated
-                # computers, not the GAN dynamic loop.
-                if (
-                    loss_name in _NON_PRED_TARGET_LOSS_NAMES
-                    or loss_fn.__class__.__name__ in _NON_PRED_TARGET_LOSS_NAMES
-                ):
-                    logger.warning(
-                        "[unified_gan] Skipping loss %r (%s) — its forward signature "
-                        "is incompatible with (pred, target). Route it through a "
-                        "dedicated computer instead of the GAN losses_dict.",
-                        loss_name,
-                        loss_fn.__class__.__name__,
-                    )
-                    continue
-                try:
-                    # Forward all dispatch kwargs (smaps, mask, posterior, …) so
-                    # signature-aware losses such as `sense_adjoint_l1` receive
-                    # what they need. `_call_safe_loss` filters by signature.
-                    loss_val = _call_safe_loss(loss_fn, pred, target, **kwargs)
-                    if isinstance(loss_val, torch.Tensor):
-                        # RAW into ``components``; the weight is applied once, by
-                        # the stack. Pre-multiplying here too would train every
-                        # dynamic term at w**2.
-                        dynamic_weights[loss_name] = self._get_loss_weight(
-                            loss_name, epoch, iteration
-                        )
-                        components[loss_name] = loss_val
-                except Exception as _exc:
-                    # CLAUDE.md #10: warnings are not OK — but failing the whole
-                    # forward pass for one bad loss is too destructive in
-                    # multi-loss configs. Surface it loudly so the user sees
-                    # the broken loss in normal log output and can fix the
-                    # signature mismatch in their config.
-                    logger.warning(
-                        "[unified_gan] Loss %r (%s) failed: %s — see traceback at "
-                        "DEBUG level. Loss is being SKIPPED for this step.",
-                        loss_name,
-                        loss_fn.__class__.__name__,
-                        _exc,
-                    )
-                    logger.debug("Suppressed exception traceback:", exc_info=True)
-
-        # 6. COMPUTE TOTAL LOSS — GENERATOR terms only.
-        # ``components`` still carries the d_* entries for reporting; the total
-        # must not, because it is what ``backward()`` runs on for G.
-        # ``preweighted`` is excluded for the opposite reason to
-        # ``discriminator_only``: those terms DO belong to the generator's total,
-        # they are simply already scaled, so they are added once via
-        # ``library_total`` instead of being re-weighted by the stack.
-        generator_components = {
-            k: v
-            for k, v in components.items()
-            if k not in discriminator_only and k not in preweighted
-        }
-        # ``iteration=`` is forwarded, not dropped: every ``_get_loss_weight``
-        # above already spends it, and withholding it here froze the warm-up
-        # gate at 0 for the stacked terms alone -- the same value resolving two
-        # ways inside one method (#1950).
-        total = (
-            self._stack_components(
-                generator_components,
-                weights=dynamic_weights,
-                epoch=epoch,
-                iteration=iteration,
+        if "discriminator_outputs" in kwargs:
+            raise ValueError(
+                "discriminator_outputs= is not accepted: this computer scores the critic "
+                "itself, in the domain the critic declares (#1921). Pass discriminator=."
             )
-            if generator_components
-            else None
+        discriminator = kwargs.pop("discriminator", None)
+        critic_cond = kwargs.pop("critic_cond", None)
+        return self.compute_generator_loss(
+            pred=pred,
+            target=target,
+            discriminator=discriminator,
+            epoch=epoch,
+            iteration=iteration,
+            losses_dict=losses_dict,
+            critic_cond=critic_cond,
+            **kwargs,
         )
-        if library_total is not None:
-            total = library_total if total is None else total + library_total
-        if total is None:
-            total = torch.zeros((), device=device)
 
-        return LossOutput(
-            total=total,
-            components=components,
-            metrics=dict(discriminator_only),
+    def _declared_weight(self, name: str, iteration: int) -> float:
+        """``name``'s weight when the arm declares it, else ``0.0`` (#2280).
+
+        Config-less construction keeps the sanctioned minimal stack: the umbrella L1 at its
+        schema default, nothing else.
+        """
+        if self.config is None:
+            if name != "reconstruction":
+                return 0.0
+            return self._get_loss_weight(name, iteration=iteration)
+        return resolve_loss_weight(
+            self._weight_table,
+            name,
+            scheduled=getattr(self, "scheduled_weights", None),
+            iteration=iteration,
+            declared_only=True,
         )
 
     def compute_generator_loss(
@@ -568,125 +424,121 @@ class UnifiedGANLossComputer(BaseLossComputer):
         critic_cond: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> LossOutput:
-        """Compute generator-only loss (for separate G training).
+        """The generator objective: every declared term once, at its declared weight.
+
+        Owners: this computer's slots for the pixel L1 (``l1`` when declared, else the
+        umbrella ``reconstruction``; never both) and ``perceptual``; the adversarial library for the
+        critic terms (``g_adv_loss``, feature matching), called with
+        ``adversarial_only=True``; the ``losses_dict`` loop for every other declared term.
+        An undeclared term never trains.
 
         Args:
-            pred: Generated images
-            target: Real images
-            discriminator: Discriminator model
-            epoch: Current epoch
-            critic_cond: Conditioning forwarded to the ``discriminator(pred)``
-                call below (#1931). An EXPLICIT parameter, mirroring
-                ``compute_discriminator_loss`` on this same class: this
-                signature already absorbs stray keywords into ``**kwargs``, so a
-                caller that passed conditioning would have had it accepted and
-                dropped, and the generator would have been trained against a
-                critic scoring the wrong conditional distribution.
-                ``None``/``{}`` reproduces the unconditioned call byte-for-byte.
-            **kwargs: Additional arguments
+            pred: Generated images (generator domain; never converted for the losses).
+            target: Real images.
+            discriminator: The critic, scored with gradient; ``None`` skips the
+                adversarial term.
+            epoch: Current epoch.
+            iteration: Current iteration (warm-up gate and schedules).
+            losses_dict: The declared loss modules (``env.losses``).
+            critic_cond: Conditioning forwarded to every critic call (#1931);
+                ``None``/``{}`` is the unconditioned call.
+            **kwargs: Forwarded to signature-aware dynamic losses (smaps, mask, ...).
 
         Returns:
-            LossOutput with generator components only
+            LossOutput with generator components only.
+
+        Raises:
+            RuntimeError: a declared dynamic loss failed; the message names it.
         """
         device = target.device
         components: dict[str, Any] = {}
+        weights: dict[str, float] = {}
         # The adversarial library's own pre-weighted total, and the keys it owns.
         library_total: torch.Tensor | None = None
         preweighted: set[str] = set()
 
-        # Reconstruction loss (always for generator)
-        lambda_rec = self._get_loss_weight("reconstruction", epoch, iteration)
-        if lambda_rec > 0 and self.reconstruction_loss_fn:
-            # Image/generator-space: the reconstruction loss compares the
-            # generator's own output against the target in the domain the
-            # generator emits. Never routed through ``_to_critic``.
-            rec_loss = self.reconstruction_loss_fn(pred, target)
-            components["reconstruction"] = rec_loss
-
-        # Adversarial loss (if discriminator provided)
-        lambda_adv = self._get_loss_weight("adversarial", epoch, iteration)
-        if lambda_adv > 0 and discriminator and self.adversarial_loss_fn:
-            # Domain (#1920) and conditioning (#1931), same as the D step above.
-            fake_pred = discriminator(self._to_critic(pred), **dict(critic_cond or {}))
-            if hasattr(self.adversarial_loss_fn, "compute_generator_loss"):
-                g_adv = self.adversarial_loss_fn.compute_generator_loss(
-                    fake_outputs_d=fake_pred,
-                    # NOT converted, deliberately. The parameter names are the
-                    # same as ``compute_discriminator_loss``'s and the domain
-                    # requirement is the OPPOSITE: this method never calls the
-                    # critic (``fake_outputs_d`` arrives pre-scored above), and
-                    # spends these two on l1 / perceptual / feat-match / ssim /
-                    # ms-ssim / lpips. Converting here would compute L1 in
-                    # k-space -- invisible on every same-side arm, wrong on a
-                    # cross-domain one (#1921).
-                    real_images=target,
-                    fake_images=pred,
+        # Generator-space slots: never routed through ``_to_critic``.
+        pixel_l1_fn = (
+            self.l1_loss_fn if self._pixel_l1_slot == "l1" else self.reconstruction_loss_fn
+        )
+        slots = (
+            (self._pixel_l1_slot, pixel_l1_fn),
+            ("perceptual", self.perceptual_loss_fn),
+        )
+        for name, loss_fn in slots:
+            weight = self._declared_weight(name, iteration)
+            if weight <= 0:
+                continue
+            if loss_fn is None:
+                raise RuntimeError(
+                    f"[unified_gan] loss {name!r} is declared at weight {weight} but no "
+                    "module was built for it."
                 )
-                # ``gan_loss_library.compute_generator_loss`` returns
-                # ``g_adv_loss``/``l1_loss``/``perceptual_loss``/... already
-                # scaled by their lambdas, plus ``g_total_loss`` = their sum.
-                # Re-weighting them raised on ``g_adv_loss`` (no schema field)
-                # and would otherwise have double-counted every G term.
-                library_total, preweighted = _fold_adversarial(g_adv, lambda_adv, components)
+            value = loss_fn(pred, target)
+            components[name] = value[0] if isinstance(value, tuple) else value
+            weights[name] = weight
 
-        # Perceptual loss
-        lambda_percep = self._get_loss_weight("perceptual", epoch, iteration)
-        if lambda_percep > 0 and self.perceptual_loss_fn:
-            percep = self.perceptual_loss_fn(pred, target)
-            if isinstance(percep, tuple):
-                percep = percep[0]
-            components["perceptual"] = percep
+        lambda_adv = self._get_loss_weight("adversarial", epoch, iteration=iteration)
+        if lambda_adv > 0 and discriminator is not None and self.adversarial_loss_fn is not None:
+            cond = dict(critic_cond or {})
+            # Domain (#1920) and conditioning (#1931), as on the critic step.
+            fake_pred = discriminator(self._to_critic(pred), **cond)
+            real_pred = None
+            if getattr(self.adversarial_loss_fn, "requires_real_outputs", False) is True:
+                # A relativistic loss compares against the real scores; they carry no
+                # generator gradient.
+                with torch.no_grad():
+                    real_pred = discriminator(self._to_critic(target), **cond)
+            g_adv = self.adversarial_loss_fn.compute_generator_loss(
+                fake_outputs_d=fake_pred,
+                real_outputs_d=real_pred,
+                # Not converted: these feed no critic call (#1921).
+                real_images=target,
+                fake_images=pred,
+                adversarial_only=True,
+            )
+            library_total, preweighted = _fold_adversarial(g_adv, lambda_adv, components)
 
-        # Dynamic Generator Losses from losses_dict. Weights resolved here, applied
-        # once by the stack (see ``compute``).
-        dynamic_weights: dict[str, float] = {}
-        if losses_dict:
-            for loss_name, loss_fn in losses_dict.items():
-                if loss_name in components or loss_name in _BUILTIN_SLOTS:
-                    continue
-                if (
-                    loss_name in _NON_PRED_TARGET_LOSS_NAMES
-                    or loss_fn.__class__.__name__ in _NON_PRED_TARGET_LOSS_NAMES
-                ):
-                    logger.warning(
-                        "[unified_gan.G] Skipping loss %r (%s) — incompatible "
-                        "signature for (pred, target).",
-                        loss_name,
-                        loss_fn.__class__.__name__,
-                    )
-                    continue
-                # Skip discriminator-only losses if identifiable?
-                # For now assume mostly G losses in dict
-                try:
-                    loss_val = _call_safe_loss(loss_fn, pred, target, **kwargs)
-                    if isinstance(loss_val, torch.Tensor):
-                        dynamic_weights[loss_name] = self._get_loss_weight(
-                            loss_name, epoch, iteration
-                        )
-                        components[loss_name] = loss_val
-                except Exception as _exc:
-                    logger.warning(
-                        "[unified_gan.G] Loss %r (%s) failed: %s — being SKIPPED.",
-                        loss_name,
-                        loss_fn.__class__.__name__,
-                        _exc,
-                    )
-                    logger.debug("Suppressed exception traceback:", exc_info=True)
+        for loss_name, loss_fn in (losses_dict or {}).items():
+            if loss_name in components or _is_builtin_slot(loss_name):
+                continue
+            if (
+                loss_name in _NON_PRED_TARGET_LOSS_NAMES
+                or loss_fn.__class__.__name__ in _NON_PRED_TARGET_LOSS_NAMES
+            ):
+                logger.warning(
+                    "[unified_gan] Skipping loss %r (%s) — incompatible signature for "
+                    "(pred, target). Route it through a dedicated computer.",
+                    loss_name,
+                    loss_fn.__class__.__name__,
+                )
+                continue
+            try:
+                # ``_call_safe_loss`` filters kwargs by signature (smaps, mask, ...).
+                loss_val = _call_safe_loss(loss_fn, pred, target, **kwargs)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"[unified_gan] declared loss {loss_name!r} "
+                    f"({loss_fn.__class__.__name__}) failed: {type(exc).__name__}: {exc}"
+                ) from exc
+            if isinstance(loss_val, torch.Tensor):
+                # Raw here; the stack applies the weight once.
+                weights[loss_name] = self._get_loss_weight(loss_name, epoch, iteration=iteration)
+                components[loss_name] = loss_val
 
-        # Total with generator-specific weighting. Pre-weighted library terms are
-        # excluded from the stack and their authoritative total added once.
+        # Pre-weighted library terms are excluded from the stack and their total added once.
         stackable = {k: v for k, v in components.items() if k not in preweighted}
         total = (
-            self._stack_components(
-                stackable, weights=dynamic_weights, epoch=epoch, iteration=iteration
-            )
+            self._stack_components(stackable, weights=weights, epoch=epoch, iteration=iteration)
             if stackable
             else None
         )
         if library_total is not None:
+            report_weighted_terms({"adversarial": (library_total, 1.0)})  # pre-weighted
             total = library_total if total is None else total + library_total
         if total is None:
             total = torch.zeros((), device=device)
+        self._nonfinite.report_into(components, like=total)
 
         return LossOutput(total=total, components=components, metrics={})
 
@@ -699,6 +551,7 @@ class UnifiedGANLossComputer(BaseLossComputer):
         iteration: int = 0,
         losses_dict: dict[str, Any] | None = None,
         critic_cond: Mapping[str, Any] | None = None,
+        critic_step: int | None = None,
         **kwargs: Any,
     ) -> LossOutput:
         """Compute discriminator-only loss (for separate D training).
@@ -709,6 +562,10 @@ class UnifiedGANLossComputer(BaseLossComputer):
             discriminator: Discriminator model
             epoch: Current epoch
             iteration: Current iteration
+            critic_step: Index of this critic update over the run, which the lazy-R1
+                cadence counts (``r1_interval`` critic steps, not loop iterations).
+                ``None`` uses ``iteration``, which is the same count when the critic
+                updates once on every iteration.
             critic_cond: Conditioning forwarded to EVERY call of
                 ``discriminator`` in this method -- real, fake and R1 alike
                 (#1931). ``None``/``{}`` reproduces the unconditioned call
@@ -734,6 +591,8 @@ class UnifiedGANLossComputer(BaseLossComputer):
         # for why they are not left to ``_stack_components``.
         adversarial_total: torch.Tensor | None = None
         preweighted: set[str] = set()
+        # Diagnostics (``critic_diagnostics``), detached and on the device; never stacked.
+        metrics: dict[str, torch.Tensor] = {}
 
         # Adversarial loss (main discriminator loss)
         cond = dict(critic_cond or {})
@@ -742,6 +601,10 @@ class UnifiedGANLossComputer(BaseLossComputer):
             fake_pred = discriminator(
                 self._to_critic(fake.detach()), **cond
             )  # Detach: no G gradient
+            if self._critic_threshold is not None:
+                acc = critic_accuracy(real_pred, fake_pred, self._critic_threshold)
+                if acc is not None:
+                    metrics[D_ACC_COLUMN] = acc
 
             if hasattr(self.adversarial_loss_fn, "compute_discriminator_loss"):
                 # ``critic_cond`` travels with ``discriminator`` wherever the
@@ -778,6 +641,9 @@ class UnifiedGANLossComputer(BaseLossComputer):
                 # Same reasoning the ``r1_penalty`` note below already records
                 # for R1: a pre-weighted quantity must land exactly once.
                 if isinstance(d_loss_result, dict):
+                    if GP_NORM_COLUMN in d_loss_result:
+                        d_loss_result = dict(d_loss_result)
+                        metrics[GP_NORM_COLUMN] = d_loss_result.pop(GP_NORM_COLUMN)
                     adversarial_total, preweighted = _absorb_preweighted(d_loss_result, components)
                 elif isinstance(d_loss_result, tuple):
                     d_real, d_fake = d_loss_result
@@ -790,13 +656,9 @@ class UnifiedGANLossComputer(BaseLossComputer):
                     adversarial_total = d_loss_result
                     preweighted = {"discriminator"}
 
-        # R1 Regularization (discriminator-specific).
-        # The R1 module already bakes lambda_r1 into its output (returns
-        # weight * 0.5||∇D(real)||²). Store it under "r1_penalty" — a key for
-        # which _stack_components resolves weight 1.0 — so the penalty lands
-        # EXACTLY ONCE. The pre-fix code multiplied by lambda_r1 here AND let
-        # _stack_components weight the "r1" key by lambda_r1 again, giving a
-        # lambda_r1^3 (~1000x at the default 10) over-penalty.
+        # R1 Regularization (discriminator-specific). The regularizer returns the
+        # unweighted 0.5||∇D(real)||²; the weight table is the one owner of
+        # lambda_r1, so its schedule, ``enabled`` and warm-up gate apply.
         #
         # R1 differentiates D(real) w.r.t. real, so it must score under the SAME
         # conditioning as the adversarial term above -- an unconditioned
@@ -804,9 +666,16 @@ class UnifiedGANLossComputer(BaseLossComputer):
         # (#1931). ``critic_cond`` is forwarded rather than swallowed by the
         # regularizer's ``**kwargs``, which is why it is an explicit parameter
         # there.
-        if self.r1_regularizer and self._should_apply_r1(epoch, iteration):
+        weights: dict[str, float] = {}
+        r1_step = iteration if critic_step is None else critic_step
+        if self.r1_regularizer and self._should_apply_r1(epoch, r1_step):
             r1 = self.r1_regularizer(discriminator, self._to_critic(real), critic_cond=cond)
             components["r1_penalty"] = r1
+            if bool(self._resolve_gan_loss_setting("r1_lazy_scaling", False)):
+                # Lazy regularisation: the firing step carries the skipped steps' share.
+                weights["r1_penalty"] = self._get_loss_weight(
+                    "r1_penalty", epoch=epoch, iteration=iteration
+                ) * int(self._resolve_gan_loss_setting("r1_interval", 1))
 
         # Total discriminator loss.
         #
@@ -817,16 +686,17 @@ class UnifiedGANLossComputer(BaseLossComputer):
         # adversarial objective twice.
         stackable = {k: v for k, v in components.items() if k not in preweighted}
         total = (
-            self._stack_components(stackable, epoch=epoch, iteration=iteration)
+            self._stack_components(stackable, weights=weights, epoch=epoch, iteration=iteration)
             if stackable
             else None
         )
         if adversarial_total is not None:
+            report_weighted_terms({"discriminator": (adversarial_total, 1.0)})  # pre-weighted
             total = adversarial_total if total is None else total + adversarial_total
         if total is None:
             total = torch.zeros((), device=device)
 
-        return LossOutput(total=total, components=components, metrics={})
+        return LossOutput(total=total, components=components, metrics=metrics)
 
     def _resolve_gan_loss_setting(self, name: str, default: Any) -> Any:
         """Read ``losses.gan.<name>`` from the nested SSOT config.
@@ -841,7 +711,7 @@ class UnifiedGANLossComputer(BaseLossComputer):
         return value if value is not None else default
 
     def _should_apply_r1(self, epoch: int, iteration: int) -> bool:
-        """Check if R1 regularization should apply this step.
+        """Check if R1 regularization should apply at critic step ``iteration``.
 
         The R1 knobs live at ``losses.gan.{enable_r1,r1_interval}``. The
         pre-fix gate did ``hasattr(self.config, "r1_interval")`` on the full

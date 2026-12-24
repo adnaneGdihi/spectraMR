@@ -18,6 +18,11 @@ import torch
 from torch import Tensor
 
 from spectramr.infrastructure.physics.degradations.geometry import AcquisitionGeometry
+from spectramr.infrastructure.physics.degradations.native_call import (
+    NativeDomain,
+    call_native,
+    native_axis,
+)
 from spectramr.infrastructure.physics.fft_ops import ifft2c
 from spectramr.infrastructure.physics.ulf_forward_operator import (
     DifferentiableULFForwardOperator,
@@ -103,6 +108,7 @@ def _signal(t1: Tensor, t2: Tensor, op: DifferentiableULFForwardOperator) -> Ten
     return ifft2c(op(torch.ones_like(t1), t1, t2, trajectory=None, gnl_coefficients=None)).abs()
 
 
+# Canonical (B, C, D, H, W) volumes of the degradation engine (geometry.SLICE_DIM == -3).
 def _fold(m: Tensor, batch: int) -> Tensor:
     """(B|1, C|1, [D,] H, W) -> (B[*D], C|1, H, W): slices become the operator's batch."""
     m = m.expand(batch, *m.shape[1:])
@@ -199,9 +205,10 @@ def field_contrast_volume(
     return _match_mean_intensity(x, x * ratio.to(x.real.dtype))
 
 
+@native_axis("field_contrast", domain=NativeDomain.KEEP_REAL)
 def degrade_field_contrast(x: Tensor, theta: float, *, seed: int = 0, **kwargs: Any) -> Tensor:
-    """The slice_2d kernel: ``x`` is (B, C, H, W)."""
-    return field_contrast_volume(x, theta, seed, None, **kwargs)
+    """The slice_2d kernel on ``(B, C, H, W)``, run by spectramr_io; takes the volume's options."""
+    return call_native("field_contrast", x, theta, seed, **kwargs)
 
 
 def field_contrast_condition(profile: Any, theta: float, geometry: Any, shape: Any) -> dict:

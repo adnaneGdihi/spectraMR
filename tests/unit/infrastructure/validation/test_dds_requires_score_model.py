@@ -21,6 +21,7 @@ class _Diffusion:
 
 class _Training:
     def __init__(self, training_mode="diffusion", inference_sampler="ddim"):
+        self.strategy_class = None
         self.training_mode = training_mode
         self.diffusion = _Diffusion(inference_sampler=inference_sampler)
 

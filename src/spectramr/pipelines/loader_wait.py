@@ -50,8 +50,8 @@ class LoaderWaitMonitor:
             logger.warning(
                 "[LOADER] data loader starved training: %.0f%% of the last %d steps "
                 "(%.0f s of %.0f s) was spent waiting for a batch, so the GPU is idle "
-                "that long. Raise data.loader.num_workers, enable persistent_workers, "
-                "or find the slow stage in the dataset.",
+                "that long. Raise data.loader.num_workers or the job's cores (the "
+                "worker clamp follows the grant), or find the slow stage in the dataset.",
                 100.0 * fraction,
                 self._window,
                 wait,

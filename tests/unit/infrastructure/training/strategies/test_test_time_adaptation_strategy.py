@@ -23,6 +23,20 @@ def _mock_loss_builder():
     return mock_lb
 
 
+def _tb(x, y):
+    """The production batch shape: mask core field, measured_kspace in metadata."""
+    from spectramr.data.batch_types import BatchAdapter
+
+    return BatchAdapter.from_dict(
+        {
+            "input": x,
+            "target": y,
+            "mask": torch.ones_like(x),
+            "measured_kspace": torch.randn_like(x),
+        }
+    )
+
+
 @pytest.fixture
 def mock_env():
     """Create a mock training environment (NEW API - env only)."""
@@ -36,10 +50,6 @@ def mock_env():
     gen.train = MagicMock()
     env.generator = gen
     env.models = {"generator": gen}
-
-    # FFT Transformer
-    env.fft_transformer = MagicMock()
-    env.fft_transformer.forward.return_value = torch.randn(2, 1, 64, 64)
 
     # Optimizer
     opt_g = MagicMock()
@@ -57,6 +67,7 @@ def mock_env():
     env.config.optimization.optimizer.learning_rate = 1e-4
     # schema defaults; bare MagicMock fails StandardOptimizerStepper's raise-on-unknown
     env.config.optimization.gradient.clip.enabled = False
+    env.config.optimization.gradient.activation_offload = "none"
     env.config.optimization.gradient.clip.method = "norm"
     env.config.optimization.gradient.clip.value = 1.0
     # mixed_precision.py validates amp_dtype against a fixed set; a bare
@@ -94,9 +105,11 @@ def test_train_step_loop(strategy, mock_env):
     input_batch = torch.randn(2, 1, 64, 64)
     target_batch = torch.randn(2, 1, 64, 64)
 
-    # Mock data consistency inputs via kwargs
-    mask = torch.ones(2, 1, 64, 64)
-    kspace = torch.randn(2, 1, 64, 64)
+    # Data consistency inputs ride on the batch, as the loader delivers them.
+    tb = _tb(input_batch, target_batch)
+    weight = torch.nn.Parameter(torch.ones(()))  # a live graph, as a real generator gives
+    mock_env.generator.return_value = None
+    mock_env.generator.side_effect = lambda x: x * weight
 
     # Mock amp helper and context for adaptation loop
     strategy.amp_helper = MagicMock()
@@ -105,21 +118,15 @@ def test_train_step_loop(strategy, mock_env):
     strategy.amp_helper.get_autocast_context.return_value.__exit__.return_value = None
     strategy.amp_policy = MagicMock()
 
-    # Mock context's fft_transformer. The real one is passed a 4-D [B, C, H, W]
-    # batch here, which the volume-shaped uncentered primitives cannot take -- see
-    # the comment on the strategy's own call site. The mocked method is ``fftnc``
-    # because #1350 corrected this call from the uncentered ``fft2`` to the centred
-    # entry point; mocking the retired name would let a MagicMock reach torch.norm.
+    # The consistency term runs the real centred ``fftnc(dims=(-2, -1))`` on this
+    # 4-D batch; nothing about the FFT is mocked.
     strategy.context = MagicMock()
-    strategy.context.fft_transformer.fftnc.return_value = torch.randn(2, 1, 64, 64)
 
     steps = strategy.train_step(
-        batch=None,
+        batch=tb,
         epoch=0,
         input_batch=input_batch,
         target_batch=target_batch,
-        mask=mask,
-        kspace=kspace,
     )
     loss = steps[0]["closure"]()
     metrics = strategy.get_last_metrics()
@@ -138,10 +145,23 @@ def test_compute_losses_impl_returns_losses(strategy):
     # Mock amp_helper scaler for adaptation loop
     strategy.amp_helper = MagicMock()
 
-    losses = strategy._compute_losses_impl(input_batch, target_batch, 0)
+    losses = strategy._compute_losses_impl(
+        input_batch, target_batch, 0, batch=_tb(input_batch, target_batch)
+    )
 
-    assert isinstance(losses, dict)
-    assert "g_total_loss" in losses
+    assert "g_total_loss" in losses and "dc_loss" in losses
+    assert "tv_loss" not in losses
+
+
+def test_missing_mask_or_measured_kspace_raises_instead_of_tv_fallback(strategy):
+    from spectramr.data.batch_types import BatchAdapter
+
+    x = torch.randn(2, 1, 64, 64)
+    bare = BatchAdapter.from_dict({"input": x, "target": x})
+    with pytest.raises(ValueError, match="mask and measured_kspace"):
+        strategy._compute_losses_impl(x, x, 0, batch=bare)
+    with pytest.raises(ValueError, match="mask and measured_kspace"):
+        strategy._compute_losses_impl(x, x, 0)
 
 
 def test_ttt_closure_computes_once_per_step_and_reports_final(strategy, mock_env):

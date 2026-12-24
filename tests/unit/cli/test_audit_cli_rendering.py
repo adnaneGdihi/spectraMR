@@ -27,6 +27,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -50,7 +51,7 @@ def _audit(*extra_args: str, force_color: bool = False) -> subprocess.CompletedP
         # disables ANSI even when a downstream lib forces TTY.
         env["NO_COLOR"] = "1"
     return subprocess.run(
-        ["python", "-m", "spectramr.cli", "audit", str(EXAMPLE_YAML), *extra_args],
+        [sys.executable, "-m", "spectramr.cli", "audit", str(EXAMPLE_YAML), *extra_args],
         capture_output=True, text=True, cwd=str(REPO_ROOT),
         env=env, timeout=120,
     )

@@ -26,20 +26,7 @@ class IBlockStrategy(nn.Module, ABC):
                 (e.g., 'context' for cross-attention)
 
         Returns:
-            Output tensor from the block
-
-        forward method for IBlockStrategy.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Output tensor from the block"""
 
 
 class IFusionStrategy(IBlockStrategy, ABC):

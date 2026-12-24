@@ -51,7 +51,8 @@ def collect_violations(campaign_dir: Path, root: Path) -> set[str]:
         for exp in cfg.all_declared_experiments:
             if not (root / exp.config).exists():
                 violations.add(f"missing_config:{stem}:{exp.config}")
-        if not _exempt(stem) and not cfg.baseline_experiments:
+        # A campaign with every arm disabled runs nothing, so it has no baseline to miss.
+        if not _exempt(stem) and cfg.enabled_experiments and not cfg.baseline_experiments:
             violations.add(f"no_baseline:{stem}")
         for exp in cfg.enabled_experiments:
             arm = root / exp.config
@@ -114,6 +115,32 @@ def test_planted_campaign_without_a_baseline_is_flagged(tmp_path: Path):
         "name: p_nobase\nexperiments:\n  - name: V\n    config: arms/v.yaml\n    role: variant\n",
     )
     assert "no_baseline:p_nobase" in collect_violations(tmp_path, tmp_path)
+
+
+def test_planted_disabled_baseline_beside_an_enabled_variant_is_flagged(tmp_path: Path):
+    _arm(tmp_path, "arms/b.yaml")
+    _arm(tmp_path, "arms/v.yaml")
+    _write_campaign(
+        tmp_path,
+        "p_offbase",
+        "name: p_offbase\nexperiments:\n"
+        "  - name: B\n    config: arms/b.yaml\n    role: baseline\n    enabled: false\n"
+        "  - name: V\n    config: arms/v.yaml\n    role: variant\n",
+    )
+    assert "no_baseline:p_offbase" in collect_violations(tmp_path, tmp_path)
+
+
+def test_campaign_with_every_arm_disabled_is_not_flagged_for_a_baseline(tmp_path: Path):
+    _arm(tmp_path, "arms/b.yaml", status="needs_data")
+    _arm(tmp_path, "arms/v.yaml", status="needs_data")
+    _write_campaign(
+        tmp_path,
+        "p_parked",
+        "name: p_parked\nexperiments:\n"
+        "  - name: B\n    config: arms/b.yaml\n    role: baseline\n    enabled: false\n"
+        "  - name: V\n    config: arms/v.yaml\n    role: variant\n    enabled: false\n",
+    )
+    assert not collect_violations(tmp_path, tmp_path)
 
 
 def test_smoke_campaign_without_a_baseline_is_exempt(tmp_path: Path):

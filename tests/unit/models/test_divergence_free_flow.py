@@ -27,8 +27,8 @@ def _divergence_2d(v: torch.Tensor) -> torch.Tensor:
     v_x, v_y = v[:, 0:1], v[:, 1:2]
     dvx_dx = v_x[:, :, :, 1:] - v_x[:, :, :, :-1]
     dvy_dy = v_y[:, :, 1:, :] - v_y[:, :, :-1, :]
-    # Align interior region.
-    return dvx_dx[:, :, 1:, :] + dvy_dy[:, :, :, 1:]
+    # Same cell, excluding the replicate-padded last row/column.
+    return dvx_dx[:, :, :-1, :] + dvy_dy[:, :, :, :-1]
 
 
 class TestStreamfunctionTo2DVelocity:

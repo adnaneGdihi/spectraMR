@@ -392,6 +392,7 @@ def test_generate_report_emits_qc_html(tmp_path):
             domain={},
         )
     rec.write(tmp_path)
+    (tmp_path / "run_summary.json").write_text('{"run_id": "r", "success": true}')
     res = pipe.generate_report(
         tmp_path,
         task="reconstruction",
@@ -401,10 +402,10 @@ def test_generate_report_emits_qc_html(tmp_path):
         html_report=True,
     )
     assert res["figures"].get("qc_group_strip") is not None
-    assert res["html"] is not None and res["html"].exists()
+    # The run's hub page, under report/hub/, links the figures in place.
+    assert res["html"] == tmp_path / "report" / "hub" / "run" / "r.html"
     doc = res["html"].read_text()
-    assert "QC report" in doc
-    assert "src='figures/" in doc and "base64," not in doc  # linked, not embedded
+    assert "figures/qc_group_strip.png" in doc and "base64," not in doc
 
 
 def test_generate_report_html_off(tmp_path):
@@ -419,7 +420,7 @@ def test_generate_report_html_off(tmp_path):
         html_report=False,
     )
     assert res["html"] is None
-    assert not (res["out_dir"] / "qc_report.html").exists()
+    assert not (tmp_path / "report" / "hub").exists()
 
 
 def _seed_qc_run(tmp_path, *, with_volume=False):
@@ -459,6 +460,7 @@ def _seed_qc_run(tmp_path, *, with_volume=False):
             case_id=f"s{i}", arrays=arrays, metrics={"psnr": 20.0 + i}, domain={}
         )
     rec.write(tmp_path)
+    (tmp_path / "run_summary.json").write_text('{"run_id": "r", "success": true}')
 
 
 @pytest.mark.skipif(
@@ -491,8 +493,8 @@ def test_generate_report_interactive_false_strips_layer(tmp_path):
         interactive=False,
     )
     doc = res["html"].read_text()
-    assert "Plotly.newPlot" not in doc  # no interactive layer
-    assert "src='figures/" in doc  # static PNGs linked
+    assert "Plotly.newPlot" not in doc  # no per-case plotly views
+    assert "figures/qc_group_strip.png" in doc  # static figures still linked
 
 
 def test_load_domain_artifacts_routes_csv_and_kwargs(tmp_path):
@@ -558,10 +560,10 @@ class TestFiguresNullResolvesToThePreset:
 
     @pytest.mark.parametrize(
         ("task", "expected"),
-        [("default", 14), ("reconstruction", 35), ("gan", 10)],
+        [("default", 14), ("reconstruction", 36), ("gan", 10)],
     )
     def test_the_preset_not_all_44(self, task, expected):
-        assert len(pipe._all_figure_ids()) == 72, "registry size changed; update below"
+        assert len(pipe._all_figure_ids()) == 75, "registry size changed; update below"
         assert len(self._resolve(task)) == expected
 
     def test_different_tasks_now_give_different_figure_sets(self):
@@ -750,3 +752,24 @@ def test_a_per_run_report_states_whether_the_run_finished(tmp_path, summary, sta
     assert [r["status"] for r in manifest["runs"]] == [status]
     table = res["tables"]["tab_2_1_main_results"]["markdown"].read_text()
     assert ("‡" in table) is (status != "ok")
+
+
+def test_a_run_with_a_theta_log_gets_the_prior_audit_without_asking(tmp_path):
+    """D10: the report renders the audit through its production route, whatever the preset."""
+    import json
+
+    from spectramr.infrastructure.reporting.catalog.examples_theta import make_theta_example
+
+    example = make_theta_example()
+    (tmp_path / "theta_log.jsonl").write_text("\n".join(json.dumps(r) for r in example["records"]))
+    config = {"physics": {"digital_twin": {"theta_prior": example["prior"]}}}
+    (tmp_path / "resolved_config.json").write_text(json.dumps(config))
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    (logs / "validation_metrics.csv").write_text("step,val_loss\n1,0.5\n2,0.3\n")
+    res = pipe.generate_report(tmp_path, tables_=[], html_report=False, formats=("png",), dpi=60)
+    assert res["figures"]["theta_prior_audit"].exists()
+    bare = tmp_path / "bare"
+    (bare / "logs").mkdir(parents=True)
+    (bare / "logs" / "validation_metrics.csv").write_text("step,val_loss\n1,0.5\n")
+    assert "theta_prior_audit" not in pipe.generate_report(bare, tables_=[], html_report=False)["figures"]

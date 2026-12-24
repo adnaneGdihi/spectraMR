@@ -11,6 +11,7 @@
 # ---- the package -----------------------------------------------------------
 src/                       # the framework itself
 plugins/spectramr_baselines/  # prior-method adapters; shipped from src/ before they moved out of tree
+verification/bend/         # the proven models `spectramr audit` checks each arm's PLAN.bend against
 
 # ---- tests -----------------------------------------------------------------
 # Ships wholesale, minus the denials below. A gate that can no longer see its
@@ -160,7 +161,6 @@ conftest.py
 !tests/unit/test_sim2rank_metric_health.py
 !tests/unit/test_sim2rank_metric_scales.py
 !tests/unit/test_sim2rank_metric_selection.py
-!tests/unit/test_sim2rank_mosaics.py
 !tests/unit/test_sim2rank_odm_correctness.py
 !tests/unit/test_sim2rank_odm_invariants.py
 !tests/unit/test_sim2rank_per_axis_adr_aggregation.py
@@ -202,9 +202,7 @@ conftest.py
 !tests/unit/scripts/test_extract_external_datasets.py
 !tests/unit/scripts/test_fetch_fastmri_plus_annotations.py
 !tests/unit/scripts/test_prepare_mrixfields_archive.py
-!tests/unit/scripts/test_probe_dataset_layouts.py
 !tests/unit/scripts/test_resolve_data_locations.py
-!tests/unit/scripts/test_show_mrixfields_dimensions.py
 
 # scripts/ci/ gates that are NOT in the shipped subset -- either corpus-dependent
 # (the corpus is experiments/, which does not ship) or dropped for the reasons the
@@ -217,27 +215,25 @@ conftest.py
 !tests/unit/ci/test_select_impacted_tests.py
 !tests/unit/infrastructure/physics/test_mask_golden_gate.py
 !tests/unit/scripts/test_config_golden_gate.py
+!tests/unit/scripts/test_config_golden_consumers.py       # the same gate's split-out halves (scripts/ci/check_config_golden.py,
+!tests/unit/scripts/test_config_golden_gate_loading.py    #   config_golden_consumers.py), which do not ship either
+!tests/unit/scripts/test_config_golden_gate_refusals.py
+!tests/experiments/test_config_golden_corpus.py
+!tests/unit/scripts/test_drop_redundant_training_mode.py  # scripts/migrations/ does not ship
+!tests/verification/bend/test_bend_coverage_bypass.py     # scripts/bend/ coverage tooling and proof generators
+!tests/verification/bend/test_bend_coverage_report.py     #   do not ship; only _generated.py does (below)
+!tests/verification/bend/test_bend_generators.py
 !tests/unit/scripts/test_migrate_model_block_keys.py
 !tests/unit/scripts/test_migrator_flow_mapping_blindness.py
 !tests/unit/scripts/test_verify_config_migration.py
 
-# scripts/preprocessing/ (41 files) -- a standalone pipeline with its own package
-# root, which these tests reach by sys.path.insert rather than by import.
-!tests/unit/data/test_inspect_bart.py
-!tests/unit/data/test_paired_manifest.py
-!tests/unit/data/test_preprocess_ulf_paired.py
-!tests/unit/preprocessing/test_discovery.py
-!tests/unit/preprocessing/test_pipelines.py
-!tests/unit/preprocessing/test_tasks.py
-!tests/unit/preprocessing/test_types.py
-!tests/unit/preprocessing/test_utils.py
+# External-dataset tooling test; not shipped.
 !tests/unit/scripts/test_external_dataset_tooling.py
 
 # One-off scripts under scripts/ that ship nowhere: migrations already applied,
 # experiment-specific probes, cluster log parsers, and maintenance tools whose
 # subject (.claude/skills/) is itself excluded.
 !tests/unit/config/test_coil_processing_migration_parity.py
-!tests/unit/diagnostics/test_coil_estimation_demo.py
 !tests/unit/scripts/test_check_skill_health.py
 
 # Same reason, one level up: this guard reads `git ls-files .agent
@@ -265,7 +261,6 @@ conftest.py
 !tests/unit/tools/test_extract_classes.py
 
 # scripts/benchmarking/ -- degradation-vector benchmarks, research surface.
-!tests/unit/benchmarking/test_degradation_vectors.py
 
 # scripts/training/*.sbatch -- the subject of each of these is denied above, so
 # on a fresh clone they read_text() a file that does not exist. They also carry
@@ -382,14 +377,14 @@ experiments/templates/     # the copy-me templates (see #1529 before shipping th
 !experiments/templates/categorical_values_reference.yaml
 !experiments/templates/comprehensive_config_template_v5.0.yaml
 
-# Three exemplar arms, one per paradigm family, so the shipped tree carries a
-# config that can actually be run rather than only a template to fill in. All
-# three are at config_version 1.0 with a declared workflow regime x task, and
-# all three read M4Raw (CC-BY-4.0) -- no fastMRI-derived data, which the DUA
+# Two exemplar arms, one per paradigm family, so the shipped tree carries a
+# config that can actually be run rather than only a template to fill in. Both
+# are at config_version 1.0 with a declared workflow regime x task, and
+# both read M4Raw (CC-BY-4.0) -- no fastMRI-derived data, which the DUA
 # forbids republishing. They name the two manifests the builder below writes.
 experiments/inprogress/workflow_baselines/b1_structural_recon_m4raw.yaml
 experiments/inprogress/reconstruction/ssdu_selfsup_m4raw.yaml
-experiments/inprogress/diffusion/experiment_96_sde_diffusion.yaml
+# experiment_96_sde_diffusion does not ship: it is needs_implementation and fails `audit`.
 
 # ---- tests whose SUBJECT does not ship -------------------------------------
 # Found by walking every shipped test for a `Path(__file__).parents[N] / ...`
@@ -420,7 +415,6 @@ experiments/inprogress/diffusion/experiment_96_sde_diffusion.yaml
 !tests/unit/diagnostics/test_coil_map_aliasing.py
 !tests/unit/diagnostics/test_kspace_phase_collapse.py
 !tests/unit/diagnostics/test_render_report_cases.py
-!tests/unit/diagnostics/test_trace_exp11_dataflow.py
 !tests/unit/scripts/test_vf_mechanism_demo.py
 
 # scripts/ci/, scripts/audit/, scripts/migrations/, tools/triage/ -- internal gates,
@@ -437,8 +431,6 @@ experiments/inprogress/diffusion/experiment_96_sde_diffusion.yaml
 !tests/unit/scripts/test_report_discarded_config_keys.py
 
 # scripts/data/ -- dataset indexing helpers run on the cluster
-!tests/unit/data/test_inspect_m4raw_quality.py
-!tests/unit/data/test_mrixfields_proxy_manifest.py
 
 # experiments/inprogress/ cohort audits -- these assert invariants OVER the 647
 # arms, which the experiments/ decision removes wholesale. Nothing survives the
@@ -500,7 +492,6 @@ experiments/inprogress/diffusion/experiment_96_sde_diffusion.yaml
 !tests/unit/ci/test_rerun_wrapper.py
 !tests/unit/ci/test_smoke_wrapper_hygiene.py
 !tests/unit/scripts/test_check_experiment_configs_load.py
-!tests/unit/scripts/test_check_model_kwargs_are_read.py
 !tests/unit/scripts/test_check_ulf_operator_is_wired.py     # scripts/ci/check_ulf_operator_is_wired.py; 0 / 16
 !tests/unit/scripts/test_smoke_wrapper.py
 
@@ -651,7 +642,10 @@ experiments/inprogress/diffusion/experiment_96_sde_diffusion.yaml
 !tests/unit/test_vf_digital_twin_wiring.py                   # 0 / 49 -- the largest single file
 #
 # scripts/eda/ -- the dataset-EDA runner, a cluster-side exploratory tool.
-!tests/unit/data/eda/test_cli.py                             # scripts/eda/dataset_eda_runner.py; 0 / 1
+!tests/unit/infrastructure/reporting/eda/test_cli.py                             # scripts/eda/dataset_eda_runner.py; 0 / 1
+#
+# scripts/data/ -- the M4Raw motion-subset manifest builder, loaded by path at import.
+!tests/unit/scripts/test_build_m4raw_motion_subset.py                           # scripts/data/build_m4raw_motion_subset.py; 0 / 6
 #
 # scripts/container/ -- Dockerfile + spectramr.def, neither of which ships. Its
 # two other tests already "pass" as `if not path.exists(): pytest.skip` -- the
@@ -667,28 +661,21 @@ experiments/inprogress/diffusion/experiment_96_sde_diffusion.yaml
 # pr-required lane collects tests/unit, tests/audit and tests/contracts.
 !tests/audit/test_kspace_filling_cohort_invariants.py
 !tests/unit/ci/test_check_optimizer_specs_resolve.py
+!tests/unit/ci/test_check_domain_declarations_agree.py
 !tests/unit/models/generators/test_hilbert_mamba_generators.py
 !tests/unit/scripts/test_average_m4raw_nex.py
 !tests/unit/scripts/test_benchmark_data_loader.py
-!tests/unit/scripts/test_build_registered_m4raw_manifests.py
-!tests/unit/scripts/test_coil_subspace_budget.py
-!tests/unit/scripts/test_contrast_registration_check.py
 !tests/unit/scripts/test_degradation_order_dispersion.py
 !tests/unit/scripts/test_exp11_spectral_transfer_probe.py
 !tests/unit/scripts/test_generate_fastmri_kspace_filling.py
 !tests/unit/scripts/test_gi_scbd_rank_gate.py
 !tests/unit/scripts/test_loss_frequency_pull.py
 !tests/unit/scripts/test_lr_schedule_trace.py
-!tests/unit/scripts/test_m4raw_repetition_registration.py
-!tests/unit/scripts/test_m4raw_series_gain_gate.py
 !tests/unit/scripts/test_make_slicechunked_manifests.py
-!tests/unit/scripts/test_measure_kspace_scale_candidates.py
 !tests/unit/scripts/test_measure_phase_encode_axis.py
 !tests/unit/scripts/test_pretrain_fno_epg.py
 !tests/unit/scripts/test_rechunk_m4raw_kspace.py
-!tests/unit/scripts/test_register_m4raw_contrasts.py
 !tests/unit/scripts/test_reverse_loops_on_shared_checkpoint.py
-!tests/unit/scripts/test_split_manifest.py
 !tests/unit/scripts/test_ssdu_loader_starvation.py
 !tests/unit/test_sim2rank_3d_mode.py
 !tests/unit/test_sim2rank_volume_mode_axes.py
@@ -905,6 +892,8 @@ scripts/release/
 # tests/unit/release/test_public_settings_apply.py closes that: it globs the
 # family off disk and goes red on any member without a denial.
 !scripts/release/public_repo_settings.yaml
+# Settings of the other repositories (the private research repo included) are policy too, never product.
+!scripts/release/repo_settings/
 !scripts/release/assert_public_repo_settings.py
 !scripts/release/public_settings_diff.py
 !scripts/release/public_settings_apply.py
@@ -916,6 +905,7 @@ scripts/release/
 # costs a real finding its visibility by sitting in the noise.
 !tests/unit/release/test_public_settings_diff.py
 !tests/unit/release/test_public_settings_apply.py
+!tests/unit/release/test_repo_rulesets.py
 # The loader those two share is deliberately NOT denied. It is also imported by
 # tests/unit/release/test_bump_version.py, whose subject
 # scripts/release/bump_version.py ships -- and a dropped conftest.py is a
@@ -986,6 +976,8 @@ scripts/ci/check_no_legacy_config_keys.py
 scripts/ci/degradation_golden_inputs.py   # torch-only; tests/utils/degradation_inputs.py imports it,
 #   so without it four shipped physics test files fail at collection.
 scripts/ci/check_degradation_golden.py    # its gate; reads tests/fixtures/degradation_golden_2d.json, which ships
+scripts/bend/_generated.py                # stdlib-only marker contract; tests/architecture/_fitness_lib.py imports it
+#   to exempt generated PROOF.bend files (verification/bend/ ships) from the 300-line ceiling.
 scripts/ci/report_discarded_config_keys.py  # the detector that answers "is this key
 #   actually read?" -- 155 lines, stdlib plus spectramr.config.settings and
 #   spectramr.core.execution_ledger, both of which ship. It ships because CONTRIBUTING
@@ -993,7 +985,7 @@ scripts/ci/report_discarded_config_keys.py  # the detector that answers "is this
 #   tests/unit/scripts/test_export_public_tree.py loads it as the single owner of what
 #   "discarded" means; without it that test fails in the export rather than skipping.
 # The witness gate. Its subject EXISTS here now -- experiments/inprogress ships the
-# three exemplar arms -- so it runs for real rather than over an absent corpus, and
+# exemplar arms -- so it runs for real rather than over an absent corpus, and
 # .pre-commit-config.yaml invokes it on every commit. Deliberately WITHOUT
 # scripts/ci/witness_baseline.txt: that file names 487 internal arms, and an absent
 # baseline makes read_baseline() return the empty set, so the public gate accepts no
@@ -1039,10 +1031,9 @@ scripts/ci/identity_paths_baseline.txt
 # entries in large_files.txt (#1492), so it is a decompose-on-move job.
 tools/docs/generate_key_reference.py
 #
-# Makefile targets call these; all four are stdlib-only and corpus-independent.
+# Makefile targets call these; all three are stdlib-only and corpus-independent.
 scripts/coverage/print_per_layer.py
 scripts/coverage/missing_test_files.py
-scripts/maintenance/prove_reachable.py
 scripts/verify/verify_dependencies.py
 #
 # `make install-mamba`. This one is not optional: README.md, getting_started.rst,
@@ -1131,3 +1122,14 @@ scripts/data/regenerate_cluster_manifests.py
 # (.github/ now SHIPS -- see the "CI workflows" block above. F's condition is met
 #  by the two denials there. This line is kept as the record of why it was held
 #  back, not as a current exclusion.)
+
+# Golden fixtures freeze inprogress arm YAMLs; experiments/ is not public.
+!tests/fixtures/golden/health_checker/
+!tests/fixtures/golden/data_schema/
+!tests/unit/infrastructure/validation/test_config_health_checker_golden.py
+!tests/unit/config/schemas/test_data_golden.py
+!tests/fixtures/golden/strategies/
+!tests/unit/infrastructure/training/strategies/_diffusion_golden.py
+!tests/unit/infrastructure/training/strategies/test_diffusion_golden_base.py
+!tests/unit/infrastructure/training/strategies/test_diffusion_golden_subclasses_a.py
+!tests/unit/infrastructure/training/strategies/test_diffusion_golden_subclasses_b.py

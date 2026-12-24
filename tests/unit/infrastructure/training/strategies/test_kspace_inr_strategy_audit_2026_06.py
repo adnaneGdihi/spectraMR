@@ -29,15 +29,30 @@ from spectramr.infrastructure.training.strategies.kspace_inr_strategy import (
 
 
 def _make(generator) -> KSpaceINRStrategy:
-    """Build a strategy bypassing ``__init__`` (no DI/env build needed)."""
+    """Build a strategy bypassing ``__init__`` (no DI/env build needed).
+
+    The strategy was rewritten as a per-slice SIREN k-space fit (c81123411b); the
+    two findings below are re-asserted against that contract, whose happy path is
+    covered in ``test_kspace_inr_strategy.py``.
+    """
     s = object.__new__(KSpaceINRStrategy)
-    s.env = types.SimpleNamespace(generator=generator)
+    s.env = types.SimpleNamespace(
+        generator=generator,
+        losses={},
+        config=types.SimpleNamespace(model=types.SimpleNamespace(input_type="image")),
+    )
     s.device = torch.device("cpu")
+    s.inner_steps, s.inner_lr, s.lambda_dc, s.first_order = 1, 1e-3, 1.0, True
+    s._grids = {}
     return s
 
 
+def _measured_batch() -> dict:
+    return {"measured_kspace": torch.randn(1, 2, 4, 4), "mask": torch.ones(1, 1, 4, 4)}
+
+
 # ---------------------------------------------------------------------------
-# Finding 1: silent zero-loss fallback -> RuntimeError
+# Finding 1: silent zero-loss fallback -> loud error
 # ---------------------------------------------------------------------------
 
 
@@ -46,20 +61,22 @@ def test_missing_generator_raises():
     s = _make(generator=None)
     with pytest.raises(RuntimeError, match=r"requires self\.env\.generator"):
         s._compute_losses_impl(
-            input_batch={"kspace": torch.randn(1, 2, 4, 4)},
-            target_batch=None,
+            input_batch=torch.randn(1, 1, 4, 4),
+            target_batch=torch.randn(1, 1, 4, 4),
             epoch=0,
+            batch=_measured_batch(),
         )
 
 
 def test_missing_kspace_raises():
-    """batch lacks 'kspace' -> loud RuntimeError, not a zero-loss step."""
+    """batch lacks the measurement -> loud error, not a zero-loss step."""
     s = _make(generator=torch.nn.Identity())
-    with pytest.raises(RuntimeError, match=r"kspace.*is missing"):
+    with pytest.raises(ValueError, match=r"measured_kspace"):
         s._compute_losses_impl(
-            input_batch={"x": torch.randn(1, 2, 4, 4)},
-            target_batch=None,
+            input_batch=torch.randn(1, 1, 4, 4),
+            target_batch=torch.randn(1, 1, 4, 4),
             epoch=0,
+            batch={},
         )
 
 
@@ -70,42 +87,6 @@ def test_no_silent_zero_loss_fallback_in_source():
     src = inspect.getsource(KSpaceINRStrategy._compute_losses_impl)
     # The exact silent-fallback literal that was removed.
     assert 'return {"loss_total": torch.tensor(0.0' not in src
-
-
-# ---------------------------------------------------------------------------
-# Happy path: k-space-only mask-weighted L1 still works (no image-domain iFFT)
-# ---------------------------------------------------------------------------
-
-
-class _MaskAwareGen(torch.nn.Module):
-    """k-space generator accepting the optional ``mask`` kwarg the strategy
-    threads (a bare ``Conv2d`` would reject ``gen(kspace, mask=mask)``)."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.conv = torch.nn.Conv2d(2, 2, kernel_size=1)
-
-    def forward(
-        self, x: torch.Tensor, mask: torch.Tensor | None = None
-    ) -> torch.Tensor:
-        return self.conv(x)
-
-
-def test_happy_path_kspace_mae_loss():
-    """With generator + kspace present, returns a grad-bearing k-space loss."""
-    gen = _MaskAwareGen()
-    s = _make(generator=gen)
-    kspace = torch.randn(1, 2, 4, 4)
-    mask = torch.ones(1, 1, 4, 4)
-    out = s._compute_losses_impl(
-        input_batch={"kspace": kspace, "mask": mask},
-        target_batch=None,
-        epoch=0,
-    )
-    assert "loss_total" in out
-    assert "loss_kspace_mae" in out
-    # The objective must carry a gradient back to the generator.
-    assert out["loss_total"].requires_grad
 
 
 # ---------------------------------------------------------------------------

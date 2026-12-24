@@ -40,8 +40,8 @@ class TestConfigBuilderCanary:
             .build()
         )
         assert cfg["model"]["model_type"] == "standard_unet"
-        assert cfg["data"]["batch_size"] == 32
-        assert cfg["optimization"]["learning_rate"] == pytest.approx(1e-3)
+        assert cfg["data"]["loader"]["batch_size"] == 32
+        assert cfg["optimization"]["optimizer"]["learning_rate"] == pytest.approx(1e-3)
 
     def test_build_returns_dict_with_required_top_level_keys(self) -> None:
         cfg = (
@@ -87,8 +87,8 @@ def test_preset_template_builds(template_name: str) -> None:
     assert "data" in cfg
     assert "optimization" in cfg
     assert cfg["model"].get("model_type") is not None
-    assert cfg["data"].get("batch_size", 0) > 0
-    assert cfg["optimization"].get("learning_rate", 0) > 0
+    assert cfg["data"]["loader"].get("batch_size", 0) > 0
+    assert cfg["optimization"]["optimizer"].get("learning_rate", 0) > 0
 
 
 @pytest.mark.unit
@@ -96,7 +96,7 @@ class TestConfigTemplateClasses:
     def test_reconstruction_baseline(self) -> None:
         cfg = ConfigTemplates.reconstruction_baseline().build()
         assert cfg["model"]["model_type"] == "standard_unet"
-        assert cfg["data"]["batch_size"] == 32
+        assert cfg["data"]["loader"]["batch_size"] == 32
 
     def test_reconstruction_advanced(self) -> None:
         cfg = ConfigTemplates.reconstruction_advanced().build()
@@ -130,7 +130,7 @@ class TestConfigBuilderEdgeCases:
             .with_learning_rate(1e-3)
             .build()
         )
-        assert cfg["data"]["batch_size"] == 1
+        assert cfg["data"]["loader"]["batch_size"] == 1
 
     def test_very_small_learning_rate(self) -> None:
         cfg = (
@@ -140,9 +140,10 @@ class TestConfigBuilderEdgeCases:
             .with_learning_rate(1e-7)
             .build()
         )
-        assert cfg["optimization"]["learning_rate"] == pytest.approx(1e-7)
+        assert cfg["optimization"]["optimizer"]["learning_rate"] == pytest.approx(1e-7)
 
-    def test_epochs_set_under_optimization(self) -> None:
+    def test_epochs_set_on_the_live_training_field(self) -> None:
+        """`training.epochs` is the read field; `optimization.num_epochs` was dropped unread."""
         cfg = (
             ConfigBuilder()
             .with_architecture("unet")
@@ -151,7 +152,8 @@ class TestConfigBuilderEdgeCases:
             .with_epochs(200)
             .build()
         )
-        assert cfg["optimization"]["num_epochs"] == 200
+        assert cfg["training"]["epochs"] == 200
+        assert "num_epochs" not in cfg.get("optimization", {})
 
     def test_optimizer_set(self) -> None:
         cfg = (
@@ -162,7 +164,7 @@ class TestConfigBuilderEdgeCases:
             .with_optimizer("adamw")
             .build()
         )
-        assert cfg["optimization"]["optimizer"] == "adamw"
+        assert cfg["optimization"]["optimizer"]["type"] == "adamw"
 
     def test_enable_metrics_sets_flag(self) -> None:
         builder = (
@@ -184,7 +186,7 @@ class TestConfigBuilderEdgeCases:
             .enable_mixed_precision()
         )
         cfg = builder.build()
-        assert cfg["optimization"]["use_amp"] is True
+        assert cfg["optimization"]["precision"]["enabled"] is True
 
     def test_use_gan_losses_sets_flag(self) -> None:
         builder = (
@@ -315,3 +317,29 @@ class TestPrepareForYamlPydanticV2:
         builder = ConfigBuilder()
         out = builder._prepare_for_yaml({"block": {"m": _Tiny()}})
         assert out["block"]["m"] == {"a": 1, "b": "x"}
+
+
+def test_builder_output_carries_canonical_keys_and_loads() -> None:
+    from spectramr.config.settings import TrainingSettings
+    from spectramr.infrastructure.hpo.dotted_override import canonicalise_path_in
+    from tests.unit.config.test_settings import _minimal_config
+
+    cfg = (
+        ConfigBuilder()
+        .with_architecture("standard_unet")
+        .with_batch_size(6)
+        .with_learning_rate(2e-4)
+        .enable_mixed_precision()
+        .build()
+    )
+    assert cfg["data"] == {"loader": {"batch_size": 6}}
+    assert cfg["optimization"]["optimizer"]["learning_rate"] == 2e-4
+    assert cfg["optimization"]["precision"] == {"enabled": True}
+    merged = _minimal_config()
+    for legacy in ("data.batch_size", "optimization.learning_rate", "optimization.use_amp"):
+        canonicalise_path_in(merged, legacy)
+    for block in ("data", "optimization"):
+        merged[block] = {**merged.get(block, {}), **cfg[block]}
+    settings = TrainingSettings.model_validate(merged)
+    assert settings.data.loader.batch_size == 6
+    assert settings.optimization.optimizer.learning_rate == 2e-4

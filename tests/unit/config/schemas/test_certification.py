@@ -11,8 +11,8 @@ from spectramr.config.schemas.certification import (
     CertificationConfigSchema,
     ConformalCertificateConfig,
     DiceRiskCertificateConfig,
-    PACBayesCertificateConfig,
 )
+from spectramr.config.schemas.certification_pac_bayes import PACBayesCertificateConfig
 from spectramr.infrastructure.calibration.pac_bayes_kl import KL_ESTIMATOR_REGISTRY, RISK_LOSSES
 
 
@@ -70,3 +70,12 @@ def test_foreground_threshold_defaults_and_accepts_none() -> None:
     assert ConformalCertificateConfig(foreground_threshold=None).foreground_threshold is None
     with pytest.raises(ValidationError):
         ConformalCertificateConfig(foreground_threshold=1.5)
+
+
+def test_conformal_maps_need_an_artefact_dir_and_the_one_radius_score():
+    ok = ConformalCertificateConfig(maps=True, output_artefact="r/calibration_report.json")
+    assert ok.maps is True and ConformalCertificateConfig().maps is False
+    with pytest.raises(ValueError, match="output_artefact"):
+        ConformalCertificateConfig(maps=True)
+    with pytest.raises(ValueError, match="absolute_residual"):
+        ConformalCertificateConfig(maps=True, output_artefact="r/c.json", score_fn="cqr")

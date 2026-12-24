@@ -12,8 +12,19 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from spectramr.core.snapshot_trace import ChannelSegment, View
+from spectramr.infrastructure.training.snapshot_coil_maps import COIL_MAP_KEYS
 
 PHASES = ("train", "val")
+
+
+def image_domain_key(key: str) -> bool:
+    """Whether the tensor under ``key`` is a mask or coil map, never a spectrum.
+
+    Reads the last dotted segment, so a hook's ``kw.smaps`` and a loader's ``smaps`` agree.
+    """
+    leaf = key.rsplit(".", 1)[-1]
+    return "mask" in leaf or leaf == "acquired" or "smaps" in leaf or leaf in COIL_MAP_KEYS
+
 
 #: Names whose k-space domain the config declares when the loader yields k-space. The
 #: renderer IFFTs these without the spectrum veto, which false-negates on normalized
@@ -96,6 +107,7 @@ class ViewPolicy:
         log_scaled_keys: set[str] | None = None,
         segments: Mapping[str, Sequence[ChannelSegment]] | None = None,
         domain_exact: bool = False,
+        image_keys: set[str] | None = None,
     ) -> dict[str, View]:
         """One view per name.
 
@@ -104,7 +116,9 @@ class ViewPolicy:
         authoritative unless ``domain_exact`` makes the caller's set the whole answer.
         ``model_output`` follows the model's declared output domain, not the loader's.
         ``log_scaled_keys`` names the tensors on the compressed side of ``log1p``
-        (default: all); the renderer decompresses only k-space ones.
+        (default: all); the renderer decompresses only k-space ones. ``image_keys``
+        names tensors the caller knows are image domain (a strategy that IFFT'd the
+        loader's k-space); they override the canonical claim.
         """
         names = list(names)
         authoritative: set[str] = set()
@@ -118,6 +132,9 @@ class ViewPolicy:
             kspace = {n for n in names if "kspace" in n.lower() or "k_space" in n.lower()}
         else:
             kspace = set(in_kspace_keys)
+        if image_keys:
+            kspace -= image_keys
+            authoritative -= image_keys
         out: dict[str, View] = {}
         for n in names:
             is_k = n in kspace
@@ -129,4 +146,4 @@ class ViewPolicy:
         return out
 
 
-__all__ = ["CANONICAL_KSPACE", "PHASES", "SnapshotSchedule", "ViewPolicy"]
+__all__ = ["CANONICAL_KSPACE", "PHASES", "SnapshotSchedule", "ViewPolicy", "image_domain_key"]

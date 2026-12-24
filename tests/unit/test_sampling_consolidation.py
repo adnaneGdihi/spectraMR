@@ -71,10 +71,6 @@ def test_sampling_accelerators_integration():
 
 def test_pdf_generation_methods():
     # Verify static methods
-    pdf_gauss = MaskGenerator.get_gaussian_pdf(100)
-    assert len(pdf_gauss) == 100
-    assert np.isclose(pdf_gauss.sum(), 1.0)
-
     pdf_vd = MaskGenerator.get_variable_density_pdf(100)
     assert len(pdf_vd) == 100
     assert np.isclose(pdf_vd.sum(), 1.0)

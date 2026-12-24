@@ -139,13 +139,19 @@ requires_ripgrep = pytest.mark.usefixtures("ripgrep_available")
 #: These must NOT be pruned by `test_the_unconsumed_ratchet_only_shrinks`: the
 #: ledger is right and the index is wrong.  The set shrinks to empty when #1409
 #: lands.
-CONSUMED_ONLY_BY_PROSE: frozenset[str] = frozenset(
-    {
-        # Sole non-schema mention: a comment at
-        # models/generators/convolution_variants.py:151.
-        "physics.iterative_refinement.residual_learning",
-    }
-)
+CONSUMED_ONLY_BY_PROSE: frozenset[str] = frozenset()
+
+
+def new_unconsumed_keys(
+    current: set[str], known: frozenset[str], declared_reads: frozenset[str]
+) -> set[str]:
+    """Unread configured keys that are neither ledgered nor a declared accessor read.
+
+    ``accessor_read_paths()`` is the read set the loss-weight accessor declares and
+    ``test_weights.py`` checks against what it executes; the reachability gate already
+    injects it, so the rg gate honours the same set instead of ledgering those paths.
+    """
+    return current - known - declared_reads
 
 
 def resolved_unconsumed_entries(
@@ -187,15 +193,21 @@ KNOWN_UNCONSUMED: frozenset[str] = frozenset(
         # The `acceleration:` block was renamed to `undersampling:` (renames.py,
         # posture=fold). These six were pinned under the old spelling, so the
         # rename unpinned them and they re-entered as "new" -- an exemption keyed
-        # on a path silently lets go when the path moves. Only the three the
-        # corpus still declares need an entry; the other three now count zero
-        # arms path-exactly and fall out of `configured_only` on their own.
-        "undersampling.mask_types",
+        # on a path silently lets go when the path moves. Only the two the corpus
+        # still declares unread need an entry (`mask_types` is read by the
+        # score-SDE path); three more count zero arms path-exactly.
         "undersampling.use_compile",  # -> #680
+        # Knobs of the two PMPS strategies that raise NotImplementedError (no MMD loop, no
+        # grid driver); typing their blocks made the arms' declarations visible here.
+        "training.corruption_calibration.mmd.kernel_bandwidths",
+        "training.corruption_calibration.ulf_corruption.coil_geometry",
+        "training.corruption_calibration.ulf_corruption.reconstruction_artifact_severity",
+        "training.data_efficiency_harness.bootstrap_n_resamples",
+        "training.data_efficiency_harness.downstream_translator_model",
+        "training.data_efficiency_harness.multiple_comparison_correction",
+        "training.data_efficiency_harness.settings.n_synthetic",
         "undersampling.use_distributed",  # -> #680
         "acquisition.active.query_strategy",
-        "audit.ksd.bootstrap_replications",
-        "data.augmentation.cutmix_alpha",
         # Deferred to the physics lane, not dead by accident: wiring k-space
         # acceleration augmentation needs fft_ops.fft2c (non-negotiable 2) and
         # an applied-vs-declared entry in the snapshot provenance
@@ -204,18 +216,9 @@ KNOWN_UNCONSUMED: frozenset[str] = frozenset(
         # fails if the deferral is ever silently dropped.
         "data.augmentation.enable_kspace_undersampling_augmentation",
         "data.augmentation.undersampling_factor_augmentation",
-        "data.augmentation.enable_cutmix",
-        "data.augmentation.enable_mixup",
-        "data.augmentation.mixup_alpha",
         "data.caching.cleanup_trigger",
         "data.caching.staging_behavior",
-        # No read anywhere in src/ outside its own declaration; 3 arms declare
-        # it, none set it true.  data.py's own prose cites this field as the
-        # example of a knob whose tidy schema home implies it works. -> #1406
-        "data.use_async_dataloader",
         "data.known_dataset",
-        "data.multi_contrast.negative_sampling",
-        "data.test_split",
         # Nothing in src/ names `adaptation_rate` at all. It looked consumed
         # until #1294 only because `TrainingState.initialize_ema` listed it in
         # an `ema_config` dict handed to
@@ -235,19 +238,8 @@ KNOWN_UNCONSUMED: frozenset[str] = frozenset(
         "ema.adaptation_rate",
         "ema.enable_ema_for_optimizer",
         "ema.enable_momentum_scaling",
-        "logging.log_activations",
         "logging.log_validation_graphs",
-        "logging.log_weights",
-        "logging.save_images_per_epoch",
-        # Refused, not merely inert (#675): a non-null value now RAISES at
-        # construction (LoggingConfigSchema._refuse_deferred_wandb). Still
-        # reachable=False / NO_READ_FOUND like the rest of this list -- the
-        # census has no "refused" state -- but unlike its neighbours here,
-        # this is deliberate and permanent, not debt awaiting a fix.
-        "logging.wandb_entity",
-        "logging.wandb_project",
         "losses.diffusion.enable_data_consistency",
-        "losses.diffusion.enable_diffusion_amp",
         "losses.latent.latent_regularization_weight",
         "losses.latent.n_embeddings",
         "losses.latent.use_latent_regularization",
@@ -256,14 +248,12 @@ KNOWN_UNCONSUMED: frozenset[str] = frozenset(
         "losses.pinn.enable_pde",
         "losses.pinn.enable_pinn_dc",
         "losses.pinn.enable_unit_norm_coil",
-        "losses.reconstruction.enable_marker_loss",
         # `losses.reconstruction.lambda_snr_preserving` was RETIRED here (#421):
         # it duplicated `losses.physics.lambda_snr_preserving`, both canonicalise
         # to `snr_preserving`, and a materialised config raised on the pair. The
         # `losses.physics.*` entry above STAYS -- the elected owner is itself
         # still unread, which is pre-existing non-negotiable 8 debt tracked
         # separately, not something this election introduced.
-        "metrics.best_metric_mode",
         # rg blind-spot, NOT dead: `_extract_metrics_from_config`
         # (infrastructure/training/strategies/mixins/metrics_mixin.py) calls
         # `schema_flag_to_metric()`, which enumerates MetricsConfigSchema
@@ -278,14 +268,12 @@ KNOWN_UNCONSUMED: frozenset[str] = frozenset(
         # start with `compute_`, so `schema_flag_to_metric` never sees it and
         # `metric_for_flag` raises on it.  211 arms declare it, 205 set it
         # true. -> #1405
-        "metrics.enable_paradigm_specific",
         "metrics.compute_bland_altman_bias",
         "metrics.compute_coefficient_of_variation",
         "metrics.compute_folding_fraction",
         "metrics.compute_icc_3_1",
         "metrics.compute_limits_of_agreement_lower",
         "metrics.compute_limits_of_agreement_upper",
-        "metrics.paradigm_specific_metrics",
         "model.architecture.bridge.pretrained_source",
         "model.architecture.decoder.pretrained_source",
         "model.architecture.encoder.pretrained_source",
@@ -313,66 +301,36 @@ KNOWN_UNCONSUMED: frozenset[str] = frozenset(
         # Unmasked by the mixed-case scanner fix, not newly broken: the old
         # identifier pattern was lowercase-only and the old YAML counter matched
         # `^\s*([a-z_][a-z0-9_]*)\s*:`, so a key holding a capital was invisible
-        # on BOTH sides and could never reach this ledger. Verified dead by hand;
-        # `cleanup_interval`'s one hit is the unrelated hardcoded literal
-        # `"memory_cleanup_interval": 100` at
-        # infrastructure/services/memory_optimization_service.py:257.
-        "optimization.memory.cleanup_interval",
+        # on BOTH sides and could never reach this ledger. Verified dead by hand.
         "training.bloch_manifold_dps.param_bounds_B1",
         "training.hamiltonian_acquisition.num_trajectories_per_batch",
-        "training.se3_equivariant_navigator.bio_harmonic_freqs_Hz",
-        "training.se3_equivariant_navigator.dc_navigator_sample_rate_Hz",
-        "training.se3_equivariant_navigator.ib_beta_minus",
-        "training.se3_equivariant_navigator.ib_beta_plus",
-        "optimization.memory.enable_fragmentation_mitigation",
-        "optimization.optimizer.generator_learning_rate",
-        "optimization.memory.monitoring_interval",
-        "optimization.memory.enable_batch_size_optimization",
-        "physics.b0_correction.enable_b0_correction",
-        "physics.b0_correction.estimate_from_data",
-        "physics.b0_correction.num_shim_orders",
-        "physics.bloch_simulation.target_te",
-        "physics.bloch_simulation.target_tr",
-        "physics.coil_sensitivity.calibration_region_size",
         "physics.coil_sensitivity.estimation_type",
         "physics.coil_sensitivity.num_threads",
         "physics.coil_sensitivity.precomputed_type",
         "physics.compressed_sensing.convergence_tolerance",
-        "physics.compressed_sensing.reconstruction_algorithm",
         "physics.compressed_sensing.sparsity_transform",
         "physics.compressed_sensing.threshold_scaling",
         "physics.compressed_sensing.use_adaptive_threshold",
         "physics.concomitant.waveform_uri",
-        "physics.iterative_refinement",
-        "physics.iterative_refinement.residual_learning",
         "physics.kspace.zero_pad_reconstruction",
+        # Its only reader was tools/audit_physics.py, deleted in 08e02eeef5; no production read.
+        "physics.motion_correction.enable_motion_correction",
         "physics.motion_correction.reference_frame",
-        "physics.phase_correction.enable_phase_estimation",
-        "physics.phase_correction.phase_smoothing",
-        "physics.regularization.enable_sparsity",
         "physics.regularization.enable_wavelets",
         "physics.regularization.l2_penalty",
         "physics.regularization.physics_penalty_weight",
-        "physics.regularization.sparsity_type",
-        "physics.regularization.sparsity_weight",
         "physics.regularization.tv_type",
         "physics.regularization.wavelet_weight",
         "physics.relaxation_priors.t1_table_uri",
         "physics.relaxation_priors.t2_table_uri",
         "training.bloch_synth.opaque_band",
         "training.bloch_synth.target_field_tesla",
-        "training.diffusion.enable_diffusion_amp",
         "training.field_cocycle.triple_sampling",
         "training.gan.progan_gradient_penalty_lambda",
-        "training.geomamba_ulf.topology.ph_dimensions",
-        "training.geomamba_ulf.unwarp.emit_beltrami_diagnostic",
-        "training.geomamba_ulf.unwarp.enable_grad_nonlinearity",
-        "training.geomamba_ulf.unwarp.gradient_amplitudes_mt_per_m",
         "training.latent.latent_regularization_weight",
         "training.latent.n_embeddings",
         "training.latent.use_latent_regularization",
         "training.multi.stages.stage_config.loss.diffusion.enable_data_consistency",
-        "training.multi.stages.stage_config.loss.diffusion.enable_diffusion_amp",
         "training.multi.stages.stage_config.loss.latent.latent_regularization_weight",
         "training.multi.stages.stage_config.loss.latent.n_embeddings",
         "training.multi.stages.stage_config.loss.latent.use_latent_regularization",
@@ -393,24 +351,13 @@ KNOWN_UNCONSUMED: frozenset[str] = frozenset(
         "training.multi.stages.stage_config.metrics.compute_icc_3_1",
         "training.multi.stages.stage_config.metrics.compute_limits_of_agreement_lower",
         "training.multi.stages.stage_config.metrics.compute_limits_of_agreement_upper",
-        "training.multi.stages.stage_config.metrics.paradigm_specific_metrics",
-        "training.multi.stages.stage_config.optimization.memory.enable_fragmentation_mitigation",
         "training.multi.stages.stage_config.optimization.optimizer.generator_learning_rate",
-        "training.multi.stages.stage_config.optimization.memory.monitoring_interval",
         "training.multi.stages.stage_config.optimization.memory.safety_margin",
-        "training.multi.stages.stage_config.optimization.memory.enable_batch_size_optimization",
         "training.multi.stages.stage_config.optimization.optimizer.param_groups",
         "training.spin_sde.dt",
         "training.vae.latent_regularization_weight",
         "training.vae.n_embeddings",
         "training.vae.use_latent_regularization",
-        # `validation.frequency_steps` was here until phase 10a. It did not get
-        # wired -- it got MERGED: it and `eval_interval` were one cadence with
-        # one default, 58 arms declared both and none disagreed, so the fold
-        # sends both to `validation.schedule.interval_steps`, which the training
-        # loop already read. The key is gone, so the entry would be stale.
-        "validation.validation_dir",
-        "validation.validation_metric",
     }
 )
 
@@ -514,7 +461,7 @@ class TestUnconsumedKeysRatchet:
         from schema_key_consumption import unconsumed
 
         current = set(unconsumed(index, configured_only=True))
-        new = current - KNOWN_UNCONSUMED
+        new = new_unconsumed_keys(current, KNOWN_UNCONSUMED, frozenset(accessor_read_paths()))
         assert not new, (
             f"{len(new)} config key(s) are set by experiment YAMLs but read by "
             f"nothing outside config/schemas/:\n  "
@@ -638,13 +585,14 @@ class TestReachabilityAwareConsumption:
     NO_READ_AT_ALL: frozenset[str] = frozenset(
         {
             "data.caching",
-            "losses.gan.enable_gradient_penalty",
             "metrics.compute_precision_recall",
             "physics.bloch_simulation",
-            "physics.phase_correction.estimation_method",
-            "physics.pinn.boundary_condition",
             "physics.relaxation_priors",
-            "training.multi.stages.stage_config.loss.gan.enable_gradient_penalty",
+            # PMPS Stage B/D knobs: their strategies raise NotImplementedError (no loop reads them).
+            "training.corruption_calibration.calibration_iters",
+            "training.data_efficiency_harness.loso_n_folds",
+            "training.data_efficiency_harness.n_seeds_per_setting",
+            "training.data_efficiency_harness.synthetic_paired_manifest",
         }
     )
 
@@ -671,35 +619,6 @@ class TestReachabilityAwareConsumption:
             # sits in KNOWN_UNCONSUMED (no textual read at all); see the note
             # there for why both surfaced with #1294.
             "ema.stability_threshold",
-            # Read at memory_optimization_service.py:226 / :357 / :382. Every
-            # read is either a signature default of `NoOpMemoryOptimizationService`
-            # or inside `MemoryOptimizationService.optimize_batch_size`, whose
-            # name is referenced from no live scope -- non-negotiable 16's shape:
-            # existing capability, unwired. Surfaced when the entry was pruned
-            # from KNOWN_UNCONSUMED, where it had been masking a real read.
-            "optimization.memory.safety_margin",
-            # The second loss accessor, not yet declared (#1925 covers only the
-            # first). The single token site, `loss_recommender.py:523`, is not
-            # even a read -- it is a keyword ARGUMENT constructing a
-            # `ReconstructionLossesConfig`, inside `LossRecommender`, a class
-            # nothing constructs. The real read is
-            # `LossConfigSchema.get_enabled_losses`, which builds the field name
-            # at runtime (`enable_field = f"enable_{loss_name}"` at loss.py:1735,
-            # :1745, :1761, :1773, :1794) and is live from `loss_builder.py:229`
-            # and `training_loop.py:1078`. Measured, not inferred: with
-            # `enable_l1` ON, moving `lambda_l1` moves the returned dict; with it
-            # OFF, nothing moves -- so the flag is read and it gates a weight.
-            #
-            # It is NOT in `accessor_read_paths()` on purpose. That export is
-            # derived from the two constants `build_loss_weight_table` iterates,
-            # so it cannot drift from its reader. `get_enabled_losses` has no
-            # such constant: its enable-field mapping is ~85 lines of inline
-            # `elif` literals inside a nested closure, and deriving a read set
-            # from it means hoisting that table out of a live loss resolver --
-            # a refactor of what trains, not of what audits. Declared here with
-            # its consumer cited instead; delete this entry when that accessor
-            # declares its own reads.
-            "losses.reconstruction.enable_l1",
         }
     )
 
@@ -753,20 +672,12 @@ class TestReachabilityAwareConsumption:
 
         Deleting an entry here is legitimate exactly when the key was WIRED.
         Say so in the commit message.
-
-        `losses.reconstruction.enable_l1` was ADDED by #1925 rather than
-        deleted, which the seal also makes visible. It is not a key being
-        quieted: it moved here from the gate's live red set once the first loss
-        accessor declared its reads, because its own reader -- the second
-        accessor -- still declares nothing. The entry cites that reader.
         """
         assert (
             frozenset(
                 {
                     "ema.stability_threshold",
-                    "losses.reconstruction.enable_l1",
                     "metrics.metric_interval",
-                    "optimization.memory.safety_margin",
                     "training.max_steps_per_epoch",
                 }
             )
@@ -854,12 +765,12 @@ class TestYamlDeclarationCountsArePathExact:
     def test_unrelated_paths_sharing_a_leaf_are_counted_separately(self, tmp_path: Path) -> None:
         from schema_key_consumption import count_yaml_declarations
 
-        (tmp_path / "a.yaml").write_text("physics:\n  iterative_refinement:\n    enabled: true\n")
+        (tmp_path / "a.yaml").write_text("physics:\n  b0_simulation:\n    enabled: true\n")
         (tmp_path / "b.yaml").write_text("data:\n  augmentation:\n    enabled: false\n")
 
         counts = count_yaml_declarations(tmp_path)
 
-        assert counts["physics.iterative_refinement.enabled"] == 1
+        assert counts["physics.b0_simulation.enabled"] == 1
         assert counts["data.augmentation.enabled"] == 1
 
     def test_a_path_no_arm_declares_counts_zero(self, tmp_path: Path) -> None:
@@ -962,13 +873,7 @@ class TestUnconsumedKnobsSaySoInTheirDescription:
             "LoggingConfigSchema",
             "log_validation_graphs",
         ),
-        (
-            "spectramr.config.schemas.logging",
-            "LoggingConfigSchema",
-            "save_images_per_epoch",
-        ),
         ("spectramr.config.schemas.ema", "EMAConfigSchema", "adaptation_rate"),
-        ("spectramr.config.schemas.metrics", "MetricsConfigSchema", "best_metric_mode"),
     ]
 
     @pytest.mark.parametrize(("module", "cls_name", "field"), _DOCUMENTED)
@@ -1016,7 +921,13 @@ def test_eval_on_epoch_is_invisible_to_the_scanner():
     # The collision that hides it. If this ever stops being true, the scanner
     # will start flagging the key on its own and the xfail above can go.
     src = (
-        Path(__file__).resolve().parents[3] / "src" / "spectramr" / "pipelines" / "training_loop.py"
+        Path(__file__).resolve().parents[3]
+        / "src"
+        / "spectramr"
+        / "pipelines"
+        / "training"
+        / "loop"
+        / "intervals.py"
     ).read_text()
     assert "eval_on_epoch = config.validation.schedule.on_epoch" in src
 
@@ -1033,6 +944,17 @@ class TestTheLedgerDetectorsActuallyFail:
     @staticmethod
     def _verdict(*sites: str):
         return SimpleNamespace(sites=tuple(sites))
+
+    def test_it_catches_a_new_unread_key(self) -> None:
+        assert new_unconsumed_keys({"a.b"}, frozenset(), frozenset()) == {"a.b"}
+
+    def test_a_declared_accessor_read_does_not_cover_its_stage_scoped_twin(self) -> None:
+        """The declared set is path-exact: the same leaf under another prefix stays a finding."""
+        current = {"losses.physics.lambda_x", "training.multi.stages.loss.physics.lambda_x"}
+        declared = frozenset({"losses.physics.lambda_x"})
+        assert new_unconsumed_keys(current, frozenset(), declared) == {
+            "training.multi.stages.loss.physics.lambda_x"
+        }
 
     def test_it_catches_a_ledger_entry_that_became_consumed(self) -> None:
         """Shape 1 -- the drift that had gone unchecked for six entries."""
@@ -1087,3 +1009,47 @@ class TestTheLedgerDetectorsActuallyFail:
             | TestReachabilityAwareConsumption.UNREACHABLE_READ
             == TestReachabilityAwareConsumption.KNOWN_UNREACHABLE_READS
         )
+
+
+@pytest.fixture(scope="module")
+def planted(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    from tests.unit.config.test_key_reader_roots import plant_reader_tree
+
+    return plant_reader_tree(tmp_path_factory.mktemp("reader_tree"))
+
+
+@requires_ripgrep
+class TestFirstPartyPluginsAreReaders:
+    """Planted: a key read only by ``plugins/*/src`` is consumed; tests and experiments are not.
+
+    ``training.scoring_ladder`` was the shape: declared in the core schema, read only by
+    the baselines plugin's strategy, and reported unconsumed while the scan read the
+    package alone.
+    """
+
+    def _refs(self, root: Path, *, include_plugins: bool) -> dict[str, int]:
+        from schema_key_consumption import build_index
+
+        from tests.unit.config.test_key_reader_roots import PLANTED
+
+        rows = [{"key": f"training.{leaf}", "leaf": leaf} for leaf in PLANTED]
+        index = build_index(rows, repo=root, include_plugins=include_plugins)
+        return {key.split(".")[1]: entry["n_nonschema_refs"] for key, entry in index.items()}
+
+    def test_each_planted_leaf_is_counted_only_where_it_is_read(self, planted: Path) -> None:
+        from tests.unit.config.test_key_reader_roots import PLANTED
+
+        refs = self._refs(planted, include_plugins=True)
+        assert {leaf: refs[leaf] > 0 for leaf in PLANTED} == PLANTED
+
+    def test_without_the_plugin_root_the_plugin_read_is_invisible(self, planted: Path) -> None:
+        """Anti-vacuity: the plant turns red under the package-only scope."""
+        assert self._refs(planted, include_plugins=False)["plugin_knob"] == 0
+
+    def test_the_plugin_consumer_is_named_by_its_repo_path(self, planted: Path) -> None:
+        from schema_key_consumption import build_index
+
+        index = build_index([{"key": "training.plugin_knob", "leaf": "plugin_knob"}], repo=planted)
+        entry = index["training.plugin_knob"]
+        assert entry["zones"] == {"plugins": 1}
+        assert entry["consumer_files"] == ["plugins/p/src/p/reader.py"]

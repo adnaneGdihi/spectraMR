@@ -12,16 +12,17 @@ from __future__ import annotations
 import inspect
 import types
 
+import pytest
 import torch
 import torch.nn as nn
 
-import pytest
-
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies import fmri_kspace_strategies as mod
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
 from spectramr.infrastructure.training.strategies.fmri_kspace_strategies import (
     SpatiotemporalAdaptiveSFCReconStrategy,
 )
+from tests.utils.weight_table_stub import weight_table
 
 
 class _Gen(nn.Module):
@@ -41,9 +42,11 @@ def _make_strategy(
     gen: nn.Module, lambda_l1: float = 1.0
 ) -> SpatiotemporalAdaptiveSFCReconStrategy:
     s = object.__new__(SpatiotemporalAdaptiveSFCReconStrategy)
+    s.loop_state = LoopState()
     s.lambda_mu = 1.0
     s.lambda_T = 1.0
     s.lambda_l1 = lambda_l1
+    s._loss_weight_table = weight_table({"l1": s.lambda_l1})
     s.env = types.SimpleNamespace(generator=gen)
     return s
 
@@ -78,12 +81,13 @@ def test_inline_l1_takes_the_declared_weight(monkeypatch: pytest.MonkeyPatch) ->
     """#2331: the arms declare l1 at 10.0; the strategy computed it at 1.0."""
 
     def _init(self, env=None, **kwargs):
+        self.loop_state = LoopState()
         self.config = types.SimpleNamespace(training=types.SimpleNamespace())
 
     monkeypatch.setattr(BaseTrainingStrategy, "__init__", _init)
     monkeypatch.setattr(mod, "declared_loss_weights", lambda config: {"l1": 10.0})
     s = SpatiotemporalAdaptiveSFCReconStrategy(env=None)
-    assert s.lambda_l1 == 10.0
+    s._loss_weight_table = weight_table({"l1": 10.0})
     s.env = types.SimpleNamespace(generator=_Ident())
     s.lambda_mu = s.lambda_T = 0.0
     x, y = torch.zeros(1, 1, 4, 8, 8), torch.ones(1, 1, 4, 8, 8)
@@ -148,9 +152,11 @@ def _epi_strategy(field_hz: float):
             return torch.full_like(x, field_hz)
 
     s = object.__new__(BeltramiEPIDistortionStrategy)
+    s.loop_state = LoopState()
     s.env = types.SimpleNamespace(generator=_Field())
     s.device = torch.device("cpu")
     s.t_esp = 0.5e-3
+    s.phase_encode_axis = -2
     s.config = types.SimpleNamespace(
         validation=types.SimpleNamespace(
             scoring=types.SimpleNamespace(compute=["psnr"], primary="psnr", transform=None)
@@ -186,3 +192,54 @@ def test_both_fmri_strategies_declare_an_inline_objective() -> None:
     assert SpatiotemporalAdaptiveSFCReconStrategy.folds_image_losses is False
     assert BeltramiEPIDistortionStrategy.inline_losses == frozenset({"beltrami_epi_residual"})
     assert BeltramiEPIDistortionStrategy.folds_image_losses is False
+
+
+def test_the_epi_residual_trains_at_its_declared_weight(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The arms declare beltrami_epi_residual at 1.0; a different weight must scale the term."""
+    from spectramr.infrastructure.training.strategies.fmri_kspace_strategies import (
+        BeltramiEPIDistortionStrategy,
+    )
+
+    def _init(self, env=None, **kwargs):
+        self.loop_state = LoopState()
+        self.config = types.SimpleNamespace(
+            training=types.SimpleNamespace(), data=types.SimpleNamespace(phase_encode_axis=-1)
+        )
+
+    monkeypatch.setattr(BaseTrainingStrategy, "__init__", _init)
+    monkeypatch.setattr(mod, "declared_loss_weights", lambda config: {"beltrami_epi_residual": 2.5})
+    s = BeltramiEPIDistortionStrategy(env=None)
+    s._loss_weight_table = weight_table({"beltrami_epi_residual": 2.5})
+    assert s._live_loss_weight("beltrami_epi_residual") == 2.5
+    assert s.phase_encode_axis == -1
+    monkeypatch.setattr(mod, "declared_loss_weights", lambda config: {})
+    with pytest.raises(ValueError, match="beltrami_epi_residual"):
+        BeltramiEPIDistortionStrategy(env=None)
+
+
+def test_epi_strategy_refuses_an_undeclared_phase_encode_axis(monkeypatch: pytest.MonkeyPatch) -> None:
+    from spectramr.infrastructure.training.strategies.fmri_kspace_strategies import (
+        BeltramiEPIDistortionStrategy,
+    )
+
+    def _init(self, env=None, **kwargs):
+        self.loop_state = LoopState()
+        self.config = types.SimpleNamespace(
+            training=types.SimpleNamespace(), data=types.SimpleNamespace(phase_encode_axis=None)
+        )
+
+    monkeypatch.setattr(BaseTrainingStrategy, "__init__", _init)
+    monkeypatch.setattr(mod, "declared_loss_weights", lambda config: {"beltrami_epi_residual": 1.0})
+    with pytest.raises(ValueError, match="phase_encode_axis"):
+        BeltramiEPIDistortionStrategy(env=None)
+
+
+def test_four_d_batch_keeps_the_spatial_regulariser_and_refuses_temporal_lambda() -> None:
+    x = torch.randn(2, 1, 8, 8)
+    s = _make_strategy(_Ident())
+    s.lambda_T = 0.0
+    out = s._compute_losses_impl(x, torch.zeros_like(x), epoch=0)
+    assert float(out["spatiotemporal_sfc_beltrami_reg"]) > 0.0
+    s.lambda_T = 0.01
+    with pytest.raises(ValueError, match="lambda_t"):
+        s._compute_losses_impl(x, torch.zeros_like(x), epoch=0)

@@ -19,13 +19,6 @@ class NormUnet(nn.Module):
     """Normalized U-Net for VarNet Regularization."""
 
     def __init__(self, in_ch: int, out_ch: int, ch: int = 18):
-        """__init__.
-
-        Args:
-            in_ch (int): Description.
-            out_ch (int): Description.
-            ch (int): Description.
-        """
         super().__init__()
         self.net = nn.Sequential(
             nn.Conv2d(in_ch, ch, 3, padding=1),
@@ -38,40 +31,18 @@ class NormUnet(nn.Module):
         )
 
     def forward(self, x: Tensor) -> Tensor:
-        """forward.
-
-        Args:
-            x (Tensor): Description.
-        Returns:
-            Tensor: Description.
-
-        forward method for NormUnet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.net(x)
 
 
 class DataConsistency(nn.Module):
     """Data Consistency Layer in k-space."""
+    IS_PHYSICS_MODULE: ClassVar[bool] = True
+
 
     #: Recorded as a ``post`` stage of the debug snapshot (``snapshot.hooks``).
     snapshot_stage: ClassVar[str] = "post"
 
     def __init__(self, noise_lvl: float | None = None):
-        """__init__.
-
-        Args:
-            noise_lvl (Optional[float]): Description.
-        """
         super().__init__()
         self.noise_lvl = nn.Parameter(torch.tensor(0.1)) if noise_lvl is None else noise_lvl
 
@@ -83,22 +54,7 @@ class DataConsistency(nn.Module):
     ) -> Complex[Tensor, "B C H W"]:
         """
         Argmin_z ||z - x||^2 + lambda ||Pz - y||^2
-        Solution: z = (x + lambda P^T y) / (1 + lambda P^T P)
-
-        forward method for DataConsistency.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            k_curr (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            k_obs (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Complex[Tensor, 'B C H W']: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        Solution: z = (x + lambda P^T y) / (1 + lambda P^T P)"""
         lam = (
             torch.exp(self.noise_lvl)
             if isinstance(self.noise_lvl, nn.Parameter)
@@ -126,12 +82,6 @@ class MetaVarNet(nn.Module):
     """
 
     def __init__(self, num_cascades: int = 6, channels: int = 18):
-        """__init__.
-
-        Args:
-            num_cascades (int): Description.
-            channels (int): Description.
-        """
         super().__init__()
         self.num_cascades = num_cascades
 
@@ -150,22 +100,7 @@ class MetaVarNet(nn.Module):
         Args:
             masked_kspace: Subsampled k-space.
             mask: Sampling mask.
-            params: Dictionary of parameters for functional call (optional).
-
-        forward method for MetaVarNet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            masked_kspace (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            params (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Complex[Tensor, 'B C H W']: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            params: Dictionary of parameters for functional call (optional)."""
         # If params provided, we use torch.func.functional_call (or manual)
         # Assuming we use the context of `torch.func` outside or explicit replacement.
         # But `torch.func` functional_call is the modern way.

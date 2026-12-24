@@ -75,20 +75,7 @@ class NullSpaceMarkerEraser(nn.Module):
             corrupted_image: ``[B, C, H, W]`` — complex or real tensor.
 
         Returns:
-            Cleaned image with marker energy removed, same shape.
-
-        forward method for NullSpaceMarkerEraser.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            corrupted_image (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Cleaned image with marker energy removed, same shape."""
         B = corrupted_image.shape[0]
         spatial = self._spatial_shape  # (C, H, W)
         N = self.M.shape[1]

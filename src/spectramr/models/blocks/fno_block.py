@@ -16,14 +16,6 @@ class SpectralConv2d(nn.Module):
     """
 
     def __init__(self, in_channels, out_channels, modes1, modes2):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            out_channels (Any): Description.
-            modes1 (Any): Description.
-            modes2 (Any): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -58,6 +50,13 @@ class SpectralConv2d(nn.Module):
         Returns:
             Output tensor (B, out_channels, H, W) or (B, 2*out_channels, H, W) for complex
         """
+        # cuFFT in half precision needs power-of-two sizes and the padded domain is not one,
+        # so the transform runs in float32 whatever the surrounding autocast.
+        with torch.amp.autocast(x.device.type, enabled=False):
+            return self._spectral(x.float())
+
+    def _spectral(self, x):
+        """The float32 spectral multiply: rfft2, low-mode weights, irfft2."""
         batchsize = x.shape[0]
         H, W = x.size(-2), x.size(-1)
 
@@ -96,14 +95,6 @@ class FNOBlock(nn.Module):
     """
 
     def __init__(self, width, modes1, modes2, _preserve_phase: bool = True):
-        """__init__.
-
-        Args:
-            width (Any): Description.
-            modes1 (Any): Description.
-            modes2 (Any): Description.
-            _preserve_phase (bool): Description.
-        """
         super().__init__()
         self.width = width
 

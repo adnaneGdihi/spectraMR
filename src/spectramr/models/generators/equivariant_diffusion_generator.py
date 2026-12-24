@@ -24,14 +24,6 @@ class EquivariantDiffusionGenerator(nn.Module, IGenerator):
         features: int = 64,
         num_groups: int = 4,  # C4 symmetry (0, 90, 180, 270 degrees)
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            features (int): Description.
-            num_groups (int): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -82,20 +74,7 @@ class EquivariantDiffusionGenerator(nn.Module, IGenerator):
         Forward pass with p4 group equivariance.
 
         Each convolution is applied across 4 rotations and aggregated,
-        providing exact C4 rotation equivariance.
-
-        forward method for EquivariantDiffusionGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        providing exact C4 rotation equivariance."""
         # Feature extraction with p4 equivariance
         x1 = F.relu(self._apply_p4_conv(self.conv1, x))
         x2 = F.relu(self._apply_p4_conv(self.conv2, x1))
@@ -111,28 +90,11 @@ class EquivariantDiffusionGenerator(nn.Module, IGenerator):
         return self.forward(z)
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return sum(p.numel() for p in self.parameters())
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         return input_shape
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "equivariant_diffusion_generator"

@@ -123,8 +123,7 @@ class StandardTrainingStrategy(BaseTrainingStrategy):
         env: TrainingEnvironment,
         **kwargs: Any,
     ) -> None:
-        """__init__.
-
+        """
         Args:
             criterion (nn.Module): Loss criterion for supervised training.
             env (TrainingEnvironment): Training environment (REQUIRED — the base
@@ -142,15 +141,6 @@ class StandardTrainingStrategy(BaseTrainingStrategy):
         **kwargs: Any,
     ) -> dict[str, torch.Tensor]:
         # Forward pass
-        """_compute_losses_impl.
-
-        Args:
-            input_batch (torch.Tensor): Description.
-            target_batch (torch.Tensor): Description.
-            epoch (int): Description.
-        Returns:
-            dict[str, torch.Tensor]: Description.
-        """
         predictions = self.env.generator(input_batch)
 
         # Compute loss
@@ -165,13 +155,6 @@ class StandardTrainingStrategy(BaseTrainingStrategy):
         batch: Any,
         **kwargs: Any,
     ) -> dict[str, float]:
-        """validation_step.
-
-        Args:
-            batch (Any): Description.
-        Returns:
-            dict[str, float]: Description.
-        """
         input_batch, target_batch = self._unpack_batch(batch)
 
         self.env.generator.eval()

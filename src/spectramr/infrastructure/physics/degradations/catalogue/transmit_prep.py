@@ -18,13 +18,16 @@ from spectramr.infrastructure.physics.degradations._common import _generator
 from spectramr.infrastructure.physics.degradations.blocks.volume_fields import smooth_random_field
 from spectramr.infrastructure.physics.degradations.catalogue.motion_timing import (
     check_input,
-    run_as_volume,
 )
 from spectramr.infrastructure.physics.degradations.catalogue.transmit_signal import (
-    lift_maps,
     object_support,
 )
 from spectramr.infrastructure.physics.degradations.geometry import AcquisitionGeometry
+from spectramr.infrastructure.physics.degradations.native_call import (
+    NativeDomain,
+    call_native,
+    native_axis,
+)
 from spectramr.infrastructure.physics.degradations.spec import MissingInput, Requirement
 
 __all__ = [
@@ -156,19 +159,18 @@ def imperfect_inversion_volume(
     return x + delta * _in_phase(x)
 
 
+@native_axis("imperfect_fat_sat", domain=NativeDomain.KEEP_REAL, reads_voxel=True)
 def degrade_imperfect_fat_sat(
     x: Tensor, theta: float, seed: int = 0, *, voxel_mm=None, **kwargs: Any
 ) -> Tensor:
     """2-D ``imperfect_fat_sat`` on ``(B, C, H, W)``."""
-    kw = lift_maps(kwargs, ("fat_map", "b0_map_hz"))
-    return run_as_volume(imperfect_fat_sat_volume, x, theta, seed, voxel_mm, **kw)
+    return call_native("imperfect_fat_sat", x, theta, seed, voxel_mm=voxel_mm, **kwargs)
 
 
+@native_axis("imperfect_inversion", domain=NativeDomain.KEEP_REAL, reads_voxel=True)
 def degrade_imperfect_inversion(
     x: Tensor, theta: float, seed: int = 0, *, voxel_mm=None, **kwargs: Any
 ) -> Tensor:
     """2-D ``imperfect_inversion`` on ``(B, C, H, W)``."""
-    qmaps = kwargs.get("qmaps")
-    if isinstance(qmaps, Mapping):
-        kwargs = {**kwargs, "qmaps": lift_maps(qmaps, _QMAP_KEYS)}
-    return run_as_volume(imperfect_inversion_volume, x, theta, seed, voxel_mm, **kwargs)
+    _t1_pd(kwargs.get("qmaps"))  # an incomplete mapping is a MissingInput
+    return call_native("imperfect_inversion", x, theta, seed, voxel_mm=voxel_mm, **kwargs)

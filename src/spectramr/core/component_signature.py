@@ -2,7 +2,7 @@
 
 Every family that builds a component from YAML has to answer the same question:
 does this declared key reach the constructor? Several places answered it
-separately (``model_factory._filter_kwargs_to_signature``,
+separately (the model factory,
 ``optimizer_registry``, ``core/metrics/registry``) and the loss builder did not
 answer it at all — which is how ``sobolev_order: 1`` sat declared-and-dead in 56
 arms for weeks (issues #560, #615).

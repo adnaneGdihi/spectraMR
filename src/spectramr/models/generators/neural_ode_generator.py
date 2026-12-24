@@ -23,11 +23,6 @@ class ConvODEDerivative(nn.Module):
     """ODE Function f(t, h) - Convolutional Derivative Network"""
 
     def __init__(self, dim):
-        """__init__.
-
-        Args:
-            dim (Any): Description.
-        """
         super().__init__()
         self.net = nn.Sequential(
             nn.Conv2d(dim, dim, 3, padding=1),
@@ -39,27 +34,6 @@ class ConvODEDerivative(nn.Module):
         )
 
     def forward(self, t, x):
-        """forward.
-
-        Args:
-            t (Any): Description.
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for ConvODEDerivative.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            t (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.net(x)
 
 
@@ -87,13 +61,8 @@ class NeuralODEGenerator(nn.Module, IGenerator):
         integration_time: float = 1.0,
         depth_mode: str = "continuous",
     ):
-        """__init__.
-
+        """
         Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            features (int): Description.
-            integration_time (float): Description.
             depth_mode: ``continuous`` integrates one derivative network with RK4
                 over ``_STEPS`` steps; ``fixed`` is the fixed-depth control, a ResNet
                 of ``_STEPS`` untied residual blocks of the same network. Anything
@@ -127,21 +96,7 @@ class NeuralODEGenerator(nn.Module, IGenerator):
         Args:
             x: Input [B, C, H, W]
             t_eval: Optional target timestamps [T] or [B, T] in [0, 1].
-                    If provided, returns reconstruction at these times.
-
-        forward method for NeuralODEGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t_eval (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+                    If provided, returns reconstruction at these times."""
         # Initial state
         h = self.feature_extract(x)
         if self.residual_blocks is not None:
@@ -215,28 +170,11 @@ class NeuralODEGenerator(nn.Module, IGenerator):
         return self.forward(z, **kwargs)
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return sum(p.numel() for p in self.parameters())
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         return input_shape
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "neural_ode_generator"

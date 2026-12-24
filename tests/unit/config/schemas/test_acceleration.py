@@ -23,7 +23,7 @@ def test_default_construction() -> None:
     cfg = AccelerationConfigSchema()
     assert cfg.base_acceleration == 4.0
     assert cfg.max_acceleration == 8.0
-    assert cfg.acceleration_schedule == AccelerationSchedule.LINEAR
+    assert cfg.schedule_type is None
     assert cfg.center_fraction == 0.08
     assert cfg.acceleration_type == "variable_density"
     assert cfg.mask_types == ["variable_density"]
@@ -95,14 +95,14 @@ def test_schedule_power_must_be_positive() -> None:
 
 def test_schedule_coerced_from_string() -> None:
     """Schedule is coerced from its string value."""
-    cfg = AccelerationConfigSchema(acceleration_schedule="exponential")
-    assert cfg.acceleration_schedule == AccelerationSchedule.EXPONENTIAL
+    cfg = AccelerationConfigSchema(schedule_type="exponential")
+    assert cfg.schedule_type == AccelerationSchedule.EXPONENTIAL
 
 
 def test_invalid_schedule_string_raises() -> None:
     """Unknown schedule value raises."""
     with pytest.raises(ValidationError):
-        AccelerationConfigSchema(acceleration_schedule="bizarre_schedule")
+        AccelerationConfigSchema(schedule_type="bizarre_schedule")
 
 
 # ---------------------------------------------------------------------------
@@ -307,9 +307,26 @@ def test_adaptive_budget_rejects_unknown_value_and_rate_must_be_positive() -> No
         AdaptiveAccelerationConfig(mask_learning_rate=0.0)
 
 
-def test_acceleration_schedule_rejects_log() -> None:
-    with pytest.raises(ValidationError, match="log is applied to physical endpoints"):
-        AccelerationConfigSchema(acceleration_schedule="log")
+@pytest.mark.parametrize("value", ["linear", "log"])
+def test_the_retired_acceleration_schedule_is_refused_with_its_replacement(value) -> None:
+    """Planted violation: the unread spelling raises naming schedule_type, for any value."""
+    with pytest.raises(ValidationError, match=r"undersampling\.schedule_type"):
+        AccelerationConfigSchema(acceleration_schedule=value)
+
+
+def test_the_retired_spelling_is_refused_under_the_canonical_block() -> None:
+    """The retired leaf is refused under `undersampling:`."""
+    from spectramr.config.settings import TrainingSettings
+
+    with pytest.raises(ValidationError, match=r"undersampling\.acceleration_schedule"):
+        TrainingSettings.settings_from_dict(
+            {
+                "model": {"model_type": "unet"},
+                "data": {},
+                "logging": {},
+                "undersampling": {"acceleration_schedule": "linear"},
+            }
+        )
 
 
 def test_schedule_type_rejects_log() -> None:
@@ -322,3 +339,13 @@ def test_sampling_pattern_is_the_one_loader_mask_key() -> None:
     assert "mask_type" not in AccelerationConfigSchema.model_fields
     assert AccelerationConfigSchema().sampling_pattern is None
     assert AccelerationConfigSchema(sampling_pattern="sle_kappa").sampling_pattern == "sle_kappa"
+
+
+def test_a_run_snapshot_that_declared_it_rebuilds_without_it() -> None:
+    """The value never reached the resolver, so a snapshot drops it instead of moving it."""
+    from spectramr.config.schemas.removals import strip_removed_keys
+
+    doc = {"undersampling": {"acceleration_schedule": "linear", "schedule_type": "step"}}
+    stripped, dropped = strip_removed_keys(doc)
+    assert stripped == {"undersampling": {"schedule_type": "step"}}
+    assert [r.legacy for r in dropped] == ["undersampling.acceleration_schedule"]

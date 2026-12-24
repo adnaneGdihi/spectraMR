@@ -6,7 +6,6 @@ schema-driven strategy factory for the v5+/Phase-2 architecture.
 
 from __future__ import annotations
 
-from .state import TrainingState
 from .strategies import (
     BaseTrainingStrategy,
     DiffusionTrainingStrategy,
@@ -32,7 +31,6 @@ __all__ = [
     "GANTrainingStrategy",
     "MAEPretrainingStrategy",
     "ReconstructionTrainingStrategy",
-    "TrainingState",
     "TrainingStrategyFactory",
     "VAETrainingStrategy",
     "VQVAETrainingStrategy",

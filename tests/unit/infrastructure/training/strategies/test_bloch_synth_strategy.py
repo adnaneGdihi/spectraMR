@@ -24,6 +24,7 @@ from spectramr.models.losses.bloch_synth_losses import (
     DispersionPriorLoss,
 )
 from spectramr.models.losses.dice_anatomy_loss import SegmentationDiceLoss
+from tests.utils.weight_table_stub import weight_table
 
 
 def test_intensity_soft_segmenter_shape() -> None:
@@ -46,6 +47,7 @@ def _make_strategy(seg_weight: float = 0.05) -> BlochSynthesisStrategy:
     s._seg_loss = SegmentationDiceLoss(require_segmenter=True)
     s.last_dispersion_beta = None
     s.loop_state = LoopState()
+    s._loss_weight_table = weight_table({"l1": 1.0})  # the inline paired term
     gen = RelaxometryEncoder(in_channels=3)
     s.env = SimpleNamespace(generator=gen, losses={})
     s.config = SimpleNamespace(
@@ -158,3 +160,42 @@ def test_seg_consistency_alias_does_not_canonicalise_to_the_registered_name() ->
     from spectramr.models.losses.weights import canonical_loss_name
 
     assert canonical_loss_name("seg_consistency") != canonical_loss_name("segmentation_dice")
+
+
+def test_paired_l1_follows_its_declared_weight() -> None:
+    from tests.utils.weight_table_stub import weight_table
+
+    s = _make_strategy(seg_weight=0.0)
+    batch = _batch()
+    s._loss_weight_table = weight_table({"l1": 1.0})
+    one = s._compute_losses_impl(input_batch=batch)
+    s._loss_weight_table = weight_table({"l1": 3.0})
+    three = s._compute_losses_impl(input_batch=batch)
+    gap = float(three["loss_total"] - one["loss_total"])
+    assert gap == pytest.approx(2.0 * float(one["loss_paired"]), rel=1e-4)
+
+
+def _seg_for(entry_kwargs: dict, segmenter: object | None = object()):
+    from spectramr.config.schemas.loss import LossComponentConfig, LossConfigSchema
+
+    s = object.__new__(BlochSynthesisStrategy)
+    s.device = torch.device("cpu")
+    s._segmenter = segmenter
+    entry = LossComponentConfig(name="segmentation_dice", weight=0.5, kwargs=entry_kwargs)
+    s.config = SimpleNamespace(
+        losses=LossConfigSchema(policy={"output_domain": "image"}, image_losses=[entry])
+    )
+    return s._build_seg_loss()
+
+
+def test_segmentation_dice_entry_kwargs_reach_the_built_loss() -> None:
+    assert "segmentation_dice" in BlochSynthesisStrategy.routed_loss_kwargs
+    built = _seg_for({"smooth": 1e-2, "ignore_background": False})
+    assert (built.smooth, built.ignore_background) == (1e-2, False)
+    assert _seg_for({}).require_segmenter is True
+    assert _seg_for({}, segmenter=None).require_segmenter is False
+
+
+def test_segmentation_dice_entry_cannot_override_require_segmenter() -> None:
+    with pytest.raises(Exception, match="require_segmenter"):
+        _seg_for({"require_segmenter": False})

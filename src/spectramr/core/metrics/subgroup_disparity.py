@@ -117,7 +117,7 @@ def _worst_group_gap(scores: list[float], labels: list[Any] | None) -> float:
     return float(max(means) - min(means))
 
 
-@register_metric("subgroup_psnr_disparity", aliases=["psnr_disparity", "worst_group_psnr_gap"])
+@register_metric("subgroup_psnr_disparity")
 class SubgroupPSNRDisparity:
     """Worst-group PSNR gap across subgroups (lower is fairer).
 
@@ -129,9 +129,7 @@ class SubgroupPSNRDisparity:
     def name(self) -> str:
         return "subgroup_psnr_disparity"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(
         self,
@@ -145,7 +143,7 @@ class SubgroupPSNRDisparity:
         return _worst_group_gap(scores, labels)
 
 
-@register_metric("subgroup_ssim_gap", aliases=["ssim_disparity", "worst_group_ssim_gap"])
+@register_metric("subgroup_ssim_gap")
 class SubgroupSSIMGap:
     """Worst-group SSIM gap across subgroups (lower is fairer).
 
@@ -163,9 +161,7 @@ class SubgroupSSIMGap:
     def name(self) -> str:
         return "subgroup_ssim_gap"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(
         self,

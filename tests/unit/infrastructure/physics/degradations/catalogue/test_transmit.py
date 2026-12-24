@@ -15,7 +15,11 @@ from spectramr.infrastructure.physics.degradations import (
     Realisation,
     apply_degradation,
 )
+from spectramr.infrastructure.physics.degradations.catalogue.motion_timing import (
+    run_as_volume,
+)
 from spectramr.infrastructure.physics.degradations.catalogue.transmit import (
+    b1_transmit_volume,
     centre_bright_shape,
     dielectric_kappa,
     rf_wavelength_mm,
@@ -136,7 +140,7 @@ def test_map_peak_is_the_declared_one_and_centre_bright():
 
 def test_realised_kappa_is_the_calibrated_declared_map():
     x = torch.ones((1, 1, 32, 32), dtype=torch.complex64)
-    out = _apply(B1, x, 0.5, sequence="gre", fa_deg=90.0)
+    out = run_as_volume(b1_transmit_volume, x, 0.5, 2, sequence="gre", fa_deg=90.0)
     s_map = centre_bright_shape(1, (1, 32, 32), None, seed=2, device=torch.device("cpu"))[:, :, 0]
     full = 1.0 + 0.4 * s_map
     kappa = 1.0 + 0.5 * (full / full.mean() - 1.0)

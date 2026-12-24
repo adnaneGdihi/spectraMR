@@ -27,12 +27,14 @@ from __future__ import annotations
 import torch
 from torch import Tensor
 
+from spectramr.core.metrics.batch_memo import memo
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
 
 __all__ = [
     "as_complex_coils",
     "as_interleaved",
     "coil_images",
+    "coil_support",
     "null_space_energy",
     "project_kspace_onto_manifold",
     "project_onto_manifold",
@@ -101,7 +103,11 @@ def require_complex_maps(maps: Tensor | None, like: Tensor, *, metric: str) -> T
 
 
 def unit_maps(maps: Tensor, eps: float = 1e-6) -> tuple[Tensor, Tensor]:
-    """``(s_hat, ||s||^2)``: unit maps, exactly zero where the map vanishes."""
+    """``(s_hat, ||s||^2)``: unit maps, exactly zero where the map vanishes; read-only."""
+    return memo(f"unit_maps:{eps}", lambda: _unit_maps_of(maps, eps), maps)
+
+
+def _unit_maps_of(maps: Tensor, eps: float) -> tuple[Tensor, Tensor]:
     norm2 = (maps.real.square() + maps.imag.square()).sum(1, keepdim=True)
     # Clamp before the root so the discarded branch of `where` stays finite.
     unit = maps / norm2.clamp(min=eps * eps).sqrt()
@@ -134,6 +140,15 @@ def project_kspace_onto_manifold(kspace: Tensor, maps: Tensor, eps: float = 1e-6
     require_complex_maps(maps, images, metric="coil_manifold_projection")
     projected = fft2c(project_onto_manifold(images, maps, eps))
     return projected if torch.is_complex(kspace) else as_interleaved(projected)
+
+
+def coil_support(maps: Tensor) -> Tensor:
+    """``sum ||s||^2`` over the batch as a 0-dim tensor: exactly 0 when no pixel has a map.
+
+    It is the weight total ``weighted_mean`` divides by, so ``== 0`` marks the slices on
+    which every map-weighted metric is undefined; a NaN map gives NaN, which is not that case.
+    """
+    return (maps.real.square() + maps.imag.square()).sum()
 
 
 def weighted_mean(values: Tensor, weights: Tensor) -> Tensor:

@@ -7,6 +7,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from spectramr.config.schemas.loss import LossConfigSchema
+from spectramr.domain.exceptions import ConfigurationError
+from spectramr.config.schemas.training.calibrated_qmap import CalibratedQMapConfigSchema
 from spectramr.infrastructure.training.strategies.calibrated_qmap_strategy import (
     CalibratedQMapStrategy,
 )
@@ -36,15 +39,20 @@ def _batch(b: int = 2) -> dict:
 
 
 def _strategy(
-    mode: str = "calibrated", gains: dict | None = None, model=None, **extra
+    mode: str = "calibrated", gains: dict | None = None, model=None, losses=None, **extra
 ) -> CalibratedQMapStrategy:
+    """The strategy configured from ``training.calibrated_qmap``."""
     s = CalibratedQMapStrategy.__new__(CalibratedQMapStrategy)
     s.device = torch.device("cpu")
     model = model or BlochParameterBottleneckGenerator(in_channels=3, base_channels=8)
-    mk = {"gain_mode": mode, **extra}
+    block = {"gain_mode": mode, **extra}
     if gains is not None:
-        mk["series_gain"] = gains
-    s.config = SimpleNamespace(model=SimpleNamespace(model_kwargs=mk))
+        block["series_gain"] = gains
+    s.config = SimpleNamespace(
+        model=SimpleNamespace(model_kwargs={}),
+        losses=losses or LossConfigSchema(),
+        training=SimpleNamespace(calibrated_qmap=CalibratedQMapConfigSchema(**block)),
+    )
     s.env = SimpleNamespace(generator=model, opt_g=torch.optim.Adam(model.parameters()))
     s._configure_calibrated_qmap()
     return s
@@ -259,7 +267,7 @@ def _unrolled():
     from spectramr.models.generators.unrolled_tissue_net import UnrolledTissueNet
 
     torch.manual_seed(0)
-    return UnrolledTissueNet(base_channels=8, iterations=2)
+    return UnrolledTissueNet(base_channels=8, num_cascades=2)
 
 
 def test_the_unrolled_net_trains_through_the_strategy_with_dropout() -> None:
@@ -407,7 +415,7 @@ def test_the_physics_free_control_trains_and_validates_without_maps() -> None:
 def test_the_strategy_declares_that_it_owns_its_objective() -> None:
     # The q-map arms declare no losses: block, since the gain-calibrated render loss is
     # built here. Without the declaration the loss builder refused every q-map arm at
-    # build time (sabine job 17889904, B2 and C1).
+    # build time (cluster job 17889904, B2 and C1).
     from spectramr.infrastructure.training.strategies.loss_folding import (
         declares_inline_objective,
     )
@@ -430,3 +438,43 @@ def test_the_multi_param_mapping_model_is_fitted_through_the_render() -> None:
     head = s.env.generator.head.t1_head.weight
     assert torch.isfinite(out["g_total_loss"]) and head.grad is not None
     assert head.grad.abs().sum() > 0
+
+
+def test_a_training_batch_with_another_protocol_raises() -> None:
+    s, batch = _strategy(gains=_GAINS), _batch()
+    s._compute_losses_impl(batch["input"], batch["target"], epoch=0, batch=batch)
+    other = _batch()
+    other["acq_tr"] = torch.tensor([[600.0, 5500.0, 7500.0]] * 2)
+    with pytest.raises(ValueError, match="differs from training"):
+        s._compute_losses_impl(other["input"], other["target"], epoch=1, batch=other)
+
+
+def test_the_strategy_reads_no_model_kwargs_and_never_none() -> None:
+    """The strategy consumes no model_kwargs key itself, so none is refused in its name."""
+    assert CalibratedQMapStrategy.reads_model_kwargs == frozenset()
+
+
+def _listed(kwargs: dict) -> LossConfigSchema:
+    return LossConfigSchema(
+        policy={"output_domain": "image"},
+        image_losses=[{"name": "calibrated_gain_bloch", "weight": 1.0, "kwargs": kwargs}],
+    )
+
+
+def test_a_listed_entry_without_kwargs_builds_the_loss_as_before() -> None:
+    assert _strategy("projected", losses=_listed({}))._loss.gain_mode == "projected"
+    assert _strategy("projected")._loss.gain_mode == "projected"
+
+
+def test_a_kwarg_the_strategy_fixes_raises() -> None:
+    with pytest.raises(ConfigurationError, match="fixed by the strategy"):
+        _strategy("projected", losses=_listed({"gain_mode": "calibrated"}))
+
+
+def test_an_unknown_kwarg_raises() -> None:
+    with pytest.raises(ConfigurationError, match="cannot consume"):
+        _strategy("projected", losses=_listed({"bogus": 1}))
+
+
+def test_the_stamp_names_the_fixed_kwarg() -> None:
+    assert "gain_mode" in CalibratedQMapStrategy.fixed_loss_kwargs["calibrated_gain_bloch"]

@@ -21,7 +21,6 @@ def _on_manifold(proj: BlochManifoldProjector, b: int = 1, hw: int = 4) -> torch
 
 def test_metric_registered_and_alias():
     assert MetricsRegistry.is_registered("bloch_manifold_residual")
-    assert MetricsRegistry.is_registered("manifold_residual_l2")
 
 
 def test_metric_contract_properties():

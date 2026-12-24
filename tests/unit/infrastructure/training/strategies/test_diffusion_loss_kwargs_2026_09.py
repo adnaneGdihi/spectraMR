@@ -27,12 +27,17 @@ from pathlib import Path
 import pytest
 
 from spectramr.core.coil_map_names import COIL_MAP_ALIASES, coil_map_kwargs_for
-from spectramr.infrastructure.training.strategies import diffusion as _diffusion_module
+from spectramr.infrastructure.training.strategies.diffusion import losses_terms as _training_bag
+from spectramr.infrastructure.training.strategies.diffusion import metrics_loss as _validation_bag
 
 
 @pytest.fixture(scope="module")
 def tree() -> ast.Module:
-    return ast.parse(Path(inspect.getsourcefile(_diffusion_module)).read_text())
+    """The two modules of the split package that build the training and validation bags."""
+    body: list[ast.stmt] = []
+    for module in (_training_bag, _validation_bag):
+        body += ast.parse(Path(inspect.getsourcefile(module)).read_text()).body
+    return ast.Module(body=body, type_ignores=[])
 
 
 def _training_compute_call(tree: ast.Module) -> ast.Call:
@@ -74,7 +79,8 @@ class TestBothSitesSupplyWhatOnlyTheyKnow:
     training path, a hand-written dict on the validation path. A key added to one
     and not the other gives a term that trains and then raises in validation."""
 
-    @pytest.mark.parametrize("key", ["mask"])
+    # ``timesteps``: ``ring_rung_normalized_l1`` raises without its rung index.
+    @pytest.mark.parametrize("key", ["mask", "timesteps"])
     def test_both_bags_carry_it(self, tree, key) -> None:
         training = {kw.arg for kw in _training_compute_call(tree).keywords}
         assert key in training, f"the training loss kwargs drop {key!r}"

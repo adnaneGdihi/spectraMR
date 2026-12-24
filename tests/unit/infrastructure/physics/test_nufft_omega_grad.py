@@ -6,17 +6,19 @@ import math
 from types import SimpleNamespace
 
 import pytest
+from tests.utils.tkbn_oracle import tkbn_backend  # noqa: F401
 import torch
 
-from spectramr.infrastructure.physics.implementations.nufft_operator import (
-    TORCHKBNUFFT_AVAILABLE,
-    NUFFTOperator,
-)
+from spectramr.infrastructure.physics.implementations.nufft_operator import NUFFTOperator
 from spectramr.infrastructure.physics.nufft_omega_grad import (
     _centred_coords,
     nufft_adjoint_omega,
     nufft_forward_omega,
 )
+from tests.utils.tkbn_oracle import require_tkbn
+
+pytestmark = pytest.mark.usefixtures("tkbn_backend")
+
 
 H = W = 8
 N = 16
@@ -35,7 +37,7 @@ def _exact_ops():
         phase = torch.exp(-1j * (w.T @ r))
         return torch.einsum("bcm,mn->bcn", y, phase.conj()).reshape(*y.shape[:2], H, W)
 
-    return SimpleNamespace(nufft_obj=fwd, adj_nufft_obj=adj)
+    return SimpleNamespace(forward_at=fwd, adjoint_at=adj)
 
 
 def _inputs(seed: int = 0):
@@ -60,14 +62,18 @@ def test_adjoint_gradient_wrt_omega_matches_the_exact_ndft_gradcheck():
     )
 
 
-@pytest.mark.skipif(not TORCHKBNUFFT_AVAILABLE, reason="torchkbnufft not installed")
-def test_torchkbnufft_omega_gradient_agrees_with_the_exact_one():
+@pytest.mark.parametrize(
+    "backend", [pytest.param("torchkbnufft", marks=pytest.mark.differential), "native"]
+)
+def test_the_operator_omega_gradient_agrees_with_the_exact_one(backend):
     """The real operator's ω-gradient is within interpolation error of the exact one."""
+    if backend == "torchkbnufft":
+        require_tkbn()
+    else:
+        pytest.importorskip("spectramr_io")
     x, _, w = _inputs(seed=1)
     x = x.detach().requires_grad_(True)
-    op = NUFFTOperator(traj=torch.zeros(2, N), im_size=(H, W))
-    op.nufft_obj.to(DT)
-    op.adj_nufft_obj.to(DT)
+    op = NUFFTOperator(traj=torch.zeros(2, N), im_size=(H, W), backend=backend)
 
     def omega_grad(ops):
         ww = w.detach().clone().requires_grad_(True)

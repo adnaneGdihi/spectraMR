@@ -9,6 +9,7 @@ Implements the physics-driven loop:
 4. Compute loss on final image
 """
 
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
@@ -18,6 +19,7 @@ from spectramr.infrastructure.training.strategies.diffusion import DiffusionTrai
 from spectramr.models.losses.physics_informed_integration_loss import (
     PhysicsInformedLoss,
 )
+from spectramr.models.losses.static_weight import static_loss_weight
 
 
 class PaDNetTrainingStrategy(DiffusionTrainingStrategy):
@@ -134,6 +136,8 @@ class PaDNetTrainingStrategy(DiffusionTrainingStrategy):
         - Knoll et al. (2020): Physics-Based Deep Learning
     """
 
+    capabilities = replace(DiffusionTrainingStrategy.capabilities, paradigm="padnet")
+
     #: Loss ownership (issue #1918). The physics loss module returns l2_image, an image-space L2 against the
     #: target -- declared inline so the fold does not count it twice. Nothing
     #: else from losses.image_losses reaches the objective: the hook returns the
@@ -156,19 +160,13 @@ class PaDNetTrainingStrategy(DiffusionTrainingStrategy):
         env=None,
         **kwargs: Any,
     ) -> None:
-        """__init__.
-
-        Args:
-            env (Any): Description.
-        """
         super().__init__(env=env, **kwargs)
 
-        # Initialize Physics Loss — SSOT: read from config.losses.reconstruction
-        recon_cfg = self.config.losses.reconstruction
+        # Initialize Physics Loss — SSOT: the loss-weight table
         self.physics_loss = PhysicsInformedLoss(
-            lambda_l2=recon_cfg.lambda_padnet_l2,
-            lambda_dc=recon_cfg.lambda_padnet_dc,
-            lambda_reg=recon_cfg.lambda_padnet_reg,
+            lambda_l2=static_loss_weight(self._weight_table, "lambda_padnet_l2"),
+            lambda_dc=static_loss_weight(self._weight_table, "lambda_padnet_dc"),
+            lambda_reg=static_loss_weight(self._weight_table, "lambda_padnet_reg"),
         )
 
     def _compute_losses_impl(
@@ -222,36 +220,11 @@ class PaDNetTrainingStrategy(DiffusionTrainingStrategy):
         if isinstance(te, (float, int)):
             te = torch.full((batch_size,), float(te), device=input_batch.device)
 
-        # 2. Generate q-maps
-        # We use the model to predict q-maps.
-        # Since we are training, we might want to use the "Diffusion" aspect.
-        # But without GT q-maps, we can't do noise prediction training easily.
-        # We'll use the model as a stochastic generator:
-        # q_maps = model.generate(condition, params)
-        # But `generate` does full sampling. We want a differentiable path.
-        # We'll assume the model has a method `predict_q_maps_from_noise` or similar,
-        # or we manually run the UNet with t=0 (or random t) and interpret output as q-maps.
-
-        # For this implementation, we'll assume PaDNet has been updated to support
-        # a direct "one-shot" prediction or we use `forward_diffusion` with a specific setup.
-
-        # Let's try to use `forward_diffusion` to predict noise, then subtract it?
-        # No, that requires knowing x_0 (q-maps).
-
-        # We will assume the model can be called to produce q-maps directly
-        # or we use a helper method we will add to PaDNet.
-        # Let's assume we added `predict_q_maps(condition)` to PaDNet.
-        # If not, we'll use `generate` but we need gradients.
-        # `generate` in my previous implementation had a placeholder.
-
-        # Let's call a method `predict_q_maps` which we will implement/ensure exists.
+        # 2. One-shot q-maps: no ground-truth maps exist, so only the Bloch loss trains them.
         generator = self.inner_for_call(self.env.generator, "generator.predict_q_maps")
         if hasattr(generator, "predict_q_maps"):
             q_maps = generator.predict_q_maps(input_batch)
         else:
-            # Fallback: Try to use encoder + diffusion UNet with t=0
-            # This is a hack if the method doesn't exist.
-            # We really should update PaDNet.
             raise NotImplementedError("PaDNet must implement predict_q_maps for this strategy.")
 
         # 3. Bloch Simulation
@@ -285,7 +258,7 @@ class PaDNetTrainingStrategy(DiffusionTrainingStrategy):
 
         # Magnitude
         # signal is [B, H, W, 2], need [B, 2, H, W] for SSOT
-        from spectramr.data.transforms.normalization import compute_magnitude
+        from spectramr.data.normalization.image_math import compute_magnitude
 
         signal_permuted = signal.permute(0, 3, 1, 2)
         pred_image = compute_magnitude(signal_permuted).unsqueeze(1)  # [B, 1, H, W]
@@ -303,14 +276,8 @@ class PaDNetTrainingStrategy(DiffusionTrainingStrategy):
         # Physics Loss (L2 + Reg)
         loss_dict = self.physics_loss(pred_image, target)
 
-        # Map to strategy output
-        # CRITICAL FIX: Ensure fallback tensor has proper device
-        reg_loss = loss_dict.get("regularization")
-        if reg_loss is None:
-            reg_loss = torch.tensor(0.0, device=pred_image.device)
-
         return {
             "g_total_loss": loss_dict["total"],
             "g_loss_mse": loss_dict["l2_image"],
-            "g_loss_reg": reg_loss,
+            "g_loss_reg": loss_dict["regularization"],
         }

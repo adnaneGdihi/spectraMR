@@ -31,7 +31,7 @@ def _run_main(monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> int:
     so we don't silently swallow real bugs."""
     monkeypatch.setattr("sys.argv", argv)
     try:
-        cli_app.main()
+        returned = cli_app.main()
     except SystemExit as e:
         # argparse stuffs the exit code into ``code``. It may be an
         # int, ``None`` (== success), or a string for some error
@@ -42,9 +42,8 @@ def _run_main(monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> int:
             return e.code
         # String code → treat as failure.
         return 1
-    # If main() returned without raising it must have completed —
-    # convert that to 0.
-    return 0
+    # ``main`` returns the handler's code and the console script passes it to ``sys.exit``.
+    return int(returned or 0)
 
 
 # ── Top-level parser ───────────────────────────────────────────────
@@ -268,32 +267,8 @@ class TestHPOSubcommand:
         rc = _run_main(monkeypatch, ["spectramr", "hpo"])
         assert rc == 2
 
-    def test_hpo_invalid_sampler_exits_two(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        rc = _run_main(
-            monkeypatch,
-            [
-                "spectramr", "hpo",
-                "--config", "/tmp/c.yaml",
-                "--model-type", "unet",
-                "--sampler", "definitely_not_a_sampler",
-            ],
-        )
-        assert rc == 2
-
-    def test_hpo_invalid_pruner_exits_two(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        rc = _run_main(
-            monkeypatch,
-            [
-                "spectramr", "hpo",
-                "--config", "/tmp/c.yaml",
-                "--model-type", "unet",
-                "--pruner", "garbage",
-            ],
-        )
+    def test_hpo_old_config_flags_exit_two(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rc = _run_main(monkeypatch, ["spectramr", "hpo", "s.hpo.yaml", "--config", "/tmp/c.yaml"])
         assert rc == 2
 
 

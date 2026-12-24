@@ -11,7 +11,7 @@ Rationale (supersedes the 2026-05-14 CPU-canonical decision):
   image (not the FourierBridge's synthetic stand-ins), which adds real
   linear-algebra (SVD, SENSE combine) to the hot path.
 - ``--device`` defaults to ``auto`` (CUDA when available, else CPU) on every
-  CLI, resolved by ``spectramr.cli.app._resolve_device``. The pipeline stays
+  CLI, resolved by ``spectramr.cli.commands._shared._resolve_device``. The pipeline stays
   FP32 throughout (bf16 remains opt-in).
 - The SLURM templates request one GPU (``--gres=gpu:1``) and pass
   ``--device cuda``.
@@ -86,7 +86,9 @@ def test_cli_resolves_device_via_shared_helper() -> None:
         )
 
 
-def test_resolve_device_prefers_cuda_and_refuses_to_guess_cpu() -> None:
+def test_resolve_device_prefers_cuda_and_refuses_to_guess_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """``_resolve_device('auto')`` picks CUDA, or raises — never CPU silently.
 
     The second half of the old assertion ("CPU otherwise") is the behaviour
@@ -95,9 +97,11 @@ def test_resolve_device_prefers_cuda_and_refuses_to_guess_cpu() -> None:
     the line at the bottom — not by ``auto`` giving up.
     """
     torch = pytest.importorskip("torch")
-    from spectramr.cli.app import _resolve_device
+    from spectramr.cli.commands._shared import _resolve_device
     from spectramr.core.compute_device import AcceleratorRequiredError
 
+    # The CPU test array exports FORCE_CPU=true, the sanctioned opt-in this test refuses.
+    monkeypatch.delenv("FORCE_CPU", raising=False)
     if torch.cuda.is_available():
         assert _resolve_device("auto").type == "cuda"
     else:
@@ -233,57 +237,72 @@ def test_synthetic_sweep_severity_is_monotone_on_cpu() -> None:
     assert errs[-1] > errs[0] * 1.5, f"sweep barely moves: {errs}"
 
 
-def test_synthetic_branch_leaves_no_variable_unbound() -> None:
-    """The bug the device fix uncovered.
-
-    ``clean_refs`` and ``axis_populations`` were initialised only inside the
-    real-data arm of ``if args.synthetic: ... else: ...``, but the per-axis
-    distributional block that reads them sits OUTSIDE the branch. Under
-    ``--synthetic`` the names were therefore unbound, and the run died with
-    ``UnboundLocalError`` immediately after the sweep -- with the metric
-    evaluation already paid for and nothing written to disk.
-
-    It stayed hidden because #379 crashed the synthetic path earlier, at the
-    first axis: one bug was standing in front of the other.
-
-    Asserted structurally rather than by running the pipeline (a full sweep is
-    minutes of GPU): every name the post-branch code reads must be assigned at
-    the function's top level BEFORE the branch, so both arms bind it.
-    """
+def _one_arm_names_read_after(source: str, func: str) -> dict[str, int]:
+    """Names bound in only one arm of ``if args.synthetic`` and read after it, with the line."""
     import ast
 
-    path = require_repo_file("scripts/sim2rank/sim2rank.py")
-    tree = ast.parse(path.read_text())
     fn = next(
-        n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "run_sim2rank"
+        n for n in ast.walk(ast.parse(source)) if isinstance(n, ast.FunctionDef) and n.name == func
     )
-
     branch = next(
         (
             n
             for n in fn.body
             if isinstance(n, ast.If)
-            and any(
-                isinstance(d, ast.Attribute) and d.attr == "synthetic" for d in ast.walk(n.test)
-            )
+            and any(isinstance(d, ast.Attribute) and d.attr == "synthetic" for d in ast.walk(n.test))
         ),
         None,
     )
     assert branch is not None, "the --synthetic branch moved; update this guard"
 
-    bound_before: set[str] = set()
-    for stmt in fn.body:
-        if stmt is branch:
-            break
-        for node in ast.walk(stmt):
-            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
-                bound_before.add(node.id)
-            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-                bound_before.add(node.target.id)
+    def stores(stmts: list[ast.stmt]) -> set[str]:
+        return {
+            n.id
+            for s in stmts
+            for n in ast.walk(s)
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
+        }
 
-    for name in ("clean_refs", "axis_populations"):
-        assert name in bound_before, (
-            f"{name!r} is not bound before the `if args.synthetic` branch. If only "
-            "the real-data arm assigns it, --synthetic raises UnboundLocalError at "
-            "the first read after the branch."
-        )
+    at = fn.body.index(branch)
+    bound_before = stores(fn.body[:at]) | {a.arg for a in fn.args.args}
+    one_arm = (stores(branch.body) ^ stores(branch.orelse)) - bound_before
+    unbound: dict[str, int] = {}
+    rebound: set[str] = set()
+    for stmt in fn.body[at + 1 :]:
+        loads = {
+            n.id for n in ast.walk(stmt) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+        }
+        for name in sorted((loads & one_arm) - rebound):
+            unbound.setdefault(name, stmt.lineno)
+        rebound |= stores([stmt])
+    return unbound
+
+
+def test_synthetic_branch_leaves_no_variable_unbound() -> None:
+    """A name only one arm of ``if args.synthetic`` binds must not be read after the branch.
+
+    ``clean_refs`` and ``axis_populations`` were once assigned only in the real-data
+    arm and read after it, so ``--synthetic`` died with ``UnboundLocalError`` after the
+    sweep had been paid for. Checked structurally: a full sweep is minutes of GPU.
+    """
+    path = require_repo_file("scripts/sim2rank/sim2rank.py")
+    unbound = _one_arm_names_read_after(path.read_text(), "run_sim2rank")
+    assert not unbound, (
+        f"bound in one arm of `if args.synthetic` only, then read after it: {unbound}. "
+        "The other arm raises UnboundLocalError at that line."
+    )
+
+
+def test_the_unbound_name_guard_fires_on_a_planted_violation() -> None:
+    planted = (
+        "def run(args):\n"
+        "    both = 0\n"
+        "    if args.synthetic:\n"
+        "        only_synth = 1\n"
+        "    else:\n"
+        "        refs = [1]\n"
+        "        fixed = 2\n"
+        "    fixed = 3\n"
+        "    return both, refs, fixed\n"
+    )
+    assert _one_arm_names_read_after(planted, "run") == {"refs": 9}

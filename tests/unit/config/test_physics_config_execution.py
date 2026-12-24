@@ -30,7 +30,12 @@ SCHEMA_ONLY = "schema_only"  # Field is defined but no builder reads it
 
 PHYSICS_SUB_CONFIG_INVENTORY = [
     # (field_name, enable_attr, status, consumer_location)
-    ("data_consistency", "enabled", CONSUMED, "PhysicsBuilder or strategies"),
+    (
+        "data_consistency",
+        "enabled",
+        CONSUMED,
+        "BaseTrainingStrategy._refuse_unconsumed_data_consistency",
+    ),
     (
         "coil_sensitivity",
         "enable_estimation",
@@ -44,24 +49,6 @@ PHYSICS_SUB_CONFIG_INVENTORY = [
         "enable_wavelets",
         SCHEMA_ONLY,
         "No builder reads enable_wavelets",
-    ),
-    (
-        "iterative_refinement",
-        "enabled",
-        SCHEMA_ONLY,
-        "IterativeRefinementConfig not consumed",
-    ),
-    (
-        "phase_correction",
-        "enable_phase_estimation",
-        SCHEMA_ONLY,
-        "PhaseCorrectionConfig not consumed",
-    ),
-    (
-        "b0_correction",
-        "enable_b0_correction",
-        SCHEMA_ONLY,
-        "B0CorrectionConfig not consumed",
     ),
     (
         "b0_simulation",
@@ -151,9 +138,6 @@ class TestSchemaOnlySubConfigsAreTracked:
     KNOWN_SCHEMA_ONLY = {
         "regularization.enable_tv",
         "regularization.enable_wavelets",
-        "iterative_refinement.enabled",
-        "phase_correction.enable_phase_estimation",
-        "b0_correction.enable_b0_correction",
         "b0_simulation.enabled",
         "motion_correction.enable_motion_correction",
         "compressed_sensing.enabled",
@@ -192,7 +176,7 @@ class TestSchemaOnlySubConfigsAreTracked:
 
 
 # ---------------------------------------------------------------------------
-# 3. DataConsistencyConfig fields are accessed by PhysicsBuilder
+# 3. DataConsistencyConfig fields are declared on the schema
 # ---------------------------------------------------------------------------
 
 
@@ -230,12 +214,12 @@ class TestDataConsistencyFieldConsumption:
 
 
 # ---------------------------------------------------------------------------
-# 4. PhysicsBuilder can be constructed from a config with physics enabled
+# 4. A physics-enabled config exposes its nested fields
 # ---------------------------------------------------------------------------
 
 
-class TestPhysicsBuilderConstruction:
-    """PhysicsBuilder must not crash when given a physics-enabled config."""
+class TestPhysicsSettingsConstruction:
+    """A ``TrainingSettings`` built with a physics block exposes it nested."""
 
     def _make_settings_with_physics(self, dc_enabled: bool = False):
         from spectramr.config.schemas.data import DataConfigSchema
@@ -259,15 +243,6 @@ class TestPhysicsBuilderConstruction:
                 data_consistency=DataConsistencyConfig(enabled=dc_enabled)
             ),
         )
-
-    def test_physics_builder_with_dc_disabled(self):
-        """PhysicsBuilder should init without error when DC is disabled."""
-        pytest.importorskip("spectramr.infrastructure.training.builders.physics_builder")
-        from spectramr.infrastructure.training.builders.physics_builder import PhysicsBuilder
-
-        settings = self._make_settings_with_physics(dc_enabled=False)
-        builder = PhysicsBuilder(config=settings, device="cpu")
-        assert builder is not None
 
     def test_physics_config_fields_accessible_via_settings(self):
         """Nested physics fields must be accessible via settings.physics.*."""

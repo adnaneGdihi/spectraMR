@@ -40,14 +40,6 @@ class SensitivityINR(nn.Module):
         num_layers: int = 4,
         num_frequencies: int = 64,
     ):
-        """__init__.
-
-        Args:
-            num_coils (int): Description.
-            hidden_dim (int): Description.
-            num_layers (int): Description.
-            num_frequencies (int): Description.
-        """
         super().__init__()
 
         self.num_coils = num_coils
@@ -88,20 +80,7 @@ class SensitivityINR(nn.Module):
             coords: [N, 2] or [B, N, 2] spatial coordinates
 
         Returns:
-            [N, num_coils, 2] or [B, N, num_coils, 2] complex sensitivities
-
-        forward method for SensitivityINR.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            coords (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            [N, num_coils, 2] or [B, N, num_coils, 2] complex sensitivities"""
         if coords.dim() == 3:
             B, N, _ = coords.shape
             coords_flat = coords.view(-1, 2)
@@ -134,14 +113,6 @@ class ImageINR(nn.Module):
         num_layers: int = 5,
         omega_0: float = 30.0,
     ):
-        """__init__.
-
-        Args:
-            out_channels (int): Description.
-            hidden_dim (int): Description.
-            num_layers (int): Description.
-            omega_0 (float): Description.
-        """
         super().__init__()
 
         self.omega_0 = omega_0
@@ -173,20 +144,7 @@ class ImageINR(nn.Module):
             coords: [N, 2] or [B, N, 2] spatial coordinates
 
         Returns:
-            [N, 2] or [B, N, 2] complex image values
-
-        forward method for ImageINR.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            coords (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            [N, 2] or [B, N, 2] complex image values"""
         batch_mode = coords.dim() == 3
         if batch_mode:
             B, N, _ = coords.shape
@@ -228,18 +186,7 @@ class INRCRISTALGenerator(nn.Module, IGenerator):
         hidden_dim: int = 256,
         num_image_layers: int = 5,
         num_sens_layers: int = 4,
-        **kwargs,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            num_coils (int): Description.
-            hidden_dim (int): Description.
-            num_image_layers (int): Description.
-            num_sens_layers (int): Description.
-        """
         super().__init__()
 
         self.in_channels = in_channels
@@ -321,21 +268,7 @@ class INRCRISTALGenerator(nn.Module, IGenerator):
             return_sens: Whether to return sensitivity maps
 
         Returns:
-            [B, C_out, H, W] reconstructed image
-
-        forward method for INRCRISTALGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            return_sens (bool): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            [B, C_out, H, W] reconstructed image"""
         B, C, H, W = x.shape
         device = x.device
 
@@ -353,41 +286,17 @@ class INRCRISTALGenerator(nn.Module, IGenerator):
         return out
 
     def generate(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
-        """generate.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         return self.forward(x)
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "INRCRISTALGenerator"
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         B, C, H, W = input_shape
         return (B, self.out_channels, H, W)
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return sum(p.numel() for p in self.parameters())
 
     def fit_kspace(

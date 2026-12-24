@@ -175,10 +175,11 @@ def test_forward_does_no_discarded_work_on_the_step_path() -> None:
 
 def _reference_forward(q: VectorQuantizer, z: torch.Tensor):
     """The pre-fix lookup: a broadcast ``(z - e)**2`` that holds an (N, K, D) tensor."""
-    z_flat = z.view(-1, q.embedding_dim)
+    z_last = z.movedim(1, -1)
+    z_flat = z_last.reshape(-1, q.embedding_dim)
     distances = ((z_flat.unsqueeze(1) - q.embeddings.unsqueeze(0)) ** 2).sum(2)
     indices = distances.argmin(dim=1)
-    return indices, q.embeddings[indices].view(z.shape)
+    return indices, q.embeddings[indices].view(z_last.shape).movedim(-1, 1)
 
 
 def test_lookup_matches_the_broadcast_formula() -> None:
@@ -224,3 +225,44 @@ def test_training_update_still_moves_the_codebook() -> None:
     q(torch.randn(2, 4, 4, 4))
     assert not torch.equal(before, q.embeddings)
     assert torch.isfinite(q.embeddings).all()
+
+
+def _map_of_codes(embeddings: torch.Tensor, b: int = 2, h: int = 3, w: int = 5):
+    """A channel-first map whose every pixel holds one codebook entry, and the entry indices."""
+    idx = torch.randint(0, embeddings.shape[0], (b, h, w), generator=torch.Generator().manual_seed(0))
+    return embeddings[idx].permute(0, 3, 1, 2).contiguous(), idx
+
+
+def test_a_channel_first_map_is_quantised_one_code_per_pixel() -> None:
+    # A plain ``view(-1, D)`` of (B, C, H, W) grouped runs of one channel's pixels, so a map
+    # built from codebook entries did not come back as itself.
+    q = _quantizer().eval()
+    z, idx = _map_of_codes(q.embeddings)
+    quantized, loss, indices = q(z)
+    torch.testing.assert_close(quantized, z)
+    assert torch.equal(indices.view(idx.shape), idx)
+    assert float(loss) == 0.0
+    # The indices are in the (B, H, W) order `quantize_indices` callers assume.
+    back = q.quantize_indices(indices).view(*idx.shape, -1).permute(0, 3, 1, 2)
+    torch.testing.assert_close(back, z)
+
+
+def test_a_map_with_the_wrong_channel_count_raises() -> None:
+    import pytest
+
+    with pytest.raises(ValueError, match="expected 4 channels"):
+        _quantizer()(torch.randn(2, 8, 4, 4))
+
+
+def test_the_generator_uses_the_one_quantiser_and_its_commitment_weight() -> None:
+    """The generator had its own copy whose loss pulled the encoder at 0.75, not `commitment_cost`."""
+    from spectramr.models.generators.vqvae_generator import VQVAEGenerator
+
+    gen = VQVAEGenerator(latent_dim=4, num_embeddings=8, hidden_dims=(4, 4)).eval()
+    assert type(gen.quantizer) is VectorQuantizer
+    z = torch.randn(2, 4, 3, 3, requires_grad=True)
+    quantized, loss, _ = gen.quantizer(z)
+    torch.testing.assert_close(loss, 0.25 * (z - quantized.detach()).pow(2).mean())
+    (grad,) = torch.autograd.grad(loss, z)
+    code = gen.quantizer.quantize_indices(gen.quantizer(z)[2]).view(2, 3, 3, 4).permute(0, 3, 1, 2)
+    torch.testing.assert_close(grad, 0.25 * 2 * (z - code).detach() / z.numel())

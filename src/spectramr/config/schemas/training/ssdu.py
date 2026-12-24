@@ -1,6 +1,6 @@
 """SSDU (self-supervised reconstruction) training sub-schema.
 
-Declarative config for ``training_mode: self_supervised_reconstruction`` and the
+Declarative config for ``strategy_class: ssdu`` and the
 ``robust_ssdu`` (Noisier2Noise) variant. Frozen Pydantic v2 model,
 ``extra="forbid"``, mounted on ``TrainingStrategyConfigSchema`` as an optional
 sub-block (mirrors the v6.1 pattern used by GeoMambaULFTrainingConfigSchema).
@@ -27,12 +27,40 @@ class SSDUTrainingConfigSchema(BaseModel):
     num_masks: int = Field(
         default=1,
         ge=1,
-        description="Number of independent (Lambda,Theta) splits per example (multi-mask SSDU).",
+        description=(
+            "Number of independent (Lambda, Theta) splits per example. Above 1 is multi-mask "
+            "SSDU: one network forward per split, scored by the multi_mask_ssdu loss, which "
+            "must then be the only SSDU loss declared. Activation memory grows with it."
+        ),
     )
     split_seed: int = Field(
         default=0,
         ge=0,
         description="RNG seed for reproducible Lambda/Theta splits.",
+    )
+    split_density: Literal["uniform", "gaussian"] = Field(
+        default="uniform",
+        description=(
+            "How Theta is drawn from the acquired points. 'uniform' holds every point out "
+            "with equal probability. 'gaussian' weights a point by exp(-r^2 / (2 std^2)), r "
+            "its distance from the k-space centre with each half-axis scaled to 1, so Theta "
+            "concentrates at low frequencies (Yaman et al. 2020)."
+        ),
+    )
+    split_density_std: float | None = Field(
+        default=None,
+        gt=0.0,
+        description="The Gaussian split density's std, in half-axis units. Gaussian only.",
+    )
+    acs_lines: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "Central phase-encode lines always kept in Lambda (the network input) and never "
+            "held out into Theta; 0 protects nothing. Valid under either split_density. "
+            "Above 0 it needs data.acquisition declared, whose phase_encode_axis names the "
+            "line axis; a block that leaves too few acquired points to fill Theta raises."
+        ),
     )
 
     # --- Robust SSDU (Noisier2Noise, Millard & Chiew 2024) -----------------
@@ -142,15 +170,22 @@ class SSDUTrainingConfigSchema(BaseModel):
                 "must be wired). Set ssdu.noise_std_source: self_calibrated to "
                 "measure it per slice from the coil null space instead."
             )
+        if (self.split_density == "gaussian") != (self.split_density_std is not None):
+            raise ValueError(
+                "ssdu.split_density_std is the std of split_density: gaussian; it is required "
+                f"there and read nowhere else (split_density={self.split_density!r}, "
+                f"split_density_std={self.split_density_std})."
+            )
         if "alpha" in self.model_fields_set and not self.noisier2noise_correction:
             raise ValueError(
                 "ssdu.alpha is read only by the Robust SSDU correction, which is off "
                 "(noisier2noise_correction: false). Remove it, or turn the correction on."
             )
-        if self.noisier2noise_correction and self.noise_model != "gaussian_kspace":
+        if self.noise_model != "gaussian_kspace":
             raise ValueError(
-                "the Noisier2Noise correction is derived for complex-Gaussian k-space "
-                f"noise; ssdu.noise_model={self.noise_model!r} has no such correction."
+                "SSDU and its Noisier2Noise correction are derived for complex-Gaussian k-space "
+                f"noise and nothing reads ssdu.noise_model={self.noise_model!r}; "
+                "leave it at gaussian_kspace."
             )
         if "noise_covariance" in self.model_fields_set and not self.noisier2noise_correction:
             raise ValueError(

@@ -98,6 +98,42 @@ def test_ignores_the_canonical_accessor():
     assert gate.count_in_source("x = read_batch_field(batch, 'input')\n") == 0
 
 
+def test_catches_union_classinfo():
+    """``dict | Mapping`` is the tuple form spelled as a PEP 604 union."""
+    assert gate.count_in_source("if isinstance(batch, dict | Mapping):\n    pass\n") == 1
+
+
+def test_ignores_a_guard_that_names_training_batch():
+    """Naming TrainingBatch beside dict answers True for one: the guard does not drop it."""
+    for classinfo in ("dict | TrainingBatch", "(dict, TrainingBatch)", "(dict, bt.TrainingBatch)"):
+        assert gate.count_in_source(f"if isinstance(batch, {classinfo}):\n    pass\n") == 0
+
+
+def _plant(root: Path, rel: str, source: str) -> None:
+    path = root / "spectramr" / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(source, encoding="utf-8")
+
+
+def test_the_owner_module_is_exempt_and_nowhere_else(tmp_path):
+    """The accessor must tell a dict from a TrainingBatch; the same guard anywhere else is red."""
+    guard = "def f(batch):\n    return isinstance(batch, dict)\n"
+    _plant(tmp_path, "data/batch_types.py", guard)
+    _plant(tmp_path, "data/batch_fields.py", guard)
+    _plant(tmp_path, "data/sub/batch_types.py", guard)
+    counts, _ = gate.scan(tmp_path / "spectramr")
+    assert counts == {"spectramr/data/batch_fields.py": 1, "spectramr/data/sub/batch_types.py": 1}
+
+
+def test_write_refuses_a_new_file_and_a_grown_count():
+    """A re-record may only lower: a file the baseline never held is an added entry."""
+    assert gate.unwritable({"a.py": 1, "b.py": 3, "c.py": 1}, {"b.py": 2, "c.py": 1}) == {
+        "a.py": 1,
+        "b.py": 3,
+    }
+    assert gate.unwritable({"b.py": 1}, {"b.py": 2}) == {}
+
+
 # --- ratchet behaviour ------------------------------------------------------
 
 

@@ -8,20 +8,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from spectramr.models.blocks.conv_bn import ConvInstanceNormGELU
+from spectramr.models.generators.generative_variants_blocks import _InvertibleBlock
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
-
-
-class _ConvBN(nn.Module):
-    def __init__(self, in_ch: int, out_ch: int, k: int = 3):
-        super().__init__()
-        self.block = nn.Sequential(
-            nn.Conv2d(in_ch, out_ch, k, padding=k // 2), nn.InstanceNorm2d(out_ch), nn.GELU()
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.block(x)
-
 
 # ---------------------------------------------------------------------------
 # 1. Generative Prior — U-Net with learned generative image prior
@@ -41,24 +31,24 @@ class GenerativePriorGenerator(nn.Module, IGenerator):
         out_channels: int = 2,
         base_features: int = 32,
         latent_dim: int = 64,
-        **kwargs,
     ):
         super().__init__()
         bf = base_features
         self.encoder = nn.Sequential(
-            _ConvBN(in_channels, bf),
+            ConvInstanceNormGELU(in_channels, bf),
             nn.MaxPool2d(2),
-            _ConvBN(bf, bf * 2),
+            ConvInstanceNormGELU(bf, bf * 2),
             nn.MaxPool2d(2),
-            _ConvBN(bf * 2, bf * 4),
+            ConvInstanceNormGELU(bf * 2, bf * 4),
         )
         self.mu = nn.Conv2d(bf * 4, latent_dim, 1)
         self.logvar = nn.Conv2d(bf * 4, latent_dim, 1)
         self.prior_net = nn.Sequential(
-            _ConvBN(latent_dim, latent_dim), _ConvBN(latent_dim, latent_dim)
+            ConvInstanceNormGELU(latent_dim, latent_dim),
+            ConvInstanceNormGELU(latent_dim, latent_dim),
         )
         self.decoder = nn.Sequential(
-            _ConvBN(latent_dim, bf * 4),
+            ConvInstanceNormGELU(latent_dim, bf * 4),
             nn.ConvTranspose2d(bf * 4, bf * 2, 2, stride=2),
             nn.GELU(),
             nn.ConvTranspose2d(bf * 2, bf, 2, stride=2),
@@ -93,7 +83,6 @@ class CausalAutoregressiveGenerator(nn.Module, IGenerator):
         out_channels: int = 2,
         features: int = 64,
         depth: int = 6,
-        **kwargs,
     ):
         super().__init__()
         layers = [nn.Conv2d(in_channels, features, 7, padding=3), nn.GELU()]
@@ -122,7 +111,6 @@ class VRNNReconstruction(nn.Module, IGenerator):
         out_channels: int = 2,
         hidden_dim: int = 128,
         latent_dim: int = 32,
-        **kwargs,
     ):
         super().__init__()
         self.feat_extractor = nn.Sequential(
@@ -158,23 +146,6 @@ class VRNNReconstruction(nn.Module, IGenerator):
 # ---------------------------------------------------------------------------
 
 
-class _InvertibleBlock(nn.Module):
-    """Additive coupling layer."""
-
-    def __init__(self, ch: int):
-        super().__init__()
-        half = ch // 2
-        self.net = nn.Sequential(
-            nn.Conv2d(half, ch, 3, padding=1), nn.GELU(), nn.Conv2d(ch, half, 3, padding=1)
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x1, x2 = x.chunk(2, dim=1)
-        y1 = x1
-        y2 = x2 + self.net(x1)
-        return torch.cat([y1, y2], dim=1)
-
-
 @register_model(name="invertible_network", training_mode="reconstruction")
 class InvertibleNetworkGenerator(nn.Module, IGenerator):
     """Fully invertible network via additive coupling layers."""
@@ -184,12 +155,11 @@ class InvertibleNetworkGenerator(nn.Module, IGenerator):
         in_channels: int = 2,
         out_channels: int = 2,
         features: int = 32,
-        n_blocks: int = 8,
-        **kwargs,
+        num_blocks: int = 8,
     ):
         super().__init__()
         self.proj_in = nn.Conv2d(in_channels, features, 1)
-        self.blocks = nn.Sequential(*[_InvertibleBlock(features) for _ in range(n_blocks)])
+        self.blocks = nn.Sequential(*[_InvertibleBlock(features) for _ in range(num_blocks)])
         self.proj_out = nn.Conv2d(features, out_channels, 1)
 
     def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
@@ -201,7 +171,6 @@ class InvertibleNetworkGenerator(nn.Module, IGenerator):
 # ---------------------------------------------------------------------------
 
 
-@register_model(name="structured_vae", training_mode="vae")
 class StructuredVAEGenerator(nn.Module, IGenerator):
     """VAE with hierarchical ladder structure: multiple latent layers."""
 
@@ -262,20 +231,22 @@ class StructuredVAEGenerator(nn.Module, IGenerator):
 class LatentDiffusionHierarchical(nn.Module, IGenerator):
     """Hierarchical latent diffusion: coarse-to-fine denoising in latent space."""
 
-    def __init__(
-        self, in_channels: int = 2, out_channels: int = 2, base_features: int = 32, **kwargs
-    ):
+    def __init__(self, in_channels: int = 2, out_channels: int = 2, base_features: int = 32):
         super().__init__()
         bf = base_features
         self.encoder = nn.Sequential(
-            _ConvBN(in_channels, bf),
+            ConvInstanceNormGELU(in_channels, bf),
             nn.MaxPool2d(2),
-            _ConvBN(bf, bf * 2),
+            ConvInstanceNormGELU(bf, bf * 2),
             nn.MaxPool2d(2),
-            _ConvBN(bf * 2, bf * 4),
+            ConvInstanceNormGELU(bf * 2, bf * 4),
         )
-        self.coarse_denoiser = nn.Sequential(_ConvBN(bf * 4, bf * 4), _ConvBN(bf * 4, bf * 4))
-        self.fine_denoiser = nn.Sequential(_ConvBN(bf * 2, bf * 2), _ConvBN(bf * 2, bf * 2))
+        self.coarse_denoiser = nn.Sequential(
+            ConvInstanceNormGELU(bf * 4, bf * 4), ConvInstanceNormGELU(bf * 4, bf * 4)
+        )
+        self.fine_denoiser = nn.Sequential(
+            ConvInstanceNormGELU(bf * 2, bf * 2), ConvInstanceNormGELU(bf * 2, bf * 2)
+        )
         self.upsample_coarse = nn.ConvTranspose2d(bf * 4, bf * 2, 2, stride=2)
         self.upsample_fine = nn.ConvTranspose2d(bf * 2, bf, 2, stride=2)
         self.head = nn.Conv2d(bf, out_channels, 1)

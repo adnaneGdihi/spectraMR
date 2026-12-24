@@ -3,11 +3,8 @@
 This module defines the schema for TTO experiments (Stage 2 of motion correction).
 """
 
-from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
-
-from .base import BaseTrainingConfigSchema
 
 
 class TTOConfig(BaseModel):
@@ -63,23 +60,4 @@ class TTOConfig(BaseModel):
         return self
 
 
-class TrainingConfigTTO(BaseTrainingConfigSchema):
-    """Configuration for Test-Time Optimization paradigm."""
-
-    model_config = {
-        "protected_namespaces": (),
-        "extra": "ignore",
-        "frozen": True,
-    }
-
-    training_mode: Literal["test_time_optimization", "tto"] = Field(
-        default="test_time_optimization"
-    )
-
-    tto: TTOConfig = Field(
-        default_factory=TTOConfig,
-        description="TTO specific configuration",
-    )
-
-
-__all__ = ["TTOConfig", "TrainingConfigTTO"]
+__all__ = ["TTOConfig"]

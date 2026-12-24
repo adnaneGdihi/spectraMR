@@ -14,7 +14,7 @@ from spectramr.models.diffusion.score_sde.score_network import ScoreNetwork
 from spectramr.models.registry import register_model
 
 
-@register_model(name="sota_adapter", training_mode="adaptation")
+@register_model(name="sota_adapter", training_mode="domain_adaptation")
 class SoTaAdapter(nn.Module):
     """Test-Time Adapter for Score-Based Diffusion Models."""
 
@@ -24,13 +24,6 @@ class SoTaAdapter(nn.Module):
         learning_rate: float = 1e-4,
         num_steps: int = 10,
     ):
-        """__init__.
-
-        Args:
-            score_net (ScoreNetwork): Description.
-            learning_rate (float): Description.
-            num_steps (int): Description.
-        """
         super().__init__()
         self.score_net = score_net
         self.learning_rate = learning_rate
@@ -92,13 +85,6 @@ class SoTaAdapter(nn.Module):
             # for some intermediate t? or t near 0?
 
             # Let's pick a few timesteps and enforce consistency on Tweedie estimate.
-            """A.
-
-            Args:
-                x (Any): Description.
-            Returns:
-                Any: Description.
-            """
             return fftnc(x)
 
         for _ in range(self.num_steps):

@@ -24,15 +24,6 @@ class Pseudo3DKSpaceBlock(nn.Module):
         activation: bool = True,
         norm: bool = True,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            kernel_depth (int): Description.
-            activation (bool): Description.
-            norm (bool): Description.
-        """
         super().__init__()
 
         # Padding only along the depth dimension
@@ -58,20 +49,7 @@ class Pseudo3DKSpaceBlock(nn.Module):
             x: [B, C, D, H, W] tensor
 
         Returns:
-            [B, C_out, D, H, W] tensor
-
-        forward method for Pseudo3DKSpaceBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            [B, C_out, D, H, W] tensor"""
         if torch.is_complex(x):
             # Process real and imaginary parts separately
             if getattr(self, "use_checkpoint", False) and self.training:
@@ -103,13 +81,6 @@ class RepetitionFusion(nn.Module):
     """
 
     def __init__(self, channels: int, num_reps: int = 18, num_layers: int = 2):
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            num_reps (int): Description.
-            num_layers (int): Description.
-        """
         super().__init__()
 
         # We keep num_reps for compatibility but it's not strictly rigid in forward
@@ -139,20 +110,7 @@ class RepetitionFusion(nn.Module):
             x: [B, C, H, W, Reps] (TorchIO layout maps Reps to Depth at the end)
 
         Returns:
-            fused: [B, C, H, W]
-
-        forward method for RepetitionFusion.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            fused: [B, C, H, W]"""
         # Permute to [B, C, Reps, H, W] for sequence processing
         x_permuted = x.permute(0, 1, 4, 2, 3)
 

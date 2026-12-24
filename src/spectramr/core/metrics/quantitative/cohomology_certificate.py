@@ -18,7 +18,6 @@ from spectramr.infrastructure.physics.galois_unwrap import cohomology_norm_certi
 
 @register_metric(
     name="galois_h1_certificate",
-    aliases=["h1_cert", "cohomology_certificate"],
     requires_reference=False,
 )
 class GaloisH1Certificate:
@@ -42,6 +41,4 @@ class GaloisH1Certificate:
     def name(self) -> str:
         return "galois_h1_certificate"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False

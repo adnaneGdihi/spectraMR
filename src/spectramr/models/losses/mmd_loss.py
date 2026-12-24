@@ -94,7 +94,7 @@ def _multi_kernel_mmd(
     return sum_xx + sum_yy - 2.0 * k_xy.mean()
 
 
-@register_loss(name="mmd", aliases=["MMDLoss", "maximum_mean_discrepancy"], domain="agnostic")
+@register_loss(name="mmd", domain="agnostic")
 class MMDLoss(nn.Module):
     r"""Multi-bandwidth Gaussian-kernel MMD.
 

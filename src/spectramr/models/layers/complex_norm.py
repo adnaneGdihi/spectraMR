@@ -56,16 +56,14 @@ class ComplexRMSNorm(nn.Module):
                 f"[B, {expected}, H, W] for complex_channels={self.complex_channels}, "
                 f"got channel dim {x.shape[1]}."
             )
-        real = x[:, 0::2]
-        imag = x[:, 1::2]
+        # [B, C, 2, H, W] view: strided 0::2 / 1::2 slices cost a zero-fill each in backward.
+        xv = x.unflatten(1, (self.complex_channels, 2))
         # One RMS scalar per sample over (C, H, W): scale control that leaves the
         # relative spectrum untouched (unlike per-channel BN/GN).
-        power = real * real + imag * imag
+        power = (xv * xv).sum(dim=2)
         inv = torch.rsqrt(power.mean(dim=(1, 2, 3), keepdim=True) + self.eps)
-        g = self.gain.view(1, -1, 1, 1)
-        real = real * inv * g
-        imag = imag * inv * g
-        return torch.stack([real, imag], dim=2).flatten(1, 2)
+        g = self.gain.view(1, -1, 1, 1, 1)
+        return (xv * inv.unsqueeze(2) * g).flatten(1, 2)
 
     def extra_repr(self) -> str:
         return f"complex_channels={self.complex_channels}, eps={self.eps}"

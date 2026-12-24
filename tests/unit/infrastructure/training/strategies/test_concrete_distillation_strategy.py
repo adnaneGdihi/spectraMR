@@ -28,6 +28,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tests.utils.weight_table_stub import weight_table
+
 # Anchored to this file, not to the CWD. A bare ``pathlib.Path("src/...")``
 # resolves against the process working directory, and this read happens at
 # MODULE level -- so launching pytest from anywhere but the repo root raises
@@ -96,7 +98,7 @@ def test_target_routed_through_image_domain_seam_both_paths() -> None:
     # Each conversion precedes the digital-twin simulator call in its block.
     body = _validation_step_body()
     conv = body.index("_ensure_image_domain_target(target_complex)")
-    sim = body.index("self.simulator(target_complex)")
+    sim = body.index("self.simulator(\n                    target_complex")
     assert conv < sim, "validation_step must convert the target BEFORE the twin"
 
 
@@ -163,8 +165,11 @@ def test_a_configured_teacher_loads_through_weights(tmp_path, monkeypatch) -> No
     import spectramr.infrastructure.training.strategies.distillation_strategy as ds
 
     seen: dict = {}
-    monkeypatch.setattr(ds, "weights", lambda ref, part, into, *, policy: seen.update(
-        ref=ref, part=part, policy=policy))
+    def fake_weights(ref, part, into, *, policy):
+        seen.update(ref=ref, part=part, policy=policy)
+        return SimpleNamespace(source=ref, meta={})
+
+    monkeypatch.setattr(ds, "weights", fake_weights)
     monkeypatch.setattr(ds, "_build_teacher", lambda config: torch.nn.Linear(1, 1))
     s = _bare_strategy_with_teacher(str(tmp_path / "best.safetensors"))
     s._load_teacher()
@@ -221,6 +226,8 @@ def _strategy_for_losses(iteration: int):
     s.loss_marker = lambda p, t, **k: torch.zeros(())
     s._lambda_l1 = s._lambda_ssim = s._lambda_hfen = 1.0
     s._lambda_marker = s._lambda_distill = 0.0
+    s._declared_weights = {"l1": 1.0}
+    s._loss_weight_table = weight_table(s._declared_weights)
     s._training_computer = create_validation_metrics_computer(
         ["psnr", "complex_hfen", "phase_mse"], device="cpu"
     )
@@ -310,3 +317,21 @@ def test_digital_twin_validation_still_runs_the_twin() -> None:
 def test_an_unknown_validation_input_raises() -> None:
     with pytest.raises(ValueError, match="validation_input"):
         _strategy_for_validation("simulated")
+
+
+def test_the_loss_converts_a_kspace_loader_target_itself() -> None:
+    from spectramr.infrastructure.training.strategies.distillation_strategy import (
+        ConcreteDistillationStrategy,
+    )
+
+    def cfg(mode):
+        return SimpleNamespace(
+            data=SimpleNamespace(
+                dataset_type="kspace",
+                processing=SimpleNamespace(enable_kspace_normalization=False),
+                coils=SimpleNamespace(processing_mode=mode),
+            )
+        )
+
+    assert ConcreteDistillationStrategy.converts_loader_target(cfg("svd"))
+    assert not ConcreteDistillationStrategy.converts_loader_target(cfg("rss_image"))

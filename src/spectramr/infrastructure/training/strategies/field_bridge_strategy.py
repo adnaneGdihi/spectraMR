@@ -22,6 +22,7 @@ sampling. Pure helpers hold the testable math.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
@@ -36,6 +37,7 @@ def compute_field_bridge_losses(
     sigma_bridge: float = 0.1,
     velocity_norm: str = "l2",
     lambda_endpoint_l1: float = 0.0,
+    velocity_weight: float = 1.0,
 ) -> dict[str, torch.Tensor]:
     """Velocity matching on a stochastic (Brownian-bridge) field interpolant.
 
@@ -72,13 +74,13 @@ def compute_field_bridge_losses(
     # if on but absent, #15). Mirrors compute_field_flow_losses.
     v = model(x_path, field_strength=field_now, contrast_id=batch.get("contrast_id"))
     loss_velocity = FieldFlowVelocityLoss(norm=velocity_norm)(prediction=v, target=u)
-    out = {"loss_total": loss_velocity, "loss_velocity": loss_velocity}
+    out = {"loss_total": velocity_weight * loss_velocity, "loss_velocity": loss_velocity}
     if lambda_endpoint_l1 > 0.0:
         remaining = (1.0 - s) * span  # tau_t - tau_now, per-sample [B,1,1,1]
         x_hat_t = x_path + v * remaining  # one-step endpoint estimate via the learned drift
         loss_endpoint = torch.mean(torch.abs(x_hat_t - x_t))
         out["loss_endpoint_l1"] = loss_endpoint
-        out["loss_total"] = loss_velocity + lambda_endpoint_l1 * loss_endpoint
+        out["loss_total"] = velocity_weight * loss_velocity + lambda_endpoint_l1 * loss_endpoint
     return out
 
 
@@ -145,14 +147,25 @@ class FieldBridgeStrategy(ReconstructionTrainingStrategy):
     module docstring. ``sigma_bridge=0`` is the deterministic field-flow control.
     """
 
+    reads_raw_batch_target = True
+
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities, paradigm="field_bridge", workflows=None
+    )
+
     #: Loss ownership (mrixfields review 2026-09-03): computes its objective inline and folds NOTHING else: any other declared image loss is a decoy.
     inline_losses: ClassVar[frozenset[str] | None] = frozenset({"field_flow_velocity"})
     folds_image_losses: ClassVar[bool | None] = False
 
     def _setup_strategy_specific_components(self) -> None:
-        self._verify_strategy_config(expected_modes=("field_bridge", "reconstruction"))
+        self._verify_strategy_config()
         if getattr(self, "logging_service", None):
             self._log_config_features(self.logging_service)
+        if self._weight_table.get("field_flow_velocity") is None:
+            raise ValueError(
+                "field_bridge needs losses.image_losses to declare "
+                "{name: field_flow_velocity, weight: ...}."
+            )
         cfg = getattr(self.config.training, "field_bridge", None)
         self._fb_sigma = float(getattr(cfg, "sigma_bridge", 0.1)) if cfg is not None else 0.1
         self._fb_n_steps = int(getattr(cfg, "n_steps", 20)) if cfg is not None else 20
@@ -187,6 +200,7 @@ class FieldBridgeStrategy(ReconstructionTrainingStrategy):
             sigma_bridge=getattr(self, "_fb_sigma", 0.1),
             velocity_norm=getattr(self, "_fb_norm", "l2"),
             lambda_endpoint_l1=getattr(self, "_fb_lambda_endpoint", 0.0),
+            velocity_weight=self._live_loss_weight("field_flow_velocity"),
         )
 
     def validation_step(

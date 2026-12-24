@@ -20,8 +20,13 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-from spectramr.infrastructure.training.backward_guard import ensure_backward_ready
+from spectramr.domain.exceptions import ConfigurationError
+from spectramr.infrastructure.training.backward_guard import (
+    ensure_backward_ready,
+    refuse_warmup_dead_objective,
+)
 from spectramr.infrastructure.training.step_executor import StepExecutor
+from tests.utils.weight_table_stub import weight_table
 
 
 @pytest.fixture
@@ -103,7 +108,7 @@ class TestExecutorRefusesASeveredGraph:
         )
 
     def test_leaf_loss_raises_at_the_executor(self, amp_helper, model, optimizer):
-        policy = MagicMock()
+        policy = MagicMock(owns_gradient_accumulation=False)
         executor = StepExecutor(amp_helper=amp_helper, amp_policy=policy)
         with pytest.raises(RuntimeError, match="not connected to the autograd graph"):
             self._run(executor, optimizer, model, _leaf)
@@ -116,7 +121,7 @@ class TestExecutorRefusesASeveredGraph:
         DeepSpeed owns its own overflow detect and step skip. No backend can make
         a severed graph correct, so this check is never delegated.
         """
-        policy = MagicMock()
+        policy = MagicMock(owns_gradient_accumulation=False)
         policy.guard_loss = MagicMock(return_value=None)  # accepts everything
         executor = StepExecutor(amp_helper=amp_helper, amp_policy=policy)
         with pytest.raises(RuntimeError, match="not connected to the autograd graph"):
@@ -126,7 +131,7 @@ class TestExecutorRefusesASeveredGraph:
 
     def test_leaf_raises_under_gradient_accumulation(self, amp_helper, model, optimizer):
         """``loss / N`` is a multiply too -- the guard must precede it."""
-        policy = MagicMock()
+        policy = MagicMock(owns_gradient_accumulation=False)
         executor = StepExecutor(
             amp_helper=amp_helper, amp_policy=policy, gradient_accumulation_steps=2
         )
@@ -136,7 +141,7 @@ class TestExecutorRefusesASeveredGraph:
 
     def test_leaf_raises_with_a_mock_scaler_present(self, amp_helper, model, optimizer):
         amp_helper.scaler = MagicMock()
-        policy = MagicMock()
+        policy = MagicMock(owns_gradient_accumulation=False)
         executor = StepExecutor(amp_helper=amp_helper, amp_policy=policy)
         with pytest.raises(RuntimeError, match="not connected to the autograd graph"):
             self._run(executor, optimizer, model, _leaf)
@@ -146,14 +151,14 @@ class TestExecutorRefusesASeveredGraph:
     def test_leaf_raises_with_a_live_gradscaler(self, amp_helper, model, optimizer):
         """The same claim against a real ``torch.amp.GradScaler``, not a mock."""
         amp_helper.scaler = torch.amp.GradScaler("cuda")
-        policy = MagicMock()
+        policy = MagicMock(owns_gradient_accumulation=False)
         executor = StepExecutor(amp_helper=amp_helper, amp_policy=policy)
         with pytest.raises(RuntimeError, match="not connected to the autograd graph"):
             self._run(executor, optimizer, model, _leaf)
         assert not policy.backward_and_step.called
 
     def test_connected_loss_still_reaches_backward(self, amp_helper, model, optimizer):
-        policy = MagicMock()
+        policy = MagicMock(owns_gradient_accumulation=False)
         executor = StepExecutor(amp_helper=amp_helper, amp_policy=policy)
         result = self._run(executor, optimizer, model, lambda: _connected(model))
         assert policy.backward_and_step.called
@@ -188,3 +193,71 @@ class TestGuardOrdering:
                 global_step=42,
             )
         assert not policy.backward_and_step.called
+
+
+# ── the first step refuses a warm-up that leaves no objective ─────────────────────
+
+
+def _inline_objective(weight: float) -> torch.Tensor:
+    """What an inline strategy hands the executor: ``weight * l1``, graph-connected."""
+    x = torch.ones(4, requires_grad=True)
+    return weight * (x - 2.0).abs().mean()
+
+
+def _executor_with(table) -> StepExecutor:
+    executor = StepExecutor(amp_helper=MagicMock(), amp_policy=MagicMock(owns_gradient_accumulation=False))
+    executor.warmup_table = table
+    return executor
+
+
+def _step(executor: StepExecutor, loss: torch.Tensor, global_step: int) -> None:
+    model = torch.nn.Linear(1, 1)
+    executor.execute_step(
+        [
+            {
+                "optimizer": torch.optim.SGD(model.parameters(), lr=0.1),
+                "closure": lambda: loss,
+                "model": model,
+                "name": "generator",
+            }
+        ],
+        epoch=0,
+        global_step=global_step,
+    )
+
+
+def test_a_sole_gated_l1_is_refused_at_the_first_step() -> None:
+    """Red before the step-0 check: the run trained 1000 steps on ``0.0 * l1``."""
+    executor = _executor_with(weight_table({"l1": 10.0}, window=1000, gated=["l1"]))
+    loss = _inline_objective(0.0)
+    assert loss.grad_fn is not None  # the backward guard cannot see this objective
+    with pytest.raises(
+        ConfigurationError, match=r"warm-up gate holds every live loss term \['l1'\]"
+    ):
+        _step(executor, loss, global_step=0)
+
+
+def test_an_arm_with_an_ungated_term_trains() -> None:
+    executor = _executor_with(weight_table({"l1": 10.0, "ssim": 0.1}, window=1000, gated=["l1"]))
+    _step(executor, _inline_objective(0.0), global_step=0)
+
+
+def test_an_objective_the_table_does_not_declare_trains() -> None:
+    """A strategy's own term (a diffusion velocity loss) keeps the step-0 loss non-zero."""
+    executor = _executor_with(weight_table({"l1": 10.0}, window=1000, gated=["l1"]))
+    _step(executor, _inline_objective(0.0) + _inline_objective(1.0), global_step=0)
+
+
+def test_only_the_first_step_is_checked() -> None:
+    executor = _executor_with(weight_table({"l1": 10.0}, window=1000, gated=["l1"]))
+    _step(executor, _inline_objective(1.0), global_step=0)
+    _step(executor, _inline_objective(0.0), global_step=1)
+
+
+def test_past_the_window_the_check_does_nothing() -> None:
+    refuse_warmup_dead_objective(
+        _inline_objective(0.0),
+        weight_table({"l1": 10.0}, window=0, gated=["l1"]),
+        name="generator",
+        global_step=0,
+    )

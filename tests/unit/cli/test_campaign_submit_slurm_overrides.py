@@ -21,7 +21,7 @@ from typing import ClassVar
 
 import pytest
 
-from spectramr.cli.app import campaign_submit
+from spectramr.cli.commands.campaign_submit import campaign_submit
 
 
 class _Recorder:

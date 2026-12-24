@@ -25,15 +25,6 @@ class PredictorCorrector:
         snr: float = 0.16,
         guidance: BlochGuidance | None = None,
     ):
-        """__init__.
-
-        Args:
-            sde (SDE): Description.
-            score_net (ScoreNetwork): Description.
-            corrector_steps (int): Description.
-            snr (float): Description.
-            guidance (BlochGuidance | None): Description.
-        """
         self.sde = sde
         self.score_net = score_net
         self.corrector_steps = corrector_steps

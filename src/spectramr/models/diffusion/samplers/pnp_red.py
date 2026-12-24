@@ -33,7 +33,7 @@ class PnPADMMConfig:
     cg_iters: int = 5
 
 
-@register_sampler("pnp_admm", aliases=["PnPADMM", "PlugAndPlay"])
+@register_sampler("pnp_admm")
 class PnPADMMSampler:
     """Plug-and-Play ADMM for ``min ½‖Ax − y‖² + λ R(x)``."""
 
@@ -96,7 +96,7 @@ class REDConfig:
     lambda_prior: float = 0.1
 
 
-@register_sampler("red", aliases=["RED", "RegularizationByDenoising"])
+@register_sampler("red")
 class REDSampler:
     """Regularization-by-Denoising via gradient descent.
 

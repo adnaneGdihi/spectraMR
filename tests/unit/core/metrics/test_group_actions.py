@@ -108,3 +108,24 @@ def test_nuis_gamma_zero_gamma_clamps():
     x2, hat2 = nuis_gamma(x, hat, {"gamma": 0.0})
     assert not torch.isnan(x2).any(), "gamma=0 should not produce NaN"
     assert not torch.isnan(hat2).any()
+
+
+@pytest.mark.unit
+def test_grid_sample_and_interpolate_run_the_native_ops(monkeypatch):
+    from tests.unit.infrastructure.physics._sio_spy import spy_ops
+
+    seen = spy_ops(monkeypatch)
+    x = torch.randn(1, 1, 16, 16)
+    from spectramr.core.metrics.meta_evaluation import group_actions as ga
+
+    ga._affine_translate(x, 1.5, -0.5)
+    ga._bspline_warp(x, 0.5, {"seed": 1})
+    assert {n for n, _ in seen} == {"resample:grid_sample", "resample:interpolate"}
+
+
+@pytest.mark.unit
+def test_a_grad_tensor_raises_at_the_op_instead_of_being_detached():
+    from spectramr.core.metrics.meta_evaluation import group_actions as ga
+
+    with pytest.raises(ValueError, match="requires grad"):
+        ga._affine_translate(torch.randn(1, 1, 8, 8, requires_grad=True), 1.0, 0.0)

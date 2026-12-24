@@ -1,66 +1,55 @@
-config_version: '6.0'
+config_version: '1.0'
 
-experiment:
+workflow:
+  regime: mri_structural
+  task: reconstruction
+
+metadata:
   name: baseline_reconstruction_preset
   description: Standard reconstruction-only baseline (no adversarial training)
-  tags: [baseline, reconstruction]
+  tags:
+    type: reconstruction
+    paradigm: reconstruction
 
 data:
   dataset_type: fastmri_knee
-  batch_size: 32
-  num_workers: 4
-  pin_memory: true
-  augment: true
+  loader:
+    batch_size: 32
+    num_workers: 4
+    pin_memory: true
+
+undersampling:
+  base_acceleration: 4.0
   center_fraction: 0.08
-  acceleration: 4
 
 model:
   model_type: standard_unet
   in_channels: 2
   out_channels: 2
-  num_residual_blocks: 3
+
+training:
+  strategy_class: reconstruction
+  epochs: 80
 
 optimization:
-  epochs: 80
   optimizer:
     type: adam
     learning_rate: 0.001
     betas: [0.9, 0.999]
     eps: 1.0e-8
-  scheduler: cosine
-  scheduler_T_max: 80
+  scheduler:
+    type: cosine
+    T_max: 80
+  precision:
+    enabled: true
 
-
-training:
-  training_mode: reconstruction
-  device: cuda
-  enable_checkpointing: true
-  checkpoint_interval: 5
-  validate_interval: 2
-
-objectives:
-  reconstruction:
-    lambda_l1: 1.0
-    lambda_l2: 0.1
-    lambda_ssim: 0.1
-    enable_perceptual: false
-
-validation:
-  enabled: true
-  validation_interval: 2
-  metrics: [psnr, ssim, mae]
-  num_samples: 50
-
-checkpoint:
-  save_best: true
-  monitor_metric: validation_ssim
-  mode: max
-  save_frequency: 5
-
-acceleration:
-  use_amp: true
-  num_gpus: 1
-  strategy: none
+losses:
+  image_losses:
+    - {name: l1, weight: 1.0}
+    - {name: l2, weight: 0.1}
+    - {name: ssim, weight: 0.1}
+  policy:
+    output_domain: image
 
 physics:
   data_consistency:
@@ -68,6 +57,14 @@ physics:
     method: hard
     weight: 1.0
 
-workflow:
-  name: mri_structural
-  task: reconstruction
+validation:
+  scoring:
+    compute: [psnr, ssim, mae]
+
+checkpoint:
+  enabled: true
+  save_interval: 5
+
+logging:
+  identity:
+    experiment: baseline_reconstruction_preset

@@ -20,6 +20,7 @@ Registration::
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any
 
 import torch
@@ -91,6 +92,10 @@ def acquisition_prompt(
 class UniversalReconstructionStrategy(ReconstructionTrainingStrategy):
     """Reconstruction whose generator consumes a physics-derived acquisition prompt."""
 
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities, paradigm="universal_reconstruction", workflows=None
+    )
+
     parallel_compat = frozenset({"replicated"})
 
     #: Acquisition-metadata fields of the prompt, in the order the backbone receives them.
@@ -144,8 +149,11 @@ class UniversalReconstructionStrategy(ReconstructionTrainingStrategy):
     ) -> dict[str, float]:
         """Validate under the batch's own prompt, as the training step conditions."""
         if batch_data is not None:
+            # The DC-owning generator's context (measurement, mask) when it has one, else the bare default.
             context = dict(
-                kwargs.get("batch_context") or {"use_dc": False, "measured_kspace": None}
+                kwargs.get("batch_context")
+                or self.validation_batch_context(input_batch, target_batch, batch_data)
+                or {"use_dc": False, "measured_kspace": None}
             )
             if "contrast_id" not in context:
                 contrast = _batch_contrast_id(batch_data, input_batch)

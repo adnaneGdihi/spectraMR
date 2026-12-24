@@ -46,7 +46,6 @@ def _sample_t(
 
 @register_loss(
     name="red_diff",
-    aliases=["REDDiffLoss", "renoising_reg", "red_diffusion"],
     domain="image",
 )
 class REDDiffLoss(nn.Module):

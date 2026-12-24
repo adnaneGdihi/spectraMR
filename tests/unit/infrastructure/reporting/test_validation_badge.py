@@ -22,13 +22,14 @@ import json
 import pytest
 
 from spectramr.infrastructure.reporting.validation_badge import (
-    BadgeAuditResult,
     DEFAULT_REQUIRED_GATES,
     GateResult,
     ValidationBadge,
+)
+from spectramr.infrastructure.reporting.validation_badge_audit import (
+    BadgeAuditResult,
     validation_badge_gates_complete,
 )
-
 
 # ---------------------------------------------------------------------------
 # DEFAULT_REQUIRED_GATES contract (matches the plan)
@@ -327,3 +328,55 @@ def test_malformed_artefact_fails_its_gate_instead_of_raising(tmp_path) -> None:
     )
     assert badge.gates["conformal_coverage"].passed is False
     assert "malformed artefact" in badge.gates["conformal_coverage"].details
+
+
+def test_require_producible_gates_names_the_gates_no_certificate_feeds() -> None:
+    from spectramr.infrastructure.reporting.validation_badge import require_producible_gates
+
+    require_producible_gates(("hallucination", "conformal_coverage", "pathology_recall", "pac_bayes"))
+    with pytest.raises(ValueError, match=r"\['downstream', 'iqm'\]"):
+        require_producible_gates(DEFAULT_REQUIRED_GATES)
+
+
+_CERTS = {
+    "r1_conformal": {"alpha": 0.1, "empirical_coverage": 0.93},
+    "r2_chd": {"beta": 0.05, "empirical_fpr": 0.04, "bound_is_tight": True},
+    "pathology_recall": {"is_certified": True},
+    "pac_bayes": {"is_non_vacuous": True, "bound": 0.4},
+}
+
+
+def test_manifest_certificates_give_the_same_verdicts_as_the_json_artefacts(tmp_path) -> None:
+    from spectramr.infrastructure.reporting.validation_badge import (
+        PRODUCIBLE_GATES,
+        ValidationBadge,
+    )
+
+    letters = {
+        "r1_conformal": "r1_cdfc",
+        "r2_chd": "r2_chd",
+        "pathology_recall": "r4_prc",
+        "pac_bayes": "r5_pac_bayes",
+    }
+    paths = {}
+    for op, payload in _CERTS.items():
+        path = tmp_path / f"{op}.json"
+        path.write_text(json.dumps(payload))
+        paths[letters[op]] = str(path)
+    from_json = ValidationBadge.from_certificate_paths(paths, PRODUCIBLE_GATES)
+    from_manifest = ValidationBadge.from_manifest_certificates(_CERTS, PRODUCIBLE_GATES)
+    assert from_manifest.to_dict() == from_json.to_dict() and from_manifest.eligible
+
+
+def test_a_gate_with_no_certificate_in_the_manifest_fails_closed_and_a_bad_payload_fails_its_gate() -> None:
+    from spectramr.infrastructure.reporting.validation_badge import (
+        PRODUCIBLE_GATES,
+        ValidationBadge,
+    )
+
+    badge = ValidationBadge.from_manifest_certificates(
+        {"r1_conformal": {"empirical_coverage": 0.9}}, PRODUCIBLE_GATES
+    )
+    assert not badge.eligible
+    assert "malformed" in badge.gates["conformal_coverage"].details
+    assert set(badge.missing_gates) == set() and "hallucination" in badge.failed_gates

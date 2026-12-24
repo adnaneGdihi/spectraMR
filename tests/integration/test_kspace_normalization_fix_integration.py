@@ -214,7 +214,7 @@ class TestKSpaceNormalizationTimingFix:
             normalization_type="none",  # For now, focus on k-space ordering
         )
 
-        # This would be created by TorchIOTransformBuilder.build_train_transforms()
+        # This would be created by build_transform_chain(, "train")
         # For now, just document the expected order
 
         expected_order = [

@@ -23,14 +23,13 @@ import pytest
 # always succeeds; we only skip test-*execution* if something unexpected
 # fails at import time.
 # ---------------------------------------------------------------------------
-
-
 # ---------------------------------------------------------------------------
 # early_stop_monitor_candidates
 # ---------------------------------------------------------------------------
-
-
-from spectramr.pipelines.train import early_stop_monitor_candidates  # noqa: E402
+from spectramr.infrastructure.services.metric_keys import early_stop_monitor_candidates
+from tests.fixtures.loop_source import getsource
+from tests.unit.infrastructure.training.strategies._diffusion_source import validation_source
+from tests.fixtures.pipeline_source import pipeline_source
 
 
 class TestEarlyStopMonitorCandidates:
@@ -60,16 +59,9 @@ class TestEarlyStopMonitorCandidates:
         cands = early_stop_monitor_candidates("val_psnr")
         assert "psnr" in cands
 
-    def test_bare_key_no_val_prefix_added(self) -> None:
-        """Bare ``psnr`` should NOT automatically expand to ``val_psnr``.
-
-        The rule is *strip*, not *add*: the validator emits the bare key.
-        We don't want the monitor to try an invented namespace.
-        """
-        cands = early_stop_monitor_candidates("psnr")
-        # "val_psnr" should not appear as a fabricated alias.
-        # (cascade-add may introduce val_psnr_<suffix> which is different)
-        assert "val_psnr" not in cands
+    def test_bare_key_reads_the_val_namespace(self) -> None:
+        """``val_`` is a namespace both ways: ``psnr`` also reads ``val_psnr``."""
+        assert early_stop_monitor_candidates("psnr") == ["psnr", "val_psnr"]
 
     # ── loss-alias expansion ──────────────────────────────────────────────
 
@@ -100,36 +92,14 @@ class TestEarlyStopMonitorCandidates:
         for alias in ("val_recon_loss", "g_total_loss", "val_mse"):
             assert alias not in cands, f"Unexpected alias {alias!r} for monitor 'val_psnr'"
 
-    # ── cascade-add (bare → suffixed) ────────────────────────────────────
+    # ── rung suffixes are never added or stripped ────────────────────────
 
-    @pytest.mark.parametrize("suffix", ["_2x", "_8x", "_32x"])
-    def test_cascade_add_suffixes_produced(self, suffix: str) -> None:
-        """``val_psnr`` should gain ``val_psnr_2x``, ``val_psnr_8x``, etc."""
-        cands = early_stop_monitor_candidates("val_psnr")
-        assert f"val_psnr{suffix}" in cands, (
-            f"Expected cascade-add candidate 'val_psnr{suffix}' in {cands}"
-        )
-
-    def test_cascade_add_bare_monitor_also_gains_suffix(self) -> None:
-        """``psnr`` (bare) should also gain ``psnr_2x``."""
-        cands = early_stop_monitor_candidates("psnr")
-        assert "psnr_2x" in cands
-
-    # ── cascade-strip (suffixed → bare) ──────────────────────────────────
-
-    @pytest.mark.parametrize("suffix", ["_2x", "_8x", "_32x"])
-    def test_cascade_strip_produces_bare_key(self, suffix: str) -> None:
-        """``val_psnr_2x`` must produce the stripped key ``val_psnr``."""
-        monitor = f"val_psnr{suffix}"
+    @pytest.mark.parametrize("monitor", ["val_psnr", "psnr", "val_psnr_2x", "val_psnr_mean"])
+    def test_no_rung_suffix_is_added_or_stripped(self, monitor: str) -> None:
+        """A monitor names the key the validator emits; a rung is never invented or dropped."""
         cands = early_stop_monitor_candidates(monitor)
-        assert "val_psnr" in cands, (
-            f"Expected cascade-strip 'val_psnr' in candidates for {monitor!r}; got {cands}"
-        )
-
-    def test_cascade_strip_also_strips_val_prefix(self) -> None:
-        """``val_psnr_2x`` → strip suffix → ``val_psnr`` → strip val_ → ``psnr``."""
-        cands = early_stop_monitor_candidates("val_psnr_2x")
-        assert "psnr" in cands
+        bare = monitor.removeprefix("val_")
+        assert {c.removeprefix("val_") for c in cands} == {bare}
 
     # ── edge cases ───────────────────────────────────────────────────────
 
@@ -143,21 +113,6 @@ class TestEarlyStopMonitorCandidates:
         """Empty string is unusual but should not raise."""
         cands = early_stop_monitor_candidates("")
         assert isinstance(cands, list)
-
-    def test_all_cascade_suffixes_are_covered(self) -> None:
-        """Smoke-check that all three documented suffixes are in the _CASCADE_SUFFIXES tuple.
-
-        Canonical home is the infrastructure-layer metric_keys module (the
-        controller cannot import leftward from pipelines/); train.py re-exports
-        only the public ``early_stop_monitor_candidates``.
-        """
-        from spectramr.infrastructure.services.metric_keys import (  # noqa: PLC0415
-            _CASCADE_SUFFIXES,
-        )
-
-        assert "_2x" in _CASCADE_SUFFIXES
-        assert "_8x" in _CASCADE_SUFFIXES
-        assert "_32x" in _CASCADE_SUFFIXES
 
 
 # ---------------------------------------------------------------------------
@@ -176,7 +131,7 @@ class TestEarlyStopMonitorCandidates:
 def test_run_training_pipeline_exposes_its_documented_call_contract() -> None:
     import inspect
 
-    from spectramr.pipelines.train import run_training_pipeline
+    from spectramr.pipelines.training import run_training_pipeline
 
     params = inspect.signature(run_training_pipeline).parameters
     assert callable(run_training_pipeline)
@@ -208,7 +163,7 @@ def test_run_inference_pipeline_exposes_its_documented_call_contract() -> None:
 # ---------------------------------------------------------------------------
 
 
-from spectramr.pipelines.train import _is_epoch_boundary  # noqa: E402
+from spectramr.pipelines.training.gates import _is_epoch_boundary  # noqa: E402
 
 
 class TestIsEpochBoundary:
@@ -249,7 +204,7 @@ from torch.optim.lr_scheduler import CosineAnnealingWarmRestarts  # noqa: E402
 from spectramr.infrastructure.training.scheduler_system import (  # noqa: E402
     WarmupScheduler,
 )
-from spectramr.pipelines.train import _resync_scheduler_base_lrs  # noqa: E402
+from spectramr.pipelines.training.gates import _resync_scheduler_base_lrs  # noqa: E402
 
 
 class TestResyncSchedulerBaseLrs:
@@ -303,7 +258,7 @@ class TestResyncSchedulerBaseLrs:
 # ---------------------------------------------------------------------------
 
 
-from spectramr.pipelines.train import (  # noqa: E402
+from spectramr.pipelines.training.validation.staging import (  # noqa: E402
     _VALIDATION_FORWARD_FIELDS,
     select_validation_extra_fields,
 )
@@ -434,13 +389,9 @@ class TestBatchDataReachesAStrategyThatDeclaresIt:
         above it, so it reads as a safety net while guaranteeing ``batch_data``
         stays ``None``.
         """
-        import inspect
 
-        from spectramr.infrastructure.training.strategies.diffusion import (
-            DiffusionTrainingStrategy,
-        )
 
-        src = inspect.getsource(DiffusionTrainingStrategy.validation_step)
+        src = validation_source()
         # Comment lines are excluded deliberately: the removal is DOCUMENTED in a
         # note that names the old guard, and matching that note would make this
         # test fail on its own explanation.
@@ -459,7 +410,7 @@ class TestBatchDataReachesAStrategyThatDeclaresIt:
 # ---------------------------------------------------------------------------
 
 
-from spectramr.pipelines.train import ema_should_update  # noqa: E402
+from spectramr.pipelines.training.gates import ema_should_update  # noqa: E402
 
 
 class TestEmaShouldUpdate:
@@ -491,14 +442,14 @@ class TestEmaShouldUpdate:
     def test_updates_once_per_optimizer_step_under_accumulation(self, gas: int) -> None:
         """The weights change only on the boundary micro-batch; a blend on any
         other one re-applies the decay to unchanged weights (decay**gas)."""
-        hits = [i for i in range(4 * gas) if ema_should_update(i, 1, 0, gas)]
-        assert hits == [gas - 1, 2 * gas - 1, 3 * gas - 1, 4 * gas - 1]
+        hits = [i for i in range(1, 4 * gas + 1) if ema_should_update(i, 1, 0, gas)]
+        assert hits == [gas, 2 * gas, 3 * gas, 4 * gas]
 
     def test_frequency_and_warmup_count_optimizer_steps(self) -> None:
         gas = 2
-        hits = [i for i in range(40) if ema_should_update(i, 5, 0, gas)]
-        assert [i // gas for i in hits] == [0, 5, 10, 15]
-        first = next(i for i in range(40) if ema_should_update(i, 1, 3, gas))
+        hits = [i for i in range(1, 41) if ema_should_update(i, 5, 0, gas)]
+        assert [i // gas for i in hits] == [5, 10, 15, 20]
+        first = next(i for i in range(1, 41) if ema_should_update(i, 1, 3, gas))
         assert first // gas == 3
 
 
@@ -511,12 +462,11 @@ class TestRestoreBestWeightsWiring:
     """The early-stopping best-weights restore must be present and guarded."""
 
     def test_restore_block_is_wired(self) -> None:
-        import inspect
 
         # The loop body moved to pipelines/training_loop.py (WS-3 PR-2).
-        from spectramr.pipelines import training_loop
+        from spectramr.pipelines.training.loop import execute as loop_execute
 
-        src = inspect.getsource(training_loop._execute_training_loop)
+        src = getsource(loop_execute._execute_training_loop)
         # (1) the best path is tracked, (2) gated on the flag, (3) reloaded.
         assert "best_checkpoint_path = str(best_path)" in src
         assert "restore_best_weights" in src
@@ -545,11 +495,9 @@ def test_tb_writer_created_only_on_rank_zero():
     is the SEAM: the pipeline must pass its rank through, because a writer that
     defaults `is_rank_zero=True` would silently give every rank an event file.
     """
-    import inspect  # noqa: PLC0415
 
-    from spectramr.pipelines import train  # noqa: PLC0415
 
-    src = inspect.getsource(train.run_training_pipeline)
+    src = pipeline_source()
     assert "is_rank_zero=_is_rank_zero" in src, (
         "the pipeline must forward its rank to TensorBoardWriter; the default "
         "is True, so an omitted argument gives EVERY rank an event dir"
@@ -557,9 +505,61 @@ def test_tb_writer_created_only_on_rank_zero():
 
 
 def test_validation_image_save_gated_on_main_rank():
-    import inspect  # noqa: PLC0415
+    from tests.fixtures.pipeline_source import function_source
 
-    from spectramr.pipelines import train  # noqa: PLC0415
-
-    src = inspect.getsource(train._run_validation)
+    src = function_source("log_validation_images")
     assert "RankUtility.is_main_rank()" in src
+
+
+# ---------------------------------------------------------------------------
+# Stage A residual: calibration split and artifact hooks
+# ---------------------------------------------------------------------------
+
+
+def test_only_a_calibration_pass_swaps_in_the_calibration_split(monkeypatch):
+    from types import SimpleNamespace
+
+    from spectramr.config.schemas.validation import ValidationSamplingConfigSchema
+    from spectramr.infrastructure.calibration import residual_calibration
+    from spectramr.pipelines.training import calibration
+
+    monkeypatch.setattr(residual_calibration, "calibration_pass_settings", lambda s: ("split", s))
+    plain = SimpleNamespace(validation=SimpleNamespace(sampling=ValidationSamplingConfigSchema()))
+    assert calibration._calibration_split_if_calibrating(plain) is plain
+    sampling = ValidationSamplingConfigSchema(residual={"calibrate": True})
+    calibrating = SimpleNamespace(validation=SimpleNamespace(sampling=sampling))
+    assert calibration._calibration_split_if_calibrating(calibrating) == ("split", calibrating)
+
+
+def test_the_artifact_is_written_after_a_successful_pass_only():
+    from types import SimpleNamespace
+
+    from spectramr.pipelines.training import calibration
+
+    calls = []
+    strategy = SimpleNamespace(finish_residual_calibration=lambda: calls.append(1) or "k.json")
+    log = SimpleNamespace(log_info=lambda msg: None)
+    failed = {"success": False}
+    calibration._finish_residual_calibration(strategy, failed, log)
+    assert calls == [] and "residual_calibration" not in failed
+    ok = {"success": True}
+    calibration._finish_residual_calibration(strategy, ok, log)
+    assert ok["residual_calibration"] == "k.json"
+
+
+def test_a_calibration_pass_on_several_ranks_is_refused(monkeypatch):
+    """PLANTED: each rank would fit its own validation shard and race to write one artifact."""
+    from types import SimpleNamespace
+
+    from spectramr.config.schemas.validation import ValidationSamplingConfigSchema
+    from spectramr.infrastructure.calibration import residual_calibration
+    from spectramr.pipelines.training import calibration
+
+    monkeypatch.setattr(residual_calibration, "calibration_pass_settings", lambda s: s)
+    sampling = ValidationSamplingConfigSchema(residual={"calibrate": True})
+    calibrating = SimpleNamespace(validation=SimpleNamespace(sampling=sampling))
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    with pytest.raises(ValueError, match="single-GPU, single-process"):
+        calibration._calibration_split_if_calibrating(calibrating)
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    assert calibration._calibration_split_if_calibrating(calibrating) is calibrating

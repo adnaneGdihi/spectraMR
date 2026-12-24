@@ -2,6 +2,7 @@ import numpy as np
 import torch
 
 from spectramr.config.schemas.enums import SchedulerTypes
+from spectramr.core.compute_device import resolve_torch_device
 
 from .base_diffusion import Diffusion
 
@@ -32,19 +33,11 @@ class RicianDiffusion(Diffusion):
         v_max: float = 10.0,
         v_schedule: str = "linear",
     ):
-        # Set device to CPU if CUDA is not available or None
-        """__init__.
-
-        Args:
-            timesteps (int): Description.
-            beta_schedule (str): Description.
-            device (str): Description.
-            v_min (float): Description.
-            v_max (float): Description.
-            v_schedule (str): Description.
-        """
-        if device is None or (device == "cuda" and not torch.cuda.is_available()):
-            device = "cpu"
+        # The accelerated-run contract picks the device: an unspecified or unavailable one raises
+        # instead of landing on CPU; CPU only when the caller asks for it.
+        device = resolve_torch_device(
+            None if device is None else str(device), pipeline="train", source="RicianDiffusion(device=)"
+        ).device
         self.device = device
 
         super().__init__(timesteps, beta_schedule, device)
@@ -78,15 +71,6 @@ class RicianDiffusion(Diffusion):
         self.stds = torch.from_numpy(stds_np).float().to(device)
 
     def q_sample(self, x_start, t, noise=None):
-        """q_sample.
-
-        Args:
-            x_start (Any): Description.
-            t (Any): Description.
-            noise (Any): Description.
-        Returns:
-            Any: Description.
-        """
         if noise is None:
             # Extract scheduled parameters for the given timesteps t
             v_t = self._extract(self.v_schedule, t, x_start.shape)

@@ -10,17 +10,23 @@ Coordinates the full campaign lifecycle:
 
 from __future__ import annotations
 
+import json
 import logging
+import subprocess
 import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from spectramr.config.io import read_yaml_dict
 from spectramr.config.schemas.campaign import (
     CampaignConfigSchema,
     CampaignExperimentSchema,
+    ConfigOverrideValue,
     SlurmDefaultsSchema,
+    override_assignments,
 )
+from spectramr.config.schemas.enums import ConfigKind
 from spectramr.core.dispatch_snapshot import write_snapshot
 from spectramr.infrastructure.checkpointing.layout import CheckpointLayout
 from spectramr.infrastructure.checkpointing.payload import CONVERTER
@@ -33,10 +39,15 @@ from spectramr.infrastructure.checkpointing.select import (
 from spectramr.infrastructure.orchestration.ablation_config_generator import (
     AblationConfigGenerator,
 )
-from spectramr.infrastructure.orchestration.campaign_state import (
-    CampaignState,
-    ExperimentStatus,
+from spectramr.infrastructure.orchestration.campaign_state import CampaignState
+from spectramr.infrastructure.orchestration.campaign_status import ExperimentStatus
+from spectramr.infrastructure.orchestration.lifecycle_preflight import (
+    arm_yaml_reader,
+    refuse_illegal_order,
+    refuse_too_few_seeds,
 )
+from spectramr.infrastructure.orchestration.operation_launch import OPERATION_VERB
+from spectramr.infrastructure.orchestration.protocol_admission import refuse_protocol_violations
 from spectramr.infrastructure.orchestration.slurm_backend import JobStatus, SLURMBackend
 
 logger = logging.getLogger(__name__)
@@ -240,6 +251,10 @@ class CampaignOrchestrator:
             CampaignState with job IDs populated.
         """
         config = CampaignConfigSchema.from_yaml(campaign_config_path)
+        # Before any directory or script exists, so a dry run refuses an illegal order too.
+        refuse_illegal_order(config, arm_yaml_reader(self._resolve_config_path))
+        refuse_too_few_seeds(config)
+        refuse_protocol_violations(config, arm_yaml_reader(self._resolve_config_path))
         campaign_dir = Path(self.base_dir) / config.output_dir
         campaign_dir.mkdir(parents=True, exist_ok=True)
 
@@ -260,6 +275,11 @@ class CampaignOrchestrator:
         else:
             logger.info(f"  Experiments: {filtered_count_after}")
         logger.info(f"  Ablation axes: {len(config.ablation_axes)}")
+        if config.config_overrides:
+            logger.info(
+                "  Config overrides (every arm): %s",
+                "  ".join(override_assignments(config.config_overrides)),
+            )
         logger.info(f"  Output: {campaign_dir}")
         logger.info(f"  Dry run: {self.dry_run}")
         logger.info(f"  Resume mode: {self.resume_mode}")
@@ -273,6 +293,7 @@ class CampaignOrchestrator:
             description=config.description,
             test_manifest=config.test_manifest,
             resume_mode=self.resume_mode,
+            config_overrides=dict(config.config_overrides),
         )
 
         # Dispatch based on execution mode
@@ -300,27 +321,31 @@ class CampaignOrchestrator:
         handled = self._prior_handled(campaign_dir)
 
         # Collect all experiments to submit
-        experiments_to_submit: list[tuple[str, str, str, dict]] = []
-        # (name, config_path, role, slurm_overrides)
+        experiments_to_submit: list[tuple[str, str, str, dict, dict]] = []
+        # (name, config_path, role, slurm_overrides, config_overrides)
 
         # 1. Named experiments (post-filter)
         for exp in filtered_experiments:
             config_path = self._resolve_config_path(exp.config)
-            experiments_to_submit.append((exp.name, config_path, exp.role, exp.slurm_overrides))
+            experiments_to_submit.append(
+                (exp.name, config_path, exp.role, exp.slurm_overrides, config.overrides_for(exp))
+            )
 
         # 2. Ablation experiments (generate configs)
         if config.ablation_axes:
             ablation_configs = self._generate_ablation_configs(config, campaign_dir)
             for abl_path in ablation_configs:
                 abl_name = Path(abl_path).stem
-                experiments_to_submit.append((abl_name, abl_path, "ablation", {}))
+                experiments_to_submit.append(
+                    (abl_name, abl_path, "ablation", {}, dict(config.config_overrides))
+                )
 
         # Submit each experiment
         submitted = 0
         failed = 0
 
         skipped = 0
-        for name, cfg_path, role, overrides in experiments_to_submit:
+        for name, cfg_path, role, overrides, arm_config_overrides in experiments_to_submit:
             # Resume: carry the prior status forward (so the saved state stays
             # complete) and do NOT re-submit.
             if name in handled:
@@ -364,6 +389,7 @@ class CampaignOrchestrator:
                     slurm_params=slurm_params,
                     test_manifest_path=test_manifest_path,
                     role=role,
+                    config_overrides=arm_config_overrides,
                 )
                 state.experiments.append(exp_status)
                 if exp_status.status == "failed":
@@ -427,6 +453,21 @@ class CampaignOrchestrator:
         already-handled arms forward and drops them from the array; ``--fresh``
         refuses arms whose output dir already holds checkpoints.
         """
+        # One sbatch header serves every task, so a per-arm override could only be dropped.
+        overridden = [
+            f"{e.name} ({', '.join(sorted(e.slurm_overrides))})"
+            for e in filtered_experiments
+            if e.slurm_overrides
+        ]
+        if overridden:
+            raise ValueError(
+                "execution: array renders one #SBATCH header for every task, so per-arm "
+                "slurm_overrides cannot apply; these arms set them: "
+                + "; ".join(overridden)
+                + ". Use execution: parallel, or move the arms to their own array campaign "
+                "with those resources in slurm_defaults."
+            )
+
         handled = self._prior_handled(campaign_dir)
 
         # Resolve the surviving arms (existing configs, not already handled).
@@ -480,12 +521,20 @@ class CampaignOrchestrator:
 
         if self.fresh:
             self._refuse_stale_checkpoints(manifest_arms)
+        slurm_params = self._resolve_slurm_params(config)
+        self._refuse_world_size_mismatch(manifest_arms, slurm_params)
 
         # Freeze the manifest (one resolved config per line, array-index order).
         manifest_path = campaign_dir / "array_manifest.txt"
         manifest_path.write_text("\n".join(cfg for _n, _r, cfg, _s, _o in manifest_arms) + "\n")
         # Each task checks its HEAD and YAML against this record at start (#2662).
         snapshot_file = write_snapshot(manifest_path, self.base_dir)
+        # Campaign overrides travel as one frozen file every task reads (--overrides-file).
+        overrides_path: Path | None = None
+        if config.config_overrides:
+            overrides_path = campaign_dir / "array_overrides.txt"
+            overrides_path.write_text("\n".join(override_assignments(config.config_overrides)) + "\n")
+            logger.info(f"  Overrides file (every task): {overrides_path}")
 
         # Pre-create per-arm output dirs so _discover_results has somewhere to look.
         for _n, _r, _cfg, _s, out in manifest_arms:
@@ -500,11 +549,13 @@ class CampaignOrchestrator:
             base_dir=self.base_dir,
             concurrency=concurrency,
             dispatch_dir=str(campaign_dir / "dispatch"),
-            slurm_params=self._resolve_slurm_params(config),
+            slurm_params=slurm_params,
             resume=self.resume_checkpoints,
             fresh=self.fresh,
             manifest_text=manifest_path.read_text(),
             snapshot_text=snapshot_file.read_text(),
+            overrides_file=None if overrides_path is None else str(overrides_path),
+            overrides_file_text=None if overrides_path is None else overrides_path.read_text(),
         )
         array_job_id = self.slurm.submit_job(script)
         logger.info(
@@ -535,6 +586,37 @@ class CampaignOrchestrator:
         logger.info(f"  State saved: {state.campaign_dir}/campaign_state.json")
         logger.info(f"  Monitor: python -m spectramr.cli campaign status {campaign_dir}")
         return state
+
+    @staticmethod
+    def _refuse_world_size_mismatch(
+        manifest_arms: list[tuple[str, str, str, str, Path]],
+        slurm_params: dict[str, Any],
+    ) -> None:
+        """Raise if the array's GPU grant contradicts an arm's rank count.
+
+        Every array task gets the same ``gpus`` and torchrun starts one rank per GPU,
+        while ``data.loader.batch_size`` is per rank: a mismatch changes the arm's
+        global batch and sample budget. An arm on a multi-GPU array must therefore
+        declare ``parallel.num_devices`` equal to the grant; on a 1-GPU array an
+        undeclared arm is the single-rank default. A raw YAML read, like the launch
+        verb's, because no config is loaded at submit time.
+        """
+        gpus = int(slurm_params.get("gpus") or 1)
+        bad = []
+        for name, _role, cfg, _stem, _out in manifest_arms:
+            parallel = read_yaml_dict(cfg).get("parallel")
+            declared = parallel.get("num_devices") if isinstance(parallel, dict) else None
+            if declared is None and gpus > 1:
+                bad.append(f"{name} (no parallel.num_devices)")
+            elif declared is not None and int(declared) != gpus:
+                bad.append(f"{name} (parallel.num_devices={declared})")
+        if bad:
+            raise ValueError(
+                f"The array grants {gpus} GPU(s) per task, so torchrun starts {gpus} "
+                f"rank(s) and the global batch is batch_size x {gpus}; these arms "
+                f"declare otherwise: " + ", ".join(bad) + ". Put arms with a different "
+                "rank count in their own campaign, or set parallel.num_devices to the grant."
+            )
 
     @staticmethod
     def _refuse_stale_checkpoints(manifest_arms: list[tuple[str, str, str, str, Path]]) -> None:
@@ -569,6 +651,7 @@ class CampaignOrchestrator:
         slurm_params: dict[str, Any],
         test_manifest_path: str | None,
         role: str,
+        config_overrides: dict[str, ConfigOverrideValue] | None = None,
     ) -> ExperimentStatus:
         """Submit (SLURM) or run (container) a single arm via ``self.where``."""
         if self.where == "slurm":
@@ -580,6 +663,7 @@ class CampaignOrchestrator:
                 slurm_params=slurm_params,
                 resume=self.resume_checkpoints,
                 test_manifest=test_manifest_path,
+                config_overrides=config_overrides or None,
             )
             job_id = self.slurm.submit_job(script)
             logger.info(f"✓ Submitted {name} → Job {job_id}")
@@ -598,6 +682,7 @@ class CampaignOrchestrator:
             exp_output=exp_output,
             slurm_params=slurm_params,
             role=role,
+            config_overrides=config_overrides,
         )
 
     def _run_arm_in_container(
@@ -608,6 +693,7 @@ class CampaignOrchestrator:
         exp_output: Path,
         slurm_params: dict[str, Any],
         role: str,
+        config_overrides: dict[str, ConfigOverrideValue] | None = None,
     ) -> ExperimentStatus:
         """Run one arm in a container (docker/apptainer), synchronously.
 
@@ -620,12 +706,14 @@ class CampaignOrchestrator:
         from spectramr.infrastructure.execution import (
             ApptainerBackend,
             DockerBackend,
-            SpectraMRInvocation,
             ResourceSpec,
+            SpectraMRInvocation,
         )
 
         backend = {"docker": DockerBackend, "apptainer": ApptainerBackend}[self.where]()
         extra = ["-O", f"training.output_dir={exp_output}"]
+        for assignment in override_assignments(config_overrides or {}):
+            extra += ["-O", assignment]
         if self.resume_checkpoints:
             extra += ["--resume", "auto"]
         invocation = SpectraMRInvocation(verb="train", config=cfg_path, extra_args=tuple(extra))
@@ -711,18 +799,34 @@ class CampaignOrchestrator:
     _UNKNOWN_TERMINAL_POLLS = 2
 
     def _has_completion_artifact(self, exp: ExperimentStatus) -> bool:
-        """A job that vanished from SLURM most likely COMPLETED (and aged out of
-        sacct's retention) if it left a checkpoint; otherwise treat it as FAILED.
-        Probing an artifact avoids both a false success and silently discarding a
-        finished run's results."""
+        """Whether a job that vanished from SLURM left the evidence of a finished run.
+
+        A checkpoint alone is not that evidence: a run killed mid-training leaves one
+        too. The run's own ``run_summary.json`` must report ``success: true`` without a
+        wall-clock yield; anything else is treated as FAILED.
+        """
         if not exp.output_dir:
             return False
         # Mid-conversion the files present say nothing about completion; surface it.
         refuse_pending_conversion(exp.output_dir)
-        if CheckpointLayout.for_run(exp.output_dir).entries():
-            return True
-        _warn_pre_v1_only(exp.output_dir, "is not counted as a completion artifact")
-        return False
+        if not CheckpointLayout.for_run(exp.output_dir).entries():
+            _warn_pre_v1_only(exp.output_dir, "is not counted as a completion artifact")
+            return False
+        try:
+            summary = json.loads((Path(exp.output_dir) / "run_summary.json").read_text())
+        except (OSError, ValueError):
+            summary = None
+        finished = (
+            isinstance(summary, dict)
+            and summary.get("success") is True
+            and not summary.get("wall_clock_yield")
+        )
+        if not finished:
+            logger.warning(
+                f"  {exp.name}: checkpoints exist but run_summary.json does not report a "
+                "finished run; not counted as completed"
+            )
+        return finished
 
     def check_progress(
         self,
@@ -770,7 +874,13 @@ class CampaignOrchestrator:
             )
         ]
         statuses = self.slurm.query_batch_status(plain_jobs)
-        task_statuses = self.slurm.query_array_task_status(array_jobs)
+        # A failed or timed-out sacct read leaves the array arms as they were this poll: an
+        # absent task would otherwise count toward the vanished-job completion rule.
+        try:
+            task_statuses = self.slurm.query_array_task_status(array_jobs)
+        except (RuntimeError, subprocess.TimeoutExpired) as exc:
+            logger.warning(f"array task status unavailable this poll; arms unchanged: {exc}")
+            task_statuses = None
 
         # Update experiment states
         for exp in state.experiments:
@@ -779,6 +889,8 @@ class CampaignOrchestrator:
             was_pending = exp.status == "conversion_pending"
 
             if exp.array_task_id is not None:
+                if task_statuses is None:
+                    continue
                 job_status = task_statuses.get((exp.slurm_job_id, exp.array_task_id))
                 if job_status is None:
                     # Not in sacct yet: treated as UNKNOWN, which caps the polls below.
@@ -1045,11 +1157,17 @@ class CampaignOrchestrator:
 
                 # checkpoint_from → the parent's checkpoint, chosen when this job starts.
                 checkpoint_injections: dict[str, str] | None = None
-                if exp.checkpoint_from:
-                    ref = exp.checkpoint_from
-                    parent_output = campaign_dir / ref.experiment
-                    checkpoint_injections = {ref.inject_as: str(parent_output)}
-                    logger.info(f"  ⬆ {exp.name}: injecting {ref.inject_as} from {parent_output}")
+                parents = exp.checkpoint_parents
+                if parents:
+                    # A list (one --source per entry, in order) needs a distinct key per entry.
+                    checkpoint_injections = {
+                        (f"{ref.inject_as}[{i}]" if len(parents) > 1 else ref.inject_as): str(
+                            campaign_dir / ref.experiment
+                        )
+                        for i, ref in enumerate(parents)
+                    }
+                    for key, parent_output in checkpoint_injections.items():
+                        logger.info(f"  ⬆ {exp.name}: injecting {key} from {parent_output}")
 
                 # Generate and submit
                 script = SLURMBackend.generate_job_script(
@@ -1058,10 +1176,11 @@ class CampaignOrchestrator:
                     output_dir=str(exp_output),
                     base_dir=self.base_dir,
                     slurm_params=slurm_params,
-                    resume=self.resume_checkpoints,
+                    resume=self.resume_checkpoints and exp.kind == ConfigKind.TRAIN,
                     test_manifest=test_manifest_path,
-                    config_overrides=None,
+                    config_overrides=config.overrides_for(exp) or None,
                     checkpoint_injections=checkpoint_injections,
+                    verb=OPERATION_VERB if exp.kind == ConfigKind.OPERATION else "train",
                 )
 
                 try:

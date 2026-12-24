@@ -28,7 +28,6 @@ from spectramr.infrastructure.physics.relaxation_priors import (
     bottomley_table_snapshot,
 )
 
-
 # ---------------------------------------------------------------------------
 # Closed-form sanity at canonical field strengths
 # ---------------------------------------------------------------------------
@@ -197,3 +196,21 @@ def test_tensor_prior_does_not_sync_the_gpu() -> None:
         bottomley_t1_tensor(b0, "white_matter")
     finally:
         torch.cuda.set_sync_debug_mode("default")
+
+
+def test_tensor_prior_skips_the_host_check_for_any_accelerator_backend() -> None:
+    from typing import ClassVar
+
+    import torch
+
+    from spectramr.infrastructure.physics.relaxation_priors import bottomley_t1_tensor
+    from tests.utils.fake_cuda_backend import FakeCudaBackend, replace_backend
+
+    class _AcceleratedHost(FakeCudaBackend):
+        device_type: ClassVar[str] = "cpu"
+
+    previous = replace_backend(_AcceleratedHost())
+    try:
+        bottomley_t1_tensor(torch.tensor([0.3, 0.0]), "white_matter")
+    finally:
+        replace_backend(previous)

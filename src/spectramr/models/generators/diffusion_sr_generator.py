@@ -24,11 +24,6 @@ class TimeEmbedding(nn.Module):
     """Sinusoidal time embedding for diffusion models."""
 
     def __init__(self, dim: int):
-        """__init__.
-
-        Args:
-            dim (int): Description.
-        """
         super().__init__()
         self.dim = dim
 
@@ -39,20 +34,7 @@ class TimeEmbedding(nn.Module):
             t: Time steps tensor of shape (batch_size,)
 
         Returns:
-            Time embeddings of shape (batch_size, dim)
-
-        forward method for TimeEmbedding.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            t (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Time embeddings of shape (batch_size, dim)"""
         half_dim = self.dim // 2
         emb = math.log(10000) / (half_dim - 1)
         emb = torch.exp(torch.arange(half_dim, device=t.device) * -emb)
@@ -70,12 +52,6 @@ class DiffusionAttentionBlock(nn.Module):
     """Self-attention block for diffusion models."""
 
     def __init__(self, channels: int, num_heads: int = 8):
-        """__init__.
-
-        Args:
-            channels (int): Description.
-            num_heads (int): Description.
-        """
         super().__init__()
         self.channels = channels
         self.num_heads = num_heads
@@ -85,25 +61,6 @@ class DiffusionAttentionBlock(nn.Module):
         self.proj = nn.Conv2d(channels, channels, 1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for DiffusionAttentionBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         B, C, H, W = x.shape
         h = self.num_heads
 
@@ -138,14 +95,6 @@ class DiffusionResBlock(nn.Module):
         time_emb_dim: int,
         dropout: float = 0.1,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            time_emb_dim (int): Description.
-            dropout (float): Description.
-        """
         super().__init__()
 
         self.time_emb = nn.Linear(time_emb_dim, out_channels)
@@ -172,27 +121,6 @@ class DiffusionResBlock(nn.Module):
 
     def forward(self, x: torch.Tensor, t_emb: torch.Tensor) -> torch.Tensor:
         # Time embedding
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            t_emb (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for DiffusionResBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t_emb (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         t_emb = self.time_emb(t_emb)
         t_emb = t_emb[:, :, None, None]  # Add spatial dimensions
 
@@ -220,14 +148,6 @@ class DownBlock(nn.Module):
         time_emb_dim: int,
         has_attention: bool = False,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            time_emb_dim (int): Description.
-            has_attention (bool): Description.
-        """
         super().__init__()
 
         self.res_block = DiffusionResBlock(in_channels, out_channels, time_emb_dim)
@@ -241,27 +161,6 @@ class DownBlock(nn.Module):
         )
 
     def forward(self, x: torch.Tensor, t_emb: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            t_emb (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for DownBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t_emb (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = self.res_block(x, t_emb)
         if self.attention:
             x = self.attention(x)
@@ -279,14 +178,6 @@ class UpBlock(nn.Module):
         time_emb_dim: int,
         has_attention: bool = False,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            time_emb_dim (int): Description.
-            has_attention (bool): Description.
-        """
         super().__init__()
 
         self.res_block = DiffusionResBlock(in_channels, out_channels, time_emb_dim)
@@ -300,27 +191,6 @@ class UpBlock(nn.Module):
         )
 
     def forward(self, x: torch.Tensor, t_emb: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-            t_emb (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for UpBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t_emb (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x = self.res_block(x, t_emb)
         if self.attention:
             x = self.attention(x)
@@ -341,17 +211,6 @@ class DiffusionUNet(nn.Module):
         attention_levels: list[int] | None = None,
         dropout: float = 0.1,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            base_channels (int): Description.
-            time_emb_dim (int): Description.
-            num_res_blocks (int): Description.
-            attention_levels (Optional[list[int]]): Description.
-            dropout (float): Description.
-        """
         super().__init__()
 
         if attention_levels is None:
@@ -511,15 +370,6 @@ class GaussianDiffusion(nn.Module):
         beta_end: float = 0.02,
         scale_factor: int = 4,
     ):
-        """__init__.
-
-        Args:
-            model (nn.Module): Description.
-            timesteps (int): Description.
-            beta_start (float): Description.
-            beta_end (float): Description.
-            scale_factor (int): Description.
-        """
         super().__init__()
 
         self.model = model
@@ -753,18 +603,8 @@ class DiffusionSRGenerator(nn.Module):
         scale_factor: int = 1,
         timesteps: int = 1000,
         base_channels: int = 64,
-        time_emb_dim: int = 128,
+        time_embedding_dim: int = 128,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            scale_factor (int): Description.
-            timesteps (int): Description.
-            base_channels (int): Description.
-            time_emb_dim (int): Description.
-        """
         super().__init__()
 
         self.scale_factor = scale_factor
@@ -778,7 +618,7 @@ class DiffusionSRGenerator(nn.Module):
             in_channels=in_channels,
             out_channels=out_channels,
             base_channels=base_channels,
-            time_emb_dim=time_emb_dim,
+            time_emb_dim=time_embedding_dim,
         )
 
         # Diffusion process
@@ -819,21 +659,7 @@ class DiffusionSRGenerator(nn.Module):
             timesteps: Optional diffusion timesteps tensor
 
         Returns:
-            Super-resolved high-resolution image
-
-        forward method for DiffusionSRGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            lr_image (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            timesteps (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Super-resolved high-resolution image"""
         if lr_image.numel() == 0 or lr_image.shape[0] == 0:
             raise RuntimeError("Input tensor must not be empty")
 
@@ -944,15 +770,6 @@ class DiffusionSRGenerator(nn.Module):
         t: torch.Tensor | None = None,
         noise: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """p_losses.
-
-        Args:
-            x_start (Optional[torch.Tensor]): Description.
-            t (Optional[torch.Tensor]): Description.
-            noise (Optional[torch.Tensor]): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         if x_start is None:
             shape = (
                 1,
@@ -972,14 +789,6 @@ class DiffusionSRGenerator(nn.Module):
         x: torch.Tensor | None = None,
         t: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """p_sample.
-
-        Args:
-            x (Optional[torch.Tensor]): Description.
-            t (Optional[torch.Tensor]): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         if x is None:
             shape = (
                 1,
@@ -1004,14 +813,6 @@ class DiffusionSRGenerator(nn.Module):
         shape: tuple[int, ...] | None = None,
         num_inference_steps: int | None = None,
     ) -> torch.Tensor:
-        """p_sample_loop.
-
-        Args:
-            shape (Optional[tuple[int, ...]]): Description.
-            num_inference_steps (Optional[int]): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         if shape is None:
             shape = (
                 1,
@@ -1030,15 +831,6 @@ class DiffusionSRGenerator(nn.Module):
         t: torch.Tensor | None = None,
         noise: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """q_sample.
-
-        Args:
-            x_start (Optional[torch.Tensor]): Description.
-            t (Optional[torch.Tensor]): Description.
-            noise (Optional[torch.Tensor]): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         if x_start is None:
             shape = (
                 1,

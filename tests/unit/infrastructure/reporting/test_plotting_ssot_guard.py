@@ -1,8 +1,8 @@
 """Plotting-SSOT ratchet guard.
 
 Figures must be produced ONLY inside ``src/spectramr/infrastructure/reporting/``
-(the plotting SSOT), with two sanctioned second surfaces — the sim2rank
-meta-evaluation figures and dataset EDA — plus a frozen baseline of pre-existing
+(the plotting SSOT), with one sanctioned second surface — the sim2rank
+meta-evaluation figures — plus a frozen baseline of pre-existing
 emitters kept out of scope by the report-only consolidation. The test fails on any
 NEW figure-emitting call added elsewhere under ``src/spectramr/`` so plotting cannot
 drift back out of the reporting pipeline (the ``no_new_*`` ratchet pattern).
@@ -15,17 +15,15 @@ from pathlib import Path
 
 # Figure-emitting call sites forbidden outside the reporting SSOT. Require a
 # trailing ``(`` so a docstring mentioning "savefig" is not a false positive.
-_EMIT = re.compile(r"\.(?:savefig|write_html|write_image)\s*\(|\bplt\.show\s*\(")
+# ``WRITER.write_image`` is the data layer's pixel writer, not plotly's figure export.
+_EMIT = re.compile(r"\.(?:savefig|write_html)\s*\(|(?<!WRITER)\.write_image\s*\(|\bplt\.show\s*\(")
 
 _SRC = Path("src/spectramr")
 _REPORTING = _SRC / "infrastructure" / "reporting"
 
-# Permanent exceptions: sim2rank meta-evaluation and dataset EDA are sanctioned
-# second surfaces (their own ``spectramr meta`` / EDA paths, never ``spectramr report``).
-_ALLOWED_DIRS = (
-    _SRC / "core" / "metrics" / "meta_evaluation",
-    _SRC / "data" / "eda",
-)
+# Permanent exception: sim2rank meta-evaluation is a sanctioned second surface
+# (``spectramr meta``, never ``spectramr report``). Dataset EDA plots live under reporting/eda.
+_ALLOWED_DIRS = (_SRC / "core" / "metrics" / "meta_evaluation",)
 
 # Frozen baseline: pre-existing emitters left out of scope by the report-only
 # consolidation. New violations must NOT be added; these are migration candidates.
@@ -73,4 +71,10 @@ def test_baseline_entries_still_exist() -> None:
     # Prune a baseline entry once its emitter is migrated/removed so the ratchet
     # tightens — a stale exception would silently permit a regression.
     stale = sorted(rel for rel in _BASELINE if not (_SRC / rel).exists())
+    stale += sorted(d.as_posix() for d in _ALLOWED_DIRS if not d.is_dir())
     assert not stale, f"stale SSOT-guard baseline entries (remove them): {stale}"
+
+
+def test_the_detector_tells_plotly_export_from_the_pixel_writer() -> None:
+    assert _EMIT.search("fig.write_image(path)")
+    assert not _EMIT.search("WRITER.write_image(path, array, mode=mode)")

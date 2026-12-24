@@ -14,7 +14,7 @@ from typing import Any, ClassVar
 
 import torch
 
-from spectramr.config.schemas.enums import Regime, Task
+from spectramr.config.schemas.enums import LifecycleStage, Regime, Task
 from spectramr.data.batch_types import read_batch_field
 from spectramr.infrastructure.distributed.owned_modules import OWNED_MODULE, OwnedParameter
 from spectramr.models.capabilities import StrategyCapabilities
@@ -34,13 +34,15 @@ class OneShotMultiParameterStrategy(ReconstructionTrainingStrategy):
     #: signal-synthesis consistency loss that RAISES rather than degrade when the
     #: physics anchor cannot be fed.
     capabilities: ClassVar[StrategyCapabilities] = StrategyCapabilities(
+        paradigm="multi_param_mapping",
         workflows=frozenset({Regime.QUANTITATIVE}),
         tasks=frozenset({Task.PARAMETER_MAPPING}),
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
     )
 
     @classmethod
     def owned_module_declarations(cls, config: Any) -> tuple[tuple[str, str], ...]:
-        cfg = getattr(getattr(config, "training", None), "multi_parameter", None)
+        cfg = getattr(config.training, "multi_parameter", None)
         weighted = getattr(cfg, "uncertainty_weighting", False)
         own = (("_log_sigmas", OWNED_MODULE),) if weighted else ()
         return (*super().owned_module_declarations(config), *own)

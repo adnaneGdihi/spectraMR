@@ -1,4 +1,4 @@
-"""Write a minimal schema-1 RunState for reader tests, through the real codec."""
+"""Write a minimal schema-2 RunState for reader tests, through the real codec."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from typing import Any
 
 from spectramr.infrastructure.checkpointing import codecs
 from spectramr.infrastructure.checkpointing.payload import build_meta
+from tests.fixtures.manifest_stub import stub_manifest
 
 
 def write_run_state(
@@ -16,6 +17,8 @@ def write_run_state(
     ema: dict | None = None,
     role: str = "best",
     extra_parts: dict[str, Any] | None = None,
+    transform_signature: str | None = None,
+    manifest: dict[str, Any] | None = None,
 ) -> Path:
     """``extra_parts`` adds any other RunState part (``optim``, ``sched``, ``rng``...)."""
     fmt = path.suffix.removeprefix(".")
@@ -27,6 +30,8 @@ def write_run_state(
         fmt=fmt,
         topology={"world_size": 1, "parallel_strategy": "none"},
         best_metric={"name": "val_psnr", "value": 30.0} if role == "best" else None,
+        transform_signature=transform_signature,
+        manifest=manifest or stub_manifest(),
     )
     state = {"meta": meta, "models": models}
     if ema is not None:

@@ -11,6 +11,8 @@ live experiments/campaigns):
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -44,7 +46,9 @@ def test_synthetic_pathology_forwards_composited_tensors(monkeypatch):
     monkeypatch.setattr(
         SyntheticPathologyAugStrategy,
         "_ensure_sampler",
-        lambda self, device: (lambda x: (torch.ones_like(x), torch.ones_like(x[:, :1]))),
+        lambda self, device: SimpleNamespace(
+            draw=lambda x: (torch.ones_like(x), torch.ones_like(x[:, :1]))
+        ),
     )
     captured = {}
     parent = type(s).__mro__[1]

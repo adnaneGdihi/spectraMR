@@ -53,7 +53,6 @@ DEFAULT_TISSUE_ORDER: tuple[TissueClass, ...] = (
 
 @register_loss(
     name="contrast_consistency",
-    aliases=["ContrastConsistencyLoss", "bottomley_consistency"],
     domain="image",
     workflows=frozenset({Regime.QUANTITATIVE}),
     tasks=frozenset({Task.PARAMETER_MAPPING}),

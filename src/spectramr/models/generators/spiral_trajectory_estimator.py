@@ -57,19 +57,18 @@ class SpiralTrajectoryEstimator(nn.Module):
         out_channels: int = 2,
         *,
         girf_param_dim: int = 65,
-        n_axes: int = 2,
+        num_axes: int = 2,
         freeze_estimator: bool = False,
-        **kwargs: Any,
     ) -> None:
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
-        self.n_axes = n_axes
+        self.n_axes = num_axes
         self.freeze_estimator = freeze_estimator
         # Learnable GIRF FIR per axis (init = delta → identity → Δk̂=0 at θ0).
-        self.girf = GIRFKernel(n_axes=n_axes, kernel_size=girf_param_dim)
+        self.girf = GIRFKernel(n_axes=num_axes, kernel_size=girf_param_dim)
         # Constant per-axis k-space offset (the k0 / B0-as-k0 term).
-        self.k0 = nn.Parameter(torch.zeros(n_axes))
+        self.k0 = nn.Parameter(torch.zeros(num_axes))
         if freeze_estimator:
             # Δk=0 / no-estimate baseline (pitfall #17): freeze θ at the identity
             # so Δk̂≡0 (the nominal-trajectory control the trainable arm must beat).

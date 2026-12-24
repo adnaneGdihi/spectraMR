@@ -2,7 +2,7 @@
 
 Noise is referenced to the whole subject's k-space RMS (coils and every slice / kz plane), the
 convention of ``complex_gaussian`` in ``volume/noise.py``: the severity is ``sigma / RMS``, the
-noise RMS per complex sample over the signal RMS. ``m4raw_noise.M4RawNoiseSampler`` is not
+noise RMS per complex sample over the signal RMS. ``m4raw_noise_sampler.M4RawNoiseSampler`` is not
 reused: it draws one whole-tensor sample per call rather than one per sample (a sample's noise
 would depend on the batch), takes a (..., C, H, W) layout and a mandatory support mask, and
 defaults to the measured M4Raw matrix.
@@ -16,6 +16,7 @@ from collections.abc import Sequence
 import torch
 from torch import Tensor
 
+from spectramr.core.rank_select import argsort
 from spectramr.infrastructure.physics.degradations._common import _ensure_complex, _generator
 from spectramr.infrastructure.physics.degradations.catalogue.receive_common import (
     acquisition_ranks,
@@ -24,9 +25,13 @@ from spectramr.infrastructure.physics.degradations.catalogue.receive_common impo
     control_generator,
     positive,
     receive_op,
-    two_d,
 )
 from spectramr.infrastructure.physics.degradations.geometry import AcquisitionGeometry
+from spectramr.infrastructure.physics.degradations.native_call import (
+    NativeDomain,
+    call_native,
+    native_axis,
+)
 from spectramr.infrastructure.physics.degradations.volume.noise import _volume_rms
 from spectramr.infrastructure.physics.fft_ops import centred_freqs, fftnc, ifftnc
 from spectramr.infrastructure.physics.per_sample_rng import per_sample_rand
@@ -134,7 +139,7 @@ def emi_burst(
     u = per_sample_rand(b, generator=control_generator(x.device, seed), device=x.device)
     start = (u * (n_lines - n_max + 1)).floor().long()
     rank, _ = acquisition_ranks(geometry, d, h, x.device)
-    order = rank.flatten().argsort()  # line index at each acquisition rank
+    order = argsort(rank.flatten())  # line index at each acquisition rank
     lines = order[start.view(-1, 1) + torch.arange(n_burst, device=x.device)]  # [B, n_burst]
     k = fftnc(x, dims)
     c, w = k.shape[1], k.shape[-1]
@@ -190,6 +195,24 @@ def antialias_rolloff(
     return x * gain.to(x.real.dtype)
 
 
-correlated_coil_noise_2d = two_d(correlated_coil_noise)
-emi_burst_2d = two_d(emi_burst)
-antialias_rolloff_2d = two_d(antialias_rolloff)
+@native_axis("correlated_coil_noise", domain=NativeDomain.COMPLEX)
+def correlated_coil_noise_2d(x: Tensor, theta: float, seed: int = 0, **kw) -> Tensor:
+    """The 2-D kernel of ``correlated_coil_noise``; a nested-sequence ``coil_covariance`` becomes a tensor."""
+    cov = kw.pop("coil_covariance", None)
+    if cov is not None:
+        kw["coil_covariance"] = (
+            cov if isinstance(cov, Tensor) else torch.as_tensor(cov, device=x.device)
+        )
+    return call_native("correlated_coil_noise", x, theta, seed, **kw)
+
+
+@native_axis("emi_burst", domain=NativeDomain.COMPLEX)
+def emi_burst_2d(x: Tensor, theta: float, seed: int = 0, **kw) -> Tensor:
+    """The 2-D kernel of ``emi_burst``."""
+    return call_native("emi_burst", x, theta, seed, **kw)
+
+
+@native_axis("antialias_rolloff", domain=NativeDomain.COMPLEX)
+def antialias_rolloff_2d(x: Tensor, theta: float, seed: int = 0, **kw) -> Tensor:
+    """The 2-D kernel of ``antialias_rolloff``."""
+    return call_native("antialias_rolloff", x, theta, seed, **kw)

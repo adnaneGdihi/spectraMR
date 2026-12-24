@@ -20,7 +20,10 @@ import math
 import torch
 import torch.nn as nn
 
+from spectramr.models.initialization import kan_layer
 
+
+@kan_layer
 class FourierKANLayer(nn.Module):
     """Dense layer with Fourier Basis activations."""
 
@@ -31,14 +34,6 @@ class FourierKANLayer(nn.Module):
         grid_size: int = 5,
         add_bias: bool = True,
     ):
-        """__init__.
-
-        Args:
-            in_features (int): Description.
-            out_features (int): Description.
-            grid_size (int): Description.
-            add_bias (bool): Description.
-        """
         super().__init__()
         self.in_features = in_features
         self.out_features = out_features
@@ -61,56 +56,28 @@ class FourierKANLayer(nn.Module):
             torch.randn(out_features, in_features, 2 * grid_size)
             / (math.sqrt(in_features) * grid_size)
         )
+        # k*pi for k = 1..K: a constant of the layer, kept out of the state dict.
+        self.register_buffer(
+            "k_pi", torch.arange(1, grid_size + 1, dtype=torch.float32) * math.pi, persistent=False
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
         Args:
-            x: Input tensor [..., in_features]. Should be normalized to [-1, 1] essentially.
-
-        forward method for FourierKANLayer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            x: Input tensor [..., in_features]. Should be normalized to [-1, 1] essentially."""
         x_shape = x.shape
-        x_flat = x.view(-1, self.in_features)  # [N, In]
+        x_flat = x.reshape(-1, self.in_features)  # [N, In]
 
-        # 1. Base Linear
         base_out = self.base_linear(x_flat)
 
-        # 2. Fourier Basis
-        # x is mapped to roughly [-1, 1].
-        # k ranges from 1 to grid_size
-        k = torch.arange(1, self.grid_size + 1, device=x.device).float()  # [K]
-        k = k.view(1, 1, -1)  # [1, 1, K]
+        # Angles k*pi*x for k = 1..K, then the [sin | cos] basis: [N, In, 2K].
+        angles = x_flat.unsqueeze(-1) * self.k_pi.to(x_flat.dtype)
+        basis = torch.cat([torch.sin(angles), torch.cos(angles)], dim=-1)
 
-        x_expanded = x_flat.unsqueeze(-1)  # [N, In, 1]
+        # y[n, o] = sum_{i, b} basis[n, i, b] * coeffs[o, i, b], as one GEMM.
+        kan_out = nn.functional.linear(basis.flatten(1), self.fourier_coeffs.flatten(1))
 
-        # Angles: k * pi * x
-        angles = x_expanded * k * math.pi  # [N, In, K]
-
-        # Basis components
-        sin_basis = torch.sin(angles)  # [N, In, K]
-        cos_basis = torch.cos(angles)  # [N, In, K]
-
-        # Concatenate: [N, In, 2K]
-        basis = torch.cat([sin_basis, cos_basis], dim=-1)
-
-        # 3. Compute output
-        # y[batch, out] = sum_{in} sum_{basis} weights[out, in, basis] * basis[batch, in, basis]
-        # einsum: "n i b, o i b -> n o"
-        kan_out = torch.einsum("nib,oib->no", basis, self.fourier_coeffs)
-
-        # 4. Combine
         out = base_out + kan_out
-
         return out.view(*x_shape[:-1], self.out_features)
 
 
@@ -118,13 +85,6 @@ class KANBlock(nn.Module):
     """Feed-Forward Network using Fourier KAN Layers."""
 
     def __init__(self, in_dim: int, hidden_dim: int, dropout: float = 0.0):
-        """__init__.
-
-        Args:
-            in_dim (int): Description.
-            hidden_dim (int): Description.
-            dropout (float): Description.
-        """
         super().__init__()
         self.layer1 = FourierKANLayer(in_dim, hidden_dim)
         self.layer2 = FourierKANLayer(hidden_dim, in_dim)
@@ -136,25 +96,6 @@ class KANBlock(nn.Module):
         # KAN usually expects inputs in bounded range.
         # LayerNorm usually gives mean 0 std 1. Tanh map might be good.
 
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for KANBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x_norm = torch.tanh(x)  # Soft clamp to region of interest
 
         x = self.layer1(x_norm)

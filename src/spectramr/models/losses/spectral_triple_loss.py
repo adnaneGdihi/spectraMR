@@ -24,7 +24,6 @@ from spectramr.models.losses.registry import register_loss
 
 @register_loss(
     name="spectral_triple_intertwining",
-    aliases=["connes_intertwining", "morita_morphism"],
     domain="image",
 )
 class SpectralTripleIntertwiningLoss(nn.Module):

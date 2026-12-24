@@ -21,10 +21,12 @@ from spectramr.infrastructure.physics import repeat_session_registration as rsr
 from spectramr.infrastructure.physics.hardware_warp_calibration import calibrate_hardware_warp
 from spectramr.infrastructure.physics.scanner_frame import LPS_TO_RAS
 from tests.utils.hardware_warp_synthetic_sessions import SyntheticSessions, rotation_matrix
+from tests.utils.sitk_oracle import require_sitk
 
-sitk = pytest.importorskip("SimpleITK")
+sitk = require_sitk()
 
-pytestmark = [pytest.mark.unit]
+
+pytestmark = [pytest.mark.unit, pytest.mark.differential]
 
 POSES = [
     (np.zeros(3), np.zeros(3)),

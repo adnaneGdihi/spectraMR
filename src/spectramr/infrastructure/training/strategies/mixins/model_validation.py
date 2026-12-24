@@ -6,44 +6,46 @@ batch unpacking, prediction generation, and metric computation.
 
 import functools
 import logging
-import traceback
 from abc import ABC, abstractmethod
 from types import MappingProxyType
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 
-from spectramr.core.metrics.data_range_contract import DataRangeContractError
+from spectramr.core.device_backend import oom_exceptions
 from spectramr.core.metrics.registry import MetricsRegistry
-from spectramr.core.metrics.sense_image_metrics import SenseMapsMissingError
-from spectramr.infrastructure.builders.leaf.adapter_builders import apply_pre_model
-from spectramr.infrastructure.training.utils.training_utils import clamp_to_range
+from spectramr.core.module_utils import unwrap_model
+from spectramr.infrastructure.builders.leaf.adapter_builders import (
+    PostModelContext,
+    apply_post_model,
+    apply_pre_loss_target,
+    apply_pre_model,
+)
+from spectramr.infrastructure.training.utils.training_utils import (
+    clamp_to_range,
+    output_range_enforced,
+)
+from spectramr.models.interfaces.bottleneck import scored_reconstruction
 
 from ..validation_chunking import reconstruction_output
+from ..validation_rng import fixed_validation_draws
+from ..validation_windowing import validation_forward
+from .metrics_mixin import validation_prepared_input
 from .recorrupted_inference import RecorruptedInference, resolve_recorrupted_inference
 from .test_slice_feed import feed_test_slice_writer
-from .utils import pick_present
-from .validation_context import (
-    SUPPLIED_FIELDS,
-    compute_context_metrics,
-    context_metric_names,
-    fold_depth,
-    project_prediction,
-    with_measurement,
+from .test_time_refinement import (
+    TestTimeRefinement,
+    TestTimeSpec,
+    resolve_test_time_optimization,
 )
+from .utils import interleave_complex_channels, pick_present
+from .validation_context import SUPPLIED_FIELDS, context_metric_names, fold_depth
+from .validation_context_metrics import compute_context_metrics
+from .validation_measurement import project_prediction, with_measurement
+from .validation_noise import metrics_needing_noise_cov, validation_noise_covariance
+from .validation_objective import validation_objective
 
 logger = logging.getLogger(__name__)
-
-
-class _FallbackRangeUnresolvedError(Exception):
-    """The fallback PSNR has no right-domain number to report, and has said why.
-
-    Raised when no data_range can be resolved, or when the metric transform that
-    puts the output in the scored domain failed. Internal control flow only.
-    Distinct from a generic exception so the fallback's own ``except`` cannot
-    mistake either case for "the fallback itself is broken" and log the wrong
-    diagnosis.
-    """
 
 
 class ModelValidationMixin(ABC):
@@ -57,14 +59,18 @@ class ModelValidationMixin(ABC):
     _ZF_OBJECT_METRICS: tuple[str, ...] = ("robust_mri_psnr", "clinical_ssim")
     #: Reported once per strategy instance when the baseline cannot be formed.
     _zf_baseline_not_applicable_reported: bool = False
+    #: A validation forward that draws per sample receives the whole batch as ``batch_data``.
+    validation_forward_takes_batch_data: bool = False
     #: The coil-manifold projection announces itself once (pitfall 15's provenance leg).
     _coil_projection_logged: bool = False
     #: ``validation.scoring.recorrupted_inference``, resolved on the first step:
     #: ``False`` until then, ``None`` when the knob is off.
-    _recorrupted_inference: RecorruptedInference | bool | None = False
+    _recorrupted_inference: RecorruptedInference | TestTimeRefinement | bool | None = False
 
     # Overwritten per instance by BaseTrainingStrategy; the empty default keeps bare stubs valid.
     adapter_chains: Any = MappingProxyType({})
+    # validation_step applies the post_model chain to the generator output.
+    applies_post_model: ClassVar[bool] = True
 
     @classmethod
     def routes_context_metric(cls, name: str) -> bool:
@@ -76,34 +82,50 @@ class ModelValidationMixin(ABC):
         """
         return set(MetricsRegistry.needs(name)) <= SUPPLIED_FIELDS
 
-    def _validation_loss(
-        self,
-        raw_prediction: torch.Tensor,
-        target_batch: torch.Tensor,
-        batch_context: dict[str, Any],
-        batch_data: Any,
-    ) -> torch.Tensor | None:
-        """The strategy's own ``val_loss``, or ``None`` for the generic magnitude L1.
-
-        A strategy whose training objective is not a prediction-vs-target distance
-        (EI, SSDU) overrides this so ``val_loss`` is on the training loss's scale.
-        """
-        return None
-
-    def _scoring_estimator(self, config: Any) -> RecorruptedInference | None:
-        """The Monte-Carlo estimator the arm declares, resolved and announced once."""
+    def _scoring_estimator(self, config: Any) -> RecorruptedInference | TestTimeRefinement | None:
+        """The estimator the arm declares (at most one), resolved and announced once."""
         if self._recorrupted_inference is False:
             # No validation block declares no knob, as for coil_manifold_projection.
             declared = config is not None and config.validation is not None
-            spec = resolve_recorrupted_inference(config) if declared else None
-            self._recorrupted_inference = None if spec is None else RecorruptedInference(spec)
-            if spec is not None:
-                logger.info(
-                    "[validation] recorrupted_inference: ON (%s); every scored output, "
-                    "pred_alt included, is the mean over the recorruptions.",
-                    spec.describe(),
-                )
+            self._recorrupted_inference = None
+            if declared:
+                for field, build in self._SCORING_ESTIMATORS.items():
+                    if getattr(config.validation.scoring, field) is not None:
+                        self._recorrupted_inference = getattr(self, build)(config)
         return self._recorrupted_inference or None
+
+    #: ``validation.scoring`` field -> the method that resolves and builds its estimator.
+    _SCORING_ESTIMATORS: ClassVar[dict[str, str]] = {
+        "recorrupted_inference": "_build_recorrupted_inference",
+        "test_time_optimization": "_build_test_time_refinement",
+    }
+
+    def _build_recorrupted_inference(self, config: Any) -> RecorruptedInference:
+        spec = resolve_recorrupted_inference(config)
+        logger.info(
+            "[validation] recorrupted_inference: ON (%s); every scored output, "
+            "pred_alt included, is the mean over the recorruptions.",
+            spec.describe(),
+        )
+        return RecorruptedInference(spec)
+
+    def _build_test_time_refinement(self, config: Any) -> TestTimeRefinement:
+        from spectramr.infrastructure.optimization.tto.objectives import TTO_OBJECTIVES
+
+        spec: TestTimeSpec = resolve_test_time_optimization(config)
+        generator = self.generator_model
+        bloch = getattr(unwrap_model(generator), "bloch", None)
+        if bloch is None:
+            raise ValueError(
+                "validation.scoring.test_time_optimization renders through the generator's "
+                f"Bloch layer, and {type(unwrap_model(generator)).__name__} has none."
+            )
+        logger.info("[validation] test_time_optimization: ON (%s).", spec.describe())
+        return TestTimeRefinement(spec, TTO_OBJECTIVES[spec.objective](bloch), generator)
+
+    def _no_identity_baseline(self) -> str | None:
+        """Why the input is no baseline whatever its shape; None when only the shape decides."""
+        return None
 
     def _zero_filled_baseline_metrics(
         self, input_batch, target_batch, computer, transform_fn, val_config
@@ -118,21 +140,17 @@ class ModelValidationMixin(ABC):
         """
         if input_batch is None or target_batch is None:
             return {}
+        zf_in = fold_depth(input_batch)[0]
         try:
-            zf_in = input_batch
-            zf_tgt = target_batch
-            if zf_in.ndim == 5:
-                b_dim, c_dim, h_dim, w_dim, d_dim = zf_in.shape
-                zf_in = zf_in.permute(0, 4, 1, 2, 3).reshape(b_dim * d_dim, c_dim, h_dim, w_dim)
-            if zf_tgt.ndim == 5:
-                b_dim, c_dim, h_dim, w_dim, d_dim = zf_tgt.shape
-                zf_tgt = zf_tgt.permute(0, 4, 1, 2, 3).reshape(b_dim * d_dim, c_dim, h_dim, w_dim)
+            if reason := self._no_identity_baseline():
+                raise ValueError(reason)
+            zf_tgt = fold_depth(target_batch)[0]
             if transform_fn:
                 zf_in, zf_tgt = transform_fn(zf_in, zf_tgt, val_config)
             if zf_in.shape != zf_tgt.shape:
                 raise ValueError(f"input {tuple(zf_in.shape)} vs target {tuple(zf_tgt.shape)}")
             baseline = computer.compute(zf_in, zf_tgt, only=self._ZF_BASELINE_METRICS)
-        except torch.cuda.OutOfMemoryError:
+        except oom_exceptions():
             raise
         except Exception as exc:
             if not self._zf_baseline_not_applicable_reported:
@@ -180,6 +198,18 @@ class ModelValidationMixin(ABC):
         del batch_context
         return raw, self.state.config.model.output_type
 
+    def undersampled_input(
+        self, input_batch: torch.Tensor, batch_context: dict[str, Any]
+    ) -> torch.Tensor:
+        """What the model measures of ``input_batch``: forwarded, and shown as the baseline."""
+        return input_batch
+
+    def _generator_validation_forward(
+        self, generator: torch.nn.Module, lr_image: torch.Tensor, forward_kwargs: dict[str, Any]
+    ) -> Any:
+        """The one validation forward for a generator: windowed to training, else chunked."""
+        return validation_forward(generator, lr_image, self.config, forward_kwargs)
+
     @abstractmethod
     def _validation_forward(
         self,
@@ -188,6 +218,8 @@ class ModelValidationMixin(ABC):
         **kwargs: Any,
     ) -> torch.Tensor:
         """Forward pass for validation.
+
+        ``input_batch`` is already measured (``undersampled_input``); it is not undersampled here.
 
         Args:
             input_batch: Input tensor
@@ -248,8 +280,19 @@ class ModelValidationMixin(ABC):
             )
             return {}
 
-        # Same pre_model chain as train_step: validation grades the tensors the model trained on.
-        input_batch, target_batch = apply_pre_model(self.adapter_chains, input_batch, target_batch)
+        # Same model-domain conversion and pre_model chain as train_step: validation grades
+        # the tensors the model trained on.
+        loaded_input = input_batch
+        input_batch = validation_prepared_input(self, input_batch)
+        raw_input = input_batch
+        input_batch = apply_pre_model(self.adapter_chains, input_batch)
+        target_batch = apply_pre_loss_target(self.adapter_chains, target_batch)
+        post_model_context = PostModelContext(
+            input_shape=tuple(raw_input.shape), target_shape=tuple(target_batch.shape)
+        )
+        # The pair ``train_step`` hands the loss, taken before depth folds into the batch.
+        objective_input = interleave_complex_channels(input_batch)
+        objective_target = interleave_complex_channels(target_batch)
 
         self.generator_model.eval()
         # Prepare context if missing
@@ -258,14 +301,37 @@ class ModelValidationMixin(ABC):
 
         config = self.state and self.state.config
 
+        # input_batch's own measurement, built by its first forward (inside the fixed draws).
+        measured: torch.Tensor | None = None
+
         def _forward(x: torch.Tensor, ctx: dict[str, Any] | None = None) -> torch.Tensor:
-            out = self._validation_forward(x, batch_context if ctx is None else ctx, **kwargs)
+            nonlocal measured
+            # A sampler that draws from the global RNG scores this batch alike on every pass.
+            forward_kwargs = (
+                {**kwargs, "batch_data": batch_data} if self.validation_forward_takes_batch_data else kwargs
+            )
+            context = batch_context if ctx is None else ctx
+            with fixed_validation_draws(x.device, kwargs.get("batch_idx")):
+                # A recorrupted or alternate input is measured on its own.
+                own = x is input_batch and ctx is None
+                if not own:
+                    seen = self.undersampled_input(x, context)
+                elif measured is None:
+                    seen = measured = self.undersampled_input(x, context)
+                else:
+                    seen = measured
+                out = self._validation_forward(seen, context, **forward_kwargs)
             # Tuple-returning models (DisentangledMRI, VAE) and dict-returning ones.
-            return reconstruction_output(out)
+            out = reconstruction_output(out)
+            return apply_post_model(self.adapter_chains, out, post_model_context)
 
         # The arm's estimator: the model itself, or its mean over recorruptions.
         estimator = self._scoring_estimator(config)
-        if estimator is not None and self.validation_reads_context_measurement:
+        if (
+            estimator is not None
+            and not isinstance(estimator, TestTimeRefinement)
+            and self.validation_reads_context_measurement
+        ):
             # The estimator recorrupts the tensor it hands the forward; a strategy
             # that reads y from the context would run J identical forwards.
             raise ValueError(
@@ -277,33 +343,42 @@ class ModelValidationMixin(ABC):
         def _estimate(
             x: torch.Tensor, batch_key: int | None = None, ctx: dict[str, Any] | None = None
         ) -> torch.Tensor:
-            if estimator is None:
+            # A refinement reads this batch's own measurement; the alternate forward has none.
+            if estimator is None or (ctx is not None and isinstance(estimator, TestTimeRefinement)):
                 return _forward(x, ctx)
             return estimator.predict(lambda z: _forward(z, ctx), x, batch_data, batch_key=batch_key)
 
         # The batch index reseeds the draws, so every epoch scores this batch under
         # the same recorruptions; the pred_alt call below continues the stream.
-        hr_fakes = _estimate(input_batch, kwargs.get("batch_idx"))
+        with scored_reconstruction():
+            hr_fakes = _estimate(input_batch, kwargs.get("batch_idx"))
 
         if hr_fakes is None:
             logger.warning(
                 "[ModelValidationMixin] _validation_forward returned None. Cannot compute metrics."
             )
             return {}
+        if self.adapter_chains.get("post_model"):
+            # The output is back in the pre-model layout, so the input it is scored
+            # beside (baseline, test slices) is the one before pre_model.
+            input_batch, measured = raw_input, None
+        if measured is None:  # only other inputs were forwarded, or the baseline is pre-adapter
+            measured = self.undersampled_input(input_batch, batch_context)
 
         # Ensure tensors are on the same device
         if target_batch is not None and hr_fakes.device != target_batch.device:
             hr_fakes = hr_fakes.to(target_batch.device)
 
         # Optional output range enforcement
-        training_config = getattr(config, "training", None)
-        if training_config and getattr(training_config, "enforce_output_range", False):
+        if output_range_enforced(config):
             hr_fakes = clamp_to_range(hr_fakes, enable=True, telemetry=False)
 
         # Depth folds into the batch once, here, so the projection, the context
         # metrics and the image metrics all see the (B, C, H, W) layout.
         hr_fakes, _ = fold_depth(hr_fakes)
         input_batch, _ = fold_depth(input_batch)
+        measured, _ = fold_depth(measured)
+        loaded_input, _ = fold_depth(loaded_input)
         if target_batch is not None:
             target_batch, _ = fold_depth(target_batch)
 
@@ -338,7 +413,7 @@ class ModelValidationMixin(ABC):
             feed_test_slice_writer(
                 self,
                 test_writer,
-                input_batch=input_batch,
+                input_batch=measured,
                 prediction=hr_fakes,
                 target=target_batch,
                 val_config=val_config,
@@ -359,11 +434,18 @@ class ModelValidationMixin(ABC):
                 # the fallback PSNR. Run first, since `compute` clears
                 # `last_not_applicable` per call and the full pass should own it.
                 context_names = context_metric_names(computer)
+                if context_names and self.adapter_chains.get("post_model"):
+                    # Their alternate forward takes a model input, not the pre-model one.
+                    raise ValueError(
+                        f"Context metrics {list(context_names)} are not supported with "
+                        "adapters.post_model; drop one of them."
+                    )
                 if context_names:
                     graded, domain = self._context_metric_prediction(raw_prediction, batch_context)
 
                     def _graded_forward(x: torch.Tensor) -> torch.Tensor:
                         alt_context = self._alternate_validation_context(batch_context, x)
+                        x = validation_prepared_input(self, x)
                         return self._context_metric_prediction(
                             fold_depth(_estimate(x, ctx=alt_context))[0], alt_context
                         )[0]
@@ -378,240 +460,84 @@ class ModelValidationMixin(ABC):
                             batch_data,
                             config.model,
                             _graded_forward,
+                            loaded_input=loaded_input,
                             projected=projector,
                             signal_domain=domain,
                             image_prediction=(
                                 raw_prediction if config.model.output_type == "image" else None
                             ),
+                            noise_cov=(
+                                validation_noise_covariance(config, batch_data, graded)
+                                if metrics_needing_noise_cov(context_names)
+                                else None
+                            ),
                         )
                     )
             if computer:
-                try:
-                    views = self._metric_transform_views(
-                        hr_fakes, target_batch, val_config, batch_data=batch_data
+                views = self._metric_transform_views(
+                    hr_fakes, target_batch, val_config, batch_data=batch_data
+                )
+
+                # Evidential UNets output 4 parameters (mean, var, alpha, beta)
+                # We only want to compute structural metrics on the predicted mean
+                if (
+                    getattr(config.model, "model_type", "") == "evidential_unet"
+                    and views.pred.shape[1] > views.target.shape[1]
+                ):
+                    views = views._replace(pred=views.pred[:, : views.target.shape[1]])
+
+                if context_names:
+                    plain = [n for n in computer.get_metric_names() if n not in context_names]
+                    computed = views.compute(computer, only=plain)
+                else:
+                    computed = views.compute(computer)
+
+                # Apply prefix 'val_'
+                for k, v in computed.items():
+                    metrics[f"val_{k}"] = v
+
+                # Zero-filled / identity baseline (cohort review 2026-09-02,
+                # T0.7): the INPUT, graded exactly like the prediction on the
+                # cheap full-reference metrics the arm already computes. A
+                # model scoring below its own input is the failure every
+                # dashboard was green on (experiment_11_attention_none,
+                # 2026-08-18); the cold-diffusion path emits its own from the
+                # masked measurement and says so with ``_owns_zero_filled_baseline``.
+                if not getattr(self, "_owns_zero_filled_baseline", False):
+                    metrics.update(
+                        self._zero_filled_baseline_metrics(
+                            measured,
+                            target_batch,
+                            computer,
+                            functools.partial(
+                                self._apply_metric_transforms, batch_data=batch_data
+                            ),
+                            val_config,
+                        )
                     )
 
-                    # Evidential UNets output 4 parameters (mean, var, alpha, beta)
-                    # We only want to compute structural metrics on the predicted mean
-                    if (
-                        getattr(config.model, "model_type", "") == "evidential_unet"
-                        and views.pred.shape[1] > views.target.shape[1]
-                    ):
-                        views = views._replace(pred=views.pred[:, : views.target.shape[1]])
+        if isinstance(estimator, TestTimeRefinement):
+            metrics.update(estimator.metrics())
 
-                    if context_names:
-                        plain = [n for n in computer.get_metric_names() if n not in context_names]
-                        computed = views.compute(computer, only=plain)
-                    else:
-                        computed = views.compute(computer)
+        # A refinement does not drive selection: val_loss grades the network's own output.
+        objective_prediction = raw_prediction
+        if isinstance(estimator, TestTimeRefinement) and estimator.unrefined is not None:
+            objective_prediction = fold_depth(estimator.unrefined)[0].to(raw_prediction.device)
+            if output_range_enforced(config):
+                objective_prediction = clamp_to_range(
+                    objective_prediction, enable=True, telemetry=False
+                )
 
-                    # Apply prefix 'val_'
-                    for k, v in computed.items():
-                        metrics[f"val_{k}"] = v
-
-                    # Zero-filled / identity baseline (cohort review 2026-09-02,
-                    # T0.7): the INPUT, graded exactly like the prediction on the
-                    # cheap full-reference metrics the arm already computes. A
-                    # model scoring below its own input is the failure every
-                    # dashboard was green on (experiment_11_attention_none,
-                    # 2026-08-18); the cold-diffusion path emits its own from the
-                    # masked measurement and says so with ``_owns_zero_filled_baseline``.
-                    if not getattr(self, "_owns_zero_filled_baseline", False):
-                        metrics.update(
-                            self._zero_filled_baseline_metrics(
-                                input_batch,
-                                target_batch,
-                                computer,
-                                functools.partial(
-                                    self._apply_metric_transforms, batch_data=batch_data
-                                ),
-                                val_config,
-                            )
-                        )
-                except torch.cuda.OutOfMemoryError:
-                    # NN#3 (WS-7 SM-002): never swallow CUDA OOM — it leaves the
-                    # allocator in a corrupt state and the fallback metric path
-                    # below would OOM again. Propagate so the run fails loudly
-                    # instead of silently reporting degraded validation metrics.
-                    raise
-                except (DataRangeContractError, SenseMapsMissingError):
-                    # Not a metric failure for the fallback to paper over: the
-                    # fallback scores the untransformed target and would read the
-                    # contradiction as "no range", leaving the run without val_psnr;
-                    # a SENSE transform without maps would be scored as RSS.
-                    raise
-                except Exception as e:
-                    logger_service = self.logging_service
-                    tb_str = traceback.format_exc()
-                    if logger_service:
-                        logger_service.log_warning(
-                            f"[ModelValidationMixin] Validation metrics computation failed: {e}\n"
-                            f"  pred shape={hr_fakes.shape}, dtype={hr_fakes.dtype}\n"
-                            f"  target shape={target_batch.shape}, dtype={target_batch.dtype}\n"
-                            f"  Traceback:\n{tb_str}"
-                        )
-                    else:
-                        logger.warning(
-                            "[ModelValidationMixin] Validation metrics failed: %s\n%s",
-                            e,
-                            tb_str,
-                        )
-
-                    # Fallback: compute basic PSNR and SSIM so we never return empty metrics
-                    try:
-                        # Scored in the domain the computer would have scored in:
-                        # the raw tensors of a k-space arm are interleaved k-space,
-                        # and an image PSNR on them is a finite number in the wrong
-                        # domain (#2603). If the transform itself is what failed,
-                        # there is no right-domain tensor to score, so NaN.
-                        try:
-                            fallback_views = self._metric_transform_views(
-                                hr_fakes, target_batch, val_config, batch_data=batch_data
-                            )
-                        except Exception as view_exc:
-                            logger.warning(
-                                "[ModelValidationMixin] Fallback val_psnr is NaN: the "
-                                "metric transform that maps this arm's output "
-                                "(model.output_type=%s) into the scored domain failed "
-                                "(%s), and the untransformed tensors are not scored "
-                                "in its place.",
-                                getattr(getattr(config, "model", None), "output_type", None),
-                                view_exc,
-                            )
-                            metrics["val_psnr"] = float("nan")
-                            raise _FallbackRangeUnresolvedError from None
-                        pred_for_fallback = fallback_views.pred.float()
-                        target_for_fallback = fallback_views.target.float()
-
-                        # A 2-channel prediction is real/imag for MOST strategies, but a
-                        # distribution head emits [mean, logvar]. RSS-ing THOSE computes
-                        # sqrt(mean^2 + logvar^2) -- mixing an intensity with a log-variance
-                        # -- and since logvar is near-constant across the image it drags the
-                        # graded prediction toward an input-independent field (the b29
-                        # wrong-channel metric). The strategy already declares which it is.
-                        _dist_head = bool(getattr(self, "predicts_distribution_params", False))
-
-                        # Ensure same number of channels via magnitude conversion
-                        if pred_for_fallback.shape[1] != target_for_fallback.shape[1]:
-                            if pred_for_fallback.shape[1] == 2:
-                                pred_for_fallback = (
-                                    pred_for_fallback[:, 0:1]
-                                    if _dist_head
-                                    else torch.sqrt(
-                                        pred_for_fallback[:, 0:1] ** 2
-                                        + pred_for_fallback[:, 1:2] ** 2
-                                    )
-                                )
-                            if target_for_fallback.shape[1] == 2:
-                                target_for_fallback = torch.sqrt(
-                                    target_for_fallback[:, 0:1] ** 2
-                                    + target_for_fallback[:, 1:2] ** 2
-                                )
-                            # If still mismatched, take first channel
-                            if pred_for_fallback.shape[1] != target_for_fallback.shape[1]:
-                                pred_for_fallback = pred_for_fallback[:, :1]
-                                target_for_fallback = target_for_fallback[:, :1]
-
-                        mse = torch.nn.functional.mse_loss(
-                            pred_for_fallback, target_for_fallback
-                        ).item()
-
-                        # The SAME data_range policy, declared range and scale
-                        # contract the registered `psnr` uses, read off the computer
-                        # that just failed, so `val_psnr` means one thing whichever
-                        # branch produced it. See docs/metrics_reference.rst, "How
-                        # the image range is resolved".
-                        from spectramr.core.metrics.evaluation_metrics import (
-                            resolve_image_data_range,
-                        )
-                        from spectramr.core.metrics.outcome import (
-                            MetricNotApplicableError,
-                        )
-
-                        try:
-                            data_range = resolve_image_data_range(
-                                target_for_fallback,
-                                computer.data_range,
-                                metric_name="val_psnr",
-                                contract=computer.scale_contract,
-                            )
-                        except MetricNotApplicableError as dr_exc:
-                            # No contract holds, so there is no PSNR to report.
-                            logger.warning(
-                                "[ModelValidationMixin] Fallback val_psnr skipped: %s",
-                                dr_exc,
-                            )
-                            metrics["val_mse"] = mse
-                            raise _FallbackRangeUnresolvedError from None
-
-                        if mse > 0:
-                            psnr = 10.0 * torch.log10(torch.tensor(data_range**2 / mse)).item()
-                        else:
-                            psnr = float("nan")
-
-                        metrics["val_psnr"] = psnr
-                        metrics["val_mse"] = mse
-                        logger.info(
-                            "[ModelValidationMixin] Fallback metrics (same data_range "
-                            "policy as the registered psnr): val_psnr=%.2f, val_mse=%.6f",
-                            psnr,
-                            mse,
-                        )
-                    except _FallbackRangeUnresolvedError:
-                        pass
-                    except DataRangeContractError:
-                        # The data path contradicts its declared normalization;
-                        # logging it here would leave the run without val_psnr (#2241).
-                        raise
-                    except Exception as fallback_e:
-                        logger.warning(
-                            "[ModelValidationMixin] Fallback metrics also failed: %s",
-                            fallback_e,
-                        )
-
-        # ---- Validation loss for the learning-curve figure (fig_1_2) --------
-        # The image-metric block above emits val_ssim/psnr/lpips but NO scalar
-        # loss, so validation_metrics.csv carried no loss column and
-        # fig_1_2_learning_curves had a train-only series. Emit a paradigm-agnostic
-        # validation reconstruction loss (magnitude-matched L1 on the prediction /
-        # target already in hand) as ``val_loss``. It is always computable here
-        # without the strategy's batch dict; strategies with their own validation
-        # loss (standard / diffusion) override validation_step and set ``val_loss``
-        # there, so this never double-writes. Monitoring scalar only — never crash
-        # validation for it (the .item() sync is off the hot training loop).
-        if compute_img_metrics and target_batch is not None and "val_loss" not in metrics:
-            try:
-                own_loss = self._validation_loss(raw_prediction, target_batch, batch_context, batch_data)
-                if own_loss is not None:
-                    metrics["val_loss"] = own_loss.detach()
-                    return metrics
-                pred_l = hr_fakes.float()
-                tgt_l = target_batch.float()
-                if pred_l.shape[1] != tgt_l.shape[1]:
-                    if pred_l.shape[1] == 2:
-                        # See the fallback path above: [mean, logvar] is not real/imag,
-                        # so RSS here corrupts val_loss the same way it corrupted PSNR.
-                        pred_l = (
-                            pred_l[:, 0:1]
-                            if getattr(self, "predicts_distribution_params", False)
-                            else torch.sqrt(pred_l[:, 0:1] ** 2 + pred_l[:, 1:2] ** 2)
-                        )
-                    if tgt_l.shape[1] == 2:
-                        tgt_l = torch.sqrt(tgt_l[:, 0:1] ** 2 + tgt_l[:, 1:2] ** 2)
-                    if pred_l.shape[1] != tgt_l.shape[1]:
-                        # An image against coil k-space: grade both in the declared
-                        # scoring domain, not on channel 0 of each (|x| vs Re k_0).
-                        views = self._metric_transform_views(
-                            hr_fakes, target_batch, val_config, batch_data=batch_data
-                        )
-                        pred_l, tgt_l = views.pred.float(), views.target.float()
-                    if pred_l.shape != tgt_l.shape:
-                        raise ValueError(
-                            f"prediction {tuple(pred_l.shape)} and target {tuple(tgt_l.shape)} "
-                            "share no domain under validation.scoring.output_transform"
-                        )
-                metrics["val_loss"] = torch.nn.functional.l1_loss(pred_l, tgt_l).detach()
-            except Exception as exc:  # monitoring scalar — never fatal to validation
-                logger.warning("[ModelValidationMixin] val_loss computation skipped: %s", exc)
+        # ``val_loss`` is the training objective on this batch (one owner); a failure raises.
+        if target_batch is not None:
+            metrics["val_loss"] = validation_objective(
+                self,
+                objective_input,
+                objective_target,
+                objective_prediction,
+                batch_context,
+                batch_data,
+                batch_idx=kwargs.get("batch_idx"),
+            )
 
         return metrics

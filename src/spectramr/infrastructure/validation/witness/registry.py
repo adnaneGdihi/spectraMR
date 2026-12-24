@@ -14,11 +14,10 @@ failure class this whole effort is about: the guard itself is silent. Adding
 checks to either stack would deepen the split. One registry with several
 consumers cannot drift, because there is nothing to drift from.
 
-The second reason is enumerability. A registry can be *asked* what it covers, so
-a meta-witness can assert that every taxonomy class has at least one detector.
-The 126 ``check_*`` methods on ``ConfigHealthChecker`` cannot answer that
-question: they are a hand-written sequence of calls inside one 275-line method,
-which is how two of them ended up defined but never invoked.
+The second reason is enumerability. A registry can be *asked* what it covers, so a
+meta-witness can assert that every taxonomy class has a detector; the hand-written
+call sequence inside ``ConfigHealthChecker`` cannot answer that, which is how two
+of its ``check_*`` methods ended up defined but never invoked.
 
 Registration semantics follow ``core/metrics/registry.py``: a genuine name
 collision raises, re-importing the same function is idempotent.
@@ -26,16 +25,16 @@ collision raises, re-importing the same function is idempotent.
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
+from spectramr.config.schemas.enums import ConfigKind
+from spectramr.domain.workflows.declaration import REGIME_PATH
+
 if TYPE_CHECKING:
     from spectramr.infrastructure.validation.witness.subject import WitnessSubject
-
-logger = logging.getLogger(__name__)
 
 __all__ = [
     "Applicability",
@@ -119,14 +118,30 @@ class Applicability:
     training_modes: frozenset[str] | None = None
     regimes: frozenset[str] | None = None
     paradigm_keys: frozenset[str] | None = None
+    #: Which YAML kinds the witness is for: a training arm or a checkpoint-operation YAML.
+    kinds: frozenset[ConfigKind] = frozenset({ConfigKind.TRAIN})
+
+    def __post_init__(self) -> None:
+        unknown = sorted(str(k) for k in self.kinds if k not in tuple(ConfigKind))
+        if unknown or not self.kinds:
+            raise ValueError(
+                f"unknown config kind(s) {unknown}; kinds must be a non-empty subset of {[k.value for k in ConfigKind]}"
+            )
 
     _PATHS = (
         ("model_types", ("model", "model_type")),
         ("training_modes", ("training", "training_mode")),
-        ("regimes", ("workflow", "name")),
+        ("regimes", REGIME_PATH),
     )
 
+    @staticmethod
+    def kind_of(config: dict[str, Any]) -> ConfigKind:
+        """``operation`` when the raw config names an ``operation``, else ``train``."""
+        return ConfigKind.OPERATION if "operation" in config else ConfigKind.TRAIN
+
     def matches(self, config: dict[str, Any]) -> bool:
+        if self.kind_of(config) not in self.kinds:
+            return False
         for attr, path in self._PATHS:
             allowed = getattr(self, attr)
             if allowed is None:

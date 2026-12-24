@@ -125,9 +125,9 @@ class TestFrequencyWeightedL1OnAcquiredLines:
         from spectramr.models.losses.kspace_physics_losses import FrequencyWeightedL1Loss
 
         loss = FrequencyWeightedL1Loss(alpha=0.0)
-        target = torch.zeros(2, 4, 3, 16, 16)
+        target = torch.zeros(2, 4, 16, 16, 3)
         plane = self._plane()
-        pred = target + plane[:, :, None]
+        pred = target + plane[..., None]
         assert float(loss(pred, target, acquired=plane)) == pytest.approx(1.0)
 
 
@@ -230,3 +230,52 @@ def test_profile_is_reachable_through_the_registry_kwargs_path():
     loss = LossRegistry.create("frequency_weighted_l1_kspace", profile="ring_band", alpha=8.0)
     assert loss.profile == "ring_band"
     assert loss.ring_edges == (1 / 8, 1 / 4, 1 / 2, 3 / 4)
+
+
+def _rotate_interleaved(k: torch.Tensor, angle: float) -> torch.Tensor:
+    """Multiply every complex bin of an interleaved ``[B, 2C, H, W]`` tensor by ``e^{i angle}``."""
+    z = torch.view_as_complex(k.unflatten(1, (-1, 2)).movedim(2, -1).contiguous())
+    z = z * torch.exp(torch.tensor(1j * angle))
+    return torch.view_as_real(z).movedim(-1, 2).flatten(1, 2)
+
+
+def test_modulus_l1_is_invariant_under_a_global_phase_and_componentwise_is_not():
+    torch.manual_seed(1)
+    pred, target = torch.randn(2, 6, 8, 8), torch.randn(2, 6, 8, 8)
+    for form, invariant in (("modulus", True), ("componentwise", False)):
+        loss = FrequencyWeightedL1Loss(height=8, width=8, l1_form=form)
+        turned = loss(_rotate_interleaved(pred, 0.9), _rotate_interleaved(target, 0.9))
+        assert torch.allclose(loss(pred, target), turned, rtol=1e-5) is invariant, form
+
+
+def test_componentwise_default_is_bit_identical_to_the_old_expression():
+    torch.manual_seed(2)
+    pred, target = torch.randn(1, 4, 8, 8), torch.randn(1, 4, 8, 8)
+    loss = FrequencyWeightedL1Loss(height=8, width=8)
+    old = (torch.nn.functional.l1_loss(pred, target, reduction="none") * loss._get_weight_map(
+        8, 8, pred.device, pred.dtype
+    )).mean()
+    assert torch.equal(loss(pred, target), old)
+
+
+def test_modulus_pairs_interleaved_channels_and_has_a_finite_gradient_at_zero():
+    from spectramr.models.losses.kspace_physics_losses import interleaved_modulus
+
+    r = torch.tensor([3.0, 4.0, 0.0, 0.0]).view(1, 4, 1, 1).requires_grad_()
+    out = interleaved_modulus(r)
+    assert out.flatten().tolist() == [5.0, 0.0]
+    out.sum().backward()
+    assert torch.isfinite(r.grad).all()
+    with pytest.raises(ValueError, match="even channel"):
+        interleaved_modulus(torch.zeros(1, 3, 2, 2))
+
+
+def test_an_unknown_l1_form_raises_at_construction():
+    with pytest.raises(ValueError, match="l1_form"):
+        FrequencyWeightedL1Loss(l1_form="hypot")
+
+
+def test_l1_form_is_reachable_through_the_registry_kwargs_path():
+    from spectramr.models.losses.registry import create_loss
+
+    assert create_loss("frequency_weighted_l1_kspace", l1_form="modulus").l1_form == "modulus"

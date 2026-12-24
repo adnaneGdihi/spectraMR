@@ -13,6 +13,7 @@ from spectramr.infrastructure.validation.witness.checks.schedule_certification_c
     _matrix,
     _not_applicable,
     build_process_from_config,
+    subject_settings,
     synthetic_spectral_prior,
 )
 from spectramr.infrastructure.validation.witness.registry import (
@@ -47,7 +48,7 @@ _ALLOC_NAME = "schedule.line_allocation"
 )
 def schedule_line_allocation(subject: WitnessSubject) -> WitnessVerdict:
     """No level should carry more than half of all removed spectral energy."""
-    process = build_process_from_config(subject.raw_config)
+    process = build_process_from_config(subject.raw_config, subject_settings(subject))
     if process is None:
         return _not_applicable(_ALLOC_NAME, Tier.T2)
     shape = _matrix(subject.raw_config)

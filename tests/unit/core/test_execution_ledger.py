@@ -77,6 +77,13 @@ def test_recording_is_false_until_armed():
     assert ExecutionLedger.recording() is True
 
 
+def test_suspended_disarms_the_block_and_restores_the_run_ledger():
+    ledger = ExecutionLedger.begin_run(source="run")
+    with ExecutionLedger.suspended():
+        assert ExecutionLedger.recording() is False
+    assert ExecutionLedger.current() is ledger
+
+
 def test_begin_run_gives_each_logical_run_a_fresh_ledger():
     """ablation.py and hpo.py drive many variants in one process."""
     first = ExecutionLedger.begin_run(source="variant-a")

@@ -50,7 +50,7 @@ def test_registered_with_capabilities():
 
 
 def test_on_manifold_residual_near_zero():
-    proj = BlochManifoldProjector(n_inner_iterations=25)
+    proj = BlochManifoldProjector(num_inner_iterations=25)
     x = _on_manifold_image(proj)
     res = proj.residual(x)
     # On-manifold signal: residual is tiny relative to the signal scale.
@@ -66,7 +66,7 @@ def test_off_manifold_residual_non_increasing():
     x_off = torch.rand(1, k, 4, 4) * 0.05 + 0.01
     residuals = []
     for n_inner in (1, 2, 4, 8, 16):
-        proj = BlochManifoldProjector(n_inner_iterations=n_inner)
+        proj = BlochManifoldProjector(num_inner_iterations=n_inner)
         residuals.append(float(proj.residual(x_off).mean()))
     for i in range(len(residuals) - 1):
         assert residuals[i + 1] <= residuals[i] + 1e-6, residuals
@@ -75,7 +75,7 @@ def test_off_manifold_residual_non_increasing():
 
 
 def test_projection_approximately_idempotent():
-    proj = BlochManifoldProjector(n_inner_iterations=25)
+    proj = BlochManifoldProjector(num_inner_iterations=25)
     x = _on_manifold_image(proj, b=2)
     px = proj(x)
     ppx = proj(px)
@@ -87,7 +87,7 @@ def test_projection_approximately_idempotent():
 
 def test_parameter_box_and_t1_t2_barrier_enforced():
     bounds = {"M0": (0.5, 1.5), "T1": (200.0, 1200.0), "T2": (20.0, 300.0)}
-    proj = BlochManifoldProjector(n_inner_iterations=10, param_bounds=bounds)
+    proj = BlochManifoldProjector(num_inner_iterations=10, param_bounds=bounds)
     k = proj.flip_angles_rad.numel()
     torch.manual_seed(0)
     x = torch.rand(1, k, 5, 5) * 0.1
@@ -102,7 +102,7 @@ def test_parameter_box_and_t1_t2_barrier_enforced():
 
 
 def test_multicoil_complex_shape_and_phase_preserved():
-    proj = BlochManifoldProjector(n_inner_iterations=6)
+    proj = BlochManifoldProjector(num_inner_iterations=6)
     k = proj.flip_angles_rad.numel()
     torch.manual_seed(3)
     x = torch.complex(
@@ -117,7 +117,7 @@ def test_multicoil_complex_shape_and_phase_preserved():
 
 
 def test_arbitrary_channel_count_is_shape_preserving():
-    proj = BlochManifoldProjector(n_inner_iterations=4)
+    proj = BlochManifoldProjector(num_inner_iterations=4)
     for c in (1, 2, 4, 8):
         x = torch.rand(1, c, 6, 6) * 0.1
         out = proj(x)
@@ -125,7 +125,7 @@ def test_arbitrary_channel_count_is_shape_preserving():
 
 
 def test_no_nan_and_finite():
-    proj = BlochManifoldProjector(n_inner_iterations=10)
+    proj = BlochManifoldProjector(num_inner_iterations=10)
     k = proj.flip_angles_rad.numel()
     torch.manual_seed(11)
     x = torch.rand(2, k, 8, 8) * 0.2
@@ -138,15 +138,15 @@ def test_deterministic_seeding():
     k = BlochManifoldProjector().flip_angles_rad.numel()
     torch.manual_seed(5)
     x = torch.rand(1, k, 6, 6) * 0.1
-    p1 = BlochManifoldProjector(n_inner_iterations=8)
-    p2 = BlochManifoldProjector(n_inner_iterations=8)
+    p1 = BlochManifoldProjector(num_inner_iterations=8)
+    p2 = BlochManifoldProjector(num_inner_iterations=8)
     out1 = p1(x.clone())
     out2 = p2(x.clone())
     assert torch.allclose(out1, out2, atol=1e-7)
 
 
 def test_5d_depth_singleton_roundtrip():
-    proj = BlochManifoldProjector(n_inner_iterations=4)
+    proj = BlochManifoldProjector(num_inner_iterations=4)
     k = proj.flip_angles_rad.numel()
     x = (torch.rand(1, k, 5, 5) * 0.1).unsqueeze(-1)  # [1,K,5,5,1]
     out = proj(x)
@@ -160,10 +160,10 @@ def test_unsupported_sequence_raises():
 
 def test_invalid_inner_iterations_raises():
     with pytest.raises(ValueError):
-        BlochManifoldProjector(n_inner_iterations=0)
+        BlochManifoldProjector(num_inner_iterations=0)
 
 
 def test_residual_wrong_ndim_raises():
-    proj = BlochManifoldProjector(n_inner_iterations=2)
+    proj = BlochManifoldProjector(num_inner_iterations=2)
     with pytest.raises(ValueError):
         proj(torch.rand(4, 4))  # 2D not allowed

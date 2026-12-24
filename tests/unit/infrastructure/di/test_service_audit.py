@@ -25,7 +25,7 @@ class MockDeviceService(IDeviceService):
 
 
 class MockLoggingService(ILoggingService):
-    def log_info(self, msg: str, level: str = "info"):
+    def log_info(self, msg: str, model_type: str = "", epoch: int = -1, extra=None):
         pass
 
     def log_error(self, msg: str):
@@ -63,6 +63,12 @@ class MockLoggingService(ILoggingService):
 
     def log_images_batch(self, name: str, images: Any, step: int):
         pass
+
+    def open_tensorboard(self, run_dir, logging_config, *, is_rank_zero=True, start_iteration=0):
+        return None
+
+    def sink_records(self) -> list[dict[str, Any]]:
+        return []
 
 
 class MockCheckpointService(ICheckpointService):
@@ -192,3 +198,19 @@ def test_verify_startup_services_no_fail():
 
     is_healthy = verify_startup_services(container, fail_on_missing=False)
     assert not is_healthy
+
+
+def test_verify_startup_services_logs_the_summary_through_the_real_service(caplog):
+    """A ``log_info`` kwarg the service does not accept was swallowed into the stdlib fallback."""
+    import logging
+
+    from spectramr.infrastructure.services.logging_service import LoggingService
+
+    container = DIContainer()
+    container.register(IDeviceService, implementation=MockDeviceService())
+    container.register(ILoggingService, implementation=LoggingService("test_service_audit_summary"))
+    container.register(ICheckpointService, implementation=MockCheckpointService())
+    with caplog.at_level(logging.INFO):
+        verify_startup_services(container, fail_on_missing=True)
+    names = {r.name for r in caplog.records if "Service Audit Report" in r.getMessage()}
+    assert names == {"test_service_audit_summary"}

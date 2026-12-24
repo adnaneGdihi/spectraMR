@@ -23,10 +23,10 @@ from torch.utils.checkpoint import checkpoint
 from spectramr.infrastructure.physics.data_consistency_layer import MaskedReplacementDataConsistency
 from spectramr.models.blocks.complex_blocks import ComplexResBlock
 from spectramr.models.blocks.contrast_conditioning import fuse_contrast_embedding
+from spectramr.models.blocks.grad_checkpointing import GradCheckpointingMixin
 from spectramr.models.blocks.residual import ResidualBlock as ResBlock
 from spectramr.models.blocks.swin import SwinBlock
 from spectramr.models.blocks.timestep_embedding import sinusoidal_timestep_embedding
-from spectramr.models.blocks.grad_checkpointing import GradCheckpointingMixin
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
 
@@ -56,22 +56,6 @@ class SwinDiffRec(GradCheckpointingMixin, nn.Module, IGenerator):
         use_complex_conv: bool = True,
         **kwargs,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            image_size (int): Description.
-            base_channels (int): Description.
-            channel_mults (Sequence[int]): Description.
-            num_res_blocks (int): Description.
-            swin_depth (int): Description.
-            swin_heads (int): Description.
-            swin_window_size (int): Description.
-            physics_emb_dim (int): Description.
-            dropout (float): Description.
-            use_complex_conv (bool): Description.
-        """
         super().__init__()
         # ``use_complex_conv=False`` selects ``ResBlock`` below, but the call
         # site is written for ``ComplexResBlock(in_channels, out_channels,
@@ -227,13 +211,6 @@ class SwinDiffRec(GradCheckpointingMixin, nn.Module, IGenerator):
 
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         return input_shape
 
     def forward(
@@ -251,24 +228,7 @@ class SwinDiffRec(GradCheckpointingMixin, nn.Module, IGenerator):
             timesteps: [B]
             acceleration: [B] or [B, 1]. Acceleration factor for conditioning.
             mask: [B, 1, H, W]. Sampling mask.
-            measured_kspace: [B, C, H, W]. Observed data for DC.
-
-        forward method for SwinDiffRec.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            timesteps (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            acceleration (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            measured_kspace (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            measured_kspace: [B, C, H, W]. Observed data for DC."""
         # [FIX] Alias for strategy compatibility
         if measured_kspace is None:
             measured_kspace = kwargs.get("kspace_measured")
@@ -379,19 +339,9 @@ class SwinDiffRec(GradCheckpointingMixin, nn.Module, IGenerator):
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "SwinDiffRec"
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return sum(p.numel() for p in self.parameters())
 
     def generate(self, z: torch.Tensor, **kwargs) -> torch.Tensor:

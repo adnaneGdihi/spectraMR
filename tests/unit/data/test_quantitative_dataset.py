@@ -11,33 +11,20 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
-import torchio as tio
 
 from spectramr.config.schemas.data import QuantitativeConfigSchema
-from spectramr.data.datasets.quantitative_dataset import (
-    QuantitativeMapDataset,
-    build_quantitative_index,
-)
-
+from spectramr.data.index.quantitative_index import build_quantitative_index
+from spectramr.data.plane.datasets.quantitative import QuantitativeMapDataset
+from spectramr.data.plane.image import ScalarImage
+from spectramr.data.plane.subject import Subject
+from tests.utils import nifti_fixture as nii
 
 # ── Fixtures ────────────────────────────────────────────────────────────────
-
-
-def _try_import_nibabel():
-    try:
-        import nibabel as nib
-        return nib
-    except ImportError:
-        return None
 
 
 @pytest.fixture
 def bids_root(tmp_path: Path) -> Path:
     """Build a 2-subject BIDS-style tree with T1w + T1map + T2map."""
-    nib = _try_import_nibabel()
-    if nib is None:
-        pytest.skip("nibabel not installed — QuantitativeMapDataset needs it.")
-
     for subj in ("sub-001", "sub-002"):
         anat = tmp_path / subj / "anat"
         anat.mkdir(parents=True)
@@ -45,15 +32,15 @@ def bids_root(tmp_path: Path) -> Path:
         # Input T1w + T2w.
         for suffix, fill in (("T1w", 1.0), ("T2w", 2.0)):
             arr = np.full((4, 4, 2), fill, dtype=np.float32)
-            nib.save(  # type: ignore[no-untyped-call]
-                nib.Nifti1Image(arr, affine=np.eye(4)),
+            nii.save(
+                nii.Nifti1Image(arr, affine=np.eye(4)),
                 str(anat / f"{subj}_{suffix}.nii.gz"),
             )
         # Quant maps: T1map (ms), T2map (ms).
         for suffix, fill in (("T1map", 800.0), ("T2map", 60.0)):
             arr = np.full((4, 4, 2), fill, dtype=np.float32)
-            nib.save(  # type: ignore[no-untyped-call]
-                nib.Nifti1Image(arr, affine=np.eye(4)),
+            nii.save(
+                nii.Nifti1Image(arr, affine=np.eye(4)),
                 str(anat / f"{subj}_{suffix}.nii.gz"),
             )
     return tmp_path
@@ -92,26 +79,6 @@ def test_quantitative_dataset_rejects_disabled_config(bids_root: Path) -> None:
     cfg = QuantitativeConfigSchema()  # disabled by default
     with pytest.raises(ValueError, match="enabled=True"):
         QuantitativeMapDataset(index=idx, quantitative_config=cfg)
-
-
-def test_quantitative_dataset_yields_named_maps(bids_root: Path) -> None:
-    idx = build_quantitative_index(bids_root, target_maps=["t1", "t2"])
-    cfg = QuantitativeConfigSchema(
-        enabled=True, target_maps=["t1", "t2"], input_source="contrasts"
-    )
-    ds = QuantitativeMapDataset(index=idx, quantitative_config=cfg)
-    assert len(ds) == len(idx)
-
-    subj = ds[0]
-    assert "input" in subj
-    assert "t1" in subj
-    assert "t2" in subj
-    # ScalarImage instances, not raw tensors.
-    assert isinstance(subj["input"], tio.ScalarImage)
-    assert isinstance(subj["t1"], tio.ScalarImage)
-    # Physical units → fill values are preserved.
-    assert torch.isclose(subj["t1"].data.float().mean(), torch.tensor(800.0))
-    assert torch.isclose(subj["t2"].data.float().mean(), torch.tensor(60.0))
 
 
 def test_quantitative_dataset_input_is_multichannel(bids_root: Path) -> None:
@@ -160,6 +127,26 @@ def test_quantitative_dataset_strict_about_missing_map_in_record(
         _ = ds[0]
 
 
+def test_quantitative_dataset_yields_named_maps(bids_root: Path) -> None:
+    idx = build_quantitative_index(bids_root, target_maps=["t1", "t2"])
+    cfg = QuantitativeConfigSchema(
+        enabled=True, target_maps=["t1", "t2"], input_source="contrasts"
+    )
+    ds = QuantitativeMapDataset(index=idx, quantitative_config=cfg)
+    assert len(ds) == len(idx)
+
+    subj = ds[0]
+    assert "input" in subj
+    assert "t1" in subj
+    assert "t2" in subj
+    # ScalarImage instances, not raw tensors.
+    assert isinstance(subj["input"], ScalarImage)
+    assert isinstance(subj["t1"], ScalarImage)
+    # Physical units → fill values are preserved.
+    assert torch.isclose(subj["t1"].data.float().mean(), torch.tensor(800.0))
+    assert torch.isclose(subj["t2"].data.float().mean(), torch.tensor(60.0))
+
+
 def test_quantitative_dataset_dry_iter_returns_subject_list(bids_root: Path) -> None:
     """``dry_iter`` is used by TorchIO Queue — must be a list of Subjects."""
     idx = build_quantitative_index(bids_root, target_maps=["t1"])
@@ -169,25 +156,6 @@ def test_quantitative_dataset_dry_iter_returns_subject_list(bids_root: Path) -> 
     ds = QuantitativeMapDataset(index=idx, quantitative_config=cfg)
     stubs = ds.dry_iter()
     assert isinstance(stubs, list)
-    assert all(isinstance(s, tio.Subject) for s in stubs)
+    assert all(isinstance(s, Subject) for s in stubs)
     # Each stub must carry the declared map key.
     assert "t1" in stubs[0]
-
-
-def test_quantitative_dataset_applies_transform(bids_root: Path) -> None:
-    """A trivial transform that adds a key must run on the yielded subject."""
-    idx = build_quantitative_index(bids_root, target_maps=["t1"])
-    cfg = QuantitativeConfigSchema(
-        enabled=True, target_maps=["t1"], input_source="contrasts"
-    )
-
-    class _Marker(tio.Transform):
-        def apply_transform(self, subj: tio.Subject) -> tio.Subject:
-            subj["marker"] = "applied"
-            return subj
-
-    ds = QuantitativeMapDataset(
-        index=idx, quantitative_config=cfg, transform=_Marker()
-    )
-    subj = ds[0]
-    assert subj["marker"] == "applied"

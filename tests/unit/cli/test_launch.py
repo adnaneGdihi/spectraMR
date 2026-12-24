@@ -56,6 +56,14 @@ def _clean_launch_env():
     os.environ.update(saved)
 
 
+@pytest.fixture(autouse=True)
+def _arms(tmp_path, monkeypatch):
+    """``launch`` reads the arm's ``parallel.strategy``, so the configs have to exist."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "x.yaml").write_text("run: {seed: 0}\n")
+    (tmp_path / "ds.yaml").write_text("parallel: {strategy: deepspeed}\n")
+
+
 def test_resolve_backend():
     assert isinstance(resolve_backend("local"), LocalBackend)
     assert isinstance(resolve_backend("docker"), DockerBackend)
@@ -108,6 +116,60 @@ def test_launch_single_slurm_dry_run_emits_script(capsys):
     assert "#SBATCH --gpus=2" in out
 
 
+def test_process_group_arm_starts_one_rank_per_gpu_locally(monkeypatch):
+    seen: dict = {}
+
+    def run(command, check):
+        seen["command"] = command
+        return argparse.Namespace(returncode=3)
+
+    monkeypatch.setattr(launch_mod.subprocess, "run", run)
+    args = _args(config="ds.yaml", gpus=2, dry_run=False, extra=["--resume", "auto"])
+    assert launch_mod.launch(args) == 3
+    command = seen["command"]
+    assert command[1:3] == ["-m", "torch.distributed.run"]
+    assert "--nproc_per_node=2" in command
+    tail = command[command.index("train-distributed") :]
+    assert tail == ["train-distributed", "--config", "ds.yaml", "--resume", "auto"]
+
+
+def test_process_group_arm_on_slurm_picks_its_port_on_the_node(capsys):
+    assert launch_mod.launch(_args(config="ds.yaml", where="slurm", account="a", gpus=2)) == 0
+    line = capsys.readouterr().out.strip().splitlines()[-1]
+    assert line == (
+        "python -m torch.distributed.run --nnodes=1 --nproc_per_node=2 --master_addr=127.0.0.1 "
+        '--master_port="$(( 20000 + SLURM_JOB_ID % 20000 ))" -m spectramr.cli '
+        "train-distributed --config ds.yaml"
+    )
+
+
+def test_gpus_zero_starts_a_rank_per_visible_gpu(capsys):
+    assert launch_mod.launch(_args(config="ds.yaml", gpus=0)) == 0
+    assert "--nproc_per_node=gpu" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("config", "override", "distributed"),
+    [("ds.yaml", "none", False), ("x.yaml", "ddp", True), ("x.yaml", "dp", False)],
+)
+def test_a_strategy_override_decides_the_verb(config, override, distributed, capsys):
+    extra = ["-O", "parallel.strategy=fsdp", "-O", f"parallel.strategy={override}"]
+    assert launch_mod.launch(_args(config=config, extra=extra)) == 0
+    assert ("train-distributed" in capsys.readouterr().out) is distributed
+
+
+@pytest.mark.parametrize("where", ["docker", "apptainer"])
+def test_a_container_refuses_a_process_group_arm(where):
+    with pytest.raises(ValueError, match="cannot start a process group"):
+        launch_mod.launch(_args(config="ds.yaml", where=where))
+
+
+@pytest.mark.parametrize("where", ["local", "slurm"])
+def test_more_than_one_node_is_refused(where):
+    with pytest.raises(ValueError, match=r"train_distributed\.sbatch"):
+        launch_mod.launch(_args(where=where, account="a", nodes=2))
+
+
 def test_launch_campaign_local_raises():
     # campaigns can't run on the in-process backend; fail loudly (pitfall #9).
     with pytest.raises(NotImplementedError):
@@ -142,7 +204,6 @@ _VERB_REQUIRED_EXTRAS = {
     "sanity_check": (),
     "ablation": (),
     "infer": ("--checkpoint", "c.pt", "--input", "in/"),
-    "hpo": ("--model-type", "unet"),
     "experiment": ("--experiment", "e1"),
     "profile": (),
 }
@@ -161,9 +222,9 @@ def test_every_advertised_verb_accepts_injected_config(verb):
     assert parsed.command == verb
 
 
-@pytest.mark.parametrize("verb", ["predict", "audit", "report", "meta-evaluate", "infer-dataset"])
+@pytest.mark.parametrize("verb", ["predict", "audit", "report", "meta-evaluate"])
 def test_config_incompatible_or_deprecated_verbs_not_advertised(verb):
-    """Verbs whose config is positional/absent (or that are deprecated) must NOT
+    """Verbs whose config is positional/absent must NOT
     be in PIPELINE_VERBS — advertising them is a CLI lie (pitfall #15)."""
     assert verb not in launch_mod.PIPELINE_VERBS
 

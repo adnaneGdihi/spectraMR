@@ -1,0 +1,74 @@
+{
+ "final_weights": null,
+ "result": {
+  "error": "Training pipeline build failed: planted build failure",
+  "error_type": "RuntimeError",
+  "success": false
+ },
+ "run": {
+  "checkpoints": {},
+  "files": [
+   "run_summary.json"
+  ],
+  "final_metrics": null,
+  "run_summary": {
+   "best_weights_restored": null,
+   "error": "Training pipeline build failed: planted build failure",
+   "error_type": "RuntimeError",
+   "final_loss": null,
+   "success": false,
+   "validation_events": null
+  },
+  "run_summary_keys": [
+   "author",
+   "best_metrics",
+   "best_weights_restored",
+   "checkpoints",
+   "config_sha256",
+   "cpu_profile",
+   "device_feed",
+   "duration",
+   "duration_sec",
+   "effective_batch",
+   "ended_at",
+   "error",
+   "error_type",
+   "final_loss",
+   "git",
+   "hardware",
+   "host",
+   "io_backend",
+   "iterations_per_sec",
+   "launch",
+   "loader_wait",
+   "model_params",
+   "model_type",
+   "output_dir",
+   "run_id",
+   "run_name",
+   "seed",
+   "seeds",
+   "slurm",
+   "snapshot_write_failures",
+   "started_at",
+   "strategy_class",
+   "success",
+   "train_iterations_per_sec",
+   "transform_chain",
+   "validation_events",
+   "validation_events_with_finite_metric"
+  ],
+  "training_rows": [],
+  "validation_rows": []
+ },
+ "trace": [
+  "seed_libraries(seed=42,rank=0,phase=init):enter",
+  "seed_libraries:exit rng=8bbe1ffa5a",
+  "validate_config_health:enter rng=8bbe1ffa5a",
+  "validate_config_health:exit rng=8bbe1ffa5a",
+  "strict_audit_refusal:enter",
+  "strict_audit_refusal:exit",
+  "build_container:enter",
+  "build_container:exit"
+ ]
+}

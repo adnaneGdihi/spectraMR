@@ -69,7 +69,7 @@ def _make_dictionary(d: int = 16, n: int = 32) -> tuple[torch.Tensor, torch.Tens
 def test_strategy_exposes_kdtree_interface() -> None:
     """The wired strategy must expose the matcher API."""
     model = ConformalFPEmbedding(
-        fingerprint_length=32, embedding_dim=5, hidden=16, n_blocks=2
+        fingerprint_length=32, embedding_dim=5, hidden=16, num_blocks=2
     )
     strategy = _alloc_strategy(model)
     assert hasattr(strategy, "build_matcher")
@@ -80,7 +80,7 @@ def test_strategy_exposes_kdtree_interface() -> None:
 def test_match_before_build_raises() -> None:
     """Querying before the index is built must fail loudly, not silently."""
     model = ConformalFPEmbedding(
-        fingerprint_length=32, embedding_dim=5, hidden=16, n_blocks=2
+        fingerprint_length=32, embedding_dim=5, hidden=16, num_blocks=2
     )
     strategy = _alloc_strategy(model)
     with pytest.raises(RuntimeError, match="build_matcher"):
@@ -90,7 +90,7 @@ def test_match_before_build_raises() -> None:
 def test_strategy_build_matcher_uses_kdtree() -> None:
     """``build_matcher`` returns an ``MRFDictlessMatcher`` and caches it."""
     model = ConformalFPEmbedding(
-        fingerprint_length=32, embedding_dim=5, hidden=16, n_blocks=2
+        fingerprint_length=32, embedding_dim=5, hidden=16, num_blocks=2
     )
     strategy = _alloc_strategy(model)
     dict_fp, dict_params = _make_dictionary(d=16, n=32)
@@ -113,7 +113,7 @@ def test_strategy_match_round_trips_dictionary() -> None:
     the trained-once embedding, then verify the matcher round-trips.
     """
     model = ConformalFPEmbedding(
-        fingerprint_length=32, embedding_dim=5, hidden=16, n_blocks=2
+        fingerprint_length=32, embedding_dim=5, hidden=16, num_blocks=2
     )
     strategy = _alloc_strategy(model)
     dict_fp, dict_params = _make_dictionary(d=16, n=32)
@@ -139,7 +139,7 @@ def test_strategy_match_round_trips_dictionary() -> None:
 def test_strategy_match_k_neighbours() -> None:
     """``k>1`` returns the requested number of neighbours per query."""
     model = ConformalFPEmbedding(
-        fingerprint_length=32, embedding_dim=5, hidden=16, n_blocks=2
+        fingerprint_length=32, embedding_dim=5, hidden=16, num_blocks=2
     )
     strategy = _alloc_strategy(model)
     dict_fp, dict_params = _make_dictionary(d=16, n=32)

@@ -1,19 +1,24 @@
-"""``M4RawRepetitionDataset``: the null-space split and the alternate input.
+"""``M4RawRepetitionDataset``: what the split targets serve, and the alternate input.
 
-The split's arithmetic is pinned in ``test_coil_split_r2r.py``; these pin the
-dataset's half of the contract -- which modes branch where, what reaches the
-subject, and what is refused at construction rather than at iteration 1.
+The split itself is the strategy's (``test_repetition_split.py``); these pin the dataset's half
+of the contract -- what reaches the subject under a split target, and what is refused at
+construction rather than at iteration 1.
 """
 
 from __future__ import annotations
 
-import h5py
 import numpy as np
 import pytest
 import torch
 
-import spectramr.data.datasets.m4raw_dataset as m4raw_mod
-from spectramr.data.datasets.m4raw_dataset import M4RawRepetitionDataset
+import spectramr.data.plane.datasets.m4raw as m4raw_mod
+from spectramr.data.m4raw.constants import REPETITION_STACK_KEY
+from spectramr.data.m4raw.nex import _average_reps
+from spectramr.data.m4raw.reads import _load_reps_or_skip
+from spectramr.data.plane.datasets.m4raw import M4RawRepetitionDataset
+from spectramr.data.plane_spec.m4raw_modes import publishes_noise_covariance
+from tests.utils import h5_fixture as h5fx
+from tests.utils.nex_oracle import phase_align
 
 _SHAPE = (2, 4, 32, 32)  # (S, C, H, W): 4 coils, like M4Raw
 _UNSAMPLED = 6
@@ -32,7 +37,7 @@ def _write(path, *, seed: int, unsampled_cols: int = 0) -> None:
     kspace = (kspace / np.sqrt(h * w)).astype(np.complex64)
     if unsampled_cols:
         kspace[..., -unsampled_cols:] = 0
-    with h5py.File(str(path), "w") as f:
+    with h5fx.File(str(path), "w") as f:
         f.create_dataset("kspace", data=kspace)
 
 
@@ -59,75 +64,76 @@ def _stacked(kspace: torch.Tensor) -> torch.Tensor:
     return out
 
 
-class TestNullspaceR2R:
-    def test_a_single_excitation_is_split_into_a_non_identity_pair(self, tmp_path) -> None:
-        subject = _dataset(tmp_path, target_mode="nullspace_r2r")[0]
-        assert subject["input"].data.shape == (8, 32, 32, 2)
-        assert not torch.equal(subject["input"].data, subject["target"].data)
+class TestSplitTargetsServeTheMeasurement:
+    """Under ``r2r``/``nullspace_r2r`` the loader serves the measured repetition unsplit, as a
+    one-slot stack; ``NoiseToNoiseStrategy`` splits it (``test_repetition_split.py``, M8f)."""
 
-    def test_unsampled_phase_encode_columns_stay_exactly_zero(self, tmp_path) -> None:
-        subject = _dataset(tmp_path, target_mode="nullspace_r2r", unsampled_cols=_UNSAMPLED)[0]
-        for half in ("input", "target"):
-            data = subject[half].data
-            assert torch.count_nonzero(data[:, :, -_UNSAMPLED:, :]) == 0
-            assert torch.count_nonzero(data[:, :, :-_UNSAMPLED, :]) > 0
+    @staticmethod
+    def _repetition(ds: M4RawRepetitionDataset) -> torch.Tensor:
+        paths = [m4raw_mod.Path(p) for p in ds.index[0]["paths"]]
+        return _load_reps_or_skip(paths, "measured reference", None)[0]
+
+    def test_the_stack_is_the_measured_repetition_alone(self, tmp_path) -> None:
+        ds = _dataset(tmp_path, target_mode="r2r", n2n_pairing="ordered", unsampled_cols=_UNSAMPLED)
+        served = ds[0]
+        stack = served[REPETITION_STACK_KEY].data
+        assert stack.shape == served["input"].data.shape == (8, 32, 32, 2)
+        torch.testing.assert_close(stack, served["input"].data)
+        torch.testing.assert_close(_complex(stack), self._repetition(ds), atol=1e-5, rtol=1e-5)
+        assert "target" not in served and "input_measured" not in served
+
 
     def test_leave_one_out_does_not_gate_it(self, tmp_path) -> None:
-        """Shared with the val split, like r2r; the training split never averages."""
-        ds = _dataset(tmp_path, target_mode="nullspace_r2r", nex_target_exclude_input=True)
-        assert len(ds) == 1
-
-    @pytest.mark.parametrize("whitening", ["none", "committed", "self_calibrated"])
-    def test_every_whitening_source_serves(self, tmp_path, whitening) -> None:
-        ds = _dataset(tmp_path, target_mode="nullspace_r2r", r2r_whitening=whitening)
-        assert torch.isfinite(ds[0]["target"].data).all()
-        assert bool(ds._r2r_cov_cache) == (whitening == "self_calibrated")
-
-    def test_the_self_calibrated_whitener_is_fitted_once_per_scan(self, tmp_path, monkeypatch):
-        import spectramr.infrastructure.physics.scan_coil_calibration as calibration
-
-        calls = []
-        real = calibration.fit_scan_covariance
-        monkeypatch.setattr(
-            calibration, "fit_scan_covariance", lambda *a, **k: calls.append(1) or real(*a, **k)
+        """Shared with the val split; the training split never averages."""
+        ds = _dataset(
+            tmp_path, target_mode="r2r", n2n_pairing="ordered", nex_target_exclude_input=True
         )
-        ds = _dataset(tmp_path, target_mode="nullspace_r2r", r2r_whitening="self_calibrated")
-        _ = ds[0], ds[0]
-        assert len(calls) == 1
+        assert len(ds) == 1
 
     @pytest.mark.parametrize(
         ("kwargs", "message"),
         [
-            ({"r2r_whitening": "diagonal"}, "Unknown r2r_whitening"),
-            ({"r2r_split_angle_deg": 90.0}, r"outside \(0, 90\)"),
-            ({"r2r_split_angle_deg": 0.0}, r"outside \(0, 90\)"),
-            ({"coil_processing_mode": "rss"}, "PHYSICAL coil vector"),
+            ({"target_mode": "r2r"}, "n2n_pairing 'ordered'"),
+            ({"target_mode": "nullspace_r2r"}, "n2n_pairing 'ordered'"),
+            ({"target_mode": "nullspace_r2r", "n2n_pairing": "ordered"}, "coil_maps_root"),
+            (
+                {"target_mode": "nullspace_r2r", "n2n_pairing": "ordered", "r2r_whitening": "x"},
+                "Unknown r2r_whitening",
+            ),
+            (
+                {
+                    "target_mode": "nullspace_r2r",
+                    "n2n_pairing": "ordered",
+                    "coil_processing_mode": "rss",
+                },
+                "PHYSICAL coil vector",
+            ),
         ],
     )
     def test_an_unusable_declaration_raises_at_construction(self, tmp_path, kwargs, message):
         with pytest.raises(ValueError, match=message):
-            _dataset(tmp_path, target_mode="nullspace_r2r", **kwargs)
+            _dataset(tmp_path, **kwargs)
+
+    @pytest.mark.parametrize(
+        ("mode", "source", "whitening", "published"),
+        [
+            ("r2r", "committed", "committed", False),
+            ("r2r", "self_calibrated", "committed", True),
+            ("nullspace_r2r", "committed", "committed", False),
+            ("nullspace_r2r", "committed", "self_calibrated", True),
+        ],
+    )
+    def test_a_self_calibrated_split_publishes_the_scans_covariance(
+        self, mode, source, whitening, published
+    ) -> None:
+        """The strategy reads ``noise_covariance`` off the training batch to split with it."""
+        assert publishes_noise_covariance(False, mode, source, whitening) is published
 
     def test_average_reps_refuses_it(self) -> None:
-        with pytest.raises(ValueError, match="construction site"):
-            m4raw_mod._average_reps(
+        with pytest.raises(ValueError, match="is not an average"):
+            _average_reps(
                 [torch.zeros(1, 4, 4, 4, dtype=torch.complex64)], "nullspace_r2r"
             )
-
-    def test_the_cross_contrast_route_refuses_it(self, tmp_path) -> None:
-        files = []
-        for i, name in enumerate(("2022_T101.h5", "2022_T201.h5")):
-            _write(tmp_path / name, seed=i)
-            files.append(tmp_path / name)
-        ds = M4RawRepetitionDataset(
-            h5_files=files,
-            single_contrast=False,
-            coil_processing_mode="none",
-            target_mode="nullspace_r2r",
-        )
-        with pytest.raises(ValueError, match="single-contrast denoising target"):
-            _ = ds[0]
-
 
 class TestAlternateInput:
     _REPS = ("01", "02", "03")
@@ -146,8 +152,8 @@ class TestAlternateInput:
         ds = self._loo(tmp_path)
         subject = ds[0]
         paths = [m4raw_mod.Path(p) for p in ds.index[0]["paths"]]
-        reps = m4raw_mod._load_reps_or_skip(paths, "alt reference", None)
-        expected = m4raw_mod._phase_align(reps[1], reps[0])
+        reps = _load_reps_or_skip(paths, "alt reference", None)
+        expected = phase_align(reps[1], reps[0])
         assert torch.allclose(_complex(subject["input_alt"].data), expected, atol=1e-4)
         assert subject["input_alt"].data.shape == subject["input"].data.shape
 
@@ -163,10 +169,21 @@ class TestAlternateInput:
         ds = _dataset(tmp_path, reps=self._REPS, target_mode="phase_aligned_mean")
         assert "input_alt" not in ds[0]
 
-    def test_a_split_training_split_publishes_nothing(self, tmp_path) -> None:
-        """The knob is shared with the val split; r2r has no second repetition to use."""
-        ds = _dataset(tmp_path, reps=self._REPS, target_mode="r2r", emit_alternate_input=True)
-        assert "input_alt" not in ds[0]
+    @pytest.mark.parametrize("mode", ["r2r", "nullspace_r2r"])
+    @pytest.mark.parametrize(
+        "knob", ["emit_alternate_input", "emit_heldout_repetitions", "emit_target_alt"]
+    )
+    def test_a_split_target_refuses_every_extra_repetition_by_name(self, tmp_path, mode, knob):
+        """PLANTED: the split serves one repetition, so each would align it onto itself."""
+        with pytest.raises(ValueError, match=knob):
+            _dataset(
+                tmp_path,
+                reps=self._REPS,
+                target_mode=mode,
+                n2n_pairing="ordered",
+                coil_maps_root=tmp_path,
+                **{knob: True},
+            )
 
     def test_refused_without_repetitions(self, tmp_path) -> None:
         with pytest.raises(ValueError, match="use_repetitions=False"):
@@ -180,119 +197,3 @@ class TestAlternateInput:
                 target_mode="phase_aligned_mean",
                 emit_alternate_input=True,
             )
-
-    def test_the_normalization_transform_scales_it_with_the_input(self, tmp_path) -> None:
-        from spectramr.data.transforms.normalization import KSpaceNormalizationTransform
-
-        subject = self._loo(tmp_path)[0]
-        raw_input, raw_alt = subject["input"].data.clone(), subject["input_alt"].data.clone()
-        out = KSpaceNormalizationTransform(scale_domain="image")(subject)
-        scale = float(out["kspace_scale"])
-        assert torch.allclose(out["input"].data * scale, raw_input, rtol=1e-4)
-        assert torch.allclose(out["input_alt"].data * scale, raw_alt, rtol=1e-4)
-
-
-class TestTheScaleIsMeasuredOnTheMeasurement:
-    """Under a split mode ``input`` is ``y + alpha*z``; deployment sees ``y``.
-
-    The split runs in ``__getitem__`` before the transform, so the dataset
-    publishes ``y`` under ``MEASURED_INPUT_KEY`` for ``scale_reference="input"``.
-    A large ``alpha`` makes the two scales differ by far more than tolerance.
-    """
-
-    _ALPHA = 20.0
-
-    @staticmethod
-    def _repetition(ds: M4RawRepetitionDataset) -> torch.Tensor:
-        paths = [m4raw_mod.Path(p) for p in ds.index[0]["paths"]]
-        return m4raw_mod._load_reps_or_skip(paths, "measured reference", None)[0]
-
-    @staticmethod
-    def _recording_chain(reference: str | None):
-        """A recorder ahead of the k-space normalizer (or alone when *reference* is None)."""
-        import torchio as tio
-
-        from spectramr.data.transforms.normalization import (
-            MEASURED_INPUT_KEY,
-            KSpaceNormalizationTransform,
-        )
-
-        seen: dict[str, torch.Tensor | None] = {}
-
-        class _Recorder(tio.Transform):
-            def apply_transform(self, subject):
-                image = subject.get(MEASURED_INPUT_KEY)
-                seen["measured"] = None if image is None else image.data.clone()
-                seen["input"] = subject["input"].data.clone()
-                return subject
-
-        chain = [_Recorder()]
-        if reference is not None:
-            chain.append(KSpaceNormalizationTransform(scale_domain="image", scale_reference=reference))
-        return tio.Compose(chain), seen
-
-    @pytest.mark.parametrize("mode", ["r2r", "nullspace_r2r"])
-    def test_a_consuming_chain_receives_the_repetition_as_acquired(self, tmp_path, mode) -> None:
-        from spectramr.data.transforms.normalization import MEASURED_INPUT_KEY
-
-        chain, seen = self._recording_chain("input")
-        ds = _dataset(tmp_path, target_mode=mode, transform=chain)
-        served = ds[0]
-        measured = _complex(seen["measured"])
-        assert torch.allclose(measured, self._repetition(ds), atol=1e-5)
-        assert not torch.allclose(_complex(seen["input"]), measured, atol=1e-3)
-        assert MEASURED_INPUT_KEY not in served
-
-    @pytest.mark.parametrize(
-        "reference",
-        [None, "target"],
-        ids=["normalization-off", "target-reference"],
-    )
-    @pytest.mark.parametrize("with_chain", [True, False], ids=["recorder", "no-transform"])
-    def test_a_split_mode_publishes_nothing_when_nothing_consumes_it(
-        self, tmp_path, reference, with_chain
-    ) -> None:
-        """PLANTED: normalization off (or on the target) must not carry the key."""
-        from spectramr.data.transforms.normalization import MEASURED_INPUT_KEY
-
-        chain, seen = self._recording_chain(reference)
-        ds = _dataset(tmp_path, target_mode="r2r", transform=chain if with_chain else None)
-        served = ds[0]
-        assert MEASURED_INPUT_KEY not in served
-        if with_chain:
-            assert seen["measured"] is None
-
-    def test_an_unsplit_mode_publishes_nothing(self, tmp_path) -> None:
-        chain, seen = self._recording_chain("input")
-        _dataset(tmp_path, reps=("01", "02"), target_mode="phase_aligned_mean", transform=chain)[0]
-        assert seen["measured"] is None
-
-    def test_the_r2r_scale_is_the_measurements_not_the_recorrupted_inputs(self, tmp_path):
-        """PLANTED: the scale of ``y + alpha*z`` is the shape this must not take."""
-        from spectramr.data.transforms.normalization import (
-            MEASURED_INPUT_KEY,
-            KSpaceNormalizationTransform,
-        )
-
-        transform = KSpaceNormalizationTransform(scale_domain="image", scale_reference="input")
-        ds = _dataset(tmp_path, target_mode="r2r", r2r_alpha=self._ALPHA, transform=transform)
-        out = ds[0]
-        scale = out["kspace_scale"]
-        measured = _stacked(self._repetition(ds))
-        expected = transform.spec.compute_scale(measured, channel_dim=0)
-        recorrupted = transform.spec.compute_scale(out["input"].data * scale, channel_dim=0)
-        assert torch.allclose(scale, expected, rtol=1e-4)
-        assert float(recorrupted / expected) > 2.0
-        assert MEASURED_INPUT_KEY not in out, "read for the scale, never served"
-
-    @pytest.mark.parametrize("mode", ["r2r", "nullspace_r2r"])
-    def test_the_measurement_handed_to_the_model_is_the_split_input(self, tmp_path, mode):
-        """#2761: the acquired repetition beside the split input determines the target."""
-        from spectramr.data.transforms.normalization import KSpaceNormalizationTransform
-
-        transform = KSpaceNormalizationTransform(scale_domain="image", scale_reference="input")
-        ds = _dataset(tmp_path, target_mode=mode, transform=transform)
-        out = ds[0]
-        torch.testing.assert_close(out["measured_kspace"].data, out["input"].data)
-        acquired = _stacked(self._repetition(ds)) / out["kspace_scale"]
-        assert not torch.allclose(out["measured_kspace"].data, acquired, atol=1e-3)

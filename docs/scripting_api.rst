@@ -90,11 +90,16 @@ raises), but only a curated set ship **tailored zero-config defaults** so
   ``gan`` · ``ssl`` · ``mae`` · ``physics_equivariant_ssl``.
 * diffusion family (share the ``diffusion`` default — verified identical config
   contract): ``flow_matching`` · ``rectified_flow`` · ``fisher_rao_flow`` ·
-  ``levy_diffusion`` · ``resetting_diffusion`` · ``tissue_diffusion_pretrain`` ·
+  ``tissue_diffusion_pretrain`` ·
   ``flow_matching_pfode`` · ``stochastic_interpolants`` · ``x_diffusion`` ·
   ``cross_modal_diffusion`` · ``edm`` (EDM/Karras).
 * other verified: ``masked`` (MAE) · ``cartoon_texture_safe`` ·
-  ``recoverability_vib`` · ``generative`` · ``universal_reconstruction``.
+  ``recoverability_vib`` · ``generative`` (the model must expose an exact
+  likelihood; validation scores ``nll_bits_per_dim``).
+
+``levy_diffusion``, ``resetting_diffusion`` and ``universal_reconstruction`` are
+config-only: the first two need a ``training.levy_denoising`` block, the third a
+prompt-aware backbone and ``data.acquisition_metadata``.
 
 Reconstruction *variants* (any paradigm whose strategy is
 ``ReconstructionTrainingStrategy`` — e.g. ``dual_task``, ``hybrid``,
@@ -244,7 +249,7 @@ is the same object training gets.
 
    from spectramr.api import make_dataloader
 
-   loader, meta = make_dataloader(config=cfg, split="train", device="cuda")
+   loader, meta = make_dataloader(config=cfg, split="train")
    meta["split_resolved"]   # the loader actually read — see the note below
    meta["shuffle"]          # read off the constructed loader, not inferred
 

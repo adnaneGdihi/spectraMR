@@ -74,3 +74,8 @@ def test_rank_violating_accelerator_is_rejected() -> None:
     inner.get_acceleration_mask = _rank_two
     with pytest.raises(ValueError, match=r"expected \(channels, height, width\)"):
         scheduler.degrade(torch.randn(BATCH, 2, MATRIX, MATRIX), 4)
+
+
+def test_unknown_density_strategy_raises() -> None:
+    with pytest.raises(ValueError, match="Unknown strategy"):
+        ColdMRIKSpaceScheduler(num_train_timesteps=4, strategy="sigmoid")

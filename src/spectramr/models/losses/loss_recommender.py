@@ -329,7 +329,7 @@ class LossRecommender:
             ],
             TaskType.DENOISING: [
                 LossRecommendation(
-                    name="mse",
+                    name="l2",
                     enabled=True,
                     weight=1.0,
                     reason="Primary denoising loss",
@@ -545,7 +545,7 @@ class LossRecommender:
                 continue
             section, enable_field, lambda_field = fields
             sections[section][enable_field] = True
-            # An unwritten lambda reads its schema default (lambda_perceptual 10.0,
+            # An unwritten lambda reads its schema default (lambda_perceptual 1.0,
             # lambda_ssim 0.0), which is not the weight being recommended.
             sections[section][lambda_field] = rec.weight
             enabled.add(key)

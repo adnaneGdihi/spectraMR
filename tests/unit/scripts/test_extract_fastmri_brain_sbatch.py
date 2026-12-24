@@ -169,5 +169,5 @@ def test_the_default_floor_is_400_gb_and_the_header_names_no_partition() -> None
     text = SBATCH.read_text()
     assert "FLOOR_GB=${FLOOR_GB:-400}" in text
     assert "#SBATCH --partition" not in text
-    assert "#SBATCH --account=johnsson" in text
+    assert "\n#SBATCH --account=" in text
     assert "--skip-old-files" not in text.split("tar -xv", 1)[1]

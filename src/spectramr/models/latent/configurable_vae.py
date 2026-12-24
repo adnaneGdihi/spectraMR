@@ -51,14 +51,6 @@ class ConfigurableVAE(IGenerator, nn.Module):
         latent_config: LatentConfig | None = None,
         beta: float = 1.0,
     ):
-        """__init__.
-
-        Args:
-            encoder_config (Optional[EncoderConfig]): Description.
-            decoder_config (Optional[DecoderConfig]): Description.
-            latent_config (Optional[LatentConfig]): Description.
-            beta (float): Description.
-        """
         super().__init__()
 
         # Use defaults if not provided
@@ -193,29 +185,12 @@ class ConfigurableVAE(IGenerator, nn.Module):
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return "ConfigurableVAE"
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return sum(p.numel() for p in self.parameters())
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         return input_shape
 
     def reparameterize(self, mu: torch.Tensor, logvar: torch.Tensor) -> torch.Tensor:

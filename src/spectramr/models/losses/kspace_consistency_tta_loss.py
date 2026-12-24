@@ -40,7 +40,6 @@ from spectramr.models.losses.registry import register_loss
 
 @register_loss(
     name="kspace_consistency_tta",
-    aliases=["KspaceConsistencyTTALoss"],
     domain="kspace",
     # Accepts an image-domain reconstruction too: it FFTs internally, so an
     # image-domain TTA arm may declare it under losses.image_losses.

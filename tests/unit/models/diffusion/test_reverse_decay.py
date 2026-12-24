@@ -6,16 +6,18 @@ import pytest
 import torch
 
 from spectramr.infrastructure.physics.data_consistency import NoiseAdaptiveDataConsistency
-from spectramr.models.diffusion.kspace_process import paired_magnitude
 from spectramr.infrastructure.physics.fft_ops import fft2c
+from spectramr.models.diffusion.kspace_process import paired_magnitude
 from spectramr.models.diffusion.reverse_decay import (
     RESOLUTIONS,
     SLOPE_RANGE,
-    bound_bins_by_decay,
-    decay_ceiling,
     fit_decay_envelope,
     measured_power,
     row_index,
+)
+from spectramr.models.diffusion.reverse_decay_bound import (
+    bound_bins_by_decay,
+    decay_ceiling,
     tighten_ceiling,
     unmeasured_decay_bins,
 )
@@ -159,6 +161,23 @@ def test_a_sample_with_no_off_centre_measurement_is_refused(setting) -> None:
         _fit(target * mask, mask, pooled=True)
 
 
+def test_the_training_fit_refuses_by_device_assert_and_matches_the_sampler_fit(setting) -> None:
+    """``sync_checks=False`` keeps both refusals (an async assert raises on CPU) and the fit."""
+    _, meas, mask = setting
+    noise = NoiseAdaptiveDataConsistency()
+    kw = {"log_scaled": False, "pooled": False, "axis": "row", "noise": noise}
+    synced, deferred = (fit_decay_envelope(meas, mask, sync_checks=s, **kw) for s in (True, False))
+    assert torch.equal(synced.resolution, deferred.resolution)
+    assert torch.equal(synced.slope, deferred.slope)
+    rows = row_index(64, torch.device("cpu")).float().clamp_min(1.0)
+    steep, steep_mask = _band_spectrum(rows**-4.0)
+    with pytest.raises(RuntimeError, match="steeper than"):
+        fit_decay_envelope(steep, steep_mask, sync_checks=False, **kw)
+    centre = _rows_mask([32], meas)
+    with pytest.raises(RuntimeError, match="no bin"):
+        fit_decay_envelope(meas * centre, centre, sync_checks=False, **{**kw, "pooled": True})
+
+
 def _noise_only(like: torch.Tensor) -> torch.Tensor:
     gen = torch.Generator().manual_seed(5)
     return 1e-3 * torch.randn(like.shape, generator=gen)
@@ -208,7 +227,7 @@ def test_the_row_axis_reproduces_the_row_only_fit(setting) -> None:
     _, meas, mask = setting
     env = _fit(meas, mask)
     phys, power, support = measured_power(meas, mask, False)
-    sigma2 = NoiseAdaptiveDataConsistency().estimate_noise_variance(power, support.float()).flatten()
+    sigma2 = NoiseAdaptiveDataConsistency().estimate_noise_variance(power, support.float(), phys.shape[-3]).flatten()
     count = support.sum(dim=-1)[:, 0].float()
     row_power = (power * support).sum(dim=-1)[:, 0] / count.clamp_min(1.0)
     ky = row_index(meas.shape[-2], meas.device)
@@ -270,3 +289,32 @@ def test_a_column_fit_is_the_row_fit_of_the_transposed_measurement(setting) -> N
     assert torch.allclose(columns.slope, rows.slope, atol=1e-5)
     assert torch.allclose(columns.log_amp, rows.log_amp, atol=1e-5)
     assert torch.equal(columns.fitted_bins, rows.fitted_bins)
+
+
+def test_the_noise_floor_is_the_mean_noise_power_not_its_median(setting) -> None:
+    """PLANTED: the envelope's sigma^2 was the raw median, x0.69-0.92 low by coil count."""
+    target, _, mask = setting
+    meas = _noise_only(target) * mask
+    env = _fit(meas, mask)
+    measured = (mask > 0).any(dim=-3, keepdim=True).expand(-1, 1, -1, -1)
+    power = (paired_magnitude(meas) ** 2).mean(dim=-3, keepdim=True)
+    mean_power = power[measured].mean()
+    assert abs(float(env.sigma2.mean() / mean_power) - 1.0) < 0.1
+
+
+def test_a_declared_noise_level_is_the_envelopes_sigma2(setting) -> None:
+    """The arm's measured sigma is the one owner; the estimate is read only when none is declared."""
+    _, meas, mask = setting
+    sigma = torch.tensor([0.3, 0.7])[: meas.shape[0]]
+    env = fit_decay_envelope(
+        meas, mask, log_scaled=False, pooled=False, axis="row", noise=sigma
+    )
+    torch.testing.assert_close(env.sigma2, sigma.square())
+    scalar = fit_decay_envelope(
+        meas, mask, log_scaled=False, pooled=False, axis="row", noise=torch.tensor(0.5)
+    )
+    torch.testing.assert_close(scalar.sigma2, torch.full((meas.shape[0],), 0.25))
+    with pytest.raises(ValueError, match="noise levels for a batch"):
+        fit_decay_envelope(
+            meas, mask, log_scaled=False, pooled=False, axis="row", noise=torch.ones(meas.shape[0] + 1)
+        )

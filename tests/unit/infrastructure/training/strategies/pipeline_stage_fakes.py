@@ -18,6 +18,7 @@ from spectramr.infrastructure.checkpointing import store
 from spectramr.infrastructure.checkpointing.layout import CheckpointLayout
 from spectramr.infrastructure.checkpointing.resume import resume
 from spectramr.infrastructure.training.strategies.pipeline_strategy import MultiTrainingStrategy
+from tests.fixtures.manifest_stub import stub_manifest
 from tests.unit.infrastructure.checkpointing.conftest import make_pipeline
 
 FORMATS = ("safetensors", "pt", "pth")
@@ -70,6 +71,7 @@ def _save(tmp_path: Path, pipeline, s, *, fmt: str = "pt") -> Path:
         reason="periodic",
         epoch=3,
         step=12,
+        manifest=stub_manifest(),
     )
 
 

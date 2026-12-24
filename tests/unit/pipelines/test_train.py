@@ -18,9 +18,34 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, TensorDataset
 
-import spectramr.pipelines.train as train_mod
-import spectramr.pipelines.training_loop as training_loop_mod
+import spectramr.pipelines.training as train_mod
+from spectramr.pipelines.training.pipeline import bootstrap_phase
+from spectramr.pipelines.training.pipeline import environment
+from spectramr.pipelines.training.pipeline import execute
+from spectramr.pipelines.training.pipeline import finalise
+from spectramr.pipelines.training.pipeline import resume
+from spectramr.pipelines.training.pipeline import run_artifacts
+from spectramr.pipelines.training.pipeline import run_summary
+from spectramr.pipelines.training.pipeline import seeding
+from spectramr.pipelines.training.pipeline import strategy_phase
+from spectramr.pipelines.training.validation import run as validation_run
+from spectramr.pipelines.training.validation import aggregation
+from spectramr.pipelines.training.validation import collectives
+from spectramr.pipelines.training.validation import render
+from spectramr.pipelines.training.validation import staging
+from spectramr.pipelines.training.validation import setup as validation_setup
+from tests.fixtures.pipeline_source import pipeline_source
+from spectramr.pipelines.training.validation import summary as validation_summary
+from spectramr.infrastructure.training import validation_rows
+from spectramr.pipelines.training.validation import twin
+from spectramr.infrastructure.reporting import run_hook
+from spectramr.pipelines.training import gates
+import spectramr.pipelines.training.loop.runner as training_loop_mod
+from spectramr.pipelines.training.loop import cadence as loop_cadence
+from spectramr.pipelines.training.loop import execute as loop_execute
 from spectramr.config.settings import TrainingSettings
+from spectramr.core.execution_ledger import ExecutionLedger
+from tests.fixtures.loop_source import getsource
 from spectramr.infrastructure.training.builders.environment import TrainingEnvironment
 
 
@@ -32,7 +57,7 @@ def _config_dict(tmp_path) -> dict:
         "logging": {},
         "checkpoint": {},
         "losses": {
-            "output_domain": "image",
+            "policy": {"output_domain": "image"},
             "image_losses": [{"name": "l1", "weight": 1.0}],
         },
         "training": {
@@ -63,7 +88,7 @@ def test_injected_env_skips_director(monkeypatch, tmp_path):
     def _boom(*a, **k):
         raise AssertionError("TrainingEnvironmentDirector must not run when env is injected")
 
-    monkeypatch.setattr(train_mod, "TrainingEnvironmentDirector", _boom)
+    monkeypatch.setattr(environment, "TrainingEnvironmentDirector", _boom)
     monkeypatch.setattr(
         training_loop_mod,
         "_execute_training_loop",
@@ -77,7 +102,7 @@ def test_injected_env_skips_director(monkeypatch, tmp_path):
 def test_dict_config_is_normalized(monkeypatch, tmp_path):
     """A dict config must be normalized via settings_from_dict at the top (so
     ``config.seed`` no longer crashes) and reach the loop."""
-    monkeypatch.setattr(train_mod, "TrainingEnvironmentDirector", lambda *a, **k: _RaiseOnBuild())
+    monkeypatch.setattr(environment, "TrainingEnvironmentDirector", lambda *a, **k: _RaiseOnBuild())
     monkeypatch.setattr(
         training_loop_mod,
         "_execute_training_loop",
@@ -109,14 +134,14 @@ def test_scheduler_cadence_reads_step_executor_not_dead_trainer():
     # than pinning the caller: what the docstring above is actually about is
     # that the receiver is ``step_executor`` and never the renamed-away
     # ``trainer``, and that is a property of the resolver.
-    src = inspect.getsource(training_loop_mod.resolve_scheduler_cadence)
+    src = inspect.getsource(loop_cadence.resolve_scheduler_cadence)
     assert 'getattr(strategy, "step_executor", None)' in src
     assert 'getattr(strategy, "trainer", None)' not in src
 
     # ...and the resolver is not orphaned. A correct read that nobody calls is
     # the same dead-read pitfall (#16) in a different place, which is exactly
     # what this test exists to catch.
-    caller = inspect.getsource(training_loop_mod._execute_training_loop)
+    caller = getsource(loop_execute._execute_training_loop)
     assert "resolve_scheduler_cadence(strategy, config)" in caller
     assert 'getattr(strategy, "trainer", None)' not in caller
 
@@ -133,7 +158,7 @@ def test_startup_summary_is_emitted_before_the_logging_level_is_configured(monke
     the bug with no test failing on content alone.
     """
     order: list[str] = []
-    real_build = train_mod.bootstrap.build_container
+    real_build = bootstrap_phase.bootstrap.build_container
 
     def _record_summary(config, logger=None):
         order.append("summary")
@@ -146,7 +171,7 @@ def test_startup_summary_is_emitted_before_the_logging_level_is_configured(monke
         "spectramr.infrastructure.logging.provenance.log_startup_summary",
         _record_summary,
     )
-    monkeypatch.setattr(train_mod.bootstrap, "build_container", _record_container)
+    monkeypatch.setattr(bootstrap_phase.bootstrap, "build_container", _record_container)
     monkeypatch.setattr(
         training_loop_mod,
         "_execute_training_loop",
@@ -174,7 +199,7 @@ def test_startup_summary_reports_parallelism_and_cost_knobs(monkeypatch, tmp_pat
         lambda *a, **k: {"success": True, "iterations_completed": 0},
     )
     cfg = TrainingSettings.settings_from_dict(_config_dict(tmp_path))
-    with caplog.at_level("INFO", logger=train_mod.__name__):
+    with caplog.at_level("INFO", logger=seeding.__name__):
         train_mod.run_training_pipeline(cfg, env=_env(cfg), device="cpu")
 
     messages = [r.getMessage() for r in caplog.records]
@@ -208,7 +233,7 @@ def test_all_reduce_val_metrics_noop_without_process_group():
     accum = {"psnr": 20.0, "l1": 4.0}
     finite = {"psnr": 7.0, "l1": 6.0}
     seen = {"psnr": 7.0, "l1": 7.0}
-    out_accum, out_finite, out_seen, out_count = train_mod._all_reduce_val_metrics(
+    out_accum, out_finite, out_seen, out_count = collectives._all_reduce_val_metrics(
         accum, finite, seen, 7, torch.device("cpu")
     )
     assert out_count == 7
@@ -243,7 +268,7 @@ def test_all_reduce_val_metrics_single_rank_identity():
         accum = {"psnr": 20.0, "l1": torch.tensor(4.0)}
         finite = {"psnr": 8.0, "l1": torch.tensor(7.0)}
         seen = {"psnr": 8.0, "l1": 8.0}
-        out_accum, out_finite, out_seen, out_count = train_mod._all_reduce_val_metrics(
+        out_accum, out_finite, out_seen, out_count = collectives._all_reduce_val_metrics(
             accum, finite, seen, 8, torch.device("cpu")
         )
         assert out_seen == {"psnr": pytest.approx(8.0), "l1": pytest.approx(8.0)}
@@ -266,8 +291,10 @@ def test_all_reduce_val_metrics_single_rank_identity():
 
 def _cfg(spatial_dims: int) -> SimpleNamespace:
     # patch_size H,W == input H,W so the square-pad step never fires here.
+    from spectramr.config.schemas.model import ModelConfigSchema
+
     return SimpleNamespace(
-        model=SimpleNamespace(spatial_dims=spatial_dims),
+        model=ModelConfigSchema(model_type="standard_unet", spatial_dims=spatial_dims),
         data=SimpleNamespace(sampling=SimpleNamespace(patch_size=[32, 32, 3])),
     )
 
@@ -276,7 +303,7 @@ def test_preprocess_validation_tensor_keeps_5d_for_volumetric():
     """spatial_dims=3 (volumetric): the 5D slab is preserved so pred matches
     the 5D target — no depth-into-batch flatten."""
     t = torch.randn(1, 1, 32, 32, 3)
-    out = train_mod._preprocess_validation_tensor(t, _cfg(spatial_dims=3))
+    out = staging._preprocess_validation_tensor(t, _cfg(spatial_dims=3))
     assert out.shape == (1, 1, 32, 32, 3)
 
 
@@ -286,14 +313,14 @@ def test_preprocess_validation_tensor_keeps_5d_depth1_for_volumetric():
     the generator re-inflates it (d_out=1) → 5D pred vs 4D target. Preserving
     the 5D slab keeps pred and target both [1,1,H,W,1]."""
     t = torch.randn(1, 1, 32, 32, 1)
-    out = train_mod._preprocess_validation_tensor(t, _cfg(spatial_dims=3))
+    out = staging._preprocess_validation_tensor(t, _cfg(spatial_dims=3))
     assert out.shape == (1, 1, 32, 32, 1)
 
 
 def test_preprocess_validation_tensor_flattens_5d_for_2d_net():
     """spatial_dims=2 (2D net): depth folds into batch, historical behaviour."""
     t = torch.randn(1, 1, 32, 32, 3)
-    out = train_mod._preprocess_validation_tensor(t, _cfg(spatial_dims=2))
+    out = staging._preprocess_validation_tensor(t, _cfg(spatial_dims=2))
     assert out.shape == (3, 1, 32, 32)
 
 
@@ -321,7 +348,9 @@ class TestVisualCaptureMissEscalation:
     """
 
     def test_limit_is_small_enough_to_catch_a_broken_seam(self) -> None:
-        from spectramr.pipelines.train import _VISUAL_CAPTURE_MISS_LIMIT
+        from spectramr.pipelines.training.validation.capture_state import (
+            _VISUAL_CAPTURE_MISS_LIMIT,
+        )
 
         # One miss can be a fluke (an odd batch); a handful in a row cannot.
         assert 2 <= _VISUAL_CAPTURE_MISS_LIMIT <= 5
@@ -349,7 +378,7 @@ class TestVisualCaptureMissEscalation:
         """
         import dataclasses
 
-        from spectramr.pipelines.train import (
+        from spectramr.pipelines.training.validation.capture_state import (
             _VISUAL_CAPTURE_MISS_LIMIT,
             _visual_capture_state,
         )
@@ -381,7 +410,9 @@ class TestVisualCaptureMissEscalation:
         """Pins the counter contract the escalation branch in _run_validation uses."""
         from types import SimpleNamespace
 
-        from spectramr.pipelines.train import _VISUAL_CAPTURE_MISS_LIMIT
+        from spectramr.pipelines.training.validation.capture_state import (
+            _VISUAL_CAPTURE_MISS_LIMIT,
+        )
 
         pipeline = SimpleNamespace()
         escalations = 0
@@ -414,7 +445,7 @@ class TestVisualCaptureInputs:
         return {"input": self._X, "target": self._Y, "field_strength_target": torch.tensor([7.0])}
 
     def test_a_strategy_without_the_hook_keeps_the_bare_context(self) -> None:
-        from spectramr.pipelines.train import visual_capture_inputs
+        from spectramr.pipelines.training.validation.visual_capture import visual_capture_inputs
 
         x, y, context = visual_capture_inputs(SimpleNamespace(), self._X, self._Y, self._batch())
         assert x is self._X and y is self._Y
@@ -424,7 +455,7 @@ class TestVisualCaptureInputs:
 
     def test_the_m4raw_contrast_spelling_reaches_the_context(self) -> None:
         """A contrast-conditioned forward raises at capture without the M4Raw ``contrast_idx``."""
-        from spectramr.pipelines.train import visual_capture_inputs
+        from spectramr.pipelines.training.validation.visual_capture import visual_capture_inputs
 
         batch = {**self._batch(), "contrast_idx": torch.tensor([2])}
         _, _, context = visual_capture_inputs(SimpleNamespace(), self._X, self._Y, batch)
@@ -432,7 +463,7 @@ class TestVisualCaptureInputs:
 
     def test_the_acquisition_prompt_reaches_the_context(self) -> None:
         """universal_reconstruction's backbone raises at capture without the scan's metadata."""
-        from spectramr.pipelines.train import visual_capture_inputs
+        from spectramr.pipelines.training.validation.visual_capture import visual_capture_inputs
 
         meta = {"TR": [2750.0], "TE": [27.0], "FA": [90.0], "B0": [2.89]}
         batch = {**self._batch(), "acquisition_metadata": meta}
@@ -440,14 +471,14 @@ class TestVisualCaptureInputs:
         assert context["acquisition_metadata"] is meta
 
     def test_a_hook_returning_none_keeps_the_bare_context(self) -> None:
-        from spectramr.pipelines.train import visual_capture_inputs
+        from spectramr.pipelines.training.validation.visual_capture import visual_capture_inputs
 
         strategy = SimpleNamespace(validation_batch_context=lambda *_: None)
         _, _, context = visual_capture_inputs(strategy, self._X, self._Y, self._batch())
         assert set(context) == {"use_dc", "measured_kspace", "input", "target", "field_strength_target"}
 
     def test_the_bare_context_renders_on_the_prepared_tensors(self) -> None:
-        from spectramr.pipelines.train import visual_capture_inputs
+        from spectramr.pipelines.training.validation.visual_capture import visual_capture_inputs
 
         px, py = torch.randn(2, 2, 4, 4), torch.randn(2, 2, 4, 4)
         strategy = SimpleNamespace(_prepare_validation_data=lambda *_: (px, py, None))
@@ -456,7 +487,7 @@ class TestVisualCaptureInputs:
 
     def test_the_hook_context_is_used_on_the_graded_tensors(self) -> None:
         """Preparing would fold a multi-coil input and misalign it from the hook's maps."""
-        from spectramr.pipelines.train import visual_capture_inputs
+        from spectramr.pipelines.training.validation.visual_capture import visual_capture_inputs
 
         measured, own_input = torch.randn(1, 8, 4, 4), torch.randn(1, 2, 4, 4)
         seen: list = []
@@ -489,7 +520,7 @@ class TestOutputSanityEscalation:
     """
 
     def test_limit_matches_the_visual_capture_convention(self) -> None:
-        from spectramr.pipelines.train import (
+        from spectramr.pipelines.training.validation.capture_state import (
             _OUTPUT_SANITY_MISS_LIMIT,
             _VISUAL_CAPTURE_MISS_LIMIT,
         )
@@ -504,7 +535,7 @@ class TestOutputSanityEscalation:
         """Pins the counter contract the escalation branch uses."""
         from types import SimpleNamespace
 
-        from spectramr.pipelines.train import _OUTPUT_SANITY_MISS_LIMIT
+        from spectramr.pipelines.training.validation.capture_state import _OUTPUT_SANITY_MISS_LIMIT
 
         pipeline = SimpleNamespace()
         escalations = 0
@@ -522,9 +553,9 @@ class TestOutputSanityEscalation:
     def test_the_guard_is_importable_from_the_pipeline_module(self) -> None:
         """The check must be reachable where validation runs, not only in tests —
         a guard that lives only in ``core/metrics`` protects nothing."""
-        import spectramr.pipelines.train as train_mod
+        from spectramr.pipelines.training.validation import capture_state
 
-        assert hasattr(train_mod, "measure_output_sanity")
+        assert hasattr(capture_state, "measure_output_sanity")
 
 
 # ---------------------------------------------------------------------------
@@ -558,12 +589,13 @@ def _provenance_from_run(tmp_path, monkeypatch, *, requested_device):
     # ValidationError that never reached the behaviour under test.
     cfg = TrainingSettings.settings_from_dict({**_config_dict(tmp_path), "run": {"device": "cpu"}})
     env = _env(cfg)  # TrainingEnvironment.from_components(..., device="cpu")
-    monkeypatch.setattr(train_mod, "TrainingEnvironmentDirector", lambda *a, **k: _RaiseOnBuild())
+    monkeypatch.setattr(environment, "TrainingEnvironmentDirector", lambda *a, **k: _RaiseOnBuild())
     monkeypatch.setattr(
         training_loop_mod,
         "_execute_training_loop",
         lambda *a, **k: {"success": True, "iterations_completed": 0},
     )
+    ExecutionLedger.begin_run(source=str(tmp_path))  # one ledger run per pipeline call
     train_mod.run_training_pipeline(cfg, env=env, device=requested_device)
 
     stamps = list(tmp_path.rglob("provenance.json"))
@@ -590,6 +622,31 @@ def test_provenance_device_follows_env_not_request(tmp_path, monkeypatch):
     """
     prov = _provenance_from_run(tmp_path, monkeypatch, requested_device="cuda")
     assert "cpu" in prov["device"], "record must follow the environment, not the ask"
+
+
+def test_provenance_stamps_the_strategy_twin_only_when_there_is_one(tmp_path, monkeypatch):
+    """The twin's realised levels land under ``digital_twin``; a twin-less run has no key."""
+    from spectramr.infrastructure.logging import provenance as prov_mod
+
+    bare = _provenance_from_run(tmp_path / "a", monkeypatch, requested_device=None)
+    assert "digital_twin" not in bare
+
+    seen = []
+    record = {"undersampling": {"realised": 3.9}}
+
+    def stamp(config, strategy):
+        seen.append(strategy)
+        return record
+
+    monkeypatch.setattr(prov_mod, "digital_twin_provenance", stamp)
+    prov = _provenance_from_run(tmp_path / "b", monkeypatch, requested_device=None)
+    assert prov["digital_twin"] == record and seen and seen[0] is not None
+
+
+def test_provenance_names_the_terms_val_loss_leaves_out(tmp_path, monkeypatch):
+    """``val_loss`` is the objective minus ``val_loss_excludes``; the key is always present."""
+    prov = _provenance_from_run(tmp_path, monkeypatch, requested_device=None)
+    assert isinstance(prov["val_loss_excludes"], list)
 
 
 class TestProvenanceDataCounts:
@@ -624,11 +681,9 @@ class TestProvenanceDataCounts:
         always have a generator.
         """
         import ast
-        import inspect
+        import textwrap
 
-        from spectramr.pipelines import train
-
-        tree = ast.parse(inspect.getsource(train))
+        tree = ast.parse(textwrap.dedent(pipeline_source()))
 
         def _guards(target: str) -> list[list[str]]:
             """One entry per assignment to *target*: its enclosing ``if`` tests.
@@ -687,7 +742,7 @@ def test_percentile_window_renders_a_sparse_image() -> None:
     img = torch.zeros(2, 1, 32, 32)
     img[:, :, 15:17, 15:17] = 5.0  # 0.4% of the frame carries all the signal
 
-    out = train_mod._percentile_window(img)
+    out = render._percentile_window(img)
 
     assert out.shape == img.shape
     assert float(out.min()) >= 0.0 and float(out.max()) <= 1.0
@@ -698,16 +753,22 @@ def test_percentile_window_renders_a_sparse_image() -> None:
 
 def test_percentile_window_keeps_black_for_a_constant_image() -> None:
     """A genuinely constant frame has no window to stretch — black is correct."""
-    assert float(train_mod._percentile_window(torch.full((1, 1, 8, 8), 3.0)).max()) == 0.0
+    assert float(render._percentile_window(torch.full((1, 1, 8, 8), 3.0)).max()) == 0.0
 
 
 def test_percentile_window_still_clips_outliers_on_a_dense_image() -> None:
     """The percentile window is retained where it works (DC spikes stay clipped)."""
     img = torch.rand(1, 1, 32, 32)
     img[:, :, 0, 0] = 1000.0  # single hot voxel
-    out = train_mod._percentile_window(img)
+    out = render._percentile_window(img)
     # the bulk must still use most of the dynamic range, not be squashed to ~0
     assert float(out.median()) > 0.1
+
+
+def test_percentile_window_returns_an_empty_batch_without_raising() -> None:
+    """A zero-sized non-batch dim must not reach ``torch.quantile``, which rejects it."""
+    out = render._percentile_window(torch.zeros(2, 0, 8, 8))
+    assert out.shape == (2, 0, 8, 8) and out.dtype == torch.float32
 
 
 # ---------------------------------------------------------------------------
@@ -733,7 +794,7 @@ def _resolved_config_from_run(tmp_path, monkeypatch, *, extra_config=None):
     ExecutionLedger.begin_run(source="test")
     cfg = TrainingSettings.settings_from_dict(raw)
     env = _env(cfg)
-    monkeypatch.setattr(train_mod, "TrainingEnvironmentDirector", lambda *a, **k: _RaiseOnBuild())
+    monkeypatch.setattr(environment, "TrainingEnvironmentDirector", lambda *a, **k: _RaiseOnBuild())
     monkeypatch.setattr(
         training_loop_mod,
         "_execute_training_loop",
@@ -765,13 +826,13 @@ def test_ledger_block_records_a_dropped_key_at_its_dotted_path(tmp_path, monkeyp
     payload = _resolved_config_from_run(
         tmp_path,
         monkeypatch,
-        extra_config={"acceleration": {"center_fraction": 0.08, "min_centre_fraction": 0.02}},
+        extra_config={"undersampling": {"center_fraction": 0.08, "min_centre_fraction": 0.02}},
     )
 
     dropped = [
         s for s in payload["_ledger"]["substitutions"] if s["class_id"] == "extra_ignore_dropped"
     ]
-    assert [s["path"] for s in dropped] == ["acceleration.min_centre_fraction"]
+    assert [s["path"] for s in dropped] == ["undersampling.min_centre_fraction"]
     assert dropped[0]["requested"] == 0.02
     assert dropped[0]["severity"] == "error"
 
@@ -828,11 +889,7 @@ class TestParallelProvenanceStamp:
 
     @staticmethod
     def _source():
-        import inspect
-
-        from spectramr.pipelines import train
-
-        return inspect.getsource(train)
+        return pipeline_source()
 
     def test_the_resolved_runtime_is_stamped(self):
         source = self._source()
@@ -860,7 +917,7 @@ def test_train_resolves_target_size_from_patch_size_only() -> None:
     import inspect
 
     from spectramr.config.schemas.data import DataConfigSchema, DataSamplingConfigSchema
-    from spectramr.pipelines import train
+    from spectramr.pipelines import training as train
 
     assert "image_size" not in DataConfigSchema.model_fields
     assert "image_size" not in DataSamplingConfigSchema.model_fields
@@ -903,7 +960,7 @@ class TestBestColumnDirectionUsesTheSSOT:
         ],
     )
     def test_declared_columns_resolve(self, column, expected):
-        from spectramr.pipelines.train import _column_higher_is_better
+        from spectramr.pipelines.training.best_metrics import _column_higher_is_better
 
         assert _column_higher_is_better(column) is expected
 
@@ -913,13 +970,13 @@ class TestBestColumnDirectionUsesTheSSOT:
         The SSOT matches whole underscore-delimited token runs, so an invented
         column now returns None instead of borrowing MAD's direction.
         """
-        from spectramr.pipelines.train import _column_higher_is_better
+        from spectramr.pipelines.training.best_metrics import _column_higher_is_better
 
         assert _column_higher_is_better("train_made_up") is None
 
     @pytest.mark.parametrize("column", ["lr", "grad_norm"])
     def test_non_metric_columns_are_undeclared(self, column):
-        from spectramr.pipelines.train import _column_higher_is_better
+        from spectramr.pipelines.training.best_metrics import _column_higher_is_better
 
         assert _column_higher_is_better(column) is None
 
@@ -937,7 +994,7 @@ class TestSummariseBestMetricsFromCsv:
         return path
 
     def test_metric_takes_max_and_loss_takes_min(self, tmp_path):
-        from spectramr.pipelines.train import _summarise_best_metrics_from_csv
+        from spectramr.pipelines.training.best_metrics import _summarise_best_metrics_from_csv
 
         path = self._write(
             tmp_path,
@@ -952,7 +1009,7 @@ class TestSummariseBestMetricsFromCsv:
 
     def test_a_loss_named_after_a_metric_is_still_minimized(self, tmp_path):
         """The regression: `ssim_loss_best` reported the WORST (max) loss."""
-        from spectramr.pipelines.train import _summarise_best_metrics_from_csv
+        from spectramr.pipelines.training.best_metrics import _summarise_best_metrics_from_csv
 
         path = self._write(
             tmp_path,
@@ -966,7 +1023,7 @@ class TestSummariseBestMetricsFromCsv:
 
     def test_undeclared_columns_get_no_best_rather_than_a_guess(self, tmp_path):
         """A 'best grad_norm' is not a quantity; omitting it beats inventing it."""
-        from spectramr.pipelines.train import _summarise_best_metrics_from_csv
+        from spectramr.pipelines.training.best_metrics import _summarise_best_metrics_from_csv
 
         path = self._write(
             tmp_path,
@@ -993,25 +1050,22 @@ class TestSummariseBestMetricsFromCsv:
 
 class TestValidationCsvDerivation:
     def test_name_swap_keeps_a_suffixed_pair_together(self):
-        from spectramr.pipelines.train import validation_csv_for
+        from spectramr.infrastructure.training.validation_rows import validation_csv_for
 
         got = validation_csv_for("/runs/a/logs/training_metrics_gan.csv")
         assert got.name == "validation_metrics_gan.csv"
         assert got.parent.as_posix() == "/runs/a/logs"
 
     def test_falls_back_to_a_sibling_when_the_name_does_not_match(self):
-        from spectramr.pipelines.train import validation_csv_for
+        from spectramr.infrastructure.training.validation_rows import validation_csv_for
 
         got = validation_csv_for("/runs/a/logs/curve.csv")
         assert got.as_posix() == "/runs/a/logs/validation_metrics.csv"
 
     def test_the_writer_uses_the_rule_infrastructure_readers_import(self):
-        """One owner: train.py re-uses the rule, it does not keep a copy (#2478)."""
-        from spectramr.infrastructure.training import validation_rows
-        from spectramr.pipelines import train
-
-        assert train.validation_csv_for is validation_rows.validation_csv_for
-        assert train.validation_batches_csv_for is validation_rows.validation_batches_csv_for
+        """One owner: the validation stages reuse the rule, it does not keep a copy (#2478)."""
+        assert validation_summary.validation_csv_for is validation_rows.validation_csv_for
+        assert validation_setup.validation_batches_csv_for is validation_rows.validation_batches_csv_for
 
 
 class TestBestFoldsBothCsvs:
@@ -1026,7 +1080,7 @@ class TestBestFoldsBothCsvs:
 
     def _make_pair(self, tmp_path):
         """Reproduce #481's shape: declared-but-empty val_* + a real val CSV."""
-        from spectramr.pipelines.train import validation_csv_for
+        from spectramr.infrastructure.training.validation_rows import validation_csv_for
 
         train = tmp_path / "training_metrics.csv"
         self._write(
@@ -1060,7 +1114,7 @@ class TestBestFoldsBothCsvs:
         return train
 
     def test_val_metrics_reach_the_best_block(self, tmp_path):
-        from spectramr.pipelines.train import _summarise_best_metrics_from_csv
+        from spectramr.pipelines.training.best_metrics import _summarise_best_metrics_from_csv
 
         best = _summarise_best_metrics_from_csv(str(self._make_pair(tmp_path)), final_iteration=200)
         # The alarming number a triager needs to see, previously invisible.
@@ -1076,14 +1130,14 @@ class TestBestFoldsBothCsvs:
         If those were folded as values the key would be absent or wrong; the real
         value has to come from the validation CSV.
         """
-        from spectramr.pipelines.train import _summarise_best_metrics_from_csv
+        from spectramr.pipelines.training.best_metrics import _summarise_best_metrics_from_csv
 
         best = _summarise_best_metrics_from_csv(str(self._make_pair(tmp_path)), final_iteration=200)
         assert best["val_psnr_best"] == pytest.approx(6.8)
 
     def test_a_missing_validation_csv_is_not_an_error(self, tmp_path):
         """Validation-disabled arms must still get their training bests."""
-        from spectramr.pipelines.train import _summarise_best_metrics_from_csv
+        from spectramr.pipelines.training.best_metrics import _summarise_best_metrics_from_csv
 
         train = tmp_path / "training_metrics.csv"
         self._write(
@@ -1096,10 +1150,8 @@ class TestBestFoldsBothCsvs:
 
     def test_the_run_window_is_applied_to_the_validation_csv_too(self, tmp_path):
         """#586's window must not be bypassed by the second file."""
-        from spectramr.pipelines.train import (
-            _summarise_best_metrics_from_csv,
-            validation_csv_for,
-        )
+        from spectramr.infrastructure.training.validation_rows import validation_csv_for
+        from spectramr.pipelines.training.best_metrics import _summarise_best_metrics_from_csv
 
         train = tmp_path / "training_metrics.csv"
         self._write(
@@ -1146,7 +1198,6 @@ class TestReportingHasOneEntryPoint:
     def test_an_unconfigured_run_gets_the_tables_only_floor(self, tmp_path, monkeypatch):
         from types import SimpleNamespace
 
-        from spectramr.pipelines import train as train_mod
 
         calls: list[dict] = []
         monkeypatch.setattr(
@@ -1157,7 +1208,7 @@ class TestReportingHasOneEntryPoint:
             ),
         )
         _, logger_ = self._logger()
-        train_mod._maybe_run_reporting(
+        run_hook.maybe_run_reporting(
             SimpleNamespace(reporting=None), run_dir=tmp_path, logger_=logger_
         )
 
@@ -1171,7 +1222,6 @@ class TestReportingHasOneEntryPoint:
         """`enabled: false` means "no figures", not "no artifacts at all"."""
         from types import SimpleNamespace
 
-        from spectramr.pipelines import train as train_mod
 
         calls: list[dict] = []
         monkeypatch.setattr(
@@ -1179,7 +1229,7 @@ class TestReportingHasOneEntryPoint:
             lambda run_dir, **kw: calls.append(kw) or {"tables": {}},
         )
         _, logger_ = self._logger()
-        train_mod._maybe_run_reporting(
+        run_hook.maybe_run_reporting(
             SimpleNamespace(reporting=SimpleNamespace(enabled=False)),
             run_dir=tmp_path,
             logger_=logger_,
@@ -1190,14 +1240,13 @@ class TestReportingHasOneEntryPoint:
         """A report failure must not fail a finished run."""
         from types import SimpleNamespace
 
-        from spectramr.pipelines import train as train_mod
 
         def _boom(*a, **k):
             raise RuntimeError("plotter exploded")
 
         monkeypatch.setattr("spectramr.infrastructure.reporting.generate_report", _boom)
         seen, logger_ = self._logger()
-        train_mod._maybe_run_reporting(
+        run_hook.maybe_run_reporting(
             SimpleNamespace(reporting=None), run_dir=tmp_path, logger_=logger_
         )
         assert any(lvl == "warning" for lvl, _ in seen)
@@ -1228,12 +1277,12 @@ class TestAnAllNaNValidationRowFailsTheRun:
 
     @staticmethod
     def _guard_source() -> str:
-        import inspect
+        import re
 
-        from spectramr.pipelines import train
+        from tests.fixtures.pipeline_source import function_source
 
-        src = inspect.getsource(train)
-        start = src.index('EVERY "\n                f"metric is non-finite')
+        src = function_source("summarise_validation")
+        start = re.search(r'EVERY "\n\s+f"metric is non-finite', src).start()
         return src[max(0, start - 1600) : start + 900]
 
     def test_the_guard_raises(self):
@@ -1282,7 +1331,6 @@ class TestRunSummaryRecordsWhereCheckpointsWent:
         import logging
         from types import SimpleNamespace
 
-        from spectramr.pipelines import train as train_mod
 
         monkeypatch.chdir(tmp_path)
         run_dir = tmp_path / "experiments" / "results" / "arm"
@@ -1297,7 +1345,7 @@ class TestRunSummaryRecordsWhereCheckpointsWent:
             checkpoint=SimpleNamespace(enabled=True),
         )
         with caplog.at_level(logging.WARNING):
-            train_mod._emit_run_summary(
+            run_summary._emit_run_summary(
                 config,
                 run_dir=run_dir,
                 result={"success": True},
@@ -1313,7 +1361,7 @@ class TestRunSummaryRecordsWhereCheckpointsWent:
         assert "no checkpoint file is in" not in caplog.text
 
     def test_files_present_are_listed_with_sizes(self, tmp_path):
-        from spectramr.pipelines.train import _checkpoint_summary
+        from spectramr.pipelines.training.pipeline.run_summary import _checkpoint_summary
 
         ck = tmp_path / "checkpoints"
         ck.mkdir()
@@ -1327,7 +1375,7 @@ class TestRunSummaryRecordsWhereCheckpointsWent:
         assert out["total_bytes"] == 11
 
     def test_an_absent_dir_reports_its_path_and_no_files(self, tmp_path):
-        from spectramr.pipelines.train import _checkpoint_summary
+        from spectramr.pipelines.training.pipeline.run_summary import _checkpoint_summary
 
         out = _checkpoint_summary(tmp_path)
         assert out["dir"] == str((tmp_path / "checkpoints").resolve())
@@ -1337,7 +1385,7 @@ class TestRunSummaryRecordsWhereCheckpointsWent:
         """A footer diagnostic must not cost a finished run its summary."""
         from pathlib import Path
 
-        from spectramr.pipelines.train import _checkpoint_summary
+        from spectramr.pipelines.training.pipeline.run_summary import _checkpoint_summary
 
         def _explode(self, *a, **k):
             raise OSError("network filesystem stat failed")
@@ -1350,9 +1398,8 @@ class TestRunSummaryRecordsWhereCheckpointsWent:
         """Anti-vacuity: the helper is useless if nothing stamps it."""
         import inspect
 
-        from spectramr.pipelines import train
 
-        src = inspect.getsource(train._emit_run_summary)
+        src = inspect.getsource(run_summary._emit_run_summary)
         assert '"checkpoints": _checkpoint_summary(run_dir)' in src
 
 
@@ -1393,7 +1440,7 @@ class TestWriteHparams:
     def test_it_stamps_the_ablation_axes_off_a_real_config(self, tmp_path):
         """The regression: every path here must resolve on a real settings object."""
         writer = _RecordingWriter()
-        train_mod._write_hparams(writer, self._config(tmp_path))
+        run_artifacts._write_hparams(writer, self._config(tmp_path))
 
         assert writer.captured is not None, (
             "nothing was stamped -- a read raised and was swallowed by the "
@@ -1421,7 +1468,7 @@ class TestWriteHparams:
             tmp_path,
             optimization={"precision": {"enabled": True, "dtype": "float32"}},
         )
-        train_mod._write_hparams(writer, cfg)
+        run_artifacts._write_hparams(writer, cfg)
 
         assert writer.captured["amp"] is False
 
@@ -1431,7 +1478,7 @@ class TestWriteHparams:
             tmp_path,
             optimization={"precision": {"enabled": True, "dtype": "bfloat16"}},
         )
-        train_mod._write_hparams(writer, cfg)
+        run_artifacts._write_hparams(writer, cfg)
 
         assert writer.captured["amp"] is True
 
@@ -1439,7 +1486,7 @@ class TestWriteHparams:
         """``metadata`` is a dict, so the old ``getattr`` always returned None."""
         writer = _RecordingWriter()
         cfg = self._config(tmp_path, metadata={"baseline": "exp_11_control"})
-        train_mod._write_hparams(writer, cfg)
+        run_artifacts._write_hparams(writer, cfg)
 
         assert writer.captured["baseline"] == "exp_11_control"
 
@@ -1457,16 +1504,15 @@ class TestWriteHparams:
                 raise RuntimeError("resolved config went away")
 
         with caplog.at_level("WARNING"):
-            train_mod._write_hparams(writer, _Explodes())
+            run_artifacts._write_hparams(writer, _Explodes())
 
         assert writer.captured is None
         assert "HParams stamp failed" in caplog.text
 
     def test_both_call_sites_are_guarded(self):
         """Anti-vacuity: the soft-fail only matters if these are the callers."""
-        import inspect
 
-        src = inspect.getsource(train_mod.run_training_pipeline)
+        src = pipeline_source()
         assert src.count("_write_hparams(tb_writer, config)") == 2
 
 
@@ -1504,10 +1550,10 @@ class TestFatalHealthChecksAbortBeforeBootstrap:
         """Drive the pipeline to the health gate, recording whether it got past it."""
         reached = []
         monkeypatch.setattr(
-            train_mod, "validate_config_health", lambda *a, **k: self._report(check_name, severity)
+            seeding, "validate_config_health", lambda *a, **k: self._report(check_name, severity)
         )
         monkeypatch.setattr(
-            train_mod.bootstrap,
+            bootstrap_phase.bootstrap,
             "build_container",
             lambda *a, **k: reached.append(True) or _stop(),
         )
@@ -1548,6 +1594,27 @@ class TestFatalHealthChecksAbortBeforeBootstrap:
         assert result["success"] is False
         assert "domain_alignment" in result["error"]
 
+    def test_an_unrouted_context_metric_aborts_through_the_real_checker(self, monkeypatch, tmp_path):
+        """End to end: the real report on an arm scoring ``qvcr`` (needs ``noise_cov``)."""
+        reached = []
+        monkeypatch.setattr(
+            bootstrap_phase.bootstrap, "build_container", lambda *a, **k: reached.append(True) or _stop()
+        )
+        raw = _config_dict(tmp_path)
+        raw["validation"] = {"scoring": {"compute": ["psnr", "qvcr"]}}
+        result = train_mod.run_training_pipeline(
+            TrainingSettings.settings_from_dict(raw), device="cpu"
+        )
+
+        assert reached == []
+        assert result["success"] is False
+        assert "context_metrics_routed" in result["error"] and "qvcr" in result["error"]
+
+        raw["validation"] = {"scoring": {"compute": ["psnr"]}}
+        with pytest.raises(_ReachedBootstrapError):
+            train_mod.run_training_pipeline(TrainingSettings.settings_from_dict(raw), device="cpu")
+        assert reached == [True], "the routed twin must pass the gate"
+
     def test_a_non_fatal_error_still_warns_and_continues(self, monkeypatch, tmp_path):
         """The other ~150 error checks are NOT promoted.
 
@@ -1560,62 +1627,6 @@ class TestFatalHealthChecksAbortBeforeBootstrap:
         assert reached == [True], (
             "a non-fatal error-severity check aborted the run -- the gate has "
             "become a blanket refusal"
-        )
-
-    def test_every_declared_fatal_check_is_actually_emitted(self):
-        """Anti-vacuity: a name nothing emits is a check that never fires.
-
-        ``train.py`` filters on the **emitted** ``HealthCheckResult.check_name``,
-        not on method names. The two are independent values and already diverge
-        for 14 checks -- ``check_required_sections`` emits ``required_section``,
-        singular -- so the older ``hasattr(checker, f"check_{name}")`` form passed
-        for names no runtime result can ever carry (#1355).
-
-        The emitted set comes from the gate that owns this invariant,
-        ``scripts/ci/check_health_check_names.py``; re-deriving it here would be a
-        second owner of the same rule (CLAUDE.md #17).
-        """
-        import importlib.util
-        import sys
-        from pathlib import Path
-
-        from spectramr.infrastructure.validation.config_health_checker import (
-            FATAL_HEALTH_CHECKS,
-        )
-
-        script = (
-            Path(__file__).resolve().parents[3] / "scripts" / "ci" / "check_health_check_names.py"
-        )
-        spec = importlib.util.spec_from_file_location("_check_health_check_names", script)
-        assert spec is not None and spec.loader is not None
-        gate = importlib.util.module_from_spec(spec)
-        sys.modules[spec.name] = gate
-        spec.loader.exec_module(gate)
-
-        mapping, unresolved = gate.collect(gate.SOURCE.read_text(encoding="utf-8"))
-        assert unresolved == [], (
-            f"the collector could not statically read {len(unresolved)} emission "
-            f"site(s), so the set below is a floor, not the set: {unresolved[:3]}"
-        )
-        emitted = {name for names in mapping.values() for name in names}
-
-        # Anti-vacuity for the collector itself. An over-broad collector -- one
-        # that fell back to method suffixes -- would satisfy the assertion below
-        # exactly as the old hasattr form did. ``required_sections`` is the
-        # sharpest known divergence, so pinning its absence witnesses that
-        # ``emitted`` really is the emitted set. This breaks deliberately on the
-        # day someone fixes that plural/singular slip.
-        assert "check_required_sections" in mapping
-        assert "required_sections" not in emitted, (
-            "check_required_sections emits 'required_section' (singular); seeing "
-            "the plural means the collector fell back to method names and every "
-            "assertion in this test is vacuous"
-        )
-
-        missing = sorted(name for name in FATAL_HEALTH_CHECKS if name not in emitted)
-        assert not missing, (
-            f"FATAL_HEALTH_CHECKS names {missing}, which no check emits -- a method "
-            "called check_<name> is not enough, train.py matches the emitted string"
         )
 
 
@@ -1644,43 +1655,48 @@ def _stop():
 class TestSeedRankOffsetOrdering:
     @staticmethod
     def _source() -> str:
-        import inspect
-
-        from spectramr.pipelines import train
-
-        return inspect.getsource(train)
+        return pipeline_source()
 
     def test_the_step_zero_seeding_passes_no_rank(self) -> None:
         """Rank-offsetting before model construction diverges initial weights
         across ranks — the failure this ordering exists to prevent."""
         import ast
-        import inspect
+        import textwrap
 
-        from spectramr.pipelines import train
-
-        tree = ast.parse(inspect.getsource(train))
+        tree = ast.parse(textwrap.dedent(pipeline_source()))
         calls = [
             n
             for n in ast.walk(tree)
             if isinstance(n, ast.Call)
             and isinstance(n.func, ast.Name)
-            and n.func.id == "set_global_seed"
+            and n.func.id == "seed_libraries"
         ]
-        assert len(calls) == 2, (
-            f"expected exactly 2 set_global_seed calls, found {len(calls)} at "
-            f"lines {[c.lineno for c in calls]} — the shared-weights/per-rank-data "
-            "split depends on there being exactly one of each."
+        plans = [
+            n
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Attribute)
+            and n.func.attr == "from_settings"
+            and isinstance(n.func.value, ast.Name)
+            and n.func.value.id == "SeedPlan"
+        ]
+        assert len(calls) == 2 and len(plans) == 2, (
+            f"expected exactly 2 seed_libraries calls and 2 seed plans, found "
+            f"{[c.lineno for c in calls]} and {[p.lineno for p in plans]} — the "
+            "shared-weights/per-rank-data split depends on there being exactly one of each."
         )
 
-        first, second = sorted(calls, key=lambda c: c.lineno)
-        assert not any(k.arg == "rank" for k in first.keywords), (
-            f"the stage-0 seeding at line {first.lineno} passes `rank`; that runs "
+        first, second = sorted(plans, key=lambda c: c.lineno)
+        assert len(first.args) == 1 and not first.keywords, (
+            f"the stage-0 seed plan at line {first.lineno} carries a data rank; it seeds "
             "before the model is built and would diverge weight init across ranks."
         )
-        assert any(k.arg == "rank" for k in second.keywords), (
-            f"the post-construction seeding at line {second.lineno} must pass "
-            "`rank` — without it every rank draws identical augmentations."
+        assert len(second.args) == 2, (
+            f"the post-construction seed plan at line {second.lineno} must carry the data "
+            "rank — without it every rank draws identical augmentations."
         )
+        phases = [c.args[1].value for c in sorted(calls, key=lambda c: c.lineno)]
+        assert phases == ["init", "data"], phases
 
     def test_the_rank_offset_seeding_sits_between_construction_and_resume(
         self,
@@ -1704,9 +1720,10 @@ class TestSeedRankOffsetOrdering:
 
     def test_both_seeding_calls_use_the_same_determinism_resolver(self) -> None:
         """Two different determinism values would let the cuDNN flags flap
-        mid-build."""
+        mid-build. Both plans read ``training.deterministic`` through ``SeedPlan.from_settings``."""
         src = self._source()
-        assert src.count("_determinism_from_config(config)") == 2
+        assert src.count("SeedPlan.from_settings(config") == 2
+        assert src.count("**resolved_fp32_precision(config)") == 2
 
 
 # ---------------------------------------------------------------------------
@@ -1723,12 +1740,10 @@ class TestSeedRankOffsetOrdering:
 def _train_ast():
     """Parse `run_training_pipeline`'s source."""
     import ast
-    import inspect
     import textwrap
 
-    from spectramr.pipelines import train
 
-    return ast.parse(textwrap.dedent(inspect.getsource(train.run_training_pipeline)))
+    return ast.parse(textwrap.dedent(pipeline_source()))
 
 
 def _ancestors(tree, target):
@@ -1879,11 +1894,9 @@ class TestThePerRankGatherCannotDeadlock:
     def test_it_runs_before_the_pipeline_build(self):
         """The build's `except` returns early on a failing rank, so anything
         after it is unreachable on that rank while the others block."""
-        import inspect
 
-        from spectramr.pipelines import train
 
-        source = inspect.getsource(train.run_training_pipeline)
+        source = pipeline_source()
         assert source.index("rank_device_inventory") < source.index(
             "Training pipeline build failed"
         ), (
@@ -1901,11 +1914,9 @@ class TestOnlyRankZeroWritesTheCanonicalArtifacts:
 
     @staticmethod
     def _source():
-        import inspect
 
-        from spectramr.pipelines import train
 
-        return inspect.getsource(train.run_training_pipeline)
+        return pipeline_source()
 
     def test_the_resolved_config_write_is_rank_gated(self):
         source = self._source()
@@ -2165,7 +2176,7 @@ class TestValidationCanFire:
         assert _simulate_validation_events(
             max_iterations=max_iterations, eval_interval=eval_interval
         )
-        assert train_mod.validation_can_fire(
+        assert gates.validation_can_fire(
             eval_interval=eval_interval, max_iterations=max_iterations
         )
 
@@ -2183,7 +2194,7 @@ class TestValidationCanFire:
             _simulate_validation_events(max_iterations=max_iterations, eval_interval=eval_interval)
             == []
         )
-        assert not train_mod.validation_can_fire(
+        assert not gates.validation_can_fire(
             eval_interval=eval_interval, max_iterations=max_iterations
         )
 
@@ -2196,8 +2207,8 @@ class TestValidationCanFire:
         value that never fires. Pinning both sides stops a future edit from
         sliding the comparison.
         """
-        assert train_mod.validation_can_fire(eval_interval=5000, max_iterations=5000)
-        assert not train_mod.validation_can_fire(eval_interval=5001, max_iterations=5000)
+        assert gates.validation_can_fire(eval_interval=5000, max_iterations=5000)
+        assert not gates.validation_can_fire(eval_interval=5001, max_iterations=5000)
 
     def test_epoch_mode_rescues_an_unreachable_step_interval(self):
         """`on_epoch` adds events, so it can make an over-budget interval moot."""
@@ -2210,7 +2221,7 @@ class TestValidationCanFire:
             "has_train_loader": True,
         }
         assert _simulate_validation_events(**shape) == [10 * k for k in range(1, 11)]
-        assert train_mod.validation_can_fire(**shape)
+        assert gates.validation_can_fire(**shape)
 
     def test_epoch_mode_does_not_rescue_when_one_epoch_exceeds_the_budget(self):
         """A train loader longer than the whole budget has no boundary in it."""
@@ -2223,7 +2234,7 @@ class TestValidationCanFire:
             "has_train_loader": True,
         }
         assert _simulate_validation_events(**shape) == []
-        assert not train_mod.validation_can_fire(**shape)
+        assert not gates.validation_can_fire(**shape)
 
     def test_interval_epochs_pushes_the_first_epoch_event_out(self):
         """`interval_epochs=N` means the first epoch-gated event is at N*len.
@@ -2241,18 +2252,18 @@ class TestValidationCanFire:
             "has_train_loader": True,
         }
         assert _simulate_validation_events(**shape) == []
-        assert not train_mod.validation_can_fire(**shape)
+        assert not gates.validation_can_fire(**shape)
 
         wider = {**shape, "max_iterations": 30}
         assert _simulate_validation_events(**wider) == [30]
-        assert train_mod.validation_can_fire(**wider)
+        assert gates.validation_can_fire(**wider)
 
     def test_a_missing_train_loader_is_not_a_perpetual_epoch_boundary(self):
         """Same trap `_is_epoch_boundary` documents: `train_loader_len` falls
         back to 1 when the loader is absent, and `iteration % 1 == 0` is always
         True -- so without the `has_train_loader` guard every step would read as
         an epoch boundary and the guard would never fire."""
-        assert not train_mod.validation_can_fire(
+        assert not gates.validation_can_fire(
             eval_interval=5000,
             max_iterations=100,
             eval_on_epoch=True,
@@ -2276,7 +2287,7 @@ class TestValidationCanFire:
                                     "train_loader_len": train_loader_len,
                                     "has_train_loader": has_train_loader,
                                 }
-                                assert train_mod.validation_can_fire(**shape) == bool(
+                                assert gates.validation_can_fire(**shape) == bool(
                                     _simulate_validation_events(**shape)
                                 ), shape
 
@@ -2285,7 +2296,7 @@ class TestEpochValidationCanFire:
     """The epoch half, split out because the caller needs it on its own."""
 
     def test_it_is_false_whenever_on_epoch_is_off(self):
-        assert not train_mod.epoch_validation_can_fire(
+        assert not gates.epoch_validation_can_fire(
             max_iterations=10_000,
             eval_on_epoch=False,
             train_loader_len=1,
@@ -2308,7 +2319,7 @@ class TestEpochValidationCanFire:
                         simulated = _simulate_validation_events(
                             eval_interval=max_iterations + 1, **shape
                         )
-                        assert train_mod.epoch_validation_can_fire(**shape) == bool(simulated), (
+                        assert gates.epoch_validation_can_fire(**shape) == bool(simulated), (
                             shape
                         )
 
@@ -2353,6 +2364,7 @@ class TestTheResumeCarriesTheParallelRuntime:
 def _val_pipeline(batches):
     from types import SimpleNamespace as NS
 
+    from spectramr.config.schemas.model import ModelConfigSchema
     from tests.utils.config_block_stub import block_stub
     from tests.utils.data_config_stub import DataConfigStub
 
@@ -2374,7 +2386,8 @@ def _val_pipeline(batches):
         ),
         logging=logging_cfg,
         data=DataConfigStub(patch_size=(8, 8)),
-        model=NS(spatial_dims=2),
+        model=ModelConfigSchema(spatial_dims=2),
+        metrics=NS(null_space_monitor=None),  # the pass reads the null-space alert knob
     )
     return NS(
         ema=None,
@@ -2408,7 +2421,7 @@ def test_validation_epoch_mean_weights_a_short_final_batch_by_its_size():
     sizes = [5, 5, 5, 5, 4]
     batches = [{"input": torch.randn(n, 1, 8, 8), "target": torch.randn(n, 1, 8, 8)} for n in sizes]
     pipeline, logging_cfg = _val_pipeline(batches)
-    metrics = train_mod._run_validation(
+    metrics = validation_run._run_validation(
         pipeline,
         _PerBatchValueStrategy(logging_cfg),
         iteration=1,
@@ -2427,7 +2440,7 @@ def test_validation_epoch_mean_is_unchanged_when_every_batch_is_full():
         {"input": torch.randn(4, 1, 8, 8), "target": torch.randn(4, 1, 8, 8)} for _ in range(3)
     ]
     pipeline, logging_cfg = _val_pipeline(batches)
-    metrics = train_mod._run_validation(
+    metrics = validation_run._run_validation(
         pipeline,
         _PerBatchValueStrategy(logging_cfg),
         iteration=1,
@@ -2442,26 +2455,26 @@ def test_validation_batch_sample_count_reads_the_target_first():
     from spectramr.data.batch_types import TrainingBatch
 
     assert (
-        train_mod._validation_batch_sample_count(
+        aggregation._validation_batch_sample_count(
             None, torch.randn(2, 1, 4, 4), torch.randn(7, 1, 4, 4)
         )
         == 7
     )
     # Falls back to the input when there is no target...
-    assert train_mod._validation_batch_sample_count(None, torch.randn(3, 1, 4, 4), None) == 3
+    assert aggregation._validation_batch_sample_count(None, torch.randn(3, 1, 4, 4), None) == 3
     # ...then to the container.
     batch = TrainingBatch(input=torch.randn(5, 1, 4, 4), target=torch.randn(5, 1, 4, 4))
-    assert train_mod._validation_batch_sample_count(batch, None, None) == 5
+    assert aggregation._validation_batch_sample_count(batch, None, None) == 5
     six = {"input": torch.randn(6, 1, 4, 4)}
-    assert train_mod._validation_batch_sample_count(six, None, None) == 6
+    assert aggregation._validation_batch_sample_count(six, None, None) == 6
 
 
 def test_validation_batch_sample_count_reports_rather_than_guesses():
     """An unsizeable batch returns None. The caller weights it as one sample and
     warns once -- a silent mix of weight-1 and weight-N batches would re-create
     the defect the weighting exists to remove."""
-    assert train_mod._validation_batch_sample_count(object(), None, None) is None
-    assert train_mod._validation_batch_sample_count({}, None, None) is None
+    assert aggregation._validation_batch_sample_count(object(), None, None) is None
+    assert aggregation._validation_batch_sample_count({}, None, None) is None
 
 
 def test_an_unsizeable_batch_is_reported_not_silently_weighted(caplog):
@@ -2472,15 +2485,11 @@ def test_an_unsizeable_batch_is_reported_not_silently_weighted(caplog):
         def validation_step(self, batch, batch_idx=0):
             return {"score": 1.0}
 
-    # NOT a dict and not a TrainingBatch, so ``BatchAdapter`` never sees it and
-    # neither ``_val_input`` nor ``_val_target`` is ever bound -- the only shape
-    # in which a batch reaches the accumulator with nothing to size it by.
-    from types import SimpleNamespace as NS
-
-    batches = [NS(payload="no tensors here")]
+    # A dict with no tensor behind input and target: the feed passes it, and nothing sizes it.
+    batches = [{"input": None, "target": None}]
     pipeline, logging_cfg = _val_pipeline(batches)
     with caplog.at_level(_logging.WARNING, logger="spectramr.pipelines.train"):
-        train_mod._run_validation(
+        validation_run._run_validation(
             pipeline,
             _NoTensorStrategy(logging_cfg),
             iteration=1,
@@ -2513,7 +2522,7 @@ def test_one_failed_validation_batch_fails_the_run_with_its_traceback():
     """One of three batches raises: selecting on the other two would bias the metric, so it raises."""
     pipeline, logging_cfg = _val_pipeline(_three_batches())
     with pytest.raises(RuntimeError, match=r"lost 1 of 3 batch\(es\)") as raised:
-        train_mod._run_validation(
+        validation_run._run_validation(
             pipeline,
             _RaisesOnBatchStrategy(logging_cfg, fail={1}),
             iteration=1,
@@ -2526,7 +2535,7 @@ def test_one_failed_validation_batch_fails_the_run_with_its_traceback():
 def test_a_clean_validation_reports_zero_failed_batches():
     """Present at 0, so a clean row is distinguishable from one that never counted."""
     pipeline, logging_cfg = _val_pipeline(_three_batches())
-    metrics = train_mod._run_validation(
+    metrics = validation_run._run_validation(
         pipeline,
         _RaisesOnBatchStrategy(logging_cfg, fail=set()),
         iteration=1,
@@ -2546,7 +2555,7 @@ def test_the_batch_counts_do_not_disarm_the_all_non_finite_guard():
 
     pipeline, logging_cfg = _val_pipeline(_three_batches())
     with pytest.raises(RuntimeError, match="EVERY metric is non-finite"):
-        train_mod._run_validation(
+        validation_run._run_validation(
             pipeline, _NaNStrategy(logging_cfg), iteration=1, epoch=0, logging_service=None
         )
 
@@ -2580,7 +2589,7 @@ def test_one_nan_slice_leaves_its_column_finite_and_is_counted(as_tensor, caplog
     rows = [{"psnr": 30.0}, {"psnr": float("nan")}, {"psnr": 34.0}]
     pipeline, logging_cfg = _val_pipeline(_single_slice_batches(3))
     with caplog.at_level(_logging.WARNING, logger="spectramr.pipelines.train"):
-        metrics = train_mod._run_validation(
+        metrics = validation_run._run_validation(
             pipeline,
             _ScriptedStrategy(logging_cfg, rows, as_tensor=as_tensor),
             iteration=1,
@@ -2597,7 +2606,7 @@ def test_one_nan_slice_leaves_its_column_finite_and_is_counted(as_tensor, caplog
 def test_an_inf_is_skipped_like_a_nan():
     rows = [{"psnr": 30.0}, {"psnr": float("inf")}]
     pipeline, logging_cfg = _val_pipeline(_single_slice_batches(2))
-    metrics = train_mod._run_validation(
+    metrics = validation_run._run_validation(
         pipeline, _ScriptedStrategy(logging_cfg, rows), iteration=1, epoch=0, logging_service=None
     )
     assert metrics["psnr"] == pytest.approx(30.0)
@@ -2607,7 +2616,7 @@ def test_each_column_is_divided_by_its_own_count():
     """A key two of four batches emit is their mean, not half of it."""
     rows = [{"psnr": 30.0, "hfen": 0.2}, {"psnr": 30.0}, {"psnr": 30.0, "hfen": 0.4}, {"psnr": 30.0}]
     pipeline, logging_cfg = _val_pipeline(_single_slice_batches(4))
-    metrics = train_mod._run_validation(
+    metrics = validation_run._run_validation(
         pipeline, _ScriptedStrategy(logging_cfg, rows), iteration=1, epoch=0, logging_service=None
     )
     assert metrics["hfen"] == pytest.approx(0.3)
@@ -2639,7 +2648,7 @@ def test_an_all_nan_monitor_is_named_while_psnr_stays_finite(caplog):
     pipeline, logging_cfg = _val_pipeline(_single_slice_batches(3))
     _monitored(pipeline, "val_rep_bv")
     with caplog.at_level(_logging.WARNING, logger="spectramr.pipelines.train"):
-        metrics = train_mod._run_validation(
+        metrics = validation_run._run_validation(
             pipeline, _ScriptedStrategy(logging_cfg, rows), iteration=1, epoch=0, logging_service=None
         )
     assert metrics["psnr"] == pytest.approx(30.0)
@@ -2650,19 +2659,27 @@ def test_an_all_nan_monitor_is_named_while_psnr_stays_finite(caplog):
     ), messages
 
 
-def test_a_monitor_with_one_finite_slice_is_not_flagged(caplog):
+@pytest.mark.parametrize("as_tensor", [False, True], ids=["float", "tensor"])
+def test_a_monitor_with_one_nan_batch_is_not_selectable(as_tensor, caplog):
     import logging as _logging
 
-    rows = [{"psnr": 30.0, "rep_bv": v} for v in (float("nan"), 0.5, float("nan"))]
-    pipeline, logging_cfg = _val_pipeline(_single_slice_batches(3))
+    values = [0.5] * 14 + [float("nan")]
+    rows = [{"psnr": 30.0, "rep_bv": v} for v in values]
+    pipeline, logging_cfg = _val_pipeline(_single_slice_batches(15))
     _monitored(pipeline, "val_rep_bv")
     with caplog.at_level(_logging.WARNING, logger="spectramr.pipelines.train"):
-        metrics = train_mod._run_validation(
-            pipeline, _ScriptedStrategy(logging_cfg, rows), iteration=1, epoch=0, logging_service=None
+        metrics = validation_run._run_validation(
+            pipeline,
+            _ScriptedStrategy(logging_cfg, rows, as_tensor=as_tensor),
+            iteration=1,
+            epoch=0,
+            logging_service=None,
         )
-    assert metrics["rep_bv"] == pytest.approx(0.5)
-    assert metrics["val_monitor_samples_skipped"] == 2.0
-    assert not any("no finite value" in r.getMessage() for r in caplog.records)
+    assert metrics["rep_bv"] != metrics["rep_bv"]  # nan
+    assert metrics["val_monitor_coverage"] == pytest.approx(14 / 15)
+    assert metrics["val_monitor_samples_skipped"] == 1.0
+    assert metrics["psnr"] == pytest.approx(30.0)
+    assert any("not selectable" in r.getMessage() for r in caplog.records)
 
 
 def test_a_monitor_some_batches_never_emitted_is_not_selectable(caplog):
@@ -2678,7 +2695,7 @@ def test_a_monitor_some_batches_never_emitted_is_not_selectable(caplog):
     pipeline, logging_cfg = _val_pipeline(_single_slice_batches(3))
     _monitored(pipeline, "val_rep_bv")
     with caplog.at_level(_logging.WARNING, logger="spectramr.pipelines.train"):
-        metrics = train_mod._run_validation(
+        metrics = validation_run._run_validation(
             pipeline, _ScriptedStrategy(logging_cfg, rows), iteration=1, epoch=0, logging_service=None
         )
     assert metrics["val_monitor_coverage"] == pytest.approx(2 / 3)
@@ -2690,7 +2707,7 @@ def test_a_fully_covered_monitor_is_untouched():
     rows = [{"psnr": 30.0, "rep_bv": v} for v in (0.5, 0.7)]
     pipeline, logging_cfg = _val_pipeline(_single_slice_batches(2))
     _monitored(pipeline, "val_rep_bv")
-    metrics = train_mod._run_validation(
+    metrics = validation_run._run_validation(
         pipeline, _ScriptedStrategy(logging_cfg, rows), iteration=1, epoch=0, logging_service=None
     )
     assert metrics["val_monitor_coverage"] == 1.0
@@ -2765,7 +2782,7 @@ def test_a_rank_with_no_keys_still_joins_the_reduction(monkeypatch):
         ({"psnr": 60.0, "ssim": 1.8}, {"psnr": 2.0, "ssim": 2.0}, {"psnr": 2.0, "ssim": 2.0}, 2, None),
         ({}, {}, {}, 0, None),
     ]
-    results, errors = _run_ranks(monkeypatch, train_mod._all_reduce_val_metrics, per_rank)
+    results, errors = _run_ranks(monkeypatch, collectives._all_reduce_val_metrics, per_rank)
     assert errors == [None, None]
     assert results[0] == results[1]
     accum, finite, seen, weight = results[1]
@@ -2780,13 +2797,13 @@ def test_ranks_with_different_keys_reduce_the_union(monkeypatch):
         ({"psnr": 30.0}, {"psnr": 1.0}, {"psnr": 1.0}, 1, None),
         ({"hfen": torch.tensor(0.4)}, {"hfen": torch.tensor(1.0)}, {"hfen": 1.0}, 1, None),
     ]
-    results, errors = _run_ranks(monkeypatch, train_mod._all_reduce_val_metrics, per_rank)
+    results, errors = _run_ranks(monkeypatch, collectives._all_reduce_val_metrics, per_rank)
     assert errors == [None, None]
     accum, finite, _seen, weight = results[0]
     assert weight == 2
     assert finite == {"hfen": 1.0, "psnr": 1.0}
-    assert train_mod._finite_mean(accum["psnr"], finite["psnr"]) == pytest.approx(30.0)
-    assert train_mod._finite_mean(accum["hfen"], finite["hfen"]) == pytest.approx(0.4)
+    assert aggregation._finite_mean(accum["psnr"], finite["psnr"]) == pytest.approx(30.0)
+    assert aggregation._finite_mean(accum["hfen"], finite["hfen"]) == pytest.approx(0.4)
 
 
 def test_a_rank_whose_batches_all_raised_does_not_hang_its_peers(monkeypatch):
@@ -2796,7 +2813,7 @@ def test_a_rank_whose_batches_all_raised_does_not_hang_its_peers(monkeypatch):
 
     def _validate(fail):
         pipeline, logging_cfg = _val_pipeline(_three_batches())
-        return train_mod._run_validation(
+        return validation_run._run_validation(
             pipeline,
             _RaisesOnBatchStrategy(logging_cfg, fail=fail),
             iteration=1,
@@ -2813,7 +2830,7 @@ def test_a_rank_whose_batches_all_raised_does_not_hang_its_peers(monkeypatch):
 def test_every_rank_raises_together_when_no_batch_succeeded_anywhere(monkeypatch):
     def _validate():
         pipeline, logging_cfg = _val_pipeline(_three_batches())
-        return train_mod._run_validation(
+        return validation_run._run_validation(
             pipeline,
             _RaisesOnBatchStrategy(logging_cfg, fail={0, 1, 2}),
             iteration=1,
@@ -2862,12 +2879,8 @@ class TestReportArtifactWritesAreRankGuardedAndOrdered:
     @staticmethod
     def _pipeline_body():
         import ast
-        import inspect
 
-        from spectramr.pipelines import train as train_mod
-
-        with open(inspect.getfile(train_mod), encoding="utf-8") as fh:
-            tree = ast.parse(fh.read())
+        tree = ast.parse(pipeline_source())
         fns = [
             n
             for n in ast.walk(tree)
@@ -2943,7 +2956,7 @@ class TestReportArtifactWritesAreRankGuardedAndOrdered:
         """
         fn = self._pipeline_body()
         barriers = [n.lineno for n, attr in self._calls(fn) if attr == "barrier"]
-        hooks = [n.lineno for n, attr in self._calls(fn) if attr == "_maybe_run_reporting"]
+        hooks = [n.lineno for n, attr in self._calls(fn) if attr == "maybe_run_reporting"]
         assert barriers, "no ``RankUtility.barrier()`` in the training pipeline"
         assert hooks, "the reporting hook call site moved or was renamed"
         assert min(barriers) < min(hooks), (
@@ -2990,7 +3003,6 @@ def test_the_run_summary_carries_the_declared_author(tmp_path) -> None:
     import logging
     from types import SimpleNamespace
 
-    from spectramr.pipelines import train as train_mod
 
     config = SimpleNamespace(
         metadata=SimpleNamespace(name="an_arm", author="Adnane Gdihi"),
@@ -2998,7 +3010,7 @@ def test_the_run_summary_carries_the_declared_author(tmp_path) -> None:
         training=SimpleNamespace(strategy_class="S", training_mode="reconstruction"),
         model=SimpleNamespace(model_type="unet"),
     )
-    train_mod._emit_run_summary(
+    run_summary._emit_run_summary(
         config,
         run_dir=tmp_path,
         result={"success": True},
@@ -3017,7 +3029,6 @@ def test_the_run_summary_author_is_none_when_the_arm_declares_none(tmp_path) -> 
     import logging
     from types import SimpleNamespace
 
-    from spectramr.pipelines import train as train_mod
 
     config = SimpleNamespace(
         metadata=SimpleNamespace(name="an_arm", author=None),
@@ -3025,7 +3036,7 @@ def test_the_run_summary_author_is_none_when_the_arm_declares_none(tmp_path) -> 
         training=SimpleNamespace(strategy_class="S", training_mode="reconstruction"),
         model=SimpleNamespace(model_type="unet"),
     )
-    train_mod._emit_run_summary(
+    run_summary._emit_run_summary(
         config,
         run_dir=tmp_path,
         result={"success": True},
@@ -3034,6 +3045,29 @@ def test_the_run_summary_author_is_none_when_the_arm_declares_none(tmp_path) -> 
         provenance=None,
     )
     assert json.loads((tmp_path / "run_summary.json").read_text())["author"] is None
+
+
+def test_the_run_summary_stamps_the_degradation_ledger_into_io_backend(tmp_path) -> None:
+    import json
+    import logging
+    from types import SimpleNamespace
+
+    config = SimpleNamespace(
+        metadata=SimpleNamespace(name="an_arm", author=None),
+        logging=SimpleNamespace(identity=SimpleNamespace(run=None)),
+        training=SimpleNamespace(strategy_class="S", training_mode="reconstruction"),
+        model=SimpleNamespace(model_type="unet"),
+    )
+    run_summary._emit_run_summary(
+        config,
+        run_dir=tmp_path,
+        result={"success": True},
+        seed=1,
+        logger_=logging.getLogger(__name__),
+        provenance={"run_id": "r1", "io_backend": {}},
+    )
+    block = json.loads((tmp_path / "run_summary.json").read_text())["io_backend"]
+    assert isinstance(block["degradation"], dict)
 
 
 # ---------------------------------------------------------------------------
@@ -3049,11 +3083,9 @@ def test_the_run_summary_author_is_none_when_the_arm_declares_none(tmp_path) -> 
 
 
 def test_the_run_creates_its_checkpoint_dir_through_the_layout() -> None:
-    import inspect
 
-    from spectramr.pipelines import train
 
-    src = inspect.getsource(train.run_training_pipeline)
+    src = pipeline_source()
     assert "CheckpointLayout.for_run(run_dir).ensure()" in src
     assert '(run_dir / "checkpoints").mkdir' not in src
 
@@ -3061,14 +3093,12 @@ def test_the_run_creates_its_checkpoint_dir_through_the_layout() -> None:
 class TestResumeDiscoveryModes:
     @staticmethod
     def _source() -> str:
-        import inspect
 
-        from spectramr.pipelines import train
 
-        return inspect.getsource(train.run_training_pipeline)
+        return pipeline_source()
 
     def test_both_spellings_are_registered(self) -> None:
-        from spectramr.pipelines.train import _RESUME_DISCOVERY_MODES
+        from spectramr.pipelines.training.pipeline.resume_io import _RESUME_DISCOVERY_MODES
 
         assert set(_RESUME_DISCOVERY_MODES) == {"auto", "if-present"}
 
@@ -3101,7 +3131,7 @@ class TestResumeDiscoveryModes:
     def test_the_record_appends_so_a_chain_is_readable(self, tmp_path) -> None:
         """One entry per link; the sequence of start_iteration values is what
         shows the chain advanced rather than restarting."""
-        from spectramr.pipelines.train import _stamp_resume_record
+        from spectramr.pipelines.training.pipeline.resume_io import _stamp_resume_record
 
         _stamp_resume_record(tmp_path, {"outcome": "fresh", "start_iteration": 0})
         _stamp_resume_record(tmp_path, {"outcome": "restored", "start_iteration": 5000})
@@ -3113,7 +3143,7 @@ class TestResumeDiscoveryModes:
 
     def test_stamping_never_takes_down_a_run(self, tmp_path) -> None:
         """A provenance hiccup must not cost a job that is ready to train."""
-        from spectramr.pipelines.train import _stamp_resume_record
+        from spectramr.pipelines.training.pipeline.resume_io import _stamp_resume_record
 
         _stamp_resume_record(tmp_path / "does" / "not" / "exist", {"outcome": "fresh"})
 
@@ -3128,7 +3158,8 @@ class TestResumeDiscoveryNamesSkippedFilesInTheRunLog:
         modes resolve through this helper, so both raise here."""
         from unittest.mock import MagicMock
 
-        from spectramr.pipelines.train import _RESUME_DISCOVERY_MODES, _discover_resume_checkpoint
+        from spectramr.pipelines.training.pipeline.resume_io import _RESUME_DISCOVERY_MODES
+        from spectramr.pipelines.training.pipeline.resume_io import _discover_resume_checkpoint
 
         assert mode in _RESUME_DISCOVERY_MODES
         ck = tmp_path / "checkpoints"
@@ -3144,11 +3175,9 @@ class TestResumeDiscoveryNamesSkippedFilesInTheRunLog:
         assert "if-present" not in message
 
     def test_both_modes_resolve_through_the_helper_before_branching(self) -> None:
-        import inspect
 
-        from spectramr.pipelines import train
 
-        src = inspect.getsource(train.run_training_pipeline)
+        src = pipeline_source()
         call_at = src.index("_discover_resume_checkpoint(output_dir, logging_service)")
         assert src.rfind("if _resume_mode in _RESUME_DISCOVERY_MODES:", 0, call_at) != -1
         assert call_at < src.index('if latest is None and _resume_mode == "auto":')
@@ -3157,7 +3186,7 @@ class TestResumeDiscoveryNamesSkippedFilesInTheRunLog:
     def test_an_empty_dir_starts_fresh(self, tmp_path) -> None:
         from unittest.mock import MagicMock
 
-        from spectramr.pipelines.train import _discover_resume_checkpoint
+        from spectramr.pipelines.training.pipeline.resume_io import _discover_resume_checkpoint
 
         (tmp_path / "checkpoints").mkdir()
         assert _discover_resume_checkpoint(tmp_path, MagicMock()) is None
@@ -3166,7 +3195,7 @@ class TestResumeDiscoveryNamesSkippedFilesInTheRunLog:
     def test_a_pre_v1_file_is_named_with_the_converter(self, tmp_path) -> None:
         from unittest.mock import MagicMock
 
-        from spectramr.pipelines.train import _discover_resume_checkpoint
+        from spectramr.pipelines.training.pipeline.resume_io import _discover_resume_checkpoint
 
         ck = tmp_path / "checkpoints"
         ck.mkdir()
@@ -3183,7 +3212,7 @@ class TestResumeDiscoveryNamesSkippedFilesInTheRunLog:
         """A half-published conversion's latest step may be older than the run's newest."""
         from unittest.mock import MagicMock
 
-        from spectramr.pipelines.train import _discover_resume_checkpoint
+        from spectramr.pipelines.training.pipeline.resume_io import _discover_resume_checkpoint
 
         ck = tmp_path / "checkpoints"
         ck.mkdir()
@@ -3197,7 +3226,7 @@ class TestResumeDiscoveryNamesSkippedFilesInTheRunLog:
     def test_a_clean_directory_writes_no_warning(self, tmp_path) -> None:
         from unittest.mock import MagicMock
 
-        from spectramr.pipelines.train import _discover_resume_checkpoint
+        from spectramr.pipelines.training.pipeline.resume_io import _discover_resume_checkpoint
 
         (tmp_path / "checkpoints").mkdir()
         (tmp_path / "checkpoints" / "step_00000002.pt").write_bytes(b"x")
@@ -3209,7 +3238,7 @@ class TestResumeDiscoveryNamesSkippedFilesInTheRunLog:
         """Review Focus 3: the run switched pt -> safetensors between links."""
         from unittest.mock import MagicMock
 
-        from spectramr.pipelines.train import _discover_resume_checkpoint
+        from spectramr.pipelines.training.pipeline.resume_io import _discover_resume_checkpoint
 
         ck = tmp_path / "checkpoints"
         ck.mkdir()
@@ -3221,11 +3250,9 @@ class TestResumeDiscoveryNamesSkippedFilesInTheRunLog:
 
     def test_the_resume_path_calls_it(self) -> None:
         """The helper is only delivered if stage 9 resolves through it (NN16)."""
-        import inspect
 
-        from spectramr.pipelines import train
 
-        src = inspect.getsource(train.run_training_pipeline)
+        src = pipeline_source()
         assert "_discover_resume_checkpoint(" in src
         assert "find_latest_checkpoint" not in src
 
@@ -3238,17 +3265,15 @@ class TestAYieldedRunDoesNotClaimCompletion:
 
     @staticmethod
     def _source() -> str:
-        import inspect
 
-        from spectramr.pipelines import train
 
-        return inspect.getsource(train.run_training_pipeline)
+        return pipeline_source()
 
     def test_reporting_is_skipped(self) -> None:
         src = self._source()
         assert 'if result.get("wall_clock_yield"):' in src
         gate = src.index('if result.get("wall_clock_yield"):')
-        assert "_maybe_run_reporting" in src[gate : gate + 900]
+        assert "maybe_run_reporting" in src[gate : gate + 900]
 
     def test_the_marker_is_written_before_the_epilogue(self) -> None:
         """If Slurm kills the job during the epilogue, the marker must already
@@ -3277,7 +3302,7 @@ class TestAYieldedRunDoesNotClaimCompletion:
 )
 def test_async_cuda_faults_name_the_serialising_flag(message: str) -> None:
     """The operator gets CUDA_LAUNCH_BLOCKING=1 at the point of failure."""
-    hint = train_mod._async_cuda_fault_hint(RuntimeError(message))
+    hint = run_artifacts._async_cuda_fault_hint(RuntimeError(message))
     assert hint is not None
     assert "CUDA_LAUNCH_BLOCKING=1" in hint
 
@@ -3293,7 +3318,7 @@ def test_async_cuda_faults_name_the_serialising_flag(message: str) -> None:
 )
 def test_synchronous_failures_get_no_async_hint(exc: Exception) -> None:
     """A failure whose frame IS the culprit must not be labelled misdirection."""
-    assert train_mod._async_cuda_fault_hint(exc) is None
+    assert run_artifacts._async_cuda_fault_hint(exc) is None
 
 
 # ---------------------------------------------------------------------------
@@ -3322,7 +3347,7 @@ def test_every_strategy_records_one_per_call_row_per_batch(strategy_cls):
     pipeline, logging_cfg = _val_pipeline(batches)
     strategy = strategy_cls(logging_cfg)
     strategy._per_case_metric_sink = PerCallMetricSink(enabled=True)
-    train_mod._run_validation(pipeline, strategy, iteration=7, epoch=0, logging_service=None)
+    validation_run._run_validation(pipeline, strategy, iteration=7, epoch=0, logging_service=None)
     rows = strategy._per_case_metric_sink._rows
     assert len(rows) == 3
     assert {r["step"] for r in rows} == {7}
@@ -3357,6 +3382,7 @@ def _val_pipeline_with_rows(batches, tmp_path):
         logging=pipeline.config.logging,
         data=pipeline.config.data,
         model=pipeline.config.model,
+        metrics=pipeline.config.metrics,
     )
     strategy = _PerBatchValueStrategy(logging_cfg)
     strategy.config = SimpleNamespace(logging=logging_cfg, validation=validation_cfg)
@@ -3377,7 +3403,7 @@ def test_per_batch_rows_land_beside_the_validation_csv_with_their_identifiers(tm
         for i in range(3)
     ]
     pipeline, strategy, csv_file = _val_pipeline_with_rows(batches, tmp_path)
-    train_mod._run_validation(
+    validation_run._run_validation(
         pipeline,
         strategy,
         iteration=2000,
@@ -3385,9 +3411,9 @@ def test_per_batch_rows_land_beside_the_validation_csv_with_their_identifiers(tm
         logging_service=None,
         csv_file=str(csv_file),
     )
-    rows_path = train_mod.validation_batches_csv_for(csv_file)
+    rows_path = validation_rows.validation_batches_csv_for(csv_file)
     assert rows_path.name == "validation_batches.csv"
-    assert rows_path.parent == train_mod.validation_csv_for(csv_file).parent
+    assert rows_path.parent == validation_rows.validation_csv_for(csv_file).parent
     with rows_path.open(newline="") as handle:
         rows = list(csv.DictReader(handle))
     assert [r["subject_id"] for r in rows] == ["subject_0", "subject_1", "subject_2"]
@@ -3400,7 +3426,7 @@ def test_per_batch_rows_are_off_by_default_and_need_a_csv_to_sit_beside(tmp_path
     batches = [{"input": torch.randn(1, 1, 8, 8), "target": torch.randn(1, 1, 8, 8)}]
     pipeline, logging_cfg = _val_pipeline(batches)
     csv_file = tmp_path / "logs" / "training_metrics.csv"
-    train_mod._run_validation(
+    validation_run._run_validation(
         pipeline,
         _PerBatchValueStrategy(logging_cfg),
         iteration=1,
@@ -3408,9 +3434,9 @@ def test_per_batch_rows_are_off_by_default_and_need_a_csv_to_sit_beside(tmp_path
         logging_service=None,
         csv_file=str(csv_file),
     )
-    assert not train_mod.validation_batches_csv_for(csv_file).exists()
+    assert not validation_rows.validation_batches_csv_for(csv_file).exists()
     pipeline, strategy, _ = _val_pipeline_with_rows(batches, tmp_path)
-    train_mod._run_validation(pipeline, strategy, iteration=1, epoch=0, logging_service=None)
+    validation_run._run_validation(pipeline, strategy, iteration=1, epoch=0, logging_service=None)
     assert not (tmp_path / "logs" / "validation_batches.csv").exists()
 
 
@@ -3419,7 +3445,7 @@ def test_the_test_split_always_writes_per_slice_rows(tmp_path):
     pipeline, logging_cfg = _val_pipeline(batches)
     pipeline.data_loaders["test"] = pipeline.data_loaders["val"]
     csv_file = tmp_path / "test" / "training_metrics.csv"
-    train_mod._run_validation(
+    validation_run._run_validation(
         pipeline,
         _PerBatchValueStrategy(logging_cfg),
         iteration=1,
@@ -3428,7 +3454,7 @@ def test_the_test_split_always_writes_per_slice_rows(tmp_path):
         csv_file=str(csv_file),
         split="test",
     )
-    assert train_mod.validation_batches_csv_for(csv_file).exists()
+    assert validation_rows.validation_batches_csv_for(csv_file).exists()
 
 
 def test_validate_only_grades_resumed_weights_once_and_refuses_none(tmp_path):
@@ -3443,13 +3469,13 @@ def test_validate_only_grades_resumed_weights_once_and_refuses_none(tmp_path):
             return {"val_nex_equivalent": 8.7}
 
     paths = {"csv_log_file": str(tmp_path / "logs" / "training_metrics.csv")}
-    result = train_mod._validate_only_result(_Loop(), paths, 25000, "ckpt/epoch_50", None)
+    result = execute._validate_only_result(_Loop(), paths, 25000, "ckpt/epoch_50", None)
     assert seen == {"iteration": 25000, "epoch": 0, "csv_file": paths["csv_log_file"]}
     assert result["validate_only"] is True and result["iterations_completed"] == 0
     assert result["resumed_step"] == 25000
     assert result["best_metrics"] == {"val_nex_equivalent": 8.7}
     with pytest.raises(ValueError, match="--validate-only needs weights"):
-        train_mod._validate_only_result(_Loop(), paths, 0, None, None)
+        execute._validate_only_result(_Loop(), paths, 0, None, None)
     assert "validate_only" in train_mod.run_training_pipeline.__code__.co_varnames
 
 
@@ -3461,12 +3487,12 @@ def test_validate_only_grades_a_parameter_free_solver_without_weights(tmp_path):
         def evaluate(self, *, iteration, epoch, csv_file):
             return {"val_sense_psnr": 31.0}
 
-    result = train_mod._validate_only_result(_Loop(), {}, 0, None, None, parameter_free=True)
+    result = execute._validate_only_result(_Loop(), {}, 0, None, None, parameter_free=True)
     assert result["success"] and result["parameter_free"] is True
     assert result["weights"] == "none: parameter-free model"
     with pytest.raises(ValueError, match="--validate-only needs weights"):
-        train_mod._validate_only_result(_Loop(), {}, 0, None, None, parameter_free=False)
-    assert "_parameter_free" in train_mod.run_training_pipeline.__code__.co_varnames
+        execute._validate_only_result(_Loop(), {}, 0, None, None, parameter_free=False)
+    assert "_parameter_free" in resume.resume_run.__code__.co_varnames
 
 
 def test_per_batch_rows_score_a_volume_batch_slice_by_slice(tmp_path):
@@ -3483,10 +3509,10 @@ def test_per_batch_rows_score_a_volume_batch_slice_by_slice(tmp_path):
         }
     ]
     pipeline, strategy, csv_file = _val_pipeline_with_rows(batches, tmp_path)
-    train_mod._run_validation(
+    validation_run._run_validation(
         pipeline, strategy, iteration=10, epoch=1, logging_service=None, csv_file=str(csv_file)
     )
-    with train_mod.validation_batches_csv_for(csv_file).open(newline="") as handle:
+    with validation_rows.validation_batches_csv_for(csv_file).open(newline="") as handle:
         rows = list(csv.DictReader(handle))
     assert [r["slice_index"] for r in rows] == ["0", "1", "2"]
     assert [r["subject_id"] for r in rows] == ["subject_0"] * 3
@@ -3504,7 +3530,7 @@ def test_per_batch_rows_score_a_volume_batch_slice_by_slice(tmp_path):
 class TestRunSummaryRecordsFailure:
     def _run(self, monkeypatch, tmp_path, loop):
         cfg = TrainingSettings.settings_from_dict(_config_dict(tmp_path))
-        monkeypatch.setattr(train_mod, "_maybe_run_reporting", lambda *a, **k: None)
+        monkeypatch.setattr(finalise, "maybe_run_reporting", lambda *a, **k: None)
         monkeypatch.setattr(training_loop_mod, "_execute_training_loop", loop)
         result = train_mod.run_training_pipeline(cfg, env=_env(cfg), device="cpu")
         return result, json.loads((tmp_path / "run_summary.json").read_text())
@@ -3573,12 +3599,12 @@ class TestRunSummaryRecordsFailure:
             def __init__(self, *a, **k):
                 pass
 
-            def build_environment(self):
+            def build_environment(self, **_kwargs):
                 raise RuntimeError("generator construction failed")
 
         (tmp_path / "run_summary.json").write_text(json.dumps({"success": True}))
         cfg = TrainingSettings.settings_from_dict(_config_dict(tmp_path))
-        monkeypatch.setattr(train_mod, "TrainingEnvironmentDirector", _Boom)
+        monkeypatch.setattr(environment, "TrainingEnvironmentDirector", _Boom)
         result = train_mod.run_training_pipeline(cfg, device="cpu")
         summary = json.loads((tmp_path / "run_summary.json").read_text())
         assert result["success"] is False
@@ -3586,7 +3612,7 @@ class TestRunSummaryRecordsFailure:
         assert "generator construction failed" in summary["error"]
 
     def test_only_rank_zero_writes_the_failure_summary(self, monkeypatch, tmp_path):
-        monkeypatch.setattr(train_mod, "is_rank_zero", lambda _cfg: False)
+        monkeypatch.setattr(environment, "is_rank_zero", lambda _cfg: False)
         cfg = TrainingSettings.settings_from_dict(_config_dict(tmp_path))
         monkeypatch.setattr(
             training_loop_mod, "_execute_training_loop", self._raise(RuntimeError("x"))
@@ -3600,7 +3626,7 @@ class TestValidateOnlyEarnsItsSuccess:
     @staticmethod
     def _result(metrics):
         loop = SimpleNamespace(evaluate=lambda **k: metrics)
-        return train_mod._validate_only_result(loop, {}, 0, "ckpt.pt", None)
+        return execute._validate_only_result(loop, {}, 0, "ckpt.pt", None)
 
     def test_a_finite_metric_passes(self):
         assert self._result({"val_psnr": 30.0})["success"] is True
@@ -3613,12 +3639,12 @@ class TestValidateOnlyEarnsItsSuccess:
 
 
 def test_validation_batches_are_moved_without_blocking_the_host() -> None:
-    """Planted: a plain ``.to(device)`` on the validation batch stalls the loop on the copy."""
-    import inspect
+    """Planted: a ``.to(device)`` on the validation batch bypasses the feed, the one mover."""
+    from tests.fixtures.pipeline_source import training_source
 
-    source = inspect.getsource(train_mod)
-    assert "val_batch.to(pipeline.device)" not in source
-    assert "val_batch.to(pipeline.device, non_blocking=True)" in source
+    source = training_source()
+    assert "val_batch.to(" not in source
+    assert "_val_loader = open_feed(" in source
 
 
 def test_declared_validate_only_grades_instead_of_training(monkeypatch, tmp_path):
@@ -3633,7 +3659,7 @@ def test_declared_validate_only_grades_instead_of_training(monkeypatch, tmp_path
     def _no_training(*a, **k):
         raise AssertionError("a validate_only arm must not enter the training loop")
 
-    real = train_mod._validate_only_result
+    real = execute._validate_only_result
 
     def _spy(loop, paths, start, weights, logging_service, **kw):
         seen["weights"] = weights
@@ -3644,8 +3670,8 @@ def test_declared_validate_only_grades_instead_of_training(monkeypatch, tmp_path
         return result
 
     monkeypatch.setattr(training_loop_mod, "_execute_training_loop", _no_training)
-    monkeypatch.setattr(train_mod, "_validate_only_result", _spy)
-    monkeypatch.setattr(train_mod, "_record_failed_run", _record)
+    monkeypatch.setattr(execute, "_validate_only_result", _spy)
+    monkeypatch.setattr(finalise, "_record_failed_run", _record)
     result = train_mod.run_training_pipeline(cfg, env=_env(cfg), device="cpu")
     assert seen["weights"] is None
     assert result["success"] is False and "--validate-only needs weights" in result["error"]
@@ -3653,3 +3679,845 @@ def test_declared_validate_only_grades_instead_of_training(monkeypatch, tmp_path
         "applied": True,
         "declared": "training.validate_only",
     }
+
+
+def test_validation_flatten_takes_every_volume_side_field_with_the_input():
+    from types import SimpleNamespace
+
+    from spectramr.data.batch_types import TrainingBatch
+    from spectramr.pipelines.training.validation.staging import _flatten_validation_fields
+
+    from spectramr.config.schemas.model import ModelConfigSchema
+
+    config = SimpleNamespace(model=ModelConfigSchema(spatial_dims=2))
+    batch = TrainingBatch(
+        input=torch.rand(2, 1, 4, 4, 3),
+        target=torch.rand(2, 1, 4, 4, 3),
+        mask=torch.ones(2, 1, 4, 4, 3),
+    )
+    _flatten_validation_fields(batch, config)
+    assert batch.input.shape == (6, 1, 4, 4)
+    assert batch.target.shape == (6, 1, 4, 4)
+    assert batch.mask.shape == (6, 1, 4, 4)
+
+    marker_batch = {
+        "input": torch.rand(2, 1, 4, 4, 3),
+        "target": torch.rand(2, 1, 4, 4, 3),
+        "marker": torch.rand(2, 1, 4, 4, 3),
+    }
+    _flatten_validation_fields(marker_batch, config)
+    assert marker_batch["marker"].shape == marker_batch["input"].shape == (6, 1, 4, 4)
+
+
+@pytest.mark.parametrize("spatial_dims", [2, 3])
+@pytest.mark.parametrize("key", ["contrast_id", "contrast_idx"])
+def test_validation_flatten_gives_each_slice_its_volumes_contrast(key, spatial_dims, monkeypatch):
+    """PLANTED: ids left per volume meet per-slice rows, and the reconstruction step refuses them."""
+    from types import SimpleNamespace
+
+    from spectramr.data.batch_types import TrainingBatch
+    from spectramr.infrastructure.training.strategies.reconstruction import _batch_contrast_id
+    from spectramr.pipelines.training.validation.staging import _flatten_validation_fields
+
+    staging = "spectramr.pipelines.training.validation.staging"
+    monkeypatch.setattr(f"{staging}._validation_spatial_dims", lambda config: spatial_dims)
+    config = SimpleNamespace()
+    volume = torch.rand(2, 1, 4, 4, 3)
+    ids = torch.tensor([0, 2])
+    loaded = {key: ids, "other": torch.tensor([5, 6])}
+    batch = TrainingBatch(input=volume, target=volume, metadata=loaded)
+    dict_batch = {"input": volume, "target": volume, **loaded}
+    expected = [0, 0, 0, 2, 2, 2] if spatial_dims == 2 else [0, 2]
+    for b in (batch, dict_batch):
+        _flatten_validation_fields(b, config)
+        rows = b.input if b is batch else b["input"]
+        contrast, other = _batch_contrast_id(b, rows), b.get("other")
+        assert contrast is not None and contrast.tolist() == expected
+        assert other is not None and other.tolist() == [5, 6]
+    assert loaded[key] is ids  # the validation twin still holds the batch as loaded
+
+
+def test_validation_side_field_is_padded_like_the_input_and_foreign_volumes_are_left():
+    from types import SimpleNamespace
+
+    from spectramr.data.batch_types import TrainingBatch
+    from spectramr.pipelines.training.validation.staging import _flatten_validation_fields
+
+    from spectramr.config.schemas.model import ModelConfigSchema
+
+    config = SimpleNamespace(
+        model=ModelConfigSchema(spatial_dims=2),
+        data=SimpleNamespace(sampling=SimpleNamespace(patch_size=[256, 256, 1])),
+    )
+    batch = TrainingBatch(
+        input=torch.rand(2, 1, 200, 200, 3),
+        target=torch.rand(2, 1, 200, 200, 3),
+        mask=torch.ones(2, 1, 200, 200, 3),
+    )
+    _flatten_validation_fields(batch, config)
+    assert batch.input.shape == (6, 1, 256, 256)
+    assert batch.mask.shape == batch.input.shape
+
+    dict_batch = {
+        "input": torch.rand(2, 1, 200, 200, 3),
+        "target": torch.rand(2, 1, 200, 200, 3),
+        "marker": torch.rand(2, 1, 200, 200, 3),
+        "other_volume": torch.rand(2, 1, 100, 100, 3),
+    }
+    _flatten_validation_fields(dict_batch, config)
+    assert dict_batch["marker"].shape == (6, 1, 256, 256)
+    assert dict_batch["other_volume"].shape == (2, 1, 100, 100, 3)
+
+
+def test_preprocess_validation_tensor_follows_registry_rank_over_yaml_default(monkeypatch):
+    """A 3-D-native registered model keeps depth even when YAML omits spatial_dims."""
+    from spectramr.config.schemas.model import ModelConfigSchema
+    from spectramr.models.capabilities import ModelCapabilities
+    from spectramr.models.registry import MODEL_REGISTRY
+
+    caps = ModelCapabilities(spatial_dims=(3,))
+    monkeypatch.setitem(MODEL_REGISTRY, "_test_vol3d", {"class": None, "mode": "x", "capabilities": caps})
+    cfg = SimpleNamespace(
+        model=ModelConfigSchema(model_type="_test_vol3d"),
+        data=SimpleNamespace(sampling=SimpleNamespace(patch_size=[32, 32, 3])),
+    )
+    t = torch.randn(1, 1, 32, 32, 3)
+    assert staging._preprocess_validation_tensor(t, cfg).shape == (1, 1, 32, 32, 3)
+
+
+# ---------------------------------------------------------------------------
+# Stage A residual calibration: the production pipeline swaps the split and writes the artifact
+# ---------------------------------------------------------------------------
+
+
+def test_a_calibration_pass_swaps_the_split_and_writes_the_artifact(monkeypatch, tmp_path):
+    """Invariant 16: run_training_pipeline (stubbed env and loop) fires both calibration hooks.
+
+    The swap is observed on the config the loop validates with, and the finish on the artifact
+    the strategy's ``finish_residual_calibration`` writes and the result names.
+    """
+    import spectramr.infrastructure.builders.directors.test_split as test_split
+    from spectramr.config.schemas.validation import (
+        ValidationConfigSchema,
+        ValidationSamplingConfigSchema,
+    )
+    from spectramr.infrastructure.training.strategies.reconstruction import (
+        ReconstructionTrainingStrategy,
+    )
+
+    cfg = TrainingSettings.settings_from_dict(_config_dict(tmp_path))
+    source = cfg.data.source.model_copy(
+        update={
+            "index_path": "train.json",
+            "validation_index_path": "val.json",
+            "calibration_index_path": "cal.json",
+        }
+    )
+    pairing = cfg.data.pairing.model_copy(update={"contrasts": ["T1", "T2"]})
+    sampling = ValidationSamplingConfigSchema(residual={"calibrate": True})
+    cfg = cfg.model_copy(
+        update={
+            "data": cfg.data.model_copy(update={"source": source, "pairing": pairing}),
+            "validation": ValidationConfigSchema(sampling=sampling),
+        }
+    )
+    # The manifests are not on disk; report the calibration split as verified disjoint.
+    monkeypatch.setattr(test_split, "assert_calibration_split_verified", lambda s: None)
+    validated_on = []
+
+    def _validate(loop, *a, **k):
+        validated_on.append(loop.config.data.source.validation_index_path)
+        return {"success": True, "validate_only": True}
+
+    monkeypatch.setattr(execute, "_validate_only_result", _validate)
+    artifact = tmp_path / "best.pt.residual_calibration.json"
+
+    def _finish(self):
+        artifact.write_text("{}")
+        return str(artifact)
+
+    monkeypatch.setattr(
+        ReconstructionTrainingStrategy, "finish_residual_calibration", _finish, raising=False
+    )
+    result = train_mod.run_training_pipeline(cfg, env=_env(cfg), device="cpu", validate_only=True)
+    assert validated_on == ["cal.json"]
+    assert result["residual_calibration"] == str(artifact) and artifact.is_file()
+
+
+# ---------------------------------------------------------------------------
+# Held-out SEVERITY pass at the validation seam (held_out_pass.HeldOutPass)
+# ---------------------------------------------------------------------------
+
+
+def _held_out_strategy(logging_cfg, grid, *, mode="draw"):
+    """A real strategy subclass whose step draws from the global RNG; a level scales the draw."""
+    import contextlib
+
+    from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+
+    class _Stub(BaseTrainingStrategy):
+        validation_metrics_computer = None
+
+        def __init__(self) -> None:
+            gates = SimpleNamespace(
+                held_out_severity_eval=grid is not None,
+                held_out_severity_grid=grid,
+                held_out_accelerations=None,
+                held_out_severity_axes=None,
+            )
+            self.config = SimpleNamespace(
+                logging=logging_cfg,
+                validation=SimpleNamespace(gates=gates),
+                model=SimpleNamespace(model_kwargs={}),
+            )
+            self.scale = 1.0
+            self.entered: list[float] = []
+
+        @contextlib.contextmanager
+        def held_out_level(self, kind, level):
+            self.entered.append(level)
+            self.scale = level
+            try:
+                yield
+            finally:
+                self.scale = 1.0
+
+        def _unpack_batch(self, batch):
+            return batch.input, batch.target
+
+        def reset_validation_metrics(self) -> None:
+            pass
+
+        def finalize_validation(self) -> dict:
+            return {}
+
+        def validation_step(self, input_batch, target_batch, batch_idx=0):
+            # Deterministic modes: the threaded rank harness shares one global RNG.
+            if mode == "inert":
+                return {"val_draw": float(batch_idx + 1)}
+            if mode == "zero_first":
+                return {"val_draw": 0.0 if batch_idx == 0 else float(batch_idx) * self.scale}
+            if mode == "nan":
+                return {"val_draw": float("nan"), "val_ood_accelerations": 0.0}
+            return {"val_draw": float(torch.randn(()) * self.scale)}
+
+    return _Stub()
+
+
+def _validate_held_out(grid, *, split="val", mode="draw"):
+    batches = _three_batches()
+    pipeline, logging_cfg = _val_pipeline(batches)
+    pipeline.data_loaders = {split: batches}
+    strategy = _held_out_strategy(logging_cfg, grid, mode=mode)
+    metrics = validation_run._run_validation(
+        pipeline, strategy, iteration=1, epoch=0, logging_service=None, split=split
+    )
+    return metrics, strategy
+
+
+def test_the_validation_seam_runs_each_declared_level_paired_with_the_batch():
+    metrics, strategy = _validate_held_out([2.0, 3.0])
+    assert strategy.entered == [2.0, 3.0] * 3  # every level on every batch
+    assert metrics["val_heldout_severities"] == 2.0
+    # Paired draws: each held-out score is s x the in-distribution score of its batch.
+    assert metrics["val_draw_heldout_x2"] == pytest.approx(2.0 * metrics["val_draw"], rel=1e-6)
+    assert metrics["val_draw_heldout_x3"] == pytest.approx(3.0 * metrics["val_draw"], rel=1e-6)
+
+
+def test_the_test_split_is_scored_in_distribution_only():
+    metrics, strategy = _validate_held_out([2.0], split="test")
+    assert strategy.entered == []
+    assert not any("heldout" in k for k in metrics)
+
+
+def test_an_undeclared_grid_leaves_rng_and_metrics_as_they_were():
+    def _run(make_strategy):
+        torch.manual_seed(5)
+        pipeline, logging_cfg = _val_pipeline(_three_batches())
+        metrics = validation_run._run_validation(
+            pipeline, make_strategy(logging_cfg), iteration=1, epoch=0, logging_service=None
+        )
+        return metrics, torch.get_rng_state()
+
+    held, held_rng = _run(lambda cfg: _held_out_strategy(cfg, None))
+    plain, plain_rng = _run(_PerBatchDrawStrategy)
+    assert torch.equal(held_rng, plain_rng)
+    assert held == plain and "val_heldout_severities" not in held
+
+
+def test_declaring_a_grid_changes_neither_the_id_metrics_nor_the_training_rng():
+    def _run(grid):
+        torch.manual_seed(5)
+        pipeline, logging_cfg = _val_pipeline(_three_batches())
+        metrics = validation_run._run_validation(
+            pipeline, _held_out_strategy(logging_cfg, grid), iteration=1, epoch=0,
+            logging_service=None,
+        )
+        return metrics, torch.get_rng_state()
+
+    plain, plain_rng = _run(None)
+    graded, graded_rng = _run([2.0, 3.0])
+    assert graded["val_draw"] == plain["val_draw"]
+    assert torch.equal(graded_rng, plain_rng)
+
+
+def test_an_all_nan_pass_still_fails_beside_count_keys():
+    """#181: a count key (val_ood_accelerations, val_heldout_severities) is not a finite metric."""
+    with pytest.raises(RuntimeError, match="EVERY metric is non-finite"):
+        _validate_held_out(None, mode="nan")
+
+
+def _twin_seam_strategy(logging_cfg, levels):
+    """A strategy whose step scores the input and target it is handed; a fake twin adds the level."""
+    from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+
+    class _Twin:
+        def __init__(self) -> None:
+            self.calls: list[float] = []
+
+        def corrupt(self, raw_input, level, *, batch_idx):
+            self.calls.append(level)
+            return raw_input + level
+
+    class _Stub(BaseTrainingStrategy):
+        validation_metrics_computer = None
+
+        def __init__(self) -> None:
+            gates = SimpleNamespace(
+                held_out_severity_eval=True,
+                held_out_severity_grid=None,
+                held_out_accelerations=None,
+                held_out_severity_axes=None,
+                held_out_twin=SimpleNamespace(levels=list(levels)),
+            )
+            self.config = SimpleNamespace(
+                logging=logging_cfg,
+                validation=SimpleNamespace(gates=gates),
+                model=SimpleNamespace(model_kwargs={}),
+            )
+            self.validation_twin = _Twin()
+
+        def reset_validation_metrics(self) -> None:
+            pass
+
+        def finalize_validation(self) -> dict:
+            return {}
+
+        def validation_step(self, input_batch, target_batch, batch_idx=0):
+            return {
+                "val_in": float(input_batch.mean()),
+                "val_tgt": float(target_batch.mean()),
+                "val_draw": float(torch.randn(())),
+            }
+
+    return _Stub()
+
+
+def _validate_twin(levels, *, split="val"):
+    batches = _three_batches()
+    pipeline, logging_cfg = _val_pipeline(batches)
+    pipeline.data_loaders = {split: batches}
+    strategy = _twin_seam_strategy(logging_cfg, levels)
+    metrics = validation_run._run_validation(
+        pipeline, strategy, iteration=1, epoch=0, logging_service=None, split=split
+    )
+    return metrics, strategy
+
+
+def test_the_seam_substitutes_only_the_loaded_input_at_each_twin_level():
+    metrics, strategy = _validate_twin([1.0, 2.0])
+    assert strategy.validation_twin.calls == [1.0, 2.0] * 3
+    assert metrics["val_valtwin_levels"] == 2.0
+    assert metrics["val_in_valtwin_x1"] == pytest.approx(metrics["val_in"] + 1.0, rel=1e-5)
+    assert metrics["val_in_valtwin_x2"] == pytest.approx(metrics["val_in"] + 2.0, rel=1e-5)
+    assert metrics["val_tgt_valtwin_x2"] == pytest.approx(metrics["val_tgt"], rel=1e-6)
+    # Paired: each level replays the in-distribution draw of its batch.
+    assert metrics["val_draw_valtwin_x2"] == pytest.approx(metrics["val_draw"], rel=1e-6)
+
+
+def test_the_test_split_never_runs_the_validation_twin():
+    metrics, strategy = _validate_twin([1.0], split="test")
+    assert strategy.validation_twin.calls == []
+    assert not any("valtwin" in k for k in metrics)
+
+
+def _twin_config(pipeline_cfg, levels=(1.0, 1.25)):
+    """A config carrying a real validation twin, on the seam harness's data stub."""
+    from spectramr.config.schemas.held_out import HeldOutTwinConfigSchema
+    from spectramr.config.schemas.physics import DigitalTwinConfig
+
+    twin = DigitalTwinConfig(enabled=True, marker_type="none", enable_motion=True)
+    gates = SimpleNamespace(
+        held_out_severity_eval=True,
+        held_out_severity_grid=None,
+        held_out_accelerations=None,
+        held_out_severity_axes=None,
+        held_out_twin=HeldOutTwinConfigSchema(levels=list(levels), twin=twin),
+    )
+    data = SimpleNamespace(
+        acquisition=SimpleNamespace(phase_encode_axis=None), sampling=pipeline_cfg.data.sampling
+    )
+    return SimpleNamespace(
+        logging=pipeline_cfg.logging,
+        validation=SimpleNamespace(gates=gates),
+        model=SimpleNamespace(model_kwargs={}, input_type="image"),
+        physics=SimpleNamespace(field_strength=3.0),
+        data=data,
+        metrics=pipeline_cfg.metrics,
+    )
+
+
+def test_a_complex_validation_input_is_served_end_to_end():
+    """Peek, adapter and seam on a complex batch: the twin reads it before the interleave."""
+    from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+
+    torch.manual_seed(0)
+    batches = [
+        {
+            "input": torch.randn(2, 1, 8, 8, dtype=torch.complex64),
+            "target": torch.rand(2, 2, 8, 8),
+        }
+        for _ in range(2)
+    ]
+    pipeline, _logging_cfg = _val_pipeline(batches)
+    pipeline.data_loaders = {"val": batches}
+    config = _twin_config(pipeline.config)
+
+    class _Scores(BaseTrainingStrategy):
+        validation_metrics_computer = None
+
+        def __init__(self) -> None:
+            self.config = config
+
+        def reset_validation_metrics(self) -> None:
+            pass
+
+        def finalize_validation(self) -> dict:
+            return {}
+
+        def validation_step(self, input_batch, target_batch, batch_idx=0):
+            # The model sees the interleaved (B, 2C, H, W) real tensor, ID and twin alike.
+            assert not torch.is_complex(input_batch) and input_batch.shape[1] == 2
+            return {"val_err": float((input_batch - target_batch).abs().mean())}
+
+    strategy = _Scores()
+    twin.peek_validation_twin(pipeline, strategy, config)
+    assert strategy.validation_twin.layout == "complex"
+    metrics = validation_run._run_validation(
+        pipeline, strategy, iteration=1, epoch=0, logging_service=None
+    )
+    assert metrics["val_valtwin_levels"] == 2.0
+    assert {"val_err_valtwin_x1", "val_err_valtwin_x1.25"} <= set(metrics)
+    assert metrics["val_err_valtwin_x1"] != metrics["val_err"]
+
+
+def _peek_on(batches):
+    pipeline, _logging_cfg = _val_pipeline([{"input": torch.zeros(1, 1, 8, 8)}])
+    pipeline.data_loaders = {"val": batches}
+    strategy = SimpleNamespace()
+    twin.peek_validation_twin(pipeline, strategy, _twin_config(pipeline.config))
+    return strategy
+
+
+def test_the_startup_peek_refuses_an_ambiguous_input_and_restores_every_rng():
+    import random
+
+    import numpy as np
+
+    from spectramr.domain.exceptions import ConfigurationError
+
+    class _DrawingLoader:
+        """Draws from all three global streams when iterated, as a shuffling sampler would."""
+
+        def __iter__(self):
+            torch.rand(1), np.random.rand(), random.random()
+            # Real input with two channels: magnitudes or interleaved real/imag.
+            yield {"input": torch.rand(2, 2, 8, 8), "target": torch.rand(2, 2, 8, 8)}
+
+    batches = _DrawingLoader()
+    torch.manual_seed(9)
+    np.random.seed(9)
+    random.seed(9)
+    before = (torch.get_rng_state(), np.random.get_state()[1].copy(), random.getstate())
+    with pytest.raises(ConfigurationError, match="real/imaginary interleaved"):
+        _peek_on(batches)
+    assert torch.equal(torch.get_rng_state(), before[0])
+    assert (np.random.get_state()[1] == before[1]).all() and random.getstate() == before[2]
+
+
+def test_the_startup_peek_runs_the_twin_once_at_the_highest_level(monkeypatch):
+    from spectramr.infrastructure.training.held_out_twin import ValidationTwinAdapter
+
+    seen: list = []
+    real = ValidationTwinAdapter.corrupt
+    monkeypatch.setattr(
+        ValidationTwinAdapter,
+        "corrupt",
+        lambda self, x, level, *, batch_idx: seen.append(level) or real(
+            self, x, level, batch_idx=batch_idx
+        ),
+    )
+    _peek_on([{"input": torch.rand(1, 1, 8, 8), "target": torch.rand(1, 1, 8, 8)}])
+    assert seen == [1.25]
+
+
+def test_the_peek_decides_on_every_rank_when_one_shard_is_empty(monkeypatch):
+    from spectramr.domain.exceptions import ConfigurationError
+
+    full = [{"input": torch.rand(1, 1, 8, 8), "target": torch.rand(1, 1, 8, 8)}]
+    _, errors = _run_ranks(monkeypatch, _peek_on, [(full,), ([],)])
+    assert all(isinstance(e, ConfigurationError) for e in errors), errors
+    assert all("rank 1" in str(e) and "shard is empty" in str(e) for e in errors)
+
+
+def test_ranks_that_load_different_layouts_are_refused_together(monkeypatch):
+    from spectramr.domain.exceptions import ConfigurationError
+
+    real = [{"input": torch.rand(1, 1, 8, 8), "target": torch.rand(1, 1, 8, 8)}]
+    cplx = [{"input": torch.randn(1, 1, 8, 8, dtype=torch.complex64), "target": torch.rand(1, 2, 8, 8)}]
+    _, errors = _run_ranks(monkeypatch, _peek_on, [(real,), (cplx,)])
+    assert all(isinstance(e, ConfigurationError) and "different input layouts" in str(e) for e in errors)
+
+
+def test_the_training_pipeline_fires_the_peek_before_stamping_the_plan(monkeypatch, tmp_path):
+    cfg = TrainingSettings.settings_from_dict(_config_dict(tmp_path))
+    env = _env(cfg)
+    order: list = []
+    monkeypatch.setattr(
+        strategy_phase, "peek_validation_twin", lambda p, s, c: order.append(("peek", p, c))
+    )
+    monkeypatch.setattr(
+        strategy_phase, "held_out_eval_provenance", lambda c, s: order.append(("plan",)) or None
+    )
+    monkeypatch.setattr(
+        training_loop_mod,
+        "_execute_training_loop",
+        lambda *a, **k: {"success": True, "iterations_completed": 0},
+    )
+    assert train_mod.run_training_pipeline(cfg, env=env, device="cpu")["success"] is True
+    assert [entry[0] for entry in order] == ["peek", "plan"]
+    assert order[0][1] is env and order[0][2] is cfg
+
+
+class _PerBatchDrawStrategy(_PerBatchValueStrategy):
+    """The same step as the held-out stub, on a strategy with no held-out operator."""
+
+    def validation_step(self, input_batch, target_batch, batch_idx=0):
+        return {"val_draw": float(torch.randn(()))}
+
+
+def test_an_operator_inert_on_every_rank_fails_after_the_reduction(monkeypatch):
+    from spectramr.infrastructure.training.held_out_pass import HeldOutIdentityError
+
+    def _validate():
+        return _validate_held_out([2.0], mode="inert")[0]
+
+    _, errors = _run_ranks(monkeypatch, _validate, [(), ()])
+    assert all(isinstance(e, HeldOutIdentityError) for e in errors), errors
+
+
+def test_a_degenerate_first_batch_does_not_fail_any_rank(monkeypatch):
+    def _validate():
+        return _validate_held_out([2.0], mode="zero_first")[0]
+
+    results, errors = _run_ranks(monkeypatch, _validate, [(), ()])
+    assert errors == [None, None]
+    assert results[0]["val_draw_heldout_x2"] == pytest.approx(2.0 * results[0]["val_draw"])
+
+
+def test_held_out_keys_are_identical_on_every_rank(monkeypatch):
+    """Both ranks run the same levels, so the union all-reduce sees one key set."""
+
+    def _validate():
+        return _validate_held_out([1.5, 2.0])[0]
+
+    results, errors = _run_ranks(monkeypatch, _validate, [(), ()])
+    assert errors == [None, None]
+    assert set(results[0]) == set(results[1])
+    assert {"val_draw_heldout_x1.5", "val_draw_heldout_x2"} <= set(results[0])
+
+
+class TestHealthReportRunsOncePerRun:
+    """The fail-fast gate, the bootstrap witnesses and the strict audit share one report."""
+
+    @staticmethod
+    def _count_health_runs(tmp_path, monkeypatch, extra_config=None) -> int:
+        from spectramr.infrastructure.validation import config_health_checker as chc
+        from spectramr.infrastructure.validation import strict_audit
+
+        calls: list[int] = []
+        real = chc.ConfigHealthChecker.run_all_checks
+
+        def _counting(self, config):
+            calls.append(1)
+            return real(self, config)
+
+        monkeypatch.setattr(chc.ConfigHealthChecker, "run_all_checks", _counting)
+        # The strict verdict is not under test; let the run reach the container.
+        monkeypatch.setattr(strict_audit, "audit_exit_code", lambda *a, **k: 0)
+        monkeypatch.setattr(
+            training_loop_mod,
+            "_execute_training_loop",
+            lambda *a, **k: {"success": True, "iterations_completed": 0},
+        )
+        cfg_dict = _config_dict(tmp_path)
+        cfg_dict.update(extra_config or {})
+        cfg = TrainingSettings.settings_from_dict(cfg_dict)
+        result = train_mod.run_training_pipeline(cfg, env=_env(cfg), device="cpu")
+        assert result["success"] is True
+        return len(calls)
+
+    def test_a_train_run_computes_the_health_report_once(self, tmp_path, monkeypatch):
+        assert self._count_health_runs(tmp_path, monkeypatch) == 1
+
+    def test_enforce_at_train_reuses_the_same_report(self, tmp_path, monkeypatch):
+        extra = {"audit": {"enforce_at_train": True}}
+        assert self._count_health_runs(tmp_path, monkeypatch, extra) == 1
+
+    @staticmethod
+    def _plant_a_warning(monkeypatch):
+        from spectramr.infrastructure.validation import config_health_checker as chc
+
+        planted = chc.HealthCheckReport(
+            results=[
+                chc.HealthCheckResult(
+                    passed=False,
+                    check_name="planted_shared_warning",
+                    message="planted",
+                    severity="warning",
+                )
+            ]
+        )
+        monkeypatch.setattr(chc.ConfigHealthChecker, "run_all_checks", lambda self, c: planted)
+        monkeypatch.setattr(
+            training_loop_mod,
+            "_execute_training_loop",
+            lambda *a, **k: {"success": True, "iterations_completed": 0},
+        )
+
+    def test_the_bootstrap_witness_republishes_the_shared_report(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        self._plant_a_warning(monkeypatch)
+        cfg = TrainingSettings.settings_from_dict(_config_dict(tmp_path))
+        with caplog.at_level("WARNING", logger="spectramr.bootstrap"):
+            train_mod.run_training_pipeline(cfg, env=_env(cfg), device="cpu")
+        assert "health:planted_shared_warning" in caplog.text
+
+    def test_the_strict_audit_judges_the_shared_report(self, tmp_path, monkeypatch):
+        self._plant_a_warning(monkeypatch)
+        cfg_dict = _config_dict(tmp_path)
+        cfg_dict["audit"] = {"enforce_at_train": True}
+        cfg = TrainingSettings.settings_from_dict(cfg_dict)
+        result = train_mod.run_training_pipeline(cfg, env=_env(cfg), device="cpu")
+        assert result["success"] is False
+        assert "health:planted_shared_warning" in result["error"]
+
+
+@pytest.mark.parametrize("cap", [1, 2, 3, 10])
+def test_validation_cap_covers_the_same_samples_at_every_world_size(cap) -> None:
+    """PLANTED: a per-rank islice scored ``cap`` batches on EACH rank, so 2 ranks covered 2x the set."""
+    from contextlib import ExitStack
+
+    from torch.utils.data import DataLoader, TensorDataset
+
+    from spectramr.data.builders.data_loader_builder import wrap_with_distributed_sampler
+    from spectramr.pipelines.training.validation.setup import _cap_validation_loader
+
+    base = DataLoader(TensorDataset(torch.arange(9)), batch_size=2)
+
+    def covered(world: int) -> list[int]:
+        seen: list[int] = []
+        for rank in range(world):
+            loader = base if world == 1 else wrap_with_distributed_sampler(
+                base, shuffle=False, num_replicas=world, rank=rank, seed=0, evaluation=True
+            )
+            with ExitStack() as scope:
+                seen += [int(v) for batch in _cap_validation_loader(loader, cap, scope) for v in batch[0]]
+            uncapped = sum(len(batch[0]) for batch in loader)
+            assert uncapped == len(loader.sampler)  # the cap is lifted after the pass
+        return sorted(seen)
+
+    assert covered(1) == list(range(min(9, 2 * cap)))
+    assert covered(2) == covered(1)
+    assert covered(3) == covered(1)
+
+
+def test_the_not_applicable_count_survives_the_cross_rank_reduction(monkeypatch):
+    """The counter rides ``val_accum`` like ``::pos_inf``, so a rank that never saw one still joins."""
+    key = "val_reference_noise_corrected_mse"
+    na_key = aggregation._not_applicable_key(key)
+    per_rank = [
+        ({key: 0.8, na_key: 3.0}, {key: 2.0}, {key: 2.0}, 5, None),
+        ({key: 0.3}, {key: 1.0}, {key: 1.0}, 1, None),
+    ]
+    results, errors = _run_ranks(monkeypatch, collectives._all_reduce_val_metrics, per_rank)
+    assert errors == [None, None]
+    assert results[0] == results[1]
+    accum, finite, seen, weight = results[0]
+    assert accum[na_key] == 3.0
+    assert aggregation._not_applicable_count(accum, key) == 3.0
+    assert weight == 6
+    assert finite[key] == 3.0
+    assert seen[key] == 3.0
+
+
+class _MonitorStrategy(_PerBatchValueStrategy):
+    """Scores ``val_reference_noise_corrected_mse`` per batch from ``plan`` (a float or a marker)."""
+
+    def __init__(self, logging_cfg, plan):
+        super().__init__(logging_cfg)
+        self.plan = list(plan)
+
+    def validation_step(self, input_batch, target_batch, batch_idx=0):
+        return {"val_reference_noise_corrected_mse": self.plan[batch_idx], "val_psnr": 30.0}
+
+
+def _monitored_pass(plan):
+    batches = [
+        {"input": torch.randn(1, 1, 8, 8), "target": torch.randn(1, 1, 8, 8)} for _ in plan
+    ]
+    pipeline, logging_cfg = _val_pipeline(batches)
+    pipeline.config.early_stopping = SimpleNamespace(enabled=True, metric="val_reference_noise_corrected_mse")
+    return validation_run._run_validation(
+        pipeline, _MonitorStrategy(logging_cfg, plan), iteration=1, epoch=0, logging_service=None
+    )
+
+
+def test_a_pass_with_declared_not_applicable_slices_is_selectable_through_the_loop():
+    """The production wiring of the count: loop -> accumulate -> summarise -> stamped row."""
+    from spectramr.core.metrics.outcome import NotApplicableReason, NotApplicableSample
+
+    na = NotApplicableSample(NotApplicableReason.NO_ANATOMY_UNDER_COIL_MAPS)
+    metrics = _monitored_pass([0.2, na, 0.4, na, 0.6])
+    assert metrics["val_reference_noise_corrected_mse"] == pytest.approx(0.4)
+    assert metrics["val_monitor_coverage"] == 1.0
+    assert metrics["val_monitor_samples_not_applicable"] == 2.0
+    assert metrics["val_monitor_samples_skipped"] == 0.0
+    assert metrics["val_samples_skipped_max"] == 0.0
+
+
+def test_a_real_nan_beside_declared_slices_is_still_unselectable_through_the_loop():
+    import math
+
+    from spectramr.core.metrics.outcome import NotApplicableSample
+
+    metrics = _monitored_pass([0.2, NotApplicableSample("r"), float("nan"), 0.4])
+    assert math.isnan(metrics["val_reference_noise_corrected_mse"])
+    assert metrics["val_monitor_coverage"] == pytest.approx(2 / 3)
+    assert metrics["val_monitor_samples_not_applicable"] == 1.0
+    assert metrics["val_monitor_samples_skipped"] == 1.0
+
+
+def test_a_pass_of_only_declared_slices_is_unselectable_through_the_loop(caplog):
+    import logging
+    import math
+
+    from spectramr.core.metrics.outcome import NotApplicableSample
+
+    with caplog.at_level(logging.WARNING):
+        metrics = _monitored_pass([NotApplicableSample("r")] * 3)
+    assert math.isnan(metrics["val_reference_noise_corrected_mse"])
+    assert metrics["val_monitor_coverage"] == 0.0
+    assert any("not applicable to any of the 3" in r.getMessage() for r in caplog.records)
+
+
+# ---------------------------------------------------------------------------
+# training.test_pass_only: the held-out test pass without a validation pass
+# ---------------------------------------------------------------------------
+
+
+def _test_only_run(monkeypatch, tmp_path, *, metrics, test_only=True):
+    """The production pipeline on a declared checkpoint; returns its result and what it scored."""
+    from spectramr.infrastructure.builders.directors import test_split
+    from spectramr.pipelines import test_pass
+
+    cfg = TrainingSettings.settings_from_dict(_config_dict(tmp_path))
+    assert cfg.training is not None
+    # The pass itself is stubbed, so the arm only has to declare a set, not hold a manifest.
+    monkeypatch.setattr(test_split, "declares_test_set", lambda _cfg: True)
+    source = cfg.data.source.model_copy(update={"test_pass": "infer"})
+    cfg = cfg.model_copy(
+        update={
+            "data": cfg.data.model_copy(update={"source": source}),
+            "model": cfg.model.model_copy(update={"checkpoint_path": "ckpt.pt"}),
+            "training": cfg.training.model_copy(update={"test_pass_only": test_only}),
+        }
+    )
+    scored: list = []
+    monkeypatch.setattr(
+        training_loop_mod.TrainingLoop,
+        "evaluate",
+        lambda self, *, split="val", **k: scored.append(split) or {"val_psnr": 30.0},
+    )
+    monkeypatch.setattr(
+        test_pass,
+        "run_test_pass",
+        lambda *a, **k: scored.append(("test", k["weights"])) or {"metrics": metrics},
+    )
+    result = train_mod.run_training_pipeline(cfg, env=_env(cfg), device="cpu", validate_only=True)
+    return result, scored
+
+
+def test_a_test_only_run_scores_the_test_set_and_nothing_else(monkeypatch, tmp_path):
+    result, scored = _test_only_run(monkeypatch, tmp_path, metrics={"psnr": 31.0})
+    assert scored == [("test", "ckpt.pt")]
+    assert result["success"] is True and result["test_metrics"] == {"psnr": 31.0}
+
+
+def test_without_the_key_validation_still_runs_first(monkeypatch, tmp_path):
+    _result, scored = _test_only_run(
+        monkeypatch, tmp_path, metrics={"psnr": 31.0}, test_only=False
+    )
+    assert scored == ["val", ("test", "ckpt.pt")]
+
+
+def test_a_test_only_run_that_measured_nothing_fails(monkeypatch, tmp_path):
+    result, _scored = _test_only_run(monkeypatch, tmp_path, metrics={"psnr": float("nan")})
+    assert result["success"] is False and "no finite metric" in result["error"]
+
+
+@pytest.mark.parametrize(
+    ("validate_only", "sanity", "test_index", "calibrate", "match"),
+    [
+        (False, False, "t.json", False, "needs validate_only"),
+        (True, True, "t.json", False, "sanity-check run skips"),
+        (True, False, None, False, "declares no held-out test set"),
+        (True, False, "t.json", True, "fitted on the validation pass"),
+    ],
+)
+def test_test_pass_only_is_refused_where_it_would_score_nothing(
+    validate_only, sanity, test_index, calibrate, match
+):
+    from spectramr.pipelines.training.post_run import refuse_test_pass_only
+
+    cfg = SimpleNamespace(
+        training=SimpleNamespace(test_pass_only=True),
+        data=SimpleNamespace(source=SimpleNamespace(test_index_path=test_index)),
+        validation=SimpleNamespace(
+            sampling=SimpleNamespace(residual=SimpleNamespace(calibrate=calibrate))
+        ),
+    )
+    with pytest.raises(ValueError, match=match):
+        refuse_test_pass_only(cfg, validate_only=validate_only, is_sanity_check=sanity)
+
+
+def test_a_skipped_validation_still_counts_for_the_strategy_cadence(monkeypatch):
+    """Planted: uncounted, the every-Nth-validation hallucination test would move to the test set."""
+    from spectramr.infrastructure.training.strategies.diffusion.strategy import (
+        DiffusionTrainingStrategy,
+    )
+    from spectramr.pipelines.training import post_run
+
+    strategy = object.__new__(DiffusionTrainingStrategy)
+    strategy.__dict__["_validation_events"] = 0
+    seen = []
+    monkeypatch.setattr(
+        post_run,
+        "_run_held_out_test_pass",
+        lambda *a, **k: seen.append(strategy._validation_events),
+    )
+    execute._run_test_only(None, None, strategy, None, {}, 7, "ckpt.pt")
+    assert seen == [1]
+    with pytest.raises(ValueError, match="needs weights"):
+        execute._run_test_only(None, None, strategy, None, {}, 7, None)

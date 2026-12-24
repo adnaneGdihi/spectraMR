@@ -21,23 +21,34 @@ resolving.
 
 from __future__ import annotations
 
-import torch
+from typing import Any, ClassVar
 
 from spectramr.infrastructure.training.optimizer_registry import register_optimizer
 
 __all__ = ["Adam8bit", "AdamW8bit"]
 
-try:  # pragma: no cover - environment dependent
-    import bitsandbytes as _bnb
-except Exception as _exc:
-    # Deliberately broad. A bitsandbytes wheel built for the wrong CUDA arch
-    # raises RuntimeError/OSError at import, not ImportError; letting that escape
-    # would take down the whole optimizer registry at package-import time and
-    # present as "spectramr is broken" rather than "this extra does not fit".
-    _bnb = None
-    _IMPORT_ERROR: Exception | None = _exc
-else:
-    _IMPORT_ERROR = None
+_UNRESOLVED = object()
+# Importing bitsandbytes costs ~1-1.5 s and every launch imports this module for
+# registration, so the package is imported when an 8-bit optimizer is constructed.
+_bnb: Any = _UNRESOLVED
+HAVE_BITSANDBYTES: bool | None = None  # None until first resolution
+_IMPORT_ERROR: Exception | None = None
+
+
+def _resolve_bnb() -> Any:
+    """Import bitsandbytes once; ``None`` when it cannot be imported."""
+    global _bnb, _IMPORT_ERROR, HAVE_BITSANDBYTES
+    if _bnb is _UNRESOLVED:
+        try:  # pragma: no cover - environment dependent
+            import bitsandbytes
+        except Exception as exc:
+            # Deliberately broad. A bitsandbytes wheel built for the wrong CUDA arch
+            # raises RuntimeError/OSError at import, not ImportError; the arm must get
+            # the install hint below, not an unrelated traceback.
+            _bnb, _IMPORT_ERROR, HAVE_BITSANDBYTES = None, exc, False
+        else:
+            _bnb, HAVE_BITSANDBYTES = bitsandbytes, True
+    return _bnb
 
 
 def _install_hint(name: str) -> str:
@@ -54,21 +65,34 @@ def _install_hint(name: str) -> str:
 _ADAM_PARAMS = frozenset({"lr", "betas", "eps", "weight_decay", "amsgrad"})
 
 
-@register_optimizer("adam8bit", aliases=["adam_8bit", "bnb_adam"], params=_ADAM_PARAMS)
-class Adam8bit(_bnb.optim.Adam8bit if _bnb is not None else torch.optim.Adam):  # type: ignore[misc]
-    """``bitsandbytes.optim.Adam8bit``; raises without the extra."""
+class _Deferred8bit:
+    """Registered name whose construction returns the ``bitsandbytes.optim`` optimizer itself.
 
-    def __init__(self, params, **kwargs) -> None:
-        if _bnb is None:
-            raise ImportError(_install_hint("adam8bit"))
-        super().__init__(params, **kwargs)
+    ``__new__`` returns a foreign instance, so ``__init__`` is not re-run and the
+    optimizer's runtime class is the bitsandbytes one, not this class.
+    """
+
+    _registry_name: ClassVar[str]
+    _bnb_class_name: ClassVar[str]
+
+    def __new__(cls, params: Any, **kwargs: Any) -> Any:
+        bnb = _resolve_bnb()
+        if bnb is None:
+            raise ImportError(_install_hint(cls._registry_name))
+        return getattr(bnb.optim, cls._bnb_class_name)(params, **kwargs)
 
 
-@register_optimizer("adamw8bit", aliases=["adamw_8bit", "bnb_adamw"], params=_ADAM_PARAMS)
-class AdamW8bit(_bnb.optim.AdamW8bit if _bnb is not None else torch.optim.AdamW):  # type: ignore[misc]
-    """``bitsandbytes.optim.AdamW8bit``; raises without the extra."""
+@register_optimizer("adam8bit", params=_ADAM_PARAMS)
+class Adam8bit(_Deferred8bit):
+    """Resolves to ``bitsandbytes.optim.Adam8bit``; raises without the extra."""
 
-    def __init__(self, params, **kwargs) -> None:
-        if _bnb is None:
-            raise ImportError(_install_hint("adamw8bit"))
-        super().__init__(params, **kwargs)
+    _registry_name = "adam8bit"
+    _bnb_class_name = "Adam8bit"
+
+
+@register_optimizer("adamw8bit", params=_ADAM_PARAMS)
+class AdamW8bit(_Deferred8bit):
+    """Resolves to ``bitsandbytes.optim.AdamW8bit``; raises without the extra."""
+
+    _registry_name = "adamw8bit"
+    _bnb_class_name = "AdamW8bit"

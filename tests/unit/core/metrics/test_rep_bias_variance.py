@@ -79,6 +79,8 @@ class TestRegistration:
             ("reference_noise_corrected_mse", ("coil_maps",), True, False),
             ("nex_equivalent", ("coil_maps", "y_kspace"), True, True),
             ("bias_squared", ("coil_maps", "pred_alt"), True, False),
+            ("rep_cross_error", ("alt_kspace",), True, False),
+            ("rep_heldout_error", ("alt_kspace",), True, False),
         ],
     )
     def test_declared_contract(self, name, needs, reference, higher) -> None:
@@ -221,3 +223,67 @@ class TestItRefuses:
                 pred_alt=scene.k(scene.reps[1]),
                 signal_domain="image",
             )
+
+
+class TestRepCrossError:
+    """Two unread repetitions give the error with no noise level and no maps."""
+
+    def _value(self, scene, prediction, second, third) -> float:
+        return _metric(
+            "rep_cross_error",
+            scene.k(prediction),
+            scene.k(scene.mean([second, third])),
+            alt_kspace=fft2c(second),
+        )
+
+    def test_identity_reads_the_input_noise(self, scene) -> None:
+        value = self._value(scene, scene.reps[0], scene.reps[1], scene.reps[2])
+        assert value == pytest.approx(scene.true_mse(scene.reps[0]), rel=0.05)
+
+    def test_a_biased_estimate_reads_its_bias(self, scene) -> None:
+        biased = 0.8 * scene.x
+        value = self._value(scene, biased, scene.reps[1], scene.reps[2])
+        assert value == pytest.approx(scene.true_mse(biased), rel=0.05)
+
+    def test_a_repetition_specific_discrepancy_drops_out(self, scene) -> None:
+        """Planted: the corrected MSE keeps the discrepancy the cross product removes."""
+        drift = [scene.maps * 0.5 * _randn(_B, 1, _N, _N, seed=90 + k) for k in range(2)]
+        second, third = scene.reps[1] + drift[0], scene.reps[2] + drift[1]
+        biased = 0.8 * scene.x
+        truth = scene.true_mse(biased)
+        assert self._value(scene, biased, second, third) == pytest.approx(truth, rel=0.05)
+        corrected = _metric(
+            "reference_noise_corrected_mse",
+            scene.k(biased),
+            scene.k(scene.mean([second, third])),
+            coil_maps=scene.maps,
+        )
+        assert corrected > 1.2 * truth
+
+    def test_a_missing_repetition_raises(self, scene) -> None:
+        with pytest.raises(ValueError, match="alt_kspace"):
+            _metric("rep_cross_error", scene.k(scene.reps[0]), scene.k(scene.reps[1]))
+
+    def test_an_estimate_that_read_the_second_repetition_is_scored_by_the_third(self, scene) -> None:
+        """Planted leak: the cross product is biased, the held-out distance is not."""
+        leaky = 0.5 * (scene.reps[0] + scene.reps[1])
+        truth = scene.true_mse(leaky)
+        assert self._value(scene, leaky, scene.reps[1], scene.reps[2]) < 0.5 * truth
+        heldout = _metric(
+            "rep_heldout_error",
+            scene.k(leaky),
+            scene.k(scene.mean([scene.reps[1], scene.reps[2]])),
+            alt_kspace=fft2c(scene.reps[1]),
+        )
+        noise = scene.true_mse(scene.reps[2])
+        assert heldout == pytest.approx(truth + noise, rel=0.05)
+
+
+def test_exactly_the_map_weighted_metrics_are_declared_undefined_without_coil_support() -> None:
+    declared = {
+        n
+        for n in ("rep_variance", "reference_noise_corrected_mse", "nex_equivalent",
+                  "bias_squared", "rep_cross_error", "rep_heldout_error")
+        if getattr(MetricsRegistry.get(n), "undefined_without_coil_support", False)
+    }
+    assert declared == {"reference_noise_corrected_mse", "nex_equivalent", "bias_squared"}

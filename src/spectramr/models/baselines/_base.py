@@ -11,75 +11,20 @@ generation through this repo's existing Strategy and physics SSOT.
 
 from __future__ import annotations
 
-from abc import ABC, ABCMeta, abstractmethod
-from enum import StrEnum
+from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from typing import ClassVar
 
 import torch
 import torch.nn as nn
 
-
-class FFTNorm(StrEnum):
-    """FFT normalisation conventions.
-
-    This repo's canonical convention is ``"ortho"`` (orthonormal,
-    centered). Adapters whose upstream uses a different convention
-    must declare it here so a shim can be wrapped at the adapter
-    boundary; never reimplement the normalisation inside the model.
-    """
-
-    ORTHO = "ortho"
-    BACKWARD = "backward"  # numpy / scipy default
-    FORWARD = "forward"
-
-
-class UpstreamLossFamily(StrEnum):
-    """The objective an upstream's own training step computes.
-
-    Declared so a strategy can refuse an arm whose ``losses:`` block names a
-    different family from the one the paper's code will actually minimise
-    (non-negotiable 8). CDiffMR and Shen both use L1; FDB uses MSE on x_0.
-    """
-
-    L1 = "l1"
-    L2 = "l2"
-
-
-class CoilHandling(StrEnum):
-    """Coil-combination strategies expected by the adapter."""
-
-    RSS = "rss"
-    MULTI_COIL_KSPACE = "multi_coil_kspace"
-    SENSE_COMBINED = "sense_combined"
-
-
-class _BaselineAdapterMeta(ABCMeta):
-    """Check a subclass's declarations once its abstractness is actually known.
-
-    ``__init_subclass__`` runs inside ``type.__new__``, which ``ABCMeta.__new__``
-    calls *before* it computes ``__abstractmethods__`` -- and that name is a type
-    slot rather than an inherited class attribute, so reading it there raises
-    ``AttributeError`` and every "is this class abstract?" test answered no. The
-    escape hatch for abstract intermediates was therefore unreachable, and the
-    check fired on the classes it was written to skip (#2157).
-    """
-
-    def __new__(
-        mcls,
-        name: str,
-        bases: tuple[type, ...],
-        namespace: dict[str, object],
-        **kwargs: object,
-    ) -> _BaselineAdapterMeta:
-        cls = super().__new__(mcls, name, bases, namespace, **kwargs)
-        if cls.__abstractmethods__:
-            return cls
-        validate = namespace.get("_validate_concrete_declarations") or getattr(
-            cls, "_validate_concrete_declarations", None
-        )
-        if validate is not None:
-            cls._validate_concrete_declarations()
-        return cls
+from spectramr.models.baselines._base_enums import (
+    CoilHandling,
+    FFTNorm,
+    UpstreamLossFamily,
+    ValidationMaskSource,
+)
+from spectramr.models.baselines._base_meta import _BaselineAdapterMeta
 
 
 class BaselineAdapter(nn.Module, ABC, metaclass=_BaselineAdapterMeta):
@@ -112,6 +57,10 @@ class BaselineAdapter(nn.Module, ABC, metaclass=_BaselineAdapterMeta):
     PREFERRED_MASK_TYPE: ClassVar[str] = "<MUST_OVERRIDE>"
     PREFERRED_FFT_NORM: ClassVar[FFTNorm] = FFTNorm.ORTHO
     COIL_HANDLING: ClassVar[CoilHandling] = CoilHandling.RSS
+    #: The network the upstream method calls directly; the snapshot hooks record it as
+    #: the model, since the authors' diffusion objects never go through ``forward``.
+    SNAPSHOT_NETWORK: ClassVar[str] = "upstream"
+    VALIDATION_MASK_SOURCE: ClassVar[ValidationMaskSource] = ValidationMaskSource.COHORT_LADDER
 
     _REQUIRED_OVERRIDES: ClassVar[tuple[str, ...]] = (
         "REPO_NAME",
@@ -137,6 +86,12 @@ class BaselineAdapter(nn.Module, ABC, metaclass=_BaselineAdapterMeta):
             )
         cls._reject_unresolvable_mask_type()
         cls._reject_unknown_loss_family()
+        if str(cls.VALIDATION_MASK_SOURCE) not in {m.value for m in ValidationMaskSource}:
+            raise TypeError(
+                f"BaselineAdapter subclass {cls.__name__} declares "
+                f"VALIDATION_MASK_SOURCE={cls.VALIDATION_MASK_SOURCE!r}; expected one of "
+                f"{sorted(m.value for m in ValidationMaskSource)}."
+            )
 
     @classmethod
     def _reject_unknown_loss_family(cls) -> None:
@@ -223,8 +178,12 @@ class BaselineAdapter(nn.Module, ABC, metaclass=_BaselineAdapterMeta):
         input_batch: torch.Tensor,
         target_batch: torch.Tensor,
         batch: dict[str, torch.Tensor] | None = None,
+        *,
+        mask: torch.Tensor,
+        acceleration: float,
+        slice_keys: Sequence[str] | None = None,
     ) -> torch.Tensor:
-        """Run the AUTHORS' own multi-step reverse process, for validation.
+        """Run the AUTHORS' own multi-step reverse process on one cohort rung, for validation.
 
         ``forward`` is one denoise step; grading it at whatever timestep an absent
         argument defaults to is not the paper's reconstruction procedure. This is the
@@ -234,14 +193,23 @@ class BaselineAdapter(nn.Module, ABC, metaclass=_BaselineAdapterMeta):
         is the only caller (non-negotiable 6 -- resolved through the adapter, not a
         branch on baseline name).
 
+        The measurement is ``fft2c(input_batch) * mask`` and nothing else. The mask is the
+        cohort's rung mask, or, under ``VALIDATION_MASK_SOURCE = own_ladder``, the one this
+        adapter's :meth:`validation_mask` returned for the level; the strategy owns the
+        choice, so an adapter may not substitute a mask inside this call.
+
         Args:
-            input_batch: The loader's measurement -- the starting point for a reverse
-                process that conditions on the acquisition (e.g. FDB's bridge).
-            target_batch: The clean target -- the starting point for a reverse process
-                that degrades the target itself, the same convention :meth:`training_loss`
-                uses (e.g. CDiffMR, Shen).
-            batch: The rest of the batch, for a reverse process that needs more than
-                the two tensors (e.g. the acquisition mask).
+            input_batch: The loader's fully sampled single repetition, ``[B, 2, H, W]``
+                image domain; only its masked k-space may reach the reverse process.
+            target_batch: The clean target. Scored by the caller, never sampled from.
+            batch: The rest of the batch.
+            mask: The validation mask, 1 = acquired, broadcastable to the image's
+                ``fft2c`` k-space (``[B, 1, H, W]``), on the input's device.
+            acceleration: The cohort level ``R`` the mask was built for, as labelled in
+                the cascade rows.
+            slice_keys: A stable identity per row (file and slice), from the strategy. An
+                adapter that draws randomness seeds it on these, never on the row's
+                position, so a score does not move with the batch size.
 
         Returns:
             A reconstruction in this adapter's native real layout, same shape as
@@ -254,12 +222,33 @@ class BaselineAdapter(nn.Module, ABC, metaclass=_BaselineAdapterMeta):
                 caller fall back to a single ``forward()`` and report the result as
                 this baseline's reconstruction metric (non-negotiable 3).
         """
-        del input_batch, target_batch, batch
+        del input_batch, target_batch, batch, mask, acceleration, slice_keys
         raise NotImplementedError(
             f"{type(self).__name__} has no wired reverse-sampling validation path. "
             "A single forward() at whatever timestep is left to default must not be "
             "reported as this baseline's reconstruction metric."
         )
+
+    def validation_mask(
+        self, level: float, shape: tuple[int, ...], device: torch.device
+    ) -> torch.Tensor:
+        """The ``[1, 1, H, W]`` mask this adapter's own ladder uses at cohort level ``level``.
+
+        Read only for ``VALIDATION_MASK_SOURCE = own_ladder``; the base refuses.
+        """
+        del level, shape, device
+        raise NotImplementedError(
+            f"{type(self).__name__} declares no own validation mask ladder; it is scored on "
+            "the cohort ladder the strategy passes in."
+        )
+
+    def training_accelerations(self) -> tuple[float, ...]:
+        """Cohort levels whose rung masks this adapter trains on, drawn per sample.
+
+        Empty (the default) when the upstream degrades the clean target itself; then
+        ``training_loss`` receives no mask.
+        """
+        return ()
 
     def _record_unconsumed(self, kwargs: dict[str, object]) -> None:
         """Remember the ``**kwargs`` this adapter did not consume.

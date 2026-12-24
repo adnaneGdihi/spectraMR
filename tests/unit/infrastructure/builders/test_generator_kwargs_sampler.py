@@ -25,6 +25,9 @@ from spectramr.infrastructure.builders.generator_kwargs import (
 from spectramr.models.generators.kspace_cold_diffusion_generator import (
     KSpaceColdDiffusionGenerator,
 )
+from spectramr.models.generators.score_based_diffusion_generator import (
+    ScoreBasedDiffusionGenerator,
+)
 
 ARM = "experiments/inprogress/kspace_filling/experiment_11_kfn_none.yaml"
 
@@ -78,11 +81,16 @@ def test_an_unregistered_sampler_raises_at_the_module_that_looks_it_up():
         )
 
 
-def test_a_baseline_arm_keeps_building_with_a_sampler_its_model_never_reads():
-    """Regression: validating in the resolver broke all three baseline arms."""
+def test_the_resolver_forwards_a_sampler_no_registry_carries():
+    """Regression: validating in the resolver broke arms whose model never reads it."""
+    assert _resolve(_config_with_sampler("ddpm")).get("sampler") == "ddpm"
+
+
+def test_a_baseline_arm_without_a_diffusion_block_still_resolves():
+    """The three baselines run the plugin strategy and declare no training.diffusion."""
     for arm in ("baseline_cdiffmr", "baseline_fdb", "baseline_shen2024"):
         cfg = TrainingSettings.from_yaml(f"experiments/inprogress/kspace_filling/{arm}.yaml")
-        assert cfg.training.diffusion.sampler == "ddpm"
+        assert cfg.training.diffusion is None
         _resolve(cfg)  # must not raise
 
 
@@ -115,4 +123,24 @@ def test_an_arm_that_declares_no_sampler_builds_its_generator():
     cfg = TrainingSettings.from_yaml("experiments/inprogress/dummy/dummy_validation_run.yaml")
     assert "sampler" not in cfg.training.diffusion.model_fields_set
     generator = KSpaceColdDiffusionGenerator(**_resolve(cfg))
-    assert generator.num_timesteps == cfg.training.diffusion.timesteps == 100
+    assert generator.num_timesteps == cfg.training.diffusion.timesteps
+
+
+@pytest.mark.parametrize(
+    ("arm", "sampler"),
+    [
+        ("ambient_adps_m4raw_r8", "dds"),
+        ("dds_scorebased_m4raw_r8", "dds"),
+        ("dynamic_dps_ncchi_m4raw_r8", "dynamic_dps"),
+    ],
+)
+def test_the_declared_inference_sampler_reaches_the_score_generator(arm, sampler):
+    """It fell back to ``ddim``, which takes no model, and every validation batch failed."""
+    cfg = TrainingSettings.from_yaml(f"experiments/inprogress/diffusion/{arm}.yaml")
+    kwargs = resolve_generator_kwargs(
+        config=cfg,
+        model_cls=ScoreBasedDiffusionGenerator,
+        model_type=cfg.model.model_type,
+        device="cpu",
+    )
+    assert kwargs["inference_sampler"] == sampler

@@ -16,9 +16,9 @@ embedding never firing.
 
 from __future__ import annotations
 
-import inspect
-
 import pytest
+
+from ._diffusion_source import prediction_source
 
 torch = pytest.importorskip("torch")
 
@@ -128,11 +128,8 @@ def test_the_chunked_validation_path_splits_the_contrast_with_the_measurement():
 
 def test_the_validation_call_sites_pass_the_contrast_they_built():
     """The drop was at the call site, not in the sampler — pin both branches."""
-    from spectramr.infrastructure.training.strategies.diffusion import (
-        DiffusionTrainingStrategy,
-    )
 
-    src = inspect.getsource(DiffusionTrainingStrategy._generate_validation_prediction)
+    src = prediction_source()
     assert src.count('contrast_idx=gen_kwargs.get("contrast_idx")') == 2, (
         "the multistep and ensemble branches must both forward the contrast id"
     )

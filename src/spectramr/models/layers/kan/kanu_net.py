@@ -9,14 +9,6 @@ class DoubleConv(nn.Module):
     """Standard CNN Block - High Efficiency"""
 
     def __init__(self, in_channels, out_channels, mid_channels=None, kan_type=None):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            out_channels (Any): Description.
-            mid_channels (Any): Description.
-            kan_type (Any): Description.
-        """
         super().__init__()
         if not mid_channels:
             mid_channels = out_channels
@@ -35,25 +27,6 @@ class DoubleConv(nn.Module):
         self.out_channels = out_channels
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for DoubleConv.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.double_conv(x)
 
 
@@ -61,38 +34,12 @@ class Down(nn.Module):
     """Downscaling with maxpool then double conv"""
 
     def __init__(self, in_channels, out_channels, kan_type=None):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            out_channels (Any): Description.
-            kan_type (Any): Description.
-        """
         super().__init__()
         self.maxpool_conv = nn.Sequential(
             nn.MaxPool2d(2), DoubleConv(in_channels, out_channels, kan_type=kan_type)
         )
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for Down.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.maxpool_conv(x)
 
 
@@ -100,14 +47,6 @@ class Up(nn.Module):
     """Upscaling then double conv"""
 
     def __init__(self, in_channels, out_channels, mid_channels=None, bilinear=True):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            out_channels (Any): Description.
-            mid_channels (Any): Description.
-            bilinear (Any): Description.
-        """
         super().__init__()
 
         # if bilinear, use the normal convolutions to reduce the number of channels
@@ -119,27 +58,6 @@ class Up(nn.Module):
             self.conv = DoubleConv(in_channels, out_channels, mid_channels)
 
     def forward(self, x1, x2):
-        """forward.
-
-        Args:
-            x1 (Any): Description.
-            x2 (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for Up.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x1 (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            x2 (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x1 = self.up(x1)
         # input is CHW
         diffY = x2.size()[2] - x1.size()[2]
@@ -155,35 +73,10 @@ class OutConv(nn.Module):
     """OutConv class."""
 
     def __init__(self, in_channels, out_channels):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            out_channels (Any): Description.
-        """
         super().__init__()
         self.conv = nn.Sequential(nn.Conv2d(in_channels, out_channels, kernel_size=1), nn.Tanh())
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for OutConv.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.conv(x)
 
 
@@ -191,12 +84,6 @@ class KANBottleneck(nn.Module):
     """KAN Layer for Semantic Reasoning (High complexity, Low resolution)"""
 
     def __init__(self, in_channels, out_channels):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            out_channels (Any): Description.
-        """
         super().__init__()
         # KAN is applied only here to learn non-linear semantic manifolds
         self.kan = FastKANConvLayer(
@@ -205,25 +92,6 @@ class KANBottleneck(nn.Module):
         self.norm = nn.LayerNorm([out_channels, 16, 16])  # Assuming ~16x16 bottleneck
 
     def forward(self, x):
-        """forward.
-
-        Args:
-            x (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for KANBottleneck.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.kan(x)
 
 
@@ -231,13 +99,6 @@ class KANU_Net(nn.Module):
     """KANU_Net class."""
 
     def __init__(self, in_channels=1, out_channels=1, bilinear=False):
-        """__init__.
-
-        Args:
-            in_channels (Any): Description.
-            out_channels (Any): Description.
-            bilinear (Any): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -270,29 +131,6 @@ class KANU_Net(nn.Module):
 
     def forward(self, x, encode_only=False, layers=None):
         # Encoder with skip connections
-        """forward.
-
-        Args:
-            x (Any): Description.
-            encode_only (Any): Description.
-            layers (Any): Description.
-        Returns:
-            Any: Description.
-
-        forward method for KANU_Net.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            encode_only (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-            layers (torch.Tensor, shape (B, C, H, W) [inferred]): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor with shape matching the operation.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         x1 = self.inc(x)
         x2 = self.down1(x1)
         x3 = self.down2(x2)

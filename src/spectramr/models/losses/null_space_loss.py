@@ -38,7 +38,7 @@ def _to_complex_image(x: torch.Tensor) -> torch.Tensor:
     return torch.complex(x, torch.zeros_like(x))
 
 
-@register_loss("null_space_content", aliases=["unobserved_line_loss"], domain="kspace")
+@register_loss("null_space_content", domain="kspace")
 class NullSpaceContentLoss(nn.Module):
     """Supervised penalty on invented content in the unobserved k-space bins.
 
@@ -113,6 +113,8 @@ class NullSpaceContentLoss(nn.Module):
         k_pred = self._to_kspace(pred)
         k_target = self._to_kspace(target)
         m = mask.real if torch.is_complex(mask) else mask
+        if m.dim() == 3:
+            m = m[:, None]  # [B, H, W]: the leading axis is the batch, not a coil
         # Cast the OPERAND, not the result: torch refuses `1.0 - m` outright on a bool
         # tensor, and bool is what the loader delivers, so casting afterwards never got
         # the chance to run (#2253). `~m` is not a substitute -- the complement is used
@@ -120,6 +122,8 @@ class NullSpaceContentLoss(nn.Module):
         weight_dtype = k_pred.real.dtype if torch.is_complex(k_pred) else k_pred.dtype
         null = 1.0 - m.to(weight_dtype)
         if acquired is not None:
+            if acquired.dim() == 3:
+                acquired = acquired[:, None]  # [B, H, W] -> [B, 1, H, W], as for the mask
             # Bins the scanner never wrote are zero in the target; nothing zeroes the prediction
             # there, so content written on them is left to the whole-plane terms (complex_l1,
             # frequency_weighted_l1_kspace) and the null-band metrics, not to this mean.

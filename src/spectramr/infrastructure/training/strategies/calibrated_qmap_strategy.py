@@ -2,9 +2,9 @@
 
 ``bloch_parameter_bottleneck`` predicts (rho, T1, T2) from the co-registered triplet; each
 series is rendered with its own header protocol (``tse_forward``) and compared with the
-acquired series. ``gain_mode: calibrated`` fixes the per-series gain ratios measured by the
-series-gain gate and learns one global scale; ``projected`` fits a gain per image instead,
-the image-domain control.
+acquired series. ``training.calibrated_qmap.gain_mode: calibrated`` fixes the per-series gain
+ratios measured by the series-gain gate and learns one global scale; ``projected`` fits a
+gain per image instead, the image-domain control.
 """
 
 from __future__ import annotations
@@ -13,46 +13,46 @@ import math
 from typing import Any, ClassVar
 
 import torch
-import torch.nn as nn
 
+from spectramr.core.quantile import robust_quantile
 from spectramr.data.batch_types import read_batch_field
-from spectramr.infrastructure.distributed.distributed_training import RankUtility
 from spectramr.infrastructure.distributed.owned_modules import OWNED_CALL, OWNED_PARAM_GROUP
 from spectramr.infrastructure.physics.tse_forward import tse_signal
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
-from spectramr.infrastructure.training.strategies.owned_param_groups import add_owned_param_group
+from spectramr.infrastructure.training.strategies.calibrated_qmap_steps import (
+    _SIGNAL_FLOOR,
+    CONTRASTS,
+    calibrated_qmap_losses,
+    configure_calibrated_qmap,
+)
+from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
+    validation_prepared_input,
+)
 from spectramr.infrastructure.training.strategies.qmap_availability import (
     CONTRAST_KEYS,
-    draw_availability,
     read_series_protocol,
     unroll_protocol,
-    validate_contrast_dropout,
-)
-from spectramr.infrastructure.training.strategies.qmap_conformal import SubjectResiduals
-from spectramr.infrastructure.training.strategies.qmap_gauge_prior import (
-    gain_ratio_penalty,
-    gain_ratio_penalty_from_gains,
-    parse_gain_ratio_prior,
 )
 from spectramr.infrastructure.training.strategies.qmap_heldout import heldout_pass
 from spectramr.infrastructure.training.strategies.qmap_rep_split import (
-    power_projected_gains,
-    repetition_loss,
     repetition_risk,
 )
 from spectramr.infrastructure.training.strategies.qmap_scores import (
     coefficient_of_variation,
     white_matter_medians,
 )
-from spectramr.models.losses.registry import create_loss
-
-CONTRASTS = ("T1", "T2", "FLAIR")
-_SIGNAL_FLOOR = 3.0  # noise units: a voxel above 3 sigma carries signal
+from spectramr.models.capabilities import StrategyCapabilities
 
 
 class CalibratedQMapStrategy(BaseTrainingStrategy):
     # parallel_compat: The global gain is a bare group on opt_g, and every training step renders
     # through generator.render_triplet / predict_parameters, outside the wrapped forward.
+
+    capabilities = StrategyCapabilities(paradigm="calibrated_qmap")
+    inference_requires: ClassVar[str | None] = (
+        "It renders each contrast from predicted tissue maps with the batch's "
+        "acquisition protocol and subject ids, which a bare input file does not carry."
+    )
     parallel_compat = frozenset({"replicated"})
 
     @classmethod
@@ -63,61 +63,23 @@ class CalibratedQMapStrategy(BaseTrainingStrategy):
     #: The target is the acquired T1/T2/FLAIR triplet this strategy renders, not the
     #: model's 1-channel output.
     renders_target_series: ClassVar[bool] = True
-    #: The model_kwargs keys this strategy reads (not the model); the advisory skips them.
-    reads_model_kwargs: ClassVar[frozenset[str]] = frozenset(
-        {"gain_mode", "series_gain", "contrast_dropout", "gain_ratio_prior"}
-    )
+    #: Reads no model_kwargs: its gain model is training.calibrated_qmap.
+    reads_model_kwargs: ClassVar[frozenset[str]] = frozenset()
+    routed_loss_kwargs: ClassVar[frozenset[str]] = frozenset({"calibrated_gain_bloch"})
     #: Owns its objective (render loss + gauge prior): an empty built stack is by design.
     inline_losses: ClassVar[frozenset[str] | None] = frozenset({"calibrated_gain_bloch"})
     folds_image_losses: ClassVar[bool | None] = False
+    #: gain_mode is read from the arm's calibrated_qmap block, so a list entry cannot set it.
+    fixed_loss_kwargs: ClassVar[dict[str, dict[str, Any]]] = {
+        "calibrated_gain_bloch": {"gain_mode": "training.calibrated_qmap.gain_mode"}
+    }
 
     def __init__(self, env: Any = None, **kwargs: Any) -> None:
         super().__init__(env=env, **kwargs)
         self._configure_calibrated_qmap()
 
     def _configure_calibrated_qmap(self) -> None:
-        mk = dict(self.config.model.model_kwargs or {})
-        mode = mk.get("gain_mode")
-        if mode not in ("calibrated", "projected"):
-            raise ValueError(
-                f"model_kwargs.gain_mode={mode!r}; expected 'calibrated' or 'projected'"
-            )
-        self._loss = create_loss("calibrated_gain_bloch", gain_mode=mode)
-        self._dropout = validate_contrast_dropout(mk.get("contrast_dropout", 0.0))
-        self._gauge_prior = parse_gain_ratio_prior(mk.get("gain_ratio_prior"))
-        self._residuals = SubjectResiduals()
-        if self._gauge_prior is not None and mode != "projected":  # calibrated fixes the ratios
-            raise ValueError("model_kwargs.gain_ratio_prior applies to gain_mode='projected'")
-        self._gains: torch.Tensor | None = None
-        self._log_global_gain: nn.Parameter | None = None
-        self._gain_initialised = False
-        self._protocol: list[dict[str, float]] | None = None
-        self._wm: dict[str, list[tuple[float, float]]] = {}
-        if mode != "calibrated":
-            return
-        if RankUtility.get_world_size() > 1:
-            # The global gain is a bare parameter outside the wrapped generator, so DDP and
-            # FSDP never reduce its gradient and each rank would learn a different scale.
-            raise ValueError(
-                "gain_mode='calibrated' is single-process: its global gain is not synchronised "
-                "across ranks. Use gain_mode='projected' or run on one process."
-            )
-        gains = dict(mk.get("series_gain") or {})
-        if set(gains) != set(CONTRASTS):
-            raise ValueError(f"model_kwargs.series_gain must name {CONTRASTS}, got {sorted(gains)}")
-        if any(float(v) <= 0 for v in gains.values()):
-            raise ValueError("model_kwargs.series_gain values must be > 0")
-        self._gains = torch.tensor([float(gains[c]) for c in CONTRASTS], device=self.device)
-        # The gate fixes gain ratios; apparent PD is bounded to [0, 1] while the images
-        # are in noise units, so one global scale is learned (the gauge PD keeps anyway).
-        # Set from the first batch's data scale; decay would pull it back towards 1.
-        self._log_global_gain = nn.Parameter(torch.zeros((), device=self.device))
-        add_owned_param_group(
-            self,
-            self.env.opt_g,
-            {"params": [self._log_global_gain], "name": "global_gain", "weight_decay": 0.0},
-            owner="its global gain",
-        )
+        return configure_calibrated_qmap(self)
 
     @staticmethod
     def _rows(x: torch.Tensor) -> torch.Tensor:
@@ -130,18 +92,21 @@ class CalibratedQMapStrategy(BaseTrainingStrategy):
         return x.float()
 
     def _series_protocol(self, batch: Any) -> list[dict[str, float]]:
-        """Host-side protocol per series, read once; the dataset refuses mixed protocols."""
-        if self._protocol is None:
-            self._protocol = read_series_protocol(batch)
-        return self._protocol
+        """Host-side protocol per series, checked on every call in both phases.
 
-    def _require_same_protocol(self, batch: Any) -> None:
-        """Validation renders with the cached train protocol, so a differing split must raise."""
-        if self._protocol is not None and read_series_protocol(batch) != self._protocol:
-            raise ValueError(  # rendering it with the training protocol would corrupt val_psnr
-                f"the validation batch's acquisition protocol differs from training's: "
-                f"{read_series_protocol(batch)} vs {self._protocol}"
+        The first protocol seen is the one the maps are fitted under; a later batch that differs
+        (a validation split, or a mixed training cohort) would be rendered with it and corrupt
+        the loss or val_psnr, so it raises.
+        """
+        protocol = read_series_protocol(batch)
+        if self._protocol is None:
+            self._protocol = protocol
+        elif protocol != self._protocol:
+            raise ValueError(
+                f"the batch's acquisition protocol differs from training's: "
+                f"{protocol} vs {self._protocol}"
             )
+        return self._protocol
 
     def _render(
         self, x: torch.Tensor, batch: Any, available: torch.Tensor | None = None
@@ -201,45 +166,7 @@ class CalibratedQMapStrategy(BaseTrainingStrategy):
         return [y[:, k : k + 1] > _SIGNAL_FLOOR for k in range(len(CONTRASTS))]
 
     def _compute_losses_impl(self, input_batch, target_batch, epoch, **kwargs) -> dict:
-        x, y = self._rows(input_batch), self._rows(target_batch)
-        # Hidden series are still supervised: the loss below covers all three.
-        available = draw_availability(x.shape[0], self._dropout, x.device)
-        batch = kwargs.get("batch")
-        _, renders = self._render(x, batch, available)
-        noise_power = read_batch_field(batch, "noise_power")
-        # On a repetition split the target is one noisy repetition: masks come from the
-        # input and the loss is in the power domain, which is unbiased for A^2 (#2976).
-        masks = self._signal_masks(x if noise_power is not None else y)
-        if self._gains is not None and not self._gain_initialised:
-            self._initialise_gain(renders[0], y[:, :1], masks[0])
-        if noise_power is not None:
-            total = sum(
-                repetition_loss(
-                    r,
-                    x[:, k : k + 1],
-                    y[:, k : k + 1],
-                    noise_power[:, k],
-                    gain2=None if self._gains is None else self._gain(k) ** 2,
-                    signal_floor=_SIGNAL_FLOOR,
-                )
-                for k, r in enumerate(renders)
-            )
-        else:
-            total = sum(
-                self._loss(
-                    None,
-                    y[:, k : k + 1],
-                    context={"render": r, "mask": masks[k], "gain": self._gain(k)},
-                )
-                for k, r in enumerate(renders)
-            )
-        if self._gauge_prior is not None and noise_power is not None:  # input-fitted gains
-            gains = power_projected_gains(renders, x, noise_power, signal_floor=_SIGNAL_FLOOR)
-            total = total + gain_ratio_penalty_from_gains(gains, self._gauge_prior)
-        elif self._gauge_prior is not None:  # closes the two gain directions (qmap_gauge_prior)
-            ys = [y[:, k : k + 1] for k in range(len(CONTRASTS))]
-            total = total + gain_ratio_penalty(renders, ys, masks, self._gauge_prior)
-        return {"g_total_loss": total}
+        return calibrated_qmap_losses(self, input_batch, target_batch, epoch, **kwargs)
 
     def load_strategy_state_dict(
         self, state: dict[str, Any] | None, *, load_optimizer: bool = True
@@ -273,8 +200,7 @@ class CalibratedQMapStrategy(BaseTrainingStrategy):
     @torch.no_grad()
     def validation_step(self, input_batch, target_batch, batch_data: Any = None, **kwargs) -> dict:
         self.env.generator.eval()
-        self._require_same_protocol(batch_data)
-        x, y = self._rows(input_batch), self._rows(target_batch)
+        x, y = self._rows(validation_prepared_input(self, input_batch)), self._rows(target_batch)
         maps, renders = self._render(x, batch_data)
         masks = self._signal_masks(y)
         psnr = torch.stack(
@@ -325,8 +251,8 @@ class CalibratedQMapStrategy(BaseTrainingStrategy):
             per_subject = torch.stack(
                 [torch.quantile(torch.tensor(v), 0.5, dim=0) for v in self._wm.values()]
             )
-            out["val_median_t1_wm"] = float(torch.quantile(per_subject[:, 0], 0.5))
-            out["val_median_t2_wm"] = float(torch.quantile(per_subject[:, 1], 0.5))
+            out["val_median_t1_wm"] = float(robust_quantile(per_subject[:, 0], 0.5))
+            out["val_median_t2_wm"] = float(robust_quantile(per_subject[:, 1], 0.5))
             out["val_cv_t1_wm"] = float(coefficient_of_variation(per_subject[:, 0]))
             out["val_cv_t2_wm"] = float(coefficient_of_variation(per_subject[:, 1]))
         # Subject-level conformal intervals of the prior-gain synthesis (qmap_conformal).

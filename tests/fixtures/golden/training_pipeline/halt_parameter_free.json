@@ -1,0 +1,105 @@
+{
+ "final_weights": {
+  "proj.bias": {
+   "abs_sum": 0.8300079107284546,
+   "dtype": "torch.float32",
+   "ramp_sum": -0.8300079107284546,
+   "shape": [
+    1
+   ],
+   "sq_sum": 0.6889131318718142,
+   "sum": 0.8300079107284546
+  },
+  "proj.weight": {
+   "abs_sum": 0.7645385265350342,
+   "dtype": "torch.float32",
+   "ramp_sum": -0.7645385265350342,
+   "shape": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "sq_sum": 0.5845191585563612,
+   "sum": 0.7645385265350342
+  }
+ },
+ "result": {
+  "error": "planted parameter-free",
+  "error_type": "ValueError",
+  "success": false
+ },
+ "run": {
+  "checkpoints": {},
+  "files": [
+   "provenance.json",
+   "provenance_run_<RUNID>.json",
+   "resolved_config.json",
+   "resolved_config_run_<RUNID>.json",
+   "run_summary.json"
+  ],
+  "final_metrics": null,
+  "run_summary": {
+   "best_weights_restored": null,
+   "error": "planted parameter-free",
+   "error_type": "ValueError",
+   "final_loss": null,
+   "success": false,
+   "validation_events": null
+  },
+  "run_summary_keys": [
+   "author",
+   "best_metrics",
+   "best_weights_restored",
+   "checkpoints",
+   "config_sha256",
+   "cpu_profile",
+   "duration",
+   "duration_sec",
+   "effective_batch",
+   "ended_at",
+   "error",
+   "error_type",
+   "final_loss",
+   "git",
+   "hardware",
+   "host",
+   "iterations_per_sec",
+   "launch",
+   "loader_wait",
+   "model_params",
+   "model_type",
+   "output_dir",
+   "run_id",
+   "run_name",
+   "seed",
+   "seeds",
+   "slurm",
+   "started_at",
+   "strategy_class",
+   "success",
+   "train_iterations_per_sec",
+   "transform_chain",
+   "validation_events",
+   "validation_events_with_finite_metric"
+  ],
+  "training_rows": [],
+  "validation_rows": []
+ },
+ "trace": [
+  "seed_libraries(seed=42,rank=0,phase=init):enter",
+  "seed_libraries:exit rng=8bbe1ffa5a",
+  "validate_config_health:enter rng=8bbe1ffa5a",
+  "validate_config_health:exit rng=8bbe1ffa5a",
+  "strict_audit_refusal:enter",
+  "strict_audit_refusal:exit",
+  "build_container:enter",
+  "build_container:exit",
+  "director.build_environment",
+  "create_strategy:enter rng=4bcbf74bca",
+  "create_strategy:exit rng=4bcbf74bca",
+  "peek_validation_twin:enter rng=4bcbf74bca",
+  "peek_validation_twin:exit rng=4bcbf74bca",
+  "require_parameter_free_run:enter"
+ ]
+}

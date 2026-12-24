@@ -57,13 +57,6 @@ class FourierLayer(nn.Module):
         out_channels: int,
         modes: int = 12,
     ) -> None:
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            modes (int): Description.
-        """
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -126,12 +119,6 @@ class QuantizedLinear(nn.Module):
         in_features: int,
         out_features: int,
     ) -> None:
-        """__init__.
-
-        Args:
-            in_features (int): Description.
-            out_features (int): Description.
-        """
         super().__init__()
 
         self.weight = nn.Parameter(torch.randn(out_features, in_features) * 0.02)
@@ -151,20 +138,7 @@ class QuantizedLinear(nn.Module):
         return x + (x_dequant - x).detach()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward with quantized weights.
-
-        forward method for QuantizedLinear.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward with quantized weights."""
         w_quant = self.quantize(self.weight)
         return F.linear(x, w_quant, self.bias)
 
@@ -191,7 +165,8 @@ class QFNO(nn.Module):
         hidden_channels: int = 32,
         num_layers: int = 4,
         modes: int = 12,
-        **kwargs,
+        modes1: int | None = None,
+        modes2: int | None = None,
     ) -> None:
         super().__init__()
         if out_channels is None:
@@ -199,11 +174,8 @@ class QFNO(nn.Module):
         self.in_channels = in_channels
         self.out_channels = out_channels
 
-        # Accept config overrides from model_kwargs
-        hidden_channels = kwargs.get("width", hidden_channels)
-        num_layers = kwargs.get("num_layers", num_layers)
-        modes1 = kwargs.get("modes1", modes)
-        modes2 = kwargs.get("modes2", modes)
+        modes1 = modes if modes1 is None else modes1
+        modes2 = modes if modes2 is None else modes2
         modes = min(modes1, modes2)  # Use minimum for square FourierLayer
 
         # Input projection (quantized)

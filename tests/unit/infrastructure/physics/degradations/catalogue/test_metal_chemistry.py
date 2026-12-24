@@ -14,7 +14,6 @@ from spectramr.infrastructure.physics.degradations import (
     Realisation,
     apply_degradation,
 )
-from spectramr.infrastructure.physics.degradations._common import readout_offset_px
 from spectramr.infrastructure.physics.degradations.blocks.volume_warp import warp_volume
 from spectramr.infrastructure.physics.degradations.catalogue.metal_chemistry import (
     dipole_offset_hz,
@@ -23,6 +22,10 @@ from spectramr.infrastructure.physics.degradations.catalogue.metal_chemistry imp
     sphere_centre_index,
     sphere_z0_mm,
 )
+from spectramr.infrastructure.physics.degradations.catalogue.motion_timing import (
+    run_as_volume,
+)
+from spectramr.infrastructure.physics.digital_twin.image_geometry import readout_offset_px
 from spectramr.infrastructure.physics.scanner_presets import FASTMRI_3T
 from spectramr.infrastructure.physics.scanner_profile import Sequence
 
@@ -234,10 +237,11 @@ def test_negative_susceptibility_flips_the_dipole():
 
 
 def test_one_slice_stack_is_the_slice_2d_acquisition():
+    """In the torch volume kernel; the 2-D registry kernel is spectramr_io with its own draws."""
     x = phantom(None)
     g = AcquisitionGeometry(mode=M.MULTISLICE_2D, voxel_mm=VOXEL_ISO)
     for gre in (False, True):
-        two_d = apply_degradation(NAME, x, 0.7, seed=2, gradient_echo=gre)
+        two_d = run_as_volume(metal_artifact_volume, x, 0.7, 2, VOXEL_ISO, gradient_echo=gre)
         stack = apply_degradation(NAME, x.unsqueeze(2), 0.7, seed=2, geometry=g, gradient_echo=gre)
         torch.testing.assert_close(stack.squeeze(2), two_d, rtol=0, atol=0)
     assert not torch.equal(

@@ -4,8 +4,5 @@ src/spectramr/infrastructure/builders/leaf/model_builders.py::DecoderBuilder.__i
 src/spectramr/infrastructure/builders/leaf/model_builders.py::DiscriminatorBuilder.__init__('config', 'device')
 src/spectramr/infrastructure/builders/leaf/model_builders.py::EncoderBuilder.__init__('config', 'device')
 src/spectramr/infrastructure/builders/leaf/model_builders.py::GeneratorBuilder.__init__('config', 'device')
-src/spectramr/infrastructure/builders/leaf/physics_builders.py::MaskBuilder.__init__('config', 'device')
-src/spectramr/infrastructure/training/builders/infrastructure_builder.py::InfrastructureBuilder.__init__('config', 'device')
 src/spectramr/infrastructure/training/builders/loss_builder.py::LossBuilder.__init__('config', 'device')
 src/spectramr/infrastructure/training/builders/model_builder.py::ModelBuilder.__init__('config', 'device')
-src/spectramr/infrastructure/training/builders/physics_builder.py::PhysicsBuilder.__init__('config', 'device')

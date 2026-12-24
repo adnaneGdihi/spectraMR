@@ -17,9 +17,7 @@ import torch
 from spectramr.infrastructure.training.strategies.dispersion_bloch_ae_strategy import (
     compute_dispersion_bloch_ae_loss,
 )
-from spectramr.infrastructure.training.strategies.hypernetwork_strategy import (
-    compute_lcah_loss,
-)
+from spectramr.infrastructure.training.strategies.hypernetwork_loss import compute_lcah_loss
 from spectramr.models.encoders.lcah_encoder import LCAHEncoder
 from spectramr.models.losses.dispersion_monotonicity_loss import DispersionMonotonicity
 from spectramr.models.losses.image.multifield_data_consistency import (
@@ -99,7 +97,7 @@ class TestComputeDispersionBlochAELoss:
         torch.manual_seed(0)
         return DispersionBlochAutoencoder(
             fields_present=FIVE_FIELDS,
-            n_pools=1,
+            num_pools=1,
             hidden_channels=8,
             depth=2,
             repetition_times_s=(0.5,) * len(FIVE_FIELDS),

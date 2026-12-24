@@ -46,9 +46,12 @@ import pytest
 import yaml
 
 import spectramr.pipelines.infer as infer_mod
-import spectramr.pipelines.train as train_mod
+import spectramr.pipelines.training as train_mod
+from spectramr.pipelines.training.pipeline import bootstrap_phase
+from spectramr.pipelines.training.pipeline import seeding
 from spectramr.config.settings import TrainingSettings
 from spectramr.domain.exceptions import WorkflowNotImplementedError
+from tests.fixtures.pipeline_source import pipeline_source
 
 # A STUB regime: the framework has no forward operator/losses/strategy for it,
 # so every pipeline must refuse it. See WORKFLOW_PROFILES.
@@ -63,8 +66,8 @@ def _config_dict(regime: str) -> dict[str, Any]:
         "config_version": "1.0",
         "model": {"model_type": "unet"},
         "data": {"dataset_type": "synthetic", "data_path": "/nonexistent"},
-        "optimization": {"learning_rate": 1e-4},
-        "logging": {"run_name": "maturity_gate_wiring"},
+        "optimization": {"optimizer": {"learning_rate": 1e-4}},
+        "logging": {"identity": {"run": "maturity_gate_wiring"}},
         "workflow": {"regime": regime, "task": "reconstruction"},
     }
 
@@ -88,7 +91,7 @@ def _code(fn: Any) -> str:
     stripped (quote-aware parsing is not worth it here); the behavioural tests
     below are the real backstop.
     """
-    src = inspect.getsource(fn)
+    src = pipeline_source() if fn is train_mod.run_training_pipeline else inspect.getsource(fn)
     return "\n".join(
         line for line in src.splitlines() if not line.lstrip().startswith("#")
     )
@@ -181,8 +184,8 @@ def test_gate_fires_before_health_check_and_container_build(
     def _container_boom(*args: Any, **kwargs: Any) -> Any:
         raise _SentinelError("bootstrap.build_container was reached")
 
-    monkeypatch.setattr(train_mod, "validate_config_health", _health_boom)
-    monkeypatch.setattr(train_mod.bootstrap, "build_container", _container_boom)
+    monkeypatch.setattr(seeding, "validate_config_health", _health_boom)
+    monkeypatch.setattr(bootstrap_phase.bootstrap, "build_container", _container_boom)
 
     with pytest.raises(WorkflowNotImplementedError):
         train_mod.run_training_pipeline(_settings(_STUB_REGIME), device="cpu")
@@ -203,7 +206,7 @@ def test_health_check_sentinel_is_reached_when_the_gate_allows(
     def _health_boom(config: Any) -> Any:
         raise _SentinelError("validate_config_health was reached")
 
-    monkeypatch.setattr(train_mod, "validate_config_health", _health_boom)
+    monkeypatch.setattr(seeding, "validate_config_health", _health_boom)
 
     with pytest.raises(_SentinelError):
         train_mod.run_training_pipeline(_settings(_LIVE_REGIME), device="cpu")

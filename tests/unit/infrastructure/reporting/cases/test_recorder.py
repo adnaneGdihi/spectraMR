@@ -214,16 +214,13 @@ def _recorder_with_one_case():
 
 
 def test_a_crash_mid_write_leaves_no_case_npz_at_the_final_path(tmp_path, monkeypatch):
-    """The exact #1685 shape: a partial archive must not claim the real name."""
+    """The exact #1685 shape: a failed archive write must not publish the index."""
     import spectramr.infrastructure.reporting.cases.recorder as mod
 
-    real = mod.np.savez_compressed
-
-    def _truncating(path, **arrays):
-        real(path, **arrays)  # a complete file, but at the tmp name
+    def _failing(path, arrays, **kw):
         raise OSError("disk full")
 
-    monkeypatch.setattr(mod.np, "savez_compressed", _truncating)
+    monkeypatch.setattr(mod.WRITER, "write_arrays", _failing)
     with pytest.raises(OSError):
         _recorder_with_one_case().write(tmp_path)
 
@@ -232,29 +229,21 @@ def test_a_crash_mid_write_leaves_no_case_npz_at_the_final_path(tmp_path, monkey
     assert not (out / "cases_index.json").exists()
 
 
-def test_the_temp_name_keeps_the_npz_extension(tmp_path, monkeypatch):
-    """``savez`` APPENDS ``.npz`` to any name lacking it.
-
-    So ``case_0.npz.tmp`` lands on disk as ``case_0.npz.tmp.npz`` and the
-    rename misses it -- a rename that fails while the final path stays empty.
-    The suffix must sit before the extension. Pinned on the path numpy is
-    actually handed, because that is the value the trap acts on.
-    """
+@pytest.mark.differential
+def test_the_case_archive_reads_back_as_savez_compressed_wrote_it(tmp_path, monkeypatch):
     import spectramr.infrastructure.reporting.cases.recorder as mod
 
     seen = []
-    real = mod.np.savez_compressed
-
-    def _spy(path, **arrays):
-        seen.append(str(path))
-        return real(path, **arrays)
-
-    monkeypatch.setattr(mod.np, "savez_compressed", _spy)
-    _recorder_with_one_case().write(tmp_path)
-
-    assert seen and all(p.endswith(".npz") for p in seen), seen
-    assert all(p != str(tmp_path / "report_cases" / "case_0.npz") for p in seen), seen
-    assert (tmp_path / "report_cases" / "case_0.npz").exists()
+    real = mod.WRITER.write_arrays
+    monkeypatch.setattr(
+        mod.WRITER, "write_arrays", lambda p, a, **kw: (seen.append(dict(a)), real(p, a, **kw))
+    )
+    out = _recorder_with_one_case().write(tmp_path)
+    np.savez_compressed(tmp_path / "old.npz", **seen[0])
+    got, want = np.load(out / "case_0.npz"), np.load(tmp_path / "old.npz")
+    assert list(got) == list(want)
+    for k in want:
+        assert got[k].dtype == want[k].dtype and got[k].tobytes() == want[k].tobytes()
 
 
 def test_no_temp_artifacts_survive_a_successful_write(tmp_path):

@@ -113,7 +113,6 @@ def _normalised_mutual_information(
 
 @register_metric(
     "ccsa",
-    aliases=["cross_contrast_structural_agreement"],
     requires_reference=False,
     needs=("sibling_contrasts",),
 )
@@ -151,9 +150,7 @@ class CrossContrastStructuralAgreement:
     def name(self) -> str:
         return "ccsa"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(
         self,
@@ -200,7 +197,6 @@ class CrossContrastStructuralAgreement:
 
 @register_metric(
     "brc",
-    aliases=["bloch_resynthesis_consistency"],
     requires_reference=False,
     needs=("acq_params",),
 )
@@ -244,9 +240,7 @@ class BlochReSynthesisConsistency:
     def name(self) -> str:
         return "brc"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     # --- qmap resolution ---------------------------------------------------
     def _resolve_qmaps(
@@ -259,7 +253,7 @@ class BlochReSynthesisConsistency:
             t1 = torch.as_tensor(qmaps["t1"]).float()
             t2 = torch.as_tensor(qmaps["t2"]).float()
             pd = torch.as_tensor(qmaps["pd"]).float()
-            return tuple(self._to_bchw(m) for m in (t1, t2, pd))  # type: ignore[return-value]
+            return tuple(self._to_bchw(m) for m in (t1, t2, pd))
 
         pred = prediction.float() if not prediction.is_complex() else prediction.abs().float()
         if pred.dim() == 2:
@@ -339,7 +333,6 @@ class BlochReSynthesisConsistency:
 
 @register_metric(
     "ncpd",
-    aliases=["normative_cross_patient_deviation"],
     requires_reference=False,
     needs=("encoder",),
 )
@@ -376,9 +369,7 @@ class NormativeCrossPatientDeviation:
     def name(self) -> str:
         return "ncpd"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(
         self,
@@ -409,7 +400,7 @@ class NormativeCrossPatientDeviation:
 
         img = _as_bchw_magnitude(prediction)
         try:
-            phi = encoder(img)
+            phi = encoder(img)  # type: ignore[misc]
         except Exception:
             return float("nan")
         phi = torch.as_tensor(phi).float()
@@ -439,7 +430,6 @@ class NormativeCrossPatientDeviation:
 
 @register_metric(
     "ccpr",
-    aliases=["conditional_cross_contrast_predictive_residual"],
     requires_reference=False,
     # Declares the trained predictor g_psi it truly needs (docstring below), not
     # just the siblings. prior_model is un-providable by the sim2rank engine, so
@@ -477,9 +467,7 @@ class ConditionalCrossContrastPredictiveResidual:
     def name(self) -> str:
         return "ccpr"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
     def __call__(
         self,

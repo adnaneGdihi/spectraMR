@@ -141,3 +141,17 @@ def test_get_device_dtype_info_summarises_model() -> None:
     assert {"devices", "dtypes", "primary_device", "primary_dtype"} <= info.keys()
     assert info["primary_device"].startswith("cpu")
     assert "float32" in info["primary_dtype"] or "float" in info["primary_dtype"]
+
+
+def test_get_device_resolves_through_the_compute_device_ssot(monkeypatch) -> None:
+    """A non-heavy utility query: the accelerator when there is one, else CPU, never a raise."""
+    import torch
+
+    from spectramr.shared.utils.device_utils import get_device
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: False, raising=False)
+    monkeypatch.delenv("FORCE_CPU", raising=False)
+    assert get_device().type == "cpu"
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    assert get_device().type == "cuda"

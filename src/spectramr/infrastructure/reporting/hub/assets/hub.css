@@ -1,0 +1,85 @@
+/* Hub additions on top of the shared dashboard stylesheet (tokens from theme.py).
+   One bold element (the campaign strip); everything else stays quiet. */
+main{font-variant-numeric:tabular-nums}
+
+/* Filter bar: a rule, not a card. */
+.x-bar{position:sticky;top:49px;z-index:4;display:flex;flex-wrap:wrap;align-items:center;gap:8px 22px;
+  padding:10px 0;margin:0 0 28px;background:var(--page);border-bottom:1px solid var(--rule-strong);font-size:13px}
+.x-bar label,.x-ctl label{display:inline-flex;align-items:center;gap:6px;color:var(--ink-2)}
+.x-camps{position:relative}
+.x-camps summary,.x-ctl summary{cursor:pointer;color:var(--ink-2)}
+.x-camps>div{position:absolute;top:26px;left:0;z-index:6;display:flex;flex-direction:column;gap:4px;
+  max-height:60vh;overflow:auto;padding:10px 12px;background:var(--surface);border:1px solid var(--rule-strong);
+  border-radius:6px;min-width:340px}
+.x-camps button,.x-chips button,.x-more{font:500 12.5px var(--sans);color:var(--ink-2);background:none;
+  border:1px solid var(--rule-strong);border-radius:4px;padding:3px 10px;cursor:pointer;margin-right:6px}
+.x-camps button:hover,.x-chips button:hover,.x-more:hover{border-color:var(--ink);color:var(--ink)}
+.x-chips{display:flex;flex-wrap:wrap;gap:6px;width:100%}
+select,input[type=search]{font:13px var(--sans);color:var(--ink);background:var(--surface);
+  border:1px solid var(--rule-strong);border-radius:4px;padding:3px 6px;max-width:420px}
+.x-ctl{display:flex;flex-wrap:wrap;align-items:center;gap:8px 22px;margin:0 0 12px;font-size:13px}
+.x-ctl details{position:relative}
+.x-grid{position:absolute;z-index:6;display:grid;grid-template-columns:repeat(2,minmax(220px,1fr));gap:3px 14px;
+  padding:10px 12px;background:var(--surface);border:1px solid var(--rule-strong);border-radius:6px;
+  max-height:50vh;overflow:auto;font-size:12px}
+.x-more{margin:8px 0 18px}
+
+/* Campaign strip: each campaign is a 1-D sampling mask, one line per run. */
+.x-strip{margin:4px 0 8px}
+.x-strip-row{display:grid;grid-template-columns:minmax(200px,300px) 1fr;align-items:center;gap:18px;
+  padding:2px 0;border-bottom:1px solid var(--rule)}
+.x-strip-name{text-align:right;line-height:1.25}
+.x-strip-name b{display:block;font-weight:600;font-size:13.5px;color:var(--ink);overflow-wrap:anywhere}
+.x-strip-name span{font-size:12px;color:var(--muted)}
+.x-strip-svg{display:block;max-width:100%;overflow:visible}
+.x-axis{stroke:var(--rule-strong);stroke-width:1}
+.x-ln rect{fill:transparent}
+.x-ln line{stroke-width:4;stroke-linecap:butt}
+.x-tested line{stroke:var(--ink)}
+.x-failed line{stroke:var(--bad)}
+.x-untested line{stroke:var(--rule-strong);stroke-dasharray:2 2}
+.x-missing circle{fill:none;stroke:var(--muted);stroke-width:1.2}
+.x-ln{cursor:pointer;outline:none}
+.x-ln:hover line,.x-ln:focus-visible line{stroke-width:7}
+.x-ln:focus-visible rect{fill:var(--accent-soft)}
+.x-picked.x-tested line{stroke:var(--accent)}
+.x-strip-key{max-width:78ch;margin:14px 0 28px;font-size:13px;color:var(--ink-2)}
+.x-summary{max-width:72ch;margin:0 0 18px;font:400 17px/1.55 var(--serif);color:var(--ink)}
+.x-empty{color:var(--ink-2)}
+
+/* Campaign and run pages. */
+.x-design td,.x-design th{white-space:nowrap;max-width:22ch;overflow:hidden;text-overflow:ellipsis}
+.x-design td:first-child{max-width:none}
+.tbl td.x-diff{background:var(--accent-soft);color:var(--ink);font-weight:600}
+.tbl tr.base td{border-top:1px solid var(--rule-strong)}
+.x-notes{margin:0 0 18px;max-width:78ch}
+.x-notes summary,.x-fam summary{cursor:pointer;color:var(--ink-2);padding:6px 0}
+.x-notes dt{margin-top:12px;font-weight:600}
+.x-notes dd{margin:4px 0 0;color:var(--ink-2)}
+.x-notes dd p,.x-run-facts p{margin:2px 0 6px}
+.x-facts{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px 28px;margin:12px 0 18px}
+.x-facts dt{font-size:12px;color:var(--muted)}
+.x-facts dd{margin:0;color:var(--ink);overflow-wrap:anywhere}
+.x-facts dd.bad{color:var(--bad)}
+.x-links a{margin-right:18px}
+.x-fam{border-top:1px solid var(--rule);padding:2px 0}
+.x-fam .gallery{margin:8px 0 16px}
+.x-reports{margin:0 0 18px;padding-left:18px}
+.x-reports li{margin:4px 0}
+#x-cp-figs figure img,#x-run-figs figure img{width:100%;height:auto}
+
+.x-sort{cursor:pointer;user-select:none}
+.x-sort:hover{color:var(--accent)}
+.tbl tr.x-flag td{background:var(--accent-soft)}
+.x-sl-img{display:flex;flex-wrap:wrap;gap:16px;margin-top:12px}
+.x-sl-img figure{flex:1 1 340px;max-width:640px}
+main .js-plotly-plot{width:100%}
+.x-err{white-space:pre-wrap;color:var(--bad);border:1px solid var(--bad);border-radius:4px;padding:8px 12px;font-size:12px}
+@media (max-width:860px){
+  .x-bar{position:static}
+  .x-camps>div{min-width:0;width:80vw}
+  .x-strip-row{grid-template-columns:1fr;gap:2px}
+  .x-strip-name{text-align:left}
+  .x-strip-svg{overflow-x:auto}
+}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}

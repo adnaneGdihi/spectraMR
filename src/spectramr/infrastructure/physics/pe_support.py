@@ -11,8 +11,7 @@ aliases distant pixels onto each other and pushes signal into the null space
 Two policies, one owner. ``band`` refuses a support with a gap. ``acs`` fits a
 non-band support on its contiguous run through the k-space centre and corrects
 by that run's fraction :math:`f_{\mathrm{ACS}}`; the leak that remains is
-:math:`O(\lVert\nabla\hat s\rVert/f_{\mathrm{ACS}})`, computed from the maps by
-:func:`map_leak_bound` rather than assumed small. Both the per-scan calibration
+:math:`O(\lVert\nabla\hat s\rVert/f_{\mathrm{ACS}})`. Both the per-scan calibration
 (:mod:`scan_coil_calibration`) and the per-batch sigma
 (:func:`~spectramr.infrastructure.physics.coil_noise_fit.sigma_from_kspace_batch`)
 read their support through this module.
@@ -29,13 +28,13 @@ from __future__ import annotations
 
 import torch
 
+from spectramr.infrastructure.physics.native_noise_fit import NonBandSupportError
+
 __all__ = [
     "VALID_SUPPORT_POLICIES",
-    "NonBandSupportError",
     "acs_band",
     "batch_fit_columns",
     "fit_support",
-    "map_leak_bound",
     "pe_band_fraction",
     "pe_support_of",
 ]
@@ -43,10 +42,6 @@ __all__ = [
 #: ``band`` refuses any support that is not one contiguous band; ``acs`` fits a
 #: non-band support on its central contiguous run and corrects by its fraction.
 VALID_SUPPORT_POLICIES: frozenset[str] = frozenset({"band", "acs"})
-
-
-class NonBandSupportError(ValueError):
-    """The sampled phase-encode columns do not form one contiguous band."""
 
 
 def _check_mask(support: torch.Tensor) -> None:
@@ -145,33 +140,6 @@ def fit_support(
     acs = torch.zeros_like(support)
     acs[first : last + 1] = True
     return acs, width / support.numel(), True
-
-
-def map_leak_bound(maps: torch.Tensor, fit_fraction: float, *, eps: float = 1e-6) -> float:
-    r"""The Proposition 14 leak scale, :math:`\overline{\lVert\partial_{PE}\hat s\rVert}/f`.
-
-    The mean, over pixels where both neighbours carry a map, of how far the
-    unit coil direction turns between adjacent phase-encode columns, times the
-    Dirichlet kernel's width :math:`1/f` in pixels. Dimensionless: roughly the
-    fraction of the signal amplitude the kernel can rotate into the null space.
-
-    Args:
-        maps: ``(B, C, H, W)`` complex coil maps.
-        fit_fraction: the fraction of phase-encode columns the fit used.
-    """
-    norm = maps.abs().pow(2).sum(1, keepdim=True).sqrt()
-    inside = (norm > eps).squeeze(1)
-    unit = maps / norm.clamp(min=eps)
-    # A unit coil vector is defined up to a phase; remove the relative phase of
-    # the two neighbours so only the geometric turn is measured.
-    left, right = unit[..., :-1], unit[..., 1:]
-    overlap = (left.conj() * right).sum(1, keepdim=True)
-    right = right * torch.exp(-1j * torch.angle(overlap))
-    step = (right - left).abs().pow(2).sum(1).sqrt()
-    both = inside[..., :-1] & inside[..., 1:]
-    if not bool(both.any()):
-        raise ValueError("the maps have no two adjacent in-support pixels to difference.")
-    return float(step[both].mean()) / fit_fraction
 
 
 def _sampling_bins(kspace: torch.Tensor, acquired: torch.Tensor | None) -> torch.Tensor:

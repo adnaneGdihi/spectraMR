@@ -29,7 +29,7 @@ def _magnitude(x: torch.Tensor) -> torch.Tensor:
     return x.abs() if torch.is_complex(x) else x
 
 
-@register_metric(name="banding_region_mse", aliases=["banding_mse"])
+@register_metric(name="banding_region_mse")
 class BandingRegionMSEMetric:
     r"""MSE restricted to a banding / artefact ROI.
 
@@ -82,9 +82,7 @@ class BandingRegionMSEMetric:
     def name(self) -> str:
         return "banding_region_mse"
 
-    @property
-    def higher_is_better(self) -> bool:
-        return False
+    higher_is_better = False
 
 
 __all__ = ["BandingRegionMSEMetric"]

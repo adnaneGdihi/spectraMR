@@ -5,21 +5,19 @@ Config preset for fusion + 2.5D super-resolution bundle.
 Combines multi-slice 2.5D input processing with contrast fusion blocks.
 """
 
-import builtins
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Optional
-from unittest.mock import patch as _mock_patch
 
 import torch
 from torch import nn
 
+from spectramr.config.schemas.child_node import ChildNode, child_node
+from spectramr.models.child_registries import CHILD_REGISTRIES
+from spectramr.models.initialization import builds_layers_lazily
 from spectramr.models.interfaces.models import IGenerator
-
-if not hasattr(builtins, "patch"):
-    builtins.patch = _mock_patch
 
 
 @dataclass
@@ -77,20 +75,7 @@ class IFusionBlock(nn.Module, ABC):
 
     @abstractmethod
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass combining multiple contrast inputs.
-
-        forward method for IFusionBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass combining multiple contrast inputs."""
 
     @abstractmethod
     def get_fusioin_channels(self) -> int:
@@ -106,11 +91,6 @@ class _IdentityGenerator(IGenerator, nn.Module):
     """Simple fallback generator for tests and defaults."""
 
     def __init__(self, channels: int = 64):
-        """__init__.
-
-        Args:
-            channels (int): Description.
-        """
         nn.Module.__init__(self)
         self._name = "identity_generator"
         self.channels = channels
@@ -121,64 +101,22 @@ class _IdentityGenerator(IGenerator, nn.Module):
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return self._name
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for _IdentityGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         return self.projection(x)
 
     def generate(self, z: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """generate.
-
-        Args:
-            z (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         return self.projection(z)
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (tuple[int, ...]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         return input_shape
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         return sum(p.numel() for p in self.parameters())
 
 
+@builds_layers_lazily("fusion_conv is rebuilt in forward when the input width changes")
 class ConcatFusionBlock(IFusionBlock):
     """Concatenation-based fusion supporting legacy and config-driven usage."""
 
@@ -191,15 +129,6 @@ class ConcatFusionBlock(IFusionBlock):
         num_inputs: int | None = None,
         norm_type: str | None = None,
     ):
-        """__init__.
-
-        Args:
-            config (Optional[Fusion2DSRConfig]): Description.
-            in_channels (Optional[int]): Description.
-            out_channels (Optional[int]): Description.
-            num_inputs (Optional[int]): Description.
-            norm_type (Optional[str]): Description.
-        """
         super().__init__()
 
         if config is None:
@@ -233,11 +162,6 @@ class ConcatFusionBlock(IFusionBlock):
         self._reinitialize_layers(initial_channels)
 
     def _build_norm_layer(self) -> nn.Module:
-        """_build_norm_layer.
-
-        Returns:
-            nn.Module: Description.
-        """
         channels = self.config.fusioin_channels
         norm_type = self.norm_type
 
@@ -252,11 +176,6 @@ class ConcatFusionBlock(IFusionBlock):
         raise ValueError(f"Unsupported normalization type: {norm_type}")
 
     def _reinitialize_layers(self, in_channels: int) -> None:
-        """_reinitialize_layers.
-
-        Args:
-            in_channels (int): Description.
-        """
         self.fusion_conv = nn.Conv2d(
             in_channels,
             self.config.fusioin_channels,
@@ -266,11 +185,6 @@ class ConcatFusionBlock(IFusionBlock):
         self.norm = self._build_norm_layer()
 
     def _ensure_device(self, features: torch.Tensor) -> None:
-        """_ensure_device.
-
-        Args:
-            features (torch.Tensor): Description.
-        """
         if self.fusion_conv is not None:
             if self.fusion_conv.weight.device != features.device or (
                 self.fusion_conv.weight.dtype != features.dtype
@@ -286,13 +200,6 @@ class ConcatFusionBlock(IFusionBlock):
             )
 
     def _prepare_features(self, inputs: Sequence[torch.Tensor]) -> torch.Tensor:
-        """_prepare_features.
-
-        Args:
-            inputs (Sequence[torch.Tensor]): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         if not inputs:
             raise ValueError("At least one tensor must be supplied for fusion")
 
@@ -319,13 +226,6 @@ class ConcatFusionBlock(IFusionBlock):
         x: torch.Tensor,
         *additional: torch.Tensor,
     ) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         features = self._prepare_features((x,) + additional)
 
         if features.dim() != 4:
@@ -344,11 +244,6 @@ class ConcatFusionBlock(IFusionBlock):
         return fused
 
     def get_fusioin_channels(self) -> int:
-        """get_fusioin_channels.
-
-        Returns:
-            int: Description.
-        """
         return self.config.fusioin_channels
 
 
@@ -366,17 +261,6 @@ class AttentionFusionBlock(IFusionBlock):
         attention_heads: int | None = None,
         dropout_rate: float | None = None,
     ):
-        """__init__.
-
-        Args:
-            config (Optional[Fusion2DSRConfig]): Description.
-            in_channels (Optional[int]): Description.
-            out_channels (Optional[int]): Description.
-            num_inputs (Optional[int]): Description.
-            norm_type (Optional[str]): Description.
-            attention_heads (Optional[int]): Description.
-            dropout_rate (Optional[float]): Description.
-        """
         super().__init__()
 
         if config is None:
@@ -432,13 +316,6 @@ class AttentionFusionBlock(IFusionBlock):
         self.dropout = nn.Dropout(config.dropout_rate)
 
     def _get_norm_layer(self, num_features: int | None = None) -> nn.Module:
-        """_get_norm_layer.
-
-        Args:
-            num_features (Optional[int]): Description.
-        Returns:
-            nn.Module: Description.
-        """
         channels = num_features or self.config.fusioin_channels
         norm_type = self.norm_type
 
@@ -451,13 +328,6 @@ class AttentionFusionBlock(IFusionBlock):
         raise ValueError(f"Unsupported normalization type: {norm_type}")
 
     def _prepare_inputs(self, inputs: Sequence[torch.Tensor]) -> torch.Tensor:
-        """_prepare_inputs.
-
-        Args:
-            inputs (Sequence[torch.Tensor]): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         if not inputs:
             raise ValueError("Attention fusion requires at least one input tensor")
 
@@ -479,13 +349,6 @@ class AttentionFusionBlock(IFusionBlock):
         return torch.stack(list(inputs), dim=-1)
 
     def _apply_attention(self, x: torch.Tensor) -> torch.Tensor:
-        """_apply_attention.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         B, C, H, W, S = x.shape
 
         x_seq = x.permute(0, 4, 2, 3, 1).flatten(2, 3)
@@ -511,22 +374,10 @@ class AttentionFusionBlock(IFusionBlock):
         x: torch.Tensor,
         *additional: torch.Tensor,
     ) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         prepared = self._prepare_inputs((x,) + additional)
         return self._apply_attention(prepared)
 
     def get_fusioin_channels(self) -> int:
-        """get_fusioin_channels.
-
-        Returns:
-            int: Description.
-        """
         return self.config.fusioin_channels
 
 
@@ -543,16 +394,6 @@ class CrossAttentionFusionBlock(IFusionBlock):
         attention_heads: int | None = None,
         dropout_rate: float | None = None,
     ):
-        """__init__.
-
-        Args:
-            config (Optional[Fusion2DSRConfig]): Description.
-            in_channels (Optional[int]): Description.
-            out_channels (Optional[int]): Description.
-            num_inputs (Optional[int]): Description.
-            attention_heads (Optional[int]): Description.
-            dropout_rate (Optional[float]): Description.
-        """
         super().__init__()
 
         if config is None:
@@ -605,13 +446,6 @@ class CrossAttentionFusionBlock(IFusionBlock):
         self.norm3 = nn.LayerNorm(embed_dim)
 
     def _prepare_inputs(self, inputs: Sequence[torch.Tensor]) -> torch.Tensor:
-        """_prepare_inputs.
-
-        Args:
-            inputs (Sequence[torch.Tensor]): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         if not inputs:
             raise ValueError("Cross-attention requires at least one input tensor")
 
@@ -635,13 +469,6 @@ class CrossAttentionFusionBlock(IFusionBlock):
         return torch.stack(list(inputs), dim=-1)
 
     def _apply_cross_attention(self, x: torch.Tensor) -> torch.Tensor:
-        """_apply_cross_attention.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         B, C, H, W, S = x.shape
 
         x_tokens = x.permute(0, 2, 3, 4, 1).flatten(1, 3)
@@ -667,22 +494,10 @@ class CrossAttentionFusionBlock(IFusionBlock):
         x: torch.Tensor,
         *additional: torch.Tensor,
     ) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         prepared = self._prepare_inputs((x,) + additional)
         return self._apply_cross_attention(prepared)
 
     def get_fusioin_channels(self) -> int:
-        """get_fusioin_channels.
-
-        Returns:
-            int: Description.
-        """
         return self.config.fusioin_channels
 
 
@@ -696,14 +511,6 @@ class MultiSlice2DSRGenerator(IGenerator, nn.Module):
         fusion_block: IFusionBlock | None = None,
         slice_selector: Optional["SliceSelector"] = None,
     ):
-        """__init__.
-
-        Args:
-            base_generator (Optional[IGenerator]): Description.
-            fusion_config (Optional[Fusion2DSRConfig]): Description.
-            fusion_block (Optional[IFusionBlock]): Description.
-            slice_selector (Optional['SliceSelector']): Description.
-        """
         nn.Module.__init__(self)
 
         if fusion_config is None:
@@ -728,13 +535,6 @@ class MultiSlice2DSRGenerator(IGenerator, nn.Module):
         self._name = "multi_slice_2d_sr"
 
     def _build_fusion_block(self, config: Fusion2DSRConfig) -> IFusionBlock:
-        """_build_fusion_block.
-
-        Args:
-            config (Fusion2DSRConfig): Description.
-        Returns:
-            IFusionBlock: Description.
-        """
         fusion_type = config.fusion_type
         if fusion_type == "concat":
             return ConcatFusionBlock(config=config)
@@ -745,13 +545,6 @@ class MultiSlice2DSRGenerator(IGenerator, nn.Module):
         raise ValueError(f"Unknown fusion type: {fusion_type}")
 
     def _validate_input(self, x: torch.Tensor) -> torch.Tensor:
-        """_validate_input.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         if x.dim() not in (4, 5):
             raise RuntimeError("Expected 4D or 5D tensor for generator input")
 
@@ -766,11 +559,6 @@ class MultiSlice2DSRGenerator(IGenerator, nn.Module):
 
     @property
     def name(self) -> str:
-        """name.
-
-        Returns:
-            str: Description.
-        """
         return self._name
 
     def _run_base_generator(
@@ -778,13 +566,6 @@ class MultiSlice2DSRGenerator(IGenerator, nn.Module):
         features: torch.Tensor,
         **kwargs: Any,
     ) -> torch.Tensor:
-        """_run_base_generator.
-
-        Args:
-            features (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         generator = self.base_generator
         forward = getattr(generator, "forward", None)
         if callable(forward):
@@ -797,25 +578,6 @@ class MultiSlice2DSRGenerator(IGenerator, nn.Module):
         raise TypeError("Base generator must be callable")
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for MultiSlice2DSRGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         prepared = self._validate_input(x)
         multi_slice_input = self.slice_selector(prepared)
         fused_features = self.fusion_block(multi_slice_input)
@@ -829,17 +591,6 @@ class MultiSlice2DSRGenerator(IGenerator, nn.Module):
         device: torch.device | None = None,
         dtype: torch.dtype | None = None,
     ) -> torch.Tensor | None:
-        """_sample_latents.
-
-        Args:
-            batch_size (int): Description.
-            height (int): Description.
-            width (int): Description.
-            device (Optional[torch.device]): Description.
-            dtype (Optional[torch.dtype]): Description.
-        Returns:
-            Optional[torch.Tensor]: Description.
-        """
         if batch_size < 1:
             return None
         sample_device = device
@@ -870,18 +621,6 @@ class MultiSlice2DSRGenerator(IGenerator, nn.Module):
         dtype: torch.dtype | None = None,
         **kwargs: Any,
     ) -> torch.Tensor:
-        """generate.
-
-        Args:
-            z (Optional[torch.Tensor]): Description.
-            batch_size (int): Description.
-            height (int): Description.
-            width (int): Description.
-            device (Optional[torch.device]): Description.
-            dtype (Optional[torch.dtype]): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         latents = z
         if latents is None:
             latents = self._sample_latents(
@@ -899,13 +638,6 @@ class MultiSlice2DSRGenerator(IGenerator, nn.Module):
         self,
         input_shape: tuple[int, ...] | None = None,
     ) -> tuple[int, ...]:
-        """get_output_shape.
-
-        Args:
-            input_shape (Optional[tuple[int, ...]]): Description.
-        Returns:
-            tuple[int, ...]: Description.
-        """
         shape = input_shape or (
             self.fusion_config.input_channels,
             64,
@@ -920,11 +652,6 @@ class MultiSlice2DSRGenerator(IGenerator, nn.Module):
         return shape
 
     def get_parameter_count(self) -> int:
-        """get_parameter_count.
-
-        Returns:
-            int: Description.
-        """
         parameters_method = getattr(self, "parameters", None)
         if callable(parameters_method):
             try:
@@ -961,13 +688,6 @@ class SliceSelector(nn.Module):
         num_slices: int | None = None,
         slice_spacing: int | None = None,
     ):
-        """__init__.
-
-        Args:
-            config (Optional[Fusion2DSRConfig]): Description.
-            num_slices (Optional[int]): Description.
-            slice_spacing (Optional[int]): Description.
-        """
         super().__init__()
         self.config = config
         if num_slices is not None:
@@ -986,13 +706,6 @@ class SliceSelector(nn.Module):
         self._is_valid = self.num_slices >= 1
 
     def _build_indices(self, depth: int) -> list[int]:
-        """_build_indices.
-
-        Args:
-            depth (int): Description.
-        Returns:
-            list[int]: Description.
-        """
         half = self.num_slices // 2
         offsets: list[int] = []
         current = -half
@@ -1008,36 +721,10 @@ class SliceSelector(nn.Module):
         return indices
 
     def _stack_single(self, x: torch.Tensor) -> torch.Tensor:
-        """_stack_single.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         expanded = [x for _ in range(self.num_slices)]
         return torch.stack(expanded, dim=-1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """forward.
-
-        Args:
-            x (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-
-        forward method for SliceSelector.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         if not self._is_valid:
             raise ValueError("num_slices must be at least 1")
 
@@ -1133,26 +820,21 @@ class Fusion2DSRBundle:
 
 # Factory function for creating fusion 2.5D SR models
 def create_fusion_2d_sr_generator(
-    base_model_type: str | None = None,
+    base: ChildNode | Mapping[str, Any] | None = None,
     fusion_config: Fusion2DSRConfig | None = None,
-    factory: Any | None = None,
     *,
     base_generator: IGenerator | None = None,
     fusion_block: IFusionBlock | None = None,
     slice_selector: SliceSelector | None = None,
-    base_model_kwargs: dict[str, Any] | None = None,
 ) -> IGenerator:
     """Create a fusion + 2.5D SR generator.
 
     Args:
-        base_model_type: Type of base SR generator
+        base: ``{type, params}`` of the base SR generator, built through the model registry
         fusion_config: Configuration for fusion block
-        factory: Model factory instance
         base_generator: Optional pre-built base generator
         fusion_block: Optional pre-built fusion block
         slice_selector: Optional pre-built slice selector
-        base_model_kwargs: Optional keyword arguments for
-            factory-based creation
 
     Returns:
         Configured fusion 2.5D SR generator
@@ -1161,9 +843,9 @@ def create_fusion_2d_sr_generator(
     config = fusion_config or Fusion2DSRConfig()
 
     generator = base_generator
-    if generator is None and factory is not None and base_model_type is not None:
-        factory_kwargs = base_model_kwargs or {}
-        generator = factory.create_generator(base_model_type, **factory_kwargs)
+    if generator is None and base is not None:
+        node = child_node(base, path="create_fusion_2d_sr_generator.base")
+        generator = CHILD_REGISTRIES["model"].build(node.type, node.params, role="generator")
 
     if generator is None:
         generator = _IdentityGenerator(channels=config.fusioin_channels)

@@ -12,6 +12,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
+from spectramr.config.schemas.training.disentangled import DisentangledConfigSchema
 from spectramr.infrastructure.training.strategies.disentangled_strategy import (
     DisentangledTrainingStrategy,
 )
@@ -24,7 +25,7 @@ from tests.unit.infrastructure.training.strategies.test_disentangled_strategy_op
 
 def _build(*, learnable: bool, prefill: bool = False):
     env = DummyEnvironment(with_disc=False, enable_adv=False)
-    env.config.model.model_kwargs = {"learnable_flip_angle": learnable}
+    env.config.training.disentangled = DisentangledConfigSchema(learnable_flip_angle=learnable)
     env.opt_g = torch.optim.Adam(env.generator.parameters(), lr=1e-4)
     strategy = DisentangledTrainingStrategy(
         env=env, metrics_service=MagicMock(), checkpoint_service=MagicMock()

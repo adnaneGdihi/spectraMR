@@ -43,7 +43,7 @@ def _batched_magnitude(x: Tensor) -> Tensor:
     return out
 
 
-@register_metric("cubical_ph_w2_distance", aliases=["ph_w2_distance", "topology_w2"])
+@register_metric("cubical_ph_w2_distance")
 class CubicalPHW2DistanceMetric:
     """Mean cubical PH-W2 distance between prediction and target (lower is better).
 

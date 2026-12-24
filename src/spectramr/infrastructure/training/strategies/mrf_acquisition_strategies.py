@@ -32,8 +32,9 @@ from typing import Any, ClassVar
 import torch
 import torch.nn.functional as F
 
-from spectramr.config.schemas.enums import Regime, Task
+from spectramr.config.schemas.enums import LifecycleStage, Regime, Task
 from spectramr.core.module_utils import unwrap_model
+from spectramr.data.batch_types import read_batch_field
 from spectramr.domain.services.mrf_dictless_matching import (
     MRFDictlessMatcher,
 )
@@ -53,7 +54,7 @@ from spectramr.infrastructure.physics.manifolds.time_reparameterisation import (
 )
 from spectramr.infrastructure.training.builders.environment import TrainingEnvironment
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
-from spectramr.infrastructure.training.strategies.rng_streams import rank_seeded_generator
+from spectramr.infrastructure.training.strategies.rng_streams import strategy_generator
 from spectramr.models.capabilities import StrategyCapabilities
 from spectramr.models.generators.mrf_pulse_design import MRFPulseDesign
 
@@ -65,6 +66,10 @@ class ConformalMRFDictlessReconStrategy(BaseTrainingStrategy):
     cosine matrices, plus an optional Jacobian-conformality penalty
     when the embedding model exposes ``jacobian_at``.
     """
+
+    inference_requires: ClassVar[str | None] = (
+        "Its generator embeds fingerprints; the output is an embedding, not an image."
+    )
 
     # Computes its own objective and reads no `losses:` block, so an empty builder stack
     # is the design (LossBuilder.validate) and any declared image loss is a decoy.
@@ -82,8 +87,10 @@ class ConformalMRFDictlessReconStrategy(BaseTrainingStrategy):
     #: fingerprinting profile does not support, and
     #: CrossScannerMRFHarmonisation has no Task member describing harmonisation.
     capabilities: ClassVar[StrategyCapabilities] = StrategyCapabilities(
+        paradigm="conformal_mrf_dictless_recon",
         workflows=frozenset({Regime.FINGERPRINTING}),
         tasks=frozenset({Task.PARAMETER_MAPPING}),
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
     )
 
     def __init__(self, env: TrainingEnvironment, **kwargs: Any) -> None:
@@ -155,6 +162,19 @@ class ConformalMRFDictlessReconStrategy(BaseTrainingStrategy):
         return self._matcher.query(fingerprints, k=k, batch_size=batch_size)
 
     @staticmethod
+    def _as_fingerprints(x: torch.Tensor) -> torch.Tensor:
+        """The base channel guard hands ``[B, 1, ...]``; the embedding and the cosine need ``[B, N]``."""
+        if x.ndim < 2:
+            raise ValueError(f"conformal_mrf_dictless_recon: need [B, ...] fingerprints, got {tuple(x.shape)}")
+        flat = x.reshape(x.shape[0], -1)
+        if flat.shape[1] < 2:
+            raise ValueError(
+                f"conformal_mrf_dictless_recon: {tuple(x.shape)} flattens to one value per sample; "
+                "the pairwise cosine over a single entry is identically 1"
+            )
+        return flat
+
+    @staticmethod
     def _pairwise_cos(x: torch.Tensor) -> torch.Tensor:
         nrm = x.norm(dim=-1, keepdim=True).clamp_min(1e-8)
         x_n = x / nrm
@@ -168,6 +188,7 @@ class ConformalMRFDictlessReconStrategy(BaseTrainingStrategy):
         **kwargs: Any,
     ) -> dict[str, torch.Tensor]:
         del epoch
+        input_batch = self._as_fingerprints(input_batch)
         embedded = self.generator_model(input_batch)
         cos_emb = self._pairwise_cos(embedded)
         cos_raw = self._pairwise_cos(input_batch)
@@ -202,6 +223,10 @@ class CRLBMRFPulseDesignStrategy(BaseTrainingStrategy):
     The data batch only clocks the steps: the prior, not the image, is the design's input.
     """
 
+    inference_requires: ClassVar[str | None] = (
+        "It designs a pulse train; the generator's output is a schedule, not an image."
+    )
+
     # The CRLB is the whole objective; a declared image loss would be a decoy.
     inline_losses: ClassVar[frozenset[str] | None] = frozenset()
     folds_image_losses: ClassVar[bool | None] = False
@@ -211,9 +236,11 @@ class CRLBMRFPulseDesignStrategy(BaseTrainingStrategy):
     #: ``validation_step`` writes these itself on a fixed prior grid; the metrics registry
     #: cannot, since they need the generator's design and the Bloch model.
     capabilities: ClassVar[StrategyCapabilities] = StrategyCapabilities(
+        paradigm="crlb_mrf_pulse_design",
         emitted_metrics=frozenset(
             {"crlb_objective", "crlb_objective_initial", "pulse_sar_proxy", "pulse_slew_proxy"}
         ),
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
     )
 
     def __init__(self, env: TrainingEnvironment, **kwargs: Any) -> None:
@@ -225,7 +252,7 @@ class CRLBMRFPulseDesignStrategy(BaseTrainingStrategy):
         self.prior_samples = int(getattr(cfg, "prior_samples", 64))
         self.te_ms = float(getattr(cfg, "te_ms", 2.0))
         self.bound = self._resolve_bound(getattr(self.config, "mrf", None))
-        self._prior_rng = rank_seeded_generator(int(self.config.run.seed))
+        self._prior_rng = strategy_generator("strategy_rng", "mrf_prior")
         self._check_te_below_tr(unwrap_model(self.generator_model), self.te_ms)
 
     @staticmethod
@@ -272,6 +299,19 @@ class CRLBMRFPulseDesignStrategy(BaseTrainingStrategy):
         legal = project_pulse_to_bound(pulse, self.bound)
         return expected_relative_crlb(legal, t1, t2, te_ms=self.te_ms)
 
+    #: The open validation pass's design scores; ``None`` outside a pass.
+    _pass_scores: dict[str, float] | None = None
+
+    def reset_validation_metrics(self) -> None:
+        """Open a validation pass: its batches share one scoring of the design."""
+        super().reset_validation_metrics()
+        self._pass_scores = {}
+
+    def finalize_validation(self) -> dict[str, float]:
+        """Close the pass."""
+        self._pass_scores = None
+        return super().finalize_validation()
+
     def validation_step(
         self,
         input_batch: torch.Tensor,
@@ -280,10 +320,19 @@ class CRLBMRFPulseDesignStrategy(BaseTrainingStrategy):
     ) -> dict[str, float]:
         """Registry metrics the arm requests, plus the design's CRLB on a fixed prior grid."""
         metrics = super().validation_step(input_batch, target_batch, **kwargs)
+        scores = self._pass_scores or self._score_design(input_batch)
+        if self._pass_scores is not None:
+            self._pass_scores = scores
+        metrics.update(scores)
+        return metrics
+
+    def _score_design(self, input_batch: torch.Tensor) -> dict[str, float]:
+        """CRLB of the current and the initial design, and the current one's proxies."""
         generator = self.generator_model
         was_training = generator.training
         generator.eval()
         try:
+            # The design ignores the batch content (only its size), so no input chain applies.
             pulse = self._design(generator(input_batch.to(self.device, non_blocking=True)))
             t1, t2 = log_grid_prior(
                 self.prior_samples, self.t1_range_ms, self.t2_range_ms, device=pulse.device
@@ -303,9 +352,7 @@ class CRLBMRFPulseDesignStrategy(BaseTrainingStrategy):
             values["pulse_slew_proxy"] = slew_estimate(pulse)
         finally:
             generator.train(was_training)
-        # Validation is outside the training loop; one host transfer per pass.
-        metrics.update({k: float(v) for k, v in values.items()})
-        return metrics
+        return {k: float(v) for k, v in values.items()}
 
     def _compute_losses_impl(
         self,
@@ -344,6 +391,16 @@ class CrossScannerMRFHarmonisationStrategy(BaseTrainingStrategy):
     ``input_batch``.
     """
 
+    capabilities = StrategyCapabilities(
+        paradigm="cross_scanner_mrf_harmonisation",
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
+    )
+
+    inference_requires: ClassVar[str | None] = (
+        "Its generator maps a scanner id to a time reparameterisation; it takes no "
+        "image."
+    )
+
     def __init__(self, env: TrainingEnvironment, **kwargs: Any) -> None:
         super().__init__(env=env, **kwargs)
         cfg = getattr(self.config.training, "cross_scanner_mrf_harmonisation", None)
@@ -354,7 +411,7 @@ class CrossScannerMRFHarmonisationStrategy(BaseTrainingStrategy):
         # reaches the model), so it is deliberately not read here; wiring it
         # would require a model-construction change (2026-05-31 audit).
         self.lambda_anchor = float(getattr(cfg, "lambda_anchor", 1e-3)) if cfg else 1e-3
-        expose = getattr(getattr(self.config, "data", None), "expose", None)
+        expose = getattr(self.config.data, "expose", None)
         self.requires_scanner_id = bool(getattr(expose, "scanner_id", False))
 
     def _compute_losses_impl(
@@ -372,7 +429,7 @@ class CrossScannerMRFHarmonisationStrategy(BaseTrainingStrategy):
         # global vector. Absent is allowed only when the arm does not declare
         # data.expose.scanner_id; otherwise every vendor would share scanner 0's τ.
         resolved = self._resolve_legacy_batch(input_batch, kwargs)
-        scanner_id = resolved.get("scanner_id") if isinstance(resolved, dict) else None
+        scanner_id = read_batch_field(resolved, "scanner_id")
         if scanner_id is None:
             scanner_id = kwargs.get("scanner_id")
         if scanner_id is None and self.requires_scanner_id:

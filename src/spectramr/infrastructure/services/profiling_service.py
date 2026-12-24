@@ -22,6 +22,7 @@ try:
 except Exception:  # pragma: no cover - optional
     psutil = None
 
+from spectramr.core.device_backend import memory_backend
 from spectramr.domain.interfaces.i_profiling_service import IProfilingService
 
 
@@ -38,31 +39,14 @@ class ProfilingService(IProfilingService):
     """Collects timing information for hot paths in a thread-safe way."""
 
     def __init__(self, enabled: bool = False) -> None:
-        """__init__.
-
-        Args:
-            enabled (bool): Description.
-        """
         self._enabled = enabled
         self._events: list[ProfilingEvent] = []
         self._lock = threading.Lock()
         self._start_time: float | None = None
         self._start_memory: int | None = None
-        # Detect CUDA availability and cache for quick checks. Allow import
-        # failures (no torch installed) and fallback to False.
-        try:
-            self._cuda_available = False
-            if torch is not None:
-                # Use getattr to avoid static-analysis errors if torch has no
-                # cuda attribute in trimmed environments.
-                cuda_obj = torch.cuda
-                if cuda_obj is not None:
-                    try:
-                        self._cuda_available = bool(cuda_obj.is_available())
-                    except Exception:
-                        self._cuda_available = False
-        except Exception:  # pragma: no cover - defensive
-            self._cuda_available = False
+        # The accelerator whose memory counters are read; None on a host without one.
+        self._backend = memory_backend()
+        self._cuda_available = self._backend is not None
 
     @classmethod
     def from_config(cls, config: Any | None) -> ProfilingService:
@@ -78,19 +62,12 @@ class ProfilingService(IProfilingService):
     # ------------------------------------------------------------------
     @property
     def enabled(self) -> bool:
-        """enabled.
-
-        Returns:
-            bool: Description.
-        """
         return self._enabled
 
     def enable(self) -> None:
-        """enable."""
         self._enabled = True
 
     def disable(self) -> None:
-        """disable."""
         self._enabled = False
         self.reset()
 
@@ -211,14 +188,10 @@ class ProfilingService(IProfilingService):
         if not self._enabled:
             return
         self._start_time = time.perf_counter()
-        if self._cuda_available:
+        if self._backend is not None:
             try:
-                cuda_obj = torch.cuda
-                if cuda_obj is not None:
-                    cuda_obj.reset_peak_memory_stats()
-                    self._start_memory = cuda_obj.memory_allocated()
-                else:
-                    self._start_memory = 0
+                self._backend.reset_peak_memory_stats()
+                self._start_memory = self._backend.memory_allocated()
             except Exception:
                 self._start_memory = 0
         else:
@@ -238,16 +211,11 @@ class ProfilingService(IProfilingService):
         end_time = time.perf_counter()
         duration = end_time - self._start_time
 
-        if self._cuda_available:
+        if self._backend is not None:
             try:
-                cuda_obj = torch.cuda
-                if cuda_obj is not None:
-                    end_memory = cuda_obj.memory_allocated()
-                    peak_memory = cuda_obj.max_memory_allocated()
-                    memory_used = end_memory - (self._start_memory or 0)
-                else:
-                    memory_used = 0
-                    peak_memory = 0
+                end_memory = self._backend.memory_allocated()
+                peak_memory = self._backend.max_memory_allocated()
+                memory_used = end_memory - (self._start_memory or 0)
             except Exception:
                 memory_used = 0
                 peak_memory = 0

@@ -45,24 +45,24 @@ class RiemannianDiffusionQMap(nn.Module):
     Args:
         cond_channels: Number of conditioning context channels
             (e.g. multi-TE T2-weighted volume packed into channels).
-        time_dim: Diffusion time embedding dimension.
+        time_embedding_dim: Diffusion time embedding dimension.
         hidden: Hidden layer width.
-        n_layers: Number of MLP layers.
+        num_layers: Number of MLP layers.
     """
 
     def __init__(
         self,
         cond_channels: int = 0,
-        time_dim: int = 32,
+        time_embedding_dim: int = 32,
         hidden: int = 256,
-        n_layers: int = 4,
+        num_layers: int = 4,
     ) -> None:
         super().__init__()
-        self.time_embed = _SinusoidalEmbedding(time_dim)
-        in_dim = 3 + time_dim + cond_channels
+        self.time_embed = _SinusoidalEmbedding(time_embedding_dim)
+        in_dim = 3 + time_embedding_dim + cond_channels
         layers: list[nn.Module] = []
         d_in = in_dim
-        for _ in range(n_layers):
+        for _ in range(num_layers):
             layers.append(nn.Linear(d_in, hidden))
             layers.append(nn.GELU())
             d_in = hidden

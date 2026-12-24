@@ -23,6 +23,7 @@ Loss = parent reconstruction fidelity
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from typing import Any
 
 import torch
@@ -30,6 +31,7 @@ import torch.nn.functional as F
 
 from spectramr.infrastructure.distributed.owned_modules import OWNED_MODULE
 from spectramr.models.blocks import create_block
+from spectramr.models.registry_capability_queries import resolve_model_spatial_dims
 
 from .reconstruction import ReconstructionTrainingStrategy
 
@@ -48,6 +50,10 @@ _DIFFEO_KEYS = frozenset(
 class DiffeomorphicReconStrategy(ReconstructionTrainingStrategy):
     """Recon + diffeomorphic registration via scaling-and-squaring."""
 
+    capabilities = replace(
+        ReconstructionTrainingStrategy.capabilities, paradigm="diffeomorphic_recon", workflows=None
+    )
+
     # parallel_compat: velocity_head is an owned module, DDP-wrapped and run via call_owned;
     # it is built after the optimizer, so it cannot be sharded.
     parallel_compat = frozenset({"replicated"})
@@ -64,7 +70,7 @@ class DiffeomorphicReconStrategy(ReconstructionTrainingStrategy):
 
     def __init__(self, env: Any = None, **kwargs: Any) -> None:
         super().__init__(env=env, **kwargs)
-        spatial_dims = int(getattr(self.config.model, "spatial_dims", 2) or 2)
+        spatial_dims = resolve_model_spatial_dims(self.config.model)
         if spatial_dims != 2:
             raise ValueError(
                 "diffeomorphic_recon integrates a 2-D stationary velocity field; "

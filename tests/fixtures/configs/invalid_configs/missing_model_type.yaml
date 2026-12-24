@@ -4,8 +4,9 @@
 config_version: "5.0"
 
 data:
-  batch_size: 2
 
+  loader:
+    batch_size: 2
 model:
   # model_type is INTENTIONALLY MISSING - should cause validation error
   in_channels: 2
@@ -15,13 +16,15 @@ training:
   training_mode: diffusion
 
 optimization:
-  learning_rate: 0.0001
 
+  optimizer:
+    learning_rate: 0.0001
 logging:
-  log_interval: 10
 
+  intervals:
+    log: 10
 losses:
-  
+
 
 checkpoint: {}
 

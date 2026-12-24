@@ -8,6 +8,8 @@ arm's loaded ``TrainingSettings``. The generator is the registered
 
 from __future__ import annotations
 
+import inspect
+
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -35,7 +37,7 @@ def _registered_generator(config: TrainingSettings) -> torch.nn.Module:
 
     populate_model_registry()
     kwargs = dict(config.model.model_kwargs)
-    kwargs.update(features=(4, 8), time_dim=8)
+    kwargs.update(features=(4, 8), time_embedding_dim=8)
     torch.manual_seed(0)
     return get_model_class(config.model.model_type)(
         in_channels=config.model.in_channels, out_channels=config.model.out_channels, **kwargs
@@ -171,7 +173,7 @@ def test_production_builder_delivers_the_stage_blocks(path: Path, has_stage_2: b
     populate_model_registry()
     config = TrainingSettings.from_yaml(str(path))
     resolved = resolve_full_generator_kwargs(config, model_cls=CascadedDiffusionGenerator)
-    kwargs = {**resolved.kwargs, "features": (4, 8), "time_dim": 8}
+    kwargs = {**resolved.kwargs, "features": (4, 8), "time_embedding_dim": 8}
     model = ModelFactory().create_generator(
         "cascaded_diffusion",
         _declared_keys=resolved.declared_keys,
@@ -182,3 +184,19 @@ def test_production_builder_delivers_the_stage_blocks(path: Path, has_stage_2: b
     assert isinstance(model, CascadedDiffusionGenerator)
     assert model.has_stage_2 is has_stage_2
     assert model.cutoff_frequency == (32 if has_stage_2 else None)
+
+
+def test_cascade_reads_no_run_seed() -> None:
+    from spectramr.infrastructure.training.strategies import cascaded_diffusion_strategy
+
+    assert "run.seed" not in inspect.getsource(cascaded_diffusion_strategy)
+
+
+def test_cascade_validation_seed_comes_from_the_validation_draw(monkeypatch: pytest.MonkeyPatch) -> None:
+    from spectramr.core import seeding
+    from spectramr.infrastructure.training.strategies.rng_streams import validation_seed
+
+    first = _strategy()._seed
+    assert first == validation_seed("cascaded_diffusion")
+    monkeypatch.setattr(seeding, "_ACTIVE", seeding.SeedPlan(master=0, split=9))
+    assert _strategy()._seed == validation_seed("cascaded_diffusion") != first

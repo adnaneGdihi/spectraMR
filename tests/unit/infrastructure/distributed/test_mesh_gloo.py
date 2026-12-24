@@ -41,7 +41,15 @@ def _production_indices(rank: int, mesh) -> list[int]:
     from spectramr.infrastructure.distributed.strategy_registry import ParallelContext
 
     loader = DataLoader(_dataset(), batch_size=2, shuffle=False)
-    ctx = ParallelContext(config=None, device=torch.device("cpu"), parallel=None, mesh=mesh)
+    ctx = ParallelContext(
+        config=SimpleNamespace(
+            run=SimpleNamespace(seed=0),
+            validation=SimpleNamespace(loader=SimpleNamespace(shard_across_ranks=True)),
+        ),
+        device=torch.device("cpu"),
+        parallel=None,
+        mesh=mesh,
+    )
     wrapped = DDPStrategy().prepare_data_loaders({"val": loader}, ctx)["val"]
     return [int(v) for batch in wrapped for v in batch[0].tolist()]
 
@@ -57,7 +65,11 @@ def _gather(obj) -> list:
 def _worker(rank: int, store: str, scenario: str) -> None:
     import torch.distributed as dist
 
+    from spectramr.core.seeding import SeedPlan, install_plan
+
     dist.init_process_group("gloo", init_method=f"file://{store}", rank=rank, world_size=WORLD)
+    # A run installs the plan before the loaders are sharded; a spawned rank starts without one.
+    install_plan(SeedPlan(master=0))
     try:
         globals()[f"_scenario_{scenario}"](rank)
     finally:
@@ -96,7 +108,7 @@ def _scenario_tensor_peers(rank: int) -> None:
     assert wrong_seen[0] != wrong_seen[1], "control: global-rank sampling must split tp peers"
 
     # 2. The validation reduce counts each sample once, not once per tensor peer.
-    from spectramr.pipelines.train import _all_reduce_val_metrics
+    from spectramr.pipelines.training.validation.collectives import _all_reduce_val_metrics
 
     local = _production_indices(rank, pm)
     local_sum = float(sum(local))
@@ -150,7 +162,7 @@ def _scenario_trivial(rank: int) -> None:
         int(i) for i in DistributedSampler(_dataset(), num_replicas=WORLD, rank=rank, shuffle=False)
     ]
 
-    from spectramr.pipelines.train import _all_reduce_val_metrics
+    from spectramr.pipelines.training.validation.collectives import _all_reduce_val_metrics
 
     local = _production_indices(rank, pm)
     _, _, _, weight = _all_reduce_val_metrics(

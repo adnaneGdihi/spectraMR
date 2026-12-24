@@ -94,20 +94,26 @@ class CascadeStage(GradCheckpointingMixin, nn.Module):
         self.grad_checkpointing = grad_checkpointing
 
     def forward(self, phase: str, *args: Any, **kwargs: Any) -> Any:
-        if phase == "cascade":
-            payload = tuple(args)
-            out = tuple(self._cascade(payload))
-            _check_context_passed_through(type(self).__name__, payload, out)
-            return out
-        if phase == "enter":
-            if not self.is_first:
-                raise RuntimeError(f"{type(self).__name__}: only the first stage can enter.")
-            return tuple(self._enter(*args, **kwargs))
-        if phase == "exit":
-            if not self.is_last:
-                raise RuntimeError(f"{type(self).__name__}: only the last stage can exit.")
-            return self._exit(tuple(args))
-        raise ValueError(f"unknown pipeline phase {phase!r}; expected one of {_PHASES}.")
+        runners = {"cascade": self._run_cascade, "enter": self._run_enter, "exit": self._run_exit}
+        if phase not in runners:
+            raise ValueError(f"unknown pipeline phase {phase!r}; expected one of {_PHASES}.")
+        return runners[phase](*args, **kwargs)
+
+    def _run_cascade(self, *args: Any, **_: Any) -> Any:
+        payload = tuple(args)
+        out = tuple(self._cascade(payload))
+        _check_context_passed_through(type(self).__name__, payload, out)
+        return out
+
+    def _run_enter(self, *args: Any, **kwargs: Any) -> Any:
+        if not self.is_first:
+            raise RuntimeError(f"{type(self).__name__}: only the first stage can enter.")
+        return tuple(self._enter(*args, **kwargs))
+
+    def _run_exit(self, *args: Any, **_: Any) -> Any:
+        if not self.is_last:
+            raise RuntimeError(f"{type(self).__name__}: only the last stage can exit.")
+        return self._exit(tuple(args))
 
     def batched_entries(self, payload: Payload, batch: int) -> tuple[bool, ...]:
         """Which payload entries carry the batch dimension (split into microbatches).

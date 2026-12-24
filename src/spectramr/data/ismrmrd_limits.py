@@ -20,13 +20,13 @@ never guessed.
 
 from __future__ import annotations
 
-import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
 import torch
 
-_NS = "{http://www.ismrm.org/ISMRMRD}"
+from spectramr.data.ismrmrd_header import read_ismrmrd_header
+
 _HDF5_SUFFIXES = (".h5", ".hdf5")
 
 __all__ = [
@@ -46,29 +46,19 @@ class EncodingLimitsUnavailableError(ValueError):
 
 def parse_header(raw: Any) -> dict[str, Any]:
     """Encoded/recon matrix sizes and ``kspace_encoding_step_1`` limits, None where absent."""
-    text = raw.decode("utf-8", "replace") if isinstance(raw, bytes | bytearray) else str(raw)
     try:
-        enc = ET.fromstring(text).find(f"{_NS}encoding")
-    except ET.ParseError:
+        fields = read_ismrmrd_header(raw)
+    except ValueError:
         return {}
-    if enc is None:
+    if not fields["n_encodings"]:
         return {}
-
-    def _center() -> int | None:
-        text = enc.findtext(f"{_NS}encodingLimits/{_NS}kspace_encoding_step_1/{_NS}center")
-        return None if text is None else int(text)
-
-    def _ints(node_path: str, keys: tuple[str, ...]) -> tuple[int, ...] | None:
-        node = enc.find(node_path)
-        if node is None:
-            return None
-        return tuple(int(node.findtext(f"{_NS}{k}", "0")) for k in keys)
-
+    limits = fields["encoding_limits"].get("kspace_encoding_step_1")
+    encoded, recon = fields["encoded_matrix"], fields["recon_matrix"]
     return {
-        "encoded": _ints(f"{_NS}encodedSpace/{_NS}matrixSize", ("x", "y")),
-        "recon": _ints(f"{_NS}reconSpace/{_NS}matrixSize", ("x", "y")),
-        "step1": _ints(f"{_NS}encodingLimits/{_NS}kspace_encoding_step_1", ("minimum", "maximum")),
-        "step1_center": _center(),
+        "encoded": None if encoded is None else tuple(encoded[:2]),
+        "recon": None if recon is None else tuple(recon[:2]),
+        "step1": None if limits is None else (limits[0], limits[1]),
+        "step1_center": None if limits is None else limits[2],
     }
 
 
@@ -117,17 +107,13 @@ def read_limits_header(path: str | Path) -> dict[str, Any]:
             f"{p}: {p.suffix or 'this file'} carries no ISMRMRD header (key 'ismrmrd_header'); "
             "the acquired phase-encode support can only be read from an HDF5 file."
         )
-    import h5py
+    from spectramr.data.readers import containers
 
-    with h5py.File(p, "r") as f:
-        if "ismrmrd_header" in f:
-            raw = f["ismrmrd_header"][()]
-        elif "ismrmrd_header" in f.attrs:
-            raw = f.attrs["ismrmrd_header"]
-        else:
-            raise EncodingLimitsUnavailableError(
-                f"{p}: missing key 'ismrmrd_header' (no dataset, no attribute)."
-            )
+    raw = containers.read_ismrmrd_header(p)
+    if raw is None:
+        raise EncodingLimitsUnavailableError(
+            f"{p}: missing key 'ismrmrd_header' (no dataset, no attribute)."
+        )
     header = parse_header(raw)
     if header.get("step1") is None:
         raise EncodingLimitsUnavailableError(
@@ -187,7 +173,7 @@ def acquired_lines_for_input(path: str | Path, data_lines: torch.Tensor) -> torc
     """The acquired lines of the file at ``path`` given the lines its data occupies.
 
     ``data_lines`` is the ``[rows, N]`` bool of lines carrying data in the loaded input
-    (``acquired_lines_of``). Two readings of ``kspace_encoding_step_1``, tried in order:
+    (``core.acquired_lines.acquired_lines``). Two readings of ``kspace_encoding_step_1``, tried in order:
 
     * **Count in ``maximum``** (M4Raw): the data occupies one contiguous run of exactly
       ``maximum`` lines, so the file is a full acquisition and that run is the support.

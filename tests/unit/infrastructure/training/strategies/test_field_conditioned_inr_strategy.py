@@ -6,12 +6,14 @@ import types
 
 import torch
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.field_conditioned_inr_strategy import (
     FieldConditionedINRStrategy,
     _render,
     compute_field_conditioned_inr_loss,
 )
 from spectramr.models.generators.field_conditioned_inr import FieldConditionedINR
+from tests.utils.weight_table_stub import weight_table
 
 
 def _net() -> FieldConditionedINR:
@@ -39,6 +41,7 @@ def test_builder_image_losses_folded_via_seam() -> None:
     from spectramr.models.losses.standard_losses import TotalVariationLoss
 
     strat = object.__new__(FieldConditionedINRStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(
         generator=_net(),
         losses={"l1": TotalVariationLoss(), "tv": TotalVariationLoss(),
@@ -153,6 +156,7 @@ def test_loss_path_respects_field_conditioning_knob() -> None:
 def test_validation_forward_renders_at_field() -> None:
     m = _net().eval()
     strat = object.__new__(FieldConditionedINRStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=m)
     strat._inr_use_field = True
     pred = strat._validation_forward(
@@ -168,6 +172,7 @@ def test_validation_forward_raises_without_field() -> None:
 
     m = _net()
     strat = object.__new__(FieldConditionedINRStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=m)
     strat._inr_use_field = True
     with pytest.raises(ValueError, match="field_strength_target"):
@@ -196,6 +201,8 @@ def test_compute_losses_accepts_canonical_trainingbatch() -> None:
 
     tb = BatchAdapter.from_dict(_batch())
     strat = object.__new__(FieldConditionedINRStrategy)
+    strat.loop_state = LoopState()
+    strat._loss_weight_table = weight_table({"l1": 1.0})
     strat.env = types.SimpleNamespace(generator=_net())
 
     out = strat._compute_losses_impl(

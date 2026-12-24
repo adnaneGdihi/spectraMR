@@ -50,9 +50,11 @@ class TestGNLConsistencyLoss:
         loss_fn = create_loss("gnl_consistency")
         pred = torch.randn(1, 1, 8, 8, requires_grad=True)
         target = torch.randn(1, 1, 8, 8)
-        loss = loss_fn(pred, target)
+        mask = torch.zeros(1, 1, 8, 8)
+        mask[..., 2:4, 2:4] = 1.0
+        loss = loss_fn(pred, target, marker_mask=mask, marker_prior=torch.ones(1, 1, 8, 8))
         loss.backward()
-        assert pred.grad is not None
+        assert pred.grad is not None and pred.grad.abs().sum() > 0
 
 
 class TestGhostSuppressionLoss:
@@ -111,3 +113,21 @@ def test_an_integer_hr_shift_samples_whole_pixels() -> None:
         img, img, lr_frames=shifted, shifts=torch.tensor([[0.0, 1.0]], dtype=torch.float64)
     )
     assert loss.item() == pytest.approx(0.0, abs=1e-9)
+
+
+@pytest.mark.parametrize("name", CORRECTION_LOSSES)
+def test_a_correction_term_without_its_inputs_raises_in_training(name: str) -> None:
+    """Each degraded to a plain L1 when its marker or LR-frame inputs were absent."""
+    x, y = torch.rand(1, 1, 8, 8), torch.rand(1, 1, 8, 8)
+    module = create_loss(name)
+    opt_out = "allow_missing_lr_frames" if name == "super_resolution_consistency" else (
+        "allow_missing_marker"
+    )
+    module.train()
+    with pytest.raises(ValueError, match=opt_out):
+        module(x, y)
+    module.eval()
+    torch.testing.assert_close(module(x, y), F.l1_loss(x, y))
+    module.train()
+    setattr(module, opt_out, True)
+    torch.testing.assert_close(module(x, y), F.l1_loss(x, y))

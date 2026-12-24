@@ -9,7 +9,8 @@ back without pickle, so the format is safe to share.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -155,3 +156,10 @@ class SafetensorsCodec:
         with safe_open(str(path), framework="pt", device="cpu") as handle:
             wheres = [name.partition(":")[2] for name in handle.keys()]  # noqa: SIM118
         return [where[len(prefix) :] for where in wheres if where.startswith(prefix)]
+
+
+@contextmanager
+def open_checkpoint_tensors(path: str | Path) -> Iterator[Any]:
+    """A lazy CPU read handle on one checkpoint: ``keys``, ``get_slice`` and ``get_tensor``."""
+    with safe_open(str(path), framework="pt", device="cpu") as handle:
+        yield handle

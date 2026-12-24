@@ -32,9 +32,11 @@ from typing import Any
 
 import torch
 
+from spectramr.data.precision import require_device_lift_route
 from spectramr.models.blocks.kspace_geometry_encoding import support_forward_kwargs
 
 from .conformal import ConformalCalibrator
+from .conformal_maps import ConformalMapAccumulator, ConformalMaps
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +60,7 @@ class CalibrationReport:
     alpha: float
     empirical_coverage: float | None
     avg_set_size: float
+    maps: ConformalMaps | None = None
 
 
 class ConformalCalibrationRunner:
@@ -73,6 +76,8 @@ class ConformalCalibrationRunner:
         unpack_batch: Optional callable that maps an arbitrary
             DataLoader batch object to ``(model_input, target)``.
             Default assumes a 2-tuple.
+        predict_pair: Optional callable ``batch -> (prediction, target)`` that owns the whole
+            forward (conditioning kwargs included); it replaces ``unpack_batch`` + ``model``.
     """
 
     def __init__(
@@ -81,11 +86,15 @@ class ConformalCalibrationRunner:
         calibrator: ConformalCalibrator,
         device: torch.device | str = "cpu",
         unpack_batch: Callable[[Any], tuple[Any, torch.Tensor]] | None = None,
+        predict_pair: Callable[[Any], tuple[torch.Tensor, torch.Tensor]] | None = None,
+        maps: bool = False,
     ) -> None:
         self._model = model
         self._calibrator = calibrator
         self._device = torch.device(device)
         self._unpack = unpack_batch or _default_unpack
+        self._predict_pair = predict_pair
+        self._maps = maps
 
     # ------------------------------------------------------------------
     # Public surface
@@ -114,13 +123,17 @@ class ConformalCalibrationRunner:
             :class:`CalibrationReport` with quantile, sample count, and
             optional empirical coverage.
         """
+        require_device_lift_route("conformal calibration (CalibrationRunner)")
         self._model.eval()
         with torch.no_grad():
             self._calibrator.fit(self._yield_pairs(calibration_loader))
 
         emp_cov: float | None = None
+        maps: ConformalMaps | None = None
         if test_loader is not None:
-            emp_cov = self._compute_empirical_coverage(test_loader)
+            emp_cov, maps = self._compute_empirical_coverage(test_loader)
+        elif self._maps:
+            raise ValueError("certification.conformal.maps needs a test loader; none was provided.")
 
         return CalibrationReport(
             quantile=self._calibrator.quantile,
@@ -128,6 +141,7 @@ class ConformalCalibrationRunner:
             alpha=self._calibrator.alpha,
             empirical_coverage=emp_cov,
             avg_set_size=2.0 * self._calibrator.quantile,
+            maps=maps,
         )
 
     # ------------------------------------------------------------------
@@ -137,11 +151,19 @@ class ConformalCalibrationRunner:
     def _yield_pairs(self, loader: Iterable[Any]) -> Iterable[tuple[torch.Tensor, torch.Tensor]]:
         """Lazy generator of ``(prediction, target)`` pairs."""
         for batch in loader:
-            inputs, target = self._unpack(batch)
-            inputs = _to_device(inputs, self._device)
-            target = target.to(self._device)
-            pred = self._predict(inputs)
-            yield pred, target
+            yield self._pair(batch)
+
+    def _pair(self, batch: Any) -> tuple[Any, torch.Tensor]:
+        """``(prediction, target)`` on the runner's device."""
+        if self._predict_pair is not None:
+            pred, target = self._predict_pair(_to_device(batch, self._device))
+            if pred is None or target is None:
+                raise ValueError("calibration batch yielded no (prediction, target) pair.")
+            return pred, target
+        inputs, target = self._unpack(batch)
+        inputs = _to_device(inputs, self._device)
+        target = target.to(self._device)
+        return self._predict(inputs), target
 
     def _predict(self, inputs: Any) -> Any:
         """``model(inputs)``, with the measurement's support for a geometry-plane model.
@@ -153,19 +175,22 @@ class ConformalCalibrationRunner:
             return self._model(inputs)
         return self._model(inputs, **support_forward_kwargs(self._model, inputs))
 
-    def _compute_empirical_coverage(self, test_loader: Iterable[Any]) -> float:
-        """Average per-batch coverage on the held-out test loader."""
+    def _compute_empirical_coverage(
+        self, test_loader: Iterable[Any]
+    ) -> tuple[float, ConformalMaps | None]:
+        """Average per-batch coverage on the held-out test loader, plus the maps when requested."""
+        acc = ConformalMapAccumulator() if self._maps else None
         with torch.no_grad():
             coverages: list[float] = []
             for batch in test_loader:
-                inputs, target = self._unpack(batch)
-                inputs = _to_device(inputs, self._device)
-                target = target.to(self._device)
-                pred = self._predict(inputs)
+                pred, target = self._pair(batch)
                 coverages.append(self._calibrator.empirical_coverage(pred, target))
+                if acc is not None:
+                    acc.update(pred, target, self._calibrator.quantile)
+        maps = acc.finalize() if acc is not None and coverages else None
         if not coverages:
-            return 0.0
-        return float(sum(coverages) / len(coverages))
+            return 0.0, maps
+        return float(sum(coverages) / len(coverages)), maps
 
 
 # ---------------------------------------------------------------------------

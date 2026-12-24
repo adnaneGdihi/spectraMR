@@ -132,7 +132,7 @@ class ClinicalTrustAnalyzer(nn.Module):
         """Default adjoint operator: centered IFFT."""
         return ifft2c(kspace)
 
-    def compute_null_space_residual(
+    def compute_data_consistency_residual(
         self,
         prediction: torch.Tensor,
         raw_kspace: torch.Tensor,
@@ -279,25 +279,7 @@ class ClinicalTrustAnalyzer(nn.Module):
             b0_map: ΔB₀ map [B, 1, H, W]. None to skip.
 
         Returns:
-            TrustAnalysisResult with prediction, trust_map, and Jacobians.
-
-        forward method for ClinicalTrustAnalyzer.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            generator (nn.Module): Expected input tensor.
-            x_input (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            raw_kspace (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            mask (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t1_map (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            b0_map (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            TrustAnalysisResult: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            TrustAnalysisResult with prediction, trust_map, and Jacobians."""
         # Build physical params dict for Jacobian
         physical_params: dict[str, torch.Tensor] = {}
         if t1_map is not None:
@@ -315,7 +297,7 @@ class ClinicalTrustAnalyzer(nn.Module):
             prediction = generator(x_input)
 
         # Null-space residual
-        trust_map, kspace_residual = self.compute_null_space_residual(
+        trust_map, kspace_residual = self.compute_data_consistency_residual(
             prediction,
             raw_kspace,
             mask,

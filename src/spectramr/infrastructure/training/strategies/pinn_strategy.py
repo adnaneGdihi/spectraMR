@@ -8,21 +8,38 @@ fitting within the framework's BaseTrainingStrategy.
 
 import logging
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 import numpy as np
 import torch
-from PIL import Image
 
+from spectramr.config.schemas.enums import LifecycleStage
+from spectramr.data.batch_types import read_batch_field
+from spectramr.data.plane_spec.patch_plan import declared_patch_size
 from spectramr.infrastructure.training.builders.environment import TrainingEnvironment
-from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
+    validation_prepared_input,
+)
+from spectramr.infrastructure.training.strategies.pinn_terms import (
+    FIXED_LOSS_KWARGS,
+    SUPPORTED_PDE_TYPES,
+    build_term_losses,
+    listed_state,
+    require_enabled_term,
+    require_pde_k_sq,
+    term_enabled,
+    weight_keys,
+)
+from spectramr.infrastructure.training.strategies.pinn_terms import (
+    TABLE_NAME as _TABLE_NAME,
+)
+from spectramr.models.capabilities import StrategyCapabilities
 from spectramr.models.generators.siren_pinn import SirenSensNet, get_last_shared_layer
-from spectramr.models.losses.registry import create_loss
-from spectramr.shared.utils.safe_io import atomic_save_torch
+from spectramr.models.losses.static_weight import static_loss_weight
+from spectramr.models.losses.weights import canonical_loss_name
 
 logger = logging.getLogger(__name__)
-
 
 class ConcretePINNSensitivityStrategy(BaseTrainingStrategy):
     """Strategy for training PINN for CSM estimation.
@@ -34,6 +51,36 @@ class ConcretePINNSensitivityStrategy(BaseTrainingStrategy):
     - Adaptive gradient weighting (lambda tracking) mid-step
     - Sensitivity map saving (magnitude/phase PNGs + raw tensors)
     """
+
+    capabilities = StrategyCapabilities(
+        paradigm="pinn",
+        # validation_step reports every _compute_losses_impl term as val_<term>.
+        emitted_metrics=frozenset(
+            {
+                "val_g_total_loss",
+                "val_dc_loss",
+                "val_pde_loss",
+                "val_norm_loss",
+                "val_tv_loss",
+                "val_lambda_pde",
+            }
+        ),
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
+    )
+
+    inference_requires: ClassVar[str | None] = (
+        "Its network maps coordinates to coil sensitivities; it takes no image."
+    )
+
+    #: The four terms are computed here and declared by ``losses.pinn`` or a list entry of the same
+    #: name; the network emits sensitivities, not an image, so no image loss is folded.
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset(_TABLE_NAME.values())
+    routed_loss_kwargs: ClassVar[frozenset[str]] = frozenset(_TABLE_NAME.values())
+    _epoch: int = 0
+    fixed_loss_kwargs: ClassVar[dict[str, dict[str, Any]]] = FIXED_LOSS_KWARGS
+    folds_image_losses: ClassVar[bool | None] = False
+    #: The PDE term is off for the first ``warmup_epochs`` epochs: a phase switch, not a weight gate.
+    inline_warmup_ramps: ClassVar[dict[str, str]] = {"helmholtz_pde": "physics.pinn.warmup_epochs"}
 
     def __init__(
         self,
@@ -47,12 +94,21 @@ class ConcretePINNSensitivityStrategy(BaseTrainingStrategy):
 
     def _setup_strategy_specific_components(self) -> None:
         """Setup specialized PINN components securely."""
-        self._verify_strategy_config(expected_modes=("pinn",))
+        self._verify_strategy_config()
 
         # Load specialized losses via the registry
-        self.pde_criterion = create_loss("helmholtz_pde", k_sq=0.0).to(self.device)
-        self.norm_criterion = create_loss("unit_norm_coil").to(self.device)
-        self.tv_criterion = create_loss("magnitude_tv").to(self.device)
+        pde_type = str(self.config.physics.pinn.pde_type).lower()
+        if pde_type not in SUPPORTED_PDE_TYPES:
+            raise ValueError(
+                f"[PINN Strategy] physics.pinn.pde_type={pde_type!r}: the sensitivity field is "
+                f"constrained by one of {list(SUPPORTED_PDE_TYPES)}; declare one of them."
+            )
+        terms, self.loss_term_kwargs = build_term_losses(self.config.losses, self.device)
+        require_pde_k_sq(pde_type, self.loss_term_kwargs["pde"])
+        self.pde_criterion = terms["pde"]
+        self.dc_criterion = terms["pinn_dc"]
+        self.norm_criterion = terms["unit_norm_coil"]
+        self.tv_criterion = terms["magnitude_tv"]
 
         # Cache config values — SSOT: read directly from physics.pinn (PINNConfig)
         self.pinn_cfg = self.config.physics.pinn
@@ -62,41 +118,26 @@ class ConcretePINNSensitivityStrategy(BaseTrainingStrategy):
         self.alpha_ema = self.pinn_cfg.alpha_ema
         self.ema_grad_pde = None
 
-        # Loss weights — SSOT: read from config.losses.pinn (PINNLossesConfig)
-        # Fail loud (CLAUDE.md #9) when the section is missing, rather
-        # than letting ``self.pinn_losses_cfg.lambda_unit_norm_coil`` raise
-        # the cryptic ``'NoneType' object has no attribute
-        # 'lambda_unit_norm_coil'`` observed 2026-05-14 (audit E21).
+        # ``losses.pinn`` is optional: a loss-list entry alone declares and enables a term.
         self.pinn_losses_cfg = self.config.losses.pinn
-        if self.pinn_losses_cfg is None:
-            raise ValueError(
-                "[PINN Strategy] config.losses.pinn is None — the PINN "
-                "strategy requires loss weights (lambda_unit_norm_coil, "
-                "lambda_pde, lambda_magnitude_tv, lambda_pinn_dc) under "
-                "``losses.pinn`` in the experiment YAML. Add a "
-                "``losses:\\n  pinn:\\n    lambda_unit_norm_coil: ...`` "
-                "block."
-            )
-        self.lambda_norm = self.pinn_losses_cfg.lambda_unit_norm_coil
-        self.lambda_pde_max = self.pinn_losses_cfg.lambda_pde
-        self.lambda_tv = self.pinn_losses_cfg.lambda_magnitude_tv
-        self.lambda_dc = self.pinn_losses_cfg.lambda_pinn_dc
+        require_enabled_term(self.config.losses)
+        self.lambda_norm = self._enabled_weight("unit_norm_coil")
+        # The adaptive PDE weight's cap: the arm's physics.pinn.lambda_pde_max, else losses.pinn.lambda_pde.
+        self._declared_pde_cap = self.pinn_cfg.lambda_pde_max
+        self.lambda_pde_max = (
+            self._enabled_weight("pde") if self._declared_pde_cap is None else self._declared_pde_cap
+        )
+        self.lambda_tv = self._enabled_weight("magnitude_tv")
+        self.lambda_dc = self._enabled_weight("pinn_dc")
+        self._weight_keys = weight_keys(self.config.losses)
 
         # Extract dimensions from the generator
         self.model = cast(SirenSensNet, self.generator_model)
         self.num_coils = self.model.num_coils
 
-        # Precompute coordinate grid from the canonical ``data.patch_size``.
-        # The legacy ``image_size`` key was popped into ``patch_size`` by the
-        # data-schema model-validator (data.py:1547-1549), so the old
-        # ``hasattr(self.config.data, "image_size")`` probe was permanently
-        # False and the precompute silently fell back to (256, 256). Read the
-        # canonical, normalized (W, H, D) tuple instead (audit 2026-06).
-        # H, W still self-correct from k-space at runtime (see below).
-        self.W, self.H = (
-            self.config.data.sampling.patch_size[0],
-            self.config.data.sampling.patch_size[1],
-        )
+        # data.sampling.patch_size is (H, W, D): index 0 is the row axis, as in k-space's shape[-2:].
+        patch = declared_patch_size(self.config.data.sampling, "the PINN strategy")
+        self.H, self.W = patch[0], patch[1]
 
         y, x = torch.meshgrid(
             torch.linspace(-1, 1, self.H, device=self.device),
@@ -117,6 +158,39 @@ class ConcretePINNSensitivityStrategy(BaseTrainingStrategy):
         # Configurable save interval (typed field in PINNConfig)
         self._csm_save_interval = self.pinn_cfg.map_save_interval
 
+    def _live_weight(self, term: str, static: float) -> float:
+        """``static`` for a disabled term, else the declared weight at the live iteration."""
+        if static == 0.0:
+            return static
+        return self._live_or_static_weight(self._weight_keys[term], static)
+
+    def _enabled_weight(self, term: str) -> float:
+        """The declared weight of ``term`` when it is enabled, else 0.0.
+
+        A loss-list entry named ``_TABLE_NAME[term]`` declares it, else ``losses.pinn.lambda_<term>``
+        must be written; the two must agree.
+        """
+        losses, cfg = self.config.losses, self.pinn_losses_cfg
+        if not term_enabled(losses, term):
+            return 0.0
+        field, name = f"lambda_{term}", _TABLE_NAME[term]
+        table = self._weight_table
+        lam_name = canonical_loss_name(field)
+        lam_written = cfg is not None and field in cfg.model_fields_set
+        if listed_state(losses, term) is None:
+            if not lam_written:
+                raise ValueError(
+                    f"losses.pinn.enable_{term} is true but its weight is not declared; state "
+                    f"losses.pinn.{field} or a loss-list entry named '{name}'."
+                )
+            return static_loss_weight(table, lam_name)
+        listed = static_loss_weight(table, name)
+        if lam_written and abs(static_loss_weight(table, lam_name) - listed) > 1e-12:
+            raise ValueError(
+                f"losses.pinn.{field} and the loss-list entry '{name}' declare different weights."
+            )
+        return listed
+
     def _compute_losses_impl(
         self,
         input_batch: torch.Tensor,
@@ -129,15 +203,22 @@ class ConcretePINNSensitivityStrategy(BaseTrainingStrategy):
         Note: For PINN, input_batch represents the undersampled k-space data y,
         Target is unused.
         """
-        batch = kwargs.get("batch", {})
-        kspace_y = batch.get("measured_kspace", input_batch)
-        mask = batch.get("mask", None)
+        batch = kwargs.get("batch")
+        kspace_y = read_batch_field(batch, "measured_kspace")
+        mask = read_batch_field(batch, "mask")
+        if kspace_y is None or mask is None:
+            raise ValueError(
+                "pinn requires batch['measured_kspace'] and batch['mask'] (the acquired data and "
+                "its sampling pattern); the loader published "
+                f"measured_kspace={'present' if kspace_y is not None else 'absent'}, "
+                f"mask={'present' if mask is not None else 'absent'}."
+            )
 
         # Per CLAUDE.md #2 (no raw torch.fft.* outside fft_ops), centered
         # FFT/iFFT go through fft2c/ifft2c. They handle fftshift, ortho
         # normalization, AMP-fp32 wrapping, and complex coercion in one
         # place. See TODO/audit/06_strategies_specialised.md F10.
-        from spectramr.infrastructure.physics.fft_ops import _to_complex, fft2c, ifft2c
+        from spectramr.infrastructure.physics.fft_ops import _to_complex, ifft2c
 
         # Convert potentially real-stacked k-space (e.g. [8, 256, 256]) to complex (e.g. [4, 256, 256])
         kspace_y_complex = _to_complex(kspace_y)
@@ -151,12 +232,9 @@ class ConcretePINNSensitivityStrategy(BaseTrainingStrategy):
         while kspace_y_complex.dim() > 3:
             kspace_y_complex = kspace_y_complex[0]
 
-        if mask is None:
-            mask_t = torch.ones_like(kspace_y_complex[0])
-        else:
-            mask_t = mask.squeeze()
-            while mask_t.dim() > 2:
-                mask_t = mask_t[0]
+        mask_t = mask.squeeze()
+        while mask_t.dim() > 2:
+            mask_t = mask_t[0]
 
         # -----------------------------------------------------------------
         # TOPOLOGICAL FIX: Absolute Data Normalization
@@ -190,20 +268,19 @@ class ConcretePINNSensitivityStrategy(BaseTrainingStrategy):
             self.num_coils, self.H, self.W
         )
 
-        # Centered 2D FFT — fft2c handles shifts and ortho norm.
-        k_predicted = fft2c(img_predicted)
-
-        masked_pred = k_predicted * mask_t
-
-        dc_mse = torch.mean(torch.view_as_real(masked_pred - kspace_y_norm) ** 2)
-        dc_loss = self.lambda_dc * dc_mse
+        # The registered loss applies fft2c and the mask itself.
+        dc_mse = self.dc_criterion(img_predicted[None], kspace_y_norm[None], mask_t[None, None])
+        lambda_dc = self._live_weight("pinn_dc", self.lambda_dc)
+        lambda_norm = self._live_weight("unit_norm_coil", self.lambda_norm)
+        lambda_tv = self._live_weight("magnitude_tv", self.lambda_tv)
+        dc_loss = lambda_dc * dc_mse
 
         # 2. Auxiliary Physics Priors
         # -----------------------------------------------------------------
         norm_loss = self.norm_criterion(S_r_full, S_i_full)
 
         tv_loss = torch.tensor(0.0, device=self.device)
-        if self.lambda_tv > 0:
+        if lambda_tv > 0:
             tv_loss = self.tv_criterion(S_r_full, S_i_full, shape=(self.H, self.W))
 
         # 3. Total Loss Composition & Curriculum
@@ -212,7 +289,7 @@ class ConcretePINNSensitivityStrategy(BaseTrainingStrategy):
             # Phase 1: Pure Data Anchoring (Dirichlet Boundary Setup)
             pde_loss = torch.tensor(0.0, device=self.device)
             lambda_pde_clamped = torch.tensor(0.0, device=self.device)
-            total_loss = dc_loss + self.lambda_norm * norm_loss + self.lambda_tv * tv_loss
+            total_loss = dc_loss + lambda_norm * norm_loss + lambda_tv * tv_loss
         else:
             # Phase 2: Physics-Informed Extrapolation
             # Randomly sample collocation points to prevent CUDA OOM on the Laplacian
@@ -241,13 +318,18 @@ class ConcretePINNSensitivityStrategy(BaseTrainingStrategy):
                 )
 
             lambda_pde_val = max_grad_dc / (self.ema_grad_pde + 1e-8)
-            lambda_pde_clamped = torch.clamp(lambda_pde_val, max=self.lambda_pde_max)
+            pde_cap = (
+                self._declared_pde_cap
+                if self._declared_pde_cap is not None
+                else self._live_weight("pde", self.lambda_pde_max)
+            )
+            lambda_pde_clamped = torch.clamp(lambda_pde_val, max=pde_cap)
 
             total_loss = (
                 dc_loss
                 + lambda_pde_clamped.detach() * pde_loss
-                + self.lambda_norm * norm_loss
-                + self.lambda_tv * tv_loss
+                + lambda_norm * norm_loss
+                + lambda_tv * tv_loss
             )
 
         # Build loss dictionary for logging (detach components)
@@ -310,13 +392,16 @@ class ConcretePINNSensitivityStrategy(BaseTrainingStrategy):
 
         # --- 2. Save raw tensor ---
         pt_path = self._csm_output_dir / f"sensitivity_maps_epoch{epoch:04d}_step{step:06d}.pt"
-        atomic_save_torch(
+        # Deferred: the native plane stays off training imports.
+        from spectramr.data.plane.writers.service import WRITER
+
+        WRITER.write_payload(
+            pt_path,
             {
                 "complex": S_complex.cpu(),
                 "magnitude": magnitude.cpu(),
                 "phase": phase.cpu(),
             },
-            pt_path,
         )
         logger.info("[PINN-CSM] Saved raw tensor: %s", pt_path)
 
@@ -461,22 +546,27 @@ class ConcretePINNSensitivityStrategy(BaseTrainingStrategy):
         else:
             arr = np.zeros_like(arr)
 
+        pixels = (arr * 255).astype(np.uint8)
         if colormap == "hsv":
             try:
                 import matplotlib.cm as cm
 
-                mapped = cm.hsv(arr)  # (H, W, 4) RGBA float in [0, 1]
-                img = Image.fromarray((mapped[:, :, :3] * 255).astype(np.uint8))
+                pixels = (cm.hsv(arr)[:, :, :3] * 255).astype(np.uint8)  # (H, W, 3)
             except ImportError:
-                img = Image.fromarray((arr * 255).astype(np.uint8), mode="L")
-        else:
-            img = Image.fromarray((arr * 255).astype(np.uint8), mode="L")
+                pass
 
-        img.save(path)
+        # Deferred: the native plane stays off training imports.
+        from spectramr.data.plane.writers.service import WRITER
+
+        WRITER.write_image(path, pixels)
 
     # ------------------------------------------------------------------
     # Lifecycle hooks
     # ------------------------------------------------------------------
+
+    def on_epoch_start(self, epoch: int) -> None:
+        super().on_epoch_start(epoch)
+        self._epoch = epoch
 
     def on_epoch_end(self, epoch: int, metrics: dict[str, float]) -> None:
         """Save sensitivity maps at the configured interval.
@@ -493,7 +583,9 @@ class ConcretePINNSensitivityStrategy(BaseTrainingStrategy):
             # Live iteration (loop_state seam): the frozen ``self.env.step``
             # labelled every saved sensitivity map "step 0", so successive
             # epochs wrote indistinguishable filenames (pitfall #16).
-            step = resolve_loop_iteration(self)
+            # A filename label only, and this hook can run before any loop exists.
+            loop_state = getattr(self, "loop_state", None)
+            step = loop_state.iteration if loop_state is not None else 0
             self._save_sensitivity_maps(epoch=epoch, step=step)
 
     # ------------------------------------------------------------------
@@ -514,6 +606,9 @@ class ConcretePINNSensitivityStrategy(BaseTrainingStrategy):
         # even though the pipeline calls this inside a torch.no_grad() context.
         with torch.enable_grad():
             input_batch, target_batch = self._unpack_batch(val_batch)
+            input_batch = validation_prepared_input(self, input_batch)
+            # The declared chains, as base.train_step applies them before the loss.
+            input_batch, target_batch = self._validation_chained_pair(input_batch, target_batch)
 
             self.env.generator.eval()
 
@@ -538,8 +633,8 @@ class ConcretePINNSensitivityStrategy(BaseTrainingStrategy):
                 loss_tensors = self._compute_losses_impl(
                     input_batch=input_batch,
                     target_batch=target_batch,
-                    epoch=0,
-                    batch=val_batch,
+                    epoch=self._epoch,
+                    batch=batch_data,
                 )
 
             # Convert tensor dictionary to scalar floats with 'val_' prefix

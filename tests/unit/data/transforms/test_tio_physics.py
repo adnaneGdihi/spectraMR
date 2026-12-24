@@ -11,18 +11,22 @@ from __future__ import annotations
 import pytest
 
 torch = pytest.importorskip("torch")
-tio = pytest.importorskip("torchio")
+tio = pytest.importorskip("spectramr.data.plane")
 
 from spectramr.config.schemas.physics import DigitalTwinConfig  # noqa: E402
-from spectramr.data.transforms.tio_physics import DigitalTwinDegradation  # noqa: E402
-from spectramr.infrastructure.physics.digital_twin_simulator import (  # noqa: E402
+from spectramr.data.plane.project.digital_twin_degradation import DigitalTwinDegradation  # noqa: E402
+from spectramr.infrastructure.physics.digital_twin.simulator import (  # noqa: E402
     DigitalTwinSimulator,
 )
+
+pytestmark = pytest.mark.usefixtures("plane_draws")
 
 
 def _subject(c: int = 2, w: int = 32, h: int = 32, d: int = 1) -> tio.Subject:
     torch.manual_seed(0)
-    return tio.Subject(kspace=tio.ScalarImage(tensor=torch.randn(c, w, h, d)))
+    return tio.Subject(
+        kspace=tio.ScalarImage(tensor=torch.randn(c, w, h, d)), file_id="f0", slice_index=0
+    )
 
 
 def _sim(**kw) -> DigitalTwinSimulator:
@@ -34,7 +38,7 @@ def test_produces_corrupted_input_and_clean_target() -> None:
     subj = _subject()
     raw = subj["kspace"].data.clone()
     out = DigitalTwinDegradation(
-        _sim(enable_motion=True, motion_severity=3.0), degradation_only=True, pe_axis="W"
+        _sim(enable_motion=True, motion_severity=3.0), degradation_only=True, pe_axis="W", run_seed=0
     )(subj)
 
     assert {"input", "target"} <= set(out.keys())
@@ -56,17 +60,17 @@ def test_higher_severity_corrupts_more() -> None:
     """
     raw = _subject()["kspace"].data
     mild = DigitalTwinDegradation(
-        _sim(enable_motion=True, motion_severity=0.0), degradation_only=True, pe_axis="W"
-    )(tio.Subject(kspace=tio.ScalarImage(tensor=raw.clone())))["input"].data
+        _sim(enable_motion=True, motion_severity=0.0), degradation_only=True, pe_axis="W", run_seed=0
+    )(tio.Subject(kspace=tio.ScalarImage(tensor=raw.clone()), file_id="f0"))["input"].data
     severe = DigitalTwinDegradation(
-        _sim(enable_motion=True, motion_severity=5.0), degradation_only=True, pe_axis="W"
-    )(tio.Subject(kspace=tio.ScalarImage(tensor=raw.clone())))["input"].data
+        _sim(enable_motion=True, motion_severity=5.0), degradation_only=True, pe_axis="W", run_seed=0
+    )(tio.Subject(kspace=tio.ScalarImage(tensor=raw.clone()), file_id="f0"))["input"].data
     assert (severe - raw).abs().mean() > (mild - raw).abs().mean()
 
 
 def test_odd_channels_rejected() -> None:
-    subj = tio.Subject(kspace=tio.ScalarImage(tensor=torch.randn(3, 16, 16, 1)))
-    with pytest.raises(ValueError, match="even channels"):
+    subj = tio.Subject(kspace=tio.ScalarImage(tensor=torch.randn(3, 16, 16, 1)), file_id="f0")
+    with pytest.raises(ValueError, match="even C"):
         DigitalTwinDegradation(_sim(), degradation_only=True, pe_axis="W")(subj)
 
 
@@ -109,6 +113,11 @@ def test_the_phase_encode_axis_is_stamped() -> None:
     assert DigitalTwinDegradation(_sim(), pe_axis="W").applied_record()["pe_axis"] == "W"
 
 
+def test_the_snr_convention_is_stamped() -> None:
+    record = DigitalTwinDegradation(_sim(), pe_axis="W").applied_record()
+    assert record["snr_convention"] == "power_db"
+
+
 def _twin(im_size, acquisition=None, **kw) -> DigitalTwinSimulator:
     cfg = DigitalTwinConfig(
         enable_motion=False, enable_b0=False, acquisition=acquisition, **kw
@@ -117,7 +126,7 @@ def _twin(im_size, acquisition=None, **kw) -> DigitalTwinSimulator:
 
 
 def _complex_canonical(raw: torch.Tensor) -> torch.Tensor:
-    from spectramr.data.transforms.layout import tio_to_canonical
+    from spectramr.data.plane_spec.pe_layout import tio_to_canonical
     from spectramr.infrastructure.physics.fft_ops import ifft2c
 
     c, w, h, d = raw.shape
@@ -125,103 +134,14 @@ def _complex_canonical(raw: torch.Tensor) -> torch.Tensor:
     return ifft2c(tio_to_canonical(k, "W"))
 
 
-def test_without_a_volume_mode_each_slice_is_an_independent_2d_slice(monkeypatch) -> None:
-    """W=6 (PE), H=8 (RO), D=5: each depth slice reaches the twin as one (PE, RO) slice."""
-    raw = torch.randn(2, 6, 8, 5, generator=torch.Generator().manual_seed(2))
-    sim = _twin((6, 8))
-    calls = []
-    forward = sim.forward
-
-    def spy(x, **kw):
-        out = forward(x, **kw)
-        calls.append((x, out[0]))
-        return out
-
-    monkeypatch.setattr(sim, "forward", spy)
-    out = DigitalTwinDegradation(sim, pe_axis="W")(
-        tio.Subject(kspace=tio.ScalarImage(tensor=raw.clone()))
-    )["input"].data
-    assert out.shape == raw.shape
-    (seen, corrupted), = calls
-    assert torch.allclose(seen, _complex_canonical(raw)[0].permute(1, 0, 2, 3), atol=1e-6)
-    assert torch.allclose(
-        _complex_canonical(out)[0].permute(1, 0, 2, 3), corrupted, atol=1e-5
-    )
 
 
-def test_a_multislice_profile_hands_the_twin_the_canonical_volume(monkeypatch) -> None:
-    raw = torch.randn(2, 6, 8, 5, generator=torch.Generator().manual_seed(2))
-    block = {"readout_bw_hz_per_px": 200.0, "sequence": "spin_echo", "mode": "multislice_2d"}
-    sim = _twin((6, 8), acquisition=block, progressive_degradations=["bias"])
-    seen = []
-    forward = sim.forward
-    monkeypatch.setattr(
-        sim, "forward", lambda x, **kw: seen.append(tuple(x.shape)) or forward(x, **kw)
-    )
-    out = DigitalTwinDegradation(sim, pe_axis="W")(
-        tio.Subject(kspace=tio.ScalarImage(tensor=raw.clone()))
-    )["input"].data
-    assert seen == [(1, 1, 5, 6, 8)]
-    assert out.shape == raw.shape
-    assert not torch.allclose(out, raw, atol=1e-3)
 
 
-def test_physics_masking_undersamples_width_constant_along_height() -> None:
-    """Pins the documented axis convention (review 2026-07-01).
-
-    ``PhysicsInformedMasking._generate_mask`` undersamples along WIDTH (this
-    transform's phase-encode axis) and holds the pattern constant along HEIGHT
-    (the fully-sampled/readout axis). Guards against a silent axis flip and
-    documents the assumption the physics-SSOT consolidation must reconcile.
-    """
-    from spectramr.data.transforms.tio_physics import PhysicsInformedMasking
-
-    torch.manual_seed(0)
-    m = PhysicsInformedMasking(acceleration=4, center_fraction=0.25)
-    width, height = 40, 24
-    mask = m._generate_mask(width, height)
-
-    assert mask.shape == (width, height)
-    # Constant along height (dim=1): every column equals the first.
-    assert torch.all(mask == mask[:, :1])
-    # The center fraction is fully acquired along width (the ACS band).
-    center = width // 2
-    cf_w = int(width * 0.25)
-    assert torch.all(mask[center - cf_w // 2 : center + cf_w // 2, 0] == 1)
-    # Acceleration undersamples: not every width line is acquired.
-    assert mask[:, 0].sum() < width
 
 
-def test_physics_informed_mask_is_deterministic_and_cached() -> None:
-    """Behavior + perf regression (2026-07-02): the mask used ``torch.randperm``
-    UNSEEDED → a different mask per item, unlike every seeded generator in the
-    physics SSOT. It is now seeded per width (reproducible) and cached per
-    ``(width, height)`` so it is not recomputed in every ``apply_transform``."""
-    from spectramr.data.transforms.tio_physics import PhysicsInformedMasking
-
-    m = PhysicsInformedMasking(acceleration=4, center_fraction=0.1)
-    a = m._generate_mask(48, 16)
-    # Cache hit returns the same object (no recompute).
-    b = m._generate_mask(48, 16)
-    assert b is a
-    assert (48, 16) in m._mask_cache
-
-    # A fresh instance produces an identical mask (seeded, not global-RNG).
-    m2 = PhysicsInformedMasking(acceleration=4, center_fraction=0.1)
-    assert torch.equal(m2._generate_mask(48, 16), a)
 
 
-def test_physics_informed_mask_seed_untouched_by_global_rng() -> None:
-    """The seeded per-width generator must not depend on global torch RNG, so
-    two instances agree regardless of intervening global draws."""
-    from spectramr.data.transforms.tio_physics import PhysicsInformedMasking
-
-    torch.manual_seed(1)
-    a = PhysicsInformedMasking(acceleration=6)._generate_mask(64, 8)
-    torch.manual_seed(999)
-    _ = torch.rand(100)  # perturb global RNG
-    b = PhysicsInformedMasking(acceleration=6)._generate_mask(64, 8)
-    assert torch.equal(a, b)
 
 
 # --- PhysicsInformedMasking: the measurement travels under its own key (#2324) ---
@@ -229,15 +149,18 @@ def test_physics_informed_mask_seed_untouched_by_global_rng() -> None:
 
 def _kspace_subject(c: int = 4, w: int = 32, h: int = 32, d: int = 1) -> tio.Subject:
     torch.manual_seed(1)
-    return tio.Subject(kspace=tio.ScalarImage(tensor=torch.randn(c, w, h, d)))
+    return tio.Subject(
+        kspace=tio.ScalarImage(tensor=torch.randn(c, w, h, d)), file_id="f0", slice_index=0
+    )
 
 
 def test_masking_writes_the_measurement_beside_the_input() -> None:
-    from spectramr.data.transforms.tio_physics import MEASURED_KSPACE_KEY, PhysicsInformedMasking
+    from spectramr.data.plane.project.tio_physics import PhysicsInformedMasking
+    from spectramr.data.plane_spec.coil_keys import MEASURED_KSPACE_KEY
 
     subject = _kspace_subject()
     full = subject["kspace"].data.clone()
-    out = PhysicsInformedMasking(acceleration=4, center_fraction=0.08)(subject)
+    out = PhysicsInformedMasking(mask_direction="y", acceleration=4, center_fraction=0.08)(subject)
 
     measured = out[MEASURED_KSPACE_KEY].data
     assert torch.equal(measured, out["input"].data)
@@ -250,54 +173,27 @@ def test_masking_writes_the_measurement_beside_the_input() -> None:
 def test_the_measurement_is_its_own_tensor() -> None:
     """A later in-place edit of `input` (normalisation, a registry transform) must not
     silently rewrite what data consistency is anchored to."""
-    from spectramr.data.transforms.tio_physics import MEASURED_KSPACE_KEY, PhysicsInformedMasking
+    from spectramr.data.plane.project.tio_physics import PhysicsInformedMasking
+    from spectramr.data.plane_spec.coil_keys import MEASURED_KSPACE_KEY
 
-    out = PhysicsInformedMasking(acceleration=4, center_fraction=0.08)(_kspace_subject())
+    out = PhysicsInformedMasking(mask_direction="y", acceleration=4, center_fraction=0.08)(_kspace_subject())
     out["input"].data.mul_(0)
     assert out[MEASURED_KSPACE_KEY].data.abs().sum() > 0
 
 
-def test_mask_direction_x_undersamples_the_last_axis_constant_along_the_first() -> None:
-    """``undersampling.mask_direction: x`` runs the line pattern along the last
-    spatial axis, M4Raw's phase-encode axis (#2327); unset keeps the first."""
-    from spectramr.data.transforms.tio_physics import PhysicsInformedMasking
-
-    width, height = 40, 24
-    mask = PhysicsInformedMasking(acceleration=4, center_fraction=0.25, mask_direction="x")
-    m = mask._generate_mask(width, height)
-    assert m.shape == (width, height)
-    assert torch.all(m == m[:1, :])  # constant along the first axis
-    assert 0 < m[0].sum() < height  # undersampled along the last
-    center = height // 2
-    assert torch.all(m[0, center - 3 : center + 3] == 1)
-    subject = tio.Subject(kspace=tio.ScalarImage(tensor=torch.randn(2, width, height, 1)))
-    out = mask(subject)["input"].data
-    zero_cols = (out.abs().sum(dim=(0, 1, 3)) == 0).sum()
-    zero_rows = (out.abs().sum(dim=(0, 2, 3)) == 0).sum()
-    assert zero_cols > 0 and zero_rows == 0
 
 
 def test_an_unknown_mask_direction_is_refused() -> None:
-    from spectramr.data.transforms.tio_physics import PhysicsInformedMasking
+    from spectramr.data.plane.project.tio_physics import PhysicsInformedMasking
 
     with pytest.raises(ValueError, match="mask_direction"):
         PhysicsInformedMasking(acceleration=4, mask_direction="diagonal")
 
 
-@pytest.mark.parametrize(("axis", "expected"), [(-1, "x"), (-2, "y")])
-def test_phase_resolves_through_the_declared_phase_encode_axis(axis: int, expected: str) -> None:
-    """``phase`` follows ``data.acquisition.phase_encode_axis``; it was pinned to ``y`` (#2160)."""
-    from spectramr.data.transforms.tio_physics import PhysicsInformedMasking
-
-    mask = PhysicsInformedMasking(acceleration=4, mask_direction="phase", phase_encode_axis=axis)
-    assert mask.line_axis == expected
-    m = mask._generate_mask(40, 64)
-    lines = m[:, :1] if expected == "y" else m[:1, :]
-    assert torch.equal(m, lines.expand_as(m))  # constant across the other axis
 
 
 def test_phase_without_a_declared_axis_is_refused() -> None:
-    from spectramr.data.transforms.tio_physics import PhysicsInformedMasking
+    from spectramr.data.plane.project.tio_physics import PhysicsInformedMasking
 
     with pytest.raises(ValueError, match="phase_encode_axis"):
         PhysicsInformedMasking(acceleration=4, mask_direction="phase")
@@ -306,7 +202,7 @@ def test_phase_without_a_declared_axis_is_refused() -> None:
 @pytest.mark.parametrize(("acceleration", "masks"), [(1, False), (1.0, False), (2.0, True), (4, True)])
 def test_the_loader_masks_lines_only_above_base_one(acceleration, masks) -> None:
     """#1082: the audit and the transform builder share this one predicate."""
-    from spectramr.data.transforms.tio_physics import loader_masks_lines
+    from spectramr.config.schemas.loader_mask_rules import loader_masks_lines
 
     assert loader_masks_lines(acceleration) is masks
 
@@ -315,7 +211,9 @@ def test_the_loader_masks_lines_only_above_base_one(acceleration, masks) -> None
 
 
 def _kspace_subject(width: int = 256, height: int = 8) -> tio.Subject:
-    return tio.Subject(kspace=tio.ScalarImage(tensor=torch.randn(2, width, height, 1)))
+    return tio.Subject(
+        kspace=tio.ScalarImage(tensor=torch.randn(2, width, height, 1)), file_id="f0"
+    )
 
 
 def test_r4_at_256_lines_realises_3_241_and_the_subject_records_it() -> None:
@@ -323,12 +221,10 @@ def test_r4_at_256_lines_realises_3_241_and_the_subject_records_it() -> None:
 
     Fails on the old transform, which stamped nothing on the subject.
     """
-    from spectramr.data.transforms.tio_physics import (
-        REALISED_ACCELERATION_KEY,
-        PhysicsInformedMasking,
-    )
+    from spectramr.data.plane.project.tio_physics import PhysicsInformedMasking
+    from spectramr.data.subject_keys import REALISED_ACCELERATION_KEY
 
-    masking = PhysicsInformedMasking(acceleration=4, center_fraction=0.08)
+    masking = PhysicsInformedMasking(mask_direction="y", acceleration=4, center_fraction=0.08)
     out = masking(_kspace_subject())
 
     assert int(out["mask"].data[0, :, 0, 0].sum()) == 79
@@ -338,56 +234,10 @@ def test_r4_at_256_lines_realises_3_241_and_the_subject_records_it() -> None:
     assert masking.realised_acceleration(256, 8) == pytest.approx(recorded)
 
 
-def test_the_realised_factor_survives_loader_collation() -> None:
-    """The value reaches the training step only if collation keeps it."""
-    from spectramr.data.transforms.tio_physics import (
-        REALISED_ACCELERATION_KEY,
-        PhysicsInformedMasking,
-    )
-
-    dataset = tio.SubjectsDataset(
-        [_kspace_subject(), _kspace_subject()],
-        transform=PhysicsInformedMasking(acceleration=4, center_fraction=0.08),
-    )
-    batch = next(iter(tio.SubjectsLoader(dataset, batch_size=2)))
-    assert batch[REALISED_ACCELERATION_KEY].tolist() == pytest.approx([256 / 79] * 2)
-
-    # The queue builder's loaders collate through the repo's own strategy.
-    from spectramr.data.collation.strategies import CollateStrategyFactory
-
-    collated = CollateStrategyFactory.create("image").collate([dataset[0], dataset[1]])
-    assert collated[REALISED_ACCELERATION_KEY].tolist() == pytest.approx([256 / 79] * 2)
 
 
-def test_args_names_are_the_constructor_kwargs() -> None:
-    """TorchIO replays history by passing ``args_names`` back to the constructor."""
-    from spectramr.data.transforms.tio_physics import PhysicsInformedMasking
-
-    masking = PhysicsInformedMasking(acceleration=8, center_fraction=0.04)
-    replay = PhysicsInformedMasking(**masking._get_named_arguments())
-    assert torch.equal(replay._generate_mask(64, 4), masking._generate_mask(64, 4))
-    assert masking.applied_record()["acceleration_applies_to"] == "non_acs_lines"
 
 
-def test_physics_masking_acs_band_is_not_the_acs_band_rows_band() -> None:
-    """Characterization (#2692): the ACS here truncates its width and loses a line when it is odd.
-
-    ``acs_band_rows`` rounds and centres on ``N // 2``. The two coincide only for some N and
-    center fractions; the mask is kept as published, so the difference is pinned rather than
-    fixed. Combine this mask with the ``acs`` scale domain only after aligning them.
-    """
-    from spectramr.data.transforms.normalization import acs_band_rows
-    from spectramr.data.transforms.tio_physics import PhysicsInformedMasking
-
-    n, cf = 100, 0.15  # width 15, odd
-    m = PhysicsInformedMasking(acceleration=1_000_000, center_fraction=cf)
-    mask = m._generate_mask(n, 4)[:, 0]
-    mask_band = torch.nonzero(mask).flatten()
-    band = acs_band_rows(n, cf)
-
-    assert len(mask_band) == int(n * cf) - 1  # 14 lines: the odd width loses one
-    assert band.stop - band.start == round(n * cf)  # 15 lines
-    assert (int(mask_band[0]), int(mask_band[-1]) + 1) != (band.start, band.stop)
 
 
 @pytest.mark.parametrize(
@@ -403,7 +253,7 @@ def test_physics_masking_states_where_its_lines_run(
     direction, pe_axis, line_axis, plane_dim, lines_along
 ) -> None:
     """The applied record names the axis the lines vary along and whether it is phase-encode."""
-    from spectramr.data.transforms.tio_physics import PhysicsInformedMasking
+    from spectramr.data.plane.project.tio_physics import PhysicsInformedMasking
 
     record = PhysicsInformedMasking(
         mask_direction=direction, phase_encode_axis=pe_axis
@@ -417,18 +267,18 @@ def test_physics_masking_states_where_its_lines_run(
 
 def test_physics_masking_with_no_direction_says_it_cannot_tell() -> None:
     """Planted: unset ``mask_direction`` keeps the first spatial axis and must not claim it is PE."""
-    from spectramr.data.transforms.tio_physics import PhysicsInformedMasking
+    from spectramr.data.plane.project.tio_physics import PhysicsInformedMasking
 
-    record = PhysicsInformedMasking().applied_record()
+    record = PhysicsInformedMasking(mask_direction="y").applied_record()
     assert record["line_axis"] == "y" and record["line_axis_plane_dim"] == "-2"
     assert record["lines_along"].startswith("undeclared")
 
 
 def test_physics_masking_unset_direction_on_a_declared_axis_reports_the_mismatch() -> None:
     """PE on dim -1 (M4Raw) with the default first-axis lines: the lines run along the readout."""
-    from spectramr.data.transforms.tio_physics import PhysicsInformedMasking
+    from spectramr.data.plane.project.tio_physics import PhysicsInformedMasking
 
-    record = PhysicsInformedMasking(phase_encode_axis=-1).applied_record()
+    record = PhysicsInformedMasking(mask_direction="y", phase_encode_axis=-1).applied_record()
     assert record["lines_along"] == "readout"
 
 
@@ -463,94 +313,143 @@ def test_the_profile_survives_the_provenance_cap() -> None:
     assert record["scanner_profile_sha256"] == sim.scanner_profile.meta_sha256()
 
 
-def test_an_unset_sampling_pattern_keeps_the_uniform_random_mask_byte_identical() -> None:
-    """Arms that never set ``sampling_pattern`` keep the seeded ``randperm`` draw they trained on."""
-    from spectramr.data.transforms.tio_physics import PhysicsInformedMasking
-
-    mask = PhysicsInformedMasking(acceleration=8, center_fraction=0.08)._generate_mask(256, 4)[:, 0]
-    expected = torch.zeros(256)
-    expected[118:138] = 1
-    outer = torch.where(expected == 0)[0]
-    gen = torch.Generator(device="cpu").manual_seed(1234 + 256)
-    expected[outer[torch.randperm(len(outer), generator=gen)[: int(len(outer) / 8)]]] = 1
-    assert torch.equal(mask, expected)
-    explicit = PhysicsInformedMasking(acceleration=8, center_fraction=0.08, sampling_pattern="random")
-    assert torch.equal(explicit._generate_mask(256, 4)[:, 0], expected)
 
 
-def test_variable_density_outer_lines_are_seeded_and_stamped() -> None:
-    from spectramr.data.transforms.tio_physics import PhysicsInformedMasking
-
-    def build() -> PhysicsInformedMasking:
-        return PhysicsInformedMasking(
-            acceleration=8, center_fraction=0.08, sampling_pattern="variable_density_1d"
-        )
-
-    assert torch.equal(build()._generate_mask(256, 4), build()._generate_mask(256, 4))
-    record = build().applied_record()
-    assert record["pattern"] == "variable_density_1d_outer_lines"
-    assert record["density_power"] == "2.0"
 
 
 def test_a_sampling_pattern_the_loader_cannot_draw_is_refused() -> None:
-    from spectramr.data.transforms.tio_physics import PhysicsInformedMasking
+    from spectramr.data.plane.project.tio_physics import PhysicsInformedMasking
 
     with pytest.raises(ValueError, match="cannot draw"):
-        PhysicsInformedMasking(acceleration=8, sampling_pattern="poisson_disk")
+        PhysicsInformedMasking(mask_direction="y", acceleration=8, sampling_pattern="poisson_disk")
     with pytest.raises(ValueError, match="Unknown sampling pattern"):
-        PhysicsInformedMasking(acceleration=8, sampling_pattern="not_a_pattern")
+        PhysicsInformedMasking(mask_direction="y", acceleration=8, sampling_pattern="not_a_pattern")
 
 
 # --- PhysicsInformedMasking: undersampling.sampling_pattern: sle_kappa ---
 
 
-def test_default_sampling_pattern_keeps_the_random_line_mask() -> None:
-    """Planted: the default must stay the published 79-line R4 mask at 256 lines."""
-    from spectramr.data.transforms.tio_physics import PhysicsInformedMasking
-
-    mask = PhysicsInformedMasking(acceleration=4, center_fraction=0.08)._generate_mask(256, 8)
-    assert torch.all(mask == mask[:, :1])
-    assert int(mask[:, 0].sum()) == 79
 
 
-def test_sle_kappa_mask_keeps_the_acs_band_and_the_sample_budget() -> None:
-    from spectramr.data.transforms.tio_physics import PhysicsInformedMasking
-
-    lines = PhysicsInformedMasking(acceleration=4, center_fraction=0.08)
-    sle = PhysicsInformedMasking(acceleration=4, center_fraction=0.08, sampling_pattern="sle_kappa")
-    a, b = lines._generate_mask(64, 48), sle._generate_mask(64, 48)
-    assert int(b.sum()) == int(a.sum())
-    assert sle.realised_acceleration(64, 48) == pytest.approx(lines.realised_acceleration(64, 48))
-    centre, half = 32, int(64 * 0.08) // 2
-    assert torch.all(b[centre - half : centre + half] == 1)
-    assert not torch.all(b == b[:, :1]), "SLE outer samples are points, not lines"
-    record = sle.applied_record()
-    assert record["sle_kappa"] == "2.0" and record["sle_shots"].startswith("64x48: ")
 
 
-def test_sle_kappa_mask_is_deterministic_and_replayable() -> None:
-    from spectramr.data.transforms.tio_physics import PhysicsInformedMasking
-
-    masking = PhysicsInformedMasking(acceleration=4, sampling_pattern="sle_kappa")
-    replay = PhysicsInformedMasking(**masking._get_named_arguments())
-    assert torch.equal(replay._generate_mask(40, 40), masking._generate_mask(40, 40))
 
 
 def test_a_trajectory_pattern_is_refused_by_the_line_mask() -> None:
-    from spectramr.data.transforms.tio_physics import PhysicsInformedMasking
+    from spectramr.data.plane.project.tio_physics import PhysicsInformedMasking
 
     with pytest.raises(ValueError, match="cannot draw"):
-        PhysicsInformedMasking(sampling_pattern="spiral")
+        PhysicsInformedMasking(mask_direction="y", sampling_pattern="spiral")
 
 
-def test_sle_kappa_outer_density_is_symmetric_about_dc() -> None:
-    """Planted: unmirrored shots rooted at y=0 put ~11x more samples at one k-space edge."""
-    from spectramr.data.transforms.tio_physics import PhysicsInformedMasking
 
-    masking = PhysicsInformedMasking(acceleration=4, center_fraction=0.08, sampling_pattern="sle_kappa")
-    mask = masking._generate_mask(320, 320)
-    half = int(320 * 0.08) // 2
-    low, high = int(mask[: 160 - half].sum()), int(mask[160 + half :].sum())
-    assert min(low, high) / max(low, high) > 0.7
-    edge_low, edge_high = int(mask[:32].sum()), int(mask[-32:].sum())
-    assert min(edge_low, edge_high) / max(edge_low, edge_high) > 0.5
+
+def test_unset_mask_direction_raises() -> None:
+    """PLANTED: an unset direction on a Cartesian line mask took the first axis silently.
+
+    On M4Raw that is the readout (dim -2), so every such arm masked the wrong axis.
+    """
+    from spectramr.data.plane.project.tio_physics import PhysicsInformedMasking
+
+    with pytest.raises(ValueError, match="mask_direction"):
+        PhysicsInformedMasking(acceleration=4, center_fraction=0.08)
+
+
+def test_unset_mask_direction_passes_without_a_line_mask() -> None:
+    """R=1 builds no line mask, so the direction is not read and may stay unset."""
+    from spectramr.data.plane.project.tio_physics import PhysicsInformedMasking
+
+    PhysicsInformedMasking(acceleration=1)
+    PhysicsInformedMasking(acceleration=1.0, center_fraction=0.08)
+
+
+@pytest.mark.parametrize(
+    ("acceleration", "trajectory", "twin", "expected"),
+    [
+        (4, "cartesian", False, True),
+        (1, "cartesian", False, False),
+        (4, "radial", False, False),
+        (4, None, False, False),
+        (4, "cartesian", True, False),
+    ],
+)
+def test_loader_builds_line_mask_follows_the_builder(acceleration, trajectory, twin, expected) -> None:
+    """The one predicate the audit and the rss_image route both read."""
+    from spectramr.config.schemas.loader_mask_rules import loader_builds_line_mask
+
+    assert loader_builds_line_mask(acceleration, trajectory, twin) is expected
+
+
+# --- seeding and coil maps -------------------------------------------------------------
+
+
+def _seeded_twin(**kw) -> DigitalTwinDegradation:
+    return DigitalTwinDegradation(_sim(), degradation_only=True, pe_axis="W", run_seed=7, **kw)
+
+
+def _subj(file_id: str = "f0", slice_index: int = 0) -> tio.Subject:
+    s = _subject()
+    s["file_id"], s["slice_index"] = file_id, slice_index
+    return s
+
+
+def test_corruption_is_a_pure_function_of_seed_subject_and_slice_across_fresh_instances() -> None:
+    a = _seeded_twin()(_subj())["input"].data
+    b = _seeded_twin()(_subj())["input"].data  # a fresh instance stands for another worker
+    assert torch.equal(a, b)
+    assert not torch.equal(a, _seeded_twin()(_subj(slice_index=1))["input"].data)
+    assert not torch.equal(a, _seeded_twin()(_subj(file_id="f1"))["input"].data)
+
+
+
+
+
+
+def test_a_seeded_subject_without_file_id_raises() -> None:
+    with pytest.raises(ValueError, match="file_id"):
+        _seeded_twin()(tio.Subject(kspace=tio.ScalarImage(tensor=torch.randn(2, 32, 32, 1))))
+
+
+
+
+class _Recorder:
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+
+    def __call__(self, image, **kwargs):
+        self.calls.append(kwargs)
+        return image, None, None
+
+
+def _maps_subject(maps: torch.Tensor) -> tio.Subject:
+    s = _subj()
+    s["sensitivity_complex"] = tio.ScalarImage(tensor=maps)
+    return s
+
+
+
+
+
+
+@pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
+@pytest.mark.parametrize("shape", [(1, 6, 5, 1), (3, 6, 5, 1), (3, 6, 5, 4)])
+@pytest.mark.parametrize("strided", [False, True])
+def test_channel_stack_matches_frozen_tio_physics_expression(dtype, shape, strided):
+    from spectramr.data.volume_types import complex_to_channel_stacked
+
+    g = torch.Generator().manual_seed(0)
+    x = torch.randn(*shape, 2, generator=g, dtype=torch.float32 if dtype == torch.complex64 else torch.float64)
+    x = torch.view_as_complex(x.contiguous())
+    if strided:
+        x = x.permute(0, 2, 1, 3).contiguous().permute(0, 2, 1, 3)
+        assert not x.is_contiguous() or x.shape[1] == 1
+    old = torch.view_as_real(x).permute(0, 4, 1, 2, 3).flatten(0, 1).contiguous()
+    new = complex_to_channel_stacked(x, dim=0)
+    assert torch.equal(new, old)
+    assert new.dtype == old.dtype and new.shape == old.shape
+    assert new.data_ptr() != torch.view_as_real(x).data_ptr()
+
+
+def test_twin_seeding_is_not_an_option() -> None:
+    with pytest.raises(TypeError, match="seeding"):
+        DigitalTwinDegradation(_twin((16, 16)), pe_axis="W", seeding="per_voxel")

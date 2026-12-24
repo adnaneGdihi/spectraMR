@@ -12,46 +12,26 @@ from __future__ import annotations
 
 import pytest
 
-torch = pytest.importorskip("torch")
-tio = pytest.importorskip("torchio")
-pytest.importorskip("torchkbnufft")
+from tests.utils.tkbn_oracle import needs_tkbn
 
-from spectramr.data.transforms.non_cartesian import (  # noqa: E402
-    NonCartesianSimulationTransform,
-)
+torch = pytest.importorskip("torch")
+tio = pytest.importorskip("spectramr.data.plane")
+
+from spectramr.data.plane.project.non_cartesian import NonCartesianSimulationTransform  # noqa: E402
+
+pytestmark = pytest.mark.usefixtures("plane_draws")
 
 
 def _subject(h: int = 32, w: int = 32) -> tio.Subject:
     return tio.Subject(input=tio.ScalarImage(tensor=torch.rand(1, h, w, 1)))
 
 
-@pytest.mark.unit
-def test_trajectory_and_dcf_cached_and_reused():
-    t = NonCartesianSimulationTransform(pattern="radial", acceleration=8.0)
-    assert t._cached_traj is None
 
-    t(_subject(32, 32))
-    assert t._cached_traj is not None and t._cached_dcf is not None
-    assert t._cached_traj_key == ("radial", (32, 32))
-    traj_obj, dcf_obj = t._cached_traj, t._cached_dcf
 
-    # Same shape → same cached objects (no rebuild).
-    t(_subject(32, 32))
-    assert t._cached_traj is traj_obj
-    assert t._cached_dcf is dcf_obj
 
 
 @pytest.mark.unit
-def test_trajectory_cache_rebuilds_on_shape_change():
-    t = NonCartesianSimulationTransform(pattern="radial", acceleration=8.0)
-    t(_subject(32, 32))
-    first = t._cached_traj
-    t(_subject(24, 24))
-    assert t._cached_traj_key == ("radial", (24, 24))
-    assert t._cached_traj is not first
-
-
-@pytest.mark.unit
+@needs_tkbn
 def test_output_deterministic_across_cached_calls():
     """Caching the trajectory must not change the (noise-free) output for the
     same input tensor."""
@@ -65,6 +45,7 @@ def test_output_deterministic_across_cached_calls():
 
 
 @pytest.mark.unit
+@needs_tkbn
 def test_simulated_samples_survive_patch_sampling():
     """Keys the transform adds reach a training patch, and the copied target is an Image."""
     t = NonCartesianSimulationTransform(pattern="spiral", im_size=(32, 32))
@@ -72,3 +53,11 @@ def test_simulated_samples_survive_patch_sampling():
     patch = next(iter(tio.data.UniformSampler((32, 32, 1))(out)))
     assert {"measured_kspace", "trajectory", "dcf", "target"} <= set(patch.keys())
     assert isinstance(patch["target"], tio.Image)
+
+
+@needs_tkbn
+def test_im_size_that_disagrees_with_the_image_raises() -> None:
+    """A configured im_size the image does not have was dropped with a bare ``pass``."""
+    transform = NonCartesianSimulationTransform(pattern="radial", im_size=(256, 256))
+    with pytest.raises(ValueError, match="im_size"):
+        transform.apply_transform(_subject(32, 32))

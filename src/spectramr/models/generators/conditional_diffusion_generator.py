@@ -13,6 +13,8 @@ import torch
 from torch import nn
 
 from spectramr.config.schemas.enums import SchedulerTypes
+from spectramr.core.compute_device import resolve_torch_device
+from spectramr.core.device_backend import backend_for
 from spectramr.models.blocks.embeddings import (
     SinusoidalPositionEmbedding as SinusoidalPositionEmbeddings,
 )
@@ -36,14 +38,6 @@ class ConditionalDiffusionBlock(nn.Module):
         time_emb_dim: int,
         conditioning_dim: int | None = None,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            time_emb_dim (int): Description.
-            conditioning_dim (Optional[int]): Description.
-        """
         super().__init__()
 
         self.time_mlp = nn.Linear(time_emb_dim, out_channels)
@@ -72,22 +66,7 @@ class ConditionalDiffusionBlock(nn.Module):
         time_emb: torch.Tensor,
         conditioning: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Forward pass with conditional information
-
-        forward method for ConditionalDiffusionBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            time_emb (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            conditioning (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass with conditional information"""
         h = self.norm1(x)
         h = self.activation(h)
         h = self.conv1(h)
@@ -121,17 +100,6 @@ class ConditionalDiffusionUNet(nn.Module):
         conditioning_dim: int | None = None,
         num_res_blocks: int = 2,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            base_channels (int): Description.
-            channel_mults (tuple[int, ...]): Description.
-            time_emb_dim (int): Description.
-            conditioning_dim (Optional[int]): Description.
-            num_res_blocks (int): Description.
-        """
         super().__init__()
 
         self.in_channels = in_channels
@@ -212,22 +180,7 @@ class ConditionalDiffusionUNet(nn.Module):
         time: torch.Tensor,
         conditioning: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Forward pass through conditional diffusion UNet
-
-        forward method for ConditionalDiffusionUNet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            time (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            conditioning (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass through conditional diffusion UNet"""
         # Time embeddings
         time_emb = self.time_emb(time)
         time_emb = self.time_mlp(time_emb)
@@ -276,7 +229,7 @@ class ConditionalDiffusionGenerator(DiffusionMixin, nn.Module, IGenerator):
         out_channels: int = 1,
         base_channels: int = 64,
         channel_mults: tuple[int, ...] = (1, 2, 4, 8),
-        time_emb_dim: int = 128,
+        time_embedding_dim: int = 128,
         conditioning_dim: int | None = None,
         num_res_blocks: int = 2,
         noise_schedule: str = "cosine",
@@ -287,24 +240,6 @@ class ConditionalDiffusionGenerator(DiffusionMixin, nn.Module, IGenerator):
         conditioning_type: str = "cross_attn",
         base_model: str | None = None,
     ):
-        """__init__.
-
-        Args:
-            in_channels (int): Description.
-            out_channels (int): Description.
-            base_channels (int): Description.
-            channel_mults (tuple[int, ...]): Description.
-            time_emb_dim (int): Description.
-            conditioning_dim (Optional[int]): Description.
-            num_res_blocks (int): Description.
-            noise_schedule (str): Description.
-            model_id (Optional[str]): Description.
-            device (Optional[str]): Description.
-            load_pipeline (bool): Description.
-            pipeline_class (Optional[type[Any]]): Description.
-            conditioning_type (str): Description.
-            base_model (Optional[str]): Description.
-        """
         super().__init__()
 
         self.in_channels = in_channels
@@ -330,7 +265,7 @@ class ConditionalDiffusionGenerator(DiffusionMixin, nn.Module, IGenerator):
             out_channels=out_channels,
             base_channels=base_channels,
             channel_mults=channel_mults,
-            time_emb_dim=time_emb_dim,
+            time_emb_dim=time_embedding_dim,
             conditioning_dim=conditioning_dim,
             num_res_blocks=num_res_blocks,
         )
@@ -345,11 +280,13 @@ class ConditionalDiffusionGenerator(DiffusionMixin, nn.Module, IGenerator):
 
     def _resolve_device(self, requested: str | None) -> torch.device:
         """Resolve the computation device, preferring requested value."""
-        if requested is not None:
-            return torch.device(requested)
-        if torch.cuda.is_available():
-            return torch.device("cuda")
-        return torch.device("cpu")
+        device = torch.device(
+            resolve_torch_device(
+                requested, pipeline="conditional_diffusion_generator", source="generator device"
+            ).device
+        )
+        # The contract names a device type; an index-less accelerator is the current device.
+        return backend_for(device).device(device.index)
 
     def _select_pipeline_class(self) -> type[Any] | None:
         """Return the preferred external diffusion pipeline class."""
@@ -621,22 +558,7 @@ class ConditionalDiffusionGenerator(DiffusionMixin, nn.Module, IGenerator):
         t: torch.Tensor,
         conditioning: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Forward pass through diffusion model
-
-        forward method for ConditionalDiffusionGenerator.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            conditioning (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+        """Forward pass through diffusion model"""
         if self.conditioning_type == "concat" and conditioning is not None:
             # Spatial conditioning via concatenation
             # Ensure conditioning is on same device and size
@@ -692,7 +614,7 @@ def create_conditional_diffusion_generator(
         out_channels=out_channels,
         base_channels=base_channels,
         channel_mults=channel_mults,
-        time_emb_dim=time_emb_dim,
+        time_embedding_dim=time_emb_dim,
         conditioning_dim=conditioning_dim,
         num_res_blocks=num_res_blocks,
         noise_schedule=noise_schedule,

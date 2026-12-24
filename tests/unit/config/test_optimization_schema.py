@@ -11,14 +11,13 @@ class TestOptimizationConfigSchema:
         assert schema.optimizer.type == "adamw"
         assert schema.precision.enabled is False
         assert schema.gradient.accumulation_steps == 1
-        assert schema.lr_scheduler_strategy == "cosine"
+        assert schema.lr_scheduler_strategy == "cosine_annealing"
 
     def test_custom_values(self):
         schema = OptimizationConfigSchema(
-            learning_rate=1e-4,
-            optimizer_type="sgd",
-            use_amp=True,
-            gradient_accumulation_steps=4,
+            optimizer={"learning_rate": 1e-4, "type": "sgd"},
+            precision={"enabled": True},
+            gradient={"accumulation_steps": 4},
             lr_scheduler_strategy="linear",
         )
         assert schema.optimizer.learning_rate == 1e-4
@@ -29,11 +28,11 @@ class TestOptimizationConfigSchema:
 
     def test_validation(self):
         with pytest.raises(ValidationError):
-            OptimizationConfigSchema(learning_rate=0)
+            OptimizationConfigSchema(optimizer={"learning_rate": 0})
         with pytest.raises(ValidationError):
-            OptimizationConfigSchema(gradient_accumulation_steps=0)
+            OptimizationConfigSchema(gradient={"accumulation_steps": 0})
         with pytest.raises(ValidationError):
-            OptimizationConfigSchema(beta1=1.1)
+            OptimizationConfigSchema(optimizer={"beta1": 1.1})
 
     def test_extra_fields_raise(self):
         # H4 (audit 2026-05-28): extra="forbid" — an unknown key (e.g. a typo
@@ -73,9 +72,11 @@ class TestOptimizationConfigSchema:
             OptimizationConfigSchema(precision={"dtype": "float8"})
 
     def test_betas_validated(self):
-        assert OptimizationConfigSchema(betas=(0.9, 0.999)).optimizer.betas == (0.9, 0.999)
+        assert OptimizationConfigSchema(
+            optimizer={"betas": (0.9, 0.999)}
+        ).optimizer.betas == (0.9, 0.999)
         with pytest.raises(ValidationError):
-            OptimizationConfigSchema(betas=(0.9, 1.5))
+            OptimizationConfigSchema(optimizer={"betas": (0.9, 1.5)})
 
 
 class TestAccumulateGradStepsRetired:
@@ -108,5 +109,5 @@ class TestAccumulateGradStepsRetired:
     def test_canonical_still_works(self) -> None:
         from spectramr.config.schemas.optimization import OptimizationConfigSchema
 
-        cfg = OptimizationConfigSchema(gradient_accumulation_steps=4)
+        cfg = OptimizationConfigSchema(gradient={"accumulation_steps": 4})
         assert cfg.gradient.accumulation_steps == 4

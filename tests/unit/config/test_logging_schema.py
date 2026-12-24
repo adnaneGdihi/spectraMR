@@ -14,24 +14,20 @@ class TestLoggingConfigSchema:
         # line, which is the only part that exercises the rename.
         schema = LoggingConfigSchema()
         assert schema.sinks.level == LogLevel.INFO
-        assert LoggingConfigSchema(level=LogLevel.DEBUG).sinks.level == LogLevel.DEBUG
+        assert LoggingConfigSchema(sinks={"level": LogLevel.DEBUG}).sinks.level == LogLevel.DEBUG
         assert schema.sinks.silent is False
         assert schema.sinks.dir == "./logs"
         assert schema.identity.experiment == "default_experiment"
-        assert LoggingConfigSchema(experiment_name="e").identity.experiment == "e"
+        assert LoggingConfigSchema(identity={"experiment": "e"}).identity.experiment == "e"
 
     def test_custom_values(self):
         schema = LoggingConfigSchema(
-            level=LogLevel.DEBUG,
-            silent=True,
-            log_dir="/tmp/logs",
-            experiment_name="test_exp",
+            sinks={"level": LogLevel.DEBUG, "silent": True, "dir": "/tmp/logs"},
+            identity={"experiment": "test_exp"},
             # `wandb` is REFUSED by `TrackingService` -- see
             # TestTrackingServiceIsClosed. `wandb_project` / `wandb_entity`
-            # are REFUSED too, not merely inert -- see
-            # tests/unit/config/schemas/test_logging.py::test_wandb_project_is_refused_not_ignored
-            # (#675, 2026-08-12).
-            tracking_service="none",
+            # are REMOVALS records (#675).
+            tracking={"service": "none"},
         )
         assert schema.sinks.level == LogLevel.DEBUG
         assert schema.sinks.silent is True
@@ -41,7 +37,7 @@ class TestLoggingConfigSchema:
 
     def test_validation(self):
         with pytest.raises(ValidationError):
-            LoggingConfigSchema(log_interval=0)
+            LoggingConfigSchema(intervals={"log": 0})
 
     def test_extra_fields(self):
         # extra="ignore"

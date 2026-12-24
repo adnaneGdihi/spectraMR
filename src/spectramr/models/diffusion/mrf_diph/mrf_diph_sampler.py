@@ -22,6 +22,10 @@ from spectramr.models.diffusion.ddim_sampler import DDIMSampler
 from .bloch_projection import BlendedProjector, BlochProjector, create_bloch_projector
 
 
+def _identity(x: torch.Tensor) -> torch.Tensor:
+    return x
+
+
 class MRFDiPhSampler(DDIMSampler):
     """MRF-DiPh: Physics-Constrained DDIM Sampler.
 
@@ -58,20 +62,6 @@ class MRFDiPhSampler(DDIMSampler):
         dc_weight: float = 0.0,
     ):
         # Initialize parent DDIM sampler
-        """__init__.
-
-        Args:
-            diffusion (Diffusion): Description.
-            projector (BlochProjector): Description.
-            lambda_physics (float): Description.
-            TR (float): Description.
-            TE (float): Description.
-            alpha (float): Description.
-            eta (float): Description.
-            use_clipped_model_output (bool): Description.
-            projection_interval (int): Description.
-            dc_weight (float): Description.
-        """
         super().__init__(
             diffusion=diffusion,
             eta=eta,
@@ -177,42 +167,12 @@ class MRFDiPhSampler(DDIMSampler):
             if self.use_clipped_model_output:
                 predicted_noise = torch.clamp(predicted_noise, -1.0, 1.0)
 
-            # === KEY MODIFICATION: Physics Projection ===
-            # Predict x_0 from noise prediction
-            sqrt_alphas_cumprod_t = self._extract(self.sqrt_alphas_cumprod, t_tensor, x.shape)
-            sqrt_one_minus_alphas_cumprod_t = self._extract(
-                self.sqrt_one_minus_alphas_cumprod, t_tensor, x.shape
+            # The shared DDIM step owns the strided schedule; this sampler only
+            # supplies the x_0 correction (identity between projection steps).
+            correction = self._physics_correct if i % self.projection_interval == 0 else _identity
+            x = self._ddim_step(
+                x, predicted_noise, t_tensor, num_inference_steps, x0_correction=correction
             )
-
-            pred_x0 = (
-                x - sqrt_one_minus_alphas_cumprod_t * predicted_noise
-            ) / sqrt_alphas_cumprod_t
-            pred_x0 = torch.clamp(pred_x0, -1.0, 1.0)
-
-            # Apply physics correction at specified intervals
-            if i % self.projection_interval == 0:
-                pred_x0 = self._physics_correct(pred_x0)
-
-            # Continue with DDIM step using corrected x0
-            alphas_cumprod_t = self._extract(self.alphas_cumprod, t_tensor, x.shape)
-            alphas_cumprod_prev_t = self._extract(self.alphas_cumprod_prev, t_tensor, x.shape)
-            ddim_sigma_t = self._extract(self.ddim_sigmas, t_tensor, x.shape)
-
-            # Direction pointing to x_t
-            # Recompute noise estimate from corrected x0
-            corrected_noise = (
-                x - sqrt_alphas_cumprod_t * pred_x0
-            ) / sqrt_one_minus_alphas_cumprod_t
-
-            dir_xt = torch.sqrt(1.0 - alphas_cumprod_prev_t - ddim_sigma_t**2) * corrected_noise
-
-            # Compute x_{t-1}
-            x = torch.sqrt(alphas_cumprod_prev_t) * pred_x0 + dir_xt
-
-            # Add noise if eta > 0
-            if self.eta > 0:
-                noise = torch.randn_like(x)
-                x = x + ddim_sigma_t * noise
 
             # Apply data consistency if available
             if self.data_consistency is not None and measured_kspace is not None:

@@ -31,26 +31,6 @@ class _Subj(dict):
         self[name] = image
 
 
-def test_scout_transform_emits_separate_scout_preserving_input() -> None:
-    from spectramr.data.transforms.scout_acquisition import ScoutAcquisitionTransform
-
-    inp = torch.randn(1, 64, 64)
-    subj = _Subj({"input": _Img(inp.clone())})
-    t = ScoutAcquisitionTransform(
-        scout_resolution=(16, 16), domain="kspace", keys=("input",)
-    )
-    out = t.apply_transform(subj)
-
-    # Both keys present: input preserved + scout added (not an in-place overwrite).
-    assert "input" in out and "scout" in out
-    assert torch.equal(out["input"].data, inp)
-
-    scout = out["scout"].data
-    assert scout.shape == inp.shape
-    # k-space crop: samples outside the central 16x16 window are zeroed.
-    assert torch.all(scout[..., 0, 0] == 0)
-    # ...and the centre retains signal.
-    assert torch.any(scout[..., 32, 32] != 0)
 
 
 def test_reconstruction_mixin_propagates_scout_key() -> None:

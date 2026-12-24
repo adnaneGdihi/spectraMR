@@ -80,9 +80,28 @@ class TestContrastEmbeddingBatch:
         assert out.shape == x.shape
 
     def test_a_per_volume_contrast_is_expanded_over_the_slices(self) -> None:
-        """A ``[B, C, D, H, W]`` input flattens to ``B*D`` rows; B contrast rows must follow it."""
+        """A ``[B, C, H, W, D]`` input flattens to ``B*D`` rows; B contrast rows must follow it."""
         net = self._net()
-        x = torch.randn(2, 2, 3, 32, 32)
+        x = torch.randn(2, 2, 32, 16, 3)
         with torch.no_grad():
             out = net(x, torch.tensor([1, 2]), contrast_emb=torch.randn(2, 256))
         assert out.shape == x.shape
+
+    def test_a_depth_last_volume_is_scored_slice_by_slice(self) -> None:
+        net = self._net()
+        x = torch.randn(2, 2, 32, 16, 3)
+        t = torch.tensor([1, 2])
+        with torch.no_grad():
+            out = net(x, t)
+            per_slice = torch.stack([net(x[..., d], t) for d in range(3)], dim=-1)
+        torch.testing.assert_close(out, per_slice)
+
+
+@pytest.mark.parametrize("shape", [(2, 3, 6, 4, 5), (2, 3, 1, 6, 4)])
+def test_exit_restores_the_folded_input_layout(shape) -> None:
+    from spectramr.core.volume_layout import fold_depth_into_batch
+
+    x = torch.randn(*shape)
+    (folded,), _ = fold_depth_into_batch(x)
+    out = mod._exit((folded, None, None, None, torch.tensor(shape)))
+    assert torch.equal(out, x)

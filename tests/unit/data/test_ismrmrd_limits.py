@@ -5,7 +5,6 @@ Headers are synthetic XML: the repo carries no ISMRMRD data files.
 
 from __future__ import annotations
 
-import h5py
 import numpy as np
 import pytest
 import torch
@@ -18,6 +17,7 @@ from spectramr.data.ismrmrd_limits import (
     placed_line_range,
     read_acquired_lines,
 )
+from tests.utils import h5_fixture as h5fx
 
 NS = "http://www.ismrm.org/ISMRMRD"
 
@@ -43,7 +43,7 @@ def _xml(
 
 
 def _h5(path, header: bytes | None, *, as_attr: bool = False):
-    with h5py.File(path, "w") as f:
+    with h5fx.File(path, "w") as f:
         f["kspace"] = np.zeros((2, 4, 4), dtype=np.complex64)
         if header is not None:
             if as_attr:
@@ -67,6 +67,23 @@ def test_parser_reads_matrix_sizes_and_the_step1_limits() -> None:
 @pytest.mark.parametrize("raw", [b"not xml", b"<a/>", _xml(None)])
 def test_parser_reports_absent_limits_as_none_or_empty(raw) -> None:
     assert parse_header(raw).get("step1") is None
+
+
+def test_parser_reads_a_namespace_less_header_and_tolerates_a_bad_number() -> None:
+    bare = (
+        b"<ismrmrdHeader><encoding><encodedSpace><matrixSize><x>8</x><y>6</y><z>1</z></matrixSize>"
+        b"</encodedSpace><encodingLimits><kspace_encoding_step_1><minimum>1</minimum>"
+        b"<maximum>4</maximum><center>3</center></kspace_encoding_step_1></encodingLimits>"
+        b"</encoding></ismrmrdHeader>"
+    )
+    parsed = parse_header(bare)
+    assert (parsed["encoded"], parsed["recon"], parsed["step1"], parsed["step1_center"]) == (
+        (8, 6),
+        None,
+        (1, 4),
+        3,
+    )
+    assert parse_header(bare.replace(b"<x>8</x>", b"<x>wide</x>")) == {}
 
 
 def test_limits_become_an_inclusive_line_indicator_per_row() -> None:

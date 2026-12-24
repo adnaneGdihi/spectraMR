@@ -65,7 +65,6 @@ def _zero_linear(d_in: int, d_out: int) -> nn.Linear:
     output_domain="image",
     accepts_complex=False,
     requires_paired_data=True,
-    strict_kwargs=True,
 )
 class CRMMamba(NestedGradCheckpointingMixin, nn.Module):
     """Cross-resolution modulated Mamba with a ULF-coarse context.

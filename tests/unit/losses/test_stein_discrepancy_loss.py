@@ -23,11 +23,10 @@ def test_registered_in_loss_registry() -> None:
     assert isinstance(loss, SteinDiscrepancyLoss)
 
 
-def test_aliases_resolve() -> None:
+def test_registry_lookup() -> None:
     from spectramr.models.losses.registry import create_loss
 
-    for alias in ("ksd", "kernelized_stein_discrepancy"):
-        assert isinstance(create_loss(alias), SteinDiscrepancyLoss)
+    assert isinstance(create_loss("stein_discrepancy"), SteinDiscrepancyLoss)
 
 
 def test_domain_metadata_is_image() -> None:

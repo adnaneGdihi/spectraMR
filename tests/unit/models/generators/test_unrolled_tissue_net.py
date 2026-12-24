@@ -33,7 +33,7 @@ PROTOCOL = [
 
 def _net(active: bool = True, **kw) -> UnrolledTissueNet:
     torch.manual_seed(0)
-    net = UnrolledTissueNet(base_channels=8, iterations=2, **kw)
+    net = UnrolledTissueNet(base_channels=8, num_cascades=2, **kw)
     if active:  # the head starts at zero; give it weights so the residual path is read
         torch.nn.init.normal_(net.prior.head.weight, std=0.5)
     return net.eval()

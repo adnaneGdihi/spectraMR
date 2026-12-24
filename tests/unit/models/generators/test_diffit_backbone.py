@@ -56,8 +56,8 @@ def test_the_time_projection_starts_at_zero() -> None:
     """Untrained, TMSA must BE ordinary self-attention; a random time projection
     perturbs every attention map before the spatial weights have learned."""
     attn = TimeDependentAttention(64, 4)
-    assert torch.equal(attn.time_qkv.weight, torch.zeros_like(attn.time_qkv.weight))
-    assert torch.equal(attn.time_qkv.bias, torch.zeros_like(attn.time_qkv.bias))
+    assert torch.equal(attn.time_qv.weight, torch.zeros_like(attn.time_qv.weight))
+    assert torch.equal(attn.time_qv.bias, torch.zeros_like(attn.time_qv.bias))
     tokens = torch.randn(2, 16, 64)
     quiet = attn(tokens, torch.zeros(2, 64))
     loud = attn(tokens, torch.randn(2, 64) * 100)
@@ -65,14 +65,31 @@ def test_the_time_projection_starts_at_zero() -> None:
 
 
 def test_the_time_signal_reaches_qkv_once_trained() -> None:
-    """The planted facade: a block that dropped ``time_qkv`` would tie here."""
+    """The planted facade: a block that dropped ``time_qv`` would tie here."""
     attn = TimeDependentAttention(64, 4)
     with torch.no_grad():
-        torch.nn.init.normal_(attn.time_qkv.weight, std=0.1)
+        torch.nn.init.normal_(attn.time_qv.weight, std=0.1)
     tokens = torch.randn(2, 16, 64)
     a = attn(tokens, torch.zeros(2, 64))
     b = attn(tokens, torch.randn(2, 64))
     assert not torch.allclose(a, b, atol=1e-6)
+
+
+def test_dropping_the_time_to_key_term_changes_nothing() -> None:
+    """Paper TMSA adds ``t W_kt`` to every key; the softmax cancels it exactly."""
+    import torch.nn.functional as F
+
+    torch.manual_seed(0)
+    attn = TimeDependentAttention(64, 4)
+    with torch.no_grad():
+        torch.nn.init.normal_(attn.time_qv.weight, std=0.3)
+    tokens, cond = torch.randn(2, 16, 64), torch.randn(2, 64)
+    tq, tv = attn.time_qv(cond).chunk(2, dim=-1)
+    tk = torch.randn(2, 64) * 3.0
+    qkv = attn.qkv(tokens) + torch.cat([tq, tk, tv], dim=-1).unsqueeze(1)
+    q, k, v = qkv.reshape(2, 16, 3, 4, 16).permute(2, 0, 3, 1, 4)
+    paper = attn.proj(F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(2, 16, 64))
+    assert torch.allclose(attn(tokens, cond), paper, atol=1e-5)
 
 
 def test_the_block_carries_no_adaln_gate() -> None:

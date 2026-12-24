@@ -32,12 +32,14 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from tests.unit.infrastructure.training.strategies._diffusion_source import package_source
+
 REPO = Path(__file__).resolve().parents[3]
-DIFFUSION = REPO / "src" / "spectramr" / "infrastructure" / "training" / "strategies" / "diffusion.py"
+DIFFUSION = REPO / "src" / "spectramr" / "infrastructure" / "training" / "strategies" / "diffusion" / "strategy.py"
 
 
 def _read() -> str:
-    return DIFFUSION.read_text()
+    return package_source()
 
 
 def test_phase_strip_is_shape_guarded() -> None:
@@ -105,7 +107,7 @@ def test_metric_target_abs_is_shape_guarded_f5b() -> None:
     """
     text = _read()
     pattern = re.compile(
-        r"if\s+torch\.is_complex\(target_for_metrics\)\s*:\s*\n"
+        r"if\s+torch\.is_complex\(target_for_metrics\)\s*:[^\n]*\n"
         r"\s*if\s+target_for_metrics\.dim\(\)\s*<\s*4\s+or\s+"
         r"target_for_metrics\.shape\[1\]\s*<=\s*2\s*:\s*\n"
         r"\s*target_for_metrics\s*=\s*torch\.abs\(target_for_metrics\)",

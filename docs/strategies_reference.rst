@@ -102,7 +102,7 @@ The lifecycle contract
 ``BaseTrainingStrategy`` declares four lifecycle hooks — ``on_epoch_start``,
 ``on_epoch_end``, ``on_validation_start`` and ``on_validation_end``. They are
 driven by
-:class:`~spectramr.infrastructure.training.strategies.lifecycle.StrategyLifecycleDriver`,
+:class:`~spectramr.infrastructure.training.strategies.lifecycle.StrategyEpochHookDriver`,
 which the training loop constructs once above the iteration loop and polls at
 each boundary.
 
@@ -241,11 +241,6 @@ All strategies compose shared behavior via ISP-compliant mixins:
      - FFT/IFFT transforms, k-space mask generation, data consistency
    * - ``MetricsMixin``
      - Delegates metric computation to ``spectramr.core.metrics`` (SSOT)
-   * - ``OptimizerMixin``
-     - Builds the optimizer stepper (``_build_optimizer_stepper``). Runtime
-       gradient ops (``_zero_gradients`` / ``_clip_and_log_gradients`` /
-       ``_backward_and_step``) live on ``BaseTrainingStrategy``, not on the
-       mixin.
    * - ``AdversarialMixin``
      - Discriminator forward/backward, gradient penalty computation
    * - ``ReconstructionMixin``
@@ -336,8 +331,8 @@ input, and :math:`G` is the reconstruction network.
 1. Extract ``(input, target)`` from batch via ``BatchPreparationMixin``
 2. Forward pass: ``prediction = G(input)``
 3. Compute composite reconstruction loss via ``ReconstructionMixin``
-4. Backward pass with AMP scaling via the ``Trainer`` (the optimizer stepper
-   built by ``OptimizerMixin._build_optimizer_stepper`` drives it)
+4. Backward pass with AMP scaling via the ``StepExecutor``
+   (``AMPPolicy.backward_and_step``)
 5. Optional data consistency projection in k-space
 
 **Key Configuration:**
@@ -417,6 +412,7 @@ skip discriminator or generator steps to prevent mode collapse.
        disc_updates: 2           # canonical home for "D updates per G step"
        disc_update_interval: 1   # update D only every N-th iteration (disc_updates times); 1 = every step
        gan_loss_type: wgan-gp    # see GANLossesConfig in src/spectramr/config/schemas/loss.py
+       enable_gradient_penalty: true   # required by wgan-gp; the build refuses it otherwise
 
 ``disc_updates`` and ``disc_update_interval`` are read in one place,
 ``mixins/adversarial._resolve_disc_updates``, by the GAN, diffusion,
@@ -426,6 +422,71 @@ The WGAN-GP gradient penalty constrains the critic's per-sample score, which is 
 over a patch critic's output map and is the value ``WGANLoss`` scores. The critic's
 Wasserstein terms arrive scaled by ``lambda_adv`` but the penalty does not, so the
 penalty-to-critic ratio inside the critic loss is ``lambda_gp / lambda_adv``.
+
+.. _critic-loss-scaling-and-lazy-r1:
+
+Critic loss scaling and lazy R1
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Three knobs set how the critic is trained. Their defaults reproduce the behaviour before
+they existed.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 40 15 45
+
+   * - Key
+     - Default
+     - Effect
+   * - ``losses.gan.scale_critic_loss_by_lambda_adv``
+     - ``true``
+     - ``true`` multiplies the critic's own real/fake loss by ``lambda_adv``. ``false`` gives
+       it weight 1, so ``lambda_adv`` sets only how hard the generator is pushed.
+   * - ``losses.gan.r1_lazy_scaling``
+     - ``false``
+     - ``true`` multiplies the R1 weight by ``r1_interval`` on the steps where the penalty
+       fires. Requires ``enable_r1: true`` and ``r1_interval >= 2``; otherwise the config
+       is refused at load.
+   * - ``optimization.optimizer.discriminator_betas``
+     - unset
+     - Adam-family beta pair for the critic's optimizer. Unset, the critic uses the
+       generator's pair. Refused when the optimizer takes no ``betas``.
+
+The R1 penalty is :math:`\frac{\lambda_{r1}}{2}\,\mathbb{E}_x\,\lVert\nabla_x D(x)\rVert_2^2`
+on real samples, computed on every ``r1_interval``-th critic step and added to the critic
+loss only. Without lazy scaling its average strength over all critic steps is
+``lambda_r1 / r1_interval``; with lazy scaling it is ``lambda_r1``. While
+``scale_critic_loss_by_lambda_adv`` is ``true``, the penalty-to-critic ratio is
+``lambda_r1 / lambda_adv``, as for the WGAN-GP penalty above.
+
+The first two knobs are read by the composite adversarial loss and
+``UnifiedGANLossComputer``, which serve the GAN, diffusion, adversarial-mixin and
+disentangled strategies. Every other strategy refuses a non-default value at construction;
+CycleGAN, CUT, cycle-Bloch, domain adaptation and StarGAN v2 weight their own critic step.
+``DiffusionTrainingStrategy`` refuses R1 under DeepSpeed ZeRO stage 1 or higher: the same
+double backward failed there in ``reduce_ipg_grads``. An arm that needs R1 declares
+``parallel.deepspeed.zero_stage: 0``.
+
+A starting point for a lazily regularised critic, not a measured result:
+
+.. code-block:: yaml
+
+   losses:
+     gan:
+       scale_critic_loss_by_lambda_adv: false
+       enable_r1: true
+       r1_interval: 16
+       r1_lazy_scaling: true
+       lambda_r1: 3.3            # 0.0002 * pixels / batch: 3.3 at 256 px, 5.1 at 320 px, batch 4
+   optimization:
+     optimizer:
+       discriminator_betas: [0.0, 0.99]
+
+To calibrate ``lambda_r1``, log ``d_r1_penalty`` (the unweighted penalty), ``d_loss_real``
+and ``d_loss_fake`` from the critic step, and the validation ring-power metrics. Raise
+``lambda_r1`` if the critic's losses collapse towards zero while the generator's
+high-frequency power overshoots the target; lower it if the critic's real and fake losses
+stay at their initial values.
 
 
 DiffusionTrainingStrategy
@@ -759,15 +820,17 @@ a supervised denoiser).
 
    \mathcal{L}_G = \mathcal{L}^{LSGAN}_{adv}\big(D(G(x))\big) + \lambda_{nce}\,\mathcal{L}_{PatchNCE}\big(E(x),\, E(G(x))\big)
 
-where :math:`E` is the encoder half of :math:`G`. ``_encode_features`` registers
-forward hooks on the encoder submodules (the post-conv ReLUs at the 64/128/256-channel
-scales plus the first ResnetBlocks) to capture ``feat_source = E(x)`` and
-``feat_translated = E(G(x))`` as equal-length lists for the NCE ``context`` dict.
+where :math:`E` is the encoder half of :math:`G`: the post-conv ReLUs at the
+64/128/256-channel scales plus the first ResnetBlocks. ``feat_source = E(x)`` is hooked on
+the forward that computes :math:`G(x)`, and ``feat_translated = E(G(x))`` comes from
+``_encode_features``, which runs only the encoder layers when the generator is a bare
+``ResNetGenerator``. Both are equal-length lists for the NCE ``context`` dict.
 The PatchNCE projection head (``cut_patch_nce``'s ``_PatchSampleMLP``) builds its
 per-channel MLPs **lazily**, so ``setup_models`` runs a no-grad warm-up to materialise
 them and folds their parameters into ``opt_g`` (CUT's ``optimizer_F`` merged into the
 generator optimizer) — otherwise the NCE would fire but never learn its projection.
-``lambda_nce`` is read from the config SSOT ``config.losses.gan``.
+The NCE weight and constructor kwargs are read from the ``cut_patch_nce`` entry of
+``losses.image_losses``.
 ``_compute_losses_impl`` returns ``{g_total_loss, adv_g, nce}`` (the discriminator loss
 is owned by the D-closure); validation forward is ``generator(input)``.
 
@@ -781,8 +844,8 @@ is owned by the D-closure); validation forward is ``generator(input)``.
    model:
      model_type: cyclegan_generator   # generator (ResNet); disc = patch_gan
    losses:
-     gan:
-       lambda_nce: 1.0
+     image_losses:
+       - {name: cut_patch_nce, weight: 1.0}
 
 
 StarGANv2TrainingStrategy
@@ -1016,7 +1079,7 @@ rows without an echo-train render raise. Without the key the render keeps its pr
 defaults (one 10 ms echo train for every row), which is what arms that predate it were
 trained with.
 
-**FNO-EPG surrogate.** ``use_fno_epg: true`` renders through a Fourier-neural-operator
+**FNO-EPG surrogate.** ``enable_fno_epg: true`` renders through a Fourier-neural-operator
 surrogate of the analytic EPG. It needs ``model_kwargs.fno_epg_weights``, a file written by
 the maintainer-tree ``pretrain_fno_epg.py`` (fitted over T1, T2, B1+ and echo spacing, scored on
 held-out voxels, refused above ``--max-mae``); a default-initialised surrogate is a random
@@ -1045,6 +1108,16 @@ KL regularization on both content and style latent spaces.
   moves the render toward the target).
 - ``single_field``: self-reconstruction with an image-derived style; the
   translation and anatomy-consistency terms are off.
+
+**Inference family** (``training.disentangled_vae.inference_family``): ``vae`` or
+``disentangled``, the inference strategy ``infer`` builds for the checkpoint. When
+absent, a ``model_type`` containing ``disentangled`` routes to ``disentangled`` and
+any other generator to ``vae``.
+
+**Anatomy term** (``training.disentangled_vae.anatomy_reduction``): ``mean``
+(default) or ``sum``, the reduction of the latent anatomy MSE. ``none`` is
+refused because the term is weighted as a scalar. The term is built inline, so
+it cannot be configured through ``losses.*`` entry ``kwargs``.
 
 
 ---
@@ -1102,8 +1175,7 @@ the YAML (or use ``training.strategy_class`` for fully explicit dispatch):
 
 * ``x_diffusion`` — short name that matches the
   ``@register_model(name="x_diffusion", ...)`` model_type.
-* ``cross_modal_diffusion`` — descriptive alias matching the
-  strategy's own ``expected_modes`` advertisement.
+* ``cross_modal_diffusion`` — descriptive alias.
 
 Both keys are listed in
 ``TrainingStrategyFactory.STRATEGY_CLASS_PATHS``. Without them the
@@ -1459,6 +1531,10 @@ anatomy and modality/contrast codes are separated:
    + \lambda_{CA} \mathcal{L}_{contrastive}(z_{anat})
    + \lambda_{cyc} \mathcal{L}_{cycle}(z_{mod})
 
+The noise-prediction MSE is built inline; its reduction is
+``training.disentangled_diffusion.noise_reduction`` (``mean`` by default,
+``sum``; ``none`` is refused because the term is weighted as a scalar).
+
 
 PMAVarNetStrategy
 ------------------
@@ -1652,7 +1728,7 @@ so the certified extrapolation radius at an unseen protocol is reportable at
 inference at no training cost, via
 :meth:`AcquisitionHypernetworkStrategy.certified_radius_for`.
 
-**Config:** ``training.acq_hypernetwork`` (``TrainingConfigAcqHypernetwork``).
+**Config:** ``training.acq_hypernetwork`` (``AcqHypernetworkConfig``).
 ``spectral_norm: false`` is a permitted ablation but **voids the certificate** —
 Tier-1 ``spectral_norm_enabled`` warns. The arm must also actually receive the
 acquisition vector, via ``data.acquisition_metadata.enabled`` (per-sample) or
@@ -1683,7 +1759,7 @@ explain **every** observed field, plus the ``dispersion_monotonicity`` hinge
 keeping :math:`\partial T_1/\partial B_0 \ge 0`.
 
 **Config:** ``training.dispersion_bloch_ae``
-(``TrainingConfigDispersionBlochAE``). Identifiability is a hard constraint:
+(``DispersionBlochAEConfig``). Identifiability is a hard constraint:
 Tier-1 ``dispersion_identifiability`` **errors** when
 ``2*num_pools + 1 > len(fields_present)``, and the model constructor raises on the
 same condition, because an under-determined fit converges to a meaningless
@@ -1867,9 +1943,30 @@ k-space residual
        f_{\boldsymbol{\theta}}(\mathbf{y}_\Lambda) - \mathbf{y}_\Theta \,\big\|_2^2 .
 
 Configure via the ``training.ssdu`` sub-block (``theta_fraction``,
-``num_masks``, ``split_seed``) and add an ``ssdu`` loss to the k-space loss
-list. The strategy raises if no ``ssdu`` / ``multi_mask_ssdu`` loss is wired
-(no silent fallback).
+``num_masks``, ``split_seed``, ``split_density``, ``split_density_std``) and add
+an ``ssdu`` loss to the k-space loss list. The strategy raises if no ``ssdu`` /
+``multi_mask_ssdu`` loss is wired (no silent fallback).
+
+The split is over k-space locations, and a per-coil mask is refused: with the
+coils of one location on both sides, coil-correlated noise couples
+:math:`\Lambda` with :math:`\Theta` and the hold-out loss is biased.
+
+``num_masks: K`` with ``K > 1`` is multi-mask SSDU. Each step draws ``K`` splits,
+runs one network forward per split and averages the ``K`` hold-out losses, so
+activation memory grows ``K``-fold. It needs ``multi_mask_ssdu`` as the only SSDU
+loss; ``num_masks: 1`` needs a single-split loss. Both mismatches raise at
+construction.
+
+``split_density: gaussian`` draws :math:`\Theta` with probability weight
+:math:`\exp(-r^2 / 2\,\mathtt{std}^2)`, where ``std`` is ``split_density_std``
+and :math:`r` is the distance from the k-space centre with each half-axis scaled
+to 1. ``uniform`` (the default) takes no ``split_density_std``.
+
+``acs_lines: N`` keeps the ``N`` central phase-encode lines in :math:`\Lambda`
+under either density; :math:`\Theta` still holds ``theta_fraction`` of all
+acquired points, taken outside that block. It needs ``data.acquisition`` for the
+line axis, and raises when the block leaves too few acquired points to fill
+:math:`\Theta`. The default ``0`` protects nothing.
 
 .. automodule:: spectramr.infrastructure.training.strategies.ssdu_strategy
    :members:

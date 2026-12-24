@@ -11,7 +11,6 @@ Key Benefits:
 - Works with exception handling
 
 Complexity: Replaces manual cleanup with guaranteed pattern
-Time: O(1) for empty_cache(), O(cleanup) for gc.collect()
 """
 
 import gc
@@ -19,7 +18,10 @@ import logging
 from collections.abc import Generator
 from contextlib import contextmanager
 
-import torch
+from spectramr.core.device_backend import (
+    memory_backend,
+    oom_exceptions,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -57,19 +59,20 @@ def memory_cleanup_context(
         ...     # Memory is guaranteed clean between epochs
     """
     initial_memory = None
-    if torch.cuda.is_available():
-        torch.cuda.reset_peak_memory_stats()
-        initial_memory = torch.cuda.memory_allocated()
+    backend = memory_backend()
+    if backend is not None:
+        backend.reset_peak_memory_stats()
+        initial_memory = backend.memory_allocated()
 
     if log_memory and initial_memory is not None:
         logger.info(f"Starting {description} - GPU memory: {initial_memory / 1024**2:.1f} MB")
 
     try:
         yield  # ✅ Execute user code here
-    except torch.cuda.OutOfMemoryError:
+    except oom_exceptions():
         # Only "Stop the World" if the world has actually crashed.
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        if backend is not None:
+            backend.empty_cache()
         gc.collect()
 
         if log_memory:
@@ -79,83 +82,6 @@ def memory_cleanup_context(
     finally:
         # No proactive cleanup
         pass
-
-
-@contextmanager
-def memory_reserve_context(
-    fraction: float = 0.1,
-) -> Generator:
-    """Context manager for memory-conscious operations.
-
-    Reserves GPU memory before operation and validates it afterward.
-    Useful for detecting memory leaks in specific code sections.
-
-    Args:
-        fraction: Fraction of GPU memory to reserve (0-1)
-
-    Yields:
-        None
-
-    Example:
-        >>> with memory_reserve_context(fraction=0.05):
-        ...     # This code won't allocate more than 5% of GPU memory
-        ...     result = expensive_operation()
-    """
-    if not torch.cuda.is_available():
-        yield
-        return
-
-    # Get total GPU memory
-    total_memory = torch.cuda.get_device_properties(0).total_memory
-    reserved_amount = int(total_memory * fraction)
-
-    # Try to reserve memory
-    try:
-        reserved_tensor = torch.zeros(reserved_amount // 4, dtype=torch.float32)
-        torch.cuda.empty_cache()
-        yield
-    finally:
-        # Release reserved memory
-        del reserved_tensor
-        torch.cuda.empty_cache()
-        gc.collect()
-
-
-@contextmanager
-def memory_efficient_context(
-    enable_gc: bool = True,
-    empty_cache: bool = True,
-) -> Generator:
-    """Context manager for memory-efficient training.
-
-    Combines garbage collection and cache emptying for optimal memory usage.
-    Useful around expensive operations like validation or checkpointing.
-
-    Args:
-        enable_gc: Whether to enable aggressive garbage collection
-        empty_cache: Whether to empty GPU cache
-
-    Yields:
-        None
-
-    Example:
-        >>> with memory_efficient_context():
-        ...     validation_results = validate_model()
-    """
-    if enable_gc:
-        gc.collect()
-
-    if empty_cache and torch.cuda.is_available():
-        torch.cuda.empty_cache()
-
-    try:
-        yield
-    finally:
-        if enable_gc:
-            gc.collect()
-
-        if empty_cache and torch.cuda.is_available():
-            torch.cuda.empty_cache()
 
 
 @contextmanager
@@ -185,16 +111,17 @@ def gpu_memory_monitor(
         "delta_memory_mb": 0.0,
     }
 
-    if torch.cuda.is_available():
-        torch.cuda.reset_peak_memory_stats()
-        stats["initial_memory_mb"] = torch.cuda.memory_allocated() / 1024**2
+    backend = memory_backend()
+    if backend is not None:
+        backend.reset_peak_memory_stats()
+        stats["initial_memory_mb"] = backend.memory_allocated() / 1024**2
 
     try:
         yield stats
     finally:
-        if torch.cuda.is_available():
-            stats["peak_memory_mb"] = torch.cuda.max_memory_allocated() / 1024**2
-            stats["final_memory_mb"] = torch.cuda.memory_allocated() / 1024**2
+        if backend is not None:
+            stats["peak_memory_mb"] = backend.max_memory_allocated() / 1024**2
+            stats["final_memory_mb"] = backend.memory_allocated() / 1024**2
             stats["delta_memory_mb"] = stats["final_memory_mb"] - stats["initial_memory_mb"]
 
             # Log warning if excessive memory growth

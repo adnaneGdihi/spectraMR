@@ -1,0 +1,222 @@
+{
+ "final_weights": {
+  "proj.bias": {
+   "abs_sum": 0.7799400091171265,
+   "dtype": "torch.float32",
+   "ramp_sum": -0.7799400091171265,
+   "shape": [
+    1
+   ],
+   "sq_sum": 0.6083064178216233,
+   "sum": 0.7799400091171265
+  },
+  "proj.weight": {
+   "abs_sum": 0.714470624923706,
+   "dtype": "torch.float32",
+   "ramp_sum": -0.714470624923706,
+   "shape": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "sq_sum": 0.5104682738788711,
+   "sum": 0.714470624923706
+  }
+ },
+ "result": {
+  "best_metrics": {
+   "g_total_loss_best": 0.6585868000984192,
+   "l1_best": 0.6585868000984192,
+   "loss_best": 0.6585868000984192,
+   "loss_nonfinite_substitutions_best": 0.0,
+   "train_mae_best": 0.6585868000984192,
+   "train_mse_best": 0.4610787630081177,
+   "train_psnr_best": 9.38284969329834,
+   "train_ssim_best": 0.5920975804328918,
+   "val_loss_best": 0.6392474174499512,
+   "val_mae_best": 0.6392474174499512,
+   "val_mse_best": 0.4405864179134369,
+   "val_psnr_best": 9.580288887023926,
+   "val_ssim_best": 0.6328750252723694,
+   "val_zf_psnr_best": 25.836227416992188,
+   "val_zf_ssim_best": 0.9809108972549438
+  },
+  "error": "loss failed to collapse on a single batch: 0.732 \u2192 0.6587 (ratio 0.90 > 0.5). The model cannot overfit one batch \u2014 check gradient flow, loss wiring, and whether the target is learnable (e.g. k-space phase).",
+  "final_loss": 0.6586529433727264,
+  "iterations_completed": 5001,
+  "sanity_check": true,
+  "sanity_report": {
+   "final_loss": 0.6586529433727264,
+   "initial_loss": 0.7319976091384888,
+   "loss_ratio": 0.8998020419054592,
+   "n_iters": 5000,
+   "reason": "loss failed to collapse on a single batch: 0.732 \u2192 0.6587 (ratio 0.90 > 0.5). The model cannot overfit one batch \u2014 check gradient flow, loss wiring, and whether the target is learnable (e.g. k-space phase)."
+  },
+  "success": false,
+  "transform_chain": {
+   "train": {
+    "chain_device": "cpu",
+    "device_stages": [],
+    "host_stages": [
+     "EnsureSpatialConsistency",
+     "_ResampleToReferenceTransform",
+     "_EnsureMinimumSpatialSize",
+     "_NoOpTransform",
+     "EnsureSpatialConsistency",
+     "_SyncSubjectAttributes"
+    ]
+   },
+   "val": {
+    "chain_device": "cpu",
+    "device_stages": [],
+    "host_stages": [
+     "EnsureSpatialConsistency",
+     "_ResampleToReferenceTransform",
+     "_EnsureMinimumSpatialSize",
+     "_NoOpTransform",
+     "_ValDebugStats",
+     "EnsureSpatialConsistency",
+     "_SyncSubjectAttributes"
+    ]
+   }
+  },
+  "validation_events": 2500,
+  "validation_events_with_finite_metric": 2500
+ },
+ "run": {
+  "checkpoints": {},
+  "files": [
+   "sanity_check/analysis/gradient_logs/gradient_norms.csv",
+   "sanity_check/final_metrics.json",
+   "sanity_check/logs/training_metrics.csv",
+   "sanity_check/logs/validation_metrics.csv",
+   "sanity_check/provenance.json",
+   "sanity_check/provenance_run_<RUNID>.json",
+   "sanity_check/resolved_config.json",
+   "sanity_check/resolved_config_run_<RUNID>.json",
+   "sanity_check/run_summary.json",
+   "sanity_check/step0_trace.json"
+  ],
+  "final_metrics": null,
+  "run_summary": {
+   "best_weights_restored": null,
+   "error": "loss failed to collapse on a single batch: 0.732 \u2192 0.6587 (ratio 0.90 > 0.5). The model cannot overfit one batch \u2014 check gradient flow, loss wiring, and whether the target is learnable (e.g. k-space phase).",
+   "error_type": null,
+   "final_loss": 0.6586529433727264,
+   "success": false,
+   "validation_events": 2500
+  },
+  "run_summary_keys": [
+   "author",
+   "best_metrics",
+   "best_weights_restored",
+   "checkpoints",
+   "config_sha256",
+   "cpu_profile",
+   "duration",
+   "duration_sec",
+   "effective_batch",
+   "ended_at",
+   "error",
+   "error_type",
+   "final_loss",
+   "git",
+   "hardware",
+   "host",
+   "iterations_per_sec",
+   "launch",
+   "loader_wait",
+   "model_params",
+   "model_type",
+   "output_dir",
+   "run_id",
+   "run_name",
+   "seed",
+   "seeds",
+   "slurm",
+   "started_at",
+   "strategy_class",
+   "success",
+   "train_iterations_per_sec",
+   "transform_chain",
+   "validation_events",
+   "validation_events_with_finite_metric"
+  ],
+  "training_rows": [],
+  "validation_rows": []
+ },
+ "trace": {
+  "counts": {
+   "_run_held_out_test_pass:enter": 1,
+   "_run_held_out_test_pass:exit": 1,
+   "_run_validation:enter": 2500,
+   "_run_validation:exit": 2500,
+   "build_container:enter": 1,
+   "build_container:exit": 1,
+   "create_strategy:enter rng=4bcbf74bca": 1,
+   "create_strategy:exit rng=4bcbf74bca": 1,
+   "director.build_environment": 1,
+   "execute_training_loop:enter rng=4bcbf74bca": 1,
+   "execute_training_loop:exit rng=51a8d4e903": 1,
+   "lifecycle.begin_validation": 2500,
+   "lifecycle.end_validation": 2500,
+   "peek_validation_twin:enter rng=4bcbf74bca": 1,
+   "peek_validation_twin:exit rng=4bcbf74bca": 1,
+   "reporting:enter": 1,
+   "reporting:exit": 1,
+   "require_parameter_free_run:enter": 1,
+   "require_parameter_free_run:exit": 1,
+   "seed_libraries(seed=42,rank=0,phase=init):enter": 1,
+   "seed_libraries:exit rng=8bbe1ffa5a": 1,
+   "strict_audit_refusal:enter": 1,
+   "strict_audit_refusal:exit": 1,
+   "tb.hparams": 1,
+   "tb.text": 1,
+   "validate_config_health:enter rng=8bbe1ffa5a": 1,
+   "validate_config_health:exit rng=8bbe1ffa5a": 1
+  },
+  "head": [
+   "seed_libraries(seed=42,rank=0,phase=init):enter",
+   "seed_libraries:exit rng=8bbe1ffa5a",
+   "validate_config_health:enter rng=8bbe1ffa5a",
+   "validate_config_health:exit rng=8bbe1ffa5a",
+   "strict_audit_refusal:enter",
+   "strict_audit_refusal:exit",
+   "build_container:enter",
+   "build_container:exit",
+   "director.build_environment",
+   "create_strategy:enter rng=4bcbf74bca",
+   "create_strategy:exit rng=4bcbf74bca",
+   "peek_validation_twin:enter rng=4bcbf74bca",
+   "peek_validation_twin:exit rng=4bcbf74bca",
+   "require_parameter_free_run:enter",
+   "require_parameter_free_run:exit",
+   "tb.text",
+   "execute_training_loop:enter rng=4bcbf74bca",
+   "lifecycle.begin_validation",
+   "_run_validation:enter",
+   "_run_validation:exit",
+   "lifecycle.end_validation",
+   "lifecycle.begin_validation",
+   "_run_validation:enter",
+   "_run_validation:exit",
+   "lifecycle.end_validation",
+   "lifecycle.begin_validation",
+   "_run_validation:enter",
+   "_run_validation:exit",
+   "lifecycle.end_validation",
+   "lifecycle.begin_validation",
+   "_run_validation:enter",
+   "_run_validation:exit",
+   "lifecycle.end_validation",
+   "lifecycle.begin_validation",
+   "_run_validation:enter",
+   "_run_validation:exit",
+   "lifecycle.end_validation",
+   "lifecycle.begin_validation",
+   "_run_validation:enter",
+   "_run_validation:exit"
+  ]
+ }
+}

@@ -28,24 +28,16 @@ from spectramr.core.metrics.registry import MetricsRegistry
 
 @pytest.fixture(autouse=True)
 def _restore_metric_registry():
-    """Snapshot and restore the global ``MetricsRegistry`` around each test.
+    """Restore the global ``MetricsRegistry`` after each test.
 
-    ``register_nr_quality_index`` mutates the process-wide registry singleton
-    (adding the ``nr_quality_index`` metric plus its capability metadata).
-    Without restoration that registration leaks into every later test in the
-    session and breaks registry-coverage assertions elsewhere (e.g.
-    ``test_sim2rank_scoring.TestMetricsList.test_covers_registry``). Restore the
-    backing dicts in place so any external reference to a class-var stays valid.
+    ``register_nr_quality_index`` mutates the process-wide registry; without restoration
+    it leaks into later registry-coverage assertions (``test_sim2rank_scoring``).
     """
-    attrs = ("_metrics", "_aliases", "_needs", "_requires_context", "_requires_reference")
-    snapshot = {attr: dict(getattr(MetricsRegistry, attr)) for attr in attrs}
+    snapshot = MetricsRegistry.snapshot()
     try:
         yield
     finally:
-        for attr, saved in snapshot.items():
-            live = getattr(MetricsRegistry, attr)
-            live.clear()
-            live.update(saved)
+        MetricsRegistry.restore(snapshot)
 
 
 # ---------------------------------------------------------------------------
@@ -286,3 +278,16 @@ def test_predict_clamped_to_unit_interval() -> None:
     out = model.predict(row)
     assert float(out.min().item()) >= 0.0
     assert float(out.max().item()) <= 1.0
+
+
+def test_auroc_ranks_through_spectramr_io_and_ties_average_out() -> None:
+    from spectramr.application.use_cases.nr_validation.aggregator import _auroc
+    from tests.utils.select_spy import observe_select
+
+    y = torch.tensor([1, 0, 1, 0, 1, 0])
+    s = torch.tensor([0.9, 0.5, 0.5, 0.5, 0.2, 0.1])
+    with observe_select() as calls:
+        got = _auroc(y, s)
+    assert calls == ["select:argsort"]
+    # Mann-Whitney with half credit for ties: (3 + 0.5 + 0.5 + 1 + 1) / 9 positives x negatives.
+    assert got == pytest.approx(6.0 / 9.0)

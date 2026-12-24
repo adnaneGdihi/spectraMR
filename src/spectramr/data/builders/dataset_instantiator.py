@@ -4,75 +4,82 @@ Responsible for selecting the correct Dataset class ( Universal, M4RawRepetition
 ContrastAwarePair, etc.) and instantiating it with the resolved indices and transforms.
 """
 
+from __future__ import annotations
+
 import logging
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import torchio as tio
 from torch.utils.data import Dataset
 
 from spectramr.config.data_config import DataConfig
-from spectramr.config.schemas.data import MRIxFieldsDataConfigSchema
-from spectramr.data.datasets.universal_dataset import UniversalMRIDataset
-from spectramr.data.split_utils import record_split_key, split_index, split_index_grouped
+from spectramr.core.seeding import SeedPlan, plan_data_sample_root
+from spectramr.data.index.manifest_loader import ManifestLoader
+from spectramr.data.index.recorded_subjects import (
+    RecordedSubjectsDataset,
+    subject_file_records,
+)
+from spectramr.data.plane_spec.chain_classes import PLANE
+from spectramr.data.plane_spec.coil_plan import CoilPlan, plan_without_chain
+from spectramr.data.plane_spec.errors import NOT_PORTED, PlaneRefused, unserved_dataset
+from spectramr.data.plane_spec.m4raw_dataset_options import m4raw_split
+from spectramr.data.plane_spec.patch_plan import declared_patch_size
+from spectramr.data.splits.group_tagging import (
+    m4raw_sample_paths,
+    tag_splits_with_groups,
+    universal_sample_paths,
+)
+from spectramr.data.staging.dirs import stage_paths, stage_roots, stage_stems
+from spectramr.data.staging.routes import route_for, stage_records, staging_refusal
+
+if TYPE_CHECKING:  # annotation-only: the plane needs the native extension at import
+    from spectramr.data.plane import Compose
 
 logger = logging.getLogger(__name__)
 
 
-from spectramr.data.datasets.registry import (  # noqa: E402
+from spectramr.data.builders.dataset_routes import (  # noqa: E402
+    BuildSides,
     get_dataset_creator,
     register_dataset,
 )
+from spectramr.data.builders.noncartesian_route import noncartesian_datasets  # noqa: E402
 
 
-
-def _m4raw_pairing_kwargs(pairing: Any) -> dict[str, Any]:
-    """The cross-contrast source/target choice; the schema refuses it off this route."""
-    kwargs: dict[str, Any] = {"source_contrast": pairing.cross_contrast_source}
-    if pairing.cross_contrast_targets is not None:
-        kwargs["target_contrasts"] = tuple(pairing.cross_contrast_targets)
-    if pairing.stacked_combine != "joint":
-        kwargs["stacked_combine"] = pairing.stacked_combine
-    return kwargs
+def _unbuilt(*_args: Any, **_kwargs: Any) -> None:
+    return None
 
 
-def _m4raw_dataset_coil_mode(declared: str) -> str:
-    """The coil mode the M4Raw dataset is built with, given the one the arm declares.
+def _built_or_none(dataset_cls: Any, built: bool) -> Any:
+    """``dataset_cls``, or a stand-in returning None for a split the build does not need."""
+    return dataset_cls if built else _unbuilt
 
-    ``rss_image`` is applied by ``CoilCombineTransform`` (IFFT, then RSS to one real
-    channel), which reads the dataset's real-stacked output as complex coils. The
-    dataset has no such mode and refuses it, so it serves every coil (``none``) for the
-    transform to combine. Any other mode goes through, and the dataset raises on an
-    unknown one.
-    """
-    return "none" if declared == "rss_image" else declared
+
+def _built_or_refused(dataset_cls: Any, built: bool) -> Any:
+    """``dataset_cls``, or its ``refuse_unbuilt``: the split's refusals run, nothing is built."""
+    return dataset_cls if built else dataset_cls.refuse_unbuilt
+
+
+def _len_or_unbuilt(ds: Any) -> int | str:
+    return "unbuilt" if ds is None else len(ds)
+
+
+def _register_route(
+    name, fn, indexed: bool, serves: str, plain_loader: bool = False, *, one_sided: bool = False
+) -> None:
+    """Register one row of the built-in route table; a 5th element is the ``plain_loader`` flag."""
+    register_dataset(
+        name, fn, indexed=indexed, serves=serves, plain_loader=plain_loader, one_sided=one_sided
+    )
+
+
+def _refuse_mrixfields(*_args: Any, **_kwargs: Any) -> tuple[Any, Any]:
+    """The ``mrixfields`` route's creator: the name stays registered so it is refused, not rerouted."""
+    raise unserved_dataset("mrixfields", "mrixfields")
 
 
 class DatasetInstantiator:
     """Builder class for instantiating specialized MRI datasets."""
-
-    @staticmethod
-    def _has_valid_manifest_roles(config: DataConfig) -> bool:
-        """Check if manifest_roles has any actual (non-empty) manifest paths.
-
-        ManifestRoleConfigSchema always creates default empty manifests, making
-        config.manifest_roles always truthy. This helper checks if there are
-        actual manifests to load (non-empty manifest paths).
-
-        Returns:
-            bool: True if manifest_roles has at least one non-empty manifest path
-        """
-        if not hasattr(config, "manifest_roles") or not config.manifest_roles:
-            return False
-
-        roles = config.manifest_roles
-        for role in ["inputs", "targets", "auxiliary"]:
-            items = getattr(roles, role, []) or []
-            for item in items:
-                if isinstance(item, dict) and item.get("manifest"):
-                    return True
-
-        return False
 
     #: Registration is lazy-but-once: the creators are ``classmethod``/
     #: ``staticmethod`` attributes, so they cannot be decorated at definition
@@ -86,7 +93,7 @@ class DatasetInstantiator:
     def _ensure_registered(cls) -> None:
         if cls._REGISTERED:
             return
-        # (name, creator, indexed, serves)
+        # (name, creator, indexed, serves[, plain_loader])
         routes = [
             (
                 "m4raw",
@@ -110,9 +117,10 @@ class DatasetInstantiator:
             ("dicom", cls._create_nifti_universal, True, "DICOM series"),
             (
                 "mrixfields",
-                cls._create_mrixfields,
+                _refuse_mrixfields,
                 True,
                 "MRIxFields2026 multi-field paired translation",
+                True,
             ),
             (
                 "preprocessed",
@@ -186,6 +194,7 @@ class DatasetInstantiator:
                 cls._create_npy_slice_dataset,
                 False,
                 "pre-paired .npy slices",
+                True,
             ),
             (
                 "fmri",
@@ -198,10 +207,20 @@ class DatasetInstantiator:
                 cls._create_flow_synthetic,
                 False,
                 "analytic 4D-flow phantom (phase-contrast cine, k-space slices)",
+                True,
+            ),
+            (
+                "noncartesian_samples",
+                noncartesian_datasets,
+                False,
+                "multicoil k-space off the grid with trajectory, density, coil maps and reference",
+                True,
             ),
         ]
-        for name, fn, indexed, serves in routes:
-            register_dataset(name, fn, indexed=indexed, serves=serves)
+        # Creators that take ``sides=`` and build only the requested split.
+        one_sided = {"m4raw", "nifti", "nifti_paired", "dicom", "mrixfields", "contrast_aware_paired"}
+        for row in routes:
+            _register_route(*row, one_sided=row[0] in one_sided)
 
         # Out-of-tree datasets: the ONLY seam by which a ``register_dataset``
         # call made OUTSIDE the spectramr tree joins DATASET_REGISTRY. Mirrors
@@ -217,73 +236,142 @@ class DatasetInstantiator:
 
         cls._REGISTERED = True
 
+    #: ``(config, plan)`` handed to the last ``create_datasets`` call.
+    _coil_plan: tuple[Any, CoilPlan | None] = (None, None)
+    #: Routes whose creator resolves its dataset class through ``PLANE``; any other is refused.
+    _CLASS_SEAMED_ROUTES = frozenset(
+        {
+            "kspace",
+            "m4raw",
+            "nifti",
+            "nifti_paired",
+            "contrast_aware_paired",
+            "quantitative",
+            "synthetic",
+            "pde_synthetic",
+            "flow_synthetic",
+            "noncartesian_samples",
+            "oracle_bssfp",
+            "npy_slice",
+            "m4raw_triplet",
+            "bart_kspace",
+            "ismrmrd_kspace",
+            "cine",
+            "bids_paired",
+            "png_paired",
+            "field_ref",
+            "fmri",
+            "preprocessed",
+            "dicom",
+        }
+    )
+
+    @classmethod
+    def _coil_plan_for(cls, config: Any) -> CoilPlan:
+        """The chain's plan for ``config``, bound by the ``create_datasets`` call that builds it.
+        Unbound (a route built outside ``create_datasets``) is chain-free: the declared mode."""
+        bound, plan = cls._coil_plan
+        if bound is not None and bound is not config:
+            raise ValueError("the coil plan bound by create_datasets is for another config")
+        return plan if plan is not None else plan_without_chain(config)
+
     @classmethod
     def create_datasets(
         cls,
         config: DataConfig,
         train_index: list[dict[str, Any]],
         val_index: list[dict[str, Any]],
-        train_transforms: tio.Compose,
-        val_transforms: tio.Compose,
-        coil_processing: Any = None,
-    ) -> tuple[Dataset, Dataset]:
-        """Factory method to create train and validation datasets based on config.
+        train_transforms: Compose | None,
+        val_transforms: Compose | None,
+        coil_plan: CoilPlan | None = None,
+        seed_plan: SeedPlan | None = None,
+        sides: BuildSides = BuildSides.BOTH,
+    ) -> tuple[Dataset | None, Dataset | None]:
+        """Both splits' datasets, built from the plane classes; a ``one_sided`` route builds only
+        ``sides`` and returns None for the other, any other route builds both and the caller drops
+        the unrequested one.
 
-        ``coil_processing`` is the resolved ``physics.coil_processing`` block (the
-        4-axis SSOT) threaded down to the subject builder so the data-load reads it
-        directly. ``None`` keeps the pure legacy ``data.coil_processing_mode`` path.
+        Raises:
+            PlaneRefused: this route is not seamed (``image_folder`` and ``mrixfields`` by name).
         """
+        if coil_plan is None:
+            chained = [
+                name
+                for name, tf in (("train", train_transforms), ("validation", val_transforms))
+                if tf is not None
+            ]
+            if chained:
+                raise ValueError(
+                    f"create_datasets got the {' and '.join(chained)} split's transform chain "
+                    "without the chain's coil_plan; the coil plan is the chain's, so pass it"
+                )
+        # The split and fixed-by-design streams of the routes that draw them (npy_slice, flow_synthetic).
+        cls._seed_plan = seed_plan
+        # The chain's plan, bound to the config it was resolved for (see `_coil_plan_for`).
+        cls._coil_plan = (config, coil_plan)
+        try:
+            return cls._dispatch_route(
+                config, train_index, val_index, train_transforms, val_transforms, sides
+            )
+        finally:
+            cls._coil_plan = (None, None)
 
-        cls._coil_processing = coil_processing
-        # ``fastmri_image`` is neither canonical nor an alias, so it can never
-        # arrive -- the second disjunct was permanently false.
+    @classmethod
+    def _dispatch_route(
+        cls,
+        config: DataConfig,
+        train_index: list[dict[str, Any]],
+        val_index: list[dict[str, Any]],
+        train_transforms: Compose | None,
+        val_transforms: Compose | None,
+        sides: BuildSides,
+    ) -> tuple[Dataset | None, Dataset | None]:
+        route = route_for(config)
+        if route in NOT_PORTED:
+            raise unserved_dataset(route, route)
+        if route not in cls._CLASS_SEAMED_ROUTES:
+            seamed = sorted(cls._CLASS_SEAMED_ROUTES)
+            raise PlaneRefused("dataset", route, None, f"PLANE builds only {seamed}")
         load_sensitivity = config.dataset_type != "image"
 
         num_virtual_coils = config.coils.num_virtual_coils
 
+        # Only the contrast_aware_paired route stamps the per-record field pair.
+        if config.expose.field_strength_pair and config.dataset_type != "contrast_aware_paired":
+            raise ValueError(
+                "data.expose.field_strength_pair is read only by dataset_type "
+                f"'contrast_aware_paired', but this arm routes to {config.dataset_type!r}, "
+                "which would ignore it. Use contrast_aware_paired or remove the knob."
+            )
+
         cls._ensure_registered()
+        # Before any loader exists: a route that would read the shared filesystem under
+        # node_local is refused here, never built in place.
+        refusal = staging_refusal(config)
+        if refusal is not None:
+            raise ValueError(refusal)
 
         # --- O(1) registry dispatch (CLAUDE.md non-negotiable #6) ------------
         # This replaced a 21-branch if/elif chain. Because the branch labels
         # were hand-written and the schema folds aliases BEFORE dispatch, ten
         # labels were unreachable and one canonical type (``graph_mri``) had no
         # branch at all. Membership in a registry is checkable; a chain is not.
-        creator = get_dataset_creator(config.dataset_type)
+        route = route_for(config)
+        creator = get_dataset_creator(route)
         if creator is not None:
-            cls._refuse_image_domain_crop(config, route=config.dataset_type)
+            cls._refuse_image_domain_crop(config, route=route)
+            if creator.one_sided:
+                return creator.fn(
+                    config, train_index, val_index, train_transforms, val_transforms, sides=sides
+                )
             if creator.indexed:
                 return creator.fn(config, train_index, val_index, train_transforms, val_transforms)
             return creator.fn(config, train_transforms, val_transforms)
 
-        # --- residual routes: NOT keyed on dataset_type alone ----------------
-        # Deliberately left as explicit conditions rather than folded into the
-        # registry, because neither is a name lookup and hiding them behind one
-        # would trade a visible chain for an invisible one. Both are reachable
-        # only for the residual ``kspace`` / ``image`` types, which is exactly
-        # where the old chain evaluated them.
-
-        # (a) manifest_roles is a PREDICATE on the config, not a type.
-        if cls._has_valid_manifest_roles(config):
-            cls._refuse_image_domain_crop(config, route="manifest_roles")
-            return cls._create_manifest_role_dataset(config, train_transforms, val_transforms)
-
-        # (b) ``image`` is a type PLUS a condition: with an index path the same
-        #     type routes to the FastMRI/universal loader below.
-        if config.dataset_type == "image" and not config.source.index_path:
-            cls._refuse_image_domain_crop(config, route="image_folder")
+        # Residual routes resolved by ``route_for``: not keyed on dataset_type alone.
+        if route == "image_folder":
+            cls._refuse_image_domain_crop(config, route=route)
             return cls._create_image_folder_dataset(config, train_transforms, val_transforms)
-
-        if config.dataset_type not in ("kspace", "image"):
-            from spectramr.config.schemas.data import CANONICAL_DATASET_TYPES
-
-            # Derived from the SSOT, never restated. The hand-written list this
-            # replaces OMITTED mrixfields and oracle_bssfp -- 87 arms' worth of
-            # real, servable types -- while advertising ten alias spellings that
-            # could never reach here.
-            raise ValueError(
-                f"dataset_type={config.dataset_type!r} is not recognised. "
-                f"Known types: {', '.join(CANONICAL_DATASET_TYPES)}."
-            )
         return cls._create_fastmri_universal(
             config,
             train_index,
@@ -292,11 +380,19 @@ class DatasetInstantiator:
             val_transforms,
             load_sensitivity,
             num_virtual_coils,
+            sides=sides,
         )
 
     @staticmethod
     def _create_m4raw_repetition(
-        config, train_index, val_index, train_tfm, val_tfm, num_virtual_coils=4
+        config,
+        train_index,
+        val_index,
+        train_tfm,
+        val_tfm,
+        num_virtual_coils=4,
+        *,
+        sides: BuildSides = BuildSides.BOTH,
     ):
         """Create M4Raw repetition dataset (cross-contrast or single-contrast).
 
@@ -311,22 +407,18 @@ class DatasetInstantiator:
         Returns:
             Tuple of (train_dataset, val_dataset).
         """
-        from spectramr.data.datasets.m4raw_dataset import (
-            _SINGLE_REP_SPLIT_MODES,
-            M4RawRepetitionDataset,
-        )
-        from spectramr.data.metadata.path_resolver import PathResolver
-        from spectramr.data.datasets.m4raw_coil_maps import map_key
-        from spectramr.data.staging import stage_path_lists, stage_subtree
+        from spectramr.data.index.path_resolver import PathResolver
+        from spectramr.data.m4raw.coil_maps import map_key
 
-        kspace_pct = config.processing.kspace_percentile
-        normalize_ks = config.processing.enable_kspace_normalization
+        dataset_cls = PLANE.dataset("M4RawRepetitionDataset")
         single_contrast = config.pairing.single_contrast
 
+        # Before any loader exists, so a worker only opens a finished node-local copy.
+        train_index, val_index = stage_records(
+            config.staging, "m4raw", train_index, val_index, built=sides.built
+        )
         train_h5 = [Path(r["primary_path"]) for r in train_index]
         val_h5 = [Path(r["primary_path"]) for r in val_index]
-        # Before any loader exists, so a worker only opens a finished node-local copy.
-        (train_h5, val_h5), _ = stage_path_lists(config.staging, train_h5, val_h5)
 
         if not val_h5 and config.split.validation_fraction > 0:
             raise ValueError(
@@ -337,197 +429,100 @@ class DatasetInstantiator:
                 "validation_split: 0 for an explicit train-only run."
             )
 
-        # Read the NEX knobs as plain attributes, NOT `getattr(config, name,
-        # <default>)`. Both are declared fields on DataConfigSchema, so on a real
-        # config the fallback is unreachable -- but it is exactly the shape that
-        # silently disabled `rule_spatial_rank` and the SFC wrapper when their
-        # leaves moved into sub-blocks (PR #644). If a later phase decomposes
-        # these into, say, `data.nex.*`, a defaulting getattr would hand back
-        # `complex_mean` -- the mode `.claude/rules/data.md` calls destructive for
-        # M4Raw, because complex-averaging phase-incoherent reps cancels signal
-        # rather than averaging it. A bare attribute read fails loud instead.
-        target_mode = config.target_mode
-        # The VALIDATION split may serve a different NEX target than training
-        # (#695 follow-up). It exists for r2r, whose target is redrawn every
-        # __getitem__: validating against it would score the noise draw, and
-        # `track_best_metric` would checkpoint the luckiest epoch. None means
-        # "same as training". Bare attribute read, for the reason above.
-        val_target_mode = config.val_target_mode or target_mode
-        # Read unconditionally so the knob is never silently defaulted: the
-        # schema already refuses r2r_alpha under any other target_mode, and a
-        # wrong alpha does not raise anywhere downstream -- it just shifts noise
-        # between the two R2R halves. Bare attribute read, for the reason above.
-        r2r_alpha = config.r2r_alpha
-        # Read unconditionally for the same reason as r2r_alpha: the schema
-        # already refuses it outside r2r, and a source that never reached the
-        # dataset would leave the arm drawing from the committed matrix while
-        # its YAML declared a per-scan fit (non-negotiable 8).
-        r2r_covariance_source = config.r2r_covariance_source
-        # The nullspace_r2r split knobs and the alternate-input switch, read
-        # unconditionally for the same reason: the schema scopes each one, and a
-        # value that never reached the dataset would leave the YAML lying.
-        r2r_split_angle_deg = config.r2r_split_angle_deg
-        r2r_whitening = config.r2r_whitening
-        emit_alternate_input = config.emit_alternate_input
-        # Training split only: validation always scores against val_target_mode.
-        n2n_pairing = config.n2n_pairing
-        noise_fit_support_policy = config.noise_fit_support_policy
+        # Resolved like every other data path, so a cluster-relative root works from any checkout.
+        coil_maps_root = (
+            None if config.coil_maps_root is None else PathResolver.resolve(config.coil_maps_root)
+        )
+        # An unbuilt split only checks that its maps exist, so it keeps the source root.
+        staged_maps_root = coil_maps_root
+        if coil_maps_root is not None:
+            read = (train_h5 if sides.train else []) + (val_h5 if sides.val else [])
+            names = {f"{map_key(p.stem)}.pt" for p in read}
+            (staged_maps_root,) = stage_roots(
+                config.staging, "m4raw", [coil_maps_root], names=names
+            )
+        nex_shift_root = (
+            None if config.nex_shift_root is None else PathResolver.resolve(config.nex_shift_root)
+        )
+        if nex_shift_root is not None:
+            (nex_shift_root,) = stage_roots(config.staging, "m4raw", [nex_shift_root])
+        # Resolved and staged here (host paths); every other kwarg comes from m4raw_split.
         noise_covariance_root = (
             None
             if config.noise_covariance_root is None
             else PathResolver.resolve(config.noise_covariance_root)
         )
-        noise_covariance_missing = config.noise_covariance_missing
-        # Resolved like every other data path, so a cluster-relative root works
-        # from any checkout; the schema refuses the knob off this route.
-        coil_maps_root = (
-            None if config.coil_maps_root is None else PathResolver.resolve(config.coil_maps_root)
-        )
-        train_maps = {f"{map_key(p.stem)}.pt" for p in train_h5}
-        val_maps = {f"{map_key(p.stem)}.pt" for p in val_h5}
-        if coil_maps_root is not None:
-            coil_maps_root = stage_subtree(config.staging, coil_maps_root, train_maps | val_maps)
-        coil_maps_missing = config.coil_maps_missing
-        coil_maps_recipe = config.coil_maps_recipe
-        coil_maps_acs_size = config.coil_maps_acs_size
-        nex_exclude_input = config.nex_target_exclude_input
-        nex_fallback = config.nex_fallback
-        nex_registration = config.nex_registration
-        nex_shift_root = (
-            None if config.nex_shift_root is None else PathResolver.resolve(config.nex_shift_root)
-        )
-        nex_shifts_missing = config.nex_shifts_missing
-        # Registration aligns the repetitions a target averages, so a split whose
-        # mode builds both halves from one repetition (r2r) has nothing to register:
-        # the n2n arms register their validation reference and train on r2r.
-        train_registers = target_mode not in _SINGLE_REP_SPLIT_MODES
-        if nex_registration != "none" and not train_registers:
+        if noise_covariance_root is not None:
+            (noise_covariance_root,) = stage_roots(
+                config.staging, "m4raw", [noise_covariance_root]
+            )
+        roots = {
+            "nex_shift_root": nex_shift_root,
+            "noise_covariance_root": noise_covariance_root,
+        }
+        pair_seed = plan_data_sample_root(DatasetInstantiator._require_seed_plan("m4raw_repetition"))
+        maps_roots = [staged_maps_root if on else coil_maps_root for on in sides.built]
+        split_kw = {
+            validation: m4raw_split(
+                config,
+                validation=validation,
+                run_seed=pair_seed,
+                coil_plan=DatasetInstantiator._coil_plan_for(config),
+                roots=roots | {"coil_maps_root": maps_root},
+                num_virtual_coils=num_virtual_coils,
+            )
+            for validation, maps_root in zip((False, True), maps_roots, strict=True)
+        }
+        train_kw, val_kw = split_kw[False], split_kw[True]
+        use_reps = train_kw["use_repetitions"]
+        slice_level_records = config.slice_level_records
+        if config.nex_registration != "none" and train_kw["nex_registration"] == "none":
             logger.info(
                 "[M4Raw] nex_registration=%r applies to the validation split only: "
-                "target_mode=%r builds both training halves from one repetition.",
-                nex_registration,
-                target_mode,
+                "target_mode=%r takes its training target from one repetition.",
+                config.nex_registration,
+                config.target_mode,
             )
-        # Training split only: validation always serves repetition 0, so scores
-        # stay comparable across arms whatever the training input was.
-        train_input_repetition = config.input_repetition
-        # ``use_repetitions`` defaults to None in the schema: the ROUTE decides.
-        # On this route the default is True -- the NEX average IS the M4Raw
-        # target, and the 46 arms that never declare the knob have always
-        # trained against it. An explicit false is honoured (rep 0 for both
-        # input and target). Bare attribute read, for the reason above.
-        declared_reps = config.use_repetitions
-        use_reps = True if declared_reps is None else bool(declared_reps)
-        # Slice-level index (#1757): one record per (group, slice), one slice
-        # read per repetition per item. Bare read, for the reason above.
-        slice_level_records = config.slice_level_records
 
-        train_ds = M4RawRepetitionDataset(
-            train_h5,
-            normalize_kspace=normalize_ks,
-            kspace_percentile=kspace_pct,
-            transform=train_tfm,
-            use_repetitions=use_reps,
-            coil_processing_mode=_m4raw_dataset_coil_mode(config.coils.processing_mode),
-            num_virtual_coils=num_virtual_coils,
-            single_contrast=single_contrast,
-            source_layout=config.pairing.source_layout,
-            **_m4raw_pairing_kwargs(config.pairing),
-            log_scaling=config.processing.enable_log_scaling,
-            target_mode=target_mode,
-            r2r_alpha=r2r_alpha,
-            r2r_covariance_source=r2r_covariance_source,
-            r2r_split_angle_deg=r2r_split_angle_deg,
-            r2r_whitening=r2r_whitening,
-            emit_alternate_input=emit_alternate_input,
-            n2n_pairing=n2n_pairing,
-            nex_target_exclude_input=nex_exclude_input,
-            nex_fallback=nex_fallback,
-            nex_registration=nex_registration if train_registers else "none",
-            nex_shift_root=nex_shift_root if train_registers else None,
-            nex_shifts_missing=nex_shifts_missing,
-            slice_level_records=slice_level_records,
-            coil_maps_root=coil_maps_root,
-            coil_maps_missing=coil_maps_missing,
-            coil_maps_recipe=coil_maps_recipe,
-            coil_maps_acs_size=coil_maps_acs_size,
-            noise_fit_support_policy=noise_fit_support_policy,
-            noise_covariance_root=noise_covariance_root,
-            noise_covariance_missing=noise_covariance_missing,
-            input_repetition=train_input_repetition,
+        train_ds = _built_or_refused(dataset_cls, sides.train)(
+            train_h5, transform=train_tfm, **train_kw
         )
-        val_ds = M4RawRepetitionDataset(
-            val_h5,
-            normalize_kspace=normalize_ks,
-            kspace_percentile=kspace_pct,
-            transform=val_tfm,
-            use_repetitions=use_reps,
-            coil_processing_mode=_m4raw_dataset_coil_mode(config.coils.processing_mode),
-            num_virtual_coils=num_virtual_coils,
-            single_contrast=single_contrast,
-            source_layout=config.pairing.source_layout,
-            **_m4raw_pairing_kwargs(config.pairing),
-            log_scaling=config.processing.enable_log_scaling,
-            target_mode=val_target_mode,
-            r2r_alpha=r2r_alpha,
-            r2r_covariance_source=r2r_covariance_source,
-            r2r_split_angle_deg=r2r_split_angle_deg,
-            r2r_whitening=r2r_whitening,
-            emit_alternate_input=emit_alternate_input,
-            nex_target_exclude_input=nex_exclude_input,
-            nex_fallback=nex_fallback,
-            nex_registration=nex_registration,
-            nex_shift_root=nex_shift_root,
-            nex_shifts_missing=nex_shifts_missing,
-            slice_level_records=slice_level_records,
-            coil_maps_root=coil_maps_root,
-            coil_maps_missing=coil_maps_missing,
-            coil_maps_recipe=coil_maps_recipe,
-            coil_maps_acs_size=coil_maps_acs_size,
-            noise_fit_support_policy=noise_fit_support_policy,
-            noise_covariance_root=noise_covariance_root,
-            noise_covariance_missing=noise_covariance_missing,
-            input_repetition="first",
-        )
+        val_ds = _built_or_refused(dataset_cls, sides.val)(val_h5, transform=val_tfm, **val_kw)
         mc = config.multi_contrast
         if mc.vendor_map:
-            from spectramr.data.datasets.vendor_tagging import (
-                VendorTaggedDataset,
-                vendor_ids_by_path,
-            )
+            from spectramr.data.index.vendor_ids import vendor_ids_by_path
 
             vmap, nv = mc.vendor_map, mc.n_vendors
-            train_ds = VendorTaggedDataset(
-                train_ds, vendor_ids_by_path(train_index, train_h5, vmap, nv)
-            )
-            val_ds = VendorTaggedDataset(val_ds, vendor_ids_by_path(val_index, val_h5, vmap, nv))
+            tagged_cls = PLANE.dataset("VendorTaggedDataset")
+            # Both splits' records are checked against the map; only a built split is wrapped.
+            train_vendors = vendor_ids_by_path(train_index, train_h5, vmap, nv)
+            val_vendors = vendor_ids_by_path(val_index, val_h5, vmap, nv)
+            if train_ds is not None:
+                train_ds = tagged_cls(train_ds, train_vendors)
+            if val_ds is not None:
+                val_ds = tagged_cls(val_ds, val_vendors)
+        site_kw = {"site_file_name_pattern": config.split.site_file_name_pattern}
+        train_ds, val_ds = tag_splits_with_groups(
+            config.groups, train_ds, val_ds, train_index, val_index, m4raw_sample_paths, **site_kw
+        )
         unit = "slice records" if slice_level_records else "groups"
         logger.info(
-            f"[DATASET] M4RawRepetitionDataset with {len(train_ds)} train {unit}, "
-            f"{len(val_ds)} val {unit} (single_contrast={single_contrast}, "
+            f"[DATASET] M4RawRepetitionDataset with {_len_or_unbuilt(train_ds)} train {unit}, "
+            f"{_len_or_unbuilt(val_ds)} val {unit} (single_contrast={single_contrast}, "
             f"use_repetitions={use_reps}, slice_level_records={slice_level_records})"
         )
         return train_ds, val_ds
 
     @staticmethod
-    def _create_contrast_aware(config, train_index, val_index, train_tfm, val_tfm):
-        """_create_contrast_aware.
+    def _create_contrast_aware(
+        config, train_index, val_index, train_tfm, val_tfm, *, sides=BuildSides.BOTH
+    ):
+        from spectramr.data.index.contrast_records import ContrastConfig
 
-        Args:
-            config (Any): Description.
-            train_index (Any): Description.
-            val_index (Any): Description.
-            train_tfm (Any): Description.
-            val_tfm (Any): Description.
-        Returns:
-            Any: Description.
-        """
-        from spectramr.data.datasets.contrast_aware import (
-            ContrastAwarePairedDataset,
-            ContrastConfig,
-        )
-        from spectramr.data.datasets.unpaired_domain_pair import UnpairedDomainDataset
-
+        train_index, val_index = stage_records(
+            config.staging, "contrast_aware_paired", train_index, val_index,
+            built=sides.built,
+        )  # fmt: skip
         if not config.input_contrast or not config.target_contrast:
             raise ValueError(
                 "contrast_aware_paired requires 'input_contrast' and 'target_contrast'"
@@ -542,10 +537,11 @@ class DatasetInstantiator:
         hf_resolution = config.pairing.hf_resolution
         expose_pair = bool(config.expose.field_strength_pair)
 
+        paired_cls = PLANE.dataset("ContrastAwarePairedDataset")
         if config.pairing.unpaired_training:
             # Independent A/B draws for the cyclegan/cut batch contract. Validation
             # subjects are excluded from both pools so the held-out cohort cannot leak.
-            train_ds = UnpairedDomainDataset(
+            train_ds = _built_or_refused(PLANE.dataset("UnpairedDomainDataset"), sides.train)(
                 index=train_index,
                 input_contrast=in_c,
                 target_contrast=tgt_c,
@@ -555,7 +551,7 @@ class DatasetInstantiator:
                 expose_field_strength_pair=expose_pair,
             )
         else:
-            train_ds = ContrastAwarePairedDataset(
+            train_ds = _built_or_refused(paired_cls, sides.train)(
                 index=train_index,
                 input_contrast=in_c,
                 target_contrast=tgt_c,
@@ -568,7 +564,7 @@ class DatasetInstantiator:
                 allow_unpaired=False,  # paired training: unpaired records never reach a loss
                 expose_field_strength_pair=expose_pair,
             )
-        val_ds = ContrastAwarePairedDataset(
+        val_ds = _built_or_refused(paired_cls, sides.val)(
             index=val_index,
             input_contrast=in_c,
             target_contrast=tgt_c,
@@ -668,23 +664,15 @@ class DatasetInstantiator:
         return out
 
     @staticmethod
-    def _create_nifti_universal(config, train_index, val_index, train_tfm, val_tfm):
-        """_create_nifti_universal.
-
-        Args:
-            config (Any): Description.
-            train_index (Any): Description.
-            val_index (Any): Description.
-            train_tfm (Any): Description.
-            val_tfm (Any): Description.
-        Returns:
-            Any: Description.
-        """
-        paired_strategy = (
-            "nifti"
-            if config.dataset_type in ("nifti_paired", "paired_nifti", "paired_mri")
-            else None
-        )
+    def _create_nifti_universal(
+        config, train_index, val_index, train_tfm, val_tfm, *, sides=BuildSides.BOTH
+    ):
+        train_index, val_index = stage_records(
+            config.staging, config.dataset_type, train_index, val_index,
+            built=sides.built,
+        )  # fmt: skip
+        # Aliases are folded before dispatch, so only the canonical name reaches here.
+        paired_strategy = "nifti" if config.dataset_type == "nifti_paired" else None
 
         # Honor ``bidirectional_mode`` for paired NIfTI (#15). Previously ONLY
         # the ``contrast_aware_paired`` path read this knob, so paired-NIfTI
@@ -692,9 +680,7 @@ class DatasetInstantiator:
         # HF arm) silently kept ULF as the input and trained ULF→HF instead.
         # Swap the arms here so the advertised knob is not inert.
         if paired_strategy is not None:
-            from spectramr.data.datasets.contrast_aware import (
-                _VALID_BIDIRECTIONAL_MODES,
-            )
+            from spectramr.data.index.contrast_records import _VALID_BIDIRECTIONAL_MODES
 
             mode = config.pairing.bidirectional_mode
             if mode not in _VALID_BIDIRECTIONAL_MODES:
@@ -735,21 +721,15 @@ class DatasetInstantiator:
         if mc is not None and getattr(mc, "enabled", False):
             contrast_map = getattr(mc, "contrast_map", None) or None
 
-        # Field conditioning (#15): thread the CONSTANT target field (Tesla) so the
-        # dataset stamps ``field_strength_target`` on each sample and the
-        # field-conditioned ULF→HF restoration strategies (ulf_dps, monotone_field,
-        # field_conditioned_inr, generative_refiner, ulf_redegrad_tta) run on the
-        # paired-ULF data instead of raising. Gated on ``expose_field_strength_target``
-        # (default True) AND a set ``mrixfields_target_field`` — field-agnostic arms
-        # leave the latter None, so the value gate keeps them untouched. The paired
-        # ULF task is a fixed 64mT→3T translation, so a config constant (not a
-        # per-record field like the multi-field mrixfields dataset) is the honest
-        # source.
+        # Field conditioning (#15): the paired ULF task is a fixed 64mT->3T translation, so the
+        # target field is a config constant, stamped only when exposed and set (field-agnostic
+        # arms leave mrixfields.target_field None and are untouched).
         target_field_strength = None
         if getattr(config.expose, "field_strength_target", True):
             target_field_strength = getattr(config.mrixfields, "target_field", None)
 
-        train_ds = UniversalMRIDataset(
+        dataset_cls = PLANE.dataset("UniversalMRIDataset")
+        train_ds = _built_or_refused(dataset_cls, sides.train)(
             index=train_index,
             io_strategy="nifti",
             paired_io_strategy=paired_strategy,
@@ -757,8 +737,9 @@ class DatasetInstantiator:
             load_sensitivity=False,
             contrast_map=contrast_map,
             target_field_strength=target_field_strength,
+            route=config.dataset_type,
         )
-        val_ds = UniversalMRIDataset(
+        val_ds = _built_or_refused(dataset_cls, sides.val)(
             index=val_index,
             io_strategy="nifti",
             paired_io_strategy=paired_strategy,
@@ -766,6 +747,7 @@ class DatasetInstantiator:
             load_sensitivity=False,
             contrast_map=contrast_map,
             target_field_strength=target_field_strength,
+            route=config.dataset_type,
         )
         logger.info(f"[DATASET] NIFTI UniversalMRIDataset (paired={paired_strategy is not None})")
 
@@ -777,19 +759,20 @@ class DatasetInstantiator:
         # batch_size=1 = one window (gradient-light → no OOM). The stage-1 LDM
         # VAEs (autoencode 3D HF volumes) need this.
         if config.sampling.enable_slice_2d:
-            from spectramr.data.datasets.slice_dataset import SliceVolumeDataset
-
-            patch = config.sampling.patch_size
+            slab_cls = PLANE.dataset("SliceVolumeDataset")
+            patch = declared_patch_size(config.sampling, "slab-mode dataset creation")
             slab_depth = int(patch[2]) if patch and len(patch) >= 3 and int(patch[2]) >= 1 else 1
             cache_size = int(getattr(config, "slice_cache_size", 2) or 2)
             # Train re-draws augmentation per epoch; a resident volume would freeze it.
-            train_ds = SliceVolumeDataset(
+            train_ds = _built_or_none(slab_cls, sides.train)(
                 train_ds,
                 slab_depth=slab_depth,
                 cache_size=cache_size,
                 redraw=bool(config.augmentation.enabled),
             )
-            val_ds = SliceVolumeDataset(val_ds, slab_depth=slab_depth, cache_size=cache_size)
+            val_ds = _built_or_none(slab_cls, sides.val)(
+                val_ds, slab_depth=slab_depth, cache_size=cache_size
+            )
             logger.info(
                 "[DATASET] slice_2d=True → wrapped in SliceVolumeDataset "
                 "(slab_depth=%d from patch_size; depth-%d [C,H,W,%d] windows)",
@@ -798,225 +781,6 @@ class DatasetInstantiator:
                 slab_depth,
             )
 
-        return train_ds, val_ds
-
-    @staticmethod
-    @staticmethod
-    def _regroup_mrixfields_multi_source(
-        train_index,
-        val_index,
-        target,
-        val_split,
-        *,
-        group_by_subject=False,
-        explicit_val=False,
-    ):
-        """Group-aware re-split for the field-pinned mrixfields policies.
-
-        Used by ``multi_source``, ``ulf_source``, ``prior``, ``fixed_target``,
-        ``multi_contrast`` and ``multi_field`` (every policy that needs specific field
-        strengths / contrasts co-resident in each split). Returns ``(train_records, val_records,
-        source_fields)``. Splits on whole groups so each side holds COMPLETE
-        travelling-volunteer groups and no subject leaks across the split. The group key
-        is normally ``pairing_group`` (``subject_id|contrast``), which
-        ``group_by_subject=True`` coarsens to ``subject_id`` alone. Two policies ask for
-        that, for DIFFERENT reasons. ``multi_contrast`` needs ALL contrasts of a subject
-        co-resident because it stacks them per source field, so the fine key would both
-        leak the subject and prevent any complete stack. ``multi_field`` stacks over
-        FIELDS within one ``subject_id|contrast`` group, so the fine key already forms
-        every stack it needs — the coarsening buys leakage control alone: without it a
-        subject's T1w trains while its T2w is scored, and that is the same anatomy on
-        both sides of the split.
-        ``source_fields`` (the shared consensus set) is derived from the FULL index only
-        when ``target`` is set (multi_source); it is ``None`` otherwise and the caller
-        ignores it for the non-consensus policies.
-
-        ``explicit_val``: when True (the caller set ``data.validation_index_path``), the
-        train/val split is authoritative and this method HONORS it instead of merging
-        the two and re-slicing by ``val_split`` — otherwise the disjoint validation
-        subjects (e.g. the ordinal-paired ``mrixfields2026_val.json``) would leak into
-        training and val would collapse to a ``val_split`` fraction. The merge+group-slice
-        below then runs only for the internal random-split case (val came from
-        ``split_index`` on a single field-sorted manifest, where a flat slice would
-        otherwise strand an entire field in one split).
-        """
-        full = list(train_index) + list(val_index)
-        tgt_f = float(target) if target is not None else None
-        source_fields = (
-            sorted(
-                {
-                    float(r["field_strength"])
-                    for r in full
-                    if "field_strength" in r and float(r["field_strength"]) < (tgt_f or 0.0) - 1e-6
-                }
-            )
-            if tgt_f is not None
-            else None
-        )
-        if explicit_val and val_index:
-            # Authoritative explicit validation manifest: honor the caller's train/val
-            # split verbatim (no merge + re-slice), preventing validation-subject leakage
-            # into training. source_fields is still union-derived above so the consensus
-            # arity N matches across the two splits.
-            return list(train_index), list(val_index), source_fields
-        groups: dict[str, list] = {}
-        for rec in full:
-            if group_by_subject:
-                key = str(rec.get("subject_id"))
-            else:
-                key = rec.get("pairing_group") or f"{rec.get('subject_id')}|{rec.get('contrast')}"
-            groups.setdefault(key, []).append(rec)
-        keys = list(groups.keys())  # manifest order (deterministic; no shuffle)
-        # Split the GROUP KEYS, not the records — that is what keeps every record
-        # of a subject on one side of the boundary. The unit differs from the
-        # flat case, but the arithmetic does not, so it goes through the SSOT
-        # rather than being re-derived: the local form here lacked the clamp to
-        # ``n - 1``, so ``validation_fraction: 1.0`` held out every group and left
-        # TRAINING EMPTY, and a single-group corpus silently became train-only
-        # instead of raising (the SSOT's explicit escape hatch for that is
-        # ``validation_fraction: 0``).
-        _train_keys, _val_keys = split_index(keys, val_split)
-        val_keys = set(_val_keys)
-        train_recs = [r for k in keys if k not in val_keys for r in groups[k]]
-        val_recs = [r for k in keys if k in val_keys for r in groups[k]]
-        return train_recs, val_recs, source_fields
-
-    @staticmethod
-    def _create_mrixfields(config, train_index, val_index, train_tfm, val_tfm):
-        """MRIxFields2026 travelling-volunteer multi-field paired translation.
-
-        Args:
-            config: Resolved data config (reads mrixfields_pairing_policy /
-                mrixfields_target_field / mrixfields_slice_mode).
-            train_index, val_index: Parsed manifest records (one per field-snapshot).
-            train_tfm, val_tfm: Per-sample transforms.
-
-        Returns:
-            (train_dataset, val_dataset) of MRIxFieldsPairedDataset.
-        """
-        from spectramr.data.datasets.mrixfields_dataset import MRIxFieldsPairedDataset
-
-        policy = getattr(config.mrixfields, "pairing_policy", "all_pairs")
-        target = getattr(config.mrixfields, "target_field", None)
-        expose_tgt = getattr(config.expose, "field_strength_target", True)
-        output_contrast = getattr(config.mrixfields, "output_contrast", None)
-        # multi_field only; the dataset raises if either is set under another policy.
-        mf_fields = getattr(config.mrixfields, "fields", None)
-        mf_heldout_fields = getattr(config.mrixfields, "heldout_fields", None)
-        # central (default) = the middle slice via a memoised lazy read; all_slices =
-        # every foreground slice (better sampling, opt-in on IO grounds — see the field
-        # description); volume = whole [C,H,W,D]. The dataset validates the value.
-        # The fallback is read FROM the schema rather than restated, so a test double
-        # without the attribute cannot disagree with what a real config would resolve to
-        # (the same copy-rot that made the accepted-version set three literals).
-        slice_mode = getattr(
-            config.mrixfields,
-            "slice_mode",
-            MRIxFieldsDataConfigSchema.model_fields["slice_mode"].default,
-        )
-        # Per-worker resident-volume budget for all_slices. Read from the schema default
-        # rather than restated, same reason as slice_mode above.
-        max_resident_volumes = getattr(
-            config.mrixfields,
-            "max_resident_volumes",
-            MRIxFieldsDataConfigSchema.model_fields["max_resident_volumes"].default,
-        )
-        # Opt-in per-image renorm (default off — the corpus is already [0,1] and the
-        # renorm erases the cross-field intensity signal). Schema-sourced default for
-        # the same anti-copy-rot reason as above.
-        rescale_per_image = getattr(
-            config.mrixfields,
-            "rescale_per_image",
-            MRIxFieldsDataConfigSchema.model_fields["rescale_per_image"].default,
-        )
-        source_fields = None
-        # Field-pinned policies need each split to hold COMPLETE pairing groups (every
-        # field co-resident). The upstream split is a flat RECORD slice; on a field-sorted
-        # manifest (mrixfields2026_train.json is ordered 0.1 -> 7 T) it strands an entire
-        # field in one split -- e.g. ulf_source's 0.1 T source ends up only in train, so
-        # validation has no 0.1 T and pairing raises "0 pairs ... fields present=[5,7]".
-        # Re-split GROUP-AWARE (whole pairing groups on one side; also prevents subject
-        # leakage) so every field is present in both splits. multi_source additionally
-        # needs ONE shared source-field set across train/val for uniform consensus arity N.
-        if policy in (
-            "multi_source",
-            "multi_contrast",
-            "multi_field",
-            "ulf_source",
-            "prior",
-            "fixed_target",
-        ):
-            train_index, val_index, regrouped_source_fields = (
-                DatasetInstantiator._regroup_mrixfields_multi_source(
-                    train_index,
-                    val_index,
-                    target,
-                    float(config.split.validation_fraction or 0.1),
-                    # multi_contrast stacks ALL contrasts of a subject -> the split must
-                    # keep subjects whole (subject_id key), not subject|contrast.
-                    # multi_contrast stacks every contrast of a subject and
-                    # multi_field every field of one, so both need subjects kept
-                    # whole. multi_field could group by subject|contrast and still
-                    # form complete stacks, but that would put a subject's T1 in
-                    # train and its T2 in val -- leakage the coarser key prevents.
-                    group_by_subject=(policy in ("multi_contrast", "multi_field")),
-                    # An explicit validation manifest (data.validation_index_path) is
-                    # authoritative -> honor its train/val boundary instead of
-                    # merging+re-splitting (which would leak val subjects into train).
-                    explicit_val=bool(config.source.validation_index_path),
-                )
-            )
-            if policy == "multi_source":
-                source_fields = regrouped_source_fields
-        # multi_contrast: pin the canonical contrast set from the FULL (post-regroup)
-        # index so train and val stack the SAME channel count (== model.in_channels);
-        # deriving it per split drifts the arity and crashes the encoder's first conv.
-        pinned_contrasts = None
-        if policy == "multi_contrast":
-            from spectramr.data.datasets.mrixfields_dataset import canonical_contrasts
-
-            pinned_contrasts = canonical_contrasts(list(train_index) + list(val_index))
-        train_ds = MRIxFieldsPairedDataset(
-            train_index,
-            pairing_policy=policy,
-            fields=mf_fields,
-            heldout_fields=mf_heldout_fields,
-            target_field=target,
-            expose_target_field=expose_tgt,
-            source_fields=source_fields,
-            output_contrast=output_contrast,
-            contrasts=pinned_contrasts,
-            slice_mode=slice_mode,
-            max_resident_volumes=max_resident_volumes,
-            rescale_per_image=rescale_per_image,
-            transform=train_tfm,
-        )
-        val_ds = MRIxFieldsPairedDataset(
-            val_index,
-            pairing_policy=policy,
-            fields=mf_fields,
-            heldout_fields=mf_heldout_fields,
-            target_field=target,
-            expose_target_field=expose_tgt,
-            source_fields=source_fields,
-            output_contrast=output_contrast,
-            contrasts=pinned_contrasts,
-            slice_mode=slice_mode,
-            max_resident_volumes=max_resident_volumes,
-            rescale_per_image=rescale_per_image,
-            transform=val_tfm,
-        )
-        logger.info(
-            "[DATASET] MRIxFieldsPairedDataset (policy=%s, target=%s, slice_mode=%s, "
-            "max_resident_volumes=%d, rescale_per_image=%s): %d train, %d val",
-            policy,
-            target,
-            slice_mode,
-            max_resident_volumes,
-            rescale_per_image,
-            len(train_ds),
-            len(val_ds),
-        )
         return train_ds, val_ds
 
     @staticmethod
@@ -1040,79 +804,114 @@ class DatasetInstantiator:
         val_tfm,
         load_sens,
         num_virtual_coils=4,
+        *,
+        sides=BuildSides.BOTH,
     ):
-        """_create_fastmri_universal.
-
-        Args:
-            config (Any): Description.
-            train_idx (Any): Description.
-            val_idx (Any): Description.
-            train_tfm (Any): Description.
-            val_tfm (Any): Description.
-            load_sens (Any): Description.
-            num_virtual_coils (int, optional): Number of virtual coils.
-        Returns:
-            Any: Description.
-        """
-        from spectramr.data.staging import stage_index_records
-
+        """The fastMRI k-space route; ``num_virtual_coils`` is the declared virtual-coil count."""
+        dataset_cls = PLANE.dataset("UniversalMRIDataset")
         # Before any loader exists, so a worker only opens a finished node-local copy.
-        train_idx, val_idx = stage_index_records(config.staging, train_idx, val_idx)
+        train_idx, val_idx = stage_records(
+            config.staging, "kspace", train_idx, val_idx, built=sides.built
+        )
         svd_cal = getattr(config.coils, "svd_calibration_lines", None)
-        coil_proc = getattr(DatasetInstantiator, "_coil_processing", None)
+        plan = DatasetInstantiator._coil_plan_for(config)
+        loader_mode, obeyed = plan.handoff("kspace")
+        if loader_mode != plan.mode and any(r.get("target_path") for r in (*train_idx, *val_idx)):
+            raise ValueError(
+                "coils.processing_mode 'rss_image' with loader masking serves every coil to "
+                "the chain, which combines its k-space keys after the mask; a separate "
+                "image-domain target_path would be combined as k-space. Serve the target "
+                "from the same k-space file, or drop the loader mask."
+            )
         # Without the map no sample carries ``contrast_idx`` and a multi-contrast
         # generator trains unconditioned with no error; records get ``contrast``
         # from the h5 ``acquisition`` attribute (regenerate_cluster_manifests.py).
         mc = config.multi_contrast
         contrast_map = (mc.contrast_map or None) if mc.enabled else None
-        train_ds = UniversalMRIDataset(
+        # Refuses a missing validation map on a train_only build too.
+        val_map_source = DatasetInstantiator._kept_measurement_maps(config, val_idx)
+        train_ds = _built_or_refused(dataset_cls, sides.train)(
             index=train_idx,
             io_strategy="fastmri_h5",
             transform=train_tfm,
             load_sensitivity=load_sens,
-            coil_processing_mode=config.coils.processing_mode,
+            coil_processing_mode=loader_mode,
             num_virtual_coils=num_virtual_coils,
             svd_calibration_lines=svd_cal,
-            coil_processing=coil_proc,
+            coil_plan=obeyed,
             normalize_kspace=config.processing.enable_kspace_normalization,
             kspace_percentile=config.processing.kspace_percentile,
             log_scaling=config.processing.enable_log_scaling,
             image_domain_crop_or_pad=config.processing.image_domain_crop_or_pad,
             contrast_map=contrast_map,
             record_field_strength=config.expose.field_strength,
+            domain_mix=config.domain.file_mix,
         )
-        val_ds = UniversalMRIDataset(
+        val_ds = _built_or_refused(dataset_cls, sides.val)(
             index=val_idx,
             io_strategy="fastmri_h5",
             transform=val_tfm,
             load_sensitivity=load_sens,
-            coil_processing_mode=config.coils.processing_mode,
+            coil_processing_mode=loader_mode,
             num_virtual_coils=num_virtual_coils,
             svd_calibration_lines=svd_cal,
-            coil_processing=coil_proc,
+            coil_plan=obeyed,
             normalize_kspace=config.processing.enable_kspace_normalization,
             kspace_percentile=config.processing.kspace_percentile,
             log_scaling=config.processing.enable_log_scaling,
             image_domain_crop_or_pad=config.processing.image_domain_crop_or_pad,
             contrast_map=contrast_map,
             record_field_strength=config.expose.field_strength,
+            coil_map_source=val_map_source,
+            domain_mix=config.domain.file_mix,
         )
         logger.info("[DATASET] FastMRI UniversalMRIDataset")
-        return train_ds, val_ds
+        site_kw = {"site_file_name_pattern": config.split.site_file_name_pattern}
+        return tag_splits_with_groups(
+            config.groups, train_ds, val_ds, train_idx, val_idx, universal_sample_paths, **site_kw
+        )
+
+    @staticmethod
+    def _kept_measurement_maps(config, val_idx):
+        """The validation set's ``data.coil_maps_root`` reader under ``coils.keep_measurement``.
+
+        Built once here, staged like the records, and refused now if a validation scan has
+        no map file, rather than at its first sample.
+        """
+        if config.coils.keep_measurement == "off":
+            return None
+        from spectramr.data.index.m4raw_identity import check_store_file_id
+        from spectramr.data.index.path_resolver import PathResolver
+        from spectramr.data.m4raw.coil_map_source import CoilMapSource
+        from spectramr.data.m4raw.coil_maps import map_key
+
+        file_ids = [
+            check_store_file_id(r.get("file_id") or Path(r["primary_path"]).stem) for r in val_idx
+        ]
+        (root,) = stage_roots(
+            config.staging,
+            "kspace",
+            [PathResolver.resolve(config.coil_maps_root)],
+            names={f"{map_key(fid)}.pt" for fid in file_ids},
+        )
+        source = CoilMapSource.declared(
+            root,
+            config.coil_maps_missing,
+            recipe=config.coil_maps_recipe,
+            acs_size=config.coil_maps_acs_size,
+        )
+        source.refuse_absent_maps(file_ids)
+        logger.info(
+            "[DATASET] keep_measurement=%s: validation maps from %s (%d scans)",
+            config.coils.keep_measurement,
+            root,
+            len(file_ids),
+        )
+        return source
 
     @staticmethod
     def _create_preprocessed_dataset(config, train_tfm, val_tfm):
-        """_create_preprocessed_dataset.
-
-        Args:
-            config (Any): Description.
-            train_tfm (Any): Description.
-            val_tfm (Any): Description.
-        Returns:
-            Any: Description.
-        """
-        from spectramr.data.datasets.preprocessed_dataset import PreprocessedMRIDataset
-        from spectramr.data.metadata.path_resolver import PathResolver
+        from spectramr.data.index.path_resolver import PathResolver
 
         preprocessing_dir = config.source.preprocessing_dir or config.source.root
         if not preprocessing_dir:
@@ -1121,6 +920,8 @@ class DatasetInstantiator:
                 "pointing to a *_image/ preprocessing output directory."
             )
         preprocessing_dir = PathResolver.resolve(preprocessing_dir)
+        # The whole *_image/ tree: the artifact subdirectories are found by globbing it.
+        (preprocessing_dir,) = stage_roots(config.staging, "preprocessed", [preprocessing_dir])
 
         kwargs = {
             "output_dir": preprocessing_dir,
@@ -1138,84 +939,22 @@ class DatasetInstantiator:
             "target_artifact": config.domain.target_artifact,
             "target_contrasts": config.pairing.target_contrasts,
             "target_sessions": config.pairing.target_sessions,
+            "split_seed": DatasetInstantiator._partition_seed(config),
         }
 
-        train_ds = PreprocessedMRIDataset(transform=train_tfm, split="train", **kwargs)
-        val_ds = PreprocessedMRIDataset(transform=val_tfm, split="val", **kwargs)
+        dataset_cls = PLANE.dataset("PreprocessedMRIDataset")
+        train_ds = dataset_cls(transform=train_tfm, split="train", **kwargs)
+        val_ds = dataset_cls(transform=val_tfm, split="val", **kwargs)
 
         logger.info(f"[DATASET] Preprocessed: {len(train_ds)} train, {len(val_ds)} val")
         return train_ds, val_ds
 
     @staticmethod
-    def _create_manifest_role_dataset(config, train_tfm, val_tfm):
-        """_create_manifest_role_dataset.
-
-        Args:
-            config (Any): Description.
-            train_tfm (Any): Description.
-            val_tfm (Any): Description.
-        Returns:
-            Any: Description.
-        """
-        from spectramr.data.metadata.index_builder import IndexBuilder
-
-        train_subjects, val_subjects = IndexBuilder.load_from_manifest_roles(
-            config, train_tfm, val_tfm
-        )
-        train_ds = tio.SubjectsDataset(train_subjects, transform=train_tfm)
-        val_ds = tio.SubjectsDataset(val_subjects, transform=val_tfm)
-        return train_ds, val_ds
-
-    @staticmethod
     def _create_synthetic_dataset(config, train_tfm, val_tfm):
-        """_create_synthetic_dataset.
-
-        Args:
-            config (Any): Description.
-            train_tfm (Any): Description.
-            val_tfm (Any): Description.
-        Returns:
-            Any: Description.
-        """
-        import torch
-
         logger.warning("[DATASET] ⚠️ SYNTHETIC DATASET SELECTED - FOR TESTING ONLY!")
+        from spectramr.data.plane.datasets.generated_routes import synthetic_datasets
 
-        num_samples = config.sampling.num_synthetic_samples
-        patch_size = config.sampling.patch_size
-        if patch_size and len(patch_size) == 3:
-            patch_h, patch_w, patch_d = patch_size
-        else:
-            patch_h, patch_w = patch_size[:2] if patch_size else (64, 64)
-            patch_d = 1
-
-        import numpy as np
-
-        identity_affine = np.eye(4)
-
-        synthetic_subjects = []
-        for i in range(num_samples):
-            input_data = torch.randn(1, patch_h, patch_w, patch_d) * 0.5 + 0.5
-            target_data = input_data.clone() + torch.randn_like(input_data) * 0.1
-            physics_vec = torch.rand(1, 4)
-
-            subject = tio.Subject(
-                input=tio.ScalarImage(tensor=input_data, affine=identity_affine),
-                target=tio.ScalarImage(tensor=target_data, affine=identity_affine),
-                mri=tio.ScalarImage(tensor=target_data, affine=identity_affine),
-                physics=physics_vec,
-                file_id=f"synthetic_{i:04d}",
-            )
-            synthetic_subjects.append(subject)
-
-        split_idx = max(1, int(0.9 * len(synthetic_subjects)))
-        train_subjects = synthetic_subjects[:split_idx]
-        val_subjects = synthetic_subjects[split_idx:] or synthetic_subjects[:1]
-
-        train_ds = tio.SubjectsDataset(train_subjects, transform=train_tfm)
-        val_ds = tio.SubjectsDataset(val_subjects, transform=val_tfm)
-        logger.info(f"[DATASET] Synthetic: {len(train_subjects)} train, {len(val_subjects)} val")
-        return train_ds, val_ds
+        return synthetic_datasets(config, train_tfm, val_tfm)
 
     @staticmethod
     def _create_pde_synthetic_dataset(config, train_tfm, val_tfm):
@@ -1224,50 +963,16 @@ class DatasetInstantiator:
         The PDE problem is selected by ``config.pde_problem`` which
         the v6.0 schema accepts as a free-form string in
         ``data.extra``-style fields. Defaults: ``problem='burgers_1d'``,
-        ``resolution`` derived from ``patch_size[0]``, ``n_samples=1000``.
+        ``resolution`` derived from ``patch_size[0]``, ``n_samples=1000``. Item seeds derive
+        from the split root of the ``SeedPlan`` the build passes, so they hold across ``run.seed``.
         """
-        import torchio as tio
+        from spectramr.data.plane.datasets.generated_routes import pde_datasets
+        from spectramr.data.plane_spec.family_options import pde_run_seed
 
-        from spectramr.data.datasets.pde_synthetic import make_pde_dataset
-
-        # Pull problem-specific config out of the standard data block.
-        # For PDE data we hijack `num_synthetic_samples` for sample count
-        # and `patch_size[0]` for resolution — same convention as the
-        # MRI synthetic dataset so we don't need a new config field.
-        problem = getattr(config, "pde_problem", None) or "burgers_1d"
-        n_train = config.sampling.num_synthetic_samples or 1000
-        n_val = max(1, n_train // 10)
-        if config.sampling.patch_size and len(config.sampling.patch_size) >= 1:
-            resolution = int(config.sampling.patch_size[0])
-        else:
-            resolution = 64
-
-        logger.info(
-            f"[DATASET] PDE synthetic — problem={problem}, "
-            f"resolution={resolution}, n_train={n_train}, n_val={n_val}"
-        )
-        train_pde = make_pde_dataset(
-            problem=problem,
-            n_samples=n_train,
-            resolution=resolution,
-            seed_offset=0,
-        )
-        val_pde = make_pde_dataset(
-            problem=problem,
-            n_samples=n_val,
-            resolution=resolution,
-            seed_offset=1_000_000,  # disjoint from train seeds
-        )
-
-        # Eagerly materialise the subjects so TorchIO's SubjectsDataset
-        # can apply the standard transform pipeline. For small benchmark
-        # sizes this is fast; for large datasets we'd switch to
-        # lazy-loading via a wrapper Subject.
-        train_subjects = [train_pde[i] for i in range(len(train_pde))]
-        val_subjects = [val_pde[i] for i in range(len(val_pde))]
-        train_ds = tio.SubjectsDataset(train_subjects, transform=train_tfm)
-        val_ds = tio.SubjectsDataset(val_subjects, transform=val_tfm)
-        return train_ds, val_ds
+        # The split (count from num_synthetic_samples, resolution from patch_size[0]) is the
+        # spec's too.
+        run_seed = pde_run_seed(DatasetInstantiator._require_seed_plan("pde_synthetic"))
+        return pde_datasets(config, run_seed, train_tfm, val_tfm)
 
     @staticmethod
     def _create_m4raw_triplet(config, train_tfm, val_tfm):
@@ -1276,39 +981,37 @@ class DatasetInstantiator:
         Transforms are not applied: the triplet is already in noise units, and an
         intensity transform would put back the per-image scale the noise units remove.
         """
-        from spectramr.data.datasets import m4raw_triplet_dataset
+        from spectramr.data.plane_spec.family_options import (
+            m4raw_triplet_source,
+            m4raw_triplet_views,
+        )
+        from spectramr.data.staging.plane_sources import RAW_REPETITION_TRIPLETS
 
-        block = getattr(config, "m4raw_triplet", None)
-        if block is None:
-            raise ValueError("dataset_type 'm4raw_triplet' requires a data.m4raw_triplet block")
-        roots = (block.t2_registered_root, block.flair_registered_root)
-        if block.raw_repetition_root is not None:
-            if block.contrastive_views:
-                raise ValueError(
-                    "data.m4raw_triplet.contrastive_views is served from the NEX averages; "
-                    "unset raw_repetition_root"
-                )
-            from spectramr.data.datasets import m4raw_repetition_triplet
-
-            rep = m4raw_repetition_triplet.M4RawRepetitionTripletDataset
-            raw = block.raw_repetition_root
+        source = m4raw_triplet_source(config)
+        block = config.m4raw_triplet
+        raw_src = block.raw_repetition_root
+        staged = stage_roots(
+            config.staging,
+            "m4raw_triplet",
+            [block.t2_registered_root, block.flair_registered_root]
+            + ([raw_src] if raw_src is not None else []),
+        )
+        roots = (staged[0], staged[1])
+        raw_root = staged[2] if raw_src is not None else None
+        if source == RAW_REPETITION_TRIPLETS:
+            rep = PLANE.dataset("M4RawRepetitionTripletDataset")
+            raw = raw_root
             return (
                 rep(*roots, raw, block.train_split, deterministic=False),
                 rep(*roots, raw, block.val_split, deterministic=True),
             )
-        build = m4raw_triplet_dataset.M4RawTripletDataset
-        if not block.contrastive_views:
+        build = PLANE.dataset("M4RawTripletDataset")
+        train, val = (m4raw_triplet_views(config, deterministic=d) for d in (False, True))
+        if train is None:
             return build(*roots, block.train_split), build(*roots, block.val_split)
-        mc = config.multi_contrast
-
-        def views(deterministic: bool):
-            return m4raw_triplet_dataset.ContrastiveViews(
-                mc.contrast_map, positive=mc.positive_sampling, deterministic=deterministic
-            )
-
         return (
-            build(*roots, block.train_split, views=views(False)),
-            build(*roots, block.val_split, views=views(True)),
+            build(*roots, block.train_split, views=train),
+            build(*roots, block.val_split, views=val),
         )
 
     @staticmethod
@@ -1323,10 +1026,11 @@ class DatasetInstantiator:
         an ``input`` ScalarImage stacking all declared input contrasts plus
         one ScalarImage per declared target map.
         """
-        from spectramr.data.datasets.quantitative_dataset import (
-            QuantitativeMapDataset,
+        from spectramr.data.index.quantitative_index import (
             build_quantitative_index,
         )
+        from spectramr.data.index.scan_records import check_scan_values
+        from spectramr.data.index.susceptibility_records import check_whole_volume_patch
 
         quant_cfg = getattr(config, "quantitative", None)
         if quant_cfg is None or not quant_cfg.enabled:
@@ -1351,10 +1055,18 @@ class DatasetInstantiator:
                 f"Expected BIDS-style sub-*/anat/sub-*_T1w.nii.gz layout with "
                 f"sibling parameter maps named *_T1map.nii.gz, *_T2map.nii.gz, etc."
             )
+        check_whole_volume_patch(quant_cfg, index, config.sampling.patch_size)
+        check_scan_values(config.acquisition_metadata, index)
 
-        train_index, val_index = split_index_grouped(
-            index, config.split.validation_fraction, key=record_split_key
-        )
+        if config.split.scores_every_record:
+            # A fit trains nothing, so every record is scored; the split owner refuses 1.
+            train_index, val_index = [], list(index)
+        else:
+            train_index, val_index = ManifestLoader.split_records(
+                index, config, DatasetInstantiator._partition_seed(config)
+            )
+        # Staged after the split, in one call, so train and validation copy together.
+        train_index, val_index = stage_records(config.staging, "quantitative", train_index, val_index)
 
         logger.info(
             "[DATASET] Quantitative — maps=%s n_train=%d n_val=%d",
@@ -1363,12 +1075,13 @@ class DatasetInstantiator:
             len(val_index),
         )
 
-        train_ds = QuantitativeMapDataset(
+        dataset_cls = PLANE.dataset("QuantitativeMapDataset")
+        train_ds = dataset_cls(
             index=train_index,
             quantitative_config=quant_cfg,
             transform=train_tfm,
         )
-        val_ds = QuantitativeMapDataset(
+        val_ds = dataset_cls(
             index=val_index,
             quantitative_config=quant_cfg,
             transform=val_tfm,
@@ -1382,10 +1095,7 @@ class DatasetInstantiator:
         Activated by ``dataset_type='cine'`` AND
         ``data.temporal.enabled=true``. Splits by ``validation_split``.
         """
-        from spectramr.data.datasets.cine_dataset import (
-            CineMRIDataset,
-            build_cine_index,
-        )
+        from spectramr.data.index.cine_index import build_cine_index
 
         temporal_cfg = getattr(config, "temporal", None)
         if temporal_cfg is None or not temporal_cfg.enabled:
@@ -1409,8 +1119,8 @@ class DatasetInstantiator:
                 "disagrees with the declared count). Set temporal.total_frames, "
                 "or set loader.batch_size: 1, which serves a mixed cohort fine. "
                 "Windowing every draw to frames_per_window would lift the "
-                "restriction entirely -- that is temporal_sampler, which is not "
-                "wired into the queue yet."
+                "restriction entirely -- temporal windowing is not implemented "
+                "yet (#778)."
             )
 
         index = build_cine_index(
@@ -1425,9 +1135,11 @@ class DatasetInstantiator:
                 "Widen the pattern or check the root."
             )
 
-        train_index, val_index = split_index_grouped(
-            index, config.split.validation_fraction, key=record_split_key
+        train_index, val_index = ManifestLoader.split_records(
+            index, config, DatasetInstantiator._partition_seed(config)
         )
+        # Staged after the split, in one call, so train and validation copy together.
+        train_index, val_index = stage_records(config.staging, "cine", train_index, val_index)
 
         logger.info(
             "[DATASET] Cine 4D — target_source=%s target_suffix=%s "
@@ -1442,10 +1154,9 @@ class DatasetInstantiator:
             len(val_index),
         )
 
-        train_ds = CineMRIDataset(
-            index=train_index, temporal_config=temporal_cfg, transform=train_tfm
-        )
-        val_ds = CineMRIDataset(index=val_index, temporal_config=temporal_cfg, transform=val_tfm)
+        dataset_cls = PLANE.dataset("CineMRIDataset")
+        train_ds = dataset_cls(index=train_index, temporal_config=temporal_cfg, transform=train_tfm)
+        val_ds = dataset_cls(index=val_index, temporal_config=temporal_cfg, transform=val_tfm)
         return train_ds, val_ds
 
     @staticmethod
@@ -1457,17 +1168,10 @@ class DatasetInstantiator:
         consumed here) and splits by ``validation_split``.
         """
         from spectramr.data.builders.manifest_index import build_index_from_manifest
-        from spectramr.data.datasets.bart_dataset import (
-            BartKspaceDataset,
-            build_bart_index,
-        )
+        from spectramr.data.index.bart_index import build_bart_index
+        from spectramr.data.plane_spec.bart_options import bart_block
 
-        bart_cfg = getattr(config, "bart", None)
-        if bart_cfg is None or not bart_cfg.enabled:
-            raise ValueError(
-                "dataset_type='bart_kspace' requires data.bart.enabled=true "
-                "and a validated data.bart.bart_dim_map."
-            )
+        bart_cfg = bart_block(config)
 
         # Mechanism A: when an experiment selects the dataset via a populated
         # external manifest (data.index_path), build the index from its records[]
@@ -1490,9 +1194,10 @@ class DatasetInstantiator:
                 "Expected BART .cfl/.hdr pairs (excluding *_traj.cfl)."
             )
 
-        train_index, val_index = split_index_grouped(
-            index, config.split.validation_fraction, key=record_split_key
+        train_index, val_index = ManifestLoader.split_records(
+            index, config, DatasetInstantiator._partition_seed(config)
         )
+        train_index, val_index = stage_stems(config.staging, "bart_kspace", train_index, val_index)
 
         logger.info(
             "[DATASET] BART k-space — sampling=%s n_roles=%d n_train=%d n_val=%d",
@@ -1502,8 +1207,9 @@ class DatasetInstantiator:
             len(val_index),
         )
 
-        train_ds = BartKspaceDataset(index=train_index, bart_config=bart_cfg, transform=train_tfm)
-        val_ds = BartKspaceDataset(index=val_index, bart_config=bart_cfg, transform=val_tfm)
+        dataset_cls = PLANE.dataset("BartKspaceDataset")
+        train_ds = dataset_cls(index=train_index, bart_config=bart_cfg, transform=train_tfm)
+        val_ds = dataset_cls(index=val_index, bart_config=bart_cfg, transform=val_tfm)
         return train_ds, val_ds
 
     @staticmethod
@@ -1514,10 +1220,7 @@ class DatasetInstantiator:
         ``data.bids_paired.enabled=true``. Reads the validated ``data.bids_paired``
         block (closing pitfall #15) and splits by ``validation_split``.
         """
-        from spectramr.data.datasets.bids_paired_dataset import (
-            BidsPairedDataset,
-            build_bids_paired_index,
-        )
+        from spectramr.data.index.bids_paired_index import build_bids_paired_index
 
         bids_cfg = getattr(config, "bids_paired", None)
         if bids_cfg is None or not bids_cfg.enabled:
@@ -1536,9 +1239,11 @@ class DatasetInstantiator:
                 f"contrasts={bids_cfg.contrasts}). No (subject, contrast) pairs found."
             )
 
-        train_index, val_index = split_index_grouped(
-            index, config.split.validation_fraction, key=record_split_key
+        train_index, val_index = ManifestLoader.split_records(
+            index, config, DatasetInstantiator._partition_seed(config)
         )
+        # Staged after the split, in one call, so train and validation copy together.
+        train_index, val_index = stage_records(config.staging, "bids_paired", train_index, val_index)
 
         logger.info(
             "[DATASET] BIDS paired — low=%s high=%s n_pairs=%d n_train=%d n_val=%d",
@@ -1549,8 +1254,9 @@ class DatasetInstantiator:
             len(val_index),
         )
 
-        train_ds = BidsPairedDataset(index=train_index, transform=train_tfm)
-        val_ds = BidsPairedDataset(index=val_index, transform=val_tfm)
+        dataset_cls = PLANE.dataset("BidsPairedDataset")
+        train_ds = dataset_cls(index=train_index, transform=train_tfm)
+        val_ds = dataset_cls(index=val_index, transform=val_tfm)
         return train_ds, val_ds
 
     @staticmethod
@@ -1561,10 +1267,7 @@ class DatasetInstantiator:
         ``data.png_paired.enabled=true``. Reads the validated ``data.png_paired``
         block (closing pitfall #15) and splits by ``validation_split``.
         """
-        from spectramr.data.datasets.png_paired_dataset import (
-            PngPairedDataset,
-            build_png_paired_index,
-        )
+        from spectramr.data.index.png_paired_index import build_png_paired_index
 
         png_cfg = getattr(config, "png_paired", None)
         if png_cfg is None or not png_cfg.enabled:
@@ -1583,9 +1286,11 @@ class DatasetInstantiator:
                 "LR/HR filenames found."
             )
 
-        train_index, val_index = split_index_grouped(
-            index, config.split.validation_fraction, key=record_split_key
+        train_index, val_index = ManifestLoader.split_records(
+            index, config, DatasetInstantiator._partition_seed(config)
         )
+        # Staged after the split, in one call, so train and validation copy together.
+        train_index, val_index = stage_records(config.staging, "png_paired", train_index, val_index)
 
         logger.info(
             "[DATASET] PNG paired SR — lr=%s hr=%s n_pairs=%d n_train=%d n_val=%d",
@@ -1596,8 +1301,9 @@ class DatasetInstantiator:
             len(val_index),
         )
 
-        train_ds = PngPairedDataset(index=train_index, transform=train_tfm)
-        val_ds = PngPairedDataset(index=val_index, transform=val_tfm)
+        dataset_cls = PLANE.dataset("PngPairedDataset")
+        train_ds = dataset_cls(index=train_index, transform=train_tfm)
+        val_ds = dataset_cls(index=val_index, transform=val_tfm)
         return train_ds, val_ds
 
     @staticmethod
@@ -1608,10 +1314,7 @@ class DatasetInstantiator:
         Reads the validated ``data.field_ref`` block (closing pitfall #15) and splits
         by ``validation_split``.
         """
-        from spectramr.data.datasets.field_ref_dataset import (
-            FieldRefDataset,
-            build_field_ref_index,
-        )
+        from spectramr.data.index.field_ref_index import build_field_ref_index
 
         fr_cfg = getattr(config, "field_ref", None)
         if fr_cfg is None or not fr_cfg.enabled:
@@ -1623,9 +1326,11 @@ class DatasetInstantiator:
             b0_map=fr_cfg.b0_map,
             b1_map=fr_cfg.b1_map,
         )
-        train_index, val_index = split_index_grouped(
-            index, config.split.validation_fraction, key=record_split_key
+        train_index, val_index = ManifestLoader.split_records(
+            index, config, DatasetInstantiator._partition_seed(config)
         )
+        # Staged after the split, in one call, so train and validation copy together.
+        train_index, val_index = stage_records(config.staging, "field_ref", train_index, val_index)
 
         logger.info(
             "[DATASET] NIfTI field-ref — n_anatomy=%d b0=%s b1=%s n_train=%d n_val=%d",
@@ -1636,8 +1341,9 @@ class DatasetInstantiator:
             len(val_index),
         )
 
-        train_ds = FieldRefDataset(index=train_index, transform=train_tfm)
-        val_ds = FieldRefDataset(index=val_index, transform=val_tfm)
+        dataset_cls = PLANE.dataset("FieldRefDataset")
+        train_ds = dataset_cls(index=train_index, transform=train_tfm)
+        val_ds = dataset_cls(index=val_index, transform=val_tfm)
         return train_ds, val_ds
 
     @staticmethod
@@ -1649,19 +1355,18 @@ class DatasetInstantiator:
         and ``phase_encode_axis`` were previously constructor defaults with no
         config route at all) and splits by ``validation_split``.
         """
-        from spectramr.data.datasets.fmri_dataset import (
-            FMRIBoldSeriesDataset,
-            build_fmri_index,
-        )
+        from spectramr.data.index.fmri_index import build_fmri_index
 
         fmri_cfg = getattr(config, "fmri", None)
         if fmri_cfg is None or not fmri_cfg.enabled:
             raise ValueError("dataset_type='fmri' requires data.fmri.enabled=true.")
 
         index = build_fmri_index(data_root=config.source.root, glob_pattern=fmri_cfg.volume_glob)
-        train_index, val_index = split_index_grouped(
-            index, config.split.validation_fraction, key=record_split_key
+        train_index, val_index = ManifestLoader.split_records(
+            index, config, DatasetInstantiator._partition_seed(config)
         )
+        # Staged after the split, in one call, so train and validation copy together.
+        train_index, val_index = stage_records(config.staging, "fmri", train_index, val_index)
 
         logger.info(
             "[DATASET] 4-D BOLD — n_volumes=%d tr=%.3fs pe_axis=%d n_train=%d n_val=%d",
@@ -1680,8 +1385,9 @@ class DatasetInstantiator:
             "target_source": fmri_cfg.target_source,
             "target_suffix": fmri_cfg.target_suffix,
         }
-        train_ds = FMRIBoldSeriesDataset(train_index, transform=train_tfm, **common)
-        val_ds = FMRIBoldSeriesDataset(val_index, transform=val_tfm, **common)
+        dataset_cls = PLANE.dataset("FMRIBoldSeriesDataset")
+        train_ds = dataset_cls(train_index, transform=train_tfm, **common)
+        val_ds = dataset_cls(val_index, transform=val_tfm, **common)
         return train_ds, val_ds
 
     @staticmethod
@@ -1693,14 +1399,10 @@ class DatasetInstantiator:
         block (pitfall #15) and splits by ``validation_split``.
         """
         from spectramr.data.builders.manifest_index import build_index_from_manifest
-        from spectramr.data.datasets.oracle_bssfp_dataset import (
-            OracleBssfpDataset,
-            build_oracle_bssfp_index,
-        )
+        from spectramr.data.index.oracle_bssfp_index import build_oracle_bssfp_index
+        from spectramr.data.plane_spec.family_options import oracle_bssfp_block
 
-        ob_cfg = getattr(config, "oracle_bssfp", None)
-        if ob_cfg is None or not ob_cfg.enabled:
-            raise ValueError("dataset_type='oracle_bssfp' requires data.oracle_bssfp.enabled=true.")
+        ob_cfg = oracle_bssfp_block(config)
 
         # Mechanism A — manifest records pair each stack with the shared b0_map
         # (from the sub-block); otherwise glob data_root.
@@ -1714,9 +1416,11 @@ class DatasetInstantiator:
                 stack_glob=ob_cfg.stack_glob,
                 b0_map=ob_cfg.b0_map,
             )
-        train_index, val_index = split_index_grouped(
-            index, config.split.validation_fraction, key=record_split_key
+        train_index, val_index = ManifestLoader.split_records(
+            index, config, DatasetInstantiator._partition_seed(config)
         )
+        # Staged after the split, in one call, so train and validation copy together.
+        train_index, val_index = stage_records(config.staging, "oracle_bssfp", train_index, val_index)
 
         logger.info(
             "[DATASET] oracle_bssfp — n_stacks=%d b0=%s n_train=%d n_val=%d",
@@ -1726,8 +1430,9 @@ class DatasetInstantiator:
             len(val_index),
         )
 
-        train_ds = OracleBssfpDataset(index=train_index, transform=train_tfm)
-        val_ds = OracleBssfpDataset(index=val_index, transform=val_tfm)
+        dataset_cls = PLANE.dataset("OracleBssfpDataset")
+        train_ds = dataset_cls(index=train_index, transform=train_tfm)
+        val_ds = dataset_cls(index=val_index, transform=val_tfm)
         return train_ds, val_ds
 
     @staticmethod
@@ -1741,10 +1446,7 @@ class DatasetInstantiator:
         import fnmatch
 
         from spectramr.data.builders.manifest_index import build_index_from_manifest
-        from spectramr.data.datasets.ismrmrd_dataset import (
-            IsmrmrdKspaceDataset,
-            build_ismrmrd_index,
-        )
+        from spectramr.data.index.ismrmrd_index import build_ismrmrd_index
 
         ism_cfg = getattr(config, "ismrmrd", None)
         if ism_cfg is None or not ism_cfg.enabled:
@@ -1766,8 +1468,22 @@ class DatasetInstantiator:
                 "(expected .mrd / .h5 files)."
             )
 
-        train_index, val_index = split_index_grouped(
-            index, config.split.validation_fraction, key=record_split_key
+        train_index, val_index = ManifestLoader.split_records(
+            index, config, DatasetInstantiator._partition_seed(config)
+        )
+
+        # The nominal sibling is resolved here, in place, so an ambiguous glob raises as it
+        # would in place; each measured file is copied together with its nominal file.
+        nominal_glob = ism_cfg.nominal_file_glob if ism_cfg.emit_paired_trajectory else None
+        companion = None
+        if nominal_glob is not None:
+            from spectramr.data.index.file_lookup import resolve_nominal_file
+
+            def companion(p: str) -> list[str]:
+                return [resolve_nominal_file(p, nominal_glob)]
+
+        train_index, val_index = stage_paths(
+            config.staging, "ismrmrd_kspace", train_index, val_index, companion=companion
         )
 
         logger.info(
@@ -1778,36 +1494,21 @@ class DatasetInstantiator:
             len(val_index),
         )
 
-        train_ds = IsmrmrdKspaceDataset(
-            index=train_index, ismrmrd_config=ism_cfg, transform=train_tfm
-        )
-        val_ds = IsmrmrdKspaceDataset(index=val_index, ismrmrd_config=ism_cfg, transform=val_tfm)
+        dataset_cls = PLANE.dataset("IsmrmrdKspaceDataset")
+        train_ds = dataset_cls(index=train_index, ismrmrd_config=ism_cfg, transform=train_tfm)
+        val_ds = dataset_cls(index=val_index, ismrmrd_config=ism_cfg, transform=val_tfm)
         return train_ds, val_ds
 
     @staticmethod
     def _create_image_folder_dataset(config, train_tfm, val_tfm):
-        """_create_image_folder_dataset.
-
-        Args:
-            config (Any): Description.
-            train_tfm (Any): Description.
-            val_tfm (Any): Description.
-        Returns:
-            Any: Description.
-        """
         logger.info("[DATASET] Loading from folder structure")
-        root = Path(config.source.root)
+        root = Path(stage_roots(config.staging, "image_folder", [config.source.root])[0])
         train_dir = root / "train"
         val_dir = root / "val"
 
-        def load_folder(d: Path):
-            """load_folder.
+        stock = PLANE.stock
 
-            Args:
-                d (Path): Description.
-            Returns:
-                Any: Description.
-            """
+        def load_folder(d: Path):
             if not d.exists():
                 return []
             subjects = []
@@ -1820,9 +1521,9 @@ class DatasetInstantiator:
                     ".nii.gz",
                 ]:
                     subjects.append(
-                        tio.Subject(
-                            input=tio.ScalarImage(p),
-                            target=tio.ScalarImage(p),
+                        stock.Subject(
+                            input=stock.ScalarImage(p),
+                            target=stock.ScalarImage(p),
                             file_id=p.stem,
                         )
                     )
@@ -1838,79 +1539,80 @@ class DatasetInstantiator:
             val_subjects = train_subjects[split:]
             train_subjects = train_subjects[:split]
 
-        train_ds = tio.SubjectsDataset(train_subjects, transform=train_tfm)
-        val_ds = tio.SubjectsDataset(val_subjects, transform=val_tfm)
+        train_ds = RecordedSubjectsDataset(
+            stock.SubjectsDataset(train_subjects, transform=train_tfm),
+            subject_file_records(train_subjects),
+        )
+        val_ds = RecordedSubjectsDataset(
+            stock.SubjectsDataset(val_subjects, transform=val_tfm),
+            subject_file_records(val_subjects),
+        )
         return train_ds, val_ds
 
     @staticmethod
     def _create_flow_synthetic(config, train_tfm, val_tfm):
         """Readout slices of the analytic 4D-flow phantom (plain k-space dicts)."""
-        from spectramr.data.datasets.flow_synthetic_dataset import create_flow_synthetic_datasets
+        from spectramr.data.plane_spec.family_options import flow_synthetic_pair
 
-        return create_flow_synthetic_datasets(config, train_tfm, val_tfm)
+        del train_tfm, val_tfm  # they do not apply to k-space dicts
+        dataset_cls = PLANE.dataset("FlowSyntheticDataset")
+        plan = DatasetInstantiator._require_seed_plan("flow_synthetic")
+        return flow_synthetic_pair(dataset_cls, config, plan)
+
+    @staticmethod
+    def _require_seed_plan(route: str) -> SeedPlan:
+        plan = getattr(DatasetInstantiator, "_seed_plan", None)
+        if plan is None:
+            raise ValueError(f"the {route} route draws a seeded stream: pass seed_plan to create_datasets")
+        return plan
+
+    @staticmethod
+    def _partition_seed(config: Any) -> int:
+        """The seed every route's train/val partition draws from (``split_draw``, ``partition``)."""
+        plan = DatasetInstantiator._require_seed_plan(str(config.dataset_type))
+        return plan.partition_seed(config.dataset_type)
 
     @staticmethod
     def _create_npy_slice_dataset(config, train_tfm, val_tfm):
         """Create NPY slice datasets for ULF→HF translation.
 
         Returns ``(train_dataset, val_dataset)`` — plain datasets, NOT
-        DataLoaders.  Loader creation is handled by
-        :class:`ConsolidatedDatasetFactory` via :class:`DataLoaderBuilder`,
-        which now uses ``tio.SubjectsLoader`` for all dataset types.
+        DataLoaders: the director builds the plane ``SubjectsLoader``.
         """
 
-        from spectramr.data.datasets.slice_dataset import SliceDataset
-
+        slice_cls = PLANE.dataset("SliceDataset")
         logger.info("[DATASET] Loading NPY slice dataset for ULF→HF translation")
-        root = Path(config.source.root)
+        root = Path(stage_roots(config.staging, "npy_slice", [config.source.root])[0])
         train_dir = root / "train" if (root / "train").exists() else root
         val_dir = root / "val" if (root / "val").exists() else None
 
-        out_range = (-1.0, 1.0)
-        norm_kwargs = config.processing.normalization_kwargs
-        if norm_kwargs:
-            out_range = tuple(norm_kwargs.get("out_range", [-1.0, 1.0]))
-
-        train_ds = SliceDataset(
+        train_ds = slice_cls(
             data_dir=str(train_dir),
             transform=train_tfm,
-            normalize=False,
-            out_range=out_range,
         )
 
         if val_dir and val_dir.exists():
-            val_ds = SliceDataset(
+            val_ds = slice_cls(
                 data_dir=str(val_dir),
                 transform=val_tfm,
-                normalize=False,
-                out_range=out_range,
             )
         else:
             # Split the file list deterministically instead of using
             # torch.utils.data.random_split, which returns a Subset that
-            # lacks the dry_iter() method required by tio.Queue.
-            import random
-
+            # lacks the dry_iter() method required by the queue.
             all_files = list(train_ds.files)  # already sorted in SliceDataset
-            rng = random.Random(42)  # fixed seed for reproducibility
-            rng.shuffle(all_files)
-
-            train_files, val_files = split_index_grouped(
-                all_files, config.split.validation_fraction, key=record_split_key
+            train_files, val_files = ManifestLoader.split_records(
+                all_files, config, DatasetInstantiator._partition_seed(config)
             )
 
             # Rebuild train dataset with the reduced file list
-            train_ds = SliceDataset(
+            train_ds = slice_cls(
                 file_list=train_files,
                 transform=train_tfm,
-                normalize=False,
-                out_range=out_range,
             )
-            val_ds = SliceDataset(
+            val_ds = slice_cls(
                 file_list=val_files,
                 transform=val_tfm,
-                normalize=False,
-                out_range=out_range,
             )
 
         logger.info(f"[DATASET] NPY slice: {len(train_ds)} train, {len(val_ds)} val samples")
@@ -1921,7 +1623,7 @@ class DatasetInstantiator:
 # call. A registry that fills only when the pipeline runs is empty to anything
 # that merely inspects it -- an audit check, a CLI that lists the servable
 # types, a test parametrised over its contents. (That last one bit immediately:
-# the first cut of tests/unit/data/datasets/test_registry.py silently produced
+# the first cut of the registry test silently produced
 # an EMPTY parameter set and reported a green skip, which is the
 # covers-nothing-but-passes shape this repo has been bitten by before.)
 # ``register_dataset`` is idempotent for the same callable, so this is safe to
@@ -1935,7 +1637,7 @@ def self_indexed_dataset_types() -> frozenset[str]:
     They skip ``ManifestLoader``'s pre-split. The data director and the split-leakage
     audit both read this, so the audit replays the split the run actually makes.
     """
-    from spectramr.data.datasets.registry import DATASET_REGISTRY
+    from spectramr.data.builders.dataset_routes import DATASET_REGISTRY
 
     DatasetInstantiator._ensure_registered()
     return frozenset(name for name, entry in DATASET_REGISTRY.items() if not entry.indexed)

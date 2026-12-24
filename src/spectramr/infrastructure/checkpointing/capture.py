@@ -12,6 +12,10 @@ from typing import Any
 import torch
 
 from spectramr.core.rng_state import capture_rng_state
+from spectramr.core.seeding import active_seeds_record
+from spectramr.infrastructure.checkpointing.chain_guard import chain_device
+from spectramr.infrastructure.checkpointing.frozen_guard import stamp_frozen
+from spectramr.infrastructure.checkpointing.manifest import Manifest
 from spectramr.infrastructure.checkpointing.payload import BestMetric, RunState, build_meta
 from spectramr.infrastructure.checkpointing.restore import CheckpointPartMissingError
 from spectramr.infrastructure.checkpointing.topology import topology_record
@@ -105,6 +109,28 @@ def join_ema(ema: Mapping[str, Any]) -> dict[str, Any]:
     return joined
 
 
+def strategy_ops(strategy: Any, manifest: Manifest) -> tuple[dict[str, Any], Manifest]:
+    """The tensors a strategy writes under ``ops`` and the manifest declaring them in its history.
+
+    Only the keys the strategy's capabilities declare in ``writes_ops`` are accepted; any other
+    raises rather than land in the file. Every rank calls it (the producer may gather).
+    """
+    produce = getattr(strategy, "checkpoint_ops_state", None)
+    ops = dict(produce()) if produce is not None else {}
+    if not ops:
+        return {}, manifest
+    declared = set(getattr(getattr(strategy, "capabilities", None), "writes_ops", ()))
+    undeclared = sorted(set(ops) - declared)
+    if undeclared:
+        raise ValueError(
+            f"{type(strategy).__name__}.checkpoint_ops_state wrote {undeclared}, which its "
+            f"capabilities.writes_ops {sorted(declared)} does not declare"
+        )
+    lifecycle = manifest["lifecycle"]
+    history = [*lifecycle["history"], *(k for k in ops if k not in lifecycle["history"])]
+    return ops, {**manifest, "lifecycle": {**lifecycle, "history": history}}  # type: ignore[typeddict-item]
+
+
 def capture(
     pipeline: Any,
     *,
@@ -118,9 +144,16 @@ def capture(
     fmt: str,
     native_tag: str | None = None,
     best_metric: BestMetric | None = None,
-    config_fingerprint: str | None = None,
+    transform_signature: str | None = None,
+    data_position: dict[str, int] | None = None,
+    rank_rng: list[dict[str, Any]] | None = None,
+    manifest: Manifest,
 ) -> RunState:
-    """Read every part of the run; collective, so every rank must call it, in this order."""
+    """Read every part of the run; collective, so every rank must call it, in this order.
+
+    ``rank_rng`` is every rank's RNG snapshot in rank order, gathered by the caller at a
+    rank-uniform point (:func:`spectramr.core.rng_state.gather_rank_rng_states`).
+    """
     adapter = resolve_checkpoint_adapter(parallel)
     io = adapter.state_io
     live = collect_models(pipeline)
@@ -162,7 +195,8 @@ def capture(
 
     if strategy is not None and hasattr(strategy, "strategy_state_dict"):
         owned = strategy.strategy_state_dict()
-        if any(owned.values()):
+        # A tensor entry is state whatever its values; its truth value is not a question.
+        if any(isinstance(v, torch.Tensor) or bool(v) for v in owned.values()):
             state["strategy"] = owned
     if early_stopping is not None:
         state["early_stopping"] = early_stopping.state_dict()
@@ -170,6 +204,13 @@ def capture(
     # No collective: under plain DDP only rank 0 reaches a save, so it is rank 0's
     # stream that a resume replays.
     state["rng"] = capture_rng_state()
+    if rank_rng is not None:
+        state["rng"]["ranks"] = rank_rng
+    ops, manifest = strategy_ops(strategy, manifest)
+    if ops:
+        state["ops"] = ops
+    # Verifies a child's physics against its parent, then stamps this file's checksums.
+    manifest = stamp_frozen(manifest, state["models"], {**live, **strategy_models(strategy)})
     state["meta"] = build_meta(
         role=role,
         reason=reason,
@@ -177,9 +218,13 @@ def capture(
         step=step,
         fmt=fmt,
         topology=topology_record(parallel),
-        config_fingerprint=config_fingerprint,
         best_metric=best_metric,
         native_tag=native_tag,
+        transform_signature=transform_signature,
+        data_position=data_position,
+        seeds=active_seeds_record(),
+        chain_device=chain_device(pipeline),
+        manifest=manifest,
     )
     return state
 
@@ -193,4 +238,5 @@ __all__ = [
     "resolve_scaler",
     "split_ema",
     "strategy_models",
+    "strategy_ops",
 ]

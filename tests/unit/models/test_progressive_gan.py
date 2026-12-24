@@ -76,14 +76,14 @@ class TestProgressiveGAN:
             ProgressiveGAN(max_resolution=100)
 
     def test_forward_latent_phase0(self) -> None:
-        model = ProgressiveGAN(z_dim=16, max_resolution=64, base_channels=32)
+        model = ProgressiveGAN(latent_dim=16, max_resolution=64, base_channels=32)
         model.set_phase(0, alpha=1.0)
         z = torch.randn(2, 16)
         out = model(z)
         assert out.shape == (2, 1, 4, 4)
 
     def test_resolution_doubles_per_phase(self) -> None:
-        model = ProgressiveGAN(z_dim=16, max_resolution=64, base_channels=32)
+        model = ProgressiveGAN(latent_dim=16, max_resolution=64, base_channels=32)
         z = torch.randn(2, 16)
         for phase in range(model.num_phases):
             model.set_phase(phase, alpha=1.0)
@@ -92,7 +92,7 @@ class TestProgressiveGAN:
             assert out.shape == (2, 1, expected, expected)
 
     def test_forward_fade_in_no_nan(self) -> None:
-        model = ProgressiveGAN(z_dim=16, max_resolution=64, base_channels=32)
+        model = ProgressiveGAN(latent_dim=16, max_resolution=64, base_channels=32)
         z = torch.randn(2, 16)
         model.set_phase(2, alpha=0.3)
         out = model(z)
@@ -100,7 +100,7 @@ class TestProgressiveGAN:
         assert out.shape == (2, 1, 16, 16)
 
     def test_forward_image_conditioning(self) -> None:
-        model = ProgressiveGAN(z_dim=16, max_resolution=32, base_channels=32)
+        model = ProgressiveGAN(latent_dim=16, max_resolution=32, base_channels=32)
         model.set_phase(model.num_phases - 1, alpha=1.0)
         img = torch.randn(2, 1, 32, 32)
         out = model(img)
@@ -114,7 +114,7 @@ class TestProgressiveGAN:
             model.set_phase(0, alpha=2.0)
 
     def test_gradient_flow(self) -> None:
-        model = ProgressiveGAN(z_dim=16, max_resolution=32, base_channels=32)
+        model = ProgressiveGAN(latent_dim=16, max_resolution=32, base_channels=32)
         model.set_phase(1, alpha=0.5)
         z = torch.randn(2, 16)
         out = model(z)
@@ -124,14 +124,14 @@ class TestProgressiveGAN:
     def test_image_conditioning_sees_spatial_layout(self) -> None:
         # #2384: a pixel permutation keeps the mean but must change the output.
         torch.manual_seed(0)
-        model = ProgressiveGAN(z_dim=16, max_resolution=16, base_channels=8).eval()
+        model = ProgressiveGAN(latent_dim=16, max_resolution=16, base_channels=8).eval()
         x = torch.rand(2, 1, 16, 16)
         x2 = x[:, :, torch.randperm(16)][:, :, :, torch.randperm(16)]
         with torch.no_grad():
             assert (model(x) - model(x2)).abs().max() > 1e-4
 
     def test_conditioning_params_exist_before_first_forward(self) -> None:
-        model = ProgressiveGAN(z_dim=16, max_resolution=16, base_channels=8)
+        model = ProgressiveGAN(latent_dim=16, max_resolution=16, base_channels=8)
         opt_ids = {id(p) for p in model.parameters()}
         assert all(id(p) in opt_ids for p in model.cond_proj.parameters())
         n_before = sum(1 for _ in model.parameters())
@@ -139,6 +139,6 @@ class TestProgressiveGAN:
         assert sum(1 for _ in model.parameters()) == n_before
 
     def test_conditioning_channel_mismatch_raises(self) -> None:
-        model = ProgressiveGAN(in_channels=1, z_dim=16, max_resolution=16, base_channels=8)
+        model = ProgressiveGAN(in_channels=1, latent_dim=16, max_resolution=16, base_channels=8)
         with pytest.raises(ValueError, match="in_channels"):
             model(torch.rand(1, 2, 16, 16))

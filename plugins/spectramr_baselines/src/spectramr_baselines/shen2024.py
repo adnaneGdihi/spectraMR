@@ -1,23 +1,27 @@
-"""Shen 2024 adapter — K-space cold diffusion (Sci. Reports).
+"""Shen et al. -- k-space cold diffusion without noise.
 
-Shen G, Hao X, Sheng M, Zhang Y, Du S. "Learning to reconstruct accelerated
-MRI through K-space cold diffusion without noise." *Scientific Reports* 14
-(2024). https://doi.org/10.1038/s41598-024-72820-2
+Shen G, Li M, Farris CW, Anderson S, Zhang X. "Learning to Reconstruct Accelerated MRI
+Through K-space Cold Diffusion without Noise." arXiv:2311.10162, 2023.
 Upstream: https://github.com/GuoyaoShen/K-SapceColdDIffusion
 
-The forward process degrades by undersampling k-space rather than by adding
-Gaussian noise: patches of the acquisition mask's missing region are removed in a
-random order, so t=0 is fully sampled and t=T is the accelerated measurement. Training
-and validation both run the authors' ``KspaceDiffusion`` (``diffusion/kspace_diffusion.py``)
-around their own ``Unet`` and their own ``RandomMaskGaussianDiffusion`` masks, through
+The forward process hides the cells of a folded acquisition mask in a random order, so
+t=0 is fully sampled and t=T is exactly the accelerated measurement. Training and
+validation both run the authors' ``KspaceDiffusion`` (``diffusion/kspace_diffusion.py``)
+around their own ``Unet``, through
 :class:`~spectramr_baselines.strategy.UpstreamProcessStrategy`.
 
-This adapter adds what the authors' ``DataTransform_Diffusion``
-(``utils/data_transform.py``) did before that object ran: the coil combination
-``fastmri.rss`` -- which on one coil takes ``(|Re|, |Im|)`` elementwise, a quirk kept
-because the network was trained on it -- and the scale ``1 / max|zero-filled image|``,
-which is undone on the way out. The transform's 320 centre crop and resize are not
-reproduced: M4Raw slices are 256 x 256 and the arm trains at that size.
+Masks are the k-space cohort's phase-encode line masks (``VALIDATION_MASK_SOURCE =
+cohort_ladder``), handed in by the strategy for training and validation; the folded mask
+is one row of the line mask, so each hidden cell is one line. Training draws the level
+per sample from ``train_accelerations``, an extension: the authors train one model per
+fixed rate.
+
+The network sees the complex image, as the paper describes. The authors' data transform
+(``utils/data_transform.py:51-65``) instead folds the real and imaginary parts to their
+absolute values; that fold needs the fully sampled image before masking, so it cannot be
+formed from a masked measurement and is not reproduced. Intensities are scaled by
+``1 / max|zero-filled image|`` as the transform does, and the scale is undone on the way
+out.
 
 The upstream ships no licence file, and ``external/baselines/shen2024`` is pinned as a
 submodule; redistributing its code is a decision for the project owner (#2095).
@@ -27,17 +31,22 @@ from __future__ import annotations
 
 import functools
 import importlib
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from typing import Any
 
 import torch
 
+from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
 from spectramr.models.baselines._base import (
     BaselineAdapter,
     CoilHandling,
     FFTNorm,
     UpstreamLossFamily,
+    ValidationMaskSource,
 )
 from spectramr.models.registry import register_model
+from spectramr_baselines._batch_rows import require_slice_keys, slice_seed
 from spectramr_baselines._normalization import (
     peak_magnitude,
     require_image_size,
@@ -47,6 +56,7 @@ from spectramr_baselines._normalization import (
 from spectramr_baselines._upstream_import import upstream_root, vendored_dir
 
 _SHEN_DIR = vendored_dir("shen2024")
+_IMAGE_SIZE_KEY = "model.model_kwargs.image_size"
 
 
 @functools.cache
@@ -75,32 +85,64 @@ def _device_of(module: torch.nn.Module) -> torch.device:
     return next(module.parameters(), torch.empty(0)).device
 
 
+class _InertStepSkip(torch.nn.Module):
+    """The authors' network, not called on a reverse step whose output is discarded.
+
+    At step ``t`` of ``x0_step_down`` the sampler returns ``img - D(x0, t) + D(x0, t-1)``,
+    and the two degradations differ only if ``int(t * step) != int((t - 1) * step)``,
+    the authors' own expression in ``q_sample``. When they agree the network output
+    cancels, so the input is returned in its place. Inactive unless ``reveal_step`` is set;
+    while active it reads one timestep and one reveal step, so it refuses a batch above one.
+    """
+
+    def __init__(self, network: torch.nn.Module) -> None:
+        super().__init__()
+        self.network = network
+        self.reveal_step: float | None = None
+        self.calls = 0
+
+    def forward(self, x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+        step = self.reveal_step
+        if step is not None and x.shape[0] != 1:
+            raise ValueError(
+                f"The inert-step skip decides for one slice per call; got a batch of {x.shape[0]}."
+            )
+        if step is not None and int(t[0] * step) == int((t - 1)[0] * step):
+            return x
+        self.calls += 1
+        return self.network(x, t)
+
+
+def _line_mask(mask: torch.Tensor, batch: int) -> torch.Tensor:
+    """``mask`` as ``[B, 1, H, W]`` float, refused unless binary and constant along dim -2."""
+    m = mask.expand(batch, 1, *mask.shape[-2:]).float()
+    if not bool(((m == 0) | (m == 1)).all()) or not bool((m == m[..., :1, :]).all()):
+        raise ValueError(
+            "Shen 2024 takes phase-encode line masks: binary and constant along dim -2, so "
+            "that one row is the folded mask whose cells the forward process hides."
+        )
+    return m
+
+
 @register_model(name="shen2024_baseline", training_mode="cold_diffusion", output_domain="image")
 class Shen2024Baseline(BaselineAdapter):
-    """Shen et al. 2024 — conditional diffusion baseline.
+    """Shen et al. -- k-space cold diffusion that hides acquisition-mask lines, no noise.
 
     Class attributes:
-        REPO_NAME: Vendored directory name.
-        PAPER_REF: ``Shen2024:KSpaceColdDiffusion``. It read
-            ``Shen2024:CondDiffMRI``, naming a conditional-diffusion method the
-            paper is not; ``baseline_provenance`` collects this string for a run
-            summary, though nothing calls it in production yet (#2087).
-        PREFERRED_MASK_TYPE: ``gaussian_density`` -- the family the PAPER uses.
-            It is a declaration, not a selector: no mask code reads it, and the
-            arm on this adapter declares a different family (#2087).
-        PREFERRED_FFT_NORM: ``ortho``.
-        COIL_HANDLING: ``rss`` — paper evaluates on fastMRI single-coil.
+        PAPER_REF: ``Shen2023:KSpaceColdDiffusion``, arXiv:2311.10162.
+        PREFERRED_MASK_TYPE: ``density_nested``, the cohort ladder the arm trains and is
+            scored on; the authors' own Gaussian mask draw is not used.
     """
 
     REPO_NAME = "shen2024"
-    PAPER_REF = "Shen2024:KSpaceColdDiffusion"
-    #: utils/sample_mask.py::RandomMaskGaussian -- a 2D Gaussian density mask.
-    PREFERRED_MASK_TYPE = "variable_density_2d_gaussian"
+    PAPER_REF = "Shen2023:KSpaceColdDiffusion"
+    PREFERRED_MASK_TYPE = "density_nested"
     PREFERRED_FFT_NORM = FFTNorm.ORTHO
     COIL_HANDLING = CoilHandling.RSS
     # `KspaceDiffusion(..., loss_type='l1')` in the notebook; `p_losses` reduces to
     # `(x_start - x_recon).abs().mean()` (`kspace_diffusion.py:218`).
     UPSTREAM_LOSS_FAMILY = UpstreamLossFamily.L1
+    VALIDATION_MASK_SOURCE = ValidationMaskSource.COHORT_LADDER
 
     def __init__(
         self,
@@ -111,17 +153,20 @@ class Shen2024Baseline(BaselineAdapter):
         dim_mults: tuple[int, ...] = (1, 2, 4, 8),
         image_size: int = 320,
         timesteps: int = 1000,
-        acceleration: int = 4,
-        center_fraction: float = 0.08,
-        patch_size: int = 4,
+        train_accelerations: Sequence[float] = (2, 8, 32),
+        validation_seed: int = 0,
         **kwargs: object,
     ) -> None:
         """Build the authors' own ``Unet``.
 
         Defaults are the notebook's: ``Unet(dim=64, dim_mults=(1,2,4,8), channels=2)``
-        at ``img_size = 320``, ``time_steps = 1000``, and
-        ``RandomMaskGaussianDiffusion(acceleration=4, center_fraction=0.08)`` with
-        ``patch_size=4``.
+        at ``img_size = 320`` and ``time_steps = 1000``; T is a training constant, since
+        the network sees the raw integer t.
+
+        Args:
+            train_accelerations: Cohort levels a training sample's mask is drawn from,
+                uniformly per sample.
+            validation_seed: Seeds the reverse process's cell order, per level and slice.
         """
         super().__init__()
         if in_channels != 2 or out_channels != 2:
@@ -131,26 +176,38 @@ class Shen2024Baseline(BaselineAdapter):
                 "method handles multiple coils by looping this 2-channel network over "
                 "them (kspace_diffusion.py:215), not by widening it."
             )
+        levels = tuple(train_accelerations)
+        if not levels or any(
+            isinstance(r, bool) or not isinstance(r, (int, float)) or r <= 1 for r in levels
+        ):
+            raise ValueError(
+                "train_accelerations must be a non-empty list of accelerations above 1, "
+                f"got {levels!r}."
+            )
         self.in_channels = in_channels
         self.out_channels = out_channels
         self.image_size = image_size
         self.timesteps = timesteps
-        self.acceleration = acceleration
-        self.center_fraction = center_fraction
-        self.patch_size = patch_size
+        self.train_accelerations = levels
+        self.validation_seed = validation_seed
         self._record_unconsumed(kwargs)
 
         unet_cls = _load_upstream("net.u_net_diffusion", "Unet")
         self.upstream = unet_cls(dim=base_channels, dim_mults=tuple(dim_mults), channels=2)
+        # Off the module graph like `_diffusion`: it holds `self.upstream` a second time.
+        object.__setattr__(self, "_denoiser", _InertStepSkip(self.upstream))
         self._diffusion: object | None = None
-        self._mask_func: object | None = None
+
+    def training_accelerations(self) -> tuple[float, ...]:
+        """The cohort levels training masks are drawn from (see the module docstring)."""
+        return self.train_accelerations
 
     def _process(self) -> object:
         """Upstream's ``KspaceDiffusion``, built once around the authors' ``Unet``."""
         if self._diffusion is None:
             diffusion_cls = _load_upstream("diffusion.kspace_diffusion", "KspaceDiffusion")
             diffusion = diffusion_cls(
-                self.upstream,
+                self._denoiser,
                 image_size=self.image_size,
                 device_of_kernel=str(_device_of(self.upstream)),
                 channels=2,
@@ -169,78 +226,51 @@ class Shen2024Baseline(BaselineAdapter):
             object.__setattr__(self, "_diffusion", diffusion)
         return self._diffusion
 
-    def _masks(self, batch_size: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
-        """The authors' own mask function, called the way their data transform calls it.
+    def _measurement(
+        self, x: torch.Tensor, mask: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """``(scaled masked k-space [B, 1, H, W, 2], folded mask [B, 1, 1, W], scale)``.
 
-        ``RandomMaskGaussianDiffusion.__call__`` takes no arguments and returns
-        ``(mask, mask_fold)`` -- the unfolded acquisition mask and its patch-folded
-        counterpart, which is the ordering the degradation walks. Building it here
-        rather than in the data pipeline keeps the patch geometry with the method that
-        defines it; a new draw per batch matches ``data_transform.py:75``, which calls
-        it per sample.
+        The scale is ``1 / max|zero-filled image|`` under the same mask, the authors'.
         """
-        if self._mask_func is None:
-            mask_cls = _load_upstream("utils.sample_mask", "RandomMaskGaussianDiffusion")
-            self._mask_func = mask_cls(
-                acceleration=self.acceleration,
-                center_fraction=self.center_fraction,
-                size=(1, self.image_size, self.image_size),
-                patch_size=self.patch_size,
-            )
-        masks, folds = [], []
-        for _ in range(batch_size):
-            mask, mask_fold = self._mask_func()
-            masks.append(torch.as_tensor(mask, dtype=torch.float32))
-            folds.append(torch.as_tensor(mask_fold, dtype=torch.float32))
-        return torch.stack(masks).to(device), torch.stack(folds).to(device)
+        require_image_size(x, self.image_size, type(self).__name__, _IMAGE_SIZE_KEY)
+        kspace = fft2c(to_complex(x)) * mask
+        scale = 1.0 / peak_magnitude(to_real_stack(ifft2c(kspace)))
+        return torch.view_as_real(kspace * scale).contiguous(), mask[:, :, :1, :], scale
 
     def training_loss(
         self,
         x_0: torch.Tensor,
         batch: dict[str, torch.Tensor] | None = None,
+        *,
+        mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """``KspaceDiffusion.forward`` -- the authors' degradation, timestep and L1.
+        """``KspaceDiffusion.forward`` -- the authors' cell order, timestep and L1.
 
-        Their ``forward`` takes FULLY SAMPLED k-space ``[B, Nc, H, W, 2]`` and IFFTs it
-        internally, so the image is converted here and never pre-degraded. The
-        degradation walks the acquisition mask's MISSING patches in random order, so
-        t=0 is fully sampled and t=T is exactly the accelerated measurement
-        (``kspace_diffusion.py:112``).
+        Their ``forward`` takes FULLY SAMPLED k-space and hides the folded mask's cells
+        itself, so the clean image goes in unmasked; ``mask`` only defines the cells.
 
         Args:
-            x_0: Clean image, ``[B, 2, H, W]`` real / imaginary.
-            batch: Unused -- the mask geometry comes from the authors' own mask
-                function rather than from this repository's sampler.
+            x_0: Clean complex image, ``[B, 2, H, W]`` real / imaginary.
+            batch: Unused.
+            mask: ``[B, 1, H, W]`` line masks, the cohort's fresh per-sample training draws
+                at a level drawn per sample, from
+                :class:`~spectramr_baselines.strategy.UpstreamProcessStrategy`.
 
         Returns:
             Upstream's scalar L1.
         """
         del batch
-        kspace, mask, mask_fold, _scale = self._prepare(x_0)
-        return self._process()(kspace, mask, mask_fold)
-
-    def _prepare(
-        self, x: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """``DataTransform_Diffusion`` on a ``[B, 2, H, W]`` image batch.
-
-        Returns the scaled k-space ``[B, 1, H, W, 2]``, the drawn ``mask`` and
-        ``mask_fold``, and the per-sample scale ``[B, 1, 1, 1]`` that was applied. Uses
-        this repository's FFT SSOT (non-negotiable 2) rather than ``fastmri``'s, which
-        is why ``test_shen_kspace_layout_round_trips`` exists: a centering or
-        normalisation mismatch between the two would train without raising.
-        """
-        from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
-
-        require_image_size(x, self.image_size, type(self).__name__, "model.model_kwargs.image_size")
-        # The k-space of the magnitude image. ``x.abs()`` on the real/imag stack gave
-        # |Re| + i|Im|, whose spectrum is neither the acquisition's nor the magnitude's.
-        magnitude = to_complex(x).abs()
-        kspace = fft2c(torch.complex(magnitude, torch.zeros_like(magnitude)))
-        mask, mask_fold = self._masks(x.shape[0], x.device)
-        scale = 1.0 / peak_magnitude(to_real_stack(ifft2c(kspace * mask)))
-        kspace = kspace * scale
-        return torch.stack([kspace.real, kspace.imag], dim=-1), mask, mask_fold, scale
+        if mask is None:
+            raise ValueError(
+                "Shen 2024 trains on the cohort's rung masks, which the strategy passes as "
+                "`mask`; there is no private mask to fall back to."
+            )
+        require_image_size(x_0, self.image_size, type(self).__name__, _IMAGE_SIZE_KEY)
+        full = fft2c(to_complex(x_0))
+        scale = 1.0 / peak_magnitude(to_real_stack(ifft2c(full * mask)))
+        kspace = torch.view_as_real(full * scale).contiguous()
+        return self._process()(kspace, mask, mask[:, :, :1, :])
 
     def forward(self, x: torch.Tensor, *args: object, **kwargs: object) -> torch.Tensor:
         """One denoiser pass -- the authors' ``Unet(x, time)``.
@@ -260,53 +290,83 @@ class Shen2024Baseline(BaselineAdapter):
             t = torch.zeros(x.shape[0], dtype=torch.long, device=x.device)
         return self.upstream(x, t)
 
-    def _from_upstream_image(self, img: torch.Tensor) -> torch.Tensor:
-        """``[B, 1, H, W, 2]`` image -> ``[B, 2, H, W]`` real/imag.
-
-        The inverse of :meth:`_prepare`'s trailing real/imag layout -- upstream's own
-        reverse loop returns images, so no FFT is needed here.
-        """
-        return torch.cat([img[..., 0], img[..., 1]], dim=1)
-
-    def sample(self, x_0: torch.Tensor, *, timesteps: int | None = None) -> torch.Tensor:
-        """Full Shen reverse-diffusion sampling loop, in the units of ``x_0``.
-
-        ``KspaceDiffusion.sample`` takes FULLY SAMPLED k-space and degrades it to rung
-        ``t`` itself, so ``x_0`` is the fully sampled image and the acquisition mask is
-        the authors' own draw -- the same :meth:`_prepare` :meth:`training_loss` uses.
+    def sample(
+        self, kspace: torch.Tensor, mask: torch.Tensor, mask_fold: torch.Tensor
+    ) -> torch.Tensor:
+        """``KspaceDiffusion.sample`` from step T, the only start that leaks no ground truth.
 
         Raises:
             RuntimeError: upstream hard-codes ``.cuda()`` on its per-step timestep
                 tensor (``kspace_diffusion.py``), so the loop cannot run off an
                 accelerator.
         """
-        if x_0.device.type != "cuda":
+        if kspace.device.type != "cuda":
             raise RuntimeError(
                 f"{type(self).__name__}.sample calls upstream KspaceDiffusion.sample, "
                 "which hard-codes `.cuda()` on its per-step timestep tensor "
-                f"(kspace_diffusion.py), so it cannot run on {x_0.device}. Run this arm "
+                f"(kspace_diffusion.py), so it cannot run on {kspace.device}. Run this arm "
                 "on an accelerator (non-negotiable 9b)."
             )
-        kspace, mask, mask_fold, scale = self._prepare(x_0)
-        t = self.timesteps if timesteps is None else timesteps
-        _xt, _direct_recons, img = self._process().sample(kspace, mask, mask_fold, t)
-        return self._from_upstream_image(img) / scale
+        return self._reverse(kspace, mask, mask_fold)
+
+    def _reverse(
+        self, kspace: torch.Tensor, mask: torch.Tensor, mask_fold: torch.Tensor
+    ) -> torch.Tensor:
+        """The authors' sampler with inert steps skipped; one slice, ``[1, 1, H, W, 2]`` image."""
+        hidden = int((mask_fold == 0).sum())
+        with self._revealing(hidden / self.timesteps):
+            _xt, _direct, img = self._process().sample(kspace, mask, mask_fold, self.timesteps)
+        return img
+
+    @contextmanager
+    def _revealing(self, step: float) -> Iterator[None]:
+        self._denoiser.reveal_step = step
+        try:
+            yield
+        finally:
+            self._denoiser.reveal_step = None
 
     def validation_sample(
         self,
         input_batch: torch.Tensor,
         target_batch: torch.Tensor,
         batch: dict[str, torch.Tensor] | None = None,
+        *,
+        mask: torch.Tensor,
+        acceleration: float,
+        slice_keys: Sequence[str] | None = None,
     ) -> torch.Tensor:
-        """Reconstruct ``input_batch``; ``target_batch`` is only scored.
+        """Reconstruct ``fft2c(input) * mask`` from step T, in the input's units.
 
-        Upstream's ``sample`` undersamples the k-space it is handed, so the fully sampled
-        input goes in and the measurement the network sees is the authors' own mask
-        applied to it. Training and sampling both run on the magnitude image, so the
-        output's magnitude -- what the metrics score -- is the reconstruction.
+        The adapter masks before the sampler sees anything, so no unmeasured sample can
+        leak in. The cell order is drawn from the global CPU generator by
+        ``torch.randperm``; it is seeded per level and slice identity (``slice_keys``) inside
+        ``fork_rng`` so a pass is repeatable, independent of the batch size, and training's
+        stream is untouched.
         """
         del target_batch, batch
-        return self.sample(input_batch)
+        x = to_real_stack(input_batch) if torch.is_complex(input_batch) else input_batch
+        keys = require_slice_keys(slice_keys, x.shape[0], type(self).__name__)
+        m = _line_mask(mask.to(x.device), x.shape[0])
+        kspace, fold, scale = self._measurement(x, m)
+        slices = []
+        for i in range(x.shape[0]):
+            with torch.random.fork_rng(devices=[]):
+                torch.random.default_generator.manual_seed(
+                    slice_seed(self.validation_seed, acceleration, keys[i])
+                )
+                slices.append(self.sample(kspace[i : i + 1], m[i : i + 1], fold[i : i + 1]))
+        image = torch.cat(slices, dim=0)
+        recon = torch.cat([image[..., 0], image[..., 1]], dim=1) / scale
+        return to_complex(recon) if torch.is_complex(input_batch) else recon
+
+    def provenance(self) -> dict[str, str]:
+        """The base record plus the knobs this adapter reads."""
+        record = super().provenance()
+        record["train_accelerations"] = str(list(self.train_accelerations))
+        record["validation_seed"] = str(self.validation_seed)
+        record["sampler"] = f"x0_step_down from t={self.timesteps}, inert steps skipped"
+        return record
 
 
 __all__ = ["Shen2024Baseline"]

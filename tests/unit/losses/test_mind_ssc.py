@@ -101,8 +101,8 @@ class TestMINDSSCLoss:
         # Access internal method
         descriptor = loss_fn._compute_mind_descriptor(img)
 
-        # Should produce 6 directional features per channel
-        expected_channels = 1 * 6  # channels * directions
+        # MIND-SSC compares the four neighbours pairwise: 4 features per channel
+        expected_channels = 1 * 4  # channels * neighbour pairs
         assert (
             descriptor.shape[1] == expected_channels
         ), f"Expected {expected_channels} descriptor channels, got {descriptor.shape[1]}"

@@ -10,7 +10,7 @@ Tests:
 HPO is critical for finding optimal configurations across:
 - Learning rates, batch sizes, schedulers
 - Model architectures (depth, width, attention)
-- Loss weights (lambda_l1, lambda_kspace, etc.)
+- Loss weights (lambda_l1, lambda_spectral_kspace, etc.)
 - Physics parameters (noise levels, DC weights)
 """
 
@@ -23,6 +23,7 @@ import torch
 import yaml
 
 from spectramr.config.settings import TrainingSettings
+from spectramr.infrastructure.hpo.dotted_override import apply_dotted_override
 
 
 class TestGridSearchHPO:
@@ -58,7 +59,7 @@ class TestGridSearchHPO:
                 "dataset_type": "synthetic",
                 "batch_size": 2,
                 "num_workers": 0,
-                "image_size": [64, 64],
+                "sampling": {"patch_size": [64, 64, 1]},
             },
             "optimization": {
                 "learning_rate": 1e-4,  # Will be varied
@@ -96,7 +97,7 @@ class TestGridSearchHPO:
         configs = []
         for lr in learning_rates:
             config_dict = base_config_dict.copy()
-            config_dict["optimization"]["learning_rate"] = lr
+            apply_dotted_override(config_dict, "optimization.optimizer.learning_rate", lr)
             config_dict["metadata"]["name"] = f"hpo_lr_{lr:.0e}"
 
             # Save config
@@ -117,18 +118,18 @@ class TestGridSearchHPO:
     def test_loss_weight_grid_search(self, base_config_dict, temp_hpo_dir):
         """Test grid search over loss weights."""
         lambda_l1_values = [0.5, 1.0, 2.0]
-        lambda_kspace_values = [0.0, 0.1, 0.5]
+        lambda_spectral_kspace_values = [0.0, 0.1, 0.5]
 
         configs = []
         for l1 in lambda_l1_values:
-            for kspace in lambda_kspace_values:
+            for kspace in lambda_spectral_kspace_values:
                 config_dict = base_config_dict.copy()
                 config_dict["losses"]["reconstruction"]["lambda_l1"] = l1
 
                 # Add k-space loss
                 if "kspace" not in config_dict["losses"]["reconstruction"]:
                     config_dict["losses"]["reconstruction"][
-                        "lambda_kspace"
+                        "lambda_spectral_kspace"
                     ] = kspace
 
                 config_dict["metadata"]["name"] = f"hpo_l1_{l1}_kspace_{kspace}"
@@ -152,7 +153,7 @@ class TestGridSearchHPO:
         for bs in batch_sizes:
             for scheduler in schedulers:
                 config_dict = base_config_dict.copy()
-                config_dict["data"]["batch_size"] = bs
+                apply_dotted_override(config_dict, "data.loader.batch_size", bs)
                 config_dict["optimization"]["scheduler_type"] = scheduler
 
                 config_dict["metadata"]["name"] = f"hpo_bs_{bs}_sched_{scheduler}"
@@ -303,10 +304,10 @@ class TestRandomSearchHPO:
 
             # Create config
             config_dict = base_config.copy()
-            config_dict["optimization"]["learning_rate"] = sample.get(
-                "learning_rate", 1e-4
+            apply_dotted_override(
+                config_dict, "optimization.optimizer.learning_rate", sample.get("learning_rate", 1e-4)
             )
-            config_dict["data"]["batch_size"] = sample.get("batch_size", 2)
+            apply_dotted_override(config_dict, "data.loader.batch_size", sample.get("batch_size", 2))
             config_dict["model"]["base_channels"] = sample.get("base_channels", 16)
             config_dict["losses"]["reconstruction"]["lambda_l1"] = sample.get(
                 "lambda_l1", 1.0

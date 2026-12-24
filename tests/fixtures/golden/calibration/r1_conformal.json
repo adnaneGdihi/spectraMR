@@ -1,0 +1,17 @@
+{
+ "alpha": 0.1,
+ "avg_set_size": 0.09037470817565918,
+ "checkpoint_path": "<tmp>/best.pt",
+ "empirical_coverage": 0.89453125,
+ "foreground_threshold": null,
+ "n_calibration_images": 4,
+ "n_calibration_pixels": 256,
+ "n_calibration_requested": 4,
+ "n_test_images": 4,
+ "quantile": 0.04518735408782959,
+ "score_fn": "absolute_residual",
+ "split_seed": 0,
+ "split_unit": "subject",
+ "subjects_calibration_pool": 2,
+ "subjects_test": 2
+}

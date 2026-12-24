@@ -14,13 +14,15 @@ from pathlib import Path
 import pytest
 
 from spectramr.infrastructure.distributed.checkpoint_adapters import (
-    DEEPSPEED_TAG_PREFIX,
-    DeepSpeedCheckpointAdapter,
     DefaultCheckpointAdapter,
     FSDPCheckpointAdapter,
     IParallelCheckpointAdapter,
     NativeLoadResult,
     resolve_checkpoint_adapter,
+)
+from spectramr.infrastructure.distributed.checkpoint_adapters_deepspeed import (
+    DEEPSPEED_TAG_PREFIX,
+    DeepSpeedCheckpointAdapter,
 )
 from spectramr.infrastructure.distributed.strategy_registry import (
     ParallelRuntime,
@@ -249,8 +251,10 @@ class TestDeepSpeedNativeArtifacts:
     def test_engines_are_duck_typed_not_isinstance_checked(self) -> None:
         """So this module never imports deepspeed and stays testable without it."""
         import spectramr.infrastructure.distributed.checkpoint_adapters as mod
+        import spectramr.infrastructure.distributed.checkpoint_adapters_deepspeed as ds_mod
 
-        assert "import deepspeed" not in Path(mod.__file__).read_text()
+        for module in (mod, ds_mod):
+            assert "import deepspeed" not in Path(module.__file__).read_text()
 
 
 class TestDefaultAdapterIsInert:

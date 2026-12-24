@@ -67,7 +67,7 @@ class TestScheduleFreePredicate:
         """
         import inspect
 
-        from spectramr.pipelines.training_loop import _set_optimizer_eval_mode
+        from spectramr.pipelines.training.loop.cadence import _set_optimizer_eval_mode
 
         source = inspect.getsource(_set_optimizer_eval_mode)
         assert "supports_schedule_free_modes" in source

@@ -1,4 +1,4 @@
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -17,64 +17,20 @@ from spectramr.data.io_strategies import (
 # ==============================================================================
 
 
-@patch("h5py.File")
-def test_fastmri_h5_strategy_regular(mock_h5_file):
-    """Test loading a mock FastMRI H5 file."""
-    # Setup mock h5py file structure
-    mock_file = MagicMock()
-    mock_h5_file.return_value.__enter__.return_value = mock_file
-
-    mock_file.__contains__.side_effect = lambda key: (
-        key
-        in [
-            "kspace",
-            "reconstruction_rss",
-            "ismrmrd_header",
-        ]
-    )
-
-    def mock_getitem(key):
-        if key == "kspace":
-            return [np.zeros((2, 10, 10), dtype=np.complex64)]
-        elif key == "reconstruction_rss":
-            return [np.ones((10, 10), dtype=np.float32)]
-        elif key == "ismrmrd_header":
-            mock_hdr = MagicMock()
-            mock_hdr.__getitem__.return_value = "mock_xml_header"
-            return mock_hdr
-        raise KeyError(key)
-
-    mock_file.__getitem__.side_effect = mock_getitem
-    mock_file.attrs = {"mock_attr": 42}
-
-    strategy = FastMRIH5Strategy()
-    result = strategy.load("mock_fastmri.h5", metadata={"slice_index": 0})
-
-    assert "kspace" in result
-    assert "data" in result
-    assert "header" in result
-    assert "metadata" in result
-
-    assert result["header"] == "mock_xml_header"
-    assert result["metadata"]["mock_attr"] == 42
-    assert result["metadata"]["slice_index"] == 0
-    assert torch.is_tensor(result["kspace"])
-    assert torch.is_tensor(result["data"])
+def _save_nifti(tmp_path, data: np.ndarray, name: str) -> str:
+    from tests.utils import nifti_fixture as nii
+    path = str(tmp_path / name)
+    nii.save(nii.Nifti1Image(data, np.eye(4)), path)
+    return path
 
 
-@patch("nibabel.load")
-def test_nifti_strategy_regular(mock_nib_load):
+def test_nifti_strategy_regular(tmp_path):
     """Test loading a NIfTI volume slice."""
-    mock_img = MagicMock()
-    # Let's mock a standard 3D NIfTI (W, H, D)
-    mock_img.get_fdata.return_value = np.ones((20, 20, 10))
-    mock_img.affine = np.eye(4)
-    mock_img.shape = (20, 20, 10)
-
-    mock_nib_load.return_value = mock_img
+    # A standard 3D NIfTI (W, H, D) on disk; the strategy reads it through the reader facade.
+    path = _save_nifti(tmp_path, np.ones((20, 20, 10), np.float32), "mock_brain.nii.gz")
 
     strategy = NiftiStrategy()
-    result = strategy.load("mock_brain.nii.gz")
+    result = strategy.load(path)
 
     assert "data" in result
     assert "affine" in result
@@ -84,32 +40,6 @@ def test_nifti_strategy_regular(mock_nib_load):
     assert tensor.shape == (1, 20, 20, 10)
     assert torch.all(tensor == 1.0)
     assert np.array_equal(result["affine"], np.eye(4))
-
-
-@patch("pathlib.Path.is_dir")
-@patch("pathlib.Path.is_file")
-@patch("pydicom.dcmread")
-def test_dicom_strategy_single_file(mock_dcmread, mock_is_file, mock_is_dir):
-    """Test loading a single DICOM file."""
-    mock_is_file.return_value = True
-    mock_is_dir.return_value = False
-
-    mock_ds = MagicMock()
-    mock_ds.pixel_array = np.ones((128, 128))
-    mock_ds.RescaleSlope = 2.0
-    mock_ds.RescaleIntercept = -10.0
-    mock_ds.PatientID = "12345"
-    mock_dcmread.return_value = mock_ds
-
-    strategy = DicomStrategy()
-    result = strategy.load("mock_image.dcm")
-
-    tensor = result["data"]
-    # Expected rescale: 1.0 * 2.0 - 10.0 = -8.0
-    # Expected shape: (1, 128, 128) because 2D
-    assert tensor.shape == (1, 128, 128)
-    assert torch.all(tensor == -8.0)
-    assert result["metadata"]["PatientID"] == "12345"
 
 
 # ==============================================================================
@@ -126,32 +56,6 @@ def test_dicom_strategy_not_found(mock_is_file, mock_is_dir):
     strategy = DicomStrategy()
     with pytest.raises(FileNotFoundError, match="DICOM path not found"):
         strategy.load("ghost_dir")
-
-
-@patch("h5py.File")
-def test_fastmri_strategy_missing_header_warning(mock_h5_file, caplog):
-    """Ensure FastMRI handles missing headers gracefully with a warning."""
-    mock_file = MagicMock()
-    mock_h5_file.return_value.__enter__.return_value = mock_file
-
-    mock_file.__contains__.side_effect = lambda key: (
-        key
-        in [
-            "kspace",
-            "reconstruction_rss",
-        ]
-    )
-    mock_file.__getitem__.side_effect = lambda key: {
-        "kspace": np.zeros((10, 10)),
-        "reconstruction_rss": np.ones((10, 10)),
-    }[key]
-    mock_file.attrs = {}
-
-    strategy = FastMRIH5Strategy()
-    result = strategy.load("missing_hdr.h5")
-
-    assert "header" not in result
-    assert "Missing 'ismrmrd_header'" in caplog.text
 
 
 @patch.object(FastMRIH5Strategy, "load")
@@ -171,7 +75,7 @@ def test_auto_detect_strategy_routing(mock_dicom, mock_nifti, mock_fastmri):
     mock_dicom.assert_called_once()
 
     # An unrecognised extension raises (no silent NIfTI fallback — pitfall #9/#10).
-    with pytest.raises(ValueError, match=r"[Uu]nrecognised|[Uu]nknown"):
+    with pytest.raises(ValueError, match=r"(?i)unrecognised|unknown"):
         strategy.load("file.unknown")
     assert mock_nifti.call_count == 1  # not re-routed to NIfTI
 
@@ -193,20 +97,16 @@ def test_io_strategy_factory_registry():
 # ==============================================================================
 
 
-@patch("nibabel.load")
-def test_gradient_flow_audit_io_loads_detached(mock_nib_load):
+def test_gradient_flow_audit_io_loads_detached(tmp_path):
     """
     Ensure that tensors coming off disk strictly NEVER have requires_grad=True.
     Data loaders should produce detached tensors.
     """
-    mock_img = MagicMock()
-    mock_img.get_fdata.return_value = np.random.rand(10, 10, 10).astype(np.float32)
-    mock_img.affine = np.eye(4)
-    mock_img.shape = (10, 10, 10)
-    mock_nib_load.return_value = mock_img
+    data = np.random.rand(10, 10, 10).astype(np.float32)
+    path = _save_nifti(tmp_path, data, "mock_brain_grad_audit.nii.gz")
 
     strategy = NiftiStrategy()
-    result = strategy.load("mock_brain_grad_audit.nii.gz")
+    result = strategy.load(path)
 
     tensor = result["data"]
 

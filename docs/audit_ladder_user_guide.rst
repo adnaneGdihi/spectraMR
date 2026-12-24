@@ -102,6 +102,33 @@ Exit codes:
 * ``2`` — at least one error. The CLI prints / serialises every
   failure with a one-line ``fix_hint``.
 
+The audit also proves the arm's ``PLAN.bend`` with the Bend kernel: one ``plan.<intent>``
+result per declared intent (strategy resolution, loss reachability, metric transform, …).
+A refuted intent is an error; an intent the arm declares nothing for is reported as
+``unverified`` at info level. **The audit requires Bend 2** (``bend`` on ``PATH`` or at
+``~/.bend/bin/bend``): without it every arm fails with ``plan.undecided``, because the
+checks the plan replaced no longer run anywhere else. The cargo ``bend-lang`` package installs
+a different program under the same name; when that one is first on ``PATH`` the message names
+the binary, and the installed Bend 2 is not substituted for it.
+
+Making ``train`` honour the strict audit
+----------------------------------------
+
+By default ``spectramr train`` aborts only on the few checks that make a run
+impossible. An arm can opt into the full strict verdict:
+
+.. code-block:: yaml
+
+   audit:
+     enforce_at_train: true
+
+With this set, ``train`` builds the same Tier-0/1 report as
+``spectramr audit --strict`` and refuses to start when that audit would exit
+``2``. That means any error, or any warning the arm has not waived by name. The
+refusal lists every finding, and the run's provenance records
+``strict_audit_gate``. The switch is off by default while cohorts opt in one at
+a time. Once every cohort passes, the default flips.
+
 Anatomy of a structured failure record
 ======================================
 
@@ -170,9 +197,13 @@ Errors (always block)
      - 1
      - One of ``data`` / ``model`` / ``training`` / ``optimization`` /
        ``logging`` is missing.
-   * - ``model_registry`` / ``strategy_registry``
+   * - ``model_registry``
      - 1
-     - ``model.model_type`` / ``training.strategy_class`` is not registered.
+     - ``model.model_type`` is not registered.
+   * - ``plan.strategy_resolves_to_declared``
+     - 1
+     - ``training.strategy_class`` / ``training.training_mode`` does not resolve to the
+       class it names (``PLAN.bend``, proven by the Bend kernel).
    * - ``domain_alignment``
      - 1
      - Derived data channels don't match ``model.in_channels``.
@@ -341,73 +372,16 @@ Advisory (reported, never blocks)
     ``n_errors`` / ``n_warnings`` tallies that drive the exit code, so it
     reports without blocking.
 
-``declared_model_kwargs_are_read`` (Tier 1)
-    Lists every ``model.model_kwargs`` entry the arm declares that the resolved
-    model class **provably never reads**. Distinct from
-    ``component_kwargs_reach_constructor`` above, which asks whether a kwarg
-    *arrived*: a parameter named in ``__init__``'s signature, documented in its
-    docstring and then never referenced in the body arrives perfectly — the
-    ledger records a clean delivery — and changes nothing. Nothing else in the
-    ladder can see this class, because delivery genuinely succeeded.
-
-    Verified on ``KSpaceColdDiffusionGenerator``: flipping ``activation`` or
-    ``use_complex_conv`` leaves the module tree, the parameter count *and* the
-    forward output bit-identical, and an invalid value does not raise, because
-    the validating resolver is never called with it.
-
-    The question it asks is narrow on purpose: does the class *this arm
-    resolves to* read the key? A name can be a real parameter somewhere in the
-    package and still be unread on the path this arm takes, and that is the
-    case this catches.
-
-    **Arm-scoped on purpose.** A dead parameter nobody sets is untidiness; a
-    dead parameter an *experiment declares* is a false controlled variable — it
-    reads as a knob the author chose, it is stamped into provenance, and in an
-    ablation cohort it looks like a held-fixed axis. Only the intersection of
-    "unread by this model" and "written by this arm" is reported.
-
-    ``activation`` and ``use_complex_conv`` are the two names this catches most
-    often. ``img_size`` is suppressed by ``DELIBERATELY_UNREAD``.
-
-    It is **advisory on purpose**: a warning exits 2 under a strict gate, and a
-    dead constructor parameter is a config-hygiene finding rather than a reason
-    to stop a run. The fix is to give the constructor a real parameter (forward
-    it to the component that owns the behaviour) or delete the key — never to
-    silence the check.
-
-    **Scope, and what a pass does not mean.** The detector is static and
-    conservative: it answers only for parameters named in the signature, and
-    declines to answer at all for a constructor reaching for
-    ``locals()`` / ``vars()`` / ``eval`` (a false positive sends an author to
-    delete a live knob, which is worse than a miss). It therefore cannot see a
-    knob that is inert *by method* — ``dc_weight`` under ``dc_method: hard``,
-    which replaces observed lines rather than blending toward them — or inert
-    *by branch* — ``reflect_padding_bottleneck_layers`` under a
-    ``backbone_type`` whose construction path never reads it. Both are
-    properties of a *configuration* rather than of a class and belong to the
-    Tier-2 probe. A pass here means "no provably-unread declared knob", never
-    "every declared knob matters".
-
-    A parameter a constructor accepts and knowingly ignores belongs in
-    ``inert_knobs.DELIBERATELY_UNREAD`` with a one-line reason — an entry there
-    is a declaration of intent, not a suppression, so the next reader does not
-    rediscover it. ``ComplexUNet.img_size`` ("unused, kept for factory
-    compatibility") is the seed entry.
-
-    It appears on both audit surfaces::
-
-        # an arm declaring unread knobs
-        ✅ [health:declared_model_kwargs_are_read] 2 declared model_kwarg(s) are
-           never read by KSpaceColdDiffusionGenerator, so this arm's value cannot
-           affect the run while still being stamped into provenance:
-           activation='complex', use_complex_conv=True
-
-        # a clean arm — a distinct message, not silence
-        ✅ [health:declared_model_kwargs_are_read] all 5 declared model_kwargs
-           are read by FNOGenerator (or allowlisted as deliberate).
-
-    and under ``--json`` as a ``tier_0_1.results`` entry carrying the full list
-    in ``yaml_keys``.
+Unread ``model_kwargs`` (Tier 1)
+    A ``model.model_kwargs`` entry the resolved class names in ``__init__`` and never
+    reads arrives perfectly and changes nothing; flipping ``activation`` on
+    ``KSpaceColdDiffusionGenerator`` leaves the forward output bit-identical. The
+    ``model_kwargs_reach_the_constructor`` witness reports such a key as an UNREAD fate,
+    at INFO, for every model class; the separate ``declared_model_kwargs_are_read``
+    health check that used to report the same fact was removed so each finding has one
+    reporter. The read is static: it cannot see a knob inert by method (``dc_weight``
+    under ``dc_method: hard``, reported as INERT) or by branch. A parameter a constructor
+    knowingly ignores belongs in ``kwarg_fate_unread.DELIBERATELY_UNREAD`` with a reason.
 
 ``physics_config`` (Tier 1)
     A k-space reconstruction/diffusion arm has ``physics`` present (the
@@ -986,57 +960,21 @@ The check reads the *registered* domain (not ``target_domain``) and so:
   ~15 sibling VF decorators + prune the legacy set) is the tracked follow-up so
   this check can eventually bite them too.
 
-``check_attention_domain_compatibility`` — attention vs backbone vs domain
-==========================================================================
+Attention selection
+===================
 
-The k-space cold-diffusion backbone consumes k-space feature maps when
-``model_kwargs.force_pure_kspace: true`` and image features otherwise, and
-several attention blocks carry an internal domain assumption. The dispatch
-derives ``feature_domain`` from ``force_pure_kspace`` and threads it through so
-the blocks orient their FFTs correctly. This
-Tier-1 check enforces, at ~100 ms, the contracts that would otherwise surface as
-a build-time crash or a silently-mislabeled arm. It is scoped to the
-``kspace_cold_diffusion`` model family (and its ``kspace_cold_diffusion_generator``
-alias); every other ``model_type`` skips with an informational pass.
-
-.. list-table::
-   :header-rows: 1
-   :widths: 8 20 72
-
-   * - Rule
-     - Severity
-     - Fires when
-   * - R0
-     - error
-     - ``model_kwargs.attention_type`` is not an advertised option (not in
-       :data:`spectramr.models.blocks.attention_domains.ATTENTION_DOMAIN_SUPPORT`).
-   * - R1
-     - error
-     - ``force_pure_kspace: true`` + ``backbone_type: unet`` (builds
-       ``PureKSpaceUNet``, which has no attention seam) with any
-       ``attention_type`` other than ``none`` — the request would be silently
-       dropped. The constructor default is ``self``, so an
-       arm that omits the key also fails. **Fix:** set ``attention_type: none``,
-       or ``backbone_type: complex_unet`` to keep block-level attention.
-   * - R2
-     - error
-     - ``backbone_type: complex_unet`` requesting an attention the block
-       dispatch cannot build (e.g. ``spatial``, which exists only in the
-       up-block dispatch and crashes the down block at build time).
-   * - R3
-     - error
-     - ``backbone_type: complex_unet`` requesting an attention that does not
-       support the derived ``feature_domain``. Vacuously green while every
-       registered attention supports both domains; this is the ratchet a future
-       single-domain attention block registers against.
-
-The single source of truth for the advertised set, the per-type domain support,
-and the ``complex_unet`` block-dispatch coverage is
-:mod:`spectramr.models.blocks.attention_domains`, which both this check and the
-runtime dispatch consult. ``KSpaceColdDiffusionGenerator.__init__`` mirrors R1
-and R3 as build-time ``ValueError`` raises, so a non-YAML caller cannot slip
-past. Regression coverage:
-``tests/unit/infrastructure/validation/test_attention_domain_compatibility.py``.
+Which ``attention_type`` a ``kspace_cold_diffusion`` backbone builds, and where, is
+decided once by :func:`spectramr.models.blocks.attention_plan.attention_plan`. The
+generator raises on its refusals and the ``model_kwargs_reach_the_constructor`` witness
+reports the same refusals at audit time: an unknown name, any attention other than
+``none`` on a backbone without an attention seam (every backbone outside
+``ATTENTION_SEAM``, and ``unet`` under ``force_pure_kspace``), a name outside
+``none``/``channel``/``spatial`` on the real ``unet``, a name the k-space registry
+does not build at both down and up blocks (``spatial``), and ``bridge_only`` on fewer
+than four output channels. An undeclared ``attention_type`` is ``none``. The registry
+(:mod:`spectramr.models.blocks.kspace_attention_registry`) owns the vocabulary, the
+positions and the supported feature domains. Regression coverage:
+``tests/unit/models/blocks/test_attention_plan.py``.
 
 Witnesses
 =========
@@ -1088,14 +1026,6 @@ advisory and what promotes them.
        the flag it is reported as UNVERIFIED.
        ``base_acceleration: 1.0`` with no range and no dynamic mask is the
        explicit fully-sampled declaration and passes: there is nothing to apply.
-   * - ``strategy_class_matches_training_mode``
-     - error
-     - an explicit ``training.strategy_class`` that is a generic base
-       (reconstruction, physics-driven, diffusion, GAN, VAE) while
-       ``training.training_mode`` maps to a specific mechanism class: the arm
-       runs without the mechanism its mode names. A specialisation of the mapped
-       class and a sibling mechanism declared by name both pass;
-       ``metadata.tags.strategy_override_reason`` is the documented escape.
    * - ``ood_acceleration_range_is_read``
      - error
      - ``physics.digital_twin.ood_acceleration_range`` declared where no validation
@@ -1114,21 +1044,42 @@ advisory and what promotes them.
      - error
      - ``training.enable_mixed_precision`` declared: no code path reads it and the
        run uses ``optimization.precision.enabled`` either way. Use the latter.
+   * - ``undersampling_density_power_declared``
+     - error
+     - A block a k-space mask process is resolved from (``undersampling:`` on a
+       ``kspace_cold_diffusion`` arm, ``training.scoring_ladder.undersampling`` on a
+       ladder baseline) leaves ``density_power`` unset, so the resolver applies 1.6
+       while the schema default says 2.0. Declare the value the arm runs. Families
+       that do not read it (``random``, ``radial``, ``spiral``,
+       ``variable_density_2d_gaussian``, ...) need no declaration.
+   * - ``undersampling_density_power_is_read``
+     - error
+     - The same blocks declare ``density_power`` on a mask family that does not read
+       it, so the value changes nothing. Remove it.
+   * - ``plan.metric_transform_is_the_declared_one``
+     - error
+     - ``metrics.transform`` names another transform than the one validation scores
+       with (``validation.scoring.output_transform``, or its default when unset), so
+       ``train_<m>`` and ``val_<m>`` would be different measurements under one name.
+       Remove ``metrics.transform``; the scoring key is the canonical declaration.
    * - ``measurement_maps_need_coil_maps``
      - error
      - ``validation.scoring.measurement_maps`` is not ``off`` on a model validated
        without coil maps (anything but ``kspace_cold_diffusion``), so the
        ``_measmaps`` family it declares would never be produced.
-   * - ``kspace_backbone_kwargs_compatible``
-     - error
-     - a ``kspace_cold_diffusion`` arm whose ``model_kwargs`` its ``backbone_type``
-       cannot take: ``force_pure_kspace`` on an image-domain-DC backbone
-       (``diff_varnet*``, ``swin_diff_rec*``), ``kspace_feature_norm`` or
-       ``radial_band_tokens_bands`` off ``complex_unet``, band tokens without
-       ``force_pure_kspace``, a declared ``radial_band_tokens_rungs``, or a
-       misspelled ``radial_band_tokens_*`` key. The rules are
-       ``backbone_kwargs_defects`` in the generator module, which the constructor
-       raises on, so the audit and the build give one verdict (#2047).
+   * - ``model_kwargs_reach_the_constructor``
+     - error / info
+     - the fate of every ``model.model_kwargs`` key. **Error** on a key the
+       constructor refuses (REFUSED): a ``kspace_cold_diffusion`` arm whose
+       ``model_kwargs`` its ``backbone_type`` cannot take, e.g. ``force_pure_kspace``
+       on an image-domain-DC backbone (``diff_varnet*``, ``swin_diff_rec*``),
+       ``kspace_feature_norm`` or ``radial_band_tokens_bands`` off ``complex_unet``,
+       or an ``attention_type`` the attention plan refuses. The rules are
+       ``backbone_kwargs_refusals`` in the generator module, which the constructor
+       raises on, so the audit and the build give one verdict (#2047). **Error** too on
+       a key a constructor without ``**kwargs`` never names, under a strategy that
+       declares ``reads_model_kwargs``. **Info** for every other STRIPPED, INERT,
+       UNREAD or UNKNOWN key.
    * - ``validation_metric_names_resolve``
      - error / info
      - a selector in ``metrics.best_metric_name`` or ``early_stopping.metric``
@@ -1164,10 +1115,10 @@ reports what the per-arm runs report, at about a second per arm.
 Four rules the two surfaces share:
 
 - The training-budget rule has one owner, ``spectramr.config.training_budget``,
-  read by both the validator registry's ``epochs_valid`` (the train-time gate)
-  and the ``training_budget_is_positive`` witness; a calibration mode that
-  optimises nothing (``calibration``, ``phys_residual_conformal``) is added
-  there, not in either caller.
+  read by both ``ConfigValidator``'s ``epochs_valid`` (the train-time gate)
+  and the ``training_budget_is_positive`` witness; a strategy that optimises
+  nothing declares ``trains_nothing = True`` on its class, which exempts it
+  from both.
 - ``domain_alignment`` doubles the expected *input* width when
   ``training.diffusion.condition_on_input`` is true on a non-cold, non-latent
   diffusion arm, because the strategy concatenates the measurement onto the

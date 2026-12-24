@@ -3,7 +3,7 @@
 Arm 51 built ``FNOEPGSurrogate()`` with its default random weights, loaded nothing, and put its
 parameters in no optimiser: the "FNO-EPG" render was a frozen random network. The surrogate is
 now fitted to the analytic EPG across the ranges the render meets, written with its measured
-fidelity, loaded frozen, and ``use_fno_epg`` without weights raises.
+fidelity, loaded frozen, and ``enable_fno_epg`` without weights raises.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ from __future__ import annotations
 import pytest
 import torch
 
+from spectramr.config.schemas.training.disentangled import DisentangledConfigSchema
 from spectramr.infrastructure.physics.fno_epg import FNOEPGSurrogate
 from spectramr.infrastructure.physics.fno_epg_pretrain import (
     ECHO_TRAIN_LENGTH,
@@ -150,17 +151,15 @@ class TestSurrogateMatchesWhatTheRenderFeedsIt:
 
 class TestBuild:
     def test_an_arm_that_does_not_use_it_gets_none(self) -> None:
-        assert build_fno_epg_surrogate({}, torch.device("cpu")) is None
+        assert build_fno_epg_surrogate(DisentangledConfigSchema(), torch.device("cpu")) is None
 
     def test_use_fno_epg_without_weights_raises_instead_of_building_a_random_one(self) -> None:
         with pytest.raises(ValueError, match="pretrain_fno_epg"):
-            build_fno_epg_surrogate({"use_fno_epg": True}, torch.device("cpu"))
+            DisentangledConfigSchema(enable_fno_epg=True)
 
     def test_weights_for_an_arm_that_does_not_use_it_are_an_unread_knob(self, tmp_path) -> None:
-        with pytest.raises(ValueError, match="use_fno_epg"):
-            build_fno_epg_surrogate(
-                {"fno_epg_weights": str(tmp_path / "x.pt")}, torch.device("cpu")
-            )
+        with pytest.raises(ValueError, match="enable_fno_epg"):
+            DisentangledConfigSchema(fno_epg_weights=str(tmp_path / "x.pt"))
 
     def test_the_loaded_files_hash_is_logged(self, tmp_path, caplog) -> None:
         import hashlib
@@ -171,7 +170,8 @@ class TestBuild:
         save_fno_epg_surrogate(net, path, fidelity(net, data))
         with caplog.at_level(logging.INFO):
             build_fno_epg_surrogate(
-                {"use_fno_epg": True, "fno_epg_weights": str(path)}, torch.device("cpu")
+                DisentangledConfigSchema(enable_fno_epg=True, fno_epg_weights=str(path)),
+                torch.device("cpu"),
             )
         assert hashlib.sha256(path.read_bytes()).hexdigest() in caplog.text
 
@@ -180,6 +180,7 @@ class TestBuild:
         path = tmp_path / "w.pt"
         save_fno_epg_surrogate(net, path, fidelity(net, data))
         built = build_fno_epg_surrogate(
-            {"use_fno_epg": True, "fno_epg_weights": str(path)}, torch.device("cpu")
+            DisentangledConfigSchema(enable_fno_epg=True, fno_epg_weights=str(path)),
+            torch.device("cpu"),
         )
         assert built is not None and not any(p.requires_grad for p in built.parameters())

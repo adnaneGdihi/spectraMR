@@ -36,7 +36,7 @@ def _config():
             "optimization": {},
             "logging": {},
             "losses": {
-                "output_domain": "image",
+                "policy": {"output_domain": "image"},
                 "image_losses": [{"name": "l1", "weight": 1.0}],
             },
         }
@@ -64,8 +64,8 @@ def test_is_loss_configured_ignores_the_warmup_gate():
     # Declared with a non-zero static weight -> configured, whatever the step.
     assert is_loss_configured(table, "l1") is True
     # ...while the WEIGHT form still (correctly) defers it during warm-up.
-    assert computer._get_loss_weight("l1", 0, 0) == 0.0
-    assert computer._get_loss_weight("l1", 0, 2000) > 0.0
+    assert computer._get_loss_weight("l1", 0, iteration=0) == 0.0
+    assert computer._get_loss_weight("l1", 0, iteration=2000) > 0.0
 
     # Not declared anywhere -> not configured.
     assert is_loss_configured(table, "complex_l1") is False
@@ -90,7 +90,7 @@ def test_a_declared_but_disabled_loss_is_not_configured():
             "optimization": {},
             "logging": {},
             "losses": {
-                "output_domain": "image",
+                "policy": {"output_domain": "image"},
                 "image_losses": [{"name": "l1", "weight": 1.0, "enabled": False}],
             },
         }

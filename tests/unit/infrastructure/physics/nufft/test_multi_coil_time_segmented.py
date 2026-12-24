@@ -14,14 +14,12 @@ when ``torchkbnufft`` is unavailable. CPU-only, tiny tensors, fixed seed.
 
 from __future__ import annotations
 
-import pytest
 import torch
-
-pytest.importorskip("torchkbnufft")
 
 from spectramr.infrastructure.physics.nufft.multi_coil_time_segmented import (  # noqa: E402
     MultiCoilTimeSegmentedNUFFT,
 )
+from tests.utils.tkbn_oracle import needs_tkbn
 
 
 def _build():
@@ -36,6 +34,7 @@ def _build():
     return op, image, smaps, b0_map, trajectory, (B, C, K, H, W)
 
 
+@needs_tkbn
 def test_forward_shape_and_finite() -> None:
     op, image, smaps, b0_map, traj, (B, C, K, H, W) = _build()
     out = op.forward(
@@ -49,6 +48,7 @@ def test_forward_shape_and_finite() -> None:
     assert torch.isfinite(out).all()
 
 
+@needs_tkbn
 def test_adjoint_shape_and_finite() -> None:
     op, image, smaps, b0_map, traj, (B, C, K, H, W) = _build()
     kspace = torch.complex(torch.randn(B, C, K), torch.randn(B, C, K))
@@ -63,6 +63,7 @@ def test_adjoint_shape_and_finite() -> None:
     assert torch.isfinite(recon).all()
 
 
+@needs_tkbn
 def test_gradient_flows_through_forward() -> None:
     op, image, smaps, b0_map, traj, _ = _build()
     image = image.clone().requires_grad_(True)
@@ -78,6 +79,7 @@ def test_gradient_flows_through_forward() -> None:
     assert torch.isfinite(image.grad).all()
 
 
+@needs_tkbn
 def test_adjoint_dot_product_consistency() -> None:
     """Loose adjoint test: <A m, s> ~ <m, A^H s> (generous tolerance)."""
     op, image, smaps, b0_map, traj, (B, C, K, H, W) = _build()

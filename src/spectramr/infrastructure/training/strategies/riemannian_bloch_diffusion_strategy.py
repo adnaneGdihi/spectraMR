@@ -15,21 +15,22 @@ from typing import Any, ClassVar
 
 import torch
 
+from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.core.metrics.registry import MetricsRegistry
 from spectramr.infrastructure.physics.manifolds import BlochRelaxationManifold
 from spectramr.infrastructure.training.builders.environment import TrainingEnvironment
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
 from spectramr.infrastructure.training.strategies.riemannian_bloch_heldout import (
     HeldoutProtocol,
+    forward_draw,
     heldout_prediction,
 )
+from spectramr.infrastructure.training.strategies.rng_streams import validation_generator
 from spectramr.models.capabilities import StrategyCapabilities
 
 logger = logging.getLogger(__name__)
 
-#: Points per step above which an uncached Fisher metric stops being viable.
-#: ``metric_tensor`` without a cache loops in Python over every point, so a
-#: per-voxel reduction on a real patch is a hang, not a slow step.
+#: Points per step above which the exact Fisher metric is refused in favour of the cached grid.
 _UNCACHED_POINT_LIMIT = 4096
 
 
@@ -42,10 +43,26 @@ class RiemannianBlochDiffusionStrategy(BaseTrainingStrategy):
     ``diffusion_step`` (cohort review 2026-09-02, T0.8).
     """
 
+    validation_skips_input_preparation = (
+        "unconditional model: validation noises the held-out target maps"
+    )
+
+    inference_requires: ClassVar[str | None] = (
+        "Its generator is a score network on the Bloch manifold; validation is a held- "
+        "out denoising probe, not a reconstruction."
+    )
+
     #: Written by :meth:`validation_step`, which grades the held-out pass itself.
     capabilities: ClassVar[StrategyCapabilities] = StrategyCapabilities(
-        emitted_metrics=frozenset({"val_geodesic_qmap_error", "val_geodesic_qmap_error_noised"})
+        paradigm="riemannian_bloch_diffusion",
+        emitted_metrics=frozenset({"val_geodesic_qmap_error", "val_geodesic_qmap_error_noised"}),
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
     )
+
+    #: The objective is the Fisher-metric tangent-score residual, which no registered loss
+    #: computes; no declared loss is inline and none is folded.
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset()
+    folds_image_losses: ClassVar[bool | None] = False
 
     def __init__(self, env: TrainingEnvironment, **kwargs: Any) -> None:
         super().__init__(env=env, **kwargs)
@@ -119,9 +136,8 @@ class RiemannianBlochDiffusionStrategy(BaseTrainingStrategy):
         if self.manifold.cache_resolution <= 0 and n_points > _UNCACHED_POINT_LIMIT:
             raise ValueError(
                 f"{n_points} manifold points per step with the Fisher-metric "
-                f"cache disabled. BlochRelaxationManifold.metric_tensor falls "
-                f"back to a Python loop over every point, so this would not "
-                f"finish. Set training.riemannian_bloch_diffusion."
+                f"cache disabled; the exact metric is limited to "
+                f"{_UNCACHED_POINT_LIMIT} points per step. Set training.riemannian_bloch_diffusion."
                 f"metric_cache_resolution (32 is the corpus value) to use the "
                 f"interpolated grid, or reduce data.batch_size / patch_size."
             )
@@ -192,11 +208,7 @@ class RiemannianBlochDiffusionStrategy(BaseTrainingStrategy):
         b = theta0.shape[0]
         device = theta0.device
         t = torch.rand(b, device=device) * (self.t_max - self.t_min) + self.t_min
-        # Riemannian forward step: sample a tangent perturbation in the
-        # tangent space at θ_0, advance by exp_map.
-        v = torch.randn_like(theta0) * t.unsqueeze(-1).sqrt()
-        v = self.manifold.project_tangent(theta0, v)
-        theta_t = self.manifold.exp_map(theta0, v, n_steps=4)
+        theta_t = forward_draw(self.manifold, theta0, t.unsqueeze(-1), torch.randn_like(theta0))
         # Heat-kernel approximation: ∇_θ_t log p_{t|0} ≈ -log_map(θ_t, θ_0) / t.
         target_tangent = -self.manifold.log_map(theta_t, theta0) / t.unsqueeze(-1)
         self._declare_model_input({"theta_t": theta_t, "t": t}, extra={"model_input_key": "theta_t"})
@@ -236,8 +248,7 @@ class RiemannianBlochDiffusionStrategy(BaseTrainingStrategy):
             self._qmap_metric = MetricsRegistry.get("geodesic_qmap_error", manifold=self.manifold)
         maps = target_batch.to(self.device, non_blocking=True)
         self._to_manifold_points(maps)  # shape contract + uncached-metric guard
-        gen = torch.Generator(device=maps.device)
-        gen.manual_seed(int(self.config.run.seed) * 100003 + int(kwargs.get("batch_idx", 0)))
+        gen = validation_generator("riemannian_bloch", int(kwargs.get("batch_idx", 0)), maps.device)
         model = self.generator_model
         was_training = model.training
         model.eval()

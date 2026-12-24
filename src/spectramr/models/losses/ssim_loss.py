@@ -19,6 +19,7 @@ import torch
 import torch.nn.functional as F
 
 from spectramr.core.metrics.evaluation_metrics import compute_ssim_map, gaussian_kernel
+from spectramr.core.volume_layout import fold_depth_into_batch, mean_over_depth
 from spectramr.models.losses.metrics_aware_loss import MetricsAwareLossMixin
 from spectramr.models.losses.registry import register_loss
 
@@ -44,7 +45,7 @@ def _resolve_twin(
     return twin if twin is not None else default
 
 
-@register_loss(name="ssim", aliases=["SSIMLoss"], domain="image")
+@register_loss(name="ssim", domain="image")
 class SSIMLoss(MetricsAwareLossMixin, BaseLoss):
     """Structural Similarity Index Measure (SSIM) loss with optional metrics.
 
@@ -67,8 +68,7 @@ class SSIMLoss(MetricsAwareLossMixin, BaseLoss):
         auto_range: bool = True,
         compute_metrics: bool = False,
     ) -> None:
-        """__init__.
-
+        """
         Args:
             window_size (int): Gaussian window side (odd).
             sigma (float | None): Gaussian window standard deviation (1.5).
@@ -110,12 +110,6 @@ class SSIMLoss(MetricsAwareLossMixin, BaseLoss):
 
     def _validate_ssim_inputs(self, img1: torch.Tensor, img2: torch.Tensor) -> None:
         # Basic checks from BaseLoss (shape/device equality)
-        """_validate_ssim_inputs.
-
-        Args:
-            img1 (torch.Tensor): Description.
-            img2 (torch.Tensor): Description.
-        """
         super()._validate_inputs(img1, img2)
         # Additional SSIM-specific constraints
         if img1.ndim < 3 or img2.ndim < 3:
@@ -143,10 +137,6 @@ class SSIMLoss(MetricsAwareLossMixin, BaseLoss):
         ``C = (k * data_range) ** 2``, which broadcasts a 0-dim tensor
         exactly like the former Python float.
 
-        Args:
-            img1 (torch.Tensor): Description.
-            img2 (torch.Tensor): Description.
-            override (Optional[float]): Description.
         Returns:
             float | torch.Tensor: Scalar range (0-dim tensor when auto).
         """
@@ -175,25 +165,9 @@ class SSIMLoss(MetricsAwareLossMixin, BaseLoss):
         img2: torch.Tensor,
         data_range: float | None = None,
     ) -> float | torch.Tensor:
-        """resolve_data_range.
-
-        Args:
-            img1 (torch.Tensor): Description.
-            img2 (torch.Tensor): Description.
-            data_range (Optional[float]): Description.
-        Returns:
-            float | torch.Tensor: Description.
-        """
         return self._resolve_data_range(img1, img2, data_range)
 
     def _get_window(self, img: torch.Tensor) -> torch.Tensor:
-        """_get_window.
-
-        Args:
-            img (torch.Tensor): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         window = self.window
         if window.device != img.device or window.dtype != img.dtype:
             window = window.to(device=img.device, dtype=img.dtype)
@@ -213,15 +187,6 @@ class SSIMLoss(MetricsAwareLossMixin, BaseLoss):
         img2: torch.Tensor,
         data_range: float | None = None,
     ) -> torch.Tensor:
-        """compute_ssim.
-
-        Args:
-            img1 (torch.Tensor): Description.
-            img2 (torch.Tensor): Description.
-            data_range (Optional[float]): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         self._validate_ssim_inputs(img1, img2)
         resolved_range = self._resolve_data_range(img1, img2, data_range)
         return self.compute_ssim_with_resolved_range(
@@ -236,25 +201,16 @@ class SSIMLoss(MetricsAwareLossMixin, BaseLoss):
         img2: torch.Tensor,
         data_range: float | torch.Tensor,
     ) -> torch.Tensor:
-        """compute_ssim_with_resolved_range.
-
+        """
         Args:
-            img1 (torch.Tensor): Description.
-            img2 (torch.Tensor): Description.
             data_range (float | torch.Tensor): Scalar range; a 0-dim tensor
                 stays on-device (no GPU sync).
-        Returns:
-            torch.Tensor: Description.
         """
         self._validate_ssim_inputs(img1, img2)
 
-        # Handle 5D tensors by flattening batch and depth
-        original_shape = img1.shape
-        if img1.ndim == 5:
-            B, C, D, H, W = img1.shape
-            img1 = img1.permute(0, 2, 1, 3, 4).reshape(B * D, C, H, W)
-            img2 = img2.permute(0, 2, 1, 3, 4).reshape(B * D, C, H, W)
-        elif img1.ndim == 3:
+        # A volume is scored slice-wise in the package layout (depth last).
+        (img1, img2), depth = fold_depth_into_batch(img1, img2)
+        if img1.ndim == 3:
             img1 = img1.unsqueeze(0)
             img2 = img2.unsqueeze(0)
 
@@ -263,7 +219,6 @@ class SSIMLoss(MetricsAwareLossMixin, BaseLoss):
             img1,
             img2,
             window,
-            self.window_size,
             data_range,  # type: ignore[arg-type]  # a 0-dim tensor range broadcasts in C1/C2
             self.K1,
             self.K2,
@@ -272,11 +227,7 @@ class SSIMLoss(MetricsAwareLossMixin, BaseLoss):
         # Average over spatial dimensions
         ssim_val = ssim_map.mean(dim=(-2, -1))
 
-        # Restore original batch structure if needed
-        if len(original_shape) == 5:
-            B, C, D, H, W = original_shape
-            # ssim_val is [B*D, C]
-            ssim_val = ssim_val.view(B, D, C).mean(dim=1)  # Average over depth
+        ssim_val = mean_over_depth(ssim_val, depth)  # [B * D, C] -> [B, C]
 
         return ssim_val.mean(dim=-1)  # Average over channels
 
@@ -286,15 +237,6 @@ class SSIMLoss(MetricsAwareLossMixin, BaseLoss):
         target: torch.Tensor,
         data_range: float | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, dict[str, float]]:
-        """forward.
-
-        Args:
-            pred (torch.Tensor): Description.
-            target (torch.Tensor): Description.
-            data_range (Optional[float]): Description.
-        Returns:
-            torch.Tensor | tuple[torch.Tensor, dict[str, float]]: Description.
-        """
         self.window = self.window.to(pred.device)
         # SSIM is image-space only; convert complex inputs to magnitude
         pred = self._to_real(pred)
@@ -336,7 +278,7 @@ class SSIMLoss(MetricsAwareLossMixin, BaseLoss):
         }
 
 
-@register_loss(name="ms_ssim", aliases=["MSSSIMLoss", "ms-ssim"])
+@register_loss(name="ms_ssim")
 class MSSSIMLoss(BaseLoss):
     """Multi-Scale Structural Similarity Index Measure (MS-SSIM) loss.
     Mathematical Formulation:
@@ -359,8 +301,7 @@ class MSSSIMLoss(BaseLoss):
         reduction: str = "mean",
         auto_range: bool = True,
     ) -> None:
-        """__init__.
-
+        """
         Args:
             window_size (int | None): Gaussian window side (odd, default 11).
             sigma (float | None): Gaussian window standard deviation (default 1.5).
@@ -412,15 +353,6 @@ class MSSSIMLoss(BaseLoss):
         target: torch.Tensor,
         data_range: float | None = None,
     ) -> torch.Tensor:
-        """forward.
-
-        Args:
-            pred (torch.Tensor): Description.
-            target (torch.Tensor): Description.
-            data_range (Optional[float]): Description.
-        Returns:
-            torch.Tensor: Description.
-        """
         if pred.ndim < 3 or target.ndim < 3:
             raise ValueError("Input images must have at least 3 dimensions [C, H, W]")
         if pred.shape != target.shape:
@@ -432,13 +364,9 @@ class MSSSIMLoss(BaseLoss):
             data_range,
         )
 
-        # Handle 5D tensors by flattening batch and depth
-        original_shape = pred.shape
-        if pred.ndim == 5:
-            B, C, D, H, W = pred.shape
-            current_img1 = pred.permute(0, 2, 1, 3, 4).reshape(B * D, C, H, W)
-            current_img2 = target.permute(0, 2, 1, 3, 4).reshape(B * D, C, H, W)
-        elif pred.ndim == 3:
+        # A volume is scored slice-wise in the package layout (depth last).
+        (pred, target), depth = fold_depth_into_batch(pred, target)
+        if pred.ndim == 3:
             current_img1 = pred.unsqueeze(0)
             current_img2 = target.unsqueeze(0)
         else:
@@ -475,11 +403,7 @@ class MSSSIMLoss(BaseLoss):
         weighted = torch.pow(ssim_stack, weight_tensor)
         ms_ssim = torch.prod(weighted, dim=0)
 
-        # Restore original batch structure if needed
-        if len(original_shape) == 5:
-            B, C, D, H, W = original_shape
-            # ms_ssim is [B*D]
-            ms_ssim = ms_ssim.view(B, D).mean(dim=1)  # Average over depth
+        ms_ssim = mean_over_depth(ms_ssim, depth)  # [B * D] -> [B]
 
         loss_per_image = 1.0 - ms_ssim
         return self._apply_reduction(loss_per_image)

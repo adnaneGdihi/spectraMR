@@ -1,0 +1,11 @@
+# depth-second reads of a 5-D batch (shape[2], size(2), dim=2, or D from a 5-tuple shape); counts may only fall
+src/spectramr/infrastructure/physics/fft_ops.py  # 1 sites
+src/spectramr/infrastructure/physics/motion_simulation.py  # 1 sites
+src/spectramr/infrastructure/physics/unwarp.py  # 1 sites
+src/spectramr/infrastructure/training/strategies/guided_sr_strategy.py  # 3 sites
+src/spectramr/infrastructure/training/strategies/padnet_strategy.py  # 1 sites
+src/spectramr/infrastructure/training/strategies/quality_matching_strategy.py  # 1 sites
+src/spectramr/infrastructure/training/strategies/slice_to_volume_strategy.py  # 2 sites
+src/spectramr/models/blocks/structure_tensor_attention.py  # 1 sites
+src/spectramr/models/generators/geo_mamba_unet.py  # 2 sites
+src/spectramr/models/inr/local_inr.py  # 1 sites

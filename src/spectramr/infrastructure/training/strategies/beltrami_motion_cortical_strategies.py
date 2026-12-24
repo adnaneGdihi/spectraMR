@@ -28,6 +28,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from spectramr.config.schemas.enums import LifecycleStage
+from spectramr.data.batch_types import read_batch_field
 from spectramr.infrastructure.distributed.owned_modules import OWNED_MODULE
 from spectramr.infrastructure.physics.conformal_geometry import (
     LinearBeltramiSolver,
@@ -35,6 +37,19 @@ from spectramr.infrastructure.physics.conformal_geometry import (
 )
 from spectramr.infrastructure.training.builders.environment import TrainingEnvironment
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.cortical_conformal_recon_steps import (
+    cortical_conformal_losses,
+)
+from spectramr.infrastructure.training.strategies.cortical_flatten import (
+    flatten_pair_to_disk,
+)
+from spectramr.infrastructure.training.strategies.loss_folding import (
+    declared_loss_weights,
+)
+from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
+    validation_prepared_input,
+)
+from spectramr.models.capabilities import StrategyCapabilities
 
 
 def _warp_with_phi(image: torch.Tensor, phi: torch.Tensor) -> torch.Tensor:
@@ -50,6 +65,7 @@ def _warp_with_phi(image: torch.Tensor, phi: torch.Tensor) -> torch.Tensor:
     return F.grid_sample(image, grid, mode="bilinear", padding_mode="border", align_corners=True)
 
 
+
 class BeltramiMotionCorrectionStrategy(BaseTrainingStrategy):
     """Motion correction with a Beltrami-parameterised displacement.
 
@@ -59,6 +75,16 @@ class BeltramiMotionCorrectionStrategy(BaseTrainingStrategy):
     recovers :math:`\\varphi(z)`, which warps the moving image to a
     fixed reference for the data-consistency residual.
     """
+
+    capabilities = StrategyCapabilities(
+        paradigm="beltrami_motion_correction",
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
+    )
+
+    inference_requires: ClassVar[str | None] = (
+        "Its correction comes from the strategy-owned Beltrami head and solver, which "
+        "infer does not load."
+    )
 
     # Computes its own objective and reads no `losses:` block, so an empty builder stack
     # is the design (LossBuilder.validate) and any declared image loss is a decoy.
@@ -98,6 +124,17 @@ class BeltramiMotionCorrectionStrategy(BaseTrainingStrategy):
             if new_params:
                 opt.add_param_group({"params": new_params})
 
+    def _warp_to_fixed(
+        self, input_batch: torch.Tensor, target_batch: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        gs = self.grid_size
+        moving = F.interpolate(input_batch, size=(gs, gs), mode="bilinear", align_corners=False)
+        fixed = F.interpolate(target_batch, size=(gs, gs), mode="bilinear", align_corners=False)
+        raw = self.call_owned("mu_head", moving)
+        mu = enforce_beltrami_constraint(torch.complex(raw[:, 0], raw[:, 1]), k_max=self.k_max)
+        phi = self.solver(mu).phi
+        return _warp_with_phi(moving, phi), fixed, mu, phi
+
     def _compute_losses_impl(
         self,
         input_batch: torch.Tensor,
@@ -106,13 +143,7 @@ class BeltramiMotionCorrectionStrategy(BaseTrainingStrategy):
         **kwargs: Any,
     ) -> dict[str, torch.Tensor]:
         del epoch
-        gs = self.grid_size
-        moving = F.interpolate(input_batch, size=(gs, gs), mode="bilinear", align_corners=False)
-        fixed = F.interpolate(target_batch, size=(gs, gs), mode="bilinear", align_corners=False)
-        raw = self.call_owned("mu_head", moving)
-        mu = enforce_beltrami_constraint(torch.complex(raw[:, 0], raw[:, 1]), k_max=self.k_max)
-        phi = self.solver(mu).phi
-        warped = _warp_with_phi(moving, phi)
+        warped, fixed, mu, _ = self._warp_to_fixed(input_batch, target_batch)
         residual = F.l1_loss(warped, fixed)
         smooth = (mu.diff(dim=-1).abs().pow(2).mean() + mu.diff(dim=-2).abs().pow(2).mean()) * 0.5
         total = residual + self.lambda_smooth * smooth
@@ -122,6 +153,28 @@ class BeltramiMotionCorrectionStrategy(BaseTrainingStrategy):
             "beltrami_smoothness": smooth.detach(),
         }
 
+    @torch.no_grad()
+    def validation_step(
+        self, input_batch: torch.Tensor, target_batch: torch.Tensor, **kwargs: Any
+    ) -> dict[str, Any]:
+        """Grade the mu_head-corrected moving image against the fixed one, as training does."""
+        del kwargs
+        input_batch = validation_prepared_input(self, input_batch.to(self.device, non_blocking=True))
+        target_batch = target_batch.to(self.device, non_blocking=True)
+        warped, fixed, _, phi = self._warp_to_fixed(input_batch, target_batch)
+        # Image metrics at the arm's resolution: the grid-learned field warps the full-size image.
+        field = F.interpolate(
+            torch.stack([phi.real, phi.imag], dim=1),
+            size=input_batch.shape[-2:],
+            mode="bilinear",
+            align_corners=True,
+        )
+        warped_full = _warp_with_phi(input_batch, torch.complex(field[:, 0], field[:, 1]))
+        computer = self._get_validation_metrics_computer(self.config)
+        metrics = {f"val_{name}": value for name, value in computer.compute(warped_full, target_batch).items()}
+        metrics["val_beltrami_motion_residual"] = F.l1_loss(warped, fixed)
+        return metrics
+
 
 class CorticalConformalReconStrategy(BaseTrainingStrategy):
     """Reconstruction in conformally-flattened cortical coordinates.
@@ -130,26 +183,56 @@ class CorticalConformalReconStrategy(BaseTrainingStrategy):
     and its inverse are precomputed offline per subject (cf. the
     Gu et al. uniformisation pipeline) and shipped to this strategy
     as ``batch['cortex_flatten_grid']``. When absent the strategy
-    runs on whatever sampling the dataloader provides, exercising
-    only the conformal-curvature consistency loss as an additional
-    regulariser.
+    raises.
     """
+
+    capabilities = StrategyCapabilities(
+        paradigm="cortical_conformal_recon",
+        lifecycle_stage=LifecycleStage.OBJECTIVE,
+    )
+
+    #: Validation is one ``generator(x)`` forward graded as an image, which this family runs.
+    inference_family: ClassVar[str | None] = "reconstruction"
 
     # parallel_compat: Builds no parameters (the old note described the Beltrami mu_head); the
     # generator runs only through its wrapped forward.
     parallel_compat = frozenset({"replicated"})
 
+    #: The L1 fidelity is inline; every other declared image loss folds onto (recon, target).
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset({"l1"})
+    folds_image_losses: ClassVar[bool | None] = True
+    empty_loss_stack_is_design: ClassVar[bool] = True
+
     def __init__(self, env: TrainingEnvironment, **kwargs: Any) -> None:
         super().__init__(env=env, **kwargs)
+        self._declared_weights = declared_loss_weights(self.config)
+        weight = self._declared_weights.get("l1")
+        if weight is None:
+            raise ValueError(
+                f"{type(self).__name__} computes an inline L1 term whose weight lives on "
+                "losses.image_losses: declare `- {name: l1, weight: <w>}`."
+            )
+        self.lambda_l1 = float(weight)
         cfg = getattr(self.config.training, "cortical_conformal_recon", None)
         self.lambda_curv = float(getattr(cfg, "lambda_curvature", 0.1)) if cfg else 0.1
 
-    @staticmethod
-    def _disk_laplacian(x: torch.Tensor) -> torch.Tensor:
-        # 5-point Laplacian on the canonical disk grid.
-        kernel = x.new_tensor([[0, 1, 0], [1, -4, 1], [0, 1, 0]])
-        kernel = kernel.view(1, 1, 3, 3).expand(x.shape[1], 1, 3, 3)
-        return F.conv2d(x, kernel, padding=1, groups=x.shape[1])
+    @torch.no_grad()
+    def validation_step(
+        self,
+        input_batch: torch.Tensor,
+        target_batch: torch.Tensor,
+        *,
+        batch_data: Any = None,
+        **kwargs: Any,
+    ) -> dict[str, float]:
+        """Grade in the flattened coordinates training reconstructs in."""
+        x_disk, y_disk = flatten_pair_to_disk(
+            input_batch.to(self.device, non_blocking=True),
+            target_batch.to(self.device, non_blocking=True),
+            read_batch_field(batch_data, "cortex_flatten_grid"),
+            type(self).__name__,
+        )
+        return super().validation_step(x_disk, y_disk, **kwargs)
 
     def _compute_losses_impl(
         self,
@@ -158,50 +241,7 @@ class CorticalConformalReconStrategy(BaseTrainingStrategy):
         epoch: int,
         **kwargs: Any,
     ) -> dict[str, torch.Tensor]:
-        del epoch
-        batch = kwargs.get("batch", {})
-        grid = batch.get("cortex_flatten_grid")
-        if isinstance(grid, torch.Tensor):
-            grid = grid.to(input_batch.device)
-            x_disk = F.grid_sample(
-                input_batch,
-                grid,
-                mode="bilinear",
-                padding_mode="zeros",
-                align_corners=True,
-            )
-            y_disk = F.grid_sample(
-                target_batch,
-                grid,
-                mode="bilinear",
-                padding_mode="zeros",
-                align_corners=True,
-            )
-        else:
-            x_disk, y_disk = input_batch, target_batch
-
-        recon = self.generator_model(x_disk)
-        recon_loss = F.l1_loss(recon, y_disk)
-        u = batch.get("conformal_factor")
-        if isinstance(u, torch.Tensor):
-            u = u.to(input_batch.device)
-            curv_residual = (
-                (self._disk_laplacian(recon) - torch.exp(-2.0 * u) * self._disk_laplacian(y_disk))
-                .pow(2)
-                .mean()
-            )
-        else:
-            # Without u we still penalise differential disagreement of
-            # the Laplacian — a weaker but still useful prior.
-            curv_residual = (
-                (self._disk_laplacian(recon) - self._disk_laplacian(y_disk)).pow(2).mean()
-            )
-        total = recon_loss + self.lambda_curv * curv_residual
-        return {
-            "g_total_loss": total,
-            "cortical_recon": recon_loss.detach(),
-            "cortical_conformal_curvature": curv_residual.detach(),
-        }
+        return cortical_conformal_losses(self, input_batch, target_batch, epoch, **kwargs)
 
 
 __all__ = [

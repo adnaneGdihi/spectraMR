@@ -55,13 +55,6 @@ class SignalEncoder(nn.Module):
         latent_dim: int = 32,
         hidden_dims: tuple[int, ...] = (256, 128, 64),
     ) -> None:
-        """__init__.
-
-        Args:
-            signal_length (int): Description.
-            latent_dim (int): Description.
-            hidden_dims (tuple[int, ...]): Description.
-        """
         super().__init__()
 
         layers = []
@@ -93,20 +86,7 @@ class SignalEncoder(nn.Module):
             signal: MRF signal (batch, signal_length, 2)
 
         Returns:
-            (z, mu, logvar)
-
-        forward method for SignalEncoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            signal (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor, torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            (z, mu, logvar)"""
         # Flatten signal
         x = signal.reshape(signal.shape[0], -1)
 
@@ -140,13 +120,6 @@ class SignalDecoder(nn.Module):
         signal_length: int = 1000,
         hidden_dims: tuple[int, ...] = (64, 128, 256),
     ) -> None:
-        """__init__.
-
-        Args:
-            latent_dim (int): Description.
-            signal_length (int): Description.
-            hidden_dims (tuple[int, ...]): Description.
-        """
         super().__init__()
         self.signal_length = signal_length
 
@@ -174,20 +147,7 @@ class SignalDecoder(nn.Module):
             z: Latent vector (batch, latent_dim)
 
         Returns:
-            Signal (batch, signal_length, 2)
-
-        forward method for SignalDecoder.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            z (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Signal (batch, signal_length, 2)"""
         x = self.decoder(z)
         return x.reshape(x.shape[0], self.signal_length, 2)
 
@@ -207,13 +167,6 @@ class ParameterMapper(nn.Module):
         num_params: int = 2,
         hidden_dims: tuple[int, ...] = (64, 32),
     ) -> None:
-        """__init__.
-
-        Args:
-            latent_dim (int): Description.
-            num_params (int): Description.
-            hidden_dims (tuple[int, ...]): Description.
-        """
         super().__init__()
 
         layers = []
@@ -242,20 +195,7 @@ class ParameterMapper(nn.Module):
             z: Latent vector (batch, latent_dim)
 
         Returns:
-            Parameters (batch, num_params) in ms
-
-        forward method for ParameterMapper.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            z (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Parameters (batch, num_params) in ms"""
         params = self.mapper(z)
         # Ensure positive and scale appropriately
         # T1 typically 100-3000ms, T2 typically 10-500ms
@@ -281,13 +221,6 @@ class GenMRF(nn.Module):
         latent_dim: int = 32,
         num_params: int = 2,
     ) -> None:
-        """__init__.
-
-        Args:
-            signal_length (int): Description.
-            latent_dim (int): Description.
-            num_params (int): Description.
-        """
         super().__init__()
 
         self.encoder = SignalEncoder(signal_length, latent_dim)
@@ -304,20 +237,7 @@ class GenMRF(nn.Module):
             signal: Input MRF signal (batch, signal_length, 2)
 
         Returns:
-            (params, recon_signal, mu, logvar)
-
-        forward method for GenMRF.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            signal (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            (params, recon_signal, mu, logvar)"""
         # Encode
         z, mu, logvar = self.encoder(signal)
 

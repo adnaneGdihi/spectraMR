@@ -135,6 +135,7 @@ def test_diffusion_is_an_owned_module_with_an_unchanged_checkpoint_key(monkeypat
         _built_via_init,
     )
 
+    monkeypatch.setattr(SpinSDEStrategy, "_refuse_untrainable_sde", lambda self: None)
     s = _built_via_init(monkeypatch, SpinSDEStrategy)
     assert s.owned_modules()["diffusion"].value is s.diffusion
     assert sorted(s.strategy_state_dict()["params"]) == ["_log_sigmas", "diffusion"]
@@ -158,6 +159,41 @@ def test_diffusion_is_an_owned_module_with_an_unchanged_checkpoint_key(monkeypat
         "M0_map": torch.ones(shape),
         "multi_contrast_signal": torch.rand(1, 2, 4, 4),
     }
+    s.lambda_consistency = 0.0  # consistency with lambda > 0 raises: see the excitation test
     s._compute_losses_impl(x, x, 0, batch=batch)["loss_total"].backward()
     assert sorted(calls) == ["_log_sigmas", "diffusion"]  # one DDP forward each per step
     assert s.diffusion.grad is not None
+
+
+def _stub_parent(monkeypatch, cls_path: str) -> None:
+    import importlib
+
+    mod, name = cls_path.rsplit(".", 1)
+    parent = getattr(importlib.import_module(mod), name)
+    monkeypatch.setattr(parent, "_compute_losses_impl", lambda self, **kw: {"loss_total": torch.zeros(())})
+
+
+def test_spin_sde_prior_only_when_consistency_is_off(monkeypatch) -> None:
+    _stub_parent(
+        monkeypatch,
+        "spectramr.infrastructure.training.strategies.multi_param_mapping_strategy.OneShotMultiParameterStrategy",
+    )
+    s = object.__new__(SpinSDEStrategy)
+    s.lambda_consistency = 0.0
+    s.lambda_diffusion_prior = 1.0
+    s.call_owned = lambda name: torch.tensor(2.0)  # type: ignore[method-assign]
+    x = torch.zeros(1, 1, 4, 4)
+    out = s._compute_losses_impl(x, x, 0, batch={"input": x})
+    assert float(out["loss_total"]) == 4.0
+
+
+def test_spin_sde_refuses_at_construction_naming_the_missing_excitation(monkeypatch) -> None:
+    """Item 28: no arm can train the SDE at any lambda, so building the strategy raises."""
+    from spectramr.domain.exceptions import ConfigurationError
+    from tests.unit.infrastructure.training.strategies.test_multi_param_mapping_strategy import (
+        _built_via_init,
+    )
+
+    with pytest.raises(ConfigurationError, match="excitation") as exc:
+        _built_via_init(monkeypatch, SpinSDEStrategy)
+    assert "lambda_consistency: 0.0" not in str(exc.value)

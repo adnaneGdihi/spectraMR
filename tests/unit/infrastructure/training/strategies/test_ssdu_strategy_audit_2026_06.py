@@ -32,26 +32,27 @@ def test_split_acquired_mask_disjoint_and_complete() -> None:
 
 
 def test_multi_mask_loss_accepts_theta_masks_list() -> None:
-    """The strategy now supplies context['theta_masks']; the loss must consume
-    a list with a single prediction (the previously-crashing path)."""
+    # Pinned the single-prediction path before S2; the list now pairs with one prediction each.
     from spectramr.models.losses.ssdu_loss import MultiMaskSSDULoss
 
     loss = MultiMaskSSDULoss()
-    pred = torch.rand(1, 1, 8, 8)
+    pred = torch.rand(2, 1, 1, 8, 8)
     target_kspace = torch.randn(1, 1, 8, 8, dtype=torch.complex64)
     theta_masks = [torch.ones(1, 1, 8, 8), torch.ones(1, 1, 8, 8)]
     out = loss(
         pred,
-        torch.zeros_like(pred),
+        torch.zeros_like(pred[0]),
         context={"target_kspace": target_kspace, "theta_masks": theta_masks},
     )
     assert torch.isfinite(out).all()
 
 
 def test_strategy_wires_num_masks_and_theta_masks() -> None:
-    src = inspect.getsource(SSDUReconstructionStrategy)
-    # num_masks now drives a split loop and feeds the theta_masks context key.
-    assert "range(max(1, self.num_masks))" in src
+    from spectramr.infrastructure.training.strategies import ssdu_objective
+
+    src = inspect.getsource(SSDUReconstructionStrategy) + inspect.getsource(ssdu_objective)
+    # num_masks sets the number of splits (S2: one forward each) and feeds theta_masks.
+    assert "num_splits=max(1, strategy.num_masks)" in src
     assert '"theta_masks": theta_masks' in src
     # Typed config read (not getattr-with-default).
     assert "int(cfg.num_masks)" in src

@@ -1,17 +1,22 @@
 """Validation configuration schema."""
 
+import math
+from itertools import pairwise
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from .enums import SelectionRule
+from .data.loader import DEFAULT_DEVICE_PREFETCH, validate_device_prefetch
+from .enums import SelectionRule, TwinSeverityAxis
+from .held_out import HeldOutTwinConfigSchema
 from .renames import (
     RENAMES,
-    fold_renamed_keys,
     folded_input_keys,
     folded_input_paths,
     reject_renamed_keys,
 )
+from .residual_sampling import ResidualSamplingConfigSchema
+from .sampler_sweep import SamplerSweepConfigSchema
 
 __all__ = [
     "HallucinationTestConfig",
@@ -34,12 +39,10 @@ _VAL_SUBBLOCK = ConfigDict(extra="forbid", frozen=True)
 
 
 class HallucinationTestConfig(BaseModel):
-    """Hallucination test stub (CLAUDE.md #10 — clinical defensibility).
+    """Hallucination test: insert N features into the target and score how many survive.
 
-    Used by the cold-diffusion locus-ablation campaign and any other
-    image-prior paradigm that risks hallucinated structure. The
-    feature-insertion sweep adds N synthetic features to the input
-    and checks whether the reconstruction faithfully preserves them.
+    Only diffusion validation with an acceleration cascade computes it; the audit
+    (``hallucination_test_has_a_reader``) rejects an enabled one anywhere else.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -152,29 +155,48 @@ class ValidationLoaderConfigSchema(BaseModel):
         description="Number of validation samples (None = all).",
     )
     num_workers: int = Field(
-        default=0,
+        default=1,
         ge=0,
         description=(
-            "Worker processes for the VALIDATION loader only; training keeps its "
-            "own `data.loader.num_workers` fan-out. The default 0 (load in the "
-            "main process) is not a placeholder -- it is the fix for a "
-            "cohort-wide cgroup host-RAM oom_kill at the first validation "
-            "(2026-07). Where a validation sample is a whole-volume decode "
-            "(~226 MB), N workers decode N SEPARATE volumes in parallel at "
-            "spawn time, on top of the still-resident persistent TRAIN workers, "
-            "so peak host RAM jumps by N whole volumes before a single metric is "
-            "written. `num_batches` caps the loop, not this spawn-time fan-out, "
-            "which is why capping it did not help. Raising this is only safe "
-            "where validation samples do NOT share an expensive decode (e.g. "
-            "`npy_slice`, whose samples are already independent 2-D files); the "
-            "loader builder RAISES rather than risking the oom_kill when it is "
-            "nonzero on a volume-backed validation set."
+            "Loader threads of the VALIDATION loader; training keeps its own "
+            "`data.loader.num_workers`. The default 1 decodes the next batches in the "
+            "background while the current one is scored, without the GIL. Each "
+            "further thread can hold one more decoded volume (whole volumes run to "
+            "~226 MB), so raise it with the job's memory in mind. 0 decodes on the training thread, which "
+            "leaves the GPU idle for the length of every read."
         ),
     )
     shuffle: bool = Field(
         default=False,
         description="Randomly shuffle validation data during evaluation.",
     )
+    shard_across_ranks: bool = Field(
+        default=True,
+        description=(
+            "Under data-parallel training, split the validation set across ranks "
+            "(each rank scores 1/N of it). False keeps it whole: every rank scores "
+            "the same batches a single-GPU run would, so a multi-GPU arm is selected "
+            "on the same slices as its single-GPU siblings, at single-GPU validation "
+            "cost. The per-R cascading CSV is written from rank 0 only, so with "
+            "sharding it covers rank 0's share. Refused under FSDP and ZeRO-3, whose "
+            "forward is a collective: declare false there."
+        ),
+    )
+    device_prefetch: int = Field(
+        default=DEFAULT_DEVICE_PREFETCH,
+        description=(
+            "Validation (and infer) batches whose host-to-device copy is issued ahead of the "
+            "scoring step on a side CUDA stream (default 2); device memory grows by that many "
+            "batches. 0 copies each batch on the compute stream as it is drawn. Left unset on "
+            "a CPU or other non-CUDA device it resolves to 0 and is logged; a value > 0 set "
+            "there raises."
+        ),
+    )
+
+    @field_validator("device_prefetch", mode="before")
+    @classmethod
+    def _check_device_prefetch(cls, value: object) -> int:
+        return validate_device_prefetch(value)
 
 
 class RecorruptedInferenceConfigSchema(BaseModel):
@@ -225,6 +247,60 @@ class RecorruptedInferenceConfigSchema(BaseModel):
         return self
 
 
+class DivergenceProjectionConfigSchema(BaseModel):
+    """``validation.scoring.divergence_projection``: score the velocity volume after a soft Leray projection.
+
+    Read by ``PhaseContrastReconStrategy``, which hands each assembled subject volume to
+    ``infrastructure/physics/leray_projection.py`` and publishes the volume metrics of the
+    projected field beside the primary ones under a ``_div_projected`` suffix. Training and
+    the primary numbers are unchanged.
+    """
+
+    model_config = _VAL_SUBBLOCK
+
+    weight_mm2: float = Field(
+        gt=0.0,
+        description=(
+            "lambda in `argmin lambda*||div v||^2 + ||v - v0||^2`, in mm^2 (the divergence is "
+            "per mm). Small keeps the measured field; larger approaches the exact Leray projection at O(sqrt(weight)) solver steps, and a weight needing more than 2000 steps raises."
+        ),
+    )
+
+
+class TestTimeOptimizationConfigSchema(BaseModel):
+    """``validation.scoring.test_time_optimization``: refine the model's tissue maps, then score.
+
+    Read by ``ModelValidationMixin`` through ``mixins/test_time_refinement.py``: the network runs
+    once, its log-space maps take ``steps`` plain-SGD steps on ``weight * data term + anchor`` and
+    the image they render is scored. Scoring time only; ``infer`` refuses it (the estimator needs
+    the validation batch's measurement). Mutually exclusive with ``recorrupted_inference``.
+    """
+
+    __test__ = False
+
+    model_config = _VAL_SUBBLOCK
+
+    objective: Literal["bloch_signal"] = Field(
+        description=(
+            "Registered tto objective (`infrastructure/optimization/tto/objectives.py`); "
+            "`bloch_signal` is Bloch-parametrised soft data consistency on a model that "
+            "exposes rho/T1/T2."
+        ),
+    )
+    weight: float = Field(
+        gt=0.0,
+        description=(
+            "lambda: the data term's weight against the anchor to the network's maps. Plain "
+            "gradient descent diverges when weight * learning_rate is large (weight 5 at 0.05 "
+            "on the synthetic scene); val_tto_objective_ratio above 1 shows it."
+        ),
+    )
+    steps: int = Field(ge=1, le=1000, description="Plain-SGD steps per validation batch.")
+    learning_rate: float = Field(
+        default=1e-2, gt=0.0, description="SGD step, in log units of the maps (per-pixel scaling)."
+    )
+
+
 class ValidationScoringConfigSchema(BaseModel):
     """*What* validation measures.
 
@@ -254,6 +330,16 @@ class ValidationScoringConfigSchema(BaseModel):
             "{'psnr': True} is accepted for back compatibility."
         ),
     )
+    @field_validator("compute", mode="after")
+    @classmethod
+    def _dict_form_selects_only_true(
+        cls, value: list[str] | dict[str, bool] | None
+    ) -> list[str] | None:
+        # Every reader takes a name list; a {name: False} entry must not survive as a key.
+        if isinstance(value, dict):
+            return [name for name, on in value.items() if on]
+        return value
+
     primary: str = Field(
         default="psnr",
         description="Primary metric for early stopping and model selection.",
@@ -271,7 +357,9 @@ class ValidationScoringConfigSchema(BaseModel):
             "Transform applied before validation metrics: 'ifft_magnitude' (RSS "
             "image), 'ifft_target_magnitude', 'ifft_sense_adjoint', 'magnitude', "
             "'sense_magnitude' (|S^H F^H y| with the validation batch's normalised "
-            "coil maps; raises when the batch carries none), or None. One "
+            "coil maps; raises when the batch carries none), "
+            "'sense_weighted_magnitude' (the same without the division by the coil "
+            "weighting, for maps that fade at the edge of the head), or None. One "
             "transform per block: the SENSE image metrics beside an RSS pair are "
             "the `sense_psnr`/`sense_ssim` entries of `compute`. Any other name RAISES "
             "— 'fft' and 'ifft_mag_combine' were advertised here and dispatched "
@@ -314,6 +402,23 @@ class ValidationScoringConfigSchema(BaseModel):
             "that takes no coil maps. Read by DiffusionTrainingStrategy."
         ),
     )
+    test_time_optimization: TestTimeOptimizationConfigSchema | None = Field(
+        default=None,
+        description=(
+            "bloch_parameter_bottleneck arms with data.coils.keep_measurement: refine the "
+            "predicted tissue maps by the declared objective before scoring (T1w slices are "
+            "skipped and counted). Scoring time only; refused by infer and by any other "
+            "scoring estimator declared beside it."
+        ),
+    )
+    divergence_projection: DivergenceProjectionConfigSchema | None = Field(
+        default=None,
+        description=(
+            "phase_contrast_recon only: also score each subject's velocity volume after the "
+            "closed-form soft Leray projection (`_div_projected` metrics). Refused on any "
+            "other strategy and on an encoding scheme with fewer than three directions."
+        ),
+    )
     recorrupted_inference: RecorruptedInferenceConfigSchema | None = Field(
         default=None,
         description=(
@@ -323,6 +428,15 @@ class ValidationScoringConfigSchema(BaseModel):
             "the same way, and the average is taken before coil_manifold_projection."
         ),
     )
+
+    @model_validator(mode="after")
+    def _one_scoring_estimator(self) -> "ValidationScoringConfigSchema":
+        if self.test_time_optimization is not None and self.recorrupted_inference is not None:
+            raise ValueError(
+                "validation.scoring.test_time_optimization and recorrupted_inference are two "
+                "scoring estimators; declare one."
+            )
+        return self
 
 
 class ValidationVisualizationConfigSchema(BaseModel):
@@ -402,6 +516,27 @@ class ValidationSamplingConfigSchema(BaseModel):
         ),
     )
 
+    residual: ResidualSamplingConfigSchema = Field(
+        default_factory=ResidualSamplingConfigSchema,
+        description=(
+            "Stage A null-space residual sampler (`residual_sampling.py`). Under a mode other "
+            "than `none` the ensemble members are `mu + r_i` around ONE sampler call, and "
+            "`ensemble_samples` must be 2 to 4."
+        ),
+    )
+
+    sweep: SamplerSweepConfigSchema | None = Field(
+        default=None,
+        description=(
+            "Score the held-out test pass once more per grid value of one sampler argument "
+            "(`axis: nfe | cfg`, `values: [...]`), on the same weights, after the headline "
+            "pass, which stays unchanged. Each point writes `test/sweep/<axis>_<value>/` and "
+            "one row of `sampler_sweep.json` beside `final_eval.json`; the report draws "
+            "`psnr_vs_nfe` / `psnr_vs_cfg` from it. Refused at launch where the sampler cannot "
+            "take the argument (`sampler_sweep_admission`)."
+        ),
+    )
+
     reveal_attribution: bool = Field(
         default=False,
         description=(
@@ -419,6 +554,31 @@ class ValidationSamplingConfigSchema(BaseModel):
             "RAISES rather than reporting a band that is not one."
         ),
     )
+
+    reverse_step_telemetry: bool = Field(
+        default=False,
+        description=(
+            "Emit the per-step, per-ring reverse telemetry of the bounded reverse "
+            "loops (`models/diffusion/reverse_step_telemetry.py`): "
+            "`val_rev_s{i:02d}_{env|clip}_bind_{ring}`, the share of each ring the "
+            "decay envelope and the magnitude clamp lowered at the i-th model call, "
+            "and under `replace_freeze_dc_t0` `val_rev_s{i:02d}_regret_{ring}`, "
+            "sum |x0_T - x_frozen|^2 over the bins frozen at that call. "
+            "`val_reverse_envelope_bind_fraction` is emitted whatever this says. "
+            "Needs `enable_multistep_cold`."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _step_telemetry_needs_the_multistep_sampler(self) -> "ValidationSamplingConfigSchema":
+        """Per-step columns exist only under the multi-step cold sampler; refused at load otherwise."""
+        if self.reverse_step_telemetry and not self.enable_multistep_cold:
+            raise ValueError(
+                "validation.sampling.reverse_step_telemetry reports the reverse loop "
+                "step by step, which exists only under the multi-step cold sampler: "
+                "set enable_multistep_cold: true, or leave reverse_step_telemetry at false."
+            )
+        return self
 
     @model_validator(mode="after")
     def _reveal_attribution_needs_the_multistep_sampler(self) -> "ValidationSamplingConfigSchema":
@@ -445,6 +605,12 @@ class ValidationSamplingConfigSchema(BaseModel):
         the single-step forward is deterministic, so an ensemble on it is a
         facade. Refused at load rather than silently reported as std 0.
         """
+        if self.residual.mode != "none" and self.ensemble_samples < 2:
+            raise ValueError(
+                f"validation.sampling.residual.mode={self.residual.mode!r} draws "
+                f"ensemble_samples members around the mean; ensemble_samples="
+                f"{self.ensemble_samples} draws none to judge. Set it to 2-4."
+            )
         if self.ensemble_samples > 1 and not self.enable_multistep_cold:
             raise ValueError(
                 f"validation.sampling.ensemble_samples={self.ensemble_samples} draws "
@@ -479,6 +645,17 @@ class ValidationGatesConfigSchema(BaseModel):
             "positive float enables it (e.g. 0.01)."
         ),
     )
+    input_fingerprint: Literal["enforce", "record"] = Field(
+        default="enforce",
+        description=(
+            "Each cascading-validation rung stamps an exact checksum of the masked "
+            "input and mask it scored (``input_fingerprint`` in the cascading CSV). "
+            "``enforce`` raises when a pass scores a different input than the last "
+            "pass the run's CSV recorded, which is how a resume that silently changed "
+            "the validation set shows up; ``record`` logs the change and continues, "
+            "for a deliberate change of validation data or masks."
+        ),
+    )
     held_out_severity_eval: bool = Field(
         default=False,
         description=(
@@ -490,12 +667,95 @@ class ValidationGatesConfigSchema(BaseModel):
     held_out_severity_grid: list[float] | None = Field(
         default=None,
         description=(
-            "Out-of-training-range severities for held_out_severity_eval. Cold "
-            "diffusion reads them as accelerations, motion-meta as multipliers (> 1) of "
-            "training.motion's translation and rotation. Falls back to the legacy "
-            "model.model_kwargs.digital_twin_kwargs.held_out_severity_grid."
+            "Out-of-training-range severities for held_out_severity_eval: multipliers (> 1) "
+            "of the strategy's training severity, e.g. motion-meta's training.motion. A "
+            "diffusion arm declares held_out_accelerations instead. Read only with "
+            "held_out_severity_eval: true."
         ),
     )
+    held_out_accelerations: list[float] | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "Held-out acceleration rungs a diffusion arm scores beyond its cascade, written "
+            "as val_<m>_heldout_<R>x. Finite, strictly increasing, each above "
+            "undersampling.base_acceleration and off validation.cascade.levels. Read only "
+            "with held_out_severity_eval: true."
+        ),
+    )
+    held_out_severity_axes: list[TwinSeverityAxis] | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "Simulator axes a held-out severity level scales jointly (every axis by the "
+            "same grid point). None scales motion, B0 and B1 where the strategy's "
+            "simulator reads them; a declared axis the simulator does not read is refused."
+        ),
+    )
+
+    held_out_twin: HeldOutTwinConfigSchema | None = Field(
+        default=None,
+        description=(
+            "A degradation-only digital twin applied to the loaded validation input and the "
+            "levels it is scored at (val_<m>_valtwin_x<s>), for strategies whose validation "
+            "scores the loaded input. Read only with held_out_severity_eval: true, and "
+            "never beside a held_out_severity_grid."
+        ),
+    )
+
+    @field_validator("held_out_accelerations")
+    @classmethod
+    def _accelerations_are_finite_and_ascending(
+        cls, rungs: list[float] | None
+    ) -> list[float] | None:
+        if rungs is None:
+            return None
+        bad = [r for r in rungs if not (math.isfinite(r) and r > 0)]
+        if bad:
+            raise ValueError(f"held_out_accelerations {bad} are not finite and positive")
+        if any(b <= a for a, b in pairwise(rungs)):
+            raise ValueError(f"held_out_accelerations {rungs} are not strictly increasing")
+        return rungs
+
+    @model_validator(mode="after")
+    def _held_out_switch_matches_its_levels(self) -> "ValidationGatesConfigSchema":
+        declared = [
+            key
+            for key, value in (
+                ("held_out_severity_grid", self.held_out_severity_grid),
+                ("held_out_accelerations", self.held_out_accelerations),
+                ("held_out_twin", self.held_out_twin),
+            )
+            if value is not None
+        ]
+        if declared and not self.held_out_severity_eval:
+            raise ValueError(
+                f"validation.gates.{' and '.join(declared)} is read only with "
+                "held_out_severity_eval: true; turn the gate on or remove the levels."
+            )
+        if self.held_out_severity_eval and not (
+            self.held_out_severity_grid
+            or self.held_out_accelerations
+            or self.held_out_twin is not None
+        ):
+            raise ValueError(
+                "validation.gates.held_out_severity_eval is true but declares no levels; "
+                "declare a held_out_severity_grid, held_out_accelerations or a held_out_twin, "
+                "or turn the gate off."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _severity_axes_need_a_grid(self) -> "ValidationGatesConfigSchema":
+        if self.held_out_severity_axes is not None and not (
+            self.held_out_severity_eval and self.held_out_severity_grid
+        ):
+            raise ValueError(
+                "validation.gates.held_out_severity_axes is read only with "
+                "held_out_severity_eval: true and a held_out_severity_grid; declare both or "
+                "remove the axes."
+            )
+        return self
     hallucination_test: HallucinationTestConfig = Field(
         default_factory=HallucinationTestConfig,
         description=(
@@ -510,7 +770,9 @@ class ValidationSelectionConfigSchema(BaseModel):
 
     ``rule: none`` (the default) emits nothing and changes no column. ``guarded_ring_fidelity``
     scores ``val_guarded_ring_fidelity_mean``: the mean over mid1/mid2 of the ring NRMSE
-    relative to zero-fill, plus ``penalty`` times the guard excess at the 8x rung. Thresholds
+    relative to zero-fill, plus ``penalty`` times the guard excess summed over
+    ``guard_accelerations`` (8x by default). ``guarded_hfen_vs_zf`` adds the same penalty to
+    the cohort's ``val_hfen_vs_zf_mean`` instead. Thresholds
     were read from the kspace_filling M4Raw loss_v2 cohort (18 arms, last iteration, 8x):
     fabrication_excess median 0.270, range 0.247 to 0.313; nse_hall median 0.835, range 0.791
     to 0.860. The defaults sit above that median, so a typical arm passes and the two highest
@@ -523,11 +785,23 @@ class ValidationSelectionConfigSchema(BaseModel):
     rule: SelectionRule = Field(
         default=SelectionRule.NONE,
         description=(
-            "Selection rule: 'none' (no extra metric) or 'guarded_ring_fidelity'. Read by "
-            "DiffusionTrainingStrategy, which stamps the composite after the cascade mean; "
-            "an arm that selects on it names the composite in early_stopping.metric."
+            "Selection rule: 'none' (no extra metric), 'guarded_ring_fidelity', or "
+            "'guarded_hfen_vs_zf' (the cohort's val_hfen_vs_zf_mean plus the guard penalty, "
+            "emitted as val_guarded_hfen_vs_zf_mean). Read by DiffusionTrainingStrategy, which "
+            "stamps the composite after the cascade mean; an arm that selects on it names the "
+            "composite in early_stopping.metric."
         ),
     )
+    guard_accelerations: list[float] = Field(
+        default_factory=lambda: [8.0],
+        description=(
+            "Cascade rungs at which the fabrication, nse_hall and ring-power guards are "
+            "evaluated; the excess is summed over rungs and each rung's excess is stamped as "
+            "val_selection_guard_excess_<R>x. Every rung must be one the cascade validates "
+            "(audit: selection_rule_metrics_declared). Default [8] is the original 8x-only guard."
+        ),
+    )
+    # Set in #3340 (2026-10-27) on 18 kspace_filling arms at 8x; predates acquirable-only bins.
     fabrication_max: float = Field(
         default=0.30,
         gt=0,
@@ -551,6 +825,16 @@ class ValidationSelectionConfigSchema(BaseModel):
         ge=0,
         description="Weight on the summed guard excess in the composite.",
     )
+
+    @field_validator("guard_accelerations", mode="before")
+    @classmethod
+    def _guard_rungs_are_a_ladder(cls, value: Any) -> list[float]:
+        """Same legality rule as ``validation.cascade.levels``; an empty list is refused."""
+        from spectramr.core.cascading_validation import normalize_cascade_levels
+
+        if not value:
+            raise ValueError("validation.selection.guard_accelerations needs at least one rung")
+        return [float(level) for level in normalize_cascade_levels(value)]
 
 
 class ValidationCascadeConfigSchema(BaseModel):
@@ -628,6 +912,29 @@ class ValidationCascadeConfigSchema(BaseModel):
         return [float(level) for level in normalize_cascade_levels(value)]
 
 
+def forward_is_collective(strategy: str, zero_stage: int | None) -> bool:
+    """``True`` when the forward pass all-gathers parameters across ranks (FSDP, ZeRO-3)."""
+    return strategy == "fsdp" or (strategy == "deepspeed" and zero_stage == 3)
+
+
+def refuse_sharded_validation(
+    strategy: str, zero_stage: int | None, shard_across_ranks: bool
+) -> None:
+    """Raise when validation is sharded under a collective forward.
+
+    A rank with fewer validation batches would leave the loop while its peers still
+    run the forward's all-gathers, and the job would hang. Shared by the config
+    validator and the strategies' build path, so both refuse the same runs.
+    """
+    if shard_across_ranks and forward_is_collective(strategy, zero_stage):
+        raise ValueError(
+            f"validation.loader.shard_across_ranks: true under parallel.strategy={strategy!r}"
+            f"{'' if zero_stage is None else f' (zero_stage={zero_stage})'}: its forward "
+            "gathers parameters across ranks, so ranks must run the same validation batches. "
+            "Set validation.loader.shard_across_ranks: false."
+        )
+
+
 def validation_declared_off(validation: Any) -> bool:
     """``True`` when the arm declares ``validation.enabled: false``; the flag's one reader.
 
@@ -651,29 +958,14 @@ class ValidationConfigSchema(BaseModel):
         ...     schedule={"interval_steps": 1000},
         ... )
 
-    The flat spellings still LOAD — `fold_renamed_keys` moves each into its
-    sub-block before validation — but they are gone from Python, so there is one
-    read path and, temporarily, two accepted spellings in YAML.
+    The flat spellings are refused and gone from Python, so there is one read
+    path and one accepted spelling in YAML.
 
     `enabled` stays flat and is read through `validation_declared_off` (issue #673).
 
-    Four more scalars stay flat on purpose. All but the last are **read by nothing**,
-    and giving an inert knob a tidy home implies it works (the call `data.test_split` and
-    `optimization.num_steps` already got). They stay visibly odd beside the
-    grouped blocks until each is wired or deleted:
-
-    * `split` — 388 arms set it; the live validation fraction is
-      `data.split.validation_fraction` (10+ readers). Issue #673.
-    * `validation_dir`, `validation_metric` — already carried by
-      `KNOWN_UNCONSUMED` in `test_schema_key_consumption.py`.
-      (`use_training_loss`, `num_visualizations`, `visualization_dir` and
-      `enable_validation_augmentation` were removed and are refused at load.)
-    * `empty_cache_before_validation` — the one LIVE ungrouped scalar; a
-      memory-policy knob that belongs to no group here.
-
-    `validation_metric` is deliberately NOT merged into `metrics.primary`
-    despite naming the same idea: the defaults differ (`'loss'` vs `'psnr'`), so
-    folding would silently repoint the 53 arms that say `validation_metric: loss`.
+    `split` is **read by nothing** and stays flat so that it does not look wired: the
+    live validation fraction is `data.split.validation_fraction` (issue #673). The other
+    flat scalars are live and belong to no group here.
     """
 
     model_config = {
@@ -699,8 +991,7 @@ class ValidationConfigSchema(BaseModel):
     __folded_input_keys__ = folded_input_keys("validation")
     __folded_input_paths__ = folded_input_paths("validation")
 
-    # Retired flat spellings, BOTH postures. `reject_renamed_keys` raises on
-    # the ones already driven to zero; `fold_renamed_keys` moves the rest.
+    # Retired flat spellings: `reject_renamed_keys` raises on each, naming its canonical path.
     #
     # The reject half is not optional here even while the raise set is small.
     # This block is `extra="ignore"`, so a raise-posture record with nothing
@@ -712,16 +1003,12 @@ class ValidationConfigSchema(BaseModel):
     # mypy cannot match a classmethod-wrapped factory to pydantic's validator
     # protocols; the runtime binding is the one every schema block uses.
     _reject_renamed = model_validator(mode="before")(classmethod(reject_renamed_keys("validation")))  # type: ignore[arg-type]
-    _fold_renamed = model_validator(mode="before")(classmethod(fold_renamed_keys("validation")))  # type: ignore[arg-type]
-
     # ---- ungrouped scalars ------------------------------------------------
-    # See the class docstring: every one of these but `empty_cache_before_
-    # validation` is inert, and flatness is the tell.
     enabled: bool = Field(
         default=True,
         description=(
             "Enable validation during training. When false the data builder attaches no "
-            "val loader, so no validation event runs, no checkpoint_best.pt is written and "
+            "val loader, so no validation event runs, no best checkpoint is written and "
             "the validation-reachability gate does not apply; the val dataset is still "
             "instantiated with the train one (issue #673, first half). Every reader goes "
             "through validation_declared_off()."
@@ -734,18 +1021,6 @@ class ValidationConfigSchema(BaseModel):
         description=(
             "Fraction of training data to use for validation. NOT READ — the "
             "live knob is `data.split.validation_fraction` (issue #673)."
-        ),
-    )
-    validation_dir: str | None = Field(
-        default=None,
-        description="Separate directory for validation data (if None, use split).",
-    )
-    validation_metric: str = Field(
-        default="loss",
-        description=(
-            "Metric to track during validation. NOT READ; near-duplicate of "
-            "`metrics.primary`, but with a different default, so it was not "
-            "merged into it."
         ),
     )
     empty_cache_before_validation: bool = Field(
@@ -762,16 +1037,30 @@ class ValidationConfigSchema(BaseModel):
     per_batch_rows: bool = Field(
         default=False,
         description=(
-            "Write one row per validation batch to logs/validation_batches.csv "
-            "beside validation_metrics.csv, carrying the samples' identifiers as "
-            "the loader put them on the batch (subject_id, contrast, slice_index, "
-            "repetition_group, file_id) and the batch's metrics. With "
-            "validation.loader.batch_size 1 that is one row per slice, which is what "
-            "a paired test across arms needs; a loader that serves whole volumes is "
-            "scored one depth slice at a time, and the pass mean is the mean over "
-            "slices. Metric values cross to the host once "
+            "Write one row per validation slice to logs/validation_batches.csv "
+            "beside validation_metrics.csv, carrying the identifiers the loader put "
+            "on the batch (subject_id, contrast, slice_index, repetition_group, "
+            "file_id) and the values that slice scores alone, at any "
+            "validation.loader.batch_size: a batch of several slices is scored once "
+            "more per slice, which is what a paired test across arms needs. A metric "
+            "with no per-slice value (the training objective on a batch-wide draw, a "
+            "derived column) is left empty in those rows and named in their "
+            "batch_level column. A loader that serves whole volumes is scored one "
+            "depth slice at a time. Metric values cross to the host once "
             "per pass, not once per batch; each rank writes its own file "
             "(validation_batches_rank<N>.csv off rank 0)."
+        ),
+    )
+    export_kspace: bool = Field(
+        default=False,
+        description=(
+            "Held-out test pass only (`infer --test-split`, `campaign infer`, or the end-of-"
+            "training test pass): write <run>/test/kspace_export/<rung>/<file_id>.h5 per volume "
+            "and scored cascade rung, holding the complex64 prediction and target k-space the "
+            "metrics grade (raw coils, physical units, the model's grid before any metric crop) "
+            "and the rung's mask. Costs 16*C*H*W*D + H*W*D bytes per volume per rung. Needs "
+            "per_batch_rows, a k-space cold-diffusion arm and a single process; anything else "
+            "raises. Training-time validation does not read it."
         ),
     )
 
@@ -819,3 +1108,13 @@ class ValidationConfigSchema(BaseModel):
                 displaced,
             )
         return out
+
+    @model_validator(mode="after")
+    def _export_kspace_names_its_slices(self) -> "ValidationConfigSchema":
+        # The export assembles volumes from per-slice rows; a whole-volume batch has no slice ids.
+        if self.export_kspace and not self.per_batch_rows:
+            raise ValueError(
+                "validation.export_kspace needs validation.per_batch_rows: true, which serves "
+                "the test pass one named slice per row."
+            )
+        return self

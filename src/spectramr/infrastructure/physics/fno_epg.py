@@ -27,6 +27,8 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
+from spectramr.models.param_roles import register_param_role
+
 
 class SpectralConv1d(nn.Module):
     """1D Fourier layer for learning echo modulation patterns.
@@ -62,20 +64,7 @@ class SpectralConv1d(nn.Module):
             x: Input tensor [B, C, N] where N is echo train length.
 
         Returns:
-            Output tensor [B, out_channels, N].
-
-        forward method for SpectralConv1d.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Output tensor [B, out_channels, N]."""
         B, C, N = x.shape
 
         # 1D real FFT
@@ -102,6 +91,7 @@ class SpectralConv1d(nn.Module):
         return torch.fft.irfft(out_ft, n=N, dim=-1)
 
 
+@register_param_role("film")
 class FiLMConditioner(nn.Module):
     """Feature-wise Linear Modulation for RF pulse train conditioning.
 
@@ -135,21 +125,7 @@ class FiLMConditioner(nn.Module):
             params: [B, param_dim] sequence parameters.
 
         Returns:
-            Modulated features [B, C, N].
-
-        forward method for FiLMConditioner.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            features (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            params (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Modulated features [B, C, N]."""
         modulation = self.mlp(params)  # [B, 2*C]
         gamma, beta = modulation.chunk(2, dim=-1)  # Each [B, C]
         gamma = gamma.unsqueeze(-1)  # [B, C, 1]
@@ -245,27 +221,7 @@ class FNOEPGSurrogate(nn.Module):
             refocusing_fa: Nominal refocusing flip angle in degrees.
 
         Returns:
-            Signal at effective TE [B, 1, H, W].
-
-        forward method for FNOEPGSurrogate.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            rho (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t1 (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t2 (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            b1_plus (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            te_spacing (float): Expected input tensor.
-            echo_train_length (int): Expected input tensor.
-            excitation_fa (float): Expected input tensor.
-            refocusing_fa (float): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            Signal at effective TE [B, 1, H, W]."""
         B, C, H, W = rho.shape
         device = rho.device
 

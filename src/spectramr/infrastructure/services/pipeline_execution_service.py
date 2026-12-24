@@ -14,6 +14,8 @@ from typing import Any
 
 import torch
 
+from spectramr.core.device_backend import memory_backend
+from spectramr.core.memory_budget import apply_gpu_memory_cap
 from spectramr.infrastructure.services.device_policy import (
     DevicePolicy,
     get_default_device_policy,
@@ -54,11 +56,6 @@ class ExecutionMetrics:
     warnings: list[str] | None = None
 
     def __post_init__(self):
-        """__post_init__.
-
-        Returns:
-            Any: Description.
-        """
         if self.warnings is None:
             self.warnings = []
 
@@ -136,18 +133,7 @@ class PipelineExecutionService(IPipelineExecutionService):
 
     def _initialize_memory_optimizer(self) -> Any:
         """Initialize memory optimization component."""
-        try:
-            # Correctly import the concrete implementation
-            from spectramr.infrastructure.services.memory_optimization_service import (
-                NoOpMemoryOptimizationService,
-            )
-
-            return NoOpMemoryOptimizationService()
-        except ImportError:
-            self.logger.warning(
-                "NoOpMemoryOptimizationService not available, using basic optimization",
-            )
-            return BasicMemoryOptimizer()
+        return BasicMemoryOptimizer()
 
     def execute_pipeline(
         self,
@@ -180,13 +166,6 @@ class PipelineExecutionService(IPipelineExecutionService):
             with self._setup_execution_environment(context):
                 # Move input data to target device
                 input_data = self._move_to_device(input_data, context.device)
-
-                # Optimize memory if needed
-                if context.memory_limit:
-                    self._memory_optimizer.optimize_for_limit(
-                        context.memory_limit,
-                        context.device,
-                    )
 
                 # Execute pipeline with monitoring
                 start_time = time.time()
@@ -241,11 +220,9 @@ class PipelineExecutionService(IPipelineExecutionService):
             if context.device.type == "cuda":
                 torch.cuda.set_device(context.device)
 
-            # Set memory limits if specified
-            if context.memory_limit and torch.cuda.is_available():
-                torch.cuda.set_per_process_memory_fraction(
-                    context.memory_limit
-                    / torch.cuda.get_device_properties(context.device).total_memory,
+            if context.memory_limit:
+                apply_gpu_memory_cap(
+                    context.device, pipeline="infer", limit_bytes=context.memory_limit
                 )
 
             yield
@@ -264,17 +241,13 @@ class PipelineExecutionService(IPipelineExecutionService):
         if data is None:
             return data
 
-        if self._device_policy is not None:
-            try:
-                moved = self._device_policy.move_to_device(data)
-            except Exception:  # pragma: no cover - defensive fallback
-                moved = data.to(device)
-            else:
-                if isinstance(moved, torch.Tensor) and moved.device != device:
-                    return moved.to(device)
-                return moved
-
-        return data.to(device)
+        if self._device_policy is None:
+            return data.to(device)
+        # A policy failure raises; retrying with a plain .to would hide it (non-negotiable 3).
+        moved = self._device_policy.move_to_device(data)
+        if isinstance(moved, torch.Tensor) and moved.device != device:
+            return moved.to(device)
+        return moved
 
     @contextmanager
     def _monitor_execution(
@@ -288,14 +261,15 @@ class PipelineExecutionService(IPipelineExecutionService):
             return
 
         # Basic memory monitoring
-        if torch.cuda.is_available() and context.device.type == "cuda":
-            torch.cuda.reset_peak_memory_stats(context.device)
+        backend = memory_backend(context.device)
+        if backend is not None:
+            backend.reset_peak_memory_stats(context.device)
 
         yield
 
         # Collect memory metrics
-        if torch.cuda.is_available() and context.device.type == "cuda":
-            metrics.peak_memory_usage = torch.cuda.max_memory_allocated(
+        if backend is not None:
+            metrics.peak_memory_usage = backend.max_memory_allocated(
                 context.device,
             )
 
@@ -362,13 +336,6 @@ class BasicDeviceManager:
 
 class BasicMemoryOptimizer:
     """Basic memory optimization fallback."""
-
-    def optimize_for_limit(self, memory_limit: int, device: torch.device):
-        """Basic memory limit setting."""
-        if torch.cuda.is_available() and device.type == "cuda":
-            torch.cuda.set_per_process_memory_fraction(
-                memory_limit / torch.cuda.get_device_properties(device).total_memory,
-            )
 
     def optimize_model(
         self,

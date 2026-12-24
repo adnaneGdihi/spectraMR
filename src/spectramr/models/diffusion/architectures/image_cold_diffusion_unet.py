@@ -40,19 +40,6 @@ class TimestepFiLMResidualBlock(nn.Module):
         )
 
     def forward(self, x: torch.Tensor, cond_emb: torch.Tensor) -> torch.Tensor:
-        """forward method for TimestepFiLMResidualBlock.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            cond_emb (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
         h = self.conv1(x)
         h = self.film(h, cond_emb)
         h = self.conv2(h)
@@ -192,22 +179,7 @@ class ImageColdDiffusionUNet(nn.Module):
         Args:
             x: Noisy image [B, C, H, W]
             t: Diffusion timesteps [B]
-            cond: Cross-contrast or other external embeddings [B, cond_dim]
-
-        forward method for ImageColdDiffusionUNet.
-
-        Executes PyTorch tensor operations.
-
-        Args:
-            x (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            t (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-            cond (torch.Tensor, shape (B, C, H, W) or (B, C, D, H, W)): Expected input tensor.
-
-        Returns:
-            torch.Tensor: Output tensor.
-
-        Hardware/Device Context:
-            Supports Mixed Precision (AMP) and CUDA streams if configured in DataStagingService."""
+            cond: Cross-contrast or other external embeddings [B, cond_dim]"""
         # Embeddings
         t_emb = self.time_mlp(t)
         emb = t_emb
